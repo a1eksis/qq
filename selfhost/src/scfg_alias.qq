@@ -1,17 +1,15 @@
 /// E132 call/literal/index/assign aliasing checks and self-borrow helpers for Safety CFG.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum.*; import scfg_split.*
-import safety_flags; import safety_util
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_split.*
+import safety_flags; import safety_util; import safety_arena; import reserve
 import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
+_is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
 _slot_bit(slot uint) uint: if slot<64: 1<<slot else: 0
 
 pkg is_byte_buf_copy(sm *Sema, eid uint) bool:
  if eid==NO || eid>=sm.einfo.len: return false
- ty=sm.einfo[eid].ty
- if ty==NO || ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
- sn=sm.structs[sm.tys[ty].a].name
- sn=="Buf" || sn=="Builder" || (sm.vec_buf_elem(ty)==T_U8)
+ sm.vec_buf_elem(sm.einfo[eid].ty)==T_U8
 
 pkg emit_diag(out *Vec<ScfgDiag>, kind byte, fn_id, place uint, primary, origin, inval ScfgSpan) uses alloc:
  for i..out.len:
@@ -25,13 +23,13 @@ pkg check_self_borrow(sm *Sema, cfg const *Scfg, st const *ScfgState, dst_key, s
  drk=key_root_only(dst_key)
  for i..st.deps.len:
   d=st.deps[i]
-  if d.place!=src_key || d.kind==3: continue
+  if d.place!=src_key || !dep_physical(d): continue
   if keys_overlap(d.target, dst_key):
    emit_diag(out, SC_DIAG_SELF_BORROW as byte, cfg.fn_id, drk, sp, d.origin, sp)
    return
   for j..st.deps.len:
    a=st.deps[j]
-   if a.place==dst_key && (a.kind==1 || a.kind==2) && keys_overlap(a.target, d.target):
+   if a.place==dst_key && dep_physical(a) && (a.kind==1 || a.kind==2) && keys_overlap(a.target, d.target):
     emit_diag(out, SC_DIAG_SELF_ALIAS as byte, cfg.fn_id, drk, sp, d.origin, sp)
     return
 
@@ -44,7 +42,6 @@ pkg is_arena_ty(sm *Sema, ty uint) bool:
  (st.name=="Pool" && st.module<sm.ctx.mods.len && sm.ctx.mods[st.module].name=="pool") || (st.name=="Arena" && safety_util.std_short_name(sm.ctx, st.module)=="mem")
 
 /// Build a canonical place key directly from an AST expression (matching `place_key` encoding).
-/// Folds field projections left-to-right (outermost last), matching `place_key(cfg, pid)`.
 expr_place_key(sm *Sema, fn_id, eid uint) uint:
  if eid==NO || eid>=sm.ctx.exprs.len || eid>=sm.einfo.len: return NO
  flds uint[16]; fn_len=0
@@ -68,13 +65,15 @@ expr_place_key(sm *Sema, fn_id, eid uint) uint:
    elif rk==RK_SELF_FIELD { base=((SC_ROOT_PARAM as uint)<<56); if fn_len<16 { flds[fn_len]=ei.r2; fn_len++ } }
    elif rk==RK_WITH_FIELD { base=((SC_ROOT_LOCAL as uint)<<56) | (ei.r1 & 0x00ffffff); if fn_len<16 { flds[fn_len]=ei.r2; fn_len++ } }
    if base==NO: return NO
-   tag=0; i=fn_len
-   while i>0 { i--; tag=((tag * 31) + flds[i] + 1) & 0x0fffffff }
-   return base | (tag<<24)
+   tag=0; ov=0; i=fn_len
+   while i>0:
+    i--; nxt=(tag * 31) + flds[i] + 1
+    if flds[i]>=31 || nxt>0x0fffffff: ov=1 << 52
+    tag=nxt & 0x0fffffff
+   return base | (tag<<24) | ov
   return NO
  NO
 
-/// Constant index tag (1-based) to avoid false E132 on disjoint constant array/vec elements (`&a[0]` vs `&a[1]`).
 _const_elem_tag(sm *Sema, eid uint) uint:
  cur=eid
  if cur<sm.ctx.exprs.len && sm.ctx.exprs[cur].kind==EK_ADDROF: cur=sm.ctx.exprs[cur].a
@@ -84,22 +83,43 @@ _const_elem_tag(sm *Sema, eid uint) uint:
   if ix.kind==EK_INT: return ix.ival + 1
  0
 
-/// Detect provably disjoint scalar-slice pair using flow-sensitive `ScfgState.splits`, `split_pairs`, and `addressed`.
 _disjoint_slices(sm *Sema, fn_id uint, st const *ScfgState, e1, e2 uint, dynamic bool) bool:
  if e1==NO || e2==NO || e1>=sm.ctx.exprs.len || e2>=sm.ctx.exprs.len: return false
  if dynamic:
   k1=expr_place_key(sm, fn_id, e1); k2=expr_place_key(sm, fn_id, e2)
-  if k1!=NO && k2!=NO && st.has_split_pair(k1, k2): return true
+  if k1!=NO && k2!=NO && k1!=k2 && st.has_split_pair(k1, k2): return true
  s1=resolve_expr_split(sm, fn_id, st, e1, dynamic) else return false
  s2=resolve_expr_split(sm, fn_id, st, e2, dynamic) else return false
  splits_disjoint(s1, s2)
 
-/// Collect all places mutated by nested calls/assignments/incdec inside an expression `eid` (depth-bounded).
+_collect_stmt_muts(sm *Sema, fn_id uint, st const *ScfgState, sum const *ScfgSum, s, n, depth uint, out *Vec<uint>) uses alloc:
+ if depth>=16: return
+ for i..n:
+  sid=sm.ctx.ids[s+i]; stmt=sm.ctx.stmts[sid]; sk=stmt.kind
+  if sk==SK_EXPR || sk==SK_RETURN || sk==SK_WITH || sk==SK_USE:
+   if stmt.a!=NO: collect_nested_muts(sm, fn_id, st, sum, stmt.a, depth+1, out)
+  elif sk==SK_DECL:
+   if stmt.b!=NO: collect_nested_muts(sm, fn_id, st, sum, stmt.b, depth+1, out)
+  elif sk==SK_ASSIGN:
+   ak=expr_place_key(sm, fn_id, stmt.a); if ak!=NO: out.push(ak)
+   collect_nested_muts(sm, fn_id, st, sum, stmt.c, depth+1, out)
+  elif sk==SK_INCDEC:
+   ak=expr_place_key(sm, fn_id, stmt.a); if ak!=NO: out.push(ak)
+  elif sk==SK_DEFER || sk==SK_TRUST: _collect_stmt_muts(sm, fn_id, st, sum, stmt.a, stmt.b, depth+1, out)
+  elif sk==SK_IF:
+   d=sm.ctx.ifs[stmt.a]; collect_nested_muts(sm, fn_id, st, sum, d.cond, depth+1, out)
+   _collect_stmt_muts(sm, fn_id, st, sum, d.th_s, d.th_n, depth+1, out)
+   for j..d.el_n { el=sm.ctx.elifs[d.el_s+j]; collect_nested_muts(sm, fn_id, st, sum, el.cond, depth+1, out); _collect_stmt_muts(sm, fn_id, st, sum, el.b_s, el.b_n, depth+1, out) }
+   _collect_stmt_muts(sm, fn_id, st, sum, d.eb_s, d.eb_n, depth+1, out)
+  elif sk==SK_WHILE { collect_nested_muts(sm, fn_id, st, sum, stmt.a, depth+1, out); _collect_stmt_muts(sm, fn_id, st, sum, stmt.b, stmt.c, depth+1, out) }
+  elif sk==SK_FOR_RANGE || sk==SK_FOR_ITER { _collect_stmt_muts(sm, fn_id, st, sum, stmt.c, stmt.d, depth+1, out) }
+  elif sk==SK_MATCH { collect_nested_muts(sm, fn_id, st, sum, stmt.a, depth+1, out); for j..stmt.c { ar=sm.ctx.arms[stmt.b+j]; _collect_stmt_muts(sm, fn_id, st, sum, ar.b_s, ar.b_n, depth+1, out) } }
+
 collect_nested_muts(sm *Sema, fn_id uint, st const *ScfgState, sum const *ScfgSum, eid uint, depth uint, out *Vec<uint>) uses alloc:
  if eid==NO || eid>=sm.ctx.exprs.len || depth>=16: return
  ex=sm.ctx.exprs[eid]; k=ex.kind
  if k<=EK_NONE || k==EK_DOTIDENT || k==EK_IDENT: return
- if k in EK_FIELD,EK_DEREF,EK_ADDROF,EK_TRY { collect_nested_muts(sm, fn_id, st, sum, ex.a, depth+1, out); return }
+ if k in EK_FIELD,EK_DEREF,EK_ADDROF,EK_TRY,EK_GENERIC_REF { collect_nested_muts(sm, fn_id, st, sum, ex.a, depth+1, out); return }
  if k in EK_CAST,EK_UNARY { collect_nested_muts(sm, fn_id, st, sum, ex.b, depth+1, out); return }
  if k==EK_BINARY { collect_nested_muts(sm, fn_id, st, sum, ex.b, depth+1, out); collect_nested_muts(sm, fn_id, st, sum, ex.c, depth+1, out); return }
  if k==EK_INDEX || k==EK_COALESCE { collect_nested_muts(sm, fn_id, st, sum, ex.a, depth+1, out); collect_nested_muts(sm, fn_id, st, sum, ex.b, depth+1, out); return }
@@ -120,34 +140,62 @@ collect_nested_muts(sm *Sema, fn_id uint, st const *ScfgState, sum const *ScfgSu
  if k==EK_IF:
   d=sm.ctx.ifs[ex.a]
   collect_nested_muts(sm, fn_id, st, sum, d.cond, depth+1, out)
+  _collect_stmt_muts(sm, fn_id, st, sum, d.th_s, d.th_n, depth+1, out)
+  for i..d.el_n { el=sm.ctx.elifs[d.el_s+i]; collect_nested_muts(sm, fn_id, st, sum, el.cond, depth+1, out); _collect_stmt_muts(sm, fn_id, st, sum, el.b_s, el.b_n, depth+1, out) }
+  _collect_stmt_muts(sm, fn_id, st, sum, d.eb_s, d.eb_n, depth+1, out)
+  return
+ if k==EK_TRUST { _collect_stmt_muts(sm, fn_id, st, sum, ex.a, ex.b, depth+1, out); return }
+ if k==EK_MATCH:
+  collect_nested_muts(sm, fn_id, st, sum, ex.a, depth+1, out)
+  for i..ex.c { ar=sm.ctx.arms[ex.b+i]; _collect_stmt_muts(sm, fn_id, st, sum, ar.b_s, ar.b_n, depth+1, out) }
+  return
+ if k==EK_CATCH:
+  collect_nested_muts(sm, fn_id, st, sum, ex.a, depth+1, out)
+  for i..ex.c { ar=sm.ctx.carms[ex.b+i]; _collect_stmt_muts(sm, fn_id, st, sum, ar.b_s, ar.b_n, depth+1, out) }
   return
  if k==EK_CALL:
-  ce=sm.ctx.exprs[ex.a]; cs=call_summary(sm, sum, eid); cei=sm.einfo[ex.a]
-  if cei.rk==RK_METHOD && cei.r2==1 && !cs.is_arena && ((cs.mut_p & 1)!=0 || (cs.scalar_mut & 1)!=0 || (cs.close_p & 1)!=0):
+  ce_id=call_callee_expr(sm, eid); ce=sm.ctx.exprs[ce_id]; cs=call_summary(sm, sum, eid); cei=sm.einfo[ex.a]
+  mm=cs.mut_p | cs.scalar_mut | cs.close_p
+  if cei.rk==RK_METHOD && cei.r2==1 && !cs.is_arena && (mm & 1)!=0:
    out.push((SC_ROOT_PARAM as uint)<<56)
   if ce.kind==EK_FIELD && ce.a<sm.einfo.len:
    collect_nested_muts(sm, fn_id, st, sum, ce.a, depth+1, out)
-   if !cs.is_arena && (cs.ret_a & 1)==0 && ((cs.mut_p & 1)!=0 || (cs.scalar_mut & 1)!=0 || (cs.close_p & 1)!=0):
+   if !cs.is_arena && ((cs.ret_a & 1)==0 || (cs.ret_b & 1)!=0) && (mm & 1)!=0:
     rk=expr_place_key(sm, fn_id, ce.a)
     if rk!=NO:
      out.push(rk)
-     if (cs.mut_p & 1)!=0 || (cs.close_p & 1)!=0:
-      for di..st.deps.len { d=st.deps[di]; if d.place==rk && d.kind==1: out.push(d.target) }
+     if ((cs.mut_p | cs.close_p) & 1)!=0:
+      for di..st.deps.len { d=st.deps[di]; if d.place==rk && dep_physical(d) && d.kind==1: out.push(d.target) }
   for i..ex.ival:
    av=sm.ctx.cargs[ex.d+i].val
    collect_nested_muts(sm, fn_id, st, sum, av, depth+1, out)
    pi=safety_util.arg_to_param(sm, eid, i); bit=_slot_bit(pi+1)
    av_ty=if av<sm.einfo.len: sm.einfo[av].ty else: NO
-   if (cs.ret_a & bit)==0 && !is_arena_ty(sm, av_ty) && ((cs.mut_p & bit)!=0 || (cs.scalar_mut & bit)!=0 || (cs.close_p & bit)!=0):
+   if ((cs.ret_a & bit)==0 || (cs.ret_b & bit)!=0) && !is_arena_ty(sm, av_ty) && (mm & bit)!=0:
     ak=expr_place_key(sm, fn_id, av)
     if ak!=NO:
      out.push(ak)
-     if (cs.mut_p & bit)!=0 || (cs.close_p & bit)!=0:
-      for di..st.deps.len { d=st.deps[di]; if d.place==ak && d.kind==1: out.push(d.target) }
-  // Include any globals mutated by the nested call.
+     if ((cs.mut_p | cs.close_p) & bit)!=0:
+      for di..st.deps.len { d=st.deps[di]; if d.place==ak && dep_physical(d) && d.kind==1: out.push(d.target) }
   if cs.glob_mut!=0:
-   for gi..63:
-    if (cs.glob_mut & (1<<gi))!=0: out.push(((SC_ROOT_GLOBAL as uint)<<56) | gi)
+   for gi..63 { if (cs.glob_mut & (1<<gi))!=0: out.push(((SC_ROOT_GLOBAL as uint)<<56) | gi) }
+
+/// Copying a slice into owned vector storage retains access through its elements (`vec.from<T>(slice)`).
+_copied_elements(sm *Sema, eid uint, out_excl *bool) bool uses alloc:
+ if eid==NO || eid>=sm.einfo.len: return false
+ ty=sm.einfo[eid].ty
+ elem=sm.vec_buf_elem(ty)
+ if elem==NO || ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
+ sid=sm.tys[ty].a
+ if sm.structs[sid].name=="Buf": return false
+ fid=resolved_callee_fid(sm, eid)
+ if fid==NO || fid>=sm.fns.len: return false
+ f=sm.fns[fid]
+ if f.recv!=NO || f.par_n!=1 || f.ret!=ty || f.module!=sm.structs[sid].module: return false
+ arg_ty=sm.fparams[f.par_s].ty
+ if arg_ty>=sm.tys.len || sm.tys[arg_ty].kind!=K_SLICE || !sm.tys[arg_ty].flag || sm.tys[arg_ty].a!=elem: return false
+ if !_is_view_ty(sm, elem): return false
+ *out_excl=safety_arena.has_ext_mut_ptr0(sm, elem); true
 
 _push_expr_borrows(sm *Sema, fn_id uint, st const *ScfgState, grp, eid uint, is_mut bool, keys, grps, idx_tags, eids *Vec<uint>, muts *Vec<byte>, depth uint) uses alloc:
  if eid==NO || eid>=sm.ctx.exprs.len || depth>=8: return
@@ -159,10 +207,15 @@ _push_expr_borrows(sm *Sema, fn_id uint, st const *ScfgState, grp, eid uint, is_
   for i..ex.b: _push_expr_borrows(sm, fn_id, st, grp, sm.ctx.ids[ex.a+i], is_mut, keys, grps, idx_tags, eids, muts, depth+1)
   return
  if k==EK_CALL:
-  // If a call returns a view of its receiver/arg (e.g. `ctx.buf.as_str()`, `v.as_slice()`), record its source borrow!
-  ce=sm.ctx.exprs[ex.a]
-  if ce.kind==EK_FIELD && ce.a<sm.einfo.len && !(sm.einfo[ce.a].rk in RK_NONE,RK_FN,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR):
-   _push_expr_borrows(sm, fn_id, st, grp, ce.a, is_mut, keys, grps, idx_tags, eids, muts, depth+1)
+  excl=false
+  if ex.ival==1 && _copied_elements(sm, eid, &excl):
+   _push_expr_borrows(sm, fn_id, st, grp, sm.ctx.cargs[ex.d].val, excl, keys, grps, idx_tags, eids, muts, depth+1)
+   return
+  ce_id=call_callee_expr(sm, eid); ce=sm.ctx.exprs[ce_id]
+  if ce.kind==EK_FIELD && ce.a<sm.einfo.len:
+   rk=sm.einfo[ce.a].rk
+   if !((rk==RK_NONE && sm.ctx.exprs[ce.a].kind==EK_IDENT) || (rk in RK_FN,RK_FNVAL,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR)):
+    _push_expr_borrows(sm, fn_id, st, grp, ce.a, is_mut, keys, grps, idx_tags, eids, muts, depth+1)
   return
  pk=expr_place_key(sm, fn_id, eid); it=_const_elem_tag(sm, eid)
  at=if eid<sm.einfo.len: sm.einfo[eid].ty else: NO
@@ -172,26 +225,43 @@ _push_expr_borrows(sm *Sema, fn_id uint, st const *ScfgState, grp, eid uint, is_
   if is_ref:
    for di..st.deps.len:
     d=st.deps[di]
-    if d.place==pk && d.kind!=3:
+    if d.place==pk && dep_physical(d):
      keys.push(d.target); grps.push(grp); muts.push(if is_mut: 1 else: 0); idx_tags.push(it); eids.push(eid)
 
 _has_conflict(sm *Sema, fn_id uint, st const *ScfgState, dynamic bool, keys, grps, idx_tags, eids const *Vec<uint>, muts const *Vec<byte>) bool:
  for i..keys.len:
   for j in (i+1)..keys.len:
    if grps[i]==grps[j] || (muts[i]==0 && muts[j]==0): continue
-   // Two sequential nested-call mutations (both `eids == NO`) never conflict with each other.
    if eids[i]==NO && eids[j]==NO: continue
    if idx_tags[i]!=0 && idx_tags[j]!=0 && idx_tags[i]!=idx_tags[j]: continue
    if _disjoint_slices(sm, fn_id, st, eids[i], eids[j], dynamic): continue
    if keys_overlap(keys[i], keys[j]): return true
  false
 
-/// Check if an argument expression carries a non-mutable view/pointer whose struct type holds a read-only `const *` pointer.
-_is_const_ptr_only_arg(sm *Sema, at, pt uint) bool:
+_is_const_ptr_only_arg(sm *Sema, pt uint) bool:
  if pt==NO || pt>=sm.tys.len: return false
  sm.tys[pt].kind==K_STR || ((sm.tys[pt].kind in K_PTR,K_SLICE) && sm.tys[pt].flag)
 
-/// Check E132 call-site aliasing XOR mutability across receiver, arguments, nested sub-calls, and mutated globals.
+_call_dynamic_split_ok(sm *Sema, sum const *ScfgSum, eid uint, ex Expr, cei ExprInfo, cs ScfgFnSum, impl_self bool) bool:
+ if !(cei.rk in RK_FN,RK_METHOD): return false
+ fid=cei.r1
+ if fid>=sm.fns.len || sm.fns[fid].par_n>=64: return false
+ if (cs.ret_b | cs.ret_a | cs.glob_p)!=0: return false
+ if fid<sum.store_n.len && sum.store_n[fid]>0: return false
+ for i..ex.ival:
+  av=sm.ctx.cargs[ex.d+i].val; aex=sm.ctx.exprs[av]
+  if aex.kind<=EK_NONE || aex.kind==EK_IDENT || aex.kind==EK_SLICE || aex.kind==EK_CAST || reserve.scalar_leaf(sm, av): continue
+  return false
+ if cei.rk==RK_METHOD:
+  if impl_self || sm.ctx.exprs[ex.a].kind!=EK_FIELD: return false
+  recv=sm.ctx.exprs[ex.a].a
+  if recv>=sm.einfo.len || sm.einfo[recv].rk!=RK_LOCAL: return false
+  rty=sm.einfo[recv].ty
+  if rty==NO || rty>=sm.tys.len || _is_owning_ty(sm, rty) || _is_view_ty(sm, rty) || (sm.tys[rty].kind in K_PTR,K_SLICE,K_BYTES,K_STR): return false
+  sig=sm.fns[fid]
+  if sig.has_trust || sig.has_arena_trust || ((sig.decl_eff | sig.inf_eff) & EFF_MEM)!=0: return false
+ true
+
 check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, op ScfgOp) bool uses alloc:
  eid=op.origin_expr
  if eid==NO || eid>=sm.ctx.exprs.len: return false
@@ -205,26 +275,27 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
  impl_self=cei.rk==RK_METHOD && cei.r2==1 && op.place==NO
  total=arg_n + (if op.place!=NO || impl_self: 1 else: 0) + (if has_glob_mut: 1 else: 0)
  if total<2: return false
- dynamic=(cei.rk in RK_FN,RK_METHOD) && cs.ret_b==0 && cs.ret_a==0 && (cei.r1>=sum.store_n.len || sum.store_n[cei.r1]==0)
+ dynamic=_call_dynamic_split_ok(sm, sum, eid, ex, cei, cs, impl_self)
  use keys=vec.with_cap<uint>(total*3); use grps=vec.with_cap<uint>(total*3)
  use muts=vec.with_cap<byte>(total*3); use idx_tags=vec.with_cap<uint>(total*3); use eids=vec.with_cap<uint>(total*3)
  use nmuts=vec.new<uint>()
  g=0
  if impl_self:
-  rm=(cs.mut_p & 1)!=0 || (cs.scalar_mut & 1)!=0 || (cs.close_p & 1)!=0
-  keys.push((SC_ROOT_PARAM as uint)<<56); grps.push(g); muts.push(if rm: 1 else: 0); idx_tags.push(0); eids.push(NO)
+  rm=((cs.mut_p | cs.scalar_mut | cs.close_p) & 1)!=0
+  keys.push((SC_ROOT_PARAM as uint)<<56); grps.push(g); muts.push(if rm: 1 else: 0); idx_tags.push(0); eids.push(NO-1)
   g++
  elif op.place!=NO:
-  rm=(cs.mut_p & 1)!=0 || (cs.scalar_mut & 1)!=0 || (cs.close_p & 1)!=0
+  rm=((cs.mut_p | cs.scalar_mut | cs.close_p) & 1)!=0
   pk=place_key(cfg, op.place)
-  recv_e=if ex.a<sm.ctx.exprs.len && sm.ctx.exprs[ex.a].kind==EK_FIELD: sm.ctx.exprs[ex.a].a else: NO
+  ce_id=call_callee_expr(sm, eid)
+  recv_e=if ce_id!=NO && sm.ctx.exprs[ce_id].kind==EK_FIELD: sm.ctx.exprs[ce_id].a else: NO
   rt=if recv_e!=NO && recv_e<sm.einfo.len: sm.einfo[recv_e].ty else: NO
   r_is_ref=rt!=NO && rt<sm.tys.len && (sm.tys[rt].kind in K_PTR,K_SLICE,K_STR,K_BYTES)
   if pk!=NO && key_root_kind(pk)!=SC_ROOT_TEMP { keys.push(pk); grps.push(g); muts.push(if rm: 1 else: 0); idx_tags.push(0); eids.push(recv_e) }
   if r_is_ref:
    for di..st.deps.len:
     d=st.deps[di]
-    if d.place==pk && d.kind==1 { keys.push(d.target); grps.push(g); muts.push(if rm: 1 else: 0); idx_tags.push(0); eids.push(recv_e) }
+    if d.place==pk && dep_physical(d) && d.kind==1 { keys.push(d.target); grps.push(g); muts.push(if rm: 1 else: 0); idx_tags.push(0); eids.push(recv_e) }
   if recv_e!=NO:
    nmuts.clear(); collect_nested_muts(sm, cfg.fn_id, st, sum, recv_e, 0, &nmuts)
    for ni..nmuts.len { keys.push(nmuts[ni]); grps.push(g); muts.push(1); idx_tags.push(0); eids.push(NO) }
@@ -237,38 +308,38 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
   for ni..nmuts.len { keys.push(nmuts[ni]); grps.push(g); muts.push(1); idx_tags.push(0); eids.push(NO) }
   if at==NO || (at>=T_BOOL && at<=T_F64) { g++; continue }
   pi=safety_util.arg_to_param(sm, eid, i); bit=_slot_bit(pi+1)
-  pt=if (cei.rk in RK_FN,RK_METHOD) && cei.r1<sm.fns.len && pi<sm.fns[cei.r1].par_n: sm.fparams[sm.fns[cei.r1].par_s+pi].ty else: at
-  am=(cs.mut_p & bit)!=0 || (cs.scalar_mut & bit)!=0 || (cs.close_p & bit)!=0 || (_is_owning_ty(sm, at) && _is_owning_ty(sm, pt))
+  pt0=call_param_ty(sm, eid, pi); pt=if pt0!=NO: pt0 else: at
+  if pt0!=NO && pt!=T_ERR && !_is_view_ty(sm, pt) && !_is_owning_ty(sm, pt) { g++; continue }
+  am=((cs.mut_p | cs.scalar_mut | cs.close_p) & bit)!=0 || (_is_owning_ty(sm, at) && _is_owning_ty(sm, pt))
   if !am && pt<sm.tys.len && ((sm.tys[pt].kind in K_PTR,K_SLICE && !sm.tys[pt].flag) || sm.tys[pt].kind==K_BYTES): am=true
-  if !am && pt==at && sm.tys[at].kind in K_PTR,K_SLICE && !sm.tys[at].flag: am=true
-  if !am && pt==at && sm.tys[at].kind==K_BYTES: am=true
+  if !am && pt==at && ((sm.tys[at].kind in K_PTR,K_SLICE && !sm.tys[at].flag) || sm.tys[at].kind==K_BYTES): am=true
   if is_arena_ty(sm, at): am=false
-  if _is_const_ptr_only_arg(sm, at, pt): am=false
+  if _is_const_ptr_only_arg(sm, pt): am=false
   a_is_ref=sm.tys[at].kind in K_PTR,K_SLICE,K_STR,K_BYTES,K_ARRAY
-  it=_const_elem_tag(sm, ae)
-  ak=place_key(cfg, av)
-  apk=expr_place_key(sm, cfg.fn_id, ae)
-  // If `ae` is a pointer-typed struct field (`sm.ctx`), it points to a separate object, not `sm`.
-  if apk!=NO && sm.ctx.exprs[ae].kind==EK_FIELD && sm.tys[at].kind==K_PTR: apk=NO
-  if apk!=NO:
-   keys.push(apk); grps.push(g); muts.push(if am: 1 else: 0); idx_tags.push(it); eids.push(ae)
-  elif ak!=NO && key_root_kind(ak)!=SC_ROOT_TEMP && !(sm.ctx.exprs[ae].kind==EK_FIELD && sm.tys[at].kind==K_PTR):
-   keys.push(ak); grps.push(g); muts.push(if am: 1 else: 0); idx_tags.push(it); eids.push(ae)
-  // Propagate deps for refs AND for structs containing borrowed pointers (`&h` where `h = Holder{p=&v[0]}`).
-  // When `am` is true on a struct whose ONLY mutation is a scalar field (`cs.scalar_mut` without `cs.mut_p`),
-  // its transitive pointer deps are read-only (`dep_m = 0`), preventing false E132 on `ok_mut_view(&w, &v)`!
-  dep_m=if am && (cs.mut_p & bit)!=0: 1 as byte elif am && (cs.scalar_mut & bit)!=0 && (cs.mut_p & bit)==0 && (cs.close_p & bit)==0: 0 as byte elif am: 1 as byte else: 0 as byte
-  if a_is_ref || (at<sm.ty_flags.len && (sm.ty_flags[at] & safety_flags.ESCAPE)!=0):
+  it=_const_elem_tag(sm, ae); ak=place_key(cfg, av); apk=expr_place_key(sm, cfg.fn_id, ae)
+  is_non_own_str_fld=(sm.ctx.exprs[ae].kind==EK_FIELD && sm.tys[at].kind==K_STR && sm.ctx.exprs[ae].a<sm.einfo.len && !_is_owning_ty(sm, sm.einfo[sm.ctx.exprs[ae].a].ty)) || (sm.ctx.exprs[ae].kind==EK_INDEX && sm.tys[at].kind==K_STR && sm.ctx.exprs[ae].a<sm.einfo.len && sm.einfo[sm.ctx.exprs[ae].a].ty<sm.tys.len && sm.tys[sm.einfo[sm.ctx.exprs[ae].a].ty].kind==K_SLICE)
+  ptr_fld=apk!=NO && sm.ctx.exprs[ae].kind==EK_FIELD && sm.tys[at].kind==K_PTR
+  if ptr_fld: apk=NO
+  if !ptr_fld && !is_non_own_str_fld:
+   if apk!=NO:
+    keys.push(apk); grps.push(g); muts.push(if am: 1 else: 0); idx_tags.push(it); eids.push(ae)
+   elif ak!=NO && key_root_kind(ak)!=SC_ROOT_TEMP:
+    keys.push(ak); grps.push(g); muts.push(if am: 1 else: 0); idx_tags.push(it); eids.push(ae)
+  dep_m=if am && !((cs.scalar_mut & bit)!=0 && ((cs.mut_p | cs.close_p) & bit)==0): 1 as byte else: 0 as byte
+  if a_is_ref || _is_view_ty(sm, at):
+   ak_ro=if ak!=NO: key_root_only(ak) else: NO
+   apk_ro=if apk!=NO: key_root_only(apk) else: NO
    for di..st.deps.len:
     d=st.deps[di]
-    if (d.place==ak || (apk!=NO && d.place==apk)) && d.kind!=3:
+    hit=d.place==ak || (apk!=NO && d.place==apk) || (ak!=NO && key_field_tag(ak)==0 && key_root_only(d.place)==ak_ro) || (apk!=NO && key_field_tag(apk)==0 && key_root_only(d.place)==apk_ro)
+    if hit && dep_physical(d):
      dm=if d.kind==0 && dep_m!=0 && sm.tys[at].kind==K_PTR && sm.tys[sm.tys[at].a].kind==K_STRUCT: 0 as byte else: dep_m
      keys.push(d.target); grps.push(g); muts.push(dm); idx_tags.push(it); eids.push(ae)
      for dj..st.deps.len:
       d2=st.deps[dj]
-      if d2.place==d.target && d2.kind!=3:
+      if (d2.place==d.target || (key_field_tag(d.target)==0 && key_root_only(d2.place)==key_root_only(d.target))) && dep_physical(d2):
        keys.push(d2.target); grps.push(g); muts.push(dm); idx_tags.push(it); eids.push(ae)
-  if sm.ctx.exprs[ae].kind in EK_ARRAY,EK_STRUCT:
+  if sm.ctx.exprs[ae].kind in EK_ARRAY,EK_STRUCT,EK_CALL:
    _push_expr_borrows(sm, cfg.fn_id, st, g, ae, am, &keys, &grps, &idx_tags, &eids, &muts, 0)
   g++
  if has_glob_mut:
@@ -277,7 +348,6 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
     keys.push(((SC_ROOT_GLOBAL as uint)<<56) | gi); grps.push(g); muts.push(1); idx_tags.push(0); eids.push(NO)
  _has_conflict(sm, cfg.fn_id, st, dynamic, &keys, &grps, &idx_tags, &eids, &muts)
 
-/// Check E132 sibling aliasing inside struct/array literals (`Q{a=&x b=&x}`, `P{s=v.as_slice() k=grow(&v)}`, `[&x, &x]`).
 check_lit_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, eid uint) bool uses alloc:
  if eid==NO || eid>=sm.ctx.exprs.len: return false
  ex=sm.ctx.exprs[eid]; is_st=ex.kind==EK_STRUCT
@@ -294,11 +364,12 @@ check_lit_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *
   ft=if is_st: struct_field(sm, sm.einfo[eid].ty, sm.ctx.lfields[ex.b+i], i) else: array_elem(sm, sm.einfo[eid].ty)
   et=sm.einfo[e].ty
   if et==NO || (et>=T_BOOL && et<=T_F64): continue
-  is_m=if ft!=NO && ft<sm.tys.len: ((sm.tys[ft].kind in K_PTR,K_SLICE && !sm.tys[ft].flag) || sm.tys[ft].kind==K_BYTES) else: (et<sm.tys.len && ((sm.tys[et].kind in K_PTR,K_SLICE && !sm.tys[et].flag) || sm.tys[et].kind==K_BYTES))
+  if ft!=NO && ft!=T_ERR && !_is_view_ty(sm, ft) && !_is_owning_ty(sm, ft): continue
+  eff_t=if ft!=NO && ft<sm.tys.len: ft else: et
+  is_m=eff_t<sm.tys.len && (((sm.tys[eff_t].kind in K_PTR,K_SLICE) && !sm.tys[eff_t].flag) || sm.tys[eff_t].kind==K_BYTES)
   _push_expr_borrows(sm, cfg.fn_id, st, i, e, is_m, &keys, &grps, &idx_tags, &eids, &muts, 0)
  _has_conflict(sm, cfg.fn_id, st, false, &keys, &grps, &idx_tags, &eids, &muts)
 
-/// Check E132 when RHS of assignment or index/slice expression mutates the LHS/base (`v[0] = grow(&v)`, `*gp(&v) = grow(&v)`, `v[grow(&v)]`).
 check_lhs_rhs_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, dst_pid, rhs_eid uint) bool uses alloc:
  if dst_pid==NO || dst_pid>=cfg.places.len || rhs_eid==NO: return false
  p=cfg.places[dst_pid]
@@ -308,20 +379,15 @@ check_lhs_rhs_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum con
  if key_root_kind(lrk)!=SC_ROOT_TEMP: lkeys.push(lpk)
  for di..st.deps.len:
   d=st.deps[di]
-  if (d.place==lpk || d.place==lrk) && d.kind!=3:
+  if (d.place==lpk || d.place==lrk) && dep_physical(d):
    lkeys.push(d.target)
-   for dj..st.deps.len:
-    d2=st.deps[dj]
-    if d2.place==d.target && d2.kind!=3: lkeys.push(d2.target)
+   for dj..st.deps.len { d2=st.deps[dj]; if d2.place==d.target && dep_physical(d2): lkeys.push(d2.target) }
  if lkeys.len==0: return false
  use rmuts=vec.new<uint>()
  collect_nested_muts(sm, cfg.fn_id, st, sum, rhs_eid, 0, &rmuts)
- for i..lkeys.len:
-  for j..rmuts.len:
-   if keys_overlap(lkeys[i], rmuts[j]): return true
+ for i..lkeys.len { for j..rmuts.len { if keys_overlap(lkeys[i], rmuts[j]): return true } }
  false
 
-/// Check E132 on index/slice expressions where the index/bound subexpression mutates the base (`v[grow(&v)]`, `v.as_slice()[grow(&v)..1]`).
 check_index_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, base_pid, base_eid, idx_eid uint) bool uses alloc:
  if idx_eid==NO || idx_eid>=sm.ctx.exprs.len: return false
  use rmuts=vec.new<uint>()
@@ -334,12 +400,8 @@ check_index_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const
  if bpk!=NO: lkeys.push(bpk)
  for di..st.deps.len:
   d=st.deps[di]
-  if (d.place==bk || d.place==brk || (bpk!=NO && d.place==bpk)) && d.kind!=3:
+  if (d.place==bk || d.place==brk || (bpk!=NO && d.place==bpk)) && dep_physical(d):
    lkeys.push(d.target)
-   for dj..st.deps.len:
-    d2=st.deps[dj]
-    if d2.place==d.target && d2.kind!=3: lkeys.push(d2.target)
- for i..lkeys.len:
-  for j..rmuts.len:
-   if keys_overlap(lkeys[i], rmuts[j]): return true
+   for dj..st.deps.len { d2=st.deps[dj]; if d2.place==d.target && dep_physical(d2): lkeys.push(d2.target) }
+ for i..lkeys.len { for j..rmuts.len { if keys_overlap(lkeys[i], rmuts[j]): return true } }
  false

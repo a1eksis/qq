@@ -1,0 +1,287 @@
+/// Field-mask, receiver-storage, param-0, and bounded store-path helpers for Safety CFG summaries.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*
+import safety_util; import std/vec
+
+pkg struct SumMask:
+ b, a, sf, sa, p0f uint
+
+pkg sum_join(x, y SumMask) SumMask:
+ SumMask{b=x.b|y.b a=x.a|y.a sf=x.sf|y.sf sa=x.sa|y.sa p0f=x.p0f|y.p0f}
+
+pkg sum_self() SumMask: SumMask{b=1 sf=1<<63 sa=1<<63}
+
+pkg struct SumWalk:
+ sm *Sema
+ sum *ScfgSum
+ non_own_recv const *Vec<byte>
+ fid uint
+ loc Vec<SumMask>
+ cur ScfgFnSum
+ has_calls bool
+ changed bool
+
+pkg SumWalk.close() uses alloc { loc.close() }
+
+pkg has_receiver(w *SumWalk) bool: w.sm.fns[w.fid].recv!=NO
+
+pkg is_receiver_ident(w *SumWalk, eid uint) bool:
+ eid!=NO && eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_SELF && has_receiver(w)
+
+pkg is_param0_ident(w *SumWalk, eid uint) bool:
+ eid!=NO && eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind==EK_IDENT && eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_LOCAL && w.sm.einfo[eid].r1==0 && w.sm.fns[w.fid].par_n>0
+
+pkg is_direct_param(w *SumWalk, eid uint) bool:
+ if eid==NO || eid>=w.sm.ctx.exprs.len: return false
+ ex=w.sm.ctx.exprs[eid]; ei=w.sm.einfo[eid]
+ if ex.kind==EK_ADDROF: return is_direct_param(w, ex.a)
+ if ex.kind==EK_IDENT:
+  return ei.rk==RK_SELF || (ei.rk==RK_LOCAL && ei.r1<w.sm.fns[w.fid].par_n)
+ false
+
+pkg global_root_bit(sm *Sema, eid uint) uint:
+ cur=eid
+ for _..12:
+  if cur==NO || cur>=sm.ctx.exprs.len: return 0
+  ex=sm.ctx.exprs[cur]; k=ex.kind
+  if k in EK_FIELD,EK_DEREF,EK_ADDROF,EK_INDEX,EK_SLICE,EK_TRY { cur=ex.a; continue }
+  if k==EK_CAST { cur=ex.b; continue }
+  if k==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_GLOBAL:
+   gid=sm.einfo[cur].r1
+   return if gid<63: 1<<gid else: 1<<63
+  return 0
+ 0
+
+pkg self_field_root(w *SumWalk, eid uint) uint:
+ sm=w.sm; cur=eid
+ for _..12:
+  if cur==NO || cur>=sm.ctx.exprs.len || cur>=sm.einfo.len: return NO
+  ex=sm.ctx.exprs[cur]; ei=sm.einfo[cur]; k=ex.kind
+  if k==EK_IDENT && ei.rk==RK_SELF_FIELD: return ei.r2
+  if k==EK_FIELD:
+   if is_receiver_ident(w, ex.a): return ei.r2
+   cur=ex.a; continue
+  if k in EK_ADDROF,EK_DEREF,EK_INDEX,EK_SLICE,EK_TRY { cur=ex.a; continue }
+  if k==EK_CAST { cur=ex.b; continue }
+  if k==EK_CALL && ex.a<sm.ctx.exprs.len && sm.ctx.exprs[ex.a].kind==EK_FIELD { cur=sm.ctx.exprs[ex.a].a; continue }
+  return NO
+ NO
+
+pkg mark_self_mut(w *SumWalk, eid uint):
+ sf=self_field_root(w, eid)
+ w.cur.mut_self_fmask|=if sf!=NO && sf<63: 1<<sf else: 1<<63
+
+pkg mark_self_scalar(w *SumWalk, eid uint):
+ sf=self_field_root(w, eid)
+ w.cur.scalar_self_fmask|=if sf!=NO && sf<63: 1<<sf else: 1<<63
+
+pkg field_mask(val SumMask, field uint) SumMask:
+ out=val
+ if (out.b & 2)!=0: out.p0f=1<<63
+ if (out.b & 1)==0: return out
+ if (out.sf & (1<<63))!=0:
+  out.sf=if field<63: 1<<field else: 1<<63
+ out.sa=0; out
+
+_recv_address(w *SumWalk, eid, depth uint) int:
+ // Returns 1=true (receiver storage), 0=false (external), -1=unknown.
+ if depth>=32 || eid==NO || eid>=w.sm.ctx.exprs.len: return -1
+ sm=w.sm; ex=sm.ctx.exprs[eid]; k=ex.kind
+ if k==EK_FIELD:
+  if ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_PTR:
+   return _recv_pointer(w, ex.a, depth+1)
+  return _recv_address(w, ex.a, depth+1)
+ if k==EK_INDEX:
+  if ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_ARRAY:
+   return _recv_address(w, ex.a, depth+1)
+  return _recv_pointer(w, ex.a, depth+1)
+ if k==EK_DEREF: return _recv_pointer(w, ex.a, depth+1)
+ if k==EK_CAST && eid<sm.einfo.len && ex.b<sm.einfo.len && sm.einfo[eid].ty==sm.einfo[ex.b].ty:
+  return _recv_address(w, ex.b, depth+1)
+ if k==EK_IDENT: return 1
+ -1
+
+_recv_pointer(w *SumWalk, eid, depth uint) int:
+ if depth>=32 || eid==NO || eid>=w.sm.ctx.exprs.len: return -1
+ sm=w.sm; ex=sm.ctx.exprs[eid]; k=ex.kind
+ if k==EK_IDENT:
+  ei=sm.einfo[eid]
+  if is_receiver_ident(w, eid): return 1
+  if ei.rk==RK_LOCAL && ei.r1<w.loc.len:
+   v=w.loc[ei.r1]
+   if v.sa!=0: return 1
+   if (v.b & 1)!=0 && (v.sf & (1<<63))!=0: return -1
+   return 0
+  if ei.rk==RK_SELF_FIELD: return 0
+  return -1
+ if k==EK_ADDROF: return _recv_address(w, ex.a, depth+1)
+ if k==EK_DEREF:
+  if ex.a<sm.ctx.exprs.len && sm.ctx.exprs[ex.a].kind==EK_ADDROF:
+   return _recv_pointer(w, sm.ctx.exprs[ex.a].a, depth+1)
+  return -1
+ if k==EK_CAST && eid<sm.einfo.len && ex.b<sm.einfo.len && sm.einfo[eid].ty==sm.einfo[ex.b].ty:
+  return _recv_pointer(w, ex.b, depth+1)
+ if k==EK_SLICE:
+  if ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_ARRAY:
+   return _recv_address(w, ex.a, depth+1)
+  return _recv_pointer(w, ex.a, depth+1)
+ if k==EK_TRY: return _recv_pointer(w, ex.a, depth+1)
+ if k in EK_FIELD,EK_INDEX: return 0
+ -1
+
+pkg anchor_receiver(w *SumWalk, eid uint, val SumMask, is_ptr bool) SumMask:
+ out=val
+ st=if is_ptr: _recv_pointer(w, eid, 0) else: _recv_address(w, eid, 0)
+ if st!=0: out.sa|=out.sf
+ out
+
+pkg store_path(w *SumWalk, eid, slot uint) uint:
+ sm=w.sm; fields uint[6]; len=0; deref=false; cur=eid
+ for _..16:
+  if cur==NO || cur>=sm.ctx.exprs.len: return NO
+  ex=sm.ctx.exprs[cur]; ei=sm.einfo[cur]; k=ex.kind
+  if k==EK_FIELD:
+   if ei.r2>=31 || len>=6: return NO
+   fields[len]=ei.r2; len++; cur=ex.a; continue
+  if k==EK_ADDROF { cur=ex.a; continue }
+  if k==EK_DEREF && !deref && ex.a<sm.ctx.exprs.len && sm.ctx.exprs[ex.a].kind==EK_IDENT:
+   deref=true; cur=ex.a; continue
+  if k==EK_CAST && sm.einfo[cur].ty==sm.einfo[ex.b].ty { cur=ex.b; continue }
+  if k==EK_IDENT:
+   ok_r=false
+   if ei.rk==RK_SELF_FIELD && slot==0 && has_receiver(w):
+    if ei.r2>=31 || len>=6: return NO
+    fields[len]=ei.r2; len++; ok_r=true
+   elif ei.rk==RK_SELF && slot==0 && has_receiver(w): ok_r=true
+   elif ei.rk==RK_LOCAL && slot>0 && slot-1<w.sm.fns[w.fid].par_n && ei.r1==slot-1: ok_r=true
+   if !ok_r: return NO
+   tag=0; i=len
+   while i>0:
+    i--; nxt=(tag * 31) + fields[i] + 1
+    if nxt>MAX_STORE_PATH: return NO
+    tag=nxt
+   return tag
+  return NO
+ NO
+
+_inline_param0_path(w *SumWalk, eid uint) bool:
+ sm=w.sm; cur=eid
+ for _..16:
+  if cur==NO || cur>=sm.ctx.exprs.len: return false
+  ex=sm.ctx.exprs[cur]; k=ex.kind
+  if k==EK_FIELD:
+   if ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_PTR:
+    return is_param0_ident(w, ex.a)
+   cur=ex.a; continue
+  if k==EK_ADDROF { cur=ex.a; continue }
+  if k==EK_CAST && cur<sm.einfo.len && ex.b<sm.einfo.len && sm.einfo[cur].ty==sm.einfo[ex.b].ty { cur=ex.b; continue }
+  return false
+ false
+
+pkg param0_fields(w *SumWalk, eid uint) uint:
+ pb=decode_path(store_path(w, eid, 1))
+ if pb.ok && pb.len>0 && _inline_param0_path(w, eid):
+  f0=pb.fields[0]; if f0<63: 1<<f0 else: 1<<63
+ else: 0
+
+pkg mark_param0_mut(w *SumWalk, eid uint):
+ cur=eid
+ for _..16:
+  if cur<w.sm.ctx.exprs.len && w.sm.ctx.exprs[cur].kind==EK_CALL:
+   ce=w.sm.ctx.exprs[w.sm.ctx.exprs[cur].a]
+   if ce.kind==EK_FIELD { cur=ce.a; continue }
+  break
+ pf=param0_fields(w, cur)
+ w.cur.mut_p0_fmask|=if pf!=0: pf else: 1<<63
+
+pkg param0_address(w *SumWalk, eid uint) uint:
+ sm=w.sm
+ if eid==NO || eid>=sm.ctx.exprs.len || sm.ctx.exprs[eid].kind!=EK_FIELD: return 1<<63
+ ex=sm.ctx.exprs[eid]
+ if !is_param0_ident(w, ex.a) || ex.a>=sm.einfo.len || sm.einfo[ex.a].ty>=sm.tys.len || sm.tys[sm.einfo[ex.a].ty].kind!=K_PTR:
+  return 1<<63
+ f=sm.einfo[eid].r2
+ if f<63: 1<<f else: 1<<63
+
+_source_path(w *SumWalk, eid, slot, suffix uint) uint:
+ sm=w.sm; cur=eid
+ for _..16:
+  if cur==NO || cur>=sm.ctx.exprs.len: return NO
+  ex=sm.ctx.exprs[cur]; k=ex.kind
+  if k==EK_FIELD:
+   if ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_PTR && sm.ctx.exprs[ex.a].kind!=EK_IDENT:
+    return NO
+   cur=ex.a; continue
+  if k==EK_ADDROF && cur==eid && suffix!=0 { cur=ex.a; continue }
+  if k==EK_CAST && cur<sm.einfo.len && ex.b<sm.einfo.len && sm.einfo[cur].ty==sm.einfo[ex.b].ty { cur=ex.b; continue }
+  if k==EK_IDENT: return compose_path(store_path(w, eid, slot), suffix)
+  return NO
+ NO
+
+_sibling_source(w *SumWalk, slot, dst_path, lhs uint, inherited bool, rhs, rhs_sfx uint, rhs_borrow bool, out_path *uint, out_borrow *bool) bool:
+ sm=w.sm
+ if dst_path==NO || dst_path<=31 || rhs==NO: return false
+ if !inherited:
+  if lhs==NO || lhs>=sm.ctx.exprs.len || sm.ctx.exprs[lhs].kind!=EK_FIELD: return false
+  lb=sm.ctx.exprs[lhs].a
+  if lb>=sm.einfo.len || sm.einfo[lb].ty>=sm.tys.len || sm.tys[sm.einfo[lb].ty].kind!=K_PTR: return false
+ rex=sm.ctx.exprs[rhs]; src=rhs; brw=rhs_borrow
+ if rex.kind==EK_ADDROF && rhs_sfx==0 { src=rex.a; brw=true }
+ elif rex.kind==EK_SLICE && rex.a<sm.einfo.len && sm.einfo[rex.a].ty<sm.tys.len && sm.tys[sm.einfo[rex.a].ty].kind==K_ARRAY { src=rex.a; brw=true }
+ elif rex.kind==EK_CALL && rhs_sfx==0:
+  ce=sm.ctx.exprs[rex.a]
+  if ce.kind!=EK_FIELD: return false
+  cs=call_summary(sm, w.sum, rhs)
+  if cs.ret_b!=1 || cs.ret_a!=0 || cs.ret_all || !(is_owns_ty(sm, sm.einfo[ce.a].ty) || cs.ret_self_anchor!=0): return false
+  src=ce.a; brw=true
+ p=compose_path(store_path(w, src, slot), rhs_sfx)
+ if p==NO || p==0 || p==dst_path: return false
+ *out_path=p; *out_borrow=brw; true
+
+pkg add_store_edges(w *SumWalk, dst, src SumMask, lhs, suffix, rhs, rhs_sfx uint, rhs_borrow bool) uses alloc:
+ dm=dst.b | dst.a; sm0=src.b | src.a
+ if dm==0 || sm0==0: return
+ for d..64:
+  if (dm & (1<<d))==0: continue
+  def_p=if d==0 && has_receiver(w): 0 else: NO
+  pref=if lhs!=NO: store_path(w, lhs, d) else: def_p
+  dp=compose_path(pref, suffix)
+  for s..64:
+   if (sm0 & (1<<s))==0: continue
+   sp=NO; brw=false
+   if s==d:
+    if !_sibling_source(w, s, dp, lhs, suffix!=0, rhs, rhs_sfx, rhs_borrow, &sp, &brw): continue
+   else:
+    sp=if rhs!=NO: _source_path(w, rhs, s, rhs_sfx) else: NO
+   if add_store_edge(w.sum, w.fid, d, s, dp, sp, brw): w.changed=true
+
+pkg is_scalar_storage_dst(sm *Sema, eid uint) bool:
+ cur=eid
+ for _..16:
+  if cur==NO || cur>=sm.ctx.exprs.len: return false
+  ex=sm.ctx.exprs[cur]
+  if ex.kind==EK_BINARY || ex.kind==EK_CAST { cur=ex.b; continue }
+  if ex.kind==EK_FIELD && ex.s=="ptr":
+   if ex.a>=sm.einfo.len: return false
+   vb=sm.vec_buf_elem(sm.einfo[ex.a].ty)
+   return vb!=NO && !is_view_ty(sm, vb)
+  if ex.kind==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_SELF_FIELD && sm.einfo[cur].r2==0:
+   sid=sm.einfo[cur].r1
+   if sid>=sm.structs.len: return false
+   s0=sm.structs[sid]; mn=safety_util.std_short_name(sm.ctx, s0.module)
+   ok_c=(mn=="str" && s0.name=="Buf") || (mn=="vec" && s0.is_mono && s0.orig_name=="Vec" && s0.orig_n==1)
+   if !ok_c: return false
+   ty=sm.einfo[cur].ty
+   return ty<sm.tys.len && sm.tys[ty].kind==K_PTR && !is_view_ty(sm, sm.tys[ty].a)
+  return false
+ false
+
+pkg memcpy_copies_views(sm *Sema, dst_eid, src_eid uint) bool:
+ if !is_scalar_storage_dst(sm, dst_eid): return true
+ cur=src_eid
+ for _..16:
+  if cur!=NO && cur<sm.ctx.exprs.len && sm.ctx.exprs[cur].kind==EK_CAST: cur=sm.ctx.exprs[cur].b
+  else: break
+ if cur==NO || cur>=sm.einfo.len: return true
+ ty=sm.einfo[cur].ty
+ if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: return is_view_ty(sm, sm.tys[ty].a)
+ true

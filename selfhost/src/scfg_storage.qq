@@ -1,0 +1,192 @@
+/// Track partial cleanup of embedded owning values in indexed storage.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_alias.*
+import std/vec
+
+/// Encoded step in `ScfgState.pc_steps`:
+/// bit 63 set = Field(val & 0x7fffffff), 0 = unknown Index, n+1 = constant Index(n).
+_STEP_FIELD = (1 as uint) << 63
+
+pkg struct StorageHit:
+ owner uint
+ st_place uint // pid + 1
+ st_tail uint
+
+_is_ptr_expr(sm *Sema, eid uint) bool:
+ eid!=NO && eid<sm.einfo.len && sm.einfo[eid].ty<sm.tys.len && sm.tys[sm.einfo[eid].ty].kind==K_PTR
+
+_append_fields(sm *Sema, cfg const *Scfg, st_pl, st_tail, ps_s, ps_n uint, out_tail *uint) bool:
+ tail=st_tail
+ for i in ps_s..ps_s+ps_n:
+  p=cfg.projections[i]
+  if p.kind==SC_PROJ_DEREF: continue
+  if p.kind==SC_PROJ_FIELD && p.value<31 && !_is_ptr_expr(sm, p.origin_expr):
+   nxt=(tail * 31) + p.value + 1
+   if nxt>0x0fffffff: return false
+   tail=nxt
+  else: return false
+ *out_tail=tail; true
+
+_root_expr(cfg const *Scfg, root uint) uint:
+ for i..cfg.ops.len:
+  o=cfg.ops[i]
+  if o.origin_expr==NO: continue
+  if o.place!=NO && o.place<cfg.places.len && cfg.places[o.place].projection_n==0 && place_key(cfg, o.place)==root:
+   return o.origin_expr
+  if o.src!=NO && o.src<cfg.places.len && cfg.places[o.src].projection_n==0 && place_key(cfg, o.src)==root:
+   return o.origin_expr
+ NO
+
+pkg storage_references(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, out *Vec<StorageHit>) uses alloc:
+ out.clear()
+ if pid==NO || pid>=cfg.places.len: return
+ root=root_key(cfg, pid)
+ if root==NO: return
+ pl=cfg.places[pid]; ps_s=pl.projection_s; ps_n=pl.projection_n
+ has_idx=false
+ for i in ps_s..ps_s+ps_n { if cfg.projections[i].kind==SC_PROJ_INDEX { has_idx=true; break } }
+ has_st=false
+ if !has_idx:
+  for i..st.deps.len { if st.deps[i].storage_place!=0 { has_st=true; break } }
+  if !has_st: return
+ prefix=root
+ use found=vec.new<StorageHit>()
+ for i in 0..ps_n+1:
+  expr=if i>0: cfg.projections[ps_s+i-1].origin_expr else: NO
+  if i==0:
+   if ps_n>0:
+    expr=cfg.projections[ps_s].origin_expr
+    for _..64:
+     if expr==NO || expr>=sm.ctx.exprs.len: break
+     ex=sm.ctx.exprs[expr]
+     if ex.kind in EK_FIELD,EK_INDEX,EK_DEREF: expr=ex.a
+     else: break
+   if expr==NO: expr=_root_expr(cfg, root)
+  is_ptr=_is_ptr_expr(sm, expr)
+  if is_ptr:
+   use matches=vec.new<StorageHit>()
+   for di..st.deps.len:
+    d=st.deps[di]
+    if d.place==prefix && dep_physical(d) && d.gen==0 && d.storage_place!=0:
+     nt=0
+     if _append_fields(sm, cfg, d.storage_place, d.storage_tail, ps_s+i, ps_n-i, &nt):
+      matches.push(StorageHit{owner=key_root_only(d.target) st_place=d.storage_place st_tail=nt})
+   if matches.len>0:
+    found.clear()
+    for mi..matches.len: found.push(matches[mi])
+  if i<ps_n:
+   p=cfg.projections[ps_s+i]
+   if p.kind==SC_PROJ_FIELD: prefix=compose_field_key(prefix, p.value)
+   elif p.kind!=SC_PROJ_DEREF: break
+ if found.len>0:
+  for fi..found.len:
+   h=found[fi]; dup=false
+   for oi..out.len { if out[oi].owner==h.owner && out[oi].st_place==h.st_place && out[oi].st_tail==h.st_tail { dup=true; break } }
+   if !dup: out.push(h)
+  return
+ idx_cnt=0; idx_pos=NO
+ for i in ps_s..ps_s+ps_n:
+  p=cfg.projections[i]
+  if p.kind==SC_PROJ_INDEX { idx_cnt++; idx_pos=i }
+  elif p.kind==SC_PROJ_DEREF || (p.kind==SC_PROJ_FIELD && _is_ptr_expr(sm, p.origin_expr)): return
+ if idx_cnt!=1 || idx_pos==NO: return
+ ie=cfg.projections[idx_pos].origin_expr
+ if ie==NO || ie>=sm.ctx.exprs.len || sm.ctx.exprs[ie].kind!=EK_INDEX || _is_ptr_expr(sm, ie): return
+ base=sm.ctx.exprs[ie].a
+ if base>=sm.einfo.len: return
+ ty=sm.einfo[base].ty
+ if ty>=sm.tys.len || (sm.tys[ty].kind!=K_ARRAY && sm.vec_buf_elem(ty)==NO): return
+ cur=base
+ for _..64:
+  if cur>=sm.ctx.exprs.len || sm.ctx.exprs[cur].kind!=EK_FIELD: break
+  cur=sm.ctx.exprs[cur].a
+ if cur<sm.einfo.len && sm.einfo[cur].ty<sm.tys.len && (sm.tys[sm.einfo[cur].ty].kind in K_PTR,K_SLICE): return
+ out.push(StorageHit{owner=root st_place=pid+1 st_tail=0})
+
+_storage_path(sm *Sema, cfg const *Scfg, st_pl, st_tail uint, out *Vec<uint>) uses alloc:
+ out.clear()
+ if st_pl==0 || st_pl-1>=cfg.places.len: return
+ p=cfg.places[st_pl-1]
+ for i in p.projection_s..p.projection_s+p.projection_n:
+  pr=cfg.projections[i]
+  if pr.kind==SC_PROJ_FIELD: out.push(_STEP_FIELD | pr.value)
+  elif pr.kind==SC_PROJ_INDEX:
+   iv=pr.value
+   if iv<sm.ctx.exprs.len && sm.ctx.exprs[iv].kind==EK_INT: out.push(sm.ctx.exprs[iv].ival + 1)
+   else: out.push(0)
+ sfx uint[8]; slen=0; tag=st_tail
+ while tag!=0 && slen<8 { sfx[slen]=(tag - 1) % 31; tag=(tag - 1) / 31; slen++ }
+ k=slen
+ while k>0 { k--; out.push(_STEP_FIELD | sfx[k]) }
+
+_step_match(a, b uint) bool:
+ af=(a & _STEP_FIELD)!=0; bf=(b & _STEP_FIELD)!=0
+ if af && bf: return a==b
+ if !af && !bf: return a==0 || b==0 || a==b
+ false
+
+_path_prefix_vecs(a const *Vec<uint>, a_s, a_n uint, b const *Vec<uint>, b_s, b_n uint) bool:
+ if a_n>b_n: return false
+ for i..a_n { if !_step_match(a[a_s+i], b[b_s+i]): return false }
+ true
+
+pkg storage_closed_target(st const *ScfgState, key uint, out_sp *ScfgSpan) bool uses alloc:
+ if key==NO || st.partial_closed.len==0: return false
+ use fields=vec.new<uint>()
+ tag=key_field_tag(key); tmp uint[8]; n=0
+ while tag!=0 && n<8 { tmp[n]=(tag - 1) % 31; tag=(tag - 1) / 31; n++ }
+ while n>0 { n--; fields.push(_STEP_FIELD | tmp[n]) }
+ ro=key_root_only(key); wild=(key & (1 << 52))!=0
+ for i..st.partial_closed.len:
+  e=st.partial_closed[i]
+  if e.owner==ro && (wild || _path_prefix_vecs(&fields, 0, fields.len, &st.pc_steps, e.path_s, e.path_n)):
+   *out_sp=e.span; return true
+ false
+
+pkg storage_bind(st *ScfgState, dst uint, refs const *Vec<StorageHit>) uses alloc:
+ if refs.len==0: return
+ use old=vec.with_cap<ScfgDep>(st.deps.len)
+ for i..st.deps.len: old.push(st.deps[i])
+ for ri..refs.len:
+  h=refs[ri]
+  use matching=vec.new<ScfgDep>()
+  for i..old.len:
+   d=old[i]
+   if d.place==dst && key_root_only(d.target)==h.owner: matching.push(d)
+  i=0
+  while i<st.deps.len:
+   d=st.deps[i]
+   if d.place==dst && key_root_only(d.target)==h.owner && d.storage_place==0:
+    last=st.deps.len-1; st.deps[i]=st.deps[last]; st.deps.truncate(last)
+   else: i++
+  if matching.len==0:
+   _=st.add_dep(dst, h.owner, 0, ScfgSpan{}, 1, 0, h.st_place, h.st_tail)
+  else:
+   for mi..matching.len:
+    d=matching[mi]
+    _=st.add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, h.st_place, h.st_tail)
+
+pkg storage_close(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) bool uses alloc:
+ use refs=vec.new<StorageHit>()
+ storage_references(sm, cfg, st, op.place, &refs)
+ if refs.len==0: return false
+ use path=vec.new<uint>()
+ for ri..refs.len:
+  h=refs[ri]
+  _storage_path(sm, cfg, h.st_place, h.st_tail, &path)
+  if emit && st.trust_depth==0:
+   for ei..st.partial_closed.len:
+    e=st.partial_closed[ei]
+    if e.owner==h.owner && (_path_prefix_vecs(&st.pc_steps, e.path_s, e.path_n, &path, 0, path.len) || _path_prefix_vecs(&path, 0, path.len, &st.pc_steps, e.path_s, e.path_n)):
+     emit_diag(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, h.owner, op.span, ScfgSpan{}, e.span); break
+  dup=false
+  for ei..st.partial_closed.len:
+   e=st.partial_closed[ei]
+   if e.owner==h.owner && e.path_n==path.len:
+    same=true
+    for k..path.len { if st.pc_steps[e.path_s+k]!=path[k] { same=false; break } }
+    if same { dup=true; break }
+  if !dup:
+   ps=st.pc_steps.len
+   for k..path.len: st.pc_steps.push(path[k])
+   st.partial_closed.push(ScfgPartialClose{owner=h.owner path_s=ps path_n=path.len span=op.span})
+ true

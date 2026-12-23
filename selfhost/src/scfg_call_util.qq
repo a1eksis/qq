@@ -1,0 +1,312 @@
+/// Receiver, parameter-0, and retained-store helpers for `SC_CALL` transfer in Safety CFG.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_alias.*; import scfg_ops.*
+import safety_flags; import safety_util; import std/vec
+
+_is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
+_is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
+
+pkg call_receiver_expr(sm *Sema, op ScfgOp) uint:
+ ce_id=call_callee_expr(sm, op.origin_expr)
+ if ce_id==NO || ce_id>=sm.ctx.exprs.len: return NO
+ ce=sm.ctx.exprs[ce_id]
+ if ce.kind==EK_FIELD: ce.a else: NO
+
+pkg receiver_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, out *Vec<uint>) uses alloc:
+ out.clear()
+ k0=place_key(cfg, op.place)
+ out.push(k0)
+ cur=call_receiver_expr(sm, op); is_ptr=false
+ for _..16:
+  if cur==NO || cur>=sm.ctx.exprs.len: break
+  if cur<sm.einfo.len && sm.einfo[cur].ty<sm.tys.len && sm.tys[sm.einfo[cur].ty].kind==K_PTR { is_ptr=true; break }
+  ex=sm.ctx.exprs[cur]
+  if ex.kind in EK_FIELD,EK_DEREF,EK_INDEX: cur=ex.a
+  elif ex.kind==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_WITH_FIELD { is_ptr=true; break }
+  else: break
+ if !is_ptr: return
+ start=0
+ for _..2:
+  end=out.len
+  for i in start..end:
+   k=out[i]; ro=key_root_only(k); exact=false
+   if k!=ro:
+    for di..st.deps.len { if st.deps[di].place==k { exact=true; break } }
+   for di..st.deps.len:
+    d=st.deps[di]
+    if !dep_physical(d) || (d.place!=k && (exact || d.place!=ro)): continue
+    tgt=if d.place==k: d.target else: copy_dep_place(k, d.target, ro)
+    if tgt==NO: tgt=d.target | (1 << 52)
+    if !safety_util.has_u(out, tgt): out.push(tgt)
+  start=end
+
+pkg mutate_incoming_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, arena bool) uses alloc:
+ re=call_receiver_expr(sm, op)
+ if re==NO || re>=sm.einfo.len: return
+ rty=sm.einfo[re].ty
+ if rty>=sm.tys.len || sm.tys[rty].kind!=K_PTR: return
+ inn=sm.tys[rty].a
+ if inn>=sm.tys.len || sm.tys[inn].kind!=K_STRUCT: return
+ sid=sm.tys[inn].a
+ efid=resolved_callee_fid(sm, op.origin_expr)
+ if efid==NO || efid>=sm.fns.len || sm.fns[efid].recv!=sid: return
+ ek=expr_place_key(sm, cfg.fn_id, re)
+ exc=if ek!=NO: ek else: place_key(cfg, op.place)
+ use rks=vec.new<uint>(); receiver_keys(sm, cfg, st, op, &rks)
+ nf=sm.structs[sid].f_n; lim=if nf<31: nf else: 31
+ for ri..rks.len:
+  k=rks[ri]
+  if key_root_kind(k)!=SC_ROOT_PARAM: continue
+  ro=key_root_only(k); exact=false
+  if k!=ro:
+   for di..st.deps.len { if st.deps[di].place==k { exact=true; break } }
+  has_sel=false
+  for di..st.deps.len:
+   d=st.deps[di]
+   if dep_physical(d) && (d.place==k || (!exact && d.place==ro)) { has_sel=true; break }
+  if has_sel: continue
+  for fi..lim:
+   fk=compose_field_key(k, fi)
+   if (fk & (1<<52))==0: st.invalidate_deps_on_except(fk, exc, op.span, arena)
+
+pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, cs ScfgFnSum, op ScfgOp, dst uint) bool uses alloc:
+ if cs.ret_self_fmask==0 || (cs.ret_self_fmask & (1<<63))!=0: return false
+ re=call_receiver_expr(sm, op)
+ if re==NO || re>=sm.einfo.len: return false
+ ty=sm.einfo[re].ty
+ if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: ty=sm.tys[ty].a
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT || _is_owning_ty(sm, ty): return false
+ si=sm.structs[sm.tys[ty].a]
+ use rks=vec.new<uint>(); receiver_keys(sm, cfg, st, op, &rks)
+ use pend=vec.new<ScfgDep>()
+ for ri..rks.len:
+  root=rks[ri]
+  for fi..63:
+   if (cs.ret_self_fmask & (1<<fi))==0 || fi>=si.f_n: continue
+   fk=compose_field_key(root, fi); copied=false
+   for di..st.deps.len:
+    d=st.deps[di]
+    if copy_dep_place(d.place, dst, fk)!=NO && d.target!=dst:
+     pend.push(ScfgDep{place=dst target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags & (~1) storage_place=d.storage_place storage_tail=d.storage_tail})
+     copied=true
+   if !copied:
+    for di..st.deps.len:
+     d=st.deps[di]
+     if d.place==root && (d.flags & 1)==0 && d.target!=dst:
+      pend.push(ScfgDep{place=dst target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags & (~1) storage_place=d.storage_place storage_tail=d.storage_tail})
+   is_lt=(cs.ret_self_anchor & (1<<fi))!=0
+   efl=if is_lt: 0 as byte else: 4 as byte
+   pend.push(ScfgDep{place=dst target=fk gen=0 origin=op.span kind=0 flags=efl})
+ for pi..pend.len { d=pend[pi]; _=st.add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
+ true
+
+pkg param_precise(sm *Sema, cfg const *Scfg, st const *ScfgState, src_pid, expr uint) bool uses alloc:
+ key=place_key(cfg, src_pid)
+ if key==NO || expr==NO || expr>=sm.einfo.len: return false
+ ty=sm.einfo[expr].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return false
+ actual=expr_place_key(sm, cfg.fn_id, expr)
+ use sdeps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, key, &sdeps)
+ seen=false
+ for i..sdeps.len:
+  d=sdeps[i]
+  if !dep_physical(d): continue
+  seen=true
+  if d.gen!=0 || (d.target & (1<<52))!=0: return false
+  if (d.flags & 1)!=0: continue
+  is_par=d.kind==0 && d.target==actual && key_root_only(actual)==actual && key_root_kind(actual)==SC_ROOT_PARAM && sm.ctx.exprs[expr].kind==EK_IDENT
+  if !is_par: return false
+  for oi..cfg.ops.len:
+   o=cfg.ops[oi]
+   if (o.kind in SC_ASSIGN,SC_COPY,SC_MOVE,SC_BORROW) && o.dst<cfg.places.len && cfg.places[o.dst].projection_n==0 && place_key(cfg, o.dst)==actual: return false
+ seen
+
+pkg param_returned(cfg const *Scfg, st *ScfgState, dst, src_pid, fields uint, kind byte, sp ScfgSpan) uses alloc:
+ key=place_key(cfg, src_pid)
+ use sdeps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, key, &sdeps)
+ use phys=vec.new<ScfgDep>()
+ for i..sdeps.len { if dep_physical(sdeps[i]): phys.push(sdeps[i]) }
+ for fi..63:
+  if (fields & (1<<fi))==0: continue
+  if phys.len==0 && key_root_kind(key)!=SC_ROOT_TEMP:
+   _=st.add_dep(dst, compose_field_key(key, fi), 0, sp, kind)
+  for di..phys.len:
+   d=phys[di]
+   _=st.add_dep(dst, compose_field_key(d.target, fi), d.gen, sp, kind, d.flags & (~1), d.storage_place, d.storage_tail)
+
+pkg param_mutated(cfg const *Scfg, st *ScfgState, src_pid, fields uint, sp ScfgSpan, arena bool, active uint) uses alloc:
+ key=place_key(cfg, src_pid)
+ use sdeps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, key, &sdeps)
+ use phys=vec.new<ScfgDep>()
+ for i..sdeps.len { if dep_physical(sdeps[i]): phys.push(sdeps[i]) }
+ aro=key_root_only(active)
+ for di..phys.len:
+  d=phys[di]
+  if (d.flags & 1)!=0 && key_field_tag(d.target)!=0:
+   hit=false
+   for ai..st.deps.len:
+    al=st.deps[ai]
+    if al.place!=key && al.place!=active && al.place!=aro && al.target==d.target && (al.flags & 1)!=0 && dep_physical(al):
+     st.deps[ai].gen=1; hit=true
+   if hit: st.record_inval(key_root_only(d.target), sp)
+ for fi..63:
+  if (fields & (1<<fi))==0: continue
+  if key_root_kind(key)!=SC_ROOT_TEMP: st.invalidate_deps_on(compose_field_key(key, fi), sp, arena)
+  for di..phys.len: st.invalidate_deps_on_except(compose_field_key(phys[di].target, fi), key, sp, arena)
+
+pkg local_vector_storage(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, expr uint) bool:
+ if expr==NO || expr>=sm.ctx.exprs.len || key_root_kind(root_key(cfg, op.place))!=SC_ROOT_LOCAL: return false
+ if sm.ctx.exprs[expr].kind!=EK_IDENT || expr>=sm.einfo.len: return false
+ ty=sm.einfo[expr].ty
+ if sm.vec_buf_elem(ty)==NO || ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
+ sid=sm.tys[ty].a; s0=sm.structs[sid]
+ if s0.name=="Buf" || safety_util.std_short_name(sm.ctx, s0.module)!="vec": return false
+ backing=compose_field_key(root_key(cfg, op.place), 0)
+ for i..st.deps.len { if key_field_tag(st.deps[i].place)!=0 && keys_overlap(st.deps[i].place, backing): return false }
+ fid=resolved_callee_fid(sm, op.origin_expr)
+ fid!=NO && fid<sm.fns.len && sm.fns[fid].recv==sid && sm.fns[fid].module==s0.module
+
+_pointees(old const *Vec<ScfgDep>, key uint, projected bool, out *Vec<uint>, out_def *bool) bool uses alloc:
+ out.clear(); root=key_root_only(key); exact=false
+ if key!=root:
+  for i..old.len { if old[i].place==key && dep_physical(old[i]) { exact=true; break } }
+ cnt=0; def0=true
+ for i..old.len:
+  d=old[i]
+  if !dep_physical(d) || (d.place!=key && (exact || d.place!=root)): continue
+  cnt++
+  if !(d.place==key && (d.flags & 1)!=0 && d.gen==0 && (d.flags & 2)==0 && (d.kind==1 || d.kind==2) && d.target!=key && (d.target & (1<<52))==0):
+   def0=false
+  if projected && ((d.flags & 1)==0 || (d.kind!=1 && d.kind!=2)): return false
+  if d.kind!=1 && d.kind!=2: continue
+  tgt=if d.place==key: d.target else: copy_dep_place(key, d.target, root)
+  if tgt==NO: tgt=d.target | (1<<52)
+  if projected && (tgt & (1<<52))!=0: return false
+  if tgt!=key && !safety_util.has_u(out, tgt): out.push(tgt)
+ if out.len==0:
+  if projected && key_is_local_or_temp(key): return false
+  out.push(key)
+ *out_def=cnt==1 && def0; true
+
+_store_targets(sm *Sema, cfg const *Scfg, old const *Vec<ScfgDep>, dst_pid, expr, path uint, out_keys *Vec<uint>, out_ty *uint, out_def *bool) bool uses alloc:
+ out_keys.clear()
+ pb=decode_path(path)
+ if !pb.ok: return false
+ ty=NO
+ if expr!=NO && expr<sm.einfo.len: ty=sm.einfo[expr].ty
+ elif cfg.fn_id<sm.fns.len && sm.fns[cfg.fn_id].recv!=NO:
+  sid=sm.fns[cfg.fn_id].recv
+  for ti..sm.tys.len { if sm.tys[ti].kind==K_STRUCT && sm.tys[ti].a==sid { ty=ti; break } }
+ if ty==NO || ty>=sm.tys.len: return false
+ key=place_key(cfg, dst_pid)
+ if key==NO || (pb.len!=0 && (key & (1<<52))!=0): return false
+ out_keys.push(key)
+ def0=true; derefed=false
+ steps=if pb.len>1: pb.len else: 1
+ for i..steps:
+  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR:
+   use res=vec.new<uint>(); use pts=vec.new<uint>()
+   derefed=true
+   for ki..out_keys.len:
+    ex0=false
+    if !_pointees(old, out_keys[ki], i<pb.len, &pts, &ex0): return false
+    if !ex0: def0=false
+    for pi..pts.len { if !safety_util.has_u(&res, pts[pi]): res.push(pts[pi]) }
+   out_keys.clear()
+   for ri..res.len: out_keys.push(res[ri])
+   ty=sm.tys[ty].a
+  if i>=pb.len: break
+  if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
+  si=sm.structs[sm.tys[ty].a]; fi=pb.fields[i]
+  if fi>=si.f_n: return false
+  ty=sm.sfields[si.f_s+fi].ty
+  for ki..out_keys.len: out_keys[ki]=compose_field_key(out_keys[ki], fi)
+ *out_ty=ty
+ *out_def=def0 && derefed && out_keys.len==1 && (out_keys[0] & (1<<52))==0
+ true
+
+_unconditional_setter(sm *Sema, edge ScfgStoreEdge, op ScfgOp) bool:
+ if edge.dst_slot==0 || edge.src_slot==0 || edge.src_path!=0 || edge.borrow_src: return false
+ if resolved_callee_fid(sm, op.origin_expr)!=edge.fid || edge.fid>=sm.fns.len: return false
+ f=sm.fns[edge.fid]
+ if f.par_n>63 || f.fallible || f.err_n>0 || f.has_trust || f.has_arena_trust || f.req_n>0 || f.ens_n>0 || f.body_n!=1: return false
+ st=sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if st.kind!=SK_ASSIGN || st.b!=AO_SET: return false
+ if st.c>=sm.ctx.exprs.len || sm.ctx.exprs[st.c].kind!=EK_IDENT || sm.einfo[st.c].rk!=RK_LOCAL || sm.einfo[st.c].r1+1!=edge.src_slot: return false
+ pb=decode_path(edge.dst_path)
+ if !pb.ok: return false
+ root=st.a; i=pb.len
+ while i>0:
+  i--; if root>=sm.ctx.exprs.len || sm.ctx.exprs[root].kind!=EK_FIELD || sm.einfo[root].r2!=pb.fields[i]: return false
+  root=sm.ctx.exprs[root].a
+ if root<sm.ctx.exprs.len && sm.ctx.exprs[root].kind==EK_DEREF: root=sm.ctx.exprs[root].a
+ elif pb.len==0: return false
+ root<sm.ctx.exprs.len && sm.ctx.exprs[root].kind==EK_IDENT && sm.einfo[root].rk==RK_LOCAL && sm.einfo[root].r1+1==edge.dst_slot
+
+pkg struct StoreContent:
+ key uint
+ deps Vec<ScfgDep>
+ selected bool
+
+pkg StoreContent.close() uses alloc { deps.close() }
+
+pkg content_propagate(c const *StoreContent, st *ScfgState, dst uint, sp ScfgSpan) uses alloc:
+ if c.deps.len==0 && !c.selected && key_root_kind(c.key)!=SC_ROOT_TEMP:
+  _=st.add_dep(dst, c.key, 0, sp, 0)
+ else:
+  for i..c.deps.len:
+   d=c.deps[i]
+   _=st.add_dep(dst, d.target, d.gen, d.origin, d.kind, d.flags & (~1), d.storage_place, d.storage_tail)
+
+pkg store_source(sm *Sema, cfg const *Scfg, old const *Vec<ScfgDep>, src_pid, expr, path uint, sp ScfgSpan) StoreContent uses alloc:
+ key=place_key(cfg, src_pid)
+ out=StoreContent{=key deps=vec.new<ScfgDep>() selected=false}
+ collect_source_deps(old, key, &out.deps)
+ if path==0 || path==NO: return out
+ use keys=vec.new<uint>(); ty=NO; def0=false
+ if !_store_targets(sm, cfg, old, src_pid, expr, path, &keys, &ty, &def0): return out
+ if ty>=sm.tys.len || !(sm.tys[ty].kind in K_PTR,K_STR,K_BYTES,K_SLICE): return out
+ use nd=vec.new<ScfgDep>(); use sdeps=vec.new<ScfgDep>()
+ for ki..keys.len:
+  tgt=keys[ki]; start=nd.len
+  collect_source_deps(old, tgt, &sdeps)
+  for di..sdeps.len:
+   d=sdeps[di]; pl=copy_dep_place(d.place, key, tgt)
+   if pl==NO: pl=key
+   nd.push(ScfgDep{place=pl target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail})
+  if nd.len==start && !key_is_local_or_temp(tgt):
+   nd.push(ScfgDep{place=key target=tgt gen=0 origin=sp kind=0 flags=0})
+ out.deps.clear()
+ for i..nd.len: out.deps.push(nd[i])
+ out.selected=true; out
+
+pkg store_sibling(sm *Sema, cfg const *Scfg, st *ScfgState, edge ScfgStoreEdge, op ScfgOp, slot_pid, expr uint) uses alloc:
+ use dests=vec.new<uint>(); dty=NO; ddef=false
+ if !_store_targets(sm, cfg, &st.deps, slot_pid, expr, edge.dst_path, &dests, &dty, &ddef): return
+ if edge.borrow_src:
+  use srcs=vec.new<uint>(); sty=NO; sdef=false
+  if !_store_targets(sm, cfg, &st.deps, slot_pid, expr, edge.src_path, &srcs, &sty, &sdef): return
+  key=place_key(cfg, slot_pid)
+  use cont=StoreContent{=key deps=vec.new<ScfgDep>() selected=true}
+  for i..srcs.len: cont.deps.push(ScfgDep{place=key target=srcs[i] gen=0 origin=op.span kind=0 flags=0})
+  for di..dests.len: content_propagate(&cont, st, dests[di], op.span)
+ else:
+  use cont=store_source(sm, cfg, &st.deps, slot_pid, expr, edge.src_path, op.span)
+  if !cont.selected: return
+  for di..dests.len: content_propagate(&cont, st, dests[di], op.span)
+
+pkg store_install(sm *Sema, cfg const *Scfg, st *ScfgState, old const *Vec<ScfgDep>, edge ScfgStoreEdge, op ScfgOp, dst_pid, expr uint, src const *StoreContent) bool uses alloc:
+ use tgts=vec.new<uint>(); ty=NO; def0=false
+ if !_store_targets(sm, cfg, old, dst_pid, expr, edge.dst_path, &tgts, &ty, &def0): return false
+ repl=def0 && _unconditional_setter(sm, edge, op)
+ for ti..tgts.len:
+  tgt=tgts[ti]
+  if repl: st.clear_deps_of(tgt)
+  if src.deps.len==0 && !src.selected && key_root_kind(src.key)!=SC_ROOT_TEMP:
+   _=st.add_dep(tgt, src.key, 0, op.span, 0)
+  else:
+   for di..src.deps.len:
+    d=src.deps[di]; pl=copy_dep_place(d.place, tgt, src.key)
+    if pl==NO: pl=tgt
+    _=st.add_dep(pl, d.target, d.gen, d.origin, d.kind, d.flags & (~1), d.storage_place, d.storage_tail)
+ true

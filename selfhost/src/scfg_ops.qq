@@ -1,0 +1,284 @@
+/// Read checks, slot propagation, return/escape checks, and temp-copy provenance for Safety CFG.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_alias.*
+import safety_flags; import std/vec
+
+_is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
+_is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
+_is_scalar_ty(sm *Sema, ty uint) bool: ty!=NO && ty>=T_BOOL && ty<=T_F64
+_is_owning_expr(sm *Sema, eid uint) bool: eid!=NO && eid<sm.einfo.len && _is_owning_ty(sm, sm.einfo[eid].ty)
+_is_view_expr(sm *Sema, eid uint) bool: eid!=NO && eid<sm.einfo.len && _is_view_ty(sm, sm.einfo[eid].ty)
+
+pkg has_any_place_dep(st const *ScfgState, pk uint) bool:
+ if pk==NO: return false
+ is_whole=key_field_tag(pk)==0
+ ro=if is_whole: key_root_only(pk) else: NO
+ for i..st.deps.len:
+  p=st.deps[i].place
+  if p==pk || (is_whole && key_root_only(p)==ro): return true
+ false
+
+/// Collect `source_deps(deps, key)` matching Stage 0 semantics (exact, fallback to root, or whole root).
+pkg collect_source_deps(deps const *Vec<ScfgDep>, key uint, out *Vec<ScfgDep>) uses alloc:
+ out.clear()
+ if key==NO: return
+ root=key_root_only(key); exact=false
+ if key!=root:
+  for i..deps.len { if deps[i].place==key { exact=true; break } }
+ for i..deps.len:
+  d=deps[i]
+  if d.place==key || (!exact && d.place==root) || (key==root && key_root_only(d.place)==root):
+   out.push(d)
+
+pkg check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ if !emit || pid==NO || pid>=cfg.places.len || st.trust_depth>0: return
+ k=place_key(cfg, pid); rk=root_key(cfg, pid)
+ ci=st.find_closed(k); if ci==NO && rk!=k: ci=st.find_closed(rk)
+ if ci!=NO { emit_diag(out, SC_DIAG_CLOSED as byte, cfg.fn_id, rk, sp, ScfgSpan{}, st.closed[ci].span); return }
+ mi=st.find_moved(k); if mi==NO && rk!=k: mi=st.find_moved(rk)
+ if mi!=NO { emit_diag(out, SC_DIAG_MOVED as byte, cfg.fn_id, rk, sp, ScfgSpan{}, st.moved[mi].span); return }
+ has_exact=false
+ if k!=rk:
+  for i..st.deps.len { if st.deps[i].place==k { has_exact=true; break } }
+ for i..st.deps.len:
+  d=st.deps[i]
+  if d.place!=k && (has_exact || d.place!=rk): continue
+  if k!=rk && !has_exact && d.place==rk && d.kind==0: continue
+  tk=d.target; trk=key_root_only(tk)
+  if dep_lifetime(d):
+   tci=st.find_closed(tk); if tci==NO && trk!=tk: tci=st.find_closed(trk)
+   if tci!=NO:
+    dkind=if key_root_kind(tk)==SC_ROOT_TEMP: SC_DIAG_ESCAPE as byte else: SC_DIAG_VIEW_CLOSED as byte
+    emit_diag(out, dkind, cfg.fn_id, d.place, sp, d.origin, st.closed[tci].span); return
+   tmi=st.find_moved(tk); if tmi==NO && trk!=tk: tmi=st.find_moved(trk)
+   if tmi!=NO { emit_diag(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, st.moved[tmi].span); return }
+  if d.gen!=0:
+   inv_i=st.find_inval(trk)
+   inv_sp=if inv_i!=NO: st.inval_spans[inv_i].span else: sp
+   emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
+
+pkg prop_slot_to_dst(cfg const *Scfg, st *ScfgState, dst_k, src_pid uint, sp ScfgSpan, dep_kind byte, allow_temp bool = false, exact_addr bool = false) uses alloc:
+ if dst_k==NO || src_pid==NO || src_pid>=cfg.places.len: return
+ sk=place_key(cfg, src_pid)
+ use sdeps=vec.new<ScfgDep>()
+ collect_source_deps(&st.deps, sk, &sdeps)
+ if sdeps.len==0 && (allow_temp || key_root_kind(sk)!=SC_ROOT_TEMP):
+  _=st.add_dep(dst_k, sk, 0, sp, dep_kind)
+ else:
+  for j..sdeps.len:
+   d=sdeps[j]
+   dk=if dep_kind==3: 3 as byte else: d.kind
+   fl=if exact_addr: d.flags else: d.flags & (~1)
+   _=st.add_dep(dst_k, d.target, d.gen, d.origin, dk, fl, d.storage_place, d.storage_tail)
+
+pkg anchor_external(sm *Sema, st *ScfgState, dst, src uint, op ScfgOp) uses alloc:
+ rk=key_root_kind(src)
+ if (rk!=SC_ROOT_PARAM && rk!=SC_ROOT_GLOBAL) || op.origin_expr>=sm.einfo.len: return
+ for i..st.deps.len { if st.deps[i].place==dst: return }
+ ty=sm.einfo[op.origin_expr].ty
+ if ty>=sm.tys.len: return
+ k=sm.tys[ty].kind
+ if k==K_PTR: _=st.add_dep(dst, src, 0, op.span, 1, 1)
+ elif k==K_SLICE: _=st.add_dep(dst, src, 0, op.span, 0, 0)
+
+pkg check_descendant_read(cfg const *Scfg, st const *ScfgState, key uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ if !emit || st.trust_depth>0 || key==NO: return
+ use sdeps=vec.new<ScfgDep>()
+ collect_source_deps(&st.deps, key, &sdeps)
+ for i..sdeps.len:
+  d=sdeps[i]
+  if d.gen!=0 && d.place!=key && key_root_only(d.place)==key:
+   inv_i=st.find_inval(key_root_only(d.target))
+   inv_sp=if inv_i!=NO: st.inval_spans[inv_i].span else: sp
+   emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
+
+pkg transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ if !emit || op.src==NO || op.src>=cfg.places.len || st.trust_depth>0: return
+ if cfg.fn_id<sm.fns.len:
+  rt=sm.fns[cfg.fn_id].ret
+  if rt==T_VOID || (!_is_view_ty(sm, rt) && !_is_owning_ty(sm, rt)): return
+ check_read(sm, cfg, st, op.src, op.span, emit, out)
+ sk=place_key(cfg, op.src)
+ check_descendant_read(cfg, st, sk, op.span, emit, out)
+ use sdeps=vec.new<ScfgDep>()
+ collect_source_deps(&st.deps, sk, &sdeps)
+ for i..sdeps.len:
+  d=sdeps[i]
+  if dep_lifetime(d) && key_is_local_or_temp(d.target):
+   emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); return
+
+pkg check_assign_escape(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ sk=place_key(cfg, op.src)
+ if !emit || st.trust_depth>0 || sk==NO: return
+ own=op.origin_expr<sm.einfo.len && _is_owning_expr(sm, op.origin_expr)
+ if op.origin_expr<sm.einfo.len && !_is_view_expr(sm, op.origin_expr) && !own: return
+ has_loc=false; loc_tgt=NO; loc_orig=op.span
+ if key_is_local_or_temp(sk) && own && op.kind!=SC_MOVE:
+  has_loc=true; loc_tgt=sk
+ use sdeps=vec.new<ScfgDep>()
+ collect_source_deps(&st.deps, sk, &sdeps)
+ for i..sdeps.len:
+  d=sdeps[i]
+  if dep_lifetime(d) && key_is_local_or_temp(d.target) { has_loc=true; loc_tgt=d.target; loc_orig=d.origin; break }
+ if !has_loc: return
+ dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst)
+ proj=op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0
+ is_esc=key_root_kind(drk)==SC_ROOT_GLOBAL || (key_root_kind(drk)==SC_ROOT_PARAM && proj)
+ if is_esc { emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span); return }
+ if proj:
+  for di..st.deps.len:
+   d=st.deps[di]
+   if (d.place==drk || d.place==dk) && dep_physical(d):
+    if key_root_kind(d.target)==SC_ROOT_PARAM || key_root_kind(d.target)==SC_ROOT_GLOBAL:
+     emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span); return
+    for dj..st.deps.len:
+     d2=st.deps[dj]
+     if d2.place==d.target && dep_physical(d2) && (key_root_kind(d2.target)==SC_ROOT_PARAM || key_root_kind(d2.target)==SC_ROOT_GLOBAL):
+      emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span); return
+
+_has_inline_storage(sm *Sema, ty uint, depth uint = 0) bool:
+ if ty==NO || ty>=sm.tys.len || depth>=8: return false
+ t=sm.tys[ty]
+ if t.kind==K_ARRAY: return true
+ if t.kind!=K_STRUCT || t.a>=sm.structs.len: return false
+ st=sm.structs[t.a]
+ for i..st.f_n { if _has_inline_storage(sm, sm.sfields[st.f_s+i].ty, depth+1): return true }
+ false
+
+_should_anchor_root(sm *Sema, origin_eid, key uint) bool:
+ rk=key_root_kind(key)
+ if rk==SC_ROOT_PARAM || rk==SC_ROOT_GLOBAL: return true
+ if rk!=SC_ROOT_LOCAL || origin_eid>=sm.einfo.len: return false
+ ty=sm.einfo[origin_eid].ty
+ if ty==NO || ty>=sm.tys.len: return false
+ !_is_owning_ty(sm, ty) && !_is_view_ty(sm, ty) && _has_inline_storage(sm, ty)
+
+/// Direct slice parameter synthetic table anchor check (mirrors Stage 0 `copy::table_anchor`).
+pkg table_anchor(sm *Sema, cfg const *Scfg, st const *ScfgState, src, base_eid uint) bool uses alloc:
+ if base_eid==NO || base_eid>=sm.ctx.exprs.len || sm.ctx.exprs[base_eid].kind!=EK_IDENT: return false
+ ex=sm.ctx.exprs[base_eid]
+ use sdeps=vec.new<ScfgDep>()
+ collect_source_deps(&st.deps, src, &sdeps)
+ if sdeps.len!=1: return false
+ d=sdeps[0]; tgt=d.target
+ if key_root_kind(tgt)!=SC_ROOT_PARAM || tgt!=key_root_only(tgt): return false
+ if d.place!=src || d.gen!=0 || d.kind!=0 || d.flags!=0 || d.storage_place!=0: return false
+ if d.origin.file!=ex.file || d.origin.line!=ex.line || d.origin.col!=ex.col: return false
+ tgt==expr_place_key(sm, cfg.fn_id, base_eid) && !has_any_place_dep(st, tgt)
+
+/// Read-only indexing getter copying a `str` descriptor out of a `[]str` parameter slot.
+pkg copied_slot(sm *Sema, cfg const *Scfg, st const *ScfgState, call_eid, src_pid, arg_eid uint) bool uses alloc:
+ if call_eid==NO || call_eid>=sm.einfo.len || sm.einfo[call_eid].ty!=T_STR: return false
+ if arg_eid==NO || arg_eid>=sm.einfo.len: return false
+ aty=sm.einfo[arg_eid].ty
+ if aty>=sm.tys.len || sm.tys[aty].kind!=K_SLICE || sm.tys[aty].a!=T_STR: return false
+ fid=resolved_callee_fid(sm, call_eid)
+ if fid==NO || fid>=sm.fns.len: return false
+ f=sm.fns[fid]
+ if f.recv!=NO || f.par_n!=1 || f.ret!=T_STR || f.fallible || f.err_n>0 || f.has_trust || f.has_arena_trust || (f.decl_eff | f.inf_eff)!=0: return false
+ if f.req_n>0 || f.ens_n>0 || f.body_n!=1: return false
+ pty=sm.fparams[f.par_s].ty
+ if pty>=sm.tys.len || sm.tys[pty].kind!=K_SLICE || sm.tys[pty].a!=T_STR: return false
+ st0=sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if !(st0.kind in SK_EXPR,SK_RETURN) || st0.a==NO || st0.a>=sm.ctx.exprs.len: return false
+ vx=sm.ctx.exprs[st0.a]
+ if vx.kind!=EK_INDEX || sm.einfo[st0.a].ty!=T_STR || sm.einfo[vx.a].ty!=pty: return false
+ if sm.ctx.exprs[vx.a].kind!=EK_IDENT || sm.einfo[vx.a].rk!=RK_LOCAL || sm.einfo[vx.a].r1!=0: return false
+ if sm.ctx.exprs[vx.b].kind!=EK_INT: return false
+ table_anchor(sm, cfg, st, place_key(cfg, src_pid), arg_eid)
+
+_is_str_or_scalar_record(sm *Sema, ty uint) bool:
+ if ty==T_STR: return true
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[ty].a]
+ for i..si.f_n:
+  ft=sm.sfields[si.f_s+i].ty
+  if ft!=T_STR && !_is_scalar_ty(sm, ft): return false
+ true
+
+/// Propagate non-scalar provenance when `SC_COPY` writes into a `SC_ROOT_TEMP` place.
+pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, drk uint) uses alloc:
+ pk0=if op.place!=NO: place_key(cfg, op.place) else: NO
+ if dk!=drk && op.origin_expr<sm.einfo.len && !_is_view_expr(sm, op.origin_expr) && !_is_owning_expr(sm, op.origin_expr):
+  st.clear_deps_of(dk); return
+ if op.origin_expr>=sm.ctx.exprs.len || op.origin_expr>=sm.einfo.len { st.copy_deps(dk, sk); return }
+ oex=sm.ctx.exprs[op.origin_expr]; oei=sm.einfo[op.origin_expr]
+ if oex.kind==EK_FIELD && (oex.s=="ptr" || (oei.rk in RK_METHOD,RK_IFACE_CALL,RK_NONE)):
+  st.copy_deps(dk, sk)
+  b_own=oex.a<sm.einfo.len && _is_owning_expr(sm, oex.a)
+  owner_tmp=key_root_kind(sk)==SC_ROOT_TEMP && b_own
+  st_ptr=oex.s=="ptr" && oex.a<sm.einfo.len && sm.vec_buf_elem(sm.einfo[oex.a].ty)!=NO
+  if st_ptr || (!has_any_place_dep(st, dk) && b_own):
+   bk=expr_place_key(sm, cfg.fn_id, oex.a)
+   tgt=if bk!=NO && key_root_kind(bk)!=SC_ROOT_TEMP: bk else: sk
+   _=st.add_dep(dk, tgt, 0, op.span, 0)
+  elif (owner_tmp && oex.s!="ptr") || (!has_any_place_dep(st, dk) && key_root_kind(sk)!=SC_ROOT_TEMP):
+   _=st.add_dep(dk, sk, 0, op.span, 0)
+  return
+ if oex.kind==EK_FIELD:
+  if pk0!=NO && pk0!=sk && has_any_place_dep(st, pk0) { st.copy_deps(dk, pk0); return }
+  fidx=oei.r2
+  base_is_ptr=oex.a<sm.einfo.len && sm.einfo[oex.a].ty<sm.tys.len && sm.tys[sm.einfo[oex.a].ty].kind==K_PTR
+  base_is_idx=oex.a<sm.ctx.exprs.len && sm.ctx.exprs[oex.a].kind==EK_INDEX
+  base_pk=expr_place_key(sm, cfg.fn_id, oex.a)
+  use tmp=vec.new<ScfgDep>()
+  for i..st.deps.len:
+   d=st.deps[i]
+   if d.place!=sk || d.kind==3: continue
+   if (d.flags & 4)!=0 { tmp.push(ScfgDep{place=dk target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail}); continue }
+   if !base_is_idx && (base_is_ptr || (base_pk!=NO && d.target==base_pk)):
+    fk=compose_field_key(d.target, fidx); found=false
+    for j..st.deps.len:
+     d2=st.deps[j]
+     if d2.place==fk && d2.target!=dk { tmp.push(d2); found=true }
+    if !found && fk!=dk:
+     tmp.push(ScfgDep{place=dk target=fk gen=d.gen origin=op.span kind=0 flags=d.flags & 2})
+   elif d.target!=dk:
+    tmp.push(ScfgDep{place=dk target=d.target gen=d.gen origin=op.span kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail})
+  st.clear_deps_of(dk)
+  if tmp.len==0 && pk0!=NO && _should_anchor_root(sm, op.origin_expr, pk0):
+   _=st.add_dep(dk, pk0, 0, op.span, 0)
+  else:
+   for i..tmp.len { d=tmp[i]; _=st.add_dep(dk, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
+  return
+ if oex.kind==EK_DEREF:
+  use dt=vec.new<ScfgDep>(); had_d=false
+  for j..st.deps.len:
+   d=st.deps[j]
+   if d.place!=sk || d.kind==3: continue
+   if (d.flags & 4)!=0 { dt.push(ScfgDep{place=dk target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail}); continue }
+   had_d=true; found2=false
+   for k..st.deps.len:
+    d2=st.deps[k]
+    if d2.place==d.target && d2.target!=dk { dt.push(d2); found2=true }
+   if !found2 && d.target!=dk && _should_anchor_root(sm, op.origin_expr, d.target):
+    dt.push(ScfgDep{place=dk target=d.target gen=d.gen origin=op.span kind=0 flags=d.flags & 2})
+  if had_d:
+   st.clear_deps_of(dk)
+   for j..dt.len { d=dt[j]; _=st.add_dep(dk, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
+  else: st.copy_deps(dk, sk)
+  return
+ if oex.kind==EK_INDEX:
+  bty=if oex.a<sm.einfo.len: sm.einfo[oex.a].ty else: NO
+  if bty<sm.tys.len && sm.tys[bty].kind==K_SLICE:
+   inn=sm.tys[bty].a
+   if !_is_owning_ty(sm, inn) && _is_str_or_scalar_record(sm, inn) && table_anchor(sm, cfg, st, sk, oex.a):
+    st.clear_deps_of(dk); return
+  st.copy_deps(dk, sk)
+  desc=bty<sm.tys.len && sm.tys[bty].kind==K_SLICE && _is_view_ty(sm, sm.tys[bty].a) && !_is_owning_ty(sm, sm.tys[bty].a)
+  if !desc && !has_any_place_dep(st, dk) && key_root_kind(sk)!=SC_ROOT_TEMP:
+   _=st.add_dep(dk, sk, 0, op.span, 0)
+  if _is_view_expr(sm, op.origin_expr):
+   use wt=vec.new<ScfgDep>()
+   for j..st.deps.len:
+    d=st.deps[j]
+    if d.place==dk && key_field_tag(d.target)!=0 && key_root_kind(d.target)==SC_ROOT_PARAM:
+     wt.push(ScfgDep{place=dk target=key_root_only(d.target) gen=d.gen origin=d.origin kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail})
+   for j..wt.len { d=wt[j]; _=st.add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
+  return
+ st.copy_deps(dk, sk)
+ if !has_any_place_dep(st, dk) && _should_anchor_root(sm, op.origin_expr, sk):
+  anchor_external(sm, st, dk, sk, op)
+  if !has_any_place_dep(st, dk): _=st.add_dep(dk, sk, 0, op.span, 0)
+ if dk!=drk:
+  n_d=st.deps.len
+  for j..n_d { d=st.deps[j]; if d.place==dk: _=st.add_dep(drk, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }

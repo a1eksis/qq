@@ -1,5 +1,5 @@
 /// Deterministic replay smoke gate and shadow Safety CFG solver runner.
-import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum.*
+import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum_util.*; import scfg_sum.*
 import sigs; import std/vec; import std/str; import std/os; import std/io
 
 struct ScfgShadowReport:
@@ -84,15 +84,22 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
  rep.elapsed_ns=os.now_ns()-t0
  rep
 
-_push_span_json(sb *Buf, ctx const *Ctx, sp ScfgSpan) uses alloc:
+_rel_path(fp, cwd str) str:
+ if cwd.len>0 && fp.len>cwd.len && str.starts_with(fp, cwd) && (fp[cwd.len]=='/' || fp[cwd.len]=='\\'):
+  return fp[cwd.len+1..]
+ fp
+
+_push_span_json(sb *Buf, ctx const *Ctx, cwd str, sp ScfgSpan) uses alloc:
  sb.push("{\"file\":")
- fp=if sp.file<ctx.files.len: ctx.files[sp.file].path else: ""
+ fp=if sp.file<ctx.files.len: _rel_path(ctx.files[sp.file].path, cwd) else: ""
  sigs.push_jstr(sb, fp)
  sb.push(",\"line\":"); sb.push_u64(sp.line)
  sb.push(",\"col\":"); sb.push_u64(sp.col)
  sb.push_byte('}')
 
-format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses alloc:
+format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses alloc mem io:
+ use cwd_b=os.cwd() !_: str.buf_new()
+ cwd=cwd_b.as_str()
  sb.push("{\"ok\":"); sb.push(if rep.ok: "true" else: "false")
  sb.push(",\"replay_ok\":"); sb.push(if rep.replay_ok: "true" else: "false")
  sb.push(",\"digest\":\""); sb.push_hex(rep.replay_digest); sb.push_byte('"')
@@ -120,9 +127,9 @@ format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses al
   d=rep.diags[i]
   sb.push("{\"code\":"); sigs.push_jstr(sb, diag_code(d.kind))
   sb.push(",\"fn_id\":"); sb.push_u64(d.fn_id)
-  sb.push(",\"primary\":"); _push_span_json(sb, ctx, d.primary)
-  sb.push(",\"origin\":"); _push_span_json(sb, ctx, d.origin)
-  sb.push(",\"invalidation\":"); _push_span_json(sb, ctx, d.invalidation)
+  sb.push(",\"primary\":"); _push_span_json(sb, ctx, cwd, d.primary)
+  sb.push(",\"origin\":"); _push_span_json(sb, ctx, cwd, d.origin)
+  sb.push(",\"invalidation\":"); _push_span_json(sb, ctx, cwd, d.invalidation)
   sb.push(",\"msg\":"); sigs.push_jstr(sb, diag_msg(d.kind))
   sb.push_byte('}')
  sb.push("]}")

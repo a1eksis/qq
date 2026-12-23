@@ -1,4 +1,4 @@
-/// Lattice state, dependency edges, and monotone joins for the Safety CFG solver.
+/// Lattice state, dependency edges, partial close tracking, and monotone joins for Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import std/vec
 
 /// Structured shadow diagnostic with 3-location spans (use, borrow/init origin, invalidation/move).
@@ -42,14 +42,28 @@ diag_msg(kind byte) str:
   _: "safety CFG violation"
 
 /// Borrow/provenance dependency: `place` depends on `target` (at `gen`), created at `origin`.
+/// `flags`: bit 0 = address (pointer identity), bit 1 = conditional, bit 2 = epoch-only.
+/// `storage_place`: 0 if none, otherwise `pid + 1` for partial-cleanup storage reference.
 struct ScfgDep:
  place, target, gen uint
  origin ScfgSpan
- kind byte // 0 = shared borrow, 1 = mut/view borrow, 2 = with-alias, 3 = arena/pool view
+ kind byte
+ flags byte
+ storage_place uint
+ storage_tail uint
+
+pkg dep_physical(d ScfgDep) bool: (d.flags & 4)==0 && d.kind!=3
+pkg dep_lifetime(d ScfgDep) bool: (d.flags & 4)==0
 
 /// Per-place invalidation/move/close provenance span.
 struct ScfgEvent:
  place uint
+ span ScfgSpan
+
+/// Partial cleanup record for an indexed owning storage path stored in `ScfgState.pc_steps`.
+struct ScfgPartialClose:
+ owner uint
+ path_s, path_n uint
  span ScfgSpan
 
 /// Split-slice range bound (either constant offset or local/param scalar variable key).
@@ -78,50 +92,39 @@ struct ScfgState:
  splits Vec<ScfgSplit>
  split_pairs Vec<ScfgSplitPair>
  addressed Vec<uint>
+ partial_closed Vec<ScfgPartialClose>
+ pc_steps Vec<uint>
 
 state_new() ScfgState uses alloc:
- ScfgState{
-  moved=vec.new<ScfgEvent>()
-  closed=vec.new<ScfgEvent>()
-  uninit_tracked=vec.new<uint>()
-  uninit_init=vec.new<uint>()
-  deps=vec.new<ScfgDep>()
-  inval_spans=vec.new<ScfgEvent>()
-  splits=vec.new<ScfgSplit>()
-  split_pairs=vec.new<ScfgSplitPair>()
-  addressed=vec.new<uint>()
- }
+ ScfgState{moved=vec.new<ScfgEvent>() closed=vec.new<ScfgEvent>() uninit_tracked=vec.new<uint>() uninit_init=vec.new<uint>() deps=vec.new<ScfgDep>() inval_spans=vec.new<ScfgEvent>() splits=vec.new<ScfgSplit>() split_pairs=vec.new<ScfgSplitPair>() addressed=vec.new<uint>() partial_closed=vec.new<ScfgPartialClose>() pc_steps=vec.new<uint>()}
 
 ScfgState.close() uses alloc:
- moved.close(); closed.close(); uninit_tracked.close()
- uninit_init.close(); deps.close(); inval_spans.close()
- splits.close(); split_pairs.close(); addressed.close()
+ moved.close(); closed.close(); uninit_tracked.close(); uninit_init.close(); deps.close(); inval_spans.close()
+ splits.close(); split_pairs.close(); addressed.close(); partial_closed.close(); pc_steps.close()
 
 ScfgState.clone() ScfgState uses alloc:
- out=state_new()
- out.reached=reached; out.trust_depth=trust_depth
- for i..moved.len: out.moved.push(moved[i])
- for i..closed.len: out.closed.push(closed[i])
- for i..uninit_tracked.len: out.uninit_tracked.push(uninit_tracked[i])
- for i..uninit_init.len: out.uninit_init.push(uninit_init[i])
- for i..deps.len: out.deps.push(deps[i])
- for i..inval_spans.len: out.inval_spans.push(inval_spans[i])
- for i..splits.len: out.splits.push(splits[i])
- for i..split_pairs.len: out.split_pairs.push(split_pairs[i])
- for i..addressed.len: out.addressed.push(addressed[i])
+ out=state_new(); out.reached=reached; out.trust_depth=trust_depth
+ for i..moved.len { out.moved.push(moved[i]) }; for i..closed.len { out.closed.push(closed[i]) }
+ for i..uninit_tracked.len { out.uninit_tracked.push(uninit_tracked[i]) }; for i..uninit_init.len { out.uninit_init.push(uninit_init[i]) }
+ for i..deps.len { out.deps.push(deps[i]) }; for i..inval_spans.len { out.inval_spans.push(inval_spans[i]) }
+ for i..splits.len { out.splits.push(splits[i]) }; for i..split_pairs.len { out.split_pairs.push(split_pairs[i]) }
+ for i..addressed.len { out.addressed.push(addressed[i]) }; for i..partial_closed.len { out.partial_closed.push(partial_closed[i]) }
+ for i..pc_steps.len { out.pc_steps.push(pc_steps[i]) }
  out
 
 /// Canonical place key ignoring generation so two references to the same root slot compare equal.
 place_key(c const *Scfg, pid uint) uint:
  if pid==NO || pid>=c.places.len: return NO
  p=c.places[pid]
- // Pack root_kind (3 bits) | root (24 bits) | folded field path tag (28 bits) | deref bit (52)
  base=((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
  if p.projection_n==0: return base
  tag=0; deref=0
  for i in p.projection_s..p.projection_s+p.projection_n:
   pr=c.projections[i]
-  if pr.kind==SC_PROJ_FIELD: tag=((tag * 31) + pr.value + 1) & 0x0fffffff
+  if pr.kind==SC_PROJ_FIELD:
+   nxt=(tag * 31) + pr.value + 1
+   if pr.value>=31 || nxt>0x0fffffff: deref=1 << 52
+   tag=nxt & 0x0fffffff
   elif pr.kind==SC_PROJ_DEREF: deref=1 << 52
   elif pr.kind==SC_PROJ_INDEX: break
  base | (tag << 24) | deref
@@ -139,174 +142,201 @@ key_is_local_or_temp(k uint) bool:
  rk=key_root_kind(k)
  rk==SC_ROOT_LOCAL || rk==SC_ROOT_TEMP
 
+_tag_is_prefix(anc, desc uint) bool:
+ if anc==0: return true
+ cur=desc
+ while cur>anc:
+  cur=(cur - 1) / 31
+  if cur==anc: return true
+ false
+
 /// Two place keys overlap iff they share the same root and either is whole-root (`field == 0`),
-/// is deref-tagged (`(k >> 52) & 1 != 0`), or they name the exact same first-level field.
+/// is deref-tagged (`(k >> 52) & 1 != 0`), or one field path is a prefix of the other.
 keys_overlap(a, b uint) bool:
  if a==NO || b==NO: return false
  if a==b: return true
  if key_root_only(a)!=key_root_only(b): return false
  fa=key_field_tag(a); fb=key_field_tag(b)
  if fa==0 || fb==0: return true
- ((a >> 52) & 1)!=0 || ((b >> 52) & 1)!=0 || fa==fb
+ ((a >> 52) & 1)!=0 || ((b >> 52) & 1)!=0 || fa==fb || _tag_is_prefix(fa, fb) || _tag_is_prefix(fb, fa)
 
 _find_event(xs const *Vec<ScfgEvent>, key uint) uint:
- for i..xs.len:
-  if xs[i].place==key: return i
+ for i..xs.len { if xs[i].place==key: return i }
  NO
 
 _find_uint(xs const *Vec<uint>, key uint) uint:
- for i..xs.len:
-  if xs[i]==key: return i
+ for i..xs.len { if xs[i]==key: return i }
  NO
 
 _add_event(xs *Vec<ScfgEvent>, key uint, sp ScfgSpan) bool uses alloc:
- if key==NO: return false
- if _find_event(xs, key)!=NO: return false
- xs.push(ScfgEvent{place=key span=sp})
- true
+ if key==NO || _find_event(xs, key)!=NO: return false
+ xs.push(ScfgEvent{place=key span=sp}); true
 
 _remove_event(xs *Vec<ScfgEvent>, key uint):
  i=0
  while i<xs.len:
-  if xs[i].place==key:
-   last=xs.len-1; xs[i]=xs[last]; xs.truncate(last)
+  if xs[i].place==key { last=xs.len-1; xs[i]=xs[last]; xs.truncate(last) }
   else: i++
 
 ScfgState.find_moved(key uint) uint: _find_event(&moved, key)
 ScfgState.find_closed(key uint) uint: _find_event(&closed, key)
 ScfgState.find_inval(key uint) uint: _find_event(&inval_spans, key)
-
-ScfgState.mark_moved(key uint, sp ScfgSpan) uses alloc:
- _=_add_event(&moved, key, sp)
-
-ScfgState.mark_closed(key uint, sp ScfgSpan) uses alloc:
- _=_add_event(&closed, key, sp)
-
-ScfgState.clear_moved_closed(key uint):
- _remove_event(&moved, key)
- _remove_event(&closed, key)
-
-ScfgState.record_inval(key uint, sp ScfgSpan) uses alloc:
- if key==NO: return
- // Preserve first mutation span across joins (RFC Section 4.2 rule 7).
- if _find_event(&inval_spans, key)==NO:
-  inval_spans.push(ScfgEvent{place=key span=sp})
-
-ScfgState.track_uninit(key uint) uses alloc:
- if key==NO: return
- if _find_uint(&uninit_tracked, key)==NO: uninit_tracked.push(key)
-
+ScfgState.mark_moved(key uint, sp ScfgSpan) uses alloc { _=_add_event(&moved, key, sp) }
+ScfgState.mark_closed(key uint, sp ScfgSpan) uses alloc { _=_add_event(&closed, key, sp) }
+ScfgState.clear_moved_closed(key uint) { _remove_event(&moved, key); _remove_event(&closed, key) }
+ScfgState.record_inval(key uint, sp ScfgSpan) uses alloc { if key!=NO && _find_event(&inval_spans, key)==NO: inval_spans.push(ScfgEvent{place=key span=sp}) }
+ScfgState.track_uninit(key uint) uses alloc { if key!=NO && _find_uint(&uninit_tracked, key)==NO: uninit_tracked.push(key) }
 ScfgState.is_uninit_tracked(key uint) bool: _find_uint(&uninit_tracked, key)!=NO
 ScfgState.is_uninit_ready(key uint) bool: _find_uint(&uninit_init, key)!=NO
-
-ScfgState.mark_uninit_write(key uint) uses alloc:
- if key==NO: return
- track_uninit(key)
- if _find_uint(&uninit_init, key)==NO: uninit_init.push(key)
-
+ScfgState.mark_uninit_write(key uint) uses alloc { if key==NO: return; track_uninit(key); if _find_uint(&uninit_init, key)==NO: uninit_init.push(key) }
 ScfgState.mark_uninit_take(key uint):
  i=0
  while i<uninit_init.len:
-  if uninit_init[i]==key:
-   last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last)
+  if uninit_init[i]==key { last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last) }
   else: i++
 
+/// Clear all dependencies anchored on `place` and any strict descendant fields (`place.*`).
 ScfgState.clear_deps_of(place uint):
+ if place==NO: return
+ is_whole=key_root_only(place)==place
+ pro=key_root_only(place); pt=key_field_tag(place)
  i=0
  while i<deps.len:
-  if deps[i].place==place || (key_root_only(place)==place && key_root_only(deps[i].place)==place):
+  dp=deps[i].place
+  drop=dp==place || (key_root_only(dp)==pro && (is_whole || (((place | dp) & (1 << 52))==0 && key_field_tag(dp)>pt && keys_overlap(dp, place))))
+  if drop:
    last=deps.len-1; deps[i]=deps[last]; deps.truncate(last)
   else: i++
 
-/// Record invalidation span for `target` (preserving the first mutation site after a dep is anchored).
-/// Field-disjoint: mutating `s.b` only invalidates deps targeting `s` (whole) or `s.b`, never `s.a`!
-/// Arena/pool deps (`kind == 3`) survive normal allocation/mutation and only invalidate on close/reset/rewind.
+/// Compose a projected place key by appending `fidx` onto `base` (`p = &n.a` then `p.p` -> `n.a.p`).
+pkg compose_field_key(base, fidx uint) uint:
+ if base==NO: return NO
+ tag=key_field_tag(base)
+ next=(tag * 31) + fidx + 1
+ ov=if fidx>=31 || next>0x0fffffff: 1 << 52 else: 0
+ key_root_only(base) | ((next & 0x0fffffff) << 24) | (base & (1 << 52)) | ov
+
+/// Map a dependency place `place` from `src` (whole root or nested field) onto `dst`.
+pkg copy_dep_place(place, dst, src uint) uint:
+ if place==src: return dst
+ sro=key_root_only(src); dro=key_root_only(dst)
+ if key_root_only(place)!=sro: return NO
+ st0=key_field_tag(src); dt0=key_field_tag(dst)
+ if st0==0 && dt0==0:
+  return dro | (place & 0x00ffffff00000000) | (place & 0x00000000ff000000) | (dst & (1 << 52))
+ if ((place | src) & (1 << 52))!=0: return dst | (1 << 52)
+ pt=key_field_tag(place)
+ sfx uint[8]; slen=0
+ while pt>st0 && slen<8:
+  sfx[slen]=(pt - 1) % 31
+  pt=(pt - 1) / 31
+  slen++
+ if pt!=st0: return NO
+ cur=dst; k=slen
+ while k>0 { k--; cur=compose_field_key(cur, sfx[k]) }
+ cur
+
+/// Direct address deps (`flags & 1 != 0`) survive strictly nested field mutations (`target` deeper than `d.target`).
+pkg dep_invalidated(d ScfgDep, target uint) bool:
+ if !keys_overlap(d.target, target): return false
+ if (d.flags & 1)!=0 && ((d.target | target) & (1 << 52))==0 && key_field_tag(target)>key_field_tag(d.target):
+  return false
+ true
+
 ScfgState.invalidate_deps_on(target uint, sp ScfgSpan, include_arena bool = false) uses alloc:
  if target==NO: return
  had=false
  for i..deps.len:
   d=deps[i]
   if !include_arena && d.kind==3: continue
-  if keys_overlap(d.target, target) { deps[i].gen=1; had=true }
+  if dep_invalidated(d, target) { deps[i].gen=1; had=true }
  if had: record_inval(key_root_only(target), sp)
 
-/// Invalidate all deps overlapping `target` EXCEPT the mutating handle `except_place` itself
-/// (mutating `*p` via `p.push(...)` invalidates views of `*p`'s heap buffer, not `p` itself).
+/// End lifetime of `target` (close/drop): invalidates all lifetime deps matching `target`.
+ScfgState.end_lifetime(target uint, sp ScfgSpan) uses alloc:
+ if target==NO: return
+ had=false
+ for i..deps.len:
+  if dep_lifetime(deps[i]) && dep_invalidated(deps[i], target) { deps[i].gen=1; had=true }
+ if had: record_inval(key_root_only(target), sp)
+
+/// Invalidate epoch deps and projected field deps on scalar-field receiver mutations.
+ScfgState.inval_scalar_fields(target uint, sp ScfgSpan) uses alloc:
+ if target==NO: return
+ had=false
+ for i..deps.len:
+  d=deps[i]
+  if ((d.flags & 4)!=0 || (d.kind!=3 && key_field_tag(d.target)!=0)) && dep_invalidated(d, target):
+   deps[i].gen=1; had=true
+ if had: record_inval(key_root_only(target), sp)
+
+/// Invalidate all deps overlapping `target` EXCEPT the mutating handle `except_place` itself.
 ScfgState.invalidate_deps_on_except(target, except_place uint, sp ScfgSpan, include_arena bool = false) uses alloc:
  if target==NO: return
  er=key_root_only(except_place); had=false
  for i..deps.len:
   d=deps[i]
   if d.place==except_place || d.place==er || (!include_arena && d.kind==3): continue
-  if keys_overlap(d.target, target) { deps[i].gen=1; had=true }
+  if dep_invalidated(d, target) { deps[i].gen=1; had=true }
  if had: record_inval(key_root_only(target), sp)
 
-/// Transfer heap-allocation field borrows (`x.a`) from `old_root` to `new_root` on struct move (`z = x`).
+/// Transfer heap-allocation field borrows and partial cleanup records from `old_root` to `new_root` on struct move.
 ScfgState.reparent_field_deps(old_root, new_root uint) uses alloc:
  if old_root==NO || new_root==NO || old_root==new_root: return
  oro=key_root_only(old_root); nro=key_root_only(new_root)
  for i..deps.len:
-  if key_root_only(deps[i].target)==oro && key_field_tag(deps[i].target)!=0:
+  if key_root_only(deps[i].target)==oro && (key_field_tag(deps[i].target)!=0 || deps[i].storage_place!=0):
    deps[i].target=nro | (deps[i].target & 0x00ffffff00000000) | (deps[i].target & 0x00000000ff000000)
+ for i..partial_closed.len:
+  if partial_closed[i].owner==oro: partial_closed[i].owner=nro
 
-ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte) bool uses alloc:
+_dep_same_id(a, b ScfgDep) bool:
+ a.place==b.place && a.target==b.target && a.storage_place==b.storage_place && a.storage_tail==b.storage_tail && (a.flags & 4)==(b.flags & 4)
+
+ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte, flags byte = 0, st_pl uint = 0, st_tail uint = 0) bool uses alloc:
  if place==NO || target==NO || place==target: return false
  for i..deps.len:
   d=deps[i]
-  if d.place==place && d.target==target:
-   // Monotone upgrade: invalid (1) dominates valid (0).
-   if gen>d.gen { deps[i].gen=gen; return true }
-   return false
+  if d.place==place && d.target==target && d.storage_place==st_pl && d.storage_tail==st_tail && (d.flags & 4)==(flags & 4):
+   chg=false
+   if d.kind==3 && kind!=3 { deps[i].kind=kind; deps[i].origin=origin; chg=true }
+   if gen>d.gen { deps[i].gen=gen; chg=true }
+   if (d.flags & 1)!=0 && (flags & 1)==0 { deps[i].flags&=~1; chg=true }
+   if (d.flags & 2)==0 && (flags & 2)!=0 { deps[i].flags|=2; chg=true }
+   return chg
  if deps.len>=256: return false
- deps.push(ScfgDep{=place target gen origin kind})
+ deps.push(ScfgDep{=place target gen origin kind flags storage_place=st_pl storage_tail=st_tail})
  true
 
-/// Copy all transitive dependencies of `src` onto `dst` (for `dst = src` view propagation).
-_copy_dep_place(place,dst,src uint) uint:
- if place==src: return dst
- if key_root_only(src)==src && key_root_only(dst)==dst && key_root_only(place)==src: return (place & ~0xff00000000ffffff) | dst
- NO
+pkg ScfgState.collect_copied(dst, src uint, strip_self bool, out *Vec<ScfgDep>) uses alloc:
+ for i..deps.len:
+  d=deps[i]
+  if strip_self && d.target==dst: continue
+  p=copy_dep_place(d.place, dst, src)
+  if p!=NO && p!=d.target:
+   if (p & (1 << 52))!=0 { d.place=key_root_only(p); if d.kind==0 && (d.flags & 4)==0: d.kind=1 }
+   else: d.place=p
+   out.push(d)
 
 ScfgState.copy_deps(dst, src uint) uses alloc:
  if dst==NO || src==NO || dst==src: return
- tmp=vec.new<ScfgDep>()
- for i..deps.len:
-  d=deps[i]; p=_copy_dep_place(d.place,dst,src)
-  if p!=NO { d.place=p; tmp.push(d) }
- clear_deps_of(dst)
- for i..tmp.len { d=tmp[i]; _=add_dep(d.place, d.target, d.gen, d.origin, d.kind) }
- tmp.close()
+ use tmp=vec.new<ScfgDep>(); collect_copied(dst, src, false, &tmp); clear_deps_of(dst)
+ for i..tmp.len { d=tmp[i]; _=add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
 
-/// Copy all transitive dependencies of `src` onto `dst` while stripping self-loops (`d.target == dst`).
-/// Used when slicing/re-borrowing a view variable into itself (`pref = pref[..k]`).
 ScfgState.reborrow_deps(dst, src uint) uses alloc:
  if dst==NO || src==NO || dst==src: return
- tmp=vec.new<ScfgDep>()
- for i..deps.len:
-  d=deps[i]; p=_copy_dep_place(d.place,dst,src)
-  if p!=NO && d.target!=dst { d.place=p; tmp.push(d) }
- clear_deps_of(dst)
- for i..tmp.len:
-  d=tmp[i]; _=add_dep(d.place, d.target, d.gen, d.origin, d.kind)
- tmp.close()
+ use tmp=vec.new<ScfgDep>(); collect_copied(dst, src, true, &tmp); clear_deps_of(dst)
+ for i..tmp.len { d=tmp[i]; _=add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
 
-/// Re-borrow deps from `src` onto `dst`, or anchor directly on `fallback_target` if `src` has no deps (e.g. a param slice).
-ScfgState.reborrow_or_anchor(dst, src, fallback_target uint, origin ScfgSpan, kind byte) uses alloc:
+ScfgState.reborrow_or_anchor(dst, src, fallback_target uint, origin ScfgSpan, kind byte, flags byte = 0) uses alloc:
  if dst==NO || src==NO: return
- tmp=vec.new<ScfgDep>()
- for i..deps.len:
-  d=deps[i]; p=_copy_dep_place(d.place,dst,src)
-  if p!=NO && d.target!=dst { d.place=p; tmp.push(d) }
- clear_deps_of(dst)
+ use tmp=vec.new<ScfgDep>(); collect_copied(dst, src, true, &tmp); clear_deps_of(dst)
  if tmp.len>0:
-  for i..tmp.len { d=tmp[i]; _=add_dep(d.place, d.target, d.gen, d.origin, d.kind) }
- elif fallback_target!=NO && fallback_target!=dst:
-  _=add_dep(dst, fallback_target, 0, origin, kind)
- tmp.close()
+  for i..tmp.len { d=tmp[i]; _=add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
+ elif fallback_target!=NO && fallback_target!=dst: _=add_dep(dst, fallback_target, 0, origin, kind, flags)
 
 ScfgState.find_split(place uint) uint:
- for i..splits.len:
-  if splits[i].place==place: return i
+ for i..splits.len { if splits[i].place==place: return i }
  NO
 
 ScfgState.is_addressed(key uint) bool: _find_uint(&addressed, key)!=NO
@@ -320,8 +350,7 @@ ScfgState.mark_addressed(key uint) uses alloc:
 ScfgState.has_split_pair(a, b uint) bool:
  if a==NO || b==NO || a==b: return false
  lo=if a<b: a else: b; hi=if a<b: b else: a
- for i..split_pairs.len:
-  if split_pairs[i].a==lo && split_pairs[i].b==hi: return true
+ for i..split_pairs.len { if split_pairs[i].a==lo && split_pairs[i].b==hi: return true }
  false
 
 ScfgState.add_split_pair(a, b uint) uses alloc:
@@ -363,7 +392,6 @@ ScfgState.kill_splits_touching(key uint):
    last=split_pairs.len-1; split_pairs[j]=split_pairs[last]; split_pairs.truncate(last)
   else: j++
 
-/// Hull join of two split intervals for the same `place` and `root` (monotone: shrinks known disjointness).
 _hull_split(a, b ScfgSplit) ?ScfgSplit:
  if a.root!=b.root: return none
  lo=ScfgBound{val=0 is_var=false}
@@ -375,11 +403,13 @@ _hull_split(a, b ScfgSplit) ?ScfgSplit:
  if !lo.is_var && lo.val==0 && !hi.is_var && hi.val==0xffff_ffff_ffff_ffff: return none
  ScfgSplit{place=a.place root=a.root lo=lo hi=hi}
 
+_pc_equal(a const *ScfgState, ai uint, b const *ScfgState, bi uint) bool:
+ pa=a.partial_closed[ai]; pb=b.partial_closed[bi]
+ if pa.owner!=pb.owner || pa.path_n!=pb.path_n: return false
+ for k..pa.path_n { if a.pc_steps[pa.path_s+k]!=b.pc_steps[pb.path_s+k]: return false }
+ true
+
 /// Monotone join of `other` into `self`. Returns true iff `self` changed.
-/// - `moved`, `closed`, `uninit_tracked`, `deps`, `inval_spans`, `addressed`: set union
-/// - `uninit_init`: set intersection (must-init across all incoming paths!)
-/// - `splits`: intersection / monotone hull join (must-hold interval across all incoming paths!)
-/// - `trust_depth`: pointwise min (fail-closed if any path is outside `trust`)
 ScfgState.join_from(other const *ScfgState) bool uses alloc:
  if !other.reached: return false
  if !reached:
@@ -393,32 +423,44 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
   for i..other.splits.len: splits.push(other.splits[i])
   for i..other.split_pairs.len: split_pairs.push(other.split_pairs[i])
   for i..other.addressed.len: addressed.push(other.addressed[i])
+  for i..other.partial_closed.len: partial_closed.push(other.partial_closed[i])
+  for i..other.pc_steps.len: pc_steps.push(other.pc_steps[i])
   return true
  chg=false
  if other.trust_depth<trust_depth { trust_depth=other.trust_depth; chg=true }
- for i..other.moved.len:
-  if _add_event(&moved, other.moved[i].place, other.moved[i].span): chg=true
- for i..other.closed.len:
-  if _add_event(&closed, other.closed[i].place, other.closed[i].span): chg=true
+ for i..other.moved.len { if _add_event(&moved, other.moved[i].place, other.moved[i].span): chg=true }
+ for i..other.closed.len { if _add_event(&closed, other.closed[i].place, other.closed[i].span): chg=true }
  for i..other.uninit_tracked.len:
   k=other.uninit_tracked[i]
   if _find_uint(&uninit_tracked, k)==NO { uninit_tracked.push(k); chg=true }
- // Must-init intersection: drop any slot not initialized along `other`.
  i=0
  while i<uninit_init.len:
   k=uninit_init[i]
   if _find_uint(&other.uninit_init, k)==NO:
    last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last); chg=true
   else: i++
- for i..other.deps.len:
-  d=other.deps[i]
-  if add_dep(d.place, d.target, d.gen, d.origin, d.kind): chg=true
- for i..other.inval_spans.len:
-  if _add_event(&inval_spans, other.inval_spans[i].place, other.inval_spans[i].span): chg=true
+ orig_n=deps.len
+ for di..orig_n:
+  has_o=false
+  for j..other.deps.len { if _dep_same_id(deps[di], other.deps[j]) { has_o=true; break } }
+  if !has_o && (deps[di].flags & 2)==0 { deps[di].flags|=2; chg=true }
+ for oi..other.deps.len:
+  d=other.deps[oi]; fl=d.flags
+  has_s=false
+  for j..orig_n { if _dep_same_id(deps[j], d) { has_s=true; break } }
+  if !has_s: fl|=2
+  if add_dep(d.place, d.target, d.gen, d.origin, d.kind, fl, d.storage_place, d.storage_tail): chg=true
+ for i..other.inval_spans.len { if _add_event(&inval_spans, other.inval_spans[i].place, other.inval_spans[i].span): chg=true }
  for i..other.addressed.len:
   k=other.addressed[i]
   if _find_uint(&addressed, k)==NO { addressed.push(k); chg=true }
- // Must-hold split join: keep only splits valid along BOTH incoming paths (using monotone hull).
+ for oi..other.partial_closed.len:
+  found=false
+  for si..partial_closed.len { if _pc_equal(self, si, other, oi) { found=true; break } }
+  if !found:
+   op0=other.partial_closed[oi]; ps=pc_steps.len
+   for k..op0.path_n: pc_steps.push(other.pc_steps[op0.path_s+k])
+   partial_closed.push(ScfgPartialClose{owner=op0.owner path_s=ps path_n=op0.path_n span=op0.span}); chg=true
  si=0
  while si<splits.len:
   s=splits[si]
@@ -433,7 +475,6 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
     if h=_hull_split(s, os) { splits[si]=h; chg=true; si++ }
     else { last=splits.len-1; splits[si]=splits[last]; splits.truncate(last); chg=true }
    else: si++
- // Must-hold split-pair intersection: keep only pairs disjoint along BOTH incoming paths!
  pi=0
  while pi<split_pairs.len:
   p=split_pairs[pi]

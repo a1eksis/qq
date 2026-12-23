@@ -94,7 +94,7 @@ gate(keep Fn() uint,n uint) uint: keep()
 f() uint uses alloc mem:
  b=str.buf_from("a")
  gate(|| b.len, trust { b.close(); 0 })
-''', False, ("E130",)),
+''', False, ("E130", "E132")),
     "escaping_capture": ('''f() Fn() uint:
  x=1
  || x

@@ -1,0 +1,153 @@
+/// Shared lowering state, place helpers, and cleanup utilities for Safety CFG lowering.
+import ast.*; import tys.*; import scfg_ir.*; import sigs; import safety_flags
+import std/vec
+
+pkg struct DeferEntry: s, n, stmt uint
+pkg struct LoopEntry: brk, cont, defer_mark, local_mark uint
+pkg struct LocalEntry: place, ty, stmt uint, managed bool
+
+pkg struct LowerWalk:
+ sm *Sema
+ cfg *Scfg
+ lines sigs.LineIdx
+ block, depth, next_temp uint
+ defers Vec<DeferEntry>
+ loops Vec<LoopEntry>
+ locals Vec<LocalEntry>
+ generations Vec<uint>
+ temp_drops Vec<uint>
+ in_helper bool
+
+pkg LowerWalk.close() uses alloc:
+ lines.close(); defers.close(); loops.close(); locals.close(); generations.close(); temp_drops.close()
+
+pkg add_temp_drop(w *LowerWalk, val, ty uint) uses alloc:
+ if val!=NO && is_owns_ty(w.sm, ty): w.temp_drops.push(val)
+
+pkg flush_temp_drops(w *LowerWalk, file, line, col uint, keep uint=NO) uses alloc:
+ i=w.temp_drops.len
+ while i>0 { i--; p=w.temp_drops[i]; if p!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
+ w.temp_drops.clear()
+
+pkg mk_span(w *LowerWalk, file, line, col, end uint) ScfgSpan uses alloc:
+ ScfgSpan{=file =line =col start=span_offset(w.sm,w.cfg.fn_id,&w.lines,file,line,col) =end has_end=end!=0}
+
+pkg record_op(w *LowerWalk, kind byte, sub, origin, file, line, col, end uint,
+ dst, src, place, aux, target, target2 uint, flags byte) uses alloc:
+ orig=if w.in_helper: NO else: origin
+ w.cfg.record(ScfgOp{=kind subkind=sub block=w.block origin_expr=orig span=mk_span(w,file,line,col,end) =dst =src =place =aux =target =target2 =flags})
+
+pkg expr_op(w *LowerWalk, kind byte, sub, eid, dst, src, place, aux, target, target2 uint, flags byte) uses alloc:
+ ex=w.sm.ctx.exprs[eid]; record_op(w,kind,sub,eid,ex.file,ex.line,ex.col,ex.end,dst,src,place,aux,target,target2,flags)
+
+pkg stmt_op(w *LowerWalk, kind byte, sub, sid, dst, src, place, aux, target, target2 uint, flags byte) uses alloc:
+ st=w.sm.ctx.stmts[sid]; record_op(w,kind,sub,stmt_origin(w.sm,sid),st.file,st.line,st.col,0,dst,src,place,aux,target,target2,flags)
+
+pkg new_block(w *LowerWalk) uint uses alloc: w.cfg.new_block()
+
+pkg goto_blk(w *LowerWalk, target uint, origin, file, line, col uint) uses alloc:
+ record_op(w,SC_EXIT,SC_BRANCH,origin,file,line,col,0,NO,NO,NO,NO,target,target,0)
+
+pkg expr_goto(w *LowerWalk, target uint, eid uint) uses alloc:
+ ex=w.sm.ctx.exprs[eid]; goto_blk(w,target,eid,ex.file,ex.line,ex.col)
+
+pkg mk_temp(w *LowerWalk) uint uses alloc:
+ if w.next_temp>0x00ffffff { w.cfg.failed=true; return NO }
+ id=w.cfg.add_place(ScfgPlace{root_kind=SC_ROOT_TEMP root=w.next_temp}); w.next_temp++; id
+
+pkg mk_root(w *LowerWalk, k byte, id, gen uint) uint uses alloc:
+ if k==SC_ROOT_LOCAL { while w.generations.len<=id: w.generations.push(0); gen=w.generations[id] }
+ w.cfg.add_place(ScfgPlace{root_kind=k root=id generation=gen})
+
+pkg next_generation(w *LowerWalk, p, src uint, move bool) uint uses alloc:
+ if p==NO || p>=w.cfg.places.len: return p
+ dst=w.cfg.places[p]
+ if dst.root_kind!=SC_ROOT_LOCAL: return p
+ while w.generations.len<=dst.root: w.generations.push(0)
+ if move && src<w.cfg.places.len: w.generations[dst.root]=w.cfg.places[src].generation
+ else: w.generations[dst.root]++
+ w.cfg.add_place(ScfgPlace{root_kind=dst.root_kind root=dst.root generation=w.generations[dst.root] projection_s=dst.projection_s projection_n=dst.projection_n})
+
+pkg proj_place(w *LowerWalk, base uint, pk byte, value, origin uint) uint uses alloc:
+ if base>=w.cfg.places.len { w.cfg.failed=true; return NO }
+ bp=w.cfg.places[base]; ps=w.cfg.projections.len
+ for i in bp.projection_s..bp.projection_s+bp.projection_n: w.cfg.projections.push(w.cfg.projections[i])
+ w.cfg.projections.push(ScfgProjection{kind=pk =value origin_expr=origin})
+ w.cfg.add_place(ScfgPlace{root_kind=bp.root_kind root=bp.root generation=bp.generation projection_s=ps projection_n=bp.projection_n+1})
+
+pkg lower_place(w *LowerWalk, eid uint) uint uses alloc:
+ if eid==NO || eid>=w.sm.ctx.exprs.len || eid>=w.sm.einfo.len { w.cfg.failed=true; return NO }
+ ex=w.sm.ctx.exprs[eid]; ei=w.sm.einfo[eid]
+ if ex.kind==EK_IDENT:
+  if ei.rk==RK_GLOBAL: return mk_root(w,SC_ROOT_GLOBAL,ei.r1,0)
+  if ei.rk==RK_LOCAL: return mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,ei.r1),local_root_id(w.sm,w.cfg.fn_id,ei.r1),0)
+  if ei.rk==RK_SELF: return mk_root(w,SC_ROOT_PARAM,0,0)
+  if ei.rk==RK_CAPTURE: return mk_root(w,SC_ROOT_PARAM,100000+ei.r1,0)
+  if ei.rk==RK_SELF_FIELD || ei.rk==RK_WITH_FIELD:
+   root=if ei.rk==RK_SELF_FIELD: mk_root(w,SC_ROOT_PARAM,0,0) else: mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,ei.r1),local_root_id(w.sm,w.cfg.fn_id,ei.r1),0)
+   return proj_place(w,root,SC_PROJ_FIELD,ei.r2,eid)
+ if ex.kind==EK_FIELD && ex.a!=NO { base=lower_place(w,ex.a); return if base==NO: NO else: proj_place(w,base,SC_PROJ_FIELD,ei.r2,eid) }
+ if ex.kind==EK_DEREF && ex.a!=NO { base=lower_place(w,ex.a); return if base==NO: NO else: proj_place(w,base,SC_PROJ_DEREF,0,eid) }
+ if ex.kind==EK_INDEX { base=lower_place(w,ex.a); return if base==NO: NO else: proj_place(w,base,SC_PROJ_INDEX,ex.b,eid) }
+ mk_root(w,SC_ROOT_TEMP,eid,0)
+
+pkg bind_temp(w *LowerWalk, eid, val uint) uint uses alloc:
+ sp=lower_place(w,eid)
+ if sp<w.cfg.places.len && w.cfg.places[sp].root_kind==SC_ROOT_TEMP && val!=NO: val else: sp
+
+pkg address_place(w *LowerWalk, eid, fallback, depth uint) uint uses alloc:
+ if depth>=64 { w.cfg.failed=true; return fallback }
+ pl=lower_place(w,eid)
+ if pl<w.cfg.places.len && w.cfg.places[pl].root_kind!=SC_ROOT_TEMP: return pl
+ if eid>=w.sm.ctx.exprs.len: return fallback
+ ex=w.sm.ctx.exprs[eid]; ei=if eid<w.sm.einfo.len: w.sm.einfo[eid] else: ExprInfo{}
+ if ex.kind==EK_FIELD && ex.a!=NO:
+  p=address_place(w,ex.a,fallback,depth+1)
+  return if p==NO: NO else: proj_place(w,p,SC_PROJ_FIELD,ei.r2,eid)
+ if ex.kind==EK_INDEX:
+  p=address_place(w,ex.a,fallback,depth+1)
+  return if p==NO: NO else: proj_place(w,p,SC_PROJ_INDEX,ex.b,eid)
+ if ex.kind==EK_DEREF && ex.a!=NO:
+  p=address_place(w,ex.a,fallback,depth+1)
+  return if p==NO: NO else: proj_place(w,p,SC_PROJ_DEREF,0,eid)
+ i=w.cfg.ops.len
+ while i>0:
+  i--; o=w.cfg.ops[i]
+  if o.origin_expr==eid && o.dst!=NO && (o.kind in SC_ASSIGN,SC_MOVE,SC_COPY,SC_BORROW,SC_CALL,SC_UNINIT):
+   return o.dst
+ fallback
+
+pkg source_place(w *LowerWalk, eid, val uint) uint uses alloc:
+ if eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind in EK_IDENT,EK_FIELD,EK_DEREF,EK_INDEX: bind_temp(w,eid,val) else: val
+
+pkg close_target(w *LowerWalk, eid, arg_s, cal uint) uint uses alloc:
+ ex=w.sm.ctx.exprs[eid]; ce=w.sm.ctx.exprs[ex.a]
+ if ce.kind==EK_FIELD: return bind_temp(w,ce.a,cal)
+ if ex.ival>0:
+  ae=w.sm.ctx.cargs[ex.d].val; aex=w.sm.ctx.exprs[ae]
+  if aex.kind==EK_ADDROF: return bind_temp(w,aex.a,w.cfg.values[arg_s])
+  return source_place(w,ae,w.cfg.values[arg_s])
+ cal
+
+pkg bind_match_arm(w *LowerWalk, ar MatchArm, scr uint) uses alloc:
+ for j..ar.p_n:
+  if ar.p_s+j>=w.sm.pinfo.len: continue
+  pi=w.sm.pinfo[ar.p_s+j]
+  for bi..pi.b_n:
+   pb=w.sm.pbinds[pi.b_s+bi]
+   if pb.var_id==NO: continue
+   p=mk_root(w,SC_ROOT_LOCAL,pb.var_id,0); record_op(w,SC_COPY,0,NO,w.sm.fns[w.cfg.fn_id].file,ar.line,ar.col,0,p,scr,p,0,0,0,0)
+
+pkg bind_opt(w *LowerWalk, vid, cond_eid, cond_val uint) uses alloc:
+ if vid==NO: return
+ p=mk_root(w,SC_ROOT_LOCAL,vid,0); expr_op(w,SC_COPY,0,cond_eid,p,cond_val,p,0,0,0,0)
+
+pkg drop_locals(w *LowerWalk, mark uint, origin, file, line, col, skip_p uint, pop bool=true) uses alloc:
+ i=w.locals.len
+ while i>mark:
+  i--; v=w.locals[i]
+  if skip_p!=NO && skip_p<w.cfg.places.len && v.place<w.cfg.places.len:
+   sp=w.cfg.places[skip_p]; vp=w.cfg.places[v.place]
+   if sp.root_kind==vp.root_kind && sp.root==vp.root: continue
+  if is_owns_ty(w.sm,v.ty): record_op(w,SC_DROP,0,origin,file,line,col,0,NO,NO,v.place,v.stmt,0,0,if v.managed: 1 else: 0)
+ if pop: w.locals.truncate(mark)

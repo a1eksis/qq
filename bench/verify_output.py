@@ -342,12 +342,12 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
     check_entry("join_saved_slot_alias", join_saved_alias, "untracked store may overwrite RV64 saved register")
 
     # Disjoint full alias sets at a join must retain uncertainty when their union exceeds capacity.
-    alias_union = [addi(2, 2, -512), sd(8, 2, 504), addi(5, 2, 504), beq(10, 0, 72)]
-    alias_union += [sd(5, 2, off) for off in range(0, 128, 8)]
-    alias_union.append(jal(0, 72))
-    alias_union += [sd(5, 2, off) for off in range(0, 120, 8)]
-    alias_union += [sd(5, 2, 128), jal(0, 4), ld(6, 2, 128), sd(10, 6, 0),
-                    ld(8, 2, 504), addi(2, 2, 512), 0x00008067]
+    alias_union = [addi(2, 2, -1024), sd(8, 2, 1016), addi(5, 2, 1016), beq(10, 0, 264)]
+    alias_union += [sd(5, 2, off) for off in range(0, 512, 8)]
+    alias_union.append(jal(0, 264))
+    alias_union += [sd(5, 2, off) for off in range(0, 504, 8)]
+    alias_union += [sd(5, 2, 512), jal(0, 4), ld(6, 2, 512), sd(10, 6, 0),
+                    ld(8, 2, 1016), addi(2, 2, 1024), 0x00008067]
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(alias_union),
               td, "joined_alias_union_overflow", "untracked store may overwrite RV64 saved register")
 
@@ -394,11 +394,16 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
     def sb(rs2, rs1, imm):
         u = imm & 0xFFF
         return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | ((u & 31) << 7) | 0x23
-    ovf_narrow = [addi(2, 2, -512), sd(8, 2, 504), addi(5, 2, 256)]
-    ovf_narrow += [sd(5, 2, off) for off in range(0, 136, 8)]
-    ovf_narrow += [sb(0, 2, 128), ld(6, 2, 128), sd(10, 6, 0), ld(8, 2, 504), addi(2, 2, 512), 0x00008067]
+    ovf_narrow = [addi(2, 2, -1024), sd(8, 2, 1016), addi(5, 2, 768)]
+    ovf_narrow += [sd(5, 2, off) for off in range(0, 520, 8)]
+    ovf_narrow += [sb(0, 2, 512), ld(6, 2, 512), sd(10, 6, 0), ld(8, 2, 1016), addi(2, 2, 1024), 0x00008067]
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(ovf_narrow),
               td, "narrow_store_poisons_ovf_slot", "untracked store may overwrite RV64 saved register")
+    # 9. Outgoing stack argument carrying &saved_ra with non-stack a0..a7 must still poison the call.
+    stack_arg_saved = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 24), sd(5, 2, 0),
+                       addi(10, 0, 0), jal(1, 20), sd(0, 10, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(stack_arg_saved),
+              td, "stack_arg_escapes_saved_ptr", "untracked store may overwrite RV64 saved register")
 
     # Catch a 24-byte frame and a missing s0 restore.
     frame_idx = next(i for i, w in enumerate(words)
@@ -424,6 +429,7 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
 def check_rv64_sret_and_std(qq, env, td):
     src = td / "rv64_sret_std.qq"
     src.write_text(
+        "import std/os\n"
         "import std/url\n"
         "import std/yaml\n"
         "import std/regex\n"
@@ -436,9 +442,10 @@ def check_rv64_sret_and_std(qq, env, td):
         " if c: p = &b\n"
         " _ = _read(p)\n"
         " s\n"
-        "main() int uses alloc:\n"
+        "main() int uses io alloc:\n"
         " _ = _f(\"abcdef\", true)\n"
         " _ = _f(\"abcdef\", false)\n"
+        " if os.argc() > 999999 { _ = os.exec([\"true\"]) !_ { return 6 }; _ = os.exec_stderr([\"true\"]) !_ { return 7 } }\n"
         " u = url.parse(\"https://example.com/a?x=1\") !_ { return 1 }\n"
         " if u.host != \"example.com\": return 2\n"
         " d = yaml.parse(\"k: v\\n\") !_ { return 3 }\n"
@@ -1428,9 +1435,9 @@ def main():
         bad_r = subprocess.run([qq, "build", "-t", "c11", "--verify-output", "-o", str(td / "a.c"), str(src_a)], env=env, capture_output=True, text=True)
         assert bad_r.returncode == 2, (bad_r.returncode, bad_r.stderr)
 
-        # 7. Release self-host cross-target `--verify-output` gate (prevents release-only Win64/Linux/macOS verifier regressions)
+        # 7. Release self-host cross-target `--verify-output` gate (prevents release-only Win64/Linux/macOS/RV64 verifier regressions)
         sh_main = ROOT / "selfhost" / "src" / "main.qq"
-        for tgt in ("x86_64-windows", "x86_64-linux", "aarch64-linux", "aarch64"):
+        for tgt in ("x86_64-windows", "x86_64-linux", "aarch64-linux", "aarch64", "riscv64-linux"):
             subprocess.run(
                 [qq, "build", "--release", "-t", tgt, "--verify-output", "-o", str(td / f"qq_{tgt}"), str(sh_main)],
                 env=env, check=True,

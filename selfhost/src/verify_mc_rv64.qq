@@ -125,15 +125,11 @@ _is_noreturn_fn(p const *byte, off, size, va, f_entry uint, is_fn *Vec<uint>, vg
 /// Checks reachable RV64 paths for aligned calls and balanced saved-register frames.
 _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) McVerifyRes uses alloc mem:
  n = size / 4
- vgen = vec.zeros<uint>(n); vsp = vec.zeros<int>(n); vfp = vec.zeros<int>(n); vt6 = vec.zeros<int>(n); vra = vec.zeros<uint>(n)
- vflags = vec.zeros<byte>(n); vt6_imm_ok = vec.zeros<byte>(n); vt6_imm = vec.zeros<int>(n); vsv = vec.zeros<uint>(n); vdirty = vec.zeros<uint>(n)
- vslots = vec.zeros<int>(n * 13); vaddr_valid = vec.zeros<uint>(n); vaddr_bound = vec.zeros<uint>(n); vaddr_maybe = vec.zeros<uint>(n)
- vaddr_lo = vec.zeros<int>(n * 32); vaddr_hi = vec.zeros<int>(n * 32); vuncertain = vec.zeros<byte>(n); wl = vec.with_cap<RvState>(64)
- vmem_n = vec.zeros<byte>(n); vmem_kind = vec.zeros<byte>(n * 16); vmem_addr = vec.zeros<int>(n * 16); vmem_lo = vec.zeros<int>(n * 16); vmem_hi = vec.zeros<int>(n * 16)
- vovf_kind = vec.zeros<byte>(n); vovf_lo = vec.zeros<int>(n); vovf_hi = vec.zeros<int>(n); vovf_alo = vec.zeros<int>(n); vovf_ahi = vec.zeros<int>(n)
+ vgen = vec.zeros<uint>(n); vidx = vec.zeros<uint>(n)
+ states = vec.with_cap<RvState>(256); wl = vec.with_cap<RvState>(64)
  for fi..fns.len:
   entry = fns[fi]; gen = fi + 1
-  wl.clear(); wl.push(RvState{pc=entry sp=0})
+  states.clear(); wl.clear(); wl.push(RvState{pc=entry sp=0})
   while wl.len > 0:
    st = wl[wl.len - 1]; wl.len--
    pc = st.pc
@@ -143,77 +139,11 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      if !ok: return _fail("unrestored RV64 frame before next function", off + pc * 4)
      break
     if vgen[pc] == gen:
-     if vsp[pc] != st.sp: return _fail("inconsistent RV64 stack offset at control-flow merge", off + pc * 4)
-     if vsv[pc] != st.sv: return _fail("inconsistent RV64 saved-register slots at control-flow merge", off + pc * 4)
-     if vdirty[pc] != st.dirty: return _fail("inconsistent RV64 callee-saved writes at control-flow merge", off + pc * 4)
-     same = true
-     for i..13:
-      if (st.sv & (1 << i)) != 0 && vslots[pc * 13 + i] != st.slots[i] { same = false; break }
-     if !same: return _fail("inconsistent RV64 frame state at control-flow merge", off + pc * 4)
-     prev_imm_ok = vt6_imm_ok[pc] != 0
-     if prev_imm_ok != st.t6_imm_ok || (prev_imm_ok && vt6_imm[pc] != st.t6_imm): st.t6_imm_ok = false
-     alias_changed = prev_imm_ok && !st.t6_imm_ok
-     prev_ovf_k = vovf_kind[pc]; prev_ovf_l = vovf_lo[pc]; prev_ovf_h = vovf_hi[pc]; prev_ovf_al = vovf_alo[pc]; prev_ovf_ah = vovf_ahi[pc]
-     in_ovf_k = st.ovf_kind; in_ovf_l = st.ovf_lo; in_ovf_h = st.ovf_hi; in_ovf_al = st.ovf_alo; in_ovf_ah = st.ovf_ahi
-     jovf_k, jovf_l, jovf_h = rv_join_kind(st.sp, rv_save_floor(&st), prev_ovf_k, prev_ovf_l, prev_ovf_h, in_ovf_k, in_ovf_l, in_ovf_h)
-     jovf_al = if prev_ovf_k == 0: in_ovf_al elif in_ovf_k == 0: prev_ovf_al elif prev_ovf_al < in_ovf_al: prev_ovf_al else: in_ovf_al
-     jovf_ah = if prev_ovf_k == 0: in_ovf_ah elif in_ovf_k == 0: prev_ovf_ah elif prev_ovf_ah > in_ovf_ah: prev_ovf_ah else: in_ovf_ah
-     if jovf_k != prev_ovf_k || (jovf_k != 0 && (jovf_al != prev_ovf_al || jovf_ah != prev_ovf_ah)) || (jovf_k != 0 && jovf_k != 2 && (jovf_l != prev_ovf_l || jovf_h != prev_ovf_h)): alias_changed = true
-     st.ovf_kind = jovf_k; st.ovf_lo = jovf_l; st.ovf_hi = jovf_h; st.ovf_alo = jovf_al; st.ovf_ahi = jovf_ah
-     old_n = vmem_n[pc] as uint
-     for i..old_n:
-      addr = vmem_addr[pc * 16 + i]; pk = vmem_kind[pc * 16 + i]; pl = vmem_lo[pc * 16 + i]; ph = vmem_hi[pc * 16 + i]
-      ck byte = 0; cl int = 0; ch int = 0
-      if in_ovf_k != 0 && addr < in_ovf_ah + 8 && in_ovf_al < addr + 8 { ck = in_ovf_k; cl = in_ovf_l; ch = in_ovf_h }
-      for j..st.mem_n:
-       if st.mem_addr[j] == addr { ck = st.mem_kind[j]; cl = st.mem_lo[j]; ch = st.mem_hi[j]; break }
-      jk, jl, jh = rv_join_kind(st.sp, rv_save_floor(&st), pk, pl, ph, ck, cl, ch)
-      if jk != pk || (jk != 0 && jk != 2 && (jl != pl || jh != ph)):
-       vmem_kind[pc * 16 + i] = jk; vmem_lo[pc * 16 + i] = jl; vmem_hi[pc * 16 + i] = jh; alias_changed = true
-     for j..st.mem_n:
-      found = false
-      for i..old_n:
-       if vmem_addr[pc * 16 + i] == st.mem_addr[j] { found = true; break }
-      if !found:
-       p_ok = if prev_ovf_k != 0 && st.mem_addr[j] < prev_ovf_ah + 8 && prev_ovf_al < st.mem_addr[j] + 8: prev_ovf_k else: 0 as byte
-       jk, jl, jh = rv_join_kind(st.sp, rv_save_floor(&st), p_ok, prev_ovf_l, prev_ovf_h, st.mem_kind[j], st.mem_lo[j], st.mem_hi[j])
-       if old_n < 16:
-        vmem_addr[pc * 16 + old_n] = st.mem_addr[j]; vmem_lo[pc * 16 + old_n] = jl; vmem_hi[pc * 16 + old_n] = jh; vmem_kind[pc * 16 + old_n] = jk; old_n++; alias_changed = true
-       else:
-        ok0 = st.ovf_kind; ol0 = st.ovf_lo; oh0 = st.ovf_hi; oal0 = st.ovf_alo; oah0 = st.ovf_ahi
-        rv_ovf_add(&st, st.mem_addr[j], st.mem_addr[j], jk, jl, jh)
-        if st.ovf_kind != ok0 || st.ovf_lo != ol0 || st.ovf_hi != oh0 || st.ovf_alo != oal0 || st.ovf_ahi != oah0: alias_changed = true
-     vmem_n[pc] = old_n as byte; st.mem_n = old_n
-     for i..st.mem_n:
-      st.mem_addr[i] = vmem_addr[pc * 16 + i]; st.mem_lo[i] = vmem_lo[pc * 16 + i]; st.mem_hi[i] = vmem_hi[pc * 16 + i]; st.mem_kind[i] = vmem_kind[pc * 16 + i]
-     joined_uncertain = vuncertain[pc] != 0 || st.addr_uncertain
-     if joined_uncertain != (vuncertain[pc] != 0): alias_changed = true
-     st.addr_uncertain = joined_uncertain
-     prev_fp_ok = (vflags[pc] & 2) != 0; prev_t6_ok = (vflags[pc] & 4) != 0
-     for r in 1..32:
-      if r == 2: continue
-      bit = 1 << r
-      pk byte = 0; pl int = 0; ph int = 0
-      if r == 8 && prev_fp_ok { pk = 1; pl = vfp[pc]; ph = pl }
-      elif r == 31 && prev_t6_ok { pk = 1; pl = vt6[pc]; ph = pl }
-      elif (vaddr_valid[pc] & bit) != 0 { pk = 1; pl = vaddr_lo[pc * 32 + r]; ph = pl }
-      elif (vaddr_maybe[pc] & bit) != 0 { pk = 2 }
-      elif (vaddr_bound[pc] & bit) != 0 { pk = 3; pl = vaddr_lo[pc * 32 + r]; ph = vaddr_hi[pc * 32 + r] }
-      ck, cl, ch = rv_reg_info(&st, r)
-      jk, jl, jh = rv_join_kind(st.sp, rv_save_floor(&st), pk, pl, ph, ck, cl, ch)
-      if jk != pk || (jk != 0 && jk != 2 && (jl != pl || jh != ph)): alias_changed = true
-      rv_set_reg(&st, r, jk, jl, jh)
-     ra_same = ((vflags[pc] & 1) != 0) == st.ra_ok && (!st.ra_ok || vra[pc] == st.ra_pc)
-     if ra_same && !alias_changed: break
-     // A join can follow different calls. Their RA values differ, but frame state is unchanged.
-     st.ra_ok = false; st.ra_pc = 0; vflags[pc] &= ~1; vra[pc] = 0
-    vgen[pc] = gen; vsp[pc] = st.sp; vfp[pc] = st.fp; vt6[pc] = st.t6; vra[pc] = if st.ra_ok: st.ra_pc else: 0
-    vflags[pc] = (if st.ra_ok: 1 else: 0) | (if st.fp_ok: 2 else: 0) | (if st.t6_ok: 4 else: 0); vt6_imm_ok[pc] = st.t6_imm_ok as byte; vt6_imm[pc] = st.t6_imm; vsv[pc] = st.sv; vdirty[pc] = st.dirty
-    vaddr_valid[pc] = st.addr_valid; vaddr_bound[pc] = st.addr_bound; vaddr_maybe[pc] = st.addr_maybe; vuncertain[pc] = st.addr_uncertain as byte
-    vmem_n[pc] = st.mem_n as byte; vovf_kind[pc] = st.ovf_kind; vovf_lo[pc] = st.ovf_lo; vovf_hi[pc] = st.ovf_hi; vovf_alo[pc] = st.ovf_alo; vovf_ahi[pc] = st.ovf_ahi
-    for i..st.mem_n: { vmem_kind[pc * 16 + i] = st.mem_kind[i]; vmem_addr[pc * 16 + i] = st.mem_addr[i]; vmem_lo[pc * 16 + i] = st.mem_lo[i]; vmem_hi[pc * 16 + i] = st.mem_hi[i] }
-    for i..13: vslots[pc * 13 + i] = st.slots[i]
-    for r..32: { vaddr_lo[pc * 32 + r] = st.addr_lo[r]; vaddr_hi[pc * 32 + r] = st.addr_hi[r] }
+     jr, jerr = rv_join_state(&states[vidx[pc]], &st)
+     if jr < 0: return _fail(jerr, off + pc * 4)
+     if jr == 0: break
+    else:
+     vgen[pc] = gen; vidx[pc] = states.len; states.push(st)
     w = _u32(p, off + pc * 4); op = w & 0x7f
     old_t6_imm_ok = st.t6_imm_ok; old_t6_imm = st.t6_imm
     rv_t6_step(&st, w)
@@ -396,11 +326,18 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
    if pc >= n: return _fail("RV64 function falls through .text", off + size - 4)
  McVerifyRes{ok=true}
 
+_is_term_word(w uint) bool:
+ op = w & 0x7f
+ if op == 0x73 && w == 0x00100073: return true
+ if op == 0x6f && ((w >> 7) & 31) == 0: return true
+ op == 0x67 && ((w >> 7) & 31) == 0
+
 _verify_text(p const *byte, off, size, va, entry uint) McVerifyRes uses alloc mem:
  n = size / 4
  if n == 0 || entry >= n: return _fail("invalid RV64 .text entry", off)
  branches = vec.with_cap<_RvBr>(256); syscalls = 0; indirect_calls = 0
- is_fn = vec.zeros<uint>((n + 63) / 64); is_nr = vec.zeros<uint>((n + 63) / 64); fns = vec.with_cap<uint>(128); nr_cands = vec.with_cap<uint>(32)
+ is_fn = vec.zeros<uint>((n + 63) / 64); is_nr = vec.zeros<uint>((n + 63) / 64)
+ is_br = vec.zeros<uint>((n + 63) / 64); fns = vec.with_cap<uint>(128); nr_cands = vec.with_cap<uint>(32)
  fns.push(entry); is_fn[entry >> 6] |= 1 << (entry & 63)
  for i..n:
   w = _u32(p, off + i * 4)
@@ -414,6 +351,7 @@ _verify_text(p const *byte, off, size, va, entry uint) McVerifyRes uses alloc me
    branches.push(br)
    if br.call && (is_fn[br.target >> 6] & (1 << (br.target & 63))) == 0 { is_fn[br.target >> 6] |= 1 << (br.target & 63); fns.push(br.target) }
    elif op == 0x6f && rd == 0: nr_cands.push(br.target)
+   elif op == 0x63: is_br[br.target >> 6] |= 1 << (br.target & 63)
   elif op == 0x73 && w == 0x00000073: syscalls++
   if op == 0x17 && i + 1 < n:
    has_target, t = _rv_jalr_target(p, off, i + 1, va)
@@ -436,7 +374,8 @@ _verify_text(p const *byte, off, size, va, entry uint) McVerifyRes uses alloc me
  nr_gen = vec.zeros<uint>(n); nr_q = vec.with_cap<uint>(32); ng = 1
  for ci..nr_cands.len:
   tu = nr_cands[ci]
-  if !rv_bget(&is_nr, tu) && _is_noreturn_fn(p, off, size, va, tu, &is_fn, &nr_gen, ng, &nr_q):
+  standalone = rv_bget(&is_fn, tu) || ((tu == 0 || _is_term_word(_u32(p, off + (tu - 1) * 4))) && !rv_bget(&is_br, tu))
+  if standalone && !rv_bget(&is_nr, tu) && _is_noreturn_fn(p, off, size, va, tu, &is_fn, &nr_gen, ng, &nr_q):
    is_nr[tu >> 6] |= 1 << (tu & 63)
    if !rv_bget(&is_fn, tu) { is_fn[tu >> 6] |= 1 << (tu & 63); fns.push(tu) }
   ng++

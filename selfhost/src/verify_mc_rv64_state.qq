@@ -1,6 +1,9 @@
 /// RV64 verifier state and transfer helpers.
 pkg rv_sext(v, bits uint) int { sh = 64 - bits; ((v << sh) as int) >> sh }
 
+RV_MEM_CAP = 64
+RV_MIN_LO = -0x8000_0000
+
 pkg struct RvState:
  pc uint
  ra_pc uint
@@ -16,10 +19,10 @@ pkg struct RvState:
  addr_hi int[32]
  addr_uncertain bool
  mem_n uint
- mem_addr int[16]
- mem_lo int[16]
- mem_hi int[16]
- mem_kind byte[16]
+ mem_addr int[64]
+ mem_lo int[64]
+ mem_hi int[64]
+ mem_kind byte[64]
  ovf_kind byte
  ovf_lo int
  ovf_hi int
@@ -99,17 +102,17 @@ pkg rv_join_kind(sp, floor int, k1 byte, l1, h1 int, k2 byte, l2, h2 int) (byte,
  if k1 == 2 || k2 == 2: return (2, 0, 0)
  if k1 == 0:
   if k2 == 0: return (0, 0, 0)
-  if l2 < sp || h2 >= 0: return (2, 0, 0)
+  if l2 < RV_MIN_LO || h2 >= 0: return (2, 0, 0)
   return (3, l2, h2)
  if k2 == 0:
-  if l1 < sp || h1 >= 0: return (2, 0, 0)
+  if l1 < RV_MIN_LO || h1 >= 0: return (2, 0, 0)
   return (3, l1, h1)
  if k1 == 1 && k2 == 1 && l1 == l2: return (1, l1, l1)
  lo = if l1 < l2: l1 else: l2
  hi = if h1 > h2: h1 else: h2
- if lo < sp || hi >= 0: return (2, 0, 0)
+ if lo < RV_MIN_LO || hi >= 0: return (2, 0, 0)
  if k1 == 3 && k2 == 3:
-  if lo < l1: lo = sp
+  if lo < l1: lo = RV_MIN_LO
   if hi > h1:
    ceil = floor - 8
    if floor < 0 && hi <= ceil && h1 < ceil: hi = ceil
@@ -121,7 +124,7 @@ pkg rv_ovf_add(st *RvState, alo, ahi int, kind byte, lo, hi int):
  if st.ovf_kind == 0 { st.ovf_alo = alo; st.ovf_ahi = ahi }
  else { if alo < st.ovf_alo: st.ovf_alo = alo; if ahi > st.ovf_ahi: st.ovf_ahi = ahi }
  if st.ovf_kind == 2: return
- if kind == 2 || lo < st.sp || hi >= 0 { st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0; return }
+ if kind == 2 || lo < RV_MIN_LO || hi >= 0 { st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0; return }
  if st.ovf_kind == 0 { st.ovf_kind = 3; st.ovf_lo = lo; st.ovf_hi = hi; return }
  if lo < st.ovf_lo: st.ovf_lo = lo
  if hi > st.ovf_hi: st.ovf_hi = hi
@@ -140,7 +143,7 @@ pkg rv_mem_store(st *RvState, addr, width int, kind byte, lo, hi int):
  if st.ovf_kind == 3 && width < 8 && addr < st.ovf_ahi + 8 && st.ovf_alo < addr + width:
   st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0
  if kind != 0:
-  if st.mem_n == 16 { rv_ovf_add(st, addr, addr, kind, lo, hi); return }
+  if st.mem_n == RV_MEM_CAP { rv_ovf_add(st, addr, addr, kind, lo, hi); return }
   st.mem_addr[st.mem_n] = addr; st.mem_lo[st.mem_n] = lo; st.mem_hi[st.mem_n] = hi; st.mem_kind[st.mem_n] = kind; st.mem_n++
 
 pkg rv_mem_store_bound(st *RvState, slo, shi, width int, kind byte, lo, hi int):
@@ -219,6 +222,13 @@ pkg rv_call_escape(st *RvState):
   else:
    if esc_k == 0 { esc_k = 3; esc_lo = lo; esc_hi = hi }
    else { if lo < esc_lo: esc_lo = lo; if hi > esc_hi: esc_hi = hi }
+ // Outgoing stack arguments sit above SP: any saved-overlapping slot or unbounded slot at SP can escape.
+ if st.ovf_kind != 0 && st.ovf_kind != 2 && rv_overlaps_saved(st, st.ovf_lo, st.ovf_hi, 1): saved_esc = true
+ for i..st.mem_n:
+  if st.mem_kind[i] != 2 && rv_overlaps_saved(st, st.mem_lo[i], st.mem_hi[i], 1): saved_esc = true
+ if st.ovf_kind == 2 && st.ovf_alo <= st.sp + 256 && st.ovf_ahi >= st.sp: saved_esc = true
+ for i..st.mem_n:
+  if st.mem_kind[i] == 2 && st.mem_addr[i] == st.sp: saved_esc = true
  if any_stack:
   if st.ovf_kind != 0:
    ovf_hit = false; ovf_below = false
@@ -252,7 +262,7 @@ pkg rv_call_escape(st *RvState):
   if hit && st.mem_kind[i] != 2:
    nlo = if st.mem_lo[i] < esc_lo: st.mem_lo[i] else: esc_lo
    nhi = if st.mem_hi[i] > esc_hi: st.mem_hi[i] else: esc_hi
-   if nlo < st.sp || nhi >= 0: st.mem_kind[i] = 2
+   if nlo < RV_MIN_LO || nhi >= 0: st.mem_kind[i] = 2
    else { st.mem_kind[i] = 3; st.mem_lo[i] = nlo; st.mem_hi[i] = nhi }
  if st.ovf_kind == 3:
   ovf_hit = false
@@ -262,7 +272,7 @@ pkg rv_call_escape(st *RvState):
   if ovf_hit:
    if esc_lo < st.ovf_lo: st.ovf_lo = esc_lo
    if esc_hi > st.ovf_hi: st.ovf_hi = esc_hi
-   if st.ovf_lo < st.sp || st.ovf_hi >= 0 { st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0 }
+   if st.ovf_lo < RV_MIN_LO || st.ovf_hi >= 0 { st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0 }
 
 pkg rv_save(st *RvState, idx uint, addr int) bool:
  bit = 1 << idx
@@ -284,5 +294,65 @@ pkg rv_check_ret(st *RvState) (bool, str):
  if st.sv != 0: return (false, "unrestored RV64 callee-saved register at return")
  if st.dirty != 0: return (false, "clobbered unsaved RV64 callee-saved register at return")
  (true, "")
+
+/// Joins incoming `st` into previously recorded `prev` at a merge point.
+/// Returns (0, "") when converged, (1, "") when widened, or (-1, err) on mismatch.
+pkg rv_join_state(prev, st *RvState) (int, str):
+ if prev.sp != st.sp: return (-1, "inconsistent RV64 stack offset at control-flow merge")
+ if prev.sv != st.sv: return (-1, "inconsistent RV64 saved-register slots at control-flow merge")
+ if prev.dirty != st.dirty: return (-1, "inconsistent RV64 callee-saved writes at control-flow merge")
+ for i..13:
+  if (st.sv & (1 << i)) != 0 && prev.slots[i] != st.slots[i]: return (-1, "inconsistent RV64 frame state at control-flow merge")
+ if prev.t6_imm_ok != st.t6_imm_ok || (prev.t6_imm_ok && prev.t6_imm != st.t6_imm): st.t6_imm_ok = false
+ alias_changed = prev.t6_imm_ok && !st.t6_imm_ok
+ floor = rv_save_floor(st)
+ pok = prev.ovf_kind; pol = prev.ovf_lo; poh = prev.ovf_hi; poal = prev.ovf_alo; poah = prev.ovf_ahi
+ iok = st.ovf_kind; iol = st.ovf_lo; ioh = st.ovf_hi; ioal = st.ovf_alo; ioah = st.ovf_ahi
+ jok, jol, joh = rv_join_kind(st.sp, floor, pok, pol, poh, iok, iol, ioh)
+ joal = if pok == 0: ioal elif iok == 0: poal elif poal < ioal: poal else: ioal
+ joah = if pok == 0: ioah elif iok == 0: poah elif poah > ioah: poah else: ioah
+ if jok != pok || (jok != 0 && (joal != poal || joah != poah)) || (jok != 0 && jok != 2 && (jol != pol || joh != poh)): alias_changed = true
+ st.ovf_kind = jok; st.ovf_lo = jol; st.ovf_hi = joh; st.ovf_alo = joal; st.ovf_ahi = joah
+ old_n = prev.mem_n
+ for i..old_n:
+  addr = prev.mem_addr[i]; pk = prev.mem_kind[i]; pl = prev.mem_lo[i]; ph = prev.mem_hi[i]
+  ck byte = 0; cl int = 0; ch int = 0
+  if iok != 0 && addr < ioah + 8 && ioal < addr + 8 { ck = iok; cl = iol; ch = ioh }
+  for j..st.mem_n:
+   if st.mem_addr[j] == addr { ck = st.mem_kind[j]; cl = st.mem_lo[j]; ch = st.mem_hi[j]; break }
+  jk, jl, jh = rv_join_kind(st.sp, floor, pk, pl, ph, ck, cl, ch)
+  if jk != pk || (jk != 0 && jk != 2 && (jl != pl || jh != ph)):
+   prev.mem_kind[i] = jk; prev.mem_lo[i] = jl; prev.mem_hi[i] = jh; alias_changed = true
+ for j..st.mem_n:
+  found = false
+  for i..old_n:
+   if prev.mem_addr[i] == st.mem_addr[j] { found = true; break }
+  if !found:
+   p_ok = if pok != 0 && st.mem_addr[j] < poah + 8 && poal < st.mem_addr[j] + 8: pok else: 0 as byte
+   jk, jl, jh = rv_join_kind(st.sp, floor, p_ok, pol, poh, st.mem_kind[j], st.mem_lo[j], st.mem_hi[j])
+   if old_n < RV_MEM_CAP:
+    prev.mem_addr[old_n] = st.mem_addr[j]; prev.mem_lo[old_n] = jl; prev.mem_hi[old_n] = jh; prev.mem_kind[old_n] = jk; old_n++; alias_changed = true
+   else:
+    ok0 = st.ovf_kind; ol0 = st.ovf_lo; oh0 = st.ovf_hi; oal0 = st.ovf_alo; oah0 = st.ovf_ahi
+    rv_ovf_add(st, st.mem_addr[j], st.mem_addr[j], jk, jl, jh)
+    if st.ovf_kind != ok0 || st.ovf_lo != ol0 || st.ovf_hi != oh0 || st.ovf_alo != oal0 || st.ovf_ahi != oah0: alias_changed = true
+ prev.mem_n = old_n; st.mem_n = old_n
+ for i..old_n:
+  st.mem_addr[i] = prev.mem_addr[i]; st.mem_lo[i] = prev.mem_lo[i]; st.mem_hi[i] = prev.mem_hi[i]; st.mem_kind[i] = prev.mem_kind[i]
+ joined_uncertain = prev.addr_uncertain || st.addr_uncertain
+ if joined_uncertain != prev.addr_uncertain: alias_changed = true
+ st.addr_uncertain = joined_uncertain
+ for r in 1..32:
+  if r == 2: continue
+  pk, pl, ph = rv_reg_info(prev, r)
+  ck, cl, ch = rv_reg_info(st, r)
+  jk, jl, jh = rv_join_kind(st.sp, floor, pk, pl, ph, ck, cl, ch)
+  if jk != pk || (jk != 0 && jk != 2 && (jl != pl || jh != ph)): alias_changed = true
+  rv_set_reg(st, r, jk, jl, jh)
+ ra_same = prev.ra_ok == st.ra_ok && (!st.ra_ok || prev.ra_pc == st.ra_pc)
+ if ra_same && !alias_changed: return (0, "")
+ // A join can follow different calls. Their RA values differ, but frame state is unchanged.
+ st.ra_ok = false; st.ra_pc = 0; *prev = *st
+ (1, "")
 
 pkg rv_bget(bs *Vec<uint>, i uint) bool: (bs[i >> 6] & (1 << (i & 63))) != 0

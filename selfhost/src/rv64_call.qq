@@ -28,8 +28,24 @@ _uses_arg_reg(g *RGen, eid uint) bool:
   lid = g.sm.einfo[ex.a].r1; if lid < g.loc_reg.len: r = g.loc_reg[lid]
  r >= A0 && r <= A7
 
+_local_addr_slot(g *RGen, eid uint) uint:
+ cur = eid; ex = g.sm.ctx.exprs[cur]
+ while ex.kind == EK_CAST && g.sm.einfo[cur].ty == g.sm.einfo[ex.b].ty { cur = ex.b; ex = g.sm.ctx.exprs[cur] }
+ ei = g.sm.einfo[cur]
+ if ei.rk == RK_LOCAL && drop_plan.expr_acts(g.sm, eid).1 == 0 && g.loc_off[ei.r1] != 0: return SLOT_ADDR | g.loc_off[ei.r1]
+ 0
+
+_clear_sret_tmp(g *RGen, off, ty uint) uses alloc:
+ if !g.a.rv64: return
+ n = pool.align_u(g.sm.ty_size(ty), 8)
+ if n <= inline_bytes(g): emit_zero_fp(g, off, n)
+
 _eval_arg_slot(g *RGen, av, pt uint) uint:
  if pt != NO && !is_scalar(g.sm, pt) { at = alloc_tmp_ty(g, pt); rv64_expr.emit_coerce(g, av, pt, at); return SLOT_ADDR | at }
+ aex = g.sm.ctx.exprs[av]
+ if aex.kind == EK_ADDROF && drop_plan.expr_acts(g.sm, av).1 == 0:
+  ls = _local_addr_slot(g, aex.a)
+  if ls != 0: return ls
  rv64_expr.emit_coerce(g, av, pt, 0); sl = alloc_tmp(g, 8, 8); st_w_fp(g, A0, sl); sl
 
 _emit_fn_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint):
@@ -63,12 +79,18 @@ _emit_fn_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint):
      for ai in 1..ex.ival: _ = rv_reg.try_emit_simple(g, g.sm.ctx.cargs[ex.d + ai].val, A0 + ai)
     call_fn(g, fid); return
  sret_d = 0; slots = vec.with_cap<uint>(f.par_n + 2)
- if hs { sret_d = if dst != 0: dst else: alloc_tmp_ty(g, f.ret); slots.push(SLOT_ADDR | sret_d) }
+ if hs { sret_d = if dst != 0: dst else { sd = alloc_tmp_ty(g, f.ret); _clear_sret_tmp(g, sd, f.ret); sd }; slots.push(SLOT_ADDR | sret_d) }
  if is_m:
-  rs = alloc_tmp(g, 8, 8)
-  if ci.r2 != 0: ld_self(g, A0)
-  else { base = g.sm.ctx.exprs[ex.a].a; if g.sm.is_ptr(g.sm.einfo[base].ty): rv64_expr.emit_val(g, base, 0) else: rv64_expr.emit_addr(g, base) }
-  st_w_fp(g, A0, rs); slots.push(rs)
+  if ci.r2 == 0:
+   base = g.sm.ctx.exprs[ex.a].a
+   ls = if !g.sm.is_ptr(g.sm.einfo[base].ty): _local_addr_slot(g, base) else: 0
+   if ls != 0 { slots.push(ls) }
+   else:
+    rs = alloc_tmp(g, 8, 8)
+    if g.sm.is_ptr(g.sm.einfo[base].ty): rv64_expr.emit_val(g, base, 0) else: rv64_expr.emit_addr(g, base)
+    st_w_fp(g, A0, rs); slots.push(rs)
+  else:
+   rs = alloc_tmp(g, 8, 8); ld_self(g, A0); st_w_fp(g, A0, rs); slots.push(rs)
  ab = slots.len
  for _..f.par_n: slots.push(SLOT_IMM)
  for ai..ex.ival { pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); slots[ab + pi] = _eval_arg_slot(g, g.sm.ctx.cargs[ex.d + ai].val, g.sm.fparams[f.par_s + pi].ty) }
@@ -78,7 +100,7 @@ _emit_fn_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint):
 _emit_iface_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint):
  im = g.sm.imethods[g.sm.ifaces[ci.r1].im_s + ci.r2]; hs = has_sret(g.sm, im.ret)
  sret_d = 0; slots = vec.with_cap<uint>(im.par_n + 2)
- if hs { sret_d = if dst != 0: dst else: alloc_tmp_ty(g, im.ret); slots.push(SLOT_ADDR | sret_d) }
+ if hs { sret_d = if dst != 0: dst else { sd = alloc_tmp_ty(g, im.ret); _clear_sret_tmp(g, sd, im.ret); sd }; slots.push(SLOT_ADDR | sret_d) }
  rv64_expr.emit_val(g, g.sm.ctx.exprs[ex.a].a, 0)
  g.a.ld(T0, A0, 8); g.a.load_sz(T0, T0, (ci.r2 * 8) as int, 8, false); g.a.ld(A0, A0, 0)
  fns = alloc_tmp(g, 8, 8); st_w_fp(g, T0, fns)
@@ -95,7 +117,7 @@ _emit_ind_call(g *RGen, ex Expr, cty_id, dst uint):
  if is_cl { g.a.ld(T0, A0, 8); g.a.ld(A0, A0, 0); envs = alloc_tmp(g, 8, 8); st_w_fp(g, T0, envs) }
  fns = alloc_tmp(g, 8, 8); st_w_fp(g, A0, fns)
  hs = has_sret(g.sm, rt); sret_d = 0; slots = vec.with_cap<uint>(cty.b + 2)
- if hs { sret_d = if dst != 0: dst else: alloc_tmp_ty(g, rt); slots.push(SLOT_ADDR | sret_d) }
+ if hs { sret_d = if dst != 0: dst else { sd = alloc_tmp_ty(g, rt); _clear_sret_tmp(g, sd, rt); sd }; slots.push(SLOT_ADDR | sret_d) }
  if is_cl: slots.push(envs)
  for i..ex.ival { pt = if i < cty.b: g.sm.tids[cty.a + i] else: NO; slots.push(_eval_arg_slot(g, g.sm.ctx.cargs[ex.d + i].val, pt)) }
  dispatch_slots(g, slots.as_slice(), true, fns, 0, 0)

@@ -8,6 +8,11 @@ _copy(a *Asm):
  lp = a.pos(); a.lbu(T3, T1, 0); a.sb(T3, T0, 0)
  a.addi(T1, T1, 1); a.addi(T0, T0, 1); a.addi(T2, T2, -1); a.b_pos(BR_NE, T2, ZERO, lp)
 
+// Copy T2 nonempty bytes from T1 into SP[A0..], advancing A0. Bounds checked at caller.
+_copy_sp(a *Asm):
+ lp = a.pos(); a.lbu(T3, T1, 0); a.add(T0, SP, A0); a.sb(T3, T0, 0)
+ a.addi(T1, T1, 1); a.addi(A0, A0, 1); a.addi(T2, T2, -1); a.b_pos(BR_NE, T2, ZERO, lp)
+
 // One allocation for argv, its null sentinel and the NUL-terminated arguments.
 _argv(a *Asm, alloc_pos uint) uint:
  empty = a.b_fwd(BR_EQ, A2, ZERO)
@@ -28,37 +33,41 @@ _argv(a *Asm, alloc_pos uint) uint:
  a.patch_j_here(empty); a.patch_j_here(huge); a.patch_j_here(negative); a.patch_j_here(overflow)
  invalid = a.j_fwd(); a.patch_j_here(good); invalid
 
-// A slash bypasses PATH. Otherwise S4 scans the components, including empty ones.
+_exec(a *Asm, argc_off uint):
+ a.mv(A1, S1)
+ // Pass the initial stack's envp, immediately after argv[argc].
+ emit_glob_addr(a, T0, argc_off); a.ld(T1, T0, 0); a.ld(A2, T0, 8)
+ a.slli(T1, T1, 3); a.add(A2, A2, T1); a.addi(A2, A2, 8)
+ syscall(a, SYS_EXECVE)
+
+// A slash bypasses PATH. Otherwise T5 scans the components, including empty ones.
 _search(a *Asm, ro *Buf, argc_off, env_pos uint):
- a.ld(S2, S1, 0); a.mv(S3, S2); a.li(S4, 0); a.li(T1, '/' as uint)
+ a.ld(S2, S1, 0); a.mv(S3, S2); a.li(T1, '/' as uint)
  name = a.pos(); a.lbu(T0, S3, 0); a.addi(S3, S3, 1)
  direct = a.b_fwd(BR_EQ, T0, T1); a.b_pos(BR_NE, T0, ZERO, name)
  a.sub(S3, S3, S2); a.li(T0, 1); empty = a.b_fwd(BR_EQ, S3, T0)
  emit_ro_addr(a, A0, ro.len); ro.push("PATH"); a.li(A1, 4); a.call_pos(env_pos)
- a.mv(S4, A0); found = a.b_fwd(BR_NE, S4, ZERO)
- emit_ro_addr(a, S4, ro.len); ro.push("/bin:/usr/bin\x00"); a.patch_j_here(found)
+ a.mv(T5, A0); found = a.b_fwd(BR_NE, T5, ZERO)
+ emit_ro_addr(a, T5, ro.len); ro.push("/bin:/usr/bin\x00"); a.patch_j_here(found)
  a.add_imm(SP, SP, -4096)
- component = a.pos(); a.mv(T1, S4); a.li(T2, ':' as uint)
- scan = a.pos(); a.lbu(T3, S4, 0); colon = a.b_fwd(BR_EQ, T3, T2)
- end = a.b_fwd(BR_EQ, T3, ZERO); a.addi(S4, S4, 1); a.j_pos(scan)
+ component = a.pos(); a.mv(T1, T5); a.li(T2, ':' as uint)
+ scan = a.pos(); a.lbu(T3, T5, 0); colon = a.b_fwd(BR_EQ, T3, T2)
+ end = a.b_fwd(BR_EQ, T3, ZERO); a.addi(T5, T5, 1); a.j_pos(scan)
  a.patch_j_here(colon); a.patch_j_here(end)
- a.sub(T2, S4, T1); current = a.b_fwd(BR_EQ, T2, ZERO)
+ a.sub(T2, T5, T1); current = a.b_fwd(BR_EQ, T2, ZERO)
  a.add(T3, T2, S3); a.li(T0, 4096); long_dir = a.b_fwd(BR_GEU, T3, T0)
- a.mv(T0, SP); _copy(a); a.li(T3, '/' as uint); a.sb(T3, T0, 0); a.addi(T0, T0, 1)
- a.mv(T1, S2); a.mv(T2, S3); _copy(a); a.mv(A0, SP); ready = a.j_fwd()
- a.patch_j_here(direct); a.patch_j_here(current); a.mv(A0, S2)
- a.patch_j_here(ready); a.mv(A1, S1)
- // Pass the initial stack's envp, immediately after argv[argc].
- emit_glob_addr(a, T0, argc_off); a.ld(T1, T0, 0); a.ld(A2, T0, 8)
- a.slli(T1, T1, 3); a.add(A2, A2, T1); a.addi(A2, A2, 8)
- syscall(a, SYS_EXECVE); explicit = a.b_fwd(BR_EQ, S4, ZERO)
+ a.li(A0, 0); _copy_sp(a); a.li(T3, '/' as uint); a.add(T0, SP, A0); a.sb(T3, T0, 0); a.addi(A0, A0, 1)
+ a.mv(T1, S2); a.mv(T2, S3); _copy_sp(a); a.mv(A0, SP); ready = a.j_fwd()
+ a.patch_j_here(current); a.mv(A0, S2)
+ a.patch_j_here(ready); _exec(a, argc_off)
  a.li(T0, -2 as uint); missing = a.b_fwd(BR_EQ, A0, T0)
  a.li(T0, -13 as uint); denied = a.b_fwd(BR_EQ, A0, T0)
  a.li(T0, -20 as uint); stop = a.b_fwd(BR_NE, A0, T0)
  a.patch_j_here(long_dir); a.patch_j_here(missing); a.patch_j_here(denied)
- a.lbu(T0, S4, 0); a.addi(S4, S4, 1); a.b_pos(BR_NE, T0, ZERO, component)
- a.patch_j_here(stop); a.add_imm(SP, SP, 4096)
- a.patch_j_here(explicit); a.patch_j_here(empty)
+ a.lbu(T0, T5, 0); a.addi(T5, T5, 1); a.b_pos(BR_NE, T0, ZERO, component)
+ a.patch_j_here(stop); a.add_imm(SP, SP, 4096); exhausted = a.j_fwd()
+ a.patch_j_here(direct); a.mv(A0, S2); _exec(a, argc_off)
+ a.patch_j_here(exhausted); a.patch_j_here(empty)
 
 _close(a *Asm, off int) { a.lw(A0, SP, off); syscall(a, SYS_CLOSE) }
 

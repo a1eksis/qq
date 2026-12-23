@@ -2,6 +2,7 @@
 /// and deterministic analytical software SDF framebuffer rasterizer.
 
 import std/vec
+import std/math
 import std/str
 import std/bytes
 
@@ -146,15 +147,13 @@ DrawList.text(x, y f32, s str, color word, scale f32 = 1.0) uses alloc:
 
 _abs_i(x int) int: if x < 0: -x else: x
 
-_clamp_floor(v f64, lo, hi int) int:
- if !(v > (lo as f64)): return lo
- if v >= (hi as f64): return hi
- i = v as int; if (i as f64) > v: i - 1 else: i
+_clamp_floor(v f64, lo, hi uint) uint:
+ if !(v > (lo as f64)): lo elif v >= (hi as f64): hi else: v as uint
 
-_clamp_ceil(v f64, lo, hi int) int:
+_clamp_ceil(v f64, lo, hi uint) uint:
  if !(v > (lo as f64)): return lo
  if v >= (hi as f64): return hi
- i = v as int; if (i as f64) < v: i + 1 else: i
+ i = v as uint; i + (((i as f64) < v) as uint)
 
 _to_q8(x f64) int:
  if !(x == x): return 0
@@ -167,34 +166,36 @@ _span_q8(x, w f32) (int, int):
  x0 = _to_q8(xf); x1 = _to_q8(xf + wf)
  (x0, if x1 > x0: x1 - x0 else: 0)
 
-_isqrt_u64(n uint) uint:
- if n == 0: return 0
- x = 1 << ((65 - clz(n)) >> 1)
- while true:
-  y = (x + n / x) >> 1
-  if y >= x: return x
-  x = y
-
 _sdf_q8(ax, ay, r_q int) int:
  if ax > 0 && ay > 0:
   n = (ax as uint) * (ax as uint) + (ay as uint) * (ay as uint)
-  (((_isqrt_u64(n << 2) + 1) >> 1) as int) - r_q
+  // Q8 bounds keep n below 2^61. Round at (k + 1/2)^2 using the exact integer n.
+  k = math.sqrt(n as f64) as uint
+  (k + ((n > k * (k + 1)) as uint)) as int - r_q
  else:
   (if ax > ay: ax else: ay) - r_q
 
-// Exact integer division by 255 for all x in 0..65534 (0 mismatches).
-_div255(x uint) uint: (x + 1 + (x >> 8)) >> 8
+_with_alpha(c word, a uint) word: (c & 0xff_ffff) | ((a as word) << 24)
 
-_blend(buf []byte, o uint, sr, sg, sb byte, a uint):
- if a >= 255:
-  buf[o] = sr; buf[o + 1] = sg; buf[o + 2] = sb; buf[o + 3] = 255
-  return
- inv = 255 - a
- buf[o] = _div255((sr as uint) * a + (buf[o] as uint) * inv + 127) as byte
- buf[o + 1] = _div255((sg as uint) * a + (buf[o + 1] as uint) * inv + 127) as byte
- buf[o + 2] = _div255((sb as uint) * a + (buf[o + 2] as uint) * inv + 127) as byte
- oa = a + _div255((buf[o + 3] as uint) * inv + 127)
- buf[o + 3] = (if oa > 255: 255 else: oa) as byte
+// Spread the bytes as R, B, G, A. Each 16-bit lane fits 255*255 + 128 + 254.
+const _LANES = 0x00ff_00ff_00ff_00ff
+_widen(p uint) uint: (p | (p << 24)) & _LANES
+// The alpha lane starts at 255 so it contributes a, just as RGB contributes color * a / 255.
+_source(color word, a uint) uint: _widen((color as uint) | 0xff00_0000) * a + 0x0080_0080_0080_0080
+
+// Including the 128 bias, adding the high byte then shifting rounds each channel to nearest.
+_over(dst, src, inv uint) uint:
+ x = src + _widen(dst) * inv
+ y = ((x + ((x >> 8) & _LANES)) >> 8) & _LANES
+ (y | (y >> 24)) & 0xffff_ffff
+
+_blend(buf []byte, o uint, color word):
+ a = (color >> 24) as uint
+ if a == 0: return
+ assert(o <= buf.len && buf.len - o >= 4)
+ trust:
+  c = if a == 255: color as uint else: _over(bytes.r_u32_le(buf.ptr, o), _source(color, a), 255 - a)
+  bytes.w_u32_le(buf.ptr, o, c)
 
 /// Deterministic RGBA8 software SDF framebuffer (`w * h * 4` bytes).
 struct Framebuffer:
@@ -210,7 +211,7 @@ Framebuffer.as_bytes() []byte: px.as_slice()
 /// Releases the backing pixel buffer.
 Framebuffer.close() uses alloc: px.close()
 
-/// Fills every pixel with the packed RGBA color.
+/// Copies packed bytes verbatim. Use zero for a transparent background or supply premultiplied RGBA.
 Framebuffer.clear(color word): _clear_buf(px.as_slice(), color)
 
 // Double a 4 KiB seed, then reuse a bounded prefix to keep the source hot.
@@ -224,40 +225,38 @@ _clear_buf(data []byte, color word):
   bytes.copy_within(data, i, 0, count)
   i += count
 
+// First pixel center at or beyond a Q8 boundary.
+_edge(q int, lo, hi uint) uint:
+ x = (q + 127) >> 8
+ x max= lo as int; x min= hi as int
+ x as uint
+
 _rast_glyph(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  gidx = rec.glyph as uint
  if gidx >= 96: return
  bits = FONT_5X7[gidx]
  if bits == 0: return
- fr = (rec.fill & 0xff) as byte
- fg = ((rec.fill >> 8) & 0xff) as byte
- fb = ((rec.fill >> 16) & 0xff) as byte
- fa = ((rec.fill >> 24) & 0xff) as uint
+ fa = (rec.fill >> 24) as uint
  if fa == 0: return
  rx_q, rw_q = _span_q8(rec.x, rec.w); ry_q, rh_q = _span_q8(rec.y, rec.h)
  if rw_q <= 0 || rh_q <= 0: return
- for py in by0..by1:
-  py_q = ((py as int) << 8) + 128
-  if py_q < ry_q || py_q >= ry_q + rh_q: continue
-  gy = ((py_q - ry_q) * 7) / rh_q
-  row_bits = (bits >> ((gy as uint) * 5)) & 31
-  if row_bits == 0: continue
+ // ceil(i * width / 5) is the first subpixel in column i.
+ edges uint[6]
+ for i..6: edges[i] = _edge(rx_q + ((i as int) * rw_q + 4) / 5, bx0, bx1)
+ if edges[0] == edges[5]: return
+ for py in _edge(ry_q, by0, by1).._edge(ry_q + rh_q, by0, by1):
+  gy = ((((py as int) << 8) + 128 - ry_q) * 7) / rh_q
+  columns = (bits >> ((gy as uint) * 5)) & 31
   row_off = py * w * 4
-  for px_i in bx0..bx1:
-   px_q = ((px_i as int) << 8) + 128
-   if px_q < rx_q || px_q >= rx_q + rw_q: continue
-   gx = ((px_q - rx_q) * 5) / rw_q
-   if ((row_bits >> (gx as uint)) & 1) != 0:
-    _blend(buf, row_off + px_i * 4, fr, fg, fb, fa)
+  while columns != 0:
+   j = ctz(columns); columns &= columns - 1
+   for px_i in edges[j]..edges[j + 1]:
+    _blend(buf, row_off + px_i * 4, rec.fill)
 
 // Pixel centers in [cx - span_x, cx + span_x], clipped to [bx0, bx1).
 _interior(cx, span_x int, bx0, bx1 uint) (uint, uint):
- if span_x > 0:
-  lo_i = (cx - span_x + 127) >> 8
-  hi_i = ((cx + span_x - 128) >> 8) + 1
-  lo_i max= bx0 as int; hi_i min= bx1 as int
-  if lo_i < hi_i: return (lo_i as uint, hi_i as uint)
- (bx1, bx1)
+ if span_x <= 0: return (bx1, bx1)
+ (_edge(cx - span_x, bx0, bx1), _edge(cx + span_x + 1, bx0, bx1))
 
 _shadow_alpha(d, soft_q int, sa uint) uint:
  if d >= soft_q: return 0
@@ -266,163 +265,136 @@ _shadow_alpha(d, soft_q int, sa uint) uint:
  cov = (t * t * (768 - 2 * t)) >> 16
  (sa * cov + 128) >> 8
 
-// Matching a span shifted by one RGBA pixel proves all its pixels are identical.
-_shadow_span(buf []byte, sr, sg, sb byte, a uint):
- if a >= 255 || (buf.len >= 64 && (buf[..buf.len - 4] as str) == (buf[4..] as str)):
-  _blend(buf, 0, sr, sg, sb, a)
-  vec.fill_u32_le(buf[4..], bytes.read_u32_le(buf[..4], 0) as word)
+_blend_span(buf []byte, color word):
+ a = (color >> 24) as uint
+ if a == 0: return
+ if a == 255 { vec.fill_u32_le(buf, color); return }
+ src = _source(color, a); inv = 255 - a
+ // Matching a span shifted by one pixel proves all its pixels are identical.
+ if buf.len >= 64 && (buf[..buf.len - 4] as str) == (buf[4..] as str):
+  vec.fill_u32_le(buf, _over(bytes.read_u32_le(buf, 0), src, inv) as word)
   return
- inv = 255 - a
- sr_a = (sr as uint) * a + 127; sg_a = (sg as uint) * a + 127; sb_a = (sb as uint) * a + 127
  o = buf.len
  while o >= 4:
   o -= 4
-  buf[o] = _div255(sr_a + (buf[o] as uint) * inv) as byte
-  buf[o + 1] = _div255(sg_a + (buf[o + 1] as uint) * inv) as byte
-  buf[o + 2] = _div255(sb_a + (buf[o + 2] as uint) * inv) as byte
-  buf[o + 3] = (a + _div255((buf[o + 3] as uint) * inv + 127)) as byte
+  trust:
+   p = bytes.r_u32_le(buf.ptr, o)
+   bytes.w_u32_le(buf.ptr, o, _over(p, src, inv))
 
-_rast_shadow(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
- sr = (rec.fill & 0xff) as byte
- sg = ((rec.fill >> 8) & 0xff) as byte
- sb = ((rec.fill >> 16) & 0xff) as byte
- sa = ((rec.fill >> 24) & 0xff) as uint
+_rast_shadow(buf []byte, w uint, rec SdfRect, left, right, top, bottom uint):
+ sa = (rec.fill >> 24) as uint
  if sa == 0: return
  rx_q, rw_q = _span_q8(rec.x, rec.w); ry_q, rh_q = _span_q8(rec.y, rec.h)
  hx_q = rw_q >> 1; hy_q = rh_q >> 1
  cx_q = rx_q + hx_q; cy_q = ry_q + hy_q
  r_q = _to_q8(rec.radius as f64)
- if r_q < 0: r_q = 0
- if r_q > hx_q: r_q = hx_q
- if r_q > hy_q: r_q = hy_q
+ r_q max= 0; r_q min= hx_q; r_q min= hy_q
  soft_q = _to_q8(rec.soft as f64)
- if soft_q < 128: soft_q = 128
+ soft_q max= 128
  ix_q = hx_q - r_q; iy_q = hy_q - r_q
- // Here ax <= min(0, r - soft). Coverage is full or depends only on y.
- span_x = hx_q - (if r_q > soft_q: r_q else: soft_q)
- lo, hi = _interior(cx_q, span_x, bx0, bx1)
+ bx0, bx1 = _interior(cx_q, hx_q + soft_q - 1, left, right)
+ if bx0 == bx1: return
+ by0, by1 = _interior(cy_q, hy_q + soft_q - 1, top, bottom)
+ if by0 == by1: return
+ // Where ay <= 0 the core is fully covered or ax <= ay. Above and below it, use ax <= 0.
+ core0, core1 = _interior(cx_q, hx_q - soft_q, bx0, bx1)
+ side0, side1 = _interior(cx_q, ix_q, bx0, bx1)
  for py in by0..by1:
   ay = _abs_i((((py as int) << 8) + 128) - cy_q) - iy_q
+  lo = if ay <= 0: core0 else: side0
+  hi = if ay <= 0: core1 else: side1
   row_off = py * w * 4
   if lo < hi:
    a = _shadow_alpha(ay - r_q, soft_q, sa)
-   if a > 0: _shadow_span(buf[row_off + lo * 4..row_off + hi * 4], sr, sg, sb, a)
+   if a > 0: _blend_span(buf[row_off + lo * 4..row_off + hi * 4], _with_alpha(rec.fill, a))
   // Only the two end segments need the full distance calculation.
   for i in bx0..(bx1 - (hi - lo)):
    px_i = if i < lo: i else: i + (hi - lo)
    ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
    ea = _shadow_alpha(_sdf_q8(ax, ay, r_q), soft_q, sa)
-   if ea > 0: _blend(buf, row_off + px_i * 4, sr, sg, sb, ea)
+   if ea > 0: _blend(buf, row_off + px_i * 4, _with_alpha(rec.fill, ea))
 
-_rast_rect_px(buf []byte, o uint, ax, ay, r_q, bw_q int, has_bdr bool, fr, fg, fb byte, fa uint, br, bg, bb byte, ba uint):
- d = _sdf_q8(ax, ay, r_q)
- if d >= 128: return
+_weighted(f, b word, fa, ba uint) byte:
+ ((((f & 255) as uint) * fa + ((b & 255) as uint) * ba) / (fa + ba)) as byte
+
+_rect_color(d, bw int, fill, border word) word:
+ if d >= 128: return 0
+ inner = d + bw
+ if inner <= -128: return fill
  cov = (if d <= -128: 256 else: 128 - d) as uint
- if !has_bdr:
-  if cov == 256 && fa == 255 { buf[o] = fr; buf[o + 1] = fg; buf[o + 2] = fb; buf[o + 3] = 255 }
-  else { ea = (fa * cov + 128) >> 8; if ea > 0: _blend(buf, o, fr, fg, fb, ea) }
- else:
-  d_in = d + bw_q
-  if d_in <= -128:
-   if fa == 255 { buf[o] = fr; buf[o + 1] = fg; buf[o + 2] = fb; buf[o + 3] = 255 }
-   elif fa > 0: _blend(buf, o, fr, fg, fb, fa)
-  elif d_in >= 128:
-   ea = (ba * cov + 128) >> 8
-   if ea > 0: _blend(buf, o, br, bg, bb, ea)
-  else:
-   cov_in = (128 - d_in) as uint
-   if cov_in > cov: cov_in = cov
-   fa_e = (fa * cov_in + 128) >> 8
-   ba_e = (ba * (cov - cov_in) + 128) >> 8
-   a_tot = fa_e + ba_e
-   if a_tot > 0:
-    mr = ((fr as uint) * fa_e + (br as uint) * ba_e) / a_tot
-    mg = ((fg as uint) * fa_e + (bg as uint) * ba_e) / a_tot
-    mb = ((fb as uint) * fa_e + (bb as uint) * ba_e) / a_tot
-    if a_tot > 255: a_tot = 255
-    _blend(buf, o, mr as byte, mg as byte, mb as byte, a_tot)
+ if bw == 0: return _with_alpha(fill, (((fill >> 24) as uint) * cov + 128) >> 8)
+ if inner >= 128: return _with_alpha(border, (((border >> 24) as uint) * cov + 128) >> 8)
+ inside = (128 - inner) as uint
+ fa = (((fill >> 24) as uint) * inside + 128) >> 8
+ ba = (((border >> 24) as uint) * (cov - inside) + 128) >> 8
+ if fa == 0: return _with_alpha(border, ba)
+ if ba == 0: return _with_alpha(fill, fa)
+ a = fa + ba; a min= 255
+ rgba(_weighted(fill, border, fa, ba), _weighted(fill >> 8, border >> 8, fa, ba), _weighted(fill >> 16, border >> 16, fa, ba), a as byte)
 
-_rast_rect(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
- fr = (rec.fill & 0xff) as byte
- fg = ((rec.fill >> 8) & 0xff) as byte
- fb = ((rec.fill >> 16) & 0xff) as byte
- fa = ((rec.fill >> 24) & 0xff) as uint
- br = (rec.border & 0xff) as byte
- bg = ((rec.border >> 8) & 0xff) as byte
- bb = ((rec.border >> 16) & 0xff) as byte
- ba = ((rec.border >> 24) & 0xff) as uint
+_rast_rect(buf []byte, w uint, rec SdfRect, left, right, top, bottom uint):
+ fa = (rec.fill >> 24) as uint
  rx_q, rw_q = _span_q8(rec.x, rec.w); ry_q, rh_q = _span_q8(rec.y, rec.h)
  hx_q = rw_q >> 1; hy_q = rh_q >> 1
  cx_q = rx_q + hx_q; cy_q = ry_q + hy_q
  r_q = _to_q8(rec.radius as f64)
- if r_q < 0: r_q = 0
- if r_q > hx_q: r_q = hx_q
- if r_q > hy_q: r_q = hy_q
+ r_q max= 0; r_q min= hx_q; r_q min= hy_q
  bw_q = _to_q8(rec.border_w as f64)
- if bw_q < 0: bw_q = 0
- has_bdr = bw_q > 0 && ba > 0
- if fa == 0 && !has_bdr: return
- // Fast path: integer-aligned sharp opaque rectangle.
- if r_q == 0 && !has_bdr && fa == 255 && (rx_q & 255) == 0 && (ry_q & 255) == 0 && (rw_q & 255) == 0 && (rh_q & 255) == 0:
-  sx0_i = rx_q >> 8; sy0_i = ry_q >> 8
-  sx1_i = sx0_i + (rw_q >> 8); sy1_i = sy0_i + (rh_q >> 8)
-  bx0_i = bx0 as int; bx1_i = bx1 as int; by0_i = by0 as int; by1_i = by1 as int
-  if sx0_i < bx0_i: sx0_i = bx0_i
-  if sy0_i < by0_i: sy0_i = by0_i
-  if sx1_i > bx1_i: sx1_i = bx1_i
-  if sy1_i > by1_i: sy1_i = by1_i
-  if sx0_i >= sx1_i || sy0_i >= sy1_i: return
-  sx0 = sx0_i as uint; cnt = (sx1_i - sx0_i) as uint
-  for py in (sy0_i as uint)..(sy1_i as uint):
-   start = (py * w + sx0) * 4
-   vec.fill_u32_le(buf[start..start + cnt * 4], rec.fill)
+ if bw_q < 0 || rec.border >> 24 == 0: bw_q = 0
+ if fa == 0 && bw_q == 0: return
+ // Coverage vanishes when either projected distance reaches half a pixel.
+ bx0, bx1 = _interior(cx_q, hx_q + 127, left, right)
+ if bx0 == bx1: return
+ by0, by1 = _interior(cy_q, hy_q + 127, top, bottom)
+ if by0 == by1: return
+ if r_q == 0 && bw_q == 0 && ((rx_q | ry_q | rw_q | rh_q) & 255) == 0:
+  for py in by0..by1:
+   row = py * w * 4
+   dest = buf[row + bx0 * 4..row + bx1 * 4]
+   if fa == 255: vec.fill_u32_le(dest, rec.fill)
+   else: _blend_span(dest, rec.fill)
   return
  ix_q = hx_q - r_q; iy_q = hy_q - r_q
- // With ax <= 0, d = max(ax, ay) - r. Only x needs the extra clamp to zero.
- lim = r_q - (if has_bdr: bw_q else: 0) - 128
- span_x = ix_q + (if lim < 0: lim else: 0)
- in_x0, in_x1 = _interior(cx_q, if fa == 255: span_x else: 0, bx0, bx1)
+ // In the center, either ax <= ay or both distances are inside the fill.
+ core0, core1 = _interior(cx_q, hx_q - bw_q - 128, bx0, bx1)
+ side0, side1 = _interior(cx_q, ix_q, bx0, bx1)
  for py in by0..by1:
   ay = _abs_i((((py as int) << 8) + 128) - cy_q) - iy_q
-  row_off = py * w * 4
-  if ay <= lim && in_x0 < in_x1:
-   for px_i in bx0..in_x0:
-    ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
-    _rast_rect_px(buf, row_off + px_i * 4, ax, ay, r_q, bw_q, has_bdr, fr, fg, fb, fa, br, bg, bb, ba)
-   vec.fill_u32_le(buf[row_off + in_x0 * 4..row_off + in_x1 * 4], rec.fill)
-   for px_i in in_x1..bx1:
-    ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
-    _rast_rect_px(buf, row_off + px_i * 4, ax, ay, r_q, bw_q, has_bdr, fr, fg, fb, fa, br, bg, bb, ba)
-  else:
-   for px_i in bx0..bx1:
-    ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
-    _rast_rect_px(buf, row_off + px_i * 4, ax, ay, r_q, bw_q, has_bdr, fr, fg, fb, fa, br, bg, bb, ba)
+  lo = if ay <= 0: core0 else: side0
+  hi = if ay <= 0: core1 else: side1
+  row = py * w * 4
+  if lo < hi:
+   color = _rect_color(ay - r_q, bw_q, rec.fill, rec.border)
+   _blend_span(buf[row + lo * 4..row + hi * 4], color)
+  for i in bx0..(bx1 - (hi - lo)):
+   px_i = if i < lo: i else: i + (hi - lo)
+   ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
+   d = _sdf_q8(ax, ay, r_q)
+   _blend(buf, row + px_i * 4, _rect_color(d, bw_q, rec.fill, rec.border))
 
-/// Rasterizes every `SdfRect` in `dl` into the RGBA8 framebuffer with per-instance clipping.
+/// Composites straight RGBA draw colors over premultiplied pixels with per-instance clipping.
 Framebuffer.rasterize(dl const *DrawList):
  buf = px.as_slice()
- if w == 0 || h == 0 || buf.len < w * h * 4: return
- wi = w as int; hi = h as int
+ if w == 0 || h == 0 || w > (buf.len / 4) / h: return
  for i..dl.rects.len:
   rec = dl.rects[i]
-  if !(rec.x == rec.x && rec.y == rec.y && rec.w > 0.0 && rec.h > 0.0 && rec.radius == rec.radius && rec.border_w == rec.border_w && rec.soft == rec.soft): continue
+  if !(rec.w > 0.0 && rec.h > 0.0 && rec.radius == rec.radius && rec.border_w == rec.border_w && rec.soft == rec.soft): continue
   x0 = rec.x as f64; y0 = rec.y as f64; x1 = x0 + (rec.w as f64); y1 = y0 + (rec.h as f64)
-  if !(x1 == x1 && y1 == y1): continue
-  cx0 = (rec.clip_xy & 0xffff) as int; cy0 = ((rec.clip_xy >> 16) & 0xffff) as int
-  cw = (rec.clip_wh & 0xffff) as int; ch = ((rec.clip_wh >> 16) & 0xffff) as int
-  if cw == 0 || ch == 0: continue
-  cx1 = cx0 + cw; cy1 = cy0 + ch
-  if cx1 > wi: cx1 = wi
-  if cy1 > hi: cy1 = hi
+  cx0 = (rec.clip_xy & 0xffff) as uint; cy0 = (rec.clip_xy >> 16) as uint
+  cx1 = cx0 + ((rec.clip_wh & 0xffff) as uint); cx1 min= w
+  cy1 = cy0 + ((rec.clip_wh >> 16) as uint); cy1 min= h
   if cx0 >= cx1 || cy0 >= cy1: continue
-  pad = if rec.flags == FLAG_SHADOW: (if (rec.soft as f64) > 0.5: rec.soft as f64 else: 0.5) + 1.0 elif rec.flags == FLAG_GLYPH: 0.5 else: 1.0
-  bx0 = _clamp_floor(x0 - pad, cx0, cx1); by0 = _clamp_floor(y0 - pad, cy0, cy1)
-  bx1 = _clamp_ceil(x1 + pad, cx0, cx1); by1 = _clamp_ceil(y1 + pad, cy0, cy1)
-  if bx0 >= bx1 || by0 >= by1: continue
-  ux0 = bx0 as uint; ux1 = bx1 as uint; uy0 = by0 as uint; uy1 = by1 as uint
-  if rec.flags == FLAG_GLYPH: _rast_glyph(buf, w, rec, ux0, ux1, uy0, uy1)
-  elif rec.flags == FLAG_SHADOW: _rast_shadow(buf, w, rec, ux0, ux1, uy0, uy1)
-  else: _rast_rect(buf, w, rec, ux0, ux1, uy0, uy1)
+  if rec.flags == FLAG_SHADOW:
+   if !(x1 == x1 && y1 == y1): continue
+   // Clip before Q8 saturation so a distant soft shadow cannot move into view.
+   pad = (if (rec.soft as f64) > 0.5: rec.soft as f64 else: 0.5) + 1.0
+   cx0 = _clamp_floor(x0 - pad, cx0, cx1); cy0 = _clamp_floor(y0 - pad, cy0, cy1)
+   cx1 = _clamp_ceil(x1 + pad, cx0, cx1); cy1 = _clamp_ceil(y1 + pad, cy0, cy1)
+   if cx0 >= cx1 || cy0 >= cy1: continue
+   _rast_shadow(buf, w, rec, cx0, cx1, cy0, cy1)
+  elif !(x0 < (cx1 as f64) && y0 < (cy1 as f64) && x1 > (cx0 as f64) && y1 > (cy0 as f64)): continue
+  elif rec.flags == FLAG_GLYPH: _rast_glyph(buf, w, rec, cx0, cx1, cy0, cy1)
+  else: _rast_rect(buf, w, rec, cx0, cx1, cy0, cy1)
 
 /// Appends binary PPM (P6) RGB image encoding of the framebuffer into `out`.
 Framebuffer.encode_ppm(out *str.Buf) uses alloc:
@@ -443,6 +415,26 @@ Framebuffer.encode_ppm(out *str.Buf) uses alloc:
 /// Hardware-accelerated IEEE 802.3 CRC-32 checksum over the RGBA8 framebuffer bytes.
 Framebuffer.checksum() word:
  bytes.crc32_bytes(px.as_slice())
+
+test "gfx exact distances near half-integers":
+ for y in [2, 7, 123, 10000, 20000]:
+  k = (y * y) as int
+  // n = k*(k+1) just below the upper midpoint, or (k-1)*k+1 just above the lower.
+  assert(_sdf_q8(k, y as int, 0) == k && _sdf_q8(k - 1, y as int, 0) == k)
+
+test "gfx packed source over agrees with scalar channels":
+ fg = rgba(0, 193, 255, 0)
+ bg = rgba(255, 29, 0, 113) as uint
+ for a..256:
+  p = _over(bg, _source(fg, a), 255 - a)
+  for i..4:
+   f = if i == 3: 255 else: ((fg as uint) >> (i * 8)) & 255
+   d = (bg >> (i * 8)) & 255
+   assert(((p >> (i * 8)) & 255) == (f * a + d * (255 - a) + 127) / 255)
+
+test "gfx mixed border normalizes before clamping alpha":
+ // Both weights round to 128. Divide RGB by their sum of 256.
+ assert(_rect_color(-128, 128, rgb(255, 0, 0), rgb(0, 0, 255)) == rgb(127, 0, 127))
 
 test "gfx sdf rect layout, rasterize, ppm, checksum":
  assert(SdfRect.size == 64)

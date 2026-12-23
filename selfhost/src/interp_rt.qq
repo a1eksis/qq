@@ -48,7 +48,7 @@ struct Vm:
  clean Vec<Cleanup>
  stdout, stderr Buf
 
-is_scalar(sm *Sema, ty uint) bool: bk_util.is_scalar(sm, ty)
+is_scalar(sm *Sema, ty uint) bool: ty <= T_F64 || bk_util.is_scalar(sm, ty)
 has_sret(sm *Sema, ty uint) bool: bk_util.has_sret(sm, ty)
 trap(vm *Vm, c uint) { if vm.flow == FL_NONE { if vm.trace != 0 { vm.tr_trap_fn = vm.cur_fn; vm.tr_trap_line = vm.cur_line }; vm.flow = FL_TRAP; vm.code = c } }
 step_n(vm *Vm, n uint) { if n > vm.max_steps || vm.steps > vm.max_steps - n { vm.steps = vm.max_steps; trap(vm, TRAP_LIMIT) } else { vm.steps += n } }
@@ -123,24 +123,31 @@ wr_u8(vm *Vm, addr, v uint, aprov uint = 0) uses alloc mem:
 norm_val(sm *Sema, v, ty uint) uint: bk_util.norm_const(v, sm.tys[ty])
 
 rd_scalar(vm *Vm, addr, ty uint, aprov uint = 0) uint uses alloc mem:
+ if ty == T_U8: return rd_u8(vm, addr, aprov)
  sz = vm.sm.ty_size(ty)
- if vm.mt == 0 && vm.borrows == 0 && sz == 8 && (addr & 7) == 0 && addr >= vm.sp && addr <= STACK_TOP - 8 { o = addr - MEM_BASE; if vm.init_bm[o >> 3] != 0xff { trap(vm, TRAP_UNINIT); return 0 }; return load((vm.mem.ptr + o) as *uint) }
+ if sz == 8: return rd_u64(vm, addr, aprov)
  if sz == 0 { if vm.borrows != 0 { vm.last_prov = 0 }; return 0 }
  p = mem_r_init(vm, addr, sz, aprov); if vm.flow != FL_NONE: return 0
- v = 0; memcpy(&v as *byte, p, sz); if vm.borrows != 0 { vm.last_prov = if sz == 8 && (addr & 7) == 0: interp_borrows.shadow_get(vm, addr) else: 0 }; norm_val(vm.sm, v, ty)
+ v = 0; if sz == 4: memcpy(&v, p, 4) else: memcpy(&v, p, sz)
+ if vm.borrows != 0: vm.last_prov = 0
+ norm_val(vm.sm, v, ty)
 
 wr_scalar(vm *Vm, addr, ty, v uint, aprov uint = 0, vprov uint = 0) uses alloc mem:
  sz = vm.sm.ty_size(ty)
- if vm.mt == 0 && vm.borrows == 0 && sz == 8 && (addr & 7) == 0 && addr >= vm.sp && addr <= STACK_TOP - 8 { o = addr - MEM_BASE; vm.init_bm[o >> 3] = 0xff; store((vm.mem.ptr + o) as *uint, v); return }
+ if sz == 8 && (addr & 7) == 0 { wr_u64(vm, addr, v, aprov, vprov); return }
+ if sz == 1 { wr_u8(vm, addr, v, aprov); return }
  if sz == 0: return
  p = mem_w(vm, addr, sz, aprov); if vm.flow != FL_NONE: return
- x = v; memcpy(p, &x as *byte, sz); interp_mem.mark_init(vm, addr, sz, true)
- if vm.borrows != 0 { if sz == 8 && (addr & 7) == 0: interp_borrows.shadow_set(vm, addr, vprov) else: interp_borrows.shadow_clear(vm, addr, sz) }
+ x = v; if sz == 4: memcpy(p, &x, 4) else: memcpy(p, &x, sz)
+ interp_mem.mark_init(vm, addr, sz, true)
+ if vm.borrows != 0: interp_borrows.shadow_clear(vm, addr, sz)
 
 // Keep each temporary and frame slot aligned, with a distinct address even at size zero.
 pkg slot_align(al uint) uint: if al < 8: 8 elif al > 16: 16 else: al
 pkg slot_size(sz uint) uint: if sz == 0: 8 else: sz
 
+// Pointers within a value keep their shadow tags. Its new slot has no borrow tag.
+pkg Vm.slot_result(addr uint) uint { last_prov = 0; addr }
 pkg Vm.temp_slot(ty uint) uint: sp_alloc(self, sm.ty_size(ty), sm.ty_align(ty))
 
 sp_alloc(vm *Vm, sz, al uint) uint uses alloc mem:
@@ -294,7 +301,7 @@ _ret_opt_str(vm *Vm, opt ?str, dst uint, free_host bool) uint:
   wr_u8(vm, gp + s.len, 0, gpv); wr_u64(vm, d, gp, 0, interp_borrows.retag_const(vm, gp, gpv, s.len)); wr_u64(vm, d + 8, s.len); wr_u8(vm, d + 16, 1)
   if free_host && s.ptr as uint != 0: free(s.ptr as *byte)
  else { if vm.flow == FL_NONE { wr_u64(vm, d, 0); wr_u64(vm, d + 8, 0); wr_u8(vm, d + 16, 0) } }
- d
+ vm.slot_result(d)
 
 // Keep child logs off the JSON stream.
 exec_child(args []str,redirect bool) int uses alloc io:
@@ -394,7 +401,7 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst, p0, p1 uint) uint uses alloc mem i
   if vm.flow != FL_NONE: return 0
   if a0 < vm.argv_p.len { wr_u64(vm, d, vm.argv_p[a0], 0, interp_borrows.ro_intern(vm, vm.argv_p[a0], vm.argv_n[a0] + 1)); wr_u64(vm, d + 8, vm.argv_n[a0]) }
   else { wr_u64(vm, d, 0); wr_u64(vm, d + 8, 0) }
-  return d
+  return vm.slot_result(d)
  if bid == BI_RUN_PROC { if !req_os(vm) { return 0 }; return _bi_run_proc(vm, a0, a1, a2, p0, p1) }
  if bid == BI_CLOCK_NS { if !req_os(vm) { return 0 }; return clock_ns() }
  if bid == BI_UNIX_MS { if !req_os(vm) { return 0 }; return sys_unix_ms() as uint }
@@ -454,8 +461,8 @@ push_imp(vm *Vm, lid uint, init_live bool) uses alloc mem:
  if ld.flag_lid != NO: set_drop_flag(vm, ld.flag_lid, if init_live: 1 else: 0)
  vm.clean.push(Cleanup{is_use=true is_ptr=false s=0 n=0 off=vm.lay_offs[vm.lay_s + lid] cfid=ld.cfid lid=lid + 1 flag_lid=if ld.flag_lid != NO: ld.flag_lid + 1 else: 0})
 
-truthy(vm *Vm, v, ct uint) bool uses alloc mem:
- if vm.sm.is_opt(ct): rd_u8(vm, v + vm.sm.ty_size(vm.sm.unwrap_opt(ct))) != 0 else: v != 0
+truthy(vm *Vm, v, ct, prov uint) bool uses alloc mem:
+ if vm.sm.is_opt(ct): rd_u8(vm, v + vm.sm.ty_size(vm.sm.unwrap_opt(ct)), prov) != 0 else: v != 0
 
 // Keep any optional layers already present in the tuple field.
 bind_unpack(vm *Vm, lid, src, fr, to uint) uses alloc mem:
@@ -467,15 +474,6 @@ bind_unpack(vm *Vm, lid, src, fr, to uint) uses alloc mem:
   v = rd_scalar(vm, src, fr); vp = vm.last_prov; cv = interp_expr.eval_cast_scalar(vm.sm, v, fr, to)
   wr_scalar(vm, dst, to, cv, 0, interp_borrows.after_cast(vm, cv, fr, to, vp))
  else: mem_copy(vm, dst, src, vm.sm.ty_size(fr))
-
-bind_slot(vm *Vm, lid, ty, src uint) uses alloc mem:
- la = loc_addr(vm, lid)
- if is_scalar(vm.sm, ty) { sv = rd_scalar(vm, src, ty); if vm.flow == FL_NONE: wr_scalar(vm, la, ty, sv, 0, vm.last_prov) }
- else: mem_copy(vm, la, src, vm.sm.ty_size(ty))
-
-bind_cond(vm *Vm, ct, lid, vt, cv uint, cp uint = 0) uses alloc mem:
- if vm.sm.is_opt(ct): bind_slot(vm, lid, vt, cv)
- else: wr_scalar(vm, loc_addr(vm, lid), vt, cv, 0, cp)
 
 loop_done(vm *Vm) bool:
  if vm.flow == FL_BREAK { vm.flow = FL_NONE; return true }

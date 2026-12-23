@@ -2,7 +2,38 @@
 
 
 def strict_cases():
-    """Keep tags attached while later arguments evaluate nested calls."""
+    """Keep tags attached to borrowed operands through nested operations."""
+    yield "optional-payload", """struct Line: size uint
+struct Record: part ?byte, line ?Line
+Record.read() ?uint:
+ p=part?
+ (p as uint)+line?.size
+fill(r *Record):
+ r.part=0
+ r.line=Line{4}
+ assert(r.part!=none && none!=r.line)
+ assert((r.part ?? 42)==0 && (r.line ?? Line{}).size==4)
+ assert(r.read()==4)
+ if s=r.line: assert(s.size==4)
+ while r.part as b { assert(b==0); r.part=none }
+ assert(r.read()==none && (r.part ?? 7)==7)
+main():
+ r=Record{}
+ fill(&r)
+""", [], None
+    yield "optional-temporary", """main():
+ value=3
+ pos=(&value) as uint
+ assert("x"?[pos]==none)
+ item ?uint=5
+ assert((if true { defer { _=&value }; item } else: none) != none)
+""", [], None
+    yield "optional-tag", """import std/mem
+probe(p *?uint) ?uint: (*p)?
+main() uses mem:
+ u=mem.uninit<?uint>()
+ _=probe(u.as_ptr())
+""", [], 0x28
     yield "nested-copy", """size(n uint) uint: popcnt(n)
 copy(dst,src []byte,n uint):
  dst[0]=1

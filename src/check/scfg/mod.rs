@@ -1,6 +1,9 @@
 //! Typed inputs, places and call operands for the shadow Safety CFG.
 mod ir;
 mod lower;
+mod summary;
+mod summary_ast;
+mod solve;
 pub(crate) mod smoke;
 
 use super::{Checked, ExprRes, FnSig, lambda::send_container_args, safety::thread::is_uninit_struct};

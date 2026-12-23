@@ -362,6 +362,35 @@ async function main() {
       }
       e.setAttribute('style', originalStyle);
     });
+    await page.evaluate(() => {
+      const e = document.getElementById('multi-touch');
+      const caps = [], rels = [];
+      e.setPointerCapture = id => caps.push(id);
+      e.releasePointerCapture = id => rels.push(id);
+      const send = (t, type, init) => t.dispatchEvent(new PointerEvent(type, {bubbles: true, pointerType: 'touch', button: 0, ...init}));
+      const snap = () => ({n: api.mcount(), k: api.mkind(), id: api.mid(), x: api.mx(), y: api.my(), p: api.mp(), tx: api.mtx(), ty: api.mty()});
+      send(e, 'pointerdown', {pointerId: 11, clientX: 10, clientY: 20, pressure: 0.25, tiltX: 7, tiltY: -3});
+      const r = e.getBoundingClientRect();
+      let s = snap();
+      if (s.n !== 1 || s.k !== 1 || s.id !== 11 || Math.abs(s.x - (10 - r.left)) > 1e-9 || s.p !== 0.25 || s.tx !== 7 || s.ty !== -3) throw Error('multi first contact failed ' + JSON.stringify(s));
+      send(e, 'pointerdown', {pointerId: 22, isPrimary: false, clientX: 30, clientY: 40, pressure: 0.75, tiltX: -9, tiltY: 12});
+      s = snap();
+      if (s.n !== 2 || s.k !== 1 || s.id !== 22 || s.p !== 0.75 || s.tx !== -9 || s.ty !== 12) throw Error('multi second contact failed ' + JSON.stringify(s));
+      send(e, 'pointermove', {pointerId: 11, clientX: 15, clientY: 25, pressure: 0.5, tiltX: 8, tiltY: -2});
+      s = snap();
+      if (s.n !== 3 || s.k !== 0 || s.id !== 11 || Math.abs(s.x - (15 - r.left)) > 1e-9 || s.p !== 0.5) throw Error('multi move failed ' + JSON.stringify(s));
+      send(document, 'pointercancel', {pointerId: 22, clientX: 0, clientY: 0});
+      s = snap();
+      if (s.n !== 4 || s.k !== 3 || s.id !== 22 || Math.abs(s.x - (30 - r.left)) > 1e-9 || Math.abs(s.y - (40 - r.top)) > 1e-9) throw Error('multi cancel clobbered state ' + JSON.stringify(s));
+      send(document, 'pointerup', {pointerId: 11, clientX: 120, clientY: 130});
+      s = snap();
+      if (s.n !== 5 || s.k !== 2 || s.id !== 11 || Math.abs(s.x - (120 - r.left)) > 1e-9) throw Error('multi up failed ' + JSON.stringify(s));
+      if (caps.join(',') !== '11,22' || rels.join(',') !== '22,11') throw Error('multi capture mismatch ' + JSON.stringify({caps, rels}));
+      send(e, 'pointerdown', {pointerId: -1, clientX: 5, clientY: 6, pressure: 0.4});
+      if (api.mcount() !== 6 || (api.mid() >>> 0) !== 0xffffffff) throw Error('multi u32 pointerId failed');
+      window.dispatchEvent(new Event('blur'));
+      if (api.mcount() !== 7 || api.mkind() !== 3 || (api.mid() >>> 0) !== 0xffffffff) throw Error('multi blur cancel failed');
+    });
 
     await page.evaluate(async () => {
       let resolve, reject, text;

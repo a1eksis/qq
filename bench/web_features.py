@@ -15,6 +15,14 @@ mut pointer_kind word = 99
 mut pointer_x f64
 mut pointer_y f64
 mut pointer_calls word
+mut multi_kind word = 99
+mut multi_id word
+mut multi_x f64
+mut multi_y f64
+mut multi_p f64
+mut multi_tx f64
+mut multi_ty f64
+mut multi_calls word
 mut click_calls word
 mut last_body_kind word = 99
 mut motion_x f64
@@ -25,6 +33,9 @@ mut copied_called bool
 pointer(kind word, x, y f64) uses state:
  pointer_kind = kind; pointer_x = x; pointer_y = y
  pointer_calls++
+multi_pointer(kind, id word, x, y, p, tx, ty f64) uses state:
+ multi_kind = kind; multi_id = id; multi_x = x; multi_y = y
+ multi_p = p; multi_tx = tx; multi_ty = ty; multi_calls++
 body_pointer(kind word, x, y f64) uses state:
  last_body_kind = kind
 click_probe() uses state: click_calls++
@@ -36,6 +47,14 @@ kind() word uses state: pointer_kind
 x() f64 uses state: pointer_x
 y() f64 uses state: pointer_y
 pointer_count() word uses state: pointer_calls
+mkind() word uses state: multi_kind
+mid() word uses state: multi_id
+mx() f64 uses state: multi_x
+my() f64 uses state: multi_y
+mp() f64 uses state: multi_p
+mtx() f64 uses state: multi_tx
+mty() f64 uses state: multi_ty
+mcount() word uses state: multi_calls
 click_count() word uses state: click_calls
 body_kind() word uses state: last_body_kind
 motion_count() word uses state: motion_calls
@@ -73,11 +92,15 @@ main() uses io state:
  web.set_style(cv, "width", "200px")
  web.set_style(cv, "height", "200px")
  web.on_pointer(cv, pointer)
+ mt = web.node(web.body(), "div", "multi-touch")
+ web.set_style(mt, "width", "100px")
+ web.set_style(mt, "height", "100px")
+ web.on_pointer_multi(mt, multi_pointer)
  web.on_pointer(web.body(), body_pointer)
  web.button(web.body(), "pointer-child", "Click", click_probe)
  web.on_motion(cv, motion)
 """
-EXPORTS = ["kind", "x", "y", "pointer_count", "click_count", "body_kind", "motion_count", "dx", "dy",
+EXPORTS = ["kind", "x", "y", "pointer_count", "mkind", "mid", "mx", "my", "mp", "mtx", "mty", "mcount", "click_count", "body_kind", "motion_count", "dx", "dy",
            "copy_ok", "copy_called", "frame", "alpha", "try_2d", "sound", "tone", "stop", "lock", "locked", "unlock", "copy", "download"]
 
 
@@ -98,6 +121,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "node_message": ("_ = webaudio.Node{}.on_message(|s| {})", "webaudio_node_on_message("),
         "process": ("n = webaudio.Node{}; _ = n.on_audio_process(|src,dst,t| {})", "webaudio_node_on_audio_process("),
         "pointer": ("web.on_pointer(web.El{}, |kind,x,y| {})", "const onPointer="),
+        "pointer_multi": ("web.on_pointer_multi(web.El{}, |k,id,x,y,p,tx,ty| {})", "const onPointerMulti="),
         "lock": ("_ = web.pointer_locked(web.El{})", "web_pointer_locked("),
         "clipboard": ('web.copy_text("x", |ok| {})', "web_copy_text("),
         "download": ('px byte[1]; _ = web.download("x", "", px[..])', "web_download("),
@@ -110,6 +134,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         runtime = (output / "qq_web.js").read_text()
         for other, (_, token) in hosts.items():
             assert (token in runtime) == (other == feature), (feature, other)
+        assert ("const ptrPos=" in runtime) == (feature in ("pointer", "pointer_multi")), feature
         assert ("const auPort=" in runtime) == (feature == "global_message")
         assert ("const auListen=" in runtime) == (feature in ("global_message", "node_message"))
         assert "const glRelease=" not in runtime
@@ -268,7 +293,7 @@ def main() -> None:
         lean = td / "lean"
         subprocess.run([qq, "build", "-t", "web", "-o", lean, ROOT / "examples/web_counter.qq"], cwd=ROOT, env=env, check=True, timeout=60)
         runtime = (lean / "qq_web.js").read_text()
-        for name in ("web_gl_blit_rgba(", "web_gl_blit_rgba_rect:", "web_tone(", "webgl_", "webaudio_", "web_copy_text(", "web_download(", "web_pointer_lock(", "const onPointer=", "SDF_WGSL"):
+        for name in ("web_gl_blit_rgba(", "web_gl_blit_rgba_rect:", "web_tone(", "webgl_", "webaudio_", "web_copy_text(", "web_download(", "web_pointer_lock(", "const ptrPos=", "const onPointer=", "const onPointerMulti=", "SDF_WGSL"):
             assert name not in runtime, name
         print("unused optional browser hosts omitted")
         check_pruning(qq, td, env)

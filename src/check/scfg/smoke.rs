@@ -1,4 +1,6 @@
 use super::{Facts, Scfg, lower_fn};
+use super::solve::{diag_code, diag_msg, solve_cfg, Diag};
+use super::summary::build_summaries;
 use crate::check::Checked;
 use crate::span::SourceMap;
 
@@ -11,6 +13,13 @@ pub(crate) struct Report {
     pub group_digest: [u64; 4],
     pub group_ops: [u32; 4],
     pub group_names: [String; 4],
+    pub blocks: u32,
+    pub iterations: u32,
+    pub fns_solved: u32,
+    pub fns_converged: u32,
+    pub fns_widened: u32,
+    pub findings: Vec<Diag>,
+    pub file_names: Vec<String>,
 }
 
 fn group(name: &str) -> Option<usize> {
@@ -49,9 +58,12 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         ok: true,
         digest: 2_166_136_261,
         group_names: names.map(str::to_owned),
+        file_names: sm.files.iter().map(|f| f.path.as_ref().map_or_else(|| f.name.clone(), |p| p.display().to_string())).collect(),
         ..Report::default()
     };
     let mut seen = [false; 4];
+    let sums = build_summaries(c, sm);
+    let mut findings = Vec::new();
     for (fid, _, _, _, body) in &c.fn_bodies {
         if body.is_empty() {
             continue;
@@ -82,6 +94,13 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         }
         report.functions += 1;
         report.ops += cfg.ops.len() as u32;
+        report.blocks += cfg.blocks.len() as u32;
+        let solved = solve_cfg(c, &cfg, &sums, &facts);
+        report.iterations += solved.iterations;
+        report.fns_solved += 1;
+        report.fns_converged += u32::from(solved.converged);
+        report.fns_widened += u32::from(solved.widened);
+        for d in solved.diags { if findings.len() < 256 { findings.push(d); } }
         if let Some(g) = grp
             && !seen[g]
         {
@@ -95,6 +114,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         }
     }
     report.ok &= report.functions > 0;
+    report.findings = findings;
     report
 }
 
@@ -120,6 +140,14 @@ impl Report {
                 "{{\"name\":\"{}\",\"digest\":\"{:016x}\",\"ops\":{}}}",
                 self.group_names[i], self.group_digest[i], self.group_ops[i]
             );
+        }
+        out.push(']');
+        let _ = write!(out, ",\"fns_total\":{},\"fns_lowered\":{},\"fns_failed\":0,\"fns_solved\":{},\"fns_converged\":{},\"fns_widened\":{},\"blocks\":{},\"ops\":{},\"iterations\":{},\"elapsed_ms\":0,\"findings_count\":{}", self.functions, self.functions, self.fns_solved, self.fns_converged, self.fns_widened, self.blocks, self.ops, self.iterations, self.findings.len());
+        out.push_str(",\"findings\":[");
+        for (i, d) in self.findings.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            let file = |id: u32| self.file_names.get(id as usize).map_or("", String::as_str);
+            let _ = write!(out, "{{\"code\":\"{}\",\"fn_id\":{},\"primary\":{{\"file\":\"{}\",\"line\":{},\"col\":{}}},\"origin\":{{\"file\":\"{}\",\"line\":{},\"col\":{}}},\"invalidation\":{{\"file\":\"{}\",\"line\":{},\"col\":{}}},\"msg\":\"{}\"}}", diag_code(d.kind), d.fn_id, file(d.primary.file), d.primary.line, d.primary.col, file(d.origin.file), d.origin.line, d.origin.col, file(d.invalidation.file), d.invalidation.line, d.invalidation.col, diag_msg(d.kind));
         }
         out.push_str("]}");
         out

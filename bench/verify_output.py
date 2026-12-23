@@ -1196,6 +1196,10 @@ def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
               td, "missing_f3_roundss", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 3a 0b c0 01 c3")),
               td, "missing_f2_roundsd", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 3a 08 c0 04 c3")),
+              td, "reserved_roundps_imm", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f c2 c0 08 c3")),
+              td, "reserved_sse_cmp_imm", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 90 c8 c3")),
               td, "reserved_setcc_modrm", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 1f c8 c3")),
@@ -1206,6 +1210,40 @@ def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
               td, "reserved_0fae_register", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f6 c8 c3")),
               td, "reserved_group3_modrm", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 6f c0 c3")),
+              td, "reserved_movdqu_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 28 c0 c3")),
+              td, "reserved_movaps_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 50 00 c3")),
+              td, "movmsk_memory", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 13 c0 c3")),
+              td, "movlps_register", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f3 0f e7 c0 c3")),
+              td, "reserved_movnt_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 12 c0 c3")),
+              td, "reserved_movlpd_register", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 14 c0 c3")),
+              td, "reserved_unpck_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 16 c0 c3")),
+              td, "reserved_movhpd_register", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 50 c0 c3")),
+              td, "reserved_movmsk_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 52 c0 c3")),
+              td, "reserved_rsqrt_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 54 c0 c3")),
+              td, "reserved_logic_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 60 c0 c3")),
+              td, "reserved_pack_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 6c c0 c3")),
+              td, "missing_66_punpckq", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 74 c0 c3")),
+              td, "reserved_pcmpeq_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 7e c0 c3")),
+              td, "reserved_movd_prefix", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f b8 c0 c3")),
+              td, "missing_f3_popcnt", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f bc c0 c3")),
+              td, "reserved_bsf_prefix", "illegal")
 
 
 def check_receipt_schema(d: dict, art_path: Path, expected_target: str, expected_verified: bool):

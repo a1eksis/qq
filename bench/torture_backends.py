@@ -899,6 +899,31 @@ tail_sum(n uint, acc uint) uint:
 main() uses io:
  print_u(tail_sum(2000, 0))
 ''',
+    "compat_cold_ptr_field": r'''
+enum S: start, empty, more
+struct W0: out *Buf, d byte, s S
+W0.start() uses alloc:
+ if s != S.start: out.push_byte(d)
+ s = S.more
+W0.put(v str) uses alloc:
+ start()
+ out.push(v)
+struct W1: pad uint, out *Buf, d byte, s S
+W1.start() uses alloc:
+ if s != S.start: out.push_byte(d)
+ s = S.more
+W1.put(v str) uses alloc:
+ start()
+ out.push(v)
+main() uses io alloc panic:
+ b0 = Buf{}; w0 = W0{&b0, ','}
+ w0.put("a"); w0.put("b")
+ assert(b0 == "a,b")
+ b1 = Buf{}; w1 = W1{7, &b1, ':'}
+ w1.put("x"); w1.put("y")
+ assert(b1 == "x:y")
+ puts(b0); puts(b1)
+''',
 }
 
 

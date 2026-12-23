@@ -92,8 +92,38 @@ _rv_auipc_addi_target(p const *byte, off, pc, va uint) (bool, int):
  imm = rv_sext(up & 0xfffff000, 32) + rv_sext(add >> 20, 12)
  (true, ((va + pc * 4) as int) + imm)
 
+/// Independently identifies noreturn RV64 targets (reach EBREAK and never reach RET).
+_is_noreturn_fn(p const *byte, off, size, va, f_entry uint, is_fn *Vec<uint>, vgen *Vec<uint>, gen uint, q *Vec<uint>) bool uses alloc mem:
+ n = size / 4; q.clear(); q.push(f_entry); has_brk = false
+ while q.len > 0:
+  pc = q[q.len - 1]; q.len--
+  while pc < n:
+   if vgen[pc] == gen: break
+   vgen[pc] = gen
+   w = _u32(p, off + pc * 4); op = w & 0x7f
+   if op == 0x73 && w == 0x00100073 { has_brk = true; break }
+   if op == 0x67 && ((w >> 7) & 31) == 0:
+    has_t, dt = _rv_jalr_target(p, off, pc, va)
+    if !has_t || dt < (va as int) || (dt as uint) - va >= size || (((dt as uint) - va) & 3) != 0: return false
+    tu = ((dt as uint) - va) / 4
+    if tu != f_entry && rv_bget(is_fn, tu): return false
+    pc = tu; continue
+   elif op == 0x6f && ((w >> 7) & 31) == 0:
+    t = ((pc * 4) as int) + _jimm(w)
+    if t < 0 || (t as uint) >= size || ((t as uint) & 3) != 0: return false
+    tu = (t as uint) / 4
+    if tu != f_entry && rv_bget(is_fn, tu): return false
+    pc = tu; continue
+   elif op == 0x63:
+    t = ((pc * 4) as int) + _bimm(w)
+    if t < 0 || (t as uint) >= size || ((t as uint) & 3) != 0: return false
+    q.push((t as uint) / 4)
+   pc++
+   if pc < n && pc != f_entry && rv_bget(is_fn, pc): return false
+ has_brk
+
 /// Checks reachable RV64 paths for aligned calls and balanced saved-register frames.
-_verify_frames(p const *byte, off, size, va uint, fns, is_fn *Vec<uint>) McVerifyRes uses alloc mem:
+_verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) McVerifyRes uses alloc mem:
  n = size / 4
  vgen = vec.zeros<uint>(n); vsp = vec.zeros<int>(n); vfp = vec.zeros<int>(n); vt6 = vec.zeros<int>(n); vra = vec.zeros<uint>(n)
  vflags = vec.zeros<byte>(n); vt6_imm_ok = vec.zeros<byte>(n); vt6_imm = vec.zeros<int>(n); vsv = vec.zeros<uint>(n); vdirty = vec.zeros<uint>(n)
@@ -178,6 +208,9 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn *Vec<uint>) McVerif
       if rd == 1 { rv_write(&st, rd); rv_escape_args(&st); rv_call(&st); st.ra_ok = true; st.ra_pc = pc + 1 }
       st.t6_ok = false; pc++; st.pc = pc; continue
      t = ((pc * 4) as int) + _jimm(w); tu = (t as uint) / 4
+     if tu != entry && rv_bget(is_nr, tu):
+      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at trap", off + pc * 4)
+      break
      if tu != entry && rv_bget(is_fn, tu):
       ok, msg = rv_check_ret(&st)
       if !ok: return _fail("unrestored RV64 frame at tail call", off + pc * 4)
@@ -199,6 +232,9 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn *Vec<uint>) McVerif
      if has_target:
       if direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0: return _fail("RV64 direct JALR target out of bounds", off + pc * 4)
       tu = ((direct_target as uint) - va) / 4
+      if tu != entry && rv_bget(is_nr, tu):
+       if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at trap", off + pc * 4)
+       break
       if rv_bget(is_fn, tu):
        ok, msg = rv_check_ret(&st)
        if !ok: return _fail("unrestored RV64 frame at direct tail call", off + pc * 4)
@@ -327,7 +363,7 @@ _verify_text(p const *byte, off, size, va, entry uint) McVerifyRes uses alloc me
  n = size / 4
  if n == 0 || entry >= n: return _fail("invalid RV64 .text entry", off)
  branches = vec.with_cap<_RvBr>(256); syscalls = 0; indirect_calls = 0
- is_fn = vec.zeros<uint>((n + 63) / 64); fns = vec.with_cap<uint>(128)
+ is_fn = vec.zeros<uint>((n + 63) / 64); is_nr = vec.zeros<uint>((n + 63) / 64); fns = vec.with_cap<uint>(128); nr_cands = vec.with_cap<uint>(32)
  fns.push(entry); is_fn[entry >> 6] |= 1 << (entry & 63)
  for i..n:
   w = _u32(p, off + i * 4)
@@ -340,6 +376,7 @@ _verify_text(p const *byte, off, size, va, entry uint) McVerifyRes uses alloc me
    br = _RvBr{site=i target=(t as uint) / 4 call=op == 0x6f && rd == 1}
    branches.push(br)
    if br.call && (is_fn[br.target >> 6] & (1 << (br.target & 63))) == 0 { is_fn[br.target >> 6] |= 1 << (br.target & 63); fns.push(br.target) }
+   elif op == 0x6f && rd == 0: nr_cands.push(br.target)
   elif op == 0x73 && w == 0x00000073: syscalls++
   if op == 0x17 && i + 1 < n:
    has_target, t = _rv_jalr_target(p, off, i + 1, va)
@@ -356,9 +393,17 @@ _verify_text(p const *byte, off, size, va, entry uint) McVerifyRes uses alloc me
   if op == 0x67:
    has_target, direct_target = _rv_jalr_target(p, off, i, va)
    if has_target && (direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0): return _fail("RV64 direct JALR target out of bounds", off + i * 4)
+   if has_target && rd == 0: nr_cands.push(((direct_target as uint) - va) / 4)
    rs1 = (w >> 15) & 31; imm = rv_sext(w >> 20, 12)
    if !has_target && (rd == 1 || (rd == 0 && !(rs1 == 1 && imm == 0))): indirect_calls++
- fr = _verify_frames(p, off, size, va, &fns, &is_fn)
+ nr_gen = vec.zeros<uint>(n); nr_q = vec.with_cap<uint>(32); ng = 1
+ for ci..nr_cands.len:
+  tu = nr_cands[ci]
+  if !rv_bget(&is_nr, tu) && _is_noreturn_fn(p, off, size, va, tu, &is_fn, &nr_gen, ng, &nr_q):
+   is_nr[tu >> 6] |= 1 << (tu & 63)
+   if !rv_bget(&is_fn, tu) { is_fn[tu >> 6] |= 1 << (tu & 63); fns.push(tu) }
+  ng++
+ fr = _verify_frames(p, off, size, va, &fns, &is_fn, &is_nr)
  if !fr.ok: return fr
  McVerifyRes{ok=true fns=fns.len insns=n branches=branches.len indirect_calls=indirect_calls syscalls=syscalls}
 

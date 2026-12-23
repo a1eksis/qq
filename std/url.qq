@@ -1,6 +1,7 @@
 /// Minimal RFC 3986 URL parser, percent-encoder/decoder, path normalizer, and query helpers.
 
 import std/str
+import std/str_float
 
 /// Parsed HTTP(S) URL borrowing slices from the original input string.
 struct Url: scheme, host, path, query str, port uint
@@ -295,8 +296,8 @@ Query.add_u64(key str,val uint) uses alloc { _key(key); _out.push_u64(val) }
 Query.add_i64(key str,val int) uses alloc { _key(key); _out.push_i64(val) }
 /// Appends `true` or `false` as a query value.
 Query.add_bool(key str,val bool) uses alloc { _key(key); _out.push_bool(val) }
-/// Appends the same shortest decimal form as `Buf.push_f64`.
-Query.add_f64(key str,val f64) uses alloc { _key(key); _out.push_f64(val) }
+/// Appends the text from `Buf.push_f64`, encoding a positive exponent's `+` as `%2B`.
+Query.add_f64(key str,val f64) uses alloc { tmp byte[64]; add(key,str_float.fmt_f64(val,tmp)) }
 
 _bad_url(s str) bool { _=parse(s) !badurl: return true; false }
 _bad_dec(s str) bool { b=decode(s) !badurl: return true; false }
@@ -395,4 +396,5 @@ test "url query builder encodes pairs and typed values in one buffer":
  base=str.buf_from("/search?"); qb=query(&base); qb.add("q","a b"); qb.add_u64("p",2)
  assert(base=="/search?q=a%20b&p=2")
  escaped=str.buf_new(); qe=query(&escaped); qe.add("a&b","x=y"); qe.flag("sp ace")
- assert(escaped=="a%26b=x%3Dy&sp%20ace")
+ qe.add_f64("scale",1e16); qe.add_f64("step",1e-6)
+ assert(escaped=="a%26b=x%3Dy&sp%20ace&scale=1e%2B16&step=1e-6")

@@ -446,6 +446,29 @@ def check_rv64_sync_atomic(qq, env, td, probe_exe):
     run_probe(probe_exe, "riscv64-linux", bytes(bad), td, "indirect_worker_bad_frame", "misaligned RV64 stack pointer")
 
 
+def check_rv64_trap_noreturn(qq, env, td):
+    src = td / "rv64_trap_nr.qq"
+    src.write_text(
+        "import std/csv\n"
+        "main() int uses io alloc panic:\n"
+        " out = Buf{}\n"
+        " csv.write_row(&out, [\"a\", \"b,c\", \"123\"], ',')\n"
+        " t = csv.parse_all(out, ',') !_ { trap() }\n"
+        " assert(t.rows() == 1 && t.row_len(0) == 3 && t.get(0, 1) == \"b,c\")\n"
+        " io.println(\"ok\")\n"
+        " 0\n"
+    )
+    for mode, flags in (("rel", ["--release"]), ("dbg", [])):
+        out = td / f"rv64_trap_nr_{mode}"
+        rcp = td / f"rv64_trap_nr_{mode}.json"
+        subprocess.run(
+            [qq, "build", *flags, "-t", "riscv64-linux", "--verify-output", "--receipt", str(rcp), "-o", str(out), str(src)],
+            env=env, check=True,
+        )
+        check_receipt_schema(json.loads(rcp.read_text()), out, "riscv64-linux", True)
+    print("  PASS riscv64-linux  : noreturn trap thunk verified (release + debug)!")
+
+
 def pe64_text_image(code: bytes) -> bytes:
     pe_off = 0x80
     opt_off = pe_off + 24
@@ -1207,6 +1230,7 @@ def main():
         check_x64_frames(probe_exe, td)
         check_rv64_fp_rtz(qq, env, td)
         check_rv64_sync_atomic(qq, env, td, probe_exe)
+        check_rv64_trap_noreturn(qq, env, td)
 
         # 3. Receipt determinism across two separate directories + zero absolute host path leaks + stdout `-`
         out_a = td / "det_a"; out_b = td / "det_b"

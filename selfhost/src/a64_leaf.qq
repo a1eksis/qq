@@ -101,7 +101,15 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool, available uin
  big_f64 = allow_if && bn > 6 && bn <= 14 && f.par_n == 1 && f.recv == NO && f.ret == T_F64 && f.nlocals <= 6
  if bn < 1 || (bn > 6 && !big_f64) || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO: return false
  if f.ret == T_VOID || is_reg_opt(sm, f.ret) || (!is_scalar(sm, f.ret) && (bn != 1 || sm.ty_size(f.ret) > 16)) || (is_m && f.recv == NO): return false
- if !params_ok(sm, f.par_s, f.par_n): return false
+ if !params_ok(sm, f.par_s, f.par_n):
+  // Small record predicates use the normal by-value binder, including checked index expressions.
+  if bn != 1 || f.recv != NO || f.ret != T_BOOL || (f.inf_eff & EFF_SYNC) != 0: return false
+  for i..f.par_n:
+   pt = sm.fparams[f.par_s + i].ty
+   if is_scalar(sm, pt): continue
+   if sm.tys[pt].kind != K_STRUCT || sm.ty_size(pt) > 16: return false
+   rec = sm.structs[sm.tys[pt].a]
+   for j..rec.f_n { if !is_scalar(sm, sm.sfields[rec.f_s + j].ty): return false }
  if bn == 1:
   if f.nlocals > f.par_n: return false
   sid0 = sm.ctx.ids[bs]; be = body_expr(sm, sid0)

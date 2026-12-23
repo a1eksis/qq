@@ -107,6 +107,34 @@ test "selected": assert(true)
         entry = str((cwd/'root.qq').resolve()) if rust else 'root.qq'
         check(exe, cwd, 'test', flags, [(entry, 'same', True)]*2, rust=rust)
 
+    # Failing tests report assert location and error tag names in interp (human + --json) and native.
+    (cwd/'diag_fail.qq').write_text(
+        'import std/str\n'
+        'test "assert fail":\n'
+        ' x = 2 + 2\n'
+        ' assert(x == 5)\n'
+        'test "try error fail":\n'
+        ' _ = str.parse_u64("nope")?\n'
+        'test "try none fail":\n'
+        ' a = str.index_of_byte("abc", 122)?\n'
+        ' assert(a == 0)\n'
+    )
+    p = subprocess.run([qq, 'test', '-t', 'interp', 'diag_fail.qq'], cwd=cwd, capture_output=True, text=True, timeout=15)
+    assert p.returncode == 1, p
+    for want in ('[assert failed at diag_fail.qq:4]', '[err=badint at diag_fail.qq:6]', '[err=none at diag_fail.qq:8]'):
+        assert want in p.stdout, (want, p.stdout)
+    pj = subprocess.run([qq, 'test', '-t', 'interp', '--json', 'diag_fail.qq'], cwd=cwd, capture_output=True, text=True, timeout=15)
+    assert pj.returncode == 1, pj
+    cases = json.loads(pj.stdout)['cases']
+    assert [c['detail'] for c in cases] == [
+        'assert failed at diag_fail.qq:4',
+        'err=badint at diag_fail.qq:6',
+        'err=none at diag_fail.qq:8',
+    ], cases
+    pn = subprocess.run([qq, 'test', '-t', 'native', 'diag_fail.qq'], cwd=cwd, capture_output=True, text=True, timeout=30)
+    assert pn.returncode == 1, pn
+    assert 'qq error: badint' in pn.stderr and 'qq error: none' in pn.stderr, pn.stderr
+
 
 if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)

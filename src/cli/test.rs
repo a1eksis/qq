@@ -51,7 +51,7 @@ pub(super) fn should_delegate(args: &[String]) -> bool {
     let mut flags = args.iter().map(String::as_str);
     while let Some(arg) = flags.next() {
         match arg {
-            "--affected" => return true,
+            "--affected" | "--strict-borrows" => return true,
             "--" => break,
             "-k" | "--filter" => {
                 flags.next();
@@ -85,6 +85,8 @@ fn delegate_wasm_tests() {
         "native".into(),
         "--affected".into()
     ]));
+    assert!(should_delegate(&["-t".into(), "interp".into(), "--strict-borrows".into()]));
+    assert!(!should_delegate(&["-k".into(), "--strict-borrows".into()]));
 }
 
 pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {

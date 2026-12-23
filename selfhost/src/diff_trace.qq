@@ -165,7 +165,23 @@ trap_name(c uint) str:
   0x12: "oom"
   0x20: "mem"
   0x21: "stack"
+  0x22: "limit"
+  0x23: "call"
+  0x24: "denied"
+  0x25: "race"
+  0x26: "deadlock"
+  0x27: "alias"
+  0x28: "uninit"
   _: "trap"
+
+format_fail(sm const *Sema, r const *interp.RunRes, b *Buf) uses alloc:
+ if r.err_tag != 0 { b.push("err="); b.push(sm.tag_name(r.err_tag)) }
+ elif !r.ok:
+  if r.code == interp_rt.TRAP_ASSERT: b.push("assert failed")
+  else { b.push("trap "); b.push(trap_name(r.code)); b.push(f" (0x{r.code:x})") }
+ elif r.code != 0 { b.push("exit="); b.push_u64(r.code) }
+ else: return
+ if r.fail_fn != NO && r.fail_line > 0 { b.push(" at "); push_loc(sm, r.fail_fn, r.fail_line, b) }
 
 push_fn_name(sm const *Sema, fid uint, b *Buf) uses alloc:
  if fid >= sm.fns.len { b.push("<unknown>"); return }
@@ -336,7 +352,7 @@ c_emit_main(g *CGen, entry uint, is_test bool) uses alloc mem:
    f = g.sm.fns[fi]
    if !f.is_test: continue
    w(g, "if(idx<0||idx=="); wu(g, ti); w(g, "){qq_init();qqr_"); wu(g, T_VOID)
-   w(g, " r=qqf_"); wu(g, fi); w(g, "();qq_tr_close();if(r.e){fflush(stdout);fprintf(stderr,\"error 0x%08x\\n\",r.e);return 1;}if(idx>=0)return 0;}\n")
+   w(g, " r=qqf_"); wu(g, fi); w(g, "();qq_tr_close();"); cframe.emit_err_switch(g, f); w(g, "if(idx>=0)return 0;}\n")
    ti++
   w(g, "qq_tr_close();return idx>=0?3:0;\n")
  w(g, "}\n")
@@ -372,12 +388,13 @@ run_case(sm *Sema, fid uint, target str, wasm, is_test, redirect, release, stric
   return ok
  true
 
-push_jcase(jb *Buf, cnt *uint, sm const *Sema, fpath, tname str, ok, skipped bool, div const *DivInfo) uses alloc mem:
+push_jcase(jb *Buf, cnt *uint, sm const *Sema, fpath, tname str, ok, skipped bool, div const *DivInfo, detail str = "") uses alloc mem:
  if *cnt > 0: jb.push_byte(',')
  *cnt = *cnt + 1
  jb.push("{\"file\":"); sigs.push_jstr(jb, fpath)
  jb.push(",\"name\":"); sigs.push_jstr(jb, tname)
  if skipped: jb.push(",\"skipped\":true")
+ if detail.len > 0 { jb.push(",\"detail\":"); sigs.push_jstr(jb, detail) }
  if div.diverged: push_jdiv(sm, jb, div)
  jb.push(if ok && !skipped: ",\"ok\":true}" else: ",\"ok\":false}")
 

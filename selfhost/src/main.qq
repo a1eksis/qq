@@ -464,24 +464,25 @@ _cmd_test(st,n uint,cmd str) int:
   for ti..cases.len:
    total++
    fid=cases[ti]; idx_s=fmt_u(&sp,ti)
-   ok=false; skipped=false; use div = diff_trace.DivInfo{}
+   ok=false; skipped=false; use div = diff_trace.DivInfo{}; use fail_d = str.buf_new()
    if fl.trace:
     if res=diff_trace.run_case(&sm,fid,fl.target,wasm,!run_main,fl.as_json,fl.release,fl.strict_borrows,bin,js_p,idx_s,tr_p,fl.pargs[..],&div): ok=res
     else { skipped=true; ok=true }
    elif use_interp:
-    if res=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows): ok=res
+    if res=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows,&fail_d): ok=res
     else { skipped=true; ok=true }
    else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==0
    if !fl.trace && ok && fl.diff:
     if diff_tgt.len>0: ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==0
-    if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows) ?? true
+    if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows,&fail_d) ?? true
    if !ok { failed++; skipped=false }
    elif skipped: skips++
    if fl.as_json:
-    if !fl.fail_only||!ok: diff_trace.push_jcase(&jb,&jcnt,&sm,_test_path(&sm,fid,fpath),sm.fns[fid].name,ok,skipped,&div)
+    if !fl.fail_only||!ok: diff_trace.push_jcase(&jb,&jcnt,&sm,_test_path(&sm,fid,fpath),sm.fns[fid].name,ok,skipped,&div,fail_d.as_str())
    elif !fl.fail_only || !ok:
     io.print(if skipped: "  SKIP  " elif ok: "  PASS  " else: "  FAIL  ")
-    io.print(_test_path(&sm,fid,fpath)); io.print(" :: \""); io.print(sm.fns[fid].name); io.println("\"")
+    io.print(_test_path(&sm,fid,fpath)); io.print(" :: \""); io.print(sm.fns[fid].name)
+    if !ok && fail_d.len > 0 { io.print("\"  ["); io.print(fail_d.as_str()); io.println("]") } else: io.println("\"")
     if div.diverged: diff_trace.print_div(&sm, &div)
   if !use_interp { _ = remove_file(bin) }; if js_p.len > 0 { _ = remove_file(js_p) }; if dbin.len > 0 { _ = remove_file(dbin) }; if tr_p.len > 0 { _ = remove_file(tr_p) }
  passed=total-failed-skips

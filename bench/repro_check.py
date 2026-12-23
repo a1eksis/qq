@@ -504,7 +504,7 @@ def main(argv: list[str]) -> int:
             cmd_mixed = [qq, "test", "-t", "interp", "--json", "suite.qq", "skip.qq", "err.qq"]
             resolvers.append(submit_stdout("tool:test-json-mixed", cmd_mixed, cmd_mixed, da, db, ea, eb, expect_rc=1, expect_json={
                 "total": 4, "passed": 1, "failed": 2, "skipped": 1,
-                "cases": [{"file": "suite.qq", "name": "filtered", "ok": False},
+                "cases": [{"file": "suite.qq", "name": "filtered", "detail": "assert failed at suite.qq:1", "ok": False},
                           {"file": "suite.qq", "name": "cli", "ok": True},
                           {"file": "skip.qq", "name": "foreign", "skipped": True, "ok": False},
                           {"file": "err.qq", "name": "<check>", "ok": False}],

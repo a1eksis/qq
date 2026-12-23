@@ -102,6 +102,14 @@ pkg emit_init(g *CGen, r *reach.Reach) uses alloc mem:
  splice(g, btop)
  w(g, "}\n")
 
+pkg emit_err_switch(g *CGen, f tys.FnInfo) uses alloc mem:
+ w(g, "if(r.e){fflush(stdout);switch(r.e){\n")
+ for i..f.err_n:
+  name = g.sm.strs[f.err_s + i]
+  w(g, "case "); wu(g, pool.fnv1a_32(name)); w(g, "u:fputs(\"qq error: ")
+  w(g, name); w(g, "\\n\",stderr);break;\n")
+ w(g, "default:fprintf(stderr,\"qq error 0x%08x\\n\",r.e);}return 1;}\n")
+
 pkg emit_main(g *CGen, entry uint, is_test bool) uses alloc mem:
  if g.trace { diff_trace.c_emit_main(g, entry, is_test); return }
  w(g, "int main(int argc, char **argv) {\n")
@@ -110,12 +118,7 @@ pkg emit_main(g *CGen, entry uint, is_test bool) uses alloc mem:
   f = g.sm.fns[entry]
   if f.fallible:
    w_retty(g, f.fallible, f.ret); w(g, " r=qqf_"); wu(g, entry); w(g, "();\n")
-   w(g, "if(r.e){fflush(stdout);switch(r.e){\n")
-   for i..f.err_n:
-    name=g.sm.strs[f.err_s+i]
-    w(g,"case "); wu(g,pool.fnv1a_32(name)); w(g,"u:fputs(\"qq error: ")
-    w(g,name); w(g,"\\n\",stderr);break;\n")
-   w(g,"default:fprintf(stderr,\"qq error 0x%08x\\n\",r.e);}return 1;}\n")
+   emit_err_switch(g, f)
    if g.sm.is_int(f.ret): w(g, "return (int)((uint64_t)r.v&255);\n") else: w(g, "return 0;\n")
   elif f.ret != T_VOID:
    w(g, cty(g, f.ret)); w(g, " r=qqf_"); wu(g, entry); w(g, "();\n")
@@ -128,7 +131,7 @@ pkg emit_main(g *CGen, entry uint, is_test bool) uses alloc mem:
    f = g.sm.fns[fi]
    if !f.is_test: continue
    w(g, "if(idx<0||idx=="); wu(g, ti); w(g, "){qq_init();qqr_"); wu(g, T_VOID)
-   w(g, " r=qqf_"); wu(g, fi); w(g, "();if(r.e){fflush(stdout);fprintf(stderr,\"error 0x%08x\\n\",r.e);return 1;}if(idx>=0)return 0;}\n")
+   w(g, " r=qqf_"); wu(g, fi); w(g, "();"); emit_err_switch(g, f); w(g, "if(idx>=0)return 0;}\n")
    ti++
   w(g, "return idx>=0?3:0;\n")
  w(g, "}\n")

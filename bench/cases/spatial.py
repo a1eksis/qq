@@ -30,6 +30,44 @@ CASES = [
  src[32]=0x10
  symbols(src.ptr,33,out.ptr,"0")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("pair_pack_bytes", "spatial", "run", "pass", """classify(c byte) byte: if c-10<16: c-4 elif c<32: c-129 else: 0
+pack(s const *byte,n uint,out *byte,seed byte) byte uses mem:
+ for i..n:
+  h=classify(s[i*2]); l=classify(s[i*2+1])
+  seed min=h&l
+  out[i]=(h<<4)|(l&15)
+ seed
+// Reducing into a digit changes the value used by the store.
+mutate_hi(s const *byte,n uint,out *byte) uses mem:
+ for i..n:
+  h=classify(s[i*2]); l=classify(s[i*2+1])
+  h min=h&l
+  out[i]=(h<<4)|(l&15)
+mutate_lo(s const *byte,n uint,out *byte) uses mem:
+ for i..n:
+  h=classify(s[i*2]); l=classify(s[i*2+1])
+  l min=h&l
+  out[i]=(h<<4)|(l&15)
+main() uses mem panic:
+ s byte[98]; out byte[52]
+ for i..49 { s[i*2]=19; s[i*2+1]=11+((i&7) as byte) }
+ s[0]=11
+ for n..50:
+  out[0]=33; out[n+1]=44
+  assert(pack(s.ptr,n,out.ptr+1,3)==3)
+  assert(pack(s.ptr,n,out.ptr+1,255)==(if n==0: 255 else: 7))
+  assert(out[0]==33&&out[n+1]==44)
+  for i..n:
+   h=classify(s[i*2]); l=classify(s[i*2+1])
+   assert(out[i+1]==((h<<4)|(l&15)))
+ trust { pack(s.ptr,17,s.ptr+2,255) }
+ assert(s[2]==119&&s[3]==8)
+ s[1]=12
+ mutate_hi(s.ptr,17,out.ptr)
+ assert(out[0]==8)
+ mutate_lo(s.ptr,17,out.ptr)
+ assert(out[0]==112)
+""", selfhost_strict=True),
     Case(
         "s01_slice_oob_read", "spatial", "run", "trap:0x05",
         """main() uses io:

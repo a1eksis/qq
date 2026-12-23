@@ -116,6 +116,8 @@ impl<'a> Checker<'a> {
         let free = f.recv.is_none() && f.recv_enum.is_none();
         let recv_is = |nm: &str| f.recv.is_some_and(|s| self.types.structs[s.0 as usize].name == nm);
         match m {
+            // Both conversions copy into Buf storage without retaining the source view.
+            "str" if recv_is("Buf") => matches!(f.name.as_str(), "append_hex" | "decode_hex"),
             "str" => free && matches!(f.name.as_str(),
                 "eq" | "cmp" | "starts_with" | "ends_with" | "contains"
                 | "index_of_byte" | "last_index_of_byte" | "eq_ignore_ascii" | "find" | "rfind"

@@ -1,10 +1,17 @@
-/// Vectorize a byte stream expanded to two table symbols per input byte.
-/// Keep the original loop for overlaps, incomplete tables and very short inputs.
+/// Expand bytes to pairs of table symbols, or pack mapped pairs into bytes.
+/// Keep scalar order when input and output overlap.
 import a64_asm.*; import a64_gen.*; import a64_reg.*; import ast.*; import tys.*
 
 _byte_ptr(g *AGen, id uint) uint:
  t = g.sm.tys[g.sm.einfo[id].ty]
  if t.kind == K_PTR && t.a == T_U8: pinned_of(g, id) else: 0
+
+_pair_pos(sm *Sema, id, iv uint, low bool) bool:
+ pos = sm.ctx.exprs[id]
+ if low:
+  if pos.kind != EK_BINARY || pos.a != BO_ADD || small_imm(sm, pos.c) != 1: return false
+  pos = sm.ctx.exprs[pos.b]
+ pos.kind == EK_BINARY && pos.a == BO_MUL && bk_util.is_local(sm, pos.b, iv) && small_imm(sm, pos.c) == 2
 
 // Match out[i*2] = table[v>>4] and out[i*2+1] = table[v&15].
 _lane(g *AGen, s Stmt, iv, value uint, low bool) ?(uint,uint):
@@ -13,11 +20,7 @@ _lane(g *AGen, s Stmt, iv, value uint, low bool) ?(uint,uint):
  if d.kind != EK_INDEX || d.flag || t.kind != EK_INDEX || t.flag: return none
  dst = _byte_ptr(g, d.a); table = sm.einfo[t.a]
  if dst == 0 || !sm.is_str_like(table.ty) || table.rk != RK_LOCAL || sm.ctx.exprs[t.a].kind != EK_IDENT: return none
- pos = sm.ctx.exprs[d.b]
- if low:
-  if pos.kind != EK_BINARY || pos.a != BO_ADD || small_imm(sm, pos.c) != 1: return none
-  pos = sm.ctx.exprs[pos.b]
- if pos.kind != EK_BINARY || pos.a != BO_MUL || !bk_util.is_local(sm, pos.b, iv) || small_imm(sm, pos.c) != 2: return none
+ if !_pair_pos(sm, d.b, iv, low): return none
  ix = sm.ctx.exprs[t.b]
  if ix.kind != EK_BINARY || !bk_util.is_local(sm, ix.b, value): return none
  if low { if ix.a != BO_AND || small_imm(sm, ix.c) != 15: return none }
@@ -38,11 +41,32 @@ _overlap(a *Asm, input uint) uint uses alloc:
  a.sub(14, 17, input); a.and_imm(14, 14, 1, 0, 55)
  a.cmp(14, 16); a.reserve()
 
-pkg try_pairs(g *AGen, st Stmt, iv, n uint) uses alloc mem:
- if !g.release || st.d != 3 || st.flag || st.f != 0 || st.filter != NO: return
- if n == 0 || g.esp != 0 || g.esp_lim < 2: return
- sm = g.sm; ir = g.loc_reg[iv]
- if ir == 0 || ir == n || small_imm(sm, st.a) != 0: return
+// Exactly one stream advances two bytes per iteration. Keep its peer disjoint.
+_stream_overlap(a *Asm, n, src, dst uint, expand bool) uint uses alloc:
+ a.add_lsl(15, dst, n, expand as uint); a.sub_imm(17, 15, 1)
+ a.add_lsl(16, n, n, 1); a.sub_imm(16, 16, 1)
+ _overlap(a, src)
+
+_blocks(a *Asm, n, src uint, expand bool) (uint,uint) uses alloc:
+ a.add_lsl(14, src, n, (!expand) as uint)
+ a.subs_imm(17, n, 16); large = a.reserve()
+ a.cmp_imm(n, 8); (large, a.reserve())
+
+_ends8(a *Asm) uses alloc:
+ a.ldr_d_uoff(16, 9, 0); a.emit(0xfc5f81d1); a.emit(0x6e180630) // ldur d17, ins v16.d[1]
+
+// A complete lowering returns true. Expansion still needs the checked scalar fallback.
+pkg try_pairs(g *AGen, st Stmt, iv, n uint) bool uses alloc mem:
+ if !g.release || (st.d != 3 && st.d != 4) || st.flag || st.f != 0 || st.filter != NO: return false
+ if n == 0 || g.esp != 0 || g.esp_lim < 2: return false
+ ir = g.loc_reg[iv]
+ if ir == 0 || ir == n || small_imm(g.sm, st.a) != 0: return false
+ if st.d == 4: return _try_pack(g, st, iv, n)
+ _try_expand(g, st, iv, ir, n)
+ false
+
+_try_expand(g *AGen, st Stmt, iv, ir, n uint) uses alloc mem:
+ sm = g.sm
  first = sm.ctx.ids[st.c]; s = sm.ctx.stmts[first]; v = sm.sinfo[first]
  if s.kind != SK_ASSIGN || s.b != AO_SET || !v.is_new || v.var_ty != T_U8: return
  x = sm.ctx.exprs[s.c]
@@ -58,23 +82,20 @@ pkg try_pairs(g *AGen, st Stmt, iv, n uint) uses alloc mem:
  a.cmp_imm(n, 4); tiny = a.reserve()
  a.lsr_imm(14, n, 55); wide = a.reserve()
  a.cmp_imm(len, 16); short = a.reserve()
- a.add_lsl(15, dst, n, 1); a.sub_imm(17, 15, 1)
- a.add_lsl(16, n, n, 1); a.sub_imm(16, 16, 1)
- j0 = _overlap(a, src)
+ j0 = _stream_overlap(a, n, src, dst, true)
  a.sub(16, 16, n); a.add_imm(16, 16, 16)
  j1 = _overlap(a, table)
  // End-aligned blocks may repeat identical stores, never read or write past the end.
  a.ldur_q(0, table, 0); a.emit(0x4f00e5e1) // movi v1.16b, #15
- a.mov_reg(ir, n); a.mov_reg(9, src); a.mov_reg(10, dst); a.add(14, src, n)
- a.subs_imm(17, n, 16); large = a.reserve()
- a.cmp_imm(n, 8); medium = a.reserve()
+ a.mov_reg(ir, n); a.mov_reg(9, src); a.mov_reg(10, dst)
+ large, medium = _blocks(a, n, src, true)
  // Pack the first and last 4 bytes into the low half of V16.
  a.emit(0xbd400130); a.emit(0xbc5fc1d1); a.emit(0x6e0c0630) // ldr s16, ldur s17, ins v16.s[1]
  _expand(a, false)
  a.emit(0x6e144295); a.emit(0xfd000154); a.emit(0xfc1f81f5) // ext #8, str d20, stur d21
  done4 = a.reserve()
  a.patch_cc_here(medium, CC_HS)
- a.ldr_d_uoff(16, 9, 0); a.emit(0xfc5f81d1); a.emit(0x6e180630) // ldur d17, ins v16.d[1]
+ _ends8(a)
  _expand(a)
  a.stur_q(20, 10, 0); a.stur_q(21, 15, -16)
  done8 = a.reserve()
@@ -92,3 +113,106 @@ pkg try_pairs(g *AGen, st Stmt, iv, n uint) uses alloc mem:
  a.patch_b_here(done4); a.patch_b_here(done8)
  a.patch_cc_here(tiny, CC_LO); a.patch_cbnz_here(wide, 14); a.patch_cc_here(short, CC_LO)
  a.patch_cc_here(j0, CC_LO); a.patch_cc_here(j1, CC_LO)
+
+// Map adjacent input bytes independently through the same function.
+_mapped(g *AGen, sid, iv uint, low bool) ?(uint,uint):
+ sm = g.sm; s = sm.ctx.stmts[sid]; v = sm.sinfo[sid]
+ if s.kind != SK_ASSIGN || s.b != AO_SET || !v.is_new || v.var_ty != T_U8: return none
+ call = sm.ctx.exprs[s.c]
+ if call.kind != EK_CALL || call.ival != 1: return none
+ ci = sm.einfo[call.a]
+ if ci.rk != RK_FN: return none
+ x = sm.ctx.exprs[sm.ctx.cargs[call.d].val]
+ if x.kind != EK_INDEX || x.flag || !_pair_pos(sm, x.b, iv, low): return none
+ src = _byte_ptr(g, x.a)
+ if src == 0: return none
+ (src, ci.r1)
+
+// Match acc min= hi&lo followed by out[i] = (hi<<4)|(lo&15).
+_try_pack(g *AGen, st Stmt, iv, n uint) bool uses alloc mem:
+ sm = g.sm; first = sm.ctx.ids[st.c]; second = sm.ctx.ids[st.c + 1]
+ h = _mapped(g, first, iv, false) else return false
+ l = _mapped(g, second, iv, true) else return false
+ if h.0 != l.0 || h.1 != l.1: return false
+ src = h.0; hi = sm.sinfo[first].var_id; lo = sm.sinfo[second].var_id
+ reduce = sm.ctx.stmts[sm.ctx.ids[st.c + 2]]
+ if reduce.kind != SK_ASSIGN || reduce.b != AO_MIN || sm.einfo[reduce.a].ty != T_U8: return false
+ acc = pinned_of(g, reduce.a); pair = sm.ctx.exprs[reduce.c]
+ if acc == 0 || acc == g.loc_reg[iv] || acc == n || acc == src: return false
+ if sm.einfo[reduce.a].r1 in hi,lo: return false
+ if pair.kind != EK_BINARY || pair.a != BO_AND || !bk_util.is_local(sm, pair.b, hi) || !bk_util.is_local(sm, pair.c, lo): return false
+ put = sm.ctx.stmts[sm.ctx.ids[st.c + 3]]
+ if put.kind != SK_ASSIGN || put.b != AO_SET: return false
+ d = sm.ctx.exprs[put.a]; v = sm.ctx.exprs[put.c]
+ if d.kind != EK_INDEX || d.flag || !bk_util.is_local(sm, d.b, iv) || v.kind != EK_BINARY || v.a != BO_OR: return false
+ dst = _byte_ptr(g, d.a)
+ if dst == 0 || dst == src || dst == acc: return false
+ x = sm.ctx.exprs[v.b]; y = sm.ctx.exprs[v.c]
+ if x.kind != EK_BINARY || x.a != BO_SHL || !bk_util.is_local(sm, x.b, hi) || small_imm(sm, x.c) != 4: return false
+ if y.kind != EK_BINARY || y.a != BO_AND || !bk_util.is_local(sm, y.b, lo) || small_imm(sm, y.c) != 15: return false
+ table byte[256]
+ if !a64_bmask.byte_map(sm, h.1, table[..]): return false
+ // TBL returns zero outside its 64-byte window. Prove the same for the scalar map.
+ base = 192
+ for i..192: if table[i] != 0 { base = i; break }
+ for i in base + 64..256: if table[i] != 0: return false
+ off = g.ro.len; g.ro.push(table[base..base + 64] as str)
+ _pack_loop(&g.a, n, src, dst, acc, off, base)
+ true
+
+// V18 and V19 hold even and odd input bytes. Keep the low nibble of V19.
+_pack(a *Asm) uses alloc:
+ a.sub_16b(18, 18, 4); a.sub_16b(19, 19, 4)
+ a.emit(0x4e126012); a.emit(0x4e136013) // tbl v18/v19.16b, {v0.16b-v3.16b}, v18/v19.16b
+ a.emit(0x4e331e54) // and v20.16b, v18.16b, v19.16b
+ a.emit(0x6f0c5653) // sli v19.16b, v18.16b, #4
+ a.emit(0x6e256e85) // umin v5.16b, v20.16b, v5.16b
+
+_unzip(a *Asm, second uint = 17) uses alloc:
+ other = second << 16
+ a.emit(0x4e001a12 | other); a.emit(0x4e005a13 | other) // uzp1/2 v18/v19.16b, v16.16b, other
+
+_pack_loop(a *Asm, n, src, dst, acc, off, base uint) uses alloc:
+ empty = a.reserve()
+ a64_rt.emit_ro_addr(a, 14, off)
+ a.ldp_q_off(0, 1, 14, 0); a.ldp_q_off(2, 3, 14, 32)
+ a.emit(0x4f00e404 | ((base >> 5) << 16) | ((base & 31) << 5)) // movi v4.16b, #base
+ a.dup_16b(5, acc)
+ a.mov_reg(9, src); a.mov_reg(10, dst)
+ a.cmp_imm(n, 4); tiny = a.reserve()
+ a.lsr_imm(14, n, 55); wide = a.reserve()
+ overlap = _stream_overlap(a, n, src, dst, false)
+ large, medium = _blocks(a, n, src, false)
+ // Duplicate the first and last 4 pairs to keep every lane in the minimum valid.
+ _ends8(a); _unzip(a, 16); _pack(a)
+ a.emit(0x6e132274); a.emit(0xbd000153); a.emit(0xbc1fc1f4) // ext #4, str s19, stur s20
+ done4 = a.reserve()
+ a.patch_cc_here(medium, CC_HS)
+ // Combine the first and last 8 pairs in a full vector.
+ a.ldur_q(16, 9, 0); a.ldur_q(17, 14, -16)
+ _unzip(a); _pack(a)
+ a.emit(0x6e134274); a.emit(0xfd000153); a.emit(0xfc1f81f4) // ext #8, str d19, stur d20
+ done8 = a.reserve()
+ a.patch_cc_here(large, CC_HS)
+ last = a.reserve()
+ a.align16(); top = a.pos()
+ a.emit(0x4c408132); a.add_imm(9, 9, 32) // ld2 {v18.16b, v19.16b}, [x9]
+ _pack(a)
+ a.emit(0x3c810553) // str q19, [x10], #16
+ a.subs_imm(17, 17, 16); a.b_cc(CC_HI, (top as int) - (a.pos() as int))
+ a.patch_cbz_here(last, 17)
+ a.ldp_q_off(16, 17, 14, -32)
+ _unzip(a); _pack(a)
+ a.stur_q(19, 15, -16)
+ done16 = a.reserve()
+ a.patch_cc_here(tiny, CC_LO); a.patch_cbnz_here(wide, 14); a.patch_cc_here(overlap, CC_LO)
+ // Observe each write before loading the next pair, even if the streams alias.
+ a.mov_reg(17, n)
+ a.align16(); step = a.pos()
+ a.emit(0x4d40c530); a.add_imm(9, 9, 2) // ld1r {v16.8h}, [x9]
+ _unzip(a, 16); _pack(a)
+ a.emit(0x3c001553) // str b19, [x10], #1
+ a.subs_imm(17, 17, 1); a.b_cc(CC_NE, (step as int) - (a.pos() as int))
+ a.patch_b_here(done4); a.patch_b_here(done8); a.patch_b_here(done16)
+ a.emit(0x6e31a8a5); a.umov_b0(acc, 5) // uminv b5, v5.16b
+ a.patch_cbz_here(empty, n)

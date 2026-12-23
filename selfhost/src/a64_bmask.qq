@@ -158,3 +158,28 @@ pkg scan_char_mask(g *a64_gen.AGen, cond uint) uint uses mem:
  if mx <= 63 && mn > 0 && a64_opt3.imm_cost(m[0]) <= a64_opt3.imm_cost(mask) { mask = m[0] }
  if a64_opt3.imm_cost(mask) >= 2: a64_opt3.rec_hc(g, mask)
  xlid
+
+// Fill a zero-initialized table for a pure byte-to-byte conditional.
+pkg byte_map(sm *tys.Sema, fid uint, table []byte) bool uses mem:
+ f = sm.fns[fid]
+ if f.par_n != 1 || f.nlocals != 1 || f.body_n != 1 || f.recv != ast.NO || f.fallible || f.ret != tys.T_U8 || sm.fparams[f.par_s].ty != tys.T_U8: return false
+ if f.has_trust || f.cap_n != 0 || f.inf_eff != 0 || f.decl_eff != 0 || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != ast.NO || drop_plan.fn_has_drops(sm, fid): return false
+ body = sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if body.kind != ast.SK_IF: return false
+ d = sm.ctx.ifs[body.a]
+ if d.has_bind || d.th_n != 1 || d.eb_n != 1 || d.el_n > 4: return false
+ fallback = sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
+ if fallback.kind != ast.SK_EXPR || bk_util.const_byte(sm, fallback.a) != 0: return false
+ // Later arms are overwritten by the first match.
+ for j..d.el_n + 1:
+  cond = d.cond; start = d.th_s
+  if j < d.el_n:
+   arm = sm.ctx.elifs[d.el_s + d.el_n - 1 - j]
+   if arm.has_bind || arm.b_n != 1: return false
+   cond = arm.cond; start = arm.b_s
+  c = sm.ctx.exprs[cond]; out = sm.ctx.stmts[sm.ctx.ids[start]]
+  if c.kind != ast.EK_BINARY || !ast.is_cmp(c.a) || out.kind != ast.SK_EXPR: return false
+  mask uint[4]; ops = 0; ork = 0; subk = 0
+  if !_eval_bpred(sm, cond, 0, mask.ptr, &ops, 1) || !_match_bop(sm, out.a, 0, &ork, &subk): return false
+  for i..256: if (mask[i >> 6] & (1 << (i & 63))) != 0: table[i] = ((i | ork) - subk) as byte
+ true

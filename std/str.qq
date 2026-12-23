@@ -1,6 +1,6 @@
 /// String inspection, RFC 3629 UTF-8 validation, overflow-checked parsing, hashing and a growable `Buf`.
 
-import std/vec; import std/str_float
+import std/vec; import std/str_float; import std/str_hex
 
 const _U64_MAX_DIV10 = 1844674407370955161
 const _U64_MAX_DIV100M = 184467440737
@@ -284,11 +284,10 @@ Buf.push(s str) uses alloc:
  n=s.len; if n==0: return
  assert(len<=cap)
  trust:
-  src=s.ptr; off=(src as uint)-(ptr as uint)
-  if off<cap||n>cap-len: src=_reserve_src(src,n,n)
+  src=if _can_copy(s.ptr,n): s.ptr else: _reserve_src(s.ptr,n,n)
   memcpy(ptr+len,src,n)
  len+=n
-
+Buf._can_copy(src const *byte,extra uint) bool: (src as uint)-(ptr as uint)>=cap&&extra<=cap-len
 // Rebase an input from the live prefix if growing the buffer moves it.
 Buf._reserve_src(data const *byte,n,extra uint) const *byte uses alloc mem:
  pb=ptr as uint; dp=data as uint; off=dp-pb
@@ -365,18 +364,21 @@ Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem: _append_hex(data,n,f
 Buf._append_hex(data const *byte,n uint,upper bool) uses alloc mem:
  if n==0: return
  if n>_I64_MAX_U: _oom()
- assert(len<=cap); data=_reserve_src(data,n,n*2)
+ assert(len<=cap); if !_can_copy(data,n*2): data=_reserve_src(data,n,n*2)
  digits=if upper: "0123456789ABCDEF" else: "0123456789abcdef"
- _hex_pairs(data,n,ptr+len,digits)
- len+=n*2
-_hex_pairs(src const *byte,n uint,out *byte,digits str) uses mem:
- for i..n { v=src[i]; out[i*2]=digits[v>>4]; out[i*2+1]=digits[v&15] }
+ str_hex.encode(data,n,ptr+len,digits); len+=n*2
 pkg Buf.append_hex(data const []byte,upper bool) uses alloc: if data.len>0: trust { _append_hex(data.ptr,data.len,upper) }
+pkg Buf.decode_hex(s str) bool uses alloc:
+ n=s.len>>1; if n==0||(s.len&1)!=0: return s.len==0
+ assert(len<=cap)
+ trust:
+  src=if _can_copy(s.ptr,n): s.ptr else: _reserve_src(s.ptr,s.len,n)
+  if !str_hex.decode(src,n,ptr+len): return false
+ len+=n; true
 /// Appends bytes of `data` as `2 * data.len` lowercase hexadecimal ASCII characters (no `uses mem`).
 Buf.push_hex_slice(data const []byte) uses alloc: append_hex(data,false)
 /// Returns a borrowed, zero-copy string view without allocation. Read it before mutating or closing the buffer.
 Buf.as_str() str: if len==0: "" else: trust { ptr[..len] as str }
-
 /// Appends `s` escaped for a C11 double-quoted string literal (without quotes).
 Buf.push_esc_c(s str) uses alloc:
  for b in s:

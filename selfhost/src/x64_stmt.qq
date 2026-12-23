@@ -351,6 +351,11 @@ _emit_for_range(g *XGen, st Stmt, si tys.StmtInfo):
  if ir != 0: g.a.add_i(ir, 1) else { ld64_fp(g, RAX, g.loc_off[lid]); g.a.add_i(RAX, 1); st64_fp(g, RAX, g.loc_off[lid]) }
  g.a.jmp_pos(top); g.a.patch_here(j_end); _pop_loop(g); if pin_br != 0: g.gp_mask &= ~(1 << pin_br)
 
+_cmp_iter_idx(g *XGen, ity tys.Ty, sp_lid, islot, ixr uint):
+ if ity.kind == tys.K_ARRAY && ity.b <= 0x7fffffff { g.a.cmp_i(ixr, ity.b as int) }
+ elif sp_lid != NO { lr = g.loc_reg[g.sp_len[sp_lid]]; if lr != 0 { g.a.cmp(ixr, lr) } else { ld64_fp(g, RCX, g.loc_off[g.sp_len[sp_lid]]); g.a.cmp(ixr, RCX) } }
+ else { if ity.kind == tys.K_ARRAY { g.a.mov_ri64(RCX, ity.b) } else { ld64_fp(g, RCX, islot - 8) }; g.a.cmp(ixr, RCX) }
+
 _emit_for_iter(g *XGen, st Stmt, si tys.StmtInfo):
  it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]
  sp_lid = if g.sm.ctx.exprs[st.a].kind == EK_IDENT && g.sm.einfo[st.a].rk == tys.RK_LOCAL && x64_sroa.is_sp_param(g, g.sm.einfo[st.a].r1): g.sm.einfo[st.a].r1 else: NO
@@ -361,10 +366,9 @@ _emit_for_iter(g *XGen, st Stmt, si tys.StmtInfo):
  if ir != 0: g.a.mov_ri64(ir, 0) else { g.a.mov_ri64(RAX, 0); st64_fp(g, RAX, ioff) }
  esz = g.sm.ty_size(si.var_ty); top = g.a.pos(); ixr = if ir != 0: ir else: RAX
  if ir == 0: ld64_fp(g, RAX, ioff)
- if ity.kind == tys.K_ARRAY && ity.b <= 0x7fffffff { g.a.cmp_i(ixr, ity.b as int) }
- elif sp_lid != NO { lr = g.loc_reg[g.sp_len[sp_lid]]; if lr != 0 { g.a.cmp(ixr, lr) } else { ld64_fp(g, RCX, g.loc_off[g.sp_len[sp_lid]]); g.a.cmp(ixr, RCX) } }
- else { if ity.kind == tys.K_ARRAY { g.a.mov_ri64(RCX, ity.b) } else { ld64_fp(g, RCX, islot - 8) }; g.a.cmp(ixr, RCX) }
+ _cmp_iter_idx(g, ity, sp_lid, islot, ixr)
  j_end = g.a.jcc_rel32(CC_AE)
+ body = g.a.pos()
  if sp_lid != NO { pr = g.loc_reg[g.sp_ptr[sp_lid]]; if pr != 0 { g.a.mov_rr(RCX, pr) } else { ld64_fp(g, RCX, g.loc_off[g.sp_ptr[sp_lid]]) } }
  elif ity.kind == tys.K_ARRAY: fp_addr(g, RCX, islot) else: ld64_fp(g, RCX, islot)
  if is_scalar(g.sm, si.var_ty) && (esz == 1 || esz == 2 || esz == 4 || esz == 8):
@@ -378,7 +382,8 @@ _emit_for_iter(g *XGen, st Stmt, si tys.StmtInfo):
   else { fp_addr(g, R10, g.loc_off[si.var_id]); emit_copy(g, RAX, esz) }
  _emit_for_body(g, st, st.b)
  if ir != 0: g.a.add_i(ir, 1) else { ld64_fp(g, RAX, ioff); g.a.add_i(RAX, 1); st64_fp(g, RAX, ioff) }
- g.a.jmp_pos(top); g.a.patch_here(j_end); _pop_loop(g)
+ if ity.kind in tys.K_ARRAY, tys.K_SLICE, tys.K_PTR { _cmp_iter_idx(g, ity, sp_lid, islot, ixr); g.a.jcc_pos(CC_B, body) } else: g.a.jmp_pos(top)
+ g.a.patch_here(j_end); _pop_loop(g)
 
 emit_if_val(g *XGen, id, rslot, rty uint) uses alloc mem:
  if rslot == 0 && rty == tys.T_VOID && x64_cmov.try_emit_cmov_stmt(g, id): return

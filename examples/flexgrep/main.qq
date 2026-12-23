@@ -28,7 +28,7 @@ _literal_column(line,needle str,ignore_case bool) ?uint uses alloc:
  if !ignore_case: return str.find(line,needle)
  lower_line=str.to_lower(line)
  lower_needle=str.to_lower(needle)
- str.find(lower_line.as_str(),lower_needle.as_str())
+ str.find(lower_line,lower_needle)
 
 _emit_line(out *str.Buf,display str,line_no,col uint,line str,count_mode,files_mode bool):
  if count_mode || files_mode: return
@@ -133,7 +133,7 @@ _run_literal(root,needle str,ignore_case,count_mode,files_mode bool,max_bytes ui
   return
  if !fs.is_dir(root) { stats.errors++; return }
  base=path.clean(root)
- entries=fs.walk_dir(base.as_str())?
+ entries=fs.walk_dir(base)?
  defer: entries.close()
  for full, kind in entries:
   if kind!=fs.PK_FILE: continue
@@ -146,7 +146,7 @@ _run_regex(root str,rx *regex.Regex,count_mode,files_mode bool,max_bytes uint,ou
   return
  if !fs.is_dir(root) { stats.errors++; return }
  base=path.clean(root)
- entries=fs.walk_dir(base.as_str())?
+ entries=fs.walk_dir(base)?
  defer: entries.close()
  for full, kind in entries:
   if kind!=fs.PK_FILE: continue
@@ -180,11 +180,11 @@ main() int uses io alloc mem:
  if paths.len==0: paths.push(".")
  if regex_mode:
   pat_buf=if ignore_case: str.buf_from(f"(?i){pattern}") else: str.buf_from(pattern)
-  rx=regex.compile(pat_buf.as_str()) !badregex: { eputs("flexgrep: invalid regular expression"); return 2 }
+  rx=regex.compile(pat_buf) !badregex: { eputs("flexgrep: invalid regular expression"); return 2 }
   for root in paths: _run_regex(root,&rx,count_mode,files_mode,max_bytes,&out,&stats) !_: { stats.errors++ }
  else:
   for root in paths: _run_literal(root,pattern,ignore_case,count_mode,files_mode,max_bytes,&out,&stats) !_: { stats.errors++ }
- if out.len>0: puts(str.strip_suffix(out.as_str(),"\n"))
+ if out.len>0: puts(str.strip_suffix(out,"\n"))
  eputs(f"flexgrep: files={stats.files} matches={stats.matches} skipped_binary={stats.skipped_binary} skipped_large={stats.skipped_large} errors={stats.errors}")
  if stats.errors>0: return 1
  if stats.matches==0: return 1
@@ -195,88 +195,88 @@ test "literal and regex search preserve line and column records":
  root=td.as_str()
  defer: _=fs.remove_all(root)
  p=path.join(root,"sample.txt")
- fs.write_all(p.as_str(),"alpha\r\nbeta alpha\r\nnone")?
+ fs.write_all(p,"alpha\r\nbeta alpha\r\nnone")?
  out=str.buf_new(); st=RunStats{}
- _= _scan_literal(p.as_str(),"sample.txt","alpha",false,false,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==2&&str.contains(out.as_str(),"sample.txt:1:1:alpha")&&str.contains(out.as_str(),"sample.txt:2:6:beta alpha"))
+ _= _scan_literal(p,"sample.txt","alpha",false,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&str.contains(out,"sample.txt:1:1:alpha")&&str.contains(out,"sample.txt:2:6:beta alpha"))
  out.clear(); st=RunStats{}
  rx=regex.compile("b.t.")?
- _= _scan_regex(p.as_str(),"sample.txt",&rx,false,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==1&&str.contains(out.as_str(),"sample.txt:2:1:beta alpha"))
+ _= _scan_regex(p,"sample.txt",&rx,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==1&&str.contains(out,"sample.txt:2:1:beta alpha"))
 
 test "binary and size guards skip before matching":
  td=fs.temp_dir_new("qq_flexgrep_")?
  root=td.as_str(); p=path.join(root,"binary.bin"); q=path.join(root,"large.txt")
  defer: _=fs.remove_all(root)
  raw byte[4]=['x',0,'a','\n']; fs.write_all(p.as_str(),raw[..] as str)?
- fs.write_all(q.as_str(),"needle")?
+ fs.write_all(q,"needle")?
  out=str.buf_new(); st=RunStats{}
- _= _scan_literal(p.as_str(),"binary.bin","needle",false,false,false,DEFAULT_MAX_BYTES,&out,&st)
- _= _scan_literal(q.as_str(),"large.txt","needle",false,false,false,5,&out,&st)
+ _= _scan_literal(p,"binary.bin","needle",false,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ _= _scan_literal(q,"large.txt","needle",false,false,false,5,&out,&st)
  assert(st.skipped_binary==1&&st.skipped_large==1&&st.matches==0)
  st=RunStats{}
- _= _scan_literal(q.as_str(),"large.txt","needle",false,false,false,6,&out,&st)
+ _= _scan_literal(q,"large.txt","needle",false,false,false,6,&out,&st)
  assert(st.files==1&&st.skipped_large==0&&st.matches==1)
 
 test "ASCII ignore-case literal and regex search":
  td=fs.temp_dir_new("qq_flexgrep_")?
  root=td.as_str(); p=path.join(root,"case.txt")
  defer: _=fs.remove_all(root)
- fs.write_all(p.as_str(),"Needle\nordinary NEEDLE\n")?
+ fs.write_all(p,"Needle\nordinary NEEDLE\n")?
  out=str.buf_new(); st=RunStats{}
- _= _scan_literal(p.as_str(),"case.txt","needle",true,false,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==2&&str.contains(out.as_str(),"case.txt:1:1:Needle")&&str.contains(out.as_str(),"case.txt:2:10:ordinary NEEDLE"))
+ _= _scan_literal(p,"case.txt","needle",true,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&str.contains(out,"case.txt:1:1:Needle")&&str.contains(out,"case.txt:2:10:ordinary NEEDLE"))
  out.clear(); st=RunStats{}
  rx=regex.compile("(?i)needle")?
- _= _scan_regex(p.as_str(),"case.txt",&rx,false,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==2&&str.contains(out.as_str(),"case.txt:1:1:Needle")&&str.contains(out.as_str(),"case.txt:2:10:ordinary NEEDLE"))
+ _= _scan_regex(p,"case.txt",&rx,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&str.contains(out,"case.txt:1:1:Needle")&&str.contains(out,"case.txt:2:10:ordinary NEEDLE"))
 
 test "directory search paths stay relative after redundant components":
  td=fs.temp_dir_new("qq_flexgrep_")?
  root=td.as_str(); nested=path.join(root,"nested")
- fs.mkdir_all(nested.as_str())?
- p=path.join(root,"sample.txt"); fs.write_all(p.as_str(),"needle\n")?
+ fs.mkdir_all(nested)?
+ p=path.join(root,"sample.txt"); fs.write_all(p,"needle\n")?
  defer: _=fs.remove_all(root)
  weird=f"{nested.as_str()}/../"
  out=str.buf_new(); st=RunStats{}
- _run_literal(weird.as_str(),"needle",false,false,false,DEFAULT_MAX_BYTES,&out,&st)?
- assert(st.matches==1&&out.as_str()=="sample.txt:1:1:needle\n")
+ _run_literal(weird,"needle",false,false,false,DEFAULT_MAX_BYTES,&out,&st)?
+ assert(st.matches==1&&out=="sample.txt:1:1:needle\n")
 
 test "blank lines preserve record numbers around terminal newlines":
  td=fs.temp_dir_new("qq_flexgrep_")?
  root=td.as_str(); p=path.join(root,"blank.txt")
  defer: _=fs.remove_all(root)
- fs.write_all(p.as_str(),"\nalpha\n\n")?
+ fs.write_all(p,"\nalpha\n\n")?
  out=str.buf_new(); st=RunStats{}; rx=regex.compile("^$")?
- _= _scan_regex(p.as_str(),"blank.txt",&rx,false,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==2&&out.as_str()=="blank.txt:1:1:\nblank.txt:3:1:\n")
+ _= _scan_regex(p,"blank.txt",&rx,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&out=="blank.txt:1:1:\nblank.txt:3:1:\n")
 
 test "literal count mode counts each line once and stays line scoped":
  td=fs.temp_dir_new("qq_flexgrep_")?
  root=td.as_str(); p=path.join(root,"count.txt")
  defer: _=fs.remove_all(root)
- fs.write_all(p.as_str(),"aaa needle needle\r\nneedle\r\nnone\nneedle\r")?
+ fs.write_all(p,"aaa needle needle\r\nneedle\r\nnone\nneedle\r")?
  out=str.buf_new(); st=RunStats{}
- _= _scan_literal(p.as_str(),"count.txt","needle",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==3&&out.as_str()=="count.txt:3\n")
+ _= _scan_literal(p,"count.txt","needle",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==3&&out=="count.txt:3\n")
  out.clear(); st=RunStats{}
- _= _scan_literal(p.as_str(),"count.txt","needle\nneedle",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==0&&out.as_str()=="count.txt:0\n")
+ _= _scan_literal(p,"count.txt","needle\nneedle",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==0&&out=="count.txt:0\n")
  out.clear(); st=RunStats{}
- _= _scan_literal(p.as_str(),"count.txt","aa",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==1&&out.as_str()=="count.txt:1\n")
+ _= _scan_literal(p,"count.txt","aa",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==1&&out=="count.txt:1\n")
  out.clear(); st=RunStats{}
- _= _scan_literal(p.as_str(),"count.txt","\r",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==1&&out.as_str()=="count.txt:1\n")
+ _= _scan_literal(p,"count.txt","\r",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==1&&out=="count.txt:1\n")
 
 test "fallback count and file-list summaries count matching lines once":
  td=fs.temp_dir_new("qq_flexgrep_")?
- p=path.join(td.as_str(),"count.txt")
- defer: _=fs.remove_all(td.as_str())
- fs.write_all(p.as_str(),"needle NEEDLE\nordinary needle\n")?
+ p=path.join(td,"count.txt")
+ defer: _=fs.remove_all(td)
+ fs.write_all(p,"needle NEEDLE\nordinary needle\n")?
  out=str.buf_new(); st=RunStats{}
- _= _scan_literal(p.as_str(),"count.txt","needle",true,true,false,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==2&&out.as_str()=="count.txt:2\n")
+ _= _scan_literal(p,"count.txt","needle",true,true,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&out=="count.txt:2\n")
  out.clear(); st=RunStats{}
- _= _scan_literal(p.as_str(),"count.txt","needle",true,false,true,DEFAULT_MAX_BYTES,&out,&st)
- assert(st.matches==2&&out.as_str()=="count.txt\n")
+ _= _scan_literal(p,"count.txt","needle",true,false,true,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&out=="count.txt\n")

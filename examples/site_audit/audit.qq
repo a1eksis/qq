@@ -164,10 +164,10 @@ parse_sitemap(xml_src str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
    elif tok.name == "priority": in_prio = false
    elif tok.name == "url" && in_url:
     in_url = false
-    raw_loc = str.trim(loc_buf.as_str())
+    raw_loc = str.trim(loc_buf)
     if raw_loc.len == 0: fail bad_sitemap
     parsed = url.parse(raw_loc) !badurl: fail bad_sitemap
-    entries.push(SitemapEntry{loc=str.buf_from(raw_loc) path=str.buf_from(_norm_path(parsed.path)) priority_x10=_parse_priority_x10(prio_buf.as_str())})
+    entries.push(SitemapEntry{loc=str.buf_from(raw_loc) path=str.buf_from(_norm_path(parsed.path)) priority_x10=_parse_priority_x10(prio_buf)})
    elif tok.name == "urlset": in_urlset = false
  if !saw_urlset: fail bad_sitemap
  entries
@@ -211,12 +211,12 @@ _strip_query_frag(href str) str:
 _has_sitemap_path(sitemap const *vec.Vec<SitemapEntry>, target str) bool:
  sl const []SitemapEntry = (*sitemap)[..]
  for i..sl.len:
-  if sl[i].path.as_str() == target: return true
+  if sl[i].path == target: return true
  false
 
 _has_page_path(pages const []PageInput, target str) bool:
  for i..pages.len:
-  if _norm_path(pages[i].path.as_str()) == target: return true
+  if _norm_path(pages[i].path) == target: return true
  false
 
 _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.Vec<SitemapEntry>, pages const []PageInput, in_sitemap bool, findings *vec.Vec<AuditFinding>) PageAudit uses alloc:
@@ -245,13 +245,13 @@ _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.
     _ = url.parse(href_raw) !badurl:
      broken_links++; errs++
      msg = f"malformed external URL: {href_raw}"
-     _push_finding(findings, Severity.error, Category.html, path, "broken_link", msg.as_str())
+     _push_finding(findings, Severity.error, Category.html, path, "broken_link", msg)
    elif str.starts_with(href_raw, "/") && !str.starts_with(href_raw, "//"):
     target = _strip_query_frag(href_raw)
     if !_has_sitemap_path(sitemap, target) && !_has_page_path(pages, target):
      broken_links++; errs++
      msg = f"unresolved internal link target: {target}"
-     _push_finding(findings, Severity.error, Category.html, path, "broken_link", msg.as_str())
+     _push_finding(findings, Severity.error, Category.html, path, "broken_link", msg)
   elif tname == "img" && policy.require_img_alt:
    alt_ok = false
    if alt = tag.attr("alt"):
@@ -273,10 +273,10 @@ _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.
  if h1_count == 0: _push_finding(findings, Severity.warn, Category.html, path, "missing_h1", "page has no <h1> heading")
  if inp.latency_ms > policy.max_latency_ms:
   msg = f"latency {inp.latency_ms}ms exceeds policy limit {policy.max_latency_ms}ms"
-  _push_finding(findings, Severity.warn, Category.perf, path, "slow_page", msg.as_str())
+  _push_finding(findings, Severity.warn, Category.perf, path, "slow_page", msg)
  if src.len > policy.max_page_bytes:
   msg = f"payload {src.len}B exceeds policy limit {policy.max_page_bytes}B"
-  _push_finding(findings, Severity.warn, Category.perf, path, "oversized_page", msg.as_str())
+  _push_finding(findings, Severity.warn, Category.perf, path, "oversized_page", msg)
  if !in_sitemap:
   _push_finding(findings, Severity.info, Category.sitemap, path, "unlisted_page", "audited page is not listed in XML sitemap")
  PageAudit{
@@ -288,7 +288,7 @@ _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.
 /// Encodes a realistic RFC 1035 DNS query-to-response packet containing A, AAAA, and EDNS0 OPT records.
 encode_address_response(id uint, domain, ipv4_raw, ipv6_raw str, ttl uint) str.Buf!bad_name|bad_dns uses alloc:
  qwire = dns.encode_query(id, dns.TYPE_A, domain)?
- msg = dns.decode(qwire.as_str())?
+ msg = dns.decode(qwire)?
  msg.set_flags(0x8180)
  if ipv4_raw.len > 0: msg.add_answer(dns.record(domain, dns.TYPE_A, dns.CLASS_IN, ttl, ipv4_raw))
  if ipv6_raw.len > 0: msg.add_answer(dns.record(domain, dns.TYPE_AAAA, dns.CLASS_IN, ttl, ipv6_raw))
@@ -303,7 +303,7 @@ encode_compressed_zone_response(id uint, domain str, cname_ttl, mx_ttl, txt_ttl 
  w.str("\x03www")
  dom_wire = str.buf_new()
  dns.encode_name_into(domain, &dom_wire)?
- w.str(dom_wire.as_str())
+ w.str(dom_wire)
  w.u16_be(dns.TYPE_CNAME); w.u16_be(dns.CLASS_IN)
  w.u16_be(0xc00c); w.u16_be(dns.TYPE_CNAME); w.u16_be(dns.CLASS_IN); w.u32_be(cname_ttl); w.u16_be(7)
  w.str("\x04edge"); w.u16_be(0xc010)
@@ -313,7 +313,7 @@ encode_compressed_zone_response(id uint, domain str, cname_ttl, mx_ttl, txt_ttl 
  w.u16_be(0xc010); w.u16_be(dns.TYPE_TXT); w.u16_be(dns.CLASS_IN); w.u32_be(txt_ttl)
  w.u16_be(t1.len + t2.len + 2)
  w.u8(t1.len as byte); w.str(t1)
- w.u8(t2.len as byte); w.str(t2.as_str())
+ w.u8(t2.len as byte); w.str(t2)
  str.buf_from(w.as_str())
 
 _format_rdata(pkt str, r const *dns.Record) str.Buf!bad_dns uses alloc:
@@ -338,21 +338,21 @@ audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Ve
   checked++
   tag = f"dns[{idx}]"
   msg = dns.decode(pkt) !bad_dns:
-   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "malformed_dns", "failed RFC 1035 wire decode")
+   _push_finding(findings, Severity.error, Category.dns, tag, "malformed_dns", "failed RFC 1035 wire decode")
    continue
   hdr = msg.header
   if !hdr.is_response():
-   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "dns_not_response", "packet QR bit is 0 (query, not response)")
+   _push_finding(findings, Severity.error, Category.dns, tag, "dns_not_response", "packet QR bit is 0 (query, not response)")
    continue
   rc = hdr.rcode()
   if rc != dns.RCODE_OK:
    d = f"non-OK DNS rcode={rc}"
-   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "dns_rcode", d.as_str())
+   _push_finding(findings, Severity.error, Category.dns, tag, "dns_rcode", d)
    continue
   if hdr.is_truncated():
-   _push_finding(findings, Severity.warn, Category.dns, tag.as_str(), "dns_truncated", "DNS response has TC truncation bit set")
+   _push_finding(findings, Severity.warn, Category.dns, tag, "dns_truncated", "DNS response has TC truncation bit set")
   if msg.answers.len == 0:
-   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "missing_dns_answers", "DNS response contains zero answer records")
+   _push_finding(findings, Severity.error, Category.dns, tag, "missing_dns_answers", "DNS response contains zero answer records")
    continue
   valid++
   for i..msg.answers.len:
@@ -360,13 +360,13 @@ audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Ve
    tname = dns_type_name(r.rtype)
    val = _format_rdata(pkt, r) !bad_dns:
     em = f"bad {tname} rdata payload"
-    _push_finding(findings, Severity.error, Category.dns, r.name_str(), "malformed_rdata", em.as_str())
+    _push_finding(findings, Severity.error, Category.dns, r.name_str(), "malformed_rdata", em)
     continue
    ttl_ok = policy.min_ttl <= r.ttl <= policy.max_ttl
    if !ttl_ok:
     tgt = f"{r.name_str()} ({tname})"
     d = f"TTL {r.ttl}s outside policy range {policy.min_ttl}..{policy.max_ttl}s"
-    _push_finding(findings, Severity.warn, Category.dns, tgt.as_str(), "ttl_out_of_bounds", d.as_str())
+    _push_finding(findings, Severity.warn, Category.dns, tgt, "ttl_out_of_bounds", d)
    _ = seen_types.add(tname)
    out_records.push(DnsRecordAudit{name=str.buf_from(r.name_str()) value=val rtype=r.rtype ttl=r.ttl =ttl_ok})
  req_dns const []str.Buf = policy.required_dns[..]
@@ -374,7 +374,7 @@ audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Ve
   req_t = req_dns[i].as_str()
   if !seen_types.has(req_t):
    d = f"required DNS record type {req_t} absent from responses"
-   _push_finding(findings, Severity.error, Category.dns, dom, "missing_dns_type", d.as_str())
+   _push_finding(findings, Severity.error, Category.dns, dom, "missing_dns_type", d)
  (checked, valid)
 
 /// Runs the full YAML policy, XML sitemap, HTML page, DNS wire, and latency/size audit pipeline.
@@ -384,7 +384,7 @@ run_audit(policy_yaml, sitemap_xml str, pages const []PageInput, dns_packets con
  findings = vec.new<AuditFinding>()
  for i..policy.required_paths.len:
   if rp_b = policy.required_paths.at(i):
-   rp = _norm_path(rp_b.as_str())
+   rp = _norm_path(rp_b)
    if !_has_sitemap_path(&sitemap, rp):
     _push_finding(&findings, Severity.error, Category.sitemap, rp, "missing_sitemap_path", "policy-required path missing from XML sitemap")
  for i..sitemap.len:
@@ -397,7 +397,7 @@ run_audit(policy_yaml, sitemap_xml str, pages const []PageInput, dns_packets con
  sizes = vec.with_cap<uint>(pages.len)
  for i..pages.len:
   inp = &pages[i]
-  norm = _norm_path(inp.path.as_str())
+  norm = _norm_path(inp.path)
   pa = _audit_html_page(&policy, inp, &sitemap, pages, _has_sitemap_path(&sitemap, norm), &findings)
   latencies.push(pa.latency_ms); sizes.push(pa.bytes_len); page_audits.push(pa)
  dns_records = vec.new<DnsRecordAudit>()
@@ -420,9 +420,9 @@ run_audit(policy_yaml, sitemap_xml str, pages const []PageInput, dns_packets con
 test "policy YAML parsing, validation, and rejection of invalid configs":
  ok_yaml = "site:\n  domain: acme.example\nlimits:\n  max_latency_ms: 150\n  max_page_bytes: 4096\ndns:\n  min_ttl: 60\n  max_ttl: 1800\n  required_types: [A, MX]\nhtml:\n  require_title: true\n  require_meta_desc: false\n  require_img_alt: true\nsitemap:\n  required_paths: [\"/\", \"/docs\"]\n"
  pol = parse_policy(ok_yaml)?
- assert(pol.domain.as_str() == "acme.example" && pol.max_latency_ms == 150 && pol.max_page_bytes == 4096)
+ assert(pol.domain == "acme.example" && pol.max_latency_ms == 150 && pol.max_page_bytes == 4096)
  assert(pol.min_ttl == 60 && pol.max_ttl == 1800 && pol.require_title && !pol.require_meta_desc)
- assert(pol.required_dns.len == 2 && pol.required_dns[0].as_str() == "A" && pol.required_paths.len == 2)
+ assert(pol.required_dns.len == 2 && pol.required_dns[0] == "A" && pol.required_paths.len == 2)
  for bad in ["limits:\n  max_latency_ms: 100\n", "site:\n  domain: x\ndns:\n  min_ttl: 500\n  max_ttl: 100\n", "site:\n\tdomain: bad\n"]:
   failed = false
   _ = parse_policy(bad) !bad_policy: failed = true
@@ -431,8 +431,8 @@ test "policy YAML parsing, validation, and rejection of invalid configs":
 test "XML sitemap parsing with entity unescaping and malformed input rejection":
  sm = "<?xml version=\"1.0\"?><urlset><url><loc>https://acme.example/</loc><priority>1.0</priority></url><url><loc>https://acme.example/docs/?a=1&amp;b=2</loc><priority>0.8</priority></url></urlset>"
  entries = parse_sitemap(sm)?
- assert(entries.len == 2 && entries[0].path.as_str() == "/" && entries[0].priority_x10 == 10)
- assert(entries[1].path.as_str() == "/docs" && entries[1].priority_x10 == 8 && str.contains(entries[1].loc.as_str(), "a=1&b=2"))
+ assert(entries.len == 2 && entries[0].path == "/" && entries[0].priority_x10 == 10)
+ assert(entries[1].path == "/docs" && entries[1].priority_x10 == 8 && str.contains(entries[1].loc, "a=1&b=2"))
  for bad in ["<wrong/>", "<urlset><url><loc></loc></url></urlset>", "<urlset><unclosed>"]:
   failed = false
   _ = parse_sitemap(bad) !bad_sitemap: failed = true
@@ -441,12 +441,13 @@ test "XML sitemap parsing with entity unescaping and malformed input rejection":
 test "HTML auditing, sitemap cross-checking, and metric percentiles":
  pol_yaml = "site:\n  domain: t.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 512\ndns:\n  min_ttl: 60\n  max_ttl: 600\n  required_types: []\nhtml:\n  require_title: true\n  require_meta_desc: true\n  require_img_alt: true\nsitemap:\n  required_paths: [\"/\", \"/missing\"]\n"
  sm_xml = "<urlset><url><loc>https://t.example/</loc></url></urlset>"
- pages = vec.new<PageInput>()
- pages.push(page_input("/", "<html><head><title>Home &amp; Co</title><meta name=\"description\" content=\"Hi\"></head><body><h1>Hi</h1><a href=\"/extra\">Go</a><a href=\"/nope\">Bad</a><img src=\"x.png\"><form><input type=\"text\"></form></body></html>", 125))
- pages.push(page_input("/extra", "<html><body><p>No title or h1</p></body></html>", 40))
+ pages Vec<PageInput> = [
+  page_input("/", "<html><head><title>Home &amp; Co</title><meta name=\"description\" content=\"Hi\"></head><body><h1>Hi</h1><a href=\"/extra\">Go</a><a href=\"/nope\">Bad</a><img src=\"x.png\"><form><input type=\"text\"></form></body></html>", 125),
+  page_input("/extra", "<html><body><p>No title or h1</p></body></html>", 40)
+ ]
  empty_dns str[0] = []
  s = run_audit(pol_yaml, sm_xml, pages[..], empty_dns[..])?
- assert(s.pages.len == 2 && s.pages[0].title.as_str() == "Home & Co" && s.pages[0].has_meta_desc)
+ assert(s.pages.len == 2 && s.pages[0].title == "Home & Co" && s.pages[0].has_meta_desc)
  assert(s.pages[0].link_count == 2 && s.pages[0].broken_links == 1 && s.pages[0].missing_alts == 1 && s.pages[0].form_inputs == 1)
  assert(!s.pages[0].status_ok && !s.pages[1].in_sitemap && s.error_count == 3 && s.warn_count >= 4 && s.info_count == 1)
  assert(s.latency.min == 40 && s.latency.max == 125 && s.latency.p50 == 40 && s.latency.count == 2)
@@ -460,7 +461,7 @@ test "DNS wire packet decoding, TTL bounds, required types, and adversarial inpu
  p1 = encode_address_response(0x1001, "acme.example", "\x5d\xb8\xd8\x22", "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", 300)?
  p2 = encode_compressed_zone_response(0x1002, "acme.example", 20, 600, 300)?
  nxq = dns.encode_query(0x1003, dns.TYPE_A, "missing.acme.example")?
- nx = dns.decode(nxq.as_str())?
+ nx = dns.decode(nxq)?
  nx.set_flags(0x8183)
  p3 = dns.encode_message(&nx)?
  pkts = [p1.as_str(), p2.as_str(), p3.as_str(), q.as_str(), "\x00\x01"]
@@ -468,7 +469,7 @@ test "DNS wire packet decoding, TTL bounds, required types, and adversarial inpu
  fnds = vec.new<AuditFinding>()
  checked, valid = audit_dns_packets(&pol, pkts, &recs, &fnds)
  assert(checked == 5 && valid == 2 && recs.len == 5)
- assert(recs[0].value.as_str() == "93.184.216.34" && recs[1].value.as_str() == "2001:db8::1")
- assert(recs[2].value.as_str() == "edge.acme.example" && !recs[2].ttl_ok)
- assert(recs[3].value.as_str() == "10 mail.acme.example" && recs[4].value.as_str() == "v=spf1 include:_spf.acme.example ~all")
+ assert(recs[0].value == "93.184.216.34" && recs[1].value == "2001:db8::1")
+ assert(recs[2].value == "edge.acme.example" && !recs[2].ttl_ok)
+ assert(recs[3].value == "10 mail.acme.example" && recs[4].value == "v=spf1 include:_spf.acme.example ~all")
  assert(fnds.len == 4)

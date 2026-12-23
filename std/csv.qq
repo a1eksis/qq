@@ -4,6 +4,7 @@
 /// Rows and tables own their offsets and decoded bytes. Keep `src` alive while reading either.
 
 import std/str
+import std/str_float
 import std/vec
 
 const _POOL_BIT = 0x8000_0000_0000_0000
@@ -81,7 +82,7 @@ Table.get(r,c uint) str:
 /// Releases cell offsets and decoded text. The input remains caller-owned.
 Table.close() uses alloc { pool.close(); cells.close(); row_starts.close(); src="" }
 
-_bad_delim(d byte) bool: d in '"','\n','\r'
+_bad_delim(d byte) bool: d in 0,'"','\n','\r'
 
 _read_quoted(src str,pos *uint,pool *str.Buf) _Cell!badquote uses alloc:
  p=*pos+1; n=src.len; po=pool.len
@@ -252,6 +253,51 @@ write_row(out *str.Buf,cols const []str,delim byte = ',') uses alloc:
   write_field(out,col,delim)
  out.push_byte('\n')
 
+enum _Fields: start,empty,more
+/// Appends fields to a caller-owned buffer. Call `end` after each record.
+struct Writer: _out *str.Buf, _delim byte, _fields _Fields
+
+/// Borrows `out` without clearing it. Rejects NUL, a quote, CR or LF as the delimiter.
+writer(out *str.Buf,delim byte = ',') Writer!badquote:
+ !_bad_delim(delim) else badquote
+ Writer{_out=out _delim=delim}
+
+Writer._start() *str.Buf uses alloc:
+ dst=_out
+ if _fields!=_Fields.start: dst.push_byte(_delim)
+ _fields=_Fields.more
+ dst
+
+/// Appends one field with the same quoting as `write_field`. Keep NUL out of field data.
+Writer.field(val str) uses alloc:
+ // Only a lone empty field needs quotes. Wait until the row ends to decide.
+ if _fields==_Fields.start&&val.len==0 { _fields=_Fields.empty; return }
+ write_field(_start(),val,_delim)
+
+Writer._integer(mag uint,neg bool) uses alloc:
+ if str.is_digit(_delim)||(_delim=='-'&&neg):
+  tmp byte[20]; i=tmp.len-str.fmt_u64(mag,tmp).len
+  if neg { i--; tmp[i]='-' }
+  field(tmp[i..] as str)
+ else:
+  dst=_start()
+  if neg: dst.push_byte('-')
+  dst.push_u64(mag)
+
+/// Appends an unsigned decimal field.
+Writer.field_u64(val uint) uses alloc: _integer(val,false)
+/// Appends a signed decimal field.
+Writer.field_i64(val int) uses alloc: _integer(if val<0: 0-(val as uint) else: val as uint,val<0)
+/// Appends `true` or `false`.
+Writer.field_bool(val bool) uses alloc: field(if val: "true" else: "false")
+/// Appends a field in the same format as `Buf.push_f64`.
+Writer.field_f64(val f64) uses alloc { tmp byte[64]; field(str_float.fmt_f64(val,tmp)) }
+/// Ends the record with a line feed. With no fields this writes a blank line.
+Writer.end() uses alloc:
+ if _fields==_Fields.empty: _out.push("\"\"")
+ _out.push_byte('\n')
+ _fields=_Fields.start
+
 _is_bad(s str,d byte = ',') bool uses alloc:
  _=parse_all(s,d) !badquote: return true
  false
@@ -317,8 +363,11 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
   assert(_is_bad(bad)&&_is_bad_stream(bad)&&_is_bad_fields(bad))
  assert(_is_bad("a",'"')&&_is_bad("a",'\n')&&_is_bad("a",'\r')&&_is_bad_stream("a",'"')&&_is_bad_fields("a",'"'))
  crq=parse_all("\"a\rb\"")?; assert(crq.rows()==1&&crq.get(0,0)=="a\rb")
- for d in ['"','\r','\n']:
+ for d in ['"','\r','\n',0]:
   assert(_is_bad("",d)&&_is_bad_stream("",d)&&_is_bad_fields("",d))
+  dst=Buf{}; bad_delim=false
+  _=writer(&dst,d) !badquote: bad_delim=true
+  assert(bad_delim)
  // Writer roundtrip (plain, delimiter, quote, LF, CRLF, empty, custom delim).
  out=str.buf_new()
  first=["plain","has,comma","has\"quote","line1\nline2","cr\rval",""]
@@ -381,3 +430,16 @@ test "csv long fields, custom delimiters and doubled quotes":
  write_row(&out,[b.as_str(),name.as_str(),""],';')
  r=reader(out.as_str(),';'); row=row_new()
  assert(r.next_row(&row)?&&row.len()==3&&row.get(0)==b.as_str()&&row.get(1)==name.as_str()&&row.get(2)=="")
+
+test "csv streaming writer matches write_row even when the delimiter occurs in a number":
+ for delim in [',','\t','7','-','e','.']:
+  out=str.buf_from("header\n"); expected=str.buf_from("header\n")
+  w=writer(&out,delim)?
+  for s in ["","plain","a,\"b\"\nc","x\ty"]:
+   w.field(s); w.field_u64(7); w.field_i64(-2); w.field_bool(true); w.field_f64(1.5); w.end()
+   write_row(&expected,[s,"7","-2","true","1.5"],delim)
+  w.field_i64(0x8000_0000_0000_0000 as int); w.field_u64(0xffff_ffff_ffff_ffff); w.end()
+  write_row(&expected,["-9223372036854775808","18446744073709551615"],delim)
+  w.field(""); w.end(); w.end(); w.field(""); w.field(""); w.end()
+  write_row(&expected,[""],delim); expected.push_byte('\n'); write_row(&expected,["",""],delim)
+  assert(out==expected)

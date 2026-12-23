@@ -34,18 +34,20 @@ struct _CliOpts:
 
 /// Builds the 4 realistic embedded HTML page fixtures with deterministic latency samples.
 build_default_pages() vec.Vec<audit.PageInput> uses alloc:
- ps = vec.with_cap<audit.PageInput>(4)
- ps.push(audit.page_input("/", _PAGE_HOME, 48))
- ps.push(audit.page_input("/docs", _PAGE_DOCS, 92))
- ps.push(audit.page_input("/pricing", _PAGE_PRICING, 245))
- ps.push(audit.page_input("/status", _PAGE_STATUS, 118))
+ ps Vec<audit.PageInput> = [
+  audit.page_input("/", _PAGE_HOME, 48),
+  audit.page_input("/docs", _PAGE_DOCS, 92),
+  audit.page_input("/pricing", _PAGE_PRICING, 245),
+  audit.page_input("/status", _PAGE_STATUS, 118)
+ ]
  ps
 
 /// Builds two RFC 1035 binary DNS wire responses (A/AAAA/OPT + compressed CNAME/MX/TXT).
 build_default_dns_packets() vec.Vec<str.Buf>!bad_name|bad_dns uses alloc:
- pkts = vec.with_cap<str.Buf>(2)
- pkts.push(audit.encode_address_response(0x2001, "acme.example", "\x5d\xb8\xd8\x22", "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10", 300)?)
- pkts.push(audit.encode_compressed_zone_response(0x2002, "acme.example", 30, 600, 300)?)
+ pkts Vec<str.Buf> = [
+  audit.encode_address_response(0x2001, "acme.example", "\x5d\xb8\xd8\x22", "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10", 300)?,
+  audit.encode_compressed_zone_response(0x2002, "acme.example", 30, 600, 300)?
+ ]
  pkts
 
 /// Runs the default embedded fixture audit end-to-end.
@@ -110,11 +112,11 @@ _load_disk_pages(specs const []str) vec.Vec<audit.PageInput>!open|read uses io a
   if pair = str.split_once(spec, "="):
    url_path, disk_path = pair
    raw = fs.read_buf(disk_path)?
-   pages.push(audit.page_input(url_path, raw.as_str(), 60 + idx * 15))
+   pages.push(audit.page_input(url_path, raw, 60 + idx * 15))
   else:
    raw = fs.read_buf(spec)?
    derived = _derive_page_path(spec)
-   pages.push(audit.page_input(derived.as_str(), raw.as_str(), 60 + idx * 15))
+   pages.push(audit.page_input(derived, raw, 60 + idx * 15))
  pages
 
 _render_format(s const *audit.AuditSummary, fmt _Format) str.Buf!bad_tmpl uses alloc:
@@ -153,12 +155,12 @@ main() int uses io alloc:
   fs.write_all(opts.out_path, rendered.as_str()) !_: { eputs(f"site_audit: cannot write {opts.out_path}"); return 1 }
   puts(f"site_audit wrote {rendered.len} bytes to {opts.out_path}")
   return 0
- puts(str.strip_suffix(rendered.as_str(), "\n"))
+ puts(str.strip_suffix(rendered, "\n"))
  0
 
 test "embedded audit findings, latency and all four report formats":
  s = run_default_audit()?
- assert(s.policy.domain.as_str() == "acme.example")
+ assert(s.policy.domain == "acme.example")
  assert(s.sitemap.len == 4 && s.pages.len == 4 && s.dns_records.len == 5)
  assert(s.dns_queries_checked == 2 && s.dns_valid_responses == 2)
  assert(s.latency.min == 48 && s.latency.p50 == 92 && s.latency.p95 == 245 && s.latency.max == 245)
@@ -171,10 +173,10 @@ test "embedded audit findings, latency and all four report formats":
  js_out = _render_format(&s, _Format.json_)?
  svg_out = _render_format(&s, _Format.svg_)?
  html_out = _render_format(&s, _Format.html_)?
- assert(str.starts_with(sum_out.as_str(), "site_audit ok domain=acme.example pages=4 sitemap=4 dns=5 errors=1 warnings=5 info=0"))
- assert(str.contains(js_out.as_str(), "\"domain\": \"acme.example\"") && str.contains(js_out.as_str(), "\"broken_link\""))
- assert(str.starts_with(svg_out.as_str(), "<svg ") && str.contains(svg_out.as_str(), "/pricing"))
- assert(str.contains(html_out.as_str(), "<!DOCTYPE html>") && str.contains(html_out.as_str(), "<svg ") && str.contains(html_out.as_str(), "Acme Docs &amp; API Reference"))
+ assert(str.starts_with(sum_out, "site_audit ok domain=acme.example pages=4 sitemap=4 dns=5 errors=1 warnings=5 info=0"))
+ assert(str.contains(js_out, "\"domain\": \"acme.example\"") && str.contains(js_out, "\"broken_link\""))
+ assert(str.starts_with(svg_out, "<svg ") && str.contains(svg_out, "/pricing"))
+ assert(str.contains(html_out, "<!DOCTYPE html>") && str.contains(html_out, "<svg ") && str.contains(html_out, "Acme Docs &amp; API Reference"))
 
 test "disk loading for custom policy, sitemap, page, and report output file":
  tmp = fs.temp_dir_new("qq_sa_")?
@@ -184,18 +186,18 @@ test "disk loading for custom policy, sitemap, page, and report output file":
  p_sm = f"{root}/sitemap.xml"
  p_pg = f"{root}/index.html"
  p_out = f"{root}/report.html"
- fs.write_all(p_pol.as_str(), "site:\n  domain: disk.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 2048\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: []\nsitemap:\n  required_paths: [\"/\"]\n")?
- fs.write_all(p_sm.as_str(), "<urlset><url><loc>https://disk.example/</loc></url></urlset>")?
- fs.write_all(p_pg.as_str(), "<html><head><title>Disk Page</title><meta name=\"description\" content=\"ok\"></head><body><h1>OK</h1></body></html>")?
+ fs.write_all(p_pol, "site:\n  domain: disk.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 2048\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: []\nsitemap:\n  required_paths: [\"/\"]\n")?
+ fs.write_all(p_sm, "<urlset><url><loc>https://disk.example/</loc></url></urlset>")?
+ fs.write_all(p_pg, "<html><head><title>Disk Page</title><meta name=\"description\" content=\"ok\"></head><body><h1>OK</h1></body></html>")?
  spec = f"/={p_pg.as_str()}"
  specs = [spec.as_str()]
  pages = _load_disk_pages(specs)?
- pol_raw = fs.read_buf(p_pol.as_str())?
- sm_raw = fs.read_buf(p_sm.as_str())?
+ pol_raw = fs.read_buf(p_pol)?
+ sm_raw = fs.read_buf(p_sm)?
  empty_dns str[0] = []
- s = audit.run_audit(pol_raw.as_str(), sm_raw.as_str(), pages[..], empty_dns[..])?
- assert(s.policy.domain.as_str() == "disk.example" && s.error_count == 0 && s.warn_count == 0)
+ s = audit.run_audit(pol_raw, sm_raw, pages[..], empty_dns[..])?
+ assert(s.policy.domain == "disk.example" && s.error_count == 0 && s.warn_count == 0)
  html_out = _render_format(&s, _Format.html_)?
- fs.write_all(p_out.as_str(), html_out.as_str())?
- read_back = fs.read_buf(p_out.as_str())?
- assert(read_back.as_str() == html_out.as_str() && str.contains(read_back.as_str(), "PASS"))
+ fs.write_all(p_out, html_out)?
+ read_back = fs.read_buf(p_out)?
+ assert(read_back == html_out && str.contains(read_back, "PASS"))

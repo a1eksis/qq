@@ -24,7 +24,7 @@ _push_stats_json(b *str.Buf, s const *audit.MetricStats) uses alloc:
 render_json(s const *audit.AuditSummary) str.Buf uses alloc:
  b = str.buf_with_cap(1024)
  b.push_byte('{')
- json.push_kv_str(&b, true, "domain", s.policy.domain.as_str())
+ json.push_kv_str(&b, true, "domain", s.policy.domain)
  json.push_kv_bool(&b, false, "passed", s.error_count == 0)
  b.push(",\"counts\":{")
  json.push_kv_u64(&b, true, "pages", s.pages.len)
@@ -49,10 +49,10 @@ render_json(s const *audit.AuditSummary) str.Buf uses alloc:
   r = &s.dns_records[i]
   if i > 0: b.push_byte(',')
   b.push_byte('{')
-  json.push_kv_str(&b, true, "name", r.name.as_str())
+  json.push_kv_str(&b, true, "name", r.name)
   json.push_kv_str(&b, false, "type", audit.dns_type_name(r.rtype))
   json.push_kv_u64(&b, false, "ttl", r.ttl)
-  json.push_kv_str(&b, false, "value", r.value.as_str())
+  json.push_kv_str(&b, false, "value", r.value)
   json.push_kv_bool(&b, false, "ttl_ok", r.ttl_ok)
   b.push_byte('}')
  b.push("],\"pages\":[")
@@ -60,8 +60,8 @@ render_json(s const *audit.AuditSummary) str.Buf uses alloc:
   p = &s.pages[i]
   if i > 0: b.push_byte(',')
   b.push_byte('{')
-  json.push_kv_str(&b, true, "path", p.path.as_str())
-  json.push_kv_str(&b, false, "title", p.title.as_str())
+  json.push_kv_str(&b, true, "path", p.path)
+  json.push_kv_str(&b, false, "title", p.title)
   json.push_kv_u64(&b, false, "latency_ms", p.latency_ms)
   json.push_kv_u64(&b, false, "bytes", p.bytes_len)
   json.push_kv_u64(&b, false, "links", p.link_count)
@@ -79,12 +79,12 @@ render_json(s const *audit.AuditSummary) str.Buf uses alloc:
   b.push_byte('{')
   json.push_kv_str(&b, true, "severity", audit.label(f.severity))
   json.push_kv_str(&b, false, "category", audit.label(f.category))
-  json.push_kv_str(&b, false, "target", f.target.as_str())
-  json.push_kv_str(&b, false, "code", f.code.as_str())
-  json.push_kv_str(&b, false, "detail", f.detail.as_str())
+  json.push_kv_str(&b, false, "target", f.target)
+  json.push_kv_str(&b, false, "code", f.code)
+  json.push_kv_str(&b, false, "detail", f.detail)
   b.push_byte('}')
  b.push("]}")
- json.pretty(b.as_str(), 2) !badjson: b
+ json.pretty(b, 2) !badjson: b
 
 /// Renders a standalone XML-safe SVG bar chart of per-page latency (vs policy SLO) and link counts.
 render_svg_chart(s const *audit.AuditSummary) str.Buf uses alloc:
@@ -95,7 +95,7 @@ render_svg_chart(s const *audit.AuditSummary) str.Buf uses alloc:
  b.push(f"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\" role=\"img\" aria-label=\"Page latency and link counts\">\n")
  b.push(f"<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" rx=\"10\" fill=\"#f8fafc\" stroke=\"#e2e8f0\"/>\n")
  b.push("<text x=\"24\" y=\"26\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"14\" font-weight=\"700\" fill=\"#0f172a\">Page Latency (ms) &amp; Link Counts — ")
- xml.escape_into(s.policy.domain.as_str(), &b)
+ xml.escape_into(s.policy.domain, &b)
  b.push("</text>\n")
  n = s.pages.len
  if n == 0:
@@ -140,7 +140,7 @@ render_svg_chart(s const *audit.AuditSummary) str.Buf uses alloc:
   b.push(f"<rect x=\"{lnk_x}\" y=\"{lnk_y}\" width=\"{bar_w}\" height=\"{lnk_h}\" rx=\"3\" fill=\"#3b82f6\"/>\n")
   b.push(f"<text x=\"{lnk_x + bar_w / 2}\" y=\"{if lnk_y > top + 10: lnk_y - 4 else: top + 10}\" text-anchor=\"middle\" font-family=\"ui-monospace,monospace\" font-size=\"10\" fill=\"#1d4ed8\">{p.link_count}L</text>\n")
   b.push(f"<text x=\"{cx}\" y=\"{base_y + 18}\" text-anchor=\"middle\" font-family=\"ui-monospace,monospace\" font-size=\"11\" fill=\"#334155\">")
-  xml.escape_into(p.path.as_str(), &b)
+  xml.escape_into(p.path, &b)
   b.push("</text>\n")
  b.push("<rect x=\"56\" y=\"272\" width=\"10\" height=\"10\" rx=\"2\" fill=\"#10b981\"/><text x=\"72\" y=\"281\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"11\" fill=\"#334155\">Latency &lt;= SLO</text>")
  b.push("<rect x=\"182\" y=\"272\" width=\"10\" height=\"10\" rx=\"2\" fill=\"#ef4444\"/><text x=\"198\" y=\"281\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"11\" fill=\"#334155\">Latency &gt; SLO</text>")
@@ -153,7 +153,7 @@ const _DASHBOARD_TMPL = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta char
 /// Renders a self-contained HTML5 dashboard with embedded SVG chart via `std/template`.
 render_html_dashboard(s const *audit.AuditSummary) str.Buf!bad_tmpl uses alloc:
  ctx = template.ctx_new()
- ctx.set("domain", s.policy.domain.as_str())
+ ctx.set("domain", s.policy.domain)
  ctx.set_bool("passed", s.error_count == 0)
  ctx.set_int("pages_count", s.pages.len as int)
  ctx.set_int("lat_p50", s.latency.p50 as int)
@@ -164,12 +164,12 @@ render_html_dashboard(s const *audit.AuditSummary) str.Buf!bad_tmpl uses alloc:
  ctx.set_int("total_findings", s.findings.len as int)
  ctx.set("ttl_range", f"{s.policy.min_ttl}..{s.policy.max_ttl}s")
  svg = render_svg_chart(s)
- ctx.set("svg_chart", svg.as_str())
+ ctx.set("svg_chart", svg)
  digits byte[20]
  for i..s.pages.len:
   p = &s.pages[i]
   rid = ctx.push_row("pages")
-  ctx.row_set(rid, "path", p.path.as_str())
+  ctx.row_set(rid, "path", p.path)
   ctx.row_set(rid, "title", if p.title.len > 0: p.title.as_str() else: "(untitled)")
   ctx.row_set(rid, "latency", str.fmt_u64(p.latency_ms, digits))
   ctx.row_set(rid, "size", str.fmt_u64(p.bytes_len, digits))
@@ -181,10 +181,10 @@ render_html_dashboard(s const *audit.AuditSummary) str.Buf!bad_tmpl uses alloc:
  for i..s.dns_records.len:
   r = &s.dns_records[i]
   rid = ctx.push_row("dns_records")
-  ctx.row_set(rid, "name", r.name.as_str())
+  ctx.row_set(rid, "name", r.name)
   ctx.row_set(rid, "rtype", audit.dns_type_name(r.rtype))
   ctx.row_set(rid, "ttl", str.fmt_u64(r.ttl, digits))
-  ctx.row_set(rid, "value", r.value.as_str())
+  ctx.row_set(rid, "value", r.value)
   ctx.row_set(rid, "cls", if r.ttl_ok: "ok" else: "warn")
   ctx.row_set(rid, "status", if r.ttl_ok: "OK" else: "TTL")
  for i..s.findings.len:
@@ -192,9 +192,9 @@ render_html_dashboard(s const *audit.AuditSummary) str.Buf!bad_tmpl uses alloc:
   rid = ctx.push_row("findings")
   ctx.row_set(rid, "sev", audit.label(f.severity))
   ctx.row_set(rid, "cat", audit.label(f.category))
-  ctx.row_set(rid, "target", f.target.as_str())
-  ctx.row_set(rid, "code", f.code.as_str())
-  ctx.row_set(rid, "detail", f.detail.as_str())
+  ctx.row_set(rid, "target", f.target)
+  ctx.row_set(rid, "code", f.code)
+  ctx.row_set(rid, "detail", f.detail)
  template.render_html(_DASHBOARD_TMPL, &ctx)?
 
 /// Renders a concise deterministic plain-text summary for CLI output.
@@ -211,8 +211,7 @@ render_summary(s const *audit.AuditSummary) str.Buf uses alloc:
 _sample_summary() audit.AuditSummary!bad_policy|bad_sitemap|bad_name|bad_dns uses alloc:
  pol = "site:\n  domain: demo.example\nlimits:\n  max_latency_ms: 120\n  max_page_bytes: 4096\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: [A, MX]\nsitemap:\n  required_paths: [\"/\"]\n"
  sm = "<urlset><url><loc>https://demo.example/</loc><priority>1.0</priority></url></urlset>"
- pages = vec.new<audit.PageInput>()
- pages.push(audit.page_input("/", "<html><head><title>Safe &lt;script&gt;alert(1)&lt;/script&gt;</title><meta name=\"description\" content=\"Demo\"></head><body><h1>Demo</h1><a href=\"/a&b\">Bad</a></body></html>", 150))
+ pages Vec<audit.PageInput> = [audit.page_input("/", "<html><head><title>Safe &lt;script&gt;alert(1)&lt;/script&gt;</title><meta name=\"description\" content=\"Demo\"></head><body><h1>Demo</h1><a href=\"/a&b\">Bad</a></body></html>", 150)]
  p1 = audit.encode_address_response(1, "demo.example", "\x5d\xb8\xd8\x22", "", 300)?
  p2 = audit.encode_compressed_zone_response(2, "demo.example", 30, 600, 300)?
  pkts = [p1.as_str(), p2.as_str()]
@@ -223,20 +222,20 @@ test "JSON report validates as RFC 8259 with deterministic fields":
  out = render_json(&s)
  js = out.as_str()
  assert(json.validate(js))
- assert((json.obj_get(js, "domain") ?? "") == "\"demo.example\"")
- assert((json.obj_get(js, "passed") ?? "") == "false")
- counts = json.obj_get(js, "counts") else trap()
- assert((json.obj_get(counts, "pages") ?? "") == "1")
- assert((json.obj_get(counts, "dns_records") ?? "") == "4")
- dns_arr = json.obj_get(js, "dns") else trap()
- assert((json.arr_len(dns_arr) ?? 0) == 4)
- findings_arr = json.obj_get(js, "findings") else trap()
- assert((json.arr_len(findings_arr) ?? 0) >= 2)
+ assert(json.obj_get(js, "domain")? == "\"demo.example\"")
+ assert(json.obj_get(js, "passed")? == "false")
+ counts = json.obj_get(js, "counts")?
+ assert(json.obj_get(counts, "pages")? == "1")
+ assert(json.obj_get(counts, "dns_records")? == "4")
+ dns_arr = json.obj_get(js, "dns")?
+ assert(json.arr_len(dns_arr)? == 4)
+ findings_arr = json.obj_get(js, "findings")?
+ assert(json.arr_len(findings_arr)? >= 2)
 
 test "SVG chart is well-formed XML 1.0 and escapes special characters":
  s = _sample_summary()?
  svg = render_svg_chart(&s)
- sc = xml.scanner(svg.as_str())
+ sc = xml.scanner(svg)
  saw_svg = false; toks = 0
  while true:
   tok = sc.next()?
@@ -244,15 +243,15 @@ test "SVG chart is well-formed XML 1.0 and escapes special characters":
   if tok.kind == xml.TokKind.start && tok.name == "svg": saw_svg = true
   toks++
  assert(saw_svg && toks > 10)
- assert(str.contains(svg.as_str(), "SLO 120ms") && str.contains(svg.as_str(), "150ms"))
+ assert(str.contains(svg, "SLO 120ms") && str.contains(svg, "150ms"))
  // Empty-pages placeholder SVG must also be valid XML 1.0.
  pol = "site:\n  domain: a&b.example\n"
  sm = "<urlset></urlset>"
  ep audit.PageInput[0] = []; ed str[0] = []
  s0 = audit.run_audit(pol, sm, ep[..], ed[..])?
  svg0 = render_svg_chart(&s0)
- assert(str.contains(svg0.as_str(), "a&amp;b.example") && str.contains(svg0.as_str(), "No audited page samples"))
- sc0 = xml.scanner(svg0.as_str())
+ assert(str.contains(svg0, "a&amp;b.example") && str.contains(svg0, "No audited page samples"))
+ sc0 = xml.scanner(svg0)
  while true:
   tok = sc0.next()?
   if tok.kind == xml.TokKind.eof: break
@@ -266,4 +265,4 @@ test "HTML dashboard embeds raw SVG while auto-escaping XSS payloads":
  assert(!str.contains(doc, "<script>alert(1)</script>"))
  assert(str.contains(doc, "demo.example") && str.contains(doc, "broken_link"))
  sum_out = render_summary(&s)
- assert(str.starts_with(sum_out.as_str(), "site_audit ok domain=demo.example "))
+ assert(str.starts_with(sum_out, "site_audit ok domain=demo.example "))

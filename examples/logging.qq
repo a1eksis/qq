@@ -21,7 +21,7 @@ summarize(r *bufio.Reader) Counts!read uses io alloc:
    continue
   } !read: fail read
   if !got: break
-  e=serde.from_json<Entry>(line.as_str()) !_ { c.invalid++; continue }
+  e=serde.from_json<Entry>(line) !_ { c.invalid++; continue }
   i=log.parse_level(e.lvl) ?? log.OFF
   if i<c.levels.len: c.levels[i]++ else: c.invalid++
  c
@@ -47,7 +47,7 @@ _counts() Counts!io|open|read uses io alloc:
   r=bufio.reader_file(fs.open(arg(1))?)
   return summarize(&r)?
  data=_sample_line()?
- r=bufio.reader_str(data.as_str())
+ r=bufio.reader_str(data)
  summarize(&r)?
 
 main() int uses io alloc:
@@ -56,7 +56,7 @@ main() int uses io alloc:
  out=str.buf_new()
  for i,n in c.levels: out.push(f"{log.level_name(i)}={n} ")
  out.push(f"invalid={c.invalid}")
- puts(out.as_str())
+ puts(out)
  0
 
 struct Fields: iters uint, delta int, ok bool, tag str.Buf
@@ -66,14 +66,14 @@ test "structured JSON log":
  s=data.as_str()
  assert(str.ends_with(s,"}\n") && str.count(s,"\n")==1)
  e=serde.from_json<Entry>(s)?
- assert(e.lvl=="info" && e.msg.as_str()=="hello \"qq\"")
+ assert(e.lvl=="info" && e.msg=="hello \"qq\"")
  f=serde.from_json<Fields>(s)?
- assert(f.iters==42 && f.delta==-7 && f.ok && f.tag.as_str()=="job\t\"A\"")
+ assert(f.iters==42 && f.delta==-7 && f.ok && f.tag=="job\t\"A\"")
 
 test "recover after malformed records and count a complete final line":
  data=str.buf_new()
  data.push("{\"ts\":1,\"lvl\":\"warn\",\"msg\":\"a\"}\r\nbad\n{\"msg\":\n")
  data.push("{\"ts\":2,\"lvl\":\"ERROR\",\"msg\":\"b\"}")
- r=bufio.reader_str(data.as_str())
+ r=bufio.reader_str(data)
  c=summarize(&r)?
  assert(c.levels[log.WARN]==1 && c.levels[log.ERR]==1 && c.invalid==2)

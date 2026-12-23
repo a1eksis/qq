@@ -37,7 +37,7 @@ _push_money(b *str.Buf, d decimal.Decimal) uses alloc:
   d.write_into(b)
   b.push(if d.scale == 0: ".00" else: "0")
 
-_money_eq(d decimal.Decimal, want str) bool uses alloc { b = str.buf_new(); _push_money(&b, d); b.as_str() == want }
+_money_eq(d decimal.Decimal, want str) bool uses alloc { b = str.buf_new(); _push_money(&b, d); b == want }
 
 /// Reuses a line buffer to parse pipe-delimited entries, validates exact
 /// double-entry conservation (`sum(balances) == 0.00`), tracks active accounts in
@@ -57,7 +57,7 @@ process_journal(journal str, chart const []str, fee_rate decimal.Decimal, audit_
  while true:
   line.clear()
   if !r.read_line_into(&line)?: break
-  s = str.trim(line.as_str())
+  s = str.trim(line)
   if s.len == 0 || s[0] == '#': continue
   id, fields = str.split_once(s, "|") else fail badrec
   debit_name, rest = str.split_once(fields, "|") else fail badrec
@@ -100,7 +100,7 @@ process_journal(journal str, chart const []str, fee_rate decimal.Decimal, audit_
  assert(close_a.version() == 7 && close_b.version() == 7 && close_a.cmp(close_b) < 0)
  line.clear()
  close_b.write_into(&line)
- assert((uuid.parse(line.as_str()) ?? uuid.nil()).eq(close_b))
+ assert((uuid.parse(line) ?? uuid.nil()).eq(close_b))
  cash_bal = if out_bal.len > 0: out_bal[0] else: decimal.zero()
  LedgerSummary{
   =posted active_accts=active.len() audit_len=audit.len()
@@ -110,7 +110,7 @@ process_journal(journal str, chart const []str, fee_rate decimal.Decimal, audit_
 
 test "ledger double-entry conservation, exact decimal math, and HalfEven rounding":
  chart = ["cash", "revenue", "payroll", "fees", "escrow"]
- rate = decimal.parse("0.025") else trap()
+ rate = decimal.parse("0.025")?
  bals = vec.new<decimal.Decimal>()
  sm = process_journal(SAMPLE_JOURNAL, chart, rate, 3, &bals)?
  assert(sm.posted == 6 && sm.active_accts == 4 && sm.audit_len == 3)
@@ -120,33 +120,33 @@ test "ledger double-entry conservation, exact decimal math, and HalfEven roundin
  // Gross volume = 1595.74; 1595.74 * 0.025 = 39.8935 -> HalfEven 39.89.
  assert(_money_eq(sm.total_volume, "1595.74") && _money_eq(sm.fee_provision, "39.89"))
  // Exact HalfEven banker's tie checks on cents: 0.005 -> 0.00, 0.015 -> 0.02, 0.025 -> 0.02.
- t0 = (decimal.parse("0.005") else trap()).rescale(2, decimal.Round.HalfEven) else trap()
- t1 = (decimal.parse("0.015") else trap()).rescale(2, decimal.Round.HalfEven) else trap()
- t2 = (decimal.parse("0.025") else trap()).rescale(2, decimal.Round.HalfEven) else trap()
+ t0 = decimal.parse("0.005")?.rescale(2, decimal.Round.HalfEven)?
+ t1 = decimal.parse("0.015")?.rescale(2, decimal.Round.HalfEven)?
+ t2 = decimal.parse("0.025")?.rescale(2, decimal.Round.HalfEven)?
  assert(_money_eq(t0, "0.00") && _money_eq(t1, "0.02") && _money_eq(t2, "0.02"))
- assert(sm.first_tx.to_str().as_str()=="018f22e2-79b0-7001-8000-000000000001")
- assert(sm.last_tx.to_str().as_str()=="018f22e2-79b0-7006-8000-000000000006")
+ assert(sm.first_tx.to_str()=="018f22e2-79b0-7001-8000-000000000001")
+ assert(sm.last_tx.to_str()=="018f22e2-79b0-7006-8000-000000000006")
 
 test "ledger keeps completed postings on overflow and formats large totals":
  chart = ["cash", "revenue", "fees"]
  bals = vec.new<decimal.Decimal>()
  top = "3402823669209384634633746074317682114.55"
- prior = decimal.parse(top) else trap()
+ prior = decimal.parse(top)?
  first = "018f22e2-79b0-7001-8000-000000000001|cash|revenue|"
  second = "018f22e2-79b0-7002-8000-000000000002|"
  // The credit overflows in the first case and only the total overflows in the second.
  for rest in ["fees|revenue|0.01", "revenue|cash|0.01"]:
   failed = false
   journal = f"{first}{top}\n{second}{rest}"
-  _ = process_journal(journal.as_str(), chart, decimal.zero(), 0, &bals) !overflow: failed = true !_: trap()
+  _ = process_journal(journal, chart, decimal.zero(), 0, &bals) !overflow: failed = true !_: trap()
   assert(failed && bals[0].eq(prior) && bals[1].eq(prior.neg()) && bals[2].is_zero())
  success = f"{first}{top}\n{second}cash|revenue|0.05|memo|with|pipes"
- sm = process_journal(success.as_str(), chart, decimal.zero(), 0, &bals)?
+ sm = process_journal(success, chart, decimal.zero(), 0, &bals)?
  assert(sm.posted == 2 && _money_eq(sm.total_volume, "3402823669209384634633746074317682114.60"))
 
 test "ledger rejects malformed records, unknown accounts, and non-monotonic v7 IDs":
  chart = ["cash", "revenue"]
- rate = decimal.parse("0.01") else trap()
+ rate = decimal.parse("0.01")?
  bals = vec.new<decimal.Decimal>()
  missing = false
  _ = process_journal("id|cash|revenue", chart, rate, 2, &bals) !badrec: missing = true !_: trap()
@@ -162,7 +162,7 @@ test "ledger rejects malformed records, unknown accounts, and non-monotonic v7 I
  assert(bad_order)
  // Deterministic UUIDv7 factory round-trip check.
  det = uuid.v7_at(0x018f_22e2_79b0, 0x0007, 0x0000_0000_0000_0042)
- assert(det.to_str().as_str()=="018f22e2-79b0-7007-8000-000000000042")
+ assert(det.to_str()=="018f22e2-79b0-7007-8000-000000000042")
 
 main() uses alloc io:
  chart = ["cash", "revenue", "payroll", "fees", "escrow"]
@@ -176,4 +176,4 @@ main() uses alloc io:
  b.push(" fee_half_even="); _push_money(&b, sm.fee_provision)
  b.push("\nrange "); sm.first_tx.write_into(&b)
  b.push(" .. "); sm.last_tx.write_into(&b)
- io.println(b.as_str())
+ io.println(b)

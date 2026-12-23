@@ -2,6 +2,7 @@
 import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
 
 const _FMUL4S = 0x6e20dc00
+const _SHARED = 24 // V24..V27 hold the original samples while V16..V23 hold scaled operands.
 // ptr is a pinned register, NO for a broadcast, or zero to keep the scalar loop.
 struct _Term: ptr, scale, bits uint, scaled, left bool
 
@@ -36,29 +37,36 @@ _splat(a *Asm, t _Term, v uint) uses alloc:
  a.emit(0x4e040c00 | (r << 5) | v)
 
 // Both loops keep pointers 32 bytes ahead of the next sample.
-_load(a *Asm, t _Term, p, v, weight, vectors uint) uses alloc:
- if t.ptr == NO: return
+_load(a *Asm, p, v, vectors uint) uses alloc:
  if vectors == 1: a.ldur_q(v, p, -32)
  else:
   a.ldp_q_off(v, v + 1, p, -32)
   a.ldp_q_post(v + 2, v + 3, p, 64)
- if t.scaled:
-  for i..vectors:
-   r = v + i; lhs = if t.left: weight else: r; rhs = if t.left: r else: weight
-   a.emit(_FMUL4S | (rhs << 16) | (lhs << 5) | r)
+
+_input(a *Asm, t _Term, p, v, weight, vectors uint, shared bool) uint uses alloc:
+ if t.ptr == NO: return weight
+ src = if shared: _SHARED else: v
+ if !shared: _load(a, p, src, vectors)
+ if !t.scaled: return src
+ for i..vectors:
+  r = src + i; lhs = if t.left: weight else: r; rhs = if t.left: r else: weight
+  a.emit(_FMUL4S | (rhs << 16) | (lhs << 5) | (v + i))
+ v
 
 _block(a *Asm, l, r _Term, op, vectors uint) uses alloc:
- _load(a, l, 10, 16, 0, vectors)
- _load(a, r, 15, 20, 1, vectors)
+ shared = l.ptr == r.ptr
+ if shared: _load(a, 10, _SHARED, vectors)
+ x = _input(a, l, 10, 16, 0, vectors, shared)
+ y = _input(a, r, 15, 20, 1, vectors, shared)
  for i..vectors:
-  vn = if l.ptr == NO: 0 else: 16 + i
-  vm = if r.ptr == NO: 1 else: 20 + i
+  vn = if l.ptr == NO: x else: x + i
+  vm = if r.ptr == NO: y else: y + i
   a.emit(op | (vm << 16) | (vn << 5) | (16 + i))
  if vectors == 1:
   a.stur_q(16, 9, -32)
   a.add_imm(9, 9, 16)
   if l.ptr != NO: a.add_imm(10, 10, 16)
-  if r.ptr != NO: a.add_imm(15, 15, 16)
+  if r.ptr != NO && !shared: a.add_imm(15, 15, 16)
  else:
   a.stp_q_off(16, 17, 9, -32); a.stp_q_post(18, 19, 9, 64)
 
@@ -93,7 +101,7 @@ try_neon_f32(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uint uses allo
  _splat(&g.a, l, 0); _splat(&g.a, r, 1)
  g.a.add_imm(9, dst, 32)
  if l.ptr != NO: g.a.add_imm(10, l.ptr, 32)
- if r.ptr != NO: g.a.add_imm(15, r.ptr, 32)
+ if r.ptr != NO && r.ptr != l.ptr: g.a.add_imm(15, r.ptr, 32)
  op = if e.op == BO_ADD: 0x4e20d400 elif e.op == BO_SUB: 0x4ea0d400 else: _FMUL4S
  // n = (n & ~15) + (n & 12) + (n & 3). The scalar loop keeps the last term.
  // Set its restart index only after both overlap guards have succeeded.

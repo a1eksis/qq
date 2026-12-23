@@ -1,5 +1,7 @@
 /// Strict RFC 8259 streaming/cursor JSON parser, validator, zero-copy object/array
 /// helpers (`obj_get`, `obj_get_str`, `obj_each`, `arr_get`, `arr_len`), encoder helpers, and `pretty`.
+import std/bytes: r_u32_le, r_u64_le
+import std/str_int as dec; import std/str_scan as scan
 import std/unicode; import std/math; import std/str; import std/json_ext as jx; import std/json_builder as jb
 const _MAX_DEPTH = 128; const _U64_MAX_DIV10 = 1844674407370955161
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff; const _I64_MIN_MAG = 0x8000_0000_0000_0000
@@ -8,52 +10,34 @@ const _I64_MAX_U = 0x7fff_ffff_ffff_ffff; const _I64_MIN_MAG = 0x8000_0000_0000_
 struct Parser: src str, pos, depth uint
 /// Creates a cursor borrowing the input at byte offset zero.
 parser(s str) Parser: Parser{src=s}
-const _SWAR_ONES = 0x0101_0101_0101_0101; const _SWAR_HIGH = 0x8080_8080_8080_8080
-_u32_le(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
+const _SWAR_HIGH = 0x8080_8080_8080_8080
 _eq_bytes(a const *byte,ao uint,b const *byte,n uint) bool:
  i=0
- while n-i>=8 { if jx.u64_le(a,ao+i)!=jx.u64_le(b,i): return false; i+=8 }
+ while n-i>=8 { if r_u64_le(a,ao+i)!=r_u64_le(b,i): return false; i+=8 }
  while i<n { if a[ao+i]!=b[i]: return false; i++ }
  true
-// Read four ASCII hex digits. A digit XOR '0' is 0..9 and a folded letter XOR 96 is 1..6.
-// A borrow in the lower-bound test can only follow an already invalid byte.
-_hex4(ptr const *byte,n,p uint) ?uint:
- if p>n||n-p<4: return none
- w=_u32_le(ptr,p)
- d=(w^0x30*_SWAR_ONES)+0x76*_SWAR_ONES
- a=(w|0x20*_SWAR_ONES)^0x60*_SWAR_ONES
- bad=d&((a+0x79*_SWAR_ONES)|(a-_SWAR_ONES))
- if ((bad|w)&0x8080_8080)!=0: return none
- // Bit 6 selects letters. Add nine, then pack the nibbles in source order.
- v=(w&0x0f*_SWAR_ONES)+((w>>6)&_SWAR_ONES)*9
- v=((v<<4)|(v>>8))&0x00ff_00ff_00ff_00ff
- ((v<<8)|(v>>16))&0xffff
-
 _scan_str(ptr const *byte,n,p uint,wide bool) uint: // Once a run needs UTF-8 validation, skip high bytes in bulk.
  mask=if wide: 0 else: _SWAR_HIGH
  while n-p>=8:
-  w=jx.u64_le(ptr,p)
+  w=r_u64_le(ptr,p)
   m=jx.str_marks(w)|(w&mask)
   if m!=0: return p+(ctz(m)>>3)
   p+=8
  while p<n { c=ptr[p]; if c=='"'||c=='\\'||c<0x20||(!wide&&c>=0x80): break; p++ }
  p
 
-_ws_slow(ptr const *byte,n,p uint) uint:
- while p<n { b=ptr[p]; if b in ' ','\n','\r','\t': p++ else: break }
- p
 /// Advances past spaces, tabs, carriage returns and line feeds.
-Parser.skip_ws():
- p=pos; n=src.len
- if p<n&&src[p]<=0x20:
-  while p<n&&src[p] in ' ','\n','\r','\t': p++
-  pos=p
+Parser.skip_ws(): pos=_ws(src,pos)
+pkg is_ws(b byte) bool: b<=0x20&&b in ' ','\n','\t','\r'
+_ws(src str,p uint) uint:
+ while p<src.len&&is_ws(src[p]): p++
+ p
 
 _simple_escape(c byte) byte: match c { '"'|'\\'|'/': c, 'n': 10, 'r': 13, 't': 9, 'b': 8, 'f': 12, _: 0 }
 
 _surrogate_pair(ptr const *byte,n,p,hi uint) ?uint:
  if hi>=0xdc00||n-p<10||ptr[p+4]!='\\'||ptr[p+5]!='u': return none
- lo=_hex4(ptr,n,p+6)?
+ lo=jx.hex4(ptr,n,p+6)?
  if lo-0xdc00>=0x400: return none
  0x10000+((hi-0xd800)<<10)+(lo-0xdc00)
 
@@ -61,7 +45,7 @@ _escape(ptr const *byte,n,p uint) ?uint:
  if p>=n: return none
  c=ptr[p]; p++
  if c!='u' { d=_simple_escape(c); if d==0: return none; return d as uint }
- hi=_hex4(ptr,n,p)?
+ hi=jx.hex4(ptr,n,p)?
  if hi-0xd800>=0x800: return hi
  _surrogate_pair(ptr,n,p,hi)
 
@@ -77,7 +61,7 @@ _skip_str_tail(ptr const *byte,n,p uint) uint:
   if n-p<2: break
   c=ptr[p+1]; p+=2
   if c=='u':
-   cp=_hex4(ptr,n,p) else break
+   cp=jx.hex4(ptr,n,p) else break
    if cp-0xd800<0x800 { _=_surrogate_pair(ptr,n,p,cp) else break; p+=6 }
    p+=4
   elif _simple_escape(c)==0: break
@@ -93,98 +77,104 @@ _skip_frac_exp(ptr const *byte,n,p uint) uint:
   while p<n&&(ptr[p]-'0')<=9: p++
  p
 
-Parser._match_lit(lit str) bool:
- if pos>src.len||lit.len>src.len-pos||src[pos..pos+lit.len]!=lit: return false
- pos+=lit.len; true
-
-_skip_val_u(src str,p0 uint,d0 uint) uint:
- p=p0; n=src.len; ptr=src.ptr as const *byte
- // s0 and s1 hold one bit per container. sp stores twice the depth plus the object-key flag.
- s0=0; s1=0; sp=0; high=0
- while true:
-  if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
-  if p>=n: return 0
-  c=ptr[p]
-  if c=='"':
-   p++; m=0
-   while n-p>=8:
-    w=jx.u64_le(ptr,p); high|=w
-    m=jx.str_marks(w)
-    if m!=0: break
-    p+=8
-   // Shift away the prefix. The first zero-filled byte stops a missing quote at n.
-   if m==0&&p<n&&n>=8:
-    w=jx.u64_le(ptr,n-8)>>((8-(n-p))<<3)
-    high|=w; m=jx.str_marks(w)
-   if m!=0: p+=ctz(m)>>3
-   if p<n&&ptr[p]=='"': p++
-   else:
-    high=_SWAR_HIGH; p=_skip_str_tail(ptr,n,p); if p==0: return 0
-   if (sp&1)!=0:
-    if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
-    if p>=n||ptr[p]!=':': return 0
-    p++; sp--; continue
-  elif (sp&1)!=0: return 0
-  elif c=='-'||(c-'0')<=9:
-   if c=='-' { p++; if p>=n: return 0; c=ptr[p]; if (c-'0')>9: return 0 }
-   p++
-   if p<n&&(ptr[p]-'0')<=9:
-    if c=='0': return 0
-    p++; while p<n&&(ptr[p]-'0')<=9: p++
-   if p<n&&(ptr[p]=='.'||((ptr[p]|0x20)=='e')) { p=_skip_frac_exp(ptr,n,p); if p==0: return 0 }
-  elif c=='{'||c=='[':
-   if d0+(sp>>1)>=_MAX_DEPTH: return 0
-   p++; obj=c=='{'
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
-   if p<n&&ptr[p]==(if obj: '}' else: ']') { p++ }
-   else { s1=(s1<<1)|(s0>>63); s0=(s0<<1)|(obj as uint); sp+=2+(obj as uint); continue }
-  elif c=='t' { if n-p<4||_u32_le(ptr,p)!=0x6575_7274: return 0; p+=4 }
-  elif c=='f' { if n-p<5||_u32_le(ptr,p+1)!=0x6573_6c61: return 0; p+=5 }
-  elif c=='n' { if n-p<4||_u32_le(ptr,p)!=0x6c6c_756e: return 0; p+=4 }
-  else: return 0
+// The stack holds 128 containers. Typed decoding can impose a smaller budget.
+pkg skip_at(src str,p0,limit uint) uint!badjson|baddepth:
+ limit min=_MAX_DEPTH
+ trust:
+  p=p0; n=src.len; ptr=src.ptr as const *byte
+  // s0 and s1 hold one bit per container. sp stores twice the depth plus the object-key flag.
+  s0=0; s1=0; sp=0; high=0
   while true:
-   // ASCII delimiters isolate every run. Only validate bytes consumed by this value.
-   if sp==0:
-    if (high&_SWAR_HIGH)!=0&&!str.is_utf8(src[p0..p]): return 0
-    return p
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
-   if p>=n: return 0
+   if p>=n: break
    c=ptr[p]
-   if c==',' { p++; sp|=s0&1; break }
-   if c!=(if (s0&1)!=0: '}' else: ']'): return 0
-   p++; s0=(s0>>1)|(s1<<63); s1>>=1; sp-=2
- 0
+   if is_ws(c) { p++; continue }
+   if c=='"':
+    p++; m=0
+    while n-p>=8:
+     w=r_u64_le(ptr,p); high|=w
+     m=jx.str_marks(w)
+     if m!=0: break
+     p+=8
+    // Shift away the prefix. The first zero-filled byte stops a missing quote at n.
+    if m==0&&p<n&&n>=8:
+     w=r_u64_le(ptr,n-8)>>((8-(n-p))<<3)
+     high|=w; m=jx.str_marks(w)
+    if m!=0: p+=ctz(m)>>3
+    if p<n&&ptr[p]=='"': p++
+    else:
+     high=_SWAR_HIGH; p=_skip_str_tail(ptr,n,p); if p==0: break
+    if (sp&1)!=0:
+     while p<n&&is_ws(ptr[p]): p++
+     if p>=n||ptr[p]!=':': break
+     p++; sp--; continue
+   elif (sp&1)!=0: break
+   elif c=='-'||(c-'0')<=9:
+    if c=='-' { p++; if p>=n: break; c=ptr[p]; if (c-'0')>9: break }
+    p++
+    if p<n&&(ptr[p]-'0')<=9:
+     if c=='0': break
+     p++; while p<n&&(ptr[p]-'0')<=9: p++
+    if p<n&&(ptr[p]=='.'||((ptr[p]|0x20)=='e')) { p=_skip_frac_exp(ptr,n,p); if p==0: break }
+   elif c=='{'||c=='[':
+    if (sp>>1)>=limit:
+     if (high&_SWAR_HIGH)!=0&&!str.is_utf8(src[p0..p]): fail badjson
+     fail baddepth
+    p++; obj=c=='{'
+    while p<n&&is_ws(ptr[p]): p++
+    if p<n&&ptr[p]==(if obj: '}' else: ']') { p++ }
+    else { s1=(s1<<1)|(s0>>63); s0=(s0<<1)|(obj as uint); sp+=2+(obj as uint); continue }
+   elif c=='t' { if n-p<4||r_u32_le(ptr,p)!=0x6575_7274: break; p+=4 }
+   elif c=='f' { if n-p<5||r_u32_le(ptr,p+1)!=0x6573_6c61: break; p+=5 }
+   elif c=='n' { if n-p<4||r_u32_le(ptr,p)!=0x6c6c_756e: break; p+=4 }
+   else: break
+   while true:
+    // ASCII delimiters isolate every run. Only validate bytes consumed by this value.
+    if sp==0:
+     if (high&_SWAR_HIGH)!=0&&!str.is_utf8(src[p0..p]): fail badjson
+     return p
+    if p>=n: fail badjson
+    c=ptr[p]; p++
+    if c==',' { sp|=s0&1; break }
+    if c!=(if (s0&1)!=0: '}' else: ']') { if is_ws(c): continue; fail badjson }
+    s0=(s0>>1)|(s1<<63); s1>>=1; sp-=2
+  fail badjson
 
 /// Strictly validates and skips one JSON value (enforces nesting depth <= 128).
 Parser.skip_val() bool:
- np=trust { _skip_val_u(src,pos,depth) }
- if np==0: return false
- pos=np; true
+ pos=skip_at(src,pos,if depth<_MAX_DEPTH: _MAX_DEPTH-depth else: 0) !_: return false
+ true
 
 /// Strictly parses an unescaped JSON string as a zero-copy slice (no allocation).
 /// Returns `none` (and restores `pos`) if escaped, malformed, or not a string.
-Parser.parse_raw_str() ?str:
- saved=pos; skip_ws(); p=pos; n=src.len
+Parser.parse_raw_str() ?str: raw_str_at(src,&pos)
+pkg raw_str_at(src str,pos *uint) ?str:
+ p=*pos; n=src.len
  trust:
   ptr=src.ptr as const *byte
-  if p>=n||ptr[p]!='"' { pos=saved; return none }
-  p++; start=p; has_hi=false
-  while p<n:
-   p=_scan_str(ptr,n,p,has_hi)
-   if p>=n: break
-   c=ptr[p]
-   if c=='"' { s=src[start..p]; if has_hi&&!str.is_utf8(s) { pos=saved; return none }; pos=p+1; return s }
-   if c=='\\'||c<0x20 { pos=saved; return none }
-   has_hi=true; p++
- pos=saved; none
+  while p<n&&is_ws(ptr[p]): p++
+  if p>=n||ptr[p]!='"': return none
+  p++; start=p
+  while n-p>=8:
+   w=r_u64_le(ptr,p); m=jx.str_marks(w)|(w&_SWAR_HIGH)
+   if m!=0:
+    p+=ctz(m)>>3
+    if ptr[p]=='"' { *pos=p+1; return src[start..p] }
+    if ptr[p]<0x80: return none
+    break
+   p+=8
+  p=_scan_str(ptr,n,p,true)
+  if p>=n||ptr[p]!='"'||!str.is_utf8(src[start..p]): return none
+  *pos=p+1; src[start..p]
 
 /// Strictly parses a JSON string and appends its unescaped UTF-8 bytes to `out`.
 /// On failure, restores both `pos` and `out.len` and returns `false`.
-Parser.parse_str(out *str.Buf) bool uses alloc:
- saved=pos; out_saved=out.len; skip_ws(); p=pos; n=src.len
+Parser.parse_str(out *str.Buf) bool uses alloc: str_at(src,&pos,out)
+pkg str_at(src str,pos *uint,out *str.Buf) bool uses alloc:
+ out_saved=out.len; p=*pos; n=src.len
  trust:
   ptr=src.ptr as const *byte
-  if p>=n||ptr[p]!='"' { pos=saved; return false }
+  while p<n&&is_ws(ptr[p]): p++
+  if p>=n||ptr[p]!='"': return false
   p++; run=p; has_hi=false
   while p<src.len:
    if src[p]!='\\': p=_scan_str(ptr,n,p,has_hi)
@@ -193,50 +183,76 @@ Parser.parse_str(out *str.Buf) bool uses alloc:
    if c<0x20: break
    if c>=0x80 { has_hi=true; p++; continue }
    if p>run { chunk=src[run..p]; if has_hi&&!str.is_utf8(chunk): break; out.push(chunk) }
-   if c=='"' { pos=p+1; return true }
+   if c=='"' { *pos=p+1; return true }
    cp=_escape(ptr,n,p+1) else break
    if cp<128: out.push_byte(cp as byte) else: unicode.push(out,cp) !_: break
    p+=_esc_len(ptr[p+1],cp); run=p; has_hi=false
- pos=saved; out.truncate(out_saved); false
+ out.truncate(out_saved); false
 
-Parser._parse_integer(signed bool) ?uint:
- s=src; p=pos; n=s.len
- if p<n&&s[p]<=0x20: while p<n&&s[p] in ' ','\n','\t','\r': p++
+// Commit only on success and return the integer bits for either signedness.
+pkg integer_at(s str,pos *uint,signed bool) ?uint:
+ p=*pos; n=s.len
+ while p<n&&is_ws(s[p]): p++
  neg=signed&&p<n&&s[p]=='-'; p+=neg as uint
  if p>=n: return none
- v=(s[p]-'0') as uint; p++
+ v=(s[p]-'0') as uint
  if v>9: return none
- if p<n&&(s[p]-'0')<=9:
-  if v==0: return none
-  if first=str.read_digits8(s,p-1):
-   v=first; p+=7
-   if last=str.read_digits8(s,p) { v=v*100_000_000+last; p+=8 }
-  else { v=v*10+(s[p]-'0') as uint; p++ }
+ if v==0&&p+1<n&&(s[p+1]-'0')<=9: return none
+ if n<8: p++
+ else:
+  // Shift a short tail down inside the last full word. Zero padding stops the digit scan.
+  start=p; start min=n-8
+  x=scan.u64_at(s,start)>>((p-start)<<3)
+  m=dec.nondigits(x^dec.EIGHT_ZEROS)
+  if m!=0:
+   count=ctz(m)>>3; v=dec.swar8(dec.head_digits(x,count)); p+=count
+  else:
+   p+=8
+   if p<n&&(s[p]-'0')<=9:
+    tail=p; tail min=n-8
+    y=scan.u64_at(s,tail)>>((p-tail)<<3)
+    count=ctz(dec.nondigits(y^dec.EIGHT_ZEROS))>>3
+    // End the low group at the last digit so the high group always scales by 10^8.
+    v=dec.swar8(dec.head_digits(x,count))*dec.SCALE8+dec.swar8(scan.u64_at(s,p+count-8)^dec.EIGHT_ZEROS)
+    p+=count
+   else: v=dec.swar8(x^dec.EIGHT_ZEROS)
  while p<n:
   c=s[p]; d=(c-'0') as uint
   if d>9 { if c in '.','e','E': return none; break }
   if v>=_U64_MAX_DIV10&&(v>_U64_MAX_DIV10||d>5): return none
   v=v*10+d; p++
  if signed&&v>(if neg: _I64_MIN_MAG else: _I64_MAX_U): return none
- pos=p; if neg: 0-v else: v
+ *pos=p; if neg: 0-v else: v
 /// Parses a strict RFC 8259 non-negative integer into `uint` (restores `pos` on error).
-Parser.parse_u64() ?uint: _parse_integer(false)
+Parser.parse_u64() ?uint: integer_at(src,&pos,false)
 /// Parses a strict RFC 8259 signed integer into `int` (restores `pos` on error).
-Parser.parse_i64() ?int: _parse_integer(true)? as int
+Parser.parse_i64() ?int: integer_at(src,&pos,true)? as int
 /// Parses a strict RFC 8259 decimal float into `f64` (restores `pos` on error/overflow).
-Parser.parse_f64() ?f64 { saved=pos; skip_ws(); jx.read_f64(src,&pos) else { pos=saved; return none } }
+Parser.parse_f64() ?f64: float_at(src,&pos)
+pkg float_at(src str,pos *uint) ?f64:
+ p=_ws(src,*pos)
+ v=jx.read_f64(src,&p)?; *pos=p; v
 /// Reads `true` or `false` after whitespace. A mismatch restores the cursor and returns `none`.
-Parser.parse_bool() ?bool { saved=pos; skip_ws(); if _match_lit("true") { return true }; if _match_lit("false") { return false }; pos=saved; none }
+Parser.parse_bool() ?bool: bool_at(src,&pos)
+pkg bool_at(src str,pos *uint) ?bool:
+ p=*pos; n=src.len
+ if p<n&&src[p]<=0x20: p=_ws(src,p)
+ if p>=n||n-p<4: return none
+ if src[p..p+4]=="true" { *pos=p+4; return true }
+ if n-p>=5&&src[p..p+5]=="false" { *pos=p+5; return false }
+ none
 /// Consumes `null` after whitespace. A mismatch restores the cursor and returns false.
-Parser.parse_null() bool { saved=pos; skip_ws(); if _match_lit("null") { return true }; pos=saved; false }
+Parser.parse_null() bool: null_at(src,&pos)
+pkg null_at(src str,pos *uint) bool:
+ p=*pos
+ if p<src.len&&src[p]<=0x20: p=_ws(src,p)
+ if p>src.len||src.len-p<4||src[p..p+4]!="null": return false
+ *pos=p+4; true
 
 /// Strict RFC 8259 full-document validator (valid UTF-8, single root value, depth <= 128).
 validate(s str) bool:
- trust:
-  np=_skip_val_u(s,0,0)
-  if np==0: return false
-  if np<s.len&&(s.ptr as const *byte)[np]<=0x20: np=_ws_slow(s.ptr as const *byte,s.len,np)
-  np==s.len
+ p=skip_at(s,0,_MAX_DEPTH) !_: return false
+ p==s.len||_ws(s,p)==s.len
 
 _str_eq_slow(src str,p uint,start uint,key str) uint:
  n=src.len; ptr=src.ptr as const *byte; run=start; ki=0; eq=true; tmp byte[4]
@@ -260,20 +276,15 @@ _str_eq_slow(src str,p uint,start uint,key str) uint:
 obj_get(json str,key str) ?str:
  trust:
   p=0; n=json.len; ptr=json.ptr as const *byte; kp=key.ptr as const *byte; kl=key.len
-  if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+  if p<n&&ptr[p]<=0x20: p=_ws(json,p)
   if p>=n||ptr[p]!='{': return none
   p++
-  if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+  if p<n&&ptr[p]<=0x20: p=_ws(json,p)
   if p<n&&ptr[p]=='}': return none
   while true:
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
    if p>=n||ptr[p]!='"': return none
-   p++; kstart=p; matched=false
-   while n-p>=8:
-    w=jx.u64_le(ptr,p)
-    m=jx.str_marks(w)|(w&_SWAR_HIGH)
-    if m!=0 { p+=ctz(m)>>3; break }
-    p+=8
+   p++; kstart=p; matched=false; p=_scan_str(ptr,n,p,false)
    if p>=n: return none
    c=ptr[p]
    if c=='"':
@@ -281,19 +292,18 @@ obj_get(json str,key str) ?str:
     matched=rlen==kl&&(kl==0||(ptr[kstart]==kp[0]&&_eq_bytes(ptr,kstart,kp,kl)))
    elif c<0x20: return none
    else { r=_str_eq_slow(json,p,kstart,key); if r==0 { return none }; p=r>>1; matched=(r&1)!=0 }
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
    if p>=n||ptr[p]!=':': return none
    p++
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
    vstart=p
-   p=_skip_val_u(json,p,1)
-   if p==0: return none
+   p=skip_at(json,p,_MAX_DEPTH-1) !_: return none
    ve=p
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
    if p>=n: return none
    c=ptr[p]
-   if c==',' { p++; if matched { if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p>=n||ptr[p]!='"' { return none }; return json[vstart..ve] } }
-   elif c=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p!=n { return none }; return if matched: json[vstart..ve] else: none }
+   if c==',' { p++; if matched { if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; if p>=n||ptr[p]!='"' { return none }; return json[vstart..ve] } }
+   elif c=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; if p!=n { return none }; return if matched: json[vstart..ve] else: none }
    else: return none
  none
 /// Returns the unescaped string value for `key` in a top-level object (or `none`).
@@ -309,16 +319,16 @@ obj_each(json str,visit Fn(str,str) bool) bool:
  p=0; n=json.len
  trust:
   ptr=json.ptr as const *byte
-  if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+  if p<n&&ptr[p]<=0x20: p=_ws(json,p)
   if p>=n||ptr[p]!='{': return false
   p++
-  if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
-  if p<n&&ptr[p]=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; return p==n }
+  if p<n&&ptr[p]<=0x20: p=_ws(json,p)
+  if p<n&&ptr[p]=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; return p==n }
  while true:
   kstart=0; kend=0; vstart=0; ve=0; done=false
   trust:
    ptr=json.ptr as const *byte
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
    if p>=n||ptr[p]!='"': return false
    p++; kstart=p; p=_scan_str(ptr,n,p,false)
    if p>=n: return false
@@ -326,18 +336,17 @@ obj_each(json str,visit Fn(str,str) bool) bool:
    if c=='"' { kend=p; p++ }
    elif c<0x20: return false
    else { start=p; p=_skip_str_tail(ptr,n,p); if p==0||!str.is_utf8(json[start..p]) { return false }; kend=p-1 }
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
    if p>=n||ptr[p]!=':': return false
    p++
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
-   vstart=p; p=_skip_val_u(json,p,1)
-   if p==0: return false
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
+   vstart=p; p=skip_at(json,p,_MAX_DEPTH-1) !_: return false
    ve=p
-   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
    if p>=n: return false
    sep=ptr[p]
-   if sep==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p>=n||ptr[p]!='"': return false }
-   elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p!=n { return false }; done=true }
+   if sep==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; if p>=n||ptr[p]!='"': return false }
+   elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; if p!=n { return false }; done=true }
    else: return false
   if !visit(json[kstart..kend],json[vstart..ve]): return true
   if done: return true
@@ -463,6 +472,7 @@ test "json adversarial RFC 8259 rejections":
  deep=str.buf_new(); for _..200 { deep.push_byte('[') }; for _..200 { deep.push_byte(']') }; assert(!validate(deep.as_str()))
  for text in ["  -","  .1","  01","  0.","  0e","  1.00000000e+","  1e999","  01234567","  12345678E+","  1234567800000000."]:
   p=parser(text); p.pos=1; assert(p.parse_u64()==none&&p.parse_i64()==none&&p.parse_f64()==none&&p.pos==1)
+ tail=parser("  -1234567890123,"); assert((tail.parse_i64() ?? 0)==-1234567890123&&tail.pos==16)
  pc=parser("0.123_4567"); pf=parser("1.5")
  assert((pc.parse_f64() ?? 0.0)==0.123&&pc.pos==5&&pf.parse_u64()==none&&pf.pos==0)
  po=parser("18446744073709551616"); pi=parser("9223372036854775808"); pmin=parser("-9223372036854775809")

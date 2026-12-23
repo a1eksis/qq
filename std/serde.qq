@@ -13,140 +13,43 @@ import std/math
 type SerdeErr = badjson | badtype | badnum | overflow | missing | trailing | badbin | eof | baddepth
 
 const _MAX_DEPTH uint = 64; const _U64_MAX uint = 0xffff_ffff_ffff_ffff
-const _I8_MIN int = -128; const _I8_MAX int = 127
-const _I16_MIN int = -32768; const _I16_MAX int = 32767
-const _I32_MIN int = -2147483648; const _I32_MAX int = 2147483647
 
-struct _JCur: pos, depth uint
+_peek(src str, pos *uint) ?byte:
+ p = *pos
+ if p >= src.len: return none
+ ch = src[p]
+ if ch > 0x20: return ch
+ while json.is_ws(ch):
+  p++
+  if p >= src.len { *pos = p; return none }
+  ch = src[p]
+ *pos = p; ch
 
-_skip_ws(src str, c *_JCur):
- p = c.pos; n = src.len
- if p < n && src[p] <= 0x20:
-  while p < n && src[p] in ' ', '\n', '\r', '\t': p++
-  c.pos = p
-
-_peek(src str, c *_JCur) ?byte { _skip_ws(src, c); if c.pos < src.len: src[c.pos] else: none }
 _is_val_start(ch byte) bool: ch in '"', '{', '[', 't', 'f', 'n', '-' || ('0' <= ch && ch <= '9')
 
-_expect_ch(src str, c *_JCur, want byte) !SerdeErr:
- ch = _peek(src, c) else badjson
+_expect_ch(src str, pos *uint, want byte) !SerdeErr:
+ ch = _peek(src, pos) else badjson
  if ch == want: return
  if _is_val_start(ch): fail badtype else: fail badjson
 
-_scan_int_prefix(s str, signed bool) uint:
- i uint = 0; n = s.len
- if signed && i < n && s[i] == '-': i++
- if i >= n: return 0
- ch = s[i]
- if ch == '0':
-  i++
-  if i < n && '0' <= s[i] && s[i] <= '9': return 0
- elif '1' <= ch && ch <= '9':
-  i++
-  while i < n && '0' <= s[i] && s[i] <= '9': i++
- else: return 0
- i
+_expect_element(src str, pos *uint, i uint) !SerdeErr:
+ ch = _peek(src, pos) else badjson
+ if ch == ']': fail missing
+ if i > 0 { if ch != ',': fail badjson; *pos += 1 }
 
-_is_valid_int_tok(s str, signed bool) bool:
- i = _scan_int_prefix(s, signed)
- i > 0 && !(i < s.len && s[i] in '.', 'e', 'E')
+_parse_buf_str(src str, pos *uint, dst *str.Buf) !SerdeErr uses alloc:
+ _expect_ch(src, pos, '"')?
+ dst.clear()
+ if !json.str_at(src, pos, dst): fail badjson
 
-_is_valid_num_tok(s str) bool:
- i = _scan_int_prefix(s, true); n = s.len
- if i == 0: return false
- if i < n && s[i] == '.':
-  i++; if i >= n || s[i] < '0' || s[i] > '9': return false
-  while i < n && '0' <= s[i] && s[i] <= '9': i++
- if i < n && s[i] in 'e', 'E':
-  i++; if i < n && s[i] in '+', '-': i++
-  if i >= n || s[i] < '0' || s[i] > '9': return false
-  while i < n && '0' <= s[i] && s[i] <= '9': i++
- true
-
-_skip_leaf(src str, c *_JCur) !SerdeErr:
- p0 = c.pos; if p0 >= src.len: fail badjson
- pr = json.parser(src[p0..])
- if !pr.skip_val() || pr.pos > src.len - p0: fail badjson
- c.pos = p0 + pr.pos
-
-_skip_val(src str, c *_JCur) !SerdeErr:
- ch = _peek(src, c) else badjson
- if ch == '{':
-  if c.depth >= _MAX_DEPTH: fail baddepth
-  c.pos++; c.depth++
-  if (_peek(src, c) else badjson) == '}' { c.pos++; c.depth--; return }
-  while true:
-   if (_peek(src, c) else badjson) != '"': fail badjson
-   _skip_leaf(src, c)?
-   if (_peek(src, c) else badjson) != ':': fail badjson
-   c.pos++
-   _skip_val(src, c)?
-   sep = _peek(src, c) else badjson
-   if sep == '}' { c.pos++; c.depth--; return }
-   if sep != ',': fail badjson
-   c.pos++
- elif ch == '[':
-  if c.depth >= _MAX_DEPTH: fail baddepth
-  c.pos++; c.depth++
-  if (_peek(src, c) else badjson) == ']' { c.pos++; c.depth--; return }
-  while true:
-   _skip_val(src, c)?
-   sep = _peek(src, c) else badjson
-   if sep == ']' { c.pos++; c.depth--; return }
-   if sep != ',': fail badjson
-   c.pos++
- else: _skip_leaf(src, c)?
-
-_parse_raw_str(src str, c *_JCur) str!SerdeErr:
- _expect_ch(src, c, '"')?; p0 = c.pos; if p0 >= src.len: fail badjson
- pr = json.parser(src[p0..]); _ = pr.parse_raw_str() else badjson
- n = pr.pos; if n < 2 || n > src.len - p0: fail badjson
- c.pos = p0 + n; src[p0 + 1..p0 + n - 1]
-
-_parse_buf_str(src str, c *_JCur, dst *str.Buf) !SerdeErr uses alloc:
- _expect_ch(src, c, '"')?; p0 = c.pos; if p0 >= src.len: fail badjson
- pr = json.parser(src[p0..]); dst.clear()
- if !pr.parse_str(dst) || pr.pos > src.len - p0: fail badjson
- c.pos = p0 + pr.pos
-
-_parse_bool(src str, c *_JCur) bool!SerdeErr:
- ch = _peek(src, c) else badjson
- if ch != 't' && ch != 'f' { if _is_val_start(ch): fail badtype else: fail badjson }
- p0 = c.pos; if p0 >= src.len: fail badjson
- pr = json.parser(src[p0..]); b = pr.parse_bool() else badjson
- if pr.pos > src.len - p0: fail badjson
- c.pos = p0 + pr.pos; b
-
-_parse_null(src str, c *_JCur) !SerdeErr:
- _expect_ch(src, c, 'n')?; p0 = c.pos; if p0 >= src.len: fail badjson
- pr = json.parser(src[p0..])
- if !pr.parse_null() || pr.pos > src.len - p0: fail badjson
- c.pos = p0 + pr.pos
-
-_parse_i64(src str, c *_JCur) int!SerdeErr:
- ch = _peek(src, c) else badjson
- if ch != '-' && (ch < '0' || ch > '9') { if _is_val_start(ch): fail badtype else: fail badjson }
- p0 = c.pos; if p0 >= src.len: fail badjson
- rest = src[p0..]; pr = json.parser(rest)
- if iv = pr.parse_i64() { if pr.pos > src.len - p0: fail badjson; c.pos = p0 + pr.pos; return iv }
- if _is_valid_int_tok(rest, true): fail overflow else: fail badnum
-
-_parse_u64(src str, c *_JCur) uint!SerdeErr:
- ch = _peek(src, c) else badjson
- if ch == '-': fail badnum
- if ch < '0' || ch > '9' { if _is_val_start(ch): fail badtype else: fail badjson }
- p0 = c.pos; if p0 >= src.len: fail badjson
- rest = src[p0..]; pr = json.parser(rest)
- if uv = pr.parse_u64() { if pr.pos > src.len - p0: fail badjson; c.pos = p0 + pr.pos; return uv }
- if _is_valid_int_tok(rest, false): fail overflow else: fail badnum
-
-_parse_f64(src str, c *_JCur) f64!SerdeErr:
- ch = _peek(src, c) else badjson
- if ch != '-' && (ch < '0' || ch > '9') { if _is_val_start(ch): fail badtype else: fail badjson }
- p0 = c.pos; if p0 >= src.len: fail badjson
- rest = src[p0..]; pr = json.parser(rest)
- if fv = pr.parse_f64() { if pr.pos > src.len - p0: fail badjson; c.pos = p0 + pr.pos; return fv }
- if _is_valid_num_tok(rest): fail overflow else: fail badnum
+// Only re-read failed conversions to distinguish malformed input from overflow.
+_check_number(src str, pos *uint, signed, integer bool) !SerdeErr:
+ ch = _peek(src, pos) else badjson
+ if ch == '-' { if !signed: fail badnum }
+ elif ch < '0' || ch > '9' { if _is_val_start(ch): fail badtype else: fail badjson }
+ end = json.skip_at(src, *pos, 0) !_: fail badnum
+ if integer:
+  for c in src[*pos..end] { if c in '.', 'e', 'E': fail badnum }
 
 _f32_to_bits(v f32) uint:
  b = math.f64_bits(v as f64)
@@ -229,47 +132,44 @@ to_json<T>(v const *T, out *str.Buf) uses alloc:
 /// Encodes `*v` as RFC 8259 JSON into a new owning `str.Buf`.
 to_json_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(128); to_json(v, &out); out }
 
-_from_json_opt<U>(src str, c *_JCur, dst *?U, strict bool) !SerdeErr uses alloc:
- if (_peek(src, c) else badjson) == 'n':
-  _parse_null(src, c)?
+_from_json_opt<U>(src str, pos *uint, dst *?U, strict bool, remaining uint) !SerdeErr uses alloc:
+ if (_peek(src, pos) else badjson) == 'n':
+  if !json.null_at(src, pos): fail badjson
   drop_val(dst); *dst = none
   return
- x U; _from_json_val(src, c, &x, strict)?
+ x U; _from_json_val(src, pos, &x, strict, remaining)?
  drop_val(dst); *dst = x
 
-_from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
- if T.kind == "struct" && T.name == "Buf" && T.has_close: _parse_buf_str(src, c, dst)?
+_from_json_val<T>(src str, pos *uint, dst *T, strict bool, remaining uint) !SerdeErr uses alloc:
+ if T.kind == "struct" && T.name == "Buf" && T.has_close: _parse_buf_str(src, pos, dst)?
  elif T.kind == "struct":
-  if c.depth >= _MAX_DEPTH: fail baddepth
-  _expect_ch(src, c, '{')?; c.pos++; c.depth++
+  if remaining == 0: fail baddepth
+  _expect_ch(src, pos, '{')?; *pos += 1
   seen uint = 0
   seen_big = if strict && T.field_count > 64: str.repeat("\0", T.field_count) else: str.buf_new()
-  if (_peek(src, c) else badjson) == '}': c.pos++
+  if (_peek(src, pos) else badjson) == '}': *pos += 1
   else:
    kbuf = str.buf_new()
    while true:
-    pr = json.parser(src[c.pos..])
-    key = pr.parse_raw_str() else {
+    key = json.raw_str_at(src, pos) else {
      kbuf.clear()
-     if !pr.parse_str(&kbuf): fail badjson
+     if !json.str_at(src, pos, &kbuf): fail badjson
      kbuf.as_str()
     }
-    c.pos += pr.pos
-    if (_peek(src, c) else badjson) != ':': fail badjson
-    c.pos++
+    if (_peek(src, pos) else badjson) != ':': fail badjson
+    *pos += 1
     matched = false
     for i, f in T.fields:
      if key == f.name:
-      _from_json_val(src, c, f.ptr(dst), strict)?
+      _from_json_val(src, pos, f.ptr(dst), strict, remaining - 1)?
       if i < 64: seen |= (1 << i)
       elif i < seen_big.len: seen_big[i] = 1
       matched = true; break
-    if !matched: _skip_val(src, c)?
-    sep = _peek(src, c) else badjson
-    if sep == '}' { c.pos++; break }
+    if !matched: *pos = json.skip_at(src, *pos, remaining - 1)?
+    sep = _peek(src, pos) else badjson
+    if sep == '}' { *pos += 1; break }
     if sep != ',': fail badjson
-    c.pos++
-  c.depth--
+    *pos += 1
   if strict && T.field_count > 0:
    if T.field_count < 64 { if seen != ((1 << T.field_count) - 1): fail missing }
    else:
@@ -278,61 +178,68 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
      if seen_big.len < T.field_count: fail missing
      for j in 64..T.field_count { if j < seen_big.len && seen_big[j] == 0: fail missing }
  elif T.kind == "tuple":
-  if c.depth >= _MAX_DEPTH: fail baddepth
-  _expect_ch(src, c, '[')?; c.pos++; c.depth++
+  if remaining == 0: fail baddepth
+  _expect_ch(src, pos, '[')?; *pos += 1
   for i, f in T.fields:
-   if i > 0 { sep = _peek(src, c) else badjson; if sep == ']': fail missing; if sep != ',': fail badjson; c.pos++ }
-   elif (_peek(src, c) else badjson) == ']': fail missing
-   _from_json_val(src, c, f.ptr(dst), strict)?
-  if (_peek(src, c) else badjson) != ']': fail badjson
-  c.pos++; c.depth--
+   _expect_element(src, pos, i)?
+   _from_json_val(src, pos, f.ptr(dst), strict, remaining - 1)?
+  if (_peek(src, pos) else badjson) != ']': fail badjson
+  *pos += 1
  elif T.kind == "array":
-  if c.depth >= _MAX_DEPTH: fail baddepth
-  _expect_ch(src, c, '[')?; c.pos++; c.depth++
+  if remaining == 0: fail baddepth
+  _expect_ch(src, pos, '[')?; *pos += 1
   for i..(*dst).len:
-   if i > 0 { sep = _peek(src, c) else badjson; if sep == ']': fail missing; if sep != ',': fail badjson; c.pos++ }
-   elif (_peek(src, c) else badjson) == ']': fail missing
-   _from_json_val(src, c, &(*dst)[i], strict)?
-  if (_peek(src, c) else badjson) != ']': fail badjson
-  c.pos++; c.depth--
- elif T.kind == "opt": _from_json_opt(src, c, dst, strict)?
- elif T.kind == "str": *dst = _parse_raw_str(src, c)?
+   _expect_element(src, pos, i)?
+   _from_json_val(src, pos, &(*dst)[i], strict, remaining - 1)?
+  if (_peek(src, pos) else badjson) != ']': fail badjson
+  *pos += 1
+ elif T.kind == "opt": _from_json_opt(src, pos, dst, strict, remaining)?
+ elif T.kind == "str":
+  *dst = json.raw_str_at(src, pos) else {
+   _expect_ch(src, pos, '"')?
+   fail badjson
+  }
  elif T.is_plain_enum && !T.has_close:
   escaped = str.buf_new()
-  label = _parse_raw_str(src, c) !_ { _parse_buf_str(src, c, &escaped)?; escaped.as_str() }
+  label = json.raw_str_at(src, pos) else { _parse_buf_str(src, pos, &escaped)?; escaped.as_str() }
   for tag in T.variants { if label == tag.name { *dst = tag.value; return } }
   fail badtype
- elif T.kind == "bool": *dst = _parse_bool(src, c)?
- elif T.kind == "int":
-  iv = _parse_i64(src, c)?
-  if T.size == 1 { if iv < _I8_MIN || iv > _I8_MAX: fail overflow }
-  elif T.size == 2 { if iv < _I16_MIN || iv > _I16_MAX: fail overflow }
-  elif T.size == 4 { if iv < _I32_MIN || iv > _I32_MAX: fail overflow }
-  *dst = iv as T
- elif T.kind == "uint":
-  uv = _parse_u64(src, c)?
-  if T.size == 1 { if uv > 255: fail overflow }
-  elif T.size == 2 { if uv > 65535: fail overflow }
-  elif T.size == 4 { if uv > 4294967295: fail overflow }
-  *dst = uv as T
+ elif T.kind == "bool":
+  *dst = json.bool_at(src, pos) else {
+   ch = _peek(src, pos) else badjson
+   if ch != 't' && ch != 'f' && _is_val_start(ch): fail badtype
+   fail badjson
+  }
+ elif T.kind == "int" || T.kind == "uint":
+  raw = json.integer_at(src, pos, T.kind == "int") else {
+   _check_number(src, pos, T.kind == "int", true)?
+   fail overflow
+  }
+  // Narrow values must round-trip with the original sign extension.
+  value = raw as T
+  if T.size < 8 && value as uint != raw: fail overflow
+  *dst = value
  elif T.kind == "float":
-  fv = _parse_f64(src, c)?
+  fv = json.float_at(src, pos) else {
+   _check_number(src, pos, true, false)?
+   fail overflow
+  }
   if T.size == 4 { f32v = fv as f32; if !math.is_finite(f32v as f64): fail overflow; *dst = f32v as T }
   else: *dst = fv as T
  else: fail badtype
 
 /// Strictly decodes RFC 8259 JSON into `T` (all struct fields required, max depth 64).
 from_json<T>(src str) T!SerdeErr uses alloc:
- c = _JCur{}; out T
- _from_json_val(src, &c, &out, true)?
- _skip_ws(src, &c); if c.pos != src.len: fail trailing
+ pos = 0; out T
+ _from_json_val(src, &pos, &out, true, _MAX_DEPTH)?
+ if _peek(src, &pos) != none: fail trailing
  out
 
 /// Decodes RFC 8259 JSON into existing `*dst`, updating only present struct fields.
 from_json_into<T>(src str, dst *T) !SerdeErr uses alloc:
- c = _JCur{}
- _from_json_val(src, &c, dst, false)?
- _skip_ws(src, &c); if c.pos != src.len: fail trailing
+ pos = 0
+ _from_json_val(src, &pos, dst, false, _MAX_DEPTH)?
+ if _peek(src, &pos) != none: fail trailing
 
 /// Decodes RFC 8259 JSON into zero-initialized `T`, leaving omitted struct fields zeroed.
 from_json_partial<T>(src str) T!SerdeErr uses alloc { out T; from_json_into(src, &out)?; out }
@@ -468,6 +375,10 @@ test "serde json and binary roundtrip, nested structs, widths, adversarial":
  for _..64: deep.push_byte('[')
  for _..64: deep.push_byte(']')
  deep.push_byte('}'); assert(_err_code<_TSub>(deep.as_str()) == 9)
+ // A malformed skipped string precedes the depth error, even with deferred UTF-8 validation.
+ invalid = str.buf_from("{\"x\":[\"\x80\",")
+ for _..63: invalid.push_byte('[')
+ assert(_err_code<_TSub>(invalid.as_str()) == 1)
  // Adversarial binary rejections: eof, bad bool, invalid UTF-8, trailing garbage.
  assert(_bin_err<_TRec>(bb[..bb.len - 1]) == 8)
  bad_b byte[1] = [2]; assert(_bin_err<bool>(bad_b[..]) == 7)

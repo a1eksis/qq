@@ -213,6 +213,24 @@ test "private": trust {_=unused()}
     assert {"vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
     assert not ({"vec.new", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
     assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    # Capacity checks share one package-private OOM trap across stdlib modules.
+    d = report("""import std/vec
+import std/str
+import std/sync
+import std/map
+import std/owned_map
+main() uses alloc sync panic:
+ _=vec.with_cap<uint>(1)
+ _=str.buf_with_cap(1)
+ _=sync.chan<uint>(1)
+ _=map.u64_with_cap(1)
+ _=map.str_with_cap(1)
+ _=map.with_cap<uint,uint>(1)
+ _=owned_map.with_cap<uint>(1)
+""")
+    sites = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert "vec.oom" in sites and not ({"vec._oom", "str._oom", "sync._oom", "map_hash.oom"} & sites), sites
+    assert d["root_uses_mem"] == 0, d
     d = report("""import std/vec
 struct Drop: n uint
 Drop.close(): n=0

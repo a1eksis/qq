@@ -2,6 +2,7 @@
 
 import std/str
 import std/str_float
+import std/bytes
 
 /// Parsed HTTP(S) URL borrowing slices from the original input string.
 struct Url: scheme, host, path, query str, port uint
@@ -232,31 +233,32 @@ encode_into(s str,dst *str.Buf) uses alloc:
   start=i+1
  if start<s.len: dst.push(s[start..])
 
-/// Strict RFC 3986 percent-decoder (fails `badurl` on truncated or non-hex `%XX`).
+/// Decodes RFC 3986 percent escapes, keeping literal `+` bytes. Truncated or non-hex escapes return `badurl`.
 decode(s str) str.Buf!badurl uses alloc:
- n=s.len
- if n==0: return str.buf_new()
- first=str.index_of_byte(s,'%') else { b=str.buf_with_cap(n); b.push(s); return b }
- b=str.buf_with_cap(n)
- if first>0: b.push(s[..first])
- tmp byte[256]; i=first
- while i<n:
-  o=0
-  while i<n&&o<256:
-   while i<=n&&n-i>=8&&o<=248:
-    w=(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56)
-    q=w^0x2525_2525_2525_2525
-    if (((q-0x0101_0101_0101_0101)&(~q))&0x8080_8080_8080_8080)!=0: break
-    tmp[o]=s[i]; tmp[o+1]=s[i+1]; tmp[o+2]=s[i+2]; tmp[o+3]=s[i+3]; tmp[o+4]=s[i+4]; tmp[o+5]=s[i+5]; tmp[o+6]=s[i+6]; tmp[o+7]=s[i+7]
-    o+=8; i+=8
-   while i<n&&o<256&&s[i]!='%' { tmp[o]=s[i]; o++; i++ }
-   if i>=n||o>=256: break
-   if n-i<3: fail badurl
-   hi=_CLS[s[i+1] as uint]-'0'; lo=_CLS[s[i+2] as uint]-'0'
-   if (hi|lo)>15: fail badurl
-   tmp[o]=((hi<<4)|lo) as byte; o++; i+=3
-  b.push(tmp[..o] as str)
+ b=str.buf_with_cap(s.len)
+ decode_into(s,&b)?
  b
+
+/// Appends the bytes from `decode(s)` to a separate buffer. On `badurl`, `dst` keeps its original contents.
+decode_into(s str,dst *str.Buf)!badurl uses alloc:
+ n=s.len
+ // Every escape shrinks three bytes to one, so the appended region always has room.
+ start=dst.len; dst.push(s)
+ i=str.index_of_byte(s,'%') else return
+ o=start+i
+ while i<n:
+  c=s[i]
+  if c=='%':
+   if n-i<3 { dst.truncate(start); fail badurl }
+   hi=_CLS[s[i+1] as uint]-'0'; lo=_CLS[s[i+2] as uint]-'0'
+   if (hi|lo)>15 { dst.truncate(start); fail badurl }
+   c=(hi<<4)|lo; i+=2
+  elif i+1<n&&s[i+1]!='%':
+   count=str.index_of_byte(s[i..],'%')??(n-i)
+   _=bytes.copy_slice(dst[o..],s[i..i+count])
+   i+=count; o+=count; continue
+  dst[o]=c; o++; i++
+ dst.truncate(o)
 
 /// Returns the first raw (undecoded) value for `key` in an `&`-separated query string.
 query_get(query,key str) ?str:
@@ -356,6 +358,12 @@ test "url parse, encode/decode, and query":
  assert(str.starts_with(path,"/files/")&&path.as_str()[7..]==ea)
  da=decode(ea.as_str())?
  assert(da.as_str()==all[..])
+ dst=str.buf_from("k=")
+ for bad in ["a%20b%","a%20b%0G"]:
+  decode_into(bad,&dst) !badurl { assert(dst=="k="); continue }
+  trap()
+ decode_into(ea,&dst)?
+ assert(str.starts_with(dst,"k=")&&dst.as_str()[2..]==all[..])
  ep=encode("plain_unres-09.~")
  assert(ep.as_str()=="plain_unres-09.~")
  dp=decode("plain_unres-09.~")?

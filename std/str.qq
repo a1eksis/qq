@@ -251,11 +251,10 @@ parse_i64(s str) int!badint:
 struct Buf: ptr *byte, len,cap uint
 /// Creates an empty string buffer that allocates on demand.
 buf_new() Buf: Buf{}
-_oom() uses alloc { p=trust { alloc(_U64_MAX) }; assert((p as uint)==0x10) }
 /// Creates an empty buffer with room for `cap` bytes.
 buf_with_cap(cap uint) Buf uses alloc:
  if cap==0: return buf_new()
- if cap>_I64_MAX_U: _oom()
+ if cap>_I64_MAX_U: vec.oom()
  Buf{=ptr=trust { alloc(cap) } cap}
 /// Returns an owned copy of `s` with no spare capacity.
 buf_from(s str) Buf uses alloc:
@@ -264,12 +263,12 @@ buf_from(s str) Buf uses alloc:
  b
 /// Ensures room for `extra` more bytes without changing the length. Growth may move storage.
 Buf.reserve(extra uint) uses alloc:
- if extra>_U64_MAX-len: _oom()
+ if extra>_U64_MAX-len: vec.oom()
  need=len+extra
  if need<=cap: return
  nc=if cap<64: 64 elif cap>_I64_MAX_U: need else: cap*2
  nc max=need
- if nc>_I64_MAX_U: _oom()
+ if nc>_I64_MAX_U: vec.oom()
  if ((ptr as uint)&1)!=0:
   np=trust { alloc(nc) }
   if len>0: trust { memcpy(np,ptr,len) }
@@ -363,7 +362,7 @@ Buf.push_int_fmt(v int,w uint) uses alloc:
 Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem: _append_hex(data,n,false)
 Buf._append_hex(data const *byte,n uint,upper bool) uses alloc mem:
  if n==0: return
- if n>_I64_MAX_U: _oom()
+ if n>_I64_MAX_U: vec.oom()
  assert(len<=cap); if !_can_copy(data,n*2): data=_reserve_src(data,n,n*2)
  digits=if upper: "0123456789ABCDEF" else: "0123456789abcdef"
  str_hex.encode(data,n,ptr+len,digits); len+=n*2
@@ -473,9 +472,9 @@ lines_each(s str,f Fn(str) void):
 join(parts const []str,sep str) Buf uses alloc:
  if parts.len==0: return buf_new()
  gaps=parts.len-1
- if gaps>0&&sep.len>_I64_MAX_U/gaps: _oom()
+ if gaps>0&&sep.len>_I64_MAX_U/gaps: vec.oom()
  tot=gaps*sep.len
- for p in parts { if p.len>_I64_MAX_U-tot: _oom(); tot+=p.len }
+ for p in parts { if p.len>_I64_MAX_U-tot: vec.oom(); tot+=p.len }
  out=buf_with_cap(tot)
  for i,p in parts { if i>0: out.push(sep); out.push(p) }
  out
@@ -488,7 +487,7 @@ replace_all(s,from,to str) Buf uses alloc:
 /// Returns a new buffer containing `n` copies of `s`.
 repeat(s str,n uint) Buf uses alloc:
  if s.len==0||n==0: return buf_new()
- if n>_I64_MAX_U/s.len: _oom()
+ if n>_I64_MAX_U/s.len: vec.oom()
  total=s.len*n; out=buf_with_cap(total); out.push(s)
  // Disjoint prefix copies fit the reserved capacity.
  while out.len<total:

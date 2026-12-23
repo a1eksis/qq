@@ -9,7 +9,9 @@ const _IMAX=0x7fff_ffff_ffff_ffff
 /// Generic dynamic array with bounds-checked access and deterministic element drops.
 struct Vec<T>: ptr *T, len,cap uint
 
-_oom() uses alloc { p=trust { alloc(_UMAX) }; assert((p as uint)==0x10) }
+// Use the allocator's out-of-memory trap for capacity overflows.
+pkg oom() uses alloc { p=trust { alloc(_UMAX) }; assert((p as uint)==0x10) }
+
 /// Create an empty vector without allocating storage.
 new<T>() Vec<T>: Vec<T>{}
 
@@ -24,7 +26,7 @@ from<T>(s const []T) Vec<T> uses alloc:
 with_cap<T>(cap uint) Vec<T> uses alloc:
  if cap==0: return new<T>()
  if T.size==0: return Vec<T>{=cap}
- if cap>(_IMAX/T.size): _oom()
+ if cap>(_IMAX/T.size): oom()
  Vec<T>{ptr=trust { alloc(cap*T.size) as *T } =cap}
 
 /// Creates n zero elements for integers, floats or bool. Other types fail the assertion.
@@ -82,15 +84,15 @@ Vec<T>._grow(need uint) uses alloc:
  nc=if cap<8: 8 elif cap>_IMAX: need else: cap*2
  if nc<need: nc=if need<=(1<<62): 1<<(64-clz(need-1)) else: need
  if T.size==0 { cap=nc; return }
- if nc>(_IMAX/T.size) { if need>(_IMAX/T.size): _oom(); nc=need }
+ if nc>(_IMAX/T.size) { if need>(_IMAX/T.size): oom(); nc=need }
  ptr=trust { realloc(ptr as *byte,nc*T.size) as *T }; cap=nc
 
 /// Reserve room for `extra` more elements without changing `len`. Growth can move storage.
 Vec<T>.reserve(extra uint) uses alloc:
- if extra>_UMAX-len: _oom()
+ if extra>_UMAX-len: oom()
  need=len+extra; if need>cap: _grow(need)
 
-Vec<T>._grow_one() uses alloc { if len==_UMAX: _oom(); _grow(len+1) }
+Vec<T>._grow_one() uses alloc { if len==_UMAX: oom(); _grow(len+1) }
 
 /// Append `val`, transferring any ownership to the vector and growing it if needed.
 Vec<T>.push(val T) uses alloc:

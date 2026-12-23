@@ -36,10 +36,18 @@ _takes_val(valued,name str) bool:
 
 _is_neg_num(s str) bool:
  if !str.is_digit(s[0]): return false
- dots=0
- for c in s[1..]:
-  if c=='.' { dots++; if dots>1: return false }
+ i=1; dots=0; exponent=false
+ while i<s.len:
+  c=s[i]
+  if c=='.'&&!exponent { dots++; if dots>1: return false }
+  elif c in 'e','E':
+   if exponent: return false
+   exponent=true; i++
+   if i<s.len&&s[i] in '+','-': i++
+   if i==s.len||!str.is_digit(s[i]): return false
+   continue
   elif !str.is_digit(c): return false
+  i++
  true
 
 /// From `start`, flags listed in `valued` (e.g. "o,j,out") take the next token unless it is `--`. Any flag accepts `=value`. Repeats keep the last supplied value. A lone `-` is positional.
@@ -195,6 +203,11 @@ test "cli repeated valued and boolean option access":
  a=parse(["qq","-o","first","-o","--"],1,"o")
  assert(a.count("o")==2&&(a.get("o") ?? "")=="first")
  assert((a.get_at("o",0) ?? "")=="first"&&a.get_at("o",1)==none)
+
+test "cli negative exponent positionals and malformed exponent flags":
+ a=parse(["qq","-1e-3","-2.5E+4","-7E2","-3e","-4e+","-5e--6"],1)
+ assert(a.pos_len()==3&&a.pos_at(0)=="-1e-3"&&a.pos_at(1)=="-2.5E+4"&&a.pos_at(2)=="-7E2")
+ assert(a.has("3e")&&a.has("4e+")&&a.has("5e--6"))
 
 test "cli structured option validation":
  a=parse(["qq","--wat","--"],1)

@@ -388,7 +388,7 @@ parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml us
  d
 
 _needs_quote(s str) bool:
- if s.len==0||s[0]==' '||s[s.len - 1]==' ': return true
+ if s.len==0||s[0]==' '||s[s.len - 1]==' '||s=="..."||str.starts_with(s,"... "): return true
  if s in "~","null","Null","NULL","true","True","TRUE","false","False","FALSE": return true
  if ('0'<=s[0]<='9'||s[0] in '+','-','.')&&(yi.parse_int(s,10,true)!=none||yi.parse_f64(s)!=none): return true
  if s.len>=3&&s[0]=='0'&&(s[1]=='x'||s[1]=='o'): return true
@@ -451,8 +451,7 @@ test "yaml 1.2 nested config, block/flow collections, scalars, anchors, and roun
  b.push("    meta: {k: 1, k2: false}\n  - name: db\n    port: 5432\nitems:\n- x\n- y\n")
  b.push("lit: |-\n  line1\n  line2\nkeep: |+\n  hi\n\nfold: >\n  hello\n  world\n\n  para2\n")
  b.push("defaults: &def\n  retries: 3\ncopy: *def\n...\n")
- d=parse(b.as_str())?
- i=0
+ d=parse(b.as_str())?;i=0
  for key,child in d.entries(d.root()):
   assert((d.at(d.root(),i) ??999)==child&&(d.get(d.root(),key) ??999)==child);i++
  assert(i==d.len(d.root())&&d.at(d.root(),i)==none)
@@ -473,11 +472,12 @@ test "yaml 1.2 nested config, block/flow collections, scalars, anchors, and roun
  dumped=d.to_yaml();d2=parse(dumped.as_str())?
  assert((d2.as_int(d2.get_path("server.http.port") ??999) ??0)==8080&&(d2.as_str(d2.get_path("lit") ??999) ??"")=="line1\nline2")
  assert((d2.as_str(d2.get_path("server.http.country") ??999) ??"")=="NO")
- esc=parse("v: \"\\N\\_\\L\\P\"\n")?
- ev=esc.as_str(esc.get_path("v") ??999) ??""
+ for s in ["\"...\"","\"... note\""]:
+  marker=parse(s)?;round=parse(marker.to_yaml().as_str())?
+  assert((round.as_str(round.root()) ??"")==s[1..s.len - 1])
+ esc=parse("v: \"\\N\\_\\L\\P\"\n")?;ev=esc.as_str(esc.get_path("v") ??999) ??""
  want byte[10]=[0xc2,0x85,0xc2,0xa0,0xe2,0x80,0xa8,0xe2,0x80,0xa9]
  assert(ev==want[..] as str)
-
 test "yaml hardened rejection of tabs, bad dedent, duplicates, cycles, and bombs":
  bomb="a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\n"
  deep_seq=str.repeat("- ",128)

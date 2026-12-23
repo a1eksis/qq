@@ -77,6 +77,8 @@ qq test examples/site_audit/main.qq examples/site_audit/audit.qq examples/site_a
 | Compare two text files | [Line diff](diff.qq) trims common ends and finds a shortest edit script. Run without arguments for a demo. With two paths, exit codes are 0 for equal, 1 for different and 2 for an error. |
 | Process a stream | [Frames](frames.qq) handles split headers in a ring buffer. [Logging](logging.qq) recovers after bad JSON lines. |
 | Query JSON and NDJSON | [flexjq](flexjq/README.md) runs `jq`-style filters, parallel NDJSON (`--par`), and safe HTML5 templates with zero `trust` and zero `uses mem`. |
+| Search text recursively | [flexgrep](flexgrep/README.md) scans literal or regex patterns, reports paths with line and column numbers, and skips binary or oversized files. |
+| Count source lines | [flexloc](flexloc/README.md) counts code, comments and blanks across 30 languages with `.gitignore`, type and JSON filters. |
 | Keep a running balance | [Ledger](ledger.qq) posts double-entry transactions with decimal amounts. [Key-value store](kv_demo.qq) compacts and reopens a write-ahead log. |
 | Move work between threads | [Channels](channels.qq) counts bytes and newlines in parallel and prints results in argument order. |
 | Work with network data | [Upload](upload.qq) streams multipart fields into gzip. [TCP echo](tcp_echo.qq) has loopback and cooperative scheduling tests. |

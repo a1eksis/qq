@@ -63,7 +63,7 @@ _scan_literal(path_name,display,needle str,ignore_case,count_mode,files_mode boo
  data=str.buf_new()
  large=_read_open(f,max_bytes,&data) !_: { stats.errors++; return false }
  if large { stats.skipped_large++; return true }
- raw=data.as_str()
+ raw=data
  if str.index_of_byte(raw,0)!=none { stats.skipped_binary++; return true }
  file_hits uint=0
  if (count_mode||files_mode)&&!ignore_case&&str.index_of_byte(needle,'\n')==none:
@@ -102,7 +102,7 @@ _scan_regex(path_name,display str,rx *regex.Regex,count_mode,files_mode bool,max
  data=str.buf_new()
  large=_read_open(f,max_bytes,&data) !_: { stats.errors++; return false }
  if large { stats.skipped_large++; return true }
- raw=data.as_str()
+ raw=data
  if str.index_of_byte(raw,0)!=none { stats.skipped_binary++; return true }
  file_hits uint=0
  line_no=1; start=0
@@ -137,7 +137,7 @@ _run_literal(root,needle str,ignore_case,count_mode,files_mode bool,max_bytes ui
  defer: entries.close()
  for full, kind in entries:
   if kind!=fs.PK_FILE: continue
-  rel=if base.as_str()=="/": full[1..] else: full[base.len+1..]
+  rel=if base=="/": full[1..] else: full[base.len+1..]
   _= _scan_literal(full,rel,needle,ignore_case,count_mode,files_mode,max_bytes,out,stats)
 
 _run_regex(root str,rx *regex.Regex,count_mode,files_mode bool,max_bytes uint,out *str.Buf,stats *RunStats)!io uses io alloc:
@@ -150,7 +150,7 @@ _run_regex(root str,rx *regex.Regex,count_mode,files_mode bool,max_bytes uint,ou
  defer: entries.close()
  for full, kind in entries:
   if kind!=fs.PK_FILE: continue
-  rel=if base.as_str()=="/": full[1..] else: full[base.len+1..]
+  rel=if base=="/": full[1..] else: full[base.len+1..]
   _= _scan_regex(full,rel,rx,count_mode,files_mode,max_bytes,out,stats)
 
 main() int uses io alloc mem:
@@ -192,7 +192,7 @@ main() int uses io alloc mem:
 
 test "literal and regex search preserve line and column records":
  td=fs.temp_dir_new("qq_flexgrep_")?
- root=td.as_str()
+ root=td
  defer: _=fs.remove_all(root)
  p=path.join(root,"sample.txt")
  fs.write_all(p,"alpha\r\nbeta alpha\r\nnone")?
@@ -206,9 +206,9 @@ test "literal and regex search preserve line and column records":
 
 test "binary and size guards skip before matching":
  td=fs.temp_dir_new("qq_flexgrep_")?
- root=td.as_str(); p=path.join(root,"binary.bin"); q=path.join(root,"large.txt")
+ root=td; p=path.join(root,"binary.bin"); q=path.join(root,"large.txt")
  defer: _=fs.remove_all(root)
- raw byte[4]=['x',0,'a','\n']; fs.write_all(p.as_str(),raw[..] as str)?
+ raw byte[4]=['x',0,'a','\n']; fs.write_all(p,raw[..] as str)?
  fs.write_all(q,"needle")?
  out=str.buf_new(); st=RunStats{}
  _= _scan_literal(p,"binary.bin","needle",false,false,false,DEFAULT_MAX_BYTES,&out,&st)
@@ -220,7 +220,7 @@ test "binary and size guards skip before matching":
 
 test "ASCII ignore-case literal and regex search":
  td=fs.temp_dir_new("qq_flexgrep_")?
- root=td.as_str(); p=path.join(root,"case.txt")
+ root=td; p=path.join(root,"case.txt")
  defer: _=fs.remove_all(root)
  fs.write_all(p,"Needle\nordinary NEEDLE\n")?
  out=str.buf_new(); st=RunStats{}
@@ -233,18 +233,18 @@ test "ASCII ignore-case literal and regex search":
 
 test "directory search paths stay relative after redundant components":
  td=fs.temp_dir_new("qq_flexgrep_")?
- root=td.as_str(); nested=path.join(root,"nested")
+ root=td; nested=path.join(root,"nested")
  fs.mkdir_all(nested)?
  p=path.join(root,"sample.txt"); fs.write_all(p,"needle\n")?
  defer: _=fs.remove_all(root)
- weird=f"{nested.as_str()}/../"
+ weird=f"{nested}/../"
  out=str.buf_new(); st=RunStats{}
  _run_literal(weird,"needle",false,false,false,DEFAULT_MAX_BYTES,&out,&st)?
  assert(st.matches==1&&out=="sample.txt:1:1:needle\n")
 
 test "blank lines preserve record numbers around terminal newlines":
  td=fs.temp_dir_new("qq_flexgrep_")?
- root=td.as_str(); p=path.join(root,"blank.txt")
+ root=td; p=path.join(root,"blank.txt")
  defer: _=fs.remove_all(root)
  fs.write_all(p,"\nalpha\n\n")?
  out=str.buf_new(); st=RunStats{}; rx=regex.compile("^$")?
@@ -253,7 +253,7 @@ test "blank lines preserve record numbers around terminal newlines":
 
 test "literal count mode counts each line once and stays line scoped":
  td=fs.temp_dir_new("qq_flexgrep_")?
- root=td.as_str(); p=path.join(root,"count.txt")
+ root=td; p=path.join(root,"count.txt")
  defer: _=fs.remove_all(root)
  fs.write_all(p,"aaa needle needle\r\nneedle\r\nnone\nneedle\r")?
  out=str.buf_new(); st=RunStats{}

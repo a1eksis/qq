@@ -333,18 +333,6 @@ def main(argv: list[str]) -> int:
                     file_result(f"{label}:diff", fa.result(), pa, fd.result(), pd),
                 ])
 
-            # Pre-launch the slowest independent tasks (selfhost builds + consec-1s sleep) at t=0.
-            do_selfhost = args.include_selfhost or (not args.skip_selfhost)
-            selfhost_resolvers: list[Callable[[], list[Row]]] = []
-            if do_selfhost and os.path.isfile(SELFHOST_MAIN):
-                sh_map: dict[str, Callable[[], list[Row]]] = {}
-                for t in ("wasm32", "aarch64", "c11"):
-                    pa, pb = f"{oa}/sh_{t}_alpha", f"{ob}/sh_{t}_beta"
-                    sh_map[t] = submit_files(f"selfhost:{t}:diff", [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pa], pa,
-                                             [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pb], pb, da, db, ea, eb)
-                for t in ("c11", "aarch64", "wasm32"):
-                    selfhost_resolvers.append(sh_map[t])
-
             consec_targets = (
                 ("aarch64", ("-t", "aarch64")),
                 ("x86_64-windows", ("-t", "x86_64-windows")),
@@ -353,23 +341,27 @@ def main(argv: list[str]) -> int:
                 ("native-O3", ("-t", "native", "-O3", "--release")),
             )
 
-            def _run_consec() -> list[Row]:
-                first_futs = {}
-                for lbl, flags in consec_targets:
-                    p = f"{oa}/con_{lbl}"
-                    first_futs[lbl] = (p, pool.submit(run, [qq, "build", *flags, "hello.qq", "-o", p], da, ea))
-                for lbl, (p, fut) in first_futs.items():
-                    fut.result()
-                    if os.path.isfile(p):
-                        os.link(p, f"{p}.ref")  # Keep the old inode to catch in-place writes.
-                time.sleep(1.05)
-                second_futs = {}
-                for lbl, flags in consec_targets:
-                    p = f"{oa}/con_{lbl}"
-                    second_futs[lbl] = (p, pool.submit(run, [qq, "build", *flags, "hello.qq", "-o", p], da, ea))
+            def first_build(label: str, flags: tuple[str, ...]) -> tuple[str, list[str], float]:
+                path = f"{oa}/con_{label}"
+                cmd = [qq, "build", *flags, "hello.qq", "-o", path]
+                run(cmd, da, ea)
+                if os.path.isfile(path):
+                    os.link(path, f"{path}.ref")  # Keep the old inode to catch in-place writes.
+                return path, cmd, time.monotonic()
+
+            # Start the one-second interval early so it overlaps the selfhost builds.
+            first_futs = {label: pool.submit(first_build, label, flags) for label, flags in consec_targets}
+
+            def _resolve_consec() -> list[Row]:
+                # A pool worker waiting for these jobs would deadlock at -j1.
+                first = {label: fut.result() for label, fut in first_futs.items()}
+                remaining = max(end for _, _, end in first.values()) + 1.05 - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                second_futs = {label: (path, pool.submit(run, cmd, da, ea))
+                               for label, (path, cmd, _) in first.items()}
                 out_rows: list[Row] = []
-                for lbl, _ in consec_targets:
-                    p, fut = second_futs[lbl]
+                for lbl, (p, fut) in second_futs.items():
                     ref = f"{p}.ref"
                     r = fut.result()
                     if r.returncode != 0 or not os.path.isfile(ref) or not os.path.isfile(p):
@@ -383,7 +375,16 @@ def main(argv: list[str]) -> int:
                                             f"{len(d1):,} B" if d1 == d2 else diff_summary(d1, d2)))
                 return out_rows
 
-            f_consec = pool.submit(_run_consec)
+            do_selfhost = args.include_selfhost or (not args.skip_selfhost)
+            selfhost_resolvers: list[Callable[[], list[Row]]] = []
+            if do_selfhost and os.path.isfile(SELFHOST_MAIN):
+                sh_map: dict[str, Callable[[], list[Row]]] = {}
+                for t in ("wasm32", "aarch64", "c11"):
+                    pa, pb = f"{oa}/sh_{t}_alpha", f"{ob}/sh_{t}_beta"
+                    sh_map[t] = submit_files(f"selfhost:{t}:diff", [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pa], pa,
+                                             [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pb], pb, da, db, ea, eb)
+                for t in ("c11", "aarch64", "wasm32"):
+                    selfhost_resolvers.append(sh_map[t])
 
             # 1. All 7 direct targets (hello/bare), same & diff basename
             # Schedule native clang builds early (before small direct builds) so clang links overlap with selfhost.
@@ -451,7 +452,7 @@ def main(argv: list[str]) -> int:
             ))
 
             # 3. Consecutive runs 1s apart in Env A (identical output path)
-            resolvers.append(lambda f=f_consec: f.result())
+            resolvers.append(_resolve_consec)
 
             # 4. bin/qq vs direct-backend binary across all 7 direct targets + c11
             if is_exec(qq_direct):

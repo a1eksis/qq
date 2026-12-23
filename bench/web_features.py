@@ -91,6 +91,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "stop": ("web.stop_tones()", "web_stop_tones("),
         "audio": ("_ = web.tone(440, 10)", "web_tone("),
         "webgl": ("_ = webgl.open(web.El{})", "webgl_open("),
+        "uniform": ("v f32[4]; webgl.Context{}.uniform4fv(webgl.Uniform{}, v[..])", "const glF32="),
         "webaudio": ("_ = webaudio.open()", "webaudio_open("),
         "global_message": ("_ = webaudio.Context{}.on_message(|s| {})", "webaudio_context_on_message("),
         "node_message": ("_ = webaudio.Node{}.on_message(|s| {})", "webaudio_node_on_message("),
@@ -159,6 +160,37 @@ main() uses io:
         assert p.returncode == 1 and "qq trap 0x1" in p.stderr, p
 
 
+def check_uniforms(runtime: Path) -> None:
+    subprocess.run(["node", "--input-type=module", "-e", r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const js = readFileSync(process.argv[1]).toString('base64');
+const {createWebImports} = await import('data:text/javascript;base64,' + js);
+const mem = new WebAssembly.Memory({initial:1});
+const calls = [];
+const gl = {uniform4fv: (_, ...args) => calls.push(args), getError: () => 0};
+const body = {getContext: () => gl, addEventListener() {}};
+const {env} = createWebImports({body}, {mem});
+const id = env.webgl_open(env.web_body(), 0, 0);
+const send = (p, n) => env.webgl_uniform4fv(id, 0, p, n);
+for (const pages of [0, 1, 0]) {
+  mem.grow(pages);
+  const end = mem.buffer.byteLength;
+  send(12, 4);
+  send(end-16, 4);
+  send(end, 0);
+  const [[view, start, n], [next, last], [empty, offset]] = calls.splice(0);
+  assert(view instanceof Float32Array && view.buffer === mem.buffer && view === next);
+  assert.deepEqual([start, n, last, empty.length, offset], [3, 4, end/4-4, 0, 0]);
+  for (const [p, count] of [[5, 0], [5, 4], [end-12, 4], [0, -1]]) {
+    send(p, count);
+    assert.equal(env.webgl_get_error(id), 0x0501);
+    assert.equal(calls.length, 0);
+  }
+}
+""", runtime], check=True, timeout=30)
+
+
 def check_mixer(wasm: Path) -> None:
     subprocess.run(["node", "-e", r"""
 const assert = require('node:assert/strict');
@@ -213,6 +245,7 @@ def main() -> None:
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
+            check_uniforms(plain / "graphics/qq_web.js")
             simd = ["--wasm-simd"] if release else []
             subprocess.run([qq, "build", "-t", "wasm32", *mode, *simd, "--verify-output", "--export", "prepare",
                             "--export", "mix", "-o", plain / "mix.wasm", ROOT / "bench/web_mixer.qq"],

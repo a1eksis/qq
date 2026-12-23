@@ -34,13 +34,14 @@ restored() uses io state alloc:
  current.attach_shader(pending_program, vs)
  current.attach_shader(pending_program, fs)
  current.link_program(pending_program)
- assert(current.get_uniform_location(pending_program, "tint").valid())
+ set_tint(current, pending_program)
  status = 3
 
 finished() word uses state: status
 
-// The harness intercepts this call before it reaches the driver.
 offsets() uses io state:
+ upload_vertices(current) // Repeat after the harness grows Wasm memory.
+ // The harness intercepts the copy before it reaches the driver.
  current.copy_buffer_sub_data(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0xfffffff8, 0x80000000, 0xffffffff)
 
 // Exercise the interval between loseContext() and delivery of the loss event.
@@ -113,6 +114,29 @@ check_texture_source(ctx webgl.Context) uses io:
 
 const FRAGMENT = "#version 300 es\nprecision highp float;uniform vec4 tint;out vec4 color;void main(){color=tint;}"
 
+set_tint(ctx webgl.Context, program webgl.Program) uses io alloc:
+ ctx.use_program(program)
+ u = ctx.get_uniform_location(program, "tint")
+ assert(u.valid() && ctx.get_uniform_location(program, "tint").id == u.id)
+ assert(!ctx.get_uniform_location(program, "missing").valid())
+ tint f32[6] = [9.0,1.0,0.0,0.0,1.0,9.0]
+ ctx.uniform4fv(u, tint[1..5])
+ use uv = ctx.get_uniform_json(program, u)
+ assert(uv.as_str() == "[1,0,0,1]")
+
+upload_vertices(ctx webgl.Context) uses io:
+ points f32[8] = [9.0,-1.0,-1.0,0.0,-1.0,0.0,1.0,9.0]
+ ctx.buffer_data(gl.ARRAY_BUFFER, points[1..7], gl.STATIC_DRAW)
+ assert(ctx.get_buffer_parameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) == 24.0)
+ points[3] = 1.0
+ ctx.buffer_sub_data(gl.ARRAY_BUFFER, 8, points[3..4])
+ ctx.buffer_sub_data(gl.ARRAY_BUFFER, 4, points[1..1])
+ back f32[8]
+ ctx.get_buffer_sub_data(gl.ARRAY_BUFFER, 0, back[1..7])
+ ctx.get_buffer_sub_data(gl.ARRAY_BUFFER, 0, back[..0])
+ assert(back[0] == 0.0 && back[7] == 0.0 && ctx.get_error() == gl.NO_ERROR)
+ for i in 1..7: assert(back[i] == points[i])
+
 main() uses io alloc state:
  cv = web.node(web.body(), "canvas", "target")
  ctx = webgl.open_with(cv, webgl.Options{alpha=true preserve_drawing_buffer=true})
@@ -150,15 +174,8 @@ main() uses io alloc state:
  assert(ctx.get_shader_parameter(vs, gl.DELETE_STATUS) == 1)
  ctx.delete_program(shared)
  assert(!ctx.is_shader(vs))
- ctx.use_program(program)
+ set_tint(ctx, program)
  assert(ctx.get_attrib_location(program, "position") == 0)
- u = ctx.get_uniform_location(program, "tint")
- assert(u.valid() && ctx.get_uniform_location(program, "tint").id == u.id)
- assert(!ctx.get_uniform_location(program, "missing").valid())
- tint f32[4] = [1.0,0.0,0.0,1.0]
- ctx.uniform4fv(u, tint[..])
- use uv = ctx.get_uniform_json(program, u)
- assert(uv.as_str() == "[1,0,0,1]")
  vao = ctx.create_vertex_array()
  ctx.bind_vertex_array(vao)
  buf = ctx.create_buffer()
@@ -166,12 +183,7 @@ main() uses io alloc state:
   use label = ctx.label(buf.id)
   assert(label.as_str() == "vertices")
  ctx.bind_buffer(gl.ARRAY_BUFFER, buf)
- points f32[6] = [-1.0,-1.0,1.0,-1.0,0.0,1.0]
- ctx.buffer_data(gl.ARRAY_BUFFER, points[..], gl.STATIC_DRAW)
- assert(ctx.get_buffer_parameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) == 24.0)
- back f32[6]
- ctx.get_buffer_sub_data(gl.ARRAY_BUFFER, 0, back[..])
- for i..6: assert(back[i] == points[i])
+ upload_vertices(ctx)
  ctx.enable_vertex_attrib_array(0)
  ctx.vertex_attrib_pointer(0, 2, gl.FLOAT, false, 0, 0)
  ctx.draw_arrays_instanced(gl.TRIANGLES, 0, 3, 1)

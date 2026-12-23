@@ -295,6 +295,15 @@ main() uses alloc:
     assert report(row)["proved"] == 1
     assert report(row.replace("i+n", "n+i"))["proved"] == 1
     assert report(row.replace(" a=0", " n++\n a=0"))["unresolved_obligations"] == 1
+    pairs = row.replace("x..n", "x..(1+n)/2")
+    assert report(pairs)["proved"] == 2
+    assert report(pairs.replace("x..", "x..="))["unresolved_obligations"] == 1
+    # A nonempty rounded-up pair count implies a nonempty view, even with uint wrap.
+    tail = "struct Size: n uint\ntail(s str,i uint,p Size) byte:\n w=s[i..i+p.n]\n m=(p.n+1)/2\n if m==0: return 0\n k=2*m-1\n k min=p.n-1\n w[k]\n"
+    assert report(tail)["proved"] == 2
+    assert report(tail.replace("p.n+1", "p.n+2"))["unresolved_obligations"] == 1
+    assert report(tail.replace(" m=", " p.n++\n m=", 1))["unresolved_obligations"] == 1
+    assert report("head(s str) byte:\n if (s.len+1)/2==0: return 0\n s[0]\n")["proved"] == 2
     assert report(OWNER)["possible_leaks"] == 0
     assert not run("c", "--warn-leaks", "--json").get("warnings")
     discarded = OWNER.replace("x=Handle", "_=Handle")

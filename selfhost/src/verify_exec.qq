@@ -33,7 +33,12 @@ _exec_assign(v *Ver, e *Env, sa, sb, sc, sln uint) uses alloc:
    if sb == AO_ADD && ty.kind == K_INT && !ty.flag && ty.a == 64 && rv.v.lo == 1 && rv.v.hi == 1 { step_iv(e, lid, v); return }
    if sb == AO_SUB && ty.kind == K_INT && !ty.flag && ty.a == 64 && rv.v.lo >= 1 && lv.lo >= rv.v.hi { step_dec(e, lid, rv.v.lo, rv.v.hi, v); return }
    nv = if bo != 0 && ty.kind == K_INT: v_bin(bo, lv, rv.v, ty.flag, ty.a) elif (sb == AO_MIN || sb == AO_MAX) && ty.kind == K_INT: v_minmax(lv, rv.v, sb == AO_MAX, ty.flag) else: v_for_ty(v.sm, lty)
-   if (sb == AO_MIN || sb == AO_MAX) && ty.kind == K_INT: assign_minmax(e, lid, rv, sb == AO_MAX, ty.flag, nv, v)
+   if (sb == AO_MIN || sb == AO_MAX) && ty.kind == K_INT:
+    assign_minmax(e, lid, rv, sb == AO_MAX, ty.flag, nv, v)
+    if sb == AO_MIN && lty == T_U64:
+     // min preserves the upper bounds of a difference. Only re-read a stable limit.
+     rhs = &v.ctx.exprs[sc]
+     if rhs.kind == EK_BINARY && rhs.a == BO_SUB && v.ctx.exprs[rhs.c].kind == EK_INT && expr_pure(v.ctx, rhs.b): assign_bin_rels(v, e, lid, sc)
    else { ver_forget_loc_fs(v, e, lid, false); env_assign(e, lid, nv); if v.has_smt: ver_pv_kill(v, 1 << lid) }
  elif lk == EK_IDENT && lrk == RK_SELF_FIELD:
   le = if sb != AO_SET: eval_ex(v, e, sa) else: ev_top(); rv = eval_ex(v, e, sc); ty = v.sm.tys[lty]
@@ -119,7 +124,7 @@ _exec_for(v *Ver, e *Env, tail, ir, sfl bool, sa, sb, sc, sd, se, sf, svid, sv2,
   env_set(e, iv, v_u(if iv_mut: 0 else: lo.v.lo, if incl: hi.v.hi else: hi.v.hi - 1))
   if !iv_mut && !slot_mut(v, lo.slot, e.nloc, w, v.addr_mask) && lo.slot != iv: _ = env_add_rel(e, lo.slot, R_LEU, iv)
   if !slot_mut(v, hi.slot, e.nloc, w, v.addr_mask) && hi.slot != iv: _ = env_add_rel(e, iv, if incl: R_LEU else: R_LTU, hi.slot)
-  elif ir && !skip_pre: for_rhs_ub(v, e, &pre, iv, if incl: R_LEU else: R_LTU, sb, w)
+  elif ir && !skip_pre: refine_rhs_ub(v, e, iv, if incl: R_LEU else: R_LTU, sb, w, &pre)
  cands Rel[8]; nc = 0
  imask = if filter == NO && !skip_pre: loop_ind(v, &pre, e, NO, sc, sd, w, cands[..], &nc) else: 0
  for j..nc { if (imask & (1 << j)) != 0: _ = env_add_rel(e, cands[j].a, cands[j].op, cands[j].b) }

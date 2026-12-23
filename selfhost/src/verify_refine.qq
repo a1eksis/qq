@@ -50,10 +50,12 @@ pkg len_of(v *Ver, e *Env, base uint, bt uint, capture bool=false) Ev uses alloc
  if ek == EK_SLICE:
   if width = bk_util.slice_width_expr(v.sm, v.ctx.exprs[base]):
    if v.ctx.exprs[width].kind == EK_INT: return ev_x(v.ctx.exprs[width].ival)
-   // Only bind the local at assignment. A later index expression may change it.
-   if capture && v.ctx.exprs[width].kind == EK_IDENT:
-    w = &v.sm.einfo[width]
-    if w.rk == RK_LOCAL && w.r1 < 64 && (v.addr_mask & (1 << w.r1)) == 0: return ver_eval(v, e, width)
+   // Only bind an unaliased local or its value field when the slice is assigned.
+   if capture:
+    root = width
+    if v.ctx.exprs[width].kind == EK_FIELD && v.sm.einfo[width].rk == RK_FIELD && v.sm.einfo[width].r3 == 0: root = v.ctx.exprs[width].a
+    w = &v.sm.einfo[root]
+    if v.ctx.exprs[root].kind == EK_IDENT && w.rk == RK_LOCAL && w.r1 < 64 && (v.addr_mask & (1 << w.r1)) == 0: return ver_eval(v, e, width)
   op = v.peek; v.peek = true; res = ev_top()
   if bb == NO && bc == NO: res = len_of(v, e, ba, v.sm.einfo[ba].ty)
   elif bb == NO: res = ver_eval(v, e, bc)
@@ -157,24 +159,31 @@ _apply_rhs_ub(v *Ver, e *Env, xsl, rel, op uint, ae, be Ev, chk_m bool, w Walk) 
   if op == BO_AND && be.slot != NO && be.slot != xsl && !(chk_m && slot_mut(v, be.slot, e.nloc, w, v.addr_mask)):
    _ = env_add_rel(e, xsl, rel, be.slot)
 
-_refine_rhs_ub(v *Ver, e *Env, xsl, rel, ye_id uint) uses alloc:
- ex = &v.ctx.exprs[ye_id]; ea = ex.a; eb = ex.b; ec = ex.c
- ty = &v.sm.tys[v.sm.einfo[ye_id].ty]
- if ty.kind != K_INT || ty.flag || ty.a != 64 || !(ea in BO_SUB, BO_SHR, BO_DIV, BO_AND): return
- op = v.peek; v.peek = true
- ae = ver_eval(v, e, eb); be = ver_eval(v, e, ec)
- v.peek = op
- _apply_rhs_ub(v, e, xsl, rel, ea, ae, be, false, Walk{})
+// (n + c) / d <= n whenever c < d, including wrapped addition.
+pkg rounded_limit(v *Ver, e *Env, lhs, rhs, d uint) Ev uses alloc:
+ if v.ctx.exprs[rhs].kind != EK_INT || v.sm.einfo[lhs].ty != T_U64: return ev_top()
+ num = &v.ctx.exprs[lhs]
+ n = lhs
+ if num.kind == EK_BINARY && num.a == BO_ADD:
+  n = num.b; c = num.c
+  if v.ctx.exprs[c].kind != EK_INT { n = num.c; c = num.b }
+  if v.ctx.exprs[c].kind != EK_INT || v.ctx.exprs[c].ival >= d: return ev_top()
+ elif num.kind != EK_IDENT && num.kind != EK_FIELD: return ev_top()
+ if d == 0 || !expr_pure(v.ctx, n): return ev_top()
+ op = v.peek; v.peek = true; base = ver_eval(v, e, n); v.peek = op
+ base
 
-pkg for_rhs_ub(v *Ver, e, pre *Env, xsl, rel, ye_id uint, w Walk) uses alloc:
+pkg refine_rhs_ub(v *Ver, e *Env, xsl, rel, ye_id uint, w Walk, before ?*Env=none) uses alloc:
  if xsl == NO || ye_id == NO || !(rel in R_LTU, R_LEU) || v.ctx.exprs[ye_id].kind != EK_BINARY: return
  ex = &v.ctx.exprs[ye_id]; ea = ex.a; eb = ex.b; ec = ex.c
  ty = &v.sm.tys[v.sm.einfo[ye_id].ty]
  if ty.kind != K_INT || ty.flag || ty.a != 64 || !(ea in BO_SUB, BO_SHR, BO_DIV, BO_AND): return
+ pre = before ?? e
  op = v.peek; v.peek = true
  ae = ver_eval(v, pre, eb); be = ver_eval(v, pre, ec)
  v.peek = op
- _apply_rhs_ub(v, e, xsl, rel, ea, ae, be, true, w)
+ if ea == BO_DIV && ae.slot == NO: ae = rounded_limit(v, pre, eb, ec, be.v.lo)
+ _apply_rhs_ub(v, e, xsl, rel, ea, ae, be, before != none, w)
 
 _refine_sub_gt(v *Ver, e *Env, ex_id uint, k uint) uses alloc:
  if k > 64: return
@@ -185,6 +194,14 @@ _refine_sub_gt(v *Ver, e *Env, ex_id uint, k uint) uses alloc:
  if ae.slot != NO && be.slot != NO && env_check_rel(e, be.slot, R_LEU, ae.slot) == CM_TRUE:
   _ = env_add_rel(e, be.slot, R_LTU, ae.slot)
   if k >= 1: env_add_off(e, be.slot, k, ae.slot, true)
+
+_refine_value(v *Ver, e *Env, id uint, ev Ev, val Val) uses alloc:
+ if ev.slot != NO { env_set(e, ev.slot, v_meet(e.vals[ev.slot], val)); return }
+ if val.lo <= ev.v.lo: return
+ ex = &v.ctx.exprs[id]
+ if ex.kind != EK_BINARY || ex.a != BO_DIV || v.sm.einfo[id].ty != T_U64: return
+ base = rounded_limit(v, e, ex.b, ex.c, v.ctx.exprs[ex.c].ival)
+ if base.slot != NO: env_set(e, base.slot, v_meet(base.v, v_u(val.lo, U64_MAX)))
 
 _refine_cmp(v *Ver, e *Env, op uint, ea uint, eb uint, tr bool) uses alloc:
  if (v.ctx.exprs[ea].kind > EK_DOTIDENT && !expr_pure(v.ctx, ea)) || (v.ctx.exprs[eb].kind > EK_DOTIDENT && !expr_pure(v.ctx, eb)):
@@ -202,13 +219,13 @@ _refine_cmp(v *Ver, e *Env, op uint, ea uint, eb uint, tr bool) uses alloc:
  rel = bo_rel(nop, cs == 1)
  pr = refine_pair(rel, x.v, y.v)
  if !pr.ok { e.dead = true; return }
- if x.slot != NO: env_set(e, x.slot, v_meet(e.vals[x.slot], pr.a))
- if y.slot != NO: env_set(e, y.slot, v_meet(e.vals[y.slot], pr.b))
+ _refine_value(v, e, xe, x, pr.a)
+ _refine_value(v, e, ye, y, pr.b)
  if x.slot != NO && y.slot != NO: _ = env_add_rel(e, x.slot, rel, y.slot)
  if cs == 0:
   if xe != NO && v.ctx.exprs[xe].kind == EK_BINARY: _refine_off(v, e, rel, xe, y)
   if ye != NO && v.ctx.exprs[ye].kind == EK_BINARY:
-   if x.slot != NO && (rel in R_LTU, R_LEU): _refine_rhs_ub(v, e, x.slot, rel, ye)
+   refine_rhs_ub(v, e, x.slot, rel, ye, Walk{})
    if rel == R_NE: _refine_off(v, e, R_NE, ye, x)
    if rel == R_LTU && x.v.lo == x.v.hi: _refine_sub_gt(v, e, ye, x.v.lo)
    elif rel == R_LEU && x.v.lo == x.v.hi && x.v.lo >= 1: _refine_sub_gt(v, e, ye, x.v.lo - 1)

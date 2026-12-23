@@ -6,6 +6,10 @@ use crate::mir::RuntimeFn;
 use crate::span::SourceMap;
 use crate::types::{Effects, FnId, Ty, TyId};
 
+#[cfg(test)]
+#[path = "summary_indirect_tests.rs"]
+mod indirect_tests;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FnSummary {
     pub ret_b: u64,
@@ -15,6 +19,12 @@ pub(crate) struct FnSummary {
     pub close_p: u64,
     pub glob_p: u64,
     pub glob_mut: u64,
+    pub mut_self_fmask: u64,
+    pub mut_p0_fmask: u64,
+    pub ret_p0_fmask: u64,
+    pub scalar_self_fmask: u64,
+    pub ret_self_fmask: u64,
+    pub ret_self_anchor: u64,
     pub is_arena: bool,
     pub ret_all: bool,
     pub glob_all: bool,
@@ -25,6 +35,17 @@ pub(crate) struct StoreEdge {
     pub fid: u32,
     pub dst_slot: u8,
     pub src_slot: u8,
+    pub dst_path: u32,
+    pub src_path: u32,
+    pub borrow_src: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IntraEdge {
+    pub fid: u32,
+    pub dst_fidx: u32,
+    pub src_fidx: u32,
+    pub kind: u8,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -34,6 +55,7 @@ pub(crate) struct Summary {
     pub iface_has: Vec<Vec<bool>>,
     pub iface_stores: Vec<Vec<Vec<StoreEdge>>>,
     pub stores: Vec<StoreEdge>,
+    pub intra_edges: Vec<IntraEdge>,
     // Calls propagate the sorted store prefix completed in the previous round.
     pub(super) indexed_stores: usize,
     fnptr: Vec<FnSummary>,
@@ -48,6 +70,12 @@ fn merge(dst: &mut FnSummary, src: FnSummary) -> bool {
     dst.close_p |= src.close_p;
     dst.glob_p |= src.glob_p;
     dst.glob_mut |= src.glob_mut;
+    dst.mut_self_fmask |= src.mut_self_fmask;
+    dst.mut_p0_fmask |= src.mut_p0_fmask;
+    dst.ret_p0_fmask |= src.ret_p0_fmask;
+    dst.scalar_self_fmask |= src.scalar_self_fmask;
+    dst.ret_self_fmask |= src.ret_self_fmask;
+    dst.ret_self_anchor |= src.ret_self_anchor;
     dst.ret_all |= src.ret_all;
     dst.glob_all |= src.glob_all;
     *dst != old
@@ -78,6 +106,10 @@ fn call_target(c: &Checked, eid: u32) -> Option<(u32, Option<usize>, Option<usiz
         Some(ExprRes::MethodCall { func, .. }) => Some((func.0, None, None)),
         Some(ExprRes::PushFStr { push_fn, .. }) => Some((push_fn.0, None, None)),
         Some(ExprRes::IfaceCall { iface, method, .. }) => Some((u32::MAX, Some(iface.0 as usize), Some(*method))),
+        Some(ExprRes::Local(_) | ExprRes::FieldAccess(..)) => {
+            let Expr::Call { callee, args, .. } = c.program.arena.get_expr(crate::ast::ExprId(eid)).0 else { return None };
+            c.known_fn(*callee, args.len()).map(|fid| (fid.0, None, None))
+        }
         _ => None,
     }
 }
@@ -89,11 +121,19 @@ pub(crate) fn direct_call_id(c: &Checked, eid: u32) -> Option<u32> {
 pub(crate) fn call_store_edges<'a>(c: &Checked, sum: &'a Summary, eid: u32) -> &'a [StoreEdge] {
     let Some((fid, iid, mid)) = call_target(c, eid) else { return &[] };
     if fid != u32::MAX {
-        let start = sum.stores.partition_point(|e| e.fid < fid);
-        let end = sum.stores.partition_point(|e| e.fid <= fid);
-        return &sum.stores[start..end];
+        let stores = &sum.stores[..sum.indexed_stores];
+        let start = stores.partition_point(|e| e.fid < fid);
+        let end = stores.partition_point(|e| e.fid <= fid);
+        return &stores[start..end];
     }
     iid.zip(mid).and_then(|(i, m)| sum.iface_stores.get(i)?.get(m)).map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn call_intra_edges<'a>(c: &Checked, sum: &'a Summary, eid: u32) -> &'a [IntraEdge] {
+    let Some(fid) = direct_call_id(c, eid) else { return &[] };
+    let start = sum.intra_edges.partition_point(|e| e.fid < fid);
+    let end = sum.intra_edges.partition_point(|e| e.fid <= fid);
+    &sum.intra_edges[start..end]
 }
 
 pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
@@ -133,6 +173,19 @@ fn top() -> FnSummary {
     FnSummary { ret_b: u64::MAX, mut_p: u64::MAX, glob_p: u64::MAX, glob_mut: u64::MAX, ..FnSummary::default() }
 }
 
+fn unknown_fnptr_summary(c: &Checked, params: &[TyId]) -> FnSummary {
+    let mut out = FnSummary { glob_mut: 0, ..top() };
+    for (i, &ty) in params.iter().take(63).enumerate() {
+        // Slot 63 also represents every later argument.
+        if i == 62 && params.len() > 63 { break; }
+        let (Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner }) = *c.types.get(ty) else { continue };
+        let external_mut = |t| super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, t, &mut Vec::new());
+        // Keep embedded Cells and external mutable handles conservative.
+        if !external_mut(ty) && !external_mut(inner) { out.mut_p &= !(1 << (i + 1)); }
+    }
+    out
+}
+
 fn interface_impls(c: &Checked) -> Vec<(usize, Vec<FnId>)> {
     let mut out: Vec<_> = c.vtables.iter().map(|(iid, _, fids)| (iid.0 as usize, fids.clone())).collect();
     let mut methods = vec![std::collections::HashMap::new(); c.types.structs.len()];
@@ -161,6 +214,15 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
         for (mid, fid) in fids.iter().enumerate() {
             sum.iface_has[*iid][mid] = true;
             changed |= merge(&mut sum.iface[*iid][mid], sum.fns[fid.0 as usize]);
+            let start = sum.stores.partition_point(|e| e.fid < fid.0);
+            let end = sum.stores.partition_point(|e| e.fid <= fid.0);
+            for edge in &sum.stores[start..end] {
+                let edge = StoreEdge { fid: 0, ..*edge };
+                if !sum.iface_stores[*iid][mid].contains(&edge) {
+                    sum.iface_stores[*iid][mid].push(edge);
+                    changed = true;
+                }
+            }
         }
     }
     for (ti, t) in c.types.tys.iter().enumerate() {
@@ -169,24 +231,24 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
         let mut found = false;
         for fid in fnvals {
             let f = &c.fns[fid.0 as usize];
-            if f.recv.is_some() || f.params.len() != params.len() || f.ret != *ret { continue; }
+            if f.recv.is_some() || f.recv_enum.is_some() || f.params.len() != params.len() || f.ret != *ret
+                || !f.params.iter().zip(params).all(|(p, ty)| c.types.fn_param_accepts(p.1, *ty)) { continue; }
             found = true;
-            let s = FnSummary { close_p: 0, ..sum.fns[fid.0 as usize] };
-            merge(&mut out, s);
+            merge(&mut out, sum.fns[fid.0 as usize]);
         }
-        if !found { out = FnSummary { glob_mut: 0, ..top() }; }
+        if !found { out = unknown_fnptr_summary(c, params); }
         changed |= merge(&mut sum.fnptr[ti], out);
     }
     changed
 }
 
-pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap) -> Summary {
+pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap, facts: &super::Facts) -> Summary {
     let mut sum = Summary {
         fns: c.fns.iter().map(|f| FnSummary { is_arena: is_arena_receiver(c, f), ..FnSummary::default() }).collect(),
         iface: c.types.ifaces.iter().map(|i| vec![FnSummary::default(); i.methods.len()]).collect(),
         iface_has: c.types.ifaces.iter().map(|i| vec![false; i.methods.len()]).collect(),
         iface_stores: c.types.ifaces.iter().map(|i| vec![Vec::new(); i.methods.len()]).collect(),
-        stores: Vec::new(), indexed_stores: 0, fnptr: vec![FnSummary::default(); c.types.tys.len()],
+        stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0, fnptr: vec![FnSummary::default(); c.types.tys.len()],
     };
     let impls = interface_impls(c);
     for (iid, fids) in &impls {
@@ -203,23 +265,16 @@ pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap) -> Summary {
             let helper = c.drops.helpers.get(fid);
             if body.is_empty() && helper.is_none() { continue; }
             let sig = &c.fns[fid.0 as usize];
-            let old_len = sum.stores.len();
+            let old_len = (sum.stores.len(), sum.intra_edges.len());
             let ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
-                else { super::summary_ast::scan_ast(c, &mut sum, sig, body) };
-            changed |= merge(&mut sum.fns[fid.0 as usize], ast) || sum.stores.len() != old_len;
+                else { super::summary_ast::scan_ast(c, &mut sum, facts, sig, body) };
+            changed |= merge(&mut sum.fns[fid.0 as usize], ast) || (sum.stores.len(), sum.intra_edges.len()) != old_len;
         }
         sum.stores.sort_by_key(|e| e.fid);
         sum.indexed_stores = sum.stores.len();
         changed |= update_indirect(c, &mut sum, &impls, &fnvals);
         if !changed { break; }
     }
-    for (iid, fids) in &impls {
-        for (mid, fid) in fids.iter().enumerate() {
-            for edge in sum.stores.iter().filter(|e| e.fid == fid.0) {
-                let edge = StoreEdge { fid: 0, ..*edge };
-                if !sum.iface_stores[*iid][mid].contains(&edge) { sum.iface_stores[*iid][mid].push(edge); }
-            }
-        }
-    }
+    sum.intra_edges.sort_by_key(|e| e.fid);
     sum
 }

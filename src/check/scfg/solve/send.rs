@@ -60,13 +60,13 @@ fn par_fn(c: &Checked, facts: &Facts, fid: FnId, call: Option<ExprId>) -> bool {
     let f = &c.fns[fid.0 as usize];
     let module = safety_util::std_short_name(&c.program.modules, f.module);
     let name = f.name.split('$').next().unwrap_or(&f.name);
-    let args = call.and_then(|eid| match c.program.arena.get_expr(eid).0 { Expr::Call { args, .. } => Some(args.as_slice()), _ => None });
+    let args = call.map(|eid| super::super::args::actual_args(c, eid.0));
     let subst = c.thread_substs.get(&fid);
     if module == Some("sync") {
         if name == "chan" && let Some(subst) = subst {
             return subst.values().any(|t| !send_ty(c, *t) || check_ty(c, facts, *t, 1, &mut Vec::new()));
         }
-        return matches!(name, "send" | "try_send") && args.is_some_and(|args| args.iter().any(|a| !send_ty(c, c.ty_of(a.value))));
+        return matches!(name, "send" | "try_send") && args.is_some_and(|mut args| args.any(|a| !send_ty(c, c.ty_of(a.expr))));
     }
     if module != Some("par") || !matches!(name, "go" | "go_void" | "spawn" | "pool_submit" | "pool_spawn" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot") { return false; }
     let Some(subst) = subst else { return false };
@@ -75,12 +75,12 @@ fn par_fn(c: &Checked, facts: &Facts, fid: FnId, call: Option<ExprId>) -> bool {
         !send_ty(c, *ty) || check_ty(c, facts, *ty, if shared { 3 } else { 2 }, &mut Vec::new())
     }) { return true; }
     if c.globals.is_empty() || !matches!(name, "go" | "go_void" | "pool_submit" | "for_each" | "map" | "reduce" | "join" | "join2") { return false; }
-    if let (Some(eid), Some(args)) = (call, args) {
-        args.iter().enumerate().any(|(i, a)| {
-            let pi = c.call_arg_order.get(&eid).and_then(|v| v.get(i)).copied().unwrap_or(i);
+    if let Some(args) = args {
+        args.enumerate().any(|(i, a)| {
+            let pi = a.param.unwrap_or(i);
             let Some((_, pt, _)) = f.params.get(pi) else { return false };
             if !matches!(c.types.get(*pt), Ty::FnPtr { .. }) { return false; }
-            match c.expr_res.get(&a.value) { Some(ExprRes::FnVal(fid)) => uses_state(c, *fid), _ => fnptr_state(c, *pt) }
+            match c.expr_res.get(&a.expr) { Some(ExprRes::FnVal(fid)) => uses_state(c, *fid), _ => fnptr_state(c, *pt) }
         })
     } else { f.params.iter().any(|(_, t, _)| matches!(c.types.get(*t), Ty::FnPtr { .. }) && fnptr_state(c, *t)) }
 }

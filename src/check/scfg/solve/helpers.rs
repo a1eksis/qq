@@ -3,12 +3,24 @@ use super::*;
 pub(super) fn root_kind(k: u64) -> u8 { ((k >> 56) & 0xff) as u8 }
 pub(super) fn root_only(k: u64) -> u64 { k & 0xff00_0000_00ff_ffff }
 pub(super) fn field_tag(k: u64) -> u64 { (k >> 24) & 0x0fff_ffff }
+pub(super) fn invalidated(dep: Dep, target: u64) -> bool {
+    if !overlap(dep.target, target) { return false; }
+    // An address remains valid when a strictly nested field changes.
+    !(dep.address && (dep.target | target) & (1 << 52) == 0
+        && field_tag(target) > field_tag(dep.target))
+}
 pub(super) fn overlap(a: u64, b: u64) -> bool {
     if a == u64::MAX || b == u64::MAX { return false; }
     if a == b { return true; }
     if root_only(a) != root_only(b) { return false; }
     let (fa, fb) = (field_tag(a), field_tag(b));
-    fa == 0 || fb == 0 || ((a >> 52) & 1) != 0 || ((b >> 52) & 1) != 0 || fa == fb
+    // Field digits are 1..31. Wider digits and wrapped paths carry bit 52.
+    let prefix = |parent, mut child| {
+        while child > parent { child = (child - 1) / 31; }
+        child == parent
+    };
+    fa == 0 || fb == 0 || ((a >> 52) & 1) != 0 || ((b >> 52) & 1) != 0
+        || prefix(fa, fb) || prefix(fb, fa)
 }
 pub(super) fn place_key(cfg: &Scfg, pid: u32) -> u64 {
     let Some(p) = cfg.places.get(pid as usize) else { return u64::MAX };
@@ -20,7 +32,11 @@ pub(super) fn place_key(cfg: &Scfg, pid: u32) -> u64 {
     let mut deref = false;
     for pr in &cfg.projections[start..end] {
         match pr.kind {
-            SC_PROJ_FIELD => tag = tag.wrapping_mul(31).wrapping_add(pr.value as u64 + 1) & 0x0fff_ffff,
+            SC_PROJ_FIELD => {
+                let next = tag * 31 + pr.value as u64 + 1;
+                deref |= pr.value >= 31 || next > 0x0fff_ffff;
+                tag = next & 0x0fff_ffff;
+            }
             SC_PROJ_INDEX => break,
             SC_PROJ_DEREF => deref = true,
             _ => {}
@@ -32,10 +48,30 @@ pub(super) fn root_key(cfg: &Scfg, pid: u32) -> u64 {
     cfg.places.get(pid as usize).map_or(u64::MAX, |p| ((p.root_kind as u64) << 56) | (p.root as u64 & 0x00ff_ffff))
 }
 pub(super) fn local_temp(k: u64) -> bool { matches!(root_kind(k), SC_ROOT_LOCAL | SC_ROOT_TEMP) }
+pub(super) fn compose_field(base: u64, field: u64) -> u64 {
+    if base == u64::MAX { return base; }
+    let next = field_tag(base).saturating_mul(31).saturating_add(field).saturating_add(1);
+    let conservative = next > 0x0fff_ffff || field >= 31;
+    root_only(base) | ((next & 0x0fff_ffff) << 24) | (base & (1 << 52)) | (u64::from(conservative) << 52)
+}
 pub(super) fn copy_dep_place(place: u64, dst: u64, src: u64) -> Option<u64> {
     if place == src { return Some(dst); }
-    (src == root_only(src) && dst == root_only(dst) && root_only(place) == src)
-        .then_some((place & !0xff00_0000_00ff_ffff) | dst)
+    if root_only(place) != root_only(src) { return None; }
+    let (source, target, projected) = (field_tag(src), field_tag(dst), field_tag(place));
+    if source == 0 && target == 0 {
+        return Some((place & !0xff00_0000_00ff_ffff) | root_only(dst) | (dst & (1 << 52)));
+    }
+    // Recover every representable suffix. Uncertain paths retain a root dependency.
+    if (place | src) & (1 << 52) != 0 { return Some(dst | (1 << 52)); }
+    let (mut tag, mut len) = (projected, 0);
+    let mut suffix = [0; 6];
+    while tag > source {
+        suffix[len] = (tag - 1) % 31;
+        tag = (tag - 1) / 31;
+        len += 1;
+    }
+    if tag != source { return None; }
+    Some(suffix[..len].iter().rev().fold(dst, |key, &field| compose_field(key, field)))
 }
 pub(super) fn unpack_ty(c: &Checked, op: ScfgOp) -> Option<crate::types::TyId> {
     let Ty::Struct(s) = c.types.get(c.ty_of(ExprId(op.origin_expr))) else { return None };
@@ -81,11 +117,61 @@ pub(super) fn arena_ty(c: &Checked, ty: crate::types::TyId) -> bool {
     c.program.modules.get(s.module).is_some_and(|m| (s.name == "Pool" && m.name == "pool") || (s.name == "Arena" && m.is_std && m.name == "mem"))
 }
 pub(super) fn byte_buffer_method(c: &Checked, recv: ExprId) -> bool {
-    let ty = c.ty_of(recv);
-    matches!(c.types.get(ty), Ty::Struct(s) if c.types.structs.get(s.0 as usize).is_some_and(|s| matches!(s.name.as_str(), "Buf" | "Builder")))
-        || c.vec_buf_elem(ty).is_some_and(|(_, _, elem)| elem == c.types.u8_)
+    c.vec_buf_elem(c.ty_of(recv)).is_some_and(|(_, _, elem)| elem == c.types.u8_)
 }
 
 pub(super) fn single_deref(cfg: &Scfg, pid: u32) -> bool {
     cfg.places.get(pid as usize).is_some_and(|p| p.projection_len == 1 && cfg.projections.get(p.projection_start as usize).is_some_and(|q| q.kind == SC_PROJ_DEREF))
+}
+
+pub(super) fn check_descendant_read(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
+    if !emit_it || st.trust != 0 { return; }
+    // check_read already classified the value itself, including any owner close.
+    if let Some(d) = st.source_deps(key).find(|d| d.generation != 0 && d.place != key && root_only(d.place) == key) {
+        let invalidation = event(&st.inval, root_only(d.target)).map_or(span, |i| st.inval[i].span);
+        emit(out, diag(DIAG_VIEW_MUT, cfg, d.place, span, d.origin, invalidation));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_paths_keep_ancestors_and_conservative_overflow() {
+        let root = (SC_ROOT_LOCAL as u64) << 56;
+        let a = compose_field(root, 0);
+        let b = compose_field(root, 1);
+        let deep = compose_field(compose_field(a, 3), 5);
+        assert!(overlap(a, deep) && overlap(deep, a));
+        assert!(!overlap(b, deep));
+        assert!(overlap(a, compose_field(root, 31)));
+        let mut wrapped = root;
+        for _ in 0..7 { wrapped = compose_field(wrapped, 30); }
+        assert_ne!(wrapped & (1 << 52), 0);
+        assert!(overlap(wrapped, b));
+        let dst = root + 1;
+        assert_eq!(copy_dep_place(deep, dst, a), Some(compose_field(compose_field(dst, 3), 5)));
+        assert_eq!(copy_dep_place(deep, dst | (1 << 52), root), Some((deep & !0xff00_0000_00ff_ffff) | dst | (1 << 52)));
+        assert_eq!(copy_dep_place(compose_field(wrapped, 0), dst, wrapped), Some(dst | (1 << 52)));
+        assert!(copy_dep_place(deep, dst, b).is_none());
+        let mut st = State::default();
+        let _ = add_dep(&mut st, Dep { place: compose_field(wrapped, 0), target: root + 2, ..Dep::default() });
+        st.copy_deps(dst, wrapped);
+        assert!(st.deps.iter().any(|d| d.place == dst && d.target == root + 2 && d.kind == 1));
+    }
+
+    #[test]
+    fn mixed_address_and_content_paths_keep_invalidation() {
+        let root = (SC_ROOT_LOCAL as u64) << 56;
+        let dep = Dep { place: root + 1, target: root, address: true, ..Dep::default() };
+        let field = compose_field(root, 0);
+        assert!(!invalidated(dep, field));
+        assert!(invalidated(dep, root));
+        assert!(invalidated(dep, compose_field(root, 31)));
+        let mut st = State::default();
+        let _ = add_dep(&mut st, dep);
+        let _ = add_dep(&mut st, Dep { address: false, ..dep });
+        assert!(invalidated(st.deps[0], field));
+    }
 }

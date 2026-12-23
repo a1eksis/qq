@@ -245,6 +245,7 @@ pub struct Checked {
     pub expr_ty: HashMap<ExprId, TyId>,
     pub expr_err: HashMap<ExprId, ErrSet>,
     pub expr_res: HashMap<ExprId, ExprRes>,
+    fn_values: locals::FnValues,
     pub call_arg_order: HashMap<ExprId, Vec<usize>>,
     /// Per-statement resolved variable type (for `DeclVar`, `ForRange`, `ForIter`, `If`, `While`, `UseBind`).
     pub stmt_var_ty: HashMap<StmtId, TyId>,

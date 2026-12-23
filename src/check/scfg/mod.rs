@@ -1,5 +1,6 @@
 //! Typed inputs, places and call operands for the shadow Safety CFG.
 mod ir;
+mod args;
 mod lower;
 mod cleanup;
 mod summary;
@@ -237,9 +238,31 @@ impl<'a> Walker<'a> {
         if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP)
             && value != SC_NO { value } else { place }
     }
+    fn address_place(&mut self, id: ExprId, fallback: u32, depth: u8) -> u32 {
+        if depth >= 64 { self.cfg.failed = true; return fallback; }
+        let place = self.place(id);
+        if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind != SC_ROOT_TEMP) { return place; }
+        match self.expr(id) {
+            Expr::Field { base, .. } => {
+                let p = self.address_place(*base, fallback, depth + 1);
+                let field = match self.c.expr_res.get(&id) { Some(ExprRes::FieldAccess(_, i)) => *i as u32, _ => 0 };
+                self.project(p, SC_PROJ_FIELD, field, id)
+            }
+            Expr::Index { base, idx, .. } => {
+                let p = self.address_place(*base, fallback, depth + 1);
+                self.project(p, SC_PROJ_INDEX, idx.0, id)
+            }
+            Expr::Deref(base) => {
+                let p = self.address_place(*base, fallback, depth + 1);
+                self.project(p, SC_PROJ_DEREF, 0, id)
+            }
+            _ => self.cfg.ops.iter().rev().find(|o| o.origin_expr == id.0 && o.dst != SC_NO
+                && matches!(o.kind, SC_ASSIGN | SC_MOVE | SC_COPY | SC_BORROW | SC_CALL | SC_UNINIT)).map_or(fallback, |o| o.dst),
+        }
+    }
     fn source_place(&mut self, id: ExprId, value: u32) -> u32 {
         match self.expr(id) {
-            Expr::Ident(_) | Expr::Field { .. } | Expr::Deref(_) | Expr::Index { .. } => self.place(id),
+            Expr::Ident(_) | Expr::Field { .. } | Expr::Deref(_) | Expr::Index { .. } => self.bind_temp(id, value),
             _ => value,
         }
     }
@@ -297,45 +320,16 @@ impl Walker<'_> {
         val
     }
 
-    fn arguments(&mut self, id: ExprId, args: &[CallArg]) -> (u32, u32) {
-        let sig = match summary::resolved_call(self.c, id.0) {
-            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }
-                | ExprRes::PushFStr { push_fn: f, .. }) => self.c.fns.get(f.0 as usize),
-            _ => None,
-        };
-        let order = self.c.call_arg_order.get(&id);
-        let index = |i, arg: &CallArg| arg.name.as_ref().map_or(Some(i), |name|
-            sig.and_then(|f| f.params.iter().position(|p| p.0 == *name)));
-        let supplied = |pi| order.map_or(pi < args.len(), |v| v.contains(&pi));
-        let defaults = sig.map_or(0, |f| (0..f.params.len()).filter(|&pi| !supplied(pi) && f.default_of(pi).is_some()).count());
-        // Invalid mappings keep explicit evaluation and leave defaults unmaterialized.
-        let valid = defaults == 0 || sig.is_some_and(|f| {
-            let mut used = vec![false; f.params.len()];
-            args.iter().enumerate().all(|(i, arg)| {
-                index(i, arg).is_some_and(|pi| pi < used.len() && !std::mem::replace(&mut used[pi], true))
-            }) && used.iter().enumerate().all(|(pi, &used)| used || f.default_of(pi).is_some())
-        });
-        let defaults = if valid { defaults } else { 0 };
-        let n = args.len() + defaults;
+    fn arguments(&mut self, id: ExprId) -> (u32, u32) {
+        let args = args::actual_args(self.c, id.0);
+        let n = args.len();
         let start = self.cfg.values.len();
         self.cfg.values.resize(start + n, SC_NO);
-        for (i, a) in args.iter().enumerate() {
-            let pi = index(i, a);
-            let ty = sig.and_then(|f| f.params.get(pi?)).map(|p| p.1);
-            self.cfg.values[start + i] = self.argument(a.value, pi.unwrap_or(i), ty);
+        for (i, arg) in args.enumerate() {
+            let ty = args::parameter_ty(self.c, id.0, arg.param);
+            self.cfg.values[start + i] = self.argument(arg.expr, arg.param.unwrap_or(i), ty);
         }
-        // Selfhost materializes missing defaults in declaration order after explicit arguments.
-        let mut count = args.len();
-        if let Some(f) = sig && count < n {
-            for (pi, param) in f.params.iter().enumerate() {
-                if supplied(pi) { continue; }
-                if let Some(e) = f.default_of(pi) {
-                    self.cfg.values[start + count] = self.argument(e, pi, Some(param.1));
-                    count += 1;
-                }
-            }
-        }
-        (start as u32, count as u32)
+        (start as u32, n as u32)
     }
 
     fn receiver(&mut self, base: ExprId) -> u32 {
@@ -358,17 +352,19 @@ impl Walker<'_> {
             && self.c.fns.get(f.0 as usize).is_some_and(|f| f.recv.is_some() || f.recv_enum.is_some())
         { place = self.root(SC_ROOT_PARAM, 0); }
         let cal = self.expr_value(callee);
-        let (start, n) = self.arguments(id, args);
+        let (start, n) = self.arguments(id);
         let dst = self.temp();
-        if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP) { place = cal; }
+        if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP)
+            || (place == SC_NO && recv.is_some() && matches!(summary::resolved_call(self.c, id.0),
+                Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))) { place = cal; }
         let call = match name {
             "close" | "drop_val" => {
                 let p = if let Some(base) = recv {
-                    self.place(base)
-                } else if let Some(a) = args.first() {
-                    match self.expr(a.value) {
-                        Expr::AddrOf(x) => self.place(*x),
-                        _ => self.source_place(a.value, self.cfg.values[start as usize]),
+                    self.bind_temp(base, cal)
+                } else if let Some(a) = args::actual_args(self.c, id.0).next() {
+                    match self.expr(a.expr) {
+                        Expr::AddrOf(x) => self.bind_temp(*x, self.cfg.values[start as usize]),
+                        _ => self.source_place(a.expr, self.cfg.values[start as usize]),
                     }
                 } else { cal };
                 op(SC_CLOSE).data(dst, p, p).aux(SC_NO)
@@ -407,8 +403,11 @@ impl Walker<'_> {
             self.expr_op(value, op(SC_BORROW).data(d, val, p).flag(true));
         } else {
             let moved = ty.is_some_and(|t| self.facts.owns(t));
-            let d = self.next_generation(dst, src, moved);
-            self.expr_op(value, op(if moved { SC_MOVE } else { SC_COPY }).data(d, src, SC_NO));
+            if moved && self.cfg.places.get(src as usize).is_none_or(|p| p.root_kind == SC_ROOT_TEMP)
+                && let Some(i) = self.temp_drops.iter().position(|&p| p == val) { self.temp_drops.swap_remove(i); }
+            let source = if moved { src } else { val };
+            let d = self.next_generation(dst, source, moved);
+            self.expr_op(value, op(if moved { SC_MOVE } else { SC_COPY }).data(d, source, SC_NO));
         }
     }
 }

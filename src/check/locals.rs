@@ -2,10 +2,11 @@
 // and suggestions. A bucket links its entries newest first using slot numbers.
 use super::collect::Checker;
 use super::fx::{BindingKind, FnCtx, FxHasher, FxMap, FxSet, NO_TY, ScopeBinding};
-use super::ExprRes;
+use super::{Checked, ExprRes, FnSig};
 use crate::ast::{Arena, Expr, ExprId};
 use crate::types::{FnId, Ty, TyId};
 use std::hash::Hasher;
+use std::collections::HashMap;
 
 const LINEAR_LIMIT: usize = 16;
 
@@ -20,6 +21,15 @@ pub(super) struct FnValues {
 }
 
 impl FnValues {
+    fn known_fn(&self, expr_res: &HashMap<ExprId, ExprRes>, fns: &[FnSig], callee: ExprId, nargs: usize) -> Option<FnId> {
+        if nargs >= 64 { return None; }
+        let target = self.target(callee)?;
+        let &ExprRes::FnVal(f) = expr_res.get(&target)? else { return None };
+        let sig = &fns[f.0 as usize];
+        (sig.recv.is_none() && sig.recv_enum.is_none() && !sig.fallible && sig.errs.is_empty()
+            && sig.params.len() == nargs).then_some(f)
+    }
+
     pub fn retire(&mut self, kind: BindingKind) {
         if let BindingKind::FnValue(init) = kind { self.retired.insert(init); }
     }
@@ -124,12 +134,13 @@ impl Checker<'_> {
     }
 
     pub(super) fn known_fn(&self, callee: ExprId, nargs: usize) -> Option<FnId> {
-        if nargs >= 64 { return None; }
-        let target = self.fn_values.target(callee)?;
-        let &ExprRes::FnVal(f) = self.expr_res.get(&target)? else { return None };
-        let sig = &self.fns[f.0 as usize];
-        (sig.recv.is_none() && sig.recv_enum.is_none() && !sig.fallible && sig.errs.is_empty()
-            && sig.params.len() == nargs).then_some(f)
+        self.fn_values.known_fn(&self.expr_res, &self.fns, callee, nargs)
+    }
+}
+
+impl Checked {
+    pub(super) fn known_fn(&self, callee: ExprId, nargs: usize) -> Option<FnId> {
+        self.fn_values.known_fn(&self.expr_res, &self.fns, callee, nargs)
     }
 }
 

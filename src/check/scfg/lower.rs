@@ -78,7 +78,8 @@ impl<'a> Walker<'a> {
             Expr::AddrOf(inner) | Expr::Cast { inner, .. } => {
                 let a = self.expr_value(inner);
                 if matches!(e, Expr::AddrOf(_)) || self.view_target(inner, self.c.ty_of(id)) {
-                    op(SC_BORROW).data(dst, a, self.place(inner)).flag(true)
+                    let p = if matches!(e, Expr::AddrOf(_)) { self.address_place(inner, a, 0) } else { self.bind_temp(inner, a) };
+                    op(SC_BORROW).data(dst, a, p).flag(true)
                 } else { assign.data(dst, a, SC_NO) }
             }
             Expr::StructLit { ref fields, .. } => {
@@ -88,8 +89,8 @@ impl<'a> Walker<'a> {
                     _ => &[],
                 };
                 for (i, f) in fields.iter().enumerate() {
-                    let field = match &f.name { Some(n) => fs.iter().find(|v| v.name == *n), None => fs.get(i) };
-                    self.init_value(id, dst, i, f.value, field.map(|f| f.ty));
+                    let index = f.name.as_ref().and_then(|n| fs.iter().position(|v| v.name == *n)).unwrap_or(i);
+                    self.init_value(id, dst, index, f.value, fs.get(index).map(|f| f.ty));
                 }
                 if self.facts.send(ty) {
                     self.expr_op(id, op(SC_CHECK_SEND).sub(2).data(SC_NO, dst, SC_NO).aux(ty.0));
@@ -206,7 +207,7 @@ impl<'a> Walker<'a> {
         }
         self.block = no;
         self.tail(parts.else_body, dst, origin);
-        self.expr_goto(join, origin);
+        if no != join { self.expr_goto(join, origin); }
         self.block = join;
         dst
     }
@@ -254,7 +255,7 @@ impl<'a> Walker<'a> {
         let ty = self.c.ty_of(lhs);
         let view = self.view_target(rhs, ty);
         let moved = !view && mode == AssignOp::Set && self.facts.owns(self.c.ty_of(rhs));
-        let p = if view { self.bind_temp(rhs, val) } else { self.source_place(rhs, val) };
+        let p = if view { self.bind_temp(rhs, val) } else if moved { self.source_place(rhs, val) } else { val };
         let d = self.next_generation(dst, p, moved);
         let k = if view { SC_BORROW } else if moved { SC_MOVE } else { SC_ASSIGN };
         self.stmt_op(sid, op(k).sub(op_code(mode)).data(d, if view { val } else { p }, if view { p } else { d }).flag(view));
@@ -275,7 +276,7 @@ impl<'a> Walker<'a> {
                 self.stmt_op(sid, op(SC_BORROW).data(p, val, source).flag(true));
             } else {
                 let moved = managed || self.facts.owns(ty);
-                let source = self.source_place(v, val);
+                let source = if moved { self.source_place(v, val) } else { val };
                 p = self.next_generation(p, source, moved);
                 if moved { keep = val; }
                 self.stmt_op(sid, op(if moved { SC_MOVE } else { SC_COPY }).data(p, source, p));
@@ -362,7 +363,7 @@ impl<'a> Walker<'a> {
         if let Some(e) = value {
             if self.view_target(e, self.sig.ret) {
                 let dst = self.temp();
-                let p = self.place(e);
+                let p = self.bind_temp(e, v);
                 self.expr_op(e, op(SC_BORROW).data(dst, v, p).flag(true));
                 v = dst;
             } else if matches!(self.expr(e), Expr::Ident(_)) { skip = self.place(e); }

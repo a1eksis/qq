@@ -1,0 +1,122 @@
+//! Separate receiver backing lifetimes from field mutation epochs.
+use super::*;
+
+pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, summary: super::super::super::summary::FnSummary, op: ScfgOp, dst: u64) -> bool {
+    if summary.ret_self_fmask == 0 || summary.ret_self_fmask & (1 << 63) != 0 { return false; }
+    let Some(expression) = receiver(c, op) else { return false; };
+    let ty = match *c.types.get(c.ty_of(expression)) { Ty::Ptr { inner, .. } => inner, _ => c.ty_of(expression) };
+    let Ty::Struct(sid) = c.types.get(ty) else { return false; };
+    if facts.owns(ty) { return false; }
+    let fields = &c.types.structs[sid.0 as usize].fields;
+    let mut pending = Vec::new();
+    for root in receiver_keys(c, cfg, st, op) {
+        for i in 0..63 {
+            if summary.ret_self_fmask & (1 << i) == 0 || i >= fields.len() { continue; }
+            let key = compose_field(root, i as u64);
+            let mut copied = false;
+            for d in &st.deps {
+                if copy_dep_place(d.place, dst, key).is_some() && d.target != dst {
+                    pending.push(Dep { place: dst, address: false, ..*d });
+                    copied = true;
+                }
+            }
+            if !copied {
+                // Root summaries provide conservative content when field paths are unavailable.
+                pending.extend(st.deps.iter().copied().filter(|d| d.place == root && !d.address && d.target != dst)
+                    .map(|d| Dep { place: dst, address: false, ..d }));
+            }
+            let lifetime = summary.ret_self_anchor & (1 << i) != 0;
+            pending.push(Dep { place: dst, target: key, origin: op.span, epoch: !lifetime, ..Dep::default() });
+        }
+    }
+    for dep in pending { let _ = add_dep(st, dep); }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tests::findings;
+
+    const CURSOR: &str = "struct Cursor: src str,pos uint\nCursor.next() str { t=src[pos..pos+1]; pos++; t }\nCursor.reset(clear bool) { if clear { src=\"\" }; pos=0 }\nCursor.bits() uint { pos++; popcnt(clear()) }\nCursor.clear() uint { src=\"\"; 0 }\n";
+
+    #[test]
+    fn receiver_descriptor_epochs_track_writes_without_extending_lifetimes() {
+        for write in ["p.src=\"ab\"", "p=Cursor{src=\"ab\"}", "p.reset(true)", "_=p.bits()"] {
+            let source = format!("{CURSOR}f() uint {{ p=Cursor{{src=\"qx\"}}; a=p.next(); {write}; a.len }}\n");
+            assert!(findings(&source).iter().any(|d| d.kind == DIAG_VIEW_MUT), "{source}");
+        }
+        let scalar = "struct R: n uint\nR.ptr() *uint: &n\nR.set(): n=3\nf() uint { r=R{1}; p=r.ptr(); r.set(); *p }\n";
+        assert!(findings(scalar).iter().any(|d| d.kind == DIAG_VIEW_MUT));
+        let scalar = "struct R: n uint\nR.ptr() *uint: &n\nf() uint { r=R{1}; p=r.ptr(); r.n=3; *p }\n";
+        assert!(findings(scalar).iter().any(|d| d.kind == DIAG_VIEW_MUT));
+        let source = format!("{CURSOR}f(input str) str {{ p=Cursor{{src=input}}; a=p.next(); _=p.next(); p.pos=0; a }}\n");
+        assert!(findings(&source).is_empty(), "{source}");
+    }
+
+    #[test]
+    fn selected_receiver_fields_preserve_backing_and_inline_storage() {
+        let decl = "struct Record: spare []uint,src []uint\nRecord.view() []uint: src\n";
+        let source = format!("{decl}f(input []uint) []uint {{ a=[1,2]; r=Record{{a[:] input}}; r.view() }}\n");
+        assert!(findings(&source).is_empty(), "{source}");
+        let source = "struct Cell: data byte[3]\nstruct Entry: label str,cell Cell\nEntry.view() str: cell.data[:] as str\nf(input str) str { item=Entry{input Cell{}}; item.view() }\n";
+        assert!(findings(source).iter().any(|d| d.kind == DIAG_ESCAPE));
+        for (returned, escapes) in [("ptr", false), ("&ptr", true)] {
+            let ty = if escapes { "**uint" } else { "*uint" };
+            let source = format!("struct Record: ptr *uint\nRecord.get() {ty}: {returned}\nf(input *uint) {ty} {{ r=Record{{input}}; r.get() }}\n");
+            assert_eq!(findings(&source).iter().any(|d| d.kind == DIAG_ESCAPE), escapes, "{source}");
+        }
+    }
+    #[test]
+    fn receiver_addresses_follow_backing_after_dereference() {
+        for (decl, ret, value, param) in [
+            ("struct R: src []uint", "*uint", "&src[0]", "input []uint"),
+            ("struct Cell: n uint\nstruct R: src *Cell", "*uint", "&src.n", "input *Cell"),
+            ("struct R: src str[1]", "str", "src[0]", "input str[1]"),
+            ("struct Inner: pad uint[2],text str\nstruct R: src Inner", "str", "src.text", "input Inner"),
+        ] {
+            let source = format!("{decl}\nR.get() {ret}: {value}\nf({param}) {ret} {{ r=R{{input}}; r.get() }}\n");
+            assert!(findings(&source).is_empty(), "{source}");
+        }
+        let source = "struct R: src str\nR.view() str: src\nstruct Holder: text str\nf(input str) Holder { r=R{input}; h Holder; h.text=r.view(); r.src=\"\"; h }\n";
+        assert!(findings(source).iter().any(|d| d.kind == DIAG_VIEW_MUT));
+    }
+
+    #[test]
+    fn temporary_addresses_keep_owner_storage_and_scalar_reads_copy() {
+        let decl = "struct Owner: data uint[2]\nOwner.close(): _=data[0]\nmake() Owner: Owner{[1,2]}\nstruct Holder: p const *uint\nkeep(h *Holder,p const *uint): h.p=p\n";
+        let source = format!("{decl}f() uint {{ n=1; h=Holder{{&n}}; keep(&h,&make().data[0]); *h.p }}\n");
+        assert!(findings(&source).iter().any(|d| matches!(d.kind, DIAG_ESCAPE | DIAG_VIEW_CLOSED | DIAG_VIEW_MUT)), "{source}");
+        let source = format!("{decl}f() uint {{ n=make().data[0]; n }}\n");
+        assert!(findings(&source).is_empty(), "{source}");
+    }
+
+    #[test]
+    fn receiver_storage_survives_explicit_dereferences_and_pointer_aliases() {
+        for body in ["&n", "&self.n", "&(*self).n", "q=self; &q.n", "q=self as *R; &q.n"] {
+            let source = format!("struct R: n uint\nR.ptr() *uint {{ {body} }}\nf() *uint {{ r=R{{1}}; r.ptr() }}\n");
+            assert!(findings(&source).iter().any(|d| d.kind == DIAG_ESCAPE), "{source}");
+        }
+        let source = "struct R: n uint\nR.ptr() const *uint { p=&self; q const *R=*p; &q.n }\nf() const *uint { r=R{1}; r.ptr() }\n";
+        assert!(findings(source).iter().any(|d| d.kind == DIAG_ESCAPE), "{source}");
+        for body in ["data", "return data", "v []uint=data; v", "q=self; q.data", "if true { data } else { data }"] {
+            let source = format!("struct R: data uint[2]\nR.view() []uint {{ {body} }}\nf() []uint {{ r=R{{[1,2]}}; r.view() }}\n");
+            assert!(findings(&source).iter().any(|d| d.kind == DIAG_ESCAPE), "{source}");
+        }
+    }
+
+    #[test]
+    fn receiver_value_copies_preserve_external_descriptor_backing() {
+        for body in ["src", "*(&src)", "p=&src; *p"] {
+            let source = format!("struct R: src str\nR.get() str {{ {body} }}\nf(input str) str {{ r=R{{input}}; r.get() }}\n");
+            assert!(findings(&source).is_empty(), "{source}");
+        }
+        let source = "struct Inner: data uint[2],label str\nstruct R: inner Inner\nR.get() Inner: inner\nf(input str) Inner { r=R{Inner{[1,2],input}}; r.get() }\n";
+        assert!(findings(source).is_empty(), "{source}");
+        let source = "struct Inner: n uint\nInner.ptr() *uint: &n\nstruct R: inner Inner\nR.get() *uint: inner.ptr()\nf() *uint { r=R{Inner{1}}; r.get() }\n";
+        assert!(findings(source).iter().any(|d| d.kind == DIAG_ESCAPE), "{source}");
+        let source = "struct Inner: n uint\nInner.ptr() *uint: &n\nstruct R: inner *Inner\nR.get() *uint: inner.ptr()\nf(input *Inner) *uint { r=R{input}; r.get() }\n";
+        assert!(findings(source).is_empty(), "{source}");
+    }
+
+}

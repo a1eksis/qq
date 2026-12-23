@@ -84,6 +84,24 @@ mod tests {
     }
 
     #[test]
+    fn final_elif_preserves_continuation() {
+        let cfg = lower_source("f(a,b bool) uint:\n if a: return 1\n elif b: return 2\n return 3\n");
+        let returns: Vec<_> = cfg.ops.iter().filter(|op| op.kind == SC_EXIT && op.subkind == SC_RETURN)
+            .map(|op| op.span.line).collect();
+        assert_eq!(returns, [2, 3, 4]);
+    }
+
+    #[test]
+    fn aggregate_initialization_consumes_owned_temporaries() {
+        let cfg = lower_source(concat!("struct Owner: n uint\nOwner.close(): _=n\n",
+            "struct Pair: a Owner, b Owner\nf() { use p=Pair{Owner{1},Owner{2}} }\n"));
+        let drops: Vec<_> = cfg.ops.iter().filter(|op| op.kind == SC_DROP).collect();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].subkind, 0);
+        assert_eq!(cfg.places[drops[0].place as usize].root_kind, SC_ROOT_LOCAL);
+    }
+
+    #[test]
     fn unpack_reuses_existing_local_places() {
         let cfg = lower_source("f() uint:\n x=1\n y=2\n x,y=(3,4)\n x+y\n");
         let roots = |line| cfg.ops.iter().filter(|op| op.span.line == line && op.place != SC_NO)

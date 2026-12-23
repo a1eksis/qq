@@ -1,4 +1,5 @@
 use super::*;
+use super::super::args::actual_args;
 
 #[derive(Clone, Copy)]
 struct AliasPlace { key: u64, group: usize, mutable: bool, index: u64, expr: Option<ExprId> }
@@ -66,8 +67,11 @@ pub(super) fn expr_key(c: &Checked, cfg: &Scfg, eid: ExprId, _depth: u8) -> u64 
                     Some(ExprRes::WithField(name, _, index)) => { fields.push(*index as u64); local_key(c, cfg, cur, name, 0) }
                     _ => return u64::MAX,
                 };
-                let tag = fields.iter().rev().fold(0u64, |tag, index| tag.wrapping_mul(31).wrapping_add(index + 1) & 0x0fff_ffff);
-                return tagged_key(root, tag);
+                let (tag, conservative) = fields.iter().rev().fold((0u64, false), |(tag, uncertain), index| {
+                    let next = tag * 31 + index + 1;
+                    (next & 0x0fff_ffff, uncertain || *index >= 31 || next > 0x0fff_ffff)
+                });
+                return tagged_key(root, tag) | (u64::from(conservative) << 52);
             }
             _ => return u64::MAX,
         }
@@ -92,6 +96,10 @@ fn mutable_ref_ty(c: &Checked, ty: crate::types::TyId) -> bool {
     matches!(c.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. } | Ty::Bytes)
 }
 
+fn dep_matches(place: u64, key: u64) -> bool {
+    key != u64::MAX && (place == key || (field_tag(key) == 0 && root_only(place) == root_only(key)))
+}
+
 fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: bool) -> bool {
     vals.iter().enumerate().any(|(i, a)| vals.iter().skip(i + 1).any(|b| {
         a.group != b.group && (a.mutable || b.mutable)
@@ -100,6 +108,19 @@ fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: 
             && !split::disjoint_exprs(c, cfg, st, a.expr, b.expr, dynamic)
             && overlap(a.key, b.key)
     }))
+}
+
+// Copying a slice into owned storage retains access through its elements.
+fn copied_elements(c: &Checked, eid: ExprId) -> Option<bool> {
+    let (sid, false, elem) = c.vec_buf_elem(c.ty_of(eid))? else { return None };
+    let fid = super::super::summary::direct_call_id(c, eid.0)?;
+    let sig = c.fns.get(fid as usize)?;
+    let [(_, arg, _)] = sig.params.as_slice() else { return None };
+    if sig.recv.is_some() || sig.recv_enum.is_some() || sig.ret != c.ty_of(eid)
+        || sig.module != c.types.structs[sid.0 as usize].module
+        || !matches!(c.types.get(*arg), Ty::Slice { is_const: true, inner } if *inner == elem)
+        || !is_view_ty(c, elem) { return None; }
+    Some(super::super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, elem, &mut Vec::new()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,8 +135,10 @@ fn push_expr_borrows(c: &Checked, cfg: &Scfg, st: &State, group: usize, eid: Exp
             for &item in items { push_expr_borrows(c, cfg, st, group, item, mutable, out, depth + 1); }
             return;
         }
-        Expr::Call { callee, .. } => {
-            if let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 && !namespace_expr(c, *base) {
+        Expr::Call { callee, args, .. } => {
+            if let [arg] = args.as_slice() && let Some(exclusive) = copied_elements(c, eid) {
+                push_expr_borrows(c, cfg, st, group, arg.value, exclusive, out, depth + 1);
+            } else if let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 && !namespace_expr(c, *base) {
                 push_expr_borrows(c, cfg, st, group, *base, mutable, out, depth + 1);
             }
             return;
@@ -129,14 +152,50 @@ fn push_expr_borrows(c: &Checked, cfg: &Scfg, st: &State, group: usize, eid: Exp
     let add = |out: &mut Vec<AliasPlace>, key| out.push(AliasPlace { key, group, mutable, index, expr: Some(eid) });
     add(out, key);
     if ref_ty(c, ty) {
-        for d in st.deps.iter().filter(|d| d.place == key && d.kind != 3) { add(out, d.target); }
+        for d in st.deps.iter().filter(|d| d.place == key && d.physical()) { add(out, d.target); }
+    }
+}
+
+fn nested_statements(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, body: &[crate::ast::StmtId], out: &mut Vec<u64>, depth: u8) {
+    use crate::ast::Stmt;
+    if depth >= 16 { return; }
+    for &sid in body {
+        match c.program.arena.get_stmt(sid).0 {
+            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::With(e) | Stmt::UseBind { value: e, .. }
+            | Stmt::DeclVar { value: Some(e), .. } => nested_mutations(c, cfg, st, sum, *e, out, depth + 1),
+            Stmt::Assign { target, value, .. } => {
+                let key = expr_key(c, cfg, *target, 0); if key != u64::MAX { out.push(key); }
+                nested_mutations(c, cfg, st, sum, *value, out, depth + 1);
+            }
+            Stmt::IncDec { target, .. } => { let key = expr_key(c, cfg, *target, 0); if key != u64::MAX { out.push(key); } }
+            Stmt::Defer(body) | Stmt::Trust { body, .. } => nested_statements(c, cfg, st, sum, body, out, depth + 1),
+            Stmt::If { cond, then_body, elifs, else_body, .. } => {
+                nested_mutations(c, cfg, st, sum, *cond, out, depth + 1);
+                nested_statements(c, cfg, st, sum, then_body, out, depth + 1);
+                for (_, cond, body) in elifs {
+                    nested_mutations(c, cfg, st, sum, *cond, out, depth + 1);
+                    nested_statements(c, cfg, st, sum, body, out, depth + 1);
+                }
+                nested_statements(c, cfg, st, sum, else_body, out, depth + 1);
+            }
+            Stmt::While { cond, body, .. } => {
+                nested_mutations(c, cfg, st, sum, *cond, out, depth + 1);
+                nested_statements(c, cfg, st, sum, body, out, depth + 1);
+            }
+            Stmt::ForRange { body, .. } | Stmt::ForIter { body, .. } => nested_statements(c, cfg, st, sum, body, out, depth + 1),
+            Stmt::Match { scrut, arms } => {
+                nested_mutations(c, cfg, st, sum, *scrut, out, depth + 1);
+                for arm in arms { nested_statements(c, cfg, st, sum, &arm.body, out, depth + 1); }
+            }
+            _ => {}
+        }
     }
 }
 
 fn nested_mutations(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: ExprId, out: &mut Vec<u64>, depth: u8) {
     if depth >= 16 { return; }
     match c.program.arena.get_expr(eid).0 {
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, .. } => {
             let cs = call_summary(c, sum, eid.0);
             let mut_mask = cs.mut_p | cs.scalar_mut | cs.close_p;
             if implicit_receiver(c, *callee) && !cs.is_arena && mut_mask & 1 != 0 {
@@ -144,26 +203,26 @@ fn nested_mutations(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: Exp
             }
             if let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 {
                 nested_mutations(c, cfg, st, sum, *base, out, depth + 1);
-                if !cs.is_arena && cs.ret_a & 1 == 0 && mut_mask & 1 != 0 {
+                if !cs.is_arena && (cs.ret_a & 1 == 0 || cs.ret_b & 1 != 0) && mut_mask & 1 != 0 {
                     let key = expr_key(c, cfg, *base, 0);
                     if key != u64::MAX {
                         out.push(key);
                         if (cs.mut_p | cs.close_p) & 1 != 0 {
-                            for d in st.deps.iter().filter(|d| d.place == key && d.kind == 1) { out.push(d.target); }
+                            for d in st.deps.iter().filter(|d| d.place == key && d.physical() && d.kind == 1) { out.push(d.target); }
                         }
                     }
                 }
             }
-            for (i, arg) in args.iter().enumerate() {
-                nested_mutations(c, cfg, st, sum, arg.value, out, depth + 1);
-                let pi = c.call_arg_order.get(&eid).and_then(|v| v.get(i)).copied().unwrap_or(i);
+            for (i, arg) in actual_args(c, eid.0).enumerate() {
+                nested_mutations(c, cfg, st, sum, arg.expr, out, depth + 1);
+                let pi = arg.param.unwrap_or(i);
                 let bit = if pi < 63 { 1u64 << (pi + 1) } else { 0 };
-                if cs.ret_a & bit == 0 && !arena_ty(c, c.ty_of(arg.value)) && mut_mask & bit != 0 {
-                    let key = expr_key(c, cfg, arg.value, 0);
+                if (cs.ret_a & bit == 0 || cs.ret_b & bit != 0) && !arena_ty(c, c.ty_of(arg.expr)) && mut_mask & bit != 0 {
+                    let key = expr_key(c, cfg, arg.expr, 0);
                     if key != u64::MAX {
                         out.push(key);
                         if (cs.mut_p | cs.close_p) & bit != 0 {
-                            for d in st.deps.iter().filter(|d| d.place == key && d.kind == 1) { out.push(d.target); }
+                            for d in st.deps.iter().filter(|d| d.place == key && d.physical() && d.kind == 1) { out.push(d.target); }
                         }
                     }
                 }
@@ -181,7 +240,24 @@ fn nested_mutations(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: Exp
         }
         Expr::ArrayLit(items) => for x in items { nested_mutations(c, cfg, st, sum, *x, out, depth + 1); },
         Expr::StructLit { fields, .. } => for f in fields { nested_mutations(c, cfg, st, sum, f.value, out, depth + 1); },
-        Expr::IfExpr { cond, .. } => nested_mutations(c, cfg, st, sum, *cond, out, depth + 1),
+        Expr::IfExpr { cond, then_body, elifs, else_body, .. } => {
+            nested_mutations(c, cfg, st, sum, *cond, out, depth + 1);
+            nested_statements(c, cfg, st, sum, then_body, out, depth + 1);
+            for (_, cond, body) in elifs {
+                nested_mutations(c, cfg, st, sum, *cond, out, depth + 1);
+                nested_statements(c, cfg, st, sum, body, out, depth + 1);
+            }
+            nested_statements(c, cfg, st, sum, else_body, out, depth + 1);
+        }
+        Expr::Trust { body, .. } => nested_statements(c, cfg, st, sum, body, out, depth + 1),
+        Expr::MatchExpr { scrut, arms } => {
+            nested_mutations(c, cfg, st, sum, *scrut, out, depth + 1);
+            for arm in arms { nested_statements(c, cfg, st, sum, &arm.body, out, depth + 1); }
+        }
+        Expr::Catch { inner, arms, .. } => {
+            nested_mutations(c, cfg, st, sum, *inner, out, depth + 1);
+            for arm in arms { nested_statements(c, cfg, st, sum, &arm.body, out, depth + 1); }
+        }
         Expr::FStr(parts) => for p in parts { if let crate::ast::FPart::Expr(x, _) = p { nested_mutations(c, cfg, st, sum, *x, out, depth + 1); } },
         _ => {}
     }
@@ -195,6 +271,34 @@ fn call_sig(c: &Checked, callee: ExprId) -> Option<&crate::check::FnSig> {
 fn implicit_receiver(c: &Checked, callee: ExprId) -> bool {
     matches!(c.program.arena.get_expr(callee).0, Expr::Ident(_))
         && call_sig(c, callee).is_some_and(|f| f.recv.is_some() || f.recv_enum.is_some())
+}
+
+fn scalar_leaf(c: &Checked, mut id: ExprId) -> bool {
+    if !is_scalar_ty(c, c.ty_of(id)) { return false; }
+    while let Expr::Field { base, .. } = c.program.arena.get_expr(id).0 { id = *base; }
+    matches!(c.program.arena.get_expr(id).0, Expr::Ident(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_))
+}
+
+fn dynamic_split_ok(c: &Checked, facts: &Facts, sum: &Summary, eid: ExprId, implicit_self: bool) -> bool {
+    let Expr::Call { callee, .. } = c.program.arena.get_expr(eid).0 else { return false };
+    let Some(res @ (ExprRes::Fn(_) | ExprRes::MethodCall { .. })) = c.expr_res.get(callee) else { return false };
+    let Some(sig) = call_sig(c, *callee) else { return false };
+    let cs = call_summary(c, sum, eid.0);
+    if sig.params.len() >= 64 || (cs.ret_b | cs.ret_a | cs.glob_p) != 0
+        || !super::super::summary::call_store_edges(c, sum, eid.0).is_empty() { return false; }
+    if actual_args(c, eid.0).any(|a| !matches!(c.program.arena.get_expr(a.expr).0,
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_)
+        | Expr::None | Expr::Ident(_) | Expr::Slice { .. } | Expr::Cast { .. }) && !scalar_leaf(c, a.expr)) { return false; }
+    if matches!(res, ExprRes::MethodCall { .. }) {
+        if implicit_self { return false; }
+        let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 else { return false };
+        if !matches!(c.expr_res.get(base), Some(ExprRes::Local(_))) { return false; }
+        let ty = c.ty_of(*base);
+        if ty == c.types.error || facts.owns(ty) || is_view_ty(c, ty)
+            || matches!(c.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes | Ty::Str)
+            || sig.has_trust || sig.has_arena_trust || sig.effective_effects().0 & crate::types::Effects::MEM.0 != 0 { return false; }
+    }
+    true
 }
 
 pub(super) fn literal_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: ExprId) -> bool {
@@ -238,9 +342,9 @@ pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst:
     let mut lhs = Vec::new();
     if root_kind(root) != SC_ROOT_TEMP { lhs.push(key); }
     for d in &st.deps {
-        if (d.place == key || d.place == root) && d.kind != 3 {
+        if (d.place == key || d.place == root) && d.physical() {
             lhs.push(d.target);
-            for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.kind != 3) { lhs.push(d2.target); }
+            for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.physical()) { lhs.push(d2.target); }
         }
     }
     let mut muts = Vec::new();
@@ -251,13 +355,13 @@ pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst:
 pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, sum: &Summary, op: ScfgOp) -> bool {
     if op.origin_expr == SC_NO { return false; }
     let eid = ExprId(op.origin_expr);
-    let Expr::Call { callee, args, .. } = c.program.arena.get_expr(eid).0 else { return false };
+    let Expr::Call { callee, .. } = c.program.arena.get_expr(eid).0 else { return false };
     if matches!(super::super::summary::resolved_call(c, op.origin_expr), Some(ExprRes::Builtin(Builtin::Assert | Builtin::Trap | Builtin::ComptimeError | Builtin::Load | Builtin::Cast(_) | Builtin::Rt(crate::mir::RuntimeFn::Exit)))) { return false; }
     let cs = call_summary(c, sum, op.origin_expr);
     let implicit_self = op.place == SC_NO && implicit_receiver(c, *callee);
     let total = op.target as usize + usize::from(op.place != SC_NO || implicit_self) + usize::from(cs.glob_mut != 0);
     if total < 2 { return false; }
-    let dynamic = super::super::summary::direct_call_id(c, op.origin_expr).is_some() && cs.ret_b == 0 && cs.ret_a == 0 && super::super::summary::call_store_edges(c, sum, op.origin_expr).is_empty();
+    let dynamic = dynamic_split_ok(c, facts, sum, eid, implicit_self);
     let mut vals = Vec::with_capacity(total * 3);
     let mut group = 0;
     if implicit_self {
@@ -273,7 +377,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
             vals.push(AliasPlace { key, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, index: 0, expr: recv });
         }
         if recv.is_some_and(|r| matches!(c.types.get(c.ty_of(r)), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes)) {
-            for d in st.deps.iter().filter(|d| d.place == key && d.kind == 1) {
+            for d in st.deps.iter().filter(|d| d.place == key && d.physical() && d.kind == 1) {
                 vals.push(AliasPlace { key: d.target, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, index: 0, expr: recv });
             }
         }
@@ -284,13 +388,13 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         }
         group += 1;
     }
-    for (i, arg) in args.iter().enumerate().take((op.target as usize).min(args.len())) {
+    for (i, arg) in actual_args(c, op.origin_expr).enumerate().take(op.target as usize) {
         let pid = cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
-        let pi = c.call_arg_order.get(&eid).and_then(|v| v.get(i)).copied().unwrap_or(i);
+        let pi = arg.param.unwrap_or(i);
         let bit = if pi < 63 { 1u64 << (pi + 1) } else { 0 };
-        let ty = c.ty_of(arg.value);
+        let ty = c.ty_of(arg.expr);
         let mut nested = Vec::new();
-        nested_mutations(c, cfg, st, sum, arg.value, &mut nested, 0);
+        nested_mutations(c, cfg, st, sum, arg.expr, &mut nested, 0);
         for key in nested { vals.push(AliasPlace { key, group, mutable: true, index: 0, expr: None }); }
         if matches!(c.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }) { group += 1; continue; }
         let param_ty = call_sig(c, *callee).and_then(|f| f.params.get(pi)).map(|p| p.1).unwrap_or(ty);
@@ -299,26 +403,31 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         if param_ty == ty && mutable_ref_ty(c, ty) { mutable = true; }
         if arena_ty(c, ty) { mutable = false; }
         if matches!(c.types.get(param_ty), Ty::Str | Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. }) { mutable = false; }
-        let index = const_index(c, arg.value);
-        let direct = expr_key(c, cfg, arg.value, 0);
-        let ptr_field = direct != u64::MAX && matches!(c.program.arena.get_expr(arg.value).0, Expr::Field { .. }) && matches!(c.types.get(ty), Ty::Ptr { .. });
+        let index = const_index(c, arg.expr);
+        let direct = expr_key(c, cfg, arg.expr, 0);
+        let ptr_field = direct != u64::MAX && matches!(c.program.arena.get_expr(arg.expr).0, Expr::Field { .. }) && matches!(c.types.get(ty), Ty::Ptr { .. });
+        let non_owning_str_field = matches!(c.types.get(ty), Ty::Str) && match c.program.arena.get_expr(arg.expr).0 {
+            Expr::Field { base, .. } => !facts.owns(c.ty_of(*base)),
+            Expr::Index { base, .. } => matches!(c.types.get(c.ty_of(*base)), Ty::Slice { .. }),
+            _ => false,
+        };
         let direct = if ptr_field { u64::MAX } else { direct };
         let key = if direct != u64::MAX { direct } else { place_key(cfg, pid) };
-        if !ptr_field && key != u64::MAX && (direct != u64::MAX || root_kind(key) != SC_ROOT_TEMP) {
-            vals.push(AliasPlace { key, group, mutable, index, expr: Some(arg.value) });
+        if !ptr_field && !non_owning_str_field && key != u64::MAX && (direct != u64::MAX || root_kind(key) != SC_ROOT_TEMP) {
+            vals.push(AliasPlace { key, group, mutable, index, expr: Some(arg.expr) });
         }
         let dep_mut = mutable && !((cs.scalar_mut & bit != 0) && (cs.mut_p | cs.close_p) & bit == 0);
         if (ref_ty(c, ty) || is_view_ty(c, ty)) && key != u64::MAX {
-            for d in st.deps.iter().filter(|d| (d.place == place_key(cfg, pid) || (direct != u64::MAX && d.place == direct)) && d.kind != 3) {
+            for d in st.deps.iter().filter(|d| (dep_matches(d.place, place_key(cfg, pid)) || dep_matches(d.place, direct)) && d.physical()) {
                 let dep_mut = dep_mut && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));
-                vals.push(AliasPlace { key: d.target, group, mutable: dep_mut, index, expr: Some(arg.value) });
-                for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.kind != 3) {
-                    vals.push(AliasPlace { key: d2.target, group, mutable: dep_mut, index, expr: Some(arg.value) });
+                vals.push(AliasPlace { key: d.target, group, mutable: dep_mut, index, expr: Some(arg.expr) });
+                for d2 in st.deps.iter().filter(|d2| dep_matches(d2.place, d.target) && d2.physical()) {
+                    vals.push(AliasPlace { key: d2.target, group, mutable: dep_mut, index, expr: Some(arg.expr) });
                 }
             }
         }
-        if matches!(c.program.arena.get_expr(arg.value).0, Expr::ArrayLit(_) | Expr::StructLit { .. }) {
-            push_expr_borrows(c, cfg, st, group, arg.value, mutable, &mut vals, 0);
+        if matches!(c.program.arena.get_expr(arg.expr).0, Expr::ArrayLit(_) | Expr::StructLit { .. } | Expr::Call { .. }) {
+            push_expr_borrows(c, cfg, st, group, arg.expr, mutable, &mut vals, 0);
         }
         group += 1;
     }
@@ -335,10 +444,13 @@ pub(super) fn index_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, ba
     if bk != u64::MAX && root_kind(brk) != SC_ROOT_TEMP { keys.push(bk); }
     if bpk != u64::MAX { keys.push(bpk); }
     for d in &st.deps {
-        if (d.place == bk || d.place == brk || (bpk != u64::MAX && d.place == bpk)) && d.kind != 3 {
+        if (d.place == bk || d.place == brk || (bpk != u64::MAX && d.place == bpk)) && d.physical() {
             keys.push(d.target);
-            for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.kind != 3) { keys.push(d2.target); }
+            for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.physical()) { keys.push(d2.target); }
         }
     }
     keys.iter().any(|a| muts.iter().any(|b| overlap(*a, *b)))
 }
+
+#[cfg(test)]
+mod tests;

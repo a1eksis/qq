@@ -1,0 +1,175 @@
+//! Temporary copy provenance for fields, dereferences and indexed values.
+use super::*;
+#[cfg(test)]
+mod tests;
+
+fn has_deps(st: &State, key: u64) -> bool {
+    st.deps.iter().any(|d| d.place == key || (field_tag(key) == 0 && root_only(d.place) == root_only(key)))
+}
+
+// A direct slice parameter has a synthetic table dependency until it acquires real backing.
+fn table_anchor(c: &Checked, cfg: &Scfg, st: &State, src: u64, base: ExprId) -> bool {
+    let (expr, span) = c.program.arena.get_expr(base);
+    if !matches!(expr, Expr::Ident(_)) { return false; }
+    let mut deps = st.source_deps(src);
+    let Some(d) = deps.next() else { return false };
+    let target = d.target;
+    root_kind(target) == SC_ROOT_PARAM && target == root_only(target)
+        && d.origin.file == span.file.0 && d.origin.start == span.start
+        && *d == Dep { place: src, target, origin: d.origin, ..Dep::default() }
+        && deps.next().is_none() && target == alias::expr_key(c, cfg, base, 0) && !has_deps(st, target)
+}
+
+// A read-only indexing getter copies the string descriptor out of the slot.
+pub(super) fn copied_slot(c: &Checked, cfg: &Scfg, st: &State, eid: u32, src: u32, arg: ExprId) -> bool {
+    use crate::ast::Stmt;
+    let string = c.types.str_;
+    let table = |ty| matches!(c.types.get(ty), Ty::Slice { inner, .. } if *inner == string);
+    if c.ty_of(ExprId(eid)) != string || !table(c.ty_of(arg)) { return false; }
+    let Some(ExprRes::Fn(fid)) = super::super::summary::resolved_call(c, eid) else { return false };
+    let sig = &c.fns[fid.0 as usize];
+    let [(name, ty, _)] = sig.params.as_slice() else { return false };
+    if !table(*ty) || sig.ret != string || sig.recv.is_some() || sig.recv_enum.is_some() || sig.fallible
+        || sig.has_trust || sig.has_arena_trust || sig.effective_effects().0 != 0 { return false; }
+    let Some((id, _, reqs, ens, body)) = c.fn_bodies.get(fid.0 as usize) else { return false };
+    let [stmt] = body.as_slice() else { return false };
+    let arena = &c.program.arena;
+    let (Stmt::Expr(value) | Stmt::Return(Some(value))) = arena.get_stmt(*stmt).0 else { return false };
+    let Expr::Index { base, idx, .. } = arena.get_expr(*value).0 else { return false };
+    id == fid && reqs.is_empty() && ens.is_empty() && c.ty_of(*value) == string && c.ty_of(*base) == *ty
+        && matches!(c.expr_res.get(base), Some(ExprRes::Local(n)) if n == name)
+        && matches!(arena.get_expr(*idx).0, Expr::Int(_)) && table_anchor(c, cfg, st, place_key(cfg, src), arg)
+}
+
+fn inline_storage(c: &Checked, ty: crate::types::TyId, depth: u8) -> bool {
+    if depth >= 8 { return false; }
+    match *c.types.get(ty) {
+        Ty::Array { .. } => true,
+        Ty::Struct(s) => c.types.structs[s.0 as usize].fields.iter().any(|f| inline_storage(c, f.ty, depth + 1)),
+        _ => false,
+    }
+}
+
+fn anchor(c: &Checked, facts: &Facts, expr: u32, key: u64) -> bool {
+    match root_kind(key) {
+        SC_ROOT_PARAM | SC_ROOT_GLOBAL => true,
+        SC_ROOT_LOCAL => expr_ty(c, expr).is_some_and(|ty|
+            !facts.owns(ty) && !is_view_ty(c, ty) && inline_storage(c, ty, 0)),
+        _ => false,
+    }
+}
+
+fn add_anchor(st: &mut State, dst: u64, target: u64, span: ScfgSpan) {
+    let _ = add_dep(st, Dep { place: dst, target, origin: span, ..Dep::default() });
+}
+
+fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, keys: (u64, u64), base: ExprId) {
+    let (dst, src) = keys;
+    let projected = place_key(cfg, op.place);
+    if projected != u64::MAX && projected != src && has_deps(st, projected) {
+        st.copy_deps(dst, projected);
+        return;
+    }
+    let index = match c.expr_res.get(&ExprId(op.origin_expr)) {
+        Some(ExprRes::FieldAccess(_, i) | ExprRes::SelfField(_, i) | ExprRes::WithField(_, _, i)) => *i as u64,
+        _ => 0,
+    };
+    let pointer = matches!(c.types.get(c.ty_of(base)), Ty::Ptr { .. });
+    let indexed = matches!(c.program.arena.get_expr(base).0, Expr::Index { .. });
+    let base_key = alias::expr_key(c, cfg, base, 0);
+    let mut copy = Vec::new();
+    for d in &st.deps {
+        if d.place != src || d.kind == 3 { continue; }
+        if d.epoch { copy.push(Dep { place: dst, ..*d }); continue; }
+        if !indexed && (pointer || (base_key != u64::MAX && d.target == base_key)) {
+            let target = compose_field(d.target, index);
+            let start = copy.len();
+            copy.extend(st.deps.iter().copied().filter(|child| child.place == target && child.target != dst));
+            if copy.len() == start && target != dst {
+                copy.push(Dep { place: dst, target, generation: d.generation, conditional: d.conditional, origin: op.span, ..Dep::default() });
+            }
+        } else if d.target != dst {
+            copy.push(Dep { place: dst, origin: op.span, ..*d });
+        }
+    }
+    st.clear_deps(dst);
+    if copy.is_empty() && projected != u64::MAX && anchor(c, facts, op.origin_expr, projected) {
+        add_anchor(st, dst, projected, op.span);
+    } else {
+        for d in copy { let _ = add_dep(st, Dep { place: dst, ..d }); }
+    }
+}
+
+fn deref(c: &Checked, st: &mut State, facts: &Facts, op: ScfgOp, dst: u64, src: u64) {
+    let mut copy = Vec::new();
+    let mut found = false;
+    for d in &st.deps {
+        if d.place != src || d.kind == 3 { continue; }
+        if d.epoch { copy.push(Dep { place: dst, ..*d }); continue; }
+        found = true;
+        let start = copy.len();
+        copy.extend(st.deps.iter().copied().filter(|child| child.place == d.target && child.target != dst));
+        if copy.len() == start && d.target != dst && anchor(c, facts, op.origin_expr, d.target) {
+            copy.push(Dep { place: dst, target: d.target, generation: d.generation, conditional: d.conditional, origin: op.span, ..Dep::default() });
+        }
+    }
+    if found {
+        st.clear_deps(dst);
+        for d in copy { let _ = add_dep(st, Dep { place: dst, ..d }); }
+    } else { st.copy_deps(dst, src); }
+}
+
+pub(super) fn temporary(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp) {
+    let (dst, src, root) = (place_key(cfg, op.dst), place_key(cfg, op.src), root_key(cfg, op.dst));
+    if dst != root && expr_ty(c, op.origin_expr).is_some_and(|ty| !is_view_ty(c, ty) && !facts.owns(ty)) {
+        st.clear_deps(dst);
+        return;
+    }
+    let Some((expr, _)) = c.program.arena.exprs.get(op.origin_expr as usize) else { st.copy_deps(dst, src); return };
+    match expr {
+        Expr::Field { base, name } if name == "ptr" || matches!(c.expr_res.get(&ExprId(op.origin_expr)),
+            Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. })) => {
+            st.copy_deps(dst, src);
+            let owner_temp = root_kind(src) == SC_ROOT_TEMP && facts.owns(c.ty_of(*base));
+            let storage_pointer = name == "ptr" && c.vec_buf_elem(c.ty_of(*base)).is_some();
+            if storage_pointer || (!has_deps(st, dst) && facts.owns(c.ty_of(*base))) {
+                let key = alias::expr_key(c, cfg, *base, 0);
+                let target = if key != u64::MAX && root_kind(key) != SC_ROOT_TEMP { key } else { src };
+                add_anchor(st, dst, target, op.span);
+            } else if (owner_temp && name != "ptr") || (!has_deps(st, dst) && root_kind(src) != SC_ROOT_TEMP) {
+                add_anchor(st, dst, src, op.span);
+            }
+        }
+        Expr::Field { base, .. } => field(c, cfg, st, facts, op, (dst, src), *base),
+        Expr::Deref(_) => deref(c, st, facts, op, dst, src),
+        Expr::Index { base, .. } => {
+            if let Ty::Slice { inner, .. } = *c.types.get(c.ty_of(*base))
+                && !facts.owns(inner) && (inner == c.types.str_ || matches!(c.types.get(inner), Ty::Struct(sid)
+                    if c.types.structs[sid.0 as usize].fields.iter().all(|f| f.ty == c.types.str_ || is_scalar_ty(c, f.ty))))
+                && table_anchor(c, cfg, st, src, *base) {
+                st.clear_deps(dst);
+                return;
+            }
+            st.copy_deps(dst, src);
+            let descriptor = matches!(c.types.get(c.ty_of(*base)), Ty::Slice { inner, .. }
+                if is_view_ty(c, *inner) && !facts.owns(*inner));
+            if !descriptor && !has_deps(st, dst) && root_kind(src) != SC_ROOT_TEMP { add_anchor(st, dst, src, op.span); }
+            if is_view_expr(c, op.origin_expr) {
+                let whole: Vec<_> = st.deps.iter().copied().filter(|d|
+                    d.place == dst && field_tag(d.target) != 0 && root_kind(d.target) == SC_ROOT_PARAM).collect();
+                for d in whole { let _ = add_dep(st, Dep { target: root_only(d.target), ..d }); }
+            }
+        }
+        _ => {
+            st.copy_deps(dst, src);
+            if !has_deps(st, dst) && anchor(c, facts, op.origin_expr, src) {
+                projection::anchor_external(c, st, dst, src, op);
+                if !has_deps(st, dst) { add_anchor(st, dst, src, op.span); }
+            }
+            if dst != root {
+                let copy: Vec<_> = st.deps.iter().copied().filter(|d| d.place == dst).collect();
+                for d in copy { let _ = add_dep(st, Dep { place: root, ..d }); }
+            }
+        }
+    }
+}

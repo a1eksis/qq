@@ -81,7 +81,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         ..Report::default()
     };
     let mut seen = [false; 4];
-    let sums = build_summaries(c, sm);
+    let sums = build_summaries(c, sm, &facts);
     let mut findings = Vec::new();
     for (fid, _, _, _, body) in &c.fn_bodies {
         if body.is_empty() && !c.drops.helpers.contains_key(fid) {

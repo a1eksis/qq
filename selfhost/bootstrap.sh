@@ -68,17 +68,19 @@ echo "[1/8] Stage 0 -> Stage 1 (native -O0)"
 QQ_STD="$STD" "$QQC0" build -t native -O0 -o "$BOOT/stage1" "$SELF/src/main.qq"
 
 # Direct-first cross-DDC: Stage 1 emits the direct host compiler directly (zero clang),
-# then overlaps Stage 2 native -O2 (multi-TU clang) with the direct fixed-point chain
+# then overlaps Stage 2 native -O${BOOTSTRAP_OPT:-2} (multi-TU clang) with the direct fixed-point chain
 # (Stage 2_direct -> Stage 3_direct + Stage 2.c -> Stage 3_direct.{c,wasm}) so every
 # independent fixed-point build runs inside the single Stage 2 clang window.
-# Set BOOTSTRAP_DOUBLE_CLANG=1 to also compile a second Stage 3 native -O2 binary.
+# Set BOOTSTRAP_OPT=0 on CI jobs that only verify fixed-point hashes (same C11/direct/WASM hashes),
+# or BOOTSTRAP_DOUBLE_CLANG=1 to also compile a second Stage 3 native binary.
 echo "[2/8] Stage 1 -> Stage 2_direct ($DIRECT_LABEL, $DIRECT_NOTE)"
 QQ_STD="$STD" "$BOOT/stage1" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage2_direct" "$SELF/src/main.qq" >"$BOOT/direct.log" 2>&1
 if [ "$OS" = "Darwin" ]; then
   codesign --verify --strict "$BOOT/stage2_direct" >>"$BOOT/direct.log" 2>&1
 fi
 
-echo "[3/8] Stage 2_direct -> Stage 2 (native -O2) + Stage 3_direct fixed-point chain"
+BOOT_OPT="${BOOTSTRAP_OPT:-2}"
+echo "[3/8] Stage 2_direct -> Stage 2 (native -O${BOOT_OPT}) + Stage 3_direct fixed-point chain"
 (
   c_pids=()
   trap 'for cp in "${c_pids[@]:-}"; do [ -n "$cp" ] && kill "$cp" 2>/dev/null || true; done' EXIT
@@ -107,7 +109,7 @@ echo "[3/8] Stage 2_direct -> Stage 2 (native -O2) + Stage 3_direct fixed-point 
 pid_chain=$!
 BG_PIDS=("$pid_chain")
 rc_fg=0
-QQ_STD="$STD" "$BOOT/stage2_direct" build -t native -O2 -o "$BOOT/s2/qq" "$SELF/src/main.qq" || rc_fg=$?
+QQ_STD="$STD" "$BOOT/stage2_direct" build -t native "-O${BOOT_OPT}" -o "$BOOT/s2/qq" "$SELF/src/main.qq" || rc_fg=$?
 rc_chain=0
 wait "$pid_chain" || rc_chain=$?
 BG_PIDS=()
@@ -117,7 +119,7 @@ fi
 [ "$rc_fg" -eq 0 ] && [ "$rc_chain" -eq 0 ] || exit 1
 cat "$BOOT/direct.log"
 
-echo "[4/8] Stage 2 (native -O2) cross-verification (c11 + $DIRECT_LABEL + WASM32)"
+echo "[4/8] Stage 2 (native -O${BOOT_OPT}) cross-verification (c11 + $DIRECT_LABEL + WASM32)"
 QQ_STD="$STD" "$BOOT/s2/qq" build -t c11 -o "$BOOT/stage3.c" "$SELF/src/main.qq" &
 pid_c3=$!
 QQ_STD="$STD" "$BOOT/s2/qq" build -t wasm32 -o "$BOOT/s2.wasm" "$SELF/src/main.qq" &
@@ -130,7 +132,7 @@ if [ "$rc_d4" -eq 0 ] && [ "$OS" = "Darwin" ]; then
 fi
 rc_s3=0
 if [ "${BOOTSTRAP_DOUBLE_CLANG:-0}" = "1" ]; then
-  QQ_STD="$STD" "$BOOT/s2/qq" build -t native -O2 -o "$BOOT/s3/qq" "$SELF/src/main.qq" || rc_s3=$?
+  QQ_STD="$STD" "$BOOT/s2/qq" build -t native "-O${BOOT_OPT}" -o "$BOOT/s3/qq" "$SELF/src/main.qq" || rc_s3=$?
 fi
 rc_c3=0
 wait "$pid_c3" || rc_c3=$?
@@ -143,7 +145,7 @@ fi
 [ "$rc_d4" -eq 0 ] && [ "$rc_s3" -eq 0 ] && [ "$rc_c3" -eq 0 ] && [ "$rc_w2" -eq 0 ] || exit 1
 cat "$BOOT/direct4.log"
 
-echo "[5/8] Verifying C11 SHA-256 fixed point (Stage 2_direct == Stage 2 -O2 == Stage 3_direct)"
+echo "[5/8] Verifying C11 SHA-256 fixed point (Stage 2_direct == Stage 2 -O${BOOT_OPT} == Stage 3_direct)"
 H2C="$(sha256_file "$BOOT/stage2.c")"
 H3C="$(sha256_file "$BOOT/stage3.c")"
 H3DC="$(sha256_file "$BOOT/stage3_direct.c")"
@@ -160,7 +162,7 @@ if [ "${BOOTSTRAP_DOUBLE_CLANG:-0}" = "1" ]; then
   [ "$H2B" = "$H3B" ] || { echo "MISMATCH: stage2 != stage3" >&2; exit 1; }
 fi
 
-echo "[6/8] Verifying $DIRECT_LABEL SHA-256 fixed point (Stage 1 == Stage 2_direct == Stage 2 -O2)"
+echo "[6/8] Verifying $DIRECT_LABEL SHA-256 fixed point (Stage 1 == Stage 2_direct == Stage 2 -O${BOOT_OPT})"
 H2D="$(sha256_file "$BOOT/stage2_direct")"
 H3D="$(sha256_file "$BOOT/stage3_direct")"
 H4D="$(sha256_file "$BOOT/stage4_direct")"
@@ -170,7 +172,7 @@ echo "  stage4_direct: $H4D"
 [ "$H2D" = "$H3D" ] || { echo "MISMATCH: stage2_direct != stage3_direct" >&2; exit 1; }
 [ "$H2D" = "$H4D" ] || { echo "MISMATCH: stage2_direct != stage4_direct" >&2; exit 1; }
 
-echo "[7/8] Verifying pure-qq WASM32 cross-self-compile (Stage 2 -O2 == Stage 3_direct)"
+echo "[7/8] Verifying pure-qq WASM32 cross-self-compile (Stage 2 -O${BOOT_OPT} == Stage 3_direct)"
 H2W="$(sha256_file "$BOOT/s2.wasm")"
 H3W="$(sha256_file "$BOOT/s3.wasm")"
 echo "  s2.wasm: $H2W ($(wc -c < "$BOOT/s2.wasm" | tr -d ' ') B)"

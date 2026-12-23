@@ -428,14 +428,26 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Cache Cargo artifacts
+      - name: Cache Stage 0 seed binary
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-stage0-arm64
+          key: ${{ hashFiles('Cargo.toml', 'src/**') }}
+          cache-targets: false
+          cache-bin: false
+          cache-directories: ${{ runner.temp }}/qq-stage0
 
       - name: Build Stage 0 and run 8/8 Linux ARM64 DDC bootstrap
         run: |
           set -euo pipefail
-          cargo build --release --bin qqc
-          ./selfhost/bootstrap.sh --install
+          SEED="${RUNNER_TEMP}/qq-stage0/qqc"
+          if [ ! -x "$SEED" ]; then
+            cargo build --release --bin qqc
+            mkdir -p "${RUNNER_TEMP}/qq-stage0"
+            cp target/release/qqc "$SEED"
+            chmod +x "$SEED"
+          fi
+          QQC0="$SEED" BOOTSTRAP_OPT=0 ./selfhost/bootstrap.sh --install
 
       - name: Verify native Linux ARM64 shared library (-t so --emit-header)
         run: QQ_STD=std python3 bench/ci_cross.py --verify-so --qq ./bin/qq

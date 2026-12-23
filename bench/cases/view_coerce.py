@@ -104,7 +104,10 @@ main() uses alloc:
          _HDR + "mix(b *str.Buf, s str) uint uses alloc { b.push(\"!\"); s.len }\nf() uint uses alloc { b = str.buf_from(\"hi\"); mix(&b, b) }\n", selfhost_strict=True),
     Case("d1_alias_mut_and_view_vec_e132", "temporal", "check", "err:E132",
          _HDR + "mix(v *vec.Vec<uint>, xs const []uint) uint uses alloc { v.push(1); xs.len }\nf() uint uses alloc { v = vec.new<uint>(); mix(&v, v) }\n", selfhost_strict=True),
-    # E116: reject mutable slice coercion and tuple unpack of owner into view
+    # E116: reject unsupported view conversions
+    Case("d1_writer_slice_e116", "temporal", "check", "err:E116",
+         "import std/bytes\nf(w bytes.Writer) uint uses alloc { s str = w[..3]; s.len }\n",
+         must_contain=("cannot slice value of type",), selfhost_strict=True),
     Case("d1_vec_to_mut_slice_e116", "temporal", "check", "err:E116",
          _HDR + "f() uses alloc { v = vec.new<uint>(); xs []uint = v; _ = xs }\n", selfhost_strict=True),
     Case("d1_buf_to_mut_bytes_e116", "temporal", "check", "err:E116",

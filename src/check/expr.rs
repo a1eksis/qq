@@ -95,8 +95,8 @@ impl Checker<'_> {
                 if let Some(s) = start { self.check_bound(arena, ctx, *s, "slice bound"); }
                 if let Some(en) = end { self.check_bound(arena, ctx, *en, "slice bound"); }
                 if self.contains_void(bt) { self.value_error(ctx, span) }
-                else if bt == self.types.str_ { self.types.str_ } else {
-                    let et = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)).unwrap_or(self.types.u8_);
+                else if bt == self.types.str_ { self.types.str_ }
+                else if let Some(et) = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)) {
                     if exp_in == Some(self.types.str_) && et == self.types.u8_ { self.types.str_ } else {
                         // A read-only binding can still point to a mutable Vec or Buf.
                         let readonly = matches!(self.types.get(bt), Ty::Slice { is_const: true, .. } | Ty::Ptr { is_const: true, .. })
@@ -112,6 +112,11 @@ impl Checker<'_> {
                         }
                         self.types.slice(readonly || frozen && exp_in.is_none(), et)
                     }
+                } else {
+                    if ctx.report && bt != self.types.error {
+                        self.diags.error("E116", span, format!("cannot slice value of type '{}'", self.types.display(bt)));
+                    }
+                    self.types.error
                 }
             }
             Expr::Cast { ty, inner } => {

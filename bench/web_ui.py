@@ -14,8 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 def check_output(qq: Path, release: bool) -> None:
     # Write past a pipe buffer, reuse the storage and mix raw writes with lines.
     source = r"""import std/io
+import std/os
 import std/str
 main() uses io alloc:
+ assert((os.env("\xef\xbb\xbfQQ_INPUT_TEXT") ?? "") == "leading")
+ assert((os.env("QQ_INPUT_TEXT") ?? "") == "plain")
  b=str.repeat("a",131072)
  io.print(b.as_str())
  for i..b.len: b[i]='b'
@@ -31,7 +34,9 @@ finish()!overflow: fail overflow
         app.write_text(source, encoding="utf-8")
         for target in ("wasm32", "web"):
             cmd = [qq, "run", "-t", target, *(["--release"] if release else []), app]
-            p = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")), capture_output=True, timeout=30)
+            env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_INPUT_TEXT="plain")
+            env["\ufeffQQ_INPUT_TEXT"] = "leading"
+            p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=30)
             assert p.returncode == 1 and p.stdout == b"a" * 131072 + b"\xff\0\n\n", (cmd, p.returncode, len(p.stdout))
             assert p.stderr == b"b" * 131072 + "\ufeffΩ🦊\nqq error: overflow\n".encode(), (cmd, len(p.stderr))
 

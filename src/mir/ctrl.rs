@@ -82,7 +82,8 @@ impl Lowerer<'_> {
         let scrut = match *self.c.types.get(st) {
             Ty::Enum(eid) if self.c.types.enums[eid.0 as usize].is_tagged => {
                 let addr = sval.as_addr();
-                Scrut::Tagged { addr, tag: self.load_scalar(addr, self.c.types.u32_, false), eid }
+                let tag_ty = self.c.types.enums[eid.0 as usize].tag_ty(&self.c.types);
+                Scrut::Tagged { addr, tag: self.load_scalar(addr, tag_ty, false), eid }
             }
             Ty::Enum(eid) => Scrut::Scalar(sval.as_scalar(), Some(eid), false),
             Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Array { .. } => Scrut::Str(self.val_to_slice_addr(sval, st)),

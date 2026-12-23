@@ -148,9 +148,9 @@ impl Cleanup<'_, '_> {
         self.w.block = join;
     }
 
-    fn enum_fields(&mut self, variants: &[Vec<(TyId, u64)>]) {
-        let tag = self.load(0, self.w.c.types.u32_);
-        let local = self.declare(tag, self.w.c.types.u32_);
+    fn enum_fields(&mut self, tag_ty: TyId, variants: &[Vec<(TyId, u64)>]) {
+        let tag = self.load(0, tag_ty);
+        let local = self.declare(tag, tag_ty);
         let variants = variants.iter().filter(|fs| fs.iter().any(|(ty, _)| self.w.c.drops.call(*ty).is_some())).collect::<Vec<_>>();
         let Some((first, rest)) = variants.split_first() else { return };
         let left = self.read(local);
@@ -231,8 +231,10 @@ impl Walker<'_> {
                 lower.fields(&fields, packed);
             }
             Ty::Enum(id) => {
-                let variants = lower.w.c.types.enums[id.0 as usize].variants.iter().map(|v| v.fields.iter().map(|(_, ty, offset)| (*ty, *offset)).collect()).collect::<Vec<_>>();
-                lower.enum_fields(&variants);
+                let en = &lower.w.c.types.enums[id.0 as usize];
+                let tag_ty = en.tag_ty(&lower.w.c.types);
+                let variants = en.variants.iter().map(|v| v.fields.iter().map(|(_, ty, offset)| (*ty, *offset)).collect()).collect::<Vec<_>>();
+                lower.enum_fields(tag_ty, &variants);
             }
             Ty::Opt(inner) => lower.optional(*inner),
             Ty::Array { inner, len } => lower.array(*inner, *len),

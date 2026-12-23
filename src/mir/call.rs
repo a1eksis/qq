@@ -71,7 +71,7 @@ impl Lowerer<'_> {
         }
         let dst = self.zero_slot_layout(info.layout);
         let tag = self.const_u64(u64::from(vidx));
-        self.store_scalar(dst, tag, self.c.types.u32_);
+        self.store_scalar(dst, tag, info.tag_ty(&self.c.types));
         let fields = &info.variants[vidx as usize].fields;
         for (i, a) in args.iter().enumerate() {
             let fi = a.name.as_ref().and_then(|n| fields.iter().position(|f| f.0 == *n)).unwrap_or(i);

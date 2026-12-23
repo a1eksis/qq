@@ -242,14 +242,16 @@ layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint,
  chg
 
 layout_enum(sm *Sema, eid uint, mi uint, vs uint, vn uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
- // Layout relative to the payload. All field alignments divide the aligned tag prefix.
- al = 4; payload = 0
+ tagged = false
+ for i..vn { if sm.ctx.variants[vs + i].f_n > 0 { tagged = true; break } }
+ tag_sz = if !tagged: 4 elif vn <= 256: 1 elif vn <= 65536: 2 else: 4
+ al = tag_sz; max_end = tag_sz
  vv = vec.with_cap<VInfo>(vn)
  vfv = vec.new<VField>()
  for i..vn:
   v = sm.ctx.variants[vs + i]
   vv.push(VInfo{name=v.name f_s=vfv.len f_n=v.f_n})
-  off = 0
+  off = tag_sz
   for j..v.f_n:
    f = sm.ctx.fields[v.f_s + j]
    ft = resolve_ty(sm, mi, f.ty, ss, sn, fi, f.line, f.col, rep)
@@ -258,10 +260,8 @@ layout_enum(sm *Sema, eid uint, mi uint, vs uint, vn uint, ss uint, sn uint, fi 
    off = align_u(off, fa)
    vfv.push(VField{=name=f.name ty=ft off})
    off = safety_util.sat_add_sz(off, sm.ty_size(ft))
-  if off > payload: payload = off
- tagged = vfv.len != 0
- for j..vfv.len: vfv[j].off += al
- nsz = align_u(safety_util.sat_add_sz(al, payload), al)
+  if v.f_n > 0 && off > max_end: max_end = off
+ nsz = if tagged: align_u(max_end, al) else: 4
  if safety_util.check_size_cap(sm, nsz, fi, if vn > 0: sm.ctx.variants[vs].line else: 1, 1, rep): nsz = 4
  cur = sm.enums[eid]
  chg = cur.size != nsz || cur.align != al || cur.is_tagged != tagged || cur.v_n != vn

@@ -95,6 +95,21 @@ pub struct EnumInfo {
 }
 
 impl EnumInfo {
+    pub fn tag_size(&self) -> u64 {
+        if !self.is_tagged { 4 }
+        else if self.variants.len() <= 256 { 1 }
+        else if self.variants.len() <= 65536 { 2 }
+        else { 4 }
+    }
+
+    pub fn tag_ty(&self, types: &TypeArena) -> TyId {
+        match self.tag_size() {
+            1 => types.u8_,
+            2 => types.u16_,
+            _ => types.u32_,
+        }
+    }
+
     pub fn variant_index(&self, name: &str) -> Option<usize> {
         let name = if let Some((ty, variant)) = name.split_once('.') {
             if ty != self.generic_origin.as_ref().map_or(&self.name, |(_, n, _)| n) { return None; }

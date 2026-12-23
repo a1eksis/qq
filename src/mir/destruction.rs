@@ -32,7 +32,7 @@ impl Lowerer<'_> {
                 }
             }
             Ty::Enum(id) => {
-                let tag = self.load_scalar(base, types.u32_, false);
+                let tag = self.load_scalar(base, types.enums[id.0 as usize].tag_ty(types), false);
                 let done = self.new_block();
                 for (i, variant) in types.enums[id.0 as usize].variants.iter().enumerate() {
                     if !variant.fields.iter().any(|f| self.c.drops.call(f.1).is_some()) { continue; }

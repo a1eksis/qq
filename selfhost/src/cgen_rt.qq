@@ -64,7 +64,7 @@ emit_types(g *CGen) uses alloc mem:
  if has_cl: w(g, "typedef struct { uint64_t code; uint8_t *env; } qqt_clos;\n")
  for sid..sm.structs.len { w(g, "typedef struct qqs_"); wu(g, sid); w(g, " qqs_"); wu(g, sid); w(g, ";\n") }
  for eid..sm.enums.len:
-  if sm.enums[eid].is_tagged { w(g, "typedef struct qqe_"); wu(g, eid); w(g, " qqe_"); wu(g, eid); w(g, ";\n") }
+  if sm.enums[eid].is_tagged { w(g, "typedef union qqe_"); wu(g, eid); w(g, " qqe_"); wu(g, eid); w(g, ";\n") }
  for tid..sm.tys.len:
   t = sm.tys[tid]
   if t.kind == K_SLICE && t.a != T_U8 && tvis[t.a] == 0:
@@ -159,29 +159,25 @@ _dfs_enum(g *CGen, eid uint, svis, evis, tvis *Vec<byte>):
  for i..ei.v_n:
   v = g.sm.evars[ei.v_s + i]
   for j..v.f_n: _dfs_ty(g, g.sm.vfields[v.f_s + j].ty, svis, evis, tvis)
- al = if ei.align < 4: 4 else: ei.align
- poff = pool.align_u(4, al)
- w(g, "struct qqe_"); wu(g, eid); w(g, " { ")
- if ei.size > poff:
-  w(g, "uint32_t tag; _Alignas("); wu(g, al); w(g, ") union { uint8_t _raw["); wu(g, ei.size - poff); w(g, "]; ")
-  for i..ei.v_n:
-   v = g.sm.evars[ei.v_s + i]
-   has_nz = false
-   for j..v.f_n { if g.sm.ty_size(g.sm.vfields[v.f_s + j].ty) > 0 { has_nz = true; break } }
-   if !has_nz: continue
-   w(g, "struct { "); cur = 0
-   for j..v.f_n:
-    vf = g.sm.vfields[v.f_s + j]; fsz = g.sm.ty_size(vf.ty)
-    if fsz == 0: continue
-    fal = g.sm.ty_align(vf.ty); if fal < 1: fal = 1
-    rel = vf.off - poff
-    if rel > pool.align_u(cur, fal) { w(g, "uint8_t _p"); wu(g, j); wb(g, '['); wu(g, rel - cur); w(g, "]; "); cur = rel }
-    w(g, cty(g, vf.ty)); w(g, " f"); wu(g, j); w(g, "; "); cur = rel + fsz
-   w(g, "} v"); wu(g, i); w(g, "; ")
-  w(g, "} u; };\n")
- else:
-  if al > 4 { w(g, "_Alignas("); wu(g, al); w(g, ") ") }
-  w(g, "uint32_t tag; };\n")
+ tsz = ei.tag_size(); tct = cty(g, ei.tag_ty())
+ al = if ei.align < tsz: tsz else: ei.align
+ w(g, "union qqe_"); wu(g, eid); w(g, " { ")
+ if al > 1 { w(g, "_Alignas("); wu(g, al); w(g, ") ") }
+ w(g, "uint8_t _raw["); wu(g, ei.size); w(g, "]; struct { "); w(g, tct); w(g, " tag; }; ")
+ for i..ei.v_n:
+  v = g.sm.evars[ei.v_s + i]
+  has_nz = false
+  for j..v.f_n { if g.sm.ty_size(g.sm.vfields[v.f_s + j].ty) > 0 { has_nz = true; break } }
+  if !has_nz: continue
+  w(g, "struct { "); w(g, tct); w(g, " _t; "); cur = tsz
+  for j..v.f_n:
+   vf = g.sm.vfields[v.f_s + j]; fsz = g.sm.ty_size(vf.ty)
+   if fsz == 0: continue
+   fal = g.sm.ty_align(vf.ty); if fal < 1: fal = 1
+   if vf.off > pool.align_u(cur, fal) { w(g, "uint8_t _p"); wu(g, j); wb(g, '['); wu(g, vf.off - cur); w(g, "]; "); cur = vf.off }
+   w(g, cty(g, vf.ty)); w(g, " f"); wu(g, j); w(g, "; "); cur = vf.off + fsz
+  w(g, "} v"); wu(g, i); w(g, "; ")
+ w(g, "};\n")
  evis[eid] = 2
 
 emit_isa_helpers(g *CGen) uses alloc mem:

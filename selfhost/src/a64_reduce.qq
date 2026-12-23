@@ -1,4 +1,4 @@
-/// Widening integer dot products on contiguous, register-backed views.
+/// Widening integer sums and products on contiguous views.
 import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
 
 struct _Input: ptr, check, elem uint
@@ -26,17 +26,25 @@ _load(a *Asm, v, p, n uint) uses alloc:
   a.emit(op|(n << 12)|(p << 5)|v)
  else { for i..n/32: a.ldp_q_post(v + i*2, v + i*2 + 1, p, 32) }
 
-_block(a *Asm, wide, sg, dot, same bool, n uint) uses alloc:
+struct _Fold: prod, sum uint, wide, dot, same, signed bool
+
+_block(a *Asm, f _Fold, n uint) uses alloc:
  _load(a, 16, 9, n)
- if !same: _load(a, 20, 10, n)
- u = if sg: 0 else: 0x20000000
+ if !f.same: _load(a, 20, 10, n)
+ u = if f.signed: 0 else: 0x20000000
+ add = (if f.wide: 0x4ea06800 else: 0x4e606800)|u
  for i..(n + 15)/16:
-  x = 16 + i; y = if same: x else: x + 4
-  if dot: a.rrr(0x4e809400|u, i, x, y) // SDOT or UDOT
+  x = 16 + i; y = if f.same: x else: x + 4
+  if f.sum != 0:
+   if f.dot: a.rrr(0x4e809400|u, 4 + i, x, 26)
+   else:
+    a.emit((if f.wide: 0x4e602800 else: 0x4e202800)|u|(x << 5)|24) // S/UADDLP
+    a.emit(add|(24 << 5)|(4 + i)) // S/UADALP
+  if f.prod == 0: continue
+  if f.dot: a.rrr(0x4e809400|u, i, x, y) // SDOT or UDOT
   else:
    // Widen each product before accumulating, including pairs of minimum signed values.
-   mul = (if wide: 0x0e60c000 else: 0x0e20c000)|u
-   add = (if wide: 0x4ea06800 else: 0x4e606800)|u
+   mul = (if f.wide: 0x0e60c000 else: 0x0e20c000)|u
    a.rrr(mul, 24, x, y); a.emit(add|(24 << 5)|i)
    if n > 8 { a.rrr(mul|0x40000000, 25, x, y); a.emit(add|(25 << 5)|i) }
 
@@ -68,15 +76,61 @@ try_dot(g *AGen, st Stmt, iv, ir, end, er, eslot, ecv uint) bool uses alloc mem:
   if pending: g.a.ccmp(bound, er, 0, CC_HS) else: g.a.cmp(bound, er)
   pending = true
  slow = if pending: g.a.reserve() else: NO
- g.a.lsr_imm(ir, er, shift)
  g.a.mov_reg(9, l.ptr)
  if l.ptr != r.ptr: g.a.mov_reg(10, r.ptr)
- for i..4: g.a.movi_16b_0(i)
+ _vectors(g, ty, l.elem, ir, er, if dynamic: NO else: end, ar, 0, l.ptr == r.ptr)
+ g.a.mov_reg(ir, er)
+ if slow != NO: g.a.patch_cc_here(slow, CC_LO)
+ true
+
+_term(sm *Sema, id, iv, tmp, ty uint) bool:
+ if sm.einfo[id].ty != ty: return false
+ if tmp != NO: return bk_util.is_local(sm, id, tmp)
+ e = sm.ctx.exprs[id]
+ e.kind == EK_CAST && bk_util.is_local(sm, e.b, iv)
+
+/// X9 and X10 hold the view pointer and count. Return the jump past the scalar loop.
+try_iter(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
+ if !g.release || g.is_raw || g.esp != 0 || st.flag || st.b != NO || st.d == 0 || st.d > 3: return NO
+ sm = g.sm; el = sm.tys[si.var_ty]
+ if el.kind != K_INT || (el.a != 8 && el.a != 16): return NO
+ tmp = NO; ty = NO; sum = 0; prod = 0
+ for i..st.d:
+  sid = sm.ctx.ids[st.c + i]; s = sm.ctx.stmts[sid]; v = sm.sinfo[sid]
+  if i == 0 && (s.kind == SK_DECL || (s.kind == SK_ASSIGN && s.b == AO_SET && v.is_new)):
+   rhs = if s.kind == SK_DECL: s.b else: s.c
+   if st.d == 1 || rhs == NO || !_term(sm, rhs, si.var_id, NO, v.var_ty): return NO
+   tmp = v.var_id; ty = v.var_ty
+   continue
+  if s.kind != SK_ASSIGN || s.b != AO_ADD: return NO
+  if ty == NO: ty = sm.einfo[s.a].ty
+  if !(ty in T_U32, T_I32, T_U64, T_I64) || sm.tys[ty].a != el.a * 4 || sm.einfo[s.a].ty != ty || sm.einfo[s.c].ty != ty: return NO
+  r = a64_reg.pinned_of(g, s.a)
+  if r == 0 || r == sum || r == prod || sm.einfo[s.a].r1 == tmp || g.loc_nopin[sm.einfo[s.a].r1] != 0: return NO
+  e = sm.ctx.exprs[s.c]
+  if sum == 0 && _term(sm, s.c, si.var_id, tmp, ty): sum = r
+  elif prod == 0 && e.kind == EK_BINARY && e.a == BO_MUL && _term(sm, e.b, si.var_id, tmp, ty) && _term(sm, e.c, si.var_id, tmp, ty): prod = r
+  else: return NO
+ // Short views take the existing scalar loop, avoiding vector setup and horizontal sums.
+ g.a.cmp_imm(10, 8); small = g.a.reserve()
+ _vectors(g, ty, si.var_ty, 15, 10, NO, prod, sum, true)
+ done = g.a.reserve()
+ g.a.patch_cc_here(small, CC_LO)
+ done
+
+_vectors(g *AGen, ty, elem, ir, er, end, prod, sum uint, same bool) uses alloc:
+ wide = g.sm.tys[ty].a == 64; shift = if wide: 5 else: 6
+ dynamic = end == NO
+ // macOS arm64 includes DotProd. Generic Linux uses baseline Advanced SIMD.
+ f = _Fold{prod, sum, wide, !wide && !g.is_linux, same, g.sm.is_signed(elem)}
+ g.a.lsr_imm(ir, er, shift)
+ if prod != 0 { for i..4: g.a.movi_16b_0(i) }
+ if sum != 0:
+  if f.dot: g.a.emit(0x4f00e43a) // MOVI V26.16B, #1
+  for i..4: g.a.movi_16b_0(4 + i)
  skip = if dynamic: g.a.reserve() else: NO
  g.a.align16(); top = g.a.pos()
- // macOS arm64 includes DotProd. Generic Linux uses baseline Advanced SIMD.
- dot = !wide && !g.is_linux
- _block(&g.a, wide, sm.is_signed(l.elem), dot, l.ptr == r.ptr, 64)
+ _block(&g.a, f, 64)
  g.a.subs_imm(ir, ir, 1); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int))
  if skip != NO: g.a.patch_cbz_here(skip, ir)
  done = NO; aligned = NO
@@ -85,18 +139,20 @@ try_dot(g *AGen, st Stmt, iv, ir, end, er, eslot, ecv uint) bool uses alloc mem:
   if !dynamic && (end & (1 << (shift - k))) == 0: continue
   if dynamic && k == 4 { g.a.tst_imm(er, 0x1000 | (shift - 4)); aligned = g.a.reserve() }
   next = if dynamic: g.a.reserve() else: NO
-  _block(&g.a, wide, sm.is_signed(l.elem), dot, l.ptr == r.ptr, 64 >> k)
+  _block(&g.a, f, 64 >> k)
   if next != NO: g.a.patch_tbz_here(next, er, shift - k)
  if aligned != NO: g.a.patch_cc_here(aligned, CC_EQ)
  if done != NO: g.a.patch_cc_here(done, CC_EQ)
- g.a.mov_reg(ir, er)
+ if prod != 0: _finish(g, ty, prod, 0)
+ if sum != 0: _finish(g, ty, sum, 4)
+
+_finish(g *AGen, ty, ar, b uint) uses alloc:
+ wide = g.sm.tys[ty].a == 64
  add = if wide: 0x4ee08400 else: 0x4ea08400
- g.a.rrr(add, 0, 0, 1); g.a.rrr(add, 2, 2, 3); g.a.rrr(add, 0, 0, 2)
- g.a.emit(if wide: 0x4ee0bc00 else: 0x4eb1b800) // ADDP.2D or ADDV.4S
- g.a.fmov_from(wide, 14, 0)
+ g.a.rrr(add, b, b, b + 1); g.a.rrr(add, b + 2, b + 2, b + 3); g.a.rrr(add, b, b, b + 2)
+ g.a.emit((if wide: 0x4ee0bc00 else: 0x4eb1b800)|(b << 5)|b) // ADDP.2D or ADDV.4S
+ g.a.fmov_from(wide, 14, b)
  if wide: g.a.add(ar, ar, 14)
  else:
   g.a.rrr(0x0b000000, ar, ar, 14)
-  if sm.is_signed(ty): g.a.sxtw(ar, ar)
- if slow != NO: g.a.patch_cc_here(slow, CC_LO)
- true
+  if g.sm.is_signed(ty): g.a.sxtw(ar, ar)

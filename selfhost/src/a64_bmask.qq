@@ -91,11 +91,15 @@ _eval_bpred(sm *tys.Sema, eid, xlid uint, m *uint, ops *uint, dep uint) bool use
   *ops += 2; return true
  if k == ast.EK_IN && ex.c > 0 && _is_x_byte(sm, ex.a, xlid):
   trust { for q..4: m[q] = 0 }
+  lo = 255; hi = 0
   for i..ex.c:
    it = sm.ctx.ids[ex.b + i]; if !_is_byte_ty(sm, sm.unify(sm.einfo[ex.a].ty, sm.einfo[it].ty)): return false
    c = a64_opt.const_u64(sm, it); if !c.ok || c.v > 255: return false
+   lo min= c.v; hi max= c.v
    trust { m[c.v >> 6] |= 1 << (c.v & 63) }
-  *ops += ex.c; return true
+  // try_br_in already packs short spans into a register mask.
+  *ops += if hi-lo < 64 && ex.c > 4: 4 else: ex.c
+  return true
  if k == ast.EK_CALL && dep == 0 && ex.ival == 1 && sm.einfo[eid].ty == tys.T_BOOL && _is_x_byte(sm, sm.ctx.cargs[ex.d].val, xlid):
   be = _pure_bfn_body(sm, ex); if be != ast.NO: return _eval_bpred(sm, be, 0, m, ops, 1)
  false
@@ -159,11 +163,46 @@ pkg scan_char_mask(g *a64_gen.AGen, cond uint) uint uses mem:
  if a64_opt3.imm_cost(mask) >= 2: a64_opt3.rec_hc(g, mask)
  xlid
 
+_byte_leaf(sm *tys.Sema, fid uint) bool:
+ f = &sm.fns[fid]
+ if f.par_n != 1 || f.nlocals != 1 || f.recv != ast.NO || f.fallible || sm.fparams[f.par_s].ty != tys.T_U8: return false
+ !f.has_trust && f.cap_n == 0 && f.inf_eff == 0 && f.decl_eff == 0 && f.req_n == 0 && f.ens_n == 0 && f.ret_lid == ast.NO && !drop_plan.fn_has_drops(sm, fid)
+
+// Evaluate pure guards backwards so the first matching return wins.
+pkg try_classifier(g *a64_gen.AGen, fid uint) bool uses alloc mem:
+ sm = g.sm; f = &sm.fns[fid]
+ if f.body_n < 3 || !(f.ret in tys.T_U8, tys.T_U16, tys.T_U32, tys.T_U64, tys.T_I16, tys.T_I32, tys.T_I64): return false
+ start = f.body_s; n = f.body_n - 1
+ if !_byte_leaf(sm, fid): return false
+ last = sm.ctx.stmts[sm.ctx.ids[start+n]]
+ if !(last.kind in ast.SK_EXPR, ast.SK_RETURN): return false
+ fallback = bk_util.const_byte(sm, last.a)
+ if fallback > 255: return false
+ table byte[256]; ops = 0
+ for i..256: table[i] = fallback as byte
+ for j..n:
+  head = sm.ctx.stmts[sm.ctx.ids[start+n-j-1]]
+  if head.kind != ast.SK_IF: return false
+  d = sm.ctx.ifs[head.a]
+  if d.has_bind || d.th_n != 1 || d.el_n != 0 || d.eb_n != 0: return false
+  out = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+  if out.kind != ast.SK_RETURN: return false
+  val = bk_util.const_byte(sm, out.a); mask uint[4]; cost = 0
+  if val > 255 || !_eval_bpred(sm, d.cond, 0, mask.ptr, &cost, 0): return false
+  // Compound predicates may already collapse to one range or mask.
+  if sm.ctx.exprs[d.cond].kind != ast.EK_IN: cost min= 4
+  ops += cost
+  for i..256: if (mask[i >> 6] & (1 << (i & 63))) != 0: table[i] = val as byte
+ // Compare/branch and literal/return pairs cost two words. The table and leaf cost 69.
+ if 2*(ops+n+1) < 69 || a64_leaf.can_inline_fn(sm, ast.NO, fid, false, true): return false
+ off = g.ro.len; g.ro.push(table[..] as str)
+ a64_rt.emit_ro_addr(&g.a, 1, off); g.a.uxtb(0,0); g.a.ldr_reg(0,1,0,1); g.a.ret()
+ true
+
 // Fill a zero-initialized table for a pure byte-to-byte conditional.
 pkg byte_map(sm *tys.Sema, fid uint, table []byte) bool uses mem:
  f = sm.fns[fid]
- if f.par_n != 1 || f.nlocals != 1 || f.body_n != 1 || f.recv != ast.NO || f.fallible || f.ret != tys.T_U8 || sm.fparams[f.par_s].ty != tys.T_U8: return false
- if f.has_trust || f.cap_n != 0 || f.inf_eff != 0 || f.decl_eff != 0 || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != ast.NO || drop_plan.fn_has_drops(sm, fid): return false
+ if f.body_n != 1 || f.ret != tys.T_U8 || !_byte_leaf(sm, fid): return false
  body = sm.ctx.stmts[sm.ctx.ids[f.body_s]]
  if body.kind != ast.SK_IF: return false
  d = sm.ctx.ifs[body.a]

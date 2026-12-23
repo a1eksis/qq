@@ -29,7 +29,7 @@ QQ_STD=std ./target/release/qqc test examples/frames.qq std/bytes.qq
 
 Run one group with `cargo test --test compiler borrows::`. Run `cargo test --test compiler -- --list` to see every test. Use `-- --test-threads=1` when memory is limited.
 
-The complete bootstrap requires Apple Silicon macOS, Xcode Command Line Tools and Node.js for WebAssembly validation. It compares successive compiler outputs byte for byte. Run it without flags to verify, or add `--install` to update the local binaries in `bin/` after verification.
+The complete bootstrap runs natively on Apple Silicon macOS, Linux x86-64 and Linux ARM64 (with Clang and Node.js for the C11 and WebAssembly stages). It compares successive compiler outputs byte for byte. Run it without flags to verify, or add `--install` to update the local binaries in `bin/` after verification.
 
 ```sh
 ./selfhost/bootstrap.sh --install

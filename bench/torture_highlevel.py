@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from torture_backends import ROOT, TARGETS, run_suite_differential
+from torture_backends import COMPAT_SUITES, ROOT, TARGETS, run_suite_differential
 
 HIGHLEVEL_BACKENDS = {
     "native", "interp-sh", "interp-s0", "x86_64-linux",
@@ -65,11 +65,20 @@ def main(argv: list[str] | None = None) -> int:
     targets = [cfg for cfg in TARGETS if cfg.backend in HIGHLEVEL_BACKENDS]
 
     with tempfile.TemporaryDirectory(prefix="qq_highlevel_") as td:
+        tmp = Path(td)
         report = run_suite_differential(
             "highlevel", source, targets,
-            Path(args.qq).resolve(), Path(args.qqc).resolve(), Path(td),
+            Path(args.qq).resolve(), Path(args.qqc).resolve(), tmp,
             args.jobs, args.timeout, args.verbose, prefer_qemu=True,
         )
+        compat_reports = [
+            run_suite_differential(
+                name, code, targets,
+                Path(args.qq).resolve(), Path(args.qqc).resolve(), tmp,
+                args.jobs, args.timeout, args.verbose, prefer_qemu=True,
+            )
+            for name, code in COMPAT_SUITES.items()
+        ]
 
     feature_failures = [
         error for error in (
@@ -82,16 +91,32 @@ def main(argv: list[str] | None = None) -> int:
     passed = report["passed_targets"]
     total = report["total_targets"]
     mismatches = report["mismatches"]
+    compat_total = sum(item["total_targets"] for item in compat_reports)
+    compat_passed = sum(item["passed_targets"] for item in compat_reports)
+    compat_mismatches = [
+        (item["suite"], mismatch)
+        for item in compat_reports
+        for mismatch in item["mismatches"]
+    ]
     if feature_failures:
         print("\n".join(feature_failures))
     print(f"High-level .qq equivalence: {passed}/{total} targets PASS")
+    print(f"High-level compatibility probes: {compat_passed}/{compat_total} target runs PASS")
+    for item in compat_reports:
+        if item["mismatches"]:
+            print(f"{item['suite']}: {item['passed_targets']}/{item['total_targets']} targets PASS")
     if mismatches:
         for item in mismatches:
             if item["kind"] == "STDOUT_DIFF":
                 print(f"{item['target']} differs from {item['ref']}\n{item['diff']}")
             else:
                 print(f"{item['target']} failed rc={item['rc']}: {item['error']}")
-    return 0 if passed == total and not feature_failures else 1
+    for suite, item in compat_mismatches:
+        if item["kind"] == "STDOUT_DIFF":
+            print(f"{suite} {item['target']} differs from {item['ref']}\n{item['diff']}")
+        else:
+            print(f"{suite} {item['target']} failed rc={item['rc']}: {item['error']}")
+    return 0 if passed == total and not feature_failures and not compat_mismatches else 1
 
 
 if __name__ == "__main__":

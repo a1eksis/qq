@@ -38,6 +38,7 @@ impl Range {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(in crate::check) struct SplitState {
     pub(super) named: Vec<(VarId, u32, Range)>,
+    disjoint: Vec<(VarId, VarId)>,
 }
 
 impl SplitState {
@@ -51,15 +52,57 @@ impl SplitState {
 
     pub(in crate::check) fn forget(&mut self, v: VarId) {
         self.named.retain(|&(id, _, range)| id != v && !range.touches(v));
+        self.disjoint.retain(|&(a, b)| a != v && b != v);
     }
 
     pub(in crate::check) fn remember(&mut self, v: VarId, depth: u32, range: Range) {
+        self.disjoint.retain(|&(a, b)| a != v && b != v);
         if let Some(fact) = self.named.iter_mut().find(|(id, ..)| *id == v) { *fact = (v, depth, range); }
         else { self.named.push((v, depth, range)); }
     }
 
+    pub(in crate::check) fn disjoint_locals(&self, a: VarId, b: VarId) -> bool {
+        let pair = if a < b { (a, b) } else { (b, a) };
+        self.disjoint.binary_search(&pair).is_ok()
+    }
+
+    fn ranges_disjoint_locals(&self, a: VarId, b: VarId) -> bool {
+        let Some((_, _, x)) = self.named.iter().find(|(v, ..)| *v == a) else { return false };
+        let Some((_, _, y)) = self.named.iter().find(|(v, ..)| *v == b) else { return false };
+        Self::disjoint_ranges(*x, *y)
+    }
+
+    fn proves_disjoint(&self, a: VarId, b: VarId) -> bool {
+        self.disjoint_locals(a, b) || self.ranges_disjoint_locals(a, b)
+    }
+
+    fn disjoint_ranges(a: Range, b: Range) -> bool {
+        a.root == b.root && (a.lo == a.hi || b.lo == b.hi || a.hi.at_most(b.lo) || b.hi.at_most(a.lo))
+    }
+
     // A surviving interval must enclose the view on every incoming path.
     pub(in crate::check) fn join_from(&mut self, other: &Self) {
+        let mut disjoint = Vec::new();
+        for &(a, b) in &self.disjoint {
+            if other.proves_disjoint(a, b) { disjoint.push((a, b)); }
+        }
+        for &(a, b) in &other.disjoint {
+            let pair = if a < b { (a, b) } else { (b, a) };
+            if self.proves_disjoint(a, b) { disjoint.push(pair); }
+        }
+        for i in 0..self.named.len() {
+            let (a, da, ra) = self.named[i];
+            let Some((_, _, oa)) = other.named.iter().find(|(v, d, _)| *v == a && *d == da) else { continue };
+            for &(b, db, rb) in &self.named[i + 1..] {
+                if let Some((_, ob_depth, ob)) = other.named.iter().find(|(v, d, _)| *v == b && *d == db)
+                    && *ob_depth == db && Self::disjoint_ranges(ra, rb) && Self::disjoint_ranges(*oa, *ob) {
+                    let pair = if a < b { (a, b) } else { (b, a) };
+                    if a != b { disjoint.push(pair); }
+                }
+            }
+        }
+        disjoint.sort_unstable();
+        disjoint.dedup();
         self.named.retain_mut(|(v, d, r)| {
             let Some((_, _, s)) = other.named.iter().find(|(w, e, _)| v == w && d == e) else { return false };
             if r.root != s.root { return false; }
@@ -71,11 +114,15 @@ impl SplitState {
             }
             true
         });
+        self.disjoint = disjoint;
     }
 
     // A view of a retiring descriptor is contained in its parent's interval.
     // Retiring a local bound only loses that end of the interval.
     fn leave_since(&mut self, depth: u32, depths: &[(VarId, u32)]) {
+        for &(v, _) in depths.iter().rev().filter(|(_, d)| *d >= depth) {
+            self.disjoint.retain(|&(a, b)| a != v && b != v);
+        }
         for &(v, d) in depths.iter().rev() {
             if self.named.is_empty() { return; }
             if d < depth { continue; }

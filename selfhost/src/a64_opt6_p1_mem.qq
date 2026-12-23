@@ -1,0 +1,297 @@
+/// Pass-1 state, scratch layouts, and helper routines for the AArch64 post-emit optimizer.
+import a64_asm.*
+import a64_opt7.*
+import a64_opt8.*
+import a64_opt9.*
+import a64_opt10.*
+import a64_opt12.*
+
+pkg struct P1Aux:
+ amask, bc_n, nl_n, xl_n uint
+ alu_w, alu_d uint[31]
+ bc_b uint[8]
+ bc_a, bc_f byte[8]
+ nl_o uint[4]
+ nl_b, nl_r, nl_s byte[4]
+ xl_w uint[4]
+ xl_r byte[4]
+
+pkg struct P1Scratch:
+ ivals, cidx, fp_off, fo_idx, fp_idx uint[31]
+ ds_o, ds_i uint[8]
+ csrc, fp_src byte[31]
+ ds_w byte[8]
+
+pkg struct P1St:
+ sv uint[4]
+ vany, rmask, cmask, z8, z16, z32, imask, fomask, fpmask, vzm, ds_n uint
+ has_del, has_rx bool
+
+pkg p1_kill_copy(csrc *byte, cmask, r uint) uint:
+ if cmask == 0: return 0
+ cm = cmask & ~(1 << r)
+ m = cm
+ trust:
+  while m != 0:
+   d = ctz(m); m &= m - 1
+   if (csrc[d] as uint) == r: cm ^= 1 << d
+ cm
+
+pkg p1_clr_sv(sv *uint):
+ trust { sv[0] = 0; sv[1] = 0; sv[2] = 0; sv[3] = 0 }
+
+pkg p1_clr_sv_from(sb *byte, sv *uint, vany *uint, rmask *uint, cut uint):
+ if cut == 0 { p1_clr_sv(sv); *vany = 0; *rmask = 0; return }
+ nv = 0; nr = 0
+ trust:
+  for wi..4:
+   lo = wi << 6
+   if cut <= lo: sv[wi] = 0
+   elif cut < lo + 64: sv[wi] &= (1 << (cut - lo)) - 1
+   m = sv[wi]
+   if m != 0:
+    nv |= 1 << wi
+    while m != 0:
+     b = ctz(m); m &= m - 1
+     r = (sb[(wi << 6) + b] as uint) & 31
+     if r < 31: nr |= 1 << r
+ *vany = nv; *rmask = nr
+
+pkg p1_kill_fp_d(fsrc *byte, fm, d uint) uint:
+ if fm == 0: return 0
+ m = fm; nm = fm
+ trust:
+  while m != 0:
+   r = ctz(m); m &= m - 1
+   if ((fsrc[r] as uint) & 31) == d: nm ^= 1 << r
+ nm
+
+pkg p1_kill_bc(bca *byte, bcb *uint, bcf *byte, n, r uint) uint:
+ if n == 0: return 0
+ wn = 0
+ trust:
+  for q..n:
+   if (bca[q] as uint) != r && (((bcf[q] & 1) != 0) || (bcb[q] & 31) != r):
+    if wn != q { bca[wn] = bca[q]; bcb[wn] = bcb[q]; bcf[wn] = bcf[q] }
+    wn++
+ wn
+
+pkg p1_keep_bc_cs(bca *byte, bcb *uint, bcf *byte, n uint) uint:
+ if n == 0: return 0
+ wn = 0
+ trust:
+  for q..n:
+   if (bca[q] as uint) >= 19 && (((bcf[q] & 1) != 0) || (bcb[q] & 31) >= 19):
+    if wn != q { bca[wn] = bca[q]; bcb[wn] = bcb[q]; bcf[wn] = bcf[q] }
+    wn++
+ wn
+
+pkg p1_ds_kill_ov(dso, dsi *uint, dsw *byte, n, off, sz uint) uint:
+ if n == 0: return 0
+ wn = 0
+ trust:
+  for q..n:
+   if dso[q] + (dsw[q] as uint) <= off || off + sz <= dso[q]:
+    if wn != q { dso[wn] = dso[q]; dsi[wn] = dsi[q]; dsw[wn] = dsw[q] }
+    wn++
+ wn
+
+pkg p1_ds_store(wp *word, dso, dsi *uint, dsw *byte, n, idx, off, sz uint) (uint, bool):
+ wn = 0; del = false
+ trust:
+  for q..n:
+   o = dso[q]; w = dsw[q] as uint
+   if o >= off && o + w <= off + sz { wp[dsi[q]] = 0; del = true }
+   elif o + w <= off || off + sz <= o:
+    if wn != q { dso[wn] = o; dsi[wn] = dsi[q]; dsw[wn] = dsw[q] }
+    wn++
+  if wn == 8:
+   for q..7 { dso[q] = dso[q + 1]; dsi[q] = dsi[q + 1]; dsw[q] = dsw[q + 1] }
+   wn = 7
+  dso[wn] = off; dsi[wn] = idx; dsw[wn] = sz as byte; wn++
+ (wn, del)
+
+pkg p1_reads_nzcv(wp *word, tp *uint, k uint) bool:
+ w = trust { wp[k] as uint }
+ if (w & 0xff000010) == 0x54000000 || (w & 0x7fe00800) == 0x1a800000: return true
+ if (w & 0xffa00c00) == 0x1e200c00 || (w & 0xffe00410) == 0xfa400000: return true
+ w == 0xd503201f && (trust { tp[k >> 6] } & (1 << (k & 63))) == 0
+
+pkg p1_can_kill_copy(wp *word, tp *uint, tot, ci, i, didx, r uint, ret_x1 bool) bool:
+ if ci >= i || !peep_reg_dead(wp, tp, tot, didx, r, ret_x1): return false
+ trust:
+  for k in (ci + 1)..i:
+   if (tp[k >> 6] & (1 << (k & 63))) != 0: return false
+   wk = wp[k] as uint
+   if wk != 0 && wk != 0xd503201f && peep_rw_reg(wk, r) != 0: return false
+ true
+
+/// Removes indexed-load CSE entries whose destination, base, or index register equals `r`.
+pkg p1_kill_xl(xlw *uint, xlr *byte, n, r uint) uint:
+ if n == 0: return 0
+ wn = 0
+ trust:
+  for q..n:
+   w = xlw[q]
+   if (xlr[q] as uint) != r && ((w >> 5) & 31) != r && ((w >> 16) & 31) != r:
+    if wn != q { xlw[wn] = w; xlr[wn] = xlr[q] }
+    wn++
+ wn
+
+pkg p1_kill_aux(ax *P1Aux, r uint):
+ trust:
+  if ax.bc_n != 0: ax.bc_n = p1_kill_bc(ax.bc_a.ptr, ax.bc_b.ptr, ax.bc_f.ptr, ax.bc_n, r)
+  if ax.amask != 0: ax.amask = a64_opt3.peep_kill_alu(ax.alu_d.ptr, ax.amask, r)
+  if ax.nl_n != 0: ax.nl_n = a64_opt3.peep_kill_nl_r(ax.nl_b.ptr, ax.nl_r.ptr, ax.nl_s.ptr, ax.nl_o.ptr, ax.nl_n, r)
+  if ax.xl_n != 0: ax.xl_n = p1_kill_xl(ax.xl_w.ptr, ax.xl_r.ptr, ax.xl_n, r)
+
+pkg p1_clr_aux(ax *P1Aux):
+ ax.amask = 0; ax.bc_n = 0; ax.nl_n = 0; ax.xl_n = 0
+
+pkg p1_clr_all(st *P1St, ax *P1Aux):
+ if st.vany != 0 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0 }
+ st.cmask = 0; st.z8 = 0; st.z16 = 0; st.z32 = 0; st.imask = 0
+ st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0
+ p1_clr_aux(ax)
+
+pkg p1_kill_reg(st *P1St, sb *byte, sc *P1Scratch, ax *P1Aux, r uint, clr_z bool):
+ rb = 1 << r
+ if (st.rmask & rb) != 0 { st.rmask ^= rb; st.vany = peep_kill_r(sb, st.sv.ptr, st.vany, r) }
+ if st.cmask != 0: st.cmask = p1_kill_copy(sc.csrc.ptr, st.cmask, r)
+ if clr_z { st.z8 &= ~rb; st.z16 &= ~rb; st.z32 &= ~rb }
+ st.imask &= ~rb; st.fomask &= ~rb; st.fpmask &= ~rb
+ if (ax.amask | ax.bc_n | ax.nl_n | ax.xl_n) != 0: p1_kill_aux(ax, r)
+
+pkg p1_kill_dead_src(st *P1St, sc *P1Scratch, ax *P1Aux, r uint):
+ kb = 1 << r
+ st.cmask = p1_kill_copy(sc.csrc.ptr, st.cmask, r)
+ st.imask &= ~kb; st.z8 &= ~kb; st.z16 &= ~kb; st.z32 &= ~kb
+ st.fomask &= ~kb; st.fpmask &= ~kb
+ if (ax.amask | ax.bc_n | ax.nl_n | ax.xl_n) != 0: p1_kill_aux(ax, r)
+
+pkg p1_set_z_sz(st *P1St, rbit, sz uint):
+ if sz == 0 { st.z8 |= rbit; st.z16 |= rbit; st.z32 |= rbit }
+ elif sz == 1 { st.z8 &= ~rbit; st.z16 |= rbit; st.z32 |= rbit }
+ elif sz == 2 { st.z8 &= ~rbit; st.z16 &= ~rbit; st.z32 |= rbit }
+ else { st.z8 &= ~rbit; st.z16 &= ~rbit; st.z32 &= ~rbit }
+
+pkg p1_handle_uoff(
+ st *P1St, wp *word, tp *uint, sb *byte, sc *P1Scratch, ax *P1Aux,
+ w, i, body0, tot uint, ret_x1 bool, mn_p *uint
+):
+ trust:
+  rn = (w >> 5) & 31
+  if st.fomask != 0 && rn != 29 && rn < 31 && (st.fomask & (1 << rn)) != 0:
+   sz0 = w >> 30; nb = sc.fp_off[rn] + (((w >> 10) & 0xfff) << sz0)
+   if (nb & ((1 << sz0) - 1)) == 0 && (nb >> sz0) <= 4095:
+    w = (w & 0xffc0001f) | ((nb >> sz0) << 10) | (29 << 5); wp[i] = w as word
+    if p1_can_kill_copy(wp, tp, tot, sc.fo_idx[rn], i, i - 1, rn, ret_x1):
+     wp[sc.fo_idx[rn]] = 0; st.has_del = true; p1_kill_dead_src(st, sc, ax, rn)
+    rn = 29
+  sz = w >> 30; boff = ((w >> 10) & 0xfff) << sz; rt = w & 31
+  if rn == 29:
+   if (w & 0x00400000) == 0:
+    if rt < 31 && (st.imask & (1 << rt)) != 0 && sc.ivals[rt] == 0 { w |= 31; wp[i] = w as word; rt = 31 }
+    elif rt < 31 && (st.cmask & (1 << rt)) != 0:
+     orig = sc.csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word; ci = sc.cidx[rt]
+     if p1_can_kill_copy(wp, tp, tot, ci, i, i, rt, ret_x1) { wp[ci] = 0; st.has_del = true; p1_kill_dead_src(st, sc, ax, rt) }
+     rt = orig
+    ax.nl_n = 0; ax.xl_n = 0
+    nds, dkd = p1_ds_store(wp, sc.ds_o.ptr, sc.ds_i.ptr, sc.ds_w.ptr, st.ds_n, i, boff, 1 << sz)
+    st.ds_n = nds
+    if dkd: st.has_del = true
+    if boff < 2048:
+     si = boff >> 3; wi = si >> 6; sbit = 1 << (si & 63)
+     if sz != 1 && (boff & 7) == 0:
+      sb[si] = (((if sz == 3: 0 elif sz == 2: 1 else: 2) << 5) | rt) as byte
+      st.sv[wi] |= sbit; st.vany |= 1 << wi
+      if rt < 31: st.rmask |= 1 << rt
+     else:
+      st.sv[wi] &= ~sbit
+      if st.sv[wi] == 0: st.vany &= ~(1 << wi)
+    return
+   if sz != 1 && boff < 2048 && (boff & 7) == 0:
+    si = boff >> 3; wi = si >> 6; sbit = 1 << (si & 63); wt = if sz == 3: 0 elif sz == 2: 1 else: 2; hit = false
+    if (st.sv[wi] & sbit) != 0 && rt < 31:
+     ent = sb[si] as uint; cw = ent >> 5; cr = ent & 31
+     if cw <= wt:
+      hit = true; rbit = 1 << rt
+      if cr == 31:
+       wp[i] = (0xd2800000 | rt) as word
+       if rt == 29 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0; st.cmask = 0; st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; p1_clr_aux(ax) }
+       else: p1_kill_reg(st, sb, sc, ax, rt, false)
+       sc.ivals[rt] = 0; st.imask |= rbit
+      elif wt == 0:
+       if rt == cr { wp[i] = 0; st.has_del = true }
+       else:
+        wp[i] = (0xaa0003e0 | (cr << 16) | rt) as word
+        if rt == 29 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0; st.cmask = 0; st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; p1_clr_aux(ax) }
+        else { p1_kill_reg(st, sb, sc, ax, rt, false); sc.csrc[rt] = cr as byte; sc.cidx[rt] = i; st.cmask |= rbit }
+        if (st.imask & (1 << cr)) != 0 { sc.ivals[rt] = sc.ivals[cr]; st.imask |= rbit } else { st.imask &= ~rbit }
+      elif wt == 1:
+       wp[i] = (0x2a0003e0 | (cr << 16) | rt) as word
+       if rt == 29 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0; st.cmask = 0; st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; p1_clr_aux(ax) }
+       else: p1_kill_reg(st, sb, sc, ax, rt, false)
+       st.imask &= ~rbit
+      else:
+       if rt == cr && (st.z8 & (1 << cr)) != 0 { wp[i] = 0; st.has_del = true }
+       else:
+        wp[i] = (0x53001c00 | (cr << 5) | rt) as word
+        if rt == 29 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0; st.cmask = 0; st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; p1_clr_aux(ax) }
+        else: p1_kill_reg(st, sb, sc, ax, rt, false)
+        st.imask &= ~rbit
+    if !hit:
+     if st.ds_n != 0: st.ds_n = p1_ds_kill_ov(sc.ds_o.ptr, sc.ds_i.ptr, sc.ds_w.ptr, st.ds_n, boff, 1 << sz)
+     if rt == 29: p1_clr_all(st, ax)
+     elif rt < 31:
+      rbit = 1 << rt; p1_kill_reg(st, sb, sc, ax, rt, false)
+      sb[si] = ((wt << 5) | rt) as byte; st.sv[wi] |= sbit; st.vany |= 1 << wi; st.rmask |= rbit
+   else:
+    if st.ds_n != 0: st.ds_n = p1_ds_kill_ov(sc.ds_o.ptr, sc.ds_i.ptr, sc.ds_w.ptr, st.ds_n, boff, 1 << sz)
+    if rt == 29: p1_clr_all(st, ax)
+    elif rt < 31: p1_kill_reg(st, sb, sc, ax, rt, false)
+   if rt == 29 { st.z8 = 0; st.z16 = 0; st.z32 = 0 } elif rt < 31: p1_set_z_sz(st, 1 << rt, sz)
+   return
+  if (w & 0x00400000) == 0 && rt < 31 && (st.imask & (1 << rt)) != 0 && sc.ivals[rt] == 0 { w |= 31; wp[i] = w as word; rt = 31 }
+  if st.cmask != 0:
+   kr1 = 31; kr2 = 31
+   if rn < 31 && (st.cmask & (1 << rn)) != 0 { w = (w & 0xfffffc1f) | ((sc.csrc[rn] as uint) << 5); kr1 = rn }
+   if (w & 0x00400000) == 0 && rt < 31 && (st.cmask & (1 << rt)) != 0 { w = (w & 0xffffffe0) | (sc.csrc[rt] as uint); kr2 = rt }
+   if (kr1 & kr2) != 31:
+    wp[i] = w as word
+    if kr1 < 31 && p1_can_kill_copy(wp, tp, tot, sc.cidx[kr1], i, i - 1, kr1, ret_x1) { wp[sc.cidx[kr1]] = 0; st.has_del = true; p1_kill_dead_src(st, sc, ax, kr1) }
+    if kr2 < 31 && kr2 != kr1 && (st.cmask & (1 << kr2)) != 0 && p1_can_kill_copy(wp, tp, tot, sc.cidx[kr2], i, i - 1, kr2, ret_x1) { wp[sc.cidx[kr2]] = 0; st.has_del = true; p1_kill_dead_src(st, sc, ax, kr2) }
+    rn = (w >> 5) & 31; rt = w & 31
+  st.ds_n = 0
+  if rn != 29 && rn < 31:
+   if (w & 0x00400000) == 0:
+    ax.xl_n = 0; ax.nl_n = a64_opt3.peep_kill_nl_st(ax.nl_b.ptr, ax.nl_r.ptr, ax.nl_s.ptr, ax.nl_o.ptr, ax.nl_n, rn, boff, 1 << sz)
+    if sz == 3 && rt < 31 && rt != 29 && rt != rn:
+     q = if ax.nl_n < 4: ax.nl_n else: 3
+     ax.nl_b[q] = rn as byte; ax.nl_r[q] = rt as byte; ax.nl_s[q] = 3; ax.nl_o[q] = boff
+     if ax.nl_n < 4: ax.nl_n++
+    if st.vany != 0 { if *mn_p == 0xffffffff { *mn_p = min_esc_fp(wp, body0, tot) }; p1_clr_sv_from(sb, st.sv.ptr, &st.vany, &st.rmask, (*mn_p) >> 3) }
+    return
+   if ax.nl_n != 0 && rt < 31 && rt != 29:
+    hit_c = 31
+    for q..ax.nl_n { if (ax.nl_b[q] as uint) == rn && ax.nl_o[q] == boff && (ax.nl_s[q] as uint) == sz { hit_c = ax.nl_r[q] as uint; break } }
+    if hit_c < 31:
+     if rt == hit_c { wp[i] = 0; st.has_del = true; return }
+     wp[i] = (0xaa0003e0 | (hit_c << 16) | rt) as word
+     rbit = 1 << rt; p1_kill_reg(st, sb, sc, ax, rt, false)
+     sc.csrc[rt] = hit_c as byte; sc.cidx[rt] = i; st.cmask |= rbit
+     p1_set_z_sz(st, rbit, sz)
+     return
+   if rt == 29: p1_clr_all(st, ax)
+   elif rt < 31:
+    rbit = 1 << rt; p1_kill_reg(st, sb, sc, ax, rt, false); p1_set_z_sz(st, rbit, sz)
+    if rt != rn:
+     q = if ax.nl_n < 4: ax.nl_n else: 3
+     ax.nl_b[q] = rn as byte; ax.nl_r[q] = rt as byte; ax.nl_s[q] = sz as byte; ax.nl_o[q] = boff
+     if ax.nl_n < 4: ax.nl_n++
+   return
+  if (w & 0x00400000) == 0:
+   if st.vany != 0 { if *mn_p == 0xffffffff { *mn_p = min_esc_fp(wp, body0, tot) }; p1_clr_sv_from(sb, st.sv.ptr, &st.vany, &st.rmask, (*mn_p) >> 3) }
+   ax.nl_n = 0; ax.xl_n = 0
+  elif rt == 29: p1_clr_all(st, ax)
+  elif rt < 31 { p1_kill_reg(st, sb, sc, ax, rt, false); p1_set_z_sz(st, 1 << rt, sz) }

@@ -1,0 +1,240 @@
+/// Post-emit AArch64 cold-block shrink-wrapping analysis and rewrite helpers.
+
+import a64_asm.*
+import a64_opt9.*
+import a64_opt14
+
+pkg is_sp_or_fp_op_sw(w uint) bool:
+ if (w & 0x1f800000) == 0x11000000:
+  rn = (w >> 5) & 31
+  if rn == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31):
+   return true
+ (((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31
+
+pkg is_exit_insn_sw(wp *word, mp *uint, k, tot uint) bool:
+ w = trust { wp[k] as uint }
+ tk = trust { mp[k] >> 56 }
+ if w == 0xd65f03c0 || (w == 0xd503201f && (tk == 4 || tk == 6)):
+  return true
+ if w != 0xd503201f && (w & 0xfc000000) == 0x14000000:
+  t = br_tgt9(k, w)
+  return t < 0 || (t as uint) >= tot
+ false
+
+pkg is_call_insn_sw(w, tk uint) bool:
+ tk == 3 || tk == 5 || tk == 9 || (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000
+
+pkg skip_ex_cb_sw(any_ex bool, cbn, k uint, ex_cb *byte, cbs_a, insp_a *uint) bool:
+ if !any_ex: return false
+ trust:
+  for ci..cbn:
+   if ex_cb[ci] != 0 && k >= cbs_a[ci] && k < insp_a[ci]:
+    return true
+ false
+
+pkg cold_sw_mark_epi(wp *word, mp *uint, nb, tot, cs_n, ep_ldp uint, cs_w *uint, is_epi *uint, is_cs_only, ret_x1 bool) bool:
+ o_ud = tot + nb * 5
+ trust:
+  for b..nb:
+   bm = mp[tot + b]; bs = bm & 0xffff; be = (bm >> 16) & 0xffff
+   for k in bs..be:
+    w = wp[k] as uint; if w == 0: continue
+    if !is_exit_insn_sw(wp, mp, k, tot): continue
+    p = k
+    while p > bs:
+     p--
+     if wp[p] != 0: break
+    if wp[p] == 0 || (wp[p] as uint) != ep_ldp: return false
+    is_epi[p >> 6] |= 1 << (p & 63)
+    qi = cs_n
+    while qi > 0:
+     qi--
+     while p > bs:
+      p--
+      if wp[p] != 0: break
+     if wp[p] == 0 || (wp[p] as uint) != cs_w[qi]: return false
+     is_epi[p >> 6] |= 1 << (p & 63)
+  if is_cs_only:
+   for b..nb:
+    bm = mp[tot + b]; bs = bm & 0xffff; be = (bm >> 16) & 0xffff; cf = 0
+    for k in bs..be:
+     w = wp[k] as uint
+     if w == 0 || (is_epi[k >> 6] & (1 << (k & 63))) != 0 || w == 0xd503201f || w == 0xd65f03c0:
+      continue
+     if cf == 0:
+      if (w & 0xffc07fff) == 0xa9807bfd:
+       im = (w >> 15) & 0x7f
+       if (im & 0x40) == 0: return false
+       cf = (128 - im) * 8
+       if cf < 16 || cf > 512 || (cf & 15) != 0: return false
+       continue
+     elif w == (0xa8c07bfd | ((cf >> 3) << 15)):
+      cf = 0; continue
+     elif (w & 0xff8003e0) == 0xa90003e0:
+      o = ((w >> 15) & 0x7f) * 8
+      if o + 16 > cf || (w & 31) >= 19 || ((w >> 10) & 31) >= 19: return false
+      continue
+     elif (w & 0xff8003e0) == 0xf90003e0:
+      o = ((w >> 10) & 0xfff) * 8
+      if o + 8 > cf || (w & 31) >= 19: return false
+      continue
+     ud = mp[o_ud + k]; iug = 0; idg = 0
+     if ud != 0xffffffff { iug = ud & 0xffffffff; idg = ud >> 32 }
+     else { iug, idg, _, _, _ = cls9(w, mp[k] >> 32, ret_x1) }
+     if iug == 0xffffffff || ((iug | idg) & (1 << 29)) != 0 || is_sp_or_fp_op_sw(w):
+      return false
+    if cf != 0: return false
+ true
+
+pkg cold_sw_plan_cb(wp *word, mp *uint, is_epi *uint, cb_a *uint, cbn, nb, tot, used_cs, nc_frw, n_stk_b uint, ret_x1 bool, cbs_a, insp_a, cbg_a *uint, ex_cb *byte, any_ex_o *bool) bool:
+ o_gi = tot + nb * 2; o_fi = tot + nb * 4; o_ud = tot + nb * 5
+ trust:
+  for ci..cbn:
+   cb = cb_a[ci]; if cb == 0: return false
+   cbm = mp[tot + cb]; cbs = cbm & 0xffff; cbe = (cbm >> 16) & 0xffff
+   cs0b = (cbm >> 32) & 0xffff; cs1b = (cbm >> 48) & 0xffff
+   is_ep_ex = cs1b == 0xffff && cs0b < nb && a64_opt14.is_pure_ep_bb(wp, mp, is_epi, tot, nb, cs0b)
+   is_ex = (cs0b == 0xffff && cs1b == 0xffff) || is_ep_ex
+   if (!is_ex && cs0b == 0xffff) || cs0b == cb || cs1b == cb: return false
+   ex_cb[ci] = if is_ep_ex: 2 elif is_ex: 1 else: 0
+   lk_cb = cbe
+   for k in cbs..cbe:
+    if wp[k] != 0: lk_cb = k
+   if lk_cb >= cbe: return false
+   if is_ex:
+    ok_ex = is_ep_ex || is_exit_insn_sw(wp, mp, lk_cb, tot)
+    if !ok_ex: return false
+    for k in cbs..cbe:
+     wk = wp[k] as uint
+     if wk != 0 && ((wk & 0xffe0001f) == 0xd4200000 || (mp[k] >> 56) == 10): return false
+    cbs_a[ci] = cbs; insp_a[ci] = cbe
+    cbg_a[ci] = (mp[o_gi + cb] & 0x7fffffff) & used_cs
+    *any_ex_o = true
+    continue
+   if in_cycle9(mp, tot, nb, cb):
+    pc = 0; oth_p = 0xffff; all_cond = true; is_exit_c = false
+    for p..nb:
+     pm = mp[tot + p]; ps0 = (pm >> 32) & 0xffff; ps1 = (pm >> 48) & 0xffff
+     if ps0 == cb || ps1 == cb:
+      pc++
+      if ps0 >= nb || ps1 >= nb || ps0 == ps1: all_cond = false
+      oth_p = if ps0 == cb: ps1 else: ps0
+    for xi..2:
+     xb = if xi == 0: cs0b else: cs1b
+     if xb < nb:
+      xbm = mp[tot + xb]; xs0 = (xbm >> 32) & 0xffff; xs1 = (xbm >> 48) & 0xffff
+      if (xs0 == 0xffff && xs1 == 0xffff) || (xs1 == 0xffff && xs0 < nb && (mp[tot + xs0] >> 32) == 0xffffffff):
+       is_exit_c = true
+    if !all_cond || pc == 0 || pc > 2 || !((pc == 1 && cs1b == 0xffff && cs0b == oth_p) || is_exit_c):
+     return false
+   for cj..cbn:
+    if cj != ci && (cs0b == cb_a[cj] || cs1b == cb_a[cj]): return false
+   lw_cb = wp[lk_cb] as uint
+   is_term_br = lw_cb != 0xd503201f && (lw_cb & 0x1c000000) == 0x14000000 && (lw_cb & 0xfc000000) != 0x94000000 && (lw_cb & 0xfffffc1f) != 0xd63f0000
+   ins_post = if is_term_br: lk_cb else: cbe
+   if ci + 1 < cbn && ins_post >= (mp[tot + cb_a[ci + 1]] & 0xffff): return false
+   cb_lg = (mp[o_gi + cb] >> 32) & 0x7fffffff
+   cb_lf = (mp[o_fi + cb] >> 32) & 0xffffffff
+   cb_g_acr = 0; cb_f_acr = 0; wr_pre = 0; rw_post = 0
+   seen_c = false; n_c = 0; k_bl = 0; stk_pre = false; stk_post = false
+   for k in cbs..cbe:
+    w = wp[k] as uint; if w == 0: continue
+    tag = mp[k] >> 32; tk = tag >> 24
+    if w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000 || tk == 4 || tk == 6 || tk == 10:
+     return false
+    ud = mp[o_ud + k]; iug = 0; idg = 0
+    if ud != 0xffffffff { iug = ud & 0xffffffff; idg = ud >> 32 }
+    else { iug, idg, _, _, _ = cls9(w, tag, ret_x1) }
+    is_c = is_call_insn_sw(w, tk)
+    is_sk = ((iug | idg) & 0x60000000) != 0 || is_sp_or_fp_op_sw(w)
+    if is_c { seen_c = true; n_c++; k_bl = k }
+    elif !seen_c { wr_pre |= idg & used_cs; if is_sk: stk_pre = true }
+    else:
+     if is_sk: stk_post = true
+     if k < ins_post: rw_post |= (iug | idg) & used_cs
+   k = cbe
+   while k > cbs:
+    k--; w = wp[k] as uint; if w == 0: continue
+    tag = mp[k] >> 32; tk = tag >> 24
+    ud = mp[o_ud + k]; iug = 0; idg = 0; iuf = 0; idf = 0
+    if ud != 0xffffffff { iug = ud & 0xffffffff; idg = ud >> 32 }
+    else { iug, idg, iuf, idf, _ = cls9(w, tag, ret_x1) }
+    if is_call_insn_sw(w, tk):
+     cb_g_acr |= cb_lg & used_cs
+     cb_f_acr |= cb_lf & 0xffff00ff & nc_frw
+    cb_lg = (cb_lg & ~idg) | iug
+    cb_lf = (cb_lf & ~idf) | iuf
+   if cb_f_acr != 0 || (cb_g_acr & wr_pre) != 0: return false
+   if (cb_g_acr & rw_post) != 0:
+    if n_c == 1 && !stk_post && (!stk_pre || n_stk_b == 1) && k_bl + 1 <= ins_post:
+     ins_post = k_bl + 1
+    else:
+     return false
+   cbs_a[ci] = cbs; insp_a[ci] = ins_post; cbg_a[ci] = cb_g_acr
+ true
+
+pkg cold_sw_rewrite(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, is_epi *uint, sw, body, tot, sf, st_tr, pb_r, cs0, cs_n, ep_ldp, cbn uint, p_w, cs_w, cbs_a, insp_a, cbg_a *uint, ex_cb, rmap *byte, any_ex, has_fp bool) uses alloc mem:
+ trust:
+  wp = (words.ptr as uint + sw * 4) as *word
+  for k..body: wp[k] = 0
+  for k in body..tot:
+   if skip_ex_cb_sw(any_ex, cbn, k, ex_cb, cbs_a, insp_a): continue
+   if (is_epi[k >> 6] & (1 << (k & 63))) != 0 { wp[k] = 0; continue }
+   w = wp[k] as uint; if w == 0: continue
+   nw = w
+   for i..10:
+    if rmap[i] < 31: nw = rename_gpr9(nw, 19 + i, rmap[i] as uint)
+   wp[k] = nw as word
+  for k in body..tot:
+   if skip_ex_cb_sw(any_ex, cbn, k, ex_cb, cbs_a, insp_a): continue
+   w = wp[k] as uint
+   if w != 0xd503201f && (w & 0xfc000000) == 0x14000000:
+    t = br_tgt9(k, w)
+    if t >= (body as int) && (t as uint) < tot:
+     tu = t as uint
+     while tu < tot && wp[tu] == 0: tu++
+     if tu < tot && (wp[tu] as uint) == 0xd65f03c0:
+      wp[k] = 0xd65f03c0 as word
+ ci = cbn
+ while ci > 0:
+  ci--; pre word[18]; pre_n = 0
+  if trust { ex_cb[ci] } != 0:
+   if trust { ex_cb[ci] } == 2:
+    a64_opt14.emit_ex_ep14(words, fixups, trap_brs, sw, sf, st_tr, trust { cbs_a[ci] }, trust { insp_a[ci] }, cs_n, ep_ldp, cs_w)
+   for q..(cs0 + cs_n):
+    pre[pre_n] = trust { p_w[q] } as word; pre_n++
+   for i..10:
+    if (trust { cbg_a[ci] } & (1 << (19 + i))) != 0:
+     pre[pre_n] = (0xaa0003e0 | ((trust { rmap[i] } as uint) << 16) | (19 + i)) as word; pre_n++
+   splice_ph(words, fixups, trap_brs, sw, words.len - sw, sf, st_tr, trust { cbs_a[ci] }, 1 << 30, pre.ptr, pre_n)
+   continue
+  sv_r uint[10]; svn = 0
+  for i..10:
+   if (trust { cbg_a[ci] } & (1 << (19 + i))) != 0:
+    sv_r[svn] = trust { rmap[i] } as uint; svn++
+  post word[8]; post_n = 0
+  pre[pre_n] = trust { p_w[0] } as word; pre_n++
+  if has_fp { pre[pre_n] = 0x910003fd as word; pre_n++ }
+  si = 0; qi = 0
+  while si < svn && qi < cs_n:
+   pw = trust { p_w[cs0 + qi] }
+   if (pw & 0xffc003e0) == (0xa9000000 | (pb_r << 5)):
+    if si + 1 < svn:
+     bm = (pw & 0xffff8000) | (pb_r << 5)
+     pre[pre_n] = (bm | (sv_r[si + 1] << 10) | sv_r[si]) as word; pre_n++
+     post[post_n] = (bm | 0x00400000 | (sv_r[si + 1] << 10) | sv_r[si]) as word; post_n++
+     si += 2
+    else:
+     o3 = (pw >> 15) & 0x7f
+     pre[pre_n] = (0xf9000000 | (o3 << 10) | (pb_r << 5) | sv_r[si]) as word; pre_n++
+     post[post_n] = (0xf9400000 | (o3 << 10) | (pb_r << 5) | sv_r[si]) as word; post_n++
+     si++
+   else:
+    bm = pw & 0xffffffe0
+    pre[pre_n] = (bm | sv_r[si]) as word; pre_n++
+    post[post_n] = (bm | 0x00400000 | sv_r[si]) as word; post_n++
+    si++
+   qi++
+  post[post_n] = ep_ldp as word; post_n++
+  splice_ph(words, fixups, trap_brs, sw, words.len - sw, sf, st_tr, trust { insp_a[ci] }, 0, post.ptr, post_n)
+  splice_ph(words, fixups, trap_brs, sw, words.len - sw, sf, st_tr, trust { cbs_a[ci] }, 1 << 30, pre.ptr, pre_n)

@@ -1,0 +1,331 @@
+/// Phase-6 AArch64 post-emit optimizer: generalized natural-loop Machine LICM and pre-filter scans.
+
+import a64_asm.*
+import a64_opt7.*
+import a64_opt9.*
+import a64_opt12.*
+import a64_opt10: is_non_fp_store10
+
+_is_hoist_cold_stub(wp *word, mp *uint, top, back, k, tu uint) bool:
+ w = trust { wp[k] as uint }
+ if !(k >= back + 8 && tu >= top + 2 && (w & 0xfc000000) == 0x14000000): return false
+ w2 = trust { wp[tu - 2] as uint }
+ (w2 & 0x7e000000) == 0x36000000 && br_tgt9(tu - 2, w2) == ((k - 7) as int) && (trust { mp[k - 3] } >> 56) == 5 && (trust { wp[k - 7] } as uint) == 0xa9bf7ffe && (trust { mp[k - 7] } & 0xffff) == (trust { mp[k] } & 0xffff)
+
+_licm10_check_nat(wp *word, mp *uint, br_m *uint, nbr, body, tot, top, back uint) bool:
+ trust:
+  if nbr <= 128:
+   for bi..nbr:
+    bm0 = br_m[bi]; k = bm0 & 0xffff; tu = (bm0 >> 16) & 0xffff
+    if (bm0 & (1 << 32)) != 0:
+     if tu >= top && tu <= back: return false
+     continue
+    if (k < top || k > back) && tu > top && tu <= back:
+     if !_is_hoist_cold_stub(wp, mp, top, back, k, tu): return false
+    if k >= top && k <= back && tu == top && (bm0 & (1 << 33)) != 0:
+     return false
+  else:
+   for k in body..tot:
+    w = wp[k] as uint
+    if w == 0 || (w & 0x1c000000) != 0x14000000: continue
+    if (w & 0xfc000000) == 0x94000000:
+     t = (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
+     if t >= (top as int) && (t as uint) <= back: return false
+     continue
+    t = br_tgt9(k, w); if t < 0 || (t as uint) >= tot: continue
+    tu = t as uint; while tu < tot && wp[tu] == 0: tu++
+    if (k < top || k > back) && tu > top && tu <= back:
+     if !_is_hoist_cold_stub(wp, mp, top, back, k, tu): return false
+    if k >= top && k <= back && (t as uint) < top && tu == top:
+     return false
+ true
+
+_licm10_hoist_dup_alu(wp *word, mp *uint, o_ud, top, back, cand_m, l_wr uint, ret_x1 bool, ph *word, ph_n *uint):
+ if cand_m == 0: return
+ cand_w word[19]; cand_c byte[19]; cm = cand_m
+ trust:
+  for k in top..(back + 1):
+   w = wp[k] as uint; if w == 0: continue
+   ud = mp[o_ud + k]; iug = 0; idg = 0
+   if ud != 0xffffffff { iug = ud & 0xffffffff; idg = ud >> 32 }
+   else { iug, idg, _, _, _ = cls9(w, mp[k] >> 32, ret_x1) }
+   dm = idg & cm
+   while dm != 0:
+    rd = ctz(dm); dm &= dm - 1; rb = 1 << rd
+    if (mp[k] >> 32) != 0 || !is_pure_inv_alu(w) || (iug & (l_wr | rb)) != 0:
+     cm ^= rb
+    elif cand_c[rd] == 0:
+     cand_w[rd] = w as word; cand_c[rd] = 1
+    elif (cand_w[rd] as uint) == w:
+     cand_c[rd] = 2
+    else:
+     cm ^= rb
+   if cm == 0: break
+  while cm != 0 && *ph_n < 16:
+   rd = ctz(cm); cm &= cm - 1
+   if cand_c[rd] >= 2:
+    iw = cand_w[rd] as uint; ph[*ph_n] = iw as word; *ph_n += 1
+    for k in top..(back + 1):
+     if (wp[k] as uint) == iw: wp[k] = 0
+
+pkg licm10_scan_loops(wp *word, body, tot uint, l_top, l_bak, l_minb *uint, chk_fp_st bool) (uint, bool):
+ ln = 0; any_fp_st = false
+ trust:
+  for k in body..tot:
+   w = wp[k] as uint; if w == 0: continue
+   if chk_fp_st && (w & 0xffc003e0) == 0xf90003a0 { any_fp_st = true; continue }
+   if (w & 0x1c000000) != 0x14000000: continue
+   t = br_tgt9(k, w)
+   if t < (body as int) || (t as uint) >= k || wp[t as uint] == 0: continue
+   tu = t as uint; fd = 32
+   for q..ln:
+    if l_top[q] == tu { fd = q; break }
+   if fd < 32:
+    if k > l_bak[fd]: l_bak[fd] = k
+    if k < l_minb[fd]: l_minb[fd] = k
+   elif ln < 32:
+    l_top[ln] = tu; l_bak[ln] = k; l_minb[ln] = k; ln++
+ (ln, any_fp_st)
+
+pkg licm10_has_fp_prom_cand(wp *word, fx_p *Fixup, sw, sf, fx_n, ln uint, l_top, l_bak *uint) bool:
+ trust:
+  for li..ln:
+   tl = l_top[li]; bl = l_bak[li]; wb = wp[bl] as uint
+   if !((wb & 0xff000010) == 0x54000000 || (wb & 0x7e000000) == 0x34000000 || (wb & 0x7e000000) == 0x36000000):
+    continue
+   st_l = 0; ld_l = 0; cl_l = false; has_nop = false
+   for k in tl..(bl + 1):
+    wk = wp[k] as uint
+    if wk == 0xd503201f: has_nop = true
+    elif (wk & 0xffc003e0) == 0xf90003a0: st_l++
+    elif (wk & 0xffc003e0) == 0xf94003a0: ld_l++
+    elif (wk & 0xfc000000) == 0x94000000 || (wk & 0xfffffc1f) == 0xd63f0000 { cl_l = true; break }
+   if st_l > 0 && st_l + ld_l >= 2 && !cl_l:
+    if has_nop:
+     for fi in sf..fx_n:
+      fx = fx_p[fi]
+      if fx.kind <= FX_IMP && fx.idx >= sw + tl && fx.idx <= sw + bl { cl_l = true; break }
+    if !cl_l: return true
+ false
+
+pkg licm10_has_hoist_cand(wp *word, fx_p *Fixup, sw, sf, fx_n, ln uint, l_top, l_minb *uint, no_fp bool) bool:
+ trust:
+  for li..ln:
+   tl = l_top[li]; ml = l_minb[li]; cl = false; hc = false; has_nop = false
+   sm_l = ml - tl <= 32; l_def = 0
+   for k in tl..(ml + 1):
+    wk = wp[k] as uint
+    if wk == 0xd503201f { has_nop = true; continue }
+    if (wk & 0xfc000000) == 0x94000000 || (wk & 0xfffffc1f) == 0xd63f0000 { cl = true; break }
+    g5 = (wk >> 25) & 15; rd = wk & 31
+    if sm_l && rd < 31 && (g5 == 8 || g5 == 9 || g5 == 5 || g5 == 13 || ((g5 & 5) == 4 && (wk & 0x04000000) == 0 && (wk & 0x00c00000) != 0)):
+     l_def |= 1 << rd
+    if !hc:
+     hi = wk >> 24
+     is_mz_mn = (hi == 0xd2 || hi == 0x92) && ((wk & 0xff800000) == 0xd2800000 || (wk & 0xff800000) == 0x92800000)
+     is_multi_imm = is_mz_mn && k + 1 <= ml && (((wp[k + 1] as uint) & 0xff800000) == 0xf2800000 || (sm_l && ((wp[k + 1] as uint) & 0xffe00c00) == 0xfa400000))
+     is_fp_const = (wk & 0xffa01fe0) == 0x1e201000 || (wk & 0xffffffe0) == 0x4f00e400 || (wk & 0x7fbffc00) == 0x1e270000
+     is_fp_ld = ((wk & 0x3f000000) == 0x39000000 && (wk & 0x00c00000) != 0 && ((wk >> 5) & 31) == 29) || ((wk & 0xbf800000) == 0xbd400000 && ((wk >> 5) & 31) == 29)
+     if is_multi_imm || (wk & 0xff8003e0) == 0xb20003e0 || (sm_l && !no_fp && (wk & 0xff8003e0) == 0x910003a0 && rd != 29) || is_fp_ld || is_fp_const:
+      hc = true
+   if cl: continue
+   if !hc && sm_l:
+    for k in tl..(ml + 1):
+     wk = wp[k] as uint; g5 = (wk >> 25) & 15
+     if (g5 == 5 || g5 == 13) && is_pure_inv_alu(wk):
+      rn = (wk >> 5) & 31; rm = (wk >> 16) & 31
+      if rn < 31 && rm < 31 && rn != 29 && rm != 29 && (l_def & ((1 << rn) | (1 << rm))) == 0:
+       hc = true; break
+   if hc:
+    if has_nop:
+     for fi in sf..fx_n:
+      fx = fx_p[fi]
+      if fx.kind <= FX_IMP && fx.idx >= sw + tl && fx.idx <= sw + ml { cl = true; break }
+    if !cl: return true
+ false
+
+pkg licm10_run(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec<uint>, sw, body, tot, sf, st_tr, ln uint, l_top, l_bak *uint, ret_x1, no_fp bool, cfg_nb, mn_p *uint) uint uses alloc mem:
+ wp = trust { (words.ptr as uint + sw * 4) as *word }
+ nb = if *cfg_nb != 0xffffffff: *cfg_nb else { n0 = build_cfg9(wp, fixups.ptr, trap_brs.ptr, pmp, sw, body, tot, sf, fixups.len, st_tr, trap_brs.len, ret_x1, trust { 0 as *uint }); *cfg_nb = n0; n0 }
+ if nb == 0: return 0
+ mp = pmp.ptr; o_gi = tot + nb * 2; o_fi = tot + nb * 4; o_ud = tot + nb * 5
+ mn_esc = if no_fp: 0 elif *mn_p != 0xffffffff: *mn_p else { m0 = min_esc_fp(wp, body, tot); *mn_p = m0; m0 }
+ be_t uint[48]; be_b uint[48]; ben = 0; br_m uint[128]; nbr = 0; res = 0
+ trust:
+  for k in body..tot:
+   w = wp[k] as uint; if w == 0 || (w & 0x1c000000) != 0x14000000: continue
+   if (w & 0xfc000000) == 0x94000000:
+    t = (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
+    if t >= (body as int) && (t as uint) < tot:
+     if nbr < 128: br_m[nbr] = k | ((t as uint) << 16) | (1 << 32)
+     nbr++
+    continue
+   t = br_tgt9(k, w); if t < 0 || (t as uint) >= tot: continue
+   tu = t as uint; while tu < tot && wp[tu] == 0: tu++
+   if nbr < 128: br_m[nbr] = k | (tu << 16) | (if (t as uint) < tu: 1 << 33 else: 0)
+   nbr++
+   if (t as uint) >= body && (t as uint) < k && wp[t as uint] != 0 && ben < 48:
+    be_t[ben] = t as uint; be_b[ben] = k; ben++
+  for a..ln:
+   for b in (a + 1)..ln:
+    if l_bak[b] - l_top[b] < l_bak[a] - l_top[a]:
+     tt = l_top[a]; tb = l_bak[a]; l_top[a] = l_top[b]; l_bak[a] = l_bak[b]; l_top[b] = tt; l_bak[b] = tb
+ for li..ln:
+  top = trust { l_top[li] }; back = trust { l_bak[li] }
+  nat = false; l_wr = 0; l_rw = 0; l_out = 0; lf_rw = 0; lf_out = 0
+  has_nf_st = false; fp_wr_hi = false; fp_wr uint[4] = [0, 0, 0, 0]
+  for _bt..4:
+   nat = true; l_wr = 0; l_rw = 0; l_out = 0; lf_rw = 0; lf_out = 0
+   has_nf_st = false; fp_wr_hi = false; for z..4: fp_wr[z] = 0
+   trust:
+    for k in top..(back + 1):
+     w = wp[k] as uint; if w == 0: continue
+     tag = mp[k] >> 32; tk = tag >> 24
+     if (tk >= 3 && tk <= 6) || tk == 9 || (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000 { nat = false; break }
+     ud = mp[o_ud + k]; iug = 0; idg = 0; iuf = 0; idf = 0
+     if ud != 0xffffffff { iug = ud & 0xffffffff; idg = ud >> 32 }
+     else { iug, idg, iuf, idf, _ = cls9(w, tag, ret_x1); if iug == 0xffffffff { nat = false; break } }
+     l_wr |= idg & 0x7fffffff; l_rw |= (iug | idg) & 0x7fffffff; lf_rw |= iuf | idf
+     p = fp_acc9_pack(w); kd = p & 3; off = (p >> 8) & 0xffff; sz = p >> 24
+     if kd == 2:
+      if off + sz > 2048: fp_wr_hi = true
+      else:
+       s0 = off >> 3; s1 = (off + sz - 1) >> 3
+       for s in s0..(s1 + 1): fp_wr[s >> 6] |= 1 << (s & 63)
+     elif kd == 3 { fp_wr_hi = true; has_nf_st = true }
+     elif kd == 0 && is_non_fp_store10(w): has_nf_st = true
+     if w == 0xd65f03c0 { l_out |= 0x7ff80003; lf_out |= 0x0000ff01 }
+     elif w != 0xd503201f && (w & 0x1c000000) == 0x14000000:
+      t = br_tgt9(k, w)
+      if t >= 0 && (t as uint) < tot:
+       tu = t as uint; while tu < tot && wp[tu] == 0: tu++
+       if tu < top || tu > back:
+        xb = mp[tu] & 0xffff; l_out |= mp[o_gi + xb] & 0x7fffffff; lf_out |= mp[o_fi + xb] & 0xffffffff
+      else:
+       l_out |= 0x7ff801ff; lf_out |= 0x0000ffff
+    if nat: nat = _licm10_check_nat(wp, mp, br_m.ptr, nbr, body, tot, top, back)
+    if nat:
+     wb = wp[back] as uint
+     if wb != 0xd65f03c0 && (wb & 0xfc000000) != 0x14000000 && back + 1 < tot:
+      nx = back + 1; while nx < tot && wp[nx] == 0: nx++
+      if nx < tot { xb = mp[nx] & 0xffff; l_out |= mp[o_gi + xb] & 0x7fffffff; lf_out |= mp[o_fi + xb] & 0xffffffff }
+   if nat: break
+   nbak = 0
+   for q..ben:
+    if be_t[q] == top && be_b[q] < back && be_b[q] > nbak: nbak = be_b[q]
+   if nbak == 0: break
+   back = nbak
+  if !nat: continue
+  hdr_b = mp[top] & 0xffff; ph word[16]; ph_n = 0
+  h_li = trust { mp[o_gi + hdr_b] } & 0x7fffffff
+  _licm10_hoist_dup_alu(wp, mp, o_ud, top, back, l_wr & ~h_li & ~l_out & 0x7fffc, l_wr, ret_x1, ph.ptr, &ph_n)
+  free_m = 0x3fffc & ~(l_rw | l_out); free_fm = 0xffff00ff & ~(lf_rw | lf_out)
+  h_bm = trust { mp[tot + hdr_b] }; h_bs = h_bm & 0xffff; h_be = (h_bm >> 16) & 0xffff
+  h_ins = 0; trust { for q in h_bs..h_be { if wp[q] != 0: h_ins++ } }
+  h_s0 = (h_bm >> 32) & 0xffff; h_s1 = (h_bm >> 48) & 0xffff
+  h_exits = (h_s0 != 0xffff && ((trust { mp[tot + h_s0] } & 0xffff) < top || (trust { mp[tot + h_s0] } & 0xffff) > back)) || (h_s1 != 0xffff && ((trust { mp[tot + h_s1] } & 0xffff) < top || (trust { mp[tot + h_s1] } & 0xffff) > back))
+  top_test = h_ins <= 3 && h_exits
+  hc_v uint[16]; hc_r byte[16]; hc_n = 0; ha_w uint[16]; ha_r byte[16]; ha_n = 0; hf_w uint[8]; hf_r byte[8]; hf_n = 0
+  k = top; last_b = 0xffff; last_ic = false; last_dom = false
+  if (free_m | free_fm) != 0:
+   trust:
+    while k <= back && ph_n < 16:
+     w = wp[k] as uint; if w == 0 || (mp[k] >> 32) != 0 { k++; continue }
+     b = mp[k] & 0xffff
+     if b != last_b:
+      last_b = b; bmb = mp[tot + b]
+      last_ic = ((bmb >> 32) & 0xffff) == b || ((bmb >> 48) & 0xffff) == b || in_cycle9(mp, tot, nb, b)
+      last_dom = last_ic && (b == hdr_b || (!top_test && dom_in_loop(mp, tot, top, back, hdr_b, b)))
+     if !last_ic { k++; continue }
+     be = (mp[tot + b] >> 16) & 0xffff; lg_out = mp[o_gi + b] >> 32; hi = w >> 24; dom_ok = last_dom
+     if ((hi == 0xd2 || hi == 0x92) && ((w & 0xff800000) == 0xd2800000 || (w & 0xff800000) == 0x92800000)) || (hi == 0xb2 && (w & 0xff8003e0) == 0xb20003e0):
+      rd = w & 31
+      if rd < 31 && rd != 29:
+       is_log = hi == 0xb2
+       v = if is_log: decode_logical_imm(w) else: (((w >> 5) & 0xffff) << (((w >> 21) & 3) << 4))
+       if hi == 0x92: v = ~v
+       if !is_log || v != 0:
+        ke = k + 1
+        while ke < be && ke <= back && (mp[ke] >> 32) == 0:
+         w2 = wp[ke] as uint
+         if (w2 & 0xff800000) == 0xf2800000 && (w2 & 31) == rd:
+          sh = ((w2 >> 21) & 3) << 4
+          v = (v & ~(0xffff << sh)) | (((w2 >> 5) & 0xffff) << sh); ke++
+         elif is_log && ke == k + 1 && (w2 & 0xff800000) == 0xb2000000 && (w2 & 31) == rd && ((w2 >> 5) & 31) == rd:
+          v2 = decode_logical_imm(w2); if v2 != 0 { v |= v2; ke++ } else { break }
+         else: break
+        clen = ke - k
+        if !(rd == 16 && (v == 0x7ff8000000000000 || v == 0x7fc00000)) && !(clen == 1 && v == 0):
+         feeds_inv = false
+         if !dom_ok && clen == 1 && ke < be && (mp[ke] >> 32) == 0:
+          wn = wp[ke] as uint
+          if is_pure_inv_alu(wn):
+           udn = cls9_gpr(wn)
+           iun = if udn != 0xffffffff: udn & 0xffffffff else: cls9(wn, 0, ret_x1).0
+           if (iun & (1 << rd)) != 0 && ((iun & ~(1 << rd)) & l_wr) == 0: feeds_inv = true
+         if dom_ok || clen >= 2 || feeds_inv:
+          skip_c = false
+          if clen == 1 && !feeds_inv && v <= 0xfff && ke < be:
+           wn = wp[ke] as uint
+           if (wn & 0xbfe0fc00) == 0x8b000000 || (wn & 0xffe0fc1f) == 0xeb00001f: skip_c = true
+          if !skip_c:
+           can_s, lm = can_sub_bb(wp, mp, ke, be, rd, lg_out, ret_x1)
+           if (can_s && lm > ke) || clen >= 2:
+            rf = 31; for q..hc_n { if hc_v[q] == v { rf = hc_r[q] as uint; break } }
+            if rf == 31 && free_m != 0 && ph_n + clen <= 16:
+             rf = ctz(free_m); free_m &= free_m - 1
+             for q in k..ke:
+              wq = wp[q] as uint
+              ph[ph_n] = (if (wq & 0xff800000) == 0xb2000000 && q > k: (wq & ~0x3ff) | (rf << 5) | rf else: (wq & ~31) | rf) as word
+              ph_n++
+             if hc_n < 16 { hc_v[hc_n] = v; hc_r[hc_n] = rf as byte; hc_n++ }
+            if rf < 31:
+             if can_s { apply_sub_bb(wp, mp, ke, lm, rd, rf, ret_x1); for q in k..ke: wp[q] = 0 }
+             else { wp[k] = (0xaa0003e0 | (rf << 16) | rd) as word; for q in (k + 1)..ke { wp[q] = 0 }; res |= 2 }
+             k = ke; continue
+        k = ke; continue
+     if dom_ok && is_pure_inv_alu(w):
+      udw = cls9_gpr(w); iug = if udw != 0xffffffff: udw & 0xffffffff else: cls9(w, 0, ret_x1).0
+      if (iug & l_wr) == 0:
+       rd = w & 31; can_s, lm = can_sub_bb(wp, mp, k + 1, be, rd, lg_out, ret_x1)
+       if can_s && lm > k + 1:
+        key = w & 0xffffffe0; rf = 31; for q..ha_n { if ha_w[q] == key { rf = ha_r[q] as uint; break } }
+        if rf == 31 && free_m != 0 && ph_n < 16:
+         rf = ctz(free_m); free_m &= free_m - 1; ph[ph_n] = (key | rf) as word; ph_n++
+         if ha_n < 16 { ha_w[ha_n] = key; ha_r[ha_n] = rf as byte; ha_n++ }
+        if rf < 31 { apply_sub_bb(wp, mp, k + 1, lm, rd, rf, ret_x1); wp[k] = 0; res |= 2 }
+     elif (l_wr & (1 << 29)) == 0 && (w & 0x3f000000) == 0x39000000 && (w & 0x00c00000) != 0 && ((w >> 5) & 31) == 29 && (w & 31) < 31 && (w & 31) != 29:
+      sz = 1 << (w >> 30); off = ((w >> 10) & 0xfff) * sz
+      if !fp_wr_hi && off >= 16 && off + sz <= 2048 && (!has_nf_st || off + sz <= mn_esc):
+       s0 = off >> 3; s1 = (off + sz - 1) >> 3; clean = true
+       for s in s0..(s1 + 1):
+        if (fp_wr[s >> 6] & (1 << (s & 63))) != 0 { clean = false; break }
+       if clean:
+        rd = w & 31; can_s, lm = can_sub_bb(wp, mp, k + 1, be, rd, lg_out, ret_x1)
+        key = w & 0xffffffe0; rf = 31; for q..ha_n { if ha_w[q] == key { rf = ha_r[q] as uint; break } }
+        if rf == 31 && free_m != 0 && ph_n < 16:
+         rf = ctz(free_m); free_m &= free_m - 1; ph[ph_n] = (key | rf) as word; ph_n++
+         if ha_n < 16 { ha_w[ha_n] = key; ha_r[ha_n] = rf as byte; ha_n++ }
+        if rf < 31:
+         if can_s && lm > k + 1 { apply_sub_bb(wp, mp, k + 1, lm, rd, rf, ret_x1); wp[k] = 0 }
+         else { wp[k] = (0xaa0003e0 | (rf << 16) | rd) as word; res |= 2 }
+     elif (w & 0xffa01fe0) == 0x1e201000 || (w & 0xffffffe0) == 0x4f00e400 || ((w & 0x7fbffc00) == 0x1e270000 && (((w >> 5) & 31) == 31 || (l_wr & (1 << ((w >> 5) & 31))) == 0)) || ((l_wr & (1 << 29)) == 0 && (w & 0xbf800000) == 0xbd400000 && ((w >> 5) & 31) == 29):
+      ok_fp = true
+      if (w & 0xbf800000) == 0xbd400000:
+       sz = 1 << (w >> 30); off = ((w >> 10) & 0xfff) * sz
+       if fp_wr_hi || off < 16 || off + sz > 2048 || (has_nf_st && off + sz > mn_esc): ok_fp = false
+       else:
+        s0 = off >> 3; s1 = (off + sz - 1) >> 3
+        for s in s0..(s1 + 1):
+         if (fp_wr[s >> 6] & (1 << (s & 63))) != 0 { ok_fp = false; break }
+      if ok_fp:
+       fd = w & 31; can_s, lm = can_sub_fp_bb(wp, mp, k + 1, be, fd, mp[o_fi + b] >> 32, ret_x1)
+       if can_s && lm > k + 1:
+        key = w & 0xffffffe0; df = 32; for q..hf_n { if hf_w[q] == key { df = hf_r[q] as uint; break } }
+        if df == 32 && free_fm != 0 && ph_n < 16:
+         df = ctz(free_fm); free_fm &= free_fm - 1; ph[ph_n] = (key | df) as word; ph_n++
+         if hf_n < 8 { hf_w[hf_n] = key; hf_r[hf_n] = df as byte; hf_n++ }
+        if df < 32 { apply_sub_fp_bb(wp, mp, k + 1, lm, fd, df, ret_x1); wp[k] = 0 }
+     k++
+  if ph_n > 0 { splice_ph(words, fixups, trap_brs, sw, tot, sf, st_tr, top, back, ph.ptr, ph_n); *cfg_nb = 0xffffffff; return res | 1 }
+ 0

@@ -1,0 +1,333 @@
+/// Pass-1 main loop for the AArch64 post-emit optimizer (FP-off, imm/ALU/load CSE, STLF, copy-prop, bounds-check elim).
+import a64_asm.*
+import a64_opt7.*
+import a64_opt8.*
+import a64_opt9.*
+import a64_opt10.*
+import a64_opt12.*
+import a64_opt6_p1_mem.*
+import a64_opt6_p1_aux.*
+import ast.*
+
+_p1_handle_imm(
+ st *P1St, wp *word, tp *uint, sb *byte, sc *P1Scratch, ax *P1Aux,
+ w, hi, i, tot uint, ret_x1 bool
+) uint:
+ rd = w & 31
+ if rd >= 31: return i
+ is_log = hi == 0xb2
+ v = if is_log: decode_logical_imm(w) else: (((w >> 5) & 0xffff) << (((w >> 21) & 3) << 4))
+ if hi == 0x92: v = ~v
+ if is_log && v == 0: return i
+ j = i + 1
+ trust:
+  if !is_log:
+   while j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
+    w2 = wp[j] as uint
+    if (w2 & 0xff800000) == 0xf2800000 && (w2 & 31) == rd:
+     sh = ((w2 >> 21) & 3) << 4
+     v = (v & ~(0xffff << sh)) | (((w2 >> 5) & 0xffff) << sh)
+     j++
+    else: break
+  elif j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
+   w2 = wp[j] as uint
+   if (w2 & 0xff800000) == 0xb2000000 && (w2 & 31) == rd && ((w2 >> 5) & 31) == rd:
+    v2 = decode_logical_imm(w2)
+    if v2 != 0 { v |= v2; j++ }
+  clen = j - i; rbit = 1 << rd
+  if v == 0 && clen == 1:
+   j2 = j; while j2 < tot && wp[j2] == 0: j2++
+   if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0:
+    w2 = wp[j2] as uint
+    if (w2 & 31) == rd && (((w2 & 0x3fc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0x3fe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && gpr_dead9(wp, tp, tot, j2 + 1, rd, ret_x1):
+     wp[j2] = (w2 | 31) as word; wp[i] = 0; st.has_del = true
+     return j2
+  if (st.imask & rbit) != 0 && sc.ivals[rd] == v && !(rd == 16 && (v == 0x7ff8000000000000 || v == 0x7fc00000)):
+   for k in i..j: wp[k] = 0
+   st.has_del = true
+   return j
+  if st.imask != 0:
+   hit_r = 31; m = st.imask
+   while m != 0:
+    r = ctz(m); m &= m - 1
+    if sc.ivals[r] == v { hit_r = r; break }
+   if hit_r < 31:
+    did_sub = false
+    if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
+     wn = wp[j] as uint
+     if peep_is_sub_rm(wn, rd) && ((wn & 31) == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1)):
+      wp[j] = ((wn & ~(31 << 16)) | (hit_r << 16)) as word
+      for k in i..j: wp[k] = 0
+      st.has_del = true; did_sub = true
+     elif (wn & 0x7fbffc00) == 0x1e270000 && ((wn >> 5) & 31) == rd && peep_reg_dead(wp, tp, tot, j, rd, ret_x1):
+      wp[j] = ((wn & ~(31 << 5)) | (hit_r << 5)) as word
+      for k in i..j: wp[k] = 0
+      st.has_del = true; did_sub = true
+    if did_sub: return j
+    if clen >= 2:
+     wp[i] = (0xaa0003e0 | (hit_r << 16) | rd) as word
+     for k in (i + 1)..j: wp[k] = 0
+     st.has_del = true
+     if rd == 29:
+      if st.vany != 0 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0 }
+      st.cmask = 0; st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; p1_clr_aux(ax)
+     else:
+      p1_kill_reg(st, sb, sc, ax, rd, false)
+      sc.csrc[rd] = hit_r as byte; sc.cidx[rd] = i; st.cmask |= rbit
+     sc.ivals[rd] = v; st.imask |= rbit
+     if v <= 0xff: st.z8 |= rbit else: st.z8 &= ~rbit
+     if v <= 0xffff: st.z16 |= rbit else: st.z16 &= ~rbit
+     if v <= 0xffffffff: st.z32 |= rbit else: st.z32 &= ~rbit
+     return j
+  if rd == 29:
+   p1_clr_all(st, ax)
+  else:
+   p1_kill_reg(st, sb, sc, ax, rd, false)
+   sc.ivals[rd] = v; st.imask |= rbit
+   if v <= 0xff: st.z8 |= rbit else: st.z8 &= ~rbit
+   if v <= 0xffff: st.z16 |= rbit else: st.z16 &= ~rbit
+   if v <= 0xffffffff: st.z32 |= rbit else: st.z32 &= ~rbit
+ j
+
+/// Pass 1: FP-off prop, imm CSE, 31-reg copy-prop, STLF, FP-fwd, bounds-check elim, ALU & load CSE.
+pkg peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, tot_fxn, tr_sn uint, mn_p *uint) uint:
+ sw = sw_sf & 0xffffffff; fi_cur = sw_sf >> 32
+ i = body_rx & 0xffffffff; ret_x1 = (body_rx >> 63) != 0
+ tot = tot_fxn & 0xffffffff
+ if tot <= i + 1: return 0
+ fx_n = tot_fxn >> 32; ti_cur = tr_sn & 0xffffffff; tr_n = tr_sn >> 32; nw = (tot + 63) >> 6
+ st = P1St{}
+ sc = trust { (sb as uint + 256) as *P1Scratch }
+ ax = trust { (sb as uint + 1792) as *P1Aux }
+ p1_clr_aux(ax)
+ body0 = i
+ trust:
+  while i < tot:
+   w = wp[i] as uint
+   if w == 0 { i++; continue }
+   if (tp[i >> 6] & (1 << (i & 63))) != 0 && (st.vany | st.cmask | st.z8 | st.z16 | st.z32 | st.imask | st.fomask | st.fpmask | st.vzm | st.ds_n | ax.amask | ax.bc_n | ax.nl_n | ax.xl_n) != 0:
+    while fi_cur < fx_n && fx_p[fi_cur].idx < sw + i: fi_cur++
+    if w == 0xd503201f && (tp[(nw << 1) + (i >> 6)] & (1 << (i & 63))) == 0 && fi_cur < fx_n && fx_p[fi_cur].idx == sw + i:
+     fk = fx_p[fi_cur].kind
+     if fk >= FX_RO:
+      rd_fx = fx_p[fi_cur].b
+      if rd_fx == 29: p1_clr_all(&st, ax)
+      elif rd_fx < 31: p1_kill_reg(&st, sb, sc, ax, rd_fx, true)
+      fi_cur++; i += 2; continue
+     elif fk <= FX_IMP && !fx_p[fi_cur].tail:
+      if st.vany != 0 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0 }
+      st.cmask = 0; st.z8 = 0; st.z16 = 0; st.z32 = 0; st.imask = 0
+      st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; ax.amask = 0; ax.nl_n = 0; ax.xl_n = 0
+      if ax.bc_n != 0: ax.bc_n = p1_keep_bc_cs(ax.bc_a.ptr, ax.bc_b.ptr, ax.bc_f.ptr, ax.bc_n)
+      fi_cur++; i++; continue
+    p1_clr_all(&st, ax)
+   if w == 0xd503201f { i++; continue }
+   if (w & 0x1c000000) == 0x14000000:
+    if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x36000000 { st.ds_n = 0; i++; continue }
+    if (w & 0x7e000000) == 0x34000000:
+     rt = w & 31; st.ds_n = 0
+     if st.cmask != 0 && rt < 31 && (st.cmask & (1 << rt)) != 0:
+      orig = sc.csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word
+      if p1_can_kill_copy(wp, tp, tot, sc.cidx[rt], i, i - 1, rt, ret_x1) { wp[sc.cidx[rt]] = 0; st.has_del = true; p1_kill_dead_src(&st, sc, ax, rt) }
+     i++; continue
+    if st.vany != 0 { p1_clr_sv(st.sv.ptr); st.vany = 0; st.rmask = 0 }
+    st.cmask = 0; st.z8 = 0; st.z16 = 0; st.z32 = 0; st.imask = 0
+    st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; ax.amask = 0; ax.nl_n = 0; ax.xl_n = 0
+    ax.bc_n = if (w & 0xfc000000) == 0x94000000 && ax.bc_n != 0: p1_keep_bc_cs(ax.bc_a.ptr, ax.bc_b.ptr, ax.bc_f.ptr, ax.bc_n) else: 0
+    i++; continue
+   hi = w >> 24
+   // 1a0. Pre-STLF `add r, rb, #imm12` (+ chained FP-offset prop + immediate mem fold) & `sub+uxtb+cmp` on z8.
+   if hi == 0xd1 && st.z8 != 0 && (w & 0xffc00000) == 0xd1000000:
+    r = w & 31; rn = (w >> 5) & 31; imm12 = (w >> 10) & 0xfff
+    if r < 31 && r != 29 && rn < 31 && (st.z8 & (1 << rn)) != 0 && imm12 <= 255:
+     j1 = i + 1; while j1 < tot && wp[j1] == 0: j1++
+     if j1 < tot && (tp[j1 >> 6] & (1 << (j1 & 63))) == 0 && (wp[j1] as uint) == (0x53001c00 | (r << 5) | r):
+      j2 = j1 + 1; while j2 < tot && wp[j2] == 0: j2++
+      j3 = j2 + 1; while j3 < tot && wp[j3] == 0: j3++
+      if j3 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && (tp[j3 >> 6] & (1 << (j3 & 63))) == 0 && ((wp[j2] as uint) & 0xffc003ff) == (0xf100001f | (r << 5)) && imm12 + (((wp[j2] as uint) >> 10) & 0xfff) < 256 && ((wp[j3] as uint) & 0xff000010) == 0x54000000:
+       cc = (wp[j3] as uint) & 15; j4 = j3 + 1; while j4 < tot && wp[j4] == 0: j4++
+       if (cc <= 3 || cc == 8 || cc == 9) && (j4 >= tot || !p1_reads_nzcv(wp, tp, j4)) && gpr_dead9(wp, tp, tot, j2 + 1, r, ret_x1) { wp[j1] = 0; st.has_del = true }
+   if hi == 0x91 && (w & 0xffc00000) == 0x91000000:
+    r = w & 31; rb = (w >> 5) & 31; imm12 = (w >> 10) & 0xfff
+    if r < 31 && rb < 31:
+     if rb != 29 && (st.fomask & (1 << rb)) != 0:
+      nb = sc.fp_off[rb] + imm12
+      if nb <= 4095:
+       w = 0x910003a0 | (nb << 10) | r; wp[i] = w as word
+       if p1_can_kill_copy(wp, tp, tot, sc.fo_idx[rb], i, if rb == r: i - 1 else: i, rb, ret_x1):
+        wp[sc.fo_idx[rb]] = 0; st.has_del = true
+        if rb != r: p1_kill_dead_src(&st, sc, ax, rb)
+       rb = 29; imm12 = nb
+     j = i + 1; while j < tot && wp[j] == 0: j++
+     if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
+      w2 = wp[j] as uint
+      if ((w2 >> 5) & 31) == r:
+       if (w2 & 0x3f800000) == 0x39000000:
+        sz = w2 >> 30; is_ld = (w2 & 0x00400000) != 0; rt = w2 & 31; nb = imm12 + (((w2 >> 10) & 0xfff) << sz)
+        if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && ((is_ld && rt == r) || ((is_ld || rt != r) && gpr_dead9(wp, tp, tot, j + 1, r, ret_x1))):
+         wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (rb << 5)) as word; wp[i] = 0; st.has_del = true; i = j; continue
+       elif (w2 & 0xff800000) == 0xa9000000 && (imm12 & 7) == 0:
+        imm7 = (w2 >> 15) & 0x7f; is_ld = (w2 & 0x00400000) != 0; r1 = w2 & 31; r2 = (w2 >> 10) & 31
+        if (imm7 & 0x40) == 0 && (imm12 >> 3) + imm7 <= 63 && ((is_ld && (r1 == r || r2 == r)) || ((is_ld || (r1 != r && r2 != r)) && gpr_dead9(wp, tp, tot, j + 1, r, ret_x1))):
+         wp[j] = ((w2 & 0xffc07c1f) | (((imm12 >> 3) + imm7) << 15) | (rb << 5)) as word; wp[i] = 0; st.has_del = true; i = j; continue
+       elif (w2 & 0xbf800000) == 0xbd000000:
+        sz = w2 >> 30; nb = imm12 + (((w2 >> 10) & 0xfff) << sz)
+        if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 && gpr_dead9(wp, tp, tot, j + 1, r, ret_x1):
+         wp[j] = ((w2 & 0xffc0001f) | ((nb >> sz) << 10) | (rb << 5)) as word; wp[i] = 0; st.has_del = true; i = j; continue
+     if rb == 29:
+      if r == 29: p1_clr_all(&st, ax)
+      else { p1_kill_reg(&st, sb, sc, ax, r, true); sc.fp_off[r] = imm12; sc.fo_idx[r] = i; st.fomask |= 1 << r }
+      i++; continue
+   // 1a0b. Constant-index register-offset load/store -> unsigned-offset + zero-reg store -> wzr/xzr.
+   if (hi & 0x3b) == 0x38:
+    st.has_rx = true
+    if st.imask != 0 && ((w & 0x3fa0ec00) == 0x38206800 || (w & 0xbfa0ec00) == 0xbc206800):
+     rm = (w >> 16) & 31; rt0 = w & 31
+     if (w & 0x04c00000) == 0 && rt0 < 31 && (st.imask & (1 << rt0)) != 0 && sc.ivals[rt0] == 0 { w |= 31; wp[i] = w as word }
+     if rm < 31 && (st.imask & (1 << rm)) != 0:
+      sz = w >> 30; v = sc.ivals[rm]; is_sc = (w & 0x1000) != 0
+      if (is_sc && v <= 4095) || (!is_sc && (v & ((1 << sz) - 1)) == 0 && (v >> sz) <= 4095):
+       w = (w & 0xc4c003ff) | 0x39000000 | ((if is_sc: v else: v >> sz) << 10); wp[i] = w as word; hi = w >> 24
+   // 1a1 + 1c + 1d5 unified fast-path for unsigned-offset `ldr`/`str`.
+   if (w & 0x3f800000) == 0x39000000 { p1_handle_uoff(&st, wp, tp, sb, sc, ax, w, i, body0, tot, ret_x1, mn_p); i++; continue }
+   // 1a1b. General FP-offset base rewrite for ldp/stp/ldr_fp/str_fp/ldp_q/stp_q.
+   if st.fomask != 0 && ((st.fomask >> ((w >> 5) & 31)) & 1) != 0 && ((w & 0xff800000) == 0xa9000000 || (w & 0xbf800000) == 0xbd000000 || (w & 0xff800000) == 0xad000000):
+    rn = (w >> 5) & 31
+    if rn != 29 && rn < 31:
+     boff = sc.fp_off[rn]; ok_fo = false
+     if (w & 0xbf800000) == 0xbd000000:
+      sz = w >> 30; nb = boff + (((w >> 10) & 0xfff) << sz)
+      if (nb & ((1 << sz) - 1)) == 0 && (nb >> sz) <= 4095 { w = (w & 0xffc0001f) | ((nb >> sz) << 10) | (29 << 5); ok_fo = true }
+     else:
+      sh = if (w & 0x04000000) != 0: 4 else: 3; imm7 = (w >> 15) & 0x7f
+      if (boff & ((1 << sh) - 1)) == 0 && (imm7 & 0x40) == 0 && (boff >> sh) + imm7 <= 63 { w = (w & 0xffc07c1f) | (((boff >> sh) + imm7) << 15) | (29 << 5); ok_fo = true }
+     if ok_fo:
+      wp[i] = w as word
+      if p1_can_kill_copy(wp, tp, tot, sc.fo_idx[rn], i, if (w & 0x04000000) != 0: i else: i - 1, rn, ret_x1) { wp[sc.fo_idx[rn]] = 0; st.has_del = true; p1_kill_dead_src(&st, sc, ax, rn) }
+   // 1a2. `add/sub rd, rn, rm` with known-zero operand -> nop / `mov`.
+   if st.imask != 0 && (hi & 0xbf) == 0x8b && (w & 0xbfe0fc00) == 0x8b000000:
+    rd = w & 31; rn = (w >> 5) & 31; rm = (w >> 16) & 31
+    if rd < 31 && rn < 31 && rm < 31:
+     if (st.imask & (1 << rm)) != 0 && sc.ivals[rm] == 0:
+      if rd == rn { wp[i] = 0; st.has_del = true; i++; continue }
+      w = 0xaa0003e0 | (rn << 16) | rd; wp[i] = w as word; hi = 0xaa
+     elif (w & 0x40000000) == 0 && (st.imask & (1 << rn)) != 0 && sc.ivals[rn] == 0:
+      if rd == rm { wp[i] = 0; st.has_del = true; i++; continue }
+      w = 0xaa0003e0 | (rm << 16) | rd; wp[i] = w as word; hi = 0xaa
+   if ((0x060c >> (hi & 15)) & 1) != 0:
+    if ((hi == 0xd2 || hi == 0x92) && ((w & 0xff800000) == 0xd2800000 || (w & 0xff800000) == 0x92800000)) || (hi == 0xb2 && (w & 0xff8003e0) == 0xb20003e0):
+     ni = _p1_handle_imm(&st, wp, tp, sb, sc, ax, w, hi, i, tot, ret_x1)
+     if ni != i { i = ni; continue }
+    if hi == 0xaa && (w & 0xffe0ffe0) == 0xaa0003e0:
+     d1 = w & 31; s1 = (w >> 16) & 31
+     if d1 < 31 && s1 < 31:
+      rbit = 1 << d1; sbit = 1 << s1
+      if d1 == s1 || ((st.imask & rbit) != 0 && (st.imask & sbit) != 0 && sc.ivals[d1] == sc.ivals[s1]) || ((st.cmask & rbit) != 0 && (sc.csrc[d1] as uint) == s1) || ((st.cmask & sbit) != 0 && (sc.csrc[s1] as uint) == d1) { wp[i] = 0; st.has_del = true; i++; continue }
+      if (st.cmask & sbit) != 0:
+       orig = sc.csrc[s1] as uint
+       if orig == d1 { wp[i] = 0; st.has_del = true; i++; continue }
+       wp[i] = (0xaa0003e0 | (orig << 16) | d1) as word; ci = sc.cidx[s1]
+       if p1_can_kill_copy(wp, tp, tot, ci, i, i, s1, ret_x1) { wp[ci] = 0; st.has_del = true; p1_kill_dead_src(&st, sc, ax, s1) }
+       s1 = orig; sbit = 1 << s1
+      if d1 == 29: p1_clr_all(&st, ax)
+      else:
+       p1_kill_reg(&st, sb, sc, ax, d1, false)
+       sc.csrc[d1] = s1 as byte; sc.cidx[d1] = i; st.cmask |= rbit
+       if (st.imask & sbit) != 0 { sc.ivals[d1] = sc.ivals[s1]; st.imask |= rbit } else { st.imask &= ~rbit }
+       if (st.z8 & sbit) != 0: st.z8 |= rbit else: st.z8 &= ~rbit
+       if (st.z16 & sbit) != 0: st.z16 |= rbit else: st.z16 &= ~rbit
+       if (st.z32 & sbit) != 0: st.z32 |= rbit else: st.z32 &= ~rbit
+       if (st.fomask & sbit) != 0 { sc.fp_off[d1] = sc.fp_off[s1]; sc.fo_idx[d1] = NO; st.fomask |= rbit } else { st.fomask &= ~rbit }
+       if (st.fpmask & sbit) != 0 { sc.fp_src[d1] = sc.fp_src[s1]; sc.fp_idx[d1] = NO; st.fpmask |= rbit } else { st.fpmask &= ~rbit }
+     else:
+      if d1 == 29: p1_clr_all(&st, ax)
+      elif d1 < 31:
+       rbit = 1 << d1; p1_kill_reg(&st, sb, sc, ax, d1, false)
+       if s1 == 31 { sc.ivals[d1] = 0; st.imask |= rbit; st.z8 |= rbit; st.z16 |= rbit; st.z32 |= rbit }
+       else { st.imask &= ~rbit; st.z8 &= ~rbit; st.z16 &= ~rbit; st.z32 &= ~rbit }
+     i++; continue
+    if hi == 0xa9 && ((w >> 5) & 31) == 29 { p1_handle_fp_pair(&st, wp, tp, sb, sc, ax, w, i, tot, ret_x1); i++; continue }
+    if hi == 0x2a && (w & 0xffe0ffe0) == 0x2a0003e0:
+     rd = w & 31; rm = (w >> 16) & 31
+     if rd < 31 && rm < 31 && ((st.z32 & (1 << rm)) != 0 || ((st.imask & (1 << rm)) != 0 && sc.ivals[rm] <= 0xffffffff)):
+      if rd == rm { wp[i] = 0; st.has_del = true; i++; continue }
+      elif rd != 29 { wp[i] = (0xaa0003e0 | (rm << 16) | rd) as word; continue }
+    if hi == 0x53 && ((w & 0xfffffc00) == 0x53001c00 || (w & 0xfffffc00) == 0x53003c00):
+     rd = w & 31; rn = (w >> 5) & 31; is16 = (w & 0x2000) != 0
+     zm = if is16: st.z16 else: st.z8; lim = if is16: 0xffff else: 0xff
+     if rd == rn && rd < 31 && (zm & (1 << rd)) != 0 { wp[i] = 0; st.has_del = true; i++; continue }
+     if rd != rn && rd < 31 && rd != 29 && rn < 31 && (zm & (1 << rn)) != 0:
+      wp[i] = (if (st.imask & (1 << rn)) != 0 && sc.ivals[rn] <= lim: 0xd2800000 | (sc.ivals[rn] << 5) | rd else: 0xaa0003e0 | (rn << 16) | rd) as word
+      continue
+     if !is16 && rd < 31 && rd != 29 && rn < 31:
+      j = i + 1; while j < tot && wp[j] == 0: j++
+      if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
+       w2 = wp[j] as uint
+       if (((w2 & 0xffc00000) == 0x39000000 && (w2 & 31) == rd && ((w2 >> 5) & 31) != rd) || ((w2 & 0xffe00c00) == 0x38200800 && (w2 & 31) == rd && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && peep_reg_dead(wp, tp, tot, j, rd, ret_x1):
+        if rd != rn: wp[j] = ((w2 & 0xffffffe0) | rn) as word
+        wp[i] = 0; st.has_del = true; i++; continue
+     if rd == 29: p1_clr_all(&st, ax)
+     elif rd < 31 { rbit = 1 << rd; p1_kill_reg(&st, sb, sc, ax, rd, false); if is16: st.z8 &= ~rbit else: st.z8 |= rbit; st.z16 |= rbit; st.z32 |= rbit }
+     i++; continue
+   if hi == 0x4f && (w & 0xffffffe0) == 0x4f00e400:
+    vd = w & 31; vb = 1 << vd
+    if (st.vzm & vb) != 0 { wp[i] = 0; st.has_del = true; i++; continue }
+    st.vzm |= vb
+    if st.fpmask != 0: st.fpmask = p1_kill_fp_d(sc.fp_src.ptr, st.fpmask, vd)
+    i++; continue
+   if (hi == 0x9e || hi == 0x1e) && ((w & 0x7fbffc00) == 0x1e260000 || (w & 0x7fbffc00) == 0x1e270000) { p1_handle_fmov(&st, wp, tp, sb, sc, ax, w, i, tot, ret_x1); i++; continue }
+   if st.cmask != 0 && ((((st.cmask >> (w & 31)) | (st.cmask >> ((w >> 5) & 31)) | (st.cmask >> ((w >> 16) & 31)) | (st.cmask >> ((w >> 10) & 31))) & 1) != 0):
+    w = p1_copy_prop(&st, wp, tp, sc, ax, w, i, tot, ret_x1)
+   if (hi == 0xeb || hi == 0xf1) && ((w & 0xffe0fc1f) == 0xeb00001f || (w & 0xff80001f) == 0xf100001f):
+    if tr_n > ti_cur:
+     j = i + 1; while j < tot && wp[j] == 0: j++
+     if j < tot && wp[j] == 0xd503201f && (tp[j >> 6] & (1 << (j & 63))) == 0 && (tp[(nw << 1) + (j >> 6)] & (1 << (j & 63))) == 0:
+      while ti_cur < tr_n && (tr_p[ti_cur] >> 16) < sw + j: ti_cur++
+      if ti_cur < tr_n && (tr_p[ti_cur] >> 16) == sw + j:
+       tcc = (tr_p[ti_cur] >> 5) & 31
+       if tcc == CC_HS || tcc == CC_HI:
+        k2 = j + 1; while k2 < tot && wp[k2] == 0: k2++
+        if k2 >= tot || !p1_reads_nzcv(wp, tp, k2):
+         is_imm = (w & 0xff80001f) == 0xf100001f; is_hs = tcc == CC_HS; rn = (w >> 5) & 31
+         rhs = if is_imm: (((w >> 10) & 0xfff) << (if (w & 0x00400000) != 0: 12 else: 0)) else: ((w >> 16) & 31)
+         elim = false; crn = rn; coff = 0
+         if !is_imm:
+          if !is_hs && (rn == rhs || rn == 31 || (rn < 31 && (st.imask & (1 << rn)) != 0 && sc.ivals[rn] == 0)): elim = true
+          elif rn < 31 && rhs < 31 && (st.imask & (1 << rn)) != 0 && (st.imask & (1 << rhs)) != 0: elim = if is_hs: sc.ivals[rn] < sc.ivals[rhs] else: sc.ivals[rn] <= sc.ivals[rhs]
+          if !elim && rn < 31 && (ax.amask & (1 << rn)) != 0 && (ax.alu_w[rn] & 0xffc00000) == 0x91000000:
+           b0 = (ax.alu_w[rn] >> 5) & 31
+           if b0 < 31 && b0 != 29 { crn = b0; coff = (ax.alu_w[rn] >> 10) & 0xfff }
+         elif rn < 31 && (st.imask & (1 << rn)) != 0: elim = if is_hs: sc.ivals[rn] < rhs else: sc.ivals[rn] <= rhs
+         krhs = if is_imm: rhs else: rhs | (coff << 5)
+         if !elim && crn < 31 && (is_imm || rhs < 31):
+          for q..ax.bc_n:
+           if (ax.bc_a[q] as uint) == crn && ((ax.bc_f[q] & 1) != 0) == is_imm:
+            if !is_imm { if ax.bc_b[q] == krhs && (!is_hs || (ax.bc_f[q] & 2) != 0) { elim = true; break } }
+            else { phs = (ax.bc_f[q] & 2) != 0; if (phs && ax.bc_b[q] <= rhs) || (!phs && (if is_hs: ax.bc_b[q] < rhs else: ax.bc_b[q] <= rhs)) { elim = true; break } }
+         if elim { wp[i] = 0; wp[j] = 0; st.has_del = true; i = j + 1; continue }
+         if crn < 31 && (is_imm || rhs < 31) && ax.bc_n < 8 { ax.bc_a[ax.bc_n] = crn as byte; ax.bc_b[ax.bc_n] = krhs; ax.bc_f[ax.bc_n] = ((if is_imm: 1 else: 0) | (if is_hs: 2 else: 0)) as byte; ax.bc_n++ }
+         i = j + 1; continue
+    i++; continue
+   if ax.amask != 0 && ((w & 0xbf200000) == 0x8b000000 || (w & 0xbf800000) == 0x91000000):
+    rd = w & 31
+    if rd < 31 && (ax.amask & (1 << rd)) != 0 && ax.alu_w[rd] == w { wp[i] = 0; st.has_del = true; i++; continue }
+    if rd < 31 && rd != 29:
+     hm = ax.amask; hr = 31; wm = w & 0xffffffe0
+     while hm != 0 { r = ctz(hm); hm &= hm - 1; if (ax.alu_w[r] & 0xffffffe0) == wm { hr = r; break } }
+     if hr < 31 { wp[i] = (0xaa0003e0 | (hr << 16) | rd) as word; p1_kill_reg(&st, sb, sc, ax, rd, true); sc.csrc[rd] = hr as byte; sc.cidx[rd] = i; st.cmask |= 1 << rd; i++; continue }
+   if ax.xl_n != 0 && (w & 0x3fe0ec00) == 0x38606800:
+    rt = w & 31; rn = (w >> 5) & 31; rm = (w >> 16) & 31
+    if rn < 31 && rm < 31 && rt < 31 && rt != 29:
+     key = w & 0xffffffe0; hit_c = 31
+     for q..ax.xl_n { if ax.xl_w[q] == key { hit_c = ax.xl_r[q] as uint; break } }
+     if hit_c < 31:
+      if rt == hit_c { wp[i] = 0; st.has_del = true; i++; continue }
+      wp[i] = (0xaa0003e0 | (hit_c << 16) | rt) as word; rbit = 1 << rt; sz = w >> 30
+      p1_kill_reg(&st, sb, sc, ax, rt, false); sc.csrc[rt] = hit_c as byte; sc.cidx[rt] = i; st.cmask |= rbit; p1_set_z_sz(&st, rbit, sz)
+      i++; continue
+   if hi == 0xad && (w & 0xffc003e0) == 0xad0003a0:
+    j = i + 1; while j < tot && wp[j] == 0: j++
+    if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && (wp[j] as uint) == (w | 0x00400000) { wp[j] = 0; st.has_del = true }
+   p1_maint_state(&st, wp, sb, sc, ax, w, hi, body0, tot, mn_p)
+   i++
+ (if st.has_del: 1 else: 0) | (if st.has_rx: 2 else: 0)

@@ -121,9 +121,26 @@ _scan_vw_blk(sm *Sema, cur_fn, fid, s, n, dep uint, sc *VwScan) bool:
   if st.kind == SK_TRUST { if !_scan_vw_blk(sm, cur_fn, fid, st.a, st.b, dep + 1, sc): return false; continue }
   if st.kind == SK_EXPR { if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc): return false; continue }
   if st.kind == SK_DECL { if si.var_id < par_n || si.var_id >= nloc || !is_scalar(sm, si.var_ty) { return false }; sc.loc_tys[si.var_id] = si.var_ty; if st.b != NO && !_scan_vw_e(sm, cur_fn, fid, st.b, dep + 1, sc) { return false }; continue }
-  if st.kind == SK_ASSIGN { if si.is_new { if si.var_id < par_n || si.var_id >= nloc || !is_scalar(sm, si.var_ty) { return false }; sc.loc_tys[si.var_id] = si.var_ty; if !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false } else { ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; if ae.kind == EK_IDENT && aei.rk == RK_SELF { return false }; if ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 < par_n { sc.par_mut |= 1 << aei.r1 }; if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc) || !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false }; continue }
+  if st.kind == SK_ASSIGN:
+   if si.is_new:
+    if si.var_id < par_n || si.var_id >= nloc || !is_scalar(sm, si.var_ty): return false
+    sc.loc_tys[si.var_id] = si.var_ty
+    if !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false
+   else:
+    ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]
+    if ae.kind == EK_IDENT && aei.rk == RK_SELF: return false
+    if ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 < par_n: sc.par_mut |= 1 << aei.r1
+    if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc) || !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false
+   continue
   if st.kind == SK_INCDEC { ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; if ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 < par_n { sc.par_mut |= 1 << aei.r1 }; if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc) { return false }; continue }
-  if st.kind == SK_IF { d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n > 8 || !_scan_vw_e(sm, cur_fn, fid, d.cond, dep + 1, sc) || !_scan_vw_blk(sm, cur_fn, fid, d.th_s, d.th_n, dep + 1, sc) { return false }; for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if el.has_bind || !_scan_vw_e(sm, cur_fn, fid, el.cond, dep + 1, sc) || !_scan_vw_blk(sm, cur_fn, fid, el.b_s, el.b_n, dep + 1, sc): return false }; if !_scan_vw_blk(sm, cur_fn, fid, d.eb_s, d.eb_n, dep + 1, sc) { return false }; continue }
+  if st.kind == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   if d.has_bind || d.el_n > 8 || !_scan_vw_e(sm, cur_fn, fid, d.cond, dep + 1, sc) || !_scan_vw_blk(sm, cur_fn, fid, d.th_s, d.th_n, dep + 1, sc): return false
+   for j..d.el_n:
+    el = sm.ctx.elifs[d.el_s + j]
+    if el.has_bind || !_scan_vw_e(sm, cur_fn, fid, el.cond, dep + 1, sc) || !_scan_vw_blk(sm, cur_fn, fid, el.b_s, el.b_n, dep + 1, sc): return false
+   if !_scan_vw_blk(sm, cur_fn, fid, d.eb_s, d.eb_n, dep + 1, sc): return false
+   continue
   return false
  true
 
@@ -361,7 +378,16 @@ peep_loop_opt(wp *word, tp *uint, tr_p *uint, sw, body, tot, st_tr, tr_n uint, h
         rl_ok = true; inc_k = ci
         for k in top..ci { wk = wp[k] as uint; if wk == 0 { continue }; if writes_reg8(wk, rl) { rl_ok = false; break }; if inc_k == ci && writes_reg8(wk, ri) { inc_k = k } }
         if rl_ok { for k in inc_k..ci { wk = wp[k] as uint; if (wk & 0x1c000000) == 0x14000000 { t2 = _br_tgt8(k, wk); if t2 >= (top as int) && (t2 as uint) < inc_k { rl_ok = false; break } } } }
-        if rl_ok { for k in top..inc_k { if (wp[k] as uint) != wc { continue }; j = k + 1; while j < inc_k && wp[j] == 0: j++; if j >= inc_k || wp[j] != 0xd503201f || (tp[j >> 6] & (1 << (j & 63))) != 0 { continue }; k2 = j + 1; while k2 < tot && wp[k2] == 0: k2++; if k2 < tot && _nzcv_read8(wp, tp, k2) { continue }; for ti in st_tr..tr_n { tw = tr_p[ti]; if (tw >> 16) == sw + j && ((tw >> 5) & 31) == CC_HS { wp[k] = 0; wp[j] = 0; chg = true; break } } } }
+        if rl_ok:
+         for k in top..inc_k:
+          if (wp[k] as uint) != wc: continue
+          j = k + 1; while j < inc_k && wp[j] == 0: j++
+          if j >= inc_k || wp[j] != 0xd503201f || (tp[j >> 6] & (1 << (j & 63))) != 0: continue
+          k2 = j + 1; while k2 < tot && wp[k2] == 0: k2++
+          if k2 < tot && _nzcv_read8(wp, tp, k2): continue
+          for ti in st_tr..tr_n:
+           tw = tr_p[ti]
+           if (tw >> 16) == sw + j && ((tw >> 5) & 31) == CC_HS { wp[k] = 0; wp[j] = 0; chg = true; break }
    if sl_ok && !fm_ok { fm_ok = true; fu = 0; for k in body..tot { wk = wp[k] as uint; if wk == 0 || wk == 0xd503201f || wk == 0xd65f03c0 || (wk & 0x1c000000) == 0x14000000: continue; for r in 10..16 { if (fu & (1 << r)) == 0 && peep_rw_reg(wk, r) != 0: fu |= 1 << r }; if fu == 0xfc00: break }; fm = (~fu) & 0xfc00 }
    if sl_ok && fm != 0:
     k = top
@@ -383,7 +409,17 @@ peep_loop_opt(wp *word, tp *uint, tr_p *uint, sw, body, tot, st_tr, tr_n uint, h
        q2 = q + 1; while q2 < br && wp[q2] == 0: q2++
        if q2 < br && ((wp[q2] as uint) & 0xffffffe0) == w2m:
         mrd = (wp[q2] as uint) & 31; if peep_reg_dead(wp, tp, tot, q2, rt1, ret_x1) { wp[q] = 0 }; can_rw = true; p = q2 + 1; lp = q2
-        while p < br { wpp = wp[p] as uint; if wpp == 0 { p++; continue }; if ((wpp & 0x3f800000) == 0x39000000 || (wpp & 0xbf800000) == 0xbd000000) && ((wpp >> 5) & 31) == mrd && ((wpp & 0x04000000) != 0 || (wpp & 0x00400000) != 0 || (wpp & 31) != mrd) { lp = p; if (wpp & 0x04000000) == 0 && (wpp & 0x00400000) != 0 && (wpp & 31) == mrd { break }; p++; continue }; rw = peep_rw_reg(wpp, mrd); if rw == 1 { break }; if rw == 2 { can_rw = false; break }; p++ }
+        while p < br:
+         wpp = wp[p] as uint
+         if wpp == 0 { p++; continue }
+         if ((wpp & 0x3f800000) == 0x39000000 || (wpp & 0xbf800000) == 0xbd000000) && ((wpp >> 5) & 31) == mrd && ((wpp & 0x04000000) != 0 || (wpp & 0x00400000) != 0 || (wpp & 31) != mrd):
+          lp = p
+          if (wpp & 0x04000000) == 0 && (wpp & 0x00400000) != 0 && (wpp & 31) == mrd: break
+          p++; continue
+         rw = peep_rw_reg(wpp, mrd)
+         if rw == 1: break
+         if rw == 2 { can_rw = false; break }
+         p++
         if can_rw && p == br { can_rw = peep_reg_dead(wp, tp, tot, br, mrd, ret_x1); if can_rw { for t in top..q2 { wt = wp[t] as uint; if wt == 0 { continue }; rwt = peep_rw_reg(wt, mrd); if rwt == 1 { break }; if rwt == 2 { can_rw = false; break } } } }
         if can_rw && lp > q2 { for t in (q2 + 1)..(lp + 1) { wpp = wp[t] as uint; if ((wpp & 0x3f800000) == 0x39000000 || (wpp & 0xbf800000) == 0xbd000000) && ((wpp >> 5) & 31) == mrd { wp[t] = ((wpp & 0xfffffc1f) | (rf << 5)) as word } }; wp[q2] = 0 } else { wp[q2] = (0xaa0003e0 | (rf << 16) | mrd) as word }
         chg = true; q = q2 + 1; continue

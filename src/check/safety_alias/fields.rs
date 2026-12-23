@@ -432,6 +432,18 @@ impl Checker<'_> {
         if sig.recv.is_some() || sig.recv_enum.is_some() { return false; }
         let local = |k: usize| args.get(k).is_some_and(|p| self.is_local_expr(p.value));
         let direct = |k: usize| args.get(k).is_some_and(|p| matches!(arena.get_expr(p.value).0, Expr::AddrOf(_) | Expr::Call { .. }));
+        let descriptor = |k: usize| {
+            let id = args.get(k)?.value;
+            if !matches!(arena.get_expr(id).0, Expr::Ident(_)) { return None; }
+            let ExprRes::Local(name) = self.expr_res.get(&id)? else { return None };
+            sc.lookup(name)
+        };
+        if no_escape && pair(i, j)
+            && let (Some(a), Some(b)) = (descriptor(i), descriptor(j))
+            && st.split_facts.disjoint_locals(a, b) {
+            sc.auto.proof_uses += 1;
+            return true;
+        }
         if no_escape && (!(local(i) || local(j)) || (direct(i) || direct(j)) && pair(i, j))
             && let (Some((a, x, left_view)), Some((b, y, right_view))) = (inline(i), inline(j)) {
             return (left_view || right_view) && a == b && x != y;

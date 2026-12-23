@@ -1,5 +1,5 @@
 /// Track side-effect-free scalar slices at their binding, before any shadowing.
-import ast.*; import tys.*; import safety_state.*
+import ast.*; import tys.*; import safety_state.*; import safety_split_pairs.*
 
 _bound(sm *Sema,id,omitted,root,limit uint,dynamic bool) ?SplitBound:
  if id==NO: return SplitBound{omitted false}
@@ -58,6 +58,11 @@ pkg Facts.leave_block(st *State):
 // Retire one local at a time so a view can follow a chain of retiring parents.
 // A local endpoint only costs us that end of the enclosing interval.
 pkg Facts.leave_loop(st *State,d uint):
+ w=0
+ for i..st.split_pairs.len:
+  p=st.split_pairs[i]
+  if depth_of(p.a)<d&&depth_of(p.b)<d { st.split_pairs[w]=p; w++ }
+ st.split_pairs.truncate(w)
  i=depths.len
  while i>0 && st.split_facts.len>0:
   i--; e=depths[i]
@@ -80,9 +85,61 @@ _touches(x SplitSpan,v uint) bool:
 
 _eq_bound(a,b SplitBound) bool: a.n==b.n && a.local==b.local
 
-// Keep the enclosing interval on a common root, widening only the bounds that differ.
+_range_disjoint(a,b SplitSpan) bool:
+ a.root==b.root && (_eq_bound(a.lo,a.hi) || _eq_bound(b.lo,b.hi) || _at_most(a.hi,b.lo) || _at_most(b.hi,a.lo))
+
+_pair_has(v const []SplitPair,a,b uint) bool:
+ if a>b { t=a; a=b; b=t }
+ lo=0; hi=v.len
+ while lo<hi:
+  mid=(lo+hi)>>1; p=v[mid]
+  if p.a==a&&p.b==b: return true
+  if p.a<a || (p.a==a&&p.b<b): lo=mid+1 else: hi=mid
+ false
+
+_pair_push(v *Vec<SplitPair>,a,b uint) uses alloc:
+ if a==b: return
+ if a>b { t=a; a=b; b=t }
+ v.push(SplitPair{a b})
+
+_forget_pairs(st *State,v uint):
+ w=0
+ for i..st.split_pairs.len:
+  p=st.split_pairs[i]
+  if p.a!=v&&p.b!=v { st.split_pairs[w]=p; w++ }
+ st.split_pairs.truncate(w)
+
+_split_fact(st *State,v uint) ?SplitFact:
+ for e in st.split_facts: if e.vid==v: return e
+ none
+
+_proves_disjoint(st *State,a,b uint) bool:
+ if _pair_has(st.split_pairs[..],a,b): return true
+ x=_split_fact(st,a) else return false
+ y=_split_fact(st,b) else return false
+ _range_disjoint(x.span,y.span)
+
+pkg disjoint_locals(st *State,a,b uint) bool: _pair_has(st.split_pairs[..],a,b)
+
+// Keep safe pair relations when correlated branches use different roots.
 pkg join_split_facts(dst *State,src *State) bool:
- w=0; changed=false
+ changed=false; pairs=vec.new<SplitPair>()
+ for p in dst.split_pairs: if _proves_disjoint(src,p.a,p.b): pairs.push(p)
+ for p in src.split_pairs:
+  if _proves_disjoint(dst,p.a,p.b): pairs.push(p)
+ for i..dst.split_facts.len:
+  a=dst.split_facts[i]
+  for j in i+1..dst.split_facts.len:
+   b=dst.split_facts[j]
+   if _range_disjoint(a.span,b.span) && _proves_disjoint(src,a.vid,b.vid): _pair_push(&pairs,a.vid,b.vid)
+ for i..src.split_facts.len:
+  a=src.split_facts[i]
+  for j in i+1..src.split_facts.len:
+   b=src.split_facts[j]
+   if _range_disjoint(a.span,b.span) && _proves_disjoint(dst,a.vid,b.vid): _pair_push(&pairs,a.vid,b.vid)
+ if settle_split_pairs(dst,&pairs): changed=true
+ pairs.close()
+ w=0
  for i..dst.split_facts.len:
   a=dst.split_facts[i]
   for e in src.split_facts:
@@ -142,6 +199,7 @@ _slice_chain(sc *SCtx,st *State,first,count uint) uint:
 
 // A write on any path retires the proof, including changes to the split point.
 Facts.forget(st *State,v uint):
+ _forget_pairs(st,v)
  w=0
  for i..st.split_facts.len:
   e=st.split_facts[i]
@@ -162,7 +220,7 @@ forget_records(sc *SCtx,v uint,advance bool=false):
 forget_views(sc *SCtx,st *State,v uint):
  if sc.dl.guard_ptrs.len>0: safety_pointee.forget_guard(sc,v)
  forget_records(sc,v)
- if st.split_facts.len>0: sc.splits.forget(st,v)
+ if st.split_facts.len>0||st.split_pairs.len>0: sc.splits.forget(st,v)
 
 address(sc *SCtx,st *State,v,ty uint) uses alloc:
  safety_projection.keep(sc,v)
@@ -173,6 +231,7 @@ address(sc *SCtx,st *State,v,ty uint) uses alloc:
  if !safety_util.has_u(&sc.splits.addressed,v): sc.splits.addressed.push(v)
 
 pkg Facts.remember(st *State,v uint,x SplitSpan) uses alloc:
+ _forget_pairs(st,v)
  for a in addressed:
   if a==v || _touches(x,a): return
  d=depth_of(v)
@@ -424,6 +483,9 @@ sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
   return b.view && a.root==b.root && a.slot!=b.slot
  if sm.fns[f].recv!=NO || i>=n || j>=n: return false
  lhs=ctx.cargs[ex.d+i].val; rhs=ctx.cargs[ex.d+j].val
+ a=sm.einfo[lhs]; b=sm.einfo[rhs]
+ if no_escape && _pair(sm,ex.d,n,i,j) && ctx.exprs[lhs].kind==EK_IDENT && ctx.exprs[rhs].kind==EK_IDENT && a.rk==RK_LOCAL && b.rk==RK_LOCAL && disjoint_locals(st,a.r1,b.r1):
+  sc.dl.proof_uses++; return true
  named=sm.einfo[lhs].rk==RK_LOCAL || sm.einfo[rhs].rk==RK_LOCAL
  direct=(ctx.exprs[lhs].kind in EK_ADDROF,EK_CALL) || (ctx.exprs[rhs].kind in EK_ADDROF,EK_CALL)
  if no_escape && (!named || (direct && _pair(sm,ex.d,n,i,j))):
@@ -432,7 +494,6 @@ sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
  if no_escape && (ctx.exprs[lhs].kind==EK_SLICE || st.split_facts.len>0):
   if _ordered(sc,st,ex.d,n,sm.fns[f].par_n,i,j,chain): return true
   if disjoint(sc,st,lhs,rhs,_pair(sm,ex.d,n,i,j)): return true
- a=sm.einfo[lhs]; b=sm.einfo[rhs]
  if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
  // Distinct inline addresses need not imply distinct stored pointers.
  safety_field.separate_storage(st,a.r1,b.r1,false) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[a.ty].a) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[b.ty].a)

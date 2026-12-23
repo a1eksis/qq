@@ -130,7 +130,14 @@ is_csel_if(sm *Sema, if_id, rty uint) bool uses mem:
  if ts.kind != SK_EXPR || es.kind != SK_EXPR || !_can_csel_arm(sm, ts.a, rty) || !_can_csel_arm(sm, es.a, rty): return false
  ce = sm.ctx.exprs[d.cond]
  if ce.kind == EK_BINARY && is_cmp(ce.a) { lt = sm.einfo[ce.b].ty; rt = sm.einfo[ce.c].ty; return is_scalar(sm, sm.unify(lt, rt)) && !sm.is_opt(lt) && !sm.is_opt(rt) && (!sm.is_str_like(lt) || !sm.is_str_like(rt)) && (rty != T_BOOL || a64_opt.is_small_cond(sm, d.cond, 0)) }
- if ce.kind == EK_CHAINED && ce.d == 2 && rty != T_BOOL { op0 = sm.ctx.ids[ce.c]; op1 = sm.ctx.ids[ce.c + 1]; if (op0 == BO_LE || op0 == BO_LT) && (op1 == BO_LE || op1 == BO_LT) { v0 = sm.ctx.ids[ce.a]; v1 = sm.ctx.ids[ce.a + 1]; v2 = sm.ctx.ids[ce.a + 2]; t0 = sm.einfo[v0].ty; t1 = sm.einfo[v1].ty; t2 = sm.einfo[v2].ty; e2 = sm.ctx.exprs[v2]; v2_ok = a64_reg.can_simple(sm, v2, t2) || (e2.kind == EK_BINARY && (e2.a == BO_ADD || e2.a == BO_SUB) && a64_reg.can_simple(sm, e2.b, t2) && a64_reg.small_imm(sm, e2.c) <= 0xfff); if sm.tys[t0].kind == K_INT && sm.tys[t1].kind == K_INT && sm.tys[t2].kind == K_INT && a64_reg.can_simple(sm, v0, t0) && a64_reg.can_simple(sm, v1, t1) && v2_ok: return true } }
+ if ce.kind == EK_CHAINED && ce.d == 2 && rty != T_BOOL:
+  op0 = sm.ctx.ids[ce.c]; op1 = sm.ctx.ids[ce.c + 1]
+  if (op0 == BO_LE || op0 == BO_LT) && (op1 == BO_LE || op1 == BO_LT):
+   v0 = sm.ctx.ids[ce.a]; v1 = sm.ctx.ids[ce.a + 1]; v2 = sm.ctx.ids[ce.a + 2]
+   t0 = sm.einfo[v0].ty; t1 = sm.einfo[v1].ty; t2 = sm.einfo[v2].ty; e2 = sm.ctx.exprs[v2]
+   v2_ok = a64_reg.can_simple(sm, v2, t2) || (e2.kind == EK_BINARY && (e2.a == BO_ADD || e2.a == BO_SUB) && a64_reg.can_simple(sm, e2.b, t2) && a64_reg.small_imm(sm, e2.c) <= 0xfff)
+   if sm.tys[t0].kind == K_INT && sm.tys[t1].kind == K_INT && sm.tys[t2].kind == K_INT && a64_reg.can_simple(sm, v0, t0) && a64_reg.can_simple(sm, v1, t1) && v2_ok:
+    return true
  sm.einfo[d.cond].ty == T_BOOL && ((ce.kind == EK_UNARY && ce.a == UO_NOT && a64_reg.can_simple(sm, ce.b, T_BOOL)) || a64_reg.can_simple(sm, d.cond, T_BOOL))
 emit_fp_pair(g *AGen, ex Expr, ty uint) uses alloc mem { a64_expr.emit_coerce(g, ex.b, ty, 0); ls = alloc_tmp(g, 8, 8); st64_fp(g, 0, ls); a64_expr.emit_coerce(g, ex.c, ty, 0); g.a.mov_reg(1, 0); ld64_fp(g, 0, ls) }
 try_emit_csel(g *AGen, if_id, rty uint) bool uses alloc mem: try_emit_csel_to(g, if_id, rty, 0)
@@ -247,7 +254,17 @@ _is_cold_e(sm *Sema, cur_fn, fid, id, depth uint, nodes *uint, calls *uint) bool
  if k == EK_IDENT { rk = sm.einfo[id].rk; return rk in RK_LOCAL,RK_CONST,RK_ENUM_VAL,RK_GLOBAL }
  if k == EK_UNARY || k == EK_CAST: return _is_cold_e(sm, cur_fn, fid, ex.b, depth + 1, nodes, calls)
  if k == EK_BINARY: return !((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) && _is_cold_e(sm, cur_fn, fid, ex.b, depth + 1, nodes, calls) && _is_cold_e(sm, cur_fn, fid, ex.c, depth + 1, nodes, calls)
- if k == EK_CALL { if *calls >= 1 || sm.einfo[id].fallible || !is_scalar(sm, sm.einfo[id].ty): return false; ci = sm.einfo[ex.a]; if ci.rk != RK_FN || ci.r1 == fid || ci.r1 == cur_fn: return false; cf = sm.fns[ci.r1]; if cf.fallible || cf.recv != NO || !is_scalar(sm, cf.ret): return false; *calls += 1; for i..ex.ival { if !is_scalar(sm, sm.einfo[sm.ctx.cargs[ex.d + i].val].ty) || !a64_leaf.expr_ok(sm, sm.ctx.cargs[ex.d + i].val, 0, 64, nodes, false): return false }; return true }
+ if k == EK_CALL:
+  if *calls >= 1 || sm.einfo[id].fallible || !is_scalar(sm, sm.einfo[id].ty): return false
+  ci = sm.einfo[ex.a]
+  if ci.rk != RK_FN || ci.r1 == fid || ci.r1 == cur_fn: return false
+  cf = sm.fns[ci.r1]
+  if cf.fallible || cf.recv != NO || !is_scalar(sm, cf.ret): return false
+  *calls += 1
+  for i..ex.ival:
+   if !is_scalar(sm, sm.einfo[sm.ctx.cargs[ex.d + i].val].ty) || !a64_leaf.expr_ok(sm, sm.ctx.cargs[ex.d + i].val, 0, 64, nodes, false):
+    return false
+  return true
  false
 
 _try_inline_cold_if(g *AGen, ex Expr, ei, ci ExprInfo) bool uses alloc mem:

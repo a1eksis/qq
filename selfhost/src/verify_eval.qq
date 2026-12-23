@@ -1,0 +1,326 @@
+/// Expression evaluation and `if`/`match` branch execution for the `verify` abstract interpreter.
+import ast.*
+import tys.*
+import verify_smt.*
+import verify_rel.*
+import verify_ip.*
+import verify_contract.*
+import verify_fields: find_fs
+import verify_scan.*
+import verify_refine.*
+import verify_inv: assign_loc
+import verify_exec: exec_blk
+import verify: Ver, JoinAcc, ver_trunc, ver_cmp_sg, ver_env_clone, ver_env_put, ver_env_take, ver_env_join, ver_push_pc, ver_pop_pc, ver_pv_snap, ver_pv_rest, ver_kill_loc, ver_havoc_mem
+
+pkg eval_cond(v *Ver, e *Env, id uint) uses alloc:
+ if id == NO || e.dead: return
+ k = v.ctx.exprs[id].kind
+ if k < EK_IDENT || k == EK_DOTIDENT: return
+ if k == EK_CALL { _ = eval_ex(v, e, id); return }
+ if no_obs_ex(v, e.nloc, id): return
+ ex = &v.ctx.exprs[id]; ea = ex.a; eb = ex.b; ec = ex.c
+ if k == EK_BINARY && (ea == BO_LAND || ea == BO_LOR) && no_obs_ex(v, e.nloc, ec) { eval_cond(v, e, eb); return }
+ _ = eval_ex(v, e, id)
+
+_eval_call(v *Ver, e *Env, call_eid, ea, ed, eiv, eln, rty uint) Ev uses alloc:
+ ci = &v.sm.einfo[ea]; crk = ci.rk; cr1 = ci.r1
+ if crk == RK_BUILTIN:
+  if cr1 == BI_CAST && eiv >= 1:
+   a = eval_ex(v, e, v.ctx.cargs[ed].val); ty = v.sm.tys[rty]
+   return ev_v(if ty.kind == K_INT: v_trunc(a.v, ty.a, ty.flag) else: v_for_ty(v.sm, rty))
+  if cr1 == BI_ASSERT && eiv >= 1 && !v.peek:
+   a0 = v.ctx.cargs[ed].val
+   check_bool(v, e, a0, OK_ASSERT, eln, NO, NO)
+   refine(v, e, a0, true)
+   _ = ver_push_pc(v, a0, false)
+   return ev_top()
+  if (cr1 in BI_POPCNT, BI_CLZ, BI_CTZ) && eiv >= 1:
+   a = eval_ex(v, e, v.ctx.cargs[ed].val)
+   if cr1 == BI_POPCNT: return if a.v.hi == 0: ev_x(0) elif a.v.lo > 0: ev_v(v_u(1, 64)) else: ev_v(v_u(0, 64))
+   return if a.v.hi == 0: ev_x(64) elif a.v.lo > 0: ev_v(v_u(0, 63)) else: ev_v(v_u(0, 64))
+  for i..eiv: _ = eval_ex(v, e, v.ctx.cargs[ed + i].val)
+  if cr1 == BI_TRAP || cr1 == BI_EXIT: e.dead = true
+  elif cr1 == BI_LOAD { if !v.peek: e.over = true }
+  elif !is_pure_bi(cr1): ver_havoc_mem(v, e)
+  return ev_v(v_for_ty(v.sm, rty))
+ if v.peek: return if crk == RK_IFACE_CALL: ev_top() else: ev_v(v_for_ty(v.sm, rty))
+ is_dir = (crk in RK_FN, RK_METHOD) && cr1 < v.ip.flags.len && v.sm.einfo[call_eid].rk != RK_PUSH_FSTR
+ fl = if is_dir: v.ip.flags[cr1] else: 0
+ if (v.ip.active_pass == 2 && (fl & (IP_ELIG | IP_TOP)) == IP_ELIG) || (v.ip.active_pass >= 1 && (fl & IP_HAS_RET) != 0) || (is_dir && v.ip.active_pass >= 2 && v.sm.fns[cr1].req_n > 0):
+  return ip_eval_call(v, e, call_eid, ea, ed, eiv, rty)
+ v.ret_src_eid = NO; v.ret_rel_n = 0
+ if (crk == RK_METHOD || crk == RK_IFACE_CALL) && v.ctx.exprs[ea].kind == EK_FIELD: _ = eval_ex(v, e, v.ctx.exprs[ea].a)
+ elif is_ind_cal(crk): _ = eval_ex(v, e, ea)
+ for i..eiv: _ = eval_ex(v, e, v.ctx.cargs[ed + i].val)
+ if !(crk == RK_FN && fn_is_pure(v.ctx, v.sm, &v.fn_pure, cr1, 0)): ver_havoc_mem(v, e)
+ if crk == RK_IFACE_CALL: ev_top() else: ev_v(v_for_ty(v.sm, rty))
+
+pkg eval_ex(v *Ver, e *Env, id uint) Ev uses alloc:
+ if id == NO || e.dead: return ev_top()
+ ex = &v.ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c; ed = ex.d; eln = ex.line; eiv = ex.ival; efl = ex.flag
+ ei = &v.sm.einfo[id]; ety = ei.ty; erk = ei.rk; er1 = ei.r1; er2 = ei.r2
+ if erk == RK_CONST && er2 == 0: return ev_v(ver_trunc(v.sm, v_exact(er1), ety))
+ if k == EK_INT || k == EK_CHAR: return ev_v(ver_trunc(v.sm, v_exact(eiv), ety))
+ if k == EK_BOOL: return ev_x(if efl: 1 else: 0)
+ if k == EK_IDENT:
+  if erk == RK_LOCAL:
+   if er1 < e.nloc: return Ev{v=e.vals[er1] slot=er1}
+   if !v.peek: e.over = true
+   return ev_v(v_for_ty(v.sm, ety))
+  if erk == RK_SELF_FIELD:
+   sl = find_fs(v, e.nloc, id, false)
+   if sl != NO: return Ev{v=v_meet(e.vals[sl], v_for_ty(v.sm, ety)) slot=sl}
+ if erk == RK_ARRAY_LEN { _ = eval_ex(v, e, er2); return ev_x(er1) }
+ if k == EK_FIELD:
+  if erk == RK_SLICE_LEN:
+   if er1 != NO: return ev_x(er1)
+   _ = eval_ex(v, e, ea)
+   return len_of(v, e, ea, v.sm.einfo[ea].ty)
+  if erk == RK_FIELD && v.ctx.exprs[id].s == "len" && v.sm.vec_buf_elem(v.sm.einfo[ea].ty) != NO:
+   _ = eval_ex(v, e, ea)
+   return len_of(v, e, ea, v.sm.einfo[ea].ty)
+  _ = eval_ex(v, e, ea)
+  sl = find_fs(v, e.nloc, id, false)
+  if sl != NO: return Ev{v=v_meet(e.vals[sl], v_for_ty(v.sm, ety)) slot=sl}
+  return ev_v(v_for_ty(v.sm, ety))
+ if k == EK_UNARY:
+  a = eval_ex(v, e, eb); ty = v.sm.tys[ety]
+  if ea == UO_NOT: return ev_v(if a.v.hi == 0: v_exact(1) elif a.v.lo > 0: v_exact(0) else: v_bool())
+  if ty.kind != K_INT: return ev_top()
+  return ev_v(if ea == UO_NEG: v_bin(BO_SUB, v_exact(0), a.v, ty.flag, ty.a) else: v_bnot(a.v, ty.a, ty.flag))
+ if k == EK_BINARY:
+  if ea == BO_LAND || ea == BO_LOR:
+   ia = ea == BO_LAND
+   ae = eval_ex(v, e, eb)
+   if (ia && ae.v.hi == 0) || (!ia && ae.v.lo > 0): return ev_x(if ia: 0 else: 1)
+   rb = ver_env_clone(v, e); spv = if v.has_smt: ver_pv_snap(v) else: 0
+   refine(v, &rb, eb, ia)
+   if rb.dead { ver_env_put(v, rb); return ev_x(if ia: 0 else: 1) }
+   pu = if v.has_smt: ver_push_pc(v, eb, !ia) else: false
+   be = eval_ex(v, &rb, ec)
+   if pu: ver_pop_pc(v, true)
+   if (ia && ae.v.lo > 0) || (!ia && ae.v.hi == 0) { ver_env_take(v, e, rb); return be }
+   if !v.peek:
+    if v.has_smt: ver_pv_rest(v, spv & ver_pv_snap(v))
+    if !(rb.over == e.over && rb.br == e.br && expr_pure(v.ctx, eb) && expr_pure(v.ctx, ec)): ver_env_join(e, &rb)
+   ver_env_put(v, rb)
+   return if ia && be.v.hi == 0: ev_x(0) elif !ia && be.v.lo > 0: ev_x(1) else: ev_v(v_bool())
+  ae = eval_ex(v, e, eb); be = eval_ex(v, e, ec); ta = v.sm.einfo[eb].ty; tb = v.sm.einfo[ec].ty
+  if BO_EQ <= ea <= BO_GE:
+   cs = ver_cmp_sg(v.sm, ta, tb)
+   if cs == 2: return ev_v(v_bool())
+   cm = cmp_ev(e, ea, ae, be, cs == 1)
+   return ev_v(if cm == CM_TRUE: v_exact(1) elif cm == CM_FALSE: v_exact(0) else: v_bool())
+  if ea in BO_DIV, BO_REM: check_div(v, e, id, ae.v, be.v, eb, ec, ea == BO_REM, ety, eln)
+  ty = v.sm.tys[ety]
+  return if ty.kind == K_INT: ev_v(v_bin(ea, ae.v, be.v, ty.flag, ty.a)) else: ev_top()
+ if k == EK_CHAINED && ed > 0 && eb > ed:
+  all_t = true; any_f = false; pv0 = v.ctx.ids[ea]; pe = eval_ex(v, e, pv0); pt = v.sm.einfo[pv0].ty
+  for i..ed:
+   nv0 = v.ctx.ids[ea + i + 1]; ne = eval_ex(v, e, nv0); nt = v.sm.einfo[nv0].ty
+   cs = ver_cmp_sg(v.sm, pt, nt)
+   cm = if cs == 2: CM_UNK else: cmp_ev(e, v.ctx.ids[ec + i], pe, ne, cs == 1)
+   if cm == CM_FALSE: any_f = true
+   elif cm != CM_TRUE: all_t = false
+   pe = ne; pt = nt
+  return ev_v(if any_f: v_exact(0) elif all_t: v_exact(1) else: v_bool())
+ if k == EK_CAST:
+  a = eval_ex(v, e, eb); ty = v.sm.tys[ety]; st = v.sm.einfo[eb].ty
+  if ty.kind == K_INT:
+   nv = v_trunc(a.v, ty.a, ty.flag)
+   return Ev{v=nv slot=if (v.sm.is_int(st) || st == T_BOOL) && v_eq(nv, a.v): a.slot else: NO}
+ elif k == EK_INDEX:
+  _ = eval_ex(v, e, ea); ie = eval_ex(v, e, eb)
+  if !efl: check_bounds(v, e, id, ea, v.sm.einfo[ea].ty, eb, ie, eln)
+ elif k == EK_SLICE:
+  _ = eval_ex(v, e, ea)
+  le = if v.track_elid && !v.div_only && !v.peek && !e.dead: len_of(v, e, ea, v.sm.einfo[ea].ty) else: ev_top()
+  be = if eb != NO: eval_ex(v, e, eb) else: ev_top()
+  ce = if ec != NO: eval_ex(v, e, ec) else: ev_top()
+  if v.track_elid && !v.div_only && !v.peek && !e.dead: ip_check_slice(v, e, id, ea, eb, ec, le, be, ce)
+ elif k == EK_TRY:
+  r = eval_ex(v, e, ea)
+  if ety == v.sm.einfo[ea].ty { if v.ret_src_eid == ea: v.ret_src_eid = id; return r }
+ elif k in EK_ADDROF, EK_DEREF: _ = eval_ex(v, e, ea)
+ elif k == EK_CALL: return _eval_call(v, e, id, ea, ed, eiv, eln, ety)
+ elif k == EK_IN { _ = eval_ex(v, e, ea); for i..ec: _ = eval_ex(v, e, v.ctx.ids[eb + i]) }
+ elif k == EK_STRUCT { for i..ec: _ = eval_ex(v, e, v.ctx.lfields[eb + i].val) }
+ elif k == EK_FSTR { for i..ec { pe = v.ctx.ids[ea + i]; if pe != NO: _ = eval_ex(v, e, pe) } }
+ elif k == EK_ARRAY { for i..eb: _ = eval_ex(v, e, v.ctx.ids[ea + i]) }
+ elif k == EK_IF && !v.peek:
+  ov = v.if_val; owv = v.want_val; od = v.dst_lid
+  v.if_val = v_empty(); v.want_val = is_scalar(v.sm, ety); v.dst_lid = NO
+  exec_if(v, e, ea, 0)
+  res = if v.want_val && !v_empty_p(v.if_val): ver_trunc(v.sm, v.if_val, ety) else: v_for_ty(v.sm, ety)
+  v.if_val = ov; v.want_val = owv; v.dst_lid = od
+  return ev_v(res)
+ elif k == EK_MATCH && !v.peek: exec_match(v, e, ea, eb, ec, 0)
+ elif k == EK_TRUST && !v.peek: exec_blk(v, e, ea, eb, 0)
+ elif k == EK_CATCH:
+  _ = eval_ex(v, e, ea)
+  if !v.peek:
+   acc = ver_env_clone(v, e); ja = JoinAcc{env=&acc pv=ver_pv_snap(v) live=!e.dead}; spv = ja.pv
+   for i..ec:
+    ca = v.ctx.carms[eb + i]; ce = ver_env_clone(v, e); ce.br = true; ce.over = true
+    ver_pv_rest(v, spv); exec_blk(v, &ce, ca.b_s, ca.b_n, 0); _join_br(v, &ja, ce)
+   ver_pv_rest(v, if ja.live: ja.pv else: spv); ver_env_take(v, e, acc)
+ elif k == EK_COALESCE:
+  _ = eval_ex(v, e, ea)
+  if !v.peek:
+   if no_obs_ex(v, e.nloc, eb) { if !e.dead: e.br = true }
+   else:
+    rb = ver_env_clone(v, e); rb.br = true; spv = ver_pv_snap(v)
+    _ = eval_ex(v, &rb, eb); ver_pv_rest(v, spv & ver_pv_snap(v)); ver_env_join(e, &rb); ver_env_put(v, rb)
+ ev_v(v_for_ty(v.sm, ety))
+
+_join_br(v *Ver, ja *JoinAcc, b Env) uses alloc:
+ if !b.dead && !ja.live { ja.pv = if v.has_smt: ver_pv_snap(v) else: 0; ja.live = true; ver_env_take(v, ja.env, b); return }
+ if !b.dead { if v.has_smt: ja.pv &= ver_pv_snap(v); ver_env_join(ja.env, &b) }
+ ver_env_put(v, b)
+
+_bind_arm(v *Ver, e *Env, bvar, bty uint):
+ e.br = true; e.over = true
+ if bvar < e.nloc { ver_kill_loc(v, e, bvar, false); env_set(e, bvar, v_for_ty(v.sm, bty)) }
+
+_run_arm(v *Ver, ja *JoinAcc, rem *Env, rpv uint, cond uint, hb bool, bvar uint, bty uint, bs uint, bn uint, rm uint) bool uses alloc:
+ if !hb && rm == 0 && v.dst_lid == NO && !v.want_val && (!v.want_obs || rem.br) && blk_dead_no_obs(v, rem.nloc, bs, bn):
+  refine(v, rem, cond, false); return true
+ be = ver_env_clone(v, rem)
+ if v.has_smt: ver_pv_rest(v, rpv)
+ if hb: _bind_arm(v, &be, bvar, bty)
+ else:
+  wit = con_branch_witnessable(v, rem, cond)
+  refine(v, &be, cond, true); refine(v, rem, cond, false)
+  if !rem.dead && !wit: be.br = true
+ wl = !be.dead
+ if wl:
+  pu = if hb || !v.has_smt: false else: ver_push_pc(v, cond, false)
+  exec_blk(v, &be, bs, bn, rm)
+  if pu: ver_pop_pc(v, true)
+  _join_br(v, ja, be)
+ else: ver_env_put(v, be)
+ wl
+
+_exec_if_tail(v *Ver, rem *Env, if_id uint) uses alloc:
+ ifd = v.ctx.ifs[if_id]; eval_cond(v, rem, ifd.cond)
+ if rem.dead: return
+ eb_has = ifd.eb_n > 0 && chk_blk(v, ifd.eb_s, ifd.eb_n)
+ last = if eb_has: ifd.el_n + 1 else: 0
+ if last == 0 && ifd.el_n > 0:
+  j = ifd.el_n
+  while j > 0:
+   j--; el = v.ctx.elifs[ifd.el_s + j]
+   if chk_ex(v, el.cond) || chk_blk(v, el.b_s, el.b_n) { last = j + 1; break }
+ th_has = chk_blk(v, ifd.th_s, ifd.th_n)
+ if last == 0:
+  if th_has:
+   if ifd.has_bind: _bind_arm(v, rem, v.sm.if_var[if_id], v.sm.if_ty[if_id])
+   else: refine(v, rem, ifd.cond, true)
+   if !rem.dead { v.in_tail = true; exec_blk(v, rem, ifd.th_s, ifd.th_n, 0) }
+  rem.dead = true; return
+ if th_has:
+  be = ver_env_clone(v, rem)
+  if ifd.has_bind: _bind_arm(v, &be, v.sm.if_var[if_id], v.sm.if_ty[if_id])
+  else { refine(v, &be, ifd.cond, true); refine(v, rem, ifd.cond, false) }
+  if !be.dead { v.in_tail = true; exec_blk(v, &be, ifd.th_s, ifd.th_n, 0) }
+  ver_env_put(v, be)
+ elif !ifd.has_bind: refine(v, rem, ifd.cond, false)
+ for i..ifd.el_n:
+  if rem.dead || i >= last: break
+  el = v.ctx.elifs[ifd.el_s + i]; eval_cond(v, rem, el.cond)
+  if rem.dead: break
+  el_has = chk_blk(v, el.b_s, el.b_n)
+  if i + 1 == last:
+   if el_has:
+    if el.has_bind: _bind_arm(v, rem, v.sm.elif_var[ifd.el_s + i], v.sm.elif_ty[ifd.el_s + i])
+    else: refine(v, rem, el.cond, true)
+    if !rem.dead { v.in_tail = true; exec_blk(v, rem, el.b_s, el.b_n, 0) }
+   rem.dead = true; return
+  if el_has:
+   be = ver_env_clone(v, rem)
+   if el.has_bind: _bind_arm(v, &be, v.sm.elif_var[ifd.el_s + i], v.sm.elif_ty[ifd.el_s + i])
+   else { refine(v, &be, el.cond, true); refine(v, rem, el.cond, false) }
+   if !be.dead { v.in_tail = true; exec_blk(v, &be, el.b_s, el.b_n, 0) }
+   ver_env_put(v, be)
+  elif !el.has_bind: refine(v, rem, el.cond, false)
+ if !rem.dead && eb_has { v.in_tail = true; exec_blk(v, rem, ifd.eb_s, ifd.eb_n, 0) }
+ rem.dead = true
+
+pkg exec_if(v *Ver, rem *Env, if_id uint, rm uint) uses alloc:
+ tail = v.in_tail; v.in_tail = false
+ if tail && v.tail_ok && rm == 0 && v.dst_lid == NO && !v.want_val && v.inv_ctx.n == 0 && v.ind_nc == 0:
+  _exec_if_tail(v, rem, if_id); return
+ ifd = v.ctx.ifs[if_id]; eval_cond(v, rem, ifd.cond)
+ if rem.dead: return
+ if !ifd.has_bind && ifd.el_n == 0 && rm == 0:
+  if ifd.eb_n == 0 && v.dst_lid == NO && !v.want_val && blk_dead_no_obs(v, rem.nloc, ifd.th_s, ifd.th_n):
+   if !v.want_obs || rem.br { refine(v, rem, ifd.cond, false); if !rem.dead { rem.br = true }; return }
+   elif is_simple_cond(v, ifd.cond):
+    op = v.peek; v.peek = true; cv = eval_ex(v, rem, ifd.cond); v.peek = op
+    if cv.v.hi == 0: return
+    refine(v, rem, ifd.cond, false); if !rem.dead { rem.br = true }; return
+  if ifd.th_n == 1 && ifd.eb_n == 1 && (v.want_val || v.dst_lid != NO) && is_simple_cond(v, ifd.cond):
+   st1 = &v.ctx.stmts[v.ctx.ids[ifd.th_s]]; k1 = st1.kind; e1 = st1.a
+   st2 = &v.ctx.stmts[v.ctx.ids[ifd.eb_s]]; k2 = st2.kind; e2 = st2.a
+   if k1 == SK_EXPR && k2 == SK_EXPR && is_const_ex(v, e1) && is_const_ex(v, e2):
+    op = v.peek; v.peek = true; cv = eval_ex(v, rem, ifd.cond); v1 = eval_ex(v, rem, e1); v2 = eval_ex(v, rem, e2); v.peek = op
+    rv = if cv.v.lo > 0: v1 elif cv.v.hi == 0: v2 else { rem.br = true; ev_v(v_join(v1.v, v2.v)) }
+    if v.dst_lid != NO: assign_loc(v, rem, v.dst_lid, v.dst_ty, NO, rv)
+    else: v.if_val = v_join(v.if_val, rv.v)
+    return
+ spv = if v.has_smt: ver_pv_snap(v) else: 0; irm = if rm != 0: 1 else: 0
+ acc = env_pop(&v.epool, rem.nloc, v.fslots.len); acc.dead = true; ja = JoinAcc{env=&acc}; rpv = spv
+ ap = _run_arm(v, &ja, rem, rpv, ifd.cond, ifd.has_bind, v.sm.if_var[if_id], v.sm.if_ty[if_id], ifd.th_s, ifd.th_n, irm)
+ if v.has_smt: ver_pv_rest(v, rpv)
+ npu = if v.has_smt && !ifd.has_bind && !rem.dead: ver_push_pc(v, ifd.cond, true) else: false; ec = 0
+ for i..ifd.el_n:
+  if rem.dead: break
+  el = v.ctx.elifs[ifd.el_s + i]; eval_cond(v, rem, el.cond)
+  epv = if v.has_smt: ver_pv_snap(v) else: 0
+  if ap: rem.br = true
+  if _run_arm(v, &ja, rem, epv, el.cond, el.has_bind, v.sm.elif_var[ifd.el_s + i], v.sm.elif_ty[ifd.el_s + i], el.b_s, el.b_n, irm): ap = true
+  if v.has_smt:
+   ver_pv_rest(v, epv)
+   if !el.has_bind && !rem.dead && ver_push_pc(v, el.cond, true): ec++
+ if !rem.dead { if ap: rem.br = true; if ifd.eb_n > 0: exec_blk(v, rem, ifd.eb_s, ifd.eb_n, irm) }
+ if !rem.dead:
+  if ja.live { if v.has_smt: ja.pv &= ver_pv_snap(v); ver_env_join(ja.env, rem) }
+  elif v.has_smt: spv = ver_pv_snap(v)
+ if v.has_smt:
+  for _..ec: ver_pop_pc(v, true)
+  ver_pop_pc(v, npu)
+  ver_pv_rest(v, if ja.live: ja.pv else: spv)
+ if ja.live: ver_env_take(v, rem, acc) else: ver_env_put(v, acc)
+
+_bind_pat_arm(v *Ver, e *Env, ar MatchArm):
+ e.br = true; e.over = true
+ for q..ar.p_n:
+  pi = v.sm.pinfo[ar.p_s + q]
+  for r..pi.b_n:
+   pb = v.sm.pbinds[pi.b_s + r]
+   if pb.var_id < e.nloc { ver_kill_loc(v, e, pb.var_id, false); env_set(e, pb.var_id, v_for_ty(v.sm, pb.ty)) }
+
+pkg exec_match(v *Ver, e *Env, scrut uint, a_s uint, a_n uint, rm uint) uses alloc:
+ tail = v.in_tail; v.in_tail = false; eval_cond(v, e, scrut)
+ if e.dead: return
+ if tail && v.tail_ok && rm == 0 && v.dst_lid == NO && !v.want_val && v.inv_ctx.n == 0 && v.ind_nc == 0:
+  last = a_n; j = a_n
+  while j > 0 { j--; ar = v.ctx.arms[a_s + j]; if chk_blk(v, ar.b_s, ar.b_n) { last = j; break } }
+  if last < a_n:
+   for i..(last + 1):
+    ar = v.ctx.arms[a_s + i]
+    if i < last && !chk_blk(v, ar.b_s, ar.b_n): continue
+    if i == last { _bind_pat_arm(v, e, ar); v.in_tail = true; exec_blk(v, e, ar.b_s, ar.b_n, 0) }
+    else { ae = ver_env_clone(v, e); _bind_pat_arm(v, &ae, ar); v.in_tail = true; exec_blk(v, &ae, ar.b_s, ar.b_n, 0); ver_env_put(v, ae) }
+  e.dead = true; return
+ spv = if v.has_smt: ver_pv_snap(v) else: 0; irm = if rm != 0: 1 else: 0
+ acc = env_pop(&v.epool, e.nloc, v.fslots.len); acc.dead = true; ja = JoinAcc{env=&acc}
+ for i..a_n:
+  ar = v.ctx.arms[a_s + i]
+  if irm == 0 && v.dst_lid == NO && !v.want_val && blk_dead_no_obs(v, e.nloc, ar.b_s, ar.b_n): continue
+  ae = ver_env_clone(v, e); _bind_pat_arm(v, &ae, ar)
+  if v.has_smt: ver_pv_rest(v, spv)
+  exec_blk(v, &ae, ar.b_s, ar.b_n, irm); _join_br(v, &ja, ae)
+ if v.has_smt: ver_pv_rest(v, if ja.live: ja.pv else: spv)
+ if ja.live: ver_env_take(v, e, acc)
+ else { e.dead = true; ver_env_put(v, acc) }

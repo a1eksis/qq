@@ -1,0 +1,300 @@
+/// Refinement, bounds/div/bool checking, slice-length and postcondition helpers for `verify`.
+import ast.*
+import tys.*
+import verify_smt.*
+import verify_rel.*
+import verify_ip.*
+import verify_contract.*
+import verify_fields: is_sl_ty, find_fs
+import verify_scan.*
+import verify_inv: assign_bin_rels
+import verify: Ver, ver_rec, ver_eval, ver_mk_goal, ver_trunc, ver_cmp_sg, ver_havoc_mut_force
+
+pkg ev_top() Ev: Ev{v=v_top() slot=NO}
+pkg ev_v(v Val) Ev: Ev{=v slot=NO}
+pkg ev_x(x uint) Ev: Ev{v=v_exact(x) slot=NO}
+
+pkg check_div(v *Ver, e *Env, eid uint, av Val, bv Val, ea uint, eb uint, rem bool, tid uint, ln uint) uses alloc:
+ ty = v.sm.tys[tid]
+ if ty.kind != K_INT: return
+ k = if rem: OK_MOD else: OK_DIV
+ bits = if ty.a > 0: ty.a else: 64
+ g = ver_mk_goal(if ty.flag: GL_SDIV else: GL_NZ, if ty.flag: ea else: eb, eb, ty.flag, bits)
+ if bv.hi == 0:
+  ver_rec(v, e, k, ln, ST_DISPROVED, "division by zero", eid, g)
+  e.dead = true
+  return
+ if !ty.flag:
+  ver_rec(v, e, k, ln, if bv.lo > 0: ST_PROVED else: ST_UNKNOWN, "", eid, g)
+  return
+ smn = smin_w(bits)
+ if av.slo == smn && av.shi == smn && bv.slo == IM1 && bv.shi == IM1:
+  ver_rec(v, e, k, ln, ST_DISPROVED, "signed div overflow", eid, g)
+  e.dead = true
+  return
+ st = if bv.lo > 0 && (av.slo > smn || bv.slo > IM1 || bv.shi < IM1): ST_PROVED else: ST_UNKNOWN
+ ver_rec(v, e, k, ln, st, "", eid, g)
+
+pkg len_of(v *Ver, e *Env, base uint, bt uint) Ev uses alloc:
+ if base == v.ret_src_eid && !v_top_p(v.ret_slen): return ev_v(v.ret_slen)
+ bk = v.sm.tys[bt].kind
+ if bk == K_ARRAY: return ev_x(v.sm.tys[bt].b)
+ be = &v.ctx.exprs[base]
+ ek = be.kind; ba = be.a; bb = be.b; bc = be.c; bslen = be.s.len
+ bi = &v.sm.einfo[base]; brk = bi.rk; br1 = bi.r1
+ if ek == EK_STR: return ev_x(bslen)
+ if brk == RK_CONST_STR: return ev_x(v.sm.strs[br1].len)
+ if ek == EK_ARRAY: return ev_x(bb)
+ if ek == EK_CAST && v.sm.is_slice_like(bt) && v.sm.is_slice_like(v.sm.einfo[bb].ty):
+  return len_of(v, e, bb, v.sm.einfo[bb].ty)
+ if ek == EK_SLICE:
+  if width = bk_util.slice_width(v.sm, v.ctx.exprs[base]): return ev_x(width)
+  op = v.peek; v.peek = true; res = ev_top()
+  if bb == NO && bc == NO: res = len_of(v, e, ba, v.sm.einfo[ba].ty)
+  elif bb == NO: res = ver_eval(v, e, bc)
+  else:
+   le = ver_eval(v, e, bb)
+   he = if bc != NO: ver_eval(v, e, bc) else: len_of(v, e, ba, v.sm.einfo[ba].ty)
+   if he.v.lo >= le.v.hi: res = ev_v(v_bin(BO_SUB, he.v, le.v, false, 64))
+  v.peek = op
+  return res
+ if ek == EK_IDENT && brk == RK_LOCAL && br1 < e.nloc && is_sl_ty(v.sm, bt):
+  sl = e.nloc + br1
+  if sl < e.vals.len: return Ev{v=e.vals[sl] slot=sl}
+ if is_sl_ty(v.sm, bt):
+  sl = find_fs(v, e.nloc, base, true)
+  if sl != NO: return Ev{v=e.vals[sl] slot=sl}
+ ev_top()
+
+pkg check_bounds(v *Ver, e *Env, eid uint, base uint, bt uint, idx uint, ie Ev, ln uint) uses alloc:
+ bk = v.sm.tys[bt].kind
+ if bk != K_ARRAY && !is_sl_ty(v.sm, bt): return
+ le = len_of(v, e, base, bt)
+ sg = v.sm.is_signed(v.sm.einfo[idx].ty)
+ st = ST_UNKNOWN; det = ""
+ if sg && ie.v.slo < I0:
+  if ie.v.shi < I0 { st = ST_DISPROVED; det = "negative index" }
+ elif ie.v.hi < le.v.lo: st = ST_PROVED
+ elif ie.v.lo >= le.v.hi { st = ST_DISPROVED; det = "index out of bounds" }
+ elif ie.slot != NO && le.slot != NO:
+  cr = env_check_rel(e, ie.slot, R_LTU, le.slot)
+  if cr == CM_TRUE: st = ST_PROVED
+  elif cr == CM_FALSE { st = ST_DISPROVED; det = "index out of bounds" }
+ if st == ST_UNKNOWN && idx == v.ret_src_eid && v.ret_rel_n > 0 && le.slot != NO && (!sg || ie.v.slo >= I0):
+  for j..v.ret_rel_n:
+   rr = v.ret_rels[j]
+   if rr.a == IP_RET_SL && rr.op == R_LTU && (rr.b == le.slot || env_check_rel(e, rr.b, R_LEU, le.slot) == CM_TRUE):
+    st = ST_PROVED; break
+ if st == ST_UNKNOWN && !sg && le.slot != NO && (v.want_obs || (v.track_elid && !(eid < v.elid.len && v.elid[eid] == 2))) && v.sm.tys[v.sm.einfo[idx].ty].a == 64:
+  ix = &v.ctx.exprs[idx]; ixk = ix.kind; ixa = ix.a; ixb = ix.b; ixc = ix.c
+  if ixk == EK_BINARY && (ixa in BO_SUB, BO_ADD):
+   op = v.peek; v.peek = true
+   ae = ver_eval(v, e, ixb); be = ver_eval(v, e, ixc)
+   v.peek = op
+   if ixa == BO_SUB && ae.slot != NO && be.v.lo >= 1 && ae.v.lo >= be.v.hi && env_check_rel(e, ae.slot, R_LEU, le.slot) == CM_TRUE:
+    st = ST_PROVED
+   elif ixa == BO_ADD && ((ae.slot != NO && be.v.lo == be.v.hi && env_check_off(e, ae.slot, be.v.lo, le.slot)) || (be.slot != NO && ae.v.lo == ae.v.hi && env_check_off(e, be.slot, ae.v.lo, le.slot))):
+    st = ST_PROVED
+ ver_rec(v, e, OK_BOUNDS, ln, st, det, eid, ver_mk_goal(GL_BOUNDS, idx, base, sg, 64, le.v.lo == le.v.hi, le.v.lo))
+ if st == ST_DISPROVED: e.dead = true
+
+pkg cmp_ev(e *Env, op uint, ae Ev, be Ev, sg bool) uint:
+ sw = op == BO_GT || op == BO_GE
+ x = if sw: be else: ae
+ y = if sw: ae else: be
+ eff = if op == BO_GT: BO_LT elif op == BO_GE: BO_LE else: op
+ rel = bo_rel(eff, sg)
+ cv = cmp_val(rel, x.v, y.v)
+ if cv != CM_UNK: cv
+ elif x.slot != NO && y.slot != NO: env_check_only(e, x.slot, rel, y.slot)
+ else: CM_UNK
+
+_refine_off(v *Ver, e *Env, rel uint, ex_id uint, ye Ev) uses alloc:
+ ex = &v.ctx.exprs[ex_id]; ea = ex.a; eb = ex.b; ec = ex.c
+ ty = &v.sm.tys[v.sm.einfo[ex_id].ty]
+ if ea != BO_ADD || ty.a != 64 || ty.flag: return
+ ae = ver_eval(v, e, eb); be = ver_eval(v, e, ec)
+ lhs_ok = ae.slot != NO && be.v.lo == be.v.hi
+ rhs_ok = be.slot != NO && ae.v.lo == ae.v.hi
+ sl = if lhs_ok: ae.slot elif rhs_ok: be.slot else: NO
+ av = if lhs_ok: ae.v else: be.v
+ k = if lhs_ok: be.v.lo else: ae.v.lo
+ if sl == NO || k == 0: return
+ nw = av.hi <= U64_MAX - k
+ if nw && rel == R_LTU:
+  if ye.v.hi <= k { e.dead = true; return }
+  env_set(e, sl, v_meet(e.vals[sl], v_u(0, ye.v.hi - 1 - k)))
+ elif nw && rel == R_LEU:
+  if ye.v.hi < k { e.dead = true; return }
+  env_set(e, sl, v_meet(e.vals[sl], v_u(0, ye.v.hi - k)))
+ if ye.slot == NO || k > 64: return
+ if rel == R_LTU:
+  env_add_off(e, sl, k, ye.slot, nw)
+  if nw: _ = env_add_rel(e, sl, R_LTU, ye.slot)
+ elif rel == R_LEU && nw:
+  _ = env_add_rel(e, sl, R_LTU, ye.slot)
+  if k >= 2: env_add_off(e, sl, k - 1, ye.slot, true)
+ elif rel == R_NE && k == 1 && env_check_rel(e, sl, R_LTU, ye.slot) == CM_TRUE:
+  env_add_off(e, sl, 1, ye.slot, true)
+
+_apply_rhs_ub(v *Ver, e *Env, xsl, rel, op uint, ae, be Ev, chk_m bool, w Walk) uses alloc:
+ if op == BO_SUB:
+  if ae.slot != NO && ae.slot != xsl && ae.v.lo >= be.v.hi && !(chk_m && slot_mut(v, ae.slot, e.nloc, w, v.addr_mask)):
+   if rel == R_LTU:
+    _ = env_add_rel(e, xsl, R_LTU, ae.slot)
+    if be.v.lo >= 1 && be.v.lo <= 64: env_add_off(e, xsl, be.v.lo, ae.slot, true)
+   else:
+    _ = env_add_rel(e, xsl, if be.v.lo >= 1: R_LTU else: R_LEU, ae.slot)
+    if be.v.lo >= 2 && be.v.lo <= 65: env_add_off(e, xsl, be.v.lo - 1, ae.slot, true)
+ else:
+  if ae.slot != NO && ae.slot != xsl && (op != BO_DIV || be.v.lo >= 1) && !(chk_m && slot_mut(v, ae.slot, e.nloc, w, v.addr_mask)):
+   _ = env_add_rel(e, xsl, rel, ae.slot)
+  if op == BO_AND && be.slot != NO && be.slot != xsl && !(chk_m && slot_mut(v, be.slot, e.nloc, w, v.addr_mask)):
+   _ = env_add_rel(e, xsl, rel, be.slot)
+
+_refine_rhs_ub(v *Ver, e *Env, xsl, rel, ye_id uint) uses alloc:
+ ex = &v.ctx.exprs[ye_id]; ea = ex.a; eb = ex.b; ec = ex.c
+ ty = &v.sm.tys[v.sm.einfo[ye_id].ty]
+ if ty.kind != K_INT || ty.flag || ty.a != 64 || !(ea in BO_SUB, BO_SHR, BO_DIV, BO_AND): return
+ op = v.peek; v.peek = true
+ ae = ver_eval(v, e, eb); be = ver_eval(v, e, ec)
+ v.peek = op
+ _apply_rhs_ub(v, e, xsl, rel, ea, ae, be, false, Walk{})
+
+pkg for_rhs_ub(v *Ver, e, pre *Env, xsl, rel, ye_id uint, w Walk) uses alloc:
+ if xsl == NO || ye_id == NO || !(rel in R_LTU, R_LEU) || v.ctx.exprs[ye_id].kind != EK_BINARY: return
+ ex = &v.ctx.exprs[ye_id]; ea = ex.a; eb = ex.b; ec = ex.c
+ ty = &v.sm.tys[v.sm.einfo[ye_id].ty]
+ if ty.kind != K_INT || ty.flag || ty.a != 64 || !(ea in BO_SUB, BO_SHR, BO_DIV, BO_AND): return
+ op = v.peek; v.peek = true
+ ae = ver_eval(v, pre, eb); be = ver_eval(v, pre, ec)
+ v.peek = op
+ _apply_rhs_ub(v, e, xsl, rel, ea, ae, be, true, w)
+
+_refine_sub_gt(v *Ver, e *Env, ex_id uint, k uint) uses alloc:
+ if k > 64: return
+ ex = &v.ctx.exprs[ex_id]; ea = ex.a; eb = ex.b; ec = ex.c
+ ty = &v.sm.tys[v.sm.einfo[ex_id].ty]
+ if ea != BO_SUB || ty.a != 64 || ty.flag: return
+ ae = ver_eval(v, e, eb); be = ver_eval(v, e, ec)
+ if ae.slot != NO && be.slot != NO && env_check_rel(e, be.slot, R_LEU, ae.slot) == CM_TRUE:
+  _ = env_add_rel(e, be.slot, R_LTU, ae.slot)
+  if k >= 1: env_add_off(e, be.slot, k, ae.slot, true)
+
+_refine_cmp(v *Ver, e *Env, op uint, ea uint, eb uint, tr bool) uses alloc:
+ if (v.ctx.exprs[ea].kind > EK_DOTIDENT && !expr_pure(v.ctx, ea)) || (v.ctx.exprs[eb].kind > EK_DOTIDENT && !expr_pure(v.ctx, eb)):
+  mw = Walk{want_mut=true}; mut_ex(v, ea, &mw, false); mut_ex(v, eb, &mw, false)
+  if mw.mem || mw.mask != 0 || mw.self_mask != 0 { ver_havoc_mut_force(v, e, mw); return }
+ ta = v.sm.einfo[ea].ty; tb = v.sm.einfo[eb].ty
+ cs = ver_cmp_sg(v.sm, ta, tb)
+ if cs == 2: return
+ eff = if tr: op else: inv_bo(op)
+ ae = ver_eval(v, e, ea); be = ver_eval(v, e, eb)
+ sw = eff == BO_GT || eff == BO_GE
+ x = if sw: be else: ae; y = if sw: ae else: be
+ xe = if sw: eb else: ea; ye = if sw: ea else: eb
+ nop = if eff == BO_GT: BO_LT elif eff == BO_GE: BO_LE else: eff
+ rel = bo_rel(nop, cs == 1)
+ pr = refine_pair(rel, x.v, y.v)
+ if !pr.ok { e.dead = true; return }
+ if x.slot != NO: env_set(e, x.slot, v_meet(e.vals[x.slot], pr.a))
+ if y.slot != NO: env_set(e, y.slot, v_meet(e.vals[y.slot], pr.b))
+ if x.slot != NO && y.slot != NO: _ = env_add_rel(e, x.slot, rel, y.slot)
+ if cs == 0:
+  if xe != NO && v.ctx.exprs[xe].kind == EK_BINARY: _refine_off(v, e, rel, xe, y)
+  if ye != NO && v.ctx.exprs[ye].kind == EK_BINARY:
+   if x.slot != NO && (rel in R_LTU, R_LEU): _refine_rhs_ub(v, e, x.slot, rel, ye)
+   if rel == R_NE: _refine_off(v, e, R_NE, ye, x)
+   if rel == R_LTU && x.v.lo == x.v.hi: _refine_sub_gt(v, e, ye, x.v.lo)
+   elif rel == R_LEU && x.v.lo == x.v.hi && x.v.lo >= 1: _refine_sub_gt(v, e, ye, x.v.lo - 1)
+ if rel == R_EQ || rel == R_NE:
+  is_eq = rel == R_EQ
+  if ta == T_BOOL && be.v.lo == be.v.hi && be.v.lo <= 1:
+   refine(v, e, ea, if is_eq: be.v.lo == 1 else: be.v.lo == 0)
+  elif tb == T_BOOL && ae.v.lo == ae.v.hi && ae.v.lo <= 1:
+   refine(v, e, eb, if is_eq: ae.v.lo == 1 else: ae.v.lo == 0)
+
+pkg refine(v *Ver, e *Env, id uint, tr bool) uses alloc:
+ if id == NO || e.dead: return
+ op = v.peek; v.peek = true
+ ex = &v.ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c; ed = ex.d; ef = ex.flag
+ if k == EK_BOOL:
+  if ef != tr: e.dead = true
+ elif k == EK_UNARY && ea == UO_NOT:
+  refine(v, e, eb, !tr)
+ elif k == EK_BINARY && ((ea == BO_LAND && tr) || (ea == BO_LOR && !tr)):
+  refine(v, e, eb, tr)
+  if v.ctx.exprs[eb].kind > EK_DOTIDENT && !expr_pure(v.ctx, eb):
+   mw = Walk{want_mut=true}; mut_ex(v, eb, &mw, false)
+   if mw.mem || mw.mask != 0 || mw.self_mask != 0: ver_havoc_mut_force(v, e, mw)
+  refine(v, e, ec, tr)
+ elif k == EK_BINARY && BO_EQ <= ea <= BO_GE:
+  _refine_cmp(v, e, ea, eb, ec, tr)
+ elif k == EK_CHAINED && tr && ed > 0 && eb > ed && expr_pure(v.ctx, id):
+  for i..ed: _refine_cmp(v, e, v.ctx.ids[ec + i], v.ctx.ids[ea + i], v.ctx.ids[ea + i + 1], true)
+ elif k == EK_IN && ec > 0 && expr_pure(v.ctx, id):
+  if !tr:
+   for i..ec: _refine_cmp(v, e, BO_NE, ea, v.ctx.ids[eb + i], true)
+  else:
+   ae = ver_eval(v, e, ea)
+   if ae.slot != NO:
+    jv = v_empty()
+    for i..ec: jv = v_join(jv, ver_eval(v, e, v.ctx.ids[eb + i]).v)
+    env_set(e, ae.slot, v_meet(e.vals[ae.slot], jv))
+ elif k == EK_IDENT:
+  ei = &v.sm.einfo[id]; erk = ei.rk; er1 = ei.r1; ety = ei.ty
+  if erk == RK_LOCAL && er1 < e.nloc:
+   if ety == T_BOOL: env_set(e, er1, v_meet(e.vals[er1], v_exact(if tr: 1 else: 0)))
+   elif v.sm.is_int(ety) || v.sm.is_ptr(ety):
+    if tr:
+     pr = refine_pair(R_NE, e.vals[er1], v_exact(0))
+     if pr.ok: env_set(e, er1, pr.a) else: e.dead = true
+    else: env_set(e, er1, v_meet(e.vals[er1], v_exact(0)))
+ elif k > EK_DOTIDENT && !expr_pure(v.ctx, id):
+  mw = Walk{want_mut=true}; mut_ex(v, id, &mw, false)
+  if mw.mem || mw.mask != 0 || mw.self_mask != 0: ver_havoc_mut_force(v, e, mw)
+ v.peek = op
+
+pkg check_bool(v *Ver, e *Env, eid uint, kind uint, ln uint, rl uint, re uint) uses alloc:
+ if eid == NO || e.dead: return
+ cv = ver_eval(v, e, eid)
+ st = if cv.v.lo > 0: ST_PROVED elif cv.v.hi == 0: ST_DISPROVED else: ST_UNKNOWN
+ ver_rec(v, e, kind, ln, st, "condition proved false", NO, ver_mk_goal(GL_BOOL, eid, rl=rl re=re))
+
+pkg set_slen(v *Ver, e *Env, lid uint, src uint, ty uint) uses alloc:
+ if !is_sl_ty(v.sm, ty) || lid >= e.nloc: return
+ is_sl = v.sm.is_slice_like(ty)
+ le = if src != NO: len_of(v, e, src, v.sm.einfo[src].ty) elif is_sl: ev_x(0) else: ev_top()
+ sl = e.nloc + lid
+ env_assign(e, sl, le.v)
+ if le.slot != NO && le.slot != sl: _ = env_add_rel(e, sl, R_EQ, le.slot)
+
+pkg ens_on(v *Ver) bool:
+ v.sm.fns[v.fid].ens_n > 0 && (v.want_obs || v.track_elid || v.ip.active_pass == 1)
+
+_check_ens(v *Ver, e *Env, rv Ev, rex uint) uses alloc:
+ f = v.sm.fns[v.fid]
+ if f.ens_n == 0 || e.dead: return
+ if f.ret_lid < e.nloc:
+  tv = ver_trunc(v.sm, rv.v, f.ret)
+  env_assign(e, f.ret_lid, tv)
+  if rv.slot != NO && rv.slot != f.ret_lid && v_eq(tv, rv.v): _ = env_add_rel(e, f.ret_lid, R_EQ, rv.slot)
+  if rex != NO:
+   set_slen(v, e, f.ret_lid, rex, f.ret)
+   if v.ctx.exprs[rex].kind == EK_BINARY && v_eq(tv, rv.v): assign_bin_rels(v, e, f.ret_lid, rex)
+   if rex == v.ret_src_eid: ip_apply_assign(v, e, f.ret_lid, f.ret)
+ rl = if f.ret_lid < e.nloc: f.ret_lid else: NO
+ for i..f.ens_n:
+  ee = v.ctx.ids[f.ens_s + i]
+  cv = ver_eval(v, e, ee)
+  raw = if cv.v.lo > 0: ST_PROVED elif cv.v.hi == 0: ST_DISPROVED else: ST_UNKNOWN
+  eff = if raw == ST_DISPROVED && (e.over || e.br): ST_UNKNOWN else: raw
+  con_record_ens(v, v.fid, i, eff)
+  if v.want_obs: ver_rec(v, e, OK_ENS, v.ctx.exprs[ee].line, raw, "condition proved false", NO, ver_mk_goal(GL_BOOL, ee, rl=rl re=rex))
+
+pkg ret_val(v *Ver, e *Env, rv Ev, rex uint) uses alloc:
+ f = v.sm.fns[v.fid]
+ if ens_on(v): _check_ens(v, e, rv, rex)
+ if v.ip.cur_ret_fid == v.fid:
+  if f.ens_n > 0 && !con_ens_all_pure(v, v.fid): ip_on_ret(v, e, ev_top(), NO)
+  else: ip_on_ret(v, e, rv, rex)

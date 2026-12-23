@@ -228,6 +228,47 @@ run(a []uint,m uint,b bool):
  l=a[..m]; r=a[m..]
  if b: r=a[m..]
  mix(l,r)""", "pass"),
+    _check("correlated_branch_join", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a,b []uint,m uint,c bool):
+ l=a[..m]; r=a[m..]
+ if c { l=b[..m]; r=b[m..] }
+ mix(l,r)""", "pass"),
+    _check("correlated_branch_scope", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a,b []uint,m uint,c bool):
+ l=a[..m]; r=a[m..]
+ if c {
+  l=b[..m]; r=b[m..]
+  temp=1
+ }
+ _=a[..m]
+ mix(l,r)""", "pass"),
+    _check("correlated_branch_defer", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a,b []uint,m uint,c bool):
+ l=a[..m]; r=a[m..]
+ if c { l=b[..m]; r=b[m..] }
+ defer { mix(l,r) }""", "pass"),
+    _check("correlated_branch_partial", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a,b []uint,m uint,c bool):
+ l=a[..m]; r=a[m..]
+ if c: l=b[..m]
+ mix(l,r)"""),
+    _check("correlated_branch_reslice", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a,b []uint,m uint,c bool):
+ l=a[..m]; r=a[m..]
+ if c { l=b[..m]; r=b[m..] }
+ mix(l,r[..])"""),
+    _check("correlated_loop_join", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a,b []uint,m uint,c bool,k uint):
+ l=a[..m]; r=a[m..]
+ for i..k:
+  if c { l=b[..m]; r=b[m..] }
+ mix(l,r)""", "pass"),
+    _check("correlated_loop_partial", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a,b []uint,m uint,c bool,k uint):
+ l=a[..m]; r=a[m..]
+ for i..k:
+  if c: l=b[..m]
+ mix(l,r)"""),
     _check("shift_pointer_slots", """struct Box: x uint
 run(a,b,c const *Box) uint:
  arr=[a,b,c]

@@ -1,4 +1,4 @@
-/// Web Audio objects are scoped to one context. Buffer transfers copy samples synchronously.
+/// Standalone PCM buffers can be shared across graphs. Sample transfers are synchronous.
 pkg helpers(sb *Buf, calls str) uses alloc:
  sb.push(" const auRefs=new Map(),auIds=new WeakMap();\n")
  sb.push(" let auNext=0;\n")
@@ -7,15 +7,17 @@ pkg helpers(sb *Buf, calls str) uses alloc:
  sb.push("  const old=auIds.get(v);if(old)return old;\n")
  sb.push("  if(auNext===0xffffffff)throw RangeError();\n")
  sb.push("  const id=++auNext;\n")
- sb.push("  const r={id,v,kind,root:owner?.root,parent:kind==='Param'?owner:null};\n")
- sb.push("  if(!owner){r.root=r;r.live=new Set();}\n")
+ // A source can still hold a standalone buffer after its handle was released.
+ // A zero weak id lets Node.buffer() reacquire it without assigning it to that source's graph.
+ sb.push("  const r={id,v,kind,root:old===0?null:owner?.root,parent:kind==='Param'?owner:null};\n")
+ sb.push("  if(kind==='Context'){r.root=r;r.live=new Set();}\n")
  sb.push("  if(r.parent)(r.parent.params??=new Set()).add(id);\n")
- sb.push("  r.root.live.add(id);auRefs.set(id,r);auIds.set(v,id);return id;\n")
+ sb.push("  r.root?.live.add(id);auRefs.set(id,r);auIds.set(v,id);return id;\n")
  sb.push(" };\n")
  if str.contains(calls, "auGet"):
   sb.push(" const auGet=(r,id,kind)=>{\n")
   sb.push("  const other=auRefs.get(id>>>0);\n")
-  sb.push("  if(!other||other.kind!==kind||other.root!==r.root)throw TypeError();\n")
+  sb.push("  if(!other||other.kind!==kind||(other.root!==r.root&&!(kind==='Buffer'&&!other.root)))throw TypeError();\n")
   sb.push("  return other.v;\n")
   sb.push(" };\n")
  sb.push(" const auStates={suspended:1,running:2,closed:3,interrupted:4};\n")
@@ -74,7 +76,7 @@ pkg helpers(sb *Buf, calls str) uses alloc:
   sb.push("  }\n")
   sb.push("  if(r.params)for(const id of r.params)auRelease(auRefs.get(id));\n")
   sb.push("  if(r.parent)r.parent.params.delete(r.id);\n")
-  sb.push("  r.root.live.delete(r.id);auRefs.delete(r.id);auIds.delete(x);\n")
+  sb.push("  auRefs.delete(r.id);if(r.root){r.root.live.delete(r.id);auIds.delete(x);}else auIds.set(x,0);\n")
   sb.push(" };\n")
  if process:
   sb.push(" const auProcess=(r,cb,invoke,e)=>{\n")
@@ -160,7 +162,7 @@ _method(name str) (str, str, str):
   "context_create_delay": ("Context", "id,max_seconds", "return auKeep(r,x.createDelay(max_seconds),'Node');")
   "context_create_iir_filter": ("Context", "id,feedforward,feedforward_len,feedback,feedback_len", "return auKeep(r,x.createIIRFilter(auF64(feedforward,feedforward_len),auF64(feedback,feedback_len)),'Node');")
   "context_create_periodic_wave": ("Context", "id,real,real_len,imag,imag_len,disable_normalization", "return auKeep(r,x.createPeriodicWave(auF32(real,real_len),auF32(imag,imag_len),{disableNormalization:disable_normalization}),'Wave');")
-  "context_create_buffer": ("Context", "id,channels,frames,rate", "return auKeep(r,auFits(channels,frames)?x.createBuffer(channels,frames,rate):null,'Buffer');")
+  "context_create_buffer": ("", "id,channels,frames,rate", "if(!auFits(channels,frames))return 0;const r=auRefs.get(id>>>0);if(id!==0&&r?.kind!=='Context')return 0;return auKeep(r,r?r.v.createBuffer(channels,frames,rate):new AudioBuffer({numberOfChannels:channels,length:frames,sampleRate:rate}),'Buffer');")
   "context_create_media_element_source": ("Context", "id,element", "return auKeep(r,x.createMediaElementSource(getEl(element)),'Node');")
   "context_create_media_stream_destination": ("Context", "id", "const dest=x.createMediaStreamDestination(),key=auKeep(r,dest,'Node');auRefs.get(key).track=dest.stream.getAudioTracks()[0];return key;")
   "context_create_media_stream_source": ("Context", "id,element", "return auKeep(r,x.createMediaStreamSource(getEl(element).srcObject),'Node');")

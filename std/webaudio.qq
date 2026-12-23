@@ -1,5 +1,5 @@
 /// Web Audio graphs for the web target. Handles are local to one running program.
-/// Release nodes and buffers when done. Releasing a context invalidates its whole graph.
+/// Releasing a context invalidates its graph. Release standalone PCM buffers separately.
 /// A zero handle, false or an empty result indicates unsupported or invalid operations.
 import std/web
 import std/webaudio_abi as host
@@ -119,7 +119,9 @@ Context.create_channel_splitter(outputs word = 6) Node uses io: Node{id=trust { 
 Context.create_delay(max_seconds f64 = 1.0) Node uses io: Node{id=trust { host.context_create_delay(id,max_seconds) }}
 Context.create_iir_filter(feedforward, feedback const []f64) Node uses io: Node{id=trust { host.context_create_iir_filter(id,(feedforward.ptr as uint) as word,feedforward.len as word,(feedback.ptr as uint) as word,feedback.len as word) }}
 Context.create_periodic_wave(real, imag const []f32, disable_normalization bool = false) Wave uses io: Wave{id=trust { host.context_create_periodic_wave(id,(real.ptr as uint) as word,real.len as word,(imag.ptr as uint) as word,imag.len as word,disable_normalization) }}
-Context.create_buffer(channels, frames word, rate f32) Buffer uses io: Buffer{id=trust { host.context_create_buffer(id,channels,frames,rate) }}
+Context.create_buffer(channels, frames word, rate f32) Buffer uses io:
+ if !valid(): return Buffer{}
+ _buffer(id, channels, frames, rate)
 Context.create_media_element_source(element web.El) Node uses io: Node{id=trust { host.context_create_media_element_source(id,element.id) }}
 Context.create_media_stream_destination() Node uses io: Node{id=trust { host.context_create_media_stream_destination(id) }}
 Context.create_media_stream_source(element web.El) Node uses io: Node{id=trust { host.context_create_media_stream_source(id,element.id) }}
@@ -183,6 +185,19 @@ Node.set_curve(curve const []f32) bool uses io: trust { host.node_set_curve(id,(
 Node.frequency_response(hz const []f32, magnitude, phase []f32) bool uses io: trust { host.node_frequency_response(id,(hz.ptr as uint) as word,hz.len as word,(magnitude.ptr as uint) as word,magnitude.len as word,(phase.ptr as uint) as word,phase.len as word) }
 
 // Sample buffers
+
+_buffer(owner, channels, frames word, rate f32) Buffer uses io:
+ Buffer{id=trust { host.context_create_buffer(owner,channels,frames,rate) }}
+
+/// Copy mono samples into a reusable buffer before opening an audio context.
+/// You can overwrite the slice immediately. Call `release()` when done with the buffer.
+pcm(samples const []f32, rate f32) Buffer uses io:
+ if samples.len == 0 || samples.len > 0x3fff_ffff: return Buffer{}
+ clip = _buffer(0, 1, samples.len as word, rate)
+ if clip.valid() && !clip.copy_to_channel(samples):
+  clip.release()
+  return Buffer{}
+ clip
 
 Buffer.sample_rate() f32 uses io: trust { host.buffer_sample_rate(id) }
 Buffer.length() word uses io: trust { host.buffer_length(id) }

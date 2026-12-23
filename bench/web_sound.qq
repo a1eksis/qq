@@ -148,11 +148,19 @@ activate() uses io state alloc:
  assert(live.add_module("echo.js", loaded))
 
 main() uses io alloc state:
+ // Prepare clips before a gesture and reuse the scratch space immediately.
+ impulse f32[66]
+ impulse[0] = 0.5
+ impulse[33] = 0.25
+ pcm = audio.pcm(impulse[1..65], 32000.0)
+ impulse[33] = 0.0
  ctx = audio.offline(2, 4000, 32000.0)
  if !ctx.valid():
+  pcm.release()
   web.log("UNAVAILABLE")
   return
  assert(!audio.open().valid())
+ assert(!audio.pcm(impulse[..0], 32000.0).valid() && !audio.pcm(impulse[..], 0.0).valid())
  assert(!audio.offline(1, 16, 32000.0, -2).valid())
  assert(ctx.state() == audio.SUSPENDED && !ctx.resume() && !ctx.suspend_at(0.125))
  osc = ctx.create_oscillator()
@@ -170,16 +178,21 @@ main() uses io alloc state:
  assert(vol.linear_ramp_to_value_at_time(0.05, 0.005))
  assert(vol.linear_ramp_to_value_at_time(0.0, 0.1))
  assert(osc.connect(gain) && gain.connect(mix, 0, 0))
- pcm = ctx.create_buffer(1, 64, 32000.0)
- impulse f32[64]
- impulse[32] = 0.25
- assert(pcm.copy_to_channel(impulse[..]))
+ assert(pcm.length() == 64 && !audio.Context{}.create_buffer(1, 64, 32000.0).valid())
  source = ctx.create_buffer_source()
  assert(source.set_buffer(pcm) && source.buffer().id == pcm.id)
  assert(source.connect(mix, 0, 1) && mix.connect(ctx.destination()))
  other = audio.offline(1, 64, 32000.0)
- assert(!osc.connect(other.destination()) && !source.set_buffer(other.create_buffer(1, 4, 32000.0)))
+ second = other.create_buffer_source()
+ assert(!osc.connect(other.destination()) && !second.set_buffer(ctx.create_buffer(1, 4, 32000.0)))
+ assert(second.set_buffer(pcm))
+ pcm.release()
+ // A source still holds the clip. Reacquiring it must not tie it to the first graph that asks.
+ shared = second.buffer()
+ assert(pcm.length() == 0 && shared.id == source.buffer().id)
  other.release()
+ assert(shared.length() == 64)
+ shared.release()
  analyser = ctx.create_analyser()
  assert(analyser.set_fft_size(32) && analyser.frequency_bin_count() == 16)
  bins byte[16]

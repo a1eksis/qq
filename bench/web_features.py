@@ -118,6 +118,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "pixels": ("v f32[4]; webgl.Context{}.tex_image_2d_typed(0, 0, 0, 1, 1, 0, 0, 5126, v[..])", "const glPixels="),
         "uniform": ("v f32[4]; webgl.Context{}.uniform4fv(webgl.Uniform{}, v[..])", "const glF32="),
         "webaudio": ("_ = webaudio.open()", "webaudio_open("),
+        "pcm": ("v f32[4]; _ = webaudio.pcm(v[..], 22050.0)", "webaudio_buffer_copy_to_channel("),
         "global_message": ("_ = webaudio.Context{}.on_message(|s| {})", "webaudio_context_on_message("),
         "node_message": ("_ = webaudio.Node{}.on_message(|s| {})", "webaudio_node_on_message("),
         "process": ("n = webaudio.Node{}; _ = n.on_audio_process(|src,dst,t| {})", "webaudio_node_on_audio_process("),
@@ -139,9 +140,9 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         assert ("const auPort=" in runtime) == (feature == "global_message")
         assert ("const auListen=" in runtime) == (feature in ("global_message", "node_message"))
         assert "const glRelease=" not in runtime
-        # Only the process callback owns temporary buffers, even without an explicit release.
-        for helper in ("const auProcess=", "const auRelease="):
-            assert (helper in runtime) == (feature == "process"), (feature, helper)
+        # Process callbacks release temporary handles. PCM also cleans up after a failed copy.
+        assert ("const auProcess=" in runtime) == (feature == "process")
+        assert ("const auRelease=" in runtime) == (feature in ("process", "pcm"))
         assert "webgl_create_buffer(" not in runtime and "webaudio_context_render(" not in runtime
     print("each optional browser host emitted only when reached")
 
@@ -188,13 +189,52 @@ main() uses io:
             assert p.returncode == 1 and "qq trap 0x1" in p.stderr, p
 
 
-def check_gl_views(runtime: Path) -> None:
+def check_views(runtime: Path, probe: str) -> None:
     subprocess.run(["node", "--input-type=module", "-e", r"""
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 const js = readFileSync(process.argv[1]).toString('base64');
 const {createWebImports} = await import('data:text/javascript;base64,' + js);
 const mem = new WebAssembly.Memory({initial:1});
+""" + probe, runtime], check=True, timeout=30)
+
+
+def check_pcm_views(runtime: Path) -> None:
+    check_views(runtime, r"""
+const {env} = createWebImports({}, {mem});
+const make = (owner, n) => env.webaudio_context_create_buffer(owner, 1, n, 22050);
+globalThis.AudioBuffer = undefined;
+assert.equal(make(0, 4), 0);
+const calls = [];
+globalThis.AudioBuffer = class {
+  constructor(opts) { Object.assign(this, opts); }
+  copyToChannel(...args) { calls.push(args); }
+};
+const id = make(0, 4);
+assert(id > 0);
+assert.equal(make(id, 4), 0);
+assert.equal(make(0, 0x40000000), 0);
+const copy = (p, n, offset = 0) => env.webaudio_buffer_copy_to_channel(id, p, n, 0, offset);
+for (const pages of [0, 1, 0]) {
+  mem.grow(pages);
+  const end = mem.buffer.byteLength;
+  for (const p of [12, end-16]) {
+    assert.equal(copy(p, 4), 1);
+    const [view, channel, offset] = calls.pop();
+    assert(view instanceof Float32Array && view.buffer === mem.buffer);
+    assert.deepEqual([view.byteOffset, view.length, channel, offset], [p, 4, 0, 0]);
+  }
+  for (const args of [[13, 4], [end-12, 4], [12, -1], [12, 4, 1]]) assert.equal(copy(...args), 0);
+  assert.equal(calls.length, 0);
+}
+env.webaudio_buffer_release(id);
+assert.equal(copy(12, 4), 0);
+assert.equal(make(id, 4), 0);
+""")
+
+
+def check_gl_views(runtime: Path) -> None:
+    check_views(runtime, r"""
 const calls = [];
 const gl = {uniform4fv: (_, ...args) => calls.push(args), getError: () => 0};
 gl.getBufferSubData = (target, src, dst, start = 0) => calls.push([dst, start]);
@@ -238,7 +278,7 @@ for (const pages of [0, 1, 0]) {
     assert.equal(calls.length, 0);
   }
 }
-""", runtime], check=True, timeout=30)
+""")
 
 
 def check_mixer(wasm: Path) -> None:
@@ -296,6 +336,7 @@ def main() -> None:
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
             check_gl_views(plain / "graphics/qq_web.js")
+            check_pcm_views(plain / "sound/qq_web.js")
             simd = ["--wasm-simd"] if release else []
             subprocess.run([qq, "build", "-t", "wasm32", *mode, *simd, "--verify-output", "--export", "prepare",
                             "--export", "mix", "-o", plain / "mix.wasm", ROOT / "bench/web_mixer.qq"],

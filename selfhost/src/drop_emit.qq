@@ -125,7 +125,18 @@ pkg materialize_bodies(sm *Sema) uses alloc mem:
    si = sm.structs[t.a]; i = si.f_n
    while i > 0:
     i--; sf = sm.sfields[si.f_s + i]; cf = call_of(&sm.drops, sf.ty)
-    if cf != NO { ap = _addr_off(sm, ptr_ty, sf.off, sf.ty); body.push(typed.drop(sm, ap, cf)) }
+    if cf != NO:
+     ap = _addr_off(sm, ptr_ty, sf.off, sf.ty)
+     if si.is_packed && sm.ty_align(sf.ty) > 1 && sm.ty_size(sf.ty) > 0:
+      lid = sm.fns[fid].nlocals; sm.fns[fid].nlocals++
+      ld = typed.builtin(sm, BI_LOAD, "load", [ap], sf.ty)
+      body.push(typed.stmt(sm, Stmt{kind=SK_DECL a=NO b=ld s="tmp"}, StmtInfo{var_id=lid var2_id=NO var_ty=sf.ty extra=NO}))
+      tv = typed.local(sm, lid, sf.ty, "tmp")
+      fpt = sm.mk_ptr(false, sf.ty)
+      tp = sm.add_typed_expr(Expr{kind=EK_ADDROF a=tv}, ExprInfo{ty=fpt iface_impl=NO})
+      body.push(typed.drop(sm, tp, cf))
+     else:
+      body.push(typed.drop(sm, ap, cf))
   elif k == K_ENUM:
    ei = sm.enums[t.a]
    tp = _addr_off(sm, ptr_ty, 0, T_U32); tl = typed.builtin(sm,BI_LOAD,"load",[tp],T_U32)

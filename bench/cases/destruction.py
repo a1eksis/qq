@@ -649,4 +649,15 @@ f() uses alloc sync:
  trust { store(&s, f"{x}") }
  _=s
 """, selfhost_strict=True),
+    Case("packed_struct_drop_aligned_tmp", "temporal", "run", "pass", """import str
+import vec
+packed struct P: tag byte, b str.Buf, v Vec<uint>
+main() uses alloc:
+ b = str.buf_new()
+ b.push("hello")
+ v = vec.new<uint>()
+ v.push(42)
+ p = P{tag=1 b=b v=v}
+ assert(p.tag == 1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

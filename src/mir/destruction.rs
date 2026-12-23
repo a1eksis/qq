@@ -4,10 +4,21 @@ use super::{Inst, Local, MBinOp};
 use crate::types::{Ty, TyId};
 
 impl Lowerer<'_> {
-    fn drop_at(&mut self, base: Local, offset: u64, ty: TyId) {
+    fn drop_at(&mut self, base: Local, offset: u64, ty: TyId, packed: bool) {
         if let Some(func) = self.c.drops.call(ty) {
             let addr = self.add_imm(base, offset);
-            self.emit(Inst::Call { dst: None, err: None, func, args: vec![addr] });
+            let lay = self.c.types.layout(ty);
+            let arg = if packed && lay.align > 1 && lay.size > 0 {
+                let slot = self.alloc_slot_ty(ty);
+                let tmp = self.new_local();
+                self.emit(Inst::StackAddr(tmp, slot));
+                let len = self.const_u64(lay.size);
+                self.emit(Inst::MemCopy { dst: tmp, src: addr, len });
+                tmp
+            } else {
+                addr
+            };
+            self.emit(Inst::Call { dst: None, err: None, func, args: vec![arg] });
         }
     }
 
@@ -15,8 +26,9 @@ impl Lowerer<'_> {
         let types = &self.c.types;
         match *types.get(ty) {
             Ty::Struct(id) => {
+                let packed = types.structs[id.0 as usize].packed;
                 for field in types.structs[id.0 as usize].fields.iter().rev() {
-                    self.drop_at(base, field.offset, field.ty);
+                    self.drop_at(base, field.offset, field.ty, packed);
                 }
             }
             Ty::Enum(id) => {
@@ -31,7 +43,7 @@ impl Lowerer<'_> {
                     self.branch(active, body, next);
                     self.switch_to(body);
                     for &(_, field, offset) in variant.fields.iter().rev() {
-                        self.drop_at(base, offset, field);
+                        self.drop_at(base, offset, field, false);
                     }
                     self.jump(done);
                     self.switch_to(next);
@@ -46,7 +58,7 @@ impl Lowerer<'_> {
                 let done = self.new_block();
                 self.branch(present, body, done);
                 self.switch_to(body);
-                self.drop_at(base, 0, inner);
+                self.drop_at(base, 0, inner, false);
                 self.jump(done);
                 self.switch_to(done);
             }
@@ -63,7 +75,7 @@ impl Lowerer<'_> {
                 self.emit(Inst::Copy(i, prev));
                 let offset = self.bin(MBinOp::Mul, i, stride);
                 let p = self.bin(MBinOp::Add, base, offset);
-                self.drop_at(p, 0, inner);
+                self.drop_at(p, 0, inner, false);
                 self.branch(i, body, done);
                 self.switch_to(done);
             }

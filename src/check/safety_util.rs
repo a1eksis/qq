@@ -302,11 +302,11 @@ impl Checker<'_> {
     pub(super) fn is_div_call(&self, arena: &Arena, id: ExprId) -> bool {
         let is_af = || matches!(arena.get_expr(id).0, Expr::Call { args, .. } if args.len() == 1 && args[0].name.is_none() && matches!(arena.get_expr(args[0].value).0, Expr::Bool(false)));
         match self.expr_res.get(&id) {
-            Some(ExprRes::Builtin(Builtin::Trap | Builtin::Rt(RuntimeFn::Exit))) => true,
+            Some(ExprRes::Builtin(Builtin::Trap | Builtin::ComptimeError | Builtin::Rt(RuntimeFn::Exit))) => true,
             Some(ExprRes::Builtin(Builtin::Assert)) => is_af(),
             Some(_) => false,
             None if self.expr_res.is_empty() => matches!(arena.get_expr(id).0, Expr::Call { callee, .. } if match arena.get_expr(*callee).0 {
-                Expr::Ident(s) if s == "trap" || s == "exit" => true,
+                Expr::Ident(s) if s == "trap" || s == "exit" || s == "comptime_error" => true,
                 Expr::Ident(s) if s == "assert" => is_af(),
                 _ => false,
             }),

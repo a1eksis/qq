@@ -17,7 +17,7 @@ new<T>() Vec<T>: Vec<T>{}
 
 /// Create a `Vec<T>` copied from a slice or array literal (non-owning `T` only).
 from<T>(s const []T) Vec<T> uses alloc:
- assert(!T.has_close)
+ if T.has_close: comptime_error("Vec.from requires a non-owning element type")
  v=with_cap<T>(s.len)
  v.extend_slice(s)
  v
@@ -29,10 +29,12 @@ with_cap<T>(cap uint) Vec<T> uses alloc:
  if cap>(_IMAX/T.size): oom()
  Vec<T>{ptr=trust { alloc(cap*T.size) as *T } =cap}
 
-/// Creates n zero elements for integers, floats or bool. Other types fail the assertion.
-zeros<T>(n uint) Vec<T> uses alloc { if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return new<T>() }; v=with_cap<T>(n); v._zero_from(0,n); v }
+/// Creates n zero elements for integers, floats or bool.
+zeros<T>(n uint) Vec<T> uses alloc:
+ if !(T.is_int || T.is_float || T.kind=="bool"): comptime_error("Vec.zeros requires an integer, float, or bool element type")
+ v=with_cap<T>(n); v._zero_from(0,n); v
 Vec<T>._zero_from(start,n uint) uses alloc:
- if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return }
+ if !(T.is_int || T.is_float || T.kind=="bool"): comptime_error("Vec zero-fill requires an integer, float, or bool element type")
  if n<start: return
  if n>cap: _grow(n)
  // Capacity bounds n*T.size. Publish only fully initialized elements.
@@ -57,11 +59,13 @@ pkg fill_u32_le(dst bytes,v word):
  if dst.len>=4: trust { _fill_w(dst.ptr,dst.len-dst.len%4,(v as uint)*0x1_0000_0001) }
 
 /// Return n shallow copies of a non-owning value with capacity n. Views share their backing storage.
-filled<T>(n uint,val T) Vec<T> uses alloc { if T.has_close { assert(false); return new<T>() }; v=with_cap<T>(n); v.grow_fill(n,val); v }
+filled<T>(n uint,val T) Vec<T> uses alloc:
+ if T.has_close: comptime_error("Vec.filled requires a non-owning element type")
+ v=with_cap<T>(n); v.grow_fill(n,val); v
 
 /// Extends to at least n elements with copies of val. Preserves the prefix. Non-owning T only.
 Vec<T>.grow_fill(n uint,val T) uses alloc:
- if T.has_close { assert(false); return }
+ if T.has_close: comptime_error("Vec.grow_fill requires a non-owning element type")
  if n<=len: return
  if n>cap: _grow(n)
  if T.size>0:
@@ -143,7 +147,8 @@ Vec<T>.as_slice() []T: self[..]
 Vec<T>.iter_ref() iter.Refs<T>: iter.refs<T>(self[..])
 /// Appends `s` for non-owning `T`. Self-aliasing is safe across reallocation.
 Vec<T>.extend_slice(s const []T) uses alloc:
- assert(!T.has_close); n=s.len
+ if T.has_close: comptime_error("Vec.extend_slice requires a non-owning element type")
+ n=s.len
  if n==0: return
  if len>cap { if T.kind=="ptr"||T.kind=="slice" { push(trust { s[0] }) } else { push(s[0]) }; return }
  assert(len<=cap)
@@ -159,7 +164,8 @@ Vec<T>.extend_slice(s const []T) uses alloc:
   len+=n
 /// Appends a copy of [start, end) from this vector. Non-owning T only.
 Vec<T>.extend_from_within(start,end uint) uses alloc:
- l=len; assert(!T.has_close&&start<=end&&end<=l&&l<=cap)
+ if T.has_close: comptime_error("Vec.extend_from_within requires a non-owning element type")
+ l=len; assert(start<=end&&end<=l&&l<=cap)
  if start==end: return
  // Retain the index across growth. The source ends at or before the destination.
  n=end-start; reserve(n)
@@ -338,7 +344,7 @@ Vec<T>.sort_by_key<K>(key Fn(const *T) K):
     while j>0&&sort.cmp_str(key(p+(j-1)*T.size),vk)>0 { *(ptr+j*T.size)=load(ptr+(j-1)*T.size); j-- }
     *(ptr+j*T.size)=v
   return
- if !(K.is_int||K.is_float||K.kind=="bool") { assert(false); return }
+ if !(K.is_int||K.is_float||K.kind=="bool"): comptime_error("Vec.sort_by_key requires a str, integer, float, or bool key type")
  trust:
   p=ptr as const *T
   if len>16:

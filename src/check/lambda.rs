@@ -397,7 +397,7 @@ impl Checker<'_> {
         let fid = FnId(self.fns.len() as u32);
         self.mono_enum_methods.insert(key, fid);
         if extra.is_empty() { self.enum_method_map.insert((eid, name.to_string()), fid); }
-        self.push_mono_fn(arena, fid, tmod, None, mangled, &tmpl, subst);
+        self.push_mono_fn(arena, fid, tmod, None, mangled, &tmpl, subst, span);
         self.fns[fid.0 as usize].recv_enum = Some(eid);
         Some(fid)
     }

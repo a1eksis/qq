@@ -48,8 +48,9 @@ impl Checker<'_> {
             let s = &self.fns[fi];
             (s.recv, s.recv_enum, s.ret, s.ret_inferred, s.errs_explicit.is_some(), s.declared_effects, s.span)
         };
-        let prev_mono = self.mono_depth;
+        let (prev_mono, prev_inst) = (self.mono_depth, self.cur_inst_span);
         self.mono_depth = u32::from(self.fn_mono_depth.get(&fid).copied().unwrap_or(0));
+        self.cur_inst_span = self.fn_inst_span.get(&fid).copied();
         if !report { self.eff_callees[fi].clear(); }
         else if !self.len_sites.is_empty() { self.len_sites.remove(&fi); }
         ctx.reset(Some(fid), mi, recv, report);
@@ -112,6 +113,7 @@ impl Checker<'_> {
 
         (self.fn_bodies[bi].2, self.fn_bodies[bi].3, self.fn_bodies[bi].4) = (reqs, ens, body);
         self.mono_depth = prev_mono;
+        self.cur_inst_span = prev_inst;
         self.set_fn_effects(fi, ctx.used_effects, ctx.type_effects);
         (self.fns[fi].has_trust, self.fns[fi].has_arena_trust, self.fns[fi].trust_blocks) = (ctx.trust_blocks > 0, ctx.has_arena_trust, ctx.trust_blocks);
         self.fns[fi].sole_write = ctx.sole_write;

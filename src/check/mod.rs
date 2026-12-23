@@ -64,6 +64,7 @@ use std::collections::HashMap;
 pub enum Builtin {
     Assert,
     Trap,
+    ComptimeError,
     Load,
     Store,
     MemZero,

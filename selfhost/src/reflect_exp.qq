@@ -43,6 +43,21 @@ _block_diverges(ctx *Ctx, s, n uint) bool:
  k = ctx.stmts[ctx.ids[s + n - 1]].kind
  k == SK_BREAK || k == SK_CONT || k == SK_RETURN || k == SK_FAIL
 
+_is_comptime_err_stmt(ec *reflect.ExpCtx, sid uint) bool:
+ if ec.ce_shadowed || ec.in_scope("comptime_error") || ec.find_field("comptime_error") != NO || ec.find_idx("comptime_error") != NO: return false
+ ctx = ec.fc.sm.ctx; st = ctx.stmts[sid]
+ if st.kind == SK_EXPR:
+  ex = ctx.exprs[st.a]
+  return ex.kind == EK_CALL && ex.c == 0 && ctx.exprs[ex.a].kind == EK_IDENT && ctx.exprs[ex.a].s == "comptime_error"
+ if st.kind == SK_MATCH && st.c == 1:
+  ar = ctx.arms[st.b]
+  if ar.p_n == 1 && ctx.pats[ar.p_s].kind == PK_WILD && ar.b_n > 0:
+   return _is_comptime_err_stmt(ec, ctx.ids[ar.b_s + ar.b_n - 1])
+ false
+
+_block_stops_comptime(ec *reflect.ExpCtx, s, n uint) bool:
+ n > 0 && _is_comptime_err_stmt(ec, ec.fc.sm.ctx.ids[s + n - 1])
+
 maybe_expand_fn(fc *chk.FnCtx, fid uint) uses alloc mem io:
  sm = fc.sm
  if sm.fns[fid].rf_done: return
@@ -54,7 +69,8 @@ maybe_expand_fn(fc *chk.FnCtx, fid uint) uses alloc mem io:
  if f.recv != NO: sc.push("self")
  for i..f.par_n: sc.push(sm.fparams[f.par_s + i].name)
  for i..f.cap_n: sc.push(sm.caps[f.cap_s + i].name)
- use ec = reflect.ExpCtx{fc=fc mi=f.module sub_s=f.sub_s sub_n=f.sub_n scope=sc fenv=vec.new<reflect.FieldBind>()}
+ ce_sh = reflect.comptime_err_shadowed(sm, fid)
+ use ec = reflect.ExpCtx{fc=fc mi=f.module sub_s=f.sub_s sub_n=f.sub_n scope=sc fenv=vec.new<reflect.FieldBind>() ce_shadowed=ce_sh}
  use lim = _RfLim{left=MAX_RF_NODES}
  ns, nn = _expand_stmts(&ec, &lim, f.body_s, f.body_n)
  if lim.hit { ns = 0; nn = 0 }
@@ -161,7 +177,7 @@ _try_diverge_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) (bool, uint, uint) u
  ex = ec.fc.sm.ctx.exprs[id]
  if ex.kind == EK_IF:
   use si = _simplify_if(ec, ex.a)
-  if !si.has_first && _block_diverges(ec.fc.sm.ctx, si.fb_s, si.fb_n):
+  if !si.has_first && (_block_diverges(ec.fc.sm.ctx, si.fb_s, si.fb_n) || _block_stops_comptime(ec, si.fb_s, si.fb_n)):
    es, en = _expand_stmts(ec, lim, si.fb_s, si.fb_n); return (true, es, en)
   return (false, 0, 0)
  if ex.kind == EK_MATCH:
@@ -170,7 +186,7 @@ _try_diverge_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) (bool, uint, uint) u
   pick = _prune_match(ec.fc.sm, ec.mi, cv, ex.b, ex.c)
   if pick == NO || pick == MATCH_EMPTY: return (false, 0, 0)
   ar = ec.fc.sm.ctx.arms[pick]
-  if _block_diverges(ec.fc.sm.ctx, ar.b_s, ar.b_n):
+  if _block_diverges(ec.fc.sm.ctx, ar.b_s, ar.b_n) || _block_stops_comptime(ec, ar.b_s, ar.b_n):
    es, en = _expand_stmts(ec, lim, ar.b_s, ar.b_n); return (true, es, en)
  (false, 0, 0)
 
@@ -286,7 +302,10 @@ _expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint) bool uses alloc mem io:
    fb_s = si.fb_s; fb_n = si.fb_n; si.close()
    if fb_n > 0:
     es, en = _expand_stmts(ec, lim, fb_s, fb_n)
-    if en > 0: out.push(_wrap_scope(ec.fc.sm.ctx, es, en, st.file, st.line, st.col))
+    if en > 0:
+     stop = _block_stops_comptime(ec, es, en)
+     out.push(_wrap_scope(ec.fc.sm.ctx, es, en, st.file, st.line, st.col))
+     if stop: return true
    return false
   ns = st; ns.a = _build_if_data(ec, lim, si)
   out.push(add_s(ec.fc.sm.ctx, ns)); return false
@@ -299,7 +318,10 @@ _expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint) bool uses alloc mem io:
      ar = ec.fc.sm.ctx.arms[pick]
      if ar.b_n > 0:
       es, en = _expand_stmts(ec, lim, ar.b_s, ar.b_n)
-      if en > 0: out.push(_wrap_scope(ec.fc.sm.ctx, es, en, st.file, st.line, st.col))
+      if en > 0:
+       stop = _block_stops_comptime(ec, es, en)
+       out.push(_wrap_scope(ec.fc.sm.ctx, es, en, st.file, st.line, st.col))
+       if stop: return true
     return false
   ns = st; ns.a = _expand_expr(ec, lim, st.a); ns.b = _expand_arms(ec, lim, st.b, st.c)
   out.push(add_s(ec.fc.sm.ctx, ns)); return false
@@ -332,7 +354,8 @@ _expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint) bool uses alloc mem io:
  if k == SK_EXPR:
   dv, ds, dn = _try_diverge_expr(ec, lim, st.a)
   if dv { out.push(_wrap_scope(ec.fc.sm.ctx, ds, dn, st.file, st.line, st.col)); return true }
-  ns = st; ns.a = _expand_expr(ec, lim, st.a); out.push(add_s(ec.fc.sm.ctx, ns)); return false
+  ns = st; ns.a = _expand_expr(ec, lim, st.a); nsid = add_s(ec.fc.sm.ctx, ns)
+  out.push(nsid); return _is_comptime_err_stmt(ec, nsid)
  ns = st
  if k in SK_INCDEC, SK_WITH: ns.a = _expand_expr(ec, lim, st.a)
  elif k == SK_USE { ns.a = _expand_expr(ec, lim, st.a); ec.scope.push(st.s) }

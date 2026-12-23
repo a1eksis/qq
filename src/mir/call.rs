@@ -103,7 +103,7 @@ impl Lowerer<'_> {
                 }
                 Val::Void
             }
-            Builtin::Trap => {
+            Builtin::Trap | Builtin::ComptimeError => {
                 self.emit(Inst::Trap { code: TRAP_USER });
                 self.terminate(Term::Unreachable);
                 Val::Void

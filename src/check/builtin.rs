@@ -103,6 +103,7 @@ impl Checker<'_> {
             Builtin::Rt(R::Sha256Block) => return self.check_sha256_block(ctx, call),
             Builtin::Assert => (&[bl], v, Effects::EMPTY),
             Builtin::Trap => (&[], v, Effects::PANIC),
+            Builtin::ComptimeError => return self.check_comptime_error(ctx, call),
             Builtin::AlignUp => (&[u, u], u, Effects::EMPTY),
             _ => unreachable!(),
         };

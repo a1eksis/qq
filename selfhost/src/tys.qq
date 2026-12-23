@@ -23,7 +23,7 @@ BI_MU_NEW = 50; BI_MU_FREE = 51; BI_MU_LOCK = 52; BI_MU_UNLOCK = 53
 BI_CV_NEW = 54; BI_CV_FREE = 55; BI_CV_WAIT = 56; BI_CV_SIG = 57; BI_CV_BCAST = 58
 BI_TCP_LISTEN = 59; BI_TCP_PORT = 60; BI_TCP_ACCEPT = 61; BI_TCP_CONN = 62; BI_FD_NB = 63; BI_POLL = 64
 BI_CRC32_U8 = 65; BI_CRC32_U32 = 66; BI_CRC32_U64 = 67; BI_POPCNT = 68; BI_CLZ = 69
-BI_CTZ = 70; BI_BSWAP32 = 71; BI_BSWAP64 = 72; BI_SYS_RANDOM = 73; BI_ASM_U32 = 74; BI_SHA256_BLOCK = 75; BI_DROP_VAL = 76; BI_UMULH = 77; BI_UNIX_MS = 78; BI_COUNT = 79
+BI_CTZ = 70; BI_BSWAP32 = 71; BI_BSWAP64 = 72; BI_SYS_RANDOM = 73; BI_ASM_U32 = 74; BI_SHA256_BLOCK = 75; BI_DROP_VAL = 76; BI_UMULH = 77; BI_UNIX_MS = 78; BI_COMPTIME_ERR = 79; BI_COUNT = 80
 
 const _SCALAR_SZ byte[15] = [0, 0, 1, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 16, 16]
 const _SCALAR_AL byte[15] = [1, 1, 1, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 8, 8]
@@ -94,8 +94,8 @@ struct Sema:
  mono_s, mono_e, mono_f, mono_m map.StrMap
  einfo Vec<ExprInfo>; sinfo Vec<StmtInfo>; pinfo Vec<PatInfo>; pbinds Vec<PatBind>
  if_var, if_ty, elif_var, elif_ty Vec<uint>
- main_fn, mono_depth, gfn_bloom uint; mono_limit_hit bool; poly_mname1 str
- fn_mdepth, st_mdepth, en_mdepth, mono_rep, lam_map, seen_e114 map.U64Map; tup_map map.StrMap; drops drop_plan.Drops
+ main_fn, mono_depth, gfn_bloom, cur_inst_file, cur_inst_line, cur_inst_col uint; mono_limit_hit bool; poly_mname1 str
+ fn_mdepth, fn_inst, st_mdepth, en_mdepth, mono_rep, lam_map, seen_e114 map.U64Map; inst_locs Vec<SourceLoc>; tup_map map.StrMap; drops drop_plan.Drops
  fhash_tab Vec<half>; ty_lo_mask, ty_lo_bloom, ty_lo_s, ty_lo_e, ty_lo_i uint; rf_file_flags Vec<byte>; rf_scan_ex, rf_lo_m, rf_lo_b uint
 
 sema_new(ctx *Ctx) Sema uses alloc mem:
@@ -106,7 +106,7 @@ sema_new(ctx *Ctx) Sema uses alloc mem:
   const_map=map.str_new() ealias_map=map.str_new() err_tags=map.u64_new() fn_sources=map.u64_new() fn_targets=map.u64_new()
   gstruct_map=map.str_new() genum_map=map.str_new() gfn_map=map.str_new() gmethod_map=map.str_new() gfn_names=map.str_new() poly_mnames=map.str_new()
   mono_s=map.str_new() mono_e=map.str_new() mono_f=map.str_new() mono_m=map.str_new() main_fn=NO poly_mname1=""
-  fn_mdepth=map.u64_new() st_mdepth=map.u64_new() en_mdepth=map.u64_new() mono_rep=map.u64_new() lam_map=map.u64_new() seen_e114=map.u64_new() tup_map=map.str_new() drops=drop_plan.drops_new()
+  fn_mdepth=map.u64_new() fn_inst=map.u64_new() st_mdepth=map.u64_new() en_mdepth=map.u64_new() mono_rep=map.u64_new() lam_map=map.u64_new() seen_e114=map.u64_new() tup_map=map.str_new() drops=drop_plan.drops_new()
  }
  _seed_types(&sm)
  sm
@@ -115,10 +115,24 @@ sema_new(ctx *Ctx) Sema uses alloc mem:
 Sema.reset() uses alloc mem:
  for f in Sema.fields:
   if f.type.kind=="struct": f.ptr(self).clear()
- main_fn=NO; mono_depth=0; gfn_bloom=0; mono_limit_hit=false; poly_mname1=""
+ main_fn=NO; mono_depth=0; gfn_bloom=0; cur_inst_file=0; cur_inst_line=0; cur_inst_col=0; mono_limit_hit=false; poly_mname1=""
  ty_lo_mask=0; ty_lo_bloom=0; ty_lo_s=0; ty_lo_e=0; ty_lo_i=0
  rf_scan_ex=0; rf_lo_m=0; rf_lo_b=0
  _seed_types(self)
+
+Sema.set_inst(fid, fi, ln, col uint) uses alloc:
+ loc = if cur_inst_line != 0: SourceLoc{cur_inst_file, cur_inst_line, cur_inst_col} elif ln != 0: SourceLoc{fi, ln, col} else: return
+ fn_inst.set(fid, inst_locs.len + 1); inst_locs.push(loc)
+
+Sema.swap_inst(fid uint) SourceLoc:
+ prev = SourceLoc{cur_inst_file, cur_inst_line, cur_inst_col}
+ idx = fn_inst.get(fid) ?? 0
+ if idx > 0 { l = inst_locs[idx - 1]; cur_inst_file = l.file; cur_inst_line = l.line; cur_inst_col = l.col }
+ else { cur_inst_file = 0; cur_inst_line = 0; cur_inst_col = 0 }
+ prev
+
+Sema.restore_inst(loc SourceLoc):
+ cur_inst_file = loc.file; cur_inst_line = loc.line; cur_inst_col = loc.col
 
 _seed_types(sm *Sema) uses alloc mem:
  _=sm.intern("err", Ty{kind=K_ERR}); _=sm.intern("void", Ty{kind=K_VOID}); _=sm.intern("bool", Ty{kind=K_BOOL})
@@ -448,7 +462,7 @@ builtin_id(nm str) uint:
  match nm[0]:
   'a': if n == 3 && nm == "arg": BI_ARG elif n == 5 && nm == "alloc": BI_ALLOC elif n == 6 && nm == "assert": BI_ASSERT elif n == 7: (if nm == "alignof": BI_ALIGNOF elif nm == "asm_u32": BI_ASM_U32 else: 0) elif n == 8: (if nm == "align_up": BI_ALIGN_UP elif nm == "args_len": BI_ARGS_LEN else: 0) elif n == 10: (if nm == "atomic_add": BI_AT_ADD elif nm == "atomic_cas": BI_AT_CAS elif nm == "atomic_sub": BI_AT_SUB else: 0) elif n == 11: (if nm == "atomic_load": BI_AT_LOAD elif nm == "atomic_xchg": BI_AT_XCHG else: 0) elif n == 12 && nm == "atomic_store": BI_AT_STORE else: 0
   'b': if n == 7: (if nm == "bswap32": BI_BSWAP32 elif nm == "bswap64": BI_BSWAP64 else: 0) else: 0
-  'c': if n == 3: (if nm == "clz": BI_CLZ elif nm == "ctz": BI_CTZ else: 0) elif n == 8: (if nm == "clock_ns": BI_CLOCK_NS elif nm == "close_fd": BI_CLOSE_FD elif nm == "cond_new": BI_CV_NEW elif nm == "crc32_u8": BI_CRC32_U8 else: 0) elif n == 9: (if nm == "cond_free": BI_CV_FREE elif nm == "cond_wait": BI_CV_WAIT elif nm == "cpu_count": BI_CPU_COUNT elif nm == "crc32_u32": BI_CRC32_U32 elif nm == "crc32_u64": BI_CRC32_U64 else: 0) elif n == 10 && nm == "chmod_exec": BI_CHMOD_EXEC elif n == 11 && nm == "cond_signal": BI_CV_SIG elif n == 14 && nm == "cond_broadcast": BI_CV_BCAST else: 0
+  'c': if n == 3: (if nm == "clz": BI_CLZ elif nm == "ctz": BI_CTZ else: 0) elif n == 8: (if nm == "clock_ns": BI_CLOCK_NS elif nm == "close_fd": BI_CLOSE_FD elif nm == "cond_new": BI_CV_NEW elif nm == "crc32_u8": BI_CRC32_U8 else: 0) elif n == 9: (if nm == "cond_free": BI_CV_FREE elif nm == "cond_wait": BI_CV_WAIT elif nm == "cpu_count": BI_CPU_COUNT elif nm == "crc32_u32": BI_CRC32_U32 elif nm == "crc32_u64": BI_CRC32_U64 else: 0) elif n == 10 && nm == "chmod_exec": BI_CHMOD_EXEC elif n == 11 && nm == "cond_signal": BI_CV_SIG elif n == 14: (if nm == "cond_broadcast": BI_CV_BCAST elif nm == "comptime_error": BI_COMPTIME_ERR else: 0) else: 0
   'd': if n == 8 && nm == "drop_val": BI_DROP_VAL else: 0
   'e': if n == 4 && nm == "exit": BI_EXIT elif n == 5 && nm == "eputs": BI_EPUTS else: 0
   'f': if n == 4 && nm == "free": BI_FREE elif n == 9 && nm == "file_size": BI_FILE_SIZE elif n == 11 && nm == "file_exists": BI_FILE_EXISTS elif n == 15 && nm == "fd_set_nonblock": BI_FD_NB else: 0

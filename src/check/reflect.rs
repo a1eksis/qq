@@ -58,6 +58,7 @@ pub(super) struct ExpCtx<'a> {
     pub fenv: Vec<FieldBind>,
     pub brk_flag: Option<String>,
     pub gen_id: u32,
+    pub ce_shadowed: bool,
 }
 
 impl ExpCtx<'_> {
@@ -466,5 +467,26 @@ impl Checker<'_> {
             TypeExpr::Tuple(es) => TypeExpr::Tuple(es.iter().map(|e| self.rf_expand_te(e, ec)).collect()),
             _ => te.clone(),
         }
+    }
+
+    pub(super) fn comptime_err_shadowed(&self, fid: FnId, mi: usize, subst: &FxMap<String, TyId>) -> bool {
+        const CE: &str = "comptime_error";
+        if subst.contains_key(CE) || self.has_callable(mi, CE)
+            || !matches!(self.find_imported_mod_ro(mi, CE, Self::has_callable), Ok(None)) { return true; }
+        let f = &self.fns[fid.0 as usize];
+        if let Some(sid) = f.recv {
+            let s = &self.types.structs[sid.0 as usize];
+            if s.fields.iter().any(|fl| fl.name == CE && (self.callable_field(fl.ty) || self.types.owned_invoke(sid).is_some()))
+                || self.method_map[sid.0 as usize].contains_key(CE) { return true; }
+            let (tm, tn) = s.generic_origin.as_ref().map_or((s.module, s.name.as_str()), |(m, n, _)| (*m, n.as_str()));
+            if self.generic_methods.contains_key(&(tm, tn.to_string(), CE.to_string())) { return true; }
+        }
+        if let Some(eid) = f.recv_enum {
+            if self.enum_method_map.contains_key(&(eid, CE.to_string())) { return true; }
+            let e = &self.types.enums[eid.0 as usize];
+            let (tm, tn) = e.generic_origin.as_ref().map_or((e.module, e.name.as_str()), |(m, n, _)| (*m, n.as_str()));
+            if self.generic_methods.contains_key(&(tm, tn.to_string(), CE.to_string())) { return true; }
+        }
+        false
     }
 }

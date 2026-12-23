@@ -405,11 +405,11 @@ Map<K,V>.set(key K,val V) uses alloc:
  _set_slow(key,val)
 /// Returns a copy of `key`'s value for non-owning `V`, or `none` if absent. Use `get_ref` or `get_mut` for owners.
 Map<K,V>.get(key K) ?V:
- if V.has_close { assert(false); return none }
+ if V.has_close: comptime_error("Map.get cannot copy owning value type, use get_ref or get_mut")
  else:
   if len==0: return none
   if K.kind=="str" { if keyed||key.len<8||key.len>16: trust { return _get_str_slow(key.ptr,key.len) } }
-  elif !(K.is_int||K.kind=="bool"||K.is_plain_enum) { assert(false); return none }
+  elif !(K.is_int||K.kind=="bool"||K.is_plain_enum): comptime_error("Map key type must be str, integer, bool, or plain enum")
   h=if K.kind=="str": trust { ha=u64_le(key.ptr,0)^seed^key.len; hb=u64_le(key.ptr,key.len-8)^WY_K1; hl=ha*hb; umulh(ha,hb)^hl } else { h0=wymix1((key as uint)^seed); if keyed: wymix2(h0^k1) else: h0 }
   gmask=(cap>>3)-1; c=ctrl; sl=slots; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
   while true:
@@ -449,7 +449,7 @@ Map<K,V>.clear(): if cap>0 { _drop_live(); trust { memzero(ctrl as *byte,cap) };
 Map<K,V>.close() uses alloc: if cap>0 { _drop_live(); trust { free(ctrl as *byte); ctrl=0 as *uint; slots=0 as *map_iter.Slot<K,V> }; cap=0; len=0; fill=0 }
 /// Returns an independent shallow copy of the map (non-owning `K` and `V` only).
 Map<K,V>.clone() Map<K,V> uses alloc:
- if K.has_close||V.has_close { assert(false); return new<K,V>() }
+ if K.has_close||V.has_close: comptime_error("Map.clone requires non-owning key and value types")
  else:
   if cap==0: return Map<K,V>{ctrl=ctrl slots=slots seed=seed k1=k1 keyed=keyed}
   trust:
@@ -458,11 +458,11 @@ Map<K,V>.clone() Map<K,V> uses alloc:
    Map<K,V>{ctrl=raw as *uint slots=(raw+off) as *map_iter.Slot<K,V> len=len cap=cap fill=fill seed=seed k1=k1 keyed=keyed}
 /// Copies non-owning keys and values without allocating. Keep the map unchanged during iteration.
 Map<K,V>.iter() map_iter.MapIter<K,V>:
- if K.has_close||V.has_close { assert(false); return trust { map_iter.MapIter<K,V>{ctrl=0 as const *uint slots=0 as const *map_iter.Slot<K,V>} } }
+ if K.has_close||V.has_close: comptime_error("Map.iter cannot copy owning key or value types, use iter_ref or into_iter")
  else: trust { map_iter.MapIter<K,V>{ctrl=ctrl as const *uint slots=slots as const *map_iter.Slot<K,V> ng=cap>>3} }
 /// Copies non-owning keys and borrows values, including owners. Keep the map unchanged while using the iterator or its pointers.
 Map<K,V>.iter_ref() map_iter.MapRefIter<K,V>:
- if K.has_close { assert(false); return trust { map_iter.MapRefIter<K,V>{ctrl=0 as const *uint slots=0 as const *map_iter.Slot<K,V>} } }
+ if K.has_close: comptime_error("Map.iter_ref requires non-owning key type, use into_iter")
  else: trust { map_iter.MapRefIter<K,V>{ctrl=ctrl as const *uint slots=slots as const *map_iter.Slot<K,V> ng=cap>>3} }
 /// Empties the map without cloning. The iterator owns the entries and drops any left on close.
 Map<K,V>.into_iter() map_iter.MapIntoIter<K,V>: trust { it=map_iter.MapIntoIter<K,V>{ctrl=ctrl slots=slots ng=cap>>3}; ctrl=0 as *uint; slots=0 as *map_iter.Slot<K,V>; len=0; cap=0; fill=0; it }

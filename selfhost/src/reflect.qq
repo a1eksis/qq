@@ -15,7 +15,7 @@ FieldBind.number(sm *Sema, prop str) ?uint:
  if prop == "align": return sm.ty_align(fty)
  none
 
-struct ExpCtx: fc *chk.FnCtx, mi, sub_s, sub_n uint, scope Vec<str>, fenv Vec<FieldBind>, has_brk_flag bool, brk_flag str, gen_id uint
+struct ExpCtx: fc *chk.FnCtx, mi, sub_s, sub_n uint, scope Vec<str>, fenv Vec<FieldBind>, has_brk_flag bool, brk_flag str, gen_id uint, ce_shadowed bool
 
 ExpCtx.close() uses alloc { scope.close(); fenv.close() }
 
@@ -384,3 +384,18 @@ rf_expand_te(ec *ExpCtx, tid uint) uint uses alloc mem:
  if k in TE_FNPTR, TE_CLOSURE { na = rf_expand_tes(ec, te.a, te.b); nc = if te.c == NO: NO else: rf_expand_te(ec, te.c); return add_te(ec.fc.sm.ctx, TyExpr{kind=k a=na b=te.b c=nc s=te.s flag=te.flag}) }
  if k == TE_TUPLE { na = rf_expand_tes(ec, te.a, te.b); return add_te(ec.fc.sm.ctx, TyExpr{kind=TE_TUPLE a=na b=te.b}) }
  tid
+
+pkg comptime_err_shadowed(sm *Sema, fid uint) bool uses alloc mem io:
+ ce = "comptime_error"; f = sm.fns[fid]
+ if mono.subst_lookup(sm, f.sub_s, f.sub_n, ce) != NO: return true
+ if imports.has_sym(sm, f.module, ce, imports.PK_CALLABLE): return true
+ if imports.resolve_imported(sm, f.module, ce, imports.PK_CALLABLE, 0, 0, 0, false) != NO: return true
+ if f.recv != NO:
+  kb byte[128]
+  if sm.method_map.has(pool.key_mi_buf(kb, f.recv, ce, &sm.ctx.sp)) || mono.method_template(sm, f.recv, ce) != NO: return true
+  if f.recv < RECV_ENUM:
+   fi = sm.field_idx(f.recv, ce)
+   if fi != NO:
+    ft = sm.sfields[sm.structs[f.recv].f_s + fi].ty
+    if (sm.tys[ft].kind in K_FNPTR, K_CLOSURE) || owned.is_closure(sm, ft) || owned.invoke(sm, f.recv) != NO: return true
+ false

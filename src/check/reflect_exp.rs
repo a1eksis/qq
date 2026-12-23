@@ -20,6 +20,22 @@ fn block_diverges(arena: &Arena, body: &[StmtId]) -> bool {
     body.last().is_some_and(|&s| matches!(arena.get_stmt(s).0, Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Fail(_)))
 }
 
+fn is_comptime_err_stmt(arena: &Arena, sid: StmtId, ec: &ExpCtx) -> bool {
+    if ec.ce_shadowed || ec.in_scope("comptime_error") || ec.find_field("comptime_error").is_some() || ec.find_idx("comptime_error").is_some() {
+        return false;
+    }
+    match arena.get_stmt(sid).0 {
+        Stmt::Expr(e) => matches!(arena.get_expr(*e).0, Expr::Call { callee, type_args, .. } if type_args.is_empty() && matches!(arena.get_expr(*callee).0, Expr::Ident(n) if n == "comptime_error")),
+        Stmt::Match { arms, .. } if arms.len() == 1 && matches!(arms[0].pat, Pattern::Wild) =>
+            arms[0].body.last().is_some_and(|&s| is_comptime_err_stmt(arena, s, ec)),
+        _ => false,
+    }
+}
+
+fn block_stops_comptime(arena: &Arena, body: &[StmtId], ec: &ExpCtx) -> bool {
+    body.last().is_some_and(|&s| is_comptime_err_stmt(arena, s, ec))
+}
+
 impl Checker<'_> {
     fn rf_tick(&mut self, lim: &mut RfLim, span: Span) -> bool {
         if lim.hit { return false; }
@@ -44,7 +60,9 @@ impl Checker<'_> {
         let mut scope = Vec::new();
         if self.fns[fid.0 as usize].recv.is_some() || self.fns[fid.0 as usize].recv_enum.is_some() { scope.push("self".into()); }
         for (pn, _, _) in &self.fns[fid.0 as usize].params { scope.push(pn.clone()); }
-        let mut ec = ExpCtx { mi, subst: &subst, scope, fenv: Vec::new(), brk_flag: None, gen_id: 0 };
+        if let Some(cs) = self.fn_captures.get(&fid) { for (cn, _, _) in cs { scope.push(cn.to_string()); } }
+        let ce_shadowed = self.comptime_err_shadowed(fid, mi, &subst);
+        let mut ec = ExpCtx { mi, subst: &subst, scope, fenv: Vec::new(), brk_flag: None, gen_id: 0, ce_shadowed };
         let mut lim = RfLim { left: MAX_RF_NODES, hit: false };
         let expanded = self.rf_expand_stmts(arena, &body, &mut ec, &mut lim);
         self.fn_bodies[fi].4 = if lim.hit { Vec::new() } else { expanded };
@@ -67,12 +85,12 @@ impl Checker<'_> {
         match arena.get_expr(id).0.clone() {
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
                 let (live, fallback) = self.rf_simplify_if(arena, cond_bind, cond, then_body, elifs, else_body, ec);
-                (live.is_empty() && block_diverges(arena, &fallback)).then(|| self.rf_expand_stmts(arena, &fallback, ec, lim))
+                (live.is_empty() && (block_diverges(arena, &fallback) || block_stops_comptime(arena, &fallback, ec))).then(|| self.rf_expand_stmts(arena, &fallback, ec, lim))
             }
             Expr::MatchExpr { scrut, arms } => {
                 let (cv, true) = self.rf_eval_ct(arena, scrut, ec)? else { return None };
                 let picked = self.rf_prune_match(ec.mi, &cv, &arms)?;
-                block_diverges(arena, &picked).then(|| self.rf_expand_stmts(arena, &picked, ec, lim))
+                (block_diverges(arena, &picked) || block_stops_comptime(arena, &picked, ec)).then(|| self.rf_expand_stmts(arena, &picked, ec, lim))
             }
             _ => None,
         }
@@ -189,7 +207,11 @@ impl Checker<'_> {
                 if live.is_empty() {
                     if !fallback.is_empty() {
                         let eb = self.rf_expand_stmts(arena, &fallback, ec, lim);
-                        if !eb.is_empty() { out.push(wrap_scope(arena, eb, span)); }
+                        if !eb.is_empty() {
+                            let stop = block_stops_comptime(arena, &eb, ec);
+                            out.push(wrap_scope(arena, eb, span));
+                            if stop { return true; }
+                        }
                     }
                     return false;
                 }
@@ -211,7 +233,11 @@ impl Checker<'_> {
                 {
                     if !arm_body.is_empty() {
                         let eb = self.rf_expand_stmts(arena, &arm_body, ec, lim);
-                        if !eb.is_empty() { out.push(wrap_scope(arena, eb, span)); }
+                        if !eb.is_empty() {
+                            let stop = block_stops_comptime(arena, &eb, ec);
+                            out.push(wrap_scope(arena, eb, span));
+                            if stop { return true; }
+                        }
                     }
                     return false;
                 }
@@ -263,7 +289,9 @@ impl Checker<'_> {
                     return true;
                 }
                 let e2 = self.rf_expand_expr(arena, e, ec, lim);
-                out.push(arena.stmt(Stmt::Expr(e2), span));
+                let nsid = arena.stmt(Stmt::Expr(e2), span);
+                out.push(nsid);
+                if is_comptime_err_stmt(arena, nsid, ec) { return true; }
             }
             Stmt::Return(v) => { let v2 = v.map(|e| self.rf_expand_expr(arena, e, ec, lim)); out.push(arena.stmt(Stmt::Return(v2), span)); }
             Stmt::Fail(tag) => out.push(arena.stmt(Stmt::Fail(tag), span)),

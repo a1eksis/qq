@@ -74,6 +74,7 @@ impl Checker<'_> {
         self.callers.push(Vec::new());
         self.eff_callees.push(Vec::new());
         if !ctx.type_subst.is_empty() { self.fn_type_subst.insert(id, ctx.type_subst.clone()); }
+        if let Some(sp) = self.cur_inst_span { self.fn_inst_span.insert(id, sp); }
         id
     }
 

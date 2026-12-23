@@ -180,6 +180,22 @@ check(fc *chk.FnCtx,id uint,ex *Expr,bid,cty uint) uint uses alloc mem io:
  if bid==BI_SYS_RANDOM: return _fixed(fc,ex,T_I64,sm.mk_ptr(false,T_U8),T_U64)
  if bid==BI_ASSERT: return _fixed(fc,ex,T_VOID,T_BOOL)
  if bid==BI_TRAP: return _fixed(fc,ex,T_VOID)
+ if bid==BI_COMPTIME_ERR:
+  prev_e = fc.sm.ctx.errs
+  _arity(fc, ex, 1)
+  if ex.ival > 0:
+   av = fc.sm.ctx.cargs[ex.d].val; aex = fc.sm.ctx.exprs[av]
+   t0 = check_expr(fc, av, T_STR)
+   if t0 != T_STR: _=ccall.check_iface_box(fc, av, t0, T_STR, aex.file, aex.line, aex.col)
+   for i in 1..ex.ival: _=check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, NO)
+   if fc.report && fc.sm.ctx.errs == prev_e:
+    cv = consts.eval_const(fc.sm, fc.module, av, false, T_STR, fc.sub_s, fc.sub_n)
+    if _is_const_scope(fc, av) && cv.ok && cv.ty == T_STR:
+     msg = consts.const_str_text(fc.sm, cv)
+     if fc.sm.cur_inst_line != 0: err_code(fc.sm.ctx, "E116", fc.sm.cur_inst_file, fc.sm.cur_inst_line, fc.sm.cur_inst_col, msg)
+     else: err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, msg)
+    else: err_code(fc.sm.ctx, "E124", aex.file, aex.line, aex.col, "comptime_error argument must be a compile-time constant 'str'")
+  return T_VOID
  if bid==BI_DROP_VAL: return tuple_chk.check_drop_val(fc,id,*ex)
  if bid == BI_ASM_U32:
   _arity(fc, ex, 1)

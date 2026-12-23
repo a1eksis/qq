@@ -386,7 +386,7 @@ impl Walker<'_> {
         };
         self.expr_op(id, call);
         let diverges = match summary::resolved_call(self.c, id.0) {
-            Some(ExprRes::Builtin(super::Builtin::Trap | super::Builtin::Rt(crate::mir::RuntimeFn::Exit))) => true,
+            Some(ExprRes::Builtin(super::Builtin::Trap | super::Builtin::ComptimeError | super::Builtin::Rt(crate::mir::RuntimeFn::Exit))) => true,
             Some(ExprRes::Builtin(super::Builtin::Assert)) => args.len() == 1
                 && args[0].name.is_none() && matches!(self.expr(args[0].value), Expr::Bool(false)),
             _ => false,

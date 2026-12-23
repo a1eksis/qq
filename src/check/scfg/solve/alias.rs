@@ -252,7 +252,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
     if op.origin_expr == SC_NO { return false; }
     let eid = ExprId(op.origin_expr);
     let Expr::Call { callee, args, .. } = c.program.arena.get_expr(eid).0 else { return false };
-    if matches!(super::super::summary::resolved_call(c, op.origin_expr), Some(ExprRes::Builtin(Builtin::Assert | Builtin::Trap | Builtin::Load | Builtin::Cast(_) | Builtin::Rt(crate::mir::RuntimeFn::Exit)))) { return false; }
+    if matches!(super::super::summary::resolved_call(c, op.origin_expr), Some(ExprRes::Builtin(Builtin::Assert | Builtin::Trap | Builtin::ComptimeError | Builtin::Load | Builtin::Cast(_) | Builtin::Rt(crate::mir::RuntimeFn::Exit)))) { return false; }
     let cs = call_summary(c, sum, op.origin_expr);
     let implicit_self = op.place == SC_NO && implicit_receiver(c, *callee);
     let total = op.target as usize + usize::from(op.place != SC_NO || implicit_self) + usize::from(cs.glob_mut != 0);

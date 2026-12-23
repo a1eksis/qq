@@ -255,7 +255,7 @@ impl Checker<'_> {
         let subst = Self::make_subst(&tmpl.type_params, &args);
         let fid = FnId(self.fns.len() as u32);
         self.mono_fns.insert(key, fid);
-        self.push_mono_fn(arena, fid, tmpl_mod, None, mangled, &tmpl, subst);
+        self.push_mono_fn(arena, fid, tmpl_mod, None, mangled, &tmpl, subst, span);
         Some(fid)
     }
 
@@ -287,14 +287,15 @@ impl Checker<'_> {
         let fid = FnId(self.fns.len() as u32);
         self.mono_methods.insert(key, fid);
         if extra.is_empty() { self.method_map[sid.0 as usize].insert(method_name.to_string(), fid); }
-        self.push_mono_fn(arena, fid, tmpl_mod, Some(sid), mangled, &tmpl, subst);
+        self.push_mono_fn(arena, fid, tmpl_mod, Some(sid), mangled, &tmpl, subst, span);
         Some(fid)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_mono_fn(&mut self, arena: &Arena, fid: FnId, mi: usize, recv: Option<StructId>, name: String, tmpl: &FnDecl, subst: FxMap<String, TyId>) {
+    pub(super) fn push_mono_fn(&mut self, arena: &Arena, fid: FnId, mi: usize, recv: Option<StructId>, name: String, tmpl: &FnDecl, subst: FxMap<String, TyId>, inst_span: Span) {
         self.mono_depth += 1;
         self.fn_mono_depth.insert(fid, self.mono_depth as u16);
+        if let Some(sp) = self.cur_inst_span.or_else(|| (inst_span.start != 0 || inst_span.end != 0).then_some(inst_span)) { self.fn_inst_span.insert(fid, sp); }
         let sig = self.build_fn_sig(arena, fid, mi, recv, name, tmpl, Some(&subst));
         self.mono_depth -= 1;
         self.fns.push(sig);

@@ -156,6 +156,33 @@ impl Checker<'_> {
         }
     }
 
+    pub(in crate::check) fn check_comptime_error(&mut self, ctx: &mut FnCtx, call: &CallSite<'_>) -> TyId {
+        let prev_d = self.diags.items.len();
+        self.check_arity(ctx, "comptime_error", 1, call.args.len(), call.span);
+        if let Some(a0) = call.args.first() {
+            let sp = call.arena.get_expr(a0.value).1;
+            let at = self.check_expr(call.arena, ctx, a0.value, Some(self.types.str_));
+            self.check_compat_expr(call.arena, ctx, a0.value, at, self.types.str_, sp);
+            for a in call.args.iter().skip(1) { self.check_expr(call.arena, ctx, a.value, None); }
+            if ctx.report && self.diags.items.len() == prev_d {
+                let subst = (!ctx.type_subst.is_empty()).then_some(&ctx.type_subst);
+                let msg = (!self.expr_uses_local_or_implicit(call.arena, ctx, a0.value))
+                    .then(|| self.eval_const_as(call.arena, ctx.module, a0.value, false, Some(self.types.str_), subst))
+                    .flatten()
+                    .and_then(|(cv, _, _, _)| match cv {
+                        ConstVal::Str(idx) => Some(String::from_utf8_lossy(&self.const_strs[idx as usize]).into_owned()),
+                        _ => None,
+                    });
+                if let Some(m) = msg {
+                    self.diags.error("E116", self.cur_inst_span.unwrap_or(call.span), m);
+                } else {
+                    self.diags.error("E124", sp, "comptime_error argument must be a compile-time constant 'str'");
+                }
+            }
+        }
+        self.types.void
+    }
+
     pub(in crate::check) fn check_asm_u32_call(&mut self, ctx: &mut FnCtx, call: &CallSite<'_>) -> TyId {
         ctx.used_effects = ctx.used_effects.union(Effects::MMIO);
         self.check_arity(ctx, "asm_u32", 1, call.args.len(), call.span);

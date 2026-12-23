@@ -1,4 +1,4 @@
-# qq v0.8.12 cheatsheet
+# qq v0.8.13 cheatsheet
 
 Static types, one file per module, no GC or lifetime annotations. Check `qq --version`. The [SDK](https://qq-lang.com/install/?mode=ci) finds its own `std/`. For a separate build, set `QQ_STD` to the absolute path of the matching library.
 
@@ -30,7 +30,7 @@ main() uses io alloc:
 
 - Top-level names default to public. Prefix functions, methods, structs, enums or explicit `const` with `pkg` to share them within the nearest `qq.toml` source tree (otherwise the same directory). `_name` stays file-local even with `pkg`.
 - `mod.sym` resolves siblings before std. Disambiguate with `import std/iter as it`. Select names with `import m: A, B` or `import m.*`. `Vec` and `Buf` are preloaded.
-- Bind `x=e` or `x T=e`. Globals include `mut g=0`, `LIMIT=255`, `const K byte[_]=[1,2]`. `K[..]` is read-only. A trailing type applies to the group in `f(a,b *T)`. Untyped `a,b` default to `uint`.
+- Bind `x=e` or `x T=e`. `xs Vec<uint>=[1,2,3]` builds a vector. `xs=[1,2,3]` builds an array. Globals include `mut g=0`, `LIMIT=255`, `const K byte[_]=[1,2]`. `K[..]` is read-only. A trailing type applies to the group in `f(a,b *T)`. Untyped `a,b` default to `uint`.
 - `byte half word uint` are unsigned 8/16/32/64-bit. `i8 i16 i32 int` are signed. Also `f32 f64 bool void`. `str` is a read-only byte view, `bytes` a writable one. `T[N]` is an array, `[]T` a writable slice, `const []T` a read-only slice. Pointers are `*T` or `const *T`.
 - `(A,B)` has `.0` and `.1`. Destructure with `a,b=f()`. `fn(A)R` is a function pointer, `Fn(A)R` a scoped closure such as `|x|x+1`. Generic types nest, e.g. `Box<Pair<uint,int>>`.
 - Define `struct Pt: x,y int`, `packed struct H: a half`, `enum E: a b(int)` or structural `iface W: write(s str) int uses io`. Put methods at column zero. `Pt.d2() int: x*x+y*y` uses fields through `self *Pt`. `f(use p Pt)` and `with(p)` bring fields into scope. `f(use: Pt)` names a parameter `use`.
@@ -39,10 +39,10 @@ main() uses io alloc:
 ## Expressions and control flow
 
 - After `:` use one statement or indent a block by one space. For several inline statements use `{ a; b }`. `f() Pt: {x=1 y=2}` returns a record. The last expression returns its value.
-- `if c: a elif d: b else: e`. `for i..n` excludes n, `for i..=n` includes it. Also `for _..n`, `for i in a..b`, `for x in s`, `for i,x in s`. Filter with `if` before an optional `inv`. Contracts use `req`, `ens` with `ret` and `inv`.
-- `match` takes literals, ranges, strings, `.V(a,b)` and `a|b` with identical bindings. Use `_` for the remaining cases. Reflect with `T.name`, `T.size`, `T.kind`, `for i,f in T.fields`, `f.name`, `f.type`, `f.get(v)`, `f.ptr(v)` and `comptime if` or `comptime match`.
+- `if c: a elif d: b else: e`. `for i..n` excludes n, `for i..=n` includes it. Use `for _..n`, `for i in a..b`, `for x in xs:` or `for i,x in xs:`. A container’s `iter()` returns an iterator with `next() ?T`. For `fs.DirList` use `for name,kind in entries:`. Filter with `if` before an optional `inv`. Contracts use `req`, `ens` with `ret` and `inv`.
+- Write `Colour.Red` or `.Red` when the type is known. `match` takes literals, ranges, strings, `.V(a,b)` and `a|b` with identical bindings. Use `_` for the remaining cases. Reflect with `T.name`, `T.size`, `T.kind`, `for i,f in T.fields`, `f.name`, `f.type`, `f.get(v)`, `f.ptr(v)` and `comptime if` or `comptime match`.
 - `for v in T.variants` gives `v.name`, zero-based `v.index` and `v.field_count`. For `v.value`, check `T.is_plain_enum` or filter with `if v.field_count==0`. `Mode.kind` can name a variant. Generic `T.kind` reads the type property.
-- `?T` holds `none` or a value. Use `if x=opt:`, `while x = opt:`, `x=opt else return v`, `opt ?? v` or `opt?` in a function returning `?R`. `opt==none` checks the outer tag without moving it.
+- `?T` holds `none` or a value. Use `if x=opt:`, `while x = opt:`, `x=opt else return v`, `opt ?? v` or `opt?`. On `none`, `opt?` returns `none` from a `?R` function or fails the current test. `opt==none` checks the outer tag without moving it.
 - Declare errors with `type E=a|b` and return `R!E`. Use `fail a` or a guard such as `n<=255 else big`. Propagate with `?`, handle with `f() !a|b: 0` or `f() catch { a: 0 _: 1 }`. `_=f()` explicitly discards the result.
 - `+ - *` wrap on integers. Division by zero traps. Shift counts are masked. Use `lo<=x<=hi`, `x in 1,2`, `s?[i]` for optional indexing, `s[a..b]` for slicing. Updates include `max=`, `min=` and `??=`.
 - Constants narrow in range and promote to floats when exact. Comparisons can widen. For `x uint`, `b byte=x&255`, `x>>56` and `x%256` fit. Use `as` for intentional truncation. `f32` widens to `f64`.
@@ -50,11 +50,13 @@ main() uses io alloc:
 
 ## Ownership and effects
 
-- Name the owner before taking a view. Finish reading `s=b.as_str()` before changing `b`. Independent fields can be written while a view is live. `r.take(2)?` can survive `r.u16_be()?` when only `pos` changes. For E130 check `mutation` and `binding` when present. Use `std/owned_map` (`OwnedStrMap<V>`) when map keys outlive a temporary buffer.
+- Pass a `Buf` as `str` or `const []byte`, a `Vec<T>` as `const []T`. `s str=b` borrows a buffer. `s=b` moves it. Finish reading `s` before changing `b`. Compare bytes with `b=="ok"`.
+- Independent fields can change while a view is live. `r.take(2)?` can survive `r.u16_be()?` when only `pos` changes. For E130 check `mutation` and `binding` when present.
+- `m=owned_map.new<uint>()` creates an `OwnedStrMap<uint>`. `m.set(key,n)` copies new keys so you can reuse the buffer. `for k,v in m:` yields `k str` and `v const *uint`.
 - `if x=opt` takes an owned payload. `if x=*p` for `p const *?T` and `if x=r.item` through `r const *Row` borrow read-only. Use `if` for an owning field. A guard would move it.
 - Owners drop in reverse order on exit. Infallible `T.close()` replaces field cleanup. `send(mk(),read()?)` cleans up the pending argument on failure. `x.buf=next()?` drops the old buffer only on success. To replace a direct pointer parameter, prepare `v` then `drop_val(p); *p=v`.
-- Read through `const []T`. For disjoint writes, split a local scalar array or slice at stable `uint` bounds. Pass adjacent views inline or named to a non-retaining free function, e.g. `f(a[..m],a[m..])`. Bind all views first to reuse them. For 3–63 slices pass one per parameter in any order. A pair may include extra scalar names, fields or numeric and boolean literals. Methods need an independent non-owning local record of scalars and no retention, `mem` or `trust`.
-- File-private and `pkg` helpers infer effects. Public callers declare `uses mem alloc io net mmio panic sync state` as needed. Tests allow all effects. Module `mut` globals require safe `state`. This effect is rejected in `par` workers. Use `par.SharedLock` instead. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
+- For disjoint writes, split a local scalar array or slice at stable `uint` bounds. Pass adjacent views inline or named to a non-retaining free function, e.g. `f(a[..m],a[m..])`. Bind all views first to reuse them. For 3–63 slices pass one per parameter in any order. A pair may include extra scalar names, fields or numeric and boolean literals. Methods need an independent non-owning local record of scalars and no retention, `mem` or `trust`.
+- Tests, file-private and `pkg` helpers infer effects. Public callers declare `uses mem alloc io net mmio panic sync state` as needed. Module `mut` globals require safe `state`. This effect is rejected in `par` workers. Use `par.SharedLock` instead. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
 - A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `par.scope()` to join on exit. Arguments and results must be `Send`. Pass an owned `Buf` across threads. Keep borrowed views and thread-bound handles local.
 
 ## Projects and dependencies

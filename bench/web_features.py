@@ -115,6 +115,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "stop": ("web.stop_tones()", "web_stop_tones("),
         "audio": ("_ = web.tone(440, 10)", "web_tone("),
         "webgl": ("_ = webgl.open(web.El{})", "webgl_open("),
+        "pixels": ("v f32[4]; webgl.Context{}.tex_image_2d_typed(0, 0, 0, 1, 1, 0, 0, 5126, v[..])", "const glPixels="),
         "uniform": ("v f32[4]; webgl.Context{}.uniform4fv(webgl.Uniform{}, v[..])", "const glF32="),
         "webaudio": ("_ = webaudio.open()", "webaudio_open("),
         "global_message": ("_ = webaudio.Context{}.on_message(|s| {})", "webaudio_context_on_message("),
@@ -175,15 +176,16 @@ main() {}
 """)
     p = subprocess.run([qq, "check", source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
     assert p.returncode != 0 and p.stderr.count("E105") == 2, p.stderr
-    source.write_text("""import std/webgl
+    for call in ("buffer_data(0, vertices[..], 0)", "read_pixels_typed(0, 0, 1, 1, 0, 0, vertices[..])"):
+        source.write_text(f"""import std/webgl
 struct Vertex: x, y f32
 main() uses io:
  vertices Vertex[3]
- webgl.Context{}.buffer_data(0, vertices[..], 0)
+ webgl.Context{{}}.{call}
 """)
-    for mode in ([], ["--release"]):
-        p = subprocess.run([qq, "run", "-t", "web", *mode, source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
-        assert p.returncode == 1 and "qq trap 0x1" in p.stderr, p
+        for mode in ([], ["--release"]):
+            p = subprocess.run([qq, "run", "-t", "web", *mode, source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+            assert p.returncode == 1 and "qq trap 0x1" in p.stderr, p
 
 
 def check_gl_views(runtime: Path) -> None:
@@ -196,10 +198,12 @@ const mem = new WebAssembly.Memory({initial:1});
 const calls = [];
 const gl = {uniform4fv: (_, ...args) => calls.push(args), getError: () => 0};
 gl.getBufferSubData = (target, src, dst, start = 0) => calls.push([dst, start]);
+gl.texImage2D = gl.texSubImage2D = (...args) => calls.push(args[8]);
 const body = {getContext: () => gl, addEventListener() {}};
 const {env} = createWebImports({body}, {mem});
 const id = env.webgl_open(env.web_body(), 0, 0);
 const send = (p, n) => env.webgl_uniform4fv(id, 0, p, n);
+const image = (kind, p, n) => env.webgl_tex_image_2d(id, 3553, 0, kind === 5126 ? 34836 : 32856, 1, 1, 0, 6408, kind, p, n);
 for (const pages of [0, 1, 0]) {
   mem.grow(pages);
   const end = mem.buffer.byteLength;
@@ -213,8 +217,23 @@ for (const pages of [0, 1, 0]) {
   const [dst, dstOffset] = calls.pop();
   assert.equal(dst.buffer, mem.buffer);
   assert.deepEqual([dst.byteOffset, dst.byteLength, dstOffset], [end-13, 13, 0]);
-  for (const [p, count] of [[5, 0], [5, 4], [end-12, 4], [0, -1]]) {
-    send(p, count);
+  // Alternate two texels, then change the element type at the same address.
+  image(5126, 32, 16);
+  image(5126, end-16, 16);
+  env.webgl_tex_sub_image_2d(id, 3553, 0, 0, 0, 1, 1, 6408, 5126, 32, 16);
+  image(5121, 32, 16);
+  image(5121, 32, 12);
+  image(5126, 32, 0);
+  const [first, tail, again, bytes, shorter, allocate] = calls.splice(0);
+  assert(first instanceof Float32Array && first.buffer === mem.buffer && first === again);
+  assert(bytes instanceof Uint8Array && bytes.buffer === mem.buffer);
+  assert.deepEqual([first.byteOffset, first.length, tail.byteOffset, bytes.length, shorter.length, allocate],
+                   [32, 4, end-16, 16, 12, null]);
+  for (const [fn, bad] of [
+    [send, [[5, 0], [5, 4], [end-12, 4], [0, -1]]],
+    [(p,n) => image(5126, p, n), [[33, 16], [32, 15], [end-12, 16], [0, -4]]],
+  ]) for (const [p, count] of bad) {
+    fn(p, count);
     assert.equal(env.webgl_get_error(id), 0x0501);
     assert.equal(calls.length, 0);
   }

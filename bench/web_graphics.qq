@@ -112,6 +112,31 @@ check_texture_source(ctx webgl.Context) uses io:
  ctx.tex_image_2d_element(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, src)
  assert(ctx.get_error() == gl.NO_ERROR)
 
+check_pixel_slices(ctx webgl.Context) uses io:
+ // A float subrange supplies exactly one texel. Reuse it with changed values.
+ px f32[6] = [9.0,0.25,0.5,0.75,1.0,9.0]
+ ctx.tex_image_2d_typed(gl.TEXTURE_2D, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, px[1..5])
+ px[2] = -0.5
+ ctx.tex_sub_image_2d_typed(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.FLOAT, px[1..5])
+ assert(ctx.get_error() == gl.NO_ERROR)
+ if ctx.get_extension("EXT_color_buffer_float"):
+  px[2] = 0.0
+  ctx.read_pixels_typed(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px[1..5])
+  assert(px[0] == 9.0 && px[2] == -0.5 && px[5] == 9.0 && ctx.get_error() == gl.NO_ERROR)
+
+ // Integer readback works without float attachment support.
+ tex = ctx.create_texture()
+ ctx.bind_texture(gl.TEXTURE_3D, tex)
+ src word[10] = [7,0xffff_ffff,1,2,3,4,5,6,7,8]
+ ctx.tex_image_3d_typed(gl.TEXTURE_3D, 0, gl.RGBA32UI, 2, 1, 1, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, src[1..9])
+ ctx.tex_sub_image_3d_typed(gl.TEXTURE_3D, 0, 1, 0, 0, 1, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, src[1..5])
+ ctx.framebuffer_texture_layer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex, 0, 0)
+ dst word[10]
+ ctx.read_pixels_typed(0, 0, 2, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, dst[1..9])
+ assert(dst[0] == 0 && dst[9] == 0 && ctx.get_error() == gl.NO_ERROR)
+ for i in 1..5: assert(dst[i] == src[i] && dst[i+4] == src[i])
+ ctx.delete_texture(tex)
+
 const FRAGMENT = "#version 300 es\nprecision highp float;uniform vec4 tint;out vec4 color;void main(){color=tint;}"
 
 set_tint(ctx webgl.Context, program webgl.Program) uses io alloc:
@@ -195,7 +220,7 @@ main() uses io alloc state:
  assert(px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255)
  tex = ctx.create_texture()
  ctx.bind_texture(gl.TEXTURE_2D, tex)
- ctx.tex_image_2d(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, px[..])
+ ctx.tex_image_2d(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, [0,0,255,255])
  fb = ctx.create_framebuffer()
  ctx.bind_framebuffer(gl.FRAMEBUFFER, fb)
  ctx.framebuffer_texture_2d(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
@@ -204,6 +229,7 @@ main() uses io alloc state:
  ctx.read_pixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px[..])
  assert(px[2] == 255)
  check_texture_source(ctx)
+ check_pixel_slices(ctx)
  ctx.delete_framebuffer(fb)
  ctx.delete_texture(tex)
  ctx.delete_vertex_array(vao)

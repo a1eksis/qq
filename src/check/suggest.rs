@@ -1,6 +1,6 @@
 // Scope-aware spelling suggestions are offered for review, never applied by --fix.
 use super::collect::Checker;
-use super::fx::FnCtx;
+use super::fx::{FnCtx, NO_TY};
 use super::*;
 
 fn near(a: &str, b: &str) -> bool {
@@ -134,6 +134,26 @@ impl Checker<'_> {
         }
         let kind = if call { "function" } else if module.is_some() { "symbol" } else { "identifier" };
         choice.report(self, "E108", span, format!("undefined {kind} '{name}'"));
+    }
+
+    pub(super) fn check_map_key(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> bool {
+        if args.len() != 2 || super::safety_util::std_short_name(self.mod_meta(), tmpl_mod) != Some("map")
+            || !matches!(name, "Map" | "new" | "with_cap" | "new_keyed" | "new_random")
+        { return true; }
+        let k = args[0];
+        if k == self.types.error || k == NO_TY { return true; }
+        let ok = match *self.types.get(k) {
+            Ty::Str | Ty::Bool | Ty::Int { .. } => true,
+            Ty::Enum(eid) => !self.types.enums[eid.0 as usize].is_tagged,
+            _ => false,
+        };
+        if !ok && report {
+            self.diags.error("E116", span, format!(
+                "map.Map key type '{}' is not supported: keys must be 'str', integer, 'bool', or a plain enum (use 'std/owned_map.OwnedStrMap<V>' for owned string keys)",
+                self.types.display(k)
+            ));
+        }
+        ok
     }
 
     pub(super) fn index_hint(&self, bt: TyId) -> &'static str {

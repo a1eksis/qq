@@ -303,7 +303,7 @@ impl Checker<'_> {
                 let elem = self.stmt_var_ty.get(&sid).copied();
                 if let Some(et) = elem {
                     self.check_const_for(arena, *iter, et, span, sum, sc);
-                    if sum.is_move_ty(&self.types, et) { self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for'; index with '&' instead".into()); }
+                    if sum.is_move_ty(&self.types, et) { self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for' (use '.iter_ref()' to borrow, '.into_iter()' to consume, or index with '&')".into()); }
                 }
                 let mark = sc.iter_owners.len();
                 let iown = self.element_owners(arena, *iter, elem, sum, sc, st);

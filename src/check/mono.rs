@@ -211,6 +211,7 @@ impl Checker<'_> {
     pub(super) fn instantiate_struct(&mut self, arena: &Arena, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<StructId> {
         let tmpl = self.generic_structs[tmpl_mod][name].clone();
         let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
+        if !self.check_map_key(tmpl_mod, name, &args, span, report) { return None; }
         let key = (tmpl_mod, name.to_string(), args.clone());
         if let Some(&sid) = self.mono_structs.get(&key) { return Some(sid); }
         if !self.check_mono_limit(&args, span, report) { return None; }
@@ -246,6 +247,7 @@ impl Checker<'_> {
     pub(super) fn instantiate_fn(&mut self, arena: &Arena, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<FnId> {
         let tmpl = self.generic_fns[tmpl_mod][name].clone();
         let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
+        if !self.check_map_key(tmpl_mod, name, &args, span, report) { return None; }
         let key = (tmpl_mod, name.to_string(), args.clone());
         if let Some(&fid) = self.mono_fns.get(&key) { return Some(fid); }
         if !self.check_mono_limit(&args, span, report) { return None; }

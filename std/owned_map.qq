@@ -10,14 +10,14 @@ const _UMAX = 0xffff_ffff_ffff_ffff
 const _SIP_K0 = 0x736f_6d65_7073_6575
 const _SIP_K1 = 0x646f_7261_6e64_6f6d
 
-struct _Ent<V>:
+struct _KeyMeta:
  off, len, hash uint
- val V
 
 /// Hash map owning copied string keys in a contiguous arena pool paired with dense values.
 struct OwnedStrMap<V>:
  _pool str.Buf
- _ents vec.Vec<_Ent<V>>
+ _keys vec.Vec<_KeyMeta>
+ _vals vec.Vec<V>
  _slots vec.Vec<uint>
  _k0, _k1, _dead uint
 
@@ -28,16 +28,29 @@ struct Iter<V>:
 
 /// Advances to the next `(key, const *V)` pair, or returns `none` when exhausted.
 Iter<V>.next() ?(str, const *V):
- if _i >= _m._ents.len: return none
+ if _i >= _m._keys.len: return none
  idx = _i; _i++
  (_m.key_at(idx), _m.val_at(idx))
+
+/// Owning draining iterator over `(str.Buf, V)` entries in dense storage order.
+struct IntoIter<V>:
+ _pool str.Buf
+ _keys vec.VecIntoIter<_KeyMeta>
+ _vals vec.VecIntoIter<V>
+
+/// Moves out the next `(str.Buf, V)` pair, or returns `none` when exhausted.
+IntoIter<V>.next() ?(str.Buf, V) uses alloc:
+ km = _keys.next() else return none
+ v = _vals.next() else return none
+ k = if km.len == 0: str.buf_new() else: str.buf_from(_pool.as_str()[km.off..km.off + km.len])
+ (k, v)
 
 _eq_key(ps str, off, n uint, k str) bool: n == k.len && (n == 0 || ps[off..off + n] == k)
 
 /// Creates an empty `OwnedStrMap<V>` without allocating, using ASLR-mixed SipHash-1-3 keys.
 new<V>() OwnedStrMap<V>:
  sd = map.mix_seed("")
- OwnedStrMap<V>{_pool=str.buf_new() _ents=vec.new<_Ent<V>>() _slots=vec.new<uint>() _k0=_SIP_K0 ^ sd _k1=_SIP_K1 ^ (sd * 0x9e37_79b9_7f4a_7c15)}
+ OwnedStrMap<V>{_pool=str.buf_new() _keys=vec.new<_KeyMeta>() _vals=vec.new<V>() _slots=vec.new<uint>() _k0=_SIP_K0 ^ sd _k1=_SIP_K1 ^ (sd * 0x9e37_79b9_7f4a_7c15)}
 
 /// Creates an empty `OwnedStrMap<V>` with capacity reserved for at least `cap` entries.
 with_cap<V>(cap uint) OwnedStrMap<V> uses alloc:
@@ -47,7 +60,7 @@ with_cap<V>(cap uint) OwnedStrMap<V> uses alloc:
 
 /// Creates an empty `OwnedStrMap<V>` using keyed SipHash-1-3 with `(k0, k1)`.
 new_keyed<V>(k0, k1 uint) OwnedStrMap<V>:
- OwnedStrMap<V>{_pool=str.buf_new() _ents=vec.new<_Ent<V>>() _slots=vec.new<uint>() _k0=k0 _k1=k1}
+ OwnedStrMap<V>{_pool=str.buf_new() _keys=vec.new<_KeyMeta>() _vals=vec.new<V>() _slots=vec.new<uint>() _k0=k0 _k1=k1}
 
 /// Creates an empty `OwnedStrMap<V>` keyed with OS cryptographic randomness. Fails `rand` on RNG error.
 new_random<V>() OwnedStrMap<V>!rand uses io:
@@ -56,46 +69,81 @@ new_random<V>() OwnedStrMap<V>!rand uses io:
  new_keyed<V>(k0, k1)
 
 /// Returns the number of live entries in the map.
-OwnedStrMap<V>.len() uint: _ents.len
+OwnedStrMap<V>.len() uint: _keys.len
 /// Returns `true` when the map contains no entries.
-OwnedStrMap<V>.is_empty() bool: _ents.len == 0
+OwnedStrMap<V>.is_empty() bool: _keys.len == 0
 
 /// Borrows the key at dense index `i` (`0 <= i < len()`). Preserves insertion order unless `remove` is called.
 OwnedStrMap<V>.key_at(i uint) str:
- assert(i < _ents.len)
- e = &_ents[i]
+ assert(i < _keys.len)
+ e = &_keys[i]
  if e.len == 0: "" else: _pool.as_str()[e.off..e.off + e.len]
 
 /// Borrows the value at dense index `i` read-only (`0 <= i < len()`).
 OwnedStrMap<V>.val_at(i uint) const *V:
- assert(i < _ents.len)
- &_ents[i].val
+ assert(i < _vals.len)
+ &_vals[i]
 
 /// Mutably borrows the value at dense index `i` (`0 <= i < len()`).
 OwnedStrMap<V>.val_mut_at(i uint) *V:
- assert(i < _ents.len)
- &_ents[i].val
+ assert(i < _vals.len)
+ &_vals[i]
 
 /// Returns a zero-alloc borrowing iterator over `(str, const *V)` entries. Keep the map unchanged during iteration.
 OwnedStrMap<V>.iter() Iter<V>: Iter<V>{_m=self _i=0}
+
+/// Empties the map and returns an owning iterator over `(str.Buf, V)` entries. Drops unconsumed entries on close.
+OwnedStrMap<V>.into_iter() IntoIter<V>:
+ for i.._slots.len: _slots[i] = 0
+ _dead = 0
+ p = _pool.take()
+ ks = _keys.into_iter()
+ vs = _vals.into_iter()
+ IntoIter<V>{_pool=p _keys=ks _vals=vs}
+
+/// Moves all live `(str.Buf, V)` entries into a `Vec<(str.Buf, V)>` and empties the map.
+OwnedStrMap<V>.into_entries() vec.Vec<(str.Buf, V)> uses alloc:
+ out = vec.with_cap<(str.Buf, V)>(_keys.len)
+ for i.._slots.len: _slots[i] = 0
+ _dead = 0
+ p = _pool.take()
+ ks = _keys.into_iter()
+ vs = _vals.into_iter()
+ while ks.next() as km:
+  v = vs.next() else break
+  k = if km.len == 0: str.buf_new() else: str.buf_from(p.as_str()[km.off..km.off + km.len])
+  out.push((k, v))
+ out
+
+/// Returns an independent copy of the map (non-owning `V` only).
+OwnedStrMap<V>.clone() OwnedStrMap<V> uses alloc:
+ if V.has_close { assert(false); return new<V>() }
+ else:
+  nk = vec.with_cap<_KeyMeta>(_keys.len); nk.extend_slice(_keys[..])
+  nv = vec.with_cap<V>(_vals.len); nv.extend_slice(_vals[..])
+  ns = vec.with_cap<uint>(_slots.len); ns.extend_slice(_slots[..])
+  OwnedStrMap<V>{
+   _pool=if _pool.len == 0: str.buf_new() else: str.buf_from(_pool.as_str())
+   _keys=nk _vals=nv _slots=ns _k0=_k0 _k1=_k1 _dead=_dead
+  }
 
 OwnedStrMap<V>._rehash(nc uint) uses alloc:
  if nc > map_hash.MAX_CAP: vec.oom()
  _slots.reset_zeros(nc)
  mask = nc - 1
- for i.._ents.len:
-  p = _ents[i].hash & mask
+ for i.._keys.len:
+  p = _keys[i].hash & mask
   while _slots[p] != 0: p = (p + 1) & mask
   _slots[p] = i + 1
 
 _replace<T>(dst *T,v T) { drop_val(dst); *dst=v }
 
 OwnedStrMap<V>._compact() uses alloc:
- if _ents.len == 0 { _pool.clear(); _dead = 0; return }
+ if _keys.len == 0 { _pool.clear(); _dead = 0; return }
  live = if _pool.len > _dead: _pool.len - _dead else: 0
  np = str.buf_with_cap(live)
- for i.._ents.len:
-  e = &_ents[i]
+ for i.._keys.len:
+  e = &_keys[i]
   noff = np.len
   if e.len > 0: np.push(_pool.as_str()[e.off..e.off + e.len])
   e.off = noff
@@ -105,22 +153,22 @@ OwnedStrMap<V>._compact() uses alloc:
 /// Ensures space for at least `extra` additional entries without rehashing.
 OwnedStrMap<V>.reserve(extra uint) uses alloc:
  if extra == 0: return
- if extra > _UMAX - _ents.len: vec.oom()
- need = _ents.len + extra
- _ents.reserve(extra)
+ if extra > _UMAX - _keys.len: vec.oom()
+ need = _keys.len + extra
+ _keys.reserve(extra); _vals.reserve(extra)
  nc = map_hash.cap_for(need, 2)
  if nc == _UMAX: vec.oom()
  if nc > _slots.len: _rehash(nc)
 
 OwnedStrMap<V>._find(k str) uint:
  n = _slots.len
- if n == 0 || _ents.len == 0: return _UMAX
+ if n == 0 || _keys.len == 0: return _UMAX
  h = map.siphash13(_k0, _k1, k); mask = n - 1; p = h & mask
  ps = _pool.as_str()
  while true:
   sv = _slots[p]
   if sv == 0: return _UMAX
-  idx = sv - 1; e = &_ents[idx]
+  idx = sv - 1; e = &_keys[idx]
   if e.hash == h && _eq_key(ps, e.off, e.len, k): return idx
   p = (p + 1) & mask
  _UMAX
@@ -133,25 +181,26 @@ OwnedStrMap<V>.get(k str) ?V:
  if V.has_close { assert(false); return none }
  else:
   idx = _find(k)
-  if idx == _UMAX: none else: _ents[idx].val
+  if idx == _UMAX: none else: _vals[idx]
 
 /// Borrows the value for `k` read-only, or returns `none` if absent.
 OwnedStrMap<V>.get_ref(k str) ?const *V:
  idx = _find(k)
- if idx == _UMAX: none else: &_ents[idx].val
+ if idx == _UMAX: none else: &_vals[idx]
 
 /// Mutably borrows the value for `k`, or returns `none` if absent.
 OwnedStrMap<V>.get_mut(k str) ?*V:
  idx = _find(k)
- if idx == _UMAX: none else: &_ents[idx].val
+ if idx == _UMAX: none else: &_vals[idx]
 
 OwnedStrMap<V>._insert_new(k str, h, slot uint, v V) uint uses alloc:
  if _dead >= 1024 && _dead * 2 >= _pool.len: _compact()
  off = _pool.len
  if k.len > 0: _pool.push(k)
- idx = _ents.len
- _ents.push(_Ent<V>{=off len=k.len hash=h val=v})
- if _ents.len * 4 >= _slots.len * 3:
+ idx = _keys.len
+ _keys.push(_KeyMeta{=off len=k.len hash=h})
+ _vals.push(v)
+ if _keys.len * 4 >= _slots.len * 3:
   if _slots.len >= map_hash.MAX_CAP: vec.oom()
   _rehash(_slots.len * 2)
  else: _slots[slot] = idx + 1
@@ -165,8 +214,8 @@ OwnedStrMap<V>.set(k str, v V) uses alloc:
  while true:
   sv = _slots[p]
   if sv == 0 { _ = _insert_new(k, h, p, v); return }
-  idx = sv - 1; e = &_ents[idx]
-  if e.hash == h && _eq_key(ps, e.off, e.len, k) { _replace(&e.val,v); return }
+  idx = sv - 1; e = &_keys[idx]
+  if e.hash == h && _eq_key(ps, e.off, e.len, k) { _replace(&_vals[idx],v); return }
   p = (p + 1) & mask
 
 /// Returns `*V` for `k`, inserting `def` (and copying `k`) only if `k` is absent. Drops unused `def` on hit.
@@ -178,51 +227,52 @@ OwnedStrMap<V>.get_or_put(k str, def V) *V uses alloc:
   sv = _slots[p]
   if sv == 0:
    idx = _insert_new(k, h, p, def)
-   return &_ents[idx].val
-  idx = sv - 1; e = &_ents[idx]
-  if e.hash == h && _eq_key(ps, e.off, e.len, k): return &_ents[idx].val
+   return &_vals[idx]
+  idx = sv - 1; e = &_keys[idx]
+  if e.hash == h && _eq_key(ps, e.off, e.len, k): return &_vals[idx]
   p = (p + 1) & mask
- assert(false); &_ents[0].val
+ assert(false); &_vals[0]
 
 /// Removes `k` using tombstone-free backward shift, dropping its value. Removal can reorder dense indices.
 OwnedStrMap<V>.remove(k str) bool:
  n = _slots.len
- if n == 0 || _ents.len == 0: return false
+ if n == 0 || _keys.len == 0: return false
  h = map.siphash13(_k0, _k1, k); mask = n - 1; p = h & mask
  ps = _pool.as_str()
  while true:
   sv = _slots[p]
   if sv == 0: return false
-  idx = sv - 1; e = &_ents[idx]
+  idx = sv - 1; e = &_keys[idx]
   if e.hash == h && _eq_key(ps, e.off, e.len, k):
    _dead += e.len
    hole = p; j = (p + 1) & mask
    while true:
     jv = _slots[j]
     if jv == 0: break
-    ideal = _ents[jv - 1].hash & mask
+    ideal = _keys[jv - 1].hash & mask
     if ((j - ideal) & mask) >= ((j - hole) & mask) { _slots[hole] = jv; hole = j }
     j = (j + 1) & mask
    _slots[hole] = 0
-   last_idx = _ents.len - 1
-   _ = _ents.swap_remove(idx)
+   last_idx = _keys.len - 1
+   _ = _keys.swap_remove(idx)
+   _ = _vals.swap_remove(idx)
    if idx < last_idx:
-    q = _ents[idx].hash & mask
+    q = _keys[idx].hash & mask
     while _slots[q] != last_idx + 1: q = (q + 1) & mask
     _slots[q] = idx + 1
-   if _ents.len == 0 { _pool.clear(); _dead = 0 }
+   if _keys.len == 0 { _pool.clear(); _dead = 0 }
    return true
   p = (p + 1) & mask
  false
 
 /// Drops all live entries while retaining allocated storage for reuse.
 OwnedStrMap<V>.clear():
- _pool.clear(); _ents.clear(); _dead = 0
+ _pool.clear(); _keys.clear(); _vals.clear(); _dead = 0
  for i.._slots.len: _slots[i] = 0
 
 /// Drops all live entries, frees all storage, and resets the map to empty.
 OwnedStrMap<V>.close() uses alloc:
- _pool.close(); _ents.close(); _slots.close(); _dead = 0
+ _pool.close(); _keys.close(); _vals.close(); _slots.close(); _dead = 0
 
 struct _Zst:
 struct _Stat: hits uint, sum int
@@ -307,3 +357,24 @@ test "OwnedStrMap with owning values (Buf, Vec, nested map)":
  nm.get_or_put("outer", new<uint>()).set("inner", 123)
  if sub = nm.get_ref("outer"): assert((sub.get("inner") ?? 0) == 123)
  else: assert(false)
+
+test "OwnedStrMap into_iter, into_entries, and clone":
+ m = new<uint>()
+ m.set("a", 10); m.set("", 20); m.set("b", 30)
+ c = m.clone()
+ m.set("a", 99); m.set("c", 40)
+ assert(c.len() == 3 && (c.get("a") ?? 0) == 10 && (c.get("") ?? 0) == 20 && (c.get("b") ?? 0) == 30 && !c.has("c"))
+ es = c.into_entries()
+ assert(c.is_empty() && es.len == 3)
+ sum = 0
+ for p in es.into_iter(): sum += p.0.len + p.1
+ assert(sum == 62)
+ // Owning values: full drain and early break drop unconsumed entries.
+ bm = new<str.Buf>()
+ bm.set("k1", str.buf_from("v1")); bm.set("k2", str.buf_from("v2")); bm.set("k3", str.buf_from("v3"))
+ cnt = 0
+ for k, v in bm.into_iter() { assert(k.len == 2 && v.len == 2); cnt++ }
+ assert(cnt == 3 && bm.is_empty())
+ bm.set("x", str.buf_from("1")); bm.set("y", str.buf_from("2")); bm.set("z", str.buf_from("3"))
+ for k, v in bm.into_iter() { _ = k; _ = v; break }
+ assert(bm.is_empty())

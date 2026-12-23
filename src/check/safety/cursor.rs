@@ -153,6 +153,8 @@ impl Checker<'_> {
         let si = &self.types.structs[sid.0 as usize];
         let (sm, fnm) = (super::super::safety_util::std_short_name(self.mod_meta(), si.module), self.fns[func.0 as usize].name.as_str());
         (sm == Some("map") && matches!(fnm, "clone" | "entries" | "into_entries" | "into_iter") && (si.name == "StrMap" || si.generic_origin.as_ref().is_some_and(|o| o.1 == "Map")))
+            || (sm == Some("owned_map") && matches!(fnm, "clone" | "into_entries" | "into_iter") && si.generic_origin.as_ref().is_some_and(|o| o.1 == "OwnedStrMap"))
+            || (sm == Some("owned_map") && fnm == "next" && si.generic_origin.as_ref().is_some_and(|o| o.1 == "IntoIter"))
             || (sm == Some("vec") && ((matches!(fnm, "into_iter" | "take") && si.generic_origin.as_ref().is_some_and(|o| o.1 == "Vec")) || (fnm == "next" && si.generic_origin.as_ref().is_some_and(|o| o.1 == "VecIntoIter"))))
             || (sm == Some("map_iter") && fnm == "next" && (si.name == "StrMapIter" || si.generic_origin.as_ref().is_some_and(|o| matches!(o.1.as_str(), "MapIter" | "MapRefIter" | "MapIntoIter"))))
             || (sm == Some("str") && fnm == "next" && matches!(si.name.as_str(), "Lines" | "SplitByte" | "Split"))

@@ -252,4 +252,25 @@ main() uses alloc:
          "_may(x uint) uint!bad { if x == 0: fail bad; x }\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_may)\n", selfhost_strict=True),
     Case("f035_fn_to_closure_default_arity_e116", "temporal", "check", "err:E116",
          "_add(a uint, b uint = 1) uint: a + b\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_add)\n", selfhost_strict=True),
+    # F-037: Map<K, V> rejects unsupported key types at the caller site with OwnedStrMap hint
+    Case("f037_map_buf_key_e116", "temporal", "check", "err:E116",
+         "import std/map\nimport std/str\nmain() uses alloc { m = map.new<Buf, uint>(); m.set(str.buf_from(\"a\"), 1) }\n",
+         must_contain=("OwnedStrMap",), selfhost_strict=True),
+    Case("f037_map_struct_key_e116", "temporal", "check", "err:E116",
+         "import std/map\nstruct Pt: x, y uint\nmain() uses alloc { m = map.with_cap<Pt, uint>(4); _ = m }\n",
+         must_contain=("not supported", "OwnedStrMap"), selfhost_strict=True),
+    # F-038: for-in on owning Vec element suggests .iter_ref() and .into_iter()
+    Case("f038_for_owning_vec_hint_e123", "temporal", "check", "err:E123",
+         _HDR + "f() uses alloc { xs Vec<Buf> = [str.buf_from(\"a\")]; for x in xs { _ = x } }\n",
+         must_contain=(".iter_ref()", ".into_iter()"), selfhost_strict=True),
+    # F-039: OwnedStrMap.into_iter / into_entries / clone and Map.get_or_put soundness & runtime
+    Case("f039_owned_map_str_into_iter_escape_e122", "temporal", "check", "err:E122",
+         "import std/owned_map\n" + _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); m = owned_map.new<str>(); m.set(\"k\", b.as_str()); for _, s in m.into_iter() { return s }; \"\" }\n",
+         selfhost_strict=True),
+    Case("f039_owned_map_clone_view_inval_e130", "temporal", "check", "err:E130",
+         "import std/owned_map\n" + _HDR + "f() uses alloc { b = str.buf_from(\"hi\"); m = owned_map.new<str>(); m.set(\"k\", b.as_str()); c = m.clone(); b.push(\"!\"); _ = c.get(\"k\") }\n",
+         selfhost_strict=True),
+    Case("f039_map_get_or_put_ptr_inval_e130", "temporal", "check", "err:E130",
+         "import std/map\nf() uses alloc { m = map.new<uint, uint>(); p = m.get_or_put(1, 2); m.set(2, 3); *p = 9 }\n",
+         selfhost_strict=True),
 ]

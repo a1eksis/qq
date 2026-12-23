@@ -92,26 +92,67 @@ value_end(s str,i,end uint) ?uint:
 
 pkg put(dst []byte,o uint,s str) uint:
  n=s.len
- if o<=dst.len&&n<=dst.len-o { d=dst[o..o+n]; i=0; if d.len==n { while n-i>=8 { d[i]=s[i]; d[i+1]=s[i+1]; d[i+2]=s[i+2]; d[i+3]=s[i+3]; d[i+4]=s[i+4]; d[i+5]=s[i+5]; d[i+6]=s[i+6]; d[i+7]=s[i+7]; i+=8 }; while i<n { d[i]=s[i]; i++ } } }
+ if o<=dst.len&&n<=dst.len-o:
+  d=dst[o..o+n]; i=0
+  if d.len==n:
+   while n-i>=8:
+    d[i]=s[i]; d[i+1]=s[i+1]; d[i+2]=s[i+2]; d[i+3]=s[i+3]
+    d[i+4]=s[i+4]; d[i+5]=s[i+5]; d[i+6]=s[i+6]; d[i+7]=s[i+7]; i+=8
+   while i<n { d[i]=s[i]; i++ }
  o+n
 
 pkg put_u64(dst []byte,o,v uint) uint { db byte[20]; put(dst,o,str.fmt_u64(v,db[..])) }
-pkg push_extra(b *str.Buf,eh str) uses alloc { if eh.len==0: return; b.push(eh); if !str.ends_with(eh,"\r\n"): b.push("\r\n") }
-pkg push_host(rb *str.Buf,host str,port uint,def_port uint = 80) uses alloc { rb.push("Host: "); if str.contains(host,":")&&host[0]!='[' { rb.push_byte('['); rb.push(host); rb.push_byte(']') } else: rb.push(host); if port!=def_port { rb.push_byte(':'); rb.push_u64(port) }; rb.push("\r\n") }
-pkg ct_hdr(ct str) str.Buf!badhttp uses alloc { clean(ct,false) else badhttp; hb=str.buf_new(); if ct.len>0 { hb.reserve(16+ct.len); hb.push("Content-Type: "); hb.push(ct); hb.push("\r\n") }; hb }
+pkg push_extra(b *str.Buf,eh str) uses alloc:
+ if eh.len==0: return
+ b.push(eh)
+ if !str.ends_with(eh,"\r\n"): b.push("\r\n")
+
+pkg push_host(rb *str.Buf,host str,port uint,def_port uint = 80) uses alloc:
+ rb.push("Host: ")
+ if str.contains(host,":")&&host[0]!='[' { rb.push_byte('['); rb.push(host); rb.push_byte(']') }
+ else: rb.push(host)
+ if port!=def_port { rb.push_byte(':'); rb.push_u64(port) }
+ rb.push("\r\n")
+
+pkg ct_hdr(ct str) str.Buf!badhttp uses alloc:
+ clean(ct,false) else badhttp
+ hb=str.buf_new()
+ if ct.len>0 { hb.reserve(16+ct.len); hb.push("Content-Type: "); hb.push(ct); hb.push("\r\n") }
+ hb
 
 pkg write_chunk_deadline(c *net.TcpStream,data str,dl uint)!net uses alloc io net:
  if data.len==0: return
- if data.len>65536 { b=str.buf_with_cap(24); b.push_hex(data.len); b.push("\r\n"); _=c.write_str_deadline(b.as_str(),dl)?; _=c.write_str_deadline(data,dl)?; _=c.write_str_deadline("\r\n",dl)?; return }
- b=str.buf_with_cap(data.len+20); b.push_hex(data.len); b.push("\r\n"); b.push(data); b.push("\r\n"); _=c.write_str_deadline(b.as_str(),dl)?
+ if data.len>65536:
+  b=str.buf_with_cap(24); b.push_hex(data.len); b.push("\r\n")
+  _=c.write_str_deadline(b.as_str(),dl)?; _=c.write_str_deadline(data,dl)?
+  _=c.write_str_deadline("\r\n",dl)?; return
+ b=str.buf_with_cap(data.len+20); b.push_hex(data.len); b.push("\r\n")
+ b.push(data); b.push("\r\n"); _=c.write_str_deadline(b.as_str(),dl)?
 
-pkg write_resp_small(c *net.TcpStream,status uint,status_s,ct,body str,no_body bool,dl uint)!net uses io net:
+pkg write_resp_small(c *net.TcpStream,status uint,status_s,ct,body str,no_body bool,
+ dl uint,keep_alive bool=false)!net uses io net:
  sbuf byte[2048]
- o=if status==200: put(sbuf[..],0,"HTTP/1.1 200 OK\r\n") else { o0=put(sbuf[..],0,"HTTP/1.1 "); o0=put_u64(sbuf[..],o0,status); o0=put(sbuf[..],o0," "); o0=put(sbuf[..],o0,status_s); put(sbuf[..],o0,"\r\n") }
+ o=0
+ if status==200: o=put(sbuf[..],0,"HTTP/1.1 200 OK\r\n")
+ else:
+  o=put(sbuf[..],0,"HTTP/1.1 "); o=put_u64(sbuf[..],o,status)
+  o=put(sbuf[..],o," "); o=put(sbuf[..],o,status_s); o=put(sbuf[..],o,"\r\n")
  if ct.len>0 { o=put(sbuf[..],o,"Content-Type: "); o=put(sbuf[..],o,ct); o=put(sbuf[..],o,"\r\n") }
  if !no_body { o=put(sbuf[..],o,"Content-Length: "); o=put_u64(sbuf[..],o,body.len); o=put(sbuf[..],o,"\r\n") }
- o=put(sbuf[..],o,"Connection: close\r\n\r\n"); if body.len>0 { o=put(sbuf[..],o,body) }
+ o=put(sbuf[..],o,if keep_alive: "Connection: keep-alive\r\n\r\n" else: "Connection: close\r\n\r\n")
+ if body.len>0 { o=put(sbuf[..],o,body) }
  _=c.write_str_deadline(sbuf[..o] as str,dl)?
+
+pkg put_small_req(dst []byte, method, host str, port uint, path str) ?uint:
+ if port == 0 || port > 65535 || (token(method, 0, method.len) ?? 0) != method.len: return none
+ if !clean(path, true): return none
+ o = put(dst, 0, method); o = put(dst, o, " ")
+ o = put(dst, o, path); o = put(dst, o, " HTTP/1.1\r\nHost: ")
+ if str.contains(host, ":") && host[0] != '[':
+  o = put(dst, o, "["); o = put(dst, o, host); o = put(dst, o, "]")
+ else: o = put(dst, o, host)
+ if port != 80 { o = put(dst, o, ":"); o = put_u64(dst, o, port) }
+ put(dst, o, "\r\nConnection: close\r\n\r\n")
 
 _version_part(s str,pos *uint) ?uint:
  i=*pos
@@ -137,7 +178,7 @@ _version_at_least_8_4(s str) bool:
  if p<s.len&&!(s[p] in ' ','\t','\r','\n'): return false
  major>8||(major==8&&minor>=4)
 
-// cmd.exe expands percent expressions even inside quotes; quotes and newlines can
+// cmd.exe expands percent expressions even inside quotes. Quotes and newlines can
 // also break the quoted redirection target. Delayed exclamation expansion is disabled.
 _cmd_path_safe(path str) bool:
  if path.len==0: return false
@@ -173,7 +214,9 @@ pkg https_get(address str,max_body,timeout_s uint) str.Buf!io|fetch|limit uses n
  file=fs.create_excl(path.as_str()) !_: fail io
  file.close(); defer _=fs.remove(path.as_str())
  cap=max_body; cap min=0x7fff_ffff_ffff_ffff; cap max=1; size=f"{cap}"; secs=f"{timeout_s}"
- cmd str[17]=["curl","-q","-fsSLg","--proto","=https","--proto-redir","=https","--max-redirs","8","--max-time",secs.as_str(),"--max-filesize",size.as_str(),"-o",path.as_str(),"--",address]
+ cmd str[17]=["curl","-q","-fsSLg","--proto","=https","--proto-redir","=https",
+  "--max-redirs","8","--max-time",secs.as_str(),"--max-filesize",size.as_str(),
+  "-o",path.as_str(),"--",address]
  rc=os.exec(cmd[..]); if rc==63: fail limit
  rc==0 else fetch
  fs.size(path.as_str())?<=max_body else limit

@@ -1,0 +1,343 @@
+/// HTTP/1.1 framing, chunked transfer, security hardening, and loopback tests.
+import std/ed25519
+import std/http
+import std/http_wire
+import std/net
+import std/str
+import std/sync
+import std/tls13
+import std/tls_net
+
+_hdr_csv(rq const *http.Req) str.Buf uses alloc:
+ ob = str.buf_new(); rs = rq.raw.as_str()
+ for i, h in rq.headers:
+  if i > 0: ob.push_byte(',')
+  ob.push(rs[h.name_off..h.name_off + h.name_len])
+ ob
+
+_srv_fn(arg uint):
+ a = arg as *uint; sv = a[0] as *http.Server
+ for _..11:
+  c = sv.accept() !_: return
+  rq = http.read_req_timeout(&c, 4096, 5000) !_: return
+  m = rq.method(); p = rq.path()
+  if m == "GET" && p == "/hi": http.write_resp_timeout(&c, 200, "text/plain", "pong", 5000) !_: {}
+  elif m == "HEAD" && p == "/hi": http.write_resp_ex(&c, 200, "X-Head: 1\r\n", "") !_: {}
+  elif m == "POST" && p == "/echo": http.write_resp(&c, 201, "application/json", rq.body()) !_: {}
+  elif m == "GET" && p == "/ch":
+   http.write_resp_ex(&c, 200, "Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n", "") !_: {}
+   http.write_chunk(&c, "hel") !_: {}; http.write_chunk(&c, "") !_: {}
+   http.write_chunk(&c, "lo") !_: {}; http.write_chunk_end(&c) !_: {}
+  elif m == "DELETE" && p == "/x": http.write_resp(&c, 204, "", "") !_: {}
+  elif m == "GET" && p == "/304": http.write_resp(&c, 304, "", "") !_: {}
+  elif m == "GET" && p == "/101": http.write_resp_ex(&c, 101, "Upgrade: websocket\r\n", "") !_: {}
+  elif m == "GET" && p == "/100":
+   _ = c.write_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n") !_: 0
+   http.write_resp(&c, 200, "text/plain", "after1xx") !_: {}
+  elif m == "GET" && p == "/100x9":
+   for _..9: _ = c.write_str("HTTP/1.1 100 Continue\r\n\r\n") !_: 0
+  elif p == "/ord":
+   ob = _hdr_csv(&rq); if rq.body().len > 0: ob.push(f"|{rq.body()}")
+   http.write_resp(&c, 200, "text/plain", ob.as_str()) !_: {}
+ store(a[1] as *uint, 1)
+
+_resp_err(src str, lim uint) uint uses alloc:
+ b = str.buf_from(src)
+ _ = http.parse_resp_buf(b, lim) !badhttp: return 1 !limit: return 2
+ 0
+
+_req_buf_err(src str, lim uint) uint uses alloc:
+ b = str.buf_from(src)
+ _ = http.parse_req_buf(b, lim) !badhttp: return 1 !limit: return 2
+ 0
+
+_req_err(path, eh str) uint uses alloc io net:
+ _ = http.request("GET", "127.0.0.1", 1, path, eh, "", 64) !badhttp: return 1 !_: return 9
+ 0
+
+_to_err(ms int) uint uses alloc io net:
+ _ = http.request_timeout("GET", "127.0.0.1", 1, "/", "", "", 64, ms) !badhttp: return 1 !_: return 9
+ 0
+
+test "http framing, 1xx interim, chunked TE, and into_body":
+ for bad in [
+  "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+  "HTTP/1.1 103 Hints\r\nTransfer-Encoding: chunked\r\n\r\n",
+  "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 0\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: x\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;x=\"open\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n",
+  "HTTP/1.1 204 No Content\r\n\r\nx",
+  "HTTP/1.1 304 Not Modified\r\n\r\nx",
+ ]: assert(_resp_err(bad, 10) == 1)
+ assert(_req_buf_err("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 0) == 1)
+ ib = str.buf_from("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")
+ ib.push("HTTP/1.1 200 OK\r\nX-Empty:\r\nX-Sp:   \r\nContent-Length: 2\r\n\r\nhi")
+ ir = http.parse_resp_buf(ib, 16)?
+ assert(ir.status == 200 && ir.body() == "hi")
+ assert((ir.header("x-empty") ?? "!") == "" && (ir.header("x-sp") ?? "!") == "")
+ b9 = str.buf_new()
+ for _..9: b9.push("HTTP/1.1 100 Continue\r\n\r\n")
+ b9.push("HTTP/1.1 200 OK\r\n\r\n")
+ assert(_resp_err(b9.as_str(), 0) == 1)
+ mb = str.buf_from("HTTP/1.1 103 Hints\r\nX-Early: ignored\r\n\r\nHTTP/1.1 200 OK\r\nX-Final: yes\r\n")
+ mb.push("Transfer-Encoding: chunked\r\n\r\n5 ; x = \"a\\\"b\" ; flag\r\nhello\r\n0\r\nX-Tr: ok\r\n\r\n")
+ msg = mb.as_str()
+ assert(_resp_err(msg, 4) == 2)
+ r = http.parse_resp_buf(str.buf_from(msg), 5)?
+ assert(r.status == 200 && r.body() == "hello" && r.headers.len == 2)
+ assert(r.header("X-Early") == none && (r.header("X-Final") ?? "") == "yes")
+ p = r.raw.ptr as uint
+ payload = r.into_body()
+ assert(payload == "hello" && (payload.ptr as uint) == p)
+
+test "http parser, security hardening, and loopback":
+ rpb = str.buf_from("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n")
+ rpb.push("Content-Length: 5\r\nX-Tag:  hi \r\n\r\nhello")
+ rp = http.parse_resp_buf(rpb, 64)?
+ assert(rp.status == 200 && rp.body() == "hello")
+ assert((rp.header("content-type") ?? "") == "text/plain" && (rp.header("x-tag") ?? "") == "hi")
+ crb = str.buf_from("HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n")
+ crb.push("5;ext=1\r\nhello\r\nA\r\n_012345678\r\n0\r\nX-Tr: ok\r\n\r\n")
+ cr = http.parse_resp_buf(crb, 64)?
+ assert(cr.body() == "hello_012345678")
+ qrb = str.buf_from("POST /up HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+ qrb.push("2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")
+ qr = http.parse_req_buf(qrb, 64)?
+ assert(qr.method() == "POST" && qr.path() == "/up" && qr.body() == "abcde")
+ for bq in [
+  "GET / HTTP/1.1\r\n\r\n",
+  "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+  "GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n",
+  "GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n",
+  "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiX",
+ ]: assert(_req_buf_err(bq, 64) == 1)
+ for br in [
+  "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiX",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nJUNK",
+  "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na",
+  "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\na",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n",
+  "HTTP/1.1 200 O\x01K\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+  "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi",
+  "HTTP/1.1 200 OK\r\nBad Header: x\r\n\r\n",
+  "HTTP/1.1 200\r\n\r\n",
+ ]: assert(_resp_err(br, 64) == 1 && _resp_err("HTTP/1.1 200 \r\n\r\n", 64) == 0)
+ assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 4) == 2)
+ assert(_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", 4) == 2)
+ r304 = http.parse_resp_buf(str.buf_from("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"), 10)?
+ assert(r304.status == 304 && r304.body() == "")
+ empty = r304.into_body(); assert(empty.cap == 0)
+ r205 = http.parse_resp_buf(str.buf_from("HTTP/1.1 205 Reset Content\r\n\r\n"), 10)?
+ r205cl = http.parse_resp_buf(str.buf_from("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"), 0)?
+ assert(r205.status == 205 && r205.body() == "" && r205cl.status == 205 && r205cl.body() == "")
+ assert(_resp_err("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 0) == 0)
+ assert(_resp_err("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n", 10) == 1)
+ assert(_resp_err("HTTP/1.1 205 Reset Content\r\n\r\nx", 10) == 1)
+ assert(_resp_err("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx", 10) == 1)
+ assert(_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", 10) == 1)
+ assert(_resp_err("HTTP/1.1 100 Continue\r\n\r\n", 10) == 1)
+ assert(_req_err("/a\r\nEvil: 1", "") == 1 && _req_err("/a\x00b", "") == 1)
+ assert(_req_err("/a", "X-A: 1\r\nHost: evil\r\n") == 1 && _req_err("/a", "Content-Length: 9") == 1)
+ assert(_req_err("/a", "Bad: a\nb") == 1 && _to_err(0) == 1 && _to_err(-5) == 1 && _to_err(100_000_000) == 1)
+ assert(http.status_text(101) == "Switching Protocols")
+ assert(http.status_text(413) == "Payload Too Large" && http.status_text(599) == "Unknown")
+ sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
+ ok = 0; args uint[2] = [(&sv) as uint, (&ok) as uint]
+ th = sync.spawn(_srv_fn, (&args[0]) as uint) !_: trap()
+ g = http.request_timeout("GET", "127.0.0.1", port, "/hi", "", "", 1024, 5000)?
+ assert(g.status == 200 && g.body() == "pong")
+ h = http.head("127.0.0.1", port, "/hi")?
+ assert(h.status == 200 && h.body() == "" && (h.header("x-head") ?? "") == "1")
+ p = http.post_json("127.0.0.1", port, "/echo", "{\"ok\":true}", 1024)?
+ assert(p.status == 201 && p.body() == "{\"ok\":true}")
+ ch = http.get("127.0.0.1", port, "/ch", 1024)?; assert(ch.status == 200 && ch.body() == "hello")
+ dl = http.del("127.0.0.1", port, "/x", 1024)?
+ assert(dl.header("content-length") == none && dl.status == 204 && dl.body() == "")
+ nm = http.get("127.0.0.1", port, "/304", 1024)?
+ assert(nm.header("content-length") == none && nm.status == 304 && nm.body() == "")
+ sw = http.get("127.0.0.1", port, "/101", 1024)?
+ assert(sw.status == 101 && (sw.header("upgrade") ?? "") == "websocket")
+ r1 = http.get("127.0.0.1", port, "/100", 1024)?; assert(r1.status == 200 && r1.body() == "after1xx")
+ b100 = false; _ = http.get("127.0.0.1", port, "/100x9", 1024) !badhttp { b100 = true; http.Resp{} } !_ { trap() }
+ assert(b100)
+ ro = http.request_ordered("GET", "127.0.0.1", port, "/ord", "X-First: 1\r\nHost: 127.0.0.1\r\nX-Second: 2\r\n", "", 1024, 5000)?
+ assert(ro.status == 200 && ro.body() == "X-First,Host,X-Second,Connection")
+ rop = http.request_ordered("POST", "127.0.0.1", port, "/ord", "X-A: 1\r\nContent-Length: 3\r\nHost: 127.0.0.1\r\n", "abc", 1024, 5000)?
+ assert(rop.status == 200 && rop.body() == "X-A,Content-Length,Host,Connection|abc")
+ th.close(); assert(ok == 1)
+
+type _PqErr = net|badhttp|limit|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand|closed
+
+_pq_pair(sv *http.Server, port uint, seed, pk str) (tls_net.TlsStream, tls_net.TlsStream)!_PqErr uses net io alloc:
+ c = net.connect("127.0.0.1", port)?; s = sv.accept()?
+ ch = tls_net.client_start(&c, "pq.local", tls13.GROUP_X25519_MLKEM768)?
+ sh = tls_net.server_start(&s, seed, pk, tls13.GROUP_X25519_MLKEM768)?
+ (tls_net.client_finish(c, &ch, pk)?, tls_net.server_finish(s, &sh)?)
+
+_ka_srv_fn(arg uint):
+ a = arg as *uint; sv = a[0] as *http.Server; total = 0
+ // Conn 1: serve 4 requests on one TCP connection (GET, POST, chunked keep-alive, GET close).
+ c1 = sv.accept_conn() !_: return
+ while c1.is_open():
+  rq = http.read_req_keepalive(&c1, 4096, 5000, 5000) !_: break
+  keep = http.should_keep_alive(&rq); total++
+  b = str.buf_new(); b.push(rq.method()); b.push_byte(' '); b.push(rq.path())
+  if rq.body().len > 0 { b.push_byte(':'); b.push(rq.body()) }
+  if rq.path() == "/ch":
+   c1.write_resp_ex(200, "Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n", "", keep, 5000) !_: break
+   c1.write_chunk("ch-", 5000) !_: break
+   c1.write_chunk("ok", 5000) !_: break
+   c1.write_chunk_end(5000) !_: break
+  else: http.write_resp_keepalive(&c1, 200, "text/plain", b.as_str(), keep, 5000) !_: break
+  if !keep: break
+ // Conn 2: verify clean idle timeout returns `timeout` on a silent peer.
+ c2 = sv.accept_conn() !_: return
+ got_to = false
+ _ = http.read_req_keepalive(&c2, 4096, 40, 5000) !timeout { got_to = true; http.Req{} } !_ { http.Req{} }
+ if got_to: total += 100
+ // Conn 3: pipelined HTTP/1.1 + HTTP/1.0 keep-alive + chunked keep-alive + clean EOF.
+ c3 = sv.accept_conn() !_: return
+ while c3.is_open():
+  rq3 = http.read_req_keepalive(&c3, 4096, 5000, 5000) !eof { total += 1000; break } !_ { break }
+  keep3 = http.should_keep_alive(&rq3); total += 10
+  b3 = str.buf_from(rq3.path())
+  if rq3.body().len > 0 { b3.push_byte('='); b3.push(rq3.body()) }
+  http.write_resp_keepalive(&c3, 200, "text/plain", b3.as_str(), keep3, 5000) !_: break
+  if !keep3: break
+ store(a[1] as *uint, total)
+
+test "http/1.1 keep-alive reuse, chunked, pipelining, connection close, and idle timeout":
+ q11 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"), 64)?
+ q11c = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\r\nHost: x\r\nConnection: foo, CLOSE\r\n\r\n"), 64)?
+ q10 = http.parse_req_buf(str.buf_from("GET /c HTTP/1.0\r\n\r\n"), 64)?
+ q10k = http.parse_req_buf(str.buf_from("GET /d HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"), 64)?
+ q10kc = http.parse_req_buf(str.buf_from("GET /e HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n"), 64)?
+ assert(http.should_keep_alive(&q11) && !http.should_keep_alive(&q11c))
+ assert(!http.should_keep_alive(&q10) && http.should_keep_alive(&q10k) && !http.should_keep_alive(&q10kc))
+ sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
+ total = 0; args uint[2] = [(&sv) as uint, (&total) as uint]
+ th = sync.spawn(_ka_srv_fn, (&args[0]) as uint) !_: trap()
+ // Conn 1: 4 requests over 1 TCP connection (GET, POST, chunked keep-alive, GET close).
+ cli = http.connect_keepalive("127.0.0.1", port, 5000)?; assert(cli.is_open())
+ r1 = cli.get("127.0.0.1", port, "/one", 1024, true, 5000)?
+ assert(r1.status == 200 && r1.body() == "GET /one" && r1.should_keep_alive() && cli.is_open())
+ r2 = cli.request("POST", "127.0.0.1", port, "/two", "", "hello", 1024, true, 5000)?
+ assert(r2.status == 200 && r2.body() == "POST /two:hello" && cli.is_open())
+ rch = cli.get("127.0.0.1", port, "/ch", 1024, true, 5000)?
+ assert(rch.status == 200 && rch.body() == "ch-ok" && rch.should_keep_alive() && cli.is_open())
+ r3 = cli.get("127.0.0.1", port, "/last", 1024, false, 5000)?
+ assert(r3.status == 200 && r3.body() == "GET /last" && !r3.should_keep_alive() && !cli.is_open())
+ cli.close()
+ // Conn 2: silent peer triggers clean idle timeout.
+ silent = net.connect_timeout("127.0.0.1", port, 5000, false)?
+ // Conn 3: 4 pipelined requests (GET, CL POST, chunked POST, HTTP/1.0 keep-alive) in one write.
+ raw = net.connect_timeout("127.0.0.1", port, 5000, false)?
+ pb = str.buf_from("GET /p1 HTTP/1.1\r\nHost: x\r\n\r\n")
+ pb.push("POST /p2 HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok")
+ pb.push("POST /p3 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+ pb.push("GET /p4 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+ _ = raw.write_str(pb.as_str())?
+ rc = http.conn_new(raw)
+ rp1 = rc.read_resp(1024, false, 5000)?; rp2 = rc.read_resp(1024, false, 5000)?
+ rp3 = rc.read_resp(1024, false, 5000)?; rp4 = rc.read_resp(1024, false, 5000)?
+ assert(rp1.body() == "/p1" && rp2.body() == "/p2=ok" && rp3.body() == "/p3=abc" && rp4.body() == "/p4")
+ assert(rp1.should_keep_alive() && rp2.should_keep_alive() && rp3.should_keep_alive() && rp4.should_keep_alive())
+ rc.close(); silent.close(); th.close()
+ assert(total == 1144)
+
+test "http/1.1 keep-alive pipelining edge cases (1xx, 204/304/205, HEAD, close-delim, split)":
+ sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
+ // Pipelined 100-Continue + 200 + 204 + chunked 200 + 304 + 205 + clean EOF.
+ c1 = net.connect("127.0.0.1", port)?; s1 = sv.accept()?
+ m1 = str.buf_from("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+ m1.push("HTTP/1.1 204 No Content\r\n\r\n")
+ m1.push("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Tr: 1\r\n\r\n")
+ m1.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 999\r\n\r\nHTTP/1.1 205 Reset Content\r\n\r\n")
+ _ = s1.write_str(m1.as_str())?; s1.close()
+ cc1 = http.conn_new(c1)
+ a = cc1.read_resp(64, false, 5000)?; b = cc1.read_resp(64, false, 5000)?
+ c = cc1.read_resp(64, false, 5000)?; d = cc1.read_resp(64, false, 5000)?
+ e = cc1.read_resp(64, false, 5000)?
+ assert(a.status == 200 && a.body() == "ok" && b.status == 204 && b.body() == "")
+ assert(c.status == 200 && c.body() == "abc" && d.status == 304 && e.status == 205 && cc1.buffered() == 0)
+ got_eof = false; _ = cc1.read_resp(64, false, 5000) !eof { got_eof = true; http.Resp{} } !_ { http.Resp{} }
+ assert(got_eof && !cc1.is_open()); cc1.close()
+ // Close-delimited HTTP/1.0 response with Connection: keep-alive must still close on EOF.
+ c2 = net.connect("127.0.0.1", port)?; s2 = sv.accept()?
+ _ = s2.write_str("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\nby-eof")?; s2.close()
+ cc2 = http.conn_new(c2); r2 = cc2.read_resp(64, false, 5000)?
+ assert(r2.body() == "by-eof" && !cc2.is_open()); cc2.close()
+ // HEAD keep-alive response followed by pipelined GET response on the same Conn.
+ c3 = net.connect("127.0.0.1", port)?; s3 = sv.accept()?
+ _ = s3.write_str("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")?
+ cc3 = http.conn_new(c3)
+ rh = cc3.request("HEAD", "127.0.0.1", port, "/h", "", "", 0, true, 5000)?
+ rg = cc3.get("127.0.0.1", port, "/g", 16, true, 5000)?
+ assert(rh.status == 200 && rh.body() == "" && rg.body() == "hi" && cc3.is_open())
+ cc3.close(); s3.close()
+ // Split chunk trailer across writes and Connection: close enforcement on pipelined stream.
+ c4 = net.connect("127.0.0.1", port)?; s4 = sv.accept()?
+ _ = c4.write_str("GET /a HTTP/1.1\r\nHost: x\r\n\r\nPOST /ch HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Tr: v\r")?
+ sc4 = http.conn_new(s4); q4a = sc4.read_req(64, 5000, 5000)?
+ assert(q4a.path() == "/a" && sc4.buffered() > 0)
+ _ = c4.write_str("\n\r\nGET /bye HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+ q4b = sc4.read_req(64, 5000, 5000)?; q4c = sc4.read_req(64, 5000, 5000)?
+ assert(q4b.path() == "/ch" && q4b.body() == "a" && q4c.path() == "/bye" && !sc4.is_open())
+ sc4.write_resp(200, "text/plain", "done", true, 5000)?
+ closed_err = false; _ = sc4.read_req(64, 5000, 5000) !net { closed_err = true; http.Req{} } !_ { http.Req{} }
+ cc4 = http.conn_new(c4); r4 = cc4.read_resp(64, false, 5000)?
+ assert(closed_err && r4.body() == "done" && !r4.should_keep_alive())
+ sc4.close(); cc4.close()
+ // Invalid read_timeout_ms must fail immediately before blocking on idle_timeout_ms.
+ c5 = net.connect("127.0.0.1", port)?; s5 = sv.accept()?; sc5 = http.conn_new(s5)
+ bad_to = false; _ = sc5.read_req(64, 5000, 0) !net { bad_to = true; http.Req{} } !_ { http.Req{} }
+ assert(bad_to && sc5.is_open())
+ sc5.close(); c5.close(); sv.close()
+
+test "http PQ HTTPS loopback (Content-Length, chunked, order, close_notify, badcert)":
+ sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..], pk[..])?; sd = seed[..] as str; pks = pk[..] as str
+ cli1, srv1 = _pq_pair(&sv, port, sd, pks)?; http.write_resp_tls_timeout(&srv1, 200, "text/plain", "pq-ok", 5000)?
+ ord_h = "X-First: 1\r\nHost: pq.local\r\nX-Second: 2\r\n"
+ r1 = http.send_tls_timeout(&cli1, "POST", "pq.local", port, "/ord", ord_h, "hi", 1024, 5000, true, 2000)?
+ rq1 = http.read_req_tls_timeout(&srv1, 1024, 2000, 5000)?; oc = _hdr_csv(&rq1)
+ assert(r1.status == 200 && r1.body() == "pq-ok" && (r1.header("content-type") ?? "") == "text/plain")
+ assert(rq1.method() == "POST" && rq1.path() == "/ord" && rq1.body() == "hi")
+ assert(oc.as_str() == "X-First,Host,X-Second,Connection,Content-Length")
+ cli1.shutdown(); srv1.shutdown()
+ cli2, srv2 = _pq_pair(&sv, port, sd, pks)?
+ http.write_resp_ex_tls(&srv2, 200, "Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n", "")?
+ http.write_chunk_tls(&srv2, "pq-")?; http.write_chunk_tls(&srv2, "")?
+ http.write_chunk_tls(&srv2, "chunked")?; http.write_chunk_end_tls(&srv2)?
+ r2 = http.send_tls(&cli2, "GET", "pq.local", 443, "/ch", "", "", 1024)?; rq2 = http.read_req_tls(&srv2, 1024)?
+ assert(r2.status == 200 && r2.body() == "pq-chunked" && (rq2.header("host") ?? "") == "pq.local")
+ cli2.shutdown(); srv2.shutdown()
+ cli3, srv3 = _pq_pair(&sv, port, sd, pks)?; srv3.write_all("HTTP/1.1 200 OK\r\n\r\nby-eof")?; srv3.shutdown()
+ r3 = http.send_tls(&cli3, "GET", "pq.local", port, "/eof", "", "", 1024)?
+ assert(r3.status == 200 && r3.body() == "by-eof"); cli3.shutdown()
+ bad_pk byte[32]; for i..32 { bad_pk[i] = pk[i] }; bad_pk[0] ^= 1
+ c4 = net.connect("127.0.0.1", port)?; s4 = sv.accept()?
+ ch4 = tls_net.client_start(&c4, "pq.local", tls13.GROUP_X25519_MLKEM768)?
+ _sh4 = tls_net.server_start(&s4, sd, pks, tls13.GROUP_X25519_MLKEM768)?
+ got_bc = false
+ _ = tls_net.client_finish(c4, &ch4, bad_pk[..] as str) catch {
+  badcert: { got_bc = true; tls_net.TlsStream{conn = net.TcpStream{fd = -1}, closed = true} }
+  _: tls_net.TlsStream{conn = net.TcpStream{fd = -1}, closed = true}
+ }
+ got_bh = false
+ _ = http.get_pq("127.0.0.1", port, "/bad\r\npath", pks) !badhttp { got_bh = true; http.Resp{} } !_ { http.Resp{} }
+ cli5, srv5 = _pq_pair(&sv, port, sd, pks)?; cli5.write_all("GET / HTTP/1.1\r\nHost: pq.local\r\n")?
+ got_to = false
+ _ = http.read_req_tls_timeout(&srv5, 1024, 20, 5000) !net { got_to = true; http.Req{} } !_ { http.Req{} }
+ assert(got_bc && got_bh && got_to)

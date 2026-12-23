@@ -1,0 +1,484 @@
+/// Internal HTTP/1.1 framing, keep-alive connection helpers, and TLS HTTP helpers for `std/http`.
+/// Pure safe `.qq`: zero `trust`, zero `uses mem`.
+
+import std/bytes
+import std/http
+import std/http_host
+import std/http_wire
+import std/net
+import std/str
+import std/tls_net
+import std/vec
+
+const _MAX_HDR uint = 65536
+const _U64_MAX uint = 0xffff_ffff_ffff_ffff
+pkg const OK uint = 0
+pkg const EBAD uint = 1
+pkg const ELIMIT uint = 2
+pkg const ENET uint = 3
+pkg const MORE uint = 4
+pkg const INLINE uint = 4096
+
+pkg struct Head:
+ status, sp1, sp2, boff, cl uint
+ has_cl, is_ch, is_v10 bool
+
+pkg struct RState:
+ got_hdr, close_delim, is_ch, in_tr, keep_alive bool
+ boff, need, lim_body, cap_lim, scan_pos, scan_tot, scan_meta, interim, msg_end uint
+
+_no_framing(st uint) bool: st < 200 || st == 204
+pkg no_body_st(st uint) bool: _no_framing(st) || st == 304
+
+_find_hdr_end_from(s str, start uint) ?uint:
+ lim = if s.len > _MAX_HDR: _MAX_HDR else: s.len
+ if start >= lim: return none
+ off = str.find(s[start..lim], "\r\n\r\n")?
+ start + off + 2
+
+_header_line(s str, end uint, pos *uint) ?http.Header:
+ i = *pos
+ col = http_wire.token(s, i, end)?
+ if col == end || s[col] != ':': return none
+ vs = col + 1
+ while vs < end && (s[vs] == ' ' || s[vs] == '\t'): vs++
+ ve = http_wire.value_end(s, vs, end)?
+ *pos = if ve == end: end else: ve + 2
+ while ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t'): ve--
+ http.Header{name_off = i, name_len = col - i, val_off = vs, val_len = ve - vs}
+
+_parse_head(s str, end uint, is_req bool, hs ?*vec.Vec<http.Header>) ?Head:
+ bad = false
+ le = http_wire.crlf(s, 0, end, &bad)?
+ h = Head{boff = end + 2}
+ host = false
+ if is_req:
+  m = http_wire.token(s, 0, le)?
+  if m == le || s[m] != ' ': return none
+  p = m + 1
+  while p < le && s[p] != ' ': p++
+  if p == m + 1 || p >= le || !http_wire.clean(s[m + 1..p], true): return none
+  ver = s[p + 1..le]
+  if ver != "HTTP/1.1":
+   if ver != "HTTP/1.0": return none
+   h.is_v10 = true
+  h.sp1 = m
+  h.sp2 = p
+ else:
+  if le < 12: return none
+  pre = s[..9]
+  if pre != "HTTP/1.1 ":
+   if pre != "HTTP/1.0 ": return none
+   h.is_v10 = true
+  c0 = s[9]; c1 = s[10]; c2 = s[11]
+  if c0 < '1' || c0 > '5' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9': return none
+  sv = ((c0 - '0') as uint) * 100 + ((c1 - '0') as uint) * 10 + ((c2 - '0') as uint)
+  if le <= 12 || s[12] != ' ' || !http_wire.clean(s[12..le], false): return none
+  h.status = sv
+ i = le + 2
+ while i < end:
+  f = _header_line(s, end, &i)?
+  nl = f.name_len
+  nm = s[f.name_off..f.name_off + nl]
+  val = s[f.val_off..f.val_off + f.val_len]
+  if nl == 14 && (s[f.name_off] | 32) == 'c' && str.eq_ignore_ascii(nm, "content-length"):
+   if h.has_cl || h.is_ch: return none
+   h.cl = http_wire.decimal(val)?
+   h.has_cl = true
+  elif nl == 17 && (s[f.name_off] | 32) == 't' && str.eq_ignore_ascii(nm, "transfer-encoding"):
+   if h.is_v10 || h.is_ch || h.has_cl || !str.eq_ignore_ascii(val, "chunked"): return none
+   h.is_ch = true
+  elif is_req && nl == 4 && (s[f.name_off] | 32) == 'h' && str.eq_ignore_ascii(nm, "host"):
+   if host || !http_host.valid(val): return none
+   host = true
+  if headers = hs: headers.push(f)
+ if is_req:
+  if !h.is_v10 && !host: return none
+ elif (_no_framing(h.status) && (h.has_cl || h.is_ch)) || (h.status == 304 && h.is_ch):
+  return none
+ h
+
+pkg shift_buf(raw *str.Buf, off, n uint):
+ if n > 0 && off > 0: bytes.copy_within(raw[..], 0, off, n)
+ raw.truncate(n)
+
+/// Advance by complete lines. A pending chunk stores its payload end, which can lie beyond this read.
+_chunk_scan(raw *str.Buf, st *RState, max_body, prev uint, compact bool) uint:
+ s = raw.as_str()
+ n = s.len
+ while true:
+  p = st.scan_pos
+  if st.scan_tot > 0 && !st.in_tr:
+   if n <= p: return MORE
+   if s[p] != '\r': return EBAD
+   if n - p < 2: return MORE
+   if s[p + 1] != '\n': return EBAD
+   p += 2
+  room = _MAX_HDR - st.scan_meta
+  if room < 2: return EBAD
+  lim = if n - p > room: p + room else: n
+  sz = 0
+  fast = false
+  if !st.in_tr && prev <= p:
+   q = p
+   while q < lim:
+    c = s[q]
+    d = 0
+    if '0' <= c <= '9': d = (c - '0') as uint
+    elif 'a' <= c <= 'f': d = (c - 'a' + 10) as uint
+    elif 'A' <= c <= 'F': d = (c - 'A' + 10) as uint
+    else: break
+    if sz > (_U64_MAX >> 4): break
+    sz = (sz << 4) | d
+    q++
+   if q > p && lim - q >= 2 && s[q] == '\r' && s[q + 1] == '\n':
+    st.scan_meta += q + 2 - p
+    st.scan_pos = q + 2
+    fast = true
+  dp = st.scan_pos
+  if !fast:
+   start = if prev > p: prev - 1 else: p
+   bad = false
+   le = http_wire.crlf(s, start, lim, &bad) else return if bad || n - p >= room: EBAD else: MORE
+   dp = le + 2
+   st.scan_meta += dp - p
+   st.scan_pos = dp
+   if st.in_tr:
+    if le == p:
+     st.msg_end = dp
+     if st.keep_alive: return OK
+     return if dp == n: OK else: EBAD
+    f = _header_line(s, le, &p) else return EBAD
+    name = s[f.name_off..f.name_off + f.name_len]
+    is_cl = str.eq_ignore_ascii(name, "content-length")
+    is_te = str.eq_ignore_ascii(name, "transfer-encoding")
+    if is_cl || is_te || str.eq_ignore_ascii(name, "host"): return EBAD
+    prev = dp
+    continue
+   sz = http_wire.chunk_size(s, p, le) else return EBAD
+  if sz == 0:
+   st.in_tr = true
+   prev = dp
+   continue
+  if sz > max_body - st.scan_tot: return ELIMIT
+  if _MAX_HDR - st.scan_meta < 2 || sz > _U64_MAX - dp: return EBAD
+  if compact:
+   if sz > n - dp: return MORE
+   bytes.copy_within(raw[..], st.boff + st.scan_tot, dp, sz)
+   s = raw.as_str()
+  st.scan_pos = dp + sz
+  st.scan_meta += 2
+  st.scan_tot += sz
+ EBAD
+
+/// Copies pipelined next-message bytes into `rbuf`, truncates `raw`, and finishes decoding.
+_split_finish(raw, rbuf *str.Buf, st const *RState, h Head, max_body uint,
+ is_req, is_head bool)!badhttp|limit uses alloc:
+ if !st.close_delim && raw.len > st.msg_end:
+  rbuf.push(raw.as_str()[st.msg_end..])
+  raw.truncate(st.msg_end)
+ _ = finish(raw, h, max_body, is_req, is_head)?
+
+pkg finish(raw *str.Buf, h Head, max_body uint, is_req, is_head bool) Head!badhttp|limit uses alloc:
+ avail = raw.len - h.boff
+ if h.status == 205 && h.has_cl && h.cl > 0: fail badhttp
+ if !is_req && h.status == 205 && !h.has_cl && !h.is_ch:
+  avail == 0 else badhttp
+ elif is_head || (!is_req && no_body_st(h.status)):
+  avail == 0 else badhttp
+ elif h.is_ch:
+  st = RState{boff = h.boff, scan_pos = h.boff}
+  rc = _chunk_scan(raw, &st, max_body, 0, true)
+  if rc == ELIMIT: fail limit
+  rc == OK else badhttp
+  if h.status == 205 && st.scan_tot > 0: fail badhttp
+  raw.truncate(h.boff + st.scan_tot)
+ else:
+  len = if h.has_cl: h.cl elif is_req: 0 else: avail
+  len <= max_body else limit
+  h.status != 205 || len == 0 else badhttp
+  avail == len else badhttp
+ h
+
+pkg decode(raw *str.Buf, hs *vec.Vec<http.Header>, max_body uint, is_req, is_head bool) Head!badhttp|limit uses alloc:
+ interim = 0
+ h = Head{}
+ while true:
+  s = raw.as_str()
+  end = _find_hdr_end_from(s, 0) else badhttp
+  hs.clear()
+  h = _parse_head(s, end, is_req, hs) else badhttp
+  if !is_req && h.status < 200 && h.status != 101:
+   if interim >= 8 || raw.len <= h.boff: fail badhttp
+   interim++
+   shift_buf(raw, h.boff, raw.len - h.boff)
+   continue
+  break
+ finish(raw, h, max_body, is_req, is_head)?
+
+pkg rstate_new(max_body uint, no_body bool, keep_alive bool = false) RState:
+ lb = if !no_body && max_body < _U64_MAX: max_body + 1 else: max_body
+ cl = if lb > _U64_MAX - _MAX_HDR: _U64_MAX else: _MAX_HDR + lb
+ RState{keep_alive = keep_alive, need = cl, lim_body = lb, cap_lim = cl}
+
+_rstate_step(st *RState, raw *str.Buf, prev, max_body uint, is_req, is_head bool,
+ hs ?*vec.Vec<http.Header> = none, head ?*Head = none) uint uses alloc:
+ s = raw.as_str()
+ scan = if prev >= 3: prev - 3 else: 0
+ while !st.got_hdr:
+  he = _find_hdr_end_from(s, scan) else return if raw.len >= _MAX_HDR: EBAD else: MORE
+  if list = hs: list.clear()
+  h = _parse_head(s, he, is_req, hs) else return EBAD
+  if !is_req && h.status < 200 && h.status != 101:
+   if st.interim >= 8: return EBAD
+   st.interim++
+   shift_buf(raw, h.boff, raw.len - h.boff)
+   s = raw.as_str()
+   scan = 0
+   continue
+  if dest = head: *dest = h
+  st.got_hdr = true
+  st.boff = h.boff
+  if h.status == 205 && h.has_cl && h.cl > 0: return EBAD
+  if is_head || (!is_req && no_body_st(h.status)):
+   st.need = st.boff
+   st.msg_end = st.boff
+   if st.keep_alive: return OK
+   return if raw.len > st.boff: EBAD else: OK
+  if h.is_ch:
+   st.is_ch = true
+   st.scan_pos = st.boff
+   oh = st.boff + _MAX_HDR
+   st.cap_lim = if max_body > _U64_MAX - oh: _U64_MAX else: oh + max_body
+   st.need = st.cap_lim
+   return _chunk_scan(raw, st, max_body, 0, false)
+  if h.has_cl || is_req:
+   if h.cl > max_body: return ELIMIT
+   if h.cl > _U64_MAX - st.boff: return EBAD
+   st.need = st.boff + h.cl
+   st.msg_end = st.need
+   if st.keep_alive:
+    if raw.len >= st.need: return OK
+    if st.need > st.cap_lim: st.cap_lim = st.need
+    return MORE
+   return if raw.len > st.need: EBAD elif raw.len == st.need: OK else: MORE
+  if h.status == 205:
+   st.need = st.boff
+   st.msg_end = st.boff
+   if st.keep_alive: return OK
+   return if raw.len > st.boff: EBAD else: OK
+  st.close_delim = true
+  st.need = if st.lim_body > _U64_MAX - st.boff: _U64_MAX else: st.boff + st.lim_body
+  return if raw.len - st.boff > max_body: ELIMIT else: MORE
+ if st.is_ch: return _chunk_scan(raw, st, max_body, prev, false)
+ if st.close_delim:
+  return if raw.len - st.boff > max_body: ELIMIT else: MORE
+ if st.keep_alive: return if raw.len >= st.need: OK else: MORE
+ if raw.len > st.need: EBAD elif raw.len == st.need: OK else: MORE
+
+pkg read_step_dl(c *net.TcpStream, st *RState, raw *str.Buf, tmp []byte, max_body uint,
+ is_req, is_head bool, hs *vec.Vec<http.Header>, head *Head, dl uint) uint uses alloc io net:
+ if raw.len >= st.need || st.need > st.cap_lim: return EBAD
+ prev = raw.len
+ want = st.need - prev
+ want min= tmp.len
+ r = c.read_into_deadline(tmp[..want], dl) !net: return ENET
+ if r == 0: return if st.close_delim: OK else: EBAD
+ raw.push(tmp[..r] as str)
+ _rstate_step(st, raw, prev, max_body, is_req, is_head, hs, head)
+
+pkg read_to(c *net.TcpStream, raw *str.Buf, hs *vec.Vec<http.Header>, max_body uint,
+ is_head bool, dl uint) Head!net|badhttp|limit uses io alloc net:
+ st = rstate_new(max_body, is_head)
+ h = Head{}
+ tmp byte[2048]
+ while raw.len < st.need:
+  rc = read_step_dl(c, &st, raw, tmp[..], max_body, false, is_head, hs, &h, dl)
+  if rc == OK: return finish(raw, h, max_body, false, is_head)?
+  if rc != MORE:
+   if rc == ELIMIT: fail limit
+   elif rc == ENET: fail net
+   else: fail badhttp
+ fail badhttp
+
+/// Checks whether a comma-separated RFC 9110 Connection header value contains `tok` (ASCII CI).
+_conn_has_token(val, tok str) bool:
+ i = 0
+ while i < val.len:
+  while i < val.len && (val[i] == ',' || val[i] == ' ' || val[i] == '\t'): i++
+  s = i
+  while i < val.len && val[i] != ',': i++
+  e = i
+  while e > s && (val[e - 1] == ' ' || val[e - 1] == '\t'): e--
+  if e > s && str.eq_ignore_ascii(val[s..e], tok): return true
+ false
+
+/// Scans all `Connection` headers in `raw`/`hs` and returns bitmask: 1=close, 2=keep-alive.
+_conn_flags(raw const *str.Buf, hs const *vec.Vec<http.Header>) uint:
+ s = raw.as_str()
+ fl = 0
+ for h in hs:
+  if h.name_len != 10 || (s[h.name_off] | 32) != 'c': continue
+  if !str.eq_ignore_ascii(s[h.name_off..h.name_off + 10], "connection"): continue
+  v = s[h.val_off..h.val_off + h.val_len]
+  if _conn_has_token(v, "close"): fl |= 1
+  if _conn_has_token(v, "keep-alive"): fl |= 2
+ fl
+
+/// True if `raw` begins with an HTTP/1.0 request or response start-line.
+_is_http10_raw(raw const *str.Buf, is_req bool) bool:
+ s = raw.as_str()
+ if !is_req: return str.starts_with(s, "HTTP/1.0 ")
+ bad = false
+ le = http_wire.crlf(s, 0, s.len, &bad) else return false
+ le >= 8 && s[le - 8..le] == "HTTP/1.0"
+
+/// Evaluates RFC 9112 §9.3 connection persistence from HTTP version and `Connection` headers.
+pkg eval_keep_alive(raw const *str.Buf, hs const *vec.Vec<http.Header>, is_req bool) bool:
+ fl = _conn_flags(raw, hs)
+ if (fl & 1) != 0: return false
+ if _is_http10_raw(raw, is_req): return (fl & 2) != 0
+ true
+
+/// Reads one framed HTTP/1.1 message from `c` using persistent leftover buffer `rbuf`.
+/// Leaves any pipelined next-message bytes intact in `rbuf` and returns `(raw, hs, head, close_delim)`.
+/// Clean EOF before the first byte of a message fails with `eof`.
+pkg read_conn_msg(c *net.TcpStream, rbuf *str.Buf, max_body uint, is_req, is_head bool,
+ dl uint) (str.Buf, vec.Vec<http.Header>, Head, bool)!net|badhttp|limit|eof uses alloc io net:
+ raw = str.buf_new()
+ hs = vec.with_cap<http.Header>(4)
+ st = rstate_new(max_body, is_head || is_req, true)
+ h = Head{}
+ tmp byte[2048]
+ if rbuf.len > 0:
+  raw.push(rbuf.as_str())
+  rbuf.clear()
+  rc = _rstate_step(&st, &raw, 0, max_body, is_req, is_head, &hs, &h)
+  if rc == OK:
+   _split_finish(&raw, rbuf, &st, h, max_body, is_req, is_head)?
+   return (raw, hs, h, st.close_delim)
+  if rc != MORE:
+   if rc == ELIMIT: fail limit
+   fail badhttp
+ while true:
+  if raw.len >= st.need || st.need > st.cap_lim: fail badhttp
+  prev = raw.len
+  want = st.need - prev
+  want min= tmp.len
+  // Keep-alive reads may pull pipelined bytes past header/chunk boundaries, bounded by `want`.
+  r = c.read_into_deadline(tmp[..want], dl) !net: fail net
+  if r == 0:
+   if prev == 0 && !st.got_hdr && st.interim == 0: fail eof
+   if st.close_delim:
+    _ = finish(&raw, h, max_body, is_req, is_head)?
+    return (raw, hs, h, true)
+   fail badhttp
+  raw.push(tmp[..r] as str)
+  rc = _rstate_step(&st, &raw, prev, max_body, is_req, is_head, &hs, &h)
+  if rc == OK:
+   _split_finish(&raw, rbuf, &st, h, max_body, is_req, is_head)?
+   return (raw, hs, h, st.close_delim)
+  if rc != MORE:
+   if rc == ELIMIT: fail limit
+   fail badhttp
+ fail badhttp
+
+/// Validates `Name: Value` lines (`\r\n`-sep). `mode`: 0=resp, 1=req, 2=ordered req.
+/// Returns 0 invalid, else bitmask: 1=ok, 2=TE:chunked, 4=Host, 8=Connection, 16=Content-Length.
+_check_extra_hdrs(eh str, mode, body_len uint) uint:
+ i = 0
+ fl = 1
+ while i < eh.len:
+  h = _header_line(eh, eh.len, &i) else return 0
+  nm = eh[h.name_off..h.name_off + h.name_len]
+  vl = eh[h.val_off..h.val_off + h.val_len]
+  if str.eq_ignore_ascii(nm, "content-length"):
+   if mode != 2 || (fl & 16) != 0: return 0
+   cv = http_wire.decimal(vl) else return 0
+   if cv != body_len: return 0
+   fl |= 16
+  elif str.eq_ignore_ascii(nm, "connection"):
+   if mode != 2 || (fl & 8) != 0: return 0
+   fl |= 8
+  elif str.eq_ignore_ascii(nm, "host"):
+   bad_m2 = mode == 2 && ((fl & 4) != 0 || vl.len == 0 || !http_host.valid(vl))
+   if mode == 1 || bad_m2: return 0
+   if mode == 2: fl |= 4
+  elif str.eq_ignore_ascii(nm, "transfer-encoding"):
+   if mode != 0 || (fl & 2) != 0 || !str.eq_ignore_ascii(vl, "chunked"): return 0
+   fl |= 2
+ if (fl & 18) == 18: 0 else: fl
+
+pkg build_req(method, host str, port uint, path, eh, body str, raw_order bool, def_port uint,
+ keep_alive bool = false) str.Buf!badhttp uses alloc:
+ if port == 0 || port > 65535 || method.len == 0 || host.len == 0 || path.len == 0: fail badhttp
+ (http_wire.token(method, 0, method.len) ?? 0) == method.len else badhttp
+ mode = if raw_order: 2 else: 1
+ hf = 0
+ if http_host.endpoint(host) && http_wire.clean(path, true): hf = _check_extra_hdrs(eh, mode, body.len)
+ if hf == 0: fail badhttp
+ big = path.len > 65536 || eh.len > 65536 || body.len > 65536
+ hint = if big: 128 else: 128 + path.len + eh.len + body.len
+ rb = str.buf_with_cap(hint)
+ rb.push(method); rb.push_byte(' '); rb.push(path); rb.push(" HTTP/1.1\r\n")
+ if raw_order: http_wire.push_extra(&rb, eh)
+ if (hf & 4) == 0: http_wire.push_host(&rb, host, port, def_port)
+ if (hf & 8) == 0:
+  if keep_alive: rb.push("Connection: keep-alive\r\n")
+  else: rb.push("Connection: close\r\n")
+ if !raw_order: http_wire.push_extra(&rb, eh)
+ if (hf & 18) == 0 && (body.len > 0 || method in "POST", "PUT", "PATCH"):
+  rb.push("Content-Length: "); rb.push_u64(body.len); rb.push("\r\n")
+ rb.push("\r\n")
+ if body.len > 0: rb.push(body)
+ rb
+
+pkg resp_prefix(status uint, extra_hdrs, body str, status_s str,
+ keep_alive bool = false) str.Buf!badhttp uses alloc:
+ ehk = _check_extra_hdrs(extra_hdrs, 0, 0)
+ chunk = (ehk & 2) != 0
+ no_b = no_body_st(status)
+ if ehk == 0 || status < 100 || status > 599 || (chunk && no_b): fail badhttp
+ if (chunk || no_b || status == 205) && body.len > 0: fail badhttp
+ inline_len = if body.len <= INLINE: body.len else: 0
+ cap_hint = (if extra_hdrs.len > 4096: 128 else: 104 + extra_hdrs.len) + inline_len
+ b = str.buf_with_cap(cap_hint)
+ b.push("HTTP/1.1 "); b.push_u64(status); b.push_byte(' '); b.push(status_s); b.push("\r\n")
+ http_wire.push_extra(&b, extra_hdrs)
+ if !chunk && !no_b:
+  b.push("Content-Length: "); b.push_u64(body.len); b.push("\r\n")
+ if keep_alive: b.push("Connection: keep-alive\r\n\r\n")
+ else: b.push("Connection: close\r\n\r\n")
+ if inline_len > 0: b.push(body)
+ b
+
+type _TlsHttpErr = net|badhttp|limit|eof|badtls|badrec|badtag|badlen|seqovf|closed
+type _TlsWriteErr = net|badhttp|badlen|seqovf|closed
+
+pkg read_tls_deadline(ts *tls_net.TlsStream, max_body uint, is_req, is_head bool,
+ raw *str.Buf, hdr_dl, tot_dl uint)!_TlsHttpErr uses io alloc net:
+ st = rstate_new(max_body, is_head || is_req)
+ while raw.len < st.need:
+  phase_dl = if !st.got_hdr && hdr_dl < tot_dl: hdr_dl else: tot_dl
+  idle_dl = net.deadline_after(tls_net.DEFAULT_RECORD_TIMEOUT_MS)?
+  dl = if idle_dl < phase_dl: idle_dl else: phase_dl
+  prev = raw.len
+  n = ts.read_record_deadline(raw, dl)?
+  if n == 0:
+   if st.close_delim: return
+   fail badhttp
+  rc = _rstate_step(&st, raw, prev, max_body, is_req, is_head)
+  if rc == OK: return
+  if rc != MORE:
+   if rc == ELIMIT: fail limit
+   fail badhttp
+ fail badhttp
+
+pkg write_chunk_tls_deadline(ts *tls_net.TlsStream, data str, dl uint)!_TlsWriteErr uses io alloc net:
+ if data.len == 0: return
+ if data.len > 65536:
+  b = str.buf_with_cap(24); b.push_hex(data.len); b.push("\r\n")
+  ts.write_all_deadline(b.as_str(), dl)?; ts.write_all_deadline(data, dl)?
+  ts.write_all_deadline("\r\n", dl)?; return
+ b = str.buf_with_cap(data.len + 20); b.push_hex(data.len); b.push("\r\n")
+ b.push(data); b.push("\r\n"); ts.write_all_deadline(b.as_str(), dl)?

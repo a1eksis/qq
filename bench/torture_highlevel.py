@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Run focused high-level .qq programs across executable backend targets."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from torture_backends import ROOT, TARGETS, run_suite_differential
+
+HIGHLEVEL_BACKENDS = {
+    "native", "interp-sh", "interp-s0", "x86_64-linux",
+    "aarch64-linux", "riscv64-linux", "wasm32",
+}
+BORROWED_TEST = "recursive calls keep borrowed objects alive"
+
+
+def run_features_case(qq: Path, target: str, release: bool, timeout: float) -> str | None:
+    flags = ["--release"] if release else []
+    command = [
+        str(qq), "test", "--json", "-t", target, *flags,
+        "-k", BORROWED_TEST, "tests/qq/features.qq",
+    ]
+    try:
+        result = subprocess.run(
+            command, cwd=ROOT, env=os.environ.copy(), capture_output=True,
+            text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return f"features.qq {target} {'release' if release else 'dev'} timed out"
+    if result.returncode != 0:
+        detail = (result.stdout + result.stderr).strip().splitlines()
+        return f"features.qq {target} {'release' if release else 'dev'} failed: {detail[-1] if detail else 'no output'}"
+    try:
+        report = json.loads(result.stdout)
+    except ValueError:
+        return f"features.qq returned invalid JSON: {result.stdout[:160]}"
+    if report.get("total") != 1 or report.get("passed") != 1 or report.get("failed") != 0:
+        return f"features.qq unexpected test result: {result.stdout.strip()}"
+    print(f"features.qq borrowed-temporary case: {target} {'release' if release else 'dev'} PASS")
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="High-level .qq cross-backend equivalence checks")
+    ap.add_argument("--qq", default=str(ROOT / "bin" / "qq"))
+    ap.add_argument("--qqc", default=str(ROOT / "target" / "release" / "qqc"))
+    ap.add_argument("--source", default="tests/qq/backend_interactions.qq")
+    ap.add_argument("-j", "--jobs", type=int, default=6)
+    ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+
+    source = (ROOT / args.source).resolve()
+    if not source.is_file():
+        print(f"error: source not found: {source}", file=sys.stderr)
+        return 2
+    targets = [cfg for cfg in TARGETS if cfg.backend in HIGHLEVEL_BACKENDS]
+
+    with tempfile.TemporaryDirectory(prefix="qq_highlevel_") as td:
+        report = run_suite_differential(
+            "highlevel", source, targets,
+            Path(args.qq).resolve(), Path(args.qqc).resolve(), Path(td),
+            args.jobs, args.timeout, args.verbose, prefer_qemu=True,
+        )
+
+    feature_failures = [
+        error for error in (
+            run_features_case(Path(args.qq).resolve(), target, release, args.timeout)
+            for target in ("x86_64-linux", "aarch64-linux", "wasm32")
+            for release in (False, True)
+        ) if error
+    ]
+
+    passed = report["passed_targets"]
+    total = report["total_targets"]
+    mismatches = report["mismatches"]
+    if feature_failures:
+        print("\n".join(feature_failures))
+    print(f"High-level .qq equivalence: {passed}/{total} targets PASS")
+    if mismatches:
+        for item in mismatches:
+            if item["kind"] == "STDOUT_DIFF":
+                print(f"{item['target']} differs from {item['ref']}\n{item['diff']}")
+            else:
+                print(f"{item['target']} failed rc={item['rc']}: {item['error']}")
+    return 0 if passed == total and not feature_failures else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

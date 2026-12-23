@@ -1212,7 +1212,7 @@ def _run_non_unicorn(qq: Path, qqc: Path, cfg: TargetCfg, src: Path, artifact: O
     elif cfg.backend == "native":
         assert artifact is not None
         rc, out, err = _subproc([str(artifact)], timeout=timeout)
-    elif cfg.backend in ("aarch64", "x86_64-linux"):
+    elif cfg.backend in ("aarch64", "x86_64-linux", "aarch64-linux", "riscv64-linux"):
         assert artifact is not None
         runner = direct_runner(cfg.backend, ROOT)
         if runner is None:
@@ -1285,7 +1285,7 @@ def _short_diff(ref_name: str, ref_out: str, got_name: str, got_out: str, max_li
 
 def run_suite_differential(
     suite_name: str,
-    code: str,
+    code: str | Path,
     targets: list[TargetCfg],
     qq: Path,
     qqc: Path,
@@ -1293,11 +1293,15 @@ def run_suite_differential(
     jobs: int,
     timeout: float,
     verbose: bool,
+    prefer_qemu: bool = False,
 ) -> dict[str, Any]:
     sdir = tmp / suite_name
     sdir.mkdir(parents=True, exist_ok=True)
-    src = sdir / f"{suite_name}.qq"
-    src.write_text(code, encoding="utf-8")
+    if isinstance(code, Path):
+        src = code.resolve()
+    else:
+        src = sdir / f"{suite_name}.qq"
+        src.write_text(code, encoding="utf-8")
 
     artifacts: dict[str, Path] = {}
     results: dict[str, RunResult] = {}
@@ -1312,6 +1316,8 @@ def run_suite_differential(
         if not ok:
             return cfg, None, RunResult(cfg.name, False, -1, "", "", err, (time.perf_counter() - t0) * 1e3)
         if cfg.needs_unicorn:
+            if prefer_qemu and direct_runner(cfg.backend, ROOT) is not None:
+                return cfg, out_path, _run_non_unicorn(qq, qqc, cfg, src, out_path, timeout)
             return cfg, out_path, None
         return cfg, out_path, _run_non_unicorn(qq, qqc, cfg, src, out_path, timeout)
 

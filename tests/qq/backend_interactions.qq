@@ -1,0 +1,90 @@
+import std/io
+
+struct Point: x uint
+Point._slot() *uint: &x
+enum State: empty occupied dead
+State._address() const *State: self
+
+_borrowed_arg(p *uint, n, previous uint) uint:
+ if n > 0: return _borrowed_arg(&[n][0], n - 1, *p)
+ previous
+
+_borrowed_arg_add(p *uint, n, previous uint) uint:
+ if n > 0: return 1 + _borrowed_arg_add(&[n][0], n - 1, *p)
+ previous
+
+_made_point() Point: Point{}
+
+_borrowed_receiver(p *uint, n uint) bool:
+ q = Point{}._slot()
+ if n > 0: return _borrowed_receiver(q, n - 1)
+ p == q
+
+_borrowed_return(p *uint, n uint) bool:
+ q = _made_point()._slot()
+ if n > 0: return _borrowed_return(q, n - 1)
+ p == q
+
+_borrowed_enum(p const *State, n uint) bool:
+ q = State.empty._address()
+ if n > 0: return _borrowed_enum(q, n - 1)
+ p == q
+
+_borrowed_scalar(p *uint, n uint) bool:
+ q = &(n + 1)
+ if n > 0: return _borrowed_scalar(q, n - 1)
+ p == q
+
+struct Inner: count i16, weight i64
+struct Outer: inner Inner, flags byte
+enum Item: Empty, Value(Outer), Small(byte)
+
+_item_value(item Item) int:
+ match item:
+  .Value(v): (v.inner.count as int) + (v.inner.weight as int) + (v.flags as int)
+  .Small(v): v as int
+  .Empty: 0
+
+_apply(x uint, f Fn(uint) uint) uint: f(x)
+
+main() int uses io:
+ x = 4
+ assert(_borrowed_arg(&x, 2, 0) == 2)
+ assert(_borrowed_arg_add(&x, 2, 0) == 4)
+ assert(!_borrowed_receiver(&x, 2))
+ assert(!_borrowed_return(&x, 2))
+ assert(!_borrowed_scalar(&x, 2))
+ state = State.dead
+ assert(!_borrowed_enum(&state, 2))
+
+ small i16 = -7
+ wide i64 = -3000000007
+ a uint = 0xffff_ffff_ffff_ffff
+ assert((small as int) == -7)
+ assert((wide / 7) == -428571429)
+ assert(((a / 7) * 7 + (a % 7)) == a)
+
+ item = Item.Value(Outer{inner=Inner{count=small weight=wide} flags=9})
+ assert(_item_value(item) == -3000000005)
+ assert(_item_value(Item.Small(42)) == 42)
+
+ bias = 3
+ assert(_apply(7, |n| n * 6 + bias) == 45)
+
+ total = 0
+ for i..10:
+  if i == 2: continue
+  if i == 8: break
+  total += i
+ assert(total == 26)
+
+ values uint[5] = [3, 5, 7, 11, 13]
+ view = values[1..4]
+ sum = 0
+ weighted = 0
+ for i, value in view:
+  sum += value
+  weighted += i * value
+ assert(sum == 23 && weighted == 29)
+ io.println("backend-interactions:ok")
+ 0

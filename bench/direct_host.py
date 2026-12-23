@@ -20,11 +20,11 @@ def direct_runner(target: str, root: Path) -> tuple[str, ...] | None:
             return ()
         blink = root / ".local" / "emu" / "bin" / "blink"
         return (str(blink),) if blink.is_file() and os.access(blink, os.X_OK) else None
-    if target in ("aarch64-linux", "a64-linux"):
-        if system == "Linux" and arm64:
+    if system == "Linux" and target in ("aarch64-linux", "a64-linux", "riscv64-linux"):
+        arch = "riscv64" if target == "riscv64-linux" else "aarch64"
+        if machine == arch or (arch == "aarch64" and arm64):
             return ()
-        if system == "Linux":
-            runner = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
-            if runner:
-                return (runner,)
+        runner = shutil.which(f"qemu-{arch}") or shutil.which(f"qemu-{arch}-static")
+        if runner:
+            return (runner,)
     return None

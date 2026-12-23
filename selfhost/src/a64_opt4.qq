@@ -329,11 +329,18 @@ emit_zero_off(a *Asm, dr, doff, n uint) uses alloc:
  if o + 2 <= n { a.str_uoff(31, dr, 2, doff + o); o += 2 }
  if o < n { a.str_uoff(31, dr, 1, doff + o) }
 
-/// Zeroes `[FP + off .. FP + off + n)` directly via `stp xzr, xzr, [x29, #off]` when in range.
+/// Zeroes `[FP + off .. FP + off + n)` inline for small and medium frame slots.
 emit_zero_fp(g *AGen, off, n uint) uses alloc:
  if n == 0: return
  if n <= 128 && off + n <= 512 && (off & 7) == 0 { g.used_fp = true; emit_zero_off(&g.a, FP, off, n); return }
- fp_addr(g, 14, off); emit_zero(g, 14, n)
+ fp_addr(g, 14, off)
+ // Avoid a call that blocks FP promotion. Freestanding code may run before SIMD is enabled.
+ if !g.is_raw && 128 < n <= 4096:
+  a = &g.a; a.movz(15, n / 64, 0); a.movi_16b_0(16); top = a.pos()
+  a.stp_q_off(16, 16, 14, 0); a.stp_q_off(16, 16, 14, 32)
+  a.add_imm(14, 14, 64); a.subs_imm(15, 15, 1); a.b_cc(CC_NE, (top as int) - (a.pos() as int))
+  emit_zero_off(a, 14, 0, n % 64); return
+ emit_zero(g, 14, n)
 
 /// Copies `n` bytes from register `src` to `[FP + dst_off]` without `fp_addr` when in range.
 emit_copy_fp_dst(g *AGen, dst_off, src, n uint) uses alloc:

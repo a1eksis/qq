@@ -1,4 +1,4 @@
-/// Pointwise arithmetic on contiguous unsigned views.
+/// Pointwise arithmetic on contiguous integer views.
 import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
 
 // Binary steps reuse BO_* from the AST. These tags occupy the unused lower range.
@@ -8,13 +8,16 @@ _MULTIPLIER = 2
 _UNIFORM = 3
 _MIN = 4
 _MAX = 5
-_SRC uint[_] = [10, 14, 15]
+_POW2 = 6
+_BY_SIGN = 7
+_SRC uint[_] = [14, 15, 10]
 _STEPS = 22
 
 // Values start at V16..V31 and wrap to V2..V7. Division uses V0..V1.
-struct _Step: op, x, y, shift uint, carry bool
+struct _Step: op, x, y, aux uint, carry bool
 struct _Plan:
- iv, elem, ty, n, sources, temps, checks uint
+ iv, elem, input, ty, n, sources, temps, checks uint
+ signed, iter bool
  check uint[4]
  source uint[3]
  tmp, val uint[7]
@@ -42,7 +45,7 @@ _uniform(g *AGen, p *_Plan, id, lid uint) uint:
 // A split header or a private, unaliased frame slot stays fixed across the loop.
 _view(g *AGen, p *_Plan, id uint) uint:
  sm = g.sm; e = sm.ctx.exprs[id]
- if e.kind != EK_INDEX || e.flag || sm.einfo[id].ty != p.elem || !bk_util.is_local(sm, e.b, p.iv): return NO
+ if e.kind != EK_INDEX || e.flag || !bk_util.is_local(sm, e.b, p.iv): return NO
  base = sm.einfo[e.a]
  if sm.ctx.exprs[e.a].kind != EK_IDENT || base.rk != RK_LOCAL || !(sm.tys[base.ty].kind in K_SLICE, K_STR, K_BYTES): return NO
  lid = base.r1
@@ -57,7 +60,7 @@ _view(g *AGen, p *_Plan, id uint) uint:
 _divide(p *_Plan, x, d uint) uint:
  if d == 0: return 0
  if d == 1: return x
- if (d & (d-1)) == 0: return _push(p, BO_SHR, x, ctz(d))
+ if (d & (d-1)) == 0: return _push(p, if p.signed: _POW2 else: BO_SHR, x, ctz(d))
  y = _constant(p, _MULTIPLIER, d)
  if y == 0: return 0
  _push(p, BO_DIV, x, y)
@@ -87,23 +90,25 @@ _small(p const *_Plan, result uint) bool:
    if value[i] > 65535: return false
  true
 
-// When a reciprocal needs an extra bit, fold it in with a halving add.
+// Use the shorter reciprocal when ceil(scale/d)*d - scale <= 2^k.
+// Signed lanes get one less numerator bit, then add the sign to truncate toward zero.
 _splat(g *AGen, p *_Plan, bits uint):
  for i..p.n:
   s = p.step[i]
   if !(s.op in _LITERAL, _MULTIPLIER, _UNIFORM): continue
   v = s.x
   if s.op == _MULTIPLIER:
-   k = 63 - clz(s.x); scale = 1 << (bits + k)
+   k = 63 - clz(s.x); scale = 1 << (bits + k - (p.signed as uint))
    v = (scale - 1) / s.x + 1
-   p.step[i].shift = k; p.step[i].carry = v*s.x - scale > (1 << k)
-   if p.step[i].carry: v = (((0xffffffffffffffff / s.x) >> (63 - bits - k)) + 1) & ((1 << bits) - 1)
+   p.step[i].aux = k; p.step[i].carry = v*s.x - scale > (1 << k)
+   if p.step[i].carry: v = (scale*2-1) / s.x + 1
   dst = _reg(16 + i); r = 17
   if s.op == _UNIFORM:
    reg = a64_reg.pinned_read(g, s.x)
    if reg != 0: r = reg else: _ = a64_reg.try_emit_simple(g, s.x, r)
   else:
    // MOVI can put a byte in any one byte position of each lane.
+   v &= (1 << bits) - 1
    pos = if v == 0: 0 else: ctz(v)/8
    b = v >> (8*pos)
    if b <= 255:
@@ -113,10 +118,15 @@ _splat(g *AGen, p *_Plan, bits uint):
    g.a.mov_imm64(r, v)
   g.a.emit(0x4e000c00|(bits << 13)|(r << 5)|dst)
 
+_input(elem, ty uint) bool:
+ elem == ty || (ty == T_I16 && elem == T_I32) || (ty == T_U16 && elem == T_U32)
+
 _expr(g *AGen, p *_Plan, id uint, depth uint = 0) uint uses mem:
  if depth >= 16: return 0
  sm = g.sm; e = sm.ctx.exprs[id]; t = sm.einfo[id]
  if e.kind == EK_INDEX:
+  if p.iter || !_input(p.elem, t.ty) || (p.sources != 0 && t.ty != p.input): return 0
+  p.input = t.ty
   lid = _view(g, p, id)
   if lid == NO: return 0
   for i..p.n:
@@ -135,16 +145,18 @@ _expr(g *AGen, p *_Plan, id uint, depth uint = 0) uint uses mem:
   return _uniform(g, p, id, base.r1)
  c = bk_util.const_u64(sm, id)
  bits = sm.tys[p.ty].a
- if c.ok && c.v < (1 << bits): return _constant(p, _LITERAL, c.v)
+ if c.ok && (c.v < (1 << bits) || (p.signed && t.ty == p.ty)): return _constant(p, _LITERAL, c.v)
  if t.ty != p.ty: return 0
- if e.kind == EK_CAST && sm.einfo[e.b].ty in p.elem, p.ty: return _expr(g, p, e.b, depth + 1)
+ if e.kind == EK_CAST && (sm.einfo[e.b].ty == p.ty || _input(p.elem, sm.einfo[e.b].ty)): return _expr(g, p, e.b, depth + 1)
  if e.kind != EK_BINARY || !(e.a in BO_OR, BO_AND, BO_XOR, BO_SHL, BO_SHR, BO_ADD, BO_SUB, BO_MUL, BO_DIV): return 0
  x = _expr(g, p, e.b, depth + 1)
  if x == 0: return 0
  if e.a in BO_SHL, BO_SHR, BO_DIV:
   d = bk_util.const_u64(sm, e.c)
   if !d.ok || d.v >= (1 << bits): return 0
-  if e.a == BO_DIV: return _divide(p, x, d.v)
+  if e.a == BO_DIV:
+   if p.signed && d.v >= (1 << (bits-1)): return 0
+   return _divide(p, x, d.v)
   if d.v >= bits: return 0
   if d.v == 0: return x
   return _push(p, e.a, x, d.v)
@@ -152,14 +164,41 @@ _expr(g *AGen, p *_Plan, id uint, depth uint = 0) uint uses mem:
  if y == 0: return 0
  _push(p, e.a, x, y)
 
+_temp(sm *Sema, p const *_Plan, id uint) uint:
+ for i..p.temps:
+  if bk_util.is_local(sm, id, p.tmp[i]): return i
+ p.temps
+
+// Select a constant delta by sign, then apply one wrapping addition.
+_by_sign(sm *Sema, p *_Plan, d IfData) bool:
+ if !p.signed || d.has_bind || d.el_n != 0 || d.th_n != 1 || d.eb_n != 1: return false
+ cond = sm.ctx.exprs[d.cond]
+ if cond.kind != EK_BINARY || cond.a != BO_LT || a64_reg.small_imm(sm, cond.c) != 0: return false
+ j = _temp(sm, p, cond.b)
+ if j == p.temps || sm.einfo[cond.b].ty != p.ty || sm.unify(p.ty, sm.einfo[cond.c].ty) != p.ty: return false
+ delta uint[2]
+ for i..2:
+  st = sm.ctx.stmts[sm.ctx.ids[if i == 0: d.th_s else: d.eb_s]]
+  if st.kind != SK_ASSIGN || !(st.b in AO_ADD, AO_SUB) || !bk_util.is_local(sm, st.a, p.tmp[j]) || sm.einfo[st.c].ty != p.ty: return false
+  c = bk_util.const_u64(sm, st.c)
+  if !c.ok: return false
+  delta[i] = _constant(p, _LITERAL, if st.b == AO_ADD: c.v else: 0-c.v)
+  if delta[i] == 0: return false
+ r = _push(p, _BY_SIGN, p.val[j], delta[0]); if r == 0: return false
+ p.step[r-16].aux = delta[1]
+ p.val[j] = r; true
+
 _plan(g *AGen, p *_Plan, st Stmt, rhs uint) uint:
  sm = g.sm
- if sm.einfo[rhs].ty != p.elem || st.d-1 > p.tmp.len: return 0
+ if sm.einfo[rhs].ty != p.elem || st.d-1 > p.tmp.len-p.temps: return 0
  e = sm.ctx.exprs[rhs]
- if e.kind == EK_CAST && sm.einfo[e.b].ty == T_U32:
-  p.ty = T_U32; rhs = e.b
+ if e.kind == EK_CAST && sm.einfo[e.b].ty == (if p.signed: T_I32 else: T_U32):
+  p.ty = sm.einfo[e.b].ty; rhs = e.b
  for i..st.d-1:
   id = sm.ctx.ids[st.c + i]; s = sm.ctx.stmts[id]; v = sm.sinfo[id]
+  if s.kind == SK_IF:
+   if !_by_sign(sm, p, sm.ctx.ifs[s.a]): return 0
+   continue
   if s.kind != SK_DECL && s.kind != SK_ASSIGN: return 0
   init = if s.kind == SK_DECL: s.b else: s.c
   if init == NO || sm.einfo[init].ty != p.ty: return 0
@@ -170,9 +209,8 @@ _plan(g *AGen, p *_Plan, st Stmt, rhs uint) uint:
    p.tmp[p.temps] = v.var_id; p.val[p.temps] = x; p.temps++
   else:
    // Only loop-local temporaries may change before the final store.
-   j = 0
-   while j < p.temps && !bk_util.is_local(sm, s.a, p.tmp[j]): j++
-   if j == p.temps: return 0
+   j = _temp(sm, p, s.a)
+   if j == p.temps || sm.einfo[s.a].ty != p.ty: return 0
    if s.b in AO_MIN, AO_MAX: x = _push(p, if s.b == AO_MIN: _MIN else: _MAX, p.val[j], x)
    elif s.b in AO_ADD, AO_SUB, AO_MUL: x = _push(p, ao_to_bo(s.b), p.val[j], x)
    elif s.b != AO_SET: return 0
@@ -184,36 +222,75 @@ _ptr(g *AGen, lid, r uint):
  if is_sp_param(g, lid): ld_loc(g, r, g.sp_ptr[lid], T_U64)
  else: ld64_fp(g, r, g.loc_off[lid])
 
-_block(a *Asm, p const *_Plan, result, bits uint) uses alloc:
+// Fold an adjacent product only if this addition or subtraction is its sole consumer.
+_accumulator(p const *_Plan, i, result uint) uint:
+ id = 16+i
+ if i+1 == p.n || _reg(id) == result: return 0
+ s = p.step[i+1]
+ if !(s.op in BO_ADD, BO_SUB) || s.x == s.y: return 0
+ acc = if s.y == id: s.x elif s.op == BO_ADD && s.x == id: s.y else: 0
+ if acc == 0: return 0
+ for j in i+2..p.n:
+  next = p.step[j]
+  if next.op <= _UNIFORM: continue
+  if next.x == id || (next.y == id && !(next.op in BO_SHL, BO_SHR, _POW2)): return 0
+  if next.op == _BY_SIGN && next.aux == id: return 0
+ acc
+
+_block(a *Asm, p const *_Plan, result, bits, dst uint) uses alloc:
  sz =(5-ctz(bits)) << 22
- narrowed = false
+ u = if p.signed: 0 else: 0x20000000
+ narrowed = false; skip = NO
  for i..p.n:
   s = p.step[i]; op = s.op
-  if op in _LITERAL, _MULTIPLIER, _UNIFORM: continue
+  if i == skip || (op in _LITERAL, _MULTIPLIER, _UNIFORM): continue
   v = _reg(16 + i); x = _reg(s.x); y = _reg(s.y)
+  if op == BO_MUL:
+   acc = _accumulator(p, i, result)
+   if acc != 0:
+    skip = i+1; v = _reg(16+skip)
+    // On the last operation the accumulator is dead unless it lives across iterations.
+    if skip+1 == p.n && v == result && !(p.step[acc-16].op in _LITERAL, _MULTIPLIER, _UNIFORM):
+     v = _reg(acc); result = v
+    else: a.rrr(0x4ea01c00, v, _reg(acc), _reg(acc))
+    a.rrr((if p.step[skip].op == BO_ADD: 0x4ea09400 else: 0x6ea09400)-sz, v, x, y)
+    continue
   if op == _LOAD:
-   enc = if p.elem == p.ty: 0x3cc10400 elif p.elem == T_U16 || bits == 16: 0xfc408400 else: 0xbc404400
+   enc = if p.input == p.ty: 0x3cc10400 elif (p.input in T_U16, T_I16) || bits == 16: 0xfc408400 else: 0xbc404400
    a.emit(enc|(_SRC[y] << 5)|v)
-   if p.elem == p.ty: continue
-   if p.elem == T_U8: a.emit(0x2f08a400|(v << 5)|v)
-   if bits == 32: a.emit(0x2f10a400|(v << 5)|v)
+   if p.input == p.ty: continue
+   if p.input == T_U8: a.emit(0x2f08a400|(v << 5)|v)
+   if bits == 32: a.emit(0x0f10a400|u|(v << 5)|v)
+  elif op in _BY_SIGN, _POW2:
+   // For division by 2^k, add 2^k-1 to negative lanes before the shift.
+   a.emit((0x4ea0a800-sz)|(x << 5)|v)
+   if op == _BY_SIGN: a.rrr(0x6e601c00, v, y, _reg(s.aux))
+   else: a.emit(0x6f000400|((bits+y) << 16)|(v << 5)|v)
+   a.rrr(0x4ea08400-sz, v, x, v)
+   if op == _POW2: a.emit(0x4f000400|((bits*2-y) << 16)|(v << 5)|v)
   elif op in BO_DIV, BO_SHR:
    shift = s.y
    if op == BO_DIV:
-    // UMULL/UMULL2 and UZP2 give the high half of each product.
-    m = p.step[s.y-16]; shift = m.shift
-    a.rrr(0x2ea0c000-sz, 0, x, y); a.rrr(0x6ea0c000-sz, 1, x, y)
-    a.rrr(0x4e805800-sz, v, 0, 1)
-    if m.carry: a.rrr(0x6ea00400-sz, v, v, x)
+    m = p.step[s.y-16]; shift = m.aux
+    // SQDMULH is exact here because the shorter signed multiplier is positive.
+    if p.signed && !m.carry: a.rrr(0x4ea0b400-sz, v, x, y)
+    else:
+     a.rrr((0x0ea0c000-sz)|u, 0, x, y); a.rrr((0x4ea0c000-sz)|u, 1, x, y)
+     a.rrr(0x4e805800-sz, v, 0, 1)
+     if m.carry: a.rrr((if p.signed: 0x4ea08400 else: 0x6ea00400)-sz, v, v, x)
+    if p.signed:
+     a.emit(0x4f000400|((bits*2-shift) << 16)|(v << 5)|v)
+     a.emit(0x6f001400|((bits+1) << 16)|(x << 5)|v)
+     continue
     x = v
    if i + 1 == p.n && v == result && p.elem != p.ty && shift <= bits/2:
     a.emit(0x0f008400|((bits-shift) << 16)|(x << 5)); narrowed = true
-   else: a.emit(0x6f000400|((bits*2-shift) << 16)|(x << 5)|v)
+   else: a.emit(0x4f000400|u|((bits*2-shift) << 16)|(x << 5)|v)
   elif op == BO_SHL: a.emit(0x4f005400|((bits + y) << 16)|(x << 5)|v)
   else:
    enc = match op:
-    _MIN: 0x6ea06c00-sz
-    _MAX: 0x6ea06400-sz
+    _MIN: (0x4ea06c00-sz)|u
+    _MAX: (0x4ea06400-sz)|u
     BO_ADD: 0x4ea08400-sz
     BO_SUB: 0x6ea08400-sz
     BO_MUL: 0x4ea09c00-sz
@@ -221,21 +298,37 @@ _block(a *Asm, p const *_Plan, result, bits uint) uses alloc:
     BO_OR: 0x4ea01c00
     _: 0x6e201c00 // EOR
    a.rrr(enc, v, x, y)
- if p.elem == p.ty: a.emit(0x3c810400|(9 << 5)|result)
+ if p.elem == p.ty: a.emit(0x3c810400|(dst << 5)|result)
  else:
   if !narrowed: a.emit((0x0e612800-sz)|(result << 5))
   four = p.elem == T_U8 && bits == 32
   if four: a.emit(0x0e212800)
-  a.emit((if four: 0xbc004400 else: 0xfc008400)|(9 << 5))
+  a.emit((if four: 0xbc004400 else: 0xfc008400)|(dst << 5))
 
-pkg try_map(g *AGen, st Stmt, iv, ir, end, er, eslot uint) bool uses alloc mem:
+// Ignore address tags. Compare the gap in 2-byte inputs or 4-byte outputs according to address order.
+_overlap(a *Asm, dst, src, count uint) uint:
+ a.sub(17, dst, src); a.lsl_imm(17, 17, 8)
+ a.sub(16, 31, 17); a.cmp_imm(17, 0)
+ a.lsr_imm(17, 17, 9); a.lsr_imm(16, 16, 10)
+ a.csel(17, 17, 16, CC_GE); a.cmp(17, count)
+ a.reserve()
+
+pkg try_map(g *AGen, st Stmt, iv, ir, end, er, eslot uint, value uint = NO, input uint = NO) bool uses alloc mem:
  if !g.release || g.is_raw || g.esp != 0 || g.esp_lim < 2 || ir == 0 || ir == er || end < 8: return false
- if st.flag || st.f != 0 || st.d == 0 || a64_reg.small_imm(g.sm, st.a) != 0: return false
+ if st.f != 0 || st.d == 0: return false
+ iter = value != NO
+ if iter { if !st.flag || st.b != NO: return false }
+ elif st.flag || a64_reg.small_imm(g.sm, st.a) != 0: return false
  sm = g.sm; s = sm.ctx.stmts[sm.ctx.ids[st.c + st.d-1]]
  if s.kind != SK_ASSIGN || s.b != AO_SET || sm.ctx.exprs[s.a].kind != EK_INDEX: return false
  elem = sm.einfo[s.a].ty
- if !(elem in T_U8, T_U16, T_U32): return false
- p = _Plan{=iv =elem ty = elem}
+ if !(elem in T_U8, T_U16, T_U32, T_I16, T_I32): return false
+ p = _Plan{=iv =elem input=elem ty=elem signed=sm.is_signed(elem) =iter}
+ if iter:
+  if !_input(elem, input): return false
+  p.input = input; p.sources = 1; p.temps = 1
+  v = _push(&p, _LOAD, NO)
+  p.tmp[0] = value; p.val[0] = v
  out = _view(g, &p, s.a)
  if out == NO: return false
  result = _plan(g, &p, st, s.c)
@@ -246,34 +339,34 @@ pkg try_map(g *AGen, st Stmt, iv, ir, end, er, eslot uint) bool uses alloc mem:
  if end < min_len: return false
  small = NO
  // The scalar loop starts at zero on any failed guard and owns the final tail.
+ if er == 0:
+  er = 1
+  if end > 0xfff: ld64_fp(g, er, eslot) else: g.a.movz(er, end, 0)
  if end > 0xfff || p.checks != 0:
-  stop = if er == 0: 9 else: er
-  if er == 0:
-   if end > 0xfff: ld64_fp(g, stop, eslot) else: g.a.movz(stop, end, 0)
-  g.a.cmp_imm(stop, min_len)
+  g.a.cmp_imm(er, min_len)
   for i..p.checks:
    lid = p.check[i]
    if is_sp_param(g, lid): ld_loc(g, 17, g.sp_len[lid], T_U64)
    else: ld64_fp(g, 17, g.loc_off[lid] + 8)
-   g.a.ccmp(17, stop, 0, CC_HS)
+   g.a.ccmp(17, er, 0, CC_HS)
   small = g.a.reserve()
- _ptr(g, out, 9)
+ // Preserve the iterator base and length in X9 and X10 for the scalar tail.
+ dst = if iter: 15 else: 9
+ _ptr(g, out, dst)
  gaps uint[3]
  for i..p.sources:
   r = _SRC[i]
-  if p.source[i] == out:
-   g.a.mov_reg(r, 9); gaps[i] = NO
+  if iter: g.a.mov_reg(r, 9)
+  elif p.source[i] == out:
+   g.a.mov_reg(r, dst); gaps[i] = NO
    continue
-  _ptr(g, p.source[i], r)
-  gaps[i] = a64_loop.forward_hazard(&g.a, 9, r)
+  else: _ptr(g, p.source[i], r)
+  gaps[i] = if p.input == elem: a64_loop.forward_hazard(&g.a, dst, r) else: _overlap(&g.a, dst, r, er)
  _splat(g, &p, bits)
- if er == 0:
-  er = 16
-  if end > 0xfff: ld64_fp(g, er, eslot) else: g.a.movz(er, end, 0)
  g.a.and_imm(ir, er, 1, 64-ctz(lanes), 63-ctz(lanes))
  g.a.mov_reg(16, ir)
  g.a.align16(); top = g.a.pos()
- _block(&g.a, &p, _reg(result), bits)
+ _block(&g.a, &p, _reg(result), bits, dst)
  g.a.subs_imm(16, 16, lanes)
  g.a.b_cc(CC_NE, (top as int)-(g.a.pos() as int))
  for i..p.sources:

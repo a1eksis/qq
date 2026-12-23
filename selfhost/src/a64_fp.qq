@@ -455,9 +455,13 @@ try_fast_for_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
    if ity.kind == K_ARRAY { fp_addr(g, pr, islot); g.a.mov_imm64(er, ity.b) }
    else { ld64_fp(g, pr, islot); ld64_fp(g, er, islot + 8) }
  j_empty = g.a.reserve()
- done = a64_reduce.try_iter(g, st, si)
- if st.flag: g.a.movz(ir, 0, 0)
+ done = NO
+ if st.flag:
+  g.a.movz(ir, 0, 0)
+  if a64_map.try_map(g, st, si.var2_id, ir, NO, er, 0, si.var_id, si.var_ty):
+   g.a.cmp(ir, er); done = g.a.reserve()
  else:
+  done = a64_reduce.try_iter(g, st, si)
   if esz == 1: g.a.add(er, pr, er) elif esz == 2: g.a.add_lsl(er, pr, er, 1) elif esz == 4: g.a.add_lsl(er, pr, er, 2) else: g.a.add_lsl(er, pr, er, 3)
  vr = g.loc_reg[si.var_id]; dst = if vr != 0: vr else: 0
  s = if esz == 8: 3 elif esz == 4: 2 elif esz == 2: 1 else: 0
@@ -470,5 +474,6 @@ try_fast_for_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
  g.esp -= 2
  if st.flag { g.a.add_imm(ir, ir, 1); g.a.cmp(ir, er); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int)) }
  else { g.a.cmp(pr, er); g.a.b_cc(a64_asm.CC_NE, (body as int) - (g.a.pos() as int)) }
- if done != NO: g.a.patch_b_here(done)
+ if done != NO:
+  if st.flag: g.a.patch_cc_here(done, a64_asm.CC_EQ) else: g.a.patch_b_here(done)
  g.a.patch_cbz_here(j_empty, er); a64_stmt.pop_loop(g); true

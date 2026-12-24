@@ -80,6 +80,11 @@ def main() -> int:
             "fuzz_wave2b_proto": [*sh, "--quick", "--fail-on-findings"],
             "fuzz_soundness": [*both, "--quick", "--jobs", "2", "--no-minimize", "--json-out", str(report)],
             "test_process_capture": sh,
+            "test_pkg_security": sh,
+            "test_pkg_verify_security": sh,
+            "test_return_cleanup": both,
+            "test_dx_queries": sh,
+            "test_fs_at_setgid": [*sh, "--qqc", qqc],
             "diff_fuzz": [*sh, "--stage0", qqc, "--batches", "4", "--jobs", "1", "--all-qemu"],
             "test_kv_recovery": sh,
             "test_fs_traversal": both,
@@ -89,6 +94,7 @@ def main() -> int:
             "test_x64_simd": sh,
             "test_dir_limits": sh,
             "test_audit_tcb": sh,
+            "test_safety_cfg_cutover": [],
             "test_pkg_manifest": sh,
         }
         jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}
@@ -119,8 +125,44 @@ def main() -> int:
             elif name == "crypto_oracle":
                 if json.loads(out)["executed_targets"] != DIGEST_TARGETS.split(","):
                     raise ValueError(f"incomplete digest target coverage: {out}")
+            elif name == "test_fs_at_setgid":
+                lines = [line for line in out.splitlines() if line.startswith("PASS test_fs_at_setgid:")]
+                required = {"interp", "native", "x86_64-linux", "aarch64-linux", "riscv64-linux",
+                            "stage0-interp", "stage0-native"}
+                reported = set(lines[0].partition(":")[2].strip().split(", ")) if len(lines) == 1 else set()
+                if not required <= reported:
+                    raise ValueError(f"incomplete setgid target coverage: {out}")
             skips = "".join("\n" + line for line in out.splitlines() if line.startswith("SKIP "))
             return f"{time.monotonic() - t0:.2f}s{skips}"
+
+        def verify_marks():
+            t0 = time.monotonic()
+            reports = {}
+            for name, compiler in (("Stage 0", qqc), ("Selfhost", qq)):
+                cmd = [compiler, "test", "--json", "-t", "interp", "selfhost/tests/verify_marks.qq"]
+                rc, out, err, expired = run_cmd(cmd, 120, ROOT, settings)
+                if expired or rc:
+                    status = "timeout" if expired else f"exit {rc}"
+                    raise ValueError(f"{name} verify_marks {status}\n{out}{err}")
+                if name == "Stage 0":
+                    rows = [json.loads(line) for line in out.splitlines() if line.strip()]
+                    if len(rows) == 1 and "cases" in rows[0]:
+                        summary, cases, key = rows[0], rows[0]["cases"], "name"
+                    elif rows and rows[-1].get("summary") is True:
+                        summary, cases, key = rows[-1], rows[:-1], "test"
+                    else:
+                        raise ValueError(f"{name} verify_marks has unsupported JSON output: {out}")
+                else:
+                    summary = json.loads(out)
+                    cases = summary["cases"]
+                    key = "name"
+                if not (summary["total"] == summary["passed"] == len(cases) > 0
+                        and summary["failed"] == 0 and all(case["ok"] for case in cases)):
+                    raise ValueError(f"{name} expected nonempty passing verifier mark tests: {out}")
+                reports[name] = [(case["file"], case[key], case["ok"]) for case in cases]
+            if reports["Stage 0"] != reports["Selfhost"]:
+                raise ValueError(f"Stage 0/Selfhost verify_marks parity mismatch: {reports}")
+            return f"{len(reports['Stage 0'])} Stage 0/Selfhost tests match in {time.monotonic() - t0:.2f}s"
 
         def examples():
             t0 = time.monotonic()
@@ -158,7 +200,18 @@ def main() -> int:
 
         failures = 0
         with ThreadPoolExecutor(4) as pool:
-            pending = {name: pool.submit(run, (name, cmd)) for name, cmd in jobs.items()}
+            heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz", "fuzz_soundness",
+                           "verify_marks", "fuzz_wave2b_proto", "test_process_capture",
+                           "test_fs_traversal", "test_fs_exec_modes", "test_kv_recovery", "crypto_oracle")
+            priority = {name: i for i, name in enumerate(heavy_first)}
+            ordered = sorted([*jobs.items(), ("verify_marks", None)],
+                             key=lambda item: (item[0] not in priority,
+                                               priority.get(item[0], 0), item[0]))
+            pending = {
+                name: pool.submit(verify_marks) if name == "verify_marks"
+                else pool.submit(run, (name, cmd))
+                for name, cmd in ordered
+            }
             pending["examples"] = pool.submit(examples)
             pending["STABILITY"] = pool.submit(check_inventory)
             for name, future in pending.items():

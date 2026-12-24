@@ -8,7 +8,7 @@ Covers:
      eliding downstream bounds & div-by-zero checks in `--release`.
   3. Static `disproved` detection (`qq verify --json` & `qq safety --json` -> `"ok": false`)
      for violated call-site `req` and violated branch `ens`.
-  4. 12 adversarial soundness bypass probes executed in `--release` across AArch64,
+  4. Adversarial soundness probes executed in `--release` across AArch64,
      C11 (`-t native`), and `interp` (plus `wasm32` export & `dylib` boundary checks),
      verifying exact runtime trap codes (`0x02` req, `0x03` ens, `0x05` bounds).
 """
@@ -584,8 +584,8 @@ main() uint:
     for name, want_code, src in trap_probes:
         _assert_trap_3_backends(qq, td, name, src, want_code)
 
-    # Proved-only contract elision & soundness regressions (all executed on default, direct, native/C11, interp, and wasm32)
-    proved_only_probes = [
+    # Contract and loop-invariant soundness regressions run on default, direct, C11, interp, and selected wasm32 cases.
+    runtime_trap_probes = [
         # 19. Unproved `req` on reachable/address-taken fn MUST NOT elide downstream bounds check (and traps on bad arg)
         (
             "unproved_req_bounds_retained",
@@ -732,9 +732,106 @@ main() uint uses alloc:
  sneaky_clear_req(&v)
 """,
         ),
+        # 28. An unproved inner-loop invariant MUST NOT hide a reachable divide-by-zero in its body.
+        (
+            "nested_unproved_inv_div_zero",
+            0x10,
+            False,
+            """main() uint uses io:
+ n = args_len() + 1
+ i=1
+ k=0
+ sum=0
+ while k < n inv i > 0:
+  j=n - 1
+  while j < n inv j > 0:
+   if j + 1 == n: i=0
+   sum += 10 / i
+   j += 1
+  k += 1
+ sum
+""",
+        ),
+        # 29. A failed range invariant with an early continue MUST retain the later bounds trap.
+        (
+            "range_continue_unproved_inv_oob",
+            0x05,
+            False,
+            """main() uint uses io:
+ arr uint[4] = [10, 20, 30, 40]
+ s = arr[..]
+ sum = 0
+ n = args_len() + 8
+ for i..n inv i < s.len:
+  if i < s.len: continue
+  sum += s[i]
+ sum
+""",
+        ),
+        # 30. A side-effecting call inside an invariant loop MUST invalidate the divisor fact.
+        (
+            "range_call_mutates_inv_divisor",
+            0x10,
+            False,
+            """zero(p *uint) bool:
+ *p = 0
+ true
+main() uint uses io:
+ d = 1
+ sum = 0
+ n = args_len() + 2
+ for i..n inv d > 0:
+  if i == 0: continue
+  _ = zero(&d)
+  sum += 10 / d
+ sum
+""",
+        ),
     ]
-    for name, want_code, check_wasm, src in proved_only_probes:
+    for name, want_code, check_wasm, src in runtime_trap_probes:
         _assert_trap_3_backends(qq, td, name, src, want_code, check_wasm=check_wasm)
+
+    # Exercise a real early break while keeping the invariant's bounds obligation unresolved.
+    range_break = td / "adv_range_break_unproved_inv.qq"
+    range_break.write_text(
+        """main() int uses io:
+ arr uint[4] = [10, 20, 30, 40]
+ s = arr[..]
+ sum = 0
+ n = args_len() + 8
+ for i..n inv i < s.len:
+  if i == 2: break
+  sum += s[i]
+ sum as int
+"""
+    )
+    run_targets = ["interp", "native"]
+    if direct := _host_direct_target():
+        run_targets.append(direct)
+    for target in run_targets:
+        r = _run([qq, "run", "--release", "-t", target, str(range_break)], td)
+        assert r.returncode == 30, ("range_break_unproved_inv", target, r.returncode, r.stdout, r.stderr)
+
+    # Failed loop assumptions must also leave complete, consistent verification summaries.
+    loop_reports = {
+        "nested_unproved_inv_div_zero": (3, 0, 0, "div"),
+        "range_continue_unproved_inv_oob": (2, 0, 0, "bounds"),
+        "range_break_unproved_inv": (2, 0, 0, "bounds"),
+        "range_call_mutates_inv_divisor": (2, 0, 0, "div"),
+    }
+    for name, (unknown, proved, elidable, kind) in loop_reports.items():
+        p = td / f"adv_{name}.qq"
+        vr = _run([qq, "verify", "--json", str(p)], td)
+        assert vr.returncode == 0, (name, vr.stdout, vr.stderr)
+        vd = json.loads(vr.stdout)
+        assert (vd["unknown"], vd["proved"], vd["disproved"], vd["assumed"], vd["elidable"]) == (
+            unknown, proved, 0, 0, elidable
+        ), (name, vd)
+        assert any(o["kind"] == kind and o["status"] == "unknown" for o in vd["obligations"]), (name, vd)
+        sr = _run([qq, "safety", "--json", str(p)], td)
+        assert sr.returncode == 0, (name, sr.stdout, sr.stderr)
+        sd = json.loads(sr.stdout)
+        assert sd["ok"] is True and sd["unresolved_obligations"] == unknown, (name, sd)
 
     # Verify statically in C11 + receipt that an unproved `req` on an address-taken/exported fn
     # retains its downstream bounds check (`qq_idx == 1`, `bounds_proved == 0`, `bounds_retained == 1`)!
@@ -823,7 +920,7 @@ main() uint uses state: work(10)
     assert _run([str(b_imp)], td).returncode == 11, "impure req was unsoundly elided in --release!"
     assert _run([str(b_unc)], td).returncode == 10, "--release --unchecked should preserve contract stripping!"
 
-    return len(trap_probes) + len(proved_only_probes) + 4
+    return len(trap_probes) + len(runtime_trap_probes) + 5
 
 
 def main() -> int:

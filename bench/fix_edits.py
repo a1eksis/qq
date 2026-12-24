@@ -221,6 +221,7 @@ def check(qq, stage0, wd):
 
     verify('YES=true\nmain() uses alloc:\n use s=f"猫 {if YES@{ i=1; i++; i } else: 0}"\n assert(s.len>0)\n', " ", old=":")
     verify('FLAG=1\nmain() { x=1; _=if x==FLAG@{x++; x} else { 0 } }\n', " ", old=":")
+    verify('fn main() uint@ {\n 0\n}\nflag() bool@{ true }\n', "", " ", old=":")
     verify('peek() uint@ { pad byte[64]; pad[0] as uint }\n'
            'reset() void@ { n uint; _=n }\n'
            'next() uint@ { n byte=4; n as uint }\n', old=":")
@@ -262,6 +263,7 @@ basic(with,n uint) Pair: {with n}
 mixed(use,n uint) Pair: {use b=n}
 calls() Pair: {with(4),6}
 struct One: a uint
+single() One: {0}
 pick(ok bool) One: if ok: {with(4)} else: {with(2)}
 arm(n uint) One: match n { 0: {n}, _: {1} }
 struct Duo: a uint, byte uint

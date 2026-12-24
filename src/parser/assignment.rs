@@ -16,6 +16,16 @@ impl Parser<'_> {
         }
         let mut i = 2;
         while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Doc(_)) { i += 1; }
+        // A lone scalar literal can be the result. A postfix or binary
+        // operation on the closing brace still belongs to an expression.
+        if self.peek(i).kind == TokKind::Minus && matches!(self.peek(i + 1).kind, TokKind::Int(_) | TokKind::Float(_)) { i += 1; }
+        if matches!(ret, Some(TypeExpr::Named(_))) && matches!(self.peek(i).kind,
+            TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_) | TokKind::True | TokKind::False)
+        {
+            i += 1;
+            while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { i += 1; }
+            return self.peek(i).kind == TokKind::RBrace && matches!(self.peek(i + 1).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof);
+        }
         let TokKind::Ident(name) = &self.peek(i).kind else { return false };
         if name == "with" || name == "use" { return false; }
         let ty = self.peek(i + 1);

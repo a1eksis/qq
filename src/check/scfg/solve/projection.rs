@@ -122,7 +122,7 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
         }
         if !found { let _ = add_dep(st, Dep { place: dk, target: tk, origin: op.span, kind: op.flags, address: direct_address, ..Dep::default() }); }
     } else if op.subkind == 3 || matches!(expression, Some(Expr::Lambda { .. })) {
-        if op.subkind == 3 { for d in &mut st.deps { if d.place == dk && d.target == tk { d.generation = 0; } } }
+        if op.subkind == 3 { for d in &mut st.deps { if d.place == dk && d.target == tk { d.generation = 0; d.reset_op = 0; } } }
         let _ = add_dep(st, Dep { place: dk, target: tk, origin: op.span, kind: op.flags, address: direct_address, ..Dep::default() });
     } else {
         st.clear_deps(dk);

@@ -11,7 +11,7 @@ pub(crate) fn solve_cfg(c: &Checked, cfg: &Scfg, sum: &Summary, facts: &Facts) -
     let mut head = 0; let max = (cfg.blocks.len() * 16).clamp(256, 4_096);
     while head < queue.len() && res.iterations < max as u32 {
         let b = queue[head]; head += 1; in_queue[b] = false; res.iterations += 1; let mut st = states[b].clone();
-        for &i in &by_block[b] { transfer(c, cfg, &mut st, sum, cfg.ops[i], facts, false, &mut res.diags); }
+        for &i in &by_block[b] { transfer(c, cfg, &mut st, sum, cfg.ops[i], i as u32, facts, false, &mut res.diags); }
         let term = cfg.blocks[b].terminator_op;
         if term != SC_NO && let Some(op) = cfg.ops.get(term as usize) && op.kind == SC_EXIT && op.subkind == SC_BRANCH {
             for t in [op.target, op.target2] {
@@ -24,7 +24,7 @@ pub(crate) fn solve_cfg(c: &Checked, cfg: &Scfg, sum: &Summary, facts: &Facts) -
     }
     res.converged = head == queue.len(); res.widened = !res.converged;
     for (b, mut st) in states.into_iter().enumerate().filter(|(_, s)| s.reached) {
-        for &i in &by_block[b] { transfer(c, cfg, &mut st, sum, cfg.ops[i], facts, true, &mut res.diags); }
+        for &i in &by_block[b] { transfer(c, cfg, &mut st, sum, cfg.ops[i], i as u32, facts, true, &mut res.diags); }
     }
     res
 }

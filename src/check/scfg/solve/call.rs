@@ -3,6 +3,10 @@ use super::*;
 mod receiver;
 mod store;
 mod parameter;
+#[cfg(test)]
+mod arena_tests;
+#[cfg(test)]
+mod reset_span_tests;
 use super::alias::{check_alias, expr_key};
 use super::super::summary::{call_intra_edges, direct_call_id};
 use super::super::args::actual_args;
@@ -211,7 +215,7 @@ fn swap_deps(cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, out: &mut Ve
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, sum: &Summary, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
+pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, sum: &Summary, op: ScfgOp, op_index: u32, emit_it: bool, out: &mut Vec<Diag>) {
     let dk = place_key(cfg, op.dst);
     if op.subkind == 3 && op.src != SC_NO {
         if dk != u64::MAX {
@@ -297,6 +301,19 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                     if cs.scalar_self_fmask & (1 << i) != 0 { st.inval_scalar_fields(compose_field(key, i), op.span); }
                 }
             }
+        }
+    }
+    if inc_ar && op.place != SC_NO && (cs.is_arena || recv.is_some_and(|id| arena_ty(c, c.ty_of(id)))) {
+        let keys = receiver_key_cache.get_or_insert_with(|| receiver_keys(c, cfg, st, op));
+        for &key in keys.iter() {
+            let mut hit = false;
+            for d in &mut st.deps {
+                if d.kind == 3 && invalidated(*d, key) {
+                    if d.generation == 0 { d.reset_op = op_index.checked_add(1).unwrap_or(0); }
+                    d.generation = 1; hit = true;
+                }
+            }
+            if hit { let _ = add_event(&mut st.inval, root_only(key), op.span); }
         }
     }
     if mut_recv {

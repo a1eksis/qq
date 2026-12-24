@@ -107,7 +107,12 @@ pub(super) fn call_returns_view(c: &Checked, op: ScfgOp) -> bool { is_view_expr(
 pub(super) fn call_is_arena_reset(c: &Checked, op: ScfgOp) -> bool {
     if op.origin_expr == SC_NO { return false; }
     let Expr::Call { callee, .. } = c.program.arena.get_expr(ExprId(op.origin_expr)).0 else { return false };
-    let Expr::Field { name, .. } = c.program.arena.get_expr(*callee).0 else { return false };
+    let name = match c.program.arena.get_expr(*callee).0 {
+        Expr::Field { name, .. } => name,
+        Expr::Ident(name) if super::super::summary::direct_call_id(c, op.origin_expr)
+            .is_some_and(|fid| c.fns[fid as usize].recv.is_some()) => name,
+        _ => return false,
+    };
     matches!(name.as_str(), "reset" | "rewind" | "close")
 }
 pub(super) fn arena_ty(c: &Checked, ty: crate::types::TyId) -> bool {
@@ -124,11 +129,17 @@ pub(super) fn single_deref(cfg: &Scfg, pid: u32) -> bool {
     cfg.places.get(pid as usize).is_some_and(|p| p.projection_len == 1 && cfg.projections.get(p.projection_start as usize).is_some_and(|q| q.kind == SC_PROJ_DEREF))
 }
 
+pub(super) fn invalidation_span(cfg: &Scfg, st: &State, dep: Dep, fallback: ScfgSpan) -> ScfgSpan {
+    // Zero retains root-event diagnostics for dependencies without a recorded reset.
+    dep.reset_op.checked_sub(1).and_then(|i| cfg.ops.get(i as usize)).map_or_else(
+        || event(&st.inval, root_only(dep.target)).map_or(fallback, |i| st.inval[i].span), |op| op.span)
+}
+
 pub(super) fn check_descendant_read(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
     if !emit_it || st.trust != 0 { return; }
     // check_read already classified the value itself, including any owner close.
     if let Some(d) = st.source_deps(key).find(|d| d.generation != 0 && d.place != key && root_only(d.place) == key) {
-        let invalidation = event(&st.inval, root_only(d.target)).map_or(span, |i| st.inval[i].span);
+        let invalidation = invalidation_span(cfg, st, *d, span);
         emit(out, diag(DIAG_VIEW_MUT, cfg, d.place, span, d.origin, invalidation));
     }
 }

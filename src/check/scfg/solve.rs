@@ -22,10 +22,12 @@ use crate::types::Ty;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Event { key: u64, span: ScfgSpan }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Dep { place: u64, target: u64, generation: u8, origin: ScfgSpan, kind: u8, address: bool, conditional: bool, epoch: bool, storage: Option<storage::StorageRef> }
+struct Dep { place: u64, target: u64, generation: u8, reset_op: u32, origin: ScfgSpan, kind: u8, address: bool, conditional: bool, epoch: bool, storage: Option<storage::StorageRef> }
 impl Dep {
     fn physical(self) -> bool { !self.epoch && self.kind != 3 }
     fn lifetime(self) -> bool { !self.epoch }
+    // The reset reference follows the dependency supplying the invalid generation.
+    fn reset_from(self, parent: Self) -> u32 { if parent.generation > self.generation { parent.reset_op } else { self.reset_op } }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
@@ -197,7 +199,7 @@ fn check_read(cfg: &Scfg, st: &State, pid: u32, span: ScfgSpan, emit_it: bool, o
             emit(out, diag(kind, cfg, d.place, span, d.origin, st.closed[i].span)); return;
         }
         if let Some(i) = d.lifetime().then(|| event(&st.moved, tk).or_else(|| (tr != tk).then(|| event(&st.moved, tr)).flatten())).flatten() { emit(out, diag(DIAG_VIEW_MOVED, cfg, d.place, span, d.origin, st.moved[i].span)); return; }
-        if d.generation != 0 { let inv = event(&st.inval, tr).map_or(span, |i| st.inval[i].span); emit(out, diag(DIAG_VIEW_MUT, cfg, d.place, span, d.origin, inv)); return; }
+        if d.generation != 0 { let inv = invalidation_span(cfg, st, *d, span); emit(out, diag(DIAG_VIEW_MUT, cfg, d.place, span, d.origin, inv)); return; }
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -241,7 +243,7 @@ fn check_assign_escape(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, op: S
 }
 
 #[allow(clippy::too_many_arguments)]
-fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, facts: &Facts, emit_it: bool, out: &mut Vec<Diag>) {
+fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, op_index: u32, facts: &Facts, emit_it: bool, out: &mut Vec<Diag>) {
     match op.kind {
         SC_TRUST => {
             if op.subkind == SC_TRUST_ENTER { st.trust += 1; }
@@ -358,7 +360,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             if overlap(a, b) && emit_it && st.trust == 0 { emit(out, diag(DIAG_ALIAS_MUT, cfg, a, op.span, op.span, op.span)); }
             st.inval(a, op.span, false); st.kill_splits(a); st.inval(b, op.span, false); st.kill_splits(b);
         }
-        SC_CALL => transfer_call(c, cfg, st, facts, sum, op, emit_it, out),
+        SC_CALL => transfer_call(c, cfg, st, facts, sum, op, op_index, emit_it, out),
         SC_CLOSE => projection::close(c, cfg, st, op, emit_it, out),
         SC_DROP => if op.place != SC_NO {
             let k = if op.subkind == 2 { place_key(cfg, op.place) } else { root_key(cfg, op.place) };
@@ -440,7 +442,7 @@ mod tests {
         let _ = add_dep(&mut st, Dep { place: place_key(&cfg, src), target: owner, ..Dep::default() });
         let mut operation = op(SC_COPY).sub(1).data(dst, src, SC_NO);
         operation.origin_expr = expr.0;
-        transfer(&c, &cfg, &mut st, &Summary::default(), operation, &facts, false, &mut vec![]);
+        transfer(&c, &cfg, &mut st, &Summary::default(), operation, SC_NO, &facts, false, &mut vec![]);
         assert!(st.deps.iter().any(|d| d.place == place_key(&cfg, dst) && d.target == owner));
     }
 
@@ -457,15 +459,17 @@ mod tests {
         let (lk, sk, ak, bk) = (place_key(&cfg, lambda), place_key(&cfg, saved), place_key(&cfg, a), place_key(&cfg, b));
         let mut st = State::default();
         for target in [ak, bk] {
-            let _ = add_dep(&mut st, Dep { place: lk, target, generation: 1, ..Dep::default() });
+            let _ = add_dep(&mut st, Dep { place: lk, target, generation: 1, reset_op: 7, ..Dep::default() });
         }
         st.copy_deps(sk, lk);
         let mut out = vec![];
         for (i, target) in [a, b].into_iter().enumerate() {
-            transfer(&c, &cfg, &mut st, &Summary::default(), op(SC_BORROW).sub(3).data(lambda, target, target), &facts, false, &mut out);
+            transfer(&c, &cfg, &mut st, &Summary::default(), op(SC_BORROW).sub(3).data(lambda, target, target), SC_NO, &facts, false, &mut out);
             assert_eq!(st.deps.iter().find(|d| d.place == lk && d.target == ak).unwrap().generation, 0);
             assert_eq!(st.deps.iter().find(|d| d.place == lk && d.target == bk).unwrap().generation, u8::from(i == 0));
-            assert!(st.deps.iter().filter(|d| d.place == sk).all(|d| d.generation == 1));
+            assert_eq!(st.deps.iter().find(|d| d.place == lk && d.target == ak).unwrap().reset_op, 0);
+            assert_eq!(st.deps.iter().find(|d| d.place == lk && d.target == bk).unwrap().reset_op, if i == 0 { 7 } else { 0 });
+            assert!(st.deps.iter().filter(|d| d.place == sk).all(|d| d.generation == 1 && d.reset_op == 7));
         }
         st.inval(ak, ScfgSpan::default(), true);
         check_read(&cfg, &st, lambda, ScfgSpan::default(), true, &mut out);

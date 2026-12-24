@@ -104,7 +104,7 @@ pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old:
             let Some(target) = copy_dep_place(prefix, d.target, root_only(prefix)) else { continue };
             for child in old.iter().filter(|child| child.place == target && child.physical()) {
                 aliases.push(Dep { conditional: d.conditional || child.conditional,
-                    generation: d.generation.max(child.generation), ..*child });
+                    generation: d.generation.max(child.generation), reset_op: child.reset_from(*d), ..*child });
             }
         }
     }

@@ -86,7 +86,7 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
             let start = copy.len();
             copy.extend(st.deps.iter().copied().filter(|child| child.place == target && child.target != dst));
             if copy.len() == start && target != dst {
-                copy.push(Dep { place: dst, target, generation: d.generation, conditional: d.conditional, origin: op.span, ..Dep::default() });
+                copy.push(Dep { place: dst, target, generation: d.generation, reset_op: d.reset_op, conditional: d.conditional, origin: op.span, ..Dep::default() });
             }
         } else if d.target != dst {
             copy.push(Dep { place: dst, origin: op.span, ..*d });
@@ -110,7 +110,7 @@ fn deref(c: &Checked, st: &mut State, facts: &Facts, op: ScfgOp, dst: u64, src: 
         let start = copy.len();
         copy.extend(st.deps.iter().copied().filter(|child| child.place == d.target && child.target != dst));
         if copy.len() == start && d.target != dst && anchor(c, facts, op.origin_expr, d.target) {
-            copy.push(Dep { place: dst, target: d.target, generation: d.generation, conditional: d.conditional, origin: op.span, ..Dep::default() });
+            copy.push(Dep { place: dst, target: d.target, generation: d.generation, reset_op: d.reset_op, conditional: d.conditional, origin: op.span, ..Dep::default() });
         }
     }
     if found {

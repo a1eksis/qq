@@ -2,12 +2,13 @@
 /// civil dates (`DateTime`), and strict RFC 3339 parsing/formatting (zero-float).
 
 import std/str
+import std/str_int: EIGHT_ZEROS, nondigits, swar8
+import std/bytes: read_u64_le
 
 const _U64_MAX = 0xffff_ffff_ffff_ffff
 const _I64_MIN_DAYS = -106_751_991_167_301
 const _I64_MAX_DAYS = 106_751_991_167_300
 const _MDAYS byte[13] = [0,31,28,31,30,31,30,31,31,30,31,30,31]
-const _P10 word[9] = [0,100_000_000,10_000_000,1_000_000,100_000,10_000,1_000,100,10]
 const _DIG2 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
 /// Monotonic timestamp in nanoseconds.
@@ -174,47 +175,52 @@ parse_rfc3339(s str) DateTime!badtime:
  if n<20: fail badtime
  sep=s[10]
  if sep!='T'&&sep!='t'&&sep!=' ': fail badtime
- i=19; ns=0
- if s[19]=='.':
-  i=20
-  // Eight digits from offset 20 require at least 29 bytes with Z, 34 with ±HH:MM.
-  if n>=34||n>=29&&(s[n-1] in 'Z','z'):
-   ns=str.read_digits8(s,20) else badtime
-   i=28
-  while i<n:
-   d=(s[i]-'0') as uint
-   if d>9: break
-   if i<29: ns=ns*10+d
-   i++
-  digits=i-20
-  if digits==0||i>=n: fail badtime
-  if digits<9: ns*=_P10[digits]
  w0=(s[0] as uint)|((s[1] as uint)<<8)|((s[2] as uint)<<16)|((s[3] as uint)<<24)|((s[4] as uint)<<32)|((s[5] as uint)<<40)|((s[6] as uint)<<48)|((s[7] as uint)<<56)
  w2=(s[11] as uint)|((s[12] as uint)<<8)|((s[13] as uint)<<16)|((s[14] as uint)<<24)|((s[15] as uint)<<32)|((s[16] as uint)<<40)|((s[17] as uint)<<48)|((s[18] as uint)<<56)
  x0=w0^0x2d30_302d_3030_3030
  x2=w2^0x3030_3a30_303a_3030
  d6=(s[8]-'0') as uint; d7=(s[9]-'0') as uint
- bad=(((x0|(x0+0x0606_0606_0606_0606))|(x2|(x2+0x0606_0606_0606_0606)))&0xf0f0_f0f0_f0f0_f0f0)|(x0&0xff00_00ff_0000_0000)|(x2&0x0000_ff00_00ff_0000)
+ bad=nondigits(x0)|nondigits(x2)|(x0&0xff00_00ff_0000_0000)|(x2&0x0000_ff00_00ff_0000)
  if bad!=0||d6>9||d7>9: fail badtime
- // (x*0x0a01)>>8 combines adjacent digits as 10*tens+ones without a byte carry.
- date=(x0*0x0a01)>>8; clock=(x2*0x0a01)>>8
- yr=((((date&0x00ff_00ff)*0x0064_0001)>>16)&0xffff) as int
- mo=(date>>40)&255; dy=d6*10+d7
- hr=clock&255; mn=(clock>>24)&255; sc=clock>>48
- if dy==0||dy>days_in_month(yr,mo)||hr>23||mn>59||sc>59: fail badtime
- off int = 0
- tz=s[i]
- if tz=='Z'||tz=='z':
-  if i+1!=n: fail badtime
- elif tz=='+'||tz=='-':
-  if i>n||n-i<6||n-i>6||s[i+3]!=':': fail badtime
+ i=n-1; off int=0
+ if s[i]!='Z'&&s[i]!='z':
+  if n<25: fail badtime
+  i=n-6; tz=s[i]
+  if tz!='+'&&tz!='-'||s[i+3]!=':': fail badtime
   h0=(s[i+1]-'0') as uint; h1=(s[i+2]-'0') as uint; m0=(s[i+4]-'0') as uint; m1=(s[i+5]-'0') as uint
   if h0>9||h1>9||m0>9||m1>9: fail badtime
   oh=h0*10+h1; om=m0*10+m1
   if oh>23||om>59: fail badtime
   mag=(oh*3600+om*60) as int
   off=if tz=='-': -mag else: mag
- else: fail badtime
+ ns=0
+ if i!=19:
+  if i<21||s[19]!='.': fail badtime
+  if i<=23:
+   x=(s[20]-'0') as uint
+   y=if i>21: (s[21]-'0') as uint else: 0
+   z=if i>22: (s[22]-'0') as uint else: 0
+   if x>9||y>9||z>9: fail badtime
+   ns=(x*100+y*10+z)*1_000_000
+  elif i<28:
+   // End the load at the zone, then pad the fraction on the right.
+   digits=(read_u64_le(s,i-8)^EIGHT_ZEROS)>>((28-i)*8)
+   if nondigits(digits)!=0: fail badtime
+   ns=swar8(digits)*10
+  else:
+   part=str.read_digits8(s,20) else badtime
+   ns=part*10
+   if i>28:
+    d=(s[28]-'0') as uint
+    if d>9: fail badtime
+    ns+=d
+    for j in 29..i { if (s[j]-'0')>9: fail badtime }
+ // (x*0x0a01)>>8 combines adjacent digits as 10*tens+ones without a byte carry.
+ date=(x0*0x0a01)>>8; clock=(x2*0x0a01)>>8
+ yr=((((date&0x00ff_00ff)*0x0064_0001)>>16)&0xffff) as int
+ mo=(date>>40)&255; dy=d6*10+d7
+ hr=clock&255; mn=(clock>>24)&255; sc=clock>>48
+ if dy==0||dy>days_in_month(yr,mo)||hr>23||mn>59||sc>59: fail badtime
  DateTime{year=yr month=mo day=dy hour=hr min=mn sec=sc nsec=ns off_sec=off}
 
 /// Formats `self` as RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
@@ -337,7 +343,7 @@ test "time civil calendar, leap years, epoch boundaries, and strict RFC 3339":
  fmt_unix_rfc3339(0,&b); assert(b.as_str()=="1970-01-01T00:00:00Z"); b.clear()
  dt5=parse_rfc3339("2025-06-15T12:34:56.123456789999z")?
  assert(dt5.nsec==123456789)
- // Eight digits before an offset, then a shorter fraction where the zone starts inside the same word.
+ // Eight digits before an offset, then a shorter fraction on the millisecond path.
  full=parse_rfc3339("1989-09-29T19:58:57.00123004+05:45")?
  short=parse_rfc3339("1989-09-29T19:58:57.009-03:30")?
  assert(full.nsec==1_230_040&&full.to_unix_sec()?==623081637)
@@ -347,7 +353,7 @@ test "time civil calendar, leap years, epoch boundaries, and strict RFC 3339":
   "","2024-02-29T00:00:00","1900-02-29T00:00:00Z","2100-02-29T00:00:00Z","2023-02-29T00:00:00Z",
   "2024-00-01T00:00:00Z","2024-13-01T00:00:00Z","2024-01-00T00:00:00Z","2024-01-32T00:00:00Z","2024-04-31T00:00:00Z",
   "2024-01-01T24:00:00Z","2024-01-01T00:60:00Z","2024-01-01T23:59:60Z","2024-06-30T23:59:60Z",
-  "2024-01-01T00:00:00.00123x04+05:45","2024-01-01T00:00:00.123456789xZ",
+  "2024-01-01T00:00:00.00123x4+05:45","2024-01-01T00:00:00.12345678900000000/Z","2024-01-01T00:00:00.91/Z",
   "2024-01-01T00:00:00.Z","2024-01-01T00:00:00.1xZ","2024-01-01T00:00:00+24:00","2024-01-01T00:00:00-24:00",
   "2024-01-01T00:00:00+00:60","2024-01-01T00:00:00+0100","2024-01-01T00:00:00Z ","2024-01-01X00:00:00Z","2024/01/01T00:00:00Z"
  ]: assert(_bad_rfc(bad))
@@ -357,8 +363,8 @@ test "Unix milliseconds round-trip with offsets, fractions and checked limits":
  for ms in [0,1,999,1000,1_709_164_800_123,_U64_MAX]:
   dt=from_unix_ms(ms)
   assert(dt.off_sec==0&&dt.nsec==ms%1000*1_000_000&&dt.to_unix_ms()?==ms)
- leap=parse_rfc3339("2024-02-29T05:30:00.123999999+05:30")?
- assert(leap.to_unix_ms()?==1_709_164_800_123)
+ leap=parse_rfc3339("2024-02-29T05:30:00.123999+05:30")?
+ assert(leap.nsec==123_999_000&&leap.to_unix_ms()?==1_709_164_800_123)
  high=from_unix_ms(_U64_MAX); high.nsec+=999_999
  assert(high.to_unix_ms()?==_U64_MAX)
  high.nsec++

@@ -1,5 +1,6 @@
 import std/str
 import std/xml
+import std/unicode
 
 _accepts(s str) bool:
  sc=xml.scanner(s)
@@ -30,10 +31,19 @@ test "XML declarations use the XML 1.0 grammar":
  ]
  for s in bad: assert(!_accepts(s))
 
-test "XML 1.0 Fifth Edition names accept supplementary code points":
- name="\xf0\x90\x80\x80"
- doc=str.buf_from("<"); doc.push(name); doc.push("><"); doc.push(name); doc.push("/></"); doc.push(name); doc.push(">");
- assert(_accepts(doc.as_str()))
+test "XML 1.0 Fifth Edition name ranges apply to tags, attributes and PI targets":
+ for cp in [0x370,0x37f,0x200c,0x2070,0x218f,0x2c00,0x3001,0xd7ff,0xf900,0xfdcf,0xfdf0,0xfffd,0x10000,0xeffff]:
+  b=str.buf_new(); unicode.push(&b,cp)?; name=b.as_str()
+  doc=f"<?{name}?><{name} {name}='x'></{name}>"
+  assert(_accepts(doc.as_str()))
+ for cp in [0x37e,0x200b,0x200e,0x2041,0x2190,0x2ff0,0x3000,0xe000,0xfdd0,0xfdef,0xf0000]:
+  b=str.buf_new(); unicode.push(&b,cp)?; ch=b.as_str()
+  tag=f"<x{ch}/>"; attr=f"<x x{ch}='y'/>"
+  assert(!_accepts(tag.as_str())&&!_accepts(attr.as_str()))
+ for cp in [0xb7,0x300,0x36f,0x203f,0x2040]:
+  b=str.buf_new(); unicode.push(&b,cp)?; ch=b.as_str()
+  good=f"<x{ch}/>"; bad=f"<{ch}x/>"
+  assert(_accepts(good.as_str())&&!_accepts(bad.as_str()))
 
 test "XML declaration trailing whitespace follows each optional field":
  for ws in [" ","\t","\r","\n"," \t\r\n"]:

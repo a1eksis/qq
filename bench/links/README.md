@@ -53,10 +53,10 @@ We ran `python3 -B bench/links.py --runs 7` on Apple Silicon with macOS. All fou
 
 | Program | Parse + JSON | HTTP + parse + JSON | File CLI | HTTP peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| [qq 0.8.11](links.qq) | 1.21 µs | 112.68 µs | 2.33 ms | 1.91 MiB |
-| [Rust 1.100.1](links.rs) | 3.64 µs | 148.27 µs | 2.53 ms | 2.16 MiB |
-| [Go 1.27.4](links.go) | 6.78 µs | 210.33 µs | 4.50 ms | 12.64 MiB |
-| [Python 3.9.6](links.py) | 113.50 µs | 359.32 µs | 32.09 ms | 16.12 MiB |
+| [qq 0.8.11](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.qq) | 1.21 µs | 112.68 µs | 2.33 ms | 1.91 MiB |
+| [Rust 1.100.1](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.rs) | 3.64 µs | 148.27 µs | 2.53 ms | 2.16 MiB |
+| [Go 1.27.4](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.go) | 6.78 µs | 210.33 µs | 4.50 ms | 12.64 MiB |
+| [Python 3.9.6](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.py) | 113.50 µs | 359.32 µs | 32.09 ms | 16.12 MiB |
 
 The [runner](../links.py) uses `qq build -t aarch64 --release -O3`, `rustc --edition=2021 -O` and `go build`. On a page this small, startup can change the order. The [whole-program comparison](../apps/) uses the same parsers on a page with 8,192 links and 16,384 form controls. [Source counts](../../README.md#pull-links-out-of-html) cover whole files, tests included.
 

@@ -28,10 +28,10 @@ The [full program](bench/links/links.qq) reads a file or URL, extracts links and
 
 | Program | Lines | Source tokens | Parse + JSON |
 | --- | ---: | ---: | ---: |
-| [qq](bench/links/links.qq) | 112 | 1,245 | 1.21 µs |
-| [Rust](bench/links/links.rs) | 320 | 2,662 | 3.64 µs |
-| [Go](bench/links/links.go) | 279 | 2,013 | 6.78 µs |
-| [Python](bench/links/links.py) | 135 | 1,036 | 113.50 µs |
+| [qq](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.qq) | 112 | 1,245 | 1.21 µs |
+| [Rust](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.rs) | 320 | 2,662 | 3.64 µs |
+| [Go](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.go) | 279 | 2,013 | 6.78 µs |
+| [Python](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.py) | 135 | 1,036 | 113.50 µs |
 
 The libraries make a difference here. qq uses [std/html](std/html.qq) and Python uses `html.parser`. Go and Rust scan the tags themselves. The Rust example also handles HTTP over TCP without external crates. [Compare three other programs](bench/apps/).
 

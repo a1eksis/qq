@@ -197,7 +197,7 @@ def replay_record(work: Path, qq: Path, path: Path) -> None:
     python_source = python_dir / "main.py"
     python_source.write_text(rows["python_fresh"]["attempts"][0], encoding="utf-8")
     verify(work, [sys.executable, "-B", python_source])
-    print("pilot record: all accepted sources pass six cases, qq failed-attempt histories replay, the Rust repeat is accepted at attempt two, and one post-verification Rust source is retained separately")
+    print("pilot record: all accepted sources pass six cases, qq failed-attempt histories replay, the Rust repeat passed six cases on attempt one and formatting on attempt two")
 
 
 def load_fresh_record(path: Path) -> dict[str, dict]:

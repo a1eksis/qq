@@ -92,6 +92,20 @@ Reader._append_rest(out *str.Buf, start, left uint) uint!toolong uses alloc:
  out.push(_buffer()[_pos..]); _pos = _end
  left - n
 
+Reader._append_line_rest(out *str.Buf, start, left uint) uint!toolong uses alloc:
+ n = buffered()
+ if n > left:
+  if _buffer()[_pos + left] == '\n':
+   if left > 0:
+    end = if _buffer()[_pos + left - 1] == '\r': left - 1 else: left
+    out.push(_buffer()[_pos.._pos + end])
+   elif out.len > start && out[out.len - 1] == '\r': out.truncate(out.len - 1)
+   _pos += left + 1
+   return left + 1
+  out.truncate(start); fail toolong
+ out.push(_buffer()[_pos..]); _pos = _end
+ left - n
+
 /// Appends bytes up to and including `delim` (or EOF) into `out`.
 /// Returns `false` on clean EOF with 0 bytes. Fails `toolong` without OOM if `max_bytes` is exceeded.
 /// On `toolong`, `out` is restored. Call `skip_until(delim)` to discard the rest of the record.
@@ -110,6 +124,11 @@ Reader.read_until_into(delim byte, out *str.Buf, max_bytes uint = 1048576) bool!
 /// Returns `false` on clean EOF. Fails `toolong` if raw line bytes exceed `max_bytes`.
 Reader.read_line_into(out *str.Buf, max_bytes uint = 1048576) bool!read|toolong uses io alloc:
  start = out.len
+ if max_bytes == 0:
+  while _pos < _end || _refill_for(out, start)?:
+   if _buffer()[_pos] == '\n': { _pos++; return true }
+   out.truncate(start); fail toolong
+  return false
  while _pos < _end || _refill_for(out, start)?:
   n = max_bytes; n min= buffered()
   chunk = _buffer()[_pos.._pos + n]
@@ -120,7 +139,9 @@ Reader.read_line_into(out *str.Buf, max_bytes uint = 1048576) bool!read|toolong 
    elif out.len > start && out[out.len - 1] == '\r': out.truncate(out.len - 1)
    _pos += off + 1
    return true
-  max_bytes = _append_rest(out, start, max_bytes)?
+  next = _append_line_rest(out, start, max_bytes)?
+  if next > max_bytes: return true
+  max_bytes = next
  out.len > start
 
 /// Reads the next line as an owned `str.Buf`, or returns `none` on EOF.
@@ -265,6 +286,15 @@ test "bufio in-memory Reader and Writer edge cases":
  assert(rb.skip_until(':')? == 3)
  out.clear(); rb.read_exact_into(2, &out)?; assert(out.as_str() == "ef")
  out.clear(); rb.read_all_into(&out)?; assert(out.as_str() == "ghi" && rb.eof())
+ exact = reader_str("1234\n"); out.clear()
+ assert(exact.read_line_into(&out, 4)? && out.as_str() == "1234")
+ crlf = reader_str("abc\r\n"); out.clear()
+ assert(crlf.read_line_into(&out, 4)? && out.as_str() == "abc")
+ following = reader_str("abc\ndef\n"); out.clear()
+ assert(following.read_line_into(&out, 3)? && out.as_str() == "abc")
+ out.clear(); assert(following.read_line_into(&out, 3)? && out.as_str() == "def")
+ empty_line = reader_str("\n"); out.clear()
+ assert(empty_line.read_line_into(&out, 0)? && out.len == 0)
  rs = reader_str("xy"); out.clear(); out.push("keep")
  eof_hit = false; rs.read_exact_into(999999, &out) !eof { eof_hit = true } !read { assert(false) }
  assert(eof_hit && out.as_str() == "keep")
@@ -315,6 +345,11 @@ test "bufio fs.File round-trip with tiny 3-byte refill, split CRLF, and zero-all
   re = reader_file(fs.open(ep.as_str())?, 4)
   assert(re.read_byte()? == none && re.eof())
   buf byte[8]; assert(re.read(buf[..])? == 0)
+ fs.write_all(ep.as_str(), "abc\r\n")?
+ if true:
+  split = reader_file(fs.open(ep.as_str())?, 4)
+  split_line = str.buf_new()
+  assert(split.read_line_into(&split_line, 4)? && split_line.as_str() == "abc")
  // Refill the full configured capacity, including above the default.
  if true:
   data = str.repeat("x", 8193)

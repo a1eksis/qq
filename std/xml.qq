@@ -3,6 +3,7 @@
 /// Performs zero DTD entity expansion (100% immune to Billion Laughs / XXE).
 
 import std/map
+import std/str_scan as ss
 import std/str
 import std/unicode
 import std/xml_decl as xd
@@ -59,11 +60,19 @@ _skip_ws(s str,i uint) uint:
 
 _check_xml_chars(s str) bool:
  i=0
- while true:
+ while i<s.len:
+  // The first high bit marks a non-ASCII byte or a byte below space.
+  while s.len-i>=8:
+   w=ss.u64_at(s,i)
+   m=(w|(w-0x2020_2020_2020_2020))&0x8080_8080_8080_8080
+   if m!=0 { i+=ctz(m)>>3; break }
+   i+=8
+  if i==s.len: return true
+  c=s[i]
+  if c<0x80 { if !_is_xml_byte(c): return false; i++; continue }
   cp=unicode.next(s,&i) !badutf8: return false
-  if cp==none: return true
   if !_is_xml_char(cp ?? 0): return false
- false
+ true
 
 _attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
  i=_skip_ws(s,*pos)
@@ -86,31 +95,34 @@ _attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
  *pos=i
  (ns,ne,vs,ve)
 
-_attr_name_skip(s str,pos *uint) ?Attr:
- i=_skip_ws(s,*pos)
- if i>=s.len { *pos=i; return none }
- ns=i; ne=_scan_name(s,ns)
- i=_skip_ws(s,ne); if i>=s.len||s[i]!='=': return none
- i=_skip_ws(s,i+1); if i>=s.len||!(s[i] in '"','\''): return none
- q=s[i]; i++
- off=str.index_of_byte(s[i..],q) else return none
- *pos=i+off+1
- Attr{name=s[ns..ne]}
-
 _attr_step(s str,pos *uint) ?Attr!bad_xml:
  a_ns,a_ne,a_vs,a_ve=_attr_step_span(s,pos)? else return none
  Attr{name=s[a_ns..a_ne] val=s[a_vs..a_ve]}
 
 /// Returns the next attribute, rejecting malformed syntax and duplicate attribute names.
 AttrIter.next() ?Attr!bad_xml:
- if !validated { _validate_attrs(src)?; validated=true }
+ if !validated:
+  _check_xml_chars(src) else bad_xml
+  _validate_attrs(src)?
+  validated=true
  a=_attr_step(src,&pos)? else return none
  if count>=_MAX_ATTRS: fail bad_xml
  count++
  a
 
 _validate_attrs(s str)!bad_xml:
- _check_xml_chars(s) else bad_xml
+ if s.len==0: return
+ // Keep small tags off the full duplicate table. Restart there if the buffer fills.
+ names str[8]; count=0; pos=0
+ while count<names.len:
+  ns,ne,_,_=_attr_step_span(s,&pos)? else return
+  name=s[ns..ne]
+  for j..count: if names[j]==name: fail bad_xml
+  if pos==s.len: return
+  names[count]=name; count++
+ _validate_many(s)?
+
+_validate_many(s str)!bad_xml:
  pos=0; count=0; sd=map.mix_seed(s); k0=sd^0x736f_6d65_7073_6575; k1=(sd*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d
  ns u32[512]; ne u32[512]; ht u16[1024]
  while true:
@@ -128,10 +140,22 @@ _validate_attrs(s str)!bad_xml:
   else:
    prev_pos=0
    while prev_pos < start:
-    p=_attr_name_skip(s,&prev_pos) else break
-    if prev_pos > start: break
-    if p.name==name: fail bad_xml
+    lo,hi,_,_=_attr_step_span(s,&prev_pos)? else break
+    if s[lo..hi]==name: fail bad_xml
   count++
+
+_tag_end(s str,i uint) uint!bad_xml:
+ if i<s.len&&s[i]!='>'&&s[i]!='/'&&!_is_xml_ws(s[i]): fail bad_xml
+ while i<s.len:
+  c=s[i]
+  if c=='>': return i
+  if c=='<': fail bad_xml
+  if c=='"'||c=='\'':
+   i++
+   while i<s.len&&s[i]!=c { if s[i]=='<': fail bad_xml; i++ }
+   if i==s.len: fail bad_xml
+  i++
+ fail bad_xml
 
 _validate_tags(s str,max_depth uint)!bad_xml:
  // Single-pass O(N) upfront check: valid XML 1.0 chars, tag-matching stack, and depth bound.
@@ -139,7 +163,7 @@ _validate_tags(s str,max_depth uint)!bad_xml:
  ts uint[128]; te uint[128]
  n=s.len; i=0; d=0
  while i < n:
-  if s[i]!='<' { i++; continue }
+  if s[i]!='<' { off=str.index_of_byte(s[i..],'<') else break; i+=off }
   if i+1>=n: fail bad_xml
   c1=s[i+1]
   if c1=='?':
@@ -164,16 +188,7 @@ _validate_tags(s str,max_depth uint)!bad_xml:
    i=j+1
   else:
    ns=i+1; ne=_scan_name(s,ns); if ne==ns: fail bad_xml
-   j=ne
-   if j < n&&s[j]!='>'&&s[j]!='/'&&!_is_xml_ws(s[j]): fail bad_xml
-   while j < n&&s[j]!='>':
-    c=s[j]
-    if c=='<'||!_is_xml_byte(c): fail bad_xml
-    if c=='"'||c=='\'':
-     q=c; j++; while j < n&&s[j]!=q { if s[j]=='<'||!_is_xml_byte(s[j]) { fail bad_xml }; j++ }
-     if j>=n: fail bad_xml
-    j++
-   if j>=n: fail bad_xml
+   j=_tag_end(s,ne)?
    is_empty=j > ne&&s[j - 1]=='/'
    if d>=max_depth: fail bad_xml
    if !is_empty { ts[d]=ns; te[d]=ne; d++ }
@@ -226,14 +241,14 @@ Scanner.next() Tok!bad_xml:
    return Tok{kind=TokKind.eof}
   if s[pos]!='<':
    start=pos
-   while pos < n&&s[pos]!='<':
-    c=s[pos]
-    if !_is_xml_byte(c): fail bad_xml
-    if phase!=1&&!_is_xml_ws(c): fail bad_xml
-    if c==']'&&pos+2 < n&&s[pos+1]==']'&&s[pos+2]=='>': fail bad_xml
-    pos++
-   if phase!=1: continue
-   return Tok{kind=TokKind.text raw=s[start..pos]}
+   if phase!=1:
+    pos=_skip_ws(s,pos)
+    if pos<n&&s[pos]!='<': fail bad_xml
+    continue
+   pos+=str.index_of_byte(s[pos..],'<') ?? (n-pos)
+   raw=s[start..pos]
+   if str.contains(raw,"]]>"): fail bad_xml
+   return Tok{kind=TokKind.text =raw}
   start=pos
   if pos+1>=n: fail bad_xml
   c1=s[pos+1]
@@ -285,19 +300,7 @@ Scanner.next() Tok!bad_xml:
   if phase==2: fail bad_xml
   ns=pos+1;ne=_scan_name(s,ns)
   if ne==ns: fail bad_xml
-  i=ne
-  if i < n&&s[i]!='>'&&s[i]!='/'&&!_is_xml_ws(s[i]): fail bad_xml
-  while i < n&&s[i]!='>':
-   c=s[i]
-   if c=='<'||!_is_xml_byte(c): fail bad_xml
-   if c=='"'||c=='\'':
-    q=c;i++
-    while i < n&&s[i]!=q:
-     if s[i]=='<'||!_is_xml_byte(s[i]): fail bad_xml
-     i++
-    if i>=n: fail bad_xml
-   i++
-  if i>=n: fail bad_xml
+  i=_tag_end(s,ne)?
   is_empty=i > ne&&s[i - 1]=='/'
   ae=if is_empty: i - 1 else: i
   raw_attrs=s[ne..ae]

@@ -282,18 +282,23 @@ query_get_dec(query,key str) str.Buf!badurl uses alloc:
  decode(raw)?
 
 /// Appends RFC 3986 query pairs to a caller-owned buffer without per-field temporaries.
-/// Keys and values are percent-encoded. Paths without `?` start with `?`, and later pairs use `&`.
-struct Query: _out *str.Buf
+/// Keys and values are percent-encoded. A prefix with `/` and no `?` is a path, even if it ends in `&`.
+struct Query: _out *str.Buf, _prefix_len uint
 
-/// Starts a query builder over `out`. The buffer remains caller-owned and is not cleared.
-query(out *str.Buf) Query: Query{_out=out}
+/// Builds on a path or query without a fragment. Only the first `?` starts the query. Existing pairs use `&`.
+query(out *str.Buf) Query: Query{_out=out _prefix_len=out.len}
 
 Query._start() uses alloc:
- if _out.len==0: return
- last=_out[_out.len-1]
- if last=='&'||last=='?': return
- s=_out.as_str()
- _out.push_byte(if str.index_of_byte(s,'?')==none&&str.index_of_byte(s,'/')!=none: '?' else: '&')
+ n=_out.len
+ if n==0: return
+ last=_out[n-1]
+ if n==_prefix_len:
+  s=_out.as_str()
+  if sep=str.index_of_byte(s,'?'):
+   if sep+1==n: return
+  elif s[0]=='/'||str.index_of_byte(s,'/')!=none { _out.push_byte('?'); return }
+ elif last=='?': return
+ if last!='&': _out.push_byte('&')
 
 Query._key(key str) uses alloc { _start(); encode_into(key,_out); _out.push_byte('=') }
 
@@ -418,6 +423,10 @@ test "url query builder encodes pairs and typed values in one buffer":
  assert(base=="/search?q=a%20b&p=2")
  path_only=str.buf_from("/alerts"); qp=query(&path_only); qp.add("a","1"); qp.add("b","2")
  assert(path_only=="/alerts?a=1&b=2")
+ amp=str.buf_from("/ab&"); qa=query(&amp); qa.flag("new"); qa.add("x","y")
+ assert(amp=="/ab&?new&x=y")
+ mark=str.buf_from("/search?term=?"); qm=query(&mark); qm.add_u64("page",2)
+ assert(mark=="/search?term=?&page=2")
  raw_q=str.buf_from("a=1"); qr=query(&raw_q); qr.add("b","2")
  assert(raw_q=="a=1&b=2")
  escaped=str.buf_new(); qe=query(&escaped); qe.add("a&b","x=y"); qe.flag("sp ace")

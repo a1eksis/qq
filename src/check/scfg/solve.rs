@@ -284,33 +284,37 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             }) && is_view_expr(c, op.origin_expr);
             check_self(st, cfg, dk, sk, dst_owner, op.span, emit_it, out);
             if dk == u64::MAX { return; }
-            if root_kind(drk) != SC_ROOT_TEMP {
+            let projected = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0);
+            if root_kind(drk) != SC_ROOT_TEMP || projected {
                 let field = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0 && cfg.projections.get(p.projection_start as usize).is_some_and(|q| q.kind == SC_PROJ_FIELD));
                 let inv_key = if field { dk } else { drk };
                 let scalar = assign::scalar(c, cfg, op);
                 let addressed_scalar = scalar && ((dk == drk && st.addressed.contains(&drk))
                     || st.deps.iter().any(|d| field_tag(d.target) != 0 && d.lifetime() && invalidated(*d, dk)));
                 if op.subkind == 0 || op.subkind == 1 {
-                    let aliases = if cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0) {
-                        st.deps.clone()
-                    } else { Vec::new() };
-                    if !assign::indexed(c, cfg, st, op, &aliases) {
-                        if assign::pure_value(c, cfg, facts, op) && !copy::address_bits(c, cfg, st, op, sk) { st.clear_deps(dk); }
-                        else { st.reborrow(dk, sk); }
-                    }
-                    projection::anchor_external(c, st, dk, sk, op);
-                    if is_slice_or_str_expr(c, op.origin_expr) && matches!(root_kind(sk), SC_ROOT_PARAM | SC_ROOT_GLOBAL)
-                        && cfg.places.get(op.src as usize).is_some_and(|p| p.projection_len > 0)
-                        && !st.deps.iter().any(|d| d.place == dk) {
-                        let _ = add_dep(st, Dep { place: dk, target: sk, origin: op.span, ..Dep::default() });
+                    let aliases = if projected { st.deps.clone() } else { Vec::new() };
+                    let indexed = assign::indexed(c, cfg, st, op, &aliases);
+                    if root_kind(drk) != SC_ROOT_TEMP {
+                        if !indexed {
+                            if assign::pure_value(c, cfg, facts, op) && !copy::address_bits(c, cfg, st, op, sk) { st.clear_deps(dk); }
+                            else { st.reborrow(dk, sk); }
+                        }
+                        projection::anchor_external(c, st, dk, sk, op);
+                        if is_slice_or_str_expr(c, op.origin_expr) && matches!(root_kind(sk), SC_ROOT_PARAM | SC_ROOT_GLOBAL)
+                            && cfg.places.get(op.src as usize).is_some_and(|p| p.projection_len > 0)
+                            && !st.deps.iter().any(|d| d.place == dk) {
+                            let _ = add_dep(st, Dep { place: dk, target: sk, origin: op.span, ..Dep::default() });
+                        }
                     }
                     assign::transfer(c, cfg, st, op, &aliases, scalar);
-                    let array_write = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0
-                        && cfg.projections.get(p.projection_start as usize).is_some_and(|p| p.kind == SC_PROJ_INDEX));
-                    if array_write || addressed_scalar || (!scalar && !pure_scalar_field_write(c, cfg, op)) { st.inval(inv_key, op.span, false); }
-                    st.clear_moved_closed(dk);
-                    if dk == drk || single_deref(cfg, op.dst) { st.clear_moved_closed(drk); }
-                    st.update_split(c, cfg, dk, sk, op.origin_expr);
+                    if root_kind(drk) != SC_ROOT_TEMP {
+                        let array_write = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0
+                            && cfg.projections.get(p.projection_start as usize).is_some_and(|p| p.kind == SC_PROJ_INDEX));
+                        if array_write || addressed_scalar || (!scalar && !pure_scalar_field_write(c, cfg, op)) { st.inval(inv_key, op.span, false); }
+                        st.clear_moved_closed(dk);
+                        if dk == drk || single_deref(cfg, op.dst) { st.clear_moved_closed(drk); }
+                        st.update_split(c, cfg, dk, sk, op.origin_expr);
+                    }
                 } else { st.kill_splits(drk); if !scalar || addressed_scalar { st.inval(inv_key, op.span, false); } }
             } else {
                 st.copy_deps(dk, sk);

@@ -87,7 +87,7 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
    dst_own=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_FIELD && _is_view_expr(sm, op.origin_expr)
    check_self_borrow(sm, cfg, st, dk, sk, dst_own, op.span, emit, out)
    if dk==NO: return
-   if key_root_kind(drk)!=SC_ROOT_TEMP:
+   if key_root_kind(drk)!=SC_ROOT_TEMP || p_dst.projection_n>0:
     is_fld=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_FIELD
     inv_key=if is_fld: dk else: drk
     sc=assign_scalar(sm, cfg, op)
@@ -102,20 +102,23 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
      use aliases=vec.new<ScfgDep>()
      if p_dst.projection_n>0:
       for di..st.deps.len: aliases.push(st.deps[di])
-     if !assign_indexed(sm, cfg, st, op, &aliases):
-      if assign_pure_value(sm, cfg, op) && !_address_bits(sm,cfg,st,op,sk): st.clear_deps_of(dk)
-      else: st.reborrow_deps(dk, sk)
-     anchor_external(sm, st, dk, sk, op)
-     if _is_slice_or_str_expr(sm, op.origin_expr) && (key_root_kind(sk)==SC_ROOT_PARAM || key_root_kind(sk)==SC_ROOT_GLOBAL) && op.src<cfg.places.len && cfg.places[op.src].projection_n>0:
-      has_d=false
-      for di..st.deps.len { if st.deps[di].place==dk { has_d=true; break } }
-      if !has_d: _=st.add_dep(dk, sk, 0, op.span, 0)
+     is_idx=assign_indexed(sm, cfg, st, op, &aliases)
+     if key_root_kind(drk)!=SC_ROOT_TEMP:
+      if !is_idx:
+       if assign_pure_value(sm, cfg, op) && !_address_bits(sm,cfg,st,op,sk): st.clear_deps_of(dk)
+       else: st.reborrow_deps(dk, sk)
+      anchor_external(sm, st, dk, sk, op)
+      if _is_slice_or_str_expr(sm, op.origin_expr) && (key_root_kind(sk)==SC_ROOT_PARAM || key_root_kind(sk)==SC_ROOT_GLOBAL) && op.src<cfg.places.len && cfg.places[op.src].projection_n>0:
+       has_d=false
+       for di..st.deps.len { if st.deps[di].place==dk { has_d=true; break } }
+       if !has_d: _=st.add_dep(dk, sk, 0, op.span, 0)
      assign_transfer(sm, cfg, st, op, &aliases, sc)
-     is_arr_w=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_INDEX
-     if is_arr_w || addr_sc || (!sc && !_is_pure_scalar_field_write(sm, cfg, op)): st.invalidate_deps_on(inv_key, op.span)
-     st.clear_moved_closed(dk)
-     if dk==drk || _single_deref(cfg, op.dst): st.clear_moved_closed(drk)
-     update_split_fact(sm, cfg, st, dk, sk, op.origin_expr)
+     if key_root_kind(drk)!=SC_ROOT_TEMP:
+      is_arr_w=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_INDEX
+      if is_arr_w || addr_sc || (!sc && !_is_pure_scalar_field_write(sm, cfg, op)): st.invalidate_deps_on(inv_key, op.span)
+      st.clear_moved_closed(dk)
+      if dk==drk || _single_deref(cfg, op.dst): st.clear_moved_closed(drk)
+      update_split_fact(sm, cfg, st, dk, sk, op.origin_expr)
     else:
      st.kill_splits_touching(drk)
      if !sc || addr_sc: st.invalidate_deps_on(inv_key, op.span)

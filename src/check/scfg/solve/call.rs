@@ -34,12 +34,13 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
     let ek = if eid == SC_NO { u64::MAX } else { expr_key(c, cfg, ExprId(eid), 0) };
     let except = if ek == u64::MAX { pk } else { ek };
     let ty = expr_ty(c, eid).map(|ty| c.types.get(ty));
-    let pointer = matches!(ty, Some(Ty::Ptr { .. }));
+    let direct_ptr = matches!(ty, Some(Ty::Ptr { .. }));
+    let pointer = direct_ptr || receiver::has_ptr_base(c, eid);
     // Replacing an owning element can drop its storage even through a slice alias.
     let owner_slice = matches!(ty, Some(Ty::Slice { is_const: false, inner }) if facts.owns(*inner));
     if root_kind(rk) != SC_ROOT_TEMP {
         if closes { let _ = add_event(&mut st.closed, pk, span); st.end_lifetime(pk, span); }
-        else if mutates && !pointer { st.inval(pk, span, arena); }
+        else if mutates && !direct_ptr { st.inval(pk, span, arena); }
     }
     if !pointer && !owner_slice && !closes { return; }
     let exact = pk != rk && st.deps.iter().any(|d| d.place == pk);
@@ -49,14 +50,16 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
         let d = st.deps[i];
         if d.place != pk && (exact || d.place != rk) { continue; }
         if d.target == pk || d.target == rk || !d.physical() || (!pointer && !owner_slice && d.kind == 0) { continue; }
-        if closes { let _ = add_event(&mut st.closed, d.target, span); st.end_lifetime(d.target, span); }
-        else if mutates { st.inval_except(d.target, except, span, arena); }
-        if closes && pointer { continue; }
+        let tgt = if d.place == pk { d.target } else { copy_dep_place(pk, d.target, rk).unwrap_or(d.target | (1 << 52)) };
+        if closes { let _ = add_event(&mut st.closed, tgt, span); st.end_lifetime(tgt, span); }
+        else if mutates { st.inval_except(tgt, except, span, arena); }
+        if closes && direct_ptr { continue; }
         for j in 0..deps_len {
             let d2 = st.deps[j];
             if d2.place != d.target || d2.target == d.target || !d2.physical() { continue; }
-            if closes { let _ = add_event(&mut st.closed, d2.target, span); st.end_lifetime(d2.target, span); }
-            else if mutates { st.inval_except(d2.target, except, span, arena); }
+            let tgt2 = if d.place == pk { d2.target } else { copy_dep_place(pk, d2.target, rk).unwrap_or(d2.target | (1 << 52)) };
+            if closes { let _ = add_event(&mut st.closed, tgt2, span); st.end_lifetime(tgt2, span); }
+            else if mutates { st.inval_except(tgt2, except, span, arena); }
         }
     }
 }
@@ -141,8 +144,11 @@ fn store_edge(c: &Checked, cfg: &Scfg, st: &mut State, edge: super::super::summa
         }
     }
     let deps = st.deps.clone();
+    let ptr_dst = dst_expr.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }));
     for d in deps {
-        if d.place == dk && d.target != dk && d.physical() && matches!(d.kind, 1 | 2) { content.propagate(st, d.target, op.span); }
+        if d.place == dk && d.target != dk && d.physical() && (matches!(d.kind, 1 | 2) || (ptr_dst && d.kind == 0)) {
+            content.propagate(st, d.target, op.span);
+        }
     }
 }
 pub(super) fn receiver(c: &Checked, op: ScfgOp) -> Option<ExprId> {
@@ -155,19 +161,9 @@ fn receiver_keys(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp) -> Vec<u64> {
     slot_keys(c, cfg, st, op.place, receiver(c, op))
 }
 
-fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, mut expression: Option<ExprId>) -> Vec<u64> {
+fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>) -> Vec<u64> {
     let mut keys = vec![place_key(cfg, pid)];
-    let mut pointer = false;
-    for _ in 0..16 {
-        let Some(id) = expression else { break };
-        if matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }) { pointer = true; break; }
-        expression = match c.program.arena.get_expr(id).0 {
-            Expr::Field { base, .. } | Expr::Deref(base) | Expr::Index { base, .. } => Some(*base),
-            Expr::Ident(_) if matches!(c.expr_res.get(&id), Some(ExprRes::WithField(..))) => { pointer = true; None },
-            _ => None,
-        };
-    }
-    if !pointer { return keys; }
+    if !expression.is_some_and(|id| receiver::has_ptr_base(c, id.0)) { return keys; }
     let mut start = 0;
     for _ in 0..2 {
         let end = keys.len();

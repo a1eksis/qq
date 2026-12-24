@@ -235,17 +235,22 @@ impl<'a> Walker<'a> {
     }
 
     fn lvalue(&mut self, id: ExprId) -> u32 {
+        let mut evaluated = SC_NO;
         match *self.expr(id) {
             // A direct store checks the pointer loan without reading the previous pointee.
             Expr::Deref(base) if matches!(self.expr(base), Expr::Ident(_)) => {
                 let src = self.place(base);
                 self.expr_op(base, op(SC_COPY).sub(SC_COPY_ADDRESS).data(SC_NO, src, SC_NO));
             }
-            Expr::Field { base, .. } | Expr::Deref(base) => { self.expr_value(base); }
-            Expr::Index { base, idx, .. } => { self.expr_value(base); self.expr_value(idx); }
+            Expr::Field { base, .. } | Expr::Deref(base) => { evaluated = self.expr_value(base); }
+            Expr::Index { base, idx, .. } => { evaluated = self.expr_value(base); self.expr_value(idx); }
             _ => {}
         }
-        self.place(id)
+        let place = self.place(id);
+        if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP && p.projection_len > 0) {
+            return self.address_place(id, evaluated, 0);
+        }
+        place
     }
     fn check_send(&mut self, sid: StmtId, dst: u32, ty: TyId) {
         if self.facts.send(ty) { self.stmt_op(sid, op(SC_CHECK_SEND).sub(2).data(SC_NO, dst, SC_NO).aux(ty.0)); }

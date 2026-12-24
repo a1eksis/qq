@@ -290,6 +290,20 @@ pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: 
                 }
             }
         }
+    } else if tk != u64::MAX && root_kind(trk) == SC_ROOT_TEMP && !has_index && !owned {
+        let subject = call::receiver(c, op).or_else(|| super::super::args::actual_args(c, op.origin_expr).next().map(|a| a.expr));
+        if subject.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. })) {
+            let deps = st.deps.clone();
+            for d in &deps {
+                if d.place != tk || d.target == tk || d.target == trk || !d.closes_target() || d.storage.is_some() { continue; }
+                mark_closed(cfg, st, d.target, op.span, emit_it, out);
+                for child in &deps {
+                    if child.place == d.target && child.target != d.target && child.closes_target() {
+                        mark_closed(cfg, st, child.target, op.span, false, out);
+                    }
+                }
+            }
+        }
     } else if tk != u64::MAX && has_index && !owned {
         let index = projections.iter().filter(|p| p.kind == SC_PROJ_INDEX).filter_map(|p| {
             match c.program.arena.exprs.get(p.value as usize) { Some((Expr::Int(n), _)) => Some(*n), _ => None }

@@ -1,6 +1,20 @@
 //! Separate receiver backing lifetimes from field mutation epochs.
 use super::*;
 
+pub(super) fn has_ptr_base(c: &Checked, mut eid: u32) -> bool {
+    for _ in 0..16 {
+        if eid == SC_NO { return false; }
+        if matches!(expr_ty(c, eid).map(|t| c.types.get(t)), Some(Ty::Ptr { .. })) { return true; }
+        let Some((ex, _)) = c.program.arena.exprs.get(eid as usize) else { return false };
+        eid = match *ex {
+            Expr::Field { base, .. } | Expr::Deref(base) | Expr::Index { base, .. } => base.0,
+            Expr::Ident(_) if matches!(c.expr_res.get(&ExprId(eid)), Some(ExprRes::WithField(..))) => return true,
+            _ => return false,
+        };
+    }
+    false
+}
+
 // Incoming pointer roots have no self-dependency to follow in effect().
 pub(super) fn mutate_incoming_fields(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, arena: bool) {
     let Some(expression) = receiver(c, op) else { return };

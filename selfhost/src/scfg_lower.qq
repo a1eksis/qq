@@ -291,14 +291,17 @@ _loop(w *LowerWalk, sid uint, cond_e, seed, range_hi, body_s, body_n, filter_e, 
 
 _lvalue(w *LowerWalk, eid uint) uint uses alloc mem io:
  if eid==NO || eid>=w.sm.ctx.exprs.len: return NO
- ex=w.sm.ctx.exprs[eid]
+ ex=w.sm.ctx.exprs[eid]; ev=NO
  // A direct store checks the pointer loan without reading the previous pointee.
  if ex.kind==EK_DEREF && w.sm.ctx.exprs[ex.a].kind==EK_IDENT:
   src=lower_place(w,ex.a)
   expr_op(w,SC_COPY,SC_COPY_ADDRESS,ex.a,NO,src,NO,0,0,0,0)
- elif ex.kind in EK_FIELD,EK_DEREF: _= _expr(w,ex.a)
- elif ex.kind==EK_INDEX { _= _expr(w,ex.a); _= _expr(w,ex.b) }
- lower_place(w,eid)
+ elif ex.kind in EK_FIELD,EK_DEREF: ev=_expr(w,ex.a)
+ elif ex.kind==EK_INDEX { ev=_expr(w,ex.a); _= _expr(w,ex.b) }
+ pl=lower_place(w,eid)
+ if pl<w.cfg.places.len && w.cfg.places[pl].root_kind==SC_ROOT_TEMP && w.cfg.places[pl].projection_n>0:
+  return address_place(w,eid,ev,0)
+ pl
 
 _assign(w *LowerWalk, sid uint, lhs, rhs uint, mode uint) uint uses alloc mem io:
  st=w.sm.ctx.stmts[sid]; dst=_lvalue(w,lhs); src=_expr(w,rhs)

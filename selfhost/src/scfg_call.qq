@@ -65,6 +65,17 @@ _vec_receiver(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, recv ui
   target=d.target
  target
 
+_has_ptr_base(sm *Sema, eid uint) bool:
+ cur=eid
+ for _..16:
+  if cur==NO || cur>=sm.ctx.exprs.len: return false
+  if cur<sm.einfo.len && sm.einfo[cur].ty<sm.tys.len && sm.tys[sm.einfo[cur].ty].kind==K_PTR: return true
+  ex=sm.ctx.exprs[cur]
+  if ex.kind in EK_FIELD,EK_DEREF,EK_INDEX: cur=ex.a
+  elif ex.kind==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_WITH_FIELD: return true
+  else: return false
+ false
+
 _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, sp ScfgSpan, do_mut, do_close, inc_ar bool) uses alloc:
  if pid==NO || pid>=cfg.places.len: return
  if !do_close && arg_eid!=NO && arg_eid<sm.einfo.len:
@@ -73,13 +84,14 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
  pk=place_key(cfg, pid); rk=root_key(cfg, pid)
  epk=if arg_eid!=NO: expr_place_key(sm, cfg.fn_id, arg_eid) else: NO
  exc=if epk!=NO: epk else: pk
- is_ptr=false; owner_slice=false
+ direct_ptr=false; owner_slice=false
  if arg_eid<sm.einfo.len && sm.einfo[arg_eid].ty<sm.tys.len:
-  t=sm.tys[sm.einfo[arg_eid].ty]; is_ptr=t.kind==K_PTR
+  t=sm.tys[sm.einfo[arg_eid].ty]; direct_ptr=t.kind==K_PTR
   owner_slice=t.kind==K_SLICE && !t.flag && _is_owning_ty(sm,t.a)
+ is_ptr=direct_ptr || _has_ptr_base(sm, arg_eid)
  if key_root_kind(rk)!=SC_ROOT_TEMP:
   if do_close { st.mark_closed(pk, sp); st.end_lifetime(pk, sp) }
-  elif do_mut && !is_ptr: st.invalidate_deps_on(pk, sp, inc_ar)
+  elif do_mut && !direct_ptr: st.invalidate_deps_on(pk, sp, inc_ar)
  if !is_ptr && !owner_slice && !do_close: return
  has_exact=false
  if pk!=rk:
@@ -89,14 +101,18 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
   d=st.deps[j]
   if d.place!=pk && (has_exact || d.place!=rk): continue
   if d.target==pk || d.target==rk || !dep_physical(d) || (!is_ptr && !owner_slice && d.kind==0): continue
-  if do_close { st.mark_closed(d.target, sp); st.end_lifetime(d.target, sp) }
-  elif do_mut: st.invalidate_deps_on_except(d.target, exc, sp, inc_ar)
-  if do_close && is_ptr: continue
+  tgt=if d.place==pk: d.target else: copy_dep_place(pk, d.target, rk)
+  if tgt==NO: tgt=d.target | (1 << 52)
+  if do_close { st.mark_closed(tgt, sp); st.end_lifetime(tgt, sp) }
+  elif do_mut: st.invalidate_deps_on_except(tgt, exc, sp, inc_ar)
+  if do_close && direct_ptr: continue
   for k..n:
    d2=st.deps[k]
    if d2.place!=d.target || d2.target==d.target || !dep_physical(d2): continue
-   if do_close { st.mark_closed(d2.target, sp); st.end_lifetime(d2.target, sp) }
-   elif do_mut: st.invalidate_deps_on_except(d2.target, exc, sp, inc_ar)
+   tgt2=if d.place==pk: d2.target else: copy_dep_place(pk, d2.target, rk)
+   if tgt2==NO: tgt2=d2.target | (1 << 52)
+   if do_close { st.mark_closed(tgt2, sp); st.end_lifetime(tgt2, sp) }
+   elif do_mut: st.invalidate_deps_on_except(tgt2, exc, sp, inc_ar)
 
 _slot_lookup(sm *Sema, cfg const *Scfg, op ScfgOp, wanted uint, out_expr *uint) uint:
  *out_expr=NO
@@ -162,9 +178,10 @@ _apply_store_edge(sm *Sema, cfg const *Scfg, st *ScfgState, edge ScfgStoreEdge, 
    break
  use snap=vec.with_cap<ScfgDep>(st.deps.len)
  for i..st.deps.len: snap.push(st.deps[i])
+ ptr_dst=dst_e!=NO && dst_e<sm.einfo.len && sm.einfo[dst_e].ty<sm.tys.len && sm.tys[sm.einfo[dst_e].ty].kind==K_PTR
  for i..snap.len:
   d=snap[i]
-  if d.place==dk && d.target!=dk && dep_physical(d) && (d.kind==1 || d.kind==2):
+  if d.place==dk && d.target!=dk && dep_physical(d) && (d.kind==1 || d.kind==2 || (ptr_dst && d.kind==0)):
    content_propagate(&cont, st, d.target, op.span)
 
 _swap_cell_deps(cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:

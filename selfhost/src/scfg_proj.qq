@@ -239,6 +239,23 @@ pkg transfer_close(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit boo
     for ci..old_d.len:
      c=old_d[ci]
      if c.place==d.target && c.target!=d.target && dep_closes_target(c): _mark_closed(cfg, st, c.target, op.span, false, out)
+ elif tk!=NO && key_root_kind(trk)==SC_ROOT_TEMP && !has_idx && !owned:
+  subject2=NO
+  if op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_CALL:
+   cex2=sm.ctx.exprs[op.origin_expr]; cee2=sm.ctx.exprs[cex2.a]
+   if cee2.kind==EK_FIELD: subject2=cee2.a
+   elif cex2.ival>0: subject2=sm.ctx.cargs[cex2.d].val
+  ty2=if subject2<sm.einfo.len: sm.einfo[subject2].ty else: NO
+  if ty2<sm.tys.len && sm.tys[ty2].kind==K_PTR:
+   use old_dt=vec.with_cap<ScfgDep>(st.deps.len)
+   for di..st.deps.len: old_dt.push(st.deps[di])
+   for di..old_dt.len:
+    d=old_dt[di]
+    if d.place!=tk || d.target==tk || d.target==trk || !dep_closes_target(d) || d.storage_place!=0: continue
+    _mark_closed(cfg, st, d.target, op.span, emit, out)
+    for ci..old_dt.len:
+     c=old_dt[ci]
+     if c.place==d.target && c.target!=d.target && dep_closes_target(c): _mark_closed(cfg, st, c.target, op.span, false, out)
  elif tk!=NO && has_idx && !owned:
   cidx=NO
   for pi in ps_s..ps_s+ps_n:
@@ -327,8 +344,18 @@ pkg assign_indexed(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old cons
  use deps=vec.new<ScfgDep>(); collect_source_deps(old, place_key(cfg, op.src), &deps)
  for i..deps.len:
   d=deps[i]; kind=if d.kind==SC_DEP_TABLE: SC_DEP_EMBEDDED_TABLE as byte else: d.kind
-  for j..tables.len: _=st.add_dep(tables[j], d.target, d.gen, d.origin, kind, d.flags & (~1), d.storage_place, d.storage_tail)
+  for j..tables.len:
+   if key_root_kind(tables[j])!=SC_ROOT_TEMP:
+    _=st.add_dep(tables[j], d.target, d.gen, d.origin, kind, d.flags & (~1), d.storage_place, d.storage_tail)
  true
+
+_prefix_place_key(cfg const *Scfg, root, ps_s, count uint) uint:
+ acc=root
+ for i..count:
+  pr=cfg.projections[ps_s+i]
+  if pr.kind==SC_PROJ_FIELD: acc=compose_field_key(acc, pr.value)
+  elif pr.kind==SC_PROJ_DEREF: acc|=1 << 52
+ acc
 
 /// Project writes through typed pointer/with prefixes and preserve definite overwrites (mirrors Stage 0 `assign.rs`).
 pkg assign_transfer(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old const *Vec<ScfgDep>, is_sc bool) uses alloc:
@@ -347,15 +374,18 @@ pkg assign_transfer(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old con
      with_is_val=wty>=sm.tys.len || sm.tys[wty].kind!=K_PTR
      has_with=true; break
    break
+ dst_root=root_key(cfg, op.dst)
  prefix=NO; offset=NO; pi=ps_n
  while pi>0:
   pi--; oe=cfg.projections[ps_s+pi].origin_expr
   if oe>=sm.ctx.exprs.len: continue
   ex=sm.ctx.exprs[oe]
   if (ex.kind==EK_FIELD || ex.kind==EK_DEREF) && ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_PTR:
-   prefix=expr_place_key(sm, cfg.fn_id, ex.a); offset=pi; break
+   pk0=expr_place_key(sm, cfg.fn_id, ex.a)
+   if pk0==NO && key_root_kind(dst_root)==SC_ROOT_TEMP: pk0=_prefix_place_key(cfg, dst_root, ps_s, pi)
+   if pk0!=NO { prefix=pk0; offset=pi; break }
   if ex.kind==EK_IDENT && oe<sm.einfo.len && sm.einfo[oe].rk==RK_WITH_FIELD:
-   prefix=root_key(cfg, op.dst); offset=pi; break
+   prefix=dst_root; offset=pi; break
  if prefix==NO: return
  use aliases=vec.new<ScfgDep>()
  for i..old.len:

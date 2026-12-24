@@ -78,8 +78,10 @@ fn invalidate(c: &Checked, cfg: &Scfg, st: &mut State, old: &[Dep], target: u64,
 // A store through a slice also changes the backing table and other handles to it.
 pub(super) fn table_targets(old: &[Dep], key: u64, through_slice: bool) -> Vec<u64> {
     let mut tables = vec![key];
+    let has_table = through_slice && old.iter().any(|d| d.kind >= TABLE && d.place == key);
     for d in old {
-        if through_slice && d.kind >= TABLE && d.place == key && !tables.contains(&d.target) { tables.push(d.target); }
+        if through_slice && d.place == key && (if has_table { d.kind >= TABLE } else { d.physical() })
+            && !tables.contains(&d.target) { tables.push(d.target); }
     }
     for d in old {
         if d.kind >= TABLE && tables.contains(&d.target) && !tables.contains(&d.place) { tables.push(d.place); }
@@ -103,11 +105,20 @@ pub(super) fn indexed(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old: 
     let tables = table_targets(old, key, matches!(c.types.get(ty), Ty::Slice { .. }));
     for d in source_deps(old, place_key(cfg, op.src)) {
         for &place in &tables {
+            if root_kind(place) == SC_ROOT_TEMP { continue; }
             let kind = if d.kind == TABLE { EMBEDDED_TABLE } else { d.kind };
             let _ = add_dep(st, Dep { place, kind, address: false, ..*d });
         }
     }
     true
+}
+
+fn prefix_place_key(root: u64, ps: &[ScfgProjection]) -> u64 {
+    ps.iter().fold(root, |acc, pr| match pr.kind {
+        SC_PROJ_FIELD => compose_field(acc, u64::from(pr.value)),
+        SC_PROJ_DEREF => acc | (1 << 52),
+        _ => acc,
+    })
 }
 
 pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old: &[Dep], scalar: bool) {
@@ -123,12 +134,18 @@ pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old:
         _ => None,
     });
     let binding_address = |d: &Dep| binding.is_some_and(|(key, value)| d.target == key && (value || d.kind == 2));
+    let dst_root = root_key(cfg, op.dst);
     let Some((prefix, offset)) = ps.iter().enumerate().rev().find_map(|(i, p)| {
         match c.program.arena.exprs.get(p.origin_expr as usize)?.0 {
-            Expr::Field { base, .. } | Expr::Deref(base) if matches!(c.types.get(c.ty_of(base)), Ty::Ptr { .. }) =>
-                Some((alias::expr_key(c, cfg, base, 0), i)),
+            Expr::Field { base, .. } | Expr::Deref(base) if matches!(c.types.get(c.ty_of(base)), Ty::Ptr { .. }) => {
+                let key = alias::expr_key(c, cfg, base, 0);
+                let key = if key != u64::MAX { key }
+                    else if root_kind(dst_root) == SC_ROOT_TEMP { prefix_place_key(dst_root, &ps[..i]) }
+                    else { u64::MAX };
+                (key != u64::MAX).then_some((key, i))
+            }
             Expr::Ident(_) if matches!(c.expr_res.get(&ExprId(p.origin_expr)), Some(ExprRes::WithField(..))) =>
-                Some((root_key(cfg, op.dst), i)),
+                Some((dst_root, i)),
             _ => None,
         }
     }) else { return };

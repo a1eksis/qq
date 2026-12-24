@@ -227,7 +227,10 @@ impl Checker<'_> {
             }
         }
         let kind = if call { "method" } else { "field or method" };
-        let msg = format!("type '{}' has no {kind} '{name}'", self.diagnostic_type(ty));
+        let mut msg = format!("type '{}' has no {kind} '{name}'", self.diagnostic_type(ty));
+        if call && name == "at" && matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes) {
+            msg.push_str(" (check 'i < xs.len' before borrowing '&xs[i]' or iterate with 'iter.refs(xs)')");
+        }
         choice.report(self, "E109", span, msg);
     }
 

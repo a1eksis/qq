@@ -102,6 +102,13 @@ def check(qq, qqc, wd):
             assert field in answers[err["code"]]["action"]
         src.write_text(body + ' _=s.len\n b.push("x")\n')
         assert run("check", "--json", src.name, exe=exe)["ok"]
+        # Checked indexing moves owners. A slice element can be borrowed in place.
+        src.write_text("f(xs const []str.Buf, i uint): _=xs.at(i)\n")
+        result = run(*preview, status=1, exe=exe)
+        err, = result["errors"]
+        assert err["code"] == "E109" and "&xs[i]" in err["msg"] and not result.get("edits"), result
+        src.write_text("f(xs const []str.Buf, i uint):\n if i<xs.len:\n  p=&xs[i]\n  _=p.as_str()\n")
+        assert run(*preview, exe=exe)["ok"]
     print(f"{len(codes)} diagnostic explanations passed")
 
 

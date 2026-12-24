@@ -14,6 +14,8 @@ struct Named: _0 uint
 struct Box<T>: _item T
 pkg struct Peer: n,_local uint
 Row.read() uint: _value
+Row._read() uint: _value
+_hidden() uint: 1
 Row.set(v uint): self._value=v
 make() Row: Row{1,2}
 get<T>(box Box<T>) T: box._item
@@ -24,6 +26,7 @@ sum(t (uint,uint)) uint: t.0+t.1
 
 # Explicit assignments include positional slots. Omitted fields remain zero-initialized.
 PRIVATE = (
+    ("_read", "method(x api.Row) uint: x._read()"),
     ("_value", "read(x api.Row) uint: x._value"),
     ("_value", "write(x *api.Row): x._value=1"),
     ("_value", "deref(x *api.Row): (*x)._value+=1"),
@@ -88,7 +91,7 @@ def main():
 
         def check(text, code=None, field=None, suggestion=None):
             (folder / "probe.qq").write_text(text, encoding="utf-8")
-            positions = []
+            diagnostics = []
             for exe in (args.qqc.resolve(), args.qq.resolve()):
                 result = subprocess.run([exe, "check", "--json", "probe.qq"], cwd=folder,
                                         env=env, capture_output=True, text=True, timeout=20)
@@ -102,11 +105,19 @@ def main():
                 if field:
                     error = errors[0]
                     assert field in error["msg"] and error["file"] == "probe.qq", (exe, text, row)
-                    positions.append((error["line"], error["col"]))
+                    diagnostics.append((error["line"], error["col"], error["msg"]))
             if field:
-                assert positions[0] == positions[1], (text, positions)
+                assert diagnostics[0] == diagnostics[1], (text, diagnostics)
 
         check(VALID)
+        check("import api as other\nread() uint: other._hidden()\n", "E113", "_hidden")
+        check("import api: _hidden\nread() uint: 1\n", "E113", "_hidden")
+        # A package-private member is visible in its package. The diagnostic must distinguish it from a private field.
+        child = folder / "child"
+        child.mkdir()
+        (child / "qq.toml").write_text('name="child"\nversion="1.0.0"\n')
+        (child / "api.qq").write_text(API)
+        check("import child/api\nread(x api.Peer) uint: x.n\n", "E113", "package of 'api'")
         check("import std/vec\nresize(v *Vec<uint>): v.len=1\n", "E105")
         # Only suggest a binding if the corrected token would resolve to it.
         check("import api\nconst _value=3\nf(use x *api.Row) uint: _valu\n", "E108")

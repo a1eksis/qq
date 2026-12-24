@@ -898,7 +898,7 @@ main() uses io:
         r'''main() uses io panic:
  trap()
 ''',
-        0x04,  # TRAP_TRAP: 0x04 on x64/rv64/rv32/interp vs 0x00 on a64/native/wasm!
+        0x04,
     ),
     "trap_oob_mul0": (
         r'''main() uses io:
@@ -1283,7 +1283,7 @@ def _short_diff(ref_name: str, ref_out: str, got_name: str, got_out: str, max_li
     return "\n".join(diff)
 
 
-def run_suite_differential(
+def _run_program(
     suite_name: str,
     code: str | Path,
     targets: list[TargetCfg],
@@ -1292,9 +1292,8 @@ def run_suite_differential(
     tmp: Path,
     jobs: int,
     timeout: float,
-    verbose: bool,
-    prefer_qemu: bool = False,
-) -> dict[str, Any]:
+    prefer_qemu: bool,
+) -> dict[str, RunResult]:
     sdir = tmp / suite_name
     sdir.mkdir(parents=True, exist_ok=True)
     if isinstance(code, Path):
@@ -1315,9 +1314,7 @@ def run_suite_differential(
         ok, err = _build_artifact(qq, cfg, src, out_path, timeout)
         if not ok:
             return cfg, None, RunResult(cfg.name, False, -1, "", "", err, (time.perf_counter() - t0) * 1e3)
-        if cfg.needs_unicorn:
-            if prefer_qemu and direct_runner(cfg.backend, ROOT) is not None:
-                return cfg, out_path, _run_non_unicorn(qq, qqc, cfg, src, out_path, timeout)
+        if cfg.needs_unicorn and not (prefer_qemu and direct_runner(cfg.backend, ROOT) is not None):
             return cfg, out_path, None
         return cfg, out_path, _run_non_unicorn(qq, qqc, cfg, src, out_path, timeout)
 
@@ -1334,6 +1331,22 @@ def run_suite_differential(
         if cfg.needs_unicorn and cfg.name not in results:
             results[cfg.name] = _run_unicorn(cfg, artifacts[cfg.name])
 
+    return results
+
+
+def run_suite_differential(
+    suite_name: str,
+    code: str | Path,
+    targets: list[TargetCfg],
+    qq: Path,
+    qqc: Path,
+    tmp: Path,
+    jobs: int,
+    timeout: float,
+    verbose: bool,
+    prefer_qemu: bool = False,
+) -> dict[str, Any]:
+    results = _run_program(suite_name, code, targets, qq, qqc, tmp, jobs, timeout, prefer_qemu)
     # Choose majority consensus reference (tie-break: interp-s0, x86_64-linux-dev, native-O0)
     ok_outputs: dict[str, list[str]] = {}
     for cfg in targets:
@@ -1385,55 +1398,30 @@ def run_trap_parity(
     tmp: Path,
     jobs: int,
     timeout: float,
+    targets: list[TargetCfg] | None = None,
+    prefer_qemu: bool = False,
 ) -> list[dict[str, Any]]:
+    if targets is None:
+        targets = TRAP_TARGETS
     reports: list[dict[str, Any]] = []
     for trap_name, (code, expected_code) in TRAP_PROGRAMS.items():
-        tdir = tmp / trap_name
-        tdir.mkdir(parents=True, exist_ok=True)
-        src = tdir / f"{trap_name}.qq"
-        src.write_text(code, encoding="utf-8")
-
-        artifacts: dict[str, Path] = {}
-        results: dict[str, RunResult] = {}
-
-        def work(cfg: TargetCfg) -> tuple[TargetCfg, Optional[Path], Optional[RunResult]]:
-            if cfg.backend in ("interp-sh", "interp-s0", "wasm32"):
-                return cfg, None, _run_non_unicorn(qq, qqc, cfg, src, None, timeout)
-            ext = ".exe" if cfg.backend == "x86_64-windows" else ""
-            out_path = tdir / f"{cfg.name}{ext}"
-            ok, err = _build_artifact(qq, cfg, src, out_path, timeout)
-            if not ok:
-                return cfg, None, RunResult(cfg.name, False, -1, "", "", err, 0.0)
-            if cfg.needs_unicorn:
-                return cfg, out_path, None
-            return cfg, out_path, _run_non_unicorn(qq, qqc, cfg, src, out_path, timeout)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-            for fut in concurrent.futures.as_completed([ex.submit(work, c) for c in TRAP_TARGETS]):
-                cfg, art, res = fut.result()
-                if art is not None:
-                    artifacts[cfg.name] = art
-                if res is not None:
-                    results[cfg.name] = res
-
-        for cfg in TRAP_TARGETS:
-            if cfg.needs_unicorn and cfg.name not in results:
-                results[cfg.name] = _run_unicorn(cfg, artifacts[cfg.name])
-
+        results = _run_program(trap_name, code, targets, qq, qqc, tmp, jobs, timeout, prefer_qemu)
         observed: dict[str, dict[str, Any]] = {}
         codes_seen: set[Optional[int]] = set()
         issues: list[str] = []
-        for cfg in TRAP_TARGETS:
+        for cfg in targets:
             r = results[cfg.name]
-            tc = parse_trap_code(r.stderr + "\n" + r.stdout)
-            trapped = (r.rc != 0) or (r.error != "")
+            # A timeout or signal can leave a valid trap message in partial output.
+            tc = parse_trap_code(r.stderr + "\n" + r.stdout) if r.rc > 0 else None
             observed[cfg.name] = {
                 "rc": r.rc,
                 "trap_code": tc,
                 "stderr": (r.stderr or r.error).strip()[:160],
             }
             codes_seen.add(tc)
-            if not trapped:
+            if r.rc < 0:
+                issues.append(f"{cfg.name}: failed rc={r.rc}: {(r.error or r.stderr).strip()[:160]}")
+            elif r.rc == 0:
                 issues.append(f"{cfg.name}: DID NOT TRAP (rc=0)")
             elif tc is None:
                 issues.append(f"{cfg.name}: trapped rc={r.rc} without parseable trap code ({(r.stderr or r.error).strip()[:80]!r})")

@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from direct_host import direct_runner
-from torture_backends import COMPAT_SUITES, ROOT, TARGETS, run_suite_differential
+from torture_backends import COMPAT_SUITES, ROOT, TARGETS, run_suite_differential, run_trap_parity
 
 HIGHLEVEL_BACKENDS = {
     "native", "interp-sh", "interp-s0", "x86_64-linux",
@@ -29,42 +29,13 @@ def run_features_case(qq: Path, target: str, release: bool, timeout: float, tmp:
     if runner:
         src = tmp / f"features_borrowed_{target}_{mode}.qq"
         out = tmp / f"features_borrowed_{target}_{mode}.bin"
-        src.write_text(
-            "struct Point: x,y uint\n"
-            "_previous_frame(p *uint, n uint) uint:\n"
-            " s []uint = [n]\n"
-            " if n > 0: return _previous_frame(&s[0], n-1)\n"
-            " *p\n"
-            "_previous_argument(p *uint, n, prev uint) uint:\n"
-            " if n > 0: return _previous_argument(&[n][0], n-1, *p)\n"
-            " prev\n"
-            "_previous_argument_add(p *uint, n, prev uint) uint:\n"
-            " if n > 0: return 1 + _previous_argument_add(&[n][0], n-1, *p)\n"
-            " prev\n"
-            "Point._slot() *uint: &x\n"
-            "_reused_frame(p *uint, n uint) bool:\n"
-            " q = Point{}._slot()\n"
-            " if n > 0: return _reused_frame(q, n-1)\n"
-            " p == q\n"
-            "_made_point() Point: Point{}\n"
-            "_returned_frame(p *uint, n uint) bool:\n"
-            " q = _made_point()._slot()\n"
-            " if n > 0: return _returned_frame(q, n-1)\n"
-            " p == q\n"
-            "_scalar_frame(p *uint, n uint) bool:\n"
-            " q = &(n+1)\n"
-            " if n > 0: return _scalar_frame(q, n-1)\n"
-            " p == q\n"
-            "main():\n"
-            " x = 4\n"
-            " assert(_previous_frame(&x, 2) == 1)\n"
-            " assert(_previous_argument(&x, 2, 0) == 2)\n"
-            " assert(!_reused_frame(&x, 2))\n"
-            " assert(_previous_argument_add(&x, 2, 0) == 4)\n"
-            " assert(!_returned_frame(&x, 2))\n"
-            " assert(!_scalar_frame(&x, 2))\n",
-            encoding="utf-8",
-        )
+        # Build the selected test as the entry point so QEMU runs the checked-in assertions.
+        lines = (ROOT / "tests/qq/features.qq").read_text(encoding="utf-8").splitlines(keepends=True)
+        header = f'test "{BORROWED_TEST}":\n'
+        if lines.count(header) != 1:
+            return f"features.qq expected exactly one {BORROWED_TEST!r} test"
+        lines[lines.index(header)] = "main():\n"
+        src.write_text("".join(lines), encoding="utf-8")
         try:
             built = subprocess.run(
                 [str(qq), "build", "-t", target, *flags, "-o", str(out), str(src)],
@@ -124,60 +95,48 @@ def main(argv: list[str] | None = None) -> int:
     if not source.is_file():
         print(f"error: source not found: {source}", file=sys.stderr)
         return 2
+    qq, qqc = Path(args.qq).resolve(), Path(args.qqc).resolve()
     targets = [cfg for cfg in TARGETS if cfg.backend in HIGHLEVEL_BACKENDS]
 
     with tempfile.TemporaryDirectory(prefix="qq_highlevel_") as td:
         tmp = Path(td)
-        report = run_suite_differential(
-            "highlevel", source, targets,
-            Path(args.qq).resolve(), Path(args.qqc).resolve(), tmp,
-            args.jobs, args.timeout, args.verbose, prefer_qemu=True,
-        )
-        compat_reports = [
+        reports = [
             run_suite_differential(
-                name, code, targets,
-                Path(args.qq).resolve(), Path(args.qqc).resolve(), tmp,
-                args.jobs, args.timeout, args.verbose, prefer_qemu=True,
+                name, code, targets, qq, qqc, tmp, args.jobs, args.timeout, args.verbose, prefer_qemu=True,
             )
-            for name, code in COMPAT_SUITES.items()
+            for name, code in [("highlevel", source), *COMPAT_SUITES.items()]
         ]
+        traps = run_trap_parity(qq, qqc, tmp, args.jobs, args.timeout, targets, prefer_qemu=True)
         feature_failures = [
             error for error in (
-                run_features_case(Path(args.qq).resolve(), target, release, args.timeout, tmp)
+                run_features_case(qq, target, release, args.timeout, tmp)
                 for target in ("x86_64-linux", "aarch64-linux", "wasm32")
                 for release in (False, True)
             ) if error
         ]
 
+    report, *compat_reports = reports
     passed = report["passed_targets"]
     total = report["total_targets"]
-    mismatches = report["mismatches"]
     compat_total = sum(item["total_targets"] for item in compat_reports)
     compat_passed = sum(item["passed_targets"] for item in compat_reports)
-    compat_mismatches = [
-        (item["suite"], mismatch)
-        for item in compat_reports
-        for mismatch in item["mismatches"]
-    ]
+    trap_total = sum(len(item["observed"]) for item in traps)
+    trap_issues = [f"{item['trap']} {issue}" for item in traps for issue in item["issues"]]
     if feature_failures:
         print("\n".join(feature_failures))
     print(f"High-level .qq equivalence: {passed}/{total} targets PASS")
     print(f"High-level compatibility probes: {compat_passed}/{compat_total} target runs PASS")
-    for item in compat_reports:
-        if item["mismatches"]:
-            print(f"{item['suite']}: {item['passed_targets']}/{item['total_targets']} targets PASS")
-    if mismatches:
-        for item in mismatches:
+    print(f"High-level trap parity: {trap_total - len(trap_issues)}/{trap_total} target runs PASS")
+    for issue in trap_issues:
+        print(issue)
+    for suite in reports:
+        for item in suite["mismatches"]:
+            label = f"{suite['suite']} {item['target']}"
             if item["kind"] == "STDOUT_DIFF":
-                print(f"{item['target']} differs from {item['ref']}\n{item['diff']}")
+                print(f"{label} differs from {item['ref']}\n{item['diff']}")
             else:
-                print(f"{item['target']} failed rc={item['rc']}: {item['error']}")
-    for suite, item in compat_mismatches:
-        if item["kind"] == "STDOUT_DIFF":
-            print(f"{suite} {item['target']} differs from {item['ref']}\n{item['diff']}")
-        else:
-            print(f"{suite} {item['target']} failed rc={item['rc']}: {item['error']}")
-    return 0 if passed == total and not feature_failures and not compat_mismatches else 1
+                print(f"{label} failed rc={item['rc']}: {item['error']}")
+    return 1 if feature_failures or trap_issues or any(r["mismatches"] for r in reports) else 0
 
 
 if __name__ == "__main__":

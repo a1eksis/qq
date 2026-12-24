@@ -235,6 +235,22 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    add_store_edges(w, dm, sm1, de, e.dst_path, se, e.src_path, e.borrow_src)
  out
 
+_scalar_metadata_receiver(w *SumWalk, eid uint) bool:
+ sm=w.sm
+ if eid>=sm.ctx.exprs.len || eid>=sm.einfo.len: return false
+ ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; sid=NO
+ if ex.kind==EK_FIELD && ex.a<sm.einfo.len:
+  ty=sm.einfo[ex.a].ty
+  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: ty=sm.tys[ty].a
+  if ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT: sid=sm.tys[ty].a
+ elif ei.rk==RK_SELF_FIELD: sid=ei.r1
+ if sid==NO || sid>=sm.structs.len || (sid<w.non_own_recv.len && w.non_own_recv[sid]!=0): return false
+ s0=sm.structs[sid]
+ for i..s0.f_n:
+  ft=sm.sfields[s0.f_s+i].ty
+  if ft<sm.tys.len && sm.tys[ft].kind==K_PTR: return true
+ false
+
 _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
  sm=w.sm; ex=sm.ctx.exprs[lhs]; ei=sm.einfo[lhs]
  r=_expr_masks(w, rhs); gbit=global_root_bit(sm, lhs)
@@ -263,7 +279,7 @@ _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
   ek=if (r.b & 1)==0 && (r.a & 1)!=0: 3 as byte else: 0 as byte
   if add_intra_edge(w.sum, w.fid, intra_d, intra_s, ek): w.changed=true
   mark_effect(w, l, SLOT_SCALAR); if (lu&1)!=0: mark_self_scalar(w, lhs)
- elif (is_fld && (is_scalar_ty(sm, ei.ty) || non_own)) || (ex.kind==EK_DEREF && ei.ty<sm.tys.len && (sm.tys[ei.ty].kind in K_STR,K_BYTES,K_SLICE,K_PTR)):
+ elif (is_fld && ((is_scalar_ty(sm, ei.ty) && !_scalar_metadata_receiver(w, lhs)) || non_own)) || (ex.kind==EK_DEREF && ei.ty<sm.tys.len && (sm.tys[ei.ty].kind in K_STR,K_BYTES,K_SLICE,K_PTR)):
   mark_effect(w, l, SLOT_SCALAR); if (lu&1)!=0: mark_self_scalar(w, lhs)
  else:
   mark_effect(w, l, SLOT_MUTATE)
@@ -306,7 +322,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
    if ei0.rk==RK_LOCAL && is_scalar_ty(sm, ei0.ty): continue
    m=_expr_masks(w, st.a); mu=m.b | m.a; ex0=sm.ctx.exprs[st.a]
    w.cur.glob_mut|=global_root_bit(sm, st.a)
-   if (ex0.kind==EK_FIELD || ei0.rk==RK_SELF_FIELD) && is_scalar_ty(sm, ei0.ty):
+   if (ex0.kind==EK_FIELD || ei0.rk==RK_SELF_FIELD) && is_scalar_ty(sm, ei0.ty) && !_scalar_metadata_receiver(w, st.a):
     mark_effect(w, m, SLOT_SCALAR); if (mu&1)!=0: mark_self_scalar(w, st.a)
    else:
     mark_effect(w, m, SLOT_MUTATE)

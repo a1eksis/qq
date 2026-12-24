@@ -275,7 +275,8 @@ impl Walk<'_> {
                 Stmt::IncDec { target, .. } => {
                     let m = self.expr(target);
                     self.cur.glob_mut |= self.global_root(target);
-                    if (matches!(self.c.program.arena.get_expr(target).0, Expr::Field { .. }) || matches!(self.c.expr_res.get(&target), Some(ExprRes::SelfField(..)))) && is_scalar(self.c, self.c.ty_of(target)) {
+                    if (matches!(self.c.program.arena.get_expr(target).0, Expr::Field { .. }) || matches!(self.c.expr_res.get(&target), Some(ExprRes::SelfField(..))))
+                        && is_scalar(self.c, self.c.ty_of(target)) && !self.scalar_metadata_receiver(target) {
                         self.mark(m, SCALAR);
                         if (m.0 | m.1) & 1 != 0 { self.mark_self_scalar(target); }
                     } else {

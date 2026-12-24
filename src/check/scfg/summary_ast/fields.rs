@@ -105,6 +105,21 @@ impl Walk<'_> {
         self.add_store_edges(dst, src, None, super::super::ir::SC_NO, None);
     }
 
+    pub(super) fn scalar_metadata_receiver(&self, id: ExprId) -> bool {
+        let mut ty = match self.c.program.arena.get_expr(id).0 {
+            Expr::Field { base, .. } => self.c.ty_of(*base),
+            _ => match self.c.expr_res.get(&id) {
+                Some(ExprRes::SelfField(sid, _)) => return !self.facts.non_owning_receiver(*sid)
+                    && self.c.types.structs[sid.0 as usize].fields.iter()
+                        .any(|f| matches!(self.c.types.get(f.ty), Ty::Ptr { .. })),
+                _ => return false,
+            },
+        };
+        if let Ty::Ptr { inner, .. } = *self.c.types.get(ty) { ty = inner; }
+        matches!(*self.c.types.get(ty), Ty::Struct(sid) if !self.facts.non_owning_receiver(sid)
+            && self.c.types.structs[sid.0 as usize].fields.iter()
+                .any(|f| matches!(self.c.types.get(f.ty), Ty::Ptr { .. })))
+    }
     pub(super) fn assign(&mut self, lhs: ExprId, rhs: ExprId) {
         let r = self.expr(rhs);
         let global = self.global_root(lhs) != 0;
@@ -136,7 +151,7 @@ impl Walk<'_> {
             if !self.sum.intra_edges.contains(&edge) { self.sum.intra_edges.push(edge); }
             self.mark(l, SCALAR);
             if lu & 1 != 0 { self.mark_self_scalar(lhs); }
-        } else if field && (is_scalar(self.c, self.c.ty_of(lhs)) || non_owning)
+        } else if field && ((is_scalar(self.c, self.c.ty_of(lhs)) && !self.scalar_metadata_receiver(lhs)) || non_owning)
             || matches!(expr, Expr::Deref(_)) && matches!(self.c.types.get(self.c.ty_of(lhs)), Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Ptr { .. }) {
             self.mark(l, SCALAR);
             if lu & 1 != 0 { self.mark_self_scalar(lhs); }

@@ -3,11 +3,12 @@
 
 import std/bytes: crc32, crc32_bytes, fill, read_u16_le, read_u32_le, read_u64_le
 import std/gzip_enc as enc
+import std/gzip_tables as huff
 import std/mem
 import std/str
+import std/vec
 
 const _OK = 0; const _EBAD = 1; const _EBOMB = 2; const _ECRC = 3; const _MORE = 4
-const _FBITS = 10; const _FSIZE = 1024; const _FMASK = 1023; const _DBITS = 8; const _DSIZE = 256; const _DMASK = 255
 
 /// Returns the IEEE CRC-32 of the input bytes.
 crc32(data const []byte) uint: crc32_bytes(data) as uint
@@ -31,28 +32,6 @@ BR._rewind_bytes() { nb=bits>>3; pos=if pos>=nb: pos-nb else: 0; buf=0; bits=0 }
 
 struct HT: fast []u32, cnt []uint, sym []half
 
-const _LBASE half[29] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
-const _LEXT byte[_LBASE.len] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
-const _DBASE half[30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
-const _DEXT byte[_DBASE.len] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
-
-// Zero means a table miss. EOB carries only its width. Literals carry a byte at bit 8.
-// QQ shifts mask counts to six bits. Store total width there, code width at bit 6,
-// and the extra-bit mask (length) or its width (distance) at bit 12.
-const _LEN = 1<<17; const _LIT = 1<<18
-
-_dist_entry(b,i uint) uint:
- if i>=30: return 0
- eb=_DEXT[i] as uint; base=_DBASE[i] as uint
- (base<<16)|(eb<<12)|(b<<6)|(b+eb)
-
-_lit_entry(b,s uint) uint:
- if s<256: return _LIT|(s<<8)|b
- if s==256: return b
- if s>285: return 0
- i=s-257; eb=_LEXT[i] as uint; base=_LBASE[i] as uint
- (base<<19)|(((1<<eb)-1)<<12)|_LEN|(b<<6)|(b+eb)
-
 _huff_build(lens const []byte,allow_single,allow_empty bool,ht *HT,bits,kind uint) bool:
  fsize=1<<bits; nsym=lens.len; fast=ht.fast; cnt=ht.cnt; sym=ht.sym
  if bits>10||fsize==0||fast.len<fsize||cnt.len<16||sym.len<nsym: return false
@@ -60,8 +39,8 @@ _huff_build(lens const []byte,allow_single,allow_empty bool,ht *HT,bits,kind uin
  for i..nsym:
   l=lens[i] as uint
   if l>15: return false
-  cnt[l]++
- cnt[0]=0; total=0; left int=1; offs uint[16]
+  if l>0: cnt[l]++
+ total=0; left int=1; offs uint[16]
  for b in 1..16:
   offs[b]=total; total+=cnt[b]
   left=left*2-(cnt[b] as int)
@@ -81,7 +60,7 @@ _huff_build(lens const []byte,allow_single,allow_empty bool,ht *HT,bits,kind uin
   for _..cb:
    if si>=sym.len: return false
    s=sym[si] as uint; si++
-   ent=if kind==0: (s<<8)|b elif kind==1: _lit_entry(b,s) else: _dist_entry(b,s)
+   ent=if kind==0: (s<<8)|b elif kind==1: huff.lit_entry(b,s) else: huff.dist_entry(b,s)
    if rev<fast.len: fast[rev]=ent as u32
    bit=hsz
    while (rev&bit)!=0 { rev^=bit; bit>>=1 }
@@ -89,8 +68,8 @@ _huff_build(lens const []byte,allow_single,allow_empty bool,ht *HT,bits,kind uin
  true
 
 // Longer codes produce the same entries as the tables. Invalid codes return zero.
-_huff_long(buf uint,ht *HT,distance bool) uint:
- cnt=ht.cnt; sym=ht.sym
+_huff_long(buf uint,ht const *HT,distance bool) uint:
+ cnt const []uint=ht.cnt; sym const []half=ht.sym
  if cnt.len<16: return 0
  code=0; first=0; idx=0
  for b in 1..16:
@@ -100,7 +79,7 @@ _huff_long(buf uint,ht *HT,distance bool) uint:
    si=idx+(code-first)
    if si>=sym.len: return 0
    s=sym[si] as uint
-   return if distance: _dist_entry(b,s) else: _lit_entry(b,s)
+   return if distance: huff.dist_entry(b,s) else: huff.lit_entry(b,s)
   idx+=c; first=(first+c)<<1
  0
 
@@ -116,20 +95,20 @@ _code_len(br *BR,ht *HT) uint:
 // The first byte picks a fixed code. Only literals 144-255 use bit nine.
 _build_fixed(lit,dst *HT):
  l=lit.fast; d=dst.fast; lc=lit.cnt; dc=dst.cnt
- if l.len<_FSIZE||d.len<_DSIZE||lc.len<16||dc.len<16: return
+ if l.len<huff.FSIZE||d.len<huff.DSIZE||lc.len<16||dc.len<16: return
  // Clear slow-path counts so invalid fixed codes (286/287, dist 30/31) never reuse a prior dynamic tree.
  for i..16 { lc[i]=0; dc[i]=0 }
  rev uint[16]=[0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15]
  for i..256:
   r=(rev[i&15]<<4)|rev[i>>4]
-  e=if r<48: _lit_entry(7,256+(r>>1)) elif r<192: _lit_entry(8,r-48) elif r<200: _lit_entry(8,r+88) else: _lit_entry(9,(r<<1)-256)
+  e=if r<48: huff.lit_entry(7,256+(r>>1)) elif r<192: huff.lit_entry(8,r-48) elif r<200: huff.lit_entry(8,r+88) else: huff.lit_entry(9,(r<<1)-256)
   l[i]=e as u32; l[i+256]=(if r<200: e else: e+256) as u32
  // Only five bits select a fixed distance. Replicate the 32 entries across the table.
- for i..32: d[i]=_dist_entry(5,(rev[i&15]<<1)|(i>>4)) as u32
+ for i..32: d[i]=huff.dist_entry(5,(rev[i&15]<<1)|(i>>4)) as u32
  for i in 1..8: mem.copy_within(d,i*32,0,32)
  mem.copy_within(l,512,0,512)
 
-_build_dyn(br *BR,lit,dst *HT) bool:
+_build_dyn(br *BR,lit,dst *HT,wide *bool) bool:
  if !br._fill(14): return false
  hlit=(br.buf&31)+257; hdist=((br.buf>>5)&31)+1; hclen=((br.buf>>10)&15)+4
  br.buf>>=14; br.bits-=14
@@ -155,9 +134,17 @@ _build_dyn(br *BR,lit,dst *HT) bool:
    rep=base+(br.buf&((1<<eb)-1)); br.buf>>=eb; br.bits-=eb
    if rep>total-idx: return false
    val byte=if s==16&&idx>0&&idx<=320: lens[idx-1] else: 0
-   for _..rep { if idx<320 { lens[idx]=val; idx++ } }
+   // The unwritten tail is already zero.
+   if val==0: idx+=rep
+   else: for _..rep { if idx<320 { lens[idx]=val; idx++ } }
  if lens[256]==0: return false
- _huff_build(lens[..hlit],true,false,lit,_FBITS,1)&&_huff_build(lens[hlit..total],true,true,dst,_DBITS,2)
+ // Prefer two literals unless a length code covers at least 1/16 of the root table.
+ if *wide:
+  *wide=false
+  for i in 257..hlit:
+   b=lens[i] as uint
+   if b!=0&&b<=4 { *wide=true; break }
+ _huff_build(lens[..hlit],true,false,lit,huff.FBITS,1)&&_huff_build(lens[hlit..total],true,true,dst,huff.DBITS,2)
 
 _append_match(out *str.Buf,dist,n uint) uses alloc req dist>0&&dist<=out.len:
  out.reserve(n)
@@ -169,98 +156,109 @@ _append_match(out *str.Buf,dist,n uint) uses alloc req dist>0&&dist<=out.len:
    memcpy(out.ptr+out.len,out.ptr+start,k)
    out.len+=k
 
-_match_len(e,bits uint) uint: (e>>19)+((bits>>(e>>6))&((e>>12)&31))
-
-_match_dist(e,bits uint) uint: (e>>16)+((bits>>(e>>6))&((1<<((e>>12)&15))-1))
-
 // One literal can precede a match of up to 258 bytes. Rounded copies need 32 bytes of slack.
 const _ROOM = 1+258; const _SLACK = 32; const _RESERVE = _ROOM+_SLACK
 
-_inflate_fast(br *BR,ob []byte,olen_p *uint,out_start uint,lit,dst *HT) uint:
- src=br.s; bend=src.len; obn=ob.len; lfast=lit.fast; dfast=dst.fast
- if lfast.len<_FSIZE||dfast.len<_DSIZE: return _EBAD
+_inflate_fast<T>(br *BR,ob []byte,olen_p *uint,out_start uint,lfast const []T,dst const *HT) uint:
+ src=br.s; bend=src.len; obn=ob.len; dfast const []u32=dst.fast
+ size=if T.size==4: huff.FSIZE else: huff.PAIR_SIZE+huff.PAD
+ if lfast.len<size||dfast.len<huff.DSIZE: return _EBAD
  if obn<_RESERVE||bend<8: return _MORE
  stop=bend-8; flim=obn-_RESERVE; bp=br.pos; bb=br.buf; bn=br.bits; olen=*olen_p
- status=_MORE
+ mask=if T.size==4: huff.FMASK else: huff.PAIR_SIZE-1; status=_MORE
  while bp<=stop&&olen<=flim:
-  // Peek before refilling to 56 or more bits. A literal plus a match uses at most 10+15+28.
-  e=lfast[bb&_FMASK] as uint
+  // Peek before refilling. Even a compact literal plus a match needs at most 10+15+28 bits.
+  idx=bb&mask; e=lfast[idx] as uint
   bb|=((src[bp] as uint)|((src[bp+1] as uint)<<8)|((src[bp+2] as uint)<<16)|((src[bp+3] as uint)<<24)|((src[bp+4] as uint)<<32)|((src[bp+5] as uint)<<40)|((src[bp+6] as uint)<<48)|((src[bp+7] as uint)<<56))<<bn
   bp+=(63-bn)>>3; bn|=56
   bits=bb; bb>>=e; bn-=e&63
-  next=lfast[bb&_FMASK] as uint
-  // A length is followed by a distance, so consume next only after a literal.
-  after_next=bb>>next
-  if (e&_LIT&next)!=0:
-   ob[olen]=(e>>8) as byte; ob[olen+1]=(next>>8) as byte
-   bb=after_next; bn-=next&63; olen+=2; continue
-  if (e&_LIT)!=0:
-   ob[olen]=(e>>8) as byte; olen++
-   e=next; bits=bb; bb=after_next; bn-=e&63
-  if (e&_LEN)==0:
-   if e!=0: status=_OK
-   break
-  de=dfast[bb&_DMASK] as uint
-  mlen=_match_len(e,bits)
-  if de==0:
-   de=_huff_long(bb,dst,true)
-   if de==0: return _EBAD
-  bits=bb; bb>>=de; bn-=de&63
-  dist=_match_dist(de,bits)
-  if dist==0||dist>olen-out_start||mlen<3||mlen>258: return _EBAD
-  // Grow overlapping matches with disjoint copies before switching to full-width copies.
+  dist=huff.match_dist(e,bits); mlen=(e>>32)&511
+  if (e>>32)==0:
+   next=lfast[bb&huff.FMASK] as uint
+   after=bb>>next
+   if (e&huff.LIT&next)!=0:
+    ob[olen]=(e>>8) as byte; ob[olen+1]=(next>>8) as byte
+    bb=after; bn-=next&63; olen+=2; continue
+   if (e&huff.LIT)!=0:
+    ob[olen]=(e>>8) as byte; olen++
+    e=next; bits=bb; bb=after; bn-=e&63
+   if (e&huff.LEN)==0:
+    if e!=0: status=_OK
+    break
+   mlen=huff.match_len(e,bits)
+   de=dfast[bb&huff.DMASK] as uint
+   if de==0:
+    de=_huff_long(bb,dst,true)
+    if de==0: return _EBAD
+   bits=bb; bb>>=de; bn-=de&63
+   dist=huff.match_dist(de,bits)
+   if dist==0||!huff.valid_length(mlen): return _EBAD
+  if dist>olen-out_start: return _EBAD
+  // A wide literal uses distance zero. Byte six of its little-endian entry is the copy source.
   trust:
-   dp=ob.ptr+olen; sp=ob.ptr+(olen-dist)
-   if dist>=16&&mlen<=16: memcpy(dp,sp,16)
+   dp=ob.ptr+olen
+   sp=(dp-dist) as const *byte
+   if T.size==8:
+    litp=(lfast.ptr as const *byte)+idx*8+6
+    sp=if dist!=0: sp else: litp
+   // Separate ordered copies handle distances 8..15.
+   if mlen<=16&&(dist==0||dist>=8) { memcpy(dp,sp,8); memcpy(dp+8,sp+8,8) }
    elif dist==1: fill(ob[olen..olen+mlen],ob[olen-1])
    else:
     ep=dp+mlen; gap=dist
-    while dp<ep&&gap<32 { memcpy(dp,sp,gap); dp=dp+gap; gap+=gap }
+    // Each doubling is disjoint. With gap < 128 the total written stays below 256.
+    while dp<ep&&gap<128 { memcpy(dp,sp,gap); dp=dp+gap; gap+=gap }
     while dp<ep { memcpy(dp,sp,32); dp=dp+32; sp=sp+32 }
   olen+=mlen
-  if bn<_FBITS: break
+  if bn<huff.PAIR_BITS: break
  *olen_p=olen; br.buf=bb; br.bits=bn; br.pos=bp; status
 
-_inflate_huff(br *BR,out *str.Buf,out_start,max_out uint,lit,dst *HT) uint uses alloc:
- lfast=lit.fast; dfast=dst.fast
- if lfast.len<_FSIZE||dfast.len<_DSIZE: return _EBAD
+_inflate_huff(br *BR,out *str.Buf,out_start,max_out uint,lit,dst const *HT,wide bool) uint uses alloc:
+ lfast const []u32=lit.fast; dfast const []u32=dst.fast
+ if lfast.len<huff.FSIZE||dfast.len<huff.DSIZE: return _EBAD
+ table=vec.new<uint>()
  bend=br.s.len; cap_lim=max_out+_SLACK; cap_lim max=max_out
  while true:
   olen=out.len
-  if br.bits>=_FBITS&&br.pos<=bend&&bend-br.pos>=8&&olen<=max_out&&max_out-olen>=_ROOM:
+  if br.bits>=huff.PAIR_BITS&&br.pos<=bend&&bend-br.pos>=8&&olen<=max_out&&max_out-olen>=_ROOM:
    out.reserve(_RESERVE)
    lim=out.cap; lim min=cap_lim
-   // The fast path reads only the prefix it has written and publishes just the decoded bytes.
-   rc=trust { _inflate_fast(br,out.ptr[..lim],&out.len,out_start,lit,dst) }
+   if wide&&table.len==0: table=huff.pair_table(lfast,dfast)
+   // Copies may use reserved slack. Only the decoded prefix is published.
+   rc=trust {
+    if table.len==0: _inflate_fast<u32>(br,out.ptr[..lim],&out.len,out_start,lfast,dst)
+    else: _inflate_fast<uint>(br,out.ptr[..lim],&out.len,out_start,table[..],dst)
+   }
    if rc!=_MORE: return rc
    olen=out.len
   if br.bits<20: br._refill()
-  bits=br.buf; e=lfast[bits&_FMASK] as uint
+  bits=br.buf; e=lfast[bits&huff.FMASK] as uint
   if e==0: e=_huff_long(bits,lit,false)
   bl=e&63; if bl==0||bl>br.bits: return _EBAD
   br.buf>>=bl; br.bits-=bl
-  if (e&_LIT)!=0:
+  if (e&huff.LIT)!=0:
    if olen>=max_out: return _EBOMB
    out.push_byte((e>>8) as byte); continue
-  if (e&_LEN)==0: return _OK
-  mlen=_match_len(e,bits)
+  if (e&huff.LEN)==0: return _OK
+  mlen=huff.match_len(e,bits)
   if br.bits<28: br._refill()
-  bits=br.buf; de=dfast[bits&_DMASK] as uint
+  bits=br.buf; de=dfast[bits&huff.DMASK] as uint
   if de==0: de=_huff_long(bits,dst,true)
   dbl=de&63; if dbl==0||dbl>br.bits: return _EBAD
   br.buf>>=dbl; br.bits-=dbl
-  dist=_match_dist(de,bits)
+  dist=huff.match_dist(de,bits)
   if dist==0||dist>olen-out_start: return _EBAD
   if olen>max_out||mlen>max_out-olen: return _EBOMB
   _append_match(out,dist,mlen)
  _EBAD
 
-_inflate_into(s str,pos_p *uint,out *str.Buf,max_out uint) uint uses alloc:
+struct _BlockState: fixed bool, small_blocks uint
+
+_inflate_into(s str,pos_p *uint,out *str.Buf,max_out uint,lit,dst *HT,state *_BlockState) uint uses alloc:
  br=BR{=s pos=*pos_p}; out_start=out.len
- lf u32[_FSIZE]; lc uint[16]; ls half[288]; df u32[_DSIZE]; dc uint[16]; ds half[32]
- lit=HT{fast=lf[..] cnt=lc[..] sym=ls[..]}; dst=HT{fast=df[..] cnt=dc[..] sym=ds[..]}
- bfinal=0; fixed=false; sn=s.len
+ bfinal=0; sn=s.len
  while bfinal==0:
+  start=out.len
   if !br._fill(3): return _EBAD
   bfinal=br.buf&1; btype=(br.buf>>1)&3; br.buf>>=3; br.bits-=3
   if btype==0:
@@ -272,10 +270,17 @@ _inflate_into(s str,pos_p *uint,out *str.Buf,max_out uint) uint uses alloc:
   elif btype==1||btype==2:
    // Seven zero bits are the fixed end-of-block code.
    if btype==1&&br._fill(7)&&(br.buf&127)==0 { br.buf>>=7; br.bits-=7; continue }
-   if btype==2||!fixed { fixed=btype==1; if fixed: _build_fixed(&lit,&dst) elif !_build_dyn(&br,&lit,&dst): return _EBAD }
-   rc=_inflate_huff(&br,out,out_start,max_out,&lit,&dst)
+   // Short inputs and runs of short blocks rarely repay the 32 KiB table.
+   wide=state.small_blocks<2&&sn-br.pos>=8192
+   if btype==2:
+    state.fixed=false
+    if !_build_dyn(&br,lit,dst,&wide): return _EBAD
+   elif !state.fixed { _build_fixed(lit,dst); state.fixed=true }
+   rc=_inflate_huff(&br,out,out_start,max_out,lit,dst,wide)
    if rc!=_OK: return rc
   else: return _EBAD
+  // Empty flush markers tell us nothing about the next data block.
+  if out.len>start: state.small_blocks=if out.len-start<32768: state.small_blocks+1 else: 0
  br._rewind_bytes(); *pos_p=br.pos; _OK
 
 // Limit the initial reservation even when the trailer advertises a large output.
@@ -288,9 +293,8 @@ _end_limit(start,n uint) uint { end=start+n; if end<start: 0xffff_ffff_ffff_ffff
 
 /// Appends one raw DEFLATE stream to a separate buffer. Exceeding `max_out` new bytes fails with `bomb`. Any error restores the original contents.
 inflate_into(data const []byte,out *str.Buf,max_out uint)!baddeflate|bomb uses alloc:
- start=out.len; pos=0
- rc=_inflate_into(data,&pos,out,_end_limit(start,max_out))
- if rc!=_OK||pos!=data.len:
+ start=out.len; rc=_decode_into(data,out,_end_limit(start,max_out),true)
+ if rc!=_OK:
   out.truncate(start)
   if rc==_EBOMB: fail bomb
   fail baddeflate
@@ -306,9 +310,16 @@ inflate(data const []byte,max_out uint) str.Buf!baddeflate|bomb uses alloc: infl
 
 _skip_z(s str,pos_p *uint) bool { i=*pos_p; n=s.len; while i<n&&s[i]!=0 { i++ }; if i>=n: return false; *pos_p=i+1; true }
 
-_decompress_into(s str,out *str.Buf,max_out uint) uint uses alloc:
- n=s.len; if n<18: return _EBAD
- pos=0
+_decode_into(s str,out *str.Buf,max_out uint,raw bool) uint uses alloc:
+ // Reuse fixed tables across members. Each inflate starts a new output window.
+ lf u32[huff.FSIZE]; lc uint[16]; ls half[288]; df u32[huff.DSIZE]; dc uint[16]; ds half[32]
+ lit=HT{fast=lf[..] cnt=lc[..] sym=ls[..]}; dst=HT{fast=df[..] cnt=dc[..] sym=ds[..]}
+ pos=0; n=s.len; state _BlockState
+ if raw:
+  rc=_inflate_into(s,&pos,out,max_out,&lit,&dst,&state)
+  if rc==_OK&&pos!=n: return _EBAD
+  return rc
+ if n<18: return _EBAD
  while pos<n:
   if n-pos<18: return _EBAD
   hdr_start=pos
@@ -319,7 +330,7 @@ _decompress_into(s str,out *str.Buf,max_out uint) uint uses alloc:
   if (flg&0x08)!=0&&!_skip_z(s,&pos): return _EBAD
   if (flg&0x10)!=0&&!_skip_z(s,&pos): return _EBAD
   if (flg&0x02)!=0 { if pos>n||n-pos<2: return _EBAD; if ((crc32(s[hdr_start..pos]) as uint)&0xffff)!=read_u16_le(s,pos): return _ECRC; pos+=2 }
-  out_start=out.len; rc=_inflate_into(s,&pos,out,max_out)
+  out_start=out.len; rc=_inflate_into(s,&pos,out,max_out,&lit,&dst,&state)
   if rc!=_OK: return rc
   if pos>n||n-pos<8: return _EBAD
   want_crc=read_u32_le(s,pos); want_sz=read_u32_le(s,pos+4); pos+=8; mlen=out.len-out_start
@@ -329,7 +340,7 @@ _decompress_into(s str,out *str.Buf,max_out uint) uint uses alloc:
 
 /// Appends all gzip members to a separate buffer. `max_out` limits the total bytes added. Any error restores the original contents.
 decompress_into(data const []byte,out *str.Buf,max_out uint)!badgzip|bomb|crc uses alloc:
- start=out.len; rc=_decompress_into(data,out,_end_limit(start,max_out))
+ start=out.len; rc=_decode_into(data,out,_end_limit(start,max_out),false)
  if rc!=_OK:
   out.truncate(start)
   if rc==_EBOMB: fail bomb
@@ -464,8 +475,11 @@ test "deflate and gzip compression roundtrips":
  m1=compress_str("first member "); m2=compress_str("second member")
  cat=str.buf_new(); cat.push(m1.as_str()); cat.push(m2.as_str())
  ucat=decompress_str(cat.as_str(),64)?; assert(ucat.as_str()=="first member second member")
- mix=str.repeat("abcdef0123456789",4096); mx=0x9e3779b97f4a7c15
- for _..128 { mx^=mx<<13; mx^=mx>>7; mx^=mx<<17; mix.push_byte((mx&0xff) as byte) }
+ // Follow a fixed block with a stored tail, then grow that tail into a second fixed block.
+ mix=str.repeat("abcdef0123456789",4096); mix.push(rnd.as_str()[..128])
+ assert(_rt_gz(mix.as_str()))
+ // Short matches alternate with literals in a block large enough for paired lookups.
+ for i..1024 { off=i*8; mix.push(rnd.as_str()[off..off+8]); mix.push("repeat!") }
  assert(_rt_gz(mix.as_str()))
  s="qqqqqqqq1234"
  sd=deflate(s); su=inflate(sd[..],16)?; assert(su.as_str()==s)

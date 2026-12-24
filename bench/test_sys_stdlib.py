@@ -119,6 +119,16 @@ main() int uses io alloc:
  denied_append = false
  af.pwrite_all("", 0) !write { denied_append = true }
  if !denied_append: return 99
+ if !os.is_windows():
+  af.write_all("torn") !_ { return 141 }
+  append_pos = af.seek(0, fs.SEEK_CUR) !_ { return 142 }
+  af.truncate(17) !_ { return 143 }
+  after_rollback = af.seek(0, fs.SEEK_CUR) !_ { return 144 }
+  if append_pos != 21 || after_rollback != append_pos: return 145
+  af.write_all("!") !_ { return 146 }
+  append_size = af.size() !_ { return 147 }
+  if append_size != 18: return 148
+  af.truncate(17) !_ { return 149 }
  af.close()
  whole = fs.read_limit(tp, 17) !_ { return 10 }
  if whole != "hXllo-exact-world": return 11

@@ -294,6 +294,7 @@ def main() -> None:
         result = run([binary, "find", "parse decimal", "--json"], cwd=WORK, env=env)
         assert any(row.get("name") == "Parser.parse_f64" for row in json.loads(result.stdout))
     guide = run(["qq", "guide", "std"], cwd=WORK, env=env).stdout
+    assert "TcpStream.fd int" in guide, "qq guide std must include the public Poller descriptor field"
     skill = (PREFIX / "skills/qq/SKILL.md").read_text(encoding="utf-8")
     assert guide and f"```text\n{guide}```\n" in skill, "Run python3 scripts/sync_guide.py --write"
     snippet = WORK / "skill.qq"

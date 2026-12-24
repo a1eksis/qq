@@ -14,6 +14,19 @@ _result(sm *tys.Sema,ret uint) str:
  closure=false
  ty_text.format(sm,ret,&labels,&closure)
 
+_field_type(ctx const *Ctx,m Mod,key str) ?uint:
+ dot=0
+ while dot<key.len&&key[dot]!='.': dot++
+ if dot==0||dot==key.len: return none
+ owner=key[..dot];name=key[dot+1..]
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if d.kind!=DK_STRUCT||!doc.pub_decl(d)||d.name!=owner: continue
+  for j..d.d:
+   f=ctx.fields[d.c+j]
+   if !is_priv(f.name)&&f.name==name: return f.ty
+ none
+
 _module(sm *tys.Sema,mi uint,names str,out *Buf) bool uses alloc io mem:
  ctx=sm.ctx;m=ctx.mods[mi]
  use fns=map.str_new()
@@ -28,6 +41,9 @@ _module(sm *tys.Sema,mi uint,names str,out *Buf) bool uses alloc io mem:
  for key in str.split_by(names,' '):
   id=fns.get(key) ??NO
   if id==NO:
+   if ty=_field_type(ctx,m,key):
+    out.push("  ");out.push(key);sigs.ast_field_type(ctx,ty,out)
+    continue
    io.eprintln(f"qq guide std: expected one public {m.name}.{key} in this SDK")
    return false
   out.push("  ")
@@ -66,7 +82,7 @@ run(n uint) int uses io alloc mem:
   _Group{"math" "min_u max_u checked_add_u64 checked_mul_i64"}
   _Group{"sync" "atomic Atomic.load Atomic.add pool_new Pool.wait"}
   _Group{"par" "shared Shared.as_ref shared_lock SharedLock.clone SharedLock.get SharedLock.lock LockGuard.as_mut LockGuard.close SharedLock.with_mut scope Scope.go Scope.spawn Scope.wait pool_submit"}
-  _Group{"net" "listen connect TcpListener.port TcpListener.accept TcpStream.read_into TcpStream.write_str_timeout poller Poller.add Poller.wait Poller.revents Poller.clear"}
+  _Group{"net" "listen connect TcpListener.port TcpListener.accept TcpStream.fd TcpStream.read_into TcpStream.write_str_timeout poller Poller.add Poller.wait Poller.revents Poller.clear"}
   _Group{"http" "serve_listen Server.accept_conn Conn.read_req Conn.write_resp Conn.write_raw Req.method Req.path Req.body Req.header Req.should_keep_alive"}
  ]
  use picks=vec.new<uint>()

@@ -1,6 +1,7 @@
 /// Leftmost-first byte regexes with ASCII case folding, linear-time searches and allocation-free `glob`.
 /// Supports `^`, `$`, `\A`, `\z`, `\b`, `\B`, `.`, `*`, `+`, `?`, `{m,n}`, lazy `*?`/`+?`/`??`/`{m,n}?`, `|`, `(...)`, `(?:...)`, `(?ims)`, `[...]`, `[^...]`, `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, `\n`, `\r`, `\t`, and escaped literals.
 
+import std/regex_glob as rg
 import std/str
 import std/vec
 import std/regex_ext as re
@@ -217,60 +218,63 @@ compile(pat str) Regex!badregex uses alloc:
  for i..(if fc_cnt==4: 2 else: fc_cnt): r.fc[i]=fc[i]
  r
 
-_bm_skip_fc(fcc uint,f0,f1,f2 byte,tm []uint,s str,pos,s0 uint) uint:
- slen=s.len; if pos>=slen: return slen
- if fcc==4: return re.scan_range(s,pos,f0,f1)
- if fcc==1: return re.scan_b1(s,pos,f0)
- if fcc==2: return re.scan_b2(s,pos,f0,f1)
- if fcc==3: return re.scan_b3(s,pos,f0,f1,f2)
- if tm.len>=256: while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++
- pos
-
-_bm_is_match_pfx(r *Regex,s str,pl uint) bool:
- tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64||pl>32: return false
- pf=r.pfx[..pl] as str; slen=s.len; mbit=r.match_bit; s0=ep[0]
- if (s0&mbit)!=0: return true
- cur=0; pos=0
- while pos<slen:
-  if cur==0 { off=str.find(s[pos..],pf) else return false; pos+=off; if pos>=slen: return false }
-  hit=(cur|s0)&tm[s[pos] as uint]; pos++; if hit==0 { cur=0; continue }
-  nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
-  if (nxt&mbit)!=0: return true
-  cur=nxt
- false
-
 _bm_is_match(r *Regex,s str) bool:
  pl=if r.pfx_len<=32: r.pfx_len else: 0
+ if s.len<pl: return false
  if r.pfx_exact: return str.contains(s,r.pfx[..pl] as str)
- if !r.has_anchor&&pl>=2: return _bm_is_match_pfx(r,s,pl)
+ if pl>=2&&!r.has_anchor:
+  prefix=r.pfx[..pl] as str; off=str.find(s,prefix) else return false
+  return rg.with_prefix(s[off..],prefix,r.tmask.as_const_slice(),r.eps.as_const_slice(),r.match_bit)
  tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64: return false
  fcc=r.fc_cnt; f0=r.fc[0]; f1=r.fc[1]; f2=r.fc[2]; slen=s.len; mbit=r.match_bit; s0=ep[0]
  if !r.has_anchor:
   if (s0&mbit)!=0: return true
-  cur=0; pos=0
+  pos=0; live=s0; prev=0; last=0; older=0; saved=0
   while pos<slen:
-   if cur==0:
-    if fcc==4 { pos=re.scan_range(s,pos,f0,f1) } elif fcc==1 { pos=re.scan_b1(s,pos,f0) } elif fcc==2 { pos=re.scan_b2(s,pos,f0,f1) } elif fcc==3 { pos=re.scan_b3(s,pos,f0,f1,f2) } else { while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++ }
+   hit=0
+   if fcc!=0:
+    if fcc==1 { off=str.index_of_byte(s[pos..],f0) else return false; pos+=off }
+    elif fcc==4: pos=rg.scan_range(s,pos,f0,f1)
+    elif fcc==2: pos=rg.scan_b2(s,pos,f0,f1)
+    elif fcc==3: pos=rg.scan_b3(s,pos,f0,f1,f2)
     if pos>=slen: return false
-   hit=(cur|s0)&tm[s[pos] as uint]; pos++; if hit==0 { cur=0; continue }
-   nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
-   if (nxt&mbit)!=0: return true
-   cur=nxt
+    hit=s0&tm[s[pos] as uint]; pos++
+   else: while pos<slen { hit=s0&tm[s[pos] as uint]; pos++; if hit!=0: break }
+   if hit==0: return false
+   init=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { init|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
+   if (init&mbit)!=0: return true
+   if pos>=slen: return false
+   hit=(init|s0)&tm[s[pos] as uint]; pos++
+   while hit!=0: // Cache transitions only after a second byte survives.
+    nxt=0
+    if hit==older: nxt=saved
+    elif (hit&(hit-1))==0: nxt=ep[(ctz(hit)+1)&63]
+    else:
+     // Live states have no outgoing epsilon edges. Only expand unseen successors.
+     nxt=hit<<1; todo=nxt&(~live); nxt&=live
+     while todo!=0 { nxt|=ep[ctz(todo)&63]; todo&=todo-1 }
+    if (nxt&mbit)!=0: return true
+    active=nxt|s0; if pos>=slen: return false
+    first=active&tm[s[pos] as uint]; pos++
+    if first==0: break
+    live|=nxt; older=prev; saved=last; last=nxt // Keep two exact consumer masks and their successors.
+    prev=hit; hit=first; if hit!=prev: continue
+    while true { if pos>=slen: return false; hit=active&tm[s[pos] as uint]; pos++; if hit!=prev: break }
   return false
  if ep.len<256: return false
- pf=r.pfx[..pl] as str; cur=0; pos=0
- while true:
-  if cur==0&&pos>0&&pos<slen:
-   if s0==0 { if ep[128]==0: return false; pos=slen }
-   elif (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: _bm_skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) }
-  cur|=ep[((if pos==0: 1 else: 0)|(if pos==slen: 2 else: 0))<<6]
+ if slen==0: return (ep[192]&mbit)!=0
+ cur=ep[64]; pos=0; pf=r.pfx[..pl] as str
+ while pos<slen:
   if (cur&mbit)!=0: return true
-  if pos>=slen: return false
-  hit=cur&tm[s[pos] as uint]; pos++; if hit==0 { cur=0; continue }
-  neb=if pos==slen: 128 else: 0; nxt=ep[neb+((ctz(hit)+1)&63)]; hit&=hit-1
-  while hit!=0 { nxt|=ep[neb+((ctz(hit)+1)&63)]; hit&=hit-1 }
-  cur=nxt
- false
+  hit=cur&tm[s[pos] as uint]; pos++
+  if hit==0:
+   if s0==0||pos==slen: return (ep[128]&mbit)!=0
+   if (s0&mbit)==0:
+    pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: rg.skip_fc(fcc,f0,f1,f2,tm,s,pos,s0)
+   cur=if pos==slen: ep[128] else: s0; continue
+  neb=if pos==slen: 128 else: 0; cur=ep[neb]
+  while hit!=0 { cur|=ep[neb+((ctz(hit)+1)&63)]; hit&=hit-1 }
+ (cur&mbit)!=0
 
 _bm_find_full(r *Regex,s str,pos uint,dc ?*re.DeadCache=none) ?Match uses alloc:
  n=r.ops.len; tm=r.tmask.as_slice(); ep=r.eps.as_slice(); ha=r.has_anchor
@@ -281,8 +285,8 @@ _bm_find_full(r *Regex,s str,pos uint,dc ?*re.DeadCache=none) ?Match uses alloc:
  while true:
   if !found:
    if cur==0:
-    if !ha { if (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: _bm_skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) } }
-    elif pos>0&&pos<slen { if s0==0 { if ep.len>=256&&ep[128]==0: break; pos=slen } elif (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: _bm_skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) } }
+    if !ha { if (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: rg.skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) } }
+    elif pos>0&&pos<slen { if s0==0 { if ep.len>=256&&ep[128]==0: break; pos=slen } elif (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: rg.skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) } }
    eb=if ha&&ep.len>=256: ((if pos==0: 1 else: 0)|(if pos==slen: 2 else: 0))<<6 else: 0
    sm=(if eb<ep.len: ep[eb] else: 0)&(~cur); while sm!=0 { b=sm&(0-sm); q=ctz(sm)&63; cur|=b; cs[q]=pos; sm&=sm-1 }
   elif d=dc: cur=d.step_bm(pos,be,cur)

@@ -97,3 +97,32 @@ test "saturated PikeVM traces remain optional hints in both execution loops":
    assert(dc.bits.cap<=128&&dc.tr.cap<=128)
    pos=sl[1]; count++
   assert(count==63&&dc.tr.cap==128)
+
+test "bitset runs restart after a miss and retain the last instruction":
+ r=regex.compile("[ab]{63}")?
+ short=str.repeat("ab",31)
+ assert(!r.is_match(short.as_str()))
+ short.push("!a")
+ short.push_buf(&str.repeat("ab",31))
+ assert(r.is_match(short.as_str()))
+ alt=regex.compile("(?:a|b)+c")?
+ assert(!alt.is_match("aaaa!c")&&alt.is_match("aaaa!bbbabc"))
+
+test "anchored search keeps overlapping starts and checks EOF after a miss":
+ end=regex.compile("aba[bc]$")?
+ assert(end.is_match("zababac")&&!end.is_match("zababacd"))
+ either=regex.compile("^ab|$")?
+ assert(either.is_match("axz")&&either.is_match(""))
+
+test "first-byte scans cover a partial last word without restarting before the offset":
+ for n..24:
+  s=str.buf_from("ab")
+  s.push_buf(&str.repeat("x",n))
+  s.push("\xff")
+  e=s.len-1
+  assert(re.scan_b2(s.as_str(),2,'a',0xff)==e)
+  assert(re.scan_b3(s.as_str(),2,'a','b',0xff)==e)
+  assert(re.scan_b3(s.as_str(),2,'a','b',0xfe)==s.len)
+  assert(re.scan_range(s.as_str(),2,'a','b')==s.len)
+  s.push_byte('b')
+  assert(re.scan_range(s.as_str(),2,'a','b')==e+1)

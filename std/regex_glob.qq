@@ -1,4 +1,4 @@
-/// Internal linear-time glob matcher and SWAR byte scanners for `std/regex` and `std/regex_ext`.
+/// Internal glob matcher, byte scanners and prefix search for `std/regex` and `std/regex_ext`.
 
 import std/str
 import std/vec
@@ -89,6 +89,8 @@ pkg scan_b1(s str, pos uint, b0 byte) uint:
 /// Returns the first index of `b0` or `b1` at or after `pos`, or `s.len` on a miss.
 pkg scan_b2(s str, pos uint, b0, b1 byte) uint:
  n = s.len; if pos >= n: return n
+ if s[pos] == b0 || s[pos] == b1: return pos
+ pos++
  ones = 0x0101_0101_0101_0101; hb = 0x8080_8080_8080_8080
  p0 = (b0 as uint) * ones; p1 = (b1 as uint) * ones
  while pos <= n && n - pos >= 8:
@@ -103,6 +105,8 @@ pkg scan_b2(s str, pos uint, b0, b1 byte) uint:
 /// Returns the first index of `b0`, `b1` or `b2` at or after `pos`, or `s.len` on a miss.
 pkg scan_b3(s str, pos uint, b0, b1, b2 byte) uint:
  n = s.len; if pos >= n: return n
+ if s[pos] == b0 || s[pos] == b1 || s[pos] == b2: return pos
+ pos++
  ones = 0x0101_0101_0101_0101; hb = 0x8080_8080_8080_8080
  p0 = (b0 as uint) * ones; p1 = (b1 as uint) * ones; p2 = (b2 as uint) * ones
  while pos <= n && n - pos >= 8:
@@ -155,7 +159,8 @@ pkg escape(s str) str.Buf uses alloc:
 pkg scan_range(s str, pos uint, lo, hi byte) uint:
  n = s.len; if pos >= n: return n
  if lo > hi || hi >= 128 { while pos < n && (s[pos] < lo || s[pos] > hi): pos++; return pos }
- if s[pos] >= lo && s[pos] <= hi: return pos
+ width = (hi as uint) - (lo as uint)
+ if (s[pos] as uint) - (lo as uint) <= width: return pos
  pos++
  ones = 0x0101_0101_0101_0101; hb = 0x8080_8080_8080_8080
  add_lo = (128 - (lo as uint)) * ones; add_hi = (127 - (hi as uint)) * ones
@@ -164,6 +169,44 @@ pkg scan_range(s str, pos uint, lo, hi byte) uint:
   w7 = w & (~hb)
   m = (~w) & (w7 + add_lo) & (~(w7 + add_hi)) & hb
   if m != 0: return pos + (ctz(m) >> 3)
+  // Reuse the already scanned bytes for the short final word.
+  if n - pos == 8: return n
   pos += 8
- while pos < n && (s[pos] < lo || s[pos] > hi): pos++
+  if n - pos < 8: pos = n - 8
+ while pos < n && (s[pos] as uint) - (lo as uint) > width: pos++
  pos
+
+pkg skip_fc(fcc uint,f0,f1,f2 byte,tm const []uint,s str,pos,s0 uint) uint:
+ slen=s.len
+ if pos>=slen: return slen
+ if fcc==4: return scan_range(s,pos,f0,f1)
+ if fcc==1: return scan_b1(s,pos,f0)
+ if fcc==2: return scan_b2(s,pos,f0,f1)
+ if fcc==3: return scan_b3(s,pos,f0,f1,f2)
+ if tm.len>=256: while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++
+ pos
+
+// A partial match can overlap the next prefix. Skip only at an empty frontier.
+pkg with_prefix(s,pf str,tm,ep const []uint,mbit uint) bool:
+ if tm.len<256||ep.len<64: return false
+ slen=s.len
+ s0=ep[0]
+ if (s0&mbit)!=0: return true
+ cur=0
+ pos=0
+ while pos<slen:
+  hit=(cur|s0)&tm[s[pos] as uint]
+  pos++
+  if hit==0:
+   off=str.find(s[pos..],pf) else return false
+   pos+=off
+   cur=0
+   continue
+  nxt=ep[(ctz(hit)+1)&63]
+  hit&=hit-1
+  while hit!=0:
+   nxt|=ep[(ctz(hit)+1)&63]
+   hit&=hit-1
+  if (nxt&mbit)!=0: return true
+  cur=nxt
+ false

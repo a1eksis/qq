@@ -2,7 +2,6 @@
 // end at the same offset, including the end of an unterminated last line.
 #include "tree_sitter/alloc.h"
 #include "tree_sitter/parser.h"
-#include <string.h>
 
 enum Token { INDENT, DEDENT, NEWLINE };
 typedef struct {
@@ -21,25 +20,57 @@ void tree_sitter_qq_external_scanner_destroy(void *p) {
 
 unsigned tree_sitter_qq_external_scanner_serialize(void *p, char *buf) {
     Layout *s = p;
-    unsigned size = s->depth * sizeof(uint16_t);
-    if (size + sizeof(uint8_t) > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
-    memcpy(buf, s->col, size);
-    buf[size] = s->pending_newline;
-    return size + sizeof(uint8_t);
+    if (s->depth > sizeof(s->col) / sizeof(uint16_t)) return 0;
+    unsigned size = 0;
+    unsigned prev = 0;
+    for (unsigned i = 0; i < s->depth; i++) {
+        unsigned col = s->col[i];
+        if (col <= prev) return 0;
+        unsigned delta = col - prev;
+        prev = col;
+        while (delta >= 0x80) {
+            if (size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 1) return 0;
+            buf[size++] = (char)((delta & 0x7f) | 0x80);
+            delta >>= 7;
+        }
+        if (size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 1) return 0;
+        buf[size++] = (char)delta;
+    }
+    if (size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
+    buf[size++] = s->pending_newline ? 1 : 0;
+    return size;
 }
 
 void tree_sitter_qq_external_scanner_deserialize(void *p, const char *buf, unsigned len) {
     Layout *s = p;
-    if (len > sizeof(s->col)) len = 0;
+    s->depth = 0;
     s->pending_newline = false;
-    if (len && len % sizeof(uint16_t) == sizeof(uint8_t)) {
-        s->depth = (len - sizeof(uint8_t)) / sizeof(uint16_t);
-        memcpy(s->col, buf, len - sizeof(uint8_t));
-        s->pending_newline = buf[len - 1];
-    } else {
-        s->depth = len / sizeof(uint16_t);
-        if (len) memcpy(s->col, buf, len);
+    if (len == 0 || len > TREE_SITTER_SERIALIZATION_BUFFER_SIZE ||
+        (unsigned char)buf[len - 1] > 1) return;
+    s->pending_newline = (unsigned char)buf[len - 1] != 0;
+    unsigned pos = 0;
+    unsigned prev = 0;
+    while (pos + 1 < len) {
+        unsigned delta = 0;
+        unsigned shift = 0;
+        unsigned byte;
+        do {
+            if (pos + 1 >= len || shift > 14) goto invalid;
+            byte = (unsigned char)buf[pos++];
+            delta |= (byte & 0x7f) << shift;
+            shift += 7;
+        } while ((byte & 0x80) != 0);
+        if (delta == 0 || delta > UINT16_MAX - prev ||
+            s->depth >= sizeof(s->col) / sizeof(uint16_t)) goto invalid;
+        prev += delta;
+        s->col[s->depth++] = (uint16_t)prev;
     }
+    if (pos + 1 != len) goto invalid;
+    return;
+
+invalid:
+    s->depth = 0;
+    s->pending_newline = false;
 }
 
 static void step(TSLexer *l) {

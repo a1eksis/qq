@@ -200,20 +200,44 @@ fn main() {
     },
     "quicksort": {
         "qq": """\
-main() uses io alloc mem panic:
+_ins_u64(a []uint,lo,hi uint):
+ for i in lo+1..hi:
+  key=a[i]; j=i
+  while j>lo && a[j-1]>key { a[j]=a[j-1]; j-- }
+  a[j]=key
+
+_qs_u64(a []uint,lo,hi uint):
+ l=lo; h=hi
+ while h-l>16:
+  mid=l+((h-l)>>1)
+  if a[mid]<a[l] { t=a[l]; a[l]=a[mid]; a[mid]=t }
+  if a[h-1]<a[l] { t=a[l]; a[l]=a[h-1]; a[h-1]=t }
+  if a[h-1]<a[mid] { t=a[mid]; a[mid]=a[h-1]; a[h-1]=t }
+  pivot=a[mid]; i=l; j=h-1
+  while true:
+   while a[i]<pivot: i++
+   while a[j]>pivot: j--
+   if i>=j: break
+   t=a[i]; a[i]=a[j]; a[j]=t
+   i++; j--
+  p=j+1
+  if p-l<h-p { _qs_u64(a,l,p); l=p }
+  else { _qs_u64(a,p,h); h=p }
+ _ins_u64(a,l,h)
+
+main() uses io alloc panic:
  n=2_000_000+(args_len()>>20)
- a=alloc(n*8) as *uint
+ use a=vec.with_cap<uint>(n)
  x=0x123456789abcdef
- for i..n:
+ for _..n:
   x=x*6364136223846793005+1442695040888963407
-  a[i]=x
- sort.sort_u64(a,n)
+  a.push(x)
+ _qs_u64(a.as_slice(),0,n)
  sum=a[0]
  for i in 1..n:
   if a[i]<=a[i-1]: trap()
   sum+=a[i]*(i+1)
  print_u(sum)
- free(a)
 """,
         "c": """\
 #include <inttypes.h>
@@ -689,9 +713,9 @@ def main():
                 wasm_rows.append((name, wm, wmn, wo))
         print(
             "\n_Notes: Timings include startup, input generation, computation, checksums and exit. "
-            "`quicksort` compares qq's radix hybrid, C Hoare quicksort and Rust's `sort_unstable`. "
+            "`quicksort` compares Hoare quicksort in qq and C against Rust's `sort_unstable`. "
             "`hashmap` compares `U64Map`, a linear-probing C table and Rust's `HashMap`. "
-            "These measure different algorithms as well as compiler output._\n"
+            "Hashmap compares different table implementations as well as compiler output._\n"
         )
         if wasm_rows:
             print("### Optional: `qqc -t wasm32` hot in V8 (Node, excluding startup)\n")

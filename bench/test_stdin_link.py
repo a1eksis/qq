@@ -284,6 +284,18 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
         "import std/bufio\n"
         "import std/io\n"
         "main() int uses io alloc:\n"
+        " if args_len() > 1:\n"
+        "  buffered = arg(1) == \"flush\"\n"
+        "  w = bufio.writer_stdout(if buffered: 8 else: 3)\n"
+        "  failed = false\n"
+        "  w.write_str(\"abcdefgh\") !write: failed = true\n"
+        "  if buffered:\n"
+        "   assert(!failed)\n"
+        "   w.flush() !write: failed = true\n"
+        "   assert(w.view() == \"efgh\" && w.written() == 8)\n"
+        "  else: assert(w.buffered() == 0 && w.written() == 4)\n"
+        "  assert(failed)\n"
+        "  return 0\n"
         " if true:\n"
         "  w = bufio.writer_stdout(4)\n"
         "  w.write_str(\"ab\") !write: return 1\n"
@@ -300,6 +312,22 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
     run([qq, "build", "-t", "native", "-o", w_nat, wprog], tmp, env)
     assert run([w_nat], tmp, env).stdout == want_w
     assert run([qq, "run", "-t", "interp", "--strict-borrows", wprog], tmp, env).stdout == want_w
+
+    if sys_os == "Linux":
+        import resource
+        import signal
+
+        def limit_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+        # Permit a four-byte prefix, then force the next write to fail.
+        target = tmp / "partial"
+        for mode in ("direct", "flush"):
+            with target.open("wb") as out:
+                subprocess.run([w_nat, mode], cwd=tmp, stdout=out, env=env, timeout=10,
+                               check=True, preexec_fn=limit_output)
+            assert target.read_bytes() == b"abcd"
 
 
 def main() -> None:

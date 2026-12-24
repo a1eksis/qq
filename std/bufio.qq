@@ -198,12 +198,6 @@ Writer._has_sink() bool: _file.len > 0 || _stdout
 Writer._write_sink(data const []byte) uint!write uses io:
  if _stdout: io.write_stdout_bytes(data)? else: _file[0].write(data)?
 
-Writer._write_all_sink(data const []byte)!write uses io:
- if _stdout:
-  off = 0
-  while off < data.len: off += io.write_stdout_bytes(data[off..])?
- else: _file[0].write_all(data)?
-
 /// Flushes buffered bytes to the underlying file or stdout (no-op for in-memory writers).
 /// On error only the unwritten suffix remains buffered for retry.
 Writer.flush()!write uses io:
@@ -224,7 +218,12 @@ Writer.write_str(s str)!write uses io alloc:
  if !_has_sink() { _buf.push(s); _written += s.len; return }
  if _buf.len <= _cap && s.len <= _cap - _buf.len { _buf.push(s); _written += s.len; return }
  flush()?
- if s.len >= _cap { _write_all_sink(s)?; _written += s.len; return }
+ if s.len >= _cap:
+  while s.len > 0:
+   n = _write_sink(s)?
+   _written += n
+   s = s[n..]
+  return
  _buf.push(s); _written += s.len
 
 /// Appends raw bytes `data` to the writer.
@@ -240,7 +239,7 @@ Writer.write_line(s str)!write uses io alloc { write_str(s)?; write_byte('\n')? 
 
 /// Returns number of bytes currently held in the buffer.
 Writer.buffered() uint: _buf.len
-/// Returns total bytes written through this writer.
+/// Counts buffered bytes and bytes sent to the sink, including a partial direct write before an error.
 Writer.written() uint: _written
 /// Borrows the current buffer contents (useful for `writer_buf`).
 Writer.view() str: _buf.as_str()

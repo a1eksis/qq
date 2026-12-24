@@ -10,7 +10,7 @@ run_pkg(cmd str, st uint, n uint) int uses io alloc mem state:
  sp = pool_new()
  _run(&sp, cmd, st, n)
 
-_run(sp *Pool, cmd str, st uint, n uint) int uses io alloc mem:
+_run(sp *Pool, cmd str, st uint, n uint) int uses io alloc mem state:
  as_json=false; locked=false
  for j in st..n: if os.argv(j)=="--json" { as_json=true; break }
  dry = false; has_allow = false; allow_mask = 0; alias = ""
@@ -194,9 +194,16 @@ _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
    io.println(sb.as_str())
  0
 
-_cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem:
- err = ""; pkgs = vec.new<LockedPkg>(); has_l = false
+_cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem state:
+ err = ""; deps = vec.new<Dep>()
+ if !read_deps(sp, root, &deps, &err): return _print_err(err, as_json)
+ pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
+ if !has_l:
+  if deps.len > 0: return _print_err("missing_lock", as_json)
+  if as_json: io.println("{\"ok\":true,\"n\":0}")
+  else: io.println("ok 0")
+  return 0
  fails = 0
  sb = str.buf_new()
  if as_json: sb.push("{\"bad\":[")
@@ -209,13 +216,17 @@ _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem:
    else: io.println(join3(sp, "err ", p.name, join2(sp, " ", ve)))
    fails++
  cnt = pkgs.len
+ if fails > 0:
+  if as_json { sb.push(f"],\"ok\":false,\"n\":{cnt}}}"); io.println(sb.as_str()) }
+  return 1
+ ro = pkg_resolve.resolve_all(sp, root, &deps, &pkgs, true, true, true, true)
+ if !ro.ok: return _print_err(ro.err, as_json)
  if as_json:
-  if fails == 0 { sb.clear(); sb.push(f"{{\"ok\":true,\"n\":{cnt}}}") }
-  else: sb.push(f"],\"ok\":false,\"n\":{cnt}}}")
+  sb.clear(); sb.push(f"{{\"ok\":true,\"n\":{cnt}}}")
   io.println(sb.as_str())
- elif fails == 0:
+ else:
   sb.push(f"ok {cnt}"); io.println(sb.as_str())
- if fails == 0: 0 else: 1
+ 0
 
 _cmd_info(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem:
  if pos.len != 1: return _print_err("usage: info <name>", as_json)

@@ -74,6 +74,9 @@ impl Checker<'_> {
         let m = self.mod_meta();
         let send_ok = |ty: TyId| !require_send || is_send_ty(&self.types, m, ty, &mut Vec::new());
         if s.recv.is_none() {
+            if s.name.split('$').next() == Some("new") && s.params.len() == 1 && std_short_name(m, s.module) == Some("box") {
+                return super::safety::thread::box_elem(&self.types, m, s.ret) == Some(s.params[0].1) && send_ok(s.params[0].1);
+            }
             if !matches!(s.name.split('$').next(), Some("into_inner" | "sync_into_inner"))
                 || s.params.len() != 1 || std_short_name(m, s.module) != Some("cell") { return false; }
             let Ty::Struct(sid) = *self.types.get(s.params[0].1) else { return false };
@@ -140,7 +143,6 @@ impl Checker<'_> {
         let esc_ret: Vec<bool> = self.fns.iter().map(|s| {
             seen.clear();
             is_escape_ty(&self.types, s.ret, &mut seen) && !self.std_owned_transfer(s, true)
-                && !is_send_ty(&self.types, self.mod_meta(), s.ret, &mut Vec::new())
         }).collect();
         let (mut ret_b, mut ret_a, mut st_m, mut st_ma) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);

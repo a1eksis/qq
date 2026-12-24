@@ -77,8 +77,10 @@ impl Checker<'_> {
                 }
                 super::super::patterns::bindings(&arm.pat, en, &mut |i, b, ty| {
                     self.flow_drop(fl, Binding::Payload(key, i), sm.0);
-                    self.bind_projection(arena, b, scrut, sm, fl, None);
-                    if sm.0 != 0 && matches!(self.types.get(ty), Ty::Ptr { .. }) { *fl.direct.entry(b.into()).or_default() |= sm.0; }
+                    if super::super::safety_util::is_escape_ty(&self.types, ty, &mut Vec::new()) {
+                        self.bind_projection(arena, b, scrut, sm, fl, None);
+                        if sm.0 != 0 && matches!(self.types.get(ty), Ty::Ptr { .. }) { *fl.direct.entry(b.into()).or_default() |= sm.0; }
+                    }
                 });
             }
             let am = self.stmts_flow(arena, &arm.body, fl, tail);

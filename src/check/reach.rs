@@ -3,10 +3,10 @@ use super::*;
 use crate::span::SourceMap;
 
 impl Checked {
-    pub fn format_dead(&self, sm: &SourceMap) -> String {
-        let live = self.reachable_fns(sm);
+    pub fn format_dead(&self, _sm: &SourceMap) -> String {
+        let live = self.reachable_fns();
         let dead: Vec<_> = (0..self.fns.len())
-            .filter(|&fid| !live[fid] && self.is_dead_user_fn(sm, fid))
+            .filter(|&fid| !live[fid] && self.is_dead_user_fn(fid))
             .collect();
         if dead.is_empty() { return String::new(); }
         let mut out = format!("dead({}):", dead.len());
@@ -25,12 +25,8 @@ impl Checked {
         out
     }
 
-    fn is_std_mod(&self, sm: &SourceMap, mi: usize) -> bool {
-        let Some(m) = self.program.modules.get(mi) else { return false };
-        if m.is_std { return true; }
-        let Some(sf) = sm.files.get(m.file.0 as usize) else { return false };
-        let path = sf.name.as_str();
-        path.starts_with("std/") || path.contains("/std/") || path.starts_with("std\\") || path.contains("\\std\\")
+    fn is_std_mod(&self, mi: usize) -> bool {
+        self.program.modules.get(mi).is_some_and(|m| m.is_std)
     }
 
     fn recv_name(&self, f: &FnSig) -> Option<&str> {
@@ -43,15 +39,15 @@ impl Checked {
             || f.recv_enum.is_some_and(|e| self.types.enums[e.0 as usize].generic_origin.is_some())
     }
 
-    fn is_dead_user_fn(&self, sm: &SourceMap, fid: usize) -> bool {
+    fn is_dead_user_fn(&self, fid: usize) -> bool {
         let f = &self.fns[fid];
-        if f.is_test || f.is_mono || f.module >= self.program.modules.len() || self.is_std_mod(sm, f.module) {
+        if f.is_test || f.is_mono || f.module >= self.program.modules.len() || self.is_std_mod(f.module) {
             return false;
         }
         !self.recv_is_mono(f)
     }
 
-    fn reachable_fns(&self, sm: &SourceMap) -> Vec<bool> {
+    fn reachable_fns(&self) -> Vec<bool> {
         let nf = self.fns.len();
         let mut fn_drops: Vec<Vec<FnId>> = vec![Vec::new(); nf];
         for owner in &self.drops.implicit.owners {
@@ -77,7 +73,7 @@ impl Checked {
             w.mark_fn(entry);
         } else {
             for f in &self.fns {
-                if !f.is_test && !f.is_mono && !f.is_private && !self.is_std_mod(sm, f.module)
+                if !f.is_test && !f.is_mono && !f.is_private && !self.is_std_mod(f.module)
                     && self.recv_name(f).is_none_or(|rn| !rn.starts_with('_'))
                 {
                     w.mark_fn(f.id);
@@ -85,7 +81,7 @@ impl Checked {
             }
         }
         for f in &self.fns {
-            if f.is_test && !self.is_std_mod(sm, f.module) { w.mark_fn(f.id); }
+            if f.is_test && !self.is_std_mod(f.module) { w.mark_fn(f.id); }
         }
         for (gi, g) in self.globals.iter().enumerate() {
             if let Some(init) = g.init && has_call(&self.program.arena, init) {

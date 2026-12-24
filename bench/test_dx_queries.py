@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FRAMES = "examples/frames.qq"
 
 
-def check(qq):
+def check(qq, seed=None):
     def run(*args, stdin="", code=0):
         r = subprocess.run([qq, *args], input=stdin, text=True, capture_output=True, timeout=30,
                            cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")))
@@ -51,12 +51,24 @@ def check(qq):
     with tempfile.TemporaryDirectory() as temp:
         file = Path(temp).resolve() / "std" / "local.qq"
         file.parent.mkdir()
-        file.write_text("here() uint: 1\n", encoding="utf-8")
+        file.write_text("here() uint: _live()\n_live() uint: 1\n_dead() uint: 2\n"
+                        '_tested() uint: 3\ntest "helper": assert(_tested()==3)\n', encoding="utf-8")
         assert query("sym", "here", str(file))["file"] == str(file)
+        # Directory spelling never decides which modules count as the SDK.
+        for tool in (qq, seed) if seed else (qq,):
+            for path, dead in ((file, "dead(1): local._dead"), (ROOT / "std/math.qq", None)):
+                r = subprocess.run([tool, "check", "--dead", "--json", path], cwd=temp,
+                                   env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+                                   capture_output=True, text=True, timeout=30)
+                assert r.returncode == 0 and not r.stderr, r
+                result = json.loads(r.stdout)
+                assert result["ok"] and result.get("dead") == dead, (tool, path, result)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
-    check(parser.parse_args().qq.resolve())
+    parser.add_argument("--qqc", type=Path)
+    args = parser.parse_args()
+    check(args.qq.resolve(), args.qqc.resolve() if args.qqc else None)
     print("Frames and SDK query checks passed")

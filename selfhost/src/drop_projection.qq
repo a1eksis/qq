@@ -138,6 +138,17 @@ _fresh_match(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
 _fresh_std_owner(sm *Sema, fi uint) bool uses alloc:
  safety_flags.std_owned_transfer(sm,fi,false)
 
+// Check the payload of (value as ?T)? for freshness, keeping cleanup on the unwrap.
+_lifted_source(sm *Sema, base uint) uint:
+ value=sm.einfo[base].ty
+ while true:
+  id=_peel_src(sm,base); ex=sm.ctx.exprs[id]
+  if ex.kind!=EK_CAST || sm.einfo[ex.b].ty!=value: return base
+  ty=sm.einfo[id].ty
+  if ty>=sm.tys.len || !sm.is_opt(ty) || sm.unwrap_opt(ty)!=value: return base
+  base=ex.b
+ base
+
 pkg fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses alloc mem:
  sm = sc.sm; id = base
  while true:
@@ -356,7 +367,7 @@ plan_projection(sc *SCtx, id, base uint, dest byte) uint uses alloc mem io:
  if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, root):
   storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[root].ty) != NO
   copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
-  if copy && fresh_base(sc, root, storage) { note_temp(sc, root, sc.in_trust, false, index); return root }
+  if copy && fresh_base(sc, if index: root else: _lifted_source(sm,root), storage) { note_temp(sc, root, sc.in_trust, false, index); return root }
  wid = if ch && !index: root else: base
  if sc.warn_leaks && !sc.dl.pend_seen.has(wid): safety_view.warn_projection(sc, wid)
  NO
@@ -394,7 +405,7 @@ plan_receiver(sc *SCtx, fid, recv, id uint) uint uses alloc mem:
    base=sm.ctx.exprs[base].a
    if !sc.sum.is_owning_expr(sm,base): return NO
  storage=safety_field.scalar_storage(sm,sm.einfo[base].ty)
- if !computed_owner(sm,base) && !fresh_base(sc,base,storage): return NO
+ if !computed_owner(sm,base) && !fresh_base(sc,_lifted_source(sm,base),storage): return NO
  note_temp(sc,base,sc.in_trust,false)
  base
 

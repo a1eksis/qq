@@ -487,7 +487,7 @@ impl Checker<'_> {
         };
         let storage = if index { self.scalar_storage(base) } else { let rt = self.expr_ty[root.0 as usize]; rt != NO_TY && self.vec_buf_elem(rt).is_some() };
         if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, root)
-            && independent && self.fresh_base(arena, root, storage, sum) {
+            && independent && self.fresh_base(arena, if index { root } else { self.lifted_source(arena, root) }, storage, sum) {
             self.drop_temp(arena, sc, root, sc.in_trust, Temp::Pending);
             return Some(root);
         }

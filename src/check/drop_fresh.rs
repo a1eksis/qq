@@ -170,6 +170,22 @@ impl Checker<'_> {
         found
     }
 
+    // A scalar read through (value as ?T)? borrows the original T.
+    // Check freshness there, keeping cleanup on the successful unwrap.
+    pub(super) fn lifted_source(&self, arena: &Arena, mut base: ExprId) -> ExprId {
+        let value = self.expr_ty[base.0 as usize];
+        let mut id = base;
+        loop {
+            id = match *arena.get_expr(id).0 {
+                Expr::Try(inner) => inner,
+                Expr::Cast { inner, .. } if self.expr_ty[id.0 as usize] == self.expr_ty[inner.0 as usize] => inner,
+                Expr::Cast { inner, .. } if self.expr_ty[inner.0 as usize] == value
+                    && self.is_ty(id, |t| matches!(t, Ty::Opt(v) if *v == value)) => { base = inner; inner }
+                _ => return base,
+            };
+        }
+    }
+
     pub(super) fn fresh_base(&self, arena: &Arena, id: ExprId, storage: bool, sum: &SafetySummaries) -> bool {
         self.fresh_result(arena, id, storage, false, sum)
     }

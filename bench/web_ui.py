@@ -161,7 +161,9 @@ def check(qq: Path, release: bool, gpu: bool) -> None:
     gestures = [
         ("gain", (280, 73)), ("offset", (297, 94)), ("channels", (297, 194)),
         ("cross", (24, 173), (24, 113)), ("reset", (78, 218)),
-        ("volume", (180, 33), (245, 33)), ("fps", (297, 53)),
+        ("volume", (180, 33), (245, 33)),
+        # A release can arrive beyond the last move of a captured drag.
+        ("release", (180, 33), (210, 33), (245, 33)), ("fps", (297, 53)),
         ("dark", (24, 113)), ("mute", (24, 173)), ("apply", (30, 218)),
         ("edit", (150, 73)), ("restore", (78, 218)),
     ]
@@ -169,10 +171,11 @@ def check(qq: Path, release: bool, gpu: bool) -> None:
     for key, start, *end in gestures:
         x, y = start
         a, b = end[0] if end else start
+        u, v = end[-1] if end else start
         events += [f"pointer:#ui=down,{x},{y}", f"pointer:#ui=move,{a},{b}",
-                   f"pointer:#ui=up,{a},{b}", "pointer:#ui=move,0,0"]
+                   f"pointer:#ui=up,{u},{v}", "pointer:#ui=move,0,0"]
         frames[key] = 3 + len(events)
-    cmd = [qq, "run", "-t", "web", *(["--release"] if release else []), "examples/web_ui.qq"]
+    cmd = [qq, "run", "-t", "web", "--strict-borrows", *(["--release"] if release else []), "examples/web_ui.qq"]
     env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_WEB_TRACE="1", QQ_WEB_EVENTS=";".join(events),
                QQ_WEB_GPU="1" if gpu else "0")
     p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
@@ -195,7 +198,7 @@ def check(qq: Path, release: bool, gpu: bool) -> None:
     crc = [d["crc"] for d in draws]
     assert crc[0] == crc[1] != crc[3]
     idle = {"start": crc[3], **{name: crc[i] for name, i in frames.items()}}
-    same = {"cross": "channels", "reset": "start", "apply": "mute", "restore": "apply"}
+    same = {"cross": "channels", "reset": "start", "release": "volume", "apply": "mute", "restore": "apply"}
     prev = "start"
     for key in frames:
         if key in same:

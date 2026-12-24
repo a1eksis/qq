@@ -2,9 +2,15 @@
 import a64_gen.*; import a64_asm.*; import ast.*
 
 _write_tag(g *AGen, fmt_pos uint, imps *Vec<str>):
- g.a.mov_reg(0, 1)
- if g.is_linux: a64_linux.emit_write_tag(&g.a, fmt_pos, 96, 0x20726f7272652071, 0x71)
- else: a64_rt.emit_write_tag(&g.a, imps, fmt_pos, 96, 0x20726f7272652071, 0x71)
+ a = &g.a
+ a.mov_reg(0, 1); a.movz(2, '\n' as uint, 0); a.str_uoff(2, SP, 1, 95)
+ a.add_imm(1, SP, 95); a.bl_pos(fmt_pos)
+ // Prefix the decimal error tag with "qq error ".
+ a.sub_imm(0, 0, 8); a.mov_imm64(2, 0x20726f7272652071); a.str_uoff(2, 0, 8, 0)
+ a.sub_imm(1, 0, 1); a.movz(2, 'q' as uint, 0); a.str_uoff(2, 1, 1, 0)
+ a.add_imm(2, SP, 96); a.sub(2, 2, 1); a.movz(0, 2, 0)
+ if g.is_linux: a64_linux.svc(a, linux_abi.SYS_WRITE)
+ else: a64_rt.call_imp(a, imps, "_write")
 
 _write_error(g *AGen, entry, fmt_pos uint, imps *Vec<str>):
  base=g.sm.fns[entry].err_s

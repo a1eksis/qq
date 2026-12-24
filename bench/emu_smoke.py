@@ -148,8 +148,14 @@ main() uses alloc io mem state:
 '''
 
 TRAP_QQ = r'''
-main() uses io:
+main() uint uses io div:
+ n = os.argc()
+ if n == 2:
+  a = [1, 2]
+  return a[n]
+ if n == 3: return 50 / (n - 3)
  assert(false)
+ 0
 '''
 
 BARE_X64_QQ = r'''
@@ -409,7 +415,8 @@ main() int uses io mem net:
     plan = [
         (63, 0, 7, -4), (63, 0, 7, 2), (64, 1, 5, -4), (64, 1, 5, 3),
         (63, 0, 1, 0), (64, 1, 2, -11), (57, 0, 0, -4),
-        (202, 3, 0, -4), (202, 3, 0, 4),  # accept must retry on the same listener
+        (242, 3, 0, -4), (242, 3, 0, 4),  # accept4 must retry on the same listener
+        (208, 4, 0, 0),  # TCP_NODELAY on the accepted socket
     ]
     pointers = {}
 
@@ -417,6 +424,8 @@ main() int uses io mem net:
         assert plan, (target, "unexpected retry", nr)
         want, descriptor, size, result = plan.pop(0)
         assert (nr, fd) == (want, descriptor), (target, nr, fd, want, descriptor)
+        if nr == 208:
+            assert (ptr, count) == (6, 1)  # IPPROTO_TCP, TCP_NODELAY
         if size:
             assert ptr and count == size and pointers.setdefault((nr, size), ptr) == ptr, (target, nr, count, ptr)
         return result & 0xffff_ffff_ffff_ffff
@@ -519,7 +528,9 @@ def run_elf_arm64(
         x0 = uc.reg_read(a64c.UC_ARM64_REG_X0)
         x1 = uc.reg_read(a64c.UC_ARM64_REG_X1)
         x2 = uc.reg_read(a64c.UC_ARM64_REG_X2)
-        if fd_step and nr in (57, 63, 64, 202):
+        if fd_step and nr in (57, 63, 64, 208, 242):
+            if nr == 242:
+                assert uc.reg_read(a64c.UC_ARM64_REG_X3) == 1 << 19  # O_CLOEXEC
             uc.reg_write(a64c.UC_ARM64_REG_X0, fd_step(nr, x0, x1, x2))
             return
         if nr == 64:  # write(fd, buf, count)
@@ -1132,19 +1143,25 @@ def probe_riscv() -> tuple[int, int]:
     return res[0], res[1]
 
 
-def check_rv64_trap(binary: Path) -> None:
-    assert run_elf_rv64(binary) == (129, b"", b"qq trap 1\n")
+def check_linux_traps(binary: Path, run: Callable) -> None:
+    for argc, code in enumerate((0x01, 0x05, 0x10), 1):
+        result = run(binary, argv=[b"qq_emu"] * argc)
+        assert result == (1, b"", f"qq trap 0x{code:02x}\n".encode()), (binary, argc, result)
+
+
+def check_rv64_trap_retry(binary: Path) -> None:
+    size = len(b"qq trap 0x01\n")
     writes = []
 
     def step(nr: int, fd: int, ptr: int, count: int) -> int:
         assert (nr, fd) == (64, 2)
         writes.append((ptr, count))
-        return (-4, 3, 7)[len(writes) - 1] & 0xffff_ffff_ffff_ffff
+        return (-4, 3, size - 3)[len(writes) - 1] & 0xffff_ffff_ffff_ffff
 
     # Retry EINTR at the same address, then resume after the three bytes written.
-    assert run_elf_rv64(binary, fd_step=step) == (129, b"", b"")
+    assert run_elf_rv64(binary, fd_step=step) == (1, b"", b"")
     start = writes[0][0]
-    assert writes == [(start, 10), (start, 10), (start + 3, 7)]
+    assert writes == [(start, size), (start, size), (start + 3, size - 3)]
 
 
 def check_rv64_paths(qq: str, tmp: Path) -> None:
@@ -1185,7 +1202,7 @@ main() int uses io alloc:
             assert a0 == (1 << 64) - 100  # AT_FDCWD
             path = bytes(uc.mem_read(a1, 20)).split(b"\0")[0]
             if nr == 56:
-                assert (path, a2) in ((b"link/../f", 0x280000), (b"/d/f", 0), (b"/d", 0x90000))
+                assert (path, a2) in ((b"link/../f", 0x280000), (b"/d/f", 0x80000), (b"/d", 0x90000))
                 return 13
             assert nr == 78 and uc.reg_read(rvc.UC_RISCV_REG_A3) == 4096
             if path == b"/proc/self/fd/13" and not proc:
@@ -1265,7 +1282,9 @@ def run_elf_rv64(
         if fs_step and nr in (17, 56, 57, 61, 78):
             uc.reg_write(rvc.UC_RISCV_REG_A0, fs_step(uc, nr, a0, a1, a2))
             return
-        if fd_step and nr in (57, 63, 64, 202):
+        if fd_step and nr in (57, 63, 64, 208, 242):
+            if nr == 242:
+                assert uc.reg_read(rvc.UC_RISCV_REG_A3) == 1 << 19  # O_CLOEXEC
             uc.reg_write(rvc.UC_RISCV_REG_A0, fd_step(nr, a0, a1, a2))
             return
         if nr == 64:  # write
@@ -1592,8 +1611,7 @@ def main() -> int:
             build_target(qq, "x86_64-linux", ui_demo, b_ui_x64)
             rc, out, err = run_blink(b_smoke)
             assert rc == 0 and b"EMU_FULL_OK" in out, f"x86_64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
-            rc_t, _, err_t = run_blink(b_trap)
-            assert rc_t == 1 and b"qq trap 0x01" in err_t, f"x86_64-linux trap failed: rc={rc_t} err={err_t!r}"
+            check_linux_traps(b_trap, lambda path, argv: run_blink(path, argv[1:]))
             rc_u, out_u, err_u = run_blink(b_ui_x64)
             assert rc_u == 0 and args.ui_crc.encode() in out_u, f"x86_64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
             results.append(("x86_64-linux (Blink)", f"PASS (full+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
@@ -1616,8 +1634,7 @@ def main() -> int:
             for hwcap_name, hwcap in (("scalar", 0), ("crc+sha2", (1 << 7) | (1 << 6))):
                 rc, out, err = run_elf_arm64(b_a64_smoke, hwcap=hwcap)
                 assert rc == 0 and b"EMU_FULL_OK" in out, f"aarch64-linux ({hwcap_name}) failed: rc={rc} out={out!r} err={err!r}"
-            rc_t, _, err_t = run_elf_arm64(b_a64_trap, hwcap=0)
-            assert rc_t == 129 and b"qq trap 1" in err_t, f"aarch64-linux trap failed: rc={rc_t} err={err_t!r}"
+            check_linux_traps(b_a64_trap, run_elf_arm64)
             rc_u, out_u, err_u = run_elf_arm64(b_ui_a64, hwcap=(1 << 7) | (1 << 6))
             assert rc_u == 0 and args.ui_crc.encode() in out_u, f"aarch64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
             results.append(("aarch64-linux (Unicorn)", f"PASS (scalar+hwcap+trap+ui {args.ui_crc})", (time.perf_counter() - t0) * 1e3))
@@ -1627,11 +1644,13 @@ def main() -> int:
             b_win_smoke = tmp / "smoke_x64_win.exe"
             b_win_trap = tmp / "trap_x64_win.exe"
             b_win_ui = tmp / "ui_x64_win.exe"
+            win_trap_src = tmp / "trap_win.qq"
+            win_trap_src.write_text("main() uses io: assert(false)\n")
             win_sync_src = tmp / "win_sync.qq"
             win_sync_src.write_text(WIN_SYNC_QQ)
             b_win_sync = tmp / "sync_x64_win.exe"
             build_target(qq, "x86_64-windows", smoke_src, b_win_smoke)
-            build_target(qq, "x86_64-windows", trap_src, b_win_trap)
+            build_target(qq, "x86_64-windows", win_trap_src, b_win_trap)
             build_target(qq, "x86_64-windows", ui_demo, b_win_ui)
             build_target(qq, "x86_64-windows", win_sync_src, b_win_sync)
             smoke_k32 = set(_pe_imports(b_win_smoke).get("kernel32.dll", []))
@@ -1704,7 +1723,8 @@ def main() -> int:
             build_target(qq, "riscv64-linux", par_src, b_rv_par_rel, ["--release"])
             rc, out, err = run_elf_rv64(b_rv_smoke)
             assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
-            check_rv64_trap(b_rv_trap)
+            check_linux_traps(b_rv_trap, run_elf_rv64)
+            check_rv64_trap_retry(b_rv_trap)
             rc_u, out_u, err_u = run_elf_rv64(b_rv_ui)
             assert rc_u == 0 and args.ui_crc.encode() in out_u, f"riscv64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
             for pb in (b_rv_par, b_rv_par_rel):

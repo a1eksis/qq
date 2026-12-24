@@ -50,16 +50,17 @@ _ro_add(ro *Buf, s str) uint:
 
 _bit(mask, id uint) bool: (mask & (1 << id)) != 0
 
-/// Formats `tag8 + x0 + '\n'` ending at `sp + fend` and writes to fd 2.
-emit_write_tag_prep(a *Asm, fmt_pos, fend, tag8, lead uint) uses alloc:
- a.movz(2, '\n' as uint, 0); a.str_uoff(2, 31, 1, fend - 1)
- a.add_imm(1, 31, fend - 1); a.bl_pos(fmt_pos)
- a.sub_imm(0, 0, 8); a.mov_imm64(2, tag8); a.str_uoff(2, 0, 8, 0)
- if lead != 0 { a.sub_imm(0, 0, 1); a.movz(2, lead, 0); a.str_uoff(2, 0, 1, 0) }
- a.add_imm(2, 31, fend); a.sub(2, 2, 0); a.mov_reg(1, 0); a.movz(0, 2, 0)
-
-emit_write_tag(a *Asm, imps *Vec<str>, fmt_pos, fend, tag8, lead uint) uses alloc:
- emit_write_tag_prep(a, fmt_pos, fend, tag8, lead); call_imp(a, imps, "_write")
+// Build "qq trap 0x00\n" in one aligned slot and fill its two hex digits.
+pkg emit_trap_prep(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.mov_imm64(1, 0x2070617274207171); a.mov_imm64(2, 0x0a00007830); a.stp_pre(1, 2, SP, -16)
+ for i..2:
+  a.and_imm(1, 0, 1, 0, 3); a.cmp_imm(1, 10)
+  a.add_imm(2, 1, '0' as uint); a.add_imm(1, 1, ('a' as uint) - 10)
+  a.csel(1, 1, 2, CC_HS); a.str_uoff(1, SP, 1, 11 - i)
+  if i == 0: a.lsr_imm(0, 0, 4)
+ a.movz(0, 2, 0); a.mov_sp(1, SP); a.movz(2, 13, 0)
+ p
 
 // Darwin errno is a thread-local int. Only -1/EINTR can be replayed.
 cmp_eintr(a *Asm, imps *Vec<str>) uses alloc:
@@ -83,9 +84,9 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need
  need_cstr = need_cap || _bit(used, RT_STAT) || _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
  need_hs = _bit(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
  need_trap = has_trap || need_cstr || need_hs || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
- need_fmt = need_fmt_extra || need_trap || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
+ need_fmt = need_fmt_extra || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: 0
- trap_pos = if need_trap: _emit_trap(a, imps, fmt_pos) else: 0
+ trap_pos = if need_trap: _emit_trap(a, imps) else: 0
  cstr_pos = if need_cstr: emit_cstr(a, trap_pos, true, imps, 0, 0) else: 0
  if _bit(used, RT_ALLOC): rpos[RT_ALLOC] = _emit_alloc_thunk(a, imps, trap_pos, "_malloc", 0)
  if _bit(used, RT_REALLOC): rpos[RT_REALLOC] = _emit_alloc_thunk(a, imps, trap_pos, "_realloc", 1)
@@ -164,14 +165,9 @@ emit_fmt_u64(a *Asm) uint uses alloc:
  a.sub(1, 1, 2); a.mov_reg(0, 2); a.ret()
  p
 
-_emit_trap(a *Asm, imps *Vec<str>, fmt_pos uint) uint:
- p = a.pos()
- a.stp_pre(29, 30, 31, -80); a.stp_off(19, 20, 31, 16)
- a.mov_reg(19, 0)
- // "qq trap " in LE
- emit_write_tag(a, imps, fmt_pos, 80, 0x2070617274207171, 0)
- a.movz(1, 63, 0); a.and_(0, 19, 1); a.add_imm(0, 0, 128)
- call_imp(a, imps, "_exit"); a.brk(0)
+_emit_trap(a *Asm, imps *Vec<str>) uint:
+ p = emit_trap_prep(a); call_imp(a, imps, "_write")
+ a.movz(0, 1, 0); call_imp(a, imps, "_exit"); a.brk(0)
  p
 
 _emit_alloc_thunk(a *Asm, imps *Vec<str>, trap_pos uint, sym str, sz_r uint) uint:

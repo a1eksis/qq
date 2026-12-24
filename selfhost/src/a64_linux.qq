@@ -19,10 +19,6 @@ _link_err(msg str) LinkOut: LinkOut{ok=false err=msg buf=str.buf_new()}
 
 const _UNSUPPORTED = "aarch64-linux does not support requested runtime operation"
 
-/// Formats `[lead] + tag8 (LE) + u64(X0) + '\n'` ending at `SP + fend` and writes to fd 2.
-emit_write_tag(a *Asm, fmt_pos, fend, tag8, lead uint) uses alloc:
- emit_write_tag_prep(a, fmt_pos, fend, tag8, lead); svc(a, SYS_WRITE)
-
 /// Emits used zero-libc Linux AArch64 runtime thunks; returns `ok=false` on unsupported ops.
 emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at bool, ro *Buf) LinuxRtOut uses alloc mem:
  if (used & 1) != 0: return _rt_err(_UNSUPPORTED)
@@ -44,9 +40,9 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  heap_off = if need_heap: align_up(heap_base, 64) else: 0
  mt_off = if need_heap && has_threads: heap_off + a64_linux_alloc.MT_OFF_REL else: NO
  need_trap = has_trap || need_alloc || need_hs
- need_fmt = need_fmt_extra || need_trap || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
+ need_fmt = need_fmt_extra || has_rt(used, RT_REALPATH) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: NO
- trap_pos = if need_trap: _emit_trap(a, fmt_pos) else: NO
+ trap_pos = if need_trap: _emit_trap(a) else: NO
  mm_pos = if need_mm: _emit_memmove(a) else: NO
  lock_slow = if need_heap && has_threads: a64_linux_alloc.emit_lock_slow(a) else: NO
  alloc_pos = if need_alloc: a64_linux_alloc.emit_alloc(a, heap_off, trap_pos, lock_slow, has_threads) else: NO
@@ -162,13 +158,9 @@ _emit_sys_random(a *Asm) uint:
  a.patch_cc_here(j_err, CC_LE); a.movn(0, 0, 0); a.ret()
  p
 
-_emit_trap(a *Asm, fmt_pos uint) uint:
- p = a.pos()
- a.stp_pre(29, 30, 31, -80); a.stp_off(19, 20, 31, 16)
- a.mov_reg(19, 0)
- emit_write_tag(a, fmt_pos, 80, 0x2070617274207171, 0) // "qq trap " in LE
- a.movz(1, 63, 0); a.and_(0, 19, 1); a.add_imm(0, 0, 128)
- svc(a, SYS_EXIT_GROUP); a.brk(0)
+_emit_trap(a *Asm) uint:
+ p = emit_trap_prep(a); svc(a, SYS_WRITE)
+ a.movz(0, 1, 0); svc(a, SYS_EXIT_GROUP); a.brk(0)
  p
 
 _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:

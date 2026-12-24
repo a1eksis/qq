@@ -33,13 +33,13 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 
 ## Standard Library Module Status
 
-Every public module in `std/` is classified below. The inventory contains 111 modules at this revision. Internal files whose names start with `_` are implementation details and are excluded.
+Every public module in `std/` is classified below. Internal files whose names start with `_` are implementation details and are excluded.
 
 | Tier | Modules | Verification baseline |
 | --- | --- | --- |
 | `Stable v0.7+` | `bytes`, `cell`, `errors`, `io`, `iter`, `map`, `mem`, `os`, `path`, `str`, `str_float`, `str_hex`, `str_int`, `str_scan`, `vec` | Cross-backend strict-borrow tests and the core `std` checks |
 | `Evolving` | `async`, `box`, `collections`, `context`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `gfx`, `glob`, `json`, `json_builder`, `json_ext`, `kv`, `log`, `map_hash`, `map_iter`, `math`, `math3d`, `math_f32`, `metal`, `mock`, `net`, `owned_map`, `par`, `rand`, `regex`, `regex_ext`, `regex_glob`, `serde`, `sort`, `sort_radix`, `stats`, `sync`, `sync_pool`, `template`, `template_compile`, `template_html`, `testing`, `ui`, `unicode`, `web`, `webaudio`, `webaudio_abi`, `webgl`, `webgl_abi`, `webgl_const`, `window`, `window_macos`, `yaml_idx`, `toml_idx` | Module tests, strict-borrow checks and backend or browser harnesses where available |
-| `Experimental` | `aead`, `bufio`, `cli`, `cookies`, `crypto`, `csv`, `decimal`, `dns`, `dns_name`, `ed25519`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `h2`, `h2_hdr`, `hpack`, `html`, `http`, `http_frame`, `http_host`, `http_wire`, `multipart`, `png`, `pq`, `sha3`, `sha512`, `tar`, `time`, `tls`, `tls13`, `tls_hs`, `tls_net`, `toml`, `toml_scalar`, `url`, `uuid`, `ws`, `ws_wire`, `x25519`, `xml`, `xml_decl`, `xml_name`, `yaml`, `zip` | Resource caps, strict malformed-input tests and bounded fuzzing are required before promotion |
+| `Experimental` | `aead`, `bufio`, `cli`, `cookies`, `crypto`, `csv`, `decimal`, `dns`, `dns_name`, `ed25519`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `h2`, `h2_hdr`, `hpack`, `html`, `html_scan`, `http`, `http_frame`, `http_host`, `http_wire`, `multipart`, `png`, `pq`, `sha3`, `sha512`, `tar`, `time`, `tls`, `tls13`, `tls_hs`, `tls_net`, `toml`, `toml_scalar`, `url`, `uuid`, `ws`, `ws_wire`, `x25519`, `xml`, `xml_decl`, `xml_name`, `yaml`, `zip` | Resource caps, strict malformed-input tests and bounded fuzzing are required before promotion |
 
 The protocol, parser and format modules remain `Experimental` until their resource caps, strict grammar, malformed-input tests and bounded fuzzing pass. Cryptography modules remain `Experimental` until their Tier 2 gates pass. Browser and native UI modules remain `Evolving` while their backend and lifecycle contracts continue to gain coverage.
 

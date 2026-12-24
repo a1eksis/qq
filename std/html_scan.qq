@@ -1,0 +1,51 @@
+/// Internal HTML raw-element end-tag boundary scanning.
+import std/str
+
+_space(c byte) bool: c<=' '&&(c==' '||('\t'<=c<='\r'&&c!=11))
+
+_markers(w uint) uint:
+ ones=0x0101_0101_0101_0101
+ x=(w&0xfcfc_fcfc_fcfc_fcfc)^(ones*'<')
+ ((x-ones)&(~x))&(ones<<7)
+
+pkg raw_end(s str,i uint) uint:
+ start=i; n=s.len
+ while n-i>=32:
+  q=s[i..i+32]; m=~(0 as uint)
+  for k..4:
+   o=k*8
+   w=(q[o] as uint)|((q[o+1] as uint)<<8)|((q[o+2] as uint)<<16)|((q[o+3] as uint)<<24)|((q[o+4] as uint)<<32)|((q[o+5] as uint)<<40)|((q[o+6] as uint)<<48)|((q[o+7] as uint)<<56)
+   m&=(w&0xfcfc_fcfc_fcfc_fcfc)^0x3c3c_3c3c_3c3c_3c3c
+  if ((m-0x0101_0101_0101_0101)&(~m))&0x8080_8080_8080_8080!=0: break
+  i+=32
+ while n-i>=8:
+  q=s[i..i+8]
+  w=(q[0] as uint)|((q[1] as uint)<<8)|((q[2] as uint)<<16)|((q[3] as uint)<<24)|((q[4] as uint)<<32)|((q[5] as uint)<<40)|((q[6] as uint)<<48)|((q[7] as uint)<<56)
+  m=_markers(w)
+  if m!=0 { i+=ctz(m)>>3; break }
+  i+=8
+ while i<n:
+  c=s[i]
+  if c=='>': return i
+  if '<'<=c<='?': break
+  i++
+ if i==n: return n
+ _raw_quoted(s,start)
+
+_raw_quoted(s str,i uint) uint:
+ n=s.len; named=false
+ while i<n:
+  c=s[i]
+  if c=='>': break
+  i++
+  if c=='='&&named:
+   while i<n&&_space(s[i]): i++
+   if i<n&&s[i] in '\'','"':
+    q=s[i]; i++
+    off=str.index_of_byte(s[i..],q) else return n
+    i+=off+1
+   else: while i<n&&s[i]!='>'&&!_space(s[i]): i++
+   named=false
+  elif c=='/': named=false
+  elif !_space(c): named=true
+ i

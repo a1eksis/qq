@@ -1,0 +1,60 @@
+import std/html
+import std/str
+
+test "raw end tags consume quoted delimiters and embedded false end tags":
+ for mode,name in ["TEXTAREA","TiTlE","ScRiPt","STYLE","XmP","iFrAmE","NoEmBeD","nOfRaMeS"]:
+  low=str.buf_new(); canonical=html.lower(name,&low)
+  for quote in ["'","\""]:
+   for shape..3:
+    tail=if shape==0: f" data={quote}>{quote}>" elif shape==1: f" data={quote}</{name}><p>fake</p>{quote}>" else: f"/ data={quote}>{quote}>"
+    use src=str.buf_from(f"<{name}>")
+    start=src.len; src.push(f"one &amp; <b></{name}{tail}"); stop=src.len
+    src.push("<p>end</p>"); h=html.parse(src.as_str()); p=start
+    assert(h.raw(&p,canonical)=="one &amp; <b>"&&p==stop)
+    p=0; b=str.buf_new(); b.push("prefix ")
+    t=h.next(&p,&b) else { assert(false); return }
+    if mode<2:
+     assert(t.name==name&&p==start)
+     end=h.next(&p,&b) else { assert(false); return }
+     assert(end.name=="p"&&b.as_str()=="prefix one & <b>")
+     p=start; assert(h.text(&p,canonical,&b)=="one & <b>"&&p==stop)
+    else: assert(t.name=="p"&&b.as_str()=="prefix ")
+    p=stop; b.clear()
+    next=h.next(&p,&b) else { assert(false); return }
+    assert(next.name=="p"&&b.len==0&&h.text(&p,"p",&b)=="end"&&p==src.len)
+
+test "unfinished quoted end tags consume to EOF consistently":
+ for mode,name in ["textarea","title","script","style","xmp","iframe","noembed","noframes"]:
+  for quote in ["'","\""]:
+   use src=str.buf_from(f"<{name}>")
+   start=src.len; src.push(f"one &amp; <b></{name} data={quote}><p>tail</p>")
+   h=html.parse(src.as_str()); p=start; b=str.buf_new()
+   assert(h.raw(&p,name)=="one &amp; <b>"&&p==src.len)
+   p=0; tag=h.next(&p,&b)
+   if mode<2:
+    t=tag else { assert(false); return }
+    assert(t.name==name&&h.next(&p,&b)==none&&b.as_str()=="one & <b>")
+    p=start; assert(h.text(&p,name,&b)=="one & <b>"&&p==src.len)
+   else: assert(tag==none&&p==src.len&&b.len==0)
+ h=html.parse("one</p data='><p>tail</p>"); p=0; b=str.buf_new()
+ assert(h.text(&p,"p",&b)=="one"&&p==h.src.len)
+
+test "quotes and equals inside raw end-tag names and unquoted values stay literal":
+ for name in ["textarea","title","script","style","xmp","iframe","noembed","noframes"]:
+  for attrs in ["a=foo\"bar","a=foo'bar","a\"b","a=foo=\"bar","=foo'bar","='x","a / ='x","a=foo/'bar"]:
+   use src=str.buf_from(f"one</{name} {attrs}>"); stop=src.len
+   src.push("<p>end</p>"); h=html.parse(src.as_str()); p=0; b=str.buf_new()
+   assert(h.raw(&p,name)=="one"&&p==stop)
+   t=h.next(&p,&b) else { assert(false); return }
+   assert(t.name=="p"&&b.len==0)
+
+
+test "raw end-tag scan blocks preserve delimiter ordering":
+ for pad in [7,8,9,31,32,33,63,64,65,95,96,97,127,128,129]:
+  use gap=str.repeat(" ",pad)
+  for attrs in ["", "a='>'", "a=\">\"", "a=foo'bar", "a?<'b=\">\"", "00000000HHHHHHHH$$$$$$$$xxxxxxxx", "00000000HHHHHHHH$$$$$$$$xxxxxxxx a='>'"]:
+   use src=str.buf_from(f"one</title {gap.as_str()}{attrs}>"); stop=src.len
+   src.push("<p>end</p>"); h=html.parse(src.as_str()); p=0; b=str.buf_new()
+   assert(h.raw(&p,"title")=="one"&&p==stop)
+   t=h.next(&p,&b) else { assert(false); return }
+   assert(t.name=="p"&&b.len==0)

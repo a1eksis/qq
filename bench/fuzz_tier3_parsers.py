@@ -896,6 +896,11 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
         adv = [
             ("deep_div_2000", b"<div>" * 2000 + b"</div>" * 2000),
             ("abrupt_comments", b"<!--> <!---> <!-- --!> <script><!--</script>"),
+            ("raw_endtag_quoted_gt", b"<title>one</title data='>'><script>one</script data='</script><p>fake</p>'><p>end</p>"),
+            ("raw_endtag_unquoted_quote", b'<textarea>one</textarea a=foo"bar><p>end</p>'),
+            ("raw_endtag_unterminated_quote", b"<title>one</title a='><p>end</p>"),
+            ("raw_endtag_whitespace_scan", b"<title>one</title" + b" \t\n\r\x0c" * 13108 + b"><p>end</p>"),
+            ("raw_endtag_unquoted_scan", b"<textarea>one</textarea a=" + b"abcXYZ019/" * 6554 + b"><p>end</p>"),
             ("raw_text_modes", b"<textarea><x></textarea><xmp><b></xmp><iframe src=1><p></iframe><plaintext><a>"),
             ("quoted_angle_scan", b'<textarea data="' + b"<" * 65536 + b'">literal <x></textarea><p>end</p>'),
             ("title_quoted_angle_scan", b'<title data="' + b"<" * 65536 + b'">literal <x></title><p>end</p>'),

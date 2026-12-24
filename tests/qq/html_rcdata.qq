@@ -1,0 +1,65 @@
+import std/html
+import std/str
+
+test "title extraction preserves surrounding scanner and attribute behavior":
+ h=html.parse("<!--<a>--><STYLE><input></style><title>My &amp; Title</TITLE><ScRipt></scripted><a></script/><A HREF='x>y' href=z ID=1 hidden> &#32;Go <b>日</b>&<i>amp;</i>&#9;</a><input>")
+ p=0; scratch=str.buf_new(); it=html.attrs()
+ title=h.next(&p) else { assert(false); return }
+ assert(title.name=="title"&&h.text(&p,"title",&scratch)=="My & Title")
+ t=h.next(&p) else { assert(false); return }
+ assert(t.name=="A"&&(t.attr("href")??"")=="x>y"&&t.attr("absent")==none)
+ assert((t.attr("hidden")??"no")=="")
+ keys=str.buf_new()
+ while t.next_attr(&it) as a: keys.push(a.key)
+ assert(keys.as_str()=="HREFIDhidden")
+ assert(h.text(&p,"a",&scratch)=="Go 日&amp;")
+ end=h.next(&p) else { assert(false); return }
+ assert(end.name=="input"&&p==h.src.len&&h.next(&p)==none)
+ p=0xffff_ffff_ffff_ffff; assert(h.raw(&p,"a")==""&&p==h.src.len)
+
+test "RCDATA skips quoted openers and resumes saved cursors without losing literal markup":
+ for name in ["textarea","TiTlE"]:
+  for attr in [""," data='<b>'"," data=\"<>\""," data='<textarea>'"," data='<title>'"," data=\"'</title>'\""]:
+   for close in [">"," >","/>","\tdata=value>"]:
+    use src=str.buf_new()
+    src.push(f"<{name}{attr}> \tA &amp; <b>B</b> </titlex> </textareax> Z\n</{name}{close}<p>tail</p>")
+    h=html.parse(src.as_str()); p=0; b=str.buf_new()
+    t=h.next(&p) else { assert(false); return }
+    assert(t.name==name)
+    saved=p
+    assert(h.text(&p,name,&b)=="A & <b>B</b> </titlex> </textareax> Z")
+    after=p; p=saved
+    assert(h.raw(&p,name)==" \tA &amp; <b>B</b> </titlex> </textareax> Z\n"&&p==after)
+    other=html.parse(src.as_str()); p=0; _=h.next(&p); p=saved
+    b.clear(); b.push("prefix ")
+    next=other.next(&p,&b) else { assert(false); return }
+    assert(next.name=="p"&&b.as_str()=="prefix  \tA & <b>B</b> </titlex> </textareax> Z\n")
+    assert(other.text(&p,"p",&b)=="tail"&&p==src.len)
+
+test "RCDATA recognizes complete names and literal unfinished bodies":
+ for name in ["title","textarea"]:
+  use src=str.buf_new()
+  src.push(f"<{name}x><b></b></{name}x><{name}/>A &amp; <x>")
+  h=html.parse(src.as_str()); p=0; b=str.buf_new()
+  first=h.next(&p) else { assert(false); return }
+  assert(first.name==f"{name}x")
+  nested=h.next(&p) else { assert(false); return }
+  assert(nested.name=="b"); _=h.next(&p); _=h.next(&p)
+  open=h.next(&p) else { assert(false); return }
+  assert(open.name==name)
+  assert(h.next(&p,&b)==none&&b.as_str()=="A & <x>"&&p==src.len)
+  p=src.len+1; assert(h.next(&p)==none&&p==src.len)
+
+test "nested title preserves parent-looking markup and decoded text":
+ h=html.parse("<section>Form <title>Write </section> &amp; <b></title> end</section><button>OK</button>")
+ p=0; b=str.buf_new(); _=h.next(&p)
+ assert(h.text(&p,"section",&b)=="Form Write </section> & <b> end")
+ _=h.next(&p); assert(h.text(&p,"button",&b)=="OK"&&p==h.src.len)
+
+test "an unquoted less-than sign leaves malformed RCDATA in ordinary scanning":
+ for name in ["title","textarea"]:
+  use src=str.buf_new(); src.push(f"<{name} bad=<x>body<b>nested</b></{name}>")
+  h=html.parse(src.as_str()); p=0; b=str.buf_new()
+  open=h.next(&p) else { assert(false); return }
+  nested=h.next(&p,&b) else { assert(false); return }
+  assert(open.name==name&&nested.name=="b"&&b.as_str()=="body")

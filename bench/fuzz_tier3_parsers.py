@@ -883,11 +883,16 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
         seeds = [
             b'<!DOCTYPE html><html><head><title>T</title><style>a{color:red}</style></head><body><a href="x&amp;y" id=1>Hi</a></body></html>',
             b'<script>if (a < b && c > d) {}</script><div class="a b" hidden>text &#x2603;</div>',
+            b'<textarea data="<b>">one &amp; <x>two</x></textarea><p>end</p>',
+            b'<textarea data=\'<> " <textarea>\'>literal <x></textarea><p>end</p>',
+            b'<title data="<b>">A &amp; <x>B</x></TiTlE ><p>end</p>',
         ]
         adv = [
             ("deep_div_2000", b"<div>" * 2000 + b"</div>" * 2000),
             ("abrupt_comments", b"<!--> <!---> <!-- --!> <script><!--</script>"),
             ("raw_text_modes", b"<textarea><x></textarea><xmp><b></xmp><iframe src=1><p></iframe><plaintext><a>"),
+            ("quoted_angle_scan", b'<textarea data="' + b"<" * 65536 + b'">literal <x></textarea><p>end</p>'),
+            ("title_quoted_angle_scan", b'<title data="' + b"<" * 65536 + b'">literal <x></title><p>end</p>'),
             ("dup_attrs_1000", b"<a " + b"x=1 " * 1000 + b">"),
             ("entity_bomb", b"&" * 2000 + b"&#999999999999999999999;&#xdeadbeef;&CounterClockwiseContourIntegral;"),
             ("unclosed_quotes_nul", b'<a href="abc\x00def\'ghi><b\x00c=1>'),

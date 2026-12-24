@@ -72,25 +72,29 @@ _is_skip_raw(name str) bool:
  c0=name[0]|32
  match nl:
   3: c0=='x'&&str.eq_ignore_ascii(name,"xmp")
-  5: (c0=='s'&&str.eq_ignore_ascii(name,"style"))||(c0=='t'&&str.eq_ignore_ascii(name,"title"))
+  5: c0=='s'&&str.eq_ignore_ascii(name,"style")
   6: (c0=='s'&&str.eq_ignore_ascii(name,"script"))||(c0=='i'&&str.eq_ignore_ascii(name,"iframe"))
   7: c0=='n'&&str.eq_ignore_ascii(name,"noembed")
   8: c0=='n'&&str.eq_ignore_ascii(name,"noframes")
   _: false
 
 _is_plaintext(name str) bool: name.len==9&&(name[0]|32)=='p'&&str.eq_ignore_ascii(name,"plaintext")
-_is_textarea(name str) bool: name.len==8&&(name[0]|32)=='t'&&str.eq_ignore_ascii(name,"textarea")
-
-_after_textarea(s str,pos uint) bool:
- if pos<10||pos>s.len||s[pos-1]!='>': return false
+_is_rcdata(name str) bool:
+ n=name.len
+ (n==5||n==8)&&(name[0]|32)=='t'&&str.eq_ignore_ascii(name,if n==5: "title" else: "textarea")
+_after_rcdata(s str,pos uint) str:
+ if pos<7||pos>s.len||s[pos-1]!='>': return ""
  k=pos-1
  while k>0:
-  k--
-  if s[k]=='<':
-   if k+9<pos&&str.eq_ignore_ascii(s[k+1..k+9],"textarea")&&(s[k+9] in '>','/'||_space(s[k+9]))&&_tag_end(s,k+9)==pos-1: return true
-   if _tag_end(s,k+1)<pos-1: return false
- false
-
+  k--; c=s[k]
+  if c in '\'','"':
+   while k>0 { k--; if s[k]==c: break }
+  elif c=='<':
+   if k+9<pos&&(s[k+9] in '>','/'||_space(s[k+9]))&&str.eq_ignore_ascii(s[k+1..k+9],"textarea"): return "textarea"
+   if k+6<pos&&(s[k+6] in '>','/'||_space(s[k+6]))&&str.eq_ignore_ascii(s[k+1..k+6],"title"): return "title"
+   return ""
+  elif c=='>': return ""
+ ""
 _until(s str,i uint,c byte) uint:
  if off=str.index_of_byte(s[i..],c): i+off else: s.len
 
@@ -105,13 +109,14 @@ _tag_end(s str,i uint) uint:
    if i<n: i++
  i
 
-/// Get the next tag, skipping comments and raw-text content (script, style, title, xmp, iframe, noembed, noframes, plaintext).
-/// `<textarea>` yields its open tag with `pos` at its RCDATA body. Call `text` or `raw` to read it, or call `next` again to skip through `</textarea>`.
+/// Get the next tag, skipping comments and raw-text content (script, style, xmp, iframe, noembed, noframes, plaintext).
+/// `title` and `textarea` yield their open tag with `pos` at the RCDATA body. Call `text` or `raw` to read it, or call `next` again to skip its end tag.
 /// End tags retain the leading slash. Pass a buffer to collect intervening text.
 Page.next(pos *uint,text ?*str.Buf=none) ?Tag uses alloc:
  s=src; n=s.len; i=*pos
- if _after_textarea(s,i):
-  r=raw(pos,"textarea")
+ name=_after_rcdata(s,i)
+ if name!="":
+  r=raw(pos,name)
   if b=text: push_decoded(b,r)
   i=*pos
  while i<n:
@@ -135,7 +140,7 @@ Page.next(pos *uint,text ?*str.Buf=none) ?Tag uses alloc:
   if i<n&&s[i]!='>': i=_tag_end(s,i+1)
   if i>=n: break
   *pos=i+1
-  if _is_textarea(name): return Tag{name s[attrs..i]}
+  if _is_rcdata(name): return Tag{name s[attrs..i]}
   elif _is_skip_raw(name) { _=raw(pos,name); i=*pos }
   elif _is_plaintext(name) { i=n; break }
   else: return Tag{name s[attrs..i]}
@@ -144,9 +149,9 @@ Page.next(pos *uint,text ?*str.Buf=none) ?Tag uses alloc:
 // For short spans, look for both the delimiter and '&' in one pass.
 const _SHORT = 16
 
-/// Consume the element and return its decoded, trimmed text, borrowing the input or scratch.
+/// Consume the element and return its decoded, trimmed text, borrowing the input or scratch. Markup inside `title` and `textarea` stays literal.
 Page.text(pos *uint,name str,scratch *str.Buf) str uses alloc:
- if _is_textarea(name):
+ if _is_rcdata(name):
   r=decode(raw(pos,name),scratch)
   return if r.len==0||(r[0]>' '&&r[r.len-1]>' '): r else: trim(r)
  // A plain label can borrow the source. Start the nested scan at the first tag.
@@ -194,7 +199,7 @@ Page.text(pos *uint,name str,scratch *str.Buf) str uses alloc:
    *pos=i; _=raw(pos,tn); i=*pos
   elif _is_plaintext(tn):
    scratch.push(s[i..]); i=n; break
-  elif _is_textarea(tn):
+  elif _is_rcdata(tn):
    *pos=i; push_decoded(scratch,raw(pos,tn)); i=*pos
   elif tnl==nl&&(nl==0||(_ci_eq(c0,n0)&&(nl==1||str.eq_ignore_ascii(tn,name)))): depth++
   elif tnl==nl+1&&c0=='/'&&(nl==0||(_ci_eq(tn[1],n0)&&(nl==1||str.eq_ignore_ascii(tn[1..],name)))):
@@ -427,21 +432,6 @@ _decode(s str,i uint,scratch *str.Buf) uses alloc:
    elif _named_ref(scratch,s[amp+1..i]) { i++; start=i }
   if i<s.len&&s[i]!='&': i=_until(s,i+1,'&')
  if start<s.len: scratch.push(s[start..])
-
-test "skip non-content and keep borrowed text and attributes":
- h=parse("<!--<a>--><STYLE><input></style><title>skip</TITLE><ScRipt></scripted><a></script/><A HREF='x>y' href=z ID=1 hidden> &#32;Go <b>日</b>&<i>amp;</i>&#9;</a><input>")
- p=0; scratch=str.buf_new(); it=attrs()
- t=h.next(&p) else { assert(false); return }
- assert(t.name=="A"&&(t.attr("href")??"")=="x>y"&&t.attr("absent")==none)
- assert((t.attr("hidden")??"no")=="")
- keys=str.buf_new()
- while t.next_attr(&it) as a: keys.push(a.key)
- assert(keys.as_str()=="HREFIDhidden")
- assert(h.text(&p,"a",&scratch)=="Go 日&amp;")
- end=h.next(&p) else { assert(false); return }
- assert(end.name=="input"&&p==h.src.len)
- assert(h.next(&p)==none)
- p=0xffff_ffff_ffff_ffff; assert(h.raw(&p,"a")==""&&p==h.src.len)
 
 test "raw text, nested elements and unfinished markup":
  h=parse("A<B> &amp; </TEXTAREA ><b>X<b>Y</b>Z</b> 1 < 2 <!--")

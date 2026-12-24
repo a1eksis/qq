@@ -22,7 +22,7 @@ reader(header str) Reader: Reader{_header=header}
 Reader.next() ?Pair!badcookie:
  s=_header
  if _pos>0&&_pos==s.len: return none
- start=_ows(s,_pos)
+ start=if _pos==0: _ows(s,0) else: _pos
  eq=http_wire.token(s,start,s.len) else badcookie
  eq<s.len&&s[eq]=='=' else badcookie
  lo=eq+1; quoted=lo<s.len&&s[lo]=='"'
@@ -37,9 +37,8 @@ Reader.next() ?Pair!badcookie:
   s[i]==';' else badcookie
   if had_tab: fail badcookie
   i=i+1
-  if i<s.len&&s[i]=='\t': fail badcookie
-  i=_ows(s,i)
-  i<s.len else badcookie
+  while i<s.len&&s[i]==' ': i++
+  i<s.len&&s[i]!='\t' else badcookie
  _pos=i
  Pair{s[start..eq] s[lo..hi]}
 
@@ -73,7 +72,7 @@ test "cookie lookup validates the whole field before returning":
  duplicate_seen=false
  _=get("a=; a=2","a") !duplicate { duplicate_seen=true }
  assert(duplicate_seen)
- for bad in [""," \t","=v","name","a =v","a= v","a=v;","a=v; \t","a=v;;b=1","a=1;b","a=1;\tb=2","a=1 \t;b=2","a=;a=;b","a=\"x","a=\"x\"y","a=\"x y\"","a=x\\y","a=x,y","a=x\r\n","a=é"]:
+ for bad in [""," \t","=v","name","a =v","a= v","a=v;","a=v; \t","a=v;;b=1","a=1;b","a=1;\tb=2","a=1; \tb=2","a=1;  \tb=2","a=1 \t;b=2","a=;a=;b","a=\"x","a=\"x\"y","a=\"x y\"","a=x\\y","a=x,y","a=x\r\n","a=é"]:
   rejected=false
   _=get(bad,"a") !badcookie { rejected=true }
   assert(rejected)

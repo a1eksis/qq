@@ -179,7 +179,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     let need_pthread = u.any(&[
         ThreadSpawn, ThreadJoin, MutexNew, MutexFree, MutexLock, MutexUnlock,
         CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
-    ]);
+    ]) || (driver != Driver::Library && u.has(PollFds));
     let posix = [
         (u.has_capture || u.any(&[OpenFd, ReadDir, FsAt, ChmodExec, FdSetNonblock, TcpListen, TcpAccept, TcpConnect]), "#include <fcntl.h>\n"),
         (u.has_capture || u.any(&[ReadDir, FsAt, WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, ChmodExec, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),

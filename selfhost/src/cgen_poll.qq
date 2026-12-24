@@ -1,0 +1,49 @@
+/// Reuse modest poll arrays per thread. Larger one-off waits release their storage immediately.
+_storage(g *cgen.CGen, library bool) uses alloc mem:
+ // A loaded library must not leave keys behind in its host after unloading.
+ if library { cgen.w(g, "static struct pollfd *qq_poll_reserve(size_t n, void **tmp) { return *tmp = malloc(n * sizeof(struct pollfd)); }\n"); return }
+ cgen.w(g, r"#ifdef QQ_SECONDARY
+extern struct pollfd *qq_poll_reserve(size_t, void **);
+#else
+#ifndef QQ_SHARED
+#define QQ_SHARED static
+#endif
+struct qq_poll_buf { size_t cap; struct pollfd fds[]; };
+static pthread_key_t qq_poll_key;
+static int qq_poll_ready;
+static void qq_poll_init(void) {
+    qq_poll_ready = pthread_key_create(&qq_poll_key, free) == 0;
+}
+QQ_SHARED struct pollfd *qq_poll_reserve(size_t n, void **temporary) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    // Allow a listener and a wake descriptor alongside up to 4096 peers.
+    if (n <= 4096 + 2 && !pthread_once(&once, qq_poll_init) && qq_poll_ready) {
+        struct qq_poll_buf *old = pthread_getspecific(qq_poll_key);
+        if (old && old->cap >= n) return old->fds;
+        size_t cap = 32;
+        while (cap + 2 < n) cap *= 2;
+        cap += 2;
+        struct qq_poll_buf *buf = malloc(sizeof(*buf) + cap * sizeof(struct pollfd));
+        if (buf) {
+            buf->cap = cap;
+            if (pthread_setspecific(qq_poll_key, buf)) *temporary = buf;
+            else free(old);
+            return buf->fds;
+        }
+    }
+    return *temporary = malloc(n * sizeof(struct pollfd));
+}
+#endif
+")
+
+pkg emit(g *cgen.CGen, library bool) uses alloc mem:
+ _storage(g, library)
+ cgen.w(g, r"static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){
+ if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;
+ void *tmp=NULL;struct pollfd small[32],*pf=n<=32?small:qq_poll_reserve((size_t)n,&tmp);if(!pf)return -1;
+ for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}
+ int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)n,t,0);
+ if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}
+ if(tmp)free(tmp);return(int64_t)rc;
+}
+")

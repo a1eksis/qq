@@ -212,7 +212,7 @@ fn try_link_split(c_src: &str, stage_dir: &Path, link_path: &Path, opt: &str) ->
     let mut ubuf = String::with_capacity(target + 65_536);
     for (ui, &(lo, hi)) in chunks.iter().enumerate() {
         ubuf.clear();
-        ubuf.push_str(if ui == 0 { "#define QQ_SHARED\n" } else { "#define QQ_SHARED extern\n" });
+        ubuf.push_str(if ui == 0 { "#define QQ_SHARED\n" } else { "#define QQ_SHARED extern\n#define QQ_SECONDARY\n" });
         ubuf.push_str("#include \"qq_common.h\"\n");
         if ui == 0 { ubuf.push_str(&split.u0_pre); }
         for &(s, e) in &split.fns[lo..hi] {

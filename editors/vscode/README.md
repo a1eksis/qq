@@ -1,6 +1,6 @@
 # qq for VS Code
 
-Opening a `.qq` file activates the extension (`onLanguage:qq`). You get syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp` and sends incremental edits. Completion, signature help, Go to Definition, Find All References, Rename Symbol, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
+Opening a `.qq` file activates the extension (`onLanguage:qq`). You get syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp`. The server tells VS Code whether to send each edit or the whole file. Completion, signature help, Go to Definition, Find All References, Rename Symbol, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
 
 ## Install
 
@@ -22,7 +22,7 @@ code --install-extension qq.vsix
 
 ## Try it
 
-Open the `examples/latency` folder in a trusted workspace. With the language server built from `main`, try **Go to Symbol in Workspace** and type `summarize`. The server finds the definition in `report.qq` even when the file is closed. Turn on inlay hints to see inferred types and effects. Look for `: uint` beside `bucket=0` in that file.
+Open the `examples/latency` folder in a trusted workspace. A language server built from `main` accepts incremental edits. Try **Go to Symbol in Workspace** and type `summarize`. The server finds the definition in `report.qq` even when the file is closed. Turn on inlay hints to see inferred types and effects. Look for `: uint` beside `bucket=0` in that file.
 
 Open `main.qq`. Press F12 on `summarize` to jump into `report.qq`. Press Shift+F12 on the definition to find its callers in `main.qq`. Edit its `///` comment without saving. Hover over the call in `main.qq` or request completion after `report.` to see the new text. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
 

@@ -52,6 +52,7 @@ qq test -k "typed worker" examples/channels.qq
 qq run examples/multi/main.qq -- 9 14 9 30 12
 qq run examples/contracts.qq
 qq verify --no-tests examples/contracts.qq
+mkdir -p target
 qq build -t riscv64-linux -g --verify-output -o target/hello-rv64 examples/hello.qq
 qq run examples/elf_header.qq -- target/hello-rv64
 ```

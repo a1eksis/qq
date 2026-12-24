@@ -24,7 +24,7 @@ main() uses io alloc:
 
 This prints `read the docs -> /docs`. The URL borrows the original HTML. One buffer collects the text across nested tags. The compiler checks ownership, borrows and effects. No garbage collector or lifetime annotations.
 
-The [full program](bench/links/links.qq) reads a file or URL and writes links and form fields as JSON. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves.
+The [full program](bench/links/links.qq) reads a file or an HTTPS URL and writes links and form fields as JSON. HTTPS needs curl 8.4 or later. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves.
 
 ## How fast is qq?
 
@@ -55,7 +55,7 @@ cargo run --bin qqc -- test -t interp bench/links/links.qq
 cargo run --bin qqc -- run -t interp bench/links/links.qq -- bench/links/fixture.html
 ```
 
-For a first edit, ask your agent to add a test for a link with no `href` and run it. Try `qq doc --no-deps std/html` to see what `tag.attr` returns. The [cheatsheet](ai.txt) fits in one file.
+For a first edit, ask your agent to add a test for a link with no `href` and run it. With a [source build](CONTRIBUTING.md#build-and-test), run `qq doc std/html.Tag.attr` to see what the method returns. For the whole module, run `qq doc --no-deps std/html`. The [cheatsheet](ai.txt) fits in one file.
 
 For something bigger, [find slow requests in a log](examples/latency/main.qq), [audit a site offline](examples/README.md#audit-a-site-offline) or [boot a RISC-V kernel](examples/kernel_rv32.qq).
 

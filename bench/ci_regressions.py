@@ -123,13 +123,34 @@ def main() -> int:
             return f"{time.monotonic() - t0:.2f}s{skips}"
 
         def examples():
-            paths = sorted(p.relative_to(ROOT) for p in (ROOT / "examples").rglob("*.qq"))
-            if not paths:
-                raise ValueError("no examples found")
-            # Check each root independently, including imported files and nested demos.
             t0 = time.monotonic()
+            # Git wildcards span subdirectories. Require both sets and skip local benchmark output.
+            cmd = ["git", "ls-files", "-z", "--error-unmatch", "--", "examples/*.qq", "bench/*.qq"]
+            rc, out, err, expired = run_cmd(cmd, 15, ROOT, settings)
+            if expired or rc or not out:
+                raise ValueError(f"cannot list examples and benchmarks: {err}")
+            paths = {p: p for p in out.rstrip("\0").split("\0")}
+            for doc in ("README.md", "ai.txt", "skills/qq/SKILL.md"):
+                text = (ROOT / doc).read_text(encoding="utf-8")
+                blocks = re.findall(r"(?ms)^```qq[ \t]*\n(.*?)^```[ \t]*$", text)
+                if not blocks or not all(block.strip() for block in blocks):
+                    raise ValueError(f"{doc}: missing or empty qq example")
+                for i, block in enumerate(blocks, 1):
+                    path = tmp / f"{Path(doc).stem}-{i}.qq"
+                    path.write_text(block, encoding="utf-8")
+                    paths[f"{doc} block {i}"] = str(path)
+
+            def check(path):
+                cmd = [qq, "check", "--json", "--warn-leaks", path]
+                rc, out, err, expired = run_cmd(cmd, 120, ROOT, settings)
+                # A warning alone leaves the compiler exit status at zero.
+                result = json.loads(out) if not expired and not rc else {}
+                if expired or rc or err or result.get("ok") is not True or result.get("warnings"):
+                    status = "timeout" if expired else f"exit {rc}" if rc else "unexpected diagnostics"
+                    raise ValueError(f"{status}\n{out}{err}")
+
             with ThreadPoolExecutor(2) as pool:
-                checks = {p: pool.submit(run, (str(p), [qq, "check", "--compact", str(p)])) for p in paths}
+                checks = {name: pool.submit(check, path) for name, path in paths.items()}
                 errors = [f"{p}: {error}" for p, f in checks.items() if (error := f.exception())]
             if errors:
                 raise ValueError("\n".join(errors))

@@ -222,6 +222,13 @@ _expand_rgba(rb const []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses all
    x += cnt
  px
 
+_chunk_tag_ok(tag str) bool:
+ if tag.len != 4: return false
+ if !('A' <= tag[2] && tag[2] <= 'Z'): return false
+ for c in tag:
+  if !(('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z')): return false
+ true
+
 /// Decodes an RFC 2083 PNG within a caller-supplied pixel ceiling.
 decode_limited(data const []byte, max_pixels uint) Image!PngErr uses alloc:
  if max_pixels == 0: fail badsize
@@ -239,6 +246,7 @@ decode_limited(data const []byte, max_pixels uint) Image!PngErr uses alloc:
   cdata = data[pos + 8..pos + 8 + clen]
   want_crc = bytes.read_u32_be(data, pos + 8 + clen) as word
   if bytes.crc32_bytes(data[pos + 4..pos + 8 + clen]) != want_crc: fail crc
+  if !_chunk_tag_ok(tag): fail badpng
   pos += 12 + clen
   if !seen_ihdr:
    if tag != "IHDR" || cdata.len != 13: fail badpng
@@ -396,3 +404,12 @@ test "png encode/decode roundtrip (RGBA, RGB, filters, adversarial)":
  dp = str.buf_new(); dp.push(_PNG_SIG); _write_chunk(&dp, "IHDR", bh[..]); _write_chunk(&dp, "PLTE", pal[..]); _write_chunk(&dp, "PLTE", pal[..]); _write_chunk(&dp, "IDAT", zok[..]); _write_chunk(&dp, "IEND", bh[..0])
  jk = str.buf_new(); jk.push(_PNG_SIG); _write_chunk(&jk, "IHDR", bh[..]); _write_chunk(&jk, "IDAT", zjk[..]); _write_chunk(&jk, "IEND", bh[..0])
  assert(_dec_err(dp[..]) == 1 && _dec_err(jk[..]) == 3)
+ // RFC 2083 §3.3 requires ASCII letter chunk types and an uppercase reserved third byte.
+ for bad_tag in ["\x20\x00\x00\x00", "t\x00Xt", "tE\x00t", "tEX\x7f", "tExt", "txxt", "a1At"]:
+  bt = str.buf_new(); bt.push(_PNG_SIG); _write_chunk(&bt, "IHDR", bh[..]); _write_chunk(&bt, bad_tag, bh[..0]); _write_chunk(&bt, "IDAT", zok[..]); _write_chunk(&bt, "IEND", bh[..0])
+  assert(_dec_err(bt[..]) == 1)
+ // Valid ancillary chunks remain accepted while corrupted tags still fail CRC first.
+ ok_anc = str.buf_new(); ok_anc.push(_PNG_SIG); _write_chunk(&ok_anc, "IHDR", bh[..]); _write_chunk(&ok_anc, "tEXt", bh[..0]); _write_chunk(&ok_anc, "IDAT", zok[..]); _write_chunk(&ok_anc, "IEND", bh[..0])
+ assert(_dec_err(ok_anc[..]) == 0)
+ bt_crc = str.buf_new(); bt_crc.push(_PNG_SIG); _write_chunk(&bt_crc, "IHDR", bh[..]); _write_chunk(&bt_crc, "txxt", bh[..0]); bt_crc[bt_crc.len - 1] ^= 1; _write_chunk(&bt_crc, "IDAT", zok[..]); _write_chunk(&bt_crc, "IEND", bh[..0])
+ assert(_dec_err(bt_crc[..]) == 2)

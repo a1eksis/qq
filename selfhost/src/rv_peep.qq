@@ -166,10 +166,13 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
   wj = ws[j] as uint; opj = wj & 0x7f; rdj = (wj >> 7) & 31; f3j = (wj >> 12) & 7; rs1j = (wj >> 15) & 31; rs2j = (wj >> 20) & 31
   // Immediate bits can match rs2. Each rule still checks the operand format.
   if rs1j != rd && rs2j != rd: continue
+  if rv64 && opj == 0x1b && f3j == 0 && wj >> 20 == 0 && rs1j == rd && rdj != 0:
+   sw = rv_bits.signed_word(w, op, f3)
+   if sw != 0 && (rd == rdj || ((rd == A0 || is_tmp(rd)) && reg_dead_after(ws, tgt, is_fix, n, next_live(ws, n, j), rd, 0))):
+    ws[i] = ((sw & ~(31 << 7)) | (rdj << 7)) as word; ws[j] = PDEAD; chg = true; continue
   // 1. Redundant norm_reg elimination after narrow loads, andi, srli, or boolean ops
   if op == 0x03 && rd == rdj && rd == rs1j:
    if f3 == 4 && opj == 0x13 && f3j == 7 && imm_i(wj) == 0xff { ws[j] = PDEAD; chg = true; continue }
-   if rv64 && f3 == 2 && opj == 0x1b && f3j == 0 && imm_i(wj) == 0 { ws[j] = PDEAD; chg = true; continue }
    if rv64 && opj == 0x13 && f3j == 1 && wj >> 26 == 0 && (wj >> 20) <= rv_bits.load_zeros(f3):
     k = next_live(ws, n, j)
     if k < n && is_tgt[k] == 0 && is_fix[k] == 0 && ws[k] == enc_i(0x13, rd, 5, rd, (wj >> 20) as int) as word:

@@ -926,6 +926,30 @@ main() uses io:
 
 COMPAT_SUITES: dict[str, str] = {
     "compat_view_order": VIEW_ORDER,
+    "compat_ptr_offsets": r'''
+seed(n uint) uint: n * 17 + 3
+probe<T>(p, q const *T, out []T, k uint) uint uses mem:
+ // Both folded offsets exceed a signed 12-bit displacement at every width.
+ h = seed(k) + (p[2048 + 1] as uint)
+ h = seed(h) + (q[4096 - 2046] as uint)
+ out[k] = p[2048 + 1]
+ out[k + 1] = q[4096 - 2046]
+ h
+run<T>() uses io mem:
+ a T[2051]
+ a[2050] = 0x8123456789abcd93 as T
+ a[2049] = 0xfedcba98765432e1 as T
+ out T[3]
+ h = probe(&a[0], &a[0], out[..], 1)
+ print_u(h)
+ print_u(out[1] as uint)
+ print_u(out[2] as uint)
+main() uses io mem:
+ run<byte>()
+ run<half>()
+ run<word>()
+ run<uint>()
+''',
     "compat_atomics": r'''
 struct Counter: value, limit uint
 advance(p *uint) uint uses sync: return trust { atomic_add(p,7) }

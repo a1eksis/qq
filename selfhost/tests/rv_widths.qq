@@ -95,3 +95,51 @@ test "RV64 width elimination preserves distinct register results":
  rv_peep.opt_fn(&b,0,0)
  assert(b.words.len==5 && b.words[1]==enc_i(0x13,A1,1,A1,32) as word)
  assert(b.words[2]==enc_i(0x13,A0,5,A1,32) as word)
+
+test "RV64 sign extension selects word operations only for matching low bits":
+ for f7 in [0,0x20,1]:
+  use a=asm_new(true,4)
+  a.emit(enc_r(0x33,T0,0,A1,A2,f7)); a.addiw(A0,T0,0); a.ret()
+  rv_peep.opt_fn(&a,0,0)
+  assert(a.words.len==2 && a.words[0]==enc_r(0x3b,A0,0,A1,A2,f7) as word)
+ for f3..7:
+  use a=asm_new(true,4)
+  a.emit(enc_i(3,A0,f3,A1,0)); a.addiw(A0,A0,0); a.ret()
+  rv_peep.opt_fn(&a,0,0)
+  assert(a.words.len==(if f3==3: 3 else: 2))
+  assert(a.words[0]==enc_i(3,A0,if f3==6: 2 else: f3,A1,0) as word)
+ for sh in [1,31,32,63]:
+  use a=asm_new(true,4)
+  a.slli(A0,A1,sh); a.addiw(A0,A0,0); a.ret()
+  rv_peep.opt_fn(&a,0,0)
+  assert(a.words.len==(if sh<32: 2 else: 3))
+  assert(a.words[0]==enc_i(if sh<32: 0x1b else: 0x13,A0,1,A1,sh as int) as word)
+ // SLLW discards bit five of the count, DIVW truncates inputs and raw ADD.UW zero-extends.
+ for op in [enc_r(0x33,A0,1,A1,A2,0),enc_r(0x33,A0,4,A1,A2,1),enc_i(0x13,A0,5,A1,1),enc_r(0x3b,A0,0,A1,ZERO,4)]:
+  use a=asm_new(true,4)
+  a.emit(op); a.addiw(A0,A0,0); a.ret()
+  rv_peep.opt_fn(&a,0,0)
+  assert(a.words.len==3 && a.words[0]==op as word)
+
+test "RV64 keeps the wide result when live and preserves independent extension targets":
+ use a=asm_new(true,5)
+ a.add(T0,A1,A2); a.addiw(A0,T0,0); a.xor_(A0,A0,T0); a.ret()
+ rv_peep.opt_fn(&a,0,0)
+ assert(a.words.len==4 && a.words[0]==enc_r(0x33,T0,0,A1,A2,0) as word)
+ for off in [8,12]:
+  use b=asm_new(true,5)
+  b.emit(enc_b(BR_NE,S2,ZERO,off as int)); b.add(A0,A1,A2)
+  b.emit(PDEAD as uint); b.addiw(A0,A0,0); b.ret()
+  rv_peep.opt_fn(&b,0,0)
+  assert(b.words.len==4 && b.words[0]==enc_b(BR_NE,S2,ZERO,8) as word)
+  assert(b.words[2]==enc_i(0x1b,A0,0,A0,0) as word)
+ // Keep the wide value when just one successor reads it, with either branch order.
+ for live..3:
+  use c=asm_new(true,8)
+  c.add(T0,A1,A2); c.emit(PDEAD as uint); c.addiw(A0,T0,0)
+  c.emit(enc_b(BR_EQ,A3,ZERO,12))
+  if live==2: c.xor_(A0,A0,T0) else: c.li(T0,0)
+  c.emit(enc_j(ZERO,8))
+  if live==1: c.xor_(A0,A0,T0) else: c.li(T0,1)
+  c.ret(); rv_peep.opt_fn(&c,0,0)
+  assert(c.words[0]==enc_r(if live==0: 0x3b else: 0x33,if live==0: A0 else: T0,0,A1,A2,0) as word)

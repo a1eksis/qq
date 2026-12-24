@@ -1,9 +1,18 @@
-/// Prove redundant RV64 zero extensions from machine values within a basic block.
+/// Fold RV64 sign extensions and prove redundant zero extensions within a basic block.
 import rv_common: enc_i
 import rv64_asm: PDEAD, imm_i
 
 pkg load_zeros(f3 uint) uint:
  if f3 == 4: 56 elif f3 == 5: 48 elif f3 == 6: 32 else: 0
+
+// Fold a following sext.w into the producer. W shifts mask to five bits,
+// so only a constant left shift below 32 preserves the low word.
+pkg signed_word(w, op, f3 uint) uint:
+ if op == 0x13 && (f3 == 0 || (f3 == 1 && w >> 25 == 0)): return w | 8
+ if op == 0x33 && f3 == 0 && ((w >> 25) in 0,1,0x20): return w | 8
+ if op == 0x03 && f3 == 6: return w & ~(4 << 12)
+ if op == 0x37 || (op == 0x03 && (f3 in 0,1,2,4,5)): return w
+ 0
 
 // A result of zero means no high bit is known to be zero.
 _zeros(w, op, f3, a, b uint) uint:

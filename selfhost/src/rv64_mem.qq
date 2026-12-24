@@ -83,6 +83,16 @@ emit_field_base(g *RGen, eid uint) (uint, int) uses alloc mem:
  if ei.r3 == 0 && is_addr(g, ex.a): rv64_expr.emit_addr(g, ex.a) else: rv64_expr.emit_val(g, ex.a, 0)
  (A0, off as int)
 
+pkg is_local_slice(sm *Sema, base uint) bool:
+ ei = sm.einfo[base]
+ sm.is_slice_like(ei.ty) && ei.rk == RK_LOCAL && sm.ctx.exprs[base].kind == EK_IDENT
+
+// Finish a checked local slice address in T0 without touching A0.
+pkg local_slice_addr(g *RGen, eid, ir, esz uint) uses alloc:
+ so = g.loc_off[g.sm.einfo[g.sm.ctx.exprs[eid].a].r1]
+ if !g.unchecked && !is_elid(g, eid) { ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, ir, T1, 5) }
+ ld_w_fp(g, T1, so); g.a.mv(T0, ir); emit_scale_add(&g.a, T0, T1, esz)
+
 emit_idx_base(g *RGen, eid uint) (uint, int) uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO; esz = sm.ty_size(ei.ty)
@@ -126,12 +136,11 @@ emit_idx_base(g *RGen, eid uint) (uint, int) uses alloc mem:
    if chk { g.a.li(T1, bty.b); trap_if(g, BR_GEU, T0, T1, 5) }
    fp_addr(g, T1, ao); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
  // A pure index cannot change the local slice descriptor. Load it after the index.
- if (bty.kind in K_SLICE,K_STR,K_BYTES) && !is_vb && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == RK_LOCAL && !has_blk_expr(sm, ex.b):
-  so = g.loc_off[sm.einfo[ex.a].r1]; ir = pinned_read(g, ex.b)
+ if is_local_slice(sm, ex.a) && !has_blk_expr(sm, ex.b):
+  ir = pinned_read(g, ex.b)
   if ir != 0 || can_simple(g, ex.b, sm.einfo[ex.b].ty) || rv64_opt.is_trap_free(sm, ex.b):
    if ir == 0 { _emit_vf(g, ex.b, T0); ir = T0 }
-   if chk { ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, ir, T1, 5) }
-   ld_w_fp(g, T1, so); g.a.mv(T0, ir); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
+   local_slice_addr(g, eid, ir, esz); return (T0, 0)
  // Capture the base and length before evaluating an index that can change them.
  if bty.kind == K_PTR && !is_vb { rv64_expr.emit_val(g, ex.a, 0); g.a.mv(T0, A0) }
  elif bty.kind == K_ARRAY { if is_addr(g, ex.a) { rv64_expr.emit_addr(g, ex.a) } else { rv64_expr.emit_val(g, ex.a, 0) }; g.a.mv(T0, A0) }

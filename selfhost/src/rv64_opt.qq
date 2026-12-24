@@ -133,6 +133,9 @@ _can_t0(g *RGen, eid, ty, d uint) bool:
   if _can_t0(g, ex.b, lt, d - 1) && can_simple(g, ex.c, rt): return true
  if k == EK_INDEX && !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO:
   bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
+  // A trap-free index excludes nested indexing, so its own depth limit stays bounded.
+  if is_local_slice(sm, ex.a) && sm.ty_size(et) >= 4:
+   return is_trap_free(sm, ex.b) && _can_t0(g, ex.b, sm.einfo[ex.b].ty, 2)
   if bty.kind == K_PTR && sm.vec_buf_elem(bt) == NO && pinned_read(g, ex.a) != 0:
    return const_u64(sm, ex.b).ok || pinned_read(g, ex.b) != 0 || can_simple(g, ex.b, sm.einfo[ex.b].ty)
   if bty.kind == K_ARRAY && sm.einfo[ex.a].rk == RK_CONST_ARR && (g.unchecked || is_elid(g, eid) || bk_util.idx_const_ok(sm, ex.b, bty.b)):
@@ -177,9 +180,15 @@ _emit_t0(g *RGen, eid, rd, tmp uint) uses alloc mem:
   _emit_t0(g, ex.b, rd, tmp); _ = try_emit_simple(g, ex.c, tmp); emit_int_rr(g, op, cty, rd, rd, tmp); return
  if k == EK_INDEX:
   bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; esz = sm.ty_size(et); sg = sm.is_signed(et)
+  if sm.is_slice_like(bt):
+   ir = pinned_read(g, ex.b)
+   if ir == 0 { _emit_t0(g, ex.b, T0, T1); ir = T0 }
+   local_slice_addr(g, eid, ir, esz)
+   if esz == 0: g.a.li(rd, 0) else: g.a.load_sz(rd, T0, 0, esz, sg)
+   return
   if bty.kind == K_PTR:
    br = pinned_read(g, ex.a); ic = const_u64(sm, ex.b)
-   if ic.ok && fits12((ic.v as int) * (esz as int)) { g.a.load_sz(rd, br, (ic.v as int) * (esz as int), esz, sg); return }
+   if ic.ok { g.a.load_sz(rd, br, (ic.v as int) * (esz as int), esz, sg); return }
    ir = pinned_read(g, ex.b); if ir != 0: g.a.mv(rd, ir) else: _ = try_emit_simple(g, ex.b, rd)
    emit_scale_add(&g.a, rd, br, esz); g.a.load_sz(rd, rd, 0, esz, sg); return
   ir = pinned_read(g, ex.b); if ir != 0: g.a.mv(rd, ir) else: _ = try_emit_simple(g, ex.b, rd)

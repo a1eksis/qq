@@ -6,7 +6,7 @@ import std/serde
 import std/str
 
 // Level names borrow the line. Messages and tags can contain JSON escapes.
-struct Entry: ts uint, lvl str, msg str.Buf
+struct Entry: ts int, lvl str, msg str.Buf
 struct Counts: levels uint[4], invalid uint
 
 summarize(r *bufio.Reader) Counts!read uses io alloc:
@@ -22,6 +22,8 @@ summarize(r *bufio.Reader) Counts!read uses io alloc:
   } !read: fail read
   if !got: break
   e=serde.from_json<Entry>(line) !_ { c.invalid++; continue }
+  // std/log emits -1 when wall time is unavailable.
+  if e.ts < -1 { c.invalid++; continue }
   i=log.parse_level(e.lvl) ?? log.OFF
   if i<c.levels.len: c.levels[i]++ else: c.invalid++
  c
@@ -69,8 +71,9 @@ test "structured JSON log":
 
 test "recover after malformed records and count a complete final line":
  data=str.buf_new()
- data.push("{\"ts\":1,\"lvl\":\"warn\",\"msg\":\"a\"}\r\nbad\n{\"msg\":\n")
+ data.push("{\"ts\":-1,\"lvl\":\"warn\",\"msg\":\"a\"}\r\nbad\n{\"msg\":\n")
+ data.push("{\"ts\":-2,\"lvl\":\"info\",\"msg\":\"bad time\"}\n")
  data.push("{\"ts\":2,\"lvl\":\"ERROR\",\"msg\":\"b\"}")
  r=bufio.reader_str(data)
  c=summarize(&r)?
- assert(c.levels[log.WARN]==1 && c.levels[log.ERR]==1 && c.invalid==2)
+ assert(c.levels[log.WARN]==1 && c.levels[log.ERR]==1 && c.invalid==3)

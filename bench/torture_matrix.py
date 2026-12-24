@@ -8,15 +8,15 @@ distinct templates) and enforces the Golden Compilation Invariant:
   If `qq check` returns 0 (accepted), EVERY target backend MUST compile cleanly
   without error or panic, C11 MUST pass strict `clang -fsanitize=address,undefined
   -fno-sanitize-recover=all`, and runtime stdout MUST match bit-for-bit across:
-    - aarch64        (./bin/qq build -t aarch64)
+    - aarch64        (Mach-O on macOS ARM64, build only elsewhere)
     - c11-sh         (./bin/qq build -t c11 + clang ASan+UBSan)
     - c11-s0         (./target/release/qqc build -t c11 + clang ASan+UBSan)
     - interp-sh      (./bin/qq run -t interp)
     - interp-s0      (./target/release/qqc run -t interp)
     - wasm32         (./bin/qq run -t wasm32 via Node)
-    - x86_64-linux   (./bin/qq build -t x86_64-linux + Blink)
-    - aarch64-linux  (./bin/qq build -t aarch64-linux + optional Unicorn)
-    - riscv64-linux  (./bin/qq build -t riscv64-linux + optional Unicorn)
+    - x86_64-linux   (native or Blink)
+    - aarch64-linux  (native, QEMU or Unicorn)
+    - riscv64-linux  (native, QEMU or Unicorn)
     - x86_64-windows (./bin/qq build -t x86_64-windows + optional Unicorn)
     + `-t dylib --emit-header` + C11/C++11 consumer checks for keyword-collision cases
 
@@ -40,6 +40,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -47,7 +48,6 @@ ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = Path(__file__).resolve().parent
 STD_DIR = ROOT / "std"
 EMU_DIR = ROOT / ".local" / "emu"
-BLINK_BIN = EMU_DIR / "bin" / "blink"
 VENV_PY = EMU_DIR / "venv" / "bin" / "python"
 
 # Transparently re-exec into `.local/emu/venv` for Unicorn when run as a script
@@ -72,6 +72,8 @@ except ImportError:
     HAS_UNICORN = False
 
 sys.path.insert(0, str(BENCH_DIR))
+from direct_host import direct_runner
+
 emu_smoke = None  # type: ignore
 if HAS_UNICORN:
     try:
@@ -1096,7 +1098,9 @@ struct Owner:
  buf str.Buf
  subs vec.Vec<str.Buf>
 
-Owner.close() uses state:
+Owner.close() uses alloc state:
+ subs.close()
+ buf.close()
  g_drops += 1
  g_trace = g_trace * 31 + self.id
 
@@ -1139,7 +1143,7 @@ consume(p Payload) uint uses alloc state:
   Two(x, y): x.id + y.id + x.buf.len + y.buf.len
   .Empty | Tag(_): 5
 
-discard_wild(p Payload) uint uses state:
+discard_wild(p Payload) uint uses alloc state:
  match p:
   .Empty: 1
   _: 2
@@ -2363,13 +2367,14 @@ GEN_MAP: Dict[str, Callable[[random.Random, int, int], MatrixCase]] = {
 def generate_matrix_cases(seeds: int, start_seed: int, category: str) -> List[MatrixCase]:
     cats = list(CATEGORIES) if category == "all" else [category]
     out: List[MatrixCase] = []
-    for i in range(seeds):
-        seed = start_seed + i
-        idx = max(0, seed - 1) if category == "all" else i
-        cat = cats[idx % len(cats)]
-        slot = idx // len(cats)
+    for seed in range(start_seed, start_seed + seeds):
+        slot, index = divmod(max(0, seed - 1), len(cats))
+        cat = cats[index]
         rng = random.Random((seed * 0x9E3779B1) ^ (slot * 0xBF58476D))
-        out.append(GEN_MAP[cat](rng, seed, slot))
+        case = GEN_MAP[cat](rng, seed, slot)
+        # Sampling by global seed misses entire categories in the eight-way rotation.
+        case.run_unicorn = cat in ("large_abi", "mega_combo") or slot % 4 == 0
+        out.append(case)
     return out
 
 
@@ -2653,19 +2658,7 @@ def evaluate_matrix_case(
     if s0_rc == 0:
         outcomes.append(_run_c11_sanitized("c11-s0", qqc, src, cdir, timeout_s, env))
 
-    # 2c. Selfhost AArch64 direct Mach-O backend
-    if sh_rc == 0:
-        t0 = time.monotonic()
-        a64_bin = cdir / "app.a64"
-        rc, out, err, to = _run_cmd([str(qq), "build", "-t", "aarch64", "-o", str(a64_bin), str(src)], timeout_s, str(ROOT), env)
-        if to or rc != 0:
-            outcomes.append(BackendOutcome("aarch64", "TIMEOUT" if to else "EMIT_ERR", rc, out, err, f"build rc={rc}: {_first_err(err, out)}", time.monotonic() - t0))
-        else:
-            rc, rout, rerr, to = _run_cmd([str(a64_bin)], timeout_s, str(ROOT), env)
-            st = "TIMEOUT" if to else ("PASS" if rc == 0 else "CRASH")
-            outcomes.append(BackendOutcome("aarch64", st, rc, rout, rerr, "" if st == "PASS" else f"rc={rc}: {_first_err(rerr, rout)}", time.monotonic() - t0))
-
-    # 2d. Selfhost & Stage 0 interpreters
+    # 2c. Selfhost & Stage 0 interpreters
     if sh_rc == 0:
         t0 = time.monotonic()
         rc, out, err, to = _run_cmd([str(qq), "run", "-t", "interp", str(src)], timeout_s, str(ROOT), env)
@@ -2678,69 +2671,61 @@ def evaluate_matrix_case(
         st = "TIMEOUT" if to else ("PASS" if rc == 0 else "CRASH")
         outcomes.append(BackendOutcome("interp-s0", st, rc, out, err, "" if st == "PASS" else f"rc={rc}: {_first_err(err, out)}", time.monotonic() - t0))
 
-    # 2e. WASM32 via Node
+    # 2d. WASM32 via Node
     if sh_rc == 0:
         t0 = time.monotonic()
         rc, out, err, to = _run_cmd([str(qq), "run", "-t", "wasm32", str(src)], timeout_s, str(ROOT), env)
         st = "TIMEOUT" if to else ("PASS" if rc == 0 else "CRASH")
         outcomes.append(BackendOutcome("wasm32", st, rc, out, err, "" if st == "PASS" else f"rc={rc}: {_first_err(err, out)}", time.monotonic() - t0))
 
-    # 2f. x86_64-linux compiled & run under Blink
-    if sh_rc == 0:
-        t0 = time.monotonic()
-        x64_bin = cdir / "app.x64"
-        rc, out, err, to = _run_cmd([str(qq), "build", "-t", "x86_64-linux", "-o", str(x64_bin), str(src)], timeout_s, str(ROOT), env)
-        if to or rc != 0:
-            outcomes.append(BackendOutcome("x86_64-linux", "TIMEOUT" if to else "EMIT_ERR", rc, out, err, f"build rc={rc}: {_first_err(err, out)}", time.monotonic() - t0))
-        elif BLINK_BIN.is_file():
-            rc, rout, rerr, to = _run_cmd([str(BLINK_BIN), str(x64_bin)], timeout_s, str(ROOT), env)
-            st = "TIMEOUT" if to else ("PASS" if rc == 0 else "CRASH")
-            outcomes.append(BackendOutcome("x86_64-linux", st, rc, rout, rerr, "" if st == "PASS" else f"blink rc={rc}: {_first_err(rerr, rout)}", time.monotonic() - t0))
-        else:
-            outcomes.append(BackendOutcome("x86_64-linux", "PASS", 0, "", "", "compiled (blink missing)", time.monotonic() - t0))
-
-    # 2g. Cross-arch targets: aarch64-linux, riscv64-linux, x86_64-windows (always compile; Unicorn run per mode)
+    # 2e. Build all direct targets. Use native execution or QEMU/Blink outside Unicorn samples.
     do_unicorn = (
         HAS_UNICORN
         and emu_smoke is not None
         and (
             unicorn_mode == "all"
-            or (unicorn_mode == "sampled" and (case.category in ("large_abi", "mega_combo") or (case.seed % 4 == 0)))
+            or (unicorn_mode == "sampled" and case.run_unicorn)
         )
     )
     if sh_rc == 0:
-        for tgt, ext in (("aarch64-linux", ".a64elf"), ("riscv64-linux", ".rv64elf"), ("x86_64-windows", ".exe")):
+        for tgt, ext in (
+            ("aarch64", ".a64"), ("x86_64-linux", ".x64"), ("aarch64-linux", ".a64elf"),
+            ("riscv64-linux", ".rv64elf"), ("x86_64-windows", ".exe"),
+        ):
             t0 = time.monotonic()
             art = cdir / f"app{ext}"
             rc, out, err, to = _run_cmd([str(qq), "build", "-t", tgt, "-o", str(art), str(src)], timeout_s, str(ROOT), env)
-            if to or rc != 0:
-                outcomes.append(BackendOutcome(tgt, "TIMEOUT" if to else "EMIT_ERR", rc, out, err, f"build rc={rc}: {_first_err(err, out)}", time.monotonic() - t0))
+            if to or rc != 0 or not art.is_file() or not art.stat().st_size:
+                detail = f"build rc={rc}: {_first_err(err, out) or 'missing or empty artifact'}"
+                outcomes.append(BackendOutcome(tgt, "TIMEOUT" if to else "EMIT_ERR", rc, out, err, detail, time.monotonic() - t0))
                 continue
-            if do_unicorn:
-                ures = _run_unicorn_target(tgt, art)
-                ures.elapsed_s += time.monotonic() - t0
-                outcomes.append(ures)
-            else:
-                outcomes.append(BackendOutcome(tgt, "PASS", 0, "", "", "compiled-only", time.monotonic() - t0))
+            if do_unicorn and tgt in ("aarch64-linux", "riscv64-linux", "x86_64-windows"):
+                result = _run_unicorn_target(tgt, art)
+                result.elapsed_s = time.monotonic() - t0
+                outcomes.append(result)
+                continue
+            runner = direct_runner(tgt, ROOT)
+            if runner is None:
+                outcomes.append(BackendOutcome(tgt, "SKIP", detail="compiled-only", elapsed_s=time.monotonic() - t0))
+                continue
+            try:
+                rc, out, err, to = _run_cmd([*runner, str(art)], timeout_s, str(ROOT), env)
+            except OSError as exc:
+                rc, out, err, to = -1, "", str(exc), False
+            status = "TIMEOUT" if to else ("PASS" if rc == 0 else "CRASH")
+            detail = "" if status == "PASS" else f"rc={rc}: {_first_err(err, out)}"
+            outcomes.append(BackendOutcome(tgt, status, rc, out, err, detail, time.monotonic() - t0))
 
-    # 2h. Dylib + `--emit-header` + C11/C++11 consumer checks (for keyword-collision / FFI export cases)
-    if case.check_dylib:
-        if sh_rc == 0:
-            outcomes.append(
-                _run_dylib_header_check("dylib-sh", qq, src, cdir, case.dylib_c_body, case.dylib_cpp_body, timeout_s, env)
-            )
-        if s0_rc == 0:
-            outcomes.append(
-                _run_dylib_header_check("dylib-s0", qqc, src, cdir, case.dylib_c_body, case.dylib_cpp_body, timeout_s, env)
-            )
+    # 2f. Stage 0 delegates dylib to its sibling bin/qq, which can differ from --qq.
+    if sh_rc == 0 and case.check_dylib:
+        outcomes.append(
+            _run_dylib_header_check("dylib-sh", qq, src, cdir, case.dylib_c_body, case.dylib_cpp_body, timeout_s, env)
+        )
 
     # Step 3: Bit-for-bit stdout consensus across all executed (non-compile-only, non-dylib) PASS backends
     exec_outcomes = [
         o for o in outcomes
-        if o.status == "PASS"
-        and o.detail != "compiled-only"
-        and not o.detail.startswith("compiled (")
-        and not o.backend.startswith("dylib-")
+        if o.status == "PASS" and not o.backend.startswith("dylib-")
     ]
     if exec_outcomes:
         buckets: Dict[str, List[str]] = {}
@@ -2817,14 +2802,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--unicorn",
         default="sampled",
         choices=("all", "sampled", "none"),
-        help="Run aarch64-linux/riscv64-linux/x86_64-windows under Unicorn (default: sampled; always compiles all)",
+        help="Run Linux ARM64/RV64 and Win64 under Unicorn (default: all large ABI and mega cases, every fourth case per other category)",
     )
-    ap.add_argument("-j", "--jobs", type=int, default=1, help="Parallel seed workers (default: 1; use >1 for non-Unicorn)")
+    ap.add_argument("-j", "--jobs", type=int, default=1, help="Parallel seed workers (default: 1, isolated processes with Unicorn)")
     ap.add_argument("--timeout", type=float, default=25.0, help="Per-subprocess timeout in seconds (default: 25)")
     ap.add_argument("--keep-repros", default="", help="Optional directory to save failing .qq/.c/report repros")
     ap.add_argument("--json-out", default="", help="Optional JSON report path")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print every seed result")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.jobs < 1 or args.seeds < 1:
+        ap.error("--jobs and --seeds must be positive")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2850,39 +2838,35 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     t0 = time.monotonic()
     reports: List[SeedReport] = []
-    with tempfile.TemporaryDirectory(prefix="qq_matrix_") as td:
-        workdir = Path(td)
-        if args.jobs <= 1 or (HAS_UNICORN and args.unicorn != "none"):
-            # Unicorn is not thread-safe in-process, so keep sequential when Unicorn runs
-            for c in cases:
-                rep = evaluate_matrix_case(c, qq, qqc, workdir, args.unicorn, args.timeout)
-                reports.append(rep)
-                if args.verbose or rep.failures:
-                    tag = "PASS" if not rep.failures else f"FAIL({len(rep.failures)})"
-                    print(
-                        f"  [{tag:<8}] s{c.seed:04d} {c.category:<15} {c.template:<40}"
-                        + (f"  {rep.failures[0][:120]}" if rep.failures else ""),
-                        flush=True,
-                    )
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                futs = {
-                    pool.submit(evaluate_matrix_case, c, qq, qqc, workdir, args.unicorn, args.timeout): c
-                    for c in cases
-                }
-                for fut in concurrent.futures.as_completed(futs):
-                    rep = fut.result()
-                    reports.append(rep)
-                    c = rep.case
-                    if args.verbose or rep.failures:
-                        tag = "PASS" if not rep.failures else f"FAIL({len(rep.failures)})"
-                        print(
-                            f"  [{tag:<8}] s{c.seed:04d} {c.category:<15} {c.template:<40}"
-                            + (f"  {rep.failures[0][:120]}" if rep.failures else ""),
-                            flush=True,
-                        )
 
-    reports.sort(key=lambda r: r.case.seed)
+    def record(rep: SeedReport) -> None:
+        reports.append(rep)
+        if args.verbose or rep.failures:
+            c = rep.case
+            tag = "PASS" if not rep.failures else f"FAIL({len(rep.failures)})"
+            print(
+                f"  [{tag:<8}] s{c.seed:04d} {c.category:<15} {c.template:<40}"
+                + (f"  {rep.failures[0][:120]}" if rep.failures else ""),
+                flush=True,
+            )
+
+    with tempfile.TemporaryDirectory(prefix="qq_matrix_") as td:
+        evaluate = partial(
+            evaluate_matrix_case, qq=qq, qqc=qqc, workdir=Path(td),
+            unicorn_mode=args.unicorn, timeout_s=args.timeout,
+        )
+        if args.jobs == 1:
+            for case in cases:
+                record(evaluate(case))
+        else:
+            # Unicorn cannot run concurrently in the same process.
+            pool_type = concurrent.futures.ThreadPoolExecutor
+            if HAS_UNICORN and args.unicorn != "none":
+                pool_type = concurrent.futures.ProcessPoolExecutor
+            with pool_type(max_workers=min(args.jobs, len(cases))) as pool:
+                for rep in pool.map(evaluate, cases):
+                    record(rep)
+
     elapsed = time.monotonic() - t0
 
     # Aggregate per-backend stats
@@ -2898,17 +2882,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         "riscv64-linux",
         "x86_64-windows",
         "dylib-sh",
-        "dylib-s0",
     ]
     print(f"\n=== Per-Backend Summary ({len(reports)} seeds in {elapsed:.2f}s) ===")
-    print("| Backend | Total | Executed | PASS | EMIT_ERR | CLANG_ERR | ASAN | UBSAN | CRASH/TO | DIFF |")
+    print("| Backend | Total | Built only | PASS | EMIT_ERR | CLANG_ERR | ASAN | UBSAN | CRASH/TO | DIFF |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for be in backend_order:
         os_be = [o for r in reports for o in r.outcomes if o.backend == be]
         if not os_be:
             continue
         n_tot = len(os_be)
-        n_exec = sum(1 for o in os_be if o.detail != "compiled-only" and not o.detail.startswith("compiled (") and o.status != "SKIP")
+        n_built = sum(1 for o in os_be if o.status == "SKIP")
         n_pass = sum(1 for o in os_be if o.status == "PASS")
         n_emit = sum(1 for o in os_be if o.status == "EMIT_ERR")
         n_clang = sum(1 for o in os_be if o.status == "CLANG_ERR")
@@ -2917,7 +2900,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         n_crash = sum(1 for o in os_be if o.status in ("CRASH", "TIMEOUT"))
         n_diff = sum(1 for o in os_be if o.status == "STDOUT_DIFF")
         print(
-            f"| `{be}` | {n_tot} | {n_exec} | {n_pass} | {n_emit} | {n_clang} | {n_asan} | {n_ubsan} | {n_crash} | {n_diff} |"
+            f"| `{be}` | {n_tot} | {n_built} | {n_pass} | {n_emit} | {n_clang} | {n_asan} | {n_ubsan} | {n_crash} | {n_diff} |"
         )
 
     print("\n=== Per-Category Summary ===")
@@ -2935,7 +2918,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     failed_reports = [r for r in reports if r.failures]
     passed_seeds = len(reports) - len(failed_reports)
-    print(f"\nTotal: {passed_seeds}/{len(reports)} seeds PASS across all backends, {len(failed_reports)} seeds with findings.")
+    print(f"\nTotal: {passed_seeds}/{len(reports)} seeds PASS, {len(failed_reports)} seeds with findings.")
 
     # Deduplicate findings by (category, template, failure signature) for crisp reporting
     saved_paths: Dict[int, str] = {}

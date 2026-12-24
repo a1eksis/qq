@@ -22,7 +22,9 @@ code --install-extension qq.vsix
 
 ## Try it
 
-Open `examples/latency/main.qq`. Press F12 on `summarize` to jump into `report.qq`. Press Shift+F12 on the definition to find its callers in `main.qq`. Edit its `///` comment without saving. Hover over the call in `main.qq` or request completion after `report.` to see the new text. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
+Open the `examples/latency` folder in a trusted workspace. With the language server built from `main`, try **Go to Symbol in Workspace** and type `summarize`. The server finds the definition in `report.qq` even when the file is closed. Turn on inlay hints to see inferred types and effects. Look for `: uint` beside `bucket=0` in that file.
+
+Open `main.qq`. Press F12 on `summarize` to jump into `report.qq`. Press Shift+F12 on the definition to find its callers in `main.qq`. Edit its `///` comment without saving. Hover over the call in `main.qq` or request completion after `report.` to see the new text. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
 
 For a quick fix, type `main(): puts("hello")` in a new qq buffer. Use Quick Fix to add `uses io`. Format Document uses the compiler formatter.
 

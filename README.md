@@ -26,7 +26,23 @@ This prints `read the docs -> /docs`. The URL borrows the original HTML. One buf
 
 The [full program](bench/links/links.qq) reads a file or URL and writes links and form fields as JSON. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves.
 
-[Run the comparison](bench/links/README.md#results) with both qq backends, Rust, Go and Python. **qq (direct)** emits machine code without LLVM. **qq (C11+Clang)** compiles generated C with Clang.
+## How fast is qq?
+
+We [timed three programs](https://qq-lang.com/benchmarks/) on synthetic inputs. One summarises a million requests, one combines 200,000 rows of stack samples and one finds the cheapest routes across a 768 × 512 map.
+
+| Program | Requests (ms) | Stacks (ms) | Terrain (ms) | Tokens in all three |
+| --- | ---: | ---: | ---: | ---: |
+| qq (direct) | 67.00 | 25.38 | 5.21 | 891 |
+| qq (C11+Clang) | 47.74 | 21.33 | 4.51 | 891 |
+| Rust | 82.78 | 23.55 | 5.30 | 1,187 |
+| Go | 106.14 | 21.42 | 5.14 | 1,310 |
+| Python | 454.60 | 118.41 | 74.04 | 844 |
+
+Times are medians of ten runs after one warmup on an Intel Core i9-14900K (Linux x86-64, CPU 0). They include startup, file I/O and exit. We built the same files twice with qq at [`9da3824`](https://github.com/qq-core/qq/tree/9da38249233e183b77141ebd93b66194e8e56e65). The direct backend emits machine code without LLVM. The other passes C11 to Clang 18.1.3. For the request report, qq sorts latencies with a radix hybrid and Rust uses `sort_unstable`.
+
+We counted production code with `o200k_base`, excluding tests and libraries. We used `qq fmt --pretty` for qq and the checked-in formatting for the others.
+
+[Build flags and raw samples](https://qq-lang.com/benchmarks/#method) · [Run it yourself](bench/apps/README.md)
 
 ## Try it
 
@@ -39,9 +55,9 @@ cargo run --bin qqc -- test -t interp bench/links/links.qq
 cargo run --bin qqc -- run -t interp bench/links/links.qq -- bench/links/fixture.html
 ```
 
-For a first edit, ask your agent to add a test for a link with no `href` and run it. The [cheatsheet](ai.txt) fits in one file. The [qq skill](skills/qq/SKILL.md) shows how to use the compiler to check a change.
+For a first edit, ask your agent to add a test for a link with no `href` and run it. Try `qq doc --no-deps std/html` to see what `tag.attr` returns. The [cheatsheet](ai.txt) fits in one file.
 
-For something bigger, [find slow requests in a log](examples/latency/main.qq), [audit a site](examples/site_audit/main.qq) or [boot a RISC-V kernel](examples/kernel_rv32.qq).
+For something bigger, [find slow requests in a log](examples/latency/main.qq), [audit a site offline](examples/README.md#audit-a-site-offline) or [boot a RISC-V kernel](examples/kernel_rv32.qq).
 
 The [compiler](selfhost/src/) is written in qq and builds itself. It [targets](SPEC.md#compilers--targets) macOS (Apple Silicon), Linux (x86-64, ARM64, RISC-V) and Windows (x86-64). You can also build for the browser with WebAssembly or run on bare metal.
 

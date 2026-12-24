@@ -91,8 +91,7 @@ _read_plain_hs(conn *net.TcpStream,htype byte,out *str.Buf,dl uint)!net|eof|badr
   ct,rl=_read_rec_buf(conn,tls13.MAX_PLAINTEXT,&rec,dl)?
   if ct==tls13.CT_ALERT:
    if out.len>0||rec.len!=7: fail badrec
-   if rec[6]==ALERT_CLOSE_NOTIFY: fail eof
-   if !_is_user_canceled(rec[6]): fail badtls
+   _check_alert(rec[5],rec[6])?
    skips+=1; if skips>16: fail badrec
    continue
   if ct!=tls13.CT_HANDSHAKE: fail badrec
@@ -113,8 +112,8 @@ _push_enc(st *tls13.TrafficState,ctype byte,pt []byte,out *str.Buf)!badlen|seqov
 
 // Validates that a post-handshake `CT_HANDSHAKE` record contains only `NewSessionTicket` messages.
 _is_only_nst(pt []byte) bool: tls_hs.is_only_nst(pt)
-_is_user_canceled(desc byte) bool: desc==90
-_skip_hs_alert(ict byte,pn uint,pt []byte) bool!eof|badrec|badtls: if ict==tls13.CT_ALERT { if pn!=2 { fail badrec }; if pt[1]==ALERT_CLOSE_NOTIFY { fail eof }; if !_is_user_canceled(pt[1]) { fail badtls }; true } else { false }
+_check_alert(lvl,desc byte)!eof|badrec|badtls { if lvl!=ALERT_WARNING&&lvl!=ALERT_FATAL { fail badrec }; if desc==ALERT_CLOSE_NOTIFY { fail eof }; if lvl!=ALERT_WARNING||desc!=ALERT_USER_CANCELED { fail badtls } }
+_skip_hs_alert(ict byte,pn uint,pt []byte) bool!eof|badrec|badtls: if ict==tls13.CT_ALERT { if pn!=2 { fail badrec }; _check_alert(pt[0],pt[1])?; true } else { false }
 
 // Reads & decrypts one application-data record under one absolute deadline (spanning header,
 // payload, and skipped `NewSessionTicket`/empty records, returning `0` on authenticated `close_notify`).
@@ -131,8 +130,7 @@ _read_rec_into(conn *net.TcpStream,rx *tls13.TrafficState,peer_eof *bool,out *st
    if pn>0 { out.push(pt[..pn] as str); return pn }
   elif ict==tls13.CT_ALERT:
    if pn!=2: fail badrec
-   if pt[1]==ALERT_CLOSE_NOTIFY { *peer_eof=true; return 0 }
-   if pt[1]!=ALERT_USER_CANCELED: fail badtls
+   _check_alert(pt[0],pt[1]) !eof { *peer_eof=true; return 0 }
   elif ict==tls13.CT_HANDSHAKE:
    if !_is_only_nst(pt[..pn]): fail badtls
   else: fail badrec

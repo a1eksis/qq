@@ -168,8 +168,24 @@ pkg parse_cert_pk(msg str) ?str:
  clen = read_u24_be(msg, 8)
  if clen != 32 || msg.len - 11 < clen + 2: return none
  elen = read_u16_be(msg, 11 + clen)
- if 11 + clen + 2 + elen != msg.len: return none
+ o = 11 + clen + 2
+ if elen != msg.len - o: return none
+ if !_cert_exts_ok(msg, o, msg.len): return none
  msg[11..11 + clen]
+
+_cert_exts_ok(b str, start, end uint) bool:
+ o = start
+ while o < end:
+  if end - o < 4: return false
+  eid = read_u16_be(b, o) as half
+  p = start
+  while p < o:
+   if read_u16_be(b, p) as half == eid: return false
+   p += 4 + read_u16_be(b, p + 2)
+  xl = read_u16_be(b, o + 2); o += 4
+  if xl > end - o: return false
+  o += xl
+ true
 
 /// Parses a TLS `ServerHello` single/multi-record or bare `0x02` handshake, returning
 /// `(version, cipher, selected_ver, key_share_group, session_id_len, is_hrr)`.
@@ -253,13 +269,8 @@ _parse_cert_body(b str, tls13 bool) ?uint:
   if tls13:
    if b.len - o < 2: return none
    el = read_u16_be(b, o); o += 2
-   if el > b.len - o: return none
-   ee = o + el
-   while o < ee:
-    if ee - o < 4: return none
-    xl = read_u16_be(b, o + 2); o += 4
-    if xl > ee - o: return none
-    o += xl
+   if el > b.len - o || !_cert_exts_ok(b, o, o + el): return none
+   o += el
  cnt
 
 struct _RecCursor: rec str, roff, fend, rem uint
@@ -325,12 +336,20 @@ _parse_cert_multi(rec str, tls13 bool) ?uint:
    el = c.read_u16()?
    if el > c.rem: return none
    erem = el
+   ext_c = c
+   seen_n uint = 0
    while erem > 0:
     if erem < 4: return none
-    _ = c.read_u16()?
+    eid = c.read_u16()?
     xl = c.read_u16()?
     erem -= 4
     if xl > erem || !c.skip(xl): return none
+    chk = ext_c
+    for _..seen_n:
+     peid = chk.read_u16()?
+     pxl = chk.read_u16()?
+     if peid == eid || !chk.skip(pxl): return none
+    seen_n++
     erem -= xl
  cnt
 

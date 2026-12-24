@@ -6,7 +6,7 @@ import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*
 _is_cs_reg(w bool, r uint) bool: r == RBX || (r >= R12 && r <= R15) || (w && (r == RDI || r == RSI))
 
 struct VecMatch: kind byte, fid, et, esz uint
-// kind: 1=get, 2=set, 3=push/push_byte, 4=pop, 5=at
+// kind: 1=get, 2=set, 3=push/push_byte, 4=pop, 5=at, 6=Buf.as_str
 
 _match_vec_method(g *XGen, eid uint, ex Expr, ei, ci ExprInfo) VecMatch:
  sm = g.sm
@@ -36,6 +36,8 @@ _match_vec_method(g *XGen, eid uint, ex Expr, ei, ci ExprInfo) VecMatch:
    return VecMatch{kind=5 fid=fid et=et esz=esz}
  if is_buf && mn == "push_byte" && f.par_n == 1:
   return VecMatch{kind=3 fid=fid et=T_U8 esz=1}
+ if is_buf && mn == "as_str" && f.par_n == 0 && f.ret == T_STR:
+  return VecMatch{kind=6 fid=fid et=T_STR esz=16}
  VecMatch{}
 
 // Returns `(reg, slot)` where `reg != 0` means live in `reg`, else saved at `slot`.
@@ -232,6 +234,12 @@ _emit_vec_push(g *XGen, ex Expr, ci ExprInfo, vm VecMatch) uses alloc mem:
  p = g.a.call_rel32(); g.a.mark_call(2, w); g.a.add_fix(FX_FN, p, vm.fid)
  g.a.patch_here(j_done); reset_tmp(g, m0)
 
+_emit_buf_as_str(g *XGen, ex Expr, ci ExprInfo, dst uint) uses alloc mem:
+ br,_=_eval_vec_recv(g,ex,ci,true,false); d=if dst!=0: dst else: alloc_tmp_ty(g,T_STR)
+ g.a.load(RCX,br,8,8); g.a.test_(RCX,RCX); j_empty=g.a.jcc_rel32(CC_E)
+ g.a.load(RAX,br,0,8); fp_addr(g,R10,d); g.a.store(R10,0,RAX,8); g.a.store(R10,8,RCX,8); j_done=g.a.jmp_rel32()
+ g.a.patch_here(j_empty); ro=intern_ro(g,""); x64_rt_linux.lea_ro(&g.a,RAX,ro); g.a.mov_ri64(RCX,0); fp_addr(g,R10,d)
+ g.a.store(R10,0,RAX,8); g.a.store(R10,8,RCX,8); g.a.patch_here(j_done); fp_addr(g,RAX,d)
 _emit_vec_pop(g *XGen, ex Expr, ei, ci ExprInfo, vm VecMatch, dst uint, br_none bool) uses alloc mem:
  m0 = g.tcur
  br, _ = _eval_vec_recv(g, ex, ci, true, false)
@@ -280,6 +288,7 @@ pkg try_inline_vec_call(g *XGen, eid uint, ex Expr, ei, ci ExprInfo, dst uint) b
  if vm.kind == 2 { _emit_vec_set(g, ex, ci, vm); return true }
  if vm.kind == 3 { _emit_vec_push(g, ex, ci, vm); return true }
  if vm.kind == 4 { _emit_vec_pop(g, ex, ei, ci, vm, dst, false); return true }
+ if vm.kind == 6 { _emit_buf_as_str(g, ex, ci, dst); return true }
  _emit_vec_at(g, ex, ei, ci, vm, dst, false); true
 
 pkg try_inline_vec_ropt(g *XGen, eid, dst uint, br_none bool) bool uses alloc mem:

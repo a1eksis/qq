@@ -117,7 +117,7 @@ _split_tail(s str,allow_frag bool) ?(uint,uint):
 pkg valid_target_chars(s str) bool: _split_tail(s,false)!=none
 
 /// Parses `http://host[:port][/path][?query]` or `https://...` (strips `#fragment`).
-/// Checks RFC 3986 path, query and fragment syntax. Rejects userinfo, empty hosts, `%00` and ports outside `1..=65535`.
+/// Checks RFC 3986 path, query and fragment syntax. Rejects userinfo, empty hosts, `%00` and numeric ports outside `1..=65535`.
 parse(s str) Url!badurl: (parse_target(s)?).0
 
 /// Also returns the original path and query before any fragment, preserving an explicit `?`.
@@ -155,10 +155,12 @@ parse_target(s str) (Url,str)!badurl:
  if k<n&&s[k]==':':
   k++; ps=k; pv=0
   while k<n&&'0'<=s[k]<='9':
-   pv=pv*10+((s[k]-'0') as uint); k++
-   if k-ps>5: fail badurl
-  if k==ps||pv==0||pv>65535: fail badurl
-  port=pv
+   d=(s[k]-'0') as uint
+   if pv>6553||(pv==6553&&d>5): fail badurl
+   pv=pv*10+d; k++
+  if k>ps:
+   if pv==0: fail badurl
+   port=pv
  if k<n&&!(s[k] in '/','?','#'): fail badurl
  tail=s[k..]
  qi,end=_split_tail(tail,true) else badurl
@@ -407,10 +409,10 @@ test "url parse, encode/decode, and query":
  assert(dp.as_str()=="plain_unres-09.~")
 
 test "url adversarial RFC 3986 hardening and path normalization":
- // Userinfo/authority confusion, multiple @, empty host, empty port, port overflow.
+ // Userinfo/authority confusion, multiple @, missing host, and invalid numeric ports.
  assert(_bad_url("http://good.com@evil.com/")&&_bad_url("http://a@b@evil.com/")&&_bad_url("http://@evil.com/"))
  assert(_bad_url("https://")&&_bad_url("http:///path")&&_bad_url("http://?q")&&_bad_url("http://#f"))
- assert(_bad_url("http://example.com:")&&_bad_url("http://[::1]:")&&_bad_url("http://example.com:999999")&&_bad_url("http://example.com:65536/a"))
+ assert(_bad_url("http://example.com:999999")&&_bad_url("http://example.com:65536/a"))
  // IPv6 bracket matching & trailing junk.
  assert(_bad_url("http://[]/")&&_bad_url("http://[::1]junk/a")&&_bad_url("http://[::1]:80x/")&&_bad_url("http://[[::1]]/"))
  // CRLF, NUL, tab, DEL, non-ASCII smuggling in scheme/host/path/query/fragment.

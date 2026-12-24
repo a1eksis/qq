@@ -16,21 +16,28 @@ _valid_host(s str, bare_v6 bool) bool:
   for c in s: if c == ':': return url.valid_ip_literal(s) && s[0] != 'v' && s[0] != 'V'
  false
 
-/// Validates a non-empty decimal TCP port in `1..=65535`.
-_valid_port(s str) bool:
- if s.len == 0 || s.len > 5: return false
+/// Validates an optional decimal TCP port in `1..=65535`.
+_valid_port(s str, allow_empty bool = false) bool:
+ if s.len == 0: return allow_empty
  v = 0
  for c in s:
   if c < '0' || c > '9': return false
-  v = v * 10 + ((c - '0') as uint)
- v >= 1 && v <= 65535
+  d = (c - '0') as uint
+  if v > 6553 || (v == 6553 && d > 5): return false
+  v = v * 10 + d
+ v > 0
 
 /// Validates an HTTP Host authority. CONNECT requires an explicit port.
 pkg valid(s str, require_port bool = false) bool:
- // A port ends in a digit. IP literals without a port end in a closing bracket.
- if s.len > 0 && str.is_digit(s[s.len - 1]):
-  if i = str.last_index_of_byte(s, ':'):
-   return _valid_port(s[i + 1..]) && _valid_host(s[..i], false)
+ if s.len == 0: return false
+ if s[0] == '[':
+  end = str.index_of_byte(s, ']') else return false
+  if !_valid_host(s[..end + 1], false): return false
+  if end + 1 == s.len: return !require_port
+  return s[end + 1] == ':' && _valid_port(s[end + 2..], !require_port)
+ if i = str.index_of_byte(s, ':'):
+  if str.index_of_byte(s[i + 1..], ':') != none || !_valid_host(s[..i], false): return false
+  return _valid_port(s[i + 1..], !require_port)
  !require_port && _valid_host(s, false)
 
 /// Connection hosts are separate from the port and may contain bare IPv6.
@@ -42,8 +49,9 @@ pkg valid_target(method, target str) bool: target_authority(method, target) != n
 
 // Splits a validated Host authority into `(host, port_num)` with default port `def_port` (`0` = none).
 _split_auth(s str, def_port uint) (str, uint):
- if s.len > 0 && str.is_digit(s[s.len - 1]):
-  if i = str.last_index_of_byte(s, ':'):
+ if i = str.last_index_of_byte(s, ':'):
+  if i + 1 == s.len: return (s[..i], def_port)
+  if str.is_digit(s[s.len - 1]):
    p = 0
    for c in s[i + 1..]: p = p * 10 + ((c - '0') as uint)
    return (s[..i], p)
@@ -87,6 +95,7 @@ pkg target_authority(method, target str) ?str:
 
 // An explicit Host must agree with an absolute/CONNECT target (case-insensitive host, canonical port).
 pkg matches_target(value, authority str, connect bool, def_port uint = 0) bool:
+ if connect && value.len > 0 && value[value.len - 1] == ':': return false
  if !valid(value): return false
  if authority.len == 0: return true
  if str.eq_ignore_ascii(value, authority): return true
@@ -134,10 +143,10 @@ pkg eval_keep_alive(raw const *str.Buf, hs const *vec.Vec<http.Header>, is_req b
    if hi - lo == 10 && str.eq_ignore_ascii(s[lo..hi], "keep-alive"): keep = true
  keep || !_is_http10_raw(raw, hs, is_req)
 
-test "Host authority grammar rejects empty hosts, bad ports, and encoded controls":
- for s in ["example.com", "example.com:80", "example.com:65535", "[::1]", "[::1]:8080", "[2001:db8::ffff:192.0.2.128]", "[v1.a:b]", "a%41.example", "a!$&'()*+,;=._~-"]:
+test "Host authority grammar accepts empty ports and rejects malformed ports":
+ for s in ["example.com", "example.com:", "example.com:80", "example.com:00000080", "example.com:65535", "[::1]", "[::1]:", "[::1]:8080", "[2001:db8::ffff:192.0.2.128]", "[v1.a:b]", "a%41.example", "a!$&'()*+,;=._~-"]:
   assert(valid(s))
- for s in ["", ":", ":80", "example.com:", "example.com:0", "example.com:65536", "example.com:999999", "a%00b", "a%0db", "a%0Ab", "a%7fb", "a%2fb", "evil.com@trusted.com", "a/b", "[bad", "a\\b", "host#frag", "host?q", "a b", "[::1]x", "::1", "host:abc", "host:1:2", "[1:2]", "[v.a]", "[v1.]", "[v1.a%41]", "a%", "a%4x"]:
+ for s in ["", ":", ":80", "example.com:0", "example.com:000000", "example.com:65536", "example.com:999999", "a%00b", "a%0db", "a%0Ab", "a%7fb", "a%2fb", "evil.com@trusted.com", "a/b", "[bad", "a\\b", "host#frag", "host?q", "a b", "[::1]x", "::1", "host:abc", "host:1:2", "[1:2]", "[v.a]", "[v1.]", "[v1.a%41]", "a%", "a%4x"]:
   assert(!valid(s))
  assert(endpoint("::1") && endpoint("[::1]") && endpoint("example.com") && endpoint("a%41.example"))
  for s in ["", ":", ":80", "example.com:80", "example.com:", "a/b", "a%00b", "a%0db", "a%0ab", "a%7fb", "a%2fb"]:
@@ -146,6 +155,7 @@ test "Host authority grammar rejects empty hosts, bad ports, and encoded control
 test "request-target validation enforces RFC 9112 forms":
  assert(valid_target("GET", "/") && valid_target("GET", "/a/b?x=1&y=2") && valid_target("GET", "http://example.com:80/a?b=1"))
  assert(valid_target("OPTIONS", "*") && valid_target("CONNECT", "example.com:443") && valid_target("CONNECT", "[::1]:443"))
+ assert(matches_target("example.com", "example.com:443", true) && !matches_target("example.com:", "example.com:443", true))
  for bad in ["", "//evil.com/a", "/a\\b", "/a#frag", "/a[0]", "/a]b", "/a b", "/a\x7f", "http://example.com/a#f", "ftp://example.com/", "relative", "*"]:
   assert(!valid_target("GET", bad))
  for bad in ["example.com", "example.com:65536", ":443", "[::1]", "[v1.a:443]", "[::1]:", "[::1]:80:81"]:

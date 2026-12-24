@@ -20,11 +20,39 @@ test "Host authority and URL host percent-escape validation":
   "http://a%7fb/", "http://a%7Fb/", "http://a%2fb/", "http://a%2Fb/", "http://a%1fb/",
   "http://a%20b/", "http://a%3fb/", "http://a%23b/", "http://a%40b/", "http://a%5cb/",
  ]: assert(_bad_url(bad))
- for bad_h in ["", ":", ":80", "example.com:", "example.com:0", "example.com:65536",
+ for bad_h in ["", ":", ":80", "example.com:0", "example.com:65536",
   "a%00b", "a%0db", "a%0ab", "a%7fb", "a%2fb", "a%20b", "a%5cb"]:
   raw_h = f"GET / HTTP/1.1\r\nHost: {bad_h}\r\n\r\n"
   assert(_parse_req_err(raw_h.as_str(), 64) == 1)
  u = url.parse("http://a%41b.example/")?; assert(u.host == "a%41b.example")
+
+test "URL empty and zero-padded ports normalize to the scheme default":
+ a = url.parse("http://EXAMPLE.com:/%7esmith/home.html")?
+ b = url.parse("http://example.com:00000080/")?
+ c = url.parse("https://example.com:00000443/")?
+ ip = url.parse("http://[::1]:/")?
+ assert(a.host == "EXAMPLE.com" && a.port == 80 && a.path == "/%7esmith/home.html")
+ assert(b.port == 80 && c.port == 443 && ip.host == "::1" && ip.port == 80)
+ for bad in ["http://example.com:0/", "http://example.com:000000/", "http://example.com:65536/", "http://example.com:0000065536/"]:
+  assert(_bad_url(bad))
+
+test "HTTP Host accepts normalized empty and zero-padded ports":
+ for req in [
+  "GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n",
+  "GET http://example.com:/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+  "GET http://example.com:00000080/ HTTP/1.1\r\nHost: EXAMPLE.com:\r\n\r\n",
+  "GET http://[::1]:/ HTTP/1.1\r\nHost: [::1]\r\n\r\n",
+  "GET https://example.com:00000443/ HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+  "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+ ]:
+  assert(_parse_req_err(req, 0) == 0)
+ for req in [
+  "GET / HTTP/1.1\r\nHost: example.com:000000\r\n\r\n",
+  "GET http://example.com:00000080/ HTTP/1.1\r\nHost: example.com:65536\r\n\r\n",
+  "CONNECT example.com: HTTP/1.1\r\nHost: example.com:\r\n\r\n",
+  "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:\r\n\r\n",
+ ]:
+  assert(_parse_req_err(req, 0) == 1)
 
 test "URL normalize_path relative depth and encoded dot/slash segments":
  assert(url.normalize_path("a/../../../secret").as_str() == "secret")

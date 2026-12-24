@@ -986,13 +986,11 @@ def build_http_url_deterministic() -> List[Case]:
         ("empty", b""),
         ("colon_only", b":"),
         ("port_only", b":80"),
-        ("empty_port", b"example.com:"),
         ("port_zero", b"example.com:0"),
         ("port_65536", b"example.com:65536"),
         ("port_overflow", b"example.com:999999"),
         ("port_alpha", b"example.com:80a"),
         ("port_sign", b"example.com:+80"),
-        ("ipv6_empty_port", b"[::1]:"),
         ("ipv6_port_65536", b"[::1]:65536"),
         ("ipv6_unclosed", b"[::1"),
         ("ipv6_empty_brackets", b"[]"),
@@ -1027,12 +1025,16 @@ def build_http_url_deterministic() -> List[Case]:
         add_req(f"bad_host_{name}", b"GET / HTTP/1.1\r\nHost: " + h + b"\r\n\r\n", "BAD", "host_validation")
         cases.append(Case(f"host_diff_bad_{name}", OP_HOST_DIFF, h, "ALL_REJECT", "host_diff"))
 
+    # An optional empty port takes the scheme default (RFC 9110 section 4.2.3).
     good_hosts = [
         ("domain", b"example.com"),
+        ("empty_port", b"example.com:"),
         ("domain_port", b"example.com:80"),
+        ("padded_port", b"example.com:00000080"),
         ("domain_maxport", b"example.com:65535"),
         ("ipv4", b"127.0.0.1:8080"),
         ("ipv6_lo", b"[::1]"),
+        ("ipv6_empty_port", b"[::1]:"),
         ("ipv6_lo_port", b"[::1]:443"),
         ("ipv6_mapped", b"[::ffff:127.0.0.1]"),
         ("ipv6_full", b"[2001:db8::ffff:192.0.2.128]:8443"),
@@ -1045,13 +1047,11 @@ def build_http_url_deterministic() -> List[Case]:
         cases.append(Case(f"host_diff_good_{name}", OP_HOST_DIFF, h, "ALL_ACCEPT", "host_diff"))
 
     # Adversarial Host/Port normalization and authority confusion probes
-    add_req(
-        "host_port_leading_zero",
-        b"GET / HTTP/1.1\r\nHost: example.com:00080\r\n\r\n",
-        "PROBE_PORT_LZ",
-        "authority_confusion",
-        note="Leading zeros in Host port (e.g. :00080) may diverge from strict RFC or proxy parsers",
-    )
+    # CONNECT authority-form requires an explicit, nonempty port (RFC 9110 section 9.3.6).
+    add_req("connect_empty_port", b"CONNECT example.com: HTTP/1.1\r\nHost: example.com:\r\n\r\n",
+            "BAD", "host_validation")
+    add_req("connect_explicit_port", b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            "OK", "host_validation")
     add_req(
         "host_pct_colon",
         b"GET / HTTP/1.1\r\nHost: example.com%3a80\r\n\r\n",
@@ -1316,13 +1316,17 @@ def build_http_url_deterministic() -> List[Case]:
         ("ipv6_bad_lead0_v4", b"http://[::ffff:01.2.3.4]/"),
         ("port_0", b"http://example.com:0/"),
         ("port_65536", b"http://example.com:65536/"),
-        ("port_empty", b"http://example.com:/"),
+        ("padded_zero", b"http://example.com:000000/"),
+        ("padded_overflow", b"http://example.com:00065536/"),
     ]
     for name, u in url_bad:
         cases.append(Case(f"url_bad_{name}", OP_URL_PARSE, u, "BAD", "url_parse"))
 
     url_probes = [
-        ("port_lz", b"http://example.com:00080/a", "PROBE_URL_PORT_LZ"),
+        ("port_empty", b"http://example.com:/", "OK_PORT=80"),
+        ("ipv6_port_empty", b"https://[::1]:/", "OK_PORT=443"),
+        ("port_lz", b"http://example.com:00080/a", "OK_PORT=80"),
+        ("port_lz_nondefault", b"http://example.com:00000443/a", "OK_PORT=443"),
         ("unsafe_bracket_path", b"http://example.com/a[0]", "PROBE_URL_UNSAFE_CHAR"),
         ("unsafe_quote_path", b"http://example.com/a\"b", "PROBE_URL_UNSAFE_CHAR"),
         ("unsafe_lt_path", b"http://example.com/a<b", "PROBE_URL_UNSAFE_CHAR"),
@@ -1978,6 +1982,12 @@ def evaluate_http_url(cases: Sequence[Case], results: Dict[int, Tuple[int, str]]
                     "http_url", "host_differential", c.tag, c.op,
                     "Host authority differential between parse_req_buf, url.parse_target, and request_ordered",
                     raw_res, "req==url==ord", _preview(c.payload),
+                ))
+        elif c.expect.startswith("OK_PORT="):
+            if st != "OK" or kv.get("pt") != c.expect.split("=", 1)[1]:
+                findings.append(Finding(
+                    "http_url", c.category, c.tag, c.op,
+                    "URL port normalization mismatch", raw_res, c.expect, _preview(c.payload),
                 ))
         elif c.expect.startswith("OK_KA="):
             want_ka = c.expect.split("=", 1)[1]

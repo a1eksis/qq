@@ -1,7 +1,7 @@
 /// Forward monotone worklist dataflow solver for the 12-op Safety CFG IR.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*; import scfg_proj.*; import scfg_call.*
-import safety_flags; import safety_util; import std/vec
+import safety_flags; import safety_util; import scfg_temp_receiver; import std/vec
 
 /// Per-function solve result with bounded worklist iteration stats and shadow findings.
 struct ScfgSolveRes:
@@ -185,7 +185,10 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
     emit_diag(out, SC_DIAG_ALIAS_MUT as byte, cfg.fn_id, ak, op.span, op.span, op.span)
    if ak!=NO { st.invalidate_deps_on(ak, op.span); st.kill_splits_touching(ak) }
    if bk!=NO { st.invalidate_deps_on(bk, op.span); st.kill_splits_touching(bk) }
-  SC_CALL: transfer_call(sm, cfg, st, sum, op, emit, out)
+  SC_CALL:
+   if emit && st.trust_depth==0 && scfg_temp_receiver.unplanned(sm,sum,op):
+    emit_diag(out, SC_DIAG_TEMP_RECEIVER as byte, cfg.fn_id, place_key(cfg,op.place), op.span, op.span, op.span)
+   transfer_call(sm, cfg, st, sum, op, emit, out)
   SC_CLOSE: transfer_close(sm, cfg, st, op, emit, out)
   SC_DROP:
    if op.place!=NO:

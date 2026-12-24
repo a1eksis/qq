@@ -1,0 +1,39 @@
+/// Temporary receiver calls require an executable cleanup plan.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*
+import scfg_call_util.*; import drop_plan
+
+_projection_source(sm *Sema, id uint) uint:
+ // Only identity casts preserve the cleanup owner across both lowering paths.
+ while id<sm.ctx.exprs.len:
+  ex=sm.ctx.exprs[id]
+  if ex.kind==EK_TRY: id=ex.a
+  elif ex.kind==EK_CAST && sm.einfo[id].ty==sm.einfo[ex.b].ty: id=ex.b
+  else: break
+ id
+
+_temporary_root(sm *Sema, id uint) uint:
+ while id<sm.ctx.exprs.len:
+  source=_projection_source(sm,id); ex=sm.ctx.exprs[source]
+  if source<sm.einfo.len && is_owns_ty(sm,sm.einfo[source].ty) && ex.kind in EK_CALL,EK_ARRAY,EK_STRUCT,EK_FSTR,EK_IF,EK_MATCH,EK_TRUST,EK_CATCH,EK_COALESCE: return id
+  if ex.kind==EK_FIELD && ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_STRUCT: id=ex.a
+  elif ex.kind==EK_INDEX && ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && (sm.tys[sm.einfo[ex.a].ty].kind==K_ARRAY || sm.vec_buf_elem(sm.einfo[ex.a].ty)!=NO): id=ex.a
+  else: return NO
+ NO
+
+unplanned(sm *Sema, sum const *ScfgSum, op ScfgOp) bool:
+ if op.subkind!=0 || (op.flags & 1)!=0: return false
+ eid=op.origin_expr
+ if eid>=sm.ctx.exprs.len || sm.ctx.exprs[eid].kind!=EK_CALL: return false
+ ce=sm.ctx.exprs[eid].a
+ if ce>=sm.einfo.len: return false
+ ei=sm.einfo[ce]
+ if !(ei.rk==RK_METHOD && ei.r2==0) && !(eid<sm.einfo.len && sm.einfo[eid].rk==RK_PUSH_FSTR): return false
+ recv=call_receiver_expr(sm,op)
+ if recv==NO: return false
+ owner=_temporary_root(sm,recv)
+ if owner==NO: return false
+ // The solver's temporary drops describe lifetimes. Code generation uses this plan.
+ if drop_plan.has_temp(sm,owner) || (sm.ctx.exprs[owner].kind==EK_FSTR && sm.einfo[owner].r3!=0): return false
+ effects=call_summary(sm,sum,eid); fid=resolved_callee_fid(sm,eid)
+ stores=fid<sum.store_n.len && sum.store_n[fid]!=0
+ ((effects.mut_p | effects.scalar_mut | effects.close_p) & 1)!=0 || stores

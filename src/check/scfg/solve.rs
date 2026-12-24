@@ -10,6 +10,9 @@ mod assign;
 mod copy;
 mod storage;
 mod join;
+mod temp_receiver;
+#[cfg(test)]
+mod temp_receiver_tests;
 pub(crate) use solve_run::{diag_code, diag_msg, solve_cfg};
 use call::{prop_slot, transfer_call};
 use helpers::*;
@@ -70,6 +73,7 @@ pub(crate) const DIAG_UNINIT_TAKE: u8 = 11;
 pub(crate) const DIAG_NON_SEND: u8 = 12;
 pub(crate) const DIAG_ALIAS_MUT: u8 = 13;
 pub(crate) const DIAG_CELL_VIEW: u8 = 14;
+pub(crate) const DIAG_TEMP_RECEIVER: u8 = 15;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Diag {
     pub kind: u8,
@@ -370,7 +374,12 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             if overlap(a, b) && emit_it && st.trust == 0 { emit(out, diag(DIAG_ALIAS_MUT, cfg, a, op.span, op.span, op.span)); }
             st.inval(a, op.span, false); st.kill_splits(a); st.inval(b, op.span, false); st.kill_splits(b);
         }
-        SC_CALL => transfer_call(c, cfg, st, facts, sum, op, emit_it, out),
+        SC_CALL => {
+            if emit_it && st.trust == 0 && temp_receiver::unplanned(c, facts, sum, op) {
+                emit(out, diag(DIAG_TEMP_RECEIVER, cfg, place_key(cfg, op.place), op.span, op.span, op.span));
+            }
+            transfer_call(c, cfg, st, facts, sum, op, emit_it, out);
+        }
         SC_CLOSE => projection::close(c, cfg, st, facts, op, emit_it, out),
         SC_DROP => projection::drop_value(cfg, st, op, emit_it, out),
         SC_UNINIT => {

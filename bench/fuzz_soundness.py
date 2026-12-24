@@ -151,7 +151,7 @@ def _run_cmd(
 #   full-grammar AST/statement synthesizer AND structured adversarial feature
 #   mixers covering every required construct:
 #     - Nested structs & mixed owner+view structs (`Buf`, `Vec<uint>`, `Vec<str>`,
-#       `mem.Arena`, `Cell<str>`, `Cell<uint>`, `OwnedStrMap`, `StrMap`, `?str`,
+#       `mem.Arena`, `Cell<uint>`, `Cell<str.Buf>`, `OwnedStrMap`, `StrMap`, `?str`,
 #       `?Buf`, `str[2]`, `byte[4]`)
 #     - Pointer aliases (`p = &x`, `q = &p.f`), mutable params (`use`), helper
 #       functions returning views/owners, closures (`Fn`, `OwnedFn`), `iface`
@@ -191,7 +191,6 @@ struct FzOuter:
 struct FzMix:
  b str.Buf
  vs Vec<str>
- cs cell.Cell<str>
  cu cell.Cell<uint>
  opt_s ?str
  opt_b ?str.Buf
@@ -288,7 +287,8 @@ _fz_call_fp_s(f fn(str) str, s str) str: f(s)
 _fz_call_fp_m(f fn(*str.Buf), b *str.Buf) uses alloc: f(b)
 _fz_read_iface(r FzReader) uint: _fz_touch_str(r.fz_peek()) + r.fz_score()
 _fz_mut_iface(m FzMut) uint uses alloc: m.fz_mutate()
-_fz_swap_cells(a const *cell.Cell<str>, b const *cell.Cell<str>): a.swap(b)
+_fz_swap_cells_u(a const *cell.Cell<uint>, b const *cell.Cell<uint>): a.swap(b)
+_fz_swap_cells_b(a const *cell.Cell<str.Buf>, b const *cell.Cell<str.Buf>): a.swap(b)
 _fz_pair_str(a, b str) (str, str): (a, b)
 _fz_wrap_view(s str, tag uint) FzView: FzView{=s alt="lit" tag=tag}
 _fz_buf_view(b const *str.Buf) str: b.as_str()
@@ -304,10 +304,10 @@ _fz_rebind_buf(dst *str.Buf, k uint) uses alloc:
 @dataclass
 class VarInfo:
     name: str
-    ty: str  # "buf" | "vec_u" | "vec_s" | "arena" | "cell_s" | "cell_u" | "omap" | "smap"
+    ty: str  # "buf" | "vec_u" | "vec_s" | "arena" | "cell_b" | "cell_u" | "omap" | "smap"
              # | "str" | "opt_s" | "opt_b" | "str2" | "byte4" | "inner" | "outer" | "view"
-             # | "item" | "uint" | "p_buf" | "cp_buf" | "p_inner" | "p_outer" | "p_cell_s"
-             # | "fn_s" | "ofn" | "iface_r" | "iface_m" | "cbytes"
+             # | "item" | "uint" | "p_buf" | "cp_buf" | "p_inner" | "p_outer" | "p_cell_u"
+             # | "p_cell_b" | "fn_s" | "ofn" | "iface_r" | "iface_m" | "cbytes"
     live: bool = True
     is_param: bool = False
     is_const: bool = False
@@ -392,10 +392,6 @@ class GrammarProgramBuilder:
         for v in self.by_ty("view"):
             cands.append(f"{v.name}.s")
             cands.append(f"{v.name}.alt")
-        for v in self.by_ty("cell_s"):
-            cands.append(f"{v.name}.get()")
-        for v in self.by_ty("p_cell_s"):
-            cands.append(f"{v.name}.get()")
         for v in self.by_ty("opt_s"):
             cands.append(f"({v.name} ?? \"fallback\")")
         for v in self.by_ty("str2"):
@@ -441,7 +437,7 @@ class GrammarProgramBuilder:
             self.add_var(bn, "buf")
 
         pool = [
-            "vec_u", "vec_s", "arena", "cell_s", "cell_u", "omap", "smap",
+            "vec_u", "vec_s", "arena", "cell_b", "cell_u", "omap", "smap",
             "inner", "outer", "opt_s", "opt_b", "str2", "byte4", "view", "item",
             "box_b", "box_s",
         ]
@@ -470,11 +466,10 @@ class GrammarProgramBuilder:
             n = self.fresh("ar")
             self.emit(f"{n} = mem.arena_new({self.rng.choice([32, 64, 128])})", indent)
             return self.add_var(n, "arena")
-        if kind == "cell_s":
-            n = self.fresh("cs")
-            s = self.expr_str()
-            self.emit(f"{n} = cell.new({s})", indent)
-            return self.add_var(n, "cell_s")
+        if kind == "cell_b":
+            n = self.fresh("cb")
+            self.emit(f"{n} = cell.new({self.expr_buf_owner()})", indent)
+            return self.add_var(n, "cell_b")
         if kind == "cell_u":
             n = self.fresh("cu")
             self.emit(f"{n} = cell.new({self.rng.randint(1, 50)} as uint)", indent)
@@ -579,7 +574,7 @@ class GrammarProgramBuilder:
             if register_var:
                 self.add_var(n, "str")
         elif op == "ptr_alias":
-            cands = self.by_ty("buf", "inner", "outer", "cell_s")
+            cands = self.by_ty("buf", "inner", "outer", "cell_u", "cell_b")
             v = self.pick(cands)
             if v is None:
                 return False
@@ -621,11 +616,16 @@ class GrammarProgramBuilder:
                     self.emit(f"{n} *str.Buf = &{v.name}.inn.b", indent)
                     if register_var:
                         self.add_var(n, "p_buf")
-            elif v.ty == "cell_s":
-                n = self.fresh("pc")
-                self.emit(f"{n} const *cell.Cell<str> = &{v.name}", indent)
+            elif v.ty == "cell_u":
+                n = self.fresh("pcu")
+                self.emit(f"{n} const *cell.Cell<uint> = &{v.name}", indent)
                 if register_var:
-                    self.add_var(n, "p_cell_s", is_const=True)
+                    self.add_var(n, "p_cell_u", is_const=True)
+            elif v.ty == "cell_b":
+                n = self.fresh("pcb")
+                self.emit(f"{n} const *cell.Cell<str.Buf> = &{v.name}", indent)
+                if register_var:
+                    self.add_var(n, "p_cell_b", is_const=True)
         elif op == "cbytes_cast":
             ba = self.pick(self.by_ty("byte4"))
             out = self.pick(self.by_ty("outer"))
@@ -682,16 +682,29 @@ class GrammarProgramBuilder:
                 if register_var:
                     self.add_var(n, "iface_r")
         elif op == "cell_alias":
-            cs_list = self.by_ty("cell_s")
-            if len(cs_list) >= 2:
-                a, b = self.rng.sample(cs_list, 2)
+            cb_list = self.by_ty("cell_b")
+            cu_list = self.by_ty("cell_u")
+            if len(cb_list) >= 2:
+                a, b = self.rng.sample(cb_list, 2)
                 if self.rng.random() < 0.5:
                     self.emit(f"{a.name}.swap(&{b.name})", indent)
                 else:
-                    self.emit(f"_fz_swap_cells(&{a.name}, &{b.name})", indent)
-            elif len(cs_list) == 1:
-                a = cs_list[0]
-                self.emit(f"{a.name}.set({self.expr_str()})", indent)
+                    self.emit(f"_fz_swap_cells_b(&{a.name}, &{b.name})", indent)
+            elif len(cu_list) >= 2:
+                a, b = self.rng.sample(cu_list, 2)
+                if self.rng.random() < 0.5:
+                    self.emit(f"{a.name}.swap(&{b.name})", indent)
+                else:
+                    self.emit(f"_fz_swap_cells_u(&{a.name}, &{b.name})", indent)
+            elif len(cb_list) == 1:
+                a = cb_list[0]
+                n = self.fresh("oldb")
+                self.emit(f"{n} = {a.name}.replace({self.expr_buf_owner()})", indent)
+                if register_var:
+                    self.add_var(n, "buf")
+            elif len(cu_list) == 1:
+                a = cu_list[0]
+                self.emit(f"{a.name}.set({self.rng.randint(1, 99)} as uint)", indent)
         elif op == "fn_ptr":
             s = self.expr_str()
             n = self.fresh("fps")
@@ -703,7 +716,7 @@ class GrammarProgramBuilder:
 
     def emit_mutation(self, indent: int = 1) -> None:
         cands = self.by_ty(
-            "buf", "p_buf", "vec_u", "vec_s", "arena", "cell_s", "p_cell_s",
+            "buf", "p_buf", "vec_u", "vec_s", "arena", "cell_u", "p_cell_u", "cell_b", "p_cell_b",
             "omap", "smap", "inner", "p_inner", "outer", "p_outer",
             "byte4", "str2", "iface_m", "opt_b", "view", "str", "box_b", "box_s",
         )
@@ -775,13 +788,20 @@ class GrammarProgramBuilder:
                 v.live = False
             else:
                 self.emit(f"{v.name} = mem.arena_new(64)", indent)
-        elif v.ty in ("cell_s", "p_cell_s"):
-            cs_list = self.by_ty("cell_s")
-            if cs_list and self.rng.random() < 0.5:
-                other = self.rng.choice(cs_list)
+        elif v.ty in ("cell_u", "p_cell_u"):
+            cu_list = self.by_ty("cell_u")
+            if cu_list and self.rng.random() < 0.5:
+                other = self.rng.choice(cu_list)
                 self.emit(f"{v.name}.swap(&{other.name})", indent)
             else:
-                self.emit(f"{v.name}.set({self.expr_str()})", indent)
+                self.emit(f"{v.name}.set({self.rng.randint(1, 99)} as uint)", indent)
+        elif v.ty in ("cell_b", "p_cell_b"):
+            cb_list = self.by_ty("cell_b")
+            if cb_list and self.rng.random() < 0.5:
+                other = self.rng.choice(cb_list)
+                self.emit(f"{v.name}.swap(&{other.name})", indent)
+            else:
+                self.emit(f"_ = {v.name}.replace({self.expr_buf_owner()})", indent)
         elif v.ty == "omap":
             ch = self.rng.randint(0, 2)
             if ch == 0:
@@ -855,7 +875,7 @@ class GrammarProgramBuilder:
 
     def emit_read(self, indent: int = 1) -> None:
         cands = self.by_ty(
-            "str", "cbytes", "view", "cell_s", "p_cell_s", "opt_s", "opt_b",
+            "str", "cbytes", "view", "cell_u", "p_cell_u", "cell_b", "p_cell_b", "opt_s", "opt_b",
             "str2", "vec_s", "vec_u", "omap", "smap", "fn_s", "ofn",
             "iface_r", "item", "inner", "outer", "buf", "p_buf", "cp_buf",
             "box_b", "box_s",
@@ -872,8 +892,12 @@ class GrammarProgramBuilder:
                 self.emit(f"if true {{ with({v.name}); acc += _fz_touch_str(s) + _fz_touch_str(alt) + tag }}", indent)
             else:
                 self.emit(f"acc += _fz_touch_str({v.name}.s) + _fz_touch_str({v.name}.alt)", indent)
-        elif v.ty in ("cell_s", "p_cell_s"):
-            self.emit(f"acc += _fz_touch_str({v.name}.get())", indent)
+        elif v.ty in ("cell_u", "p_cell_u"):
+            self.emit(f"acc += {v.name}.get()", indent)
+        elif v.ty in ("cell_b", "p_cell_b"):
+            rn = self.fresh("cbv")
+            self.emit(f"{rn} = {v.name}.replace({self.expr_buf_owner()})", indent)
+            self.emit(f"acc += _fz_touch_str({rn}.as_str())", indent)
         elif v.ty == "opt_s":
             if self.rng.random() < 0.5:
                 xn = self.fresh("x")
@@ -951,7 +975,7 @@ class GrammarProgramBuilder:
             self.emit(f" {wc} += 1", indent)
             self.emit_step(indent + 1, allow_ctrl=False)
         elif kind == "defer_blk":
-            s_cands = self.by_ty("str", "cbytes", "view", "cell_s")
+            s_cands = self.by_ty("str", "cbytes", "view", "cell_u")
             if s_cands and self.rng.random() < 0.65:
                 sv = self.rng.choice(s_cands)
                 if sv.ty == "str":
@@ -960,8 +984,8 @@ class GrammarProgramBuilder:
                     self.emit(f"defer {{ _ = _fz_touch_bytes({sv.name}) }}", indent)
                 elif sv.ty == "view":
                     self.emit(f"defer {{ _ = _fz_touch_str({sv.name}.s) }}", indent)
-                elif sv.ty == "cell_s":
-                    self.emit(f"defer {{ _ = _fz_touch_str({sv.name}.get()) }}", indent)
+                elif sv.ty == "cell_u":
+                    self.emit(f"defer {{ _ = {sv.name}.get() }}", indent)
             else:
                 b = self.pick(self.by_ty("buf"))
                 if b is not None:
@@ -1054,7 +1078,7 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
                 " c2 = cell.new(b2.as_str())",
                 " p1 const *cell.Cell<str> = &c1",
                 " p2 const *cell.Cell<str> = &c2",
-                " _fz_swap_cells(p1, p2)",
+                " p1.swap(p2)",
                 " if true: _fz_bump_buf(&b)" if rng.random() < 0.5 else " _fz_bump_buf(&b2)",
                 " acc += _fz_touch_str(p1.get()) + _fz_touch_str(p2.get())",
             ]
@@ -2099,29 +2123,36 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
     if fam_idx == 20:
         # Family 20: const *Enum match payload borrows, owner mutation during arms, helper aliasing, and defer
         mode = rng.randint(0, 4)
-        helper = (
-            f"enum FzEBox_{s}:\n"
-            f" B(box.Box<str.Buf>)\n"
-            f" C(cell.Cell<str>)\n"
-            f" N\n"
-            f"_fz_e_alias_{s}(pe const *FzItem, dst *FzItem) uint uses alloc:\n"
-            f" match pe:\n"
-            f"  .Own(b):\n"
-            f"   sv = b.as_str()\n"
-            f"   *dst = FzItem.Empty\n"
-            f"   _fz_touch_str(sv)\n"
-            f"  _: 0\n"
-        )
-        if mode == 3:
-            helper += (
-                f"_fz_e_store_{s}(pe const *FzItem, out *str):\n"
-                f" match pe:\n"
-                f"  .Own(b): *out = b.as_str()\n"
-                f"  .Both(_, b): *out = b.as_str()\n"
-                f"  .View(v): *out = v\n"
-                f"  .Pair(pa, _): *out = pa[0]\n"
-                f"  .Empty: *out = \"\"\n"
+        if mode == 4:
+            helper = (
+                f"enum FzEBox_{s}:\n"
+                f" B(box.Box<str.Buf>)\n"
+                f" C(cell.Cell<str>)\n"
+                f" N\n"
             )
+        else:
+            helper = (
+                f"enum FzEBox_{s}:\n"
+                f" B(box.Box<str.Buf>)\n"
+                f" N\n"
+                f"_fz_e_alias_{s}(pe const *FzItem, dst *FzItem) uint uses alloc:\n"
+                f" match pe:\n"
+                f"  .Own(b):\n"
+                f"   sv = b.as_str()\n"
+                f"   *dst = FzItem.Empty\n"
+                f"   _fz_touch_str(sv)\n"
+                f"  _: 0\n"
+            )
+            if mode == 3:
+                helper += (
+                    f"_fz_e_store_{s}(pe const *FzItem, out *str):\n"
+                    f" match pe:\n"
+                    f"  .Own(b): *out = b.as_str()\n"
+                    f"  .Both(_, b): *out = b.as_str()\n"
+                    f"  .View(v): *out = v\n"
+                    f"  .Pair(pa, _): *out = pa[0]\n"
+                    f"  .Empty: *out = \"\"\n"
+                )
         body = [f"_entry_{s}() uint uses alloc:", " acc = 0"]
         if mode == 0:
             body += [
@@ -2411,14 +2442,15 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
     if fam_idx == 24:
         # Family 24: Value-receiver methods storing or passing self borrows into out-params and callbacks
         mode = rng.randint(0, 5)
+        out_kind = rng.randint(0, 3) if mode == 3 else 0
         helper = (
             f"struct FzWrap_{s}: b str.Buf\n"
             f"FzWrap_{s}.with_str(f Fn(str)): f(b.as_str())\n"
             f"FzWrap_{s}.export_str(out *str): *out = b.as_str()\n"
             f"FzWrap_{s}.export_vec(out *Vec<str>) uses alloc: out.push(b.as_str())\n"
             f"FzWrap_{s}.export_sl(out []str): out[0] = b.as_str()\n"
-            f"FzWrap_{s}.export_cell(out const *cell.Cell<str>): out.set(b.as_str())\n"
-            f"struct FzCbBox_{s}: f Fn(str)\n"
+            + (f"FzWrap_{s}.export_cell(out const *cell.Cell<str>): out.set(b.as_str())\n" if (mode == 3 and out_kind == 3) else "")
+            + f"struct FzCbBox_{s}: f Fn(str)\n"
             f"FzWrap_{s}.with_box(cb FzCbBox_{s}): cb.f(b.as_str())\n"
             f"struct FzBoxWrap_{s}: bx box.Box<str.Buf>\n"
             f"FzBoxWrap_{s}.with_str(f Fn(str)): f(bx.as_ref().as_str())\n"
@@ -2462,7 +2494,6 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
                 " acc += _fz_touch_str(saved)",
             ]
         elif mode == 3:
-            out_kind = rng.randint(0, 3)
             body += [f" w = FzWrap_{s}{{b=_fz_mk_buf(2)}}"]
             if out_kind == 0:
                 body += [

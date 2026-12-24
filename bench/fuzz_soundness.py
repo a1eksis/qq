@@ -2298,7 +2298,7 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
             " ar.close()",
             " acc += 1",
         ])
-        body = [f"_entry_{s}() uint uses alloc mem:", " acc = 0", " ar = mem.arena_new(256)"]
+        body = [f"_entry_{s}() uint uses alloc:", " acc = 0", " ar = mem.arena_new(256)"]
         if mode == 0:
             body += [
                 " s0 = ar.dup(\"hello_bytes_reader_0123456789\") ?? \"\"",
@@ -2329,7 +2329,7 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
                 " s0 = ar.dup(\"<a>hello_xml_payload</a>\") ?? \"\"",
                 " sc = xml.scanner(s0)",
                 reset_op,
-                " tok = sc.next() !_: xml.Tok{kind=xml.TokKind.eof}",
+                " tok = sc.next() !_: return acc",
                 " acc += _fz_touch_str(tok.name) + _fz_touch_str(tok.raw)",
             ]
         elif mode == 3:
@@ -2669,8 +2669,6 @@ def generate_program(seed: int) -> GeneratedProgram:
         extra_imp += PARSER_PRELUDE
     if family in MT_FAMILIES:
         main_eff = "alloc io sync panic"
-    elif family in PARSER_FAMILIES:
-        main_eff = "alloc mem"
     else:
         main_eff = "alloc"
     full_code = (

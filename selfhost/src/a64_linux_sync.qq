@@ -16,7 +16,6 @@ _ldar32(a *Asm, rt, rn uint) uses alloc: a.emit(0x88dffc00 | (rn << 5) | rt)
 _stlr32(a *Asm, rt, rn uint) uses alloc: a.emit(0x889ffc00 | (rn << 5) | rt)
 _ldaxr32(a *Asm, rt, rn uint) uses alloc: a.emit(0x885ffc00 | (rn << 5) | rt)
 _stlxr32(a *Asm, rs, rt, rn uint) uses alloc: a.emit(0x8800fc00 | (rs << 16) | (rn << 5) | rt)
-_clrex(a *Asm) uses alloc: a.emit(0xd5033f5f)
 
 _futex_sys(a *Asm, uaddr_r, op, val_r uint, val_imm bool) uses alloc:
  a.mov_reg(0, uaddr_r); a.movz(1, op, 0)
@@ -42,7 +41,7 @@ _emit_mu_lock(a *Asm) uint uses alloc:
  _ldaxr32(a, 11, 9); j_cont = a.reserve()
  _stlxr32(a, 12, 10, 9); a.cbnz(12, (cas_lp as int) - (a.pos() as int))
  a.ret()
- a.patch_cbnz_here(j_cont, 11); _clrex(a)
+ a.patch_cbnz_here(j_cont, 11); a.clrex()
  a.cmp_imm(11, 2); j_wait = a.reserve()
  xchg_lp = a.pos()
  a.movz(10, 2, 0)
@@ -209,7 +208,7 @@ _sipround(a *Asm, v0, v1, v2, v3 uint) uses alloc:
 
 /// Keyed SipHash-1-3 PRF over atomic counter `[X9+24]` using 128-bit secret `[X9+8..24]`. Returns non-zero in X0.
 _emit_hs_prf(a *Asm) uses alloc:
- a.add_imm(10, 9, 24); a.movz(11, 1, 0); a.ldaddal(11, 4, 10); a.add_imm(4, 4, 1)
+ a.add_imm(10, 9, 24); a.movz(11, 1, 0); a64_atomic.fetch(a, 11, 4, 10); a.add_imm(4, 4, 1)
  a.ldp_off(5, 6, 9, 8)
  a.mov_imm64(0, 0x736f_6d65_7073_6575); a.eor(0, 0, 5)
  a.mov_imm64(1, 0x646f_7261_6e64_6f6d); a.eor(1, 1, 6)
@@ -226,7 +225,7 @@ _emit_hs_prf(a *Asm) uses alloc:
 emit_hash_seed_linux(a *Asm, hs_off, trap_pos uint) uint uses alloc:
  p = a.pos()
  emit_glob_addr(a, 9, hs_off); a.ldar(10, 9); a.cmp_imm(10, 2); j_ready = a.reserve()
- a.movz(10, 0, 0); a.movz(11, 1, 0); a.casal(10, 11, 9); j_spin = a.reserve()
+ a.movz(10, 0, 0); a.movz(11, 1, 0); a64_atomic.cas(a, 10, 11, 9); j_spin = a.reserve()
  a.sub_imm(SP, SP, 16); a.mov_sp(10, SP); a.movz(11, 16, 0)
  lp = a.pos()
  a.mov_reg(0, 10); a.mov_reg(1, 11); a.movz(2, 0, 0); svc(a, SYS_GETRANDOM)
@@ -244,7 +243,7 @@ emit_hash_seed_linux(a *Asm, hs_off, trap_pos uint) uint uses alloc:
 emit_hash_seed_macos(a *Asm, imps *Vec<str>, hs_off, trap_pos uint) uint uses alloc:
  p = a.pos()
  emit_glob_addr(a, 9, hs_off); a.ldar(10, 9); a.cmp_imm(10, 2); j_ready = a.reserve()
- a.movz(10, 0, 0); a.movz(11, 1, 0); a.casal(10, 11, 9); j_spin = a.reserve()
+ a.movz(10, 0, 0); a.movz(11, 1, 0); a64_atomic.cas(a, 10, 11, 9); j_spin = a.reserve()
  a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.mov_reg(19, 9)
  a.add_imm(0, SP, 32); a.movz(1, 16, 0); call_imp(a, imps, "_getentropy")
  a.cmp32(0, 31); j_err = a.reserve()

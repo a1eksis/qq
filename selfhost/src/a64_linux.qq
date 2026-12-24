@@ -366,32 +366,9 @@ _patch_raw_addr(a *Asm, idx, rd, target uint):
  else:
   a.patch_adrp_add(idx, rd, pc, target)
 
-/// Rewrites ARMv8.1 LSE `ldaddal`/`swpal`/`casal` in-place to ARMv8.0 LL/SC (`ldaxr`/`stlxr`) trampolines.
-_lower_lse_atomics(a *Asm) uses alloc:
- n = a.words.len
- for idx..n:
-  w = a.words[idx] as uint; op = w & 0xffe0fc00
-  if op != 0xf8e00000 && op != 0xf8e08000 && op != 0xc8e0fc00: continue
-  rs = (w >> 16) & 31; rn = (w >> 5) & 31; rt = w & 31
-  tp = a.pos(); d0 = (tp as int) - (idx as int); a.chk26(d0); a.words[idx] = encode_b(d0)
-  if op == 0xc8e0fc00:
-   lp = a.pos()
-   a.emit(0xc85ffc00 | (rn << 5) | 16); a.cmp(16, rs); a.b_cc(CC_NE, 4)
-   a.emit(0xc800fc00 | (17 << 16) | (rn << 5) | rt); a.cbnz(17, (lp as int) - (a.pos() as int))
-   a.b(((idx + 1) as int) - (a.pos() as int))
-   a.emit(0xd5033f5f); a.mov_reg(rs, 16); a.b(((idx + 1) as int) - (a.pos() as int))
-  else:
-   a.mov_reg(16, rn); lp = a.pos(); a.emit(0xc85ffc00 | (16 << 5) | rt)
-   if op == 0xf8e00000 { a.add(rt, rt, rs); a.emit(0xc800fc00 | (17 << 16) | (16 << 5) | rt) }
-   else { a.emit(0xc800fc00 | (17 << 16) | (16 << 5) | rs) }
-   a.cbnz(17, (lp as int) - (a.pos() as int))
-   if op == 0xf8e00000: a.sub(rt, rt, rs)
-   a.b(((idx + 1) as int) - (a.pos() as int))
-
 /// Patches all AArch64 fixups against `elf64` 64 KiB-aligned layout (`ADRP` stays 4 KiB-page-relative)
 /// and emits a static zero-libc `EM_AARCH64` ELF64 executable. `entry_off` is a byte offset into `.text`.
 link_elf64(a *Asm, fn_pos *Vec<uint>, rt *RtOut, ro *Buf, entry_off uint, syms ?const *Vec<elf64.Sym> = none) LinkOut uses alloc mem:
- _lower_lse_atomics(a)
  code_len = a.words.len * 4
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_A64, code_len, ro.len, 0)
  for fi..a.fixups.len:
@@ -434,7 +411,6 @@ link_raw(a *Asm, fn_pos *Vec<uint>, ro *Buf, data_sz uint) LinkOut uses alloc me
  se_pos = if need_se: _emit_str_eq(a) else: NO
  sha_pos = if need_sha: a64_sha2.emit_sha256_block(a, ro, NO) else: NO
  crc_pos = if need_crc: a64_crc.emit_crc32_sw(a) else: NO
- _lower_lse_atomics(a)
  while (a.words.len % 4) != 0: a.nop()
  ro_off = a.words.len * 4
  glob_off = elf64.align_up(ro_off + ro.len, 16)

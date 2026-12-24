@@ -1,0 +1,22 @@
+/// ARMv8.0 sequentially consistent read-modify-write operations. X16 and X17 are scratch.
+import a64_asm.*
+
+// Keep the original operand and address intact on retries. The result holds the observed value.
+pkg fetch(a *Asm, operand, result, addr uint, exchange bool = false) uses alloc:
+ retry = a.pos()
+ a.ldaxr(result, addr)
+ if !exchange: a.add(16, result, operand)
+ a.stlxr(17, if exchange: operand else: 16, addr)
+ a.cbnz(17, (retry as int) - (a.pos() as int))
+
+// A failed exclusive store retries. A mismatched value ends the reservation without writing.
+pkg cas(a *Asm, expected, desired, addr uint) uses alloc:
+ retry = a.pos()
+ a.ldaxr(16, addr); a.cmp(16, expected)
+ mismatch = a.reserve()
+ a.stlxr(17, desired, addr)
+ a.cbnz(17, (retry as int) - (a.pos() as int))
+ done = a.reserve()
+ a.patch_cc_here(mismatch, CC_NE)
+ a.clrex(); a.mov_reg(expected, 16)
+ a.patch_b_here(done)

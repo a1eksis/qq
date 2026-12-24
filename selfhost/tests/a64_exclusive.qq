@@ -1,0 +1,22 @@
+import ast; import lex; import prs; import chk; import a64_gen; import std/bytes
+
+// Lower compiler atomics before linking. Matching raw instruction words must survive untouched.
+test "ARMv8.0 exclusive loops preserve explicit asm words":
+ src="main(p *uint) uint uses sync mmio { trust { asm_u32(0xf8e10040); a=atomic_add(p,1); b=atomic_xchg(p,2); atomic_cas(p,a,b) } }"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="atom.qq" =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"atom",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ use out=a64_gen.emit_raw_ex(&sm,0,true,false)
+ assert(out.ok)
+ code=out.buf.as_str()
+ raw=0; loads=0; stores=0; clears=0
+ for i..code.len/4:
+  w=bytes.read_u32_le(code,i*4)
+  if w==0xf8e10040: raw++
+  if (w&0xfffffc00)==0xc85ffc00: loads++
+  if (w&0xffe0fc00)==0xc800fc00: stores++
+  if w==0xd5033f5f: clears++
+ assert(raw==1 && loads==3 && stores==3 && clears==1)

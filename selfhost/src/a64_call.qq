@@ -469,7 +469,7 @@ _at_u64_simp(g *AGen, eid uint) bool: (a64_reg.pinned_read(g, eid) != 0 && a64_r
 _at_u64_emit(g *AGen, eid, tmp uint) uint uses alloc { pr = a64_reg.pinned_read(g, eid); if pr != 0 && a64_reg.is_noop_cast(g.sm, g.sm.einfo[eid].ty, T_U64): return pr; _= a64_reg.try_emit_simple(g, eid, tmp); tmp }
 _at_addr_or_eval(g *AGen, ex ast.Expr, e0, dst uint) uint uses alloc mem { ar = _at_addr(g, e0); if ar != 0: return ar; p0 = g.a.pos(); _ev(g, ex, 0, ast.NO); a64_opt3.mov_from_x0(&g.a, dst, p0); dst }
 _emit_v3_bi(g *AGen, ex ast.Expr, bid uint):
- // Inline ARMv8.1 LSE atomics (zero-spill register address; never clobbers live X9..X13 or leaf X2).
+ // Keep inputs live across exclusive retries. X16 and X17 are reserved scratch.
  if bid == BI_AT_LOAD { ar = _at_addr(g, g.sm.ctx.cargs[ex.d].val); if ar != 0 { g.a.ldar(0, ar) } else { _ev(g, ex, 0, ast.NO); g.a.ldar(0, 0) }; return }
  if bid == BI_AT_STORE || bid == BI_AT_ADD || bid == BI_AT_SUB || bid == BI_AT_XCHG:
   e0 = g.sm.ctx.cargs[ex.d].val; e1 = g.sm.ctx.cargs[ex.d + 1].val; ar = 0; vr = 0
@@ -478,17 +478,17 @@ _emit_v3_bi(g *AGen, ex ast.Expr, bid uint):
   else { a0 = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); ld64_fp(g, 14, a0); ar = 14; vr = 0 }
   if bid == BI_AT_STORE { g.a.stlr(vr, ar); return }
   if bid == BI_AT_SUB { g.a.neg(1, vr); vr = 1 } elif vr == 0 { g.a.mov_reg(1, 0); vr = 1 }
-  if bid == BI_AT_XCHG: g.a.swpal(vr, 0, ar) else: g.a.ldaddal(vr, 0, ar)
+  a64_atomic.fetch(&g.a, vr, 0, ar, bid == BI_AT_XCHG)
   return
  if bid == BI_AT_CAS:
   e0 = g.sm.ctx.cargs[ex.d].val; e1 = g.sm.ctx.cargs[ex.d + 1].val; e2 = g.sm.ctx.cargs[ex.d + 2].val
-  if _at_u64_simp(g, e1) && _at_u64_simp(g, e2) { ar = _at_addr_or_eval(g, ex, e0, 14); v1 = _at_u64_emit(g, e1, 0); if v1 != 0 { g.a.mov_reg(0, v1) }; v2 = _at_u64_emit(g, e2, 1); g.a.casal(0, v2, ar); return }
+  if _at_u64_simp(g, e1) && _at_u64_simp(g, e2) { ar = _at_addr_or_eval(g, ex, e0, 14); v1 = _at_u64_emit(g, e1, 0); if v1 != 0 { g.a.mov_reg(0, v1) }; v2 = _at_u64_emit(g, e2, 1); a64_atomic.cas(&g.a, 0, v2, ar); return }
   if g.esp + 2 <= g.esp_lim && a64_opt.is_call_free(g.sm, g.cur_fn, e1) && a64_opt.is_call_free(g.sm, g.cur_fn, e2):
    s0 = 9 + g.esp; g.esp++; ar = _at_addr_or_eval(g, ex, e0, s0); if ar != s0 { g.a.mov_reg(s0, ar) }
    p1 = g.a.pos(); _ev(g, ex, 1, T_U64); s1 = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, s1, p1)
-   _ev(g, ex, 2, T_U64); g.esp -= 2; g.a.mov_reg(1, 0); g.a.mov_reg(0, s1); g.a.casal(0, 1, s0); return
+   _ev(g, ex, 2, T_U64); g.esp -= 2; g.a.mov_reg(1, 0); g.a.mov_reg(0, s1); a64_atomic.cas(&g.a, 0, 1, s0); return
   a0 = _ev_slot(g, ex, 0, ast.NO); a1 = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64)
-  g.a.mov_reg(15, 0); ld64_fp(g, 0, a1); ld64_fp(g, 14, a0); g.a.casal(0, 15, 14); return
+  g.a.mov_reg(15, 0); ld64_fp(g, 0, a1); ld64_fp(g, 14, a0); a64_atomic.cas(&g.a, 0, 15, 14); return
  if bid == BI_CPU_COUNT { call_rt(g, RT_CPU_COUNT); return }; if bid == BI_MU_NEW { call_rt(g, RT_MU_NEW); return }; if bid == BI_CV_NEW { call_rt(g, RT_CV_NEW); return }
  if bid == BI_TH_JOIN || bid == BI_SLEEP_NS || bid == BI_MU_FREE || bid == BI_MU_LOCK || bid == BI_MU_UNLOCK || bid == BI_CV_FREE || bid == BI_CV_SIG || bid == BI_CV_BCAST || bid == BI_TCP_PORT || bid == BI_TCP_ACCEPT:
   _ev(g, ex, 0, ast.NO); call_rt(g, if bid == BI_TH_JOIN: RT_TH_JOIN elif bid == BI_SLEEP_NS: RT_SLEEP_NS elif bid == BI_MU_FREE: RT_MU_FREE elif bid == BI_MU_LOCK: RT_MU_LOCK elif bid == BI_MU_UNLOCK: RT_MU_UNLOCK elif bid == BI_CV_FREE: RT_CV_FREE elif bid == BI_CV_SIG: RT_CV_SIG elif bid == BI_CV_BCAST: RT_CV_BCAST elif bid == BI_TCP_PORT: RT_TCP_PORT else: RT_TCP_ACCEPT); return

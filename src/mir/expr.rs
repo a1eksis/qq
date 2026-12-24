@@ -378,6 +378,31 @@ impl Lowerer<'_> {
         Some(Val::Scalar(res))
     }
 
+    fn bind_catch_tag(&mut self, name: &str, el: Local, cands: &[String]) {
+        let loc = self.bind_var_shadow(name, self.c.types.str_);
+        if cands.len() == 1 {
+            let s = self.make_str_lit(cands[0].as_bytes());
+            self.write_var(loc, Val::Addr(s), self.c.types.str_);
+            return;
+        }
+        let done_bb = self.new_block();
+        for tag in cands {
+            let tc = self.const_u64(u64::from(hash_err_tag(tag)));
+            let eq = self.bin(MBinOp::Eq, el, tc);
+            let (hit_bb, next_bb) = (self.new_block(), self.new_block());
+            self.branch(eq, hit_bb, next_bb);
+            self.switch_to(hit_bb);
+            let s = self.make_str_lit(tag.as_bytes());
+            self.write_var(loc, Val::Addr(s), self.c.types.str_);
+            self.jump(done_bb);
+            self.switch_to(next_bb);
+        }
+        let unk = self.make_str_lit(b"unknown");
+        self.write_var(loc, Val::Addr(unk), self.c.types.str_);
+        self.jump(done_bb);
+        self.switch_to(done_bb);
+    }
+
     fn lower_catch(&mut self, inner: ExprId, arms: &[CatchArm], propagate: bool, ty: TyId, catch_err: bool, discard: bool) -> (Val, Option<Local>) {
         let (iv, err_opt) = self.lower_expr_inner(inner, true, discard);
         if self.terminated { return (Val::Void, None); }
@@ -394,6 +419,7 @@ impl Lowerer<'_> {
         if let Some(rv) = res_var { self.write_var(rv, iv, self.c.ty_of(inner)); }
         self.jump(join_bb);
 
+        let mut rem: Vec<String> = self.c.expr_err.get(&inner).map(|s| s.iter().cloned().collect()).unwrap_or_default();
         let mut cur_err = err_bb;
         for arm in arms {
             self.switch_to(cur_err);
@@ -406,7 +432,18 @@ impl Lowerer<'_> {
             }
             if let Some(cond) = hit { self.branch(cond, arm_bb, next_bb); } else { self.jump(arm_bb); }
             self.switch_to(arm_bb);
+            let cands: Vec<String> = if arm.bind.is_some() {
+                if !arm.tags.is_empty() { arm.tags.clone() }
+                else if !rem.is_empty() { rem.clone() }
+                else { self.c.types.err_tags.values().cloned().collect() }
+            } else { Vec::new() };
+            if arm.tags.is_empty() { rem.clear(); } else { rem.retain(|t| !arm.tags.contains(t)); }
+            if let Some(b) = &arm.bind {
+                self.scopes.push(std::collections::HashMap::new());
+                self.bind_catch_tag(b, el, &cands);
+            }
             self.lower_tail(&arm.body, dest);
+            if arm.bind.is_some() { self.scopes.pop(); }
             self.jump(join_bb);
             cur_err = next_bb;
             if arm.tags.is_empty() { break; }

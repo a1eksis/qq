@@ -1,6 +1,6 @@
 """Proposal D1 implicit zero-cost view coercions (`Buf -> str`, `Vec<T> -> const []T`, `Buf == str`)."""
 
-from . import ALL_RT_INTERP_PROFILES, Case
+from . import ALL_RT_INTERP_PROFILES, ALL_RT_PROFILES, Case
 
 _HDR = "import std/str\nimport std/vec\n"
 
@@ -588,4 +588,103 @@ main() uses alloc:
 struct EvalState: out str.Buf, base str.Buf
 EvalState.append_self(off, n uint) uses alloc: out.push(out.as_str()[off..off + n])
 """, selfhost_strict=True),
+    # F-052: Box<T> ownership, const-match readonly payloads, view invalidation, Send boundary
+    Case("f052_box_recursive_runtime", "temporal", "run", "pass",
+         """import std/box
+struct BinOp: left Expr, right Expr
+enum Expr:
+ Lit(int)
+ Add(box.Box<BinOp>)
+eval(e const *Expr) int:
+ match e:
+  .Lit(n): n
+  .Add(op): { b = op.as_ref(); eval(&b.left) + eval(&b.right) }
+inc(e const *Expr) Expr uses alloc:
+ match e:
+  .Lit(n): Expr.Lit(n + 1)
+  .Add(op): { b = op.as_ref(); Expr.Add(box.new(BinOp{inc(&b.left) inc(&b.right)})) }
+main() uses alloc:
+ t = Expr.Add(box.new(BinOp{Expr.Lit(10) Expr.Lit(32)}))
+ t2 = inc(&t)
+ assert(eval(&t) == 42 && eval(&t2) == 44)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f052_box_par_send_runtime", "temporal", "run", "pass",
+         """import std/box
+import std/par
+worker(b box.Box<int>) int uses alloc: b.get() + 1
+main() uses alloc sync panic:
+ h = par.go(worker, box.new(41 as int)) !_: trap()
+ assert(h.join() == 42)
+""", profiles=ALL_RT_PROFILES, selfhost_strict=True),
+    Case("f052_box_const_as_mut_e114", "temporal", "check", "err:E114",
+         "import std/box\nf(b const *box.Box<int>) *int: b.as_mut()\n", selfhost_strict=True),
+    Case("f052_box_const_set_e114", "temporal", "check", "err:E114",
+         "import std/box\nf(b const *box.Box<int>): b.set(1)\n", selfhost_strict=True),
+    Case("f052_box_const_take_e114", "temporal", "check", "err:E114",
+         "import std/box\nf(b const *box.Box<int>) int uses alloc: b.take()\n", selfhost_strict=True),
+    Case("f052_box_const_close_e114", "temporal", "check", "err:E114",
+         "import std/box\nf(b const *box.Box<int>) uses alloc: b.close()\n", selfhost_strict=True),
+    Case("f052_box_get_owning_e116", "temporal", "check", "err:E116",
+         "import std/box\n" + _HDR + "f(b const *box.Box<str.Buf>) str.Buf: b.get()\n", selfhost_strict=True),
+    Case("f052_box_no_empty_e105", "temporal", "check", "err:E105",
+         "import std/box\nf() box.Box<int>: box.Box<int>{}\n", allow_extra=("E133",), selfhost_strict=True),
+    Case("f052_box_no_eq_e116", "temporal", "check", "err:E116",
+         "import std/box\nf(a, b const *box.Box<int>) bool: *a == *b\n", selfhost_strict=True),
+    Case("f052_box_str_ret_e122", "temporal", "check", "err:E122",
+         "import std/box\n" + _HDR + "f() box.Box<str> uses alloc { s = str.buf_from(\"hi\"); box.new(s.as_str()) }\n", selfhost_strict=True),
+    Case("f052_box_str_inval_e130", "temporal", "check", "err:E130",
+         "import std/box\n" + _HDR + "f() uint uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); s.push(\"!\"); b.get().len }\n", selfhost_strict=True),
+    Case("f052_box_take_str_ret_e122", "temporal", "check", "err:E122",
+         "import std/box\n" + _HDR + "f() str uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); b.take() }\n", selfhost_strict=True),
+    Case("f052_box_take_str_inval_e130", "temporal", "check", "err:E130",
+         "import std/box\n" + _HDR + "f() uint uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); v = b.take(); s.push(\"!\"); v.len }\n", selfhost_strict=True),
+    Case("f052_box_replace_str_inval_e130", "temporal", "check", "err:E130",
+         "import std/box\n" + _HDR + "f() uint uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); old = b.replace(\"ok\"); s.push(\"!\"); old.len }\n", selfhost_strict=True),
+    Case("f052_box_ref_after_close_e130", "temporal", "check", "err:E130",
+         "import std/box\nf() int uses alloc { b = box.new(1 as int); p = b.as_ref(); b.close(); *p }\n", selfhost_strict=True),
+    Case("f052_box_ref_after_take_e130", "temporal", "check", "err:E130",
+         "import std/box\nf() int uses alloc { b = box.new(1 as int); p = b.as_ref(); _ = b.take(); *p }\n", selfhost_strict=True),
+    Case("f052_box_par_nonsend_e134", "temporal", "check", "err:E134",
+         "import std/box\nimport std/par\nw(b box.Box<str>) uint uses alloc: b.get().len\nf(s str) uint uses alloc sync panic { h = par.go(w, box.new(s)) !_: trap(); h.join() }\n", selfhost_strict=True),
+    Case("f052_const_enum_box_as_mut_e114", "temporal", "check", "err:E114",
+         "import std/box\nenum E: A(box.Box<int>), B\nf(e const *E) { match e { .A(b): *b.as_mut() = 1, .B: return } }\n", selfhost_strict=True),
+    Case("f052_const_enum_box_take_e114", "temporal", "check", "err:E114",
+         "import std/box\nenum E: A(box.Box<int>), B\nf(e const *E) uses alloc { match e { .A(b): _ = b.take(), .B: return } }\n", selfhost_strict=True),
+    Case("f052_const_enum_box_addrof_e114", "temporal", "check", "err:E114",
+         "import std/box\nenum E: A(box.Box<int>), B\nf(e const *E) { match e { .A(b): { p = &b; _ = *p.as_ref() }, .B: return } }\n", selfhost_strict=True),
+    Case("f052_const_enum_mixed_ptr_e114", "temporal", "check", "err:E114",
+         "import std/box\nstruct M: b box.Box<int>, p *int\nenum E: A(M), B\nf(e const *E) { match e { .A(m): { q = m.p; *q = 1 }, .B: return } }\n", selfhost_strict=True),
+    Case("f052_const_enum_raw_ptr_e114", "temporal", "check", "err:E114",
+         "enum E: Raw(*int), B\nf(e const *E) { match e { .Raw(p): _ = *p, .B: return } }\n", selfhost_strict=True),
+    # F-043: error tag binding `as e` in catch/! handlers + actionable E108 hint on `!e:`
+    Case("f043_catch_tag_bind_runtime", "temporal", "run", "pass",
+         """import std/str
+boom(k uint) uint!bad_a|bad_b|bad_c:
+ if k == 0: fail bad_a
+ if k == 1: fail bad_b
+ if k == 2: fail bad_c
+ 9
+pick(k uint) str:
+ _ = boom(k) !bad_a|bad_b as e: return e !_ as e: return e
+ "ok"
+pick_blk(k uint) str:
+ _ = boom(k) catch { bad_a as e: return e, _ as e: return e }
+ "ok"
+pick_one(k uint) str:
+ _ = boom(k) catch _ as e: return e
+ "ok"
+main() uses alloc:
+ assert(pick(0) == "bad_a" && pick(1) == "bad_b" && pick(2) == "bad_c" && pick(3) == "ok")
+ assert(pick_blk(0) == "bad_a" && pick_blk(1) == "bad_b" && pick_blk(2) == "bad_c")
+ assert(pick_one(1) == "bad_b" && pick_one(2) == "bad_c")
+ s = f"err={boom(1) !bad_a|bad_b as e: e.len !_ as e: e.len}"
+ assert(s.as_str() == "err=5")
+ _ = boom(0) !_ as e:
+  cl Fn() uint = || e.len
+  assert(cl() == 5 && f"failed with {e}".as_str() == "failed with bad_a")
+  return
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f043_catch_filter_hint_e108", "cap", "check", "err:E108",
+         "import std/str\nboom() uint!bad_a|bad_b: fail bad_a\nmain() uses io alloc:\n _ = boom() !e:\n  puts(f\"failed with {e}\")\n  return\n",
+         must_contain=("!_ as e:", "filters error tag 'e'"), selfhost_strict=True),
 ]

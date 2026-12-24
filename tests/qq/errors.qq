@@ -74,3 +74,33 @@ _catch_arg(x uint, ok bool) uint: if ok: x else: 0
 test "a nested argument can still start with unary negation":
  v=connect(1) !timeout: _catch_arg(7 !_CatchFlag{false}.active) !_: 0
  assert(v==7)
+
+_err_tag_inline(mode uint) str:
+ _ = connect(mode) !timeout|dns as e: return e !_ as e: return e
+ "ok"
+
+_err_tag_block(mode uint) str:
+ _ = connect(mode) catch {
+  timeout as e: return e
+  dns|tls as e: return e
+  _ as e: return e
+ }
+ "ok"
+
+_err_tag_single(mode uint) str:
+ _ = connect(mode) catch _ as e: return e
+ "ok"
+
+test "error tag binding in catch and inline handlers":
+ assert(_err_tag_inline(0) == "ok" && _err_tag_inline(1) == "timeout" && _err_tag_inline(2) == "dns" && _err_tag_inline(3) == "tls")
+ assert(_err_tag_block(0) == "ok" && _err_tag_block(1) == "timeout" && _err_tag_block(2) == "dns" && _err_tag_block(3) == "tls")
+ assert(_err_tag_single(0) == "ok" && _err_tag_single(1) == "timeout" && _err_tag_single(2) == "dns" && _err_tag_single(3) == "tls")
+ msg = f"err={_err_tag_inline(2)}"
+ assert(msg.as_str() == "err=dns")
+ direct = f"got={connect(1) !timeout|dns as e: e.len !_ as e: e.len}"
+ assert(direct.as_str() == "got=7")
+ _ = connect(2) !_ as e:
+  cl Fn() uint = || e.len
+  assert(cl() == 3)
+  assert(f"failed with {e}".as_str() == "failed with dns")
+  return

@@ -387,6 +387,7 @@ impl LitField {
 pub struct CatchArm {
     /// Empty for a wildcard, otherwise literal error tags sharing one body.
     pub tags: Vec<String>,
+    pub bind: Option<String>,
     pub body: Vec<StmtId>,
 }
 

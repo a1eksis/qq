@@ -15,6 +15,11 @@ is_uninit_struct(sm *Sema, sid uint) bool:
 is_uninit_ty(sm *Sema, ty uint) bool:
  ty != NO && ty < sm.tys.len && sm.tys[ty].kind == K_STRUCT && is_uninit_struct(sm, sm.tys[ty].a)
 
+box_elem(sm *Sema, ty uint) uint:
+ if ty == NO || ty >= sm.tys.len || sm.tys[ty].kind != K_STRUCT: return NO
+ si = sm.structs[sm.tys[ty].a]
+ if si.is_mono && si.orig_n == 1 && si.orig_name == "Box" && safety_util.std_short_name(sm.ctx, si.orig_mod) == "box": sm.tids[si.orig_s] else: NO
+
 is_uninit_method(sm *Sema, fid uint, name str) bool:
  if fid >= sm.fns.len: return false
  f = sm.fns[fid]
@@ -122,7 +127,7 @@ propagate(sm *Sema, owning, has_ar, non_copy *Vec<byte>) uses alloc:
    uninit = is_uninit_struct(sm, t.a)
    mask=if uninit: NO_DEFAULT & (~OWN) elif vb==NO: ALL else: NO_DEFAULT
    if s.invoke_plus_one!=0 && erased.signature(sm,i)!=NO: mask &= ~ESCAPE
-   elem=if vb!=NO: vb else: safety_util.chan_elem_ty(sm,i)
+   elem = if vb != NO: vb elif box_elem(sm, i) != NO: box_elem(sm, i) else: safety_util.chan_elem_ty(sm, i)
    if elem!=NO:
     mask &= ~EXTERNAL
     graph.add(elem,i,EXTERNAL)
@@ -231,8 +236,9 @@ pkg std_owned_transfer(sm *Sema, fi uint, req_send bool) bool uses alloc:
  t=sm.tids[s.orig_s]; if t==NO || t==T_ERR: return false
  ok=false
  if f.name=="get": ok=req_send && s.orig_name=="Cell" && sn=="cell" && f.par_n==0 && f.ret==t
- elif f.name=="replace": ok=s.orig_name=="Cell" && sn=="cell" && f.par_n==1 && f.ret==t
+ elif f.name=="replace": ok=((s.orig_name=="Cell" && sn=="cell") || (s.orig_name=="Box" && sn=="box")) && f.par_n==1 && f.ret==t
  elif (f.name in "take","take_live") && s.orig_name=="Uninit": ok=sn=="mem" && f.par_n==0 && f.ret==t
+ elif f.name=="take" && s.orig_name=="Box": ok=sn=="box" && f.par_n==0 && f.ret==t
  elif f.name=="take": ok=s.orig_name=="Vec" && sn=="vec" && f.par_n==0 && f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv
  elif f.name=="clone":
   ok=(s.orig_name in "Shared","SharedLock","OneShot") && sn=="par" && f.par_n==0 && !f.fallible && f.err_n==0 && f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv

@@ -141,6 +141,7 @@ pub(super) struct FnCtx {
     pub in_probe: bool,
     pub value_return: bool,
     pub empty_return: Option<Span>,
+    pub catch_tag: Option<String>,
 }
 
 impl FnCtx {
@@ -148,6 +149,7 @@ impl FnCtx {
         (self.fn_id, self.module, self.recv, self.recv_enum, self.report) = (fn_id, module, recv, None, report);
         self.value_return = false;
         self.empty_return = None;
+        self.catch_tag = None;
         self.discard_tail = false;
         self.tail_mode = MODE_VAL;
         self.scopes.clear(); self.read_only.clear(); self.captures.clear(); self.withs.clear();

@@ -1,0 +1,144 @@
+/// Unique heap owner `Box<T>` for recursive structs, enums, and large values.
+
+/// Unique heap-allocated owner for a single `T`. Drops `T` and frees storage on scope exit or `close()`.
+struct Box<T>: _p *T
+
+Box<T>._init(v T): trust { store(_p, v) }
+
+/// Allocate `v` on the heap and return a `Box<T>` owning it.
+new<T>(v T) Box<T> uses alloc:
+ sz = if T.size == 0: 1 else: T.size
+ b = Box<T>{_p=trust { alloc(sz) as *T }}
+ b._init(v)
+ b
+
+/// Borrow a read-only pointer to the boxed value. Keep the box live while using the pointer.
+Box<T>.as_ref() const *T:
+ assert((_p as uint) != 0)
+ _p
+
+/// Borrow a mutable pointer to the boxed value. Keep the box live while using the pointer.
+Box<T>.as_mut() *T:
+ assert((_p as uint) != 0)
+ _p
+
+/// Copy a non-owning value out of the box. For owning `T`, use `as_ref()`, `as_mut()`, or `take()`.
+Box<T>.get() T:
+ if T.has_close: comptime_error("Box.get requires a non-owning type, use as_ref() or take()")
+ assert((_p as uint) != 0)
+ *_p
+
+/// Replace the boxed value in place, dropping the previous value if owning.
+Box<T>.set(v T):
+ assert((_p as uint) != 0)
+ if T.has_close { _ = replace(v) }
+ else: trust { *_p = v }
+
+/// Replace the boxed value in place and return ownership of the previous value.
+Box<T>.replace(v T) T:
+ assert((_p as uint) != 0)
+ trust { old = load(_p); store(_p, v); old }
+
+/// Move the inner value out of the box, freeing its heap storage and leaving the box empty.
+Box<T>.take() T uses alloc:
+ assert((_p as uint) != 0)
+ out = trust { load(_p) }
+ trust { free(_p as *byte); _p = 0 as *T }
+ out
+
+/// Drop the inner value (if owning) and free the heap allocation. Safe to call after `take()` or `close()`.
+Box<T>.close() uses alloc:
+ if (_p as uint) == 0: return
+ p = _p; addr = p as uint
+ trust { _p = 0 as *T }
+ if T.has_close: drop_val(p)
+ trust { free(addr as *byte) }
+
+struct _BProbe: p, tag uint
+_BProbe.close() uses mem { if p != 0 { q = p as *uint; *q += tag } }
+struct _BZst:
+struct _BBig: xs uint[16]
+
+struct _BinOp: left _Expr, right _Expr
+enum _Expr:
+ Lit(int)
+ Add(Box<_BinOp>)
+ Neg(Box<_Expr>)
+
+_eval(e const *_Expr) int:
+ match e:
+  .Lit(n): n
+  .Add(op):
+   b = op.as_ref()
+   _eval(&b.left) + _eval(&b.right)
+  .Neg(inner):
+   -_eval(inner.as_ref())
+
+_inc(e const *_Expr) _Expr uses alloc:
+ match e:
+  .Lit(n): _Expr.Lit(n + 1)
+  .Add(op):
+   b = op.as_ref()
+   _add(_inc(&b.left), _inc(&b.right))
+  .Neg(inner):
+   _neg(_inc(inner.as_ref()))
+
+_add(l, r _Expr) _Expr uses alloc: _Expr.Add(new(_BinOp{left=l right=r}))
+_neg(x _Expr) _Expr uses alloc: _Expr.Neg(new(x))
+
+test "Box scalar, ZST, large struct, replace, set, take, and close":
+ b = new(42 as int)
+ assert(b.get() == 42 && *b.as_ref() == 42)
+ *b.as_mut() = 99
+ assert(b.get() == 99)
+ old = b.replace(7)
+ assert(old == 99 && b.get() == 7)
+ b.set(123)
+ assert(b.get() == 123)
+ v = b.take()
+ assert(v == 123)
+ b.close()
+ // Runtime idempotency of close on already-closed Box.
+ b2 = new(5 as int)
+ ra = trust { &b2 as uint }; rb = ra
+ trust { (ra as *Box<int>).close() }
+ trust { (rb as *Box<int>).close() }
+
+ bz = new(_BZst{})
+ _ = bz.as_ref()
+ _ = bz.as_mut()
+ _ = bz.get()
+ bz.set(_BZst{})
+ _ = bz.replace(_BZst{})
+ _ = bz.take()
+
+ big = _BBig{}
+ for i..16: big.xs[i] = i * 3 + 1
+ bb = new(big)
+ assert(bb.as_ref().xs[0] == 1 && bb.as_ref().xs[15] == 46)
+ bb.as_mut().xs[15] = 999
+ assert(bb.get().xs[15] == 999)
+
+test "Box owning drop, replace, set, and take drop counts":
+ drops = 0; dp = (&drops) as uint
+ if true:
+  bp = new(_BProbe{p=dp tag=1})
+  old = bp.replace(_BProbe{p=dp tag=2})
+  assert(drops == 0 && old.tag == 1)
+  old.close(); assert(drops == 1)
+  bp.set(_BProbe{p=dp tag=4})
+  assert(drops == 3)
+ assert(drops == 7)
+
+ drops = 0
+ b2 = new(_BProbe{p=dp tag=10})
+ got = b2.take()
+ assert(drops == 0 && got.tag == 10)
+ b2.close(); assert(drops == 0)
+ got.close(); assert(drops == 10)
+
+test "Box recursive enum tree evaluation, transform, and cleanup":
+ tree = _add(_add(_Expr.Lit(10), _neg(_Expr.Lit(3))), _add(_Expr.Lit(20), _Expr.Lit(15)))
+ assert(_eval(&tree) == 42)
+ tree2 = _inc(&tree)
+ assert(_eval(&tree2) == 44)

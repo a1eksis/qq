@@ -180,7 +180,11 @@ impl Checker<'_> {
                         rem.remove(tag);
                     }
                     ctx.push_scope();
+                    if let Some(b) = &arm.bind { ctx.define(b, self.types.str_); }
+                    let prev_tag = ctx.catch_tag.take();
+                    if arm.tags.len() == 1 && arm.bind.is_none() { ctx.catch_tag = Some(arm.tags[0].clone()); }
                     let at = self.check_block(arena, ctx, &arm.body, (disc == 0 && it != self.types.void).then_some(it));
+                    ctx.catch_tag = prev_tag;
                     ctx.pop_scope();
                     let af = self.block_arr_flags(arena, &arm.body);
                     fl |= if it_slice { af & !2 } else { af };

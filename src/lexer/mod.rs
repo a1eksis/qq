@@ -209,8 +209,11 @@ impl Lexer<'_> {
         while self.i < self.bytes.len() {
             let b = self.bytes[self.i];
             if q != 0 {
-                if b == b'\\' && self.i + 1 < self.bytes.len() { self.i += 2; continue; }
-                if b == q { q = 0; }
+                if b == b'\\' && self.i + 1 < self.bytes.len() {
+                    if q == 1 && self.bytes[self.i + 1] == b'"' { q = 0; }
+                    self.i += 2; continue;
+                }
+                if q != 1 && b == q { q = 0; }
                 self.i += 1; continue;
             }
             if depth == 0 {
@@ -220,6 +223,7 @@ impl Lexer<'_> {
                 if b == b'{' { if self.byte(self.i + 1) == b'{' { self.i += 2; continue; } depth = 1; self.i += 1; continue; }
                 if b == b'}' && self.byte(self.i + 1) == b'}' { self.i += 2; continue; }
             } else {
+                if b == b'\\' && self.byte(self.i + 1) == b'"' { q = 1; self.i += 2; continue; }
                 if matches!(b, b'"' | b'\'') { q = b; }
                 else if b == b'{' { depth += 1; }
                 else if b == b'}' { depth -= 1; }

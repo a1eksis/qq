@@ -23,10 +23,39 @@ fn ends_with_kw(s: &str, kw: &str) -> bool {
 fn ends_with_catch_arm(pre: &str) -> bool {
     let b = pre.as_bytes();
     let mut i = b.len();
-    while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') { i -= 1; }
+    while i > 0 && is_ident_byte(b[i - 1]) { i -= 1; }
     if i == b.len() { return false; }
-    let before = pre[..i].trim_end_matches(INTERP_WS);
+    let mut before = pre[..i].trim_end_matches(INTERP_WS);
+    if let Some(rest) = before.strip_suffix("as") && rest.bytes().last().is_none_or(|c| !is_ident_byte(c)) {
+        let r = rest.trim_end_matches(INTERP_WS);
+        let rb = r.as_bytes();
+        let mut j = rb.len();
+        while j > 0 && is_ident_byte(rb[j - 1]) { j -= 1; }
+        if j < rb.len() { before = r[..j].trim_end_matches(INTERP_WS); }
+    }
     before.strip_suffix('!').is_some_and(|r| !r.trim_end_matches(INTERP_WS).is_empty()) || ends_with_kw(before, "catch")
+}
+
+fn unescape_interp_quotes(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let (mut i, mut q) = (0usize, 0u8);
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if c == b'\\' && i + 1 < b.len() {
+                if q == 1 && b[i + 1] == b'"' { out.push(b'"'); q = 0; }
+                else { out.push(c); out.push(b[i + 1]); }
+                i += 2; continue;
+            }
+            if q != 1 && c == q { q = 0; }
+            out.push(c); i += 1; continue;
+        }
+        if c == b'\\' && i + 1 < b.len() && b[i + 1] == b'"' { out.push(b'"'); q = 1; i += 2; continue; }
+        if matches!(c, b'"' | b'\'') { q = c; }
+        out.push(c); i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn is_ident_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
@@ -158,14 +187,18 @@ impl<'a> Parser<'a> {
                     if !lit.is_empty() { parts.push(FPart::Lit(std::mem::take(&mut lit))); }
                     i += 1;
                     let es = i;
-                    let (mut depth, mut q) = (1usize, 0u8);
+                    let (mut depth, mut q, mut has_esc_q) = (1usize, 0u8, false);
                     while i < raw.len() && depth > 0 {
                         let c = raw[i];
                         if q != 0 {
-                            if c == b'\\' && i + 1 < raw.len() { i += 2; continue; }
-                            if c == q { q = 0; }
+                            if c == b'\\' && i + 1 < raw.len() {
+                                if q == 1 && raw[i + 1] == b'"' { q = 0; }
+                                i += 2; continue;
+                            }
+                            if q != 1 && c == q { q = 0; }
                             i += 1; continue;
                         }
+                        if c == b'\\' && i + 1 < raw.len() && raw[i + 1] == b'"' { has_esc_q = true; q = 1; i += 2; continue; }
                         match c {
                             b'"' | b'\'' => q = c,
                             b'{' => depth += 1,
@@ -180,7 +213,8 @@ impl<'a> Parser<'a> {
                     let base = start.start as usize + 2 + es + (body.len() - inner.len());
                     i += 1; // skip '}'
                     if inner.is_empty() { self.diags.error("E018", start, "empty interpolation '{}' in f-string"); continue; }
-                    let inner = inner.trim_end_matches(INTERP_WS);
+                    let owned_inner = has_esc_q.then(|| unescape_interp_quotes(inner.trim_end_matches(INTERP_WS)));
+                    let inner = owned_inner.as_deref().unwrap_or_else(|| inner.trim_end_matches(INTERP_WS));
                     let (expr_src, spec) = split_fmt_spec(inner);
                     let toks = lex_at(start.file, expr_src, base, self.diags);
                     let mut sub = self.interpolation(&toks, start);

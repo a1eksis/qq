@@ -131,7 +131,7 @@ pub(crate) trait Visit<'a> {
             Expr::StructLit { fields, ty } => { self.maybe_ty(ty); for f in fields { self.expr(f.value); } }
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => self.branches(cond_bind.as_deref(), *cond, then_body, elifs, else_body),
             Expr::MatchExpr { scrut, arms } => self.arms(*scrut, arms),
-            Expr::Catch { inner, arms, .. } => { self.expr(*inner); for a in arms { self.branch(&a.body, None); } }
+            Expr::Catch { inner, arms, .. } => { self.expr(*inner); for a in arms { self.branch(&a.body, a.bind.as_deref()); } }
             Expr::Trust { body, .. } => self.branch(body, None),
             Expr::Lambda { params, body, .. } => {
                 let mark = self.locals().len();

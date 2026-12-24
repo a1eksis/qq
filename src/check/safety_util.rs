@@ -46,6 +46,7 @@ pub(super) fn can_store_escape(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen
     if let Some((_, _, et)) = vec_buf_elem_with(types, inner, |i| &m[i].name, |i| m[i].is_std) {
         return is_escape_ty(types, et, seen);
     }
+    if let Some(et) = super::safety::thread::box_elem(types, m, inner) { return is_escape_ty(types, et, seen); }
     if let Some(et) = chan_elem_ty(types, m, inner) { return is_escape_ty(types, et, seen); }
     is_escape_ty(types, inner, seen)
 }
@@ -74,12 +75,9 @@ pub(super) fn is_send_ty(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut
         Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes | Ty::Iface(_) | Ty::Str | Ty::Closure { .. } => false,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => is_send_ty(types, m, i, seen),
         Ty::Struct(sid) => {
-            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
-                return is_send_ty(types, m, et, seen);
-            }
-            if let Some((_, args)) = send_container_args(types, m, ty) {
-                return args.iter().all(|&et| is_send_ty(types, m, et, seen));
-            }
+            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) { return is_send_ty(types, m, et, seen); }
+            if let Some(et) = super::safety::thread::box_elem(types, m, ty) { return is_send_ty(types, m, et, seen); }
+            if let Some((_, args)) = send_container_args(types, m, ty) { return args.iter().all(|&et| is_send_ty(types, m, et, seen)); }
             let s = &types.structs[sid.0 as usize];
             // SDK module names can be disambiguated when a project also defines os.
             if s.name == "ThreadBound" && m[s.module].is_std { return false; }
@@ -364,7 +362,7 @@ impl Checker<'_> {
             (Some("sync"), "Mutex" | "Cond" | "Thread" | "Barrier" | "RwLock" | "Semaphore" | "MutexGuard" | "RwReadGuard" | "RwWriteGuard" | "SemGuard" | "Pool")
             | (Some("par"), "Future" | "Scope" | "LockGuard" | "Locked" | "Shared" | "SharedLock" | "OneShot")
             | (Some("async"), "Waker") | (Some("net"), "TcpStream" | "TcpListener" | "UdpSocket" | "Poller")
-            | (Some("fs"), "File") | (Some("http"), "Server") | (Some("h2"), "H2Conn") | (Some("cell"), "SyncCell")
+            | (Some("fs"), "File") | (Some("http"), "Server") | (Some("h2"), "H2Conn") | (Some("cell"), "SyncCell") | (Some("box"), "Box")
         )
     }
 

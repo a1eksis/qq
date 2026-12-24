@@ -1,6 +1,21 @@
 /// Shared RISC-V catch dispatch. RV64 returns errors in A1 and RV32 in A2.
 import ast.*; import tys.*; import rv_common.*
 
+_emit_bind(g *RGen, ai, es uint) uses alloc mem:
+ if g.sm.ctx.carms[ai].bind.len == 0 || ai >= g.sm.carm_var.len || g.sm.carm_var[ai] == NO: return
+ off = g.loc_off[g.sm.carm_var[ai]]; cs = g.sm.carm_es[ai]; cn = g.sm.carm_en[ai]
+ if cn == 1:
+  s = g.sm.strs[cs]; ro = intern_ro(g, s); fp_addr(g, T2, off)
+  emit_ro_addr(&g.a, T0, ro); g.a.li(T1, s.len); st_fat_pair(&g.a, T2, T0, T1); return
+ unk = intern_ro(g, "unknown"); fp_addr(g, T2, off); emit_ro_addr(&g.a, T0, unk); g.a.li(T1, 7); st_fat_pair(&g.a, T2, T0, T1)
+ if cn == 0: return
+ ld_w_fp(g, T3, es); use ends = vec.new<uint>()
+ for j..cn:
+  s = g.sm.strs[cs + j]; g.a.li(T1, pool.fnv1a_32(s)); j_no = g.a.b_fwd(BR_NE, T3, T1)
+  ro = intern_ro(g, s); fp_addr(g, T2, off); emit_ro_addr(&g.a, T0, ro); g.a.li(T1, s.len); st_fat_pair(&g.a, T2, T0, T1)
+  ends.push(g.a.j_fwd()); g.a.patch_j_here(j_no)
+ for dn in ends: g.a.patch_j_here(dn)
+
 emit(g *RGen, ex Expr, ei ExprInfo, dst uint) uses alloc mem:
  rty = g.sm.einfo[ex.a].ty; sc = is_scalar(g.sm, rty)
  vs = if rty == T_VOID: 0 elif !sc && dst != 0: dst else: alloc_tmp_ty(g, rty)
@@ -16,7 +31,7 @@ emit(g *RGen, ex Expr, ei ExprInfo, dst uint) uses alloc mem:
  j_ok = g.a.b_fwd(BR_EQ, er, ZERO); dones = vec.new<uint>(); has_w = false
  avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: T_VOID
  for i..ex.c:
-  ca = g.sm.ctx.carms[ex.b + i]; has_w = ca.tag_n == 0; j_nx = NO
+  ai = ex.b + i; ca = g.sm.ctx.carms[ai]; has_w = ca.tag_n == 0; j_nx = NO
   if !has_w:
    ld_w_fp(g, T0, es); hb = dones.len
    for j..ca.tag_n:
@@ -24,6 +39,7 @@ emit(g *RGen, ex Expr, ei ExprInfo, dst uint) uses alloc mem:
     if j + 1 < ca.tag_n: dones.push(g.a.b_fwd(BR_EQ, T0, T1)) else: j_nx = g.a.b_fwd(BR_NE, T0, T1)
    for j in hb..dones.len: g.a.patch_j_here(dones[j])
    dones.len = hb
+  _emit_bind(g, ai, es)
   st_w_fp(g, ZERO, es)
   if g.a.rv64: rv64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
   else: rv32_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)

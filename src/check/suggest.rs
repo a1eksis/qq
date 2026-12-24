@@ -132,6 +132,10 @@ impl Checker<'_> {
             self.diags.error("E108", span, "undefined identifier 'null' (use 'none' for empty optionals)");
             return;
         }
+        if module.is_none() && !call && choice.hit.is_none() && !choice.ambiguous && ctx.catch_tag.as_deref() == Some(name) {
+            self.diags.error("E108", span, format!("undefined identifier '{name}' (catch arm '!{name}:' filters error tag '{name}', use '!_ as {name}:' to bind the error tag name as 'str')"));
+            return;
+        }
         let kind = if call { "function" } else if module.is_some() { "symbol" } else { "identifier" };
         choice.report(self, "E108", span, format!("undefined {kind} '{name}'"));
     }

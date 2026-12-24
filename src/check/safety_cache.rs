@@ -114,8 +114,9 @@ impl Checker<'_> {
         if *elem == NO_TY || *elem == self.types.error { return false; }
         let ok = match s.name.as_str() {
             "get" => require_send && name == "Cell" && sm == Some("cell") && s.params.is_empty() && s.ret == *elem,
-            "replace" => name == "Cell" && sm == Some("cell") && s.params.len() == 1 && s.ret == *elem,
+            "replace" => matches!((sm, name.as_str()), (Some("cell"), "Cell") | (Some("box"), "Box")) && s.params.len() == 1 && s.ret == *elem,
             "take" | "take_live" if name == "Uninit" => sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
+            "take" if name == "Box" => sm == Some("box") && s.params.is_empty() && s.ret == *elem,
             "take" => name == "Vec" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
             "clone" => matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot") && sm == Some("par")
                 && s.params.is_empty() && !s.fallible && s.errs.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
@@ -139,6 +140,7 @@ impl Checker<'_> {
         let esc_ret: Vec<bool> = self.fns.iter().map(|s| {
             seen.clear();
             is_escape_ty(&self.types, s.ret, &mut seen) && !self.std_owned_transfer(s, true)
+                && !is_send_ty(&self.types, self.mod_meta(), s.ret, &mut Vec::new())
         }).collect();
         let (mut ret_b, mut ret_a, mut st_m, mut st_ma) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);

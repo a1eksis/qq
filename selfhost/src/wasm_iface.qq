@@ -172,6 +172,22 @@ emit_slice(g *WGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
  mem_op(&g.b, I64_ST, 0, d + 8)
  fp_addr(g, d)
 
+_st_cstr(g *WGen, off uint, s str):
+ rp = if s.len == 0: 0 else: RODATA_BASE + intern_ro(g, s)
+ lget(&g.b, g.fp_loc); i64c(&g.b, rp); mem_op(&g.b, I64_ST, 0, off)
+ lget(&g.b, g.fp_loc); i64c(&g.b, s.len); mem_op(&g.b, I64_ST, 0, off + 8)
+
+_emit_catch_bind(g *WGen, ai, eloc uint):
+ if g.sm.ctx.carms[ai].bind.len == 0 || ai >= g.sm.carm_var.len || g.sm.carm_var[ai] == NO: return
+ off = g.loc_off[g.sm.carm_var[ai]]; cs = g.sm.carm_es[ai]; cn = g.sm.carm_en[ai]
+ if off == NO: return
+ if cn == 1 { _st_cstr(g, off, g.sm.strs[cs]); return }
+ _st_cstr(g, off, "unknown")
+ for j..cn:
+  s = g.sm.strs[cs + j]
+  lget(&g.b, eloc); wasm_enc.op(&g.b, I32_WRAP); i32c_u(&g.b, pool.fnv1a_32(s)); wasm_enc.op(&g.b, I32_EQ)
+  begin_if(g, VOID); _st_cstr(g, off, s); end_blk(g)
+
 emit_catch(g *WGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
  ii = g.sm.einfo[ex.a]
  if !ii.fallible { wasm_expr.emit_val(g, ex.a, dst); return }
@@ -185,13 +201,13 @@ emit_catch(g *WGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
  gget(&g.b, GLOB_ERR); wasm_enc.op(&g.b, I32_EQZ); br_if(&g.b, 0)
  has_w = false; avs = if ei.r4 == 0: vs else: NO; arty = if ei.r4 == 0: rty else: tys.T_VOID
  for i..ex.c:
-  ca = g.sm.ctx.carms[ex.b + i]
+  ai = ex.b + i; ca = g.sm.ctx.carms[ai]
   if ca.tag_n == 0:
-   has_w = true; _clear_err(g, eloc); wasm_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); br(&g.b, 0); break
+   has_w = true; _emit_catch_bind(g, ai, eloc); _clear_err(g, eloc); wasm_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); br(&g.b, 0); break
   for j..ca.tag_n:
    lget(&g.b, eloc); wasm_enc.op(&g.b, I32_WRAP); i32c_u(&g.b, g.sm.ctx.catch_hash(ca, j)); wasm_enc.op(&g.b, I32_EQ)
    if j > 0: wasm_enc.op(&g.b, I32_OR)
-  begin_if(g, VOID); _clear_err(g, eloc); wasm_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); br(&g.b, 1); end_blk(g)
+  begin_if(g, VOID); _emit_catch_bind(g, ai, eloc); _clear_err(g, eloc); wasm_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); br(&g.b, 1); end_blk(g)
  if !has_w:
   if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { lget(&g.b, eloc); wasm_enc.op(&g.b, I32_WRAP); wasm_stmt.emit_fail_i32(g) }
   elif !ei.fallible: call_trap(g, TRAP_UNHANDLED)

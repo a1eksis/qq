@@ -320,10 +320,12 @@ impl Checker<'_> {
                 Ty::Ptr { is_const: true, inner } if super::thread::has_interior_mut(types, m, inner, &mut Vec::new()) => true,
                 Ty::Slice { inner: i, .. } => is_escape_ty(types, i, &mut Vec::new()),
                 Ty::Opt(i) | Ty::Array { inner: i, .. } => rec(types, m, i, seen),
-                Ty::Struct(s) => vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std).map_or_else(
-                    || types.structs[s.0 as usize].fields.iter().any(|f| rec(types, m, f.ty, seen)),
-                    |(_, _, et)| is_escape_ty(types, et, &mut Vec::new()),
-                ),
+                Ty::Struct(s) => vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std).map(|(_, _, et)| et)
+                    .or_else(|| super::thread::box_elem(types, m, ty))
+                    .map_or_else(
+                        || types.structs[s.0 as usize].fields.iter().any(|f| rec(types, m, f.ty, seen)),
+                        |et| is_escape_ty(types, et, &mut Vec::new()),
+                    ),
                 Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| rec(types, m, *ft, seen))),
                 _ => false,
             }
@@ -364,8 +366,10 @@ impl Checker<'_> {
         let rooted = |e| self.is_const_rooted(arena, e, sum, sc);
         let tail = |body: &[StmtId]| body.last().is_some_and(|&s|
             matches!(arena.get_stmt(s).0, Stmt::Expr(e) if rooted(*e)));
+        let mut addr = false;
         loop {
-            if self.const_arr_exprs.contains(&id) || self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. } | Ty::Str)) { return true; }
+            if self.const_arr_exprs.contains(&id) || (!addr && self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. } | Ty::Str))) { return true; }
+            addr = false;
             match self.expr_res.get(&id) {
                 Some(ExprRes::ConstArray(_)) => return true,
                 Some(ExprRes::WithField(wn, ..)) => return sc.with_roots.get(wn).is_some_and(|w| w.is_const),
@@ -375,6 +379,7 @@ impl Checker<'_> {
             match arena.get_expr(id).0 {
                 Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Try(base)
                 | Expr::Slice { base, .. } | Expr::Cast { inner: base, .. } => id = *base,
+                Expr::AddrOf(base) => { id = *base; addr = true; }
                 Expr::Call { .. } => match self.expr_res.get(&id) {
                     Some(ExprRes::MethodCall { recv, func }) if (sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize]) & 1 != 0 => id = *recv,
                     Some(ExprRes::IfaceCall { recv, iface, method }) => return rooted(*recv) && self.iface_receiver(sum, *iface, *method, true),

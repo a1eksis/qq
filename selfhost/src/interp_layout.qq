@@ -77,7 +77,7 @@ _loc_e(sm *tys.Sema, lt, rv *Vec<uint>, esc *bool, id uint):
  elif k == EK_IF: _loc_if(sm, lt, rv, esc, ex.a)
  elif k == EK_MATCH: _loc_m(sm, lt, rv, esc, ex.a, ex.b, ex.c)
  elif k == EK_TRUST: _loc_s(sm, lt, rv, esc, ex.a, ex.b)
- elif k == EK_CATCH { _loc_e(sm, lt, rv, esc, ex.a); for i..ex.c { ca = sm.ctx.carms[ex.b + i]; _loc_s(sm, lt, rv, esc, ca.b_s, ca.b_n) } }
+ elif k == EK_CATCH { _loc_e(sm, lt, rv, esc, ex.a); for i..ex.c { ai = ex.b + i; ca = sm.ctx.carms[ai]; if ca.bind.len > 0 && ai < sm.carm_var.len { _rec_loc(lt, sm.carm_var[ai], tys.T_STR) }; _loc_s(sm, lt, rv, esc, ca.b_s, ca.b_n) } }
 
 _frame_slot(vm *Vm, cur *uint, ty uint) uint:
  a = slot_align(vm.sm.ty_align(ty))
@@ -151,3 +151,10 @@ pkg coerce_owner_view(vm *Vm, sa, sp, to, dst uint) uint uses alloc mem:
  fp = if vm.borrows != 0: interp_borrows.retag_slice(vm, p, ln, vm.sm.ty_size(vm.sm.elem_ty(to)), to, pp) else: 0
  wr_u64(vm, d, p, 0, fp); wr_u64(vm, d + 8, ln); vm.last_prov = 0
  d
+
+pkg bind_catch_tag(vm *Vm, ai, etag uint) uses alloc mem:
+ if vm.sm.ctx.carms[ai].bind.len == 0 || ai >= vm.sm.carm_var.len || vm.sm.carm_var[ai] == NO: return
+ sm = vm.sm; s = sm.tag_name(etag); slen = s.len; rp = intern_ro(vm, s)
+ if vm.flow != FL_NONE: return
+ la = loc_addr(vm, sm.carm_var[ai])
+ wr_u64(vm, la, rp, 0, vm.last_prov); wr_u64(vm, la + 8, slen); vm.last_prov = 0

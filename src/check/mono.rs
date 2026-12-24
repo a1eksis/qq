@@ -477,7 +477,7 @@ impl Checker<'_> {
             Expr::MatchExpr { scrut, arms } => Expr::MatchExpr { scrut: self.clone_expr(a, scrut, mi, s), arms: self.clone_arms(a, &arms, mi, s) },
             Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.clone_stmts(a, &body, mi, s) },
             Expr::Try(i) => Expr::Try(self.clone_expr(a, i, mi, s)),
-            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.clone_expr(a, inner, mi, s), arms: arms.into_iter().map(|x| CatchArm { tags: x.tags, body: self.clone_stmts(a, &x.body, mi, s) }).collect(), propagate },
+            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.clone_expr(a, inner, mi, s), arms: arms.into_iter().map(|x| CatchArm { tags: x.tags, bind: x.bind, body: self.clone_stmts(a, &x.body, mi, s) }).collect(), propagate },
             Expr::Coalesce { lhs, rhs } => Expr::Coalesce { lhs: self.clone_expr(a, lhs, mi, s), rhs: self.clone_expr(a, rhs, mi, s) },
             Expr::AddrOf(i) => Expr::AddrOf(self.clone_expr(a, i, mi, s)),
             Expr::Deref(i) => Expr::Deref(self.clone_expr(a, i, mi, s)),

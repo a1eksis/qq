@@ -34,6 +34,10 @@ _split_spec(s str) (str, str):
    j = pre.len
    while j > 0 && _is_id_ch(pre[j - 1]): j--
    bef = str.trim_right(pre[..j])
+   if _ends_kw(bef, "as"):
+    r = str.trim_right(bef[..bef.len - 2]); k2 = r.len
+    while k2 > 0 && _is_id_ch(r[k2 - 1]): k2--
+    if k2 < r.len: bef = str.trim_right(r[..k2])
    is_catch = j < pre.len && ((bef.len > 0 && bef[bef.len - 1] == '!' && str.trim_right(bef[..bef.len - 1]).len > 0) || _ends_kw(bef, "catch"))
    if pre.len > 0 && !_ends_kw(pre, "else") && !is_catch: return (s[..last_c], sp)
  (s, "")
@@ -44,30 +48,33 @@ parse_fspec(sp str) uint:
  if sp == "x": return 120
  if sp == "c": return 99
  if sp == "d": return 0x10000
- if sp == "X": return 0x10000 | (2 << 8)
- if sp == "b": return 0x10000 | (3 << 8)
- if sp == "o": return 0x10000 | (4 << 8)
+ if sp in "X", "b", "o": return 0x10000 | ((if sp == "X": 2 elif sp == "b": 3 else: 4) << 8)
  if sp.len >= 2 && (sp[0] == '0' || sp[sp.len-1] == 'd'):
   i = 0; w = 0
   while i < sp.len && '0' <= sp[i] <= '9':
-   w = w * 10 + ((sp[i] - '0') as uint)
-   if w > 64: return 0x20000
-   i++
+   w = w * 10 + ((sp[i] - '0') as uint); if w > 64 { return 0x20000 }; i++
   if w == 0: return 0x20000
   kind = 0
   if i < sp.len:
    if i + 1 != sp.len: return 0x20000
    ch = sp[i]
-   if ch == 'x': kind = 1
-   elif ch == 'X': kind = 2
-   elif ch == 'b': kind = 3
-   elif ch == 'o': kind = 4
-   elif ch == 'd': kind = if sp[0] == '0': 0 else: 5
-   else: return 0x20000
+   kind = if ch == 'x': 1 elif ch == 'X': 2 elif ch == 'b': 3 elif ch == 'o': 4 elif ch == 'd': (if sp[0] == '0': 0 else: 5) else: return 0x20000
   return 0x10000 | (kind << 8) | w
  0x20000
 
 fspec_arg(code uint) uint: code & 0xffff
+
+_unesc_q(sp *pool.Pool, s str) str uses alloc mem:
+ out = str.buf_with_cap(s.len); n = s.len; i = 0; q = 0 as byte
+ while i < n:
+  c = s[i]
+  if q != 0:
+   if c == '\\' && i + 1 < n { if q == 1 && s[i + 1] == '"' { out.push_byte('"'); q = 0 } else { out.push_byte(c); out.push_byte(s[i + 1]) }; i += 2; continue }
+   if q != 1 && c == q: q = 0
+  elif c == '\\' && i + 1 < n && s[i + 1] == '"' { out.push_byte('"'); q = 1; i += 2; continue }
+  elif c == '"' || c == '\'': q = c
+  out.push_byte(c); i++
+ sp.take(&out)
 
 // Plain runs live in the source file. Only decoded escapes need pooled bytes.
 _push_lit(p *prs.Parser, lit *str.Buf, tail str) uses alloc mem:
@@ -85,13 +92,14 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
   b = raw[i]
   if b=='{' && (i+1==n || raw[i+1]!='{'):
    _push_lit(p, &lit, raw[start..i]); start=n
-   i++; es = i; d = 1; q = 0 as byte
+   i++; es = i; d = 1; q = 0 as byte; has_eq = false
    while i < n && d > 0:
     c = raw[i]
     if q != 0:
-     if c == '\\' && i + 1 < n { i += 2; continue }
-     if c == q: q = 0
+     if c == '\\' && i + 1 < n { if q == 1 && raw[i + 1] == '"' { q = 0 }; i += 2; continue }
+     if q != 1 && c == q: q = 0
      i++; continue
+    if c == '\\' && i + 1 < n && raw[i + 1] == '"' { has_eq = true; q = 1; i += 2; continue }
     if c == '"' || c == '\'': q = c
     elif c == '{': d++
     elif c == '}': d--
@@ -100,21 +108,22 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
    while es<i && str.is_space(raw[es]): es++
    inner=str.trim_right(raw[es..i]); i++; start=i
    if inner.len == 0 { err_code(ctx, "E018", p.file, ln, col, "empty interpolation '{}' in f-string"); continue }
+   if has_eq: inner = _unesc_q(&p.ctx.sp, inner)
    esrc, spec = _split_spec(inner)
    while at<es:
     if raw[at]=='\n' { el++; ec=1 } else: ec++
     at++
-   stoks=lex.lex_vec(ctx,p.file,esrc,el,ec)
+   stoks=lex.lex_vec(p.ctx,p.file,esrc,el,ec)
    // Keep :x outside indentation. A real postfix !a|b can claim the suffix.
    tail = if spec.len > 0: inner[esrc.len..] else: ""
    fmt_at = 0
    for j..stoks.len:
     if tail.len > 0 && stoks[j].kind == TK_NL && stoks[j].start == esrc.len && !str.contains(tail, "\n"): fmt_at = j
     stoks[j].start+=base+es
-   sub = prs.Parser{=ctx sc=p.sc file=p.file toks=stoks.as_slice() depth=p.depth + 1 =fmt_at fmt_tail=tail}
+   sub = prs.Parser{ctx=p.ctx sc=p.sc file=p.file toks=stoks.as_slice() depth=p.depth + 1 =fmt_at fmt_tail=tail}
    eid = pexpr.parse_expr(&sub)
    ck = sub.cur().kind
-   if ck != TK_EOF && ck != TK_NL: err_code(ctx, "E010", p.file, ln, col, "unexpected trailing tokens in f-string interpolation")
+   if ck != TK_EOF && ck != TK_NL: err_code(p.ctx, "E010", p.file, ln, col, "unexpected trailing tokens in f-string interpolation")
    p.sc.ids.push(eid); p.sc.strs.push(if sub.fmt_tail.len > 0: spec else: "")
    continue
   if b!='{' && b!='}' && (b!='\\' || i+1==n) { i++; continue }
@@ -453,10 +462,7 @@ _expr_may_mut(ctx *Ctx, id uint) bool:
  if k == EK_FIELD || k == EK_ADDROF || k == EK_DEREF: return _expr_may_mut(ctx, ex.a)
  if k == EK_INDEX || k == EK_COALESCE: return _expr_may_mut(ctx, ex.a) || _expr_may_mut(ctx, ex.b)
  if k == EK_BINARY: return _expr_may_mut(ctx, ex.b) || _expr_may_mut(ctx, ex.c)
- if k==EK_CHAINED:
-  for i..ex.b:
-   if _expr_may_mut(ctx,ctx.ids[ex.a+i]): return true
-  return false
+ if k == EK_CHAINED { for i..ex.b { if _expr_may_mut(ctx, ctx.ids[ex.a + i]): return true }; return false }
  if k == EK_SLICE: return _expr_may_mut(ctx, ex.a) || _expr_may_mut(ctx, ex.b) || _expr_may_mut(ctx, ex.c)
  true
 

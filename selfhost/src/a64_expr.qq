@@ -390,6 +390,23 @@ _emit_chk_idx(g *AGen, ex Expr, ty, dst uint):
  g.a.patch_cc_here(j_oob, a64_asm.CC_HS)
  if dst == 0: fp_addr(g, 0, d)
 
+_emit_catch_bind(g *AGen, ai uint):
+ if g.sm.ctx.carms[ai].bind.len == 0 || ai >= g.sm.carm_var.len || g.sm.carm_var[ai] == NO: return
+ off = g.loc_off[g.sm.carm_var[ai]]; cs = g.sm.carm_es[ai]; cn = g.sm.carm_en[ai]
+ if cn == 1:
+  s = g.sm.strs[cs]; ro = intern_ro(g, s); a64_rt.emit_ro_addr(&g.a, 14, ro); g.a.mov_imm64(15, s.len)
+  fp_addr(g, 16, off); g.a.stp_off(14, 15, 16, 0); return
+ unk = intern_ro(g, "unknown"); a64_rt.emit_ro_addr(&g.a, 14, unk); g.a.mov_imm64(15, 7)
+ fp_addr(g, 16, off); g.a.stp_off(14, 15, 16, 0)
+ if cn == 0: return
+ eb = g.scr.len
+ for j..cn:
+  s = g.sm.strs[cs + j]; g.a.mov_imm64(16, pool.fnv1a_32(s)); g.a.cmp32(1, 16); j_no = g.a.reserve()
+  ro = intern_ro(g, s); a64_rt.emit_ro_addr(&g.a, 14, ro); g.a.mov_imm64(15, s.len)
+  fp_addr(g, 16, off); g.a.stp_off(14, 15, 16, 0); jp = g.a.reserve(); g.scr.push(jp); g.a.patch_cc_here(j_no, a64_asm.CC_NE)
+ for j in eb..g.scr.len: g.a.patch_b_here(g.scr[j])
+ g.scr.len = eb
+
 _emit_catch(g *AGen, ex Expr, ei ExprInfo, dst uint):
  ii = g.sm.einfo[ex.a]
  if !ii.fallible { emit_val(g, ex.a, dst); return }
@@ -403,7 +420,7 @@ _emit_catch(g *AGen, ex Expr, ei ExprInfo, dst uint):
  keep_err = ei.fallible && !ex.flag
  has_w = false; avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: T_VOID
  for i..ex.c:
-  ca = g.sm.ctx.carms[ex.b + i]; has_w = ca.tag_n == 0; j_nx = NO
+  ai = ex.b + i; ca = g.sm.ctx.carms[ai]; has_w = ca.tag_n == 0; j_nx = NO
   if !has_w:
    // A failed comparison leaves the original error in w1 for the next arm.
    hb = g.scr.len
@@ -412,6 +429,7 @@ _emit_catch(g *AGen, ex Expr, ei ExprInfo, dst uint):
     if j + 1 < ca.tag_n: g.scr.push(g.a.reserve()) else: j_nx = g.a.reserve()
    for j in hb..g.scr.len: g.a.patch_cc_here(g.scr[j], a64_asm.CC_EQ)
    g.scr.len = hb
+  _emit_catch_bind(g, ai)
   a64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
   if keep_err: g.a.movz(1, 0, 0)
   if has_w: break

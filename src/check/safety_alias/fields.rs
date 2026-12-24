@@ -35,6 +35,8 @@ pub(in super::super) fn std_container_ext_mut_ptr(types: &TypeArena, m: super::s
         return Some(args.iter().any(|&a| safety_arena::has_ext_mut_ptr(types, m, a, seen)));
     } else if mn == "map_iter" && let Some((_, on, args)) = &si.generic_origin && on == "MapIntoIter" {
         return Some(args.iter().any(|&a| safety_arena::has_ext_mut_ptr(types, m, a, seen)));
+    } else if mn == "box" && let Some((_, on, args)) = &si.generic_origin && on == "Box" {
+        return Some(args.iter().any(|&a| safety_arena::has_ext_mut_ptr(types, m, a, seen)));
     }
     None
 }

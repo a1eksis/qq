@@ -405,6 +405,14 @@ pub(in super::super) fn is_uninit_struct(types: &TypeArena, m: ModMeta<'_>, sid:
     })
 }
 
+pub(in super::super) fn box_elem(types: &TypeArena, m: ModMeta<'_>, ty: TyId) -> Option<TyId> {
+    let Ty::Struct(sid) = *types.get(ty) else { return None };
+    let si = types.structs.get(sid.0 as usize)?;
+    si.generic_origin.as_ref().and_then(|(orig_m, name, args)| {
+        (name == "Box" && args.len() == 1 && std_short_name(m, *orig_m) == Some("box")).then_some(args[0])
+    })
+}
+
 impl SafetySummaries {
     pub(in super::super) fn is_move_ty(&self, types: &TypeArena, ty: TyId) -> bool {
         super::super::layout::value_node(types, ty, false).is_some_and(|i| self.non_copy[i])

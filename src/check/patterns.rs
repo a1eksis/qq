@@ -295,8 +295,9 @@ impl Checker<'_> {
         let alts = match &a.pat { Pattern::Or(ps) => ps.as_slice(), p => std::slice::from_ref(p) };
         let Some(first) = alts.first() else { return };
         let en = &self.types.enums[eid.0 as usize];
-        let mut_b = binding_layout(first, en).find_map(|(b, t)| (b != "_" && super::safety_util::contains_mut_ptr(&self.types, t, &mut Vec::new())).then_some(t));
+        let mut_b = binding_layout(first, en).find_map(|(b, t)| (b != "_" && !(borrowed && sum.is_move_ty(&self.types, t)) && super::safety_util::contains_mut_ptr(&self.types, t, &mut Vec::new())).then_some(t));
         if let Some(bt) = mut_b { self.check_const_match(arena, arm.0, bt, sum, sc); }
+        let readonly = borrowed && self.is_const_rooted(arena, arm.0, sum, sc);
         let en = &self.types.enums[eid.0 as usize];
         let takes = !borrowed && binding_layout(first, en).any(|(b, t)| b != "_" && sum.is_move_ty(&self.types, t));
         if takes {
@@ -316,7 +317,7 @@ impl Checker<'_> {
                     if !sc.in_trust && !sc.fn_has_mem && super::safety::thread::has_interior_mut(&self.types, self.mod_meta(), ty, &mut Vec::new()) {
                         bad_interior = true;
                     }
-                    sc.match_owners.push((bv, false));
+                    sc.match_owners.push((bv, readonly));
                 } else if sum.is_owning_ty(&self.types, ty) { owners_to_bind.push((i, bv, ty)); }
             } else if !is_escape_ty(&self.types, ty, &mut Vec::new()) {
                 st.bind(bv, false, false, OwnerPair::default());

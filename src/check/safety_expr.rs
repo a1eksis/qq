@@ -202,14 +202,17 @@ impl Checker<'_> {
                 if *propagate && self.catch_has_unhandled(*inner, arms) { self.check_exit(arena, sum, sc, st); }
                 let base_st = st.clone();
                 let mut ae = false;
-                for a in arms {
+                for (ai, a) in arms.iter().enumerate() {
                     let mut as_ = base_st.clone();
+                    if let Some(b) = &a.bind {
+                        sc.scopes.push(FxMap::default()); let vid = sc.def_var((id.0 | 0x4000_0000, ai as u32), b);
+                        sc.set_var_ty(vid, self.types.str_); as_.bind(vid, false, false, Default::default());
+                    }
                     ae |= self.safety_block(arena, &a.body, sum, sc, &mut as_, dest, &mut dfe);
+                    if a.bind.is_some() { sc.scopes.pop(); }
                     if !as_.diverged { st.union_from(&as_); }
                 }
-                if ret_pos && !st.diverged && sc.esc_ret && ie {
-                    self.emit_e122(sc, span, DANGLING_RETURN.into());
-                }
+                if ret_pos && !st.diverged && sc.esc_ret && ie { self.emit_e122(sc, span, DANGLING_RETURN.into()); }
                 return ie || ae;
             }
             Expr::Lambda { .. } => self.safety_lambda(arena, id, span, sum, sc, st),

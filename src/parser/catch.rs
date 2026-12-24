@@ -8,16 +8,31 @@ impl Parser<'_> {
         if self.no_inline_catch || self.pending_eq() || self.peek(i).kind != TokKind::Bang { return false; }
         let first = i;
         while matches!(self.peek(i + 1).kind, TokKind::Ident(_)) {
-            match self.peek(i + 2).kind {
-                TokKind::Pipe => i += 2,
-                TokKind::Colon => return true,
-                TokKind::Newline if i > first => return self.format_tail.is_some_and(|(_, at)| at == self.peek(i + 2).span.start as usize),
+            if self.peek(i + 2).kind == TokKind::Pipe { i += 2; continue; }
+            let mut end = i + 2;
+            let bound = self.peek(end).kind == TokKind::As && matches!(self.peek(end + 1).kind, TokKind::Ident(_));
+            if bound { end += 2; }
+            return match self.peek(end).kind {
+                TokKind::Colon => true,
+                TokKind::Newline if i > first || bound => self.format_tail.is_some_and(|(_, at)| at == self.peek(end).span.start as usize),
                 // In a comma-free call, `1 !a|b {3}` can be three arguments.
-                TokKind::LBrace => return (i == first || !self.in_call_arg) && !self.in_inline_arm,
-                _ => return false,
-            }
+                TokKind::LBrace => (i == first || bound || !self.in_call_arg) && !self.in_inline_arm,
+                _ => false,
+            };
         }
         false
+    }
+
+    fn parse_catch_bind(&mut self) -> Option<String> {
+        if !self.eat(&TokKind::As) { return None; }
+        let (name, _) = self.expect_ident("error tag binding name");
+        (name != "_").then_some(name)
+    }
+
+    fn at_single_catch_head(&self) -> bool {
+        if !self.at_ident() { return false; }
+        let k1 = self.peek(1).kind.clone();
+        k1 == TokKind::Colon || (k1 == TokKind::As && matches!(self.peek(2).kind, TokKind::Ident(_)) && self.peek(3).kind == TokKind::Colon)
     }
 
     fn parse_catch_tags(&mut self) -> Vec<String> {
@@ -54,9 +69,9 @@ impl Parser<'_> {
                 self.skip_nl_and_docs();
                 if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
                 let before = self.pos;
-                let tags = if self.at_ident() { self.parse_catch_tags() } else { Vec::new() };
+                let (tags, bind) = if self.at_ident() { (self.parse_catch_tags(), self.parse_catch_bind()) } else { (Vec::new(), None) };
                 let body = self.with_brace(Self::parse_catch_block);
-                arms.push(CatchArm { tags, body });
+                arms.push(CatchArm { tags, bind, body });
                 self.eat(&TokKind::Semi); self.eat(&TokKind::Comma);
                 if self.pos == before { self.bump(); }
             }
@@ -67,17 +82,18 @@ impl Parser<'_> {
             return arms;
         }
         // In `xs[f() catch lo | mask:end]`, the pipe belongs to the fallback expression.
-        let tags = if self.at_ident() && self.peek(1).kind == TokKind::Colon {
+        let (tags, bind) = if self.at_single_catch_head() {
             let tags = self.parse_catch_tags();
+            let bind = self.parse_catch_bind();
             self.bump(); // colon
-            tags
-        } else { Vec::new() };
+            (tags, bind)
+        } else { (Vec::new(), None) };
         let pv = self.val_end(); self.set_val_end(0);
         let body = self.with_flags(false, false, |p| {
             if p.at(&TokKind::LBrace) { p.with_brace(Self::parse_block) } else { vec![p.parse_stmt()] }
         });
         self.set_val_end(pv);
-        vec![CatchArm { tags, body }]
+        vec![CatchArm { tags, bind, body }]
     }
 
     pub(super) fn parse_inline_catch(&mut self, inner: ExprId, start: Span) -> ExprId {
@@ -85,6 +101,7 @@ impl Parser<'_> {
         while self.at_inline_catch(0) {
             self.bump();
             let tags = self.parse_catch_tags();
+            let bind = self.parse_catch_bind();
             let outer = std::mem::replace(&mut self.in_inline_arm, true);
             self.no_inline_catch = true;
             let body = if self.at(&TokKind::Newline) && let Some((tail, at)) = self.format_tail.take() {
@@ -98,7 +115,7 @@ impl Parser<'_> {
             } else { self.parse_catch_block() };
             self.no_inline_catch = false;
             self.in_inline_arm = outer;
-            arms.push(CatchArm { tags, body });
+            arms.push(CatchArm { tags, bind, body });
         }
         self.expr(Expr::Catch { inner, arms, propagate: true }, start)
     }

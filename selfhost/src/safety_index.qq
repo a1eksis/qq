@@ -329,7 +329,7 @@ _can_recv_esc(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
  if k == K_SLICE: return safety_util.is_escape_ty0(sm, t.a)
  if k == K_OPT || k == K_ARRAY: return _can_recv_esc(sm, t.a, seen)
  if k == K_STRUCT:
-  vb = sm.vec_buf_elem(ty)
+  vb = sm.vec_buf_elem(ty); if vb == NO: vb = safety_flags.box_elem(sm, ty)
   if vb != NO: return safety_util.is_escape_ty0(sm, vb)
   si = sm.structs[t.a]
   for i..si.f_n { if _can_recv_esc(sm, sm.sfields[si.f_s + i].ty, seen) { return true } }
@@ -385,14 +385,16 @@ readonly_payload(sc const *SCtx,vid uint) bool:
 
 // Follow result paths only. A method may return a fresh value even on a const receiver.
 const_rooted(sc *SCtx,id uint) bool uses alloc mem:
- sm=sc.sm; ctx=sm.ctx
+ sm=sc.sm; ctx=sm.ctx; addr=false
  while id!=NO&&id<sm.einfo.len:
   ei=sm.einfo[id]; t=ei.ty
-  if (ei.arr_flags&ARR_CONST)!=0||ei.rk==RK_CONST_ARR||(t!=NO&&(sm.is_const_ptr(t)||sm.is_const_slice(t)||sm.tys[t].kind==K_STR)): return true
+  if (ei.arr_flags&ARR_CONST)!=0||ei.rk==RK_CONST_ARR||(!addr&&t!=NO&&(sm.is_const_ptr(t)||sm.is_const_slice(t)||sm.tys[t].kind==K_STR)): return true
+  addr=false
   if ei.rk==RK_WITH_FIELD: return ei.r1<sc.with_has.len&&(sc.with_has[ei.r1]&2)!=0
   if ei.rk==RK_LOCAL && sc.match_own.len>0: return readonly_payload(sc,ei.r1)
   ex=ctx.exprs[id]; k=ex.kind
   if k in EK_FIELD,EK_INDEX,EK_DEREF,EK_TRY,EK_SLICE: id=ex.a
+  elif k==EK_ADDROF { id=ex.a; addr=true }
   elif k==EK_CAST: id=ex.b
   elif k==EK_CALL:
    ce=sm.einfo[ex.a]

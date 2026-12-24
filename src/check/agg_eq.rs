@@ -32,7 +32,7 @@ impl Checker<'_> {
             (Some("sync"), "Mutex" | "Cond" | "Thread" | "Barrier" | "RwLock" | "Semaphore" | "MutexGuard" | "RwReadGuard" | "RwWriteGuard" | "SemGuard" | "Pool")
             | (Some("par"), "Future" | "Scope" | "LockGuard" | "Locked" | "Shared" | "SharedLock" | "OneShot")
             | (Some("async"), "Waker") | (Some("net"), "TcpStream" | "TcpListener" | "UdpSocket" | "Poller")
-            | (Some("fs"), "File") | (Some("http"), "Server") | (Some("h2"), "H2Conn") | (Some("cell"), "SyncCell")
+            | (Some("fs"), "File") | (Some("http"), "Server") | (Some("h2"), "H2Conn") | (Some("cell"), "SyncCell") | (Some("box"), "Box")
         )
     }
 

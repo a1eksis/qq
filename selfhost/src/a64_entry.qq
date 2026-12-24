@@ -34,6 +34,24 @@ pkg emit_main(g *AGen, entry uint, is_test bool, argc_off, fmt_pos, init_hwc_pos
  g.a.mov32(0, 0); g.a.mov_reg(19, 0); g.a.mov_reg(20, 1)
  a64_rt.emit_glob_addr(&g.a, 16, argc_off); g.a.stp_off(0, 1, 16, 0)
  if init_hwc_pos != NO: g.a.bl_pos(init_hwc_pos)
+ launches = g.need_cap || a64_linux.has_rt(g.rt_used, a64_rt.RT_RUN_PROC)
+ // Runtime thunks can write a diagnostic even without explicit user I/O.
+ if g.rt_used != 0 || g.need_cap || g.has_trap || is_test || g.sm.fns[entry].fallible:
+  g.a.movz(0, 13, 0) // SIGPIPE
+  if g.is_linux:
+   g.a.movz(1, 1, 0) // SIG_IGN
+   g.a.stp_off(1, 31, 31, 48); g.a.stp_off(31, 31, 31, 64)
+   g.a.add_imm(1, 31, 48); g.a.movz(3, 8, 0)
+   if launches: a64_rt.emit_glob_addr(&g.a, 2, argc_off - linux_abi.SIGACT_SLOT)
+   else: g.a.movz(2, 0, 0)
+   a64_linux.svc(&g.a, linux_abi.SYS_RT_SIGACTION)
+  else:
+   // Darwin keeps the return-only handler until exec. Preserve an inherited SIG_IGN.
+   g.a.adr(1, 8); g.a.b(2); g.a.ret()
+   a64_rt.call_imp(&g.a, imps, "_signal")
+   g.a.cmp_imm(0, 1); done = g.a.reserve()
+   g.a.movz(0, 13, 0); g.a.movz(1, 1, 0); a64_rt.call_imp(&g.a, imps, "_signal")
+   g.a.patch_cc_here(done, CC_NE)
  if !is_test:
   g.a.bl_pos(g.init_pos)
   ef = g.sm.fns[entry]

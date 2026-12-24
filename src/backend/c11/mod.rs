@@ -121,11 +121,25 @@ fn emit_unit(prog: &MirProgram, live: &[bool], report_mode: bool, test_driver: b
     (s, used)
 }
 
+fn emit_main_start(s: &mut String, u: &Used, args: bool) {
+    let proc = u.has_capture || u.has(RuntimeFn::RunProc);
+    // A caught disposition resets on exec. An inherited SIG_IGN must stay ignored.
+    s.push_str(if args { "int main(int argc, char **argv) {\n" } else { "int main(void) {\n" });
+    s.push_str("#ifdef SIGPIPE\n");
+    if proc {
+        s.push_str(" struct sigaction sa = {0}, old; sa.sa_handler = qq_pipe; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_RESTART;\n if (!sigaction(SIGPIPE, &sa, &old) && old.sa_handler == SIG_IGN) signal(SIGPIPE, SIG_IGN);\n");
+    } else {
+        s.push_str(" signal(SIGPIPE, SIG_IGN);\n");
+    }
+    s.push_str("#endif\n");
+}
+
 pub fn emit_c(prog: &MirProgram, entry: Option<FnId>, report_mode: bool) -> String {
     let live = entry.map_or_else(|| vec![true; prog.fns.len()], |eid| reachable_fns(prog, &[eid]));
     let (mut s, used) = emit_unit(prog, &live, report_mode, false);
     if let Some(eid) = entry {
-        s.push_str(if used.need_args() { "int main(int argc, char **argv) {\n qq_argc = argc; qq_argv = argv;\n" } else { "int main(void) {\n" });
+        emit_main_start(&mut s, &used, used.need_args());
+        if used.need_args() { s.push_str(" qq_argc = argc; qq_argv = argv;\n"); }
         if report_mode { s.push_str(rt::REPORT_STDIO); }
         emit_entry_call(&mut s, prog, eid, report_mode, " ");
         s.push_str("}\n");
@@ -136,7 +150,8 @@ pub fn emit_c(prog: &MirProgram, entry: Option<FnId>, report_mode: bool) -> Stri
 /// Emit a single C11 test-runner executable dispatching `argv[1]` (test index) for `qqc test --diff`.
 pub fn emit_test_driver_c(prog: &MirProgram, entries: &[FnId]) -> String {
     let (mut s, used) = emit_unit(prog, &reachable_fns(prog, entries), true, true);
-    s.push_str("int main(int argc, char **argv) {\n if (argc < 2) return 2;\n int idx = atoi(argv[1]);\n");
+    emit_main_start(&mut s, &used, true);
+    s.push_str(" if (argc < 2) return 2;\n int idx = atoi(argv[1]);\n");
     s.push_str(rt::REPORT_STDIO);
     if used.need_args() { s.push_str(" qq_argc = argc - 2; qq_argv = argv + 2;\n"); }
     s.push_str(" switch (idx) {\n");
@@ -167,7 +182,6 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         (u.has_capture || u.any(&[FsAt, ReadDir, Mkdir, ChmodExec, WriteFd, ReadFd, TruncateFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
         (u.has(RunProc), "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n"),
         (u.has_capture && !u.has(RunProc), "#include <sys/wait.h>\n"),
-        (u.has_capture, "#include <signal.h>\n"),
         (u.any(&[ClockNs, UnixMs, SleepNs, TcpConnect, PollFds]), "#include <time.h>\n"),
         (need_pthread, "#include <pthread.h>\n"),
         (u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n"),
@@ -216,6 +230,12 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         s.push_str("#else\n#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n#endif\n");
     }
 
+    if u.has_capture || u.has(RunProc) {
+        // Split builds share the preamble. Only the first unit contains main.
+        s.push_str("#include <signal.h>\n#ifdef SIGPIPE\nstatic inline void qq_pipe(int sig) { (void)sig; }\n#endif\n");
+    } else if u.has_trap || u.fallible || report_mode || u.any(&[WriteFd, PrintStr, EprintStr, PrintU, PrintI, PrintF]) {
+        s.push_str("#if __STDC_HOSTED__ && !defined(_WIN32)\n#include <signal.h>\n#endif\n");
+    }
     s.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define QQ_COLD __attribute__((cold))\n#define QQ_MALLOC __attribute__((malloc))\n#define QQ_UNLIKELY(x) __builtin_expect(!!(x), 0)\n");
     if u.mem {
         s.push_str("typedef uint16_t qq_u16 __attribute__((aligned(1),may_alias)); typedef uint32_t qq_u32 __attribute__((aligned(1),may_alias)); typedef uint64_t qq_u64 __attribute__((aligned(1),may_alias));\n");

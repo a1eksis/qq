@@ -51,18 +51,23 @@ pub fn run(prog: &MirProgram, entry: FnId) -> RunResult {
 }
 
 pub fn run_opts(prog: &MirProgram, entry: FnId, args: &[String], allow_os: bool) -> RunResult {
-    let (mut res, streams) = run_bytes(prog, entry, args, allow_os);
+    let (mut res, streams) = run_bytes(prog, entry, args, allow_os, false);
     // Convert only after all writes. A code point may span more than one write.
     [res.stdout, res.stderr] = streams.map(|v| String::from_utf8(v)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
     res
 }
 
-pub(crate) fn run_bytes(prog: &MirProgram, entry: FnId, args: &[String], allow_os: bool) -> (RunResult, [Vec<u8>; 2]) {
+pub(crate) fn run_cli(prog: &MirProgram, entry: FnId, args: &[String]) -> RunResult {
+    run_bytes(prog, entry, args, true, true).0
+}
+
+fn run_bytes(prog: &MirProgram, entry: FnId, args: &[String], allow_os: bool, stream: bool) -> (RunResult, [Vec<u8>; 2]) {
     let mut vm = match Vm::new(prog, args, allow_os) {
         Ok(vm) => vm,
         Err(code) => return (RunResult { trapped: Some(code), ..Default::default() }, Default::default()),
     };
+    vm.stream = stream;
     if let Some(init) = prog.init_fn
         && vm.exec_fn(init.0 as usize, &[]).is_none()
     {
@@ -96,6 +101,7 @@ pub(crate) struct Vm<'a> {
     start: Instant,
     pub(crate) res: RunResult,
     streams: [Vec<u8>; 2],
+    stream: bool,
 }
 
 struct Frame {
@@ -138,7 +144,7 @@ impl<'a> Vm<'a> {
             heap_base: heap_off, heap_end, heap_live: Vec::new(), sp,
             allow_os, live: HashMap::new(), free_list: Vec::new(), files: HashMap::new(),
             socks: HashMap::new(), next_sync: 1, start: Instant::now(), res: RunResult::default(),
-            streams: Default::default(),
+            streams: Default::default(), stream: false,
         })
     }
 
@@ -174,23 +180,15 @@ impl<'a> Vm<'a> {
         Some(String::from_utf8_lossy(&self.mem[r]).into_owned())
     }
 
-    fn append(dst: &mut Vec<u8>, bytes: &[u8], nl: bool) -> Option<()> {
-        if bytes.len() + usize::from(nl) > MAX_OUT_BYTES - dst.len() { return None; }
-        dst.extend_from_slice(bytes);
-        if nl { dst.push(b'\n'); }
-        Some(())
-    }
-
     pub(crate) fn push_out(&mut self, is_err: bool, data: impl AsRef<[u8]>, nl: bool) -> Option<()> {
-        let wrote = Self::append(&mut self.streams[usize::from(is_err)], data.as_ref(), nl);
-        self.tr(wrote, 0x22)
+        let wrote = crate::interp_rt::append(&mut self.streams, self.stream, is_err, data.as_ref(), nl, false);
+        self.tr(wrote, 0x22).map(|_| ())
     }
 
     fn write_out(&mut self, is_err: bool, ptr: u64, len: u64, nl: bool) -> Option<u64> {
         let r = self.slice_range(ptr, len)?;
-        let wrote = Self::append(&mut self.streams[usize::from(is_err)], &self.mem[r], nl);
-        self.tr(wrote, 0x22)?;
-        Some(len)
+        let wrote = crate::interp_rt::append(&mut self.streams, self.stream, is_err, &self.mem[r], nl, !nl);
+        self.tr(wrote, 0x22)
     }
 
     pub(crate) fn read_u64_at(&self, off: usize) -> u64 {

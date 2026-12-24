@@ -6,6 +6,7 @@ _SYS_LSEEK = 8; _SYS_PREAD64 = 17; _SYS_PWRITE64 = 18; _SYS_FSYNC = 74; _SYS_FDA
 _SYS_ACCESS = 21; _SYS_NANOSLEEP = 35; _SYS_GETPID = 39
 _SYS_CLOCK_GETTIME = 228; _SYS_EXIT_GROUP = 231; _SYS_OPENAT = 257
 _SYS_MKDIRAT = 258; _SYS_NEWFSTATAT = 262; _SYS_UNLINKAT = 263; _SYS_RENAMEAT = 264; _SYS_FCHMODAT = 268; _SYS_GETRANDOM = 318
+pkg const SYS_RT_SIGACTION = 13
 _O_CLOEXEC = 1 << 19
 _AT_FDCWD = 0xffffffffffffff9c // -100
 U64_MAX = 0xffffffffffffffff
@@ -177,20 +178,28 @@ _leaf_sys(a *Asm, n uint) uint:
  if n in _SYS_READ,_SYS_WRITE,_SYS_PREAD64,_SYS_PWRITE64,_SYS_FSYNC,_SYS_FDATASYNC,_SYS_FTRUNCATE { a.cmp_i(RAX, -4); a.jcc_pos(CC_E, retry) }
  norm_sys(a, false); a.ret_(); p
 
-emit_start(a *Asm, main_pos, argc_off uint) uint uses alloc:
+emit_start(a *Asm, main_pos, argc_off, used uint, need_cap, has_trap bool) uint uses alloc:
  a.align_nop(16)
  p = a.pos()
  a.load(RDI, RSP, 0, 8); a.lea(RSI, RSP, 8)
  lea_glob(a, RDX, argc_off)
  a.store(RDX, 0, RDI, 8); a.store(RDX, 8, RSI, 8)
  a.mov_ri64(RBP, 0); a.and_i(RSP, -16)
+ // A closed peer or pipe must return a write error to the caller.
+ launches = need_cap || rt_bit(used, RT_RUN_PROC)
+ if used != 0 || need_cap || has_trap:
+  if launches: a.sub_i(RDX, linux_abi.SIGACT_SLOT as int) else: a.mov_ri64(RDX, 0)
+  a.mov_ri64(RAX, 1)
+  a.push(RBP); a.push(RBP); a.push(RBP); a.push(RAX) // SIG_IGN, flags, restorer, mask
+  a.mov_ri64(RDI, linux_abi.SIGPIPE); a.mov_rr(RSI, RSP); a.mov_ri64(R10, 8)
+  sys(a, SYS_RT_SIGACTION); a.add_i(RSP, 32)
  a.call_pos(main_pos)
  a.mov_rr(RDI, RAX); sys(a, _SYS_EXIT_GROUP); a.ud2()
  p
 
 emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_str bool, ro *Buf) RtOut uses alloc mem:
  rpos = vec.filled<uint>(RT_COUNT + 2, ast.NO)
- argc_off = pool.align_u(glob_sz, 16)
+ argc_off = linux_abi.argc_offset(glob_sz, need_cap || rt_bit(used, RT_RUN_PROC))
  hs_off = if need_hs: pool.align_u(argc_off + 16, 8) else: 0
  need_sha = rt_bit(used, RT_SHA256_BLOCK)
  sha_off = if need_hs: hs_off + 32 else: argc_off + 16

@@ -454,12 +454,13 @@ pub fn err_tag_name(mir: &MirProgram, tag: u32) -> &str {
 }
 
 pub fn finish_run(mir: &MirProgram, res: &RunResult, label: &str) -> i32 {
+    use std::io::Write;
     if let Some(code) = res.trapped {
-        eprintln!("qqc [{label}]: trapped with code 0x{code:02x}");
+        let _ = writeln!(std::io::stderr().lock(),"qqc [{label}]: trapped with code 0x{code:02x}");
         return 1;
     }
     if res.err_tag != 0 {
-        eprintln!(
+        let _ = writeln!(std::io::stderr().lock(),
             "qqc [{label}]: returned error '{}' (0x{:08x})",
             err_tag_name(mir, res.err_tag),
             res.err_tag

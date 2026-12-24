@@ -1,7 +1,7 @@
 /// On-demand C11 concurrency (atomics, threads, mutex, cond), networking, and indexing helpers.
 
 import ast.*; import cgen.*; import cval.*; import tys.*
-emit_preamble(g *CGen, is_test bool) uses alloc mem:
+emit_preamble(g *CGen, is_test, library bool) uses alloc mem:
  n_ndb = has(g, BI_TCP_CONN)
  n_poll = g.need_capture || has(g, BI_POLL) || n_ndb
  n_fcntl = g.need_capture || n_ndb || has(g, BI_OPEN_FD) || has(g, BI_CHMOD_EXEC) || has(g, BI_FD_NB) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_ACCEPT) || has(g, BI_FS_AT)
@@ -28,7 +28,6 @@ emit_preamble(g *CGen, is_test bool) uses alloc mem:
   if n_err: w(g, "#include <errno.h>\n")
   if n_sp: w(g, "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n")
   elif g.need_capture: w(g, "#include <sys/wait.h>\n")
-  if g.need_capture: w(g, "#include <signal.h>\n")
   if n_time: w(g, "#include <time.h>\n")
   if n_pth: w(g, "#include <pthread.h>\n")
   if n_sock: w(g, "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n")
@@ -57,6 +56,9 @@ emit_preamble(g *CGen, is_test bool) uses alloc mem:
   if is_test: w(g, "extern int atoi(const char *);\n")
   if !g.need_stdio && (has(g, BI_PRINT_U) || has(g, BI_PRINT_I) || has(g, BI_PRINT_F)): w(g, "extern int printf(const char *, ...);\n")
   w(g, "#else\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n#endif\n")
+ if g.need_capture || (n_sp && !library): w(g, "#include <signal.h>\n")
+ elif !library && (g.need_stdio || has(g, BI_WRITE_FD) || has(g, BI_PRINT_U) || has(g, BI_PRINT_I) || has(g, BI_PRINT_F)):
+  w(g, "#if __STDC_HOSTED__ && !defined(_WIN32)\n#include <signal.h>\n#endif\n")
  w(g, "#if defined(__GNUC__) || defined(__clang__)\n#define QQ_PACKED __attribute__((packed))\n#define QQ_COLD __attribute__((cold))\n#define QQ_MALLOC __attribute__((malloc))\n#define QQ_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#define QQ_KEEP(x) do { __asm__(\"\" : \"+r\"(x)); } while (0)\n#else\n#define QQ_PACKED\n#define QQ_COLD\n#define QQ_MALLOC\n#define QQ_UNLIKELY(x) (x)\n#define QQ_KEEP(x) do { (void)(x); } while (0)\n#endif\n")
  w(g, "typedef struct { uint8_t *ptr; uint64_t len; } qqt_str;\n")
  w(g, "#if defined(__APPLE__)\n#define QQ_SYM(s) __asm__(\"_\" s)\n#else\n#define QQ_SYM(s) __asm__(s)\n#endif\n")

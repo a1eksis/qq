@@ -540,6 +540,13 @@ def run_elf_arm64(
             elif x0 == 2:
                 stderr.extend(chunk)
             uc.reg_write(a64c.UC_ARM64_REG_X0, x2)
+        elif nr == 134:  # rt_sigaction(SIGPIPE, SIG_IGN)
+            assert (x0, uc.reg_read(a64c.UC_ARM64_REG_X3)) == (13, 8)
+            if x2:
+                assert x2 % 16 == 0
+                uc.mem_write(x2, bytes(32))  # inherited SIG_DFL for child processes
+            assert uc.mem_read(x1, 32) == struct.pack("<4Q", 1, 0, 0, 0)
+            uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
         elif nr in (93, 94):  # exit / exit_group
             state["exit"] = x0 & 0xFF
             uc.emu_stop()
@@ -1294,6 +1301,13 @@ def run_elf_rv64(
             elif a0 == 2:
                 stderr.extend(chunk)
             uc.reg_write(rvc.UC_RISCV_REG_A0, a2)
+        elif nr == 134:  # rt_sigaction(SIGPIPE, SIG_IGN)
+            assert (a0, uc.reg_read(rvc.UC_RISCV_REG_A3)) == (13, 8)
+            if a2:
+                assert a2 % 16 == 0
+                uc.mem_write(a2, bytes(24))  # inherited SIG_DFL for child processes
+            assert uc.mem_read(a1, 24) == struct.pack("<3Q", 1, 0, 0)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
         elif nr == 94:  # exit_group
             state["exit"] = a0 & 0xFF
             uc.emu_stop()

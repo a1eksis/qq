@@ -61,7 +61,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "ir" => cmd_ir(&args[1..], stdout),
         "build" | "run" if has_delegated_target(&args[1..]) => delegate_selfhost(&args),
         "build" => cmd_build(&args[1..], stdout),
-        "run" => cmd_run(&args[1..], stdout),
+        "run" => cmd_run(&args[1..]),
         "test" if test::should_delegate(&args[1..]) => delegate_selfhost(&args),
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "guide" | "ownership"
@@ -359,16 +359,14 @@ fn cmd_build(args: &[String], stdout: &mut Output) -> i32 {
     rc
 }
 
-fn cmd_run(args: &[String], stdout: &mut Output) -> i32 {
+fn cmd_run(args: &[String]) -> i32 {
     let (f, files, mir, entry, _) = match load_entry(args, false, "run", false) { Ok(x) => x, Err(c) => return c };
     let mut full_args = vec![files[0].display().to_string()];
     full_args.extend(f.prog_args.iter().cloned());
 
     match f.target {
         Target::Interp => {
-            let (res, [out, err]) = interp::run_bytes(&mir, entry, &full_args, true);
-            stdout.write(|w| w.write_all(&out));
-            let _ = io::stderr().write_all(&err);
+            let res = interp::run_cli(&mir, entry, &full_args);
             finish_run(&mir, &res, "interp")
         }
         Target::Native | Target::C11 => {

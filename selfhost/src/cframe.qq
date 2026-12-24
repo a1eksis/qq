@@ -111,8 +111,15 @@ pkg emit_err_switch(g *CGen, f tys.FnInfo) uses alloc mem:
  w(g, "default:fprintf(stderr,\"qq error 0x%08x\\n\",r.e);}return 1;}\n")
 
 pkg emit_main(g *CGen, entry uint, is_test bool) uses alloc mem:
+ // Library constructors share qq_init and must leave host signal handlers alone.
+ proc = g.need_capture || has(g, BI_RUN_PROC)
+ if proc: w(g, "static void qq_pipe(int s){(void)s;}\n")
+ w(g, "int main(int argc, char **argv) {\n#ifdef SIGPIPE\n")
+ // A caught disposition resets on exec. An inherited SIG_IGN must stay ignored.
+ if proc: w(g, "struct sigaction sa={0},old;sa.sa_handler=qq_pipe;sigemptyset(&sa.sa_mask);sa.sa_flags=SA_RESTART;\nif(!sigaction(SIGPIPE,&sa,&old)&&old.sa_handler==SIG_IGN)signal(SIGPIPE,SIG_IGN);\n")
+ else: w(g, "signal(SIGPIPE,SIG_IGN);\n")
+ w(g, "#endif\n")
  if g.trace { diff_trace.c_emit_main(g, entry, is_test); return }
- w(g, "int main(int argc, char **argv) {\n")
  if !is_test:
   if g.debug && entry < g.sm.fns.len { ef = g.sm.fns[entry]; emit_line_dir(g, ef.file, ef.line) }
   w(g, "qq_argc=argc; qq_argv=argv; qq_init();\n")

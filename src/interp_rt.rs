@@ -18,6 +18,35 @@ pub(crate) fn next_free_fd<T>(map: &HashMap<i64, T>, base: i64, cap: usize) -> O
     (base..base + cap as i64).find(|k| !map.contains_key(k))
 }
 
+// Keep the same byte budget for captures and CLI runs. A failed host write
+// is a guest I/O error, distinct from exhausting the interpreter output limit.
+pub(crate) fn append(streams: &mut [Vec<u8>; 2], live: bool, is_err: bool, bytes: &[u8], nl: bool, raw: bool) -> Option<u64> {
+    let dst = &mut streams[usize::from(is_err)];
+    let start = dst.len();
+    if bytes.len() + usize::from(nl) > MAX_OUT_BYTES - start { return None; }
+    dst.extend_from_slice(bytes);
+    if nl { dst.push(b'\n'); }
+    if !live || start == dst.len() { return Some(bytes.len() as u64); }
+    // The stdout line buffer can hide EPIPE or an actual short write from write_fd.
+    #[cfg(unix)]
+    if raw {
+        unsafe extern "C" { fn write(fd: i32, p: *const std::ffi::c_void, n: usize) -> isize; }
+        loop {
+            // SAFETY: bytes is a live slice for the entire synchronous write.
+            let n = unsafe { write(if is_err { 2 } else { 1 }, bytes.as_ptr().cast(), bytes.len()) };
+            if n > 0 { dst.truncate(start + n as usize); }
+            if n >= 0 || std::io::Error::last_os_error().kind() != ErrorKind::Interrupted { return Some(n as u64); }
+        }
+    }
+    let send = |w: &mut dyn Write| -> std::io::Result<usize> {
+        let n = if raw { w.write(bytes)? } else { w.write_all(&dst[start..])?; bytes.len() };
+        w.flush()?;
+        Ok(n)
+    };
+    let r = if is_err { send(&mut std::io::stderr().lock()) } else { send(&mut std::io::stdout().lock()) };
+    Some(r.map_or(u64::MAX, |n| n as u64))
+}
+
 impl Vm<'_> {
     pub(crate) fn check_live(&mut self, off: usize, len: usize) -> Option<()> {
         if len == 0 { return Some(()); }

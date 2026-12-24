@@ -18,10 +18,10 @@ _annotate_fail(r *RunRes, seed, total uint) uses alloc:
   elif !r.ok { r.stderr.push(" (trap "); r.stderr.push_u64(r.code); r.stderr.push_byte(')') }
   r.stderr.push_byte('\n')
 
-_run_interleave(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, interleave uint, strict_borrows bool = false) RunRes uses alloc mem io sync net:
+_run_interleave(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, interleave uint, strict_borrows bool = false, stream bool = false) RunRes uses alloc mem io sync net:
  n_sched, pin = interp_dpor.resolve_interleave(interleave)
- if pin != NO: return _run_fn(sm, entry, argv, release, redirect, pin, strict_borrows)
- r0 = _run_fn(sm, entry, argv, release, redirect, 0, strict_borrows)
+ if pin != NO: return _run_fn(sm, entry, argv, release, redirect, pin, strict_borrows, stream=stream)
+ r0 = _run_fn(sm, entry, argv, release, redirect, 0, strict_borrows, stream=stream && n_sched<=1)
  if n_sched <= 1 || r0.unsupported || !r0.ok || r0.code != 0 || !r0.used_mt:
   if !r0.ok || r0.code != 0: _annotate_fail(&r0, 0, n_sched)
   return r0
@@ -34,7 +34,7 @@ _run_interleave(sm *tys.Sema, entry uint, argv const []str, release, redirect bo
 
 /// Runs `entry` with host OS/FS/net/process builtins enabled (used by CLI `qq run`/`test -t interp`).
 run_fn_os(sm *tys.Sema, entry uint, argv const []str, release bool, interleave uint = 0, strict_borrows bool = false) RunRes uses alloc mem io sync net:
- _run_interleave(sm, entry, argv, release, false, interleave, strict_borrows)
+ _run_interleave(sm, entry, argv, release, false, interleave, strict_borrows, true)
 
 test_fn(sm *tys.Sema, entry uint, redirect, release bool, interleave uint = 0, strict_borrows bool = false, detail ?*Buf = none) ?bool uses alloc mem io sync net:
  ir = _run_interleave(sm, entry, [], release, redirect, interleave, strict_borrows)
@@ -49,10 +49,10 @@ test_fn(sm *tys.Sema, entry uint, redirect, release bool, interleave uint = 0, s
 run_traced(sm *tys.Sema, entry uint, argv const []str, release, redirect, strict_borrows bool, log *diff_trace.TraceLog) RunRes uses alloc mem io sync net:
  _run_fn(sm, entry, argv, release, redirect, 0, strict_borrows, trust { log as uint })
 
-_run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sched_seed uint = 0, strict_borrows bool = false, trace_ptr uint = 0) RunRes uses alloc mem io sync net:
+_run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sched_seed uint = 0, strict_borrows bool = false, trace_ptr uint = 0, stream bool = false) RunRes uses alloc mem io sync net:
  if entry == NO || entry >= sm.fns.len:
   return RunRes{code=TRAP_MEM bt=vec.new<Frame>() stdout=str.buf_new() stderr=str.buf_new()}
- vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release; vm.sched_seed=sched_seed; vm.trace=trace_ptr
+ vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release; vm.sched_seed=sched_seed; vm.trace=trace_ptr; vm.stream=stream
  if vm.flow == FL_NONE && interp_borrows.resolve_strict(strict_borrows): interp_borrows.borrows_init(&vm)
  if vm.flow == FL_NONE: interp_layout.init_globals(&vm)
  sr = 0; ef = sm.fns[entry]; hs = has_sret(sm, ef.ret)

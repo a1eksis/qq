@@ -2,7 +2,7 @@
 /// sparse registry indices. Uses an arena `str.Buf` with `(off, len)` spans in
 /// `Doc` so internal reallocation never invalidates stored strings.
 
-import std/map; import std/str; import std/unicode; import std/vec
+import std/map; import std/str; import std/str_scan; import std/unicode; import std/vec
 
 const TK_TABLE = 1; const TK_ARRAY_TABLE = 2; const TK_KV = 3
 
@@ -146,15 +146,15 @@ _Span._text(raw,ps str) str: if len==0: "" elif borrowed: raw[off..off+len] else
 _read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span uses alloc:
  i=*p; n=s.len; if i>=n: return none
  q=s[i]; if q!='"'&&q!='\'': return none
- i++; st=i; saved=pool.len
+ i++; st=i; saved=pool.len; ones=0x0101_0101_0101_0101
+ quote=(q as uint)*ones; esc=if q=='"': 0x5c5c_5c5c_5c5c_5c5c else: quote
  while i<n:
-  if q=='"'&&s[i]!='\\':
-   while i<=n&&n-i>=8:
-    w=(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56)
-    dq=w^0x2222_2222_2222_2222; bs=w^0x5c5c_5c5c_5c5c_5c5c
-    m=(w|(w-0x2020_2020_2020_2020)|(w+0x0101_0101_0101_0101)|((dq-0x0101_0101_0101_0101)&(~dq))|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080
-    if m!=0 { i+=ctz(m)>>3; break }
-    i+=8
+  while i<=n&&n-i>=8:
+   w=str_scan.u64_at(s,i)
+   // Non-ASCII bytes never stop the scan. Only the first marked byte is exact.
+   m=((w-32*ones)|(w+ones)|((w^quote)-ones)|((w^esc)-ones))&(~w)&(ones<<7)
+   if m!=0 { i+=ctz(m)>>3; break }
+   i+=8
   while i<n&&(_CH[s[i] as uint]&1)!=0: i++
   if i>=n: return none
   c=s[i]
@@ -365,7 +365,7 @@ unquote(raw str,pool *str.Buf) str!badtoml uses alloc:
  str.is_utf8(raw) else badtoml
  saved=pool.len; p=0; _skip_hws(raw,&p)
  span=_read_str(raw,&p,pool,_BORROW) else { pool.truncate(saved); fail badtoml }
- _skip_hws(raw,&p)
+ if p<raw.len: _skip_hws(raw,&p)
  p==raw.len else { pool.truncate(saved); fail badtoml }
  span._text(raw,pool.as_str())
 

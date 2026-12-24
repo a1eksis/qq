@@ -26,6 +26,10 @@ _SOURCE = _BOX + """iface Source:
  get() *Leaf
 struct Store: value Source
 check(s const *Store): """
+_CLOSE = """iface Closable: close()
+struct Handle: n uint
+Handle.close(): _=n
+"""
 _COPY = _BOX + """iface Copier: copy(src const *Leaf, dst *Leaf)
 check(c Copier, p const *Box, q *Leaf): """
 _SHARED = """import std/par
@@ -99,6 +103,8 @@ check(sl *par.SharedLock<uint>) uses alloc sync:
  g=p.lock()
  sl.close()
  _=g.get()""", "err:E130"),
+    _check("iface_close_const", _CLOSE + "check(p const *Closable): (*p).close()", "err:E114"),
+    _check("iface_close_mut", _CLOSE + "check(p *Closable): (*p).close()"),
     _check("iface_read", _STORE + "_=s.value.read()"),
     _check("iface_write", _STORE + "s.value.inc()", "err:E114"),
     _check("iface_get_read", _SOURCE + "_=s.value.get().read()"),

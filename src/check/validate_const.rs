@@ -205,10 +205,10 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn const_check_iface_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, iface: IfaceId,
-        method: usize, facts: &ConstFacts, cx: &ConstCtx) {
-        self.const_check_std_iface_recv_mem(arena, recv, iface, method, facts, cx, false);
+        method: usize, facts: &ConstFacts, cx: &ConstCtx, is_close: bool) {
+        self.const_check_std_iface_recv_mem(arena, recv, iface, method, facts, cx, is_close);
         if !cx.skip_checks && !cx.fn_has_mem && self.const_rooted(arena, recv, facts, cx)
-            && self.const_iface_receiver(facts, iface, method, false) {
+            && (is_close || self.const_iface_receiver(facts, iface, method, false)) {
             let name = &self.types.ifaces[iface.0 as usize].methods[method].name;
             self.emit_e114(id, arena.get_expr(id).1, format!("cannot call mutating method '{name}' on 'const' receiver"));
         }

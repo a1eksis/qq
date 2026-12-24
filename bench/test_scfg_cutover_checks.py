@@ -48,6 +48,7 @@ def cases():
         "c2_const_arr_mut_err", "w13_enum_method_const_recv_e114_err",
         "w15_drop_val_const_ptr_e114_err", "mutability_copy", "mutability_get_read",
         "mutability_get", "mutability_match_arm", "mutability_iface_arg_const",
+        "mutability_iface_close_const", "mutability_iface_close_mut",
         "mutability_iface_arg_mut", "f052_const_enum_raw_ptr_e114",
         "state_const_write_still_e114", "state_global_init_rejected",
         "e105_origin_nested_std_recv_method",

@@ -152,8 +152,7 @@ impl Checker<'_> {
         match res {
             Some(ExprRes::MethodCall { recv, func }) => self.const_check_method_call(arena, id, *recv, *func, &vc.facts.constants, &vc.policy, is_close),
             Some(ExprRes::IfaceCall { recv, iface, method }) => {
-                if is_close { self.const_check_std_iface_recv_mem(arena, *recv, *iface, *method, &vc.facts.constants, &vc.policy, true); }
-                else { self.const_check_iface_call(arena, id, *recv, *iface, *method, &vc.facts.constants, &vc.policy); }
+                self.const_check_iface_call(arena, id, *recv, *iface, *method, &vc.facts.constants, &vc.policy, is_close);
             }
             Some(ExprRes::PushFStr { recv: Some(recv), push_fn, .. }) => self.const_check_method_call(arena, id, *recv, *push_fn, &vc.facts.constants, &vc.policy, false),
             _ => {}

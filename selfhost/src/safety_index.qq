@@ -284,7 +284,8 @@ indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
   root=local_root_vid(sm,place)
   use through=vec.new<uint>()
   store_targets(sc,st,base,root,om+i,&through)
-  wrap_pl=safety_pointee.is_wrapper_target(sm,sm.einfo[place].ty) || (through.len>0 && sm.einfo[target].ty!=NO && sm.is_ptr(sm.einfo[target].ty) && safety_pointee.is_writable_field(sm,sm.tys[sm.einfo[target].ty].a))
+  tt = sm.einfo[target].ty
+  wrap_pl=safety_pointee.is_wrapper_target(sm,sm.einfo[place].ty) || (tt!=NO && (sm.tys[tt].kind in K_PTR,K_SLICE) && safety_pointee.is_writable_field(sm,sm.tys[tt].a))
   for j..count:
    src=if j==n: 0 else: safety_util.arg_to_param(sm,id,j)+1
    if src==dst || (src<limit && dst<limit && !sc.sum.indirect.contains(idx,dst,src)): continue
@@ -293,34 +294,42 @@ indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
    if wrap_pl: safety_pointee.retain_wrapper(sc,st,place,om+j)
   mark_retained(st,root,&through)
 
+_emit_esc_store(sc *SCtx, fi, ln, col uint, kd str) uses alloc mem io:
+ if kd.len > 0: emit_e122(sc, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") })
+
 taint_assign_escape(sc *SCtx, st *State, target, val uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; is_e = safety_util.is_escape_expr_ty(sm, target)
  if is_e:
   kd = safety_borrow.escape_store_target(sc, st, target, false)
-  if kd.len > 0:
-   vx = &ctx.exprs[val]; vf = vx.file; vl = vx.line; vc = vx.col
-   msg = trust { pool.join3(&ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") }
-   emit_e122(sc, vf, vl, vc, msg); return
+  if kd.len > 0 { vx = &ctx.exprs[val]; _emit_esc_store(sc, vx.file, vx.line, vx.col, kd); return }
  rt = local_root_vid(sm, target)
  if rt != NO && rt < st.flags.len: st.flags[rt] |= FL_ALIAS
  if !is_e: return
  use tgts = vec.new<uint>(); esc = indirect_store_targets(sc, st, target, &tgts)
- if tgts.len == 0 && esc.len > 0:
-  vx = &ctx.exprs[val]; vf = vx.file; vl = vx.line; vc = vx.col
-  msg = trust { pool.join3(&ctx.sp, "cannot store reference to local stack variable into ", esc, " (dangling pointer)") }
-  emit_e122(sc, vf, vl, vc, msg); return
+ if tgts.len == 0 && esc.len > 0 { vx = &ctx.exprs[val]; _emit_esc_store(sc, vx.file, vx.line, vx.col, esc); return }
  for v in tgts { if v < st.flags.len: st.flags[v] |= FL_ALIAS }
 
-taint_local_targets(sc *SCtx, st *State, target uint) uses alloc:
- sm = sc.sm; r = local_root_vid(sm, target)
- if r != NO:
-  if r < st.flags.len: st.flags[r] |= FL_ALIAS
-  tt = sm.einfo[target].ty
-  if tt != NO && ((sm.tys[tt].kind in K_PTR, K_SLICE, K_BYTES) || safety_util.contains_mut_ptr0(sm, tt)):
-   for i..st.borrows.len { e=st.borrows[i]; if e.src == r && !e.inherited && e.own < st.flags.len: st.flags[e.own] |= FL_ALIAS }
-  return
- use tgts = vec.new<uint>(); _ = indirect_store_targets(sc, st, target, &tgts)
- for v in tgts { if v < st.flags.len: st.flags[v] |= FL_ALIAS }
+taint_local_targets(sc *SCtx, st *State, target uint) str uses alloc:
+ sm = sc.sm; use work = vec.new<uint>(); r = local_root_vid(sm, target)
+ root_tt = if r != NO: sm.einfo[target].ty else: NO
+ if r != NO: work.push(r)
+ else:
+  use tgts = vec.new<uint>(); _ = indirect_store_targets(sc, st, target, &tgts)
+  for v in tgts: if v < st.flags.len: safety_util.push_u_uniq(&work, v)
+ i = 0; esc = ""
+ while i < work.len:
+  v = work[i]
+  if v < st.flags.len: st.flags[v] |= FL_ALIAS
+  vty = if v < sc.var_ty.len && sc.var_ty[v] > 0: sc.var_ty[v] - 1 else: NO
+  wr = vty == NO || safety_pointee.is_writable_field(sm, vty)
+  if i > 0 && wr:
+   if has_glob_alias(st, v): esc = "global variable"
+   elif esc.len == 0 && safety_borrow.is_ref_or_pal(sc, st, v): esc = "dereferenced parameter"
+  if wr || (i == 0 && root_tt != NO && (sm.tys[root_tt].kind in K_PTR, K_SLICE, K_BYTES)):
+   if !safety_pointee.push_direct_ptrs(st, v, &work):
+    if (i == 0 && r != NO) || (vty != NO && sm.is_ptr(vty) && !sm.is_const_ptr(vty) && sm.is_ptr(sm.tys[vty].a)): safety_pointee.push_direct_borrows(st, v, &work)
+  i++
+ esc
 
 _can_recv_esc(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
  if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false
@@ -360,7 +369,7 @@ taint_escape_arg(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc mem i
   return
  if k == EK_SLICE:
   ea = ex.a; bt = sm.einfo[ea].ty
-  if bt != NO && sm.tys[bt].kind == K_ARRAY && !safety_util.contains_mut_ptr0(sm, sm.tys[bt].a): taint_local_targets(sc, st, ea)
+  if bt != NO && sm.tys[bt].kind == K_ARRAY && !safety_util.contains_mut_ptr0(sm, sm.tys[bt].a) { kd = taint_local_targets(sc, st, ea); _emit_esc_store(sc, fi, ln, col, kd) }
   else: taint_escape_arg(sc, st, ea, fi, ln, col)
   return
  if !safety_arena.taint_closure_escape(sc, st, target, fi, ln, col): safety_view.taint_escape_target(sc, st, target, fi, ln, col)

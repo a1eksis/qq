@@ -161,22 +161,9 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn store_indirect_owners(
-        &self,
-        arena: &Arena,
-        target: ExprId,
-        dst: Option<VarId>,
-        sum: &SafetySummaries,
-        sc: &SCtx,
-        st: &mut State,
-        own: &OwnerPair,
-    ) {
+    pub(in super::super) fn store_indirect_owners(&self, arena: &Arena, target: ExprId, dst: Option<VarId>, sum: &SafetySummaries, sc: &SCtx, st: &mut State, own: &OwnerPair) {
         if own.0.is_empty() && own.1.is_empty() { return; }
-        let (targets, _) = self.indirect_store_targets(arena, target, sum, sc, st);
-        for v in targets {
-            if Some(v) == dst { continue; }
-            Self::add_owners_other(st, v, own, None);
-        }
+        for v in self.indirect_store_targets(arena, target, sum, sc, st).0 { if Some(v) != dst { Self::add_owners_other(st, v, own, None); } }
     }
 
     // Replacing a string in a flat record cannot mutate its backing buffer.
@@ -229,7 +216,7 @@ impl Checker<'_> {
                 through.extend(origins.0.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !super::globals::is_global_owner(v) && !root.is_some_and(|r| st.inherited.contains(&(r, v)))));
             }
             let wrap_pl = self.is_wrapper_target(self.expr_ty[place.0 as usize])
-                || !through.is_empty() && self.is_ty(target, |t| matches!(t, Ty::Ptr { inner, .. } if self.is_writable_field(*inner)));
+                || self.is_ty(target, |t| matches!(t, Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } if self.is_writable_field(*inner)));
             for (si, own) in owners.iter().enumerate() {
                 let (s, src) = slot(si);
                 if d == s || s < limit && row & (1 << s) == 0 { continue; }
@@ -289,26 +276,40 @@ impl Checker<'_> {
         for v in targets { st.alias.insert(v); }
     }
 
-    pub(in super::super) fn taint_local_targets(
-        &self,
-        arena: &Arena,
-        target: ExprId,
-        sum: &SafetySummaries,
-        sc: &SCtx,
-        st: &mut State,
-    ) {
-        if let Some(r) = self.local_root_vid(arena, target, sc) {
-            st.alias.insert(r);
-            let tt = self.expr_ty[target.0 as usize];
-            if tt != NO_TY && (matches!(self.types.get(tt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes) || contains_mut_ptr(&self.types, tt, &mut Vec::new()))
-                && let Some(bs) = st.borrows.get(&r)
-            {
-                st.alias.extend(bs.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !super::globals::is_global_owner(v) && !st.inherited.contains(&(r, v))));
-            }
-            return;
+    fn push_local_borrows(st: &State, v: VarId, work: &mut Vec<VarId>) {
+        if let Some(bs) = st.borrows.get(&v) {
+            for &o in bs { if o != v && o & SLICE_PARAM == 0 && !super::globals::is_global_owner(o) && !st.inherited.contains(&(v, o)) && !work.contains(&o) { work.push(o); } }
         }
-        let (targets, _) = self.indirect_store_targets(arena, target, sum, sc, st);
-        for v in targets { st.alias.insert(v); }
+    }
+
+    pub(in super::super) fn taint_local_targets(&self, arena: &Arena, target: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) -> Option<&'static str> {
+        let mut work = Vec::new();
+        let root = self.local_root_vid(arena, target, sc);
+        let root_tt = root.map_or(NO_TY, |_| self.expr_ty[target.0 as usize]);
+        if let Some(r) = root { work.push(r); }
+        else { for v in self.indirect_store_targets(arena, target, sum, sc, st).0 { if !work.contains(&v) { work.push(v); } } }
+        let (mut i, mut esc) = (0, None);
+        while i < work.len() {
+            let v = work[i];
+            st.alias.insert(v);
+            let vty = sc.var_ty(v);
+            let writable = vty == NO_TY || self.is_writable_field(vty);
+            if i > 0 && writable {
+                if st.glob_alias.contains_key(&v) { esc = Some("global variable"); }
+                else if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) { esc.get_or_insert("dereferenced parameter"); }
+            }
+            if writable || (i == 0 && root_tt != NO_TY && matches!(self.types.get(root_tt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) {
+                let mut had_ptr = false;
+                for &(src, _, owner, _) in &st.pointers {
+                    if src == v && owner != v && !st.inherited.contains(&(v, owner)) { had_ptr = true; if !work.contains(&owner) { work.push(owner); } }
+                }
+                if !had_ptr && ((i == 0 && root.is_some()) || (vty != NO_TY && matches!(self.types.get(vty), Ty::Ptr { inner, is_const: false } if matches!(self.types.get(*inner), Ty::Ptr { .. })))) {
+                    Self::push_local_borrows(st, v, &mut work);
+                }
+            }
+            i += 1;
+        }
+        esc
     }
 
     pub(in super::super) fn can_receive_escape(&self, ty: TyId) -> bool {
@@ -352,10 +353,8 @@ impl Checker<'_> {
             Expr::Slice { base, .. } => {
                 let bt = self.expr_ty[base.0 as usize];
                 if bt != NO_TY && let Ty::Array { inner, .. } = *self.types.get(bt) && !contains_mut_ptr(&self.types, inner, &mut Vec::new()) {
-                    self.taint_local_targets(arena, *base, sum, sc, st);
-                } else {
-                    self.taint_escape_arg(arena, *base, span, sum, sc, st);
-                }
+                    if let Some(k) = self.taint_local_targets(arena, *base, sum, sc, st) { self.emit_e122(sc, span, format!("cannot store reference to local stack variable into {k} (dangling pointer)")); }
+                } else { self.taint_escape_arg(arena, *base, span, sum, sc, st); }
             }
             _ => if !self.taint_closure_escape(arena, target, span, sum, sc, st) { self.taint_escape_target(arena, target, span, sum, sc, st); }
         }

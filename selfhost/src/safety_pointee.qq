@@ -409,22 +409,13 @@ _collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc
  if k==EK_CAST { _collect_wrapper(sc,st,ex.b,through,roots); return }
  if k==EK_TRY { _collect_wrapper(sc,st,ex.a,through,roots); return }
  if k==EK_STRUCT:
-  eb=ex.b; ec=ex.c
-  for i..ec:
-   fv=ctx.lfields[eb+i].val
-   if is_writable_field(sm,sm.einfo[fv].ty): _collect_wrapper(sc,st,fv,through,roots)
+  for i..ex.c { fv=ctx.lfields[ex.b+i].val; if is_writable_field(sm,sm.einfo[fv].ty): _collect_wrapper(sc,st,fv,through,roots) }
   return
  if k==EK_ARRAY:
-  ea=ex.a; eb=ex.b
-  for i..eb:
-   ev=ctx.ids[ea+i]
-   if is_writable_field(sm,sm.einfo[ev].ty): _collect_wrapper(sc,st,ev,through,roots)
+  for i..ex.b { ev=ctx.ids[ex.a+i]; if is_writable_field(sm,sm.einfo[ev].ty): _collect_wrapper(sc,st,ev,through,roots) }
   return
  if k==EK_CALL && sm.einfo[ex.a].rk==RK_ENUM_VAL:
-  ed=ex.d; en=ex.ival
-  for i..en:
-   av=ctx.cargs[ed+i].val
-   if is_writable_field(sm,sm.einfo[av].ty): _collect_wrapper(sc,st,av,through,roots)
+  for i..ex.ival { av=ctx.cargs[ex.d+i].val; if is_writable_field(sm,sm.einfo[av].ty): _collect_wrapper(sc,st,av,through,roots) }
   return
  if k==EK_SLICE:
   b=safety_alias.store_base(ctx,ex.a); v=local_root_vid(sm,b)
@@ -467,19 +458,26 @@ add_flat_other(sc *SCtx, st *State, vid, oidx uint, skip uint=NO, ao bool=false)
  else { for i..bn { o=sc.c_bp[bs+i]; if o!=vid && o!=skip: state_add_borrow(st,vid,o) } }
  for i..an { o=sc.c_ap[as_+i]; if o!=vid: state_add_arena(st,vid,o) }
 
-retain_wrapper(sc *SCtx, st *State, target, oidx uint, addresses bool=false, ao bool=false) uses alloc:
+push_direct_ptrs(st const *State, v uint, out *Vec<uint>) bool uses alloc:
+ had=false
+ for p in st.pointers:
+  if p.src!=v || p.own==v: continue
+  inh=false
+  for e in st.borrows { if e.src==v && e.own==p.own && e.inherited { inh=true; break } }
+  if !inh { _push_tgt(st,out,p.own); had=true }
+ had
+
+retain_wrapper(sc *SCtx, st *State, target, oidx uint, ao bool=false) uses alloc:
  if oidx>=sc.c_obn.len || (sc.c_obn[oidx]==0 && sc.c_oan[oidx]==0): return
  use through=vec.new<uint>(); use roots=vec.new<uint>()
  _collect_wrapper(sc,st,target,&through,&roots)
- // Follow stored pointer fields, not payload lifetime edges. Collect before retaining.
+ // Follow stored pointer fields and multi-level addresses, not payload lifetime edges.
  i=0
  while i<through.len:
   v=through[i]
-  for p in st.pointers:
-   if p.src!=v || (!addresses && p.field>=PTR_ADDRESS): continue
-   inherited=false
-   for e in st.borrows { if e.src==v && e.own==p.own && e.inherited { inherited=true; break } }
-   if !inherited: _push_tgt(st,&through,p.own)
+  vty=if v<sc.var_ty.len && sc.var_ty[v]>0: sc.var_ty[v]-1 else: NO
+  if vty==NO || is_writable_field(sc.sm,vty):
+   if !push_direct_ptrs(st,v,&through) && vty!=NO && sc.sm.is_ptr(vty) && !sc.sm.is_const_ptr(vty) && sc.sm.is_ptr(sc.sm.tys[vty].a): push_direct_borrows(st,v,&through)
   i++
  for v in through: add_flat_other(sc,st,v,oidx,NO,ao)
  bs=sc.c_obs[oidx]; bn=sc.c_obn[oidx]
@@ -494,5 +492,5 @@ retain_wrapper(sc *SCtx, st *State, target, oidx uint, addresses bool=false, ao 
     if e.src==r && e.own==o { st.borrows[k].inherited=true; break }
 
 retain_recv(sc *SCtx, st *State, id, rv, rvid, av, oidx uint, ao bool=false) uses alloc mem io:
- if is_wrapper_recv(sc.sm,rv): retain_wrapper(sc,st,rv,oidx,false,ao)
+ if is_wrapper_recv(sc.sm,rv): retain_wrapper(sc,st,rv,oidx,ao)
  else: safety_index.retain_direct(sc,st,id,rv,rv,rvid,av,oidx,NO,ao)

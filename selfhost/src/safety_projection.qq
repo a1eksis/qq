@@ -436,16 +436,12 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
   if (pt.kind in K_SLICE,K_PTR) && safety_util.can_store_escape(sm,pty):
    pl = if pt.kind == K_SLICE: safety_alias.store_base(ctx,arg) else: safety_util.unwrap_addr(ctx,arg)
    pvid = local_root_vid(sm, pl)
-   address_ty=if pt.kind==K_PTR && sm.is_ptr(pt.a): pt.a else: NO
-   wrap_pl = safety_pointee.is_wrapper_target(sm, sm.einfo[pl].ty)
-   if !wrap_pl && pt.kind==K_PTR && safety_pointee.is_writable_field(sm,pt.a):
-    use targets=safety_index.store_pointees(sc,st,arg,pvid)
-    wrap_pl=targets.len>0
+   wrap_pl = safety_pointee.is_wrapper_target(sm, sm.einfo[pl].ty) || safety_pointee.is_writable_field(sm,pt.a)
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
     ao = sc.sum.stores_only_arena(fid, pi + 1, 0)
     safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,om+eival,NO,ao)
-    if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+eival,address_ty!=NO && address_ty!=sm.einfo[rv].ty,ao)
+    if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+eival,ao)
    for j..eival:
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
@@ -465,18 +461,18 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
          if e.src==skip && e.own==skip { skip=NO; break }
       ao = sc.sum.stores_only_arena(fid, pi + 1, pj + 1)
       safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,om+j,skip,ao)
-      if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+j,address_ty!=NO && address_ty!=sm.einfo[src].ty,ao)
+      if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+j,ao)
   elif safety_pointee.is_wrapper_target(sm, pty):
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-    safety_pointee.retain_wrapper(sc,st,arg,om+eival,false,sc.sum.stores_only_arena(fid, pi + 1, 0))
+    safety_pointee.retain_wrapper(sc,st,arg,om+eival,sc.sum.stores_only_arena(fid, pi + 1, 0))
    for j..eival:
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
     if sc.sum.stores_into(fid, pi + 1, pj + 1):
      safety_borrow.check_temp_view(sc, ctx.cargs[ed + j].val)
      if safety_util.arg_escapes(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-     safety_pointee.retain_wrapper(sc,st,arg,om+j,false,sc.sum.stores_only_arena(fid, pi + 1, pj + 1))
+     safety_pointee.retain_wrapper(sc,st,arg,om+j,sc.sum.stores_only_arena(fid, pi + 1, pj + 1))
 
 check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || rk == RK_BUILTIN: return

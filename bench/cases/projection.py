@@ -556,4 +556,85 @@ sample() uint uses alloc:
  eq=if m.build(5).as_str()=="aaaaa": 1 else: 0
  m.nums(4).len+m.nums(4)[2]+m.words(3).len+m.build(5).len+eq+b.len""",
            check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b"),
+    _check("double_ptr_outparam_close", """import std/str
+stash(b const *str.Buf, pp **str): *(*pp)=b.as_str()
+f() uses alloc io:
+ out=""
+ p=&out
+ b=str.buf_from("0123456789abcdef0123456789abcdef")
+ stash(&b,&p)
+ b.close()
+ puts(out)""", "err:E130"),
+    _check("double_ptr_outparam_auto_drop", """import std/str
+stash(b const *str.Buf, pp **str): *(*pp)=b.as_str()
+f() uses alloc io:
+ out=""
+ p=&out
+ if true:
+  b=str.buf_from("0123456789abcdef0123456789abcdef")
+  stash(&b,&p)
+ puts(out)""", "err:E130"),
+    _check("struct_double_ptr_outparam", """import std/str
+struct Box2: p **str
+stash_p(b const *str.Buf, bx *Box2): *(*(bx.p))=b.as_str()
+stash_v(b const *str.Buf, bx Box2): *(*(bx.p))=b.as_str()
+f1() uses alloc io:
+ out=""; p=&out; bx=Box2{p=&p}
+ b=str.buf_from("0123456789abcdef0123456789abcdef")
+ stash_p(&b,&bx); b.close(); puts(out)
+f2() uses alloc io:
+ out=""; p=&out; bx=Box2{p=&p}
+ b=str.buf_from("0123456789abcdef0123456789abcdef")
+ stash_v(&b,bx); b.close(); puts(out)""", "err:E130", min_count=2),
+    _check("triple_ptr_and_slice_double_ptr", """import std/str
+stash3(b const *str.Buf, ppp ***str): *(*(*ppp))=b.as_str()
+stash_sl(b const *str.Buf, ps []**str): *(*(ps[0]))=b.as_str()
+stash2(b const *str.Buf, pp **str): *(*pp)=b.as_str()
+f1() uses alloc io:
+ out=""; p=&out; pp=&p
+ b=str.buf_from("0123456789abcdef0123456789abcdef")
+ stash3(&b,&pp); b.close(); puts(out)
+f2() uses alloc io:
+ out=""; p=&out; a=[&p]; sl=a[..]
+ b=str.buf_from("0123456789abcdef0123456789abcdef")
+ stash_sl(&b,sl); b.close(); puts(out)
+f3() uses alloc io:
+ out=""; p=&out; cb fn(const *str.Buf, **str)=stash2
+ b=str.buf_from("0123456789abcdef0123456789abcdef")
+ cb(&b,&p); b.close(); puts(out)""", "err:E130", min_count=3),
+    _check("double_ptr_stack_escape", """struct Box2: p **str
+stash3(s str, ppp ***str): *(*(*ppp))=s
+stash_b(s str, bx *Box2): *(*(bx.p))=s
+stash_sl(s str, ps []**str): *(*(ps[0]))=s
+apply(s str, cb Fn(str)): cb(s)
+leak3() str:
+ out=""; p=&out; pp=&p; a byte[4]=[65,65,65,65]
+ stash3(a as str,&pp); out
+leak_b() str:
+ out=""; p=&out; bx=Box2{p=&p}; a byte[4]=[65,65,65,65]
+ stash_b(a as str,&bx); out
+leak_sl() str:
+ out=""; p=&out; xs=[&p]; a byte[4]=[65,65,65,65]
+ stash_sl(a as str,xs[..]); out
+leak_param(out *str):
+ p=out; bx=Box2{p=&p}; a byte[4]=[65,65,65,65]
+ stash_b(a as str,&bx)
+leak_clos() str:
+ out=""; p=&out; pp=&p; a byte[4]=[65,65,65,65]
+ apply(a as str, |s| { *(*pp)=s }); out
+leak_clos_param(out *str):
+ p=out; pp=&p; ppp=&pp; a byte[4]=[65,65,65,65]
+ cb=|s str| { *(*(*ppp))=s }
+ apply(a as str, cb)""", "err:E122", min_count=6),
+    _check("double_ptr_outparam_ok", """import std/str
+struct Box2: p **str
+stash(b const *str.Buf, bx *Box2): *(*(bx.p))=b.as_str()
+f() uses alloc io:
+ a=str.repeat("A",32); b=str.repeat("B",32)
+ s=""; other="safe"; p=&s; bx=Box2{p=&p}
+ stash(&b,&bx)
+ puts(s)
+ b.close()
+ puts(a.as_str())
+ puts(other)""", "pass"),
 ]

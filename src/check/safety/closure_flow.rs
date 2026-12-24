@@ -309,26 +309,42 @@ impl Checker<'_> {
                 .filter(|&o| o != r && o & SLICE_PARAM == 0 && !super::globals::is_global_owner(o) && !st.inherited.contains(&(r, o)))
                 .collect();
             for o in direct { self.taint_closure_vid(o, span, sc, st, false); }
-        } else {
-            self.taint_local_targets(arena, target, sum, sc, st);
+        } else if let Some(kind) = self.taint_local_targets(arena, target, sum, sc, st) {
+            self.emit_e122(sc, span, format!("cannot store reference to local stack variable into {kind} (dangling pointer)"));
         }
         true
     }
 
     fn taint_closure_vid(&mut self, v: VarId, span: Span, sc: &mut SCtx, st: &mut State, follow: bool) {
-        if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) {
-            self.emit_e122(sc, span, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)".into());
-        } else if st.glob_alias.contains_key(&v) {
-            self.emit_e122(sc, span, "cannot store reference to local stack variable into global variable (dangling pointer)".into());
-        } else {
-            st.alias.insert(v);
-            if follow && let Some(bs) = st.borrows.get(&v).cloned() {
-                for o in bs {
-                    if o != v && o & SLICE_PARAM == 0 && !super::globals::is_global_owner(o) && !st.inherited.contains(&(v, o)) {
-                        self.taint_closure_vid(o, span, sc, st, false);
+        let mut work = vec![v];
+        let mut i = 0;
+        while i < work.len() {
+            let cur = work[i];
+            if sc.params.get(&cur) == Some(&true) || st.param_alias.contains(&cur) {
+                self.emit_e122(sc, span, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)".into());
+            } else if st.glob_alias.contains_key(&cur) {
+                self.emit_e122(sc, span, "cannot store reference to local stack variable into global variable (dangling pointer)".into());
+            } else {
+                st.alias.insert(cur);
+                let vty = sc.var_ty(cur);
+                let writable = vty == NO_TY || self.is_writable_field(vty);
+                if (follow && i == 0) || writable {
+                    let mut had_ptr = false;
+                    for &(src, _, owner, _) in &st.pointers {
+                        if src == cur && owner != cur && !st.inherited.contains(&(cur, owner)) { had_ptr = true; if !work.contains(&owner) { work.push(owner); } }
+                    }
+                    if !had_ptr && ((follow && i == 0) || (vty != NO_TY && matches!(self.types.get(vty), Ty::Ptr { inner, is_const: false } if matches!(self.types.get(*inner), Ty::Ptr { .. }))))
+                        && let Some(bs) = st.borrows.get(&cur)
+                    {
+                        for &o in bs {
+                            if o != cur && o & SLICE_PARAM == 0 && !super::globals::is_global_owner(o) && !st.inherited.contains(&(cur, o)) && !work.contains(&o) {
+                                work.push(o);
+                            }
+                        }
                     }
                 }
             }
+            i += 1;
         }
     }
 

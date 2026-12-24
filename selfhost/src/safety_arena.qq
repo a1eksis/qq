@@ -294,17 +294,21 @@ closure_call_store_flow(fl *safety_sum.FlowCtx, dst_expr uint, targets *Vec<uint
   if t < fl.env_b.len { dm = fl.env_b[t] | fl.env_a[t]; safety_store.expand(fl, dm, vb); safety_store.expand_a(fl, dm, va) }
 
 _taint_clos_vid(sc *SCtx, st *State, v, fi, ln, col uint, follow bool) uses alloc mem io:
- if (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0):
-  emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
- elif safety_index.has_glob_alias(st, v):
-  emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable (dangling pointer)")
- else:
-  if v < st.flags.len: st.flags[v] |= FL_ALIAS
-  if follow:
-   m = sc.tmp_u.len
-   for e in st.borrows { if e.src == v && !e.inherited && e.own != v && e.own < st.flags.len: sc.tmp_u.push(e.own) }
-   for i in m..sc.tmp_u.len: _taint_clos_vid(sc, st, sc.tmp_u[i], fi, ln, col, false)
-   sc.tmp_u.truncate(m)
+ sm = sc.sm; use work = vec.new<uint>(); work.push(v); i = 0
+ while i < work.len:
+  cur = work[i]
+  if (cur < sc.is_param.len && sc.is_param[cur] == 2) || (cur < st.flags.len && (st.flags[cur] & FL_PAL) != 0):
+   emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
+  elif safety_index.has_glob_alias(st, cur):
+   emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable (dangling pointer)")
+  else:
+   if cur < st.flags.len: st.flags[cur] |= FL_ALIAS
+   vty = if cur < sc.var_ty.len && sc.var_ty[cur] > 0: sc.var_ty[cur] - 1 else: NO
+   wr = vty == NO || safety_pointee.is_writable_field(sm, vty)
+   if (follow && i == 0) || wr:
+    if !safety_pointee.push_direct_ptrs(st, cur, &work):
+     if (follow && i == 0) || (vty != NO && sm.is_ptr(vty) && !sm.is_const_ptr(vty) && sm.is_ptr(sm.tys[vty].a)): safety_pointee.push_direct_borrows(st, cur, &work)
+  i++
 
 taint_closure_escape(sc *SCtx, st *State, target, fi, ln, col uint) bool uses alloc mem io:
  sm = sc.sm; ei = &sm.einfo[target]
@@ -333,7 +337,11 @@ taint_closure_escape(sc *SCtx, st *State, target, fi, ln, col uint) bool uses al
    for e in st.borrows { if e.src == r && !e.inherited && e.own != r && e.own < st.flags.len: sc.tmp_u.push(e.own) }
    for i in m..sc.tmp_u.len: _taint_clos_vid(sc, st, sc.tmp_u[i], fi, ln, col, false)
    sc.tmp_u.truncate(m)
-  else: safety_index.taint_local_targets(sc, st, target)
+  else:
+   kd2 = safety_index.taint_local_targets(sc, st, target)
+   if kd2.len > 0:
+    msg = trust { pool.join3(&sm.ctx.sp, "cannot store reference to local stack variable into ", kd2, " (dangling pointer)") }
+    emit_e122(sc, fi, ln, col, msg)
  true
 
 // A loop back edge excludes bindings first introduced inside that loop.

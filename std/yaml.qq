@@ -1,6 +1,4 @@
-/// Pure-qq strict YAML 1.2 Core Schema config parser and serializer.
-/// Arena-indexed value tree (`Doc`) with zero `trust`, zero `uses mem`,
-/// bounded nesting depth, duplicate-key rejection, and alias-bomb protection.
+/// Parses and writes YAML 1.2 Core Schema configs without `trust` or `uses mem`. Parsing limits nesting and alias expansion and rejects duplicate keys.
 
 import std/json_ext as jx;import std/math;import std/str;import std/unicode;import std/vec;import std/yaml_idx as yi
 
@@ -66,16 +64,16 @@ Doc.get(id uint,key str) ?uint:
   cur=e.next
  none
 
-/// Dot-separated path lookup from root (e.g. `"server.http.port"` or `"services.0.name"`).
+/// Follows dot-separated map keys and digit-only sequence indices, as in `services.0.name`. `""` selects the root. Map keys may be empty. Use `get` for literal dots.
 Doc.get_path(path str) ?uint:
  cur=_root;i=0
- while i < path.len:
-  dot=str.index_of_byte(path[i..],'.') ??(path.len - i)
-  seg=path[i..i+dot];k=kind(cur)
-  if k==Kind.map: cur=get(cur,seg)?
-  elif k==Kind.seq {idx=str.parse_u64(seg) !badint: return none;cur=at(cur,idx)? }
-  else: return none
-  i+=dot+1
+ if path.len==0: return cur
+ while i<=path.len:
+  n=str.index_of_byte(path[i..],'.') ??(path.len-i);seg=path[i..i+n];i+=n+1
+  if kind(cur)==Kind.seq:
+   idx=if n==1&&str.is_digit(seg[0]): (seg[0]-'0') as uint else: str.parse_u64_strict(seg) !badint: return none
+   cur=at(cur,idx)?
+  else: cur=get(cur,seg)?
  cur
 
 Doc._new_node(kind Kind,a uint=0,b uint=0) uint!bad_yaml uses alloc:
@@ -448,7 +446,7 @@ test "yaml 1.2 nested config, block/flow collections, scalars, anchors, and roun
  b.push("---\n# Service config\nserver:\n  http:\n    host: \"127.0.0.1\"\n    port: 0x1f90\n    octal: 0o755\n")
  b.push("    ratio: 1.5\n    inf_val: -.inf\n    nan_val: .nan\n    tls: true\n    country: NO\n    flag: off\n")
  b.push("    empty: ~\nservices:\n  - name: web\n    tags: [alpha, 'it''s', \"a\\nb\\u0041\"]\n")
- b.push("    meta: {k: 1, k2: false}\n  - name: db\n    port: 5432\nitems:\n- x\n- y\n")
+ b.push("    meta: {k: 1, k2: false, '': empty, 0_1: exact}\n  - name: db\n    port: 5432\nitems:\n- x\n- y\n")
  b.push("lit: |-\n  line1\n  line2\nkeep: |+\n  hi\n\nfold: >\n  hello\n  world\n\n  para2\n")
  b.push("defaults: &def\n  retries: 3\ncopy: *def\n...\n")
  d=parse(b.as_str())?;i=0
@@ -466,8 +464,10 @@ test "yaml 1.2 nested config, block/flow collections, scalars, anchors, and roun
  assert((d.as_str(d.get_path("server.http.country") ??999) ??"")=="NO"&&(d.as_str(d.get_path("server.http.flag") ??999) ??"")=="off")
  assert((d.as_str(d.get_path("services.0.tags.1") ??999) ??"")=="it's"&&(d.as_str(d.get_path("services.0.tags.2") ??999) ??"")=="a\nbA")
  assert((d.as_int(d.get_path("services.0.meta.k") ??999) ??0)==1&&(d.as_int(d.get_path("services.1.port") ??999) ??0)==5432)
- assert((d.as_str(d.get_path("items.1") ??999) ??"")=="y"&&(d.as_str(d.get_path("lit") ??999) ??"")=="line1\nline2")
+ assert((d.as_str(d.get_path("items.01") ??999) ??"")=="y"&&(d.as_str(d.get_path("lit") ??999) ??"")=="line1\nline2")
  assert((d.as_str(d.get_path("keep") ??999) ??"")=="hi\n\n"&&(d.as_str(d.get_path("fold") ??999) ??"")=="hello world\npara2\n")
+ assert(d.get_path("")==d.root()&&d.as_str(d.get_path("services.0.meta.") ??999)=="empty"&&d.as_str(d.get_path("services.0.meta.0_1") ??999)=="exact")
+ for path in ["items.","items.1.","items._","items.0_1","items.18446744073709551616"]: assert(d.get_path(path)==none)
  assert((d.as_int(d.get_path("copy.retries") ??999) ??0)==3)
  dumped=d.to_yaml();d2=parse(dumped.as_str())?
  assert((d2.as_int(d2.get_path("server.http.port") ??999) ??0)==8080&&(d2.as_str(d2.get_path("lit") ??999) ??"")=="line1\nline2")

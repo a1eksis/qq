@@ -279,8 +279,9 @@ _inflate_into(s str,pos_p *uint,out *str.Buf,max_out uint,lit,dst *HT,state *_Bl
    rc=_inflate_huff(&br,out,out_start,max_out,lit,dst,wide)
    if rc!=_OK: return rc
   else: return _EBAD
-  // Empty flush markers tell us nothing about the next data block.
-  if out.len>start: state.small_blocks=if out.len-start<32768: state.small_blocks+1 else: 0
+  // Empty stored flush markers tell us nothing about the next data block.
+  // Empty dynamic blocks still rebuild Huffman tables, so count them toward small_blocks.
+  if out.len>start||btype==2: state.small_blocks=if out.len-start<32768: state.small_blocks+1 else: 0
  br._rewind_bytes(); *pos_p=br.pos; _OK
 
 // Limit the initial reservation even when the trailer advertises a large output.
@@ -484,3 +485,14 @@ test "deflate and gzip compression roundtrips":
  s="qqqqqqqq1234"
  sd=deflate(s); su=inflate(sd[..],16)?; assert(su.as_str()==s)
  sg=compress(s); sgu=decompress(sg[..],16)?; assert(sgu.as_str()==s)
+
+test "empty dynamic blocks count toward small_blocks to cap pair-table churn":
+ dyn3 byte[36]=[12,192,129,8,0,0,0,0,32,127,235,15,3,112,32,2,0,0,0,0,200,223,250,211,0,28,136,0,0,0,0,0,242,183,254,0]
+ lf u32[huff.FSIZE]; lc uint[16]; ls half[288]; df u32[huff.DSIZE]; dc uint[16]; ds half[32]
+ lit=HT{fast=lf[..] cnt=lc[..] sym=ls[..]}; dst=HT{fast=df[..] cnt=dc[..] sym=ds[..]}
+ out=str.buf_new(); pos=0; st _BlockState
+ assert(_inflate_into(dyn3[..] as str,&pos,&out,1024,&lit,&dst,&st)==_OK&&out.len==0&&pos==36&&st.small_blocks==3)
+ // Empty stored/fixed flush markers do not trip small_blocks.
+ flush byte[7]=[0,0,0,255,255,3,0]
+ pos=0; st2 _BlockState
+ assert(_inflate_into(flush[..] as str,&pos,&out,1024,&lit,&dst,&st2)==_OK&&out.len==0&&pos==7&&st2.small_blocks==0)

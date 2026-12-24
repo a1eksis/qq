@@ -390,8 +390,8 @@ fn emit_sha256_helper(s: &mut String) {
          t=s0;s0=vsha256hq_u32(s0,s1,t3);s1=vsha256h2q_u32(s1,t,t3);if(r<3)m3=vsha256su1q_u32(vsha256su0q_u32(m3,m0),m1,m2);}\
          vst1q_u32(sa,vaddq_u32(s0,a0));vst1q_u32(sa+4,vaddq_u32(s1,a1));memcpy((void*)(uintptr_t)sp,sa,32);}\n\
          #else\n\
-         static void qq_sha256_block(uint64_t sp,uint64_t bp){\
-         uint32_t h[8],w[64];uint8_t b[64];memcpy(h,(const void*)(uintptr_t)sp,32);memcpy(b,(const void*)(uintptr_t)bp,64);\
+         static void _qq_sha256_sw(void *sp,const void *bp){\
+         uint32_t h[8],w[64];uint8_t b[64];memcpy(h,sp,32);memcpy(b,bp,64);\
          for(int i=0;i<16;i++)w[i]=((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];\n\
          #define Q_R(x,n) (((x)>>(n))|((x)<<(32-(n))))\n\
          for(int i=16;i<64;i++){uint32_t s0=Q_R(w[i-15],7)^Q_R(w[i-15],18)^(w[i-15]>>3),s1=Q_R(w[i-2],17)^Q_R(w[i-2],19)^(w[i-2]>>10);w[i]=w[i-16]+s0+w[i-7]+s1;}\
@@ -399,7 +399,33 @@ fn emit_sha256_helper(s: &mut String) {
          for(int i=0;i<64;i++){uint32_t s1=Q_R(e,6)^Q_R(e,11)^Q_R(e,25),t1=hh+s1+((e&f)^((~e)&g))+_qq_sk[i]+w[i],\
          s0=Q_R(a,2)^Q_R(a,13)^Q_R(a,22),t2=s0+((a&bb)^(a&c)^(bb&c));hh=g;g=f;f=e;e=d+t1;d=c;c=bb;bb=a;a=t1+t2;}\n\
          #undef Q_R\n\
-         h[0]+=a;h[1]+=bb;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;memcpy((void*)(uintptr_t)sp,h,32);}\n\
+         h[0]+=a;h[1]+=bb;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;memcpy(sp,h,32);}\n\
+         #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(QQ_SHA256_SCALAR)\n\
+         static int _qq_shani_st=0;\n\
+         QQ_COLD static int _qq_shani_probe(void){uint32_t a,b,c,d;int ok=1;\
+         __asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(0),\"c\"(0));\
+         if(a>=7){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(1),\"c\"(0));\
+         if((c&0x00080200U)==0x00080200U){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(7),\"c\"(0));if(b&0x20000000U)ok=2;}}\
+         __atomic_store_n(&_qq_shani_st,ok,__ATOMIC_RELAXED);return ok;}\n\
+         __attribute__((target(\"sha,sse4.1,ssse3\"))) static void _qq_sha256_ni(void *sp,const void *bp){\
+         const __m128i shuf=_mm_set_epi64x(0x0c0d0e0f08090a0bULL,0x0405060700010203ULL);\
+         __m128i t0=_mm_loadu_si128((const __m128i*)sp),t1=_mm_loadu_si128((const __m128i*)((const uint8_t*)sp+16));\
+         __m128i tmp=_mm_shuffle_epi32(t0,0xB1),s1=_mm_shuffle_epi32(t1,0x1B),s0=_mm_alignr_epi8(tmp,s1,8);s1=_mm_blend_epi16(s1,tmp,0xF0);\
+         __m128i a0=s0,a1=s1;const uint8_t *b=(const uint8_t*)bp;\
+         __m128i m0=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b),shuf),m1=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+16)),shuf),\
+         m2=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+32)),shuf),m3=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+48)),shuf),msg;\n\
+         #define Q_SN(M0,M1,M2,M3,K,U) do{msg=_mm_add_epi32(M0,_mm_loadu_si128((const __m128i*)(_qq_sk+(K))));s1=_mm_sha256rnds2_epu32(s1,s0,msg);if(U){tmp=_mm_alignr_epi8(M3,M2,4);M0=_mm_sha256msg1_epu32(M0,M1);}msg=_mm_shuffle_epi32(msg,0x0E);s0=_mm_sha256rnds2_epu32(s0,s1,msg);if(U){M0=_mm_add_epi32(M0,tmp);M0=_mm_sha256msg2_epu32(M0,M3);}}while(0)\n\
+         Q_SN(m0,m1,m2,m3,0,1);Q_SN(m1,m2,m3,m0,4,1);Q_SN(m2,m3,m0,m1,8,1);Q_SN(m3,m0,m1,m2,12,1);\
+         Q_SN(m0,m1,m2,m3,16,1);Q_SN(m1,m2,m3,m0,20,1);Q_SN(m2,m3,m0,m1,24,1);Q_SN(m3,m0,m1,m2,28,1);\
+         Q_SN(m0,m1,m2,m3,32,1);Q_SN(m1,m2,m3,m0,36,1);Q_SN(m2,m3,m0,m1,40,1);Q_SN(m3,m0,m1,m2,44,1);\
+         Q_SN(m0,m1,m2,m3,48,0);Q_SN(m1,m2,m3,m0,52,0);Q_SN(m2,m3,m0,m1,56,0);Q_SN(m3,m0,m1,m2,60,0);\n\
+         #undef Q_SN\n\
+         s0=_mm_add_epi32(s0,a0);s1=_mm_add_epi32(s1,a1);tmp=_mm_shuffle_epi32(s0,0x1B);s1=_mm_shuffle_epi32(s1,0xB1);\
+         _mm_storeu_si128((__m128i*)sp,_mm_blend_epi16(tmp,s1,0xF0));_mm_storeu_si128((__m128i*)((uint8_t*)sp+16),_mm_alignr_epi8(s1,tmp,8));}\n\
+         static inline void qq_sha256_block(uint64_t sp,uint64_t bp){int s=__atomic_load_n(&_qq_shani_st,__ATOMIC_RELAXED);if(QQ_UNLIKELY(!s))s=_qq_shani_probe();if(QQ_UNLIKELY(s!=2))_qq_sha256_sw((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);else _qq_sha256_ni((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);}\n\
+         #else\n\
+         static inline void qq_sha256_block(uint64_t sp,uint64_t bp){_qq_sha256_sw((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);}\n\
+         #endif\n\
          #endif\n",
     );
 }

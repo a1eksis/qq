@@ -1,7 +1,8 @@
-/// Scalar FIPS 180-4 single-block SHA-256 leaf thunk for x86-64 (SysV, Win64, and freestanding raw).
-/// Reuses `a64_sha2.k_word` for `K[64]` in 16-byte-aligned `.rodata`, uses stack bounce buffers
-/// (`h[8]` = 32B, `w[64]` = 256B, `b[64]` = 64B) for unaligned/overlap safety with zero red zone,
-/// and preserves all callee-saved GPRs (`rbx, rbp, r12..r15`, plus `rdi, rsi` on Win64).
+/// FIPS 180-4 single-block SHA-256 leaf thunk for x86-64 (SysV, Win64, and freestanding raw).
+/// Reuses `a64_sha2.k_word` for `K[64]` plus a 16B byte-swap shuffle mask in 16B-aligned `.rodata`.
+/// When `sha_off != ast.NO`, caches runtime CPUID (`SSSE3 + SSE4.1 + SHA-NI`) in `.bss` and runs
+/// hardware SHA-NI (`sha256rnds2`/`sha256msg1`/`sha256msg2`) with unaligned/overlap-safe scalar
+/// fallback, while freestanding `x86_64-raw` passes `sha_off = ast.NO` for compact scalar-only codegen.
 
 import x64_asm.*
 
@@ -13,12 +14,71 @@ _emit_k_table(ro *Buf) uint:
  while (ro.len & 15) != 0: ro.push_byte(0)
  off = ro.len
  for i..64: a64_asm.put32(ro, a64_sha2.k_word(i))
+ // 16-byte PSHUFB big-endian 32-bit word swap mask at k_off + 256.
+ a64_asm.put32(ro, 0x00010203); a64_asm.put32(ro, 0x04050607)
+ a64_asm.put32(ro, 0x08090a0b); a64_asm.put32(ro, 0x0c0d0e0f)
  off
 
-/// Emits `sha256_block(st *word, blk const *byte)` thunk; returns entry byte offset in `a.code`.
-emit_sha256_block(a *Asm, ro *Buf, is_win bool) uint uses alloc:
- k_off = _emit_k_table(ro)
- entry = a.pos()
+_xrex(a *Asm, r, x, b uint) uses alloc:
+ v = (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
+ if v != 0: a.u8(0x40 | v)
+
+_xmodrm(a *Asm, md, reg, rm uint) uses alloc: a.u8((md << 6) | ((reg & 7) << 3) | (rm & 7))
+
+_xmem(a *Asm, reg, base uint, disp int) uses alloc:
+ b3 = base & 7
+ if disp == 0 && b3 != 5 { _xmodrm(a, 0, reg, base); if b3 == 4: a.u8(0x24) }
+ elif disp >= (0 - 128) && disp <= 127 { _xmodrm(a, 1, reg, base); if b3 == 4: a.u8(0x24); a.u8(disp as uint) }
+ else { _xmodrm(a, 2, reg, base); if b3 == 4: a.u8(0x24); a.u32(disp as uint) }
+
+_cpuid(a *Asm) uses alloc { a.u8(0x0f); a.u8(0xa2) }
+_movdqu_ld(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0xf3); _xrex(a, xd, 0, base); a.u8(0x0f); a.u8(0x6f); _xmem(a, xd, base, disp) }
+_movdqu_st(a *Asm, base uint, disp int, xs uint) uses alloc { a.u8(0xf3); _xrex(a, xs, 0, base); a.u8(0x0f); a.u8(0x7f); _xmem(a, xs, base, disp) }
+_movdqa_rr(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x6f); _xmodrm(a, 3, d, s) }
+_paddd(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0xfe); _xmodrm(a, 3, d, s) }
+_pshufd(a *Asm, d, s, imm uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x70); _xmodrm(a, 3, d, s); a.u8(imm) }
+_pshufb(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x38); a.u8(0x00); _xmodrm(a, 3, d, s) }
+_palignr(a *Asm, d, s, imm uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x3a); a.u8(0x0f); _xmodrm(a, 3, d, s); a.u8(imm) }
+_pblendw(a *Asm, d, s, imm uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x3a); a.u8(0x0e); _xmodrm(a, 3, d, s); a.u8(imm) }
+_sha_op(a *Asm, op3, d, s uint) uses alloc { _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x38); a.u8(op3); _xmodrm(a, 3, d, s) }
+
+_emit_shani(a *Asm, k_off uint, is_win bool) uses alloc:
+ st_r = if is_win: RCX else: RDI
+ blk_r = if is_win: RDX else: RSI
+ if is_win:
+  a.sub_i(RSP, 64)
+  _movdqu_st(a, RSP, 0, 6); _movdqu_st(a, RSP, 16, 7)
+  _movdqu_st(a, RSP, 32, 8); _movdqu_st(a, RSP, 48, 9)
+ kp = a.lea_rip(R8); a.add_fix(FX_RO, kp, k_off)
+ // Load state [A,B,C,D],[E,F,G,H] -> xmm1=(A,B,E,F), xmm2=(C,D,G,H) and save initial a0/a1 in xmm8/xmm9.
+ _movdqu_ld(a, 0, st_r, 0); _movdqu_ld(a, 1, st_r, 16)
+ _pshufd(a, 0, 0, 0xb1); _pshufd(a, 2, 1, 0x1b)
+ _movdqa_rr(a, 1, 0); _palignr(a, 1, 2, 8); _pblendw(a, 2, 0, 0xf0)
+ _movdqa_rr(a, 8, 1); _movdqa_rr(a, 9, 2)
+ // Load all 64 block bytes into xmm4..xmm7 before writing state (overlap- and unaligned-safe).
+ _movdqu_ld(a, 0, R8, 256)
+ for i..4 { _movdqu_ld(a, 4 + i, blk_r, (i * 16) as int); _pshufb(a, 4 + i, 0) }
+ // 64 unrolled SHA-NI rounds (16 x 4) with interleaved message schedule.
+ for r..16:
+  m0 = 4 + (r & 3); m1 = 4 + ((r + 1) & 3); m2 = 4 + ((r + 2) & 3); m3 = 4 + ((r + 3) & 3)
+  _movdqu_ld(a, 0, R8, (r * 16) as int); _paddd(a, 0, m0)
+  _sha_op(a, 0xcb, 2, 1)
+  if r < 12 { _movdqa_rr(a, 3, m3); _palignr(a, 3, m2, 4); _sha_op(a, 0xcc, m0, m1) }
+  _pshufd(a, 0, 0, 0x0e)
+  _sha_op(a, 0xcb, 1, 2)
+  if r < 12 { _paddd(a, m0, 3); _sha_op(a, 0xcd, m0, m3) }
+ // Accumulate initial state, unshuffle back to [A,B,C,D],[E,F,G,H], and store.
+ _paddd(a, 1, 8); _paddd(a, 2, 9)
+ _pshufd(a, 0, 1, 0x1b); _pshufd(a, 2, 2, 0xb1)
+ _movdqa_rr(a, 1, 0); _pblendw(a, 1, 2, 0xf0); _palignr(a, 2, 0, 8)
+ _movdqu_st(a, st_r, 0, 1); _movdqu_st(a, st_r, 16, 2)
+ if is_win:
+  _movdqu_ld(a, 6, RSP, 0); _movdqu_ld(a, 7, RSP, 16)
+  _movdqu_ld(a, 8, RSP, 32); _movdqu_ld(a, 9, RSP, 48)
+  a.add_i(RSP, 64)
+ a.ret_()
+
+_emit_scalar(a *Asm, k_off uint, is_win bool) uses alloc:
  a.push(RBX); a.push(RBP); a.push(R12); a.push(R13); a.push(R14); a.push(R15)
  if is_win { a.push(RDI); a.push(RSI); a.mov_rr(RDI, RCX); a.mov_rr(RSI, RDX) }
  a.sub_i(RSP, _FRAME as int)
@@ -105,4 +165,35 @@ emit_sha256_block(a *Asm, ro *Buf, is_win bool) uint uses alloc:
  if is_win { a.pop(RSI); a.pop(RDI) }
  a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBP); a.pop(RBX)
  a.ret_()
+
+/// Emits `sha256_block(st *word, blk const *byte)` thunk and returns entry byte offset in `a.code`.
+emit_sha256_block(a *Asm, ro *Buf, is_win bool, sha_off uint) uint uses alloc:
+ k_off = _emit_k_table(ro)
+ entry = a.pos()
+ if sha_off == ast.NO { _emit_scalar(a, k_off, is_win); return entry }
+ // Cached CPUID dispatch (0=unprobed, 1=scalar, 2=SHA-NI).
+ gp = a.lea_rip(R10); a.add_fix(FX_GLOB, gp, sha_off)
+ a.load(RAX, R10, 0, 4)
+ a.cmp_i(RAX, 2); j_ni = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 1); j_sw = a.jcc_rel32(CC_E)
+ // One-time probe (idempotent under concurrent threads via aligned 32-bit x86-64 TSO store).
+ if is_win { a.mov_rr(R8, RCX); a.mov_rr(R9, RDX) }
+ a.push(RBX)
+ a.mov_ri64(R11, 1)
+ a.mov_ri64(RAX, 0); a.mov_ri64(RCX, 0); _cpuid(a)
+ a.cmp_i(RAX, 7); j_st0 = a.jcc_rel32(CC_B)
+ a.mov_ri64(RAX, 1); a.mov_ri64(RCX, 0); _cpuid(a)
+ a.and_i(RCX, 0x00080200); a.cmp_i(RCX, 0x00080200); j_st1 = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RAX, 7); a.mov_ri64(RCX, 0); _cpuid(a)
+ a.test32_i(RBX, 0x20000000); j_st2 = a.jcc_rel32(CC_E)
+ a.mov_ri64(R11, 2)
+ a.patch_here(j_st0); a.patch_here(j_st1); a.patch_here(j_st2)
+ a.store(R10, 0, R11, 4)
+ a.pop(RBX)
+ if is_win { a.mov_rr(RCX, R8); a.mov_rr(RDX, R9) }
+ a.cmp_i(R11, 2); j_sw2 = a.jcc_rel32(CC_NE)
+ a.patch_here(j_ni)
+ _emit_shani(a, k_off, is_win)
+ a.patch_here(j_sw); a.patch_here(j_sw2)
+ _emit_scalar(a, k_off, is_win)
  entry

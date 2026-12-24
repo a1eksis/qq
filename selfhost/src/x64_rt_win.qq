@@ -61,6 +61,8 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  args_off = pool.align_u(glob_sz, 8)
  env_off = if need_args: args_off + 40 else: args_off
  hs_off = if need_env: env_off + 8 else: env_off
+ need_sha = rt_bit(used, RT_SHA256_BLOCK)
+ sha_off = if need_hs: hs_off + 32 else: hs_off
  // Reserve cleanup before emitting the failure path, ahead of socket thunks.
  for id in RT_TCP_LISTEN..(RT_POLL + 1):
   if rt_bit(used, id) { _= intern_imp(ws, "WSACleanup"); break }
@@ -124,7 +126,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  if rt_bit(used, RT_MEMZERO): rpos[RT_MEMZERO] = emit_memzero(a)
  if rt_bit(used, RT_STR_EQ): rpos[RT_STR_EQ] = emit_str_eq(a, true)
  if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a, bc)
- if rt_bit(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, true)
+ if need_sha: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, true, sha_off)
  x64_crc.emit_crc32_thunks(a, ro, used, &rpos)
  if need_sync_new:
   sn = _emit_sync_new(a, alloc_pos)
@@ -141,7 +143,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a, imps)
  for id..64:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
- used_sz = if need_hs: hs_off + 32 else: hs_off
+ used_sz = if need_sha: sha_off + 8 else: sha_off
  dsz = pool.align_u(if used_sz < 16: 16 else: used_sz, 16)
  // Windows startup receives a code offset in the shared entry field.
  RtOut{argc_off=init_pos data_sz=dsz chkstk_pos=chkstk_pos rt_pos=rpos err=""}

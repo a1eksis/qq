@@ -233,22 +233,26 @@ main() uint uses mem:
     let entry = prog.main_fn.expect("main");
     run_all_backends("sha256_block", &prog, 0, None);
 
-    // C11 emits <arm_neon.h> guarded by __ARM_FEATURE_SHA2 (and NOT when unused).
+    // C11 emits <arm_neon.h> / <immintrin.h> guarded by target ISA (and NOT when unused).
     let c_src = c11::emit_c(&prog, Some(entry), true);
     assert!(c_src.contains("#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>"));
+    assert!(c_src.contains("#include <immintrin.h>"));
     let (_, _, plain) = compile_src("main() uint: 7\n").unwrap();
-    assert!(!c11::emit_c(&plain, plain.main_fn, true).contains("arm_neon.h"));
+    let plain_c = c11::emit_c(&plain, plain.main_fn, true);
+    assert!(!plain_c.contains("arm_neon.h") && !plain_c.contains("immintrin.h"));
 
-    // Also verify C11 #else scalar fallback by forcing +nosha2 with cc.
-    #[cfg(target_arch = "aarch64")]
+    // Also verify C11 scalar fallback explicitly on both ARM64 and x86-64.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let dir = TempDir::new("sha2_scalar");
         let cf = dir.write("sha2.c", &c_src);
         let bf = dir.0.join("sha2_bin");
-        let st = std::process::Command::new("cc")
-            .args(["-O2", "-march=armv8-a+nosha2", "-o", bf.to_str().unwrap(), cf.to_str().unwrap()])
-            .status()
-            .expect("cc");
+        let mut cmd = std::process::Command::new("cc");
+        cmd.arg("-O2");
+        #[cfg(target_arch = "aarch64")]
+        cmd.arg("-march=armv8-a+nosha2");
+        cmd.args(["-DQQ_SHA256_SCALAR", "-o", bf.to_str().unwrap(), cf.to_str().unwrap()]);
+        let st = cmd.status().expect("cc");
         assert!(st.success(), "scalar C11 sha256 compile failed");
         let r = run_bin_reported(&bf, &[]).expect("run scalar");
         assert_eq!((r.trapped, r.value), (None, 0), "scalar C11 sha256 mismatch");

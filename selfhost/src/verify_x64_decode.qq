@@ -125,6 +125,9 @@ pkg decode(p const *byte, off, end uint) XDec:
   op2 = trust { p[cur] as uint }; cur++
   if op2 == 0x05: return XDec{ok=true len=cur - off kind=XK_SYSCALL wmask=(1 << 0) | (1 << 1) | (1 << 11)}
   if op2 == 0x0b: return XDec{ok=true len=cur - off kind=XK_UD2}
+  if op2 == 0xa2:
+   if pfx != 0: return XDec{ok=false}
+   return XDec{ok=true len=cur - off kind=XK_OTHER wmask=(1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)}
   if op2 >= 0x80 && op2 <= 0x8f:
    if cur + 4 > end: return XDec{ok=false}
    return XDec{ok=true len=cur + 4 - off kind=XK_JCC reg=op2 & 15 imm=read_i32(p, cur)}
@@ -134,6 +137,10 @@ pkg decode(p const *byte, off, end uint) XDec:
   if op2 == 0x38:
    if cur >= end: return XDec{ok=false}
    op3 = trust { p[cur] as uint }; cur++
+   if op3 == 0xcb || op3 == 0xcc || op3 == 0xcd:
+    if pfx != 0: return XDec{ok=false}
+    m = _dec_mrm(p, cur, end, rx); if !m.ok: return XDec{ok=false}
+    return XDec{ok=true len=m.next - off kind=XK_OTHER xmask=1 << m.reg}
    if !(op3 == 0x00 || op3 == 0x17 || op3 == 0xf0 || op3 == 0xf1 || (op3 >= 0x20 && op3 <= 0x25) || (op3 >= 0x30 && op3 <= 0x35) || (op3 >= 0x38 && op3 <= 0x3f)): return XDec{ok=false}
    // 0F 38 uses the legacy prefix as part of the opcode. Keep the
    // unprefixed MMX forms separate from the 66 SSE forms and F2 CRC32.
@@ -150,7 +157,8 @@ pkg decode(p const *byte, off, end uint) XDec:
    if (op3 == 0xf0 || op3 == 0xf1) && pfx != 0xf2 && m.md == 3: return XDec{ok=false}
    if op3 == 0xf1 && pfx != 0xf2:
     return XDec{ok=true len=m.next - off kind=XK_OTHER mem_base=m.base mem_width=if rex_w: 8 elif p66: 2 else: 4 mem_write=true mem_indexed=m.has_index mem_index=m.index mem_scale=m.scale imm=m.disp}
-   return XDec{ok=true len=m.next - off kind=XK_OTHER wmask=wm}
+   xw = if op3 == 0x00 && pfx == 0x66: (1 << m.reg) else: 0
+   return XDec{ok=true len=m.next - off kind=XK_OTHER wmask=wm xmask=xw}
   if op2 == 0x3a:
    if cur >= end: return XDec{ok=false}
    op3 = trust { p[cur] as uint }; cur++

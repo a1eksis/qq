@@ -118,15 +118,38 @@ duplicate(sp *Pool,seen *map.StrMap,path str) bool uses io alloc mem:
  seen.set(key,1)
  seen.len==n
 
+// Keep the complete path under the resolved SDK, including nested modules.
+pkg sdk_name(sp *Pool,canon,root str) str uses alloc:
+ if root.len==0 || canon.len<=root.len: return ""
+ at=root.len
+ if canon[at]=='/': at++
+ join2(sp,"std/",canon[at..])
+
+pkg diagnostic(ctx const *ast.Ctx,fi uint,literal ?const *map.StrMap) str:
+ if fi>=ctx.files.len: return "<input>"
+ f=&ctx.files[fi]
+ if f.sdk_name.len==0: return f.path
+ if names=literal: if names.has(f.path): return f.path
+ f.sdk_name
+
+// Requested files keep their names. SDK shorthand is resolved only for read-only queries.
+pkg literals(sp *Pool,ctx const *ast.Ctx,given,files const *Vec<str>) map.StrMap uses io alloc mem:
+ if ctx.diags.len>0 || ctx.warnings.len>0:
+  n=files.len; n min=ctx.files.len
+  for i..n:
+   if ctx.files[i].sdk_name.len>0: return roots(sp,if given.len==0: files else: given)
+ map.str_new()
+
 // Display SDK paths without changing file identity for queries and edits.
 pkg json_file(out *Buf,ctx const *ast.Ctx,fi uint,sdk bool=false) uses alloc:
+ if ctx.files[fi].sdk_name.len>0 { sigs.push_jstr(out,ctx.files[fi].sdk_name); return }
  p=ctx.files[fi].path
  if !sdk && fi<ctx.mods.len && ctx.mods[fi].file==fi: sdk=ctx.mods[fi].is_std || ctx.mods[fi].sdk_fallback
  if !sdk { sigs.push_jstr(out,p); return }
  out.push("\"std/"); sigs.push_json_esc(out,path_base(p)); out.push_byte('"')
 
 // Report filters must match the exact names stored on loaded files.
-roots(sp *Pool,files *Vec<str>) map.StrMap uses io alloc mem:
+roots(sp *Pool,files const *Vec<str>) map.StrMap uses io alloc mem:
  win=windows(files)
  names=map.str_new()
  for p in files: names.set(input(sp,p,win),1)

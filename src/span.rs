@@ -19,6 +19,7 @@ impl Span {
 pub struct SourceFile {
     pub name: String,
     pub path: Option<PathBuf>,
+    pub(crate) sdk_name: Option<String>,
     pub src: String,
     line_starts: Vec<u32>,
 }
@@ -34,6 +35,7 @@ impl SourceFile {
         Self {
             name,
             path,
+            sdk_name: None,
             src,
             line_starts,
         }

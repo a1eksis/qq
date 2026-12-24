@@ -204,7 +204,7 @@ pkg check_usage(st,n uint,msg str) int uses io alloc mem:
 cmd_check(st,n uint,compact bool) int uses io alloc mem:
  as_json = false; fix = false; dry_run = false; atomic=false; dead = false; timings = false; cfg_shadow=false; warn_leaks = false; freestanding = false; has_sl = false; stack_limit = 0
  use fsp=pool_new()
- use files=vec.new<str>()
+ use files=vec.new<str>(); use given=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
@@ -225,7 +225,7 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
    stack_limit=_stack_bytes(s) else return check_usage(st,n,join3(&fsp,"qq check: invalid --stack-limit '",s,"' (expected unsigned bytes)"))
    has_sl=true
   elif str.starts_with(a,"-"): return check_usage(st,n,join2(&fsp,"qq check: unknown flag ",a))
-  else: files.push(a)
+  else { files.push(a); given.push(a) }
   i++
  if atomic&&(!fix||dry_run): return check_usage(st,n,"qq check: --atomic requires --fix without --dry-run")
  mf=load.Manifest{}
@@ -236,8 +236,7 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
  use edits=vec.new<load.Edit>(); use preview=str.buf_new()
  use touched=vec.new<Buf>()
  tot_ed = 0; tot_fl = 0; remaining = 8; aborted = false
- t_start = os.now_ns()
- load_ns = 0; chk_ns = 0
+ t_start = os.now_ns(); load_ns = 0; chk_ns = 0
  has_err = false
  while true:
   t0 = os.now_ns()
@@ -277,7 +276,8 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
     ast.err_code(&ctx,"E001",fi,1,1,"fix aborted: source changed or output failed")
     has_err=true
   if atomic && has_err { tot_ed = 0; tot_fl = 0 }
-  autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds_b.as_str(),preview.as_str(),sh_b.as_str())
+  use literal=source_path.literals(&fsp,&ctx,&given,&files)
+  autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds_b.as_str(),preview.as_str(),sh_b.as_str(),&literal)
   break
  if timings: print_timings(load_ns, chk_ns, "", 0, os.now_ns() - t_start)
  if has_err: 1 else: 0

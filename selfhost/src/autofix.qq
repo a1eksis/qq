@@ -116,7 +116,7 @@ _preview(sb *Buf,ctx const *Ctx,fp str,v const []Mark):
   end=j
 
 /// Applies structured fixes in `ctx.diags` to requested writable regular files (never `std/` unless explicit).
-apply_fixes(ctx const *Ctx, req_files const *Vec<str>, mf load.Manifest, dry_run,as_json,atomic bool, touched *Vec<Buf>, edits *Vec<load.Edit>, preview *Buf) FixRes uses io alloc mem:
+apply_fixes(ctx *Ctx, req_files const *Vec<str>, mf load.Manifest, dry_run,as_json,atomic bool, touched *Vec<Buf>, edits *Vec<load.Edit>, preview *Buf) FixRes uses io alloc mem:
  use scratch=pool_new(); sp=&scratch
  res = FixRes{}
  use exp = map.str_new()
@@ -146,7 +146,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, mf load.Manifest, dry_run
   fe=_collect(ctx,fi,&li,&marks)
   if fe>0:
    wok=true; v=marks[..]
-   if dry_run&&as_json: _preview(preview,ctx,fp,v)
+   if dry_run&&as_json { _preview(preview,ctx,fp,v); ctx.files[fi].sdk_name="" }
    else:
     use ob=str.buf_with_cap(if dry_run: 128 else: raw.len+fe*4)
     pos=0; j=0; ln=0
@@ -181,8 +181,8 @@ _fix_str(sb *Buf, kind uint, arg str):
  sb.push(if (kind in FX_ADD_EFF,FX_MORE_EFF): "add_eff:" elif kind==FX_ADD_ERR: "add_err:" elif kind==FX_ADD_VIEW: "add_view:" elif kind==FX_REMOVE_COLON: "replace_colon:" elif kind==FX_REPLACE: "replace:" else: "add_try:")
  sigs.push_json_esc(sb, arg); sb.push_byte('"')
 
-_diagnostic(ctx const *Ctx,d Diag,sb *Buf) uses alloc:
- fp = if d.file < ctx.files.len: ctx.files[d.file].path else: "<input>"
+_diagnostic(ctx const *Ctx,d Diag,sb *Buf,literal ?const *map.StrMap) uses alloc:
+ fp = source_path.diagnostic(ctx,d.file,literal)
  cd = if d.code.len > 0: d.code else: "E100"
  sb.push("{\"code\":"); sigs.push_jstr(sb, cd)
  sb.push(",\"file\":"); sigs.push_jstr(sb, fp)
@@ -191,10 +191,10 @@ _diagnostic(ctx const *Ctx,d Diag,sb *Buf) uses alloc:
  for i,m in [d.mutation,d.binding]:
   if m.line==0 || m.file>=ctx.files.len: continue
   sb.push(if i==0: ",\"mutation\":{\"file\":" else: ",\"binding\":{\"file\":")
-  sigs.push_jstr(sb,ctx.files[m.file].path)
+  sigs.push_jstr(sb,source_path.diagnostic(ctx,m.file,literal))
   sb.push(",\"line\":"); sb.push_u64(m.line); sb.push(",\"col\":"); sb.push_u64(m.col); sb.push_byte('}')
  if d.origin.line!=0 && d.origin.file<ctx.files.len:
-  sb.push(",\"origin\":{\"file\":"); sigs.push_jstr(sb,ctx.files[d.origin.file].path)
+  sb.push(",\"origin\":{\"file\":"); sigs.push_jstr(sb,source_path.diagnostic(ctx,d.origin.file,literal))
   sb.push(",\"line\":"); sb.push_u64(d.origin.line); sb.push(",\"col\":"); sb.push_u64(d.origin.col)
   sb.push(",\"reason\":"); sigs.push_jstr(sb,d.origin_reason); sb.push(",\"chain\":[")
   for ci..d.origin_cn { if ci>0: sb.push_byte(','); sigs.push_jstr(sb,ctx.strs[d.origin_cs+ci]) }
@@ -205,7 +205,7 @@ _diagnostic(ctx const *Ctx,d Diag,sb *Buf) uses alloc:
   sb.push("],\"s\":"); sigs.push_jstr(sb,d.fix_arg); sb.push_byte('}')
  sb.push_byte('}')
 
-diagnostics_json(ctx *Ctx,has_err bool,sb *Buf,warnings bool=true) uses alloc:
+diagnostics_json(ctx *Ctx,has_err bool,sb *Buf,warnings bool=true,literal ?const *map.StrMap=none) uses alloc:
  if ctx.diags.len > 0 || has_err:
   sb.push(",\"errors\":[")
   if ctx.diags.len == 0:
@@ -213,28 +213,28 @@ diagnostics_json(ctx *Ctx,has_err bool,sb *Buf,warnings bool=true) uses alloc:
   else:
    for i..ctx.diags.len:
     if i > 0: sb.push_byte(',')
-    _diagnostic(ctx,ctx.diags[i],sb)
+    _diagnostic(ctx,ctx.diags[i],sb,literal)
   sb.push_byte(']')
  if warnings && ctx.warnings.len>0:
   sb.push(",\"warnings\":[")
   for i..ctx.warnings.len:
    if i>0: sb.push_byte(',')
-   _diagnostic(ctx,ctx.warnings[i],sb)
+   _diagnostic(ctx,ctx.warnings[i],sb,literal)
   sb.push_byte(']')
 
-check_json(ctx *Ctx,has_err bool,fixed_n uint,ds,preview str,sb *Buf,warnings bool=true,shadow str="") uses alloc:
+check_json(ctx *Ctx,has_err bool,fixed_n uint,ds,preview str,sb *Buf,warnings bool=true,shadow str="",literal ?const *map.StrMap=none) uses alloc:
  sb.push(if has_err: "{\"ok\":false" else: "{\"ok\":true")
- diagnostics_json(ctx,has_err,sb,warnings)
+ diagnostics_json(ctx,has_err,sb,warnings,literal)
  if fixed_n > 0 { sb.push(",\"fixed\":"); sb.push_u64(fixed_n) }
  if preview.len>0 { sb.push(",\"edits\":["); sb.push(preview); sb.push_byte(']') }
  if ds.len > 0 { sb.push(",\"dead\":"); sigs.push_jstr(sb, str.trim_right(ds)) }
  if shadow.len > 0 { sb.push(",\"safety_cfg_shadow\":"); sb.push(shadow) }
  sb.push("}\n")
 
-render_check(ctx *Ctx, compact, as_json, has_err bool, fixed_n, fixed_f uint, dry_run bool, ds,preview str,shadow str="") uses io alloc mem:
+render_check(ctx *Ctx, compact, as_json, has_err bool, fixed_n, fixed_f uint, dry_run bool, ds,preview str,shadow str="",literal ?const *map.StrMap=none) uses io alloc mem:
  if as_json:
   use sb = str.buf_with_cap(128 + ctx.diags.len * 96 + ds.len + shadow.len)
-  check_json(ctx,has_err,fixed_n,ds,preview,&sb,true,shadow)
+  check_json(ctx,has_err,fixed_n,ds,preview,&sb,true,shadow,literal)
   io.print(sb.as_str())
   return
  if ctx.quiet:

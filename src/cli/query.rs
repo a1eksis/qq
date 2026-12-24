@@ -3,8 +3,17 @@ use super::loader::{self, Timings, load_and_check_timed};
 use super::{Output, fix, parse_stack_limit};
 use crate::check::CheckOpts;
 use crate::span::{DiagBag, SourceMap, json_esc, terminal_esc};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+
+// Relabel only the final report. Literal roots and preview targets stay replayable.
+fn sdk_labels(sm: &mut SourceMap, literal: &HashSet<PathBuf>) {
+    for f in &mut sm.files {
+        if let Some(name) = f.sdk_name.take()
+            && !f.path.as_ref().is_some_and(|p| literal.contains(p)) { f.name = name; }
+    }
+}
 
 fn print_json_err(stdout: &mut Output, sm: &SourceMap, diags: &DiagBag) {
     let mut out = String::from(r#"{"ok":false"#);
@@ -59,7 +68,9 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     if batch.atomic && (!fix || batch.dry_run) {
         return usage("qq check: --atomic requires --fix without --dry-run");
     }
+    let mut given = (json || jsonl).then(|| files.iter().cloned().collect::<HashSet<_>>());
     let (files, manifest_src) = match loader::query_inputs(files, fix) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
+    if manifest_src.is_some() && let Some(paths) = &mut given { paths.extend(files.iter().cloned()); }
     let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
@@ -69,7 +80,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             Err((s, d)) => (false, s, None, d),
         };
         if fix && passes < 8 && !aborted {
-            let n = fix::apply_fixes(&sm, &diags, &files, manifest_src.as_deref(), &mut batch, json || jsonl);
+            let n = fix::apply_fixes(&mut sm, &diags, &files, manifest_src.as_deref(), &mut batch, json || jsonl);
             total_fixed += n;
             if n > 0 && !batch.dry_run { passes += 1; continue; }
         }
@@ -109,8 +120,10 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         };
         break (ok, sm, diags, dead_out, shadow_report);
     };
-    if json || jsonl {
+    if let Some(given) = given {
         use std::fmt::Write;
+        let mut sm = sm;
+        sdk_labels(&mut sm, &given);
         if show_t { tm.print_json("check"); }
         let mut out = if json { format!("{{\"ok\":{ok}") } else { diags.render_json(&sm) };
         if json { diags.append_json_groups(&sm, &mut out); }
@@ -177,7 +190,7 @@ pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
     match load_and_check_timed(&files, CheckOpts::default(), None, &[], json, false) {
         Ok((sm, checked, _)) => {
             if no_deps {
-                let wants: std::collections::HashSet<_> = files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
+                let wants: HashSet<_> = files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
                 opts.only_modules = Some(checked.program.modules.iter().enumerate().filter_map(|(i, m)| {
                     let mp = sm.get(m.file).path.as_ref().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
                     mp.is_some_and(|p| wants.contains(&p)).then_some(i)
@@ -186,8 +199,11 @@ pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
             stdout.print(format_args!("{}", if json { checked.format_sigs_json_opts(&opts) } else { checked.format_sigs_opts(&opts, Some(&sm)) }));
             0
         }
-        Err((sm, diags)) => {
-            if json { print_json_err(stdout, &sm, &diags); } else { eprint!("{}", diags.render_human(&sm)); }
+        Err((mut sm, diags)) => {
+            if json {
+                sdk_labels(&mut sm, &HashSet::new());
+                print_json_err(stdout, &sm, &diags);
+            } else { eprint!("{}", diags.render_human(&sm)); }
             1
         }
     }

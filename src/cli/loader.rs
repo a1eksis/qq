@@ -125,6 +125,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         }
         (sm, diags)
     };
+    let mut sdk_fallback = None;
     let mut sm = SourceMap::new();
     let mut diags = DiagBag::default();
     let mut arena = Arena::default();
@@ -254,6 +255,17 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
                 _ => None,
             };
             fallback.push((fid, missing));
+        }
+        if json && in_sdk {
+            // SDK imports have canonical paths. A literal root can retain a different spelling.
+            if std_canon.is_none() && sdk_fallback.is_none() {
+                sdk_fallback = std_dir.as_ref().and_then(|d| d.canonicalize().ok());
+            }
+            if let Some(sub) = std_canon.as_ref().or(sdk_fallback.as_ref()).and_then(|d| path.strip_prefix(d).ok()) {
+                let mut name = String::from("std");
+                for part in sub { name.push('/'); name.push_str(&part.to_string_lossy()); }
+                sm.files[fid.0 as usize].sdk_name = Some(name);
+            }
         }
         let tl = Instant::now();
         let toks = lexer::lex(fid, &sm.get(fid).src, &mut diags);

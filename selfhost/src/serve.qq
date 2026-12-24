@@ -8,6 +8,7 @@ _MAX_XCACHE=64
 struct Reply: key,body Buf, used uint
 
 struct Session:
+ given Vec<str>
  live serve_inc.Live
  base chk.Baseline
  plan query_cache.Plan
@@ -28,7 +29,7 @@ Session._clear_caches() uses alloc:
  replies.clear(); sequence=0
 
 Session.close() uses alloc mem sync:
- vpool.close()
+ given.close(); vpool.close()
  watch.close(); drop_val(&std_index)
  plan.close()
  drop_val(&graph); drop_val(&flows); costs.close()
@@ -103,14 +104,16 @@ Session._begin_typed() uses alloc mem io:
   typed=true
   if ctx.errs==0 && base.valid && plan.edges.len==ctx.files.len: live.capture(&base,plan.edges.len)
 
-Session.check(op str,files *Vec<str>) str uses alloc mem io:
+Session.check(op str,files *Vec<str>,sp *pool.Pool) str uses alloc mem io:
  if op=="safety" && safety_out.len>0: return safety_out.as_str()
  if op=="cost" && cost_out.len>0: return cost_out.as_str()
  if op=="c" && check_out.len>0: return check_out.as_str()
  ctx=live.sm.ctx; _begin_typed()
  if op=="safety": _=safety_report.report(&live.sm,true,&safety_out)
  elif op=="cost": _=cost.report(&live.sm,files,&costs,true,&cost_out)
- else: autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out,false)
+ else:
+  use literal=source_path.literals(sp,ctx,&given,files)
+  autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out,false,literal=&literal)
  ctx.swap_rewrites(true)
  dst=if op=="safety": &safety_out elif op=="cost": &cost_out else: &check_out
  if !str.is_utf8(dst.as_str()) { dst.clear(); _error(dst,"invalid UTF-8 result") }
@@ -206,11 +209,13 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  if msg.len>0 { _error(out,msg); return false }
  ctx=live.sm.ctx
  if !refresh(files,sp,op=="s",&fresh,(op=="safety" || (op=="ownership" && live.sm.ctx.errs>0)) && live.active):
-  if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
+  if ctx.errs>0:
+   use literal=if op=="c": source_path.literals(sp,ctx,&given,files) else: map.str_new()
+   autofix.check_json(ctx,true,0,"","",out,literal=&literal)
   else: _error(out,"cannot load project")
   return false
  if !named && (op in "c","safety","cost"):
-  out.push(check(op,files))
+  out.push(check(op,files,sp))
   return true
  elif op=="s":
   if sig.len==0:
@@ -282,6 +287,7 @@ run(st,n uint) int uses io alloc mem sync:
   live=serve_inc.new_live(&ctx) base=chk.Baseline{sum=safety_flow.empty_sum()}
   plan=query_cache.new(true) watch=Watch{wp=pool.pool_new()} std_index=find.new_index()
  }
+ for i in st..n: sess.given.push(os.argv(i))
  use out=str.buf_new()
  use line=str.buf_new()
  data byte[4096]; long=false

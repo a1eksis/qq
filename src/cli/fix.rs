@@ -88,7 +88,7 @@ fn publish_fix(path: &Path, before: &str, after: &str) -> std::io::Result<bool> 
     result
 }
 
-pub(super) fn apply_fixes(sm: &SourceMap, diags: &DiagBag, files: &[PathBuf], manifest_src: Option<&Path>, batch: &mut Batch, json: bool) -> usize {
+pub(super) fn apply_fixes(sm: &mut SourceMap, diags: &DiagBag, files: &[PathBuf], manifest_src: Option<&Path>, batch: &mut Batch, json: bool) -> usize {
     let mut per_file = BTreeMap::new();
     for d in &diags.items {
         if let Some(fx) = &d.fix && fx.old != fx.new {
@@ -122,7 +122,10 @@ pub(super) fn apply_fixes(sm: &SourceMap, diags: &DiagBag, files: &[PathBuf], ma
         // At equal offsets add error tags (E104) before the uses clause (E105).
         marks.sort_unstable_by_key(|m| (m.at, m.code, m.text));
         if batch.dry_run {
-            if json { batch.preview(&f.name, &marks); }
+            if json {
+                batch.preview(&f.name, &marks);
+                sm.files[id.0 as usize].sdk_name = None;
+            }
             applied += n;
             continue;
         }

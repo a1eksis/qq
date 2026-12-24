@@ -409,7 +409,7 @@ impl Parser<'_> {
                 let pv = self.val_end(); self.set_val_end(if val_block { 3 } else { 0 });
                 let s = self.parse_stmt(); self.set_val_end(pv); vec![s]
             }
-        } else if self.eat_empty_wild_arm(&pat) {
+        } else if self.recover_braced_arm() || self.eat_empty_wild_arm(&pat) {
             Vec::new()
         } else {
             if self.at_brace_block(true) { self.bump(); }

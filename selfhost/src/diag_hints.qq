@@ -259,6 +259,60 @@ missing_array_end(p *Parser, items uint) uses alloc mem io:
   p.pos += 2
  _ = p.expect(TK_RBRACK, "`]`")
 
+// Newlines survive inside braces, indentation does not. Commit only a complete line
+// that cannot be an arm. A bare name or literal may be a sibling missing its delimiter.
+_arm_body_line(p *Parser, start uint) uint uses alloc:
+ t = p.peek(start)
+ control = t.kind in TK_IF,TK_ELIF,TK_ELSE,TK_WHILE,TK_FOR
+ if !control && !(t.kind in TK_RETURN,TK_FAIL,TK_BREAK,TK_CONTINUE,TK_DEFER,TK_LPAREN):
+  if t.kind != TK_IDENT || t.text == "_" || !(p.peek_kind(start+1) in TK_LPAREN,TK_EQ,TK_COLONEQ,TK_AS,TK_PLUS,TK_MINUS,TK_STAR,TK_SLASH,TK_PCT): return 0
+ i = start
+ depth = 0
+ while i - start < MAX_CHAIN:
+  k = p.peek_kind(i)
+  if k in TK_LPAREN,TK_LBRACK,TK_QLBRACK: depth++
+  elif depth > 0 && (k in TK_RPAREN,TK_RBRACK): depth--
+  elif depth > 0 && k == TK_COMMA {}
+  elif k in TK_NL,TK_SEMI,TK_COMMA,TK_RBRACE,TK_EOF,TK_DEDENT:
+   if control || depth > 0 || (p.peek_kind(i-1) in TK_PLUS,TK_MINUS,TK_STAR,TK_SLASH,TK_PCT,TK_EQ,TK_COLONEQ,TK_AS,TK_FAIL,TK_DEFER): return 0
+   return i
+  elif k == TK_COLON && control && i > start + 1 && depth == 0: control = false
+  elif k == TK_LBRACE && control && i > start + 1 && depth == 0:
+   end = phead.after_brace(p,i) else return 0
+   if end - start > MAX_CHAIN: return 0
+   for j in i..end: if p.peek_kind(j) == TK_MATCH: return 0
+   i = end
+   control = false
+   continue
+  elif k in TK_RPAREN,TK_RBRACK,TK_COLON,TK_LBRACE,TK_FATARROW,TK_DOTDOT,TK_DOTDOTEQ,TK_PIPE,TK_MATCH: return 0
+  i++
+ 0
+
+recover_braced_arm(p *Parser) bool uses alloc mem io:
+ if p.brace_depth == 0 || !p.at(TK_COLON) || p.peek_kind(1) != TK_NL: return false
+ end = 0
+ while true:
+  i = _arm_body_line(p,if end == 0: 2 else: end + 1)
+  if i == 0: break
+  end = i
+  if p.peek_kind(i) != TK_NL: break
+ if end == 0: return false
+ p.perr("inside a braced match, use '{ ... }' for a multi-line arm","E016")
+ p.pos += end
+ true
+
+// Failed patterns also produce Wild. Offer a fix only for an actual empty underscore arm.
+empty_wild_arm(p *Parser) bool:
+ if !p.at(TK_COLON) || p.pos == 0 || p.toks[p.pos-1].kind != TK_IDENT || p.toks[p.pos-1].text != "_": return false
+ if p.peek_kind(1) != TK_NL: return p.peek_kind(1) in TK_DEDENT,TK_RBRACE,TK_COMMA,TK_EOF
+ k = p.peek_kind(2)
+ if p.brace_depth == 0: return k != TK_INDENT
+ if k in TK_RBRACE,TK_COMMA,TK_EOF: return true
+ delim = 3
+ if k == TK_DOT && p.peek_kind(3) == TK_IDENT: delim = 4
+ elif !(k in TK_IDENT,TK_TRUE,TK_FALSE,TK_CHAR,TK_STR,TK_INT): return false
+ p.peek_kind(delim) in TK_COLON,TK_FATARROW,TK_LBRACE
+
 emit_missing_indent(p *Parser) uses alloc mem io:
  msg = if p.brace_depth > 0:
   "expected indented block (indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn)"

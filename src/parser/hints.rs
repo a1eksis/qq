@@ -211,8 +211,71 @@ impl Parser<'_> {
         self.expect(&TokKind::RBrack, "`]`");
     }
 
+    // Newlines survive inside braces, indentation does not. Commit only a complete line
+    // that cannot be an arm. A bare name or literal may be a sibling missing its delimiter.
+    fn arm_body_line(&mut self, start: usize) -> Option<usize> {
+        use TokKind::*;
+        let mut control = match &self.peek(start).kind {
+            If | Elif | Else | While | For => true,
+            Return | Fail | Break | Continue | Defer | LParen => false,
+            Ident(name) if name != "_" && matches!(self.peek(start + 1).kind,
+                LParen | Eq | ColonEq | As | Plus | Minus | Star | Slash | Pct) => false,
+            _ => return Option::None,
+        };
+        let (mut i, mut depth) = (start, 0);
+        while i - start < super::MAX_CHAIN as usize {
+            match self.peek(i).kind {
+                LParen | LBrack | QLBrack => depth += 1,
+                RParen | RBrack if depth > 0 => depth -= 1,
+                Comma if depth > 0 => {}
+                Newline | Semi | Comma | RBrace | Eof | Dedent => {
+                    if control || depth > 0 || matches!(self.peek(i - 1).kind,
+                        Plus | Minus | Star | Slash | Pct | Eq | ColonEq | As | Fail | Defer) { return Option::None; }
+                    return Some(i);
+                }
+                Colon if control && i > start + 1 && depth == 0 => control = false,
+                LBrace if control && i > start + 1 && depth == 0 => {
+                    let end = self.after_brace(i)?;
+                    if end - start > super::MAX_CHAIN as usize || (i..end).any(|j| self.peek(j).kind == Match) { return Option::None; }
+                    i = end;
+                    control = false;
+                    continue;
+                }
+                RParen | RBrack | Colon | LBrace | FatArrow | DotDot | DotDotEq | Pipe | Match => return Option::None,
+                _ => {}
+            }
+            i += 1;
+        }
+        Option::None
+    }
+
+    pub(super) fn recover_braced_arm(&mut self) -> bool {
+        if self.brace_depth == 0 || !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::Newline { return false; }
+        let mut end = 0;
+        while let Some(i) = self.arm_body_line(if end == 0 { 2 } else { end + 1 }) {
+            end = i;
+            if self.peek(i).kind != TokKind::Newline { break; }
+        }
+        if end == 0 { return false; }
+        self.diags.error("E016", self.cur().span, "inside a braced match, use '{ ... }' for a multi-line arm");
+        self.prev_span = self.peek(end - 1).span;
+        self.pos += end;
+        true
+    }
+
     pub(super) fn eat_empty_wild_arm(&mut self, pat: &crate::ast::Pattern) -> bool {
         if !matches!(pat, crate::ast::Pattern::Wild) || !self.at(&TokKind::Colon) { return false; }
+        // Failed patterns also produce Wild. Offer a fix only for an actual empty underscore arm.
+        if self.pos == 0 || !matches!(&self.tokens[self.pos - 1].kind, TokKind::Ident(s) if s == "_") { return false; }
+        if self.brace_depth > 0 && self.peek(1).kind == TokKind::Newline {
+            let delim = match self.peek(2).kind {
+                TokKind::RBrace | TokKind::Comma | TokKind::Eof => 0,
+                TokKind::Dot if matches!(self.peek(3).kind, TokKind::Ident(_)) => 4,
+                TokKind::Ident(_) | TokKind::True | TokKind::False | TokKind::Char(_) | TokKind::Str(_) | TokKind::Int(_) => 3,
+                _ => return false,
+            };
+            if delim != 0 && !matches!(self.peek(delim).kind, TokKind::Colon | TokKind::FatArrow | TokKind::LBrace) { return false; }
+        }
         let empty = (self.peek(1).kind == TokKind::Newline && self.peek(2).kind != TokKind::Indent)
             || matches!(self.peek(1).kind, TokKind::Dedent | TokKind::RBrace | TokKind::Comma | TokKind::Eof);
         if !empty { return false; }

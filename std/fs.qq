@@ -163,9 +163,13 @@ stat(path str) Stat!io uses io:
  words uint[3]
  path_stat(path,&words)==0 else io
  Stat{words[0] words[1] as int words[2]}
-/// Closes the file descriptor if open (safe to call multiple times).
-File.close() uses io:
- if open&&fd>=0 { _=close_fd(fd as uint); fd=-1; open=false }
+/// Closes the file and reports delayed write errors. The handle stays closed even on error.
+File.close_checked()!write uses io:
+ if open&&fd>=0:
+  closing=fd; fd=-1; open=false
+  close_fd(closing as uint)==0 else write
+/// Closes the file if open. Use `close_checked` to check for errors.
+File.close() uses io: close_checked() !_ {}
 /// Returns file kind without following symlinks (`PK_*` constants).
 path_kind(path str) int uses io: if !fs_ops.ok_path(path): PK_MISSING else: sys_path_kind(path)
 /// Tests for a regular file without following the final symlink.
@@ -233,7 +237,8 @@ read_lines(path str,max_bytes uint=16_777_216,max_lines uint=1_000_000) Lines!op
  Lines{=_raw _spans}
 _write_file(path,data str,flags uint)!open|write uses io:
  f=_open_mode(path,flags,0o644)?
- io.write_all_fd(f.fd,data) else write
+ f.write_all(data)?
+ f.close_checked()?
 
 /// Writes `data` to `path`, creating or truncating it.
 write_all(path str,data str)!open|write uses io: _write_file(path,data,1)?

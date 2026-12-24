@@ -31,7 +31,7 @@ main() int uses io alloc:
  probe byte[1]
  _ = tmp_file.pread(probe[..], 0) !read { denied_read = true; 0 }
  if !denied_read: return 89
- tmp_file.close()
+ tmp_file.close_checked() !_ { return 150 }
  tf = fs.open_rw(tp) !_ { return 73 }
  tf.sync() !_ { return 36 }
  tf.sync_data() !_ { return 37 }
@@ -250,6 +250,35 @@ def run(cmd, cwd, env, expect=0):
     return p
 
 
+def check_close_errors(qq: Path, tmp: Path, settings: dict) -> None:
+    # A successful write can report an error at close after the descriptor is released.
+    (tmp / "close.qq").write_text("""import std/fs
+main() int uses io:
+ errors=0
+ fs.write_all("output","a") !write { errors++ } !open { return 1 }
+ fs.append_all("output","b") !write { errors++ } !open { return 2 }
+ f=fs.open_append("output") !open: return 3
+ f.close_checked() !write { errors++ }
+ if errors!=3||f.open||f.fd>=0: return 4
+ g=fs.open_append("output") !open: return 5
+ f.close_checked() !write: return 6
+ g.write_all("c") !write: return 7
+ 0
+""")
+    (tmp / "late.c").write_text("""#include <errno.h>
+int __real_close(int);
+int __wrap_close(int fd) {
+    int rc = __real_close(fd);
+    if (fd >= 3 && rc == 0) { errno = EIO; return -1; }
+    return rc;
+}
+""")
+    run([qq, "build", "--release", "-t", "c11", "-o", "close.c", "close.qq"], tmp, settings)
+    run(["cc", "-O1", "close.c", "late.c", "-Wl,--wrap=close", "-o", "late"], tmp, settings)
+    run([tmp / "late"], tmp, settings)
+    assert (tmp / "output").read_bytes() == b"abc"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--qq", default=str(DEFAULT_QQ))
@@ -309,6 +338,8 @@ def main() -> None:
 
         # 2. Direct host backend with --verify-output.
         sys_os, mach = platform.system(), platform.machine()
+        if sys_os == "Linux":
+            check_close_errors(qq, tmp, env)
         direct_tgt = None
         if sys_os == "Linux" and mach == "x86_64":
             direct_tgt = "x86_64-linux"

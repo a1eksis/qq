@@ -12,7 +12,7 @@ AbiPlan.close() uses alloc:
 
 struct _PlanCtx:
  sm *Sema
- s_st, s_need, s_topo *Vec<byte>
+ s_need, s_topo *Vec<byte>
  s_names *Vec<str>
  used_sn *map.StrMap
  sl_seen *map.U64Map
@@ -52,56 +52,13 @@ _is_c_reserved(s str) bool:
  if s in "abs","labs","div","ldiv","sin","cos","tan","sqrt","pow","exp","log","floor","ceil","fabs","send","recv","socket","bind","listen","accept","connect","poll","select","index","rindex","y0","y1","j0","j1": return true
  s in "NAN","INFINITY","HUGE_VAL","DllMain","bool","true","false","size_t","ssize_t","ptrdiff_t","intptr_t","uintptr_t","int8_t","uint8_t","int16_t","uint16_t","int32_t","uint32_t","int64_t","uint64_t","offsetof"
 
-_is_c_bad(s str) bool: _is_c_kw(s) || _is_c_reserved(s)
+pkg bad_name(s str) bool: _is_c_kw(s) || _is_c_reserved(s)
 
-_is_reserved_ty(s str) bool:
+pkg reserved_ty(s str) bool:
  s == "qq_str" || s == "qq_bytes" || str.starts_with(s, "qq_slice_") || str.starts_with(s, "qq_cslice_") || str.starts_with(s, "qqt_") || str.starts_with(s, "qqs_") || str.starts_with(s, "qqsl_") || str.starts_with(s, "qqa_") || str.starts_with(s, "qqo_") || str.starts_with(s, "qqe_") || str.starts_with(s, "qqf_") || str.starts_with(s, "qqg_") || str.starts_with(s, "qqr_")
 
 _c_param(sp *Pool, s str, idx uint) str uses alloc mem:
- if s.len == 0 || _is_c_bad(s) || str.starts_with(s, "__qq") || str.starts_with(s, "qqp_"): join_u(sp, "qqp_", idx) else: s
-
-_ok_ty(c *_PlanCtx, tid uint, allow_void, allow_arr, in_slice bool, depth uint) bool uses alloc mem:
- if tid == NO || tid >= c.sm.tys.len: return false
- t = c.sm.tys[tid]
- match t.kind:
-  K_VOID: allow_void
-  K_BOOL | K_INT | K_FLOAT | K_STR: true
-  K_BYTES: !in_slice
-  K_SLICE:
-   if in_slice: return false
-   if t.a == T_U8: return true
-   ek = if t.a < c.sm.tys.len: c.sm.tys[t.a].kind else: K_ERR
-   if ek in K_BOOL, K_INT, K_FLOAT, K_STR: true
-   elif ek == K_STRUCT: _ok_struct(c, c.sm.tys[t.a].a, depth + 1)
-   else: false
-  K_PTR:
-   if in_slice: false else: _ok_ty(c, t.a, true, false, false, depth + 1)
-  K_ARRAY:
-   allow_arr && t.b > 0 && _ok_ty(c, t.a, false, true, false, depth + 1)
-  K_STRUCT: _ok_struct(c, t.a, depth + 1)
-  _: false
-
-_ok_struct(c *_PlanCtx, sid, depth uint) bool uses alloc mem:
- if sid >= c.sm.structs.len: return false
- st = c.s_st[sid]
- if st == 2: return true
- if st == 3: return false
- if st == 1: return true
- si = c.sm.structs[sid]
- hidden = is_priv(si.name) || (si.module < c.sm.ctx.mods.len && c.sm.ctx.mods[si.module].pkg_item(c.sm.ctx,si.name))
- if si.is_mono || si.size == 0 || si.f_n == 0 || str.starts_with(si.name, "__tup$") || hidden || _is_c_bad(si.name) || _is_reserved_ty(si.name):
-  c.s_st[sid] = 3; return false
- if drop_plan.explicit_close_recv(c.sm, sid):
-  c.s_st[sid] = 3; return false
- c.s_st[sid] = 1
- ok = true
- for i..si.f_n:
-  f = c.sm.sfields[si.f_s + i]
-  if f.name.len == 0 || _is_c_bad(f.name) || c.sm.ty_size(f.ty) == 0 || !_ok_ty(c, f.ty, false, true, false, depth + 1):
-   ok = false; break
- if !ok { c.s_st[sid] = 3; return false }
- c.s_st[sid] = if depth == 0: 2 else: 0
- true
+ if s.len == 0 || bad_name(s) || str.starts_with(s, "__qq") || str.starts_with(s, "qqp_"): join_u(sp, "qqp_", idx) else: s
 
 _assign_sname(c *_PlanCtx, sid uint) str uses alloc mem:
  if c.s_names[sid].len > 0: return c.s_names[sid]
@@ -165,23 +122,23 @@ _topo_struct(c *_PlanCtx, sid uint) uses alloc:
 /// Selects exportable root-module functions and collects needed C-ABI types in topological order.
 build_plan(sm *Sema) AbiPlan uses alloc mem:
  ns = sm.structs.len
- use s_st = vec.zeros<byte>(ns); use s_need = vec.zeros<byte>(ns); use s_topo = vec.zeros<byte>(ns)
+ use abi = ffi_ty.types(sm, true); use s_need = vec.zeros<byte>(ns); use s_topo = vec.zeros<byte>(ns)
  use used_sn = map.str_new(); use sl_seen = map.u64_new()
  fids = vec.new<uint>(); sids = vec.new<uint>(); sl_elems = vec.new<uint>()
  s_names = vec.with_cap<str>(ns)
  for _i..ns: s_names.push("")
  c = _PlanCtx{=
-  sm s_st=&s_st s_need=&s_need s_topo=&s_topo s_names=&s_names
+  sm s_need=&s_need s_topo=&s_topo s_names=&s_names
   used_sn=&used_sn sl_seen=&sl_seen fids=&fids sids=&sids sl_elems=&sl_elems
  }
  for fid..sm.fns.len:
   f = sm.fns[fid]
-  if !bk_util.exportable(&f) || _is_c_bad(f.name) || _is_reserved_ty(f.name):
+  if !bk_util.exportable(&f) || bad_name(f.name) || reserved_ty(f.name):
    continue
-  if !_ok_ty(&c, f.ret, true, false, false, 0): continue
+  if !abi.ok(sm, f.ret, true): continue
   ok = true
   for pi..f.par_n:
-   if !_ok_ty(&c, sm.fparams[f.par_s + pi].ty, false, false, false, 0) { ok = false; break }
+   if !abi.ok(sm, sm.fparams[f.par_s + pi].ty, false) { ok = false; break }
   if !ok: continue
   c.fids.push(fid)
  for i..fids.len:

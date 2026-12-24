@@ -1,0 +1,117 @@
+/// The C ABI for extern declarations and generated library headers.
+import ast.*; import tys.*
+
+pkg struct Types:
+ header bool
+ seen Vec<byte>
+ todo Vec<uint>
+
+pkg types(sm *Sema, header bool) Types uses alloc:
+ Types{=header seen=vec.zeros<byte>(sm.tys.len)}
+
+Types.close() uses alloc { seen.close(); todo.close() }
+
+// C array parameters decay to pointers. Arrays have a stable layout only in fields.
+Types._add(sm *Sema, tid uint, allow_void, field bool) bool uses alloc mem:
+ id=tid; v=allow_void; arr=field
+ while id<sm.tys.len:
+  t=sm.tys[id]
+  match t.kind:
+   K_VOID: return v
+   K_BOOL | K_INT | K_FLOAT | K_STR | K_BYTES: return true
+   K_PTR: { id=t.a; v=true; arr=false }
+   K_ARRAY:
+    if !arr || t.b==0: return false
+    id=t.a
+   K_SLICE:
+    if t.a>=sm.tys.len || !(sm.tys[t.a].kind in K_BOOL,K_INT,K_FLOAT,K_STR,K_STRUCT): return false
+    id=t.a
+   K_ENUM: return !header && !sm.enums[t.a].is_tagged && !drop_plan.explicit_close(sm,id)
+   K_STRUCT | K_FNPTR:
+    if t.kind==K_FNPTR && header: return false
+    if seen[id]==0 { seen[id]=1; todo.push(id) }
+    return true
+   _: return false
+ false
+
+Types._members(sm *Sema, t Ty) bool uses alloc mem:
+ if t.kind==K_FNPTR:
+  for i..t.b { if !_add(sm,sm.tids[t.a+i],false,false): return false }
+  return _add(sm,t.c,true,false)
+ if t.a>=sm.structs.len: return false
+ s=sm.structs[t.a]
+ if s.is_mono || s.size==0 || s.f_n==0 || s.invoke_plus_one!=0 || str.starts_with(s.name,"__tup$"): return false
+ if header:
+  if pool.is_priv(s.name) || (s.module<sm.ctx.mods.len && sm.ctx.mods[s.module].pkg_item(sm.ctx,s.name)): return false
+  if c_hdr.bad_name(s.name) || c_hdr.reserved_ty(s.name): return false
+ if drop_plan.explicit_close_recv(sm,t.a): return false
+ for i..s.f_n:
+  f=sm.sfields[s.f_s+i]
+  if header && (f.name.len==0 || c_hdr.bad_name(f.name)): return false
+  if sm.ty_size(f.ty)==0 || !_add(sm,f.ty,false,true): return false
+ true
+
+// Recursive records may share descendants. Keep marks only after checking
+// the entire reachable graph, so a later bad field invalidates the cycle.
+pkg Types.ok(sm *Sema, tid uint, result bool) bool uses alloc mem:
+ todo.clear()
+ if !_add(sm,tid,result,false): return false
+ i=0
+ while i<todo.len:
+  t=sm.tys[todo[i]]
+  if !_members(sm,t):
+   for id in todo: seen[id]=0
+   return false
+  i++
+ true
+
+// A nested type error already has a diagnostic. Check the entire graph only
+// on the error path, including children beyond the first ABI rejection.
+Types._resolved(sm *Sema, root uint) bool uses alloc mem:
+ use visited=map.u64_new()
+ todo.clear(); todo.push(root)
+ i=0
+ while i<todo.len:
+  id=todo[i]; i++
+  if id==T_ERR || id>=sm.tys.len: return false
+  if visited.has(id): continue
+  visited.set(id,1)
+  t=sm.tys[id]
+  match t.kind:
+   K_PTR | K_SLICE | K_ARRAY | K_OPT: todo.push(t.a)
+   K_FNPTR | K_CLOSURE:
+    for j..t.b: todo.push(sm.tids[t.a+j])
+    todo.push(if t.kind==K_CLOSURE: clos_ret(t) else: t.c)
+   K_STRUCT:
+    s=sm.structs[t.a]
+    for j..s.orig_n: todo.push(sm.tids[s.orig_s+j])
+    for j..s.f_n: todo.push(sm.sfields[s.f_s+j].ty)
+   K_ENUM:
+    e=sm.enums[t.a]
+    for j..e.orig_n: todo.push(sm.tids[e.orig_s+j])
+    for j..e.v_n:
+     v=sm.evars[e.v_s+j]
+     for k..v.f_n: todo.push(sm.vfields[v.f_s+k].ty)
+   K_IFACE:
+    it=sm.ifaces[t.a]
+    for j..it.im_n:
+     m=sm.imethods[it.im_s+j]; todo.push(m.ret)
+     for k..m.par_n: todo.push(sm.fparams[m.par_s+k].ty)
+   _: continue
+ true
+
+Types._bad(sm *Sema, ty uint, result, partial bool) bool uses alloc mem:
+ ty!=T_ERR && !ok(sm,ty,result) && (!partial || _resolved(sm,ty))
+
+pkg check_externs(sm *Sema) uses alloc mem io:
+ if sm.externs.len==0: return
+ use abi=types(sm,false); partial=sm.ctx.errs!=0
+ for xi..sm.externs.len:
+  ex=sm.externs[xi]
+  for j..ex.par_n:
+   ty=sm.tids[ex.par_s+j]
+   if abi._bad(sm,ty,false,partial):
+    p=sm.ctx.params[ex.ast_par_s+j]
+    err_code(sm.ctx,"E116",ex.file,p.line,p.col,pool.join3(&sm.ctx.sp,"extern parameter '",p.name,"' is not FFI-safe"))
+  if abi._bad(sm,ex.ret,true,partial):
+   err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,"extern return type is not FFI-safe")

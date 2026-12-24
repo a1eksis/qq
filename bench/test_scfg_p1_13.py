@@ -251,10 +251,10 @@ f(w OpenWriter, p *str.Buf) uint:
         expect_scfg=("E130",),
         xfail_baseline=True,
         note="Red on c9166cd due to RK_EXTERN zero summary, green with unknown_extern_summary",
-        source="""import std/str
-extern "c_mut_buf" c_mut_buf(p *str.Buf) uses mem
-f(p *str.Buf) uint uses mem:
- v = p.as_str()
+        source="""struct Buf: data byte[16]
+extern "c_mut_buf" c_mut_buf(p *Buf) uses mem
+f(p *Buf) uint uses mem:
+ v = p.data[..]
  c_mut_buf(p)
  v.len
 """,
@@ -265,11 +265,11 @@ f(p *str.Buf) uint uses mem:
         expect_scfg=("E130",),
         xfail_baseline=True,
         note="Red on c9166cd due to RK_EXTERN zero summary, green with unknown_extern_summary",
-        source="""import std/str
-extern "c_slice_of" c_slice_of(p const *str.Buf) str uses mem
-f(p *str.Buf) uint uses alloc mem:
+        source="""struct Buf: data byte[16]
+extern "c_slice_of" c_slice_of(p const *Buf) str uses mem
+f(p *Buf) uint uses mem:
  v = c_slice_of(p)
- p.push("grow")
+ p.data[0]=0
  v.len
 """,
     ),
@@ -277,10 +277,10 @@ f(p *str.Buf) uint uses alloc mem:
         name="extern_const_ptr_preserves_view_ok",
         group="extern_ffi",
         expect_scfg=(),
-        source="""import std/str
-extern "c_peek_buf" c_peek_buf(p const *str.Buf) uint uses mem
-f(p const *str.Buf) uint uses mem:
- v = p.as_str()
+        source="""struct Buf: data byte[16]
+extern "c_peek_buf" c_peek_buf(p const *Buf) uint uses mem
+f(p const *Buf) uint uses mem:
+ v = p.data[..]
  _ = c_peek_buf(p)
  v.len
 """,

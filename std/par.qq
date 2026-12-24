@@ -222,24 +222,29 @@ for_each<C>(p *sync.Pool,n uint,ctx C,f fn(uint,uint,const *C)) uses sync:
  if n==1||p.size()<=1 { (f)(0,n,(&ctx) as const *C); return }
  trust { jb=ForJob<C>{=ctx f}; sl=RangeSlot{w=&jb}; sync.par_for(p,n,_run_rwork,(&sl) as uint) }
 
-struct MapJob<T,R>: src const []T, dst []R, f fn(T) R
-/// Fill disjoint slots in `[lo, hi)` after the caller drops their old contents.
+struct MapJob<T,R>: src const []T, dst []R, old []mem.Uninit<R>, f fn(T) R
+/// Compute each result and swap the old slot out before any destructor runs on the caller thread.
 MapJob<T,R>.run(lo,hi uint) uses mem sync:
  for i in lo..hi:
   v=(f)(src[i])
-  if R.has_close: ((&dst[i]) as *mem.Uninit<R>).write(v)
+  if R.has_close { prev=_exchange(&dst[i],v); op=old; op[i].write(prev) }
   else: dst[i]=v
-_drop_at_slice<R>(s []R,i uint):
- if R.size==0 { z uint=0; drop_val(trust { (&z) as *R }) }
- else: drop_val(trust { &s[i] })
+_map_owned<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
+ old mem.Uninit<R>[16]; off=0
+ while off<dst.len:
+  rem=dst.len-off; n=if rem>16: 16 else: rem
+  trust { jb=MapJob<T,R>{src=src[off..off+n] dst=dst[off..off+n] old=old[..n] f}; sl=RangeSlot{w=&jb}; sync.par_for(p,n,_run_rwork,(&sl) as uint) }
+  for i..n: old[i].drop_live()
+  off+=n
 
 /// Map a read-only source into an equally sized destination. Pass each input by value. Input elements must be copyable.
 map<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
  assert(src.len==dst.len)
  if src.len==0: return
- // Each worker writes its share once. Destructors stay on the calling thread.
- if R.has_close: for i..dst.len: _drop_at_slice(dst,i)
- trust { jb=MapJob<T,R>{=src dst f}; sl=RangeSlot{w=&jb}; sync.par_for(p,src.len,_run_rwork,(&sl) as uint) }
+ // Swap old values out before dropping so no slot is ever dropped in place before replacement.
+ if R.has_close { _map_owned(p,src,dst,f); return }
+ empty mem.Uninit<R>[0]
+ trust { jb=MapJob<T,R>{=src dst old=empty[..] f}; sl=RangeSlot{w=&jb}; sync.par_for(p,src.len,_run_rwork,(&sl) as uint) }
 
 struct PadSlot: v uint, _p byte[56]
 

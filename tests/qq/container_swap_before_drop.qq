@@ -1,0 +1,174 @@
+/// Regression tests verifying swap-before-drop invariants in `std/vec` and `std/par`.
+
+import std/vec
+import std/par
+import std/sync
+import std/str
+import std/box
+
+struct _Tracked:
+ id uint
+ payload str.Buf
+
+mut _g_set_vec = vec.new<_Tracked>()
+mut _g_set_reenter = false
+mut _g_set_seen = str.buf_new()
+mut _g_set_drops uint = 0
+
+mut _g_trunc_drops uint = 0
+mut _g_clear_drops uint = 0
+mut _g_retain_drops uint = 0
+mut _g_close_drops uint = 0
+
+_Tracked.close() uses alloc state:
+ payload.close()
+ _g_set_drops += 1
+ if _g_set_reenter:
+  _g_set_reenter = false
+  if _g_set_vec.len > 0:
+   _g_set_seen.clear()
+   _g_set_seen.push(_g_set_vec[0].payload.as_str())
+
+struct _TruncProbe:
+ tag uint
+ bx box.Box<uint>
+
+_TruncProbe.close() uses alloc state:
+ bx.close()
+ _g_trunc_drops += 1
+
+struct _ClearProbe:
+ bx box.Box<uint>
+
+_ClearProbe.close() uses alloc state:
+ bx.close()
+ _g_clear_drops += 1
+
+struct _RetainProbe:
+ keep bool
+ bx box.Box<uint>
+
+_RetainProbe.close() uses alloc state:
+ bx.close()
+ _g_retain_drops += 1
+
+struct _CloseProbe:
+ bx box.Box<uint>
+
+_CloseProbe.close() uses alloc state:
+ bx.close()
+ _g_close_drops += 1
+
+struct _MapOwner:
+ id uint
+ buf str.Buf
+ tag par.Shared<uint>
+
+_make_tracked(id uint, text str) _Tracked uses alloc:
+ b = str.buf_new()
+ b.push(text)
+ _Tracked{id = id payload = b}
+
+_make_map_owner(x uint) _MapOwner uses alloc sync:
+ b = str.buf_new()
+ b.push("val-")
+ b.push_u64(x)
+ _MapOwner{id = x buf = b tag = par.shared<uint>(x)}
+
+test "Vec.set swaps replacement in before dropping old owner":
+ _g_set_vec.clear()
+ _g_set_seen.clear()
+ _g_set_drops = 0
+ _g_set_vec.push(_make_tracked(1, "old-value"))
+ _g_set_reenter = true
+ _g_set_vec.set(0, _make_tracked(2, "new-value"))
+ assert(_g_set_drops == 1)
+ assert(_g_set_seen.as_str() == "new-value")
+ assert(_g_set_vec[0].id == 2 && _g_set_vec[0].payload.as_str() == "new-value")
+ _g_set_vec.clear()
+ _g_set_seen.clear()
+ assert(_g_set_drops == 2)
+
+test "Vec.truncate drops removed tail once and preserves surviving prefix":
+ _g_trunc_drops = 0
+ v = vec.new<_TruncProbe>()
+ v.push(_TruncProbe{tag = 1 bx = box.new<uint>(11)})
+ v.push(_TruncProbe{tag = 2 bx = box.new<uint>(22)})
+ v.push(_TruncProbe{tag = 3 bx = box.new<uint>(33)})
+ v.truncate(1)
+ assert(_g_trunc_drops == 2)
+ assert(v.len == 1 && v[0].tag == 1 && *v[0].bx.as_ref() == 11)
+ v.truncate(5)
+ assert(v.len == 1 && _g_trunc_drops == 2)
+ v.clear()
+ assert(_g_trunc_drops == 3)
+
+test "Vec.clear drops all owners once and retains capacity for reuse":
+ _g_clear_drops = 0
+ v = vec.new<_ClearProbe>()
+ v.push(_ClearProbe{bx = box.new<uint>(7)})
+ v.push(_ClearProbe{bx = box.new<uint>(8)})
+ old_cap = v.cap
+ v.clear()
+ assert(_g_clear_drops == 2 && v.len == 0 && v.cap == old_cap)
+ v.push(_ClearProbe{bx = box.new<uint>(9)})
+ assert(v.len == 1 && *v[0].bx.as_ref() == 9)
+ v.clear()
+ assert(_g_clear_drops == 3)
+
+test "Vec.retain compacts kept owners in order and drops removed owners once":
+ _g_retain_drops = 0
+ v = vec.new<_RetainProbe>()
+ v.push(_RetainProbe{keep = false bx = box.new<uint>(10)})
+ v.push(_RetainProbe{keep = true bx = box.new<uint>(100)})
+ v.push(_RetainProbe{keep = false bx = box.new<uint>(20)})
+ v.push(_RetainProbe{keep = true bx = box.new<uint>(200)})
+ v.push(_RetainProbe{keep = false bx = box.new<uint>(30)})
+ v.retain(|e| e.keep)
+ assert(_g_retain_drops == 3)
+ assert(v.len == 2)
+ assert(*v[0].bx.as_ref() == 100 && *v[1].bx.as_ref() == 200)
+ v.clear()
+ assert(_g_retain_drops == 5)
+
+test "Vec.close detaches buffer before dropping owners":
+ _g_close_drops = 0
+ if true:
+  v = vec.new<_CloseProbe>()
+  v.push(_CloseProbe{bx = box.new<uint>(41)})
+  v.push(_CloseProbe{bx = box.new<uint>(42)})
+ assert(_g_close_drops == 2)
+
+test "Vec.pop detaches popped owner before caller drops it":
+ v = vec.new<str.Buf>()
+ b1 = str.buf_new(); b1.push("alpha")
+ b2 = str.buf_new(); b2.push("beta")
+ v.push(b1); v.push(b2)
+ popped = v.pop() else trap()
+ assert(v.len == 1 && v[0].as_str() == "alpha")
+ assert(popped.as_str() == "beta")
+ popped.close()
+ assert(v.len == 1 && v[0].as_str() == "alpha")
+
+test "par.map replaces owning elements via swap-before-drop across chunks":
+ p = sync.pool_new(2)?
+ n uint = 24
+ old_tag = par.shared<uint>(77)
+ src = vec.with_cap<uint>(n)
+ dst = vec.with_cap<_MapOwner>(n)
+ for i..n:
+  src.push(i + 100)
+  b = str.buf_new()
+  b.push("old-")
+  b.push_u64(i)
+  dst.push(_MapOwner{id = i buf = b tag = old_tag.clone()})
+ assert(old_tag.strong_count() == n + 1)
+ par.map(&p, src[..], dst[..], _make_map_owner)
+ assert(old_tag.strong_count() == 1)
+ for i..n:
+  expected = str.buf_new()
+  expected.push("val-")
+  expected.push_u64(i + 100)
+  assert(dst[i].id == i + 100 && dst[i].buf.as_str() == expected.as_str() && dst[i].tag.get() == i + 100)
+ dst.clear()
+ assert(old_tag.strong_count() == 1)

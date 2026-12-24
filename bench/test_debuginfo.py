@@ -55,9 +55,11 @@ def test_interp_backtraces(qq: str, td: Path):
 
 
 def test_c11_and_native_debuginfo(qq: str, td: Path):
-    p = td / "dbg.qq"
+    # A user directory named std is distinct from the selected SDK.
+    p = td / "std" / "dbg.qq"
+    p.parent.mkdir()
     p.write_text(
-        "foo(x uint) uint: x + 1\n"
+        "foo(x uint) uint: math.max_u(x, 42)\n"
         "main() uses io:\n"
         " print_u(foo(41))\n"
     )
@@ -67,6 +69,7 @@ def test_c11_and_native_debuginfo(qq: str, td: Path):
     assert run([qq, "build", "-t", "c11", "-g", "-o", str(c_dbg), str(p)]).returncode == 0
     assert "#line " not in c_plain.read_text()
     dbg_txt = c_dbg.read_text()
+    assert '"std/math.qq"' in dbg_txt, dbg_txt
     assert f'#line 1 "{p}"' in dbg_txt, dbg_txt
     assert f'#line 2 "{p}"' in dbg_txt, dbg_txt
     assert f'#line 3 "{p}"' in dbg_txt, dbg_txt
@@ -74,7 +77,11 @@ def test_c11_and_native_debuginfo(qq: str, td: Path):
     b1 = td / "nat_g1"
     b2 = td / "nat_g2"
     r1 = run([qq, "build", "-t", "native", "-g", "-o", str(b1), str(p)])
-    r2 = run([qq, "build", "-t", "native", "-g", "-o", str(b2), str(p)])
+    sdk = td / "renamed-sdk"
+    sdk.mkdir()
+    shutil.copyfile(ROOT / "std" / "math.qq", sdk / "math.qq")
+    r2 = subprocess.run([qq, "build", "-t", "native", "-g", "-o", str(b2), str(p)], cwd=ROOT,
+                        env=dict(os.environ, QQ_STD=str(sdk)), capture_output=True, text=True)
     assert r1.returncode == 0 and r2.returncode == 0, r1.stderr + r2.stderr
     out = run([str(b1)])
     assert out.returncode == 0 and out.stdout.strip() == "42", out
@@ -82,9 +89,11 @@ def test_c11_and_native_debuginfo(qq: str, td: Path):
     if shutil.which("readelf"):
         sec = run(["readelf", "-S", str(b1)])
         assert ".debug_info" in sec.stdout and ".debug_line" in sec.stdout, sec.stdout
+        lines = run(["readelf", "--debug-dump=rawline", str(b2)])
+        assert "math.qq" in lines.stdout and str(sdk) not in lines.stdout, lines.stdout
     if shutil.which("strings"):
         st = run(["strings", str(b1)])
-        assert "/qq_link_" not in st.stdout, "temp staging dir leaked into native -g binary"
+        assert "/qq_link." not in st.stdout, "temp staging dir leaked into native -g binary"
     if shutil.which("gdb"):
         g = run(["gdb", "-batch", "-ex", f"break {p.name}:1", "-ex", "run", "-ex", "bt", str(b1)])
         assert g.returncode == 0 and f"{p}:1" in g.stdout and f"{p}:3" in g.stdout, g.stdout + g.stderr

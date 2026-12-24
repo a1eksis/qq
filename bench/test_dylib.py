@@ -1440,6 +1440,17 @@ if [ "$LIB" != missing ]; then printf '%s' "$LIB" > "${2%.*}.lib"; fi
                 r_nm = run([qq, "build", "-t", "dll", "--emit-header", os.path.join(src_a, "calc.qq")], cwd=no_mingw)
                 assert r_nm.returncode != 0 and "-o <name>.c" in r_nm.stderr, f"unexpected macOS/Linux -t dll error: rc={r_nm.returncode} err={r_nm.stderr}"
                 assert os.listdir(no_mingw) == [], f"stray files left after failed -t dll: {os.listdir(no_mingw)}"
+            else:
+                cross = Path(tmp) / "cross dll"
+                cross.mkdir()
+                check_ok(run([qq, "build", "-t", "dll", "-o", str(cross / "bare"), "withmain.qq"], cwd=src_a),
+                         "MinGW extensionless DLL")
+                assert {p.name for p in cross.iterdir()} == {"bare", "bare.def"}
+                assert parse_def_exports((cross / "bare.def").read_text()) == ("bare.dll", ["triple"])
+                image = (cross / "bare").read_bytes()
+                pe = struct.unpack_from("<I", image, 0x3C)[0]
+                assert image[pe:pe + 4] == b"PE\0\0" and struct.unpack_from("<H", image, pe + 22)[0] & 0x2000
+                assert b"bare.dll\0" in image
             return "  PASS  -t dll (.h/.def/C11 repro, MSVC+GNU COFF .obj + /EXPORT table, DllMain + packed _Static_assert)"
 
         sections = [

@@ -9,25 +9,23 @@ const _ENS="wrapper(x uint) uint ens ret>x: x+1\nmain(): _=wrapper(4)\n"
 const _FALLIBLE="wrapper(x uint) uint!bad: x\nmain(): _=wrapper(4) !bad: 0\n"
 const _METHOD="struct Box: n uint\nBox.wrapper(x uint) uint: n+x\nmain() { b=Box{}; _=b.wrapper(4) }\n"
 
-_emitted(src str,std,release,trace,debug,want bool, cursor bool=false):
+_emitted(src str,std,release,trace,debug,want bool):
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="inline.qq" =src})
  toks=lex.lex_vec(&ctx,0,src)
- _=prs.parse_module(&ctx,if cursor: "str" else: "app",0,toks)
+ _=prs.parse_module(&ctx,"app",0,toks)
  ctx.mods[0].is_std=std
  sm=chk.check(&ctx)
  assert(ctx.errs==0)
- _code(&sm,release,trace,debug,want,cursor)
+ _code(&sm,release,trace,debug,want)
 
-_code(sm *tys.Sema,release,trace,debug,want,cursor bool) uses alloc mem:
+_code(sm *tys.Sema,release,trace,debug,want bool) uses alloc mem:
  entry=ast.NO; wrapper=ast.NO
  for i,f in sm.fns:
   if f.name=="main" && f.recv==ast.NO: entry=i
   if f.name=="wrapper": wrapper=i
- assert(entry!=ast.NO)
+ assert(entry!=ast.NO && wrapper!=ast.NO)
  code=cgen.emit_c_ex(sm,entry,release,false,false,trace,debug)
- if cursor { assert(str.contains(code,"__attribute__((always_inline))")==want); return }
- assert(wrapper!=ast.NO)
  needle=f" qqf_{wrapper}("
  pos=str.find(code,needle) else { assert(false); return }
  start=str.rfind(code[..pos],"\n") ?? 0
@@ -48,19 +46,3 @@ test "C11 inline hints leave debug tracing and nonrelease emission unchanged":
  _emitted(_WRAP,false,false,false,false,false)
  _emitted(_WRAP,false,true,true,false,false)
  _emitted(_WRAP,false,true,false,true,false)
-
-// Use the same surface as std/str and vary module identity, argument order and parser width.
-_cursor(std bool, sep str, reads uint, want bool, debug bool=false):
- use b=str.buf_new()
- b.push("struct Split: n uint\nsplit(s,sep str) Split: Split{n=s.len+sep.len}\nSplit.next() uint: n\n")
- b.push("read(d str) uint { it=split(sep="); b.push(sep); b.push(" s=d); n=0; ")
- for _..reads: b.push("n+=it.next(); ")
- b.push("n }\nmain(): _=read(\"x\")\n")
- _emitted(b.as_str(),std,true,false,debug,want,true)
-
-test "C11 cursor inlining needs a short literal-delimited parser in std/str":
- _cursor(true,"\"|\"",4,true)
- _cursor(true,"d",4,false)
- _cursor(true,"\"|\"",5,false)
- _cursor(false,"\"|\"",4,false)
- _cursor(true,"\"|\"",4,false,true)

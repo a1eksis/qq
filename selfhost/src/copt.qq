@@ -1,51 +1,11 @@
-/// C11 expression, loop and recursion optimizations (100% portable C11, exact QQ semantics).
-/// 1) `try_emit_acc_tco`: self-recursive additive-accumulator TCO with base-case guard (`fib`-style)
-/// 2) `try_emit_strided_byte_fill`: 4x-unrolled overflow-safe strided constant byte-store loop
-/// 3) `try_range_opt`:
-///    - IV strength reduction + associative backedge height reduction (`_try_iv_rot_loop`)
+/// C11 expression and loop optimizations (100% portable C11, exact QQ semantics).
+/// 1) `try_emit_strided_byte_fill`: 4x-unrolled overflow-safe strided constant byte-store loop
+/// 2) `try_range_opt`:
 ///    - 4-way k-unroll-and-jam exact IEEE-754 GEMM prefix with runtime disjointness guard + `restrict`
 ///    - 64B chunked `u8` byte-equality counter prefix (auto-vectorizes to NEON/AVX2)
 ///    - 32B chunked `u8` disjoint byte-range/match classifier prefix
 
 import ast.*; import cgen.*; import cval.*; import tys.*
-
-pkg const CURSOR_HINT = "#if defined(__clang__) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && !defined(__NO_INLINE__)\n__attribute__((always_inline))\n#endif\n"
-
-// Expose constant separators to Clang when all reads use one local cursor.
-// Dynamic separators and wide parsers duplicate the slow path without folding it.
-pkg split_hint(g *CGen, fid uint) uses alloc mem:
- sm=g.sm; f=&sm.fns[fid]; recv=f.recv; mi=f.module
- if !g.release || g.trace || g.debug || recv>=sm.structs.len || f.par_n!=0: return
- if !(f.name in "next","next_u64") || sm.structs[recv].name!="Split" || safety_util.std_short_name(sm.ctx,mi)!="str": return
- lid=NO; file=NO; ty=NO; lhs=NO
- for i..sm.ctx.stmts.len:
-  si=&sm.sinfo[i]; t=si.var_ty
-  if t>=sm.tys.len || sm.tys[t].kind!=K_STRUCT || sm.tys[t].a!=recv: continue
-  st=&sm.ctx.stmts[i]
-  init=if st.kind==SK_DECL: st.b elif st.kind==SK_ASSIGN && si.is_new: st.c else: NO
-  if lid!=NO || init==NO: return
-  if st.kind==SK_ASSIGN: lhs=st.a
-  ex=&sm.ctx.exprs[init]
-  if ex.kind!=EK_CALL || ex.ival!=2: return
-  ci=&sm.einfo[ex.a]
-  if ci.rk!=RK_FN || sm.fns[ci.r1].module!=mi || sm.fns[ci.r1].name!="split": return
-  lid=si.var_id; file=st.file; ty=t
-  if sm.ctx.exprs[sm.call_arg(init,1)].kind!=EK_STR: return
- if lid==NO: return
- for p in sm.fparams { if p.ty==ty: return }
- n=0; refs=0
- for i..sm.ctx.exprs.len:
-  ei=&sm.einfo[i]
-  if ei.rk==RK_LOCAL && ei.ty==ty && i!=lhs:
-   if ei.r1!=lid || sm.ctx.exprs[i].file!=file: return
-   refs++
-  if ei.rk==RK_METHOD && ei.r2==0 && sm.fns[ei.r1].recv==recv:
-   if !(sm.fns[ei.r1].name in "next","next_u64"): return
-   base=sm.ctx.exprs[i].a
-   if sm.ctx.exprs[i].kind!=EK_FIELD || sm.einfo[base].rk!=RK_LOCAL || sm.einfo[base].ty!=ty: return
-   n++
-   if n>4: return
- if n>=2 && refs==n: w(g,CURSOR_HINT)
 
 // Only two-field integer records qualify. Sibling arrays can implicitly
 // escape through slices, and skipped pointer reads could trap.
@@ -90,74 +50,7 @@ _const_i64(sm *Sema, eid uint, sg bool) (bool, uint):
   if ok: return (true, 0 - v)
  (false, 0)
 
-_w_i64_lit(g *CGen, v uint, sg bool) uses alloc mem:
- if sg { w(g, "((int64_t)"); wu(g, v); w(g, "ULL)") } else { wu(g, v); w(g, "ULL") }
-
-_is_self_call1(sm *Sema, eid, fid uint) uint:
- if drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return NO
- ex = sm.ctx.exprs[eid]
- if ex.kind != EK_CALL || ex.ival != 1: return NO
- ci = sm.einfo[ex.a]
- if ci.rk != RK_FN || ci.r1 != fid: return NO
- ei = sm.einfo[eid]
- ai = if ei.ord_n > 0: sm.tids[ei.ord_s] else: NO
- if ai >= ex.ival: return NO
- sm.ctx.cargs[ex.d + ai].val
-
-// --- 1. Self-recursive additive-accumulator TCO + base-case guard ---
-/// Transforms `f(n): if n <|<= K: return n|C; lhs + f(arg_r)` into an accumulator loop with inlined base-case check.
-try_emit_acc_tco(g *CGen, fid uint) bool uses alloc mem:
- sm = g.sm; f = sm.fns[fid]
- if f.body_n != 2 || f.par_n != 1 || f.recv != NO || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || f.nlocals != 1: return false
- if drop_plan.fn_flags(sm, fid).1 != 0 || drop_plan.loc_drop(sm, fid, 0).kind != drop_plan.DROP_NONE: return false
- rt = sm.tys[f.ret]; p0t = sm.fparams[f.par_s].ty
- if rt.kind != K_INT || rt.a != 64 || p0t != f.ret: return false
- s0 = sm.ctx.stmts[sm.ctx.ids[f.body_s]]; s1 = sm.ctx.stmts[sm.ctx.ids[f.body_s + 1]]
- if s0.kind != SK_IF: return false
- d = sm.ctx.ifs[s0.a]
- if d.el_n != 0 || d.eb_n != 0 || d.has_bind || d.th_n != 1: return false
- ce = sm.ctx.exprs[d.cond]
- if ce.kind != EK_BINARY || (ce.a != BO_LT && ce.a != BO_LE) || !bk_util.is_local(sm, ce.b, 0): return false
- sg = rt.flag
- kok, kv = _const_i64(sm, ce.c, sg)
- if !kok: return false
- ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
- if ts.kind != SK_RETURN || ts.a == NO: return false
- ret_p0 = bk_util.is_local(sm, ts.a, 0)
- cok = true; cv = 0
- if !ret_p0: cok, cv = _const_i64(sm, ts.a, sg)
- if !cok: return false
- tail_e = if s1.kind == SK_EXPR: s1.a elif s1.kind == SK_RETURN && s1.a != NO: s1.a else: NO
- if tail_e == NO: return false
- te = sm.ctx.exprs[tail_e]
- if te.kind != EK_BINARY || te.a != BO_ADD: return false
- arg_r = _is_self_call1(sm, te.c, fid)
- if arg_r == NO: return false
- arg_l = _is_self_call1(sm, te.b, fid)
- if !is_pure_expr(g, arg_r) || (arg_l == NO && !is_pure_expr(g, te.b)) || (arg_l != NO && !is_pure_expr(g, arg_l)): return false
- cmp_s = if ce.a == BO_LT: "<" else: "<="
- ct = if sg: "int64_t" else: "uint64_t"
- // Fast base-case exit before accumulator loop.
- w(g, "if(qqv_0"); w(g, cmp_s); _w_i64_lit(g, kv, sg); w(g, ")return ")
- if ret_p0: w(g, "qqv_0;\n") else { _w_i64_lit(g, cv, sg); w(g, ";\n") }
- acc = next_tmp(g)
- w(g, "uint64_t "); w_tm(g, acc); w(g, "=0ULL;\nfor(;;){\n")
- if arg_l != NO:
-  la = next_tmp(g); ml = g.eb.len; emit_coerce(g, arg_l, p0t)
-  w(g, ct); wb(g, ' '); w_tm(g, la); wb(g, '='); eb_flush(g, ml); w(g, ";\n")
-  w_tm(g, acc); w(g, "+=(uint64_t)(("); w_tm(g, la); w(g, cmp_s); _w_i64_lit(g, kv, sg); w(g, ")?")
-  if ret_p0: w_tm(g, la) else: _w_i64_lit(g, cv, sg)
-  w(g, ":qqf_"); wu(g, fid); wb(g, '('); w_tm(g, la); w(g, "));\n")
- else:
-  ml = g.eb.len; emit_coerce(g, te.b, p0t)
-  w_tm(g, acc); w(g, "+=(uint64_t)("); eb_flush(g, ml); w(g, ");\n")
- mr = g.eb.len; emit_coerce(g, arg_r, p0t)
- w(g, "qqv_0="); eb_flush(g, mr); w(g, ";\n")
- w(g, "if(qqv_0"); w(g, cmp_s); _w_i64_lit(g, kv, sg); w(g, ")return ("); w(g, ct); w(g, ")("); w_tm(g, acc); w(g, "+(uint64_t)")
- if ret_p0: w(g, "qqv_0);\n}\n") else { _w_i64_lit(g, cv, sg); w(g, ");\n}\n") }
- true
-
-// --- 2. 4x-unrolled overflow-safe strided constant byte-store loop ---
+// --- 1. 4x-unrolled overflow-safe strided constant byte-store loop ---
 /// Unrolls `while j <=|< n { p[j] = K; j += step }` 4x with overflow guard + original tail loop.
 try_emit_strided_byte_fill(g *CGen, st Stmt) bool uses alloc mem:
  if st.flag || (!g.release && st.f > 0) || st.c != 2: return false
@@ -227,7 +120,7 @@ pkg emit_scan_prefix(g *CGen, st Stmt) uses alloc mem:
  w(g,"const uint8_t *p="); w_lv(g,s); w(g,".ptr+"); w_lv(g,i); w(g,",*q=__builtin_memchr(p,"); wu(g,ch); wb(g,','); w_tm(g,n); wb(g,'-'); w_lv(g,i); w(g,");\n")
  w_lv(g,i); w(g,"=q?"); w_lv(g,i); w(g,"+(uint64_t)(q-p):"); w_tm(g,n); w(g,";\n}\n}else\n#endif\n")
 
-// --- 3. Range-loop prefixes: GEMM 4-way k-unroll-and-jam, byte count, byte classify ---
+// --- 2. Range-loop prefixes: GEMM 4-way k-unroll-and-jam, byte count, byte classify ---
 _u64_arg(sm *Sema, eid uint) U64Arg:
  ok, v = _const_i64(sm, eid, false)
  if ok && sm.tys[sm.einfo[eid].ty].kind == K_INT && !sm.tys[sm.einfo[eid].ty].flag: return U64Arg{ok=true is_imm=true val=v}
@@ -418,75 +311,9 @@ _try_byte_classify(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc m
  w_lv(g, ilid); w(g, "+="); w_tm(g, blks); w(g, "<<5;\n}\n")
  true
 
-/// Dispatches fast prefixes or full replacements for exclusive `for i in lo..hi` loops.
-/// Returns `true` if the entire loop was emitted (caller only closes `}`), `false` if scalar tail loop should follow.
-_iv_mid_ok(sm *Sema, id, ilid, d uint) bool:
- if d > 8 || id == NO: return false
- ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
- if ei.ty != T_U64 || drop_plan.has_temp(sm, id) || drop_plan.expr_acts(sm, id).1 != 0: return false
- if k == EK_INT || k == EK_CHAR || k == EK_BOOL: return true
- if k == EK_IDENT: return (ei.rk == RK_CONST && ei.r2 == 0) || (ei.rk == RK_LOCAL && ei.r1 != ilid)
- if k == EK_UNARY: return (ex.a == UO_NEG || ex.a == UO_BNOT) && _iv_mid_ok(sm, ex.b, ilid, d + 1)
- if k == EK_BINARY:
-  op = ex.a
-  if op == BO_SHL || op == BO_SHR:
-   ok, sv = _const_i64(sm, ex.c, false)
-   return ok && sv < 64 && _iv_mid_ok(sm, ex.b, ilid, d + 1)
-  if op == BO_ADD || op == BO_SUB || op == BO_MUL || op == BO_AND || op == BO_OR || op == BO_XOR:
-   return _iv_mid_ok(sm, ex.b, ilid, d + 1) && _iv_mid_ok(sm, ex.c, ilid, d + 1)
- false
-
-_try_iv_rot_loop(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
- if st.d < 3 || st.d > 8: return false
- sm = g.sm; ilid = si.var_id; acc_lid = NO
- for k..st.d:
-  sid = sm.ctx.ids[st.c + k]; s = sm.ctx.stmts[sid]; ssi = sm.sinfo[sid]
-  if s.kind != SK_ASSIGN || ssi.is_new: return false
-  ae = sm.ctx.exprs[s.a]; aei = sm.einfo[s.a]
-  if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.ty != T_U64 || aei.r1 == ilid: return false
-  if acc_lid == NO { acc_lid = aei.r1 } elif acc_lid != aei.r1 { return false }
- if acc_lid == NO: return false
- s0 = sm.ctx.stmts[sm.ctx.ids[st.c]]; sl = sm.ctx.stmts[sm.ctx.ids[st.c + st.d - 1]]
- ao = s0.b
- if !(ao == AO_XOR || ao == AO_ADD || ao == AO_OR || ao == AO_AND) || sl.b != ao: return false
- is_k1 = false; karg = U64Arg{}
- if bk_util.is_local(sm, s0.c, ilid): is_k1 = true
- else:
-  he = sm.ctx.exprs[s0.c]
-  if he.kind != EK_BINARY || he.a != BO_MUL || sm.einfo[s0.c].ty != T_U64: return false
-  ke = if bk_util.is_local(sm, he.b, ilid): he.c elif bk_util.is_local(sm, he.c, ilid): he.b else: NO
-  if ke == NO: return false
-  karg = _u64_arg(sm, ke)
-  if !karg.ok || (!karg.is_imm && (karg.val == ilid || karg.val == acc_lid)): return false
- te = sm.ctx.exprs[sl.c]
- if te.kind != EK_BINARY || (te.a != BO_SHR && te.a != BO_SHL) || sm.einfo[sl.c].ty != T_U64 || !bk_util.is_local(sm, te.b, acc_lid): return false
- sok, sh = _const_i64(sm, te.c, false)
- if !sok || sh == 0 || sh >= 64: return false
- sh_s = if te.a == BO_SHL: "<<" else: ">>"
- for m in 1..(st.d - 1):
-  smid = sm.ctx.stmts[sm.ctx.ids[st.c + m]]
-  if !(smid.b == AO_SET || smid.b == AO_ADD || smid.b == AO_SUB || smid.b == AO_MUL || smid.b == AO_AND || smid.b == AO_OR || smid.b == AO_XOR || smid.b == AO_SHL || smid.b == AO_SHR): return false
-  if !_iv_mid_ok(sm, smid.c, ilid, 0): return false
- op_s = if ao == AO_ADD: "+" elif ao == AO_AND: "&" elif ao == AO_OR: "|" else: "^"
- op_as = if ao == AO_ADD: "+=" elif ao == AO_AND: "&=" elif ao == AO_OR: "|=" else: "^="
- tiv = next_tmp(g); tcnt = next_tmp(g); ts = next_tmp(g); tt = next_tmp(g)
- w(g, "if("); w_lv(g, ilid); wb(g, '<'); w_tm(g, et); w(g, "){\nuint64_t "); w_tm(g, tiv); wb(g, '='); w_lv(g, ilid)
- if !is_k1 { wb(g, '*'); _w_u64_arg(g, karg) }
- w(g, ";\n"); w_lv(g, acc_lid); w(g, op_as); w_tm(g, tiv); w(g, ";\n")
- if is_k1 { w_tm(g, tiv); w(g, "++;\n") } else { w_tm(g, tiv); w(g, "+="); _w_u64_arg(g, karg); w(g, ";\n") }
- w(g, "for(uint64_t "); w_tm(g, tcnt); wb(g, '='); w_tm(g, et); wb(g, '-'); w_lv(g, ilid); w(g, "-1ULL;"); w_tm(g, tcnt); w(g, ">0ULL;"); w_tm(g, tcnt); w(g, "--){\n")
- for m in 1..(st.d - 1): cbody.emit_stmt(g, sm.ctx.ids[st.c + m])
- w(g, "uint64_t "); w_tm(g, ts); wb(g, '='); w_lv(g, acc_lid); w(g, sh_s); wu(g, sh); w(g, "U;\nuint64_t "); w_tm(g, tt); wb(g, '='); w_lv(g, acc_lid); w(g, op_s); w_tm(g, tiv)
- w(g, ";\nQQ_KEEP("); w_tm(g, tt); w(g, ");\n"); w_lv(g, acc_lid); wb(g, '='); w_tm(g, tt); w(g, op_s); w_tm(g, ts); w(g, ";\n")
- if is_k1 { w_tm(g, tiv); w(g, "++;\n}\n") } else { w_tm(g, tiv); w(g, "+="); _w_u64_arg(g, karg); w(g, ";\n}\n") }
- for m in 1..(st.d - 1): cbody.emit_stmt(g, sm.ctx.ids[st.c + m])
- w_lv(g, acc_lid); w(g, op_as); wb(g, '('); w_lv(g, acc_lid); w(g, sh_s); wu(g, sh); w(g, "U);\n}\n")
- true
-
-try_range_opt(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
- if st.flag || st.filter != NO || (!g.release && st.f > 0): return false
- if _try_iv_rot_loop(g, st, si, et): return true
- if _try_gemm_kjam(g, st, si, et): return false
- if _try_byte_count(g, st, si, et): return false
+/// Dispatches fast prefixes for exclusive `for i in lo..hi` loops before the scalar tail loop.
+try_range_opt(g *CGen, st Stmt, si tys.StmtInfo, et uint) uses alloc mem:
+ if st.flag || st.filter != NO || (!g.release && st.f > 0): return
+ if _try_gemm_kjam(g, st, si, et): return
+ if _try_byte_count(g, st, si, et): return
  _= _try_byte_classify(g, st, si, et)
- false

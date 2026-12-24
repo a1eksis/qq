@@ -127,11 +127,13 @@ def check_report(data, returncode, require_solver_work=False):
     for key in counters:
         if type(marker.get(key)) is not int or marker[key] < 0:
             raise GateError(f"invalid cutover counter {key}")
-    for key in ("frontend_ok", "complete", "findings_truncated"):
+    for key in ("frontend_ok", "complete", "summaries_converged", "findings_truncated"):
         if type(marker.get(key)) is not bool:
             raise GateError(f"invalid cutover flag {key}")
     if marker["legacy_safety_runs"]:
         raise GateError("legacy safety checker executed")
+    if not marker["summaries_converged"]:
+        raise GateError("SCFG summaries did not converge")
     if not marker["complete"] or marker["findings_truncated"]:
         raise GateError("cutover analysis is incomplete or findings were truncated")
     if marker["fns_failed"] or marker["fns_unconverged"]:
@@ -266,8 +268,7 @@ def invoke(binary, case, source, directory, root, flags, timeout, require_solver
     except json.JSONDecodeError as error:
         raise GateError(f"invalid JSON report, exit {process.returncode}, stderr {process.stderr[:1000]}") from error
     rows = check_report(data, process.returncode, require_solver_work)
-    check_expectation(case, rows, process.returncode)
-    return rows, data["safety_cfg_cutover"]
+    return rows, data["safety_cfg_cutover"], process.returncode
 
 
 def run_entry(entry, binaries, root, folder, timeout):
@@ -276,6 +277,7 @@ def run_entry(entry, binaries, root, folder, timeout):
     fixture_dir.mkdir(parents=True)
     directory = fixture_dir if case.clear_qq_std else root
     source = entry.path
+    fixture_paths = set()
     if source is None:
         source_relative = case.src_rel if case.extra_files else case.name + ".qq"
         for relative, code in (*case.extra_files, (source_relative, case.code)):
@@ -284,7 +286,12 @@ def run_entry(entry, binaries, root, folder, timeout):
                 raise GateError(f"fixture file escapes directory {relative}")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(code, encoding="utf-8")
+            fixture_paths.add(path)
         source = fixture_dir / source_relative
+        # Generic bodies can diagnose at the definition instead of the call.
+        expected_file = getattr(case, "expected_file", None)
+        if expected_file:
+            fixture_paths = {(root / expected_file).resolve()}
     require_solver_work = has_function_body(source.read_text(encoding="utf-8"))
     variants = [case.check_flags]
     if (case.expected.startswith("err:") and case.expected.split(":", 1)[1] in _NO_WL_CODES
@@ -295,14 +302,33 @@ def run_entry(entry, binaries, root, folder, timeout):
         signatures = {}
         for label, binary in binaries.items():
             key = label if not variant else label + "_no_warn_leaks"
+            item = result["compilers"][key] = {"ok": False}
             try:
-                rows, marker = invoke(binary, case, source, directory, root, flags, timeout, require_solver_work)
+                rows, marker, status = invoke(binary, case, source, directory, root, flags, timeout, require_solver_work)
+                # Two compilers can both miss the expectation in different ways.
                 signatures[label] = signature(rows, fixture_dir)
-                result["compilers"][key] = {"ok": True, "diagnostics": dict(Counter(row["code"] for row in rows)),
-                                             "fns_checked": marker["fns_checked"]}
+                item["diagnostics"] = dict(Counter(row["code"] for row in rows))
+                item["fns_checked"] = marker["fns_checked"]
+                local, outside = [], Counter()
+                for row in rows:
+                    if fixture_paths and (directory / row["file"]).resolve() not in fixture_paths:
+                        outside[row["code"]] += 1
+                    else:
+                        local.append(row)
+                if outside:
+                    item["outside_fixture"] = dict(outside)
+                # Keep the full report for forbidden text, extra codes and parity.
+                check_expectation(case, rows, status)
+                if outside:
+                    imported = SCFG_CODES.intersection(outside)
+                    if imported:
+                        raise GateError("SCFG diagnostics outside fixture " + ",".join(sorted(imported)))
+                    # Imported diagnostics cannot supply a required count or message.
+                    check_expectation(case, local, status)
+                item["ok"] = True
             except GateError as error:
                 result["ok"] = False
-                result["compilers"][key] = {"ok": False, "error": str(error)}
+                item["error"] = str(error)
         if len(signatures) == 2 and signatures["stage0"] != signatures["selfhost"]:
             result["ok"] = False
             result.setdefault("parity_errors", []).append({
@@ -350,7 +376,8 @@ def main(argv=None):
             probe.write_text("f(): _=0\n", encoding="utf-8")
             probe_case = Case("probe", "probe", "check", "pass", "")
             for label, binary in binaries.items():
-                _, marker = invoke(binary, probe_case, probe, folder, root, (), args.timeout)
+                rows, marker, status = invoke(binary, probe_case, probe, folder, root, (), args.timeout)
+                check_expectation(probe_case, rows, status)
                 if not marker["frontend_ok"] or marker["fns_checked"] < 1:
                     raise GateError(f"{label} capability probe did not check its function")
             results = []

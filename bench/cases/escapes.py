@@ -491,7 +491,7 @@ mut held str
 save(text str) uses state: held=text
 main() uses io state: web.on_text(web.body(),save)
 """,
-        selfhost_strict=True,
+        selfhost_strict=True, expected_file="std/web.qq",
     ),
 ]
 

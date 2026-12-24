@@ -585,10 +585,11 @@ f() uses alloc:
 """, must_not_contain_re="E122", selfhost_strict=True),
     Case("vec_extend_const_field", "temporal", "check", "err:E114",
          "import std/vec\nstruct Row: data []byte\nf(s const []Row) vec.Vec<Row> uses alloc: vec.from(s)\n",
-         selfhost_strict=True),
+         selfhost_strict=True, expected_file="std/vec.qq"),
     *[
         Case("vec_extend_move_only_" + name, "temporal", "check", "err:E123",
-             "import std/vec\nimport std/cell\nstruct Z {}\n" + src + "\n", selfhost_strict=True)
+             "import std/vec\nimport std/cell\nstruct Z {}\n" + src + "\n",
+             selfhost_strict=True, expected_file="std/vec.qq")
         for name, src in (
             ("within", "f(v *vec.Vec<cell.Cell<Z>>) uses alloc: v.extend_from_within(0,1)"),
             ("slice", "f(v *vec.Vec<cell.Cell<uint[4]>>,s const []cell.Cell<uint[4]>) uses alloc: v.extend_slice(s)"),

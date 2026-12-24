@@ -76,7 +76,7 @@ run(p *sync.Pool,src const []uint,dst []str) uses sync panic:
 import std/str
 size(b str.Buf) uint uses alloc: b.len
 run(p *sync.Pool,src {ty},dst []uint) uses alloc sync panic:
- par.map(p,src,dst,size)""", "err:E123")
+ par.map(p,src,dst,size)""", "err:E123", expected_file="std/par.qq")
       for label, ty in (("mutable", "[]str.Buf"), ("const", "const []str.Buf"))],
     _check("borrowed_context", _CONTEXT + 'par.for_each(p,8,C{"demo"},tick)', "err:E134"),
     _check("borrowed_reduce", _CONTEXT + '_=par.reduce(p,8,C{"demo"},part,|a,b| a+b,0)', "err:E134"),

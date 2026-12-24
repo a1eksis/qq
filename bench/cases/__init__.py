@@ -45,6 +45,7 @@ class Case:
     clear_qq_std: bool = False
     selfhost_strict: bool = False
     requires_extern: bool = False
+    expected_file: str | None = None
 
 
 def build_cases() -> list[Case]:

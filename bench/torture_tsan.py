@@ -84,20 +84,23 @@ CASES: List[TsanCase] = [
 
 struct RaceCtx:
  cell *uint
+ ready sync.Atomic
  go sync.Atomic
 
 racer_write(raw uint) uses mem sync:
  ctx = raw as *RaceCtx
- ctx.go.store(1)
+ ctx.ready.store(1)
+ while ctx.go.load() == 0: _ = 0
  for r in 1..=20000:
   *(ctx.cell) = r
 
 main() uses alloc io mem sync panic:
  cell = trust { alloc(8) as *uint }
  trust { *cell = 0 }
- ctx = RaceCtx{cell=cell go=sync.atomic(0)}
+ ctx = RaceCtx{cell=cell ready=sync.atomic(0) go=sync.atomic(0)}
  t = trust { sync.spawn(racer_write, (&ctx) as uint) !_: trap() }
- while ctx.go.load() == 0: _ = 0
+ while ctx.ready.load() == 0: _ = 0
+ ctx.go.store(1)
  acc uint = 0
  for r in 1..=20000:
   acc += trust { *cell }

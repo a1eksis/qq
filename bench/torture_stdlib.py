@@ -4,7 +4,7 @@
 Systematically torture-tests high-risk stdlib modules (sync, par, kv, tls13,
 tls, x25519, ed25519, pq, aead, h2, hpack, ws, png, gzip, gzip_enc, tar, zip, json,
 json_ext, html, regex, toml, url, path, serde, map, vec, str) under strict
-per-test timeouts on aarch64 (`./bin/qq`) and c11/interp (`./target/release/qq`).
+per-test timeouts on direct native targets, C11 and the interpreter.
 
 All temporary build artifacts live inside `tempfile.TemporaryDirectory()` and
 are removed automatically on exit.
@@ -17,15 +17,20 @@ import io
 import json
 import math
 import os
-import signal
-import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple
+
+from direct_host import direct_runner
+from torture_output import run_cmd
+
+ROOT = Path(__file__).resolve().parent.parent
+DIRECT = ("aarch64", "x86_64-linux", "aarch64-linux", "riscv64-linux")
 
 
 @dataclass
@@ -59,31 +64,6 @@ class CaseReport:
     group: str
     name: str
     results: List[BackendResult] = field(default_factory=list)
-
-
-def run_cmd(cmd: List[str], timeout_s: float, cwd: str) -> Tuple[int, str, str, bool]:
-    """Run subprocess in its own process group with strict timeout cleanup."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-        return proc.returncode, out, err, False
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            out, err = proc.communicate(timeout=2.0)
-        except Exception:
-            out, err = "", ""
-        return -9, out, err, True
 
 
 # =============================================================================
@@ -3803,6 +3783,14 @@ def classify_run(
         )
     text = (out or "").strip()
     etext = (err or "").strip()
+    if rc == -1:
+        return BackendResult(
+            backend=backend,
+            status="RUNNER_FAIL",
+            severity="P1_PARITY",
+            detail=etext[:140] or "could not start the executable",
+            elapsed_s=elapsed_s,
+        )
     if rc != 0:
         sig = f"SIG{-rc}" if rc < 0 else (f"rc={rc} (SIG{rc - 128})" if rc > 128 else f"rc={rc}")
         msg = etext.splitlines()[0] if etext else (text.splitlines()[0] if text else sig)
@@ -3814,7 +3802,7 @@ def classify_run(
             detail=f"{sig}: {msg[:140]}",
             elapsed_s=elapsed_s,
         )
-    if text == "OK":
+    if out in ("OK\n", "OK\r\n"):
         return BackendResult(backend=backend, status="PASS", elapsed_s=elapsed_s)
     if "BUG:" in text:
         return BackendResult(
@@ -3828,76 +3816,63 @@ def classify_run(
         backend=backend,
         status="BUG",
         severity=expected_sev,
-        detail=f"unexpected output: {text[:140]!r}",
+        detail=f"unexpected output: {out[:140]!r}",
         elapsed_s=elapsed_s,
     )
+
+
+@dataclass(frozen=True)
+class Backend:
+    name: str
+    compiler: str
+    target: str
+    runner: Tuple[str, ...] = ()
+
+    def accepts(self, case: TortureCase) -> bool:
+        return self.target != "interp" or (case.single_threaded and not case.skip_interp)
 
 
 def run_case(
     case: TortureCase,
     workdir: Path,
-    selfhost: str,
-    stage0: str,
-    backends: List[str],
+    backends: List[Backend],
     default_timeout: float,
-    repo_root: str,
+    verify_output: bool,
 ) -> CaseReport:
     report = CaseReport(group=case.group, name=case.name)
-    src = workdir / f"{case.name}.qq"
     timeout_s = min(case.timeout_s, default_timeout)
-
     for be in backends:
-        if be == "interp" and (not case.single_threaded or case.skip_interp):
+        if not be.accepts(case):
             continue
-        sandbox = workdir / f"sandbox_{case.name}_{be}"
-        src.write_text(case.source(sandbox), encoding="utf-8")
-        t0 = time.monotonic()
-        if be == "aarch64":
-            bin_path = workdir / f"{case.name}.a64"
-            rc, out, err, to = run_cmd(
-                [selfhost, "build", "-t", "aarch64", "-o", str(bin_path), str(src)],
-                timeout_s=max(15.0, timeout_s),
-                cwd=repo_root,
-            )
-            if to or rc != 0:
-                msg = (err or out).strip().splitlines()[0] if (err or out).strip() else f"rc={rc}"
-                report.results.append(BackendResult("aarch64", "BUILD_FAIL", "P1_PARITY", msg[:140], time.monotonic() - t0))
+        directory = workdir / be.name
+        directory.mkdir(parents=True)
+        src = directory / f"{case.name}.qq"
+        src.write_text(case.source(directory / "sandbox"), encoding="utf-8")
+        if be.target == "interp":
+            cmd = [be.compiler, "run", "-t", "interp", str(src), "--", *case.args]
+        else:
+            binary = directory / "program"
+            flags = ["--verify-output"] if verify_output else []
+            build = [be.compiler, "build", "-t", be.target, *flags, "-o", str(binary), str(src)]
+            start = time.monotonic()
+            rc, out, err, to = run_cmd(build, max(20.0, timeout_s), ROOT)
+            if to or rc or not binary.is_file() or not binary.stat().st_size:
+                detail = (err or out).strip().splitlines()
+                msg = "build timed out" if to else (detail[0] if detail else f"missing output or rc={rc}")
+                report.results.append(BackendResult(be.name, "BUILD_FAIL", "P1_PARITY", msg[:140], time.monotonic() - start))
                 continue
-            t1 = time.monotonic()
-            rc, out, err, to = run_cmd([str(bin_path), *case.args], timeout_s=timeout_s, cwd=repo_root)
-            report.results.append(classify_run("aarch64", rc, out, err, to, time.monotonic() - t1, case.expected_severity))
-
-        elif be == "c11":
-            bin_path = workdir / f"{case.name}.c11"
-            rc, out, err, to = run_cmd(
-                [stage0, "build", "-t", "native", "-o", str(bin_path), str(src)],
-                timeout_s=max(20.0, timeout_s),
-                cwd=repo_root,
-            )
-            if to or rc != 0:
-                msg = (err or out).strip().splitlines()[0] if (err or out).strip() else f"rc={rc}"
-                report.results.append(BackendResult("c11", "BUILD_FAIL", "P1_PARITY", msg[:140], time.monotonic() - t0))
-                continue
-            t1 = time.monotonic()
-            rc, out, err, to = run_cmd([str(bin_path), *case.args], timeout_s=timeout_s, cwd=repo_root)
-            report.results.append(classify_run("c11", rc, out, err, to, time.monotonic() - t1, case.expected_severity))
-
-        elif be == "interp":
-            t1 = time.monotonic()
-            rc, out, err, to = run_cmd(
-                [stage0, "run", "-t", "interp", str(src), "--", *case.args],
-                timeout_s=timeout_s,
-                cwd=repo_root,
-            )
-            report.results.append(classify_run("interp", rc, out, err, to, time.monotonic() - t1, case.expected_severity))
-
+            cmd = [*be.runner, str(binary), *case.args]
+        start = time.monotonic()
+        rc, out, err, to = run_cmd(cmd, timeout_s, ROOT)
+        report.results.append(classify_run(be.name, rc, out, err, to, time.monotonic() - start, case.expected_severity))
     return report
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Adversarial Stdlib Torture Auditor for qq")
-    ap.add_argument("--selfhost", default="./bin/qq", help="Path to selfhost qq binary (aarch64)")
-    ap.add_argument("--qq", default="./target/release/qq", help="Path to Stage 0 qq binary (c11/interp)")
+    ap.add_argument("--selfhost", default="./bin/qq", help="Path to selfhost qq binary")
+    ap.add_argument("--qq", default="./target/release/qqc", help="Path to Stage 0 qqc binary")
+    ap.add_argument("-j", "--jobs", type=int, default=2, help="Concurrent case workers (default 2)")
     ap.add_argument(
         "--wave",
         default="all",
@@ -3910,20 +3885,43 @@ def main() -> int:
         choices=["all"] + list(ALL_GROUPS.keys()),
         help="Stdlib group to torture-test",
     )
+    host = [t for t in DIRECT if direct_runner(t, ROOT) == ()]
     ap.add_argument(
         "--backends",
-        default="aarch64,c11,interp",
-        help="Comma-separated backends to run (aarch64,c11,interp)",
+        default=",".join([*host, "c11", "interp"]),
+        help="Comma-separated direct targets, c11, interp, c11-sh or interp-sh (default %(default)s)",
     )
     ap.add_argument("--timeout", type=float, default=10.0, help="Per-test timeout in seconds")
+    ap.add_argument("--verify-output", action="store_true", help="Require post-codegen verification for compiled backends")
     ap.add_argument("--json-out", default="", help="Optional path to write JSON results")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print PASS cases too")
     args = ap.parse_args()
 
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    selfhost = str((Path(repo_root) / args.selfhost).resolve())
-    stage0 = str((Path(repo_root) / args.qq).resolve())
-    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if args.jobs < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--jobs and --timeout must be positive, with a finite timeout")
+
+    selfhost = str((ROOT / args.selfhost).resolve())
+    stage0 = str((ROOT / args.qq).resolve())
+    names = [s.strip() for s in args.backends.split(",") if s.strip()]
+    if sys.platform == "linux":
+        names = ["aarch64-linux" if n == "aarch64" else n for n in names]
+    backends = []
+    for name in dict.fromkeys(names):
+        if name in DIRECT:
+            runner = direct_runner(name, ROOT)
+            if runner is None:
+                ap.error(f"no executable runner for {name}")
+            backends.append(Backend(name, selfhost, name, runner))
+        elif name in ("c11", "interp", "c11-sh", "interp-sh"):
+            compiler = selfhost if name.endswith("-sh") else stage0
+            backends.append(Backend(name, compiler, "native" if name.startswith("c11") else "interp"))
+        else:
+            ap.error(f"unknown backend {name!r}")
+    if not backends:
+        ap.error("no backends selected")
+    for be in backends:
+        if not os.access(be.compiler, os.X_OK):
+            ap.error(f"compiler not executable: {be.compiler}")
 
     cases: List[TortureCase] = []
     if args.group == "all":
@@ -3935,12 +3933,23 @@ def main() -> int:
         want_wave = int(args.wave)
         cases = [c for c in cases if c.wave == want_wave]
 
+    cases = [case for case in cases if any(be.accepts(case) for be in backends)]
+    if not cases:
+        ap.error("no runnable cases for the selected wave, group and backends")
+
     t_start = time.monotonic()
-    reports: List[CaseReport] = []
-    with tempfile.TemporaryDirectory(prefix="qq_torture_") as td:
+    with tempfile.TemporaryDirectory(prefix="qq_torture_") as td, ThreadPoolExecutor(args.jobs) as pool:
         workdir = Path(td)
-        for c in cases:
-            reports.append(run_case(c, workdir, selfhost, stage0, backends, args.timeout, repo_root))
+        # Submit large cases first, then collect results in the original order.
+        order = sorted(range(len(cases)), key=lambda i: -len(cases[i].code))
+        jobs = {
+            i: pool.submit(
+                run_case, cases[i], workdir / f"case_{i:03d}_{cases[i].name}",
+                backends, args.timeout, args.verify_output,
+            )
+            for i in order
+        }
+        reports = [jobs[i].result() for i in range(len(cases))]
 
     elapsed = time.monotonic() - t_start
     total_runs = sum(len(r.results) for r in reports)
@@ -3949,8 +3958,9 @@ def main() -> int:
     unique_bug_cases = sorted({(r.group, r.name) for r, _ in findings})
 
     print(f"=== qq Adversarial Stdlib Torture ({len(cases)} cases, {total_runs} runs, {elapsed:.2f}s) ===")
-    print(f"Compilers : aarch64={selfhost}")
-    print(f"            c11/interp={stage0}")
+    for be in backends:
+        via = f" via {' '.join(be.runner)}" if be.runner else ""
+        print(f"  {be.name} = {be.compiler}{via}")
     print(f"Results   : {pass_runs}/{total_runs} backend runs PASS | {len(unique_bug_cases)}/{len(cases)} cases surfaced bugs ({len(findings)} backend hits)")
     print()
 

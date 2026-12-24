@@ -467,7 +467,7 @@ main() uses alloc io mem sync panic:
  trust:
   bs0 = sync.spawn(blocked_buf_sender, (&q) as uint) !_: trap()
   bs1 = sync.spawn(blocked_buf_sender, (&q) as uint) !_: trap()
-  while atomic_load(&q.wait_full) < 2: _ = 0
+  while q.wait_full.load() < 2: _ = 0
   q.shutdown()
   _ = bs0.join(); _ = bs1.join()
  assert(!q.try_send(make_msg(777)))
@@ -480,7 +480,7 @@ main() uses alloc io mem sync panic:
  qe = sync.chan<str.Buf>(2)
  trust:
   er = sync.spawn(wait_empty_recver, (&qe) as uint) !_: trap()
-  while atomic_load(&qe.wait_empty) == 0: _ = 0
+  while qe.wait_empty.load() == 0: _ = 0
   assert(qe.send(make_msg(4242)))
   _ = er.join()
  qe.close()

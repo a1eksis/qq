@@ -142,7 +142,7 @@ main() uses alloc io mem sync panic:
  a3 = ChanArg{ch=&c3 sum=&sr}
  trust:
   ts = sync.spawn(blocked_sender, (&a3) as uint) !_: return
-  while atomic_load(&c3.wait_full) == 0: _ = 0
+  while c3.wait_full.load() == 0: _ = 0
   c3.shutdown()
   _ = ts.join()
  c3.close()
@@ -154,7 +154,7 @@ main() uses alloc io mem sync panic:
  a4 = ChanArg{ch=&c4 sum=&rr}
  trust:
   tr = sync.spawn(blocked_receiver, (&a4) as uint) !_: return
-  while atomic_load(&c4.wait_empty) == 0: _ = 0
+  while c4.wait_empty.load() == 0: _ = 0
   c4.shutdown()
   _ = tr.join()
  c4.close()

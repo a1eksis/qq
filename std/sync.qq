@@ -6,8 +6,6 @@ const _CLOSED_BIT=0x8000_0000_0000_0000
 const _NO_MASK=0xffff_ffff_ffff_ffff
 
 _aload(p *uint) uint uses sync: trust { atomic_load(p) }
-_aadd(p *uint,x uint) uint uses sync: trust { atomic_add(p,x) }
-_asub(p *uint,x uint) uint uses sync: trust { atomic_sub(p,x) }
 
 _gate_enter(g *Atomic) bool uses sync:
  while true:
@@ -222,9 +220,9 @@ struct Chan<T>:
  _p1 byte[120]
  tail Atomic
  _p2 byte[120]
- wait_empty uint
+ wait_empty Atomic
  _p3 byte[120]
- wait_full uint
+ wait_full Atomic
  _p4 byte[120]
  ops Atomic
  mu Mutex
@@ -236,7 +234,7 @@ chan<T>(cap uint) Chan<T> uses alloc sync:
  if c>((~_CLOSED_BIT)/_CSlot<T>.size): vec.oom()
  sl=trust { s=alloc(c*_CSlot<T>.size) as *_CSlot<T>; for i..c { s[i].seq=atomic(i<<1) }; s }
  mk=if (c&(c-1))==0: c-1 else: _NO_MASK
- Chan<T>{slots=sl cap=c mask=mk head=atomic(0) tail=atomic(0) ops=atomic(0) mu=mutex() not_empty=cond() not_full=cond()}
+ Chan<T>{slots=sl cap=c mask=mk head=atomic(0) tail=atomic(0) wait_empty=atomic(0) wait_full=atomic(0) ops=atomic(0) mu=mutex() not_empty=cond() not_full=cond()}
 
 /// Estimates the number of queued values, capped at channel capacity.
 Chan<T>.len_approx() uint uses sync:
@@ -254,12 +252,12 @@ Chan<T>._wait_full(pos,want uint,sp *Atomic) uint uses sync:
   if ((sp.load() as int)-(want as int))>=0: return pos
  t=tail.load()
  if t!=pos: return t
- mu.lock(); _=_aadd(&wait_full,1)
+ mu.lock(); _=wait_full.add(1)
  while true:
   t=tail.load()
   if (t&_CLOSED_BIT)!=0||t!=pos||((sp.load() as int)-(want as int))>=0: break
   not_full.wait(&mu)
- _=_asub(&wait_full,1)
+ _=wait_full.sub(1)
  t=tail.load()
  mu.unlock(); t
 
@@ -270,14 +268,14 @@ Chan<T>._wait_empty(pos,want uint,sp *Atomic) uint uses sync:
  if (t&_CLOSED_BIT)!=0&&pos>=(t&(~_CLOSED_BIT)): return _NO_MASK
  h=head.load()
  if h!=pos: return h
- mu.lock(); _=_aadd(&wait_empty,1)
+ mu.lock(); _=wait_empty.add(1)
  while true:
   h=head.load()
   if h!=pos||((sp.load() as int)-(want as int))>=0: break
   t=tail.load()
   if (t&_CLOSED_BIT)!=0&&pos>=(t&(~_CLOSED_BIT)): break
   not_empty.wait(&mu)
- _=_asub(&wait_empty,1)
+ _=wait_empty.sub(1)
  t=tail.load(); h=head.load()
  res=if (t&_CLOSED_BIT)!=0&&h>=(t&(~_CLOSED_BIT)): _NO_MASK else: h
  mu.unlock(); res
@@ -297,7 +295,7 @@ Chan<T>._send(val T,blk bool) bool uses sync:
    if old==pos:
     sl.val.write(val)
     sl.seq.store(want+1)
-    if _aload(&wait_empty)>0: _wake_r()
+    if wait_empty.load()>0: _wake_r()
     return true
    pos=old
   elif dif<0 { if !blk: return false; pos=_wait_full(pos,want,&sl.seq) }
@@ -318,7 +316,7 @@ Chan<T>._recv(blk bool) ?T uses sync:
    if old==pos:
     val=sl.val.take_live()
     sl.seq.store((pos+cap)<<1)
-    if _aload(&wait_full)>0: _wake_s()
+    if wait_full.load()>0: _wake_s()
     return val
    pos=old
   elif dif<0:

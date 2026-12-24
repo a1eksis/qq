@@ -92,7 +92,7 @@ _tail_limit(sm *Sema, id, used, limit uint) uint:
  if e.kind == EK_BINARY && e.a == BO_OR: used + 72 else: limit
 
 /// Up to six statements, or fourteen for a single f64 argument.
-pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool, available uint = 0) bool uses mem:
+pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool, available uint = 0, in_loop bool = false) bool uses mem:
  if fid == cur_fn: return false
  f = sm.fns[fid]
  if f.par_n == 3 && bk_util.is_run_proc_stderr(sm, &f): return false
@@ -101,13 +101,15 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool, available uin
  big_f64 = allow_if && bn > 6 && bn <= 14 && f.par_n == 1 && f.recv == NO && f.ret == T_F64 && f.nlocals <= 6
  if bn < 1 || (bn > 6 && !big_f64) || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO: return false
  if f.ret == T_VOID || is_reg_opt(sm, f.ret) || (!is_scalar(sm, f.ret) && (bn != 1 || sm.ty_size(f.ret) > 16)) || (is_m && f.recv == NO): return false
- if !params_ok(sm, f.par_s, f.par_n):
-  // Small record predicates use the normal by-value binder, including checked index expressions.
-  if bn != 1 || f.recv != NO || f.ret != T_BOOL || (f.inf_eff & EFF_SYNC) != 0: return false
+ records = !params_ok(sm, f.par_s, f.par_n)
+ if records:
+  // Only duplicate larger by-value predicates where the call repeats.
+  if !in_loop && bn != 1: return false
+  if f.nlocals != f.par_n || f.recv != NO || f.ret != T_BOOL || (f.inf_eff & EFF_SYNC) != 0: return false
   for i..f.par_n:
    pt = sm.fparams[f.par_s + i].ty
    if is_scalar(sm, pt): continue
-   if sm.tys[pt].kind != K_STRUCT || sm.ty_size(pt) > 16: return false
+   if sm.tys[pt].kind != K_STRUCT || sm.ty_size(pt) > (if in_loop: 32 else: 16): return false
    rec = sm.structs[sm.tys[pt].a]
    for j..rec.f_n { if !is_scalar(sm, sm.sfields[rec.f_s + j].ty): return false }
  if bn == 1:
@@ -119,10 +121,12 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool, available uin
  for k..(bn - 1):
   sid = sm.ctx.ids[bs + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
   if st.kind == SK_TRUST && st.b == 1 { sid = sm.ctx.ids[st.a]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid] }
+  if records && st.kind != SK_IF: return false
   if st.kind == SK_IF:
    if !allow_if || !is_scalar(sm, f.ret): return false
    d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n != 0 || d.th_n == 0 || !expr_ok(sm, d.cond, 0, lim, &nodes, false): return false
    if d.eb_n != 0:
+    if records: return false
     // A spilled result would turn a conditional select back into a branch.
     if f.nlocals + (is_m as uint) > available: return false
     if d.th_n != 1 || d.eb_n != 1 || !a64_opt.is_call_free(sm, fid, d.cond): return false

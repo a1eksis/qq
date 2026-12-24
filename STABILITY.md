@@ -58,7 +58,7 @@ The schemas below apply to `qq` unless they explicitly name Stage 0. For example
 
 With `--json`, `sigs`, `map`, `verify`, `sym`, `refs`, `context` and their presets report load and parse errors with the `qq c --json` envelope `{"ok":false,"errors":[...]}` and exit 1. Type errors use the same envelope when the command runs the checker. If verification completes but disproves an obligation, it still exits 1 and returns the verification report.
 
-`sym`, `refs` and `context` can answer queries when type checking fails. If the requested symbol is absent, `sym` and `context` with `--json` return `{"ok":false,"err":str,"query":str}` and exit 1. A reference search with no matches succeeds with `[]` or `0` under `--count`.
+`sym`, `refs` and `context` can answer queries when type checking fails. `sym --json` returns one object for a single declaration and an array for multiple declarations. The `sym` field of `context --json` follows the same rule. SDK file names in these results use `std/<module>.qq`. If the requested symbol is absent, `sym` and `context` with `--json` return `{"ok":false,"err":str,"query":str}` and exit 1. A reference search with no matches succeeds with `[]` or `0` under `--count`.
 
 Consumers MUST tolerate additive fields on every JSON object, treat human-readable `msg` and `err` strings as display text, and route logic by boolean `ok`, diagnostic `code`, and documented keys. All `line` and `col` fields are 1-based. Each byte range `p: [start, end]` uses half-open UTF-8 byte offsets `[start, end)` into the unmodified source file.
 

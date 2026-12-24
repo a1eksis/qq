@@ -273,7 +273,7 @@ _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_jso
   ls=str.trim(get_line(fobj.src,&li,h.line))
   if as_json:
    if i > 0: sb.push_byte(',')
-   sb.push("{\"file\":"); push_jstr(sb, fobj.path)
+   sb.push("{\"file\":"); source_path.json_file(sb,ctx,h.fi)
    sb.push(f",\"line\":{h.line},\"col\":{h.col},\"in\":"); push_jstr(sb, h.encl)
    sb.push(",\"src\":"); push_jstr(sb, ls); sb.push_byte('}')
   else { sb.push(fobj.path); sb.push(f":{h.line} ("); sb.push(h.encl); sb.push("): "); sb.push_line(ls) }
@@ -442,16 +442,6 @@ cmd_context(st,n uint,dense bool) int uses io alloc mem:
  io.print(sb.as_str())
  0
 
-// sym emits exactly one JSON object per line, including a final newline.
-_sym_json(raw str,n uint,sb *Buf):
- text=str.trim_right(raw)
- if n==1 { sb.push(text); return }
- sb.push_byte('[')
- while str.index_of_byte(text,'\n') as i:
-  sb.push(text[..i]); sb.push_byte(',')
-  text=text[i+1..]
- sb.push(text); sb.push_byte(']')
-
 format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bool uses alloc mem:
  found=vec.new<sym.DeclId>()
  json=str.buf_new()
@@ -472,7 +462,8 @@ format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bo
  if budget==0: sb.reserve(json.len+cals.len*48+64)
  cal_head=0
  if as_json:
-  sb.push("{\"sym\":"); _sym_json(json.as_str(),found.len,sb); sb.push(",\"callees\":[")
+  sb.push("{\"sym\":")
+  sb.push_buf(&json); sb.push(",\"callees\":[")
   for ci..cals.len { if ci > 0: sb.push_byte(','); push_jstr(sb, cals[ci]) }
  elif cals.len > 0:
   sb.push(f"// callees ({cals.len})\n"); cal_head = sb.len

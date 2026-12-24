@@ -75,6 +75,7 @@ find_sym(ctx *Ctx, query str, dense, json bool) Buf uses alloc:
  found=vec.new<DeclId>()
  sb=str.buf_new()
  _=select_sym(ctx,query,dense,json,0,&found,&sb)
+ if json && found.len>0: sb.push_byte('\n')
  sb
 
 // Every non-space byte before the first possible comment survives dense formatting.
@@ -118,17 +119,21 @@ pkg select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>
    code = if dense: fb.as_str() else: raw
    has_nl = code.len > 0 && code[code.len - 1] == '\n'
    if json:
+    if found.len==2:
+     use first=sb.take()
+     sb.reserve(first.len+3); sb.push_byte('['); sb.push_buf(&first)
+    if found.len>1: sb.push_byte(',')
     sb.push("{\"sym\":\"")
     if recv.len > 0 { push_json_esc(sb, recv); sb.push_byte('.') }
     push_json_esc(sb, nm)
     sb.push("\",\"kind\":"); push_jstr(sb, kind)
-    sb.push(",\"file\":"); push_jstr(sb, fobj.path)
+    sb.push(",\"file\":"); source_path.json_file(sb,ctx,m.file)
     sb.push(",\"line\":"); sb.push_u64(l1)
     sb.push(",\"end\":"); sb.push_u64(l2)
     sb.push(",\"src\":\"")
     push_json_esc(sb, code)
     if !has_nl && code.len > 0: sb.push("\\n")
-    sb.push("\"}\n")
+    sb.push("\"}")
    else:
     sb.push("// "); sb.push(fobj.path); sb.push_byte(':'); sb.push_u64(l1)
     if l2 != l1 { sb.push_byte('-'); sb.push_u64(l2) }
@@ -138,6 +143,7 @@ pkg select_sym(ctx *Ctx,query str,dense,json bool,budget uint,found *Vec<DeclId>
     sb.push(code)
     if !has_nl: sb.push_byte('\n')
    if budget>0 && sb.len>budget-4: return false
+ if json && found.len>1: sb.push_byte(']')
  true
 
 /// Splits `q` into optional `(mod, qual, name)` (supporting `a`, `a.b`, `a.b.c`).

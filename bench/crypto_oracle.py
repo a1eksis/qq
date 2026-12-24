@@ -107,9 +107,9 @@ def qq_source(lengths: Iterable[int]) -> str:
         " use h = crypto.hex_encode_str(d[..] as str)",
         " puts(h.as_str())",
         "",
-        "main() uses io alloc mem:",
-        " data byte[4095]",
-        " for i..4095: data[i] = ((i*73 + (i/7)*19 + 11) & 255) as byte",
+        # Keep the source mutably borrowed while each hash reads it through a view.
+        "fill_and_hash(data []byte) uses io alloc mem:",
+        " for i..data.len: data[i] = ((i*73 + (i/7)*19 + 11) & 255) as byte",
         " for n in LENS:",
         "  msg = data[..n]",
         "  emit_sha256(msg)",
@@ -117,6 +117,10 @@ def qq_source(lengths: Iterable[int]) -> str:
         "  emit_sha3_512(msg)",
         "  emit_sha512(msg)",
         "  emit_shake(msg)",
+        "",
+        "main() uses io alloc mem:",
+        " data byte[4095]",
+        " fill_and_hash(data[..])",
     ]) + "\n"
 
 
@@ -137,7 +141,7 @@ def target_commands(qq: Path, qqc: Path, targets: Iterable[str]) -> dict[str, li
     commands: dict[str, list[str]] = {}
     for target in targets:
         if target == "interp-sh":
-            commands[target] = [str(qq), "run", "-t", "interp"]
+            commands[target] = [str(qq), "run", "-t", "interp", "--strict-borrows"]
         elif target == "interp-s0":
             commands[target] = [str(qqc), "run", "-t", "interp"]
         elif target == "wasm32":

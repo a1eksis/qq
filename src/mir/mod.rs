@@ -6,6 +6,7 @@ mod destruction;
 mod expr;
 mod fmt;
 mod fstr;
+mod globals;
 mod implicit;
 mod loops;
 mod lower;

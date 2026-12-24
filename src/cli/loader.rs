@@ -430,6 +430,7 @@ pub fn compile_mir(files: &[PathBuf], co: CompileOpts, mut timings: Option<&mut 
             }
             let to = Instant::now();
             if co.opt { mir::optimize(&mut mir); }
+            if co.executable && let Some(entry) = mir.main_fn { mir.compact_globals(&checked, entry); }
             let do_ = to.elapsed();
             let tv = Instant::now();
             let elided = if co.opt && !co.unchecked { crate::verify::eliminate_proven_traps(&mut mir).0 } else { 0 };

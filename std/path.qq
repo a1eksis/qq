@@ -21,16 +21,45 @@ _strip_slash(p str,win bool=false) uint:
  while n>0&&_sep(p[n-1],win): n--
  n
 
-_unc_ext(p str) bool:
- p.len>=8&&_sep(p[0],true)&&_sep(p[1],true)&&p[2] in '?','.'&&_sep(p[3],true)&&p[4] in 'U','u'&&p[5] in 'N','n'&&p[6] in 'C','c'&&_sep(p[7],true)
+_seg_next(p str,i uint) (str,uint):
+ while i<p.len&&_sep(p[i],true): i++
+ s=i
+ while i<p.len&&!_sep(p[i],true): i++
+ (p[s..i],i)
 
-_unc_root(p str) bool:
- i=if _unc_ext(p): 8 elif p.len>=2&&_sep(p[0],true)&&_sep(p[1],true): 2 else: return false
- for _..2:
-  while i<p.len&&_sep(p[i],true): i++
-  while i<p.len&&!_sep(p[i],true): i++
-  if i==p.len: return true
- false
+_at_root(p str,i,n uint) bool:
+ for _..n:
+  seg,ni=_seg_next(p,i)
+  if seg.len==0: return true
+  i=ni
+ while i<p.len&&_sep(p[i],true): i++
+ i==p.len
+
+_win_dos_root(p str,i uint) bool:
+ while true:
+  s,ni=_seg_next(p,i); i=ni
+  if s.len==0: return true
+  if str.eq_ignore_ascii(s,"GLOBAL"): continue
+  if str.eq_ignore_ascii(s,"UNC"): return _at_root(p,i,2)
+  if str.eq_ignore_ascii(s,"GLOBALROOT"):
+   d,ni2=_seg_next(p,i); i=ni2
+   if d.len==0: return true
+   if str.eq_ignore_ascii(d,"Device"):
+    dev,ni3=_seg_next(p,i); i=ni3
+    if dev.len==0: return true
+    if str.eq_ignore_ascii(dev,"LanmanRedirector")||str.eq_ignore_ascii(dev,"Mup"): return _at_root(p,i,2)
+    return _at_root(p,i,0)
+   if str.eq_ignore_ascii(d,"DosDevices")||str.eq_ignore_ascii(d,"GLOBAL??")||str.eq_ignore_ascii(d,"??"): continue
+   return _at_root(p,i,0)
+  return _at_root(p,i,0)
+ true
+
+_win_ns_root(p str) bool:
+ if p.len<2||!_sep(p[0],true)||!_sep(p[1],true): return false
+ s0,i=_seg_next(p,2)
+ if s0.len==0: return true
+ if s0 in "?",".": return _win_dos_root(p,i)
+ _at_root(p,i,1)
 
 _win_dot_name(name str) bool:
  for c in name:
@@ -52,7 +81,7 @@ pkg removal_target(p str,win bool) ?str:
  dir=sibling_prefix(s,win)
  name=s[dir.len..]
  if name in "",".","..": return none
- if win&&(_unc_root(s)||_win_dot_name(name)): return none
+ if win&&(_win_ns_root(s)||_win_dot_name(name)): return none
  s
 
 /// Returns true iff `p` starts with `/`.
@@ -283,7 +312,26 @@ test "staging directories and recursive removal targets":
 test "recursive removal rejects extended UNC roots":
  for p in ["\\\\server", "\\\\server\\share", "\\\\server\\\\share", "\\\\?\\UNC\\server", "\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share\\", "//?/unc/server/share", "\\\\.\\UNC\\server\\share", "\\\\?\\C:\\", "C:\\. ", "C:\\ ", "C:\\.. ", "C:\\...", "C:\\. ."]:
   assert(removal_target(p,true)==none)
- for child in ["\\\\?\\UNC\\server\\share\\dir", "//?/unc/server/share/dir", "\\\\.\\UNC\\server\\share\\dir", "\\\\?\\C:\\dir", "C:\\child. "]:
+ for p in [
+  "\\\\?\\\\UNC\\server\\share", "//?//UNC/server/share", "///?/UNC/server/share",
+  "\\\\?\\GLOBAL\\C:\\", "\\\\.\\GLOBAL\\C:\\", "\\\\?\\GLOBAL\\UNC\\server\\share",
+  "\\\\?\\global\\global\\C:\\", "\\\\?\\GLOBALROOT", "\\\\?\\GLOBALROOT\\",
+  "\\\\?\\GLOBALROOT\\Device", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1",
+  "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\", "\\\\?\\GLOBALROOT\\DosDevices\\C:\\",
+  "\\\\?\\GLOBALROOT\\GLOBAL??\\C:\\", "\\\\?\\GLOBALROOT\\??\\UNC\\server\\share",
+  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\server\\share",
+  "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\",
+  "\\\\?\\GLOBALROOT\\DosDevices\\GLOBALROOT\\Device\\HarddiskVolume1"
+ ]:
+  assert(removal_target(p,true)==none)
+ for child in [
+  "\\\\?\\UNC\\server\\share\\dir", "//?/unc/server/share/dir", "\\\\.\\UNC\\server\\share\\dir",
+  "\\\\?\\\\UNC\\server\\share\\dir", "\\\\?\\C:\\dir", "C:\\tmp\\file", "a/b", "C:\\child. ",
+  "\\\\?\\GLOBAL\\C:\\dir", "\\\\?\\GLOBAL\\UNC\\server\\share\\sub",
+  "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\dir",
+  "\\\\?\\GLOBALROOT\\DosDevices\\C:\\dir", "\\\\?\\GLOBALROOT\\GLOBAL??\\C:\\dir",
+  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\server\\share\\sub"
+ ]:
   assert((removal_target(child,true)??"")==child)
  assert((removal_target("//?/unc/server/share",false)??"")=="//?/unc/server/share")
  assert((removal_target("...",false)??"")=="...")

@@ -76,6 +76,24 @@ def check(qq, qqc, wd):
             src.write_text(decl + "\n")
             err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]
             assert err["code"] == "E108" and "default" in answers["E108"]["action"], err
+        # Reusing the outer tag must not suggest binding it as a string.
+        nested = "op() !bad: fail bad\nf():\n _=op() !bad { _=op() !bad {} }\n"
+        src.write_text(nested)
+        result = run(*preview, status=1, exe=exe)
+        err = result["errors"][0]
+        assert err["code"] == "E108" and "!bad: { ... }" in err["msg"] and not result.get("edits"), result
+        src.write_text(nested.replace("!bad {}", "!bad: {}"))
+        assert run(*preview, exe=exe)["ok"]
+        nested = "op() !a|b: fail a\nlog() {}\nf() !a:\n op() !a|b { op() !a|b { log() fail a } }\n"
+        src.write_text(nested)
+        result = run(*preview, status=1, exe=exe)
+        err, = result["errors"]
+        assert err["code"] == "E010" and "!a|b: { ... }" in err["msg"] and not result.get("edits"), result
+        src.write_text(nested.replace("log() fail a", "log(fail a)"))
+        err = run(*preview, status=1, exe=exe)["errors"][0]
+        assert err["code"] == "E010" and "nested handler" not in err["msg"], err
+        src.write_text(nested.replace("!a|b { log", "!a|b: { log"))
+        assert run(*preview, exe=exe)["ok"]
         src.write_text(body + ' b.push("x")\n _=s.len\n')
         err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]
         assert err["code"] == "E130" and err["mutation"]["line"] == 4, err

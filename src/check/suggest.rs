@@ -106,6 +106,15 @@ impl Checker<'_> {
         true
     }
 
+    // Within a handler, `!tag { ... }` can also be a negation followed by a record.
+    // Only offer the explicit spelling after name resolution has failed.
+    fn nested_handler(&self, span: Span, name: &str) -> bool {
+        let Some(file) = self.sm.files.get(span.file.0 as usize) else { return false };
+        let Some((head, tail)) = file.src.split_at_checked(span.end as usize) else { return false };
+        head.strip_suffix(name).and_then(|s| s.strip_suffix('!')).is_some_and(|s| s.trim_ascii_end().ends_with(')'))
+            && tail.trim_ascii_start().starts_with('{')
+    }
+
     pub(super) fn suggest_name(&mut self, ctx: &FnCtx, span: Span, name: &str, module: Option<usize>, call: bool) {
         let mut choice = Choice::new(name);
         let mi = module.unwrap_or(ctx.module);
@@ -139,9 +148,15 @@ impl Checker<'_> {
             self.diags.error("E108", span, "undefined identifier 'null' (use 'none' for empty optionals)");
             return;
         }
-        if module.is_none() && !call && choice.hit.is_none() && !choice.ambiguous && ctx.catch_tag.as_deref() == Some(name) {
-            self.diags.error("E108", span, format!("undefined identifier '{name}' (catch arm '!{name}:' filters error tag '{name}', use '!_ as {name}:' to bind the error tag name as 'str')"));
-            return;
+        if module.is_none() && !call && choice.hit.is_none() && !choice.ambiguous && let Some(tag) = &ctx.catch_tag {
+            if self.nested_handler(span, name) {
+                self.diags.error("E108", span, format!("undefined identifier '{name}' (use '!{name}: {{ ... }}' for a nested handler)"));
+                return;
+            }
+            if tag == name {
+                self.diags.error("E108", span, format!("undefined identifier '{name}' (catch arm '!{name}:' filters error tag '{name}', use '!_ as {name}:' to bind the error tag name as 'str')"));
+                return;
+            }
         }
         let kind = if call { "function" } else if module.is_some() { "symbol" } else { "identifier" };
         choice.report(self, "E108", span, format!("undefined {kind} '{name}'"));

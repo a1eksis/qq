@@ -309,12 +309,45 @@ impl Parser<'_> {
         self.diags.error("E016", self.cur().span, msg);
     }
 
+    // An invalid statement in a record can be the first sign of a missing nested handler colon.
+    // Look back only on error and stop at the innermost delimiter.
+    fn nested_handler_tags(&self) -> Option<String> {
+        if !self.in_inline_arm || !self.in_call_arg { return None; }
+        let mut depth = 0;
+        let limit = self.pos.saturating_sub(super::MAX_CHAIN as usize);
+        for open in (limit..self.pos).rev() {
+            match self.tokens[open].kind {
+                TokKind::RBrace | TokKind::RParen | TokKind::RBrack => depth += 1,
+                TokKind::LBrace | TokKind::LParen | TokKind::LBrack | TokKind::QLBrack if depth > 0 => depth -= 1,
+                TokKind::LParen | TokKind::LBrack | TokKind::QLBrack => return None,
+                TokKind::LBrace => {
+                    let mut i = open;
+                    while i >= limit + 3 && matches!(self.tokens[i - 1].kind, TokKind::Ident(_)) {
+                        i -= 2;
+                        if self.tokens[i].kind == TokKind::Pipe { continue; }
+                        if self.tokens[i].kind != TokKind::Bang || self.tokens[i - 1].kind != TokKind::RParen { return None; }
+                        let mut tags = String::new();
+                        for t in &self.tokens[i + 1..open] {
+                            if let TokKind::Ident(s) = &t.kind { tags.push_str(s); } else { tags.push('|'); }
+                        }
+                        return Some(tags);
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub(super) fn unexpected_expr(&mut self, start: Span) {
         let sp = self.cur().span;
         let desc = self.tok_desc();
         let in_br = self.brace_depth > 0;
         let (msg, skip_ind, skip_col) = if self.pending_eq() {
             (format!("expected expression, found {desc}"), false, false)
+        } else if matches!(self.cur().kind, TokKind::Fail | TokKind::Return) && let Some(tags) = self.nested_handler_tags() {
+            (format!("expected expression, found {desc} (use '!{tags}: {{ ... }}' for a nested handler)"), false, false)
         } else {
             match self.cur().kind {
                 TokKind::Colon if in_br => (

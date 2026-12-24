@@ -259,6 +259,29 @@ emit_missing_indent(p *Parser) uses alloc mem io:
  else: "expected indented block"
  p.perr(msg, "E016")
 
+// On a statement in a record, look back to the innermost delimiter for a missing handler colon.
+_push_nested_handler(p *Parser,sb *str.Buf) uses alloc:
+ if !p.in_inline_arm || !p.in_arg: return
+ depth=0; open=p.pos; limit=if open>MAX_CHAIN: open-MAX_CHAIN else: 0
+ while open>limit:
+  open--; k=p.toks[open].kind
+  if k in TK_RBRACE,TK_RPAREN,TK_RBRACK: depth++
+  elif k in TK_LBRACE,TK_LPAREN,TK_LBRACK,TK_QLBRACK:
+   if depth>0 { depth--; continue }
+   if k!=TK_LBRACE: return
+   i=open
+   while i>=limit+3 && p.toks[i-1].kind==TK_IDENT:
+    i-=2
+    if p.toks[i].kind==TK_PIPE: continue
+    if p.toks[i].kind!=TK_BANG || p.toks[i-1].kind!=TK_RPAREN: return
+    sb.push(" (use '!")
+    for j in i+1..open:
+     if p.toks[j].kind==TK_IDENT: sb.push(p.toks[j].text)
+     else: sb.push_byte('|')
+    sb.push(": { ... }' for a nested handler)")
+    return
+   return
+
 unexpected_expr(p *Parser) uses alloc mem io:
  in_br = p.brace_depth > 0
  k = if p.pending_eq: TK_EQ else: p.cur().kind
@@ -281,6 +304,7 @@ unexpected_expr(p *Parser) uses alloc mem io:
   use sb = str.buf_from("expected expression, found ")
   if k == TK_IDENT { sb.push_byte('\''); sb.push(p.cur().text); sb.push_byte('\'') }
   else: sb.push(_tok_desc(k))
+  if k in TK_FAIL,TK_RETURN: _push_nested_handler(p,&sb)
   msg = p.ctx.sp.dup(sb.as_str())
  p.perr(msg, "E010")
  was_ind = !p.pending_eq && k == TK_INDENT

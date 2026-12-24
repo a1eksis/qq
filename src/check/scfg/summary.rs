@@ -413,10 +413,13 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
     let mut bodies: Vec<_> = c.fn_bodies.iter().collect();
     bodies.sort_by_key(|(f, ..)| f.0);
     let mut has_calls = vec![false; c.fns.len()];
-    for round in 0..6 {
+    for round in 0..64 {
         let changes = sum.slots.changes;
         let mut changed = false;
-        for (fid, _, _, _, body) in &bodies {
+        let reverse = round % 2 == 1;
+        let len = bodies.len();
+        for idx in 0..len {
+            let (fid, _, _, _, body) = bodies[if reverse { len - 1 - idx } else { idx }];
             let helper = c.drops.helpers.get(fid);
             if body.is_empty() && helper.is_none() { continue; }
             // No-call scans add fixed facts and idempotent edges. Cleanup helpers read child summaries.

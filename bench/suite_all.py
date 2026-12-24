@@ -742,7 +742,10 @@ def _bench_timed_bin(bpath, extra_args, runs, warmup):
     ts = []
     previous = None
     for i in range(warmup + runs):
-        lines = run(cmd).stdout.strip().splitlines()
+        output = run(cmd).stdout
+        if output.endswith("\n"):
+            output = output[:-1]
+        lines = output.splitlines()
         if len(lines) not in (2, 3, 4) or not all(x.isdecimal() for x in lines) or int(lines[0]) == 0:
             raise RuntimeError(f"bad output: {lines}")
         if previous is not None and previous != lines[1:]:

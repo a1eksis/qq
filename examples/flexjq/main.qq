@@ -1,5 +1,4 @@
-/// flexjq: Fast jq-compatible JSON query, transform, parallel NDJSON, and safe template engine.
-/// Zero `trust`, zero `uses mem`.
+/// Filter JSON or NDJSON with a subset of jq. Render results as JSON, text or HTML.
 
 import std/fs
 import std/io
@@ -12,7 +11,7 @@ import expr
 import eval
 import val
 
-const _HELP="flexjq 0.1.0\nFast jq-compatible JSON query, parallel NDJSON, and template engine\n\nUsage: flexjq [options] <QUERY> [FILE ...]\n\nOptions:\n  -c, --compact-output       Compact single-line JSON output\n  -r, --raw-output           Output raw strings without JSON quotes\n  -s, --slurp                Read all JSON inputs into a single array\n  -n, --null-input           Run query once with null input\n  -e, --exit-status          Exit 1 if last output is false/null, 4 if empty\n      --ndjson               Process newline-delimited JSON line by line\n      --par <N>              Process NDJSON in parallel across N workers\n      --template <FILE>      Render outputs with a std/template text template\n      --html-template <FILE> Render outputs with a fail-closed HTML5 template\n      --demo                 Run built-in pipeline, SHA-256, and HTML demo\n  -h, --help                 Show help\n  -V, --version              Show version\n"
+const _HELP="flexjq 0.1.0\nFilter JSON or NDJSON with a subset of jq\n\nUsage: flexjq [options] <QUERY> [FILE ...]\n\nOptions:\n  -c, --compact-output       Compact single-line JSON output\n  -r, --raw-output           Output raw strings without JSON quotes\n  -s, --slurp                Read all JSON inputs into a single array\n  -n, --null-input           Run query once with null input\n  -e, --exit-status          Exit 1 if last output is false/null, 4 if empty\n      --ndjson               Process newline-delimited JSON line by line\n      --par <N>              Process NDJSON with up to N workers\n      --template <FILE>      Render outputs with a std/template text template\n      --html-template <FILE> Render outputs with an HTML template\n      --demo                 Run built-in pipeline, SHA-256, and HTML demo\n  -h, --help                 Show help\n  -V, --version              Show version\n"
 
 struct _Cli:
  show_help,show_version,demo bool
@@ -164,13 +163,12 @@ _run_demo() int uses io alloc:
  0
 
 _read_inputs(files const []str) str.Buf!io_read uses io alloc:
- if files.len==0:
-  return fs.read_buf("/dev/stdin") !open|read: fail io_read
- out=str.buf_new()
- for p in files:
-  b=fs.read_buf(p) !open|read: fail io_read
+ if files.len==0: return io.read_stdin(~0) !read: fail io_read
+ out=fs.read_all(files[0]) !open|read: fail io_read
+ for p in files[1..]:
+  if out.len>0&&out[out.len-1]!='\n': out.push_byte('\n')
+  b=fs.read_all(p) !open|read: fail io_read
   out.push(b)
-  if b.len > 0&&b[b.len - 1]!='\n': out.push_byte('\n')
  out
 
 main() int uses io alloc sync panic:
@@ -189,7 +187,7 @@ main() int uses io alloc sync panic:
  tsrc=str.buf_new()
  if use_tmpl:
   tp=if is_html: c.html_tmpl_path else: c.tmpl_path
-  tsrc=fs.read_buf(tp) !open|read:
+  tsrc=fs.read_all(tp) !open|read:
    eputs(f"flexjq: cannot read template `{tp}`")
    return 2
  derr=tmpl.error_new()

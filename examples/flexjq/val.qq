@@ -178,7 +178,7 @@ sort_items(st const *Store,items *vec.Vec<SortItem>):
   if items[i].rank!=V_NUM: all_num=false
   if items[i].rank!=V_STR||items[i].slen > SORT_HALF * 2: all_short_str=false
  if all_num { items.sort_by_key(|p| p.num); return }
- if all_short_str { items.sort_by_key(|p| p.prefix[..] as str); return }
+ if all_short_str { items.sort_by_key(|p| p.prefix[..p.slen] as str); return }
  items.sort_by(|a,b| cmp(st,a.key,b.key))
 
 /// jq `contains(b)` semantics.
@@ -411,13 +411,14 @@ test "val arena parse, structural Shape ==, pure cmp, inline sort_by_key, and te
  assert(shape_of(&st,r1)==shape_of(&st,r2)&&shape_of(&st,r1)!=Shape{kind=V_ARR len=2})
  assert(obj_get(&st,r1,"b")!=none&&obj_get(&st,r1,"missing")==none)
  items=vec.new<SortItem>()
- k1=st.add_str("zeta"); k2=st.add_str("alpha"); k3=st.add_str("mid")
+ // A trailing NUL is data. It must sort after the shorter string.
+ k1=st.add_str("alpha\x00"); k2=st.add_str("alpha"); k3=st.add_str("mid")
  v1=st.add_num(3.0); v2=st.add_num(1.0); v3=st.add_num(2.0)
  items.push(make_sort_item(&st,k1,v1))
  items.push(make_sort_item(&st,k2,v2))
  items.push(make_sort_item(&st,k3,v3))
  sort_items(&st,&items)
- assert(str_of(&st,items[0].key)=="alpha"&&str_of(&st,items[2].key)=="zeta")
+ assert(items[0].key==k2&&items[1].key==k1&&items[2].key==k3)
  obj_id=parse_json(&st,"{\"title\":\"demo\",\"rows\":[{\"name\":\"a\"},{\"name\":\"b\"}]}")?
  ctx=to_tmpl_ctx(&st,obj_id)
  html=tmpl.render_html("<h1>{{ title }}</h1>{% for r in rows %}<p>{{ r.name }}</p>{% end %}",&ctx)?

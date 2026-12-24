@@ -1,29 +1,32 @@
 # flexjq
 
-A fast `jq`-compatible JSON query, parallel NDJSON, and template engine written in pure `qq` with zero external dependencies, zero `trust`, and zero `uses mem`.
+flexjq implements a subset of `jq` in qq. It reads JSON from files or standard input and can render the results as JSON, text or HTML.
 
 ## What it does
 
-- Stores parsed and transformed JSON in a flat append-only arena (`val.Store`) with zero per-node heap allocations
-- Compiles `jq` queries into a flat AST (`expr.Program`): field access, negative indices, slices, `.[]`, pipes `|`, comma streams `,`, array and object constructors with `{id, name}` shorthand, `if/elif/else/end`, and Pratt-precedence operators (`//`, `or`, `and`, comparisons, arithmetic)
-- Supports `select`, `map`, `sort`, `sort_by`, `group_by`, `unique`, `unique_by`, `min`, `max`, `min_by`, `max_by`, `any`, `all`, `add`, `length`, `type`, `keys`, `keys_unsorted`, `values`, `has`, `contains`, `to_entries`, `from_entries`, `reverse`, `flatten`, `first`, `last`, `tostring`, `tonumber`, `ascii_downcase`, `ascii_upcase`, `split`, `join`, `startswith`, `endswith`, `ltrimstr`, `rtrimstr`, `floor`, `ceil`, `round`, `fabs`, `sha256`, and precompiled linear-time regex filters (`test`, `match`, `sub`, `gsub`)
-- Accelerates `sort` and `sort_by` on numbers and short strings (up to 24 bytes) with inline `Vec.sort_by_key` keys and falls back to full `jq` total order
-- Processes NDJSON deterministically across worker threads (`--par N`) via `std/par` and renders plain text or fail-closed HTML5 reports (`--template`, `--html-template`) via `std/template` with exact `line:col` diagnostics
+- Stores nodes, child indices, object entries and text in four growable buffers. Numbers use `f64`.
+- Supports field access, negative indices, slices, `.[]`, pipes, comma streams, arrays, objects with `{id, name}` shorthand, conditionals and arithmetic.
+- Includes `select`, `map`, `group_by`, `unique_by`, `keys`, `contains`, `split`, `join`, `sha256` and regex filters (`test`, `match`, `sub`, `gsub`). Literal regexes compile with the query.
+- Uses `Vec.sort_by_key` when the keys are all numbers or all strings of at most 24 bytes. Otherwise it compares the values directly.
+- Buffers the input and output. `--par N` splits NDJSON on line boundaries and joins up to 64 workers in input order. For less than 4 KiB it uses one worker. `--slurp` and template rendering use the serial path.
 
 ## Build and run
 
 ```sh
 qq test examples/flexjq/*.qq
 qq run examples/flexjq/main.qq -- --demo
-qq build -t x86_64-linux --release --verify-output -o target/flexjq examples/flexjq/main.qq
-./target/flexjq -c '.items[] | select(.ok) | {name, ms}' data.json
-./target/flexjq --par 4 -c 'select(.status >= 500) | {path, ms}' access.ndjson
+mkdir -p target
+qq build -t native --release -o target/flexjq examples/flexjq/main.qq
+printf '%s\n' '{"items":[{"name":"home","ok":true,"ms":8}]}' | ./target/flexjq -c '.items[] | select(.ok) | {name, ms}'
+printf '%s\n' '{"path":"/","status":200}' '{"path":"/pay","status":503}' | ./target/flexjq --par 4 -c 'select(.status >= 500) | .path'
 ```
+
+The two pipelines print `{"name":"home","ms":8}` and `"/pay"`. To process a file, add its path after the query.
 
 ## Modules
 
-- `val.qq` — flat-arena JSON DOM, RFC 8259 parser, deep equality, pure total ordering, inline sort keys, serializer, and `std/template` context bridge
-- `expr.qq` — query lexer, Pratt and recursive-descent parser, flat arena AST, and regex precompilation
-- `builtins.qq` — binary operators plus collection, string, math, regex, and SHA-256 builtins
-- `eval.qq` — streaming AST evaluator and higher-order filters
-- `main.qq` — CLI parsing via `std/os.arg_at`, NDJSON streaming, `--par` worker pool, template rendering, and integration tests
+- [val.qq](val.qq) parses and writes JSON, compares values and supplies data to `std/template`.
+- [expr.qq](expr.qq) parses queries and compiles literal regexes.
+- [builtins.qq](builtins.qq) implements operators and functions on values.
+- [eval.qq](eval.qq) evaluates a query and collects its results.
+- [main.qq](main.qq) handles arguments, I/O, workers and template rendering.

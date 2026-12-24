@@ -1,0 +1,68 @@
+/// Short public API cards for the unified `qq doc --compact` command.
+import ast.*; import cli_aux.*; import doc.*; import pool.*; import source_path.*; import tys.*
+
+const USAGE="usage: qq doc --compact <mod...>"
+const CARD_BYTES=340
+const BODY_BYTES=300
+
+_card(sm *Sema,mi uint,out *Buf) uses alloc mem:
+ ctx=sm.ctx;m=ctx.mods[mi]
+ use card=Buf{}
+ card.push(if m.is_std: "std/" else: "")
+ card.push(m.name);card.push_byte('\n')
+ omitted=0
+ for phase..3:
+  for di..m.decl_n:
+   dl=ctx.decls[m.decl_s+di]
+   take=false
+   if dl.kind==DK_FN:
+    fd=ctx.fndecls[dl.a]
+    take=doc.pub_fn(ctx,m,fd)&&((phase==0&&fd.recv.len==0)||(phase==2&&fd.recv.len>0))
+   elif phase==1:
+    take=(dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE)&&doc.pub_decl(dl)
+    take=take||((dl.kind in DK_CONST,DK_GLOBAL,DK_ERRALIAS)&&doc.pub_decl(dl))
+   if !take: continue
+   use line=Buf{}
+   if (dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE)&&doc.pub_decl(dl):
+    line.push(if dl.kind==DK_STRUCT: "struct " elif dl.kind==DK_ENUM: "enum " else: "iface ")
+    line.push(dl.name)
+   elif dl.kind in DK_CONST,DK_GLOBAL,DK_ERRALIAS:
+    if !doc.fmt_ast_decl_to(ctx,dl,true,&line): continue
+   elif dl.kind==DK_FN:
+    if !doc.fmt_fn_decl(sm,mi,dl,&line,true): continue
+   if card.len+line.len+3<=BODY_BYTES:
+    card.push("  ");card.push(line.as_str());card.push_byte('\n')
+   else: omitted++
+ if omitted>0:
+  use tail=Buf{};tail.push_byte('+');tail.push_u64(omitted);tail.push(" more. Use qq std ");tail.push(m.name)
+  if card.len+tail.len+1<=CARD_BYTES:
+   card.push(tail.as_str())
+   card.push_byte('\n')
+ if out.len>0: out.push_byte('\n')
+ out.push(card.as_str())
+
+run(st,n uint) int uses io alloc mem:
+ if st+1>=n||os.argv(st)!="--compact":
+  io.eprintln(USAGE)
+  return 2
+ use fsp=pool_new();use files=vec.new<str>()
+ for i in st+1..n:
+  a=os.argv(i)
+  if str.starts_with(a,"-"): return err_flag("doc",a)
+  files.push(a)
+ if files.len==0:
+  io.eprintln(USAGE)
+  return 2
+ if !resolve_cli_files(&fsp,&files): return 2
+ ctx=ctx_new();defer close_ctx_srcs(&ctx)
+ if !load.load_files(&ctx,&files): return 1
+ use root_pool=pool_new()
+ use roots=source_path.roots(&root_pool,&files)
+ sm=chk.check(&ctx)
+ if ctx.errs>0: return 1
+ out=Buf{}
+ for mi..ctx.mods.len:
+  m=ctx.mods[mi]
+  if m.file<ctx.files.len&&roots.has(ctx.files[m.file].path): _card(&sm,mi,&out)
+ io.print(out.as_str())
+ 0

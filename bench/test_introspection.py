@@ -37,6 +37,16 @@ def check(qq: Path, std: Path) -> None:
     assert "Signature: Tag.attr(" in method.stdout
     assert "Documentation: " in method.stdout
 
+    compact = run(qq, std, "doc", "--compact", "std/fs", "std/http")
+    assert compact.returncode == 0, (compact.stdout, compact.stderr)
+    cards = [card for card in compact.stdout.strip().split("\n\n") if card]
+    assert len(cards) == 2, compact.stdout
+    assert "open(path str)" in cards[0] and "std/fs" in cards[0], cards[0]
+    assert all(len(card.encode()) <= 340 for card in cards), [len(c.encode()) for c in cards]
+
+    guide = run(qq, std, "guide", "std", "fz")
+    assert guide.returncode == 2 and "std/fs" in guide.stderr, (guide.stdout, guide.stderr)
+
     for mod_file in ("std/html.qq", "std/bytes.qq"):
         file_doc = run(qq, std, "doc", mod_file)
         assert file_doc.returncode == 0, (mod_file, file_doc.stdout, file_doc.stderr)

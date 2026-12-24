@@ -4,6 +4,13 @@ use crate::lexer::{TokKind, lex_at};
 use crate::span::Span;
 
 impl Parser<'_> {
+    fn nested_empty_arm_has_sibling(&self, open: usize) -> bool {
+        if self.peek(open).kind != TokKind::LBrace || self.peek(open + 1).kind != TokKind::RBrace { return false; }
+        let mut i = open + 2;
+        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Comma | TokKind::Doc(_)) { i += 1; }
+        !matches!(self.peek(i).kind, TokKind::RBrace | TokKind::Dedent | TokKind::Eof)
+    }
+
     pub(super) fn at_inline_catch(&self, mut i: usize) -> bool {
         if self.no_inline_catch || self.pending_eq() || self.peek(i).kind != TokKind::Bang { return false; }
         let first = i;
@@ -16,7 +23,9 @@ impl Parser<'_> {
                 TokKind::Colon => true,
                 TokKind::Newline if i > first || bound => self.format_tail.is_some_and(|(_, at)| at == self.peek(end).span.start as usize),
                 // In a comma-free call, `1 !a|b {3}` can be three arguments.
-                TokKind::LBrace => (i == first || bound || !self.in_call_arg) && !self.in_inline_arm,
+                TokKind::LBrace => (i == first || bound || !self.in_call_arg)
+                    && (!self.in_inline_arm || !self.in_call_arg) && self.peek(end).ws_before
+                    && (!self.in_inline_arm || self.nested_empty_arm_has_sibling(end)),
                 _ => false,
             };
         }
@@ -103,6 +112,10 @@ impl Parser<'_> {
             let tags = self.parse_catch_tags();
             let bind = self.parse_catch_bind();
             let outer = std::mem::replace(&mut self.in_inline_arm, true);
+            if outer && !self.in_call_arg && self.nested_empty_arm_has_sibling(0) {
+                self.diags.error("E010", self.cur().span,
+                    "nested braced error handlers require ':' before '{ ... }' (use '!tag: { ... }')");
+            }
             self.no_inline_catch = true;
             let body = if self.at(&TokKind::Newline) && let Some((tail, at)) = self.format_tail.take() {
                 let tokens = lex_at(start.file, tail, at, self.diags);

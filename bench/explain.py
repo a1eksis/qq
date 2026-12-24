@@ -99,6 +99,24 @@ def check(qq, qqc, wd):
         assert err["code"] == "E010" and "nested handler" not in err["msg"], err
         src.write_text(nested.replace("!a|b { log", "!a|b: { log"))
         assert run(*preview, exe=exe)["ok"]
+        # The T12 void handler needs one actionable nested-brace diagnostic.
+        nested = (
+            "import std/net\n"
+            "_noop() !net uses net:\n fail net\n"
+            "_run(x uint) uint!limit uses net:\n"
+            " if x == 0:\n  fail limit\n"
+            " _ = _noop() !net:\n  0\n x\n"
+            "main() int uses net:\n"
+            " r = _run(1) !limit {\n"
+            "  _ = _noop() !net {}\n"
+            "  0\n }\n int(r)\n"
+        )
+        src.write_text(nested)
+        result = run(*preview, status=1, exe=exe)
+        err, = result["errors"]
+        assert err["code"] == "E010" and "nested braced error handlers" in err["msg"] and not result.get("edits"), result
+        src.write_text(nested.replace("_noop() !net {}", "_noop() !net: {}"))
+        assert run(*preview, exe=exe)["ok"]
         src.write_text(body + ' b.push("x")\n _=s.len\n')
         err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]
         assert err["code"] == "E130" and err["mutation"]["line"] == 4, err

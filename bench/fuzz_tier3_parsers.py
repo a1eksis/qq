@@ -863,6 +863,7 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
         seeds = [
             b'<?xml version="1.0"?><root a="1" b=\'2\'>hello &amp; <![CDATA[<x>]]><br/></root>',
             b'<!-- comment --><ns:doc xmlns:ns="http://a"><item id="1">&#65;&#x42;</item></ns:doc>',
+            b'<?xml version="1.0" encoding="UTF-8" \t\r\n?><root/>',
         ]
         adv = [
             ("deep_nesting_2000", b"<a>" * 2000 + b"</a>" * 2000),

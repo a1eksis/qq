@@ -1,0 +1,37 @@
+import std/toml
+
+_limited(src str,nb,ni uint) bool uses alloc:
+ _=toml.parse(src,nb,ni) !limit: return true !badtoml: return false
+ false
+
+test "TOML byte and item caps preserve exact-boundary documents":
+ for src in ["", "# comment\n \t", "a=1\n", "\"é\"='v'", "a.b.c=1", "[t]\na=1\n[[r]]\nb=2", "a={b=1,c=[1,2,{d='v'}]}"]:
+  full=toml.parse(src)?
+  exact=toml.parse(src,src.len,full.len())?
+  assert(exact.len()==full.len())
+  for i..full.len():
+   assert(exact.kind(i)==full.kind(i)&&exact.line(i)==full.line(i))
+   assert(exact.section(i)==full.section(i)&&exact.key(i)==full.key(i)&&exact.val(i)==full.val(i))
+  if src.len>0: assert(_limited(src,src.len-1,full.len()))
+  if full.len()>0: assert(_limited(src,src.len,full.len()-1))
+ empty=toml.parse("",0,0)?
+ assert(empty.len()==0)
+ wide=toml.parse("a=1",0xffff_ffff_ffff_ffff,0xffff_ffff_ffff_ffff)?
+ assert(wide.len()==1&&(wide.get("","a")??"")=="1")
+
+test "TOML item limits stop before keys and values grow":
+ for src in ["[t]", "[[r]]", "a=1", "a.b.c='value'", "\"unfinished", "a={"]:
+  assert(_limited(src,src.len,0))
+ for src in ["a=1\n[t]", "a=1\n[[r]]", "a=1\nb='value'", "a=1\nb=\"unfinished"]:
+  assert(_limited(src,src.len,1))
+ comments=toml.parse("# only comments\n \t",64,0)?
+ assert(comments.len()==0)
+
+test "TOML byte limits precede UTF-8 validation and syntax failures stay distinct":
+ invalid byte[1]=[0xff]
+ src=invalid[..] as str
+ assert(_limited(src,0,1))
+ for s in [src,"a=", "a=1\na=2", "a=[1,,2]"]:
+  bad=false
+  _=toml.parse(s,s.len,10) !badtoml { bad=true } !limit { assert(false) }
+  assert(bad)

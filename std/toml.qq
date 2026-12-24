@@ -2,9 +2,13 @@
 /// sparse registry indices. Uses an arena `str.Buf` with `(off, len)` spans in
 /// `Doc` so internal reallocation never invalidates stored strings.
 
-import std/map; import std/str; import std/str_scan; import std/unicode; import std/vec
+import std/map; import std/str; import std/str_scan; import std/toml_scalar as scalar; import std/unicode; import std/vec
 
 const TK_TABLE = 1; const TK_ARRAY_TABLE = 2; const TK_KV = 3
+/// Default maximum TOML input length in bytes.
+const DEFAULT_MAX_BYTES uint=16_777_216
+/// Default maximum document item count, including table and array-of-table headers.
+const DEFAULT_MAX_ITEMS uint=1_000_000
 
 struct Item: kind, sec_off, sec_len, key_off, key_len, val_off, val_len, line uint, has_sec bool
 struct Doc: items vec.Vec<Item>, pool str.Buf
@@ -63,80 +67,6 @@ _parse_hex_cp(s str,i,cnt uint) ?uint:
   d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return none
   cp=(cp<<4)|d
  cp
-
-// Strict TOML 1.0 bare scalar validation (bool, i64 dec / u64 radix int, float, RFC 3339 date/time).
-_valid_dec(s str,lead_zero bool) bool:
- if s.len==0||(!lead_zero&&s.len>1&&s[0]=='0'): return false
- prev_u=true
- for c in s { if '0'<=c<='9': prev_u=false elif c=='_' { if prev_u: return false; prev_u=true } else: return false }
- !prev_u
-
-_dig2(s str,o,lo,hi uint) bool:
- if o>s.len||s.len-o<2: return false
- a=s[o]; b=s[o+1]
- '0'<=a<='9'&&'0'<=b<='9'&&lo<=(((a-'0') as uint)*10+((b-'0') as uint))<=hi
-
-_valid_time(t str,tz bool) bool:
- if t.len<8||!_dig2(t,0,0,23)||t[2]!=':'||!_dig2(t,3,0,59)||t[5]!=':'||!_dig2(t,6,0,60): return false
- i=8
- if i<t.len&&t[i]=='.' { i++; fd=i; while i<t.len&&'0'<=t[i]<='9': i++; if i==fd: return false }
- if i==t.len: return true
- if !tz: return false
- if t[i]=='Z'||t[i]=='z': return i+1==t.len
- if i<t.len:
-  tzs=t[i..]
-  if tzs.len==6&&(tzs[0]=='+'||tzs[0]=='-')&&_dig2(tzs,1,0,23)&&tzs[3]==':'&&_dig2(tzs,4,0,59): return true
- false
-
-_days_in_month(y, m uint) uint:
- if m in 4, 6, 9, 11: 30
- elif m == 2: if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0): 29 else: 28
- else: 31
-
-_valid_bare_slow(v str) bool:
- n=v.len; if n==0: return false
- if n>=3&&v[0]=='0'&&(v[1] in 'x','o','b'):
-  base=if v[1]=='x': 16 elif v[1]=='o': 8 else: 2
-  lim=0x7fff_ffff_ffff_ffff; lq=lim/base; lr=lim%base; u=0; pu=true
-  for c in v[2..]:
-   if c=='_' { if pu: return false; pu=true; continue }
-   d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return false
-   if d>=base||u>lq||(u==lq&&d>lr): return false
-   u=u*base+d; pu=false
-  return !pu
- if n>=10&&v[4]=='-'&&v[7]=='-':
-  y=0
-  for k..4 { if v[k]<'0'||v[k]>'9': return false; y=y*10+((v[k]-'0') as uint) }
-  if !_dig2(v,5,1,12): return false
-  mo=((v[5]-'0') as uint)*10+((v[6]-'0') as uint)
-  if !_dig2(v,8,1,_days_in_month(y,mo)): return false
-  return if n==10: true elif v[10] in 'T','t',' ': _valid_time(v[11..],true) else: false
- if n>=8&&v[2]==':': return _valid_time(v,false)
- neg=v[0]=='-'; r=v[(if v[0]=='+'||neg: 1 else: 0)..]
- if r.len==0: return false
- if r=="inf"||r=="nan": return true
- dp=str.index_of_byte(r,'.') ?? r.len
- ep=if x=str.index_of_byte(r,'e'): x elif y=str.index_of_byte(r,'E'): y else: r.len
- if dp<r.len||ep<r.len:
-  ie=if dp<ep: dp else: ep
-  if !_valid_dec(r[..ie],false): return false
-  if dp<r.len { if ep<=dp+1||!_valid_dec(r[dp+1..ep],true): return false }
-  if ep<r.len { es=ep+1; if es<r.len&&(r[es]=='+'||r[es]=='-'): es++; if !_valid_dec(r[es..],true): return false }
-  return true
- if !_valid_dec(r,false): return false
- lim=if neg: 0x8000_0000_0000_0000 else: 0x7fff_ffff_ffff_ffff
- lq=lim/10; lr=lim%10; u=0
- for c in r { if c=='_': continue; d=(c-'0') as uint; if u>lq||(u==lq&&d>lr): return false; u=u*10+d }
- true
-
-_valid_bare(v str) bool:
- n=v.len; if n==0: return false
- c0=v[0]
- if c0=='t': return v=="true"
- if c0=='f': return v=="false"
- if '0'<=c0<='9'&&n<=18&&(n==1||c0!='0'):
-  ok=true; for c in v { if c<'0'||c>'9' { ok=false; break } }; if ok: return true
- _valid_bare_slow(v)
 
 const _COPY=1; const _BORROW=2; const _SKIP=3
 struct _Span: off,len uint, borrowed bool
@@ -247,10 +177,10 @@ _scan_bare_in_group(s str,start uint) uint:
   if i>=n: break
   b=s[i]
   // Only an hour prefix can extend a date past a space. A colon may belong to a comment or the next item.
-  if b==' '&&i-start==10&&n-i>3&&s[i+3]==':'&&_dig2(s,i+1,0,23) { i++; continue }
+  if b==' '&&i-start==10&&n-i>3&&s[i+3]==':'&&scalar.dig2(s,i+1,0,23) { i++; continue }
   if b in ',','}',']','#','\r','\n',' ','\t': break
   return start
- if i==start||!_valid_bare(s[start..i]): return start
+ if i==start||!scalar.valid_bare(s[start..i]): return start
  i
 
 _scan_arr(s str,p,ln *uint,pool *str.Buf,depth uint) bool uses alloc:
@@ -303,60 +233,71 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
  if mode==_SKIP: pool.truncate(saved)
  *p=cur+1; true
 
-_parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
+struct _UnboundedItems:
+struct _BoundedItems: marker bool
+_parse_into<L>(src str,items *vec.Vec<Item>,pool *str.Buf,max_items uint)!badtoml|limit uses alloc:
  pos=0; ln=1; cur_so=0; cur_sl=0; section=0; sn=src.len
  joined=str.buf_new(); plim=if sn<=0x1fff_ffff_ffff_f000: sn*4+4096 else: sn
- kest=sn>>5; if kest>4096: kest=4096
+ kest=sn>>5; kest min=4096; kest min=max_items
  keys=_keys(map.mix_seed(src)); if kest>=16 { keys.ids.reserve(kest); keys.parts.reserve(kest) }
  while true:
   before=ln
-  if !_skip_ws_nl(src,&pos,&ln): return false
-  if pos>=sn: return true
-  if items.len>0&&ln==before: return false
+  if !_skip_ws_nl(src,&pos,&ln): fail badtoml
+  if pos>=sn: return
+  if items.len>0&&ln==before: fail badtoml
+  if L.size>0:
+   if max_items==0: fail limit
+   max_items--
   start_ln=ln; start=pool.len
   if src[pos]=='[':
    pos++; arr=pos<sn&&src[pos]=='['; if arr: pos++
    _skip_hws(src,&pos); kind=if arr: TK_ARRAY_TABLE else: TK_TABLE
-   section=keys._read(src,&pos,pool,0,kind) else return false
-   if pos>=sn||src[pos]!=']': return false
-   pos++; if arr { if pos>=sn||src[pos]!=']': return false; pos++ }
+   section=keys._read(src,&pos,pool,0,kind) else fail badtoml
+   if pos>=sn||src[pos]!=']': fail badtoml
+   pos++; if arr { if pos>=sn||src[pos]!=']': fail badtoml; pos++ }
    cur_so=start; cur_sl=pool.len-start
    items.push(Item{=kind sec_off=start sec_len=cur_sl line=start_ln has_sec=true})
   else:
-   id=keys._read(src,&pos,pool,section,TK_KV) else return false
-   if pos>=sn||src[pos]!='=': return false
-   pos++; _skip_hws(src,&pos); if pos>=sn: return false
+   id=keys._read(src,&pos,pool,section,TK_KV) else fail badtoml
+   if pos>=sn||src[pos]!='=': fail badtoml
+   pos++; _skip_hws(src,&pos); if pos>=sn: fail badtoml
    vc=src[pos]; k=*keys._ref(id-1); iso=cur_so; isl=cur_sl
    if k.parent!=section:
     if section==0 { iso=start; isl=k.off-start-1 }
     else:
      parent=keys._ref(k.parent-1); iso=parent.joined; isl=cur_sl+(k.off-start)
      if iso==0:
-      if isl>plim||pool.len>plim-isl: return false
+      if isl>plim||pool.len>plim-isl: fail badtoml
       ps=pool.as_str(); joined.clear()
       joined.push(ps[cur_so..cur_so+cur_sl]); joined.push_byte('.'); joined.push(ps[start..k.off-1])
       iso=pool.len; parent.joined=iso; pool.push(joined)
    vo=pool.len
-   if vc=='"'||vc=='\'': _=_read_str(src,&pos,pool,_COPY) else return false
-   elif vc=='[' { vs=pos; if !_scan_arr(src,&pos,&ln,pool,0): return false; pool.push(src[vs..pos]) }
-   elif vc=='{' { vs=pos; if !_group(src,&pos,&ln,pool,0,none): return false; pool.push(src[vs..pos]) }
+   if vc=='"'||vc=='\'': _=_read_str(src,&pos,pool,_COPY) else fail badtoml
+   elif vc=='[' { vs=pos; if !_scan_arr(src,&pos,&ln,pool,0): fail badtoml; pool.push(src[vs..pos]) }
+   elif vc=='{' { vs=pos; if !_group(src,&pos,&ln,pool,0,none): fail badtoml; pool.push(src[vs..pos]) }
    else:
     vs=pos; while pos<sn&&(_CH[src[pos] as uint]&8)!=0: pos++
-    if pos<sn&&src[pos]!='\n'&&src[pos]!='\r'&&src[pos]!='#': return false
+    if pos<sn&&src[pos]!='\n'&&src[pos]!='\r'&&src[pos]!='#': fail badtoml
     raw_v=src[vs..pos]; ve=raw_v.len; while ve>0&&_is_hws(raw_v[ve-1]): ve--
-    if ve==0||!_valid_bare(raw_v[..ve]): return false
+    if ve==0||!scalar.valid_bare(raw_v[..ve]): fail badtoml
     pool.push(raw_v[..ve])
    items.push(Item{kind=TK_KV sec_off=iso sec_len=isl key_off=k.off key_len=k.len val_off=vo val_len=pool.len-vo line=start_ln has_sec=(k.parent!=0)})
- true
 
 /// Parses `src` with single-line strings and up to 64 nested arrays/inline tables.
 /// Bare scalars are validated per TOML 1.0 and stored as raw text.
-parse(src str) Doc!badtoml uses alloc:
+/// Defaults cap input at 16 MiB and stored items at one million.
+/// Each table header or document key-value entry counts once. Dotted components and nested value entries add no items.
+/// A zero item cap allows only whitespace/comments. A zero byte cap allows only empty input.
+/// Exceeding a cap fails `limit`. Byte limits are checked before UTF-8 validation or input-sized allocation.
+parse(src str,max_bytes uint=DEFAULT_MAX_BYTES,max_items uint=DEFAULT_MAX_ITEMS) Doc!badtoml|limit uses alloc:
+ if src.len>max_bytes: fail limit
  str.is_utf8(src) else badtoml
  est=src.len>>5; if est<16 { est=16 } elif est>8192 { est=8192 }
- pcap=if src.len<64: 64 elif src.len>65536: 65536 else: src.len
+ est min=max_items
+ pcap=if max_items==0: 0 elif src.len<64: 64 elif src.len>65536: 65536 else: src.len
  items=vec.with_cap<Item>(est); pool=str.buf_with_cap(pcap)
- _parse_into(src,&items,&pool) else badtoml
+ // Every document item consumes at least one source byte.
+ if src.len<=max_items: _parse_into<_UnboundedItems>(src,&items,&pool,max_items)? else: _parse_into<_BoundedItems>(src,&items,&pool,max_items)?
  Doc{=items pool}
 
 /// Returned text borrows the input or pool. Keep both intact while using the result.
@@ -409,7 +350,7 @@ parse_inline_table(raw str,out *vec.Vec<Kv>,pool *str.Buf)!badtoml uses alloc:
  str.is_utf8(raw) else badtoml
  pool_s=pool.len; _tbl_into(raw,out,pool) else { pool.truncate(pool_s); fail badtoml }
 
-_is_bad(s str) bool { d=parse(s) !badtoml: return true; false }
+_is_bad(s str) bool { d=parse(s) !badtoml: return true !limit: return false; false }
 
 test "toml manifest, lockfile, arrays, inline tables, and errors":
  src="# qq.toml\nname = \"qqc\"\nversion = '0.2.0' # lit\nport = 8080\nok = true\nmsg = \"hi\\n#notcomment\\t\\\"q\\\"\"\n\n[deps]\nhttp = { ver = \"1.0.0\", path = \"../x\", opt = true }\n\"quoted.k\" = \"v\"\n\n[[pkg]]\nname = \"net\"\ntags = [\"a\", \"b\\nc\", 'd',]\n"

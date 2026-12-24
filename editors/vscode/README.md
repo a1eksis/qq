@@ -1,6 +1,6 @@
 # qq for VS Code
 
-Open a `.qq` file for syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp`. Completion, signature help, Go to Definition, Find All References, Rename Symbol, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
+Opening a `.qq` file activates the extension (`onLanguage:qq`). You get syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp` and sends incremental edits. Completion, signature help, Go to Definition, Find All References, Rename Symbol, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
 
 ## Install
 

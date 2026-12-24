@@ -63,6 +63,6 @@ The [compiler](selfhost/src/) is written in qq and builds itself. It [targets](S
 
 qq is experimental. [See what’s stable](STABILITY.md#surface-classification-matrix) and pin the compiler and standard library to the same revision.
 
-[VS Code](editors/vscode/README.md) · [Language reference](SPEC.md) · [Build and test](CONTRIBUTING.md) · [Examples](examples/) · [Benchmarks](bench/README.md) · [Security](.github/SECURITY.md) · [Threat model](THREAT_MODEL.md)
+[VS Code](editors/vscode/README.md) · [Tree-sitter](editors/tree-sitter-qq/) · [Language reference](SPEC.md) · [Build and test](CONTRIBUTING.md) · [Examples](examples/) · [Benchmarks](bench/README.md) · [Security](.github/SECURITY.md) · [Threat model](THREAT_MODEL.md)
 
 Copyright 2026 The qq contributors. Licensed under the [Apache License, Version 2.0](LICENSE).

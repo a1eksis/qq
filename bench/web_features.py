@@ -251,6 +251,7 @@ import vm from 'node:vm';
 const calls = [];
 const gl = {uniform4fv: (_, ...args) => calls.push(args), vertexAttrib4fv: (...args) => calls.push(args), getError: () => 0};
 gl.getBufferSubData = (target, src, dst, start = 0) => calls.push([dst, start]);
+gl.readPixels = (...args) => calls.push(args[6]);
 gl.texImage2D = gl.texSubImage2D = (...args) => calls.push(args[8]);
 const brands = new WeakSet();
 class OffscreenCanvas {
@@ -302,6 +303,9 @@ globalThis.OffscreenCanvas = savedOffscreen;
 const send = (p, n) => env.webgl_uniform4fv(id, 0, p, n);
 const attrib = (p, n) => env.webgl_vertex_attrib4fv(id, 0, p, n);
 const image = (kind, p, n) => env.webgl_tex_image_2d(id, 3553, 0, kind === 5126 ? 34836 : 32856, 1, 1, 0, 6408, kind, p, n);
+env.webgl_read_pixels(id, 0, 0, 1, 1, 6408, 36269, 32, 8);
+const packed = calls.pop();
+assert(packed instanceof Uint32Array && packed.buffer === mem.buffer && packed.byteOffset === 32 && packed.byteLength === 8);
 for (const pages of [0, 1, 0]) {
   mem.grow(pages);
   const end = mem.buffer.byteLength;

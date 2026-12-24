@@ -57,19 +57,20 @@ read_stdin_into(out *str.Buf, max_bytes uint = 64 * 1024 * 1024) uint!read uses 
 
 // Read directly into spare capacity. When full, probe EOF before growing the buffer.
 pkg fill_fd(fd uint, out *str.Buf, max_bytes uint) uint!read uses io alloc:
+ start = out.len
  while out.len < max_bytes:
   rem = max_bytes - out.len
   if out.len < out.cap:
    avail = out.cap - out.len
    want = if rem < avail: rem else: avail
    trust:
-    n = read_bytes_fd(fd, out.ptr[out.len..out.len + want]) !read { out.clear(); fail read }
+    n = read_bytes_fd(fd, out.ptr[out.len..out.len + want]) !read { out.truncate(start); fail read }
     if n == 0: break
     out.len += n
   else:
    tmp byte[4096]
    want = if rem < tmp.len: rem else: tmp.len
-   n = read_bytes_fd(fd, tmp[..want]) !read { out.clear(); fail read }
+   n = read_bytes_fd(fd, tmp[..want]) !read { out.truncate(start); fail read }
    if n == 0: break
    out.push(tmp[..n] as str)
  out.len

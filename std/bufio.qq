@@ -149,7 +149,20 @@ Reader.read_line(max_bytes uint = 1048576) ?str.Buf!read|toolong uses io alloc:
 Reader.read_exact_into(n uint, out *str.Buf)!read|eof uses io alloc:
  start = out.len; rem = n
  while rem > 0:
-  if _pos == _end && !_refill_for(out, start)? { out.truncate(start); fail eof }
+  if _pos == _end:
+   // Read whole refills into available capacity. Keep read-ahead for the tail.
+   if rem >= _buf.len && _buf.len > 0 && !_eof && rem <= out.cap - out.len && _has_stream():
+    fd = 0
+    if !_stdin:
+     if !_file[0].open || _file[0].fd < 0 { out.truncate(start); fail read }
+     fd = _file[0].fd as uint
+    count = rem - rem % _buf.len
+    end = out.len + count
+    got = io.fill_fd(fd, out, end) !read { out.truncate(start); fail read }
+    if got < end { _eof = true; out.truncate(start); fail eof }
+    rem -= count
+    continue
+   if !_refill_for(out, start)? { out.truncate(start); fail eof }
   chunk = _buffer()[_pos..]
   take = if chunk.len < rem: chunk.len else: rem
   out.push(chunk[..take])
@@ -332,6 +345,16 @@ test "bufio fs.File round-trip with tiny 3-byte refill, split CRLF, and zero-all
   line.clear(); assert(rf.read_line_into(&line)? && line.as_str() == "no_nl_tail")
   line.clear(); assert(!rf.read_line_into(&line)? && rf.eof())
   assert(line.cap == cap0)
+ // Drain the pending prefix, bypass full refills, then roll back a short read.
+ if true:
+  rf = reader_file(fs.open(p)?, 3)
+  out = str.buf_with_cap(64); out.push("tag:")
+  assert(rf.read_byte()? == 'a')
+  rf.read_exact_into(12, &out)?
+  assert(out.as_str() == "tag:b\r\ncde\r\n0123" && rf.buffered() == 2)
+  short = false
+  rf.read_exact_into(21, &out) !eof { short = true } !read { assert(false) }
+  assert(short && rf.eof() && out.as_str() == "tag:b\r\ncde\r\n0123")
  // Empty file & direct read().
  ep = f"{td.as_str()}/empty.txt"
  fs.write_all(ep.as_str(), "")?

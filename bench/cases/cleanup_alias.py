@@ -503,3 +503,47 @@ main() uses state:
  assert(trace==1234567809 && count==10)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]
+
+_BOX = """import std/box
+import std/str
+struct Reader: p *str.Buf
+struct Shelf: item Reader
+"""
+CASES += [
+    Case("drop_box_nested_reader", "temporal", "run", "pass", _BOX + """Reader.close(): assert(p.as_str()=="x")
+main() uses alloc:
+ b=str.buf_from("x")
+ if true:
+  x=box.new(box.new(b.as_str()))
+  assert(x.as_ref().get()=="x")
+  y=box.new(box.new(Shelf{Reader{&b}}))
+ b.push("!")
+ assert(b.as_str()=="x!")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("drop_box_nested_close", "temporal", "check", "err:E123", _BOX + """Reader.close() uses alloc: p.close()
+read() uses alloc:
+ b=str.buf_from("x")
+ y=box.new(box.new(Shelf{Reader{&b}}))
+""", must_contain=("borrowed owner 'b'",), selfhost_strict=True),
+    Case("drop_box_nested_stale", "temporal", "check", "err:E130", _BOX + """struct View: s str
+read() uses alloc:
+ b=str.buf_from("x")
+ x=box.new(box.new(View{""}))
+ x.as_mut().as_mut().s=b.as_str()
+ b.push("!")
+ _=x.as_ref().as_ref().s.len
+""", must_contain=("use of 'x' invalidated by mutation of 'b'",), selfhost_strict=True),
+]
+
+# Callees follow their callers, so 64 passes in source order cannot reach Reader.
+CASES.append(Case(
+    "depth_drop_borrow_close", "temporal", "check", "err:E123", """struct Leaf: n uint
+Leaf.close(): n=0
+struct Reader: p *Leaf
+Reader.close(): forward0(p)
+read():
+ b=Leaf{7}
+ y=Reader{&b}
+""" + "".join(f"forward{i}(p *Leaf): forward{i+1}(p)\n" for i in range(72))
+    + "forward72(p *Leaf): p.close()\n", must_contain=("borrowed owner 'b'",), selfhost_strict=True,
+))

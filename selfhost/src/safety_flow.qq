@@ -89,6 +89,12 @@ eval_fn(indirect_close bool, fl *FlowCtx, fi uint, is_esc bool, need_za, need_zd
  _=stmts_flow(fl, f_bs, f_bn, true)
  if sm.fns[fi].erased_helper && f_recv!=NO: fl.mut_p|=1
  if uninit_drop { fl.close &= ~1; fl.ret_close &= ~1 }
+ // Box owns its pointee. Only the element's cleanup can close a borrow.
+ if ic != 0 && (fl.close_p & 1) != 0 && f_recv < ns && sm.structs[f_recv].module == sm.fns[fi].module:
+  rt = sm.recv_ty(f_recv)
+  elem = safety_flags.box_elem(sm, rt)
+  child = drop_plan.known_close_fn(sm, elem)
+  if child < fl.sum.closes_ptr.len: fl.close_p &= ~1 | fl.sum.closes_ptr[child]
  csw = safety_flags.cell_method_elem(sm, fi, "Cell", "swap")
  cet = if csw != NO: csw elif safety_flags.is_cell_method(sm, fi, "set"): safety_flags.cell_method_elem(sm, fi, "Cell", "set") else: safety_flags.cell_method_elem(sm, fi, "Cell", "replace")
  if cet != NO:

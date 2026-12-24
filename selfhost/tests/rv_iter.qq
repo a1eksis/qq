@@ -1,0 +1,26 @@
+import ast; import lex; import prs; import chk; import rv64_gen; import rv64_asm; import std/bytes
+
+// A scalar fold needs one element load and no stores inside the backedge.
+test "RV64 slice iteration keeps its cursor and count in registers":
+ src="sum(xs const []uint) uint { n=0; for x in xs { n+=x }; n }"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="iter.qq" =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"iter",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ use out=rv64_gen.emit_raw_ex(&sm,0,true,false)
+ assert(out.ok)
+ code=out.data.as_str(); found=false
+ for i..code.len/4:
+  w=bytes.read_u32_le(code,i*4)
+  if (w&0x7f)!=0x63 || rv64_asm.imm_b(w)>=0: continue
+  start=i-((-rv64_asm.imm_b(w)) as uint)/4
+  loads=0
+  for j in start..i:
+   op=bytes.read_u32_le(code,j*4)&0x7f
+   if op==3: loads++
+   assert(op!=0x23)
+  assert(loads==1)
+  found=true
+ assert(found)

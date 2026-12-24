@@ -229,12 +229,20 @@ _scan_stmts(g *RGen, sc *Scan, s, n, depth uint) uses alloc:
    // The iterable is copied once. Each element is copied with the index live.
    _scan_e(g, sc, st.a, depth); _big_call(g, sc, g.sm.einfo[st.a].ty)
    sc.pt++; lp_s = sc.pt
+   pair = NO
    if st.flag: _rec(g, sc, si.var2_id, T_U64, wi * 2)
+   elif g.a.rv64 && g.release && sc.track && !sc.in_defer && g.sm.tys[g.sm.einfo[st.a].ty].kind != K_ARRAY && fits12(g.sm.ty_size(si.var_ty) as int):
+    // Low-priority virtual locals hold the cursor and remaining element count.
+    pair = g.loc_ty.len; g.iter_slot.grow_fill(si.var_id + 1, NO); g.iter_slot[si.var_id] = pair
+    // NO leaves spills to the existing iterator fallback.
+    _rec(g, sc, pair, NO, 2); _rec(g, sc, pair + 1, NO, 2)
    _big_call(g, sc, si.var_ty)
    _rec(g, sc, si.var_id, si.var_ty, wi); sc.pt++
    if st.b != NO: _scan_e(g, sc, st.b, depth + 1)
    _scan_invs(g, sc, st, depth + 1); _scan_stmts(g, sc, st.c, st.d, depth + 1)
-   sc.pt++; if st.flag { _touch(g, sc, si.var2_id, 0) }; if !g.release && st.f > 0 { _touch(g, sc, si.var_id, 0) }; _ext_loop(g, sc, lp_s, sc.pt)
+   sc.pt++
+   if pair != NO { _touch(g, sc, pair, 0); _touch(g, sc, pair + 1, 0) }
+   if st.flag { _touch(g, sc, si.var2_id, 0) }; if !g.release && st.f > 0 { _touch(g, sc, si.var_id, 0) }; _ext_loop(g, sc, lp_s, sc.pt)
   elif k == SK_MATCH: _scan_match(g, sc, st.a, st.b, st.c, depth)
   elif k == SK_TRUST: _scan_stmts(g, sc, st.a, st.b, depth)
   elif k == SK_DEFER { sc.has_cl = true; sv = sc.in_defer; sc.in_defer = true; _scan_stmts(g, sc, st.a, st.b, depth); sc.in_defer = sv }
@@ -253,7 +261,7 @@ _color_fn(g *RGen, f *FnInfo, sc *Scan, hs bool) uses alloc:
  if f.recv != NO && !sc.self_nopin && sc.self_wt > min_w: g.loc_off.push(n)
  sret_sh = if hs: 1 else: 0; self_sh = sret_sh + (if f.recv != NO: 1 else: 0)
  reg_alloc.prioritize(&g.loc_off, &g.loc_wt, sc.self_wt)
- pinned = 0; used_all = 0
+ pinned = 0; used_all = 0; second = NO
  for ci..g.loc_off.len:
   best = g.loc_off[ci]
   bs, be, used = reg_alloc.conflicts(g, sc, best, pinned)
@@ -266,11 +274,16 @@ _color_fn(g *RGen, f *FnInfo, sc *Scan, hs bool) uses alloc:
      for i..best { if is_i64(g.sm, g.sm.fparams[f.par_s + i].ty): slot++ }
     if slot < 8: pref = A0 + slot
    got = reg_alloc.pick(lf_pool[..lf_n], used, pref)
-  if got == 0:
-   got = reg_alloc.pick(cs_pool[..], used)
-   if got != 0:
-    for ci..11 { if cs_pool[ci] == got && ci + 1 > max_cs: max_cs = ci + 1 }
+  if got == 0: got = reg_alloc.pick(cs_pool[..], used)
   if got == 0: continue
+  if best < n && g.loc_ty[best] == NO:
+   // Equal-weight pairs have identical intervals. Never save a register for half a pair.
+   if best == second { if g.loc_reg[best - 1] == 0: continue }
+   else:
+    second = best + 1; rest = used | (1 << got)
+    if reg_alloc.pick(cs_pool[..], rest) == 0 && (!no_call || reg_alloc.pick(lf_pool[..lf_n], rest) == 0): continue
+  if is_callee_saved(got):
+   for ci..11 { if cs_pool[ci] == got && ci + 1 > max_cs: max_cs = ci + 1 }
   if best < n: g.loc_reg[best] = got else: g.self_reg = got
   g.loc_off[pinned] = best; pinned++
   used_all |= 1 << got
@@ -308,7 +321,7 @@ plan_fn(g *RGen, fid uint) bool uses alloc mem:
  if g.con.has_ens(fid, f.ens_n, g.release, g.unchecked) { sc.pt++; for i..f.ens_n { if g.con.need_ens(fid, i, g.release, g.unchecked): _scan_e(g, &sc, g.sm.ctx.ids[f.ens_s + i], 0) } }
  for i..g.loc_ty.len:
   g.loc_reg.push(0); ty = g.loc_ty[i]
-  if g.loc_nopin[i] == 0 && (!is_scalar(g.sm, ty) || g.sm.ty_size(ty) == 0 || (!g.a.rv64 && is_i64(g.sm, ty))): g.loc_nopin[i] = 2
+  if ty != NO && g.loc_nopin[i] == 0 && (!is_scalar(g.sm, ty) || g.sm.ty_size(ty) == 0 || (!g.a.rv64 && is_i64(g.sm, ty))): g.loc_nopin[i] = 2
  g.has_frame_temp = sc.has_frame_temp
  _color_fn(g, &f, &sc, hs)
  alloc_locals_ex(g, hs, f.recv != NO); hs

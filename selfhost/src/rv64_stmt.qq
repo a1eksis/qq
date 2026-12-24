@@ -323,8 +323,27 @@ rv64_opt_mut(sm *Sema, lid uint, st Stmt, release bool) bool:
  if !release && st.f > 0: return true
  (st.filter != NO && rv_reg.has_blk_expr(sm, st.filter)) || rv_reg.loc_mutated_in_stmts(sm, lid, st.c, st.d)
 
+_iter_value(g *RGen, si StmtInfo, addr, esz uint):
+ if is_scalar(g.sm, si.var_ty) { ld_sc_addr(g, A0, addr, si.var_ty); st_loc(g, si.var_id, si.var_ty) }
+ else { fp_addr(g, T0, g.loc_off[si.var_id]); emit_copy(g, T0, addr, esz) }
+
 _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]
+ esz = g.sm.ty_size(si.var_ty)
+ pair = if si.var_id < g.iter_slot.len: g.iter_slot[si.var_id] else: NO
+ if pair != NO && g.loc_reg[pair] != 0 && g.loc_reg[pair + 1] != 0:
+  ptr = g.loc_reg[pair]; left = g.loc_reg[pair + 1]
+  // Snapshot the descriptor before executing a filter or loop body.
+  if ity.kind == K_PTR || g.sm.ctx.exprs[st.a].kind == EK_IDENT:
+   rv64_expr.emit_val(g, st.a, 0); ld_fat_pair(&g.a, ptr, left, A0)
+  else:
+   slot = alloc_tmp_ty(g, it_ty); rv64_expr.emit_val(g, st.a, slot)
+   ld_w_fp(g, ptr, slot); ld_w_fp(g, left, slot - 8)
+  done = g.a.b_fwd(BR_EQ, left, ZERO); top = g.a.loop_top()
+  _iter_value(g, si, ptr, esz); _emit_for_body(g, st, st.b)
+  if esz != 0: g.a.addi(ptr, ptr, esz as int)
+  g.a.addi(left, left, -1); g.a.b_pos(BR_NE, left, ZERO, top)
+  g.a.patch_j_here(done); pop_loop(g); return
  islot = if ity.kind == K_PTR: alloc_tmp(g, 16, 8) else: alloc_tmp_ty(g, it_ty)
  if ity.kind == K_PTR { rv64_expr.emit_val(g, st.a, 0); ld_fat_pair(&g.a, T0, T1, A0); st_w_fp(g, T0, islot); st_w_fp(g, T1, islot - 8) }
  else: rv64_expr.emit_val(g, st.a, islot)
@@ -336,7 +355,6 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  g.a.li(ir, 0)
  if pinned == 0: st_w_fp(g, ZERO, ioff)
  // A hidden fixed-array index can count bytes. Visible indices always count elements.
- esz = g.sm.ty_size(si.var_ty)
  step = if fixed && !st.flag && esz > 1 && fits12(esz as int): esz else: 1
  // The backedge reuses the incremented index. Only dynamic lengths need an entry test.
  j_end = NO
@@ -345,8 +363,7 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  g.a.mv(A0, ir)
  if fixed: fp_addr(g, T0, islot) else: ld_w_fp(g, T0, islot)
  emit_scale_add(&g.a, A0, T0, if step == 1: esz else: 1)
- if is_scalar(g.sm, si.var_ty) { ld_sc_addr(g, A0, A0, si.var_ty); st_loc(g, si.var_id, si.var_ty) }
- else { fp_addr(g, T0, g.loc_off[si.var_id]); emit_copy(g, T0, A0, esz) }
+ _iter_value(g, si, A0, esz)
  _emit_for_body(g, st, st.b)
  if pinned == 0: ld_w_fp(g, ir, ioff)
  g.a.addi(ir, ir, step as int)

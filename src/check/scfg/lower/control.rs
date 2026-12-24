@@ -68,7 +68,7 @@ impl<'a> Walker<'a> {
         let val = self.expr_value(scrut);
         let join = self.cfg.new_block();
         while let Some((body, pattern)) = arms.next() {
-            let scope = self.bindings.len();
+            let mark = self.mark();
             let yes = self.cfg.new_block();
             let no = if !catch && arms.len() == 0 { join } else { self.cfg.new_block() };
             let branch = jump(yes, no).data(SC_NO, val, SC_NO).flag(catch);
@@ -77,14 +77,14 @@ impl<'a> Walker<'a> {
                 Err(s) => self.stmt_op(s, branch),
             }
             self.block = yes;
-            if let Some((pat, span)) = pattern { self.bind_match_arm(pat, span, val); }
+            if let Some((pat, span)) = pattern { self.bind_match_arm(scrut, pat, span, val); }
             self.tail(body, output);
+            self.leave_scope(mark, self.sig.span);
             match site {
                 Ok(e) => self.expr_goto(join, e),
                 Err(s) if !self.closed() => self.goto(join, None, self.stmt_ref(s).1),
                 _ => {}
             }
-            self.bindings.truncate(scope);
             self.block = no;
         }
         // Only the success edge carries the fallible call's result. Each handled error has its own tail.
@@ -95,12 +95,21 @@ impl<'a> Walker<'a> {
         self.block = join;
     }
 
-    fn bind_match_arm(&mut self, pat: &'a Pattern, span: Span, value: u32) {
+    fn bind_match_arm(&mut self, scrut: ExprId, pat: &'a Pattern, span: Span, value: u32) {
         let pat = match pat { Pattern::Or(ps) => ps.first().unwrap_or(pat), _ => pat };
-        if let Pattern::Variant { binds, .. } = pat {
-            for name in binds {
+        if let Pattern::Variant { name: vname, binds, .. } = pat {
+            let owned_fields = match *self.c.types.get(self.c.ty_of(scrut)) {
+                Ty::Enum(eid) => self.c.types.enums[eid.0 as usize].variant_index(vname)
+                    .map(|vi| &self.c.types.enums[eid.0 as usize].variants[vi].fields),
+                _ => None,
+            };
+            for (i, name) in binds.iter().enumerate() {
                 if name == "_" { continue; }
                 let place = self.bind(name);
+                if let Some(ty) = owned_fields.and_then(|fs| fs.get(i)).map(|f| f.1)
+                    && self.facts.owns(ty) {
+                    self.locals.push(Local { place, ty, stmt: StmtId(SC_NO), managed: false });
+                }
                 self.point(None, span, op(SC_COPY).data(place, value, place));
             }
         }

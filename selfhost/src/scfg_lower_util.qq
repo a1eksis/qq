@@ -171,18 +171,29 @@ pkg close_target(w *LowerWalk, eid, arg_s, cal uint) uint uses alloc:
   return source_place(w,ae,w.cfg.values[arg_s])
  cal
 
-pkg bind_match_arm(w *LowerWalk, ar MatchArm, scr uint) uses alloc:
+pkg bind_match_arm(w *LowerWalk, ar MatchArm, scrut_eid, scr uint) uses alloc:
+ owned_enum=scrut_eid<w.sm.einfo.len && w.sm.einfo[scrut_eid].ty<w.sm.tys.len && w.sm.tys[w.sm.einfo[scrut_eid].ty].kind==K_ENUM
  for j..ar.p_n:
   if ar.p_s+j>=w.sm.pinfo.len: continue
   pi=w.sm.pinfo[ar.p_s+j]
   for bi..pi.b_n:
    pb=w.sm.pbinds[pi.b_s+bi]
    if pb.var_id==NO: continue
-   p=mk_root(w,SC_ROOT_LOCAL,pb.var_id,0); record_op(w,SC_COPY,0,NO,w.source.file,ar.line,ar.col,0,p,scr,p,0,0,0,0)
+   p=mk_root(w,SC_ROOT_LOCAL,pb.var_id,0)
+   if owned_enum && is_owns_ty(w.sm,pb.ty): w.locals.push(LocalEntry{place=p ty=pb.ty stmt=NO})
+   record_op(w,SC_COPY,0,NO,w.source.file,ar.line,ar.col,0,p,scr,p,0,0,0,0)
 
-pkg bind_opt(w *LowerWalk, vid, cond_eid, cond_val uint) uses alloc:
+pkg bind_opt(w *LowerWalk, vid, ty, cond_eid, cond_val uint) uses alloc:
  if vid==NO: return
- p=mk_root(w,SC_ROOT_LOCAL,vid,0); expr_op(w,SC_COPY,0,cond_eid,p,cond_val,p,0,0,0,0)
+ p=mk_root(w,SC_ROOT_LOCAL,vid,0)
+ const_b=false
+ if cond_eid<w.sm.ctx.exprs.len:
+  ce=w.sm.ctx.exprs[cond_eid]
+  if (ce.kind==EK_DEREF || ce.kind==EK_FIELD) && ce.a<w.sm.einfo.len:
+   pt=w.sm.einfo[ce.a].ty
+   if pt<w.sm.tys.len && w.sm.tys[pt].kind==K_PTR && w.sm.tys[pt].flag: const_b=true
+ if !const_b && is_owns_ty(w.sm,ty): w.locals.push(LocalEntry{place=p ty=ty stmt=NO})
+ expr_op(w,SC_COPY,0,cond_eid,p,cond_val,p,0,0,0,0)
 
 pkg drop_locals(w *LowerWalk, mark uint, origin, file, line, col, skip_p uint, pop bool=true) uses alloc:
  i=w.locals.len

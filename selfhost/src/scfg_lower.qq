@@ -217,18 +217,20 @@ _if(w *LowerWalk, id, origin, dst, eid uint) uses alloc mem io:
  d=w.sm.ctx.ifs[id]; cond=_expr(w,d.cond)
  yes=new_block(w); no=new_block(w); join=new_block(w)
  expr_op(w,SC_EXIT,SC_BRANCH,origin,NO,cond,NO,0,yes,no,0)
- w.block=yes
- if d.has_bind && id<w.sm.if_var.len: bind_opt(w,w.sm.if_var[id],d.cond,cond)
- _tail_copy(w,d.th_s,d.th_n,dst,eid); if !w.cfg.blocks[w.block].closed: expr_goto(w,join,origin)
+ w.block=yes; dm=w.defers.len; lm=w.locals.len
+ if d.has_bind && id<w.sm.if_var.len: bind_opt(w,w.sm.if_var[id],w.sm.if_ty[id],d.cond,cond)
+ _tail_copy(w,d.th_s,d.th_n,dst,eid); _leave_scope(w,dm,lm)
+ if !w.cfg.blocks[w.block].closed: expr_goto(w,join,origin)
  probe_blk=no
  for i..d.el_n:
   el=w.sm.ctx.elifs[d.el_s+i]; w.block=probe_blk
   nxt=if i+1<d.el_n || d.eb_n>0: new_block(w) else: join
   ec=_expr(w,el.cond); body=new_block(w)
   expr_op(w,SC_EXIT,SC_BRANCH,origin,NO,ec,NO,0,body,nxt,0)
-  w.block=body
-  if el.has_bind && d.el_s+i<w.sm.elif_var.len: bind_opt(w,w.sm.elif_var[d.el_s+i],el.cond,ec)
-  _tail_copy(w,el.b_s,el.b_n,dst,eid); if !w.cfg.blocks[w.block].closed: expr_goto(w,join,origin)
+  w.block=body; dm=w.defers.len; lm=w.locals.len
+  if el.has_bind && d.el_s+i<w.sm.elif_var.len: bind_opt(w,w.sm.elif_var[d.el_s+i],w.sm.elif_ty[d.el_s+i],el.cond,ec)
+  _tail_copy(w,el.b_s,el.b_n,dst,eid); _leave_scope(w,dm,lm)
+  if !w.cfg.blocks[w.block].closed: expr_goto(w,join,origin)
   probe_blk=nxt
  if probe_blk!=join:
   w.block=probe_blk
@@ -243,7 +245,8 @@ _match(w *LowerWalk, scrut,s,n,dst,eid uint, sid uint=NO) uses alloc mem io:
   w.block=probe_blk
   if sid==NO: expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,scr,NO,ar.p_s,body,nxt,0)
   else: stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,scr,NO,ar.p_s,body,nxt,0)
-  w.block=body; bind_match_arm(w,ar,scr); _tail_copy(w,ar.b_s,ar.b_n,dst,eid)
+  w.block=body; dm=w.defers.len; lm=w.locals.len
+  bind_match_arm(w,ar,scrut,scr); _tail_copy(w,ar.b_s,ar.b_n,dst,eid); _leave_scope(w,dm,lm)
   if !w.cfg.blocks[w.block].closed:
    if sid==NO: expr_goto(w,join,eid)
    else { st=w.sm.ctx.stmts[sid]; goto_blk(w,join,NO,st.file,st.line,st.col) }

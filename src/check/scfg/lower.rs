@@ -191,17 +191,17 @@ impl<'a> Walker<'a> {
     }
 
     fn if_else(&mut self, origin: ExprId, parts: IfParts<'a>, output: Option<Tail>) {
-        let scope = self.bindings.len();
         let cond = self.expr_value(parts.cond);
         let yes = self.cfg.new_block();
         let mut no = self.cfg.new_block();
         let join = self.cfg.new_block();
         self.expr_op(origin, jump(yes, no).data(SC_NO, cond, SC_NO));
         self.block = yes;
+        let mark = self.mark();
         self.bind_opt(parts.cond_bind.as_deref(), parts.cond, cond);
         self.tail(parts.then_body, output);
+        self.leave_scope(mark, self.sig.span);
         self.expr_goto(join, origin);
-        self.bindings.truncate(scope);
         for (i, (bind, c, body)) in parts.elifs.iter().enumerate() {
             self.block = no;
             no = if i + 1 < parts.elifs.len() || !parts.else_body.is_empty() { self.cfg.new_block() } else { join };
@@ -209,10 +209,11 @@ impl<'a> Walker<'a> {
             let yes = self.cfg.new_block();
             self.expr_op(origin, jump(yes, no).data(SC_NO, val, SC_NO));
             self.block = yes;
+            let mark = self.mark();
             self.bind_opt(bind.as_deref(), *c, val);
             self.tail(body, output);
+            self.leave_scope(mark, self.sig.span);
             self.expr_goto(join, origin);
-            self.bindings.truncate(scope);
         }
         self.block = no;
         self.tail(parts.else_body, output);
@@ -223,6 +224,12 @@ impl<'a> Walker<'a> {
     fn bind_opt(&mut self, name: Option<&'a str>, id: ExprId, val: u32) {
         if let Some(name) = name {
             let p = self.bind(name);
+            let ty = self.c.types.unwrap_opt(self.c.ty_of(id)).unwrap_or(self.c.ty_of(id));
+            let const_borrow = matches!(*self.expr(id), Expr::Deref(ptr) | Expr::Field { base: ptr, .. }
+                if matches!(self.c.types.get(self.c.ty_of(ptr)), Ty::Ptr { is_const: true, .. }));
+            if !const_borrow && self.facts.owns(ty) {
+                self.locals.push(Local { place: p, ty, stmt: StmtId(SC_NO), managed: false });
+            }
             self.expr_op(id, op(SC_COPY).data(p, val, p));
         }
     }

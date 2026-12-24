@@ -9,23 +9,30 @@ Check `qq --version` against the project’s pinned SDK. Start with the requeste
 
 ## Syntax
 
+Import modules at the top of the file with `import std/fs` or `import std/str as text`. Inside a function, `use f=fs.open(path)?` closes the file on scope exit.
+
 Combine conditions with `&&`, `||` and `!`.
 
 | Task | Write |
 |---|---|
-| Function | `add(x,y uint) uint: x+y`. The last expression returns. Use `return` for an early exit. List effects after the result, as in `f() int!read uses io:`. |
+| Function | Start with the name, as in `add(x,y uint) uint: x+y`. Use `fn(uint) uint` for a function pointer. The last expression returns. Use `return` for an early exit. List effects after the result, as in `f() int!read uses io:`. |
 | Local | `x=1`, then `x+=1`. Locals are mutable. `rc=0` infers `uint`. Use `rc int=0` for signed exit codes. |
 | Numbers | `byte`, `half`, `word`, `uint` are unsigned 8, 16, 32, 64 bits. `int` is signed 64-bit. |
+| Bytes | `'a'`, `'"'`, `'\\'` and `'\n'` are byte literals. `s[i]` reads a byte. |
 | Arrays | `buf byte[32]` declares 32 zero bytes. `xs=[1,2,3]` is a fixed array. For repeated values use `vec.filled<uint>(n,7)` with `uses alloc`. |
-| Flow | `if ok && !done:`, `elif retry:`, `else:`. Loop with `for i..n:` or `for x in xs:`. |
+| Flow | `if ok && !done:`, `elif retry:`, `else:`. Loop with `while i<n:`, `for i..n:` or `for x in xs:`. |
 | Blocks | Indent after `:` or use braces. Inside braces use `if ok { ... }`. A bare `{ ... }` is a record literal. Use `if true { ... }` for a scope. |
 | Types | `struct P: x,y int` and `P{x=1 y=2}`. Top-level names are public. `pkg` limits access to the package and `_name` to the file. |
+| Enum | Declare `enum Cell: empty number(uint)`. Construct `Cell.number(7)`. Read it with `match c { .empty: 0, .number(n): n }`. |
 | Option | `?T` holds a value or `none`. Use `if x=opt:`, `x=opt else return 0` or `opt ?? 0`. |
 | Errors | `uint!bad`, `fail bad`, `f()?` to propagate, `f() !bad: 0` to recover. Inside an outer handler write `f() !bad: { ... }`. Bind the tag string with `!_ as tag:`. |
 
 ## Borrowing and cleanup
 
-- `s str=b` borrows a `str.Buf`. `s=b` moves it. Build strings with `b.push(s)` or `f"{x:08x}"`. Pass `str` and `const []byte` to each other without copying. `bytes` is writable.
+- `s str=b` borrows a `str.Buf`. `s=b` moves it. Use `b.push(s)` or `f"{x:08x}"` with `uses alloc`. Pass `str` and `const []byte` to each other without copying. `bytes` is writable.
+- For `E123` on a field through `*T` or `v.at_mut(i)`, return a new record or reuse the buffer with `p.name.clear()` then `p.name.push(s)`. A method can borrow the whole record until the last use of its view.
+- If `E134` blocks sharing `sync.Chan<T>`, pass each worker its input with `job=par.go(f,arg)?` and collect `job.join()`.
+- For percent escapes use `import std/url` and `b=url.decode(s)?` (`str.Buf!badurl`, `uses alloc`). A literal `+` stays `+`.
 - Read a vector through `v.as_const_slice()` or `v[..]`. Use `v.as_slice()` for writes. Borrow an owner with `v.at(i)` or `v.at_mut(i)`. For a slice use `&xs[i]` after a bounds check, or iterate with `iter.refs(xs)`.
 - Locals drop at scope exit. Move an owning `Buf` or `Vec` field with `.take()`. To replace contents through a slice, mutate the existing buffer. Finish using borrowed views before changing their owner. For `E130` or `E132` inspect `qq ownership NAME --full --json FILE`.
 - Bind `g=lock.lock()` before `p=g.as_mut()`. Finish using `p` before `g.close()`. For shared updates pass a cloned handle to each worker. `with_mut` allows `alloc` in the callback. Use a bound guard for I/O.

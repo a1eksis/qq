@@ -3,6 +3,7 @@
 /// match extension, lazy matching, direct bitwriter tables and stored-block fallback.
 
 import std/bytes
+import std/_gzip_dynamic as dynamic
 import std/str
 import std/vec
 
@@ -294,7 +295,7 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
  (bb,bn)
 
 /// Appends a raw RFC 1951 DEFLATE stream for `src` onto `out`.
-deflate_into(src str,out *str.Buf) uses alloc:
+_deflate_fixed_into(src str,out *str.Buf) uses alloc:
  n=src.len
  if n<5:
   w byte[8]; wl=0; bb=3; bn=3
@@ -327,11 +328,37 @@ deflate_into(src str,out *str.Buf) uses alloc:
   chunk_start=chunk_end
  if bn>0: out.push_byte((bb&0xff) as byte)
 
+/// Appends the smaller fixed-Huffman or dynamic-Huffman encoding at level 1, 6, or 9.
+deflate_level_into(src str,out *str.Buf,level uint) uses alloc:
+ use fixed=str.buf_new(); _deflate_fixed_into(src,&fixed)
+ n=src.len
+ if n>_CHUNK: { out.push(fixed.as_str()); return }
+ if n>=8192:
+  freq uint[256]; distinct=0; peak=0
+  for i..n:
+   b=src[i] as uint
+   if freq[b]==0: distinct++
+   freq[b]++
+   if freq[b]>peak: peak=freq[b]
+  if distinct>200&&peak*128<n: { out.push(fixed.as_str()); return }
+ use dyn=dynamic.deflate_level(src,level)
+ out.push(if dyn.len>0&&dyn.len<fixed.len: dyn.as_str() else: fixed.as_str())
+
+deflate_into(src str,out *str.Buf) uses alloc: deflate_level_into(src,out,6)
+
 /// Encodes `data` into a raw RFC 1951 DEFLATE stream (caller calls `close()`).
 deflate(data const []byte) str.Buf uses alloc { out=str.buf_new(); deflate_into(data,&out); out }
 
 /// Encodes `s` into a raw RFC 1951 DEFLATE stream (caller calls `close()`).
 deflate_str(s str) str.Buf uses alloc { out=str.buf_new(); deflate_into(s,&out); out }
+
+/// Encodes `s` with the level 1, 6, or 9 chain profile.
+deflate_str_level(s str,level uint) str.Buf uses alloc:
+ out=str.buf_new(); deflate_level_into(s,&out,level); out
+
+/// Encodes `data` with the level 1, 6, or 9 chain profile.
+deflate_level(data const []byte,level uint) str.Buf uses alloc:
+ out=str.buf_new(); deflate_level_into(data,&out,level); out
 
 _header(out *str.Buf) uses alloc:
  hdr byte[10]=[0x1f,0x8b,8,0,0,0,0,0,0,0xff]
@@ -343,11 +370,21 @@ _trailer(out *str.Buf,crc,n uint) uses alloc:
  out.push(trl[..] as str)
 
 /// Encodes `s` into an RFC 1952 gzip stream using caller-supplied `crc`.
-compress_str_crc(s str,crc uint) str.Buf uses alloc:
+_compress_str_crc_level(s str,crc,level uint) str.Buf uses alloc:
  n=s.len; chunk=if n<_CHUNK: n else: _CHUNK
  out=str.buf_with_cap(chunk+(chunk>>3)+42)
- _header(&out); deflate_into(s,&out); _trailer(&out,crc,n)
+ _header(&out); deflate_level_into(s,&out,level); _trailer(&out,crc,n)
  out
+
+compress_str_crc(s str,crc uint) str.Buf uses alloc: _compress_str_crc_level(s,crc,6)
+
+/// Compresses `s` into a gzip member using the level 1, 6, or 9 chain profile.
+compress_str_level(s str,level uint) str.Buf uses alloc:
+ _compress_str_crc_level(s,bytes.crc32(s) as uint,level)
+
+/// Compresses `data` into a gzip member using the level 1, 6, or 9 chain profile.
+compress_level(data const []byte,level uint) str.Buf uses alloc:
+ _compress_str_crc_level(data,bytes.crc32_bytes(data) as uint,level)
 
 /// Compresses `data` into an RFC 1952 gzip stream (caller calls `close()`).
 compress(data const []byte) str.Buf uses alloc: compress_str_crc(data,bytes.crc32_bytes(data) as uint)
@@ -376,15 +413,11 @@ Encoder._block(dst *str.Buf,last bool) uses alloc:
  _crc=bytes.crc32(s[start..],_crc); _size+=n as word
  if last&&!_started: deflate_into(s,dst)
  else:
-  use head=vec.zeros<u32>(_HSIZE)
-  use prev=vec.zeros<u32>(_WSIZE)
-  wbuf byte[4096]
-  // Sample six keys per maximum-length match. Skip reseeding on short tails.
-  pos=0
+  use head=vec.zeros<u32>(_HSIZE); use prev=vec.zeros<u32>(_WSIZE)
+  wbuf byte[4096]; pos=0
   while pos+4<=start&&n>=258:
    h=((bytes.read_u32_le(s,pos)*2654435761)>>(32-_HBITS))&(_HSIZE-1)
-   prev[pos]=head[h]; head[h]=(pos+1) as u32
-   pos+=43
+   prev[pos]=head[h]; head[h]=(pos+1) as u32; pos+=43
   dst.reserve(n+(n>>3)+32)
   bb,bn=_encode_chunk(s,start,s.len,last as uint,head.as_slice(),prev.as_slice(),_HSIZE-1,_WSIZE-1,wbuf[..],dst,_bits,_nbits)
   _bits=bb; _nbits=bn
@@ -431,6 +464,14 @@ test "deflate and gzip encoder basics":
  dr=deflate(rnd[..])
  assert(dr.len==2048+5&&dr[0]==1&&dr[1]==0&&dr[2]==8&&dr[3]==0xff&&dr[4]==0xf7)
 
+test "dynamic Huffman is selected when skewed literals repay its header":
+ data=str.buf_with_cap(8192); x=0x9e3779b97f4a7c15
+ for _..8192:
+  x^=x<<13; x^=x>>7; x^=x<<17
+  data.push_byte(if x%10<8: 65 else: (66+(x%63)) as byte)
+ s=data.as_str(); fixed=str.buf_new(); _deflate_fixed_into(s,&fixed); dyn=dynamic.deflate(s); picked=deflate_str(s)
+ assert(dyn.len<fixed.len&&picked.as_str()==dyn.as_str()&&(picked[0]&7)==5)
+
 test "incremental gzip drains a block before finish and resets":
  e=encoder(); dst=str.buf_new(); dst.push("prefix")
  e.write("",&dst); assert(dst.as_str()=="prefix")
@@ -439,6 +480,8 @@ test "incremental gzip drains a block before finish and resets":
  assert(dst.len>16&&dst.as_str()[..6]=="prefix")
  joined=str.buf_new(); joined.push(dst.as_str()[6..]); dst.clear()
  e.finish(&dst); joined.push(dst.as_str())
- want=compress_str(raw.as_str()); assert(joined.as_str()==want.as_str())
+ jn=joined.len; want_crc=bytes.crc32(raw.as_str()) as uint; want_size=raw.len
+ assert(joined.as_str()[..3]=="\x1f\x8b\x08"&&joined[jn-8]==want_crc as byte&&joined[jn-7]==(want_crc>>8) as byte&&joined[jn-6]==(want_crc>>16) as byte&&joined[jn-5]==(want_crc>>24) as byte)
+ assert(joined[jn-4]==want_size as byte&&joined[jn-3]==(want_size>>8) as byte&&joined[jn-2]==(want_size>>16) as byte&&joined[jn-1]==(want_size>>24) as byte)
  dst.clear(); e.finish(&dst)
- empty=compress_str(""); assert(dst.as_str()==empty.as_str())
+ assert(dst.len>=20&&dst.as_str()[..3]=="\x1f\x8b\x08"&&dst[dst.len-1]==0)

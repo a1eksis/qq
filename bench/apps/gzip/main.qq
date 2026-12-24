@@ -1,0 +1,30 @@
+/// Compresses a file as concatenated gzip members with a bounded input buffer.
+/// Each member is at most 65,535 input bytes and uses the requested qq profile.
+
+import std/fs
+import std/gzip_enc as gzip
+import std/io
+import std/os
+import std/vec
+
+const _CHUNK = 65535
+
+main() int uses io alloc:
+ if os.argc()!=3:
+  io.eprintln("usage: qq-gzip INPUT OUTPUT")
+  return 2
+ src=fs.open(os.argv(1)) !open: { io.eprintln("qq-gzip: cannot open input"); return 1 }
+ dst=fs.create(os.argv(2)) !open: { src.close(); io.eprintln("qq-gzip: cannot create output"); return 1 }
+ use buf=vec.zeros<byte>(_CHUNK); total=0
+ while true:
+  n=src.read_into(buf.as_slice()) !read: { src.close(); dst.close(); io.eprintln("qq-gzip: read failed"); return 1 }
+  if n==0: break
+  part=gzip.compress_level(buf.as_slice()[..n],6)
+  dst.write_all(part.as_str()) !write: { part.close(); src.close(); dst.close(); io.eprintln("qq-gzip: write failed"); return 1 }
+  part.close(); total+=n
+ if total==0:
+  empty=gzip.compress_level(buf.as_slice()[..0],6)
+  dst.write_all(empty.as_str()) !write: { empty.close(); src.close(); dst.close(); io.eprintln("qq-gzip: write failed"); return 1 }
+  empty.close()
+ src.close(); dst.close()
+ 0

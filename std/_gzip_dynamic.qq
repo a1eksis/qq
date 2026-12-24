@@ -1,0 +1,184 @@
+/// Dynamic-Huffman RFC 1951 block encoder.
+
+import std/str
+import std/vec
+import std/_gzip_huff_enc as ht
+
+const _WSIZE=32768
+const _WMASK=32767
+const _HSIZE=32768
+const _CHUNK=16384
+const _CHAIN_FAST=4
+const _CHAIN_MID=32
+const _CHAIN_BEST=128
+const _MATCH=0x8000_0000
+const _ORDER byte[19]=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+const _LBASE half[29]=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
+const _LEXT byte[29]=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+const _DBASE half[30]=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+const _DEXT byte[30]=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+
+_len_code(n uint) uint:
+ for i..29:
+  eb=_LEXT[i] as uint; base=_LBASE[i] as uint
+  if n<base: return 0
+  if n-base<=(1<<eb)-1: return (257+i)|((n-base)<<9)|(eb<<14)
+ 0
+
+_dist_code(n uint) uint:
+ for i..30:
+  eb=_DEXT[i] as uint; base=_DBASE[i] as uint
+  if n>=base&&n-base<=(1<<eb)-1: return i|((n-base)<<5)|(eb<<18)
+  if n<base: return 0
+ 0
+
+_hash(s str,p uint) uint:
+ x=(s[p] as uint)*0x1e35a7bd^(s[p+1] as uint)*0x9e3779b1^(s[p+2] as uint)*0x85ebca6b
+ (x^(x>>15))&_WMASK
+
+_put(out *str.Buf,bb_p,bn_p *uint,v,n uint) uses alloc:
+ bb=*bb_p|(v<<*bn_p); bn=*bn_p+n
+ while bn>=8: { out.push_byte(bb as byte); bb>>=8; bn-=8 }
+ *bb_p=bb; *bn_p=bn
+
+_finish(out *str.Buf,bb,bn uint) uses alloc: if bn>0: out.push_byte(bb as byte)
+
+// `tokens` stores literals directly and matches as high-bit | (length << 16) | distance.
+_block(s str,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) uses alloc:
+ blk_start=out.len; saved_bb=bb; saved_bn=bn
+ lf uint[286]; df uint[30]; ll byte[286]; dl byte[30]; lc uint[286]; dc uint[30]
+ use head=vec.zeros<u32>(_HSIZE); use prev=vec.zeros<u32>(_WSIZE)
+ use tokens=vec.with_cap<u32>(s.len)
+ pos=0; n=s.len
+ while pos<n:
+  ml=0; dist=0; h=0; v=0
+  if n-pos>=3:
+   h=_hash(s,pos); v=head[h] as uint
+   steps=0; lim=if n-pos>258: 258 else: n-pos
+   while v>0&&steps<chain_limit:
+    cand=v-1
+    if pos-cand>_WSIZE: break
+    if s[cand]==s[pos]&&s[cand+1]==s[pos+1]&&s[cand+2]==s[pos+2]:
+     k=3
+     while k<lim&&s[cand+k]==s[pos+k]: k++
+     if k>ml: { ml=k; dist=pos-cand }
+     if k==lim: break
+    v=prev[cand&_WMASK] as uint; steps++
+  if ml>=3:
+   tokens.push((_MATCH|(ml<<16)|dist) as u32)
+   c=_len_code(ml); lsym=c&511; ds=_dist_code(dist); dsym=ds&31
+   lf[lsym]++; df[dsym]++
+   prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32
+   end=pos+ml; p=pos+1
+   while p<end&&n-p>=3: { h=_hash(s,p); prev[p&_WMASK]=head[h]; head[h]=(p+1) as u32; p++ }
+   pos=end
+  else:
+   b=s[pos] as uint; tokens.push(b as u32); lf[b]++
+   if n-pos>=3: { prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32 }
+   pos++
+ lf[256]++
+ has_dist=false
+ for i..30: if df[i]>0: has_dist=true
+ if !has_dist: df[0]=1
+ if !ht.build_codes(lf[..],ll[..],15)||!ht.build_codes(df[..],dl[..],15): return (saved_bb,saved_bn)
+ hlit=286; while hlit>257&&ll[hlit-1]==0: hlit--
+ hdist=30; while hdist>1&&dl[hdist-1]==0: hdist--
+ use seq=vec.with_cap<byte>(hlit+hdist)
+ for i..hlit: seq.push(ll[i])
+ for i..hdist: seq.push(dl[i])
+ cf uint[19]; cl byte[19]; cc uint[19]; use run=vec.with_cap<uint>(seq.len)
+ i=0
+ while i<seq.len:
+  val=seq[i] as uint; end=i+1
+  while end<seq.len&&seq[end]==seq[i]: end++
+  count=end-i
+  if val==0:
+   left=count
+   while left>=11:
+    take=if left>138: 138 else: left
+    run.push(18|((take-11)<<8)|(7<<16)); cf[18]++; left-=take
+   if left>=3:
+    take=if left>10: 10 else: left
+    run.push(17|((take-3)<<8)|(3<<16)); cf[17]++; left-=take
+   for _..left: { run.push(0); cf[0]++ }
+  else:
+   run.push(val); cf[val]++; left=count-1
+   while left>=3:
+    take=if left>6: 6 else: left
+    run.push(16|((take-3)<<8)|(2<<16)); cf[16]++; left-=take
+   for _..left: { run.push(val); cf[val]++ }
+  i=end
+ if !ht.build_codes(cf[..],cl[..],7)||!ht.assign_codes(ll[..],lc[..],15)||!ht.assign_codes(dl[..],dc[..],15)||!ht.assign_codes(cl[..],cc[..],7): return (saved_bb,saved_bn)
+ hclen=19; while hclen>4&&cl[_ORDER[hclen-1] as uint]==0: hclen--
+ _put(out,&bb,&bn,bfinal|4,3); _put(out,&bb,&bn,hlit-257,5); _put(out,&bb,&bn,hdist-1,5); _put(out,&bb,&bn,hclen-4,4)
+ for i..hclen: _put(out,&bb,&bn,cl[_ORDER[i] as uint] as uint,3)
+ for r in run[..]:
+  sym=r&255; eb=(r>>16)&255; extra=(r>>8)&255
+  _put(out,&bb,&bn,cc[sym],cl[sym] as uint)
+  if eb>0: _put(out,&bb,&bn,extra,eb)
+ for raw_t in tokens[..]:
+  t=raw_t as uint
+  if (t&_MATCH)!=0:
+   ml=(t>>16)&511; dist=t&0xffff; c=_len_code(ml); sym=c&511; eb=(c>>14)&255; extra=(c>>9)&31
+   _put(out,&bb,&bn,lc[sym],ll[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
+   d=_dist_code(dist); sym=d&31; eb=(d>>18)&255; extra=(d>>5)&8191
+   _put(out,&bb,&bn,dc[sym],dl[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
+  else:
+   sym=t as uint; _put(out,&bb,&bn,lc[sym],ll[sym] as uint)
+ _put(out,&bb,&bn,lc[256],ll[256] as uint)
+ dyn_bits=(out.len-blk_start)*8+bn-saved_bn
+ align=(8-((saved_bn+3)&7))&7
+ stored_bits=3+align+32+n*8
+ if dyn_bits>=stored_bits:
+  out.truncate(blk_start); bb=saved_bb; bn=saved_bn
+  _put(out,&bb,&bn,bfinal,3)
+  if bn>0: { out.push_byte(bb as byte); bb=0; bn=0 }
+  out.push_byte(n as byte); out.push_byte((n>>8) as byte)
+  inv=n^0xffff; out.push_byte(inv as byte); out.push_byte((inv>>8) as byte)
+  out.push(s)
+  return (bb,bn)
+ if bfinal!=0: _finish(out,bb,bn)
+ (bb,bn)
+
+/// Writes one dynamic-Huffman block and preserves the pending bit state.
+pkg block_into(s str,out *str.Buf,bfinal,bb,bn,level uint) (uint,uint) uses alloc:
+ chain=if level<=1: _CHAIN_FAST elif level>=9: _CHAIN_BEST else: _CHAIN_MID
+ _block(s,out,bfinal,bb,bn,chain)
+
+/// Appends dynamic-Huffman blocks using the level 1, 6, or 9 chain profile.
+deflate_level_into(s str,out *str.Buf,level uint) uses alloc:
+ n=s.len
+ bb=0; bn=0
+ if n==0: { bb,bn=block_into("",out,1,bb,bn,level); return }
+ pos=0
+ while pos<n:
+  end=pos+_CHUNK; if end>n: end=n
+  bb,bn=block_into(s[pos..end],out,if end==n: 1 else: 0,bb,bn,level); pos=end
+
+deflate_into(s str,out *str.Buf) uses alloc: deflate_level_into(s,out,6)
+
+deflate(s str) str.Buf uses alloc:
+ out=str.buf_new(); deflate_into(s,&out); out
+
+deflate_level(s str,level uint) str.Buf uses alloc:
+ out=str.buf_new(); deflate_level_into(s,&out,level); out
+
+test "length-limited canonical Huffman code construction":
+ freq uint[286]; lens byte[286]; codes uint[286]
+ for i..286: freq[i]=1
+ freq[0]=0; freq[1]=0; freq[256]=100000
+ assert(ht.build_codes(freq[..],lens[..],15)&&ht.assign_codes(lens[..],codes[..],15))
+ max=0; used=0
+ for i..286:
+  if lens[i]>0: { assert(lens[i]<=15); max=max if max>lens[i]: max else: lens[i]; used++ }
+ assert(used==284&&max<=15&&lens[256]<=2)
+ skew uint[286]; short_lens byte[286]; a=1; b=1
+ for i..24: { skew[i]=a; next=a+b; a=b; b=next }
+ assert(ht.build_codes(skew[..],short_lens[..],15))
+ kraft=0; deep=0
+ for i..24:
+  bits=short_lens[i] as uint; assert(bits>0&&bits<=15)
+  kraft+=1<<(15-bits); if bits>deep: deep=bits
+ assert(kraft==(1<<15)&&deep==15)
+
+// Encoder output is checked against std/gzip's independent RFC 1951 decoder in scratch proofs.

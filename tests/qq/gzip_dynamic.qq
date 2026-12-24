@@ -1,0 +1,23 @@
+import std/gzip
+import std/gzip_enc as enc
+import std/str
+
+test "dynamic Huffman level profiles pass the independent decoder":
+ skew=str.buf_with_cap(8192); x=0x9e3779b97f4a7c15
+ for _..8192:
+  x^=x<<13; x^=x>>7; x^=x<<17
+  skew.push_byte(if x%10<8: 65 else: (66+(x%63)) as byte)
+ raw=skew.as_str()
+ for level in [1,6,9]:
+  d=enc.deflate_str_level(raw,level); ud=gzip.inflate_str(d.as_str(),raw.len)?; assert(ud.as_str()==raw)
+  g=enc.compress_str_level(raw,level); ug=gzip.decompress_str(g.as_str(),raw.len)?; assert(ug.as_str()==raw)
+
+test "dynamic one-shot and streaming gzip both accept multi-block inputs":
+ blocks=str.repeat("dynamic-huffman-block-boundary-0123456789\n",1300)
+ d=enc.deflate_str_level(blocks.as_str(),6); assert((d[0]&6)==4)
+ ud=gzip.inflate_str(d.as_str(),blocks.len)?; assert(ud.as_str()==blocks.as_str())
+ g=enc.compress_str_level(blocks.as_str(),6); ug=gzip.decompress_str(g.as_str(),blocks.len)?; assert(ug.as_str()==blocks.as_str())
+ raw=str.repeat("qq-gzip-multi-block-0123456789\n",9000)
+ one=enc.compress_str(raw.as_str()); u1=gzip.decompress_str(one.as_str(),raw.len)?; assert(u1.as_str()==raw.as_str())
+ e=enc.encoder(); dst=str.buf_new(); e.write(raw.as_str()[..65535],&dst); e.write(raw.as_str()[65535..],&dst); e.finish(&dst)
+ stream=gzip.decompress_str(dst.as_str(),raw.len)?; assert(stream.as_str()==raw.as_str())

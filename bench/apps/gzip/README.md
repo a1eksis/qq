@@ -1,0 +1,7 @@
+# qq-gzip pilot
+
+`main.qq` is a small file compressor that uses `std/gzip_enc` and a 65,535-byte input buffer. It writes concatenated gzip members so each input chunk can be encoded independently. The standard gzip format permits multiple members in one file. Its root safety summary is 0 `trust` blocks, 0 `uses mem` effects and 0 externs. Reachable standard-library internals include trusted allocation and file operations.
+
+Run it with `qq run bench/apps/gzip/main.qq -- INPUT OUTPUT.gz`. Decompress the result with `gzip -dc OUTPUT.gz` or Python's `gzip` module. The current encoder chooses between fixed and dynamic Huffman output per chunk. Dynamic blocks use chain profiles 1, 6 and 9 through the library API.
+
+The benchmark runner creates a deterministic 200 MiB mixed-entropy corpus by default and compares `qq-gzip`, GNU gzip, and Python zlib. It builds the qq row with C11+Clang by default. `--target x86_64-linux` selects the direct backend on Linux x86-64. Optional `--flate2-rust-bin` and `--flate2-zng-bin` arguments add separately built flate2 reference binaries for its Rust and zlib-ng backends. Results include the exact input digest, output bytes, compressor versions, process wall time and throughput. A measured row is valid only after every output decompresses byte-for-byte to the same input. When reusing an installed compiler, pass it with `--qq-bin /path/to/qq`. The runner sets `QQ_STD` to this checkout's `std` directory so the benchmark compiles the local encoder.

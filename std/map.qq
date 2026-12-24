@@ -171,7 +171,7 @@ U64Map._grow(nc uint) uses alloc mem:
   w=oc[gi]; lm=w&SWAR_HIGH
   while lm!=0:
    os=ctz(lm)>>3; lm&=lm-1; ob=((gi<<3)+os)<<1; k=okv[ob]; v=okv[ob+1]
-   h=wymix1(k^sd); if is_k: h=wymix2(h^k1v)
+   h=scalar_hash<uint>(k,sd,k1v,is_k)
    g=h&gmask; cw=nctrl[g]
    while (cw as int)<0 { g=(g+1)&gmask; cw=nctrl[g] }
    ns=8-(clz(cw)>>3); nctrl[g]=cw|(((w>>(os<<3))&0xff)<<(ns<<3))
@@ -191,7 +191,7 @@ U64Map._rehash() uses alloc mem:
  else: _grow(if len<cap-(cap>>2): cap else: cap*2)
 U64Map._set_slow(key,val uint) uses alloc mem:
  if cap==0: _grow(16)
- h=wymix1(key^seed); if keyed: h=wymix2(h^k1)
+ h=scalar_hash<uint>(key,seed,k1,keyed)
  gmask=(cap>>3)-1; c=ctrl; p=kv; tag=0x80|(h>>57); tpat=tag*SWAR_ONES; g=h&gmask; ft=U64_MAX
  while true:
   w=c[g]; em=swar_eq(w,tpat)
@@ -227,7 +227,7 @@ U64Map.set(key,val uint) uses alloc:
 U64Map.get(key uint) ?uint:
  if len==0: return none
  trust:
-  h=wymix1(key^seed); if keyed: h=wymix2(h^k1)
+  h=scalar_hash<uint>(key,seed,k1,keyed)
   gmask=(cap>>3)-1; c=ctrl; p=kv; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
   while true:
    w=c[g]; em=swar_eq(w,tpat)
@@ -243,7 +243,7 @@ U64Map.has(key uint) bool: get(key)!=none
 U64Map.remove(key uint) bool:
  if len==0: return false
  trust:
-  h=wymix1(key^seed); if keyed: h=wymix2(h^k1)
+  h=scalar_hash<uint>(key,seed,k1,keyed)
   gmask=(cap>>3)-1; c=ctrl; p=kv; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
   while true:
    w=c[g]; em=swar_eq(w,tpat)
@@ -417,7 +417,7 @@ Map<K,V>.get(key K) ?V:
   if len==0: return none
   if K.kind=="str" { if keyed||key.len<8||key.len>16: trust { return _get_str_slow(key.ptr,key.len) } }
   elif !(K.is_int||K.kind=="bool"||K.is_plain_enum): comptime_error("Map key type must be str, integer, bool, or plain enum")
-  h=if K.kind=="str": trust { ha=u64_le(key.ptr,0)^seed^key.len; hb=u64_le(key.ptr,key.len-8)^WY_K1; hl=ha*hb; umulh(ha,hb)^hl } else { h0=wymix1((key as uint)^seed); if keyed: wymix2(h0^k1) else: h0 }
+  h=if K.kind=="str": trust { ha=u64_le(key.ptr,0)^seed^key.len; hb=u64_le(key.ptr,key.len-8)^WY_K1; hl=ha*hb; umulh(ha,hb)^hl } else: scalar_hash<K>(key,seed,k1,keyed)
   gmask=(cap>>3)-1; c=ctrl; sl=slots; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
   while true:
    w=trust { c[g] }; em=swar_eq(w,tpat)

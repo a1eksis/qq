@@ -12,6 +12,7 @@ const _HEX="0123456789abcdef"
 
 pkg ok_path(s str) bool: s.len>0&&str.index_of_byte(s,0)==none
 pkg trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
+pkg mode_with_exec(mode uint) uint: (mode&0o7777)|((mode&0o444)>>2)
 
 // Validate the handle and offset through the first call even for an empty slice.
 pkg pread_exact(f *fs.File,buf bytes,offset uint)!read|eof uses io:
@@ -92,6 +93,7 @@ pkg remove_all_impl(path str)!io uses io alloc:
 
 // Preserve the sibling prefix and refresh only the last 32 bytes on collision.
 _open_stage(name bytes,mode uint) int!open|io uses io:
+ mode!=0 else io
  tail=name[name.len-32..]
  rnd byte[16]
  for _..16:
@@ -108,18 +110,21 @@ _can_replace(path str,replace_link bool) bool uses io:
  k=sys_path_kind(path)
  k==fs.PK_MISSING||k==fs.PK_FILE||(replace_link&&k==fs.PK_LINK)
 
-_publish(tp,dst str,exec_bit,replace_link bool)!io uses io:
- if !fs.is_file(tp)||(exec_bit&&chmod_exec(tp)!=0)||!_can_replace(dst,replace_link)||sys_rename(tp,dst)!=0:
+_publish(tp,dst str,replace_link bool)!io uses io:
+ if !fs.is_file(tp)||!_can_replace(dst,replace_link)||sys_rename(tp,dst)!=0:
   _=remove_file(tp); fail io
 
-pkg copy_file_impl(src,dst str,exec_bit bool,mode uint,replace_link bool)!io uses io:
+pkg copy_file_impl(src,dst str,exec_bit bool,mode uint,replace_link,preserve_mode bool)!io uses io:
  if !ok_path(src)||!ok_path(dst)||dst[dst.len-1]=='/': fail io
  if sys_path_kind(src)!=fs.PK_FILE||!_can_replace(dst,replace_link): fail io
- if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
+ if src==dst&&!exec_bit: return
  // The allocation-free copy API uses OS only to choose the staging prefix.
  dir=paths.sibling_prefix(dst,os.is_windows())
  if dir.len>4033||dir.len==dst.len: fail io
  sf=fs.open(src) !open: fail io
+ if preserve_mode: mode=sf.stat()?.mode&0o777
+ mode=mode&0o7777
+ if exec_bit: mode=mode_with_exec(mode)
  tbuf byte[4096]
  pid=sys_getpid()
  pfx=".qqcp."
@@ -137,8 +142,9 @@ pkg copy_file_impl(src,dst str,exec_bit bool,mode uint,replace_link bool)!io use
   r=sf.read(buf[..]) !read { ok=false; break }
   if r==0: break
   if !io.write_all_fd(dfd,buf[..r] as str) { ok=false; break }
+ sf.close()
  if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
- _publish(tp,dst,exec_bit,replace_link)?
+ _publish(tp,dst,replace_link)?
 
 _valid_prefix(p str) bool:
  if p==".."||p.len>128: return false
@@ -162,11 +168,13 @@ pkg write_atomic_impl(path,data str,mode uint,exec_bit,replace_link bool)!open|w
  tb.push(dir)
  tb.push(pfx)
  tb.push(suffix[..] as str)
- fd=_open_stage(tb[..],mode)?
+ stage_mode=mode&0o7777
+ if exec_bit: stage_mode=mode_with_exec(stage_mode)
+ fd=_open_stage(tb[..],stage_mode)?
  tp=tb.as_str()
  wok=io.write_all_fd(fd,data)
  if close_fd(fd as uint)!=0||!wok { _=remove_file(tp); fail write }
- _publish(tp,path,exec_bit,replace_link)?
+ _publish(tp,path,replace_link)?
 
 pkg temp_file_path_impl(prefix str) str.Buf!io uses io alloc:
  _valid_prefix(prefix) else io
@@ -224,7 +232,7 @@ _copy_dir_d(src,dst str,depth uint)!io uses io alloc:
   push_join(&db,dst,nm)
   k=if kind!=fs.PK_OTHER: kind else: sys_path_kind(sb.as_str())
   if k==fs.PK_DIR: _copy_dir_d(sb.as_str(),db.as_str(),depth+1)?
-  elif k==fs.PK_FILE: copy_file_impl(sb.as_str(),db.as_str(),false,0o644,false)?
+  elif k==fs.PK_FILE: copy_file_impl(sb.as_str(),db.as_str(),false,0,false,true)?
   else: fail io
 
 pkg copy_dir_impl(src,dst str)!io uses io alloc:

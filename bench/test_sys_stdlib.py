@@ -162,6 +162,44 @@ main() int uses io alloc:
  fs.copy_dir(src, self_dst) !io { self_err = true }
  if !self_err: return 21
  if !os.is_windows():
+  mode_copy = f"{td}/mode-copy"
+  fs.copy_file("mode-source", mode_copy) !_ { return 116 }
+  copied_mode = fs.stat(mode_copy) !_ { return 117 }
+  if (copied_mode.mode&0o777)!=0o750: return 118
+  private_copy = f"{td}/private-copy"
+  fs.copy_file("mode-private", private_copy) !_ { return 128 }
+  private_mode = fs.stat(private_copy) !_ { return 129 }
+  if (private_mode.mode&0o777)!=0o600: return 130
+  fs.copy_file_ex(private_copy, private_copy, true, 0o600) !_ { return 131 }
+  private_exec_mode = fs.stat(private_copy) !_ { return 132 }
+  if (private_exec_mode.mode&0o777)!=0o700: return 133
+  tree_copy = f"{td}/mode-tree-copy"
+  fs.copy_dir("mode-tree", tree_copy) !_ { return 119 }
+  nested_mode = fs.stat(f"{tree_copy}/sub/file") !_ { return 120 }
+  if (nested_mode.mode&0o777)!=0o640: return 121
+  explicit_copy = f"{td}/mode-copy-ex"
+  fs.copy_file_ex("mode-source", explicit_copy, true, 0o640) !_ { return 122 }
+  explicit_mode = fs.stat(explicit_copy) !_ { return 123 }
+  if (explicit_mode.mode&0o777)!=0o750: return 124
+  atomic_exec = f"{td}/atomic-exec"
+  fs.write_atomic_ex(atomic_exec, "private", 0o600, true) !_ { return 125 }
+  atomic_mode = fs.stat(atomic_exec) !_ { return 126 }
+  if (atomic_mode.mode&0o777)!=0o700: return 127
+  masked_exec = f"{td}/masked-exec"
+  fs.write_atomic_ex(masked_exec, "masked", 0o644, true) !_ { return 134 }
+  masked_mode = fs.stat(masked_exec) !_ { return 135 }
+  if (masked_mode.mode&0o777)!=0o750: return 136
+  zero_copy = f"{td}/zero-copy"
+  zero_rejected = false
+  fs.copy_file("mode-zero", zero_copy) !io { zero_rejected = true }
+  if !zero_rejected || fs.exists(zero_copy): return 137
+  zero_rejected = false
+  fs.copy_file_ex("mode-source", zero_copy, false, 0) !io { zero_rejected = true }
+  if !zero_rejected || fs.exists(zero_copy): return 138
+  for executable in [false, true]:
+   zero_rejected = false
+   fs.write_atomic_ex(zero_copy, "private", 0, executable) !io { zero_rejected = true } !_ { return 139 }
+   if !zero_rejected || fs.exists(zero_copy): return 140
   res = os.capture(["/bin/sh", "-c", "printf OUT; printf ERR >&2; exit 5"]) !_ { return 22 }
   if res.code != 5 || res.ok() || res.stdout != "OUT" || res.stderr != "ERR": return 23
   out = os.exec_output(["printf", "%s|%s|%s", "ok", "", "$(echo no) ' \\" $HOME"]) !_ { return 24 }
@@ -191,6 +229,7 @@ def run(cmd, cwd, env, expect=0):
         env=env,
         capture_output=True,
         timeout=30,
+        preexec_fn=(lambda: os.umask(0o027)) if os.name == "posix" else None,
     )
     if expect is not None and p.returncode != expect:
         raise AssertionError(
@@ -219,6 +258,21 @@ def main() -> None:
             os.utime(fixture, (1234567890, 1234567890))
             (tmp / "metadata-link").symlink_to(fixture.name)
             os.mkfifo(tmp / "metadata-fifo")
+            mode_source = tmp / "mode-source"
+            mode_source.write_bytes(b"source")
+            # Copy ordinary permissions without transferring set-ID bits.
+            mode_source.chmod(0o6750)
+            mode_private = tmp / "mode-private"
+            mode_private.write_bytes(b"private")
+            mode_private.chmod(0o600)
+            mode_zero = tmp / "mode-zero"
+            mode_zero.write_bytes(b"private")
+            mode_zero.chmod(0)
+            mode_tree = tmp / "mode-tree" / "sub"
+            mode_tree.mkdir(parents=True)
+            mode_file = mode_tree / "file"
+            mode_file.write_bytes(b"nested")
+            mode_file.chmod(0o640)
 
         run([qq, "check", "--dead", "--warn-leaks", prog], tmp, env)
 

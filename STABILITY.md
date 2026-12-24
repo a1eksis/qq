@@ -31,6 +31,15 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/repro_check.py` |
 | `x86_64-windows` execution, `aarch64-raw`/`x86_64-raw`, SMT `.smt2` export format | `Experimental` | `bench/x64_runtime.py`, `bench/validate_bins.py` |
 
+## Standard Library Module Status
+
+Tier 3 standard-library modules are `Experimental` until their resource caps, strict grammar, malformed-input tests and bounded fuzzing pass.
+
+- Network and protocol modules: `http`, `http_frame`, `http_host`, `http_wire`, `url`, `h2`, `hpack`, `tls`, `tls13`, `tls_net`, `dns`, `ws`, `net`, `bufio` and `io`.
+- Parsers and formats: `json`, `json_ext`, `serde`, `xml`, `html`, `cookies`, `multipart`, `yaml`, `toml`, `csv`, `tar`, `template`, `regex`, `regex_ext`, `encoding`, `gzip` and `zip`.
+- Other Tier 3 modules: `time` and `cli`.
+- Pending Tier 2 cryptography modules are also `Experimental` until their Tier 2 gates pass: `crypto`, `uuid` and `decimal`.
+
 ## Exit-Code Contract (`Stable v0.7+`)
 
 These codes cover the stable command surface. [Package commands](#package-manager-json-commands-evolving) can also exit `1` for usage errors.

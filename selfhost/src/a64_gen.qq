@@ -12,8 +12,8 @@ struct AGen:
  a Asm
  ro Buf
  ro_map map.StrMap
- glob_off, fn_pos, ca_off Vec<uint>
- glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
+ glob_off, fn_pos, fn_end, ca_off Vec<uint>
+ glob_sz, init_pos, init_end, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
  has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, need_cap, need_fs_at, is_raw, shared_ep, is_linux bool
  iter_locals Vec<IterLocals>
  callbacks Vec<uint>
@@ -43,7 +43,7 @@ ty_size_c(g *AGen, ty uint) uint: if ty < g.ty_sz.len: g.ty_sz[ty] else: g.sm.ty
 is_sc(g *AGen, ty uint) bool: if ty < g.ty_sc.len: (g.ty_sc[ty] & 1) != 0 else: is_scalar(g.sm, ty)
 is_ropt(g *AGen, ty uint) bool: if ty < g.ty_sc.len: (g.ty_sc[ty] & 2) != 0 else: is_reg_opt(g.sm, ty)
 
-_emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, is_linux bool) AGen:
+_emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, is_linux bool, debug bool = false) AGen:
  callbacks = vec.new<uint>()
  r = reach.compute(sm, entry, is_test, callbacks=if release: &callbacks else: none)
  wcap = sm.ctx.stmts.len * 12; if wcap < 4096: wcap = 4096
@@ -53,7 +53,7 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, is_lin
  pb = vec.zeros<byte>(256)
  g = AGen{
   sm=sm a=asm_with_cap(wcap) ro=str.buf_with_cap(rcap) ro_map=map.str_new() =callbacks
-  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len + sm.iimpls.len + 1) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
+  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len + sm.iimpls.len + 1) fn_end=vec.with_cap<uint>(sm.fns.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
   cur_fn=NO tmp_base=NO tco_pos=NO esp_lim=5 hwc_off=NO =release =unchecked =is_raw =is_linux
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_wpts=vec.with_cap<uint>(32) ty_sz=tsz peep_ts=vec.with_cap<uint>(64) peep_mp=vec.with_cap<uint>(256)
   loc_nopin=vec.new<byte>() sc_spb=vec.with_cap<byte>(8) ty_sc=tsc peep_b=pb fn_inl=vec.zeros<byte>(sm.fns.len)
@@ -82,19 +82,21 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, is_lin
  g.glob_sz = goff; consts.intern_const_arrs(sm, &r.ca_live, &g.ro, &g.ca_off)
  init_fix = if is_raw: emit_raw_entry(&g.a, entry) else: NO
  raw_hdr = g.a.words.len; raw_fx = g.a.fixups.len; nf = sm.fns.len
- use fn_end = vec.with_cap<uint>(nf); use fn_fxs = vec.with_cap<uint>(nf); use fn_fxe = vec.with_cap<uint>(nf)
+ use fn_fxs = vec.with_cap<uint>(nf); use fn_fxe = vec.with_cap<uint>(nf)
  use fn_trs = vec.with_cap<uint>(nf); use fn_tre = vec.with_cap<uint>(nf); use fn_el = vec.with_cap<byte>(nf)
  for fid..nf:
   if g.release && r.fn_live[fid]: g.a.align16()
   g.fn_pos.push(g.a.pos()); fn_fxs.push(g.a.fixups.len); fn_trs.push(g.trap_brs.len)
   el = if r.fn_live[fid] && !g.has_err && !g.a.overflow: _emit_fn(&g, fid) else: 0
-  fn_el.push(el as byte); fn_end.push(g.a.pos()); fn_fxe.push(g.a.fixups.len); fn_tre.push(g.trap_brs.len)
+  // Debug functions keep distinct addresses, so resolve cold branches locally before skipping ICF.
+  if debug: a64_chk.flush_trap_stubs(&g)
+  fn_el.push(el as byte); g.fn_end.push(g.a.pos()); fn_fxe.push(g.a.fixups.len); fn_tre.push(g.trap_brs.len)
  use fn_traps = vec.with_cap<uint>(g.trap_brs.len)
  if g.trap_brs.len > 0: trust { memcpy(fn_traps.ptr as *byte, g.trap_brs.ptr as const *byte, g.trap_brs.len * 8); fn_traps.len = g.trap_brs.len }
  init_s = g.a.pos(); init_fxs = g.a.fixups.len
  _emit_init(&g, &r.glob_live)
- init_e = g.a.pos(); init_fxe = g.a.fixups.len
- g.init_pos = if !g.has_err && !g.a.overflow: a64_macho.icf_compact(&g.a, &g.fn_pos, &fn_end, &fn_fxs, &fn_fxe, &fn_trs, &fn_tre, &fn_traps, &fn_el, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, &g.has_trap) else: init_s
+ g.init_end = g.a.pos(); init_fxe = g.a.fixups.len
+ g.init_pos = if !debug && !g.has_err && !g.a.overflow: a64_macho.icf_compact(&g.a, &g.fn_pos, &g.fn_end, &fn_fxs, &fn_fxe, &fn_trs, &fn_tre, &fn_traps, &fn_el, nf, raw_hdr, raw_fx, init_s, g.init_end, init_fxs, init_fxe, &g.has_trap) else: init_s
  // Zero-reloc PIE-safe interface vtables as 1-word `b <method>` jump tables at `fn_pos[fns.len + ii]`.
  for ii..sm.iimpls.len:
   g.fn_pos.push(g.a.pos())
@@ -156,8 +158,8 @@ emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf us
  drop_val(&rt); drop_val(&g)
  out
 
-emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) LinkOut uses alloc mem:
- g = _emit_body(sm, entry, release, is_test, false, unchecked, true)
+emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked, debug bool) LinkOut uses alloc mem:
+ g = _emit_body(sm, entry, release, is_test, false, unchecked, true, debug)
  if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
  lrt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, g.need_cap, g.need_fs_at, &g.ro)
@@ -165,7 +167,11 @@ emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Li
  imps = vec.new<str>(); main_pos = a64_entry.emit_main(&g, entry, is_test, lrt.rt.argc_off, lrt.rt.fmt_pos, NO, &imps); imps.close()
  need_hwc_rt = (g.rt_used & ((1 << a64_rt.RT_CRC32_SW) | (1 << a64_rt.RT_SHA256_BLOCK))) != 0
  start_pos = emit_start(&g.a, lrt.rt.argc_off, if need_hwc_rt: g.hwc_off else: NO, main_pos)
- out = link_elf64(&g.a, &g.fn_pos, &lrt.rt, &g.ro, start_pos * 4)
+ out = if debug:
+  use sp = pool.pool_new()
+  use syms = elf64.collect_fn_syms(sm, &sp, &g.fn_pos, &g.fn_end, 4, g.init_pos, g.init_end, main_pos, start_pos, start_pos, g.a.pos() * 4)
+  link_elf64(&g.a, &g.fn_pos, &lrt.rt, &g.ro, start_pos * 4, &syms)
+ else: link_elf64(&g.a, &g.fn_pos, &lrt.rt, &g.ro, start_pos * 4)
  drop_val(&lrt); drop_val(&g)
  out
 

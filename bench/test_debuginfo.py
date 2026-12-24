@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from direct_host import direct_runner
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -88,34 +90,43 @@ def test_c11_and_native_debuginfo(qq: str, td: Path):
         assert g.returncode == 0 and f"{p}:1" in g.stdout and f"{p}:3" in g.stdout, g.stdout + g.stderr
 
 
-def test_x64_elf_symtab(qq: str, td: Path):
+def test_elf_symtab(qq: str, td: Path, target: str):
     p = td / "sym.qq"
     p.write_text(
-        "foo(x uint) uint: x + 1\n"
-        "main() uses io:\n"
-        " print_u(foo(41))\n"
+        "foo(x uint) uint:\n"
+        " assert(x > 0)\n"
+        " x + 1\n"
+        "twin(x uint) uint:\n"
+        " assert(x > 0)\n"
+        " x + 1\n"
+        "main() uses io: print_u(foo(twin(40)))\n"
     )
-    plain = td / "x64_plain"
-    g1 = td / "x64_g1"
-    g2 = td / "x64_g2"
-    assert run([qq, "build", "-t", "x86_64-linux", "-o", str(plain), str(p)]).returncode == 0
-    r1 = run([qq, "build", "-t", "x86_64-linux", "-g", "--verify-output", "-o", str(g1), str(p)])
-    r2 = run([qq, "build", "-t", "x86_64-linux", "-g", "--verify-output", "-o", str(g2), str(p)])
-    assert r1.returncode == 0 and r2.returncode == 0, r1.stderr + r2.stderr
-    out = run([str(g1)])
-    assert out.returncode == 0 and out.stdout.strip() == "42", out
-    assert sha256(g1) == sha256(g2), "x86_64-linux -g binary not deterministic"
+    plain, g1, g2 = (td / (target + suffix) for suffix in ("_plain", "_g1", "_g2"))
+    cmd = [qq, "build", "-t", target]
+    for dest, flags in ((plain, []), (g1, ["-g"]), (g2, ["--debug", "--verify-output"])):
+        r = run([*cmd, *flags, "-o", str(dest), str(p)])
+        assert r.returncode == 0, r.stderr
+    assert sha256(g1) == sha256(g2), f"{target} -g and verified --debug builds differ"
+    data = g1.read_bytes()
+    assert b".symtab\0" not in plain.read_bytes() and b".symtab\0" in data and b".strtab\0" in data, target
+    runner = direct_runner(target, ROOT)
+    if runner is not None:
+        out = run([*runner, str(g1)])
+        assert out.returncode == 0 and out.stdout.strip() == "42", out
     if shutil.which("nm"):
-        nm_plain = run(["nm", str(plain)])
-        assert "no symbols" in nm_plain.stderr.lower() or nm_plain.stdout.strip() == "", nm_plain
         nm_g = run(["nm", "-n", str(g1)])
         assert nm_g.returncode == 0, nm_g.stderr
-        for sym in (" T foo", " T main", " T _start"):
+        for sym in (" T foo", " T twin", " T main", " T _start"):
             assert sym in nm_g.stdout, f"missing {sym!r} in nm output:\n{nm_g.stdout}"
     if shutil.which("readelf"):
-        re_s = run(["readelf", "-s", str(g1)])
+        re_s = run(["readelf", "-Ws", str(g1)])
         assert re_s.returncode == 0 and ".symtab" in re_s.stdout, re_s.stdout
-        assert " FUNC " in re_s.stdout and " foo" in re_s.stdout and " main" in re_s.stdout, re_s.stdout
+        rows = [line.split() for line in re_s.stdout.splitlines() if " FUNC " in line]
+        funcs = {r[-1]: (int(r[1], 16), int(r[2])) for r in rows}
+        assert funcs["_start"][0] == int.from_bytes(data[24:32], "little"), funcs
+        for name, following in (("foo", "twin"), ("twin", "main"), ("main", "_start")):
+            addr, size = funcs[name]
+            assert size > 0 and addr + size <= funcs[following][0], funcs
 
 
 def main():
@@ -128,8 +139,9 @@ def main():
         print("PASS: interp trap backtraces (nested frames + truncation)")
         test_c11_and_native_debuginfo(args.qq, td)
         print("PASS: C11 #line + native -g DWARF (.debug_info, gdb, deterministic)")
-        test_x64_elf_symtab(args.qq, td)
-        print("PASS: x86_64-linux -g ELF64 .symtab/.strtab (nm, readelf -s, --verify-output, deterministic)")
+        for target in ("x86_64-linux", "aarch64-linux", "riscv64-linux"):
+            test_elf_symtab(args.qq, td, target)
+            print(f"PASS: {target} -g ELF64 function symbols and verified --debug parity")
 
 
 if __name__ == "__main__":

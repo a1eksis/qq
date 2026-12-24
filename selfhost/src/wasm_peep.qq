@@ -5,6 +5,7 @@ import wasm_enc.*
 DEL byte = 0xfe
 struct WInsn: op byte, a, b uint
 
+pkg uleb_len(v uint) uint: 1 + (63 - clz(v | 1)) / 7
 sleb_len(v int) uint:
  x = v; ln = 0
  while true:
@@ -384,34 +385,34 @@ pass_base_hoist(ins *Vec<WInsn>, np uint, lvt *Vec<byte>, wcnt, defi, keys, cnts
   i++
  ins.clear(); ins.extend_slice(tmp[..]); true
 
-/// 4-type (`I32`/`I64`/`F32`/`F64`) dead-local elimination + access-frequency compaction (hot `< 128`).
-compact_locals_4(ins *Vec<WInsn>, np uint, lvt *Vec<byte>, rcnt, lmap, ord *Vec<uint>, out *Buf) uses alloc mem:
- nloc = lvt.len; rcnt.reset_zeros(nloc); lmap.clear(); lmap.grow_fill(nloc, ast.NO)
- ip = ins.ptr; n = ins.len
- for i..n { op = trust { ip[i].op as uint }; if op == LGET || op == LSET || op == LTEE { a = trust { ip[i].a }; if a < nloc: rcnt[a] += 1 } }
- for i..np { lmap[i] = i }
+/// Pack live locals by type, minimizing the encoded size of local indices.
+compact_locals_4(ins *Vec<WInsn>, np uint, lvt *Vec<byte>, rcnt, lmap, ord *Vec<uint>, out *Buf) uses alloc:
+ nloc = lvt.len; if np == nloc { uleb(out,0); return }
+ rcnt.reset_zeros(nloc); lmap.reset_zeros(nloc); ord.clear()
+ for i..ins.len { if LGET <= (ins[i].op as uint) <= LTEE { x = ins[i].a; if x < nloc { rcnt[x]++; lmap[x] = i } } }
  vts byte[4] = [I32 as byte, I64 as byte, F32 as byte, F64 as byte]
- cnts uint[4]; wgts uint[4]; live = 0
- for i in np..nloc:
-  if rcnt[i] == 0: continue
-  live++; vt = lvt[i]
-  for t..4 { if vt == vts[t] { cnts[t] += 1; wgts[t] += rcnt[i]; break } }
- g_ord uint[4] = [0, 1, 2, 3]
- if np + live >= 128:
-  for a..4 { for b in (a + 1)..4 { if wgts[g_ord[b]] > wgts[g_ord[a]] { sw = g_ord[a]; g_ord[a] = g_ord[b]; g_ord[b] = sw } } }
- cur = np; ngr = 0
- for gi..4:
-  t = g_ord[gi]; if cnts[t] == 0: continue
-  ngr++; vt = vts[t]; ord.clear()
+ start uint[5]; groups = 0; order uint[4] = [0,1,2,3]
+ for t, vt in vts:
   for i in np..nloc { if lvt[i] == vt && rcnt[i] != 0: ord.push(i) }
-  if np + live >= 128 && ord.len > 1:
-   for a..ord.len:
-    bi = a; for b in (a + 1)..ord.len { if rcnt[ord[b]] > rcnt[ord[bi]]: bi = b }
-    if bi != a { sw = ord[a]; ord[a] = ord[bi]; ord[bi] = sw }
-  for k..ord.len { lmap[ord[k]] = cur; cur++ }
- for i..n { op = trust { ip[i].op as uint }; if op == LGET || op == LSET || op == LTEE { a = trust { ip[i].a }; if a < nloc { trust { ip[i].a = lmap[a] } } } }
- uleb(out, ngr)
- for gi..4 { t = g_ord[gi]; if cnts[t] > 0 { uleb(out, cnts[t]); out.push_byte(vts[t]) } }
+  start[t+1] = ord.len; if start[t] < ord.len: groups++
+ if np + ord.len >= 128 && ord.len > 1:
+  for i..ord.len: ord[i] = ((ins.len - rcnt[ord[i]]) << 32) | lmap[ord[i]] // Tie by last use for function folding.
+  for t..4: sort.slice_u64(ord[start[t]..start[t+1]])
+  for i..ord.len: ord[i] = ins[ord[i] & 0xffff_ffff].a
+ if groups > 1 && np + ord.len > 128 && uleb_len(np) != uleb_len(np + ord.len - 1):
+  best = ins.len * 6 // A Wasm u32 index occupies at most five bytes.
+  for a..4:
+   for b..4:
+    for c..4:
+     if a == b || c == a || c == b || start[a] == start[a+1] || start[b] == start[b+1]: continue
+     seq uint[4] = [a,b,c,6-a-b-c]; score = 0; j = np
+     for t in seq: for i in start[t]..start[t+1] { score += rcnt[ord[i]] * uleb_len(j); j++ }
+     if score < best { best = score; order = seq }
+ cur = np; uleb(out, groups)
+ for t in order:
+  if start[t] != start[t+1] { uleb(out, start[t+1] - start[t]); out.push_byte(vts[t]) }
+  for i in start[t]..start[t+1] { lmap[ord[i]] = cur; cur++ }
+ for i..ins.len { if LGET <= (ins[i].op as uint) <= LTEE && np <= ins[i].a < nloc: ins[i].a = lmap[ins[i].a] }
 
 r_uleb(p const *byte, pos *uint, end uint) uint uses mem:
  v = 0; sh = 0

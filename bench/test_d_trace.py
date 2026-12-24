@@ -90,7 +90,7 @@ def check_divergences(qq: str, target: str, td: Path):
     mismatch(
         "trap",
         "check_trap() uses mem:\n"
-        f" assert({IS_INTERP_EXPR})\n"
+        f" defer: assert({IS_INTERP_EXPR})\n"
         '\ntest "trap divergence":\n check_trap()\n',
         "trap  assert (0x1)", "{path}:2",
     )
@@ -130,7 +130,22 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qq_d_trace_") as d, ThreadPoolExecutor(args.jobs) as pool:
         td = Path(d)
         prog = td / "standalone.qq"
-        prog.write_text("add(a, b int) int: a + b\nmain() int:\n if add(20, 22) == 42: 0 else: 1\n")
+        prog.write_text(
+            "finish(): _=1\n"
+            "get(ok bool) int!bad:\n"
+            " if !ok:\n"
+            "  defer: finish()\n"
+            "  fail bad\n"
+            " 42\n"
+            "probe(ok bool) int:\n"
+            " defer: finish()\n"
+            " if true:\n"
+            "  defer: finish()\n"
+            "  x=get(ok) !bad: return 7\n"
+            "  x\n"
+            " else: 0\n"
+            "main() int: if probe(false)==7 && probe(true)==42: 0 else: 1\n"
+        )
         targets = ("wasm32", "native")
         # Start the longer Wasm runs first. Each negative fixture has a target-specific path.
         passing = [pool.submit(check_pass, args.qq, t, flags, features, count)

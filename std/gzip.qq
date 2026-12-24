@@ -9,7 +9,7 @@ import std/str
 const _OK = 0; const _EBAD = 1; const _EBOMB = 2; const _ECRC = 3; const _MORE = 4
 const _FBITS = 10; const _FSIZE = 1024; const _FMASK = 1023; const _DBITS = 8; const _DSIZE = 256; const _DMASK = 255
 
-/// Computes or updates IEEE 802.3 CRC-32 checksums.
+/// Returns the IEEE CRC-32 of the input bytes.
 crc32(data const []byte) uint: crc32_bytes(data) as uint
 /// Continues an IEEE CRC-32 checksum over the next chunk. Start with zero.
 crc32_update(crc uint,data const []byte) uint: crc32_bytes(data,crc as word) as uint
@@ -124,7 +124,9 @@ _build_fixed(lit,dst *HT):
   r=(rev[i&15]<<4)|rev[i>>4]
   e=if r<48: _lit_entry(7,256+(r>>1)) elif r<192: _lit_entry(8,r-48) elif r<200: _lit_entry(8,r+88) else: _lit_entry(9,(r<<1)-256)
   l[i]=e as u32; l[i+256]=(if r<200: e else: e+256) as u32
-  d[i]=_dist_entry(5,r>>3) as u32
+ // Only five bits select a fixed distance. Replicate the 32 entries across the table.
+ for i..32: d[i]=_dist_entry(5,(rev[i&15]<<1)|(i>>4)) as u32
+ for i in 1..8: mem.copy_within(d,i*32,0,32)
  mem.copy_within(l,512,0,512)
 
 _build_dyn(br *BR,lit,dst *HT) bool:
@@ -268,6 +270,8 @@ _inflate_into(s str,pos_p *uint,out *str.Buf,max_out uint) uint uses alloc:
    if out.len>max_out||slen>max_out-out.len: return _EBOMB
    if slen>0 { out.push(s[br.pos..br.pos+slen]); br.pos+=slen }
   elif btype==1||btype==2:
+   // Seven zero bits are the fixed end-of-block code.
+   if btype==1&&br._fill(7)&&(br.buf&127)==0 { br.buf>>=7; br.bits-=7; continue }
    if btype==2||!fixed { fixed=btype==1; if fixed: _build_fixed(&lit,&dst) elif !_build_dyn(&br,&lit,&dst): return _EBAD }
    rc=_inflate_huff(&br,out,out_start,max_out,&lit,&dst)
    if rc!=_OK: return rc
@@ -279,11 +283,22 @@ _output(n,hint uint) str.Buf uses alloc:
  cap=if n>16384: 65536 else: n*4; cap min=hint
  str.buf_with_cap(if cap>0: cap+_SLACK else: 0)
 
+// The decoder checks the absolute output length. Saturate an overflowing relative limit.
+_end_limit(start,n uint) uint { end=start+n; if end<start: 0xffff_ffff_ffff_ffff else: end }
+
+/// Appends one raw DEFLATE stream to a separate buffer. Exceeding `max_out` new bytes fails with `bomb`. Any error restores the original contents.
+inflate_into(data const []byte,out *str.Buf,max_out uint)!baddeflate|bomb uses alloc:
+ start=out.len; pos=0
+ rc=_inflate_into(data,&pos,out,_end_limit(start,max_out))
+ if rc!=_OK||pos!=data.len:
+  out.truncate(start)
+  if rc==_EBOMB: fail bomb
+  fail baddeflate
+
 /// Inflates a raw RFC 1951 DEFLATE stream, failing with `bomb` if output exceeds `max_out`.
 inflate_str(s str,max_out uint) str.Buf!baddeflate|bomb uses alloc:
  out=_output(s.len,max_out)
- pos=0; rc=_inflate_into(s,&pos,&out,max_out)
- rc==_OK&&pos==s.len else { if rc==_EBOMB: fail bomb; fail baddeflate }
+ inflate_into(s,&out,max_out)?
  out
 
 /// Inflates raw DEFLATE bytes into a new buffer, returning `bomb` above `max_out` bytes.
@@ -312,6 +327,15 @@ _decompress_into(s str,out *str.Buf,max_out uint) uint uses alloc:
   if (mlen&0xffffffff)!=want_sz: return _EBAD
  _OK
 
+/// Appends all gzip members to a separate buffer. `max_out` limits the total bytes added. Any error restores the original contents.
+decompress_into(data const []byte,out *str.Buf,max_out uint)!badgzip|bomb|crc uses alloc:
+ start=out.len; rc=_decompress_into(data,out,_end_limit(start,max_out))
+ if rc!=_OK:
+  out.truncate(start)
+  if rc==_EBOMB: fail bomb
+  if rc==_ECRC: fail crc
+  fail badgzip
+
 /// Decompresses an RFC 1952 gzip stream, including concatenated members.
 /// The combined output may equal `max_out`. Exceeding it fails with `bomb`.
 decompress_str(s str,max_out uint) str.Buf!badgzip|bomb|crc uses alloc:
@@ -319,19 +343,18 @@ decompress_str(s str,max_out uint) str.Buf!badgzip|bomb|crc uses alloc:
  hint=if n>=18&&s[0]==0x1f&&s[1]==0x8b&&s[2]==8: read_u32_le(s,n-4) else: 0
  if hint>max_out: hint=max_out
  out=_output(n,hint)
- rc=_decompress_into(s,&out,max_out)
- rc==_OK else { if rc==_EBOMB: fail bomb; if rc==_ECRC: fail crc; fail badgzip }
+ decompress_into(s,&out,max_out)?
  out
 
 /// Decompresses one or more gzip members into a new buffer with a combined limit of `max_out` bytes.
 decompress(data const []byte,max_out uint) str.Buf!badgzip|bomb|crc uses alloc: decompress_str(data,max_out)?
 
-/// Encodes `data` into a raw RFC 1951 DEFLATE stream (caller calls `close()`).
+/// Encodes `data` into a new raw DEFLATE buffer without a gzip header.
 deflate(data const []byte) str.Buf uses alloc: enc.deflate(data)
 /// Encodes the string's bytes as a raw DEFLATE stream in a new buffer.
 deflate_str(s str) str.Buf uses alloc: enc.deflate_str(s)
 
-/// Compresses `data` into an RFC 1952 gzip stream (caller calls `close()`).
+/// Compresses `data` into a new buffer containing one gzip member.
 compress(data const []byte) str.Buf uses alloc: enc.compress(data)
 /// Compresses the string's bytes into a new buffer with a gzip header and trailer.
 compress_str(s str) str.Buf uses alloc: enc.compress_str(s)
@@ -387,6 +410,24 @@ test "crc32, deflate inflate, and gzip":
  // Cross-member backreference must fail (window resets between concatenated gzip members).
  bad_xmem byte[41] = [31,139,8,0,0,0,0,0,0,255,75,4,0,67,190,183,232,1,0,0,0,31,139,8,0,0,0,0,0,0,255,0x43,0,0,0,0,0,0,0,0,0]
  assert(_gz_err(bad_xmem,64)==_EBAD)
+
+test "DEFLATE and gzip append limits, member boundaries and rollback":
+ raw=deflate_str("two"); gz=compress_str("three"); out=str.buf_from("one")
+ inflate_into(raw[..],&out,3)?
+ decompress_into(gz[..],&out,0xffff_ffff_ffff_ffff)?
+ assert(out=="onetwothree")
+ pair=str.buf_from(gz); pair.push(gz)
+ errors=0
+ decompress_into(pair[..],&out,9) !bomb: errors++ !_: trap()
+ pair[pair.len-8]^=1
+ decompress_into(pair[..],&out,10) !crc: errors++ !_: trap()
+ decompress_into(pair[..pair.len-1],&out,10) !badgzip: errors++ !_: trap()
+ inflate_into(raw[..],&out,2) !bomb: errors++ !_: trap()
+ raw.push_byte(0)
+ inflate_into(raw[..],&out,3) !baddeflate: errors++ !_: trap()
+ // A backreference must never use bytes from the destination prefix.
+ inflate_into("\x43\x00\x00",&out,64) !baddeflate: errors++ !_: trap()
+ assert(errors==6&&out=="onetwothree")
 
 test "DEFLATE fixed and dynamic tables, short copies and exact limits":
  // Two fixed blocks, an empty dynamic block with no distances, then fixed again.

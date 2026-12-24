@@ -10,6 +10,7 @@ import std/sort
 import std/str
 import std/vec
 
+/// Offsets and uncompressed size in bytes. Read the name and contents with `Archive.entry_name` and `Archive.entry_data`.
 struct Entry:
  name_off, name_len, off, size uint
  is_dir bool
@@ -112,6 +113,8 @@ _index(s str,start,end,count,max_total uint,a *Archive,locals *vec.Vec<_Local>)!
   locals.push(_Local{off,i,p})
   p=next
  p==end else badzip
+ // Preallocate small stored archives. Never reserve more than the input or 1 MiB from header sizes.
+ if total<=start&&total<=1_048_576: a._data.reserve(total)
 
 // Each local record ends at the next one, even when the directory was reordered.
 _payload(local,h str) str!badzip:
@@ -140,13 +143,12 @@ _decode(data str,method,size,checksum uint,out *str.Buf)!badzip|crc|limit uses a
   (bytes.crc32(data) as uint)==checksum else crc
   out.push(data)
  else:
-  body=gzip.inflate_str(data,size) !baddeflate: fail badzip !bomb: fail limit
-  body.len==size else badzip
-  (bytes.crc32(body.as_str()) as uint)==checksum else crc
-  out.push(body.as_str())
+  start=out.len
+  gzip.inflate_into(data,out,size) !baddeflate: fail badzip !bomb: fail limit
+  out.len-start==size else badzip
+  (bytes.crc32(out.as_str()[start..]) as uint)==checksum else crc
 
-/// Validate both headers, the complete compressed stream and every CRC.
-/// Limits count directory entries and the sum of uncompressed file sizes.
+/// Reads up to `max_entries` entries and `max_total` uncompressed bytes. Checks both headers, the entire stream and every CRC.
 parse_str(s str,max_entries,max_total uint) Archive!badzip|unsafe|limit|crc uses alloc:
  end=_end(s)?
  count=bytes.read_u16_le(s,end+10)
@@ -155,7 +157,7 @@ parse_str(s str,max_entries,max_total uint) Archive!badzip|unsafe|limit|crc uses
  count!=65535&&start!=0xffffffff&&count*46<=end-start else badzip
  count<=max_entries else limit
  if count==0 { start==0&&end==0 else badzip; return Archive{} }
- a=Archive{}
+ a=Archive{entries=vec.with_cap<Entry>(count)}
  locals=vec.with_cap<_Local>(count)
  _index(s,start,end,count,max_total,&a,&locals)?
  sort.sort_by(locals.as_slice(),_by_off)

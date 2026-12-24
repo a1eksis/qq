@@ -81,10 +81,13 @@ builtin_effects(b uint) uint:
  0
 
 _std_mod_eff(nm str) uint:
- if nm in "io", "fs", "os", "log", "kv", "web", "webaudio", "webgl", "window": return EFF_IO
+ if nm in "io", "fs", "fs_at", "fs_ops", "fs_walk", "os", "log", "kv", "web", "webaudio", "webgl", "window": return EFF_IO
+ if nm in "metal", "window_macos": return EFF_IO | EFF_STATE
+ if nm in "webaudio_abi", "webgl_abi": return EFF_IO | EFF_MEM
  if nm == "net": return EFF_NET
  if nm in "tls_net", "http_frame", "http_wire": return EFF_IO | EFF_NET
  if nm in "sync", "async", "par": return EFF_SYNC
+ if nm == "sync_pool": return EFF_MEM | EFF_SYNC
  if nm == "mem": return EFF_MEM
  0
 
@@ -102,13 +105,22 @@ _std_member_eff(mod, member str) uint:
  if mod == "x25519" && member in "x25519_keygen", "hybrid_keygen", "hybrid_encaps_str", "hybrid_encaps": return EFF_IO
  if mod == "pq" && member in "mlkem768_keygen", "mlkem768_keypair", "mlkem768_encaps": return EFF_IO
  if mod == "tls13" && member == "kx_encaps": return EFF_IO
+ if mod == "bytes" && member in "r_u16_le", "r_u32_le", "r_u64_le", "r_u16_be", "r_u32_be", "r_u64_be", "w_u16_le", "w_u32_le", "w_u64_le", "w_u16_be", "w_u32_be", "w_u64_be": return EFF_MEM
+ if mod == "cell" && member in "sync_cell", "SyncCell": return EFF_MEM
+ if mod == "crypto" && member in "sha256", "sha256_str", "sha256_hex", "hmac_sha256", "ct_eq", "ct_zero", "hex_encode", "b64_encode": return EFF_MEM
+ if mod == "sort" && member in "sort_u64", "sort_i64", "is_sorted_u64", "is_sorted_i64", "bsearch_u64", "bsearch_i64", "binary_search_u64", "lower_bound_u64", "upper_bound_u64": return EFF_MEM
+ if mod == "testing" && member in "ok", "eq_u", "eq_u64", "ne_u", "neq_u64", "lt_u", "le_u", "gt_u", "ge_u", "eq_i", "eq_i64", "ne_i", "lt_i", "le_i", "eq_s", "eq_str", "ne_s", "contains", "contains_str", "eq_bool": return EFF_IO
+ if mod == "bufio" && member in "reader_file", "reader_stdin", "writer_file", "writer_stdout", "Reader", "Writer": return EFF_IO
+ if mod == "mock" && member in "live_fs", "LiveFs": return EFF_IO
+ if mod == "mock" && member in "live_clock", "LiveClock": return EFF_IO | EFF_SYNC
  if mod == "map" && member in "mix_seed", "str_new", "str_map", "str_with_cap", "str_new_random", "new", "with_cap", "new_random": return EFF_IO
  if mod == "map" && member in "u64_new", "u64_map", "u64_with_cap", "u64_new_random": return EFF_IO
  if mod == "owned_map" && member in "new", "with_cap", "new_random": return EFF_IO
  if mod == "collections" && member in "str_set", "str_set_with_cap", "u64_set", "u64_set_with_cap": return EFF_IO
  if mod == "http":
-  if member in "should_keep_alive", "parse_resp_buf", "parse_req_buf", "conn_new", "status_text": return 0
+  if member in "should_keep_alive", "parse_resp_buf", "parse_req_buf", "status_text": return 0
   if member in "connect_keepalive", "serve_listen": return EFF_NET
+  if member in "conn_new", "Conn", "Server": return EFF_IO | EFF_NET
   if member in "read_req_keepalive", "write_resp_keepalive", "write_resp_ex_keepalive", "request", "request_timeout", "request_ordered": return EFF_IO | EFF_NET
   if member in "head", "get", "post", "post_json", "put", "patch", "del", "get_url": return EFF_IO | EFF_NET
   if member in "read_req", "read_req_timeout", "write_resp_ex", "write_resp_ex_timeout", "write_resp", "write_resp_timeout": return EFF_IO | EFF_NET
@@ -117,7 +129,33 @@ _std_member_eff(mod, member str) uint:
   if member in "read_req_tls", "read_req_tls_timeout", "write_resp_ex_tls", "write_resp_ex_tls_timeout", "write_resp_tls", "write_resp_tls_timeout": return EFF_IO | EFF_NET
   if member in "write_chunk_tls", "write_chunk_tls_timeout", "write_chunk_end_tls", "write_chunk_end_tls_timeout": return EFF_IO | EFF_NET
   return 0
- if mod == "h2" && member in "write_frame", "write_frame_deadline", "read_frame", "read_frame_deadline", "connect_h2c", "connect_h2c_timeout": return EFF_IO | EFF_NET
+ if mod == "h2" && member in "H2Conn", "write_frame", "write_frame_deadline", "read_frame", "read_frame_deadline", "connect_h2c", "connect_h2c_timeout": return EFF_IO | EFF_NET
+ 0
+
+// Classify host-effectful methods callable on instances of imported mixed stdlib modules.
+_std_method_eff(mod, method str, argc uint) uint:
+ if mod == "str" && method == "push_hex_bytes": return EFF_MEM
+ if mod == "rand" && method == "shuffle_u64": return EFF_MEM
+ if mod == "cell" && method in "as_ptr", "as_const_ptr": return EFF_MEM
+ if mod == "crypto" && method == "update" && argc == 2: return EFF_MEM
+ if mod == "crypto" && method == "finish" && argc == 1: return EFF_MEM
+ if mod == "time" && method == "elapsed" && argc == 0: return EFF_IO
+ if mod == "tls13" && method in "start", "accept": return EFF_IO
+ if mod == "uuid" && (method == "next_at" || (method == "next" && argc == 0)): return EFF_IO
+ if mod == "context":
+  if method in "remaining", "is_expired" && argc == 0: return EFF_IO
+  if method in "cancel", "is_canceled" && argc == 0: return EFF_SYNC
+  if method in "done", "err" && argc == 0: return EFF_IO | EFF_SYNC
+ if mod == "bufio":
+  if method in "read_byte", "peek_byte", "read_until_into", "read_line_into", "read_line", "read_exact_into", "read_all_into", "skip_until", "flush", "write_str", "write_byte", "write_line": return EFF_IO
+  if method in "read", "write" && argc == 1: return EFF_IO
+ if mod == "http":
+  if method in "set_nonblock", "poll_read", "poll_accept", "accept", "accept_conn": return EFF_NET
+  if method == "port" && argc == 0: return EFF_NET
+  if method in "read_raw", "write_raw", "read_req", "write_resp", "write_resp_ex", "write_chunk", "write_chunk_end", "write_request", "read_resp": return EFF_IO | EFF_NET
+  if method == "request" && argc >= 7: return EFF_IO | EFF_NET
+  if method == "get" && argc >= 4: return EFF_IO | EFF_NET
+ if mod == "h2" && method in "send", "send_timeout": return EFF_IO | EFF_NET
  0
 
 _add_eff_list(sp *Pool, ctx const *Ctx, es, en uint, mask *uint, err *str) bool uses alloc:
@@ -157,6 +195,27 @@ _import_member_eff(w *AuditW, owner, member str, bare bool) uint:
   res |= e
  res
 
+_import_method_eff(w *AuditW, method str, argc uint) uint:
+ md = w.ctx.mods[w.mid]
+ res = 0
+ for ii..md.imp_n:
+  ip = _std_mod_name(w.ctx.imports[md.imp_s + ii].path)
+  res |= _std_method_eff(ip, method, argc)
+ res
+
+_aw_ty(w *AuditW, tid, d uint):
+ if tid == NO || tid >= w.ctx.tys.len || w.err.len > 0: return
+ if d > 64: return
+ te = w.ctx.tys[tid]; k = te.kind
+ if k == TE_NAMED: w.mask |= _import_member_eff(w, "", te.s, true)
+ elif k == TE_QUAL: w.mask |= _import_member_eff(w, te.s, te.s2, false)
+ elif k == TE_GENERIC:
+  w.mask |= _import_member_eff(w, te.s, te.s2, te.s.len == 0)
+  for i..te.b: _aw_ty(w, w.ctx.ids[te.a + i], d + 1)
+ elif k in TE_PTR, TE_SLICE, TE_OPT, TE_ARRAY: _aw_ty(w, te.a, d + 1)
+ elif k == TE_TUPLE:
+  for i..te.b: _aw_ty(w, w.ctx.ids[te.a + i], d + 1)
+
 _aw_if(w *AuditW, id, d uint):
  if id >= w.ctx.ifs.len || w.err.len > 0: return
  df = w.ctx.ifs[id]
@@ -177,7 +236,7 @@ _aw_ss(w *AuditW, s, n, d uint):
   if sid >= w.ctx.stmts.len: continue
   st = w.ctx.stmts[sid]; k = st.kind
   if k in SK_EXPR, SK_INCDEC, SK_WITH, SK_USE: _aw_e(w, st.a, d + 1)
-  elif k == SK_DECL { if st.b != NO: _aw_e(w, st.b, d + 1) }
+  elif k == SK_DECL { if st.a != NO: _aw_ty(w, st.a, 0); if st.b != NO: _aw_e(w, st.b, d + 1) }
   elif k == SK_UNPACK: _aw_e(w, st.c, d + 1)
   elif k == SK_ASSIGN { _aw_e(w, st.a, d + 1); _aw_e(w, st.c, d + 1) }
   elif k == SK_RETURN { if st.a != NO: _aw_e(w, st.a, d + 1) }
@@ -198,7 +257,8 @@ _aw_e(w *AuditW, id, d uint):
  if id == NO || id >= w.ctx.exprs.len || w.err.len > 0: return
  if d > 256 { w.err = "audit_depth"; return }
  ex = w.ctx.exprs[id]; k = ex.kind
- if k == EK_UNARY || k == EK_CAST: _aw_e(w, ex.b, d + 1)
+ if k == EK_UNARY: _aw_e(w, ex.b, d + 1)
+ elif k == EK_CAST { _aw_ty(w, ex.a, 0); _aw_e(w, ex.b, d + 1) }
  elif k == EK_BINARY { _aw_e(w, ex.b, d + 1); _aw_e(w, ex.c, d + 1) }
  elif k == EK_INDEX || k == EK_COALESCE { _aw_e(w, ex.a, d + 1); _aw_e(w, ex.b, d + 1) }
  elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY: _aw_e(w, ex.a, d + 1)
@@ -216,12 +276,13 @@ _aw_e(w *AuditW, id, d uint):
    if cid < w.ctx.exprs.len:
     ce = w.ctx.exprs[cid]
     if ce.kind == EK_IDENT: w.mask |= _bi_eff(ce.s)
+    elif ce.kind == EK_FIELD: w.mask |= _import_method_eff(w, ce.s, ex.ival)
   _aw_e(w, ex.a, d + 1)
   for i..ex.ival: _aw_e(w, w.ctx.cargs[ex.d + i].val, d + 1)
  elif k == EK_FSTR { for i..ex.c { pe = w.ctx.ids[ex.a + i]; if pe != NO: _aw_e(w, pe, d + 1) } }
  elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b: _aw_e(w, w.ctx.ids[ex.a + i], d + 1) }
  elif k == EK_IN { _aw_e(w, ex.a, d + 1); for i..ex.c: _aw_e(w, w.ctx.ids[ex.b + i], d + 1) }
- elif k == EK_STRUCT { for i..ex.c: _aw_e(w, w.ctx.lfields[ex.b + i].val, d + 1) }
+ elif k == EK_STRUCT { if ex.a != NO: _aw_ty(w, ex.a, 0); for i..ex.c: _aw_e(w, w.ctx.lfields[ex.b + i].val, d + 1) }
  elif k == EK_IF: _aw_if(w, ex.a, d + 1)
  elif k == EK_MATCH: _aw_match(w, ex.a, ex.b, ex.c, d + 1)
  elif k == EK_TRUST { w.mask |= EFF_TRUST | EFF_MEM; _aw_ss(w, ex.a, ex.b, d + 1) }
@@ -258,6 +319,12 @@ _audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str) bool uses a
    if dl.val != NO: _aw_e(&w, dl.val, 0)
   elif dl.kind == DK_CONST:
    if dl.val != NO: _aw_e(&w, dl.val, 0)
+  elif dl.kind == DK_STRUCT:
+   for fi..dl.d: _aw_ty(&w, ctx.fields[dl.c + fi].ty, 0)
+  elif dl.kind == DK_ENUM:
+   for vi..dl.d:
+    vr = ctx.variants[dl.c + vi]
+    for fi..vr.f_n: _aw_ty(&w, ctx.fields[vr.f_s + fi].ty, 0)
   elif dl.kind == DK_IFACE:
    for ji..dl.b:
     ifm = ctx.imethods[dl.a + ji]

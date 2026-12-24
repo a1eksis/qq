@@ -1,0 +1,79 @@
+/// Review the same projection as the editor without changing the source.
+import view_expr: PY,JS,GO
+
+USAGE="usage: qq view [--style python|js|go] [--diff [OLD]] FILE | qq view --flow NAME FILE"
+
+_error(msg,file str="") int uses io:
+ io.eprint("qq view: ");io.eprint(msg);io.eprintln(file)
+ 1
+
+_style(name str) uint:
+ if name in "python","py": PY
+ elif name in "javascript","js","ts": JS
+ elif name=="go": GO
+ else: 0
+
+_head(file str) Buf!exec|limit|io uses io alloc mem:
+ // Resolve directory symlinks before .., just as fs.read_buf does.
+ path=fs.real_path(file)?
+ dir=source_path.parent(path,source_path.volume(path)>0)
+ obj=f"HEAD:./{pool.path_base(path)}"
+ os.exec_output(["git","-C",dir,"cat-file","blob",obj.as_str()])?
+
+_read(lang uint,file str,head bool=false) ?Buf uses io mem alloc:
+ if head:
+  data=_head(file) !_ { _=_error("cannot read HEAD for ",file);return none }
+  label=f"HEAD:{file}"
+  return view_render.project(lang,label,data)
+ if !fs.is_file(file) { _=_error("expected a regular file: ",file);return none }
+ data=fs.read_buf(file) !_ { _=_error("cannot read ",file);return none }
+ view_render.project(lang,file,data)
+
+_stage(text str) Buf!io uses io alloc:
+ f,p=fs.temp_file_new("qq_view_")?
+ f.write_all(text) !_ { f.close();_=fs.remove(p);fail io }
+ f.close()
+ p
+
+// Only Git's hunks enter the output. The temporary paths never appear in a review.
+_diff(lang uint,left,right str)!io uses io alloc:
+ if left==right: return
+ p=_stage(left)?
+ defer _=fs.remove(p)
+ q=_stage(right)?
+ defer _=fs.remove(q)
+ diff=os.capture(["git","diff","--no-index","--no-ext-diff","--no-textconv","--no-color","--text","-U3","--",p.as_str(),q.as_str()]) !_: fail io
+ diff.code==1 else io
+ start=str.find(diff.stdout,"\n@@ ") else io
+ ext=if lang==PY: "py" elif lang==JS: "ts" else: "go"
+ io.print(f"--- before.{ext}\n+++ after.{ext}")
+ io.print(diff.stdout.as_str()[start..])
+
+_usage() int uses io {io.eprintln(USAGE);2}
+
+run(st,n uint) int uses io mem alloc:
+ i=st;lang=0;diff=false;paths=false;old="";file="";flow=""
+ while i<n:
+  a=os.argv(i);i++
+  if !paths&&a=="--": paths=true
+  elif !paths&&a=="--style":
+   if lang!=0||i==n: return _usage()
+   lang=_style(os.argv(i));i++
+   if lang==0: return _usage()
+  elif !paths&&a=="--diff"&&!diff: diff=true
+  elif !paths&&a=="--flow":
+   if flow.len>0||i==n: return _usage()
+   flow=os.argv(i);i++
+   if flow.len==0||str.starts_with(flow,"-"): return _usage()
+  elif !paths&&str.starts_with(a,"-")||a.len==0||old.len>0: return _usage()
+  else {old=file;file=a}
+ if file.len==0||!diff&&old.len>0: return _usage()
+ if flow.len>0:
+  if lang!=0||diff: return _usage()
+  return view_flow.cmd(flow,file)
+ if lang==0: lang=PY
+ right=_read(lang,file) else return 1
+ if !diff {io.print(right);return 0}
+ left=_read(lang,if old.len>0: old else: file,old.len==0) else return 1
+ _diff(lang,left,right) !_: return _error("cannot compare views with Git")
+ 0

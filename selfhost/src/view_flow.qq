@@ -1,0 +1,79 @@
+/// Draw the reachable blocks of one checked function's safety CFG.
+import ast.*
+import scfg_ir.*
+
+_render(sm const *tys.Sema,c const *Scfg,out *Buf) bool uses alloc:
+ if c.failed || c.entry>=c.blocks.len: return false
+ f=sm.fns[c.fn_id]
+ // Synthetic jumps and implicit returns point at the enclosing loop or function.
+ use lines=vec.zeros<uint>(c.blocks.len)
+ for op in c.ops:
+  if op.span.file!=f.file || op.kind in SC_EXIT,SC_DROP,SC_CHECK_SEND: continue
+  lines[op.block]=op.span.line
+ use seen=vec.zeros<bool>(c.blocks.len)
+ use todo=vec.with_cap<uint>(c.blocks.len)
+ todo.push(c.entry)
+ seen[c.entry]=true
+ out.push("flowchart TD\n")
+ i=0
+ while i<todo.len:
+  id=todo[i]
+  i++
+  term=c.blocks[id].terminator_op
+  if term>=c.ops.len: return false
+  op=c.ops[term]
+  branch=op.subkind==SC_BRANCH
+  two=branch && op.target!=op.target2
+  line=op.span.line
+  if lines[id]>0 && (branch || op.aux==NO): line=lines[id]
+  out.push(f"  b{id}")
+  out.push(if two: "{\"" elif branch: "[\"" else: "([\"")
+  if id==c.entry:
+   fd=sm.ctx.fndecls[(f.decl as uint)-1]
+   if fd.recv.len>0: out.push(f"{fd.recv}.")
+   out.push(fd.name)
+   out.push(" · ")
+  out.push(f"L{line}")
+  if two: out.push(" · branch\"}\n")
+  elif branch: out.push("\"]\n")
+  else:
+   out.push(if op.flags==0: " · return\"])\n" else: " · exit\"])\n")
+   continue
+  // The first target of a short-circuit expression can be either truth value.
+  for j..(if two: 2 else: 1):
+   target=if j==0: op.target else: op.target2
+   if target>=seen.len: return false
+   out.push(f"  b{id} --> b{target}\n")
+   if !seen[target]:
+    seen[target]=true
+    todo.push(target)
+ true
+
+_show(ctx *Ctx,name str) int uses io alloc mem:
+ sm=chk.check(ctx)
+ if ctx.errs>0: return 1
+ use out=str.buf_new()
+ decl,id,msg=cost.resolve(&sm,name,&out)
+ if msg.len>0: return cli_aux.query_error(name,msg,false)
+ if decl==0: return cli_aux.query_error(name,"expected a function",false)
+ if id==NO:
+  for i..sm.fns.len:
+   if sm.fns[i].decl!=decl: continue
+   if id!=NO: return cli_aux.query_error(name,"multiple specializations, select a qualified name from qq cost",false)
+   id=i
+ if id==NO: return cli_aux.query_error(name,"no checked specialization, include a caller",false)
+ use cfg=scfg_lower.lower_fn(&sm,id)
+ out.clear()
+ if !_render(&sm,&cfg,&out): return cli_aux.query_error(name,"could not lower control flow",false)
+ io.print(out)
+ 0
+
+cmd(name,file str) int uses io alloc mem:
+ use sp=pool.pool_new()
+ use files=vec.new<str>()
+ files.push(file)
+ ctx=ctx_new()
+ defer cli_aux.close_ctx_srcs(&ctx)
+ rc=refs.load_cli(&sp,&files,&ctx,false)
+ if rc!=0: return rc
+ _show(&ctx,name)

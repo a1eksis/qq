@@ -176,3 +176,55 @@ run(ctx *Ctx, query str, count, json, tests bool) int uses io alloc mem:
  if count || json: b.push_byte('\n')
  io.print(b.as_str())
  0
+
+// Mermaid decodes numeric entities after parsing the quoted label.
+_graph_label(b *Buf,s str) uses alloc:
+ valid=str.is_utf8(s)
+ for c in s:
+  if c<32 || c==127: b.push_byte(' ')
+  elif (c in '"','#','&','<','>','%','`','\\') || (!valid && c>=128): b.push(f"#{c as uint};")
+  else: b.push_byte(c)
+
+_graph_name(sm *Sema,id uint,lines bool,label *Buf,index *map.StrMap) uses alloc mem:
+ label.clear()
+ if id<sm.fns.len:
+  f=sm.fns[id]
+  if f.is_test: label.push(f"{sm.ctx.mods[f.module].name}.test {f.name}")
+  elif drop_plan.is_helper(sm,id): label.push(f"drop {sm.fmt_ty(drop_plan.helper_ty(sm,id),index)}")
+  else: cost.fn_name(sm,id,label,index)
+  if lines: label.push(f":{f.line}")
+ else:
+  g=sm.globals[id-sm.fns.len]
+  label.push(f"mut {sm.ctx.mods[g.module].name}.{g.name}")
+  if lines: label.push(f":{g.line}")
+
+// Expand user modules and requested files, keeping direct dependencies as leaves.
+pkg mermaid(sm *Sema,files *Vec<str>,opts rmap.MapOpts,b *Buf) uses io alloc mem:
+ use graph=Graph{}
+ graph._build(sm,false)
+ use roots=source_path.roots(&sm.ctx.sp,files)
+ use scope=vec.zeros<byte>(graph.heads.len)
+ for id..scope.len:
+  mi=if id<sm.fns.len: sm.fns[id].module else: sm.globals[id-sm.fns.len].module
+  m=sm.ctx.mods[mi]; lib=sigs.is_std_mod(sm.ctx,m)
+  if lib && opts.no_std: continue
+  expand=if opts.module.len>0: m.name==opts.module else: !lib || roots.has(sm.ctx.files[m.file].path)
+  scope[id]=if expand: 2 else: 1
+ b.push("flowchart LR\n  %% Static dependencies include function values and globals.\n")
+ use label=str.buf_new()
+ use arrows=str.buf_new()
+ use lp=pool.pool_new(); use index=map.str_new()
+ cost.init_labels(sm.ctx,&lp,&index)
+ for id..scope.len:
+  if scope[id]==0: continue
+  show=scope[id]==2
+  e=graph.heads[id]
+  while e!=NO:
+   caller=graph.edges[e].caller; e=graph.edges[e].next
+   if scope[caller]!=2: continue
+   show=true
+   arrows.push(f"  n{caller} --> n{id}\n")
+  if !show: continue
+  _graph_name(sm,id,opts.lines,&label,&index)
+  b.push(f"  n{id}[\""); _graph_label(b,label); b.push("\"]\n")
+ b.push(arrows)

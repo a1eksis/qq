@@ -128,6 +128,37 @@ test "reader": assert(read() == 3)
     (tmp / "invalid.qq").write_text("broken() uint: missing()\n")
     err = json.loads(run("impact", "broken", "--json", "invalid.qq", cwd=tmp, code=1))
     assert not err["ok"] and err["errors"][0]["code"] == "E108"
+    check_review(run, tmp)
+
+
+def check_review(run, tmp):
+    graph = run("map", "--mermaid", "--no-std", "client.qq", cwd=tmp)
+    assert graph == run("map", "--mermaid", "--no-std", "client.qq", cwd=tmp)
+    nodes = dict(line.strip()[:-2].split('["', 1) for line in graph.splitlines() if '["' in line)
+    edges = {(nodes[a], nodes[b]) for a, b in (line.strip().split(" --> ") for line in graph.splitlines() if " --> " in line)}
+    assert {("client.cycle", "client.cycle"), ("client.read", "mut client.cached"), ("mut client.cached", "lib.leaf"),
+            ("client.get#60;A#62;", "client.A.read"), ("client.get#60;B#62;", "client.B.read")} <= edges
+    err = run("map", "--mermaid", "--json", "client.qq", code=2, cwd=tmp)
+    assert json.loads(err)["errors"][0]["code"] == "E001"
+    flow = run("view", "--flow", "cycle", "client.qq", cwd=tmp)
+    assert flow.startswith("flowchart TD\n") and "cycle · L8 · branch" in flow and " · return" in flow
+    run("view", "--flow", "get", "client.qq", code=1, cwd=tmp)
+    assert "get · L7" in run("view", "--flow", "client.get<A>", "client.qq", cwd=tmp)
+    run("view", "--flow", "cycle", "--diff", "client.qq", code=2, cwd=tmp)
+    if not shutil.which("git"):
+        return
+    # CR inside a raw string is data. Outside the literal CRLF is just a line ending.
+    before, after = tmp / "old file.qq", tmp / "-new.qq"
+    src = b'message() str: r"head\ntail"\n'
+    before.write_bytes(src)
+    after.write_bytes(src.rstrip() + b"\r\n")
+    assert not run("view", "--diff", "--", before.name, after.name, cwd=tmp)
+    edited = src.replace(b"\n", b"\r\n")
+    after.write_bytes(edited)
+    for style, ext in (("python", "py"), ("js", "ts"), ("go", "go")):
+        diff = run("view", "--style", style, "--diff", "--", before.name, after.name, cwd=tmp)
+        assert diff.startswith(f"--- before.{ext}\n+++ after.{ext}\n@@ ") and r"head\r\ntail" in diff, diff
+    assert before.read_bytes() == src and after.read_bytes() == edited
 
 
 def check_cost(run, tmp):
@@ -691,7 +722,7 @@ def check_help(qq, work, *, seed=False):
     if seed:
         return
     commands = ("build run test t d check c sigs s explain sym find std impact refs context x "
-                "map m verify v ownership cost safety audit doc fmt init serve lsp update get "
+                "map m verify v ownership cost safety audit doc fmt view init serve lsp update get "
                 "add rm sync tidy list pkg-verify cache info").split()
     for cmd in commands:
         explicit = run("help", cmd).stdout

@@ -388,7 +388,7 @@ cmd_sym(st, n uint) int uses io alloc mem:
  0
 
 cmd_map(st,n uint,summary bool) int uses io alloc mem:
- opts=rmap.MapOpts{=summary}; dead=false; timings=false
+ opts=rmap.MapOpts{=summary}; dead=false; timings=false; mermaid=false
  use fsp=pool_new(); use files=vec.new<str>()
  i = st
  while i < n:
@@ -396,6 +396,7 @@ cmd_map(st,n uint,summary bool) int uses io alloc mem:
   if a == "--summary" || a == "-s": opts.summary = true
   elif a == "--no-edges": opts.no_edges = true
   elif a == "--no-std": opts.no_std = true
+  elif a == "--mermaid": mermaid = true
   elif a == "--dead": dead = true
   elif a == "--no-verify": _ = 0
   elif a == "--lines": opts.lines = true
@@ -404,9 +405,12 @@ cmd_map(st,n uint,summary bool) int uses io alloc mem:
   elif a == "-m" || a == "--module":
    if i + 1 >= n: return check_usage(st,n,join2(&fsp,"qq map: missing value for ",a))
    i++; opts.module = os.argv(i)
+   if str.starts_with(opts.module,"--") || (opts.module in "-m","-s"): return check_usage(st,n,join2(&fsp,"qq map: missing value for ",a))
   elif str.starts_with(a, "-"): return check_usage(st,n,join2(&fsp,"qq map: unknown flag ",a))
   else: files.push(a)
   i++
+ if mermaid && (opts.json || opts.summary || opts.no_edges || dead):
+  return check_usage(st,n,"qq map: --mermaid cannot be combined with --json, --summary, --no-edges or --dead")
  t0 = os.now_ns()
  ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
  rc=refs.load_cli(&fsp,&files,&ctx,opts.json)
@@ -424,7 +428,8 @@ cmd_map(st,n uint,summary bool) int uses io alloc mem:
   if dead:
    use rr=reach.compute(&sm,sm.main_fn,false)
    reach.format_dead_to(&sm, &rr, &ds_b)
-  rmap.format_map_to(0 as *ast.Ctx, &sm, opts, &out_b)
+  if mermaid: impact.mermaid(&sm, &files, opts, &out_b)
+  else: rmap.format_map_to(0 as *ast.Ctx, &sm, opts, &out_b)
  out = out_b.as_str(); ds = ds_b.as_str()
  t3 = os.now_ns()
  if opts.json && ds.len > 0 && out.len >= 2 && out[out.len - 2] == '}':

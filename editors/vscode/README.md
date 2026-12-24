@@ -36,6 +36,8 @@ Click the book in the status bar or run **qq: Read As…**. Pick Python, JavaScr
 
 Edit the source on the left. The tabs on the right (`main.qq.py`, `main.qq.ts`, `main.qq.go`) are read-only views. The compiler parses qq locally and formats each view as you type. No other language tools are required. These views explain the code and aren’t meant to run. A `qq |` comment preserves a declaration the reader can't express. Reading pauses for incomplete syntax or files over 128 KiB.
 
+To review the saved changes in a terminal, try `qq view --style go --diff examples/frames.qq` from the qq checkout. It compares the file with `HEAD`. Leave out `--diff` to see the whole file. Try `--style python` or `--style js` for the other two views.
+
 Try `xs Vec<uint>=[1,2,3]` in a test. In `for i,x in xs:` the first name is the index. In `for k,v in m:` over an `OwnedStrMap`, it’s the key.
 
 In Python and TypeScript views, `ignore_error(check, read())` discards an error from `check` while letting an error from `read()` propagate. For a call whose signature is outside the file, `discard_result` marks the explicit discard without guessing which errors the call can return.

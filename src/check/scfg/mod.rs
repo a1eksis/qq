@@ -6,10 +6,11 @@ mod global;
 #[cfg(test)]
 mod dropval_tests;
 mod cleanup;
-mod summary;
+pub(super) mod summary;
 mod summary_ast;
 mod solve;
 pub(crate) mod smoke;
+pub(crate) mod cutover;
 #[cfg(test)]
 mod facts_tests;
 
@@ -28,14 +29,14 @@ const MOVE: u8 = 16;
 const SEND: u8 = 32;
 const ESCAPE: u8 = 64;
 
-struct Facts {
+pub(super) struct Facts {
     flags: Vec<u8>,
     non_owning_receivers: Vec<bool>,
     receiver_closures: super::fx::FxSet<super::FnId>,
 }
 
 impl Facts {
-    fn new(c: &Checked) -> Self {
+    pub(super) fn new(c: &Checked) -> Self {
         let types = &c.types;
         let modules = &c.program.modules;
         let templates: super::fx::FxSet<_> = modules.iter().enumerate().flat_map(|(mi, module)| {
@@ -105,7 +106,7 @@ impl Facts {
     }
 
     fn non_owning_receiver(&self, sid: crate::types::StructId) -> bool { self.non_owning_receivers[sid.0 as usize] }
-    fn moves(&self, ty: TyId) -> bool { ty != super::fx::NO_TY && self.flags[ty.0 as usize] & MOVE != 0 }
+    pub(super) fn moves(&self, ty: TyId) -> bool { ty != super::fx::NO_TY && self.flags[ty.0 as usize] & MOVE != 0 }
     fn owns(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & OWN != 0 }
     fn send(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & SEND != 0 }
     fn escape(&self, ty: TyId) -> bool { ty != super::fx::NO_TY && self.flags[ty.0 as usize] & ESCAPE != 0 }
@@ -475,7 +476,7 @@ impl Walker<'_> {
     }
 }
 
-fn lower_fn(c: &Checked, sm: &SourceMap, facts: &Facts, sig: &FnSig, body: &[StmtId]) -> Scfg {
+pub(super) fn lower_fn(c: &Checked, sm: &SourceMap, facts: &Facts, sig: &FnSig, body: &[StmtId]) -> Scfg {
     let mut w = Walker::new(c, sm, facts, Some(sig), sig.span, sig.ret, Scfg::new(sig.id.0));
     if let Some(&ty) = c.drops.helpers.get(&sig.id) { w.cleanup_body(ty); }
     else { w.body(body); }

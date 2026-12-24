@@ -1,0 +1,102 @@
+/// Sole-checker `--safety-cfg-cutover` driver and v1 JSON evidence report.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_lower.*; import scfg_state.*; import scfg_solve.*; import scfg_sum.*
+import safety_flags; import safety_util; import drop_plan; import pool; import std/vec; import std/str
+import validate; import validate_facts; import validate_frame
+
+struct CutoverReport:
+ legacy_safety_runs uint
+ frontend_ok, complete, summaries_converged bool
+ fns_eligible, fns_checked, fns_failed, fns_unconverged uint
+ findings_truncated bool
+
+frontend_failed(legacy_runs uint) CutoverReport:
+ CutoverReport{
+  legacy_safety_runs=legacy_runs
+  frontend_ok=false
+  complete=legacy_runs==0
+  summaries_converged=true
+ }
+
+format_json(rep const *CutoverReport, sb *Buf) uses alloc:
+ sb.push("{\"version\":1,\"checker\":\"scfg\",\"legacy_safety_runs\":"); sb.push_u64(rep.legacy_safety_runs)
+ sb.push(",\"frontend_ok\":"); sb.push(if rep.frontend_ok: "true" else: "false")
+ sb.push(",\"complete\":"); sb.push(if rep.complete: "true" else: "false")
+ sb.push(",\"summaries_converged\":"); sb.push(if rep.summaries_converged: "true" else: "false")
+ sb.push(",\"fns_eligible\":"); sb.push_u64(rep.fns_eligible)
+ sb.push(",\"fns_checked\":"); sb.push_u64(rep.fns_checked)
+ sb.push(",\"fns_failed\":"); sb.push_u64(rep.fns_failed)
+ sb.push(",\"fns_unconverged\":"); sb.push_u64(rep.fns_unconverged)
+ sb.push(",\"findings_truncated\":"); sb.push(if rep.findings_truncated: "true" else: "false")
+ sb.push_byte('}')
+
+_init_ty_flags(sm *Sema) uses alloc mem:
+ _=safety_util.init_ty_flags(sm)
+ ns=sm.structs.len; ne=sm.enums.len
+ use owning=vec.with_cap<byte>(ns+ne)
+ use has_ar=vec.zeros<byte>(ns)
+ for fi..sm.fns.len:
+  rv=sm.fns[fi].recv
+  if rv!=NO && sm.fns[fi].has_arena_trust && rv<ns: has_ar[rv]=1
+ for i..ns: owning.push(if drop_plan.explicit_close_recv(sm, i): 1 else: 0)
+ for i..ne: owning.push(if drop_plan.explicit_close_recv(sm, RECV_ENUM | i): 1 else: 0)
+ safety_flags.propagate(sm, &owning, &has_ar)
+
+validate_cutover(sm *Sema) uses alloc mem io:
+ _init_ty_flags(sm)
+ use sum=build_summaries(sm)
+ use vf=validate_facts.from_scfg(sm, &sum)
+ validate.check_globals(sm, &vf)
+ for fi..sm.fns.len:
+  if sm.fns[fi].erased_helper || drop_plan.is_helper(sm, fi): continue
+  locals=validate.check_fn(sm, &vf, fi)
+  validate_frame.finish(sm, fi, sm.drops.pend_drops.len, locals)
+
+_to_loc(ctx const *Ctx, sp ScfgSpan) ?SourceLoc:
+ if sp.line==0 || sp.file>=ctx.files.len: return none
+ SourceLoc{file=sp.file line=sp.line col=sp.col}
+
+_promote_diag(sm *Sema, d ScfgDiag, f FnInfo) uses alloc mem io:
+ p=_to_loc(sm.ctx, d.primary) ?? SourceLoc{file=f.file line=f.line col=f.col}
+ m=_to_loc(sm.ctx, d.invalidation)
+ b=_to_loc(sm.ctx, d.origin)
+ err_fix_at(sm.ctx, diag_code(d.kind), p.file, p.line, p.col, diag_msg(d.kind), FX_NONE, 0, "", mutation=m, binding=b)
+
+run(sm *Sema) CutoverReport uses alloc mem io:
+ if sm.ctx.errs>0: return frontend_failed(sm.legacy_safety_runs)
+ _init_ty_flags(sm)
+ use sum=build_summaries(sm)
+ rep=CutoverReport{
+  legacy_safety_runs=sm.legacy_safety_runs
+  frontend_ok=true
+  complete=false
+  summaries_converged=sum.converged
+ }
+ for fid..sm.fns.len:
+  f=sm.fns[fid]
+  if f.body_n==0 || f.erased_helper || drop_plan.is_helper(sm, fid): continue
+  rep.fns_eligible++
+  cfg=lower_fn(sm, fid)
+  if cfg.failed:
+   rep.fns_failed++
+   msg=pool.join3(&sm.ctx.sp, "Safety CFG lowering failed for '", safety_util.fn_disp(sm, f), "'")
+   err_code(sm.ctx, "E122", f.file, f.line, f.col, msg)
+   cfg.close(); continue
+  sr=solve_cfg(sm, &cfg, &sum)
+  rep.fns_checked++
+  if !sr.converged:
+   rep.fns_unconverged++
+   msg=pool.join3(&sm.ctx.sp, "Safety CFG solver did not converge for '", safety_util.fn_disp(sm, f), "'")
+   err_code(sm.ctx, "E122", f.file, f.line, f.col, msg)
+  for i..sr.diags.len: _promote_diag(sm, sr.diags[i], f)
+  sr.close(); cfg.close()
+ rep.complete=rep.legacy_safety_runs==0 && rep.fns_eligible==rep.fns_checked && rep.fns_failed==0 && rep.fns_unconverged==0 && !rep.findings_truncated
+ rep
+
+run_emit(sm *Sema, as_json bool, sb *Buf) uses alloc mem io:
+ rep=run(sm)
+ if as_json: format_json(&rep, sb)
+
+emit_frontend_failed(as_json bool, sb *Buf) uses alloc:
+ if as_json:
+  rep=frontend_failed(0)
+  format_json(&rep, sb)

@@ -94,11 +94,8 @@ pub(super) struct Checker<'a> {
     pub packed_arr_exprs: FxSet<ExprId>,
     pub fn_calls_extern: FxSet<FnId>,
     pub expanded_reflect: FxSet<usize>,
-    pub warn_leaks: bool,
-    pub freestanding: bool,
-    pub stack_limit: Option<u64>,
-    pub sm: &'a SourceMap,
-    pub diags: &'a mut DiagBag,
+    pub warn_leaks: bool, pub freestanding: bool, pub stack_limit: Option<u64>, pub legacy_safety_runs: u32,
+    pub sm: &'a SourceMap, pub diags: &'a mut DiagBag,
 }
 pub fn check(program: Program, sm: &SourceMap, diags: &mut DiagBag) -> Checked {
     check_with_opts(program, sm, diags, CheckOpts::default())
@@ -129,7 +126,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         drops: destruction::Destructors::default(),
         stmt_var_ty: HashMap::new(), stmt_close: HashMap::new(), stmt_with_key: HashMap::new(), vtables: Vec::new(),
         vtable_map: FxMap::default(), expr_iface_box: HashMap::new(), docs: HashMap::new(),
-        const_arr_exprs: FxSet::default(), packed_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
+        const_arr_exprs: FxSet::default(), packed_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, legacy_safety_runs: 0, sm, diags,
     };
     c.register_modules(&mut modules);
     c.modules = &modules;
@@ -165,7 +162,10 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         c.stmt_var_ty.reserve(arena.stmts.len() / 2);
         c.check_bodies_report(&mut arena, &mut ctx);
         if c.types.structs.len() + c.types.enums.len() > ntypes { c.check_type_cycles(); }
-        if c.reported_cycles.is_empty() { c.complete_drops(&mut arena, &mut ctx); }
+        if c.reported_cycles.is_empty() && opts.safety_cfg_cutover {
+            c.materialize_owned(&mut arena);
+            c.validate_cutover(&mut arena, &modules);
+        } else if c.reported_cycles.is_empty() { c.complete_drops(&mut arena, &mut ctx); }
         c.report_effects(&arena, &mut ctx);
         c.check_erased_effects();
         c.check_freestanding();
@@ -182,7 +182,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         drops: c.drops, fn_values: c.fn_values,
         thread_substs,
         stmt_var_ty: c.stmt_var_ty, stmt_close: c.stmt_close, stmt_with_key: c.stmt_with_key, vtables: c.vtables,
-        expr_iface_box: c.expr_iface_box, docs: c.docs,
+        expr_iface_box: c.expr_iface_box, docs: c.docs, erased_generated: c.erased.generated, legacy_safety_runs: c.legacy_safety_runs,
         program: Program { arena, modules },
     }
 }

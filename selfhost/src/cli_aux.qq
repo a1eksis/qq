@@ -1,6 +1,6 @@
 /// Shared CLI helpers and analysis/tooling subcommands (`fmt`, `check`, `sigs`, `sym`, `map`, `doc`, `verify`).
 
-import pool.*; import scfg_smoke
+import pool.*; import scfg_smoke; import scfg_cutover
 
 qq_version() str: "0.8.17"
 
@@ -202,9 +202,8 @@ pkg check_usage(st,n uint,msg str) int uses io alloc mem:
  2
 
 cmd_check(st,n uint,compact bool) int uses io alloc mem:
- as_json = false; fix = false; dry_run = false; atomic=false; dead = false; timings = false; cfg_shadow=false; warn_leaks = false; freestanding = false; has_sl = false; stack_limit = 0
- use fsp=pool_new()
- use files=vec.new<str>(); use given=vec.new<str>()
+ as_json=false; fix=false; dry_run=false; atomic=false; dead=false; timings=false; cfg_shadow=false; cfg_cutover=false; warn_leaks=false; freestanding=false; has_sl=false; stack_limit=0
+ use fsp=pool_new(); use files=vec.new<str>(); use given=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
@@ -215,29 +214,28 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   elif a == "--dry-run": dry_run = true
   elif a == "--dead": dead = true
   elif a == "--safety-cfg-shadow": cfg_shadow = true
+  elif a == "--safety-cfg-cutover": cfg_cutover = true
   elif a == "--timings": timings = true
   elif a == "--warn-leaks": warn_leaks = true
   elif a == "--freestanding": freestanding = true
   elif a == "--stack-limit":
    if i+1>=n: return check_usage(st,n,"qq check: missing value for --stack-limit")
-   i++
-   s=os.argv(i)
+   i++; s=os.argv(i)
    stack_limit=_stack_bytes(s) else return check_usage(st,n,join3(&fsp,"qq check: invalid --stack-limit '",s,"' (expected unsigned bytes)"))
    has_sl=true
   elif str.starts_with(a,"-"): return check_usage(st,n,join2(&fsp,"qq check: unknown flag ",a))
   else { files.push(a); given.push(a) }
   i++
+ if cfg_shadow && cfg_cutover: return check_usage(st,n,"qq check: choose either --safety-cfg-shadow or --safety-cfg-cutover")
  if atomic&&(!fix||dry_run): return check_usage(st,n,"qq check: --atomic requires --fix without --dry-run")
  mf=load.Manifest{}
  // Repairs, including previews, must target the literal path supplied by the caller.
  if files.len==0 || !fix:
   msg=resolve_inputs(&fsp,&files,&mf)
   if msg.len>0: return check_usage(st,n,msg)
- use edits=vec.new<load.Edit>(); use preview=str.buf_new()
- use touched=vec.new<Buf>()
+ use edits=vec.new<load.Edit>(); use preview=str.buf_new(); use touched=vec.new<Buf>()
  tot_ed = 0; tot_fl = 0; remaining = 8; aborted = false
- t_start = os.now_ns(); load_ns = 0; chk_ns = 0
- has_err = false
+ t_start = os.now_ns(); load_ns = 0; chk_ns = 0; has_err = false
  while true:
   t0 = os.now_ns()
   ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
@@ -245,17 +243,18 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   lok = load.load_edits(&ctx,&files,edits.as_slice())
   t1 = os.now_ns(); load_ns += t1 - t0
   has_err = !lok
-  use ds_b = str.buf_new()
-  use sh_b = str.buf_new()
+  use ds_b = str.buf_new(); use sh_b = str.buf_new(); use co_b = str.buf_new()
   if lok:
-   sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit)
+   sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit, cfg_cutover)
    t2 = os.now_ns(); chk_ns += t2 - t1
+   if cfg_cutover: scfg_cutover.run_emit(&sm, as_json, &co_b)
    has_err = ctx.errs > 0
    if cfg_shadow && !scfg_smoke.shadow_emit(&sm, as_json, &sh_b) && !has_err: has_err=true
    if !has_err && dead && !aborted:
     use rr=reach.compute(&sm,sm.main_fn,false,include_tests=true)
     reach.format_dead_to(&sm,&rr,&ds_b)
    drop_val(&sm)
+  elif cfg_cutover: scfg_cutover.emit_frontend_failed(as_json, &co_b)
   if fix && has_err && !aborted && remaining>0 && ctx.diags.len>0:
    fr=autofix.apply_fixes(&ctx,&files,mf,dry_run,as_json,atomic,&touched,&edits,&preview)
    if fr.edits>0:
@@ -277,7 +276,7 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
     has_err=true
   if atomic && has_err { tot_ed = 0; tot_fl = 0 }
   use literal=source_path.literals(&fsp,&ctx,&given,&files)
-  autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds_b.as_str(),preview.as_str(),sh_b.as_str(),&literal)
+  autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds_b.as_str(),preview.as_str(),sh_b.as_str(),&literal,co_b.as_str())
   break
  if timings: print_timings(load_ns, chk_ns, "", 0, os.now_ns() - t_start)
  if has_err: 1 else: 0

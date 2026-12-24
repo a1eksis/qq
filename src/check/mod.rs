@@ -177,6 +177,7 @@ pub struct CheckOpts {
     pub warn_leaks: bool,
     pub freestanding: bool,
     pub stack_limit: Option<u64>,
+    pub safety_cfg_cutover: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +269,8 @@ pub struct Checked {
     pub expr_iface_box: HashMap<ExprId, u32>,
     /// Docs map keyed by `(module_idx, decl_name)`.
     pub docs: HashMap<(usize, String), String>,
+    pub(crate) erased_generated: fx::FxSet<FnId>,
+    pub(crate) legacy_safety_runs: u32,
 }
 
 impl Checked {

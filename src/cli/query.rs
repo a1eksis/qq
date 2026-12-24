@@ -37,7 +37,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         2
     };
     let (mut json, mut jsonl, mut compact, mut dead) = (false, false, false, false);
-    let (mut fix, mut show_t, mut warn_leaks, mut freestanding, mut safety_shadow) = (false, false, false, false, false);
+    let (mut fix, mut show_t, mut warn_leaks, mut freestanding, mut safety_shadow, mut safety_cutover) = (false, false, false, false, false, false);
     let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
     let mut batch = fix::Batch::default();
     while i < args.len() {
@@ -52,6 +52,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             "--warn-leaks" => warn_leaks = true,
             "--freestanding" => freestanding = true,
             "--safety-cfg-shadow" => safety_shadow = true,
+            "--safety-cfg-cutover" => safety_cutover = true,
             "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
                 Ok(n) => stack_limit = Some(n),
                 Err(e) => return usage(&e),
@@ -65,16 +66,22 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     if json && jsonl {
         return usage("qq check: choose either --json or --jsonl");
     }
+    if safety_shadow && safety_cutover {
+        return usage("qq check: choose either --safety-cfg-shadow or --safety-cfg-cutover");
+    }
+    if safety_cutover && jsonl {
+        return usage("qq check: --safety-cfg-cutover cannot be combined with --jsonl");
+    }
     if batch.atomic && (!fix || batch.dry_run) {
         return usage("qq check: --atomic requires --fix without --dry-run");
     }
     let mut given = (json || jsonl).then(|| files.iter().cloned().collect::<HashSet<_>>());
     let (files, manifest_src) = match loader::query_inputs(files, fix) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
     if manifest_src.is_some() && let Some(paths) = &mut given { paths.extend(files.iter().cloned()); }
-    let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
+    let opts = CheckOpts { warn_leaks, freestanding, stack_limit, safety_cfg_cutover: safety_cutover };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
-    let (ok, sm, diags, dead_out, shadow_report) = loop {
+    let (ok, sm, diags, dead_out, shadow_report, cutover_report) = loop {
         let (mut ok, mut sm, checked, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl, safety_shadow) {
             Ok((s, c, d)) => (!d.has_errors(), s, Some(c), d),
             Err((s, d)) => (false, s, None, d),
@@ -102,6 +109,15 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             }
             shadow_report = Some(report);
         }
+        let mut cutover_report = None;
+        if safety_cutover {
+            let report = match checked.as_ref() {
+                Some(c) => crate::check::scfg::cutover::run(c, &sm, &mut diags),
+                None => crate::check::scfg::cutover::CutoverReport::frontend_failed(0),
+            };
+            ok = !diags.has_errors();
+            cutover_report = Some(report);
+        }
         if ok {
             let failed = if aborted { Some(files[0].as_path()) } else { batch.publish().err() };
             if let Some(path) = failed {
@@ -110,7 +126,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
                 diags.items.clear();
                 diags.error("E001", crate::span::Span::new(file, 0, 0), "fix aborted: source changed or output failed");
                 total_fixed = 0;
-                break (false, sm, diags, String::new(), shadow_report);
+                break (false, sm, diags, String::new(), shadow_report, cutover_report);
             }
         }
         let dead_out = if ok && dead && !aborted {
@@ -118,7 +134,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         } else {
             String::new()
         };
-        break (ok, sm, diags, dead_out, shadow_report);
+        break (ok, sm, diags, dead_out, shadow_report, cutover_report);
     };
     if let Some(given) = given {
         use std::fmt::Write;
@@ -130,6 +146,11 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         let mut extra = false;
         if json && let Some(report) = &shadow_report {
             out.push_str(",\"safety_cfg_shadow\":");
+            out.push_str(&report.json());
+            extra = true;
+        }
+        if json && let Some(report) = &cutover_report {
+            out.push_str(",\"safety_cfg_cutover\":");
             out.push_str(&report.json());
             extra = true;
         }

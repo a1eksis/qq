@@ -1,6 +1,6 @@
 /// Adapter from interprocedural summaries to standalone validation facts.
 import ast.*; import tys.*; import validate_const.*
-import safety_sum; import std/vec
+import safety_sum; import scfg_ir; import scfg_sum_util; import std/vec
 
 struct ValidationFacts: constants ConstFacts, move_types Vec<byte>
 ValidationFacts.close() uses alloc { constants.close(); move_types.close() }
@@ -17,4 +17,17 @@ from_legacy(sm *Sema,sum const *safety_sum.SafetySum) ValidationFacts uses alloc
    if d>0 && (row&1)!=0: f.receiver_export=true
   out.constants.fns.push(f)
  for ty..sm.tys.len: out.move_types.push(if sum.is_move_ty(sm,ty): 1 else: 0)
+ out
+
+from_scfg(sm *Sema,sum const *scfg_sum_util.ScfgSum) ValidationFacts uses alloc:
+ out=ValidationFacts{constants=facts_new(sm.fns.len) move_types=vec.with_cap<byte>(sm.tys.len)}
+ for i..sm.fns.len:
+  s=sum.fns[i]
+  f=ConstFnFacts{returns=s.ret_b|s.ret_a writes=s.mut_p|s.scalar_mut|s.close_p|s.reset_p|s.glob_p}
+  out.constants.fns.push(f)
+ for e in sum.stores:
+  if e.fid<out.constants.fns.len:
+   if e.src_slot<64: out.constants.fns[e.fid].exports|=1<<e.src_slot
+   if e.dst_slot>0 && e.src_slot==0: out.constants.fns[e.fid].receiver_export=true
+ for ty..sm.tys.len: out.move_types.push(if scfg_ir.is_move_ty(sm,ty): 1 else: 0)
  out

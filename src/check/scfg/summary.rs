@@ -67,6 +67,7 @@ pub(crate) struct Summary {
     pub intra_edges: Vec<IntraEdge>,
     // Calls propagate the sorted store prefix completed in the previous round.
     pub(super) indexed_stores: usize,
+    pub converged: bool,
     fnptr: Vec<FnSummary>,
     fnptr_stores: Vec<Vec<StoreEdge>>,
 }
@@ -389,7 +390,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         iface: c.types.ifaces.iter().map(|i| vec![FnSummary::default(); i.methods.len()]).collect(),
         iface_has: c.types.ifaces.iter().map(|i| vec![false; i.methods.len()]).collect(),
         iface_stores: c.types.ifaces.iter().map(|i| vec![Vec::new(); i.methods.len()]).collect(),
-        stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0,
+        stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0, converged: false,
         fnptr: vec![FnSummary::default(); c.types.tys.len()],
         fnptr_stores: vec![Vec::new(); c.types.tys.len()],
     };
@@ -438,7 +439,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         sum.stores.sort_by_key(|e| e.fid);
         sum.indexed_stores = sum.stores.len();
         changed |= update_indirect(c, &mut sum, &impls, &targets);
-        if !changed && sum.slots.changes == changes { break; }
+        if !changed && sum.slots.changes == changes { sum.converged = true; break; }
     }
     sum.intra_edges.sort_by_key(|e| e.fid);
     sum

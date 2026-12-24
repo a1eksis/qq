@@ -1,5 +1,5 @@
 //! Adapter from interprocedural summaries to standalone validation facts.
-use super::{collect::Checker, safety_sum::SafetySummaries, validate_const::{ConstFacts, ConstFnFacts}, *};
+use super::{collect::Checker, safety_sum::SafetySummaries, scfg::{Facts, summary::Summary}, validate_const::{ConstFacts, ConstFnFacts}, *};
 
 pub(super) struct ValidationFacts {
     pub constants: ConstFacts,
@@ -19,4 +19,84 @@ pub(super) fn from_legacy(checker: &Checker<'_>, sum: &SafetySummaries) -> Valid
     }).collect();
     let move_types = (0..checker.types.tys.len()).map(|i| sum.is_move_ty(&checker.types, TyId(i as u32))).collect();
     ValidationFacts { constants: ConstFacts { fns }, move_types }
+}
+
+pub(super) fn from_scfg(tys_len: usize, facts: &Facts, sum: &Summary) -> ValidationFacts {
+    let mut fns: Vec<ConstFnFacts> = sum.fns.iter().map(|s| ConstFnFacts {
+        returns: s.ret_b | s.ret_a,
+        writes: s.mut_p | s.scalar_mut | s.close_p | s.reset_p | s.glob_p,
+        exports: 0,
+        receiver_export: false,
+    }).collect();
+    for edge in &sum.stores {
+        if let Some(f) = fns.get_mut(edge.fid as usize) {
+            if edge.src_slot < 64 { f.exports |= 1u64 << edge.src_slot; }
+            if edge.dst_slot > 0 && edge.src_slot == 0 { f.receiver_export = true; }
+        }
+    }
+    let move_types = (0..tys_len).map(|i| facts.moves(TyId(i as u32))).collect();
+    ValidationFacts { constants: ConstFacts { fns }, move_types }
+}
+
+impl Checker<'_> {
+    pub(super) fn validate_cutover(&mut self, arena: &mut Arena, modules: &[Module]) {
+        let mut checked = Checked {
+            types: std::mem::take(&mut self.types),
+            fns: std::mem::take(&mut self.fns),
+            fn_bodies: std::mem::take(&mut self.fn_bodies),
+            globals: std::mem::take(&mut self.globals),
+            globals_size: self.globals_size,
+            externs: std::mem::take(&mut self.externs),
+            consts: HashMap::new(),
+            const_strs: Vec::new(),
+            const_arrays: Vec::new(),
+            err_aliases: HashMap::new(),
+            mod_names: HashMap::new(),
+            mod_aliases: HashMap::new(),
+            expr_ty: super::fx::ty_vec_to_std(self.expr_ty.clone(), ExprId),
+            expr_err: HashMap::new(),
+            expr_res: std::mem::take(&mut self.expr_res),
+            call_arg_order: std::mem::take(&mut self.call_arg_order),
+            drops: std::mem::take(&mut self.drops),
+            fn_values: std::mem::take(&mut self.fn_values),
+            thread_substs: super::fx::FxMap::default(),
+            stmt_var_ty: std::mem::take(&mut self.stmt_var_ty),
+            stmt_close: std::mem::take(&mut self.stmt_close),
+            stmt_with_key: std::mem::take(&mut self.stmt_with_key),
+            vtables: std::mem::take(&mut self.vtables),
+            expr_iface_box: std::mem::take(&mut self.expr_iface_box),
+            docs: HashMap::new(),
+            erased_generated: std::mem::take(&mut self.erased.generated),
+            legacy_safety_runs: self.legacy_safety_runs,
+            program: Program { arena: std::mem::take(arena), modules: modules.to_vec() },
+        };
+        let scfg_facts = Facts::new(&checked);
+        let sums = super::scfg::summary::build_summaries(&checked, self.sm, &scfg_facts);
+        let vfacts = from_scfg(checked.types.tys.len(), &scfg_facts, &sums);
+        self.types = checked.types;
+        self.fns = checked.fns;
+        self.fn_bodies = checked.fn_bodies;
+        self.globals = checked.globals;
+        self.externs = checked.externs;
+        self.expr_res = checked.expr_res;
+        self.call_arg_order = checked.call_arg_order;
+        self.drops = checked.drops;
+        self.fn_values = checked.fn_values;
+        self.stmt_var_ty = checked.stmt_var_ty;
+        self.stmt_close = checked.stmt_close;
+        self.stmt_with_key = checked.stmt_with_key;
+        self.vtables = checked.vtables;
+        self.expr_iface_box = checked.expr_iface_box;
+        self.erased.generated = checked.erased_generated;
+        *arena = std::mem::take(&mut checked.program.arena);
+        self.validate_globals(arena, &vfacts);
+        for bi in 0..self.fn_bodies.len() {
+            let fid = self.fn_bodies[bi].0;
+            if self.erased.generated.contains(&fid) || self.drops.helpers.contains_key(&fid) { continue; }
+            let body = std::mem::take(&mut self.fn_bodies[bi].4);
+            let locals = self.validate_body(arena, fid, &body, &vfacts);
+            self.validate_frame(fid, locals);
+            self.fn_bodies[bi].4 = body;
+        }
+    }
 }

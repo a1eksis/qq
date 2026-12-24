@@ -73,9 +73,9 @@ FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false; catch_tag = ""
 
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
-check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit); sm }
+check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint, safety_cfg_cutover bool=false) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit,safety_cfg_cutover=safety_cfg_cutover); sm }
 
-check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*ownership.Flows = none,base ?*Baseline = none) uses alloc mem io:
+check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*ownership.Flows = none,base ?*Baseline = none,safety_cfg_cutover bool=false) uses alloc mem io:
  coll.reg_mods(sm); dup = coll.reg_shells(sm); coll.resolve_aliases(sm)
  pending = layout.resolve(sm, dup[..])
  _=coll.step_types(sm, true); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
@@ -100,24 +100,28 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
   hc = false
   if valid:
    ffi_ty.check_externs(fc.sm)
-   if !freestanding && !has_sl: drop_plan.pre_resolve_std_closes(&fc)
-   nf0 = fc.sm.fns.len
-   owned.materialize(fc.sm)
-   if b = base:
-    hc = safety.check_safety_cg(&fc,0,nf0,true,flows,false,&b.sum)
-    drop_plan.finalize_implicit_drops(&fc,&b.sum,flows)
-    if fc.indirect_close || fc.global_close: safety.verify_cleanup_inputs(&fc,flows,&b.sum,hc)
+   if safety_cfg_cutover:
+    owned.materialize(fc.sm)
+    scfg_cutover.validate_cutover(fc.sm)
    else:
-    sum = safety_flow.empty_sum()
-    hc = safety.check_safety_cg(&fc,0,nf0,true,flows,false,&sum)
-    drop_plan.finalize_implicit_drops(&fc,&sum,flows)
-    if fc.indirect_close || fc.global_close: safety.verify_cleanup_inputs(&fc,flows,&sum,hc)
+    if !freestanding && !has_sl: drop_plan.pre_resolve_std_closes(&fc)
+    nf0 = fc.sm.fns.len
+    owned.materialize(fc.sm)
+    if b = base:
+     hc = safety.check_safety_cg(&fc,0,nf0,true,flows,false,&b.sum)
+     drop_plan.finalize_implicit_drops(&fc,&b.sum,flows)
+     if fc.indirect_close || fc.global_close: safety.verify_cleanup_inputs(&fc,flows,&b.sum,hc)
+    else:
+     sum = safety_flow.empty_sum()
+     hc = safety.check_safety_cg(&fc,0,nf0,true,flows,false,&sum)
+     drop_plan.finalize_implicit_drops(&fc,&sum,flows)
+     if fc.indirect_close || fc.global_close: safety.verify_cleanup_inputs(&fc,flows,&sum,hc)
+    drop_emit.materialize_bodies(fc.sm)
    // Cleanup and mutating std-field receivers can add effects to callees of a global initializer.
    call_graph.propagate_effects(&fc)
    if fc.sm.ctx.errs==0 && (fc.sm.drops.fn_cfs.len!=0 || fc.sm.globals.len!=0):
     for gi..fc.sm.globals.len:
      if fc.sm.globals[gi].val!=NO: _=_check_global(&fc,gi,true)
-   drop_emit.materialize_bodies(fc.sm)
   eff_blame.resolve_glob_origins(&fc)
   closure.resolve_bounds(&fc)
   erased.check_bounds(fc.sm)

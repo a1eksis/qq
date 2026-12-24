@@ -345,8 +345,8 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         t.check = t_ck.elapsed();
     }
     match checked {
-        // Shadow reports retain typed inputs alongside legacy diagnostics and a failing exit.
-        Some(c) if shadow || !diags.has_errors() => Ok((sm, c, diags)),
+        // Shadow and cutover reports retain typed inputs alongside diagnostics.
+        Some(c) if shadow || opts.safety_cfg_cutover || !diags.has_errors() => Ok((sm, c, diags)),
         _ => Err((sm, diags)),
     }
 }
@@ -418,7 +418,7 @@ pub struct CompileOpts {
 }
 
 pub fn compile_mir(files: &[PathBuf], co: CompileOpts, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
-    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit }, timings.as_deref_mut(), &[], false, false) {
+    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit, safety_cfg_cutover: false }, timings.as_deref_mut(), &[], false, false) {
         Ok((sm, checked, diags)) => {
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
             let tl = Instant::now();

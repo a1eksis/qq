@@ -27,7 +27,7 @@ pub(in crate::check::scfg) fn compose_path(prefix: u32, suffix: u32) -> u32 {
 }
 
 impl Walk<'_> {
-    pub(super) fn store_path(&self, mut id: ExprId, slot: u8) -> u32 {
+    pub(super) fn store_path(&self, mut id: ExprId, slot: u32) -> u32 {
         let mut fields = [0; 6];
         let (mut len, mut deref) = (0, false);
         for _ in 0..16 {
@@ -49,7 +49,7 @@ impl Walk<'_> {
                             fields[len] = *field as u32; len += 1; true
                         }
                         Some(ExprRes::Local(name)) if slot == 0 => self.receiver_ident(id) && name == "self",
-                        Some(ExprRes::Local(name)) => self.sig.params.get(usize::from(slot) - 1).is_some_and(|p| p.0 == *name)
+                        Some(ExprRes::Local(name)) => self.sig.params.get(slot as usize - 1).is_some_and(|p| p.0 == *name)
                             && self.locals.iter().rev().find(|(n, ..)| n == name).is_some_and(|(_, _, param)| *param),
                         _ => false,
                     };
@@ -63,7 +63,7 @@ impl Walk<'_> {
         SC_NO
     }
 
-    fn source_path(&self, id: ExprId, slot: u8, suffix: u32) -> u32 {
+    fn source_path(&self, id: ExprId, slot: u32, suffix: u32) -> u32 {
         let mut cur = id;
         for _ in 0..16 {
             match self.c.program.arena.get_expr(cur).0 {
@@ -82,7 +82,7 @@ impl Walk<'_> {
     }
 
     // A pointer stored inside a parameter can expose a different field of that same parameter.
-    fn sibling_source(&self, slot: u8, dst_path: u32, lhs: Option<ExprId>, inherited: bool,
+    fn sibling_source(&self, slot: u32, dst_path: u32, lhs: Option<ExprId>, inherited: bool,
                       rhs: Option<(ExprId, u32, bool)>) -> Option<(u32, bool)> {
         if dst_path == SC_NO || dst_path <= 31 { return None; }
         if !inherited {
@@ -109,24 +109,17 @@ impl Walk<'_> {
     }
 
     pub(super) fn add_store_edges(&mut self, dst: Mask, src: Mask, lhs: Option<ExprId>, suffix: u32, rhs: Option<(ExprId, u32, bool)>) {
-        let mut destinations = dst.0 | dst.1;
-        while destinations != 0 {
-            let dst_slot = destinations.trailing_zeros() as u8;
-            destinations &= destinations - 1;
+        for (dst_slot, _) in self.origins.slots(dst.0, dst.1, dst.5) {
             let default_path = if dst_slot == 0 && self.receiver() { 0 } else { SC_NO };
             let prefix = lhs.map_or(default_path, |lhs| self.store_path(lhs, dst_slot));
             let dst_path = compose_path(prefix, suffix);
-            let mut sources = src.0 | src.1;
-            while sources != 0 {
-                let src_slot = sources.trailing_zeros() as u8;
-                sources &= sources - 1;
+            for (src_slot, arena_src) in self.origins.slots(src.0, src.1, src.5) {
                 let (src_path, borrow_src) = if src_slot == dst_slot {
                     let Some(path) = self.sibling_source(src_slot, dst_path, lhs, suffix != 0, rhs) else { continue };
                     path
                 } else {
                     (rhs.map_or(SC_NO, |(id, suffix, _)| self.source_path(id, src_slot, suffix)), false)
                 };
-                let arena_src = src.1 & (1 << src_slot) != 0;
                 let edge = StoreEdge { fid: self.fid, dst_slot, src_slot, dst_path, src_path, borrow_src, arena_src };
                 if !self.sum.stores.contains(&edge) { self.sum.stores.push(edge); }
             }
@@ -170,9 +163,9 @@ mod tests {
         let facts = super::super::super::Facts::new(&c);
         let mut sum = Summary::default();
         let sig = c.fns.iter().find(|f| f.name == "f").unwrap();
-        let mask = Mask(2, 0, 0, 0, 0);
+        let mask = Mask(2, 0, 0, 0, 0, NONE);
         let mut walk = Walk { c: &c, sum: &mut sum, facts: &facts, sig, fid: sig.id.0,
-            locals: vec![("out".into(), mask, true)], cur: FnSummary::default(), has_calls: false };
+            origins: Origins::default(), locals: vec![("out".into(), mask, true)], cur: FnSummary::default(), has_calls: false };
         let mut paths = Vec::new();
         for (stmt, _) in &c.program.arena.stmts {
             if let Stmt::Assign { target, .. } = stmt {

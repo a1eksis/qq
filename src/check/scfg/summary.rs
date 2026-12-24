@@ -6,6 +6,10 @@ use crate::mir::RuntimeFn;
 use crate::span::SourceMap;
 use crate::types::{Effects, FnId, Ty, TyId};
 
+#[path = "summary_slots.rs"]
+mod slots;
+pub(super) use slots::*;
+
 #[cfg(test)]
 #[path = "summary_indirect_tests.rs"]
 mod indirect_tests;
@@ -26,6 +30,7 @@ pub(crate) struct FnSummary {
     pub scalar_self_fmask: u64,
     pub ret_self_fmask: u64,
     pub ret_self_anchor: u64,
+    pub wide: u32,
     pub is_arena: bool,
     pub ret_all: bool,
     pub glob_all: bool,
@@ -34,8 +39,8 @@ pub(crate) struct FnSummary {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoreEdge {
     pub fid: u32,
-    pub dst_slot: u8,
-    pub src_slot: u8,
+    pub dst_slot: u32,
+    pub src_slot: u32,
     pub dst_path: u32,
     pub src_path: u32,
     pub borrow_src: bool,
@@ -52,6 +57,8 @@ pub(crate) struct IntraEdge {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Summary {
+    pub(super) slots: SlotTable,
+    externs: Vec<FnSummary>,
     pub fns: Vec<FnSummary>,
     pub iface: Vec<Vec<FnSummary>>,
     pub iface_has: Vec<Vec<bool>>,
@@ -201,7 +208,7 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd | RuntimeFn::PreadFd | RuntimeFn::Stat))) => FnSummary { mut_p: 4, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PollFds))) => FnSummary { mut_p: 8, ..FnSummary::default() },
             Some(ExprRes::EnumVal(..) | ExprRes::EnumConstruct(..)) => FnSummary { ret_b: u64::MAX, ..FnSummary::default() },
-            Some(ExprRes::ExternFn(xid)) => unknown_extern_summary(c, *xid),
+            Some(ExprRes::ExternFn(xid)) => sum.externs.get(xid.0 as usize).copied().unwrap_or_else(top),
             _ if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::FnPtr { .. } | Ty::Closure { .. })) => {
                 sum.fnptr.get(c.ty_of(*callee).0 as usize).copied().unwrap_or_else(top)
             }
@@ -210,10 +217,7 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
     };
     if fid != u32::MAX { return sum.fns.get(fid as usize).copied().unwrap_or_default(); }
     let (Some(iid), Some(mid)) = (iface, method) else { return FnSummary::default() };
-    if sum.iface_has.get(iid).and_then(|row| row.get(mid)).copied().unwrap_or(false) {
-        return sum.iface[iid][mid];
-    }
-    unknown_iface_summary(c, iid, mid)
+    sum.iface.get(iid).and_then(|row| row.get(mid)).copied().unwrap_or_else(top)
 }
 
 fn top() -> FnSummary {
@@ -228,10 +232,11 @@ fn is_const_read_only_param(c: &Checked, ty: TyId) -> bool {
 }
 
 fn clear_const_mut_params(c: &Checked, params: &[TyId], out: &mut FnSummary) {
-    for (i, &ty) in params.iter().take(63).enumerate() {
-        // Slot 63 also represents every later argument.
-        if i == 62 && params.len() > 63 { break; }
+    for (i, &ty) in params.iter().take(62).enumerate() {
         if is_const_read_only_param(c, ty) { out.mut_p &= !(1 << (i + 1)); }
+    }
+    if params.len() >= 63 && params[62..].iter().all(|&ty| is_const_read_only_param(c, ty)) {
+        out.mut_p &= !(1 << 63);
     }
 }
 
@@ -262,17 +267,10 @@ fn unknown_extern_summary(c: &Checked, xid: crate::types::ExternId) -> FnSummary
     let ret_view = super::super::safety_util::is_escape_ty(&c.types, ex.ret, &mut Vec::new());
     for (i, &(_, ty)) in ex.params.iter().enumerate() {
         let bit = super::ir::slot_bit(i + 1);
-        let ext_mut = super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, ty, &mut Vec::new());
-        if !is_const_read_only_param(c, ty) && ext_mut { out.mut_p |= bit; }
-        let esc = super::super::safety_util::is_escape_ty(&c.types, ty, &mut Vec::new()) || ext_mut;
-        if esc {
-            if ret_view {
-                out.ret_b |= bit;
-                if i >= 62 { out.ret_all = true; }
-            }
-            out.glob_p |= bit;
-            if i >= 62 { out.glob_all = true; }
-        }
+        let flags = extern_flags(c, ty, ret_view);
+        if flags & MUTATE != 0 { out.mut_p |= bit; }
+        if flags & BORROW != 0 { out.ret_b |= bit; }
+        if flags & GLOBAL != 0 { out.glob_p |= bit; }
     }
     out
 }
@@ -299,18 +297,12 @@ fn interface_impls(c: &Checked) -> Vec<(usize, Vec<FnId>)> {
     out
 }
 
-// A closure thunk has an environment slot ahead of the visible arguments.
-// Its final slot may represent both the last distinct argument and the overflow group.
-fn visible_slots(slot: u8, shift: u8, arity: usize) -> std::ops::RangeInclusive<u8> {
-    let first = slot - shift;
-    first..=if slot == 63 && arity >= 63 { 63 } else { first }
-}
-
 fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)], targets: &[Vec<(FnId, bool)>; 2]) -> bool {
     let mut changed = false;
     for (iid, fids) in impls {
         for (mid, fid) in fids.iter().enumerate() {
             sum.iface_has[*iid][mid] = true;
+            sum.slots.merge(&mut sum.iface[*iid][mid], sum.fns[fid.0 as usize]);
             changed |= merge(&mut sum.iface[*iid][mid], sum.fns[fid.0 as usize]);
             let start = sum.stores.partition_point(|e| e.fid < fid.0);
             let end = sum.stores.partition_point(|e| e.fid <= fid.0);
@@ -338,20 +330,22 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
                 || !f.params[shift..].iter().zip(params).all(|(p, ty)| p.1 == *ty || (shift == 0 && c.types.fn_param_accepts(p.1, *ty))) { continue; }
             found = true;
             aliases |= captures;
-            if shift == 0 { merge(&mut out, sum.fns[fid.0 as usize]); }
+            if shift == 0 {
+                sum.slots.merge(&mut sum.fnptr[ti], sum.fns[fid.0 as usize]);
+                merge(&mut out, sum.fns[fid.0 as usize]);
+            }
             let start = sum.stores.partition_point(|e| e.fid < fid.0);
             let end = sum.stores.partition_point(|e| e.fid <= fid.0);
-            let shift = shift as u8;
+            let shift = shift as u32;
             for edge in &sum.stores[start..end] {
                 if shift != 0 && (edge.dst_slot <= shift || edge.src_slot <= shift) { continue; }
-                for dst_slot in visible_slots(edge.dst_slot, shift, params.len()) {
-                    for src_slot in visible_slots(edge.src_slot, shift, params.len()) {
-                        let edge = StoreEdge { fid: 0, dst_slot, src_slot, ..*edge };
-                        if !sum.fnptr_stores[ti].contains(&edge) {
-                            sum.fnptr_stores[ti].push(edge);
-                            changed = true;
-                        }
-                    }
+                let dst_slot = edge.dst_slot - shift;
+                let src_slot = edge.src_slot - shift;
+                if dst_slot as usize > params.len() || src_slot as usize > params.len() { continue; }
+                let edge = StoreEdge { fid: 0, dst_slot, src_slot, ..*edge };
+                if !sum.fnptr_stores[ti].contains(&edge) {
+                    sum.fnptr_stores[ti].push(edge);
+                    changed = true;
                 }
             }
         }
@@ -364,6 +358,10 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
             out = FnSummary { glob_p: gp, glob_mut: gm, ret_all: overflow, glob_all: overflow && gp != 0, ..top() };
             if !aliases { clear_const_mut_params(c, params, &mut out); }
         } else if !found { out = unknown_fnptr_summary(c, params); }
+        if (shift != 0 || !found) && !aliases && params.len() >= 64 && sum.fnptr[ti].wide == 0 {
+            sum.slots.open(c, &mut out, params.iter().copied());
+            sum.fnptr[ti].wide = out.wide;
+        }
         changed |= merge(&mut sum.fnptr[ti], out);
     }
     changed
@@ -378,6 +376,7 @@ pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap, facts: &super::Facts
 
 fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Facts) -> Summary {
     let mut sum = Summary {
+        slots: SlotTable::default(), externs: Vec::new(),
         fns: c.fns.iter().map(|f| {
             let is_arena = is_arena_receiver(c, f);
             FnSummary {
@@ -398,6 +397,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
     for (iid, fids) in &impls {
         sum.iface_has[*iid][..fids.len()].fill(true);
     }
+    sum.open_summaries(c);
     let mut targets = [Vec::new(), Vec::new()];
     for r in c.expr_res.values() {
         match r {
@@ -414,6 +414,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
     bodies.sort_by_key(|(f, ..)| f.0);
     let mut has_calls = vec![false; c.fns.len()];
     for round in 0..6 {
+        let changes = sum.slots.changes;
         let mut changed = false;
         for (fid, _, _, _, body) in &bodies {
             let helper = c.drops.helpers.get(fid);
@@ -428,12 +429,13 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
                     has_calls[fid.0 as usize] |= calls;
                     ast
                 };
+            sum.fns[fid.0 as usize].wide = ast.wide;
             changed |= merge(&mut sum.fns[fid.0 as usize], ast) || (sum.stores.len(), sum.intra_edges.len()) != old_len;
         }
         sum.stores.sort_by_key(|e| e.fid);
         sum.indexed_stores = sum.stores.len();
         changed |= update_indirect(c, &mut sum, &impls, &targets);
-        if !changed { break; }
+        if !changed && sum.slots.changes == changes { break; }
     }
     sum.intra_edges.sort_by_key(|e| e.fid);
     sum

@@ -66,15 +66,15 @@ fn unconditional_setter(c: &Checked, edge: StoreEdge, op: ScfgOp) -> bool {
     if edge.dst_slot == 0 || edge.src_slot == 0 || edge.src_path != 0 || edge.borrow_src
         || direct_call_id(c, op.origin_expr) != Some(edge.fid) { return false; }
     let Some(sig) = c.fns.get(edge.fid as usize) else { return false };
-    if sig.params.len() > 63 || sig.fallible || !sig.errs.is_empty() || sig.has_trust || sig.has_arena_trust { return false; }
+    if sig.fallible || !sig.errs.is_empty() || sig.has_trust || sig.has_arena_trust { return false; }
     let Some((id, _, reqs, ensures, body)) = c.fn_bodies.get(edge.fid as usize) else { return false };
     if id.0 != edge.fid || !reqs.is_empty() || !ensures.is_empty() { return false; }
     let [stmt] = body.as_slice() else { return false };
     let Stmt::Assign { target, op: AssignOp::Set, value } = c.program.arena.get_stmt(*stmt).0 else { return false };
-    let parameter = |id, slot: u8| {
+    let parameter = |id, slot: u32| {
         matches!(c.program.arena.get_expr(id).0, Expr::Ident(_))
             && matches!(c.expr_res.get(&id), Some(ExprRes::Local(name))
-                if sig.params.get(usize::from(slot) - 1).is_some_and(|p| p.0 == *name))
+                if sig.params.get(slot as usize - 1).is_some_and(|p| p.0 == *name))
     };
     if !parameter(*value, edge.src_slot) { return false; }
     let Some((fields, len)) = decode_path(edge.dst_path) else { return false };

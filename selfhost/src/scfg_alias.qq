@@ -260,10 +260,10 @@ collect_nested_muts(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *S
   for i..ex.ival:
    av=sm.ctx.cargs[ex.d+i].val
    collect_nested_muts(sm, cfg, st, sum, av, depth+1, out)
-   pi=safety_util.arg_to_param(sm, eid, i); bit=slot_bit(pi+1)
+   pi=safety_util.arg_to_param(sm, eid, i); effect=slot_facts(sum,cs,pi+1)
    av_ty=if av<sm.einfo.len: sm.einfo[av].ty else: NO
-   if ((cs.ret_a & bit)==0 || (cs.ret_b & bit)!=0) && !is_arena_ty(sm, av_ty) && (mm & bit)!=0:
-    _write_arg(sm, cfg, st, av, (full & bit)!=0, 0, out)
+   if (!effect.ret_a || effect.ret_b) && !is_arena_ty(sm, av_ty) && (effect.mut_p || effect.scalar_mut || effect.close_p):
+    _write_arg(sm, cfg, st, av, effect.mut_p || effect.close_p, 0, out)
   if cs.glob_mut!=0:
    for gi..63 { if (cs.glob_mut & (1<<gi))!=0: out.push(((SC_ROOT_GLOBAL as uint)<<56) | gi) }
 
@@ -396,10 +396,10 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
   nmuts.clear(); collect_nested_muts(sm, cfg, st, sum, ae, 0, &nmuts)
   for ni..nmuts.len { keys.push(nmuts[ni]); grps.push(g); muts.push(1); eids.push(NO) }
   if at==NO || (at>=T_BOOL && at<=T_F64) { g++; continue }
-  pi=safety_util.arg_to_param(sm, eid, i); bit=slot_bit(pi+1)
+  pi=safety_util.arg_to_param(sm, eid, i); effect=slot_facts(sum,cs,pi+1)
   pt0=call_param_ty(sm, eid, pi); pt=if pt0!=NO: pt0 else: at
   if pt0!=NO && pt!=T_ERR && !_is_view_ty(sm, pt) && !_is_owning_ty(sm, pt) { g++; continue }
-  am=((cs.mut_p | cs.scalar_mut | cs.close_p) & bit)!=0 || (_is_owning_ty(sm, at) && _is_owning_ty(sm, pt))
+  am=effect.mut_p || effect.scalar_mut || effect.close_p || (_is_owning_ty(sm, at) && _is_owning_ty(sm, pt))
   if !am && pt<sm.tys.len && ((sm.tys[pt].kind in K_PTR,K_SLICE && !sm.tys[pt].flag) || sm.tys[pt].kind==K_BYTES): am=true
   if !am && pt==at && ((sm.tys[at].kind in K_PTR,K_SLICE && !sm.tys[at].flag) || sm.tys[at].kind==K_BYTES): am=true
   if is_arena_ty(sm, at): am=false
@@ -414,8 +414,8 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
     keys.push(apk); grps.push(g); muts.push(_alias_flags(am, sm.ctx.exprs[ae].kind==EK_ADDROF)); eids.push(ae)
    elif ak!=NO && key_root_kind(ak)!=SC_ROOT_TEMP:
     keys.push(ak); grps.push(g); muts.push(_alias_flags(am, sm.ctx.exprs[ae].kind==EK_ADDROF)); eids.push(ae)
-  dep_m=if am && !((cs.scalar_mut & bit)!=0 && ((cs.mut_p | cs.close_p) & bit)==0): 1 as byte else: 0 as byte
-  scalar_slot_write=(cs.scalar_mut & bit)!=0 && ((cs.mut_p | cs.close_p) & bit)==0
+  scalar_slot_write=effect.scalar_mut && !effect.mut_p && !effect.close_p
+  dep_m=if am && !scalar_slot_write: 1 as byte else: 0 as byte
   if a_is_ref || _is_view_ty(sm, at):
    ak_ro=if ak!=NO: key_root_only(ak) else: NO
    apk_ro=if apk!=NO: key_root_only(apk) else: NO

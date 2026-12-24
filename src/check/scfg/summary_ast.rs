@@ -1,5 +1,5 @@
 //! AST provenance walk used to complete interprocedural Safety CFG summaries.
-use super::summary::{FnSummary, Summary};
+use super::summary::{CLOSE, FnSummary, GLOBAL, MUTATE, NONE, Origins, RESET, SCALAR, Sources, Summary};
 use crate::check::stmt::IfParts;
 use crate::ast::{Expr, ExprId, FPart, GuardAction, Stmt, StmtId};
 use crate::check::{Builtin, Checked, ExprRes, FnSig};
@@ -13,12 +13,12 @@ pub(super) mod store;
 mod tests;
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Mask(u64, u64, u64, u64, u64);
-const EMPTY: Mask = Mask(0, 0, 0, 0, 0);
-const SELF: Mask = Mask(1, 0, 1 << 63, 1 << 63, 0);
+struct Mask(u64, u64, u64, u64, u64, Sources);
+const EMPTY: Mask = Mask(0, 0, 0, 0, 0, NONE);
+const SELF: Mask = Mask(1, 0, 1 << 63, 1 << 63, 0, NONE);
 
-fn join(a: Mask, b: Mask) -> Mask {
-    Mask(a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3 | b.3, a.4 | b.4)
+fn join(a: Mask, b: Mask, origins: &mut Origins) -> Mask {
+    Mask(a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3 | b.3, a.4 | b.4, origins.join(a.5, b.5))
 }
 
 struct Walk<'a> {
@@ -27,19 +27,40 @@ struct Walk<'a> {
     facts: &'a super::Facts,
     sig: &'a FnSig,
     fid: u32,
+    origins: Origins,
     locals: Vec<(String, Mask, bool)>,
     cur: FnSummary,
     has_calls: bool,
 }
 
 impl Walk<'_> {
+    fn param_mask(&mut self, slot: usize) -> Mask {
+        Mask(super::ir::slot_bit(slot), 0, 0, 0, if slot == 1 { 1 << 63 } else { 0 }, self.origins.param(slot))
+    }
+
+    fn mark(&mut self, m: Mask, flags: u8) {
+        let bits = m.0 | m.1;
+        if flags & MUTATE != 0 { self.cur.mut_p |= bits; }
+        if flags & SCALAR != 0 { self.cur.scalar_mut |= bits; }
+        if flags & CLOSE != 0 { self.cur.close_p |= bits; }
+        if flags & RESET != 0 { self.cur.reset_p |= bits; }
+        if flags & GLOBAL != 0 { self.cur.glob_p |= bits; }
+        if m.5 != NONE {
+            for &(slot, _) in self.origins.get(m.5) { self.sum.slots.record(&mut self.cur, slot, flags); }
+        }
+    }
+
+    fn arena_mask(&mut self, m: Mask) -> Mask {
+        Mask(0, m.0 | m.1, 0, 0, 0, self.origins.arena(m.5))
+    }
+
     fn named(&self, name: &str) -> Mask {
         self.locals.iter().rev().find(|(n, _, _)| n == name).map_or(EMPTY, |(_, m, _)| *m)
     }
 
     fn bind(&mut self, name: String, value: Mask) {
         if let Some((_, old, _)) = self.locals.iter_mut().rev().find(|(n, _, _)| *n == name) {
-            *old = join(*old, value);
+            *old = join(*old, value, &mut self.origins);
         } else {
             self.locals.push((name, value, false));
         }
@@ -97,9 +118,9 @@ impl Walk<'_> {
         let mut out = self.scoped(parts.then_body, result, parts.cond_bind.clone(), m);
         for (bind, condition, body) in parts.elifs {
             let m = self.expr(*condition);
-            out = join(out, self.scoped(body, result, bind.clone(), m));
+            out = join(out, self.scoped(body, result, bind.clone(), m), &mut self.origins);
         }
-        join(out, self.stmts(parts.else_body, result))
+        join(out, self.stmts(parts.else_body, result), &mut self.origins)
     }
 
     fn expr(&mut self, id: ExprId) -> Mask {
@@ -155,16 +176,16 @@ impl Walk<'_> {
                     self.anchor_receiver(base, value, false)
                 } else { value }
             }
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => join(self.expr(lhs), self.expr(rhs)),
+            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => join(self.expr(lhs), self.expr(rhs), &mut self.origins),
             Expr::ArrayLit(ref vals) => {
                 let elem = match self.c.types.get(self.c.ty_of(id)) { Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(*inner), _ => None };
-                vals.iter().copied().fold(EMPTY, |m, v| join(m, self.payload(v, elem)))
+                vals.iter().copied().fold(EMPTY, |m, v| join(m, self.payload(v, elem), &mut self.origins))
             }
             Expr::StructLit { ref fields, .. } => {
                 let fs = match c.types.get(c.ty_of(id)) { Ty::Struct(s) => c.types.structs[s.0 as usize].fields.as_slice(), _ => &[] };
                 fields.iter().enumerate().fold(EMPTY, |m, (i, f)| {
                     let ty = match &f.name { Some(name) => fs.iter().find(|v| v.name == *name), None => fs.get(i) }.map(|f| f.ty);
-                    join(m, self.payload(f.value, ty))
+                    join(m, self.payload(f.value, ty), &mut self.origins)
                 })
             }
             Expr::Call { callee, ref args, .. } => self.call(id, callee, args),
@@ -177,14 +198,14 @@ impl Walk<'_> {
                 let _ = self.expr(scrut);
                 let mut m = EMPTY;
                 for arm in arms {
-                    m = join(m, self.stmts(&arm.body, Some(self.c.ty_of(id))));
+                    m = join(m, self.stmts(&arm.body, Some(self.c.ty_of(id))), &mut self.origins);
                 }
                 m
             }
             Expr::Catch { inner, ref arms, .. } => {
                 let mut m = self.expr(inner);
                 for arm in arms {
-                    m = join(m, self.stmts(&arm.body, Some(self.c.ty_of(id))));
+                    m = join(m, self.stmts(&arm.body, Some(self.c.ty_of(id))), &mut self.origins);
                 }
                 m
             }
@@ -212,7 +233,9 @@ impl Walk<'_> {
     }
 
     fn returned(&mut self, m: Mask) {
-        self.cur.ret_all |= self.sig.params.len() >= 63 && m.0 & (1 << 63) != 0;
+        if m.5 != NONE {
+            for &(slot, flags) in self.origins.get(m.5) { self.sum.slots.record(&mut self.cur, slot, flags); }
+        }
         self.cur.ret_b |= if self.cur.is_arena { m.0 & !1 } else { m.0 };
         self.cur.ret_a |= m.1 | if self.cur.is_arena { m.0 & 1 } else { 0 };
         if m.0 & 1 != 0 && !self.cur.is_arena {
@@ -253,10 +276,10 @@ impl Walk<'_> {
                     let m = self.expr(target);
                     self.cur.glob_mut |= self.global_root(target);
                     if (matches!(self.c.program.arena.get_expr(target).0, Expr::Field { .. }) || matches!(self.c.expr_res.get(&target), Some(ExprRes::SelfField(..)))) && is_scalar(self.c, self.c.ty_of(target)) {
-                        self.cur.scalar_mut |= m.0 | m.1;
+                        self.mark(m, SCALAR);
                         if (m.0 | m.1) & 1 != 0 { self.mark_self_scalar(target); }
                     } else {
-                        self.cur.mut_p |= m.0 | m.1;
+                        self.mark(m, MUTATE);
                         if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(target); }
                         if (m.0 | m.1) & 2 != 0 { self.mark_param0_mut(target); }
                     }
@@ -301,7 +324,7 @@ impl Walk<'_> {
                     let _ = self.expr(scrut);
                     let mut m = EMPTY;
                     for arm in arms {
-                        m = join(m, self.stmts(&arm.body, result.filter(|_| is_tail)));
+                        m = join(m, self.stmts(&arm.body, result.filter(|_| is_tail)), &mut self.origins);
                     }
                     if is_tail { m } else { EMPTY }
                 }
@@ -343,12 +366,14 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         facts,
         sig,
         fid: sig.id.0,
+        origins: Origins::default(),
         locals: Vec::new(),
         cur,
         has_calls: false,
     };
     for (i, (name, _, _)) in sig.params.iter().enumerate() {
-        w.locals.push((name.clone(), Mask(super::ir::slot_bit(i + 1), 0, 0, 0, if i == 0 { 1 << 63 } else { 0 }), true));
+        let mask = w.param_mask(i + 1);
+        w.locals.push((name.clone(), mask, true));
     }
     let m = w.stmts(body, Some(sig.ret));
     if facts.escape(sig.ret) || facts.owns(sig.ret) {

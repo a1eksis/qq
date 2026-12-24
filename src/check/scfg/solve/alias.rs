@@ -250,9 +250,9 @@ fn nested_mutations(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: Exp
             for (i, arg) in actual_args(c, eid.0).enumerate() {
                 nested_mutations(c, cfg, st, sum, arg.expr, out, depth + 1);
                 let pi = arg.param.unwrap_or(i);
-                let bit = slot_bit(pi + 1);
-                if (cs.ret_a & bit == 0 || cs.ret_b & bit != 0) && !arena_ty(c, c.ty_of(arg.expr)) && mut_mask & bit != 0 {
-                    let full = (cs.mut_p | cs.close_p) & bit != 0;
+                let slot = sum.slot_facts(cs, pi + 1);
+                if (!slot.ret_a || slot.ret_b) && !arena_ty(c, c.ty_of(arg.expr)) && (slot.mut_p || slot.scalar_mut || slot.close_p) {
+                    let full = slot.mut_p || slot.close_p;
                     write::argument(c, cfg, st, arg.expr, full, 0, out);
                 }
             }
@@ -421,7 +421,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
     for (i, arg) in actual_args(c, op.origin_expr).enumerate().take(op.target as usize) {
         let pid = cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
         let pi = arg.param.unwrap_or(i);
-        let bit = slot_bit(pi + 1);
+        let slot = sum.slot_facts(cs, pi + 1);
         let ty = c.ty_of(arg.expr);
         let mut nested = Vec::new();
         nested_mutations(c, cfg, st, sum, arg.expr, &mut nested, 0);
@@ -430,7 +430,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         let expected_ty = super::super::args::parameter_ty(c, op.origin_expr, Some(pi));
         let param_ty = expected_ty.unwrap_or(ty);
         if expected_ty.is_some() && param_ty != c.types.error && !facts.escape(param_ty) && !facts.owns(param_ty) { group += 1; continue; }
-        let mut mutable = (cs.mut_p | cs.scalar_mut | cs.close_p) & bit != 0 || (facts.owns(ty) && facts.owns(param_ty));
+        let mut mutable = slot.mut_p || slot.scalar_mut || slot.close_p || (facts.owns(ty) && facts.owns(param_ty));
         if matches!(c.types.get(param_ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. } | Ty::Bytes) { mutable = true; }
         if param_ty == ty && mutable_ref_ty(c, ty) { mutable = true; }
         if arena_ty(c, ty) { mutable = false; }
@@ -448,8 +448,8 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
             vals.push(AliasPlace { key, group, mutable, expr: Some(arg.expr),
                 slot_address: matches!(c.program.arena.get_expr(arg.expr).0, Expr::AddrOf(_)) });
         }
-        let dep_mut = mutable && !((cs.scalar_mut & bit != 0) && (cs.mut_p | cs.close_p) & bit == 0);
-        let scalar_slot_write = cs.scalar_mut & bit != 0 && (cs.mut_p | cs.close_p) & bit == 0;
+        let scalar_slot_write = slot.scalar_mut && !slot.mut_p && !slot.close_p;
+        let dep_mut = mutable && !scalar_slot_write;
         if (ref_ty(c, ty) || is_view_ty(c, ty)) && key != u64::MAX {
             for d in st.deps.iter().filter(|d| (dep_matches(d.place, place_key(cfg, pid)) || dep_matches(d.place, direct)) && d.physical()) {
                 let dep_mut = dep_mut && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));

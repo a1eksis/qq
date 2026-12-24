@@ -64,15 +64,14 @@ impl Walk<'_> {
                 if arg.is_none() { arg = Some(actual); argument = value; }
             }
             if let Expr::Field { base, .. } = ce {
-                self.cur.mut_p |= recv.0 | recv.1;
+                self.mark(recv, MUTATE);
                 if (recv.0 | recv.1) & 1 != 0 { self.mark_self_mut(*base); }
             }
             self.cur.glob_mut |= recv_global;
             let m = if recv_param { recv } else {
                 arg.filter(|a| self.direct_param(a.expr)).map_or(EMPTY, |_| argument)
             };
-            self.cur.close_p |= m.0 | m.1;
-            self.cur.mut_p |= m.0 | m.1;
+            self.mark(m, CLOSE | MUTATE);
             return EMPTY;
         }
         let builtin = resolved_call(self.c, id.0);
@@ -82,21 +81,21 @@ impl Walk<'_> {
             if matches!(builtin, Some(ExprRes::Builtin(Builtin::Store))) {
                 let global = self.global_root(args[0].value);
                 self.cur.glob_mut |= global;
-                if global != 0 { self.global_escape(s); }
+                if global != 0 { self.mark(s, GLOBAL); }
                 if self.view(args[1].value) { self.add_edges(d, s); }
             } else if self.copied_views(args[0].value, args[1].value) {
                 // Copying a descriptor retains its views. Copying scalar elements does not.
                 self.add_edges(d, s);
             }
-            self.cur.mut_p |= d.0 | d.1;
+            self.mark(d, MUTATE);
             if (d.0 | d.1) & 1 != 0 { self.cur.mut_self_fmask |= 1 << 63; }
             if (d.0 | d.1) & 2 != 0 { self.cur.mut_p0_fmask |= 1 << 63; }
             return EMPTY;
         }
         let rm = recv.0 | recv.1;
-        if cs.reset_p & 1 != 0 { self.cur.reset_p |= rm; }
+        if cs.reset_p & 1 != 0 { self.mark(recv, RESET); }
         if cs.mut_p & 1 != 0 {
-            self.cur.mut_p |= rm;
+            self.mark(recv, MUTATE);
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
                 if let Expr::Field { base, .. } = ce { self.mark_self_mut(*base); }
@@ -108,7 +107,7 @@ impl Walk<'_> {
             }
         }
         if cs.scalar_mut & 1 != 0 {
-            self.cur.scalar_mut |= rm; self.cur.glob_mut |= recv_global;
+            self.mark(recv, SCALAR); self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
                 if let Expr::Field { base, .. } = ce {
                     if self.receiver_ident(*base) { self.cur.scalar_self_fmask |= cs.scalar_self_fmask; }
@@ -117,8 +116,8 @@ impl Walk<'_> {
             }
         }
         if cs.close_p & 1 != 0 {
-            if recv_param { self.cur.close_p |= rm; }
-            self.cur.mut_p |= rm;
+            if recv_param { self.mark(recv, CLOSE); }
+            self.mark(recv, MUTATE);
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
                 if let Expr::Field { base, .. } = ce { self.mark_self_mut(*base); }
@@ -129,7 +128,7 @@ impl Walk<'_> {
                 else { self.cur.mut_p0_fmask |= 1 << 63; }
             }
         }
-        if cs.glob_p & 1 != 0 { self.cur.glob_p |= rm; }
+        if cs.glob_p & 1 != 0 { self.mark(recv, GLOBAL); }
         let mut out = EMPTY;
         if cs.ret_b & 1 != 0 {
             let mut returned = recv;
@@ -142,9 +141,9 @@ impl Walk<'_> {
                     returned = self.anchor_receiver(*base, returned, matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Ptr { .. }));
                 }
             }
-            out = join(out, returned);
+            out = join(out, returned, &mut self.origins);
         }
-        if cs.ret_a & 1 != 0 { out.1 |= rm; }
+        if cs.ret_a & 1 != 0 { out = join(out, self.arena_mask(recv), &mut self.origins); }
         let edges = call_store_edges(self.c, self.sum, id.0).to_vec();
         let mut actuals = Vec::with_capacity(if !edges.is_empty() { actual_args(self.c, id.0).len() } else { 0 });
         for (i, a) in actual_args(self.c, id.0).enumerate() {
@@ -152,11 +151,11 @@ impl Walk<'_> {
             let m = self.payload(a.expr, expected);
             let pi = a.param.unwrap_or(i);
             let slot = pi + 1;
-            let b = super::super::ir::slot_bit(slot);
+            let effect = self.sum.slot_facts(cs, slot);
             let global = self.global_root(a.expr);
-            if cs.reset_p & b != 0 { self.cur.reset_p |= m.0 | m.1; }
-            if cs.mut_p & b != 0 {
-                self.cur.mut_p |= m.0 | m.1;
+            if effect.reset_p { self.mark(m, RESET); }
+            if effect.mut_p {
+                self.mark(m, MUTATE);
                 self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(a.expr); }
                 if (m.0 | m.1) & 2 != 0 {
@@ -164,37 +163,37 @@ impl Walk<'_> {
                     else { self.mark_param0_mut(a.expr); }
                 }
             }
-            if cs.scalar_mut & b != 0 {
-                self.cur.scalar_mut |= m.0 | m.1; self.cur.glob_mut |= global;
+            if effect.scalar_mut {
+                self.mark(m, SCALAR); self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_scalar(a.expr); }
             }
-            if cs.close_p & b != 0 {
-                if self.direct_param(a.expr) { self.cur.close_p |= m.0 | m.1; }
-                self.cur.mut_p |= m.0 | m.1;
+            if effect.close_p {
+                if self.direct_param(a.expr) { self.mark(m, CLOSE); }
+                self.mark(m, MUTATE);
                 self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(a.expr); }
                 if (m.0 | m.1) & 2 != 0 { self.mark_param0_mut(a.expr); }
             }
-            if cs.glob_p & b != 0 || (cs.glob_all && slot >= 63) { self.global_escape(m); }
-            if cs.ret_b & b != 0 || (cs.ret_all && slot >= 63) {
+            if effect.glob_p { self.mark(m, GLOBAL); }
+            if effect.ret_b {
                 let mut returned = m;
                 if pi == 0 && self.param0_ident(a.expr) && cs.ret_p0_fmask != 0 { returned.4 = cs.ret_p0_fmask; }
-                out = join(out, returned);
+                out = join(out, returned, &mut self.origins);
             }
-            if cs.ret_a & b != 0 { out.1 |= m.0 | m.1; }
+            if effect.ret_a { out = join(out, self.arena_mask(m), &mut self.origins); }
             if !edges.is_empty() { actuals.push((slot, m, global, a.expr)); }
         }
         if !edges.is_empty() {
-            let slot = |wanted: u8| {
+            let slot = |wanted: u32, origins: &mut Origins| {
                 if wanted == 0 { return (recv, recv_global, match ce { Expr::Field { base, .. } => Some(*base), _ => None }) }
-                actuals.iter().filter(|(slot, ..)| *slot == wanted as usize || (wanted == 63 && *slot >= 63))
-                    .fold((EMPTY, 0, None), |(m, g, _), (_, value, global, expr)| (join(m, *value), g | *global, Some(*expr)))
+                actuals.iter().filter(|(slot, ..)| *slot == wanted as usize)
+                    .fold((EMPTY, 0, None), |(m, g, _), (_, value, global, expr)| (join(m, *value, origins), g | *global, Some(*expr)))
             };
             for edge in edges {
-                let (dst, global, expression) = slot(edge.dst_slot);
-                let (mut src, _, source) = slot(edge.src_slot);
-                if edge.arena_src { src.1 |= src.0; src.0 = 0; }
-                if global != 0 { self.global_escape(src); }
+                let (dst, global, expression) = slot(edge.dst_slot, &mut self.origins);
+                let (mut src, _, source) = slot(edge.src_slot, &mut self.origins);
+                if edge.arena_src { src = self.arena_mask(src); }
+                if global != 0 { self.mark(src, GLOBAL); }
                 self.add_store_edges(dst, src, expression, edge.dst_path, source.map(|id| (id, edge.src_path, edge.borrow_src)));
             }
         }

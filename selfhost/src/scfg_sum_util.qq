@@ -1,11 +1,11 @@
 /// Summary types, store/intra-field edge tables, path codecs, and call/indirect lookup helpers.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
 import safety_flags; import safety_util; import safety_arena; import closure
-import std/vec; import std/str
+import std/vec; import std/str; import scfg_slots.*
 
 MAX_STORE_PATH = 0x0fffffff
 
-/// Per-function monotone summary (slot 0 = receiver `self`, slot i+1 = param `i`, up to 63 params).
+/// Per-function monotone summary (slot 0 = receiver `self`, slot i+1 = param `i`).
 struct ScfgFnSum:
  ret_b uint
  ret_a uint
@@ -20,6 +20,7 @@ struct ScfgFnSum:
  scalar_self_fmask uint
  ret_self_fmask uint
  ret_self_anchor uint
+ wide uint
  is_arena bool
  ret_all bool
  glob_all bool
@@ -35,7 +36,8 @@ struct ScfgIntraEdge:
  kind byte
 
 struct ScfgSum:
- fns Vec<ScfgFnSum>
+ slots SlotTable
+ fns,extern_sums Vec<ScfgFnSum>
  iface_sums Vec<ScfgFnSum>
  iface_has Vec<byte>
  iface_stores Vec<ScfgStoreEdge>
@@ -48,8 +50,14 @@ struct ScfgSum:
  fnptr_stores Vec<ScfgStoreEdge>
 
 ScfgSum.close() uses alloc:
- fns.close(); iface_sums.close(); iface_has.close(); iface_stores.close(); stores.close()
+ slots.close(); fns.close(); extern_sums.close(); iface_sums.close(); iface_has.close(); iface_stores.close(); stores.close()
  store_s.close(); store_n.close(); intra_edges.close(); fnptr_tys.close(); fnptr_sums.close(); fnptr_stores.close()
+
+pkg slot_facts(sum const *ScfgSum, cs ScfgFnSum, slot uint) ScfgSlotFacts:
+ if slot>=63 && cs.wide!=0: return sum.slots.facts(cs.wide, slot)
+ // Open calls and enum constructors may conservatively cover every slot.
+ bit=slot_bit(slot)
+ ScfgSlotFacts{ret_b=(cs.ret_b & bit)!=0 ret_a=(cs.ret_a & bit)!=0 mut_p=(cs.mut_p & bit)!=0 scalar_mut=(cs.scalar_mut & bit)!=0 close_p=(cs.close_p & bit)!=0 reset_p=(cs.reset_p & bit)!=0 glob_p=(cs.glob_p & bit)!=0}
 
 pkg struct PathBuf:
  fields uint[6]
@@ -103,7 +111,6 @@ pkg is_scalar_ty(sm *Sema, ty uint) bool: ty!=NO && ty>=T_BOOL && ty<=T_F64
 pkg is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
 
 pkg add_store_edge(sum *ScfgSum, fid, dst_slot, src_slot, dst_path, src_path uint, borrow_src, arena_src bool) bool uses alloc:
- if dst_slot>=64 || src_slot>=64: return false
  join_store(&sum.stores, ScfgStoreEdge{=fid dst_slot src_slot dst_path src_path borrow_src arena_src})
 
 pkg add_intra_edge(sum *ScfgSum, fid, dst_fidx, src_fidx uint, kind byte) bool uses alloc:
@@ -144,8 +151,7 @@ fnptr_summary(sm *Sema, sum const *ScfgSum, ty uint) ScfgFnSum:
 iface_summary(sm *Sema, sum const *ScfgSum, iid, midx uint) ScfgFnSum:
  if iid>=sm.ifaces.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  idx=sm.ifaces[iid].im_s + midx
- if idx>=sum.iface_sums.len || sum.iface_has[idx]==0:
-  return _unknown_iface_summary(sm, idx)
+ if idx>=sum.iface_sums.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  sum.iface_sums[idx]
 
 /// Unwrap `EK_GENERIC_REF` on a call's callee expression so `x.m<T>()` exposes `EK_FIELD`.
@@ -239,7 +245,9 @@ call_summary(sm *Sema, sum const *ScfgSum, call_eid uint) ScfgFnSum:
   if bid==BI_LOAD || bid==BI_CAST: return ScfgFnSum{ret_b=2}
   return ScfgFnSum{}
  if cei.rk==RK_ENUM_VAL: return ScfgFnSum{ret_b=~0}
- if cei.rk==RK_EXTERN: return _unknown_extern_summary(sm, cei.r1)
+ if cei.rk==RK_EXTERN:
+  if cei.r1<sum.extern_sums.len: return sum.extern_sums[cei.r1]
+  return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  if cei.ty<sm.tys.len && (sm.tys[cei.ty].kind in K_FNPTR,K_CLOSURE): return fnptr_summary(sm, sum, cei.ty)
  ScfgFnSum{}
 
@@ -269,7 +277,19 @@ _is_const_read_only_param(sm *Sema, pt uint) bool:
  if !(pt_t.kind in K_PTR,K_SLICE) || !pt_t.flag: return false
  !_ty_ext_mut(sm, pt) && !_ty_ext_mut(sm, pt_t.a)
 
-_unknown_fnptr_summary(sm *Sema, t Ty, found, captured bool) ScfgFnSum:
+_open_params(sm *Sema, slots *SlotTable, out *ScfgFnSum, first,n uint, is_iface bool) uses alloc:
+ if n>=63: out.mut_p&=~(1<<63)
+ flags=SLOT_BORROW | (if out.glob_p!=0: SLOT_GLOBAL else: 0)
+ for i..n:
+  ty=if is_iface: sm.fparams[first+i].ty else: sm.tids[first+i]
+  readonly=_is_const_read_only_param(sm,ty)
+  if i<62:
+   if readonly: out.mut_p&=~(1<<(i+1))
+   continue
+  if !readonly: out.mut_p|=1<<63
+  if n>=64: slots.record(&out.wide,i+1,flags | (if readonly: 0 else: SLOT_MUTATE))
+
+_unknown_fnptr_summary(sm *Sema, slots *SlotTable, t Ty, found, captured bool) ScfgFnSum uses alloc:
  ovf=t.b>=63
  cl=t.kind==K_CLOSURE
  gm=if cl && sm.globals.len>0: ~0 else: 0
@@ -277,42 +297,42 @@ _unknown_fnptr_summary(sm *Sema, t Ty, found, captured bool) ScfgFnSum:
  out=ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gm ret_all=ovf glob_all=ovf && gp!=0}
  // Captures or external state may alias even a read-only argument.
  if cl && (captured || (clos_eff(t) & (EFF_MEM | EFF_STATE))!=0): return out
- lim=if t.b<63: t.b else: 63
- for i..lim:
-  if i==62 && t.b>63: break
-  if _is_const_read_only_param(sm, sm.tids[t.a+i]): out.mut_p&=~(1 << (i + 1))
+ _open_params(sm,slots,&out,t.a,t.b,false)
  out
 
-_unknown_iface_summary(sm *Sema, idx uint) ScfgFnSum:
+_unknown_iface_summary(sm *Sema, slots *SlotTable, idx uint) ScfgFnSum uses alloc:
  if idx>=sm.imethods.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  m=sm.imethods[idx]
  gp=if (m.eff & (EFF_MEM | EFF_STATE))!=0: ~0 else: 0
  ovf=m.par_n>=63
  out=ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gp ret_all=ovf glob_all=ovf && gp!=0}
- lim=if m.par_n<63: m.par_n else: 63
- for i..lim:
-  if i==62 && m.par_n>63: break
-  if _is_const_read_only_param(sm, sm.fparams[m.par_s+i].ty): out.mut_p&=~(1 << (i + 1))
+ _open_params(sm,slots,&out,m.par_s,m.par_n,true)
  out
 
-_unknown_extern_summary(sm *Sema, xid uint) ScfgFnSum:
+_unknown_extern_summary(sm *Sema, slots *SlotTable, xid uint) ScfgFnSum uses alloc:
  if xid>=sm.externs.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  exf=sm.externs[xid]
  out=ScfgFnSum{glob_mut=~0}
  ret_view=is_view_ty(sm, exf.ret)
  for i..exf.par_n:
   pt=sm.tids[exf.par_s+i]
-  slot=if i+1<63: i+1 else: 63
-  bit=1 << slot
+  bit=slot_bit(i+1); flags=0
   ext_mut=_ty_ext_mut(sm, pt)
-  if !_is_const_read_only_param(sm, pt) && ext_mut: out.mut_p|=bit
+  if !_is_const_read_only_param(sm, pt) && ext_mut { out.mut_p|=bit; flags|=SLOT_MUTATE }
   if is_view_ty(sm, pt) || ext_mut:
-   if ret_view:
-    out.ret_b|=bit
-    if i>=62: out.ret_all=true
-   out.glob_p|=bit
-   if i>=62: out.glob_all=true
+   if ret_view { out.ret_b|=bit; flags|=SLOT_BORROW }
+   out.glob_p|=bit; flags|=SLOT_GLOBAL
+  if i>=62 && exf.par_n>=64: slots.record(&out.wide,i+1,flags)
  out
+
+pkg init_open_summaries(sm *Sema, sum *ScfgSum) uses alloc:
+ for xid..sm.externs.len:
+  out=_unknown_extern_summary(sm,&sum.slots,xid)
+  sum.extern_sums.push(out)
+ for idx..sm.imethods.len:
+  if sum.iface_has[idx]==0:
+   out=_unknown_iface_summary(sm,&sum.slots,idx)
+   sum.iface_sums[idx]=out
 
 pkg join_store(edges *Vec<ScfgStoreEdge>, e ScfgStoreEdge) bool uses alloc:
  for x in *edges:
@@ -320,21 +340,17 @@ pkg join_store(edges *Vec<ScfgStoreEdge>, e ScfgStoreEdge) bool uses alloc:
  edges.push(e)
  true
 
-// A thunk's environment shifts the visible slots. The final slot can cover two groups.
+// A thunk's environment precedes visible slots. Captures follow them.
 _join_fnptr_stores(sum *ScfgSum, ty, fid, shift, arity uint) bool uses alloc:
  chg=false
  ss=sum.store_s[fid]
  for si in ss..ss+sum.store_n[fid]:
   e=sum.stores[si]
   if shift!=0 && (e.dst_slot<=shift || e.src_slot<=shift): continue
-  d=e.dst_slot - shift; s=e.src_slot - shift
-  de=if e.dst_slot==63 && arity>=63: 63 else: d
-  se=if e.src_slot==63 && arity>=63: 63 else: s
+  e.dst_slot-=shift; e.src_slot-=shift
+  if e.dst_slot>arity || e.src_slot>arity: continue
   e.fid=ty
-  for dst in d..de+1:
-   for src in s..se+1:
-    e.dst_slot=dst; e.src_slot=src
-    if join_store(&sum.fnptr_stores, e): chg=true
+  if join_store(&sum.fnptr_stores, e): chg=true
  chg
 
 pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, targets const *safety_arena.FnPtrCache) bool uses alloc:
@@ -355,9 +371,14 @@ pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, targets const *safety_arena.FnPtrC
    if !ok_p: continue
    found=true
    if f.cap_n>0: captured=true
-   if !cl: _=merge_fn_sum(&out, sum.fns[fid])
+   if !cl:
+    sum.slots.merge(&sum.fnptr_sums[i].wide, sum.fns[fid].wide)
+    _=merge_fn_sum(&out, sum.fns[fid])
    if sum.store_n[fid]>0 && _join_fnptr_stores(sum, ty, fid, shift, t.b): chg=true
   // A matching thunk contributes stores but does not close an open callback.
-  if cl || !found: out=_unknown_fnptr_summary(sm, t, found, captured)
+  if cl || !found:
+   if sum.fnptr_sums[i].ret_b==~0: continue
+   out=_unknown_fnptr_summary(sm,&sum.slots,t,found,captured)
+   sum.fnptr_sums[i].wide=out.wide
   if merge_fn_sum(&sum.fnptr_sums[i], out): chg=true
  chg

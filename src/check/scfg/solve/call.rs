@@ -60,16 +60,14 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
         }
     }
 }
-fn slot(c: &Checked, cfg: &Scfg, op: ScfgOp, wanted: u8) -> (u32, Option<ExprId>) {
+fn slot(c: &Checked, cfg: &Scfg, op: ScfgOp, wanted: u32) -> (u32, Option<ExprId>) {
     if wanted == 0 { return (op.place, receiver(c, op)); }
-    let mut out = (SC_NO, None);
     for (i, arg) in actual_args(c, op.origin_expr).enumerate().take(op.target as usize) {
-        let pi = arg.param.unwrap_or(i) + 1;
-        if pi == wanted as usize || (wanted == 63 && pi >= 63) {
-            out = (cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO), Some(arg.expr));
+        if arg.param.unwrap_or(i) + 1 == wanted as usize {
+            return (cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO), Some(arg.expr));
         }
     }
-    out
+    (SC_NO, None)
 }
 fn local_vector_storage(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, expression: Option<ExprId>) -> bool {
     // Direct methods on a local Vec retain values in its owned element storage.
@@ -306,17 +304,13 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     let owned_value_return = owns_return && !view_return;
     let recv = receiver(c, op);
     let args = actual_args(c, op.origin_expr);
-    let arg_bit = |i: usize, param: Option<usize>| {
-        let pi = param.unwrap_or(i);
-        (pi, slot_bit(pi + 1))
-    };
     let arg_place = |i: usize| cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
     let view_arg = |arg: super::super::args::ActualArg| is_view_expr(c, arg.expr.0)
         || super::super::args::parameter_ty(c, op.origin_expr, arg.param).is_some_and(|ty| is_view_ty(c, ty));
     // A reset can be a scalar write. Expire the previous allocations before installing a fresh return.
     if cs.reset_p & !1 != 0 {
         for (i, arg) in args.clone().enumerate().take(op.target as usize) {
-            if cs.reset_p & arg_bit(i, arg.param).1 == 0 { continue; }
+            if !sum.slot_facts(cs, arg.param.unwrap_or(i) + 1).reset_p { continue; }
             for key in slot_keys(c, cfg, st, arg_place(i), Some(arg.expr)) {
                 invalidate_loans(st, key, op.span, true);
             }
@@ -394,15 +388,16 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                 else { prop_slot(cfg, st, dk, op.place, op.span, kind, allow_temp, preserve_pointer_return(c, op.origin_expr)); }
             }
             for (i, arg) in args.clone().enumerate().take(op.target as usize) {
-                let (pi, bit) = arg_bit(i, arg.param);
-                if ((cs.ret_b | cs.ret_a) & bit != 0 || (cs.ret_all && pi >= 63))
+                let pi = arg.param.unwrap_or(i);
+                let slot = sum.slot_facts(cs, pi + 1);
+                if (slot.ret_b || slot.ret_a)
                     && (facts.owns(c.ty_of(arg.expr)) || view_arg(arg) || c.ty_of(arg.expr) == c.types.u64_) {
                     // An integer address may carry a real loan but never owns storage itself.
                     if c.ty_of(arg.expr) == c.types.u64_ {
                         copy_backing(cfg, st, dk, arg_place(i), 0);
                         continue;
                     }
-                    // The overflow slot forwards views only when every backing owner is stable.
+                    // The wide forwarding rule requires every backing owner to be stable.
                     if pi >= 63 && emit_it && st.trust == 0 && !owns_return && view_arg(arg) {
                         for d in st.source_deps(place_key(cfg, arg_place(i))) {
                             if !d.lifetime() || root_kind(d.target) != SC_ROOT_TEMP { continue; }
@@ -413,7 +408,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                             }
                         }
                     }
-                    let kind = if cs.ret_a & bit != 0 && cs.ret_b & bit == 0 { 3 } else { 0 };
+                    let kind = if slot.ret_a && !slot.ret_b { 3 } else { 0 };
                     if vec == VecOp::From && pi == 0 {
                         projection::copy_elements(st, dk, place_key(cfg, arg_place(i)), true);
                     } else if pi == 0 && cs.ret_p0_fmask != 0 && cs.ret_p0_fmask & (1 << 63) == 0
@@ -444,8 +439,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     if emit_it && st.trust == 0 && (cs.glob_p != 0 || cs.glob_all) {
         for (i, arg) in args.clone().enumerate().take(op.target as usize) {
             if !view_arg(arg) && !facts.owns(c.ty_of(arg.expr)) { continue; }
-            let (pi, bit) = arg_bit(i, arg.param);
-            if cs.glob_p & bit == 0 && !(cs.glob_all && pi >= 63) { continue; }
+            if !sum.slot_facts(cs, arg.param.unwrap_or(i) + 1).glob_p { continue; }
             let ak = place_key(cfg, arg_place(i));
             if root_kind(ak) == SC_ROOT_TEMP && (matches!(c.program.arena.get_expr(arg.expr).0, Expr::FStr(_)) || facts.owns(c.ty_of(arg.expr))) {
                 emit(out, diag(DIAG_ESCAPE, cfg, ak, op.span, op.span, op.span));
@@ -454,19 +448,19 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             }
         }
     }
-    for (i, arg) in args.clone().enumerate().take(op.target as usize) {
-        let (_, bit) = arg_bit(i, arg.param);
-        if (cs.mut_p | cs.close_p) & bit != 0 {
-            let is_arena = cs.close_p & bit == 0 && arena_ty(c, c.ty_of(arg.expr));
-            if !is_arena {
-                if arg.param.unwrap_or(i) == 0 && cs.close_p & bit == 0 && cs.mut_p0_fmask != 0
+    if (cs.mut_p | cs.scalar_mut | cs.close_p) & !1 != 0 {
+        for (i, arg) in args.enumerate().take(op.target as usize) {
+            let pi = arg.param.unwrap_or(i);
+            let slot = sum.slot_facts(cs, pi + 1);
+            if slot.close_p || (slot.mut_p && !arena_ty(c, c.ty_of(arg.expr))) {
+                if pi == 0 && !slot.close_p && cs.mut_p0_fmask != 0
                     && cs.mut_p0_fmask & (1 << 63) == 0 && direct_call_id(c, op.origin_expr).is_some()
                     && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
                     parameter::mutated(cfg, st, arg_place(i), cs.mut_p0_fmask, op.span, false, expr_key(c, cfg, arg.expr, 0));
-                } else { effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, cs.mut_p & bit != 0, cs.close_p & bit != 0, false); }
+                } else { effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, slot.mut_p, slot.close_p, false); }
             }
+            if slot.mut_p || slot.scalar_mut || slot.close_p { st.kill_splits(place_key(cfg, arg_place(i))); }
         }
-        if (cs.mut_p | cs.scalar_mut | cs.close_p) & bit != 0 { st.kill_splits(place_key(cfg, arg_place(i))); }
     }
     if op.place != SC_NO {
         let edges = call_intra_edges(c, sum, op.origin_expr);

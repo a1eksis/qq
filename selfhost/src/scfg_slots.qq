@@ -1,0 +1,88 @@
+/// Exact slot facts above the inline masks. Slot zero is the receiver.
+import std/vec
+
+SLOT_BORROW=1; SLOT_ARENA=2; SLOT_MUTATE=4; SLOT_SCALAR=8
+SLOT_CLOSE=16; SLOT_RESET=32; SLOT_GLOBAL=64
+
+pkg struct ScfgSlotFacts:
+ ret_b,ret_a,mut_p,scalar_mut,close_p,reset_p,glob_p bool
+
+pkg struct SlotTable:
+ rows Vec<Vec<byte>>
+ changes uint
+
+pkg SlotTable.close() uses alloc: rows.close()
+
+pkg SlotTable.record(row *uint, slot, flags uint) uses alloc:
+ if flags==0: return
+ if *row==0 { rows.push(vec.new<byte>()); *row=rows.len }
+ idx=slot-63
+ r=&rows[*row-1]
+ while r.len<=idx: r.push(0)
+ if (((*r)[idx] as uint) & flags)!=flags:
+  (*r)[idx]|=flags as byte
+  changes++
+
+pkg SlotTable.merge(dst *uint, src uint) uses alloc:
+ if src==0 || src==*dst: return
+ for i..rows[src-1].len:
+  flags=rows[src-1][i] as uint
+  record(dst, i+63, flags)
+
+pkg SlotTable.facts(row, slot uint) ScfgSlotFacts:
+ idx=slot-63
+ if idx>=rows[row-1].len: return ScfgSlotFacts{}
+ f=rows[row-1][idx] as uint
+ ScfgSlotFacts{ret_b=(f&SLOT_BORROW)!=0 ret_a=(f&SLOT_ARENA)!=0 mut_p=(f&SLOT_MUTATE)!=0 scalar_mut=(f&SLOT_SCALAR)!=0 close_p=(f&SLOT_CLOSE)!=0 reset_p=(f&SLOT_RESET)!=0 glob_p=(f&SLOT_GLOBAL)!=0}
+
+/// Every mask refers to an immutable sorted range in its walk's source table.
+pkg struct SlotRange: start,end uint
+pkg struct SlotSource: slot,flags uint
+
+pkg param_source(origins *Vec<SlotSource>, slot uint) SlotRange uses alloc:
+ if slot<63: return SlotRange{}
+ start=origins.len
+ origins.push(SlotSource{=slot flags=SLOT_BORROW})
+ SlotRange{=start end=start+1}
+
+pkg join_sources(origins *Vec<SlotSource>, x,y SlotRange) SlotRange uses alloc:
+ if x.end==0 || (x.start==y.start && x.end==y.end): return y
+ if y.end==0: return x
+ // A forwarded argument list often visits adjacent parameters in order.
+ if x.start>y.start { tmp=x; x=y; y=tmp }
+ if y.end<=x.end: return x
+ if x.end==y.start && (*origins)[x.end-1].slot<(*origins)[y.start].slot:
+  return SlotRange{start=x.start end=y.end}
+ start=origins.len
+ while x.start<x.end || y.start<y.end:
+  lhs=if x.start<x.end: (*origins)[x.start] else: SlotSource{slot=~0}
+  rhs=if y.start<y.end: (*origins)[y.start] else: SlotSource{slot=~0}
+  slot=if lhs.slot<rhs.slot: lhs.slot else: rhs.slot
+  flags=0
+  if lhs.slot==slot { x.start++; flags|=lhs.flags }
+  if rhs.slot==slot { y.start++; flags|=rhs.flags }
+  origins.push(SlotSource{=slot flags})
+ SlotRange{=start end=origins.len}
+
+pkg arena_sources(origins *Vec<SlotSource>, src SlotRange) SlotRange uses alloc:
+ if src.end==0: return src
+ start=origins.len
+ for i in src.start..src.end:
+  slot=(*origins)[i].slot
+  origins.push(SlotSource{=slot flags=SLOT_ARENA})
+ SlotRange{=start end=origins.len}
+
+pkg struct SlotIter:
+ bits,a uint
+ high SlotRange
+
+pkg slot_iter(b,a uint, high SlotRange) SlotIter:
+ SlotIter{bits=(b|a) & ~(1<<63) =a high}
+
+pkg SlotIter.next(origins const *Vec<SlotSource>) ?SlotSource:
+ if bits!=0:
+  slot=ctz(bits); bits&=bits-1
+  return SlotSource{=slot flags=if (a & (1<<slot))!=0: SLOT_ARENA else: SLOT_BORROW}
+ if high.start>=high.end: return none
+ i=high.start; high.start++
+ (*origins)[i]

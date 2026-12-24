@@ -29,7 +29,29 @@ class P113Case:
     note: str = ""
 
 
+def _overflow_stores():
+    # The named relay swaps both candidate sources and moves the destination.
+    for call, stored, pads in (("keep", "x", 61), ("keep", "x", 62), ("relay", "y", 255)):
+        names = ",".join(f"a{i}" for i in range(pads))
+        params = f"{names} uint, d *Slot, x,y str"
+        for changed in ("x", "y"):
+            want = ("E130",) if changed == stored else ()
+            yield P113Case(f"overflow_store_{pads}_{call}_{changed}", "overflow", want, f"""import std/str
+struct Slot: text str
+keep({params}): d.text=x
+relay({params}): keep({names}, y=x, d=d, x=y)
+f() uint uses alloc:
+ s=Slot{{"init"}}
+ x=str.buf_from("left")
+ y=str.buf_from("right")
+ {call}({"0," * pads}&s,x.as_str(),y.as_str())
+ {changed}.push("grow")
+ s.text.len
+""")
+
+
 CASES: tuple[P113Case, ...] = (
+    *_overflow_stores(),
     # 1. Closed-world iface multi-impl join
     P113Case(
         name="iface_closed_read_disjoint_ok",

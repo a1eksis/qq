@@ -1,0 +1,180 @@
+//! Wide signatures use exact slot indices. Bit 63 in the inline masks is only a presence flag.
+use super::{Checked, FnSummary, Summary, TyId, is_const_read_only_param, unknown_extern_summary, unknown_iface_summary};
+use crate::check::{safety_arena::has_ext_mut_ptr, safety_util::is_escape_ty};
+
+pub(in crate::check::scfg) const BORROW: u8 = 1;
+pub(in crate::check::scfg) const ARENA: u8 = 2;
+pub(in crate::check::scfg) const MUTATE: u8 = 4;
+pub(in crate::check::scfg) const SCALAR: u8 = 8;
+pub(in crate::check::scfg) const CLOSE: u8 = 16;
+pub(in crate::check::scfg) const RESET: u8 = 32;
+pub(in crate::check::scfg) const GLOBAL: u8 = 64;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SlotFacts {
+    pub ret_b: bool,
+    pub ret_a: bool,
+    pub mut_p: bool,
+    pub scalar_mut: bool,
+    pub close_p: bool,
+    pub reset_p: bool,
+    pub glob_p: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::check::scfg) struct SlotTable {
+    rows: Vec<Vec<u8>>,
+    pub changes: usize,
+}
+
+pub(super) fn extern_flags(c: &Checked, ty: TyId, ret_view: bool) -> u8 {
+    let external = has_ext_mut_ptr(&c.types, &c.program.modules, ty, &mut Vec::new());
+    let mut flags = if external && !is_const_read_only_param(c, ty) { MUTATE } else { 0 };
+    if external || is_escape_ty(&c.types, ty, &mut Vec::new()) {
+        flags |= GLOBAL;
+        if ret_view { flags |= BORROW; }
+    }
+    flags
+}
+
+impl SlotTable {
+    pub(super) fn open(&mut self, c: &Checked, out: &mut FnSummary, params: impl Iterator<Item = TyId>) {
+        let flags = BORROW | if out.glob_p != 0 { GLOBAL } else { 0 };
+        for (i, ty) in params.enumerate().skip(62) {
+            let write = if is_const_read_only_param(c, ty) { 0 } else { MUTATE };
+            self.record(out, i as u32 + 1, flags | write);
+        }
+    }
+
+    pub fn record(&mut self, dest: &mut FnSummary, slot: u32, flags: u8) {
+        if flags == 0 { return; }
+        debug_assert!(slot >= 63);
+        if dest.wide == 0 {
+            self.rows.push(Vec::new());
+            dest.wide = self.rows.len() as u32;
+        }
+        let row = &mut self.rows[dest.wide as usize - 1];
+        let index = slot as usize - 63;
+        if index >= row.len() { row.resize(index + 1, 0); }
+        if flags & !row[index] != 0 {
+            row[index] |= flags;
+            self.changes += 1;
+        }
+    }
+
+    pub fn merge(&mut self, dst: &mut FnSummary, src: FnSummary) {
+        if src.wide == 0 || src.wide == dst.wide { return; }
+        let row = src.wide as usize - 1;
+        for i in 0..self.rows[row].len() {
+            self.record(dst, i as u32 + 63, self.rows[row][i]);
+        }
+    }
+}
+
+impl Summary {
+    // Open targets depend only on signature types and effects, never on the current round.
+    pub(super) fn open_summaries(&mut self, c: &Checked) {
+        self.externs.reserve(c.externs.len());
+        for ex in &c.externs {
+            let mut out = unknown_extern_summary(c, ex.id);
+            if ex.params.len() >= 64 {
+                let view = out.ret_b != 0;
+                for (i, &(_, ty)) in ex.params.iter().enumerate().skip(62) {
+                    self.slots.record(&mut out, i as u32 + 1, extern_flags(c, ty, view));
+                }
+            }
+            self.externs.push(out);
+        }
+        for (iid, iface) in c.types.ifaces.iter().enumerate() {
+            for (mid, method) in iface.methods.iter().enumerate() {
+                if self.iface_has[iid][mid] { continue; }
+                let mut out = unknown_iface_summary(c, iid, mid);
+                if method.params.len() >= 64 {
+                    self.slots.open(c, &mut out, method.params.iter().map(|p| p.1));
+                }
+                self.iface[iid][mid] = out;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slot_facts(&self, cs: FnSummary, slot: usize) -> SlotFacts {
+        if slot >= 63 && cs.wide != 0 {
+            let row = &self.slots.rows[cs.wide as usize - 1];
+            let flags = row.get(slot - 63).copied().unwrap_or(0);
+            return SlotFacts {
+                ret_b: flags & BORROW != 0, ret_a: flags & ARENA != 0,
+                mut_p: flags & MUTATE != 0, scalar_mut: flags & SCALAR != 0,
+                close_p: flags & CLOSE != 0, reset_p: flags & RESET != 0, glob_p: flags & GLOBAL != 0,
+            };
+        }
+        // Open calls and enum constructors may conservatively cover every slot.
+        let bit = 1u64 << slot.min(63);
+        SlotFacts {
+            ret_b: cs.ret_b & bit != 0, ret_a: cs.ret_a & bit != 0,
+            mut_p: cs.mut_p & bit != 0, scalar_mut: cs.scalar_mut & bit != 0,
+            close_p: cs.close_p & bit != 0, reset_p: cs.reset_p & bit != 0, glob_p: cs.glob_p & bit != 0,
+        }
+    }
+}
+
+// A walk owns immutable, sorted slices of high sources. Copying a local copies only the range.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub(in crate::check::scfg) struct Sources(u32, u32);
+
+pub(in crate::check::scfg) const NONE: Sources = Sources(0, 0);
+
+#[derive(Default)]
+pub(in crate::check::scfg) struct Origins(Vec<(u32, u8)>);
+
+impl Origins {
+    pub fn param(&mut self, slot: usize) -> Sources {
+        if slot < 63 { return NONE; }
+        let start = self.0.len() as u32;
+        self.0.push((slot as u32, BORROW));
+        Sources(start, start + 1)
+    }
+
+    pub fn get(&self, s: Sources) -> &[(u32, u8)] {
+        &self.0[s.0 as usize..s.1 as usize]
+    }
+
+    pub fn join(&mut self, mut x: Sources, mut y: Sources) -> Sources {
+        if x == NONE || x == y { return y; }
+        if y == NONE { return x; }
+        // A forwarded argument list often visits adjacent parameters in order.
+        if x.0 > y.0 { std::mem::swap(&mut x, &mut y); }
+        if y.1 <= x.1 { return x; }
+        if x.1 == y.0 && self.0[x.1 as usize - 1].0 < self.0[y.0 as usize].0 {
+            return Sources(x.0, y.1);
+        }
+        let start = self.0.len() as u32;
+        while x.0 < x.1 || y.0 < y.1 {
+            let lhs = if x.0 < x.1 { self.0[x.0 as usize] } else { (u32::MAX, 0) };
+            let rhs = if y.0 < y.1 { self.0[y.0 as usize] } else { (u32::MAX, 0) };
+            let slot = lhs.0.min(rhs.0);
+            let mut flags = 0;
+            if lhs.0 == slot { x.0 += 1; flags |= lhs.1; }
+            if rhs.0 == slot { y.0 += 1; flags |= rhs.1; }
+            self.0.push((slot, flags));
+        }
+        Sources(start, self.0.len() as u32)
+    }
+
+    pub fn arena(&mut self, s: Sources) -> Sources {
+        if s == NONE { return NONE; }
+        let start = self.0.len() as u32;
+        for i in s.0..s.1 { self.0.push((self.0[i as usize].0, ARENA)); }
+        Sources(start, self.0.len() as u32)
+    }
+
+    pub fn slots(&self, b: u64, a: u64, high: Sources) -> impl Iterator<Item = (u32, bool)> + '_ {
+        let mut bits = (b | a) & !(1 << 63);
+        std::iter::from_fn(move || {
+            if bits == 0 { return None; }
+            let slot = bits.trailing_zeros();
+            bits &= bits - 1;
+            Some((slot, a & (1 << slot) != 0))
+        }).chain(self.get(high).iter().map(|&(slot, flags)| (slot, flags & ARENA != 0)))
+    }
+}

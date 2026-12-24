@@ -1,12 +1,13 @@
 /// Field-mask, receiver-storage, param-0, and bounded store-path helpers for Safety CFG summaries.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*
-import safety_util; import std/vec
+import safety_util; import std/vec; import scfg_slots.*
 
 pkg struct SumMask:
  b, a, sf, sa, p0f uint
+ high SlotRange
 
-pkg sum_join(x, y SumMask) SumMask:
- SumMask{b=x.b|y.b a=x.a|y.a sf=x.sf|y.sf sa=x.sa|y.sa p0f=x.p0f|y.p0f}
+pkg sum_join(w *SumWalk, x, y SumMask) SumMask uses alloc:
+ SumMask{b=x.b|y.b a=x.a|y.a sf=x.sf|y.sf sa=x.sa|y.sa p0f=x.p0f|y.p0f high=join_sources(&w.origins,x.high,y.high)}
 
 pkg sum_self() SumMask: SumMask{b=1 sf=1<<63 sa=1<<63}
 
@@ -15,12 +16,29 @@ pkg struct SumWalk:
  sum *ScfgSum
  non_own_recv const *Vec<byte>
  fid uint
+ origins Vec<SlotSource>
  loc Vec<SumMask>
  cur ScfgFnSum
  has_calls bool
  changed bool
 
-pkg SumWalk.close() uses alloc { loc.close() }
+pkg SumWalk.close() uses alloc { origins.close(); loc.close() }
+
+pkg param_mask(w *SumWalk, slot uint) SumMask uses alloc:
+ SumMask{b=slot_bit(slot) p0f=if slot==1: 1<<63 else: 0 high=param_source(&w.origins,slot)}
+
+pkg mark_effect(w *SumWalk, m SumMask, flags uint) uses alloc:
+ bits=m.b | m.a
+ if (flags & SLOT_MUTATE)!=0: w.cur.mut_p|=bits
+ if (flags & SLOT_SCALAR)!=0: w.cur.scalar_mut|=bits
+ if (flags & SLOT_CLOSE)!=0: w.cur.close_p|=bits
+ if (flags & SLOT_RESET)!=0: w.cur.reset_p|=bits
+ if (flags & SLOT_GLOBAL)!=0: w.cur.glob_p|=bits
+ for i in m.high.start..m.high.end:
+  w.sum.slots.record(&w.cur.wide,w.origins[i].slot,flags)
+
+pkg arena_mask(w *SumWalk, m SumMask) SumMask uses alloc:
+ SumMask{a=m.b|m.a high=arena_sources(&w.origins,m.high)}
 
 pkg has_receiver(w *SumWalk) bool: w.sm.fns[w.fid].recv!=NO
 
@@ -240,19 +258,21 @@ _sibling_source(w *SumWalk, slot, dst_path, lhs uint, inherited bool, rhs, rhs_s
 pkg add_store_edges(w *SumWalk, dst, src SumMask, lhs, suffix, rhs, rhs_sfx uint, rhs_borrow bool) uses alloc:
  dm=dst.b | dst.a; sm0=src.b | src.a
  if dm==0 || sm0==0: return
- for d..64:
-  if (dm & (1<<d))==0: continue
+ destinations=slot_iter(dst.b,dst.a,dst.high)
+ while dest=destinations.next(&w.origins):
+  d=dest.slot
   def_p=if d==0 && has_receiver(w): 0 else: NO
   pref=if lhs!=NO: store_path(w, lhs, d) else: def_p
   dp=compose_path(pref, suffix)
-  for s..64:
-   if (sm0 & (1<<s))==0: continue
+  sources=slot_iter(src.b,src.a,src.high)
+  while source=sources.next(&w.origins):
+   s=source.slot
    sp=NO; brw=false
    if s==d:
     if !_sibling_source(w, s, dp, lhs, suffix!=0, rhs, rhs_sfx, rhs_borrow, &sp, &brw): continue
    else:
     sp=if rhs!=NO: _source_path(w, rhs, s, rhs_sfx) else: NO
-   if add_store_edge(w.sum, w.fid, d, s, dp, sp, brw, (src.a & (1<<s))!=0): w.changed=true
+   if add_store_edge(w.sum, w.fid, d, s, dp, sp, brw, (source.flags & SLOT_ARENA)!=0): w.changed=true
 
 pkg is_scalar_storage_dst(sm *Sema, eid uint) bool:
  cur=eid

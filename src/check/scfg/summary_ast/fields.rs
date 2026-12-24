@@ -105,12 +105,6 @@ impl Walk<'_> {
         self.add_store_edges(dst, src, None, super::super::ir::SC_NO, None);
     }
 
-    pub(super) fn global_escape(&mut self, value: Mask) {
-        let mask = value.0 | value.1;
-        self.cur.glob_p |= mask;
-        self.cur.glob_all |= self.sig.params.len() >= 63 && mask & (1 << 63) != 0;
-    }
-
     pub(super) fn assign(&mut self, lhs: ExprId, rhs: ExprId) {
         let r = self.expr(rhs);
         let global = self.global_root(lhs) != 0;
@@ -118,7 +112,7 @@ impl Walk<'_> {
         let res = self.c.expr_res.get(&lhs).cloned();
         if let Some(ExprRes::Local(name)) = res.clone() { self.bind(name, r); return; }
         let store_ty = self.view(rhs);
-        if global && store_ty { self.global_escape(r); }
+        if global && store_ty { self.mark(r, GLOBAL); }
         if matches!(res, Some(ExprRes::Global(..))) { return; }
         let l = self.expr(lhs);
         let lu = l.0 | l.1;
@@ -140,14 +134,14 @@ impl Walk<'_> {
         if let Some((dst_fidx, src_fidx)) = dst.zip(src).filter(|(d, s)| d != s) {
             let edge = IntraEdge { fid: self.fid, dst_fidx, src_fidx, kind: if r.0 & 1 == 0 && r.1 & 1 != 0 { 3 } else { 0 } };
             if !self.sum.intra_edges.contains(&edge) { self.sum.intra_edges.push(edge); }
-            self.cur.scalar_mut |= lu;
+            self.mark(l, SCALAR);
             if lu & 1 != 0 { self.mark_self_scalar(lhs); }
         } else if field && (is_scalar(self.c, self.c.ty_of(lhs)) || non_owning)
             || matches!(expr, Expr::Deref(_)) && matches!(self.c.types.get(self.c.ty_of(lhs)), Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Ptr { .. }) {
-            self.cur.scalar_mut |= lu;
+            self.mark(l, SCALAR);
             if lu & 1 != 0 { self.mark_self_scalar(lhs); }
         } else {
-            self.cur.mut_p |= lu;
+            self.mark(l, MUTATE);
             if lu & 1 != 0 { self.mark_self_mut(lhs); }
             if lu & 2 != 0 { self.mark_param0_mut(lhs); }
         }

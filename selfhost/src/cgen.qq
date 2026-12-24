@@ -412,9 +412,19 @@ _emit_globals(g *CGen, r *reach.Reach):
  for i..g.sm.globals.len:
   if r.glob_live[i] { w(g, "static "); w(g, cty(g, g.sm.globals[i].ty)); w(g, " qqg_"); wu(g, i); w(g, ";\n") }
 
+// Preserve the inlining opportunity of small source wrappers after callee expansion.
+_inline_wrapper(g *CGen, f FnInfo) bool:
+ if !g.release || g.trace || g.debug || f.recv!=NO || f.body_n==0 || f.body_n>3: return false
+ if f.par_n==0 || f.par_n>4 || f.nlocals>f.par_n+2 || f.ret==T_VOID || g.sm.ty_size(f.ret)>16: return false
+ if f.fallible || f.req_n!=0 || f.ens_n!=0 || f.module>=g.sm.ctx.mods.len || g.sm.ctx.mods[f.module].is_std: return false
+ for i..f.body_n:
+  k=g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s+i]].kind
+  if !(k in SK_EXPR,SK_DECL,SK_RETURN,SK_ASSIGN,SK_INCDEC): return false
+ true
+
 _emit_fn_sig(g *CGen, fid uint):
  f = g.sm.fns[fid]
- w(g, "static "); w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
+ w(g, "static "); if _inline_wrapper(g,f) { w(g,"inline ") }; w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
  any = false
  if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); if fid < g.const_self.len && g.const_self[fid]: w(g, "const "); w(g, rts); w(g, " *qqv_self"); any = true }
  for i..f.par_n { if any: w(g, ", "); w(g, cty(g, g.sm.fparams[f.par_s + i].ty)); wb(g, ' '); w_lv(g, i); any = true }

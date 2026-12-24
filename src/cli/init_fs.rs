@@ -14,11 +14,12 @@
 ))]
 mod imp {
     use std::ffi::{CString, c_char, c_int, c_uint};
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[cfg(target_vendor = "apple")]
     const O_RDONLY: c_int = 0;
@@ -106,12 +107,30 @@ mod imp {
         }
     }
 
+    fn normalize_root_target(path: &Path) -> PathBuf {
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        loop {
+            while end > 1 && bytes[end - 1] == b'/' {
+                end -= 1;
+            }
+            if end >= 2 && bytes[end - 2] == b'/' && bytes[end - 1] == b'.' {
+                end = if end == 2 { 1 } else { end - 2 };
+                continue;
+            }
+            break;
+        }
+        PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+    }
+
     impl Root {
         pub(crate) fn open(path: &Path) -> io::Result<Self> {
-            let canonical = fs::canonicalize(path)?;
+            // Strip trailing slashes and `/.` so O_NOFOLLOW rejects a symlinked root
+            // directory instead of letting the kernel resolve `link/` or `link/.`.
+            let target = normalize_root_target(path);
             let mut opts = OpenOptions::new();
             opts.read(true).custom_flags(DIR_FLAGS);
-            let dir = opts.open(canonical)?;
+            let dir = opts.open(&target)?;
             if !dir.metadata()?.is_dir() {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, "project root is not a directory"));
             }
@@ -201,7 +220,15 @@ mod imp {
 
     impl Root {
         pub(crate) fn open(path: &Path) -> io::Result<Self> {
-            let canonical = fs::canonicalize(path)?;
+            let mut trimmed = path.to_path_buf();
+            while trimmed.file_name().is_none() && trimmed.parent().is_some() && trimmed != Path::new("/") {
+                if !trimmed.pop() { break; }
+            }
+            let meta = fs::symlink_metadata(&trimmed)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe linked project directory"));
+            }
+            let canonical = fs::canonicalize(&trimmed)?;
             checked_dir(&canonical, &canonical)?;
             Ok(Self(canonical))
         }

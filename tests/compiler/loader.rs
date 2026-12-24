@@ -178,6 +178,38 @@ fn init_rejects_linked_source_directories() {
 }
 
 #[test]
+#[cfg(unix)]
+fn init_rejects_linked_root_directories() {
+    for lib in [false, true] {
+        for suffix in ["", "/", "/."] {
+            if lib && !suffix.is_empty() { continue; }
+            let base = TempDir::new("init_root_link_base");
+            let outside = TempDir::new("init_root_link_outside");
+            let name = format!("linked_{}", if lib { "lib" } else { "app" });
+            let link = base.0.join(&name);
+            std::os::unix::fs::symlink(&outside.0, &link).unwrap();
+
+            let mut command = Command::new(env!("CARGO_BIN_EXE_qqc"));
+            command.current_dir(&base.0).arg("init");
+            if lib { command.arg("--lib"); }
+            let arg = format!("{name}{suffix}");
+            let result = command.arg(&arg).arg("--json").output().unwrap();
+            assert!(!result.status.success(), "symlinked root '{arg}' accepted for lib={lib}");
+            assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+            assert!(result.stdout.starts_with(b"{\"ok\":false,\"err\":\""), "{:?}", result.stdout);
+            assert!(result.stdout.ends_with(b"\"}\n"), "{:?}", result.stdout);
+            assert!(!outside.0.join("qq.toml").exists(), "wrote qq.toml through symlinked root '{arg}'");
+            assert!(!outside.0.join("src").exists(), "created src through symlinked root '{arg}'");
+        }
+    }
+    let dir = TempDir::new("init_real_dot");
+    let ok = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&dir.0).args(["init", "."]).output().unwrap();
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(dir.0.join("qq.toml").is_file() && dir.0.join("src/main.qq").is_file());
+}
+
+#[test]
 fn init_preserves_existing_project_files() {
     let dir = TempDir::new("init_existing");
     let manifest = dir.write("project/qq.toml", "name = \"custom\"\n");

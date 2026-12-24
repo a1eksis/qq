@@ -140,30 +140,34 @@ Reader._no_quote_until(raw_end uint) bool:
 
 Reader._plain_cells<L>(cells *vec.Vec<_Cell>,raw_end uint,cols L) bool uses alloc:
  line=src[pos..raw_end]; i=0; d=delim
- // Scan short records once. For long fields, skip directly to each delimiter.
  if _no_delim:
   if L.size>0: if cells.len>=cols.cap: return false
   cells.push(_Cell{tag_off=pos len=line.len}); return true
+ // Skip long fields until the delimiter count justifies scanning every word.
+ step=0
  if line.len>=96:
-  while str.index_of_byte(line[i..],d) as off:
+  for _..line.len/24:
+   off=str.index_of_byte(line[i..],d) else { step=line.len; break }
    if L.size>0: if cells.len>=cols.cap: return false
    cells.push(_Cell{tag_off=pos+i len=off}); i+=off+1
- else:
-  step=0; pat=(d as uint)*_ONES; low=0x7f7f_7f7f_7f7f_7f7f
-  while step<=line.len&&line.len-step>=8:
-   x=str_scan.u64_at(line,step)^pat
-   // Mask the high bits before adding so every marked byte is a delimiter.
-   hits=~(x|((x&low)+low))&(~low)
-   while hits!=0:
-    if L.size>0: if cells.len>=cols.cap: return false
-    j=step+(ctz(hits)>>3); cells.push(_Cell{tag_off=pos+i len=j-i})
-    i=j+1; hits&=hits-1
-   step+=8
-  while step<line.len:
-   if line[step]==d:
-    if L.size>0: if cells.len>=cols.cap: return false
-    cells.push(_Cell{tag_off=pos+i len=step-i}); i=step+1
-   step++
+  step max=i
+ pat=(d as uint)*_ONES; low=0x7f7f_7f7f_7f7f_7f7f
+ while line.len>=8&&step<line.len:
+  // Shift out the overlap in the last word. Zero padding cannot match a valid delimiter.
+  at=step; at min=line.len-8
+  x=(str_scan.u64_at(line,at)>>((step-at)<<3))^pat
+  // Mask the high bits before adding so every marked byte is a delimiter.
+  hits=~(x|((x&low)+low))&(~low)
+  while hits!=0:
+   if L.size>0: if cells.len>=cols.cap: return false
+   j=step+(ctz(hits)>>3); cells.push(_Cell{tag_off=pos+i len=j-i})
+   i=j+1; hits&=hits-1
+  step+=8
+ while step<line.len:
+  if line[step]==d:
+   if L.size>0: if cells.len>=cols.cap: return false
+   cells.push(_Cell{tag_off=pos+i len=step-i}); i=step+1
+  step++
  if L.size>0: if cells.len>=cols.cap: return false
  cells.push(_Cell{tag_off=pos+i len=line.len-i})
  true

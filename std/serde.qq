@@ -236,7 +236,13 @@ from_json<T>(src str) T!SerdeErr uses alloc:
  out
 
 /// Decodes RFC 8259 JSON into existing `*dst`, updating only present struct fields.
+/// A parse error leaves `*dst` unchanged.
 from_json_into<T>(src str, dst *T) !SerdeErr uses alloc:
+ staged T
+ check_pos = 0
+ _from_json_val(src, &check_pos, &staged, false, _MAX_DEPTH)?
+ if _peek(src, &check_pos) != none: fail trailing
+ // Validate the full patch before applying it so parse errors cannot expose partial writes.
  pos = 0
  _from_json_val(src, &pos, dst, false, _MAX_DEPTH)?
  if _peek(src, &pos) != none: fail trailing
@@ -295,10 +301,13 @@ _from_bin_at<T>(data const []byte, pos *uint, dst *T) !SerdeErr uses alloc:
  else: fail badtype
 
 /// Decodes compact binary wire data into `*dst`, rejecting truncation or trailing bytes.
+/// A parse error leaves `*dst` unchanged.
 from_bin_into<T>(data const []byte, dst *T) !SerdeErr uses alloc:
+ staged T
  pos uint = 0
- _from_bin_at(data, &pos, dst)?
+ _from_bin_at(data, &pos, &staged)?
  if pos != data.len: fail trailing
+ drop_val(dst); *dst = staged
 
 /// Decodes compact binary wire data into a new `T`.
 from_bin<T>(data const []byte) T!SerdeErr uses alloc { out T; from_bin_into(data, &out)?; out }
@@ -317,6 +326,7 @@ eq<T>(a, b const *T) bool:
  else: *a == *b
 
 struct _TOptBuf: s ?str.Buf
+struct _TAtomic: name str.Buf, count uint
 struct _TSub: host str, note str.Buf, port half, flag bool
 struct _TRec: b byte, h half, w word, u uint, s8 i8, s16 i16, s32 i32, s64 int, f4 f32, f8 f64, ok bool, tag str, pair (i16, bool), arr byte[3], opt ?int, sub _TSub
 
@@ -407,3 +417,16 @@ test "serde reads and replaces optional buffers":
  assert(eq(&j, &absent) && eq(&d, &absent))
  assert(eq(&_TOptBuf{s=none}, &absent) && eq(&absent, &other) && !eq(&absent, &a) && !eq(&a, &absent))
  assert(eq(&a, &a) && eq(&a, &b) && !eq(&a, &c))
+
+test "serde json update is atomic on parse failure":
+ j = _TAtomic{name=str.buf_from("old") count=5}
+ json_failed = false
+ from_json_into("{\"name\":\"new\",\"count\":x}", &j) !_: json_failed = true
+ assert(json_failed && j.name.as_str() == "old" && j.count == 5)
+
+test "serde binary update is atomic on parse failure":
+ j = _TAtomic{name=str.buf_from("old") count=5}
+ wire = str.buf_from("\x03\0\0\0new")
+ bin_failed = false
+ from_bin_into(wire[..], &j) !_: bin_failed = true
+ assert(bin_failed && j.name.as_str() == "old" && j.count == 5)

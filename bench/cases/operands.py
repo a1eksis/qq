@@ -80,6 +80,11 @@ skip(): return
 empty() bool: skip()==skip()
 callback(f fn(uint) uint) bool: f==0
 """),
+    Case("operands_array_repeat_e010", "cap", "check", "err:E010", """f(n uint):
+ buf = [byte(0); 32]
+ pair = ([byte(1); n], 2)
+""", min_count=2, must_contain=("buf byte[32]", "vec.filled<T>(n, value)"),
+         must_not_contain_re=r"\b(?:expected|unexpected)\b", selfhost_strict=True),
     Case("operands_bool_words_e010", "cap", "check", "err:E010", """f(a,b bool) bool:
  if a and not b:
   return true

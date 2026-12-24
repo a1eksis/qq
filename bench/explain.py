@@ -56,6 +56,11 @@ def check(qq, qqc, wd):
             assert [(e["line"], e["col"]) for e in errors] == positions, errors
             assert all(e["code"] == "E014" and "default" in e["msg"] for e in errors), errors
         preview = ("check", "--fix", "--dry-run", "--json", src.name)
+        src.write_text("f():\n tmp byte[4] = {}\n _=tmp\ng() uint[2]: {1,2}\n")
+        result = run(*preview, status=1, exe=exe)
+        zero, values = result["errors"]
+        assert zero["code"] == values["code"] == "E116" and not result.get("edits"), result
+        assert "buf byte[4]" in zero["msg"] and "'[...]'" in values["msg"] and "zeroed" not in values["msg"], result
         src.write_text("f() uint: { return 7 }\n")
         result = run(*preview, status=1, exe=exe)
         assert result["errors"][0]["code"] == "E017" and "--dry-run" in answers["E017"]["action"], result

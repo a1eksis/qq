@@ -103,7 +103,17 @@ impl Checker<'_> {
                 if untyped && before == self.diags.items.len() && self.if_block_error(arena, id, fields) {
                     return self.types.error;
                 }
-                self.diags.error("E116", span, "struct literal requires a struct type");
+                if ty.is_none() && let Ty::Array { inner, .. } = *self.types.get(st) {
+                    let array = self.types.display(st);
+                    let msg = if fields.is_empty() && (self.types.is_int(inner) || self.types.is_float(inner)) {
+                        format!("declare a zeroed local as 'buf {array}' or list the array elements in '[...]'")
+                    } else {
+                        format!("expected '{array}' (use '[...]' for array elements)")
+                    };
+                    self.diags.error("E116", span, msg);
+                } else {
+                    self.diags.error("E116", span, "struct literal requires a struct type");
+                }
             }
             return self.types.error;
         };

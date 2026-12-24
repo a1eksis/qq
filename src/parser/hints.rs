@@ -200,6 +200,17 @@ impl Parser<'_> {
         reported
     }
 
+    pub(super) fn missing_array_end(&mut self, items: usize) {
+        if items == 1 && self.at(&TokKind::Semi) && self.pos > 0 && self.tokens[self.pos - 1].kind != TokKind::Comma
+            && matches!(self.peek(1).kind, TokKind::Int(_) | TokKind::Ident(_)) && self.peek(2).kind == TokKind::RBrack
+        {
+            let sp = self.bump().span;
+            self.diags.error("E010", sp, "array literals list each element. Use 'buf byte[32]' for 32 zero bytes or 'vec.filled<T>(n, value)' for a vector of non-owning values");
+            self.bump();
+        }
+        self.expect(&TokKind::RBrack, "`]`");
+    }
+
     pub(super) fn eat_empty_wild_arm(&mut self, pat: &crate::ast::Pattern) -> bool {
         if !matches!(pat, crate::ast::Pattern::Wild) || !self.at(&TokKind::Colon) { return false; }
         let empty = (self.peek(1).kind == TokKind::Newline && self.peek(2).kind != TokKind::Indent)

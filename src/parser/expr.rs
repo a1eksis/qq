@@ -424,7 +424,7 @@ impl Parser<'_> {
     fn parse_array_lit(&mut self, start: Span) -> ExprId {
         self.bump();
         let items = self.with_delim(true, false, |p| p.parse_csv(&TokKind::RBrack, |p| Some(p.parse_bound_value())));
-        self.expect(&TokKind::RBrack, "`]`");
+        if !self.eat(&TokKind::RBrack) { self.missing_array_end(items.len()); }
         self.expr(Expr::ArrayLit(items), start)
     }
 

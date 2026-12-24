@@ -1,4 +1,4 @@
-# `qq` Language Specification (v0.8.16)
+# `qq` Language Specification (v0.8.17)
 
 qq is a general-purpose programming language for coding agents. It uses static types. This specification follows the checkout. For a release, read the version that matches your compiler.
 

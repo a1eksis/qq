@@ -139,6 +139,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     let ntypes = c.types.structs.len() + c.types.enums.len();
     c.register_externs_globals_fns(&arena, &modules);
     c.prepare_erased();
+    c.check_extern_types();
     c.validate_selective_imports(&modules);
     c.recompute_global_offsets(false);
     let (pre_s, pre_e) = (c.types.structs.len(), c.types.enums.len());

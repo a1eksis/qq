@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Check recursive C ABI safety for extern declarations in both compilers."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+GOOD = (
+    ("scalars", "extern \"c_scalars\" f(flag bool, n i32, x f64, p const *byte) uint\n"),
+    ("callback", "extern \"c_callback\" f(cb fn(uint) uint) fn(uint) uint\n"),
+    ("pod", "struct Point: x f64, y f64, tag byte[4]\nstruct Node: value uint, next *Node\nenum Kind: A, B\nextern \"c_pod\" f(p *Node, points []Point, k Kind) uint\n"),
+    ("private_pod", "struct _Private: value uint\nextern \"c_private\" f(x _Private) uint\n"),
+)
+BAD = (
+    ("optional", "extern \"c_optional\" f(x ?uint) uint\n"),
+    ("vector", "import std/vec\nextern \"c_vec\" f(x vec.Vec<uint>) uint\n"),
+    ("closure", "extern \"c_closure\" f(x Fn(uint) uint) uint\n"),
+    ("owned_fn", "extern \"c_owned_fn\" f(x OwnedFn(uint) uint) uint\n"),
+    ("interface", "iface Read: get() uint\nextern \"c_iface\" f(x Read) uint\n"),
+    ("payload_enum", "enum Message: Empty, Value(uint)\nextern \"c_message\" f(x Message) uint\n"),
+    ("tuple", "extern \"c_tuple\" f(x (uint,uint)) uint\n"),
+    ("generic_record", "struct Box<T>: value T\nextern \"c_box\" f(x Box<uint>) uint\n"),
+    ("empty_record", "struct Empty:\nextern \"c_empty\" f(x Empty) uint\n"),
+    ("close_record", "struct Resource: id uint\nResource.close() uses mem: id=0\nextern \"c_resource\" f(x Resource) uint\n"),
+    ("top_array", "extern \"c_array\" f(x byte[4]) uint\n"),
+    ("pointer_array", "extern \"c_ptr_array\" f(x *byte[4]) uint\n"),
+    ("nested_vec", "import std/vec\nstruct Bag: items vec.Vec<uint>\nextern \"c_bag\" f(x *Bag) uint\n"),
+    ("callback_optional", "extern \"c_bad_callback\" f(cb fn(?uint) uint) uint\n"),
+    ("optional_return", "extern \"c_optional_return\" f() ?uint\n"),
+    ("closure_return", "extern \"c_closure_return\" f() Fn(uint) uint\n"),
+    ("owned_fn_return", "extern \"c_owned_fn_return\" f() OwnedFn(uint) uint\n"),
+    ("multiple_unsafe_positions", "import std/vec\nextern \"c_multi\" f(a ?uint, b vec.Vec<uint>) ?uint\n"),
+)
+UNRESOLVED = (
+    ("nested_record_error", "struct Broken: value MissingType\nextern \"c_broken\" f(x Broken) uint\n", ["E102"]),
+    ("nested_callback_error", "extern \"c_broken_callback\" f(cb fn(MissingType) uint) uint\n", ["E102"]),
+    ("generic_arg_error", "struct Box<T>: id uint\nextern f(a Box<MissingType>, b ?uint) Box<MissingType>\nextern good(k uint) *byte\nextern bad() (uint,uint)\n", ["E102", "E102", "E116", "E116"]),
+)
+
+
+def run(exe: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ, QQ_STD=str(ROOT / "std"))
+    return subprocess.run([str(exe), *args], cwd=ROOT, env=env, text=True, capture_output=True, timeout=timeout)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--only", choices=("both", "stage0", "selfhost"), default="both")
+    args = parser.parse_args()
+    compilers = (("stage0", args.qqc.resolve()), ("selfhost", args.qq.resolve()))
+    if args.only != "both":
+        compilers = tuple(item for item in compilers if item[0] == args.only)
+    with tempfile.TemporaryDirectory(prefix="qq-extern-ffi-") as temp:
+        directory = Path(temp)
+        paired_bad: dict[str, list[tuple[tuple[str, int, int, str], ...]]] = {}
+        paired_unresolved: dict[str, list[tuple[tuple[str, int, int, str], ...]]] = {}
+        for _, exe in compilers:
+            for name, source in GOOD:
+                path = directory / f"{name}.qq"
+                path.write_text(source + "main(): _=0\n", encoding="utf-8")
+                result = run(exe, ["check", "--json", str(path)])
+                report = json.loads(result.stdout)
+                if result.returncode != 0 or not report.get("ok"):
+                    raise SystemExit(f"{exe.name} rejected safe extern {name}\n{result.stdout}{result.stderr}")
+                output = directory / f"{name}-{exe.name}.c"
+                built = run(exe, ["build", "-t", "c11", "-o", str(output), str(path)])
+                if built.returncode != 0 or not output.exists():
+                    raise SystemExit(f"{exe.name} failed to emit safe extern {name}: rc={built.returncode}\n{built.stdout}{built.stderr}")
+
+            for name, source in BAD:
+                path = directory / f"{name}.qq"
+                path.write_text(source + "main(): _=0\n", encoding="utf-8")
+                report = json.loads(run(exe, ["check", "--json", str(path)]).stdout)
+                codes = [e["code"] for e in report.get("errors", [])]
+                expected = 3 if name == "multiple_unsafe_positions" else 1
+                if codes != ["E116"] * expected:
+                    raise SystemExit(f"{exe.name} {name} expected {expected} E116 diagnostics, got {codes}")
+                paired_bad.setdefault(name, []).append(tuple(
+                    (e["code"], e["line"], e["col"], e["msg"]) for e in report["errors"]
+                ))
+                output = directory / f"{name}-{exe.name}.c"
+                built = run(exe, ["build", "-t", "c11", "-o", str(output), str(path)])
+                if built.returncode != 1 or output.exists() or "E116" not in built.stdout + built.stderr:
+                    raise SystemExit(f"{exe.name} emitted C for unsafe extern {name}: rc={built.returncode}")
+            for name, source, want in UNRESOLVED:
+                path = directory / f"{name}.qq"
+                path.write_text(source + "main(): _=0\n", encoding="utf-8")
+                report = json.loads(run(exe, ["check", "--json", str(path)]).stdout)
+                codes = [e["code"] for e in report.get("errors", [])]
+                if codes != want:
+                    raise SystemExit(f"{exe.name} {name} expected {want}, got {codes}")
+                paired_unresolved.setdefault(name, []).append(tuple(
+                    (e["code"], e["line"], e["col"], e["msg"]) for e in report["errors"]
+                ))
+        if len(compilers) == 2:
+            for name, results in paired_bad.items():
+                if results[0] != results[1]:
+                    raise SystemExit(f"Stage0 and Selfhost diagnostics differ for {name}: {results}")
+            for name, results in paired_unresolved.items():
+                if results[0] != results[1]:
+                    raise SystemExit(f"Stage0 and Selfhost diagnostics differ for {name}: {results}")
+
+        print(f"PASS extern FFI checks across {', '.join(name for name, _ in compilers)}, {len(GOOD)} safe, {len(BAD)} rejected, {len(UNRESOLVED)} no-cascade")
+
+
+if __name__ == "__main__":
+    main()

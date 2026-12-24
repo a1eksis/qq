@@ -3,6 +3,10 @@ use crate::ast::{Arena, Program};
 use crate::span::DiagBag;
 
 fn checked(source: &str) -> (Checked, SourceMap) {
+    checked_with_ffi_errors(source, 0)
+}
+
+fn checked_with_ffi_errors(source: &str, count: usize) -> (Checked, SourceMap) {
     let mut sm = SourceMap::new();
     let mut diags = DiagBag::default();
     let mut arena = Arena::default();
@@ -24,7 +28,9 @@ fn checked(source: &str) -> (Checked, SourceMap) {
         modules.push(m);
     }
     let c = crate::check::check(Program { arena, modules }, &sm, &mut diags);
-    assert!(diags.items.iter().all(|d| d.code.starts_with("E12") || d.code.starts_with("E13")), "{}", diags.render_json(&sm));
+    let other: Vec<_> = diags.items.iter().filter(|d| !d.code.starts_with("E12") && !d.code.starts_with("E13")).collect();
+    assert_eq!(other.len(), count, "{}", diags.render_json(&sm));
+    assert!(other.iter().all(|d| d.code == "E116" && d.msg.ends_with("is not FFI-safe")));
     (c, sm)
 }
 
@@ -141,7 +147,8 @@ fn cached_leaf_scans_preserve_late_cleanup_mutations() {
 
 #[test]
 fn unknown_extern_and_open_iface_summaries_enforce_tier1_bounds() {
-    let (c, sm) = checked(concat!(
+    // Retain the conservative Cell and Buf summary checks even for rejected externs.
+    let (c, sm) = checked_with_ffi_errors(concat!(
         "import std/str\nimport std/cell\n",
         "extern \"c_mut\" c_mut(p *str.Buf) uses mem\n",
         "extern \"c_peek\" c_peek(p const *str.Buf) uint uses mem\n",
@@ -151,7 +158,7 @@ fn unknown_extern_and_open_iface_summaries_enforce_tier1_bounds() {
         "use_ext(b *str.Buf, cc const *cell.Cell<uint>, r OpenRead) uint uses mem {\n",
         " c_mut(b); _=c_peek(b); v=c_view(b); c_cell(cc); r.peek(b) + v.len\n",
         "}\n",
-    ));
+    ), 4);
     let sum = build_summaries(&c, &sm, &super::super::Facts::new(&c));
     let ext = |name: &str| unknown_extern_summary(&c, c.externs.iter().find(|e| e.name == name).unwrap().id);
     assert_ne!(ext("c_mut").mut_p & 2, 0);

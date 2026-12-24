@@ -16,6 +16,7 @@ mod effects;
 mod erased;
 mod erased_lower;
 mod expr;
+mod ffi;
 mod fstr;
 mod fx;
 mod imports;

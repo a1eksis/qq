@@ -101,7 +101,11 @@ DIRECT_TARGETS = (
     "x86_64-linux",
     "x86_64-windows",
     "x86_64-raw",
+    "riscv64-linux",
+    "riscv64-raw",
+    "riscv32-raw",
     "wasm32",
+    "wasm32-wasi",
 )
 
 
@@ -178,24 +182,19 @@ def run(cmd: list[str], cwd: str, env: dict[str, str], timeout: float = 60.0) ->
     return subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
 
 
-def compare_files(name: str, cmd_a: list[str], pa: str, cmd_b: list[str], pb: str,
-                  cwd_a: str, cwd_b: str, ea: dict[str, str], eb: dict[str, str]) -> Row:
-    for p in (pa, pb):
-        if os.path.exists(p):
-            os.unlink(p)
-    ra = run(cmd_a, cwd_a, ea)
-    rb = run(cmd_b, cwd_b, eb)
-    return file_result(name, ra, pa, rb, pb)
-
-
 def file_result(name: str, ra: subprocess.CompletedProcess[bytes], pa: str,
-                rb: subprocess.CompletedProcess[bytes], pb: str) -> Row:
+                rb: subprocess.CompletedProcess[bytes], pb: str, *, must_replace: bool = False) -> Row:
     if ra.returncode != 0 or rb.returncode != 0:
         msg = (ra.stderr or ra.stdout if ra.returncode else rb.stderr or rb.stdout).decode("utf-8", "replace").strip()
         msg = msg.splitlines()[0][:80] if msg else "no output"
         return Row(name, "FAIL", "—", "—", f"rc={ra.returncode}/{rb.returncode}: {msg}")
-    da = open(pa, "rb").read()
-    db = open(pb, "rb").read()
+    for path in (pa, pb):
+        if not os.path.isfile(path) or not os.path.getsize(path):
+            return Row(name, "FAIL", "—", "—", f"missing or empty output: {os.path.basename(path)}")
+    if must_replace and os.path.samefile(pa, pb):
+        return Row(name, "FAIL", "—", "—", "rewrote previous output in place")
+    da = Path(pa).read_bytes()
+    db = Path(pb).read_bytes()
     ha, hb = sha12(da), sha12(db)
     if da == db:
         return Row(name, "PASS", ha, hb, f"{len(da):,} B")
@@ -321,13 +320,25 @@ def main(argv: list[str]) -> int:
                 fb = pool.submit(run, cmd_b, cwd_b, env_b)
                 return lambda: [stdout_result(name, cmd_a, fa.result(), fb.result(), expect_rc=expect_rc, expect_json=expect_json)]
 
-            def submit_basenames(label: str, stem: str, cmd: list[str]):
+            direct_resolvers: dict[str, Callable[[], list[Row]]] = {}
+            have_direct = is_exec(qq_direct)
+            if have_direct:
+                os.mkdir(f"{tmp}/direct")
+
+            def submit_basenames(label: str, stem: str, cmd: list[str], direct_target: str | None = None):
                 pa = f"{oa}/{stem}_alpha"
                 ps = f"{ob}/{stem}_alpha"
                 pd = f"{ob}/{stem}_beta"
                 fa = pool.submit(run, [*cmd, "-o", pa], da, ea)
                 fs = pool.submit(run, [*cmd, "-o", ps], db, eb)
                 fd = pool.submit(run, [*cmd, "-o", pd], db, eb)
+                if have_direct and direct_target:
+                    # Reuse the primary artifact and match its basename and build environment.
+                    pv = f"{tmp}/direct/{stem}_alpha"
+                    fv = pool.submit(run, [qq_direct, *cmd[1:], "-o", pv], da, ea)
+                    direct_resolvers[direct_target] = lambda: [
+                        file_result(f"qq-vs-{DIRECT_TAG}:{direct_target}", fa.result(), pa, fv.result(), pv)
+                    ]
                 return fa, pa, (lambda: [
                     file_result(f"{label}:same", fa.result(), pa, fs.result(), ps),
                     file_result(f"{label}:diff", fa.result(), pa, fd.result(), pd),
@@ -341,13 +352,13 @@ def main(argv: list[str]) -> int:
                 ("native-O3", ("-t", "native", "-O3", "--release")),
             )
 
-            def first_build(label: str, flags: tuple[str, ...]) -> tuple[str, list[str], float]:
+            def first_build(label: str, flags: tuple[str, ...]) -> tuple[str, subprocess.CompletedProcess[bytes], float]:
                 path = f"{oa}/con_{label}"
                 cmd = [qq, "build", *flags, "hello.qq", "-o", path]
-                run(cmd, da, ea)
-                if os.path.isfile(path):
+                result = run(cmd, da, ea)
+                if result.returncode == 0 and os.path.isfile(path):
                     os.link(path, f"{path}.ref")  # Keep the old inode to catch in-place writes.
-                return path, cmd, time.monotonic()
+                return path, result, time.monotonic()
 
             # Start the one-second interval early so it overlaps the selfhost builds.
             first_futs = {label: pool.submit(first_build, label, flags) for label, flags in consec_targets}
@@ -358,22 +369,13 @@ def main(argv: list[str]) -> int:
                 remaining = max(end for _, _, end in first.values()) + 1.05 - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                second_futs = {label: (path, pool.submit(run, cmd, da, ea))
-                               for label, (path, cmd, _) in first.items()}
-                out_rows: list[Row] = []
-                for lbl, (p, fut) in second_futs.items():
-                    ref = f"{p}.ref"
-                    r = fut.result()
-                    if r.returncode != 0 or not os.path.isfile(ref) or not os.path.isfile(p):
-                        out_rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", f"rc={r.returncode}"))
-                    elif os.path.samefile(p, ref):
-                        out_rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", "rewrote previous output in place"))
-                    else:
-                        d1, d2 = open(ref, "rb").read(), open(p, "rb").read()
-                        h1, h2 = sha12(d1), sha12(d2)
-                        out_rows.append(Row(f"consec-1s:{lbl}", "PASS" if d1 == d2 else "FAIL", h1, h2,
-                                            f"{len(d1):,} B" if d1 == d2 else diff_summary(d1, d2)))
-                return out_rows
+                second = {label: pool.submit(run, result.args, da, ea)
+                          for label, (_, result, _) in first.items()}
+                return [
+                    file_result(f"consec-1s:{label}", result, f"{path}.ref",
+                                second[label].result(), path, must_replace=True)
+                    for label, (path, result, _) in first.items()
+                ]
 
             do_selfhost = args.include_selfhost or (not args.skip_selfhost)
             selfhost_resolvers: list[Callable[[], list[Row]]] = []
@@ -386,7 +388,7 @@ def main(argv: list[str]) -> int:
                 for t in ("c11", "aarch64", "wasm32"):
                     selfhost_resolvers.append(sh_map[t])
 
-            # 1. All 7 direct targets (hello/bare), same & diff basename
+            # 1. All direct targets (hello/bare), same & diff basename
             # Schedule native clang builds early (before small direct builds) so clang links overlap with selfhost.
             native_resolvers: list[Callable[[], list[Row]]] = []
             for lbl, flags in (
@@ -395,7 +397,8 @@ def main(argv: list[str]) -> int:
                 ("native-O2", ("-t", "native", "-O2")),
                 ("native-O3", ("-t", "native", "-O3", "--release")),
             ):
-                _, _, res_fn = submit_basenames(f"hello.qq:{lbl}", f"h_{lbl}", [qq, "build", *flags, "hello.qq"])
+                _, _, res_fn = submit_basenames(f"hello.qq:{lbl}", f"h_{lbl}", [qq, "build", *flags, "hello.qq"],
+                                                 "c11" if lbl == "c11" else None)
                 native_resolvers.append(res_fn)
 
             stage0_resolvers: list[Callable[[], list[Row]]] = []
@@ -417,7 +420,7 @@ def main(argv: list[str]) -> int:
             pe_path = f"{oa}/d_x86_64-windows_alpha"
             for t in DIRECT_TARGETS:
                 src = "bare.qq" if t.endswith("-raw") else "hello.qq"
-                fa, pa, res_fn = submit_basenames(f"{src}:{t}", f"d_{t}", [qq, "build", "-t", t, src])
+                fa, pa, res_fn = submit_basenames(f"{src}:{t}", f"d_{t}", [qq, "build", "-t", t, src], t)
                 resolvers.append(res_fn)
                 if t == "x86_64-windows":
                     pe_fut = fa
@@ -432,7 +435,9 @@ def main(argv: list[str]) -> int:
             resolvers.append(_resolve_pe)
 
             # 1b. Multi-module (const + assert) & rich (iface + std/crypto + req + trap) fixtures
-            for t in ("aarch64", "aarch64-linux", "x86_64-linux", "x86_64-windows", "wasm32", "c11"):
+            for t in (*DIRECT_TARGETS, "c11"):
+                if t.endswith("-raw"):
+                    continue
                 pa, pb = f"{oa}/mm_{t}_alpha", f"{ob}/mm_{t}_beta"
                 resolvers.append(submit_files(f"mm.qq:{t}:diff", [qq, "build", "-t", t, "mm.qq", "-o", pa], pa,
                                               [qq, "build", "-t", t, "mm.qq", "-o", pb], pb, da, db, ea, eb))
@@ -454,13 +459,9 @@ def main(argv: list[str]) -> int:
             # 3. Consecutive runs 1s apart in Env A (identical output path)
             resolvers.append(_resolve_consec)
 
-            # 4. bin/qq vs direct-backend binary across all 7 direct targets + c11
-            if is_exec(qq_direct):
-                for t in (*DIRECT_TARGETS, "c11"):
-                    src = "bare.qq" if t.endswith("-raw") else "hello.qq"
-                    pa, pb = f"{oa}/vs_{t}", f"{ob}/vs_{t}"
-                    resolvers.append(submit_files(f"qq-vs-{DIRECT_TAG}:{t}", [qq, "build", "-t", t, src, "-o", pa], pa,
-                                                  [qq_direct, "build", "-t", t, src, "-o", pb], pb, da, da, ea, ea))
+            # 4. bin/qq vs direct-backend binary across all direct targets + c11
+            if have_direct:
+                resolvers.extend(direct_resolvers[t] for t in (*DIRECT_TARGETS, "c11"))
             else:
                 add_skip(f"qq-vs-{DIRECT_TAG}:*", f"missing {qq_direct}")
 
@@ -577,7 +578,7 @@ def main(argv: list[str]) -> int:
             # 8. strings leak checks on bin/qq and direct-backend binary
             f_str_qq = pool.submit(check_strings_leak, qq, "qq")
             resolvers.append(lambda f=f_str_qq: [f.result()])
-            if is_exec(qq_direct):
+            if have_direct:
                 f_str_dir = pool.submit(check_strings_leak, qq_direct, DIRECT_NAME)
                 resolvers.append(lambda f=f_str_dir: [f.result()])
             else:

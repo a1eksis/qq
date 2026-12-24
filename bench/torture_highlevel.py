@@ -5,85 +5,99 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-from pathlib import Path
-import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from direct_host import direct_runner
+from torture_output import run_cmd
 from torture_backends import COMPAT_SUITES, ROOT, TARGETS, run_suite_differential, run_trap_parity
 
-HIGHLEVEL_BACKENDS = {
-    "native", "interp-sh", "interp-s0", "x86_64-linux",
-    "aarch64-linux", "riscv64-linux", "wasm32",
-}
-BORROWED_TEST = "recursive calls keep borrowed objects alive"
+DEFAULT_SOURCE = ROOT / "tests/qq/backend_interactions.qq"
+FEATURE_TARGETS = ("x86_64-linux", "aarch64-linux", "riscv64-linux", "wasm32")
+HIGHLEVEL_BACKENDS = {"native", "interp-sh", "interp-s0", *FEATURE_TARGETS}
+FEATURE_TESTS = ("recursive calls keep borrowed objects alive", "shrinkwrap preserves recursive temporary addresses")
+FEATURE_OK = "recursive tests passed"
 
 
-def run_features_case(qq: Path, target: str, release: bool, timeout: float, tmp: Path) -> str | None:
-    mode = "release" if release else "dev"
-    flags = ["--release"] if release else []
-    runner = direct_runner(target, ROOT)
-    # Cross-target binaries need an explicit user-mode runner when binfmt_misc is absent.
-    if runner:
-        src = tmp / f"features_borrowed_{target}_{mode}.qq"
-        out = tmp / f"features_borrowed_{target}_{mode}.bin"
-        # Build the selected test as the entry point so QEMU runs the checked-in assertions.
-        lines = (ROOT / "tests/qq/features.qq").read_text(encoding="utf-8").splitlines(keepends=True)
-        header = f'test "{BORROWED_TEST}":\n'
+def features_driver(tmp: Path) -> Path:
+    # QEMU needs an executable entry point. Keep both checked-in test bodies intact.
+    lines = (ROOT / "tests/qq/features.qq").read_text(encoding="utf-8").splitlines()
+    calls = []
+    for index, name in enumerate(FEATURE_TESTS):
+        header = f'test "{name}":'
         if lines.count(header) != 1:
-            return f"features.qq expected exactly one {BORROWED_TEST!r} test"
-        lines[lines.index(header)] = "main():\n"
-        src.write_text("".join(lines), encoding="utf-8")
+            raise ValueError(f"features.qq expected exactly one {name!r} test")
+        fn = f"_recursive_case_{index}()"
+        lines[lines.index(header)] = f"{fn} uses state:"
+        calls.append(f" {fn}")
+    lines.extend(["main() uses state io:", *calls, f' puts("{FEATURE_OK}")'])
+    src = tmp / "features_recursive.qq"
+    src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return src
+
+
+def run_features(qq: Path, tmp: Path, jobs: int, timeout: float) -> list[str]:
+    try:
+        src = features_driver(tmp)
+    except ValueError as exc:
+        return [str(exc)]
+
+    def invoke(step: str, command: list[str]) -> str:
+        rc, out, err, timed_out = run_cmd(command, timeout, ROOT)
+        if timed_out:
+            raise ValueError(f"{step} timed out")
+        if rc:
+            raise ValueError(f"{step} failed rc={rc}: {(err + out).strip()[:300]}")
+        return out
+
+    def check(target: str, mode: str) -> None:
+        flags = ["-t", target]
+        if mode == "release":
+            flags.append("--release")
+        runner = direct_runner(target, ROOT)
+        # qq test does not accept riscv64-linux, even on a native RV64 host.
+        if runner or target == "riscv64-linux":
+            if runner is None:
+                raise ValueError(f"no runner for {target}")
+            binary = tmp / f"features_{target}_{mode}"
+            invoke("build", [str(qq), "build", *flags, "--verify-output", "-o", str(binary), str(src)])
+            out = invoke("execution", [*runner, str(binary)])
+            if out != FEATURE_OK + "\n":
+                raise ValueError(f"unexpected output: {out[:160]!r}")
+            return
+
+        out = invoke("test", [str(qq), "test", "--json", *flags, "-k", "recursive", "tests/qq/features.qq"])
         try:
-            built = subprocess.run(
-                [str(qq), "build", "-t", target, *flags, "-o", str(out), str(src)],
-                cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True, timeout=timeout,
-            )
-            if built.returncode != 0:
-                detail = (built.stdout + built.stderr).strip().splitlines()
-                return f"features.qq {target} {mode} build failed: {detail[-1] if detail else 'no output'}"
-            result = subprocess.run(
-                [*runner, str(out)], cwd=ROOT, env=os.environ.copy(),
-                capture_output=True, text=True, timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return f"features.qq {target} {mode} timed out"
-        if result.returncode != 0:
-            detail = (result.stdout + result.stderr).strip().splitlines()
-            return f"features.qq {target} {mode} failed: {detail[-1] if detail else 'no output'}"
-        print(f"features.qq borrowed-temporary case: {target} {mode} PASS")
-        return None
-    command = [
-        str(qq), "test", "--json", "-t", target, *flags,
-        "-k", BORROWED_TEST, "tests/qq/features.qq",
-    ]
-    try:
-        result = subprocess.run(
-            command, cwd=ROOT, env=os.environ.copy(), capture_output=True,
-            text=True, timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return f"features.qq {target} {mode} timed out"
-    if result.returncode != 0:
-        detail = (result.stdout + result.stderr).strip().splitlines()
-        return f"features.qq {target} {mode} failed: {detail[-1] if detail else 'no output'}"
-    try:
-        report = json.loads(result.stdout)
-    except ValueError:
-        return f"features.qq returned invalid JSON: {result.stdout[:160]}"
-    if report.get("total") != 1 or report.get("passed") != 1 or report.get("failed") != 0:
-        return f"features.qq unexpected test result: {result.stdout.strip()}"
-    print(f"features.qq borrowed-temporary case: {target} {mode} PASS")
-    return None
+            report = json.loads(out)
+            cases = report["cases"]
+            passed = {case["name"] for case in cases if case["ok"] is True}
+            counts = report["total"], report["passed"], report["failed"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"invalid test report: {out[:160]!r}") from exc
+        n = len(FEATURE_TESTS)
+        if len(cases) != n or passed != set(FEATURE_TESTS) or counts != (n, n, 0):
+            raise ValueError(f"unexpected result: {out[:300]}")
+
+    failures = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        runs = [(f"features.qq {t} {m}", pool.submit(check, t, m))
+                for t in FEATURE_TARGETS for m in ("dev", "release")]
+        for label, result in runs:
+            try:
+                result.result()
+                print(f"{label} PASS ({len(FEATURE_TESTS)} recursive tests)")
+            except ValueError as exc:
+                failures.append(f"{label}: {exc}")
+    return failures
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="High-level .qq cross-backend equivalence checks")
     ap.add_argument("--qq", default=str(ROOT / "bin" / "qq"))
     ap.add_argument("--qqc", default=str(ROOT / "target" / "release" / "qqc"))
-    ap.add_argument("--source", default="tests/qq/backend_interactions.qq")
+    ap.add_argument("--source", default=DEFAULT_SOURCE)
     ap.add_argument("-j", "--jobs", type=int, default=6)
     ap.add_argument("--timeout", type=float, default=30.0)
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -103,17 +117,12 @@ def main(argv: list[str] | None = None) -> int:
         reports = [
             run_suite_differential(
                 name, code, targets, qq, qqc, tmp, args.jobs, args.timeout, args.verbose, prefer_qemu=True,
+                expected_stdout="backend-interactions:ok\n" if code == DEFAULT_SOURCE else None,
             )
             for name, code in [("highlevel", source), *COMPAT_SUITES.items()]
         ]
         traps = run_trap_parity(qq, qqc, tmp, args.jobs, args.timeout, targets, prefer_qemu=True)
-        feature_failures = [
-            error for error in (
-                run_features_case(qq, target, release, args.timeout, tmp)
-                for target in ("x86_64-linux", "aarch64-linux", "wasm32")
-                for release in (False, True)
-            ) if error
-        ]
+        feature_failures = run_features(qq, tmp, args.jobs, args.timeout)
 
     report, *compat_reports = reports
     passed = report["passed_targets"]

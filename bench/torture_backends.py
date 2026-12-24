@@ -1333,6 +1333,7 @@ def run_suite_differential(
     timeout: float,
     verbose: bool,
     prefer_qemu: bool = False,
+    expected_stdout: str | None = None,
 ) -> dict[str, Any]:
     results = _run_program(suite_name, code, targets, qq, qqc, tmp, jobs, timeout, prefer_qemu)
     # Choose majority consensus reference (tie-break: interp-s0, x86_64-linux-dev, native-O0)
@@ -1348,7 +1349,9 @@ def run_suite_differential(
         ref_name = next((p for p in pref if p in members), members[0])
     else:
         ref_name = targets[0].name
-    ref = results[ref_name]
+    ref_out = results[ref_name].stdout
+    if expected_stdout is not None:
+        ref_name, ref_out = "expected", expected_stdout
 
     mismatches: list[dict[str, Any]] = []
     for cfg in targets:
@@ -1360,19 +1363,19 @@ def run_suite_differential(
                 "rc": r.rc,
                 "error": r.error or r.stderr.strip()[:300],
             })
-        elif r.stdout != ref.stdout:
+        elif r.stdout != ref_out:
             mismatches.append({
                 "target": cfg.name,
                 "kind": "STDOUT_DIFF",
                 "rc": r.rc,
                 "ref": ref_name,
-                "diff": _short_diff(ref_name, ref.stdout, cfg.name, r.stdout, max_lines=36 if verbose else 16),
+                "diff": _short_diff(ref_name, ref_out, cfg.name, r.stdout, max_lines=36 if verbose else 16),
             })
 
     return {
         "suite": suite_name,
         "ref": ref_name,
-        "ref_lines": len(ref.stdout.splitlines()),
+        "ref_lines": len(ref_out.splitlines()),
         "total_targets": len(targets),
         "passed_targets": len(targets) - len(mismatches),
         "mismatches": mismatches,

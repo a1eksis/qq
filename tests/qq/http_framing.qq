@@ -305,6 +305,28 @@ test "http/1.1 keep-alive pipelining edge cases (1xx, 204/304/205, HEAD, close-d
  assert(bad_to && sc5.is_open())
  sc5.close(); c5.close(); sv.close()
 
+_server_conn_poll_check() bool!net|badhttp|limit|eof|timeout uses io alloc net:
+ sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
+ assert(sv.fd() >= 0 && !sv.poll_accept(0))
+ sv.set_nonblock(true)?
+ cli = net.connect_timeout("127.0.0.1", port, 5000, false)?
+ assert(sv.poll_accept(1000))
+ c = sv.accept_conn()?
+ assert(c.fd() >= 0 && !c.poll_read(0))
+ c.set_nonblock(true)?; c.set_nonblock(false)?
+ _ = cli.write_str("GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n")?
+ assert(c.poll_read(1000))
+ qa = c.read_req(1024, 5000, 5000)?
+ // Pipelined second request is buffered in rbuf, so poll_read(0) returns true immediately.
+ assert(qa.path() == "/a" && c.buffered() > 0 && c.poll_read(0))
+ qb = c.read_req(1024, 5000, 5000)?
+ assert(qb.path() == "/b" && c.buffered() == 0)
+ c.close(); cli.close(); sv.close()
+ true
+
+test "http Server and Conn nonblock, poll_accept, poll_read, and fd helpers (zero mem)":
+ assert(_server_conn_poll_check()?)
+
 test "http PQ HTTPS loopback (Content-Length, chunked, order, close_notify, badcert)":
  sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
  seed byte[32]; pk byte[32]; ed25519.keygen(seed[..], pk[..])?; sd = seed[..] as str; pks = pk[..] as str

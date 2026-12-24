@@ -17,9 +17,7 @@ emit(a *Asm,used uint,pos *Vec<uint>,alloc_pos,free_pos uint) uses alloc:
    if timed { a.xor32(RCX,RCX); pos[RT_TCP_TIMED]=a.pos() }
    _=_socket(a,parse,false,if timed: wait else: 0,clock)
  if rt_bit(used,RT_TCP_PORT): pos[RT_TCP_PORT]=_port(a)
- if rt_bit(used,RT_TCP_ACCEPT):
-  pos[RT_TCP_ACCEPT]=a.pos(); a.mov_ri64(RSI,0); a.mov_ri64(RDX,0)
-  _retry(a,_ACCEPT); norm_sys(a,false); a.ret_()
+ if rt_bit(used,RT_TCP_ACCEPT): pos[RT_TCP_ACCEPT]=_accept(a)
  if rt_bit(used,RT_FD_NB): pos[RT_FD_NB]=_nonblock(a)
  if rt_bit(used,RT_POLL): pos[RT_POLL]=_poll(a,alloc_pos,free_pos,wait)
 
@@ -135,12 +133,26 @@ _socket(a *Asm,parse uint,listener bool,wait uint=0,clock uint=0) uint:
  a.test_(RAX,RAX); rejected=a.jcc_rel32(CC_S)
  if listener:
   a.mov_rr(RDI,R12); a.mov_ri64(RSI,128); sys(a,_LISTEN); a.test_(RAX,RAX)
+ else:
+  _nodelay(a,R12); a.xor32(RAX,RAX)
  a.mov_rr(RAX,R12); ok=a.jcc_rel32(CC_GE)
  if timed: a.patch_here(clock_fail)
  a.patch_here(rejected); a.mov_rr(RDI,R12); sys(a,_CLOSE)
  if timed: a.patch_here(limit)
  a.patch_here(port); a.patch_here(invalid); a.patch_here(no_fd); a.mov_ri64(RAX,U64_MAX)
  a.patch_here(ok); epilog(a,1,R12,0,0)
+ p
+
+_nodelay(a *Asm,fd uint):
+ a.mov_rr(RDI,fd); a.mov_ri64(RSI,6); a.mov_ri64(RDX,1)
+ a.mov_rr(R10,RSP); a.store(R10,0,RDX,4); a.mov_ri64(R8,4); sys(a,_SETSOCKOPT)
+
+_accept(a *Asm) uint:
+ p=prolog(a,1,R12,0,0,16)
+ a.mov_ri64(RSI,0); a.mov_ri64(RDX,0); _retry(a,_ACCEPT)
+ norm_sys(a,false); a.test_(RAX,RAX); bad=a.jcc_rel32(CC_S)
+ a.mov_rr(R12,RAX); _nodelay(a,R12); a.mov_rr(RAX,R12)
+ a.patch_here(bad); epilog(a,1,R12,0,0)
  p
 
 _port(a *Asm) uint:

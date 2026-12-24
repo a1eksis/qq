@@ -147,6 +147,7 @@ _socket(a *Asm, parse uint, listener bool, wait uint=NO, clock uint=NO) uint:
   bind_fail = a.reserve()
   a.mov_reg(0, 19); a.movz(1, 128, 0); svc(a, SYS_LISTEN)
  rejected = a.reserve()
+ if !listener: _nodelay(a, 19, 16)
  a.mov_reg(0, 19); ok = a.reserve()
  if timed: a.patch_tbnz_here(clock_fail, 0, 63)
  if listener: a.patch_cbnz_here(bind_fail, 0)
@@ -164,10 +165,16 @@ _port(a *Asm) uint:
  a.patch_cbnz_here(bad, 0); a.movn(0, 0, 0)
  a.patch_b_here(done); a.add_imm(SP, SP, 32); a.ret(); p
 
+_nodelay(a *Asm, fd_r, off uint):
+ a.mov_reg(0, fd_r); a.movz(1, 6, 0); a.movz(2, 1, 0); a.add_imm(3, SP, off)
+ a.str_uoff(2, 3, 4, 0); a.movz(4, 4, 0); svc(a, SYS_SETSOCKOPT)
+
 _accept(a *Asm) uint:
- p = a.pos()
+ p = _save(a, 16, 1)
  a.mov_reg(1, 31); a.mov_reg(2, 31); retry(a, SYS_ACCEPT)
- norm_err(a); a.ret(); p
+ norm_err(a); a.mov_reg(19, 0); bad = a.reserve()
+ _nodelay(a, 19, 0); a.mov_reg(0, 19)
+ a.patch_tbnz_here(bad, 19, 63); _restore(a, 16, 1); p
 
 _nonblock(a *Asm) uint:
  p = a.pos()

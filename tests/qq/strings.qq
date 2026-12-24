@@ -289,3 +289,24 @@ test "strict decimal parsing and Buf.extend_from_within":
  assert(b.as_str()=="abcdbcabcdbc")
  for _..5: b.extend_from_within(0,b.len)
  assert(b.len==12*32&&starts_with(b.as_str(),"abcdbcabcdbc")&&ends_with(b.as_str(),"abcdbcabcdbc"))
+
+_stream_push_and_drain() Buf uses alloc:
+ b=buf_with_cap(4)
+ tmp byte[8]=['h','e','l','l','o','!','w','o']
+ b.push_bytes(tmp[..6])
+ b.push_bytes(tmp[..0])
+ assert(b.as_str()=="hello!")
+ b.push_bytes(tmp[..6])
+ assert(b.as_str()=="hello!hello!")
+ p0=b.ptr as uint
+ b.drain_prefix(0); assert(b.as_str()=="hello!hello!"&&(b.ptr as uint)==p0)
+ b.drain_prefix(6); assert(b.as_str()=="hello!"&&(b.ptr as uint)==p0)
+ b.push_bytes(tmp[6..8]); assert(b.as_str()=="hello!wo"&&(b.ptr as uint)==p0)
+ b.drain_prefix(5); assert(b.as_str()=="!wo"&&(b.ptr as uint)==p0)
+ b.drain_prefix(3); assert(b.len==0&&(b.ptr as uint)==p0)
+ b.push("ok"); b.drain_prefix(99); assert(b.len==0&&(b.ptr as uint)==p0)
+ b.push("end"); b
+
+test "Buf.push_bytes and Buf.drain_prefix without mem or reallocation":
+ b=_stream_push_and_drain()
+ assert(b.as_str()=="end")

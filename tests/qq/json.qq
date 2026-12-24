@@ -1,0 +1,93 @@
+/// Adversarial RFC 8259 JSON tests, shortest-float round-trips, and pull-iterator (`ArrIter`/`ObjIter`) tests.
+import std/json.*
+import std/math
+import std/str
+
+test "json adversarial RFC 8259 rejections":
+ for bad in ["","   ","\x0c1","01","-01","00","1.",".1","+1","-","1e","1e+","[1,]","[,]","{\"a\":1,}","{,}","{'a':1}","\"a\nb\"","\"a\tb\"","\"\\x41\"","\"\\uD800\"","\"\\uDFFF\"","\"\\uD800\\u0041\"","\"\\uDBFF\"","\"\\uDC00\"","\"\\uD800\\uD800\"","\"\\uDFFF\\uD800\"","\"\\u123\"","\"\\u123g\"","\"\\uD800\\uDC\"","\"unterminated","[1,2","{\"a\":1","true false","tru","nul","NaN","{}\x00","\"\xc0\xaf\"","\"\xed\xa0\x80\"","\"\x80\"","\"\xf4\x90\x80\x80\""]:
+  assert(!validate(bad))
+ view=parser("\xff\"#1234567é\"\xff"); view.pos=1
+ assert(view.skip_val()&&view.pos==view.src.len-1)
+ invalid_tail=parser("\"01234567\x80\"")
+ assert(!invalid_tail.skip_val()&&invalid_tail.pos==0)
+ ctrl byte[4] = ['"','a',0,'"']
+ for cb..32 { ctrl[2]=cb as byte; assert(!validate(ctrl[..] as str)) }
+ keep=str.buf_new(); keep.push("ok")
+ for bad in ["\"\xc3\\u0041\"","\"\\uD800\"","\"ok\\u0041\\u@bcd\"","\"\\uabc:\""]:
+  pu=parser(bad)
+  assert(!validate(bad)&&!pu.parse_str(&keep)&&pu.pos==0&&keep.as_str()=="ok")
+ okd=str.buf_new(); for _..128 { okd.push_byte('[') }; for _..128 { okd.push_byte(']') }; assert(validate(okd.as_str()))
+ oko=str.buf_new(); for _..128 { oko.push("{\"a\":") }; oko.push("1"); for _..128 { oko.push_byte('}') }; assert(validate(oko.as_str()))
+ bado=str.buf_new(); for _..129 { bado.push("{\"a\":") }; bado.push("1"); for _..129 { bado.push_byte('}') }; assert(!validate(bado.as_str()))
+ mix=str.buf_new(); for _..64 { mix.push("[{\"k\":") }; mix.push("1"); for _..64 { mix.push("}]") }; assert(validate(mix.as_str()))
+ d129=str.buf_new(); for _..129 { d129.push_byte('[') }; for _..129 { d129.push_byte(']') }
+ assert(!validate(d129.as_str())&&arr_len(d129.as_str())==none&&arr_get(d129.as_str(),0)==none)
+ mix2=str.buf_new(); for _..64 { mix2.push("[{\"k\":") }; mix2.push("[]"); for _..64 { mix2.push("}]") }; assert(!validate(mix2.as_str()))
+ deep=str.buf_new(); for _..200 { deep.push_byte('[') }; for _..200 { deep.push_byte(']') }; assert(!validate(deep.as_str()))
+ for text in ["  -","  .1","  01","  0.","  0e","  1.00000000e+","  1e999","  01234567","  12345678E+","  1234567800000000."]:
+  p=parser(text); p.pos=1; assert(p.parse_u64()==none&&p.parse_i64()==none&&p.parse_f64()==none&&p.pos==1)
+ tail=parser("  -1234567890123,"); assert((tail.parse_i64() ?? 0)==-1234567890123&&tail.pos==16)
+ pc=parser("0.123_4567"); pf=parser("1.5")
+ assert((pc.parse_f64() ?? 0.0)==0.123&&pc.pos==5&&pf.parse_u64()==none&&pf.pos==0)
+ po=parser("18446744073709551616"); pi=parser("9223372036854775808"); pmin=parser("-9223372036854775809")
+ assert(po.parse_u64()==none&&pi.parse_i64()==none&&pmin.parse_i64()==none&&pmin.pos==0)
+ psp=parser("- 1"); pnz=parser("-01"); pz=parser("-0"); pzu=parser("-0")
+ assert(psp.parse_i64()==none&&pnz.parse_i64()==none&&pnz.parse_f64()==none&&pzu.parse_u64()==none&&psp.pos==0&&pnz.pos==0&&(pz.parse_i64() ?? 1)==0)
+ pb=parser("a"); pb.pos=10; pb.skip_ws(); sb=str.buf_new()
+ assert(pb.parse_bool()==none&&pb.parse_u64()==none&&pb.parse_i64()==none&&pb.parse_f64()==none&&pb.parse_raw_str()==none)
+ assert(!pb.parse_null()&&!pb.skip_val()&&!pb.parse_str(&sb)&&pb.pos==10)
+ for bo in ["{\"a\":1 2,\"b\":3}","{\"a\":1","{\"a\":1,}","{\"a\":1} x"]: assert(obj_get(bo,"a")==none&&obj_get(bo,"b")==none)
+ for ba in ["[1 2,3]","[1","[1,]","[1] x"]: assert(arr_get(ba,0)==none)
+
+test "json shortest finite floats and nonfinite rollback":
+ raw=[0x0,0x8000000000000000,0x3f847ae147ae147b,0x408f400000000000,0x44b52d02c7e14af6,0x400921fb54442d18,0x4310000000000001,0x4310000000000003,0x1,0x10000000000000,0x7fefffffffffffff]
+ text=["0", "-0", "0.01", "1e3", "1e23", "3.141592653589793", "1125899906842624.2", "1125899906842624.8", "5e-324", "22250738585072014e-324", "17976931348623157e292"]
+ b=str.buf_new()
+ for i,u in raw:
+  b.clear(); assert(push_f64(&b,math.f64_from_bits(u))&&b.as_str()==text[i])
+  p=parser(b.as_str()); got=p.parse_f64() else { assert(false); return }
+  assert(math.f64_bits(got)==u&&p.pos==b.len)
+ b.clear(); b.push("[")
+ for u in [0x7ff0000000000000,0xfff0000000000000,0x7ff8000000000000]: assert(!push_f64(&b,math.f64_from_bits(u))&&b.as_str()=="[")
+ assert(push_f64(&b,-1.25)&&b.as_str()=="[-1.25")
+
+_collect_arr(s str) str.Buf uses alloc:
+ out=str.buf_new(); it=arr_iter(s); first=true
+ while it.next() as el:
+  if !first: out.push_byte('|')
+  first=false
+  if el.len>=2&&el[0]=='"' { p=parser(el); assert(p.parse_str(&out)) }
+  else: out.push(el)
+ assert(it.ok()); out
+
+_collect_obj(s str) str.Buf uses alloc:
+ out=str.buf_new(); it=obj_iter(s); first=true
+ while it.next() as kv:
+  if !first: out.push_byte(',')
+  first=false; out.push(kv.0); out.push_byte('=')
+  if kv.1.len>=2&&kv.1[0]=='"' { p=parser(kv.1); assert(p.parse_str(&out)) }
+  else: out.push(kv.1)
+ assert(it.ok()); out
+
+test "json ArrIter and ObjIter pull iteration with alloc, live views, and error checks":
+ a=_collect_arr(" [ \"a\\nb\", 42, [1,2], {\"k\":true}, null ] ")
+ assert(a.as_str()=="a\nb|42|[1,2]|{\"k\":true}|null")
+ o=_collect_obj(" { \"x\": \"hi\\t!\", \"n\": 7 } ")
+ assert(o.as_str()=="x=hi\t!,n=7")
+ // ArrIter keeps earlier yielded str slices live across subsequent .next() calls.
+ it=arr_iter("[\"first\",{\"nested\":1},true]")
+ e1=it.next() else { assert(false); "" }
+ e2=it.next() else { assert(false); "" }
+ e3=it.next() else { assert(false); "" }
+ assert(it.next()==none&&it.ok()&&e1=="\"first\""&&e2=="{\"nested\":1}"&&e3=="true")
+ // Empty and malformed arrays.
+ emp=arr_iter(" [ \r\n\t ] "); assert(emp.next()==none&&emp.ok())
+ for bad in ["","   ","{}","123","[","[1","[1,]","[,]","[1 2]","[1] x","[] x","[1, bad]"]:
+  bi=arr_iter(bad)
+  while bi.next() as _: {}
+  assert(!bi.ok())
+ // Exact nesting depth boundary: 128 passes, 129 fails.
+ d128=str.buf_new(); for _..128 { d128.push_byte('[') }; for _..128 { d128.push_byte(']') }
+ i128=arr_iter(d128.as_str()); assert(i128.next()!=none&&i128.next()==none&&i128.ok())
+ d129=str.buf_new(); for _..129 { d129.push_byte('[') }; for _..129 { d129.push_byte(']') }
+ i129=arr_iter(d129.as_str()); assert(i129.next()==none&&!i129.ok())

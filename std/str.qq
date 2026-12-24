@@ -250,6 +250,8 @@ Buf.push(s str) uses alloc:
  assert(len<=cap)
  trust { src=if _can_copy(s.ptr,n): s.ptr else: _reserve_src(s.ptr,n,n); memcpy(ptr+len,src,n) }
  len+=n
+/// Appends raw bytes from `b` without `uses mem` (safe when `b` aliases `self`).
+Buf.push_bytes(b const []byte) uses alloc: push(b)
 /// Appends a copy of `self[lo..hi]` onto the end of the buffer (bounds-checked, safe on reallocation).
 Buf.extend_from_within(lo,hi uint) uses alloc:
  assert(lo<=hi&&hi<=len); n=hi-lo; if n==0: return
@@ -365,6 +367,10 @@ Buf.push_fixed(v f64,places uint) uses alloc req places<=9 { tmp byte[320]; push
 Buf.push_f64(v f64) uses alloc { tmp byte[64]; push(str_float.fmt_f64(v,tmp)) }
 /// Appends `s` followed by a single line feed.
 Buf.push_line(s str) uses alloc { push(s); push_byte('\n') }
+/// Removes the first `n` bytes in place without reallocating (clears if `n >= len`).
+Buf.drain_prefix(n uint):
+ if n>=len { len=0; return }
+ if n>0 { assert(len<=cap); rem=len-n; trust { memcpy(ptr,ptr+n,rem) }; len=rem }
 /// Shortens the buffer to at most `n` bytes, retaining capacity.
 Buf.truncate(n uint): if n<len: len=n
 /// Resets the length to zero and retains storage for reuse.
@@ -477,7 +483,6 @@ join(parts const []str,sep str) Buf uses alloc:
  out=buf_with_cap(tot)
  for i,p in parts { if i>0: out.push(sep); out.push(p) }
  out
-
 /// Replaces all non-overlapping occurrences of `from` with `to` (returns copy if `from` is empty).
 replace_all(s,from,to str) Buf uses alloc:
  out=buf_with_cap(s.len); i=0

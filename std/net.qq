@@ -203,6 +203,13 @@ TcpListener.set_nonblock(nb bool)!net uses net:
  open&&fd>=0 else net
  fd_set_nonblock(fd,nb)>=0 else net
 
+/// Reports a pending connection, hangup or socket error, returning false on timeout or poll failure.
+TcpListener.poll_read(timeout_ms int) bool uses net:
+ if !open||fd<0: return false
+ fds int[1]=[fd]; ev uint[1]=[POLL_IN]; rev uint[1]=[0]
+ r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,1,_clamp_ms(timeout_ms)) }
+ r>0&&(rev[0]&(POLL_IN|POLL_HUP|POLL_ERR))!=0
+
 /// Stops accepting connections and marks the descriptor invalid.
 TcpListener.close() uses io:
  if open&&fd>=0 { _=close_fd(fd as uint); fd=-1; open=false }
@@ -242,7 +249,8 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  assert(p>0&&ln.local_port()?==p)
  assert(_bad_listen("127.0.0.1\x00x",0)&&_bad_listen("not.an.ip",0)&&_bad_listen("127.0.0.1",70000))
  assert(_bad_conn("127.0.0.1\x00x",p)&&_bad_conn("",p)&&_bad_conn("127.0.0.1",0)&&_bad_conn("127.0.0.1",70000))
- c=connect("127.0.0.1",p)?; s=ln.accept()?; assert(!s.poll_read(0))
+ assert(!ln.poll_read(0))
+ c=connect("127.0.0.1",p)?; assert(ln.poll_read(1000)); s=ln.accept()?; assert(!s.poll_read(0))
  pl=poller(); assert(pl.len()==0&&pl.wait(0)?==0&&pl.revents(0)==0)
  fd0 int[1]=[0]; ev0 uint[1]=[0]; rv0 uint[1]=[0]; assert(poll_fds(fd0.ptr,ev0.ptr,rv0.ptr,0,0)==0)
  buf byte[5]=['[','_','_','!',']']
@@ -270,7 +278,7 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  ln2=listen("127.0.0.1",0)?; p2=ln2.port()?; c2=connect("127.0.0.1",p2)?; s2=ln2.accept()?
  timed_out=false; s2.read_exact_timeout(buf[..1],20) !net { timed_out=true } !eof { assert(false) }
  assert(timed_out&&s2.fd<0&&!s2.nonblock); c2.close(); ln2.close()
- sc=TcpStream{fd=-1}; lc=TcpListener{fd=-1}; assert(!sc.poll_read(0))
+ sc=TcpStream{fd=-1}; lc=TcpListener{fd=-1}; assert(!sc.poll_read(0)&&!lc.poll_read(0))
  e=false; _=sc.write_str("") !net { e=true; 0 }; assert(e)
  e=false; _=sc.write_some("a") !net { e=true; 0 }; assert(e)
  e=false; _=sc.poll_events(POLL_IN,0) !net { e=true; 0 }; assert(e)

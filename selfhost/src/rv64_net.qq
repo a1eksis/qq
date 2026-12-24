@@ -1,7 +1,7 @@
 /// Linux RV64 TCP and ppoll thunks. Frames and saved registers are set up by rv64_rt.
 import rv_common.*
 import ast: NO
-import rv64_rt: syscall
+import rv64_rt: syscall, retry
 import linux_abi.*
 
 // Strict dotted IPv4 or case-insensitive localhost. Use byte loads on unaligned views.
@@ -98,12 +98,24 @@ pkg socket(a *Asm, parse uint, listener bool, wait_pos, clock uint) uses alloc:
  if timed: _finish_connect(a, wait_pos)
  rejected = a.b_fwd(BR_LT, A0, ZERO)
  if listener { a.mv(A0, S1); a.li(A1, 128); syscall(a, SYS_LISTEN) }
+ else {
+  a.mv(A0, S1); a.li(A1, 6); a.li(A2, 1); a.addi(A3, SP, 16); a.sw(A2, SP, 16); a.li(A4, 4)
+  syscall(a, SYS_SETSOCKOPT); a.li(A0, 0)
+ }
  ok = a.b_fwd(BR_GE, A0, ZERO)
  if timed: a.patch_j_here(clock_fail)
  a.patch_j_here(rejected); a.mv(A0, S1); syscall(a, SYS_CLOSE)
  if timed: a.patch_j_here(limit)
  a.patch_j_here(port_err); a.patch_j_here(invalid); a.patch_j_here(no_fd); a.li(S1, -1 as uint)
  a.patch_j_here(ok); a.mv(A0, S1)
+
+pkg accept(a *Asm) uses alloc:
+ a.li(A1, 0); a.li(A2, 0); retry(a, SYS_ACCEPT)
+ a.li(T0, -4095 as uint); a.bcc(BR_LTU, A0, T0, 2); a.li(A0, -1 as uint)
+ bad = a.b_fwd(BR_LT, A0, ZERO); a.mv(S1, A0)
+ a.li(A1, 6); a.li(A2, 1); a.mv(A3, SP); a.sw(A2, SP, 0); a.li(A4, 4)
+ syscall(a, SYS_SETSOCKOPT); a.mv(A0, S1)
+ a.patch_j_here(bad)
 
 pkg port(a *Asm) uint uses alloc:
  p = a.pos(); a.addi(SP, SP, -32); a.mv(A1, SP); a.addi(A2, SP, 16)

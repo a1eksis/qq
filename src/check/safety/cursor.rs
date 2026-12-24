@@ -158,7 +158,7 @@ impl Checker<'_> {
             || (sm == Some("vec") && ((matches!(fnm, "into_iter" | "take") && si.generic_origin.as_ref().is_some_and(|o| o.1 == "Vec")) || (fnm == "next" && si.generic_origin.as_ref().is_some_and(|o| o.1 == "VecIntoIter"))))
             || (sm == Some("map_iter") && fnm == "next" && (si.name == "StrMapIter" || si.generic_origin.as_ref().is_some_and(|o| matches!(o.1.as_str(), "MapIter" | "MapRefIter" | "MapIntoIter"))))
             || (sm == Some("str") && fnm == "next" && matches!(si.name.as_str(), "Lines" | "SplitByte" | "Split"))
-            || (sm == Some("json") && fnm == "next" && si.name == "ObjIter")
+            || (sm == Some("json") && fnm == "next" && matches!(si.name.as_str(), "ObjIter" | "ArrIter"))
     }
 
     pub(in super::super) fn immutable_view(&self, ty: TyId) -> bool {

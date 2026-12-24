@@ -1,5 +1,5 @@
 /// Strict RFC 8259 streaming/cursor JSON parser, validator, zero-copy object/array
-/// helpers (`obj_get`, `obj_get_str`, `obj_each`, `arr_get`, `arr_len`), encoder helpers, and `pretty`.
+/// helpers (`obj_get`, `obj_get_str`, `obj_iter`, `obj_each`, `arr_iter`, `arr_get`, `arr_len`), encoder helpers, and `pretty`.
 import std/bytes: r_u32_le, r_u64_le
 import std/str_int as dec; import std/str_scan as scan
 import std/unicode; import std/math; import std/str; import std/json_ext as jx; import std/json_builder as jb
@@ -346,7 +346,7 @@ ObjIter.next() ?(str,str):
   elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p!=n { return _fail() }; _done=true }
   else: return _fail()
  _pos=p; (_src[kstart..kend],_src[vstart..ve])
-/// Streams each `(raw_key, raw_val)` pair of a top-level JSON object in one pass without allocating.
+/// Streams each `(raw_key, raw_val)` pair of a top-level JSON object without allocating. Use `obj_iter` for allocating loops.
 obj_each(json str,visit Fn(str,str) bool) bool:
  it=obj_iter(json)
  while it.next() as kv: if !visit(kv.0,kv.1): return true
@@ -356,30 +356,46 @@ push_escaped(b *str.Buf,s str) uses alloc: jx.push_str_esc(b,s,0,b.len,close_quo
 /// Appends `s` as an RFC 8259 JSON string, including quotes. Pass valid UTF-8.
 push_str(b *str.Buf,s str) uses alloc: jx.push_str(b,s)
 
+/// Zero-alloc pull iterator over raw JSON element slices of a top-level JSON array.
+struct ArrIter: _src str, _pos uint, _done, _err bool
+ArrIter._fail() ?str { _done=true; _err=true; none }
+/// Creates a pull iterator over a top-level JSON array. Check `.ok()` after exhaustion for syntax validity.
+arr_iter(s str) ArrIter:
+ p=0; n=s.len
+ trust:
+  ptr=s.ptr as const *byte
+  if p<n&&ptr[p]<=0x20: p=_ws(s,p)
+  if p>=n||ptr[p]!='[': return ArrIter{_src=s _done=true _err=true}
+  p++; if p<n&&ptr[p]<=0x20: p=_ws(s,p)
+  if p<n&&ptr[p]==']' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(s,p) }; return ArrIter{_src=s _pos=p _done=true _err=p!=n} }
+ ArrIter{_src=s _pos=p}
+/// Returns `true` if no syntax error has been encountered by this iterator.
+ArrIter.ok() bool: !_err
+/// Advances to the next raw JSON element slice, or returns `none` at end or on malformed JSON.
+ArrIter.next() ?str:
+ if _done: return none
+ p=_pos; n=_src.len; vs=0; ve=0
+ trust:
+  ptr=_src.ptr as const *byte
+  if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+  vs=p; p=skip_at(_src,p,_MAX_DEPTH-1) !_: return _fail()
+  ve=p; if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+  if p>=n: return _fail()
+  sep=ptr[p]
+  if sep==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p>=n||ptr[p]==']': return _fail() }
+  elif sep==']' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p!=n { return _fail() }; _done=true }
+  else: return _fail()
+ _pos=p; _src[vs..ve]
 /// Returns the element count of a strictly valid top-level JSON array (or `none`).
 arr_len(json str) ?uint:
- p=parser(json); p.skip_ws(); if p.pos>=json.len||json[p.pos]!='[': return none
- p.pos++; p.depth=1; p.skip_ws()
- if p.pos<json.len&&json[p.pos]==']' { p.pos++; p.skip_ws(); return if p.pos==json.len: 0 else: none }
- cnt=0
- while true:
-  if !p.skip_val(): return none
-  cnt++; p.skip_ws(); if p.pos>=json.len: return none
-  if json[p.pos]==']' { p.pos++; p.skip_ws(); return if p.pos==json.len: cnt else: none }
-  if json[p.pos]!=',' { return none }; p.pos++
+ it=arr_iter(json); cnt=0
+ while it.next() as _: cnt++
+ if it.ok(): cnt else: none
 /// Returns the exact zero-copy raw JSON slice of element `idx` in a top-level JSON array.
 arr_get(json str,idx uint) ?str:
- p=parser(json); p.skip_ws(); if p.pos>=json.len||json[p.pos]!='[': return none
- p.pos++; p.depth=1; p.skip_ws(); if p.pos<json.len&&json[p.pos]==']': return none
- i=0
- while true:
-  p.skip_ws(); vs=p.pos; if !p.skip_val(): return none
-  ve=p.pos; p.skip_ws(); if p.pos>=json.len: return none
-  c=json[p.pos]
-  if c==',' { p.pos++; p.skip_ws(); if p.pos>=json.len||json[p.pos]==']': return none }
-  elif c==']' { p.pos++; p.skip_ws(); if p.pos!=json.len: return none } else: return none
-  if i==idx: return json[vs..ve]
-  if c==']' { return none }; i++
+ it=arr_iter(json); i=0
+ while it.next() as el { if i==idx { return el }; i++ }
+ none
 /// Appends the nearest shortest decimal (ties to even), preserving `-0` and returning `false` on NaN/Inf.
 push_f64(b *str.Buf,v f64) bool uses alloc: jx.write_f64(b,v)
 _push_kv_key(b *str.Buf,first bool,k str) uses alloc { if !first { b.push_byte(',') }; push_str(b,k); b.push_byte(':') }
@@ -430,6 +446,10 @@ test "json valid docs, escapes, surrogates, and obj_get":
  kv1=oi.next() ?? ("",""); kv2=oi.next() ?? ("",""); kv3=oi.next() ?? ("","")
  assert(oi.next()==none&&oi.ok()&&kv1.0=="k1"&&kv1.1=="\"v1\""&&kv2.0=="k2"&&kv2.1=="42"&&kv3.0=="k3"&&kv3.1=="[1,2]")
  oi_bad=obj_iter("{\"a\":1,bad}"); _=oi_bad.next(); assert(oi_bad.next()==none&&!oi_bad.ok()); oi_emp=obj_iter(" { } "); assert(oi_emp.next()==none&&oi_emp.ok())
+ ai=arr_iter("[10, [20,30], \"hi\"]")
+ ae1=ai.next() ?? ""; ae2=ai.next() ?? ""; ae3=ai.next() ?? ""
+ assert(ai.next()==none&&ai.ok()&&ae1=="10"&&ae2=="[20,30]"&&ae3=="\"hi\"")
+ ai_bad=arr_iter("[1,bad]"); _=ai_bad.next(); assert(ai_bad.next()==none&&!ai_bad.ok()); ai_emp=arr_iter(" [ ] "); assert(ai_emp.next()==none&&ai_emp.ok())
  pr=pretty("{\"a\":[1,{\"b\":true}],\"e\":{}}",2) !_: trap()
  assert(pr.as_str()=="{\n  \"a\": [\n    1,\n    {\n      \"b\": true\n    }\n  ],\n  \"e\": {}\n}"&&validate(pr.as_str()))
  pbad=false; bp=pretty("{bad}",2) !badjson { pbad=true; str.buf_new() }; assert(pbad)
@@ -449,50 +469,3 @@ test "json valid docs, escapes, surrogates, and obj_get":
  s_em=obj_get_str("{\"e\":\"\"}","e") else { assert(false); str.buf_new() }
  assert(s_ok.as_str()=="hi\né😀"&&s_em.as_str()==""&&obj_get_str("{\"n\":7}","n")==none&&obj_get_str("{\"a\":\"x\"}","b")==none)
  ja=array(16); ja.add_str("ok"); ja.add_u64(3); assert(ja.finish()=="[\"ok\",3]")
-test "json adversarial RFC 8259 rejections":
- for bad in ["","   ","\x0c1","01","-01","00","1.",".1","+1","-","1e","1e+","[1,]","[,]","{\"a\":1,}","{,}","{'a':1}","\"a\nb\"","\"a\tb\"","\"\\x41\"","\"\\uD800\"","\"\\uDFFF\"","\"\\uD800\\u0041\"","\"\\uDBFF\"","\"\\uDC00\"","\"\\uD800\\uD800\"","\"\\uDFFF\\uD800\"","\"\\u123\"","\"\\u123g\"","\"\\uD800\\uDC\"","\"unterminated","[1,2","{\"a\":1","true false","tru","nul","NaN","{}\x00","\"\xc0\xaf\"","\"\xed\xa0\x80\"","\"\x80\"","\"\xf4\x90\x80\x80\""]:
-  assert(!validate(bad))
- view=parser("\xff\"#1234567é\"\xff"); view.pos=1
- assert(view.skip_val()&&view.pos==view.src.len-1)
- invalid_tail=parser("\"01234567\x80\"")
- assert(!invalid_tail.skip_val()&&invalid_tail.pos==0)
- ctrl byte[4] = ['"','a',0,'"']
- for cb..32 { ctrl[2]=cb as byte; assert(!validate(ctrl[..] as str)) }
- keep=str.buf_new(); keep.push("ok")
- for bad in ["\"\xc3\\u0041\"","\"\\uD800\"","\"ok\\u0041\\u@bcd\"","\"\\uabc:\""]:
-  pu=parser(bad)
-  assert(!validate(bad)&&!pu.parse_str(&keep)&&pu.pos==0&&keep.as_str()=="ok")
- okd=str.buf_new(); for _..128 { okd.push_byte('[') }; for _..128 { okd.push_byte(']') }; assert(validate(okd.as_str()))
- oko=str.buf_new(); for _..128 { oko.push("{\"a\":") }; oko.push("1"); for _..128 { oko.push_byte('}') }; assert(validate(oko.as_str()))
- bado=str.buf_new(); for _..129 { bado.push("{\"a\":") }; bado.push("1"); for _..129 { bado.push_byte('}') }; assert(!validate(bado.as_str()))
- mix=str.buf_new(); for _..64 { mix.push("[{\"k\":") }; mix.push("1"); for _..64 { mix.push("}]") }; assert(validate(mix.as_str()))
- d129=str.buf_new(); for _..129 { d129.push_byte('[') }; for _..129 { d129.push_byte(']') }
- assert(!validate(d129.as_str())&&arr_len(d129.as_str())==none&&arr_get(d129.as_str(),0)==none)
- mix2=str.buf_new(); for _..64 { mix2.push("[{\"k\":") }; mix2.push("[]"); for _..64 { mix2.push("}]") }; assert(!validate(mix2.as_str()))
- deep=str.buf_new(); for _..200 { deep.push_byte('[') }; for _..200 { deep.push_byte(']') }; assert(!validate(deep.as_str()))
- for text in ["  -","  .1","  01","  0.","  0e","  1.00000000e+","  1e999","  01234567","  12345678E+","  1234567800000000."]:
-  p=parser(text); p.pos=1; assert(p.parse_u64()==none&&p.parse_i64()==none&&p.parse_f64()==none&&p.pos==1)
- tail=parser("  -1234567890123,"); assert((tail.parse_i64() ?? 0)==-1234567890123&&tail.pos==16)
- pc=parser("0.123_4567"); pf=parser("1.5")
- assert((pc.parse_f64() ?? 0.0)==0.123&&pc.pos==5&&pf.parse_u64()==none&&pf.pos==0)
- po=parser("18446744073709551616"); pi=parser("9223372036854775808"); pmin=parser("-9223372036854775809")
- assert(po.parse_u64()==none&&pi.parse_i64()==none&&pmin.parse_i64()==none&&pmin.pos==0)
- psp=parser("- 1"); pnz=parser("-01"); pz=parser("-0"); pzu=parser("-0")
- assert(psp.parse_i64()==none&&pnz.parse_i64()==none&&pnz.parse_f64()==none&&pzu.parse_u64()==none&&psp.pos==0&&pnz.pos==0&&(pz.parse_i64() ?? 1)==0)
- pb=parser("a"); pb.pos=10; pb.skip_ws(); sb=str.buf_new()
- assert(pb.parse_bool()==none&&pb.parse_u64()==none&&pb.parse_i64()==none&&pb.parse_f64()==none&&pb.parse_raw_str()==none)
- assert(!pb.parse_null()&&!pb.skip_val()&&!pb.parse_str(&sb)&&pb.pos==10)
- for bo in ["{\"a\":1 2,\"b\":3}","{\"a\":1","{\"a\":1,}","{\"a\":1} x"]: assert(obj_get(bo,"a")==none&&obj_get(bo,"b")==none)
- for ba in ["[1 2,3]","[1","[1,]","[1] x"]: assert(arr_get(ba,0)==none)
-
-test "json shortest finite floats and nonfinite rollback":
- raw=[0x0,0x8000000000000000,0x3f847ae147ae147b,0x408f400000000000,0x44b52d02c7e14af6,0x400921fb54442d18,0x4310000000000001,0x4310000000000003,0x1,0x10000000000000,0x7fefffffffffffff]
- text=["0", "-0", "0.01", "1e3", "1e23", "3.141592653589793", "1125899906842624.2", "1125899906842624.8", "5e-324", "22250738585072014e-324", "17976931348623157e292"]
- b=str.buf_new()
- for i,u in raw:
-  b.clear(); assert(push_f64(&b,math.f64_from_bits(u))&&b.as_str()==text[i])
-  p=parser(b.as_str()); got=p.parse_f64() else { assert(false); return }
-  assert(math.f64_bits(got)==u&&p.pos==b.len)
- b.clear(); b.push("[")
- for u in [0x7ff0000000000000,0xfff0000000000000,0x7ff8000000000000]: assert(!push_f64(&b,math.f64_from_bits(u))&&b.as_str()=="[")
- assert(push_f64(&b,-1.25)&&b.as_str()=="[-1.25")

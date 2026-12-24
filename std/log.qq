@@ -4,6 +4,7 @@
 import std/io
 import std/json
 import std/str
+import std/sync
 
 const DEBUG = 0
 const INFO = 1
@@ -11,14 +12,14 @@ const WARN = 2
 const ERR = 3
 const OFF = 4
 
-mut _min_lvl = DEBUG
+mut _min_lvl sync.Atomic = sync.atomic(DEBUG)
 
 /// Sets/gets the global minimum log level (`DEBUG`..`OFF`).
-set_level(lvl uint) uses state { _min_lvl=lvl }
+set_level(lvl uint) uses sync: _min_lvl.store(lvl)
 /// Return the global minimum log level, initially DEBUG.
-get_level() uint uses state: _min_lvl
+get_level() uint uses sync: _min_lvl.load()
 /// Check whether the level meets the global minimum and is below OFF.
-enabled(lvl uint) bool uses state: lvl<OFF&&lvl>=_min_lvl
+enabled(lvl uint) bool uses sync: lvl<OFF&&lvl>=_min_lvl.load()
 
 /// Return the lowercase level name, or "off" for OFF and unknown values.
 level_name(lvl uint) str: match lvl { DEBUG: "debug", INFO: "info", WARN: "warn", ERR: "err", _: "off" }
@@ -36,11 +37,11 @@ struct Event: buf str.Buf
 
 _key(b *str.Buf,k str) uses alloc { b.push_byte(','); json.push_str(b,k); b.push_byte(':') }
 
-/// Begin a structured log event with monotonic timestamp, level, and message.
+/// Begin a structured log event with Unix epoch milliseconds, level, and message.
 event(lvl,msg str) Event uses alloc io:
  cap=if msg.len<65536&&lvl.len<64: 64+lvl.len+msg.len else: 128
  b=str.buf_with_cap(cap)
- b.push("{\"ts\":"); b.push_u64(clock_ns()); b.push(",\"lvl\":"); json.push_str(&b,lvl)
+ b.push("{\"ts\":"); b.push_i64(sys_unix_ms()); b.push(",\"lvl\":"); json.push_str(&b,lvl)
  b.push(",\"msg\":"); json.push_str(&b,msg)
  Event{buf=b}
 
@@ -61,21 +62,44 @@ Event.kf(k str,v f64) uses alloc:
 /// Discard the event and release its buffer without emitting it.
 Event.close() uses alloc: buf.close()
 
+iface Sink: write(data str) bool uses alloc io
+
+/// File-descriptor sink for stderr or a caller-selected descriptor.
+struct FdSink: fd int
+FdSink.write(data str) bool uses io: io.write_all_fd(fd,data)
+
+/// Return a sink targeting stderr.
+stderr_sink() FdSink: FdSink{fd=2}
+
+/// Write one JSON line to `sink` and release the buffer even if writing fails.
+Event.emit_to(sink Sink) bool uses alloc io:
+ if buf.len==0 { buf.close(); return false }
+ buf.push("}\n")
+ ok=sink.write(buf.as_str())
+ buf.close()
+ ok
+
 /// Write one JSON line to fd and release the buffer even if the write fails.
 Event.emit_fd(fd int) uses alloc io:
- if buf.len>0&&fd>=0 { buf.push("}\n"); _=io.write_all_fd(fd,buf.as_str()) }
- buf.close()
+ if fd<0 { buf.close(); return }
+ sink=FdSink{=fd}
+ _=emit_to(&sink)
 
 /// Write the event to stderr as one JSON line and release its buffer.
-Event.emit() uses alloc io: emit_fd(2)
+Event.emit() uses alloc io:
+ sink=stderr_sink()
+ _=emit_to(&sink)
 /// Log a debug message to stderr if DEBUG is enabled.
-debug(msg str) uses alloc io state { if enabled(DEBUG) { e=event("debug",msg); e.emit() } }
+debug(msg str) uses alloc io sync { if enabled(DEBUG) { e=event("debug",msg); e.emit() } }
 /// Log an informational message to stderr if INFO is enabled.
-info(msg str) uses alloc io state { if enabled(INFO) { e=event("info",msg); e.emit() } }
+info(msg str) uses alloc io sync { if enabled(INFO) { e=event("info",msg); e.emit() } }
 /// Log a warning to stderr if WARN is enabled.
-warn(msg str) uses alloc io state { if enabled(WARN) { e=event("warn",msg); e.emit() } }
+warn(msg str) uses alloc io sync { if enabled(WARN) { e=event("warn",msg); e.emit() } }
 /// Log an error to stderr if ERR is enabled.
-err(msg str) uses alloc io state { if enabled(ERR) { e=event("err",msg); e.emit() } }
+err(msg str) uses alloc io sync { if enabled(ERR) { e=event("err",msg); e.emit() } }
+
+struct _BufSink: out *str.Buf
+_BufSink.write(data str) bool uses alloc io { out.push(data); true }
 
 test "log NDJSON escaping, non-finite floats, and level filtering":
  e=event("info","a\x08b\x0cc\"d\\e\nf\rg\th\x01")
@@ -107,4 +131,7 @@ test "log NDJSON escaping, non-finite floats, and level filtering":
  e4=event("info",ctl[..] as str); e4.ks(ctl[..] as str,"ok"); e4.buf.push_byte('}')
  s4=e4.buf.as_str(); assert(json.validate(s4))
  for b in s4: assert(b>=0x20)
+ out=str.buf_new(); sink=_BufSink{out=&out}; e5=event("info","custom sink")
+ assert(e5.emit_to(&sink)&&str.ends_with(out.as_str(),"}\n"))
+ assert(str.contains(out.as_str(),"\"msg\":\"custom sink\""))
  set_level(99); assert(!enabled(ERR)&&level_name(99)=="off"); set_level(DEBUG)

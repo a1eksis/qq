@@ -124,10 +124,26 @@ fn parse_manifest(root: &Path, text: &str) -> Result<Manifest, String> {
     })
 }
 
+fn is_win_dev_seg(seg: &str) -> bool {
+    let base = seg.split_once('.').map_or(seg, |(head, _)| head).trim_end_matches(' ');
+    let b = base.as_bytes();
+    match b.len() {
+        3 => matches!(&[b[0] | 32, b[1] | 32, b[2] | 32], b"con" | b"prn" | b"aux" | b"nul"),
+        4 => matches!(b[3], b'1'..=b'9') && matches!(&[b[0] | 32, b[1] | 32, b[2] | 32], b"com" | b"lpt"),
+        _ => false,
+    }
+}
+
 pub fn is_safe_rel_import(s: &str) -> bool {
-    if s.is_empty() || s.contains('\\') || s.contains('\0') { return false; }
-    let p = Path::new(s);
-    !p.is_absolute() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    if s.is_empty() || s.starts_with('/') || s.ends_with('/') { return false; }
+    let mut segs = 0usize;
+    for seg in s.split('/') {
+        segs += 1;
+        if seg.is_empty() || segs > 64 || seg == "." || seg == ".." { return false; }
+        if seg.bytes().any(|b| b <= 0x1f || b == 0x7f || matches!(b, b'\\' | b':')) { return false; }
+        if seg.ends_with('.') || seg.ends_with(' ') || is_win_dev_seg(seg) { return false; }
+    }
+    true
 }
 
 pub fn safe_join_file(base: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
@@ -406,4 +422,33 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
         stdout.print(format_args!("initialized qq project '{name}' in {}\n", dir.display()));
     }
     0
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::is_safe_rel_import;
+
+    #[test]
+    fn safe_rel_import_matches_path_hardening() {
+        for bad in [
+            "", "/", ".", "..", "./pkg/x", "a/./b", "../a", "a/../b", "a/..", "a//b", "dir/", "dir//",
+            "a\\b", "\\a", "a:", "C:foo", "a/b\x00", "a\tb", "a/\x01b", "a/\x07b", "a/\x1b[31m", "a/\x1fb", "a/\x7fb",
+            "a\nb", "a\rb", "a/x.", "a/x ", "a/.. ", "a/...",
+            "CON", "con", "Con.qq", "con.tar.gz", "a/CON/b", "a/con.qq", "PRN", "prn.qq",
+            "AUX", "aux.txt", "a/AUX/b", "NUL", "nul.qq", "a/NUL/b",
+            "COM1", "com9.qq", "a/COM1/b", "LPT1", "lpt9.qq", "a/LPT9/b",
+            "CON .qq", "NUL   .tar.gz", "a/COM1 .qq/x", "a/lpt2 .log",
+        ] {
+            assert!(!is_safe_rel_import(bad), "must reject {bad:?}");
+        }
+        assert!(is_safe_rel_import(&vec!["a"; 64].join("/")));
+        assert!(!is_safe_rel_import(&vec!["a"; 65].join("/")));
+        for ok in [
+            "src", "src/main.qq", "a/b.qq", "a/..b", "app#1/start.qq", "code#1=app",
+            "CONSOLE", "NULL", "AUXILIARY", "PRINTER", "COM0", "COM10", "LPT0", "LPT10",
+            "context.qq", "a/connect/b", ".con", ".nul", "a/.com1/b", "my_con.qq", "con1.qq",
+        ] {
+            assert!(is_safe_rel_import(ok), "must accept {ok:?}");
+        }
+    }
 }

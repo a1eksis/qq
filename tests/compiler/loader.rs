@@ -447,3 +447,42 @@ fn sdk_version_marker_rejects_mismatch_and_allows_minimal_stub() {
         .args(["check", "--json"]).arg(&main).output().unwrap();
     assert!(ok.status.success(), "{ok:?}");
 }
+
+#[test]
+fn manifest_rejects_unsafe_relative_paths() {
+    for bad in [
+        "CON", "con", "Con.qq", "a/CON/b.qq", "PRN.qq", "AUX.qq", "NUL.qq",
+        "COM1.qq", "com9.qq", "LPT1.qq", "lpt9.qq", "CON .qq", "NUL   .tar.gz",
+        "a\\tb", "a\\u0001b", "a\\u001fb", "a\\u007fb", "a//b.qq", "a:", "C:foo.qq",
+        "a/x.", "a/x ", "a/.. ", "a/...", "dir/",
+    ] {
+        let dir = TempDir::new("bad_manifest_path");
+        dir.write("qq.toml", &format!("entry = \"{bad}\"\n"));
+        let main = dir.write("src/main.qq", "main(): _ = 0\n");
+        assert!(
+            load_and_check_opts_std(&[main], CheckOpts::default(), None).is_err(),
+            "manifest entry {bad:?} must fail"
+        );
+    }
+    let deep_ok = format!("{}/main.qq", vec!["a"; 63].join("/"));
+    let deep_bad = format!("{}/main.qq", vec!["a"; 64].join("/"));
+    let dir_bad = TempDir::new("deep_manifest_bad");
+    dir_bad.write("qq.toml", &format!("entry = \"{deep_bad}\"\n"));
+    let m_bad = dir_bad.write("src/main.qq", "main(): _ = 0\n");
+    assert!(load_and_check_opts_std(&[m_bad], CheckOpts::default(), None).is_err(), "65-segment entry must fail");
+
+    let dir_ok = TempDir::new("deep_manifest_ok");
+    dir_ok.write("qq.toml", &format!("entry = \"{deep_ok}\"\n"));
+    let m_ok = dir_ok.write(&deep_ok, "main(): _ = 0\n");
+    assert!(load_and_check_opts_std(&[m_ok], CheckOpts::default(), None).is_ok(), "64-segment entry must pass");
+
+    for ok in ["CONSOLE.qq", "COM0.qq", "COM10.qq", "LPT0.qq", "LPT10.qq", ".con"] {
+        let dir = TempDir::new("ok_manifest_path");
+        dir.write("qq.toml", &format!("entry = \"{ok}\"\n"));
+        let main = dir.write(ok, "main(): _ = 0\n");
+        assert!(
+            load_and_check_opts_std(&[main], CheckOpts::default(), None).is_ok(),
+            "valid manifest entry {ok:?} must pass"
+        );
+    }
+}

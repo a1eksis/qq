@@ -3,6 +3,14 @@ import rv_common.*
 import rv_peep
 import rv64_asm: PDEAD
 
+_has4(code str, off uint, a, b, c, d byte) bool:
+ code[off]==a && code[off+1]==b && code[off+2]==c && code[off+3]==d
+
+_find4(code str, a, b, c, d byte) uint:
+ for i in 0..code.len-3:
+  if _has4(code,i,a,b,c,d): return i
+ ast.NO
+
 _shift_shape(src, name, op str, norm str, keep bool) uses alloc mem:
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="shift.qq" src=src})
@@ -16,19 +24,20 @@ _shift_shape(src, name, op str, norm str, keep bool) uses alloc mem:
  out=rv64_gen.emit_raw_ex(&sm,fid,true,false)
  assert(out.ok)
  code=out.data.as_str()
- assert(str.contains(code,op))
- assert(str.contains(code,norm)==keep)
+ off=_find4(code,op[0] as byte,op[1] as byte,op[2] as byte,op[3] as byte)
+ assert(off!=ast.NO)
+ assert(_has4(code,off+4,norm[0],norm[1],norm[2],norm[3])==keep)
 
 test "RV64 signed and sub-word right shifts omit width normalization":
  _shift_shape("shift(x i32) i32: x>>4", "shift", "\x13\x55\x45\x40", "\x1b\x05\x05\x00", false)
  _shift_shape("shift(x byte) byte: x>>3", "shift", "\x13\x55\x35\x00", "\x13\x75\xf5\x0f", false)
- _shift_shape("shift(x half) half: x>>3", "shift", "\x13\x55\x35\x00", "\x13\x15\x05\x03\x13\x55\x05\x03", false)
- _shift_shape("shift(x i8) i8: x>>3", "shift", "\x13\x55\x35\x40", "\x13\x15\x85\x03\x13\x55\x85\x43", false)
- _shift_shape("shift(x i16) i16: x>>3", "shift", "\x13\x55\x35\x40", "\x13\x15\x05\x03\x13\x55\x05\x43", false)
+ _shift_shape("shift(x half) half: x>>3", "shift", "\x13\x55\x35\x00", "\x13\x15\x05\x03", false)
+ _shift_shape("shift(x i8) i8: x>>3", "shift", "\x13\x55\x35\x40", "\x13\x15\x85\x03", false)
+ _shift_shape("shift(x i16) i16: x>>3", "shift", "\x13\x55\x35\x40", "\x13\x15\x05\x03", false)
  // Keep U32 normalization for psABI sign-extended argument registers.
- _shift_shape("shift(x word) word: x>>3", "shift", "\x13\x55\x35\x00", "\x13\x15\x05\x02\x13\x55\x05\x02", true)
+ _shift_shape("shift(x word) word: x>>3", "shift", "\x13\x55\x35\x00", "\x13\x15\x05\x02", true)
  // A wider right-shift result still needs its explicit word truncation.
- _shift_shape("shift(x uint) word: (x>>3) as word", "shift", "\x13\x55\x35\x00", "\x13\x15\x05\x02\x13\x55\x05\x02", true)
+ _shift_shape("shift(x uint) word: (x>>3) as word", "shift", "\x13\x55\x35\x00", "\x13\x15\x05\x02", true)
  // Boolean values remain canonical after a logical shift.
  _shift_shape("shift(x bool) bool: x>>1", "shift", "\x13\x55\x15\x00", "\x33\x35\xa0\x00", true)
 

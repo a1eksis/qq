@@ -264,11 +264,9 @@ impl Parser<'_> {
         recover_line: bool,
     ) {
         let before = self.pos;
-        if let Some(v) = parse_item(self) {
-            out.push(v);
-        }
-        if opts.allow_comma {
-            self.eat(&TokKind::Comma);
+        if let Some(v) = parse_item(self) { out.push(v); }
+        if self.at(&TokKind::Comma) {
+            if opts.allow_comma { self.bump(); } else { self.statement_comma(recover_line); }
         }
         self.eat(&TokKind::Semi);
         if self.pos == before {
@@ -338,6 +336,7 @@ impl Parser<'_> {
             self.set_val_end(if opts.val_block { 3 } else { 0 });
             if !self.at_stmt_end() && let Some(v) = parse_item(self) {
                 items.push(v);
+                if opts.fn_body && self.at(&TokKind::Comma) { self.statement_comma(true); }
                 if !prev_brace && !opts.allow_comma && self.at(&TokKind::Semi) {
                     self.diags.error("E017", self.cur().span, "use `{ ... }` for multiple statements after `:`");
                     if opts.fn_body { self.recover_line(); }

@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Check stray statement commas and legal separators on both compilers."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FALLIBLE = """go(x uint) uint !a|b:
+ if x==1: fail a
+ if x==2: fail b
+ 11
+"""
+
+# Mark the offending comma so signature, tuple and arm commas stay in the input.
+BAD = (
+    "p() (uint,uint): return 1@,2",
+    "p() (uint,uint):\n return 1@,2",
+    "p() (uint,uint) { return 1@,2 }",
+    "p() (uint,uint): 1@,2",
+    "p() uint { return 1@, }",
+    "p() uint { x=1@, x+1 }",
+    "p(v bool) uint:\n v else return 1@,2\n 3",
+    "p() uint: match 1 { 1: { return 2@,3 }, _: 4 }",
+    FALLIBLE + "p() uint: go(1) catch { a: { return 1@,2 }, b: 4 }",
+    "p() uint:\n f=|x uint| { return x@,2 }\n f(1)",
+)
+
+GOOD = FALLIBLE + """struct Pair: x,y uint
+member(x uint) bool { return x in 1,2 }
+pick(x uint) uint: match x { 1: return 3, 2,3: return 4, _: 0 }
+early(x uint) uint: go(x) catch { a: return 1, b: return 2 }
+plus(a,b uint) uint: a+b
+call(x ?uint) uint: return plus(x else return 3,4)
+pair(x ?uint) (uint,uint): return (x else return (2,3),4)
+array(x ?uint) uint[2]: return [x else return [2,3],4]
+record(x ?uint) Pair: return Pair{x else return Pair{2,3},4}
+"""
+
+
+def verify(tool, root):
+    path = root / "input.qq"
+    config = dict(HOME=str(root), TMPDIR=str(root), QQ_STD=str(ROOT / "std"), QQ_NO_CACHE="1")
+
+    def check(source, status):
+        path.write_text(source)
+        result = subprocess.run([tool, "check", "--fix", "--dry-run", "--json", path.name],
+                                cwd=root, env=config, capture_output=True, text=True, timeout=20)
+        assert result.returncode == status and not result.stderr, (source, result)
+        row = json.loads(result.stdout)
+        assert row["ok"] == (status == 0) and not row.get("edits"), (source, row)
+        return row
+
+    for marked in BAD:
+        before, after = marked.split("@")
+        row = check(before + after + "\n", 1)
+        line = before.count("\n") + 1
+        col = len(before.rsplit("\n", 1)[-1]) + 1
+        errors = row["errors"]
+        assert [(e["code"], e["line"], e["col"]) for e in errors] == [("E010", line, col)], (marked, row)
+        assert "return (a, b)" in errors[0]["msg"], row
+    check(GOOD, 0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="qq-comma-") as d:
+        for tool in (args.qq, args.qqc):
+            verify(tool.resolve(), Path(d).resolve())
+    print("PASS statement commas and nested list separators")
+
+
+if __name__ == "__main__":
+    main()

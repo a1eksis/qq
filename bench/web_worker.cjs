@@ -1,4 +1,5 @@
 // Headless checks for the generated OffscreenCanvas WebGL2 worker handoff.
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -15,12 +16,57 @@ const server = http.createServer((req, res) => {
   res.end(name === 'blank.html' ? '<!doctype html><body></body>' : fs.readFileSync(path.join(root, name)));
 });
 
+async function checkDrag(page) {
+  const bridge = await page.evaluateHandle(async () => {
+    const api = await import('./qq_web.js?manual=1');
+    const e = document.createElement('canvas'), events = [];
+    e.width = 200; e.height = 100;
+    e.style.cssText = 'position:fixed;left:0;top:0;width:100px;height:50px';
+    // The document sees a retargeted move on the host. Forward each move once.
+    const host = document.body.appendChild(document.createElement('div'));
+    host.attachShadow({mode:'closed'}).append(e);
+    const canvas = e.transferControlToOffscreen(), {port1, port2} = new MessageChannel();
+    const stop = api.forward_pointer(port1, e), end = api.receive_pointer(canvas, port2);
+    for (const type of ['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture'])
+      canvas.addEventListener(type, p => events.push([type, p.pointerType || p.pointerId, p.offsetX, p.offsetY]));
+    return {e, stop, end, events, port1, port2};
+  });
+  await page.mouse.move(20, 20);
+  await page.mouse.down();
+  await page.mouse.move(35, 25);
+  await page.mouse.move(140, 80);
+  await page.mouse.up();
+  await page.mouse.move(145, 85);
+  const received = await bridge.evaluate(async ({e, stop, end, events, port1, port2}) => {
+    const other = document.body;
+    const fire = (target, type, pointerId) => target.dispatchEvent(new PointerEvent(type, {pointerId, clientX:30, clientY:10}));
+    fire(e, 'pointerdown', 7); fire(e, 'pointerdown', 8); fire(e, 'pointerdown', 9);
+    fire(other, 'pointercancel', 7); fire(other, 'lostpointercapture', 8);
+    fire(other, 'pointermove', 7); fire(other, 'pointermove', 9);
+    window.dispatchEvent(new Event('blur'));
+    fire(other, 'pointerup', 9);
+    fire(e, 'pointerdown', 10);
+    stop();
+    fire(other, 'pointermove', 10); fire(e, 'pointerup', 10);
+    window.dispatchEvent(new Event('blur'));
+    await new Promise(resolve => { port2.onmessage = ev => { if (ev.data === null) resolve(); }; port1.postMessage(null); });
+    end(); port1.close(); port2.close(); e.getRootNode().host.remove();
+    return events;
+  });
+  await bridge.dispose();
+  assert.deepEqual(received.slice(0, 5), [['pointermove','mouse',40,40], ['pointerdown','mouse',40,40],
+    ['pointermove','mouse',70,50], ['pointermove','mouse',280,160], ['pointerup','mouse',280,160]]);
+  assert.deepEqual(received.slice(5).map(e => e.slice(0, 2)), [['pointerdown',7], ['pointerdown',8], ['pointerdown',9],
+    ['pointercancel',7], ['lostpointercapture',8], ['pointermove',9], ['pointercancel',9], ['pointerdown',10]]);
+}
+
 ;(async () => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const browser = await chromium.launch({headless:true});
 const page = await browser.newPage({viewport:{width:320,height:200}, deviceScaleFactor:2});
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}/blank.html`, {waitUntil:'networkidle'});
+  await checkDrag(page);
   const result = await page.evaluate(async () => {
     const check = (ok, message) => {if (!ok) throw Error(message)};
     const equal = (a, b, message) => check(JSON.stringify(a) === JSON.stringify(b), message || `${JSON.stringify(a)} !== ${JSON.stringify(b)}`);

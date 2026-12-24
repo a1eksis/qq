@@ -1,7 +1,6 @@
 // Direct host checks for the generated browser input imports.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const {pathToFileURL} = require('node:url');
 
 const file = process.argv[2];
 if (!file) throw Error('usage: web_input.cjs qq_web.js');
@@ -19,7 +18,7 @@ class Target {
 }
 
 (async () => {
-  const {createWebImports} = await import(pathToFileURL(file));
+  const {createWebImports} = await import('data:text/javascript;base64,' + fs.readFileSync(file).toString('base64'));
   const body = new Target();
   const view = new Target();
   view.navigator = {
@@ -56,6 +55,32 @@ class Target {
   view.dispatch('blur');
   assert.equal(env.web_key_held(65), 0);
   body.dispatch('keyup', {keyCode: 65});
+  assert.equal(env.web_key_held(65), 0);
+  // Capture and target see the same press. Repeats and late releases must not change the count.
+  function key(type, event, held) {
+    doc.dispatch(type, event);
+    assert.equal(env.web_key_held(event.keyCode), held, type + ' ' + JSON.stringify(event));
+    body.dispatch(type, event);
+    assert.deepEqual(calls.pop(), [BigInt(event.keyCode)]);
+    assert.equal(env.web_key_held(event.keyCode), held);
+  }
+  for (const [a, b] of [
+    [{keyCode: 16, code: 'ShiftLeft'}, {keyCode: 16, code: 'ShiftRight'}],
+    [{keyCode: 13}, {keyCode: 13, location: 3}],
+  ]) {
+    key('keydown', a, 1);
+    key('keydown', b, 1);
+    key('keydown', {...b, repeat: true}, 1);
+    key('keyup', a, 1);
+    key('keyup', b, 0);
+    key('keydown', a, 1);
+    view.dispatch('blur');
+    key('keydown', b, 1);
+    key('keyup', a, 1);
+    key('keyup', b, 0);
+  }
+  body.dispatch('keydown', {key: 'A', code: 'KeyA'});
+  body.dispatch('keyup', {key: 'a', code: 'KeyA'});
   assert.equal(env.web_key_held(65), 0);
   assert.equal(env.web_gamepad_count(), 1);
   const p = 128;

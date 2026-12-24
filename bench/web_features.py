@@ -8,6 +8,8 @@ import re
 import subprocess
 import tempfile
 
+import web_input
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = """import std/web
 mut cv web.El
@@ -124,6 +126,9 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "process": ("n = webaudio.Node{}; _ = n.on_audio_process(|src,dst,t| {})", "webaudio_node_on_audio_process("),
         "pointer": ("web.on_pointer(web.El{}, |kind,x,y| {})", "const onPointer="),
         "pointer_multi": ("web.on_pointer_multi(web.El{}, |k,id,x,y,p,tx,ty| {})", "const onPointerMulti="),
+        "keydown": ("web.on_keydown(web.El{}, |k| {})", "web_on_keydown("),
+        "keyup": ("web.on_keyup(web.El{}, |k| {})", "web_on_keyup("),
+        "held": ("_ = web.key_held(16)", "web_key_held("),
         "lock": ("_ = web.pointer_locked(web.El{})", "web_pointer_locked("),
         "clipboard": ('web.copy_text("x", |ok| {})', "web_copy_text("),
         "download": ('px byte[1]; _ = web.download("x", "", px[..])', "web_download("),
@@ -461,6 +466,7 @@ def main() -> None:
         print("unused optional browser hosts omitted")
         check_pruning(qq, td, env)
         check_bindings(qq, td, env)
+        web_input.check(qq)
 
 
 if __name__ == "__main__":

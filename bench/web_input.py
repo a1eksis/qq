@@ -39,7 +39,7 @@ main() uses io state:
 
 def run(qq: Path, source: Path, env: dict, events: str) -> str:
     result = subprocess.run(
-        [str(qq), "run", "-t", "web", "--release", str(source)],
+        [str(qq), "run", "-t", "web", "--release", "--strict-borrows", str(source)],
         cwd=ROOT,
         env=dict(env, QQ_WEB_EVENTS=events),
         check=True,
@@ -50,10 +50,7 @@ def run(qq: Path, source: Path, env: dict, events: str) -> str:
     return result.stdout
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
-    args = parser.parse_args()
+def check(qq: Path) -> None:
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     with tempfile.TemporaryDirectory(prefix="qq-web-input-") as tmp:
         td = Path(tmp)
@@ -61,16 +58,16 @@ def main() -> None:
         source.write_text(SOURCE)
         out = td / "web"
         subprocess.run(
-            [str(args.qq), "build", "-t", "web", "--release", "-o", str(out), str(source)],
+            [str(qq), "build", "-t", "web", "--release", "--strict-borrows", "--verify-output", "-o", str(out), str(source)],
             cwd=ROOT,
             env=env,
             check=True,
             timeout=60,
         )
         runtime = (out / "qq_web.js").read_text()
-        assert "const keys=new Set()" in runtime
+        subprocess.run(["node", ROOT / "bench/web_input.cjs", out / "qq_web.js"], check=True, timeout=30)
         assert "web_gamepad_count" in runtime and "web_gamepad(index,p)" in runtime
-        output = run(args.qq, source, env, "keydown:#probe=65;blur:;frame:16;keyup:#probe=65;pointer:#probe=down,1,2;pointer:#probe=up,3,4")
+        output = run(qq, source, env, "keydown:#probe=65;blur:;frame:16;keyup:#probe=65;pointer:#probe=down,1,2;pointer:#probe=up,3,4")
         lines = set(output.splitlines())
         assert {"keydown-held", "blur-cleared", "keyup-cleared", "pointer-up", "gamepad-count", "gamepad-button", "gamepad-axis"} <= lines, output
 
@@ -78,17 +75,19 @@ def main() -> None:
         lean.write_text("import std/web\nmain() uses io: web.log(\"lean\")\n")
         lean_out = td / "lean-web"
         subprocess.run(
-            [str(args.qq), "build", "-t", "web", "--release", "-o", str(lean_out), str(lean)],
+            [str(qq), "build", "-t", "web", "--release", "--strict-borrows", "--verify-output", "-o", str(lean_out), str(lean)],
             cwd=ROOT,
             env=env,
             check=True,
             timeout=60,
         )
         lean_runtime = (lean_out / "qq_web.js").read_text()
-        assert "const keys=new Set()" not in lean_runtime
+        assert "web_key_held" not in lean_runtime
         assert "web_gamepad_count" not in lean_runtime
     print("browser keyup, blur reset, held-key state and gamepad polling PASS")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    check(parser.parse_args().qq)

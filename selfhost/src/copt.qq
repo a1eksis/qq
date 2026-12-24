@@ -9,6 +9,44 @@
 
 import ast.*; import cgen.*; import cval.*; import tys.*
 
+pkg const CURSOR_HINT = "#if defined(__clang__) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && !defined(__NO_INLINE__)\n__attribute__((always_inline))\n#endif\n"
+
+// Expose constant separators to Clang when all reads use one local cursor.
+// Dynamic separators and wide parsers duplicate the slow path without folding it.
+pkg split_hint(g *CGen, fid uint) uses alloc mem:
+ sm=g.sm; f=&sm.fns[fid]; recv=f.recv; mi=f.module
+ if !g.release || g.trace || g.debug || recv>=sm.structs.len || f.par_n!=0: return
+ if !(f.name in "next","next_u64") || sm.structs[recv].name!="Split" || safety_util.std_short_name(sm.ctx,mi)!="str": return
+ lid=NO; file=NO; ty=NO; lhs=NO
+ for i..sm.ctx.stmts.len:
+  si=&sm.sinfo[i]; t=si.var_ty
+  if t>=sm.tys.len || sm.tys[t].kind!=K_STRUCT || sm.tys[t].a!=recv: continue
+  st=&sm.ctx.stmts[i]
+  init=if st.kind==SK_DECL: st.b elif st.kind==SK_ASSIGN && si.is_new: st.c else: NO
+  if lid!=NO || init==NO: return
+  if st.kind==SK_ASSIGN: lhs=st.a
+  ex=&sm.ctx.exprs[init]
+  if ex.kind!=EK_CALL || ex.ival!=2: return
+  ci=&sm.einfo[ex.a]
+  if ci.rk!=RK_FN || sm.fns[ci.r1].module!=mi || sm.fns[ci.r1].name!="split": return
+  lid=si.var_id; file=st.file; ty=t
+  if sm.ctx.exprs[sm.call_arg(init,1)].kind!=EK_STR: return
+ if lid==NO: return
+ for p in sm.fparams { if p.ty==ty: return }
+ n=0; refs=0
+ for i..sm.ctx.exprs.len:
+  ei=&sm.einfo[i]
+  if ei.rk==RK_LOCAL && ei.ty==ty && i!=lhs:
+   if ei.r1!=lid || sm.ctx.exprs[i].file!=file: return
+   refs++
+  if ei.rk==RK_METHOD && ei.r2==0 && sm.fns[ei.r1].recv==recv:
+   if !(sm.fns[ei.r1].name in "next","next_u64"): return
+   base=sm.ctx.exprs[i].a
+   if sm.ctx.exprs[i].kind!=EK_FIELD || sm.einfo[base].rk!=RK_LOCAL || sm.einfo[base].ty!=ty: return
+   n++
+   if n>4: return
+ if n>=2 && refs==n: w(g,CURSOR_HINT)
+
 // Only two-field integer records qualify. Sibling arrays can implicitly
 // escape through slices, and skipped pointer reads could trap.
 _order_side(sm *Sema, key, same, tie uint) uint:

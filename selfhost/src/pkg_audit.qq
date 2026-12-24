@@ -59,6 +59,7 @@ _collect_qq(sp *Pool, dir str, out *Vec<str>, err *str, depth uint = 0) bool use
 
 _bi_eff(nm str) uint:
  if nm == "sys_poll": return EFF_NET
+ if nm == "sys_hash_seed": return EFF_IO
  builtin_effects(builtin_id(nm))
 
 builtin_effects(b uint) uint:
@@ -80,10 +81,43 @@ builtin_effects(b uint) uint:
  0
 
 _std_mod_eff(nm str) uint:
- if nm in "io", "fs", "os", "log": return EFF_IO
+ if nm in "io", "fs", "os", "log", "kv", "web", "webaudio", "webgl", "window": return EFF_IO
  if nm == "net": return EFF_NET
- if nm in "sync", "async": return EFF_SYNC
+ if nm in "tls_net", "http_frame", "http_wire": return EFF_IO | EFF_NET
+ if nm in "sync", "async", "par": return EFF_SYNC
  if nm == "mem": return EFF_MEM
+ 0
+
+// Classify only operations whose implementation crosses a host boundary.
+// Pure parsers and deterministic constructors stay effect-free when imported.
+_std_member_eff(mod, member str) uint:
+ if mod == "time" && member in "now", "unix_ms": return EFF_IO
+ if mod == "time" && member in "sleep", "sleep_ms", "sleep_us": return EFF_SYNC
+ if mod == "rand" && member in "fill_random", "seed_os": return EFF_IO
+ if mod == "uuid" && member in "v4", "v7", "v7_from_ms": return EFF_IO
+ if mod == "glob" && member == "walk": return EFF_IO
+ if mod == "cli" && member == "args": return EFF_IO
+ if mod == "context" && member == "with_timeout": return EFF_IO
+ if mod == "ed25519" && member == "keygen": return EFF_IO
+ if mod == "x25519" && member in "x25519_keygen", "hybrid_keygen", "hybrid_encaps_str", "hybrid_encaps": return EFF_IO
+ if mod == "pq" && member in "mlkem768_keygen", "mlkem768_keypair", "mlkem768_encaps": return EFF_IO
+ if mod == "tls13" && member == "kx_encaps": return EFF_IO
+ if mod == "map" && member in "mix_seed", "str_new", "str_map", "str_with_cap", "str_new_random", "new", "with_cap", "new_random": return EFF_IO
+ if mod == "map" && member in "u64_new", "u64_map", "u64_with_cap", "u64_new_random": return EFF_IO
+ if mod == "owned_map" && member in "new", "with_cap", "new_random": return EFF_IO
+ if mod == "collections" && member in "str_set", "str_set_with_cap", "u64_set", "u64_set_with_cap": return EFF_IO
+ if mod == "http":
+  if member in "should_keep_alive", "parse_resp_buf", "parse_req_buf", "conn_new", "status_text": return 0
+  if member in "connect_keepalive", "serve_listen": return EFF_NET
+  if member in "read_req_keepalive", "write_resp_keepalive", "write_resp_ex_keepalive", "request", "request_timeout", "request_ordered": return EFF_IO | EFF_NET
+  if member in "head", "get", "post", "post_json", "put", "patch", "del", "get_url": return EFF_IO | EFF_NET
+  if member in "read_req", "read_req_timeout", "write_resp_ex", "write_resp_ex_timeout", "write_resp", "write_resp_timeout": return EFF_IO | EFF_NET
+  if member in "write_chunk", "write_chunk_timeout", "write_chunk_end", "write_chunk_end_timeout": return EFF_IO | EFF_NET
+  if member in "send_tls", "send_tls_timeout", "request_pq", "request_pq_timeout", "get_pq", "get_pq_timeout": return EFF_IO | EFF_NET
+  if member in "read_req_tls", "read_req_tls_timeout", "write_resp_ex_tls", "write_resp_ex_tls_timeout", "write_resp_tls", "write_resp_tls_timeout": return EFF_IO | EFF_NET
+  if member in "write_chunk_tls", "write_chunk_tls_timeout", "write_chunk_end_tls", "write_chunk_end_tls_timeout": return EFF_IO | EFF_NET
+  return 0
+ if mod == "h2" && member in "write_frame", "write_frame_deadline", "read_frame", "read_frame_deadline", "connect_h2c", "connect_h2c_timeout": return EFF_IO | EFF_NET
  0
 
 _add_eff_list(sp *Pool, ctx const *Ctx, es, en uint, mask *uint, err *str) bool uses alloc:
@@ -94,7 +128,34 @@ _add_eff_list(sp *Pool, ctx const *Ctx, es, en uint, mask *uint, err *str) bool 
   *mask |= b
  true
 
-struct AuditW: ctx const *Ctx, mods *map.StrMap, mask uint, err str
+struct AuditW: ctx const *Ctx, mid uint, mask uint, err str
+
+_std_mod_name(ip str) str:
+ if str.starts_with(ip, "std/"): ip = ip[4..]
+ if str.ends_with(ip, ".qq"): ip = ip[..ip.len - 3]
+ ip
+
+// Resolve an imported member without treating an entire mixed-purpose module as effectful.
+_import_member_eff(w *AuditW, owner, member str, bare bool) uint:
+ md = w.ctx.mods[w.mid]
+ res = 0
+ for ii..md.imp_n:
+  im = w.ctx.imports[md.imp_s + ii]
+  if !bare && import_alias(im) != owner: continue
+  if bare:
+   if im.kind == IK_NONE: continue
+   if im.kind == IK_LIST:
+    found = false
+    for ji..im.item_n:
+     if w.ctx.imp_items[im.item_s + ji].name == member:
+      found = true
+      break
+    if !found: continue
+  ip = _std_mod_name(im.path)
+  e = _std_member_eff(ip, member)
+  if e == 0: e = _std_mod_eff(ip)
+  res |= e
+ res
 
 _aw_if(w *AuditW, id, d uint):
  if id >= w.ctx.ifs.len || w.err.len > 0: return
@@ -141,20 +202,20 @@ _aw_e(w *AuditW, id, d uint):
  elif k == EK_BINARY { _aw_e(w, ex.b, d + 1); _aw_e(w, ex.c, d + 1) }
  elif k == EK_INDEX || k == EK_COALESCE { _aw_e(w, ex.a, d + 1); _aw_e(w, ex.b, d + 1) }
  elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY: _aw_e(w, ex.a, d + 1)
+ elif k == EK_IDENT:
+  w.mask |= _import_member_eff(w, "", ex.s, true)
  elif k == EK_FIELD:
   if ex.a < w.ctx.exprs.len && w.ctx.exprs[ex.a].kind == EK_IDENT:
-   bn = w.ctx.exprs[ex.a].s
-   if mv = w.mods.get(bn): w.mask |= mv
-   elif bn != "mem": w.mask |= _std_mod_eff(bn)
+   w.mask |= _import_member_eff(w, w.ctx.exprs[ex.a].s, ex.s, false)
   _aw_e(w, ex.a, d + 1)
  elif k == EK_SLICE { _aw_e(w, ex.a, d + 1); if ex.b != NO: _aw_e(w, ex.b, d + 1); if ex.c != NO: _aw_e(w, ex.c, d + 1) }
  elif k == EK_CALL:
   if ex.a < w.ctx.exprs.len:
-   ce = w.ctx.exprs[ex.a]
-   if ce.kind == EK_IDENT: w.mask |= _bi_eff(ce.s)
-   elif ce.kind == EK_FIELD && ce.a < w.ctx.exprs.len && w.ctx.exprs[ce.a].kind == EK_IDENT:
-    bn = w.ctx.exprs[ce.a].s
-    w.mask |= w.mods.get(bn) ?? _std_mod_eff(bn)
+   cid = ex.a
+   if w.ctx.exprs[cid].kind == EK_GENERIC_REF: cid = w.ctx.exprs[cid].a
+   if cid < w.ctx.exprs.len:
+    ce = w.ctx.exprs[cid]
+    if ce.kind == EK_IDENT: w.mask |= _bi_eff(ce.s)
   _aw_e(w, ex.a, d + 1)
   for i..ex.ival: _aw_e(w, w.ctx.cargs[ex.d + i].val, d + 1)
  elif k == EK_FSTR { for i..ex.c { pe = w.ctx.ids[ex.a + i]; if pe != NO: _aw_e(w, pe, d + 1) } }
@@ -170,25 +231,18 @@ _aw_e(w *AuditW, id, d uint):
 
 _audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str) bool uses alloc:
  md = ctx.mods[mid]
- mods = map.str_new()
- for ii..md.imp_n:
-  im = ctx.imports[md.imp_s + ii]
-  ip = im.path
-  if str.starts_with(ip, "std/"): ip = ip[4..]
-  if str.ends_with(ip, ".qq"): ip = ip[..ip.len - 3]
-  me = _std_mod_eff(ip)
-  if me != 0:
-   al = if im.alias.len > 0: im.alias else: path_base(ip)
-   mods.set(al, me)
-   if im.kind != IK_NONE: *mask |= me
- w = AuditW{=ctx mods=&mods mask=*mask}
+ w = AuditW{=ctx mid=mid mask=*mask}
  ok = true
  for di..md.decl_n:
   dl = ctx.decls[md.decl_s + di]
-  if dl.kind == DK_TEST: continue
-  if dl.kind == DK_FN:
+  if dl.kind == DK_TEST:
+   _aw_ss(&w, dl.a, dl.b, 0)
+  elif dl.kind == DK_FN:
    fd = ctx.fndecls[dl.a]
    if !_add_eff_list(sp, ctx, fd.eff_s, fd.eff_n, &w.mask, err) { ok = false; break }
+   for pi..fd.par_n:
+    de = ctx.params[fd.par_s + pi].def_e
+    if de != NO: _aw_e(&w, de, 0)
    for ri..fd.req_n: _aw_e(&w, ctx.ids[fd.req_s + ri], 0)
    for ei..fd.ens_n: _aw_e(&w, ctx.ids[fd.ens_s + ei], 0)
    _aw_ss(&w, fd.body_s, fd.body_n, 0)

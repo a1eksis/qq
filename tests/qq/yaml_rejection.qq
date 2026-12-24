@@ -1,0 +1,34 @@
+import std/str
+import std/yaml
+
+test "yaml hardened rejection of tabs, bad dedent, duplicates, cycles, and bombs":
+ bomb="a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\n"
+ deep_seq=str.repeat("- ",128)
+ bad_cases=[
+  "a:\n\tb: 1\n","a:\n  b: 1\n c: 2\n","a: 1\na: 2\n","{a: 1, a: 2}",
+  "[1, 2","{a: 1","[,]","\"unclosed","'unclosed","a: *unknown\n",
+  "a: &x [*x]\n","[[[[[1]]]]]",bomb,"- - - - - 1",deep_seq.as_str()
+ ]
+ for idx,s in bad_cases:
+  md=if idx in 11,13: 3 else: 64
+  failed=false;_=yaml.parse(s,md) !bad_yaml {failed=true};assert(failed)
+ // Single-quoted blank-line folding, raw C0 rejection, trailing doc after `...`, multiline plain scalars.
+ sq1=yaml.parse("'a\n\nb'")?; assert((sq1.as_str(sq1.root()) ?? "")=="a\nb")
+ sq2=yaml.parse("'a\n\n\nb'")?; assert((sq2.as_str(sq2.root()) ?? "")=="a\n\nb")
+ sq3=yaml.parse("'a \n \n b'")?; assert((sq3.as_str(sq3.root()) ?? "")=="a\nb")
+ sq4=yaml.parse("'a \n b'")?; assert((sq4.as_str(sq4.root()) ?? "")=="a b")
+ mp1=yaml.parse("v: a\n  b\nk: 2\n")?; assert((mp1.as_str(mp1.get_path("v") ?? 999) ?? "")=="a b"&&(mp1.as_int(mp1.get_path("k") ?? 999) ?? 0)==2)
+ mp2=yaml.parse("v: a\n\n  b\n  c\n")?; assert((mp2.as_str(mp2.get_path("v") ?? 999) ?? "")=="a\nb c")
+ mp3=yaml.parse("v: [a\n  b, c\n\n  d]\n")?; assert((mp3.as_str(mp3.get_path("v.0") ?? 999) ?? "")=="a b"&&(mp3.as_str(mp3.get_path("v.1") ?? 999) ?? "")=="c\nd")
+ ok_end=yaml.parse("a: 1\n...\n# trailing comment\n  \n")?; assert((ok_end.as_int(ok_end.get_path("a") ?? 999) ?? 0)==1)
+ esc_c0=yaml.parse("a: \"\\x00\\x01\"\n")?; assert((esc_c0.as_str(esc_c0.get_path("a") ?? 999) ?? "").len==2)
+ for bad_w3 in ["a: x\x00y\n","\"a\x00b\"","'a\x01b'","a: \x1f\n","a: \x7f\n","a: 1\n...\n: bad : : :","a: 1\n...\nb: 2\n","a: 1\n...\n---\nb: 2\n","v: a # cmt\n  b\n","v: a\n  b: c\n"]:
+  fb=false; _=yaml.parse(bad_w3) !bad_yaml {fb=true}; assert(fb)
+ // Wide unique map stays linear across load-factor peaks and max_map_entries rejects early.
+ wide=str.buf_with_cap(24576)
+ for i..1500: wide.push(f"a{i}: v\n")
+ wd0=yaml.parse(wide.as_str())?; assert(wd0.len(wd0.root())==1500)
+ wide.clear()
+ for i..2048: wide.push(f"k{i}: {i}\n")
+ wd=yaml.parse(wide.as_str())?
+ assert(wd.len(wd.root())==2048&&(wd.as_int(wd.get_path("k2047") ??999) ??0)==2047);capped=false;_=yaml.parse("a: 1\nb: 2\nc: 3\n",64,2) !bad_yaml {capped=true};assert(capped)

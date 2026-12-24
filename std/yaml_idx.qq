@@ -8,6 +8,16 @@ import std/unicode
 
 pkg map_hash(seed,id uint,key str) uint: map.siphash13(seed,seed^((id+1)*0xbf58_476d_1ce4_e5b9)^0x646f_7261_6e64_6f6d,key)|1
 
+// Counts source characters in an already validated, single-line UTF-8 key spelling.
+pkg implicit_key_fits(s str) bool:
+ if s.len<=1024: return true
+ if s.len>4096: return false
+ chars=0
+ for c in s:
+  if (c&0xc0)!=0x80:
+   chars++;if chars>1024: return false
+ true
+
 pkg hex_digit(c byte) ?uint:
  if '0' <= c <= '9': (c - '0') as uint
  elif 'a' <= c <= 'f': (c - 'a' + 10) as uint
@@ -141,9 +151,9 @@ pkg push_spaces(out *Buf,n,max_bytes uint)!limit uses alloc:
 pkg push_f64(out *Buf,v f64,max_bytes uint)!limit uses alloc:
  tmp=str.buf_new();_=jx.write_f64(&tmp,v);push_bounded(out,tmp.as_str(),max_bytes)?
 
-pkg write_str(out *Buf,s str,max_bytes uint)!limit uses alloc:
+pkg write_str<F>(out *Buf,s str,max_bytes uint)!limit uses alloc:
  if out.len>max_bytes: fail limit
- if !_needs_quote(s) {push_bounded(out,s,max_bytes)?;return}
+ if F.size==0&&!_needs_quote(s) {push_bounded(out,s,max_bytes)?;return}
  push_bounded(out,"\"",max_bytes)?;i=0
  while i<s.len:
   st=i;cp=unicode.next(s,&i) !_: fail limit
@@ -158,6 +168,12 @@ pkg write_str(out *Buf,s str,max_bytes uint)!limit uses alloc:
   else: push_bounded(out,s[st..i],max_bytes)?
  push_bounded(out,"\"",max_bytes)?
 
+pkg write_key<F>(out *Buf,s str,max_bytes uint)!limit uses alloc:
+ // Even four-character escapes plus quotes fit for keys of at most 255 bytes.
+ if F.size>0||s.len<=255 {write_str<F>(out,s,max_bytes)?;return}
+ st=out.len;write_str<F>(out,s,max_bytes)?
+ if !implicit_key_fits(out.as_str()[st..]): fail limit
+
 _needs_quote(s str) bool:
  if s.len == 0 || s[0] == ' ' || s[s.len - 1] == ' ' || s == "..." || str.starts_with(s, "... "): return true
  if s in "~", "null", "Null", "NULL", "true", "True", "TRUE", "false", "False", "FALSE": return true
@@ -167,9 +183,6 @@ _needs_quote(s str) bool:
  for i, c in s:
   if c < 0x20 || c == 0x7f || c == '\t': return true
   if (c == ':' && (i + 1 == s.len || s[i + 1] == ' ')) || (c == '#' && i > 0 && s[i - 1] == ' '): return true
- i=0
- while i<s.len:
-  if i+1<s.len&&s[i]==0xc2&&s[i+1]>=0x80&&s[i+1]<=0x9f: return true
-  if i+2<s.len&&s[i]==0xef&&s[i+1]==0xbf&&(s[i+2] in 0xbe,0xbf): return true
-  i++
+  if c==0xc2&&i+1<s.len&&s[i+1]>=0x80&&s[i+1]<=0x9f: return true
+  if c==0xef&&i+2<s.len&&s[i+1]==0xbf&&(s[i+2] in 0xbe,0xbf): return true
  false

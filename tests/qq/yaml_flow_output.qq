@@ -1,0 +1,48 @@
+import std/str
+import std/yaml
+
+test "YAML flow keys preserve long source spelling and block output validity":
+ for key in ["a","é","😀","\\x01"]:
+  n=if key=="\\x01": 256 else: 1025
+  text=str.repeat(key,n)
+  src=str.buf_new();src.push("{\"");src.push(text.as_str())
+  src.push("\": [\"a,b\", {\"[key]\": \"x: y\"}, .inf, null]}")
+  d=yaml.parse(src.as_str())?;out=d.to_yaml()?;again=yaml.parse(out.as_str())?
+  assert(again.len(again.root())==1&&out[0]=='{')
+  for k,v in d.entries(d.root()):
+   child=again.get(again.root(),k) else {assert(false);return}
+   assert(d.len(v)==again.len(child))
+   assert(again.as_str(again.at(child,0) ??999)=="a,b")
+   m=again.at(child,1) else {assert(false);return}
+   assert(again.as_str(again.get(m,"[key]") ??999)=="x: y")
+
+test "YAML flow retry preserves output prefix and byte ceiling":
+ d=yaml.parse("a: [1, 2]\nb: [3, 4]\n")?
+ out=str.buf_new();out.push("prefix:")
+ d.write_into(&out,40)?
+ assert(out.as_str()=="prefix:a:\n  - 1\n  - 2\nb:\n  - 3\n  - 4")
+ out.clear();out.push("prefix:")
+ d.write_into(&out,33)?
+ assert(out.as_str()=="prefix:{\"a\": [1, 2], \"b\": [3, 4]}")
+ out.clear();out.push("prefix:")
+ rejected=false;d.write_into(&out,32) !limit {rejected=true}
+ assert(rejected&&out.len<=32&&out.as_str()[..7]=="prefix:")
+
+test "YAML ordinary flow and multiline values keep their supported forms":
+ d=yaml.parse("{\"a\n b\": v, c\n : w}")?
+ assert(d.as_str(d.get(d.root(),"a b") ??999)=="v")
+ assert(d.as_str(d.get(d.root(),"c") ??999)=="w")
+ out=d.to_yaml()?;again=yaml.parse(out.as_str())?
+ assert(again.len(again.root())==2&&out[0]!='{')
+
+test "YAML late nested key retries the complete root sequence":
+ key=str.repeat("k",1025)
+ src=str.buf_new();src.push("[before, {short: v, \"");src.push(key)
+ src.push("\": {\"[,#]\": [[], {}, \"x\\ny\"]}}, after]")
+ d=yaml.parse(src.as_str())?;out=str.buf_new();out.push("prefix:")
+ d.write_into(&out)?;again=yaml.parse(out.as_str()[7..])?
+ assert(again.len(again.root())==3&&out.as_str()[..8]=="prefix:[")
+ m=again.at(again.root(),1) else {assert(false);return}
+ inner=again.get(m,key.as_str()) else {assert(false);return}
+ seq=again.get(inner,"[,#]") else {assert(false);return}
+ assert(again.len(seq)==3&&again.as_str(again.at(seq,2) ??999)=="x\ny")

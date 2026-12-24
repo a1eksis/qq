@@ -1,0 +1,43 @@
+import std/str
+import std/yaml
+
+_block_key(body str,accepted bool) uses alloc:
+ src=str.buf_new();src.push(body);src.push(": v\n")
+ ok=true;_=yaml.parse(src.as_str()) !bad_yaml {ok=false}
+ assert(ok==accepted)
+
+test "YAML block implicit keys count source characters including syntax":
+ for n in [1024,1025]:
+  plain=str.repeat("a",n);_block_key(plain.as_str(),n==1024)
+  wide=str.repeat("é",n);_block_key(wide.as_str(),n==1024)
+  astral=str.repeat("😀",n);_block_key(astral.as_str(),n==1024)
+  quoted=str.buf_new();quoted.push_byte('"')
+  for _..n-2: quoted.push_byte('a')
+  quoted.push_byte('"');_block_key(quoted.as_str(),n==1024)
+  quoted.clear();quoted.push_byte('\'')
+  for _..n-2: quoted.push_byte('a')
+  quoted.push_byte('\'');_block_key(quoted.as_str(),n==1024)
+  padded=str.buf_new();padded.push_byte('a')
+  for _..n-1: padded.push_byte(' ')
+  _block_key(padded.as_str(),n==1024)
+  doubled=str.buf_new();doubled.push_byte('\'')
+  for _..511: doubled.push("''")
+  if n==1025: doubled.push_byte('a')
+  doubled.push_byte('\'');_block_key(doubled.as_str(),n==1024)
+ // Escapes count their source spelling, including both delimiters.
+ for n in [1024,1025]:
+  escaped=str.buf_new();escaped.push_byte('"')
+  for _..255: escaped.push("\\x61")
+  for _..n-1022: escaped.push_byte('a')
+  escaped.push_byte('"');_block_key(escaped.as_str(),n==1024)
+
+test "YAML block implicit keys stay on one line for every line ending":
+ for nl in ["\n","\r","\r\n"]:
+  for quote in ["\"","'"]:
+   src=str.buf_new();src.push(quote);src.push("a");src.push(nl)
+   src.push("b");src.push(quote);src.push(": v");src.push(nl)
+   rejected=false;_=yaml.parse(src.as_str()) !bad_yaml {rejected=true};assert(rejected)
+  src=str.buf_new();src.push("\"a\\");src.push(nl);src.push("b\": v\n")
+  rejected=false;_=yaml.parse(src.as_str()) !bad_yaml {rejected=true};assert(rejected)
+  src.clear();src.push("v: \"a");src.push(nl);src.push("b\"\n")
+  d=yaml.parse(src.as_str())?;assert(d.as_str(d.get_path("v") ??999)=="a b")

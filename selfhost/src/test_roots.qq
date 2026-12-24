@@ -1,0 +1,32 @@
+/// No-argument test runs include the manifest entry and its source tree.
+import pool.*
+
+const MAX_ROOTS = 4096
+const MAX_DEPTH = 64
+
+_collect(sp *Pool, dir, entry str, roots *Vec<str>, depth uint) bool uses io alloc mem:
+ if depth>MAX_DEPTH: return false
+ use items=fs.list_dir(dir) !_ { return false }
+ for name,_ in items:
+  if name in ".","..": continue
+  path=pkg_cache.join_raw(sp,dir,name)
+  kind=fs.path_kind(path)
+  if kind==fs.PK_DIR:
+   if !_collect(sp,path,entry,roots,depth+1): return false
+  elif kind==fs.PK_FILE && str.ends_with(name,".qq") && path!=entry:
+   if roots.len>=MAX_ROOTS: return false
+   roots.push(path)
+ true
+
+project(sp *Pool, roots *Vec<str>, affected bool) bool uses io alloc mem:
+ mf=load.Manifest{}
+ entry,msg=cli_aux.project_entry(sp,&mf)
+ if msg.len>0 { io.eprintln(msg); return false }
+ roots.push(entry)
+ if affected || fs.path_kind(mf.src_dir)==fs.PK_MISSING: return true
+ if !fs.is_dir(mf.src_dir) || !_collect(sp,mf.src_dir,entry,roots,0):
+  io.eprint("qq test: cannot enumerate project sources within 64 levels and 4096 files: ")
+  io.eprintln(mf.src_dir)
+  return false
+ roots.sort_by(|a,b| str.cmp(*a,*b))
+ true

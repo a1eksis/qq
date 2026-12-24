@@ -54,7 +54,7 @@ These codes cover the stable command surface. [Package commands](#package-manage
 
 ## CLI JSON Envelopes
 
-The schemas below apply to `qq` unless they explicitly name Stage 0. For example, `qqc sigs --json` labels function effects `effects` where `qq` uses `uses`, and `qqc test --json` writes JSON Lines ending in a summary.
+The schemas below apply to `qq` unless they explicitly name Stage 0. For example, `qqc sigs --json` labels function effects `effects` where `qq` uses `uses`, and `qqc test --jsonl` retains the Stage 0 stream of one object per case followed by a summary.
 
 With `--json`, `sigs`, `map`, `verify`, `sym`, `refs`, `context` and their presets report load and parse errors with the `qq c --json` envelope `{"ok":false,"errors":[...]}` and exit 1. Type errors use the same envelope when the command runs the checker. If verification completes but disproves an obligation, it still exits 1 and returns the verification report.
 
@@ -152,7 +152,8 @@ The audit counts source declarations and calls, including unused code. `"uses_mm
 ### `qq test --json` / `qq t --json` / `qq d --json` (`Stable v0.7+`)
 
 - Envelope: `{"total": uint, "passed": uint, "failed": uint}` plus optional `"skipped": uint` (present when `skipped > 0`, e.g. unsupported tests with `-t interp`) and optional `"cases": [{"file": str, "name": str, "skipped"?: true, "ok": bool}]`.
-- By default only tests declared in directly requested root files execute. Both `-k substr` and `--filter substr` select names containing `substr` before test-driver generation. Each root is still checked when no tests match. With `--json`, child test output goes to `stderr`.
+- Stage 0 `qqc test --json` uses the same envelope. A case can also include `detail`. Use `qqc test --jsonl` for the legacy stream with `test` in place of `name` and a final `"summary":true` record.
+- Explicit files select only tests declared in those roots. With no files, `qq test` selects the manifest entry and all `.qq` files under the configured source directory in path order. Discovery skips symbolic links and stops with an error above 64 levels or 4096 files. Both `-k substr` and `--filter substr` select names containing `substr` before test-driver generation. Each root is still checked when no tests match. With `--json`, child test output goes to `stderr`.
 - `--affected`, `impact`, `ownership` and `cost --fn` try canonical names first. A qualified name can also use an explicit import alias if every use of the alias across the loaded modules resolves to one module.
 - `--affected NAME` accepts one root or the manifest entry. It selects tests in that root and its imports with a static dependency on the function or method, following the same transitive paths as `impact --tests` including generated cleanup. Results identify the file declaring each test. A call through a known local function pointer or a known field of a local record keeps the dependency on its initializer. Unknown calls conservatively retain possible callers among root tests. An affected startup initializer keeps all root tests. `-k` further filters by name. Missing or ambiguous symbols fail with an `<affected>` case. Qualify the name with its module or receiver.
 

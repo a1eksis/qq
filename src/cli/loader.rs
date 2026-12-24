@@ -56,7 +56,7 @@ pub fn resolve_input_files(files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(vec![entry_manifest()?.entry])
 }
 
-fn entry_manifest() -> Result<Manifest, String> {
+pub(super) fn entry_manifest() -> Result<Manifest, String> {
     let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     if let Some(m) = Manifest::discover(&cwd)? {
         if m.entry.is_file() { return Ok(m); }

@@ -1,12 +1,41 @@
 use crate::backend::{self, c11};
 use crate::cli::loader::{CompileOpts, compile_mir, err_tag_name};
-use crate::cli::resolve_or_exit;
 use crate::interp;
 use crate::mir::{self, Inst, MirProgram};
 use crate::span::json_esc;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn collect_project_tests(dir: &Path, roots: &mut Vec<PathBuf>, depth: usize) -> Result<(), String> {
+    if depth > 64 { return Err(format!("source directory nesting exceeds 64 levels: {}", dir.display())); }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read an entry in {}: {e}", dir.display()))?;
+        let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        if kind.is_dir() {
+            collect_project_tests(&entry.path(), roots, depth + 1)?;
+        } else if kind.is_file() && entry.file_name().as_encoded_bytes().ends_with(b".qq") {
+            let path = entry.path();
+            if path == roots[0] { continue; }
+            if roots.len() >= 4096 { return Err("project contains more than 4096 test roots".into()); }
+            roots.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn project_tests() -> Result<Vec<PathBuf>, String> {
+    let manifest = super::loader::entry_manifest()?;
+    let mut roots = vec![manifest.entry];
+    collect_project_tests(&manifest.src_dir, &mut roots, 0)?;
+    roots.sort();
+    Ok(roots)
+}
 
 // Propagate runtime requirements once, including recursive calls and function values.
 fn native_mask(mir: &MirProgram, live: &[bool], force: bool) -> Vec<bool> {
@@ -51,7 +80,7 @@ pub(super) fn should_delegate(args: &[String]) -> bool {
     let mut flags = args.iter().map(String::as_str);
     while let Some(arg) = flags.next() {
         match arg {
-            "--affected" | "--strict-borrows" | "--interleave" => return true,
+            "--affected" | "--trace" | "--strict-borrows" | "--interleave" => return true,
             s if s.starts_with("--interleave=") => return true,
             "--" => break,
             "-k" | "--filter" => {
@@ -101,6 +130,9 @@ fn delegate_wasm_tests() {
     assert!(should_delegate(&["-t".into(), "interp".into(), "--interleave".into()]));
     assert!(should_delegate(&["-t".into(), "interp".into(), "--interleave=4".into()]));
     assert!(!should_delegate(&["-k".into(), "--interleave=4".into()]));
+    assert!(should_delegate(&["--trace".into()]));
+    assert!(!should_delegate(&["--filter".into(), "--trace".into()]));
+    assert!(!should_delegate(&["--".into(), "--trace".into()]));
     for t in ["aarch64", "aarch64-linux", "x86_64-linux"] {
         assert!(should_delegate(&["-t".into(), t.into()]));
         assert!(should_delegate(&[format!("--target={t}")]));
@@ -109,6 +141,7 @@ fn delegate_wasm_tests() {
 
 pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut diff, mut release, mut unchecked, mut warn_leaks, mut json, mut fail_only, mut files) = (false, false, false, false, false, false, Vec::new());
+    let (mut jsonl, mut freestanding) = (false, false);
     let mut target = None;
     let mut filter = "";
     let mut ai = 0;
@@ -123,6 +156,8 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             "--unchecked" => unchecked = true,
             "--warn-leaks" => warn_leaks = true,
             "--json" => json = true,
+            "--jsonl" => jsonl = true,
+            "--freestanding" => freestanding = true,
             "--fail-only" => fail_only = true,
             "-k" | "--filter" => {
                 let Some(value) = args.get(ai + 1) else {
@@ -140,7 +175,17 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
         }
         ai += 1;
     }
-    let files = match resolve_or_exit(&files, "qq test") { Ok(f) => f, Err(c) => return c };
+    if json && jsonl {
+        eprintln!("qq test: choose either --json or --jsonl");
+        return 2;
+    }
+    let mut report = if json { Report::Json { started: false } } else if jsonl { Report::Lines } else { Report::Text };
+    if files.is_empty() {
+        files = match project_tests() {
+            Ok(roots) => roots,
+            Err(e) => { eprintln!("qq test: {e}"); return 2; }
+        };
+    }
 
     let interp_only = !diff && target == Some(backend::Target::Interp);
     let force_native = !diff && target.is_some() && !interp_only;
@@ -151,13 +196,13 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
         if files.len() > 1 && fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
             && let Ok(path) = file.canonicalize() && !roots.insert(path) { continue; }
         // Lower every root for diagnostics. Only optimize calls reachable from selected tests.
-        let opts = CompileOpts { release, unchecked, warn_leaks, opt: false, ..Default::default() };
+        let opts = CompileOpts { release, unchecked, warn_leaks, freestanding, opt: false, ..Default::default() };
         let (checked, mut mir) = match compile_mir(std::slice::from_ref(file), opts, None) {
             Ok(x) => x,
             Err(_) => {
                 total += 1;
                 failed += 1;
-                emit_res(stdout, json, &file.display().to_string(), "<compile>", Some(false), "compile error");
+                report.case(stdout, file, "<compile>", Some(false), "compile error");
                 continue;
             }
         };
@@ -189,7 +234,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             let native_only = native[fid.0 as usize];
             if native_only && interp_only {
                 skipped += 1;
-                if !fail_only { emit_res(stdout, json, &file.display().to_string(), tname, None, "requires native"); }
+                if !fail_only { report.case(stdout, file, tname, None, "requires native"); }
                 continue;
             }
             let idx_s = ti.to_string();
@@ -225,31 +270,53 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
 
             if !ok { failed += 1; }
             if !ok || !fail_only {
-                emit_res(stdout, json, &file.display().to_string(), tname, Some(ok), &notes.join("; "));
+                report.case(stdout, file, tname, Some(ok), &notes.join("; "));
             }
         }
     }
 
-    let passed = total - failed - skipped;
-    if json {
-        let extra = if skipped == 0 { String::new() } else { format!(",\"skipped\":{skipped}") };
-        stdout.print(format_args!("{{\"summary\":true,\"total\":{total},\"passed\":{passed},\"failed\":{failed}{extra}}}\n"));
-    } else {
-        let extra = if skipped == 0 { String::new() } else { format!(", {skipped} skipped") };
-        stdout.print(format_args!("\n{total} tests, {passed} passed, {failed} failed{extra}\n"));
-    }
+    report.finish(stdout, total, failed, skipped);
     i32::from(failed > 0)
 }
 
-fn emit_res(stdout: &mut super::Output, json: bool, file: &str, name: &str, outcome: Option<bool>, detail: &str) {
-    if json {
+// Stream cases without buffering the entire suite. Only the first visible case opens the array.
+enum Report { Text, Lines, Json { started: bool } }
+
+impl Report {
+    fn case(&mut self, stdout: &mut super::Output, file: &Path, name: &str, outcome: Option<bool>, detail: &str) {
+        let (prefix, key, ok, end) = match self {
+            Self::Text => {
+                let tag = match outcome { Some(true) => "PASS", Some(false) => "FAIL", None => "SKIP" };
+                stdout.print(format_args!("  {tag}  {} :: \"{name}\"  [{detail}]\n", file.display()));
+                return;
+            }
+            Self::Lines => ("", "test", outcome.unwrap_or(true), "\n"),
+            Self::Json { started } => {
+                let prefix = if *started { "," } else { "{\"cases\":[" };
+                *started = true;
+                (prefix, "name", outcome.unwrap_or(false), "")
+            }
+        };
         let extra = if outcome.is_none() { ",\"skipped\":true" } else { "" };
         stdout.print(format_args!(
-            "{{\"file\":\"{}\",\"test\":\"{}\",\"ok\":{},\"detail\":\"{}\"{extra}}}\n",
-            json_esc(file), json_esc(name), outcome.unwrap_or(true), json_esc(detail)
+            "{prefix}{{\"file\":\"{}\",\"{key}\":\"{}\",\"ok\":{ok},\"detail\":\"{}\"{extra}}}{end}",
+            json_esc(&file.to_string_lossy()), json_esc(name), json_esc(detail)
         ));
-    } else {
-        let tag = match outcome { Some(true) => "PASS", Some(false) => "FAIL", None => "SKIP" };
-        stdout.print(format_args!("  {tag}  {file} :: \"{name}\"  [{detail}]\n"));
+    }
+
+    fn finish(self, stdout: &mut super::Output, total: usize, failed: usize, skipped: usize) {
+        let passed = total - failed - skipped;
+        let prefix = match self {
+            Self::Text => {
+                let extra = if skipped == 0 { String::new() } else { format!(", {skipped} skipped") };
+                stdout.print(format_args!("\n{total} tests, {passed} passed, {failed} failed{extra}\n"));
+                return;
+            }
+            Self::Lines => "{\"summary\":true,",
+            Self::Json { started: true } => "],",
+            Self::Json { started: false } => "{",
+        };
+        let extra = if skipped == 0 { String::new() } else { format!(",\"skipped\":{skipped}") };
+        stdout.print(format_args!("{prefix}\"total\":{total},\"passed\":{passed},\"failed\":{failed}{extra}}}\n"));
     }
 }

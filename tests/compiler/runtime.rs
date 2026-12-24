@@ -17,7 +17,7 @@ test "normal" { puts("a\r\nb\rc"); eputs("x\ny\r") }
             .args(["test", "--json", "--fail-only"]).args(args).arg("exits.qq").output().unwrap();
         let out = String::from_utf8(result.stdout).unwrap();
         assert_eq!(result.status.code(), Some(1), "{args:?}: {out}");
-        assert_eq!(out.lines().count(), 3, "{args:?}: {out}");
+        assert_eq!(out.lines().count(), 1, "{args:?}: {out}");
         assert!(out.contains("exit=7") && out.contains("exit=15") && out.contains("\"passed\":3,\"failed\":2"), "{args:?}: {out}");
     }
 }

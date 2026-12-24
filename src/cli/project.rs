@@ -319,8 +319,7 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
     let as_json = args.iter().any(|arg| arg == "--json");
     let mut positional = args.iter().filter(|arg| *arg != "--json");
     let (dir, lib) = match (positional.next(), positional.next(), positional.next()) {
-        (None, None, None) => (PathBuf::from("."), false),
-        (Some(dir), None, None) if !dir.starts_with('-') => (PathBuf::from(dir), false),
+        (Some(dir), None, None) if !dir.is_empty() && !dir.starts_with('-') => (PathBuf::from(dir), false),
         (Some(a), Some(b), None) if a == "--lib" || b == "--lib" => {
             let name = if a == "--lib" { b } else { a };
             // Match pkg_manifest.is_valid_pkg_name so a local dependency can use this name.
@@ -332,7 +331,7 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
             (PathBuf::from(name), true)
         }
         _ => {
-            return init_error(stdout, as_json, 2, format_args!("usage: qqc init [dir] [--json] | qqc init --lib <name> [--json]"));
+            return init_error(stdout, as_json, 2, format_args!("usage: qqc init <dir> [--json] | qqc init --lib <name> [--json]"));
         }
     };
     let name = dir

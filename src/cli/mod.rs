@@ -174,7 +174,7 @@ fn print_usage(stdout: Option<&mut Output>) {
     let usage = concat!(
         "qq / qqc — qq compiler & package manager (v", env!("CARGO_PKG_VERSION"), ")\n\n\
          Usage:\n  \
-           qq init [dir] [--json] | qq init --lib <name> [--json]\n  \
+           qq init <dir> [--json] | qq init --lib <name> [--json]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
            qq view [--style python|js|go] [--diff [OLD]] FILE | qq view --flow NAME FILE (via bin/qq)\n  \
            qq update [--check | --version X.Y.Z] [--json] (via bin/qq)\n  \
@@ -200,8 +200,8 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq refactor extract <file> <start> <end> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
            qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--verify-output] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
-           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
-           qq test [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
+           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [files...] [-- args...]\n  \
+           qq test [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--trace] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--json|--jsonl] [--fail-only] [-k|--filter substr] [files...]\n  \
            qq test --affected Name [...] (via bin/qq)\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"
@@ -272,7 +272,7 @@ fn parse_build_flags(args: &[String], allow_out: bool, cmd: &str) -> Result<Buil
             "--stack-limit" => f.stack_limit = Some(parse_stack_limit(args, &mut i, cmd)?),
             "--no-opt" => f.mir_opt = false,
             "--timings" => f.timings = true,
-            "--json" => f.json = true,
+            "--json" if cmd == "build" => f.json = true,
             s if s.starts_with("-O") && s.len() >= 3 => {
                 f.opt = s[2..].to_string();
                 f.opt_explicit = true;

@@ -43,13 +43,14 @@ main() int uses io alloc:
  av=vec.new<str>()
  for i in 3..end: av.push(arg(i))
  before=0
+ fd_dir=f"/proc/{os.pid()}/fd"
  for i in 0..repeats:
   _one(av.as_slice(),cap)
   if check_fds&&repeats>1&&i==0:
-   fds=fs.list_dir("/proc/self/fd") !_: return 92
+   fds=fs.list_dir(fd_dir.as_str()) !_: return 92
    before=fds.len()
  if check_fds&&repeats>1:
-  fds=fs.list_dir("/proc/self/fd") !_: return 93
+  fds=fs.list_dir(fd_dir.as_str()) !_: return 93
   if fds.len()!=before: return 94
  0
 '''

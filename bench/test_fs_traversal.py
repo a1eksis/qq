@@ -83,6 +83,14 @@ main() int uses io alloc:
  d=fs.temp_dir_new("resolved-")?
  if !fs.is_dir(d.as_str())||fs.stat(d.as_str())?.mode&0o777!=0o700: return 14
  fs.remove_all(d.as_str())?
+ tp=fs.temp_file_path("resolved-path-")?
+ fs.write_atomic(tp.as_str(),"ok") !_ { return 15 }
+ fs.remove_all(tp.as_str())?
+ f,fp=fs.temp_file_new("resolved-file-")?
+ f.write_all("ok") !_ { return 16 }
+ f.close()
+ fs.write_atomic(fp.as_str(),"updated") !_ { return 17 }
+ fs.remove_all(fp.as_str())?
  0
 '''
 
@@ -211,6 +219,36 @@ def main():
                 run([qq, "build", "--release", "-t", "aarch64", "--verify-output",
                      "-o", tmp / (title + "-mac"), source], tmp, settings)
         windows_aliases(qq, tmp, settings)
+        if platform.system() == "Darwin":
+            # Verify signed macOS root aliases (/tmp, /var -> /private/*) still pin every nested component.
+            mac_src = tmp / "mac_alias.qq"
+            mac_src.write_text('''import std/fs
+import std/os
+main() int uses io alloc:
+ base=f"/tmp/qq_alias_check_{os.pid()}"
+ fs.mkdir_all(base.as_str())?
+ defer _=fs.remove_all(base.as_str())
+ ok_p=f"{base.as_str()}/ok"
+ fs.write_atomic(ok_p.as_str(),"1") !_ { return 1 }
+ d=fs.list_dir(base.as_str())?
+ if d.len()!=1||d.name(0)!="ok": return 2
+ 0
+''')
+            for target in ("native", "aarch64"):
+                binary = tmp / ("mac_alias-" + target)
+                run([qq, "build", "--release", "-t", target, "-o", binary, mac_src], tmp, settings)
+                run([binary], tmp, settings)
+        # Verify qq test/run succeed when TMPDIR is a symlinked directory.
+        smoke = tmp / "tmpdir_smoke.qq"
+        smoke.write_text('main() int { 0 }\ntest "ok": assert(1 == 1)\n')
+        run([qq, "test", "-t", "interp", "--strict-borrows", smoke], tmp, private)
+        for target, _ in targets:
+            if target == "native" or target.startswith(platform.machine() + "-"):
+                run([qq, "test", "-t", target, smoke], tmp, private)
+                run([qq, "run", "-t", target, smoke], tmp, private)
+        if platform.system() == "Darwin":
+            run([qq, "test", "-t", "aarch64", smoke], tmp, private)
+            run([qq, "run", "-t", "aarch64", smoke], tmp, private)
     print("PASS traversal, nested copies, aliases and private modes on interp,", ", ".join(t[0] for t in targets))
 
 

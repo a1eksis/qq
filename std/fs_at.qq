@@ -4,6 +4,15 @@
 pkg supported() bool uses io: sys_fs_at(-1,0,"","")==0
 pkg windows() bool uses io: sys_fs_at(-1,0,"","")==2
 
+// Resolve the signed Darwin root aliases (`/tmp`, `/var`, `/etc` -> `/private/*`) without following other links.
+_open_root_alias(root int,name str) int uses io:
+ if !(name in "tmp","var","etc")||kind_at(root,name)!=3: return -2
+ priv=open_dir_at(root,"private")
+ if priv<0: return -2
+ fd=open_dir_at(priv,name)
+ close(priv)
+ fd
+
 // Only removal tolerates a missing ancestor. Never pass its -1 sentinel to a relative call.
 pkg open_dir(path str,create bool=false,missing_ok bool=false,exclude int= -1) int!io uses io:
  path.len>0 else io
@@ -12,6 +21,7 @@ pkg open_dir(path str,create bool=false,missing_ok bool=false,exclude int= -1) i
  fd>=0 else io
  if exclude>=0&&same_file(exclude,".",fd)!=0 { close(fd); fail io }
  i=if abs: 1 else: 0
+ at_root=abs
  while i<path.len:
   while i<path.len&&path[i]=='/': i++
   start=i
@@ -20,6 +30,7 @@ pkg open_dir(path str,create bool=false,missing_ok bool=false,exclude int= -1) i
   if name.len>0&&name!=".":
    // Resolve existing parents in order. Never cancel a preceding component lexically.
    next=open_dir_at(fd,name)
+   if at_root&&next== -2: next=_open_root_alias(fd,name)
    if create&&next== -1:
     _=mkdir_at(fd,name)
     next=open_dir_at(fd,name)
@@ -28,6 +39,7 @@ pkg open_dir(path str,create bool=false,missing_ok bool=false,exclude int= -1) i
     if missing_ok&&next== -1: return -1
     fail io
    fd=next
+   at_root=false
    if exclude>=0&&same_file(exclude,".",fd)!=0 { close(fd); fail io }
  fd
 

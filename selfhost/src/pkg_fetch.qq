@@ -143,6 +143,10 @@ _curl_download(url str, dst str, max_sz str, err *str) bool uses io alloc mem st
  if rc != 0 { *err = "curl_fail"; return false }
  true
 
+_temp_stage_dir(sp *Pool, prefix str, err *str) str uses io alloc mem state:
+ raw = os.temp_dir(); resolved = canon(sp, raw)
+ make_unique_dir(sp, if resolved.len > 0: resolved else: raw, prefix, err)
+
 fetch_index_text(sp *Pool, url str, max_bytes uint, err *str) str uses io alloc mem state:
  limit = if max_bytes > MAX_INDEX_BYTES: MAX_INDEX_BYTES else: max_bytes
  big_err = if limit < MAX_INDEX_BYTES: "resolve_limit_index_bytes" else: "index_too_big"
@@ -154,7 +158,7 @@ fetch_index_text(sp *Pool, url str, max_bytes uint, err *str) str uses io alloc 
   return sp.take(&rb)
  if is_http_plain(url) { *err = "insecure_http"; return "" }
  if !is_https(url) { *err = "reg_scheme_denied"; return "" }
- td = make_unique_dir(sp, os.temp_dir(), "qq_idx", err)
+ td = _temp_stage_dir(sp, "qq_idx", err)
  if td.len == 0: return ""
  dst = join_raw(sp, td, "idx.toml")
  if !_curl_download(url, dst, "4194304", err) || !require_real_file(sp, dst, err):
@@ -276,7 +280,7 @@ materialize_source(sp *Pool, base str, src str, exp_sha str, tmp_out *str, err *
  if str.starts_with(src, "dir:"):
   if reg_dir.len == 0 { *err = "dir_needs_file_reg"; return "" }
   return require_under(sp, reg_dir, src[4..], true, err)
- td = make_unique_dir(sp, os.temp_dir(), "qq_tar", err)
+ td = _temp_stage_dir(sp, "qq_tar", err)
  if td.len == 0: return ""
  *tmp_out = td
  arc = ""
@@ -315,7 +319,7 @@ fetch_url_tgz(sp *Pool, url str, exp_sha str, tmp_out *str, err *str) str uses i
  *tmp_out = ""
  if is_http_plain(url) { *err = "insecure_http"; return "" }
  if !is_https(url) { *err = "url_scheme_denied"; return "" }
- td = make_unique_dir(sp, os.temp_dir(), "qq_url", err)
+ td = _temp_stage_dir(sp, "qq_url", err)
  if td.len == 0: return ""
  *tmp_out = td
  dst = join_raw(sp, td, "pkg.tgz")
@@ -361,7 +365,7 @@ clone_git(sp *Pool, url, rev str, direct bool, tmp_out, commit, err *str) str us
  *tmp_out = ""
  uf = validate_git_url(url, direct, err)
  if uf < 0 || !validate_git_rev(rev, err): return ""
- td = make_unique_dir(sp, os.temp_dir(), "qq_git", err)
+ td = _temp_stage_dir(sp, "qq_git", err)
  if td.len == 0: return ""
  *tmp_out = td
  dir=_checkout(sp,td,url,rev,uf==1,err)

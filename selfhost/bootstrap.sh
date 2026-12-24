@@ -74,9 +74,14 @@ QQ_STD="$STD" "$QQC0" build -t native -O0 -o "$BOOT/stage1" "$SELF/src/main.qq"
 # Set BOOTSTRAP_OPT=0 on CI jobs that only verify fixed-point hashes (same C11/direct/WASM hashes),
 # or BOOTSTRAP_DOUBLE_CLANG=1 to also compile a second Stage 3 native binary.
 echo "[2/8] Stage 1 -> Stage 2_direct ($DIRECT_LABEL, $DIRECT_NOTE)"
-QQ_STD="$STD" "$BOOT/stage1" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage2_direct" "$SELF/src/main.qq" >"$BOOT/direct.log" 2>&1
-if [ "$OS" = "Darwin" ]; then
-  codesign --verify --strict "$BOOT/stage2_direct" >>"$BOOT/direct.log" 2>&1
+rc_d2=0
+QQ_STD="$STD" "$BOOT/stage1" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage2_direct" "$SELF/src/main.qq" >"$BOOT/direct.log" 2>&1 || rc_d2=$?
+if [ "$rc_d2" -eq 0 ] && [ "$OS" = "Darwin" ]; then
+  codesign --verify --strict "$BOOT/stage2_direct" >>"$BOOT/direct.log" 2>&1 || rc_d2=$?
+fi
+if [ "$rc_d2" -ne 0 ]; then
+  [ -f "$BOOT/direct.log" ] && cat "$BOOT/direct.log" >&2
+  exit 1
 fi
 
 BOOT_OPT="${BOOTSTRAP_OPT:-2}"

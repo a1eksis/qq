@@ -1,4 +1,4 @@
-/// General C11 high-level loop & recursion optimizations (100% portable C11, exact QQ semantics):
+/// C11 expression, loop and recursion optimizations (100% portable C11, exact QQ semantics).
 /// 1) `try_emit_acc_tco`: self-recursive additive-accumulator TCO with base-case guard (`fib`-style)
 /// 2) `try_emit_strided_byte_fill`: 4x-unrolled overflow-safe strided constant byte-store loop
 /// 3) `try_range_opt`:
@@ -8,6 +8,38 @@
 ///    - 32B chunked `u8` disjoint byte-range/match classifier prefix
 
 import ast.*; import cgen.*; import cval.*; import tys.*
+
+// Only two-field integer records qualify. Sibling arrays can implicitly
+// escape through slices, and skipped pointer reads could trap.
+_order_side(sm *Sema, key, same, tie uint) uint:
+ field = sm.einfo[key].r2
+ if field != sm.einfo[same].r2 || field == sm.einfo[tie].r2: return NO
+ lid = NO
+ for id in [key,same,tie]:
+  e = sm.ctx.exprs[id]; ei = sm.einfo[id]
+  if e.kind != EK_FIELD || ei.rk != RK_FIELD || ei.r3 != 0 || !sm.is_int(ei.ty): return NO
+  if sm.structs[ei.r1].f_n != 2: return NO
+  b = sm.einfo[e.a]
+  if lid == NO: lid = b.r1
+  if !bk_util.is_local(sm,e.a,lid) || sm.tys[b.ty].kind != K_STRUCT: return NO
+ lid
+
+pkg try_field_order(g *CGen, eid uint) bool uses alloc mem:
+ if !g.release || g.debug || g.trace || g.cur_fn == NO: return false
+ sm = g.sm; ex = sm.ctx.exprs[eid]
+ a = sm.ctx.exprs[ex.b]; b = sm.ctx.exprs[ex.c]
+ if a.kind != EK_BINARY || !(a.a in BO_LT,BO_GT) || b.kind != EK_BINARY || b.a != BO_LAND: return false
+ eq = sm.ctx.exprs[b.b]; tie = sm.ctx.exprs[b.c]
+ if eq.kind != EK_BINARY || eq.a != BO_EQ || tie.kind != EK_BINARY || !(tie.a in BO_LT,BO_GT,BO_LE,BO_GE): return false
+ l = _order_side(sm,a.b,eq.b,tie.b); r = _order_side(sm,a.c,eq.c,tie.c)
+ f = sm.fns[g.cur_fn]
+ if l >= f.nlocals || r >= f.nlocals || !can_inline_c(g,eid): return false
+ // An address-taken tie field may be shared even when the keys differ.
+ use flags = vec.zeros<byte>(f.nlocals); copt_hoist.mark_addrs(&flags, sm, f)
+ if flags[l] != 0 || flags[r] != 0: return false
+ // C comparisons produce 0 or 1. Expose both results for conditional moves.
+ ew(g,"(("); emit_expr(g,ex.b); ew(g,")|(("); emit_expr(g,b.b); ew(g,")&("); emit_expr(g,b.c); ew(g,")))")
+ true
 
 struct U64Arg: ok, is_imm bool, val uint
 

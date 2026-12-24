@@ -1,0 +1,26 @@
+struct Row: key int, rank word
+_less(a, b Row) bool: a.key < b.key || (a.key == b.key && a.rank < b.rank)
+_before(a, b Row) bool: a.key > b.key || (a.key == b.key && a.rank <= b.rank)
+
+test "ordering local records keeps signed keys and unsigned tie breaks":
+ rows = [Row{-1,0},Row{-1,0xffffffff},Row{0,0},Row{1,0x80000000}]
+ for i,a in rows:
+  for j,b in rows:
+   assert(_less(a,b) == (i < j))
+   expected = if a.key == b.key: i <= j else: i > j
+   assert(_before(a,b) == expected)
+
+_rank(r Row, calls *uint) word:
+ *calls += 1
+ r.rank
+
+_counted(a, b Row, calls *uint) bool: a.key < b.key || (a.key == b.key && _rank(a,calls) < b.rank)
+_indexed(a, b Row, xs const []word) bool: a.key < b.key || (a.key == b.key && xs[a.rank] < xs[b.rank])
+
+test "untaken tie breaks skip slice reads and calls":
+ xs word[0]
+ assert(_indexed(Row{1,0},Row{2,1},xs[..]))
+ assert(!_indexed(Row{2,0},Row{1,1},xs[..]))
+ calls = 0
+ assert(_counted(Row{1,1},Row{2,2},&calls) && calls == 0)
+ assert(_counted(Row{1,1},Row{1,2},&calls) && calls == 1)

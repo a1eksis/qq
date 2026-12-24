@@ -15,6 +15,8 @@ GOOD = (
     ("callback", "extern \"c_callback\" f(cb fn(uint) uint) fn(uint) uint\n"),
     ("pod", "struct Point: x f64, y f64, tag byte[4]\nstruct Node: value uint, next *Node\nenum Kind: A, B\nextern \"c_pod\" f(p *Node, points []Point, k Kind) uint\n"),
     ("private_pod", "struct _Private: value uint\nextern \"c_private\" f(x _Private) uint\n"),
+    ("link_chars", "extern \"foo_1.$@bar\" f() uint\n"),
+    ("implicit_link", "extern implicit_sym() uint\n"),
 )
 BAD = (
     ("optional", "extern \"c_optional\" f(x ?uint) uint\n"),
@@ -35,6 +37,13 @@ BAD = (
     ("closure_return", "extern \"c_closure_return\" f() Fn(uint) uint\n"),
     ("owned_fn_return", "extern \"c_owned_fn_return\" f() OwnedFn(uint) uint\n"),
     ("multiple_unsafe_positions", "import std/vec\nextern \"c_multi\" f(a ?uint, b vec.Vec<uint>) ?uint\n"),
+    ("empty_link_name", "extern \"\" f() uint\n"),
+    ("asm_inject_link_name", "extern \"printf\\n.globl bad\\n#\" f() uint\n"),
+    ("space_link_name", "extern \"bad name\" f() uint\n"),
+    ("semicolon_link_name", "extern \"a;b\" f() uint\n"),
+    ("quote_link_name", "extern \"a\\\"b\" f() uint\n"),
+    ("nul_link_name", "extern \"a\\0b\" f() uint\n"),
+    ("non_ascii_link_name", "extern \"caf\\xc3\\xa9\" f() uint\n"),
 )
 UNRESOLVED = (
     ("nested_record_error", "struct Broken: value MissingType\nextern \"c_broken\" f(x Broken) uint\n", ["E102"]),

@@ -89,6 +89,7 @@ def main() -> int:
             "test_roots": [*sh, "--stage0", qqc],
             "test_stdin_link": sh,
             "lsp_refs_workspace": sh,
+            "test_extern_ffi": both,
             "test_return_cleanup": both,
             "test_dx_queries": sh,
             "test_fs_at_setgid": [*sh, "--qqc", qqc],

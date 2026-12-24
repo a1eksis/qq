@@ -151,6 +151,13 @@ impl Abi {
     }
 }
 
+fn valid_link_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'@'))
+}
+
 impl Checker<'_> {
     pub(super) fn check_extern_types(&mut self) {
         if self.externs.is_empty() {
@@ -167,13 +174,22 @@ impl Checker<'_> {
                 continue;
             }
             for (di, decl) in self.modules[mi].decls.iter().enumerate() {
-                let Decl::ExternFn { name, params, .. } = decl else {
+                let Decl::ExternFn { name, link_name, params, .. } = decl else {
                     continue;
                 };
                 if self.is_dup(mi, di) {
                     continue;
                 }
                 let ex = &self.externs[names[name].0 as usize];
+                if let Some(link) = link_name
+                    && !valid_link_name(link)
+                {
+                    self.diags.error(
+                        "E116",
+                        ex.span,
+                        "extern link name must be non-empty and use only ASCII letters, digits, or _ . $ @",
+                    );
+                }
                 for (param, &(_, ty)) in params.iter().zip(&ex.params) {
                     if !abi.accepts(self, ty, false) {
                         self.diags.error(

@@ -179,7 +179,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         err_aliases: fx_to_std(c.err_aliases), mod_names: fx_to_std(c.mod_names),
         mod_aliases: mod_maps_to_std(c.mod_aliases), expr_ty: ty_vec_to_std(c.expr_ty, ExprId),
         expr_err: fx_to_std(c.expr_err), expr_res: c.expr_res, call_arg_order: c.call_arg_order,
-        drops: c.drops, fn_values: c.fn_values,
+        drops: c.drops, fn_values: c.fn_values, erased_bounds: c.erased.bounds,
         thread_substs,
         stmt_var_ty: c.stmt_var_ty, stmt_close: c.stmt_close, stmt_with_key: c.stmt_with_key, vtables: c.vtables,
         expr_iface_box: c.expr_iface_box, docs: c.docs, erased_generated: c.erased.generated, legacy_safety_runs: c.legacy_safety_runs,

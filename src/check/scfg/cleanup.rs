@@ -6,11 +6,12 @@ pub(super) fn summary(c: &Checked, sums: &summary::Summary, ty: TyId) -> summary
     let mut out = summary::FnSummary::default();
     let mut child = |ty| {
         if let Some(fid) = c.drops.call(ty) {
-            out.glob_mut |= sums.fns[fid.0 as usize].glob_mut;
+            let child = sums.fns[fid.0 as usize];
+            out.glob_mut |= child.glob_mut;
+            out.glob_p |= child.glob_p & 1;
         }
     };
-    // The generated drop_val calls propagate child global mutations. Their
-    // cast field addresses are not direct parameters in the AST summary walk.
+    // Each child cleanup receives storage inside this value in receiver slot zero.
     match *c.types.get(ty) {
         Ty::Struct(id) => for field in &c.types.structs[id.0 as usize].fields { child(field.ty); },
         Ty::Enum(id) => for variant in &c.types.enums[id.0 as usize].variants {

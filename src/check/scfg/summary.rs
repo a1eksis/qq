@@ -1,10 +1,27 @@
 //! Monotone interprocedural summaries for the shadow Safety CFG solver.
-use super::ir::SC_NO;
+use super::ir::{SC_NO, ScfgSpan};
+use super::solve::Diag;
 use crate::ast::Expr;
 use crate::check::{Builtin, Checked, ExprRes};
 use crate::mir::RuntimeFn;
 use crate::span::SourceMap;
 use crate::types::{Effects, FnId, Ty, TyId};
+
+pub(super) const DIAG_ERASED_INVOKE: u8 = 18;
+pub(super) const DIAG_ERASED_CLEANUP: u8 = 19;
+
+// A conversion can be the only use of an environment. Check both concrete methods
+// before different environments share a dispatch signature.
+pub(super) fn erased_findings<'a>(c: &'a Checked, sm: &'a SourceMap, sum: &'a Summary) -> impl Iterator<Item = Diag> + 'a {
+    c.erased_bounds.iter().flat_map(move |&(span, invoke, close, _)| {
+        [(DIAG_ERASED_INVOKE, Some(invoke)), (DIAG_ERASED_CLEANUP, close)].into_iter().filter_map(move |(kind, target)| {
+            if sum.fns[target?.0 as usize].glob_p & 1 == 0 { return None; }
+            let (line, col) = sm.get(span.file).line_byte_col(span.start);
+            let site = ScfgSpan::from_span(span, line, col);
+            Some(Diag { kind, fn_id: SC_NO, primary: site, origin: site, invalidation: site, ..Diag::default() })
+        })
+    })
+}
 
 #[path = "summary_slots.rs"]
 mod slots;
@@ -427,12 +444,16 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
             if CACHE_LEAVES && round != 0 && helper.is_none() && !has_calls[fid.0 as usize] { continue; }
             let sig = &c.fns[fid.0 as usize];
             let old_len = (sum.stores.len(), sum.intra_edges.len());
-            let ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
+            let mut ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
                 else {
                     let (ast, calls) = super::summary_ast::scan_ast(c, &mut sum, facts, sig, body);
                     has_calls[fid.0 as usize] |= calls;
                     ast
                 };
+            // Dispatch passes a separately allocated environment. Only its pack site owns this check.
+            if ast.glob_p & 1 != 0 && sig.recv.is_some_and(|s| c.types.structs[s.0 as usize].erased_signature.is_some()) {
+                ast.glob_p &= !1;
+            }
             sum.fns[fid.0 as usize].wide = ast.wide;
             changed |= merge(&mut sum.fns[fid.0 as usize], ast) || (sum.stores.len(), sum.intra_edges.len()) != old_len;
         }

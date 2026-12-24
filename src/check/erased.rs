@@ -13,6 +13,13 @@ pub(super) enum Helper {
     FnThunk(FnId),
 }
 
+pub(super) type Bound = (Span, FnId, Option<FnId>, Effects);
+
+pub(super) fn retention_message(cleanup: bool) -> &'static str {
+    if cleanup { "OwnedFn cleanup cannot store a reference to its environment in a global" }
+    else { "OwnedFn invocation cannot store a reference to its environment in a global" }
+}
+
 #[derive(Default)]
 pub(super) struct Erased {
     signatures: FxMap<TyId, TyId>,
@@ -20,7 +27,7 @@ pub(super) struct Erased {
     pub(super) private_targets: FxMap<TyId, Effects>,
     adapters: FxMap<(TyId, TyId), FnId>,
     pub(super) sites: FxSet<ExprId>,
-    bounds: Vec<(Span, FnId, Option<FnId>, Effects)>,
+    pub(super) bounds: Vec<Bound>,
     pub(super) generated: FxSet<FnId>,
     pub(super) bodies: Vec<(FnId, Helper)>,
     pub(super) conversions: Vec<(ExprId, TyId, FnId)>,
@@ -146,9 +153,9 @@ impl Checker<'_> {
     // forwards that owner or the factory has no consumers in this compilation.
     pub(super) fn check_erased_retention(&mut self, sum: &super::safety_sum::SafetySummaries) {
         for &(span, invoke, close, _) in &self.erased.bounds {
-            for (phase, method) in [("invocation", Some(invoke)), ("cleanup", close)] {
+            for (cleanup, method) in [(false, Some(invoke)), (true, close)] {
                 if method.is_some_and(|f| sum.stores_to_global(f, 0)) {
-                    self.diags.error("E122", span, format!("OwnedFn {phase} cannot store a reference to its environment in a global"));
+                    self.diags.error("E122", span, retention_message(cleanup));
                 }
             }
         }

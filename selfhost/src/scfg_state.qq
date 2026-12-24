@@ -1,5 +1,5 @@
 /// Lattice state, dependency edges, partial close tracking, and monotone joins for Safety CFG.
-import ast.*; import tys.*; import scfg_ir.*; import std/vec
+import ast.*; import tys.*; import scfg_ir.*; import std/vec; import erased
 
 /// Structured shadow diagnostic with 3-location spans (use, borrow/init origin, invalidation/move).
 /// Uses numeric code/msg IDs (`SC_DIAG_*`) so `ScfgDiag` is pure value data without view fields.
@@ -7,19 +7,18 @@ SC_DIAG_CLOSED=1; SC_DIAG_MOVED=2; SC_DIAG_VIEW_CLOSED=3; SC_DIAG_VIEW_MOVED=4
 SC_DIAG_VIEW_MUT=5; SC_DIAG_SELF_BORROW=6; SC_DIAG_SELF_ALIAS=7
 SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
 SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13; SC_DIAG_CELL_VIEW=14; SC_DIAG_TEMP_RECEIVER=15
+SC_DIAG_ERASED_INVOKE=18; SC_DIAG_ERASED_CLEANUP=19
 
 struct ScfgDiag:
  kind byte
  fn_id, place uint
- primary ScfgSpan
- origin ScfgSpan
- invalidation ScfgSpan
+ primary, origin, invalidation ScfgSpan
 
 diag_code(kind byte) str:
  match kind:
   SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE,SC_DIAG_TEMP_RECEIVER: "E123"
   SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
-  SC_DIAG_ESCAPE: "E122"
+  SC_DIAG_ESCAPE,SC_DIAG_ERASED_INVOKE,SC_DIAG_ERASED_CLEANUP: "E122"
   SC_DIAG_ALIAS_MUT: "E132"
   SC_DIAG_NON_SEND,SC_DIAG_CELL_VIEW: "E134"
   _: "E122"
@@ -34,6 +33,7 @@ diag_msg(kind byte) str:
   SC_DIAG_SELF_BORROW: "self-borrowing view stored into its own owner"
   SC_DIAG_SELF_ALIAS: "self-borrowing view stored through alias into its owner"
   SC_DIAG_ESCAPE: "returned view escapes local or temporary storage"
+  SC_DIAG_ERASED_INVOKE,SC_DIAG_ERASED_CLEANUP: erased.retention_message(kind==SC_DIAG_ERASED_CLEANUP)
   SC_DIAG_DBL_CLOSE: "double close of owning value"
   SC_DIAG_CLOSE_MOVED: "close of moved owning value"
   SC_DIAG_UNINIT_TAKE: "take/drop of uninitialized mem.Uninit slot"

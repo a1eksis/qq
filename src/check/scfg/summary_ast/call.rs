@@ -93,6 +93,9 @@ impl Walk<'_> {
                 let value = self.expr(actual.expr);
                 if arg.is_none() { arg = Some(actual); argument = value; }
             }
+            if cs.glob_p & 1 != 0 {
+                self.mark(if arg.is_some() { argument } else { recv }, GLOBAL);
+            }
             if let Expr::Field { base, .. } = ce {
                 self.mark(recv, MUTATE);
                 if (recv.0 | recv.1) & 1 != 0 { self.mark_self_mut(*base); }

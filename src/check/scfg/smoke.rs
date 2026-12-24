@@ -88,7 +88,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
     };
     let mut seen = [false; 4];
     let sums = build_summaries(c, sm, &facts);
-    let mut findings = Vec::new();
+    let mut findings: Vec<_> = super::summary::erased_findings(c, sm, &sums).take(256).collect();
     for (fid, _, _, _, body) in &c.fn_bodies {
         if body.is_empty() && !c.drops.helpers.contains_key(fid) {
             continue;
@@ -129,7 +129,10 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         report.fns_solved += 1;
         report.fns_converged += u32::from(solved.converged);
         report.fns_widened += u32::from(solved.widened);
-        for d in solved.diags { if findings.len() < 256 { findings.push(d); } }
+        // Replay synthetic helpers for coverage. Only user bodies emit function diagnostics.
+        if !c.erased_generated.contains(fid) && !c.drops.helpers.contains_key(fid) {
+            findings.extend(solved.diags.into_iter().take(256 - findings.len()));
+        }
         if let Some(g) = grp
             && same
             && !seen[g]

@@ -66,6 +66,7 @@ impl Checker<'_> {
             vtables: std::mem::take(&mut self.vtables),
             expr_iface_box: std::mem::take(&mut self.expr_iface_box),
             docs: HashMap::new(),
+            erased_bounds: Vec::new(),
             erased_generated: std::mem::take(&mut self.erased.generated),
             legacy_safety_runs: self.legacy_safety_runs,
             program: Program { arena: std::mem::take(arena), modules: modules.to_vec() },

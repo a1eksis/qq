@@ -78,6 +78,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         summaries_converged: sums.converged,
         ..CutoverReport::default()
     };
+    for d in super::summary::erased_findings(c, sm, &sums) {
+        promote_diag(sm, diags, &d, Span::default());
+    }
     for (fid, _, _, _, body) in &c.fn_bodies {
         if body.is_empty() || c.erased_generated.contains(fid) || c.drops.helpers.contains_key(fid) {
             continue;

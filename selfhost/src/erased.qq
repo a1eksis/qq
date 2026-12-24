@@ -142,6 +142,10 @@ _effects(sm *Sema, ex Expr, fid, allowed uint, phase str) uses alloc mem io:
  msg=f"OwnedFn {phase} performs undeclared effect(s): {missing}"
  err_code(sm.ctx,"E105",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
 
+pkg retention_message(cleanup bool) str:
+ if cleanup: "OwnedFn cleanup cannot store a reference to its environment in a global"
+ else: "OwnedFn invocation cannot store a reference to its environment in a global"
+
 // Moving the wrapper removes the original local from the call site. Check
 // retention on the concrete methods before a caller can lose that identity.
 pkg check_escape(sm *Sema, sum *safety_sum.SafetySum, from uint) uses alloc mem io:
@@ -151,9 +155,7 @@ pkg check_escape(sm *Sema, sum *safety_sum.SafetySum, from uint) uses alloc mem 
   ex=sm.ctx.exprs[site.id]
   for phase,target in [a.target,a.cleanup]:
    if target==NO || !sum.stores_to_global(target,0): continue
-   name=if phase==0: "invocation" else: "cleanup"
-   msg=f"OwnedFn {name} cannot store a reference to its environment in a global"
-   err_code(sm.ctx,"E122",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+   err_code(sm.ctx,"E122",ex.file,ex.line,ex.col,retention_message(phase!=0))
 
 // Coerce a top-level function value `fn(...)` to a non-capturing `Fn(...)` closure.
 pkg fn_as_closure(fc *chk.FnCtx, id, fid, ein uint) uint uses alloc mem:

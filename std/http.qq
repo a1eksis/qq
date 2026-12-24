@@ -223,16 +223,18 @@ write_resp_ex_keepalive(c *Conn, status uint, extra_hdrs, body str, keep bool,
  _write_resp_ex_deadline(&c.stream, status, extra_hdrs, body, dl, ka) !net { c.keep_alive = false; fail net }
  if !ka: c.keep_alive = false
 
-/// Sends one HTTP/1.1 request over an open persistent `Conn` and reads its framed response.
-/// Updates `keep_alive` from both the outgoing flag and the server's response headers.
-/// After a successful CONNECT or 101 response, use `read_raw` and `write_raw` for the new protocol.
-Conn.request(method, host str, port uint, path, extra_hdrs, body str, max_body uint,
- keep bool = true, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) Resp!net|badhttp|limit uses alloc io net:
+/// Writes a keep-alive request without waiting. RFC 9112 §9.3.2 recommends waiting for a non-idempotent request's final response before sending another, unless retry recovery is available.
+Conn.write_request(method, host str, port uint, path, extra_hdrs, body str, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) uint!net|badhttp uses alloc io net:
  if !is_open(): fail net
  1 <= timeout_ms <= _MAX_TO_MS else badhttp
- rb = http_frame.build_req(method, host, port, path, extra_hdrs, body, false, 80, keep)?
- dl = net.deadline_after(timeout_ms)?
- _ = stream.write_str_deadline(rb.as_str(), dl) !net { keep_alive = false; fail net }
+ rb = http_frame.build_req(method, host, port, path, extra_hdrs, body, false, 80, true)?; dl = net.deadline_after(timeout_ms)?; http_frame.write_request(&stream, &keep_alive, rb.as_str(), dl)?
+
+/// Sends one request and reads its framed response, updating `keep_alive`. Use raw I/O after CONNECT or 101.
+Conn.request(method, host str, port uint, path, extra_hdrs, body str, max_body uint, keep bool = true, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) Resp!net|badhttp|limit uses alloc io net:
+ if !is_open(): fail net
+ 1 <= timeout_ms <= _MAX_TO_MS else badhttp
+ rb = http_frame.build_req(method, host, port, path, extra_hdrs, body, false, 80, keep)?; dl = net.deadline_after(timeout_ms)?
+ http_frame.write_request(&stream, &keep_alive, rb.as_str(), dl)?
  raw, hs, h, cd = http_frame.read_tcp(&stream, &rbuf, max_body, http_frame.response_kind(method == "HEAD", method == "CONNECT"), dl) !eof {
   keep_alive = false; fail badhttp
  } !badhttp { keep_alive = false; fail badhttp } !limit {
@@ -242,10 +244,8 @@ Conn.request(method, host str, port uint, path, extra_hdrs, body str, max_body u
  if !keep || cd || !resp.should_keep_alive(): keep_alive = false
  resp
 
-/// Reads the next HTTP/1.1 response from an open persistent `Conn` (for pipelined workflows).
-/// Preserves trailing bytes and updates `keep_alive`. Set `is_head` or `is_connect` to match the sent request.
-Conn.read_resp(max_body uint, is_head bool = false,
- timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, is_connect bool = false) Resp!net|badhttp|limit|eof uses alloc io net:
+/// Reads the next response, preserving trailing bytes. Set `is_head` or `is_connect` to match the request.
+Conn.read_resp(max_body uint, is_head bool = false, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, is_connect bool = false) Resp!net|badhttp|limit|eof uses alloc io net:
  if !is_open(): fail net
  if is_head && is_connect: fail badhttp
  1 <= timeout_ms <= _MAX_TO_MS else badhttp

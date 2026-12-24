@@ -369,8 +369,11 @@ test "h2 fingerprint, pseudo/header ordering, and loopback h2c":
  db=str.buf_new(); dh=vec.new<hpack.Hdr>(); hpack.decode_block(hf.payload.as_str(),32,&db,&dh)?; dps=db.as_str()
  assert(dh.len==8&&validate_req_headers(dps,&dh)&&hpack.hdr_name(dps,dh[0])==":method"&&hpack.hdr_name(dps,dh[1])==":path"&&hpack.hdr_name(dps,dh[2])==":authority"&&hpack.hdr_name(dps,dh[3])==":scheme")
  assert(hpack.hdr_name(dps,dh[4])=="user-agent"&&hpack.hdr_name(dps,dh[5])=="accept"&&hpack.hdr_name(dps,dh[6])=="x-z"&&hpack.hdr_name(dps,dh[7])=="x-a")
- af=read_frame(&srv,16384)?; wu1=read_frame(&srv,16384)?; df=read_frame(&srv,16384)?
- assert(af.ftype==FT_SETTINGS&&af.flags==FL_ACK&&wu1.ftype==FT_WINUPD&&wu1.sid==0&&read_u32_be(wu1.payload.as_str(),0)==4&&df.ftype==FT_DATA&&df.payload.as_str()=="ping")
+ af=read_frame(&srv,16384)?; wu=read_frame(&srv,16384)?; data=read_frame(&srv,16384)?
+ if af.ftype==FT_DATA: af,wu=(wu,af) // DATA can precede either control frame.
+ if wu.ftype==FT_DATA: wu,data=(data,wu)
+ assert(af.ftype==FT_SETTINGS&&af.flags==FL_ACK&&wu.ftype==FT_WINUPD&&wu.sid==0&&read_u32_be(wu.payload.as_str(),0)==4)
+ assert(data.ftype==FT_DATA&&data.sid==1&&data.flags==FL_END_STREAM&&data.payload=="ping")
  // Stream 3: CONTINUATION + persistent HPACK DynTable + 1xx + trailers, Stream 5: dyn entry 62 reuse + per-req pseudo override.
  r2=request("GET","example.com","http","/cont"); r2.set_pseudo_order("spma")?
  c1=str.buf_new(); hpack.enc_int(&c1,5,0x20,8192); hpack.enc_header(&c1,":status","103",false); hpack.enc_lit_inc(&c1,0,"x-dyn","persisted")

@@ -24,12 +24,13 @@ test "normal" { puts("a\r\nb\rc"); eputs("x\ny\r") }
 
 #[test]
 fn c_allocation_and_socket_calls() {
-    // realloc no QQ_MALLOC, poll clamp & MSG_NOSIGNAL
     let (_, _, p_c) = compile_src("main() uses alloc mem io net:\n p = alloc(8)\n q = realloc(p, 16)\n _ = write_fd(1, q, 0)\n fd = 0 as int\n ev = 1\n re = 0\n _ = poll_fds(&fd, &ev, &re, 1, 5000000000 as int)\n free(q)\n").unwrap();
     let cs = c11::emit_c(&p_c, p_c.main_fn, false);
     assert!(cs.contains("static inline uint8_t *qq_realloc("), "realloc must not have QQ_MALLOC");
     assert!(cs.contains("2147483647LL"), "poll_fds must clamp timeout");
-    assert!(cs.contains("MSG_NOSIGNAL"), "write_fd must have MSG_NOSIGNAL fallback");
+    assert!(cs.contains("signal(SIGPIPE, SIG_IGN)"), "standalone writes must tolerate broken pipes");
+    let lib = c11::emit_c(&p_c, None, false);
+    assert!(lib.contains("MSG_NOSIGNAL") && lib.contains("ENOTSOCK"), "library writes preserve host SIGPIPE");
 }
 
 #[test]

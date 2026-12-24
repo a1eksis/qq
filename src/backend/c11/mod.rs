@@ -112,12 +112,15 @@ fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
     u
 }
 
-fn emit_unit(prog: &MirProgram, live: &[bool], report_mode: bool, test_driver: bool) -> (String, Used) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Driver { Program, Test, Library }
+
+fn emit_unit(prog: &MirProgram, live: &[bool], report_mode: bool, driver: Driver) -> (String, Used) {
     let used = scan_used(prog, live);
     let ptr_params = compute_ptr_params(prog, live);
     let mut s = String::with_capacity(live.iter().filter(|&&b| b).count() * 256 + 2048);
     if report_mode { s.push_str("#ifdef _WIN32\n#include <fcntl.h>\n#include <io.h>\n#endif\n"); }
-    emit_preamble(&mut s, prog, &used, report_mode, test_driver);
+    emit_preamble(&mut s, prog, &used, report_mode, driver);
     emit_body(&mut s, prog, live, &ptr_params);
     (s, used)
 }
@@ -137,7 +140,8 @@ fn emit_main_start(s: &mut String, u: &Used, args: bool) {
 
 pub fn emit_c(prog: &MirProgram, entry: Option<FnId>, report_mode: bool) -> String {
     let live = entry.map_or_else(|| vec![true; prog.fns.len()], |eid| reachable_fns(prog, &[eid]));
-    let (mut s, used) = emit_unit(prog, &live, report_mode, false);
+    let driver = if entry.is_some() { Driver::Program } else { Driver::Library };
+    let (mut s, used) = emit_unit(prog, &live, report_mode, driver);
     if let Some(eid) = entry {
         emit_main_start(&mut s, &used, used.need_args());
         if used.need_args() { s.push_str(" qq_argc = argc; qq_argv = argv;\n"); }
@@ -150,7 +154,7 @@ pub fn emit_c(prog: &MirProgram, entry: Option<FnId>, report_mode: bool) -> Stri
 
 /// Emit a single C11 test-runner executable dispatching `argv[1]` (test index) for `qqc test --diff`.
 pub fn emit_test_driver_c(prog: &MirProgram, entries: &[FnId]) -> String {
-    let (mut s, used) = emit_unit(prog, &reachable_fns(prog, entries), true, true);
+    let (mut s, used) = emit_unit(prog, &reachable_fns(prog, entries), true, Driver::Test);
     emit_main_start(&mut s, &used, true);
     s.push_str(" if (argc < 2) return 2;\n int idx = atoi(argv[1]);\n");
     s.push_str(rt::REPORT_STDIO);
@@ -165,7 +169,7 @@ pub fn emit_test_driver_c(prog: &MirProgram, entries: &[FnId]) -> String {
     s
 }
 
-fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool, is_driver: bool) {
+fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool, driver: Driver) {
     use RuntimeFn::*;
     let need_pthread = u.any(&[
         ThreadSpawn, ThreadJoin, MutexNew, MutexFree, MutexLock, MutexUnlock,
@@ -174,7 +178,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     let posix = [
         (u.has_capture || u.any(&[OpenFd, ReadDir, FsAt, ChmodExec, FdSetNonblock, TcpListen, TcpAccept, TcpConnect]), "#include <fcntl.h>\n"),
         (u.has_capture || u.any(&[ReadDir, FsAt, WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, ChmodExec, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
-        (u.any(&[FsAt, Mkdir, ChmodExec, PathKind, FileSize, Stat]), "#include <sys/stat.h>\n"),
+        ((driver != Driver::Library && u.has(WriteFd)) || u.any(&[FsAt, Mkdir, ChmodExec, PathKind, FileSize, Stat]), "#include <sys/stat.h>\n"),
         (u.any(&[PreadFd, PwriteFd]), "#include <limits.h>\n"),
         (u.any(&[FileSync, TruncateFd]), "#ifdef _WIN32\n#include <io.h>\n#endif\n"),
         (u.has(FsAt), "#ifdef _WIN32\n#include <io.h>\n#include <windows.h>\n#endif\n"),
@@ -188,7 +192,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         (u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n"),
         (u.has(TcpConnect), "#include <netdb.h>\n"),
         (u.has_capture || u.any(&[TcpConnect, PollFds]), "#include <poll.h>\n"),
-        (u.has(WriteFd) && !u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#ifndef __APPLE__\n#include <sys/socket.h>\n#endif\n"),
+        (u.has(WriteFd) && !u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#if !defined(__APPLE__) && !defined(_WIN32)\n#include <sys/socket.h>\n#endif\n"),
         (u.any(&[SysRandom, HashSeed]), "#ifndef _WIN32\n#include <sys/random.h>\n#endif\n"),
         (u.has(Sha256Block), "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n"),
         (u.has_crc32_str, "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n"),
@@ -222,7 +226,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
             (u.has(Getenv), "extern char *getenv(const char *);\n"),
             (u.has(ArgLen) || u.has(Getenv), "#define strlen __builtin_strlen\n"),
             (u.has_trap || u.has(Exit), "extern _Noreturn void exit(int);\n"),
-            (is_driver, "extern int atoi(const char *);\n"),
+            (driver == Driver::Test, "extern int atoi(const char *);\n"),
             (!need_stdio && u.any(&[PrintU, PrintI, PrintF]), "extern int printf(const char *, ...);\n"),
         ];
         for (cond, d) in decls {
@@ -235,7 +239,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         // Split builds share the preamble. Only the first unit contains main.
         s.push_str("#include <signal.h>\n#ifdef SIGPIPE\nstatic inline void qq_pipe(int sig) { (void)sig; }\n#endif\n");
     } else if u.has_trap || u.fallible || report_mode || u.any(&[WriteFd, PrintStr, EprintStr, PrintU, PrintI, PrintF]) {
-        s.push_str("#if __STDC_HOSTED__ && !defined(_WIN32)\n#include <signal.h>\n#endif\n");
+        s.push_str("#if (__STDC_HOSTED__ || defined(_POSIX_VERSION)) && !defined(_WIN32)\n#include <signal.h>\n#endif\n");
     }
     s.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define QQ_COLD __attribute__((cold))\n#define QQ_MALLOC __attribute__((malloc))\n#define QQ_UNLIKELY(x) __builtin_expect(!!(x), 0)\n");
     if u.mem {
@@ -271,7 +275,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     for (cond, code) in core {
         if cond { s.push_str(code); }
     }
-    rt::emit_rt_helpers(s, u, report_mode);
+    rt::emit_rt_helpers(s, u, report_mode, driver == Driver::Library);
 
     if u.rodata {
         emit_rodata(s, &prog.rodata);

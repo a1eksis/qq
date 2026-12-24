@@ -153,7 +153,7 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trac
  if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
  elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
  cgen_rt.emit_preamble(&g, is_test, library); cgen_rt.emit_types(&g)
- _emit_runtime(&g); _emit_externs(&g)
+ _emit_runtime(&g, library); _emit_externs(&g)
  _emit_globals(&g, &r); _emit_fn_decls(&g, &r)
  _emit_iimpls(&g, &r); _emit_fn_defs(&g, &r)
  cframe.emit_init(&g, &r)
@@ -325,7 +325,7 @@ w_cstr(g *CGen, s str) uses alloc mem:
   dst[k] = '"'; k++
   g.out.len = k
 
-_emit_runtime(g *CGen):
+_emit_runtime(g *CGen, library bool):
  if g.trace: diff_trace.c_emit_rt(g)
  if g.callbacks.len != 0:
   w(g, "#define QQ_DISPATCH(target,fp,...) (((fp)!=(target))?(fp)(__VA_ARGS__):(target)(__VA_ARGS__))\n")
@@ -345,7 +345,7 @@ _emit_runtime(g *CGen):
  if has(g, BI_ALLOC): w(g, "static inline QQ_MALLOC uint8_t *qq_alloc(uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *p=(uint8_t*)malloc((size_t)(n?n:1));if(QQ_UNLIKELY(!p))qq_trap(0x12);return p;}\n")
  if has(g, BI_REALLOC): w(g, "static inline uint8_t *qq_realloc(uint8_t *p,uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *q=(uint8_t*)realloc(p,(size_t)(n?n:1));if(QQ_UNLIKELY(!q))qq_trap(0x12);return q;}\n")
  if g.need_cstr: w(g, "static char *qq_cstr(qqt_str s){if(QQ_UNLIKELY(s.len==UINT64_MAX))qq_trap(0x12);char *r=(char*)malloc((size_t)s.len+1);if(QQ_UNLIKELY(!r))qq_trap(0x12);if(s.len)memcpy(r,s.ptr,(size_t)s.len);r[s.len]=0;return r;}\n")
- if has(g, BI_WRITE_FD): w(g, "static int64_t qq_write_fd(uint64_t fd,const uint8_t *p,uint64_t n){if(fd==1)fflush(stdout);else if(fd==2)fflush(stderr);if(!n)return 0;ssize_t r;\n#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\ndo{r=send((int)fd,p,(size_t)n,MSG_NOSIGNAL);}while(r<0&&errno==EINTR);if(r<0&&errno==ENOTSOCK){do{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);}\n#else\ndo{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);\n#endif\nreturn(int64_t)r;}\n")
+ if has(g, BI_WRITE_FD): cgen_rt.emit_write_fd(g, library)
  if has(g, BI_READ_FD): w(g, "static int64_t qq_read_fd(uint64_t fd,uint8_t *p,uint64_t n){if(!n)return 0;ssize_t r;do{r=read((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);return(int64_t)r;}\n")
  if has(g, BI_OPEN_FD): w(g, "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic int64_t qq_open_fd(qqt_str s,uint64_t fl,uint64_t m){int of=fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):fl==5?O_RDWR:-1;if(of<0)return -1;\n#ifdef O_CLOEXEC\nof|=O_CLOEXEC;\n#elif defined(_O_NOINHERIT)\nof|=_O_NOINHERIT;\n#endif\nchar *r=qq_cstr(s);int fd=open(r,of,(mode_t)(m?m:0644));free(r);\n#if !defined(O_CLOEXEC) && defined(F_SETFD) && defined(FD_CLOEXEC)\nif(fd>=0&&fcntl(fd,F_SETFD,FD_CLOEXEC)!=0){close(fd);return -1;}\n#endif\nreturn(int64_t)fd;}\n")
  if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){struct stat st;if(fstat((int)fd,&st)!=0||!S_ISREG(st.st_mode))return -1;return(int64_t)st.st_size;}\n")

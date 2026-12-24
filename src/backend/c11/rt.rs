@@ -126,8 +126,9 @@ pub(super) fn emit_entry_error(s: &mut String, prog: &MirProgram, fid: crate::ty
     let _ = writeln!(s, "{pad} default: fprintf(stderr, \"qq error 0x%08x\\n\", res.e);\n{pad}}} return 1; }}");
 }
 
-pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
+pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool, library: bool) {
     use RuntimeFn::*;
+    let write_fd = u.has(WriteFd);
     let exit_code = if report_mode {
         "QQ_COLD static _Noreturn void qq_exit(uint64_t c) { fflush(stdout); fprintf(stderr, \"\\x1eQQ_RET %llu 0\\n\", (unsigned long long)c); exit(0); }\n"
     } else {
@@ -137,7 +138,14 @@ pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
         (u.has(Alloc), "static inline QQ_MALLOC uint8_t *qq_alloc(uint64_t n) { if (QQ_UNLIKELY(n > ((uint64_t)((size_t)-1) >> 1))) qq_trap(0x12); void *p = malloc((size_t)(n ? n : 1)); if (QQ_UNLIKELY(!p)) qq_trap(0x12); return (uint8_t*)p; }\n"),
         (u.has(Realloc), "static inline uint8_t *qq_realloc(uint8_t *p, uint64_t n) { if (QQ_UNLIKELY(n > ((uint64_t)((size_t)-1) >> 1))) qq_trap(0x12); void *q = realloc(p, (size_t)(n ? n : 1)); if (QQ_UNLIKELY(!q)) qq_trap(0x12); return (uint8_t*)q; }\n"),
         (u.need_cstr(), "static char *qq_cstr(uint64_t p, uint64_t n) { if (QQ_UNLIKELY(n == UINT64_MAX)) qq_trap(0x12); char *r = (char*)malloc((size_t)n + 1); if (QQ_UNLIKELY(!r)) qq_trap(0x12); if (n) memcpy(r, (const void*)(uintptr_t)p, (size_t)n); r[n] = 0; return r; }\n"),
-        (u.has(WriteFd), "static uint64_t qq_write_fd(uint64_t fd, uint64_t p, uint64_t n) { if (fd == 1) fflush(stdout); else if (fd == 2) fflush(stderr); if (!n) return 0; ssize_t r;\n#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\n do { r = send((int)fd, (const void*)(uintptr_t)p, (size_t)n, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR); if (r < 0 && errno == ENOTSOCK) { do { r = write((int)fd, (const void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR); }\n#else\n do { r = write((int)fd, (const void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR);\n#endif\n return (uint64_t)(int64_t)r; }\n"),
+        (write_fd, "static uint64_t qq_write_fd(uint64_t fd, uint64_t p, uint64_t n) { if (fd == 1) fflush(stdout); else if (fd == 2) fflush(stderr); if (!n) return 0; ssize_t r;\n"),
+        // Libraries share the host's SIGPIPE disposition. Linux executables start with write.
+        // Keep one cache line of hints for repeated descriptors and retry on socket reuse.
+        (write_fd && library, "#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\n"),
+        (write_fd && !library, "#if defined(__linux__) && defined(MSG_NOSIGNAL)\n struct hint { unsigned key; int sock; }; static _Thread_local struct hint hints[8]; struct hint *h = &hints[fd % 8]; unsigned key = (unsigned)fd + 1;\n if (h->key != key) { h->key = key; h->sock = 0; } else if (!h->sock) { struct stat st; h->sock = !fstat((int)fd, &st) && S_ISSOCK(st.st_mode) ? 1 : -1; }\n if (h->sock > 0) {\n"),
+        (write_fd, " do { r = send((int)fd, (const void*)(uintptr_t)p, (size_t)n, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR); if (r >= 0 || errno != ENOTSOCK) return (uint64_t)(int64_t)r;\n"),
+        (write_fd && !library, " h->sock = -1; }\n"),
+        (write_fd, "#endif\n do { r = write((int)fd, (const void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR); return (uint64_t)(int64_t)r; }\n"),
         (u.has(ReadFd), "static uint64_t qq_read_fd(uint64_t fd, uint64_t p, uint64_t n) { if (!n) return 0; ssize_t r; do { r = read((int)fd, (void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR); return (uint64_t)(int64_t)r; }\n"),
         (u.has(OpenFd), "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic uint64_t qq_open_fd(uint64_t p, uint64_t n, uint64_t fl, uint64_t m) { int of = fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):fl==5?O_RDWR:-1; if (of < 0) return UINT64_MAX;\n#ifdef O_CLOEXEC\n of |= O_CLOEXEC;\n#elif defined(_O_NOINHERIT)\n of |= _O_NOINHERIT;\n#endif\n char *r = qq_cstr(p, n); int fd = open(r, of, (mode_t)(m ? m : 0644)); free(r);\n#if !defined(O_CLOEXEC) && defined(F_SETFD) && defined(FD_CLOEXEC)\n if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { close(fd); return UINT64_MAX; }\n#endif\n return (uint64_t)(int64_t)fd; }\n"),
         (u.has(FileSize), "static uint64_t qq_file_size(uint64_t fd) { struct stat st; if (fstat((int)fd, &st) != 0 || !S_ISREG(st.st_mode)) return UINT64_MAX; return (uint64_t)(int64_t)st.st_size; }\n"),

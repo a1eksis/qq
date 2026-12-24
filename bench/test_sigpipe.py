@@ -18,7 +18,12 @@ HOST = {"x86_64": "x86_64-linux", "aarch64": "aarch64-linux", "riscv64": "riscv6
 PROGRAM = r'''
 main() int uses io net:
  if arg(1)=="pipe":
-  _=io.write_stdout_bytes("ping") !write: return 23
+  for i..3: _=io.write_stdout_bytes("ping") !write: return 23
+  return 0
+ if arg(1)=="file":
+  fd=str.parse_u64(arg(2)) !badint: return 41
+  for i..3:
+   if trust { write_fd(fd,"ping".ptr,4) }!=4: return 23
   return 0
  if arg(1)=="short":
   s=arg(2)
@@ -51,7 +56,7 @@ main() int uses io alloc:
 
 def check(cmd):
     good = subprocess.run([*cmd, "pipe"], capture_output=True, timeout=10)
-    assert (good.returncode, good.stdout, good.stderr) == (0, b"ping", b""), good
+    assert (good.returncode, good.stdout, good.stderr) == (0, b"ping" * 3, b""), good
     reader, writer = os.pipe()
     os.close(reader)
     with os.fdopen(writer, "wb") as closed:
@@ -105,19 +110,48 @@ def check_diagnostic(cmd, trap):
         assert broken.returncode == r.returncode, (cmd, r, broken)
 
 
+def check_pipe_write(compiler, src):
+    # Keep network code live. A pipe write must still avoid a failed socket call.
+    c, exe = src.with_suffix(".c"), src.with_suffix(".probe")
+    subprocess.run([compiler.resolve(), "build", "--release", "-t", "c11", src, "-o", c], check=True, timeout=60)
+    with c.open("a") as f:
+        f.write("\nssize_t __wrap_send(int fd, const void *p, size_t n, int flags) { _Exit(91); }\n")
+    subprocess.run(["cc", "-std=c11", "-Wl,--wrap=send", c, "-lm", "-o", exe], check=True, timeout=30)
+    r = subprocess.run([exe, "pipe"], capture_output=True, timeout=10)
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"ping" * 3, b""), (compiler, r)
+    with tempfile.TemporaryFile() as f:
+        fd = f.fileno()
+        r = subprocess.run([exe, "file", str(fd)], pass_fds=(fd,), capture_output=True, timeout=10)
+        f.seek(0)
+        assert (r.returncode, f.read(), r.stderr) == (0, b"ping" * 3, b""), (compiler, r)
+
+
 def check_library(compiler, tmp):
     # A library can launch a child and export a name used by executable startup.
     src = tmp / "library.qq"
     lib = tmp / "qq_pipe.so"
-    src.write_text('qq_pipe(x uint) uint: x\nlaunch() int uses alloc io: os.exec(["/bin/true"])\n')
+    src.write_text('qq_pipe(x uint) uint: x\nlaunch() int uses alloc io: os.exec(["/bin/true"])\n'
+                   'attempt(fd uint) int uses io: trust { write_fd(fd,"!".ptr,1) }\n')
     subprocess.run([compiler.resolve(), "build", "--release", "-t", "so", src, "-o", lib], check=True, timeout=60)
     script = """
-import ctypes, signal, sys
+import ctypes, errno, signal, socket, sys
 seen = []
 signal.signal(signal.SIGPIPE, lambda sig, frame: seen.append(sig))
-lib = ctypes.CDLL(sys.argv[1])
+lib = ctypes.CDLL(sys.argv[1], use_errno=True)
 signal.raise_signal(signal.SIGPIPE)
 assert seen == [signal.SIGPIPE] and lib.qq_pipe(37) == 37
+lib.attempt.argtypes = [ctypes.c_uint64]
+lib.attempt.restype = ctypes.c_int64
+writer, reader = socket.socketpair()
+reader.close()
+with writer:
+    seen.clear()
+    assert lib.attempt(writer.fileno()) == -1 and ctypes.get_errno() == errno.EPIPE
+    assert not seen
+    signal.raise_signal(signal.SIGPIPE)
+    assert seen == [signal.SIGPIPE]
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    assert lib.attempt(writer.fileno()) == -1 and ctypes.get_errno() == errno.EPIPE
 """
     subprocess.run([sys.executable, "-c", script, lib], check=True, timeout=10)
 
@@ -140,6 +174,8 @@ def main():
             src = Path(tmp) / (name + ".qq")
             src.write_text(text)
             for compiler, targets in ((args.qqc, ["native"]), (args.qq, args.targets.split(","))):
+                if name == "pipe" and platform.system() == "Linux":
+                    check_pipe_write(compiler, src)
                 interp = [compiler.resolve(), "run", "-t", "interp", src, "--"]
                 if name == "pipe":
                     check(interp)

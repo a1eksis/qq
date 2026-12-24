@@ -7,7 +7,7 @@ emit_preamble(g *CGen, is_test, library bool) uses alloc mem:
  n_fcntl = g.need_capture || n_ndb || has(g, BI_OPEN_FD) || has(g, BI_CHMOD_EXEC) || has(g, BI_FD_NB) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_ACCEPT) || has(g, BI_FS_AT)
  n_pos = has(g, BI_FILE_SYNC) || has(g, BI_TRUNCATE_FD) || has(g, BI_PREAD_FD) || has(g, BI_PWRITE_FD)
  n_uni = g.need_capture || n_pos || has(g, BI_FS_AT) || has(g, BI_SEEK_FD) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_CLOSE_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_REMOVE_DIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_GETPID) || has(g, BI_CPU_COUNT) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
- n_stat = has(g, BI_FS_AT) || has(g, BI_FILE_STAT) || has(g, BI_PATH_STAT) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_PATH_KIND) || has(g, BI_FILE_SIZE)
+ n_stat = (!library && has(g, BI_WRITE_FD)) || has(g, BI_FS_AT) || has(g, BI_FILE_STAT) || has(g, BI_PATH_STAT) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_PATH_KIND) || has(g, BI_FILE_SIZE)
  n_dir = has(g, BI_READ_DIR)
  n_sock = has(g, BI_TCP_LISTEN) || has(g, BI_TCP_PORT) || has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN)
  n_err = g.need_capture || n_dir || n_pos || has(g, BI_FS_AT) || n_ndb || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_TCP_ACCEPT) || has(g, BI_RUN_PROC) || has(g, BI_POLL) || has(g, BI_SLEEP_NS)
@@ -33,7 +33,7 @@ emit_preamble(g *CGen, is_test, library bool) uses alloc mem:
   if n_sock: w(g, "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n")
   if n_ndb: w(g, "#include <netdb.h>\n")
   if n_poll: w(g, "#include <poll.h>\n")
-  if has(g, BI_WRITE_FD) && !n_sock: w(g, "#ifndef __APPLE__\n#include <sys/socket.h>\n#endif\n")
+  if has(g, BI_WRITE_FD) && !n_sock: w(g, "#if !defined(__APPLE__) && !defined(_WIN32)\n#include <sys/socket.h>\n#endif\n")
   if n_rand: w(g, "#ifndef _WIN32\n#include <sys/random.h>\n#endif\n")
   if n_sha: w(g, "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n")
   if n_crc: w(g, "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n")
@@ -58,10 +58,21 @@ emit_preamble(g *CGen, is_test, library bool) uses alloc mem:
   w(g, "#else\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n#endif\n")
  if g.need_capture || (n_sp && !library): w(g, "#include <signal.h>\n")
  elif !library && (g.need_stdio || has(g, BI_WRITE_FD) || has(g, BI_PRINT_U) || has(g, BI_PRINT_I) || has(g, BI_PRINT_F)):
-  w(g, "#if __STDC_HOSTED__ && !defined(_WIN32)\n#include <signal.h>\n#endif\n")
+  w(g, "#if (__STDC_HOSTED__ || defined(_POSIX_VERSION)) && !defined(_WIN32)\n#include <signal.h>\n#endif\n")
  w(g, "#if defined(__GNUC__) || defined(__clang__)\n#define QQ_PACKED __attribute__((packed))\n#define QQ_COLD __attribute__((cold))\n#define QQ_MALLOC __attribute__((malloc))\n#define QQ_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#else\n#define QQ_PACKED\n#define QQ_COLD\n#define QQ_MALLOC\n#define QQ_UNLIKELY(x) (x)\n#endif\n")
  w(g, "typedef struct { uint8_t *ptr; uint64_t len; } qqt_str;\n")
  w(g, "#if defined(__APPLE__)\n#define QQ_SYM(s) __asm__(\"_\" s)\n#else\n#define QQ_SYM(s) __asm__(s)\n#endif\n")
+
+pkg emit_write_fd(g *CGen, library bool) uses alloc mem:
+ w(g, "static int64_t qq_write_fd(uint64_t fd,const uint8_t *p,uint64_t n){if(fd==1)fflush(stdout);else if(fd==2)fflush(stderr);if(!n)return 0;ssize_t r;\n")
+ // A library cannot rely on its host's SIGPIPE disposition. Linux executables
+ // start with write. Keep one cache line of hints for repeated descriptors.
+ // A socket can become a file on reuse, so ENOTSOCK clears its hint.
+ if library: w(g, "#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\n")
+ else: w(g, "#if defined(__linux__) && defined(MSG_NOSIGNAL)\nstruct hint{unsigned key;int sock;};static _Thread_local struct hint hints[8];struct hint *h=&hints[fd%8];unsigned key=(unsigned)fd+1;\nif(h->key!=key){h->key=key;h->sock=0;}else if(!h->sock){struct stat st;h->sock=!fstat((int)fd,&st)&&S_ISSOCK(st.st_mode)?1:-1;}\nif(h->sock>0){\n")
+ w(g, "do{r=send((int)fd,p,(size_t)n,MSG_NOSIGNAL);}while(r<0&&errno==EINTR);if(r>=0||errno!=ENOTSOCK)return(int64_t)r;\n")
+ if !library: w(g, "h->sock=-1;}\n")
+ w(g, "#endif\ndo{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);return(int64_t)r;}\n")
 
 emit_types(g *CGen) uses alloc mem:
  sm = g.sm

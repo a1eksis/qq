@@ -463,7 +463,7 @@ impl Lexer<'_> {
         );
         if (word == "max" || word == "min")
             && self.saw_ws
-            && self.paren_depth == 0
+            && (self.paren_depth == 0 || self.brace_depth > 0 && !self.saw_nl)
             && after_lhs
             && self.byte(self.i) == b'='
             && self.byte(self.i + 1) != b'='

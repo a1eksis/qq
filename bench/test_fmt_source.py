@@ -12,6 +12,22 @@ ROOT = Path(__file__).resolve().parents[1]
 LITERAL = br'f"{\"x//}\"}"'
 SOURCE = (b"/// Preserve docs.\nmain() uses alloc:\n  _ = " + LITERAL +
           b" // tail\n  _ = 0 // next\n")
+CALLBACKS = b"""call(f Fn(uint) uint) uint: f(8)
+pick(n,max uint) uint: max
+struct Pair: a,min uint
+main() uint:
+ n=1
+ hi=call(|x| { n max= pick(n max=x); n })
+ lo=call(|x| {
+  a=12
+  a min= x
+  b=a
+  min=4
+  p=Pair{b min=min}
+  p.a+p.min
+ })
+ hi*10+lo
+"""
 BARE_CR = (
     b"main() uint:\r 1\n",
     b"main() uint: 1 // tail\rbad syntax\n",
@@ -64,6 +80,17 @@ def verify(qq, qqc, cwd):
         assert source.read_bytes() == out
         source.write_bytes(b"")
         assert not run(qq, "fmt", mode, source.name)
+
+    # Parentheses suppress newlines. Keep word assignments distinct from names
+    # in calls, record literals and fresh bindings on the next physical line.
+    for mode in (None, "--canon", "--pretty", "--dense"):
+        source.write_bytes(CALLBACKS)
+        if mode:
+            formatted = run(qq, "fmt", mode, source.name)
+            source.write_bytes(formatted)
+            assert run(qq, "fmt", mode, source.name) == formatted
+        for exe in (qq, qqc):
+            run(exe, "run", "-t", "interp", source.name, status=92)
 
     # Columns use original UTF-8 byte offsets, even after a CRLF and a multibyte scalar.
     source.write_bytes("// header\r\n// π\rmain() uint: 1\n".encode())

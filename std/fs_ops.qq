@@ -223,11 +223,47 @@ _push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
  rand.fill_random(rnd[..nb]) !rand: fail io
  for i..nb { v=rnd[i]; b.push_byte(_HEX[v>>4]); b.push_byte(_HEX[v&15]) }
 
-_write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link bool,name bytes)!open|write|io uses io:
+const _ATOMIC_PREFIX=".qq.tmp."
+_atomic_name(dir str,extra uint) str.Buf uses alloc:
+ suffix byte[32]
+ b=str.buf_with_cap(dir.len+40+extra)
+ b.push(dir); b.push(_ATOMIC_PREFIX); b.push(suffix[..] as str)
+ b
+
+_begin_atomic(parent int,path str,mode uint,replace_link bool,name bytes) int!open|io uses io:
  _replaceable(_kind(parent,path),replace_link) else io
- mode=mode&0o7777
+ _open_stage(parent,name,mode&0o7777)?
+
+pkg atomic_file_impl(path str,mode uint) (int,int,uint,str.Buf)!open|io uses io alloc:
+ if !ok_path(path)||path[path.len-1]=='/': fail io
+ parent= -1; dst=path; dir=""
+ if fs_at.supported():
+  pair=fs_at.parent(path) !io: fail open
+  parent=pair.0; dst=pair.1
+ else:
+  dir=paths.sibling_prefix(path,_windows_path(path)?)
+  dir.len<path.len else io
+ names=_atomic_name(dir,dst.len)
+ fd=_begin_atomic(parent,dst,mode,false,names[..]) !open { fs_at.close(parent); fail open } !io { fs_at.close(parent); fail io }
+ split=names.len; names.push(dst)
+ (fd,parent,split,names)
+
+pkg finish_atomic(fd,parent int,names str,split uint,commit bool)!write|io uses io:
+ defer fs_at.close(parent)
+ stage=names[..split]
+ // Check the open handle before closing. A reused stage name belongs to another file.
+ if parent>=0||fs_at.windows():
+  if fs_at.same_file(fd,stage,if parent>=0: parent else: 0)!=1 { fs_at.close(fd); fail io }
+ published=false
+ defer { if !published: _discard(parent,stage) }
+ close_fd(fd as uint)==0 else write
+ if !commit: return
+ _publish(parent,stage,names[split..],false)?
+ published=true
+
+_write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link bool,name bytes)!open|write|io uses io:
  if exec_bit: mode=mode_with_exec(mode)
- fd=_open_stage(parent,name,mode)?
+ fd=_begin_atomic(parent,path,mode,replace_link,name)?
  stage=name as str
  published=false
  defer { fs_at.close(fd); if !published: _discard(parent,stage) }
@@ -239,18 +275,15 @@ _write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link bool,n
 
 pkg write_atomic_impl(path,data str,mode uint,exec_bit,replace_link bool)!open|write|io uses io alloc:
  if !ok_path(path)||path[path.len-1]=='/': fail io
- pfx=".qq.tmp."
  if fs_at.supported():
   pair=fs_at.parent(path) !io: fail open
   defer fs_at.close(pair.0)
   name byte[40]
-  for i,c in pfx: name[i]=c
+  for i,c in _ATOMIC_PREFIX: name[i]=c
   return _write_atomic_at(pair.0,pair.1,data,mode,exec_bit,replace_link,name[..])?
  dir=paths.sibling_prefix(path,_windows_path(path)?)
  dir.len<path.len else io
- suffix byte[32]
- tb=str.buf_with_cap(dir.len+pfx.len+suffix.len)
- tb.push(dir); tb.push(pfx); tb.push(suffix[..] as str)
+ tb=_atomic_name(dir,0)
  _write_atomic_at(-1,path,data,mode,exec_bit,replace_link,tb[..])?
 
 pkg temp_file_path_impl(prefix str) str.Buf!io uses io alloc:

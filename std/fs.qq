@@ -328,6 +328,28 @@ remove_all(path str)!io uses io alloc: fs_ops.remove_all_impl(path)?
 copy_file(src str,dst str)!io uses io: fs_ops.copy_file_impl(src,dst,false,0,false,true)?
 /// Atomically copies using nonzero `mode` subject to umask. `exec_bit` adds execute bits matching read permissions. Zero mode fails `io`.
 copy_file_ex(src,dst str,exec_bit bool,mode uint=0o644,replace_link bool=false)!io uses io: fs_ops.copy_file_impl(src,dst,exec_bit,mode,replace_link,false)?
+/// Streaming sibling file. Dropping it before commit discards the staged bytes.
+struct AtomicFile: _fd,_parent int, _split uint, _names str.Buf
+/// Opens an exclusive temporary sibling with nonzero permissions subject to umask. Refuses final symlinks.
+atomic_file(path str,mode uint=0o600) AtomicFile!open|io uses io alloc:
+ fd,parent,split,names=fs_ops.atomic_file_impl(path,mode)?
+ AtomicFile{_fd=fd _parent=parent _split=split _names=names}
+AtomicFile._finish(commit bool)!write|io uses io:
+ _split>0 else io
+ split=_split; _split=0
+ fs_ops.finish_atomic(_fd,_parent,_names.as_str(),split,commit)?
+/// Appends all bytes to the stage. A failed write cancels this file, including earlier writes.
+AtomicFile.write_all(data str)!write uses io:
+ _split>0 else write
+ if !io.write_all_fd(_fd,data):
+  _finish(false) !_ {}
+  fail write
+/// Closes and renames the stage. Success gives atomic visibility without a durability guarantee.
+AtomicFile.commit()!write|io uses io: _finish(true)?
+/// Discards uncommitted output and releases resources. May also be called after commit.
+AtomicFile.close() uses io alloc:
+ if _split>0: _finish(false) !_ {}
+ _names.close()
 /// Atomically replaces a regular file via an `O_EXCL` sibling (mode 0600).
 write_atomic(path,data str)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,0o600,false,false)?
 /// Creates with nonzero `mode` subject to umask. `exec_bit` adds execute bits matching read permissions. Zero mode fails `io`.

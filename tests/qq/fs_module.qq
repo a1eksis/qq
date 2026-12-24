@@ -211,3 +211,30 @@ test "fs read_exact, read_limit, temp_file_new, and copy_dir":
  f_err=false; copy_dir(src.as_str(),fdst.as_str()) !io { f_err=true }; assert(f_err)
  out_p=f"{root}/out"
  s_err=false; copy_dir(fdst.as_str(),out_p.as_str()) !io { s_err=true }; assert(s_err)
+
+test "atomic file publishes only a completed stream":
+ td=temp_dir_new("qq_atomic_")?
+ root=td.as_str(); path=f"{root}/dest"; dst=path.as_str()
+ defer { remove_all(root) !io: assert(false) }
+ write_all(dst,"old")?
+ if true:
+  abandoned=atomic_file(dst)?
+  abandoned.write_all("partial")?
+ assert(list_dir(root)?.len()==1&&read_all(dst)?.as_str()=="old")
+ a=atomic_file(dst,0o644)?
+ a.write_all("hello")?
+ a.write_all("")?
+ a.write_all("\0world")?
+ assert(read_all(dst)?.as_str()=="old")
+ a.commit()?
+ rejected=false; a.write_all("late") !write: rejected=true
+ assert(rejected&&read_all(dst)?.as_str()=="hello\0world")
+ rejected=false; a.commit() !io { rejected=true } !write: assert(false)
+ assert(rejected)
+ a.close()
+ pending=atomic_file(dst)?
+ pending.write_all("new")?
+ remove(dst)?
+ make_dir(dst)?
+ rejected=false; pending.commit() !io { rejected=true } !write: assert(false)
+ assert(rejected&&is_dir(dst)&&list_dir(root)?.len()==1)

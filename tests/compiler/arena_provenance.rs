@@ -1,4 +1,33 @@
 use crate::common::TempDir;
+use qq::check::CheckOpts;
+use qq::cli::load_and_check_opts_std;
+use std::path::PathBuf;
+
+fn std_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("std")
+}
+
+fn check_std(dir: &TempDir, src: &str) -> (bool, String) {
+    let p = dir.write("case.qq", src);
+    let sd = std_root();
+    match load_and_check_opts_std(&[p], CheckOpts::default(), Some(sd.as_path())) {
+        Ok((sm, _, diags)) => (true, diags.render_json(&sm)),
+        Err((sm, diags)) => (false, diags.render_json(&sm)),
+    }
+}
+
+#[track_caller]
+fn rejects(dir: &TempDir, name: &str, src: &str, code: &str) {
+    let (ok, json) = check_std(dir, src);
+    assert!(!ok, "{name} unexpectedly compiled");
+    assert!(json.contains(&format!("\"code\":\"{code}\"")), "{name}: expected {code}, got {json}");
+}
+
+#[track_caller]
+fn accepts(dir: &TempDir, name: &str, src: &str) {
+    let (ok, json) = check_std(dir, src);
+    assert!(ok, "{name} failed to compile: {json}");
+}
 
 #[test]
 fn arena_vec_transitive_provenance() {
@@ -23,10 +52,10 @@ fn arena_vec_transitive_provenance() {
         ("vec_extend_slice", "arr=[a.dup(\"hi\") ?? \"\"]; v=vec.new<str>(); v.extend_slice(arr[..]); s=v.get(0); a.close(); _=s.len"),
     ] {
         let src = format!("import std/mem; import std/vec\nmain() uses alloc:\n a=mem.arena_new(4096)\n {body}\n");
-        dir.rejects(name, &src, "E130");
+        rejects(&dir, name, &src, "E130");
     }
-    dir.accepts("vec_pos_before_close", "import std/mem; import std/vec\nmain() uses alloc:\n a=mem.arena_new(4096); v=vec.new<str>(); v.push(a.dup(\"hi\") ?? \"\")\n _=v.get(0).len\n if s=v.last(): _=s.len\n a.close()\n");
-    dir.accepts("vec_pos_clear_reset", "import std/mem; import std/vec\nmain() uses alloc:\n a=mem.arena_new(4096); v=vec.new<str>(); v.push(a.dup(\"hi\") ?? \"\")\n v.clear(); a.reset(); v.push(\"safe\"); _=v[0].len\n");
+    accepts(&dir, "vec_pos_before_close", "import std/mem; import std/vec\nmain() uses alloc:\n a=mem.arena_new(4096); v=vec.new<str>(); v.push(a.dup(\"hi\") ?? \"\")\n _=v.get(0).len\n if s=v.last(): _=s.len\n a.close()\n");
+    accepts(&dir, "vec_pos_clear_reset", "import std/mem; import std/vec\nmain() uses alloc:\n a=mem.arena_new(4096); v=vec.new<str>(); v.push(a.dup(\"hi\") ?? \"\")\n v.clear(); a.reset(); v.push(\"safe\"); _=v[0].len\n");
 }
 
 #[test]
@@ -46,7 +75,7 @@ fn arena_parser_and_struct_provenance() {
         ("struct_ptr_write", "import std/mem\nstruct BoxS: x str\nmain() uses alloc:\n a=mem.arena_new(4096); s=BoxS{x=\"init\"}; p=&s; p.x=a.dup(\"hi\") ?? \"\"; a.close(); _=s.x.len\n"),
         ("struct_ptr_read", "import std/mem\nstruct BoxS: x str\nmain() uses alloc:\n a=mem.arena_new(4096); s=BoxS{x=\"init\"}; p=&s; p.x=a.dup(\"hi\") ?? \"\"; a.close(); _=p.x.len\n"),
     ] {
-        dir.rejects(name, src, "E130");
+        rejects(&dir, name, src, "E130");
     }
 }
 
@@ -58,7 +87,7 @@ fn cell_view_free_constraint() {
         ("cell_str_ptr_alias", "import std/cell; import std/str\nmain() uses alloc:\n c=cell.new<str>(\"init\"); p const *cell.Cell<str>=&c; b=str.buf_from(\"dyn\"); c.set(b.as_str()); s=p.get(); b.push(\"x\"); _=s.len\n"),
         ("cell_opt_str", "import std/cell\nmain() { c=cell.new<?str>(\"a\"); if s=c.get(): _=s.len }\n"),
     ] {
-        dir.rejects(name, src, "E134");
+        rejects(&dir, name, src, "E134");
     }
-    dir.accepts("cell_int_ok", "import std/cell\nmain() { c=cell.new<int>(42); c.set(99); _=c.get() }\n");
+    accepts(&dir, "cell_int_ok", "import std/cell\nmain() { c=cell.new<int>(42); c.set(99); _=c.get() }\n");
 }

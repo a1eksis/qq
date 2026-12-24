@@ -62,6 +62,13 @@ main() int uses io alloc:
  marker = "X"
  wrote = tf.pwrite(f"{marker}", 1) !_ { return 57 }
  if wrote != 1: return 58
+ tf.pwrite_all("YZ", 2) !_ { return 93 }
+ tf.pread_exact(sample[..], 0) !_ { return 94 }
+ if (sample[..] as str) != "hXYZ": return 95
+ tf.pwrite_all("ll", 2) !_ { return 96 }
+ short = false
+ tf.pread_exact(sample[..], 15) !eof { short = true } !_ { return 97 }
+ if !short || (sample[..] as str) != "ldYZ": return 98
  after_write = tf.seek(0, fs.SEEK_CUR) !_ { return 59 }
  if after_write != pos: return 60
  empty_write = tf.pwrite("", 0) !_ { return 61 }
@@ -109,6 +116,9 @@ main() int uses io alloc:
  denied_append = false
  _ = af.pwrite("!", 0) !write { denied_append = true; 0 }
  if !denied_append: return 92
+ denied_append = false
+ af.pwrite_all("", 0) !write { denied_append = true }
+ if !denied_append: return 99
  af.close()
  whole = fs.read_limit(tp, 17) !_ { return 10 }
  if whole != "hXllo-exact-world": return 11

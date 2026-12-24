@@ -29,7 +29,7 @@ pub(super) enum ReceiverWrite { None, Scalar, Other }
 
 pub(super) struct SafetySummaries {
     pub owning: Vec<bool>, pub non_copy: Vec<bool>, pub is_ar: Vec<bool>, pub has_ar: Vec<bool>,
-    pub receiver_write: Vec<ReceiverWrite>,
+    pub receiver_write: Vec<ReceiverWrite>, pub fn_self_export: Vec<bool>,
     pub fn_ret_borrows: Vec<u64>, pub fn_ret_arena: Vec<u64>, pub fn_stores_arg: Vec<Box<[u64]>>, pub fn_stores_arena: Vec<Box<[u64]>>, pub fn_stores_global: Vec<u64>,
     pub fn_closes_arg: Vec<u64>, pub fn_closes_ptr: Vec<u64>, pub indirect_close: bool, pub fn_must_close_arg: Vec<u64>,
     pub fn_mutates_param: Vec<u64>, pub fn_arena_mut: Vec<u64>, pub fn_backing_mut: Vec<u64>,

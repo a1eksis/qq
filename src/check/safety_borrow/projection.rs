@@ -184,4 +184,166 @@ impl Checker<'_> {
             },
         }
     }
+
+    pub(in super::super) fn recv_arg_owners(&self, arena: &Arena, recv: ExprId, res: Option<&ExprRes>, sum: &SafetySummaries, sc: &SCtx, st: &State) -> OwnerPair {
+        let mut own = self.expr_owners(arena, recv, sum, sc, st);
+        let export = match res {
+            Some(ExprRes::IfaceCall { .. }) => true,
+            Some(ExprRes::MethodCall { func, .. }) => sum.fn_self_export.get(func.0 as usize).copied().unwrap_or(true),
+            _ => false,
+        };
+        if export {
+            if self.is_ty(recv, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, recv, sum, sc, st, &mut own.0); }
+            else { self.collect_place_owners(arena, recv, sum, sc, st, &mut own.0); }
+            self.collect_place_arena(arena, recv, sum, sc, st, &mut own.1);
+        }
+        own
+    }
+
+    // Distinguish methods that derive a fresh borrow of self's own storage or address from
+    // methods that only forward pre-existing view fields already tracked in receiver borrows.
+    pub(in super::super) fn compute_self_exports(&self, arena: &Arena, sum: &mut SafetySummaries) {
+        let mut cands = Vec::new();
+        for (bi, (fid, _, _, _, body)) in self.fn_bodies.iter().enumerate() {
+            let fi = fid.0 as usize;
+            let sig = &self.fns[fi];
+            if sig.recv.is_none() && sig.recv_enum.is_none() { continue; }
+            if sum.fn_stores_arg[fi].iter().skip(1).any(|&row| row & 1 != 0) && !body.is_empty() {
+                cands.push((bi, fi));
+            }
+        }
+        if cands.is_empty() { return; }
+        for _ in 0..16 {
+            let mut changed = false;
+            for &(bi, fi) in &cands {
+                if sum.fn_self_export[fi] { continue; }
+                let body = &self.fn_bodies[bi].4;
+                if self.stmts_export_self(arena, body, sum, false) {
+                    sum.fn_self_export[fi] = true;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+    }
+
+    fn stmts_export_self(&self, arena: &Arena, body: &[StmtId], sum: &SafetySummaries, in_trust: bool) -> bool {
+        body.iter().any(|&sid| match arena.get_stmt(sid).0 {
+            Stmt::Expr(e) | Stmt::With(e) | Stmt::UseBind { value: e, .. } | Stmt::Unpack { value: e, .. } => self.expr_exports_self(arena, *e, sum, in_trust),
+            Stmt::Assign { target, value, .. } => self.expr_exports_self(arena, *target, sum, in_trust) || self.expr_exports_self(arena, *value, sum, in_trust)
+                || (self.borrow_view(*value, self.expr_ty[target.0 as usize]) && self.self_place(arena, *value)),
+            Stmt::DeclVar { value: Some(e), .. } => self.expr_exports_self(arena, *e, sum, in_trust)
+                || (self.stmt_var_ty.get(&sid).is_some_and(|&t| self.borrow_view(*e, t)) && self.self_place(arena, *e)),
+            Stmt::Return(Some(e)) => self.expr_exports_self(arena, *e, sum, in_trust),
+            Stmt::Guard { cond, action } => self.expr_exports_self(arena, *cond, sum, in_trust)
+                || matches!(action, GuardAction::Return(Some(e)) if self.expr_exports_self(arena, *e, sum, in_trust)),
+            Stmt::If { cond, then_body, elifs, else_body, .. } => self.expr_exports_self(arena, *cond, sum, in_trust)
+                || self.stmts_export_self(arena, then_body, sum, in_trust)
+                || elifs.iter().any(|(_, c, b)| self.expr_exports_self(arena, *c, sum, in_trust) || self.stmts_export_self(arena, b, sum, in_trust))
+                || self.stmts_export_self(arena, else_body, sum, in_trust),
+            Stmt::While { cond, body, .. } => self.expr_exports_self(arena, *cond, sum, in_trust) || self.stmts_export_self(arena, body, sum, in_trust),
+            Stmt::ForRange { start, end, filter, body, .. } => self.expr_exports_self(arena, *start, sum, in_trust)
+                || self.expr_exports_self(arena, *end, sum, in_trust)
+                || filter.is_some_and(|e| self.expr_exports_self(arena, e, sum, in_trust))
+                || self.stmts_export_self(arena, body, sum, in_trust),
+            Stmt::ForIter { iter, filter, body, .. } => self.expr_exports_self(arena, *iter, sum, in_trust)
+                || filter.is_some_and(|e| self.expr_exports_self(arena, e, sum, in_trust))
+                || self.stmts_export_self(arena, body, sum, in_trust),
+            Stmt::Match { scrut, arms } => self.expr_exports_self(arena, *scrut, sum, in_trust)
+                || arms.iter().any(|a| self.stmts_export_self(arena, &a.body, sum, in_trust)),
+            Stmt::Defer(b) => self.stmts_export_self(arena, b, sum, in_trust),
+            Stmt::Trust { body: b, .. } => self.stmts_export_self(arena, b, sum, true),
+            _ => false,
+        })
+    }
+
+    fn self_place(&self, arena: &Arena, id: ExprId) -> bool {
+        match self.expr_res.get(&id) {
+            Some(ExprRes::SelfField(..)) => return true,
+            Some(ExprRes::Local(n)) if n == "self" => return true,
+            _ => {}
+        }
+        match arena.get_expr(id).0 {
+            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } | Expr::Cast { inner: base, .. } | Expr::Try(base) => self.self_place(arena, *base),
+            _ => false,
+        }
+    }
+
+    fn expr_exports_self(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, in_trust: bool) -> bool {
+        if in_trust && matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..)))
+            && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return true; }
+        match arena.get_expr(id).0 {
+            Expr::AddrOf(inner) => {
+                let inner_ty = self.expr_ty[inner.0 as usize];
+                let scalar_val = inner_ty != NO_TY && !is_escape_ty(&self.types, inner_ty, &mut Vec::new()) && !sum.is_owning_ty(&self.types, inner_ty);
+                (!scalar_val && self.self_place(arena, *inner)) || self.expr_exports_self(arena, *inner, sum, in_trust)
+            }
+            Expr::Field { base, name } => (name == "ptr" && self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) && self.self_place(arena, *base))
+                || self.expr_exports_self(arena, *base, sum, in_trust),
+            Expr::Slice { base, start, end } => {
+                let is_arr_or_own = self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) || sum.is_owning_expr(&self.types, &self.expr_ty, *base);
+                (is_arr_or_own && self.self_place(arena, *base))
+                    || self.expr_exports_self(arena, *base, sum, in_trust)
+                    || start.is_some_and(|e| self.expr_exports_self(arena, e, sum, in_trust))
+                    || end.is_some_and(|e| self.expr_exports_self(arena, e, sum, in_trust))
+            }
+            Expr::Unary { inner, .. } | Expr::Deref(inner) | Expr::Try(inner) => self.expr_exports_self(arena, *inner, sum, in_trust),
+            Expr::Cast { inner, .. } => (self.borrow_view(*inner, self.expr_ty[id.0 as usize]) && self.self_place(arena, *inner))
+                || self.expr_exports_self(arena, *inner, sum, in_trust),
+            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => self.expr_exports_self(arena, *lhs, sum, in_trust) || self.expr_exports_self(arena, *rhs, sum, in_trust),
+            Expr::Index { base, idx, .. } => self.expr_exports_self(arena, *base, sum, in_trust) || self.expr_exports_self(arena, *idx, sum, in_trust),
+            Expr::ArrayLit(es) | Expr::ChainedCmp { vals: es, .. } => es.iter().any(|&e| self.expr_exports_self(arena, e, sum, in_trust)),
+            Expr::StructLit { fields, .. } => fields.iter().enumerate().any(|(i, f)| {
+                (self.borrow_view(f.value, self.view_field_type(arena, id, i, f)) && self.self_place(arena, f.value))
+                    || self.expr_exports_self(arena, f.value, sum, in_trust)
+            }),
+            Expr::InList { val, items } => self.expr_exports_self(arena, *val, sum, in_trust) || items.iter().any(|&e| self.expr_exports_self(arena, e, sum, in_trust)),
+            Expr::FStr(ps) => ps.iter().any(|p| matches!(p, FPart::Expr(e, _) if self.expr_exports_self(arena, *e, sum, in_trust))),
+            Expr::IfExpr { cond, then_body, elifs, else_body, .. } => self.expr_exports_self(arena, *cond, sum, in_trust)
+                || self.stmts_export_self(arena, then_body, sum, in_trust)
+                || elifs.iter().any(|(_, c, b)| self.expr_exports_self(arena, *c, sum, in_trust) || self.stmts_export_self(arena, b, sum, in_trust))
+                || self.stmts_export_self(arena, else_body, sum, in_trust),
+            Expr::MatchExpr { scrut, arms } => self.expr_exports_self(arena, *scrut, sum, in_trust) || arms.iter().any(|a| self.stmts_export_self(arena, &a.body, sum, in_trust)),
+            Expr::Catch { inner, arms, .. } => self.expr_exports_self(arena, *inner, sum, in_trust) || arms.iter().any(|a| self.stmts_export_self(arena, &a.body, sum, in_trust)),
+            Expr::Trust { body, .. } => self.stmts_export_self(arena, body, sum, true),
+            Expr::Lambda { body, .. } => self.stmts_export_self(arena, body, sum, in_trust),
+            Expr::Call { callee, args, .. } => {
+                let res = self.expr_res.get(&id);
+                match res {
+                    Some(ExprRes::MethodCall { recv, func }) => {
+                        let fi = func.0 as usize;
+                        let ret_self = (sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi]) & 1 != 0;
+                        let exp_self = sum.fn_self_export.get(fi).copied().unwrap_or(false);
+                        let by_val = self.is_uninit_method(*func, "take") || self.is_uninit_method(*func, "take_live")
+                            || self.is_cell_method(*func, "get") || self.is_cell_method(*func, "replace")
+                            || self.pure_cursor_method(self.expr_ty[recv.0 as usize], *func);
+                        if self.self_place(arena, *recv) && ((!by_val && ret_self && (sum.is_owning_expr(&self.types, &self.expr_ty, *recv) || self.is_ty(*recv, |t| matches!(t, Ty::Ptr { .. })))) || exp_self) {
+                            return true;
+                        }
+                    }
+                    Some(ExprRes::Fn(func)) => {
+                        let fi = func.0 as usize;
+                        if (self.fns[fi].recv.is_some() || self.fns[fi].recv_enum.is_some())
+                            && ((sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi]) & 1 != 0 || sum.fn_self_export.get(fi).copied().unwrap_or(false))
+                        {
+                            return true;
+                        }
+                    }
+                    Some(ExprRes::IfaceCall { recv, .. }) if self.self_place(arena, *recv) => return true,
+                    _ => {}
+                }
+                if self.expr_exports_self(arena, *callee, sum, in_trust) { return true; }
+                let ord = self.call_arg_order.get(&id);
+                for (ai, a) in args.iter().enumerate() {
+                    let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+                    let pt = self.view_param_type(a.value, *callee, res, pi);
+                    if self.borrow_view(a.value, pt) && self.self_place(arena, a.value) { return true; }
+                    if matches!(self.expr_res.get(&a.value), Some(ExprRes::Local(n)) if n == "self") { return true; }
+                    if self.expr_exports_self(arena, a.value, sum, in_trust) { return true; }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
 }

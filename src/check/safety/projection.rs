@@ -484,10 +484,12 @@ impl Checker<'_> {
             if let Expr::Index { base, .. } = *arena.get_expr(ptr).0
                 && self.is_ty(base, |t| matches!(t, Ty::Slice { .. })) {
                 for o in self.indirect_store_targets(arena, ptr, sum, sc, st).0 { if o != v { Self::push_target(&mut out, o); } }
+            } else if self.is_ty(ptr, |t| matches!(t, Ty::Slice { is_const: false, .. })) && self.is_ty(Self::store_base(arena, ptr), |t| matches!(t, Ty::Slice { .. })) {
+                Self::push_direct_borrows(st, v, &mut out);
             }
             return out;
         }
-        if writable || matches!(arena.get_expr(ptr).0, Expr::Index { .. } | Expr::Deref(_)) {
+        if writable || matches!(arena.get_expr(ptr).0, Expr::Index { .. } | Expr::Deref(_)) || self.is_ty(ptr, |t| matches!(t, Ty::Slice { is_const: false, .. })) {
             for o in self.expr_owners(arena, ptr, sum, sc, st).0 { Self::push_target(&mut out, o); }
         }
         out

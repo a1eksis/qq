@@ -201,3 +201,146 @@ pkg warn_unclosed_range(sc *SCtx, st *State, s, e uint) uses alloc mem io:
    if safety_util.set_has_add(&sc.seen_e131, k):
     msg = trust { pool.join3(&sc.sm.ctx.sp, "owning variable '", lname(sc, it.lid), "' may leak without calling '.close()'") }
     safety_util.emit_warn_e131(sc.sm.ctx, it.fi, it.ln, it.col, msg)
+
+_self_place(sm *Sema, id uint) bool:
+ cur = id
+ while cur != NO && cur < sm.ctx.exprs.len:
+  rk = sm.einfo[cur].rk
+  if rk == RK_SELF_FIELD || rk == RK_SELF: return true
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k in EK_FIELD, EK_INDEX, EK_SLICE, EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return false
+ false
+
+_expr_exports_self(sm *Sema, sum *safety_sum.SafetySum, id uint, in_trust bool) bool:
+ if id == NO || id >= sm.ctx.exprs.len: return false
+ ei = sm.einfo[id]
+ if in_trust && ei.rk == RK_SELF_FIELD && sm.is_ptr(ei.ty): return true
+ ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
+ if k == EK_ADDROF:
+  it = sm.einfo[ex.a].ty
+  sv = it != NO && !safety_util.is_escape_ty0(sm, it) && !sum.is_owning_ty(sm, it)
+  return (!sv && _self_place(sm, ex.a)) || _expr_exports_self(sm, sum, ex.a, in_trust)
+ if k == EK_FIELD:
+  bt = sm.einfo[ex.a].ty
+  return (ex.s == "ptr" && bt != NO && sm.tys[bt].kind == K_ARRAY && _self_place(sm, ex.a)) || _expr_exports_self(sm, sum, ex.a, in_trust)
+ if k == EK_SLICE:
+  bt = sm.einfo[ex.a].ty
+  ao = (bt != NO && sm.tys[bt].kind == K_ARRAY) || sum.is_owning_expr(sm, ex.a)
+  return (ao && _self_place(sm, ex.a)) || _expr_exports_self(sm, sum, ex.a, in_trust) || _expr_exports_self(sm, sum, ex.b, in_trust) || _expr_exports_self(sm, sum, ex.c, in_trust)
+ if k in EK_DEREF, EK_TRY: return _expr_exports_self(sm, sum, ex.a, in_trust)
+ if k == EK_UNARY: return _expr_exports_self(sm, sum, ex.b, in_trust)
+ if k == EK_CAST: return (view_coerce.borrow_view(sm, ex.b, ei.ty) && _self_place(sm, ex.b)) || _expr_exports_self(sm, sum, ex.b, in_trust)
+ if k == EK_BINARY: return _expr_exports_self(sm, sum, ex.b, in_trust) || _expr_exports_self(sm, sum, ex.c, in_trust)
+ if k in EK_INDEX, EK_COALESCE: return _expr_exports_self(sm, sum, ex.a, in_trust) || _expr_exports_self(sm, sum, ex.b, in_trust)
+ if k in EK_ARRAY, EK_CHAINED:
+  for i..ex.b { if _expr_exports_self(sm, sum, ctx.ids[ex.a + i], in_trust): return true }
+  return false
+ if k == EK_STRUCT:
+  for i..ex.c:
+   lv = ctx.lfields[ex.b + i].val
+   if (view_coerce.borrow_view(sm, lv, view_coerce.view_field_type(sm, id, i, lv)) && _self_place(sm, lv)) || _expr_exports_self(sm, sum, lv, in_trust): return true
+  return false
+ if k == EK_IN:
+  if _expr_exports_self(sm, sum, ex.a, in_trust): return true
+  for i..ex.c { if _expr_exports_self(sm, sum, ctx.ids[ex.b + i], in_trust): return true }
+  return false
+ if k == EK_FSTR:
+  for i..ex.c { if _expr_exports_self(sm, sum, ctx.ids[ex.a + i], in_trust): return true }
+  return false
+ if k == EK_IF:
+  d = &ctx.ifs[ex.a]
+  if _expr_exports_self(sm, sum, d.cond, in_trust) || _stmts_export_self(sm, sum, d.th_s, d.th_n, in_trust) || _stmts_export_self(sm, sum, d.eb_s, d.eb_n, in_trust): return true
+  for i..d.el_n { el = &ctx.elifs[d.el_s + i]; if _expr_exports_self(sm, sum, el.cond, in_trust) || _stmts_export_self(sm, sum, el.b_s, el.b_n, in_trust): return true }
+  return false
+ if k == EK_MATCH:
+  if _expr_exports_self(sm, sum, ex.a, in_trust): return true
+  for i..ex.c { ar = &ctx.arms[ex.b + i]; if _stmts_export_self(sm, sum, ar.b_s, ar.b_n, in_trust): return true }
+  return false
+ if k == EK_CATCH:
+  if _expr_exports_self(sm, sum, ex.a, in_trust): return true
+  for i..ex.c { ca = &ctx.carms[ex.b + i]; if _stmts_export_self(sm, sum, ca.b_s, ca.b_n, in_trust): return true }
+  return false
+ if k == EK_TRUST: return _stmts_export_self(sm, sum, ex.a, ex.b, true)
+ if k == EK_LAMBDA: return _stmts_export_self(sm, sum, ex.c, ex.d, in_trust)
+ if k == EK_CALL:
+  cei = sm.einfo[ex.a]; rk = cei.rk
+  if rk == RK_METHOD:
+   fi = cei.r1; ret_s = ((sum.ret_b[fi] | sum.ret_a[fi]) & 1) != 0; exp_s = fi < sum.self_export.len && sum.self_export[fi] != 0
+   if cei.r2 != 0 { if ret_s || exp_s: return true }
+   else:
+    rv = ctx.exprs[ex.a].a
+    bv = safety_flags.is_uninit_method(sm, fi, "take") || safety_flags.is_uninit_method(sm, fi, "take_live") || safety_flags.is_cell_method(sm, fi, "get") || safety_flags.is_cell_method(sm, fi, "replace") || safety_cursor.pure_cursor_method(sm, sm.einfo[rv].ty, fi)
+    if _self_place(sm, rv) && ((!bv && ret_s && (sum.is_owning_expr(sm, rv) || sm.is_ptr(sm.einfo[rv].ty))) || exp_s): return true
+  elif rk == RK_FN:
+   fi = cei.r1
+   if sm.fns[fi].recv != NO && (((sum.ret_b[fi] | sum.ret_a[fi]) & 1) != 0 || (fi < sum.self_export.len && sum.self_export[fi] != 0)): return true
+  elif rk == RK_IFACE_CALL && _self_place(sm, ctx.exprs[ex.a].a): return true
+  if _expr_exports_self(sm, sum, ex.a, in_trust): return true
+  for ai..ex.ival:
+   av = ctx.cargs[ex.d + ai].val; pi = safety_util.arg_to_param(sm, id, ai)
+   if sm.einfo[id].rk != RK_PUSH_FSTR && view_coerce.borrow_view(sm, av, view_coerce.view_param_type(sm, av, ex.a, pi)) && _self_place(sm, av): return true
+   if sm.einfo[av].rk == RK_SELF: return true
+   if _expr_exports_self(sm, sum, av, in_trust): return true
+  return false
+ false
+
+_stmts_export_self(sm *Sema, sum *safety_sum.SafetySum, s, n uint, in_trust bool) bool:
+ ctx = sm.ctx
+ for i..n:
+  sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind
+  if k in SK_EXPR, SK_WITH, SK_USE, SK_RETURN:
+   if _expr_exports_self(sm, sum, st.a, in_trust): return true
+  elif k == SK_UNPACK:
+   if _expr_exports_self(sm, sum, st.c, in_trust): return true
+  elif k == SK_DECL:
+   if st.b != NO && (_expr_exports_self(sm, sum, st.b, in_trust) || (view_coerce.borrow_view(sm, st.b, sm.sinfo[sid].var_ty) && _self_place(sm, st.b))): return true
+  elif k == SK_ASSIGN:
+   if _expr_exports_self(sm, sum, st.a, in_trust) || _expr_exports_self(sm, sum, st.c, in_trust) || (view_coerce.borrow_view(sm, st.c, sm.einfo[st.a].ty) && _self_place(sm, st.c)): return true
+  elif k == SK_GUARD:
+   if _expr_exports_self(sm, sum, st.a, in_trust) || (st.b == GK_RETURN && _expr_exports_self(sm, sum, st.c, in_trust)): return true
+  elif k == SK_IF:
+   d = &ctx.ifs[st.a]
+   if _expr_exports_self(sm, sum, d.cond, in_trust) || _stmts_export_self(sm, sum, d.th_s, d.th_n, in_trust) || _stmts_export_self(sm, sum, d.eb_s, d.eb_n, in_trust): return true
+   for j..d.el_n { el = &ctx.elifs[d.el_s + j]; if _expr_exports_self(sm, sum, el.cond, in_trust) || _stmts_export_self(sm, sum, el.b_s, el.b_n, in_trust): return true }
+  elif k == SK_WHILE:
+   if _expr_exports_self(sm, sum, st.a, in_trust) || _stmts_export_self(sm, sum, st.b, st.c, in_trust): return true
+  elif k == SK_FOR_RANGE:
+   if _expr_exports_self(sm, sum, st.a, in_trust) || _expr_exports_self(sm, sum, st.b, in_trust) || (st.filter != NO && _expr_exports_self(sm, sum, st.filter, in_trust)) || _stmts_export_self(sm, sum, st.c, st.d, in_trust): return true
+  elif k == SK_FOR_ITER:
+   if _expr_exports_self(sm, sum, st.a, in_trust) || (st.b != NO && _expr_exports_self(sm, sum, st.b, in_trust)) || _stmts_export_self(sm, sum, st.c, st.d, in_trust): return true
+  elif k == SK_MATCH:
+   if _expr_exports_self(sm, sum, st.a, in_trust): return true
+   for j..st.c { ar = &ctx.arms[st.b + j]; if _stmts_export_self(sm, sum, ar.b_s, ar.b_n, in_trust): return true }
+  elif k == SK_DEFER:
+   if _stmts_export_self(sm, sum, st.a, st.b, in_trust): return true
+  elif k == SK_TRUST:
+   if _stmts_export_self(sm, sum, st.a, st.b, true): return true
+ false
+
+pkg fn_exports_self(sm *Sema, sum *safety_sum.SafetySum, fi uint) bool:
+ f = &sm.fns[fi]
+ if f.recv == NO || f.body_n == 0: return false
+ sp = sum.stores.spans[fi]
+ has_out = false
+ for d in 1..sp.n: if (sum.stores.rows[sp.start + d] & 1) != 0 { has_out = true; break }
+ has_out && _stmts_export_self(sm, sum, f.body_s, f.body_n, false)
+
+// Distinguish methods that derive a fresh borrow of self's own storage or address from
+// methods that only forward pre-existing view fields already tracked in receiver borrows.
+pkg compute_self_exports(sm *Sema, sum *safety_sum.SafetySum) uses alloc:
+ use cands = vec.new<uint>()
+ for fi..sm.fns.len:
+  f = &sm.fns[fi]
+  if f.recv == NO || f.body_n == 0: continue
+  sp = sum.stores.spans[fi]
+  for d in 1..sp.n: if (sum.stores.rows[sp.start + d] & 1) != 0 { cands.push(fi); break }
+ if cands.len == 0: return
+ for _p..16:
+  chg = false
+  for fi in cands:
+   if sum.self_export[fi] != 0: continue
+   f = &sm.fns[fi]
+   if _stmts_export_self(sm, sum, f.body_s, f.body_n, false) { sum.self_export[fi] = 1; chg = true }
+  if !chg: break

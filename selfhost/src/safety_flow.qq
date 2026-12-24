@@ -5,7 +5,7 @@ empty_sum() SafetySum uses alloc mem:
  SafetySum{fnptr_glob=map.u64_new() fnptr_env=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new() self_stores=safety_self_store.self_store_new() intra=safety_intra.intra_sum_new()}
 
 clear_sum(s *SafetySum):
- s.owning.clear(); s.non_copy.clear(); s.is_ar.clear(); s.has_ar.clear(); s.mut_self.clear()
+ s.owning.clear(); s.non_copy.clear(); s.is_ar.clear(); s.has_ar.clear(); s.mut_self.clear(); s.self_export.clear()
  s.rebound.clear(); s.ret_b.clear(); s.ret_a.clear(); s.stores_global.clear()
  s.closes_arg.clear(); s.must_closes_arg.clear(); s.closes_ptr.clear()
  s.mut_param.clear(); s.arena_mut.clear(); s.backing_mut.clear()
@@ -45,7 +45,7 @@ extend_helpers(sm *Sema, out *SafetySum) uses alloc mem:
  if out.iface_cl.len < sm.imethods.len { out.iface_cl.grow_zeros(sm.imethods.len); out.iface_sg.grow_zeros(sm.imethods.len) }
  if out.ret_b.len >= nf: return
  from = out.ret_b.len
- out.mut_self.grow_zeros(nf); out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
+ out.mut_self.grow_zeros(nf); out.self_export.grow_zeros(nf); out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
  out.stores_global.grow_zeros(nf); out.closes_arg.grow_zeros(nf); out.must_closes_arg.grow_zeros(nf)
  out.closes_ptr.grow_zeros(nf); out.mut_param.grow_zeros(nf); out.arena_mut.grow_zeros(nf); out.backing_mut.grow_zeros(nf)
  out.stores.spans.grow_fill(nf, safety_store.Span{}); out.stores_a.spans.grow_fill(nf, safety_store.Span{}); out.stores_only_a.spans.grow_fill(nf, safety_store.Span{})
@@ -111,7 +111,7 @@ compute_summaries_into(fc *chk.FnCtx, from uint, out *SafetySum) uses alloc mem:
  clear_sum(out)
  sm = fc.sm; ns = sm.structs.len; ne = sm.enums.len; nf = sm.fns.len
  out.owning.reserve(ns + ne); out.non_copy.grow_zeros(sm.tys.len)
- out.is_ar.grow_zeros(ns); out.has_ar.grow_zeros(ns); out.mut_self.grow_zeros(nf)
+ out.is_ar.grow_zeros(ns); out.has_ar.grow_zeros(ns); out.mut_self.grow_zeros(nf); out.self_export.grow_zeros(nf)
  out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
  out.stores.spans.grow_fill(nf, safety_store.Span{}); out.stores_a.spans.grow_fill(nf, safety_store.Span{})
  out.stores_only_a.spans.grow_fill(nf, safety_store.Span{}); out.indirect.spans.grow_fill(sm.imethods.len + sm.tys.len, safety_store.Span{})
@@ -125,7 +125,8 @@ compute_summaries_into(fc *chk.FnCtx, from uint, out *SafetySum) uses alloc mem:
  ord = vec.zeros<uint>(nf); todo = vec.zeros<byte>(nf)
  call_graph.topo_order(&fc.cg_head, &fc.cg_edges, &ord, &todo)
  use er = vec.with_cap<byte>(nf); use fpc = safety_arena.init_fnptr_cache(sm)
- if !_flow_fp(fc, out, from, &ord, &todo, &er, &fpc): fc.flow_failed = true
+ if !_flow_fp(fc, out, from, &ord, &todo, &er, &fpc) { fc.flow_failed = true; for fi..nf: out.self_export[fi] = 1 }
+ else: safety_view.compute_self_exports(sm, out)
  drop_must.compute_must_closes(sm, out, &fc.cg_head, &fc.cg_edges, &ord, &todo)
  safety_arena.compute_iface_summaries(sm, out)
  safety_self_store.compute(fc, &fpc, out, &ord)

@@ -144,11 +144,7 @@ impl Checker<'_> {
             && if bytes { self.byte_return(a, func) } else { self.cursor_record(sum, recv, func) }
     }
 
-    // Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
-    pub(in super::super) fn pure_cursor_recv(&self, a: &Arena, recv: ExprId, func: FnId, _sum: &SafetySummaries, sc: &SCtx) -> bool {
-        let Some(v) = self.local_root_vid(a, recv, sc) else { return false };
-        if sc.params.get(&v) == Some(&true) { return false; }
-        let rt = self.expr_ty[recv.0 as usize];
+    pub(in super::super) fn pure_cursor_method(&self, rt: TyId, func: FnId) -> bool {
         let Ty::Struct(sid) = *self.types.get(rt) else { return false };
         let si = &self.types.structs[sid.0 as usize];
         let (sm, fnm) = (super::super::safety_util::std_short_name(self.mod_meta(), si.module), self.fns[func.0 as usize].name.as_str());
@@ -160,6 +156,12 @@ impl Checker<'_> {
             || (sm == Some("map_iter") && fnm == "next" && (si.name == "StrMapIter" || si.generic_origin.as_ref().is_some_and(|o| matches!(o.1.as_str(), "MapIter" | "MapRefIter" | "MapIntoIter"))))
             || (sm == Some("str") && fnm == "next" && matches!(si.name.as_str(), "Lines" | "SplitByte" | "Split"))
             || (sm == Some("json") && fnm == "next" && matches!(si.name.as_str(), "ObjIter" | "ArrIter"))
+    }
+
+    // Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
+    pub(in super::super) fn pure_cursor_recv(&self, a: &Arena, recv: ExprId, func: FnId, _sum: &SafetySummaries, sc: &SCtx) -> bool {
+        self.local_root_vid(a, recv, sc).is_some_and(|v| sc.params.get(&v) != Some(&true))
+            && self.pure_cursor_method(self.expr_ty[recv.0 as usize], func)
     }
 
     pub(in super::super) fn immutable_view(&self, ty: TyId) -> bool {

@@ -151,13 +151,9 @@ view(sc *SCtx,id,own uint) bool uses alloc:
  if !safety_field.cursor_row(sm,base.ty) || sum.is_owning_ty(sm,base.ty): return false
  safety_field.cursor_row(sm,result) && !sum.is_owning_ty(sm,result)
 
-// Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
-pure_cursor_recv(sc *SCtx,recv,fid uint) bool:
- sm=sc.sm; e=sm.einfo[recv]
- rvid=local_root_vid(sm,recv)
- if rvid==NO || e.ty==NO || sm.tys[e.ty].kind!=K_STRUCT: return false
- if rvid<sc.is_param.len && sc.is_param[rvid]==2: return false
- si=sm.structs[sm.tys[e.ty].a]; smod=safety_util.std_short_name(sm.ctx,si.module); fnm=sm.fns[fid].name
+pure_cursor_method(sm *Sema,ty,fid uint) bool:
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[ty].a]; smod=safety_util.std_short_name(sm.ctx,si.module); fnm=sm.fns[fid].name
  if smod=="map" && (((fnm in "clone","entries","into_entries","into_iter") && (si.name=="StrMap" || (si.is_mono && si.orig_name=="Map"))) || (fnm=="get" && si.is_mono && si.orig_name=="Map")): return true
  if smod=="owned_map" && si.is_mono && ((si.orig_name=="OwnedStrMap" && (fnm in "clone","into_entries","into_iter")) || (si.orig_name=="IntoIter" && fnm=="next")): return true
  if smod=="vec" && (((fnm in "into_iter","take","get","last","pop","swap_remove") && si.is_mono && si.orig_name=="Vec") || (fnm=="next" && si.is_mono && si.orig_name=="VecIntoIter")): return true
@@ -165,6 +161,12 @@ pure_cursor_recv(sc *SCtx,recv,fid uint) bool:
  if smod=="map_iter" && fnm=="next" && (si.name=="StrMapIter" || (si.is_mono && (si.orig_name in "MapIter","MapRefIter","MapIntoIter"))): return true
  if smod=="json" && fnm=="next" && (si.name in "ObjIter","ArrIter"): return true
  smod=="str" && fnm=="next" && (si.name in "Lines","SplitByte","Split")
+
+// Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
+pure_cursor_recv(sc *SCtx,recv,fid uint) bool:
+ sm=sc.sm; rvid=local_root_vid(sm,recv)
+ if rvid==NO || (rvid<sc.is_param.len && sc.is_param[rvid]==2): return false
+ pure_cursor_method(sm,sm.einfo[recv].ty,fid)
 
 _clean_view(st *State,v uint) bool:
  if v>=st.flags.len || (st.flags[v]&(FL_ALIAS|FL_RD|FL_STORED))!=0: return false

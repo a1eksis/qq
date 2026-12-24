@@ -235,12 +235,16 @@ can_skip_e130(sm *Sema, id uint) bool:
   d++
  false
 
-_save_owners(sc *SCtx, st *State, av uint, view bool=false) uses alloc:
+_save_owners(sc *SCtx, st *State, av uint, view bool=false, recv_export bool=false) uses alloc:
  sm=sc.sm; ak=sm.ctx.exprs[av].kind
  avt = sm.einfo[av].ty
- if view || (ak > EK_NONE && avt < sm.ty_flags.len && (sm.ty_flags[avt] & 1) != 0):
+ if view || recv_export || (ak > EK_NONE && avt < sm.ty_flags.len && (sm.ty_flags[avt] & 1) != 0):
   safety_borrow.scratch_owners(sc, av, st); ow=sc.tmp_own
   if view: safety_borrow.collect_place_owners(sc,av,st,&ow.b)
+  if recv_export:
+   if sm.is_ptr(avt): safety_borrow.collect_deref_owners(sc,av,st,&ow.b)
+   else: safety_borrow.collect_place_owners(sc,av,st,&ow.b)
+   safety_borrow.collect_place_arena(sc,av,st,&ow.a)
   sc.c_obs.push(sc.c_bp.len); sc.c_obn.push(ow.b.len); for k..ow.b.len { sc.c_bp.push(ow.b[k]) }
   sc.c_oas.push(sc.c_ap.len); sc.c_oan.push(ow.a.len); for k..ow.a.len { sc.c_ap.push(ow.a[k]) }
  else { sc.c_obs.push(0); sc.c_obn.push(0); sc.c_oas.push(0); sc.c_oan.push(0) }
@@ -369,7 +373,8 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
   if need_own: _save_owners(sc,st,av,view)
  sc.idx_own.len=mark
  // Snapshot the receiver's inputs after the explicit operands, before any stores.
- if (need_own && rk == RK_IFACE_CALL) || (outputs && rk == RK_METHOD && r2 == 0): _save_owners(sc,st,ce_a)
+ if (need_own && rk == RK_IFACE_CALL) || (outputs && rk == RK_METHOD && r2 == 0):
+  _save_owners(sc,st,ce_a,false,rk == RK_IFACE_CALL || (r1 < sc.sum.self_export.len && sc.sum.self_export[r1] != 0))
  drop_live.end_late(sc, id, pm, cm, st)
  key = id | (1 << 30); ret = false
  if sc.dl.active: drop_live.arm_call_args(sc, id, rk, r1, ea, ed, eival, st)

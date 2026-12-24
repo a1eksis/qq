@@ -337,7 +337,7 @@ impl Checker<'_> {
         }
         sc.index_roots.truncate(mark.0); sc.auto.callback = mark.1;
         if let Some(recv) = extra_recv && !args.is_empty() {
-            arg_owns.push(self.expr_owners(arena, recv, sum, sc, st));
+            arg_owns.push(self.recv_arg_owners(arena, recv, res.as_ref(), sum, sc, st));
         }
         self.finish_receiver(arena, guard, sum, sc, st);
         let key = id.0 | (1 << 30);

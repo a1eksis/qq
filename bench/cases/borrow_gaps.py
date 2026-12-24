@@ -853,4 +853,131 @@ main():
  a byte[8]
  _=bytes.copy_slice(a[1..],a[..])
 """, selfhost_strict=True),
+
+    # Value-receiver methods that export self's own storage pin the receiver across mutation and scope exit.
+    Case("val_recv_export_str_uaf_e130", "temporal", "check", "err:E130", """import std/str
+struct W: b str.Buf
+W.export_str(out *str): *out = b.as_str()
+main() uses alloc:
+ w = W{b=str.buf_from("hello_world_0123456789")}
+ saved = "lit"
+ w.export_str(&saved)
+ w.b.clear()
+ for _..24: w.b.push("ZZZZZZZZZZZZZZZZ")
+ _ = saved[0]
+""", selfhost_strict=True),
+
+    Case("val_recv_method_cb_uaf_e130", "temporal", "check", "err:E130", """import std/str
+struct W: b str.Buf
+W.with_str(f Fn(str)): f(b.as_str())
+main() uses alloc:
+ w = W{b=str.buf_from("hello_world_0123456789")}
+ saved = "lit"
+ w.with_str(|s| { saved = s })
+ w.b.clear()
+ for _..24: w.b.push("ZZZZZZZZZZZZZZZZ")
+ _ = saved[0]
+""", selfhost_strict=True),
+
+    Case("val_recv_box_scope_uaf_e130", "temporal", "check", "err:E130", """import std/box
+import std/str
+struct W: bx box.Box<str.Buf>
+W.with_str(f Fn(str)): f(bx.as_ref().as_str())
+main() uses alloc:
+ saved = "lit"
+ if true:
+  w = W{bx=box.new(str.buf_from("hello_box_wrapper_0123456789"))}
+  w.with_str(|s| { saved = s })
+ _ = saved[0]
+""", selfhost_strict=True),
+
+    Case("val_recv_vec_find_sort_cb_uaf_e130", "temporal", "check", "err:E130", """import std/str
+import std/vec
+f_find() uses alloc:
+ v = vec.new<str.Buf>()
+ v.push(str.buf_from("hello_vec_find_by_0123456789"))
+ saved = "lit"
+ _ = v.find_by(|e const *str.Buf| { saved = e.as_str(); true })
+ v.clear()
+ _ = saved[0]
+f_sort() uses alloc:
+ v = vec.new<str.Buf>()
+ v.push(str.buf_from("hello_vec_sort_by_0123456789"))
+ v.push(str.buf_from("second_element_0123456789"))
+ saved = "lit"
+ v.sort_by_key(|e const *str.Buf| { saved = e.as_str(); e.len })
+ v.clear()
+ _ = saved[0]
+""", min_count=2, selfhost_strict=True),
+
+    Case("val_recv_sharedlock_mutate_uaf_e130", "temporal", "check", "err:E130", """import std/par
+import std/str
+f_str() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello_shared_lock_0123456789"))
+ saved = "lit"
+ lk.mutate(|b *str.Buf| { saved = b.as_str() })
+ lk.set(str.buf_from("replacement_payload_0123456789"))
+ _ = saved[0]
+f_ptr() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello_shared_lock_0123456789"))
+ p ?*str.Buf = none
+ lk.mutate(|b *str.Buf| { p = b })
+ lk.close()
+ if bp = p: _ = bp.as_str()[0]
+""", min_count=2, selfhost_strict=True),
+
+    Case("val_recv_helper_self_forward_uaf_e130", "temporal", "check", "err:E130", """import std/str
+struct W: b str.Buf
+W.with_via_fn(f Fn(str)): helper(self, f)
+helper(w const *W, f Fn(str)): f(w.b.as_str())
+main() uses alloc:
+ w = W{b=str.buf_from("hello_world_0123456789")}
+ saved = "lit"
+ w.with_via_fn(|s| { saved = s })
+ w.b.clear()
+ for _..24: w.b.push("ZZZZZZZZZZZZZZZZ")
+ _ = saved[0]
+""", selfhost_strict=True),
+
+    Case("val_recv_view_field_forward_ok", "temporal", "check", "pass", """import std/str
+struct ViewCursor: text str, pos uint
+ViewCursor.step(out *str) bool:
+ if pos >= text.len: return false
+ *out = text[pos..pos + 1]
+ pos += 1
+ true
+main() uses alloc:
+ b = str.buf_from("abcd")
+ cur = ViewCursor{text=b.as_str() pos=0}
+ ch = ""
+ while cur.step(&ch):
+  _ = ch.len
+""", selfhost_strict=True),
+
+    # Stores into a slice or subslice argument propagate borrowed origins to the backing container.
+    Case("slice_arg_helper_arena_store_e130", "temporal", "check", "err:E130", """import std/mem
+import std/vec
+save(dst []str, value str): dst[0] = value
+forward(dst []str, value str): save(dst, value)
+main() uses alloc:
+ a = mem.arena_new(256)
+ v = vec.from(["a", "b"])
+ s = v.as_slice()
+ forward(s[1..], a.dup("hi") ?? "")
+ a.reset()
+ _ = v[1].len
+""", selfhost_strict=True),
+
+    Case("slice_arg_helper_arena_param_store_e130", "temporal", "check", "err:E130", """import std/mem
+import std/vec
+save(dst []str, a *mem.Arena) uses alloc:
+ if value = a.dup("hi"): dst[0] = value
+main() uses alloc:
+ a = mem.arena_new(256)
+ v = vec.from(["a", "b"])
+ s = v.as_slice()
+ save(s[1..], &a)
+ a.reset()
+ _ = v[1].len
+""", selfhost_strict=True),
 ]

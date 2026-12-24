@@ -218,7 +218,7 @@ impl Checker<'_> {
         let indirect_close = cl_p.iter().zip(&self.fns).any(|(&bits, f)| bits & 1 != 0 && f.name == "close");
         let mut sum = SafetySummaries {
             indirect_close,
-            owning, non_copy, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
+            owning, non_copy, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_self_export: vec![!conv_f; nf], fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
             fn_stores_arg: st_m, fn_stores_arena: st_ao, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
             fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
             globals: Default::default(), self_stores: Default::default(), intra: Default::default(),
@@ -226,6 +226,7 @@ impl Checker<'_> {
         if conv_f {
             self.compute_must_close_args(arena, &mut sum);
             self.classify_receivers(arena, &mut sum);
+            self.compute_self_exports(arena, &mut sum);
         }
         sum.globals = self.compute_global_summaries(arena, &sum, &esc_ret);
         sum.self_stores = self.compute_self_store_summaries(arena, &sum);

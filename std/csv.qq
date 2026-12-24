@@ -103,29 +103,25 @@ Reader._check_nul(lo,hi uint)!badquote:
   hi<=end else badquote
   _nul_lim=end as word
 
-Reader._read_quoted(pool *str.Buf) _Cell!badquote uses alloc:
- p=pos+1; n=src.len; po=pool.len
+Reader._read_quoted(pool *str.Buf) (_Cell,bool)!badquote uses alloc:
+ p=pos+1; po=pool.len
  while str.index_of_byte(src[p..],'"') as rel:
   q=p+rel
   if q>_nul_lim: _check_nul(p,q)?
-  if q+1<n&&src[q+1]=='"':
-   if p==q: pool.push_byte('"') else: pool.push(src[p..q+1])
-   p=q+2
-  else:
-   pos=q+1
-   if pool.len!=po:
-    if q>p: pool.push(src[p..q])
-    return _Cell{tag_off=_POOL_BIT|po len=pool.len-po}
-   return _Cell{tag_off=p len=q-p}
- fail badquote
-
-_end_quoted(src str,pos *uint,delim byte) uint!badquote:
- p=*pos; n=src.len
- if p==n: return 0
- c=src[p]
- if c==delim { *pos=p+1; return 1 }
- if c=='\n' { *pos=p+1; return 0 }
- if c=='\r'&&p+1<n&&src[p+1]=='\n' { *pos=p+2; return 0 }
+  // Inspect the next byte once for a doubled quote, delimiter or line ending.
+  after=q+1; more=false
+  if after<src.len:
+   c=src[after]; after++
+   if c=='"':
+    if p==q: pool.push_byte('"') else: pool.push(src[p..q+1])
+    p=after; continue
+   if c==delim: more=true
+   elif c=='\r'&&after<src.len&&src[after]=='\n': after++
+   elif c!='\n': fail badquote
+  pos=after
+  if pool.len==po: return (_Cell{tag_off=p len=q-p},more)
+  if q>p: pool.push(src[p..q])
+  return (_Cell{tag_off=_POOL_BIT|po len=pool.len-po},more)
  fail badquote
 
 Reader._no_quote_until(raw_end uint) bool:
@@ -188,8 +184,8 @@ Reader._parse_row<L>(cells *vec.Vec<_Cell>,pool *str.Buf,cols L)!badquote|limit 
  while true:
   if L.size>0: cells.len<cols.cap else limit
   if pos<n&&src[pos]=='"':
-   cells.push(_read_quoted(pool)?)
-   if _end_quoted(src,&pos,d)?==0: break
+   cell,more=_read_quoted(pool)?
+   cells.push(cell); if !more: break
   else:
    i=pos
    while i<n:
@@ -227,28 +223,31 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
  if pos>=n:
   if trailing { trailing=false; return Field{val="" end_row=true} }
   return none
- if src[pos]=='"':
-  cell=_read_quoted(scratch) !badquote { pos=n; trailing=false; fail badquote }
-  more=_end_quoted(src,&pos,d) !badquote { pos=n; trailing=false; fail badquote }
-  trailing=more!=0
-  return Field{val=_cell_at(src,scratch,cell) end_row=more==0}
- st=pos; i=st
- if src[i]==d||src[i]=='\n':
-  pos=i+1;trailing=src[i]==d;return Field{val="" end_row=!trailing}
- if n-i>=2&&src[i]>'"'&&(src[i+1]==d||src[i+1]=='\n'):
-  pos=i+2;trailing=src[i+1]==d;return Field{val=src[i..i+1] end_row=!trailing}
+ st=pos; i=st; first=src[i]
+ if first==d||first=='\n' { pos=i+1; trailing=first==d; return Field{val="" end_row=!trailing} }
+ if first>'"'&&n-i>=2&&(src[i+1]==d||src[i+1]=='\n'):
+  pos=i+2; trailing=src[i+1]==d; return Field{val=src[i..i+1] end_row=!trailing}
+ if first=='"':
+  cell,more=_read_quoted(scratch) !badquote { pos=n; trailing=false; fail badquote }
+  trailing=more
+  return Field{val=_cell_at(src,scratch,cell) end_row=!more}
+ pat=(d as uint)*_ONES
  while i<n:
-  c=src[i]
-  if c==d:
-   pos=i+1;trailing=true;return Field{val=src[st..i] end_row=false}
-  if c=='\n':
-   end=if i>st&&src[i-1]=='\r': i-1 else: i
-   pos=i+1;trailing=false;return Field{val=src[st..end] end_row=true}
-  if c=='\r'&&(i+1>=n||src[i+1]!='\n') { pos=n; trailing=false; fail badquote }
-  if c==0 { pos=n; trailing=false; fail badquote }
-  if c=='"' { pos=n; trailing=false; fail badquote }
+  c byte
+  if n-i>=8:
+   // Skip only to the first delimiter, quote, CR, LF or NUL. Later hits may be spurious.
+   x=str_scan.u64_at(src,i)
+   m=(_hit(x^pat)|_hit(x^(_ONES*'"'))|_hit(x^(_ONES*'\r'))|_hit(x^(_ONES*'\n'))|_hit(x))&(_ONES<<7)
+   if m==0 { i+=8; continue }
+   lane=ctz(m)>>3; i+=lane; c=(x>>(lane<<3)) as byte
+  else: c=src[i]
+  if c==d { pos=i+1; trailing=true; return Field{val=src[st..i] end_row=false} }
+  if c<='"':
+   if c=='\n' { pos=i+1; trailing=false; return Field{val=src[st..i] end_row=true} }
+   if c=='\r'&&i+1<n&&src[i+1]=='\n' { pos=i+2; trailing=false; return Field{val=src[st..i] end_row=true} }
+   if c in 0,'"','\r' { pos=n; trailing=false; fail badquote }
   i++
- pos=n;trailing=false
+ pos=n; trailing=false
  Field{val=src[st..i] end_row=true}
 
 /// Streams each row of `src` to `f`, reusing one `Row` and growing its buffers only as needed.

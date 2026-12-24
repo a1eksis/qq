@@ -31,16 +31,23 @@ test "csv field completion preserves empty, byte and CRLF boundaries":
    if ch==0||ch in '"','\r': continue
    b=str.buf_new();b.push_byte(ch as byte);b.push_byte(delim);b.push("\n")
    _parity(b.as_str(),delim)?
- for src in ["\x00,", "\r,", "\"x", "q,\x00\n", "q,\r", "q\r", "q\"\n"]:
+ for src in ["\x00,", "\r,", "\"x", "q,\x00\n", "q,\r", "q\r", "q\"\n", "\"a\"\r"]:
   _bad_field(src,',')?
+ // A hit in the last byte of a word can require looking into the next word.
+ for size in [7,8,15,16]:
+  b=str.repeat("q",size)
+  _parity(f"{b}\r\nx,",',')?
+  for suffix in ["\r", "\rx", "\"x", "\x00x"]:
+   _bad_field(f"{b}{suffix}",',')?
 
-test "csv field completion keeps mixed row reads aligned after short fields":
- reader=csv.reader("a,b,\r\nx,y\nz,");scratch=str.buf_new();row=csv.row_new()
- for val in ["a","x","z"]:
+test "csv field completion keeps mixed row reads aligned after short and quoted fields":
+ reader=csv.reader("a,b,\r\nx,y\n\"s\"\"t\",\"q\"\r\n\"z\",");scratch=str.buf_new();row=csv.row_new()
+ for val in ["a","x","s\"t","z"]:
   field=reader.next_field(&scratch)? else trap()
   assert(field.val==val&&!field.end_row)
   assert(reader.next_row(&row)?)
   if val=="a": assert(row.len()==2&&row.get(0)=="b"&&row.get(1)=="")
   elif val=="x": assert(row.len()==1&&row.get(0)=="y")
+  elif val=="s\"t": assert(row.len()==1&&row.get(0)=="q")
   else: assert(row.len()==1&&row.get(0)=="")
  assert(reader.next_field(&scratch)?==none&&!reader.next_row(&row)?)

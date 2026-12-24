@@ -261,20 +261,26 @@ pkg walk_each_impl(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!i
  stk=str.buf_new(); cur=str.buf_new()
  push_join(&cur,r,"")
  base=cur.len
+ prefixes=vec.new<uint>()
  todo=vec.new<(uint,uint,byte)>()
  todo.push((0,0,fs.PK_DIR as byte))
  while todo.pop() as item:
   off,dep,kind=item
-  cur.truncate(base); cur.push(stk.as_str()[off..])
-  stk.truncate(off)
+  // Pending siblings reuse their parent prefix in cur. Only names live in stk.
+  if dep>0:
+   cur.truncate(prefixes[dep-1]); cur.push(stk.as_str()[off..])
+   stk.truncate(off)
   cs=cur.as_str(); rel=cs[base..]
   k=if dep==0: fs.PK_DIR as byte elif kind!=fs.PK_OTHER as byte: kind else: sys_path_kind(cs) as byte
   if dep>0: visit(cs,rel,k)
   if dep>=limit||k!=fs.PK_DIR as byte: continue
   dl=fs.list_dir(if dep==0: r else: cs)?
-  dl.sort_names()
   i=dl.len()
+  if i==0: continue
+  dl.sort_names()
+  if dep>0: cur.push_byte('/')
+  prefixes.truncate(dep); prefixes.push(cur.len)
   while i>0:
    i--
    todo.push((stk.len,dep+1,dl.kind(i) as byte))
-   push_join(&stk,rel,dl.name(i))
+   stk.push(dl.name(i))

@@ -1,0 +1,43 @@
+import std/str
+import std/yaml
+
+test "yaml alias serialization stays within a bounded output budget":
+ long=str.repeat("A",512)
+ src=str.buf_new()
+ src.push("s: &s \""); src.push(long); src.push("\"\n")
+ src.push("a: &a [*s,*s,*s,*s,*s,*s,*s,*s,*s,*s]\n")
+ src.push("b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\n")
+ src.push("c: [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\n")
+ d=yaml.parse(src.as_str())?
+ failed=false;out=d.to_yaml() !limit {failed=true;str.buf_new()}
+ assert(failed)
+
+test "yaml serializer preserves escaped C1 and noncharacters":
+ d=yaml.parse("a: \"\\x80\\x9f\\uFFFE\\uFFFF\"\n")?
+ out=d.to_yaml()?
+ assert(out.as_str()=="a: \"\\x80\\x9f\\ufffe\\uffff\"")
+ r=yaml.parse(out.as_str())?
+ got=r.as_str(r.get_path("a") ??999) ??""
+ want byte[10]=[0xc2,0x80,0xc2,0x9f,0xef,0xbf,0xbe,0xef,0xbf,0xbf]
+ assert(got==want[..] as str)
+
+test "yaml nested plain continuation stops at dedent":
+ failed=false;_=yaml.parse("v: a\nb\n") !bad_yaml {failed=true};assert(failed)
+ ok=yaml.parse("v: a\n  b\n")?
+ assert((ok.as_str(ok.get_path("v") ??999) ??"")=="a b")
+ dash=yaml.parse("v: a\n  - x\n")?
+ assert((dash.as_str(dash.get_path("v") ??999) ??"")=="a - x")
+
+test "yaml serializer enforces exact byte caps for scalars and collections":
+ for src in ["{}","[]",".nan",".inf","1.0","null"]:
+  d=yaml.parse(src)?;failed=false;_=d.to_yaml(1) !limit {failed=true;str.buf_new()};assert(failed)
+
+test "yaml serializer accepts exact escaped scalar size":
+ d=yaml.parse("\"\\x80\"")?;_=d.to_yaml(6)?
+ failed=false;_=d.to_yaml(5) !limit {failed=true;str.buf_new()};assert(failed)
+
+test "yaml serializer accepts exact signed i64 size":
+ d=yaml.parse("-9223372036854775808")?
+ out=d.to_yaml(20)?
+ assert(out.as_str()=="-9223372036854775808")
+ failed=false;_=d.to_yaml(19) !limit {failed=true;str.buf_new()};assert(failed)

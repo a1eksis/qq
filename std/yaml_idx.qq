@@ -3,6 +3,8 @@
 import std/json_ext as jx
 import std/map
 import std/math
+import std/str
+import std/unicode
 import std/vec
 
 const _K0 uint = 0x736f_6d65_7073_6575
@@ -78,3 +80,122 @@ pkg parse_f64(s str) ?f64:
   if ed == 0: return none
  if i != s.len || !has_de: return none
  jx.parse_f64_str(tmp[..k])
+
+/// Validates UTF-8 and YAML 1.2 printable character set (rejects raw NUL/C0/DEL/C1 except NEL, and U+FFFE/U+FFFF).
+pkg check_yaml_chars(s str) bool:
+ i = 0; n = s.len
+ while i < n:
+  c = s[i]
+  if c < 0x80:
+   if (c < 0x20 && !(c in '\t', '\n', '\r')) || c == 0x7f: return false
+   i++
+  else:
+   cp = unicode.next(s, &i) !badutf8: return false
+   v = cp ?? 0
+   if (0x80 <= v <= 0x9f && v != 0x85) || v == 0xfffe || v == 0xffff: return false
+ true
+
+/// Trims trailing raw spaces and tabs from `pool` down to `lim`.
+pkg trim_pool_hws(pool *Buf, lim uint):
+ while pool.len > lim && (pool[pool.len - 1] == ' ' || pool[pool.len - 1] == '\t'): pool.truncate(pool.len - 1)
+
+_eol(s str, i uint) bool: i >= s.len || s[i] == '\n' || s[i] == '\r'
+_eat_nl(s str, pos *uint):
+ if *pos < s.len && s[*pos] == '\r': *pos += 1
+ if *pos < s.len && s[*pos] == '\n': *pos += 1
+_hws(s str, pos *uint):
+ while *pos < s.len && (s[*pos] == ' ' || s[*pos] == '\t'): *pos += 1
+
+/// Decodes a YAML 1.2 double-quoted scalar into `pool`, returning `(off, len)`.
+pkg parse_dq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
+ n = s.len; *pos += 1; saved = pool.len; lim = saved
+ while *pos < n:
+  c = s[*pos]
+  if c == '"' { *pos += 1; return (saved, pool.len - saved) }
+  if c == '\\':
+   *pos += 1; if *pos >= n: fail bad_yaml
+   e = s[*pos]; *pos += 1
+   if e == '\r' || e == '\n' { if e == '\r' && *pos < n && s[*pos] == '\n' { *pos += 1 }; _hws(s, pos); lim = pool.len }
+   elif e in 'x', 'u', 'U':
+    cnt = if e == 'x': 2 elif e == 'u': 4 else: 8
+    if n - *pos < cnt: fail bad_yaml
+    cp = 0; for _..cnt { hv = hex_digit(s[*pos]) else bad_yaml; cp = (cp << 4) | hv; *pos += 1 }
+    unicode.push(pool, cp) !_: fail bad_yaml
+    lim = pool.len
+   elif e in 'N', '_', 'L', 'P':
+    cp = match e { 'N': 0x85, '_': 0xa0, 'L': 0x2028, 'P': 0x2029 }
+    unicode.push(pool, cp) !_: fail bad_yaml
+    lim = pool.len
+   else:
+    b = match e:
+     '"': '"', '\\': '\\', '/': '/', '0': 0, 'a': 7, 'b': 8, 't': '\t',
+     'n': '\n', 'v': 11, 'f': 12, 'r': '\r', 'e': 27, ' ': ' ', _: fail bad_yaml
+    pool.push_byte(b); lim = pool.len
+  elif c == '\r' || c == '\n':
+   trim_pool_hws(pool, lim); _eat_nl(s, pos); nl = 0
+   while *pos < n { _hws(s, pos); if *pos < n && _eol(s, *pos) { _eat_nl(s, pos); nl++ } else: break }
+   if nl == 0: pool.push_byte(' ') else: for _..nl: pool.push_byte('\n')
+   lim = pool.len
+  else { pool.push_byte(c); *pos += 1 }
+ fail bad_yaml
+
+/// Decodes a YAML 1.2 single-quoted scalar into `pool`, folding blank lines per YAML 1.2.
+pkg parse_sq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
+ n = s.len; *pos += 1; saved = pool.len; lim = saved
+ while *pos < n:
+  c = s[*pos]
+  if c == '\'':
+   if *pos + 1 < n && s[*pos + 1] == '\'' { pool.push_byte('\''); *pos += 2; lim = pool.len }
+   else { *pos += 1; return (saved, pool.len - saved) }
+  elif c == '\r' || c == '\n':
+   trim_pool_hws(pool, lim); _eat_nl(s, pos); nl = 0
+   while *pos < n { _hws(s, pos); if *pos < n && _eol(s, *pos) { _eat_nl(s, pos); nl++ } else: break }
+   if nl == 0: pool.push_byte(' ') else: for _..nl: pool.push_byte('\n')
+   lim = pool.len
+  else { pool.push_byte(c); *pos += 1 }
+ fail bad_yaml
+
+/// Serializes a string scalar for YAML 1.2, quoting and escaping control characters as needed.
+pkg push_bounded(out *Buf,s str,max_bytes uint)!limit uses alloc:
+ if out.len>max_bytes||s.len>max_bytes-out.len: fail limit
+ out.push(s)
+
+pkg push_spaces(out *Buf,n,max_bytes uint)!limit uses alloc:
+ if n>max_bytes-out.len: fail limit
+ for _..n: out.push_byte(' ')
+
+pkg push_f64(out *Buf,v f64,max_bytes uint)!limit uses alloc:
+ tmp=str.buf_new();_=jx.write_f64(&tmp,v);push_bounded(out,tmp.as_str(),max_bytes)?
+
+pkg write_str(out *Buf,s str,max_bytes uint)!limit uses alloc:
+ if out.len>max_bytes: fail limit
+ if !_needs_quote(s) {push_bounded(out,s,max_bytes)?;return}
+ push_bounded(out,"\"",max_bytes)?;i=0
+ while i<s.len:
+  st=i;cp=unicode.next(s,&i) !_: fail limit
+  v=cp ?? 0
+  if v>=0x80&&v<=0x9f: push_bounded(out,f"\\x{v:02x}",max_bytes)?
+  elif v==0xfffe||v==0xffff: push_bounded(out,f"\\u{v:04x}",max_bytes)?
+  elif v<0x80:
+   rep=match v { '"': "\\\"", '\\': "\\\\", '\n': "\\n", '\r': "\\r", '\t': "\\t", _: "" }
+   if rep.len>0: push_bounded(out,rep,max_bytes)?
+   elif v<0x20||v==0x7f: push_bounded(out,f"\\x{v:02x}",max_bytes)?
+   else: push_bounded(out,s[st..i],max_bytes)?
+  else: push_bounded(out,s[st..i],max_bytes)?
+ push_bounded(out,"\"",max_bytes)?
+
+_needs_quote(s str) bool:
+ if s.len == 0 || s[0] == ' ' || s[s.len - 1] == ' ' || s == "..." || str.starts_with(s, "... "): return true
+ if s in "~", "null", "Null", "NULL", "true", "True", "TRUE", "false", "False", "FALSE": return true
+ if ('0' <= s[0] <= '9' || s[0] in '+', '-', '.') && (parse_int(s, 10, true) != none || parse_f64(s) != none): return true
+ if s.len >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o'): return true
+ if s[0] in '-', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '?', ':': return true
+ for i, c in s:
+  if c < 0x20 || c == 0x7f || c == '\t': return true
+  if (c == ':' && (i + 1 == s.len || s[i + 1] == ' ')) || (c == '#' && i > 0 && s[i - 1] == ' '): return true
+ i=0
+ while i<s.len:
+  if i+1<s.len&&s[i]==0xc2&&s[i+1]>=0x80&&s[i+1]<=0x9f: return true
+  if i+2<s.len&&s[i]==0xef&&s[i+1]==0xbf&&(s[i+2] in 0xbe,0xbf): return true
+  i++
+ false

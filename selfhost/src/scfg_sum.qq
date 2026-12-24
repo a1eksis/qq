@@ -106,7 +106,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    g=global_root_bit(sm, a0); w.cur.glob_mut|=g
    if g!=0: mark_effect(w, sm0, SLOT_GLOBAL)
    if is_view_ty(sm, sm.einfo[a1].ty): add_store_edges(w, dm, sm0, NO, NO, NO, NO, false)
-  elif memcpy_copies_views(sm, a0, a1):
+  elif ex.ival!=3 || memcpy_copies_views(sm, a0, a1, sm.ctx.cargs[ex.d+2].val, w.const_validation):
    add_store_edges(w, dm, sm0, NO, NO, NO, NO, false)
   du=dm.b | dm.a; mark_effect(w, dm, SLOT_MUTATE)
   if (du&1)!=0: w.cur.mut_self_fmask|=1<<63
@@ -357,7 +357,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
  last
 
 /// Build closed-world monotone interprocedural summaries for all functions and interfaces.
-build_summaries(sm *Sema) ScfgSum uses alloc mem:
+build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
  nf=sm.fns.len; nim=sm.imethods.len
  sum=ScfgSum{slots=SlotTable{rows=vec.new<Vec<byte>>()} fns=vec.with_cap<ScfgFnSum>(nf) extern_sums=vec.with_cap<ScfgFnSum>(sm.externs.len) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>() fnptr_stores=vec.new<ScfgStoreEdge>()}
  for fid..nf:
@@ -410,7 +410,7 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
    if f.body_n==0: continue
    if round!=0 && has_calls[fid]==0: continue
    nloc=if f.nlocals>f.par_n: f.nlocals else: f.par_n
-   w=SumWalk{=sm sum=&sum non_own_recv=&non_own_recv =fid origins=vec.new<SlotSource>() loc=vec.with_cap<SumMask>(nloc) cur=sum.fns[fid]}
+   w=SumWalk{=sm =const_validation sum=&sum non_own_recv=&non_own_recv =fid origins=vec.new<SlotSource>() loc=vec.with_cap<SumMask>(nloc) cur=sum.fns[fid]}
    for pi..nloc:
     if pi<f.par_n { m=param_mask(&w,pi+1); w.loc.push(m) }
     else: w.loc.push(SumMask{})
@@ -418,6 +418,12 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
    if w.has_calls: has_calls[fid]=1
    if f.ret!=T_VOID && (is_view_ty(sm, f.ret) || is_owns_ty(sm, f.ret)): _returned(&w, tm)
    if is_close_fn(f) { w.cur.close_p|=1; w.cur.mut_p|=1; w.cur.mut_self_fmask|=1<<63 }
+   // Allow Cell content changes through a shared receiver in const validation.
+   // The loan solver still needs to see these writes.
+   if const_validation && (f.name in "set","replace","swap") && safety_flags.is_cell_method(sm,fid,f.name):
+    shared=if f.name=="swap": 3 else: 1
+    w.cur.mut_p &= ~shared
+    w.cur.scalar_mut &= ~shared
    sum.fns[fid].wide=w.cur.wide
    if merge_fn_sum(&sum.fns[fid], w.cur) || w.changed: chg=true
    w.close()

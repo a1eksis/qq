@@ -12,6 +12,13 @@ pub(super) mod store;
 #[cfg(test)]
 mod tests;
 
+pub(super) fn cell_write(c: &Checked, sig: &FnSig) -> Option<(bool, TyId)> {
+    let sid = sig.recv?;
+    if !matches!(sig.name.as_str(), "set" | "replace" | "swap") || c.types.structs[sid.0 as usize].module != sig.module { return None; }
+    let elem = super::super::safety::thread::cell_generic_elem(&c.types, &c.program.modules, sid, "Cell")?;
+    Some((sig.name == "swap", elem))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Mask(u64, u64, u64, u64, u64, Sources);
 const EMPTY: Mask = Mask(0, 0, 0, 0, 0, NONE);
@@ -384,6 +391,13 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         w.cur.close_p |= 1;
         w.cur.mut_p |= 1;
         w.cur.mut_self_fmask |= 1 << 63;
+    }
+    // A Cell changes its contents through shared references. Restrict this
+    // exception to const validation so the loan solver still sees the write.
+    if facts.const_validation && let Some((swap, _)) = cell_write(c, sig) {
+        let shared = if swap { 3 } else { 1 };
+        w.cur.mut_p &= !shared;
+        w.cur.scalar_mut &= !shared;
     }
     (w.cur, w.has_calls)
 }

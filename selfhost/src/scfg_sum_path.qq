@@ -12,6 +12,7 @@ pkg sum_join(w *SumWalk, x, y SumMask) SumMask uses alloc:
 pkg sum_self() SumMask: SumMask{b=1 sf=1<<63 sa=1<<63}
 
 pkg struct SumWalk:
+ const_validation bool
  sm *Sema
  sum *ScfgSum
  non_own_recv const *Vec<byte>
@@ -295,7 +296,30 @@ pkg is_scalar_storage_dst(sm *Sema, eid uint) bool:
   return false
  false
 
-pkg memcpy_copies_views(sm *Sema, dst_eid, src_eid uint) bool:
+// Require a view-free slice and a matching element count from that same local.
+_scalar_slice_copy(sm *Sema, src, count uint) bool:
+ if src>=sm.einfo.len || count>=sm.einfo.len: return false
+ ptr=if sm.ctx.exprs[src].kind==EK_CAST: sm.ctx.exprs[src].b else: src
+ if ptr>=sm.einfo.len || sm.einfo[ptr].rk!=RK_SLICE_PTR || sm.ctx.exprs[ptr].kind!=EK_FIELD: return false
+ base=sm.ctx.exprs[ptr].a
+ if base>=sm.einfo.len || sm.einfo[base].rk!=RK_LOCAL: return false
+ ty=sm.einfo[base].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_SLICE: return false
+ elem=sm.tys[ty].a
+ if is_view_ty(sm,elem) || is_move_ty(sm,elem): return false
+ n=count; width=1; e=sm.ctx.exprs[count]
+ if e.kind==EK_BINARY && e.a==BO_MUL:
+  if sm.ctx.exprs[e.c].kind==EK_INT: width=sm.ctx.exprs[e.c].ival
+  elif sm.einfo[e.c].rk==RK_CONST: width=sm.einfo[e.c].r1
+  else: return false
+  n=e.b
+ if sm.einfo[n].rk!=RK_SLICE_LEN || sm.ctx.exprs[n].kind!=EK_FIELD: return false
+ other=sm.ctx.exprs[n].a
+ other<sm.einfo.len && sm.einfo[other].rk==RK_LOCAL && sm.einfo[base].r1==sm.einfo[other].r1 && width==sm.ty_size(elem)
+
+pkg memcpy_copies_views(sm *Sema, dst_eid, src_eid, count uint, const_validation bool) bool:
+ // Preserve lifetime edges for descriptor bytes carried through scalar storage.
+ if const_validation && _scalar_slice_copy(sm,src_eid,count): return false
  if !is_scalar_storage_dst(sm, dst_eid): return true
  cur=src_eid
  for _..16:

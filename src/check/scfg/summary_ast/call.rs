@@ -26,7 +26,37 @@ impl Walk<'_> {
         false
     }
 
-    fn copied_views(&self, destination: ExprId, source: ExprId) -> bool {
+    // A typed slice supplies only its element bytes. Keep the edge for raw
+    // pointers, descriptor elements and counts derived from another slice.
+    fn scalar_slice_copy(&self, source: ExprId, count: ExprId) -> bool {
+        let c = self.c;
+        let expr = |id| c.program.arena.get_expr(id).0;
+        let source = match *expr(source) { Expr::Cast { inner, .. } => inner, _ => source };
+        let Expr::Field { base, .. } = *expr(source) else { return false };
+        if !matches!(c.expr_res.get(&source), Some(ExprRes::SlicePtr)) { return false; }
+        let Ty::Slice { inner, .. } = *c.types.get(c.ty_of(base)) else { return false };
+        if self.facts.escape(inner) || self.facts.moves(inner) { return false; }
+        let (len, width) = match *expr(count) {
+            Expr::Binary { op: crate::ast::BinOp::Mul, lhs, rhs } => {
+                let n = match (expr(rhs), c.expr_res.get(&rhs)) {
+                    (Expr::Int(n), _) | (_, Some(ExprRes::Const(n) | ExprRes::TypeSize(n) | ExprRes::TypeAlign(n))) => *n,
+                    _ => return false,
+                };
+                (lhs, n)
+            }
+            _ => (count, 1),
+        };
+        let Expr::Field { base: other, .. } = *expr(len) else { return false };
+        matches!(c.expr_res.get(&len), Some(ExprRes::SliceLen))
+            && matches!((c.expr_res.get(&base), c.expr_res.get(&other)),
+                (Some(ExprRes::Local(a)), Some(ExprRes::Local(b))) if a == b)
+            && width == c.types.layout(inner).size
+    }
+
+    fn copied_views(&self, destination: ExprId, source: ExprId, count: ExprId) -> bool {
+        // Const validation tracks exported references. The lifetime solver must
+        // still account for descriptors copied through scalar storage.
+        if self.facts.const_validation && self.scalar_slice_copy(source, count) { return false; }
         if !self.scalar_storage(destination) { return true; }
         let source = super::super::super::safety_util::peel_casts(&self.c.program.arena, source);
         match *self.c.types.get(self.c.ty_of(source)) {
@@ -83,7 +113,7 @@ impl Walk<'_> {
                 self.cur.glob_mut |= global;
                 if global != 0 { self.mark(s, GLOBAL); }
                 if self.view(args[1].value) { self.add_edges(d, s); }
-            } else if self.copied_views(args[0].value, args[1].value) {
+            } else if args.len() != 3 || self.copied_views(args[0].value, args[1].value, args[2].value) {
                 // Copying a descriptor retains its views. Copying scalar elements does not.
                 self.add_edges(d, s);
             }

@@ -240,12 +240,6 @@ fn invalidate_loans(st: &mut State, key: u64, span: ScfgSpan, arena: bool) {
     if hit { let _ = add_event(&mut st.inval, root_only(key), span); }
 }
 
-fn cell_swap(c: &Checked, fid: u32) -> bool {
-    let sig = &c.fns[fid as usize];
-    sig.name == "swap" && sig.recv.is_some_and(|sid| c.types.structs[sid.0 as usize].module == sig.module
-        && crate::check::safety::thread::cell_generic_elem(&c.types, &c.program.modules, sid, "Cell").is_some())
-}
-
 fn swap_deps(cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
     let rk = place_key(cfg, op.place);
     let ak = place_key(cfg, cfg.values[op.aux as usize]);
@@ -290,11 +284,20 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
         if let Some(&p) = cfg.values.get(op.aux as usize + i as usize) { check_read(cfg, st, p, op.span, emit_it, out); }
     }
     check_read(cfg, st, op.place, op.span, emit_it, out);
-    if emit_it && st.trust == 0 && check_alias(c, cfg, st, facts, sum, op) {
+    let callee = direct_call_id(c, op.origin_expr);
+    let cell = callee.and_then(|fid| super::super::summary_ast::cell_write(c, &c.fns[fid as usize]));
+    let shared = cell.is_some_and(|(_, elem)| !facts.escape(elem));
+    let swap = cell.is_some_and(|(swap, _)| swap);
+    if emit_it && st.trust == 0 && !(shared && swap) && check_alias(c, cfg, st, facts, sum, op) {
         emit(out, diag(DIAG_ALIAS_MUT, cfg, if op.place != SC_NO { place_key(cfg, op.place) } else { 0 }, op.span, op.span, op.span));
     }
-    let cs = call_summary(c, sum, op.origin_expr);
-    let vec = direct_call_id(c, op.origin_expr).map_or(VecOp::Other, |fid| vec_op(c, &c.fns[fid as usize]));
+    let mut cs = call_summary(c, sum, op.origin_expr);
+    // Cell writes replace only _val. Shared addresses of the cell stay valid.
+    if shared {
+        cs.mut_self_fmask = 1;
+        if swap { cs.mut_p0_fmask = 1; }
+    }
+    let vec = callee.map_or(VecOp::Other, |fid| vec_op(c, &c.fns[fid as usize]));
     let owns_return = expr_ty(c, op.origin_expr).is_some_and(|ty| facts.owns(ty));
     let view_return = call_returns_view(c, op);
     let owned_value_return = owns_return && !view_return;
@@ -452,7 +455,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                 if pi == 0 && !slot.close_p && cs.mut_p0_fmask != 0
                     && cs.mut_p0_fmask & (1 << 63) == 0 && direct_call_id(c, op.origin_expr).is_some()
                     && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
-                    parameter::mutated(cfg, st, arg_place(i), cs.mut_p0_fmask, op.span, false, expr_key(c, cfg, arg.expr, 0));
+                    parameter::mutated(cfg, st, arg_place(i), cs.mut_p0_fmask, op.span, shared && swap, expr_key(c, cfg, arg.expr, 0));
                 } else { effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, slot.mut_p, slot.close_p, false); }
             }
             if slot.mut_p || slot.scalar_mut || slot.close_p { st.kill_splits(place_key(cfg, arg_place(i))); }
@@ -471,9 +474,8 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             }
         }
     }
-    if op.place != SC_NO && op.target > 0 && (op.aux as usize) < cfg.values.len()
-        && direct_call_id(c, op.origin_expr).is_some_and(|fid| cell_swap(c, fid)) {
-        swap_deps(cfg, st, op, emit_it, out);
+    if swap && op.place != SC_NO && op.target > 0 && (op.aux as usize) < cfg.values.len() {
+        if !shared { swap_deps(cfg, st, op, emit_it, out); }
     } else {
         for &edge in super::super::summary::call_store_edges(c, sum, op.origin_expr) {
             store_edge(c, cfg, st, edge, op, emit_it, out);

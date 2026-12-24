@@ -70,7 +70,8 @@ impl Checker<'_> {
             legacy_safety_runs: self.legacy_safety_runs,
             program: Program { arena: std::mem::take(arena), modules: modules.to_vec() },
         };
-        let scfg_facts = Facts::new(&checked);
+        let mut scfg_facts = Facts::new(&checked);
+        scfg_facts.const_validation = true;
         let sums = super::scfg::summary::build_summaries(&checked, self.sm, &scfg_facts);
         let vfacts = from_scfg(checked.types.tys.len(), &scfg_facts, &sums);
         self.types = checked.types;

@@ -38,12 +38,12 @@ pub(super) fn returned(cfg: &Scfg, st: &mut State, dst: u64, src: u32, fields: u
     }
 }
 
-pub(super) fn mutated(cfg: &Scfg, st: &mut State, src: u32, fields: u64, span: ScfgSpan, arena: bool, active: u64) {
+pub(super) fn mutated(cfg: &Scfg, st: &mut State, src: u32, fields: u64, span: ScfgSpan, shared: bool, active: u64) {
     let key = place_key(cfg, src);
     let deps: Vec<_> = st.source_deps(key).copied().filter(|d| d.physical()).collect();
     // A projected address can compete with aliases of the same field.
     // A root pointer still identifies its record after a field write.
-    for d in deps.iter().filter(|d| d.address && field_tag(d.target) != 0) {
+    for d in deps.iter().filter(|d| !shared && d.address && field_tag(d.target) != 0) {
         let mut hit = false;
         for alias in &mut st.deps {
             if alias.place != key && alias.place != active && alias.place != root_only(active)
@@ -56,8 +56,8 @@ pub(super) fn mutated(cfg: &Scfg, st: &mut State, src: u32, fields: u64, span: S
     }
     for i in 0..63 {
         if fields & (1 << i) == 0 { continue; }
-        if root_kind(key) != SC_ROOT_TEMP { st.inval(compose_field(key, i), span, arena); }
-        for d in &deps { st.inval_except(compose_field(d.target, i), key, span, arena); }
+        if root_kind(key) != SC_ROOT_TEMP { st.inval(compose_field(key, i), span, false); }
+        for d in &deps { st.inval_except(compose_field(d.target, i), key, span, false); }
     }
 }
 

@@ -30,6 +30,7 @@ const SEND: u8 = 32;
 const ESCAPE: u8 = 64;
 
 pub(super) struct Facts {
+    pub(super) const_validation: bool,
     flags: Vec<u8>,
     non_owning_receivers: Vec<bool>,
     receiver_closures: super::fx::FxSet<super::FnId>,
@@ -102,7 +103,7 @@ impl Facts {
             ExprRes::Closure { thunk, captures } if captures.iter().any(|c| c.2) => Some(*thunk),
             _ => None,
         }).collect();
-        Self { flags, receiver_closures, non_owning_receivers }
+        Self { flags, receiver_closures, non_owning_receivers, const_validation: false }
     }
 
     fn non_owning_receiver(&self, sid: crate::types::StructId) -> bool { self.non_owning_receivers[sid.0 as usize] }

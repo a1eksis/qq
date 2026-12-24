@@ -23,6 +23,7 @@
 import std/bytes
 import std/fs
 import std/map
+import std/os
 import std/rand
 import std/str
 import std/vec
@@ -201,7 +202,7 @@ _open_impl(path str, strict bool, max_bytes, max_records uint) Db!KvErr uses all
  if max_bytes<MAGIC.len: fail toolarge
  if path.len == 0: fail io
  pk = fs.path_kind(path)
- if pk == fs.PK_DIR || pk == fs.PK_OTHER: fail io
+ if pk != fs.PK_MISSING && pk != fs.PK_FILE: fail io
  if pk == fs.PK_MISSING { wal = _init_empty_wal(path)?; return _new_db(path, wal, max_bytes, max_records) }
  wal=fs.open_rw(path) !open: fail io
  raw = wal.read_limit(max_bytes) !limit: fail toolarge !read: fail io
@@ -245,7 +246,7 @@ _open_impl(path str, strict bool, max_bytes, max_records uint) Db!KvErr uses all
  db.wal=fs.open_append(path) !open: fail io
  db
 
-/// Opens a WAL, truncating torn tails. New files request mode 0600. Byte/frame caps apply to recovery and future writes, returning `toolarge` without changing the file.
+/// Opens a WAL, truncating torn tails. Rejects symlinks and non-regular files. New files request mode 0600. Byte/frame caps apply to recovery and future writes, returning `toolarge` without changing the file.
 open(path str,max_bytes uint=DEFAULT_MAX_WAL_BYTES,max_records uint=DEFAULT_MAX_RECORDS) Db!KvErr uses alloc io: _open_impl(path,false,max_bytes,max_records)?
 
 /// Opens with the same byte/frame caps as `open`, returning `corrupt` for any torn tail.
@@ -485,3 +486,15 @@ test "kv WAL caps preserve state and compaction releases frame budget":
  assert(limited)
  again.compact()?; again.put("a","y")?; again.close()
  after=open_strict(p.as_str(),128,3)?; assert((after.get("a")??"")=="y"&&after.stats().recovered_frames==2)
+
+test "kv rejects symlink targets on open and open_strict":
+ if os.is_windows(): return
+ td=fs.temp_dir_new("qq_kv_sym_")?; defer _=fs.remove_all(td.as_str())
+ tz=f"{td.as_str()}/zero.wal"; lz=f"{td.as_str()}/link_zero.wal"; fs.write_all(tz.as_str(),"")?
+ if os.exec(["/bin/ln","-s",tz.as_str(),lz.as_str()])!=0: return
+ assert(_open_err_code(lz.as_str(),false)==3&&_open_err_code(lz.as_str(),true)==3&&fs.size(tz.as_str())?==0)
+ tw=f"{td.as_str()}/real.wal"; lw=f"{td.as_str()}/link_real.wal"; fs.write_all(tw.as_str(),"QQKV0001torn")?
+ ld=f"{td.as_str()}/link_dangling.wal"; miss=f"{td.as_str()}/missing.wal"
+ assert(os.exec(["/bin/ln","-s",tw.as_str(),lw.as_str()])==0&&os.exec(["/bin/ln","-s",miss.as_str(),ld.as_str()])==0)
+ assert(_open_err_code(lw.as_str(),false)==3&&_open_err_code(lw.as_str(),true)==3&&fs.read_buf(tw.as_str())?.as_str()=="QQKV0001torn")
+ assert(_open_err_code(ld.as_str(),false)==3&&_open_err_code(ld.as_str(),true)==3&&!fs.exists(miss.as_str()))

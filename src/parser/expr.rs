@@ -25,14 +25,6 @@ impl Parser<'_> {
         let sp = self.cur().span; if !self.enter_nest() { return self.expr(Expr::Int(0), sp); }
         let outer = std::mem::take(&mut self.in_list_item);
         let mut lhs = self.parse_bin(1);
-        let mut steps = 0;
-        while self.eat(&TokKind::QQ) {
-            if !self.step_chain(&mut steps) { break; }
-            let rhs = self.parse_bin(1);
-            let start = self.arena.get_expr(lhs).1;
-            lhs = self.expr(Expr::Coalesce { lhs, rhs }, start);
-        }
-        self.depth -= steps;
         if self.eat(&TokKind::Catch) { let arms = self.parse_catch_arms(); let propagate = self.eat(&TokKind::Question); let start = self.arena.get_expr(lhs).1; lhs = self.expr(Expr::Catch { inner: lhs, arms, propagate }, start); }
         self.in_list_item = outer;
         self.depth -= 1;
@@ -67,6 +59,13 @@ impl Parser<'_> {
     fn parse_bin(&mut self, min_prec: u8) -> ExprId {
         let (mut lhs, mut steps) = (self.parse_cast(), 0);
         loop {
+            if min_prec <= 4 && self.eat(&TokKind::QQ) {
+                if !self.step_chain(&mut steps) { break; }
+                let rhs = self.parse_bin(5);
+                let start = self.arena.get_expr(lhs).1;
+                lhs = self.expr(Expr::Coalesce { lhs, rhs }, start);
+                continue;
+            }
             if min_prec <= 3 && self.eat(&TokKind::In) {
                 if !self.step_chain(&mut steps) { break; }
                 lhs = self.parse_in_list(lhs);

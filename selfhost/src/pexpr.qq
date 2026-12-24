@@ -7,7 +7,7 @@ const _BOP byte[54] = [
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
  BO_ADD,BO_SUB,BO_MUL,BO_DIV,BO_REM,BO_AND,BO_OR,BO_XOR,0,BO_LT,BO_GT
 ]
-const _BPREC byte[19] = [0,1,2,3,3,3,3,3,3,4,5,6,7,7,8,8,9,9,9]
+const _BPREC byte[19] = [0,1,2,3,3,3,3,3,3,5,6,7,8,8,9,9,10,10,10]
 
 _mk_es(p *Parser, k, ln, col, a uint, s str) uint uses alloc mem:
  id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
@@ -31,14 +31,6 @@ parse_expr(p *Parser) uint uses alloc mem io:
  lhs = _parse_bin(p, 1)
  if !p.pending_eq && p.pos < p.toks.len:
   k = p.toks.ptr[p.pos].kind
-  if k == TK_QQ:
-   depth = p.depth
-   while !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_QQ:
-    p.pos++; if _hit_chain(p, depth): break
-    rhs = _parse_bin(p, 1); le = &p.ctx.exprs.ptr[lhs]
-    lhs = _mk_e3(p, EK_COALESCE, le.line, le.col, lhs, rhs, 0)
-   p.depth = depth
-   if !p.pending_eq && p.pos < p.toks.len: k = p.toks.ptr[p.pos].kind else: k = TK_EOF
   if k == TK_CATCH:
    p.pos++; cs = _parse_catch_arms(p); pr = p.eat(TK_QUESTION); le = &p.ctx.exprs.ptr[lhs]
    ln = le.line; col = le.col
@@ -120,7 +112,11 @@ _parse_bin(p *Parser, min_p uint) uint:
   k = p.toks.ptr[p.pos].kind
  bop = _BOP.ptr; bprec = _BPREC.ptr
  while true:
-  if 50 <= k <= 103:
+  if k == TK_QQ && min_p <= 4:
+   p.pos++; if _hit_chain(p, depth): break
+   rhs = _parse_bin(p, 5); le = &p.ctx.exprs.ptr[lhs]
+   lhs = _mk_e3(p, EK_COALESCE, le.line, le.col, lhs, rhs, 0)
+  elif 50 <= k <= 103:
    op = bop[k - 50] as uint
    if op == 0: break
    pr = bprec[op] as uint

@@ -189,6 +189,8 @@ impl Checker<'_> {
     fn collect_ret_vids(&self, arena: &Arena, id: ExprId, aggregate: ExprId, sc: &SCtx, out: &mut Vec<VarId>, d: u32) {
         if d > 32 || !self.is_escape_expr_ty(id) { return; }
         match arena.get_expr(id).0 {
+            // A rejected move does not return its base. Its implicit drop would produce a second, misleading E123.
+            Expr::Ident(_) | Expr::Field { .. } if sc.seen_e123.contains(&id.0) => {}
             Expr::Ident(n) if self.is_local_expr(id) => self.drops.implicit.ret_local(sc, n, id, aggregate, out),
             Expr::Cast { inner, .. } => if !self.owner_view(*inner, self.expr_ty[id.0 as usize]) { self.collect_ret_vids(arena, *inner, aggregate, sc, out, d + 1); },
             Expr::Field { base, .. } => self.collect_ret_vids(arena, *base, id, sc, out, d + 1),
@@ -302,6 +304,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn consume_at(&mut self, arena: &Arena, id: ExprId, site: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        const FIELD_MOVE: &str = "cannot move owning field out of struct. Use '.take()' if available or borrow with '&'";
         let sp = arena.get_expr(site).1;
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => if let Some(v) = sc.lookup(n) {
@@ -321,8 +324,8 @@ impl Checker<'_> {
             }
             _ if matches!(self.expr_res.get(&id), Some(ExprRes::Global(_))) => self.emit_e123(sc, id, sp, "cannot move a global owning value, borrow with '&' instead".into()),
             Expr::Ident(_) if matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..) | ExprRes::WithField(..))) =>
-                self.emit_e123(sc, id, sp, "cannot move owning field out of struct; borrow with '&' instead".into()),
-            Expr::Field { .. } if !matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..))) => self.emit_e123(sc, id, sp, "cannot move owning field out of struct; borrow with '&' instead".into()),
+                self.emit_e123(sc, id, sp, FIELD_MOVE.into()),
+            Expr::Field { .. } if !matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..))) => self.emit_e123(sc, id, sp, FIELD_MOVE.into()),
             Expr::Index { .. } | Expr::Deref(_) => self.emit_e123(sc, id, sp, "cannot move owning value out of indexed/dereferenced place; borrow with '&' instead".into()),
             Expr::Cast { inner, .. } if sum.is_move_expr(&self.types, &self.expr_ty, *inner) => self.consume_place(arena, *inner, sum, sc, st),
             _ => {}

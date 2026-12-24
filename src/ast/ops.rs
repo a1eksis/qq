@@ -69,12 +69,13 @@ impl BinOp {
             Self::LogOr => 1,
             Self::LogAnd => 2,
             Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge => 3,
-            Self::Or => 4,
-            Self::Xor => 5,
-            Self::And => 6,
-            Self::Shl | Self::Shr => 7,
-            Self::Add | Self::Sub => 8,
-            Self::Mul | Self::Div | Self::Rem => 9,
+            // The parser handles ?? at precedence 4 between comparisons and bitwise OR.
+            Self::Or => 5,
+            Self::Xor => 6,
+            Self::And => 7,
+            Self::Shl | Self::Shr => 8,
+            Self::Add | Self::Sub => 9,
+            Self::Mul | Self::Div | Self::Rem => 10,
         }
     }
 

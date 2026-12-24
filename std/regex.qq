@@ -135,15 +135,17 @@ Comp._apply_repeat(s,e uint) bool:
  pos++; lazy=false; if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
  qcnt++; if qcnt>_MAX_QUANT: return false
  if !has_mx&&mn==0:
+  if nullable { return if re.nullable_loop(ops,s,e,_MAX_OPS,true,lazy) { nullable=true; true } else: false }
   if ops.len+2>_MAX_OPS: return false
-  // A nullable X needs distinct entry and loop splits so X* can exit via an empty X.
   split=re.mk_split(s+1,e+2,lazy); re.ins_op(ops,s,split)
-  ops.push(if nullable: split else: re.Op{kind=re.OP_JMP a=s}); nullable=true; return true
+  ops.push(re.Op{kind=re.OP_JMP a=s}); nullable=true; return true
  if mn==0: nullable=true
  if has_mx&&mx==0 { ops.truncate(s); return true }
  ln=e-s
  for _i in 1..mn { if !re.clone_ops(ops,s,e,_MAX_OPS): return false }
- if !has_mx { if ops.len>=_MAX_OPS: return false; ops.push(re.mk_split(ops.len-ln,ops.len+1,lazy)); return true }
+ if !has_mx:
+  if nullable: return re.nullable_loop(ops,ops.len-ln,ops.len,_MAX_OPS,false,lazy)
+  if ops.len>=_MAX_OPS { return false }; ops.push(re.mk_split(ops.len-ln,ops.len+1,lazy)); return true
  opt=mx-mn; skip=if mn==0: 1 else: 0; rem=opt-skip
  if rem*(1+ln)+(if mn==0: 1 else: 0)>_MAX_OPS-ops.len: return false
  end_pre=ops.len+rem*(1+ln)
@@ -333,13 +335,13 @@ _bm_find(r *Regex,s str,start_pos uint,dc ?*re.DeadCache=none) ?Match uses alloc
   if has_alt { if alt==pos-1 { pos=alt; continue }; return _bm_find_full(r,s,alt,dc) }
  none
 
-Regex._find_caps(s str,pos,n uint,sl []uint,dc ?*re.DeadCache=none) bool uses alloc:
+Regex._find_caps(s str,pos,n uint,sl []uint,dc ?*re.DeadCache=none,sc ?*re.PikeScratch=none) bool uses alloc:
  if has_bm:
   m=_bm_find(self,s,pos,dc) else return false
   if n<=2 { if sl.len>=2 { sl[0]=m.start; sl[1]=m.end }; return true }
-  return re.pike_run(&ops,&classes,s,m.start,n,sl,true)
+  return re.pike_run(&ops,&classes,s,m.start,n,sl,true,none,sc)
  pl=if pfx_len<=32: pfx_len else: 0; fl=if fc_cnt==4: 2 elif fc_cnt<=3: fc_cnt else: 0
- re.pike_run_pfx(&ops,&classes,s,pos,n,sl,pfx[..pl] as str,fc[..fl] as str,fc_cnt==4,false,dc)
+ re.pike_run_pfx(&ops,&classes,s,pos,n,sl,pfx[..pl] as str,fc[..fl] as str,fc_cnt==4,false,dc,sc)
 
 /// Finds the leftmost-first match and up to 16 capture groups in linear time (PikeVM).
 Regex.captures(s str) ?Captures uses alloc:
@@ -352,19 +354,16 @@ Regex.captures(s str) ?Captures uses alloc:
   if i<ng { c.starts[i]=sl[i*2]; c.ends[i]=sl[i*2+1] } else { c.starts[i]=NO_GROUP; c.ends[i]=NO_GROUP }
  c
 
-Regex._find_dc(s str,pos uint,dc ?*re.DeadCache) ?Match uses alloc:
+Regex._find_dc(s str,pos uint,dc ?*re.DeadCache,sc ?*re.PikeScratch=none) ?Match uses alloc:
  if ops.len==0||pos>s.len: return none
  if has_bm: return _bm_find(self,s,pos,dc)
- sl uint[2]; if _find_caps(s,pos,2,sl[..],dc): Match{start=sl[0] end=sl[1]} else: none
+ sl uint[2]; if _find_caps(s,pos,2,sl[..],dc,sc): Match{start=sl[0] end=sl[1]} else: none
 /// Finds the first match at or after byte `pos` (preserving anchor context of full `s`).
 Regex.find_from(s str,pos uint) ?Match uses alloc: _find_dc(s,pos,none)
 /// Finds the first match of `self` in `s` in linear time.
 Regex.find(s str) ?Match uses alloc: _find_dc(s,0,none)
 /// Returns true iff `self` matches anywhere in `s`.
-Regex.is_match(s str) bool uses alloc:
- if ops.len==0: return false
- if has_bm_match: return _bm_is_match(self,s)
- _find_dc(s,0,none)!=none
+Regex.is_match(s str) bool uses alloc { ops.len!=0&&(if has_bm_match: _bm_is_match(self,s) else: _find_dc(s,0,none)!=none) }
 /// Returns all non-overlapping matches in `s` (advances by 1 byte on zero-length matches).
 Regex.find_all(s str) vec.Vec<Match> uses alloc:
  out=vec.new<Match>(); pos=0
@@ -372,15 +371,15 @@ Regex.find_all(s str) vec.Vec<Match> uses alloc:
   needle=pfx[..pfx_len] as str
   while (if pfx_len==1: str.index_of_byte(s[pos..],needle[0]) else: str.find(s[pos..],needle)) as off { start=pos+off; pos=start+pfx_len; out.push(Match{=start end=pos}) }
   return out
- use dc=re.dead_cache_new(if has_bm: 1 else: ops.len,s.len)
- while pos<=s.len { m=_find_dc(s,pos,&dc) else break; out.push(m); if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
+ use dc=re.dead_cache_new(if has_bm: 1 else: ops.len,s.len); use sc=re.pike_scratch_new()
+ while pos<=s.len { m=_find_dc(s,pos,&dc,&sc) else break; out.push(m); if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out
 
 Regex._replace(s,rep str,all bool) str.Buf uses alloc:
  if ops.len==0: return str.buf_from(s)
  expand=rep.len>=2&&str.index_of_byte(rep,'$')!=none
  if all&&pfx_exact&&!expand&&pfx_len<=32&&(s.len<=65536||rep.len>=pfx_len): return str.replace_all(s,pfx[..pfx_len] as str,rep)
- b=str.buf_with_cap(if s.len>65536: 256 else: s.len); last=0; pos=0; use dc=re.dead_cache_new(if has_bm: 1 else: ops.len,s.len)
+ b=str.buf_with_cap(if s.len>65536: 256 else: s.len); last=0; pos=0; use dc=re.dead_cache_new(if has_bm: 1 else: ops.len,s.len); use sc=re.pike_scratch_new()
  if !expand&&has_bm:
   while pos<=s.len:
    m=_bm_find(self,s,pos,if all: &dc else: none) else break
@@ -389,7 +388,7 @@ Regex._replace(s,rep str,all bool) str.Buf uses alloc:
    if m.start==last { if last==s.len: break; pos++ }
  else:
   sl uint[32]; ng=if ngroups>re.MAX_CAPS: re.MAX_CAPS else: ngroups; n=if expand: ng*2 else: 2
-  while pos<=s.len&&_find_caps(s,pos,n,sl[..],if all: &dc else: none):
+  while pos<=s.len&&_find_caps(s,pos,n,sl[..],if all: &dc else: none,if all: &sc else: none):
    ms=sl[0]; if ms>last: b.push(s[last..ms])
    if expand: re.expand_rep(&b,s,rep,sl[..n]) else: b.push(rep)
    last=sl[1]; pos=last; if !all: break
@@ -404,8 +403,8 @@ Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
 /// Splits `s` around all non-overlapping matches (advances by 1 byte on zero-length matches).
 Regex.split(s str) vec.Vec<str> uses alloc:
  if pfx_exact&&0<pfx_len<=32: return re.split_literal(s,pfx[..pfx_len] as str)
- out=vec.new<str>(); last=0; pos=0; use dc=re.dead_cache_new(if has_bm: 1 else: ops.len,s.len)
- while pos<=s.len { m=_find_dc(s,pos,&dc) else break; out.push(s[last..m.start]); last=m.end; if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
+ out=vec.new<str>(); last=0; pos=0; use dc=re.dead_cache_new(if has_bm: 1 else: ops.len,s.len); use sc=re.pike_scratch_new()
+ while pos<=s.len { m=_find_dc(s,pos,&dc,&sc) else break; out.push(s[last..m.start]); last=m.end; if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out.push(s[last..]); out
 /// Escapes all regex metacharacters in `s` with a leading backslash.
 escape(s str) str.Buf uses alloc: re.escape(s)

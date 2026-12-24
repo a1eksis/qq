@@ -383,8 +383,10 @@ push_kv_f64(b *str.Buf,first bool,k str,v f64) bool uses alloc:
 /// Creates a typed JSON object or array writer. Call `finish` to borrow the completed JSON.
 object(cap uint=128) jb.Obj uses alloc: jb.new(cap)
 array(cap uint=128) jb.Arr uses alloc: jb.array(cap)
-/// Validates and pretty-prints `json` with `indent` spaces per nesting level (capped at 16).
-pretty(json str,indent uint) str.Buf!badjson uses alloc { if !validate(json) { fail badjson }; jx.pretty_valid(json,indent) }
+/// Default maximum output size in bytes for `pretty` (16 MiB).
+const DEFAULT_PRETTY_MAX_BYTES uint = jx.DEFAULT_PRETTY_MAX_BYTES
+/// Validates and pretty-prints `json` with `indent` spaces per level (step <= 16, total indent <= 64 cols, output <= `max_bytes`).
+pretty(json str,indent uint,max_bytes uint=DEFAULT_PRETTY_MAX_BYTES) str.Buf!badjson|limit uses alloc { if !validate(json) { fail badjson }; jx.pretty_valid_bounded(json,indent,max_bytes)? }
 
 test "json valid docs, escapes, surrogates, and obj_get":
  assert(validate("null")&&validate("true")&&validate("false"))
@@ -430,7 +432,8 @@ test "json valid docs, escapes, surrogates, and obj_get":
  ai_bad=arr_iter("[1,bad]"); _=ai_bad.next(); assert(ai_bad.next()==none&&!ai_bad.ok()); ai_emp=arr_iter(" [ ] "); assert(ai_emp.next()==none&&ai_emp.ok())
  pr=pretty("{\"a\":[1,{\"b\":true}],\"e\":{}}",2) !_: trap()
  assert(pr.as_str()=="{\n  \"a\": [\n    1,\n    {\n      \"b\": true\n    }\n  ],\n  \"e\": {}\n}"&&validate(pr.as_str()))
- pbad=false; bp=pretty("{bad}",2) !badjson { pbad=true; str.buf_new() }; assert(pbad)
+ pbad=false; bp=pretty("{bad}",2) catch { badjson: { pbad=true; str.buf_new() } limit: str.buf_new() }; assert(pbad)
+ plim=false; _=pretty("{\"a\":[1,2,3]}",2,10) catch { limit: { plim=true; str.buf_new() } badjson: str.buf_new() }; assert(plim)
  eb=str.buf_new(); raw byte[5] = ['a','"',0x00,0x1f,'\n']; push_str(&eb,raw[..] as str)
  assert(eb.as_str()=="\"a\\\"\\u0000\\u001f\\n\""&&validate(eb.as_str()))
  u8b=str.buf_new(); u8d=str.buf_new()

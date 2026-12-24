@@ -289,18 +289,13 @@ write_f64(b *str.Buf,v f64) bool uses alloc:
 
 const _NL_SP = "\n                                                                "
 const _C_NL_SP = ",\n                                                                "
+const _MAX_INDENT_COLS uint = 64
+/// Default output byte cap for `pretty_valid_bounded` and `json.pretty` (16 MiB).
+const DEFAULT_PRETTY_MAX_BYTES uint = 16_777_216
 
-_push_sp(b *str.Buf,n uint) uses alloc:
- rem=n
- while rem>=64 { b.push(_NL_SP[1..]); rem-=64 }
- if rem>0: b.push(_NL_SP[1..rem+1])
-
-/// Pretty-prints a pre-validated RFC 8259 JSON document with `indent` spaces per level (capped at 16).
-pretty_valid(s str,indent uint) str.Buf uses alloc:
- step=if indent>16: 16 else: indent
- n=s.len
- cap=if n>16777216: 65536 elif n<64: 64 else: n+(n>>1)
- out=str.buf_with_cap(cap)
+_pretty_into(s str,indent,max_bytes uint,out *str.Buf)!limit uses alloc:
+ step=if indent>16: 16 else: indent; n=s.len
+ if n>max_bytes: fail limit
  depth=0; i=0
  while i<n:
   c=s[i]
@@ -317,50 +312,49 @@ pretty_valid(s str,indent uint) str.Buf uses alloc:
     if b[off]=='"' { i++; done=true; break }
     i++; if i<n: i++
    if !done:
-    while i<n:
-     sc=s[i]; i++
-     if sc=='"': break
-     if sc=='\\'&&i<n: i++
+    while i<n { sc=s[i]; i++; if sc=='"': break; if sc=='\\'&&i<n: i++ }
+   if i-st>max_bytes-out.len: fail limit
    out.push(s[st..i])
   elif c==',':
-   ind=depth*step
-   if ind<=64: out.push(_C_NL_SP[..ind+2])
-   else { out.push(_C_NL_SP); _push_sp(&out,ind-64) }
-   i++
+   ind=depth*step; ind min=_MAX_INDENT_COLS
+   if ind+2>max_bytes-out.len: fail limit
+   out.push(_C_NL_SP[..ind+2]); i++
   elif c==':':
-   out.push_byte(':'); out.push_byte(' '); i++
+   if 2>max_bytes-out.len: fail limit
+   out.push(": "); i++
   elif c=='['||c=='{':
+   if 1>max_bytes-out.len: fail limit
    out.push_byte(c); i++
-   while i<n:
-    wc=s[i]
-    if wc>0x20||!(wc in ' ','\n','\r','\t'): break
-    i++
-   if i<n&&s[i]==c+2 { out.push_byte(s[i]); i++ }
+   while i<n&&s[i]<=0x20&&(s[i] in ' ','\n','\r','\t'): i++
+   if i<n&&s[i]==c+2 { if 1>max_bytes-out.len { fail limit }; out.push_byte(s[i]); i++ }
    else:
     if depth<128: depth++
-    ind=depth*step
-    if ind<=64: out.push(_NL_SP[..ind+1])
-    else { out.push(_NL_SP); _push_sp(&out,ind-64) }
+    ind=depth*step; ind min=_MAX_INDENT_COLS
+    if ind+1>max_bytes-out.len: fail limit
+    out.push(_NL_SP[..ind+1])
   elif c==']'||c=='}':
    if depth>0: depth--
-   ind=depth*step
-   if ind<=64: out.push(_NL_SP[..ind+1])
-   else { out.push(_NL_SP); _push_sp(&out,ind-64) }
-   out.push_byte(c); i++
+   ind=depth*step; ind min=_MAX_INDENT_COLS
+   if ind+2>max_bytes-out.len: fail limit
+   out.push(_NL_SP[..ind+1]); out.push_byte(c); i++
   elif c<=0x20&&(c in ' ','\n','\r','\t'):
-   i++
-   while i<n:
-    wc=s[i]
-    if wc>0x20||!(wc in ' ','\n','\r','\t'): break
-    i++
+   i++; while i<n&&s[i]<=0x20&&(s[i] in ' ','\n','\r','\t'): i++
   else:
    st=i
-   while i<n:
-    tc=s[i]
-    if tc in 0x20,0x0a,0x0d,0x09,',',':',']','}','[','{','"': break
-    i++
+   while i<n&&!(s[i] in 0x20,0x0a,0x0d,0x09,',',':',']','}','[','{','"'): i++
+   if i-st>max_bytes-out.len: fail limit
    out.push(s[st..i])
- out
+
+/// Pretty-prints a pre-validated RFC 8259 JSON document with bounded indentation (<= 64 cols) and output byte cap.
+pretty_valid_bounded(s str,indent uint,max_bytes uint=DEFAULT_PRETTY_MAX_BYTES) str.Buf!limit uses alloc:
+ n=s.len; if n>max_bytes: fail limit
+ cap=if n>65536: 65536 elif n<64: 64 else: n+(n>>1); cap min=max_bytes
+ out=str.buf_with_cap(cap); _pretty_into(s,indent,max_bytes,&out)?; out
+
+/// Pretty-prints a pre-validated RFC 8259 JSON document with `indent` spaces per level (step <= 16, total indent <= 64 cols).
+pretty_valid(s str,indent uint) str.Buf uses alloc:
+ n=s.len; cap=if n>16777216: 65536 elif n<64: 64 else: n+(n>>1)
+ out=str.buf_with_cap(cap); _pretty_into(s,indent,0xffff_ffff_ffff_ffff,&out) !_: {}; out
 
 const _SWAR_ONES = 0x0101_0101_0101_0101; const _SWAR_HIGH = 0x8080_8080_8080_8080
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
@@ -484,10 +478,12 @@ test "json_ext f64 exact boundaries, subnormals, and overflow":
  assert(_f64_eq(b.as_str(),0x3ff0000000000001))
  b.clear(); b.push("0."); for _..1000 { b.push_byte('0') }; b.push("1e1001")
  assert(_f64_eq(b.as_str(),0x3ff0000000000000))
- // pretty_valid: escapes, empty containers, indent clamp (>16), and deep-nesting indentation DoS cap (>128).
+ // pretty_valid: escapes, empty containers, indent clamp (>16), 64-col indent cap, and bounded output cap.
  p0=pretty_valid("{\"a\":[ ],\"b\":\"x\\\\\\\"y\",\"c\":{}}",2)
  assert(p0.as_str()=="{\n  \"a\": [],\n  \"b\": \"x\\\\\\\"y\",\n  \"c\": {}\n}")
  p1=pretty_valid("[1]",99); assert(p1.as_str()=="[\n                1\n]")
- deep=str.repeat("[",140); deep.push("1"); close_d=str.repeat("]",140); deep.push(close_d.as_str())
+ deep=str.repeat("[",128); for _..200 { deep.push("1,") }; deep.push("1"); close_d=str.repeat("]",128); deep.push(close_d.as_str())
  pd=pretty_valid(deep.as_str(),16)
- assert(pd.len<140*2100&&str.contains(pd.as_str(),"1"))
+ assert(pd.len<32_000&&str.contains(pd.as_str(),"1"))
+ hit_lim=false; _=pretty_valid_bounded(deep.as_str(),16,1024) !limit: hit_lim=true
+ assert(hit_lim)

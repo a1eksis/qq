@@ -1,0 +1,189 @@
+/// Regression tests for Issue #41 Wave 3 parser, regex, UUID, and decimal fixes:
+/// #9, #37, #38, #39, #40, #47, #48, #49, #52, #53, #92, #93, #94.
+
+import std/decimal
+import std/html
+import std/json
+import std/json_ext as jx
+import std/regex
+import std/regex_ext as re
+import std/str
+import std/uuid
+import std/xml
+
+test "json.pretty bounds indentation and total output bytes (#37)":
+ use b = str.buf_with_cap(22000)
+ for _..64: b.push_byte('[')
+ for i..10000:
+  if i > 0: b.push_byte(',')
+  b.push_byte('1')
+ for _..64: b.push_byte(']')
+ use p = json.pretty(b.as_str(), 16)?
+ assert(p.len < 800_000 && json.validate(p.as_str()))
+ hit_lim = false
+ _ = json.pretty(b.as_str(), 16, 100_000) catch { limit: { hit_lim = true; str.buf_new() } badjson: str.buf_new() }
+ assert(hit_lim)
+ hit_ext = false
+ _ = jx.pretty_valid_bounded(b.as_str(), 16, 1024) !limit: hit_ext = true
+ assert(hit_ext)
+
+test "xml enforces tag matching, escape sanitization, Unicode names, and phases (#9, #38-#40)":
+ for bad in [
+  "<a><b></a></b>", "<a><b/></b>", "<a><b></b></c>", "<a><b></B></a>",
+  "<a/><b/>", "<a></a><b></b>", "text<a/>", "<a/>text", "<!-- c -->",
+  "<a/><!DOCTYPE a>", "<!DOCTYPE a><!DOCTYPE b><a/>", "<a><!DOCTYPE a></a>",
+  "<![CDATA[x]]><a/>", "<a/><![CDATA[x]]>",
+  "<\xc2\xa0/>", "<\xc3\x97/>", "<\xc3\xb7/>", "<\xe2\x98\x83/>", "<\xf0\x9f\x98\x80/>", "<\xc2\xb7/>", "<a\xc2\xa0/>"
+ ]:
+  failed = false
+  sc = xml.scanner(bad)
+  while true:
+   t = sc.next() !bad_xml { failed = true; break }
+   if t.kind == xml.TokKind.eof: break
+  assert(failed)
+ // Tag mismatch is caught upfront on the first token.
+ sc_mm = xml.scanner("<a><b></a></b>")
+ mm_failed = false
+ _ = sc_mm.next() !bad_xml: mm_failed = true
+ assert(mm_failed)
+ // xml.escape sanitizes NUL, C0 controls, U+FFFE, U+FFFF, and invalid UTF-8 into parseable XML 1.0.
+ use dirty = str.buf_from("<a&")
+ for c in 0..32: dirty.push_byte(c as byte)
+ dirty.push("\xef\xbf\xbe\xef\xbf\xbf\x80\xff>")
+ use esc = xml.escape(dirty.as_str())
+ use doc = str.buf_from("<r>"); doc.push(esc.as_str()); doc.push("</r>")
+ sc_e = xml.scanner(doc.as_str())
+ assert(sc_e.next()?.kind == xml.TokKind.start)
+ txt = sc_e.next()?; assert(txt.kind == xml.TokKind.text)
+ assert(sc_e.next()?.kind == xml.TokKind.end && sc_e.next()?.kind == xml.TokKind.eof)
+ // Valid XML 1.0 Unicode names and prolog/epilog comments/PIs succeed.
+ sc_ok = xml.scanner("<?xml version=\"1.0\"?><!-- p --><é a·=\"1\" b\xcc\x80=\"2\"><文/></é><!-- e -->  ")
+ assert(sc_ok.next()?.kind == xml.TokKind.pi && sc_ok.next()?.kind == xml.TokKind.comment)
+ assert(sc_ok.next()?.name == "é" && sc_ok.next()?.name == "文" && sc_ok.next()?.name == "é")
+ assert(sc_ok.next()?.kind == xml.TokKind.comment && sc_ok.next()?.kind == xml.TokKind.eof)
+
+test "regex glob linear time on adversarial patterns (#47)":
+ use s = str.repeat("a", 40_000)
+ use p1 = str.buf_from("*")
+ for _..20_000: p1.push_byte('a')
+ p1.push_byte('b')
+ assert(!regex.glob(p1.as_str(), s.as_str()))
+ use p2 = str.buf_from("*")
+ for _..19_998: p2.push_byte('a')
+ p2.push("?b*")
+ assert(!regex.glob(p2.as_str(), s.as_str()))
+ use p3 = str.buf_new()
+ for _..10_000: p3.push("*a")
+ p3.push("*b")
+ assert(!regex.glob(p3.as_str(), s.as_str()))
+ use p4 = str.buf_from("*")
+ for _..10_000: p4.push("a?")
+ p4.push("b*")
+ assert(!regex.glob(p4.as_str(), s.as_str()))
+ use p5 = str.buf_from("*")
+ for _..10_000: p5.push_byte('a')
+ p5.push("?a*")
+ assert(regex.glob(p5.as_str(), s.as_str()))
+ assert(regex.glob("", "") && !regex.glob("", "a") && regex.glob("***", "") && regex.glob("???", "abc") && !regex.glob("???", "ab"))
+ assert(regex.glob("*a?c*", "xxaxcyy") && !regex.glob("*a?c*", "xxaxdyy"))
+
+test "regex >64-op PikeVM reuses scratch across multi-match scans (#48)":
+ use rx = regex.compile("(a{1,5}|b{1,5}|c{1,5}|d{1,5}|e{1,5}|f{1,5}|g{1,5}|h{1,5}|i{1,5}|j{1,5}|k{1,5}|l{1,5})")?
+ assert(rx.ops.len > 64 && !rx.has_bm)
+ use txt = str.repeat("a1b2c3d4", 40)
+ use ms = rx.find_all(txt.as_str())
+ assert(ms.len == 160 && ms[0].start == 0 && ms[0].end == 1 && ms[159].start == 318 && ms[159].end == 319)
+ use sp = rx.split(txt.as_str())
+ assert(sp.len == 161 && sp[0] == "" && sp[1] == "1")
+ use rp = rx.replace_all(txt.as_str(), "[$1]")
+ assert(rp.len == 640 && str.starts_with(rp.as_str(), "[a]1[b]2[c]3[d]4"))
+ // Verify PikeScratch allocates once and keeps identical buffer pointers across calls.
+ use sc = re.pike_scratch_new()
+ sl uint[2]
+ assert(re.pike_run(&rx.ops, &rx.classes, txt.as_str(), 0, 2, sl[..], false, none, &sc))
+ p_cur = sc.cur.ptr as uint; p_seen = sc.seen.ptr as uint; cap_cur = sc.cur.cap
+ assert(p_cur != 0 && p_seen != 0 && cap_cur >= rx.ops.len)
+ for k in 1..40:
+  assert(re.pike_run(&rx.ops, &rx.classes, txt.as_str(), k * 2, 2, sl[..], false, none, &sc))
+  assert((sc.cur.ptr as uint) == p_cur && (sc.seen.ptr as uint) == p_seen && sc.cur.cap == cap_cur)
+ // Also verify capture-slot (nslots > 2) scratch reuse with same PikeScratch.
+ sl4 uint[4]
+ assert(re.pike_run(&rx.ops, &rx.classes, txt.as_str(), 0, 4, sl4[..], false, none, &sc))
+ p_csl = sc.csl.ptr as uint; p_uv = sc.uv.ptr as uint
+ assert(p_csl != 0 && p_uv != 0 && sl4[0] == 0 && sl4[1] == 1 && sl4[2] == 0 && sl4[3] == 1)
+ for k in 1..20:
+  assert(re.pike_run(&rx.ops, &rx.classes, txt.as_str(), k * 2, 4, sl4[..], false, none, &sc))
+  assert((sc.csl.ptr as uint) == p_csl && (sc.uv.ptr as uint) == p_uv)
+
+test "regex nullable-alternation priority matches leftmost-first semantics (#49)":
+ r1 = regex.compile("(c{0,2}|[^a])+")?; m1 = r1.find("c22") else trap(); c1 = r1.captures("c22") else trap()
+ assert(m1.start == 0 && m1.end == 1 && (c1.get(1, "c22") ?? "!") == "")
+ r2 = regex.compile("(c{0,2}|[^a])*")?; m2 = r2.find("c22") else trap()
+ assert(m2.start == 0 && m2.end == 1)
+ r3 = regex.compile("(c{0,2}|[^a])+b")?; m3 = r3.find("c22b") else trap()
+ assert(m3.start == 0 && m3.end == 4)
+ r4 = regex.compile("(c{0,2}|[^a])+?")?; m4 = r4.find("c22") else trap(); c4 = r4.captures("c22") else trap()
+ assert(m4.start == 0 && m4.end == 1 && (c4.get(1, "c22") ?? "!") == "c")
+ r5 = regex.compile("(a?|b)+")?; m5 = r5.find("ab") else trap()
+ assert(m5.start == 0 && m5.end == 1)
+ r6 = regex.compile("(a*|b)+")?; m6 = r6.find("ab") else trap()
+ assert(m6.start == 0 && m6.end == 1)
+ r7 = regex.compile("(a?|b)+b")?; m7 = r7.find("ab") else trap()
+ assert(m7.start == 0 && m7.end == 2)
+ m8 = r1.find("ccc22") else trap(); assert(m8.start == 0 && m8.end == 3)
+ m9 = r1.find("22") else trap(); assert(m9.start == 0 && m9.end == 0)
+
+test "html handles abrupt/--!> comments and raw-text elements without mutating Page (#52, #53)":
+ for doc in ["<!--><a/>", "<!---><a/>", "<!--a--!><a/>", "<!--a---!><a/>", "<!----!><a/>", "<!----><a/>"]:
+  pg = html.parse(doc); p = 0
+  t = pg.next(&p) else trap()
+  assert(t.name == "a")
+ pg_txt = html.parse("<div>hi<!-->world<!--x--!>!</div>")
+ pt = 0; _ = pg_txt.next(&pt); use scr = str.buf_new()
+ assert(pg_txt.text(&pt, "div", &scr) == "hiworld!")
+ for raw_doc in [
+  "<xmp><bad></xmp><ok>",
+  "<iframe><bad></iframe><ok>",
+  "<noembed><bad></noembed><ok>",
+  "<noframes><bad></noframes><ok>",
+  "<XMP><bad></xmp><ok>"
+ ]:
+  pg2 = html.parse(raw_doc); p2 = 0
+  t2 = pg2.next(&p2) else trap()
+  assert(t2.name == "ok")
+ pg3 = html.parse("<plaintext><bad></plaintext><still_bad>")
+ p3 = 0; assert(pg3.next(&p3) == none && p3 == pg3.src.len)
+ // Immutable Page keeps prior Tag borrows live across subsequent next() calls while skipping textarea RCDATA.
+ pg4 = html.parse("<a href=1><textarea id=t><bad> &amp; </textarea><textarea title=\"a>b\"><evil></textarea><ok>")
+ p4 = 0
+ ta = pg4.next(&p4) else trap()
+ tb = pg4.next(&p4) else trap()
+ assert(ta.name == "a" && tb.name == "textarea" && (tb.attr("id") ?? "") == "t")
+ assert(pg4.text(&p4, "textarea", &scr) == "<bad> &")
+ tc = pg4.next(&p4) else trap()
+ assert(tc.name == "textarea" && (tc.attr("title") ?? "") == "a>b" && ta.name == "a")
+ // Calling next() directly after <textarea> skips embedded <evil> markup cleanly.
+ td = pg4.next(&p4) else trap()
+ assert(td.name == "ok")
+
+test "uuid v7_at overflow, V7Clock 12-bit rand_a, and decimal zero-scale continuity (#92-#94)":
+ ovf = false
+ _ = uuid.v7_at(0x1_0000_0000_0000, 0, 0) !overflow: ovf = true
+ assert(ovf)
+ max_u = uuid.v7_at(0xffff_ffff_ffff, 0x0fff, 0x3fff_ffff_ffff_ffff)?
+ assert((max_u.timestamp_ms() ?? 0) == 0xffff_ffff_ffff)
+ saw_hi = false; saw_non_one = false
+ for _..64:
+  c = uuid.v7_clock()
+  u = c.next_at(0)?
+  assert((u.timestamp_ms() ?? 1) == 0)
+  ra = u.hi & 0x0fff
+  if (ra & 0x0800) != 0: saw_hi = true
+  if ra != 1: saw_non_one = true
+ assert(saw_hi && saw_non_one)
+ assert((decimal.parse("0e-38") else trap()).scale == 38)
+ assert((decimal.parse("0e-39") else trap()).scale == 38)
+ assert((decimal.parse("0e-999") else trap()).scale == 38)
+ assert((decimal.parse("-0e-39") else trap()).scale == 38)
+ assert((decimal.parse("0e39") else trap()).scale == 0)
+ assert((decimal.parse("0.00e+1") else trap()).scale == 1)

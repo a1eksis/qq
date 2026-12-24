@@ -5,8 +5,10 @@
 import std/map
 import std/str
 import std/unicode
+import std/xml_name as xn
 
 const _MAX_ATTRS uint=512
+const _MAX_DEPTH uint=128
 
 /// Token kind emitted by the streaming XML `Scanner`.
 enum TokKind: start,end,empty,text,cdata,comment,pi,eof
@@ -21,11 +23,18 @@ struct Attr: name str,val str
 /// Validates the attribute slice once in O(N) on the first `next()` call and caches `validated`.
 struct AttrIter: src str,pos,count uint,validated bool
 
-/// Zero-copy streaming XML 1.0 parser and scanner with bounded nesting depth.
-struct Scanner: src str,pos,depth,max_depth uint,validated bool
+/// Zero-copy streaming XML 1.0 parser and scanner with bounded nesting depth,
+/// tag-matching stack, and document phase tracking (prolog -> root -> epilog).
+struct Scanner:
+ src str
+ pos,depth,max_depth uint
+ validated,seen_doctype bool
+ phase byte
 
-/// Creates a streaming XML 1.0 parser/scanner over `src` with maximum tag depth `max_depth`.
-scanner(src str,max_depth uint=128) Scanner: Scanner{=src max_depth}
+/// Creates a streaming XML 1.0 parser/scanner over `src` with maximum tag depth `max_depth` (capped at 128).
+scanner(src str,max_depth uint=128) Scanner:
+ md=if max_depth>_MAX_DEPTH: _MAX_DEPTH else: max_depth
+ Scanner{=src max_depth=md}
 
 /// Creates a zero-copy attribute iterator over a raw `Tok.attrs` slice.
 attrs(s str) AttrIter: AttrIter{src=s}
@@ -33,22 +42,17 @@ attrs(s str) AttrIter: AttrIter{src=s}
 /// Returns a zero-copy attribute iterator for this token's attributes.
 Tok.attr_iter() AttrIter: AttrIter{src=attrs}
 
+_is_xml_ws(c byte) bool: c==' '||c=='\t'||c=='\n'||c=='\r'
+
 _is_xml_byte(c byte) bool: c>=0x20||c=='\t'||c=='\n'||c=='\r'
 
 _is_xml_char(cp uint) bool:
  cp==0x9||cp==0xa||cp==0xd||(0x20 <=cp <=0xd7ff)||(0xe000 <=cp <=0xfffd)||(0x10000 <=cp <=0x10ffff)
 
-_scan_name(s str,start uint) uint:
- i=start
- while i<s.len:
-  c=s[i]
-  if str.is_alpha(c)||c==':'||c>=0x80: i++
-  elif i>start&&(str.is_digit(c)||c in '-','.'): i++
-  else: break
- i
+_scan_name(s str,start uint) uint: xn.scan_name(s,start)
 
 _skip_ws(s str,i uint) uint:
- while i < s.len&&str.is_space(s[i]): i++
+ while i < s.len&&_is_xml_ws(s[i]): i++
  i
 
 _check_xml_chars(s str) bool:
@@ -76,7 +80,7 @@ _attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
   i++
  if i>=s.len: fail bad_xml
  ve=i;i++
- if i < s.len&&!str.is_space(s[i]): fail bad_xml
+ if i < s.len&&!_is_xml_ws(s[i]): fail bad_xml
  *pos=i
  (ns,ne,vs,ve)
 
@@ -127,9 +131,59 @@ _validate_attrs(s str)!bad_xml:
     if p.name==name: fail bad_xml
   count++
 
+_validate_tags(s str,max_depth uint)!bad_xml:
+ // Single-pass O(N) upfront check: valid XML 1.0 chars, tag-matching stack, and depth bound.
+ _check_xml_chars(s) else bad_xml
+ ts uint[128]; te uint[128]
+ n=s.len; i=0; d=0
+ while i < n:
+  if s[i]!='<' { i++; continue }
+  if i+1>=n: fail bad_xml
+  c1=s[i+1]
+  if c1=='?':
+   ne=_scan_name(s,i+2); if ne==i+2: fail bad_xml
+   end=str.find(s[ne..],"?>") else bad_xml
+   i=ne+end+2
+  elif c1=='!':
+   if n-i>=4&&s[i+2]=='-'&&s[i+3]=='-':
+    end=str.find(s[i+4..],"-->") else bad_xml
+    i+=4+end+3
+   elif n-i>=9&&s[i..i+9]=="<![CDATA[":
+    end=str.find(s[i+9..],"]]>") else bad_xml
+    i+=9+end+3
+   elif n-i>=10&&s[i..i+9]=="<!DOCTYPE"&&_is_xml_ws(s[i+9]):
+    i=_skip_doctype(s,i+10)?
+   else: fail bad_xml
+  elif c1=='/':
+   if d==0: fail bad_xml
+   ns=i+2; ne=_scan_name(s,ns); if ne==ns: fail bad_xml
+   j=_skip_ws(s,ne); if j>=n||s[j]!='>': fail bad_xml
+   d--; if s[ts[d]..te[d]]!=s[ns..ne]: fail bad_xml
+   i=j+1
+  else:
+   ns=i+1; ne=_scan_name(s,ns); if ne==ns: fail bad_xml
+   j=ne
+   if j < n&&s[j]!='>'&&s[j]!='/'&&!_is_xml_ws(s[j]): fail bad_xml
+   while j < n&&s[j]!='>':
+    c=s[j]
+    if c=='<'||!_is_xml_byte(c): fail bad_xml
+    if c=='"'||c=='\'':
+     q=c; j++; while j < n&&s[j]!=q { if s[j]=='<'||!_is_xml_byte(s[j]) { fail bad_xml }; j++ }
+     if j>=n: fail bad_xml
+    j++
+   if j>=n: fail bad_xml
+   is_empty=j > ne&&s[j - 1]=='/'
+   if d>=max_depth: fail bad_xml
+   if !is_empty { ts[d]=ns; te[d]=ne; d++ }
+   i=j+1
+ if d!=0: fail bad_xml
+
 _skip_doctype(s str,i uint) uint!bad_xml:
- // Skip `<!DOCTYPE ...>` including optional `[...]` internal subset with ZERO expansion.
- n=s.len;bracket=0
+ // Skip `<!DOCTYPE Name ...>` including optional `[...]` internal subset with ZERO expansion.
+ n=s.len;i=_skip_ws(s,i)
+ ne=_scan_name(s,i)
+ if ne==i||(ne<n&&s[ne]!='>'&&s[ne]!='['&&!_is_xml_ws(s[ne])): fail bad_xml
+ i=ne;bracket=0
  while i < n:
   c=s[i]
   if !_is_xml_byte(c): fail bad_xml
@@ -157,24 +211,26 @@ _skip_doctype(s str,i uint) uint!bad_xml:
  fail bad_xml
 
 /// Scans and returns the next zero-copy XML token, or `TokKind.eof` at end of input.
-/// Rejects malformed markup, illegal control characters, `--` in comments, unclosed
-/// comments/CDATA/PI/tags, and nesting exceeding `max_depth`.
+/// Enforces XML 1.0 well-formedness: single root element, tag-matching stack, strict
+/// Unicode names, valid document phases, and bounded nesting depth.
 Scanner.next() Tok!bad_xml:
  if !validated:
-  _check_xml_chars(src) else bad_xml
+  _validate_tags(src,max_depth)?
   validated=true
  s=src;n=s.len
  while true:
   if pos>=n:
-   if depth!=0: fail bad_xml
+   if depth!=0||phase!=2: fail bad_xml
    return Tok{kind=TokKind.eof}
   if s[pos]!='<':
    start=pos
    while pos < n&&s[pos]!='<':
     c=s[pos]
     if !_is_xml_byte(c): fail bad_xml
+    if phase!=1&&!_is_xml_ws(c): fail bad_xml
     if c==']'&&pos+2 < n&&s[pos+1]==']'&&s[pos+2]=='>': fail bad_xml
     pos++
+   if phase!=1: continue
    return Tok{kind=TokKind.text raw=s[start..pos]}
   start=pos
   if pos+1>=n: fail bad_xml
@@ -184,42 +240,48 @@ Scanner.next() Tok!bad_xml:
    if ne==ns: fail bad_xml
    end=str.find(s[ne..],"?>") else bad_xml
    body=s[ne..ne+end]
-   if body.len > 0&&!str.is_space(body[0]): fail bad_xml
-   if !_check_xml_chars(body): fail bad_xml
+   if body.len > 0&&!_is_xml_ws(body[0]): fail bad_xml
+   pname=s[ns..ne]
+   if str.eq_ignore_ascii(pname,"xml"):
+    if start!=0||pname!="xml"||body.len==0: fail bad_xml
    bs=_skip_ws(body,0)
    pos=ne+end+2
-   return Tok{kind=TokKind.pi name=s[ns..ne] raw=s[start..pos] attrs=body[bs..]}
+   return Tok{kind=TokKind.pi name=pname raw=s[start..pos] attrs=body[bs..]}
   if c1=='!':
    if n - pos>=4&&s[pos+2]=='-'&&s[pos+3]=='-':
     cs=pos+4
     end=str.find(s[cs..],"-->") else bad_xml
     body=s[cs..cs+end]
-    if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-')||!_check_xml_chars(body): fail bad_xml
+    if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-'): fail bad_xml
     pos=cs+end+3
     return Tok{kind=TokKind.comment raw=body}
    if n - pos>=9&&s[pos..pos+9]=="<![CDATA[":
+    if phase!=1: fail bad_xml
     cs=pos+9
     end=str.find(s[cs..],"]]>") else bad_xml
     body=s[cs..cs+end]
-    if !_check_xml_chars(body): fail bad_xml
     pos=cs+end+3
     return Tok{kind=TokKind.cdata raw=body}
-   if n - pos>=10&&s[pos..pos+9]=="<!DOCTYPE"&&str.is_space(s[pos+9]):
+   if n - pos>=10&&s[pos..pos+9]=="<!DOCTYPE"&&_is_xml_ws(s[pos+9]):
+    if phase!=0||seen_doctype: fail bad_xml
+    seen_doctype=true
     pos=_skip_doctype(s,pos+10)?
     continue
    fail bad_xml
   if c1=='/':
-   if depth==0: fail bad_xml
+   if phase!=1||depth==0: fail bad_xml
    ns=pos+2;ne=_scan_name(s,ns)
    if ne==ns: fail bad_xml
    i=_skip_ws(s,ne)
    if i>=n||s[i]!='>': fail bad_xml
-   pos=i+1;depth--
+   depth--;pos=i+1
+   if depth==0: phase=2
    return Tok{kind=TokKind.end name=s[ns..ne] raw=s[start..pos]}
+  if phase==2: fail bad_xml
   ns=pos+1;ne=_scan_name(s,ns)
   if ne==ns: fail bad_xml
   i=ne
-  if i < n&&s[i]!='>'&&s[i]!='/'&&!str.is_space(s[i]): fail bad_xml
+  if i < n&&s[i]!='>'&&s[i]!='/'&&!_is_xml_ws(s[i]): fail bad_xml
   while i < n&&s[i]!='>':
    c=s[i]
    if c=='<'||!_is_xml_byte(c): fail bad_xml
@@ -239,6 +301,10 @@ Scanner.next() Tok!bad_xml:
   if !is_empty:
    if depth>=max_depth: fail bad_xml
    depth++
+   if phase==0: phase=1
+  else:
+   if depth>=max_depth: fail bad_xml
+   if phase==0: phase=2
   kind=if is_empty: TokKind.empty else: TokKind.start
   return Tok{=kind name=s[ns..ne] raw=s[start..pos] attrs=raw_attrs}
  Tok{kind=TokKind.eof}
@@ -294,22 +360,32 @@ unescape(s str) Buf!bad_xml uses alloc:
  unescape_into(s,&out)?
  out
 
-/// Escapes `&`, `<`, `>`, `"`, and `'` for safe XML text and attribute serialization.
+/// Escapes `&`, `<`, `>`, `"`, and `'` for safe XML 1.0 text and attribute serialization.
+/// Replaces illegal XML 1.0 characters (NUL, C0 controls, U+FFFE, U+FFFF, invalid UTF-8) with U+FFFD.
 escape_into(s str,out *Buf) uses alloc:
- run=0
- for i,c in s:
-  rep=match c:
-   '&': "&amp;"
-   '<': "&lt;"
-   '>': "&gt;"
-   '"': "&quot;"
-   '\'': "&apos;"
-   _: ""
-  if rep.len > 0:
-   if i > run: out.push(s[run..i])
-   out.push(rep)
-   run=i+1
- if run < s.len: out.push(s[run..])
+ run=0;i=0;n=s.len
+ while i < n:
+  c=s[i]
+  if c < 0x80:
+   rep=match c:
+    '&': "&amp;"
+    '<': "&lt;"
+    '>': "&gt;"
+    '"': "&quot;"
+    '\'': "&apos;"
+    _: if !_is_xml_byte(c): "\xef\xbf\xbd" else: ""
+   if rep.len > 0 { if i > run { out.push(s[run..i]) }; out.push(rep); run=i+1 }
+   i++
+  else:
+   nxt=i
+   cp=unicode.next(s,&nxt) !badutf8:
+    if i > run: out.push(s[run..i])
+    out.push("\xef\xbf\xbd"); i++; run=i; continue
+   if !_is_xml_char(cp ?? 0):
+    if i > run: out.push(s[run..i])
+    out.push("\xef\xbf\xbd"); run=nxt
+   i=nxt
+ if run < n: out.push(s[run..])
 
 /// Escapes XML special characters into a newly allocated `Buf`.
 escape(s str) Buf uses alloc:
@@ -348,21 +424,43 @@ test "xml entity decode, Unicode numeric/hex refs, and escape roundtrip":
  unescape_into("x&amp;y",&buf)?;assert(buf.as_str()=="x&y")
 
 test "xml strict error handling and anti-DoS enforcement":
- // Unclosed tag, comment, CDATA, PI, attr; `--` in comment; duplicate attrs; bad name; `]]>` in text
+ // Unclosed/mismatched tags, multi-root, bad phases, bad Unicode names, bad escape chars
  bad_docs=[
-  "<a>","</a>","<!-- unclosed","<!-- a -- b -->","<!-- a--->",
+  "<a>","</a>","<a><b></a></b>","<a><b></a>","<a/><b/>","<a></a><b></b>",
+  "text<a/>","<a/>text","<!-- only comment -->","","   ",
+  "<a/><!DOCTYPE a>","<!DOCTYPE a><!DOCTYPE b><a/>","<a><!DOCTYPE a></a>",
+  "<![CDATA[x]]><a/>","<a/><![CDATA[x]]>","<?xml version=\"1.0\"?><a/><?xml version=\"1.0\"?>",
+  " <?xml version=\"1.0\"?><a/>","<?XML version=\"1.0\"?><a/>",
+  "<!-- unclosed","<!-- a -- b -->","<!-- a--->",
   "<![CDATA[unclosed","<?pi unclosed","<a x=\"1>","<a x=\"1\"y=\"2\"/>",
   "<a x=\"1\" x=\"2\"/>","<1bad/>","<a x=\"<\"/>","<a>]]></a>",
-  "<a><b><c><d></d></c></b></a>","<a>\xef\xbf\xbe</a>","<a x=\"\xef\xbf\xbf\"/>"
+  "<a><b><c><d></d></c></b></a>","<a>\xef\xbf\xbe</a>","<a x=\"\xef\xbf\xbf\"/>",
+  "<\xc2\xa0/>","<\xe2\x98\x83/>","<\xf0\x9f\x98\x80/>","<a \xc2\xa0=\"1\"/>","<\xc2\xb7/>"
  ]
  for idx,s in bad_docs:
-  md=if idx==13: 3 else: 128
+  md=if idx==30: 3 else: 128
   sc=scanner(s,md)
   failed=false
   while true:
    tok=sc.next() !bad_xml {failed=true;break}
    if tok.kind==TokKind.eof: break
   assert(failed)
+ // Valid XML 1.0 Unicode names and prolog/epilog whitespace + PI/comments pass cleanly.
+ good_uni="<?xml version=\"1.0\"?><!-- p --><é a·=\"1\" b\xcc\x80=\"2\"><文/></é><!-- e -->  "
+ sc_u=scanner(good_uni)
+ assert(sc_u.next()?.kind==TokKind.pi&&sc_u.next()?.kind==TokKind.comment&&sc_u.next()?.name=="é")
+ assert(sc_u.next()?.name=="文"&&sc_u.next()?.name=="é"&&sc_u.next()?.kind==TokKind.comment&&sc_u.next()?.kind==TokKind.eof)
+ sc_ws=scanner("  <?pi ok?><a/>  ")
+ assert(sc_ws.next()?.kind==TokKind.pi&&sc_ws.next()?.kind==TokKind.empty&&sc_ws.next()?.kind==TokKind.eof)
+ // xml.escape replaces NUL, C0 controls, U+FFFE, U+FFFF, and invalid UTF-8 with U+FFFD so output is always valid XML 1.0.
+ dirty=str.buf_from("<a&"); dirty.push_byte(0); dirty.push_byte(1); dirty.push_byte(0x0b); dirty.push("\xef\xbf\xbe\xef\xbf\xbf\xff\t\n\r>")
+ esc_d=escape(dirty.as_str())
+ wrap=str.buf_from("<r>"); wrap.push(esc_d.as_str()); wrap.push("</r>")
+ sc_e=scanner(wrap.as_str())
+ assert(sc_e.next()?.kind==TokKind.start)
+ etxt=sc_e.next()?; assert(etxt.kind==TokKind.text)
+ assert(sc_e.next()?.kind==TokKind.end&&sc_e.next()?.kind==TokKind.eof)
+ eu=unescape(etxt.raw)?; assert(eu.as_str()=="<a&\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\t\n\r>")
  bad_attr_chars=false; ai=attrs("x=\"\xef\xbf\xbe\""); _=ai.next() !bad_xml: bad_attr_chars=true
  assert(bad_attr_chars)
  // Billion Laughs DOCTYPE entity is NOT expanded: `&lol;` fails unknown entity on unescape!

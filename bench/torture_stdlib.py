@@ -3558,7 +3558,7 @@ main() uses alloc io:
   prev = u
 
  // 2) RFC 9562 Appendix A.6 v7 vector + V7Clock monotonicity, rollback, and 12-bit rollover
- v7v = uuid.v7_at(0x017f_22e2_79b0, 0x0cc3, 0x18c4_dc0c_0c07_398f)
+ v7v = uuid.v7_at(0x017f_22e2_79b0, 0x0cc3, 0x18c4_dc0c_0c07_398f) !_: uuid.nil()
  if !fmt_eq(v7v, "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") || (v7v.timestamp_ms() ?? 0) != 0x017f_22e2_79b0:
   out.push("v7_rfc;")
  clk = uuid.v7_clock()

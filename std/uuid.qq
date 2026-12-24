@@ -52,9 +52,11 @@ v4() Uuid!rand uses io:
  l = (bytes.read_u64_be(raw[..], 8) & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
  Uuid{hi=h lo=l}
 
-/// Packs the low 48 bits of Unix milliseconds, 12 bits of `rand_a` and 62 bits of `rand_b` into a UUIDv7.
-v7_at(ms uint, rand_a half, rand_b uint) Uuid:
- h = ((ms & 0xffff_ffff_ffff) << 16) | 0x7000 | ((rand_a as uint) & 0x0fff)
+/// Packs a 48-bit Unix millisecond timestamp, 12 bits of `rand_a` and 62 bits of `rand_b` into a UUIDv7.
+/// Fails with `overflow` when `ms > 0xffff_ffff_ffff`.
+v7_at(ms uint, rand_a half, rand_b uint) Uuid!overflow:
+ if ms > 0xffff_ffff_ffff: fail overflow
+ h = (ms << 16) | 0x7000 | ((rand_a as uint) & 0x0fff)
  l = 0x8000_0000_0000_0000 | (rand_b & 0x3fff_ffff_ffff_ffff)
  Uuid{hi=h lo=l}
 
@@ -65,30 +67,32 @@ v7_from_ms(ms uint) Uuid!rand|overflow uses io:
  rand.fill_random(raw[..])?
  ra = bytes.read_u16_be(raw[..], 0) as half
  rb = bytes.read_u64_be(raw[..], 2)
- v7_at(ms, ra, rb)
+ v7_at(ms, ra, rb)?
 
 /// Generates a UUIDv7 using the Unix wall clock and OS randomness.
 v7() Uuid!badtime|rand|overflow uses io: v7_from_ms(time.unix_ms()?)?
 
 /// Stateful strictly-monotonic RFC 9562 §6.2 Method 1 UUIDv7 generator (zero global state).
-struct V7Clock: last_ms uint, seq half
+struct V7Clock: last_ms uint, seq half, started bool
 
 /// Creates an independent clock for generating monotonically increasing UUIDv7 values.
 v7_clock() V7Clock: V7Clock{}
 
 /// Generates the next strictly monotonic UUIDv7 at Unix millisecond timestamp `ms`.
 V7Clock.next_at(ms uint) Uuid!rand|overflow uses io:
- if ms > 0xffff_ffff_ffff || (last_ms == 0xffff_ffff_ffff && seq == 0x0fff): fail overflow
+ init = started || last_ms != 0 || seq != 0
+ if ms > 0xffff_ffff_ffff || (init && last_ms == 0xffff_ffff_ffff && seq == 0x0fff): fail overflow
  raw byte[10]
  rand.fill_random(raw[..])?
  rb = bytes.read_u64_be(raw[..], 2)
- if ms > last_ms:
+ if !init || ms > last_ms:
+  started = true
   last_ms = ms
-  seq = (bytes.read_u16_be(raw[..], 0) & 0x07ff) as half
+  seq = (bytes.read_u16_be(raw[..], 0) & 0x0fff) as half
  else:
   if seq < 0x0fff { seq++ }
   else { last_ms++; seq = 0 }
- v7_at(last_ms, seq, rb)
+ v7_at(last_ms, seq, rb)?
 
 /// Generates the next strictly monotonic UUIDv7 even if the wall clock moves backwards.
 V7Clock.next() Uuid!badtime|rand|overflow uses io: next_at(time.unix_ms()?)?
@@ -234,10 +238,23 @@ test "uuid RFC 9562 v4, v5, v7, V7Clock monotonicity, bytes, and formatting":
  // v4 version & variant bits + uniqueness.
  u4a = v4()?; u4b = v4()?
  assert(u4a.version() == 4 && u4a.variant() == VAR_RFC && u4a.timestamp_ms() == none && !u4a.eq(u4b))
- // RFC 9562 Appendix A.6 exact UUIDv7 test vector.
- vec7 = v7_at(0x017f_22e2_79b0, 0x0cc3, 0x18c4_dc0c_0c07_398f)
+ // RFC 9562 Appendix A.6 exact UUIDv7 test vector and 48-bit overflow rejection.
+ vec7 = v7_at(0x017f_22e2_79b0, 0x0cc3, 0x18c4_dc0c_0c07_398f)?
  assert(vec7.version() == 7 && vec7.variant() == VAR_RFC && (vec7.timestamp_ms() ?? 0) == 0x017f_22e2_79b0)
  assert(_fmt_eq(vec7, "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"))
+ v7_ovf = false
+ _ = v7_at(0x1_0000_0000_0000, 0, 0) !overflow: v7_ovf = true
+ assert(v7_ovf)
+ // Fresh V7Clock.next_at(0) seeds full 12-bit rand_a (not fixed seq 1 or masked to 11 bits).
+ saw_hi_bit = false; saw_non_one = false
+ for _..64:
+  c0 = v7_clock()
+  u0 = c0.next_at(0)?
+  assert((u0.timestamp_ms() ?? 1) == 0)
+  ra0 = u0.hi & 0x0fff
+  if (ra0 & 0x0800) != 0: saw_hi_bit = true
+  if ra0 != 1: saw_non_one = true
+ assert(saw_hi_bit && saw_non_one)
  // Explicit timestamps and strict monotonic ordering across rollback and 12-bit rollover.
  u7 = v7_from_ms(1_700_000_000_000)?; assert(u7.version() == 7 && u7.variant() == VAR_RFC && (u7.timestamp_ms() ?? 0) == 1_700_000_000_000)
  invalid = false

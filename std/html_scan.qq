@@ -1,4 +1,4 @@
-/// Internal HTML raw-element end-tag boundary scanning.
+/// Internal HTML escaping and raw-element end-tag scanning.
 import std/str
 
 _space(c byte) bool: c<=' '&&(c==' '||('\t'<=c<='\r'&&c!=11))
@@ -49,3 +49,39 @@ _raw_quoted(s str,i uint) uint:
   elif c=='/': named=false
   elif !_space(c): named=true
  i
+
+_unquoted(c byte) str:
+ match c:
+  '=': "&#61;"
+  '`': "&#96;"
+  '/': "&#47;"
+  ' ': "&#32;"
+  '\t': "&#9;"
+  '\n': "&#10;"
+  '\x0c': "&#12;"
+  '\r': "&#13;"
+  '\0': "&#xfffd;"
+  _: ""
+
+pkg push_escaped(out *Buf,s str,unquoted bool=false) uses alloc:
+ i=0
+ while i<s.len:
+  c=s[i]
+  rep=match c:
+   '&': "&amp;"
+   '<': "&lt;"
+   '>': "&gt;"
+   '"': "&quot;"
+   '\'': "&#39;"
+   _: if unquoted: _unquoted(c) else: ""
+  if rep.len>0 { out.push(rep); i++; continue }
+  start=i; i++
+  // Copy a plain run. The next candidate still goes through the exact match above.
+  if unquoted:
+   while i<s.len&&s[i]>'>'&&s[i]!='`': i++
+  else:
+   while i<s.len:
+    c=s[i]
+    if '"'<=c<='\''||'<'<=c<='>': break
+    i++
+  out.push(s[start..i])

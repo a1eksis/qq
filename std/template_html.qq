@@ -6,6 +6,7 @@
 /// Zero `trust`, zero `uses mem`, zero heap allocations in tokenizer state.
 
 import std/str
+import std/html_scan as hs
 
 enum _State: data,tag_open,end_tag_open,tag_name,before_attr,attr_name,after_attr,before_value,attr_dq,attr_sq,attr_uq,self_close,markup,cdata_open,cdata,comment,decl,script_data,script_esc,script_double,style_data,rawtext,rcdata
 enum _RawTag: none_,script,style,xmp,iframe,noembed,noframes,noscript,plaintext,title,textarea
@@ -35,30 +36,7 @@ pkg struct HtmlCtx:
 
 pkg ctx_new() HtmlCtx: HtmlCtx{st=_State.data raw=_RawTag.none_}
 
-_escape_into(s str, out *Buf, uq bool) uses alloc:
- run = 0
- for i, c in s:
-  rep = match c:
-   '&': "&amp;"
-   '<': "&lt;"
-   '>': "&gt;"
-   '"': "&quot;"
-   '\'': "&#39;"
-   '=': if uq: "&#61;" else: ""
-   '`': if uq: "&#96;" else: ""
-   '/': if uq: "&#47;" else: ""
-   ' ': if uq: "&#32;" else: ""
-   '\t': if uq: "&#9;" else: ""
-   '\n': if uq: "&#10;" else: ""
-   '\x0c': if uq: "&#12;" else: ""
-   '\r': if uq: "&#13;" else: ""
-   '\0': if uq: "&#xfffd;" else: ""
-   _: ""
-  if rep.len > 0 { if i > run: out.push(s[run..i]); out.push(rep); run = i + 1 }
- if run < s.len: out.push(s[run..])
-
-pkg escape_html_into(s str, out *Buf) uses alloc: _escape_into(s, out, false)
-pkg escape_attr_uq_into(s str, out *Buf) uses alloc: _escape_into(s, out, true)
+pkg escape_html_into(s str, out *Buf) uses alloc: hs.push_escaped(out, s)
 
 _lower(c byte) byte: if 'A' <= c <= 'Z': c + 32 else: c
 _is_alpha(c byte) bool: ('A' <= c <= 'Z') || ('a' <= c <= 'z')
@@ -363,7 +341,7 @@ HtmlCtx._mode() _Mode:
 pkg HtmlCtx.emit_str(s str, out *Buf) bool uses alloc:
  m = _mode()
  if m == _Mode.deny || (m == _Mode.uq_req && s.len == 0): return false
- start = out.len; _escape_into(s, out, m != _Mode.text)
+ start = out.len; hs.push_escaped(out, s, m != _Mode.text)
  if out.len > start: feed(out.as_str()[start..])
  true
 

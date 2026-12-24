@@ -3,14 +3,11 @@ import std/json_ext as jx;import std/map;import std/math;import std/str;import s
 const _MAX_NODES uint=16384;const _MAX_ALIAS_NODES uint=4096;const _MAX_INPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_RATIO uint=20
 /// YAML 1.2 Core Schema value kind.
 enum Kind: null,bool_,int_,float_,str_,seq,map
-
 struct _Node: kind Kind,a,b,c uint
-struct _Entry: koff,klen,val,next uint
+struct _Entry: koff,klen,val,next,lookup_next,owner uint
 struct _Anchor: off,len,node,next uint,done bool
-
 /// Arena-backed parsed YAML 1.2 document. All values are addressed by node ID.
-struct Doc: _nodes Vec<_Node>,_entries Vec<_Entry>,_pool Buf,_root,_source_len uint
-
+struct Doc: _nodes Vec<_Node>,_entries Vec<_Entry>,_pool Buf,_root,_source_len,_lookup_seed uint,_lookup map.U64Map
 /// Returns the root node ID of the document.
 Doc.root() uint: _root
 /// Returns the `Kind` of node `id` (or `Kind.null` if out of bounds).
@@ -27,7 +24,6 @@ Doc.as_f64(id uint) ?f64: if id < _nodes.len&&_nodes[id].kind==Kind.float_: math
 Doc.as_bool(id uint) ?bool: if id < _nodes.len&&_nodes[id].kind==Kind.bool_: _nodes[id].a!=0 else: none
 /// Returns the element count of a `Kind.seq` or entry count of a `Kind.map` (0 otherwise).
 Doc.len(id uint) uint: if id < _nodes.len&&(_nodes[id].kind==Kind.seq||_nodes[id].kind==Kind.map): _nodes[id].b else: 0
-
 _Entry._key(pool const *Buf) str: if klen==0: "" else: pool.as_str()[koff..koff+klen]
 /// Borrows the entries of one map or sequence in document order.
 struct Entries: _doc const *Doc,_cur uint
@@ -38,7 +34,6 @@ Entries.next() ?(str,uint):
  if _cur==0: return none
  e=_doc._entries[_cur - 1];_cur=e.next
  (e._key(&_doc._pool),e.val)
-
 /// Returns child `i` of a sequence or map in document order. Use `entries` to walk nested collections.
 Doc.at(id,i uint) ?uint:
  if id>=_nodes.len: return none
@@ -50,17 +45,23 @@ Doc.at(id,i uint) ?uint:
  cur=n.a
  for _..i: cur=_entries[cur-1].next
  _entries[cur-1].val
-
 /// Looks up `key` in a `Kind.map` node, returning its value node ID.
 Doc.get(id uint,key str) ?uint:
  if id>=_nodes.len||_nodes[id].kind!=Kind.map: return none
- ps=_pool.as_str();cur=_nodes[id].a
+ ps=_pool.as_str()
+ if _lookup.len>0:
+  cur=_lookup.get(yi.map_hash(_lookup_seed,id,key)) ?? 0
+  while cur!=0:
+   e=_entries[cur-1]
+   if e.owner==id&&e.klen==key.len&&(e.klen==0||ps[e.koff..e.koff+e.klen]==key): return e.val
+   cur=e.lookup_next
+  return none
+ cur=_nodes[id].a
  while cur!=0:
   e=_entries[cur - 1]
   if e.klen==key.len&&(e.klen==0||ps[e.koff..e.koff+e.klen]==key): return e.val
   cur=e.next
  none
-
 /// Follows dot-separated map keys and digit-only sequence indices, as in `services.0.name`. `""` selects the root. Map keys may be empty. Use `get` for literal dots.
 Doc.get_path(path str) ?uint:
  cur=_root;if path.len==0: return cur
@@ -72,7 +73,6 @@ Doc.get_path(path str) ?uint:
    cur=at(cur,idx)?
   else: cur=get(cur,seg)?
   if n==path.len {return cur};path=path[n+1..]
-
 Doc._new_node(kind Kind,a uint=0,b uint=0) uint!bad_yaml uses alloc:
  if _nodes.len>=_MAX_NODES: fail bad_yaml
  id=_nodes.len;_nodes.push(_Node{=kind a b});id
@@ -82,14 +82,14 @@ Doc._append(id,koff,klen,val uint) uses alloc:
  tail=_nodes[id].c
  if tail==0 {_nodes[id].a=eid} else {_entries[tail - 1].next=eid}
  _nodes[id].c=eid;_nodes[id].b++
-
+Doc._index_map(id,ei,koff,klen uint) uses alloc:
+ _entries[ei].owner=id;h=yi.map_hash(_lookup_seed,id,if klen==0: "" else: _pool.as_str()[koff..koff+klen])
+ _entries[ei].lookup_next=_lookup.get(h) ?? 0;_lookup.set(h,ei+1)
 Doc._append_map(id,koff,klen,val uint,keys *yi.KeyIdx,max_entries uint)!bad_yaml uses alloc:
  if _nodes[id].b>=max_entries: fail bad_yaml
  yi.key_idx_add(keys,_pool.as_str(),koff,klen)?
- _append(id,koff,klen,val)
-
+ _append(id,koff,klen,val);_index_map(id,_entries.len-1,koff,klen)
 struct _P: src str,pos,max_depth,max_map_entries,expanded,anchor_seed uint,ended bool,anchors Vec<_Anchor>,anchor_heads map.U64Map
-
 _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
  if depth > max_depth||expanded>=_MAX_ALIAS_NODES: fail bad_yaml
  expanded++;n=d._nodes[src_id]
@@ -101,9 +101,8 @@ _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
    if n.kind==Kind.map&&d._nodes[id].b>=max_map_entries: fail bad_yaml
    e=d._entries[cur - 1];cv=_clone(d,e.val,depth+1)?
    // A completed anchor already has unique keys.
-   d._append(id,e.koff,e.klen,cv);cur=e.next
+   d._append(id,e.koff,e.klen,cv);if n.kind==Kind.map {d._index_map(id,d._entries.len-1,e.koff,e.klen)};cur=e.next
  id
-
 _P._col() uint {i=pos;while i > 0&&src[i - 1]!='\n': i--;pos - i}
 _P._hws() {while pos < src.len&&(src[pos]==' '||src[pos]=='\t'): pos++}
 _P._eol(i uint) bool: i>=src.len||src[i]=='\n'||src[i]=='\r'
@@ -381,8 +380,9 @@ _P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
 parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml uses alloc:
  if src.len>_MAX_INPUT_BYTES: fail bad_yaml
  yi.check_yaml_chars(src) else bad_yaml
- d=Doc{_nodes=vec.with_cap<_Node>(16) _entries=vec.with_cap<_Entry>(16) _pool=str.buf_with_cap(64)}
- p=_P{=src max_depth max_map_entries anchor_seed=map.mix_seed(src) anchors=vec.new<_Anchor>() anchor_heads=map.u64_new()}
+ sd=map.mix_seed(src)
+ d=Doc{_nodes=vec.with_cap<_Node>(16) _entries=vec.with_cap<_Entry>(16) _pool=str.buf_with_cap(64) _lookup_seed=sd _lookup=map.u64_new()}
+ p=_P{=src max_depth max_map_entries anchor_seed=sd anchors=vec.new<_Anchor>() anchor_heads=map.u64_new()}
  p._skip_blanks()?
  if !p.ended&&p.pos < src.len&&p._col()==0&&src.len - p.pos>=3&&src[p.pos..p.pos+3]=="---"&&p._ws_eol(p.pos+3):
   p.pos+=3;p._hws()

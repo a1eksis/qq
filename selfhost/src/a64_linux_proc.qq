@@ -20,7 +20,7 @@ _copy(a *Asm):
  a.sub_imm(12,12,1); a.cbnz(12,(lp as int)-(a.pos() as int))
  a.patch_cbz_here(empty,12)
 
-_argv(a *Asm,alloc_pos uint) uint:
+pkg argv_buf(a *Asm,alloc_pos uint) uint uses alloc:
  a.mov_reg(19,0); a.mov_reg(20,1); a.mov_reg(21,2)
  empty=a.reserve(); a.lsr_imm(9,21,59); huge=a.reserve()
  // One pointer and one terminator per argument plus the trailing null pointer.
@@ -42,7 +42,7 @@ _argv(a *Asm,alloc_pos uint) uint:
  invalid=a.reserve(); a.patch_b_here(ok); invalid
 
 // X19 points to argv. A slash bypasses PATH. An empty component uses the current directory.
-_search(a *Asm,ro *Buf,argc_off,env_pos uint):
+pkg search_exec(a *Asm,ro *Buf,argc_off,env_pos uint) uses alloc mem:
  a.ldr_uoff(20,19,8,0); a.mov_reg(21,20); a.movz(22,0,0)
  name=a.pos()
  a.ldr_uoff(9,21,1,0); a.add_imm(21,21,1)
@@ -92,7 +92,7 @@ _child(a *Asm,ro *Buf,argc_off,env_pos uint):
  a.patch_cc_here(safe,CC_HI)
  a.movz(0,2,0); a.movz(1,1,0); a.movz(2,0,0); retry(a,SYS_DUP3)
  dup_err=a.reserve()
- a.patch_cbz_here(plain,9); _search(a,ro,argc_off,env_pos)
+ a.patch_cbz_here(plain,9); search_exec(a,ro,argc_off,env_pos)
  a.patch_tbnz_here(move_err,0,63); a.patch_tbnz_here(dup_err,0,63)
  a.ldr_uoff(0,31,4,_WR); a.add_imm(1,31,_STATUS); a.movz(2,1,0); retry(a,SYS_WRITE)
  a.movz(0,127,0); svc(a,SYS_EXIT_GROUP); a.brk(0)
@@ -103,7 +103,7 @@ pkg emit_run(a *Asm,ro *Buf,argc_off,env_pos,alloc_pos,free_pos uint) uint uses 
  a.stp_pre(29,30,31,-64); a.mov_sp(29,31)
  a.stp_off(19,20,31,16); a.stp_off(21,22,31,32)
  a.str_uoff(3,31,1,_STATUS)
- invalid=_argv(a,alloc_pos)
+ invalid=argv_buf(a,alloc_pos)
  a.add_imm(0,31,_RD); a.movz(1,O_CLOEXEC>>16,1); svc(a,SYS_PIPE2)
  no_pipe=a.reserve()
  // SIGCHLD alone gives fork semantics, including a private copy of the stack.

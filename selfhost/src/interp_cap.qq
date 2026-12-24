@@ -1,0 +1,50 @@
+/// Selfhost interpreter host hook for `std/os._capture_proc`.
+import interp_rt.*
+import std/os
+
+_copy_guest(vm *Vm, s str) (uint, uint) uses alloc mem:
+ if s.len == 0: return (0, 0)
+ if s.len >= MEM_SIZE { trap(vm, TRAP_OOM); return (0, 0) }
+ gp = interp_mem.vm_alloc(vm, s.len); gpv = vm.last_prov
+ if vm.flow != FL_NONE: return (0, 0)
+ dp = mem_w(vm, gp, s.len, gpv)
+ if vm.flow != FL_NONE: return (0, 0)
+ trust { memcpy(dp, s.ptr, s.len) }
+ interp_mem.mark_init(vm, gp, s.len, true)
+ (gp, gpv)
+
+pkg try_capture(vm *Vm, fid, arg_s, arg_n uint) bool uses alloc mem io:
+ if arg_n != 5 || !cgen_proc.is_capture_proc(vm.sm, &vm.sm.fns[fid]): return false
+ if !req_os(vm) { vm.ret_val = 0; vm.ret_prov = 0; return true }
+ ptrs = vm.astack[arg_s]; p0 = interp_borrows.aprov_get(vm, arg_s)
+ lens = vm.astack[arg_s + 1]; p1 = interp_borrows.aprov_get(vm, arg_s + 1)
+ argc = vm.astack[arg_s + 2]
+ max_b = vm.astack[arg_s + 3]
+ out_a = vm.astack[arg_s + 4]; p4 = interp_borrows.aprov_get(vm, arg_s + 4)
+ _= mem_w(vm, out_a, 40, p4)
+ if vm.flow != FL_NONE { vm.ret_val = 0; vm.ret_prov = 0; return true }
+ for i..5: wr_u64(vm, out_a + i * 8, 0, p4)
+ if argc == 0 || argc > 65536 { vm.ret_val = -1 as uint; vm.ret_prov = 0; return true }
+ _= mem_r_init(vm, ptrs, argc * 8, p0); _= mem_r_init(vm, lens, argc * 8, p1)
+ if vm.flow != FL_NONE { vm.ret_val = 0; vm.ret_prov = 0; return true }
+ args = vec.with_cap<str>(argc)
+ for i..argc:
+  step(vm); if vm.flow != FL_NONE { vm.ret_val = 0; vm.ret_prov = 0; return true }
+  gp = rd_u64(vm, ptrs + i * 8, p0); pp = vm.last_prov; gn = rd_u64(vm, lens + i * 8, p1)
+  arg_s_ = mem_str(vm, gp, gn, pp)
+  if vm.flow != FL_NONE { vm.ret_val = 0; vm.ret_prov = 0; return true }
+  args.push(arg_s_)
+ rc int = 0
+ res = os.capture(args.as_slice(), max_b) !limit { rc = -2; os.Output{} } !io { rc = -3; os.Output{} } !exec { rc = -1; os.Output{} }
+ if rc != 0 { vm.ret_val = rc as uint; vm.ret_prov = 0; return true }
+ op, opv = _copy_guest(vm, res.stdout.as_str())
+ if vm.flow != FL_NONE { vm.ret_val = 0; vm.ret_prov = 0; return true }
+ ep, epv = _copy_guest(vm, res.stderr.as_str())
+ if vm.flow != FL_NONE { vm.ret_val = 0; vm.ret_prov = 0; return true }
+ wr_u64(vm, out_a, op, p4, opv)
+ wr_u64(vm, out_a + 8, res.stdout.len, p4)
+ wr_u64(vm, out_a + 16, ep, p4, epv)
+ wr_u64(vm, out_a + 24, res.stderr.len, p4)
+ wr_u64(vm, out_a + 32, res.code as uint, p4)
+ vm.ret_val = 0; vm.ret_prov = 0
+ true

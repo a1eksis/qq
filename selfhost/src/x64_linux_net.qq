@@ -1,10 +1,10 @@
 /// Linux x86-64 TCP and poll thunks.
 import x64_asm.*; import x64_rt_linux.*
 
-_CLOSE=3; _POLL=7; _SOCKET=41; _CONNECT=42; _ACCEPT=43
+_CLOSE=3; _POLL=7; _SOCKET=41; _CONNECT=42; _ACCEPT4=288
 _BIND=49; _LISTEN=50; _GETSOCKNAME=51; _SETSOCKOPT=54; _GETSOCKOPT=55
 _FCNTL=72
-_NONBLOCK=0x800
+_NONBLOCK=0x800; _CLOEXEC=1<<19
 
 emit(a *Asm,used uint,pos *Vec<uint>,alloc_pos,free_pos uint) uses alloc:
  timed=rt_bit(used,RT_TCP_TIMED); clock=pos[RT_CLOCK_NS]
@@ -114,7 +114,7 @@ _socket(a *Asm,parse uint,listener bool,wait uint=0,clock uint=0) uint:
  a.call_pos(parse); a.test_(RAX,RAX); invalid=a.jcc_rel32(CC_S)
  a.store(RSP,4,RAX,4)
  if listener: a.patch_here(any)
- a.mov_ri64(RDI,2); a.mov_ri64(RSI,1)
+ a.mov_ri64(RDI,2); a.mov_ri64(RSI,1|_CLOEXEC)
  if timed:
   a.load(RAX,RSP,16,4); a.test_(RAX,RAX); plain=a.jcc_rel32(CC_E)
   a.or_i(RSI,_NONBLOCK as int); a.patch_here(plain)
@@ -149,7 +149,7 @@ _nodelay(a *Asm,fd uint):
 
 _accept(a *Asm) uint:
  p=prolog(a,1,R12,0,0,16)
- a.mov_ri64(RSI,0); a.mov_ri64(RDX,0); _retry(a,_ACCEPT)
+ a.mov_ri64(RSI,0); a.mov_ri64(RDX,0); a.mov_ri64(R10,_CLOEXEC); _retry(a,_ACCEPT4)
  norm_sys(a,false); a.test_(RAX,RAX); bad=a.jcc_rel32(CC_S)
  a.mov_rr(R12,RAX); _nodelay(a,R12); a.mov_rr(RAX,R12)
  a.patch_here(bad); epilog(a,1,R12,0,0)

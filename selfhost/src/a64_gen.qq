@@ -14,7 +14,7 @@ struct AGen:
  ro_map map.StrMap
  glob_off, fn_pos, ca_off Vec<uint>
  glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
- has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, is_raw, shared_ep, is_linux bool
+ has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, need_cap, is_raw, shared_ep, is_linux bool
  iter_locals Vec<IterLocals>
  callbacks Vec<uint>
  loop_calls uint
@@ -114,7 +114,7 @@ emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf us
  if g.has_err || g.a.overflow { drop_val(&g); return str.buf_new() }
  imps = vec.new<str>()
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
- rt = a64_rt.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, &imps, &g.ro)
+ rt = a64_rt.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, g.need_cap, &imps, &g.ro)
  main_pos = a64_entry.emit_main(&g, entry, is_test, rt.argc_off, rt.fmt_pos, rt.init_hwc_pos, &imps)
  // 5. Intern used externs & sort imports deterministically
  for fi..g.a.fixups.len:
@@ -145,8 +145,8 @@ emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf us
   elif fx.kind == FX_GLOB: g.a.patch_adrp_add(idx, fx.b, code_vm + idx * 4, lay.data_vm + fx.a)
   elif fx.kind == FX_RT:
    rp = rt.rt_pos[fx.a]
-   if rp != NO: trust { g.a.words.ptr[idx] = encode_bl((rp as int) - (idx as int)) }
-   else { si = sym_map.get(imps[rt.rt_imp[fx.a]]) ?? 0; _patch_stub(&g.a, idx, code_vm + idx * 4, stubs_vm, si, false) }
+   if rp != NO: trust { g.a.words.ptr[idx] = if fx.tail: encode_b((rp as int) - (idx as int)) else: encode_bl((rp as int) - (idx as int)) }
+   else { si = sym_map.get(imps[rt.rt_imp[fx.a]]) ?? 0; _patch_stub(&g.a, idx, code_vm + idx * 4, stubs_vm, si, fx.tail) }
   elif fx.kind == FX_EXT { si = sym_map.get(_ext_sym(sm, fx.a)) ?? 0; _patch_stub(&g.a, idx, code_vm + idx * 4, stubs_vm, si, false) }
   elif fx.kind == FX_IMP { si = sym_map.get(imps[fx.a]) ?? 0; _patch_stub(&g.a, idx, code_vm + idx * 4, stubs_vm, si, fx.tail) }
   elif fx.kind == FX_FNADDR: g.a.patch_adrp_add(idx, fx.b, code_vm + idx * 4, code_vm + trust { g.fn_pos.ptr[fx.a] } * 4)
@@ -160,7 +160,7 @@ emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Li
  g = _emit_body(sm, entry, release, is_test, false, unchecked, true)
  if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
- lrt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, &g.ro)
+ lrt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, g.need_cap, &g.ro)
  if !lrt.ok { em = lrt.err; drop_val(&lrt); drop_val(&g); return LinkOut{ok=false err=em buf=str.buf_new()} }
  imps = vec.new<str>(); main_pos = a64_entry.emit_main(&g, entry, is_test, lrt.rt.argc_off, lrt.rt.fmt_pos, NO, &imps); imps.close()
  need_hwc_rt = (g.rt_used & ((1 << a64_rt.RT_CRC32_SW) | (1 << a64_rt.RT_SHA256_BLOCK))) != 0
@@ -331,6 +331,7 @@ patch_frame(g *AGen, p uint) uses alloc mem: a64_opt4.patch_pos_frame(g, p)
 _emit_fn(g *AGen, fid uint, fallback bool = false) uint:
  f = g.sm.fns[fid]
  if g.is_linux && bk_util.is_run_proc_stderr(g.sm, &f) { a64_linux_proc.redirect(g); return 0 }
+ if !g.is_raw && cgen_proc.is_capture_proc(g.sm, &f) { g.need_cap = true; j = g.a.reserve(); g.a.add_fix(FX_RT, j, a64_rt.RT_COUNT, 0, true); return 0 }
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
  if f.name == "is_utf8" && a64_utf8.try_emit(g, fid): return 0

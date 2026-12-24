@@ -1,0 +1,246 @@
+/// Win64 direct pipe-based concurrent process capture with Win32 CommandLineToArgvW quoting.
+import x64_asm.*; import x64_rt_linux.*; import x64_rt_win: k32
+
+// Shared per-stream state struct (56 bytes):
+// [0] hRead (HANDLE), [8] hProc (HANDLE), [16] max_b (u64),
+// [24] buf (ptr), [32] len (u64), [40] cap (u64), [48] rc (i64)
+_ST_RD int = 0; _ST_PROC int = 8; _ST_MAX int = 16; _ST_BUF int = 24; _ST_LEN int = 32; _ST_CAP int = 40; _ST_RC int = 48
+_RC_LIMIT = 0xfffffffffffffffe; _RC_IO = 0xfffffffffffffffd
+
+// LPTHREAD_START_ROUTINE: RCX = &StreamState. Reads pipe until EOF or limit exceeded.
+// On limit exceeded, terminates child process immediately so both streams unblock.
+_emit_drain_stream(a *Asm, imps *Vec<str>, realloc_pos uint) uint:
+ p = prolog(a, 3, RBX, RSI, RDI, 2112) // [0..32] shadow, [32..48] ReadFile arg5 + nread, [64..2112] tmp[2048]
+ a.mov_rr(RBX, RCX)
+ lp = a.pos()
+ a.load(RCX, RBX, _ST_RD, 8); a.lea(RDX, RSP, 64); a.mov_ri64(R8, 2048)
+ a.lea(R9, RSP, 40); a.xor32(RAX, RAX); a.store(RSP, 32, RAX, 8); a.store(RSP, 40, RAX, 8)
+ k32(a, imps, "ReadFile"); a.mov_rr32(RAX, RAX)
+ a.test_(RAX, RAX); rf_false = a.jcc_rel32(CC_E)
+ a.load(RSI, RSP, 40, 4) // got bytes
+ a.test_(RSI, RSI); eof = a.jcc_rel32(CC_E)
+ // Live max_bytes check: got > max_b || len > max_b - got.
+ a.load(RCX, RBX, _ST_MAX, 8); a.cmp(RSI, RCX); over1 = a.jcc_rel32(CC_A)
+ a.sub(RCX, RSI); a.load(RDX, RBX, _ST_LEN, 8); a.cmp(RDX, RCX); over2 = a.jcc_rel32(CC_A)
+ a.lea_idx(RDI, RDX, RSI, 0, 0) // need = len + got
+ a.load(RCX, RBX, _ST_CAP, 8); a.cmp(RDI, RCX); fits = a.jcc_rel32(CC_BE)
+ a.mov_ri64(R8, 4096); a.test_(RCX, RCX); a.cmovcc(CC_E, RCX, R8)
+ grow = a.pos()
+ a.cmp(RCX, RDI); grow_ok = a.jcc_rel32(CC_AE)
+ a.mov_rr(R8, RCX); a.shr_i(R8, 62); a.test_(R8, R8); clamp = a.jcc_rel32(CC_NE)
+ a.add(RCX, RCX); a.jmp_pos(grow)
+ a.patch_here(clamp); a.mov_rr(RCX, RDI)
+ a.patch_here(grow_ok)
+ a.store(RBX, _ST_CAP, RCX, 8)
+ a.mov_rr(RDX, RCX); a.load(RCX, RBX, _ST_BUF, 8); a.call_pos(realloc_pos)
+ a.store(RBX, _ST_BUF, RAX, 8)
+ a.patch_here(fits)
+ a.load(RDI, RBX, _ST_BUF, 8); a.load(RDX, RBX, _ST_LEN, 8)
+ a.add(RDI, RDX); a.add(RDX, RSI); a.store(RBX, _ST_LEN, RDX, 8)
+ a.mov_rr(RCX, RSI); a.lea(RSI, RSP, 64); a.rep_movsb()
+ a.jmp_pos(lp)
+ a.patch_here(rf_false)
+ k32(a, imps, "GetLastError"); a.mov_rr32(RAX, RAX)
+ a.cmp_i(RAX, 109); broken = a.jcc_rel32(CC_E) // ERROR_BROKEN_PIPE = normal EOF
+ a.mov_ri64(RAX, _RC_IO); a.store(RBX, _ST_RC, RAX, 8); done_err = a.jmp_rel32()
+ a.patch_here(over1); a.patch_here(over2)
+ a.mov_ri64(RAX, _RC_LIMIT); a.store(RBX, _ST_RC, RAX, 8)
+ a.load(RCX, RBX, _ST_PROC, 8); a.mov_ri64(RDX, 1); k32(a, imps, "TerminateProcess")
+ a.patch_here(eof); a.patch_here(broken); a.patch_here(done_err)
+ a.xor32(RAX, RAX); epilog(a, 3, RBX, RSI, RDI)
+ p
+
+// Stack layout for emit_capture (frame size 464 bytes):
+// [0..80]   call args / shadow space
+// [80..192] STARTUPINFOEXA (112 bytes, StdInput@160, StdOutput@168, StdError@176, lpAttr@184)
+// [192..216] PROCESS_INFORMATION (24 bytes, hProcess@192, hThread@200)
+// [216] cmd_buf, [224] cmd_end, [232] idx/size, [240] out_p, [248] max_b
+// [256] out_r, [264] out_w, [272] err_r, [280] err_w, [288] exit_code / hThread_err
+// [296..320] inheritable handle list (3 x 8 bytes)
+// [320..376] st_out (56 bytes)
+// [376..432] st_err (56 bytes)
+// [432..456] SA (SECURITY_ATTRIBUTES: nLength=24, lpSD=0, bInherit=0)
+_START int = 80; _INFO int = 192; _CMD int = 216; _END int = 224; _IDX int = 232; _OUTP int = 240; _MAXB int = 248
+_OR int = 256; _OW int = 264; _ER int = 272; _EW int = 280; _TH int = 288; _HLIST int = 296
+_STO int = 320; _STE int = 376; _SA int = 432
+_STDIN int = _START + 80; _STDOUT int = _START + 88; _STDERR int = _START + 96; _ATTR int = _START + 104
+
+_close_if(a *Asm, imps *Vec<str>, off int):
+ a.load(RCX, RSP, off, 8); a.test_(RCX, RCX); skip = a.jcc_rel32(CC_E)
+ k32(a, imps, "CloseHandle")
+ a.xor32(RAX, RAX); a.store(RSP, off, RAX, 8)
+ a.patch_here(skip)
+
+// Create non-inheritable pipe, then duplicate write end as inheritable into hlist[RBX].
+_make_pipe(a *Asm, imps *Vec<str>, r_off, w_off, std_off int) uint:
+ a.lea(RCX, RSP, r_off); a.lea(RDX, RSP, w_off); a.lea(R8, RSP, _SA); a.xor32(R9, R9)
+ k32(a, imps, "CreatePipe"); a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); p_fail = a.jcc_rel32(CC_E)
+ // Duplicate write end as inheritable handle into std_off and close the non-inheritable original.
+ a.mov_ri64(RCX, U64_MAX); a.load(RDX, RSP, w_off, 8); a.mov_rr(R8, RCX)
+ a.lea(R9, RSP, std_off)
+ a.xor32(RAX, RAX); a.store(RSP, 32, RAX, 8)
+ a.mov_ri64(RAX, 1); a.store(RSP, 40, RAX, 8) // bInheritHandle = TRUE
+ a.mov_ri64(RAX, 2); a.store(RSP, 48, RAX, 8) // DUPLICATE_SAME_ACCESS
+ k32(a, imps, "DuplicateHandle"); a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); d_fail = a.jcc_rel32(CC_E)
+ _close_if(a, imps, w_off)
+ a.load(RAX, RSP, std_off, 8); a.store_idx(RSP, RBX, 0, _HLIST, RAX, 8); a.add_i(RBX, 8)
+ ok = a.jmp_rel32()
+ a.patch_here(p_fail); a.patch_here(d_fail); bad = a.jmp_rel32()
+ a.patch_here(ok)
+ bad
+
+// Duplicate parent's STD_INPUT_HANDLE as inheritable into _STDIN and _HLIST[RBX] if present.
+_dup_stdin(a *Asm, imps *Vec<str>) uint:
+ a.mov_ri64(RCX, 0xfffffff6); k32(a, imps, "GetStdHandle")
+ a.mov_rr(RDX, RAX); a.add_i(RAX, 1); a.cmp_i(RAX, 1)
+ absent = a.jcc_rel32(CC_BE) // NULL or INVALID_HANDLE_VALUE
+ a.mov_ri64(RCX, U64_MAX); a.mov_rr(R8, RCX); a.lea(R9, RSP, _STDIN)
+ a.xor32(RAX, RAX); a.store(RSP, 32, RAX, 8)
+ a.mov_ri64(RAX, 1); a.store(RSP, 40, RAX, 8) // bInheritHandle = TRUE
+ a.mov_ri64(RAX, 2); a.store(RSP, 48, RAX, 8) // DUPLICATE_SAME_ACCESS
+ k32(a, imps, "DuplicateHandle"); a.mov_rr32(RAX, RAX)
+ a.test_(RAX, RAX); failed = a.jcc_rel32(CC_E)
+ a.load(RAX, RSP, _STDIN, 8); a.store_idx(RSP, RBX, 0, _HLIST, RAX, 8); a.add_i(RBX, 8)
+ a.patch_here(absent)
+ failed
+
+// Win64 ABI: RCX=ptrs, RDX=lens, R8=argc, R9=max_b, [RSP+40]=out_p (before prolog) -> RAX=rc.
+pkg emit_capture(a *Asm, imps *Vec<str>, alloc_pos, realloc_pos, free_pos uint) uint uses alloc:
+ drain = _emit_drain_stream(a, imps, realloc_pos)
+ quote = x64_win_proc.quote_arg(a)
+ // prolog saves 3 regs (24B) + RBP (8B) + ret (8B), then allocates 464B.
+ // 5th Win64 arg is at [RBP + 48] (16+32).
+ p = prolog(a, 3, RBX, RSI, RDI, 464)
+ a.load(RAX, RBP, 48, 8); a.store(RSP, _OUTP, RAX, 8); a.store(RSP, _MAXB, R9, 8)
+ a.test_(RAX, RAX); no_out = a.jcc_rel32(CC_E)
+ a.xor32(R10, R10)
+ for i..5: a.store(RAX, (i * 8) as int, R10, 8)
+ a.test_(R8, R8); j_zero = a.jcc_rel32(CC_E)
+ a.cmp_i(R8, 16383); j_count = a.jcc_rel32(CC_A)
+ a.test_(RCX, RCX); j_ptrs = a.jcc_rel32(CC_E)
+ a.test_(RDX, RDX); j_lens = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RCX); a.mov_rr(RSI, RDX); a.mov_rr(RDI, R8)
+ a.mov_ri64(RCX, 32767); a.call_pos(alloc_pos); a.store(RSP, _CMD, RAX, 8)
+ a.lea(R9, RAX, 32766); a.store(RSP, _END, R9, 8)
+ a.mov_rr(RCX, RAX); a.xor32(R10, R10)
+ arg_lp = a.pos()
+ a.store(RSP, _IDX, R10, 8)
+ a.load_idx(RDX, RBX, R10, 3, 0, 8); a.load_idx(R8, RSI, R10, 3, 0, 8)
+ a.call_pos(quote); a.test_(RAX, RAX); j_bad = a.jcc_rel32(CC_E)
+ a.load(R10, RSP, _IDX, 8); a.add_i(R10, 1)
+ a.cmp(R10, RDI); j_quoted = a.jcc_rel32(CC_E)
+ a.load(R9, RSP, _END, 8); a.cmp(RAX, R9); j_full = a.jcc_rel32(CC_AE)
+ a.mov_ri64(RDX, 32); a.store(RAX, 0, RDX, 1)
+ a.lea(RCX, RAX, 1); a.jmp_pos(arg_lp)
+ a.patch_here(j_quoted); a.xor32(RDX, RDX); a.store(RAX, 0, RDX, 1)
+ // Zero STARTUPINFOEXA + PROCESS_INFORMATION (80..216 = 17 qwords) and pipes/states/SA (256..456 = 25 qwords).
+ a.lea(RDI, RSP, _START); a.xor32(RAX, RAX); a.mov_ri64(RCX, 17)
+ a.u8(0xf3); a.u8(0x48); a.u8(0xab) // rep stosq
+ a.lea(RDI, RSP, _OR); a.mov_ri64(RCX, 25)
+ a.u8(0xf3); a.u8(0x48); a.u8(0xab) // rep stosq
+ a.mov_ri64(RAX, 24); a.store(RSP, _SA, RAX, 4) // SA.nLength = 24, bInheritHandle = 0
+ a.xor32(RBX, RBX) // bytes in _HLIST
+ a.xor32(RDI, RDI) // attr list ptr
+ a.xor32(RSI, RSI) // CreateProcessA result (0 unless launched)
+ in_fail = _dup_stdin(a, imps)
+ pe1 = _make_pipe(a, imps, _OR, _OW, _STDOUT)
+ pe2 = _make_pipe(a, imps, _ER, _EW, _STDERR)
+ // Build PROC_THREAD_ATTRIBUTE_HANDLE_LIST with stdin (if any), stdout & stderr write ends.
+ a.store(RSP, _IDX, RDI, 8)
+ a.xor32(RCX, RCX); a.mov_ri64(RDX, 1); a.xor32(R8, R8); a.lea(R9, RSP, _IDX)
+ k32(a, imps, "InitializeProcThreadAttributeList")
+ a.load(RCX, RSP, _IDX, 8); a.test_(RCX, RCX); sz_fail = a.jcc_rel32(CC_E)
+ a.call_pos(alloc_pos); a.mov_rr(RDI, RAX)
+ a.mov_rr(RCX, RDI); a.mov_ri64(RDX, 1); a.xor32(R8, R8); a.lea(R9, RSP, _IDX)
+ k32(a, imps, "InitializeProcThreadAttributeList"); a.mov_rr32(RAX, RAX)
+ a.test_(RAX, RAX); init_fail = a.jcc_rel32(CC_E)
+ a.store(RSP, _ATTR, RDI, 8)
+ a.mov_rr(RCX, RDI); a.xor32(RDX, RDX); a.mov_ri64(R8, 0x20002); a.lea(R9, RSP, _HLIST)
+ a.store(RSP, 32, RBX, 8); a.store(RSP, 40, RDX, 8); a.store(RSP, 48, RDX, 8)
+ k32(a, imps, "UpdateProcThreadAttribute"); a.mov_rr32(RAX, RAX)
+ a.test_(RAX, RAX); upd_fail = a.jcc_rel32(CC_E)
+ a.mov_ri64(RAX, 112); a.store(RSP, _START, RAX, 4)
+ a.mov_ri64(RAX, 0x100); a.store(RSP, _START + 60, RAX, 4) // STARTF_USESTDHANDLES
+ a.mov_ri64(RAX, 1); a.store(RSP, 32, RAX, 8) // bInheritHandles = TRUE
+ a.mov_ri64(RAX, 0x80000); a.store(RSP, 40, RAX, 8) // EXTENDED_STARTUPINFO_PRESENT
+ a.xor32(RAX, RAX); a.store(RSP, 48, RAX, 8); a.store(RSP, 56, RAX, 8)
+ a.lea(RAX, RSP, _START); a.store(RSP, 64, RAX, 8)
+ a.lea(RAX, RSP, _INFO); a.store(RSP, 72, RAX, 8)
+ a.xor32(RCX, RCX); a.load(RDX, RSP, _CMD, 8); a.xor32(R8, R8); a.xor32(R9, R9)
+ k32(a, imps, "CreateProcessA"); a.mov_rr32(RSI, RAX)
+ a.patch_here(upd_fail); a.mov_rr(RCX, RDI); k32(a, imps, "DeleteProcThreadAttributeList")
+ a.patch_here(init_fail); a.mov_rr(RCX, RDI); a.call_pos(free_pos)
+ a.patch_here(sz_fail)
+ // Close inheritable child pipe ends in parent immediately.
+ close_ch = a.pos()
+ a.sub_i(RBX, 8); ch_done = a.jcc_rel32(CC_B)
+ a.load_idx(RCX, RSP, RBX, 0, _HLIST, 8); k32(a, imps, "CloseHandle"); a.jmp_pos(close_ch)
+ a.patch_here(ch_done)
+ a.test_(RSI, RSI); create_fail = a.jcc_rel32(CC_E)
+ // Initialize stdout and stderr StreamState structs.
+ a.load(RAX, RSP, _OR, 8); a.store(RSP, _STO + _ST_RD, RAX, 8)
+ a.load(RAX, RSP, _ER, 8); a.store(RSP, _STE + _ST_RD, RAX, 8)
+ a.load(RAX, RSP, _INFO, 8); a.store(RSP, _STO + _ST_PROC, RAX, 8); a.store(RSP, _STE + _ST_PROC, RAX, 8)
+ a.load(RAX, RSP, _MAXB, 8); a.store(RSP, _STO + _ST_MAX, RAX, 8); a.store(RSP, _STE + _ST_MAX, RAX, 8)
+ // Spawn stderr reader thread while current thread drains stdout concurrently.
+ a.xor32(RAX, RAX); a.store(RSP, 32, RAX, 8); a.store(RSP, 40, RAX, 8)
+ a.xor32(RCX, RCX); a.xor32(RDX, RDX)
+ lr = a.lea_rip(R8); _ = a.patch_rel32(lr, drain)
+ a.lea(R9, RSP, _STE)
+ k32(a, imps, "CreateThread"); a.store(RSP, _TH, RAX, 8)
+ a.test_(RAX, RAX); th_fail = a.jcc_rel32(CC_E)
+ a.lea(RCX, RSP, _STO); a.call_pos(drain)
+ a.load(RCX, RSP, _TH, 8); a.mov_ri64(RDX, 0xffffffff); k32(a, imps, "WaitForSingleObject")
+ _close_if(a, imps, _TH)
+ _close_if(a, imps, _OR); _close_if(a, imps, _ER)
+ // Wait for child process and read exit code.
+ a.load(RCX, RSP, _INFO, 8); a.mov_ri64(RDX, 0xffffffff); k32(a, imps, "WaitForSingleObject")
+ a.mov_rr32(RSI, RAX)
+ a.load(RCX, RSP, _INFO, 8); a.lea(RDX, RSP, _TH); k32(a, imps, "GetExitCodeProcess")
+ a.mov_rr32(RDI, RAX)
+ _close_if(a, imps, _INFO + 8); _close_if(a, imps, _INFO)
+ // Check stream errors first (-2 limit takes priority over -3 io).
+ a.load(RAX, RSP, _STO + _ST_RC, 8); a.load(RCX, RSP, _STE + _ST_RC, 8)
+ a.mov_rr(RBX, RAX); a.test_(RBX, RBX); st0_ok = a.jcc_rel32(CC_E)
+ a.cmp_i(RBX, -2); st_done = a.jcc_rel32(CC_E)
+ a.patch_here(st0_ok)
+ a.test_(RCX, RCX); st1_ok = a.jcc_rel32(CC_E); a.mov_rr(RBX, RCX)
+ a.patch_here(st1_ok); a.patch_here(st_done)
+ a.test_(RBX, RBX); st_err = a.jcc_rel32(CC_NE)
+ a.test_(RSI, RSI); wait_err = a.jcc_rel32(CC_NE)
+ a.test_(RDI, RDI); exit_err = a.jcc_rel32(CC_E)
+ a.load(R8, RSP, _OUTP, 8)
+ a.load(RAX, RSP, _STO + _ST_BUF, 8); a.store(R8, 0, RAX, 8)
+ a.load(RAX, RSP, _STO + _ST_LEN, 8); a.store(R8, 8, RAX, 8)
+ a.load(RAX, RSP, _STE + _ST_BUF, 8); a.store(R8, 16, RAX, 8)
+ a.load(RAX, RSP, _STE + _ST_LEN, 8); a.store(R8, 24, RAX, 8)
+ a.load(RAX, RSP, _TH, 4); a.store(R8, 32, RAX, 8)
+ a.xor32(RBX, RBX); j_free_cmd = a.jmp_rel32()
+ a.patch_here(th_fail)
+ a.load(RCX, RSP, _INFO, 8); a.mov_ri64(RDX, 1); k32(a, imps, "TerminateProcess")
+ a.load(RCX, RSP, _INFO, 8); a.mov_ri64(RDX, 0xffffffff); k32(a, imps, "WaitForSingleObject")
+ _close_if(a, imps, _INFO + 8); _close_if(a, imps, _INFO)
+ _close_if(a, imps, _OR); _close_if(a, imps, _ER)
+ a.mov_ri64(RBX, _RC_IO); j_th_done = a.jmp_rel32()
+ a.patch_here(wait_err); a.patch_here(exit_err); a.mov_ri64(RBX, U64_MAX)
+ a.patch_here(st_err)
+ a.load(RCX, RSP, _STO + _ST_BUF, 8); a.test_(RCX, RCX); fo = a.jcc_rel32(CC_E); a.call_pos(free_pos); a.patch_here(fo)
+ a.load(RCX, RSP, _STE + _ST_BUF, 8); a.test_(RCX, RCX); fe = a.jcc_rel32(CC_E); a.call_pos(free_pos); a.patch_here(fe)
+ j_err_free = a.jmp_rel32()
+ a.patch_here(in_fail); a.patch_here(pe1); a.patch_here(pe2)
+ close_pe = a.pos()
+ a.sub_i(RBX, 8); pe_done = a.jcc_rel32(CC_B)
+ a.load_idx(RCX, RSP, RBX, 0, _HLIST, 8); k32(a, imps, "CloseHandle"); a.jmp_pos(close_pe)
+ a.patch_here(pe_done)
+ _close_if(a, imps, _OR); _close_if(a, imps, _OW); _close_if(a, imps, _ER); _close_if(a, imps, _EW)
+ a.mov_ri64(RBX, _RC_IO); j_pe_done = a.jmp_rel32()
+ a.patch_here(create_fail)
+ _close_if(a, imps, _OR); _close_if(a, imps, _ER)
+ a.patch_here(j_bad); a.patch_here(j_full); a.mov_ri64(RBX, U64_MAX)
+ a.patch_here(j_free_cmd); a.patch_here(j_th_done); a.patch_here(j_err_free); a.patch_here(j_pe_done)
+ a.load(RCX, RSP, _CMD, 8); a.call_pos(free_pos)
+ a.mov_rr(RAX, RBX); j_done = a.jmp_rel32()
+ a.patch_here(no_out); a.patch_here(j_zero); a.patch_here(j_count); a.patch_here(j_ptrs); a.patch_here(j_lens)
+ a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_done); epilog(a, 3, RBX, RSI, RDI)
+ p

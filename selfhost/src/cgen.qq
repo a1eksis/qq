@@ -8,7 +8,7 @@ struct CGen:
  tmp, cur_fn, bi, bi_hi uint
  jumps cloop.Targets
  frame cframe.Storage
- release, unchecked, trace, debug, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr bool
+ release, unchecked, trace, debug, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, need_capture bool
  clean Vec<Cleanup>
  ctys Vec<str>
  callbacks Vec<uint>
@@ -136,7 +136,7 @@ _scan_used(g *CGen, is_test bool):
     if fp[i].fallible: hf = true
     if fp[i].req_n > 0 || fp[i].ens_n > 0: hcon = true
     if hf && ((g.release && g.unchecked) || hcon): break
- nc = has(g, BI_PATH_STAT) || has(g, BI_OPEN_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_RUN_PROC) || has(g, BI_GETENV) || has(g, BI_PATH_KIND) || has(g, BI_READ_DIR) || has(g, BI_RENAME) || has(g, BI_REMOVE_DIR) || has(g, BI_REALPATH) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
+ nc = g.need_capture || has(g, BI_PATH_STAT) || has(g, BI_OPEN_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_RUN_PROC) || has(g, BI_GETENV) || has(g, BI_PATH_KIND) || has(g, BI_READ_DIR) || has(g, BI_RENAME) || has(g, BI_REMOVE_DIR) || has(g, BI_REALPATH) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
  nt = nd || ni || ns || hc || (!(g.release && g.unchecked) && hcon) || nc || has(g, BI_ALLOC) || has(g, BI_REALLOC) || has(g, BI_ASSERT) || has(g, BI_TRAP) || has(g, BI_MU_NEW) || has(g, BI_CV_NEW) || has(g, BI_HASH_SEED)
  g.need_div = nd; g.need_idx = ni; g.need_slice = ns; g.need_cstr = nc; g.need_trap = nt || g.trace
  g.need_stdio = nt || hf || g.trace || has(g, BI_PUTS) || has(g, BI_EPUTS)
@@ -148,7 +148,7 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trac
  for _i..sm.tys.len: ctys.push("")
  callbacks = vec.new<uint>()
  r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none)
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug need_capture=cgen_proc.has_capture_proc(sm, &r) clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  _scan_used(&g, is_test)
  if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
  elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
@@ -346,7 +346,7 @@ _emit_runtime(g *CGen):
  if g.need_cstr: w(g, "static char *qq_cstr(qqt_str s){if(QQ_UNLIKELY(s.len==UINT64_MAX))qq_trap(0x12);char *r=(char*)malloc((size_t)s.len+1);if(QQ_UNLIKELY(!r))qq_trap(0x12);if(s.len)memcpy(r,s.ptr,(size_t)s.len);r[s.len]=0;return r;}\n")
  if has(g, BI_WRITE_FD): w(g, "static int64_t qq_write_fd(uint64_t fd,const uint8_t *p,uint64_t n){if(fd==1)fflush(stdout);else if(fd==2)fflush(stderr);if(!n)return 0;ssize_t r;\n#if !defined(SO_NOSIGPIPE) && defined(MSG_NOSIGNAL)\ndo{r=send((int)fd,p,(size_t)n,MSG_NOSIGNAL);}while(r<0&&errno==EINTR);if(r<0&&errno==ENOTSOCK){do{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);}\n#else\ndo{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);\n#endif\nreturn(int64_t)r;}\n")
  if has(g, BI_READ_FD): w(g, "static int64_t qq_read_fd(uint64_t fd,uint8_t *p,uint64_t n){if(!n)return 0;ssize_t r;do{r=read((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);return(int64_t)r;}\n")
- if has(g, BI_OPEN_FD): w(g, "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic int64_t qq_open_fd(qqt_str s,uint64_t fl,uint64_t m){int of=fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):fl==5?O_RDWR:-1;if(of<0)return -1;char *r=qq_cstr(s);int fd=open(r,of,(mode_t)(m?m:0644));free(r);return(int64_t)fd;}\n")
+ if has(g, BI_OPEN_FD): w(g, "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic int64_t qq_open_fd(qqt_str s,uint64_t fl,uint64_t m){int of=fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):fl==5?O_RDWR:-1;if(of<0)return -1;\n#ifdef O_CLOEXEC\nof|=O_CLOEXEC;\n#elif defined(_O_NOINHERIT)\nof|=_O_NOINHERIT;\n#endif\nchar *r=qq_cstr(s);int fd=open(r,of,(mode_t)(m?m:0644));free(r);\n#if !defined(O_CLOEXEC) && defined(F_SETFD) && defined(FD_CLOEXEC)\nif(fd>=0&&fcntl(fd,F_SETFD,FD_CLOEXEC)!=0){close(fd);return -1;}\n#endif\nreturn(int64_t)fd;}\n")
  if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){struct stat st;if(fstat((int)fd,&st)!=0||!S_ISREG(st.st_mode))return -1;return(int64_t)st.st_size;}\n")
  if has(g, BI_TRUNCATE_FD):
   w(g, "static int64_t qq_truncate_fd(uint64_t fd,uint64_t n){if(fd>INT32_MAX||n>INT64_MAX)return -1;\n#ifdef _WIN32\nreturn _chsize_s((int)fd,(int64_t)n)?-1:0;\n#else\nif((uint64_t)(off_t)n!=n)return -1;int r;do{r=ftruncate((int)fd,(off_t)n);}while(r<0&&errno==EINTR);return r;\n#endif\n}\n")
@@ -367,7 +367,7 @@ _emit_runtime(g *CGen):
  if has(g, BI_FILE_EXISTS): w(g, "static bool qq_file_exists(qqt_str s){char *r=qq_cstr(s);bool ok=access(r,F_OK)==0;free(r);return ok;}\n")
  if has(g, BI_REMOVE_FILE): w(g, "static int64_t qq_remove_file(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)unlink(r);free(r);return rc;}\n")
  if has(g, BI_MKDIR): w(g, "static int64_t qq_mkdir(qqt_str s){char *r=qq_cstr(s);int64_t rc=0;if(*r){for(char *q=r+1;*q;q++)if(*q=='/'){*q=0;mkdir(r,0700);*q='/';}}if(mkdir(r,0700)!=0&&errno!=EEXIST)rc=-1;free(r);return rc;}\n")
- if has(g, BI_CHMOD_EXEC): w(g, "static int64_t qq_chmod_exec(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)chmod(r,0755);free(r);return rc;}\n")
+ if has(g, BI_CHMOD_EXEC): cgen_proc.emit_chmod_exec(g)
  if has(g, BI_PATH_KIND): w(g, "static int64_t qq_path_kind(qqt_str s){char *r=qq_cstr(s);struct stat st;int rc=lstat(r,&st);free(r);if(rc!=0)return -1;return S_ISREG(st.st_mode)?1:S_ISDIR(st.st_mode)?2:S_ISLNK(st.st_mode)?3:0;}\n")
  if has(g, BI_READ_DIR):
   w(g, "static const char *qq_read_dir(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);DIR *d=opendir(r);free(r);*ol=0;if(!d)return NULL;\n")
@@ -384,7 +384,8 @@ _emit_runtime(g *CGen):
  if has(g, BI_GETPID): w(g, "static uint64_t qq_getpid(void){return(uint64_t)(int64_t)getpid();}\n")
  w(g, "static int qq_argc; static char **qq_argv;\n")
  if has(g, BI_ARG): w(g, "static qqt_str qq_arg(uint64_t i){if(i>=(uint64_t)qq_argc)return(qqt_str){0,0};return(qqt_str){(uint8_t*)qq_argv[i],(uint64_t)strlen(qq_argv[i])};}\n")
- if has(g, BI_RUN_PROC): w(g, "static int64_t qq_run_proc(uint64_t *ptrs,uint64_t *lens,uint64_t argc){if(!argc)return -1;if(QQ_UNLIKELY(argc>=(UINT64_MAX/sizeof(char*))-1))qq_trap(0x12);char **av=(char**)malloc(((size_t)argc+1)*sizeof(char*));if(QQ_UNLIKELY(!av))qq_trap(0x12);for(uint64_t i=0;i<argc;i++)av[i]=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)ptrs[i],lens[i]});av[argc]=NULL;fflush(stdout);fflush(stderr);pid_t pid=0;int rc=posix_spawnp(&pid,av[0],NULL,NULL,av,environ);for(uint64_t i=0;i<argc;i++)free(av[i]);free(av);if(rc!=0)return -1;int st=0;if(waitpid(pid,&st,0)<0)return -1;return WIFEXITED(st)?(int64_t)WEXITSTATUS(st):-1;}\n")
+ if has(g, BI_RUN_PROC): w(g, "static int64_t qq_run_proc(uint64_t *ptrs,uint64_t *lens,uint64_t argc){if(!argc)return -1;if(QQ_UNLIKELY(argc>=(UINT64_MAX/sizeof(char*))-1))qq_trap(0x12);char **av=(char**)malloc(((size_t)argc+1)*sizeof(char*));if(QQ_UNLIKELY(!av))qq_trap(0x12);for(uint64_t i=0;i<argc;i++)av[i]=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)ptrs[i],lens[i]});av[argc]=NULL;fflush(stdout);fflush(stderr);pid_t pid=0;int rc=posix_spawnp(&pid,av[0],NULL,NULL,av,environ);for(uint64_t i=0;i<argc;i++)free(av[i]);free(av);if(rc!=0)return -1;int st=0;pid_t wr;do{wr=waitpid(pid,&st,0);}while(wr<0&&errno==EINTR);if(wr<0)return -1;return WIFEXITED(st)?(int64_t)WEXITSTATUS(st):-1;}\n")
+ if g.need_capture: cgen_proc.emit_capture_proc(g)
  if has(g, BI_GETENV): w(g, "static const char *qq_getenv_raw(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);const char *v=getenv(r);free(r);*ol=v?(uint64_t)strlen(v):0;return v;}\n")
  if has(g, BI_CLOCK_NS) || has(g, BI_TCP_CONN) || has(g, BI_POLL): w(g, "static uint64_t qq_clock_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return(uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n")
  if has(g, BI_UNIX_MS): w(g, "static int64_t qq_unix_ms(void){struct timespec ts;if(clock_gettime(CLOCK_REALTIME,&ts)!=0||ts.tv_sec<0)return -1;int64_t ms=ts.tv_nsec/1000000;if(ts.tv_sec>(INT64_MAX-ms)/1000)return -1;return(int64_t)ts.tv_sec*1000+ms;}\n")
@@ -436,7 +437,10 @@ _emit_fn_defs(g *CGen, r *reach.Reach):
  for i..g.sm.fns.len:
   if !r.fn_live[i]: continue
   if g.debug { f = g.sm.fns[i]; emit_line_dir(g, f.file, f.line) }
-  _emit_fn_sig(g, i); w(g, " {\n"); btop = g.out.len; g.clos_lids.len = 0
+  _emit_fn_sig(g, i); w(g, " {\n")
+  if g.need_capture && cgen_proc.is_capture_proc(g.sm, &g.sm.fns[i]):
+   w(g, "return qq_capture_proc(qqv_0,qqv_1,qqv_2,qqv_3,qqv_4);\n}\n"); continue
+  btop = g.out.len; g.clos_lids.len = 0
   cbody.emit_fn_body(g, i); cframe.splice(g, btop); w(g, "}\n")
 
 self_root(sm *Sema, eid uint) bool:

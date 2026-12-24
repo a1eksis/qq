@@ -7,7 +7,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
 use std::ops::Range;
-use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub(crate) enum GuestSock {
@@ -454,19 +453,6 @@ pub(crate) fn rt_crc32(crc: u64, val: u64, bits: u32) -> u64 {
     let mut c = (crc & 0xffff_ffff) ^ (val & m);
     for _ in 0..bits { c = (c >> 1) ^ if c & 1 != 0 { 0xedb8_8320 } else { 0 }; }
     c
-}
-
-pub(crate) fn chmod_exec(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).is_ok()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = p;
-        true
-    }
 }
 
 /// Format an `f64` matching C `printf("%.15g", v)` identically across platforms.

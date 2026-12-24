@@ -1,0 +1,259 @@
+/// Linux AArch64 symlink-safe `chmod_exec` and streaming pipe `capture_proc`.
+import a64_asm.*; import a64_rt.*; import a64_linux.*; import linux_abi.*
+
+// ARM64 Linux fcntl.h: O_NOFOLLOW is 0x8000 (differs from x86_64/rv64 0x20000).
+_O_NOFOLLOW = 0x8000; _O_PATH = 1 << 21
+_F_SETFD = 2
+
+// Strip trailing `/` and `/.` aliases, pin via O_PATH|O_NOFOLLOW|O_CLOEXEC,
+// preserve existing permission bits and add execute bits matching read bits.
+pkg emit_chmod_exec(a *Asm, ro *Buf, cstr_pos, free_pos, mm_pos, fmt_pos uint) uint uses alloc mem:
+ p = a.pos()
+ a.stp_pre(29, 30, 31, -64); a.stp_off(19, 20, 31, 16); a.stp_off(21, 22, 31, 32); a.stp_off(23, 24, 31, 48)
+ a.sub_imm(31, 31, 192) // [0..128]=stat, [128..192]=/proc/self/fd/<fd>
+ empty = a.reserve()
+ a.movz(9, 0, 0)
+ nul_lp = a.pos()
+ a.ldr_reg(10, 0, 9, 1); has_nul = a.reserve()
+ a.add_imm(9, 9, 1); a.cmp(9, 1); a.b_cc(CC_LO, (nul_lp as int) - (a.pos() as int))
+ a.movz(22, 0, 0) // need_dir
+ trim = a.pos()
+ a.cmp_imm(1, 1); trim_done = a.reserve()
+ a.sub_imm(9, 1, 1); a.ldr_reg(10, 0, 9, 1); a.cmp_imm(10, '/' as uint); not_sl = a.reserve()
+ a.movz(22, 1, 0); a.sub_imm(1, 1, 1); a.b((trim as int) - (a.pos() as int))
+ a.patch_cc_here(not_sl, CC_NE)
+ a.cmp_imm(10, '.' as uint); not_dot = a.reserve()
+ a.sub_imm(9, 1, 2); a.ldr_reg(10, 0, 9, 1); a.cmp_imm(10, '/' as uint); not_sd = a.reserve()
+ a.movz(22, 1, 0); a.sub_imm(1, 1, 2); a.b((trim as int) - (a.pos() as int))
+ a.patch_cc_here(trim_done, CC_LS); a.patch_cc_here(not_dot, CC_NE); a.patch_cc_here(not_sd, CC_NE)
+ nonz = a.reserve()
+ a.ldr_uoff(10, 0, 1, 0); a.cmp_imm(10, '/' as uint); not_root = a.reserve()
+ a.movz(1, 1, 0)
+ a.patch_cbnz_here(nonz, 1); a.patch_cc_here(not_root, CC_NE)
+ a.bl_pos(cstr_pos); a.mov_reg(19, 0)
+ a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(1, 19)
+ a.mov_imm64(2, _O_PATH | _O_NOFOLLOW | O_CLOEXEC); a.movz(3, 0, 0)
+ svc(a, SYS_OPENAT); a.mov_reg(20, 0)
+ a.mov_reg(0, 19); a.bl_pos(free_pos)
+ open_err = a.reserve()
+ a.mov_reg(0, 20); a.mov_sp(1, 31); svc(a, SYS_FSTAT)
+ stat_err = a.reserve()
+ a.ldr_uoff(9, 31, 4, STAT_MODE_OFF)
+ a.movz(10, 0xf000, 0); a.and_(10, 9, 10)
+ a.movz(11, 0xa000, 0); a.cmp(10, 11); is_lnk = a.reserve()
+ no_dir = a.reserve()
+ a.movz(11, 0x4000, 0); a.cmp(10, 11); not_dir = a.reserve()
+ a.patch_cbz_here(no_dir, 22)
+ a.movz(10, 0o7777, 0); a.and_(9, 9, 10)
+ a.movz(10, 0o444, 0); a.and_(10, 9, 10); a.lsr_imm(10, 10, 2); a.orr(21, 9, 10)
+ a.add_imm(1, 31, 191); a.str_uoff(31, 1, 1, 0)
+ a.mov_reg(0, 20); a.bl_pos(fmt_pos)
+ prefix = "/proc/self/fd/"; emit_ro_addr(a, 1, ro.len); ro.push(prefix)
+ a.sub_imm(0, 0, prefix.len); a.movz(2, prefix.len, 0); a.bl_pos(mm_pos)
+ a.mov_reg(1, 0); a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(2, 21); a.movz(3, 0, 0)
+ svc(a, SYS_FCHMODAT); norm_err(a); a.mov_reg(23, 0); done_fd = a.reserve()
+ a.patch_cbnz_here(stat_err, 0); a.patch_cc_here(is_lnk, CC_EQ); a.patch_cc_here(not_dir, CC_NE)
+ a.movn(23, 0, 0)
+ a.patch_b_here(done_fd)
+ a.mov_reg(0, 20); svc(a, SYS_CLOSE)
+ a.mov_reg(0, 23); finish = a.reserve()
+ a.patch_cbz_here(empty, 1); a.patch_cbz_here(has_nul, 10); a.patch_tbnz_here(open_err, 20, 63)
+ a.movn(0, 0, 0)
+ a.patch_b_here(finish)
+ a.add_imm(31, 31, 192)
+ a.ldp_off(23, 24, 31, 48); a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 64); a.ret()
+ p
+
+// Stack layout relative to X29 (frame base, 4304 bytes total, SP == X29 after alloc):
+// [0..24]    pipes: op[2] @0, ep[2] @8, xp[2] @16 (6 x 32-bit fds)
+// [24..32]   max_b
+// [32..40]   out_p
+// [40..48]   pid
+// [48..56]   rc
+// [56..72]   buf[0], buf[1]
+// [72..88]   len[0], len[1]
+// [88..104]  cap[0], cap[1]
+// [104..120] pollfd[2] (2 x 8 bytes)
+// [120..128] map[2] (2 x 4 bytes) / wait status
+// [128..144] saved tmp got / unused
+// [144..4240] read scratch buffer (4096 bytes)
+// [4240..4304] saved FP/LR, X19..X24 (64 bytes)
+_OP = 0; _EP = 8; _XP = 16; _MAX = 24; _OUT = 32; _PID = 40; _RC = 48
+_BUF = 56; _LEN = 72; _CAP = 88; _PF = 104; _MAP = 120; _GOT = 128; _TMP = 144
+_FRAME = 4240
+
+_close_slot(a *Asm, off uint):
+ a.ldr_uoff(0, 29, 4, off); a.sxtw(0, 0); skip = a.reserve()
+ svc(a, SYS_CLOSE); a.movn(9, 0, 0); a.str_uoff(9, 29, 4, off)
+ a.patch_tbnz_here(skip, 0, 63)
+
+_pipe_cloexec(a *Asm, off uint) uint:
+ a.add_imm(0, 29, off); a.movz(1, O_CLOEXEC >> 16, 1); svc(a, SYS_PIPE2)
+ a.reserve()
+
+_hoist_fd(a *Asm, off uint) uint:
+ a.ldr_uoff(0, 29, 4, off); a.cmp_imm(0, 2); safe = a.reserve()
+ a.movz(1, F_DUPFD_CLOEXEC, 0); a.movz(2, 3, 0); retry(a, SYS_FCNTL)
+ err = a.reserve()
+ a.mov_reg(20, 0); a.ldr_uoff(0, 29, 4, off); svc(a, SYS_CLOSE)
+ a.str_uoff(20, 29, 4, off); ok = a.reserve()
+ a.patch_tbnz_here(err, 0, 63); bad = a.reserve()
+ a.patch_cc_here(safe, CC_HI); a.patch_b_here(ok)
+ bad
+
+_dup_std(a *Asm, off, dst uint) uint:
+ a.ldr_uoff(0, 29, 4, off); a.cmp_imm(0, dst); diff = a.reserve()
+ a.movz(1, _F_SETFD, 0); a.movz(2, 0, 0); retry(a, SYS_FCNTL)
+ err1 = a.reserve(); done1 = a.reserve()
+ a.patch_cc_here(diff, CC_NE)
+ a.movz(1, dst, 0); a.movz(2, 0, 0); retry(a, SYS_DUP3)
+ err2 = a.reserve()
+ a.ldr_uoff(0, 29, 4, off); a.cmp_imm(0, 2); keep = a.reserve()
+ svc(a, SYS_CLOSE)
+ a.patch_cc_here(keep, CC_LS); done2 = a.reserve()
+ a.patch_tbnz_here(err1, 0, 63); a.patch_tbnz_here(err2, 0, 63); bad = a.reserve()
+ a.patch_b_here(done1); a.patch_b_here(done2)
+ bad
+
+// AAPCS64: X0=ptrs, X1=lens, X2=argc, X3=max_b, X4=out_p -> X0=rc.
+pkg emit_capture(a *Asm, ro *Buf, argc_off, env_pos, alloc_pos, realloc_pos, free_pos, mm_pos uint) uint uses alloc mem:
+ p = a.pos()
+ a.stp_pre(29, 30, SP, -64)
+ a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32); a.stp_off(23, 24, SP, 48)
+ a.add_sub_const(SP, SP, _FRAME, 9, true)
+ a.mov_sp(29, SP)
+ no_out = a.reserve()
+ for i..5: a.str_uoff(31, 4, 8, i * 8)
+ a.str_uoff(3, 29, 8, _MAX); a.str_uoff(4, 29, 8, _OUT)
+ a.str_uoff(31, 29, 8, _RC)
+ a.str_uoff(31, 29, 8, _BUF); a.str_uoff(31, 29, 8, _BUF + 8)
+ a.str_uoff(31, 29, 8, _LEN); a.str_uoff(31, 29, 8, _LEN + 8)
+ a.str_uoff(31, 29, 8, _CAP); a.str_uoff(31, 29, 8, _CAP + 8)
+ a.movn(9, 0, 0)
+ for i..3: a.str_uoff(9, 29, 8, i * 8)
+ invalid = a64_linux_proc.argv_buf(a, alloc_pos) // sets X19 = argv
+ p1 = _pipe_cloexec(a, _OP)
+ p2 = _pipe_cloexec(a, _EP)
+ p3 = _pipe_cloexec(a, _XP)
+ a.movz(0, SIGCHLD, 0)
+ for reg in 1..5: a.movz(reg, 0, 0)
+ svc(a, SYS_CLONE); child = a.reserve()
+ a.str_uoff(0, 29, 8, _PID)
+ _close_slot(a, _OP + 4); _close_slot(a, _EP + 4); _close_slot(a, _XP + 4)
+ a.mov_reg(0, 19); a.bl_pos(free_pos)
+ a.ldr_uoff(0, 29, 8, _PID); fork_err = a.reserve()
+ // Read exec-status pipe: 0 bytes means child exec succeeded.
+ a.ldr_uoff(0, 29, 4, _XP); a.add_imm(1, 29, _MAP); a.movz(2, 1, 0)
+ retry(a, SYS_READ); a.mov_reg(20, 0); _close_slot(a, _XP)
+ exec_fail = a.reserve()
+ // Poll/drain loop over op[0] (idx 0) and ep[0] (idx 1).
+ drain = a.pos()
+ a.movz(20, 0, 0) // nf
+ a.ldr_uoff(9, 29, 4, _OP); a.sxtw(9, 9); op_closed = a.reserve()
+ a.str_uoff(9, 29, 4, _PF); a.movz(9, 1, 0); a.str_uoff(9, 29, 4, _PF + 4)
+ a.str_uoff(31, 29, 4, _MAP); a.add_imm(20, 20, 1)
+ a.patch_tbnz_here(op_closed, 9, 63)
+ a.ldr_uoff(9, 29, 4, _EP); a.sxtw(9, 9); ep_closed = a.reserve()
+ a.add_imm(10, 29, _PF); a.add_lsl(10, 10, 20, 3)
+ a.str_uoff(9, 10, 4, 0); a.movz(9, 1, 0); a.str_uoff(9, 10, 4, 4)
+ a.add_imm(10, 29, _MAP); a.movz(9, 1, 0); a.str_reg(9, 10, 20, 4)
+ a.add_imm(20, 20, 1)
+ a.patch_tbnz_here(ep_closed, 9, 63)
+ drain_done = a.reserve()
+ a.add_imm(0, 29, _PF); a.mov_reg(1, 20); a.movz(2, 0, 0); a.movz(3, 0, 0); a.movz(4, 8, 0)
+ retry(a, SYS_PPOLL)
+ poll_err = a.reserve()
+ a.movz(21, 0, 0) // k = 0..nf
+ next_fd = a.pos()
+ a.add_imm(10, 29, _PF); a.add_lsl(10, 10, 21, 3)
+ a.ldr_uoff(9, 10, 2, 6); a.movz(10, 0x39, 0); a.tst_reg(9, 10); skip_fd = a.reserve()
+ a.add_imm(10, 29, _MAP); a.ldr_reg(22, 10, 21, 4) // stream idx 0 or 1
+ a.add_imm(10, 29, _OP); a.add_lsl(10, 10, 22, 3)
+ a.ldr_uoff(0, 10, 4, 0); a.add_imm(1, 29, _TMP); a.movz(2, 4096, 0)
+ retry(a, SYS_READ)
+ read_err = a.reserve(); got_data = a.reserve()
+ // EOF on stream X22: close read fd and mark -1.
+ a.add_imm(10, 29, _OP); a.add_lsl(10, 10, 22, 3); a.ldr_uoff(0, 10, 4, 0); svc(a, SYS_CLOSE)
+ a.add_imm(10, 29, _OP); a.add_lsl(10, 10, 22, 3); a.movn(9, 0, 0); a.str_uoff(9, 10, 4, 0)
+ eof_cont = a.reserve()
+ a.patch_cbnz_here(got_data, 0)
+ a.mov_reg(23, 0) // got
+ a.ldr_uoff(9, 29, 8, _MAX); a.cmp(23, 9); over1 = a.reserve()
+ a.sub(9, 9, 23)
+ a.add_imm(10, 29, _LEN); a.ldr_reg(11, 10, 22, 8)
+ a.cmp(11, 9); over2 = a.reserve()
+ a.add(24, 11, 23) // need = len + got
+ a.add_imm(10, 29, _CAP); a.ldr_reg(12, 10, 22, 8)
+ a.cmp(24, 12); fits = a.reserve()
+ a.movz(13, 4096, 0); a.cmp_imm(12, 0); a.csel(12, 13, 12, CC_EQ)
+ grow_lp = a.pos()
+ a.cmp(12, 24); grow_ok = a.reserve()
+ a.lsr_imm(13, 12, 62); clamp = a.reserve()
+ a.add(12, 12, 12); a.b((grow_lp as int) - (a.pos() as int))
+ a.patch_cbnz_here(clamp, 13); a.mov_reg(12, 24)
+ a.patch_cc_here(grow_ok, CC_HS)
+ a.add_imm(10, 29, _CAP); a.str_reg(12, 10, 22, 8)
+ a.add_imm(10, 29, _BUF); a.ldr_reg(0, 10, 22, 8); a.mov_reg(1, 12); a.bl_pos(realloc_pos)
+ a.add_imm(10, 29, _BUF); a.str_reg(0, 10, 22, 8)
+ a.patch_cc_here(fits, CC_LS)
+ a.add_imm(10, 29, _BUF); a.ldr_reg(0, 10, 22, 8)
+ a.add_imm(10, 29, _LEN); a.ldr_reg(11, 10, 22, 8)
+ a.add(0, 0, 11); a.add(11, 11, 23); a.str_reg(11, 10, 22, 8)
+ a.add_imm(1, 29, _TMP); a.mov_reg(2, 23); a.bl_pos(mm_pos)
+ a.patch_cc_here(skip_fd, CC_EQ); a.patch_b_here(eof_cont)
+ a.add_imm(21, 21, 1); a.cmp(21, 20); a.b_cc(CC_LO, (next_fd as int) - (a.pos() as int))
+ a.b((drain as int) - (a.pos() as int))
+ // Error handling after drain loop.
+ a.patch_cc_here(over1, CC_HI); a.patch_cc_here(over2, CC_HI)
+ a.movn(9, 1, 0); a.str_uoff(9, 29, 8, _RC); abort1 = a.reserve() // -2
+ a.patch_tbnz_here(poll_err, 0, 63); a.patch_tbnz_here(read_err, 0, 63)
+ a.movn(9, 2, 0); a.str_uoff(9, 29, 8, _RC) // -3
+ a.patch_b_here(abort1); a.patch_cbz_here(drain_done, 20)
+ _close_slot(a, _OP); _close_slot(a, _EP)
+ a.ldr_uoff(9, 29, 8, _RC); no_kill = a.reserve()
+ a.ldr_uoff(0, 29, 8, _PID); a.movz(1, 9, 0); svc(a, SYS_KILL)
+ a.patch_cbz_here(no_kill, 9)
+ a.ldr_uoff(0, 29, 8, _PID); a.add_imm(1, 29, _MAP); a.movz(2, 0, 0); a.movz(3, 0, 0)
+ retry(a, SYS_WAIT4); a.mov_reg(20, 0)
+ a.ldr_uoff(21, 29, 8, _RC); err_clean = a.reserve()
+ a.ldr_uoff(9, 29, 8, _PID); a.cmp(20, 9); wait_bad = a.reserve()
+ a.ldr_uoff(22, 29, 4, _MAP); a.movz(9, 127, 0); a.tst_reg(22, 9); sig_bad = a.reserve()
+ a.lsr_imm(22, 22, 8); a.movz(9, 255, 0); a.and_(22, 22, 9)
+ a.ldr_uoff(10, 29, 8, _OUT)
+ a.ldr_uoff(9, 29, 8, _BUF); a.str_uoff(9, 10, 8, 0)
+ a.ldr_uoff(9, 29, 8, _LEN); a.str_uoff(9, 10, 8, 8)
+ a.ldr_uoff(9, 29, 8, _BUF + 8); a.str_uoff(9, 10, 8, 16)
+ a.ldr_uoff(9, 29, 8, _LEN + 8); a.str_uoff(9, 10, 8, 24)
+ a.str_uoff(22, 10, 8, 32); a.movz(0, 0, 0); done = a.reserve()
+ a.patch_cc_here(wait_bad, CC_NE); a.patch_cc_here(sig_bad, CC_NE); a.movn(21, 0, 0)
+ a.patch_cbnz_here(err_clean, 21)
+ a.ldr_uoff(0, 29, 8, _BUF); f0 = a.reserve(); a.bl_pos(free_pos); a.patch_cbz_here(f0, 0)
+ a.ldr_uoff(0, 29, 8, _BUF + 8); f1 = a.reserve(); a.bl_pos(free_pos); a.patch_cbz_here(f1, 0)
+ a.mov_reg(0, 21); done2 = a.reserve()
+ a.patch_cbnz_here(exec_fail, 20)
+ _close_slot(a, _OP); _close_slot(a, _EP)
+ a.ldr_uoff(0, 29, 8, _PID); a.add_imm(1, 29, _MAP); a.movz(2, 0, 0); a.movz(3, 0, 0); retry(a, SYS_WAIT4)
+ a.movn(0, 0, 0); done3 = a.reserve()
+ a.patch_cbnz_here(p1, 0); a.patch_cbnz_here(p2, 0); a.patch_cbnz_here(p3, 0)
+ for i..6: _close_slot(a, i * 4)
+ a.mov_reg(0, 19); a.bl_pos(free_pos)
+ a.movn(0, 2, 0); done4 = a.reserve()
+ a.patch_tbnz_here(fork_err, 0, 63)
+ _close_slot(a, _OP); _close_slot(a, _EP); _close_slot(a, _XP)
+ a.patch_b_here(invalid); a.patch_cbz_here(no_out, 4); a.movn(0, 0, 0)
+ a.patch_b_here(done); a.patch_b_here(done2); a.patch_b_here(done3); a.patch_b_here(done4)
+ a.add_sub_const(SP, SP, _FRAME, 9, false)
+ a.ldp_off(23, 24, SP, 48); a.ldp_off(21, 22, SP, 32)
+ a.ldp_off(19, 20, SP, 16); a.ldp_post(29, 30, SP, 64); a.ret()
+ // Child process path.
+ a.patch_cbz_here(child, 0)
+ _close_slot(a, _OP); _close_slot(a, _EP); _close_slot(a, _XP)
+ h_xp = _hoist_fd(a, _XP + 4)
+ h_ew = _hoist_fd(a, _EP + 4)
+ d1 = _dup_std(a, _OP + 4, 1)
+ d2 = _dup_std(a, _EP + 4, 2)
+ a64_linux_proc.search_exec(a, ro, argc_off, env_pos)
+ a.patch_b_here(h_xp); a.patch_b_here(h_ew); a.patch_b_here(d1); a.patch_b_here(d2)
+ a.ldr_uoff(0, 29, 4, _XP + 4); a.mov_reg(1, 29); a.movz(2, 1, 0); retry(a, SYS_WRITE)
+ a.movz(0, 127, 0); svc(a, SYS_EXIT_GROUP); a.brk(0)
+ p

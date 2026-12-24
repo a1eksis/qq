@@ -3,9 +3,11 @@ mod emit;
 mod link;
 mod ptr_params;
 mod rt;
+mod rt_proc;
 
 pub(crate) use link::compile_temp;
 pub use link::compile_c_to_bin;
+pub(crate) use rt_proc::{is_capture_proc, is_std_os_capture_sig};
 use ptr_params::compute_ptr_params;
 
 use crate::mir::{
@@ -29,6 +31,7 @@ pub(crate) struct Used {
     has_trap: bool,
     rodata: bool,
     globals: bool,
+    has_capture: bool,
     externs: BTreeSet<u32>,
 }
 
@@ -38,7 +41,7 @@ impl Used {
     pub(crate) fn need_args(&self) -> bool { self.any(&[RuntimeFn::ArgsLen, RuntimeFn::ArgPtr, RuntimeFn::ArgLen]) }
     pub(crate) fn need_cstr(&self) -> bool {
         use RuntimeFn::*;
-        self.any(&[
+        self.has_capture || self.any(&[
             OpenFd, Stat, FileExists, RemoveFile, Mkdir, ChmodExec, RunProc, Getenv,
             TcpListen, TcpConnect, PathKind, ReadDir, Rename, RemoveDir, RealPath,
         ])
@@ -98,6 +101,7 @@ fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
             }
         }
     }
+    u.has_capture = rt_proc::has_capture_proc(prog, live);
     u.floats |= u.has(RuntimeFn::PrintF);
     u.has_trap |= u.any(&[RuntimeFn::Alloc, RuntimeFn::Realloc, RuntimeFn::RunProc, RuntimeFn::MutexNew, RuntimeFn::CondNew, RuntimeFn::HashSeed]) || u.need_cstr();
     u
@@ -148,27 +152,29 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
     ]);
     let posix = [
-        (u.any(&[OpenFd, FdSetNonblock, TcpConnect]), "#include <fcntl.h>\n"),
-        (u.any(&[WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
+        (u.has_capture || u.any(&[OpenFd, ChmodExec, FdSetNonblock, TcpListen, TcpAccept, TcpConnect]), "#include <fcntl.h>\n"),
+        (u.has_capture || u.any(&[WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, ChmodExec, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
         (u.any(&[Mkdir, ChmodExec, PathKind, FileSize, Stat]), "#include <sys/stat.h>\n"),
         (u.any(&[PreadFd, PwriteFd]), "#include <limits.h>\n"),
         (u.any(&[FileSync, TruncateFd]), "#ifdef _WIN32\n#include <io.h>\n#endif\n"),
         (u.has(ReadDir), "#include <dirent.h>\n"),
         (u.any(&[Rename, RealPath]), ""),
-        (u.any(&[ReadDir, Mkdir, WriteFd, ReadFd, TruncateFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
+        (u.has_capture || u.any(&[ReadDir, Mkdir, ChmodExec, WriteFd, ReadFd, TruncateFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
         (u.has(RunProc), "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n"),
+        (u.has_capture && !u.has(RunProc), "#include <sys/wait.h>\n"),
+        (u.has_capture, "#include <signal.h>\n"),
         (u.any(&[ClockNs, UnixMs, SleepNs, TcpConnect, PollFds]), "#include <time.h>\n"),
         (need_pthread, "#include <pthread.h>\n"),
         (u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n"),
         (u.has(TcpConnect), "#include <netdb.h>\n"),
-        (u.any(&[TcpConnect, PollFds]), "#include <poll.h>\n"),
+        (u.has_capture || u.any(&[TcpConnect, PollFds]), "#include <poll.h>\n"),
         (u.has(WriteFd) && !u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#ifndef __APPLE__\n#include <sys/socket.h>\n#endif\n"),
         (u.any(&[SysRandom, HashSeed]), "#ifndef _WIN32\n#include <sys/random.h>\n#endif\n"),
         (u.has(Sha256Block), "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#endif\n"),
     ];
     let need_posix = posix.iter().any(|&(c, _)| c);
     if need_posix {
-        s.push_str("#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n");
+        s.push_str("#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _GNU_SOURCE\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n");
         for (cond, hdr) in posix {
             if cond { s.push_str(hdr); }
         }

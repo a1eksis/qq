@@ -1,5 +1,5 @@
 /// Checked HTTP/1.1 lexical primitives and internal wire/HTTPS helpers. End offsets are exclusive.
-import std/fs; import std/net; import std/os; import std/str
+import std/net; import std/os; import std/str
 
 const _S20 = 0x2020_2020_2020_2020; const _S21 = 0x2121_2121_2121_2121; const _S01 = 0x0101_0101_0101_0101; const _S80 = 0x8080_8080_8080_8080
 // HTTP token characters, one bit per byte value.
@@ -175,53 +175,31 @@ _version_at_least_8_4(s str) bool:
  if p>=s.len||s[p]!='.': return false
  p++
  _patch=_version_part(s,&p) else return false
- if p<s.len&&!(s[p] in ' ','\t','\r','\n'): return false
+ if p<s.len&&!(s[p] in ' ','\t','\r','\n'):
+  // Accept vendor or prerelease suffixes like `-DEV`, `-ubuntu1`, `+dfsg`, or `.1`.
+  if !(s[p] in '-','+','_','.'): return false
+  p++
+  if p>=s.len||s[p] in ' ','\t','\r','\n': return false
+  while p<s.len&&!(s[p] in ' ','\t','\r','\n'):
+   if s[p]<0x21||s[p]>0x7e: return false
+   p++
  major>8||(major==8&&minor>=4)
 
-// cmd.exe expands percent expressions even inside quotes. Quotes and newlines can
-// also break the quoted redirection target. Delayed exclamation expansion is disabled.
-_cmd_path_safe(path str) bool:
- if path.len==0: return false
- for c in path:
-  if c in 0,'\r','\n','"','%': return false
- true
-
-_write_curl_version(path str) bool uses io alloc:
- if os.env_or("OS","")=="Windows_NT":
-  if !_cmd_path_safe(path): return false
-  cmd=str.buf_with_cap(path.len+32)
-  cmd.push("curl -q --version > \""); cmd.push(path); cmd.push_byte('"')
-  rc=os.exec(["cmd.exe","/D","/V:OFF","/S","/C",cmd.as_str()])
-  cmd.close()
-  return rc==0
- os.exec(["/bin/sh","-c","curl -q --version > \"$1\"","qq-curl-version",path])==0
-
 pkg curl_at_least_8_4() bool!io uses io alloc:
- path=fs.temp_file_path("qq-curl-version-")?
- f=fs.create_excl(path.as_str()) !_: fail io
- f.close(); defer _=fs.remove(path.as_str())
- if !_write_curl_version(path.as_str()): return false
- sz=fs.size(path.as_str())?
- if sz==0||sz>4096: return false
- out=fs.read_buf(path.as_str()) !_: fail io
- ok=_version_at_least_8_4(out.as_str())
- out.close()
- ok
+ res=os.capture(["curl","-q","--version"],4096) !io { fail io } !_ { return false }
+ if !res.ok()||res.stdout.len==0: return false
+ _version_at_least_8_4(res.stdout.as_str())
 
 pkg https_get(address str,max_body,timeout_s uint) str.Buf!io|fetch|limit uses net io alloc:
  if !curl_at_least_8_4()?: fail fetch
- path=fs.temp_file_path("qq-https-")?
- file=fs.create_excl(path.as_str()) !_: fail io
- file.close(); defer _=fs.remove(path.as_str())
  cap=max_body; cap min=0x7fff_ffff_ffff_ffff; cap max=1; size=f"{cap}"; secs=f"{timeout_s}"
- cmd str[17]=["curl","-q","-fsSLg","--proto","=https","--proto-redir","=https",
+ cmd str[15]=["curl","-q","-fsSLg","--proto","=https","--proto-redir","=https",
   "--max-redirs","8","--max-time",secs.as_str(),"--max-filesize",size.as_str(),
-  "-o",path.as_str(),"--",address]
- rc=os.exec(cmd[..]); if rc==63: fail limit
- rc==0 else fetch
- fs.size(path.as_str())?<=max_body else limit
- b=fs.read_buf(path.as_str()) !_: fail io
- b.len<=max_body else limit; b
+  "--",address]
+ res=os.capture(cmd[..],max_body) !limit { fail limit } !io { fail io } !exec { fail fetch }
+ if res.code==63: fail limit
+ res.code==0 else fetch
+ res.take_stdout()
 
 test "wire bounds, numeric framing and line endings":
  assert((decimal("18446744073709551615") ?? 0)==0xffff_ffff_ffff_ffff)
@@ -246,9 +224,13 @@ test "wire token and field value alphabets":
 test "curl guard requires unknown-length max-filesize support":
  assert(_version_at_least_8_4("curl 8.4.0 (x86_64) libcurl/8.4.0"))
  assert(_version_at_least_8_4("curl 9.0.0 libcurl/9.0.0"))
+ assert(_version_at_least_8_4("curl 8.4.0-DEV libcurl/8.4.0-DEV"))
+ assert(_version_at_least_8_4("curl 8.5.0-ubuntu1 (x86_64-pc-linux-gnu)"))
+ assert(_version_at_least_8_4("curl 8.4.0+dfsg"))
+ assert(_version_at_least_8_4("curl 8.4.0.1 libcurl/8.4.0.1"))
  assert(!_version_at_least_8_4("curl 8.3.99 libcurl/8.3.99"))
+ assert(!_version_at_least_8_4("curl 8.3.99-DEV libcurl/8.3.99-DEV"))
  assert(!_version_at_least_8_4("curl 8.4 libcurl/8.4"))
- assert(!_version_at_least_8_4("curl 8.4.0-DEV libcurl/8.4.0-DEV"))
+ assert(!_version_at_least_8_4("curl 8.4.0x libcurl/8.4.0"))
+ assert(!_version_at_least_8_4("curl 8.4.0- libcurl/8.4.0"))
  assert(!_version_at_least_8_4("not-curl 8.4.0"))
- assert(_cmd_path_safe("C:\\Temp Folder\\qq-version"))
- assert(!_cmd_path_safe("C:\\Temp%USER%\\qq-version"))

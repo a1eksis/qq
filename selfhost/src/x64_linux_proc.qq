@@ -7,7 +7,7 @@ _SYS_DUP2=33; _SYS_FCNTL=72; _F_DUPFD_CLOEXEC=1030
 _O_CLOEXEC=1<<19
 
 // One allocation for argv, its null sentinel and the NUL-terminated arguments.
-_argv(a *Asm,alloc_pos uint) uint:
+pkg argv_buf(a *Asm,alloc_pos uint) uint uses alloc:
  a.mov_rr(R12,RDI); a.mov_rr(R13,RSI); a.mov_rr(R14,RDX)
  a.test_(R14,R14); empty=a.jcc_rel32(CC_E)
  a.mov_rr(RAX,R14); a.shr_i(RAX,59); a.test_(RAX,RAX); huge=a.jcc_rel32(CC_NE)
@@ -35,7 +35,7 @@ _exec(a *Asm,argc_off uint):
  x64_linux_fs.envp(a,argc_off); a.mov_rr(RDX,R8); a.mov_rr(RSI,R12); sys(a,_SYS_EXECVE)
 
 // An explicit path bypasses PATH. Empty PATH components mean the current directory.
-_search(a *Asm,ro *Buf,argc_off,env_pos uint):
+pkg search_exec(a *Asm,ro *Buf,argc_off,env_pos uint) uses alloc mem:
  a.load(R13,R12,0,8); a.mov_ri64(R14,0)
  name=a.pos()
  a.load_idx(RAX,R13,R14,0,0,1); a.add_i(R14,1)
@@ -80,7 +80,7 @@ _retry(a *Asm,n uint):
 emit_run(a *Asm,ro *Buf,argc_off,env_pos,alloc_pos,free_pos uint) uint uses alloc mem:
  p=prolog(a,3,R12,R13,R14,16)
  a.store(RSP,8,RCX,1) // Child redirect flag. The parent reuses this slot for wait status.
- invalid=_argv(a,alloc_pos)
+ invalid=argv_buf(a,alloc_pos)
  a.mov_rr(RDI,RSP); a.mov_ri64(RSI,_O_CLOEXEC); sys(a,_SYS_PIPE2)
  a.test_(RAX,RAX); no_pipe=a.jcc_rel32(CC_NE)
  sys(a,_SYS_FORK); a.test_(RAX,RAX); child=a.jcc_rel32(CC_E)
@@ -111,7 +111,7 @@ emit_run(a *Asm,ro *Buf,argc_off,env_pos,alloc_pos,free_pos uint) uint uses allo
  a.patch_here(safe)
  a.mov_ri64(RDI,2); a.mov_ri64(RSI,1); _retry(a,_SYS_DUP2)
  a.test_(RAX,RAX); dup_err=a.jcc_rel32(CC_S)
- a.patch_here(plain); _search(a,ro,argc_off,env_pos)
+ a.patch_here(plain); search_exec(a,ro,argc_off,env_pos)
  a.patch_here(move_err); a.patch_here(dup_err)
  a.load(RDI,RSP,4,4); a.mov_rr(RSI,RSP); a.mov_ri64(RDX,1); _retry(a,_SYS_WRITE)
  a.mov_ri64(RDI,127); sys(a,_SYS_EXIT_GROUP); a.ud2()

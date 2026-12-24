@@ -26,17 +26,37 @@ emit_path(a *Asm, alloc_pos, free_pos uint) uint uses alloc:
  a.patch_here(j_ok); epilog(a, 2, RBX, RSI, 0)
  p
 
-/// Windows has no executable mode bit. Validate the target without changing its attributes.
+/// Windows has no executable mode bit. Validate a non-reparse target without changing its attributes.
 emit_chmod_exec(a *Asm, imps *Vec<str>, path_pos, free_pos uint) uint uses alloc:
- p = prolog(a, 2, RBX, RSI, 0, 32)
+ p = prolog(a, 3, RBX, RSI, RDI, 32)
  a.mov_ri64(RSI, U64_MAX); a.call_pos(path_pos)
  a.test_(RAX, RAX); j_bad = a.jcc_rel32(CC_E)
- a.mov_rr(RBX, RAX); a.mov_rr(RCX, RAX); k32(a, imps, "GetFileAttributesA")
+ a.mov_rr(RBX, RAX); a.xor32(RDI, RDI)
+ trim = a.pos()
+ a.cmp_i(RDX, 1); trim_done = a.jcc_rel32(CC_BE)
+ a.load_idx(R8, RBX, RDX, 0, -1, 1)
+ a.cmp_i(R8, '/' as int); sl1 = a.jcc_rel32(CC_E)
+ a.cmp_i(R8, '\\' as int); not_sl = a.jcc_rel32(CC_NE)
+ a.patch_here(sl1); a.mov_ri64(RDI, 1); a.sub_i(RDX, 1); a.jmp_pos(trim)
+ a.patch_here(not_sl)
+ a.cmp_i(R8, '.' as int); not_dot = a.jcc_rel32(CC_NE)
+ a.load_idx(R8, RBX, RDX, 0, -2, 1)
+ a.cmp_i(R8, '/' as int); sd1 = a.jcc_rel32(CC_E)
+ a.cmp_i(R8, '\\' as int); not_sd = a.jcc_rel32(CC_NE)
+ a.patch_here(sd1); a.mov_ri64(RDI, 1); a.sub_i(RDX, 2); a.jmp_pos(trim)
+ a.patch_here(trim_done); a.patch_here(not_dot); a.patch_here(not_sd)
+ a.store_idx_i(RBX, RDX, 0, 0, 0, 1)
+ a.mov_rr(RCX, RBX); k32(a, imps, "GetFileAttributesA")
  a.mov_rr32(RAX, RAX); a.mov_ri64(RCX, 0xffffffff); a.cmp(RAX, RCX)
- j_missing = a.jcc_rel32(CC_E); a.xor32(RSI, RSI)
- a.patch_here(j_missing); a.mov_rr(RCX, RBX); a.call_pos(free_pos)
+ j_missing = a.jcc_rel32(CC_E)
+ a.test32_i(RAX, 0x400); j_link = a.jcc_rel32(CC_NE) // FILE_ATTRIBUTE_REPARSE_POINT
+ a.test_(RDI, RDI); j_ok_kind = a.jcc_rel32(CC_E)
+ a.test32_i(RAX, 0x10); j_not_dir = a.jcc_rel32(CC_E)
+ a.patch_here(j_ok_kind); a.xor32(RSI, RSI)
+ a.patch_here(j_missing); a.patch_here(j_link); a.patch_here(j_not_dir)
+ a.mov_rr(RCX, RBX); a.call_pos(free_pos)
  a.patch_here(j_bad); a.mov_rr(RAX, RSI)
- epilog(a, 2, RBX, RSI, 0)
+ epilog(a, 3, RBX, RSI, RDI)
  p
 
 // Strip the extended DOS prefix for drives and UNC shares. Copy forward

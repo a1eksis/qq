@@ -24,19 +24,19 @@ emit_write_tag(a *Asm, fmt_pos, fend, tag8, lead uint) uses alloc:
  emit_write_tag_prep(a, fmt_pos, fend, tag8, lead); svc(a, SYS_WRITE)
 
 /// Emits used zero-libc Linux AArch64 runtime thunks; returns `ok=false` on unsupported ops.
-emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool, ro *Buf) LinuxRtOut uses alloc mem:
+emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap bool, ro *Buf) LinuxRtOut uses alloc mem:
  if (used & 1) != 0: return _rt_err(_UNSUPPORTED)
  argc_off = align_up(glob_sz, 16)
  need_hs = has_rt(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
  heap_base = if need_hs: hs_off + 32 else: argc_off + 16
- rpos = vec.filled<uint>(RT_COUNT, NO)
+ rpos = vec.filled<uint>(RT_COUNT + 1, NO)
  rimp = vec.new<uint>()
  need_cstr = has_rt(used, RT_STAT) || has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC)
  need_cstr = need_cstr || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
  path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
- need_realloc = has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR)
- need_mm = path_buf || need_realloc || has_rt(used, RT_MEMMOVE)
- need_heap_ops = path_buf || has_rt(used, RT_POLL) || has_rt(used, RT_RUN_PROC)
+ need_realloc = need_cap || has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR)
+ need_mm = path_buf || need_realloc || need_cap || has_rt(used, RT_MEMMOVE)
+ need_heap_ops = path_buf || need_cap || has_rt(used, RT_POLL) || has_rt(used, RT_RUN_PROC)
  need_alloc = need_heap_ops || has_rt(used, RT_ALLOC) || need_realloc || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
  need_free = need_heap_ops || has_rt(used, RT_FREE) || need_realloc || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
  need_heap = need_alloc || need_free
@@ -44,7 +44,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  heap_off = if need_heap: align_up(heap_base, 64) else: 0
  mt_off = if need_heap && has_threads: heap_off + a64_linux_alloc.MT_OFF_REL else: NO
  need_trap = has_trap || need_alloc || need_hs
- need_fmt = need_fmt_extra || need_trap || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
+ need_fmt = need_fmt_extra || need_trap || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: NO
  trap_pos = if need_trap: _emit_trap(a, fmt_pos) else: NO
  mm_pos = if need_mm: _emit_memmove(a) else: NO
@@ -77,7 +77,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if has_rt(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0, false)
  if has_rt(used, RT_RMDIR): rpos[RT_RMDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0x200, false)
  if has_rt(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_MKDIRAT, 0o700, false)
- if has_rt(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = _emit_at_call(a, cstr_pos, free_pos, SYS_FCHMODAT, 0o755, false)
+ if has_rt(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = a64_linux_cap.emit_chmod_exec(a, ro, cstr_pos, free_pos, mm_pos, fmt_pos)
  if has_rt(used, RT_RENAME): rpos[RT_RENAME] = a64_linux_fs.emit_rename(a, cstr_pos, free_pos)
  if has_rt(used, RT_PATH_KIND): rpos[RT_PATH_KIND] = a64_linux_fs.emit_path_kind(a, cstr_pos, free_pos)
  if has_rt(used, RT_REALPATH): rpos[RT_REALPATH] = a64_linux_fs.emit_realpath(a, ro, alloc_pos, free_pos, mm_pos, fmt_pos)
@@ -87,8 +87,9 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
   p = a.pos(); emit_glob_addr(a, 0, argc_off); a.ldr_uoff(0, 0, 8, 0); a.ret()
   rpos[RT_ARGS_LEN] = p
  if has_rt(used, RT_ARG): rpos[RT_ARG] = a64_linux_args.emit_arg(a, argc_off)
- if has_rt(used, RT_GETENV) || has_rt(used, RT_RUN_PROC): rpos[RT_GETENV] = a64_linux_args.emit_getenv(a, argc_off)
+ if has_rt(used, RT_GETENV) || has_rt(used, RT_RUN_PROC) || need_cap: rpos[RT_GETENV] = a64_linux_args.emit_getenv(a, argc_off)
  if has_rt(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = a64_linux_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos)
+ if need_cap: rpos[RT_COUNT] = a64_linux_cap.emit_capture(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, rpos[RT_REALLOC], free_pos, mm_pos)
  if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL):
   rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
  a64_linux_net.emit(a, used, &rpos, alloc_pos, free_pos)
@@ -181,6 +182,7 @@ _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  a.cmp_imm(19, 3); a.b_cc(CC_NE, 2); a.movz(2, 0x441, 0) // O_WRONLY|O_CREAT|O_APPEND
  a.cmp_imm(19, 4); a.b_cc(CC_NE, 2); a.movz(2, 0x00c1, 0) // O_WRONLY|O_CREAT|O_EXCL
  a.cmp_imm(19, 5); a.b_cc(CC_NE, 2); a.movz(2, 2, 0) // O_RDWR
+ a.movk(2, O_CLOEXEC >> 16, 1) // O_CLOEXEC
  a.cbnz(20, 2); a.movz(20, 0o644, 0)
  a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(1, 21); a.mov_reg(3, 20)
  svc(a, SYS_OPENAT); norm_err(a)

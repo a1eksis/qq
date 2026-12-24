@@ -1,6 +1,5 @@
 /// OS process, argument, environment, and monotonic clock helpers.
 
-import std/fs
 import std/io
 import std/str
 import std/vec
@@ -71,6 +70,12 @@ struct Output:
 /// Returns true iff the subprocess exited with status `0`.
 Output.ok() bool: code==0
 
+/// Moves `stdout` out, leaving an empty buffer in `self`.
+Output.take_stdout() str.Buf: stdout.take()
+
+/// Moves `stderr` out, leaving an empty buffer in `self`.
+Output.take_stderr() str.Buf: stderr.take()
+
 /// Releases captured output buffers.
 Output.close() uses alloc { stdout.close(); stderr.close() }
 
@@ -89,6 +94,10 @@ exec_stderr(argv_s const []str) int uses io alloc:
 
 // Direct Linux and Windows targets replace this stub with a child status or -1.
 _run_proc_stderr(ptrs,lens *uint,n uint) int uses io mem: -2
+
+// Every target replaces this stub with pipe-based concurrent capture:
+// returns 0 (with out=[out_ptr,out_len,err_ptr,err_len,code]), -1 (exec), -2 (limit), -3 (io).
+_capture_proc(ptrs,lens *uint,n,max_bytes uint,out *[5]uint) int uses io mem alloc: -4
 
 _exec(argv_s const []str,redirect bool) int uses io alloc:
  n=argv_s.len
@@ -109,48 +118,33 @@ _launch(argv_s const []str,redirect bool,words []uint) int uses io:
   lens=&words[n]
   if redirect: _run_proc_stderr(ptrs,lens,n) else: run_proc(ptrs,lens,n)
 
-// Reject cmd.exe metacharacters, expansion tokens, and trailing backslashes that escape quotes.
-_win_arg_safe(s str) bool:
- if s.len>0&&s[s.len-1]=='\\': return false
- for c in s:
-  if c in 0,'\r','\n','"','%','&','|','<','>','^','!','(',')',';',',','=': return false
- true
+_launch_cap(argv_s const []str,max_bytes uint,words []uint,out *[5]uint) int uses io alloc:
+ n=argv_s.len
+ trust:
+  for i,s in argv_s { words[i]=s.ptr as uint; words[n+i]=s.len }
+  _capture_proc(words.ptr,&words[n],n,max_bytes,out)
 
-_capture_win(argv_s const []str,out_p,err_p str) int!exec uses io alloc:
- if !_win_arg_safe(out_p)||!_win_arg_safe(err_p): fail exec
- for a in argv_s: if !_win_arg_safe(a): fail exec
- use av=vec.with_cap<str>(argv_s.len+10)
- av.push("cmd.exe"); av.push("/D"); av.push("/V:OFF"); av.push("/C")
- av.push("if"); av.push("1==1")
- for a in argv_s: av.push(a)
- av.push(">"); av.push(out_p); av.push("2>"); av.push(err_p)
- rc=exec(av.as_slice())
- if rc<0: fail exec
- rc
+_adopt_buf(p,n uint) str.Buf uses alloc:
+ if n==0:
+  trust { if p!=0: free(p as *byte) }
+  return str.buf_new()
+ trust { str.Buf{ptr=p as *byte len=n cap=n} }
 
-/// Runs `argv_s` with explicit arguments (no shell expansion) and captures `stdout`, `stderr`, and exit code.
+/// Runs `argv_s` with explicit arguments (no shell expansion) and captures `stdout`, `stderr`, and exit code over pipes.
 /// The program name cannot start with `-`. Fails `exec` on invalid arguments or spawn failure, `limit` if either stream exceeds `max_bytes`, or `io` on capture setup failure.
-/// On Windows, arguments containing cmd.exe metacharacters or trailing backslashes fail with `exec`.
 capture(argv_s const []str,max_bytes uint=16*1024*1024) Output!io|exec|limit uses io alloc:
  n=argv_s.len
- if n==0||argv_s[0].len==0||argv_s[0][0]=='-'||n>0x7fff_ffff_ffff_ffff/(2*uint.size)-10: fail exec
+ if n==0||argv_s[0].len==0||argv_s[0][0]=='-'||n>0x7fff_ffff_ffff_ffff/(2*uint.size): fail exec
  for s in argv_s: if _has_nul(s): fail exec
- of,out_p=fs.temp_file_new("qq_cap_o_")?
- of.close(); defer _=fs.remove(out_p.as_str())
- ef,err_p=fs.temp_file_new("qq_cap_e_")?
- ef.close(); defer _=fs.remove(err_p.as_str())
- rc=if is_windows(): _capture_win(argv_s,out_p.as_str(),err_p.as_str())? else:
-  use av=vec.with_cap<str>(n+6)
-  av.push("/bin/sh"); av.push("-c")
-  av.push("o=$1; e=$2; shift 2; exec >\"$o\" 2>\"$e\"; exec \"$@\"")
-  av.push("qq-cap"); av.push(out_p.as_str()); av.push(err_p.as_str())
-  for a in argv_s: av.push(a)
-  r=exec(av.as_slice())
-  if r<0: fail exec
-  r
- out=fs.read_limit(out_p.as_str(),max_bytes) !limit { fail limit } !_ { fail io }
- err=fs.read_limit(err_p.as_str(),max_bytes) !limit { fail limit } !_ { fail io }
- Output{code=rc stdout=out stderr=err}
+ small uint[48]
+ out uint[5]
+ rc=if n<=small.len/2: _launch_cap(argv_s,max_bytes,small[..],&out) else:
+  large=vec.zeros<uint>(2*n)
+  _launch_cap(argv_s,max_bytes,large[..],&out)
+ if rc==-2: fail limit
+ if rc==-3: fail io
+ if rc!=0: fail exec
+ Output{code=out[4] as int stdout=_adopt_buf(out[0],out[1]) stderr=_adopt_buf(out[2],out[3])}
 
 /// Runs `argv_s`, requires exit status `0` (else fails `exec`), and returns captured `stdout`.
 exec_output(argv_s const []str,max_bytes uint=16*1024*1024) str.Buf!io|exec|limit uses io alloc:
@@ -187,8 +181,6 @@ test "os clock, args, env NUL guard, and exec NUL guard":
 
 test "os home_dir, capture, and exec_output":
  if h=home_dir(): assert(h.len>0)
- assert(_win_arg_safe("hello world")&&_win_arg_safe("C:\\Temp\\f.txt")&&_win_arg_safe(""))
- for bad in ["%PATH%","a&b","a|b","a\"b","a\\","a\nb","a=b"]: assert(!_win_arg_safe(bad))
  a0=[""]
  c_emp=false; _=capture(a0[..0]) !exec { c_emp=true; Output{} } !_ { assert(false); Output{} }; assert(c_emp)
  c_z0=false; _=capture(a0) !exec { c_z0=true; Output{} } !_ { assert(false); Output{} }; assert(c_z0)
@@ -199,7 +191,6 @@ test "os home_dir, capture, and exec_output":
   assert(wres.ok()&&str.contains(wres.stdout.as_str(),"hello"))
   wout=exec_output(["cmd.exe","/c","echo","world"])?
   assert(str.contains(wout.as_str(),"world"))
-  wbad=false; _=capture(["cmd.exe","/c","echo","%PATH%"]) !exec { wbad=true; Output{} } !_ { assert(false); Output{} }; assert(wbad)
  else:
   res=capture(["/bin/sh","-c","printf out_data; printf err_data >&2; exit 7"])?
   assert(res.code==7&&!res.ok()&&res.stdout.as_str()=="out_data"&&res.stderr.as_str()=="err_data")
@@ -210,14 +201,16 @@ test "os home_dir, capture, and exec_output":
   // Binary stdout with embedded NUL survives untouched.
   bin=exec_output(["/bin/sh","-c","printf 'a\\0b'"])?
   assert(bin.len==3&&bin[0]=='a'&&bin[1]==0&&bin[2]=='b')
-  // Leading dash in argv[0] is rejected cleanly before invoking the shell wrapper.
+  // Leading dash in argv[0] is rejected cleanly.
   c_dash=false; _=capture(["-c"]) !exec { c_dash=true; Output{} } !_ { assert(false); Output{} }; assert(c_dash)
-  // A missing absolute path exits 126 or 127 depending on the host shell.
-  miss=capture(["/nonexistent_qq_cmd_xyz"])?
-  assert(!miss.ok()&&(miss.code in 126,127)&&miss.stdout.len==0&&miss.stderr.len>0)
+  // A missing executable fails spawn with `exec`.
+  c_miss=false; _=capture(["/nonexistent_qq_cmd_xyz"]) !exec { c_miss=true; Output{} } !_ { assert(false); Output{} }; assert(c_miss)
   // Non-zero exit fails exec_output with `exec`.
   nz=false; _=exec_output(["/bin/sh","-c","printf nope; exit 3"]) !exec { nz=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(nz)
-  // max_bytes bounds both stdout and stderr cleanly.
+  // max_bytes bounds both stdout and stderr cleanly, including zero cap.
+  z_ok=capture(["/bin/sh","-c","exit 7"],0)?
+  assert(z_ok.code==7&&z_ok.stdout.len==0&&z_ok.stderr.len==0)
+  z_lim=false; _=capture(["/bin/sh","-c","printf x"],0) !limit { z_lim=true; Output{} } !_ { assert(false); Output{} }; assert(z_lim)
   ok4=capture(["/bin/sh","-c","printf 1234; printf abcd >&2"],4)?
   assert(ok4.ok()&&ok4.stdout.as_str()=="1234"&&ok4.stderr.as_str()=="abcd")
   lim_o=false; _=capture(["/bin/sh","-c","printf 12345"],4) !limit { lim_o=true; Output{} } !_ { assert(false); Output{} }; assert(lim_o)

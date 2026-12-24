@@ -82,6 +82,7 @@ pub(crate) fn optimize_live(prog: &mut MirProgram, live: Option<&[bool]>) {
 
 fn is_inline_candidate(f: &MirFn) -> bool {
     !f.fallible && f.frame_size == 0 && matches!(f.blocks.len(), 1..=3)
+        && !crate::backend::c11::is_capture_proc(f)
         && f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= 24
         && f.blocks.iter().flat_map(|b| &b.insts).all(|i| {
             !matches!(i, Inst::StackAddr(..)) && !matches!(i, Inst::Call { func, .. } if *func == f.id)

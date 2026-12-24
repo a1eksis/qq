@@ -46,14 +46,14 @@ _emit_chkstk(a *Asm) uint:
  a.jmp_r(R10)
  p
 
-emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
- rpos = vec.filled<uint>(RT_COUNT, ast.NO)
+emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_cap bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
+ rpos = vec.filled<uint>(RT_COUNT + 1, ast.NO)
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
  need_meta = rt_bit(used, RT_STAT) || rt_bit(used, RT_REALPATH)
  need_path = need_meta || rt_bit(used, RT_TCP_LISTEN) || rt_bit(used, RT_TCP_CONN) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_READ_DIR)
  need_args = rt_bit(used, RT_ARGS_LEN) || rt_bit(used, RT_ARG)
  need_env = rt_bit(used, RT_GETENV)
- need_heap = need_path || need_cstr || need_env || rt_bit(used, RT_RUN_PROC)
+ need_heap = need_path || need_cstr || need_env || need_cap || rt_bit(used, RT_RUN_PROC)
  need_sync_new = rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
  need_alloc = need_args || need_heap || need_sync_new || rt_bit(used, RT_ALLOC) || rt_bit(used, RT_REALLOC)
  need_free = need_heap || rt_bit(used, RT_FREE) || rt_bit(used, RT_POLL) || rt_bit(used, RT_MU_FREE) || rt_bit(used, RT_CV_FREE) || rt_bit(used, RT_TH_SPAWN)
@@ -73,7 +73,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs bool, im
  fmt_pos = if need_fmt: emit_fmt_u64(a, RCX, RDX) else: 0
  if rt_bit(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
  if rt_bit(used, RT_FREE): rpos[RT_FREE] = free_pos
- realloc_pos = if rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR): _emit_realloc(a, imps, alloc_pos, trap_pos) else: 0
+ realloc_pos = if need_cap || rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR): _emit_realloc(a, imps, alloc_pos, trap_pos) else: 0
  if rt_bit(used, RT_REALLOC): rpos[RT_REALLOC] = realloc_pos
  path_pos = if need_path: x64_win_fs.emit_path(a, alloc_pos, free_pos) else: 0
  meta_pos = if need_meta: x64_win_fs.emit_open_meta(a, imps, path_pos, free_pos) else: 0
@@ -87,6 +87,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs bool, im
   init_pos = x64_win_proc.emit_startup(a, imps, args_off, env_off, need_args, need_env, alloc_pos, free_pos)
  if need_env: rpos[RT_GETENV] = x64_win_proc.emit_getenv(a, env_off)
  if rt_bit(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = x64_win_proc.emit_run_proc(a, imps, alloc_pos, free_pos)
+ if need_cap: rpos[RT_COUNT] = x64_win_cap.emit_capture(a, imps, alloc_pos, realloc_pos, free_pos)
  if rt_bit(used, RT_TCP_TIMED): rpos[RT_CLOCK_NS] = _emit_clock_ns(a, imps)
  x64_win_net.emit(a, imps, ws, used, path_pos, free_pos, &rpos)
  if rt_bit(used, RT_EXIT): rpos[RT_EXIT] = _emit_exit(a, imps, ws)

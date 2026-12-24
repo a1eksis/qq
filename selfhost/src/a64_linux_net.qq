@@ -127,8 +127,8 @@ _socket(a *Asm, parse uint, listener bool, wait uint=NO, clock uint=NO) uint:
  any = if listener: a.reserve() else: NO
  a.bl_pos(parse); invalid = a.reserve(); a.str_uoff(0, SP, 4, 4)
  if listener: a.patch_cbz_here(any, 1)
- a.movz(0, 2, 0); a.movz(1, 1, 0); a.mov_reg(2, 31)
- if timed { a.cbz(20, 2); a.movz(1, 1 | O_NONBLOCK, 0) }
+ a.movz(0, 2, 0); a.mov_imm64(1, 1 | O_CLOEXEC); a.mov_reg(2, 31)
+ if timed { plain = a.reserve(); a.mov_imm64(1, 1 | O_NONBLOCK | O_CLOEXEC); a.patch_cbz_here(plain, 20) }
  svc(a, SYS_SOCKET); no_fd = a.reserve(); a.mov_reg(19, 0)
  clock_fail = 0
  if timed:
@@ -171,7 +171,7 @@ _nodelay(a *Asm, fd_r, off uint):
 
 _accept(a *Asm) uint:
  p = _save(a, 16, 1)
- a.mov_reg(1, 31); a.mov_reg(2, 31); retry(a, SYS_ACCEPT)
+ a.mov_reg(1, 31); a.mov_reg(2, 31); a.mov_imm64(3, O_CLOEXEC); retry(a, SYS_ACCEPT4)
  norm_err(a); a.mov_reg(19, 0); bad = a.reserve()
  _nodelay(a, 19, 0); a.mov_reg(0, 19)
  a.patch_tbnz_here(bad, 19, 63); _restore(a, 16, 1); p

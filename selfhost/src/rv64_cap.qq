@@ -1,0 +1,258 @@
+/// Linux RISC-V 64 symlink-safe `chmod_exec` and streaming pipe `capture_proc`.
+import rv_common.*; import rv64_asm.*; import rv64_rt.*; import linux_abi.*
+
+// RV64 Linux fcntl.h: O_NOFOLLOW = 0x20000, O_CLOEXEC = 1 << 19, O_PATH = 1 << 21.
+_O_NOFOLLOW = 0x20000; _O_PATH = 1 << 21
+_AT_FDCWD = 0xffffffffffffff9c // -100
+_F_SETFD = 2
+_RC_LIMIT = 0xfffffffffffffffe
+_RC_IO = 0xfffffffffffffffd
+
+// Strip trailing `/` and `/.` aliases, pin via O_PATH|O_NOFOLLOW|O_CLOEXEC,
+// preserve existing permission bits and add execute bits matching read bits.
+pkg emit_chmod_exec(a *Asm, ro *Buf, cstr_pos, free_pos, mm_pos, fmt_pos uint) uint uses alloc mem:
+ p = a.pos()
+ a.addi(SP, SP, -240)
+ a.sd(RA, SP, 232); a.sd(S1, SP, 224); a.sd(S2, SP, 216); a.sd(S3, SP, 208); a.sd(S4, SP, 200)
+ empty = a.b_fwd(BR_EQ, A1, ZERO)
+ a.li(T0, 0)
+ nul_lp = a.pos()
+ a.add(T1, A0, T0); a.lbu(T2, T1, 0); has_nul = a.b_fwd(BR_EQ, T2, ZERO)
+ a.addi(T0, T0, 1); a.b_pos(BR_LTU, T0, A1, nul_lp)
+ a.li(S3, 0) // need_dir
+ a.li(T3, '/' as uint); a.li(T4, '.' as uint); a.li(T5, 1)
+ trim = a.pos()
+ trim_done = a.b_fwd(BR_GEU, T5, A1)
+ a.add(T1, A0, A1); a.lbu(T2, T1, -1); not_sl = a.b_fwd(BR_NE, T2, T3)
+ a.li(S3, 1); a.addi(A1, A1, -1); a.j_pos(trim)
+ a.patch_j_here(not_sl)
+ not_dot = a.b_fwd(BR_NE, T2, T4)
+ a.lbu(T2, T1, -2); not_sd = a.b_fwd(BR_NE, T2, T3)
+ a.li(S3, 1); a.addi(A1, A1, -2); a.j_pos(trim)
+ a.patch_j_here(trim_done); a.patch_j_here(not_dot); a.patch_j_here(not_sd)
+ nonz = a.b_fwd(BR_NE, A1, ZERO)
+ a.lbu(T2, A0, 0); not_root = a.b_fwd(BR_NE, T2, T3)
+ a.li(A1, 1)
+ a.patch_j_here(nonz); a.patch_j_here(not_root)
+ a.call_pos(cstr_pos); a.mv(S1, A0)
+ a.li(A0, _AT_FDCWD); a.mv(A1, S1); a.li(A2, _O_PATH | _O_NOFOLLOW | O_CLOEXEC); a.li(A3, 0)
+ syscall(a, SYS_OPENAT); a.mv(S2, A0)
+ a.mv(A0, S1); a.call_pos(free_pos)
+ open_err = a.b_fwd(BR_LT, S2, ZERO)
+ a.mv(A0, S2); a.mv(A1, SP); syscall(a, SYS_FSTAT)
+ stat_err = a.b_fwd(BR_NE, A0, ZERO)
+ lwu(a, T0, SP, STAT_MODE_OFF as int)
+ a.li(T1, 0xf000); a.and_(T1, T0, T1)
+ a.li(T2, 0xa000); is_lnk = a.b_fwd(BR_EQ, T1, T2)
+ no_dir = a.b_fwd(BR_EQ, S3, ZERO)
+ a.li(T2, 0x4000); not_dir = a.b_fwd(BR_NE, T1, T2)
+ a.patch_j_here(no_dir)
+ a.li(T1, 0o7777); a.and_(T0, T0, T1)
+ a.li(T1, 0o444); a.and_(T1, T0, T1); a.srli(T1, T1, 2); a.or_(S4, T0, T1)
+ a.mv(A0, S2); a.addi(A1, SP, 191); a.sb(ZERO, A1, 0); a.call_pos(fmt_pos)
+ prefix = "/proc/self/fd/"; emit_ro_addr(a, A1, ro.len); ro.push(prefix)
+ a.addi(A0, A0, 0 - (prefix.len as int)); a.li(A2, prefix.len); a.call_pos(mm_pos)
+ a.mv(A1, A0); a.li(A0, _AT_FDCWD); a.mv(A2, S4); a.li(A3, 0)
+ syscall(a, SYS_FCHMODAT)
+ a.li(T0, -4095 as uint); a.bcc(BR_LTU, A0, T0, 2); a.li(A0, -1 as uint)
+ a.mv(S1, A0); done_fd = a.j_fwd()
+ a.patch_j_here(stat_err); a.patch_j_here(is_lnk); a.patch_j_here(not_dir)
+ a.li(S1, -1 as uint)
+ a.patch_j_here(done_fd)
+ a.mv(A0, S2); syscall(a, SYS_CLOSE)
+ a.mv(A0, S1); finish = a.j_fwd()
+ a.patch_j_here(empty); a.patch_j_here(has_nul); a.patch_j_here(open_err)
+ a.li(A0, -1 as uint)
+ a.patch_j_here(finish)
+ a.ld(S4, SP, 200); a.ld(S3, SP, 208); a.ld(S2, SP, 216); a.ld(S1, SP, 224); a.ld(RA, SP, 232)
+ a.addi(SP, SP, 240); a.ret()
+ p
+
+// Stack layout for capture_proc (frame size 1760 bytes, every offset fits 12-bit signed imm):
+// [0..24]     pipes: op[2] @0, ep[2] @8, xp[2] @16
+// [24..32]    max_b
+// [32..40]    out_p
+// [40..48]    pid
+// [48..56]    rc
+// [56..72]    buf[0], buf[1]
+// [72..88]    len[0], len[1]
+// [88..104]   cap[0], cap[1]
+// [104..120]  pollfd[2] (2 x 8 bytes)
+// [120..128]  map[2] (2 x 4 bytes) / wait status
+// [128..1664] read scratch buffer (1536 bytes)
+// [1664..1760] saved RA, S1..S7 (64 bytes)
+_OP int = 0; _EP int = 8; _XP int = 16; _MAX int = 24; _OUT int = 32; _PID int = 40; _RC int = 48
+_BUF int = 56; _LEN int = 72; _CAP int = 88; _PF int = 104; _MAP int = 120; _TMP int = 128
+_TMP_SZ = 1536; _FRAME int = 1760
+
+_close_slot(a *Asm, off int):
+ a.lw(A0, SP, off); skip = a.b_fwd(BR_LT, A0, ZERO)
+ syscall(a, SYS_CLOSE); a.li(T0, -1 as uint); a.sw(T0, SP, off)
+ a.patch_j_here(skip)
+
+_pipe_cloexec(a *Asm, off int) uint:
+ a.addi(A0, SP, off); a.li(A1, O_CLOEXEC); syscall(a, SYS_PIPE2)
+ a.b_fwd(BR_NE, A0, ZERO)
+
+_hoist_fd(a *Asm, off int) uint:
+ a.lw(A0, SP, off); a.li(T0, 2); safe = a.b_fwd(BR_LTU, T0, A0)
+ a.li(A1, F_DUPFD_CLOEXEC); a.li(A2, 3); retry(a, SYS_FCNTL)
+ err = a.b_fwd(BR_LT, A0, ZERO)
+ a.mv(S2, A0); a.lw(A0, SP, off); syscall(a, SYS_CLOSE)
+ a.sw(S2, SP, off); ok = a.j_fwd()
+ a.patch_j_here(err); bad = a.b_fwd(BR_EQ, ZERO, ZERO)
+ a.patch_j_here(safe); a.patch_j_here(ok)
+ bad
+
+_dup_std(a *Asm, off int, dst uint) uint:
+ a.lw(A0, SP, off); a.li(T0, dst); diff = a.b_fwd(BR_NE, A0, T0)
+ a.li(A1, _F_SETFD); a.li(A2, 0); retry(a, SYS_FCNTL)
+ err1 = a.b_fwd(BR_LT, A0, ZERO); done1 = a.b_fwd(BR_EQ, ZERO, ZERO)
+ a.patch_j_here(diff)
+ a.li(A1, dst); a.li(A2, 0); retry(a, SYS_DUP3)
+ err2 = a.b_fwd(BR_LT, A0, ZERO)
+ a.lw(A0, SP, off); a.li(T0, 2); keep = a.b_fwd(BR_GEU, T0, A0)
+ syscall(a, SYS_CLOSE)
+ a.patch_j_here(keep); done2 = a.b_fwd(BR_EQ, ZERO, ZERO)
+ a.patch_j_here(err1); a.patch_j_here(err2); bad = a.b_fwd(BR_EQ, ZERO, ZERO)
+ a.patch_j_here(done1); a.patch_j_here(done2)
+ bad
+
+// RV64 LP64D ABI: A0=ptrs, A1=lens, A2=argc, A3=max_b, A4=out_p -> A0=rc.
+pkg emit_capture(a *Asm, ro *Buf, argc_off, env_pos, alloc_pos, realloc_pos, free_pos, mm_pos uint) uint uses alloc mem:
+ p = a.pos()
+ a.addi(SP, SP, 0 - _FRAME)
+ a.sd(RA, SP, 1752); a.sd(S1, SP, 1744); a.sd(S2, SP, 1736); a.sd(S3, SP, 1728)
+ a.sd(S4, SP, 1720); a.sd(S5, SP, 1712); a.sd(S6, SP, 1704); a.sd(S7, SP, 1696)
+ no_out = a.b_fwd(BR_EQ, A4, ZERO)
+ for i..5: a.sd(ZERO, A4, (i * 8) as int)
+ a.sd(A3, SP, _MAX); a.sd(A4, SP, _OUT); a.sd(ZERO, SP, _RC)
+ a.sd(ZERO, SP, _BUF); a.sd(ZERO, SP, _BUF + 8)
+ a.sd(ZERO, SP, _LEN); a.sd(ZERO, SP, _LEN + 8)
+ a.sd(ZERO, SP, _CAP); a.sd(ZERO, SP, _CAP + 8)
+ a.li(T0, -1 as uint)
+ for i..3: a.sd(T0, SP, (i * 8) as int)
+ invalid = rv64_proc.argv_buf(a, alloc_pos) // sets S1 = argv
+ p1 = _pipe_cloexec(a, _OP)
+ p2 = _pipe_cloexec(a, _EP)
+ p3 = _pipe_cloexec(a, _XP)
+ a.li(A0, SIGCHLD); a.li(A1, 0); a.li(A2, 0); a.li(A3, 0); a.li(A4, 0)
+ syscall(a, SYS_CLONE); child = a.b_fwd(BR_EQ, A0, ZERO)
+ a.sd(A0, SP, _PID)
+ _close_slot(a, _OP + 4); _close_slot(a, _EP + 4); _close_slot(a, _XP + 4)
+ a.mv(A0, S1); a.call_pos(free_pos)
+ a.ld(T0, SP, _PID); fork_err = a.b_fwd(BR_LT, T0, ZERO)
+ // Read exec-status pipe: 0 bytes means child exec succeeded.
+ a.lw(A0, SP, _XP); a.addi(A1, SP, _MAP); a.li(A2, 1)
+ retry(a, SYS_READ); a.mv(S2, A0); _close_slot(a, _XP)
+ exec_fail = a.b_fwd(BR_NE, S2, ZERO)
+ // Poll/drain loop over op[0] (idx 0) and ep[0] (idx 1).
+ drain = a.pos()
+ a.li(S2, 0) // nf
+ a.lw(T0, SP, _OP); op_closed = a.b_fwd(BR_LT, T0, ZERO)
+ a.sw(T0, SP, _PF); a.li(T0, 1); a.sw(T0, SP, _PF + 4)
+ a.sw(ZERO, SP, _MAP); a.addi(S2, S2, 1)
+ a.patch_j_here(op_closed)
+ a.lw(T0, SP, _EP); ep_closed = a.b_fwd(BR_LT, T0, ZERO)
+ a.slli(T1, S2, 3); a.add(T1, SP, T1)
+ a.sw(T0, T1, _PF); a.li(T0, 1); a.sw(T0, T1, _PF + 4)
+ a.slli(T1, S2, 2); a.add(T1, SP, T1); a.li(T0, 1); a.sw(T0, T1, _MAP)
+ a.addi(S2, S2, 1)
+ a.patch_j_here(ep_closed)
+ drain_done = a.b_fwd(BR_EQ, S2, ZERO)
+ a.addi(A0, SP, _PF); a.mv(A1, S2); a.li(A2, 0); a.li(A3, 0); a.li(A4, 8)
+ retry(a, SYS_PPOLL)
+ poll_err = a.b_fwd(BR_LT, A0, ZERO)
+ a.li(S3, 0) // k = 0..nf
+ next_fd = a.pos()
+ a.slli(T1, S3, 3); a.add(T1, SP, T1); a.lhu(T0, T1, _PF + 6)
+ a.andi(T0, T0, 0x39); skip_fd = a.b_fwd(BR_EQ, T0, ZERO)
+ a.slli(T1, S3, 2); a.add(T1, SP, T1); lwu(a, S4, T1, _MAP) // stream idx 0 or 1
+ a.slli(T1, S4, 3); a.add(T1, SP, T1); a.lw(A0, T1, _OP)
+ a.addi(A1, SP, _TMP); a.li(A2, _TMP_SZ)
+ retry(a, SYS_READ)
+ read_err = a.b_fwd(BR_LT, A0, ZERO)
+ got_data = a.b_fwd(BR_NE, A0, ZERO)
+ // EOF on stream S4: close read fd and mark -1.
+ a.slli(T1, S4, 3); a.add(T1, SP, T1); a.lw(A0, T1, _OP); syscall(a, SYS_CLOSE)
+ a.slli(T1, S4, 3); a.add(T1, SP, T1); a.li(T0, -1 as uint); a.sw(T0, T1, _OP)
+ eof_cont = a.j_fwd()
+ a.patch_j_here(got_data)
+ a.mv(S5, A0) // got
+ a.ld(T0, SP, _MAX); over1 = a.b_fwd(BR_LTU, T0, S5)
+ a.sub(T0, T0, S5)
+ a.slli(T1, S4, 3); a.add(T1, SP, T1); a.ld(T2, T1, _LEN)
+ over2 = a.b_fwd(BR_LTU, T0, T2)
+ a.add(S6, T2, S5) // need = len + got
+ a.ld(S7, T1, _CAP); fits = a.b_fwd(BR_GEU, S7, S6)
+ a.bcc(BR_NE, S7, ZERO, 2); a.li(S7, 4096)
+ grow_lp = a.pos()
+ grow_ok = a.b_fwd(BR_GEU, S7, S6)
+ a.srli(T0, S7, 62); clamp = a.b_fwd(BR_NE, T0, ZERO)
+ a.add(S7, S7, S7); a.j_pos(grow_lp)
+ a.patch_j_here(clamp); a.mv(S7, S6)
+ a.patch_j_here(grow_ok)
+ a.slli(T1, S4, 3); a.add(T1, SP, T1); a.sd(S7, T1, _CAP)
+ a.ld(A0, T1, _BUF); a.mv(A1, S7); a.call_pos(realloc_pos)
+ a.slli(T1, S4, 3); a.add(T1, SP, T1); a.sd(A0, T1, _BUF)
+ a.patch_j_here(fits)
+ a.slli(T1, S4, 3); a.add(T1, SP, T1); a.ld(A0, T1, _BUF); a.ld(T2, T1, _LEN)
+ a.add(A0, A0, T2); a.add(T2, T2, S5); a.sd(T2, T1, _LEN)
+ a.addi(A1, SP, _TMP); a.mv(A2, S5); a.call_pos(mm_pos)
+ a.patch_j_here(skip_fd); a.patch_j_here(eof_cont)
+ a.addi(S3, S3, 1); a.b_pos(BR_LTU, S3, S2, next_fd)
+ a.j_pos(drain)
+ // Error handling after drain loop.
+ a.patch_j_here(over1); a.patch_j_here(over2)
+ a.li(T0, _RC_LIMIT); a.sd(T0, SP, _RC); abort1 = a.j_fwd()
+ a.patch_j_here(poll_err); a.patch_j_here(read_err)
+ a.li(T0, _RC_IO); a.sd(T0, SP, _RC)
+ a.patch_j_here(abort1); a.patch_j_here(drain_done)
+ _close_slot(a, _OP); _close_slot(a, _EP)
+ a.ld(T0, SP, _RC); no_kill = a.b_fwd(BR_EQ, T0, ZERO)
+ a.ld(A0, SP, _PID); a.li(A1, 9); syscall(a, SYS_KILL)
+ a.patch_j_here(no_kill)
+ a.ld(A0, SP, _PID); a.addi(A1, SP, _MAP); a.li(A2, 0); a.li(A3, 0)
+ retry(a, SYS_WAIT4); a.mv(S2, A0)
+ a.ld(S3, SP, _RC); err_clean = a.b_fwd(BR_NE, S3, ZERO)
+ a.ld(T0, SP, _PID); wait_bad = a.b_fwd(BR_NE, S2, T0)
+ lwu(a, S4, SP, _MAP); a.andi(T0, S4, 127); sig_bad = a.b_fwd(BR_NE, T0, ZERO)
+ a.srli(S4, S4, 8); a.andi(S4, S4, 255)
+ a.ld(T1, SP, _OUT)
+ a.ld(T0, SP, _BUF); a.sd(T0, T1, 0)
+ a.ld(T0, SP, _LEN); a.sd(T0, T1, 8)
+ a.ld(T0, SP, _BUF + 8); a.sd(T0, T1, 16)
+ a.ld(T0, SP, _LEN + 8); a.sd(T0, T1, 24)
+ a.sd(S4, T1, 32); a.li(A0, 0); done = a.j_fwd()
+ a.patch_j_here(wait_bad); a.patch_j_here(sig_bad); a.li(S3, -1 as uint)
+ a.patch_j_here(err_clean)
+ a.ld(A0, SP, _BUF); f0 = a.b_fwd(BR_EQ, A0, ZERO); a.call_pos(free_pos); a.patch_j_here(f0)
+ a.ld(A0, SP, _BUF + 8); f1 = a.b_fwd(BR_EQ, A0, ZERO); a.call_pos(free_pos); a.patch_j_here(f1)
+ a.mv(A0, S3); done2 = a.j_fwd()
+ a.patch_j_here(exec_fail)
+ _close_slot(a, _OP); _close_slot(a, _EP)
+ a.ld(A0, SP, _PID); a.addi(A1, SP, _MAP); a.li(A2, 0); a.li(A3, 0); retry(a, SYS_WAIT4)
+ a.li(A0, -1 as uint); done3 = a.j_fwd()
+ a.patch_j_here(p1); a.patch_j_here(p2); a.patch_j_here(p3)
+ for i..6: _close_slot(a, (i * 4) as int)
+ a.mv(A0, S1); a.call_pos(free_pos)
+ a.li(A0, _RC_IO); done4 = a.j_fwd()
+ a.patch_j_here(fork_err)
+ _close_slot(a, _OP); _close_slot(a, _EP); _close_slot(a, _XP)
+ a.patch_j_here(invalid); a.patch_j_here(no_out); a.li(A0, -1 as uint)
+ a.patch_j_here(done); a.patch_j_here(done2); a.patch_j_here(done3); a.patch_j_here(done4)
+ a.ld(S7, SP, 1696); a.ld(S6, SP, 1704); a.ld(S5, SP, 1712); a.ld(S4, SP, 1720)
+ a.ld(S3, SP, 1728); a.ld(S2, SP, 1736); a.ld(S1, SP, 1744); a.ld(RA, SP, 1752)
+ a.addi(SP, SP, _FRAME); a.ret()
+ // Child process path.
+ a.patch_j_here(child)
+ _close_slot(a, _OP); _close_slot(a, _EP); _close_slot(a, _XP)
+ h_xp = _hoist_fd(a, _XP + 4)
+ h_ew = _hoist_fd(a, _EP + 4)
+ d1 = _dup_std(a, _OP + 4, 1)
+ d2 = _dup_std(a, _EP + 4, 2)
+ rv64_proc.search_exec(a, ro, argc_off, env_pos)
+ a.patch_j_here(h_xp); a.patch_j_here(h_ew); a.patch_j_here(d1); a.patch_j_here(d2)
+ a.lw(A0, SP, _XP + 4); a.mv(A1, SP); a.li(A2, 1); retry(a, SYS_WRITE)
+ a.li(A0, 127); syscall(a, SYS_EXIT_GROUP); a.ebreak()
+ p

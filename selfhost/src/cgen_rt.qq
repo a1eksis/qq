@@ -3,21 +3,21 @@
 import ast.*; import cgen.*; import cval.*; import tys.*
 emit_preamble(g *CGen, is_test bool) uses alloc mem:
  n_ndb = has(g, BI_TCP_CONN)
- n_poll = has(g, BI_POLL) || n_ndb
- n_fcntl = n_ndb || has(g, BI_OPEN_FD) || has(g, BI_FD_NB)
+ n_poll = g.need_capture || has(g, BI_POLL) || n_ndb
+ n_fcntl = g.need_capture || n_ndb || has(g, BI_OPEN_FD) || has(g, BI_CHMOD_EXEC) || has(g, BI_FD_NB) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_ACCEPT)
  n_pos = has(g, BI_FILE_SYNC) || has(g, BI_TRUNCATE_FD) || has(g, BI_PREAD_FD) || has(g, BI_PWRITE_FD)
- n_uni = n_pos || has(g, BI_SEEK_FD) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_CLOSE_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_REMOVE_DIR) || has(g, BI_GETPID) || has(g, BI_CPU_COUNT) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
+ n_uni = g.need_capture || n_pos || has(g, BI_SEEK_FD) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_CLOSE_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_REMOVE_DIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_GETPID) || has(g, BI_CPU_COUNT) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
  n_stat = has(g, BI_FILE_STAT) || has(g, BI_PATH_STAT) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_PATH_KIND) || has(g, BI_FILE_SIZE)
  n_dir = has(g, BI_READ_DIR)
  n_sock = has(g, BI_TCP_LISTEN) || has(g, BI_TCP_PORT) || has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN)
- n_err = n_dir || n_pos || n_ndb || has(g, BI_MKDIR) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_TCP_ACCEPT) || has(g, BI_RUN_PROC) || has(g, BI_POLL) || has(g, BI_SLEEP_NS)
+ n_err = g.need_capture || n_dir || n_pos || n_ndb || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_TCP_ACCEPT) || has(g, BI_RUN_PROC) || has(g, BI_POLL) || has(g, BI_SLEEP_NS)
  n_sp = has(g, BI_RUN_PROC)
  n_time = n_poll || has(g, BI_CLOCK_NS) || has(g, BI_UNIX_MS) || has(g, BI_SLEEP_NS)
  n_pth = has(g, BI_TH_SPAWN) || has(g, BI_TH_JOIN) || has(g, BI_MU_NEW) || has(g, BI_MU_FREE) || has(g, BI_MU_LOCK) || has(g, BI_MU_UNLOCK) || has(g, BI_CV_NEW) || has(g, BI_CV_FREE) || has(g, BI_CV_WAIT) || has(g, BI_CV_SIG) || has(g, BI_CV_BCAST)
  n_spstd = has(g, BI_RENAME) || has(g, BI_REALPATH)
  n_rand = has(g, BI_SYS_RANDOM) || has(g, BI_HASH_SEED); n_sha = has(g, BI_SHA256_BLOCK)
- if n_fcntl || n_uni || n_stat || n_dir || n_err || n_sp || n_time || n_pth || n_sock || n_poll || n_spstd || n_rand || n_sha:
-  w(g, "#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n")
+ if n_fcntl || n_uni || n_stat || n_dir || n_err || n_sp || g.need_capture || n_time || n_pth || n_sock || n_poll || n_spstd || n_rand || n_sha:
+  w(g, "#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _GNU_SOURCE\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n")
   w(g, "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n")
   if n_fcntl: w(g, "#include <fcntl.h>\n")
   if n_uni: w(g, "#include <unistd.h>\n")
@@ -26,6 +26,8 @@ emit_preamble(g *CGen, is_test bool) uses alloc mem:
   if n_dir: w(g, "#include <dirent.h>\n")
   if n_err: w(g, "#include <errno.h>\n")
   if n_sp: w(g, "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n")
+  elif g.need_capture: w(g, "#include <sys/wait.h>\n")
+  if g.need_capture: w(g, "#include <signal.h>\n")
   if n_time: w(g, "#include <time.h>\n")
   if n_pth: w(g, "#include <pthread.h>\n")
   if n_sock: w(g, "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n")
@@ -219,9 +221,11 @@ emit_sync_net(g *CGen) uses alloc mem:
  if has(g, BI_CV_SIG): w(g, "static inline void qq_csig(uint64_t c){if(c)pthread_cond_signal((pthread_cond_t*)(uintptr_t)c);}\n")
  if has(g, BI_CV_BCAST): w(g, "static inline void qq_cbcast(uint64_t c){if(c)pthread_cond_broadcast((pthread_cond_t*)(uintptr_t)c);}\n")
  if has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN): w(g, "static void qq_nosigpipe(int fd){\n int one=1;(void)one;(void)fd;\n#ifdef SO_NOSIGPIPE\n setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));\n#endif\n#ifdef TCP_NODELAY\n setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));\n#endif\n}\n")
- if has(g, BI_TCP_LISTEN): w(g, "static int64_t qq_tcp_listen(uint64_t hp,uint64_t hl,uint64_t port){if(port>65535ULL)return -1;int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int one=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);if(hl==0){sa.sin_addr.s_addr=htonl(INADDR_ANY);}else{char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});int ok=inet_pton(AF_INET,h,&sa.sin_addr);free(h);if(ok!=1){close(fd);return -1;}}if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))<0||listen(fd,128)<0){close(fd);return -1;}return(int64_t)fd;}\n")
+ if has(g, BI_TCP_LISTEN) || has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN):
+  w(g, "static int qq_sock_cloexec(void){\n#ifdef SOCK_CLOEXEC\n return socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);\n#else\n int fd=socket(AF_INET,SOCK_STREAM,0);if(fd>=0&&fcntl(fd,F_SETFD,FD_CLOEXEC)!=0){close(fd);return -1;}return fd;\n#endif\n}\n")
+ if has(g, BI_TCP_LISTEN): w(g, "static int64_t qq_tcp_listen(uint64_t hp,uint64_t hl,uint64_t port){if(port>65535ULL)return -1;int fd=qq_sock_cloexec();if(fd<0)return -1;int one=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons((uint16_t)port);if(hl==0){sa.sin_addr.s_addr=htonl(INADDR_ANY);}else{char *h=qq_cstr((qqt_str){(uint8_t*)(uintptr_t)hp,hl});int ok=inet_pton(AF_INET,h,&sa.sin_addr);free(h);if(ok!=1){close(fd);return -1;}}if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))<0||listen(fd,128)<0){close(fd);return -1;}return(int64_t)fd;}\n")
  if has(g, BI_TCP_PORT): w(g, "static int64_t qq_tcp_port(uint64_t fd){struct sockaddr_in sa;socklen_t sl=sizeof(sa);if(getsockname((int)fd,(struct sockaddr*)&sa,&sl)<0)return -1;return(int64_t)ntohs(sa.sin_port);}\n")
- if has(g, BI_TCP_ACCEPT): w(g, "static int64_t qq_tcp_accept(uint64_t fd){int c;do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);if(c>=0)qq_nosigpipe(c);return(int64_t)c;}\n")
+ if has(g, BI_TCP_ACCEPT): w(g, "static int64_t qq_tcp_accept(uint64_t fd){int c;\n#if defined(__linux__) || defined(__FreeBSD__)\n do{c=accept4((int)fd,NULL,NULL,SOCK_CLOEXEC);}while(c<0&&errno==EINTR);\n#else\n do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);if(c>=0&&fcntl(c,F_SETFD,FD_CLOEXEC)!=0){close(c);return -1;}\n#endif\n if(c>=0)qq_nosigpipe(c);return(int64_t)c;}\n")
  if has(g, BI_TCP_CONN) || has(g, BI_POLL):
   w(g, "static int qq_wait_ms(struct pollfd *p, nfds_t n, int ms, uint64_t end) {\n for(;;){\n  if(ms>0){\n")
   w(g, "   uint64_t now=qq_clock_ns();\n   if(!end) end=now+(uint64_t)ms*1000000;\n   else if(now>=end) return 0;\n")
@@ -240,7 +244,7 @@ emit_sync_net(g *CGen) uses alloc mem:
   w(g, "  hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;\n")
   w(g, "  if(getaddrinfo(h,NULL,&hints,&res)!=0||!res||!res->ai_addr||res->ai_addrlen<sizeof(sa)){if(res)freeaddrinfo(res);free(h);return -1;}\n")
   w(g, "  memcpy(&sa,res->ai_addr,sizeof(sa));sa.sin_port=htons((uint16_t)port);freeaddrinfo(res);\n }\n")
-  w(g, " free(h);int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;int rc;\n")
+  w(g, " free(h);int fd=qq_sock_cloexec();if(fd<0)return -1;int rc;\n")
   w(g, "#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)\n if(first){sa_endpoints_t ep={.sae_dstaddr=(struct sockaddr*)&sa,.sae_dstaddrlen=sizeof(sa)};rc=connectx(fd,&ep,SAE_ASSOCID_ANY,CONNECT_RESUME_ON_READ_WRITE,NULL,0,NULL,NULL);}else\n#else\n (void)first;\n#endif\n")
   w(g, " rc=qq_connect_ms(fd,&sa,(int)ms);if(rc<0){close(fd);return -1;}qq_nosigpipe(fd);return(int64_t)fd;\n}\n")
  if has(g, BI_FD_NB): w(g, "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic int64_t qq_set_nb(uint64_t fd,uint64_t nb){\n#ifdef __APPLE__\n int on=nb!=0; if(ioctl((int)fd,FIONBIO,&on)==0)return 0;\n#endif\nint fl=fcntl((int)fd,F_GETFL,0);if(fl<0)return -1;return fcntl((int)fd,F_SETFL,nb?(fl|O_NONBLOCK):(fl&~O_NONBLOCK))<0?-1:0;}\n")

@@ -1,4 +1,4 @@
-use crate::interp_rt::{GuestSock, chmod_exec, fmt_f64_g15};
+use crate::interp_rt::{GuestSock, fmt_f64_g15};
 use crate::mir::{Inst, Local, MirProgram, RuntimeFn, TRAP_DIV0, TRAP_OOM, Term, eval_bin, eval_un};
 use crate::types::FnId;
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Instant;
 
 mod fs_ops;
+mod proc_cap;
 
 pub const MEM_BASE: u64 = 0x4000_0000;
 pub const MEM_SIZE: usize = 16 * 1024 * 1024;
@@ -232,6 +233,17 @@ impl<'a> Vm<'a> {
                 match self.exec_inst(inst, fp, &mut stack.last_mut().unwrap().regs)? {
                     StepAct::Next => {}
                     StepAct::Call { fn_idx: cf, args: av, dst, err, ret_val } => {
+                        if let Some(f) = self.prog.fns.get(cf)
+                            && crate::backend::c11::is_capture_proc(f)
+                        {
+                            let v = self.rt_capture_proc(&av)?;
+                            if ret_val
+                                && let Some(d) = dst
+                            {
+                                stack.last_mut().unwrap().regs[d.0 as usize] = v;
+                            }
+                            continue;
+                        }
                         self.push_frame(&mut stack, cf, &av, ret_val.then_some(dst).flatten(), err)?;
                     }
                 }
@@ -402,7 +414,7 @@ impl<'a> Vm<'a> {
                     db.create(p).is_ok()
                 })
             }
-            ChmodExec => { self.require_os()?; self.path_op(arg(0), arg(1), chmod_exec) }
+            ChmodExec => { self.require_os()?; self.path_op(arg(0), arg(1), proc_cap::chmod_exec_no_follow) }
             PathKind => { self.require_os()?; self.rt_path_kind(arg(0), arg(1)) }
             ReadDir => { self.require_os()?; self.rt_read_dir(arg(0), arg(1), arg(2)) }
             Rename => { self.require_os()?; self.rt_rename(arg(0), arg(1), arg(2), arg(3)) }

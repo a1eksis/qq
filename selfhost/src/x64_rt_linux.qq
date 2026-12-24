@@ -6,6 +6,7 @@ _SYS_LSEEK = 8; _SYS_PREAD64 = 17; _SYS_PWRITE64 = 18; _SYS_FSYNC = 74; _SYS_FDA
 _SYS_ACCESS = 21; _SYS_NANOSLEEP = 35; _SYS_GETPID = 39
 _SYS_CLOCK_GETTIME = 228; _SYS_EXIT_GROUP = 231; _SYS_OPENAT = 257
 _SYS_MKDIRAT = 258; _SYS_NEWFSTATAT = 262; _SYS_UNLINKAT = 263; _SYS_RENAMEAT = 264; _SYS_FCHMODAT = 268; _SYS_GETRANDOM = 318
+_O_CLOEXEC = 1 << 19
 _AT_FDCWD = 0xffffffffffffff9c // -100
 U64_MAX = 0xffffffffffffffff
 
@@ -187,20 +188,20 @@ emit_start(a *Asm, main_pos, argc_off uint) uint uses alloc:
  a.mov_rr(RDI, RAX); sys(a, _SYS_EXIT_GROUP); a.ud2()
  p
 
-emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs bool, ro *Buf) RtOut uses alloc mem:
- rpos = vec.filled<uint>(RT_COUNT, ast.NO)
+emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap bool, ro *Buf) RtOut uses alloc mem:
+ rpos = vec.filled<uint>(RT_COUNT + 1, ast.NO)
  argc_off = pool.align_u(glob_sz, 16)
  hs_off = if need_hs: pool.align_u(argc_off + 16, 8) else: 0
  heap_base = if need_hs: hs_off + 32 else: argc_off + 16
  need_cstr = rt_bit(used, RT_STAT) || rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR) || rt_bit(used, RT_READ_DIR) || rt_bit(used, RT_REALPATH)
- need_realloc = rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR)
- need_alloc = rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_ALLOC) || need_realloc || rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
- need_free = rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_FREE) || need_realloc || rt_bit(used, RT_MU_FREE) || rt_bit(used, RT_CV_FREE)
+ need_realloc = need_cap || rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR)
+ need_alloc = need_cap || rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_ALLOC) || need_realloc || rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
+ need_free = need_cap || rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_FREE) || need_realloc || rt_bit(used, RT_MU_FREE) || rt_bit(used, RT_CV_FREE)
  need_heap = need_alloc || need_free
  has_threads = rt_bit(used, RT_TH_SPAWN)
  heap_off = if need_heap: pool.align_u(heap_base, 64) else: 0
  mt_off = if need_heap && has_threads: heap_off + x64_linux_alloc.MT_OFF_REL else: ast.NO
- need_fmt = rt_bit(used, RT_REALPATH) || rt_bit(used, RT_PRINT_U) || rt_bit(used, RT_PRINT_I)
+ need_fmt = rt_bit(used, RT_REALPATH) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PRINT_U) || rt_bit(used, RT_PRINT_I)
  if need_hs: rpos[RT_HASH_SEED] = x64_rt_sys.emit_hash_seed_linux(a, hs_off)
  trap_pos = if has_trap || need_alloc || need_hs: _emit_trap(a,ro,need_alloc) else: 0
  lock_slow = if need_heap && has_threads: x64_linux_alloc.emit_lock_slow(a) else: 0
@@ -211,8 +212,9 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs bool, ro *Buf) RtOut 
  if rt_bit(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
  if rt_bit(used, RT_FREE): rpos[RT_FREE] = free_pos
  if need_realloc: rpos[RT_REALLOC] = x64_linux_alloc.emit_realloc(a, alloc_pos, free_pos, trap_pos)
- if rt_bit(used, RT_GETENV) || rt_bit(used, RT_RUN_PROC): rpos[RT_GETENV] = x64_linux_fs.emit_getenv(a, argc_off)
+ if rt_bit(used, RT_GETENV) || rt_bit(used, RT_RUN_PROC) || need_cap: rpos[RT_GETENV] = x64_linux_fs.emit_getenv(a, argc_off)
  if rt_bit(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = x64_linux_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos)
+ if need_cap: rpos[RT_COUNT] = x64_linux_cap.emit_capture(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, rpos[RT_REALLOC], free_pos)
  if rt_bit(used, RT_REALPATH): rpos[RT_REALPATH] = x64_linux_fs.emit_realpath(a, ro, cstr_pos, alloc_pos, free_pos, fmt_pos)
  if rt_bit(used, RT_READ_DIR): rpos[RT_READ_DIR] = x64_linux_fs.emit_read_dir(a, cstr_pos, rpos[RT_REALLOC], free_pos)
  if rt_bit(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = x64_linux_fs.emit_cpu_count(a)
@@ -233,7 +235,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs bool, ro *Buf) RtOut 
  if rt_bit(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_access(a, cstr_pos, free_pos)
  if rt_bit(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at(a, cstr_pos, free_pos, _SYS_UNLINKAT, 0, false)
  if rt_bit(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_at(a, cstr_pos, free_pos, _SYS_MKDIRAT, 0o700, false)
- if rt_bit(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = _emit_at(a, cstr_pos, free_pos, _SYS_FCHMODAT, 0o755, true)
+ if rt_bit(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = x64_linux_cap.emit_chmod_exec(a, ro, cstr_pos, free_pos, fmt_pos)
  if rt_bit(used, RT_REMOVE_DIR): rpos[RT_REMOVE_DIR] = _emit_at(a, cstr_pos, free_pos, _SYS_UNLINKAT, 0x200, false)
  if rt_bit(used, RT_PATH_KIND): rpos[RT_PATH_KIND] = _emit_path_kind(a, cstr_pos, free_pos)
  if rt_bit(used, RT_RENAME): rpos[RT_RENAME] = _emit_rename(a, cstr_pos, free_pos)
@@ -280,6 +282,7 @@ _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  a.cmp_i(R12, 3); j3 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0x441); a.patch_here(j3)
  a.cmp_i(R12, 4); j4 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 0xc1); a.patch_here(j4)
  a.cmp_i(R12, 5); j5 = a.jcc_rel32(CC_NE); a.mov_ri64(RDX, 2); a.patch_here(j5)
+ a.or_i(RDX, _O_CLOEXEC as int)
  a.test_(R13, R13); jm = a.jcc_rel32(CC_NE); a.mov_ri64(R13, 0o644); a.patch_here(jm)
  a.mov_rr(R12, RSI); a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(R10, R13)
  sys(a, _SYS_OPENAT); norm_sys(a, false); a.mov_rr(R13, RAX)

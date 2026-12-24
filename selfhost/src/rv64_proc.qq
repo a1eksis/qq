@@ -14,7 +14,7 @@ _copy_sp(a *Asm):
  a.addi(T1, T1, 1); a.addi(A0, A0, 1); a.addi(T2, T2, -1); a.b_pos(BR_NE, T2, ZERO, lp)
 
 // One allocation for argv, its null sentinel and the NUL-terminated arguments.
-_argv(a *Asm, alloc_pos uint) uint:
+pkg argv_buf(a *Asm, alloc_pos uint) uint uses alloc:
  empty = a.b_fwd(BR_EQ, A2, ZERO)
  a.srli(T0, A2, 59); huge = a.b_fwd(BR_NE, T0, ZERO)
  a.mv(S1, A0); a.mv(S2, A1); a.slli(S3, A2, 3)
@@ -41,7 +41,7 @@ _exec(a *Asm, argc_off uint):
  syscall(a, SYS_EXECVE)
 
 // A slash bypasses PATH. Otherwise T5 scans the components, including empty ones.
-_search(a *Asm, ro *Buf, argc_off, env_pos uint):
+pkg search_exec(a *Asm, ro *Buf, argc_off, env_pos uint) uses alloc mem:
  a.ld(S2, S1, 0); a.mv(S3, S2); a.li(T1, '/' as uint)
  name = a.pos(); a.lbu(T0, S3, 0); a.addi(S3, S3, 1)
  direct = a.b_fwd(BR_EQ, T0, T1); a.b_pos(BR_NE, T0, ZERO, name)
@@ -80,7 +80,7 @@ _child(a *Asm, ro *Buf, argc_off, env_pos uint):
  a.mv(S2, A0); _close(a, 4); a.sw(S2, SP, 4)
  a.patch_j_here(safe); a.li(A0, 2); a.li(A1, 1); a.li(A2, 0); retry(a, SYS_DUP3)
  dup_err = a.b_fwd(BR_LT, A0, ZERO)
- a.patch_j_here(plain); _search(a, ro, argc_off, env_pos)
+ a.patch_j_here(plain); search_exec(a, ro, argc_off, env_pos)
  a.patch_j_here(move_err); a.patch_j_here(dup_err)
  a.lw(A0, SP, 4); a.mv(A1, SP); a.li(A2, 1); retry(a, SYS_WRITE)
  a.li(A0, 127); syscall(a, SYS_EXIT_GROUP); a.ebreak()
@@ -88,7 +88,7 @@ _child(a *Asm, ro *Buf, argc_off, env_pos uint):
 // S1 holds argv. The 16 local bytes hold pipe fds, then redirect flag / wait status.
 // Only a failed exec writes to the pipe, so a real exit 127 stays distinguishable.
 pkg emit_run(a *Asm, ro *Buf, argc_off, env_pos, alloc_pos, free_pos uint) uses alloc:
- a.sb(A3, SP, 8); invalid = _argv(a, alloc_pos)
+ a.sb(A3, SP, 8); invalid = argv_buf(a, alloc_pos)
  a.mv(A0, SP); a.li(A1, O_CLOEXEC); syscall(a, SYS_PIPE2)
  no_pipe = a.b_fwd(BR_NE, A0, ZERO)
  // clone with SIGCHLD alone is fork on Linux RV64. The child inherits a copy of SP.

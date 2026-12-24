@@ -38,6 +38,10 @@ _rest3(a *Asm, frame, base uint):
  a.ldp_off(21, 22, 31, (base + 32) as int)
  _rest2(a, frame, base)
 
+_set_cloexec(a *Asm, imps *Vec<str>, fd_r uint):
+ a.movz(9, 1, 0); a.sub_imm(31, 31, 16); a.str_uoff(9, 31, 8, 0)
+ a.mov_reg(0, fd_r); a.movz(1, 2, 0); call_imp(a, imps, "_fcntl"); a.add_imm(31, 31, 16)
+
 _set_sockopt_one(a *Asm, imps *Vec<str>, fd_r, one_off, opt uint, level uint = 0xffff):
  a.movz(0, 1, 0); a.str_uoff(0, 31, 4, one_off)
  a.mov_reg(0, fd_r); a.movz(1, level, 0); a.movz(2, opt, 0)
@@ -211,6 +215,7 @@ _emit_tcp_accept(a *Asm, imps *Vec<str>) uint:
  a.mov_reg(0, 20); a.b_cc(CC_EQ, (retry as int) - (a.pos() as int))
  j_bad = a.reserve()
  a.patch_tbz_here(ok, 19, 63)
+ _set_cloexec(a, imps, 19)
  _set_sockopt_one(a, imps, 19, 0, 0x1022) // SO_NOSIGPIPE
  _set_sockopt_one(a, imps, 19, 0, 1, 6)   // TCP_NODELAY
  a.patch_b_here(j_bad)
@@ -231,6 +236,7 @@ _emit_tcp_listen(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  a.patch_cbz_here(j_any, 20)
  a.movz(0, 2, 0); a.movz(1, 1, 0); a.movz(2, 0, 0); call_imp(a, imps, "_socket")
  a.sxtw(22, 0); a.cmp_imm(22, 0); j_bad_sock = a.reserve()
+ _set_cloexec(a, imps, 22)
  _set_sockopt_one(a, imps, 22, 16, 4)      // SO_REUSEADDR
  _set_sockopt_one(a, imps, 22, 16, 0x1022) // SO_NOSIGPIPE
  a.mov_reg(0, 22); a.mov_sp(1, 31); a.movz(2, 16, 0); call_imp(a, imps, "_bind")
@@ -345,6 +351,7 @@ _emit_tcp_connect(a *Asm, imps *Vec<str>, cstr_pos, dial uint) uint:
  a.mov_reg(0, 19); call_imp(a, imps, "_free")
  a.movz(0, 2, 0); a.movz(1, 1, 0); a.movz(2, 0, 0); call_imp(a, imps, "_socket")
  a.sxtw(22, 0); a.cmp_imm(22, 0); j_bad_sock = a.reserve()
+ _set_cloexec(a, imps, 22)
  _set_sockopt_one(a, imps, 22, 64, 0x1022) // SO_NOSIGPIPE
  _set_sockopt_one(a, imps, 22, 64, 1, 6)   // TCP_NODELAY
  a.mov_reg(0,22); a.ldr_uoff(9,SP,1,72); eager=a.reserve()

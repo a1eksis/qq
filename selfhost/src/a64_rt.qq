@@ -76,11 +76,11 @@ emit_unix_ms_result(a *Asm, off int) uses alloc:
  a.patch_cc_here(failed, CC_NE); a.patch_cc_here(invalid, CC_HI)
  a.movn(0, 0, 0); a.patch_tbz_here(ok, 0, 63)
 
-emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
+emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
  argc_off = align_up(glob_sz, 16)
- rpos = vec.filled<uint>(RT_COUNT, ast.NO)
- rimp = vec.filled<uint>(RT_COUNT, ast.NO)
- need_cstr = _bit(used, RT_STAT) || _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
+ rpos = vec.filled<uint>(RT_COUNT + 1, ast.NO)
+ rimp = vec.filled<uint>(RT_COUNT + 1, ast.NO)
+ need_cstr = need_cap || _bit(used, RT_STAT) || _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
  need_hs = _bit(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
  need_trap = has_trap || need_cstr || need_hs || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
  need_fmt = need_fmt_extra || need_trap || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
@@ -107,7 +107,7 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  if _bit(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_cstr_call(a, imps, cstr_pos, "_access", true, 0, true)
  if _bit(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_cstr_call(a, imps, cstr_pos, "_unlink", false, 0, false)
  if _bit(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_cstr_call(a, imps, cstr_pos, "_mkdir", true, 0o700, false)
- if _bit(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = _emit_cstr_call(a, imps, cstr_pos, "_chmod", true, 0o755, false)
+ if _bit(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = a64_rt_cap.emit_chmod_exec(a, imps, cstr_pos)
  if _bit(used, RT_ARGS_LEN):
   p = a.pos()
   emit_glob_addr(a, X0, argc_off)
@@ -134,6 +134,7 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  if _bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, imps, fmt_pos, true)
  if _bit(used, RT_PRINT_F): rpos[RT_PRINT_F] = _emit_print_f(a, imps, ro)
  if _bit(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = _emit_run_proc(a, imps, cstr_pos, trap_pos)
+ if need_cap: rpos[RT_COUNT] = a64_rt_cap.emit_capture(a, imps, cstr_pos, trap_pos)
  if _bit(used, RT_STR_EQ): rpos[RT_STR_EQ] = _emit_str_eq(a, imps)
  if _bit(used, RT_PATH_KIND): rpos[RT_PATH_KIND] = _emit_path_kind(a, imps, cstr_pos)
  if _bit(used, RT_READ_DIR): rpos[RT_READ_DIR] = _emit_read_dir(a, imps, cstr_pos, trap_pos)
@@ -215,6 +216,7 @@ _emit_open_fd(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  a.cmp_imm(19, 3); a.b_cc(CC_NE, 2); a.movz(1, 0x209, 0)
  a.cmp_imm(19, 4); a.b_cc(CC_NE, 2); a.movz(1, 0x0a01, 0)
  a.cmp_imm(19, 5); a.b_cc(CC_NE, 2); a.movz(1, 2, 0)
+ a.movk(1, 0x0100, 1) // Darwin O_CLOEXEC = 0x0100_0000
  a.mov_reg(0, 21)
  a.sub_imm(31, 31, 16); a.str_uoff(20, 31, 8, 0)
  call_imp(a, imps, "_open")

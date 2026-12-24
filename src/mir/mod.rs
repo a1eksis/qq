@@ -312,6 +312,7 @@ pub struct MirFn {
     pub fallible: bool,
     pub returns_val: bool,
     pub has_sret: bool,
+    pub is_std_capture: bool,
     pub sret_size: u32,
     pub frame_size: u32,
     pub locals: u32,

@@ -42,6 +42,11 @@ pub(crate) fn emit_sig(s: &mut String, prog: &MirProgram, f: &MirFn, f_ptr_param
 
 pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: &[Vec<bool>]) {
     let fpp = &ptr_params[f.id.0 as usize];
+    if super::rt_proc::is_capture_proc(f) {
+        emit_sig(s, prog, f, fpp);
+        super::rt_proc::emit_capture_body(s, f, fpp);
+        return;
+    }
     let info = analyze_fn(f, fpp);
     let sk = if fpp.first() == Some(&false) { super::rt::std_sqrt_kind(prog, f) } else { 0 };
     emit_sig(s, prog, f, fpp);

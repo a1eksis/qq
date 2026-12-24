@@ -83,7 +83,13 @@ impl Checker<'_> {
                 continue;
             }
             let dt = self.check_expr(arena, &mut dctx, def_id, Some(pt));
-            if report && (dctx.used_effects.0 & Effects::ENFORCED.0) != 0 {
+            let null_ptr_default = matches!(arena.get_expr(def_id).0, Expr::Cast { inner, .. }
+                if matches!(arena.get_expr(*inner).0, Expr::Int(0)))
+                && matches!(self.types.get(pt), Ty::Ptr { .. })
+                && (self.fns[fi].declared_effects.0 & Effects::MEM.0 != 0);
+            let mut enforced = dctx.used_effects.0 & Effects::ENFORCED.0;
+            if null_ptr_default { enforced &= !Effects::MEM.0; }
+            if report && enforced != 0 {
                 self.diags.error("E108", sp, "default parameter value must be a compile-time constant");
             } else {
                 self.check_compat_expr(arena, &dctx, def_id, dt, pt, sp);

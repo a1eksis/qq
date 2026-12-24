@@ -53,6 +53,7 @@ fn non_null_function_pointers() {
 fn safe_casts() {
     let dir = TempDir::with_std();
     // Whitelist safe `as` casts & `bytes(...)`
+    dir.rejects("null_ptr", "f(): _ = 0 as *int\n", "E105");
     dir.rejects("sb", "f(s str): _ = s as bytes\n", "E105");
     dir.rejects("kb", "const K byte[4] = [1, 2, 3, 4]\nf(): _ = K as bytes\n", "E105");
     dir.rejects("bs", "f(s str): _ = bytes(s)\n", "E105");

@@ -151,7 +151,9 @@ fn default_params_diagnostics() {
         ("non_const_call", "g() uint: 1\nf(x uint = g()) uint: x\nmain(): f()\n", "E108"),
         ("non_const_param", "f(a uint, b uint = a) uint: a + b\nmain(): f(1)\n", "E108"),
         ("non_const_global", "mut g = 5\nf(x uint = g) uint: x\nmain(): f()\n", "E108"),
-        ("non_const_ptr_cast", "f(p *byte = 0 as *byte) uses mem:\n _ = p\nmain() uses mem: f()\n", "E108"),
+        ("non_const_ptr_cast", "f(p *byte = 42 as *byte) uses mem: _ = p\nmain() uses mem: f()\n", "E108"),
+        ("pure_null_ptr_default", "f(p *int = 0 as *int) int: *p\nmain() int: f()\n", "E108"),
+        ("null_default_caller_effect", "f(p *byte = 0 as *byte) uses mem: _ = p\nmain(): f()\n", "E105"),
         ("non_const_payload_enum", "enum E:\n A(v uint)\n B\nf(e E = E.A(1)) E: e\nmain(): _ = f()\n", "E108"),
         ("type_mismatch_def", "f(x uint = \"bad\") uint: x\nmain(): f()\n", "E116"),
         ("missing_req_pos", "f(a uint, b uint = 1) uint: a + b\nmain(): f()\n", "E111"),
@@ -169,4 +171,6 @@ fn default_params_diagnostics() {
         let err = compile_src(src).err().unwrap_or_else(|| panic!("{name}: expected {code}, but compiled cleanly"));
         assert!(err.contains(code), "{name}: expected {code}, got {err}");
     }
+    let null_default = "f(p *byte = 0 as *byte) uses mem: _ = p\nmain() uses mem: f()\n";
+    assert!(compile_src(null_default).is_ok(), "null pointer defaults are compile-time constants");
 }

@@ -16,6 +16,12 @@ CASES = [
 ]
 
 CASES += [
+    Case("m01_null_ptr_default", "cap", "check", "pass",
+         "f(p *byte = 0 as *byte) uses mem: _=p\nmain() uses mem: f()\n"),
+    Case("m01_null_ptr_default_requires_mem", "cap", "check", "err:E105",
+         "f(p *byte = 0 as *byte) uses mem: _=p\nmain(): f()\n", must_contain=("mem",)),
+    Case("m01_pure_null_ptr_default", "cap", "check", "err:E108",
+         "f(p *int = 0 as *int) int: *p\nmain() int: f()\n", must_contain=("compile-time constant",)),
     Case(
         "effect_cycle_masks", "cap", "check", "err:E105",
         """mut count=0

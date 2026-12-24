@@ -106,12 +106,19 @@ copy({prefix}x,y *mem.Arena) ?str uses alloc: x.dup("a")
         for kind, decl, cb, call in (
             ("fn", "", f'cb fn({"uint," * padding}*str.Buf,const *str.Buf) uint,', "cb"),
             ("iface", f"iface Worker: step({prefix}{ptrs}) uint\n", "r Worker,", "r.step"),
-            ("extern", f'extern "step" step({prefix}{ptrs}) uint uses mem\n', "", "step"),
         ):
             yield f"open_{kind}_{owner}", invalidated, f"""import std/str
 {decl}f({cb}{ptrs}) uint uses mem:
  v={owner}.as_str()
  _={call}({zeros}x,y)
+ v.len
+"""
+        ext_ptrs = "x *Buf,y const *Buf"
+        yield f"open_extern_{owner}", invalidated, f"""struct Buf: data byte[16]
+extern "step" step({prefix}{ext_ptrs}) uint uses mem
+f({ext_ptrs}) uint uses mem:
+ v={owner}.data[..]
+ _=step({zeros}x,y)
  v.len
 """
 

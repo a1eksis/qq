@@ -103,63 +103,6 @@ emit_cstr(a *Asm, a0, a1, alloc_pos, trap_pos, shadow uint) uint uses alloc:
  a.patch_here(j_ovf); a.jmp_pos(trap_pos)
  p
 
-// Private ABI on every target. R10 is dst, R11 is src and RCX is length. RAX is scratch.
-emit_memmove(a *Asm) uint uses alloc:
- p = a.pos()
- a.test_(RCX, RCX); j0 = a.jcc_rel32(CC_E)
- a.cmp(R10, R11); j1 = a.jcc_rel32(CC_E); jbwd = a.jcc_rel32(CC_A)
- lf8 = a.pos()
- a.cmp_i(RCX, 8); lf1j = a.jcc_rel32(CC_B)
- a.load(RAX, R11, 0, 8); a.store(R10, 0, RAX, 8)
- a.add_i(R11, 8); a.add_i(R10, 8); a.sub_i(RCX, 8); a.jmp_pos(lf8)
- a.patch_here(lf1j); a.test_(RCX, RCX); jf = a.jcc_rel32(CC_E)
- lf1 = a.pos()
- a.load(RAX, R11, 0, 1); a.store(R10, 0, RAX, 1)
- a.add_i(R11, 1); a.add_i(R10, 1); a.sub_i(RCX, 1); a.jcc_pos(CC_NE, lf1)
- js = a.jmp_rel32()
- a.patch_here(jbwd); a.add(R10, RCX); a.add(R11, RCX)
- lb8 = a.pos()
- a.cmp_i(RCX, 8); lb1j = a.jcc_rel32(CC_B)
- a.sub_i(R11, 8); a.sub_i(R10, 8)
- a.load(RAX, R11, 0, 8); a.store(R10, 0, RAX, 8)
- a.sub_i(RCX, 8); a.jmp_pos(lb8)
- a.patch_here(lb1j); a.test_(RCX, RCX); jb = a.jcc_rel32(CC_E)
- lb1 = a.pos()
- a.sub_i(R11, 1); a.sub_i(R10, 1)
- a.load(RAX, R11, 0, 1); a.store(R10, 0, RAX, 1)
- a.sub_i(RCX, 1); a.jcc_pos(CC_NE, lb1)
- a.patch_here(j0); a.patch_here(j1); a.patch_here(jf); a.patch_here(js); a.patch_here(jb)
- a.ret_()
- p
-
-emit_memzero(a *Asm) uint uses alloc:
- p = a.pos()
- a.mov_ri64(RAX, 0)
- l8 = a.pos()
- a.cmp_i(RCX, 8); l1j = a.jcc_rel32(CC_B)
- a.store(R10, 0, RAX, 8); a.add_i(R10, 8); a.sub_i(RCX, 8); a.jmp_pos(l8)
- a.patch_here(l1j); a.test_(RCX, RCX); jd = a.jcc_rel32(CC_E)
- l1 = a.pos()
- a.store(R10, 0, RAX, 1); a.add_i(R10, 1); a.sub_i(RCX, 1); a.jcc_pos(CC_NE, l1)
- a.patch_here(jd); a.ret_()
- p
-
-emit_str_eq(a *Asm, is_win bool) uint uses alloc:
- p = a.pos()
- a0 = arg_reg(is_win, 0); a1 = arg_reg(is_win, 1); a2 = arg_reg(is_win, 2); a3 = arg_reg(is_win, 3)
- a.cmp(a1, a3); j_ne = a.jcc_rel32(CC_NE)
- a.test_(a1, a1); j_eq = a.jcc_rel32(CC_E)
- a.mov_rr(R10, a0); a.mov_rr(R11, a2); a.mov_rr(RAX, a1)
- lp = a.pos()
- a.sub_i(RAX, 1)
- a.lea_idx(R8, R10, RAX, 0, 0); a.load(R8, R8, 0, 1)
- a.lea_idx(R9, R11, RAX, 0, 0); a.load(R9, R9, 0, 1)
- a.cmp(R8, R9); j_ne2 = a.jcc_rel32(CC_NE)
- a.test_(RAX, RAX); a.jcc_pos(CC_NE, lp)
- a.patch_here(j_eq); a.mov_ri64(RAX, 1); a.ret_()
- a.patch_here(j_ne); a.patch_here(j_ne2); a.mov_ri64(RAX, 0); a.ret_()
- p
-
 // --- Linux x86-64 syscalls ---
 rt_bit(m, id uint) bool: (m & (1 << id)) != 0
 sys(a *Asm, n uint) uses alloc:
@@ -267,9 +210,6 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_s
  x64_rt_sys.emit_sync_linux(a, used, &rpos, alloc_pos, free_pos, mt_off)
  if rt_bit(used, RT_ARGS_LEN) { p = a.pos(); lea_glob(a, RAX, argc_off); a.load(RAX, RAX, 0, 8); a.ret_(); rpos[RT_ARGS_LEN] = p }
  if rt_bit(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
- if rt_bit(used, RT_MEMMOVE): rpos[RT_MEMMOVE] = emit_memmove(a)
- if rt_bit(used, RT_MEMZERO): rpos[RT_MEMZERO] = emit_memzero(a)
- if rt_bit(used, RT_STR_EQ): rpos[RT_STR_EQ] = emit_str_eq(a, false)
  if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
  if need_sha: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, false, sha_off)
  x64_crc.emit_crc32_thunks(a, ro, used, &rpos, need_crc_str, false, crc_off)

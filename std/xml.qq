@@ -5,6 +5,7 @@
 import std/map
 import std/str
 import std/unicode
+import std/xml_decl as xd
 import std/xml_name as xn
 
 const _MAX_ATTRS uint=512
@@ -34,7 +35,8 @@ struct Scanner:
 /// Creates a streaming XML 1.0 parser/scanner over `src` with maximum tag depth `max_depth` (capped at 128).
 scanner(src str,max_depth uint=128) Scanner:
  md=if max_depth>_MAX_DEPTH: _MAX_DEPTH else: max_depth
- Scanner{=src max_depth=md}
+ p=if src.len>=3&&src[..3]=="\xef\xbb\xbf": 3 else: 0
+ Scanner{=src pos=p max_depth=md}
 
 /// Creates a zero-copy attribute iterator over a raw `Tok.attrs` slice.
 attrs(s str) AttrIter: AttrIter{src=s}
@@ -243,7 +245,10 @@ Scanner.next() Tok!bad_xml:
    if body.len > 0&&!_is_xml_ws(body[0]): fail bad_xml
    pname=s[ns..ne]
    if str.eq_ignore_ascii(pname,"xml"):
-    if start!=0||pname!="xml"||body.len==0: fail bad_xml
+    bom=0
+    if s.len>=3&&s[..3]=="\xef\xbb\xbf": bom=3
+    if start!=bom||pname!="xml"||body.len==0: fail bad_xml
+    xd.validate(body)?
    bs=_skip_ws(body,0)
    pos=ne+end+2
    return Tok{kind=TokKind.pi name=pname raw=s[start..pos] attrs=body[bs..]}
@@ -435,7 +440,7 @@ test "xml strict error handling and anti-DoS enforcement":
   "<![CDATA[unclosed","<?pi unclosed","<a x=\"1>","<a x=\"1\"y=\"2\"/>",
   "<a x=\"1\" x=\"2\"/>","<1bad/>","<a x=\"<\"/>","<a>]]></a>",
   "<a><b><c><d></d></c></b></a>","<a>\xef\xbf\xbe</a>","<a x=\"\xef\xbf\xbf\"/>",
-  "<\xc2\xa0/>","<\xe2\x98\x83/>","<\xf0\x9f\x98\x80/>","<a \xc2\xa0=\"1\"/>","<\xc2\xb7/>"
+  "<\xc2\xa0/>","<\xe2\x98\x83/>","<\xf3\xb0\x80\x80/>","<a \xc2\xa0=\"1\"/>","<\xc2\xb7/>"
  ]
  for idx,s in bad_docs:
   md=if idx==30: 3 else: 128

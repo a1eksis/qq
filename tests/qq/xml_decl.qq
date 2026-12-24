@@ -1,0 +1,35 @@
+import std/str
+import std/xml
+
+_accepts(s str) bool:
+ sc=xml.scanner(s)
+ while true:
+  t=sc.next() !bad_xml: return false
+  if t.kind==xml.TokKind.eof: return true
+ false
+
+test "XML declarations use the XML 1.0 grammar":
+ good=[
+  "<?xml version=\"1.0\"?><r/>",
+  "<?xml version = '1.0' encoding = \"UTF-8\" standalone='yes'?>\n<r/>",
+  "<?xml\tversion='1.0' encoding='iso-8859-1' standalone=\"no\"?><r/>",
+  "\xef\xbb\xbf<?xml version=\"1.0\"?><r/>", "\xef\xbb\xbf<r/>",
+ ]
+ for s in good: assert(_accepts(s))
+ bad=[
+  "<?xml?><r/>", "<?xml foo?><r/>", "<?xml version=\"nope\"?><r/>",
+  "<?xml version=\"1\"?><r/>", "<?xml version=\"1.0x\"?><r/>",
+  "<?xml encoding=\"UTF-8\" version=\"1.0\"?><r/>",
+  "<?xml version=\"1.0\" version=\"1.0\"?><r/>",
+  "<?xml version=\"1.0\" standalone=\"maybe\"?><r/>",
+  "<?xml version=\"1.0\" encoding=\"1\xc2\xb7\"?><r/>",
+  "<?xml version=\"1.0\" encoding=UTF-8?><r/>",
+  "<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><r/>",
+  " <?xml version=\"1.0\"?><r/>", "<?XML version=\"1.0\"?><r/>",
+ ]
+ for s in bad: assert(!_accepts(s))
+
+test "XML 1.0 Fifth Edition names accept supplementary code points":
+ name="\xf0\x90\x80\x80"
+ doc=str.buf_from("<"); doc.push(name); doc.push("><"); doc.push(name); doc.push("/></"); doc.push(name); doc.push(">");
+ assert(_accepts(doc.as_str()))

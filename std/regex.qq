@@ -86,7 +86,7 @@ Comp._parse_group() bool:
    elif fc=='m' { flags=if neg: flags&(~_FL_M) else: flags|_FL_M; seen_f=true; pos++ }
    else: break
   if pos>=pat.len||(neg&&!seen_f): return false
-  if pat[pos]==')' { if !seen_f: return false; pos++; return true }
+  if pat[pos]==')' { if !seen_f: return false; pos++; return !_at_repeat() }
   if pat[pos]!=':': return false
   pos++; depth++; ok=_alt(); flags=old_fl
   if !ok||pos>=pat.len||pat[pos]!=')': return false
@@ -126,6 +126,7 @@ Comp._parse_num_rep() ?uint:
  while pos<pat.len&&'0'<=pat[pos]<='9' { v=v*10+((pat[pos]-'0') as uint); if v>_MAX_OPS: return none; pos++ }
  if pos==st: none else: v
 
+Comp._at_repeat() bool: pos<pat.len&&pat[pos] in '*','+','?','{'
 Comp._apply_repeat(s,e uint) bool:
  q=pat[pos]; mn=if q=='+': 1 else: 0; mx=1; has_mx=q=='?'
  if q=='{':
@@ -134,6 +135,7 @@ Comp._apply_repeat(s,e uint) bool:
   if pos>=pat.len||pat[pos]!='}'||(has_mx&&mx<mn): return false
  pos++; lazy=false; if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
  qcnt++; if qcnt>_MAX_QUANT: return false
+ if e==s: return true
  if !has_mx&&mn==0:
   if nullable { return if re.nullable_loop(ops,s,e,_MAX_OPS,true,lazy) { nullable=true; true } else: false }
   if ops.len+2>_MAX_OPS: return false
@@ -158,8 +160,7 @@ Comp._cat() bool:
  while pos<pat.len:
   c=pat[pos]; if c=='|'||c==')': break
   s=ops.len; if !_atom(c) { return false }; e=ops.len
-  if pos<pat.len&&pat[pos] in '*','+','?','{':
-   if e==s: return false
+  if _at_repeat():
    if qcnt>0&&e>s+1&&!has_wide_rep: has_wide_rep=re.wide_repeat(ops,s,e)
    if !_apply_repeat(s,e): return false
   if !nullable: empty=false

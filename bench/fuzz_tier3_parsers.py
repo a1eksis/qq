@@ -1601,8 +1601,11 @@ def save_repro(
     return str(in_path), str(log_path)
 
 
-# Modules whose compression/encoding nature expects >20x expansion up to caller caps
+# Modules whose decompression can intentionally expand resident memory.
 EXPECTED_DECOMPRESS_MODULES = {"gzip", "zip", "png"}
+# Modules whose public operation can intentionally expand output.
+# Regex replacement text is supplied by the caller and is copied once per match.
+EXPECTED_OUTPUT_EXPANSION_MODULES = {"gzip", "zip", "png", "regex"}
 
 
 def fuzz_module(
@@ -1688,7 +1691,7 @@ def fuzz_module(
                     f"(peak={rss_kb / 1024.0:.1f} MiB, base={baseline_rss_kb / 1024.0:.1f} MiB)"
                 )
             elif (
-                module not in EXPECTED_DECOMPRESS_MODULES
+                module not in EXPECTED_OUTPUT_EXPANSION_MODULES
                 and len(payload) <= 8192
                 and out_bytes >= 65536
                 and ratio > amp_ratio

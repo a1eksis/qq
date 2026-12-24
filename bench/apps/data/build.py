@@ -1,18 +1,15 @@
 """Build the six Linux programs in a fresh work directory, outside the source tree."""
-import hashlib
-import json
 import os
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
-from agent_cost.compare_langs import tokenize_batch
+from apps.flagship import QQ_PROGRAMS, build_qq, compile_one, digest, source_sizes
 from measure import require_tools, run
 
 QQ = "data.qq"
@@ -24,8 +21,8 @@ SOURCES = {
     "blood": ["blood/input.blood", "blood/main.blood", "blood/output.blood", "blood/policy.blood"],
 }
 MANIFESTS = ["rust/Cargo.toml", "rust/Cargo.lock", "go/go.mod", "go/go.sum", "blood/package.blood"]
-DRIVER = ["run.py", "build.py", "fixtures.py", "sample.c"]
-PROGRAMS = ("qq-direct", "qq-native", "c", "rust", "go", "blood")
+DRIVER = ["../flagship.py", "run.py", "build.py", "fixtures.py", "sample.c"]
+PROGRAMS = (*QQ_PROGRAMS, "c", "rust", "go", "blood")
 C_DEPS = {
     "yyjson": ("ibireme/yyjson/0.12.0/src",
                "ac2e9bbb2e2d9149d90878d40506a1d624fa0b33c979a11b61075c54782c6d6a",
@@ -39,33 +36,9 @@ C_DEPS = {
 }
 
 
-def digest(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-
 def snapshot():
     files = DRIVER + MANIFESTS + [p for names in SOURCES.values() for p in names]
     return {f: digest(HERE / f) for f in files}
-
-
-def source_sizes(qq):
-    sources = {p: (HERE / p).read_text(encoding="utf8") for names in SOURCES.values() for p in names}
-    if any(len(source.splitlines()) > 500 for source in sources.values()):
-        raise ValueError("An application source exceeds 500 lines")
-    sources["pretty"] = run([qq, "fmt", "--pretty", HERE / QQ], cwd=ROOT).stdout
-    sources["fixtures.py"] = (HERE / "fixtures.py").read_text(encoding="utf8")
-    tokens = tokenize_batch(sources)
-    if not tokens:
-        raise RuntimeError("Install js-tiktoken and set QQ_TIKTOKEN_PATH to its directory")
-    result = {}
-    for lang, names in SOURCES.items():
-        result[lang] = dict(loc=sum(len(sources[p].splitlines()) for p in names),
-                            prod_o200k=sum(tokens[p]["o200k"] for p in names),
-                            test_o200k=0, files=names)
-    result["qq"]["qq_pretty_prod_o200k"] = tokens["pretty"]["o200k"]
-    result["shared_fixture_o200k"] = tokens["fixtures.py"]["o200k"]
-    return result
 
 
 def dependencies(work, local):
@@ -86,49 +59,8 @@ def dependencies(work, local):
     run(["go", "mod", "download"], cwd=work / "go")
 
 
-def compile_one(work, name, args, cwd, artifact=None):
-    exe = work / "bin" / name
-    if artifact is None:
-        args = [*args, "-o", exe]
-    print(f"Building {name}", flush=True)
-    start = time.monotonic_ns()
-    run(args, cwd=cwd)
-    elapsed = time.monotonic_ns() - start
-    if artifact:
-        shutil.copyfile(artifact, exe)
-        exe.chmod(0o755)
-    original = digest(exe)
-    if name != "qq-direct":
-        run(["strip", "--strip-all", exe])
-    return dict(argv=list(map(str, args)), cwd=str(cwd), compile_ns=elapsed,
-                built_sha256=original, sha256=digest(exe), bytes=exe.stat().st_size,
-                source="qq" if name.startswith("qq-") else name)
-
-
 def qq_build(work, qq):
-    os.environ["QQ_STD"] = str(ROOT / "std")
-    os.environ["TMPDIR"] = str(work)
-    (work / "bin").mkdir()
-    programs = {}
-    for name, target in zip(PROGRAMS[:2], ["x86_64-linux", "native"]):
-        args = [qq, "build", "-t", target, "-O3", "--release", HERE / QQ]
-        programs[name] = compile_one(work, name, args, ROOT)
-    run([qq, "check", "--dead", "--warn-leaks", HERE / QQ], cwd=ROOT)
-    run([qq, "fmt", "--check", HERE / QQ], cwd=ROOT)
-    safety = json.loads(run([qq, "safety", "--json", HERE / QQ], cwd=ROOT).stdout)
-    zero = ["root_unsafe_blocks", "root_uses_mem", "extern", "reachable_extern_count",
-            "ownership_errors", "possible_leaks", "disproved"]
-    if not safety["ok"] or any(safety[key] for key in zero):
-        raise ValueError("qq safety gate failed")
-    # Verify a second build outside compile timing and compare the actual measured bytes.
-    receipt = work / "receipt.json"
-    run([qq, "build", "-t", "x86_64-linux", "-O3", "--release", "--verify-output",
-         "--receipt", receipt, "-o", work / "verified", HERE / QQ], cwd=ROOT)
-    proof = json.loads(receipt.read_text())
-    if (not proof["backend_verified"] or proof["artifact_sha256"] != programs["qq-direct"]["sha256"]
-            or digest(work / "verified") != proof["artifact_sha256"]):
-        raise ValueError("Direct build did not match the verified executable")
-    return programs, proof, {k: v for k, v in safety.items() if isinstance(v, int)}
+    return build_qq(work, qq, HERE / QQ)
 
 
 def build(work, qq, local):
@@ -160,7 +92,7 @@ def build(work, qq, local):
     programs["blood"] = compile_one(work, "blood", blood, work / "blood")
     run(["clang", "-std=c17", "-O2", "-static", "-s", HERE / "sample.c", "-o", work / "sample"])
     os.environ["GOMAXPROCS"] = "1"
-    sizes = source_sizes(qq)
+    sizes = source_sizes(qq, HERE, SOURCES, ["fixtures.py"])
     if snapshot() != hashes or any(digest(work / f) != hashes[f] for f in MANIFESTS):
         raise ValueError("Sources or manifests changed while building")
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)

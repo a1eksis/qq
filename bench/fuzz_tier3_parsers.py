@@ -270,7 +270,24 @@ _fuzz_toml(s str) uint uses alloc:
 
 _fuzz_csv(s str) uint uses alloc:
  out_n = 0
- t = csv.parse_all(s) !_: return 0
+ fields = csv.reader(s, ',')
+ scratch = str.buf_new()
+ steps = 0
+ while steps < 8192:
+  steps++
+  got = fields.next_field(&scratch) !badquote: break
+  if field = got: out_n += field.val.len
+  else: break
+ scratch.close()
+ rd = csv.reader(s, ',')
+ row = csv.row_new()
+ steps = 0
+ while steps < 256:
+  steps++
+  got = rd.next_row(&row) !badquote: break
+  if !got: break
+ row.close()
+ t = csv.parse_all(s) !_: return out_n
  nr = t.rows()
  r = 0
  while r < nr && r < 256:
@@ -282,14 +299,6 @@ _fuzz_csv(s str) uint uses alloc:
    c++
   r++
  t.close()
- rd = csv.reader(s, ',')
- row = csv.row_new()
- steps = 0
- while steps < 256:
-  steps++
-  got = rd.next_row(&row) !badquote: break
-  if !got: break
- row.close()
  out_n
 
 _fuzz_http(s str) uint uses alloc:

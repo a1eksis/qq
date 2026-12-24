@@ -1,0 +1,42 @@
+import std/csv
+import std/str
+
+_parity(src str,delim byte)!badquote|limit uses alloc:
+ table=csv.parse_all(src,delim)?;reader=csv.reader(src,delim);scratch=str.buf_new()
+ for r..table.rows():
+  for c..table.row_len(r):
+   field=reader.next_field(&scratch)? else trap()
+   assert(field.val==table.get(r,c)&&field.end_row==(c+1==table.row_len(r)))
+ assert(reader.next_field(&scratch)?==none)
+
+_bad_field(src str,delim byte)!badquote uses alloc:
+ reader=csv.reader(src,delim);scratch=str.buf_new();failed=false
+ while true:
+  field=reader.next_field(&scratch) !badquote {failed=true;break}
+  if field==none: break
+ assert(failed&&reader.next_field(&scratch)?==none)
+
+test "csv field completion preserves empty, byte and CRLF boundaries":
+ for delim in [',' as byte,'x' as byte,'\t' as byte,1 as byte,0x80 as byte,0xff as byte]:
+  for size in [0,1,2,7,8,9,95,96,97]:
+   b=str.repeat("q",size);b.push_byte(delim)
+   b.push("\"escaped\"\"quote\"");b.push_byte(delim);b.push("\r\n")
+   b.push("q");b.push_byte(delim);b.push("\"a\nb\"");b.push_byte(delim)
+   _parity(b.as_str(),delim)?
+  for ch..256:
+   if ch==0||ch in '"','\r': continue
+   b=str.buf_new();b.push_byte(ch as byte);b.push_byte(delim);b.push("\n")
+   _parity(b.as_str(),delim)?
+ for src in ["\x00,", "\r,", "\"x", "q,\x00\n", "q,\r", "q\r", "q\"\n"]:
+  _bad_field(src,',')?
+
+test "csv field completion keeps mixed row reads aligned after short fields":
+ reader=csv.reader("a,b,\r\nx,y\nz,");scratch=str.buf_new();row=csv.row_new()
+ for val in ["a","x","z"]:
+  field=reader.next_field(&scratch)? else trap()
+  assert(field.val==val&&!field.end_row)
+  assert(reader.next_row(&row)?)
+  if val=="a": assert(row.len()==2&&row.get(0)=="b"&&row.get(1)=="")
+  elif val=="x": assert(row.len()==1&&row.get(0)=="y")
+  else: assert(row.len()==1&&row.get(0)=="")
+ assert(reader.next_field(&scratch)?==none&&!reader.next_row(&row)?)

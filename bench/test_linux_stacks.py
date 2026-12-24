@@ -26,12 +26,11 @@ _pause(tag str) uses io:
  ack byte[1]
  _=io.read_stdin_bytes(ack[..]) !read { return }
 
+struct Pad: data byte[524288]
+
 _worker(seed uint) uses io:
- // Reserve a large frame without executing the array's zero initialization.
- if seed==0:
-  pad byte[524288]
-  pad[0]=1
-  print_u(pad[seed] as uint)
+ // Grow the frame with a late temporary but skip its zero initialization at run time.
+ if seed==0: print_u(Pad{}.data[seed] as uint)
  _pause("w")
 
 main() int uses io mem sync alloc:

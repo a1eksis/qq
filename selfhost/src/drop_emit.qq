@@ -30,6 +30,17 @@ pkg bind_view(sm *Sema, fid, view, owner, cf uint) uint uses alloc mem:
  sm.ctx.exprs[parent].a=local
  view
 
+// A right-hand owner must be acquired after the left value, including its getter.
+pkg saved_left(sm const *Sema, p drop_plan.PendDrop) uint:
+ if p.store: return NO
+ e=sm.ctx.exprs[(p.scope as uint)-1]
+ if e.kind!=EK_BINARY: return NO
+ rhs=safety_alias.store_base(sm.ctx,e.c)
+ if rhs==p.eid: return e.b
+ if sm.ctx.exprs[rhs].kind==EK_CALL && sm.einfo[sm.ctx.exprs[rhs].a].rk==RK_METHOD: rhs=sm.ctx.exprs[sm.ctx.exprs[rhs].a].a
+ if rhs==p.eid || view_coerce.field_root(sm,rhs)==p.eid: return e.b
+ NO
+
 // Both comparison operands are planned together, in evaluation order.
 _bind_views(sm *Sema, start, id uint) uses alloc mem:
  first=sm.drops.pend_drops[start]
@@ -42,7 +53,7 @@ _bind_views(sm *Sema, start, id uint) uses alloc mem:
   if e.kind!=EK_BINARY:
    _=bind_view(sm,p.fid,id,p.eid,cf)
    continue
-  left=drop_projection.saved_left(sm,p)
+  left=saved_left(sm,p)
   if left!=NO:
    local=bind_value(sm,p.fid,left,NO)
    sm.ctx.exprs[id].b=local

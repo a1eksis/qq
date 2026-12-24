@@ -1,0 +1,46 @@
+import std/template
+
+struct _Limited: src str, bytes,ops,off,line,col uint
+struct _Allowed: src,want str, bytes,ops uint
+
+test "template compile caps reject source and every instruction path":
+ err=template.error_new()
+ for c in [
+  _Limited{"x" 0 1 0 1 1},
+  _Limited{"é" 1 1 0 1 1},
+  _Limited{"x" 1 0 0 1 1},
+  _Limited{"{{x}}" 5 0 0 1 1},
+  _Limited{"{{x}}y" 6 1 5 1 6},
+  _Limited{"x{{x}}" 6 1 1 1 2},
+  _Limited{"{{x}}{{x}}" 10 1 5 1 6},
+  _Limited{"ok\n{{x}}" 8 1 3 2 1},
+  _Limited{"{% if x %}{% end %}" 20 1 10 1 11},
+  _Limited{"{% if x %}{% else %}{% end %}" 30 1 10 1 11},
+  _Limited{"{% if x %}{% elif x %}{% end %}" 31 1 10 1 11},
+  _Limited{"{% for x in xs %}{% end %}" 30 1 17 1 18}
+ ]:
+  failed=false
+  _=template.compile(c.src,&err,c.bytes,c.ops) !bad_tmpl { failed=true }
+  assert(failed&&err.kind==template.ErrorKind.limit)
+  assert(err.offset==c.off&&err.end_offset==c.off&&err.line==c.line&&err.col==c.col)
+  assert(err.reason_str().len>0&&err.snippet_str()=="")
+
+test "template compile caps allow exact boundaries and zero-instruction comments":
+ err=template.error_new(); ctx=template.ctx_new(); ctx.set("x","V")
+ for c in [
+  _Allowed{"" "" 0 0},
+  _Allowed{"{# c #}" "" 7 0},
+  _Allowed{"x" "x" 1 1},
+  _Allowed{"x{y" "x{y" 3 1},
+  _Allowed{"{{x}}{" "V{" 6 2},
+  _Allowed{"é" "é" 2 1},
+  _Allowed{"{{x}}" "V" 5 1},
+  _Allowed{"x{{x}}" "xV" 6 2},
+  _Allowed{"{# c #}x" "x" 8 1},
+  _Allowed{"{% if x %}{% end %}" "" 20 2}
+ ]:
+  failed=false; _=template.compile("x",&err,0,0) !bad_tmpl { failed=true }
+  assert(failed&&err.kind==template.ErrorKind.limit)
+  t=template.compile(c.src,&err,c.bytes,c.ops)?
+  assert(err.is_ok()&&err.reason_str()=="")
+  out=t.render_text(&ctx)?; assert(out.as_str()==c.want)

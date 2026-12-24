@@ -3,12 +3,17 @@
 /// Loop with `{% for row in rows %}{{ loop.index }}: {{ row.name }}{% end %}`. Each render allows 1,000,000 steps and up to 16 MiB of output.
 
 import std/str
+import std/template_compile as tc
 import std/template_html
 import std/vec
 
 const _MAX_DEPTH uint=32
 const _MAX_STEPS uint=1_000_000
 const _MAX_OUTPUT uint=16_777_216
+/// Default maximum template source length in bytes.
+const DEFAULT_MAX_SOURCE uint=16_777_216
+/// Default maximum number of stored template instructions, including literals and block markers.
+const DEFAULT_MAX_OPS uint=1_000_000
 
 /// Category of template compile or render failure.
 enum ErrorKind: none_,syntax,html_context,limit
@@ -94,23 +99,6 @@ struct _Frame: is_for bool,head_op,prev_br uint,has_else bool
 /// Pre-compiled template ready for fast repeated HTML or text rendering.
 struct Template: _ops Vec<_Op>,_pool Buf
 
-_is_ident_start(c byte) bool: ('A' <=c <='Z')||('a' <=c <='z')||c=='_'
-_is_ident_ch(c byte) bool: _is_ident_start(c)||('0' <=c <='9')
-_valid_ident(s str) bool:
- if s.len==0||!_is_ident_start(s[0]): return false
- for i in 1..s.len: if !_is_ident_ch(s[i]): return false
- true
-
-_valid_expr(s str) bool:
- if s.len==0: return false
- i=0
- while i < s.len:
-  dot=str.index_of_byte(s[i..],'.') ??(s.len - i)
-  if !_valid_ident(s[i..i+dot]): return false
-  i+=dot
-  if i < s.len { i++; if i==s.len: return false }
- true
-
 _intern(pool *Buf,s str) (uint,uint) uses alloc { off=pool.len; pool.push(s); (off,s.len) }
 _view(pool const *Buf,off,len uint) str: if len==0: "" else: pool.as_str()[off..off+len]
 
@@ -118,20 +106,6 @@ _trim_prev_lit(ops *Vec<_Op>,pool const *Buf):
  if ops.len==0||(*ops)[ops.len - 1].kind!=_OpKind.lit: return
  op=&(*ops)[ops.len - 1]
  op.b=str.trim_right(_view(pool,op.a,op.b)).len
-
-_split_word(s str) (str,str):
- i=0; while i<s.len&&!str.is_space(s[i]): i++
- (s[..i],str.trim_left(s[i..]))
-
-_parse_expr(s,prefix str) (bool,str):
- tagged=str.starts_with(s,prefix)&&(s.len==prefix.len||str.is_space(s[prefix.len]))
- k=if tagged: str.trim_left(s[prefix.len..]) else: s
- (tagged,k)
-
-_adv_loc(src str,pos,ln,col *uint,to uint):
- while *pos < to && *pos < src.len:
-  if src[*pos]=='\n' { *ln=*ln+1; *col=1 } else: *col=*col+1
-  *pos=*pos+1
 
 _set_syn(err ?*Error,src str,off,ln,col uint,msg str) uses alloc:
  if e=err:
@@ -141,28 +115,36 @@ _set_syn(err ?*Error,src str,off,ln,col uint,msg str) uses alloc:
 _set_syn_span(err ?*Error,src str,off,end uint,msg str) uses alloc:
  if e=err:
   e.clear(); e.kind=ErrorKind.syntax; e.offset=off; e.end_offset=end
-  pos=0; line=1; col=1; _adv_loc(src,&pos,&line,&col,off)
+  pos=0; line=1; col=1; tc.adv_loc(src,&pos,&line,&col,off)
   e.line=line; e.col=col; e.reason.push(msg)
   if off<end: e.snippet.push(src[off..end])
 
-/// Compiles tags, expressions and up to 32 nested blocks. Fills `err` on `bad_tmpl` when provided.
-compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
+_set_limit(err ?*Error,off,ln,col uint,msg str) uses alloc:
+ if e=err:
+  e.clear(); e.kind=ErrorKind.limit; e.offset=off; e.end_offset=off; e.line=ln; e.col=col
+  e.reason.push(msg)
+
+/// Compiles up to 32 nested blocks within configurable source-byte and instruction caps. Reports `ErrorKind.limit` through `err` on `bad_tmpl`.
+compile(src str,err ?*Error = none,max_bytes uint=DEFAULT_MAX_SOURCE,max_ops uint=DEFAULT_MAX_OPS) Template!bad_tmpl uses alloc:
  if e=err: e.clear()
- ops=vec.with_cap<_Op>(16); pool=str.buf_with_cap(src.len)
+ if src.len>max_bytes:
+  _set_limit(err,0,1,1,"template source size limit exceeded"); fail bad_tmpl
+ ops=vec.with_cap<_Op>(if max_ops<16: max_ops else: 16); pool=str.buf_with_cap(src.len)
  stack _Frame[32]; sp=0; i=0; n=src.len; trim_next=false
  spos=0; sln=1; scol=1
  while i < n:
   ls=i
-  while i < n:
-   if src[i]=='{'&&i+1 < n&&(src[i+1] in '{','%','#'): break
-   i++
+  i=tc.tag_start(src,i)
   if i > ls:
    lit=src[ls..i]
    if trim_next: lit=str.trim_left(lit)
-   if lit.len > 0 { _adv_loc(src,&spos,&sln,&scol,ls); lo,ll=_intern(&pool,lit); ops.push(_Op{kind=_OpKind.lit a=lo b=ll line=sln col=scol off=ls}) }
+   if lit.len > 0:
+    tc.adv_loc(src,&spos,&sln,&scol,ls)
+    if ops.len>=max_ops { _set_limit(err,ls,sln,scol,"template instruction limit exceeded"); fail bad_tmpl }
+    lo,ll=_intern(&pool,lit); ops.push(_Op{kind=_OpKind.lit a=lo b=ll line=sln col=scol off=ls})
   trim_next=false
   if i>=n: break
-  tag_off=i; _adv_loc(src,&spos,&sln,&scol,tag_off); tln=sln; tcol=scol
+  tag_off=i; tc.adv_loc(src,&spos,&sln,&scol,tag_off); tln=sln; tcol=scol
   kind_ch=src[i+1]
   close_tok=if kind_ch=='{': "}}" elif kind_ch=='%': "%}" else: "#}"
   body_start=i+2
@@ -178,16 +160,17 @@ compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
   body_off=body_start+body_lo
   body=str.trim_right(raw_body[body_lo..])
   if body.len==0 { _set_syn(err,src,tag_off,tln,tcol,"empty template tag"); fail bad_tmpl }
+  if ops.len>=max_ops { _set_limit(err,tag_off,tln,tcol,"template instruction limit exceeded"); fail bad_tmpl }
   if kind_ch=='{':
-   raw,k=_parse_expr(body,"raw")
-   if !_valid_expr(k):
+   raw,k=tc.parse_expr(body,"raw")
+   if !tc.valid_expr(k):
     expr_off=body_off+body.len-k.len
     _set_syn_span(err,src,expr_off,expr_off+k.len,"invalid expression in '{{ ... }}' tag")
     fail bad_tmpl
    ko,kl=_intern(&pool,k)
    ops.push(_Op{kind=if raw: _OpKind.raw_var else: _OpKind.var_ a=ko b=kl line=tln col=tcol off=tag_off})
    continue
-  kw,rest=_split_word(body); first=kw=="if"
+  kw,rest=tc.split_word(body); first=kw=="if"
   if first||kw=="elif":
    idx=ops.len
    if first:
@@ -196,8 +179,8 @@ compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
    else:
     if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else { _set_syn(err,src,tag_off,tln,tcol,"unexpected '{% elif %}' outside open '{% if %}' block"); fail bad_tmpl }
     ops[stack[sp - 1].prev_br].jump=idx; stack[sp - 1].prev_br=idx
-   neg,k=_parse_expr(rest,"not")
-   if !_valid_expr(k):
+   neg,k=tc.parse_expr(rest,"not")
+   if !tc.valid_expr(k):
     expr_off=body_off+body.len-k.len
     _set_syn_span(err,src,expr_off,expr_off+k.len,"invalid condition in '{% if %}' or '{% elif %}' tag")
     fail bad_tmpl
@@ -211,10 +194,10 @@ compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
    stack[sp - 1].prev_br=idx; stack[sp - 1].has_else=true
   elif kw=="for":
    if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,tln,tcol,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
-   vname,r1=_split_word(rest); in_kw,lname=_split_word(r1)
+   vname,r1=tc.split_word(rest); in_kw,lname=tc.split_word(r1)
    if vname=="loop" { _set_syn(err,src,tag_off,tln,tcol,"'loop' is reserved and cannot be used as a loop variable"); fail bad_tmpl }
-   if !_valid_ident(vname)||in_kw!="in" { _set_syn(err,src,tag_off,tln,tcol,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
-   if !_valid_expr(lname):
+   if !tc.valid_ident(vname)||in_kw!="in" { _set_syn(err,src,tag_off,tln,tcol,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
+   if !tc.valid_expr(lname):
     expr_off=body_off+body.len-lname.len
     _set_syn_span(err,src,expr_off,expr_off+lname.len,"invalid '{% for %}' tag, expected '{% for name in list %}'")
     fail bad_tmpl

@@ -196,7 +196,14 @@ _emit_assign(g *RGen, sid uint, st Stmt, si StmtInfo):
   bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
   rv64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mv(T0, A0)
   ld_loc_to(g, A0, lid, tt); rv64_expr.emit_bin_op(g, bop, tt); st_loc(g, lid, tt); return
- rv64_expr.emit_addr(g, st.a); aslot = alloc_tmp(g, 8, 8); st_w_fp(g, A0, aslot)
+ rv64_expr.emit_addr(g, st.a)
+ if st.b == AO_SET && ra.lid == NO && g.sm.ctx.exprs[st.c].kind == EK_IDENT && g.sm.tys[tt].kind == K_STRUCT && g.sm.ty_size(tt) == 16:
+  rei = g.sm.einfo[st.c]
+  if rei.rk == RK_LOCAL && rei.ty == tt && drop_plan.expr_acts(g.sm, st.c).1 == 0 && !drop_plan.has_temp(g.sm, st.c) && drop_plan.loc_drop(g.sm, g.cur_fn, rei.r1).kind == drop_plan.DROP_NONE:
+   // Snapshot both words after the destination address, before either store.
+   lo = g.loc_off[rei.r1]; ld_w_fp(g, T0, lo); ld_w_fp(g, T1, lo - 8)
+   g.a.sd(T0, A0, 0); g.a.sd(T1, A0, 8); return
+ aslot = alloc_tmp(g, 8, 8); st_w_fp(g, A0, aslot)
  if st.b == AO_SET:
   if is_scalar(g.sm, tt) { rv64_expr.emit_coerce(g, st.c, tt, 0); ld_w_fp(g, T0, aslot); st_sc_addr(g, A0, T0, tt) }
   else:

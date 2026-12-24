@@ -104,19 +104,23 @@ def tool_version(cmd):
     return txt[0] if txt else "unknown"
 
 
-def strip_qq_tests(src):
-    """Count fixture code verbatim outside top-level indented test blocks."""
-    out = []
+def split_qq_tests(src):
+    """Separate benchmark fixtures from their top-level indented tests without reformatting."""
+    out, tests = [], []
     skipping = False
     for line in src.splitlines(keepends=True):
         if line.startswith(("test ", "test\t")):
             if not line.rstrip().endswith(":"):
                 raise ValueError("benchmark fixtures require indented qq test blocks")
             skipping = True
-        elif not skipping or not line[0].isspace():
+        elif not line[0].isspace():
             skipping = False
-            out.append(line)
-    return "".join(out)
+        (tests if skipping else out).append(line)
+    return "".join(out), "".join(tests)
+
+
+def strip_qq_tests(src):
+    return split_qq_tests(src)[0]
 
 
 def check_qq_task(qq_bin, src_path, env):

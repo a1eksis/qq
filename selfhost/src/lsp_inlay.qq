@@ -20,19 +20,133 @@ _in_range(r Range,loc (uint,uint)) bool:
  point=(loc.0<<32)|loc.1
  point>=r.first&&point<r.last
 
-_name(src str,name str) uint:
- if name.len==0: return ast.NO
- p=trust { (name.ptr as uint)-(src.ptr as uint) }
- if p<=src.len&&name.len<=src.len-p: p+name.len else: ast.NO
-
-_hint(out *Buf,src str,li const *sigs.LineIdx,r Range,at uint,label str,kind uint) uses alloc:
+_hint(out *Buf,src str,li const *sigs.LineIdx,r Range,at uint,label str) uses alloc:
  if at>src.len: return
  loc=_location(src,li,at)
  if !_in_range(r,loc): return
  if out.len>1: out.push_byte(',')
  out.push(f"{{\"position\":{{\"line\":{loc.0},\"character\":{loc.1}}},\"label\":")
  json.push_str(out,label)
- out.push(f",\"kind\":{kind},\"paddingLeft\":true}}")
+ out.push(",\"kind\":1,\"paddingLeft\":true}")
+
+_name(src,name str) ?uint:
+ if name.len==0: return none
+ at=trust {(name.ptr as uint)-(src.ptr as uint)}
+ if at<=src.len&&name.len<=src.len-at: at else: none
+
+_local(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,name str,ty uint) uses alloc mem:
+ if ty>=sm.tys.len: return
+ at=_name(src,name) else return
+ text=Buf{};text.push(": ");text.push(sm.fmt_ty(ty))
+ _hint(out,src,li,r,at+name.len,text.as_str())
+
+_bind(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,name str,ty uint) uses alloc mem:
+ _local(sm,src,li,r,out,name,ty)
+
+_branch(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,id,depth uint) uses alloc mem:
+ ctx=sm.ctx
+ if depth>128||id>=ctx.ifs.len: return
+ f=ctx.ifs[id]
+ _expr(sm,src,li,r,out,f.cond,depth+1)
+ if f.has_bind && id<sm.if_ty.len: _bind(sm,src,li,r,out,f.bind,sm.if_ty[id])
+ _block(sm,src,li,r,out,f.th_s,f.th_n,depth+1)
+ for i..f.el_n:
+  ei=f.el_s+i
+  if ei>=ctx.elifs.len||ei>=sm.elif_ty.len: continue
+  e=ctx.elifs[ei]
+  _expr(sm,src,li,r,out,e.cond,depth+1)
+  if e.has_bind: _bind(sm,src,li,r,out,e.bind,sm.elif_ty[ei])
+  _block(sm,src,li,r,out,e.b_s,e.b_n,depth+1)
+ _block(sm,src,li,r,out,f.eb_s,f.eb_n,depth+1)
+
+_arms(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,id,start,n,depth uint) uses alloc mem:
+ ctx=sm.ctx
+ _expr(sm,src,li,r,out,id,depth+1)
+ for i..n:
+  ai=start+i
+  if ai>=ctx.arms.len: break
+  arm=ctx.arms[ai]
+  for j..arm.p_n:
+   pid=arm.p_s+j
+   if pid>=ctx.pats.len||pid>=sm.pinfo.len: continue
+   pat=ctx.pats[pid]
+   info=sm.pinfo[pid]
+   for k..info.b_n:
+    if k>=pat.b_n||info.b_s+k>=sm.pbinds.len: continue
+    pb=sm.pbinds[info.b_s+k]
+    if pb.var_id!=NO: _local(sm,src,li,r,out,ctx.strs[pat.b_s+k],pb.ty)
+  _block(sm,src,li,r,out,arm.b_s,arm.b_n,depth+1)
+
+_expr(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,id,depth uint) uses alloc mem:
+ ctx=sm.ctx
+ if id>=ctx.exprs.len||depth>128: return
+ e=ctx.exprs[id]
+ if e.kind==EK_IF: _branch(sm,src,li,r,out,e.a,depth+1)
+ elif e.kind==EK_MATCH: _arms(sm,src,li,r,out,e.a,e.b,e.c,depth+1)
+ elif e.kind==EK_TRUST: _block(sm,src,li,r,out,e.a,e.b,depth+1)
+ elif e.kind==EK_LAMBDA: _block(sm,src,li,r,out,e.c,e.d,depth+1)
+ elif e.kind==EK_CATCH:
+  _expr(sm,src,li,r,out,e.a,depth+1)
+  for i..e.c:
+   ai=e.b+i
+   if ai<ctx.carms.len:
+    arm=ctx.carms[ai]
+    _block(sm,src,li,r,out,arm.b_s,arm.b_n,depth+1)
+ elif e.kind==EK_CALL:
+  _expr(sm,src,li,r,out,e.a,depth+1)
+  for i..e.ival:
+   ai=e.d+i
+   if ai<ctx.cargs.len: _expr(sm,src,li,r,out,ctx.cargs[ai].val,depth+1)
+ elif e.kind in EK_ARRAY,EK_CHAINED,EK_FSTR,EK_IN:
+  if e.kind==EK_IN: _expr(sm,src,li,r,out,e.a,depth+1)
+  first=if e.kind==EK_IN: e.b else: e.a
+  count=if e.kind in EK_IN,EK_FSTR: e.c else: e.b
+  for i..count:
+   if first+i<ctx.ids.len: _expr(sm,src,li,r,out,ctx.ids[first+i],depth+1)
+ elif e.kind==EK_STRUCT:
+  for i..e.c:
+   fi=e.b+i
+   if fi<ctx.lfields.len: _expr(sm,src,li,r,out,ctx.lfields[fi].val,depth+1)
+ elif e.kind==EK_BINARY:
+  _expr(sm,src,li,r,out,e.b,depth+1);_expr(sm,src,li,r,out,e.c,depth+1)
+ elif e.kind in EK_UNARY,EK_CAST: _expr(sm,src,li,r,out,e.b,depth+1)
+ elif e.kind in EK_ADDROF,EK_DEREF,EK_FIELD,EK_TRY,EK_GENERIC_REF: _expr(sm,src,li,r,out,e.a,depth+1)
+ elif e.kind in EK_INDEX,EK_COALESCE,EK_SLICE:
+  _expr(sm,src,li,r,out,e.a,depth+1);_expr(sm,src,li,r,out,e.b,depth+1)
+  if e.kind==EK_SLICE: _expr(sm,src,li,r,out,e.c,depth+1)
+
+_stmt(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,sid,depth uint) uses alloc mem:
+ ctx=sm.ctx
+ if sid>=ctx.stmts.len||depth>128: return
+ st=ctx.stmts[sid]
+ si=if sid<sm.sinfo.len: sm.sinfo[sid] else: StmtInfo{var_id=NO var_ty=NO}
+ if st.kind==SK_DECL&&st.a==NO: _local(sm,src,li,r,out,st.s,si.var_ty)
+ elif st.kind==SK_ASSIGN&&si.is_new&&st.a<ctx.exprs.len:
+  ex=ctx.exprs[st.a]
+  if ex.kind==EK_IDENT: _local(sm,src,li,r,out,ex.s,si.var_ty)
+ elif st.kind in SK_USE,SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE:
+  if st.s.len>0: _local(sm,src,li,r,out,st.s,si.var_ty)
+ if st.kind==SK_EXPR: _expr(sm,src,li,r,out,st.a,depth+1)
+ elif st.kind==SK_DECL: _expr(sm,src,li,r,out,st.b,depth+1)
+ elif st.kind in SK_ASSIGN,SK_UNPACK: _expr(sm,src,li,r,out,st.c,depth+1)
+ elif st.kind in SK_INCDEC,SK_WITH,SK_USE,SK_RETURN: _expr(sm,src,li,r,out,st.a,depth+1)
+ elif st.kind==SK_GUARD:
+  _expr(sm,src,li,r,out,st.a,depth+1)
+  if st.b==GK_RETURN: _expr(sm,src,li,r,out,st.c,depth+1)
+ elif st.kind==SK_IF: _branch(sm,src,li,r,out,st.a,depth+1)
+ elif st.kind==SK_MATCH: _arms(sm,src,li,r,out,st.a,st.b,st.c,depth+1)
+ elif st.kind in SK_DEFER,SK_TRUST: _block(sm,src,li,r,out,st.a,st.b,depth+1)
+ elif st.kind in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER:
+  _expr(sm,src,li,r,out,st.a,depth+1)
+  if st.kind==SK_FOR_RANGE: _expr(sm,src,li,r,out,st.b,depth+1)
+  start=if st.kind==SK_WHILE: st.b else: st.c
+  count=if st.kind==SK_WHILE: st.c else: st.d
+  _block(sm,src,li,r,out,start,count,depth+1)
+  for i..st.f: if st.e+i<ctx.ids.len: _stmt(sm,src,li,r,out,ctx.ids[st.e+i],depth+1)
+
+_block(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,start,n,depth uint) uses alloc mem:
+ if depth>128||start>sm.ctx.ids.len||n>sm.ctx.ids.len-start: return
+ for i..n: _stmt(sm,src,li,r,out,sm.ctx.ids[start+i],depth+1)
 
 pkg hints(sm *Sema,root uint,params str,li const *sigs.LineIdx) Buf uses alloc mem:
  out=Buf{}
@@ -50,35 +164,17 @@ pkg hints(sm *Sema,root uint,params str,li const *sigs.LineIdx) Buf uses alloc m
   for j..sm.fns.len:
    f=sm.fns[j]
    if f.decl as uint!=d.a+1: continue
-   if fid!=NO && sm.fns[fid].inf_eff!=f.inf_eff { fid=NO; break }
+   if fid!=NO&&sm.fns[fid].inf_eff!=f.inf_eff {fid=NO;break}
    fid=j
   if fid==NO: continue
   eff=sm.fns[fid].inf_eff
   if (eff & EFF_ENF)==0: continue
-  at=fd.eff_at as uint
-  text=Buf{}
-  text.push("uses ");sigs.push_eff(&text,eff,' ')
-  _hint(&out,src,li,r,at,text.as_str(),1)
- for di in m.decl_s..m.decl_s+m.decl_n:
-  d=sm.ctx.decls[di]
+  text=Buf{};text.push("uses ");sigs.push_eff(&text,eff,' ')
+  _hint(&out,src,li,r,fd.eff_at as uint,text.as_str())
+ for i..m.decl_n:
+  d=sm.ctx.decls[m.decl_s+i]
   if d.kind!=DK_FN: continue
   fd=sm.ctx.fndecls[d.a]
-  for k in fd.body_s..fd.body_s+fd.body_n:
-   if k>=sm.ctx.ids.len: break
-   stid=sm.ctx.ids[k]
-   if stid>=sm.ctx.stmts.len||stid>=sm.sinfo.len: continue
-   st=sm.ctx.stmts[stid];si=sm.sinfo[stid]
-   if st.file!=m.file: continue
-   if st.kind==SK_DECL&&st.a==NO:
-    at=_name(src,st.s)
-    ty=si.var_ty
-    if at!=NO&&ty<sm.tys.len {label=Buf{};label.push(": ");label.push(sm.fmt_ty(ty));_hint(&out,src,li,r,at,label.as_str(),1)}
-   elif st.kind==SK_ASSIGN&&si.is_new&&st.a<sm.ctx.exprs.len:
-    ex=sm.ctx.exprs[st.a];ty=si.var_ty
-    at=_name(src,ex.s)
-    if ex.kind==EK_IDENT&&at!=NO&&ty<sm.tys.len {label=Buf{};label.push(": ");label.push(sm.fmt_ty(ty));_hint(&out,src,li,r,at,label.as_str(),1)}
-   elif st.kind in SK_USE,SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE:
-    at=_name(src,st.s);ty=si.var_ty
-    if at!=NO&&ty<sm.tys.len {label=Buf{};label.push(": ");label.push(sm.fmt_ty(ty));_hint(&out,src,li,r,at,label.as_str(),1)}
+  _block(sm,src,li,r,&out,fd.body_s,fd.body_n,0)
  out.push_byte(']')
  out

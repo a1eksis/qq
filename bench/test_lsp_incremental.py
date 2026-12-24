@@ -87,6 +87,28 @@ def check_hints_symbols(qq, root):
         })
         assert any(h["label"] == ": uint" and h["position"] == {"line": 1, "character": 6}
                    for h in hints), hints
+        nested = ("enum Choice:\n value(uint)\n empty\n"
+                  "selected() Choice: Choice.value(3)\n"
+                  "main():\n if true:\n  nested=1\n  _=nested\n"
+                  " for i..2:\n  item=3\n  _=item\n"
+                  " maybe ?uint=1\n if bound=maybe:\n  inside=bound\n  _=inside\n"
+                  " match selected():\n  value(item):\n   matched=item\n   _=matched\n  .empty: 0\n")
+        nested_uri = (root / "nested.qq").as_uri()
+        assert not c.edit("Open", nested, 3, nested_uri)
+        nested_hints = c.call("textDocument/inlayHint", {
+            "textDocument": {"uri": nested_uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 20, "character": 0}},
+        })
+        assert {h["label"] for h in nested_hints} >= {": uint"}, nested_hints
+        assert {
+            (h["position"]["line"], h["position"]["character"], h["label"])
+            for h in nested_hints
+        } >= {
+            (6, 8, ": uint"), (8, 6, ": uint"), (9, 6, ": uint"),
+            (12, 9, ": uint"), (13, 8, ": uint"), (16, 12, ": uint"),
+            (17, 10, ": uint"),
+        }, nested_hints
+        assert not c.edit("Close", uri=nested_uri)
         effects = c.call("textDocument/inlayHint", {
             "textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 0}},
         })

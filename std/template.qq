@@ -1,8 +1,6 @@
-/// Pure-qq streaming context-aware auto-escaping HTML and text template engine.
-/// Pre-compilable `Template` bytecode with fail-closed HTML5 context-aware auto-escaping,
-/// `{{ raw key }}`, `{# comment #}`, whitespace trimming, `if`/`elif`/`else`,
-/// nested `for` loops with `loop.index`/`first`/`last`, optional structured `Error` diagnostics, and anti-DoS caps.
-/// Zero `trust`, zero `uses mem`.
+/// Compile once or call `render_html` for context-aware escaping and `render_text` for plain text.
+/// Use `{{ key }}`, `{{ raw key }}` for trusted markup, `{# comment #}` and `{% if key %}yes{% else %}no{% end %}`.
+/// Loop with `{% for row in rows %}{{ loop.index }}: {{ row.name }}{% end %}`. Each render allows 1,000,000 steps and up to 16 MiB of output.
 
 import std/str
 import std/template_html
@@ -42,7 +40,7 @@ struct _Item: voff,vlen,fhead,next uint
 struct _Field: koff,klen,vlen,next uint
 
 /// Template rendering context storing strings, integers, booleans, string lists, and row lists.
-struct Ctx: _pool Buf,_vars Vec<_Var>,_items Vec<_Item>,_fields Vec<_Field>
+struct Ctx: _pool Buf,_vars Vec<_Var>,_items Vec<_Item>,_fields Vec<_Field>,_max_output ?uint
 
 /// Creates an empty template rendering context.
 ctx_new() Ctx: Ctx{_vars=vec.new<_Var>() _items=vec.new<_Item>() _fields=vec.new<_Field>()}
@@ -67,6 +65,8 @@ Ctx.set(k,v str) uses alloc { vo,vl=_intern(&_pool,v); _set(k,_VKind.vstr,vo,vl)
 Ctx.set_int(k str,v int) uses alloc: _set(k,_VKind.vint,v as uint,0)
 /// Sets a boolean variable `k` in `Ctx`.
 Ctx.set_bool(k str,v bool) uses alloc: _set(k,_VKind.vbool,if v: 1 else: 0,0)
+/// Caps each render at `n` new bytes after escaping. Zero allows only empty output. The default and maximum are 16 MiB. Overflow reports `ErrorKind.limit` and restores the output prefix.
+Ctx.set_max_output(n uint): _max_output=if n<_MAX_OUTPUT: n else: none
 
 Ctx._push_item(k str,item _Item) uint uses alloc:
  _items.push(item)
@@ -83,9 +83,9 @@ Ctx.push_row(k str) uint uses alloc: _push_item(k,_Item{})
 Ctx.row_set(row_id uint,field,val str) uses alloc:
  if row_id==0||row_id > _items.len: return
  ko,kl=_intern(&_pool,field); _pool.push(val)
- row=&_items[row_id - 1]
- _fields.push(_Field{koff=ko klen=kl vlen=val.len next=row.fhead})
- row.fhead=_fields.len
+ prev=_items[row_id - 1].fhead
+ _fields.push(_Field{koff=ko klen=kl vlen=val.len next=prev})
+ _items[row_id - 1].fhead=_fields.len
 
 enum _OpKind: lit,var_,raw_var,if_,elif_,else_,end_if,for_,for_else,end_for
 struct _Op: kind _OpKind,a,b,c,d,jump,line,col,off uint
@@ -145,8 +145,7 @@ _set_syn_span(err ?*Error,src str,off,end uint,msg str) uses alloc:
   e.line=line; e.col=col; e.reason.push(msg)
   if off<end: e.snippet.push(src[off..end])
 
-/// Pre-compiles template source `src` into bytecode, strictly validating all tags,
-/// expressions, block nesting (`<= 32`), and delimiters. Fills `err` on `bad_tmpl` when provided.
+/// Compiles tags, expressions and up to 32 nested blocks. Fills `err` on `bad_tmpl` when provided.
 compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
  if e=err: e.clear()
  ops=vec.with_cap<_Op>(16); pool=str.buf_with_cap(src.len)
@@ -323,7 +322,8 @@ _set_rt(err ?*Error,kind ErrorKind,op _Op,msg,expr str) uses alloc:
   if msg.len > 0: e.reason.push(msg)
   if expr.len > 0 { e.snippet.push("{{ "); e.snippet.push(expr); e.snippet.push(" }}") }
 
-Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error,max_output uint)!bad_tmpl uses alloc:
+Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error)!bad_tmpl uses alloc:
+ max_output=ctx._max_output ?? _MAX_OUTPUT
  if e=err: e.clear()
  saved=out.len; hc=template_html.ctx_new(); tmp=str.buf_new()
  if html&&saved > 0: hc.feed(out.as_str())
@@ -390,13 +390,13 @@ Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error,max_output uint)!
   fail bad_tmpl
 
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape into `out`.
-Template.render_html_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,true,err,_MAX_OUTPUT)?
+Template.render_html_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,true,err)?
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape.
-Template.render_html(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true,err,_MAX_OUTPUT)?; out }
+Template.render_html(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true,err)?; out }
 /// Renders pre-compiled `Template` in unescaped plain text mode into `out`.
-Template.render_text_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,false,err,_MAX_OUTPUT)?
+Template.render_text_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,false,err)?
 /// Renders pre-compiled `Template` in unescaped plain text mode.
-Template.render_text(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false,err,_MAX_OUTPUT)?; out }
+Template.render_text(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false,err)?; out }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape into `out`.
 render_html_into(tmpl str,ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc { t=compile(tmpl,err)?; t.render_html_into(ctx,out,err)? }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape by default.
@@ -493,8 +493,8 @@ test "template HTML context fail-closed rejection, streaming prefix, raw trackin
 
 test "template output cap bounds escaped values and preserves prefixes":
  c=ctx_new(); x=str.repeat("&",50); x.push("xxxxxx"); c.set("x",x.as_str()); t=compile("{{ x }}")?
- out=Buf{}; t._render(&c,&out,true,none,256)?; assert(out.len==256&&out.cap<=256)
- x=str.repeat("&",50); x.push("xx"); c.set("x",x.as_str()); out=str.buf_from("keep"); t._render(&c,&out,true,none,252)?
+ out=Buf{}; c.set_max_output(256); t.render_html_into(&c,&out)?; assert(out.len==256&&out.cap<=256)
+ x=str.repeat("&",50); x.push("xx"); c.set("x",x.as_str()); out=str.buf_from("keep"); c.set_max_output(252); t.render_html_into(&c,&out)?
  assert(out.len==256&&out.as_str()[..4]=="keep"&&out.cap<=256)
- x=str.repeat("&",2048); c.set("x",x.as_str()); out=str.buf_from("keep"); failed=false
- t._render(&c,&out,true,none,8188) !bad_tmpl { failed=true }; assert(failed&&out.as_str()=="keep"&&out.cap<=8192)
+ x=str.repeat("&",2048); c.set("x",x.as_str()); out=str.buf_from("keep"); c.set_max_output(8188); err=error_new(); failed=false
+ t.render_html_into(&c,&out,&err) !bad_tmpl { failed=true }; assert(failed&&err.kind==ErrorKind.limit&&out.as_str()=="keep"&&out.cap<=8192)

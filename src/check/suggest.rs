@@ -135,6 +135,14 @@ impl Checker<'_> {
             self.consts[mi].keys().for_each(&mut add);
             self.const_array_map[mi].keys().for_each(&mut add);
         }
+        if module.is_none() && !call && name == "move" && choice.hit.is_none()
+            && let Some(tail) = self.sm.files.get(span.file.0 as usize).and_then(|f| f.src.get(span.end as usize..))
+            && let Some(header) = tail.trim_start_matches([' ', '\t']).strip_prefix('|')
+            && header.lines().next().is_some_and(|line| line.contains('|'))
+        {
+            self.diags.error("E108", span, "undefined identifier 'move'. Owned closures require a braced body, as in 'move || { x+1 }' or 'move |x uint| { x+1 }'");
+            return;
+        }
         if module.is_none() && !call && name == "null" && choice.hit.is_none() && !choice.ambiguous {
             choice.hit = Some("none".into());
             let end = span.end as usize;

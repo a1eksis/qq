@@ -1,23 +1,40 @@
 /// Parse scoped and owned closures.
 import ast.*; import prs.*; import tok.*
 
-// Require the full braced header. In a call, `move | x y | z` can be two arguments.
+// Scan delimiters without parsing types. An array index can contain another move | a[i].
 pkg move_header(p *Parser) bool:
- if p.peek_kind(1) == TK_OROR: return !p.in_list_item && p.peek_kind(2) == TK_LBRACE
- if p.peek_kind(1) != TK_PIPE: return false
- i = 2
- while p.peek_kind(i) == TK_IDENT:
+ if p.peek_kind(1)==TK_OROR: return !p.in_list_item && p.peek_kind(2)==TK_LBRACE
+ if p.peek_kind(1)!=TK_PIPE || p.peek_kind(2)!=TK_IDENT: return false
+ i=3; depth=0
+ while true:
+  k=p.peek_kind(i)
+  if k in TK_EOF,TK_SEMI,TK_NL,TK_DEDENT,TK_RBRACE,TK_LBRACE: return false
+  if k in TK_LPAREN,TK_LBRACK,TK_QLBRACK: depth++
+  elif depth>0:
+   if k in TK_RPAREN,TK_RBRACK: depth--
+  // In a call, move | x y | z can be two arguments.
+  elif k==TK_PIPE: return p.peek_kind(i+1)==TK_LBRACE || (!p.in_arg && !p.in_list_item && (p.peek_kind(3) in TK_IDENT,TK_COLON))
+  elif !(k in TK_IDENT,TK_STAR,TK_COLON,TK_COMMA,TK_DOT,TK_LT,TK_GT,TK_SHR,TK_FN,TK_ARROW,TK_USES,TK_CONST,TK_QUESTION,TK_TYPE): return false
   i++
-  if p.peek_kind(i) == TK_PIPE: return p.peek_kind(i+1) == TK_LBRACE
-  if p.peek_kind(i) == TK_COMMA { i++; continue } // grouped names
-  if p.peek_kind(i) == TK_COLON: i++
-  if p.peek_kind(i) != TK_IDENT: return false
-  i++
-  if p.peek_kind(i) == TK_COMMA: i++
-  if p.peek_kind(i) == TK_PIPE: return p.peek_kind(i+1) == TK_LBRACE
+ false
+
+// A bare prefix cannot supply a parameter type at the closing pipe or a separator.
+_missing_move_type(p *Parser) bool:
+ i=0
+ while true:
+  k=p.peek_kind(i)
+  if k in TK_STAR,TK_CONST,TK_QUESTION: i++
+  elif (k in TK_LBRACK,TK_QLBRACK) && p.peek_kind(i+1)==TK_RBRACK: i+=2
+  elif k in TK_PIPE,TK_COMMA:
+   p.pos+=i
+   p.perr("expected a type for the closure parameter","E010")
+   return true
+  else: return false
  false
 
 pkg parse(p *Parser, ln, col uint, moved bool = false) uint:
+ // The move fast path skips the primary parser's nesting increment.
+ if moved: p.depth++
  lm = p.ctx.lam_params.len
  if !p.eat(TK_OROR):
   p.bump()
@@ -27,12 +44,16 @@ pkg parse(p *Parser, ln, col uint, moved bool = false) uint:
    p.ctx.lam_params.push(LamParam{name=nm ty=NO line=pl col=pc})
    if p.eat(TK_COMMA): continue
    if !p.at(TK_PIPE):
-    _=p.eat(TK_COLON); ty = p.parse_ty()
-    for i in pm..p.ctx.lam_params.len: p.ctx.lam_params[i].ty = ty
+    _=p.eat(TK_COLON)
+    if !moved || !_missing_move_type(p):
+     ty = p.parse_ty()
+     for i in pm..p.ctx.lam_params.len: p.ctx.lam_params[i].ty = ty
    pm = p.ctx.lam_params.len
    if !p.eat(TK_COMMA) && p.pos == bef: p.bump()
   _=p.expect(TK_PIPE, "`|`")
  n = p.ctx.lam_params.len - lm
+ if moved && !p.depth_hit && !p.at(TK_LBRACE) && !p.at(TK_COLON):
+  err_code(p.ctx,"E010",p.file,ln,col,"owned closures require a braced body, as in 'move |x uint| { x+1 }'")
  bd = Span{}
  if p.at(TK_LBRACE) { pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block(p); p.in_brace = pb }
  elif p.at(TK_COLON):
@@ -50,4 +71,5 @@ pkg parse(p *Parser, ln, col uint, moved bool = false) uint:
  else { e = pexpr.parse_expr(p); ee = p.ctx.exprs[e]; st = mk_s(SK_EXPR, p.file, ee.line, ee.col); st.a = e; bd = p.one_id(add_s(p.ctx, st)) }
  ex = mk_e(EK_LAMBDA, p.file, ln, col)
  ex.a = lm; ex.b = n; ex.c = bd.s; ex.d = bd.n; ex.flag = moved
+ if moved: p.depth--
  add_e(p.ctx, ex)

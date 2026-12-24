@@ -437,24 +437,6 @@ impl Parser<'_> {
         self.expr(Expr::StructLit { ty, fields }, start)
     }
 
-    // Require the full braced header. In a call, `move | x y | z` can be two arguments.
-    fn move_header(&self) -> bool {
-        if self.peek(1).kind == TokKind::OrOr { return !self.in_list_item && self.peek(2).kind == TokKind::LBrace; }
-        if self.peek(1).kind != TokKind::Pipe { return false; }
-        let mut i = 2;
-        while matches!(self.peek(i).kind, TokKind::Ident(_)) {
-            i += 1;
-            if self.peek(i).kind == TokKind::Pipe { return self.peek(i + 1).kind == TokKind::LBrace; }
-            if self.peek(i).kind == TokKind::Comma { i += 1; continue; } // grouped names
-            if self.peek(i).kind == TokKind::Colon { i += 1; }
-            if !matches!(self.peek(i).kind, TokKind::Ident(_)) { return false; }
-            i += 1;
-            if self.peek(i).kind == TokKind::Comma { i += 1; }
-            if self.peek(i).kind == TokKind::Pipe { return self.peek(i + 1).kind == TokKind::LBrace; }
-        }
-        false
-    }
-
     fn parse_lambda(&mut self, start: Span, move_captures: bool) -> ExprId {
         let mut params = Vec::new();
         if !self.eat(&TokKind::OrOr) {
@@ -463,13 +445,19 @@ impl Parser<'_> {
             while !matches!(self.cur().kind, TokKind::Pipe | TokKind::Eof) {
                 let bef = self.pos; let (name, psp) = self.expect_ident("lambda parameter");
                 if self.eat(&TokKind::Comma) { pending.push((name, psp)); continue; }
-                let ty = if self.at(&TokKind::Pipe) { None } else { self.eat(&TokKind::Colon); Some(self.parse_type()) };
+                let ty = if self.at(&TokKind::Pipe) { None } else {
+                    self.eat(&TokKind::Colon);
+                    if move_captures && self.missing_move_type() { None } else { Some(self.parse_type()) }
+                };
                 for (pn, ps) in pending.drain(..) { params.push(LambdaParam { name: pn, ty: ty.clone(), span: ps }); }
                 params.push(LambdaParam { name, ty, span: psp });
                 if !self.eat(&TokKind::Comma) && self.pos == bef { self.bump(); }
             }
             for (pn, ps) in pending { params.push(LambdaParam { name: pn, ty: None, span: ps }); }
             self.expect(&TokKind::Pipe, "`|`");
+        }
+        if move_captures && !matches!(self.cur().kind, TokKind::LBrace | TokKind::Colon) {
+            self.diags.error("E010", start, "owned closures require a braced body, as in 'move |x uint| { x+1 }'");
         }
         let body = if self.at(&TokKind::LBrace) {
             self.with_brace(Self::parse_block)

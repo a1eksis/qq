@@ -280,6 +280,7 @@ impl Checker<'_> {
         let before = self.diags.items.len();
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
             let (left, right) = (self.check_expr(arena, ctx, lhs, Some(self.types.bool_)), self.check_expr(arena, ctx, rhs, Some(self.types.bool_)));
+            if left == self.types.error || right == self.types.error { return self.types.error; }
             self.check_operands(ctx, &[left, right], span, before, true);
             return self.types.bool_;
         }

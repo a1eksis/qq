@@ -5,6 +5,7 @@ mod expr;
 mod fstr;
 mod hints;
 mod module;
+mod move_closure;
 pub use module::parse_module;
 mod stmt;
 

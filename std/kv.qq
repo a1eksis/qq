@@ -15,6 +15,10 @@
 ///   `truncated_tail_bytes`, and atomically truncates the WAL to the last valid
 ///   frame boundary so future appends remain clean.
 /// - Use `open_strict(path)` to fail with `corrupt` instead of truncating a torn tail.
+/// - Defaults bound the WAL to 256 MiB and 1,000,000 frames. Override both on open.
+/// - Batch validation is atomic. I/O failure rolls back the append. Failed rollback requires reopening the database.
+/// - A process crash during a batch can still recover a complete frame prefix.
+/// - Use one writer per WAL path. The database does not lock files across processes.
 
 import std/bytes
 import std/fs
@@ -28,6 +32,10 @@ const OP_PUT byte = 1
 const OP_DEL byte = 2
 const MAX_KEY_LEN uint = 1_048_576
 const MAX_VAL_LEN uint = 67_108_864
+/// Default maximum WAL length, including its header and all retained frames.
+const DEFAULT_MAX_WAL_BYTES uint = 268_435_456
+/// Default maximum number of retained WAL frames, including overwritten values and tombstones.
+const DEFAULT_MAX_RECORDS uint = 1_000_000
 
 const _HEADER_LEN uint = 9
 const _FRAME_OVERHEAD uint = 13
@@ -48,7 +56,7 @@ struct _Slot:
 
 _Slot.close() uses alloc { key.close(); val.close(); hash = 0; wal_size = 0; alive = false }
 
-/// Persistent torn-tail-tolerant key-value database.
+/// Persistent key-value database. Use one writer per WAL path, including other processes. No interprocess lock is acquired.
 struct Db:
  path str.Buf
  wal fs.File
@@ -56,8 +64,10 @@ struct Db:
  buckets, free_slots vec.Vec<uint>
  wbuf str.Buf
  live_count, bucket_fill, wal_bytes, dead_bytes, recovered_frames, truncated_tail_bytes, h0, h1 uint
+ _records, _max_bytes, _max_records uint
 
 Db._hash_key(k str) uint: map.siphash13(h0, h1, k)
+Db._close_wal() uses io: wal.close()
 
 _validate_key(k str)!KvErr { if k.len == 0: fail badkey; if k.len > MAX_KEY_LEN: fail toolarge }
 _validate_kv(k, v str)!KvErr { _validate_key(k)?; if v.len > MAX_VAL_LEN: fail toolarge }
@@ -140,7 +150,7 @@ Db._remove_bucket(k str, h uint) ?uint:
 
 Db._apply_put(k, v str, frame_sz uint) uses alloc:
  h = _hash_key(k)
- wal_bytes += frame_sz
+ wal_bytes += frame_sz; _records++
  if si = _find_slot(k, h):
   if si < slots.len:
    p = &slots[si]; old_sz = p.wal_size
@@ -160,7 +170,7 @@ Db._apply_put(k, v str, frame_sz uint) uses alloc:
 
 Db._apply_del(k str, frame_sz uint) bool uses alloc:
  h = _hash_key(k)
- wal_bytes += frame_sz
+ wal_bytes += frame_sz; _records++
  si = _remove_bucket(k, h) else { dead_bytes += frame_sz; return false }
  if si < slots.len:
   old_sz = slots[si].wal_size
@@ -171,12 +181,12 @@ Db._apply_del(k str, frame_sz uint) bool uses alloc:
  true
 
 _init_empty_wal(path str) fs.File!KvErr uses io:
- f = fs.create(path) !open: fail io
+ f = fs.create_excl(path) !open: fail io
  f.write_all(MAGIC) !write: fail io
  f.close()
  fs.open_append(path) !open: fail io
 
-_new_db(path str, wal fs.File) Db uses alloc io:
+_new_db(path str, wal fs.File, max_bytes, max_records uint) Db uses alloc io:
  rb byte[16]; h0 uint = 0; h1 uint = 0
  ok = true; rand.fill_random(rb[..]) !_: ok = false
  if ok { h0 = bytes.read_u64_le(rb[..], 0); h1 = bytes.read_u64_le(rb[..], 8) }
@@ -184,20 +194,26 @@ _new_db(path str, wal fs.File) Db uses alloc io:
  Db{
   path = str.buf_from(path), =wal,
   slots = vec.new<_Slot>(), buckets = vec.new<uint>(), free_slots = vec.new<uint>(),
-  wbuf = str.buf_with_cap(256), wal_bytes = MAGIC.len, =h0, =h1
+  wbuf = str.buf_with_cap(256), wal_bytes = MAGIC.len, =h0, =h1, _max_bytes=max_bytes, _max_records=max_records
  }
 
-_open_impl(path str, strict bool) Db!KvErr uses alloc io:
+_open_impl(path str, strict bool, max_bytes, max_records uint) Db!KvErr uses alloc io:
+ if max_bytes<MAGIC.len: fail toolarge
  if path.len == 0: fail io
  pk = fs.path_kind(path)
  if pk == fs.PK_DIR || pk == fs.PK_OTHER: fail io
- if pk == fs.PK_MISSING { wal = _init_empty_wal(path)?; return _new_db(path, wal) }
- raw = fs.read_buf(path) !open: fail io !read: fail io
- if raw.len == 0 { if strict: fail corrupt; wal = _init_empty_wal(path)?; return _new_db(path, wal) }
+ if pk == fs.PK_MISSING { wal = _init_empty_wal(path)?; return _new_db(path, wal, max_bytes, max_records) }
+ wal=fs.open_rw(path) !open: fail io
+ raw = wal.read_limit(max_bytes) !limit: fail toolarge !read: fail io
+ if raw.len == 0:
+  if strict: fail corrupt
+  wal.write_all(MAGIC) !write: fail io
+  wal.close()
+  append=fs.open_append(path) !open: fail io
+  return _new_db(path,append,max_bytes,max_records)
  data = raw[..]
  if data.len < MAGIC.len || (data[..8] as str) != MAGIC: fail badmagic
- wal = fs.open_append(path) !open: fail io
- db = _new_db(path, wal)
+ db = _new_db(path, wal, max_bytes, max_records)
  pos = MAGIC.len
  while pos < data.len:
   rem = data.len - pos
@@ -213,6 +229,7 @@ _open_impl(path str, strict bool) Db!KvErr uses alloc io:
   want_crc = bytes.read_u32_le(data, body_end)
   got_crc = if pos <= body_end && body_end <= data.len: bytes.crc32_bytes(data[pos..body_end]) as uint else: want_crc ^ 1
   if got_crc != want_crc: break
+  if db._records>=max_records: fail toolarge
   ks = pos + _HEADER_LEN; ke = ks + klen; ve = ke + vlen
   if ke <= data.len && ve <= data.len:
    k = data[ks..ke] as str
@@ -223,17 +240,25 @@ _open_impl(path str, strict bool) Db!KvErr uses alloc io:
  if tail > 0:
   if strict: fail corrupt
   db.truncated_tail_bytes = tail
-  clean = if pos <= data.len: data[..pos] as str else: MAGIC
-  fs.write_atomic_ex(path, clean, 0o644, false) !_: fail io
-  nf = fs.open_append(path) !open: fail io
-  db.wal.close(); db.wal = nf
+  db.wal.truncate(pos) !io: fail io
+ db._close_wal()
+ db.wal=fs.open_append(path) !open: fail io
  db
 
-/// Opens (or creates) a WAL database at `path`, truncating any torn tail frame.
-open(path str) Db!KvErr uses alloc io: _open_impl(path, false)?
+/// Opens a WAL, truncating torn tails. New files request mode 0600. Byte/frame caps apply to recovery and future writes, returning `toolarge` without changing the file.
+open(path str,max_bytes uint=DEFAULT_MAX_WAL_BYTES,max_records uint=DEFAULT_MAX_RECORDS) Db!KvErr uses alloc io: _open_impl(path,false,max_bytes,max_records)?
 
-/// Opens (or creates) a WAL database at `path`, failing with `corrupt` on any torn/corrupt tail.
-open_strict(path str) Db!KvErr uses alloc io: _open_impl(path, true)?
+/// Opens with the same byte/frame caps as `open`, returning `corrupt` for any torn tail.
+open_strict(path str,max_bytes uint=DEFAULT_MAX_WAL_BYTES,max_records uint=DEFAULT_MAX_RECORDS) Db!KvErr uses alloc io: _open_impl(path,true,max_bytes,max_records)?
+
+Db._check_append(n, records uint)!KvErr:
+ if !wal.open: fail io
+ if wal_bytes>_max_bytes||n>_max_bytes-wal_bytes||_records>_max_records||records>_max_records-_records: fail toolarge
+
+Db._append()!KvErr uses io:
+ wal.write_all(wbuf.as_str()) !write:
+  wal.truncate(wal_bytes) !io: _close_wal()
+  fail io
 
 /// Returns the borrowed value for `k`, or `none` if absent (O(1), zero allocation).
 Db.get(k str) ?str:
@@ -253,8 +278,9 @@ Db.stats() Stats:
 /// Inserts or updates `k -> v`, appending a CRC-32 framed `PUT` record to the WAL.
 Db.put(k, v str)!KvErr uses alloc io:
  _validate_kv(k, v)?
+ _check_append(_FRAME_OVERHEAD+k.len+v.len,1)?
  wbuf.clear(); _encode_frame(&wbuf, OP_PUT, k, v)
- wal.write_all(wbuf.as_str()) !write: fail io
+ _append()?
  _apply_put(k, v, wbuf.len)
 
 /// Deletes `k` if present, appending a CRC-32 framed `DEL` tombstone to the WAL.
@@ -262,11 +288,12 @@ Db.put(k, v str)!KvErr uses alloc io:
 Db.del(k str) bool!KvErr uses alloc io:
  _validate_key(k)?
  if !has(k): return false
+ _check_append(_FRAME_OVERHEAD+k.len,1)?
  wbuf.clear(); _encode_frame(&wbuf, OP_DEL, k, "")
- wal.write_all(wbuf.as_str()) !write: fail io
+ _append()?
  _apply_del(k, wbuf.len)
 
-/// Atomically validates and appends all `(keys[i], vals[i])` pairs in a single WAL write.
+/// Validates all pairs before appending. I/O errors attempt rollback and close the WAL if rollback fails. Process crashes may recover a complete frame prefix.
 Db.put_batch(keys, vals const []str)!KvErr uses alloc io:
  if keys.len != vals.len: fail badkey
  if keys.len == 0: return
@@ -274,17 +301,24 @@ Db.put_batch(keys, vals const []str)!KvErr uses alloc io:
  for i..keys.len:
   k = keys[i]; v = vals[i]
   _validate_kv(k, v)?
-  total_need += _FRAME_OVERHEAD + k.len + v.len
+  need=_FRAME_OVERHEAD+k.len+v.len
+  if total_need>_max_bytes||need>_max_bytes-total_need: fail toolarge
+  total_need+=need
+ _check_append(total_need,keys.len)?
  wbuf.clear(); wbuf.reserve(total_need)
  for i..keys.len: _encode_frame(&wbuf, OP_PUT, keys[i], vals[i])
- wal.write_all(wbuf.as_str()) !write: fail io
+ _append()?
  if buckets.len == 0 || (bucket_fill + keys.len) * 4 >= buckets.len * 3:
   _rehash((live_count + keys.len) * 2)
  if free_slots.len < keys.len: slots.reserve(keys.len - free_slots.len)
  for i..keys.len: _apply_put(keys[i], vals[i], _FRAME_OVERHEAD + keys[i].len + vals[i].len)
 
-/// Compacts the WAL by atomically rewriting only live entries and reclaiming dead slots.
+/// Compacts with ordinary permission bits subject to umask. Mode 000 is rejected until the runtime accepts explicit zero modes.
+/// Publish/reopen failure closes the WAL until the database is reopened.
 Db.compact()!KvErr uses alloc io:
+ if !wal.open: fail io
+ mode=wal.stat() !io: fail io
+ if mode.mode&0o777==0: fail io
  est = if wal_bytes >= dead_bytes: wal_bytes - dead_bytes else: MAGIC.len
  out = str.buf_with_cap(est); out.push(MAGIC)
  for si..slots.len:
@@ -292,9 +326,10 @@ Db.compact()!KvErr uses alloc io:
   p = &slots[si]
   if !p.alive: continue
   _encode_frame(&out, OP_PUT, p.key.as_str(), p.val.as_str())
- fs.write_atomic_ex(path.as_str(), out.as_str(), 0o644, false) !_: fail io
+ _close_wal()
+ fs.write_atomic_ex(path.as_str(), out.as_str(), mode.mode&0o777, false) !_: fail io
  nf = fs.open_append(path.as_str()) !open: fail io
- wal.close(); wal = nf
+ wal.close(); wal=nf
  if free_slots.len > 0:
   ns = vec.with_cap<_Slot>(live_count)
   for si..slots.len:
@@ -303,7 +338,7 @@ Db.compact()!KvErr uses alloc io:
    if !p.alive: continue
    ns.push(_Slot{key = str.buf_from(p.key.as_str()), val = str.buf_from(p.val.as_str()), hash = p.hash, wal_size = p.wal_size, alive = true})
   slots.close(); slots = ns; free_slots.clear(); buckets.clear(); _rehash(16)
- wal_bytes = out.len; dead_bytes = 0; truncated_tail_bytes = 0
+ wal_bytes = out.len; _records=live_count; dead_bytes = 0; truncated_tail_bytes = 0
 
 /// Appends all live keys starting with `pfx` into `out` in lexicographic order.
 Db.keys_with_prefix(pfx str, out *vec.Vec<str.Buf>) uses alloc:
@@ -416,3 +451,37 @@ test "kv wal put/get/del/batch/prefix/compact and crash recovery":
   got_mm = false; de.put_batch(m1, m2) !badkey { got_mm = true } !_ { assert(false) }; assert(got_mm)
   big_k = str.repeat("k", MAX_KEY_LEN + 1)
   got_tl = false; de.put(big_k.as_str(), "v") !toolarge { got_tl = true } !_ { assert(false) }; assert(got_tl)
+
+test "kv WAL caps preserve state and compaction releases frame budget":
+ td=fs.temp_dir_new("qq_kv_caps_")?
+ defer _=fs.remove_all(td.as_str())
+ p=f"{td.as_str()}/cap.wal"
+ d=open(p.as_str(),23,1)?
+ d.put("a","v")?
+ saved=fs.read_buf(p.as_str())?
+ limited=false; d.put("b","w") !toolarge { limited=true } !_ { assert(false) }
+ assert(limited&&d.len()==1&&!d.has("b"))
+ limited=false; _=d.del("a") !toolarge { limited=true; false } !_ { assert(false); false }
+ assert(limited&&d.has("a"))
+ limited=false; d.put_batch(["a"],["x"]) !toolarge { limited=true } !_ { assert(false) }
+ assert(limited&&(d.get("a")??"")=="v"&&fs.read_buf(p.as_str())?.as_str()==saved.as_str())
+ d.close()
+ exact=open_strict(p.as_str(),23,1)?; assert(exact.len()==1); exact.close()
+ for caps in [[22 as uint,1],[23,0]]:
+  limited=false
+  rejected=open(p.as_str(),caps[0],caps[1]) !toolarge { limited=true; Db{} } !_ { assert(false); Db{} }
+  assert(limited&&fs.read_buf(p.as_str())?.as_str()==saved.as_str())
+ empty=f"{td.as_str()}/empty.wal"
+ z=open(empty.as_str(),8,0)?; assert(z.len()==0)
+ limited=false; z.put("a","v") !toolarge { limited=true } !_ { assert(false) }
+ assert(limited&&fs.size(empty.as_str())?==8); z.close()
+ absent=f"{td.as_str()}/absent.wal"
+ limited=false
+ rejected=open(absent.as_str(),7,0) !toolarge { limited=true; Db{} } !_ { assert(false); Db{} }
+ assert(limited&&!fs.exists(absent.as_str()))
+ again=open(p.as_str(),128,3)?
+ again.put("a","w")?; again.put("a","x")?
+ limited=false; again.put("a","y") !toolarge { limited=true } !_ { assert(false) }
+ assert(limited)
+ again.compact()?; again.put("a","y")?; again.close()
+ after=open_strict(p.as_str(),128,3)?; assert((after.get("a")??"")=="y"&&after.stats().recovered_frames==2)

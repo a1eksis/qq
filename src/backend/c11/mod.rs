@@ -1,4 +1,5 @@
 mod analyze;
+mod crc32;
 mod emit;
 mod fs_at;
 mod link;
@@ -33,6 +34,7 @@ pub(crate) struct Used {
     rodata: bool,
     globals: bool,
     has_capture: bool,
+    has_crc32_str: bool,
     externs: BTreeSet<u32>,
 }
 
@@ -103,6 +105,7 @@ fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
         }
     }
     u.has_capture = rt_proc::has_capture_proc(prog, live);
+    u.has_crc32_str = crc32::has_std_bytes_crc32_str(prog, live);
     u.floats |= u.has(RuntimeFn::PrintF);
     u.has_trap |= u.any(&[RuntimeFn::Alloc, RuntimeFn::Realloc, RuntimeFn::RunProc, RuntimeFn::MutexNew, RuntimeFn::CondNew, RuntimeFn::HashSeed]) || u.need_cstr();
     u
@@ -172,7 +175,9 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         (u.has_capture || u.any(&[TcpConnect, PollFds]), "#include <poll.h>\n"),
         (u.has(WriteFd) && !u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#ifndef __APPLE__\n#include <sys/socket.h>\n#endif\n"),
         (u.any(&[SysRandom, HashSeed]), "#ifndef _WIN32\n#include <sys/random.h>\n#endif\n"),
-        (u.has(Sha256Block), "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#ifdef QQ_X64_SHANI\n#include <immintrin.h>\n#endif\n#endif\n"),
+        (u.has(Sha256Block), "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n"),
+        (u.has_crc32_str, "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n"),
+        (u.has(Sha256Block) || u.has_crc32_str, "#if defined(QQ_X64_SHANI) || defined(QQ_X64_PCLMUL)\n#include <immintrin.h>\n#endif\n"),
     ];
     let need_posix = posix.iter().any(|&(c, _)| c);
     if need_posix {

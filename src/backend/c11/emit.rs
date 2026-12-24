@@ -51,6 +51,7 @@ pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: 
     let sk = if fpp.first() == Some(&false) { super::rt::std_sqrt_kind(prog, f) } else { 0 };
     emit_sig(s, prog, f, fpp);
     s.push_str("{\n");
+    if fpp.first() == Some(&false) && super::crc32::is_std_bytes_crc32_str(f) { super::crc32::emit_pclmul_guard(s, f.params[0], f.params[1], fpp[1]); }
     if sk != 0 {
         s.push_str("#if defined(__GNUC__) || defined(__clang__)\n ");
         if sk == 2 {

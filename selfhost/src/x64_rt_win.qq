@@ -46,8 +46,8 @@ _emit_chkstk(a *Asm) uint:
  a.jmp_r(R10)
  p
 
-emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_cap, need_fs_at bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
- rpos = vec.filled<uint>(RT_COUNT + 1, ast.NO)
+emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_cap, need_fs_at, need_crc_str bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
+ rpos = vec.filled<uint>(RT_COUNT + 2, ast.NO)
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
  need_meta = need_fs_at || rt_bit(used, RT_STAT) || rt_bit(used, RT_REALPATH)
  need_path = need_meta || rt_bit(used, RT_TCP_LISTEN) || rt_bit(used, RT_TCP_CONN) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_READ_DIR)
@@ -63,6 +63,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  hs_off = if need_env: env_off + 8 else: env_off
  need_sha = rt_bit(used, RT_SHA256_BLOCK)
  sha_off = if need_hs: hs_off + 32 else: hs_off
+ crc_off = if need_sha: sha_off + 8 else: sha_off
  // Reserve cleanup before emitting the failure path, ahead of socket thunks.
  for id in RT_TCP_LISTEN..(RT_POLL + 1):
   if rt_bit(used, id) { _= intern_imp(ws, "WSACleanup"); break }
@@ -129,7 +130,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a, bc)
  if need_sha: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, true, sha_off)
  if need_fs_at: rpos[RT_FS_AT] = x64_win_fs.emit_fs_at(a, imps, nofollow_meta_pos)
- x64_crc.emit_crc32_thunks(a, ro, used, &rpos)
+ x64_crc.emit_crc32_thunks(a, ro, used, &rpos, need_crc_str, true, crc_off)
  if need_sync_new:
   sn = _emit_sync_new(a, alloc_pos)
   if rt_bit(used, RT_MU_NEW): rpos[RT_MU_NEW] = sn
@@ -145,7 +146,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a, imps)
  for id..64:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
- used_sz = if need_sha: sha_off + 8 else: sha_off
+ used_sz = if need_crc_str: crc_off + 8 else: crc_off
  dsz = pool.align_u(if used_sz < 16: 16 else: used_sz, 16)
  // Windows startup receives a code offset in the shared entry field.
  RtOut{argc_off=init_pos data_sz=dsz chkstk_pos=chkstk_pos rt_pos=rpos err=""}

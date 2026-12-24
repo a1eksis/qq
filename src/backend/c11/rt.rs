@@ -348,6 +348,7 @@ fn emit_crc32_helper(s: &mut String, u: &Used) {
 fn emit_isa_helpers(s: &mut String, u: &Used) {
     use RuntimeFn::*;
     if u.any(&[Crc32U8, Crc32U32, Crc32U64]) { emit_crc32_helper(s, u); }
+    if u.has_crc32_str { super::crc32::emit_pclmul_helper(s); }
     if u.any(&[Popcnt, Clz, Ctz, Bswap32, Bswap64]) {
         s.push_str(
             "#if defined(__GNUC__) || defined(__clang__)\n\

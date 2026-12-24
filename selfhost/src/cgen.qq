@@ -8,7 +8,7 @@ struct CGen:
  tmp, cur_fn, bi, bi_hi uint
  jumps cloop.Targets
  frame cframe.Storage
- release, unchecked, trace, debug, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, need_capture bool
+ release, unchecked, trace, debug, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, need_capture, need_crc32_str bool
  clean Vec<Cleanup>
  ctys Vec<str>
  callbacks Vec<uint>
@@ -148,7 +148,7 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trac
  for _i..sm.tys.len: ctys.push("")
  callbacks = vec.new<uint>()
  r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none)
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug need_capture=cgen_proc.has_capture_proc(sm, &r) clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug need_capture=cgen_proc.has_capture_proc(sm, &r) need_crc32_str=cgen_isa.has_crc32_str(sm, &r) clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  _scan_used(&g, is_test)
  if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
  elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
@@ -454,6 +454,7 @@ _emit_fn_defs(g *CGen, r *reach.Reach):
   _emit_fn_sig(g, i); w(g, " {\n")
   if g.need_capture && cgen_proc.is_capture_proc(g.sm, &g.sm.fns[i]):
    w(g, "return qq_capture_proc(qqv_0,qqv_1,qqv_2,qqv_3,qqv_4);\n}\n"); continue
+  if g.need_crc32_str && cgen_isa.is_std_bytes_crc32_str(g.sm, &g.sm.fns[i]): cgen_isa.emit_crc32_pclmul_guard(g)
   btop = g.out.len; g.clos_lids.len = 0
   cbody.emit_fn_body(g, i); cframe.splice(g, btop); w(g, "}\n")
 

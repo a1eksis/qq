@@ -188,13 +188,14 @@ emit_start(a *Asm, main_pos, argc_off uint) uint uses alloc:
  a.mov_rr(RDI, RAX); sys(a, _SYS_EXIT_GROUP); a.ud2()
  p
 
-emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap bool, ro *Buf) RtOut uses alloc mem:
- rpos = vec.filled<uint>(RT_COUNT + 1, ast.NO)
+emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_str bool, ro *Buf) RtOut uses alloc mem:
+ rpos = vec.filled<uint>(RT_COUNT + 2, ast.NO)
  argc_off = pool.align_u(glob_sz, 16)
  hs_off = if need_hs: pool.align_u(argc_off + 16, 8) else: 0
  need_sha = rt_bit(used, RT_SHA256_BLOCK)
  sha_off = if need_hs: hs_off + 32 else: argc_off + 16
- heap_base = if need_sha: sha_off + 8 else: sha_off
+ crc_off = if need_sha: sha_off + 8 else: sha_off
+ heap_base = if need_crc_str: crc_off + 8 else: crc_off
  need_cstr = rt_bit(used, RT_STAT) || rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR) || rt_bit(used, RT_READ_DIR) || rt_bit(used, RT_REALPATH)
  need_realloc = need_cap || rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR)
  need_alloc = need_cap || rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_ALLOC) || need_realloc || rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
@@ -262,7 +263,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap bool, ro *B
  if rt_bit(used, RT_STR_EQ): rpos[RT_STR_EQ] = emit_str_eq(a, false)
  if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
  if need_sha: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, false, sha_off)
- x64_crc.emit_crc32_thunks(a, ro, used, &rpos)
+ x64_crc.emit_crc32_thunks(a, ro, used, &rpos, need_crc_str, false, crc_off)
  for id..64:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-linux does not support requested runtime op")
  data_sz = if need_heap: heap_off + (if has_threads: x64_linux_alloc.HEAP_SZ else: x64_linux_alloc.BINS_SZ) else: heap_base

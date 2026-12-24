@@ -1,5 +1,6 @@
-/// Baseline x86-64 IEEE 802.3 CRC-32 (`0xedb88320`) table-driven thunks (SysV, Win64, Raw).
-/// Private ABI: inputs `RCX = crc (u32)`, `RDX = data (u8/u32/u64)`, output `RAX = new crc (u32)`.
+/// Baseline x86-64 IEEE 802.3 CRC-32 (`0xedb88320`) table-driven thunks (SysV, Win64, Raw)
+/// plus CPUID-guarded hardware PCLMULQDQ (`std/bytes._crc32_str`) thunk for Linux ELF64 & Win64 PE32+.
+/// Private ABI for `RT_CRC32_{8,32,64}`: inputs `RCX = crc (u32)`, `RDX = data`, output `RAX = new crc (u32)`.
 /// Clobbers ONLY `RAX, RCX, RDX, R10, R11` (preserves `RDI, RSI, R8, R9` and all callee-saved regs).
 
 import x64_asm.*
@@ -35,12 +36,163 @@ _emit_slice4(a *Asm) uses alloc:
  a.shr32_i(RAX, 8)
  a.load_idx(R10, R11, RAX, 2, 0, 4); a.xor32(RCX, R10)
 
-emit_crc32_thunks(a *Asm, ro *Buf, used uint, rpos *Vec<uint>) uses alloc mem:
+_xrex(a *Asm, r, x, b uint) uses alloc:
+ v = (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
+ if v != 0: a.u8(0x40 | v)
+
+_xmodrm(a *Asm, md, reg, rm uint) uses alloc: a.u8((md << 6) | ((reg & 7) << 3) | (rm & 7))
+
+_xmem(a *Asm, reg, base uint, disp int) uses alloc:
+ b3 = base & 7
+ if disp == 0 && b3 != 5 { _xmodrm(a, 0, reg, base); if b3 == 4: a.u8(0x24) }
+ elif disp >= (0 - 128) && disp <= 127 { _xmodrm(a, 1, reg, base); if b3 == 4: a.u8(0x24); a.u8(disp as uint) }
+ else { _xmodrm(a, 2, reg, base); if b3 == 4: a.u8(0x24); a.u32(disp as uint) }
+
+_cpuid(a *Asm) uses alloc { a.u8(0x0f); a.u8(0xa2) }
+_movd_xr(a *Asm, xd, rs uint) uses alloc { a.u8(0x66); _xrex(a, xd, 0, rs); a.u8(0x0f); a.u8(0x6e); _xmodrm(a, 3, xd, rs) }
+_movdqu_ld(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0xf3); _xrex(a, xd, 0, base); a.u8(0x0f); a.u8(0x6f); _xmem(a, xd, base, disp) }
+_movdqa_ld(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0x66); _xrex(a, xd, 0, base); a.u8(0x0f); a.u8(0x6f); _xmem(a, xd, base, disp) }
+_movdqa_rr(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x6f); _xmodrm(a, 3, d, s) }
+_pxor_rr(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0xef); _xmodrm(a, 3, d, s) }
+_pand_rr(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0xdb); _xmodrm(a, 3, d, s) }
+_psrldq(a *Asm, d, imm uint) uses alloc { a.u8(0x66); _xrex(a, 0, 0, d); a.u8(0x0f); a.u8(0x73); _xmodrm(a, 3, 3, d); a.u8(imm) }
+_pclmul(a *Asm, d, s, imm uint) uses alloc { a.u8(0x66); _xrex(a, d, 0, s); a.u8(0x0f); a.u8(0x3a); a.u8(0x44); _xmodrm(a, 3, d, s); a.u8(imm) }
+_pextrd(a *Asm, rd, xs, imm uint) uses alloc { a.u8(0x66); _xrex(a, xs, 0, rd); a.u8(0x0f); a.u8(0x3a); a.u8(0x16); _xmodrm(a, 3, xs, rd); a.u8(imm) }
+
+_put64(ro *Buf, v uint) uses alloc { a64_asm.put32(ro, v & 0xffffffff); a64_asm.put32(ro, v >> 32) }
+
+_emit_pclmul_consts(ro *Buf) uint uses alloc:
+ while (ro.len & 15) != 0: ro.push_byte(0)
+ off = ro.len
+ // +0: k12 = {k1 (512+32), k2 (512-32)}
+ _put64(ro, 0x154442bd4); _put64(ro, 0x1c6e41596)
+ // +16: k34 = {k3 (128+32), k4 (128-32)}
+ _put64(ro, 0x1751997d0); _put64(ro, 0x0ccaa009e)
+ // +32: k5_m32 = {k5 (64), mask32 = 0xffffffff}
+ _put64(ro, 0x163cd6124); _put64(ro, 0xffffffff)
+ // +48: mu_p = {mu, P'}
+ _put64(ro, 0x1f7011641); _put64(ro, 0x1db710641)
+ // +64: mask32_lo = {0xffffffff, 0}
+ _put64(ro, 0xffffffff); _put64(ro, 0)
+ off
+
+_fold_lane(a *Asm, lane, kreg, tmp uint) uses alloc:
+ // tmp = clmul(lane, kreg, 0x00), lane = clmul(lane, kreg, 0x11) ^ tmp
+ _movdqa_rr(a, tmp, lane)
+ _pclmul(a, tmp, kreg, 0x00)
+ _pclmul(a, lane, kreg, 0x11)
+ _pxor_rr(a, lane, tmp)
+
+/// Emits `std/bytes._crc32_str(crc uint, s str) uint` fast thunk with runtime CPUID PCLMULQDQ+SSE4.1 dispatch.
+/// ABI: SysV (`RDI = crc`, `RSI = *str`), Win64 (`RCX = crc`, `RDX = *str`), returns `RAX = uint32(crc)`.
+/// Frameless leaf using only volatile GPRs `{RAX, RCX, RDX, R8, R9, R10, R11}` and volatile `XMM0..XMM5`
+/// (preserves `RDI, RSI` on Win64 and all callee-saved registers on both ABIs).
+_emit_crc32_str(a *Asm, ro *Buf, is_win bool, crc_off, tab uint) uint uses alloc:
+ coff = _emit_pclmul_consts(ro)
+ p = a.pos()
+ a0 = if is_win: RCX else: RDI
+ a1 = if is_win: RDX else: RSI
+ // Load ptr -> R8, len -> R9, crc -> ECX.
+ a.load(R9, a1, 8, 8)
+ a.test_(R9, R9); j_nz = a.jcc_rel32(CC_NE)
+ a.mov_rr32(RAX, a0); a.ret_()
+ a.patch_here(j_nz)
+ a.load(R8, a1, 0, 8)
+ a.mov_rr32(RCX, a0); a.not32(RCX)
+ // Fast path requires len >= 64 and CPUID PCLMULQDQ+SSE4.1.
+ a.cmp_i(R9, 64); j_small = a.jcc_rel32(CC_B)
+ gp = a.lea_rip(R10); a.add_fix(FX_GLOB, gp, crc_off)
+ a.load(RAX, R10, 0, 4)
+ a.cmp_i(RAX, 2); j_pmul = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 1); j_sw = a.jcc_rel32(CC_E)
+ // One-time CPUID probe (idempotent 32-bit aligned store, preserves R8=ptr, R9=len, R10=&st, R11=c).
+ a.mov_rr32(R11, RCX)
+ a.push(RBX)
+ a.mov_ri64(RAX, 0); a.mov_ri64(RCX, 0); _cpuid(a)
+ a.cmp_i(RAX, 1); j_no1 = a.jcc_rel32(CC_B)
+ a.mov_ri64(RAX, 1); a.mov_ri64(RCX, 0); _cpuid(a)
+ a.and_i(RCX, 0x00080002); a.cmp_i(RCX, 0x00080002); j_no2 = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RAX, 2); j_st = a.jmp_rel32()
+ a.patch_here(j_no1); a.patch_here(j_no2)
+ a.mov_ri64(RAX, 1)
+ a.patch_here(j_st)
+ a.store(R10, 0, RAX, 4)
+ a.pop(RBX)
+ a.mov_rr32(RCX, R11)
+ a.cmp_i(RAX, 2); j_sw2 = a.jcc_rel32(CC_NE)
+
+ // PCLMULQDQ fast path (volatile XMM0..XMM5 only, R8=ptr, R9=len >= 64, ECX=c).
+ a.patch_here(j_pmul)
+ cp = a.lea_rip(R10); a.add_fix(FX_RO, cp, coff)
+ _movd_xr(a, 5, RCX)
+ _movdqu_ld(a, 0, R8, 0); _pxor_rr(a, 0, 5)
+ _movdqu_ld(a, 1, R8, 16)
+ _movdqu_ld(a, 2, R8, 32)
+ _movdqu_ld(a, 3, R8, 48)
+ a.add_i(R8, 64); a.sub_i(R9, 64)
+ a.cmp_i(R9, 64); j_lt64 = a.jcc_rel32(CC_B)
+ _movdqa_ld(a, 4, R10, 0) // k12
+ lp64 = a.pos()
+ _fold_lane(a, 0, 4, 5); _movdqu_ld(a, 5, R8, 0); _pxor_rr(a, 0, 5)
+ _fold_lane(a, 1, 4, 5); _movdqu_ld(a, 5, R8, 16); _pxor_rr(a, 1, 5)
+ _fold_lane(a, 2, 4, 5); _movdqu_ld(a, 5, R8, 32); _pxor_rr(a, 2, 5)
+ _fold_lane(a, 3, 4, 5); _movdqu_ld(a, 5, R8, 48); _pxor_rr(a, 3, 5)
+ a.add_i(R8, 64); a.sub_i(R9, 64)
+ a.cmp_i(R9, 64); a.jcc_pos(CC_AE, lp64)
+ a.patch_here(j_lt64)
+ // Fold 4 lanes -> xmm0 using k34.
+ _movdqa_ld(a, 4, R10, 16) // k34
+ _fold_lane(a, 0, 4, 5); _pxor_rr(a, 1, 0)
+ _fold_lane(a, 1, 4, 5); _pxor_rr(a, 2, 1)
+ _fold_lane(a, 2, 4, 5); _pxor_rr(a, 3, 2)
+ _movdqa_rr(a, 0, 3)
+ // Remaining 16B blocks.
+ a.cmp_i(R9, 16); j_lt16 = a.jcc_rel32(CC_B)
+ lp16 = a.pos()
+ _fold_lane(a, 0, 4, 5); _movdqu_ld(a, 5, R8, 0); _pxor_rr(a, 0, 5)
+ a.add_i(R8, 16); a.sub_i(R9, 16)
+ a.cmp_i(R9, 16); a.jcc_pos(CC_AE, lp16)
+ a.patch_here(j_lt16)
+ // 128 -> 64 fold: clmul(x0, k34, 0x10) ^ (x0 >> 64).
+ _movdqa_rr(a, 1, 0); _pclmul(a, 1, 4, 0x10); _psrldq(a, 0, 8); _pxor_rr(a, 0, 1)
+ // 96 -> 64 fold: clmul(x0 & mask32, k5, 0x00) ^ (x0 >> 32).
+ _movdqa_ld(a, 3, R10, 64) // mask32_lo
+ _movdqa_ld(a, 4, R10, 32) // k5_m32 (lo64 = k5)
+ _movdqa_rr(a, 1, 0); _pand_rr(a, 1, 3); _pclmul(a, 1, 4, 0x00); _psrldq(a, 0, 4); _pxor_rr(a, 0, 1)
+ // 64 -> 32 Barrett reduction: t = clmul(x0 & m32, mu, 0x00), t = clmul(t & m32, P', 0x10), c = extract(x0 ^ t, 1).
+ _movdqa_ld(a, 4, R10, 48) // mu_p = {mu, P'}
+ _movdqa_rr(a, 1, 0); _pand_rr(a, 1, 3); _pclmul(a, 1, 4, 0x00)
+ _pand_rr(a, 1, 3); _pclmul(a, 1, 4, 0x10)
+ _pxor_rr(a, 0, 1); _pextrd(a, RCX, 0, 1)
+
+ // Scalar / tail path (R8=ptr, R9=len, ECX=c): slice-by-4 for 4B chunks + T0 for 1B remainder.
+ a.patch_here(j_small); a.patch_here(j_sw); a.patch_here(j_sw2)
+ a.test_(R9, R9); j_done0 = a.jcc_rel32(CC_E)
+ tp = a.lea_rip(R11); a.add_fix(FX_RO, tp, tab)
+ a.cmp_i(R9, 4); j_lt4 = a.jcc_rel32(CC_B)
+ lp4 = a.pos()
+ a.load(RAX, R8, 0, 4); a.xor32(RAX, RCX)
+ _emit_slice4(a)
+ a.add_i(R8, 4); a.sub_i(R9, 4)
+ a.cmp_i(R9, 4); a.jcc_pos(CC_AE, lp4)
+ a.patch_here(j_lt4)
+ a.test_(R9, R9); j_done1 = a.jcc_rel32(CC_E)
+ lp1 = a.pos()
+ a.load(RDX, R8, 0, 1)
+ a.mov_rr32(RAX, RCX); a.xor32(RCX, RDX); a.movzx8(R10, RCX)
+ a.shr32_i(RAX, 8); a.load_idx(R10, R11, R10, 2, 0, 4)
+ a.xor32(RAX, R10); a.mov_rr32(RCX, RAX)
+ a.add_i(R8, 1); a.sub_i(R9, 1); a.jcc_pos(CC_NE, lp1)
+ a.patch_here(j_done0); a.patch_here(j_done1)
+ a.mov_rr32(RAX, RCX); a.not32(RAX); a.ret_()
+ p
+
+emit_crc32_thunks(a *Asm, ro *Buf, used uint, rpos *Vec<uint>, need_str bool = false, is_win bool = false, crc_off uint = ast.NO) uses alloc mem:
  u8 = (used & (1 << RT_CRC32_8)) != 0
  u32 = (used & (1 << RT_CRC32_32)) != 0
  u64 = (used & (1 << RT_CRC32_64)) != 0
- if !u8 && !u32 && !u64: return
- tab = _crc32_tab_off(ro, u32 || u64)
+ if !u8 && !u32 && !u64 && !need_str: return
+ tab = _crc32_tab_off(ro, u32 || u64 || need_str)
  if u8:
   rpos[RT_CRC32_8] = a.pos()
   p = a.lea_rip(R11); a.add_fix(FX_RO, p, tab)
@@ -61,3 +213,5 @@ emit_crc32_thunks(a *Asm, ro *Buf, used uint, rpos *Vec<uint>) uses alloc mem:
   a.shr_i(RDX, 32); a.mov_rr32(RAX, RCX); a.xor32(RAX, RDX)
   _emit_slice4(a)
   a.mov_rr32(RAX, RCX); a.ret_()
+ if need_str && crc_off != ast.NO:
+  rpos[RT_COUNT + 1] = _emit_crc32_str(a, ro, is_win, crc_off, tab)

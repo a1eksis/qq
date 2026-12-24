@@ -276,3 +276,54 @@ main() uint uses mem:
     let (_, b_el, _) = verify::eliminate_proven_traps(&mut pv);
     assert_eq!(b_el, 0, "sha256_block must invalidate/alias st in verifier");
 }
+
+#[test]
+fn bytes_crc32_pclmul_and_scalar_fallback() {
+    let src = "\
+import std/bytes
+
+ref_crc32(data const []byte, init word) word:
+ c = (init as uint) ^ 0xffffffff
+ for i..data.len:
+  c ^= data[i] as uint
+  for _..8: c = (c >> 1) ^ (if (c & 1) != 0: 0xedb88320 else: 0)
+ ((c ^ 0xffffffff) & 0xffffffff) as word
+
+main() uint:
+ buf byte[530]
+ for i..530: buf[i] = ((i * 73 + 29) & 255) as byte
+ inits word[4] = [0, 0x12345678, 0xffffffff, 0xdeadbeef]
+ for off in [0, 1, 7, 15]:
+  for ln in [0, 1, 7, 15, 16, 31, 63, 64, 65, 79, 80, 127, 128, 129, 255, 256, 257, 320]:
+   sl = buf[off..off + ln]
+   init = inits[(off + ln) & 3]
+   want = ref_crc32(sl, init)
+   if bytes.crc32_bytes(sl, init) != want || bytes.crc32(sl as str, init) != want: return 1
+ 0
+";
+    let dir = TempDir::new("bytes_crc32_src");
+    let main = dir.write("main.qq", src);
+    let (_, checked, _) = qq::cli::load_and_check_opts_std(&[main], CheckOpts::default(), Some(std::path::Path::new("std")))
+        .unwrap_or_else(|(sm, d)| panic!("load bytes_crc32: {}", d.render_json(&sm)));
+    let mut prog = qq::mir::lower(&checked, false);
+    qq::mir::optimize(&mut prog);
+    let entry = prog.main_fn.expect("main");
+    run_all_backends("bytes_crc32_pclmul", &prog, 0, None);
+
+    let c_src = c11::emit_c(&prog, Some(entry), true);
+    assert!(c_src.contains("QQ_X64_PCLMUL") && c_src.contains("_qq_crc32_pclmul") && c_src.contains("#include <immintrin.h>"));
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let dir = TempDir::new("crc32_scalar");
+        let cf = dir.write("crc32.c", &c_src);
+        let bf = dir.0.join("crc32_bin");
+        let st = std::process::Command::new("cc")
+            .args(["-O2", "-DQQ_CRC32_SCALAR", "-o", bf.to_str().unwrap(), cf.to_str().unwrap()])
+            .status()
+            .expect("cc");
+        assert!(st.success(), "scalar C11 crc32 compile failed");
+        let r = run_bin_reported(&bf, &[]).expect("run scalar crc32");
+        assert_eq!((r.trapped, r.value), (None, 0), "scalar C11 crc32 mismatch");
+    }
+}

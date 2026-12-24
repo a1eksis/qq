@@ -3,9 +3,7 @@ use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
 use super::*;
-
 const DANGLING_RETURN: &str = "cannot return a reference or view of local or temporary storage (dangling pointer)";
-
 impl Checker<'_> {
     pub(super) fn invalidation_msg(owner: &str, subject: Option<std::fmt::Arguments<'_>>) -> String {
         if owner.starts_with("__source$") {
@@ -18,13 +16,11 @@ impl Checker<'_> {
             format!("value is invalidated by 'defer'/'use' cleanup of '{owner}'")
         }
     }
-
     pub(super) fn emit_e130(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String, mutation: Option<Span>, view: Option<(&Arena, VarId)>) {
         if !sc.seen_e130.insert(key) { return; }
         let binding = view.and_then(|(arena, v)| self.view_site(arena, sc, v)); self.diags.error("E130", span, msg);
         let d = self.diags.items.last_mut().unwrap(); d.mutation = mutation; d.binding = binding;
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, projected: bool) -> bool {
         let (ret_pos, consume) = (dest == Dest::Return, dest.takes());
@@ -48,6 +44,17 @@ impl Checker<'_> {
                     }
                     if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                     st.alias.contains(&v) || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc))
+                } else if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) {
+                    if let Some(&v) = sc.cap_vids.get(*ci) {
+                        if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{n}'")); }
+                        else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{n}'")); }
+                        else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
+                            let msg = Self::invalidation_msg(sc.name_of(own), Some(format_args!("use of '{n}'")));
+                            self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, v)));
+                        }
+                    }
+                    if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
+                    false
                 } else {
                     let esc = self.read_with_field(arena, id, sc, st, projected);
                     if !st.intra.is_empty() && dest != Dest::Place && matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) { self.intra_check_read(arena, id, sc, st); }
@@ -126,7 +133,6 @@ impl Checker<'_> {
                 let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
                 let carries_ref = name == "ptr" || self.is_escape_expr_ty(id);
                 let skip_e130 = !carries_ref && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && self.can_skip_e130(arena, *base);
-                // A scalar field still reads a borrowed owning payload.
                 let be = if skip_e130 && let Some((v, _)) = self.extract_var_path(arena, *base, sc)
                     && !sc.match_owners.contains(&(v, true)) && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) {
                     let mut cur = *base;
@@ -223,7 +229,6 @@ impl Checker<'_> {
         }
         esc
     }
-
     #[allow(clippy::too_many_arguments)]
     fn safety_call(&mut self, arena: &Arena, id: ExprId, callee: ExprId, args: &[CallArg], span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         self.check_chan_send(self.expr_ty[id.0 as usize], span, sc);
@@ -293,7 +298,6 @@ impl Checker<'_> {
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, Dest::Read); }
         let ord = self.call_arg_order.get(&id).cloned();
         self.check_const_call_args(arena, callee, args, res.as_ref(), ord.as_deref(), sum, sc);
-        // A known indirect target has the same stores, mutations and closes as a direct call.
         let known = if matches!(res, None | Some(ExprRes::Local(_))) {
             self.known_fn(callee, args.len()).map(ExprRes::Fn)
         } else { None };
@@ -304,7 +308,6 @@ impl Checker<'_> {
             Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => wide || !sum.fn_stores_arg[f.0 as usize].is_empty(),
             _ => self.is_ty(callee, |t| matches!(t, Ty::Closure { .. }) || (args.len() > 1 && matches!(t, Ty::FnPtr { .. }))),
         };
-        // Only rows after self can pass its inputs to another argument.
         let extra_recv = match res.as_ref() {
             Some(ExprRes::IfaceCall { recv, .. }) => Some(*recv),
             Some(ExprRes::MethodCall { recv, func }) if wide || sum.fn_stores_arg[func.0 as usize].len() > 1 => Some(*recv),
@@ -398,7 +401,6 @@ impl Checker<'_> {
         }
         false
     }
-
     #[allow(clippy::too_many_arguments)]
     fn check_call_args(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<(ExprId, Option<VarId>, bool, bool, bool)>, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         if !sc.in_trust && !sc.fn_has_mem && let Some(vty) = self.map_entry_val(func)
@@ -413,11 +415,9 @@ impl Checker<'_> {
         self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(func), None, key, span);
         if args.len() > 1 && recv.is_none() { self.apply_setter(arena, id, func, sum, sc, st); }
         if recv.is_none() && arg_owns.len() > 1 { self.taint_mut_ptr_args(arena, id, func, None, args, ord, arg_escs, arg_owns, span, sum, sc, st); }
-        // Keep ordinary invalidation and escape checks, then install the pre-call value.
         if let Some(r) = rebind {
             st.bind(r.target, arg_escs[r.source], r.param, arg_owns[r.source].clone());
             self.bind_checked_value(arena, r.target, args[r.source].value, sum, sc, st);
-            // The setter wrote through its copy, leaving the caller's field intact.
             if let Some((w, slot)) = r.wrapper { sc.auto.wrapper_slots.insert(w, (slot, r.target)); }
         }
         let fm = sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize];
@@ -471,7 +471,6 @@ impl Checker<'_> {
         self.apply_call_intra(arena, id, func, recv.map(|r| r.0), args, ord, span, sum, sc, st);
         ret_esc
     }
-
     #[allow(clippy::too_many_arguments)]
     fn invalidate_mut_ptr_args(&mut self, arena: &Arena, id: ExprId, func: FnId, args: &[CallArg], ord: Option<&[usize]>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, key: u32) {
         for (ai, a) in args.iter().enumerate() {

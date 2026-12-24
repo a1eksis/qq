@@ -19,6 +19,25 @@ pub(in super::super) struct ClosureCapFlow {
 #[inline]
 pub(in super::super) fn cap_bit(ci: usize) -> u64 { 1u64 << ci.min(62) }
 
+fn remember_capture_edges(map: &mut FxMap<FnId, Vec<Vec<usize>>>, thunk: FnId, caps: &[Option<VarId>], edges: &FxMap<VarId, FxSet<VarId>>) {
+    let rows = map.entry(thunk).or_insert_with(|| vec![Vec::new(); caps.len()]);
+    if rows.len() < caps.len() { rows.resize_with(caps.len(), Vec::new); }
+    for (ci, src) in caps.iter().enumerate().filter_map(|(i, v)| v.map(|v| (i, v))) {
+        let Some(owners) = edges.get(&src) else { continue };
+        for owner in owners {
+            if let Some(oi) = caps.iter().position(|v| *v == Some(*owner)) && !rows[ci].contains(&oi) { rows[ci].push(oi); }
+        }
+    }
+}
+
+fn restore_capture_edges(edges: Option<&Vec<Vec<usize>>>, caps: &[VarId], dst: &mut FxMap<VarId, FxSet<VarId>>) {
+    let Some(edges) = edges else { return };
+    for (ci, owners) in edges.iter().enumerate() {
+        let Some(&cv) = caps.get(ci) else { continue };
+        for &oi in owners { if let Some(&ov) = caps.get(oi) { dst.entry(cv).or_default().insert(ov); } }
+    }
+}
+
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn compute_closure_cap_flows(
@@ -74,6 +93,14 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn safety_lambda(&mut self, arena: &Arena, id: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&id).cloned() else { return false };
+        // Capture the current view provenance in capture-index space. The
+        // thunk is checked separately and has no access to the outer State.
+        let mut cap_vids = Vec::with_capacity(captures.len());
+        for (cn, oci, is_s) in &captures {
+            cap_vids.push(if *is_s { sc.self_vid } else if let Some(oc) = *oci { sc.cap_vids.get(oc).copied() } else { sc.lookup(cn) });
+        }
+        remember_capture_edges(&mut self.closure_capture_arena, thunk, &cap_vids, &st.arena_borrows);
+        remember_capture_edges(&mut self.closure_capture_borrows, thunk, &cap_vids, &st.borrows);
         for (ci, (cn, outer, is_s)) in captures.iter().enumerate() {
             if !is_s && outer.is_none() && let Some(v) = sc.lookup(cn) {
                 // Captures share the local's address, including callbacks created before a split.
@@ -174,6 +201,11 @@ impl Checker<'_> {
             }
         }
         !captures.is_empty()
+    }
+
+    pub(super) fn restore_capture_edges(&self, fid: FnId, sc: &SCtx, st: &mut State) {
+        restore_capture_edges(self.closure_capture_borrows.get(&fid), &sc.cap_vids, &mut st.borrows);
+        restore_capture_edges(self.closure_capture_arena.get(&fid), &sc.cap_vids, &mut st.arena_borrows);
     }
 
     pub(in super::super) fn closure_mut_owners(&self, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> (FxSet<VarId>, FxSet<VarId>) {

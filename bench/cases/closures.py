@@ -14,6 +14,20 @@ Count.close() uses state: seen+=n
 """
 _IO_ERROR = ("closure performs undeclared effect(s): io",)
 
+# Keep Arena provenance precise when a closure has more than the 62-bit flow
+# mask can represent. The Arena owner is deliberately the final capture.
+_WIDE_ARENA_CAPS = "\n".join(f"  d{i}=0" for i in range(64))
+_WIDE_ARENA_SUM = " + ".join(["s.len", *(f"d{i}" for i in range(64))])
+_WIDE_ARENA_CAPTURE = (
+    "import std/mem\n"
+    "f() uses alloc:\n"
+    " ar=mem.arena_new(256)\n"
+    " if s=ar.dup(\"hello\"):\n"
+    f"{_WIDE_ARENA_CAPS}\n"
+    f"  c Fn() uint uses alloc = || {{ {_WIDE_ARENA_SUM}; ar.reset(); s.len }}\n"
+    "  _=c()\n"
+)
+
 def _io_limit(name, code, count=1):
     return Case(name, "cap", "check", "err:E105", _RECEIPT + code,
                 must_contain=_IO_ERROR, min_count=count, selfhost_strict=True)
@@ -391,6 +405,11 @@ f() uses alloc io:
  print_u(s[0])
 """,
         selfhost_strict=True,
+    ),
+    Case(
+        "w143_clos_wide_capture_arena_e130_err", "temporal", "check", "err:E130",
+        _WIDE_ARENA_CAPTURE,
+        must_contain=("use of 's' invalidated by mutation of 'ar'",), selfhost_strict=True,
     ),
     Case(
         "w64_clos_mut_wrapper_inval_e130_err", "temporal", "check", "err:E130",

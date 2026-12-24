@@ -5,7 +5,6 @@ lazy_expr(sc *SCtx, eid uint, st *State, dest byte) bool uses alloc mem io:
  bs = safety_defer.state_take_clone(sc, st); r = safety_expr(sc, eid, &bs, dest)
  if !bs.diverged: _=state_union_chg(st, &bs)
  safety_defer.state_put(sc, bs); r
-
 pkg safety_operand(sc *SCtx, id uint, st *State, later bool, transient bool=false) bool uses alloc mem io:
  sm = sc.sm
  if !later || !sc.sum.is_owning_expr(sm, id): return safety_expr(sc, id, st, drop_live.DEST_MOVE, false, transient)
@@ -15,12 +14,10 @@ pkg safety_operand(sc *SCtx, id uint, st *State, later bool, transient bool=fals
  if !st.diverged && sk != EK_NONE && sm.einfo[src].rk != RK_OPT_NONE && !(sk == EK_FSTR && sm.einfo[src].r3 != 0):
   sc.cleanups.push(Cleanup{kind=CK_PENDING cid=id bind_vid=NO sid=NO in_trust=sc.in_trust})
  r
-
 safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, transient bool=false) bool uses alloc mem io:
  r=_safety_expr(sc,id,st,dest,projected,transient)
  if sc.fc.indirect_close && id!=NO && !st.diverged && sc.dl.pend_seen.has(id): safety_pointee.check_temp(sc,st,id)
  r
-
 _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool) bool uses alloc mem io:
  if id == NO: return false
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
@@ -60,7 +57,17 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
     if r1 < sc.with_has.len && sc.with_has[r1] != 0:
      wr = sc.with_roots[r1]
      esc = wr.is_local_esc || (wr.vid != NO && wr.vid < st.flags.len && (st.flags[wr.vid] & FL_ALIAS) != 0)
-  elif rk == RK_CAPTURE || rk == RK_GLOBAL:
+  elif rk == RK_CAPTURE:
+   v = safety_arena.cap_vid(sc, ei.r1)
+   if v < st.flags.len:
+    fl = st.flags[v]; nm = ex.s
+    if (fl & FL_CLOSED) != 0: emit_e123(sc, id, ex.file, ex.line, ex.col, trust { pool.join3(&ctx.sp, "use of closed/freed variable '", nm, "'") })
+    elif (fl & FL_MOVED) != 0: emit_e123(sc, id, ex.file, ex.line, ex.col, trust { pool.join3(&ctx.sp, "use of moved owning value '", nm, "'") })
+    elif v < st.inv_own.len && st.inv_own[v].own != NO:
+     inv = st.inv_own[v]; msg = safety_names.invalidation_msg(sc, inv.reported, nm)
+     emit_e130(sc, id, ex.file, ex.line, ex.col, msg, inv.mutation, v)
+   if consume && sc.sum.is_move_ty(sm, ety) && !view_coerce.ret_owner_view(sc, id, ret_pos): safety.consume_place(sc, id, st)
+  elif rk == RK_GLOBAL:
    if consume && sc.sum.is_move_ty(sm, ety) && !view_coerce.ret_owner_view(sc, id, ret_pos): safety.consume_place(sc, id, st)
   if discard: drop_live.invalidate_temp(sc,st,id)
   if ret_pos: safety_projection.check_return(sc,st,id,esc)
@@ -206,7 +213,6 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
  if discard: drop_live.invalidate_temp(sc,st,id)
  if ret_pos: safety_projection.check_return(sc,st,id,esc)
  esc
-
 check_opt_try_place(sc *SCtx, id uint, walk bool) bool uses alloc mem io:
  cur = id
  while cur != NO:
@@ -219,7 +225,6 @@ check_opt_try_place(sc *SCtx, id uint, walk bool) bool uses alloc mem io:
   elif ex.kind == EK_CAST: cur = ex.b
   else: return false
  false
-
 can_skip_e130(sm *Sema, id uint) bool:
  cur = id; d = 0
  while cur != NO && cur < sm.ctx.exprs.len && d < 32:

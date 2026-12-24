@@ -1,8 +1,11 @@
 /// Memory-safety analysis driver: E122, E123, E130, E131, E132, E133, E134, E135, and frame-size E117.
 
-import ast.*; import safety_borrow.*; import safety_state.*; import safety_view.*
+import ast.*; import safety_borrow.*; import safety_state.*; import safety_store.*; import safety_view.*
 _run_safety(fc *chk.FnCtx, sum_addr, from, to uint, globals, verify, has_chan bool, recheck ?const *Vec<byte> = none) uses alloc mem io:
  sm=fc.sm; s=trust { sum_addr as *safety_sum.SafetySum }
+ if from == 0:
+  sm.closure_arena.clear()
+  sm.closure_borrow.clear()
  if sm.erased.sites.len!=0: erased.check_escape(sm,s,from)
  sp=pool.pool_new(); scratch=own_new(); sc=new_sctx(fc,s,&sp,&scratch); st=state_new(0)
  for gi..(if globals: sm.globals.len else: 0):
@@ -32,6 +35,15 @@ safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool) uses alloc 
  sc.born.reset_zeros(nloc); sc.const_views.reset_zeros(nloc); sc.var_ty.reset_zeros(nloc); sc.lseq = 0; sc.cloop = 0
  drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(st, nloc); fe = 0
  if has_r: sc.is_param[svid] = 2
+ for ci..f_cn:
+  cv = safety_arena.cap_vid(sc, ci); ct = sm.caps[sm.fns[fi].cap_s + ci].ty
+  safety_index.note_const_view(sc, cv, ct)
+  bmask = sm.closure_borrow.get((fi << 32) | ci) ?? 0
+  for oi..f_cn:
+   if (bmask & safety_store.cap_bit(oi)) != 0: safety_state.state_add_borrow(st, cv, safety_arena.cap_vid(sc, oi))
+  mask = sm.closure_arena.get((fi << 32) | ci) ?? 0
+  for oi..f_cn:
+   if (mask & safety_store.cap_bit(oi)) != 0: safety_state.state_add_arena(st, cv, safety_arena.cap_vid(sc, oi))
  for pi..f_pn:
   pty = sm.fparams[f_ps + pi].ty
   if pi < nloc:

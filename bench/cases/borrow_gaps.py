@@ -847,6 +847,26 @@ f(n uint) uint uses alloc:
  rows[0].inner.bytes[0] as uint
 """, selfhost_strict=True),
 
+    Case("arena_closure_reset_reuse_e130", "temporal", "check", "err:E130", """import std/mem
+f() uint uses alloc:
+ a=mem.arena_new(128)
+ s=a.dup("hello") ?? ""
+ cb=|| { a.reset(); t=a.dup("WORLD") ?? ""; s[0] as uint }
+ cb()
+main() uses io alloc: print_u(f())
+""", must_contain=("use of 's' invalidated by mutation of 'a'",), selfhost_strict=True),
+
+    # Closure thunks retain ordinary Buf-to-view provenance when the owner is
+    # grown before the captured view is read.
+    Case("closure_buf_view_grow_e130", "temporal", "check", "err:E130", """import std/str
+f() uint uses alloc:
+ b=str.buf_from("hello")
+ s=b.as_str()
+ cb=|| { b.clear(); for _..24: b.push("ZZZZZZZZZZZZZZZZ"); s[0] as uint }
+ cb()
+main() uses io alloc: print_u(f())
+""", must_contain=("use of 's' invalidated by mutation of 'b'",), selfhost_strict=True),
+
     # Slice copy overlap is rejected at safe call sites with a shared root.
     Case("copy_slice_overlap_same_root_e132", "temporal", "check", "err:E132", """import std/bytes
 main():

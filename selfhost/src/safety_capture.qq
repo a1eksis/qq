@@ -1,0 +1,27 @@
+/// Closure capture provenance retained for standalone thunk safety checks.
+import ast.*; import safety_state.*; import safety_store.*; import tys.*
+
+record_capture_edges(sm *Sema, sc *SCtx, st *State, thunk, cs, cn uint) uses alloc:
+ if cn == 0 || sc.fid == NO || sc.fid >= sm.fns.len: return
+ outer_cn = sm.fns[sc.fid].cap_n
+ if outer_cn != 0 && sc.nloc < outer_cn: return
+ use vids = vec.with_cap<uint>(cn)
+ for ci..cn:
+  cp = sm.caps[cs + ci]
+  v = if cp.is_self: sc.self_vid elif cp.outer_cap != NO && cp.outer_cap < outer_cn: sc.nloc - outer_cn + cp.outer_cap else: cp.outer_lid
+  vids.push(v)
+ for ci..cn:
+  src = vids[ci]
+  if src == NO: continue
+  for e in st.borrows:
+   if e.src != src: continue
+   for oi..cn:
+    if vids[oi] != e.own: continue
+    key = (thunk << 32) | ci; mask = sm.closure_borrow.get(key) ?? 0
+    sm.closure_borrow.set(key, mask | cap_bit(oi))
+  for e in st.arena:
+   if e.src != src: continue
+   for oi..cn:
+    if vids[oi] != e.own: continue
+    key = (thunk << 32) | ci; mask = sm.closure_arena.get(key) ?? 0
+    sm.closure_arena.set(key, mask | cap_bit(oi))

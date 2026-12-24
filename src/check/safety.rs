@@ -33,6 +33,7 @@ struct LoopParts<'b> {
 
 impl Checker<'_> {
     pub(super) fn check_safety(&mut self, arena: &Arena, start: usize, sum: SafetySummaries) -> bool {
+        if start == 0 { self.closure_capture_arena.clear(); self.closure_capture_borrows.clear(); }
         if !self.diags.has_errors() { self.check_erased_retention(&sum); }
         let mut seen = Vec::new();
         for gi in 0..if start == 0 { self.globals.len() } else { 0 } {
@@ -77,12 +78,14 @@ impl Checker<'_> {
                 sc.params.insert(sv, true);
             }
             if let Some(caps) = self.fn_captures.get(&self.fns[fi].id).cloned() {
-                for (ci, (cn, _, _)) in caps.iter().enumerate() {
+                for (ci, (cn, ct, _)) in caps.iter().enumerate() {
                     let cv = sc.intern_vid((u32::MAX - 1, ci as u32), cn);
                     sc.cap_vids.push(cv);
+                    sc.set_var_ty(cv, *ct);
                 }
             }
             let mut st = State::default();
+            self.restore_capture_edges(self.fns[fi].id, &sc, &mut st);
             let plist: Vec<(String, TyId)> = self.fns[fi].params.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
             for (pi, (pn, pt)) in plist.iter().enumerate() {
                 let pv = sc.def_var((0, pi as u32 + 1), pn);

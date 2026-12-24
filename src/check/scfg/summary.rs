@@ -17,6 +17,7 @@ pub(crate) struct FnSummary {
     pub mut_p: u64,
     pub scalar_mut: u64,
     pub close_p: u64,
+    pub reset_p: u64,
     pub glob_p: u64,
     pub glob_mut: u64,
     pub mut_self_fmask: u64,
@@ -38,6 +39,7 @@ pub(crate) struct StoreEdge {
     pub dst_path: u32,
     pub src_path: u32,
     pub borrow_src: bool,
+    pub arena_src: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +70,7 @@ fn merge(dst: &mut FnSummary, src: FnSummary) -> bool {
     dst.mut_p |= src.mut_p;
     dst.scalar_mut |= src.scalar_mut;
     dst.close_p |= src.close_p;
+    dst.reset_p |= src.reset_p;
     dst.glob_p |= src.glob_p;
     dst.glob_mut |= src.glob_mut;
     dst.mut_self_fmask |= src.mut_self_fmask;
@@ -87,6 +90,38 @@ fn is_arena_receiver(c: &Checked, sig: &crate::check::FnSig) -> bool {
     let Some(s) = c.types.structs.get(sid.0 as usize) else { return false };
     if s.name == "Pool" && c.program.modules.get(s.module).is_some_and(|m| m.name == "pool") { return true; }
     s.name == "Arena" && super::super::safety_util::std_short_name(&c.program.modules, s.module) == Some("mem")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VecOp { From, Filled, Slice, Item, Clear, Extend, Other }
+
+pub(super) fn vec_op(c: &Checked, sig: &crate::check::FnSig) -> VecOp {
+    if super::super::safety_util::std_short_name(&c.program.modules, sig.module) != Some("vec") { return VecOp::Other; }
+    match (sig.recv, sig.name.split('$').next().unwrap_or("")) {
+        (None, "from") if sig.params.len() == 1 => VecOp::From,
+        (None, "filled") if sig.params.len() == 2 => VecOp::Filled,
+        (Some(_), "as_slice" | "as_const_slice") => VecOp::Slice,
+        (Some(_), "get" | "last" | "pop" | "swap_remove") => VecOp::Item,
+        (Some(_), "clear") => VecOp::Clear,
+        (Some(_), "extend_slice") => VecOp::Extend,
+        _ => VecOp::Other,
+    }
+}
+
+// These constructors write through local storage, which has no parameter bit in the summary.
+fn constructor_return_mask(c: &Checked, facts: &super::Facts, sig: &crate::check::FnSig) -> u64 {
+    if sig.recv.is_some() { return 0; }
+    if sig.params.len() == 1 && facts.escape(sig.params[0].1)
+        && super::super::safety_util::std_short_name(&c.program.modules, sig.module) == Some("box")
+        && sig.name.split('$').next() == Some("new")
+        && super::super::safety::thread::box_elem(&c.types, &c.program.modules, sig.ret) == Some(sig.params[0].1) {
+        return 2;
+    }
+    match vec_op(c, sig) {
+        VecOp::From if matches!(c.types.get(sig.params[0].1), Ty::Slice { inner, .. } if facts.escape(*inner)) => 2,
+        VecOp::Filled if facts.escape(sig.params[1].1) => 4,
+        _ => 0,
+    }
 }
 
 pub(crate) fn resolved_call(c: &Checked, eid: u32) -> Option<&ExprRes> {
@@ -261,7 +296,15 @@ pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap, facts: &super::Facts
 
 fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Facts) -> Summary {
     let mut sum = Summary {
-        fns: c.fns.iter().map(|f| FnSummary { is_arena: is_arena_receiver(c, f), ..FnSummary::default() }).collect(),
+        fns: c.fns.iter().map(|f| {
+            let is_arena = is_arena_receiver(c, f);
+            FnSummary {
+                ret_b: constructor_return_mask(c, facts, f),
+                reset_p: u64::from(is_arena && matches!(f.name.as_str(), "reset" | "rewind")),
+                is_arena,
+                ..FnSummary::default()
+            }
+        }).collect(),
         iface: c.types.ifaces.iter().map(|i| vec![FnSummary::default(); i.methods.len()]).collect(),
         iface_has: c.types.ifaces.iter().map(|i| vec![false; i.methods.len()]).collect(),
         iface_stores: c.types.ifaces.iter().map(|i| vec![Vec::new(); i.methods.len()]).collect(),

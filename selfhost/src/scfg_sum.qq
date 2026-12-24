@@ -82,13 +82,7 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
    out=sum_join(out, _payload_masks(w, lf.val, ft))
   return out
  if k==EK_CALL: return _call_masks(w, eid)
- if k==EK_IF:
-  d=sm.ctx.ifs[ex.a]; _=_expr_masks(w, d.cond)
-  out=_stmts_scan(w, d.th_s, d.th_n, ei.ty)
-  for i..d.el_n:
-   el=sm.ctx.elifs[d.el_s+i]; _=_expr_masks(w, el.cond)
-   out=sum_join(out, _stmts_scan(w, el.b_s, el.b_n, ei.ty))
-  return sum_join(out, _stmts_scan(w, d.eb_s, d.eb_n, ei.ty))
+ if k==EK_IF: return _if_masks(w, ex.a, ei.ty)
  if k==EK_MATCH:
   _=_expr_masks(w, ex.a); out=SumMask{}
   for i..ex.c { ar=sm.ctx.arms[ex.b+i]; out=sum_join(out, _stmts_scan(w, ar.b_s, ar.b_n, ei.ty)) }
@@ -143,6 +137,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   w.cur.close_p|=tm; w.cur.mut_p|=tm
   return SumMask{}
  rm=recv.b | recv.a
+ if (cs.reset_p & 1)!=0: w.cur.reset_p|=rm
  if (cs.mut_p & 1)!=0:
   w.cur.mut_p|=rm; w.cur.glob_mut|=recv_glob
   if (rm&1)!=0:
@@ -189,6 +184,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   m=_payload_masks(w, av, exp_ty); au=m.b | m.a
   bit=if slot<63: 1<<slot else: 1<<63
   g=global_root_bit(sm, av)
+  if (cs.reset_p & bit)!=0: w.cur.reset_p|=au
   if (cs.mut_p & bit)!=0:
    w.cur.mut_p|=au; w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_mut(w, av)
@@ -231,6 +227,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    else:
     for ai..act_sl.len:
      if act_sl[ai]==e.src_slot || (e.src_slot==63 && act_sl[ai]>=63) { sm1=sum_join(sm1, act_m[ai]); se=act_e[ai] }
+   if e.arena_src { sm1.a|=sm1.b; sm1.b=0 }
    if dg!=0: _global_escape(w, sm1)
    add_store_edges(w, dm, sm1, de, e.dst_path, se, e.src_path, e.borrow_src)
  out
@@ -273,6 +270,19 @@ _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
   w.loc[sm.einfo[ex.a].r1]=sum_join(w.loc[sm.einfo[ex.a].r1], r)
  if store_ty: add_store_edges(w, l, r, lhs, 0, rhs, 0, false)
 
+_bind_mask(w *SumWalk, vid uint, value SumMask):
+ if vid<w.loc.len: w.loc[vid]=sum_join(w.loc[vid], value)
+
+_if_masks(w *SumWalk, idx, ty uint) SumMask uses alloc:
+ sm=w.sm; d=sm.ctx.ifs[idx]; m=_expr_masks(w, d.cond)
+ if d.has_bind && idx<sm.if_var.len: _bind_mask(w, sm.if_var[idx], m)
+ out=_stmts_scan(w, d.th_s, d.th_n, ty)
+ for i..d.el_n:
+  j=d.el_s+i; el=sm.ctx.elifs[j]; em=_expr_masks(w, el.cond)
+  if el.has_bind && j<sm.elif_var.len: _bind_mask(w, sm.elif_var[j], em)
+  out=sum_join(out, _stmts_scan(w, el.b_s, el.b_n, ty))
+ sum_join(out, _stmts_scan(w, d.eb_s, d.eb_n, ty))
+
 _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
  sm=w.sm; last=SumMask{}
  for i..n:
@@ -286,10 +296,12 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
    ve=if k==SK_DECL: st.b else: st.a
    if ve!=NO:
     si=sm.sinfo[sid]; m=_payload_masks(w, ve, si.var_ty)
-    if si.var_id<w.loc.len: w.loc[si.var_id]=sum_join(w.loc[si.var_id], m)
+    _bind_mask(w, si.var_id, m)
   elif k==SK_ASSIGN: _record_assign_store(w, st.a, st.c)
   elif k==SK_INCDEC:
-   m=_expr_masks(w, st.a); mu=m.b | m.a; ex0=sm.ctx.exprs[st.a]; ei0=sm.einfo[st.a]
+   ei0=sm.einfo[st.a]
+   if ei0.rk==RK_LOCAL && is_scalar_ty(sm, ei0.ty): continue
+   m=_expr_masks(w, st.a); mu=m.b | m.a; ex0=sm.ctx.exprs[st.a]
    w.cur.glob_mut|=global_root_bit(sm, st.a)
    if (ex0.kind==EK_FIELD || ei0.rk==RK_SELF_FIELD) && is_scalar_ty(sm, ei0.ty):
     w.cur.scalar_mut|=mu; if (mu&1)!=0: mark_self_scalar(w, st.a)
@@ -302,14 +314,11 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
   elif k==SK_GUARD:
    _=_expr_masks(w, st.a)
    if st.b==GK_RETURN && st.c!=NO { pm=_payload_masks(w, st.c, sm.fns[w.fid].ret); _returned(w, pm) }
-  elif k==SK_IF:
-   d=sm.ctx.ifs[st.a]; _=_expr_masks(w, d.cond)
-   et=if is_t: res_ty else: NO
-   m=_stmts_scan(w, d.th_s, d.th_n, et)
-   for j..d.el_n { el=sm.ctx.elifs[d.el_s+j]; _=_expr_masks(w, el.cond); m=sum_join(m, _stmts_scan(w, el.b_s, el.b_n, et)) }
-   m=sum_join(m, _stmts_scan(w, d.eb_s, d.eb_n, et))
-   if is_t: last=m
-  elif k==SK_WHILE { _=_expr_masks(w, st.a); _=_stmts_scan(w, st.b, st.c, NO) }
+  elif k==SK_IF: last=_if_masks(w, st.a, if is_t: res_ty else: NO)
+  elif k==SK_WHILE:
+   m=_expr_masks(w, st.a)
+   if st.flag && sid<sm.sinfo.len: _bind_mask(w, sm.sinfo[sid].var_id, m)
+   _=_stmts_scan(w, st.b, st.c, NO)
   elif k==SK_FOR_RANGE { _=_expr_masks(w, st.a); _=_expr_masks(w, st.b); _=_stmts_scan(w, st.c, st.d, NO) }
   elif k==SK_FOR_ITER { _=_expr_masks(w, st.a); _=_stmts_scan(w, st.c, st.d, NO) }
   elif k==SK_MATCH:
@@ -335,7 +344,16 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
  for fid..nf:
   f=sm.fns[fid]
   is_ar=f.has_arena_trust || (f.recv!=NO && f.recv<sm.structs.len && ((sm.structs[f.recv].name=="Pool" && sm.structs[f.recv].module<sm.ctx.mods.len && sm.ctx.mods[sm.structs[f.recv].module].name=="pool") || (sm.structs[f.recv].name=="Arena" && safety_util.std_short_name(sm.ctx, sm.structs[f.recv].module)=="mem")))
-  sum.fns.push(ScfgFnSum{is_arena=is_ar})
+  mask=0
+  if f.recv==NO:
+   vo=vec_op(sm, fid)
+   if vo==SC_VEC_FROM:
+    pt=sm.fparams[f.par_s].ty
+    if pt<sm.tys.len && sm.tys[pt].kind==K_SLICE && is_view_ty(sm, sm.tys[pt].a): mask=2
+   elif vo==SC_VEC_FILLED && is_view_ty(sm, sm.fparams[f.par_s+1].ty): mask=4
+   elif f.par_n==1 && is_view_ty(sm, sm.fparams[f.par_s].ty) && safety_util.std_short_name(sm.ctx, f.module)=="box" && safety_flags.std_owned_transfer(sm, fid, false): mask=2
+  reset=if is_ar && (f.name in "reset","rewind"): 1 else: 0
+  sum.fns.push(ScfgFnSum{ret_b=mask is_arena=is_ar reset_p=reset})
  for _..nim: sum.iface_sums.push(ScfgFnSum{})
  use fnvals=vec.new<uint>()
  for i..sm.einfo.len:
@@ -394,8 +412,8 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
      se=sum.stores[si]; dup=false
      for j..sum.iface_stores.len:
       ie=sum.iface_stores[j]
-      if ie.fid==idx && ie.dst_slot==se.dst_slot && ie.src_slot==se.src_slot && ie.dst_path==se.dst_path && ie.src_path==se.src_path && ie.borrow_src==se.borrow_src { dup=true; break }
-     if !dup { sum.iface_stores.push(ScfgStoreEdge{fid=idx dst_slot=se.dst_slot src_slot=se.src_slot dst_path=se.dst_path src_path=se.src_path borrow_src=se.borrow_src}); chg=true }
+      if ie.fid==idx && ie.dst_slot==se.dst_slot && ie.src_slot==se.src_slot && ie.dst_path==se.dst_path && ie.src_path==se.src_path && ie.borrow_src==se.borrow_src && ie.arena_src==se.arena_src { dup=true; break }
+     if !dup { se.fid=idx; sum.iface_stores.push(se); chg=true }
   if update_fnptr_sums(sm, &sum, &fnvals): chg=true
   if !chg: break
  sum

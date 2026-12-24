@@ -1,5 +1,6 @@
 //! AST provenance walk used to complete interprocedural Safety CFG summaries.
 use super::summary::{FnSummary, Summary};
+use crate::check::stmt::IfParts;
 use crate::ast::{Expr, ExprId, FPart, GuardAction, Stmt, StmtId};
 use crate::check::{Builtin, Checked, ExprRes, FnSig};
 use crate::types::{Ty, TyId};
@@ -86,12 +87,22 @@ impl Walk<'_> {
         0
     }
 
-    fn scoped(&mut self, body: &[StmtId], result: Option<TyId>, names: impl IntoIterator<Item = String>) -> Mask {
+    fn scoped(&mut self, body: &[StmtId], result: Option<TyId>, names: impl IntoIterator<Item = String>, value: Mask) -> Mask {
         let scope = self.locals.len();
-        for name in names { self.locals.push((name, EMPTY, false)); }
+        for name in names { self.locals.push((name, value, false)); }
         let out = self.stmts(body, result);
         self.locals.truncate(scope);
         out
+    }
+
+    fn if_masks(&mut self, parts: IfParts<'_>, result: Option<TyId>) -> Mask {
+        let m = self.expr(parts.cond);
+        let mut out = self.scoped(parts.then_body, result, parts.cond_bind.clone(), m);
+        for (bind, condition, body) in parts.elifs {
+            let m = self.expr(*condition);
+            out = join(out, self.scoped(body, result, bind.clone(), m));
+        }
+        join(out, self.stmts(parts.else_body, result))
     }
 
     fn expr(&mut self, id: ExprId) -> Mask {
@@ -163,13 +174,7 @@ impl Walk<'_> {
             Expr::IfExpr {
                 ref cond_bind, cond, ref then_body, ref elifs, ref else_body,
             } => {
-                let _ = self.expr(cond);
-                let mut m = self.scoped(then_body, Some(c.ty_of(id)), cond_bind.clone());
-                for (bind, condition, body) in elifs {
-                    let _ = self.expr(*condition);
-                    m = join(m, self.scoped(body, Some(c.ty_of(id)), bind.clone()));
-                }
-                join(m, self.stmts(else_body, Some(c.ty_of(id))))
+                self.if_masks(IfParts { cond_bind, cond, then_body, elifs, else_body }, Some(c.ty_of(id)))
             }
             Expr::MatchExpr { scrut, ref arms } => {
                 let _ = self.expr(scrut);
@@ -244,6 +249,9 @@ impl Walk<'_> {
                     self.assign(target, value);
                     EMPTY
                 }
+                // Incrementing a copy of a scalar field does not mutate its source.
+                Stmt::IncDec { target, .. } if matches!(self.c.expr_res.get(&target), Some(ExprRes::Local(_)))
+                    && is_scalar(self.c, self.c.ty_of(target)) => EMPTY,
                 Stmt::IncDec { target, .. } => {
                     let m = self.expr(target);
                     self.cur.glob_mut |= self.global_root(target);
@@ -274,30 +282,22 @@ impl Walk<'_> {
                 Stmt::If {
                     ref cond_bind, cond, ref then_body, ref elifs, ref else_body,
                 } => {
-                    let _ = self.expr(cond);
-                    let expected = result.filter(|_| is_tail);
-                    let mut m = self.scoped(then_body, expected, cond_bind.clone());
-                    for (bind, condition, body) in elifs {
-                        let _ = self.expr(*condition);
-                        m = join(m, self.scoped(body, expected, bind.clone()));
-                    }
-                    m = join(m, self.stmts(else_body, expected));
-                    if is_tail { m } else { EMPTY }
+                    self.if_masks(IfParts { cond_bind, cond, then_body, elifs, else_body }, result.filter(|_| is_tail))
                 }
                 Stmt::While { ref bind, cond, ref body, .. } => {
-                    let _ = self.expr(cond);
-                    let _ = self.scoped(body, None, bind.clone());
+                    let cond_value = self.expr(cond);
+                    let _ = self.scoped(body, None, bind.clone(), cond_value);
                     EMPTY
                 }
                 Stmt::ForRange { ref var, start, end, ref body, .. } => {
                     let _ = self.expr(start);
                     let _ = self.expr(end);
-                    let _ = self.scoped(body, None, Some(var.clone()));
+                    let _ = self.scoped(body, None, Some(var.clone()), EMPTY);
                     EMPTY
                 }
                 Stmt::ForIter { iter, ref body, ref var, ref idx_var, .. } => {
                     let _ = self.expr(iter);
-                    let _ = self.scoped(body, None, idx_var.iter().chain(Some(var)).cloned());
+                    let _ = self.scoped(body, None, idx_var.iter().chain(Some(var)).cloned(), EMPTY);
                     EMPTY
                 }
                 Stmt::Match { scrut, ref arms } => {

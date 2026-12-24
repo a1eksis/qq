@@ -67,6 +67,35 @@ pub(super) fn anchor_external(c: &Checked, st: &mut State, dst: u64, src: u64, o
     let _ = add_dep(st, Dep { place: dst, target: src, origin: op.span, kind, address: kind == 1, ..Dep::default() });
 }
 
+fn view_table(c: &Checked, expr: &Expr, id: u32) -> bool {
+    let base = match expr {
+        Expr::AddrOf(_) => return false,
+        Expr::Slice { base, .. } | Expr::Cast { inner: base, .. } => *base,
+        _ => ExprId(id),
+    };
+    let ty = c.ty_of(base);
+    let elem = match *c.types.get(ty) {
+        Ty::Array { inner, .. } => inner,
+        _ => match c.vec_buf_elem(ty) { Some((_, false, elem)) => elem, _ => return false },
+    };
+    is_view_ty(c, elem)
+}
+
+pub(super) fn borrow_table(st: &mut State, dst: u64, src: u64, span: ScfgSpan) {
+    let deps: Vec<_> = st.source_deps(src).copied().collect();
+    let _ = add_dep(st, Dep { place: dst, target: src, origin: span, kind: TABLE, ..Dep::default() });
+    for d in deps {
+        // A slice stored as an element still needs its own table after the outer copy.
+        let kind = if d.kind == TABLE { EMBEDDED_TABLE } else { d.kind };
+        let _ = add_dep(st, Dep { place: dst, kind, address: false, ..d });
+    }
+}
+
+pub(super) fn copy_elements(st: &mut State, dst: u64, src: u64, through_slice: bool) {
+    let deps: Vec<_> = st.source_deps(src).filter(|d| !through_slice || d.kind != TABLE).copied().collect();
+    for d in deps { let _ = add_dep(st, Dep { place: dst, address: false, ..d }); }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
     check_read(cfg, st, op.place, op.span, emit_it, out);
@@ -122,11 +151,20 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
         }
         if !found { let _ = add_dep(st, Dep { place: dk, target: tk, origin: op.span, kind: op.flags, address: direct_address, ..Dep::default() }); }
     } else if op.subkind == 3 || matches!(expression, Some(Expr::Lambda { .. })) {
-        if op.subkind == 3 { for d in &mut st.deps { if d.place == dk && d.target == tk { d.generation = 0; d.reset_op = 0; } } }
+        if op.subkind == 3 {
+            let copy = st.copied_deps(dk, tk, true);
+            for dep in copy { let _ = add_dep(st, dep); }
+            for d in &mut st.deps { if d.place == dk && d.target == tk { d.generation = 0; d.reset_op = 0; } }
+        }
         let _ = add_dep(st, Dep { place: dk, target: tk, origin: op.span, kind: op.flags, address: direct_address, ..Dep::default() });
+    } else if op.subkind == 0 && expression.is_some_and(|e| view_table(c, e, op.origin_expr)) {
+        st.clear_deps(dk);
+        borrow_table(st, dk, tk, op.span);
     } else {
+        let backing: Vec<_> = st.source_deps(tk).filter(|d| d.kind == 3).copied().collect();
         st.clear_deps(dk);
         let _ = add_dep(st, Dep { place: dk, target: tk, origin: op.span, kind: op.flags, address: direct_address, ..Dep::default() });
+        for dep in backing { let _ = add_dep(st, Dep { place: dk, ..dep }); }
     }
     if !direct_address && !with_pointer {
         for d in &mut st.deps { if d.place == dk { d.address = false; } }
@@ -147,7 +185,7 @@ fn mark_closed(cfg: &Scfg, st: &mut State, key: u64, span: ScfgSpan, emit_it: bo
     st.end_lifetime(key, span);
 }
 
-pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
+pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
     let owned = storage::close(c, cfg, st, op, emit_it, out);
     let tk = place_key(cfg, op.place); let trk = root_key(cfg, op.place);
     let Some(place) = cfg.places.get(op.place as usize) else { return };
@@ -165,20 +203,21 @@ pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it
             }
         }
         let _ = add_event(&mut st.closed, tk, op.span); st.end_lifetime(tk, op.span);
-        let pointer_close = op.origin_expr != SC_NO && matches!(c.program.arena.get_expr(ExprId(op.origin_expr)).0,
-            Expr::Call { callee, .. } if matches!(c.program.arena.get_expr(*callee).0,
-                Expr::Field { base, .. } if expr_ty(c, base.0).is_some_and(|t| matches!(c.types.get(t), Ty::Ptr { .. })))
-                || super::super::args::actual_args(c, op.origin_expr).next()
-                    .is_some_and(|arg| matches!(c.types.get(c.ty_of(arg.expr)), Ty::Ptr { .. })));
+        let subject = call::receiver(c, op).or_else(|| super::super::args::actual_args(c, op.origin_expr).next().map(|a| a.expr));
+        let pointer_close = subject.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }));
+        // A vector owns its descriptor table. Dropping it leaves borrowed element data live.
+        let borrowed = subject.and_then(|id| c.vec_buf_elem(c.ty_of(id)))
+            .is_some_and(|(_, _, elem)| facts.escape(elem) && !facts.owns(elem));
+        if borrowed && !pointer_close { return; }
         let deps = st.deps.clone();
-        let exact = tk != trk && deps.iter().any(|d| d.place == tk && d.physical());
+        let exact = tk != trk && deps.iter().any(|d| d.place == tk && d.closes_target());
         if !owned && !exact && projections.last().is_some_and(|p| p.kind == SC_PROJ_FIELD) {
             for d in &deps {
-                if d.place != trk || d.target == trk || !d.physical() || d.storage.is_some() { continue; }
+                if d.place != trk || d.target == trk || !d.closes_target() || d.storage.is_some() { continue; }
                 let field = copy_dep_place(tk, d.target, trk).unwrap_or(d.target | (1 << 52));
                 mark_closed(cfg, st, field, op.span, emit_it, out);
                 for child in &deps {
-                    if child.place == field && child.target != field && child.physical() {
+                    if child.place == field && child.target != field && child.closes_target() {
                         mark_closed(cfg, st, child.target, op.span, false, out);
                     }
                 }
@@ -186,10 +225,11 @@ pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it
         }
         if !owned && (tk == trk || pointer_close) {
             for d in &deps {
-                if d.place != tk || d.target == tk || d.target == trk || !d.physical() || d.storage.is_some() { continue; }
+                if d.place != tk || d.target == tk || d.target == trk || !d.closes_target() || d.storage.is_some() { continue; }
                 mark_closed(cfg, st, d.target, op.span, emit_it, out);
+                if borrowed { continue; }
                 for child in &deps {
-                    if child.place == d.target && child.target != d.target && child.physical() {
+                    if child.place == d.target && child.target != d.target && child.closes_target() {
                         mark_closed(cfg, st, child.target, op.span, false, out);
                     }
                 }
@@ -202,7 +242,7 @@ pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it
         let field = index.map(|i| compose_field(trk, i));
         let deps = st.deps.clone();
         for d in deps {
-            if (field.map_or_else(|| root_only(d.place) == trk, |field| d.place == field)) && d.target != trk && d.physical() {
+            if (field.map_or_else(|| root_only(d.place) == trk, |field| d.place == field)) && d.target != trk && d.closes_target() {
                 mark_closed(cfg, st, d.target, op.span, false, out);
             }
         }
@@ -236,6 +276,32 @@ mod tests {
     }
 
     #[test]
+    fn reborrowed_temporary_keeps_its_arena_backing() {
+        let c = crate::check::check(Program { arena: Arena::default(), modules: vec![] },
+            &SourceMap::new(), &mut DiagBag::default());
+        let mut cfg = Scfg::new(0);
+        let source = cfg.add_place(ScfgPlace { root_kind: SC_ROOT_TEMP, root: 0, ..ScfgPlace::default() });
+        let result = cfg.add_place(ScfgPlace { root_kind: SC_ROOT_TEMP, root: 1, ..ScfgPlace::default() });
+        let arena = cfg.add_place(ScfgPlace { root_kind: SC_ROOT_LOCAL, root: 0, ..ScfgPlace::default() });
+        let (source_key, result_key, arena_key) =
+            (place_key(&cfg, source), place_key(&cfg, result), place_key(&cfg, arena));
+        let origin = ScfgSpan { line: 4, ..ScfgSpan::default() };
+        let invalidation = ScfgSpan { line: 8, ..ScfgSpan::default() };
+        let read = ScfgSpan { line: 9, ..ScfgSpan::default() };
+        let mut st = State::default();
+        let _ = add_dep(&mut st, Dep { place: source_key, target: arena_key, origin, kind: 3, ..Dep::default() });
+        borrow(&c, &cfg, &mut st, &Summary::default(),
+            op(SC_BORROW).data(result, source, source), false, &mut vec![]);
+        assert!(st.deps.iter().any(|d| d.place == result_key && d.target == arena_key && d.origin == origin && d.kind == 3));
+        st.inval(arena_key, invalidation, true);
+        let mut out = vec![];
+        check_read(&cfg, &st, result, read, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, DIAG_VIEW_MUT);
+        assert_eq!((out[0].primary.line, out[0].origin.line, out[0].invalidation.line), (9, 4, 8));
+    }
+
+    #[test]
     fn unknown_index_close_uses_all_stored_pointer_targets() {
         let c = crate::check::check(Program { arena: Arena::default(), modules: vec![] },
             &SourceMap::new(), &mut DiagBag::default());
@@ -247,7 +313,7 @@ mod tests {
         for index in 0..2 {
             let _ = add_dep(&mut st, Dep { place: compose_field(root, index), target: root + index + 1, ..Dep::default() });
         }
-        close(&c, &cfg, &mut st, op(SC_CLOSE).data(SC_NO, SC_NO, indexed), false, &mut vec![]);
+        close(&c, &cfg, &mut st, &Facts::new(&c), op(SC_CLOSE).data(SC_NO, SC_NO, indexed), false, &mut vec![]);
         assert!(event(&st.closed, root + 1).is_some());
         assert!(event(&st.closed, root + 2).is_some());
     }

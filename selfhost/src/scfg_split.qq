@@ -4,40 +4,46 @@ import safety_flags; import safety_util; import lambda; import owned; import dro
 import std/vec; import std/str
 
 /// Check E134 Send/Sync requirements for a type in `mode` (0=ordinary, 1=local Chan, 2=Send, 3=Sync).
-check_send_ty(sm *Sema, ty, mode uint, seen *Vec<uint>) bool uses alloc mem:
- if ty==NO || ty==T_ERR: return false
- if mode==0 && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.SEND)==0: return false
+check_send_ty(sm *Sema, ty, mode uint, seen *Vec<uint>) uint uses alloc mem:
+ if ty==NO || ty==T_ERR: return 0
+ if mode==0 && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.SEND)==0: return 0
  key=(ty<<2)|mode
- if safety_util.has_u(seen, key): return false
+ if safety_util.has_u(seen, key): return 0
  seen.push(key)
  shared=mode==3; t=sm.tys[ty]; k=t.kind
+ if k==K_STRUCT && safety_flags.is_interior_mut_struct(sm, t.a):
+  si=sm.structs[t.a]; elem=sm.tids[si.orig_s]
+  if !safety_flags.is_view_free_ty0(sm, elem): return SC_DIAG_CELL_VIEW
+  if si.orig_name=="Cell":
+   if shared: return SC_DIAG_NON_SEND
+   return check_send_ty(sm, elem, mode, seen)
  if lambda.is_send_container(sm, ty):
   si=sm.structs[t.a]; name=si.orig_name
-  for i..si.orig_n { if !safety_util.is_send_ty0(sm, sm.tids[si.orig_s+i]): return true }
-  if shared && !(name in "Shared","SharedLock","OneShot","SyncCell"): return true
+  for i..si.orig_n { if !safety_util.is_send_ty0(sm, sm.tids[si.orig_s+i]): return SC_DIAG_NON_SEND }
+  if shared && !(name in "Shared","SharedLock","OneShot","SyncCell"): return SC_DIAG_NON_SEND
   for i..si.orig_n:
    nm=if name=="Shared": 3 elif mode==0 && name=="Chan": 1 else: 2
-   if check_send_ty(sm, sm.tids[si.orig_s+i], nm, seen): return true
-  return false
+   diag=check_send_ty(sm, sm.tids[si.orig_s+i], nm, seen); if diag!=0: return diag
+  return 0
  if k==K_STRUCT { vb=sm.vec_buf_elem(ty); if vb!=NO: return check_send_ty(sm, vb, mode, seen) }
- if shared && k==K_STRUCT && (safety_flags.is_no_sync_struct(sm, t.a) || safety_flags.is_cell_struct(sm, t.a)): return true
- if shared && drop_plan.explicit_close(sm, ty): return true
- if mode>=2 && safety_flags.close_uses_state(sm, ty): return true
+ if shared && k==K_STRUCT && safety_flags.is_no_sync_struct(sm, t.a): return SC_DIAG_NON_SEND
+ if shared && drop_plan.explicit_close(sm, ty): return SC_DIAG_NON_SEND
+ if mode>=2 && safety_flags.close_uses_state(sm, ty): return SC_DIAG_NON_SEND
  if k==K_FNPTR:
-  if mode>0 && safety_flags.fnptr_uses_state(sm, ty): return true
-  return mode>=2 && check_send_ty(sm, t.c, 2, seen)
+  if mode>0 && safety_flags.fnptr_uses_state(sm, ty): return SC_DIAG_NON_SEND
+  return if mode>=2: check_send_ty(sm, t.c, 2, seen) else: 0
  if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return check_send_ty(sm, t.a, mode, seen)
  if k==K_STRUCT:
   inv=owned.invoke(sm, t.a)
-  if mode>0 && inv!=NO && (safety_util.fn_eff(sm.fns[inv]) & EFF_STATE)!=0: return true
+  if mode>0 && inv!=NO && (safety_util.fn_eff(sm.fns[inv]) & EFF_STATE)!=0: return SC_DIAG_NON_SEND
   si=sm.structs[t.a]
-  for i..si.f_n { if check_send_ty(sm, sm.sfields[si.f_s+i].ty, mode, seen): return true }
+  for i..si.f_n { diag=check_send_ty(sm, sm.sfields[si.f_s+i].ty, mode, seen); if diag!=0: return diag }
  elif k==K_ENUM:
   ei=sm.enums[t.a]
   for i..ei.v_n:
    vi=sm.evars[ei.v_s+i]
-   for j..vi.f_n { if check_send_ty(sm, sm.vfields[vi.f_s+j].ty, mode, seen): return true }
- false
+   for j..vi.f_n { diag=check_send_ty(sm, sm.vfields[vi.f_s+j].ty, mode, seen); if diag!=0: return diag }
+ 0
 
 /// Check E134 on a `par.*` or `sync.*` function symbol (`fid`) with optional call expression `call_eid`.
 pkg check_par_fn_e134(sm *Sema, fid, call_eid uint) bool uses alloc mem:
@@ -52,7 +58,7 @@ pkg check_par_fn_e134(sm *Sema, fid, call_eid uint) bool uses alloc mem:
     sub=sm.substs[f.sub_s+i]
     if !safety_util.is_send_ty0(sm, sub.ty): return true
     seen0.clear()
-    if check_send_ty(sm, sub.ty, 1, &seen0): return true
+    if check_send_ty(sm, sub.ty, 1, &seen0)!=0: return true
    return false
   if call_eid!=NO && call_eid<sm.ctx.exprs.len && (bn0=="send" || bn0=="try_send"):
    ex0=sm.ctx.exprs[call_eid]
@@ -70,7 +76,7 @@ pkg check_par_fn_e134(sm *Sema, fid, call_eid uint) bool uses alloc mem:
   if !safety_util.is_send_ty0(sm, sub.ty): return true
   shared=(bn in "shared","for_each","reduce") || (bn=="map" && sub.name=="T")
   seen.clear()
-  if check_send_ty(sm, sub.ty, if shared: 3 else: 2, &seen): return true
+  if check_send_ty(sm, sub.ty, if shared: 3 else: 2, &seen)!=0: return true
  if sm.globals.len>0 && (bn in "go","go_void","pool_submit","for_each","map","reduce","join","join2"):
   if call_eid!=NO && call_eid<sm.ctx.exprs.len:
    ex=sm.ctx.exprs[call_eid]

@@ -26,7 +26,7 @@ impl<'a> Walker<'a> {
         while let Some((body, pattern)) = arms.next() {
             let scope = self.bindings.len();
             let yes = self.cfg.new_block();
-            let no = if arms.len() == 0 { join } else { self.cfg.new_block() };
+            let no = if !catch && arms.len() == 0 { join } else { self.cfg.new_block() };
             let branch = jump(yes, no).data(SC_NO, val, SC_NO).flag(catch);
             match site {
                 Ok(e) => self.expr_op(e, branch),
@@ -43,6 +43,11 @@ impl<'a> Walker<'a> {
             }
             self.bindings.truncate(scope);
             self.block = no;
+        }
+        // Only the success edge carries the fallible call's result. Each handled error has its own tail.
+        if catch && let Ok(e) = site {
+            self.expr_op(e, op(SC_COPY).data(dst, val, SC_NO));
+            self.expr_goto(join, e);
         }
         self.block = join;
         dst

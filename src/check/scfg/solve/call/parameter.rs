@@ -48,7 +48,7 @@ pub(super) fn mutated(cfg: &Scfg, st: &mut State, src: u32, fields: u64, span: S
         for alias in &mut st.deps {
             if alias.place != key && alias.place != active && alias.place != root_only(active)
                 && alias.target == d.target && alias.address && alias.physical() {
-                alias.generation = 1;
+                alias.invalidate(st.current_op);
                 hit = true;
             }
         }

@@ -69,10 +69,45 @@ fn invalidate(c: &Checked, cfg: &Scfg, st: &mut State, old: &[Dep], target: u64,
         // Copied external pointer values survive pointee writes. Explicit loans remain distinct.
         if d.physical() && d.storage.is_none() && matches!(d.kind, 0 | 1)
             && copied_parameter(c, cfg, d.place, parameter, 16, &mut known) { continue; }
-        d.generation = 1;
+        d.invalidate(st.current_op);
         hit = true;
     }
     if hit { let _ = add_event(&mut st.inval, parameter, span); }
+}
+
+// A store through a slice also changes the backing table and other handles to it.
+pub(super) fn table_targets(old: &[Dep], key: u64, through_slice: bool) -> Vec<u64> {
+    let mut tables = vec![key];
+    for d in old {
+        if through_slice && d.kind >= TABLE && d.place == key && !tables.contains(&d.target) { tables.push(d.target); }
+    }
+    for d in old {
+        if d.kind >= TABLE && tables.contains(&d.target) && !tables.contains(&d.place) { tables.push(d.place); }
+    }
+    tables
+}
+
+// Indexed places share a key. A single element store cannot replace every other element or the table loan.
+pub(super) fn indexed(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old: &[Dep]) -> bool {
+    let Some(p) = cfg.places.get(op.dst as usize) else { return false };
+    let Some(pr) = cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize]
+        .iter().find(|pr| pr.kind == SC_PROJ_INDEX) else { return false };
+    let Some((Expr::Index { base, .. }, _)) = c.program.arena.exprs.get(pr.origin_expr as usize) else { return false };
+    let ty = c.ty_of(*base);
+    let elem = match *c.types.get(ty) {
+        Ty::Array { inner, .. } | Ty::Slice { inner, .. } => inner,
+        _ => match c.vec_buf_elem(ty) { Some((_, false, elem)) => elem, _ => return false },
+    };
+    if !is_view_ty(c, elem) { return false; }
+    let key = place_key(cfg, op.dst);
+    let tables = table_targets(old, key, matches!(c.types.get(ty), Ty::Slice { .. }));
+    for d in source_deps(old, place_key(cfg, op.src)) {
+        for &place in &tables {
+            let kind = if d.kind == TABLE { EMBEDDED_TABLE } else { d.kind };
+            let _ = add_dep(st, Dep { place, kind, address: false, ..*d });
+        }
+    }
+    true
 }
 
 pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old: &[Dep], scalar: bool) {

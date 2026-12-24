@@ -12,7 +12,8 @@ pub(crate) mod smoke;
 #[cfg(test)]
 mod facts_tests;
 
-use super::{Checked, ExprRes, FnSig, lambda::send_container_args, safety::thread::is_uninit_struct};
+use super::{Checked, ExprRes, FnSig, lambda::send_container_args};
+use super::safety::thread::{is_interior_mut_struct, is_uninit_struct};
 use crate::ast::{AssignOp, BinOp, CallArg, Expr, ExprId, Stmt, StmtId};
 use crate::span::{SourceMap, Span};
 use crate::types::{Ty, TyId};
@@ -66,6 +67,7 @@ impl Facts {
             }
             match *ty {
                 Ty::Struct(s) => {
+                    if is_interior_mut_struct(types, modules, s) { flags[i] |= SEND; }
                     let mut mask = if is_uninit_struct(types, modules, s) { SEND } else { OWN | SEND };
                     if types.erased_signature(id).is_none() { mask |= ESCAPE; }
                     for field in &types.structs[s.0 as usize].fields { edge(field.ty, mask); }
@@ -400,6 +402,10 @@ impl Walker<'_> {
             }
         };
         self.expr_op(id, call);
+        let ty = self.c.ty_of(id);
+        if self.facts.send(ty) {
+            self.expr_op(id, op(SC_CHECK_SEND).sub(2).data(SC_NO, dst, SC_NO).aux(ty.0));
+        }
         let diverges = match summary::resolved_call(self.c, id.0) {
             Some(ExprRes::Builtin(super::Builtin::Trap | super::Builtin::ComptimeError | super::Builtin::Rt(crate::mir::RuntimeFn::Exit))) => true,
             Some(ExprRes::Builtin(super::Builtin::Assert)) => args.len() == 1

@@ -126,7 +126,8 @@ impl Walk<'_> {
                 } else {
                     (rhs.map_or(SC_NO, |(id, suffix, _)| self.source_path(id, src_slot, suffix)), false)
                 };
-                let edge = StoreEdge { fid: self.fid, dst_slot, src_slot, dst_path, src_path, borrow_src };
+                let arena_src = src.1 & (1 << src_slot) != 0;
+                let edge = StoreEdge { fid: self.fid, dst_slot, src_slot, dst_path, src_path, borrow_src, arena_src };
                 if !self.sum.stores.contains(&edge) { self.sum.stores.push(edge); }
             }
         }

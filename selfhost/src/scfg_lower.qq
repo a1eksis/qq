@@ -1,6 +1,6 @@
 /// Lower typed AST functions into the 12-op Safety CFG IR.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_lower_util.*; import scfg_sum_util.*
-import sigs; import safety_flags; import safety_util; import drop_plan; import std/vec
+import sigs; import safety_flags; import safety_util; import drop_plan; import std/vec; import std/str
 
 _init_value(w *LowerWalk, origin, dst, target_ty uint, move bool) uses alloc mem io:
  val=_expr(w,origin)
@@ -57,6 +57,8 @@ _call(w *LowerWalk, eid uint) uint uses alloc mem io:
  else:
   if is_send_call_name(nm): expr_op(w,SC_CHECK_SEND,1,eid,NO,NO,NO,eid,0,0,0)
   expr_op(w,SC_CALL,0,eid,dst,cal,recv_p,arg_s,ex.ival,0,0)
+ if eid<w.sm.einfo.len && check_send_decl(w.sm,w.sm.einfo[eid].ty):
+  expr_op(w,SC_CHECK_SEND,2,eid,NO,dst,NO,w.sm.einfo[eid].ty,0,0,0)
  if is_div_builtin(w.sm, eid):
   expr_op(w,SC_EXIT,SC_RETURN,eid,NO,NO,NO,0,0,0,1)
   w.cfg.blocks[w.block].closed=true
@@ -116,11 +118,13 @@ _match_expr(w *LowerWalk, eid uint) uint uses alloc mem io:
 _catch_expr(w *LowerWalk, eid uint) uint uses alloc mem io:
  ex=w.sm.ctx.exprs[eid]; val=_expr(w,ex.a); join=new_block(w); probe_blk=w.block; res=mk_temp(w)
  for i..ex.c:
-  ar=w.sm.ctx.carms[ex.b+i]; body=new_block(w); next=if i+1<ex.c: new_block(w) else: join
+  ar=w.sm.ctx.carms[ex.b+i]; body=new_block(w); next=new_block(w)
   w.block=probe_blk; expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,val,NO,ar.tag_s,body,next,1)
   w.block=body; _tail_copy(w,ar.b_s,ar.b_n,res,eid)
   if !w.cfg.blocks[w.block].closed: expr_goto(w,join,eid)
   probe_blk=next
+ // The success edge carries the original value. Handled errors already wrote their own tails.
+ w.block=probe_blk; expr_op(w,SC_COPY,0,eid,res,val,NO,0,0,0,0); expr_goto(w,join,eid)
  w.block=join; res
 
 _expr(w *LowerWalk, eid uint) uint uses alloc mem io:
@@ -318,7 +322,11 @@ _loop(w *LowerWalk, sid uint, cond_e, seed, range_hi, body_s, body_n, filter_e, 
 _lvalue(w *LowerWalk, eid uint) uint uses alloc mem io:
  if eid==NO || eid>=w.sm.ctx.exprs.len: return NO
  ex=w.sm.ctx.exprs[eid]
- if ex.kind==EK_FIELD || (ex.kind==EK_DEREF && w.sm.ctx.exprs[ex.a].kind!=EK_IDENT): _= _expr(w,ex.a)
+ // A direct store checks the pointer loan without reading the previous pointee.
+ if ex.kind==EK_DEREF && w.sm.ctx.exprs[ex.a].kind==EK_IDENT:
+  src=lower_place(w,ex.a)
+  expr_op(w,SC_COPY,SC_COPY_ADDRESS,ex.a,NO,src,NO,0,0,0,0)
+ elif ex.kind in EK_FIELD,EK_DEREF: _= _expr(w,ex.a)
  elif ex.kind==EK_INDEX { _= _expr(w,ex.a); _= _expr(w,ex.b) }
  lower_place(w,eid)
 
@@ -332,6 +340,9 @@ _assign(w *LowerWalk, sid uint, lhs, rhs uint, mode uint) uint uses alloc mem io
  else:
   source=if k==SC_MOVE: source_place(w,rhs,src) else: src; dst=next_generation(w,dst,source,k==SC_MOVE)
   stmt_op(w,k as byte,mode,sid,dst,source,dst,0,0,0,0)
+  // Desugared iterator sources own their temporary until the loop scope exits.
+  if k==SC_MOVE && w.sm.ctx.exprs[lhs].kind==EK_IDENT && str.starts_with(w.sm.ctx.exprs[lhs].s,"__source$"):
+   w.locals.push(LocalEntry{place=dst ty=w.sm.einfo[rhs].ty stmt=sid})
  if lhs<w.sm.einfo.len && check_send_decl(w.sm,w.sm.einfo[lhs].ty):
   stmt_op(w,SC_CHECK_SEND,2,sid,NO,dst,NO,w.sm.einfo[lhs].ty,0,0,0)
  keep

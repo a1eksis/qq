@@ -56,6 +56,26 @@ fn fid(c: &Checked, name: &str) -> u32 {
 }
 
 #[test]
+fn vec_from_summarizes_its_element_input() {
+    let (c, sum) = summaries_in(concat!(
+        "struct Vec<T>: ptr *T, len,cap uint\n",
+        "Vec<T>.close(): len=0\n",
+        "from<T>(src const []T) Vec<T> uses alloc mem: Vec<T>{ptr=0 as *T len=0 cap=0}\n",
+        "strings(src const []str) Vec<str> uses alloc mem: from(src)\n",
+        "numbers(src const []uint) Vec<uint> uses alloc mem: from(src)\n",
+    ), Some("vec"));
+    let from_fns: Vec<_> = c.fns.iter().filter(|f| f.name.split('$').next() == Some("from")).collect();
+    assert!(!from_fns.is_empty());
+    let facts = super::super::Facts::new(&c);
+    for f in from_fns {
+        let crate::types::Ty::Slice { inner, .. } = *c.types.get(f.params[0].1) else { panic!("{}", f.name) };
+        assert_eq!(sum.fns[f.id.0 as usize].ret_b & 2 != 0, facts.escape(inner), "{}", f.name);
+    }
+    assert_ne!(sum.fns[fid(&c, "strings") as usize].ret_b & 2, 0);
+    assert_eq!(sum.fns[fid(&c, "numbers") as usize].ret_b & 2, 0);
+}
+
+#[test]
 fn field_mutations_and_intra_struct_bindings_preserve_projection() {
     let (c, sum) = summaries(concat!(
         "struct Cell: data uint[2]\nCell.overwrite(): data=[0,0]\n",

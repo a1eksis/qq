@@ -23,16 +23,25 @@ use crate::types::Ty;
 struct Event { key: u64, span: ScfgSpan }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Dep { place: u64, target: u64, generation: u8, reset_op: u32, origin: ScfgSpan, kind: u8, address: bool, conditional: bool, epoch: bool, storage: Option<storage::StorageRef> }
+// A slice of descriptors borrows the table and the backing of its elements separately.
+const TABLE: u8 = 4;
+const EMBEDDED_TABLE: u8 = 5;
 impl Dep {
+    fn class(self) -> u8 { if self.kind >= 3 { self.kind } else { 0 } }
     fn physical(self) -> bool { !self.epoch && self.kind != 3 }
+    fn closes_target(self) -> bool { self.physical() && self.kind < TABLE }
     fn lifetime(self) -> bool { !self.epoch }
-    // The reset reference follows the dependency supplying the invalid generation.
+    fn invalidate(&mut self, index: u32) {
+        if self.generation == 0 { self.generation = 1; self.reset_op = index; }
+    }
+    // The first invalidation follows the dependency supplying the stale generation.
     fn reset_from(self, parent: Self) -> u32 { if parent.generation > self.generation { parent.reset_op } else { self.reset_op } }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
     reached: bool,
     trust: u32,
+    current_op: u32,
     moved: Vec<Event>,
     closed: Vec<Event>,
     uninit_tracked: Vec<u64>,
@@ -57,6 +66,7 @@ pub(crate) const DIAG_CLOSE_MOVED: u8 = 10;
 pub(crate) const DIAG_UNINIT_TAKE: u8 = 11;
 pub(crate) const DIAG_NON_SEND: u8 = 12;
 pub(crate) const DIAG_ALIAS_MUT: u8 = 13;
+pub(crate) const DIAG_CELL_VIEW: u8 = 14;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Diag {
     pub kind: u8,
@@ -85,7 +95,7 @@ fn add_event(xs: &mut Vec<Event>, key: u64, span: ScfgSpan) -> bool {
 }
 fn add_dep(st: &mut State, dep: Dep) -> bool {
     if dep.place == u64::MAX || dep.target == u64::MAX || dep.place == dep.target { return false; }
-    if let Some(old) = st.deps.iter_mut().find(|d| d.place == dep.place && d.target == dep.target && d.storage == dep.storage && d.epoch == dep.epoch) {
+    if let Some(old) = st.deps.iter_mut().find(|d| d.place == dep.place && d.target == dep.target && d.storage == dep.storage && d.epoch == dep.epoch && d.class() == dep.class()) {
         return join::merge_dep(old, dep);
     }
     if st.deps.len() >= 256 { return false; }
@@ -97,31 +107,28 @@ impl State {
     }
     fn clear_moved_closed(&mut self, key: u64) { swap_retain(&mut self.moved, |e| e.key != key); swap_retain(&mut self.closed, |e| e.key != key); }
     fn inval(&mut self, target: u64, span: ScfgSpan, arena: bool) {
-        if target == u64::MAX { return; }
-        let mut hit = false;
-        for d in &mut self.deps { if (arena || d.kind != 3) && invalidated(*d, target) { d.generation = 1; hit = true; } }
-        if hit { let _ = add_event(&mut self.inval, root_only(target), span); }
+        self.inval_except(target, u64::MAX, span, arena);
     }
     fn inval_except(&mut self, target: u64, except: u64, span: ScfgSpan, arena: bool) {
         if target == u64::MAX { return; }
         let mut hit = false;
         for d in &mut self.deps {
             if d.place == except || d.place == root_only(except) || (!arena && d.kind == 3) { continue; }
-            if invalidated(*d, target) { d.generation = 1; hit = true; }
+            if invalidated(*d, target) { d.invalidate(self.current_op); hit = true; }
         }
         if hit { let _ = add_event(&mut self.inval, root_only(target), span); }
     }
     fn end_lifetime(&mut self, target: u64, span: ScfgSpan) {
         let mut hit = false;
         for d in &mut self.deps {
-            if d.lifetime() && invalidated(*d, target) { d.generation = 1; hit = true; }
+            if d.lifetime() && invalidated(*d, target) { d.invalidate(self.current_op); hit = true; }
         }
         if hit { let _ = add_event(&mut self.inval, root_only(target), span); }
     }
     fn inval_scalar_fields(&mut self, target: u64, span: ScfgSpan) {
         let mut hit = false;
         for d in &mut self.deps {
-            if (d.epoch || (d.kind != 3 && field_tag(d.target) != 0)) && invalidated(*d, target) { d.generation = 1; hit = true; }
+            if (d.epoch || (d.kind != 3 && field_tag(d.target) != 0)) && invalidated(*d, target) { d.invalidate(self.current_op); hit = true; }
         }
         if hit { let _ = add_event(&mut self.inval, root_only(target), span); }
     }
@@ -189,6 +196,10 @@ fn check_read(cfg: &Scfg, st: &State, pid: u32, span: ScfgSpan, emit_it: bool, o
     let key = place_key(cfg, pid); let rk = root_key(cfg, pid);
     if let Some(i) = event(&st.closed, key).or_else(|| (rk != key).then(|| event(&st.closed, rk)).flatten()) { emit(out, diag(DIAG_CLOSED, cfg, rk, span, ScfgSpan::default(), st.closed[i].span)); return; }
     if let Some(i) = event(&st.moved, key).or_else(|| (rk != key).then(|| event(&st.moved, rk)).flatten()) { emit(out, diag(DIAG_MOVED, cfg, rk, span, ScfgSpan::default(), st.moved[i].span)); return; }
+    check_loans(cfg, st, key, span, out);
+}
+fn check_loans(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, out: &mut Vec<Diag>) {
+    let rk = root_only(key);
     let exact = key != rk && st.deps.iter().any(|d| d.place == key);
     for d in &st.deps {
         if d.place != key && (exact || d.place != rk) { continue; }
@@ -244,6 +255,7 @@ fn check_assign_escape(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, op: S
 
 #[allow(clippy::too_many_arguments)]
 fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, op_index: u32, facts: &Facts, emit_it: bool, out: &mut Vec<Diag>) {
+    st.current_op = op_index.checked_add(1).unwrap_or(0);
     match op.kind {
         SC_TRUST => {
             if op.subkind == SC_TRUST_ENTER { st.trust += 1; }
@@ -278,7 +290,9 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     let aliases = if cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0) {
                         st.deps.clone()
                     } else { Vec::new() };
-                    if assign::pure_value(c, cfg, facts, op) { st.clear_deps(dk); } else { st.reborrow(dk, sk); }
+                    if !assign::indexed(c, cfg, st, op, &aliases) {
+                        if assign::pure_value(c, cfg, facts, op) { st.clear_deps(dk); } else { st.reborrow(dk, sk); }
+                    }
                     projection::anchor_external(c, st, dk, sk, op);
                     if is_slice_or_str_expr(c, op.origin_expr) && matches!(root_kind(sk), SC_ROOT_PARAM | SC_ROOT_GLOBAL)
                         && cfg.places.get(op.src as usize).is_some_and(|p| p.projection_len > 0)
@@ -300,6 +314,9 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     for d in copy { let _ = add_dep(st, Dep { place: drk, ..d }); }
                 }
             }
+        }
+        SC_COPY if op.subkind == SC_COPY_ADDRESS => {
+            if emit_it && st.trust == 0 { check_loans(cfg, st, place_key(cfg, op.src), op.span, out); }
         }
         SC_COPY => {
             check_read(cfg, st, op.src, op.span, emit_it, out);
@@ -360,8 +377,8 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             if overlap(a, b) && emit_it && st.trust == 0 { emit(out, diag(DIAG_ALIAS_MUT, cfg, a, op.span, op.span, op.span)); }
             st.inval(a, op.span, false); st.kill_splits(a); st.inval(b, op.span, false); st.kill_splits(b);
         }
-        SC_CALL => transfer_call(c, cfg, st, facts, sum, op, op_index, emit_it, out),
-        SC_CLOSE => projection::close(c, cfg, st, op, emit_it, out),
+        SC_CALL => transfer_call(c, cfg, st, facts, sum, op, emit_it, out),
+        SC_CLOSE => projection::close(c, cfg, st, facts, op, emit_it, out),
         SC_DROP => if op.place != SC_NO {
             let k = if op.subkind == 2 { place_key(cfg, op.place) } else { root_key(cfg, op.place) };
             if k != u64::MAX && (op.subkind == 2 || (op.subkind == 0 && root_kind(k) != SC_ROOT_TEMP)) {
@@ -385,8 +402,8 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                 swap_retain(&mut st.uninit_init, |k| *k != key); st.inval(key, op.span, false);
             }
         }
-        SC_CHECK_SEND => if emit_it && st.trust == 0 && send::check(c, facts, op) {
-            emit(out, diag(DIAG_NON_SEND, cfg, if op.subkind == 1 { 0 } else { place_key(cfg, op.src) }, op.span, op.span, op.span));
+        SC_CHECK_SEND => if emit_it && st.trust == 0 && let Some(kind) = send::diagnose(c, facts, op) {
+            emit(out, diag(kind, cfg, if op.subkind == 1 { 0 } else { place_key(cfg, op.src) }, op.span, op.span, op.span));
         },
         SC_EXIT if op.subkind == SC_RETURN => {
             let ret = c.fns.get(cfg.fn_id as usize).map_or(c.types.error, |f| f.ret);

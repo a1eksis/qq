@@ -94,6 +94,7 @@ impl Walk<'_> {
             return EMPTY;
         }
         let rm = recv.0 | recv.1;
+        if cs.reset_p & 1 != 0 { self.cur.reset_p |= rm; }
         if cs.mut_p & 1 != 0 {
             self.cur.mut_p |= rm;
             self.cur.glob_mut |= recv_global;
@@ -153,6 +154,7 @@ impl Walk<'_> {
             let slot = pi + 1;
             let b = bit(slot.min(63));
             let global = self.global_root(a.expr);
+            if cs.reset_p & b != 0 { self.cur.reset_p |= m.0 | m.1; }
             if cs.mut_p & b != 0 {
                 self.cur.mut_p |= m.0 | m.1;
                 self.cur.glob_mut |= global;
@@ -190,7 +192,8 @@ impl Walk<'_> {
             };
             for edge in edges {
                 let (dst, global, expression) = slot(edge.dst_slot);
-                let (src, _, source) = slot(edge.src_slot);
+                let (mut src, _, source) = slot(edge.src_slot);
+                if edge.arena_src { src.1 |= src.0; src.0 = 0; }
                 if global != 0 { self.global_escape(src); }
                 self.add_store_edges(dst, src, expression, edge.dst_path, source.map(|id| (id, edge.src_path, edge.borrow_src)));
             }

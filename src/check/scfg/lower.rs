@@ -239,8 +239,12 @@ impl<'a> Walker<'a> {
 
     fn lvalue(&mut self, id: ExprId) -> u32 {
         match *self.expr(id) {
-            Expr::Field { base, .. } => { self.expr_value(base); }
-            Expr::Deref(base) if !matches!(self.expr(base), Expr::Ident(_)) => { self.expr_value(base); }
+            // A direct store checks the pointer loan without reading the previous pointee.
+            Expr::Deref(base) if matches!(self.expr(base), Expr::Ident(_)) => {
+                let src = self.place(base);
+                self.expr_op(base, op(SC_COPY).sub(SC_COPY_ADDRESS).data(SC_NO, src, SC_NO));
+            }
+            Expr::Field { base, .. } | Expr::Deref(base) => { self.expr_value(base); }
             Expr::Index { base, idx, .. } => { self.expr_value(base); self.expr_value(idx); }
             _ => {}
         }
@@ -257,6 +261,10 @@ impl<'a> Walker<'a> {
         let moved = !view && mode == AssignOp::Set && self.facts.owns(self.c.ty_of(rhs));
         let p = if view { self.bind_temp(rhs, val) } else if moved { self.source_place(rhs, val) } else { val };
         let d = self.next_generation(dst, p, moved);
+        // Desugared iterator sources own their temporary until the loop scope exits.
+        if moved && matches!(self.expr(lhs), Expr::Ident(n) if n.starts_with("__source$")) {
+            self.locals.push(Local { place: d, ty: self.c.ty_of(rhs), stmt: sid, managed: false });
+        }
         let k = if view { SC_BORROW } else if moved { SC_MOVE } else { SC_ASSIGN };
         self.stmt_op(sid, op(k).sub(op_code(mode)).data(d, if view { val } else { p }, if view { p } else { d }).flag(view));
         self.check_send(sid, d, ty);

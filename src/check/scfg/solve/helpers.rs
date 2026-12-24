@@ -101,20 +101,11 @@ pub(super) fn is_slice_or_str_expr(c: &Checked, eid: u32) -> bool {
     c.expr_ty.get(&ExprId(eid)).is_some_and(|t| matches!(c.types.get(*t), Ty::Str | Ty::Bytes | Ty::Slice { .. }))
 }
 pub(super) fn namespace_expr(c: &Checked, eid: ExprId) -> bool {
+    // A resolved call produces a value even when its expression carries a function id.
+    if matches!(c.program.arena.get_expr(eid).0, Expr::Call { .. }) { return false; }
     matches!(c.expr_res.get(&eid), Some(ExprRes::Fn(..) | ExprRes::FnVal(..) | ExprRes::MethodCall { .. } | ExprRes::Builtin(..) | ExprRes::ExternFn(..) | ExprRes::EnumVal(..) | ExprRes::Const(..) | ExprRes::ConstStr(..) | ExprRes::ConstArray(..)))
 }
 pub(super) fn call_returns_view(c: &Checked, op: ScfgOp) -> bool { is_view_expr(c, op.origin_expr) }
-pub(super) fn call_is_arena_reset(c: &Checked, op: ScfgOp) -> bool {
-    if op.origin_expr == SC_NO { return false; }
-    let Expr::Call { callee, .. } = c.program.arena.get_expr(ExprId(op.origin_expr)).0 else { return false };
-    let name = match c.program.arena.get_expr(*callee).0 {
-        Expr::Field { name, .. } => name,
-        Expr::Ident(name) if super::super::summary::direct_call_id(c, op.origin_expr)
-            .is_some_and(|fid| c.fns[fid as usize].recv.is_some()) => name,
-        _ => return false,
-    };
-    matches!(name.as_str(), "reset" | "rewind" | "close")
-}
 pub(super) fn arena_ty(c: &Checked, ty: crate::types::TyId) -> bool {
     let ty = match c.types.get(ty) { Ty::Ptr { inner, .. } => *inner, _ => ty };
     let Ty::Struct(sid) = c.types.get(ty) else { return false };

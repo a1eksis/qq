@@ -1,6 +1,6 @@
 /// Read checks, slot propagation, return/escape checks, and temp-copy provenance for Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_alias.*
-import safety_flags; import std/vec
+import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -29,6 +29,11 @@ pkg collect_source_deps(deps const *Vec<ScfgDep>, key uint, out *Vec<ScfgDep>) u
   if d.place==key || (!exact && d.place==root) || (key==root && key_root_only(d.place)==root):
    out.push(d)
 
+_invalidation_span(cfg const *Scfg, st const *ScfgState, d ScfgDep, fallback ScfgSpan) ScfgSpan:
+ if d.gen>=2 && d.gen-2<cfg.ops.len: return cfg.ops[d.gen-2].span
+ idx=st.find_inval(key_root_only(d.target))
+ if idx!=NO: st.inval_spans[idx].span else: fallback
+
 pkg check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if !emit || pid==NO || pid>=cfg.places.len || st.trust_depth>0: return
  k=place_key(cfg, pid); rk=root_key(cfg, pid)
@@ -36,7 +41,10 @@ pkg check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp Scfg
  if ci!=NO { emit_diag(out, SC_DIAG_CLOSED as byte, cfg.fn_id, rk, sp, ScfgSpan{}, st.closed[ci].span); return }
  mi=st.find_moved(k); if mi==NO && rk!=k: mi=st.find_moved(rk)
  if mi!=NO { emit_diag(out, SC_DIAG_MOVED as byte, cfg.fn_id, rk, sp, ScfgSpan{}, st.moved[mi].span); return }
- has_exact=false
+ check_loans(cfg, st, k, sp, out)
+
+pkg check_loans(cfg const *Scfg, st const *ScfgState, k uint, sp ScfgSpan, out *Vec<ScfgDiag>) uses alloc:
+ rk=key_root_only(k); has_exact=false
  if k!=rk:
   for i..st.deps.len { if st.deps[i].place==k { has_exact=true; break } }
  for i..st.deps.len:
@@ -52,9 +60,32 @@ pkg check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp Scfg
    tmi=st.find_moved(tk); if tmi==NO && trk!=tk: tmi=st.find_moved(trk)
    if tmi!=NO { emit_diag(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, st.moved[tmi].span); return }
   if d.gen!=0:
-   inv_i=st.find_inval(trk)
-   inv_sp=if inv_i!=NO: st.inval_spans[inv_i].span else: sp
+   inv_sp=_invalidation_span(cfg, st, d, sp)
    emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
+
+/// A store through a slice also changes the backing table and other handles to it.
+pkg table_targets(old const *Vec<ScfgDep>, key uint, through_slice bool, tables *Vec<uint>) uses alloc:
+ tables.push(key)
+ for i..old.len:
+  d=old[i]
+  if through_slice && d.kind>=SC_DEP_TABLE && d.place==key && !safety_util.has_u(tables, d.target): tables.push(d.target)
+ for i..old.len:
+  d=old[i]
+  if d.kind>=SC_DEP_TABLE && safety_util.has_u(tables, d.target) && !safety_util.has_u(tables, d.place): tables.push(d.place)
+
+/// A slice borrows the descriptor table in addition to the backing of its elements.
+pkg borrow_table(st *ScfgState, dst, src uint, sp ScfgSpan) uses alloc:
+ use deps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, src, &deps)
+ _=st.add_dep(dst, src, 0, sp, SC_DEP_TABLE)
+ for i..deps.len:
+  d=deps[i]; kind=if d.kind==SC_DEP_TABLE: SC_DEP_EMBEDDED_TABLE as byte else: d.kind
+  _=st.add_dep(dst, d.target, d.gen, d.origin, kind, d.flags & (~1), d.storage_place, d.storage_tail)
+
+pkg copy_elements(st *ScfgState, dst, src uint, through_slice bool = true) uses alloc:
+ use deps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, src, &deps)
+ for i..deps.len:
+  d=deps[i]
+  if !through_slice || d.kind!=SC_DEP_TABLE: _=st.add_dep(dst, d.target, d.gen, d.origin, d.kind, d.flags & (~1), d.storage_place, d.storage_tail)
 
 pkg prop_slot_to_dst(cfg const *Scfg, st *ScfgState, dst_k, src_pid uint, sp ScfgSpan, dep_kind byte, allow_temp bool = false, exact_addr bool = false) uses alloc:
  if dst_k==NO || src_pid==NO || src_pid>=cfg.places.len: return
@@ -87,8 +118,7 @@ pkg check_descendant_read(cfg const *Scfg, st const *ScfgState, key uint, sp Scf
  for i..sdeps.len:
   d=sdeps[i]
   if d.gen!=0 && d.place!=key && key_root_only(d.place)==key:
-   inv_i=st.find_inval(key_root_only(d.target))
-   inv_sp=if inv_i!=NO: st.inval_spans[inv_i].span else: sp
+   inv_sp=_invalidation_span(cfg, st, d, sp)
    emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
 
 pkg transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
@@ -223,8 +253,8 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
   use tmp=vec.new<ScfgDep>()
   for i..st.deps.len:
    d=st.deps[i]
-   if d.place!=sk || d.kind==3: continue
-   if (d.flags & 4)!=0 { tmp.push(ScfgDep{place=dk target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail}); continue }
+   if d.place!=sk: continue
+   if !dep_physical(d) { tmp.push(d); continue }
    if !base_is_idx && (base_is_ptr || (base_pk!=NO && d.target==base_pk)):
     fk=compose_field_key(d.target, fidx); found=false
     for j..st.deps.len:
@@ -244,8 +274,8 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
   use dt=vec.new<ScfgDep>(); had_d=false
   for j..st.deps.len:
    d=st.deps[j]
-   if d.place!=sk || d.kind==3: continue
-   if (d.flags & 4)!=0 { dt.push(ScfgDep{place=dk target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail}); continue }
+   if d.place!=sk: continue
+   if !dep_physical(d) { dt.push(d); continue }
    had_d=true; found2=false
    for k..st.deps.len:
     d2=st.deps[k]
@@ -263,6 +293,10 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
    inn=sm.tys[bty].a
    if !_is_owning_ty(sm, inn) && _is_str_or_scalar_record(sm, inn) && table_anchor(sm, cfg, st, sk, oex.a):
     st.clear_deps_of(dk); return
+   for i..st.deps.len:
+    d=st.deps[i]
+    if d.kind==SC_DEP_TABLE && (d.place==sk || d.place==key_root_only(sk)):
+     st.clear_deps_of(dk); copy_elements(st, dk, sk); return
   st.copy_deps(dk, sk)
   desc=bty<sm.tys.len && sm.tys[bty].kind==K_SLICE && _is_view_ty(sm, sm.tys[bty].a) && !_is_owning_ty(sm, sm.tys[bty].a)
   if !desc && !has_any_place_dep(st, dk) && key_root_kind(sk)!=SC_ROOT_TEMP:

@@ -8,7 +8,7 @@ fn setter() -> (Checked, ExprId, u32, ScfgOp, StoreEdge) {
     let origin_expr = c.program.arena.exprs.iter().enumerate().find_map(|(i, _)|
         (direct_call_id(&c, i as u32) == Some(fid)).then_some(i as u32)).unwrap();
     let call = ScfgOp { origin_expr, ..op(SC_CALL) };
-    let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 1, src_path: 0, borrow_src: false };
+    let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 1, src_path: 0, ..StoreEdge::default() };
     (c, pointer, caller, call, edge)
 }
 
@@ -85,7 +85,7 @@ fn replacement_checks_the_address_at_every_pointer_prefix() {
     let origin_expr = c.program.arena.exprs.iter().enumerate().find_map(|(i, _)|
         (direct_call_id(&c, i as u32) == Some(fid)).then_some(i as u32)).unwrap();
     let call = ScfgOp { origin_expr, ..op(SC_CALL) };
-    let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 32, src_path: 0, borrow_src: false };
+    let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 32, src_path: 0, ..StoreEdge::default() };
     assert!(unconditional_setter(&c, edge, call));
     for (conditional, generation, replace) in [(false, 0, true), (true, 0, false), (false, 1, false)] {
         let mut cfg = Scfg::new(caller);

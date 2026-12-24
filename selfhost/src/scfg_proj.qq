@@ -1,7 +1,7 @@
 /// Borrow, close, and projected-assignment transfers for the Safety CFG solver.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*
-import safety_flags; import std/vec
+import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -78,6 +78,16 @@ _indexed_address(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, inner, dst
   _=st.add_dep(dst, tgt, d.gen, op.span, op.flags, d.flags & (~1), d.storage_place, d.storage_tail)
  true
 
+_view_table(sm *Sema, eid uint) bool:
+ if eid>=sm.ctx.exprs.len: return false
+ ex=sm.ctx.exprs[eid]; if ex.kind==EK_ADDROF: return false
+ base=if ex.kind==EK_SLICE: ex.a elif ex.kind==EK_CAST: ex.b else: eid
+ if base>=sm.einfo.len || sm.einfo[base].ty>=sm.tys.len: return false
+ ty=sm.einfo[base].ty; t=sm.tys[ty]
+ if t.kind==K_PTR: return false
+ elem=if t.kind==K_ARRAY: t.a else: sm.vec_buf_elem(ty)
+ _is_view_ty(sm, elem)
+
 pkg transfer_borrow(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if op.place!=NO: check_read(sm, cfg, st, op.place, op.span, emit, out)
  has_ex=op.origin_expr!=NO && op.origin_expr<sm.ctx.exprs.len
@@ -132,9 +142,16 @@ pkg transfer_borrow(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum
    else: _=st.add_dep(dk, tk, 0, op.span, op.flags, addr_fl)
   elif op.subkind==3 || (has_ex && sm.ctx.exprs[op.origin_expr].kind==EK_LAMBDA):
    if op.subkind==3:
+    use copied=vec.new<ScfgDep>(); st.collect_copied(dk, tk, true, &copied)
+    for ci..copied.len { d=copied[ci]; _=st.add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
     for di..st.deps.len { if st.deps[di].place==dk && st.deps[di].target==tk: st.deps[di].gen=0 }
    _=st.add_dep(dk, tk, 0, op.span, op.flags, addr_fl)
-  else { st.clear_deps_of(dk); _=st.add_dep(dk, tk, 0, op.span, op.flags, addr_fl) }
+  elif op.subkind==0 && _view_table(sm, op.origin_expr):
+   st.clear_deps_of(dk); borrow_table(st, dk, tk, op.span)
+  else:
+   use backing=vec.new<ScfgDep>(); collect_source_deps(&st.deps, tk, &backing)
+   st.clear_deps_of(dk); _=st.add_dep(dk, tk, 0, op.span, op.flags, addr_fl)
+   for bi..backing.len { d=backing[bi]; if d.kind==3: _=st.add_dep(dk, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
  if !dir_addr && !with_ptr:
   for di..st.deps.len { if st.deps[di].place==dk: st.deps[di].flags&=~1 }
  if key_root_kind(drk)==SC_ROOT_TEMP && dk!=drk: _=st.add_dep(drk, tk, 0, op.span, op.flags)
@@ -171,34 +188,41 @@ pkg transfer_close(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit boo
       if key_root_only(st.closed[ci0].place)==trk && key_field_tag(st.closed[ci0].place)!=0:
        emit_diag(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, trk, op.span, ScfgSpan{}, st.closed[ci0].span); break
   st.mark_closed(tk, op.span); st.end_lifetime(tk, op.span)
-  ptr_close=false
+  subject=NO
   if op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_CALL:
    cex=sm.ctx.exprs[op.origin_expr]; cee=sm.ctx.exprs[cex.a]
-   if cee.kind==EK_FIELD && cee.a<sm.einfo.len && sm.einfo[cee.a].ty<sm.tys.len && sm.tys[sm.einfo[cee.a].ty].kind==K_PTR: ptr_close=true
-   elif cex.ival>0 && sm.ctx.cargs[cex.d].val<sm.einfo.len && sm.tys[sm.einfo[sm.ctx.cargs[cex.d].val].ty].kind==K_PTR: ptr_close=true
+   if cee.kind==EK_FIELD: subject=cee.a
+   elif cex.ival>0: subject=sm.ctx.cargs[cex.d].val
+  ty=if subject<sm.einfo.len: sm.einfo[subject].ty else: NO
+  ptr_close=ty<sm.tys.len && sm.tys[ty].kind==K_PTR
+  // A vector owns its descriptor table. Dropping it leaves borrowed element data live.
+  elem=if ty<sm.tys.len: sm.vec_buf_elem(ty) else: NO
+  borrowed=_is_view_ty(sm, elem) && !_is_owning_ty(sm, elem)
+  if borrowed && !ptr_close: return
   use old_d=vec.with_cap<ScfgDep>(st.deps.len)
   for di..st.deps.len: old_d.push(st.deps[di])
   exact=false
   if tk!=trk:
-   for di..old_d.len { if old_d[di].place==tk && dep_physical(old_d[di]) { exact=true; break } }
+   for di..old_d.len { if old_d[di].place==tk && dep_closes_target(old_d[di]) { exact=true; break } }
   if !owned && !exact && ps_n>0 && cfg.projections[ps_s+ps_n-1].kind==SC_PROJ_FIELD:
    for di..old_d.len:
     d=old_d[di]
-    if d.place!=trk || d.target==trk || !dep_physical(d) || d.storage_place!=0: continue
+    if d.place!=trk || d.target==trk || !dep_closes_target(d) || d.storage_place!=0: continue
     fk=copy_dep_place(tk, d.target, trk)
     if fk==NO: fk=d.target | (1 << 52)
     _mark_closed(cfg, st, fk, op.span, emit, out)
     for ci..old_d.len:
      c=old_d[ci]
-     if c.place==fk && c.target!=fk && dep_physical(c): _mark_closed(cfg, st, c.target, op.span, false, out)
+     if c.place==fk && c.target!=fk && dep_closes_target(c): _mark_closed(cfg, st, c.target, op.span, false, out)
   if !owned && (tk==trk || ptr_close):
    for di..old_d.len:
     d=old_d[di]
-    if d.place!=tk || d.target==tk || d.target==trk || !dep_physical(d) || d.storage_place!=0: continue
+    if d.place!=tk || d.target==tk || d.target==trk || !dep_closes_target(d) || d.storage_place!=0: continue
     _mark_closed(cfg, st, d.target, op.span, emit, out)
+    if borrowed: continue
     for ci..old_d.len:
      c=old_d[ci]
-     if c.place==d.target && c.target!=d.target && dep_physical(c): _mark_closed(cfg, st, c.target, op.span, false, out)
+     if c.place==d.target && c.target!=d.target && dep_closes_target(c): _mark_closed(cfg, st, c.target, op.span, false, out)
  elif tk!=NO && has_idx && !owned:
   cidx=NO
   for pi in ps_s..ps_s+ps_n:
@@ -210,7 +234,7 @@ pkg transfer_close(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit boo
   for di..st.deps.len: old_d2.push(st.deps[di])
   for di..old_d2.len:
    d=old_d2[di]
-   if ((fk_i!=NO && d.place==fk_i) || (fk_i==NO && key_root_only(d.place)==trk)) && d.target!=trk && dep_physical(d):
+   if ((fk_i!=NO && d.place==fk_i) || (fk_i==NO && key_root_only(d.place)==trk)) && d.target!=trk && dep_closes_target(d):
     _mark_closed(cfg, st, d.target, op.span, false, out)
 
 _assign_value_ty(sm *Sema, cfg const *Scfg, op ScfgOp) uint:
@@ -266,8 +290,29 @@ _assign_invalidate(sm *Sema, cfg const *Scfg, st *ScfgState, old const *Vec<Scfg
   d=st.deps[i]
   if d.place==except || d.place==er || d.kind==3 || !dep_invalidated(d, target): continue
   if dep_physical(d) && d.storage_place==0 && (d.kind==0 || d.kind==1) && _copied_parameter(sm, cfg, d.place, param, 16, &kk, &kv): continue
-  st.deps[i].gen=1; hit=true
+  if d.gen==0: st.deps[i].gen=st.current_op+1
+  hit=true
  if hit: st.record_inval(param, sp)
+
+/// One indexed store cannot replace other elements or the slice's table loan.
+pkg assign_indexed(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old const *Vec<ScfgDep>) bool uses alloc:
+ if op.dst>=cfg.places.len: return false
+ p=cfg.places[op.dst]; oe=NO
+ for i in p.projection_s..p.projection_s+p.projection_n:
+  if cfg.projections[i].kind==SC_PROJ_INDEX { oe=cfg.projections[i].origin_expr; break }
+ if oe>=sm.ctx.exprs.len || sm.ctx.exprs[oe].kind!=EK_INDEX: return false
+ base=sm.ctx.exprs[oe].a
+ if base>=sm.einfo.len || sm.einfo[base].ty>=sm.tys.len: return false
+ ty=sm.einfo[base].ty; t=sm.tys[ty]
+ if t.kind==K_PTR: return false
+ elem=if t.kind in K_ARRAY,K_SLICE: t.a else: sm.vec_buf_elem(ty)
+ if !_is_view_ty(sm, elem): return false
+ key=place_key(cfg, op.dst); use tables=vec.new<uint>(); table_targets(old, key, t.kind==K_SLICE, &tables)
+ use deps=vec.new<ScfgDep>(); collect_source_deps(old, place_key(cfg, op.src), &deps)
+ for i..deps.len:
+  d=deps[i]; kind=if d.kind==SC_DEP_TABLE: SC_DEP_EMBEDDED_TABLE as byte else: d.kind
+  for j..tables.len: _=st.add_dep(tables[j], d.target, d.gen, d.origin, kind, d.flags & (~1), d.storage_place, d.storage_tail)
+ true
 
 /// Project writes through typed pointer/with prefixes and preserve definite overwrites (mirrors Stage 0 `assign.rs`).
 pkg assign_transfer(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old const *Vec<ScfgDep>, is_sc bool) uses alloc:
@@ -314,7 +359,7 @@ pkg assign_transfer(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old con
      ch=old[j]
      if ch.place==tgt0 && dep_physical(ch):
       ch.flags|=(d.flags & 2)
-      if d.gen>ch.gen: ch.gen=d.gen
+      if ch.gen==0: ch.gen=d.gen
       aliases.push(ch)
  use tgts=vec.new<uint>(); use tex=vec.new<byte>()
  for i..aliases.len:

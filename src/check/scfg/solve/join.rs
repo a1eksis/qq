@@ -2,13 +2,12 @@
 use super::*;
 use crate::check::fx::FxMap;
 
-type Key = (u64, u64, Option<storage::StorageRef>, bool);
+type Key = (u64, u64, Option<storage::StorageRef>, bool, u8);
 
-fn key(d: &Dep) -> Key { (d.place, d.target, d.storage, d.epoch) }
+fn key(d: &Dep) -> Key { (d.place, d.target, d.storage, d.epoch, d.class()) }
 
 pub(super) fn merge_dep(old: &mut Dep, dep: Dep) -> bool {
     let mut changed = false;
-    if old.kind == 3 && dep.kind != 3 { old.kind = dep.kind; old.origin = dep.origin; changed = true; }
     if dep.generation > old.generation { old.generation = dep.generation; old.reset_op = dep.reset_op; changed = true; }
     if old.address && !dep.address { old.address = false; changed = true; }
     if !old.conditional && dep.conditional { old.conditional = true; changed = true; }

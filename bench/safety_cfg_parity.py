@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from cases import build_cases
+from safety_cfg_issue41 import CASES as ISSUE41_CASES, check_spans
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT_KEYS = {
@@ -186,6 +187,7 @@ main() uint uses state:
  sum(&count,stamp(&x))
 ''', False, ("E132",)),
 }
+CASES.update(ISSUE41_CASES)
 MALFORMED_INPUTS = {
     "duplicate_named_defaults": '''f(a uint=1,b uint=2,c uint=3) uint: a+b+c
 g() uint: f(a=1,a=2)
@@ -281,6 +283,7 @@ def check_cases(binaries):
                 raise AssertionError(name, *error.args) from error
             actual = Counter(row["code"] for row in reports[0]["findings"])
             assert actual == Counter(codes), (name, actual, codes)
+            check_spans(name, reports[0]["findings"])
         for name, source in MALFORMED_INPUTS.items():
             path.write_text(source)
             # Recovery from a malformed call must preserve legacy errors and defined shadow output.

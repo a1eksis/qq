@@ -6,7 +6,7 @@ import ast.*; import tys.*; import scfg_ir.*; import std/vec
 SC_DIAG_CLOSED=1; SC_DIAG_MOVED=2; SC_DIAG_VIEW_CLOSED=3; SC_DIAG_VIEW_MOVED=4
 SC_DIAG_VIEW_MUT=5; SC_DIAG_SELF_BORROW=6; SC_DIAG_SELF_ALIAS=7
 SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
-SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13
+SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13; SC_DIAG_CELL_VIEW=14
 
 struct ScfgDiag:
  kind byte
@@ -21,7 +21,7 @@ diag_code(kind byte) str:
   SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
   SC_DIAG_ESCAPE: "E122"
   SC_DIAG_ALIAS_MUT: "E132"
-  SC_DIAG_NON_SEND: "E134"
+  SC_DIAG_NON_SEND,SC_DIAG_CELL_VIEW: "E134"
   _: "E122"
 
 diag_msg(kind byte) str:
@@ -39,9 +39,12 @@ diag_msg(kind byte) str:
   SC_DIAG_UNINIT_TAKE: "take/drop of uninitialized mem.Uninit slot"
   SC_DIAG_NON_SEND: "non-Send value transferred across thread boundary"
   SC_DIAG_ALIAS_MUT: "cannot borrow value as mutable while also borrowed in the same call"
+  SC_DIAG_CELL_VIEW: "interior-mutable cell requires a view-free element type"
   _: "safety CFG violation"
 
-/// Borrow/provenance dependency: `place` depends on `target` (at `gen`), created at `origin`.
+SC_DEP_TABLE=4; SC_DEP_EMBEDDED_TABLE=5
+
+/// Generation 0 is live, 1 is stale, and values >=2 record the first invalidating operation plus two.
 /// `flags`: bit 0 = address (pointer identity), bit 1 = conditional, bit 2 = epoch-only.
 /// `storage_place`: 0 if none, otherwise `pid + 1` for partial-cleanup storage reference.
 struct ScfgDep:
@@ -53,6 +56,7 @@ struct ScfgDep:
  storage_tail uint
 
 pkg dep_physical(d ScfgDep) bool: (d.flags & 4)==0 && d.kind!=3
+pkg dep_closes_target(d ScfgDep) bool: dep_physical(d) && d.kind<SC_DEP_TABLE
 pkg dep_lifetime(d ScfgDep) bool: (d.flags & 4)==0
 
 /// Per-place invalidation/move/close provenance span.
@@ -82,7 +86,7 @@ struct ScfgSplitPair:
 
 struct ScfgState:
  reached bool
- trust_depth uint
+ trust_depth, current_op uint
  moved Vec<ScfgEvent>
  closed Vec<ScfgEvent>
  uninit_tracked Vec<uint>
@@ -244,12 +248,17 @@ pkg dep_invalidated(d ScfgDep, target uint) bool:
  true
 
 ScfgState.invalidate_deps_on(target uint, sp ScfgSpan, include_arena bool = false) uses alloc:
+ invalidate_deps_on_except(target, NO, sp, include_arena)
+
+ScfgState.invalidate_loans(target uint, sp ScfgSpan, arena bool) uses alloc:
  if target==NO: return
  had=false
  for i..deps.len:
   d=deps[i]
-  if !include_arena && d.kind==3: continue
-  if dep_invalidated(d, target) { deps[i].gen=1; had=true }
+  tracked=if arena: d.kind==3 else: d.kind>=SC_DEP_TABLE
+  if tracked && d.gen==0 && dep_invalidated(d, target):
+   deps[i].gen=current_op+1
+   had=true
  if had: record_inval(key_root_only(target), sp)
 
 /// End lifetime of `target` (close/drop): invalidates all lifetime deps matching `target`.
@@ -257,7 +266,9 @@ ScfgState.end_lifetime(target uint, sp ScfgSpan) uses alloc:
  if target==NO: return
  had=false
  for i..deps.len:
-  if dep_lifetime(deps[i]) && dep_invalidated(deps[i], target) { deps[i].gen=1; had=true }
+  if dep_lifetime(deps[i]) && dep_invalidated(deps[i], target):
+   if deps[i].gen==0: deps[i].gen=current_op+1
+   had=true
  if had: record_inval(key_root_only(target), sp)
 
 /// Invalidate epoch deps and projected field deps on scalar-field receiver mutations.
@@ -267,7 +278,8 @@ ScfgState.inval_scalar_fields(target uint, sp ScfgSpan) uses alloc:
  for i..deps.len:
   d=deps[i]
   if ((d.flags & 4)!=0 || (d.kind!=3 && key_field_tag(d.target)!=0)) && dep_invalidated(d, target):
-   deps[i].gen=1; had=true
+   if deps[i].gen==0: deps[i].gen=current_op+1
+   had=true
  if had: record_inval(key_root_only(target), sp)
 
 /// Invalidate all deps overlapping `target` EXCEPT the mutating handle `except_place` itself.
@@ -277,7 +289,9 @@ ScfgState.invalidate_deps_on_except(target, except_place uint, sp ScfgSpan, incl
  for i..deps.len:
   d=deps[i]
   if d.place==except_place || d.place==er || (!include_arena && d.kind==3): continue
-  if dep_invalidated(d, target) { deps[i].gen=1; had=true }
+  if dep_invalidated(d, target):
+   if deps[i].gen==0: deps[i].gen=current_op+1
+   had=true
  if had: record_inval(key_root_only(target), sp)
 
 /// Transfer heap-allocation field borrows and partial cleanup records from `old_root` to `new_root` on struct move.
@@ -290,17 +304,18 @@ ScfgState.reparent_field_deps(old_root, new_root uint) uses alloc:
  for i..partial_closed.len:
   if partial_closed[i].owner==oro: partial_closed[i].owner=nro
 
+_dep_class(k byte) byte: if k>=3: k else: 0
+
 _dep_same_id(a, b ScfgDep) bool:
- a.place==b.place && a.target==b.target && a.storage_place==b.storage_place && a.storage_tail==b.storage_tail && (a.flags & 4)==(b.flags & 4)
+ a.place==b.place && a.target==b.target && a.storage_place==b.storage_place && a.storage_tail==b.storage_tail && (a.flags & 4)==(b.flags & 4) && _dep_class(a.kind)==_dep_class(b.kind)
 
 ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte, flags byte = 0, st_pl uint = 0, st_tail uint = 0) bool uses alloc:
  if place==NO || target==NO || place==target: return false
  for i..deps.len:
   d=deps[i]
-  if d.place==place && d.target==target && d.storage_place==st_pl && d.storage_tail==st_tail && (d.flags & 4)==(flags & 4):
+  if d.place==place && d.target==target && d.storage_place==st_pl && d.storage_tail==st_tail && (d.flags & 4)==(flags & 4) && _dep_class(d.kind)==_dep_class(kind):
    chg=false
-   if d.kind==3 && kind!=3 { deps[i].kind=kind; deps[i].origin=origin; chg=true }
-   if gen>d.gen { deps[i].gen=gen; chg=true }
+   if gen!=0 && d.gen==0 { deps[i].gen=gen; chg=true }
    if (d.flags & 1)!=0 && (flags & 1)==0 { deps[i].flags&=~1; chg=true }
    if (d.flags & 2)==0 && (flags & 2)!=0 { deps[i].flags|=2; chg=true }
    return chg

@@ -11,7 +11,7 @@ struct ScfgFnSum:
  ret_a uint
  mut_p uint
  scalar_mut uint
- close_p uint
+ close_p, reset_p uint
  glob_p uint
  glob_mut uint
  mut_self_fmask uint
@@ -27,7 +27,7 @@ struct ScfgFnSum:
 struct ScfgStoreEdge:
  fid, dst_slot, src_slot uint
  dst_path, src_path uint
- borrow_src bool
+ borrow_src, arena_src bool
 
 /// Intra-struct self-field binding recorded for methods (`S.bind(): view = b.as_str()`).
 struct ScfgIntraEdge:
@@ -82,15 +82,31 @@ pkg compose_path(prefix, suffix uint) uint:
   tag=nxt
  tag
 
+SC_VEC_FROM=1; SC_VEC_FILLED=2; SC_VEC_SLICE=3; SC_VEC_ITEM=4; SC_VEC_CLEAR=5; SC_VEC_EXTEND=6
+
+pkg vec_op(sm *Sema, fid uint) uint:
+ if fid>=sm.fns.len || safety_util.std_short_name(sm.ctx, sm.fns[fid].module)!="vec": return 0
+ f=sm.fns[fid]; name=f.name
+ if p=str.index_of_byte(name, '$'): name=name[0..p]
+ if f.recv==NO:
+  if name=="from" && f.par_n==1: return SC_VEC_FROM
+  if name=="filled" && f.par_n==2: return SC_VEC_FILLED
+  return 0
+ if name in "as_slice","as_const_slice": return SC_VEC_SLICE
+ if name in "get","last","pop","swap_remove": return SC_VEC_ITEM
+ if name=="clear": return SC_VEC_CLEAR
+ if name=="extend_slice": return SC_VEC_EXTEND
+ 0
+
 pkg is_scalar_ty(sm *Sema, ty uint) bool: ty!=NO && ty>=T_BOOL && ty<=T_F64
 pkg is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
 
-pkg add_store_edge(sum *ScfgSum, fid, dst_slot, src_slot, dst_path, src_path uint, borrow_src bool) bool uses alloc:
+pkg add_store_edge(sum *ScfgSum, fid, dst_slot, src_slot, dst_path, src_path uint, borrow_src, arena_src bool) bool uses alloc:
  if dst_slot>=64 || src_slot>=64: return false
  for i..sum.stores.len:
   e=sum.stores[i]
-  if e.fid==fid && e.dst_slot==dst_slot && e.src_slot==src_slot && e.dst_path==dst_path && e.src_path==src_path && e.borrow_src==borrow_src: return false
- sum.stores.push(ScfgStoreEdge{=fid dst_slot src_slot dst_path src_path borrow_src})
+  if e.fid==fid && e.dst_slot==dst_slot && e.src_slot==src_slot && e.dst_path==dst_path && e.src_path==src_path && e.borrow_src==borrow_src && e.arena_src==arena_src: return false
+ sum.stores.push(ScfgStoreEdge{=fid dst_slot src_slot dst_path src_path borrow_src arena_src})
  true
 
 pkg add_intra_edge(sum *ScfgSum, fid, dst_fidx, src_fidx uint, kind byte) bool uses alloc:
@@ -108,6 +124,7 @@ pkg merge_fn_sum(dst *ScfgFnSum, src ScfgFnSum) bool:
  nm=dst.mut_p | src.mut_p; if nm!=dst.mut_p { dst.mut_p=nm; chg=true }
  ns=dst.scalar_mut | src.scalar_mut; if ns!=dst.scalar_mut { dst.scalar_mut=ns; chg=true }
  nc=dst.close_p | src.close_p; if nc!=dst.close_p { dst.close_p=nc; chg=true }
+ nr=dst.reset_p | src.reset_p; if nr!=dst.reset_p { dst.reset_p=nr; chg=true }
  ng=dst.glob_p | src.glob_p; if ng!=dst.glob_p { dst.glob_p=ng; chg=true }
  gm=dst.glob_mut | src.glob_mut; if gm!=dst.glob_mut { dst.glob_mut=gm; chg=true }
  fm=dst.mut_self_fmask | src.mut_self_fmask; if fm!=dst.mut_self_fmask { dst.mut_self_fmask=fm; chg=true }

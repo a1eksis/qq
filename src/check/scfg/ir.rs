@@ -16,6 +16,8 @@ pub const SC_CHECK_SEND: u8 = 10;
 pub const SC_TRUST: u8 = 11;
 pub const SC_EXIT: u8 = 12;
 
+pub const SC_COPY_ADDRESS: u8 = 2;
+
 pub const SC_RETURN: u8 = 1;
 pub const SC_BRANCH: u8 = 2;
 pub const SC_TRUST_ENTER: u8 = 3;

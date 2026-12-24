@@ -79,8 +79,8 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
     let base_key = alias::expr_key(c, cfg, base, 0);
     let mut copy = Vec::new();
     for d in &st.deps {
-        if d.place != src || d.kind == 3 { continue; }
-        if d.epoch { copy.push(Dep { place: dst, ..*d }); continue; }
+        if d.place != src { continue; }
+        if !d.physical() { copy.push(Dep { place: dst, ..*d }); continue; }
         if !indexed && (pointer || (base_key != u64::MAX && d.target == base_key)) {
             let target = compose_field(d.target, index);
             let start = copy.len();
@@ -104,8 +104,8 @@ fn deref(c: &Checked, st: &mut State, facts: &Facts, op: ScfgOp, dst: u64, src: 
     let mut copy = Vec::new();
     let mut found = false;
     for d in &st.deps {
-        if d.place != src || d.kind == 3 { continue; }
-        if d.epoch { copy.push(Dep { place: dst, ..*d }); continue; }
+        if d.place != src { continue; }
+        if !d.physical() { copy.push(Dep { place: dst, ..*d }); continue; }
         found = true;
         let start = copy.len();
         copy.extend(st.deps.iter().copied().filter(|child| child.place == d.target && child.target != dst));
@@ -152,6 +152,11 @@ pub(super) fn temporary(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, 
                     if c.types.structs[sid.0 as usize].fields.iter().all(|f| f.ty == c.types.str_ || is_scalar_ty(c, f.ty))))
                 && table_anchor(c, cfg, st, src, *base) {
                 st.clear_deps(dst);
+                return;
+            }
+            if matches!(c.types.get(c.ty_of(*base)), Ty::Slice { .. }) && st.source_deps(src).any(|d| d.kind == TABLE) {
+                st.clear_deps(dst);
+                projection::copy_elements(st, dst, src, true);
                 return;
             }
             st.copy_deps(dst, src);

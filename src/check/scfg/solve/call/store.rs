@@ -202,7 +202,7 @@ mod tests {
         }
         let _ = add_dep(&mut st, Dep { place: place_key(&cfg, v), target: place_key(&cfg, owner), ..Dep::default() });
         let before = st.deps.clone();
-        let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 1, src_path: 0, borrow_src: false };
+        let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 1, src_path: 0, ..StoreEdge::default() };
         let source = super::source(&c, &cfg, &before, v, None, 0, ScfgSpan::default());
         assert!(install(&c, &cfg, &mut st, &before, edge, op(SC_CALL), p, Some(pointer), &source));
         assert_eq!(st.deps.iter().filter(|d| d.place == place_key(&cfg, p)).count(), 2);
@@ -236,7 +236,7 @@ mod tests {
             let _ = add_dep(&mut st, Dep { place, target, address: true, kind: 1, ..Dep::default() });
         }
         let old = st.deps.clone();
-        let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 1, src_path: 0, borrow_src: false };
+        let edge = StoreEdge { fid, dst_slot: 1, src_slot: 2, dst_path: 1, src_path: 0, ..StoreEdge::default() };
         let source = super::source(&c, &cfg, &old, v, None, 0, ScfgSpan::default());
         assert!(install(&c, &cfg, &mut st, &old, edge, op(SC_CALL), p, Some(expression), &source));
         assert!(st.deps.iter().any(|d| d.place == key && d.target == place_key(&cfg, after)));

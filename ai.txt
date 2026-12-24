@@ -1,6 +1,6 @@
 # qq v0.8.17 cheatsheet
 
-Static types, one file per module, no GC or lifetime annotations. Check `qq --version`. The [SDK](https://qq-lang.com/install/?mode=ci) finds its own `std/`. For a separate build, set `QQ_STD` to the absolute path of the matching library.
+Static types, one file per module, no GC or lifetime annotations. These notes follow the source checkout. Check `qq --version`. The [SDK](https://qq-lang.com/install/?mode=ci) finds its own `std/`. For a source build, set `QQ_STD` to the absolute path of the matching library.
 
 ## Write and test a program
 
@@ -28,7 +28,7 @@ main() uses io alloc:
 
 ## Names and types
 
-- Top-level names default to public. Prefix functions, methods, structs, enums or explicit `const` with `pkg` to share them within the nearest `qq.toml` source tree (otherwise the same directory). `_name` stays file-local even with `pkg`.
+- Top-level names default to public. Prefix functions, methods, structs, enums or explicit `const` with `pkg` to share them within the nearest `qq.toml` source tree (otherwise the same directory). `_name` stays file-local even with `pkg`. Reading `_field` from another file gives `E113`.
 - `mod.sym` resolves siblings before std. Disambiguate with `import std/iter as it`. Select names with `import m: A, B` or `import m.*`. `Vec` and `Buf` are preloaded.
 - Bind `x=e` or `x T=e`. Local bindings are mutable by default and reject the `mut` prefix. `xs Vec<uint>=[1,2,3]` builds a vector. `xs=[1,2,3]` builds an array. Globals include `mut g=0`, `LIMIT=255`, `const K byte[_]=[1,2]`. `K[..]` is read-only. A trailing type applies to the group in `f(a,b *T)`. Untyped `a,b` default to `uint`.
 - `byte half word uint` are unsigned 8/16/32/64-bit. `i8 i16 i32 int` are signed. Also `f32 f64 bool void`. `str` is a read-only byte view, `bytes` a writable one. `T[N]` is an array, `[]T` a writable slice, `const []T` a read-only slice. Pointers are `*T` or `const *T`.
@@ -44,6 +44,7 @@ main() uses io alloc:
 - `for v in T.variants` gives `v.name`, zero-based `v.index` and `v.field_count`. For `v.value`, check `T.is_plain_enum` or filter with `if v.field_count==0`. `Mode.kind` can name a variant. Generic `T.kind` reads the type property.
 - `?T` holds `none` or a value. Use `if x=opt:`, `while x = opt:`, `x=opt else return v`, `opt ?? v` or `opt?`. `opt ?? 0 == 1` compares the unwrapped value or fallback with `1`. On `none`, `opt?` returns `none` from a `?R` function or fails the current test. `opt==none` checks the outer tag without moving it.
 - Declare errors with `type E=a|b` and return `R!E`. Use `fail a` or a guard such as `n<=255 else big`. Propagate with `?`, handle with `f() !a|b: 0`, `f() !a|b as e: ...` or `f() catch { a: 0 _: 1 }`. Nested braced handlers require `:`, e.g. `!tag: { ... }`. `_=f()` explicitly discards the result.
+- Typed error payloads are for checking only. Given `read() uint!bad(uint): fail bad(3)`, `read() !bad(n): n` binds the payload to `n`. Use bare tags for builds, runs and tests, including in imports.
 - `+ - *` wrap on integers. Division by zero traps. Shift counts are masked. Use `lo<=x<=hi`, `x in 1,2`, `s?[i]` for optional indexing, `s[a..b]` for slicing. Updates include `max=`, `min=` and `??=`.
 - Constants narrow in range and promote to floats when exact. Comparisons can widen. For `x uint`, `b byte=x&255`, `x>>56` and `x%256` fit. Use `as` for intentional truncation. `f32` widens to `f64`.
 - `r"raw"`, `'\x7f'`, `f"{x:04x} {y:.2}"`. Integers support `:d :o :x :X :b :c`, spaces `:4d` and zeros `:04 :04o :08b` with widths 1–64. `:.0` through `:.9` round floats to nearest, ties to even. Append in place with `b.push(f"k={v}")`. A non-retaining call like `puts(f"{buf}")` borrows the buffer for the call.
@@ -58,6 +59,7 @@ main() uses io alloc:
 - For disjoint writes, split a local scalar array or slice at stable `uint` bounds. Pass adjacent views inline or named to a non-retaining free function, e.g. `f(a[..m],a[m..])`. Bind all views first to reuse them. For 3–63 slices pass one per parameter in any order. A pair may include extra scalar names, fields or numeric and boolean literals. Methods need an independent non-owning local record of scalars and no retention, `mem` or `trust`.
 - Tests, file-private and `pkg` helpers infer effects. Public callers declare `uses mem alloc io net mmio panic sync state` as needed. Module `mut` globals require safe `state`. This effect is rejected in `par` workers. Use `par.SharedLock` instead. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
 - A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `use sc=par.scope(); sc.go(worker,job)?` to join on exit. Arguments and results must be `Send`. `SharedLock.with_mut(f)` and `mutate(f)` run under the lock. `with_mut` returns a `Send` result. Keep borrowed views and thread-bound handles local.
+- For shared cancellation use `ctx=context.with_cancel(none)`. Pass `ctx.clone()` to a worker. `ctx.cancel()` wakes waiters on clones and descendants. `wait_cancelled()` waits only for cancellation. Check `done()` for cancellation or deadline expiry.
 - Safe shared state (`std/par`, `uses alloc sync`, zero `mem`): `s=par.shared(v)` shares read-only state (`s.clone()`, `s.as_ref()` -> `const *T`, `s.take_last()` -> `?T`). `lk=par.shared_lock(v)` guards mutable state (`use g=lk.lock()`, mutate via `g.as_mut()`, `lk.take_last()` -> `?T`). `os=par.oneshot<T>()` returns one owned value (`os.send(v)`, `os.recv()` -> `?T`).
 - Safe atomics & coordination (`std/sync`): `sync.atomic(0)` uses interior mutability so `Shared<Atomic>.as_ref().inc()` / `.add(n)` / `.load()` / `.store(x)` / `.cas(exp,des)` work through `const *` with zero `mem`. Same for `sync.cancel()`, `sync.once()`, `sync.spinlock()`. Note `sync.Pool.submit`/`sync.par_for` take raw `uint` contexts (`uses mem`) whereas `par.pool_submit`/`par.for_each`/`par.map`/`par.reduce`/`par.join` are safe (`uses sync`).
 
@@ -68,6 +70,7 @@ main() uses io alloc:
 - `json.object()`/`json.array()` build typed values. `json.obj_get_str()` decodes a string to `Buf`. `json.obj_iter(s)` and `json.arr_iter(s)` pull zero-alloc raw views and allow `alloc` in loops. Check `it.ok()` after exhaustion. `json.obj_each()` validates the whole object and lends callback-only raw views. `csv.writer(&buf)?` streams fields (`field`, `end`) and `csv.Reader.next_row(&row)` reuses `row` while borrowing its source.
 - `url.query(&buf)` appends encoded fields and chooses `?` or `&`. `yaml.Doc.entries(id)` iterates `(key,child)` pairs in one pass, and `Doc.at(id,i)` reads by index. `json.Parser` direct field writes infer `mem` (use `peek`, `advance`, `skip_byte`, `skip_ws`), and `obj_get()`/`arr_get()` return raw slices.
 - `io.read_stdin()` reads bounded chunks into `Buf`. `io.read_line()` returns an owned line, strips LF/CRLF, but reads one byte at a time. For buffered lines, use `bufio.reader_file(f).read_line_into(&buf)` or `bufio.reader_stdin().read_line_into(&buf)`.
+- `gzip_enc.compress_str_level(s,6)` and `gzip_enc.compress_level(data,6)` take levels 1, 6 or 9. Dynamic Huffman coding is an option up to 65,535 input bytes. For streaming, use `e=gzip_enc.encoder()`, `e.write(chunk,&out)` and `e.finish(&out)`. The streaming encoder takes no level.
 - `Buf.take()`, `Vec.take()` and `Obj.into_buf()` transfer owned storage. `Buf.push_bytes(b)` appends a byte slice without `uses mem` and `Buf.drain_prefix(n)` shifts unread bytes in place. `OwnedStrMap.get_or_put(k,def)` copies keys and evaluates `def` eagerly. `get_or_put_with(k,|| make())` builds only on a miss. `retain(f)` filters entries. Use `Map.iter_ref()` for borrowed entries or `Map.into_iter()` to consume the map.
 - Web apps can upload typed pixels through `webgl`, snapshot mono samples with `webaudio.pcm()`, handle keyup and poll gamepads through `web`, and hand an OffscreenCanvas to a WebGL2 worker.
 
@@ -75,11 +78,12 @@ main() uses io alloc:
 
 - `qq init demo` creates an app. `qq init --lib units` creates a library. Work in the directory containing `qq.toml`.
 - Preview `qq add github.com/owner/units@v0.1.0 --dry-run --json`. Check `pkgs[0]` for the commit, hash and effects. Replace the tag with that commit and drop `--dry-run` to add. Import `units/lib`. Commit `qq.toml` and `qq.lock` together.
+- Dependencies need explicit grants for `trust`, `mem` and `extern`. Review each dependency, including transitive ones. In the root `qq.toml`, `units = ["trust"]` under `[allow-unsafe]` permits only `trust` for `units`. `--allow-effects` can restrict this further.
 - `qq sync --json` fills the shared cache. Check the lockfile diff. `qq sync --locked --json` requires the lockfile and cache, never fetches or rewrites the lock. `qq pkg-verify --json` checks the dependency graph, sources and effects offline. `qq info units --json` shows the resolution.
 
 ## Find code and check changes
 
-- `qq help COMMAND` writes to stdout on success. Usage errors go to stderr. `qq std` lists modules. `qq std bytes json` shows public APIs. `qq guide std bytes crypto` prints compact everyday signatures. `qq find "read line" "parse u64"` searches multiple phrases. Use `qq doc --no-deps std/bytes` for full docs before raw `std/*.qq` reads. `qq std --json` adds counts and descriptions. Inspect views with `qq ownership Reader.take --json std/bytes`.
+- `qq help COMMAND` writes to stdout on success. Usage errors go to stderr. `qq std` lists modules. `qq std bytes json` shows public APIs. `qq guide std bytes crypto` prints compact everyday signatures. `qq find "read line" "parse u64"` searches multiple phrases. Use `qq doc std/bytes.Reader.take` for one method or `qq doc --no-deps std/bytes` for the module. `qq std --json` adds counts and descriptions. Inspect views with `qq ownership Reader.take --json std/bytes`.
 - `qq s --json FILE` lists declarations even on type errors. `--pub` hides `_` and `pkg` names. `qq x NAME -b 512 FILE` caps context at 512 bytes. Use `qq refs NAME FILE`, `qq m FILE` and `qq impact NAME --tests FILE`.
 - `qq c --json FILE` exits 0 clean, 1 errors, 2 usage. `--warn-leaks` adds leak checks. `qq explain E130 --json` works offline. `--fix --dry-run` previews edits even at exit 1. `--fix --atomic` rechecks before writing.
 - `qq t FILE` runs inline tests. Failed assertions report file and line, and fallible tests name their error tags in human and JSON output. With no files, `qq test` runs the manifest entry and all `.qq` files under the source directory. `-k TEXT` filters names. `--affected NAME` takes one root and supports `-k`. `qq d FILE` compares backends. Use `-t interp` with `--strict-borrows`. `qq t -t interp --interleave=16 FILE` explores thread schedules.

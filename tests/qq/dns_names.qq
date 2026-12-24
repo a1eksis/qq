@@ -108,3 +108,22 @@ test "DNS label boundaries survive the local bitmap cutoff and the last 14-bit o
    rejected = false
    _ = dns.decode(bad.as_str()) !bad_dns { rejected = true }
    assert(rejected)
+
+test "Truncated domain-name RDATA does not bleed label-start bits into later compression pointers":
+ // Ans1 has truncated CNAME RDATA (\x03abc with no NUL terminator) at offset 23.
+ // Ans3 attempts to point to offset 23 via 0xc017, which must be rejected.
+ w = bytes.writer()
+ w.u16_be(99); w.u16_be(0x8180); w.u16_be(0); w.u16_be(3); w.u16_be(0); w.u16_be(0)
+ w.u8(0); w.u16_be(dns.TYPE_CNAME); w.u16_be(1); w.u32_be(0); w.u16_be(4); w.str("\x03abc")
+ w.str("\x04evil\x00"); w.u16_be(dns.TYPE_A); w.u16_be(1); w.u32_be(0); w.u16_be(4); w.u32_be(0x01020304)
+ w.u16_be(0xc017); w.u16_be(dns.TYPE_A); w.u16_be(1); w.u32_be(0); w.u16_be(4); w.u32_be(0x05060708)
+ rej = false
+ _ = dns.decode(w.as_str()) !bad_dns { rej = true }
+ assert(rej)
+ // Valid CNAME RDATA still allows subsequent compression pointers to its labels.
+ w2 = bytes.writer()
+ w2.u16_be(100); w2.u16_be(0x8180); w2.u16_be(0); w2.u16_be(2); w2.u16_be(0); w2.u16_be(0)
+ w2.u8(0); w2.u16_be(dns.TYPE_CNAME); w2.u16_be(1); w2.u32_be(0); w2.u16_be(5); w2.str("\x03abc\x00")
+ w2.u16_be(0xc017); w2.u16_be(dns.TYPE_A); w2.u16_be(1); w2.u32_be(0); w2.u16_be(4); w2.u32_be(0x01020304)
+ m2 = dns.decode(w2.as_str())?
+ assert(m2.answers[1].name_str() == "abc")

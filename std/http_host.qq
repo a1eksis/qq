@@ -2,6 +2,7 @@
 import std/http
 import std/http_frame
 import std/str
+import std/str_hex
 import std/url
 import std/vec
 
@@ -39,25 +40,61 @@ pkg endpoint(s str) bool: _valid_host(s, true)
 /// `authority-form` for `CONNECT`, or `asterisk-form` `*` for `OPTIONS`).
 pkg valid_target(method, target str) bool: target_authority(method, target) != none
 
-/// Returns the target authority for the Host field, or an empty string to use the endpoint.
-pkg target_authority(method, target str) ?str:
+// Splits a validated Host authority into `(host, port_num)` with default port `def_port` (`0` = none).
+_split_auth(s str, def_port uint) (str, uint):
+ if s.len > 0 && str.is_digit(s[s.len - 1]):
+  if i = str.last_index_of_byte(s, ':'):
+   p = 0
+   for c in s[i + 1..]: p = p * 10 + ((c - '0') as uint)
+   return (s[..i], p)
+ (s, def_port)
+
+// RFC 3986 §6.2.2 folds ASCII case and decodes only unreserved percent-encoded octets.
+_norm_host_byte(s str, p *uint) uint:
+ c = s[*p]; *p += 1
+ if c == '%':
+  c = ((str_hex.digit(s[*p]) & 15) << 4) | (str_hex.digit(s[*p + 1]) & 15); *p += 2
+  if !str.is_alnum(c) && !(c in '-', '.', '_', '~'): return 256 + (c as uint)
+ if 'A' <= c <= 'Z': c += 32
+ c as uint
+
+_eq_host_norm(a, b str) bool:
+ if str.eq_ignore_ascii(a, b): return true
+ if a.len > 0 && a[0] == '[': return false
+ if b.len > 0 && b[0] == '[': return false
+ i = 0; j = 0
+ while i < a.len && j < b.len:
+  if _norm_host_byte(a, &i) != _norm_host_byte(b, &j): return false
+ i == a.len && j == b.len
+
+/// Returns the target authority and default port (`80` for http, `443` for https, `0` otherwise).
+pkg target_info(method, target str) ?(str, uint):
  if target.len == 0: return none
- if target == "*": return if method == "OPTIONS": "" else: none
- if method == "CONNECT": return if valid(target, true): target else: none
+ if target == "*": return if method == "OPTIONS": ("", 0) else: none
+ if method == "CONNECT": return if valid(target, true): (target, 0) else: none
  if target[0] == '/':
   if target.len >= 2 && target[1] == '/': return none
-  return if url.valid_target_chars(target[1..]): "" else: none
+  return if url.valid_target_chars(target[1..]): ("", 0) else: none
  if str.index_of_byte(target, '#') != none: return none
  u, tail = url.parse_target(target) !badurl: return none
- target[u.scheme.len + 3..target.len - tail.len]
+ dp = if u.scheme == "https": 443 else: 80
+ (target[u.scheme.len + 3..target.len - tail.len], dp)
 
-// An explicit Host must agree with an absolute target. CONNECT can elide a default port in Host.
-pkg matches_target(value, authority str, connect bool) bool:
- if authority.len == 0: return valid(value)
+/// Returns the target authority for the Host field, or an empty string to use the endpoint.
+pkg target_authority(method, target str) ?str:
+ a, _ = target_info(method, target)?
+ a
+
+// An explicit Host must agree with an absolute/CONNECT target (case-insensitive host, canonical port).
+pkg matches_target(value, authority str, connect bool, def_port uint = 0) bool:
+ if !valid(value): return false
+ if authority.len == 0: return true
  if str.eq_ignore_ascii(value, authority): return true
- if !connect: return false
- port = str.last_index_of_byte(authority, ':') else return false
- str.eq_ignore_ascii(value, authority[..port])
+ vh, vp = _split_auth(value, def_port)
+ ah, ap = _split_auth(authority, def_port)
+ if !_eq_host_norm(vh, ah): return false
+ if vp == ap: return true
+ connect && vp == 0 && (ap == 80 || ap == 443)
 
 /// True if `raw` begins with an HTTP/1.0 request or response start-line.
 _is_http10_raw(raw const *str.Buf, hs const *vec.Vec<http.Header>, is_req bool) bool:

@@ -52,7 +52,7 @@ _header_line(s str, end uint, pos *uint) ?http.Header:
 _parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>) ?Head:
  is_req = kind == REQUEST
  h = Head{boff = end + 2}
- host = false; v10 = false; i = 0
+ host = false; v10 = false; i = 0; req_auth = ""; req_dp = 0; is_conn = false
  if is_req:
   m = http_wire.token(s, 0, end)?
   if m == end || s[m] != ' ': return none
@@ -64,7 +64,8 @@ _parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>) ?Head:
   if ver != "HTTP/1.1\r\n":
    if ver != "HTTP/1.0\r\n": return none
    v10 = true
-  if !http_host.valid_target(s[..m], s[m + 1..p]): return none
+  req_auth, req_dp = http_host.target_info(s[..m], s[m + 1..p])?
+  is_conn = s[..m] == "CONNECT"
   h.sp1 = m; h.sp2 = p
  else:
   if end < 15 || s[12] != ' ': return none
@@ -96,7 +97,7 @@ _parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>) ?Head:
    if v10 || h.is_ch || h.has_cl || !str.eq_ignore_ascii(val, "chunked"): return none
    h.is_ch = true
   elif is_req && nl == 4 && (s[f.name_off] | 32) == 'h' && str.eq_ignore_ascii(nm, "host"):
-   if host || !http_host.valid(val): return none
+   if host || !http_host.matches_target(val, req_auth, is_conn, req_dp): return none
    host = true
  if is_req:
   if !v10 && !host: return none
@@ -306,7 +307,7 @@ pkg read_tcp(c *net.TcpStream, rbuf ?*str.Buf, max_body, kind, dl uint, ready ui
 
 /// Validates `Name: Value` lines (`\r\n`-sep). `mode`: 0=resp, 1=req, 2=ordered req.
 /// Returns 0 invalid, else bitmask: 1=ok, 2=TE:chunked, 4=Host, 8=Connection, 16=Content-Length.
-_check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = "", connect bool = false) uint:
+_check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = "", connect bool = false, def_port uint = 0) uint:
  if eh.len == 0: return 1
  if eh.len > _MAX_HDR: return 0
  i = 0; fl = 1; hcnt = 0
@@ -327,7 +328,7 @@ _check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = ""
   elif nm.len == 4 && str.eq_ignore_ascii(nm, "host"):
    if mode == 1: return 0
    if mode == 2:
-    if (fl & 4) != 0 || !http_host.matches_target(vl, authority, connect): return 0
+    if (fl & 4) != 0 || !http_host.matches_target(vl, authority, connect, def_port): return 0
     fl |= 4
   elif nm.len == 17 && str.eq_ignore_ascii(nm, "transfer-encoding"):
    if mode != 0 || (fl & 2) != 0 || !str.eq_ignore_ascii(vl, "chunked"): return 0
@@ -345,9 +346,9 @@ pkg build_req(method, host str, port uint, path, eh, body str, raw_order bool, d
  (http_wire.token(method, 0, method.len) ?? 0) == method.len else badhttp
  connect = method == "CONNECT"
  http_host.endpoint(host) && (!connect || body.len == 0) else badhttp
- authority = http_host.target_authority(method, path) else badhttp
+ authority, tgt_dp = http_host.target_info(method, path) else badhttp
  want_len = body.len > 0 || method in "POST", "PUT", "PATCH"
- hf = _check_extra_hdrs(eh, if raw_order: 2 else: 1, body.len, want_len, authority, connect)
+ hf = _check_extra_hdrs(eh, if raw_order: 2 else: 1, body.len, want_len, authority, connect, tgt_dp)
  if hf == 0: fail badhttp
  rb = str.buf_with_cap(128 + path.len + eh.len + (if body.len > 65536: 0 else: body.len))
  rb.push(method); rb.push_byte(' '); rb.push(path); rb.push(" HTTP/1.1\r\n")

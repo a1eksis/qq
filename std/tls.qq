@@ -85,6 +85,16 @@ TlsConfig.select_key_share(want_group half) half:
  for g in key_share_groups:
   if g==GROUP_X25519&&has_group(g): return GROUP_X25519
  0
+/// Returns the ClientHello SNI hostname, supporting both single-record and fragmented parses.
+TlsConfig.sni_name() str:
+ if sni.len>0: return sni
+ if rv=_raw_ext(self,EXT_SNI): if rv.len>=5 { nl=read_u16_be(rv,3); if nl>0&&5+nl<=rv.len: return rv[5..5+nl] }
+ ""
+/// Returns the first offered ALPN protocol, supporting both single-record and fragmented parses.
+TlsConfig.first_alpn() str:
+ if alpn.len>0: return alpn[0]
+ if rv=_raw_ext(self,EXT_ALPN): if rv.len>=4 { al=rv[2] as uint; if al>0&&3+al<=rv.len: return rv[3..3+al] }
+ ""
 /// Releases the configuration's owned lists and extension storage.
 TlsConfig.close() uses alloc:
  versions.close(); ciphers.close(); ext_order.close(); groups.close(); sig_algs.close()
@@ -292,7 +302,7 @@ _parse_ch_body(b str,cfg *TlsConfig) bool uses alloc:
   elif !_parse_ch_ext_common(eid,ed,cfg): return false
  _no_dup_h(&cfg.ext_order)
 
-_parse_ch_multi(b str,cfg *TlsConfig) bool uses alloc:
+_parse_ch_multi(b str,cfg *TlsConfig,rec str) bool uses alloc:
  o=_parse_ch_head(b,cfg) else return false
  while o<b.len:
   if b.len-o<4: return false
@@ -302,9 +312,10 @@ _parse_ch_multi(b str,cfg *TlsConfig) bool uses alloc:
    if ed.len<5||read_u16_be(ed,0)!=ed.len-2||ed[2]!=0: return false
    nl=read_u16_be(ed,3); if nl==0||nl!=ed.len-5||!_sni_ok(ed[5..5+nl]): return false
    cfg.add_raw_ext(eid,ed)
+   if p=str.find(rec,ed[5..5+nl]): cfg.sni=rec[p..p+nl]
   elif eid==EXT_ALPN:
    if ed.len<3||read_u16_be(ed,0)==0||read_u16_be(ed,0)!=ed.len-2: return false
-   ao=2; while ao<ed.len { al=ed[ao] as uint; ao++; if al==0||al>ed.len-ao { return false }; ao+=al }
+   ao=2; while ao<ed.len { al=ed[ao] as uint; ao++; if al==0||al>ed.len-ao { return false }; ap=ed[ao..ao+al]; if p=str.find(rec,ap): cfg.alpn.push(rec[p..p+al]); ao+=al }
    cfg.add_raw_ext(eid,ed)
   elif !_parse_ch_ext_common(eid,ed,cfg): return false
  _no_dup_h(&cfg.ext_order)
@@ -321,7 +332,7 @@ parse_client_hello(rec str) TlsConfig!badtls uses alloc:
     if hl==rl-4 { _parse_ch_body(rec[9..9+hl],&cfg) else badtls; return cfg }
   bb=str.buf_new()
   _unwrap_hs(rec,0x01,&bb) else badtls
-  _parse_ch_multi(bb.as_str(),&cfg) else badtls
+  _parse_ch_multi(bb.as_str(),&cfg,rec) else badtls
   return cfg
  if rec.len<4||rec[0]!=0x01: fail badtls
  hl=((rec[1] as uint)<<16)|read_u16_be(rec,2)
@@ -378,15 +389,14 @@ ja4_str(cfg *TlsConfig,is_ip,is_quic bool) str.Buf uses alloc:
  mv half = 0; for v in cfg.versions { if !is_grease(v)&&0x0300<=v<=0x0304&&v>mv: mv=v }
  if mv==0: mv=cfg.client_ver
  out.push(match mv { 0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10", 0x0300: "s3", _: "00" })
- out.push_byte(if is_ip||cfg.sni.len==0: 'i' else: 'd')
+ out.push_byte(if is_ip||cfg.sni_name().len==0: 'i' else: 'd')
  cc=0; for c in cfg.ciphers: if !is_grease(c): cc++
  ec=0; for e in cfg.ext_order: if !is_grease(e)&&_ext_active(cfg,e): ec++
  _push_d2(&out,cc); _push_d2(&out,ec)
- if cfg.alpn.len==0 { out.push("00") } else:
-  a=cfg.alpn[0]
-  if a.len==0 { out.push("00") } else:
-   c0=a[0]; c1=a[a.len-1]; hx="0123456789abcdef"
-   if _is_alnum(c0)&&_is_alnum(c1) { out.push_byte(c0); out.push_byte(c1) } else { out.push_byte(hx[(c0 as uint)>>4]); out.push_byte(hx[(c1 as uint)&15]) }
+ a=cfg.first_alpn()
+ if a.len==0 { out.push("00") } else:
+  c0=a[0]; c1=a[a.len-1]; hx="0123456789abcdef"
+  if _is_alnum(c0)&&_is_alnum(c1) { out.push_byte(c0); out.push_byte(c1) } else { out.push_byte(hx[(c0 as uint)>>4]); out.push_byte(hx[(c1 as uint)&15]) }
  out.push_byte('_')
  if cfg.ciphers.len<=64 { sa half[64]; n=cfg.ciphers.len; for i..n { sa[i]=cfg.ciphers[i] }; _sort_arr(sa[..n]); bf byte[320]; bl,_=_fmt_hex4_sl(bf[..],0,sa[..n],false); _push_sha12(&out,bf[..bl] as str) }
  else { bb=str.buf_with_cap(cfg.ciphers.len*5); sc=vec.with_cap<half>(cfg.ciphers.len); for c in cfg.ciphers { sc.push(c) }; _sort_h(&sc); _=_push_hex4_sl(&bb,sc[..],false); _push_sha12(&out,bb.as_str()) }

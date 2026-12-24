@@ -255,3 +255,30 @@ test "H2 #62-#66 + DNS #72-#74/#81 + WS #75-#77/#80 cross-module sanity checks":
  w2 = str.buf_new(); ws.encode_frame(true, ws.OP_TEXT, "ok", true, m, &w2)
  got_bm2 = false; _, _ = ws.decode_server_frame(w2[..]) !badmask { got_bm2 = true; (ws.Frame{}, 0) } !_ { (ws.Frame{}, 0) }
  assert(got_bm2)
+
+test "TLS fragmented ClientHello preserves SNI, ALPN, and JA4 parity and rejects bad TLS 1.3 legacy_version":
+ cfg = tls.default_config("fragja4.example")
+ rnd byte[32]; sid byte[32]; ks byte[32]
+ for i..32 { rnd[i] = (i + 5) as byte; sid[i] = (i + 9) as byte; ks[i] = (i + 13) as byte }
+ wire = tls.encode_client_hello(&cfg, rnd[..], sid[..], ks[..])?
+ c1 = tls.parse_client_hello(wire.as_str())?
+ j3a = tls.ja3_hash(&c1); j4a = tls.ja4_str(&c1, false, false)
+ ch_hs = wire.as_str()[5..]
+ // Test both an early split (23) and a split right through the middle of SNI.
+ sni_off = str.find(ch_hs, "fragja4") ?? 23
+ for sp in [23, sni_off + 4]:
+  frag = _split_hs_records(ch_hs, sp)
+  c2 = tls.parse_client_hello(frag.as_str())?
+  j3b = tls.ja3_hash(&c2); j4b = tls.ja4_str(&c2, false, false)
+  assert(c2.sni_name() == "fragja4.example" && c2.first_alpn() == "h2")
+  assert(j3a.as_str() == j3b.as_str() && j4a.as_str() == j4b.as_str())
+  if sp == 23: assert(c2.sni == "fragja4.example" && c2.alpn.len == 2)
+ // RFC 8446 §4.1.2: TLS 1.3 ClientHello legacy_version must be 0x0303.
+ c_ok = tls13.client_new("ver.example", tls13.GROUP_X25519)
+ ch_ok = c_ok.start()?
+ ch_bad = str.buf_from(ch_ok.as_str())
+ ch_bad[9] = 0x03; ch_bad[10] = 0x01
+ assert(tls13.ch_extract(ch_bad.as_str()[5..], tls13.GROUP_X25519) == none)
+ srv = tls13.server_new(); rej_lv = false
+ _ = srv.accept(ch_bad.as_str()) !badtls { rej_lv = true; str.buf_new() } !_ { str.buf_new() }
+ assert(rej_lv)

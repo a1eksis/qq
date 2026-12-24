@@ -76,7 +76,7 @@ pkg names(n,budget uint,local []byte,extra *Vec<byte>) Names uses alloc:
 Names._mark(i uint):
  if (i>>3)<starts.len: starts[i>>3]|=1<<(i&7)
 
-Names._walk(pkt const []byte,off,limit uint,out ?*Buf=none) uint!bad_dns uses alloc:
+Names._walk(pkt const []byte,off,limit uint,out ?*Buf=none,commit bool=true) uint!bad_dns uses alloc:
  cur=off;end_off=0;jumps=0;wire=0
  while cur<limit:
   b=pkt[cur] as uint
@@ -84,11 +84,11 @@ Names._walk(pkt const []byte,off,limit uint,out ?*Buf=none) uint!bad_dns uses al
    if limit-cur<2||jumps>=MAX_JUMPS: fail bad_dns
    ptr=((b&0x3f)<<8)|(pkt[cur+1] as uint)
    if ptr<12||ptr>=cur||(ptr>>3)>=starts.len||(starts[ptr>>3]&(1<<(ptr&7)))==0: fail bad_dns
-   if jumps==0 { _mark(cur);end_off=cur+2 }
+   if jumps==0 { if commit { _mark(cur) }; end_off=cur+2 }
    jumps++;cur=ptr
    continue
   if b>MAX_LABEL_LEN||b>=limit-cur||wire+1+b>MAX_NAME_LEN: fail bad_dns
-  if jumps==0: _mark(cur)
+  if jumps==0&&commit: _mark(cur)
   if b==0: return if jumps==0: cur+1 else: end_off
   if dst=out:
    if wire>0: dst.push_byte('.')
@@ -120,14 +120,41 @@ pkg decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc:
  saved=out.len
  n._walk(pkt,off,pkt.len,out) !bad_dns {out.truncate(saved);fail bad_dns}
 
+Names._commit_range(pkt const []byte,off,end uint):
+ cur=off
+ while cur<end:
+  _mark(cur)
+  b=pkt[cur] as uint
+  if b>=0xc0||b==0: break
+  cur+=1+b
+
+Names._clear_range(pkt const []byte,off,end uint):
+ cur=off
+ while cur<end:
+  if (cur>>3)<starts.len: starts[cur>>3]&=~((1 as byte)<<(cur&7))
+  b=pkt[cur] as uint
+  if b>=0xc0||b==0: break
+  cur+=1+b
+
 pkg Names.mark_rdata(pkt const []byte,rtype,p,rdlen,limit uint) uses alloc:
  if p>=limit||p>=0x4000||rdlen>pkt.len-p: return
- limit min=p+rdlen
- if rtype in 2,5,6,12:
-  q=_walk(pkt,p,limit) !bad_dns: return
-  if rtype==6: _=_walk(pkt,q,limit) !bad_dns: 0
- elif rtype==15&&rdlen>=3: _=_walk(pkt,p+2,limit) !bad_dns: 0
- elif rtype==33&&rdlen>=7: _=_walk(pkt,p+6,limit) !bad_dns: 0
+ rd_end=p+rdlen
+ if rd_end>limit: return
+ if rtype in 2,5,12:
+  end=_walk(pkt,p,rd_end,none,false) !bad_dns: return
+  if end==rd_end: _commit_range(pkt,p,end)
+ elif rtype==6:
+  q=_walk(pkt,p,rd_end,none,false) !bad_dns: return
+  _commit_range(pkt,p,q)
+  r=_walk(pkt,q,rd_end,none,false) !bad_dns { _clear_range(pkt,p,q); return }
+  if rd_end-r==20: _commit_range(pkt,q,r)
+  else: _clear_range(pkt,p,q)
+ elif rtype==15&&rdlen>=3:
+  end=_walk(pkt,p+2,rd_end,none,false) !bad_dns: return
+  if end==rd_end: _commit_range(pkt,p+2,end)
+ elif rtype==33&&rdlen>=7:
+  end=_walk(pkt,p+6,rd_end,none,false) !bad_dns: return
+  if end==rd_end: _commit_range(pkt,p+6,end)
 
 // Reconstruct the label starts for a standalone name lookup in a full packet.
 Names._scan(pkt const []byte,limit uint) uses alloc:

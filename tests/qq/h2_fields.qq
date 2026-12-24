@@ -2,6 +2,7 @@ import std/h2
 import std/hpack
 import std/net
 import std/str
+import std/vec
 
 // Supply complete peer frames on loopback so even the old receiver never waits on a silent socket.
 _accepts(block str, bound word, settings str = "") bool!net|badh2 uses io net alloc:
@@ -54,3 +55,43 @@ test "HTTP/2 receive window counts padding after the settings acknowledgment":
  assert(_peer(true,true,3,"\x01x\x00")?)
  assert(_peer(true,false,3,"\x02x\x00\x00")?)
  assert(!_peer(true,true,3,"\x02x\x00\x00")?)
+
+_h2_host_ok(scheme, auth, host str, dup bool = false) bool!badhpack uses alloc:
+ cfg = h2.H2Config{}
+ r = if scheme == "": h2.request("CONNECT", auth, "", "") else: h2.request("GET", auth, scheme, "/")
+ r.header("Host", host)
+ if dup: r.header("host", host)
+ blk = h2.encode_req_headers(&cfg, &r)
+ pool = str.buf_new(); hs = vec.new<hpack.Hdr>()
+ hpack.decode_block(blk.as_str(), 8, &pool, &hs)?
+ h2.validate_req_headers(pool.as_str(), &hs)
+
+test "RFC 9113 H2 host header validation, deduplication, and authority consistency":
+ assert(_h2_host_ok("https", "Demo.test", "demo.test:00443")?)
+ assert(_h2_host_ok("http", "[2001:db8::1]:80", "[2001:DB8::1]")?)
+ assert(_h2_host_ok("https", "%64emo.test", "Demo%2etest")?)
+ assert(_h2_host_ok("", "[::1]:8443", "[::1]:08443")?)
+ // Mismatch, duplicate host, invalid host, and CONNECT missing port in host rejected.
+ assert(!_h2_host_ok("https", "victim.example", "attacker.example")?)
+ assert(!_h2_host_ok("https", "victim.example", "victim.example", true)?)
+ assert(!_h2_host_ok("https", "victim.example", "evil@victim.example")?)
+ assert(!_h2_host_ok("https", "a", "a:80")? && !_h2_host_ok("", "a:443", "a")?)
+ // Outbound H2Conn.send_timeout rejects conflicting, invalid, or duplicate Host before sending.
+ cfg = h2.default_config()
+ ln = net.listen("127.0.0.1", 0)?
+ cli = h2.connect_h2c("127.0.0.1", ln.port()?, &cfg)?
+ srv = ln.accept()?
+ h2.write_frame(&srv, h2.FT_SETTINGS, 0, 0, "")?
+ h2.write_frame(&srv, h2.FT_HEADERS, h2.FL_END_HEADERS | h2.FL_END_STREAM, 1, "\x88")?
+ for bad_h in ["attacker.example", "evil@victim.example", "victim.example:80"]:
+  rq = h2.request("GET", "victim.example", "https", "/")
+  rq.header("Host", bad_h)
+  rej = false; _ = cli.send_timeout(&cfg, &rq, 64, 2000) !badh2 { rej = true; h2.H2Resp{} }
+  assert(rej)
+ rq_dup = h2.request("GET", "victim.example", "https", "/")
+ rq_dup.header("Host", "victim.example"); rq_dup.header("host", "victim.example")
+ rej_dup = false; _ = cli.send_timeout(&cfg, &rq_dup, 64, 2000) !badh2 { rej_dup = true; h2.H2Resp{} }
+ assert(rej_dup && cli.next_sid == 1)
+ rq_ok = h2.request("GET", "victim.example", "https", "/"); rq_ok.header("Host", "VICTIM.EXAMPLE:443")
+ resp = cli.send_timeout(&cfg, &rq_ok, 64, 2000)?
+ assert(resp.status == 200)

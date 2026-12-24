@@ -123,3 +123,25 @@ test "CONNECT ignores response length fields only on success":
   assert(resp.is_tunnel && resp.upgrade_bytes() == tail && resp.body() == "" && !resp.should_keep_alive())
  response = f"HTTP/1.1 200 OK\r\n{heads}{tail}"
  assert(_parse_resp_err(response.as_str(), 99) == 1)
+
+test "RFC 9112/9110 absolute-form and CONNECT targets must agree with Host":
+ // Matching absolute-form (case-insensitive, canonical default port, unreserved percent-encoding).
+ for ok_req in [
+  "GET http://victim.example/admin HTTP/1.1\r\nHost: victim.example\r\n\r\n",
+  "GET http://Victim.Example:80/a HTTP/1.1\r\nHost: victim.example\r\n\r\n",
+  "GET https://victim.example/a HTTP/1.1\r\nHost: VICTIM.EXAMPLE:00443\r\n\r\n",
+  "GET http://%76ictim.example/a HTTP/1.1\r\nHost: victim.example\r\n\r\n",
+  "CONNECT victim.example:443 HTTP/1.1\r\nHost: VICTIM.EXAMPLE:443\r\n\r\n",
+  "CONNECT victim.example:443 HTTP/1.1\r\nHost: victim.example\r\n\r\n",
+ ]:
+  assert(_parse_req_err(ok_req, 64) == 0)
+ // Conflicting absolute-form or CONNECT Host rejected.
+ for bad_req in [
+  "GET http://victim.example/admin HTTP/1.1\r\nHost: attacker.example\r\n\r\n",
+  "GET http://victim.example:8080/a HTTP/1.1\r\nHost: victim.example:80\r\n\r\n",
+  "GET https://victim.example/a HTTP/1.1\r\nHost: victim.example:80\r\n\r\n",
+  "CONNECT victim.example:443 HTTP/1.1\r\nHost: attacker.example:80\r\n\r\n",
+  "CONNECT victim.example:8443 HTTP/1.1\r\nHost: victim.example\r\n\r\n",
+  "CONNECT victim.example:443 HTTP/1.1\r\nHost: victim.example:8443\r\n\r\n",
+ ]:
+  assert(_parse_req_err(bad_req, 64) == 1)

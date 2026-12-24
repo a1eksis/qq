@@ -258,7 +258,7 @@ impl Checker<'_> {
     pub(super) fn arm_call(&mut self, arena: &Arena, place: ExprId, id: ExprId, sc: &SCtx, st: &mut State) {
         if !st.live.is_empty() && let Some(v) = self.local_root_vid(arena, place, sc) {
             if let Some((seen, _)) = st.first.get_mut(&v) { *seen = u64::MAX; }
-            if let Some(bit) = st.live.get_mut(&v) && *bit != LIVE {
+            if let Some(bit) = st.live.get_mut(&v) && *bit != LIVE && !st.moved.contains(&v) && !st.closed.contains(&v) {
                 *bit = LIVE;
                 self.drops.implicit.record(id, sc.auto.ids[&v], true);
             }

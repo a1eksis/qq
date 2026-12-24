@@ -31,6 +31,19 @@ _SHADOW = """cb=finish
 
 
 CASES = [
+    # Indirect-call summaries conservatively mark reference-bearing arguments as mutated.
+    Case("callback_moved_last", "temporal", "run", "pass", """mut count=0
+struct Mark: token ?*uint
+Mark.close() uses state: count+=1
+keep(a Mark) Mark: a
+forward(cb fn(Mark) Mark,a Mark) Mark: cb(a)
+work() uses state:
+ a=Mark{none}
+ _=forward(keep,a)
+main() uses state:
+ work()
+ assert(count==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _case("move_source", """run() uses alloc:
  b=str.buf_new()
  cb=move || { b.len }

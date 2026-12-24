@@ -6,7 +6,7 @@ qq is a general-purpose programming language for coding agents. The goal is to g
 
 A one-liner gets expensive if your agent has to write it three times. When agents keep making the [same mistake](bench/agent_cost/friction.md), we look at what we can change in the language or the compiler.
 
-Give your agent [llms.txt](llms.txt) and ask it to try one real task from your project. See what it likes and where it gets stuck.
+Give your agent [llms.txt](llms.txt), [skills/qq/SKILL.md](skills/qq/SKILL.md) and `qq guide std` together. Then ask it to try one real task from your project and see where it gets stuck.
 
 ## Pull links out of HTML
 
@@ -56,6 +56,6 @@ The [compiler](selfhost/src/) is written in qq and builds itself. It [targets](S
 
 qq is experimental. [See what’s stable](STABILITY.md#surface-classification-matrix) and pin the compiler and standard library to the same revision.
 
-[VS Code](editors/vscode/README.md) · [Language reference](SPEC.md) · [Build and test](CONTRIBUTING.md) · [Examples](examples/) · [Benchmarks](bench/README.md)
+[VS Code](editors/vscode/README.md) · [Language reference](SPEC.md) · [Build and test](CONTRIBUTING.md) · [Examples](examples/) · [Benchmarks](bench/README.md) · [Security](.github/SECURITY.md) · [Threat model](THREAT_MODEL.md)
 
 Copyright 2026 The qq contributors. Licensed under the [Apache License, Version 2.0](LICENSE).

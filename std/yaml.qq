@@ -1,15 +1,12 @@
 /// Parses and writes YAML 1.2 Core Schema configs without `trust` or `uses mem`. Parsing limits nesting and alias expansion and rejects duplicate keys.
-
-import std/json_ext as jx;import std/math;import std/str;import std/vec;import std/yaml_idx as yi
-
+import std/json_ext as jx;import std/map;import std/math;import std/str;import std/vec;import std/yaml_idx as yi
 const _MAX_NODES uint=16384;const _MAX_ALIAS_NODES uint=4096;const _MAX_INPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_RATIO uint=20
-
 /// YAML 1.2 Core Schema value kind.
 enum Kind: null,bool_,int_,float_,str_,seq,map
 
 struct _Node: kind Kind,a,b,c uint
 struct _Entry: koff,klen,val,next uint
-struct _Anchor: off,len,node uint,done bool
+struct _Anchor: off,len,node,next uint,done bool
 
 /// Arena-backed parsed YAML 1.2 document. All values are addressed by node ID.
 struct Doc: _nodes Vec<_Node>,_entries Vec<_Entry>,_pool Buf,_root,_source_len uint
@@ -91,7 +88,7 @@ Doc._append_map(id,koff,klen,val uint,keys *yi.KeyIdx,max_entries uint)!bad_yaml
  yi.key_idx_add(keys,_pool.as_str(),koff,klen)?
  _append(id,koff,klen,val)
 
-struct _P: src str,pos,max_depth,max_map_entries,expanded uint,ended bool,anchors Vec<_Anchor>
+struct _P: src str,pos,max_depth,max_map_entries,expanded,anchor_seed uint,ended bool,anchors Vec<_Anchor>,anchor_heads map.U64Map
 
 _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
  if depth > max_depth||expanded>=_MAX_ALIAS_NODES: fail bad_yaml
@@ -141,16 +138,19 @@ _P._anchor_span() (uint,uint)!bad_yaml:
 _P._start_anchor(d *Doc,aidx ?uint) uint!bad_yaml uses alloc:
  if aidx!=none: fail bad_yaml
  pos++;st,ln=_anchor_span()?;off,nlen=d._intern(src[st..st+ln])
- idx=anchors.len;anchors.push(_Anchor{=off len=nlen});idx
+ h=map.siphash13(anchor_seed,anchor_seed^0x646f_7261_6e64_6f6d,src[st..st+ln])|1
+ head=anchor_heads.get(h) ?? 0;idx=anchors.len;anchors.push(_Anchor{=off len=nlen next=head});anchor_heads.set(h,idx+1);idx
 _P._end_anchor(aidx ?uint,nid uint) {if idx=aidx {anchors[idx].node=nid;anchors[idx].done=true}}
 _P._resolve_alias(d *Doc,aidx ?uint,depth uint) uint!bad_yaml uses alloc:
  if aidx!=none: fail bad_yaml
  pos++;st,ln=_anchor_span()?;nm=src[st..st+ln];ps=d._pool.as_str();i=anchors.len
- while i > 0:
-  i--;a=anchors[i]
+ h=map.siphash13(anchor_seed,anchor_seed^0x646f_7261_6e64_6f6d,nm)|1;i=anchor_heads.get(h) ?? 0
+ while i!=0:
+  a=anchors[i-1]
   if a.len==nm.len&&ps[a.off..a.off+a.len]==nm:
    if !a.done: fail bad_yaml
    return _clone(d,a.node,depth)?
+  i=a.next
  fail bad_yaml
 
 _P._dq(d *Doc) (uint,uint)!bad_yaml uses alloc: yi.parse_dq(src,&pos,&d._pool)?
@@ -382,7 +382,7 @@ parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml us
  if src.len>_MAX_INPUT_BYTES: fail bad_yaml
  yi.check_yaml_chars(src) else bad_yaml
  d=Doc{_nodes=vec.with_cap<_Node>(16) _entries=vec.with_cap<_Entry>(16) _pool=str.buf_with_cap(64)}
- p=_P{=src max_depth max_map_entries anchors=vec.new<_Anchor>()}
+ p=_P{=src max_depth max_map_entries anchor_seed=map.mix_seed(src) anchors=vec.new<_Anchor>() anchor_heads=map.u64_new()}
  p._skip_blanks()?
  if !p.ended&&p.pos < src.len&&p._col()==0&&src.len - p.pos>=3&&src[p.pos..p.pos+3]=="---"&&p._ws_eol(p.pos+3):
   p.pos+=3;p._hws()

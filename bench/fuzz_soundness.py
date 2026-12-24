@@ -49,7 +49,7 @@ ROOT = Path(__file__).resolve().parent.parent
 STD_DIR = ROOT / "std"
 DEFAULT_STAGE0 = ROOT / "target" / "release" / "qqc"
 DEFAULT_SELFHOST = ROOT / "bin" / "qq"
-DEFAULT_HITS_DIR = Path("/tmp/qq_collab/scratch/GeminiLead/lane3b_fuzz_hits")
+DEFAULT_HITS_DIR = Path(tempfile.gettempdir()) / "qq_fuzz_soundness_hits"
 
 CLANG_BIN = shutil.which("clang") or "/usr/bin/clang"
 CLANG_SAN_FLAGS = [
@@ -169,7 +169,8 @@ def _run_cmd(
 #   - Unique per-seed types/helpers/entry `_entry_<seed>() uint uses alloc`
 #   - Standalone `main() uses alloc: _ = _entry_<seed>()`
 
-SHARED_PRELUDE = """import std/str
+SHARED_PRELUDE = """import std/box
+import std/str
 import std/vec
 import std/cell
 import std/mem
@@ -403,6 +404,11 @@ class GrammarProgramBuilder:
             cands.append(f"({v.name}.dup(\"arena_payload_1234\") ?? \"lit\")")
         for v in self.by_ty("vec_s"):
             cands.append(f"({v.name}.last() ?? \"empty\")")
+            cands.append(f"(if {v.name}.len > 0: {v.name}.get(0) else: \"empty\")")
+        for v in self.by_ty("box_b"):
+            cands.append(f"{v.name}.as_ref().as_str()")
+        for v in self.by_ty("box_s"):
+            cands.append(f"{v.name}.get()")
         for v in self.by_ty("omap"):
             cands.append(f"(if {v.name}.len() > 0: {v.name}.key_at(0) else: \"none\")")
         for v in self.by_ty("iface_r"):
@@ -437,6 +443,7 @@ class GrammarProgramBuilder:
         pool = [
             "vec_u", "vec_s", "arena", "cell_s", "cell_u", "omap", "smap",
             "inner", "outer", "opt_s", "opt_b", "str2", "byte4", "view", "item",
+            "box_b", "box_s",
         ]
         self.rng.shuffle(pool)
         count = self.rng.randint(3, 6)
@@ -541,6 +548,14 @@ class GrammarProgramBuilder:
             else:
                 self.emit(f"{n} = FzItem.Pair([{self.expr_str()}, \"q\"], 4)", indent)
             return self.add_var(n, "item")
+        if kind == "box_b":
+            n = self.fresh("xb")
+            self.emit(f"{n} = box.new(_fz_mk_buf({self.rng.randint(1, 3)}))", indent)
+            return self.add_var(n, "box_b")
+        if kind == "box_s":
+            n = self.fresh("xs")
+            self.emit(f"{n} = box.new({self.expr_str()})", indent)
+            return self.add_var(n, "box_s")
         return None
 
     # --- Statement generators (rich grammar) ---
@@ -690,7 +705,7 @@ class GrammarProgramBuilder:
         cands = self.by_ty(
             "buf", "p_buf", "vec_u", "vec_s", "arena", "cell_s", "p_cell_s",
             "omap", "smap", "inner", "p_inner", "outer", "p_outer",
-            "byte4", "str2", "iface_m", "opt_b", "view", "str",
+            "byte4", "str2", "iface_m", "opt_b", "view", "str", "box_b", "box_s",
         )
         if not cands:
             return
@@ -719,24 +734,32 @@ class GrammarProgramBuilder:
             else:
                 self.emit(f"_fz_rebind_buf({v.name}, {self.rng.randint(1, 4)})", indent)
         elif v.ty == "vec_u":
-            ch = self.rng.randint(0, 3)
+            ch = self.rng.randint(0, 4)
             if ch == 0:
                 self.emit(f"_fz_grow_vec_u(&{v.name})", indent)
             elif ch == 1:
-                self.emit(f"{v.name}.clear(); {v.name}.push(42)", indent)
+                self.emit(f"{v.name}.clear()", indent)
+                self.emit(f"{v.name}.push(42)", indent)
             elif ch == 2:
                 self.emit(f"_ = {v.name}.pop()", indent)
+            elif ch == 3:
+                pn = self.fresh("am")
+                self.emit(f"if {pn} = {v.name}.at_mut(0): *{pn} += 1", indent)
             else:
                 en = self.fresh("ext")
-                self.emit(f"{en} uint[3] = [1, 2, 3]; {v.name}.extend_slice({en}[..])", indent)
+                self.emit(f"{en} uint[3] = [1, 2, 3]", indent)
+                self.emit(f"{v.name}.extend_slice({en}[..])", indent)
         elif v.ty == "vec_s":
-            ch = self.rng.randint(0, 3)
+            ch = self.rng.randint(0, 4)
             if ch == 0:
                 self.emit(f"_fz_grow_vec_s(&{v.name}, {self.expr_str()})", indent)
             elif ch == 1:
                 self.emit(f"{v.name}.clear()", indent)
             elif ch == 2:
                 self.emit(f"_ = {v.name}.pop()", indent)
+            elif ch == 3:
+                pn = self.fresh("am")
+                self.emit(f"if {pn} = {v.name}.at_mut(0): *{pn} = {self.expr_str()}", indent)
             else:
                 sa = self.pick(self.by_ty("str2"))
                 if sa is not None:
@@ -807,12 +830,35 @@ class GrammarProgramBuilder:
             self.emit(f"{v.name}.s = {self.expr_str()}; {v.name}.tag += 1", indent)
         elif v.ty == "str":
             self.emit(f"{v.name} = {self.expr_str()}", indent)
+        elif v.ty == "box_b":
+            ch = self.rng.randint(0, 4)
+            if ch == 0:
+                self.emit(f"_fz_bump_buf({v.name}.as_mut())", indent)
+            elif ch == 1:
+                self.emit(f"{v.name}.set(_fz_mk_buf(3))", indent)
+            elif ch == 2:
+                self.emit(f"_ = {v.name}.replace(_fz_mk_buf(2))", indent)
+            elif ch == 3:
+                self.emit(f"_ = {v.name}.take()", indent)
+                v.live = False
+            else:
+                self.emit(f"{v.name}.close()", indent)
+                v.live = False
+        elif v.ty == "box_s":
+            ch = self.rng.randint(0, 2)
+            if ch == 0:
+                self.emit(f"{v.name}.set({self.expr_str()})", indent)
+            elif ch == 1:
+                self.emit(f"*{v.name}.as_mut() = {self.expr_str()}", indent)
+            else:
+                self.emit(f"_ = {v.name}.replace({self.expr_str()})", indent)
 
     def emit_read(self, indent: int = 1) -> None:
         cands = self.by_ty(
             "str", "cbytes", "view", "cell_s", "p_cell_s", "opt_s", "opt_b",
             "str2", "vec_s", "vec_u", "omap", "smap", "fn_s", "ofn",
             "iface_r", "item", "inner", "outer", "buf", "p_buf", "cp_buf",
+            "box_b", "box_s",
         )
         if not cands:
             return
@@ -872,6 +918,10 @@ class GrammarProgramBuilder:
             self.emit(f"acc += _fz_touch_str({v.name}.inn.b.as_str()) + _fz_touch_str({v.name}.note) + _fz_touch_str({v.name}.pair[0])", indent)
         elif v.ty in ("buf", "p_buf", "cp_buf"):
             self.emit(f"acc += _fz_touch_str({v.name}.as_str())", indent)
+        elif v.ty == "box_b":
+            self.emit(f"acc += _fz_touch_str({v.name}.as_ref().as_str())", indent)
+        elif v.ty == "box_s":
+            self.emit(f"acc += _fz_touch_str({v.name}.get())", indent)
 
     def emit_control_block(self, indent: int = 1) -> None:
         kind = self.rng.choice(["if_elif", "for_loop", "while_loop", "defer_blk", "if_opt", "catch_blk", "with_blk"])
@@ -988,7 +1038,7 @@ class GrammarProgramBuilder:
 
 def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
     rng = random.Random(seed * 0xBF58476D1CE4E5B9 + 0x94D049BB133111EB)
-    fam_idx = rng.randint(0, 17)
+    fam_idx = rng.randint(0, 25)
     s = seed
 
     if fam_idx == 0:
@@ -1794,75 +1844,769 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
         body.append(" acc")
         return "comb_generic_iface_ofn", helper + "\n".join(body) + "\n"
 
-    # Family 17: Multi-threaded par.go, Scope.go/spawn, Shared<T>, SharedLock<T>, sync.Chan<T>, Cell/NoSync/SyncCell
+    if fam_idx == 17:
+        # Family 17: Multi-threaded par.go, Scope.go/spawn, Shared<T>, SharedLock<T>, sync.Chan<T>, Cell/NoSync/SyncCell
+        mode = rng.randint(0, 5)
+        helper = (
+            f"_fz_mt_go_{s}(b str.Buf) uint: b.len\n"
+            f"_fz_mt_chan_{s}(ch par.SharedLock<sync.Chan<str.Buf>>) uses alloc sync panic:\n"
+            f" g = ch.lock()\n"
+            f" _ = g.as_mut().try_send(_fz_mk_buf(1))\n"
+            f" g.as_mut().shutdown()\n"
+        )
+        body = [f"_entry_{s}() uint uses alloc sync panic:", " acc = 0"]
+        if mode == 0:
+            body += [
+                f" fut = par.go(_fz_mt_go_{s}, _fz_mk_buf(2)) !thread: return 0",
+                " acc += fut.join()",
+            ]
+        elif mode == 1:
+            body += [
+                " sh = par.shared(_fz_mk_buf(2))",
+                " lk = par.shared_lock(vec.new<uint>())",
+                " sc = par.scope()",
+                " sh2 = sh.clone()",
+                " lk2 = lk.clone()",
+                " sc.spawn(move || { g = lk2.lock(); g.as_mut().push(sh2.as_ref().len) }) !thread: return 0",
+                " sc.wait()",
+                " g = lk.lock()",
+                " acc += g.as_mut().len",
+            ]
+        elif mode == 2:
+            body += [
+                " ch = par.shared_lock(sync.chan<str.Buf>(4))",
+                " sc = par.scope()",
+                f" sc.go(_fz_mt_chan_{s}, ch.clone()) !thread: return 0",
+                " sc.wait()",
+                " g = ch.lock()",
+                " while true:",
+                "  if b = g.as_mut().try_recv(): acc += b.len",
+                "  else: break",
+            ]
+        elif mode == 3:
+            # Negative E134 check: Cell / NoSync cannot be shared across threads
+            body += [
+                " _ = par.shared(cell.new(42 as uint))" if rng.random() < 0.6 else " _ = par.shared(cell.NoSync{})",
+            ]
+        elif mode == 4:
+            # Negative E134 check: raw pointer to local Buf sent to par.go
+            body += [
+                " b = _fz_mk_buf(2)",
+                " sc = par.scope()",
+                " sc.go(|p *str.Buf| { _ = p.len }, &b) !thread: return 0" if rng.random() < 0.6 else " _ = par.shared(sync.chan<uint>(2))",
+                " sc.wait()",
+            ]
+        else:
+            # OneShot + Scope.spawn
+            body += [
+                " os = par.oneshot<str.Buf>()",
+                " os2 = os.clone()",
+                " sc = par.scope()",
+                " sc.spawn(move || { _ = os2.send(_fz_mk_buf(2)) }) !thread: return 0",
+                " if b = os.recv(): acc += b.len",
+                " sc.wait()",
+            ]
+        body.append(" acc")
+        return "comb_mt_concurrency", helper + "\n".join(body) + "\n"
+
+    if fam_idx == 18:
+        # Family 18: Box<T> lifecycle, moves, views, deref/mut borrow, nesting, closures, defer, and recursive enums
+        mode = rng.randint(0, 6)
+        helper = f"_fz_box_drop_{s}(x box.Box<str.Buf>) uses alloc: x.close()\n"
+        if mode == 5:
+            helper += (
+                f"enum FzBNode_{s}:\n"
+                f" Leaf(str.Buf)\n"
+                f" Wrap(box.Box<FzBNode_{s}>)\n"
+                f"_fz_bnode_len_{s}(n const *FzBNode_{s}) uint:\n"
+                f" match n:\n"
+                f"  .Leaf(b): _fz_touch_str(b.as_str())\n"
+                f"  .Wrap(bx): _fz_bnode_len_{s}(bx.as_ref())\n"
+            )
+        body = [f"_entry_{s}() uint uses alloc:", " acc = 0"]
+        if mode == 0:
+            mut_op = rng.choice([
+                " bx.set(_fz_mk_buf(3))",
+                " _ = bx.replace(_fz_mk_buf(3))",
+                " _ = bx.take()",
+                " bx.close()",
+                " bx = box.new(_fz_mk_buf(3))",
+                " acc += bx.as_ref().len",
+            ])
+            body += [
+                " bx = box.new(_fz_mk_buf(2))",
+                " sv = bx.as_ref().as_str()",
+                mut_op,
+                " acc += _fz_touch_str(sv)",
+            ]
+        elif mode == 1:
+            store_op = rng.choice([
+                " bx = box.new(b.as_str())",
+                " bx = box.new(\"lit\")\n bx.set(b.as_str())",
+                " bx = box.new(\"lit\")\n _ = bx.replace(b.as_str())",
+                " bx = box.new(\"lit\")\n *bx.as_mut() = b.as_str()",
+            ])
+            body += [
+                " b = _fz_mk_buf(2)",
+                store_op,
+                " _fz_bump_buf(&b)" if rng.random() < 0.6 else " acc += b.len",
+                " acc += _fz_touch_str(bx.get())",
+            ]
+        elif mode == 2:
+            if rng.random() < 0.5:
+                body += [
+                    " b = _fz_mk_buf(2)",
+                    " bx = box.new(box.new(FzView{s=\"lit\" alt=\"a\" tag=1}))",
+                    " bx.as_mut().as_mut().s = b.as_str()" if rng.random() < 0.5 else " bx.as_mut().as_mut().s = \"ok\"",
+                    " _fz_bump_buf(&b)" if rng.random() < 0.5 else " acc += b.len",
+                    " acc += _fz_touch_str(bx.as_ref().as_ref().s)",
+                ]
+            else:
+                body += [
+                    " v = vec.new<box.Box<str.Buf>>()",
+                    " v.push(box.new(_fz_mk_buf(2)))",
+                    " c = cell.new(box.new(_fz_mk_buf(2)))",
+                    " sv = v[0].as_ref().as_str()",
+                    " for _..16: v.push(box.new(_fz_mk_buf(1)))" if rng.random() < 0.55 else " acc += v.len",
+                    " old = c.replace(box.new(_fz_mk_buf(3)))",
+                    " acc += _fz_touch_str(sv) + old.as_ref().len",
+                ]
+        elif mode == 3:
+            if rng.random() < 0.5:
+                body += [
+                    " bx = box.new(_fz_mk_buf(2))",
+                    " p = bx.as_ref()",
+                    f" _fz_box_drop_{s}(bx)" if rng.random() < 0.6 else " acc += p.len",
+                    " acc += _fz_touch_str(p.as_str())",
+                ]
+            else:
+                body += [
+                    " bx = box.new(_fz_mk_buf(2))",
+                    " sv = bx.as_ref().as_str()",
+                    " cl = || { _ = bx.take(); 1 as uint }" if rng.random() < 0.55 else " cl = || { bx.as_ref().len }",
+                    " acc += cl() + _fz_touch_str(sv)",
+                ]
+        elif mode == 4:
+            body += [
+                " bx = box.new(_fz_mk_buf(2))",
+                " sv = bx.as_ref().as_str()",
+                " defer { _ = _fz_touch_str(sv) }",
+                rng.choice([" bx.close()", " _ = bx.take()", " bx = box.new(_fz_mk_buf(3))", " acc += bx.as_ref().len"]),
+            ]
+        elif mode == 5:
+            body += [
+                f" n = FzBNode_{s}.Wrap(box.new(FzBNode_{s}.Leaf(_fz_mk_buf(2))))",
+                " p ?const *FzBNode_" + str(s) + " = &n",
+                f" n = FzBNode_{s}.Leaf(_fz_mk_buf(1))" if rng.random() < 0.55 else " acc += 1",
+                f" if np = p: acc += _fz_bnode_len_{s}(np)",
+            ]
+        else:
+            body += [
+                " b0 = _fz_mk_buf(1)",
+                " bx = box.new(&b0 as const *str.Buf)",
+                " if true:",
+                "  bi = _fz_mk_buf(2)",
+                "  bx.set(&bi as const *str.Buf)" if rng.random() < 0.6 else "  acc += bi.len",
+                " acc += _fz_touch_str(bx.get().as_str())",
+            ]
+        body.append(" acc")
+        return "comb_box_lifecycle", helper + "\n".join(body) + "\n"
+
+    if fam_idx == 19:
+        # Family 19: Vec.at_mut aliasing, invalidation across growth/clear/pop/swap_remove, and Vec view constructors
+        mode = rng.randint(0, 5)
+        helper = (
+            f"_fz_two_buf_{s}(a *str.Buf, b *str.Buf) uint uses alloc:\n"
+            f" sv = b.as_str()\n"
+            f" _fz_bump_buf(a)\n"
+            f" _fz_touch_str(sv)\n"
+            f"struct FzRef_{s}: p *str.Buf\n"
+        )
+        body = [f"_entry_{s}() uint uses alloc:", " acc = 0"]
+        if mode == 0:
+            mut_op = rng.choice([
+                " for _..20: v.push(_fz_mk_buf(1))",
+                " v.clear()",
+                " _ = v.pop()",
+                " _ = v.swap_remove(0)",
+                " acc += v.len",
+            ])
+            body += [
+                " v = vec.new<str.Buf>()",
+                " v.push(_fz_mk_buf(2))",
+                " p = v.at_mut(0)",
+                mut_op,
+                " if bp = p: acc += _fz_touch_str(bp.as_str())",
+            ]
+        elif mode == 1:
+            body += [
+                " v = vec.new<str.Buf>()",
+                " v.push(_fz_mk_buf(2))",
+                " v.push(_fz_mk_buf(3))",
+                " if p = v.at_mut(0):",
+                "  if q = v.at_mut(0):" if rng.random() < 0.6 else "  if q = v.at_mut(1):",
+                f"   acc += _fz_two_buf_{s}(p, q)",
+            ]
+        elif mode == 2:
+            body += [
+                " v = vec.new<str.Buf>()",
+                " v.push(_fz_mk_buf(2))",
+                " if p = v.at_mut(0):",
+                "  sv = p.as_str()",
+                "  _fz_bump_buf(p)" if rng.random() < 0.55 else "  acc += p.len",
+                "  acc += _fz_touch_str(sv)",
+            ]
+        elif mode == 3:
+            body += [
+                " b = _fz_mk_buf(2)",
+                " v = vec.new<FzView>()",
+                " v.push(FzView{s=\"lit\" alt=\"a\" tag=1})",
+                " if p = v.at_mut(0): p.s = b.as_str()",
+                " _fz_bump_buf(&b)" if rng.random() < 0.55 else " acc += v.len",
+                " acc += _fz_touch_str(v.get(0).s)",
+            ]
+        elif mode == 4:
+            ctor = rng.choice([
+                " arr str[2] = [b.as_str(), \"lit\"]\n v = vec.from(arr[..])",
+                " v = vec.filled(2, b.as_str())",
+                " v = vec.new<str>()\n v.grow_fill(2, b.as_str())",
+            ])
+            pull = rng.choice([
+                " sv = v.get(0)",
+                " sv = v.last() ?? \"\"",
+                " sv = v.pop() ?? \"\"",
+                " sv = v.swap_remove(0)",
+            ])
+            body += [
+                " b = _fz_mk_buf(2)",
+                ctor,
+                pull,
+                " _fz_bump_buf(&b)" if rng.random() < 0.55 else " acc += b.len",
+                " acc += _fz_touch_str(sv)",
+            ]
+        else:
+            body += [
+                " v = vec.new<str.Buf>()",
+                " v.push(_fz_mk_buf(2))",
+                " if p = v.at_mut(0):",
+                f"  r = FzRef_{s}{{p=p}}",
+                "  for _..20: v.push(_fz_mk_buf(1))" if rng.random() < 0.55 else "  acc += v.len",
+                "  acc += _fz_touch_str(r.p.as_str())",
+            ]
+        body.append(" acc")
+        return "comb_vec_at_mut_ops", helper + "\n".join(body) + "\n"
+
+    if fam_idx == 20:
+        # Family 20: const *Enum match payload borrows, owner mutation during arms, helper aliasing, and defer
+        mode = rng.randint(0, 4)
+        helper = (
+            f"enum FzEBox_{s}:\n"
+            f" B(box.Box<str.Buf>)\n"
+            f" C(cell.Cell<str>)\n"
+            f" N\n"
+            f"_fz_e_alias_{s}(pe const *FzItem, dst *FzItem) uint uses alloc:\n"
+            f" match pe:\n"
+            f"  .Own(b):\n"
+            f"   sv = b.as_str()\n"
+            f"   *dst = FzItem.Empty\n"
+            f"   _fz_touch_str(sv)\n"
+            f"  _: 0\n"
+        )
+        if mode == 3:
+            helper += (
+                f"_fz_e_store_{s}(pe const *FzItem, out *str):\n"
+                f" match pe:\n"
+                f"  .Own(b): *out = b.as_str()\n"
+                f"  .Both(_, b): *out = b.as_str()\n"
+                f"  .View(v): *out = v\n"
+                f"  .Pair(pa, _): *out = pa[0]\n"
+                f"  .Empty: *out = \"\"\n"
+            )
+        body = [f"_entry_{s}() uint uses alloc:", " acc = 0"]
+        if mode == 0:
+            body += [
+                " it = FzItem.Own(_fz_mk_buf(2))",
+                " pe const *FzItem = &it",
+                " match pe:",
+                "  .Own(b):",
+                "   sv = b.as_str()",
+                "   it = FzItem.Empty" if rng.random() < 0.55 else "   acc += b.len",
+                "   acc += _fz_touch_str(sv)",
+                "  _: acc += 1",
+            ]
+        elif mode == 1:
+            body += [
+                f" eb = FzEBox_{s}.B(box.new(_fz_mk_buf(2)))",
+                f" pe const *FzEBox_{s} = &eb",
+                " p ?const *str.Buf = none",
+                " match pe:",
+                "  .B(bx): p = bx.as_ref()",
+                "  _: p = none",
+                f" eb = FzEBox_{s}.N" if rng.random() < 0.55 else " acc += 1",
+                " if bp = p: acc += _fz_touch_str(bp.as_str())",
+            ]
+        elif mode == 2:
+            if rng.random() < 0.5:
+                body += [
+                    " sv = \"lit\"",
+                    " if true:",
+                    "  it = FzItem.Own(_fz_mk_buf(2))",
+                    "  pe const *FzItem = &it",
+                    "  match pe:",
+                    "   .Own(b): sv = b.as_str()",
+                    "   _: sv = \"\"",
+                    " acc += _fz_touch_str(sv)",
+                ]
+            else:
+                body += [
+                    " it = FzItem.Own(_fz_mk_buf(2))",
+                    " pe const *FzItem = &it",
+                    " match pe:",
+                    "  .Own(b):",
+                    "   defer { _ = _fz_touch_str(b.as_str()) }",
+                    "   it = FzItem.Empty" if rng.random() < 0.55 else "   acc += b.len",
+                    "  _: acc += 1",
+                ]
+        elif mode == 3:
+            if rng.random() < 0.5:
+                body += [
+                    " it = FzItem.Own(_fz_mk_buf(2))",
+                    " sv = \"lit\"",
+                    f" _fz_e_store_{s}(&it, &sv)",
+                    " it = FzItem.Empty" if rng.random() < 0.55 else " acc += sv.len",
+                    " acc += _fz_touch_str(sv)",
+                ]
+            else:
+                body += [
+                    " it = FzItem.Own(_fz_mk_buf(2))",
+                    " it2 = FzItem.Own(_fz_mk_buf(1))",
+                    f" acc += _fz_e_alias_{s}(&it, &it)" if rng.random() < 0.55 else f" acc += _fz_e_alias_{s}(&it, &it2)",
+                ]
+        else:
+            body += [
+                " b = _fz_mk_buf(2)",
+                f" eb = FzEBox_{s}.C(cell.new(\"lit\"))",
+                f" pe const *FzEBox_{s} = &eb",
+                " match pe:",
+                "  .C(c): c.set(b.as_str())",
+                "  _: acc += 1",
+                " _fz_bump_buf(&b)" if rng.random() < 0.55 else " acc += b.len",
+                " match pe:",
+                "  .C(c): acc += _fz_touch_str(c.get())",
+                "  _: acc += 1",
+            ]
+        body.append(" acc")
+        return "comb_const_ptr_enum_match", helper + "\n".join(body) + "\n"
+
+    if fam_idx == 21:
+        # Family 21: catch, bang error-tag bindings, question mark propagation, defer, and partial drops
+        mode = rng.randint(0, 4)
+        helper = (
+            f"_fz_tag_step_{s}(k uint) uint!e1|e2:\n"
+            f" if k == 0: fail e1\n"
+            f" if k == 1: fail e2\n"
+            f" k + 10\n"
+            f"_fz_box_q_{s}(k uint) uint!e1|e2 uses alloc:\n"
+            f" bx = box.new(_fz_mk_buf(2))\n"
+            f" defer {{ _ = bx.as_ref().len }}\n"
+            f" b2 = _fz_fallible_buf(k)?\n"
+            f" bx.as_ref().len + b2.len\n"
+        )
+        body = [f"_entry_{s}() uint uses alloc:", " acc = 0"]
+        if mode == 0:
+            body += [
+                " b = _fz_mk_buf(2)",
+                " sv = b.as_str()",
+                f" x = _fz_tag_step_{s}(0) !_ as e:",
+                "  match e:",
+                "   e1: _fz_bump_buf(&b)" if rng.random() < 0.55 else "   e1: acc += 1",
+                "   e2: acc += 2",
+                "  return acc + _fz_touch_str(sv)",
+                " acc += x + _fz_touch_str(sv)",
+            ]
+        elif mode == 1:
+            body += [
+                " b = _fz_mk_buf(2)",
+                " sv = b.as_str()",
+                f" acc += _fz_tag_step_{s}(0) catch {{",
+                "  e1: { _fz_bump_buf(&b); 1 as uint }," if rng.random() < 0.55 else "  e1: 1 as uint,",
+                "  e2: 2 as uint",
+                " }",
+                " acc += _fz_touch_str(sv)",
+            ]
+        elif mode == 2:
+            body += [
+                f" for k..4: acc += _fz_box_q_{s}(k) catch {{ e1: 3, e2: 5 }}",
+                " inn = FzInner{b=_fz_mk_buf(2) nums=vec.new<uint>() tag=1}",
+                " moved = inn.b",
+                " acc += moved.len + inn.tag",
+            ]
+        elif mode == 3:
+            body += [
+                " b = _fz_mk_buf(2)",
+                " sv = _fz_fallible_str(b.as_str(), 2) catch { e1: \"e1\", e2: \"e2\" }",
+                " _fz_bump_buf(&b)" if rng.random() < 0.55 else " acc += b.len",
+                " acc += _fz_touch_str(sv)",
+            ]
+        else:
+            body += [
+                " bx = box.new(_fz_mk_buf(2))",
+                " sv = bx.as_ref().as_str()",
+                " defer { _ = _fz_touch_str(sv) }",
+                " for k..3:",
+                "  if k == 1: bx = box.new(_fz_fallible_buf(k) !e1: _fz_mk_buf(1) !e2: _fz_mk_buf(2))" if rng.random() < 0.55 else "  acc += k",
+            ]
+        body.append(" acc")
+        return "comb_catch_tag_defer_partial", helper + "\n".join(body) + "\n"
+
+    if fam_idx == 22:
+        # Family 22: Arena + Box + Vec + Cell + zero-copy parser structs (bytes, json, xml, csv, tar, cookies, multipart)
+        mode = rng.randint(0, 7)
+        reset_op = rng.choice([
+            " ar.reset()\n _ = ar.dup(\"OVERWRITTEN_ARENA_DATA_0123456789\")",
+            " ar.close()",
+            " acc += 1",
+        ])
+        body = [f"_entry_{s}() uint uses alloc mem:", " acc = 0", " ar = mem.arena_new(256)"]
+        if mode == 0:
+            body += [
+                " s0 = ar.dup(\"hello_bytes_reader_0123456789\") ?? \"\"",
+                " r = bytes.reader(s0)",
+                reset_op,
+                " bs = r.take(8) !_: \"\" as const []byte",
+                " acc += _fz_touch_bytes(bs)",
+            ]
+        elif mode == 1:
+            if rng.random() < 0.5:
+                body += [
+                    " s0 = ar.dup(\"\\\"hello_json_arena_0123456789\\\"\") ?? \"\"",
+                    " p = json.parser(s0)",
+                    reset_op,
+                    " if v = p.parse_raw_str(): acc += _fz_touch_str(v)",
+                ]
+            else:
+                body += [
+                    " b = str.buf_from(\"{\\\"k\\\":\\\"hello_json_0123456789\\\"}\")",
+                    " c = cell.new(\"lit\")",
+                    " pc const *cell.Cell<str> = &c",
+                    " _ = json.obj_each(b.as_str(), |k str, v str| { pc.set(v); true })" if rng.random() < 0.6 else " _ = json.obj_each(b.as_str(), |k str, v str| { c.set(v); true })",
+                    " _fz_bump_buf(&b)" if rng.random() < 0.65 else " acc += b.len",
+                    " acc += _fz_touch_str(c.get())",
+                ]
+        elif mode == 2:
+            body += [
+                " s0 = ar.dup(\"<a>hello_xml_payload</a>\") ?? \"\"",
+                " sc = xml.scanner(s0)",
+                reset_op,
+                " tok = sc.next() !_: xml.Tok{kind=xml.TokKind.eof}",
+                " acc += _fz_touch_str(tok.name) + _fz_touch_str(tok.raw)",
+            ]
+        elif mode == 3:
+            body += [
+                " s0 = ar.dup(\"hello_csv_0123456789,b\\n1,2\\n\") ?? \"\"",
+                " r = csv.reader(s0)",
+                " row = csv.row_new()",
+                " _ = r.next_row(&row) !_: false",
+                reset_op,
+                " if col = row.at(0): acc += _fz_touch_str(col)",
+            ]
+        elif mode == 4:
+            body += [
+                " tb = tar.writer_new()",
+                " tb.add_file(\"a.txt\", \"hello_tar_payload_0123456789\") !_: return acc",
+                " raw = tb.finish()",
+                " ar2 = mem.arena_new(raw.len + 64)",
+                " dup = ar2.dup(raw.as_str()) ?? \"\"",
+                " arch = tar.parse_str(dup, 16, 4096) !_: return acc",
+                " ar2.reset()\n _ = ar2.dup(\"OVERWRITTEN_TAR_ARENA\")" if rng.random() < 0.55 else " acc += arch.len()",
+                " acc += _fz_touch_str(arch.entry_data(0))",
+            ]
+        elif mode == 5:
+            body += [
+                " s0 = ar.dup(\"a=hello_cookie; b=world_cookie\") ?? \"\"",
+                " r = cookies.reader(s0)",
+                reset_op,
+                " pair = r.next() !_: none",
+                " if p = pair: acc += _fz_touch_str(p.value)",
+            ]
+        elif mode == 6:
+            body += [
+                " s0 = ar.dup(\"--x\\r\\nContent-Disposition: form-data; name=a\\r\\n\\r\\nhi_part\\r\\n--x--\") ?? \"\"",
+                " r = multipart.reader(s0, \"multipart/form-data; boundary=x\") !_: return acc",
+                reset_op,
+                " part = r.next() !_: none",
+                " if p = part: acc += _fz_touch_str(p.data)",
+            ]
+        else:
+            body += [
+                " s0 = ar.dup(\"hello_arena_container_0123456789\") ?? \"\"",
+                " v = vec.new<str>()",
+                " v.push(s0)",
+                " bx = box.new(s0)",
+                " c = cell.new(s0)",
+                reset_op,
+                " acc += _fz_touch_str(v.get(0)) + _fz_touch_str(bx.get()) + _fz_touch_str(c.get())",
+            ]
+        body.append(" acc")
+        return "comb_arena_parsers_regress", "\n".join(body) + "\n"
+
+    if fam_idx == 23:
+        # Family 23: Cell<T> behind closures, const pointers, wrapper structs, Box<Cell>, arrays, and stack-UAR probes
+        mode = rng.randint(0, 4)
+        helper = (
+            f"_fz_ccall_{s}(f Fn(str), sv str): f(sv)\n"
+            f"_fz_ccall_b_{s}(f Fn(const []byte), bs const []byte): f(bs)\n"
+            f"struct FzCHold_{s}: c cell.Cell<str>\n"
+            f"FzCHold_{s}.put(sv str): c.set(sv)\n"
+            f"_fz_cleak_{s}(out const *cell.Cell<const []byte>):\n"
+            f" a byte[16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n"
+            f" _fz_ccall_b_{s}(|x| {{ out.set(x) }}, a[..])\n"
+        )
+        body = [f"_entry_{s}() uint uses alloc:", " acc = 0"]
+        if mode == 0:
+            body += [
+                " c = cell.new(\"lit\")",
+                " p const *cell.Cell<str> = &c",
+                " b = _fz_mk_buf(2)",
+                f" _fz_ccall_{s}(|x| {{ p.set(x) }}, b.as_str())" if rng.random() < 0.6 else f" _fz_ccall_{s}(|x| {{ c.set(x) }}, b.as_str())",
+                " _fz_bump_buf(&b)" if rng.random() < 0.65 else " acc += b.len",
+                " acc += _fz_touch_str(c.get())",
+            ]
+        elif mode == 1:
+            body += [
+                f" h = FzCHold_{s}{{c=cell.new(\"lit\")}}",
+                f" ph const *FzCHold_{s} = &h",
+                " b = _fz_mk_buf(2)",
+                f" _fz_ccall_{s}(|x| {{ ph.put(x) }}, b.as_str())",
+                " _fz_bump_buf(&b)" if rng.random() < 0.65 else " acc += b.len",
+                " acc += _fz_touch_str(h.c.get())",
+            ]
+        elif mode == 2:
+            body += [
+                " bx = box.new(cell.new(\"lit\"))",
+                " p = bx.as_ref()",
+                " b = _fz_mk_buf(2)",
+                f" _fz_ccall_{s}(|x| {{ p.set(x) }}, b.as_str())",
+                " _fz_bump_buf(&b)" if rng.random() < 0.65 else " acc += b.len",
+                " acc += _fz_touch_str(bx.as_ref().get())",
+            ]
+        elif mode == 3:
+            body += [
+                " c = cell.new(\"\" as const []byte)",
+                f" _fz_cleak_{s}(&c)" if rng.random() < 0.6 else " acc += 1",
+                " acc += _fz_touch_bytes(c.get())",
+            ]
+        else:
+            body += [
+                " cs cell.Cell<str>[2] = [cell.new(\"a\"), cell.new(\"b\")]",
+                " p const *cell.Cell<str> = &cs[0]",
+                " b = _fz_mk_buf(2)",
+                f" _fz_ccall_{s}(|x| {{ p.set(x) }}, b.as_str())",
+                " _fz_bump_buf(&b)" if rng.random() < 0.65 else " acc += b.len",
+                " acc += _fz_touch_str(cs[0].get())",
+            ]
+        body.append(" acc")
+        return "comb_cell_closure_ptr_alias", helper + "\n".join(body) + "\n"
+
+    if fam_idx == 24:
+        # Family 24: Value-receiver methods storing or passing self borrows into out-params and callbacks
+        mode = rng.randint(0, 5)
+        helper = (
+            f"struct FzWrap_{s}: b str.Buf\n"
+            f"FzWrap_{s}.with_str(f Fn(str)): f(b.as_str())\n"
+            f"FzWrap_{s}.export_str(out *str): *out = b.as_str()\n"
+            f"FzWrap_{s}.export_vec(out *Vec<str>) uses alloc: out.push(b.as_str())\n"
+            f"FzWrap_{s}.export_sl(out []str): out[0] = b.as_str()\n"
+            f"FzWrap_{s}.export_cell(out const *cell.Cell<str>): out.set(b.as_str())\n"
+            f"struct FzCbBox_{s}: f Fn(str)\n"
+            f"FzWrap_{s}.with_box(cb FzCbBox_{s}): cb.f(b.as_str())\n"
+            f"struct FzBoxWrap_{s}: bx box.Box<str.Buf>\n"
+            f"FzBoxWrap_{s}.with_str(f Fn(str)): f(bx.as_ref().as_str())\n"
+        )
+        body = [f"_entry_{s}() uint uses alloc:", " acc = 0"]
+        if mode == 0:
+            hof = rng.choice([
+                " _ = v.find_by(|e const *str.Buf| { saved = e.as_str(); true })",
+                " _ = v.any(|e const *str.Buf| { saved = e.as_str(); true })",
+                " _ = v.all(|e const *str.Buf| { saved = e.as_str(); true })",
+            ])
+            body += [
+                " v = vec.new<str.Buf>()",
+                " v.push(_fz_mk_buf(2))",
+                " saved = \"lit\"",
+                hof,
+                " v.clear()" if rng.random() < 0.65 else " acc += v.len",
+                " acc += _fz_touch_str(saved)",
+            ]
+        elif mode == 1:
+            sort_op = (
+                " v.sort_by(|a const *str.Buf, b const *str.Buf| { saved = a.as_str(); 0 })"
+                if rng.random() < 0.5
+                else " v.sort_by_key(|e const *str.Buf| { saved = e.as_str(); e.len })"
+            )
+            body += [
+                " v = vec.new<str.Buf>()",
+                " v.push(_fz_mk_buf(2))",
+                " v.push(_fz_mk_buf(3))",
+                " saved = \"lit\"",
+                sort_op,
+                " v.clear()" if rng.random() < 0.65 else " acc += v.len",
+                " acc += _fz_touch_str(saved)",
+            ]
+        elif mode == 2:
+            body += [
+                f" w = FzWrap_{s}{{b=_fz_mk_buf(2)}}",
+                " saved = \"lit\"",
+                " w.with_str(|sv| { saved = sv })" if rng.random() < 0.5 else " cl = |sv str| { saved = sv }\n w.with_str(cl)",
+                " _fz_bump_buf(&w.b)" if rng.random() < 0.65 else " acc += w.b.len",
+                " acc += _fz_touch_str(saved)",
+            ]
+        elif mode == 3:
+            out_kind = rng.randint(0, 3)
+            body += [f" w = FzWrap_{s}{{b=_fz_mk_buf(2)}}"]
+            if out_kind == 0:
+                body += [
+                    " saved = \"lit\"",
+                    " w.export_str(&saved)",
+                    " _fz_bump_buf(&w.b)" if rng.random() < 0.65 else " acc += w.b.len",
+                    " acc += _fz_touch_str(saved)",
+                ]
+            elif out_kind == 1:
+                body += [
+                    " vs = vec.new<str>()",
+                    " w.export_vec(&vs)",
+                    " _fz_bump_buf(&w.b)" if rng.random() < 0.65 else " acc += w.b.len",
+                    " acc += _fz_touch_str(vs.get(0))",
+                ]
+            elif out_kind == 2:
+                body += [
+                    " arr str[1] = [\"lit\"]",
+                    " w.export_sl(arr[..])",
+                    " _fz_bump_buf(&w.b)" if rng.random() < 0.65 else " acc += w.b.len",
+                    " acc += _fz_touch_str(arr[0])",
+                ]
+            else:
+                body += [
+                    " c = cell.new(\"lit\")",
+                    " w.export_cell(&c)",
+                    " _fz_bump_buf(&w.b)" if rng.random() < 0.65 else " acc += w.b.len",
+                    " acc += _fz_touch_str(c.get())",
+                ]
+        elif mode == 4:
+            body += [
+                f" w = FzWrap_{s}{{b=_fz_mk_buf(2)}}",
+                " saved = \"lit\"",
+                f" w.with_box(FzCbBox_{s}{{f=|sv| {{ saved = sv }}}})",
+                " _fz_bump_buf(&w.b)" if rng.random() < 0.65 else " acc += w.b.len",
+                " acc += _fz_touch_str(saved)",
+            ]
+        else:
+            body += [
+                " saved = \"lit\"",
+                " if true:",
+                f"  w = FzBoxWrap_{s}{{bx=box.new(_fz_mk_buf(2))}}",
+                "  w.with_str(|sv| { saved = sv })",
+                " acc += _fz_touch_str(saved)",
+            ]
+        body.append(" acc")
+        return "comb_value_recv_hof_export", helper + "\n".join(body) + "\n"
+
+    # Family 25: LockGuard, SharedLock, Locked, Shared clone/guard escapes, and F-069 disjoint nested-field calls
     mode = rng.randint(0, 5)
     helper = (
-        f"_fz_mt_go_{s}(b str.Buf) uint: b.len\n"
-        f"_fz_mt_chan_{s}(ch par.SharedLock<sync.Chan<str.Buf>>) uses alloc sync panic:\n"
-        f" g = ch.lock()\n"
-        f" _ = g.as_mut().try_send(_fz_mk_buf(1))\n"
-        f" g.as_mut().shutdown()\n"
+        f"struct FzTbl_{s}: pool str.Buf, cells Vec<uint>, c cell.Cell<uint>\n"
+        f"FzTbl_{s}.add_str(sv str) uint uses alloc:\n"
+        f" off = self.pool.len\n"
+        f" self.pool.push(sv)\n"
+        f" off\n"
+        f"FzTbl_{s}.mut_cells() uint uses alloc:\n"
+        f" self.cells.push(99)\n"
+        f" 1\n"
     )
     body = [f"_entry_{s}() uint uses alloc sync panic:", " acc = 0"]
     if mode == 0:
         body += [
-            f" fut = par.go(_fz_mt_go_{s}, _fz_mk_buf(2)) !thread: return 0",
-            " acc += fut.join()",
+            " lk = par.shared_lock(_fz_mk_buf(2))",
+            " lk2 = lk.clone()",
+            " g = lk.lock()",
+            " sv = g.as_mut().as_str()",
+            " g.close()",
+            " lk2.set(_fz_mk_buf(3))" if rng.random() < 0.65 else " acc += sv.len",
+            " acc += _fz_touch_str(sv)",
         ]
     elif mode == 1:
         body += [
-            " sh = par.shared(_fz_mk_buf(2))",
-            " lk = par.shared_lock(vec.new<uint>())",
-            " sc = par.scope()",
-            " sh2 = sh.clone(); lk2 = lk.clone()",
-            " sc.spawn(move || { g = lk2.lock(); g.as_mut().push(sh2.as_ref().len) }) !thread: return 0",
-            " sc.wait()",
-            " g = lk.lock()",
-            " acc += g.as_mut().len",
+            " lk = par.shared_lock(_fz_mk_buf(2))",
+            " lk2 = lk.clone()",
+            " p ?*str.Buf = none",
+            " if true:",
+            "  g = lk.lock()",
+            "  p = g.as_mut()",
+            " lk2.set(_fz_mk_buf(3))" if rng.random() < 0.65 else " acc += 1",
+            " if bp = p: acc += _fz_touch_str(bp.as_str())",
         ]
     elif mode == 2:
         body += [
-            " ch = par.shared_lock(sync.chan<str.Buf>(4))",
-            " sc = par.scope()",
-            f" sc.go(_fz_mt_chan_{s}, ch.clone()) !thread: return 0",
-            " sc.wait()",
-            " g = ch.lock()",
-            " while true:",
-            "  if b = g.as_mut().try_recv(): acc += b.len",
-            "  else: break",
+            " lk = par.shared_lock(_fz_mk_buf(2))",
+            " saved = \"lit\"",
+            " lk.mutate(|b *str.Buf| { saved = b.as_str() })" if rng.random() < 0.5 else " _ = lk.with_mut(|b *str.Buf| { saved = b.as_str(); 1 as uint })",
+            " lk.set(_fz_mk_buf(3))" if rng.random() < 0.65 else " acc += saved.len",
+            " acc += _fz_touch_str(saved)",
         ]
     elif mode == 3:
-        # Negative E134 check: Cell / NoSync cannot be shared across threads
         body += [
-            " _ = par.shared(cell.new(42 as uint))" if rng.random() < 0.6 else " _ = par.shared(cell.NoSync{})",
+            " lk = par.shared_lock(_fz_mk_buf(2))",
+            " sv = \"lit\"",
+            " if true:",
+            "  lk2 = lk.clone()",
+            "  g = lk2.lock()",
+            "  sv = g.as_mut().as_str()",
+            " lk.close()" if rng.random() < 0.65 else " acc += sv.len",
+            " acc += _fz_touch_str(sv)",
         ]
     elif mode == 4:
-        # Negative E134 check: raw pointer to local Buf sent to par.go
         body += [
-            " b = _fz_mk_buf(2)",
-            " sc = par.scope()",
-            " sc.go(|p *str.Buf| { _ = p.len }, &b) !thread: return 0" if rng.random() < 0.6 else " _ = par.shared(sync.chan<uint>(2))",
-            " sc.wait()",
+            " lk = par.shared_lock(_fz_mk_buf(2))",
+            " lk2 = lk.clone()",
+            " g = lk.lock()",
+            " sv = g.as_mut().as_str()",
+            " g.close()",
+            " g2 = lk2.lock()",
+            " _fz_bump_buf(g2.as_mut())" if rng.random() < 0.65 else " acc += g2.as_mut().len",
+            " g2.close()",
+            " acc += _fz_touch_str(sv)",
         ]
     else:
-        # OneShot + Scope.spawn
         body += [
-            " os = par.oneshot<str.Buf>()",
-            " os2 = os.clone()",
-            " sc = par.scope()",
-            " sc.spawn(move || { _ = os2.send(_fz_mk_buf(2)) }) !thread: return 0",
-            " if b = os.recv(): acc += b.len",
-            " sc.wait()",
+            f" t = FzTbl_{s}{{pool=_fz_mk_buf(2) cells=vec.new<uint>() c=cell.new(0 as uint)}}",
+            " t.cells.push(t.mut_cells())" if rng.random() < 0.5 else " t.cells.push(t.add_str(\"hello\"))",
+            " acc += t.cells[0] + t.pool.len",
         ]
     body.append(" acc")
-    return "comb_mt_concurrency", helper + "\n".join(body) + "\n"
+    return "comb_lockguard_shared_flow", helper + "\n".join(body) + "\n"
 
 
-MT_FAMILIES = {"comb_mt_concurrency", "comb_arena_pool_uninit", "comb_d5_for_iter", "comb_d4_opt_test"}
+MT_FAMILIES = {
+    "comb_mt_concurrency",
+    "comb_arena_pool_uninit",
+    "comb_d5_for_iter",
+    "comb_d4_opt_test",
+    "comb_lockguard_shared_flow",
+}
+PARSER_FAMILIES = {"comb_arena_parsers_regress"}
+SINGLE_ORACLE_FAMILIES = MT_FAMILIES | PARSER_FAMILIES
 EXTRA_PRELUDE = """import std/collections
 import std/fs
 import std/par
 import std/sync
+"""
+PARSER_PRELUDE = """import std/bytes
+import std/json
+import std/xml
+import std/csv
+import std/tar
+import std/cookies
+import std/multipart
 """
 
 
@@ -1877,8 +2621,8 @@ class GeneratedProgram:
 
 
 def generate_program(seed: int) -> GeneratedProgram:
-    # 45% full-grammar stochastic DAG generator, 55% targeted deep combinators (18 families)
-    if (seed * 2654435761) % 100 < 45:
+    # 35% full-grammar stochastic DAG generator, 65% targeted deep combinators (26 families)
+    if (seed * 2654435761) % 100 < 35:
         builder = GrammarProgramBuilder(seed)
         body = builder.build_random_grammar()
         family = builder.family
@@ -1887,8 +2631,17 @@ def generate_program(seed: int) -> GeneratedProgram:
 
     is_mt = family in ("comb_mt_concurrency", "comb_arena_pool_uninit")
     has_test = family == "comb_d4_opt_test"
-    extra_imp = EXTRA_PRELUDE if family in MT_FAMILIES else ""
-    main_eff = "alloc io sync panic" if family in MT_FAMILIES else "alloc"
+    extra_imp = ""
+    if family in MT_FAMILIES:
+        extra_imp += EXTRA_PRELUDE
+    if family in PARSER_FAMILIES:
+        extra_imp += PARSER_PRELUDE
+    if family in MT_FAMILIES:
+        main_eff = "alloc io sync panic"
+    elif family in PARSER_FAMILIES:
+        main_eff = "alloc mem"
+    else:
+        main_eff = "alloc"
     full_code = (
         f"// fuzz_soundness seed={seed} family={family}\n"
         f"{SHARED_PRELUDE}{extra_imp}\n"
@@ -2114,9 +2867,9 @@ def run_batch_oracles(
     if len(batch) == 1:
         return run_single_oracles(batch[0][0], batch[0][1], stage0_bin, selfhost_bin, env, work_dir)
 
-    # Only batch ST non-test cases together; run MT, test, and stage0-only cases individually
-    sh_cases = [(p, acc) for p, acc in batch if acc in ("both", "selfhost") and not p.is_mt and not p.has_test and p.family not in MT_FAMILIES]
-    single_cases = [(p, acc) for p, acc in batch if acc == "stage0" or p.is_mt or p.has_test or p.family in MT_FAMILIES]
+    # Only batch ST non-test cases with standard prelude together, run others individually
+    sh_cases = [(p, acc) for p, acc in batch if acc in ("both", "selfhost") and not p.is_mt and not p.has_test and p.family not in SINGLE_ORACLE_FAMILIES]
+    single_cases = [(p, acc) for p, acc in batch if acc == "stage0" or p.is_mt or p.has_test or p.family in SINGLE_ORACLE_FAMILIES]
 
     hits: List[SoundnessHit] = []
     for p, acc in single_cases:
@@ -2185,15 +2938,14 @@ def minimize_repro(
     if hit.kind not in ("INTERP_ALIAS", "INTERP_MEM", "ASAN_UBSAN", "LSAN_LEAK", "RUNTIME_CRASH", "C11_EMIT_ERR", "CLANG_ERR"):
         return hit.code
 
-    marker = f"_entry_{hit.seed}() uint uses alloc:"
-    idx = hit.code.find(marker)
-    main_idx = hit.code.find("\nmain() uses alloc:")
-    if idx < 0 or main_idx < 0 or main_idx <= idx:
+    m_entry = re.search(rf"_entry_{hit.seed}\(\) uint uses [^\n]+:\n", hit.code)
+    m_main = re.search(r"\nmain\(\) uses [^\n]+:", hit.code)
+    if not m_entry or not m_main or m_main.start() <= m_entry.end():
         return hit.code
 
-    prefix = hit.code[: idx + len(marker) + 1]
-    body_lines = hit.code[idx + len(marker) + 1 : main_idx].splitlines()
-    suffix = hit.code[main_idx:]
+    prefix = hit.code[: m_entry.end()]
+    body_lines = hit.code[m_entry.end() : m_main.start()].splitlines()
+    suffix = hit.code[m_main.start() :]
     if len(body_lines) <= 3:
         return hit.code
 

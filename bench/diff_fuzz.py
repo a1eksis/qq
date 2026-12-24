@@ -3,16 +3,21 @@
 
 Generates randomized valid qq programs exercising arithmetic, magic div/mod,
 shifted ALU, MADD/MSUB, CSEL, short-circuit &&/||, chained comparisons, tuples,
-destructuring, optional ?, enum methods, drop_val, f-strings, capturing closures,
-defer/use, catch, slices, Vec BCE, large struct copy/zero (LDP/STP), ISA ops,
-and interfaces — then compares exact stdout + exit code across:
+destructuring, optional ?, enum methods, drop_val, f-strings (incl. escaped
+quotes), capturing closures, defer/use, catch (incl. tag binding), slices, Vec
+BCE/at_mut/as_const_slice, Box<T>, generic structs/functions, const *Enum match,
+disjoint nested-field calls, deterministic map/_fast/keyed + sys_hash_seed,
+large struct copy/zero (LDP/STP), ISA ops, and interfaces — then compares exact
+stdout + exit code across:
   1. stage0 (`target/release/qqc build -t native --release`)
   2. selfhost `native --release`
-  3. selfhost `aarch64` (dev)
-  4. selfhost `aarch64 --release`
-  5. selfhost `interp`
-  6. selfhost `wasm32` (executed via Node.js; all batches incl. iface)
-  7–8. optional selfhost x86_64-linux (dev and release via --x64-runner)
+  3. selfhost `interp`
+  4. selfhost `wasm32` (executed via Node.js, all batches incl. iface)
+  5-10. host direct and optional cross-target profiles:
+        `x64_dev`/`x64_rel` (native on x86_64 Linux or via `--x64-runner`)
+        `a64_dev`/`a64_rel` (native on arm64 or via `--a64-runner`)
+        `rv64_dev`/`rv64_rel` (via `--rv64-runner`)
+        or `--all-qemu` to auto-wire available `qemu-*` runners
 """
 from __future__ import annotations
 
@@ -21,6 +26,7 @@ import os
 import platform
 import random
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,7 +40,7 @@ SELFHOST = os.path.join(REPO, "bin/qq")
 STD_DIR = os.path.join(REPO, "std")
 
 WASM_RUNNER = r"""
-const fs = require('fs');
+const fs = require('fs'), crypto = require('crypto');
 const bytes = fs.readFileSync(process.argv[2]);
 if (!WebAssembly.validate(bytes)) { console.error('WASM_INVALID'); process.exit(2); }
 let mem, out = '';
@@ -46,6 +52,12 @@ const env = {
   print_f64: (v) => { out += Number(v).toString() + '\n'; },
   exit: (c) => { process.stdout.write(out); process.exit(Number(BigInt.asUintN(8, c))); },
   trap: (c) => { console.error('WASM_TRAP:' + c); process.exit(100 + Number(c)); },
+  sys_hash_seed: () => {
+    const b = new Uint8Array(8);
+    crypto.randomFillSync(b);
+    const v = new DataView(b.buffer).getBigUint64(0, true);
+    return v === 0n ? 1n : v;
+  },
 };
 WebAssembly.instantiate(bytes, { env }).then(({ instance }) => {
   mem = instance.exports.memory;
@@ -604,7 +616,133 @@ def gen_ifjmp_madd_tst_catch_fn(rng: random.Random, idx: int) -> str:
     ])
 
 
-PREAMBLE_COMMON = """import str; import vec
+def gen_box_const_enum_fn(rng: random.Random, idx: int) -> str:
+    n = rng.randint(3, 6)
+    k1 = rng.randint(1, 40)
+    k2 = rng.randint(1, 30)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc mem state:",
+        f" _drop_log = 1",
+        f" h = 0x243f6a8885a308d3",
+        f" if true:",
+        f"  b = box.new(((seed & 0xff) as int) - ({k1} as int))",
+        f"  *b.as_mut() = *b.as_ref() * 3 + ({k2} as int)",
+        f"  old = b.replace(((seed >> 4) & 0xff) as int)",
+        f"  b.set(((seed >> 8) & 0xfff) as int)",
+        f"  taken = b.take()",
+        f"  b.close()",
+        f"  h ^= ((old as uint) * 17) ^ ((taken as uint) * 29)",
+        f"  bh = BoxTrackHolder{{b=box.new(Track{{id=(seed & 7) + 1}}) tag={k1}}}",
+        f"  prev = bh.b.replace(Track{{id=(seed & 7) + 2}})",
+        f"  prev.close()",
+        f"  bh.b.set(Track{{id=(seed & 7) + 3}})",
+        f"  bv = vec.new<box.Box<uint>>()",
+        f"  for i..{n}: bv.push(box.new(seed ^ (i * 37 + {k2})))",
+        f"  for i..bv.len: *bv[i].as_mut() = (*bv[i].as_ref()) * 5 + i",
+        f"  for i..bv.len: h = h * 31 ^ (*bv[i].as_ref())",
+        f"  t1 = BoxExpr.Add(box.new(BoxBin{{l=BoxExpr.Lit(((seed & 31) as int) - (10 as int)) r=BoxExpr.Neg(box.new(BoxExpr.Lit({k2} as int)))}}))",
+        f"  t2 = _box_inc(&t1)",
+        f"  h ^= ((_box_eval(&t1) as uint) * 13) ^ ((_box_eval(&t2) as uint) * 19)",
+        f"  e0 = ConstPay.Empty",
+        f"  e1 = ConstPay.Num(((seed as i16) as int) - ({k1} as int))",
+        f"  e2 = ConstPay.Pair(seed & 0xffff, ((seed >> 3) as i16))",
+        f"  e3 = ConstPay.Nested(PayItem{{a=seed & 0xfff b=(seed & 0xff) as byte}})",
+        f"  e4 = ConstPay.Boxed(box.new(PayItem{{a=(seed >> 2) & 0xfff b=((seed >> 5) & 0xff) as byte}}))",
+        f"  h ^= _read_cp(&e0) ^ (_read_cp(&e1) * 3) ^ (_read_cp(&e2) * 5) ^ (_read_cp(&e3) * 7) ^ (_read_cp(&e4) * 11) ^ bh.tag",
+        f" h ^ _drop_log",
+    ])
+
+
+def gen_generics_fn(rng: random.Random, idx: int) -> str:
+    k1 = rng.randint(1, 31)
+    k2 = rng.randint(2, 19)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint:",
+        f" p1 = _mk_gp<uint, byte>(seed + {k1}, ((seed >> 3) & 0xff) as byte)",
+        f" p2 = p1.swap()",
+        f" p3 = _mk_gp<i16, word>((seed as i16), ((seed ^ 0x5a5a) as word))",
+        f" p4 = _id_g(p3.swap())",
+        f" nest = _mk_gp(p1, p2)",
+        f" n2 = nest.swap()",
+        f" h = p1.mix({k2}) ^ (p2.mix({k1}) * 3) ^ (p3.mix(7) * 5) ^ (p4.mix(11) * 7)",
+        f" h ^= nest.first.first ^ ((nest.second.first as uint) * 13) ^ ((n2.first.first as uint) * 17) ^ (n2.second.second as uint)",
+        f" h",
+    ])
+
+
+def gen_catch_tag_vec_mut_fn(rng: random.Random, idx: int) -> str:
+    n = rng.randint(6, 14)
+    k = rng.randint(3, 17)
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc panic:",
+        f" h = 0x9e3779b97f4a7c15",
+        f" for i..6:",
+        f"  mode = (seed + i) % 5",
+        f"  r1 = _tag_fail(mode) !err_alpha|err_beta as e: {{ cl Fn() uint = || e.len * 11 + (e[0] as uint); cl() }} !_ as e: e.len * 17 + (e[e.len - 1] as uint)",
+        f"  r2 = _tag_fail(mode) catch {{ err_beta|err_gamma as e: e.len * 3, err_delta as e: e.len * 5, _ as e: e.len * 7 }}",
+        f"  r3 = _tag_fail(mode) catch _ as e: e.len * 13 + (e[0] as uint)",
+        f"  use fs = f\"m={{_tag_fail(mode) !err_alpha|err_gamma as e: e.len !_ as e: e.len * 2}}\"",
+        f"  h = h * 31 ^ r1 ^ (r2 * 3) ^ (r3 * 5) ^ (fs.len * 7)",
+        f"  for b in fs.as_str(): h = h * 33 ^ (b as uint)",
+        f" use v = vec.with_cap<uint>({n})",
+        f" for i..{n}: v.push((seed ^ (i * 29 + {k})) & 0xffff)",
+        f" for i..v.len:",
+        f"  if p = v.at_mut(i): *p = (*p * {k} + i * 7) ^ (seed & 0xff)",
+        f" if _ = v.at_mut(v.len): trap()",
+        f" csl = v.as_const_slice()",
+        f" sl = v[1..{n - 1}]",
+        f" for i, x in csl: h = h * 37 + x + i",
+        f" for x in sl: h ^= x * 13",
+        f" h",
+    ])
+
+
+def gen_disjoint_fstr_map_fn(rng: random.Random, idx: int) -> str:
+    n = rng.randint(10, 22)
+    k0 = rng.randint(1, 0xffffffff) | 1
+    k1 = rng.randint(1, 0xffffffff) | 1
+    return "\n".join([
+        f"_fn_{idx}(seed uint) uint uses alloc:",
+        f" dt = DisjTbl{{pool=str.buf_new() cells=vec.new<uint>() rows=vec.new<DisjCell>()}}",
+        f" dt.cells.push(dt.add_s(\"alpha\"))",
+        f" dt.rows.push(dt.push_c(\"beta\"))",
+        f" dt.rec(\"gamma\")",
+        f" use fq = f\"a={{_id_str(\\\"x:y\\\")}} b=\\\"{{_id_str(\\\"}}\\\")}}\\\" c={{if (seed & 1) == 0: \\\"yes\\\" else: \\\"no\\\"}} n={{_id_str(\\\"1234\\\").len:04}}\"",
+        f" h = dt.pool.len * 19 + dt.cells[0] * 3 + dt.cells[1] * 7 + dt.rows[1].off * 11 + dt.rows[1].len * 13",
+        f" for b in fq.as_str(): h = h * 33 ^ (b as uint)",
+        f" hs1 = sys_hash_seed()",
+        f" hs2 = sys_hash_seed()",
+        f" h ^= if hs1 != 0 && hs2 != 0: 0x1357 else: 0x2468",
+        f" sm_f = map.str_new_fast()",
+        f" sm_f.set(\"k0\", seed & 0xff)",
+        f" sm_f.set(\"long_key_01234\", (seed >> 4) & 0xff)",
+        f" _ = sm_f.inc(\"k0\", 17)",
+        f" _ = sm_f.remove(\"k0\")",
+        f" _ = sm_f.inc(\"k0\", 9)",
+        f" sm_k = map.str_new_keyed({k0}, {k1})",
+        f" sm_k.set(\"short\", 41)",
+        f" sm_k.set(\"long_key_01234\", 97)",
+        f" _ = sm_k.inc(\"short\", seed & 31)",
+        f" gm = map.new_fast<uint, uint>()",
+        f" um = map.u64_new_keyed({k0} ^ 0x55aa, {k1} ^ 0xaa55)",
+        f" for i..{n}:",
+        f"  key = (i * 5 + (seed & 7))",
+        f"  gm.set(key, i * 19 + 3)",
+        f"  *gm.entry(key) += (seed & 15)",
+        f"  um.set(key, i * 23 ^ (seed & 0xff))",
+        f" rm_k = (2 * 5 + (seed & 7))",
+        f" _ = gm.remove(rm_k)",
+        f" _ = um.remove(rm_k)",
+        f" h ^= (sm_f.get(\"k0\") ?? 0) * 3 + (sm_f.get(\"long_key_01234\") ?? 0) * 5",
+        f" h ^= (sm_k.get(\"short\") ?? 0) * 7 + (sm_k.get(\"long_key_01234\") ?? 0) * 11",
+        f" for i..{n}:",
+        f"  key = (i * 5 + (seed & 7))",
+        f"  h = h * 31 ^ (gm.get(key) ?? 77) ^ ((um.get(key) ?? 99) * 3)",
+        f" h ^ (gm.len * 13) ^ (um.len * 17)",
+    ])
+
+
+PREAMBLE_COMMON = """import str; import vec; import box; import map
 mut _drop_log uint = 1
 struct Big96: a uint[12]
 struct Odd31: d byte[31]
@@ -844,6 +982,68 @@ _fall_bool(x uint) bool!e1:
 _fall_pair(x uint) Pair2!e1:
  if (x % 2) == 1: fail e1
  Pair2{x=x + 3 y=x * 5}
+
+// Box<T>, const *Enum match, generics, catch tag binding, disjoint fields, fstr quotes
+struct BoxTrackHolder: b box.Box<Track>, tag uint
+struct PayItem: a uint, b byte
+enum ConstPay:
+ Empty
+ Num(int)
+ Pair(uint, i16)
+ Nested(PayItem)
+ Boxed(box.Box<PayItem>)
+_read_cp(e const *ConstPay) uint:
+ match e:
+  .Empty: 7
+  .Num(n): ((n * 3 + 11) as uint)
+  .Pair(u, h): u * 5 + ((h as int) as uint) * 13
+  .Nested(m): m.a * 19 + (m.b as uint) * 23
+  .Boxed(bx): { r = bx.as_ref(); r.a * 29 + (r.b as uint) * 31 }
+
+struct BoxBin: l BoxExpr, r BoxExpr
+enum BoxExpr:
+ Lit(int)
+ Add(box.Box<BoxBin>)
+ Neg(box.Box<BoxExpr>)
+_box_eval(e const *BoxExpr) int:
+ match e:
+  .Lit(n): n
+  .Add(op): { b = op.as_ref(); _box_eval(&b.l) + _box_eval(&b.r) }
+  .Neg(inner): -_box_eval(inner.as_ref())
+_box_inc(e const *BoxExpr) BoxExpr uses alloc:
+ match e:
+  .Lit(n): BoxExpr.Lit(n + 1)
+  .Add(op): { b = op.as_ref(); BoxExpr.Add(box.new(BoxBin{l=_box_inc(&b.l) r=_box_inc(&b.r)})) }
+  .Neg(inner): BoxExpr.Neg(box.new(_box_inc(inner.as_ref())))
+
+struct GenPair<A, B>: first A, second B
+GenPair<A, B>.swap() GenPair<B, A>: GenPair<B, A>{first=second second=first}
+GenPair<A, B>.mix(k uint) uint: (first as uint) * 31 + (second as uint) * 17 + k + A.size * 3 + B.size * 5
+_mk_gp<A, B>(a A, b B) GenPair<A, B>: GenPair<A, B>{first=a second=b}
+_id_g<T>(x T) T: x
+
+_tag_fail(k uint) uint!err_alpha|err_beta|err_gamma|err_delta:
+ if k == 0: fail err_alpha
+ if k == 1: fail err_beta
+ if k == 2: fail err_gamma
+ if k == 3: fail err_delta
+ k * 13 + 7
+
+struct DisjCell: off, len uint
+struct DisjTbl: pool str.Buf, cells vec.Vec<uint>, rows vec.Vec<DisjCell>
+DisjTbl.add_s(s str) uint uses alloc:
+ off = self.pool.len
+ self.pool.push(s)
+ off
+DisjTbl.push_c(s str) DisjCell uses alloc:
+ off = self.pool.len
+ self.pool.push(s)
+ DisjCell{off=off len=s.len}
+DisjTbl.rec(s str) uses alloc:
+ self.cells.push(self.add_s(s))
+ rows.push(push_c(s))
+
+_id_str(s str) str: s
 """
 
 PREAMBLE_IFACE = """iface Eval: eval(x uint) uint
@@ -875,6 +1075,10 @@ def batch_programs(seed: int, n_fns: int, with_iface: bool):
         gen_pair_mem_fn,
         gen_neon_count_byte_fn,
         gen_ifjmp_madd_tst_catch_fn,
+        gen_box_const_enum_fn,
+        gen_generics_fn,
+        gen_catch_tag_vec_mut_fn,
+        gen_disjoint_fstr_map_fn,
     ]
     rng.shuffle(order)
     if with_iface:
@@ -903,21 +1107,36 @@ def batch_programs(seed: int, n_fns: int, with_iface: bool):
         first = end
 
 
-def host_direct_profiles(qq: str, x64_runner: str | None) -> list[tuple[str, str, str, tuple[str, ...]]]:
+def host_direct_profiles(
+    qq: str,
+    x64_runner: str | None = None,
+    a64_runner: str | None = None,
+    rv64_runner: str | None = None,
+) -> list[tuple[str, str, str, tuple[str, ...]]]:
     host = (platform.system(), platform.machine())
+    profs: list[tuple[str, str, str, tuple[str, ...]]] = []
+    has_x64 = False
+    has_a64 = False
+    has_rv64 = False
     if host == ("Darwin", "arm64"):
-        profs = [("a64_dev", qq, "aarch64", ()), ("a64_rel", qq, "aarch64", ("--release",))]
-        if x64_runner:
-            profs += [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
-        return profs
-    if host == ("Linux", "x86_64"):
-        return [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
-    if host in (("Linux", "aarch64"), ("Linux", "arm64")):
-        profs = [("a64_dev", qq, "aarch64-linux", ()), ("a64_rel", qq, "aarch64-linux", ("--release",))]
-        if x64_runner:
-            profs += [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
-        return profs
-    return []
+        profs += [("a64_dev", qq, "aarch64", ()), ("a64_rel", qq, "aarch64", ("--release",))]
+        has_a64 = True
+    elif host == ("Linux", "x86_64"):
+        profs += [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
+        has_x64 = True
+    elif host in (("Linux", "aarch64"), ("Linux", "arm64")):
+        profs += [("a64_dev", qq, "aarch64-linux", ()), ("a64_rel", qq, "aarch64-linux", ("--release",))]
+        has_a64 = True
+    elif host == ("Linux", "riscv64"):
+        profs += [("rv64_dev", qq, "riscv64-linux", ()), ("rv64_rel", qq, "riscv64-linux", ("--release",))]
+        has_rv64 = True
+    if x64_runner and not has_x64:
+        profs += [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
+    if a64_runner and not has_a64:
+        profs += [("a64_dev", qq, "aarch64-linux", ()), ("a64_rel", qq, "aarch64-linux", ("--release",))]
+    if rv64_runner and not has_rv64:
+        profs += [("rv64_dev", qq, "riscv64-linux", ()), ("rv64_rel", qq, "riscv64-linux", ("--release",))]
+    return profs
 
 
 def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args, first, count) -> str:
@@ -929,7 +1148,7 @@ def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args, fir
     profiles = [
         ("stage0", args.stage0, "native", ("--release",)),
         ("native_rel", args.qq, "native", ("--release",)),
-        *host_direct_profiles(args.qq, args.x64_runner),
+        *host_direct_profiles(args.qq, args.x64_runner, args.a64_runner, args.rv64_runner),
         ("interp", args.qq, "interp", ()),
         ("wasm32", args.qq, "wasm32", ()),
     ]
@@ -943,6 +1162,10 @@ def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args, fir
                 return f"{name} build failed ({build.returncode})\n{build.stdout}{build.stderr}"
             if target == "x86_64-linux" and args.x64_runner:
                 result = run(args.x64_runner, exe)
+            elif target == "aarch64-linux" and args.a64_runner:
+                result = run(args.a64_runner, exe)
+            elif target == "riscv64-linux" and args.rv64_runner:
+                result = run(args.rv64_runner, exe)
             elif target == "wasm32":
                 result = run("node", wasm_js, exe)
             else:
@@ -987,7 +1210,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Multi-backend differential fuzzer for qq")
     ap.add_argument("--stage0", default=STAGE0, help="Bootstrap compiler binary")
     ap.add_argument("--qq", default=SELFHOST, help="Path to selfhost qq binary (default bin/qq)")
-    ap.add_argument("--x64-runner", help="also execute debug and release x86_64-linux binaries with this runner")
+    ap.add_argument("--x64-runner", help="Also execute debug and release x86_64-linux binaries with this runner")
+    ap.add_argument("--a64-runner", help="Also execute debug and release aarch64-linux binaries with this runner")
+    ap.add_argument("--rv64-runner", help="Also execute debug and release riscv64-linux binaries with this runner")
+    ap.add_argument("--all-qemu", action="store_true", help="Auto-wire available qemu-x86_64, qemu-aarch64, and qemu-riscv64 runners")
     ap.add_argument("--batches", type=int, default=64, help="Number of randomized batch programs (default 64)")
     ap.add_argument("--fns", type=int, default=16, help="Functions per batch program (default 16 -> 1024 fns total)")
     ap.add_argument("--seed", type=int, default=20261219, help="Base PRNG seed")
@@ -995,6 +1221,14 @@ def main() -> int:
     args = ap.parse_args()
     if min(args.fns, args.batches, args.jobs) < 1:
         ap.error("--fns, --batches and --jobs must be positive")
+    if args.all_qemu:
+        host = (platform.system(), platform.machine())
+        if not args.x64_runner and host != ("Linux", "x86_64"):
+            args.x64_runner = shutil.which("qemu-x86_64")
+        if not args.a64_runner and host not in (("Darwin", "arm64"), ("Linux", "aarch64"), ("Linux", "arm64")):
+            args.a64_runner = shutil.which("qemu-aarch64")
+        if not args.rv64_runner and host != ("Linux", "riscv64"):
+            args.rv64_runner = shutil.which("qemu-riscv64")
     args.qq = os.path.abspath(args.qq)
     args.stage0 = os.path.abspath(args.stage0)
     env = dict(os.environ, QQ_STD=STD_DIR)
@@ -1009,7 +1243,8 @@ def main() -> int:
 
     dt = time.monotonic() - t0
     total_fns = args.batches * args.fns
-    profiles = 4 + len(host_direct_profiles(args.qq, args.x64_runner))
+    direct = host_direct_profiles(args.qq, args.x64_runner, args.a64_runner, args.rv64_runner)
+    profiles = 4 + len(direct)
     iface_batches = sum(1 for i in range(args.batches) if i % 4 == 3)
     print(
         f"diff_fuzz: {ok_n}/{args.batches} batches ({total_fns} fns: {profiles} profiles incl. wasm32 + "

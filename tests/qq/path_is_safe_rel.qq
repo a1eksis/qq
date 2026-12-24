@@ -1,0 +1,27 @@
+import std/path
+import std/tar
+import std/zip
+
+test "is_safe_rel rejects ASCII controls and Windows reserved device names":
+ for bad in [
+  "CON", "con", "Con.txt", "con.tar.gz", "a/CON/b", "a/con.qq", "CON/",
+  "PRN", "prn.log", "AUX", "aux.txt", "a/AUX/b", "NUL", "nul.bin", "a/NUL/b",
+  "COM1", "com9.log", "a/COM1/b", "LPT1", "lpt9.bin", "a/LPT9.dat",
+  "CON .txt", "NUL   .tar.gz", "a/COM1 .qq/x", "a/lpt2 .log",
+  "a/b\t", "a/\x01b", "a/\x07b", "a/\x1b[31m", "a/\x1fb", "a/\x7fb"
+ ]:
+  assert(!path.is_safe_rel(bad))
+  assert(!tar.is_safe_rel_path(bad))
+  w=zip.writer_new()
+  w_bad=false
+  w.add_file(bad,"x",false) !unsafe { w_bad=true } !badzip { w_bad=true }
+  assert(w_bad)
+
+test "is_safe_rel preserves valid relative paths and non-reserved names":
+ for ok in [
+  "./pkg/x", "dir/", "a/b.qq", "a/..b",
+  "CONSOLE", "NULL", "AUXILIARY", "PRINTER", "COM0", "COM10", "LPT0", "LPT10",
+  "context.qq", "a/connect/b", ".con", ".nul", "a/.com1/b", "my_con.txt", "con1.txt"
+ ]:
+  assert(path.is_safe_rel(ok))
+  assert(tar.is_safe_rel_path(ok))

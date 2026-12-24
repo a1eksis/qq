@@ -2,12 +2,12 @@
 
 import std/str
 
-// 0: normal byte, 1: '/', 2: forbidden in safe relative paths (NUL, '\n', '\r', ':', '\\').
+// 0: normal byte, 1: '/', 2: forbidden in safe relative paths (0x00..0x1f, ':', '\\', 0x7f).
 const _SAFE_CL byte[256]=[
- 2,0,0,0,0,0,0,0,0,0,2,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,
- 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -229,8 +229,21 @@ norm(p str) str.Buf uses alloc:
 /// Alias for `norm(p)`.
 clean(p str) str.Buf uses alloc: norm(p)
 
+_is_win_dev_seg(seg str) bool:
+ end=seg.len
+ for i..seg.len:
+  if seg[i]=='.' { end=i; break }
+ while end>0&&seg[end-1]==' ': end--
+ if end==3:
+  a=seg[0]|32; b=seg[1]|32; c=seg[2]|32
+  return (a=='c'&&b=='o'&&c=='n')||(a=='p'&&b=='r'&&c=='n')||(a=='a'&&b=='u'&&c=='x')||(a=='n'&&b=='u'&&c=='l')
+ if end==4:
+  a=seg[0]|32; b=seg[1]|32; c=seg[2]|32; d=seg[3]
+  if d>='1'&&d<='9': return (a=='c'&&b=='o'&&c=='m')||(a=='l'&&b=='p'&&c=='t')
+ false
+
 /// Checks up to 64 slash-separated segments. Accepts `./pkg/x` and one trailing slash. At least one segment must differ from `.`.
-/// Rejects leading or repeated slashes, `..`, names ending in a dot or space, backslashes, NUL, `\r`, `\n` and `:`.
+/// Rejects leading or repeated slashes, `..`, names ending in a dot or space, Windows reserved device names, backslashes, ASCII controls and `:`.
 is_safe_rel(p str) bool:
  if p.len==0||p[0]=='/'||p[0]=='\\': return false
  n=if p[p.len-1]=='/': p.len-1 else: p.len
@@ -245,7 +258,7 @@ is_safe_rel(p str) bool:
   if slen==2&&s+1<n&&p[s]=='.'&&p[s+1]=='.': return false
   if slen!=1||(s<n&&p[s]!='.'):
    last=p[i-1]
-   if last=='.'||last==' ': return false
+   if last=='.'||last==' '||_is_win_dev_seg(p[s..i]): return false
    has_real=true
   if i<n: i++
  has_real

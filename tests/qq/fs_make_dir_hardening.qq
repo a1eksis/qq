@@ -1,0 +1,130 @@
+/// Regression tests for `fs.make_dir` single-level creation and symlink-traversal hardening.
+
+import std/fs
+import std/os
+import std/str
+
+_make_dir_rejects(path str) bool uses io:
+ rejected = false
+ fs.make_dir(path) !io { rejected = true }
+ rejected
+
+_count_open_fds() uint uses io alloc:
+ if fs.path_kind("/proc/self/fd") != fs.PK_DIR: return 0
+ d = fs.list_dir("/proc/self/fd") !io: return 0
+ n = d.len()
+ d.close()
+ n
+
+test "make_dir rejects symlink traversal, missing parents, and collisions":
+ td = fs.temp_dir_new("qq_fs_mkdir_sec_")?
+ defer _ = fs.remove_all(td.as_str())
+ root = td.as_str()
+ fd_before = _count_open_fds()
+
+ outside = f"{root}/outside"
+ fs.make_dir(outside.as_str())?
+ assert(fs.is_dir(outside.as_str()))
+
+ // Existing directory and trailing-slash form must fail with io across all backends.
+ assert(_make_dir_rejects(outside.as_str()))
+ outside_slash = f"{outside.as_str()}/"
+ assert(_make_dir_rejects(outside_slash.as_str()))
+
+ // Missing parent directories must fail with io instead of creating recursively.
+ missing_child = f"{root}/missing_parent/child"
+ assert(_make_dir_rejects(missing_child.as_str()))
+ missing_parent = f"{root}/missing_parent"
+ assert(fs.path_kind(missing_parent.as_str()) == fs.PK_MISSING)
+
+ // Valid single-level creation, dot segments, and trailing slash.
+ one = f"{root}/one"
+ fs.make_dir(one.as_str())?
+ assert(fs.is_dir(one.as_str()))
+ dot_child = f"{root}/one/./child/"
+ fs.make_dir(dot_child.as_str())?
+ child_path = f"{root}/one/child"
+ assert(fs.is_dir(child_path.as_str()))
+
+ // Reject parent traversal (`..`), dot targets, root, empty, NUL, and >255-byte names.
+ bad_up = f"{root}/one/../escaped_sib"
+ assert(_make_dir_rejects(bad_up.as_str()))
+ escaped_sib = f"{root}/escaped_sib"
+ assert(fs.path_kind(escaped_sib.as_str()) == fs.PK_MISSING)
+ bad_dot = f"{root}/one/."
+ assert(_make_dir_rejects(bad_dot.as_str()))
+ bad_dotdot = f"{root}/one/.."
+ assert(_make_dir_rejects(bad_dotdot.as_str()))
+ assert(_make_dir_rejects(""))
+ assert(_make_dir_rejects("/"))
+ assert(_make_dir_rejects("///"))
+ assert(_make_dir_rejects("."))
+ assert(_make_dir_rejects(".."))
+ nul_path = f"{root}/nul"
+ nul_path.push_byte(0)
+ nul_path.push("x")
+ assert(_make_dir_rejects(nul_path.as_str()))
+ long_path = f"{root}/"
+ for _..256: long_path.push("a")
+ assert(_make_dir_rejects(long_path.as_str()))
+
+ // Regular file collision and file-as-parent rejection.
+ reg = f"{root}/reg.txt"
+ fs.write_all(reg.as_str(), "data")?
+ assert(_make_dir_rejects(reg.as_str()))
+ reg_child = f"{root}/reg.txt/child"
+ assert(_make_dir_rejects(reg_child.as_str()))
+
+ // Symlink traversal and final-symlink collision checks (POSIX hosts with `ln`).
+ dir_link = f"{root}/dir_link"
+ if os.exec(["ln", "-s", outside.as_str(), dir_link.as_str()]) == 0:
+  assert(fs.is_symlink(dir_link.as_str()))
+  // Creating a child through a symlinked parent must be rejected.
+  via_link = f"{root}/dir_link/escaped_child"
+  assert(_make_dir_rejects(via_link.as_str()))
+  escaped_child = f"{root}/outside/escaped_child"
+  assert(fs.path_kind(escaped_child.as_str()) == fs.PK_MISSING)
+
+  // Creating a deeply nested child through a symlinked ancestor must be rejected.
+  nested_out = f"{root}/outside/sub"
+  fs.make_dir(nested_out.as_str())?
+  deep_via_link = f"{root}/dir_link/sub/deep_escape"
+  assert(_make_dir_rejects(deep_via_link.as_str()))
+  deep_escape = f"{root}/outside/sub/deep_escape"
+  assert(fs.path_kind(deep_escape.as_str()) == fs.PK_MISSING)
+
+  // Creating on top of an existing directory symlink or dangling symlink must fail.
+  assert(_make_dir_rejects(dir_link.as_str()))
+  dir_link_slash = f"{dir_link.as_str()}/"
+  assert(_make_dir_rejects(dir_link_slash.as_str()))
+
+  dangling = f"{root}/dangling_link"
+  missing_tgt = f"{root}/no_such_target"
+  if os.exec(["ln", "-s", missing_tgt.as_str(), dangling.as_str()]) == 0:
+   assert(_make_dir_rejects(dangling.as_str()))
+   dangling_child = f"{root}/dangling_link/child"
+   assert(_make_dir_rejects(dangling_child.as_str()))
+   assert(fs.path_kind(missing_tgt.as_str()) == fs.PK_MISSING)
+
+ // Repeated rejection loops must not leak file descriptors.
+ for _..80:
+  assert(_make_dir_rejects(missing_child.as_str()))
+  assert(_make_dir_rejects(bad_up.as_str()))
+ if fd_before > 0:
+  fd_after = _count_open_fds()
+  assert(fd_after == fd_before)
+
+test "make_dir supports relative single-level creation without missing parents":
+ td = fs.temp_dir_new("qq_fs_mkdir_rel_")?
+ defer _ = fs.remove_all(td.as_str())
+ // Also verify single-level relative path creation in current directory using unique name.
+ rel = f"qq_mkdir_rel_{os.pid()}"
+ defer _ = fs.remove_all(rel.as_str())
+ fs.make_dir(rel.as_str())?
+ assert(fs.is_dir(rel.as_str()))
+ assert(_make_dir_rejects(rel.as_str()))
+ rel_child = f"./{rel.as_str()}/leaf"
+ fs.make_dir(rel_child.as_str())?
+ assert(fs.is_dir(rel_child.as_str()))
+ rel_missing = f"{rel.as_str()}/absent/leaf"
+ assert(_make_dir_rejects(rel_missing.as_str()))

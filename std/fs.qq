@@ -243,8 +243,58 @@ append_all(path str,data str)!open|write uses io: _write_file(path,data,3)?
 exists(path str) bool uses io: fs_ops.ok_path(path)&&file_exists(path)
 /// Removes a file or returns `io` if removal fails.
 remove(path str)!io uses io: fs_ops.ok_path(path)&&remove_file(path)==0 else io
-/// Creates one directory level. Use `mkdir_all` for missing parents.
-make_dir(path str)!io uses io { p=fs_ops.trim_slash(path); if !fs_ops.ok_path(p) { fail io }; k=sys_path_kind(p); if k==PK_FILE||k==PK_OTHER { fail io }; mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io }
+_make_dir_no_links(p str,end uint) bool uses io:
+ abs=p[0]=='/'
+ i=if abs: 1 else: 0
+ at_root=abs
+ while i<end:
+  while i<end&&p[i]=='/': i++
+  s=i
+  while i<end&&p[i]!='/': i++
+  if i==s: break
+  seg=p[s..i]
+  if seg=="..": return false
+  if seg!=".":
+   k=sys_path_kind(p[..i])
+   if k!=PK_DIR:
+    // Allow signed Darwin root aliases (`/tmp`, `/var`, `/etc` -> `/private/*`) on non-fs_at hosts.
+    if !(at_root&&k==PK_LINK&&(seg in "tmp","var","etc")&&sys_path_kind("/private")==PK_DIR): return false
+   at_root=false
+ true
+
+_make_dir_fallback(p str)!io uses io:
+ end=p.len
+ sep=end
+ while sep>0&&p[sep-1]!='/': sep--
+ name=p[sep..end]
+ if name.len==0||name in ".",".."||name.len>255: fail io
+ if sep>1:
+  if !_make_dir_no_links(p,sep-1): fail io
+ elif sep==1&&p[0]!='/': fail io
+ if sys_path_kind(p)!=PK_MISSING: fail io
+ mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io
+
+/// Creates one directory level without following symlinks. Fails with `io` if the parent is missing or `path` already exists. Use `mkdir_all` for missing parents.
+make_dir(path str)!io uses io:
+ p=fs_ops.trim_slash(path)
+ fs_ops.ok_path(p) else io
+ if fs_at.supported():
+  end=p.len
+  sep=end
+  while sep>0&&p[sep-1]!='/': sep--
+  name=p[sep..end]
+  if name.len==0||name in ".",".."||name.len>255: fail io
+  // Reject `..` components in the walked prefix before opening parent handles.
+  s=0
+  for i in 0..sep:
+   if p[i]=='/':
+    if p[s..i]=="..": fail io
+    s=i+1
+  pair=fs_at.parent(p)?
+  defer fs_at.close(pair.0)
+  fs_at.mkdir_at(pair.0,pair.1)==0 else io
+  return
+ _make_dir_fallback(p)?
 /// Requests execute permission for a path, returning `io` on failure.
 make_exec(path str)!io uses io: fs_ops.ok_path(path)&&chmod_exec(path)==0 else io
 /// Renames `old` to `new` using the host filesystem's replacement rules.

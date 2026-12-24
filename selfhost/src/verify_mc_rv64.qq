@@ -256,6 +256,18 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
        pc++; st.pc = pc; continue
     if op == 0x33 && (w & 0xfe00707f) == 0x00000033 && ((w >> 7) & 31) == 31 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31 && st.t6_ok:
      pc++; st.pc = pc; continue
+    if op == 0x2f:
+     f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; amo = (w >> 27) & 31
+     width = (if f3 == 2: 4 else: 8) as int
+     k, lo, hi = rv_reg_info(&st, rs1)
+     if k == 1:
+      ok, end = rv_add_off(lo, width)
+      if amo != 2 && (!ok || lo < st.sp || end > 0): return _fail("RV64 AMO outside allocated stack frame", off + pc * 4)
+     elif k == 3:
+      ok, end = rv_add_off(hi, width)
+      if amo != 2 && (!ok || lo < st.sp || end > 0): return _fail("RV64 AMO outside allocated stack frame", off + pc * 4)
+      if amo != 2 && st.sv != 0 && st.addr_uncertain:
+       return _fail("untracked AMO may overwrite RV64 saved register", off + pc * 4)
     if op == 0x23 || op == 0x27:
      f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
      imm = rv_sext(((w >> 25) << 5) | ((w >> 7) & 31), 12)
@@ -270,6 +282,7 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       if op == 0x23:
        vk, vlo, vhi = rv_reg_info(&st, rs2)
        rv_mem_store(&st, addr, width, vk, vlo, vhi)
+      else: rv_mem_store(&st, addr, width, 2, 0, 0)
      elif k == 3:
       ok1, slo = rv_add_off(lo, imm); ok2, shi = rv_add_off(hi, imm)
       if st.sv != 0 && (st.addr_uncertain || !ok1 || !ok2 || rv_overlaps_saved(&st, slo, shi, width)):
@@ -277,6 +290,7 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       if op == 0x23 && ok1 && ok2:
        vk, vlo, vhi = rv_reg_info(&st, rs2)
        rv_mem_store_bound(&st, slo, shi, width, vk, vlo, vhi)
+      elif op == 0x27 && ok1 && ok2: rv_mem_store_bound(&st, slo, shi, width, 2, 0, 0)
      elif st.sv != 0 && (st.addr_uncertain || k == 2):
       return _fail("untracked store may overwrite RV64 saved register", off + pc * 4)
      pc++; st.pc = pc; continue

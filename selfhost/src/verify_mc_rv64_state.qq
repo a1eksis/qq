@@ -160,6 +160,32 @@ pkg rv_mem_store_bound(st *RvState, slo, shi, width int, kind byte, lo, hi int):
   if width == 8: rv_ovf_add(st, slo, shi, kind, lo, hi)
   else: rv_ovf_add(st, slo, shi, 2, 0, 0)
 
+/// Invalidates tracked pointer provenance after a store whose value is opaque.
+pkg rv_mem_opaque_store(st *RvState, addr, width int):
+ for i..st.mem_n:
+  old = st.mem_addr[i]
+  if addr < old + 8 && old < addr + width: st.mem_kind[i] = 2
+ if st.ovf_kind != 0 && addr < st.ovf_ahi + 8 && st.ovf_alo < addr + width:
+  st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0
+
+/// Tracks atomic read-modify-write destinations conservatively. LR is read-only.
+pkg rv_amo_step(st *RvState, w uint):
+ f3 = (w >> 12) & 7; width = (if f3 == 2: 4 else: 8) as int
+ rs1 = (w >> 15) & 31; amo = (w >> 27) & 31
+ k, lo, hi = rv_reg_info(st, rs1)
+ if k == 1:
+  if amo != 2 && rv_overlaps_saved(st, lo, lo, width): st.sv |= 0x80000000
+  if amo != 2: rv_mem_opaque_store(st, lo, width)
+ elif k == 3:
+  if amo != 2 && rv_overlaps_saved(st, lo, hi, width): st.sv |= 0x80000000
+  if amo != 2:
+   for i..st.mem_n:
+    old = st.mem_addr[i]
+    if lo < old + 8 && old < hi + width: st.mem_kind[i] = 2
+   if st.ovf_kind != 0 && lo < st.ovf_ahi + 8 && st.ovf_alo < hi + width:
+    st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0
+ elif k == 2 && st.sv != 0 && amo != 2: st.sv |= 0x80000000
+
 pkg rv_mem_load(st *RvState, addr, width int) (byte, int, int):
  for i..st.mem_n:
   old = st.mem_addr[i]
@@ -188,6 +214,7 @@ pkg rv_mem_load_bound(st *RvState, slo, shi, width int) (byte, int, int):
 
 pkg rv_t6_step(st *RvState, w uint):
  op = w & 0x7f
+ if op == 0x2f: rv_amo_step(st, w)
  if op == 0x53 && !((w >> 25) in 0x60, 0x61, 0x70, 0x71): return
  if op != 0x13 && op != 0x1b && op != 0x33 && op != 0x37 && op != 0x03 && op != 0x17 && op != 0x2f && op != 0x3b && op != 0x53 && op != 0x67 && op != 0x6f: return
  if ((w >> 7) & 31) != 31: return

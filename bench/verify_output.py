@@ -347,6 +347,51 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(floating_saved),
               td, "minimal_floating_store_saved_slot", "overwrites a saved register")
 
+    # Atomic read-modify-write instructions must check their memory destination
+    # against live callee-save slots before the later restore can hide the write.
+    amo_saved_slot = [addi(2, 2, -16), sd(1, 2, 8), addi(5, 2, 8),
+                      (1 << 27) | (11 << 20) | (5 << 15) | (3 << 12) | (10 << 7) | 0x2F,
+                      ld(1, 2, 8), addi(2, 2, 16), 0x00008067]
+    check_entry("amo_overwrites_saved_slot", amo_saved_slot,
+                "unrestored RV64 callee-saved register")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(amo_saved_slot), td,
+              "minimal_amo_saved_slot", "unrestored RV64 callee-saved register")
+    amo_outside_frame = [addi(2, 2, -16), sd(1, 2, 8), addi(5, 2, -8),
+                         (1 << 27) | (11 << 20) | (5 << 15) | (3 << 12) | (10 << 7) | 0x2F,
+                         ld(1, 2, 8), addi(2, 2, 16), 0x00008067]
+    check_entry("amo_outside_stack_frame", amo_outside_frame,
+                "RV64 AMO outside allocated stack frame")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(amo_outside_frame), td,
+              "minimal_amo_outside_frame", "RV64 AMO outside allocated stack frame")
+    amo_above_frame = [addi(2, 2, -16), sd(1, 2, 8), addi(5, 2, 16),
+                       (1 << 27) | (11 << 20) | (5 << 15) | (3 << 12) | (10 << 7) | 0x2F,
+                       ld(1, 2, 8), addi(2, 2, 16), 0x00008067]
+    check_entry("amo_above_stack_frame", amo_above_frame,
+                "RV64 AMO outside allocated stack frame")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(amo_above_frame), td,
+              "minimal_amo_above_frame", "RV64 AMO outside allocated stack frame")
+    amo_bounded_frame = [addi(2, 2, -32), beq(10, 0, 8), addi(5, 2, -40),
+                         jal(0, 8), addi(5, 2, -48),
+                         (1 << 27) | (11 << 20) | (5 << 15) | (3 << 12) | (10 << 7) | 0x2F,
+                         addi(2, 2, 32), 0x00008067]
+    check_entry("amo_bounded_outside_frame", amo_bounded_frame,
+                "RV64 AMO outside allocated stack frame")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(amo_bounded_frame), td,
+              "minimal_amo_bounded_outside_frame", "RV64 AMO outside allocated stack frame")
+    lr_bounded_frame = [addi(2, 2, -32), beq(10, 0, 8), addi(5, 2, -40),
+                        jal(0, 8), addi(5, 2, -48),
+                        (2 << 27) | (5 << 15) | (3 << 12) | (10 << 7) | 0x2F,
+                        addi(2, 2, 32), 0x00008067]
+    check_entry("lr_bounded_outside_frame", lr_bounded_frame)
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(lr_bounded_frame), td,
+              "minimal_lr_bounded_outside_frame", None)
+    lr_saved_slot = [addi(2, 2, -16), sd(1, 2, 8), addi(5, 2, 8),
+                     (2 << 27) | (5 << 15) | (3 << 12) | (10 << 7) | 0x2F,
+                     ld(1, 2, 8), addi(2, 2, 16), 0x00008067]
+    check_entry("lr_reads_saved_slot", lr_saved_slot)
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(lr_saved_slot), td,
+              "minimal_lr_saved_slot", None)
+
     # At a join, a register may point at a saved slot on one path and local data on the other.
     join_saved_alias = [0xFF010113, 0x00113423, 0x00050663, 0x00010293, 0x00C0006F,
                         0x00810293, 0x0040006F, 0x00B2B023, 0x00813083, 0x01010113, 0x00008067]

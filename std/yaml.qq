@@ -1,10 +1,11 @@
 /// Parses and writes YAML 1.2 Core Schema configs without `trust` or `uses mem`. Parsing limits nesting and alias expansion and rejects duplicate keys.
 import std/json_ext as jx;import std/map;import std/math;import std/str;import std/vec;import std/yaml_idx as yi
-const _MAX_NODES uint=16384;const _MAX_ALIAS_NODES uint=4096;const _MAX_INPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_RATIO uint=20
+const _MAX_NODES half=16384;const _MAX_ALIAS_NODES uint=4096;const _MAX_INPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_RATIO uint=20
 /// YAML 1.2 Core Schema value kind.
 enum Kind: null,bool_,int_,float_,str_,seq,map
 struct _Node: kind Kind,a,b,c uint
-struct _Entry: koff,klen,val,next,lookup_next,owner uint
+// Each entry links a distinct child node, so all IDs fit the node ceiling.
+struct _Entry: koff,klen uint,val,next,lookup_next,owner half
 struct _Anchor: off,len,node,next uint,done bool
 /// Arena-backed parsed YAML 1.2 document. All values are addressed by node ID.
 struct Doc: _nodes Vec<_Node>,_entries Vec<_Entry>,_pool Buf,_root,_source_len,_lookup_seed uint,_lookup map.U64Map
@@ -72,15 +73,15 @@ Doc._new_node(kind Kind,a uint=0,b uint=0) uint!bad_yaml uses alloc:
  id=_nodes.len;_nodes.push(_Node{=kind a b});id
 Doc._intern(s str) (uint,uint) uses alloc {off=_pool.len;if s.len > 0 {_pool.push(s)};(off,s.len)}
 Doc._append(id,koff,klen,val uint) uses alloc:
- eid=_entries.len+1;_entries.push(_Entry{=koff klen val})
+ eid=_entries.len+1;_entries.push(_Entry{=koff klen val=val as half})
  tail=_nodes[id].c
- if tail==0 {_nodes[id].a=eid} else {_entries[tail - 1].next=eid}
+ if tail==0 {_nodes[id].a=eid} else {_entries[tail - 1].next=eid as half}
  _nodes[id].c=eid;_nodes[id].b++
 Doc._index_map(id,ei,koff,klen uint)!bad_yaml uses alloc:
  key=if klen==0: "" else: _pool.as_str()[koff..koff+klen]
  h=yi.map_hash(_lookup_seed,id,key);head=_lookup.get(h) ?? 0
  if _lookup_key(id,key,head)!=none: fail bad_yaml
- _entries[ei].owner=id;_entries[ei].lookup_next=head;_lookup.set(h,ei+1)
+ _entries[ei].owner=id as half;_entries[ei].lookup_next=head as half;_lookup.set(h,ei+1)
 Doc._append_map(id,koff,klen,val,max_entries uint)!bad_yaml uses alloc:
  if _nodes[id].b>=max_entries: fail bad_yaml
  _append(id,koff,klen,val);_index_map(id,_entries.len-1,koff,klen)?

@@ -1,0 +1,43 @@
+import std/str
+import std/yaml
+
+test "yaml entry links and map owner reach the node ceiling":
+ b=str.buf_new();b.push("[\"")
+ value=str.repeat("k",65537);b.push(value);b.push("\",")
+ for _..16379: b.push("0,")
+ b.push("{a: 11, b: 22}]");d=yaml.parse(b.as_str())?
+ assert(d.len(d.root())==16381)
+ assert((d.as_str(d.at(d.root(),0) ??99999) ??"")==value.as_str())
+ m=d.at(d.root(),16380) ??99999
+ assert(m==16381)
+ assert((d.as_int(d.get(m,"a") ??99999) ??-1)==11)
+ assert((d.as_int(d.get(m,"b") ??99999) ??-1)==22)
+ assert(d.get(m,"missing")==none)
+ count=0
+ for key,child in d.entries(d.root()):
+  assert(key=="");count++
+  if count==16381: assert(child==m)
+ assert(count==16381)
+ assert(d.get(m,"b")==16383)
+ b.truncate(b.len-1);b.push(",0]")
+ failed=false;_=yaml.parse(b.as_str()) !bad_yaml {failed=true};assert(failed)
+
+test "yaml alias copies reach both node and clone ceilings":
+ b=str.buf_new();b.push("{pad:[")
+ for _..12282: b.push("0,")
+ b.push("0],original: &base {x: 7},copies:[")
+ for _..2047: b.push("*base,")
+ b.push("*base]}")
+ d=yaml.parse(b.as_str())?
+ copies=d.get(d.root(),"copies") ??99999
+ assert(d.len(copies)==2048)
+ first=d.at(copies,0) ??99999;last=d.at(copies,2047) ??99999
+ assert(first!=last&&last==16382)
+ assert(d.get(last,"x")==16383)
+ assert((d.as_int(d.get(last,"x") ??99999) ??-1)==7)
+ count=0
+ for _,child in d.entries(copies):
+  assert((d.as_int(d.get(child,"x") ??99999) ??-1)==7);count++
+ assert(count==2048)
+ b.truncate(b.len-2);b.push(",*base]}")
+ failed=false;_=yaml.parse(b.as_str()) !bad_yaml {failed=true};assert(failed)

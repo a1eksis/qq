@@ -1,38 +1,30 @@
-/// Loopback TCP + cooperative async reactor test.
+/// Echo a fixed-size frame over loopback and run two cooperative tasks.
 
 import std/net
-import std/sync
+import std/par
 import std/async
 
-struct Srv:
- ln net.TcpListener
- frame_len uint
- ok bool
+const _MSG = "ping-qq"
 
-_echo_server(raw uint):
- s = raw as *Srv
- c = s.ln.accept() !_: return
- buf byte[64]
- frame = buf[..s.frame_len]
- c.read_exact(frame) !_: return
- _ = c.write_str(frame as str) !_: return
- s.ok = true
+// The worker owns the listener. The client gets its result from join().
+_echo_server(ln net.TcpListener) bool uses io net:
+ c = ln.accept() !net: return false
+ frame byte[_MSG.len]
+ c.read_exact(frame) !_: return false
+ n = c.write_bytes(frame) !net: return false
+ n == frame.len
 
 test "tcp loopback echo":
- ln = net.listen("127.0.0.1", 0) !_: trap()
- port = ln.port() !_: trap()
+ ln = net.listen("127.0.0.1", 0)?
+ port = ln.port()?
  assert(port > 0)
- msg = "ping-qq"
- srv = Srv{=ln frame_len=msg.len}
- th = sync.spawn(_echo_server, (&srv) as uint) !_: trap()
- cli = net.connect("127.0.0.1", port) !_: trap()
- _ = cli.write_str(msg) !_: trap()
- buf byte[64]
- echo = buf[..msg.len]
- cli.read_exact(echo) !_: trap()
- assert(echo as str == msg)
- _=th.join()
- assert(srv.ok)
+ cli = net.connect("127.0.0.1", port)?
+ _ = cli.write_str(_MSG)?
+ server = par.go(_echo_server, ln)?
+ echo byte[_MSG.len]
+ cli.read_exact(echo)?
+ assert(echo[..] as str == _MSG)
+ assert(server.join())
 
 struct AsyncCnt:
  step uint
@@ -48,7 +40,8 @@ test "async cooperative runtime":
  rt = async.runtime()
  c1 = AsyncCnt{step=1}
  c2 = AsyncCnt{step=1}
+ // The runtime polls both counters on this thread before they go out of scope.
  rt.spawn(_tick, (&c1) as uint)
  rt.spawn(_tick, (&c2) as uint)
- rt.run() !_: trap()
+ rt.run()?
  assert(c1.sum == 15 && c2.sum == 15)

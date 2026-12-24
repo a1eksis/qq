@@ -26,22 +26,21 @@ summarize(r *bufio.Reader) Counts!read uses io alloc:
   if i<c.levels.len: c.levels[i]++ else: c.invalid++
  c
 
-_write(path str)!open uses io alloc:
- f=fs.create_excl(path)?
+// A log.Sink receives the whole line, including the newline.
+struct _LineSink: line str.Buf
+_LineSink.write(data str) bool uses alloc { line.push(data); true }
+
+_sample_line() str.Buf!write uses io alloc:
+ sink=_LineSink{}
  e=log.event("info","hello \"qq\"")
  e.ku("iters",42)
  e.ki("delta",-7)
  e.kb("ok",true)
  e.ks("tag","job\t\"A\"")
- e.emit_fd(f.fd)
+ e.emit_to(&sink) else write
+ sink.line.take()
 
-_sample_line() str.Buf!io|open|read uses io alloc:
- path=fs.temp_file_path("qq_log_")?
- defer: _=fs.remove(path)
- _write(path)?
- fs.read_buf(path)?
-
-_counts() Counts!io|open|read uses io alloc:
+_counts() Counts!open|read|write uses io alloc:
  if args_len()==2:
   r=bufio.reader_file(fs.open(arg(1))?)
   return summarize(&r)?

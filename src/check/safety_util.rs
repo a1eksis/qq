@@ -432,22 +432,23 @@ impl Checker<'_> {
 
     /// Strict whitelist of safe casts; all other casts require `Effects::MEM`.
     pub(super) fn cast_needs_mem(&self, arena: &Arena, ctx: &FnCtx, inner: ExprId, from: TyId, to: TyId) -> bool {
-        if from == self.types.error || to == self.types.error || from == to { return false; }
-        let is_c = self.const_arr_exprs.contains(&inner) || self.is_const_lvalue(arena, ctx, inner);
+        self.cast_needs_mem_flag(from, to, self.const_arr_exprs.contains(&inner) || self.is_const_lvalue(arena, ctx, inner))
+    }
+
+    pub(super) fn cast_needs_mem_flag(&self, from: TyId, to: TyId, is_c: bool) -> bool {
+        if from == NO_TY || to == NO_TY || from == self.types.error || to == self.types.error || from == to { return false; }
         let u8t = self.types.u8_;
         let num = |t: &Ty| matches!(t, Ty::Int { .. } | Ty::Float { .. } | Ty::Bool);
         let plain_e = |t: &Ty| matches!(t, Ty::Enum(eid) if !self.types.enums[eid.0 as usize].is_tagged);
         let (ft, tt) = (self.types.get(from), self.types.get(to));
-        if (num(ft) || plain_e(ft)) && num(tt) { return false; }
-        if self.is_owner_view(from, to) { return false; }
+        if (num(ft) || plain_e(ft)) && num(tt) || self.is_owner_view(from, to) { return false; }
         let safe = match (ft, tt) {
-            (Ty::Bytes | Ty::Str, Ty::Str) => true,
+            (Ty::Bytes | Ty::Str, Ty::Str) | (Ty::Ptr { .. }, Ty::Int { .. }) => true,
             (Ty::Slice { inner: e, .. } | Ty::Array { inner: e, .. }, Ty::Str) if *e == u8t => true,
             (Ty::Slice { is_const: false, inner: e } | Ty::Array { inner: e, .. }, Ty::Bytes) if *e == u8t && !is_c => true,
             (Ty::Bytes, Ty::Slice { inner: e, .. }) | (Ty::Str, Ty::Slice { inner: e, is_const: true }) if *e == u8t => true,
             (Ty::Slice { inner: a, .. } | Ty::Array { inner: a, .. }, Ty::Slice { inner: b, is_const }) if a == b && (*is_const || !is_c && self.types.can_widen(from, to)) => true,
             (Ty::Ptr { is_const: false, inner: a }, Ty::Ptr { is_const: true, inner: b }) if a == b => true,
-            (Ty::Ptr { .. }, Ty::Int { .. }) => true,
             (_, Ty::Opt(i)) if *i == from => true,
             _ => false,
         };

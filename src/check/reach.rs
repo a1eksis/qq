@@ -84,6 +84,9 @@ impl Checked {
                 }
             }
         }
+        for f in &self.fns {
+            if f.is_test && !self.is_std_mod(sm, f.module) { w.mark_fn(f.id); }
+        }
         for (gi, g) in self.globals.iter().enumerate() {
             if let Some(init) = g.init && has_call(&self.program.arena, init) {
                 w.mark_glob(gi);

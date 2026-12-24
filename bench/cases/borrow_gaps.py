@@ -638,4 +638,120 @@ f(w Worker, p *Pair) byte uses alloc:
  w.work(p)
  p.view[0]
 """, selfhost_strict=True),
+
+    # T06 DX safety precision: reused container .clear() + Vec.get and loop pointer auto-deref.
+    Case("t06_reused_strset_and_clear_ok", "temporal", "run", "pass", """import std/collections
+import std/str
+import std/vec
+check_lines(text str) bool uses alloc:
+ toks = vec.new<str>()
+ seen = collections.str_set()
+ for _ in 0..2:
+  toks.clear()
+  toks.push(text)
+  seen.clear()
+  for i in 0..toks.len:
+   t = toks.get(i)
+   if seen.has(t): return false
+   seen.add(t)
+ return true
+reuse_buf() bool uses alloc:
+ buf = str.buf_from("abc")
+ seen = collections.str_set()
+ for _ in 0..2:
+  seen.clear()
+  buf.clear()
+  buf.push("def")
+  if seen.has(buf.as_str()): return false
+  seen.add(buf.as_str())
+ return true
+main() uses alloc panic:
+ assert(check_lines("abc") && reuse_buf())
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+
+    Case("t06_reused_strset_clear_controls_err", "temporal", "check", "err:E130", """import std/collections
+import std/str
+omit_clear() bool uses alloc:
+ buf = str.buf_from("abc")
+ seen = collections.str_set()
+ for _ in 0..2:
+  buf.clear()
+  buf.push("def")
+  if seen.has(buf.as_str()): return false
+  seen.add(buf.as_str())
+ return true
+cond_clear(c bool) bool uses alloc:
+ buf = str.buf_from("abc")
+ seen = collections.str_set()
+ seen.add(buf.as_str())
+ if c: seen.clear()
+ buf.clear()
+ return seen.has("abc")
+clear_after_mut() bool uses alloc:
+ buf = str.buf_from("abc")
+ seen = collections.str_set()
+ seen.add(buf.as_str())
+ buf.clear()
+ seen.clear()
+ return seen.has("abc")
+""", min_count=3, selfhost_strict=True),
+
+    Case("t06_loop_ptr_autoderef_ok", "temporal", "run", "pass", """import std/str
+import std/vec
+struct Row: name str.Buf
+collect_names(rows const *vec.Vec<Row>) uint uses alloc:
+ out = vec.new<str>()
+ for i in 0..rows.len:
+  if r = rows.at(i):
+   out.push(r.name.as_str())
+ return out.len
+collect_bufs(rows const *vec.Vec<str.Buf>) uint uses alloc:
+ out = vec.new<str>()
+ for i in 0..rows.len:
+  if r = rows.at(i):
+   out.push(r.as_str())
+ return out.len
+main() uses alloc panic:
+ rows = vec.new<Row>()
+ rows.push(Row{name = str.buf_from("a")})
+ bufs = vec.new<str.Buf>()
+ bufs.push(str.buf_from("b"))
+ assert(collect_names(&rows) == 1 && collect_bufs(&bufs) == 1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+
+    Case("t06_loop_ptr_escape_controls_err", "temporal", "check", "err:E122", """import std/vec
+struct Row: buf [4]byte
+addr_of_r(rows const *vec.Vec<Row>) uint uses alloc:
+ out = vec.new<const *const *Row>()
+ for i in 0..rows.len:
+  if r = rows.at(i):
+   out.push(&r)
+ return out.len
+local_arr_ptr() uint uses alloc:
+ out = vec.new<const []byte>()
+ for i in 0..2:
+  row = Row{buf = [1, 2, 3, 4]}
+  r = &row
+  out.push(r.buf[..])
+ return out.len
+""", min_count=2, allow_extra=("E132",), selfhost_strict=True),
+
+    Case("t06_loop_ptr_mut_inval_controls_err", "temporal", "check", "err:E130", """import std/str
+import std/vec
+struct Row: name str.Buf
+mutate_rows(rows *vec.Vec<Row>) uint uses alloc:
+ out = vec.new<str>()
+ for i in 0..rows.len:
+  if r = rows.at(i):
+   out.push(r.name.as_str())
+ rows.push(Row{name = str.buf_from("b")})
+ return out.len
+local_buf_ptr() uint uses alloc:
+ out = vec.new<str>()
+ for i in 0..2:
+  row = Row{name = str.buf_from("a")}
+  r = &row
+  out.push(r.name.as_str())
+ return out.len
+""", min_count=2, selfhost_strict=True),
 ]

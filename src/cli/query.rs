@@ -207,6 +207,12 @@ fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
             if site.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
             let _ = write!(out, "{line}:{col})");
         }
+        if d.mutation.is_none() && let Some(ref orig) = d.origin && let Some(file) = sm.files.get(orig.span.file.0 as usize) {
+            let (line, col) = file.line_byte_col(orig.span.start);
+            let _ = write!(out, " (origin at ");
+            if orig.span.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
+            let _ = write!(out, "{line}:{col})");
+        }
         out.push('\n');
     }
     out

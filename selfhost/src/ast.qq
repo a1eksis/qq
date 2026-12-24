@@ -308,7 +308,9 @@ struct Diag:
  fix_kind, fix_at uint // original source byte offset
  fix_arg str
  suggest_end uint // replacement end offset for FX_REPLACE, or suggestion end when fix_kind == FX_NONE
- mutation,binding SourceLoc // line zero when the site is unknown
+ mutation,binding,origin SourceLoc // line zero when the site is unknown
+ origin_reason str
+ origin_cs,origin_cn uint
 
 struct SavedExpr: id, kind, a, b, c, d, ival uint, flag bool
 struct SavedStmt: id, kind, a, b, c, d, e, f uint, flag bool, filter word
@@ -435,7 +437,16 @@ print_diag(ctx const *Ctx, d Diag) uses alloc mem io:
   if m.line==0 || m.file>=ctx.files.len: continue
   sb.clear(); pool.push_term_esc(&sb, ctx.files[m.file].path)
   sb.push_byte(':'); sb.push_u64(m.line); sb.push_byte(':'); sb.push_u64(m.col)
-  sb.push(if d.code=="E105": ": note: protected length access requires mem here" elif i==0: ": note: borrow invalidated here" else: ": note: view declared here")
+  if d.code=="E105":
+   sb.push(": note: protected length access requires mem here")
+   if d.origin_cn>1 { sb.push(" (via "); for j..d.origin_cn { if j>0: sb.push(" -> "); pool.push_term_esc(&sb, ctx.strs[d.origin_cs+j]) }; sb.push_byte(')') }
+  else: sb.push(if i==0: ": note: borrow invalidated here" else: ": note: view declared here")
+  io.eprintln(sb.as_str())
+ if d.mutation.line==0 && d.origin.line!=0 && d.origin.file<ctx.files.len:
+  sb.clear(); pool.push_term_esc(&sb, ctx.files[d.origin.file].path)
+  sb.push_byte(':'); sb.push_u64(d.origin.line); sb.push_byte(':'); sb.push_u64(d.origin.col)
+  sb.push(": note: "); pool.push_term_esc(&sb, d.origin_reason)
+  if d.origin_cn>1 { sb.push(" (via "); for j..d.origin_cn { if j>0: sb.push(" -> "); pool.push_term_esc(&sb, ctx.strs[d.origin_cs+j]) }; sb.push_byte(')') }
   io.eprintln(sb.as_str())
 
 // A missing prelude can precede thousands of errors in the SDK itself.
@@ -448,7 +459,7 @@ _fallback_error(ctx const *Ctx,d Diag) bool:
   for m in ctx.mods: if m.sdk_fallback && m.name in "str","std_str": return true
  false
 
-err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint, fix_arg str, suggest_end uint=0, mutation ?SourceLoc=none, binding ?SourceLoc=none) uses alloc mem io:
+err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint, fix_arg str, suggest_end uint=0, mutation ?SourceLoc=none, binding ?SourceLoc=none, origin ?SourceLoc=none, origin_reason str="", origin_cs uint=0, origin_cn uint=0) uses alloc mem io:
  ctx.errs++
  if ctx.silent: return
  if code.len > 0 && (fix_kind != FX_NONE || code == "E020"):
@@ -460,7 +471,7 @@ err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint,
   for i in first..ctx.diags.len:
    e = &ctx.diags[i]
    if e.fix_kind == fix_kind && e.file == fi && e.fix_at == fix_at && e.code == code && e.fix_arg == fix_arg && (fix_kind != FX_NONE || (e.line == ln && e.col == col)): return
- d = Diag{=code file=fi line=ln col msg fix_kind fix_at fix_arg suggest_end mutation=mutation ?? SourceLoc{} binding=binding ?? SourceLoc{}}
+ d = Diag{=code file=fi line=ln col msg fix_kind fix_at fix_arg suggest_end mutation=mutation ?? SourceLoc{} binding=binding ?? SourceLoc{} origin=origin ?? SourceLoc{} origin_reason origin_cs origin_cn}
  if !ctx.sdk_hint && _fallback_error(ctx,d):
   d.msg=pool.join2(&ctx.sp,msg," (SDK fallback in use. Set QQ_STD to the std directory of a trusted matching qq SDK.)")
   ctx.sdk_hint=true

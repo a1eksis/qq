@@ -305,6 +305,7 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_via(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, (mut target, arg, views): (ExprId, Option<TyId>, bool), key: u32, span: Span) {
+        let orig = target;
         let assignment = key == target.0 | (1 << 30);
         let expr = arena.get_expr(target).0;
         let indexed = if assignment && let Expr::Index { base, .. } = *expr { Some(base) } else { None };
@@ -377,18 +378,16 @@ impl Checker<'_> {
                             && self.vec_buf_elem(et).is_none() {
                             st.invalidate_param_views(Some(v), None);
                         }
-                        let direct = assignment && matches!(*expr, Expr::Deref(p) if p == target);
-                        let guard = if direct || !sc.auto.guard_views.is_empty() && self.guard_update(sc, sum, target, key) {
+                        let guard = if !sc.auto.guard_views.is_empty() && (assignment && derefed || self.guard_update(arena, sc, sum, orig, key)) {
                             Self::write_guard(sc, st, v)
                         } else { None };
                         let views = views || et != NO_TY && matches!(self.types.get(et), Ty::Closure { .. })
-                            || derefed && !st.inherited.is_empty() && self.row_storage(sum, target);
+                            || derefed && !st.inherited.is_empty() && (self.row_storage(sum, target) || self.shared_view_slice(sum, et));
                         self.invalidate_vid_deep(sc, st, (v, index), (expand, via.map(|t| (t, arena, sum)), projection, views), guard, key, span);
                         if let Some(info) = keep { st.independent.insert(v, info); }
                     } else if n != "_" { st.invalidate_param_views(None, Some(span)); }
                     return;
                 }
-                Expr::Deref(inner) => { derefed = true; target = *inner; }
                 Expr::Field { base, .. } => {
                     if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { derefed = true; }
                     target = *base;
@@ -398,19 +397,17 @@ impl Checker<'_> {
                     if !assignment || !self.shared_views(sum, self.expr_ty[target.0 as usize]) { via_idx = true; }
                     target = *base;
                 }
+                Expr::Deref(inner) => { derefed = true; target = *inner; }
+                Expr::Slice { base, .. } if views => { derefed = true; target = *base; }
                 Expr::Cast { inner, .. } | Expr::AddrOf(inner) => target = *inner,
                 Expr::StructLit { fields, .. } => return fields.iter().for_each(|f| write_item(f.value)),
                 Expr::ArrayLit(es) => return es.iter().copied().for_each(write_item),
                 Expr::Lambda { .. } => return self.invalidate_lambda_target(target, sum, sc, st, key, span),
                 _ => {
                     st.invalidate_param_views(None, Some(span));
-                    let writer = self.computed_writer(arena, sum, sc, st, key, (target, via, assignment));
-                    if let Some(root) = self.returned_storage(arena, sum, target, sc) {
-                        self.invalidate_field(sc, st, (root, None), writer, key, span, None, false, None);
-                    } else {
-                        let owns = self.expr_owners(arena, target, sum, sc, st).0;
-                        for o in owns { self.invalidate_field(sc, st, (o, None), writer, key, span, None, false, None); }
-                    }
+                    let writer = self.computed_writer(arena, sum, sc, st, key, (target, orig, via, assignment));
+                    if let Some(root) = self.returned_storage(arena, sum, target, sc) { self.invalidate_field(sc, st, (root, None), writer, key, span, None, false, None); }
+                    else { for o in self.expr_owners(arena, target, sum, sc, st).0 { self.invalidate_field(sc, st, (o, None), writer, key, span, None, false, None); } }
                     return;
                 }
             }

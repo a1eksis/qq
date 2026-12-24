@@ -2,6 +2,23 @@
 use super::*;
 
 impl Checker<'_> {
+    pub(super) fn guard_call_update(&self, arena: &Arena, call: ExprId, target: ExprId, sum: &SafetySummaries) -> bool {
+        match self.expr_res.get(&call) {
+            Some(ExprRes::MethodCall { recv, func } | ExprRes::PushFStr { recv: Some(recv), push_fn: func, .. }) if *recv == target =>
+                !sum.closes_slot(*func, 0) && !sum.stores_to_global(*func, 0),
+            Some(ExprRes::Fn(func) | ExprRes::MethodCall { func, .. }) => {
+                let Expr::Call { args, .. } = arena.get_expr(call).0 else { return false };
+                let ord = self.call_arg_order.get(&call);
+                args.iter().enumerate().any(|(ai, a)| {
+                    let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
+                    let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+                    pl == target && !sum.closes_slot(*func, pi + 1) && !sum.stores_to_global(*func, pi + 1)
+                })
+            }
+            _ => false,
+        }
+    }
+
     // A write through the final pointer still updates the same object.
     fn defer_pin(&self, arena: &Arena, sc: &SCtx, recv: ExprId, path: &str) -> Option<usize> {
         let mut id = recv;

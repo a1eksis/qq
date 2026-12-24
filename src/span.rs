@@ -138,6 +138,13 @@ pub struct Fix {
 }
 
 #[derive(Debug, Clone)]
+pub struct EffectOrigin {
+    pub span: Span,
+    pub reason: String,
+    pub chain: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Diag {
     pub level: Level,
     pub code: &'static str,
@@ -146,6 +153,7 @@ pub struct Diag {
     pub hint: Option<String>,
     pub mutation: Option<Span>,
     pub binding: Option<Span>,
+    pub origin: Option<EffectOrigin>,
     pub fix: Option<Fix>,
 }
 
@@ -171,6 +179,7 @@ impl DiagBag {
             hint,
             mutation: None,
             binding: None,
+            origin: None,
             fix,
         });
     }
@@ -230,9 +239,19 @@ impl DiagBag {
             for (kind, site) in d.related() {
                 let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
                 let (line, col) = file.line_col(site.start);
-                let note = if d.code == "E105" { "protected length access requires mem here" }
-                    else if kind == "mutation" { "borrow invalidated here" } else { "view declared here" };
-                out.push_str(&format!("{}:{line}:{col}: note: {note}\n", terminal_esc(&file.name)));
+                if d.code == "E105" {
+                    let via = d.origin.as_ref().filter(|o| o.chain.len() > 1)
+                        .map(|o| format!(" (via {})", o.chain.join(" -> "))).unwrap_or_default();
+                    out.push_str(&format!("{}:{line}:{col}: note: protected length access requires mem here{}\n", terminal_esc(&file.name), terminal_esc(&via)));
+                } else {
+                    let note = if kind == "mutation" { "borrow invalidated here" } else { "view declared here" };
+                    out.push_str(&format!("{}:{line}:{col}: note: {note}\n", terminal_esc(&file.name)));
+                }
+            }
+            if d.mutation.is_none() && let Some(ref orig) = d.origin && let Some(file) = sm.files.get(orig.span.file.0 as usize) {
+                let (line, col) = file.line_col(orig.span.start);
+                let via = if orig.chain.len() > 1 { format!(" (via {})", orig.chain.join(" -> ")) } else { String::new() };
+                out.push_str(&format!("{}:{line}:{col}: note: {}{}\n", terminal_esc(&file.name), terminal_esc(&orig.reason), terminal_esc(&via)));
             }
             if let Some(ref fx) = d.fix {
                 let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", terminal_esc(&fx.old)) };
@@ -282,6 +301,16 @@ impl DiagBag {
                 let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
                 let (line, col) = file.line_byte_col(site.start);
                 let _ = write!(out, ",\"{kind}\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}", json_esc(&file.name));
+            }
+            if let Some(ref orig) = d.origin && let Some(file) = sm.files.get(orig.span.file.0 as usize) {
+                let (line, col) = file.line_byte_col(orig.span.start);
+                let _ = write!(out, ",\"origin\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col},\"reason\":\"{}\",\"chain\":[",
+                    json_esc(&file.name), json_esc(&orig.reason));
+                for (ci, nm) in orig.chain.iter().enumerate() {
+                    if ci != 0 { out.push(','); }
+                    let _ = write!(out, "\"{}\"", json_esc(nm));
+                }
+                out.push_str("]}");
             }
             if let Some(ref h) = d.hint {
                 let _ = write!(out, ",\"suggest\":{{\"p\":[{},{}],\"s\":\"{}\"}}", d.span.start, d.span.end, json_esc(h));

@@ -59,19 +59,34 @@ impl Checker<'_> {
             Expr::Ident(_) if let Some(ExprRes::Global(gid)) = self.expr_res.get(&id) => {
                 out.insert(super::safety::globals::global_owner(gid.0));
             }
-            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => { self.pointer_roots(arena, id, sum, sc, st, out); self.collect_place_owners(arena, *base, sum, sc, st, out); }
-            Expr::Deref(inner) => {
-                let before = out.len();
-                out.extend(self.expr_owners(arena, *inner, sum, sc, st).0);
-                self.collect_ptr_borrows(arena, *inner, sc, st, out);
-                if out.len() == before { self.collect_place_owners(arena, *inner, sum, sc, st, out); }
+            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => {
+                self.pointer_roots(arena, id, sum, sc, st, out);
+                if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, *base, sum, sc, st, out); }
+                else { self.collect_place_owners(arena, *base, sum, sc, st, out); }
             }
+            Expr::Deref(inner) => self.collect_deref_owners(arena, *inner, sum, sc, st, out),
             Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_) | Expr::IfExpr { .. }
             | Expr::MatchExpr { .. } | Expr::Catch { .. } | Expr::Trust { .. } | Expr::Coalesce { .. } => {
                 out.extend(self.expr_owners(arena, id, sum, sc, st).0);
             }
             Expr::Cast { inner, .. } | Expr::AddrOf(inner) | Expr::Try(inner) => self.collect_place_owners(arena, *inner, sum, sc, st, out),
             _ => {}
+        }
+    }
+
+    fn collect_deref_owners(&self, arena: &Arena, inner: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
+        if let Expr::Ident(n) = arena.get_expr(inner).0 && self.is_local_expr(inner) && let Some(v) = sc.lookup(n) && sc.params.contains_key(&v) {
+            return self.collect_place_owners(arena, inner, sum, sc, st, out);
+        }
+        let mut direct = FxSet::default();
+        self.collect_ptr_borrows(arena, inner, sc, st, &mut direct);
+        out.extend(self.expr_owners(arena, inner, sum, sc, st).0);
+        out.extend(direct.iter().copied());
+        if direct.is_empty() { self.collect_place_owners(arena, inner, sum, sc, st, out); }
+        else if self.is_param_alias_expr(arena, inner, sum, sc, st) {
+            if let Expr::Ident(n) = arena.get_expr(inner).0 && self.is_local_expr(inner) && let Some(v) = sc.lookup(n) {
+                out.extend(st.pointer_targets(v).map(|(root, _)| root));
+            } else { self.collect_place_owners(arena, inner, sum, sc, st, out); }
         }
     }
 
@@ -286,9 +301,13 @@ impl Checker<'_> {
         if let Some(r) = recv {
             if fm & 1 != 0 {
                 if self.is_uninit_method(func, "take") || self.is_uninit_method(func, "take_live") || self.is_cell_method(func, "get") || self.is_cell_method(func, "replace") || self.pure_cursor_recv(arena, r, func, sum, sc) { self.collect_owners(arena, r, sum, sc, st, out); }
+                else if self.is_ty(r, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, r, sum, sc, st, &mut out.0); }
                 else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
             }
-            if fa & 1 != 0 { self.collect_place_owners(arena, r, sum, sc, st, &mut out.1); }
+            if fa & 1 != 0 {
+                if self.is_ty(r, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, r, sum, sc, st, &mut out.1); }
+                else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.1); }
+            }
         }
         for (ai, a) in args.iter().enumerate() {
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);

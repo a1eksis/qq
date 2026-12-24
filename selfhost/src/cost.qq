@@ -114,7 +114,8 @@ push_metrics(sp *pool.Pool,f const *FnInfo,c const *safety_stack.Cost,json bool,
 
 report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out *Buf, query str="") bool uses io alloc mem:
  ctx = sm.ctx
- if ctx.errs > 0:
+ best_effort = ctx.errs > 0 && safety_report.only_post_type_errors(ctx)
+ if ctx.errs > 0 && !best_effort:
   if json: autofix.check_json(ctx,true,0,"","",out,false)
   return false
  use label = str.buf_new()
@@ -130,7 +131,9 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
  use roots = if decl == 0: source_path.roots(&ctx.sp,files) else: map.str_new()
  use lp = pool.pool_new(); labels=map.str_new()
  if id==NO: init_labels(sm.ctx,&lp,&labels)
- if json: out.push("{\"ok\":true,\"functions\":[")
+ if json:
+  if best_effort { out.push("{\"ok\":false"); autofix.diagnostics_json(ctx,true,out,false); out.push(",\"functions\":[") }
+  else: out.push("{\"ok\":true,\"functions\":[")
  first = true
  for i..sm.fns.len:
   if id!=NO && i!=id: continue
@@ -155,4 +158,4 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
   out.push_byte(if json: '}' else: '\n')
  if json: out.push("]}\n")
  elif decl!=0 && first: out.push(f"no checked specializations for {query}. Include a caller file.\n")
- true
+ !best_effort

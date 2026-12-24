@@ -198,20 +198,16 @@ is_global_flow(fl *safety_sum.FlowCtx, eid uint) bool:
  while id != NO && id < ctx.exprs.len && d < 32:
   ei = &sm.einfo[id]; rk = ei.rk
   if rk == RK_GLOBAL: return true
-  if rk == RK_CAPTURE:
-   if !fl.in_lambda: return true
-   ci = ei.r1; ck = fl.env_b.len + ci
-   if fl.loop_depth > 0 && ck < fl.read_stamp.len: fl.read_stamp[ck] = fl.stamp
-   return ci < fl.cap_glob.len && fl.cap_glob[ci] != 0
-  if rk == RK_LOCAL || rk == RK_WITH_FIELD:
+  if rk == RK_CAPTURE { if !fl.in_lambda { return false }; ci = ei.r1; ck = fl.env_b.len + ci; if fl.loop_depth > 0 && ck < fl.read_stamp.len { fl.read_stamp[ck] = fl.stamp }; return ci < fl.cap_glob.len && fl.cap_glob[ci] != 0 }
+  if rk in RK_LOCAL, RK_WITH_FIELD:
    r1 = ei.r1
    if fl.loop_depth > 0 && r1 < fl.read_stamp.len: fl.read_stamp[r1] = fl.stamp
    return r1 < fl.local_flags.len && (fl.local_flags[r1] & FROM_GLOBAL) != 0
   ex = &ctx.exprs[id]; k = ex.kind
-  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF || k == EK_ADDROF || k == EK_TRY { id = ex.a; d++; continue }
+  if k in EK_FIELD, EK_INDEX, EK_SLICE, EK_DEREF, EK_ADDROF, EK_TRY { id = ex.a; d++; continue }
   if k == EK_CAST { id = ex.b; d++; continue }
   if k == EK_COALESCE: return is_global_flow(fl, ex.a) || is_global_flow(fl, ex.b)
-  if k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB): return is_global_flow(fl, ex.b) || is_global_flow(fl, ex.c)
+  if k == EK_BINARY && (ex.a in BO_ADD, BO_SUB): return is_global_flow(fl, ex.b) || is_global_flow(fl, ex.c)
   if k == EK_STRUCT { for i..ex.c { if is_global_flow(fl, ctx.lfields[ex.b + i].val) { return true } }; return false }
   if k == EK_ARRAY { for i..ex.b { if is_global_flow(fl, ctx.ids[ex.a + i]) { return true } }; return false }
   if k == EK_IF:
@@ -251,12 +247,11 @@ _flow_place_locals(fl *safety_sum.FlowCtx, eid uint, out *Vec<uint>) uses alloc:
  sm = fl.sm; ctx = sm.ctx; id = eid; d = 0
  while id != NO && id < ctx.exprs.len && d < 32:
   ei = &sm.einfo[id]
-  if ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD { safety_util.push_u_uniq(out, ei.r1); return }
+  if ei.rk in RK_LOCAL, RK_WITH_FIELD { safety_util.push_u_uniq(out, ei.r1); return }
   if ei.rk == RK_CAPTURE && fl.in_lambda { safety_util.push_u_uniq(out, fl.env_b.len + ei.r1); return }
   ex = &ctx.exprs[id]; k = ex.kind
-  if k == EK_FIELD && sm.is_ptr(sm.einfo[ex.a].ty) { collect_flow_refs(fl, ex.a, out, 0); return }
-  if k == EK_DEREF { collect_flow_refs(fl, ex.a, out, 0); return }
-  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_ADDROF || k == EK_TRY { id = ex.a; d++; continue }
+  if (k == EK_FIELD && sm.is_ptr(sm.einfo[ex.a].ty)) || k == EK_DEREF { collect_flow_refs(fl, ex.a, out, 0); return }
+  if k in EK_FIELD, EK_INDEX, EK_SLICE, EK_ADDROF, EK_TRY { id = ex.a; d++; continue }
   if k == EK_CAST { id = ex.b; d++; continue }
   collect_flow_refs(fl, id, out, 0); return
 
@@ -280,6 +275,7 @@ collect_flow_refs(fl *safety_sum.FlowCtx, id uint, out *Vec<uint>, d uint) uses 
    _follow(fl, key, out)
    if ei.ty != NO && sm.tys[ei.ty].kind == K_ARRAY: safety_util.push_u_uniq(out, key)
   return
+ if k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE { safety_arena.collect_lambda_flow_refs(fl, id, out); return }
  if k == EK_SLICE:
   bt = sm.einfo[ex.a].ty
   if bt != NO && (sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO): _flow_place_locals(fl, ex.a, out)
@@ -422,8 +418,10 @@ propagate_indirect_flow(fl *safety_sum.FlowCtx, target, val, vb, va uint) uses a
 propagate_call_store_flow(fl *safety_sum.FlowCtx, dst_expr, vb, va uint) uses alloc:
  if vb == 0 && va == 0: return
  sm = fl.sm; dt = sm.einfo[dst_expr].ty; work = fl.scratch; work.targets.clear()
- if dt != NO && (sm.tys[dt].kind in K_PTR, K_SLICE, K_BYTES): collect_flow_refs(fl, dst_expr, &work.targets, 0)
+ is_cl = dt != NO && sm.tys[dt].kind == K_CLOSURE
+ if is_cl || (dt != NO && (sm.tys[dt].kind in K_PTR, K_SLICE, K_BYTES)): collect_flow_refs(fl, dst_expr, &work.targets, 0)
  else: _flow_place_locals(fl, dst_expr, &work.targets)
+ if is_cl: safety_arena.closure_call_store_flow(fl, dst_expr, &work.targets, vb, va)
  for t in work.targets: _upd_target(fl, t, vb, va, false)
 
 lambda_flow(fl *safety_sum.FlowCtx, id, bs, bn uint) uint uses alloc:

@@ -293,7 +293,7 @@ _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
    if is_p || (ms && safety_util.contains_mut_ptr0(sm, pty)):
     pl = safety_util.unwrap_addr(ctx, ctx.cargs[ed + ai].val)
     if !is_p: safety_pointer.mutate_wrapper(sc,st,pl,fid,pi,key,fi,ln,col)
-    slot=is_p && safety_pointer.view_slot(sc,ctx.cargs[ed+ai].val)
+    slot=(is_p && safety_pointer.view_slot(sc,ctx.cargs[ed+ai].val)) || safety_pointer.shared_view_slice(sc,pty)
     invalidate_target(sc, st, pl, key, fi, ln, col, pty, slot)
     if ms && (pi>=63 || (sc.sum.backing_mut[fid]&(1<<(pi+1)))!=0): safety_field.invalidate_incoming(sc,st,pl,key,fi,ln,col)
     if (has_ar || st.intra_e.len > 0) && (sc.sum.arena_mutates_slot(fid, pi + 1) || (ms && safety_sum.in_ar_place(sm, &sc.sum.is_ar, pl))):
@@ -335,7 +335,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, drop_live.DEST_READ)
  known=if rk in RK_LOCAL,RK_FIELD: closure.exact_callee(sm,ea,eival) else: NO
  if known!=NO { rk=RK_FN; r1=known }
- fp = known==NO && eival > 1 && cei.ty != NO && (sm.tys[cei.ty].kind in K_FNPTR,K_CLOSURE)
+ fp = known==NO && cei.ty != NO && (sm.tys[cei.ty].kind == K_CLOSURE || (eival > 1 && sm.tys[cei.ty].kind == K_FNPTR))
  need_own = eival > 0 && (rk == RK_IFACE_CALL || fp || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))
  // Row zero stores into self. Later rows describe writes to output arguments.
  outputs = need_own && (rk in RK_METHOD,RK_FN) && (sc.sum.stores.spans[r1].n > 1 || sm.fns[r1].par_n >= 64)
@@ -406,6 +406,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
      drop_live.note_arm(sc, false, id, rv, st)
      slot=safety_pointer.view_slot(sc,rv)
      invalidate_target(sc, st, rv, key, fi, ln, col, view_slot=slot)
+     safety_borrow.clear_container_borrows(sc, st, rv, fid)
      if (st.arena.len > 0 || st.intra_e.len > 0) && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv, fi, ln, col)
      elif st.arena.len>0 && (sc.sum.backing_mut[fid]&1)!=0: safety_field.invalidate_storage(sc,st,rv,fi,ln,col)
    elif sc.self_vid != NO && sc.sum.mut_self[fid] != 0:

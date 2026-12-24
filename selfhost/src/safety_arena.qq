@@ -76,7 +76,7 @@ update_fnptr_glob(sm *Sema, fc *FnPtrCache, sum *safety_sum.SafetySum, final boo
  for idx..fc.fp_tys.len:
   ti = fc.fp_tys[idx]; t = &sm.tys[ti]
   is_cl = t.kind == K_CLOSURE; rt = if is_cl: clos_ret(*t) else: t.c
-  mask = 0; cnt = 0
+  mask = 0; emask = 0; cnt = 0
   for k..fc.taken.len:
    fid = fc.taken[k]; s = &sm.fns[fid]
    if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b: continue
@@ -96,11 +96,18 @@ update_fnptr_glob(sm *Sema, fc *FnPtrCache, sum *safety_sum.SafetySum, final boo
     if ok:
      if final: sum.indirect.include(sm.imethods.len+ti,&sum.stores,fid,1)
      mask |= if sum.stores_global[fid] == top: top else: sum.stores_global[fid] >> 1; cnt++
+     sp = sum.stores.spans[fid]; spa = sum.stores_a.spans[fid]
+     row = (if sp.n > 1: sum.stores.rows[sp.start + 1] else: 0) | (if spa.n > 1: sum.stores_a.rows[spa.start + 1] else: 0)
+     emask |= if row == top: top else: row >> 1
   unknown=cnt==0 && erased.target_effects(sm,ti)==NO
   if final && unknown: sum.indirect.include(sm.imethods.len+ti,&sum.stores,NO,0)
   nv = if unknown: top else: mask
   if ov = sum.fnptr_glob.get(ti) { if ov != nv { sum.fnptr_glob.set(ti, nv); ch = true } }
   else { sum.fnptr_glob.set(ti, nv); ch = true }
+  if is_cl:
+   ne = if unknown: top else: emask
+   if oe = sum.fnptr_env.get(ti) { if oe != ne { sum.fnptr_env.set(ti, ne); ch = true } }
+   else { sum.fnptr_env.set(ti, ne); ch = true }
  ch
 
 ty_has_mut_owning_ptr(sm *Sema, sum *safety_sum.SafetySum, ty uint, seen *Vec<uint>) bool uses alloc:
@@ -247,9 +254,9 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
  sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; ct = m.a; callee = m.b
  ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
  fi = m.fi; ln = m.ln; col = m.col; key = m.key; any_esc = m.any_esc; am = m.am
- if sm.tys[ct].kind == K_CLOSURE:
-  lambda.invalidate_closure_call(sc, callee, key, fi, ln, col, st)
- gm = sc.sum.fnptr_glob.get(ct) ?? top
+ is_cl = sm.tys[ct].kind == K_CLOSURE
+ if is_cl: lambda.invalidate_closure_call(sc, callee, key, fi, ln, col, st)
+ gm = sc.sum.fnptr_glob.get(ct) ?? top; idx = sm.imethods.len + ct
  for ai..eival:
   av0 = ctx.cargs[ed + ai].val; aty = sm.einfo[av0].ty
   av = unwrap_addr(ctx, av0)
@@ -257,15 +264,77 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
   elif aty != NO && contains_mut_ptr0(sm, aty):
    invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0 || st.intra_e.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
-  view_coerce.check_indirect_temp_owner_view(sc, id, av0, ai, sm.imethods.len + ct, if sm.tys[ct].kind == K_CLOSURE: 63 else: 64, gm)
+  view_coerce.check_indirect_temp_owner_view(sc, id, av0, ai, idx, if is_cl: 63 else: 64, gm)
   if any_esc && aty != NO && safety_index.can_receive_escape(sm, aty):
    safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
-  if arg_escapes(am, aes, ai) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
-   if is_escape_expr_ty(sm,av0) || safety_projection.named_array_arg(sm,id,ai,av0):
-    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
+  esc_arg = arg_escapes(am, aes, ai) && (is_escape_expr_ty(sm,av0) || safety_projection.named_array_arg(sm,id,ai,av0))
+  if esc_arg && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
+   emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
+  if is_cl && (ai >= 63 || sc.sum.indirect.contains(idx, 0, ai + 1)):
+   if esc_arg: safety_index.taint_escape_arg(sc, st, callee, fi, ln, col)
+   safety_borrow.check_temp_view(sc, av0)
+   safety_pointee.retain_wrapper(sc, st, callee, om + ai)
  safety_glob.invalidate_globals(sc, st, sc.sum.globals.fnptr_mut_mask(ct), NO, key, fi, ln, col)
  if eival>1: safety_index.indirect_stores(sc, st, id, sm.imethods.len+ct, NO, om)
  safety_self_store.apply_fnptr(sc, id, ct, ed, eival, fi, ln, col, st); safety_intra.apply_fnptr(sc, id, ed, eival, fi, ln, col, st); (any_esc || m.resc) && is_escape_expr_ty(sm, id) && (sm.einfo[id].ty == NO || !is_send_ty0(sm, sm.einfo[id].ty))
+
+collect_lambda_flow_refs(fl *safety_sum.FlowCtx, id uint, out *Vec<uint>) uses alloc:
+ sm = fl.sm; cs = sm.einfo[id].r3; cn = sm.einfo[id].r4
+ for ci..cn:
+  cp = sm.caps[cs + ci]
+  if cp.outer_cap != NO && fl.in_lambda: safety_util.push_u_uniq(out, fl.env_b.len + cp.outer_cap)
+  elif !cp.is_self && cp.outer_lid != NO: safety_util.push_u_uniq(out, cp.outer_lid)
+
+closure_call_store_flow(fl *safety_sum.FlowCtx, dst_expr uint, targets *Vec<uint>, vb, va uint):
+ sm = fl.sm
+ if sm.ctx.exprs[dst_expr].kind == EK_LAMBDA && sm.einfo[dst_expr].rk == RK_CLOSURE:
+  ei = &sm.einfo[dst_expr]
+  for ci..ei.r4 { if sm.caps[ei.r3 + ci].is_self { safety_store.expand(fl, 1, vb); safety_store.expand_a(fl, 1, va) } }
+ for t in *targets:
+  if t < fl.env_b.len { dm = fl.env_b[t] | fl.env_a[t]; safety_store.expand(fl, dm, vb); safety_store.expand_a(fl, dm, va) }
+
+_taint_clos_vid(sc *SCtx, st *State, v, fi, ln, col uint, follow bool) uses alloc mem io:
+ if (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0):
+  emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
+ elif safety_index.has_glob_alias(st, v):
+  emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable (dangling pointer)")
+ else:
+  if v < st.flags.len: st.flags[v] |= FL_ALIAS
+  if follow:
+   m = sc.tmp_u.len
+   for e in st.borrows { if e.src == v && !e.inherited && e.own != v && e.own < st.flags.len: sc.tmp_u.push(e.own) }
+   for i in m..sc.tmp_u.len: _taint_clos_vid(sc, st, sc.tmp_u[i], fi, ln, col, false)
+   sc.tmp_u.truncate(m)
+
+taint_closure_escape(sc *SCtx, st *State, target, fi, ln, col uint) bool uses alloc mem io:
+ sm = sc.sm; ei = &sm.einfo[target]
+ if sm.ctx.exprs[target].kind == EK_LAMBDA && ei.rk == RK_CLOSURE:
+  mc, rc, _ = lambda.cap_masks(sc, ei.r1); cs = ei.r3; cn = ei.r4
+  for ci..cn:
+   b = safety_store.cap_bit(ci); ind = (mc & b) != 0; reb = (rc & b) != 0
+   if !ind && !reb: continue
+   cp = sm.caps[cs + ci]
+   if cp.is_self: emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into receiver field (dangling pointer)")
+   elif cp.outer_cap != NO: emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into captured outer variable (dangling pointer)")
+   elif cp.outer_lid != NO:
+    if ind: _taint_clos_vid(sc, st, cp.outer_lid, fi, ln, col, true)
+    if reb && cp.outer_lid < st.flags.len: st.flags[cp.outer_lid] |= FL_ALIAS
+  return true
+ if ei.ty == NO || sm.tys[ei.ty].kind != K_CLOSURE: return false
+ kd = safety_borrow.escape_store_target(sc, st, target, true)
+ if kd.len > 0:
+  msg = trust { pool.join3(&sm.ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") }
+  emit_e122(sc, fi, ln, col, msg)
+ else:
+  r = local_root_vid(sm, target)
+  if r != NO:
+   if r < st.flags.len: st.flags[r] |= FL_ALIAS
+   m = sc.tmp_u.len
+   for e in st.borrows { if e.src == r && !e.inherited && e.own != r && e.own < st.flags.len: sc.tmp_u.push(e.own) }
+   for i in m..sc.tmp_u.len: _taint_clos_vid(sc, st, sc.tmp_u[i], fi, ln, col, false)
+   sc.tmp_u.truncate(m)
+  else: safety_index.taint_local_targets(sc, st, target)
+ true
 
 // A loop back edge excludes bindings first introduced inside that loop.
 _local(born ?const *Vec<uint>,level,v uint) bool:

@@ -269,7 +269,26 @@ impl Checker<'_> {
         let si = &self.types.structs[sid.0 as usize];
         if si.module != sig.module { return false; }
         let base = si.generic_origin.as_ref().map_or(si.name.as_str(), |(_, n, _)| n.as_str());
-        matches!((std_short_name(self.mod_meta(), si.module), base), (Some("vec"), "Vec") | (Some("map"), "Map" | "StrMap" | "U64Map") | (Some("str"), "Buf"))
+        matches!((std_short_name(self.mod_meta(), si.module), base),
+            (Some("vec"), "Vec") | (Some("map"), "Map" | "StrMap" | "U64Map") | (Some("str"), "Buf")
+            | (Some("collections"), "StrSet" | "U64Set" | "Deque" | "Heap") | (Some("owned_map"), "OwnedStrMap"))
+    }
+
+    pub(in super::super) fn clear_container_borrows(&self, arena: &Arena, recv: ExprId, func: FnId, sc: &SCtx, st: &mut State) {
+        if !self.is_std_clear_method(func) { return; }
+        let Expr::Ident(n) = arena.get_expr(recv).0 else { return };
+        if !self.is_local_expr(recv) { return; }
+        let Some(v) = sc.lookup(n) else { return };
+        if sc.params.contains_key(&v) || st.invalidated.contains_key(&v) { return; }
+        st.alias.remove(&v); st.param_alias.remove(&v); st.retained.remove(&v); st.independent.remove(&v);
+        if !st.borrows.is_empty() {
+            if !st.fields.is_empty() && let Some(old) = st.borrows.get(&v) { for &o in old { st.fields.remove(&(v, o)); } }
+            st.borrows.remove(&v);
+        }
+        if !st.inherited.is_empty() { st.inherited.retain(|&(x, _)| x != v); }
+        if !st.arena_borrows.is_empty() { st.arena_borrows.remove(&v); }
+        if !st.glob_alias.is_empty() { st.glob_alias.remove(&v); }
+        if !st.pointers.is_empty() { st.pointers.retain(|&(x, _, _, _)| x != v); }
     }
 
     pub(in super::super) fn is_sync_cell_method(&self, func: FnId, name: &str) -> bool {

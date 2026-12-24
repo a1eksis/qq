@@ -19,7 +19,7 @@ pub(super) struct Erased {
     pending: Vec<StructId>,
     pub(super) private_targets: FxMap<TyId, Effects>,
     adapters: FxMap<(TyId, TyId), FnId>,
-    sites: FxSet<ExprId>,
+    pub(super) sites: FxSet<ExprId>,
     bounds: Vec<(Span, FnId, Option<FnId>, Effects)>,
     pub(super) generated: FxSet<FnId>,
     pub(super) bodies: Vec<(FnId, Helper)>,

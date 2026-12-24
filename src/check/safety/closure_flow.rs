@@ -24,7 +24,7 @@ impl Checker<'_> {
     pub(in super::super) fn compute_closure_cap_flows(
         &self, arena: &Arena, owning: &[bool], ret_b: &[u64], ret_a: &[u64], st_m: &[Box<[u64]>], st_ma: &[Box<[u64]>],
         st_g: &[u64], cl_a: &[u64], cl_p: &[u64], mp_a: &[u64], am_a: &[u64], backing: &[u64],
-        is_ar: &[bool], has_ar: &[bool], fg_map: &FxMap<TyId, u64>,
+        is_ar: &[bool], has_ar: &[bool], fg_map: &FxMap<TyId, u64>, fe_map: &FxMap<TyId, u64>,
     ) -> FxMap<FnId, ClosureCapFlow> {
         let mut out = FxMap::default();
         if self.fn_captures.is_empty() { return out; }
@@ -47,7 +47,7 @@ impl Checker<'_> {
             let cap_dir: Vec<_> = (0..cn).map(cap_bit).collect();
             let mut fl = FlowCtx {
                 rb, ra: ret_a, sm: st_m, sm_a: st_ma, sg: st_g, cl: cl_a, clp: cl_p, mp: mp_a, am: am_a, bm: backing,
-                is_ar, has_ar, fg: fg_map, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
+                is_ar, has_ar, fg: fg_map, fe: fe_map, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
                 cap_env, cap_dir, cap_glob: vec![false; cn], cap_write_b: vec![0; cn], cap_write_a: vec![0; cn],
                 record: None, ret_ty: self.fns[fid.0 as usize].ret, addr_caps: 0, cap_mut: 0, in_lambda: true,
                 all_params: if cn >= 63 { u64::MAX } else { (1u64 << cn) - 1 },
@@ -282,5 +282,62 @@ impl Checker<'_> {
             return true;
         }
         false
+    }
+
+    /// Taint or reject a local reference stored into a closure's mutable captures.
+    pub(in super::super) fn taint_closure_escape(&mut self, arena: &Arena, target: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
+        if let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&target).cloned() {
+            let (mc, rc) = sum.closure_cap_flows.get(&thunk).map_or((u64::MAX, u64::MAX), |c| (c.mut_caps, c.rebind_caps));
+            for (ci, (cn, oci, is_s)) in captures.iter().enumerate() {
+                let (ind, reb) = (mc & cap_bit(ci) != 0, rc & cap_bit(ci) != 0);
+                if !ind && !reb { continue; }
+                if *is_s { self.emit_e122(sc, span, "cannot store reference to local stack variable into receiver field (dangling pointer)".into()); }
+                else if oci.is_some() { self.emit_e122(sc, span, "cannot store reference to local stack variable into captured outer variable (dangling pointer)".into()); }
+                else if let Some(v) = sc.lookup(cn) {
+                    if ind { self.taint_closure_vid(v, span, sc, st, true); }
+                    if reb { st.alias.insert(v); }
+                }
+            }
+            return true;
+        }
+        if !self.is_ty(target, |t| matches!(t, Ty::Closure { .. })) { return false; }
+        if let Some(kind) = self.escape_store_target(arena, target, sum, sc, st, true) {
+            self.emit_e122(sc, span, format!("cannot store reference to local stack variable into {kind} (dangling pointer)"));
+        } else if let Some(r) = self.local_root_vid(arena, target, sc) {
+            st.alias.insert(r);
+            let direct: Vec<VarId> = st.borrows.get(&r).into_iter().flat_map(|bs| bs.iter().copied())
+                .filter(|&o| o != r && o & SLICE_PARAM == 0 && !super::globals::is_global_owner(o) && !st.inherited.contains(&(r, o)))
+                .collect();
+            for o in direct { self.taint_closure_vid(o, span, sc, st, false); }
+        } else {
+            self.taint_local_targets(arena, target, sum, sc, st);
+        }
+        true
+    }
+
+    fn taint_closure_vid(&mut self, v: VarId, span: Span, sc: &mut SCtx, st: &mut State, follow: bool) {
+        if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) {
+            self.emit_e122(sc, span, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)".into());
+        } else if st.glob_alias.contains_key(&v) {
+            self.emit_e122(sc, span, "cannot store reference to local stack variable into global variable (dangling pointer)".into());
+        } else {
+            st.alias.insert(v);
+            if follow && let Some(bs) = st.borrows.get(&v).cloned() {
+                for o in bs {
+                    if o != v && o & SLICE_PARAM == 0 && !super::globals::is_global_owner(o) && !st.inherited.contains(&(v, o)) {
+                        self.taint_closure_vid(o, span, sc, st, false);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in super::super) fn collect_lambda_wrapper(&self, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, through: &mut Vec<VarId>) -> bool {
+        if !matches!(self.expr_res.get(&id), Some(ExprRes::Closure { .. })) { return false; }
+        let (mut_b, _) = self.closure_mut_owners(id, sum, sc, st);
+        for v in mut_b {
+            if v & (SLICE_PARAM | ROW_TABLE) == 0 && !super::globals::is_global_owner(v) && !through.contains(&v) { through.push(v); }
+        }
+        true
     }
 }

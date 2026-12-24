@@ -355,7 +355,7 @@ impl Checker<'_> {
                     self.taint_escape_arg(arena, *base, span, sum, sc, st);
                 }
             }
-            _ => self.taint_escape_target(arena, target, span, sum, sc, st),
+            _ => if !self.taint_closure_escape(arena, target, span, sum, sc, st) { self.taint_escape_target(arena, target, span, sum, sc, st); }
         }
     }
 

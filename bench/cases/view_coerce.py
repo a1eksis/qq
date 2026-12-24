@@ -375,4 +375,217 @@ main():
  assert(x == 42 && z == 7 && _pick(1 !a|b 9) == 2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    # F-058: non-escaping closure capturing locals in callbacks (e.g. json.obj_each)
+    Case(
+        "f058_obj_each_local_capture_runtime", "temporal", "run", "pass",
+        """import std/json
+import std/str
+_parse_store(line str) int:
+ raw_ts = ""
+ json.obj_each(line, |k, v| {
+  if k == "ts": raw_ts = v
+  true
+ })
+ raw_ts.len as int
+_run_buf(b *str.Buf) int: _parse_store(b.as_str())
+main() uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ assert(_run_buf(&b) == 4)
+ raw = ""
+ json.obj_each(b.as_str(), |k, v| {
+  if k == "ts": raw = v
+  true
+ })
+ assert(raw == "\\"42\\"")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case("f058_obj_each_mut_after_e130", "temporal", "check", "err:E130",
+         """import std/json
+import std/str
+f() uint uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ raw = ""
+ json.obj_each(b.as_str(), |k, v| { if k == "ts": raw = v; true })
+ b.push("x")
+ raw.len
+""", selfhost_strict=True),
+    Case("f058_obj_each_ret_capture_e122", "temporal", "check", "err:E122",
+         """import std/json
+import std/str
+bad() str uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ raw = ""
+ json.obj_each(b.as_str(), |k, v| { if k == "ts": raw = v; true })
+ raw
+""", selfhost_strict=True),
+    Case("f058_obj_each_out_param_e122", "temporal", "check", "err:E122",
+         """import std/json
+import std/str
+bad(out *str) uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ json.obj_each(b.as_str(), |k, v| { if k == "ts": *out = v; true })
+""", selfhost_strict=True),
+    Case("f058_obj_each_param_cb_e122", "temporal", "check", "err:E122",
+         """import std/json
+import std/str
+bad(cb Fn(str, str) bool) uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ json.obj_each(b.as_str(), cb)
+""", selfhost_strict=True),
+    Case("f058_obj_each_global_cap_e122", "temporal", "check", "err:E122",
+         """import std/json
+import std/str
+mut G str = ""
+bad() uses alloc state:
+ p = &G
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ json.obj_each(b.as_str(), |k, v| { if k == "ts": *p = v; true })
+""", selfhost_strict=True),
+    Case("f058_obj_each_self_field_e122", "temporal", "check", "err:E122",
+         """import std/json
+import std/str
+struct Holder: saved str
+Holder.load() uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ json.obj_each(b.as_str(), |k, v| { if k == "ts": self.saved = v; true })
+""", selfhost_strict=True),
+    Case("f058_closure_2hop_local_escape_e122", "temporal", "check", "err:E122",
+         """import std/str
+_inner(s str, cb Fn(str) bool): _ = cb(s)
+_outer(cb Fn(str) bool) uses alloc:
+ use b = str.buf_from("hello")
+ _inner(b.as_str(), cb)
+main() uses alloc:
+ saved = ""
+ _outer(|s| { saved = s; true })
+ assert(saved.len == 5)
+""", selfhost_strict=True),
+    Case("f058_obj_each_bound_cb_mut_e130", "temporal", "check", "err:E130",
+         """import std/json
+import std/str
+f() uint uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ raw = ""
+ cb Fn(str, str) bool = |k, v| { if k == "ts": raw = v; true }
+ json.obj_each(b.as_str(), cb)
+ b.push("x")
+ raw.len
+""", selfhost_strict=True),
+    Case("f058_obj_each_nested_cb_mut_e130", "temporal", "check", "err:E130",
+         """import std/json
+import std/str
+_wrap(line str, f Fn(str) bool):
+ json.obj_each(line, |k, v| { if k == "ts": _ = f(v); true })
+f() uint uses alloc:
+ use b = str.buf_from("{\\"ts\\":\\"42\\"}")
+ raw = ""
+ _wrap(b.as_str(), |v| { raw = v; true })
+ b.push("x")
+ raw.len
+""", selfhost_strict=True),
+    # Deref borrow-owner precision
+    Case("deref_param_inherited_for_e130", "temporal", "check", "err:E130",
+         _HDR + """_f(vs *vec.Vec<str>, b const *str.Buf) uint uses alloc:
+ vs.push(b.as_str())
+ p = &(*vs)[0]
+ for i..64: vs.push("y")
+ (*p).len
+""", selfhost_strict=True),
+    Case("deref_param_q_alias_e130", "temporal", "check", "err:E130",
+         _HDR + """_f(vs *vec.Vec<str>, b const *str.Buf) uint uses alloc:
+ vs.push(b.as_str())
+ q = vs
+ p = &(*q)[0]
+ vs.push("y")
+ (*p).len
+""", selfhost_strict=True),
+    Case("deref_param_cond_rebind_e130", "temporal", "check", "err:E130",
+         _HDR + """_f(vs *vec.Vec<str>, cond bool) uint uses alloc:
+ loc = vec.new<str>(); loc.push("a")
+ q = vs
+ if cond: q = &loc
+ p = &(*q)[0]
+ vs.push("y")
+ (*p).len
+""", selfhost_strict=True),
+    Case("deref_local_rebind_ok", "temporal", "check", "pass",
+         "_f() uint:\n x = 1; y = 2; q = &x; p = &(*q); q = &y; *p\n",
+         selfhost_strict=True),
+    # F-022: LockGuard.as_mut() nested field and free-fn mutation
+    Case("f022_lockguard_nested_and_freefn_runtime", "temporal", "run", "pass",
+         """import std/par
+import std/owned_map
+struct State: m owned_map.OwnedStrMap<uint>, n uint
+_inc(s *State): s.n += 1
+main() uses alloc sync:
+ lk = par.shared_lock(State{m = owned_map.new<uint>() n = 0})
+ g = lk.lock()
+ g.as_mut().m.set("a", 1)
+ _inc(g.as_mut())
+ st = g.as_mut()
+ st.m.set("b", 2)
+ _inc(st)
+ assert(st.n == 2 && st.m.len() == 2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f022_lockguard_sibling_inval_e130", "temporal", "check", "err:E130",
+         """import std/par
+import std/str
+struct State: b str.Buf
+f() uint uses alloc sync:
+ lk = par.shared_lock(State{b = str.buf_from("hi")})
+ g = lk.lock()
+ s = g.as_mut().b.as_str()
+ g.as_mut().b.push("!")
+ s.len
+""", selfhost_strict=True),
+    # F-066: sorting mutable slices of borrowed views
+    Case("f066_sort_str_views_runtime", "temporal", "run", "pass",
+         "import std/sort\n" + _HDR + """struct Box: vs vec.Vec<str>
+main() uses alloc:
+ a = str.buf_from("b"); b = str.buf_from("a")
+ views = vec.new<str>()
+ views.push(a.as_str()); views.push(b.as_str())
+ sort.sort_str(views[..])
+ assert(views[0] == "a" && views[1] == "b")
+ s = views[..]
+ sort.sort_str(s)
+ vp = &views
+ sort.sort_str((*vp)[..])
+ box = Box{vs = vec.new<str>()}
+ box.vs.push(a.as_str()); box.vs.push(b.as_str())
+ bp = &box
+ sort.sort_str(bp.vs[..])
+ assert(box.vs[0] == "a")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f066_sort_str_elem_ptr_e130", "temporal", "check", "err:E130",
+         "import std/sort\n" + _HDR + """f() uint uses alloc:
+ a = str.buf_from("b"); b = str.buf_from("a")
+ views = vec.new<str>(); views.push(a.as_str()); views.push(b.as_str())
+ p = &views[0]
+ sort.sort_str(views[..])
+ (*p).len
+""", selfhost_strict=True),
+    Case("f066_sort_str_backing_mut_e130", "temporal", "check", "err:E130",
+         "import std/sort\n" + _HDR + """f() uint uses alloc:
+ a = str.buf_from("b"); b = str.buf_from("a")
+ views = vec.new<str>(); views.push(a.as_str()); views.push(b.as_str())
+ sort.sort_str(views[..])
+ a.push("!")
+ views[0].len
+""", selfhost_strict=True),
+    # F-069: disjoint self fields across method receiver and sliced buffer view
+    Case("f069_disjoint_self_field_runtime", "temporal", "run", "pass",
+         """import std/str
+struct EvalState: out str.Buf, base str.Buf
+EvalState.append_base(off, n uint) uses alloc: out.push(base.as_str()[off..off + n])
+main() uses alloc:
+ st = EvalState{out = str.buf_new() base = str.buf_from("hello")}
+ st.append_base(1, 3)
+ assert(st.out.as_str() == "ell")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f069_same_self_field_e132", "temporal", "check", "err:E132",
+         """import std/str
+struct EvalState: out str.Buf, base str.Buf
+EvalState.append_self(off, n uint) uses alloc: out.push(out.as_str()[off..off + n])
+""", selfhost_strict=True),
 ]

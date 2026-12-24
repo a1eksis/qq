@@ -144,7 +144,7 @@ startup(sm const *Sema,gi uint) bool:
  id=sm.globals[gi].val
  id!=NO && has_call(sm.ctx,id)
 
-_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>) uses alloc:
+_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>, include_tests bool=false) uses alloc:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
  use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
  w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks}
@@ -159,6 +159,9 @@ _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?cons
     f = sm.fns[fid]
     if !f.is_test && !f.is_mono && !f.is_priv && !_is_std(ctx, f.module) && (f.recv == NO || !pool.is_priv(sm.recv_name(f.recv))):
      _mark_fn(&w, fid)
+ if include_tests && !is_test:
+  for fid..nf:
+   if sm.fns[fid].is_test && !_is_std(ctx, sm.fns[fid].module): _mark_fn(&w, fid)
  if entries = roots: for fid in *entries: _mark_fn(&w, fid)
  for gi..ng { if startup(sm,gi): _mark_glob(&w,gi) }
  qi = 0
@@ -183,12 +186,12 @@ pkg calls_before(sm *Sema, fid, limit uint) bool uses alloc:
  w.limit != 0
 
 /// Computes reachable functions and globals via deterministic BFS (zero string allocs).
-compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none) Reach uses alloc mem:
+compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false) Reach uses alloc mem:
  nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
  fl = vec.zeros<bool>(nf)
  gl = vec.zeros<bool>(ng)
  cl = vec.zeros<bool>(nc)
- _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks)
+ _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks, include_tests)
  Reach{fn_live=fl glob_live=gl ca_live=cl}
 
 _is_dead_user(sm *Sema, r *Reach, fid uint) bool:

@@ -117,6 +117,7 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
     for gi..fc.sm.globals.len:
      if fc.sm.globals[gi].val!=NO: _=_check_global(&fc,gi,true)
    drop_emit.materialize_bodies(fc.sm)
+  eff_blame.resolve_glob_origins(&fc)
   closure.resolve_bounds(&fc)
   erased.check_bounds(fc.sm)
   for fi2..fc.sm.fns.len: report_miss_eff(&fc, fi2)
@@ -290,24 +291,16 @@ _check_global(fc *FnCtx, gi uint, rep bool) uint:
  t = cexpr.check_expr(fc, g.val, if g.ty_inf: NO else: g.ty)
  if !g.ty_inf: _=ccall.check_iface_box(fc, g.val, t, g.ty, g.file, g.line, g.col)
  elif rep && infer.contains_void(sm,t): _=infer.value_error(fc,g.val)
- if rep && (fc.eff & EFF_ENF) != 0 { g2 = sm.globals.ptr[gi]; err_code(sm.ctx, "E105", g2.file, g2.line, g2.col, trust { pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g2.name, "' initializer performs disallowed effect(s): "), fmt_eff(&sm.ctx.sp, fc.eff & EFF_ENF)) }) }
+ if rep && (fc.eff & EFF_ENF) != 0: eff_blame.emit_glob_miss(fc, gi, fc.eff & EFF_ENF)
  t
 pkg report_miss_eff(fc *FnCtx, fid uint) uses alloc mem io:
  fp = &fc.sm.fns[fid]
- if fp.is_priv { closure.report_effects(fc.sm.ctx, fp); return }
+ if fp.is_priv { closure.report_effects(fc, fid); return }
  if fp.is_test: return
  miss = (decl_required(fp) & (~fp.decl_eff)) & EFF_ENF
  if miss==0 || drop_plan.is_helper(fc.sm,fid): return
  hint,site=if (miss&EFF_MEM)!=0: suggest.len_hint(fc,fid) else: ("",SourceLoc{})
- _emit_miss(fc.sm,fid,miss,hint,site)
-_emit_miss(sm *Sema,fid,miss uint,hint str,site SourceLoc) uses alloc mem io:
- f=sm.fns[fid]
- if f.is_mono && f.decl!=0: f.name=sm.ctx.fndecls[(f.decl as uint)-1].name
- ms = fmt_eff(&sm.ctx.sp, miss)
- msg = pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' performs undeclared effect(s): "), ms, hint)
- if (miss&EFF_MEM)!=0 || f.decl==0 { err_fix_at(sm.ctx,"E105",f.file,f.line,f.col,msg,FX_NONE,0,"",mutation=site); return }
- fd=&sm.ctx.fndecls[(f.decl as uint)-1]; fk=if fd.eff_at==fd.err_at: FX_ADD_EFF else: FX_MORE_EFF
- err_fix_at(sm.ctx,"E105",f.file,f.line,f.col,msg,fk,fd.eff_at as uint,ms)
+ eff_blame.emit_fn_miss(fc,fid,miss,hint,site)
 pkg check_fn(fc *FnCtx, fid uint) bool:
  sm = fc.sm; if sm.fns[fid].erased_helper || drop_plan.is_helper(sm, fid): return false
  prev_md = sm.mono_depth; sm.mono_depth = sm.fn_mdepth.get(fid) ?? 0; prev_inst = sm.swap_inst(fid)

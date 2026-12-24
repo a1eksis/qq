@@ -81,8 +81,9 @@ live_fn() uint:
  _ = d.x
  b.live_m()
 dead_fn() uint: 42
+test_helper() uint: 7
 main() uint: live_fn()
-test \"t\": assert(live_fn() == 1)
+test \"t\": assert(live_fn() == 1 && test_helper() == 7)
 ");
     let run = |flags: &[&str], file: &str| Command::new(env!("CARGO_BIN_EXE_qqc"))
         .arg("check").args(flags).arg(file).current_dir(&dir.0).output().unwrap();

@@ -116,14 +116,8 @@ impl Checker<'_> {
     }
 
     // Mutating the protected pointee preserves its guard, not sibling views.
-    pub(super) fn guard_update(&self, sc: &SCtx, sum: &SafetySummaries, id: ExprId, key: u32) -> bool {
-        if sc.in_trust || sc.defer_base != 0 { return false; }
-        let fid = match self.expr_res.get(&ExprId(key ^ (1 << 30))) {
-            Some(ExprRes::MethodCall { recv, func } | ExprRes::PushFStr { recv: Some(recv), push_fn: func, .. })
-                if *recv == id => *func,
-            _ => return false,
-        };
-        !sum.closes_slot(fid, 0) && !sum.stores_to_global(fid, 0)
+    pub(super) fn guard_update(&self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, target: ExprId, key: u32) -> bool {
+        !sc.in_trust && sc.defer_base == 0 && self.guard_call_update(arena, ExprId(key ^ (1 << 30)), target, sum)
     }
 
     // A named pointer may write the protected value while the guard remains

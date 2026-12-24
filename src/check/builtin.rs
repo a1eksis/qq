@@ -122,6 +122,30 @@ impl Checker<'_> {
         self.finish_rt_call(ctx, name, want, ret, eff, call)
     }
 
+    pub(super) fn builtin_effects(b: Builtin) -> Effects {
+        use RuntimeFn as R;
+        match b {
+            Builtin::Load | Builtin::Store | Builtin::MemZero | Builtin::MemCopy | Builtin::Rt(R::Sha256Block) => Effects::MEM,
+            Builtin::Rt(R::Alloc | R::Realloc | R::Free) => Effects::ALLOC.union(Effects::MEM),
+            Builtin::Rt(R::WriteFd | R::ReadFd | R::PreadFd | R::PwriteFd | R::RunProc | R::SysRandom) => Effects::IO.union(Effects::MEM),
+            Builtin::ReadDir | Builtin::RealPath => Effects::IO.union(Effects::ALLOC),
+            Builtin::Rt(R::PrintStr | R::EprintStr | R::PrintU | R::PrintI | R::PrintF | R::OpenFd | R::CloseFd
+                | R::FileSize | R::FileSync | R::SeekFd | R::Stat | R::FileExists | R::RemoveFile | R::Mkdir
+                | R::ChmodExec | R::PathKind | R::RemoveDir | R::Rename | R::ArgsLen | R::ClockNs | R::UnixMs
+                | R::GetPid | R::Exit | R::CpuCount) | Builtin::Arg | Builtin::Getenv => Effects::IO,
+            Builtin::Rt(R::AtomicLoad | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas
+                | R::ThreadSpawn | R::ThreadJoin | R::MutexLock | R::MutexUnlock | R::CondWait | R::CondSignal
+                | R::CondBroadcast) => Effects::SYNC.union(Effects::MEM),
+            Builtin::Rt(R::MutexNew | R::MutexFree | R::CondNew | R::CondFree) => Effects::ALLOC.union(Effects::SYNC).union(Effects::MEM),
+            Builtin::Rt(R::SleepNs) => Effects::SYNC,
+            Builtin::Rt(R::PollFds) => Effects::NET.union(Effects::MEM),
+            Builtin::Rt(R::TcpListen | R::TcpConnect | R::TcpLocalPort | R::TcpAccept | R::FdSetNonblock) => Effects::NET,
+            Builtin::AsmU32(_) => Effects::MMIO,
+            Builtin::Trap => Effects::PANIC,
+            _ => Effects::EMPTY,
+        }
+    }
+
     fn finish_rt_call(&mut self, ctx: &mut FnCtx, name: &str, want: &[TyId], ret: TyId, eff: Effects, call: &CallSite<'_>) -> TyId {
         ctx.used_effects = ctx.used_effects.union(eff);
         self.check_pos_args(ctx, name, want, call);

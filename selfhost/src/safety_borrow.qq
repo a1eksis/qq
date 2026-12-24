@@ -39,6 +39,37 @@ collect_ptr_borrows(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
    return
   else: return
 
+collect_deref_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
+ sm = sc.sm; ei = sm.einfo[id]
+ is_loc = sm.ctx.exprs[id].kind == EK_IDENT && safety_util.is_local_expr(sm, id)
+ if is_loc && ei.r1 < sc.is_param.len && sc.is_param[ei.r1] != 0:
+  collect_place_owners(sc, id, st, out); return
+ use direct = vec.new<uint>(); collect_ptr_borrows(sc, id, st, &direct)
+ ow = expr_owners(sc, id, st)
+ for i..ow.b.len: safety_util.push_u_uniq(out, ow.b[i])
+ for i..direct.len: safety_util.push_u_uniq(out, direct[i])
+ if direct.len == 0: collect_place_owners(sc, id, st, out)
+ elif safety_view.is_param_alias_expr(sc, st, id):
+  if is_loc { for e in st.pointers { if e.src == ei.r1: safety_util.push_u_uniq(out, e.own) } }
+  else: collect_place_owners(sc, id, st, out)
+
+clear_container_borrows(sc *SCtx, st *State, recv, fid uint):
+ if !safety_flags.is_std_clear_method(sc.sm, fid): return
+ sm = sc.sm
+ if sm.ctx.exprs[recv].kind != EK_IDENT || !safety_util.is_local_expr(sm, recv): return
+ v = sm.einfo[recv].r1
+ if v >= st.flags.len || (v < sc.is_param.len && sc.is_param[v] != 0): return
+ if v < st.inv_own.len && st.inv_own[v].own != NO: return
+ safety_field.forget_storage(st, v)
+ fl = st.flags[v]
+ st.flags[v] = fl & (~(FL_ALIAS | FL_PAL | FL_STORED | FL_EDGED))
+ if (fl & FL_EDGED) != 0:
+  state_clear_edges(&st.borrows, v); state_clear_edges(&st.arena, v); state_clear_edges(&st.glob_alias, v)
+ if st.pointers.len > 0:
+  w = 0
+  for i..st.pointers.len { if st.pointers[i].src != v { st.pointers[w] = st.pointers[i]; w++ } }
+  st.pointers.truncate(w)
+
 collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  sm = sc.sm; cur = id
  while cur != NO && cur < sm.ctx.exprs.len:
@@ -55,14 +86,12 @@ collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
   if rk == RK_GLOBAL { safety_util.push_u_uniq(out, safety_glob.global_owner(ei.r1)); return }
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if k==EK_FIELD: safety_pointer.pointer_roots(sc,st,cur,out)
-  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_ADDROF || k == EK_TRY: cur = ex.a
+  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE:
+   if sm.is_ptr(sm.einfo[ex.a].ty) { collect_deref_owners(sc, ex.a, st, out); return }
+   cur = ex.a
+  elif k == EK_ADDROF || k == EK_TRY: cur = ex.a
   elif k == EK_CAST: cur = ex.b
-  elif k == EK_DEREF:
-   b0 = out.len; ow = expr_owners(sc, ex.a, st)
-   for i..ow.b.len: safety_util.push_u_uniq(out, ow.b[i])
-   collect_ptr_borrows(sc, ex.a, st, out)
-   if out.len == b0 { cur = ex.a; continue }
-   return
+  elif k == EK_DEREF { collect_deref_owners(sc, ex.a, st, out); return }
   elif k == EK_CALL || k == EK_STRUCT || k == EK_ARRAY || k == EK_IF || k == EK_MATCH || k == EK_CATCH || k == EK_TRUST || k == EK_COALESCE:
    ow = expr_owners(sc, cur, st)
    for i..ow.b.len: safety_util.push_u_uniq(out, ow.b[i])
@@ -106,8 +135,11 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
  if recv != NO:
   if (fm & 1) != 0:
    if safety_flags.is_uninit_method(sc.sm, fid, "take") || safety_flags.is_uninit_method(sc.sm, fid, "take_live") || safety_flags.is_cell_method(sc.sm, fid, "get") || safety_flags.is_cell_method(sc.sm, fid, "replace") || safety_cursor.pure_cursor_recv(sc, recv, fid): collect_owners(sc, recv, st, out)
+   elif sm.is_ptr(sm.einfo[recv].ty): collect_deref_owners(sc, recv, st, &out.b)
    else: collect_place_owners(sc, recv, st, &out.b)
-  if (fa & 1) != 0: collect_place_owners(sc, recv, st, &out.a)
+  if (fa & 1) != 0:
+   if sm.is_ptr(sm.einfo[recv].ty): collect_deref_owners(sc, recv, st, &out.a)
+   else: collect_place_owners(sc, recv, st, &out.a)
  for ai..ex.ival:
   pi = safety_util.arg_to_param(sm, id, ai); av = sm.ctx.cargs[ex.d + ai].val
   bit = 1 << safety_store.slot(pi)

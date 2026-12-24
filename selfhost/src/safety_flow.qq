@@ -2,7 +2,7 @@
 import ast.*; import safety_util.*; import tys.*; import safety_sum.*
 
 empty_sum() SafetySum uses alloc mem:
- SafetySum{fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new() self_stores=safety_self_store.self_store_new() intra=safety_intra.intra_sum_new()}
+ SafetySum{fnptr_glob=map.u64_new() fnptr_env=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new() self_stores=safety_self_store.self_store_new() intra=safety_intra.intra_sum_new()}
 
 clear_sum(s *SafetySum):
  s.owning.clear(); s.non_copy.clear(); s.is_ar.clear(); s.has_ar.clear(); s.mut_self.clear()
@@ -14,7 +14,7 @@ clear_sum(s *SafetySum):
  s.stores_a.spans.clear(); s.stores_a.rows.clear()
  s.stores_only_a.spans.clear(); s.stores_only_a.rows.clear()
  s.indirect.spans.clear(); s.indirect.rows.clear()
- s.fnptr_glob.clear(); s.self_stores.clear(); s.intra.clear()
+ s.fnptr_glob.clear(); s.fnptr_env.clear(); s.self_stores.clear(); s.intra.clear()
  s.cap_flows.idx.clear(); s.cap_flows.meta.clear()
  s.cap_flows.wb.clear(); s.cap_flows.wa.clear(); s.cap_flows.ib.clear(); s.cap_flows.ia.clear()
  s.globals.clear(); s.has_any_ar = false
@@ -308,10 +308,11 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byt
    if fl.used_fp: uses_fp[fi] = 1
    rm = res.rm; ra = res.ra; rg = res.rg; rc = res.rc; rcp = res.rcp; rmp = res.rmp; ram = res.ram; rbm = res.rbm
    sd = rm != out.ret_b[fi] || ra != out.ret_a[fi] || rg != out.stores_global[fi] || rc != out.closes_arg[fi] || rcp != out.closes_ptr[fi] || rmp != out.mut_param[fi] || ram != out.arena_mut[fi] || rbm != out.backing_mut[fi]
-   if (fl.store_n!=0 || out.stores.has(fi)) && out.stores.update(fi,fl.store[..fl.store_n]): sd=true
-   if (fl.store_an!=0 || out.stores_a.has(fi)) && out.stores_a.update(fi,fl.store_a[..fl.store_an]): sd=true
+   st_chg = (fl.store_n!=0 || out.stores.has(fi)) && out.stores.update(fi,fl.store[..fl.store_n])
+   sta_chg = (fl.store_an!=0 || out.stores_a.has(fi)) && out.stores_a.update(fi,fl.store_a[..fl.store_an])
+   if st_chg || sta_chg: sd=true
    if sd:
-    if rg != out.stores_global[fi] && fi < fpc.in_fp.len && fpc.in_fp[fi] != 0: fp_sg_chg = true
+    if (rg != out.stores_global[fi] || st_chg || sta_chg) && fi < fpc.in_fp.len && (fpc.in_fp[fi] != 0): fp_sg_chg = true
     out.ret_b[fi] = rm; out.ret_a[fi] = ra; out.stores_global[fi] = rg; out.closes_arg[fi] = rc; out.closes_ptr[fi] = rcp; out.mut_param[fi] = rmp; out.arena_mut[fi] = ram; out.backing_mut[fi]=rbm
     (*fl.any_m)[fi] = rm | ra | rg | rc | rmp | ram | rbm
     ch = true

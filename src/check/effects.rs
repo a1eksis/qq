@@ -50,7 +50,7 @@ impl Checker<'_> {
 
     // A locally supplied callback pays only for its own invocations, never for
     // independent cleanup or another callback passed to the same adapter.
-    fn forwarded_effects(&self, caller: Option<FnId>, callee: usize) -> Effects {
+    pub(super) fn forwarded_effects(&self, caller: Option<FnId>, callee: usize) -> Effects {
         let Some(mut effects) = self.type_only.get(&callee).copied() else { return Effects::EMPTY };
         if self.owned.invoked.is_empty() { return effects; }
         let Some(args) = self.fn_type_subst.get(&FnId(callee as u32)) else { return effects };
@@ -171,11 +171,17 @@ impl Checker<'_> {
             let from_mod = self.fns[caller.0 as usize].module;
             if self.is_foreign_std_field_target(arena, from_mod, recv) {
                 self.fns[caller.0 as usize].inferred_effects = self.fns[caller.0 as usize].inferred_effects.union(Effects::MEM);
+                self.std_recv_mem_sites.entry(caller.0 as usize).or_insert(recv);
             }
         } else if let Some(gi) = sc.cur_global {
-            let g = &self.globals[gi];
-            if self.is_foreign_std_field_target(arena, g.module, recv) {
-                self.diags.error("E105", g.span, format!("global '{}' initializer performs disallowed effect(s): mem", g.name));
+            let (gmod, gspan, gname, ginit) = {
+                let g = &self.globals[gi];
+                (g.module, g.span, g.name.clone(), g.init)
+            };
+            if self.is_foreign_std_field_target(arena, gmod, recv) {
+                let origin = ginit.and_then(|e| self.blame_std_recv_in_expr(arena, gmod, e, recv));
+                self.diags.error("E105", gspan, format!("global '{gname}' initializer performs disallowed effect(s): mem"));
+                self.diags.items.last_mut().unwrap().origin = origin;
             }
         }
     }
@@ -216,6 +222,18 @@ impl Checker<'_> {
         if !prev_mem.is_empty() && self.fns.iter().zip(prev_mem).any(|(f, had)| !had && f.inferred_effects.0 & Effects::MEM.0 != 0) {
             for gi in 0..self.globals.len() { self.check_global_init(arena, ctx, gi, true); }
         }
+        for i in 0..self.diags.items.len() {
+            if let Some(orig) = &self.diags.items[i].origin
+                && orig.reason.is_empty()
+                && let Some(tag) = orig.chain.first().and_then(|s| s.strip_prefix("#glob:"))
+                && let Some((gis, bs)) = tag.split_once(':')
+                && let (Ok(gi), Ok(bits)) = (gis.parse::<usize>(), bs.parse::<u16>())
+                && let Some(init) = self.globals[gi].init
+            {
+                let mi = self.globals[gi].module;
+                self.diags.items[i].origin = self.blame_global_effect(arena, mi, init, Effects(bits));
+            }
+        }
         // A closure may acquire effects through calls or implicit cleanup.
         let calls = self.closure_bounds.calls(&self.fns, |id| self.fn_captures.contains_key(&id));
         if !calls.is_empty() {
@@ -238,12 +256,14 @@ impl Checker<'_> {
             if forbidden.is_empty() { continue; }
             let f = &self.fns[id.0 as usize];
             let miss = Effects(f.inferred_effects.0 & forbidden.0);
-            if !miss.is_empty() { invalid.push((f.span, miss)); }
+            if !miss.is_empty() { invalid.push((f.span, miss, id)); }
         }
-        invalid.sort_unstable_by_key(|(span, miss)| (span.file, span.start, miss.0));
-        invalid.dedup();
-        for (span, miss) in invalid {
+        invalid.sort_unstable_by_key(|(span, miss, id)| (span.file, span.start, miss.0, id.0));
+        invalid.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        for (span, miss, id) in invalid {
+            let origin = self.blame_fn_effect(arena, id.0 as usize, miss);
             self.diags.error("E105", span, format!("closure performs undeclared effect(s): {}", miss.format()));
+            self.diags.items.last_mut().unwrap().origin = origin;
         }
         for (fid, ..) in &self.fn_bodies {
             let fi = fid.0 as usize;
@@ -254,18 +274,22 @@ impl Checker<'_> {
                 let effects = missing.format();
                 let needs_mem = missing.0 & Effects::MEM.0 != 0;
                 let (hint, site) = if needs_mem { self.len_hint(fi) } else { ("", None) };
+                let origin = self.blame_fn_effect_with_len(arena, fi, missing, site);
                 let name = f.display_name(&self.types);
                 let suffix = f.name.find('$').map_or("", |i| &f.name[i..]);
                 let name = name.strip_suffix(suffix).unwrap_or(&name);
                 let msg = format!("function '{name}' performs undeclared effect(s): {effects}{hint}");
                 if needs_mem {
                     self.diags.error("E105", f.span, msg);
-                    self.diags.items.last_mut().unwrap().mutation = site;
+                    let d = self.diags.items.last_mut().unwrap();
+                    d.mutation = site;
+                    d.origin = origin;
                     continue;
                 }
                 let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();
                 let prefix = if start == at { " uses " } else { " " };
                 super::sigs::emit_insert(self.sm, self.diags, "E105", f.span, msg, at, &format!("{prefix}{effects}"));
+                self.diags.items.last_mut().unwrap().origin = origin;
             }
         }
         // A generic implementation can acquire effects through implicit cleanup.

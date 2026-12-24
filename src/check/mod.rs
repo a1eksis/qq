@@ -11,6 +11,7 @@ mod destruction;
 mod drop_borrow;
 mod drop_fresh;
 mod drop_projection;
+mod eff_blame;
 mod effects;
 mod erased;
 mod erased_lower;

@@ -396,13 +396,13 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
    if rk == RK_LOCAL:
     r1=ei.r1; ty=ei.ty; keep=if derefed: safety_field.storage_info(st,r1) else: Storage{}
     expand=derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty))
-    keep_guard=if sc.dl.guard_ptrs.len>0: safety_pointee.write_guard(sc,st,target,cur,r1,key) else: NO
-    if (derefed && expand && st.borrows.len>0 && safety_split.row_storage(sc,ty)) || (ty!=NO && sm.tys[ty].kind==K_CLOSURE): view_slot=true
+    keep_guard=if sc.dl.guard_ptrs.len>0: safety_pointee.write_guard(sc,st,target,r1,key,derefed) else: NO
+    if (derefed && expand && st.borrows.len>0 && (safety_split.row_storage(sc,ty) || safety_pointer.shared_view_slice(sc,ty))) || (ty!=NO && sm.tys[ty].kind==K_CLOSURE): view_slot=true
     invalidate_vid_deep(sc,st,r1,expand,key,fi,ln,col,via,projection,index,keep_guard,view_slot)
     if keep.isolated: st.independent.push(keep)
    elif ex.s!="_": safety_rows.invalidate(sc,st,NO,fi,ln,col)
    return
-  if k == EK_DEREF { derefed = true; cur = ex.a }
+  if k == EK_DEREF || (k == EK_SLICE && view_slot) { derefed = true; cur = ex.a }
   elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { derefed = true }; cur = ex.a }
   elif k == EK_INDEX:
    bt = sm.einfo[ex.a].ty; bk = sm.tys[bt].kind
@@ -418,7 +418,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
     if contains_mut_ptr0(sm,sm.einfo[item].ty): invalidate_target(sc,st,item,key,fi,ln,col)
    return
   else:
-   safety_pointee.invalidate_computed(sc,st,cur,key,via,store,fi,ln,col)
+   safety_pointee.invalidate_computed(sc,st,cur,target,key,via,store,fi,ln,col)
    return
 
 invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:

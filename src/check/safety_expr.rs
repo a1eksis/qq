@@ -299,7 +299,7 @@ impl Checker<'_> {
         let track = match dispatch {
             Some(ExprRes::IfaceCall { .. }) => true,
             Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => wide || !sum.fn_stores_arg[f.0 as usize].is_empty(),
-            _ => args.len() > 1 && self.is_ty(callee, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. })),
+            _ => self.is_ty(callee, |t| matches!(t, Ty::Closure { .. }) || (args.len() > 1 && matches!(t, Ty::FnPtr { .. }))),
         };
         // Only rows after self can pass its inputs to another argument.
         let extra_recv = match res.as_ref() {
@@ -363,6 +363,7 @@ impl Checker<'_> {
                     self.arm_call(arena, *recv, id, sc, st);
                     let views = self.writes_view_record(sum, st, *recv) || self.writes_view_storage(sum, st, *recv);
                     self.invalidate_via(arena, sum, sc, st, (*recv, None, views), key, span);
+                    self.clear_container_borrows(arena, *recv, *func, sc, st);
                     if sum.arena_mutates_slot(*func, 0) || self.in_ar_place(arena, &sum.is_ar, *recv) { self.invalidate_target_arena(arena, sum, sc, st, *recv, span); }
                     else if sum.fn_backing_mut[func.0 as usize] & 1 != 0 { self.invalidate_storage(arena, sum, sc, st, *recv, span); }
                 }
@@ -482,7 +483,8 @@ impl Checker<'_> {
             let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
             if ms && !sum.closes_slot(func, pi + 1) { self.arm_call(arena, pl, id, sc, st); }
             if !is_ptr { self.mutate_wrapper(arena, pl, func, pi, key, span, sum, sc, st); }
-            let views = is_ptr && (self.writes_view_record(sum, st, a.value) || self.writes_view_storage(sum, st, a.value));
+            let views = (is_ptr && (self.writes_view_record(sum, st, a.value) || self.writes_view_storage(sum, st, a.value)))
+                || self.shared_view_slice(sum, pt);
             self.invalidate_via(arena, sum, sc, st, (pl, Some(pt), views), key, span);
             if ms && !st.retained.is_empty() && (pi >= 63 || sum.fn_backing_mut[func.0 as usize] & (1 << (pi + 1)) != 0) { self.invalidate_incoming(pl, key, span, sc, st, sum); }
             if sum.arena_mutates_slot(func, pi + 1) || (ms && self.in_ar_place(arena, &sum.is_ar, pl)) {

@@ -20,28 +20,32 @@ bind_guard(sc *SCtx, v, id uint) uses alloc:
  sc.dl.guard_ptrs.push(GuardPtr{v owner})
 
 // Mutating the protected pointee preserves its guard, not sibling views.
-_guard_update(sc *SCtx,id,key uint) bool:
+_guard_update(sc *SCtx,target,key uint) bool:
  sm=sc.sm; call=key^(1<<30)
  if sc.in_trust || sc.defer_base!=0 || call>=sm.ctx.exprs.len: return false
  e=sm.ctx.exprs[call]
  if e.kind!=EK_CALL: return false
  ci=sm.einfo[e.a]
- if ci.rk!=RK_METHOD || ci.r2!=0 || sm.ctx.exprs[e.a].a!=id: return false
- fid=ci.r1
- !sc.sum.closes_slot(fid,0) && !sc.sum.stores_to_global(fid,0)
+ if ci.rk==RK_METHOD && ci.r2==0 && sm.ctx.exprs[e.a].a==target: return !sc.sum.closes_slot(ci.r1,0) && !sc.sum.stores_to_global(ci.r1,0)
+ if !(ci.rk in RK_FN,RK_METHOD): return false
+ for ai..e.ival:
+  pl=safety_util.unwrap_addr(sm.ctx,sm.ctx.cargs[e.d+ai].val)
+  pi=safety_util.arg_to_param(sm,call,ai)
+  if pl==target && !sc.sum.closes_slot(ci.r1,pi+1) && !sc.sum.stores_to_global(ci.r1,pi+1): return true
+ false
 
-inline_writer(sc *SCtx,st *State,id,key,via uint,store bool) (uint,uint) uses alloc:
- if store || _guard_update(sc,id,key): return (safety_defer.guard_receiver(sc.sm,id),NO)
+inline_writer(sc *SCtx,st *State,id,orig,key,via uint,store bool) (uint,uint) uses alloc:
+ if store || _guard_update(sc,orig,key):
+  g=safety_defer.guard_receiver(sc.sm,id); if g!=NO: return (g,NO)
  if sc.sm.ctx.exprs[id].kind==EK_SLICE: return (NO,safety_split.inline_slice(sc,st,id,key,via))
  (safety_index.offset_local(sc.sm,id,via),NO)
 
 // This fact only exempts the guard. The pointer and its siblings retain
 // their ordinary borrow edges, including invalidation by close or mutation.
-write_guard(sc *SCtx, st *State, target, cur, v, key uint) uint:
+write_guard(sc *SCtx, st *State, target, v, key uint, derefed bool) uint:
  if sc.in_trust || sc.defer_base != 0: return NO
- e = sc.sm.ctx.exprs[target]
- direct=key==(target|(1<<30)) && e.kind==EK_DEREF && e.a==cur
- if !direct && !_guard_update(sc,cur,key): return NO
+ direct=key==(target|(1<<30)) && derefed
+ if !direct && !_guard_update(sc,target,key): return NO
  for i..sc.dl.guard_ptrs.len:
   pair = sc.dl.guard_ptrs[i]
   if pair.ptr != v: continue
@@ -288,9 +292,9 @@ is_wrapper_recv(sm *Sema, id uint) bool uses alloc:
  inner=if ty!=NO && sm.is_ptr(ty): sm.tys[ty].a else: ty
  is_wrapper_target(sm,inner) && sm.vec_buf_elem(inner)==NO
 
-pkg invalidate_computed(sc *SCtx,st *State,id,key,via uint,store bool,fi,ln,col uint) uses alloc mem io:
+pkg invalidate_computed(sc *SCtx,st *State,id,orig,key,via uint,store bool,fi,ln,col uint) uses alloc mem io:
  if sc.sm.ctx.exprs[id].kind == EK_LAMBDA && sc.sm.einfo[id].rk == RK_CLOSURE { lambda.invalidate_lambda_target(sc, id, key, fi, ln, col, st); return }
- guard,slice_id=inline_writer(sc,st,id,key,via,store)
+ guard,slice_id=inline_writer(sc,st,id,orig,key,via,store)
  safety_rows.invalidate(sc,st,NO,fi,ln,col)
  root=safety_split.returned_storage(sc,id)
  if root!=NO:
@@ -445,14 +449,16 @@ _collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc
   ea=ex.a; eb=ex.b; ec=ex.c; _collect_wrapper(sc,st,ea,through,roots)
   for i..ec { ca=ctx.carms[eb+i]; _wrap_tail(sc,st,ca.b_s,ca.b_n,through,roots) }
   return
+ if k==EK_LAMBDA && sm.einfo[id].rk==RK_CLOSURE:
+  use mb=vec.new<uint>(); use ma=vec.new<uint>()
+  lambda.closure_mut_owners(sc,id,st,&mb,&ma)
+  for v in mb: _push_tgt(st,through,v)
+  return
  r=local_root_vid(sm,id)
  if r!=NO { push_direct_borrows(st,r,through); _push_tgt(st,roots,r); return }
  use tgts=vec.new<uint>(); _=safety_index.indirect_store_targets(sc,st,id,&tgts)
- if tgts.len>0:
-  for v in tgts { _push_tgt(st,through,v); push_direct_borrows(st,v,through) }
- else:
-  use ow=safety_borrow.expr_owners(sc,id,st)
-  for v in ow.b: _push_tgt(st,through,v)
+ if tgts.len>0 { for v in tgts { _push_tgt(st,through,v); push_direct_borrows(st,v,through) } }
+ else { use ow=safety_borrow.expr_owners(sc,id,st); for v in ow.b: _push_tgt(st,through,v) }
 
 add_flat_other(sc *SCtx, st *State, vid, oidx uint, skip uint=NO, ao bool=false) uses alloc:
  if vid>=st.flags.len: return

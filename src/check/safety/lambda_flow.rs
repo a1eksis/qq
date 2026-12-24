@@ -20,7 +20,7 @@ impl Checker<'_> {
         match self.expr_res.get(&id) {
             Some(ExprRes::SelfField(..)) => return 1,
             Some(ExprRes::WithField(wn, ..) | ExprRes::Local(wn)) => return fl.env.get(wn).map_or(0, |v| v.0 | v.1),
-            Some(ExprRes::Capture(ci, _)) if fl.in_lambda => return fl.cap_env.get(*ci).map_or(0, |v| v.0 | v.1),
+            Some(ExprRes::Capture(ci, _)) => return if fl.in_lambda { fl.cap_env.get(*ci).map_or(0, |v| v.0 | v.1) } else { 2 },
             _ => {}
         }
         if let Some(p) = self.projected_pointer(arena, id, fl) { return self.place_mask(arena, p, fl); }
@@ -123,7 +123,7 @@ impl Checker<'_> {
             match self.expr_res.get(&id) {
                 Some(ExprRes::Global(_)) => return true,
                 Some(ExprRes::Capture(ci, _)) => {
-                    return if fl.in_lambda { fl.cap_glob.get(*ci).copied().unwrap_or(false) } else { true };
+                    return fl.in_lambda && fl.cap_glob.get(*ci).copied().unwrap_or(false);
                 }
                 Some(ExprRes::Local(n) | ExprRes::WithField(n, ..)) => return fl.glob_locals.contains(n),
                 _ => {}
@@ -255,6 +255,13 @@ impl Checker<'_> {
                 }
                 Some(ExprRes::EnumConstruct(..)) => for a in args { self.collect_flow_refs(arena, a.value, fl, out, d + 1); },
                 _ => {}
+            },
+            Expr::Lambda { .. } => if let Some(ExprRes::Closure { captures, .. }) = self.expr_res.get(&id) {
+                for (cn, oci, is_s) in captures {
+                    if let Some(oc) = *oci && fl.in_lambda { push(out, &format!("__cap_{oc}")); }
+                    else if *is_s { push(out, "self"); }
+                    else { push(out, cn); }
+                }
             },
             _ => {}
         }
@@ -411,12 +418,19 @@ impl Checker<'_> {
     pub(in super::super) fn propagate_call_store_flow(&self, arena: &Arena, dst_expr: ExprId, val: (u64, u64), fl: &mut FlowCtx<'_>) {
         if val == (0, 0) { return; }
         let mut targets = Vec::new();
-        if self.is_ty(dst_expr, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) {
+        let is_clos = self.is_ty(dst_expr, |t| matches!(t, Ty::Closure { .. }));
+        if is_clos || self.is_ty(dst_expr, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) {
             self.collect_flow_refs(arena, dst_expr, fl, &mut targets, 0);
         } else {
             self.flow_place_locals(arena, dst_expr, fl, &mut targets);
         }
-        for t in targets { Self::update_flow_target(fl, &t, val, false, &[]); }
+        for t in targets {
+            if is_clos && let Some(&(tb, ta)) = fl.env.get(&t) {
+                let mut d = tb | ta;
+                while d != 0 { let i = d.trailing_zeros() as usize; d &= d - 1; fl.store[i] |= val.0; fl.store_a[i] |= val.1; }
+            }
+            Self::update_flow_target(fl, &t, val, false, &[]);
+        }
     }
 
     pub(in super::super) fn lambda_flow(&self, arena: &Arena, id: ExprId, body: &[StmtId], fl: &mut FlowCtx<'_>) -> (u64, u64) {
@@ -433,7 +447,7 @@ impl Checker<'_> {
         }
         let mut sub = FlowCtx {
             rb: fl.rb, ra: fl.ra, sm: fl.sm, sm_a: fl.sm_a, sg: fl.sg, cl: fl.cl, clp: fl.clp, mp: fl.mp, am: fl.am, bm: fl.bm,
-            is_ar: fl.is_ar, has_ar: fl.has_ar, fg: fl.fg,
+            is_ar: fl.is_ar, has_ar: fl.has_ar, fg: fl.fg, fe: fl.fe,
             env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
             cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn],
             record: None, ret_ty: self.fns[thunk.0 as usize].ret, addr_caps: 0, cap_mut: 0, in_lambda: true,

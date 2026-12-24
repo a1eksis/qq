@@ -696,4 +696,44 @@ bad(s Sink) uses state:
 """,
         selfhost_strict=True,
     ),
+    Case(
+        "e105_origin_imported_field_chain", "cap", "check", "err:E105",
+        """import std/json
+_advance(s str) uint:
+ p = json.parser(s)
+ p.pos = 1
+ p.pos
+main() int:
+ n = _advance("{}")
+ if n == 1: 0 else: 1
+""",
+        must_contain=(
+            "writing field 'pos' of protected std struct 'json.Parser' requires mem (via main -> _advance)",
+        ),
+        selfhost_strict=True,
+    ),
+    Case(
+        "e105_origin_nested_std_recv_method", "cap", "check", "err:E105",
+        """import std/http
+main() uses io alloc net:
+ srv = http.serve_listen("127.0.0.1", 0) !_: return
+ _ = srv.ln.set_nonblock(true) !_: return
+ srv.close()
+""",
+        must_contain=(
+            "calling 'set_nonblock' on field 'ln' of protected std struct 'http.Server' requires mem",
+        ),
+        selfhost_strict=True,
+    ),
+    Case(
+        "e105_origin_3hop_io_chain", "cap", "check", "err:E105",
+        """import std/io
+_c(): io.println("hi")
+_b(): _c()
+_a(): _b()
+main(): _a()
+""",
+        must_contain=("calling 'io.println' requires io (via main -> _a -> _b -> _c)",),
+        selfhost_strict=True,
+    ),
 ]

@@ -393,8 +393,33 @@ forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
         assert reset["mutation"] == {"file": "main.qq", "line": 16, "col": 2} and ".clear()" in reset["msg"], reset
         assert shrink["mutation"] == {"file": "main.qq", "line": 13, "col": 22} and ".truncate()" in shrink["msg"], shrink
         assert "mutation" not in other and other["msg"].endswith(": mem"), other
+        assert other["origin"] == {"file": "main.qq", "line": 23, "col": 4, "reason": "unsafe cast requires mem", "chain": ["unrelated"]}, other
         _, notes = run("check", exe=exe, code=1)
-        assert notes.count(b"note:") == 3 and b"main.qq:12:2: note: protected length access" in notes, notes
+        assert notes.count(b"note:") == 4 and b"main.qq:12:2: note: protected length access" in notes, notes
+        assert b"main.qq:23:4: note: unsafe cast requires mem" in notes, notes
+    # F-057: E105 causal provenance (chain + leaf trigger) and best-effort cost/ownership on E105.
+    main.write_text('import std/json\n_advance(s str) uint:\n p=json.parser(s)\n p.pos=1\n p.pos\nmain() int:\n n=_advance("{}")\n if n==1: 0 else: 1\n')
+    for exe in filter(None, (qq, seed)):
+        err, = run("check", "--json", exe=exe, code=1)["errors"]
+        assert err["code"] == "E105" and err["line"] == 6, err
+        assert err["origin"] == {"file": "main.qq", "line": 4, "col": 2, "reason": "writing field 'pos' of protected std struct 'json.Parser' requires mem", "chain": ["main", "_advance"]}, err
+        _, notes = run("check", exe=exe, code=1)
+        assert b"main.qq:4:2: note: writing field 'pos' of protected std struct 'json.Parser' requires mem (via main -> _advance)" in notes, notes
+        compact, cerr = run("check", "--compact", exe=exe, code=1)
+        assert not cerr and b"main.qq:6:1 E105 function 'main' performs undeclared effect(s): mem (origin at 4:2)" in compact, (compact, cerr)
+    cost_e105 = run("cost", "--json", code=1)
+    assert not cost_e105["ok"] and cost_e105["errors"][0]["code"] == "E105", cost_e105
+    cost_fns = {f["name"]: f for f in cost_e105["functions"]}
+    assert "mem" in cost_fns["main._advance"]["inferred_effects"] and "mem" in cost_fns["main.main"]["inferred_effects"], cost_fns
+    own_e105 = run("ownership", "main", "--full", "--json", code=0)
+    assert own_e105["ok"] and own_e105["effect_errors"] == 1 and "mem" in own_e105["inferred_effects"], own_e105
+    with session(qq, cwd, main.name) as query:
+        assert same(query, "c", "cost", "cost --fn _advance", "ownership main --full") == own_e105
+    # T07/r01: nested std struct field method call points directly to the offending receiver method.
+    main.write_text('import std/http\nmain() uses io alloc net:\n srv=http.serve_listen("127.0.0.1",0) !_: return\n _=srv.ln.set_nonblock(true) !_: return\n srv.close()\n')
+    for exe in filter(None, (qq, seed)):
+        err, = run("check", "--json", exe=exe, code=1)["errors"]
+        assert err["code"] == "E105" and err["origin"] == {"file": "main.qq", "line": 4, "col": 4, "reason": "calling 'set_nonblock' on field 'ln' of protected std struct 'http.Server' requires mem", "chain": ["main"]}, err
     d = report('f() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n', 1)
     assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E130", d
     assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 4, "col": 2}

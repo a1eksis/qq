@@ -186,10 +186,10 @@ impl Checker<'_> {
                     let dm = fl.direct.get(n).copied().unwrap_or(0);
                     if wrap { dm | fl.env.get(n).map_or(0, |v| v.0) } else { dm }
                 }
-                Some(ExprRes::Capture(ci, _)) if fl.in_lambda => {
+                Some(ExprRes::Capture(ci, _)) => if fl.in_lambda {
                     let dm = fl.cap_dir.get(*ci).copied().unwrap_or(0);
                     if wrap { dm | fl.cap_env.get(*ci).map_or(0, |v| v.0) } else { dm }
-                }
+                } else { 2 },
                 _ => 0,
             },
             Expr::Coalesce { lhs, rhs } => self.direct_mask_ext(arena, *lhs, fl, wrap, d + 1) | self.direct_mask_ext(arena, *rhs, fl, wrap, d + 1),
@@ -434,13 +434,13 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_fnptr_call(&mut self, arena: &Arena, id: ExprId, callee: ExprId, ct: TyId, args: &[CallArg], arg_escs: &[bool], arg_owns: &[OwnerPair], any_esc: bool, recv_esc: bool, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
-        if matches!(self.types.get(ct), Ty::Closure { .. }) {
-            self.invalidate_closure_call(arena, callee, sum, sc, st, key, span);
-        }
+        let is_clos = matches!(self.types.get(ct), Ty::Closure { .. });
+        if is_clos { self.invalidate_closure_call(arena, callee, sum, sc, st, key, span); }
         let (gm, stores) = (sum.fnptr_glob.get(&ct).copied().unwrap_or(u64::MAX), sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice));
+        let env_row = if is_clos { stores.first().copied().unwrap_or(0) } else { 0 };
         for (ai, a) in args.iter().enumerate() {
             let at = self.expr_ty[a.value.0 as usize];
-            self.check_indirect_temp_owner_view(arena, id, a.value, ai, if matches!(self.types.get(ct), Ty::Closure { .. }) { 63 } else { 64 }, gm, stores, sum, sc);
+            self.check_indirect_temp_owner_view(arena, id, a.value, ai, if is_clos { 63 } else { 64 }, gm, stores, sum, sc);
             if at != NO_TY && !sum.is_owning_ty(&self.types, at) && ty_has_mut_owning_ptr(&self.types, sum, at, &mut Vec::new()) {
                 self.close_target(arena, id, a.value, span, sum, sc, st, "close");
             } else if at != NO_TY && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
@@ -449,9 +449,14 @@ impl Checker<'_> {
                 self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
             if any_esc && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
-            if arg_escs[ai] && (self.is_escape_expr_ty(a.value) || self.named_array_arg(a.value, callee, None, ai))
-                && (ai >= 63 || gm & (1u64 << (ai + 1)) != 0) {
+            let esc_arg = arg_escs[ai] && (self.is_escape_expr_ty(a.value) || self.named_array_arg(a.value, callee, None, ai));
+            if esc_arg && (ai >= 63 || gm & (1u64 << (ai + 1)) != 0) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into function pointer call (may store in a global)".into());
+            }
+            if is_clos && (ai >= 63 || env_row & (1u64 << (ai + 1)) != 0) {
+                if esc_arg { self.taint_escape_arg(arena, callee, span, sum, sc, st); }
+                self.check_temporary_view(arena, a.value, sum, sc);
+                if let Some(own) = arg_owns.get(ai) { self.retain_wrapper(arena, callee, own, sum, sc, st); }
             }
         }
         self.invalidate_globals(sc, st, sum.globals.fnptr_mut_mask(ct), None, key, span);

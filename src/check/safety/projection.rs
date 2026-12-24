@@ -318,10 +318,9 @@ impl Checker<'_> {
                 self.collect_wrapper_targets(arena, *inner, sum, sc, st, through, roots);
                 for a in arms { tail(&a.body, through, roots); }
             }
-            _ => if let Some(r) = self.local_root_vid(arena, id, sc) {
-                Self::push_direct_borrows(st, r, through);
-                Self::push_target(roots, r);
-            } else {
+            Expr::Lambda { .. } => { self.collect_lambda_wrapper(id, sum, sc, st, through); }
+            _ => if let Some(r) = self.local_root_vid(arena, id, sc) { Self::push_direct_borrows(st, r, through); Self::push_target(roots, r); }
+            else {
                 let (tgts, _) = self.indirect_store_targets(arena, id, sum, sc, st);
                 if !tgts.is_empty() {
                     for v in tgts { Self::push_target(through, v); Self::push_direct_borrows(st, v, through); }

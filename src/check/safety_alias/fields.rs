@@ -321,7 +321,9 @@ impl Checker<'_> {
         let (field, view) = match *arena.get_expr(id).0 {
             Expr::Index { base, .. } if receiver => (base, true),
             _ if receiver => self.scalar_storage(id).then_some((id, true))?,
-            Expr::Slice { base, .. } => (base, true),
+            Expr::Slice { base, .. } => {
+                if let Some(src) = self.storage_view(arena, sum, base) { (src, true) } else { (base, true) }
+            }
             Expr::AddrOf(place) => (place, false),
             Expr::Call { .. } => (self.storage_view(arena, sum, id)?, true),
             _ => (id, true), // Implicit array-to-slice conversion.
@@ -381,9 +383,9 @@ impl Checker<'_> {
     // Preserve the actual inline writer's interval. A disjoint argument cannot
     // stand in for it, since another live view may overlap only the writer.
     pub(in super::super) fn computed_writer(&self, arena: &Arena, sum: &SafetySummaries, sc: &SCtx, st: &State, key: u32,
-        (id, via, store): (ExprId, Option<TyId>, bool)) -> Option<Writer> {
-        if store || self.guard_update(sc, sum, id, key) {
-            return self.guard_receiver(sc, id).map(|v| Writer::Local(v, None));
+        (id, orig, via, store): (ExprId, ExprId, Option<TyId>, bool)) -> Option<Writer> {
+        if (store || self.guard_update(arena, sc, sum, orig, key)) && let Some(v) = self.guard_receiver(sc, id) {
+            return Some(Writer::Local(v, None));
         }
         if !matches!(arena.get_expr(id).0, Expr::Slice { .. }) {
             return self.offset_local(arena, sc, id, via).map(|v| Writer::Local(v, None));

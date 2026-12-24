@@ -8,7 +8,7 @@ use super::*;
 
 pub(super) struct FlowCtx<'a> {
     pub rb: FlowInputs<'a>, pub ra: &'a [u64], pub sm: &'a [Box<[u64]>], pub sm_a: &'a [Box<[u64]>], pub sg: &'a [u64], pub cl: &'a [u64], pub clp: &'a [u64], pub mp: &'a [u64], pub am: &'a [u64], pub bm: &'a [u64],
-    pub is_ar: &'a [bool], pub has_ar: &'a [bool], pub fg: &'a FxMap<TyId, u64>,
+    pub is_ar: &'a [bool], pub has_ar: &'a [bool], pub fg: &'a FxMap<TyId, u64>, pub fe: &'a FxMap<TyId, u64>,
     pub record: Option<StmtId>, pub ret_ty: TyId,
     pub env: FxMap<String, (u64, u64)>, pub direct: FxMap<String, u64>, pub pts: FxMap<String, FxSet<String>>, pub glob_locals: FxSet<String>, pub field_ptrs: FxSet<String>, pub interior_ptrs: FxSet<String>, pub non_interior_ptrs: FxSet<String>,
     pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub cap_write_b: Vec<u64>, pub cap_write_a: Vec<u64>,
@@ -29,13 +29,8 @@ fn expand_store(store: &mut StoreMat, mut d: u64, vm: u64) {
 impl FlowCtx<'_> {
     fn cleanup_input(&mut self, method: FnId, mask: u64) {
         if mask == 0 { return; }
-        let i = method.0 as usize;
-        self.rb.observe(i);
-        if self.clp[i] & 1 != 0 {
-            self.ret_close |= mask;
-            self.close_p |= mask;
-            self.mut_p |= mask;
-        }
+        let i = method.0 as usize; self.rb.observe(i);
+        if self.clp[i] & 1 != 0 { self.ret_close |= mask; self.close_p |= mask; self.mut_p |= mask; }
     }
 }
 
@@ -252,7 +247,7 @@ impl Checker<'_> {
                 Some(ExprRes::Local(_)) => fl.env.get(n).copied().unwrap_or((0, 0)),
                 Some(ExprRes::SelfField(..)) => (1, 0),
                 Some(ExprRes::WithField(wn, ..)) => fl.env.get(wn).copied().unwrap_or((0, 0)),
-                Some(ExprRes::Capture(ci, _)) if fl.in_lambda => fl.cap_env.get(*ci).copied().unwrap_or((0, 0)),
+                Some(ExprRes::Capture(ci, _)) => if fl.in_lambda { fl.cap_env.get(*ci).copied().unwrap_or((0, 0)) } else { (2, 0) },
                 _ => (0, 0),
             },
             Expr::Lambda { body, .. } => self.lambda_flow(arena, id, body, fl),
@@ -384,7 +379,8 @@ impl Checker<'_> {
                     let external = matches!(resolved, Some(ExprRes::ExternFn(_)));
                     let gm = if external { Some(u64::MAX) }
                         else if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) { Some(fl.rb.global_mask(fl.fg, ct)) } else { None };
-                    let (mut all, mut g) = (0u64, 0u64);
+                    let em = if cm_u != 0 { fl.rb.global_mask(fl.fe, ct) } else { 0 };
+                    let (mut all, mut g, mut env_in) = (0u64, 0u64, 0u64);
                     let indirect = gm.is_some() && !external;
                     for (ai, a) in args.iter().enumerate() {
                         let am = self.expr_flow(arena, a.value, fl);
@@ -392,11 +388,13 @@ impl Checker<'_> {
                         if !self.is_escape_expr_ty(a.value) { continue; }
                         all |= au;
                         if let Some(m) = gm && (ai >= 63 || m & (1u64 << (ai + 1)) != 0) { g |= au; }
+                        if cm_u != 0 && (ai >= 63 || em & (1u64 << (ai + 1)) != 0) { env_in |= au; }
                         // An unknown callback can close a forwarded pointer to an owner.
                         if indirect && au != 0 && self.flow_owner_ptr(a.value, fl) {
                             self.flow_close_arg(arena, id, a.value, fl, false);
                         }
                     }
+                    if env_in != 0 { expand_store(&mut fl.store, cm_u, env_in); if self.is_global_flow(arena, *callee, fl) { g |= env_in; } }
                     if gm.is_some() { fl.mut_p |= all | cm_u; if !fl.in_arena_trust { fl.ar_m |= all | cm_u; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_send_expr_ty(id) { 0 } else if self.is_escape_expr_ty(id) { all | cm_u } else { all }, 0) } else { (0, 0) }
                 }
             },

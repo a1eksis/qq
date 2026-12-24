@@ -322,7 +322,7 @@ impl Checker<'_> {
         let span = arena.get_stmt(sid).1;
         let unknown = |checker: &mut Self, sc: &mut SCtx| {
             if !sc.in_trust {
-                checker.emit_e123(sc, target, span, "owning replacement requires a definitely live destination".into());
+                checker.emit_e123(sc, target, span, "owning replacement requires a definitely live destination (close first with '.close()' or 'drop_val(p)', or mutate in place)".into());
             }
             None
         };

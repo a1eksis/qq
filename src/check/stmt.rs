@@ -444,7 +444,10 @@ impl Checker<'_> {
         } else { self.check_compat_expr(arena, ctx, init, vt, gty, sp); }
         if report {
             let bad = Effects(ctx.used_effects.0 & Effects::ENFORCED.0);
-            if !bad.is_empty() { self.diags.error("E105", sp, format!("global '{}' initializer performs disallowed effect(s): {}", self.globals[gi].name, bad.format())); }
+            if !bad.is_empty() {
+                self.diags.error("E105", sp, format!("global '{}' initializer performs disallowed effect(s): {}", self.globals[gi].name, bad.format()));
+                self.diags.items.last_mut().unwrap().origin = Some(crate::span::EffectOrigin { span: sp, reason: String::new(), chain: vec![format!("#glob:{gi}:{}", bad.0)] });
+            }
             if self.freestanding && (ctx.called_extern || (ctx.used_effects.0 & super::safety_util::FS_FORBID.0) != 0) {
                 self.diags.error("E135", sp, format!("global '{}' initializer is disallowed in --freestanding mode", self.globals[gi].name));
             }

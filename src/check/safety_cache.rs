@@ -142,17 +142,31 @@ impl Checker<'_> {
         }).collect();
         let (mut ret_b, mut ret_a, mut st_m, mut st_ma) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);
-        let (mut conv_f, mut fg_dirty, mut fg_map) = (false, true, FxMap::default());
+        let (mut conv_f, mut fg_dirty, mut fg_map, mut fe_map) = (false, true, FxMap::default(), FxMap::default());
         let mut cache = FlowCache::new(nf);
         for pass in 0..64 {
             if std::mem::take(&mut fg_dirty) {
-                cache.update_globals(&mut fg_map, self.compute_fnptr_glob(&st_g, |_, _, _| {}));
+                let mut next_fe = FxMap::default();
+                let next_fg = self.compute_fnptr_glob(&st_g, |ty, f, shift| {
+                    if matches!(self.types.get(ty), Ty::Closure { .. }) {
+                        let e = next_fe.entry(ty).or_insert(0);
+                        if shift == 1 {
+                            let row = st_m[f.0 as usize].get(1).copied().unwrap_or(0) | st_ma[f.0 as usize].get(1).copied().unwrap_or(0);
+                            *e |= if row == u64::MAX { u64::MAX } else { row >> 1 };
+                        }
+                    }
+                });
+                for (&ty, &g) in &next_fg {
+                    if matches!(self.types.get(ty), Ty::Closure { .. }) { next_fe.entry(ty).or_insert(if g == 0 { 0 } else { u64::MAX }); }
+                }
+                cache.update_globals(&mut fg_map, next_fg);
+                cache.update_globals(&mut fe_map, next_fe);
             }
             let mut ch = false;
             for (fid, _, _, _, body) in &self.fn_bodies {
                 let fi = fid.0 as usize;
                 let Some(rb) = cache.begin(fi, &ret_b, &owning, pass == 0) else { continue };
-                let (m, ma, sm, sma, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &mut seen);
+                let (m, ma, sm, sma, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &fe_map, &mut seen);
                 // Even when no local packing site is visible, an erased call
                 // can mutate its environment and requires an exclusive receiver.
                 let mp = if self.fns[fi].recv.is_some_and(|s| self.types.structs[s.0 as usize].erased_signature.is_some()) { mp | 1 } else { mp };
@@ -164,7 +178,7 @@ impl Checker<'_> {
                 if rm != ret_b[fi] || ra != ret_a[fi] || stored || stored_a || sg != st_g[fi] || cl != cl_a[fi] || cp != cl_p[fi] || mp != mp_a[fi] || am != am_a[fi] || bm != backing[fi] {
                     cache.changed(fi);
                     backing[fi] = bm;
-                    fg_dirty |= sg != st_g[fi];
+                    fg_dirty |= sg != st_g[fi] || stored || stored_a;
                     if stored { st_m[fi] = Box::from(&sm[..n]); }
                     if stored_a { st_ma[fi] = Box::from(&sma[..na]); }
                     (ret_b[fi], ret_a[fi], st_g[fi], cl_a[fi], cl_p[fi], mp_a[fi], am_a[fi], ch) = (rm, ra, sg, cl, cp, mp, am, true);
@@ -173,7 +187,7 @@ impl Checker<'_> {
             if !ch { conv_f = true; break; }
         }
         let closure_cap_flows = if conv_f {
-            self.compute_closure_cap_flows(arena, &owning, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map)
+            self.compute_closure_cap_flows(arena, &owning, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &fe_map)
         } else { FxMap::default() };
         let mut st_ao = vec![Box::<[u64]>::default(); nf];
         if !conv_f {
@@ -216,7 +230,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: FlowInputs<'_>, ra: &[u64], sm: &[Box<[u64]>], sm_a: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, StoreMat, u64, u64, u64, u64, u64, u64) {
+    fn compute_fn_flow(&self, arena: &Arena, fi: usize, body: &[StmtId], rb: FlowInputs<'_>, ra: &[u64], sm: &[Box<[u64]>], sm_a: &[Box<[u64]>], sg: &[u64], cl: &[u64], clp: &[u64], mp: &[u64], am: &[u64], bm: &[u64], is_ar: &[bool], has_ar: &[bool], fg: &FxMap<TyId, u64>, fe: &FxMap<TyId, u64>, seen: &mut Vec<TyId>) -> (u64, u64, StoreMat, StoreMat, u64, u64, u64, u64, u64, u64) {
         let (mut env, mut direct, mut all_params, mut record_vec) = (FxMap::default(), FxMap::default(), 0u64, 0u64);
         let sig = &self.fns[fi];
         if self.drops.helpers.contains_key(&sig.id) {
@@ -247,7 +261,7 @@ impl Checker<'_> {
         let uninit_mut = u64::from(uninit_drop || self.is_uninit_method(sig.id, "take") || self.is_uninit_method(sig.id, "take_live") || self.is_uninit_method(sig.id, "as_ptr"));
         let init_am = u64::from(ic != 0 && sig.recv.is_some_and(|s| has_ar.get(s.0 as usize).copied().unwrap_or(false)));
         let mut fl = FlowCtx {
-            rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct,
+            rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, fe, env, direct,
             pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(),
             interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
             cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), cap_write_b: Vec::new(), cap_write_a: Vec::new(),

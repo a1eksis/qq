@@ -63,12 +63,14 @@ Open [localhost:8000](http://127.0.0.1:8000/). The example also checks repeated 
 
 ## Audit a site offline
 
-[The CLI](site_audit/main.qq) takes a YAML policy, an XML sitemap and HTML pages. [The auditor](site_audit/audit.qq) checks the inputs and decodes DNS records. [The renderer](site_audit/report.qq) produces a summary, JSON, SVG or a standalone HTML report.
+[The CLI](site_audit/main.qq) takes a YAML policy, an XML sitemap and HTML pages. [The auditor](site_audit/audit.qq) checks links on the policy’s domain against the sitemap and page paths. It resolves relative links from each page’s path and ignores `<base>`. DNS packets and latencies are simulated, even with your own pages. [The renderer](site_audit/report.qq) produces a summary, JSON, SVG or a standalone HTML report.
 
 ```sh
 qq run examples/site_audit/main.qq -- --format json
 qq test examples/site_audit/main.qq examples/site_audit/audit.qq examples/site_audit/report.qq
 ```
+
+The sample reports one error and five warnings. The pricing page links to `/legacy-plan`, which is missing from both the sitemap and the sample pages.
 
 ## Pick a smaller problem
 

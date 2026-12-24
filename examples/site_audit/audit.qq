@@ -185,28 +185,36 @@ compute_stats(samples const []uint) MetricStats uses alloc:
   mean=(sum as f64) / (n as f64)
  }
 
-_extract_title(src str) str.Buf uses alloc:
- page = html.parse(src)
- scratch = str.buf_new()
- i = 0; n = src.len
- while i < n:
-  off = str.index_of_byte(src[i..], '<') else break
-  i += off + 1
-  if i >= n: break
-  if i + 2 < n && src[i] == '!' && src[i + 1] == '-' && src[i + 2] == '-':
-   end = str.find(src[i + 3..], "-->") else break
-   i += end + 6; continue
-  if n - i >= 6 && str.eq_ignore_ascii(src[i..i + 5], "title") && (src[i + 5] == '>' || str.is_space(src[i + 5])):
-   gt = str.index_of_byte(src[i + 5..], '>') else break
-   pos = i + 5 + gt + 1
-   return str.buf_from(html.trim(html.decode(page.raw(&pos, "title"), &scratch)))
- str.buf_new()
+_absolute_path(href, domain str) str!badurl:
+ u = url.parse(href)?
+ if str.eq_ignore_ascii(u.host, domain): u.path else: ""
 
-_strip_query_frag(href str) str:
+// Skip other hosts, non-HTTP schemes and same-document references.
+_local_path(href, base, domain str, buf *str.Buf) str!badurl uses alloc:
+ if str.starts_with(href, "//"):
+  buf.clear(); buf.push("https:"); buf.push(href)
+  return _absolute_path(buf.as_str(), domain)?
  cut = href.len
  if q = str.index_of_byte(href, '?'): cut min= q
  if h = str.index_of_byte(href, '#'): cut min= h
- _norm_path(href[..cut])
+ if cut == 0 || href[0] == '/': return href[..cut]
+ path = href[..cut]
+ if pair = str.split_once(path, ":"):
+  if str.eq_ignore_ascii(pair.0, "http") || str.eq_ignore_ascii(pair.0, "https"): return _absolute_path(href, domain)?
+  if !str.contains(pair.0, "/"): return ""
+ prefix = if i = str.last_index_of_byte(base, '/'): base[..i + 1] else: "/"
+ buf.clear(); buf.push(prefix); buf.push(path); buf.as_str()
+
+// Resolve dot segments but keep %2F inside a segment, as in the sitemap.
+_link_target(path str, buf *str.Buf) str uses alloc:
+ if !str.contains(path, "/.") && !str.contains(path, "/%2"): return _norm_path(path)
+ buf.clear()
+ for part in str.split(path[1..], "/"):
+  if part == "." || str.eq_ignore_ascii(part, "%2e"): continue
+  if part == ".." || str.eq_ignore_ascii(part, ".%2e") || str.eq_ignore_ascii(part, "%2e.") || str.eq_ignore_ascii(part, "%2e%2e"):
+   buf.truncate(str.last_index_of_byte(buf.as_str(), '/') ?? 0)
+  else { buf.push_byte('/'); buf.push(part) }
+ _norm_path(buf.as_str())
 
 _has_sitemap_path(sitemap const *vec.Vec<SitemapEntry>, target str) bool:
  sl const []SitemapEntry = (*sitemap)[..]
@@ -221,14 +229,18 @@ _has_page_path(pages const []PageInput, target str) bool:
 
 _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.Vec<SitemapEntry>, pages const []PageInput, in_sitemap bool, findings *vec.Vec<AuditFinding>) PageAudit uses alloc:
  src str=inp.html; path str=inp.path
- title = _extract_title(src)
+ title = str.buf_new(); saw_title = false
  page = html.parse(src)
  pos = 0; low = str.buf_new(); dec = str.buf_new()
+ joined = str.buf_new(); resolved = str.buf_new()
  has_meta_desc = false
  link_count = 0; broken_links = 0; form_inputs = 0; missing_alts = 0; heading_count = 0; h1_count = 0; errs = 0
  while page.next(&pos) as tag:
   tname = html.lower(tag.name, &low)
-  if tname == "meta":
+  if tname == "title" && !saw_title:
+   saw_title = true
+   title.push(page.text(&pos, tname, &dec))
+  elif tname == "meta":
    if mname = tag.attr("name"):
     if str.eq_ignore_ascii(html.trim(mname), "description"):
      if content = tag.attr("content"):
@@ -241,13 +253,14 @@ _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.
    if href_raw.len == 0 || href_raw == "#" || str.starts_with(href_raw, "javascript:"):
     broken_links++; errs++
     _push_finding(findings, Severity.error, Category.html, path, "broken_link", "anchor has empty or placeholder href")
-   elif str.starts_with(href_raw, "http://") || str.starts_with(href_raw, "https://"):
-    _ = url.parse(href_raw) !badurl:
+   else:
+    local = _local_path(href_raw, path, policy.domain, &joined) !badurl:
      broken_links++; errs++
-     msg = f"malformed external URL: {href_raw}"
+     msg = f"malformed URL: {href_raw}"
      _push_finding(findings, Severity.error, Category.html, path, "broken_link", msg)
-   elif str.starts_with(href_raw, "/") && !str.starts_with(href_raw, "//"):
-    target = _strip_query_frag(href_raw)
+     continue
+    if local.len == 0: continue
+    target = _link_target(local, &resolved)
     if !_has_sitemap_path(sitemap, target) && !_has_page_path(pages, target):
      broken_links++; errs++
      msg = f"unresolved internal link target: {target}"
@@ -442,7 +455,7 @@ test "HTML auditing, sitemap cross-checking, and metric percentiles":
  pol_yaml = "site:\n  domain: t.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 512\ndns:\n  min_ttl: 60\n  max_ttl: 600\n  required_types: []\nhtml:\n  require_title: true\n  require_meta_desc: true\n  require_img_alt: true\nsitemap:\n  required_paths: [\"/\", \"/missing\"]\n"
  sm_xml = "<urlset><url><loc>https://t.example/</loc></url></urlset>"
  pages Vec<PageInput> = [
-  page_input("/", "<html><head><title>Home &amp; Co</title><meta name=\"description\" content=\"Hi\"></head><body><h1>Hi</h1><a href=\"/extra\">Go</a><a href=\"/nope\">Bad</a><img src=\"x.png\"><form><input type=\"text\"></form></body></html>", 125),
+  page_input("/", "<html><head><script>let t = '<title>Fake</title>'</script><title data-x='>'>Home &amp; Co</title><meta name=\"description\" content=\"Hi\"></head><body><h1>Hi</h1><a href=\"/extra\">Go</a><a href=\"/nope\">Bad</a><img src=\"x.png\"><form><input type=\"text\"></form></body></html>", 125),
   page_input("/extra", "<html><body><p>No title or h1</p></body></html>", 40)
  ]
  empty_dns str[0] = []
@@ -453,6 +466,17 @@ test "HTML auditing, sitemap cross-checking, and metric percentiles":
  assert(s.latency.min == 40 && s.latency.max == 125 && s.latency.p50 == 40 && s.latency.count == 2)
  empty_u uint[0] = []
  assert(compute_stats(empty_u[..]).count == 0)
+
+test "resolve links from the page path and check the policy host offline":
+ policy = "site:\n  domain: t.example\n"
+ sitemap = "<urlset><url><loc>https://t.example/docs/guide</loc></url></urlset>"
+ markup = "<title>Guide</title><a href='../docs/guide#top'>Top</a><a href='%2e%2E/a%2Fb'>Path</a><a href='/a%2Fb'>Same</a><a href='https://other.example/out'>Away</a><a href='?view=2'>Tab</a><a href='intro?q=1'>Sibling</a><a href='//T.EXAMPLE/gone'>Old</a><a href='https://t.example/lost'>Missing</a>"
+ pages = [page_input("/docs/guide", markup, 10), page_input("/a%2Fb", "<title>Path</title>", 10)]
+ empty_dns str[0] = []
+ s = run_audit(policy, sitemap, pages[..], empty_dns[..])?
+ assert(s.pages[0].broken_links == 3 && s.error_count == 3)
+ for i, target in ["/docs/intro", "/gone", "/lost"]:
+  assert(str.ends_with(s.findings[i].detail, target))
 
 test "DNS wire packet decoding, TTL bounds, required types, and adversarial inputs":
  pol_yaml = "site:\n  domain: acme.example\nlimits:\n  max_latency_ms: 200\n  max_page_bytes: 4096\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: [A, AAAA, MX, TXT]\nsitemap:\n  required_paths: []\n"

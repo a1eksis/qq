@@ -61,6 +61,19 @@ main():
         selfhost_strict=True,
     ),
     Case(
+        "hmac_sha256_oversize_traps", "cap", "run", "trap:0x02",
+        """import std/crypto as crypto
+main() uses alloc mem:
+ data byte[1]
+ p = data.ptr as const *byte
+ msg = trust { p[..0x1fff_ffff_ffff_ffc0] as str }
+ tag = crypto.hmac_sha256_str("k", msg)
+ assert(tag.as_str()[0] == 0 && tag.as_str()[31] == 0)
+""",
+        profiles=ALL_RT_INTERP_PROFILES,
+        selfhost_strict=True,
+    ),
+    Case(
         "req_ens_release_unchecked", "arith", "run", "pass",
         """f(x uint) uint req x>0 ens ret>0: x
 main():

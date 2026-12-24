@@ -8,6 +8,9 @@
 import std/str
 import std/encoding
 
+const _SHA256_MAX_BYTES uint = 0x1fff_ffff_ffff_ffff
+// The inner HMAC hash also counts its 64-byte key block.
+const _HMAC_SHA256_MAX_MSG uint = _SHA256_MAX_BYTES - 64
 const _SHA256_IV u32[8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]
 
 _u64_le(p const *byte,o uint) uint:
@@ -37,7 +40,7 @@ struct Sha256: h u32[8], buf byte[64], blen, total uint
 sha256_init() Sha256: Sha256{h=_SHA256_IV}
 
 /// Feeds immutable string bytes into the running SHA-256 digest (no `uses mem`).
-Sha256.update_str(s str) req s.len<=0x1fff_ffff_ffff_ffff-total:
+Sha256.update_str(s str) req s.len<=_SHA256_MAX_BYTES-total:
  n=s.len; total+=n; i=0; if blen>=64: blen=0
  if blen>0:
   need=64-blen; take=if n<need: n else: need
@@ -50,10 +53,10 @@ Sha256.update_str(s str) req s.len<=0x1fff_ffff_ffff_ffff-total:
  blen=rem
 
 /// Feeds byte slice `data` into the running SHA-256 digest (no `uses mem`).
-Sha256.update_bytes(data const []byte) req data.len<=0x1fff_ffff_ffff_ffff-total: if data.len>0: update_str(data as str)
+Sha256.update_bytes(data const []byte) req data.len<=_SHA256_MAX_BYTES-total: if data.len>0: update_str(data as str)
 
 /// Feeds `n` bytes from `data` into the running SHA-256 digest.
-Sha256.update(data const *byte,n uint) uses mem req n<=0x1fff_ffff_ffff_ffff-total: if n>0: update_str(data[..n] as str)
+Sha256.update(data const *byte,n uint) uses mem req n<=_SHA256_MAX_BYTES-total: if n>0: update_str(data[..n] as str)
 
 /// Resets the SHA-256 state to the initial IV and clears buffered bytes.
 Sha256.reset() { for i..8 { h[i]=_SHA256_IV[i] }; ct_zero_slice(buf[..]); blen=0; total=0 }
@@ -82,8 +85,8 @@ sha256_hex(data const *byte,n uint,out *byte) uses mem { dig byte[32]; sha256(da
 /// Returns an owned 64-byte lowercase hex SHA-256 digest of `s`.
 sha256_hex_buf(s str) str.Buf uses alloc { dig byte[32]; _sha256_into(s,dig[..]); b=str.buf_with_cap(64); encoding.hex_encode_into(dig[..] as str,&b); b }
 
-_hmac_sha256_into(key,msg str,out []byte):
- if out.len<32||msg.len>0x1fff_ffff_ffff_ffbf: return
+_hmac_sha256_into(key,msg str,out []byte) req msg.len<=_HMAC_SHA256_MAX_MSG:
+ if out.len<32: return
  kbuf u64[8]; blk u64[8]; h u32[8]=_SHA256_IV
  ip=0x3636_3636_3636_3636; xr=0x6a6a_6a6a_6a6a_6a6a
  if key.len==32:
@@ -124,13 +127,13 @@ _hmac_sha256_into(key,msg str,out []byte):
  ct_zero_slice(kbuf[..]); ct_zero_slice(blk[..]); ct_zero_slice(h[..])
 
 /// Computes the 32-byte RFC 2104 HMAC-SHA256 tag into `out[0..32]` (zero heap alloc).
-hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses mem req mlen<=0x1fff_ffff_ffff_ffbf:
+hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses mem req mlen<=_HMAC_SHA256_MAX_MSG:
  _hmac_sha256_into(if klen>0: key[..klen] as str else: "",if mlen>0: msg[..mlen] as str else: "",out[..32])
 
-/// Returns an owned 32-byte HMAC-SHA256 tag for `(key, msg)`.
+/// Returns an owned 32-byte HMAC-SHA256 tag for `(key, msg)`. Traps if `msg` exceeds the HMAC-SHA256 input length limit.
 hmac_sha256_str(key,msg str) str.Buf uses alloc { tag byte[32]; _hmac_sha256_into(key,msg,tag[..]); b=str.buf_with_cap(32); b.push(tag[..] as str); ct_zero_slice(tag[..]); b }
 
-/// Returns an owned 64-byte lowercase hex HMAC-SHA256 tag.
+/// Returns an owned 64-byte lowercase hex HMAC-SHA256 tag. Traps if `msg` exceeds the HMAC-SHA256 input length limit.
 hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc { tag byte[32]; _hmac_sha256_into(key,msg,tag[..]); b=str.buf_with_cap(64); encoding.hex_encode_into(tag[..] as str,&b); ct_zero_slice(tag[..]); b }
 
 /// RFC 5869 HKDF-SHA256 (extract + expand, zero heap alloc). Fails `badlen` if `out.len > 8160`.

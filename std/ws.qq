@@ -133,6 +133,17 @@ _mask_words(buf []byte, m64 uint):
   i = buf.len - 8
   bytes.write_u64_le(buf, i, bytes.read_u64_le(buf, i) ^ (m64 << ((8 - rem) * 8)))
 
+// Align long appends to an 8-byte boundary while keeping the mask in phase.
+_mask_payload(buf []byte, mask byte[4], start uint):
+ if buf.len < 128 || (start & 7) == 0:
+  mask_bytes(buf, mask)
+  return
+ lead = 8 - (start & 7)
+ for i..lead: buf[i] ^= mask[i & 3]
+ rotated byte[4]
+ for i..4: rotated[i] = mask[(lead + i) & 3]
+ mask_bytes(buf[lead..], rotated)
+
 /// Encodes a valid RFC 6455 frame into `out` (supports 7-bit, 16-bit, and 64-bit lengths).
 /// Appends nothing for an invalid opcode, control frame, close payload, or text payload.
 encode_frame(fin bool, opcode byte, payload const []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
@@ -140,31 +151,24 @@ encode_frame(fin bool, opcode byte, payload const []byte, masked bool, mask byte
  if !_valid_opcode(opcode) || (opcode >= 8 && (!fin || plen > 125)): return
  if opcode == OP_CLOSE && !_valid_close_payload(payload): return
  if opcode == OP_TEXT && !ws_wire.valid_text(payload as str, 0, fin): return
- out.reserve(14 + plen)
- fbit byte = if fin: 0x80 else: 0
- b0 = fbit | (opcode & 0x0f)
- mbit byte = if masked: 0x80 else: 0
- hdr byte[14]
- hlen uint = 2
- hdr[0] = b0
- if plen < 126:
-  hdr[1] = mbit | (plen as byte)
+ b0 = opcode | ((fin as byte) << 7)
+ if out.cap - out.len < plen + 14:
+  hlen = if plen < 126: 2 elif plen <= 65535: 4 else: 10
+  out.reserve(plen + hlen + 4 * (masked as uint))
+ mbit = (masked as byte) << 7
+ out.push_byte(b0)
+ if plen < 126: out.push_byte(mbit | (plen as byte))
  elif plen <= 65535:
-  hdr[1] = mbit | 126
-  bytes.write_u16_be(hdr[..], 2, plen)
-  hlen = 4
+  out.push_byte(mbit | 126)
+  bytes.push_u16_be(out, plen)
  else:
-  hdr[1] = mbit | 127
-  bytes.write_u64_be(hdr[..], 2, plen)
-  hlen = 10
- if masked:
-  hdr[hlen] = mask[0]; hdr[hlen + 1] = mask[1]; hdr[hlen + 2] = mask[2]; hdr[hlen + 3] = mask[3]
-  hlen += 4
- out.push(hdr[..hlen] as str)
+  out.push_byte(mbit | 127)
+  bytes.push_u64_be(out, plen)
+ if masked: out.push(mask)
  if plen > 0:
   pstart = out.len
-  out.push(payload as str)
-  if masked: mask_bytes(out[pstart..], mask)
+  out.push(payload)
+  if masked: _mask_payload(out[pstart..], mask, pstart)
 
 /// Encodes an unmasked RFC 6455 server frame without a writable payload or mask argument.
 encode_server_frame(fin bool, opcode byte, payload const []byte, out *str.Buf) uses alloc:
@@ -269,10 +273,15 @@ _sha1_eq(msg, want str) bool uses alloc:
 _rt_frame(fin bool, op byte, plen uint, masked bool, m byte[4]) bool uses alloc:
  src = str.buf_with_cap(plen)
  for i..plen: src.push_byte(if op == OP_TEXT: ('a' + (i % 26)) as byte else: ((i * 73 + 19) & 255) as byte)
- wire = str.buf_new()
+ hlen = if plen < 126: 2 elif plen <= 65535: 4 else: 10
+ need = 1 + hlen + plen + 4 * (masked as uint)
+ wire = str.buf_with_cap(need)
+ before = wire.cap
+ wire.push_byte(0x7f)
  encode_frame(fin, op, src[..], masked, m, &wire)
- fr, used = decode_frame(wire[..]) !_: return false
- if used != wire.len || fr.fin != fin || fr.opcode != op || fr.masked != masked: return false
+ if wire.len != need || wire.cap != before || wire[0] != 0x7f: return false
+ fr, used = decode_frame(wire[1..]) !_: return false
+ if used + 1 != wire.len || fr.fin != fin || fr.opcode != op || fr.masked != masked: return false
  if fr.payload.as_str() != src.as_str(): return false
  !masked || (fr.mask[0] == m[0] && fr.mask[1] == m[1] && fr.mask[2] == m[2] && fr.mask[3] == m[3])
 
@@ -322,6 +331,12 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
   mask_bytes(wire[1..size + 1], m)
   assert(wire[0] == 'x' && wire[size + 1] == 'x')
   for i..size: assert(wire[i + 1] == ('x' ^ m[i & 3]))
+ // Check the mask phase for every start offset of a frame appended to a batch.
+ source = str.repeat("x", 129)
+ for prefix..8:
+  wire = str.repeat("p", prefix)
+  encode_frame(true, OP_BIN, source[..], true, m, &wire)
+  for i..source.len: assert(wire[prefix + 8 + i] == ('x' ^ m[i & 3]))
  // RFC 6455 §5.7 exact masked "Hello" wire vector: 81 85 37 fa 21 3d 7f 9f 4d 51 58.
  rfc_hello byte[11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
  wh = str.buf_new()

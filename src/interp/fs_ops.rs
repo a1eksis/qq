@@ -9,6 +9,10 @@ impl Vm<'_> {
         use RuntimeFn::*;
         let fd = a[0] as i64;
         match func {
+            TruncateFd => {
+                let Some(f) = self.files.get(&fd) else { return Some(u64::MAX) };
+                Some(ok_i64(a[1] <= i64::MAX as u64 && retry(|| f.set_len(a[1])).is_ok()))
+            }
             FileSync => {
                 let Some(f) = self.files.get(&fd) else { return Some(u64::MAX) };
                 Some(ok_i64(retry(|| if a[1] != 0 { f.sync_data() } else { f.sync_all() }).is_ok()))

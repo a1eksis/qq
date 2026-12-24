@@ -90,6 +90,12 @@ _sync(g *WGen,b *Buf):
  lget(b,0);call(b,g.wasi.ids[wasm_wasi.W_DATASYNC]);op(b,ELSE)
  lget(b,0);call(b,g.wasi.ids[wasm_wasi.W_SYNC]);op(b,END);op(b,SELECT)
 
+_truncate(g *WGen,b *Buf):
+ b.push_byte(0);lget(b,1);i64c(b,0);op(b,I64_LT_S)
+ op(b,IF);op(b,VOID);i32c(b,-1);op(b,RET);op(b,END)
+ i32c(b,-1);i32c(b,0);lget(b,0);lget(b,1)
+ call(b,g.wasi.ids[wasm_wasi.W_SET_SIZE]);op(b,SELECT)
+
 _seek(g *WGen,b *Buf):
  b.push_byte(0)
  lget(b,2);i32c(b,2);op(b,I32_GT_U)
@@ -136,6 +142,8 @@ _open(g *WGen,b *Buf):
  // Request FD_FILESTAT_GET, FD_SEEK, FD_SYNC and FD_DATASYNC, plus READ or WRITE as needed.
  for flag,oflags in [0,9,1,1,5,0]:
   rights=if flag==0: 0x200017 elif flag==2||flag==5: 0x200057 else: 0x200055
+  // Ask for FD_FILESTAT_SET_SIZE only when a writable, non-append handle may need it.
+  if (flag in 1,2,4,5)&&(g.wasi.used&(1<<wasm_wasi.W_SET_SIZE))!=0: rights|=0x400000
   lget(b,2);i32c_u(b,flag);op(b,I32_EQ);op(b,IF);op(b,VOID)
   i32c_u(b,oflags);lset(b,4);i64c(b,rights);lset(b,5);op(b,END)
  // path_open(dirfd, follow, path, len, oflags, rights, inheriting, fdflags, out_fd).
@@ -151,6 +159,7 @@ pkg emit(g *WGen,sec *Buf,rt uint):
  elif rt==RT_PRINT_U||rt==RT_PRINT_I: _print(g,&b,rt==RT_PRINT_I)
  elif rt in RT_WRITE_FD,RT_READ_FD,RT_PREAD_FD,RT_PWRITE_FD: _io(g,&b,rt)
  elif rt==RT_FILE_SYNC: _sync(g,&b)
+ elif rt==RT_TRUNCATE_FD: _truncate(g,&b)
  elif rt==RT_SEEK_FD: _seek(g,&b)
  elif rt==RT_OPEN_FD: _open(g,&b)
  elif rt==RT_FILE_STAT||rt==RT_PATH_STAT: _stat(g,&b,rt==RT_PATH_STAT)

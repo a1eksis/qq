@@ -2,7 +2,7 @@
 
 import x64_asm.*
 _SYS_READ = 0; _SYS_WRITE = 1; _SYS_CLOSE = 3; _SYS_FSTAT = 5
-_SYS_LSEEK = 8; _SYS_PREAD64 = 17; _SYS_PWRITE64 = 18; _SYS_FSYNC = 74; _SYS_FDATASYNC = 75
+_SYS_LSEEK = 8; _SYS_PREAD64 = 17; _SYS_PWRITE64 = 18; _SYS_FSYNC = 74; _SYS_FDATASYNC = 75; _SYS_FTRUNCATE = 77
 _SYS_ACCESS = 21; _SYS_NANOSLEEP = 35; _SYS_GETPID = 39
 _SYS_CLOCK_GETTIME = 228; _SYS_EXIT_GROUP = 231; _SYS_OPENAT = 257
 _SYS_MKDIRAT = 258; _SYS_NEWFSTATAT = 262; _SYS_UNLINKAT = 263; _SYS_RENAMEAT = 264; _SYS_FCHMODAT = 268; _SYS_GETRANDOM = 318
@@ -170,9 +170,10 @@ norm_sys(a *Asm, null_err bool) uses alloc:
 _leaf_sys(a *Asm, n uint) uint:
  p = a.pos()
  if n in _SYS_PREAD64, _SYS_PWRITE64: a.mov_rr(R10, RCX)
+ if n == _SYS_FTRUNCATE { a.cmp_i(RDI, 0x7fffffff); ok = a.jcc_rel32(CC_BE); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(ok) }
  if n == _SYS_LSEEK { a.cmp_i(RDX, 2); ok = a.jcc_rel32(CC_BE); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(ok) }
  retry = a.pos(); sys(a, n)
- if n in _SYS_READ,_SYS_WRITE,_SYS_PREAD64,_SYS_PWRITE64,_SYS_FSYNC,_SYS_FDATASYNC { a.cmp_i(RAX, -4); a.jcc_pos(CC_E, retry) }
+ if n in _SYS_READ,_SYS_WRITE,_SYS_PREAD64,_SYS_PWRITE64,_SYS_FSYNC,_SYS_FDATASYNC,_SYS_FTRUNCATE { a.cmp_i(RAX, -4); a.jcc_pos(CC_E, retry) }
  norm_sys(a, false); a.ret_(); p
 
 emit_start(a *Asm, main_pos, argc_off uint) uint uses alloc:
@@ -188,7 +189,6 @@ emit_start(a *Asm, main_pos, argc_off uint) uint uses alloc:
 
 emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
  rpos = vec.filled<uint>(RT_COUNT, ast.NO)
- if (used & 1) != 0: return rt_err(rpos, "x86_64-linux does not support requested runtime op")
  argc_off = pool.align_u(glob_sz, 16)
  need_cstr = rt_bit(used, RT_STAT) || rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR) || rt_bit(used, RT_READ_DIR) || rt_bit(used, RT_REALPATH)
  need_realloc = rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR)
@@ -218,6 +218,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses allo
  if rt_bit(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _leaf_sys(a, _SYS_WRITE)
  if rt_bit(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _leaf_sys(a, _SYS_CLOSE)
  if rt_bit(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
+ if rt_bit(used, RT_TRUNCATE): rpos[RT_TRUNCATE] = _leaf_sys(a, _SYS_FTRUNCATE)
  if rt_bit(used, RT_FILE_SYNC):
   rpos[RT_FILE_SYNC] = a.pos(); a.test_(RSI, RSI); full = a.jcc_rel32(CC_E)
   _ = _leaf_sys(a, _SYS_FDATASYNC); a.patch_here(full); _ = _leaf_sys(a, _SYS_FSYNC)
@@ -255,7 +256,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses allo
  if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
  if rt_bit(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(a, ro, false)
  x64_crc.emit_crc32_thunks(a, ro, used, &rpos)
- for id in 1..x64_asm.RT_COUNT:
+ for id..x64_asm.RT_COUNT:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-linux does not support requested runtime op")
  data_sz = if need_heap: heap_off + (if has_threads: x64_linux_alloc.HEAP_SZ else: x64_linux_alloc.BINS_SZ) else: argc_off + 16
  RtOut{argc_off=argc_off data_sz=data_sz chkstk_pos=0 rt_pos=rpos err=""}

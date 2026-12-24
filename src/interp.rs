@@ -386,7 +386,7 @@ impl<'a> Vm<'a> {
                 Some(ok_i64(if fd >= SOCK_FD_BASE { self.socks.remove(&fd).is_some() } else { self.files.remove(&fd).is_some() }))
             }
             FileSize => { self.require_os()?; Some(self.files.get(&(arg(0) as i64)).and_then(|f| f.metadata().ok()).filter(|m| m.is_file()).map_or(u64::MAX, |m| m.len())) }
-            FileSync | SeekFd | PreadFd | PwriteFd | Stat => {
+            TruncateFd | FileSync | SeekFd | PreadFd | PwriteFd | Stat => {
                 self.require_os()?;
                 self.rt_fs(func, a)
             }

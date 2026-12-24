@@ -125,6 +125,28 @@ main() int uses io alloc:
  lim_hit = false
  _ = fs.read_limit(tp, 16) !limit { lim_hit = true; str.buf_new() } !_ { return 12 }
  if !lim_hit: return 13
+ rw = fs.open_rw(tp) !_ { return 100 }
+ observer = fs.open(tp) !_ { return 101 }
+ _ = observer.seek(5, fs.SEEK_SET) !_ { return 102 }
+ _ = rw.seek(8, fs.SEEK_SET) !_ { return 103 }
+ denied_resize = false
+ observer.truncate(4) !io { denied_resize = true }
+ if !denied_resize: return 104
+ rw.truncate(4) !_ { return 105 }
+ at_eof = observer.read(sample[..]) !_ { return 106 }
+ if at_eof != 0: return 107
+ rw.truncate(7) !_ { return 108 }
+ cursor = rw.seek(0, fs.SEEK_CUR) !_ { return 109 }
+ if cursor != 8: return 110
+ wrote = rw.pwrite("ok", 5) !_ { return 111 }
+ seen = observer.read(sample[..]) !_ { return 112 }
+ if wrote != 2 || seen != 2 || (sample[..2] as str) != "ok": return 113
+ denied_resize = false
+ rw.truncate(0xffffffffffffffff) !io { denied_resize = true }
+ observed_size = observer.size() !_ { return 114 }
+ if !denied_resize || observed_size != 7: return 115
+ observer.close()
+ rw.close()
  src = f"{td}/src"
  sub = f"{td}/src/d1"
  fs.mkdir_all(sub) !_ { return 14 }

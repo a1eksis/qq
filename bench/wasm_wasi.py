@@ -193,6 +193,10 @@ main() int uses io:
  ro.close()
  tr = fs.create("truncate.bin") !_ { return 17 }
  tr.write_all("stale") !_ { return 18 }
+ tr.truncate(2) !_ { return 31 }
+ pos = tr.seek(0, fs.SEEK_CUR) !_ { return 32 }
+ short_size = tr.size() !_ { return 33 }
+ if pos != 5 || short_size != 2: return 34
  tr.close()
  tr = fs.create("truncate.bin") !_ { return 19 }
  tr_size = tr.size() !_ { return 20 }
@@ -203,6 +207,9 @@ main() int uses io:
  denied = false
  _ = af.pwrite("!", 0) !write { denied = true; 0 }
  if !denied: return 24
+ denied = false
+ af.truncate(0) !io { denied = true }
+ if !denied: return 35
  af.close()
  ex = fs.create_excl("exclusive.bin") !_ { return 25 }
  ex.write_all("x") !_ { return 26 }

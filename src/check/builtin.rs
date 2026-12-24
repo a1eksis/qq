@@ -51,6 +51,7 @@ impl Checker<'_> {
             Builtin::Rt(R::WriteFd | R::ReadFd) => { let p = self.types.ptr(b == Builtin::Rt(R::WriteFd), u8t); return self.check_fd_call(ctx, name, &[p, u], call); }
             Builtin::Rt(R::OpenFd) => (&[s, u, u], i, Effects::IO),
             Builtin::Rt(R::CloseFd | R::FileSize) => return self.check_fd_call(ctx, name, &[], call),
+            Builtin::Rt(R::TruncateFd) => (&[u, u], i, Effects::IO),
             Builtin::Rt(R::FileSync) => (&[u, bl], i, Effects::IO),
             Builtin::Rt(R::SeekFd) => (&[u, i, i], i, Effects::IO),
             Builtin::Rt(R::PreadFd | R::PwriteFd) => {

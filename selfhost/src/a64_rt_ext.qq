@@ -52,10 +52,11 @@ _init_sockaddr(a *Asm, port_r uint):
 // Darwin has no fdatasync. Both flush modes use fsync.
 pkg emit_fd(a *Asm, imps *Vec<str>, sym str) uint uses alloc:
  p = a.pos()
+ if sym == "_ftruncate" { a.lsr_imm(9, 0, 31); a.cbz(9, 3); a.movn(0, 0, 0); a.ret() }
  a.stp_pre(FP, LR, SP, -48); a.stp_off(0, 1, SP, 16); a.stp_off(2, 3, SP, 32)
  retry = a.pos()
  call_imp(a, imps, sym)
- if sym == "_fsync": a.sxtw(0, 0)
+ if sym in "_fsync", "_ftruncate": a.sxtw(0, 0)
  ok = a.reserve()
  cmp_eintr(a, imps)
  a.ldp_off(0, 1, SP, 16); a.ldp_off(2, 3, SP, 32)
@@ -82,6 +83,7 @@ _emit_stat(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
 
 /// Emits used v0.3 sync/thread/net thunks and direct import forwards into `rpos`/`rimp`.
 emit_ext(a *Asm, used, cstr_pos, trap_pos uint, imps *Vec<str>, rpos *Vec<uint>, rimp *Vec<uint>) uses alloc mem:
+ if _has(used, RT_TRUNCATE): rpos[RT_TRUNCATE] = emit_fd(a, imps, "_ftruncate")
  if _has(used, RT_FILE_SYNC): rpos[RT_FILE_SYNC] = emit_fd(a, imps, "_fsync")
  if _has(used, RT_SEEK):
   rpos[RT_SEEK] = a.pos()

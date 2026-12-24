@@ -48,7 +48,6 @@ _emit_chkstk(a *Asm) uint:
 
 emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
  rpos = vec.filled<uint>(RT_COUNT, ast.NO)
- if (used & 1) != 0: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
  need_meta = rt_bit(used, RT_STAT) || rt_bit(used, RT_REALPATH)
  need_path = need_meta || rt_bit(used, RT_TCP_LISTEN) || rt_bit(used, RT_TCP_CONN) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_READ_DIR)
@@ -94,6 +93,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if rt_bit(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_close_fd(a, imps, ws)
  if rt_bit(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, imps, cstr_pos, free_pos)
  if rt_bit(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a, imps)
+ if rt_bit(used, RT_TRUNCATE): rpos[RT_TRUNCATE] = _emit_truncate(a, imps)
  if rt_bit(used, RT_FILE_SYNC): rpos[RT_FILE_SYNC] = _emit_file_sync(a, imps)
  if rt_bit(used, RT_SEEK): rpos[RT_SEEK] = x64_win_fs.emit_seek(a, imps)
  if rt_bit(used, RT_PREAD): rpos[RT_PREAD] = x64_win_fs.emit_positional(a, imps, false)
@@ -136,7 +136,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_k32_ptr1(a, imps, "WakeAllConditionVariable")
  if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, imps, free_pos)
  if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a, imps)
- for id in 1..x64_asm.RT_COUNT:
+ for id..x64_asm.RT_COUNT:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
  used_sz = if need_env: env_off + 8 else: env_off
  dsz = pool.align_u(if used_sz < 16: 16 else: used_sz, 16)
@@ -252,6 +252,17 @@ _emit_open_fd(a *Asm, imps *Vec<str>, cstr_pos, free_pos uint) uint:
  k32(a, imps, "CreateFileA"); a.mov_rr(RBX, RAX)
  a.mov_rr(RCX, RSI); a.call_pos(free_pos); a.mov_rr(RAX, RBX)
  epilog(a, 2, RBX, RSI, 0)
+ p
+
+// FileEndOfFileInfo updates the current handle without changing its file pointer.
+_emit_truncate(a *Asm, imps *Vec<str>) uint:
+ p = a.pos(); a.mov_rr32(RAX, RCX); a.cmp(RAX, RCX); bad = a.jcc_rel32(CC_NE)
+ a.test_(RDX, RDX); valid = a.jcc_rel32(CC_GE)
+ a.patch_here(bad); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(valid)
+ _ = prolog(a, 0, 0, 0, 0, 48)
+ a.store(RSP, 32, RDX, 8); a.mov_ri64(RDX, 6)
+ a.lea(R8, RSP, 32); a.mov_ri64(R9, 8); k32(a, imps, "SetFileInformationByHandle")
+ _bool_status(a, RAX); epilog(a, 0, 0, 0, 0)
  p
 
 // Windows flushes data and metadata together for both sync variants.

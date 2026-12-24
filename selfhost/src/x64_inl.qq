@@ -55,6 +55,16 @@ _is_pure_if_id(sm *Sema, if_id, rty, lim uint, nodes *uint) bool:
   if els.kind != SK_EXPR || !_is_pure_leaf(sm, el.cond, 0, lim, nodes, false) || !_is_pure_leaf(sm, els.a, 0, lim, nodes, false): return false
  _is_pure_leaf(sm, d.cond, 0, lim, nodes, false) && _is_pure_leaf(sm, ts.a, 0, lim, nodes, false) && _is_pure_leaf(sm, es.a, 0, lim, nodes, false)
 
+_addr_needs_slot(sm *Sema, id uint) bool:
+ cur = id
+ for _s..32:
+  ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
+  if ex.kind == EK_CAST && ei.ty == sm.einfo[ex.b].ty { cur = ex.b; continue }
+  if ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0 { cur = ex.a; continue }
+  if ex.kind == EK_INDEX && !ex.flag && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY { cur = ex.a; continue }
+  return ei.rk == RK_LOCAL || ei.rk == RK_SELF || (ei.rk == RK_WITH_FIELD && ei.r3 == 0)
+ true
+
 _is_pure_leaf(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool:
  if id == NO || depth > 14 || *nodes >= lim: return false
  if drop_plan.expr_acts(sm, id).1 > 0 || drop_plan.has_temp(sm, id): return false
@@ -68,10 +78,7 @@ _is_pure_leaf(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool:
  if k == EK_INDEX: return !ex.flag && _is_pure_leaf(sm, ex.a, depth + 1, lim, nodes, allow_if) && _is_pure_leaf(sm, ex.b, depth + 1, lim, nodes, allow_if)
  if k == EK_SLICE: return _is_pure_leaf(sm, ex.a, depth + 1, lim, nodes, allow_if) && (ex.b == NO || _is_pure_leaf(sm, ex.b, depth + 1, lim, nodes, allow_if)) && (ex.c == NO || _is_pure_leaf(sm, ex.c, depth + 1, lim, nodes, allow_if))
  if k == EK_FIELD || k == EK_DEREF: return _is_pure_leaf(sm, ex.a, depth + 1, lim, nodes, allow_if)
- if k == EK_ADDROF:
-  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
-  if (ae.kind == EK_IDENT && (aei.rk == RK_LOCAL || aei.rk == RK_SELF)) || (ae.kind == EK_FIELD && aei.rk == RK_FIELD && aei.r3 == 0): return false
-  return _is_pure_leaf(sm, ex.a, depth + 1, lim, nodes, allow_if)
+ if k == EK_ADDROF { if _addr_needs_slot(sm, ex.a): return false; return _is_pure_leaf(sm, ex.a, depth + 1, lim, nodes, allow_if) }
  if k == EK_IN:
   vt = bk_util.cmp_ty(sm.einfo[ex.a].ty)
   if ex.c == 0 || sm.is_str_like(vt) || !is_scalar(sm, vt) || !_is_pure_leaf(sm, ex.a, depth + 1, lim, nodes, false): return false

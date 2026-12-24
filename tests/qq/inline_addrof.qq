@@ -1,0 +1,111 @@
+/// Regression tests for direct-backend leaf inlining when taking addresses of
+/// `self`, locals, same-type cast chains, and fields/elements of locals.
+
+struct BoxU: u uint
+struct InnerU: v uint
+struct OuterU: inner InnerU, tag uint
+struct PairU: a uint, b uint
+
+BoxU.addr_self() uint:
+ p = &self
+ (*p).u
+
+BoxU.addr_cast_self() uint:
+ p = &(self as *BoxU)
+ (*p).u
+
+BoxU.addr_nested_cast_self() uint:
+ p = &(((self as *BoxU) as *BoxU))
+ (*p).u
+
+BoxU.addr_self_field() uint:
+ p = &u
+ *p + 1
+
+_via_ptr(sp *BoxU) uint:
+ sp.addr_cast_self() + sp.addr_nested_cast_self() + sp.addr_self()
+
+_cast_local_write(x uint) uint:
+ p = &(x as uint)
+ *p = 0x41414141
+ x
+
+_cast_local_read(x uint) uint:
+ p = &(x as uint)
+ *p
+
+_nested_cast_local(x uint) uint:
+ p = &(((x as uint) as uint))
+ *p = x + 17
+ x
+
+_sink(v uint) uint:
+ v ^ 0x12345678
+
+_mid(x uint) uint:
+ a = _cast_local_write(x)
+ _sink(a)
+
+_outer_fp_check(x uint) uint:
+ _mid(x) + 1
+
+_field_cast_local(s PairU) bool:
+ p = &((s as PairU).a)
+ *p == s.b
+
+_nested_field_cast_local(o OuterU) bool:
+ p = &(((o as OuterU).inner as InnerU).v)
+ *p == o.tag
+
+_deref_and_global_ok(p *uint) uint:
+ q = &(*p)
+ *q + 3
+
+mut _glob_val uint = 77
+
+_addr_global_ok() uint uses state:
+ p = &_glob_val
+ *p + 2
+
+_run_all() uses state:
+ // 1. &self in inlined method (RV64 SIGSEGV when self_off == 0)
+ b = BoxU{u=42}
+ assert(b.addr_self() == 42)
+ assert(b.addr_cast_self() == 42)
+ assert(b.addr_nested_cast_self() == 42)
+ assert(b.addr_self_field() == 43)
+
+ // 2. &(self as *BoxU) via pointer receiver (self in register across direct backends)
+ b2 = BoxU{u=99}
+ assert(_via_ptr(&b2) == 297)
+
+ // 3. &(x as uint) write/read and nested casts (saved FP corruption / leak / register error)
+ assert(_cast_local_write(5) == 0x41414141)
+ assert(_cast_local_read(123) == 123)
+ assert(_nested_cast_local(25) == 42)
+ assert(_outer_fp_check(5) == ((0x41414141 ^ 0x12345678) + 1))
+
+ // 4. Repeat inside loops to trigger loop-gated inlining thresholds
+ acc = 0
+ for i..8:
+  bi = BoxU{u=i + 10}
+  acc += bi.addr_self() + bi.addr_cast_self() + bi.addr_nested_cast_self()
+  acc += _cast_local_read(i + 1)
+  acc += _nested_cast_local(i)
+  assert(_cast_local_write(i) == 0x41414141)
+  assert(_via_ptr(&bi) == (i + 10) * 3)
+  assert(_field_cast_local(PairU{a=i b=i}))
+  assert(!_field_cast_local(PairU{a=i b=i + 1}))
+  assert(_nested_field_cast_local(OuterU{inner=InnerU{v=i + 3} tag=i + 3}))
+ assert(acc == 4 * (10 + 17) * 3 + 36 + (28 + 8 * 17))
+
+ // 5. Positive controls: safe &(*p) and &global inlining
+ v = 19
+ assert(_deref_and_global_ok(&v) == 22)
+ assert(_addr_global_ok() == 79)
+
+test "inline addrof rejects stack-slot self, locals, and cast chains":
+ _run_all()
+
+main() uses state:
+ _run_all()

@@ -44,6 +44,16 @@ _is_pure_if_id(sm *Sema, if_id, rty, lim uint, nodes *uint) bool:
  if d.el_n == 1 { el = sm.ctx.elifs[d.el_s]; if el.has_bind || el.b_n != 1: return false; els = sm.ctx.stmts[sm.ctx.ids[el.b_s]]; if els.kind != SK_EXPR || !expr_ok(sm, el.cond, 0, lim, nodes, false) || !expr_ok(sm, els.a, 0, lim, nodes, false): return false }
  expr_ok(sm, d.cond, 0, lim, nodes, false) && expr_ok(sm, ts.a, 0, lim, nodes, false) && expr_ok(sm, es.a, 0, lim, nodes, false)
 
+_addr_needs_slot(sm *Sema, id uint) bool:
+ cur = id
+ for _s..32:
+  ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
+  if ex.kind == EK_CAST && ei.ty == sm.einfo[ex.b].ty { cur = ex.b; continue }
+  if ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0 { cur = ex.a; continue }
+  if ex.kind == EK_INDEX && !ex.flag && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY { cur = ex.a; continue }
+  return ei.rk == RK_LOCAL || ei.rk == RK_SELF || (ei.rk == RK_WITH_FIELD && ei.r3 == 0)
+ true
+
 pkg expr_ok(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool uses mem:
  if id == NO || depth > 16 || *nodes >= lim: return false
  *nodes += 1; ex = sm.ctx.exprs[id]; k = ex.kind
@@ -54,7 +64,7 @@ pkg expr_ok(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool uses
  if k == EK_INDEX: return !ex.flag && expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if) && expr_ok(sm, ex.b, depth + 1, lim, nodes, allow_if)
  if k == EK_SLICE: return expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if) && (ex.b == NO || expr_ok(sm, ex.b, depth + 1, lim, nodes, allow_if)) && (ex.c == NO || expr_ok(sm, ex.c, depth + 1, lim, nodes, allow_if))
  if k == EK_FIELD || k == EK_DEREF: return expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if)
- if k == EK_ADDROF { ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]; if (ae.kind == EK_IDENT && (aei.rk == RK_LOCAL || aei.rk == RK_SELF)) || (ae.kind == EK_FIELD && aei.rk == RK_FIELD && aei.r3 == 0): return false; return expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if) }
+ if k == EK_ADDROF { if _addr_needs_slot(sm, ex.a): return false; return expr_ok(sm, ex.a, depth + 1, lim, nodes, allow_if) }
  if k == EK_IN { vt = bk_util.cmp_ty(sm.einfo[ex.a].ty); if ex.c == 0 || sm.is_str_like(vt) || !is_scalar(sm, vt) || !expr_ok(sm, ex.a, depth + 1, lim, nodes, false): return false; for i..ex.c { if !expr_ok(sm, sm.ctx.ids[ex.b + i], depth + 1, lim, nodes, false): return false }; return true }
  if k == EK_CHAINED { if ex.d == 0: return false; for i..(ex.d + 1) { vi = sm.ctx.ids[ex.a + i]; ti = sm.einfo[vi].ty; if !is_scalar(sm, ti) || sm.is_float(ti) || !expr_ok(sm, vi, depth + 1, lim, nodes, false): return false }; return true }
  if k == EK_CALL:

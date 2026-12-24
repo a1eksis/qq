@@ -176,6 +176,16 @@ is_sqrt_fn(sm *Sema, fid uint) bool:
  mn = sm.ctx.mods[f.module].name; pt = sm.fparams[f.par_s].ty
  (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((pt == T_F64 && f.name == "sqrt") || (pt == T_F32 && f.name == "sqrt_f32"))
 
+_addr_needs_slot(sm *Sema, id uint) bool:
+ cur = id
+ for _s..32:
+  ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
+  if ex.kind == EK_CAST && ei.ty == sm.einfo[ex.b].ty { cur = ex.b; continue }
+  if ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0 { cur = ex.a; continue }
+  if ex.kind == EK_INDEX && !ex.flag && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY { cur = ex.a; continue }
+  return ei.rk == RK_LOCAL || ei.rk == RK_SELF || (ei.rk == RK_WITH_FIELD && ei.r3 == 0)
+ true
+
 _inl_expr_ok(sm *Sema, id uint, budget *uint) bool:
  if id == NO: return true
  if *budget == 0: return false
@@ -186,10 +196,7 @@ _inl_expr_ok(sm *Sema, id uint, budget *uint) bool:
  if k in EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT,EK_IDENT: return true
  if k == EK_UNARY: return _inl_expr_ok(sm, ex.b, budget)
  if k == EK_CAST: return is_scalar(sm, ei.ty) && _inl_expr_ok(sm, ex.b, budget)
- if k == EK_ADDROF:
-  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
-  if ae.kind == EK_IDENT && aei.rk == RK_LOCAL: return false
-  return _inl_expr_ok(sm, ex.a, budget)
+ if k == EK_ADDROF { if _addr_needs_slot(sm, ex.a): return false; return _inl_expr_ok(sm, ex.a, budget) }
  if k == EK_DEREF: return is_scalar(sm, ei.ty) && _inl_expr_ok(sm, ex.a, budget)
  if k == EK_FIELD: return is_scalar(sm, ei.ty) && drop_temp.field_pending(sm, ex.a).1 == NO && _inl_expr_ok(sm, ex.a, budget)
  if k == EK_INDEX: return !ex.flag && is_scalar(sm, ei.ty) && drop_plan.pending_cf(sm, ex.a) == NO && _inl_expr_ok(sm, ex.a, budget) && _inl_expr_ok(sm, ex.b, budget)

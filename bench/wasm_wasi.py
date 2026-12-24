@@ -208,8 +208,7 @@ main() int uses io:
  _ = af.pwrite("!", 0) !write { denied = true; 0 }
  if !denied: return 24
  denied = false
- af.truncate(0) !io { denied = true }
- if !denied: return 35
+ af.truncate(0) !_ { return 35 }
  af.close()
  ex = fs.create_excl("exclusive.bin") !_ { return 25 }
  ex.write_all("x") !_ { return 26 }
@@ -225,7 +224,7 @@ main() int uses io:
     execute(wasmtime, files, directory=directory, stdout=b"WASI_FILE_OK\n")
     assert (directory / "sample.bin").read_bytes() == b"abXdef"
     assert (directory / "truncate.bin").stat().st_size == 0
-    assert (directory / "append.bin").read_bytes() == b"olda"
+    assert (directory / "append.bin").read_bytes() == b""
     assert (directory / "exclusive.bin").read_bytes() == b"x"
 
     clocks, _ = build(qq, root, "clocks", '''

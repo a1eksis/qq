@@ -32,6 +32,7 @@ other(outcome str) str: outcome
             return [r["name"] for r in same(query, "find " + terms)["out"]]
 
         assert names("packet stream") == ["read", "write", "raw"]
+        assert names("std/packet_io.qq write") == names("STD/packet_io.write") == ["write"]
         assert names("iO 雪") == ["write"]
         assert names("destination") == ["destination", "send", "write"]
         assert names("SOURCE destination buffer") == ["send"]
@@ -288,7 +289,12 @@ pkg Box.hidden() uint: HIDDEN
     # Backwards-compatible multi-word AND query stays flat JSON array `[...]`.
     rf_bare = run("find", "read", "file", "--json", std=std)
     assert isinstance(rf_bare, list) and ("fs", "read_all") in [(r["mod"], r["name"]) for r in rf_bare[:2]], rf_bare
-    assert run("find", "vec.Vec.push", "--json", std=std)[0]["name"] == "Vec.push"
+    vec = run("find", "vec.Vec.push", "--json", std=std)
+    assert vec[0]["name"] == "Vec.push"
+    qualified = run("find", "std/vec.Vec.push,std/os.argc,std/os.now_ns", "--json", std=std)
+    assert [g["query"] for g in qualified] == ["std/vec.Vec.push", "std/os.argc", "std/os.now_ns"]
+    assert qualified[0]["hits"] == vec
+    assert [g["hits"][0]["sig"] for g in qualified[1:]] == ["argc() uint uses io", "now_ns() uint uses io"]
     moved = run("find", "vec take ownership", "--json", std=std)
     assert [r["name"] for r in moved[:2]] == ["Vec.pop", "Vec.swap_remove"], moved
     decimals = run("find", "parse decimal without allocation", "--json", std=std)

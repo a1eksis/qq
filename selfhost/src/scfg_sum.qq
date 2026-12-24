@@ -175,7 +175,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
     ret0=anchor_receiver(w, ce.a, ret0, is_p)
   out=sum_join(out, ret0)
  if (cs.ret_a & 1)!=0: out.a|=rm
- is_fp_call=efid==NO && cei0.rk!=RK_IFACE_CALL && cei0.ty!=NO && cei0.ty<sm.tys.len && sm.tys[cei0.ty].kind==K_FNPTR
+ is_fp_call=efid==NO && cei0.rk!=RK_IFACE_CALL && cei0.ty!=NO && cei0.ty<sm.tys.len && (sm.tys[cei0.ty].kind in K_FNPTR,K_CLOSURE)
  has_es=(efid!=NO && efid<w.sum.store_n.len && w.sum.store_n[efid]>0) || (cei0.rk==RK_IFACE_CALL && cei0.r1<sm.ifaces.len) || is_fp_call
  use act_sl=vec.new<uint>(); use act_m=vec.new<SumMask>(); use act_g=vec.new<uint>(); use act_e=vec.new<uint>()
  for i..ex.ival:
@@ -183,7 +183,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   pi=safety_util.arg_to_param(sm, eid, i); slot=pi+1
   exp_ty=call_param_ty(sm, eid, pi)
   m=_payload_masks(w, av, exp_ty); au=m.b | m.a
-  bit=if slot<63: 1<<slot else: 1<<63
+  bit=slot_bit(slot)
   g=global_root_bit(sm, av)
   if (cs.reset_p & bit)!=0: w.cur.reset_p|=au
   if (cs.mut_p & bit)!=0:
@@ -359,12 +359,8 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
   reset=if is_ar && (f.name in "reset","rewind"): 1 else: 0
   sum.fns.push(ScfgFnSum{ret_b=mask is_arena=is_ar reset_p=reset})
  for _..nim: sum.iface_sums.push(ScfgFnSum{})
- use fnvals=vec.new<uint>()
- for i..sm.einfo.len:
-  ei=sm.einfo[i]
-  if ei.rk==RK_FNVAL && ei.r1<nf && !safety_util.has_u(&fnvals, ei.r1): fnvals.push(ei.r1)
- for ty..sm.tys.len:
-  if sm.tys[ty].kind==K_FNPTR { sum.fnptr_tys.push(ty); sum.fnptr_sums.push(ScfgFnSum{}) }
+ use targets=safety_arena.init_fnptr_cache(sm)
+ for ty in targets.fp_tys { sum.fnptr_tys.push(ty); sum.fnptr_sums.push(ScfgFnSum{}) }
  use if_idx=vec.new<uint>(); use if_fid=vec.new<uint>()
  for ii..sm.iimpls.len:
   im=sm.iimpls[ii]; if im.iid>=sm.ifaces.len: continue
@@ -398,7 +394,7 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
    nloc=if f.nlocals>f.par_n: f.nlocals else: f.par_n
    w=SumWalk{=sm sum=&sum non_own_recv=&non_own_recv =fid loc=vec.with_cap<SumMask>(nloc) cur=sum.fns[fid]}
    for pi..nloc:
-    if pi<f.par_n: w.loc.push(SumMask{b=if pi+1<63: 1<<(pi+1) else: 1<<63 p0f=if pi==0: 1<<63 else: 0})
+    if pi<f.par_n: w.loc.push(SumMask{b=slot_bit(pi+1) p0f=if pi==0: 1<<63 else: 0})
     else: w.loc.push(SumMask{})
    tm=_stmts_scan(&w, f.body_s, f.body_n, f.ret)
    if w.has_calls: has_calls[fid]=1
@@ -413,11 +409,8 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
    if fid<sum.store_n.len && sum.store_n[fid]>0:
     ss=sum.store_s[fid]; sn=sum.store_n[fid]
     for si in ss..ss+sn:
-     se=sum.stores[si]; dup=false
-     for j..sum.iface_stores.len:
-      ie=sum.iface_stores[j]
-      if ie.fid==idx && ie.dst_slot==se.dst_slot && ie.src_slot==se.src_slot && ie.dst_path==se.dst_path && ie.src_path==se.src_path && ie.borrow_src==se.borrow_src && ie.arena_src==se.arena_src { dup=true; break }
-     if !dup { se.fid=idx; sum.iface_stores.push(se); chg=true }
-  if update_fnptr_sums(sm, &sum, &fnvals): chg=true
+     se=sum.stores[si]; se.fid=idx
+     if join_store(&sum.iface_stores, se): chg=true
+  if update_fnptr_sums(sm, &sum, &targets): chg=true
   if !chg: break
  sum

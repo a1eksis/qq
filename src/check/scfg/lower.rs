@@ -22,7 +22,7 @@ impl<'a> Walker<'a> {
         self.cfg.expr_seen |= 1 << expr_kind(e);
         let dst = self.temp();
         let val = self.eval(id, e, dst);
-        if matches!(e, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. }
+        if matches!(e, Expr::StructLit { .. } | Expr::ArrayLit(_) | Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. }
             | Expr::Catch { .. } | Expr::Try(_) | Expr::Coalesce { .. }) {
             self.add_temp_drop(id, val);
         }
@@ -161,7 +161,7 @@ impl<'a> Walker<'a> {
             Expr::FStr(ref parts) => {
                 for part in parts { if let FPart::Expr(x, _) = part { self.expr_value(*x); } }
                 // Formatting materializes an owning buffer even when the call consumes a read-only view.
-                self.temp_drops.push(dst);
+                self.temp_drops.push((id, dst));
                 // Interpolations are evaluated above and do not occupy call operand slots.
                 op(SC_CALL).data(dst, SC_NO, SC_NO).flag(true)
             }

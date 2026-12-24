@@ -16,35 +16,39 @@ pub(super) fn prop_slot(cfg: &Scfg, st: &mut State, dst: u64, src_pid: u32, span
     if dst == u64::MAX || src_pid == SC_NO || src_pid as usize >= cfg.places.len() { return; }
     let sk = place_key(cfg, src_pid);
     let deps: Vec<_> = st.source_deps(sk).copied().collect();
-    if deps.is_empty() && (allow_temp || root_kind(sk) != SC_ROOT_TEMP) {
+    // Other fields may carry external loans alongside the projected temporary owner.
+    let projected = allow_temp && root_kind(sk) == SC_ROOT_TEMP && cfg.places[src_pid as usize].projection_len != 0;
+    if projected || (deps.is_empty() && (allow_temp || root_kind(sk) != SC_ROOT_TEMP)) {
         let _ = add_dep(st, Dep { place: dst, target: sk, origin: span, kind, ..Dep::default() });
-    } else {
-        for d in deps { let _ = add_dep(st, Dep { place: dst, kind: if kind == 3 { 3 } else { d.kind }, address: exact_address && d.address, ..d }); }
     }
+    for d in deps { let _ = add_dep(st, Dep { place: dst, kind: if kind == 3 { 3 } else { d.kind }, address: exact_address && d.address, ..d }); }
 }
 fn scalar_ptr(c: &Checked, eid: u32) -> bool {
     let Some(&ty) = c.expr_ty.get(&ExprId(eid)) else { return false };
     is_scalar_ty(c, ty) || matches!(c.types.get(ty), Ty::Ptr { inner, .. } if is_scalar_ty(c, *inner))
 }
 #[allow(clippy::too_many_arguments)]
-fn effect(c: &Checked, cfg: &Scfg, st: &mut State, pid: u32, eid: u32, span: ScfgSpan, mutates: bool, closes: bool, arena: bool) {
+fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid: u32, span: ScfgSpan, mutates: bool, closes: bool, arena: bool) {
     if pid == SC_NO || pid as usize >= cfg.places.len() || (!closes && scalar_ptr(c, eid)) { return; }
     let pk = place_key(cfg, pid); let rk = root_key(cfg, pid);
     let ek = if eid == SC_NO { u64::MAX } else { expr_key(c, cfg, ExprId(eid), 0) };
     let except = if ek == u64::MAX { pk } else { ek };
-    let pointer = c.expr_ty.get(&ExprId(eid)).is_some_and(|t| matches!(c.types.get(*t), Ty::Ptr { .. }));
+    let ty = expr_ty(c, eid).map(|ty| c.types.get(ty));
+    let pointer = matches!(ty, Some(Ty::Ptr { .. }));
+    // Replacing an owning element can drop its storage even through a slice alias.
+    let owner_slice = matches!(ty, Some(Ty::Slice { is_const: false, inner }) if facts.owns(*inner));
     if root_kind(rk) != SC_ROOT_TEMP {
         if closes { let _ = add_event(&mut st.closed, pk, span); st.end_lifetime(pk, span); }
         else if mutates && !pointer { st.inval(pk, span, arena); }
     }
-    if !pointer && !closes { return; }
+    if !pointer && !owner_slice && !closes { return; }
     let exact = pk != rk && st.deps.iter().any(|d| d.place == pk);
     // Effects change generations and events, leaving alias selectors intact.
     let deps_len = st.deps.len();
     for i in 0..deps_len {
         let d = st.deps[i];
         if d.place != pk && (exact || d.place != rk) { continue; }
-        if d.target == pk || d.target == rk || !d.physical() || (!pointer && d.kind == 0) { continue; }
+        if d.target == pk || d.target == rk || !d.physical() || (!pointer && !owner_slice && d.kind == 0) { continue; }
         if closes { let _ = add_event(&mut st.closed, d.target, span); st.end_lifetime(d.target, span); }
         else if mutates { st.inval_except(d.target, except, span, arena); }
         if closes && pointer { continue; }
@@ -304,7 +308,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     let args = actual_args(c, op.origin_expr);
     let arg_bit = |i: usize, param: Option<usize>| {
         let pi = param.unwrap_or(i);
-        (pi, if pi < 63 { 1u64 << (pi + 1) } else { 0 })
+        (pi, slot_bit(pi + 1))
     };
     let arg_place = |i: usize| cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
     let view_arg = |arg: super::super::args::ActualArg| is_view_expr(c, arg.expr.0)
@@ -360,7 +364,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                         if cs.mut_self_fmask & (1 << i) != 0 { st.inval_except(compose_field(key, i), except, op.span, inc_ar); }
                     }
                 }
-            } else { effect(c, cfg, st, op.place, recv.map_or(SC_NO, |id| id.0), op.span, cs.mut_p & 1 != 0, cs.close_p & 1 != 0, inc_ar); }
+            } else { effect(c, cfg, st, facts, op.place, recv.map_or(SC_NO, |id| id.0), op.span, cs.mut_p & 1 != 0, cs.close_p & 1 != 0, inc_ar); }
         }
     }
     // Indexed receivers share the containing key. Only a direct local or its exact pointer replaces the whole Vec.
@@ -459,7 +463,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                     && cs.mut_p0_fmask & (1 << 63) == 0 && direct_call_id(c, op.origin_expr).is_some()
                     && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
                     parameter::mutated(cfg, st, arg_place(i), cs.mut_p0_fmask, op.span, false, expr_key(c, cfg, arg.expr, 0));
-                } else { effect(c, cfg, st, arg_place(i), arg.expr.0, op.span, cs.mut_p & bit != 0, cs.close_p & bit != 0, false); }
+                } else { effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, cs.mut_p & bit != 0, cs.close_p & bit != 0, false); }
             }
         }
         if (cs.mut_p | cs.scalar_mut | cs.close_p) & bit != 0 { st.kill_splits(place_key(cfg, arg_place(i))); }

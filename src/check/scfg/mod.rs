@@ -129,7 +129,7 @@ struct Walker<'a> {
     locals: Vec<Local>,
     bindings: Vec<(&'a str, u32)>,
     generations: Vec<u32>,
-    temp_drops: Vec<u32>,
+    temp_drops: Vec<(ExprId, u32)>,
     temp_base: usize,
 }
 
@@ -258,10 +258,28 @@ impl<'a> Walker<'a> {
             _ => self.root(SC_ROOT_TEMP, id.0),
         }
     }
+    // A field or fixed-array element borrows its evaluated aggregate until cleanup.
+    // Crossing a pointer or slice selects separate backing storage.
+    fn projected_owner(&mut self, id: ExprId, place: u32, value: u32) -> u32 {
+        if !self.facts.owns(self.c.ty_of(id)) || self.temp_drops.is_empty() { return value; }
+        let place = if place == SC_NO { self.place(id) } else { place };
+        let Some(p) = self.cfg.places.get(place as usize).copied() else { return value };
+        if p.root_kind != SC_ROOT_TEMP || p.projection_len == 0 { return value; }
+        let path = &self.cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize];
+        for step in path {
+            match *self.expr(ExprId(step.origin_expr)) {
+                Expr::Field { base, .. } if matches!(self.c.types.get(self.c.ty_of(base)), Ty::Struct(_)) => {}
+                Expr::Index { base, .. } if matches!(self.c.types.get(self.c.ty_of(base)), Ty::Array { .. }) => {}
+                _ => return value,
+            }
+        }
+        let Some(&(_, root)) = self.temp_drops.iter().rev().find(|(expr, _)| expr.0 == p.root) else { return value };
+        self.cfg.add_place(ScfgPlace { root: self.cfg.places[root as usize].root, ..p })
+    }
     fn bind_temp(&mut self, id: ExprId, value: u32) -> u32 {
         let place = self.place(id);
         if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP)
-            && value != SC_NO { value } else { place }
+            && value != SC_NO { self.projected_owner(id, place, value) } else { place }
     }
     fn address_place(&mut self, id: ExprId, fallback: u32, depth: u8) -> u32 {
         if depth >= 64 { self.cfg.failed = true; return fallback; }
@@ -309,14 +327,14 @@ impl<'a> Walker<'a> {
         matches!(*self.c.types.get(ty), Ty::Struct(s) if is_uninit_struct(&self.c.types, &self.c.program.modules, s))
     }
     fn add_temp_drop(&mut self, id: ExprId, dst: u32) {
-        if self.facts.owns(self.c.ty_of(id)) { self.temp_drops.push(dst); }
+        if dst != SC_NO && self.facts.owns(self.c.ty_of(id)) { self.temp_drops.push((id, dst)); }
     }
     fn consume_temp(&mut self, val: u32) {
-        if let Some(i) = self.temp_drops.iter().rposition(|&p| p == val) { self.temp_drops.swap_remove(i); }
+        if let Some(i) = self.temp_drops.iter().rposition(|&(_, p)| p == val) { self.temp_drops.swap_remove(i); }
     }
     fn flush(&mut self, span: Span, keep: u32) {
         for i in (self.temp_base..self.temp_drops.len()).rev() {
-            let p = self.temp_drops[i];
+            let (_, p) = self.temp_drops[i];
             if p != keep { self.point(None, span, op(SC_DROP).sub(2).data(SC_NO, SC_NO, p).aux(SC_NO)); }
         }
         self.temp_drops.truncate(self.temp_base);
@@ -386,7 +404,9 @@ impl Walker<'_> {
         let dst = self.temp();
         if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP)
             || (place == SC_NO && recv.is_some() && matches!(summary::resolved_call(self.c, id.0),
-                Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))) { place = cal; }
+                Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))) {
+            place = recv.map_or(cal, |base| self.projected_owner(base, place, cal));
+        }
         let call = match name {
             _ if summary::closes_value(self.c, id.0) => {
                 let p = if let Some(base) = recv {

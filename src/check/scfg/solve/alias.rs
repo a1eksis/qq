@@ -250,7 +250,7 @@ fn nested_mutations(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: Exp
             for (i, arg) in actual_args(c, eid.0).enumerate() {
                 nested_mutations(c, cfg, st, sum, arg.expr, out, depth + 1);
                 let pi = arg.param.unwrap_or(i);
-                let bit = if pi < 63 { 1u64 << (pi + 1) } else { 0 };
+                let bit = slot_bit(pi + 1);
                 if (cs.ret_a & bit == 0 || cs.ret_b & bit != 0) && !arena_ty(c, c.ty_of(arg.expr)) && mut_mask & bit != 0 {
                     let full = (cs.mut_p | cs.close_p) & bit != 0;
                     write::argument(c, cfg, st, arg.expr, full, 0, out);
@@ -421,7 +421,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
     for (i, arg) in actual_args(c, op.origin_expr).enumerate().take(op.target as usize) {
         let pid = cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
         let pi = arg.param.unwrap_or(i);
-        let bit = if pi < 63 { 1u64 << (pi + 1) } else { 0 };
+        let bit = slot_bit(pi + 1);
         let ty = c.ty_of(arg.expr);
         let mut nested = Vec::new();
         nested_mutations(c, cfg, st, sum, arg.expr, &mut nested, 0);

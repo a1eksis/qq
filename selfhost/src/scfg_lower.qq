@@ -41,7 +41,7 @@ _call(w *LowerWalk, eid uint) uint uses alloc mem io:
  if ce.kind==EK_FIELD && cal!=NO:
   is_tmp_r=recv_p!=NO && w.cfg.places[recv_p].root_kind==SC_ROOT_TEMP
   is_m_call=recv_p==NO && ex.a<w.sm.einfo.len && (w.sm.einfo[ex.a].rk in RK_METHOD,RK_IFACE_CALL)
-  if is_tmp_r || is_m_call: recv_p=cal
+  if is_tmp_r || is_m_call: recv_p=projected_owner(w,ce.a,recv_p,cal)
  if closes_value(w.sm, eid):
   target=if ce.kind==EK_FIELD: bind_temp(w,ce.a,cal) elif recv_p!=NO: recv_p else: close_target(w,eid,arg_s,cal)
   expr_op(w,SC_CLOSE,0,eid,dst,target,target,NO,0,0,0)
@@ -62,7 +62,7 @@ _call(w *LowerWalk, eid uint) uint uses alloc mem io:
  if is_div_builtin(w.sm, eid):
   expr_op(w,SC_EXIT,SC_RETURN,eid,NO,NO,NO,0,0,0,1)
   w.cfg.blocks[w.block].closed=true
- elif eid<w.sm.einfo.len: add_temp_drop(w, dst, w.sm.einfo[eid].ty)
+ else: add_temp_drop(w,eid,dst)
  dst
 
 _tail_copy(w *LowerWalk, s, n, dst, eid uint) uses alloc mem io:
@@ -180,9 +180,9 @@ _expr(w *LowerWalk, eid uint) uint uses alloc mem io:
    for i..ex.c { if w.sm.ctx.ids[ex.a+i]!=NO: _= _expr(w,w.sm.ctx.ids[ex.a+i]) }
    // Interpolations are evaluated above and do not occupy call operand slots.
    expr_op(w,SC_CALL,0,eid,dst,NO,NO,0,0,0,1)
-   w.temp_drops.push(dst)
+   w.temp_drops.push(TempDrop{eid dst})
   _: w.cfg.failed=true
- if (k in EK_IF,EK_MATCH,EK_TRUST,EK_TRY,EK_CATCH,EK_COALESCE) && eid<w.sm.einfo.len: add_temp_drop(w,dst,w.sm.einfo[eid].ty)
+ if k in EK_STRUCT,EK_ARRAY,EK_IF,EK_MATCH,EK_TRUST,EK_TRY,EK_CATCH,EK_COALESCE: add_temp_drop(w,eid,dst)
  w.depth--; dst
 
 _cleanup(w *LowerWalk, dm, lm uint, origin, file, line, col uint, skip_p uint=NO, pop bool=true) uses alloc mem io:
@@ -416,7 +416,7 @@ lower_fn(sm *Sema, fid uint) Scfg uses alloc mem io:
  cfg.fn_id=fid; f=sm.fns[fid]
  src=if f.file<sm.ctx.files.len: sm.ctx.files[f.file].src else: ""
  w=LowerWalk{=sm cfg=&cfg lines=sigs.build_lines(src) block=0 next_temp=sm.ctx.exprs.len
-  defers=vec.new<DeferEntry>() loops=vec.new<LoopEntry>() locals=vec.new<LocalEntry>() generations=vec.new<uint>() temp_drops=vec.new<uint>() in_helper=drop_plan.is_helper(sm, fid)}
+  defers=vec.new<DeferEntry>() loops=vec.new<LoopEntry>() locals=vec.new<LocalEntry>() generations=vec.new<uint>() temp_drops=vec.new<TempDrop>() in_helper=drop_plan.is_helper(sm, fid)}
  for pi..f.par_n { pt=sm.fparams[f.par_s+pi].ty; if check_send_decl(sm, pt): record_op(&w,SC_CHECK_SEND,2,NO,f.file,f.line,f.col,0,NO,NO,NO,pt,0,0,0) }
  if check_send_decl(sm, f.ret): record_op(&w,SC_CHECK_SEND,2,NO,f.file,f.line,f.col,0,NO,NO,NO,f.ret,0,0,0)
  ret_v=NO

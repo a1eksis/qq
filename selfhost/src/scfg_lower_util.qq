@@ -15,20 +15,20 @@ pkg struct LowerWalk:
  loops Vec<LoopEntry>
  locals Vec<LocalEntry>
  generations Vec<uint>
- temp_drops Vec<uint>
+ temp_drops Vec<TempDrop>
  temp_base uint
  in_helper bool
 
 pkg LowerWalk.close() uses alloc:
  lines.close(); defers.close(); loops.close(); locals.close(); generations.close(); temp_drops.close()
 
-pkg add_temp_drop(w *LowerWalk, val, ty uint) uses alloc:
- if val!=NO && is_owns_ty(w.sm, ty): w.temp_drops.push(val)
+pkg add_temp_drop(w *LowerWalk, eid, val uint) uses alloc:
+ if val!=NO && eid<w.sm.einfo.len && is_owns_ty(w.sm,w.sm.einfo[eid].ty): w.temp_drops.push(TempDrop{eid val})
 
 pkg flush_temp_drops(w *LowerWalk, file, line, col uint, keep uint=NO) uses alloc:
  base=w.temp_base
  i=w.temp_drops.len
- while i>base { i--; p=w.temp_drops[i]; if p!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
+ while i>base { i--; p=w.temp_drops[i].place; if p!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
  w.temp_drops.truncate(base)
 
 pkg branch_value(w *LowerWalk, eid, source, val, dst uint) uses alloc:
@@ -105,9 +105,29 @@ pkg lower_place(w *LowerWalk, eid uint) uint uses alloc:
  if ex.kind==EK_INDEX { base=lower_place(w,ex.a); return if base==NO: NO else: proj_place(w,base,SC_PROJ_INDEX,ex.b,eid) }
  mk_root(w,SC_ROOT_TEMP,eid,0)
 
+// Only inline projections retain the evaluated aggregate's cleanup root.
+pkg projected_owner(w *LowerWalk, eid, sp, val uint) uint uses alloc:
+ if w.temp_drops.len==0 || eid>=w.sm.einfo.len || !is_owns_ty(w.sm,w.sm.einfo[eid].ty): return val
+ if sp==NO: sp=lower_place(w,eid)
+ if sp>=w.cfg.places.len: return val
+ p=w.cfg.places[sp]
+ if p.root_kind!=SC_ROOT_TEMP || p.projection_n==0: return val
+ for i in p.projection_s..p.projection_s+p.projection_n:
+  ex=w.sm.ctx.exprs[w.cfg.projections[i].origin_expr]
+  if ex.a>=w.sm.einfo.len: return val
+  ty=w.sm.einfo[ex.a].ty
+  if ty>=w.sm.tys.len: return val
+  k=w.sm.tys[ty].kind
+  if !(ex.kind==EK_FIELD && k==K_STRUCT || ex.kind==EK_INDEX && k==K_ARRAY): return val
+ i=w.temp_drops.len
+ while i>0:
+  i--; t=w.temp_drops[i]
+  if t.expr==p.root { p.root=w.cfg.places[t.place].root; return w.cfg.add_place(p) }
+ val
+
 pkg bind_temp(w *LowerWalk, eid, val uint) uint uses alloc:
  sp=lower_place(w,eid)
- if sp<w.cfg.places.len && w.cfg.places[sp].root_kind==SC_ROOT_TEMP && val!=NO: val else: sp
+ if sp<w.cfg.places.len && w.cfg.places[sp].root_kind==SC_ROOT_TEMP && val!=NO: projected_owner(w,eid,sp,val) else: sp
 
 pkg address_place(w *LowerWalk, eid, fallback, depth uint) uint uses alloc:
  if depth>=64 { w.cfg.failed=true; return fallback }

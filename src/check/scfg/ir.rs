@@ -36,6 +36,9 @@ pub const SC_PROJ_DEREF: u8 = 3;
 pub const SC_NO: u32 = u32::MAX;
 pub const SC_MAX_OPS: usize = 100_000;
 
+// Slot zero is the receiver. Slot 63 joins every remaining argument.
+pub fn slot_bit(slot: usize) -> u64 { 1u64 << slot.min(63) }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScfgSpan {
     pub file: u32,

@@ -168,7 +168,7 @@ pub(crate) fn call_store_edges<'a>(c: &Checked, sum: &'a Summary, eid: u32) -> &
     let Some((fid, iid, mid)) = call_target(c, eid) else {
         if eid == SC_NO { return &[]; }
         let Expr::Call { callee, .. } = c.program.arena.get_expr(crate::ast::ExprId(eid)).0 else { return &[] };
-        if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::FnPtr { .. })) {
+        if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::FnPtr { .. } | Ty::Closure { .. })) {
             return sum.fnptr_stores.get(c.ty_of(*callee).0 as usize).map_or(&[], Vec::as_slice);
         }
         return &[];
@@ -202,12 +202,8 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PollFds))) => FnSummary { mut_p: 8, ..FnSummary::default() },
             Some(ExprRes::EnumVal(..) | ExprRes::EnumConstruct(..)) => FnSummary { ret_b: u64::MAX, ..FnSummary::default() },
             Some(ExprRes::ExternFn(xid)) => unknown_extern_summary(c, *xid),
-            _ if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::FnPtr { .. })) => {
+            _ if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::FnPtr { .. } | Ty::Closure { .. })) => {
                 sum.fnptr.get(c.ty_of(*callee).0 as usize).copied().unwrap_or_else(top)
-            }
-            _ if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::Closure { .. })) => {
-                let gp = if c.globals.is_empty() { 0 } else { u64::MAX };
-                FnSummary { ret_b: u64::MAX, mut_p: u64::MAX, glob_p: gp, glob_mut: gp, ..FnSummary::default() }
             }
             _ => FnSummary::default(),
         };
@@ -265,7 +261,7 @@ fn unknown_extern_summary(c: &Checked, xid: crate::types::ExternId) -> FnSummary
     let mut out = FnSummary { glob_mut: u64::MAX, ..FnSummary::default() };
     let ret_view = super::super::safety_util::is_escape_ty(&c.types, ex.ret, &mut Vec::new());
     for (i, &(_, ty)) in ex.params.iter().enumerate() {
-        let bit = 1u64 << (i + 1).min(63);
+        let bit = super::ir::slot_bit(i + 1);
         let ext_mut = super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, ty, &mut Vec::new());
         if !is_const_read_only_param(c, ty) && ext_mut { out.mut_p |= bit; }
         let esc = super::super::safety_util::is_escape_ty(&c.types, ty, &mut Vec::new()) || ext_mut;
@@ -303,7 +299,14 @@ fn interface_impls(c: &Checked) -> Vec<(usize, Vec<FnId>)> {
     out
 }
 
-fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)], fnvals: &[FnId]) -> bool {
+// A closure thunk has an environment slot ahead of the visible arguments.
+// Its final slot may represent both the last distinct argument and the overflow group.
+fn visible_slots(slot: u8, shift: u8, arity: usize) -> std::ops::RangeInclusive<u8> {
+    let first = slot - shift;
+    first..=if slot == 63 && arity >= 63 { 63 } else { first }
+}
+
+fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)], targets: &[Vec<(FnId, bool)>; 2]) -> bool {
     let mut changed = false;
     for (iid, fids) in impls {
         for (mid, fid) in fids.iter().enumerate() {
@@ -321,27 +324,46 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
         }
     }
     for (ti, t) in c.types.tys.iter().enumerate() {
-        let Ty::FnPtr { params, ret } = t else { continue };
+        let (params, ret, shift, mut aliases) = match t {
+            Ty::FnPtr { params, ret } => (params, ret, 0, false),
+            Ty::Closure { params, ret, effects } => (params, ret, 1, effects.0 & (Effects::MEM.0 | Effects::STATE.0) != 0),
+            _ => continue,
+        };
         let mut out = FnSummary::default();
         let mut found = false;
-        for fid in fnvals {
+        for &(fid, captures) in &targets[shift] {
             let f = &c.fns[fid.0 as usize];
             if f.fallible || !f.errs.is_empty() || f.recv.is_some() || f.recv_enum.is_some()
-                || f.params.len() != params.len() || f.ret != *ret
-                || !f.params.iter().zip(params).all(|(p, ty)| c.types.fn_param_accepts(p.1, *ty)) { continue; }
+                || f.params.len() != params.len() + shift || f.ret != *ret
+                || !f.params[shift..].iter().zip(params).all(|(p, ty)| p.1 == *ty || (shift == 0 && c.types.fn_param_accepts(p.1, *ty))) { continue; }
             found = true;
-            merge(&mut out, sum.fns[fid.0 as usize]);
+            aliases |= captures;
+            if shift == 0 { merge(&mut out, sum.fns[fid.0 as usize]); }
             let start = sum.stores.partition_point(|e| e.fid < fid.0);
             let end = sum.stores.partition_point(|e| e.fid <= fid.0);
+            let shift = shift as u8;
             for edge in &sum.stores[start..end] {
-                let edge = StoreEdge { fid: 0, ..*edge };
-                if !sum.fnptr_stores[ti].contains(&edge) {
-                    sum.fnptr_stores[ti].push(edge);
-                    changed = true;
+                if shift != 0 && (edge.dst_slot <= shift || edge.src_slot <= shift) { continue; }
+                for dst_slot in visible_slots(edge.dst_slot, shift, params.len()) {
+                    for src_slot in visible_slots(edge.src_slot, shift, params.len()) {
+                        let edge = StoreEdge { fid: 0, dst_slot, src_slot, ..*edge };
+                        if !sum.fnptr_stores[ti].contains(&edge) {
+                            sum.fnptr_stores[ti].push(edge);
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
-        if !found { out = unknown_fnptr_summary(c, params); }
+        if shift != 0 {
+            // A matching thunk contributes stores but does not close an open callback.
+            // Captures or external state may alias even a read-only argument.
+            let gm = if c.globals.is_empty() { 0 } else { u64::MAX };
+            let gp = if found { gm } else { u64::MAX };
+            let overflow = params.len() >= 63;
+            out = FnSummary { glob_p: gp, glob_mut: gm, ret_all: overflow, glob_all: overflow && gp != 0, ..top() };
+            if !aliases { clear_const_mut_params(c, params, &mut out); }
+        } else if !found { out = unknown_fnptr_summary(c, params); }
         changed |= merge(&mut sum.fnptr[ti], out);
     }
     changed
@@ -376,9 +398,18 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
     for (iid, fids) in &impls {
         sum.iface_has[*iid][..fids.len()].fill(true);
     }
-    let mut fnvals: Vec<_> = c.expr_res.values().filter_map(|r| if let ExprRes::FnVal(f) = r { Some(*f) } else { None }).collect();
-    fnvals.sort_by_key(|f| f.0);
-    fnvals.dedup();
+    let mut targets = [Vec::new(), Vec::new()];
+    for r in c.expr_res.values() {
+        match r {
+            ExprRes::FnVal(fid) => targets[0].push((*fid, false)),
+            ExprRes::Closure { thunk, captures } => targets[1].push((*thunk, !captures.is_empty())),
+            _ => {}
+        }
+    }
+    for group in &mut targets {
+        group.sort_unstable_by_key(|(fid, captures)| (fid.0, *captures));
+        group.dedup();
+    }
     let mut bodies: Vec<_> = c.fn_bodies.iter().collect();
     bodies.sort_by_key(|(f, ..)| f.0);
     let mut has_calls = vec![false; c.fns.len()];
@@ -401,7 +432,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         }
         sum.stores.sort_by_key(|e| e.fid);
         sum.indexed_stores = sum.stores.len();
-        changed |= update_indirect(c, &mut sum, &impls, &fnvals);
+        changed |= update_indirect(c, &mut sum, &impls, &targets);
         if !changed { break; }
     }
     sum.intra_edges.sort_by_key(|e| e.fid);

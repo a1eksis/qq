@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone disjoint verification harness for RFC P1-13 Tier 1 SCFG boundaries.
+"""Standalone disjoint verification harness for RFC P1-13 SCFG boundaries.
 
 Tests both Stage 0 (qqc --safety-cfg-shadow) and Selfhost (bin/qq --safety-cfg-shadow)
 without touching bench/safety_matrix.py.
@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from safety_cfg_parity import compare
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -306,10 +307,85 @@ f() uint uses alloc mem:
  gate(|| b.len, trust { b.close(); 0 })
 """,
     ),
+    # 6. Closure parameters, projected stores, and conservative environment aliases
+    P113Case("closure_forward_const_read_ok", "closures", (), """import std/str
+apply(cb Fn(const *str.Buf) uint, p const *str.Buf) uint: cb(p)
+f(p const *str.Buf, cb Fn(const *str.Buf) uint) uint:
+ v = p.as_str()
+ _ = apply(cb, p)
+ v.len
+"""),
+    P113Case("closure_const_capture_alias_e130", "closures", ("E130",), """import std/str
+f() uint uses alloc:
+ b = str.buf_from("owner")
+ v = b.as_str()
+ ptr = &b
+ cb Fn(const *str.Buf) uint uses alloc = |p| { ptr.push("x"); p.len }
+ _ = cb(&b)
+ v.len
+"""),
+    P113Case("closure_const_cell_e130", "closures", ("E130",), """import std/cell
+struct Boxed: c cell.Cell<uint>, data uint[2]
+f(p const *Boxed, cb Fn(const *Boxed)) uint:
+ v = p.data[:]
+ cb(p)
+ v[0]
+"""),
+    P113Case("closure_store_direct_e130", "closures", ("E130",), """import std/str
+struct Slot: text str
+f() uint uses alloc:
+ s = Slot{"init"}
+ b = str.buf_from("owner")
+ cb Fn(*Slot, str) = |d,v| { d.text = v }
+ cb(&s, b.as_str())
+ b.push("x")
+ s.text.len
+"""),
+    P113Case("closure_store_forward_join_e130", "closures", ("E130",), """import std/str
+struct Slot: text str
+apply(d *Slot, v str, cb Fn(*Slot, str)): cb(d, v)
+f(flag bool) uint uses alloc:
+ s = Slot{"init"}
+ b = str.buf_from("owner")
+ cb Fn(*Slot, str) = |d,v| { _ = v.len }
+ if flag: cb = |d,v| { d.text = v }
+ apply(&s, b.as_str(), cb)
+ b.push("x")
+ s.text.len
+"""),
+    P113Case("closure_open_stack_escape_e122", "closures", ("E122",), """import std/str
+f(cb Fn(const *str.Buf) uint) uint uses alloc:
+ b = str.buf_from("owner")
+ cb(&b)
+"""),
+    P113Case("closure_overflow_return_e130", "closures", ("E130",), f"""import std/str
+f(p *str.Buf, cb Fn({"uint, " * 63}const *str.Buf) str) uint uses alloc:
+ v = cb({"0, " * 63}p)
+ p.push("grow")
+ v.len
+"""),
+    P113Case("closure_overflow_global_e122", "closures", ("E122",), f"""import std/str
+mut count = 0
+f(cb Fn({"uint, " * 63}const *str.Buf) uint uses state) uint uses alloc state:
+ b = str.buf_from("owner")
+ cb({"0, " * 63}&b)
+"""),
+    P113Case("closure_overflow_mutation_e130", "closures", ("E130",), f"""import std/str
+f(p *str.Buf, q const *str.Buf, cb Fn({"uint, " * 62}const *str.Buf, *str.Buf) uint) uint:
+ v = p.as_str()
+ _ = cb({"0, " * 62}q, p)
+ v.len
+"""),
+    *(P113Case(f"closure_slice_{name}", "closures", expected, f"""import std/str
+f(p {qual}[]str.Buf, cb Fn({qual}[]str.Buf) uint) uint:
+ v = p[0].as_str()
+ _ = cb(p)
+ v.len
+""") for name, qual, expected in (("mutable_e130", "", ("E130",)), ("readonly_ok", "const ", ()))),
 )
 
 
-def run_shadow(binary: Path, src: Path, env: dict[str, str]) -> tuple[list[str], bool, str]:
+def run_shadow(binary: Path, src: Path, env: dict[str, str]) -> tuple[dict, str]:
     cp = subprocess.run(
         [str(binary), "check", "--json", "--safety-cfg-shadow", str(src)],
         cwd=ROOT,
@@ -319,16 +395,15 @@ def run_shadow(binary: Path, src: Path, env: dict[str, str]) -> tuple[list[str],
         timeout=30,
     )
     if cp.returncode < 0:
-        return [], False, f"crash rc={cp.returncode}: {cp.stderr}"
+        return {}, f"crash rc={cp.returncode}: {cp.stderr}"
     try:
         data = json.loads(cp.stdout)
     except json.JSONDecodeError as exc:
-        return [], False, f"bad json: {exc}: {cp.stdout[:200]}"
+        return {}, f"bad json: {exc}: {cp.stdout[:200]}"
     shadow = data.get("safety_cfg_shadow")
     if not isinstance(shadow, dict) or not shadow.get("ok"):
-        return [], False, f"shadow failed: {shadow}"
-    codes = sorted({f["code"] for f in shadow.get("findings", [])})
-    return codes, True, ""
+        return {}, f"shadow failed: {shadow}"
+    return shadow, ""
 
 
 def main(argv: list[str]) -> int:
@@ -354,10 +429,17 @@ def main(argv: list[str]) -> int:
         for case in selected:
             src = Path(td) / f"{case.name}.qq"
             src.write_text(case.source, encoding="utf-8")
-            c0, ok0, err0 = run_shadow(s0, src, env)
-            c1, ok1, err1 = run_shadow(sh, src, env)
+            r0, err0 = run_shadow(s0, src, env)
+            r1, err1 = run_shadow(sh, src, env)
+            c0, c1 = (sorted({f["code"] for f in report.get("findings", [])}) for report in (r0, r1))
             want = sorted(case.expect_scfg)
-            parity = ok0 and ok1 and c0 == c1
+            parity = bool(r0 and r1)
+            if parity:
+                try:
+                    compare(r0, r1)
+                    assert not r0["fns_widened"], "widened function"
+                except AssertionError as error:
+                    parity, err0 = False, str(error)
             matched = parity and c0 == want
             if matched:
                 if case.xfail_baseline and not args.strict:

@@ -20,9 +20,6 @@ const SELF: Mask = Mask(1, 0, 1 << 63, 1 << 63, 0);
 fn join(a: Mask, b: Mask) -> Mask {
     Mask(a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3 | b.3, a.4 | b.4)
 }
-fn bit(slot: usize) -> u64 {
-    if slot < 64 { 1u64 << slot } else { 0 }
-}
 
 struct Walk<'a> {
     c: &'a Checked,
@@ -351,7 +348,7 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         has_calls: false,
     };
     for (i, (name, _, _)) in sig.params.iter().enumerate() {
-        w.locals.push((name.clone(), Mask(1 << (i + 1).min(63), 0, 0, 0, if i == 0 { 1 << 63 } else { 0 }), true));
+        w.locals.push((name.clone(), Mask(super::ir::slot_bit(i + 1), 0, 0, 0, if i == 0 { 1 << 63 } else { 0 }), true));
     }
     let m = w.stmts(body, Some(sig.ret));
     if facts.escape(sig.ret) || facts.owns(sig.ret) {

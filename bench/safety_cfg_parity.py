@@ -201,6 +201,36 @@ width(s str) uint: s.len
 f(flag bool) uint uses alloc:
  width(if flag { b=str.repeat("x",2); b.as_str() } else: "")
 ''', False, ("E130",)),
+    "projected_owner": ('''import std/str
+struct Wrap: inner str.Buf
+struct Record: label str,items Wrap[1]
+mk_wrap() Wrap uses alloc: Wrap{inner=str.buf_from("x")}
+make(label str) Record uses alloc: Record{label [mk_wrap()]}
+f(label str, flag bool) uint uses alloc:
+ a = str.buf_from("x").as_str()
+ b = mk_wrap().inner.as_str()
+ c = [str.buf_from("x")][0].as_str()
+ d = make(label).items[0].inner.as_str()
+ e = (if flag: mk_wrap() else: mk_wrap()).inner.as_str()
+ a.len+b.len+c.len+d.len+e.len
+''', False, ("E122",) * 6),
+    "projected_owner_scope": ('''import std/str
+struct Wrap: inner str.Buf
+struct Mixed: label str,p *Wrap,items []str.Buf,other str.Buf
+mk_wrap() Wrap uses alloc: Wrap{str.buf_from("x")}
+keep(w Wrap) Wrap: w
+width(v str) uint: v.len
+f(label str, p *Wrap, items []str.Buf) uint uses alloc:
+ w=keep(mk_wrap())
+ a=[mk_wrap()]
+ s=w.inner.as_str()
+ t=a[0].inner.as_str()
+ u=Mixed{label p items str.buf_from("x")}.label
+ v=Mixed{label p items str.buf_from("x")}.p.inner.as_str()
+ r=Mixed{label p items str.buf_from("x")}.items[0].as_str()
+ n=width(mk_wrap().inner.as_str())+width([str.buf_from("x")][0].as_str())
+ s.len+t.len+u.len+v.len+r.len+n
+''', True, ()),
     "branch_result_owner": ('''import std/str
 f(flag bool) uint uses alloc:
  s=(if flag: str.repeat("a",1) else: str.repeat("b",2)).as_str()
@@ -360,6 +390,14 @@ def check_cases(binaries):
             actual = Counter(row["code"] for row in reports[0]["findings"])
             assert actual == Counter(codes), (name, actual, codes)
             check_spans(name, reports[0]["findings"])
+            if name == "projected_owner":
+                rows = reports[0]["findings"]
+                assert sorted(row["primary"]["line"] for row in rows) == list(range(7, 13)), rows
+                for row in rows:
+                    line = row["primary"]["line"]
+                    if line < 12:
+                        assert row["invalidation"] == row["primary"], row
+                        assert (row["origin"]["line"], row["origin"]["col"]) == (line, 6), row
         for name, source in MALFORMED_INPUTS.items():
             path.write_text(source)
             # Recovery from a malformed call must preserve legacy errors and defined shadow output.

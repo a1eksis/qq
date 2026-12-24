@@ -152,7 +152,7 @@ impl Walk<'_> {
             let m = self.payload(a.expr, expected);
             let pi = a.param.unwrap_or(i);
             let slot = pi + 1;
-            let b = bit(slot.min(63));
+            let b = super::super::ir::slot_bit(slot);
             let global = self.global_root(a.expr);
             if cs.reset_p & b != 0 { self.cur.reset_p |= m.0 | m.1; }
             if cs.mut_p & b != 0 {

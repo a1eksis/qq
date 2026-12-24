@@ -73,11 +73,14 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
  pk=place_key(cfg, pid); rk=root_key(cfg, pid)
  epk=if arg_eid!=NO: expr_place_key(sm, cfg.fn_id, arg_eid) else: NO
  exc=if epk!=NO: epk else: pk
- is_ptr=arg_eid!=NO && arg_eid<sm.einfo.len && sm.einfo[arg_eid].ty<sm.tys.len && sm.tys[sm.einfo[arg_eid].ty].kind==K_PTR
+ is_ptr=false; owner_slice=false
+ if arg_eid<sm.einfo.len && sm.einfo[arg_eid].ty<sm.tys.len:
+  t=sm.tys[sm.einfo[arg_eid].ty]; is_ptr=t.kind==K_PTR
+  owner_slice=t.kind==K_SLICE && !t.flag && _is_owning_ty(sm,t.a)
  if key_root_kind(rk)!=SC_ROOT_TEMP:
   if do_close { st.mark_closed(pk, sp); st.end_lifetime(pk, sp) }
   elif do_mut && !is_ptr: st.invalidate_deps_on(pk, sp, inc_ar)
- if !is_ptr && !do_close: return
+ if !is_ptr && !owner_slice && !do_close: return
  has_exact=false
  if pk!=rk:
   for j..st.deps.len { if st.deps[j].place==pk { has_exact=true; break } }
@@ -85,7 +88,7 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
  for j..n:
   d=st.deps[j]
   if d.place!=pk && (has_exact || d.place!=rk): continue
-  if d.target==pk || d.target==rk || !dep_physical(d) || (!is_ptr && d.kind==0): continue
+  if d.target==pk || d.target==rk || !dep_physical(d) || (!is_ptr && !owner_slice && d.kind==0): continue
   if do_close { st.mark_closed(d.target, sp); st.end_lifetime(d.target, sp) }
   elif do_mut: st.invalidate_deps_on_except(d.target, exc, sp, inc_ar)
   if do_close && is_ptr: continue
@@ -233,7 +236,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
   for i..arg_n:
    if arg_s+i>=cfg.values.len || i>=call.ival: break
    pi=safety_util.arg_to_param(sm, eid, i)
-   if pi>=63 || (cs.reset_p & (1<<(pi+1)))==0: continue
+   if (cs.reset_p & slot_bit(pi+1))==0: continue
    slot_keys(sm, cfg, st, cfg.values[arg_s+i], sm.ctx.cargs[call.d+i].val, &keys)
    for j..keys.len: st.invalidate_loans(keys[j], op.span, true)
  inc_ar=(cs.reset_p & 1)!=0
@@ -294,7 +297,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
     ex0=sm.ctx.exprs[eid]
     for i..arg_n:
      if arg_s+i>=cfg.values.len || i>=ex0.ival: break
-     pi=safety_util.arg_to_param(sm, eid, i); bit=if pi<63: 1<<(pi+1) else: 0
+     pi=safety_util.arg_to_param(sm, eid, i); bit=slot_bit(pi+1)
      if ((cs.ret_b | cs.ret_a) & bit)==0 && !(cs.ret_all && pi>=63): continue
      ae=sm.ctx.cargs[ex0.d+i].val
      pt=call_param_ty(sm, eid, pi)
@@ -333,7 +336,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
     if arg_s+i>=cfg.values.len || i>=ex.ival: break
     ae=sm.ctx.cargs[ex.d+i].val; pi=safety_util.arg_to_param(sm, eid, i)
     if !_is_view_expr(sm, ae) && !_is_view_ty(sm, call_param_ty(sm, eid, pi)) && !_is_owning_expr(sm, ae): continue
-    bit=if pi<63: 1<<(pi+1) else: 0
+    bit=slot_bit(pi+1)
     if (cs.glob_p & bit)==0 && !(cs.glob_all && pi>=63): continue
     ak=place_key(cfg, cfg.values[arg_s+i])
     if key_root_kind(ak)==SC_ROOT_TEMP && (sm.ctx.exprs[ae].kind==EK_FSTR || _is_owning_expr(sm, ae)):
@@ -345,7 +348,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
        emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); break
   for i..arg_n:
    if arg_s+i>=cfg.values.len || i>=ex.ival: break
-   ae0=sm.ctx.cargs[ex.d+i].val; pi=safety_util.arg_to_param(sm, eid, i); bit=if pi<63: 1<<(pi+1) else: 0
+   ae0=sm.ctx.cargs[ex.d+i].val; pi=safety_util.arg_to_param(sm, eid, i); bit=slot_bit(pi+1)
    if ((cs.mut_p | cs.close_p) & bit)!=0:
     is_ar=(cs.close_p & bit)==0 && ae0<sm.einfo.len && is_arena_ty(sm, sm.einfo[ae0].ty)
     if !is_ar:
@@ -376,6 +379,6 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
    idx=sm.ifaces[cei_st.r1].im_s + cei_st.r2
    for si..sum.iface_stores.len:
     if sum.iface_stores[si].fid==idx: _apply_store_edge(sm, cfg, st, sum.iface_stores[si], op, emit, out)
-  elif cei_st.ty!=NO && cei_st.ty<sm.tys.len && sm.tys[cei_st.ty].kind==K_FNPTR:
+  elif cei_st.ty!=NO && cei_st.ty<sm.tys.len && (sm.tys[cei_st.ty].kind in K_FNPTR,K_CLOSURE):
    for si..sum.fnptr_stores.len:
     if sum.fnptr_stores[si].fid==cei_st.ty: _apply_store_edge(sm, cfg, st, sum.fnptr_stores[si], op, emit, out)

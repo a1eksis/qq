@@ -151,3 +151,16 @@ test "Valid uncompressed SRV targets remain compression pointer sources":
  w.u16_be(0xc025); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(4); w.u32_be(0x01020304)
  msg = dns.decode(w.as_str())?
  assert(msg.answers[1].name_str() == "s")
+
+test "The DNS wire limit includes the root and counts escaped octets once":
+ label = str.repeat("\\255", 63)
+ raw = str.repeat("\xff", 63)
+ tail = str.repeat("x", 60)
+ name = f"{label}.{label}.{label}.{tail}\\."
+ expected = f"p\x3f{raw}\x3f{raw}\x3f{raw}\x3d{tail}.\x00"
+ out = str.buf_from("p")
+ dns.encode_name_into(f"{name}.", &out)?
+ assert(out.len == 1 + dns.MAX_NAME_LEN && out == expected)
+ for suffix in ["x", ".x"]:
+  dns.encode_name_into(f"{name}{suffix}", &out) !bad_name { assert(out == expected); continue }
+  trap()

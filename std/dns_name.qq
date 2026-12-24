@@ -11,43 +11,51 @@ const MAX_JUMPS uint=64
 pkg const MAX_RECORDS uint=2048
 
 pkg encode_name_into(name str,out *Buf)!bad_name uses alloc:
- saved=out.len
- s=name
- if s.len==0||s=="." {out.push_byte(0);return}
- if s[s.len - 1]=='.':
-  bs=0;k=s.len - 1
-  while k > 0&&s[k - 1]=='\\' {bs++;k--}
-  if (bs & 1)==0: s=s[..s.len - 1]
- if s.len==0 {out.truncate(saved);fail bad_name}
- i=0;wire=0
- lbl byte[63]
- while i < s.len:
-  llen=0
-  while i < s.len&&s[i]!='.':
-   c=s[i]
-   if c=='\\':
-    if i+1>=s.len {out.truncate(saved);fail bad_name}
-    i++
-    if i+2 < s.len&&'0'<=s[i]<='9'&&'0'<=s[i+1]<='9'&&'0'<=s[i+2]<='9':
-     v=((s[i]-'0') as uint)*100+((s[i+1]-'0') as uint)*10+((s[i+2]-'0') as uint)
-     if v > 255 {out.truncate(saved);fail bad_name}
-     c=v as byte;i+=3
-    else:
-     if s[i] < 0x20||s[i]==0x7f {out.truncate(saved);fail bad_name}
-     c=s[i];i++
+ if name.len==0||name=="." {out.push_byte(0);return}
+ // A short, plain label needs only a word plus the length and root.
+ if name.len<=uint.size:
+  label byte[uint.size+2]
+  label[0]=name.len as byte
+  for i,c in name:
+   if c<0x20||c in '.', '\\', 0x7f: return _encode_labels(name,out)?
+   label[i+1]=c
+  out.push(label[..name.len+2])
+  return
+ _encode_labels(name,out)?
+
+_encode_labels(name str,out *Buf)!bad_name uses alloc:
+ wire byte[MAX_NAME_LEN]
+ n=write_name(name,wire)?
+ out.push(wire[..n])
+
+pkg write_name(name str,wire bytes) uint!bad_name req wire.len>=MAX_NAME_LEN:
+ if name.len==0||name=="." {wire[0]=0;return 1}
+ // Reserve a byte at mark for each decoded label length and keep one for the final root.
+ i=0;j=1;mark=0
+ while i<name.len:
+  c=name[i];i++
+  if c=='.':
+   if j==mark+1||j-mark-1>MAX_LABEL_LEN: fail bad_name
+   if i==name.len: break
+   wire[mark]=(j-mark-1) as byte
+   mark=j;j++
+   continue
+  if c=='\\':
+   if i==name.len: fail bad_name
+   if i+2<name.len&&'0'<=name[i]<='9'&&'0'<=name[i+1]<='9'&&'0'<=name[i+2]<='9':
+    v=((name[i]-'0') as uint)*100+((name[i+1]-'0') as uint)*10+((name[i+2]-'0') as uint)
+    if v>255: fail bad_name
+    c=v as byte;i+=3
    else:
-    if c < 0x20||c==0x7f {out.truncate(saved);fail bad_name}
-    i++
-   if llen>=MAX_LABEL_LEN {out.truncate(saved);fail bad_name}
-   lbl[llen]=c;llen++
-  if llen==0||wire+1+llen > MAX_NAME_LEN - 1 {out.truncate(saved);fail bad_name}
-  out.push_byte(llen as byte)
-  out.push(lbl[..llen] as str)
-  wire+=1+llen
-  if i < s.len:
-   i++
-   if i==s.len {out.truncate(saved);fail bad_name}
- out.push_byte(0)
+    c=name[i];i++
+    if c<0x20||c==0x7f: fail bad_name
+  elif c<0x20||c==0x7f: fail bad_name
+  if j>=MAX_NAME_LEN-1: fail bad_name
+  wire[j]=c;j++
+ if j-mark-1>MAX_LABEL_LEN: fail bad_name
+ wire[mark]=(j-mark-1) as byte
+ wire[j]=0
+ j+1
 
 _push_esc_label(out *Buf,lbl const []byte) uses alloc:
  for ch in lbl:

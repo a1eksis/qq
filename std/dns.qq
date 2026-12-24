@@ -2,7 +2,7 @@
 /// Zero `trust`, zero `uses mem`. Protects against compression pointer cycles,
 /// compression bombs, forged RR counts, truncated packets, and malformed names.
 
-import std/bytes: push_u16_be, push_u32_be, read_u16_be, read_u32_be, writer
+import std/bytes: write_u16_be, write_u32_be, read_u16_be, read_u32_be, writer
 import std/dns_name
 import std/str
 import std/vec
@@ -124,24 +124,26 @@ record(name str,rtype,rclass,ttl uint,rdata const []byte) Record uses alloc:
 /// interior labels (`a..b`), handles trailing `.`, and supports `\DDD` / `\.` escapes and valid raw label octets.
 encode_name_into(name str,out *Buf)!bad_name uses alloc: dns_name.encode_name_into(name,out)?
 
+_header(h bytes,id,flags,qn,an,nn,rn uint) req h.len>=12:
+ h[0]=(id>>8) as byte;h[1]=id as byte
+ h[2]=(flags>>8) as byte;h[3]=flags as byte
+ h[4]=(qn>>8) as byte;h[5]=qn as byte
+ h[6]=(an>>8) as byte;h[7]=an as byte
+ h[8]=(nn>>8) as byte;h[9]=nn as byte
+ h[10]=(rn>>8) as byte;h[11]=rn as byte
+
 /// Appends a single-question RFC 1035 DNS query wire packet into `out`.
 encode_query_into(id,qtype uint,name str,out *Buf,rd bool=true)!bad_name uses alloc:
- if id > 0xffff||qtype > 0xffff: fail bad_name
- saved=out.len
- flags=if rd: 0x0100 else: 0
- push_u16_be(out,id)
- push_u16_be(out,flags)
- push_u16_be(out,1)
- push_u16_be(out,0)
- push_u16_be(out,0)
- push_u16_be(out,0)
- encode_name_into(name,out) !bad_name {out.truncate(saved);fail bad_name}
- push_u16_be(out,qtype)
- push_u16_be(out,CLASS_IN)
+ if (id|qtype)>0xffff: fail bad_name
+ wire byte[12+MAX_NAME_LEN+4]
+ n=dns_name.write_name(name,wire[12..])?
+ _header(wire,id,if rd: 0x0100 else: 0,1,0,0,0)
+ write_u32_be(wire,12+n,(qtype<<16)|CLASS_IN)
+ out.push(wire[..12+n+4])
 
 /// Encodes a single-question RFC 1035 DNS query wire packet.
 encode_query(id,qtype uint,name str,rd bool=true) Buf!bad_name uses alloc:
- out=str.buf_with_cap(64)
+ out=Buf{}
  encode_query_into(id,qtype,name,&out,rd)?
  out
 
@@ -157,42 +159,40 @@ _take_opt(allowed *bool,name,data str) bool:
   i+=n
  true
 
-_encode_rrs(rrs const *Vec<Record>,out *Buf,start uint,allow_opt bool=false)!bad_name uses alloc:
+_encode_rrs(rrs const *Vec<Record>,out *Buf,start uint,wire bytes,allow_opt bool=false)!bad_name uses alloc:
  for i..rrs.len:
   r=&(*rrs)[i]
-  if r.rtype > 0xffff||r.rclass > 0xffff||r.ttl > 0xffff_ffff||r.rdata.len > 0xffff:
-   fail bad_name
+  if (r.rtype|r.rclass|r.rdata.len)>0xffff||r.ttl>0xffff_ffff: fail bad_name
   if r.rtype==TYPE_OPT&&!_take_opt(&allow_opt,r.name.as_str(),r.rdata.as_str()): fail bad_name
-  encode_name_into(r.name.as_str(),out)?
-  if out.len-start+10+r.rdata.len>_MAX_WIRE: fail bad_name
-  push_u16_be(out,r.rtype)
-  push_u16_be(out,r.rclass)
-  push_u32_be(out,r.ttl)
-  push_u16_be(out,r.rdata.len)
+  n=dns_name.write_name(r.name.as_str(),wire)?
+  if out.len-start+n+10+r.rdata.len>_MAX_WIRE: fail bad_name
+  write_u32_be(wire,n,(r.rtype<<16)|r.rclass)
+  write_u32_be(wire,n+4,r.ttl)
+  write_u16_be(wire,n+8,r.rdata.len)
+  out.push(wire[..n+10])
   out.push(r.rdata.as_str())
 
 /// Appends up to 65,535 bytes and validates EDNS option framing. On error, `out` keeps its original contents.
 encode_message_into(msg const *Message,out *Buf)!bad_name uses alloc:
- qn=msg.questions.len;an=msg.answers.len;nn=msg.authorities.len;rn=msg.additionals.len
- if msg.header.id > 0xffff||msg.header.flags > 0xffff||qn > 0xffff||an > 0xffff||nn > 0xffff||rn > 0xffff:
-  fail bad_name
  saved=out.len
- push_u16_be(out,msg.header.id)
- push_u16_be(out,msg.header.flags)
- push_u16_be(out,qn)
- push_u16_be(out,an)
- push_u16_be(out,nn)
- push_u16_be(out,rn)
+ _encode_message(msg,out,saved) !bad_name {out.truncate(saved);fail bad_name}
+
+_encode_message(msg const *Message,out *Buf,saved uint)!bad_name uses alloc:
+ qn=msg.questions.len;an=msg.answers.len;nn=msg.authorities.len;rn=msg.additionals.len
+ if (msg.header.id|msg.header.flags|qn|an|nn|rn)>0xffff: fail bad_name
+ wire byte[MAX_NAME_LEN+10]
+ _header(wire,msg.header.id,msg.header.flags,qn,an,nn,rn)
+ out.push(wire[..12])
  for i..qn:
   q=&msg.questions[i]
-  if q.qtype > 0xffff||q.qclass > 0xffff {out.truncate(saved);fail bad_name}
-  encode_name_into(q.name.as_str(),out) !bad_name {out.truncate(saved);fail bad_name}
-  if out.len-saved+4>_MAX_WIRE {out.truncate(saved);fail bad_name}
-  push_u16_be(out,q.qtype)
-  push_u16_be(out,q.qclass)
- _encode_rrs(&msg.answers,out,saved) !bad_name {out.truncate(saved);fail bad_name}
- _encode_rrs(&msg.authorities,out,saved) !bad_name {out.truncate(saved);fail bad_name}
- _encode_rrs(&msg.additionals,out,saved,true) !bad_name {out.truncate(saved);fail bad_name}
+  if (q.qtype|q.qclass)>0xffff: fail bad_name
+  n=dns_name.write_name(q.name.as_str(),wire)?
+  if out.len-saved+n+4>_MAX_WIRE: fail bad_name
+  write_u32_be(wire,n,(q.qtype<<16)|q.qclass)
+  out.push(wire[..n+4])
+ _encode_rrs(&msg.answers,out,saved,wire)?
+ _encode_rrs(&msg.authorities,out,saved,wire)?
+ _encode_rrs(&msg.additionals,out,saved,wire,true)?
 
 /// Encodes a full RFC 1035 / EDNS0 DNS wire message into a fresh `Buf`.
 encode_message(msg const *Message) Buf!bad_name uses alloc:

@@ -76,13 +76,25 @@ The sample reports one error and five warnings. The pricing page links to `/lega
 
 [qq-data](../bench/apps/data/data.qq) reads a TOML policy, streams CSV and NDJSON, counts malformed records and groups matching requests by service. It writes JSON followed by an HTML table.
 
-On Linux x86-64 with Python 3.11+, Clang and GNU strip, check the same program with qq (direct) and qq (C11+Clang). If you built the compiler elsewhere, append `--qq /path/to/qq` to the command.
+On Linux x86-64 with Python 3.11+, Clang and GNU strip, check the same program with qq (direct) and qq (C11+Clang). The qq-data and qq-rg checks use `bin/qq` by default. Append `--qq /path/to/qq` if you built it elsewhere.
 
 ```sh
 python3 -B bench/apps/data/run.py check
 ```
 
 The checks use small inputs. The [full benchmark](../bench/apps/data/README.md) generates seven million synthetic requests by default.
+
+## Serve JSON over loopback
+
+[qq-http](../bench/apps/http/http.qq) handles `POST /usage`, updates two counters and returns JSON. The [smoke run](../bench/apps/http/README.md#run) checks the account and region totals after concurrent requests.
+
+## Search a source tree
+
+[qq-rg](../bench/apps/rg/search.qq) splits a directory walk across workers and counts matching lines per file. Its [checks](../bench/apps/rg/README.md#run) run literal and regex searches with one and four workers. They use the same tools as qq-data and skip the Linux source download.
+
+```sh
+python3 -B bench/apps/rg/run.py check
+```
 
 ## Compress a multipart upload
 
@@ -94,6 +106,14 @@ qq test examples/upload.qq
 ```
 
 The streaming [encoder](../std/gzip_enc.qq) takes no level. If you already have the whole string, use `gzip_enc.compress_str_level(s,level)` with 1, 6 or 9. `compress_str(s)` uses level 6. For inputs up to 65,535 bytes the encoder can choose a dynamic Huffman block when it saves space. Larger inputs use fixed Huffman or stored blocks.
+
+[qq-gzip](../bench/apps/gzip/main.qq) compresses a file one read at a time. Each read produces a gzip member with up to 65,535 input bytes. Check the result with `gzip` and `cmp`.
+
+```sh
+work=$(mktemp -d)
+qq run bench/apps/gzip/main.qq -- README.md "$work/readme.gz"
+gzip -dc "$work/readme.gz" | cmp README.md -
+```
 
 ## Cancel a worker
 

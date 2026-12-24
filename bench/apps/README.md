@@ -1,18 +1,17 @@
 # Whole programs
 
-Each of four jobs reads a file and writes the answer to stdout. The runner generates each input once and checks every result against an independent reference.
+[run.py](run.py) covers four tasks. Each program reads a file and writes the answer to stdout. The runner generates each input once and checks every result against an independent reference. The streaming, HTTP, search and compression benchmarks have [separate runners](#separate-runners).
 
-For a larger streaming job, [qq-data](data/) has its own runner. The default input has seven million requests split between CSV and NDJSON. On Linux x86-64, [check both qq builds](data/README.md#run) on small inputs before preparing a timed run.
-
-From the repository root with Python 3.9+, Rust 2024, Go 1.24+, Clang and the self-hosted qq compiler, run both qq backends alongside Rust, Go and Python.
+Start in the repository root on Linux (x86-64 or ARM64) or macOS (Apple Silicon) with Python 3.9+, Rust 2024, Go 1.24+, Clang and the [self-hosted compiler](../../CONTRIBUTING.md#build-and-test). Set `QQ_BIN` to the compiler you built.
 
 ```sh
 export QQ_BIN="$PWD/bin/qq"
 python3 -B bench/apps/run.py --target both
-python3 -B bench/apps/run.py --target both --only terrain --runs 10 --json
 ```
 
-On Linux x86-64, Linux AArch64 and Apple Silicon macOS, `--target both` builds the same qq file twice. **qq (direct)** emits machine code without LLVM. **qq (C11+Clang)** uses `-t native`. With no target the runner keeps its single-backend default, direct `aarch64` on Apple Silicon macOS and `native` elsewhere. Without `QQ_BIN`, paired runs and Apple Silicon use `bin/qq`. Other single-backend runs use `target/release/qqc`. For source tokens, install Node.js and `js-tiktoken` or set `QQ_TIKTOKEN_PATH` to its package directory.
+`--target both` builds the same qq file twice. **qq (direct)** emits machine code without LLVM. **qq (C11+Clang)** passes C11 to Clang with `-t native`. With no target the runner keeps its single-backend default, direct `aarch64` on Apple Silicon macOS and `native` elsewhere. If you omit `QQ_BIN`, the runner uses `bin/qq` for paired runs and on Apple Silicon. Other single-backend runs use `target/release/qqc`.
+
+Add `--json` for raw samples or `--only terrain` to run a single task. The other choices are `reports`, `stacks` and `links`.
 
 For peak resident memory on Linux, add `--rss` with GNU time installed. After timing, the runner starts each program once more under `time -f %M` and checks its output. Each reading comes from a separate process, so earlier children and the Python driver’s heap stay out of the peak. The unit is KiB.
 
@@ -27,9 +26,9 @@ For peak resident memory on Linux, add `--rss` with GNU time installed. After ti
 
 ## What counts
 
-The runner builds once with `qq build --release -O3`, `rustc --edition=2024 -F unsafe-code -O` and `go build -trimpath`. We pass `--remap-path-prefix` to rustc to map the checkout root to `.`. Both flags keep the checkout path out of the executable. The runner uses the Python interpreter running the script. Each sample starts a fresh process. The clock includes startup, file input, computation, output through a pipe and exit. It excludes builds, fixture generation and output comparison.
+The runner builds each executable once. Both qq commands pass `--release -O3`. Only the C11 build uses Clang’s `-O3`. Rust uses `rustc --edition=2024 -F unsafe-code -O` and Go uses `go build -trimpath`. Rust’s `--remap-path-prefix` and Go’s `-trimpath` keep the checkout path out of the executable. Python uses the interpreter running the script. Each sample starts a fresh process. The clock includes startup, file input, computation, output through a pipe and exit. It excludes builds, fixture generation and output comparison.
 
-After one warmup per program, paired runs default to ten measured rounds. Across those ten rounds each of the five programs occupies each position twice and follows each other program twice within rounds. The single-backend default is 12 rounds. Each language runs once in every position per block of four rounds. Counting the transition from the last warmup run, each language follows every other language four times across the 12 rounds.
+After one warmup per program, paired runs default to ten measured rounds. Across those ten rounds each of the five programs occupies each position twice and follows each other program twice within rounds. The single-backend default is 12 rounds. With that default, each language runs once in every position per block of four rounds. Counting the transition from the last warmup run, each language follows every other language four times across the 12 rounds.
 
 The table shows median wall time. `--json` includes all measured times in nanoseconds, tool versions and SHA-256 digests. Compare the spread when times are close. Both qq rows share a single source file, so count its lines and tokens once.
 
@@ -39,4 +38,29 @@ In `reports` and `stacks`, qq uses `map.new` with OS-seeded SipHash-1-3 for stri
 
 Compare each job separately. Treat HTML as a check of these extractors on a fixed input. The HTML programs include URL and loopback code even though this run only reads a file. qq uses [std/html](../../std/html.qq) and `std/http`. Python uses `html.parser`. Go scans tags and uses `net/http`. Rust uses no external crates, so the file includes a tag scanner, JSON escaping and HTTP over TCP. Library source is outside the counts.
 
-Lines include comments and blank lines. Tokens use `o200k_base` on the same complete file. Paired JSON also counts production and test text separately as `prod_o200k` and `test_o200k`. Only `links.qq` has in-file tests. The `qq_pretty_prod_o200k` field counts qq after `qq fmt --pretty` with the test blocks removed. Other languages use their checked-in formatting. We compile the original files in every case. For prompts and retries, see [source cost per verified solution](../README.md#source-cost-per-verified-solution).
+For token counts, install Node.js and `js-tiktoken`. Set `QQ_TIKTOKEN_PATH` to the package directory if it’s outside this checkout’s `node_modules/`.
+
+The terminal shows whole-file counts, including comments, blank lines and both tests in `links.qq`. Paired JSON splits `o200k_base` counts into `prod_o200k` and `test_o200k`. For the [README table](../../README.md#how-fast-is-qq), sum `qq_pretty_prod_o200k` for one qq build and `prod_o200k` for each other language across `reports`, `stacks` and `terrain`. This counts qq after `qq fmt --pretty` and the others as checked in. We compile the original files in every case. For prompts and retries, see [source cost per verified solution](../README.md#source-cost-per-verified-solution).
+
+## Separate runners
+
+Run these from the repository root on Linux x86-64 with `QQ_BIN` set as above. The data, search and HTTP checks use both qq (direct) and qq (C11+Clang). The gzip runner takes one qq backend per run.
+
+- [qq-data](data/README.md#run) streams seven million requests from CSV and NDJSON by default. It applies a TOML policy and writes JSON and HTML.
+- [qq-rg](rg/README.md#run) counts matching lines per file in parallel. The full run searches a subset of Linux 6.12 with three ASCII patterns.
+- [qq-http](http/README.md#run) takes JSON at `POST /usage` over loopback. The smoke run checks account and region totals and replays the timing records from CSV. Pass `--qq "$QQ_BIN"` to the builder if your compiler is outside `bin/`.
+- [qq-gzip](gzip/) compresses a 200 MiB file in chunks of up to 65,535 bytes. Each chunk gets its own gzip member. GNU gzip and Python zlib each write one member for the whole file. Compare output sizes as well as times.
+
+Check qq-data and qq-rg on small fixtures with Python 3.11+, Clang and GNU strip. Neither check downloads a dataset.
+
+```sh
+python3 -B bench/apps/data/run.py check --qq "$QQ_BIN"
+python3 -B bench/apps/rg/run.py check --qq "$QQ_BIN"
+```
+
+With Python 3.11+, zlib, GNU gzip and Clang, check both gzip builds on the same generated input. The runner checks the length and SHA-256 of every decoded output. Omit `--runs 1` for three rounds. The [pilot](gzip/PILOT.md) also used two optional flate2 binaries.
+
+```sh
+python3 -B bench/apps/gzip/run.py --qq-bin "$QQ_BIN" --target x86_64-linux --runs 1
+python3 -B bench/apps/gzip/run.py --qq-bin "$QQ_BIN" --target native --runs 1
+```

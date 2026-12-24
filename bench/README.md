@@ -83,8 +83,11 @@ Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OT
 
 | Script | Measures | Additional tools |
 | --- | --- | --- |
-| [apps/run.py](apps/) | Request percentiles, stack profiles, terrain routing and HTML extraction in qq, Rust, Go and Python. Checks every result and compares elapsed time, lines and tokens | Rust 2024, Go 1.24+ and optional Node.js with `js-tiktoken` |
-| [qq-data](apps/data/) | Stream CSV and NDJSON, apply a TOML policy and produce JSON and HTML. `python3 -B bench/apps/data/run.py check` checks both qq builds against reference outputs | Linux x86-64, Python 3.11+, Clang and GNU strip. See [the runner](apps/data/README.md) for the six-way comparison |
+| [apps/run.py](apps/) | Request percentiles, stack profiles, terrain routing and HTML extraction. `--target both` runs qq (direct) and qq (C11+Clang) alongside Rust, Go and Python | [Supported hosts](apps/README.md), Clang, Rust 2024, Go 1.24+ and optional Node.js with `js-tiktoken` |
+| [qq-data](apps/data/) | Stream CSV and NDJSON, apply a TOML policy and produce JSON and HTML. `python3 -B bench/apps/data/run.py check` checks both qq builds against reference outputs | Linux x86-64, Python 3.11+, Clang and GNU strip. See [the runner](apps/data/README.md) for the full comparison |
+| [qq-http](apps/http/) | POST JSON over loopback and check account and region totals under load | See the [smoke run requirements](apps/http/README.md#run) for Linux x86-64 |
+| [qq-rg](apps/rg/) | Search a directory tree in parallel and compare per-file line counts with a Python reference | [Check both qq builds](apps/rg/README.md#run) on Linux x86-64 with Python 3.11+, Clang and GNU strip |
+| [qq-gzip](apps/gzip/) | Compress a 200 MiB file, then check each decoded result against the input | [One qq backend per run](apps/README.md#separate-runners), GNU gzip and Python with zlib |
 | [links.py](links.py) | HTML extraction, loopback HTTP, startup and peak memory in qq, Rust, Go and Python | Rust, Go and optional curl. See [the examples](links/) |
 | [links/latency.qq](links/README.md#check-individual-gets) | Per-request loopback HTTP latency and failures, with exact body checks | qq |
 | `suite.py --qq bin/qq` | Compile time, runtime, sizes and token counts | Clang and Rust. Node.js enables WebAssembly timings and `js-tiktoken` enables `o200k_base` counts |

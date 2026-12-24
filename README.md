@@ -44,6 +44,8 @@ We counted production code with `o200k_base`, excluding tests and libraries. We 
 
 [Build flags and raw samples](https://qq-lang.com/benchmarks/#method) · [Run it yourself](bench/apps/README.md)
 
+Try [qq-data](bench/apps/data/) on two request streams, [qq-http](bench/apps/http/) over loopback, [qq-rg](bench/apps/rg/) on a Linux source tree or [qq-gzip](bench/apps/gzip/) on a 200 MiB file.
+
 ## Try it
 
 [Try qq in your browser](https://qq-lang.com/play/) or [install qq](https://qq-lang.com/install/) on macOS, Linux or Windows. You get the compiler, standard library and language server together.

@@ -1,40 +1,51 @@
-/// Bounded workspace discovery for semantic rename, including closed entry files.
+/// Bounded workspace discovery for references and semantic rename.
 import ast.*
 
-_root(raw str,out *Vec<Buf>,win bool) uses alloc mem:
+_root(raw str,out *Vec<Buf>,win bool,seen *map.StrMap,sp *pool.Pool) uses alloc mem:
  text=Buf{}
  if !json.parser(raw).parse_str(&text): return
  path=Buf{}
  if !lsp_uri.decode(text.as_str(),&path,win): return
- sp=pool.pool_new()
- normalized=source_path.logical(&sp,path.as_str(),win)
- for i..out.len: if out[i].as_str()==normalized: return
+ normalized=source_path.logical(sp,path.as_str(),win)
+ if seen.has(normalized): return
+ seen.set(normalized,1)
  out.push(str.buf_from(normalized))
 
 roots(params str,out *Vec<Buf>,win bool) uses alloc mem:
  out.clear()
- folders=json.obj_get(params,"workspaceFolders") ??""
- for i..(json.arr_len(folders) ??0):
-  folder=json.arr_get(folders,i) ??""
-  _root(json.obj_get(folder,"uri") ??"",out,win)
- if out.len==0: _root(json.obj_get(params,"rootUri") ??"",out,win)
+ sp=pool.pool_new();seen=map.str_new()
+ it=json.arr_iter(json.obj_get(params,"workspaceFolders") ??"")
+ while it.next() as folder: _root(json.obj_get(folder,"uri") ??"",out,win,&seen,&sp)
+ if !it.ok() { out.clear();seen.clear() }
+ if out.len==0: _root(json.obj_get(params,"rootUri") ??"",out,win,&seen,&sp)
 
 struct Dir: path Buf,depth uint
 
-_file(path str,entries const *Vec<lsp_workspace.Document>,used *uint) bool uses alloc mem io:
- size uint=0
- opened=false
+// A reference search can screen more bytes than it submits for analysis.
+// Rename still validates every root, including indirect generic callers.
+struct Scan: word str,references bool,scanned,selected uint
+
+Scan._accept(size uint,text str) ?bool:
+ limit=load_overlay.EDITOR_MAX_TOTAL_BYTES
+ if size>load_overlay.EDITOR_MAX_FILE_BYTES||size>(if word.len==0: limit else: limit*16)-scanned: return none
+ scanned+=size
+ if word.len>0&&!sym.has_name(text,word): return false
+ if size>limit-selected: return none
+ selected+=size
+ true
+
+Scan._candidate(path str,entries const *Vec<lsp_workspace.Document>) ?bool uses alloc mem io:
  i=entries.len
  while i>0:
   i--
-  if entries[i].path!=path: continue
-  size=entries[i].text.len;opened=true;break
- if !opened: size=fs.size(path) !_: return false
- if size>load_overlay.EDITOR_MAX_FILE_BYTES||size>load_overlay.EDITOR_MAX_TOTAL_BYTES-*used: return false
- *used+=size
- true
+  if entries[i].path==path: return _accept(entries[i].text.len,entries[i].text)
+ if word.len==0:
+  size=fs.size(path) !_: return none
+  return _accept(size,"")
+ text=fs.read_limit(path,load_overlay.EDITOR_MAX_FILE_BYTES) !_: return none
+ _accept(text.len,text.as_str())
 
-files(ctx const *Ctx,entries const *Vec<lsp_workspace.Document>,workspace const *Vec<Buf>,win bool,out *Vec<Buf>,problem *str) bool uses alloc mem io:
+Scan.files(ctx const *Ctx,entries const *Vec<lsp_workspace.Document>,workspace const *Vec<Buf>,win bool,out *Vec<Buf>,problem *str) bool uses alloc mem io:
  dirs=vec.new<Dir>()
  if workspace.len>0:
   for i..workspace.len: dirs.push(Dir{str.buf_from(workspace[i].as_str()) 0})
@@ -45,7 +56,7 @@ files(ctx const *Ctx,entries const *Vec<lsp_workspace.Document>,workspace const 
   if mf.err.len>0 { *problem="cannot discover the project source directory";return false}
   dirs.push(Dir{str.buf_from(if mf.found: mf.src_dir else: dir) 0})
  names=pool.pool_new();seen=map.str_new()
- visited=0;count=0;used=0
+ visited=0;count=0
  while item=dirs.pop():
   path=item.path.as_str()
   if seen.has(path): continue
@@ -58,6 +69,7 @@ files(ctx const *Ctx,entries const *Vec<lsp_workspace.Document>,workspace const 
   listing=fs.list_dir(path) !_ { *problem="cannot list the workspace source directory";return false}
   listing.sort_names()
   for leaf, _ in listing:
+   if references&&(pkg_cache.is_ignored(leaf)||leaf in ".local",".ruff_cache","node_modules"): continue
    file=Buf{};file.push(path)
    if path.len==0||path[path.len-1]!='/': file.push_byte('/')
    file.push(leaf)
@@ -70,7 +82,6 @@ files(ctx const *Ctx,entries const *Vec<lsp_workspace.Document>,workspace const 
     count++
     if count>load_overlay.EDITOR_MAX_MODULES*16:
      *problem="workspace discovery exceeds the editor analysis limit";return false
-    if !_file(file.as_str(),entries,&used):
-     *problem="workspace source is unreadable or exceeds the editor analysis limit";return false
-    out.push(str.buf_from(file.as_str()))
+    keep=_candidate(file.as_str(),entries) else { *problem="workspace source is unreadable or exceeds the editor analysis limit";return false }
+    if keep: out.push(str.buf_from(file.as_str()))
  true

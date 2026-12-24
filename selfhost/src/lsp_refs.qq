@@ -1,10 +1,13 @@
 /// Resolve references on demand. Highlights only visit the active document.
 import ast.*
 
+struct Scope: shared,direct,label bool
+
 struct Query:
  path,name,physical str
  start uint
- win bool
+ win,structural,incomplete bool
+ scope Scope
  visited map.StrMap
  names pool.Pool
  out *Buf
@@ -27,7 +30,6 @@ _emit(out *Buf,use search *lsp_def.Search,fi uint,text,uri str,index const *sigs
 Query._graph(sm *tys.Sema,target uint,entries const *Vec<lsp_workspace.Document>,current uint=NO,edits ?*refactor.Plan=none) uses alloc mem io:
  ctx=sm.ctx
  target_loc=lsp_def.Location{file=target start=start end=start+name.len}
- structural=if edits!=none: lsp_def.member(ctx,target_loc) else: false
  if p=edits:
   issue=lsp_rename.role(ctx,target_loc,p.replacement.as_str())
   if issue.len>0 {p.problem=issue;return}
@@ -54,6 +56,29 @@ Query._graph(sm *tys.Sema,target uint,entries const *Vec<lsp_workspace.Document>
   source=if edits!=none: lsp_workspace.source_name(&names,ctx,mi,entries) else: ""
   _emit(out,&queries[mi],mi,f.src,uri.as_str(),&index,source,edits)
 
+// A named argument can use either delimiter. A comment can separate the
+// name and delimiter, so keep uncertain matches for semantic validation.
+_may_label(src,name str) bool:
+ if name.len==0||name.len>=64: return str.contains(src,name)
+ i=0
+ while i<src.len:
+  pos=str.find(src[i..],name) else return false
+  i+=pos
+  rest=str.trim_left(src[i+name.len..])
+  if rest.len==0||rest[0] in '=',':','/': return true
+  i++
+ false
+
+// Keep unreadable sources and structural edits conservative. A generic
+// root can depend on member names spelled only in another module.
+Query._affected(ctx const *Ctx) bool:
+ if structural||ctx.files.len==0: return true
+ for f in ctx.files:
+  if scope.label:
+   if _may_label(f.src,name): return true
+  elif str.contains(f.src,name): return true
+ false
+
 // A fresh root borrows open buffers. Leave the active editor snapshot intact.
 Query._root(p str,entries const *Vec<lsp_workspace.Document>,edits ?*refactor.Plan=none) uses io alloc mem:
  if p.len==0||visited.has(p): return
@@ -61,7 +86,7 @@ Query._root(p str,entries const *Vec<lsp_workspace.Document>,edits ?*refactor.Pl
  ctx.quiet=true
  lsp_workspace.load_root(&ctx,entries,p)
  if ctx.mods.len==0||ctx.errs!=0:
-  if p=edits: p.problem="a candidate workspace document cannot be parsed"
+  if p=edits: if _affected(&ctx): p.problem="a candidate workspace document cannot be parsed"
   return
  for i..ctx.files.len:
   f=ctx.files[i]
@@ -75,20 +100,27 @@ Query._root(p str,entries const *Vec<lsp_workspace.Document>,edits ?*refactor.Pl
   _graph(&sm,i,entries,NO,edits)
   break
 
-// Local bindings never need to read a second file. Parameter labels can be public.
-_shared(ctx const *Ctx,loc lsp_def.Location) bool:
- if loc.file!=0: return true
- ptr=ctx.files[0].src[loc.start..].ptr
- m=ctx.mods[0]
+// A top-level declaration can be named directly. Members and labels
+// can require a separate root to instantiate a generic call.
+_scope(ctx const *Ctx,loc lsp_def.Location) Scope:
+ ptr=ctx.files[loc.file].src[loc.start..].ptr
+ m=ctx.mods[loc.file]
  for i..m.decl_n:
-  nm=ctx.decls[m.decl_s+i].name
-  if nm.ptr==ptr: return !pool.is_priv(nm)
- for p in ctx.params: if p.name.ptr==ptr: return true
- for p in ctx.lam_params: if p.name.ptr==ptr: return true
- for f in ctx.fields: if f.name.ptr==ptr: return !pool.is_priv(f.name)
- for v in ctx.variants: if v.name.ptr==ptr: return true
- for f in ctx.imethods: if f.name.ptr==ptr: return true
- false
+  d=ctx.decls[m.decl_s+i]
+  if d.name.ptr!=ptr: continue
+  direct=d.kind!=DK_FN||ctx.fndecls[d.a].recv.len==0
+  return Scope{shared=loc.file!=0||!pool.is_priv(d.name) =direct}
+ if loc.file!=0: return Scope{shared=true}
+ for i..ctx.params.len:
+  if ctx.params[i].name.ptr!=ptr: continue
+  for f in ctx.fndecls:
+   if i>=f.par_s&&i<f.par_s+f.par_n: return Scope{shared=!pool.is_priv(f.name) label=f.recv.len==0}
+  return Scope{shared=true}
+ for p in ctx.lam_params: if p.name.ptr==ptr: return Scope{shared=true}
+ for f in ctx.fields: if f.name.ptr==ptr: return Scope{shared=!pool.is_priv(f.name)}
+ for v in ctx.variants: if v.name.ptr==ptr: return Scope{shared=true}
+ for f in ctx.imethods: if f.name.ptr==ptr: return Scope{shared=true}
+ Scope{}
 
 Query.more(sm *tys.Sema,loc lsp_def.Location,entries const *Vec<lsp_workspace.Document>,current uint,edits ?*refactor.Plan,roots const *Vec<Buf>) uses alloc mem io:
  _graph(sm,loc.file,entries,current,edits)
@@ -103,18 +135,18 @@ Query.more(sm *tys.Sema,loc lsp_def.Location,entries const *Vec<lsp_workspace.Do
   for dir in d.packages:
    if pkg_cache.path_within(physical,pkg_cache.canon(&names,dir)) { _root(d.path,entries,edits); break }
  if sm.ctx.mods[0].is_std: return
- if p=edits:
-  paths=vec.new<Buf>()
-  if !lsp_rename_graph.files(sm.ctx,entries,roots,win,&paths,&p.problem): return
-  for fi..paths.len:
-   _root(paths[fi].as_str(),entries,edits)
-   if p.problem.len>0: return
- elif roots.len>0:
-  // References include closed callers in the declared workspace roots.
+ if edits!=none||roots.len>0:
+  scan=lsp_rename_graph.Scan{references=edits==none}
+  if edits==none&&scope.direct: scan.word=name
   paths=vec.new<Buf>()
   problem=""
-  _=lsp_rename_graph.files(sm.ctx,entries,roots,win,&paths,&problem)
-  for fi..paths.len: _root(paths[fi].as_str(),entries)
+  if !scan.files(sm.ctx,entries,roots,win,&paths,&problem):
+   incomplete=true
+   if p=edits: p.problem=problem
+   return
+  for fi..paths.len:
+   _root(paths[fi].as_str(),entries,edits)
+   if p=edits: if p.problem.len>0: return
  dir=source_path.parent(sm.ctx.files[0].path,win)
  mf=load.discover_manifest(&names,dir,win)
  if mf.err.len!=0: return
@@ -122,7 +154,7 @@ Query.more(sm *tys.Sema,loc lsp_def.Location,entries const *Vec<lsp_workspace.Do
  p=if mf.found: mf.entry else: pkg_cache.join_raw(&names,dir,"main.qq")
  if !visited.has(p)&&fs.path_kind(p)==fs.PK_FILE: _root(p,entries,edits)
 
-render(use docs *lsp.Docs,loc lsp_def.Location,params str,local bool,out *Buf,edits ?*refactor.Plan=none) uses io alloc mem:
+render(use docs *lsp.Docs,loc lsp_def.Location,params str,local bool,out *Buf,edits ?*refactor.Plan=none,issue ?*bool=none) uses io alloc mem:
  f=sm.ctx.files[loc.file]
  out.push_byte('[')
  if !local:
@@ -135,16 +167,19 @@ render(use docs *lsp.Docs,loc lsp_def.Location,params str,local bool,out *Buf,ed
     source=lsp_workspace.source_name(&sp,sm.ctx,loc.file,&entries)
     uri=lsp_workspace.file_uri(sm.ctx,loc.file,&entries,win,if loc.file==0: current else: NO)
     p.add(source,uri.as_str(),f.src,loc.start,loc.end)
- if local||sm.ctx.editor_single_file||!_shared(sm.ctx,loc):
+ scope=if local||sm.ctx.editor_single_file: Scope{} else: _scope(sm.ctx,loc)
+ structural=edits!=none&&lsp_def.member(sm.ctx,loc)
+ if !scope.shared:
   name=Buf{}
   name.push(f.src[loc.start..loc.end])
-  q=lsp_def.Search{word=name.as_str() target=loc seen=map.u64_new() editing=edits!=none structural=if edits!=none: lsp_def.member(sm.ctx,loc) else: false}
+  q=lsp_def.Search{word=name.as_str() target=loc seen=map.u64_new() editing=edits!=none =structural}
   q.scan(&sm,0)
   _emit(out,&q,0,sm.ctx.files[0].src,if local: "" else: entries[current].uri,&li,entries[current].path,edits)
  else:
-  q=Query{start=loc.start =win visited=map.str_new() names=pool.pool_new() =out}
+  q=Query{start=loc.start =win =scope =structural visited=map.str_new() names=pool.pool_new() =out}
   target=lsp_workspace.source_name(&q.names,sm.ctx,loc.file,&entries)
   q.path=q.names.dup(target)
   q.name=q.names.dup(f.src[loc.start..loc.end])
   q.more(&sm,loc,&entries,current,edits,&roots)
+  if flag=issue: *flag=q.incomplete
  out.push_byte(']')

@@ -92,6 +92,40 @@ sha256_hex(data const *byte,n uint,out *byte) uses mem { dig byte[32]; sha256(da
 /// Returns an owned 64-byte lowercase hex SHA-256 digest of `s`.
 sha256_hex_buf(s str) str.Buf uses alloc { dig byte[32]; _sha256_into(s,dig[..]); b=str.buf_with_cap(64); encoding.hex_encode_into(dig[..] as str,&b); b }
 
+/// Zero-allocation streaming RFC 2104 HMAC-SHA256 state.
+struct HmacSha256: inner Sha256, outer Sha256
+
+/// Initializes HMAC-SHA256 from a string key. Keys longer than 64 bytes are hashed first.
+hmac_sha256_init(key str) HmacSha256:
+ k0 byte[64]
+ if key.len>64:
+  d=sha256_bytes(key)
+  for i..32: k0[i]=d[i]
+ else:
+  for i..key.len: k0[i]=key[i]
+ ipad byte[64]; opad byte[64]
+ for i..64 { ipad[i]=k0[i]^0x36; opad[i]=k0[i]^0x5c }
+ h=sha256_init(); h.update_bytes(ipad[..]); o=sha256_init(); o.update_bytes(opad[..])
+ HmacSha256{inner=h outer=o}
+
+/// Feeds immutable string bytes into the running HMAC state.
+HmacSha256.update_str(s str): self.inner.update_str(s)
+
+/// Feeds immutable byte-slice bytes into the running HMAC state.
+HmacSha256.update_bytes(data const []byte): self.inner.update_bytes(data)
+
+/// Copies the current HMAC state for an independent suffix or finalization.
+HmacSha256.fork() HmacSha256: HmacSha256{inner=self.inner outer=self.outer}
+
+/// Finalizes a copy of the current HMAC state and returns its 32-byte tag.
+HmacSha256.finish_bytes() byte[32]:
+ tmp=self.fork(); inner_dig=tmp.inner.finish_bytes()
+ tmp.outer.update_bytes(inner_dig[..]); tmp.outer.finish_bytes()
+
+/// Finalizes a copy of the current HMAC state into `out[0..32]`.
+HmacSha256.finish_into(out []byte) req out.len>=32:
+ d=self.finish_bytes(); for i..32: out[i]=d[i]
+
 _hmac_sha256_into(key,msg str,out []byte) req msg.len<=_HMAC_SHA256_MAX_MSG:
  if out.len<32: return
  kbuf u64[8]; blk u64[8]; h u32[8]=_SHA256_IV
@@ -185,6 +219,13 @@ ct_eq_str(a,b str) bool:
   wb=(b[i] as uint)|((b[i+1] as uint)<<8)|((b[i+2] as uint)<<16)|((b[i+3] as uint)<<24)|((b[i+4] as uint)<<32)|((b[i+5] as uint)<<40)|((b[i+6] as uint)<<48)|((b[i+7] as uint)<<56)
   d|=wa^wb; i+=8
  while i<n { d|=(a[i]^b[i]) as uint; i++ }
+ d==0
+
+/// Compares immutable byte slices in constant time after checking their lengths.
+ct_eq_bytes(a const []byte,b const []byte) bool:
+ if a.len!=b.len: return false
+ d=0
+ for i..a.len: d|=(a[i]^b[i]) as uint
  d==0
 
 /// Branchless constant-time select: returns `a` if `cond`, else `b`.
@@ -330,12 +371,21 @@ test "hmac-sha256 RFC 4231 and hkdf RFC 5869":
  hkdf_sha256("a","","",okm[..0])?; big byte[8161]; hkdf_sha256("a","","",big[..8160])?
  bad_l=false; hkdf_sha256("a","","",big[..]) !badlen: bad_l=true
  assert(bad_l)
+ h0=hmac_sha256_init("Jefe"); h0.update_str("what do "); h1=h0.fork()
+ h0.update_str("ya want for nothing?"); h1.update_str("ya want for nothing?")
+ h2=h0.fork(); d2 byte[32]; h2.finish_into(d2[..])
+ d0=h0.finish_bytes(); d1=h1.finish_bytes()
+ assert(d0[..] as str==d1[..] as str&&hex_encode_str(d0[..] as str).as_str()=="5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+ assert(d2[..] as str==d0[..] as str&&h0.finish_bytes()[..] as str==d0[..] as str)
+ abc byte[3]=['a','b','c']; hstr=hmac_sha256_init("key"); hbytes=hstr.fork(); hstr.update_str("abc"); hbytes.update_bytes(abc[..])
+ assert(hstr.finish_bytes()[..] as str==hbytes.finish_bytes()[..] as str)
 
 test "ct_eq, ct_zero, hex, and RFC 4648 base64/base64url":
  assert(ct_eq("abc".ptr,"abc".ptr,3)&&!ct_eq("abc".ptr,"abd".ptr,3)&&ct_eq("x".ptr,"y".ptr,0))
  ca byte[39]; cb byte[39]; for i..39 { ca[i]=i as byte; cb[i]=i as byte }
  assert(ct_eq(ca.ptr,cb.ptr,39)&&ct_eq_str(ca[..] as str,cb[..] as str))
- for i..39 { cb[i]^=0x80; assert(!ct_eq(ca.ptr,cb.ptr,39)&&!ct_eq_str(ca[..] as str,cb[..] as str)); cb[i]^=0x80 }
+ assert(ct_eq_bytes(ca[..],cb[..])&&ct_eq_bytes(ca[..0],cb[..0])&&!ct_eq_bytes(ca[..38],cb[..39]))
+ for i..39 { cb[i]^=0x80; assert(!ct_eq(ca.ptr,cb.ptr,39)&&!ct_eq_str(ca[..] as str,cb[..] as str)&&!ct_eq_bytes(ca[..],cb[..])); cb[i]^=0x80 }
  assert(ct_eq_str("abc","abc")&&!ct_eq_str("abc","abd")&&!ct_eq_str("abc","ab")&&ct_eq_str("",""))
  hx0=hex_encode_str(""); hx1=hex_encode_str("Ab\xff"); assert(hx0.len==0&&hx1.as_str()=="4162ff")
  b640=b64_encode_str(""); b641=b64_encode_str("foobar"); assert(b640.len==0&&b641.as_str()=="Zm9vYmFy")

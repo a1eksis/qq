@@ -12,6 +12,7 @@ import web_input
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = """import std/web
+import std/rand
 mut cv web.El
 mut pointer_kind word = 99
 mut pointer_x f64
@@ -101,6 +102,8 @@ main() uses io state:
  web.on_pointer(web.body(), body_pointer)
  web.button(web.body(), "pointer-child", "Click", click_probe)
  web.on_motion(cv, motion)
+ data byte[131073]
+ rand.fill_random(data[..]) !_: assert(false)
 """
 EXPORTS = ["kind", "x", "y", "pointer_count", "mkind", "mid", "mx", "my", "mp", "mtx", "mty", "mcount", "click_count", "body_kind", "motion_count", "dx", "dy",
            "copy_ok", "copy_called", "frame", "alpha", "try_2d", "sound", "tone", "stop", "lock", "locked", "unlock", "copy", "download"]
@@ -210,6 +213,26 @@ const js = readFileSync(process.argv[1]).toString('base64');
 const {createWebImports, boot_offscreen} = await import('data:text/javascript;base64,' + js);
 const mem = new WebAssembly.Memory({initial:1});
 """ + probe, runtime], check=True, timeout=30)
+
+
+def check_random(runtime: Path) -> None:
+    check_views(runtime, r"""
+import {webcrypto} from 'node:crypto';
+mem.grow(2);
+const {sys_random} = createWebImports({}, {mem}).env;
+const calls = [];
+Object.defineProperty(globalThis, 'crypto', {value:{getRandomValues(s) {
+  calls.push([s.buffer === mem.buffer, s.byteOffset, s.length]);
+  return webcrypto.getRandomValues(s);
+}}});
+assert.equal(sys_random(1, 0), 0);
+assert.equal(sys_random(65536, 131073), -1);
+assert.deepEqual(calls, []);
+assert.equal(sys_random(7, 131073), 0);
+assert.deepEqual(calls, [[true,7,65536],[true,65543,65536],[true,131079,1]]);
+crypto.getRandomValues = s => { if (s.byteOffset > 7) throw Error('unavailable'); };
+assert.equal(sys_random(7, 65537), -1);
+""")
 
 
 def check_worker_failure(runtime: Path) -> None:
@@ -440,6 +463,7 @@ def main() -> None:
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
+            check_random(plain / "qq_web.js")
             check_worker_failure(plain / "graphics/qq_web.js")
             check_gl_views(plain / "graphics/qq_web.js")
             check_pcm_views(plain / "sound/qq_web.js")

@@ -62,6 +62,23 @@ fn random_output_bounds() {
 }
 
 #[test]
+fn hash_seed_respects_interpreter_os_sandbox() {
+    let (_, _, p) = compile_src("main() uint: sys_hash_seed()\n").unwrap();
+    let denied = interp::run(&p, p.main_fn.unwrap());
+    assert_eq!(
+        denied.trapped,
+        Some(0x24),
+        "hash entropy must respect allow_os=false"
+    );
+
+    let allowed = interp::run_opts(&p, p.main_fn.unwrap(), &[], true);
+    assert!(
+        allowed.trapped.is_none() && allowed.value != 0,
+        "allowed hash seed: {allowed:?}"
+    );
+}
+
+#[test]
 fn indirect_calls_and_memory_access() {
     // interp CallIndirect rejects non-addr-taken & fallible fns (trap 0x23)
     let (_, _, p_m1) = compile_src("ok_fn() uint: 1\nhidden() uint: 2\nmain() uint uses mem:\n p = ok_fn\n q = ((p as uint) + 1) as fn() uint\n q()\n").unwrap();

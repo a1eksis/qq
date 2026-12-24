@@ -12,7 +12,7 @@ RT_MU_NEW = 37; RT_MU_FREE = 38; RT_MU_LOCK = 39; RT_MU_UNLOCK = 40
 RT_CV_NEW = 41; RT_CV_FREE = 42; RT_CV_WAIT = 43; RT_CV_SIG = 44; RT_CV_BCAST = 45
 RT_TCP_LISTEN = 46; RT_TCP_PORT = 47; RT_TCP_ACCEPT = 48; RT_TCP_CONN = 49; RT_FD_NB = 50; RT_POLL = 51
 RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_UNIX_MS = 56
-RT_FILE_SYNC = 57; RT_SEEK = 58; RT_PREAD = 59; RT_PWRITE = 60; RT_STAT = 61; RT_TRUNCATE = 62; RT_COUNT = 63
+RT_FILE_SYNC = 57; RT_SEEK = 58; RT_PREAD = 59; RT_PWRITE = 60; RT_STAT = 61; RT_TRUNCATE = 62; RT_HASH_SEED = 63; RT_COUNT = 64
 struct RtOut:
  argc_off, data_sz, fmt_pos, trap_pos, init_hwc_pos uint
  rt_pos Vec<uint>
@@ -81,7 +81,8 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  rpos = vec.filled<uint>(RT_COUNT, ast.NO)
  rimp = vec.filled<uint>(RT_COUNT, ast.NO)
  need_cstr = _bit(used, RT_STAT) || _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
- need_trap = has_trap || need_cstr || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
+ need_hs = _bit(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
+ need_trap = has_trap || need_cstr || need_hs || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
  need_fmt = need_fmt_extra || need_trap || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: 0
  trap_pos = if need_trap: _emit_trap(a, imps, fmt_pos) else: 0
@@ -149,7 +150,8 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  if need_crc: rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
  init_hwc_pos = if hwc_off != ast.NO && (need_crc || need_sha): a64_crc.emit_init_hwcaps_macos(a, hwc_off, need_crc, need_sha, imps, ro) else: ast.NO
  if (used >> RT_TH_SPAWN) != 0: a64_rt_ext.emit_ext(a, used, cstr_pos, trap_pos, imps, &rpos, &rimp)
- RtOut{argc_off=argc_off data_sz=argc_off + 16 fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=init_hwc_pos rt_pos=rpos rt_imp=rimp}
+ if need_hs: rpos[RT_HASH_SEED] = a64_linux_sync.emit_hash_seed_macos(a, imps, hs_off, trap_pos)
+ RtOut{argc_off=argc_off data_sz=if need_hs: hs_off + 32 else: argc_off + 16 fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=init_hwc_pos rt_pos=rpos rt_imp=rimp}
 
 emit_fmt_u64(a *Asm) uint uses alloc:
  p = a.pos()

@@ -1,22 +1,18 @@
 /// Fast SwissTable-tagged open-addressing hash maps (`Map<K, V>`, `StrMap`, and `U64Map`). For owned string keys, use `std/owned_map`.
-/// 8-byte SWAR control groups (`0x00`=empty, `0x01`=tombstone, `0x80|h2`=live), single allocation, default ASLR-seeded SipHash-1-3 for `StrMap`.
+/// 8-byte SWAR control groups (`0x00`=empty, `0x01`=tombstone, `0x80|h2`=live), single allocation, OS-seeded keyed hashing by default.
 
-import std/map_hash.*
-import std/map_iter
-import std/vec
+import std/map_hash.*; import std/map_iter; import std/vec
 /// Keyed SipHash-1-3 PRF over `s`.
 siphash13(k0,k1 uint,s str) uint: trust { sip13_raw(k0,k1,s.ptr,s.len) }
-/// ASLR-derived per-slice seed for keyed hashing without `uses io` or `uses mem`.
-mix_seed(s str) uint: trust { (s.ptr as uint)^((&s) as uint)^(s.len*0x517c_c1b7_2722_0a95) }
+/// OS-seeded per-call hash seed mixed with `s.len`, without `uses io` or `uses mem`.
+mix_seed(s str) uint: sys_hash_seed()^(s.len*0x517c_c1b7_2722_0a95)
 
 /// Open-addressing string-to-uint map (stores borrowed `str` keys + cached 64-bit hashes).
 struct StrMap:
- ctrl *uint
- ents *map_iter.StrSlot
- len,cap,fill,seed,k1 uint
- keyed bool
-/// Creates an empty `StrMap` using ASLR-seeded SipHash-1-3.
-str_new() StrMap { sd=mix_seed(""); str_new_keyed(SIP_K0^sd,SIP_K1^(sd*WY_M2)) }
+ ctrl *uint, ents *map_iter.StrSlot
+ len,cap,fill,seed,k1 uint, keyed bool
+/// Creates an empty `StrMap` using OS-seeded keyed SipHash-1-3.
+str_new() StrMap: str_new_keyed(sys_hash_seed(),sys_hash_seed())
 /// Creates an empty `StrMap` using deterministic unkeyed wyhash for trusted keys.
 str_new_fast() StrMap { m=str_new_keyed(WY_SEED,WY_K1); m.keyed=false; m }
 /// Alias for `str_new()`. Creates an empty `StrMap`.
@@ -25,6 +21,8 @@ str_map() StrMap: str_new()
 str_new_keyed(k0,k1 uint) StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *map_iter.StrSlot seed=k0 k1=k1 keyed=true} }
 /// Creates an empty `StrMap` keyed with OS cryptographic randomness. Fails `rand` on RNG error.
 str_new_random() StrMap!rand uses io { k0=0; k1=0; if !rand_keys(&k0,&k1): fail rand; str_new_keyed(k0,k1) }
+/// Creates an empty deterministic `StrMap` with space reserved for at least `cap` entries.
+str_with_cap_fast(cap uint) StrMap uses alloc { m=str_new_fast(); m.reserve(cap); m }
 /// Creates an empty `StrMap` with space reserved for at least `cap` entries.
 str_with_cap(cap uint) StrMap uses alloc { m=str_new(); m.reserve(cap); m }
 StrMap._grow(nc uint) uses alloc mem:
@@ -149,16 +147,20 @@ struct U64Map:
  ctrl,kv *uint
  len,cap,fill,seed,k1 uint
  keyed bool
-/// Creates an empty `U64Map` with default wyhash seeding.
-u64_new() U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint seed=WY_SEED k1=WY_K1} }
+/// Creates an empty `U64Map` using OS-seeded keyed hashing.
+u64_new() U64Map: u64_new_keyed(sys_hash_seed(),sys_hash_seed())
+/// Creates an empty `U64Map` using deterministic unkeyed wyhash for trusted keys.
+u64_new_fast() U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint seed=WY_SEED k1=WY_K1} }
 /// Alias for `u64_new()`.
 u64_map() U64Map: u64_new()
 /// Creates an empty `U64Map` with extra mixing keyed by `(k0, k1)`.
-u64_new_keyed(k0,k1 uint) U64Map { m=u64_new(); m.seed=k0; m.k1=k1; m.keyed=true; m }
+u64_new_keyed(k0,k1 uint) U64Map: trust { U64Map{ctrl=0 as *uint kv=0 as *uint seed=k0 k1=k1 keyed=true} }
 /// Creates an empty `U64Map` keyed with OS cryptographic randomness. Fails `rand` on RNG error.
 u64_new_random() U64Map!rand uses io { k0=0; k1=0; if !rand_keys(&k0,&k1): fail rand; u64_new_keyed(k0,k1) }
 /// Creates an empty `U64Map` with space reserved for at least `cap` entries.
 u64_with_cap(cap uint) U64Map uses alloc { m=u64_new(); m.reserve(cap); m }
+/// Creates an empty deterministic `U64Map` with space reserved for at least `cap` entries.
+u64_with_cap_fast(cap uint) U64Map uses alloc { m=u64_new_fast(); m.reserve(cap); m }
 
 U64Map._grow(nc uint) uses alloc mem:
  if nc<16||nc>MAX_CAP: vec.oom()
@@ -264,12 +266,16 @@ struct Map<K,V>:
  slots *map_iter.Slot<K,V>
  len,cap,fill,seed,k1 uint
  keyed bool
-/// Creates an empty generic `Map<K, V>` with default wyhash seeding.
-new<K,V>() Map<K,V>: trust { Map<K,V>{ctrl=0 as *uint slots=0 as *map_iter.Slot<K,V> seed=WY_SEED k1=WY_K1} }
+/// Creates an empty generic `Map<K, V>` using OS-seeded keyed hashing.
+new<K,V>() Map<K,V>: new_keyed<K,V>(sys_hash_seed(),sys_hash_seed())
+/// Creates an empty generic `Map<K, V>` using deterministic unkeyed wyhash for trusted keys.
+new_fast<K,V>() Map<K,V>: trust { Map<K,V>{ctrl=0 as *uint slots=0 as *map_iter.Slot<K,V> seed=WY_SEED k1=WY_K1} }
 /// Creates an empty generic `Map<K, V>` with space reserved for at least `cap` entries.
 with_cap<K,V>(cap uint) Map<K,V> uses alloc { m=new<K,V>(); m.reserve(cap); m }
+/// Creates an empty deterministic `Map<K, V>` with space reserved for at least `cap` entries.
+with_cap_fast<K,V>(cap uint) Map<K,V> uses alloc { m=new_fast<K,V>(); m.reserve(cap); m }
 /// Creates an empty generic `Map<K, V>` using keyed hashing with `(k0, k1)`.
-new_keyed<K,V>(k0,k1 uint) Map<K,V> { m=new<K,V>(); m.seed=k0; m.k1=k1; m.keyed=true; m }
+new_keyed<K,V>(k0,k1 uint) Map<K,V>: trust { Map<K,V>{ctrl=0 as *uint slots=0 as *map_iter.Slot<K,V> seed=k0 k1=k1 keyed=true} }
 /// Creates an empty generic `Map<K, V>` keyed with OS cryptographic randomness.
 new_random<K,V>() Map<K,V>!rand uses io { k0=0; k1=0; if !rand_keys(&k0,&k1): fail rand; new_keyed<K,V>(k0,k1) }
 
@@ -478,8 +484,8 @@ Map<K,V>.into_entries() Vec<(K,V)> uses alloc:
  cap=0; len=0; fill=0; out
 
 test "Map<K, V>, StrMap, U64Map core operations":
- sm=str_new(); sm.set("a",1); assert(sm.inc("a",4)==5&&sm.inc("b",3)==3&&sm.len==2)
- assert(sm.keyed)
+ sm=str_new(); sm2=str_new(); sm.set("a",1); assert(sm.inc("a",4)==5&&sm.inc("b",3)==3&&sm.len==2)
+ assert(sm.keyed&&sm.seed!=0&&(sm.seed!=sm2.seed||sm.k1!=sm2.k1))
  smf=str_new_fast(); smf.set("a",1); assert(!smf.keyed&&smf.seed==WY_SEED&&(smf.get("a")??0)==1)
  assert(cap_for(U64_MAX,2)==U64_MAX&&cap_for(U64_MAX,3)==U64_MAX)
  assert(cap_for(12,2)==16&&cap_for(13,2)==32&&cap_for(14,3)==16&&cap_for(15,3)==32)
@@ -487,5 +493,7 @@ test "Map<K, V>, StrMap, U64Map core operations":
  assert(cap_for(limit,3)==MAX_CAP&&cap_for(limit+1,3)==U64_MAX)
  smc=sm.clone(); assert((smc.get("a")??0)==5&&(smc.get("b")??0)==3)
  gm=new<str,uint>(); *gm.entry("x")+=10; *gm.entry("x")+=5; gm.set("y",20)
+ gmf=with_cap_fast<str,uint>(8); gmf.set("k",3); assert(!gmf.keyed&&gmf.seed==WY_SEED&&(gmf.get("k")??0)==3)
  assert((gm.get("x")??0)==15&&(gm.get("y")??0)==20&&gm.has("x")&&gm.remove("y")&&!gm.has("y"))
- um=u64_with_cap(8); um.set(7,49); assert((um.get(7)??0)==49&&um.remove(7)&&!um.has(7))
+ um=u64_with_cap(8); um.set(7,49); assert(um.keyed&&(um.get(7)??0)==49&&um.remove(7)&&!um.has(7))
+ umf=u64_with_cap_fast(8); umf.set(9,81); assert(!umf.keyed&&umf.seed==WY_SEED&&(umf.get(9)??0)==81)

@@ -168,3 +168,48 @@ emit_sync(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos uint) uses all
  if has_rt(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a)
  if has_rt(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)
  if has_rt(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
+
+_rotl64(a *Asm, r, k, tmp uint) uses alloc:
+ a.slli(tmp, r, k); a.srli(r, r, 64 - k); a.or_(r, tmp, r)
+
+_sipround(a *Asm, v0, v1, v2, v3, tmp uint) uses alloc:
+ a.add(v0, v0, v1); _rotl64(a, v1, 13, tmp); a.xor_(v1, v1, v0); _rotl64(a, v0, 32, tmp)
+ a.add(v2, v2, v3); _rotl64(a, v3, 16, tmp); a.xor_(v3, v3, v2)
+ a.add(v0, v0, v3); _rotl64(a, v3, 21, tmp); a.xor_(v3, v3, v0)
+ a.add(v2, v2, v1); _rotl64(a, v1, 17, tmp); a.xor_(v1, v1, v2); _rotl64(a, v2, 32, tmp)
+
+/// Keyed SipHash-1-3 PRF over atomic counter `[T0+24]` using 128-bit secret `[T0+8..24]`. Returns non-zero in A0.
+_emit_hs_prf(a *Asm) uses alloc:
+ a.addi(T1, T0, 24); a.li(T2, 1); amoadd_d(a, A4, T2, T1); a.addi(A4, A4, 1)
+ a.ld(A5, T0, 8); a.ld(A6, T0, 16)
+ a.li(A0, 0x736f_6d65_7073_6575); a.xor_(A0, A0, A5)
+ a.li(A1, 0x646f_7261_6e64_6f6d); a.xor_(A1, A1, A6)
+ a.li(A2, 0x6c79_6765_6e65_7261); a.xor_(A2, A2, A5)
+ a.li(A3, 0x7465_6462_7974_6573); a.xor_(A3, A3, A6); a.xor_(A3, A3, A4)
+ _sipround(a, A0, A1, A2, A3, T1); a.xor_(A0, A0, A4)
+ a.li(T2, 0x0800_0000_0000_0000); a.xor_(A3, A3, T2)
+ _sipround(a, A0, A1, A2, A3, T1); a.xor_(A0, A0, T2); a.xori(A2, A2, 0xff)
+ for _..3: _sipround(a, A0, A1, A2, A3, T1)
+ a.xor_(A0, A0, A1); a.xor_(A0, A0, A2); a.xor_(A0, A0, A3)
+ a.bcc(BR_NE, A0, ZERO, 2); a.li(A0, 1); a.ret()
+
+/// Linux RV64 `sys_hash_seed()`: one-time `getrandom(16)` (fail-closed trap `0x22`) + SipHash-1-3(k, ctr).
+emit_hash_seed_linux(a *Asm, hs_off uint) uint uses alloc:
+ p = a.pos()
+ emit_glob_addr(a, T0, hs_off); a.ld(T1, T0, 0); fence(a); a.li(T2, 2); j_ready = a.b_fwd(BR_EQ, T1, T2)
+ a.li(T3, 1)
+ // Constrained LR/SC CAS 0 -> 1 on [T0].
+ lr_d(a, T1, T0); a.bcc(BR_NE, T1, ZERO, 3)
+ sc_d(a, T4, T3, T0); a.bcc(BR_NE, T4, ZERO, -3)
+ j_spin = a.b_fwd(BR_NE, T1, ZERO)
+ a.addi(SP, SP, -16); a.mv(T1, SP); a.li(T2, 16)
+ lp = a.pos()
+ a.mv(A0, T1); a.mv(A1, T2); a.li(A2, 0); _ecall(a, 278)
+ a.li(T3, -4 as uint); a.b_pos(BR_EQ, A0, T3, lp); j_err = a.b_fwd(BR_GE, ZERO, A0)
+ a.add(T1, T1, A0); a.sub(T2, T2, A0); a.b_pos(BR_NE, T2, ZERO, lp)
+ a.ld(T1, SP, 0); a.ld(T2, SP, 8); a.addi(SP, SP, 16)
+ a.sd(T1, T0, 8); a.sd(T2, T0, 16); fence(a); a.li(T1, 2); a.sd(T1, T0, 0); j_done = a.j_fwd()
+ a.patch_j_here(j_err); a.addi(SP, SP, 16); emit_call_fix(a, FX_TRAP, 0x22, true)
+ a.patch_j_here(j_spin); a.li(T2, 2); sp = a.pos()
+ a.ld(T1, T0, 0); fence(a); a.b_pos(BR_NE, T1, T2, sp)
+ a.patch_j_here(j_ready); a.patch_j_here(j_done); _emit_hs_prf(a); p

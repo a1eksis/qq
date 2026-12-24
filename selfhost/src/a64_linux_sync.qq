@@ -200,3 +200,58 @@ emit_sync(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos, mt_off uint) 
  if has_rt(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)
  if has_rt(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)
+
+_sipround(a *Asm, v0, v1, v2, v3 uint) uses alloc:
+ a.add(v0, v0, v1); a.ror64(v1, v1, 51); a.eor(v1, v1, v0); a.ror64(v0, v0, 32)
+ a.add(v2, v2, v3); a.ror64(v3, v3, 48); a.eor(v3, v3, v2)
+ a.add(v0, v0, v3); a.ror64(v3, v3, 43); a.eor(v3, v3, v0)
+ a.add(v2, v2, v1); a.ror64(v1, v1, 47); a.eor(v1, v1, v2); a.ror64(v2, v2, 32)
+
+/// Keyed SipHash-1-3 PRF over atomic counter `[X9+24]` using 128-bit secret `[X9+8..24]`. Returns non-zero in X0.
+_emit_hs_prf(a *Asm) uses alloc:
+ a.add_imm(10, 9, 24); a.movz(11, 1, 0); a.ldaddal(11, 4, 10); a.add_imm(4, 4, 1)
+ a.ldp_off(5, 6, 9, 8)
+ a.mov_imm64(0, 0x736f_6d65_7073_6575); a.eor(0, 0, 5)
+ a.mov_imm64(1, 0x646f_7261_6e64_6f6d); a.eor(1, 1, 6)
+ a.mov_imm64(2, 0x6c79_6765_6e65_7261); a.eor(2, 2, 5)
+ a.mov_imm64(3, 0x7465_6462_7974_6573); a.eor(3, 3, 6); a.eor(3, 3, 4)
+ _sipround(a, 0, 1, 2, 3); a.eor(0, 0, 4)
+ a.mov_imm64(7, 0x0800_0000_0000_0000); a.eor(3, 3, 7)
+ _sipround(a, 0, 1, 2, 3); a.eor(0, 0, 7); a.movz(7, 0xff, 0); a.eor(2, 2, 7)
+ for _..3: _sipround(a, 0, 1, 2, 3)
+ a.eor(0, 0, 1); a.eor(0, 0, 2); a.eor(0, 0, 3)
+ a.movz(7, 1, 0); a.cmp_imm(0, 0); a.csel(0, 7, 0, CC_EQ); a.ret()
+
+/// Linux AArch64 `sys_hash_seed()`: one-time `getrandom(16)` (fail-closed trap `0x22`) + SipHash-1-3(k, ctr).
+emit_hash_seed_linux(a *Asm, hs_off, trap_pos uint) uint uses alloc:
+ p = a.pos()
+ emit_glob_addr(a, 9, hs_off); a.ldar(10, 9); a.cmp_imm(10, 2); j_ready = a.reserve()
+ a.movz(10, 0, 0); a.movz(11, 1, 0); a.casal(10, 11, 9); j_spin = a.reserve()
+ a.sub_imm(SP, SP, 16); a.mov_sp(10, SP); a.movz(11, 16, 0)
+ lp = a.pos()
+ a.mov_reg(0, 10); a.mov_reg(1, 11); a.movz(2, 0, 0); svc(a, SYS_GETRANDOM)
+ a.adds_imm(31, 0, 4); a.b_cc(CC_EQ, (lp as int) - (a.pos() as int))
+ a.cmp_imm(0, 0); j_err = a.reserve()
+ a.add(10, 10, 0); a.sub(11, 11, 0); a.cbnz(11, (lp as int) - (a.pos() as int))
+ a.ldp_off(10, 11, SP, 0); a.add_imm(SP, SP, 16)
+ a.stp_off(10, 11, 9, 8); a.movz(10, 2, 0); a.stlr(10, 9); j_done = a.reserve()
+ a.patch_cc_here(j_err, CC_LE); a.add_imm(SP, SP, 16); a.movz(0, 0x22, 0); a.bl_pos(trap_pos)
+ a.patch_cbnz_here(j_spin, 10); sp = a.pos(); a.emit(0xd503203f)
+ a.ldar(10, 9); a.cmp_imm(10, 2); a.b_cc(CC_NE, (sp as int) - (a.pos() as int))
+ a.patch_cc_here(j_ready, CC_EQ); a.patch_b_here(j_done); _emit_hs_prf(a); p
+
+/// macOS AArch64 `sys_hash_seed()`: one-time `_getentropy(16)` (fail-closed trap `0x22`) + SipHash-1-3(k, ctr).
+emit_hash_seed_macos(a *Asm, imps *Vec<str>, hs_off, trap_pos uint) uint uses alloc:
+ p = a.pos()
+ emit_glob_addr(a, 9, hs_off); a.ldar(10, 9); a.cmp_imm(10, 2); j_ready = a.reserve()
+ a.movz(10, 0, 0); a.movz(11, 1, 0); a.casal(10, 11, 9); j_spin = a.reserve()
+ a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.mov_reg(19, 9)
+ a.add_imm(0, SP, 32); a.movz(1, 16, 0); call_imp(a, imps, "_getentropy")
+ a.cmp32(0, 31); j_err = a.reserve()
+ a.ldp_off(10, 11, SP, 32); a.mov_reg(9, 19)
+ a.ldp_off(19, 20, SP, 16); a.ldp_post(FP, LR, SP, 48)
+ a.stp_off(10, 11, 9, 8); a.movz(10, 2, 0); a.stlr(10, 9); j_done = a.reserve()
+ a.patch_cc_here(j_err, CC_NE); a.movz(0, 0x22, 0); a.bl_pos(trap_pos)
+ a.patch_cbnz_here(j_spin, 10); sp = a.pos(); a.emit(0xd503203f)
+ a.ldar(10, 9); a.cmp_imm(10, 2); a.b_cc(CC_NE, (sp as int) - (a.pos() as int))
+ a.patch_cc_here(j_ready, CC_EQ); a.patch_b_here(j_done); _emit_hs_prf(a); p

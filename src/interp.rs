@@ -437,6 +437,7 @@ impl<'a> Vm<'a> {
             Bswap64 => Some(arg(0).swap_bytes()),
             Umulh => Some(((u128::from(arg(0)) * u128::from(arg(1))) >> 64) as u64),
             SysRandom => { self.require_os()?; self.rt_sys_random(arg(0), arg(1)) }
+            HashSeed => { self.require_os()?; crate::sha256::process_hash_seed().or_else(|| self.trap(0x22)) }
             Sha256Block => self.rt_sha256_block(arg(0), arg(1)),
             TcpListen => { self.require_os()?; self.rt_tcp_listen(arg(0), arg(1), arg(2)) }
             TcpLocalPort => { self.require_os()?; Some(self.rt_tcp_local_port(arg(0) as i64)) }

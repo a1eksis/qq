@@ -3,7 +3,7 @@
 use crate::interp::{MAX_FDS, MAX_OUT_BYTES, MAX_SOCKS, MEM_BASE, MIN_STACK_GAP, SOCK_FD_BASE, Vm, addr_to_off, ok_i64};
 use crate::mir::TRAP_OOM;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
 use std::ops::Range;
@@ -249,8 +249,7 @@ impl Vm<'_> {
         let r = self.slice_range(ptr, len)?;
         self.check_write(r.start, r.len())?;
         if r.is_empty() { return Some(0); }
-        let ok = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut self.mem[r])).is_ok();
-        Some(ok_i64(ok))
+        Some(ok_i64(crate::sha256::os_random_bytes(&mut self.mem[r])))
     }
 
     pub(crate) fn rt_sha256_block(&mut self, st_ptr: u64, blk_ptr: u64) -> Option<u64> {

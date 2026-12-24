@@ -99,6 +99,7 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
         Bswap64 => "qq_bswap64",
         Umulh => "qq_umulh",
         SysRandom => "qq_sys_random",
+        HashSeed => "qq_hash_seed",
         AsmU32 => "qq_asm_u32",
         Sha256Block => "qq_sha256_block",
         _ => unreachable!(),
@@ -356,6 +357,7 @@ fn emit_isa_helpers(s: &mut String, u: &Used) {
     if u.has(SysRandom) {
         s.push_str("static uint64_t qq_sys_random(uint64_t p,uint64_t n){uint8_t *b=(uint8_t*)(uintptr_t)p;while(n){size_t k=n>256ULL?256:(size_t)n;if(getentropy(b,k)!=0)return UINT64_MAX;b+=k;n-=k;}return 0ULL;}\n");
     }
+    if u.has(HashSeed) { emit_hash_seed_helper(s); }
     if u.has(AsmU32) {
         s.push_str("#error \"asm_u32 is unavailable in C11 output\"\nstatic inline void qq_asm_u32(uint64_t w){(void)w;}\n");
     }
@@ -397,5 +399,43 @@ fn emit_sha256_helper(s: &mut String) {
          #undef Q_R\n\
          h[0]+=a;h[1]+=bb;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;memcpy((void*)(uintptr_t)sp,h,32);}\n\
          #endif\n",
+    );
+}
+
+fn emit_hash_seed_helper(s: &mut String) {
+    s.push_str(
+        "static uint64_t _qq_hs_st=0,_qq_hs_k0=0,_qq_hs_k1=0,_qq_hs_c=0;\n\
+         #ifdef _WIN32\n\
+         extern __declspec(dllimport) void *__stdcall LoadLibraryA(const char*);\n\
+         extern __declspec(dllimport) void *__stdcall GetProcAddress(void*,const char*);\n\
+         static int _qq_os_seed16(uint64_t k[2]){void *h=LoadLibraryA(\"bcrypt.dll\");if(!h)return -1;typedef long(__stdcall *fn)(void*,unsigned char*,unsigned long,unsigned long);fn f=(fn)GetProcAddress(h,\"BCryptGenRandom\");return f&&f(NULL,(unsigned char*)k,16,2)==0?0:-1;}\n\
+         #else\n\
+         static int _qq_os_seed16(uint64_t k[2]){return getentropy(k,16)==0?0:-1;}\n\
+         #endif\n\
+         #if defined(__GNUC__) || defined(__clang__)\n\
+         #define _QQ_HS_LD(p) __atomic_load_n((p),__ATOMIC_ACQUIRE)\n\
+         #define _QQ_HS_ST(p,v) __atomic_store_n((p),(v),__ATOMIC_RELEASE)\n\
+         #define _QQ_HS_CAS(p,e,d) __atomic_compare_exchange_n((p),(e),(d),0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)\n\
+         #define _QQ_HS_ADD(p) (__atomic_fetch_add((p),1ULL,__ATOMIC_RELAXED)+1ULL)\n\
+         #else\n#include <stdatomic.h>\n\
+         #define _QQ_HS_LD(p) atomic_load_explicit((_Atomic uint64_t*)(p),memory_order_acquire)\n\
+         #define _QQ_HS_ST(p,v) atomic_store_explicit((_Atomic uint64_t*)(p),(v),memory_order_release)\n\
+         #define _QQ_HS_CAS(p,e,d) atomic_compare_exchange_strong_explicit((_Atomic uint64_t*)(p),(e),(d),memory_order_acq_rel,memory_order_acquire)\n\
+         #define _QQ_HS_ADD(p) (atomic_fetch_add_explicit((_Atomic uint64_t*)(p),1ULL,memory_order_relaxed)+1ULL)\n\
+         #endif\n\
+         #define _QQ_SR(v0,v1,v2,v3) do{v0+=v1;v1=(v1<<13)|(v1>>51);v1^=v0;v0=(v0<<32)|(v0>>32);v2+=v3;v3=(v3<<16)|(v3>>48);v3^=v2;v0+=v3;v3=(v3<<21)|(v3>>43);v3^=v0;v2+=v1;v1=(v1<<17)|(v1>>47);v1^=v2;v2=(v2<<32)|(v2>>32);}while(0)\n\
+         static uint64_t qq_hash_seed(void){\n\
+          if(QQ_UNLIKELY(_QQ_HS_LD(&_qq_hs_st)!=2ULL)){\n\
+           uint64_t exp=0ULL;\n\
+           if(_QQ_HS_CAS(&_qq_hs_st,&exp,1ULL)){uint64_t k[2]={0,0};if(_qq_os_seed16(k)!=0)qq_trap(0x22);_qq_hs_k0=k[0];_qq_hs_k1=k[1];_QQ_HS_ST(&_qq_hs_st,2ULL);}\n\
+           else{while(_QQ_HS_LD(&_qq_hs_st)!=2ULL){}}\n\
+          }\n\
+          uint64_t c=_QQ_HS_ADD(&_qq_hs_c);\n\
+          uint64_t v0=_qq_hs_k0^0x736f6d6570736575ULL,v1=_qq_hs_k1^0x646f72616e646f6dULL,v2=_qq_hs_k0^0x6c7967656e657261ULL,v3=_qq_hs_k1^0x7465646279746573ULL^c;\n\
+          _QQ_SR(v0,v1,v2,v3);v0^=c;uint64_t b=0x0800000000000000ULL;v3^=b;_QQ_SR(v0,v1,v2,v3);v0^=b;v2^=0xffULL;\n\
+          _QQ_SR(v0,v1,v2,v3);_QQ_SR(v0,v1,v2,v3);_QQ_SR(v0,v1,v2,v3);\n\
+          uint64_t r=v0^v1^v2^v3;return r?r:1ULL;\n\
+         }\n\
+         #undef _QQ_SR\n#undef _QQ_HS_LD\n#undef _QQ_HS_ST\n#undef _QQ_HS_CAS\n#undef _QQ_HS_ADD\n",
     );
 }

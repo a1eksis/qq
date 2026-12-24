@@ -46,7 +46,7 @@ _emit_chkstk(a *Asm) uint:
  a.jmp_r(R10)
  p
 
-emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
+emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
  rpos = vec.filled<uint>(RT_COUNT, ast.NO)
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
  need_meta = rt_bit(used, RT_STAT) || rt_bit(used, RT_REALPATH)
@@ -58,10 +58,14 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  need_alloc = need_args || need_heap || need_sync_new || rt_bit(used, RT_ALLOC) || rt_bit(used, RT_REALLOC)
  need_free = need_heap || rt_bit(used, RT_FREE) || rt_bit(used, RT_POLL) || rt_bit(used, RT_MU_FREE) || rt_bit(used, RT_CV_FREE) || rt_bit(used, RT_TH_SPAWN)
  need_fmt = rt_bit(used, RT_PRINT_U) || rt_bit(used, RT_PRINT_I)
+ args_off = pool.align_u(glob_sz, 8)
+ env_off = if need_args: args_off + 40 else: args_off
+ hs_off = if need_env: env_off + 8 else: env_off
  // Reserve cleanup before emitting the failure path, ahead of socket thunks.
  for id in RT_TCP_LISTEN..(RT_POLL + 1):
   if rt_bit(used, id) { _= intern_imp(ws, "WSACleanup"); break }
- trap_pos = if has_trap || need_alloc: x64_trap.windows(a,ro,imps,ws,need_alloc) else: 0
+ if need_hs: rpos[RT_HASH_SEED] = x64_rt_sys.emit_hash_seed_win(a, bc, hs_off)
+ trap_pos = if has_trap || need_alloc || need_hs: x64_trap.windows(a,ro,imps,ws,need_alloc) else: 0
  chkstk_pos = if need_chkstk: _emit_chkstk(a) else: 0
  alloc_pos = if need_alloc: _emit_alloc(a, imps, trap_pos) else: 0
  free_pos = if need_free: _emit_free(a, imps) else: 0
@@ -78,8 +82,6 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if rt_bit(used, RT_STAT): rpos[RT_STAT] = x64_win_fs.emit_stat(a, imps, meta_pos)
  if rt_bit(used, RT_READ_DIR): rpos[RT_READ_DIR] = x64_win_fs.emit_read_dir(a, imps, path_pos, alloc_pos, realloc_pos, free_pos)
  if rt_bit(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a, imps)
- args_off = pool.align_u(glob_sz, 8)
- env_off = if need_args: args_off + 40 else: args_off
  init_pos = ast.NO
  if need_args || need_env:
   init_pos = x64_win_proc.emit_startup(a, imps, args_off, env_off, need_args, need_env, alloc_pos, free_pos)
@@ -136,9 +138,9 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_k32_ptr1(a, imps, "WakeAllConditionVariable")
  if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, imps, free_pos)
  if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a, imps)
- for id..x64_asm.RT_COUNT:
+ for id..64:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
- used_sz = if need_env: env_off + 8 else: env_off
+ used_sz = if need_hs: hs_off + 32 else: hs_off
  dsz = pool.align_u(if used_sz < 16: 16 else: used_sz, 16)
  // Windows startup receives a code offset in the shared entry field.
  RtOut{argc_off=init_pos data_sz=dsz chkstk_pos=chkstk_pos rt_pos=rpos err=""}

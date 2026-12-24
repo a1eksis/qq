@@ -37,3 +37,65 @@ pub fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
         *dst = dst.wrapping_add(add);
     }
 }
+
+#[inline]
+fn sipround(v: &mut [u64; 4]) {
+    v[0] = v[0].wrapping_add(v[1]); v[1] = v[1].rotate_left(13); v[1] ^= v[0]; v[0] = v[0].rotate_left(32);
+    v[2] = v[2].wrapping_add(v[3]); v[3] = v[3].rotate_left(16); v[3] ^= v[2];
+    v[0] = v[0].wrapping_add(v[3]); v[3] = v[3].rotate_left(21); v[3] ^= v[0];
+    v[2] = v[2].wrapping_add(v[1]); v[1] = v[1].rotate_left(17); v[1] ^= v[2]; v[2] = v[2].rotate_left(32);
+}
+
+pub fn siphash13_u64(k0: u64, k1: u64, x: u64) -> u64 {
+    let mut v = [
+        k0 ^ 0x736f_6d65_7073_6575,
+        k1 ^ 0x646f_7261_6e64_6f6d,
+        k0 ^ 0x6c79_6765_6e65_7261,
+        k1 ^ 0x7465_6462_7974_6573 ^ x,
+    ];
+    sipround(&mut v);
+    v[0] ^= x;
+    let b = 0x0800_0000_0000_0000u64;
+    v[3] ^= b;
+    sipround(&mut v);
+    v[0] ^= b;
+    v[2] ^= 0xff;
+    for _ in 0..3 { sipround(&mut v); }
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+pub fn os_random_bytes(dst: &mut [u8]) -> bool {
+    if dst.is_empty() { return true; }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(alg: *mut core::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+        }
+        for chunk in dst.chunks_mut(0x7fff_ffff) {
+            let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), chunk.as_mut_ptr(), chunk.len() as u32, 2) };
+            if status != 0 { return false; }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(dst)).is_ok()
+    }
+}
+
+pub fn process_hash_seed() -> Option<u64> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static KEY: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let (k0, k1) = (*KEY.get_or_init(|| {
+        let mut raw = [0u8; 16];
+        if !os_random_bytes(&mut raw) { return None; }
+        Some((u64::from_le_bytes(raw[..8].try_into().ok()?), u64::from_le_bytes(raw[8..].try_into().ok()?)))
+    }))?;
+    let c = CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let r = siphash13_u64(k0, k1, c);
+    Some(if r != 0 { r } else { 1 })
+}

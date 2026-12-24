@@ -99,7 +99,7 @@ fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
         }
     }
     u.floats |= u.has(RuntimeFn::PrintF);
-    u.has_trap |= u.any(&[RuntimeFn::Alloc, RuntimeFn::Realloc, RuntimeFn::RunProc, RuntimeFn::MutexNew, RuntimeFn::CondNew]) || u.need_cstr();
+    u.has_trap |= u.any(&[RuntimeFn::Alloc, RuntimeFn::Realloc, RuntimeFn::RunProc, RuntimeFn::MutexNew, RuntimeFn::CondNew, RuntimeFn::HashSeed]) || u.need_cstr();
     u
 }
 
@@ -163,7 +163,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         (u.has(TcpConnect), "#include <netdb.h>\n"),
         (u.any(&[TcpConnect, PollFds]), "#include <poll.h>\n"),
         (u.has(WriteFd) && !u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#ifndef __APPLE__\n#include <sys/socket.h>\n#endif\n"),
-        (u.has(SysRandom), "#include <sys/random.h>\n"),
+        (u.any(&[SysRandom, HashSeed]), "#ifndef _WIN32\n#include <sys/random.h>\n#endif\n"),
         (u.has(Sha256Block), "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#endif\n"),
     ];
     let need_posix = posix.iter().any(|&(c, _)| c);

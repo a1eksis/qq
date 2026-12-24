@@ -111,6 +111,7 @@ impl Checker<'_> {
             Builtin::Rt(R::Bswap32) => (&[w], w, Effects::EMPTY),
             Builtin::Rt(R::Umulh) => (&[u, u], u, Effects::EMPTY),
             Builtin::Rt(R::SysRandom) => { let pb = self.types.ptr(false, u8t); return self.finish_rt_call(ctx, name, &[pb, u], i, im, call); }
+            Builtin::Rt(R::HashSeed) => (&[], u, Effects::EMPTY),
             Builtin::AsmU32(_) => return self.check_asm_u32_call(ctx, call),
             Builtin::Rt(R::Sha256Block) => return self.check_sha256_block(ctx, call),
             Builtin::Assert => (&[bl], v, Effects::EMPTY),

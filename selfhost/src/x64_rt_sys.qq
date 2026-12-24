@@ -263,3 +263,65 @@ emit_sync_linux(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos, mt_off 
  if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_cv_wake(a, 0x7fffffff)
  if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, mt_off)
  if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)
+
+_sipround(a *Asm, v0, v1, v2, v3 uint) uses alloc:
+ a.add(v0, v1); a.ror_i(v1, 51); a.xor_(v1, v0); a.ror_i(v0, 32)
+ a.add(v2, v3); a.ror_i(v3, 48); a.xor_(v3, v2)
+ a.add(v0, v3); a.ror_i(v3, 43); a.xor_(v3, v0)
+ a.add(v2, v1); a.ror_i(v1, 47); a.xor_(v1, v2); a.ror_i(v2, 32)
+
+/// Keyed SipHash-1-3 PRF over atomic monotonic counter at `[R10+24]` using 128-bit secret `[R10+8..24]`.
+/// Uses only volatile regs on both SysV AMD64 and Win64 (`RAX, RCX, RDX, R8..R11` + saves `RSI`/`RDI` on Win64).
+_emit_hs_prf(a *Asm, is_win bool) uses alloc:
+ if is_win { a.push(RSI); a.push(RDI) }
+ a.lea(R11, R10, 24); a.mov_ri64(RCX, 1); a.lock_xadd(R11, RCX); a.add_i(RCX, 1)
+ a.load(R8, R10, 8, 8); a.load(R9, R10, 16, 8)
+ a.mov_ri64(RAX, 0x736f_6d65_7073_6575); a.xor_(RAX, R8)
+ a.mov_ri64(RDX, 0x646f_7261_6e64_6f6d); a.xor_(RDX, R9)
+ a.mov_ri64(RSI, 0x6c79_6765_6e65_7261); a.xor_(RSI, R8)
+ a.mov_ri64(RDI, 0x7465_6462_7974_6573); a.xor_(RDI, R9); a.xor_(RDI, RCX)
+ _sipround(a, RAX, RDX, RSI, RDI); a.xor_(RAX, RCX)
+ a.mov_ri64(R11, 0x0800_0000_0000_0000); a.xor_(RDI, R11)
+ _sipround(a, RAX, RDX, RSI, RDI); a.xor_(RAX, R11); a.xor_i(RSI, 0xff)
+ for _..3: _sipround(a, RAX, RDX, RSI, RDI)
+ a.xor_(RAX, RDX); a.xor_(RAX, RSI); a.xor_(RAX, RDI)
+ a.mov_ri64(RCX, 1); a.test_(RAX, RAX); a.cmovcc(CC_E, RAX, RCX)
+ if is_win { a.pop(RDI); a.pop(RSI) }
+ a.ret_()
+
+/// Linux x86-64 `sys_hash_seed()`: one-time `getrandom(16)` (fail-closed trap `0x22`) + SipHash-1-3(k, ctr).
+emit_hash_seed_linux(a *Asm, hs_off uint) uint uses alloc:
+ p = a.pos()
+ lea_glob(a, R10, hs_off); a.load_atomic(RAX, R10); a.cmp_i(RAX, 2); j_ready = a.jcc_rel32(CC_E)
+ a.xor32(RAX, RAX); a.mov_ri64(RCX, 1); a.lock_cmpxchg(R10, RCX); j_spin = a.jcc_rel32(CC_NE)
+ a.sub_i(RSP, 16); a.mov_rr(R8, RSP); a.mov_ri64(R9, 16)
+ lp = a.pos()
+ a.mov_rr(RDI, R8); a.mov_rr(RSI, R9); a.xor32(RDX, RDX); sys(a, 318)
+ a.cmp_i(RAX, -4); a.jcc_pos(CC_E, lp)
+ a.test_(RAX, RAX); j_err = a.jcc_rel32(CC_LE)
+ a.add(R8, RAX); a.sub(R9, RAX); a.test_(R9, R9); a.jcc_pos(CC_NE, lp)
+ a.load(RAX, RSP, 0, 8); a.store(R10, 8, RAX, 8)
+ a.load(RAX, RSP, 8, 8); a.store(R10, 16, RAX, 8); a.add_i(RSP, 16)
+ a.mov_ri64(RAX, 2); a.store(R10, 0, RAX, 8); j_done = a.jmp_rel32()
+ a.patch_here(j_err); a.add_i(RSP, 16); jt = a.jmp_rel32(); a.add_fix(FX_TRAP, jt, 0x22)
+ a.patch_here(j_spin); sp = a.pos(); a.u8(0xf3); a.u8(0x90)
+ a.load_atomic(RAX, R10); a.cmp_i(RAX, 2); a.jcc_pos(CC_NE, sp)
+ a.patch_here(j_ready); a.patch_here(j_done); _emit_hs_prf(a, false); p
+
+/// Windows x86-64 `sys_hash_seed()`: one-time `BCryptGenRandom(16)` (fail-closed trap `0x22`) + SipHash-1-3(k, ctr).
+emit_hash_seed_win(a *Asm, bc *Vec<str>, hs_off uint) uint uses alloc:
+ p = a.pos()
+ lea_glob(a, R10, hs_off); a.load_atomic(RAX, R10); a.cmp_i(RAX, 2); j_ready = a.jcc_rel32(CC_E)
+ a.xor32(RAX, RAX); a.mov_ri64(RCX, 1); a.lock_cmpxchg(R10, RCX); j_spin = a.jcc_rel32(CC_NE)
+ _ = prolog(a, 1, RBX, 0, 0, 48); a.mov_rr(RBX, R10)
+ a.xor32(RCX, RCX); a.lea(RDX, RSP, 32); a.mov_ri64(R8, 16); a.mov_ri64(R9, 2)
+ idx = x64_rt_win.intern_imp(bc, "BCryptGenRandom"); pc = a.call_rip(); a.add_fix(FX_IAT_BC, pc, idx)
+ a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); j_err = a.jcc_rel32(CC_NE)
+ a.load(RAX, RSP, 32, 8); a.store(RBX, 8, RAX, 8)
+ a.load(RAX, RSP, 40, 8); a.store(RBX, 16, RAX, 8)
+ a.mov_ri64(RAX, 2); a.store(RBX, 0, RAX, 8)
+ a.mov_rr(R10, RBX); a.lea(RSP, RBP, -8); a.pop(RBX); a.pop(RBP); j_done = a.jmp_rel32()
+ a.patch_here(j_err); jt = a.jmp_rel32(); a.add_fix(FX_TRAP, jt, 0x22)
+ a.patch_here(j_spin); sp = a.pos(); a.u8(0xf3); a.u8(0x90)
+ a.load_atomic(RAX, R10); a.cmp_i(RAX, 2); a.jcc_pos(CC_NE, sp)
+ a.patch_here(j_ready); a.patch_here(j_done); _emit_hs_prf(a, true); p

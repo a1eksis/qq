@@ -21,7 +21,6 @@ _save_s(a *Asm, sz, ns uint):
  if ns >= 1: a.sd(S1, SP, (sz - 16) as int)
  if ns >= 2: a.sd(S2, SP, (sz - 24) as int)
  if ns >= 3: a.sd(S3, SP, (sz - 32) as int)
-
 _rest_s(a *Asm, sz, ns uint):
  if ns >= 3: a.ld(S3, SP, (sz - 32) as int)
  if ns >= 2: a.ld(S2, SP, (sz - 24) as int)
@@ -29,13 +28,13 @@ _rest_s(a *Asm, sz, ns uint):
  a.ld(RA, SP, (sz - 8) as int); a.addi(SP, SP, sz as int); a.ret()
 
 /// Emits used zero-libc Linux RISC-V 64 runtime thunks.
-emit_linux_runtime(a *Asm, argc_off, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
+emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
  if (used & ~(((1 as uint) << RT_COUNT) - 1)) != 0: return _rt_err("riscv64-linux does not support requested runtime operation")
  // Each forward branch stays within one fixed-size runtime routine.
  saved_short = a.short_br; a.short_br = true
  rpos = vec.filled<uint>(RT_COUNT, NO)
  need_cstr = has_rt(used, RT_STAT) || has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
- run = has_rt(used, RT_RUN_PROC)
+ run = has_rt(used, RT_RUN_PROC); need_hs = has_rt(used, RT_HASH_SEED)
  path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
  need_mm = path_buf || has_rt(used, RT_MEMMOVE)
  need_heap = path_buf || run || has_rt(used, RT_POLL)
@@ -43,7 +42,8 @@ emit_linux_runtime(a *Asm, argc_off, used uint, has_trap bool, ro *Buf) RtOut us
  need_free = need_heap || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
  need_fmt = has_rt(used, RT_REALPATH) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: _emit_fmt_u64(a) else: NO
- oom_pos = if has_trap || need_alloc: _emit_traps(a, ro, need_alloc) else: NO
+ if need_hs: rpos[RT_HASH_SEED] = rv64_linux_sync.emit_hash_seed_linux(a, hs_off)
+ oom_pos = if has_trap || need_alloc || need_hs: _emit_traps(a, ro, need_alloc) else: NO
  mm_pos = if need_mm: rv64_sha2.emit_memmove(a) else: NO
  alloc_pos = if need_alloc: _emit_alloc(a, oom_pos) else: NO
  free_pos = if need_free: _emit_free(a) else: NO

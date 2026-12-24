@@ -6,7 +6,7 @@ W_WRITE=0; W_READ=1; W_CLOSE=2; W_STAT=3; W_EXIT=4
 W_ARGS_SIZE=5; W_ARGS_GET=6; W_ENV_SIZE=7; W_ENV_GET=8; W_CLOCK=9; W_RANDOM=10
 W_SYNC=11; W_DATASYNC=12; W_SEEK=13; W_PREAD=14; W_PWRITE=15; W_PATH_STAT=16; W_PATH_OPEN=17
 W_SET_SIZE=18; W_COUNT=19
-ARGS_CACHE=256; ENV_CACHE=288
+ARGS_CACHE=256; ENV_CACHE=288; HS_CACHE=320
 
 pkg struct State:
  used, write_all, print_hex, args_init, env_init, trap_msg, error_msg uint
@@ -42,6 +42,7 @@ pkg prepare(g *WGen):
    _need(g,W_ENV_SIZE); _need(g,W_ENV_GET); g.need_alloc=true
   elif rt in RT_CLOCK_NS,RT_UNIX_MS: _need(g,W_CLOCK)
   elif rt==RT_SYS_RANDOM: _need(g,W_RANDOM)
+  elif rt==RT_HASH_SEED { _need(g,W_RANDOM); g.has_trap=true }
   elif rt!=RT_EXIT:
    msg=f"wasm32-wasi: unsupported runtime operation {rt_name(rt)}"
    fail_err(g,g.sm.ctx.sp.take(&msg))
@@ -142,6 +143,38 @@ _emit_random(g *WGen, sec *Buf):
  i32c(&b,-1); op(&b,ELSE); i32c(&b,0); op(&b,END)
  op(&b,END); put_body(sec,&b); b.close()
 
+_sip_rotl(b *Buf, loc, k uint):
+ lget(b,loc); i64c(b,k); op(b,I64_SHL); lget(b,loc); i64c(b,64-k); op(b,I64_SHR_U); op(b,I64_OR); lset(b,loc)
+
+_sip_round(b *Buf):
+ lget(b,0); lget(b,1); op(b,I64_ADD); lset(b,0); _sip_rotl(b,1,13); lget(b,1); lget(b,0); op(b,I64_XOR); lset(b,1); _sip_rotl(b,0,32)
+ lget(b,2); lget(b,3); op(b,I64_ADD); lset(b,2); _sip_rotl(b,3,16); lget(b,3); lget(b,2); op(b,I64_XOR); lset(b,3)
+ lget(b,0); lget(b,3); op(b,I64_ADD); lset(b,0); _sip_rotl(b,3,21); lget(b,3); lget(b,0); op(b,I64_XOR); lset(b,3)
+ lget(b,2); lget(b,1); op(b,I64_ADD); lset(b,2); _sip_rotl(b,1,17); lget(b,1); lget(b,2); op(b,I64_XOR); lset(b,1); _sip_rotl(b,2,32)
+
+_emit_hash_seed(g *WGen, sec *Buf):
+ // Locals: 0..3 = v0..v3, 4 = c, 5 = k0, 6 = k1. HS_CACHE: [0]=init_u32, [8]=k0, [16]=k1, [24]=ctr.
+ b=str.buf_with_cap(512); op(&b,1); op(&b,7); op(&b,I64)
+ i32c(&b,HS_CACHE); mem_op(&b,I32_LD,0,0); op(&b,I32_EQZ); op(&b,IF); op(&b,VOID)
+ i32c(&b,HS_CACHE+8); i32c(&b,16); call(&b,g.wasi.ids[W_RANDOM]); op(&b,IF); op(&b,VOID)
+ i32c(&b,0x22); call(&b,g.imp_trap); op(&b,UNREACHABLE); op(&b,END)
+ i32c(&b,HS_CACHE); i32c(&b,1); mem_op(&b,I32_ST,0,0); op(&b,END)
+ i32c(&b,HS_CACHE+24); i32c(&b,HS_CACHE+24); mem_op(&b,I64_LD,0,0); i64c(&b,1); op(&b,I64_ADD); ltee(&b,4); mem_op(&b,I64_ST,0,0)
+ i32c(&b,HS_CACHE+8); mem_op(&b,I64_LD,0,0); lset(&b,5)
+ i32c(&b,HS_CACHE+16); mem_op(&b,I64_LD,0,0); lset(&b,6)
+ lget(&b,5); i64c(&b,0x736f_6d65_7073_6575); op(&b,I64_XOR); lset(&b,0)
+ lget(&b,6); i64c(&b,0x646f_7261_6e64_6f6d); op(&b,I64_XOR); lset(&b,1)
+ lget(&b,5); i64c(&b,0x6c79_6765_6e65_7261); op(&b,I64_XOR); lset(&b,2)
+ lget(&b,6); i64c(&b,0x7465_6462_7974_6573); op(&b,I64_XOR); lget(&b,4); op(&b,I64_XOR); lset(&b,3)
+ _sip_round(&b); lget(&b,0); lget(&b,4); op(&b,I64_XOR); lset(&b,0)
+ lget(&b,3); i64c(&b,0x0800_0000_0000_0000); op(&b,I64_XOR); lset(&b,3)
+ _sip_round(&b); lget(&b,0); i64c(&b,0x0800_0000_0000_0000); op(&b,I64_XOR); lset(&b,0)
+ lget(&b,2); i64c(&b,0xff); op(&b,I64_XOR); lset(&b,2)
+ for _..3: _sip_round(&b)
+ lget(&b,0); lget(&b,1); op(&b,I64_XOR); lget(&b,2); op(&b,I64_XOR); lget(&b,3); op(&b,I64_XOR); ltee(&b,4)
+ op(&b,I64_EQZ); op(&b,IF); op(&b,I64); i64c(&b,1); op(&b,ELSE); lget(&b,4); op(&b,END)
+ op(&b,END); put_body(sec,&b); b.close()
+
 _emit_exit(g *WGen, sec *Buf):
  b=str.buf_with_cap(24); op(&b,0)
  lget(&b,0); op(&b,I32_WRAP); i32c(&b,255); op(&b,I32_AND)
@@ -156,6 +189,7 @@ pkg bodies(g *WGen, sec *Buf):
   elif rt==RT_EXIT: _emit_exit(g,sec)
   elif rt in RT_CLOCK_NS,RT_UNIX_MS: _emit_clock(g,sec,rt)
   elif rt==RT_SYS_RANDOM: _emit_random(g,sec)
+  elif rt==RT_HASH_SEED: _emit_hash_seed(g,sec)
   else: wasm_wasi_io.emit(g,sec,rt)
  if (g.wasi.used&(1<<W_WRITE))!=0: wasm_wasi_io.emit_write_all(g,sec)
  if g.has_trap || g.sm.fns[g.sm.main_fn].fallible: wasm_wasi_io.emit_hex(g,sec)

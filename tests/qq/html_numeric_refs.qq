@@ -1,0 +1,28 @@
+import std/html
+import std/str
+
+test "C1 numeric references share WHATWG replacement mapping across contexts":
+ expected = [
+ "€","\xc2\x81","‚","ƒ","„","…","†","‡",
+ "ˆ","‰","Š","‹","Œ","\xc2\x8d","Ž","\xc2\x8f",
+ "\xc2\x90","‘","’","“","”","•","–","—",
+ "˜","™","š","›","œ","\xc2\x9d","ž","Ÿ"
+ ]
+ scratch=str.buf_new(); text=str.buf_new()
+ for i,want in expected:
+  n=128+i; d=f"&#{n};"; h=f"&#x{n:x};"; u=f"&#X{n:X};"
+  assert(html.decode(d.as_str(),&scratch)==want)
+  assert(html.decode(h.as_str(),&scratch)==want)
+  assert(html.decode(u.as_str(),&scratch)==want)
+  source=f"<p d='{d.as_str()}' h={h.as_str()} u=\"{u.as_str()}\">{d.as_str()}|{h.as_str()}|{u.as_str()}</p>"
+  page=html.parse(source.as_str()); pos=0; it=html.attrs(); count=0
+  tag=page.next(&pos) else { assert(false); return }
+  while tag.next_attr(&it,none,&scratch) as a { assert(a.value==want); count++ }
+  assert(count==3)
+  joined=f"{want}|{want}|{want}"
+  assert(page.text(&pos,"p",&text)==joined.as_str())
+
+test "numeric references preserve controls outside C1 and malformed reference spelling":
+ scratch=str.buf_new()
+ assert(html.decode("&#9;|&#13;|&#31;|&#127;|&#160;|&#xFDD0;",&scratch)=="\t|\r|\x1f|\x7f|\xc2\xa0|\xef\xb7\x90")
+ assert(html.decode("&#x80|&#128|&#x;|&#;|&#x8g;|&unknown;",&scratch)=="&#x80|&#128|&#x;|&#;|&#x8g;|&unknown;")

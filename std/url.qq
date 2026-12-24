@@ -219,39 +219,44 @@ normalize_path(path str) str.Buf uses alloc:
 
 const _HEX = "0123456789ABCDEF"
 
+_unreserved_prefix(s str) uint:
+ cls=_CLS; i=0
+ while i<s.len&&cls[s[i] as uint]<='@':
+  i++; if i==s.len||cls[s[i] as uint]>'@': break
+  i++
+ i
+_encoded_cap(n,i uint) uint:
+ if n>0x3fff_ffff_ffff_ffff: 256 elif n>1024&&n-i>(n>>2): n+(n>>1)+8 else: n+2*(n-i)
+_encode_tail(s str,i uint,dst *str.Buf) uses alloc:
+ tmp byte[64]; cls=_CLS; hex=_HEX
+ while true:
+  if i>8: dst.push(s[..i]) else: i=0
+  o=0
+  while i<s.len&&o<=tmp.len-3:
+   c=s[i] as uint; i++
+   if cls[c]<='@' { tmp[o]=c as byte; o++; continue }
+   tmp[o]='%'; tmp[o+1]=hex[c>>4]; tmp[o+2]=hex[c&15]; o+=3
+  dst.push(tmp[..o] as str)
+  if i==s.len: return
+  s=s[i..]; i=_unreserved_prefix(s)
+
 /// Percent-encodes `s` per RFC 3986 (leaves `A-Za-z0-9-_.~` unescaped).
 encode(s str) str.Buf uses alloc:
- n=s.len
- if n==0: return str.buf_new()
- i=0
- while i<n&&_CLS[s[i] as uint]<='@': i++
- if i==n { b=str.buf_with_cap(n); b.push(s); return b }
- cap=if n<=1024: n*3 elif n>0x3fff_ffff_ffff_ffff: 256 else: n+(n>>1)+8
- b=str.buf_with_cap(cap)
- if i>0: b.push(s[..i])
- tmp byte[256]
- while i<n:
-  o=0
-  while i<n&&o<=252:
-   c=s[i] as uint
-   if _CLS[c]<='@':
-    tmp[o]=c as byte; o++; i++
-    while i<n&&o<=252&&_CLS[s[i] as uint]<='@' { tmp[o]=s[i]; o++; i++ }
-   else:
-    tmp[o]='%'; tmp[o+1]=_HEX[c>>4]; tmp[o+2]=_HEX[c&15]; o+=3; i++
-  b.push(tmp[..o] as str)
+ i=_unreserved_prefix(s)
+ if i==s.len { b=str.buf_with_cap(i); b.push(s); return b }
+ b=str.buf_with_cap(_encoded_cap(s.len,i))
+ _encode_tail(s,i,&b)
  b
 
 /// Appends the same bytes as `encode(s)` to `dst`. Use a source separate from `dst`.
 encode_into(s str,dst *str.Buf) uses alloc:
- if s.len==1&&_CLS[s[0] as uint]<='@' { dst.push_byte(s[0]); return }
- start=0
- for i,c in s:
-  if _CLS[c as uint]<='@': continue
-  if i>start: dst.push(s[start..i])
-  dst.push_byte('%'); dst.push_byte(_HEX[c>>4]); dst.push_byte(_HEX[c&15])
-  start=i+1
- if start<s.len: dst.push(s[start..])
+ if s.len==1:
+  c=s[0] as uint; if _CLS[c]<='@' { dst.push_byte(c as byte); return }
+  dst.push_byte('%'); dst.push_byte(_HEX[c>>4]); dst.push_byte(_HEX[c&15]); return
+ i=_unreserved_prefix(s)
+ if i==s.len { dst.push(s); return }
+ if dst.cap-dst.len<s.len+2: dst.reserve(_encoded_cap(s.len,i))
+ _encode_tail(s,i,dst)
 
 /// Decodes RFC 3986 percent escapes, keeping literal `+` bytes. Truncated or non-hex escapes return `badurl`.
 decode(s str) str.Buf!badurl uses alloc:

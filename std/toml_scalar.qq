@@ -1,6 +1,7 @@
 /// Internal TOML scalar validation shared by the main and grouped-value scanners.
 import std/str
 import std/toml
+import std/unicode
 
 _valid_dec(s str,lead_zero bool) bool:
  if s.len==0||(!lead_zero&&s.len>1&&s[0]=='0'): return false
@@ -73,3 +74,40 @@ pkg bare_kind(v str) toml.ValKind:
  if '0'<=c0<='9'&&n<=18&&(n==1||c0!='0'):
   ok=true; for c in v { if c<'0'||c>'9' { ok=false; break } }; if ok: return .int_
  _bare_slow(v)
+
+_parse_hex_cp(s str,i,cnt uint) ?uint:
+ if i>s.len||cnt>s.len-i: return none
+ cp=0
+ for c in s[i..i+cnt]:
+  d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return none
+  cp=(cp<<4)|d
+ cp
+
+pkg newline(s str,i uint,ln *uint) ?uint:
+ if i<s.len&&s[i]=='\r': i++
+ if i>=s.len||s[i]!='\n': return none
+ *ln+=1; i+1
+
+// Only multiline basic strings can continue across a physical line break.
+pkg escape(s str,i uint,pool *str.Buf,skip bool,ln ?*uint) ?uint uses alloc:
+ n=s.len; if i>=n: return none
+ e=s[i]
+ if e in 'u','U':
+  un=if e=='u': 4 else: 8
+  cp=_parse_hex_cp(s,i+1,un)?
+  if skip { if !unicode.is_scalar(cp): return none }
+  else: unicode.push(pool,cp) !_: return none
+  return i+1+un
+ if e in ' ','\t','\r','\n':
+  line=ln else return none
+  before=*line
+  while i<n:
+   c=s[i]
+   if c==' '||c=='\t': i++
+   elif c=='\r'||c=='\n': i=newline(s,i,line)?
+   else: break
+  if *line==before: return none
+  return i
+ b=match e { '"': '"' '\\': '\\' 'n': '\n' 'r': '\r' 't': '\t' 'b': 8 'f': 12 _: return none }
+ if !skip: pool.push_byte(b)
+ i+1

@@ -1,4 +1,6 @@
 import std/toml
+import std/str
+import std/vec
 
 test "TOML preserves types when decoded text matches a bare value":
  d=toml.parse("priority = 10\r\nlabel = \"\\u00310\"\r\nstop=true\r\ntext='true'")?
@@ -17,3 +19,29 @@ test "TOML indexed lookup keeps source columns and the first matching array tabl
  assert(d.val_kind(8)==.datetime&&d.val_kind(9)==.offset_datetime)
  i=d.find("rule","priority") else trap()
  assert(i==12&&d.val_kind(i)==.str_&&d.val_kind(16)==.int_)
+
+test "multiline values track physical lines through continuations and closing quotes":
+ src="b = \"\"\"\r\nhello\\ \t\r\n \n \tworld\\u0021\"\"\"\"\r\nl = '''\n#\\n\t\r\nend'''''\n  n=+5"
+ d=toml.parse(src)?
+ assert(d.val_kind(0)==.str_&&d.val(0)=="helloworld!\""&&d.line(0)==1)
+ assert(d.val_kind(1)==.str_&&d.val(1)=="#\\n\t\nend''"&&d.line(1)==5)
+ assert(d.val_kind(2)==.int_&&d.line(2)==8&&d.val_col(2)==5)
+ pool=str.buf_new()
+ assert(toml.unquote("\"\"\"a\"\"b\\\"c\"\"\"",&pool)?=="a\"\"b\"c")
+
+test "multiline array and inline strings decode from raw spans":
+ d=toml.parse("a=[\"\"\"a\\\n b\"\"\",'''x\r\ny''']\nt={k=\"\"\"\n\\u03B4\n\"\"\"}\nz=1")?
+ assert(d.line(1)==4&&d.line(2)==7)
+ arr=vec.new<str>(); pairs=vec.new<toml.Kv>(); p=str.buf_with_cap(1)
+ toml.parse_str_array(d.val(0),&arr,&p)?
+ assert(arr.len==2&&arr[0]=="ab"&&arr[1]=="x\ny")
+ toml.parse_inline_table(d.val(1),&pairs,&p)?
+ assert(pairs.len==1&&pairs[0].key=="k"&&pairs[0].val=="δ\n")
+
+test "only values allow multiline quotes and continuations require a line break":
+ for bad in ["'''k'''=1","[\"\"\"s\"\"\"]","x={'''k'''=0}","x=\"a\\\nb\"","x=\"\"\"a\\  b\"\"\"","x=['''a\rb''']","x=[\"\"\"\\uD800\"\"\"]","x={k=\"\"\"a\x7fb\"\"\"}"]:
+  _=toml.parse(bad) !badtoml: continue
+  trap()
+ p=str.buf_from("keep"); bad=false
+ _=toml.unquote("\"\"\"ok\\n\\  \\t\"\"\"",&p) !badtoml: { bad=true; "" }
+ assert(bad&&p.as_str()=="keep")

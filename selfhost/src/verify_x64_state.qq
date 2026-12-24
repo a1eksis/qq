@@ -2,9 +2,10 @@ import verify_x64_decode: read_i32, XMeta, XK_XMM_LOAD, XK_SHR, XK_SCALE
 
 pkg const XMEM_N = 32
 
-// A live slot has a known unsigned upper bound, equal registers or both.
+// A live slot has an unsigned upper bound, equal registers or both.
+// Only exact bounds can be used for both sides of a comparison.
 pkg struct XMem:
- valid, known uint
+ valid, known, exact uint
  addr int[XMEM_N]
  hi int[XMEM_N]
  alias uint[XMEM_N]
@@ -13,9 +14,9 @@ pkg struct XSt:
  pc uint
  sp, bp int
  bp_ok, eax_ok, did_and bool
- backedge bool
- edge_mask, divisors uint
- edge_hi int
+ backedge, edge_fixed bool
+ edge_mask, floor_mask, divisors uint
+ edge_hi, edge_lo int
  sv, dirty, rem, layout uint
  xsv, xdirty uint
  xfloor int
@@ -33,7 +34,9 @@ pkg struct XSt:
  cmp_imm int
  mem XMem
 
-pkg struct XJoin: st XSt, growth, next uint
+// Bits 0..15 track register ceilings, 16..47 spills and 48..63 floors.
+pkg struct XGrowth: seen, clipped uint
+pkg struct XJoin: st XSt, growth XGrowth, next uint
 
 pkg struct XSave: parent, reg uint, off, floor int, saved bool
 
@@ -97,12 +100,18 @@ pkg range_floor_one(st *XSt, reg uint, lo int) bool:
 
 pkg range_floor(st *XSt, reg uint, lo int) bool:
  if reg>=16 || lo<0: return false
+ if st.backedge { st.floor_mask=st.equal[reg]|(1<<reg); st.edge_lo=lo }
  if !range_floor_one(st,reg,lo): return false
  peers=st.equal[reg]
  while peers!=0:
   peer=ctz(peers); peers&=peers-1
   if !range_floor_one(st,peer,lo): return false
  true
+
+XMem._cap(i uint, limit int):
+ bit=1<<i
+ if (known&bit)==0 || hi[i]>limit:
+  known|=bit; hi[i]=limit; exact&=~bit
 
 range_cap_one(st *XSt, reg uint, hi int) bool:
  bit=1<<reg
@@ -111,8 +120,7 @@ range_cap_one(st *XSt, reg uint, hi int) bool:
  slots=st.mem.valid
  while slots!=0:
   i=ctz(slots); slots&=slots-1
-  if (st.mem.alias[i]&bit)!=0 && ((st.mem.known&(1<<i))==0 || st.mem.hi[i]>hi):
-   st.mem.known|=1<<i; st.mem.hi[i]=hi
+  if (st.mem.alias[i]&bit)!=0: st.mem._cap(i,hi)
  true
 
 pkg range_add(st *XSt, reg uint, amount int):
@@ -176,7 +184,7 @@ _mem_slot(m *XMem, addr int) uint:
  free=(~m.valid)&((1<<XMEM_N)-1)
  if free==0: return XMEM_N
  i=ctz(free)
- m.valid|=1<<i; m.addr[i]=addr; m.alias[i]=0
+ m.valid|=1<<i; m.exact&=~(1<<i); m.addr[i]=addr; m.alias[i]=0
  i
 
 pkg mem_load(st *XSt, addr int, dst uint):
@@ -193,26 +201,29 @@ pkg mem_invalidate_span(st *XSt, addr, end int):
   if addr<st.mem.addr[i]+8 && st.mem.addr[i]<end:
    st.mem.valid&=~(1<<i); st.mem.known&=~(1<<i)
 
-pkg mem_store(st *XSt, addr int, src uint, value int):
+pkg mem_store(st *XSt, addr int, src uint, value int, exact bool=true):
  i=_mem_slot(&st.mem,addr)
  if i==XMEM_N: return
+ bit=1<<i
+ st.mem.known&=~bit; st.mem.exact&=~bit; st.mem.alias[i]=0
  if src<16:
   st.mem.alias[i]=1<<src
   if (st.range_valid&(1<<src))==0: return
   value=st.range_hi[src]
+  exact=(st.range_floor_valid&(1<<src))!=0 && st.range_lo[src]==value
  if value>=0 && value<=0x7fff_ffff:
-  st.mem.known|=1<<i; st.mem.hi[i]=value
- elif src>=16: st.mem.valid&=~(1<<i)
+  st.mem.known|=bit; st.mem.hi[i]=value
+  if exact: st.mem.exact|=bit
+ elif src>=16: st.mem.valid&=~bit
 
 _mem_cap(st *XSt, addr, hi int):
  i=_mem_slot(&st.mem,addr)
  if i==XMEM_N: return
- if (st.mem.known&(1<<i))!=0 && st.mem.hi[i]<hi: hi=st.mem.hi[i]
- st.mem.known|=1<<i; st.mem.hi[i]=hi
+ st.mem._cap(i,hi)
  peers=st.mem.alias[i]
  while peers!=0:
   reg=ctz(peers); peers&=peers-1
-  range_cap(st,reg,hi)
+  range_cap(st,reg,st.mem.hi[i])
 
 range_cap(st *XSt, reg uint, hi int) bool:
  if reg >= 16 || hi < 0: return false
@@ -244,6 +255,7 @@ pkg cmp_redirect(st *XSt, mask uint) bool:
  true
 
 pkg range_apply(st *XSt, cond uint, taken bool) bool:
+ if st.backedge: st.edge_fixed=st.cmp_kind in 1,4,5
  if st.cmp_kind==7:
   hi=st.cmp_imm
   if hi<0 || hi>0x7fff_ffff: return true
@@ -255,15 +267,17 @@ pkg range_apply(st *XSt, cond uint, taken bool) bool:
  left=st.cmp_left; right=st.cmp_right; right_known=false; right_hi=0 as int
  left_known=left<16 && (st.range_valid&(1<<left))!=0
  left_hi=if left_known: st.range_hi[left] else: 0 as int
- if st.cmp_kind == 4 || (st.cmp_kind == 1 && st.cmp_imm == 0):
+ if st.cmp_kind == 4 || ((st.cmp_kind in 1,3) && st.cmp_imm == 0):
   if ((cond == 4 && taken) || (cond == 5 && !taken)):
    if !range_cap(st,left,0): return false
   elif (cond == 5 && taken) || (cond == 4 && !taken):
    if left_known && !range_floor(st,left,1): return false
   return true
  right_lo=0 as int
- if st.cmp_kind == 1:
-  right_known=st.cmp_imm >= 0 && st.cmp_imm <= 0x7fff_ffff; right_hi=st.cmp_imm; right_lo=st.cmp_imm
+ if st.cmp_kind in 1,3:
+  right_known=st.cmp_imm >= 0 && st.cmp_imm <= 0x7fff_ffff; right_hi=st.cmp_imm
+  // Only an immediate or a proven single value also establishes a floor.
+  if st.cmp_kind==1: right_lo=st.cmp_imm
  elif st.cmp_kind == 5 && left_known && left_hi<=0x7fff_ffff:
   right_known=st.cmp_imm >= 0 && st.cmp_imm <= 0x7fff_ffff; right_hi=st.cmp_imm; right_lo=st.cmp_imm
  elif st.cmp_kind == 2 && right < 16 && (st.range_valid&(1<<right)) != 0:
@@ -299,8 +313,7 @@ pkg copy_pair(st *XSt, addr int, prev, reg uint, disp int):
   off=(i*8) as int
   j=mem_find(&st.mem,src+off)
   if j<XMEM_N && (st.mem.known&(1<<j))!=0:
-   hi=st.mem.hi[j]
-   mem_store(st,addr+off,16,hi)
+   mem_store(st,addr+off,16,st.mem.hi[j],(st.mem.exact&(1<<j))!=0)
 
 pkg restore_xmm(st *XSt, reg uint, addr int, full bool):
  if reg<6 || reg>=16: return
@@ -408,7 +421,9 @@ pkg transfer(st *XSt, meta XMeta, k, reg, wm, mb uint, imm int, mem_indexed bool
   mi=if stack_mem && !mem_indexed: mem_find(&st.mem,cmp_addr) else: XMEM_N
   if mi<XMEM_N:
    bit=1<<mi
-   if (st.mem.known&bit)!=0 { ck=1; cmp_imm=st.mem.hi[mi] }
+   if (st.mem.known&bit)!=0:
+    cmp_imm=st.mem.hi[mi]
+    if (st.mem.exact&bit)!=0: ck=1
    elif st.mem.alias[mi]!=0:
     ck=2; cmp_right=0
     while cmp_right<16 && (st.mem.alias[mi]&(1<<cmp_right))==0: cmp_right++

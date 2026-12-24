@@ -1,6 +1,6 @@
 /// Narrow loop facts whose bound follows from the full-width unsigned instruction sequence.
 import verify_x64_decode.*
-import verify_x64_state: XSt, XMem, XJoin, XMEM_N, mem_find, range_drop
+import verify_x64_state: XSt, XMem, XJoin, XGrowth, XMEM_N, mem_find, range_drop
 
 pkg struct XBr:
  site, next uint
@@ -90,9 +90,25 @@ pkg needs_ranges(f uint, idx_of *Vec<word>, ops, is_fn *Vec<uint>) bool:
   if i<ops.len && _flow_bit(is_fn,pc): break
  false
 
-// Join only facts true on both paths. A changing induction variable widens on
-// a backward edge. The guard can then establish a fresh bound for the body.
-_join_mem(a *XMem, b const *XMem, back bool, edge_mask uint, edge_hi int, growth *uint) bool:
+// Several constant guards can reach the same join. Clip to an inferred
+// limit only once, since that limit can move by one on every visit.
+_clip(growth *XGrowth, bit uint, fixed bool) bool:
+ if fixed: return true
+ if (growth.clipped&bit)!=0: return false
+ growth.clipped|=bit
+ true
+
+// Keep the first change exact, then widen by bit length.
+_widen(v, limit int, bit uint, growth *XGrowth, fixed bool, floor bool=false) int:
+ if (growth.seen&bit)==0 { growth.seen|=bit; return v }
+ if v==0: return 0
+ msb=1<<(63-clz(v as uint))
+ wide=(if floor: msb else: 2*msb-1) as int
+ clip=if floor: wide<limit && limit<=v else: v<=limit && limit<wide
+ if clip && _clip(growth,bit,fixed): limit else: wide
+
+_join_mem(a *XMem, incoming const *XSt, growth *XGrowth) bool:
+ b=&incoming.mem
  changed=false
  slots=a.valid
  while slots!=0:
@@ -103,16 +119,19 @@ _join_mem(a *XMem, b const *XMem, back bool, edge_mask uint, edge_hi int, growth
   peers=a.alias[i]&b.alias[j]
   if peers!=a.alias[i] { a.alias[i]=peers; changed=true }
   if (a.known&bit)!=0:
+   if (a.exact&bit)!=0 && ((b.exact&(1<<j))==0 || a.hi[i]!=b.hi[j]):
+    a.exact&=~bit; changed=true
    if (b.known&(1<<j))==0 { a.known&=~bit; changed=true }
    elif b.hi[j]>a.hi[i]:
-    if back && (*growth&(bit<<16))!=0:
-     // A loop can spill its counter before comparing it. The incoming
-     // slot still equals the checked register on this backedge.
-     if (b.alias[j]&edge_mask)!=0 && b.hi[j]<=edge_hi: a.hi[i]=edge_hi
+    slot=bit<<16
+    if incoming.backedge && (growth.seen&slot)!=0:
+     // A spilled counter may still equal the checked register.
+     if (b.alias[j]&incoming.edge_mask)!=0 && b.hi[j]<=incoming.edge_hi && _clip(growth,slot,incoming.edge_fixed):
+      a.hi[i]=incoming.edge_hi
      else: a.known&=~bit
     else:
      a.hi[i]=b.hi[j]
-     if back: *growth|=bit<<16
+     if incoming.backedge: growth.seen|=slot
     changed=true
   if peers==0 && (a.known&bit)==0: a.valid&=~bit
  changed
@@ -125,7 +144,7 @@ _same_frame(a, b const *XSt) bool:
   if a.xslot[r]!=b.xslot[r]: return false
  true
 
-_merge_state(a *XSt, b const *XSt, back bool, growth *uint) bool:
+_merge_state(a *XSt, b const *XSt, growth *XGrowth) bool:
  changed=false
  if (b.dirty&~a.dirty)!=0 { a.dirty|=b.dirty; changed=true }
  if (b.xdirty&~a.xdirty)!=0 { a.xdirty|=b.xdirty; changed=true }
@@ -154,15 +173,8 @@ _merge_state(a *XSt, b const *XSt, back bool, growth *uint) bool:
   if (b.range_valid&bit)==0:
    range_drop(a,bit); changed=true
   elif b.range_hi[r]>a.range_hi[r]:
-   if back && (*growth&bit)!=0:
-    // Widen in at most one step per bit. A dominating loop condition
-    // still applies when its limit falls between powers of two.
-    hi=((1<<(64-clz(b.range_hi[r] as uint)))-1) as int
-    if (b.edge_mask&bit)!=0 && b.edge_hi<hi: hi=b.edge_hi
-    a.range_hi[r]=hi
-   else:
-    a.range_hi[r]=b.range_hi[r]
-    if back: *growth|=bit
+   limit=if (b.edge_mask&bit)!=0: b.edge_hi else: -1
+   a.range_hi[r]=if b.backedge: _widen(b.range_hi[r],limit,bit,growth,b.edge_fixed) else: b.range_hi[r]
    changed=true
  bits=a.range_floor_valid
  while bits!=0:
@@ -170,11 +182,13 @@ _merge_state(a *XSt, b const *XSt, back bool, growth *uint) bool:
   if (b.range_floor_valid&bit)==0 || (b.range_valid&bit)==0:
    a.range_floor_valid&=~bit; changed=true
   elif b.range_lo[r]<a.range_lo[r]:
-   a.range_lo[r]=b.range_lo[r]; changed=true
+   limit=if (b.floor_mask&bit)!=0: b.edge_lo else: 0
+   a.range_lo[r]=if b.backedge: _widen(b.range_lo[r],limit,bit<<48,growth,b.edge_fixed,true) else: b.range_lo[r]
+   changed=true
  old_floor=a.range_floor_valid
  a.range_floor_valid &= a.range_valid
  if a.range_floor_valid!=old_floor: changed=true
- if _join_mem(&a.mem,&b.mem,back,b.edge_mask,b.edge_hi,growth): changed=true
+ if _join_mem(&a.mem,b,growth): changed=true
  changed
 
 // Cache only branch targets. Reuse the slots across functions and check the
@@ -195,7 +209,7 @@ pkg visit(st *XSt, pc, ix uint, join_idx *Vec<word>, joins *Vec<XJoin>) int uses
   st.pc=pc; joins.push(XJoin{st=*st next=first}); join_idx[ix]=joins.len as word
  else:
   growth=joins[j-1].growth
-  if !_merge_state(&joins[j-1].st,st,st.backedge,&growth): return 0
+  if !_merge_state(&joins[j-1].st,st,&growth): return 0
   joins[j-1].growth=growth
   *st=joins[j-1].st
  1

@@ -166,7 +166,7 @@ def run_probe(probe_exe: Path, tgt: str, data: bytes, td: Path, name: str, expec
     cmd = [str(probe_exe), tgt, str(p)]
     if code_len is not None:
         cmd.append(str(code_len))
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     if expect_sub is None:
         assert r.returncode == 0, f"[{tgt}:{name}] expected PASS, got {r.stderr.strip()}"
         return r.stdout.strip()
@@ -777,6 +777,36 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
         "48 83 c3 01 48 83 fb 08 72 ed 48 83 c4 20 5d 5b 41 5c c3"
     )
     elf("bounded_backedge_indexed_stack_write", bounded_backedge_range)
+
+    # RCX advances by three and is compared with RCX+1. Clipping to
+    # that moving bound on every visit used to prevent convergence.
+    loop_setup = bytes.fromhex("48 83 ec 15 31 c0 31 c9 48 89 0c 24")
+    advance = bytes.fromhex("48 83 c1 03 48 89 0c 24")
+    end_loop = bytes.fromhex("48 83 c4 15 c3")
+    for name, reload, jump in (("register", b"", 0xeb), ("spill", bytes.fromhex("48 8b 0c 24"), 0xe7)):
+        elf(f"moving_limit_{name}", loop_setup + reload + bytes.fromhex("88 44 04 08") + advance
+            + bytes.fromhex("48 8d 51 01 48 39 d1 72") + bytes([jump]) + end_loop)
+    # Both fixed bounds must survive at a shared loop head. The second
+    # permits RCX up to 12 in a 13-byte frame.
+    elf("two_fixed_limits", bytes.fromhex(
+        "48 83 ec 0d 31 c9 88 0c 0c 48 83 c1 01 48 83 f9 0a 72 f3 48 83 f9 0d 72 ed 48 83 c4 0d c3"))
+    # Decreasing floors must widen as well, retaining the guard before SUB.
+    elf("count_down_from_int_max", bytes.fromhex(
+        "48 83 ec 10 31 c9 b8 ff ff ff 7f 88 04 0c 48 83 e8 01 48 85 c0 75 f4 48 83 c4 10 c3"))
+    elf("two_fixed_floors_before_subtract_three", bytes.fromhex(
+        "48 83 ec 20 b8 20 00 00 00 48 83 e8 03 88 04 04 "
+        "48 83 f8 05 73 f3 48 83 f8 03 73 ed 48 83 c4 20 c3"))
+    # RCX >= spill proves a positive floor for a literal 7, but the other
+    # path may spill any value in [0, 7], including zero.
+    frame = bytes.fromhex("48 83 ec 20")
+    seven = bytes.fromhex("48 c7 04 24 07 00 00 00")
+    mixed = bytes.fromhex("85 c0 74 0a") + seven + bytes.fromhex("eb 08 48 83 e7 07 48 89 3c 24")
+    use_floor = bytes.fromhex("48 83 e1 0f 48 3b 0c 24 72 08 48 83 e9 01 88 4c 0c 09 48 83 c4 20 c3")
+    elf("exact_spill_floor", frame + seven + use_floor)
+    elf("merged_spill_ceiling_is_not_floor", frame + mixed + use_floor, "untracked indexed stack write")
+    # Overwriting a previously exact stack slot with a ranged register must clear exactness.
+    overwrite_slot = bytes.fromhex("48 83 e7 07 48 89 3c 24")
+    elf("overwritten_exact_spill_is_not_floor", frame + seven + overwrite_slot + use_floor, "untracked indexed stack write")
 
     narrow_cmp_index = bytes.fromhex(
         "53 48 83 ec 10 48 bb 00 00 00 00 01 00 00 00 "

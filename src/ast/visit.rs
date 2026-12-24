@@ -6,6 +6,12 @@ pub(crate) trait Visit<'a> {
     fn locals(&mut self) -> &mut Vec<&'a str>;
     fn expr(&mut self, id: ExprId);
     fn assign(&mut self, name: &'a str);
+
+    // Tuple destinations shadow captures except for the immutable receiver.
+    fn unpack(&mut self, name: &'a str) {
+        if name == "self" { self.assign(name); } else { self.bind(name); }
+    }
+
     fn ty(&mut self, _ty: &'a TypeExpr) {}
     fn qualified_pattern(&mut self, _prefix: &'a str) {}
 
@@ -66,7 +72,12 @@ pub(crate) trait Visit<'a> {
                 }
                 Stmt::DeclVar { name, value, ty } => { self.ty(ty); if let Some(v) = value { self.expr(*v); } self.bind(name); }
                 Stmt::UseBind { name, value } => { self.expr(*value); self.bind(name); }
-                Stmt::Unpack { names, value, .. } => { self.expr(*value); for n in names { self.assign(n); } }
+                Stmt::Unpack { names, value, shadow } => {
+                    self.expr(*value);
+                    for n in names {
+                        if *shadow { self.bind(n); } else { self.unpack(n); }
+                    }
+                }
                 Stmt::IncDec { target: e, .. } | Stmt::Expr(e) | Stmt::With(e) | Stmt::Return(Some(e)) => self.expr(*e),
                 Stmt::Guard { cond, action } => {
                     self.expr(*cond);

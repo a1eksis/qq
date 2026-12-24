@@ -1,0 +1,71 @@
+/// RFC 9113 §4.3.1 and RFC 7541 §4.2 table size changes across field blocks.
+import std/h2
+import std/hpack
+import std/net
+import std/str
+
+_pair(cfg *h2.H2Config) (h2.H2Conn,net.TcpStream)!net|badh2 uses alloc io net:
+ ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,cfg,2000)?
+ ln.set_nonblock(true)?
+ ln.poll_read(2000) else net
+ (cli,ln.accept()?)
+
+_response(cap word,ack bool,block str,split bool=false) bool!net|badh2|limit uses alloc io net:
+ cfg=h2.H2Config{}; cfg.add_setting(h2.SET_HDR_TBL,cap)
+ cli,srv=_pair(&cfg)?
+ dl=net.deadline_after(2000)?
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?
+ if ack: h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl)?
+ if split:
+  h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_STREAM,1,block[..1],dl)?
+  h2.write_frame_deadline(&srv,h2.FT_CONT,h2.FL_END_HEADERS,1,block[1..],dl)?
+ else: h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,block,dl)?
+ rq=h2.request("GET","one.test","http","/")
+ rs=cli.send_timeout(&cfg,&rq,0,2000) !badh2: return false
+ assert(rs.status==200)
+ true
+
+test "Before ACK the HPACK limit stays at 4096 for both smaller and larger settings":
+ b=str.buf_new()
+ hpack.enc_indexed(&b,8); hpack.enc_lit_inc(&b,0,"x","1"); hpack.enc_indexed(&b,62)
+ assert(_response(0,false,b.as_str())?)
+ b.clear(); hpack.enc_int(&b,5,0x20,4097); hpack.enc_indexed(&b,8)
+ assert(!_response(4097,false,b.as_str())?)
+
+test "After ACK the next field block must signal a required HPACK reduction":
+ // A size update to 64 can span HEADERS and CONTINUATION.
+ assert(_response(64,true,"\x3f\x21\x88",true)?)
+ assert(!_response(64,true,"\x3f\x22\x88")?)
+ assert(_response(0,true,"\x20\x88")? && !_response(0,true,"\x88")?)
+
+test "Raising the HPACK limit permits growth without selecting a larger table":
+ // This entry costs 32 + 1 + 4064 bytes. Index 62 can refer to it only after a resize.
+ v=str.repeat("a",4064); b=str.buf_new()
+ hpack.enc_int(&b,5,0x20,4097); start=b.len
+ hpack.enc_indexed(&b,8); hpack.enc_lit_inc(&b,0,"x",v.as_str()); hpack.enc_indexed(&b,62)
+ assert(_response(4097,true,b.as_str(),true)?)
+ assert(!_response(4097,true,b.as_str()[start..])?)
+
+test "The next request signals the smallest pending HPACK reduction once":
+ cfg=h2.H2Config{}; cfg.set_hdr_priority(0,false,7)
+ cli,srv=_pair(&cfg)?
+ dl=net.deadline_after(2000)?
+ pre byte[24]; srv.read_exact_deadline(pre[..],dl)?
+ initial=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(initial.ftype==h2.FT_SETTINGS)
+ for table in ["\x00\x01\x00\x00\x00\x40","\x00\x01\x00\x00\x00\x00","\x00\x01\x00\x00\x10\x00"]:
+  h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,table,dl)?
+ rq=h2.request("GET","one.test","http","/")
+ for id in [1,3,5]:
+  h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,id as word,"\x88",dl)?
+  rs=cli.send_timeout(&cfg,&rq,0,2000)?
+  h=h2.read_frame_deadline(&srv,16384,dl)?
+  assert(rs.status==200&&h.ftype==h2.FT_HEADERS&&h.sid==id&&(h.flags&h2.FL_PRIORITY)!=0)
+  // Skip the five priority bytes. Only the second GET should have a size update.
+  block=h.payload.as_str()[5..]
+  assert(str.starts_with(block,if id==3: "\x20\x82" else: "\x82"))
+  if id==1:
+   for _..3:
+    ack=h2.read_frame_deadline(&srv,16384,dl)?
+    assert(ack.ftype==h2.FT_SETTINGS&&ack.flags==h2.FL_ACK&&ack.payload.len==0)

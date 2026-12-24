@@ -95,3 +95,28 @@ test "RFC 9113 H2 host header validation, deduplication, and authority consisten
  rq_ok = h2.request("GET", "victim.example", "https", "/"); rq_ok.header("Host", "VICTIM.EXAMPLE:443")
  resp = cli.send_timeout(&cfg, &rq_ok, 64, 2000)?
  assert(resp.status == 200)
+
+test "HTTP/2 batches padding and DATA credit across SETTINGS ACK and final empty DATA":
+ cfg=h2.default_config(); cfg.clear_settings(); cfg.add_setting(h2.SET_INIT_WIN,12); cfg.set_window_update(0)
+ dl=net.deadline_after(3000)?
+ ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,&cfg,net.deadline_remaining(dl))?
+ srv=ln.accept()?
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,1,"\x88",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_PADDED,1,"\x01a.",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_DATA,0,1,"bcd",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_PADDED,1,"\x02..",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_END_STREAM,1,"",dl)?
+ get=h2.request("GET","e","http","/")
+ resp=cli.send_timeout(&cfg,&get,4,net.deadline_remaining(dl))?
+ assert(resp.status==200&&resp.body=="abcd")
+ pre byte[24]; srv.read_exact_deadline(pre[..],dl)?
+ for kind in [h2.FT_SETTINGS,h2.FT_HEADERS,h2.FT_SETTINGS]:
+  f=h2.read_frame_deadline(&srv,16384,dl)?
+  assert(f.ftype==kind)
+ for i,sid in [0,1,0]:
+  update=h2.read_frame_deadline(&srv,16384,dl)?
+  assert(update.ftype==h2.FT_WINUPD&&update.sid==sid)
+  assert(update.payload==(if i==2: "\x00\x00\x00\x03" else: "\x00\x00\x00\x06"))

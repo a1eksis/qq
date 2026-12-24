@@ -1,0 +1,85 @@
+import std/h2
+import std/net
+import std/str
+
+_ok(srv *net.TcpStream,sid word,dl uint)!net|badh2 uses alloc io net:
+ h2.write_frame_deadline(srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,sid,"\x88",dl)?
+
+// Finish stream 1 so the peer's limits are known before opening stream 3.
+_capacity_pair(cfg *h2.H2Config,settings str,dl uint) (h2.H2Conn,net.TcpStream)!net|badh2|limit|eof uses alloc io net:
+ ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,cfg,net.deadline_remaining(dl))?
+ srv=ln.accept()?
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,settings,dl)?
+ _ok(&srv,1,dl)?
+ get=h2.request("GET","one.test","http","/")
+ _=cli.send_timeout(cfg,&get,0,net.deadline_remaining(dl))?
+ pre byte[24]; srv.read_exact_deadline(pre[..],dl)?
+ for kind in [h2.FT_SETTINGS,h2.FT_WINUPD,h2.FT_HEADERS,h2.FT_SETTINGS]:
+  f=h2.read_frame_deadline(&srv,16384,dl)?
+  assert(f.ftype==kind)
+ (cli,srv)
+
+test "Zero concurrent streams defers HEADERS until the peer grants capacity":
+ cfg=h2.default_config(); dl=net.deadline_after(2000)?
+ cli,srv=_capacity_pair(&cfg,"\x00\x03\x00\x00\x00\x00",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_PING,0,0,"pingtest",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_WINUPD,0,0,"\x00\x00\x00\x06",dl)?
+ // The same SETTINGS frame also lowers the peer table limit to 64.
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"\x00\x03\x00\x00\x00\x01\x00\x01\x00\x00\x00\x40",dl)?
+ _ok(&srv,3,dl)?
+ get=h2.request("GET","one.test","http","/")
+ _=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl))?
+ pong=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(pong.ftype==h2.FT_PING&&pong.flags==h2.FL_ACK&&pong.payload=="pingtest")
+ ack=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(ack.ftype==h2.FT_SETTINGS&&ack.flags==h2.FL_ACK)
+ h=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(h.ftype==h2.FT_HEADERS&&h.sid==3&&cli.peer_conn_win==65541)
+ assert(str.starts_with(h.payload.as_str(),"\x3f\x21\x82"))
+
+test "An early final response releases a blocked upload before the next GET":
+ cfg=h2.default_config(); dl=net.deadline_after(2000)?
+ // One stream at a time, four bytes of stream credit.
+ cli,srv=_capacity_pair(&cfg,"\x00\x03\x00\x00\x00\x01\x00\x04\x00\x00\x00\x04",dl)?
+ post=h2.request("POST","one.test","http","/upload")
+ post.set_body("0123456789"); post.header("content-length","10")
+ _ok(&srv,3,dl)?
+ first=cli.send_timeout(&cfg,&post,0,net.deadline_remaining(dl))?
+ assert(first.status==200&&cli.peer_conn_win==65531)
+ _ok(&srv,5,dl)?
+ get=h2.request("GET","one.test","http","/")
+ next=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl))?
+ assert(next.status==200)
+ h=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(h.ftype==h2.FT_HEADERS&&h.sid==3)
+ d=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(d.ftype==h2.FT_DATA&&d.sid==3&&d.flags==0&&d.payload=="0123")
+ reset=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(reset.ftype==h2.FT_RST&&reset.sid==3&&reset.payload=="\x00\x00\x00\x08")
+ last=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(last.ftype==h2.FT_HEADERS&&last.sid==5&&(last.flags&h2.FL_END_STREAM)!=0)
+
+test "Uploads apply both connection and stream window updates before sending DATA":
+ cfg=h2.default_config()
+ for limited in [false,true]:
+  dl=net.deadline_after(2000)?
+  ln=net.listen("127.0.0.1",0)?
+  cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,&cfg,net.deadline_remaining(dl))?
+  srv=ln.accept()?
+  pre byte[24]; srv.read_exact_deadline(pre[..],dl)?
+  for _..2: _=h2.read_frame_deadline(&srv,16384,dl)?
+  if limited { cli.peer_init_win=4; cli.peer_conn_win=4 }
+  settings=if limited: "" else: "\x00\x04\x00\x00\x00\x04"
+  h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,settings,dl)?
+  if limited: h2.write_frame_deadline(&srv,h2.FT_WINUPD,0,0,"\x00\x00\x00\x06",dl)?
+  h2.write_frame_deadline(&srv,h2.FT_WINUPD,0,1,"\x00\x00\x00\x06",dl)?
+  _ok(&srv,1,dl)?
+  post=h2.request("POST","one.test","http","/up"); post.set_body("0123456789")
+  resp=cli.send_timeout(&cfg,&post,0,net.deadline_remaining(dl))?
+  assert(resp.status==200&&cli.peer_init_win==4&&cli.peer_conn_win==(if limited: 0 else: 65525))
+  _=h2.read_frame_deadline(&srv,16384,dl)?
+  ack=h2.read_frame_deadline(&srv,16384,dl)?
+  data=h2.read_frame_deadline(&srv,16384,dl)?
+  assert(ack.ftype==h2.FT_SETTINGS&&ack.flags==h2.FL_ACK)
+  assert(data.ftype==h2.FT_DATA&&data.payload=="0123456789"&&data.flags==h2.FL_END_STREAM)

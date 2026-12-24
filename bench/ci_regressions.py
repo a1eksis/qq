@@ -88,6 +88,7 @@ def main() -> int:
             "test_x64_simd": sh,
             "test_dir_limits": sh,
             "test_audit_tcb": sh,
+            "test_pkg_manifest": sh,
         }
         jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}
         for part in ("parser_lexer", "sema_mono_const", "agent_cli"):

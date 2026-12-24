@@ -1,6 +1,7 @@
 /// Strict parsers & deterministic serializers for `qq.toml`, `qq.lock`, and sparse registry indexes.
 
 import pool.*
+import std/toml
 import std/unicode
 SPEC_VER = 1
 SPEC_PATH = 2
@@ -20,7 +21,12 @@ struct Dep:
 struct PkgMeta:
  name str
  ver str
- src str
+
+pkg valid_project_name(s str) bool:
+ if s.len == 0 || s.len > 64 || !str.is_alpha(s[0]): return false
+ for i in 1..s.len:
+  if !str.is_alnum(s[i]) && s[i] != '-': return false
+ true
 
 is_valid_pkg_name(s str) bool:
  if s.len == 0 || s.len > 64: return false
@@ -114,6 +120,8 @@ find_eq(s str) ?uint:
   if !q.step(b) && b == '=': return i
  none
 
+_quoted(s str) bool: s.len > 0 && (s[0] in '"', '\'')
+
 _hex_d(b byte) uint:
  if '0' <= b <= '9': (b - '0') as uint
  elif 'a' <= b <= 'f': (b - 'a' + 10) as uint
@@ -195,13 +203,6 @@ parse_str_arr(sp *Pool, raw str, out *Vec<str>) bool uses alloc:
   t = str.trim_left(t[1..])
  true
 
-_hdr_name(ln str) str:
- if ln.len >= 4 && ln[0] == '[' && ln[1] == '[' && ln[ln.len - 1] == ']' && ln[ln.len - 2] == ']':
-  return ""
- if ln.len >= 2 && ln[0] == '[' && ln[ln.len - 1] == ']':
-  return str.trim(ln[1..ln.len - 1])
- ""
-
 arr_hdr_name(ln str) str:
  if ln.len >= 4 && ln[0] == '[' && ln[1] == '[' && ln[ln.len - 1] == ']' && ln[ln.len - 2] == ']':
   return str.trim(ln[2..ln.len - 2])
@@ -218,72 +219,70 @@ next_toml_line(text str, pos *uint) str:
   if ln.len > 0 { *pos = i; return ln }
  *pos = i; ""
 
-read_meta(sp *Pool, dir str, err *str, max_bytes uint=MAX_METADATA_BYTES, retained ?*uint=none) PkgMeta uses io alloc mem:
- m = PkgMeta{}
- if used=retained: *used=0
- p = pkg_cache.join_raw(sp, dir, "qq.toml")
- if fs.path_kind(p) == fs.PK_MISSING: return m
- text = read_text(sp, p, err, max_bytes)
- if (*err).len > 0: return m
- if used=retained: *used=text.len
- i = 0
- while true:
-  ln = next_toml_line(text, &i)
-  if ln.len == 0: break
-  if ln[0] == '[': break
-  if eq = find_eq(ln):
-   ko = true; vo = true
-   k = unquote_checked(sp, ln[..eq], &ko)
-   v = unquote_checked(sp, ln[eq + 1..], &vo)
-   if !ko || !vo { *err = "bad_escape"; return m }
-   if v.len == 0: continue
-   if k == "name": m.name = v
-   elif k == "version": m.ver = v
-   elif k in "src", "src_dir": m.src = v
- m
-
-_parse_dep_val(sp *Pool, name str, raw str) Dep uses alloc:
- s = str.trim(raw)
+// Syntax and duplicate keys have already been checked by std/toml.
+_parse_dep_val(sp *Pool, name, raw, val str) Dep uses alloc:
  bad = Dep{}
- if s.len >= 2 && s[0] == '{' && s[s.len - 1] == '}':
-  parts = vec.new<str>()
-  _split_commas(s[1..s.len - 1], &parts)
-  seen = map.str_new()
-  has_p = false; pv = ""
-  has_g = false; gv = ""
-  has_r = false; rv = "HEAD"
-  has_u = false; uv = ""
-  has_v = false; vv = ""
+ if _quoted(raw):
+  if val != "latest" && !pkg_lock.valid_semver(val): return bad
+  return Dep{=name kind=SPEC_VER val=sp.dup(val)}
+ // The editor replaces one dependency line at a time.
+ if raw.len == 0 || raw[0] != '{' || str.contains(val, "\n"): return bad
+ parts = vec.new<str>()
+ _split_commas(val[1..val.len - 1], &parts)
+ path = ""; git = ""; rev = "HEAD"; url = ""; ver = ""
+ for part in parts:
+  eq = find_eq(part) else return bad
   ok = true
-  for p in parts:
-   t = str.trim(p)
-   if t.len == 0: continue
-   if eq = find_eq(t):
-    ko = true; vo = true
-    k = unquote_checked(sp, t[..eq], &ko)
-    v = unquote_checked(sp, t[eq + 1..], &vo)
-    if !ko || !vo || seen.has(k) { ok = false; break }
-    seen.set(k, 1)
-    if k == "path" { has_p = true; pv = v }
-    elif k == "git" { has_g = true; gv = v }
-    elif k == "rev" { has_r = true; rv = v }
-    elif k == "url" { has_u = true; uv = v }
-    elif k == "version" { has_v = true; vv = v }
-   else { ok = false; break }
+  k = unquote_checked(sp, part[..eq], &ok)
   if !ok: return bad
-  if has_p && pv.len > 0: return Dep{=name kind=SPEC_PATH val=pv}
-  if has_g && gv.len > 0: return Dep{=name kind=SPEC_GIT val=gv rev=if has_r: rv else: "HEAD"}
-  if has_u && uv.len > 0: return Dep{=name kind=SPEC_URL val=uv}
-  if has_v && vv.len > 0: return Dep{=name kind=SPEC_VER val=vv}
-  return bad
- vo = true
- v = unquote_checked(sp, s, &vo)
- if !vo || v.len == 0: return bad
- Dep{=name kind=SPEC_VER val=v}
+  if !(k in "path", "git", "rev", "url", "version"): continue
+  src = str.trim_left(part[eq + 1..])
+  if !_quoted(src): return bad
+  v = unquote_checked(sp, src, &ok)
+  if !ok || v.len == 0: return bad
+  if k == "path": path = v
+  elif k == "git": git = v
+  elif k == "rev": rev = v
+  elif k == "url": url = v
+  else: ver = v
+ if ver.len > 0 && ver != "latest" && !pkg_lock.valid_semver(ver): return bad
+ if path.len > 0: return Dep{=name kind=SPEC_PATH val=path}
+ if git.len > 0: return Dep{=name kind=SPEC_GIT val=git =rev}
+ if url.len > 0: return Dep{=name kind=SPEC_URL val=url}
+ if ver.len > 0: return Dep{=name kind=SPEC_VER val=ver}
+ bad
 
 sort_deps(v *Vec<Dep>): v.sort_by(|a, b| str.cmp(a.name, b.name))
 
-read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes uint=MAX_METADATA_BYTES, retained ?*uint=none) bool uses io alloc mem:
+// Keep the specific duplicate dependency diagnostics on the TOML error path.
+_manifest_error(sp *Pool, text str) str uses alloc mem:
+ if !str.is_utf8(text): return "bad_manifest"
+ i = 0; in_deps = false; saw_deps = false; seen = map.str_new()
+ while true:
+  ln = next_toml_line(text, &i)
+  if ln.len == 0: break
+  if ln[0] == '[':
+   in_deps = ln.len >= 2 && ln[ln.len - 1] == ']' && unquote(sp, ln[1..ln.len - 1]) == "deps"
+   if in_deps && saw_deps: return "dup_deps_section"
+   if in_deps: saw_deps = true
+  elif in_deps:
+   eq = find_eq(ln) else return "bad_dep_line"
+   k = unquote(sp, ln[..eq])
+   if seen.has(k): return join2(sp, "dup_dep:", k)
+   if seen.len >= MAX_RESOLVE_PACKAGES: break
+   seen.set(k, 1)
+ "bad_manifest"
+
+// Split a validated TOML path without treating dots inside quotes as separators.
+_key_part(sp *Pool, path str, pos *uint) str uses alloc:
+ q = QState{}; start = *pos; end = path.len
+ *pos = path.len
+ for i in start..path.len:
+  if !q.step(path[i]) && path[i] == '.' { *pos = i+1; end = i; break }
+ s = str.trim(path[start..end])
+ if _quoted(s): unquote(sp, s) else: s
+
+read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes uint=MAX_METADATA_BYTES, retained ?*uint=none, meta ?*PkgMeta=none) bool uses io alloc mem:
  if used=retained: *used=0
  p = pkg_cache.join_raw(sp, dir, "qq.toml")
  if fs.path_kind(p) == fs.PK_MISSING: return true
@@ -291,42 +290,59 @@ read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes 
  if (*err).len > 0: return false
  if used=retained: *used=text.len
  if dest=raw: *dest=text
- parse_deps_str(sp, text, out, err)
-
-parse_deps_str(sp *Pool, text str, out *Vec<Dep>, err *str) bool uses alloc mem:
- in_root = true; in_d = false; saw_d = false
- seen = map.str_new()
- i = 0
- while true:
-  ln = next_toml_line(text, &i)
-  if ln.len == 0: break
-  if ln[0] == '[' && ln[ln.len - 1] == ']':
-   in_root = false
-   if _hdr_name(ln) == "deps":
-    if saw_d { *err = "dup_deps_section"; return false }
-    saw_d = true; in_d = true
-   else: in_d = false
+ doc = toml.parse(text) !_ { *err = _manifest_error(sp, text); return false }
+ m = PkgMeta{}; scope = ""
+ lines = str.lines(text); n = 0; line = ""
+ for i..doc.len():
+  kind = doc.kind(i); header = kind != toml.TK_KV
+  if !header && scope == "other": continue
+  // Bare scalars and quoted strings can have identical decoded values.
+  while n < doc.line(i) { line = lines.next() ?? ""; n++ }
+  key = ""; src = ""; v = doc.val(i)
+  if header:
+   scope = ""; h = str.trim(strip_comment(line))
+   width = if kind == toml.TK_TABLE: 1 else: 2
+   key = h[width..h.len - width]
+  else:
+   eq = find_eq(line) else { *err = "bad_manifest"; return false }
+   key = line[..eq]; src = str.trim_left(line[eq + 1..])
+   if _ = str.index_of_byte(v, 0) { *err = "bad_escape"; return false }
+  if _ = str.index_of_byte(doc.key(i), 0) { *err = "bad_escape"; return false }
+  if scope == "deps":
+   k = doc.key(i)
+   if doc.section(i) != "deps" || !is_valid_pkg_name(k) { *err = join2(sp, "bad_pkg:", k); return false }
+   if out.len >= MAX_RESOLVE_PACKAGES { *err = "resolve_limit_packages"; return false }
+   d = _parse_dep_val(sp, sp.dup(k), src, v)
+   if d.kind == 0 { *err = join2(sp, "bad_spec:", k); return false }
+   out.push(d)
    continue
-  if !in_d:
-   if in_root:
-    if rq = find_eq(ln):
-     rv = str.trim(ln[rq + 1..])
-     if rv.len > 0 && (rv[0] in '"', '\''):
-      vo = true; _=unquote_checked(sp, rv, &vo)
-      if !vo { *err = "bad_escape"; return false }
-   continue
-  eq = find_eq(ln) else { *err = "bad_dep_line"; return false }
-  ko = true; k = unquote_checked(sp, ln[..eq], &ko)
-  if !ko { *err = "bad_escape"; return false }
-  if !is_valid_pkg_name(k) { *err = join2(sp, "bad_pkg:", k); return false }
-  if seen.has(k) { *err = join2(sp, "dup_dep:", k); return false }
-  d = _parse_dep_val(sp, k, ln[eq + 1..])
-  if d.kind == 0 { *err = join2(sp, "bad_spec:", k); return false }
-  if out.len >= MAX_RESOLVE_PACKAGES { *err = "resolve_limit_packages"; return false }
-  seen.set(k, 1)
-  out.push(d)
+  pos = 0; k = _key_part(sp, key, &pos)
+  nested = scope == "" && k == "package" && pos < key.len
+  if nested: k = _key_part(sp, key, &pos)
+  scalar = !header && pos == key.len && _quoted(src)
+  if k == "name":
+   if m.name.len > 0 || !scalar || !valid_project_name(v) { *err = "bad_name"; return false }
+   m.name = sp.dup(v)
+  elif k == "version":
+   if m.ver.len > 0 || !scalar || !pkg_lock.valid_semver(v) { *err = "bad_version"; return false }
+   m.ver = sp.dup(v)
+  elif k in "deps", "package":
+   if kind != toml.TK_TABLE || pos < key.len || nested { *err = "bad_manifest"; return false }
+   scope = if k == "deps": "deps" else: "package"
+  elif header: scope = "other"
+  elif scope == "" && !nested && (k in "entry", "src", "src_dir", "std") && !scalar:
+   *err = "bad_manifest"; return false
+ if dst=meta: *dst=m
  sort_deps(out)
  true
+
+// TOML basic strings also require DEL to be escaped.
+pkg take_toml(sp *Pool, buf *Buf) str uses alloc:
+ raw = sp.take(buf)
+ if _ = str.index_of_byte(raw, 127):
+  escaped = str.replace_all(raw, "\x7f", "\\u007f")
+  return sp.take(&escaped)
+ raw
 
 _dep_value(sp *Pool, d Dep) str uses alloc:
  sb = str.buf_new()
@@ -334,7 +350,7 @@ _dep_value(sp *Pool, d Dep) str uses alloc:
  elif d.kind == SPEC_PATH { sb.push("{ path = "); json.push_str(&sb, d.val); sb.push(" }") }
  elif d.kind == SPEC_GIT { sb.push("{ git = "); json.push_str(&sb, d.val); sb.push(", rev = "); json.push_str(&sb, d.rev); sb.push(" }") }
  else { sb.push("{ url = "); json.push_str(&sb, d.val); sb.push(" }") }
- sp.take(&sb)
+ take_toml(sp, &sb)
 
 /// Render resolved changes against the manifest revision used for resolution.
 render_deps(sp *Pool, text str, deps *Vec<Dep>, changed *map.StrMap, err *str) str uses alloc mem:
@@ -344,25 +360,25 @@ render_deps(sp *Pool, text str, deps *Vec<Dep>, changed *map.StrMap, err *str) s
  for i, d in deps:
   if changed.has(d.name): changed.set(d.name, i)
  ds = ast.NO; de = lines.len; skip = ast.NO
- for i..lines.len:
-  raw = lines[i]
-  bare = str.trim_right(strip_comment(raw))
-  ln = str.trim_left(bare)
-  if ln.len >= 2 && ln[0] == '[' && ln[ln.len - 1] == ']':
-   if _hdr_name(ln) == "deps":
-    if ds != ast.NO { *err = "dup_deps_section"; return "" }
-    ds = i
-   elif ds != ast.NO && de == lines.len: de = i
-  elif ds != ast.NO && i < de:
-   eq = find_eq(ln) else { keys.push(""); continue }
-   k = unquote(sp, ln[..eq])
+ doc = toml.parse(text) !_ { *err = "bad_manifest"; return "" }
+ for item..doc.len():
+  i = doc.line(item) - 1
+  if doc.kind(item) != toml.TK_KV:
+   if ds != ast.NO { de = i; break }
+   if doc.section(item) == "deps": ds = i
+  elif ds != ast.NO:
+   k = doc.key(item)
+   while keys.len < i - ds - 1: keys.push("")
    keys.push(k)
    if j = changed.get(k):
     if j == ast.NO: skip = i
     else:
-     start = bare.len - str.trim_left(ln[eq+1..]).len
+     raw = lines[i]; bare = str.trim_right(strip_comment(raw))
+     eq = find_eq(bare) else { *err = "bad_dep_line"; return "" }
+     start = bare.len - str.trim_left(bare[eq+1..]).len
      lines[i] = join3(sp, raw[..start], _dep_value(sp, deps[j]), raw[bare.len..])
     _ = changed.remove(k)
+ while ds != ast.NO && keys.len < de - ds - 1: keys.push("")
  cr = if str.contains(text, "\r\n"): "\r" else: ""
  if ds == ast.NO:
   if changed.len == 0: return text
@@ -449,8 +465,8 @@ parse_cli_spec(sp *Pool, raw str, root str, alias str, err *str) Dep uses io all
    if d.kind==0 && (*err).len==0: *err=join2(sp,"missing:",p)
    return d
   if nm.len==0:
-   m=read_meta(sp,ap,err)
-   if (*err).len>0: return bad
+   m=PkgMeta{}; deps=vec.new<Dep>()
+   if !read_deps(sp,ap,&deps,err,meta=&m): return bad
    nm=if m.name.len>0: m.name else: path_base(norm_path(sp,ap))
   if !is_valid_pkg_name(nm) { *err=join2(sp,"bad_pkg:",nm); return bad }
   return Dep{name=sp.dup(nm) kind=SPEC_PATH val=sp.dup(p)}

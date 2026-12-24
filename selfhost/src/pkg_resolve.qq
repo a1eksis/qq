@@ -327,22 +327,18 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
   if tmp_dir.len > 0: _=fs.remove_all(tmp_dir)
   if sha.len == 0: break
   cdir = pkg_cache.pkg_cache_dir(sp, sha)
-  if !cached && it.kind != SPEC_VER:
-   retained = 0
-   mt = read_meta(sp, cdir, &ro.err, MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes, &retained)
-   budget.retained_bytes += retained
-   if ro.err.len > 0: break
-   if mt.ver.len > 0: ver_str = mt.ver
+  // Read metadata and edges from the same manifest, including for cached packages.
+  retained = 0; mt = PkgMeta{}
+  read_ok = read_deps(sp,cdir,&children,&ro.err,none,MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes,&retained,&mt)
+  budget.retained_bytes += retained
+  if !read_ok: break
+  if !cached && it.kind != SPEC_VER && mt.ver.len > 0: ver_str = mt.ver
   if ver_str.len == 0: ver_str = "0.0.0"
   eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
   if eff.len == 0: break
   if strict && pi != ast.NO && eff != pins[pi].effects { ro.err = join3(sp, "lock_effects_mismatch:", it.name, join2(sp, "=", eff)); break }
   // Check both index and manifest constraints. Deduplicate edges only after
   // queuing them, so a fresh resolution cannot hide a conflict on cache reuse.
-  retained = 0
-  read_ok = read_deps(sp,cdir,&children,&ro.err,none,MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes,&retained)
-  budget.retained_bytes += retained
-  if !read_ok: break
   it_name = sp.dup(it.name)
   cbase = if child_base.len > 0: sp.dup(child_base) else: cdir
   cnames = vec.new<str>()

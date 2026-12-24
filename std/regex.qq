@@ -4,6 +4,7 @@
 import std/str
 import std/vec
 import std/regex_ext as re
+import std/_regex_mask as masks
 
 const _MAX_PAT = 1024; const _MAX_DEPTH = 32; const _MAX_QUANT = 256; const _MAX_OPS = 4096
 const _FL_I = 1; const _FL_S = 2; const _FL_M = 4
@@ -69,7 +70,7 @@ Comp._parse_class() bool:
     if pos>=pat.len||pat[pos] in 'd','w','s','D','W','S': return false
     hi=_esc_byte() else return false
    if hi<lo: return false
-   for v in (lo as uint)..=(hi as uint): re.cls_set_ci(classes,id,v,ci)
+   masks.add_range(classes,id,lo as uint,hi as uint,ci)
   else: re.cls_set_ci(classes,id,lo as uint,ci)
  false
 
@@ -179,7 +180,9 @@ Comp._alt() bool:
 /// Compiles `pat` once for reuse. Fails with `badregex` on invalid syntax or more than 1024 bytes, 32 nesting levels, 256 quantifiers or 4096 instructions.
 compile(pat str) Regex!badregex uses alloc:
  if pat.len>_MAX_PAT: fail badregex
- ops=vec.with_cap<re.Op>(16); classes=vec.new<uint>()
+ // Reserve one instruction per byte and the final match, up to the bitset limit.
+ ops=vec.with_cap<re.Op>(if pat.len<64: pat.len+1 else: 64)
+ classes=vec.new<uint>()
  cp=Comp{=pat ngroups=1 ops=&ops classes=&classes}
  cp._alt()&&cp.pos==pat.len&&ops.len<_MAX_OPS else badregex
  ops.push(re.Op{kind=re.OP_MATCH})
@@ -193,16 +196,9 @@ compile(pat str) Regex!badregex uses alloc:
  fc byte[3]; fc_cnt=0
  tmask=if has_bm_match&&!pfx_exact: vec.zeros<uint>(256) else: vec.new<uint>()
  if tmask.len!=0:
-  tm=tmask.as_slice(); os=ops.as_slice(); cs=classes.as_slice(); live=mbit
-  if tm.len>=256:
-   for pc,o in os:
-    bit=1<<pc
-    if o.kind==re.OP_CHAR { if o.a<256 { tm[o.a]|=bit; if o.b!=0&&o.a>=97&&o.a<=122: tm[o.a-32]|=bit }; live|=bit }
-    elif o.kind==re.OP_ANY { for b..256 { if o.a!=0||b!=10: tm[b]|=bit }; live|=bit }
-    elif o.kind==re.OP_CLASS:
-     live|=bit
-     for w..4 { ci=(o.a<<2)+w; if ci<cs.len { m=cs[ci]; while m!=0 { bi=(w<<6)+(ctz(m)&63); if bi<256 { tm[bi]|=bit }; m&=m-1 } } }
-    elif o.kind==re.OP_BOL||o.kind==re.OP_EOL: has_anchor=true
+  tm=tmask.as_slice()
+  cs=classes.as_slice()
+  live=masks.build(tm,ops.as_const_slice(),cs,mbit,&has_anchor)
   modes=if has_anchor: 4 else: 1
   eps=vec.zeros<uint>(modes*64); ep=eps.as_slice()
   for mode..modes:

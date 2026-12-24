@@ -1,0 +1,52 @@
+/// Byte masks for the 64-instruction NFA in std/regex.
+import std/regex_ext as re
+import std/vec
+
+pkg add_range(cs *vec.Vec<uint>,id,lo,hi uint,ci bool):
+ i=(id<<2)+(lo>>6)
+ if !ci&&(lo>>6)==(hi>>6)&&i<cs.len:
+  cs[i]|=(~0<<(lo&63))&(~0>>(63-(hi&63)))
+ else:
+  for v in lo..=hi: re.cls_set_ci(cs,id,v,ci)
+
+_class(tm []uint,cs const []uint,id,bits uint):
+ if tm.len<256||id>=(cs.len>>2): return
+ for w..4:
+  m=cs[(id<<2)+w]
+  while m!=0:
+   tm[(w<<6)+(ctz(m)&63)]|=bits
+   m&=m-1
+
+// Assign each byte the instructions that can consume it. Copies of a
+// quantified class share one pass over its set of bytes.
+pkg build(tm []uint,os const []re.Op,cs const []uint,live uint,anchor *bool) uint:
+ if tm.len<256||os.len>64: return live
+ wild=0
+ nl=0
+ cid=0
+ bits=0
+ for pc,o in os:
+  bit=1<<pc
+  if o.kind==re.OP_CHAR:
+   if o.a<256:
+    tm[o.a]|=bit
+    if o.b!=0&&97<=o.a<=122: tm[o.a-32]|=bit
+   live|=bit
+  elif o.kind==re.OP_ANY:
+   wild|=bit
+   if o.a!=0: nl|=bit
+  elif o.kind==re.OP_CLASS:
+   if bits!=0&&cid!=o.a:
+    _class(tm,cs,cid,bits)
+    bits=0
+   cid=o.a
+   bits|=bit
+   live|=bit
+  elif o.kind==re.OP_BOL||o.kind==re.OP_EOL: *anchor=true
+ if bits!=0: _class(tm,cs,cid,bits)
+ if wild!=0:
+  // Keep explicit LF matches and the dots compiled in single-line mode.
+  nl|=tm[10]
+  for b..256: tm[b]|=wild
+  tm[10]=nl
+ live|wild

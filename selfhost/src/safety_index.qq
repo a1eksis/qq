@@ -113,7 +113,7 @@ has_glob_alias(st *State, v uint) bool:
  for i..st.glob_alias.len { if st.glob_alias[i].src == v: return true }
  false
 
-indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str uses alloc:
+_indirect_chain(sc *SCtx, st *State, target uint, out, chain *Vec<uint>) str uses alloc:
  sm = sc.sm; ctx = sm.ctx; use steps = vec.new<byte>(); cur = target
  while cur != NO && cur < ctx.exprs.len:
   ex = &ctx.exprs[cur]; k = ex.kind
@@ -156,10 +156,13 @@ indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str use
     if has_glob_alias(st, v): esc = "global variable"
     elif (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0): esc = "dereferenced parameter"
     elif st_k == 2: safety_util.push_u_uniq(&next, v)
+  for v in cur_vids: safety_util.push_u_uniq(chain, v)
   cur_vids.clear()
   for v in next: cur_vids.push(v)
  for v in cur_vids: safety_util.push_u_uniq(out, v)
  esc
+
+indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str uses alloc { use chain = vec.new<uint>(); _indirect_chain(sc, st, target, out, &chain) }
 
 add_owners_other(st *State, v uint, own *OwnPair) uses alloc:
  for i..own.b.len: if own.b[i] != v: state_add_borrow(st, v, own.b[i])
@@ -167,10 +170,13 @@ add_owners_other(st *State, v uint, own *OwnPair) uses alloc:
 
 store_indirect_owners(sc *SCtx, st *State, target, dst uint, own *OwnPair) uses alloc:
  if own.b.len == 0 && own.a.len == 0: return
- use tgts = vec.new<uint>(); _ = indirect_store_targets(sc, st, target, &tgts)
- for v in tgts:
-  if v == dst: continue
-  add_owners_other(st, v, own)
+ use tgts = vec.new<uint>(); use chain = vec.new<uint>()
+ _ = _indirect_chain(sc, st, target, &tgts, &chain)
+ for v in tgts: if v != dst: add_owners_other(st, v, own)
+ if own.a.len > 0:
+  for v in chain:
+   if v == dst || safety_util.has_u(&tgts, v) || (v < sc.is_param.len && sc.is_param[v] != 0): continue
+   for i..own.a.len: if own.a[i] != v: state_add_arena(st, v, own.a[i])
 
 // Snapshot the possible pointees before the call adds any retained views.
 store_targets(sc *SCtx,st *State,base,root,idx uint,through *Vec<uint>) uses alloc:

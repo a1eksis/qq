@@ -1,3 +1,4 @@
+mod arena_provenance;
 mod arenas;
 mod audit_soundness;
 mod borrows;

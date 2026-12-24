@@ -14,7 +14,7 @@ pkg local_owning_root(sc *SCtx, id uint) bool:
  rv = local_root_vid(sc.sm, id)
  rv != NO && (rv >= sc.is_param.len || sc.is_param[rv] == 0)
 
-_ext_borrows(edges *Vec<BEdge>, lid uint, out *Vec<uint>) uses alloc:
+_ext_borrows(edges const *Vec<BEdge>, lid uint, out *Vec<uint>) uses alloc:
  for i..edges.len:
   if edges[i].src == lid: safety_util.push_u_uniq(out, edges[i].own)
 
@@ -135,11 +135,14 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
  if recv != NO:
   if (fm & 1) != 0:
    if safety_flags.is_uninit_method(sc.sm, fid, "take") || safety_flags.is_uninit_method(sc.sm, fid, "take_live") || safety_flags.is_cell_method(sc.sm, fid, "get") || safety_flags.is_cell_method(sc.sm, fid, "replace") || safety_cursor.pure_cursor_recv(sc, recv, fid): collect_owners(sc, recv, st, out)
-   elif sm.is_ptr(sm.einfo[recv].ty): collect_deref_owners(sc, recv, st, &out.b)
-   else: collect_place_owners(sc, recv, st, &out.b)
+   else:
+    if sm.is_ptr(sm.einfo[recv].ty): collect_deref_owners(sc, recv, st, &out.b)
+    else: collect_place_owners(sc, recv, st, &out.b)
+    collect_place_arena(sc, recv, st, &out.a)
   if (fa & 1) != 0:
    if sm.is_ptr(sm.einfo[recv].ty): collect_deref_owners(sc, recv, st, &out.a)
    else: collect_place_owners(sc, recv, st, &out.a)
+   collect_place_arena(sc, recv, st, &out.a)
  for ai..ex.ival:
   pi = safety_util.arg_to_param(sm, id, ai); av = sm.ctx.cargs[ex.d + ai].val
   bit = 1 << safety_store.slot(pi)
@@ -161,12 +164,27 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
    for k..tmp.b.len: safety_util.push_u_uniq(&out.a, tmp.b[k])
    for k..tmp.a.len: safety_util.push_u_uniq(&out.a, tmp.a[k])
 
+_collect_vid_arena(sc *SCtx, v uint, st const *State, out, seen *Vec<uint>) uses alloc:
+ if v == NO || safety_util.has_u(seen, v): return
+ seen.push(v); _ext_borrows(&st.arena, v, out)
+ vt = if v < sc.var_ty.len && sc.var_ty[v] > 0: sc.var_ty[v] - 1 else: NO
+ if vt == NO || !sc.sm.is_ptr(vt): return
+ for i..st.borrows.len:
+  e = st.borrows[i]
+  if e.src == v && !e.inherited: _collect_vid_arena(sc, e.own, st, out, seen)
+ for i..st.pointers.len:
+  p = st.pointers[i]
+  if p.src == v:
+   inh = false
+   for j..st.borrows.len: if st.borrows[j].src == v && st.borrows[j].own == p.own && st.borrows[j].inherited { inh = true; break }
+   if !inh: _collect_vid_arena(sc, p.own, st, out, seen)
+
 collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
- sm = sc.sm; cur = id
+ sm = sc.sm; cur = id; use seen = vec.new<uint>()
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = sm.einfo[cur]; ex = sm.ctx.exprs[cur]; k = ex.kind
-  if k == EK_IDENT && safety_util.is_local_expr(sm, cur) { _ext_borrows(&st.arena, ei.r1, out); return }
-  if k == EK_IDENT && ei.rk == RK_WITH_FIELD { _ext_borrows(&st.arena, with_vid(sc, ei.r1), out); return }
+  if k == EK_IDENT && safety_util.is_local_expr(sm, cur) { _collect_vid_arena(sc, ei.r1, st, out, &seen); return }
+  if k == EK_IDENT && ei.rk == RK_WITH_FIELD { _collect_vid_arena(sc, with_vid(sc, ei.r1), st, out, &seen); return }
   if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF || k == EK_ADDROF || k == EK_TRY: cur = ex.a
   elif k == EK_CAST: cur = ex.b
   else:
@@ -258,7 +276,7 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   fid=if rk==RK_FN: cei.r1 else: closure.exact_callee(sm,ex.a,ex.ival)
   if fid!=NO { _collect_call_owners(sc,id,NO,fid,ex,st,out); return }
   if sm.einfo[id].ty != NO && safety_util.is_send_ty0(sm, sm.einfo[id].ty): return
-  if rk == RK_IFACE_CALL { collect_place_owners(sc, ctx.exprs[ex.a].a, st, &out.b); safety_glob.push_global_owners(sc.sum.globals.iface_ret_mask(sm, cei.r1, cei.r2), &out.b) }
+  if rk == RK_IFACE_CALL { collect_place_owners(sc, ctx.exprs[ex.a].a, st, &out.b); collect_place_arena(sc, ctx.exprs[ex.a].a, st, &out.a); safety_glob.push_global_owners(sc.sum.globals.iface_ret_mask(sm, cei.r1, cei.r2), &out.b) }
   elif cei.ty != NO && (sm.tys[cei.ty].kind in K_CLOSURE, K_FNPTR) && safety_util.is_escape_expr_ty(sm, id):
    if sm.tys[cei.ty].kind == K_CLOSURE: collect_owners(sc, ex.a, st, out)
    safety_glob.push_global_owners(sc.sum.globals.fnptr_ret_mask(cei.ty), &out.b)

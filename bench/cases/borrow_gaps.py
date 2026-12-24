@@ -145,10 +145,9 @@ main() uses alloc:
  assert((f_move() ?? 0) == 1 && (f_stmt() ?? 0) == 5 && (f_fresh_opt() ?? 0) == 2 && (f_fresh_err() !bad: 0) == 1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 
-    # Gap 8: Intra-aggregate self-borrow field invalidation (struct/method/tuple/array/arena/with/vec/cell).
+    # Gap 8: Intra-aggregate self-borrow field invalidation (struct/method/tuple/array/arena/with/vec).
     Case("intra_struct_self_borrow_err", "temporal", "check", "err:E130", """import std/str
 import std/vec
-import std/cell
 import std/mem
 struct S: b str.Buf, view str, other str
 S.bind(): view = b.as_str()
@@ -156,7 +155,6 @@ S.grow() uses alloc: b.reserve(65536)
 S.first() uint: view[0] as uint
 struct A: ar mem.Arena, view str
 struct V: v vec.Vec<uint>, view const []uint
-struct C: b str.Buf, c cell.Cell<str>
 f_buf() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other="ok"}; s.view = s.b.as_str(); s.b.reserve(65536); _ = s.view[0] }
 f_reass() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other="ok"}; s.view = s.b.as_str(); s.b = str.buf_new(); _ = s.view[0] }
 f_method() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other="ok"}; s.bind(); s.grow(); _ = s.view[0] }
@@ -165,7 +163,6 @@ f_array() uses alloc { a = [S{b=str.repeat("AAAA", 16) view="" other=""}, S{b=st
 f_arena() uses alloc { a = A{ar=mem.arena_new(64) view=""}; a.view = a.ar.dup("AAAA") ?? ""; a.ar.reset(); _ = a.view[0] }
 f_with() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other=""}; with &s; view = b.as_str(); b.reserve(65536); _ = view[0] }
 f_vec() uses alloc { x = V{v=vec.new<uint>() view=[]}; x.v.push(1); x.view = x.v.as_slice(); x.v.reserve(4096); _ = x.view[0] }
-f_cell() uses alloc { x = C{b=str.repeat("AAAA", 16) c=cell.new("")}; x.c.set(x.b.as_str()); x.b.reserve(65536); _ = x.c.get()[0] }
 f_alias() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other=""}; s.view = s.b.as_str(); p = &s; p.b.reserve(65536); _ = s.view[0] }
 struct Inner: pad uint, b str.Buf
 Inner.grow() uses alloc: b.reserve(65536)
@@ -175,7 +172,7 @@ Outer.bind(): v = sub.b.as_str()
 Outer.grow_sub() uses alloc: sub.grow()
 f_nested_mut() uses alloc { o = Outer{sub=Inner{pad=0 b=str.repeat("AAAA", 16)} v=""}; o.bind(); o.grow_sub(); _ = o.v[0] }
 f_nested_view() uses alloc { o = Outer{sub=Inner{pad=0 b=str.repeat("AAAA", 16)} v=""}; o.v = o.sub.view(); o.sub.b.reserve(65536); _ = o.v[0] }
-""", min_count=12, selfhost_strict=True),
+""", min_count=11, selfhost_strict=True),
 
     Case("intra_struct_sibling_ok", "temporal", "check", "pass", """import std/str
 import std/mem
@@ -203,30 +200,22 @@ main() uses alloc:
  _ = a.other[0]
 """, selfhost_strict=True),
 
-    # Gap 8b: Intra-aggregate hardening (whole-struct moves/assigns, Cell.swap, nested temps,
+    # Gap 8b: Intra-aggregate hardening (whole-struct moves/assigns, nested temps,
     # sub-struct offset overlap, method/by-val/by-ptr calls, Vec elements, and return escape).
     Case("intra_hardening_err", "temporal", "check", "err:E130", """import std/str
 import std/vec
-import std/cell
 struct S: b str.Buf, v str
 S.bind(): v = b.as_str()
 S.mutate() uses alloc: b.reserve(65536)
 S.show() uint: v.len
 use_val(s S) uses alloc { s.b.reserve(65536); _ = s.v[0] }
 use_ptr(s *S) uses alloc { s.b.reserve(65536); _ = s.v[0] }
-struct SC: b str.Buf, c1 cell.Cell<str>, c2 cell.Cell<str>
 struct InnerB: b str.Buf
-struct InnerPadB: pad uint, b str.Buf
-struct OuterC: inn InnerB, c cell.Cell<str>
-struct OuterPadC: inn InnerPadB, c cell.Cell<str>
 struct OuterV: inn InnerB, v str
 struct InnerPadV: pad uint, v str
 struct OuterRead: b str.Buf, inn InnerPadV
 f_move_decl() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); s2 = s; s2.b.reserve(65536); _ = s2.v[0] }
 f_move_assign() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); s2 = S{b=str.buf_new() v=""}; s2 = s; s2.b.reserve(65536); _ = s2.v[0] }
-f_cell_swap() uses alloc { s = SC{b=str.repeat("AAAA", 16) c1=cell.new("") c2=cell.new("")}; s.c1.set(s.b.as_str()); s.c2.swap(&s.c1); s.b.reserve(65536); _ = s.c2.get()[0] }
-f_temp_nested_cell() uses alloc { s = OuterC{inn=InnerB{b=str.repeat("AAAA", 16)} c=cell.new("")}; tmp = s.inn.b.as_str(); s.c.set(tmp); s.inn.b.reserve(65536); _ = s.c.get()[0] }
-f_temp_nested_pad_cell() uses alloc { s = OuterPadC{inn=InnerPadB{pad=0 b=str.repeat("AAAA", 16)} c=cell.new("")}; tmp = s.inn.b.as_str(); s.c.set(tmp); s.inn.b.reserve(65536); _ = s.c.get()[0] }
 f_temp_nested_field() uses alloc { s = OuterV{inn=InnerB{b=str.repeat("AAAA", 16)} v=""}; tmp = s.inn.b.as_str(); s.v = tmp; s.inn.b.reserve(65536); _ = s.v[0] }
 f_pass_by_val() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); use_val(s) }
 f_pass_by_ptr() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); use_ptr(&s) }
@@ -235,7 +224,7 @@ f_read_whole_method() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s
 f_same_fn_method() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.bind(); s.mutate(); _ = s.show() }
 f_vec_elem() uses alloc { xs = vec.new<S>(); xs.push(S{b=str.repeat("AAAA", 16) v=""}); xs[0].v = xs[0].b.as_str(); xs[0].b.reserve(65536); _ = xs[0].v[0] }
 f_vec_elem_ptr() uses alloc { xs = vec.new<S>(); xs.push(S{b=str.repeat("AAAA", 16) v=""}); xs[0].v = xs[0].b.as_str(); use_ptr(&xs[0]) }
-""", min_count=13, selfhost_strict=True),
+""", min_count=10, selfhost_strict=True),
 
     Case("intra_hardening_return_err", "temporal", "check", "err:E122", """import std/str
 struct S: b str.Buf, v str
@@ -246,14 +235,12 @@ make_wrapped() W uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.bind(); W{
 """, min_count=2, selfhost_strict=True),
 
     Case("intra_hardening_ok", "temporal", "check", "pass", """import std/str
-import std/cell
 struct S: b str.Buf, v str, other str
 S.bind(): v = b.as_str()
 S.grow() uses alloc: b.reserve(65536)
 S.show() uint: v.len
 struct InnerPadB: pad uint, b str.Buf
 struct OuterV: inn InnerPadB, v str, other str
-struct SC: b str.Buf, c1 cell.Cell<str>, c2 cell.Cell<str>
 make_rebound() S uses alloc:
  s = S{b=str.repeat("AAAA", 16) v="" other="ok"}
  s.bind()
@@ -272,11 +259,6 @@ main() uses alloc:
  _ = o.v[0]
  o.inn.b.reserve(65536)
  _ = o.other[0]
- c = SC{b=str.repeat("AAAA", 16) c1=cell.new("") c2=cell.new("ok")}
- c.c1.set(c.b.as_str())
- c.c2.swap(&c.c1)
- c.b.reserve(65536)
- _ = c.c1.get()[0]
 """, selfhost_strict=True),
 
     # Gap 8c: Ordered callee summaries, returned/aliased owner pointers, self-copy,
@@ -754,4 +736,51 @@ local_buf_ptr() uint uses alloc:
   out.push(r.name.as_str())
  return out.len
 """, min_count=2, selfhost_strict=True),
+
+    Case("arena_vec_transitive_err", "temporal", "check", "err:E130", """import std/mem
+import std/vec
+f_get() uses alloc { a=mem.arena_new(256); v=vec.new<str>(); v.push(a.dup("hi") ?? ""); s=v.get(0); a.close(); _=s.len }
+f_last() uses alloc { a=mem.arena_new(256); v=vec.new<str>(); v.push(a.dup("hi") ?? ""); s=v.last() ?? ""; a.close(); _=s.len }
+f_pop() uses alloc { a=mem.arena_new(256); v=vec.new<str>(); v.push(a.dup("hi") ?? ""); s=v.pop() ?? ""; a.close(); _=s.len }
+f_swap() uses alloc { a=mem.arena_new(256); v=vec.new<str>(); v.push(a.dup("hi") ?? ""); s=v.swap_remove(0); a.close(); _=s.len }
+f_slice() uses alloc { a=mem.arena_new(256); v=vec.new<str>(); v.push(a.dup("hi") ?? ""); sl=v.as_slice(); a.close(); _=sl[0].len }
+f_from() uses alloc { a=mem.arena_new(256); arr=[a.dup("hi") ?? ""]; v=vec.from<str>(arr[..]); s=v.get(0); a.close(); _=s.len }
+f_ptr() uses alloc { a=mem.arena_new(256); v=vec.new<str>(); p=&v; p.push(a.dup("hi") ?? ""); s=p.get(0); a.close(); _=s.len }
+f_slset() uses alloc { a=mem.arena_new(256); v=vec.new<str>(); v.push("x"); sl=v.as_slice(); sl[0]=a.dup("hi") ?? ""; a.close(); _=v[0].len }
+""", min_count=8, selfhost_strict=True),
+
+    Case("arena_std_parsers_transitive_err", "temporal", "check", "err:E130", """import std/mem
+import std/bytes
+import std/json
+import std/xml
+import std/cookies
+import std/multipart
+import std/csv
+import std/tar
+f_bytes() uses alloc { a=mem.arena_new(256); s=a.dup("hello") ?? ""; r=bytes.reader(s as const []byte); b=r.take(3) !_: return; a.close(); _=b.len }
+f_json() uses alloc { a=mem.arena_new(256); s=a.dup("\\"hi\\"") ?? ""; p=json.parser(s); v=p.parse_raw_str() ?? ""; a.close(); _=v.len }
+f_xml() uses alloc { a=mem.arena_new(256); s=a.dup("<a>hi</a>") ?? ""; sc=xml.scanner(s); t=sc.next() !_: return; a.close(); _=t.name.len }
+f_cookies() uses alloc { a=mem.arena_new(256); s=a.dup("a=1") ?? ""; r=cookies.reader(s); p=r.next() !_: return; a.close(); if x=p: _=x.value.len }
+f_mp() uses alloc { a=mem.arena_new(256); s=a.dup("--b\\r\\nContent-Disposition: form-data; name=\\"x\\"\\r\\n\\r\\nhi\\r\\n--b--") ?? ""; r=multipart.reader(s, "multipart/form-data; boundary=b") !_: return; p=r.next() !_: return; a.close(); if x=p: _=x.data.len }
+f_csv() uses alloc { a=mem.arena_new(256); s=a.dup("a,b\\n1,2\\n") ?? ""; t=csv.parse_all(s) !_: return; v=t.get(0, 0); a.close(); _=v.len }
+f_tar() uses alloc { a=mem.arena_new(256); s=a.dup("0123456789") ?? ""; ar=tar.parse_str(s, 16, 4096) !_: return; d=ar.entry_data(0); a.close(); _=d.len }
+""", min_count=7, selfhost_strict=True),
+
+    Case("arena_vec_transitive_ok", "temporal", "check", "pass", """import std/mem
+import std/vec
+main() uses alloc:
+ a=mem.arena_new(256); v=vec.new<str>(); v.push(a.dup("hi") ?? "")
+ _=v.get(0).len
+ if s=v.last(): _=s.len
+ v.clear(); a.reset(); v.push("safe"); _=v[0].len
+ a.close()
+""", selfhost_strict=True),
+
+    Case("cell_view_free_err", "temporal", "check", "err:E134", """import std/cell
+import std/str
+struct W: s str
+f_clos() uses alloc { c=cell.new<str>("init"); f=|| c.get(); b=str.buf_from("dyn"); c.set(b.as_str()); b.push("x"); _=f().len }
+f_alias() uses alloc { c=cell.new<str>("init"); p const *cell.Cell<str>=&c; b=str.buf_from("dyn"); c.set(b.as_str()); s=p.get(); b.push("x"); _=s.len }
+f_struct() { c=cell.new<W>(W{s="a"}); _=c.get().s.len }
+""", min_count=3, selfhost_strict=True),
 ]

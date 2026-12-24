@@ -60,8 +60,11 @@ _thread_type(sc *safety_state.SCtx, ty, fi, ln, col, mode uint, seen *Vec<uint>)
  if k == K_STRUCT:
   vb = sm.vec_buf_elem(ty)
   if vb != NO: return _thread_type(sc, vb, fi, ln, col, mode, seen)
- if shared && k == K_STRUCT && (safety_flags.is_no_sync_struct(sm, t.a) || safety_flags.is_cell_struct(sm, t.a)): return _sync_error(sc, ty, fi, ln, col)
- if shared && drop_plan.explicit_close(sm, ty): return _sync_error(sc, ty, fi, ln, col)
+  ce = safety_flags.cell_generic_elem(sm, t.a, "Cell")
+  if ce != NO:
+   if !safety_flags.is_view_free_ty0(sm, ce): return _thread_error(sc, ce, fi, ln, col, "'Cell<", ">' requires a view-free element type (cannot hold borrowed views or pointers)")
+   return if shared: _sync_error(sc, ty, fi, ln, col) else: _thread_type(sc, ce, fi, ln, col, mode, seen)
+ if shared && k == K_STRUCT && (safety_flags.is_no_sync_struct(sm, t.a) || drop_plan.explicit_close(sm, ty)): return _sync_error(sc, ty, fi, ln, col)
  if mode >= 2 && safety_flags.close_uses_state(sm, ty):
   return _thread_error(sc, ty, fi, ln, col, "'", "' has a 'close()' method with 'uses state' and cannot run across threads (synchronize global state with atomics or a mutex)")
  if k == K_FNPTR:

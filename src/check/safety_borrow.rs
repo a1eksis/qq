@@ -27,9 +27,7 @@ impl Checker<'_> {
     // An array copied into another array owns separate storage. Coercion to a slice borrows it.
     pub(super) fn binding_owners(&self, arena: &Arena, id: ExprId, dest: TyId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> OwnerPair {
         let mut own = self.expr_owners(arena, id, sum, sc, st);
-        if self.borrow_view(id, dest) {
-            self.collect_place_owners(arena, id, sum, sc, st, &mut own.0);
-        }
+        if self.borrow_view(id, dest) { self.collect_place_owners(arena, id, sum, sc, st, &mut own.0); }
         own
     }
 
@@ -43,22 +41,15 @@ impl Checker<'_> {
                     if let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().copied()); }
                 }
             }
-            Expr::Ident(_) if matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) => {
-                if let Some(sv) = sc.self_vid { out.insert(sv); }
-            }
+            Expr::Ident(_) if matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) => if let Some(sv) = sc.self_vid { out.insert(sv); },
             Expr::Ident(_) if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) => {
-                let v = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn));
-                if let Some(vid) = v {
+                if let Some(vid) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) {
                     out.insert(vid);
                     if let Some(bs) = st.borrows.get(&vid) { out.extend(bs.iter().copied()); }
                 }
             }
-            Expr::Ident(_) if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) => {
-                if let Some(&v) = sc.cap_vids.get(*ci) { out.insert(v); }
-            }
-            Expr::Ident(_) if let Some(ExprRes::Global(gid)) = self.expr_res.get(&id) => {
-                out.insert(super::safety::globals::global_owner(gid.0));
-            }
+            Expr::Ident(_) if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) => if let Some(&v) = sc.cap_vids.get(*ci) { out.insert(v); },
+            Expr::Ident(_) if let Some(ExprRes::Global(gid)) = self.expr_res.get(&id) => { out.insert(super::safety::globals::global_owner(gid.0)); }
             Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => {
                 self.pointer_roots(arena, id, sum, sc, st, out);
                 if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, *base, sum, sc, st, out); }
@@ -66,9 +57,7 @@ impl Checker<'_> {
             }
             Expr::Deref(inner) => self.collect_deref_owners(arena, *inner, sum, sc, st, out),
             Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_) | Expr::IfExpr { .. }
-            | Expr::MatchExpr { .. } | Expr::Catch { .. } | Expr::Trust { .. } | Expr::Coalesce { .. } => {
-                out.extend(self.expr_owners(arena, id, sum, sc, st).0);
-            }
+            | Expr::MatchExpr { .. } | Expr::Catch { .. } | Expr::Trust { .. } | Expr::Coalesce { .. } => out.extend(self.expr_owners(arena, id, sum, sc, st).0),
             Expr::Cast { inner, .. } | Expr::AddrOf(inner) | Expr::Try(inner) => self.collect_place_owners(arena, *inner, sum, sc, st, out),
             _ => {}
         }
@@ -108,14 +97,30 @@ impl Checker<'_> {
         }
     }
 
-    fn collect_place_arena(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
-        match arena.get_expr(id).0 {
-            Expr::Ident(n) if self.is_local_expr(id) => if let Some(v) = sc.lookup(n) && let Some(bs) = st.arena_borrows.get(&v) { out.extend(bs.iter().copied()); },
-            Expr::Ident(_) if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) => {
-                if let Some(v) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) && let Some(bs) = st.arena_borrows.get(&v) { out.extend(bs.iter().copied()); }
+    fn collect_place_arena(&self, arena: &Arena, mut id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
+        loop {
+            match arena.get_expr(id).0 {
+                Expr::Ident(n) if self.is_local_expr(id) => { if let Some(v) = sc.lookup(n) { self.collect_vid_arena(v, sc, st, out, &mut FxSet::default()); } return; }
+                Expr::Ident(_) if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) => {
+                    if let Some(v) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) { self.collect_vid_arena(v, sc, st, out, &mut FxSet::default()); }
+                    return;
+                }
+                Expr::Field { base: b, .. } | Expr::Index { base: b, .. } | Expr::Slice { base: b, .. } | Expr::Deref(b) | Expr::Cast { inner: b, .. } | Expr::AddrOf(b) | Expr::Try(b) => id = *b,
+                _ => { out.extend(self.expr_owners(arena, id, sum, sc, st).1); return; }
             }
-            Expr::Field { base: b, .. } | Expr::Index { base: b, .. } | Expr::Slice { base: b, .. } | Expr::Deref(b) | Expr::Cast { inner: b, .. } | Expr::AddrOf(b) | Expr::Try(b) => self.collect_place_arena(arena, *b, sum, sc, st, out),
-            _ => out.extend(self.expr_owners(arena, id, sum, sc, st).1),
+        }
+    }
+
+    fn collect_vid_arena(&self, v: VarId, sc: &SCtx, st: &State, out: &mut FxSet<VarId>, seen: &mut FxSet<VarId>) {
+        if !seen.insert(v) { return; }
+        if let Some(bs) = st.arena_borrows.get(&v) { out.extend(bs.iter().copied()); }
+        let vt = sc.var_ty(v);
+        if vt == NO_TY || !matches!(self.types.get(vt), Ty::Ptr { .. }) { return; }
+        if let Some(bs) = st.borrows.get(&v) {
+            for &o in bs { if !st.inherited.contains(&(v, o)) { self.collect_vid_arena(o, sc, st, out, seen); } }
+        }
+        for &(src, _, own, _) in &st.pointers {
+            if src == v && !st.inherited.contains(&(v, own)) { self.collect_vid_arena(own, sc, st, out, seen); }
         }
     }
 
@@ -240,6 +245,7 @@ impl Checker<'_> {
                     if self.is_send_expr_ty(id) { return; }
                     if let Some(ExprRes::IfaceCall { recv, iface, method }) = res {
                         self.collect_place_owners(arena, *recv, sum, sc, st, &mut out.0);
+                        self.collect_place_arena(arena, *recv, sum, sc, st, &mut out.1);
                         super::safety::globals::push_global_owners(sum.globals.iface_ret_mask(*iface, *method), &mut out.0);
                     } else if self.is_ty(*callee, |t| matches!(t, Ty::Closure { .. }) | matches!(t, Ty::FnPtr { .. })) && self.is_escape_expr_ty(id) {
                         if self.is_ty(*callee, |t| matches!(t, Ty::Closure { .. })) { self.collect_owners(arena, *callee, sum, sc, st, out); }
@@ -301,12 +307,16 @@ impl Checker<'_> {
         if let Some(r) = recv {
             if fm & 1 != 0 {
                 if self.is_uninit_method(func, "take") || self.is_uninit_method(func, "take_live") || self.is_cell_method(func, "get") || self.is_cell_method(func, "replace") || self.pure_cursor_recv(arena, r, func, sum, sc) { self.collect_owners(arena, r, sum, sc, st, out); }
-                else if self.is_ty(r, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, r, sum, sc, st, &mut out.0); }
-                else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
+                else {
+                    if self.is_ty(r, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, r, sum, sc, st, &mut out.0); }
+                    else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
+                    self.collect_place_arena(arena, r, sum, sc, st, &mut out.1);
+                }
             }
             if fa & 1 != 0 {
                 if self.is_ty(r, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, r, sum, sc, st, &mut out.1); }
                 else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.1); }
+                self.collect_place_arena(arena, r, sum, sc, st, &mut out.1);
             }
         }
         for (ai, a) in args.iter().enumerate() {
@@ -337,17 +347,14 @@ impl Checker<'_> {
     }
 
     pub(super) fn peel_place_segs(&self, arena: &Arena, mut cur: ExprId, allow_cast: bool) -> (ExprId, Vec<String>, bool) {
-        let mut segs = Vec::new();
-        let mut dynamic = false;
+        let (mut segs, mut dynamic) = (Vec::new(), false);
         while !matches!(self.expr_res.get(&cur), Some(ExprRes::SelfField(..) | ExprRes::Global(..) | ExprRes::WithField(..))) {
             match arena.get_expr(cur).0 {
                 Expr::Field { base, name } => { segs.push(format!(".{name}")); cur = *base; }
                 Expr::Index { base, idx, .. } => {
-                    if let Expr::Int(k) = arena.get_expr(*idx).0 { segs.push(format!("[{k}]")); }
-                    else { segs.clear(); dynamic = true; }
+                    if let Expr::Int(k) = arena.get_expr(*idx).0 { segs.push(format!("[{k}]")); } else { segs.clear(); dynamic = true; }
                     cur = *base;
                 }
-                // (*p).field and p.field denote the same place.
                 Expr::Deref(inner) if !allow_cast && !segs.is_empty() => cur = *inner,
                 Expr::Cast { inner, .. } if allow_cast => cur = *inner,
                 _ => break,
@@ -358,8 +365,7 @@ impl Checker<'_> {
 
     pub(super) fn join_segs(mut segs: Vec<String>, head: Option<&str>) -> String {
         if let Some(h) = head { segs.push(format!(".{h}")); }
-        segs.reverse();
-        segs.concat()
+        segs.reverse(); segs.concat()
     }
 
     pub(super) fn collect_place_keys(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, out: &mut Vec<(String, String, String)>) {
@@ -381,9 +387,7 @@ impl Checker<'_> {
                 if let Some(vid) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) {
                     out.push((format!("#{vid}"), sc.name_of(vid).to_string(), path));
                     push_borrows(vid, out);
-                } else {
-                    out.push((wn.clone(), wn.clone(), path));
-                }
+                } else { out.push((wn.clone(), wn.clone(), path)); }
                 return;
             }
             _ => {}
@@ -414,7 +418,7 @@ impl Checker<'_> {
     pub(super) fn push_keys(&self, arena: &Arena, id: ExprId, is_mut: bool, sc: &SCtx, st: &State, out: &mut Vec<PlaceBorrow>) {
         let mut ks = Vec::new();
         self.collect_place_keys(arena, id, sc, st, &mut ks);
-        for (rk, dn, p) in ks { out.push((rk, dn, p, is_mut.into())); }
+        out.extend(ks.into_iter().map(|(rk, dn, p)| (rk, dn, p, is_mut.into())));
     }
 
     pub(super) fn call_param_type(&self, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> Option<TyId> {
@@ -427,11 +431,7 @@ impl Checker<'_> {
             Some(ExprRes::PushFStr { .. }) => None,
             _ => {
                 let ct = self.expr_ty[callee.0 as usize];
-                if ct == NO_TY { return None; }
-                match self.types.get(ct) {
-                    Ty::FnPtr { params, .. } | Ty::Closure { params, .. } => params.get(pi).copied(),
-                    _ => None,
-                }
+                (ct != NO_TY).then(|| match self.types.get(ct) { Ty::FnPtr { params, .. } | Ty::Closure { params, .. } => params.get(pi).copied(), _ => None }).flatten()
             }
         }
     }

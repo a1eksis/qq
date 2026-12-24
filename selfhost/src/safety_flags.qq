@@ -97,7 +97,7 @@ init(sm *Sema) bool uses alloc:
   if ((k in K_PTR,K_SLICE) && !t.flag) || (k in K_IFACE,K_BYTES,K_CLOSURE): b |= MUT | EXTERNAL
   elif (k in K_PTR,K_SLICE) && t.flag && has_interior_mut(sm, t.a): b |= EXTERNAL
   if k == K_PTR || k == K_IFACE || k == K_FNPTR || k == K_CLOSURE: b |= NONNULL
-  if lambda.is_send_container(sm, i) { b |= SEND; hc = true }
+  if lambda.is_send_container(sm, i) || (k == K_STRUCT && is_cell_struct(sm, t.a)) { b |= SEND; hc = true }
   if k == K_ARRAY: b |= 64
   sm.ty_flags.push(b)
  hc
@@ -184,6 +184,41 @@ propagate(sm *Sema, owning, has_ar, non_copy *Vec<byte>) uses alloc:
    b = sm.ty_flags[ty]
    if !uninit && (b & OWN) != 0: owning[i] = 1
    if (b & ARENA) != 0: has_ar[i] = 1
+
+pkg is_view_free_ty(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
+ if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return true
+ seen.push(ty); t = sm.tys[ty]; k = t.kind
+ if k == K_PTR || k == K_SLICE || k == K_BYTES || k == K_IFACE || k == K_STR || k == K_CLOSURE: return false
+ if k == K_OPT || k == K_ARRAY: return is_view_free_ty(sm, t.a, seen)
+ if k == K_STRUCT:
+  if erased.signature(sm, ty) != NO: return true
+  vb = sm.vec_buf_elem(ty); if vb == NO: vb = box_elem(sm, ty)
+  if vb != NO: return is_view_free_ty(sm, vb, seen)
+  if lambda.is_send_container(sm, ty):
+   si0 = sm.structs[t.a]
+   for i..si0.orig_n { if !is_view_free_ty(sm, sm.tids[si0.orig_s + i], seen): return false }
+   return true
+  si = sm.structs[t.a]; sn = safety_util.std_short_name(sm.ctx, si.module)
+  if (sn == "map" && si.name == "U64Map") || (sn == "mem" && si.name == "Arena"): return true
+  if sn == "map" && si.name == "StrMap": return false
+  if si.is_mono && si.orig_name == "Map" && safety_util.std_short_name(sm.ctx, si.orig_mod) == "map":
+   for i..si.orig_n { if !is_view_free_ty(sm, sm.tids[si.orig_s + i], seen): return false }
+   return true
+  for i..si.f_n { if !is_view_free_ty(sm, sm.sfields[si.f_s + i].ty, seen): return false }
+  return true
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n:
+   vi = sm.evars[ei.v_s + i]
+   for j..vi.f_n { if !is_view_free_ty(sm, sm.vfields[vi.f_s + j].ty, seen): return false }
+ true
+
+pkg is_view_free_ty0(sm *Sema, ty uint) bool uses alloc:
+ if ty == NO || ty == T_ERR: return true
+ k = sm.tys[ty].kind
+ if k <= K_FLOAT || k == K_FNPTR: return true
+ if k <= K_SLICE || k == K_IFACE || k == K_CLOSURE: return false
+ use seen = vec.new<uint>(); is_view_free_ty(sm, ty, &seen)
 
 pkg fnptr_uses_state(sm *Sema, ty uint) bool:
  if sm.globals.len == 0 || ty >= sm.tys.len: return false

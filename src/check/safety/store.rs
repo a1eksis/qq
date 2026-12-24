@@ -77,14 +77,7 @@ impl Checker<'_> {
 
     /// Resolve all local `VarId`s whose memory can be written through an indirect target
     /// (`*p`, `p.f`, `sl[i]`, `v.as_slice()[i]`, `**pp`), plus whether a deref reaches a param/global.
-    pub(in super::super) fn indirect_store_targets(
-        &self,
-        arena: &Arena,
-        target: ExprId,
-        sum: &SafetySummaries,
-        sc: &SCtx,
-        st: &State,
-    ) -> (Vec<VarId>, Option<&'static str>) {
+    fn indirect_store_chain(&self, arena: &Arena, target: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> (Vec<VarId>, Vec<VarId>, Option<&'static str>) {
         let mut steps = Vec::new();
         let mut cur = target;
         loop {
@@ -110,7 +103,7 @@ impl Checker<'_> {
                 _ => break,
             }
         }
-        if steps.is_empty() { return (Vec::new(), None); }
+        if steps.is_empty() { return (Vec::new(), Vec::new(), None); }
         steps.reverse();
         let mut cur_vids: Vec<VarId> = Vec::new();
         let mut esc_kind: Option<&'static str> = None;
@@ -132,6 +125,7 @@ impl Checker<'_> {
                 if !gs.is_empty() { esc_kind = Some("global variable"); }
             }
         }
+        let mut chain = Vec::new();
         for step in steps {
             let mut next = FxSet::default();
             for &v in &cur_vids {
@@ -154,16 +148,29 @@ impl Checker<'_> {
                     }
                 }
             }
+            chain.extend(cur_vids.iter().copied());
             cur_vids.clear();
             cur_vids.extend(next);
         }
-        (cur_vids, esc_kind)
+        (cur_vids, chain, esc_kind)
+    }
+
+    pub(in super::super) fn indirect_store_targets(&self, arena: &Arena, target: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> (Vec<VarId>, Option<&'static str>) {
+        let (tgts, _, esc) = self.indirect_store_chain(arena, target, sum, sc, st);
+        (tgts, esc)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn store_indirect_owners(&self, arena: &Arena, target: ExprId, dst: Option<VarId>, sum: &SafetySummaries, sc: &SCtx, st: &mut State, own: &OwnerPair) {
         if own.0.is_empty() && own.1.is_empty() { return; }
-        for v in self.indirect_store_targets(arena, target, sum, sc, st).0 { if Some(v) != dst { Self::add_owners_other(st, v, own, None); } }
+        let (tgts, chain, _) = self.indirect_store_chain(arena, target, sum, sc, st);
+        for &v in &tgts { if Some(v) != dst { Self::add_owners_other(st, v, own, None); } }
+        if !own.1.is_empty() {
+            for v in chain {
+                if Some(v) == dst || tgts.contains(&v) || sc.params.contains_key(&v) { continue; }
+                for &o in &own.1 { if o != v { st.arena_borrows.entry(v).or_default().insert(o); } }
+            }
+        }
     }
 
     // Replacing a string in a flat record cannot mutate its backing buffer.
@@ -249,15 +256,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn taint_assign_escape(
-        &mut self,
-        arena: &Arena,
-        target: ExprId,
-        value: ExprId,
-        sum: &SafetySummaries,
-        sc: &mut SCtx,
-        st: &mut State,
-    ) {
+    pub(in super::super) fn taint_assign_escape(&mut self, arena: &Arena, target: ExprId, value: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         if self.is_escape_expr_ty(target)
             && let Some(kind) = self.escape_store_target(arena, target, sum, sc, st, false)
         {

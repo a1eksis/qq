@@ -100,21 +100,18 @@ main() {}
 #[test]
 fn cell_capability_move_only_borrows_and_escapes() {
     let dir = TempDir::new("cell_safety");
-    // Positive: 0-trust interior mutability, owning Vec return via into_inner, const *uint swap, freestanding.
+    // Positive: 0-trust interior mutability, owning Vec return via into_inner, freestanding.
     accepts(&dir, "cell_safe_patterns", "\
 import std/cell; import std/par; import std/vec
 const G=42
 make_vec() vec.Vec<uint> uses alloc { c=cell.new(vec.new<uint>()); c.set(vec.new<uint>()); cell.into_inner(c) }
 swap_vecs(a,b const *cell.Cell<vec.Vec<uint>>) uses alloc: a.swap(b)
-swap_crefs(a,b const *cell.Cell<const *uint>): a.swap(b)
 work(c cell.Cell<uint>) uint: c.get()
 main() uses alloc sync panic:
  v=make_vec(); _=v
  c1=cell.new(vec.new<uint>()); c2=cell.new(vec.new<uint>())
  r1 const *cell.Cell<vec.Vec<uint>>=&c1; r2 const *cell.Cell<vec.Vec<uint>>=&c2
  swap_vecs(r1,r2); old=r1.replace(vec.new<uint>()); _=old
- a=1; b=2; p1=cell.new<const *uint>(&a); p2=cell.new<const *uint>(&b)
- rp1 const *cell.Cell<const *uint>=&p1; swap_crefs(rp1,&p2); _=*rp1.get()
  f=par.go(work,cell.new(7 as uint)) !thread { trap() }; _=f.join()
 ");
 
@@ -139,26 +136,27 @@ main() uses alloc sync { th=par.go_void(w,cell.new(Win{_tb=os.ThreadBound{}})) !
 ", "E134");
     rejects(&dir, "cell_ptr_not_send", "import std/cell; import std/sync\nmain() uses alloc sync panic { c=sync.chan<cell.Cell<*uint>>(2); c.close() }\n", "E134");
 
-    // Escape safety through const *Cell<T> (E122).
-    rejects(&dir, "cell_escape_mut_ptr", "import std/cell\nstore_loc(c const *cell.Cell<*uint>) { y=1; c.set(&y) }\nmain() { x=0; c=cell.new<*uint>(&x); store_loc(&c) }\n", "E122");
-    rejects(&dir, "cell_escape_const_ptr", "import std/cell\nstore_loc(c const *cell.Cell<const *uint>) { y=1; c.set(&y) }\nmain() { x=0; c=cell.new<const *uint>(&x); store_loc(&c) }\n", "E122");
+    // View-free element constraint on Cell<T> (E134): pointers, views, and structs containing them are rejected.
+    rejects(&dir, "cell_escape_mut_ptr", "import std/cell\nstore_loc(c const *cell.Cell<*uint>) { y=1; c.set(&y) }\nmain() { x=0; c=cell.new<*uint>(&x); store_loc(&c) }\n", "E134");
+    rejects(&dir, "cell_escape_const_ptr", "import std/cell\nstore_loc(c const *cell.Cell<const *uint>) { y=1; c.set(&y) }\nmain() { x=0; c=cell.new<const *uint>(&x); store_loc(&c) }\n", "E134");
     rejects(&dir, "cell_escape_helper", "\
 import std/cell
 put(c const *cell.Cell<const *uint>,p const *uint): c.set(p)
 bad(c const *cell.Cell<const *uint>) { y=1; put(c,&y) }
 main() { x=0; c=cell.new<const *uint>(&x); bad(&c) }
-", "E122");
+", "E134");
     rejects(&dir, "cell_escape_swap", "\
 import std/cell
 bad(dst const *cell.Cell<const *uint>) { y=1; tmp=cell.new<const *uint>(&y); tmp.swap(dst) }
 main() { x=0; c=cell.new<const *uint>(&x); bad(&c) }
-", "E122");
-    rejects(&dir, "cell_escape_into_inner", "import std/cell\nbad() *uint { x=1; c=cell.new<*uint>(&x); cell.into_inner(c) }\nmain() { _=bad() }\n", "E122");
-
-    // Const protection on Cell<*uint> and mixed structs (E114).
-    rejects(&dir, "cell_const_get_mut_ptr", "import std/cell\nbad(c const *cell.Cell<*uint>) *uint: c.get()\nmain() { x=1; c=cell.new<*uint>(&x); _=bad(&c) }\n", "E114");
-    rejects(&dir, "cell_const_replace_mut_ptr", "import std/cell\nbad(c const *cell.Cell<*uint>,p *uint) *uint: c.replace(p)\nmain() { x=1; y=2; c=cell.new<*uint>(&x); _=bad(&c,&y) }\n", "E114");
-    rejects(&dir, "cell_const_swap_mut_ptr", "import std/cell\nbad(c const *cell.Cell<*uint>,d *cell.Cell<*uint>) { c.swap(d) }\nmain() { x=1; y=2; c=cell.new<*uint>(&x); d=cell.new<*uint>(&y); bad(&c,&d) }\n", "E114");
+", "E134");
+    rejects(&dir, "cell_escape_into_inner", "import std/cell\nbad() *uint { x=1; c=cell.new<*uint>(&x); cell.into_inner(c) }\nmain() { _=bad() }\n", "E134");
+    rejects(&dir, "cell_const_get_mut_ptr", "import std/cell\nbad(c const *cell.Cell<*uint>) *uint: c.get()\nmain() { x=1; c=cell.new<*uint>(&x); _=bad(&c) }\n", "E134");
+    rejects(&dir, "cell_const_replace_mut_ptr", "import std/cell\nbad(c const *cell.Cell<*uint>,p *uint) *uint: c.replace(p)\nmain() { x=1; y=2; c=cell.new<*uint>(&x); _=bad(&c,&y) }\n", "E134");
+    rejects(&dir, "cell_const_swap_mut_ptr", "import std/cell\nbad(c const *cell.Cell<*uint>,d *cell.Cell<*uint>) { c.swap(d) }\nmain() { x=1; y=2; c=cell.new<*uint>(&x); d=cell.new<*uint>(&y); bad(&c,&d) }\n", "E134");
+    rejects(&dir, "cell_view_str", "import std/cell\nmain() { c=cell.new<str>(\"a\"); _=c.get() }\n", "E134");
+    rejects(&dir, "cell_view_slice", "import std/cell\nmain() { a=[1,2]; c=cell.new<const []uint>(a[..]); _=c.get().len }\n", "E134");
+    rejects(&dir, "cell_view_struct", "import std/cell\nstruct W: s str\nmain() { c=cell.new<W>(W{s=\"a\"}); _=c.get().s.len }\n", "E134");
     rejects(&dir, "mixed_plain_write", "\
 import std/cell
 struct Mixed: plain uint, c cell.Cell<uint>
@@ -167,9 +165,9 @@ use_c(m const *Mixed): m.bad()
 main() { m=Mixed{plain=0 c=cell.new(0 as uint)}; use_c(&m) }
 ", "E114");
 
-    // Borrow invalidation precision (E130).
-    rejects(&dir, "cell_borrow_inval", "import std/cell\nmain() { x=1; c=cell.new<*uint>(&x); p=c.get(); x=2; _=*p }\n", "E130");
-    rejects(&dir, "cell_set_through_const_inval", "import std/cell\nmain() { x=1; y=2; c=cell.new<*uint>(&x); r const *cell.Cell<*uint>=&c; r.set(&y); p=c.get(); y=3; _=*p }\n", "E130");
+    // View-free check catches pointer cells before borrow invalidation (E134).
+    rejects(&dir, "cell_borrow_inval", "import std/cell\nmain() { x=1; c=cell.new<*uint>(&x); p=c.get(); x=2; _=*p }\n", "E134");
+    rejects(&dir, "cell_set_through_const_inval", "import std/cell\nmain() { x=1; y=2; c=cell.new<*uint>(&x); r const *cell.Cell<*uint>=&c; r.set(&y); p=c.get(); y=3; _=*p }\n", "E134");
 }
 
 #[test]

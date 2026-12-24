@@ -342,7 +342,12 @@ impl Checker<'_> {
             st.borrows.entry(vid).or_default().insert(root);
         }
         let Some(roots) = st.borrows.get(&vid) else { return };
-        if st.arena_borrows.contains_key(&vid) { return; }
+        if st.arena_borrows.contains_key(&vid) {
+            for &root in roots {
+                if self.view_slot(arena, value, root, sum, sc, st) == Some(cursor::VIEW) { st.fields.insert((vid, root), cursor::VIEW); }
+            }
+            return;
+        }
         // For a direct pointer the mask marks the field it names. A join intersects these proofs.
         if roots.len() == 1 && let Expr::AddrOf(field) = arena.get_expr(value).0
             && let Some(ExprRes::FieldAccess(_, slot)) = self.expr_res.get(field) && *slot < 64

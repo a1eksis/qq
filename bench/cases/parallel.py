@@ -498,18 +498,22 @@ run() uint:
 run() uint { c=cell.new(1 as uint); c._val }""", "err:E105"),
     _check("cell_const_escape_err", """import std/cell
 store_loc(c const *cell.Cell<const *uint>) { y=1; c.set(&y) }
-run() { x=0; c=cell.new<const *uint>(&x); store_loc(&c) }""", "err:E122"),
+run() { x=0; c=cell.new<const *uint>(&x); store_loc(&c) }""", "err:E134", allow_extra=("E122",)),
     _check("cell_const_swap_escape_err", """import std/cell
 bad(dst const *cell.Cell<const *uint>) { y=1; tmp=cell.new<const *uint>(&y); tmp.swap(dst) }
-run() { x=0; c=cell.new<const *uint>(&x); bad(&c) }""", "err:E122"),
+run() { x=0; c=cell.new<const *uint>(&x); bad(&c) }""", "err:E134", allow_extra=("E122",)),
     _check("cell_const_get_mut_err", """import std/cell
 bad(c const *cell.Cell<*uint>) *uint: c.get()
-run() { x=1; c=cell.new<*uint>(&x); _=bad(&c) }""", "err:E114"),
+run() { x=1; c=cell.new<*uint>(&x); _=bad(&c) }""", "err:E134", allow_extra=("E114",)),
     _check("cell_const_swap_mut_err", """import std/cell
 bad(c const *cell.Cell<*uint>,d *cell.Cell<*uint>) { c.swap(d) }
-run() { x=1; y=2; c=cell.new<*uint>(&x); d=cell.new<*uint>(&y); bad(&c,&d) }""", "err:E114"),
+run() { x=1; y=2; c=cell.new<*uint>(&x); d=cell.new<*uint>(&y); bad(&c,&d) }""", "err:E134", allow_extra=("E114",)),
     _check("cell_borrow_inval_err", """import std/cell
-run() { x=1; y=2; c=cell.new<*uint>(&x); r const *cell.Cell<*uint>=&c; r.set(&y); p=c.get(); y=3; _=*p }""", "err:E130"),
+run() { x=1; y=2; c=cell.new<*uint>(&x); r const *cell.Cell<*uint>=&c; r.set(&y); p=c.get(); y=3; _=*p }""", "err:E134", allow_extra=("E130",)),
+    _check("cell_view_str_err", """import std/cell
+run() { c=cell.new<str>("a"); _=c.get() }""", "err:E134"),
+    _check("cell_view_slice_err", """import std/cell
+run() { a=[1,2]; c=cell.new<const []uint>(a[..]); _=c.get().len }""", "err:E134"),
     _check("cell_synccell_ctor_mem_err", """import std/cell
 run() { _=cell.sync_cell(1 as uint) }""", "err:E105"),
     _check("cell_synccell_empty_mem_err", """import std/cell

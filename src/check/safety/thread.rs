@@ -1,6 +1,32 @@
 //! E134 at SDK boundaries. Send also informs cleanup and does not imply shared access.
 use super::*;
 
+pub(in super::super) fn is_view_free_ty(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+    if ty == NO_TY || seen.contains(&ty) { return true; }
+    seen.push(ty);
+    match *types.get(ty) {
+        Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes | Ty::Iface(_) | Ty::Str | Ty::Closure { .. } => false,
+        Ty::Opt(i) | Ty::Array { inner: i, .. } => is_view_free_ty(types, m, i, seen),
+        Ty::Struct(sid) => {
+            if types.erased_signature(ty).is_some() { return true; }
+            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) { return is_view_free_ty(types, m, et, seen); }
+            if let Some(et) = box_elem(types, m, ty) { return is_view_free_ty(types, m, et, seen); }
+            if let Some((_, args)) = send_container_args(types, m, ty) { return args.iter().all(|&et| is_view_free_ty(types, m, et, seen)); }
+            let s = &types.structs[sid.0 as usize];
+            if let Some(mn) = std_short_name(m, s.module) {
+                if mn == "map" && s.name == "U64Map" || mn == "mem" && s.name == "Arena" { return true; }
+                if mn == "map" && s.name == "StrMap" { return false; }
+                if let Some((om, on, args)) = &s.generic_origin && std_short_name(m, *om) == Some("map") && on == "Map" {
+                    return args.iter().all(|&et| is_view_free_ty(types, m, et, seen));
+                }
+            }
+            s.fields.iter().all(|f| is_view_free_ty(types, m, f.ty, seen))
+        }
+        Ty::Enum(eid) => types.enums[eid.0 as usize].variants.iter().all(|v| v.fields.iter().all(|(_, ft, _)| is_view_free_ty(types, m, *ft, seen))),
+        _ => true,
+    }
+}
+
 impl Checker<'_> {
     pub(in super::super) fn check_chan_send(&mut self, ty: TyId, span: Span, sc: &mut SCtx) {
         if sc.in_trust || sc.fn_has_mem || sc.skip_send { return; }
@@ -67,7 +93,14 @@ impl Checker<'_> {
         if matches!(self.types.get(ty), Ty::Struct(_)) && let Some((_, _, elem)) = self.vec_buf_elem(ty) {
             return self.thread_error(elem, mode, seen);
         }
-        if shared && matches!(*self.types.get(ty), Ty::Struct(sid) if is_no_sync_struct(&self.types, mm, sid) || is_cell_struct(&self.types, mm, sid)) {
+        if let Ty::Struct(sid) = *self.types.get(ty) && let Some(elem) = cell_generic_elem(&self.types, mm, sid, "Cell") {
+            if !is_view_free_ty(&self.types, mm, elem, &mut Vec::new()) {
+                return Some(format!("'Cell<{}>' requires a view-free element type (cannot hold borrowed views or pointers)", self.diagnostic_type(elem)));
+            }
+            if shared { return Some(sync_error()); }
+            return self.thread_error(elem, mode, seen);
+        }
+        if shared && matches!(*self.types.get(ty), Ty::Struct(sid) if is_no_sync_struct(&self.types, mm, sid)) {
             return Some(sync_error());
         }
         if shared && self.explicit_close(ty) { return Some(sync_error()); }

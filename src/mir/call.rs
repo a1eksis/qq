@@ -210,7 +210,9 @@ impl Lowerer<'_> {
         let out_slot = self.alloc_slot(8, 8);
         let out_len_ptr = self.stack_addr(out_slot);
         let p = self.new_local();
-        self.emit(Inst::Runtime { dst: Some(p), func, args: vec![nptr, nlen, out_len_ptr] });
+        let mut values = vec![nptr, nlen, out_len_ptr];
+        if func == RuntimeFn::ReadDir { values.push(if args.len() == 2 { self.arg_scalar(args, 1)? } else { self.const_u64(u64::MAX) }); }
+        self.emit(Inst::Runtime { dst: Some(p), func, args: values });
         let dst = self.zero_slot(ret_ty);
         let (some_bb, done_bb) = (self.new_block(), self.new_block());
         self.branch(p, some_bb, done_bb);
@@ -233,10 +235,7 @@ impl Lowerer<'_> {
             let (ptr, len) = self.lower_slice_parts(a.value, self.c.ty_of(a.value));
             if self.terminated { return None; }
             out.extend([ptr, len]);
-        } else {
-            out.push(self.const_u64(0));
-            out.push(self.const_u64(0));
-        }
+        } else { out.extend([self.const_u64(0); 2]); }
         Some(())
     }
 
@@ -255,9 +254,10 @@ impl Lowerer<'_> {
                 else { rt_args.push(self.arg_scalar(args, 0)?); rt_args.push(self.const_u64(0)); }
                 rt_args.push(self.arg_scalar(args, 1)?);
             }
-            RuntimeFn::Rename => {
-                self.push_rt_str(args, 0, &mut rt_args)?;
-                self.push_rt_str(args, 1, &mut rt_args)?;
+            RuntimeFn::Rename | RuntimeFn::FsAt => {
+                let first = if rf == RuntimeFn::FsAt { 2 } else { 0 };
+                for i in 0..first { rt_args.push(self.arg_scalar(args, i)?); }
+                for i in first..first + 2 { self.push_rt_str(args, i, &mut rt_args)?; }
             }
             RuntimeFn::TcpListen => {
                 self.push_rt_str(args, 0, &mut rt_args)?;

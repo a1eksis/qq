@@ -1,6 +1,6 @@
 /// Zero-libc static `aarch64-linux` (`svc #0`) runtime thunks, `_start`, and ELF64/raw linkers.
 
-import a64_asm.*; import a64_rt.*; import ast.*
+import a64_asm.*; import a64_rt.*; import ast.*; import a64_fs_at
 import std/bytes
 import linux_abi.*
 
@@ -24,7 +24,7 @@ emit_write_tag(a *Asm, fmt_pos, fend, tag8, lead uint) uses alloc:
  emit_write_tag_prep(a, fmt_pos, fend, tag8, lead); svc(a, SYS_WRITE)
 
 /// Emits used zero-libc Linux AArch64 runtime thunks; returns `ok=false` on unsupported ops.
-emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap bool, ro *Buf) LinuxRtOut uses alloc mem:
+emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at bool, ro *Buf) LinuxRtOut uses alloc mem:
  if (used & 1) != 0: return _rt_err(_UNSUPPORTED)
  argc_off = align_up(glob_sz, 16)
  need_hs = has_rt(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
@@ -68,6 +68,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
   rpos[RT_FILE_SYNC] = a.pos(); full = a.reserve()
   _ = _emit_sys_leaf(a, SYS_FDATASYNC); a.patch_cbz_here(full, 1); _ = _emit_sys_leaf(a, SYS_FSYNC)
  if has_rt(used, RT_TRUNCATE): rpos[RT_TRUNCATE] = _emit_sys_leaf(a, SYS_FTRUNCATE)
+ if need_fs_at: rpos[RT_FS_AT] = a64_fs_at.emit_linux(a)
  if has_rt(used, RT_SEEK): rpos[RT_SEEK] = _emit_sys_leaf(a, SYS_LSEEK)
  if has_rt(used, RT_PREAD): rpos[RT_PREAD] = _emit_sys_leaf(a, SYS_PREAD64)
  if has_rt(used, RT_PWRITE): rpos[RT_PWRITE] = _emit_sys_leaf(a, SYS_PWRITE64)

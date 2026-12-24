@@ -344,7 +344,7 @@ impl Checker<'_> {
             "file_sync" => Builtin::Rt(R::FileSync), "seek_fd" => Builtin::Rt(R::SeekFd),
             "pread_fd" => Builtin::Rt(R::PreadFd), "pwrite_fd" => Builtin::Rt(R::PwriteFd), "file_stat" | "path_stat" => Builtin::Rt(R::Stat),
             "remove_file" => Builtin::Rt(R::RemoveFile), "mkdir" => Builtin::Rt(R::Mkdir), "chmod_exec" => Builtin::Rt(R::ChmodExec),
-            "sys_path_kind" => Builtin::Rt(R::PathKind), "sys_read_dir" => Builtin::ReadDir, "sys_rename" => Builtin::Rt(R::Rename),
+            "sys_fs_at" => Builtin::Rt(R::FsAt), "sys_path_kind" => Builtin::Rt(R::PathKind), "sys_read_dir" => Builtin::ReadDir, "sys_rename" => Builtin::Rt(R::Rename),
             "sys_rmdir" => Builtin::Rt(R::RemoveDir), "sys_realpath" => Builtin::RealPath, "sys_getpid" => Builtin::Rt(R::GetPid),
             "args_len" => Builtin::Rt(R::ArgsLen), "arg" => Builtin::Arg, "run_proc" => Builtin::Rt(R::RunProc),
             "getenv" => Builtin::Getenv, "clock_ns" => Builtin::Rt(R::ClockNs), "exit" => Builtin::Rt(R::Exit),

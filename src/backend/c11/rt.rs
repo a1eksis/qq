@@ -85,6 +85,7 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
         PollFds => "qq_poll",
         PathKind => "qq_path_kind",
         ReadDir => "qq_read_dir",
+        FsAt => "qq_fs_at",
         Rename => "qq_rename",
         RemoveDir => "qq_rmdir",
         RealPath => "qq_realpath",
@@ -149,9 +150,20 @@ pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
         (u.has(Mkdir), "static uint64_t qq_mkdir(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); int64_t rc = 0; if (*r) { for (char *q = r + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(r, 0700); *q = '/'; } } if (mkdir(r, 0700) != 0 && errno != EEXIST) rc = -1; free(r); return (uint64_t)rc; }\n"),
         (u.has(ChmodExec), super::rt_proc::C11_CHMOD_EXEC),
         (u.has(PathKind), "static uint64_t qq_path_kind(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); struct stat st; int rc = lstat(r, &st); free(r); if (rc != 0) return UINT64_MAX; return S_ISREG(st.st_mode) ? 1ULL : S_ISDIR(st.st_mode) ? 2ULL : S_ISLNK(st.st_mode) ? 3ULL : 0ULL; }\n"),
-        (u.has(ReadDir), "static uint64_t qq_read_dir(uint64_t p, uint64_t n, uint64_t ol) {
- char *r=qq_cstr(p,n); DIR *d=opendir(r); free(r);
+        (u.has(FsAt), super::fs_at::C11_FS_AT),
+        (u.has(ReadDir), r#"static uint64_t qq_read_dir(uint64_t p, uint64_t n, uint64_t ol, uint64_t fd) {
  uint64_t len=0; if(ol) memcpy((void*)(uintptr_t)ol,&len,8);
+ DIR *d=NULL;
+ if(fd==UINT64_MAX){
+  if(n&&memchr((const void*)(uintptr_t)p,0,(size_t)n))return 0;
+  char *r=qq_cstr(p,n); d=opendir(r); free(r);
+ }
+#ifndef _WIN32
+ else if(fd<=INT32_MAX&&n==1&&*(const char*)(uintptr_t)p=='.'){
+  int h=openat((int)fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+  if(h>=0){d=fdopendir(h);if(!d)close(h);}
+ }
+#endif
  if(!d) return 0;
  size_t cap=64,used=0,count=0; char *buf=malloc(cap); if(!buf) goto bad;
  for(;;) {
@@ -175,7 +187,7 @@ pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
 bad:
  closedir(d); free(buf); return 0;
 }
-"),
+"#),
         (u.has(Rename), "static uint64_t qq_rename(uint64_t op, uint64_t on, uint64_t np, uint64_t nn) { char *a = qq_cstr(op, on), *b = qq_cstr(np, nn); int rc = rename(a, b); free(a); free(b); return (uint64_t)(int64_t)rc; }\n"),
         (u.has(RemoveDir), "static uint64_t qq_rmdir(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); int rc = rmdir(r); free(r); return (uint64_t)(int64_t)rc; }\n"),
         (u.has(RealPath), "static uint64_t qq_realpath(uint64_t p, uint64_t n, uint64_t ol) { char *r = qq_cstr(p, n); char *v = realpath(r, NULL); free(r); uint64_t len = v ? (uint64_t)strlen(v) : 0; if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return v ? (uint64_t)(uintptr_t)v : 0; }\n"),

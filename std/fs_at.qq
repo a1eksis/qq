@@ -1,0 +1,60 @@
+/// Descriptor-relative filesystem operations for paths without symlink traversal.
+
+// Probe returns 0 for POSIX handles, 2 for Windows identities and a negative value otherwise.
+pkg supported() bool uses io: sys_fs_at(-1,0,"","")==0
+pkg windows() bool uses io: sys_fs_at(-1,0,"","")==2
+
+// Only removal tolerates a missing ancestor. Never pass its -1 sentinel to a relative call.
+pkg open_dir(path str,create bool=false,missing_ok bool=false,exclude int= -1) int!io uses io:
+ path.len>0 else io
+ abs=path[0]=='/'
+ fd=sys_fs_at(-1,1,if abs: "/" else: ".","")
+ fd>=0 else io
+ if exclude>=0&&same_file(exclude,".",fd)!=0 { close(fd); fail io }
+ i=if abs: 1 else: 0
+ while i<path.len:
+  while i<path.len&&path[i]=='/': i++
+  start=i
+  while i<path.len&&path[i]!='/': i++
+  name=path[start..i]
+  if name.len>0&&name!=".":
+   // Resolve existing parents in order. Never cancel a preceding component lexically.
+   next=open_dir_at(fd,name)
+   if create&&next== -1:
+    _=mkdir_at(fd,name)
+    next=open_dir_at(fd,name)
+   close(fd)
+   if next<0:
+    if missing_ok&&next== -1: return -1
+    fail io
+   fd=next
+   if exclude>=0&&same_file(exclude,".",fd)!=0 { close(fd); fail io }
+ fd
+
+pkg parent(path str,missing_ok bool=false) (int,str)!io uses io:
+ path.len>0 else io
+ end=path.len
+ while end>1&&path[end-1]=='/': end--
+ sep=end
+ while sep>0&&path[sep-1]!='/': sep--
+ if sep==0: return (open_dir(".")?,path[..end])
+ if sep==1: return (open_dir("/")?,path[1..end])
+ (open_dir(path[..sep-1],false,missing_ok)?,path[sep..end])
+
+// Low byte selects the action. Higher bits carry a second descriptor or creation mode.
+pkg open_dir_at(fd int,name str) int uses io: sys_fs_at(fd,1,name,"")
+pkg open_file_at(fd int,name str) int uses io: sys_fs_at(fd,2,name,"")
+pkg kind_at(fd int,name str) int uses io: sys_fs_at(fd,7,name,"")
+pkg mkdir_at(fd int,name str) int uses io: sys_fs_at(fd,3,name,"")
+pkg unlink_at(fd int,name str) int uses io: sys_fs_at(fd,4,name,"")
+pkg rmdir_at(fd int,name str) int uses io: sys_fs_at(fd,5,name,"")
+pkg create_at(fd int,name str,mode uint) int uses io: sys_fs_at(fd,9|(mode<<8),name,"")
+pkg rename_at(fd int,old str,to int,new str) int uses io: sys_fs_at(fd,6|((to as uint)<<8),old,new)
+pkg same_file(fd int,name str,parent_fd int=0) int uses io: sys_fs_at(fd,8|((parent_fd as uint)<<8),name,"")
+pkg private_dir(fd int) bool uses io: sys_fs_at(fd,10,"","")==1
+pkg set_private_at(fd int,name str) int uses io: sys_fs_at(fd,11,name,"")
+pkg close(fd int) uses io { if fd>=0: _=close_fd(fd as uint) }
+// Returns the owned listing buffer from a pinned directory handle.
+pkg list_dir_fd(fd int) str!io uses io alloc:
+ fd>=0 else io
+ sys_read_dir(".",fd) else io

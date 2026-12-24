@@ -1,0 +1,174 @@
+/// Linux RV64 descriptor-relative operations for one path component at a time.
+import rv_common.*
+import linux_abi.*
+import rv64_rt: syscall
+
+// Two component buffers, two stat records and two saved words fit signed 12-bit offsets.
+_NAME = 16
+_OTHER = _NAME + 256
+_STAT = _OTHER + 256
+_SAVED = _STAT + 144
+_FRAME = _SAVED + 16
+
+_sp(a *Asm, reg, off uint) { a.li(T0, off); a.add(reg, SP, T0) }
+
+// Copy the name pointer and length from A2/A3 to A1.
+_component(a *Asm) uint:
+ p = a.pos()
+ a.mv(T0, A2); a.mv(T1, A3); a.addi(T2, T1, -1)
+ a.sltiu(T2, T2, 255); bad_len = a.b_fwd(BR_EQ, T2, ZERO)
+ a.add(T2, A1, T1); a.sb(ZERO, T2, 0); a.mv(T4, T1)
+ a.li(T3, 2); not_parent = a.b_fwd(BR_NE, T4, T3)
+ a.li(T3, 1); dir_open = a.b_fwd(BR_EQ, T5, T3)
+ a.lbu(T2, T0, 0); a.li(T3, '.' as uint); not_first_dot = a.b_fwd(BR_NE, T2, T3)
+ a.lbu(T2, T0, 1); not_second_dot = a.b_fwd(BR_NE, T2, T3)
+ a.li(T1, 1); a.ret()
+ a.patch_j_here(dir_open); a.patch_j_here(not_parent); a.patch_j_here(not_first_dot); a.patch_j_here(not_second_dot)
+ lp = a.pos()
+ a.addi(T1, T1, -1); a.add(T2, T0, T1); a.lbu(T2, T2, 0)
+ nul = a.b_fwd(BR_EQ, T2, ZERO)
+ a.li(T3, '/' as uint); plain = a.b_fwd(BR_NE, T2, T3)
+ a.li(T3, 1); multi = a.b_fwd(BR_NE, T4, T3); not_open = a.b_fwd(BR_NE, T5, T3)
+ a.li(T3, -100 as uint); not_root = a.b_fwd(BR_NE, A0, T3)
+ a.patch_j_here(plain); a.add(T3, A1, T1); a.sb(T2, T3, 0)
+ a.b_pos(BR_NE, T1, ZERO, lp); a.ret()
+ a.patch_j_here(bad_len); a.patch_j_here(nul); a.patch_j_here(multi)
+ a.patch_j_here(not_open); a.patch_j_here(not_root); a.li(T1, 1); a.ret()
+ p
+
+_action(a *Asm, op uint) uint { a.li(T0, op); a.b_fwd(BR_EQ, T0, T5) }
+
+_open(a *Asm):
+ // O_CLOEXEC | O_NOFOLLOW plus O_DIRECTORY | O_PATH,
+ // O_NONBLOCK | O_NOCTTY for reading, or O_WRONLY | O_CREAT | O_EXCL.
+ common = O_CLOEXEC | 0x20000
+ a.li(A2, common | 0x210000); dir = _action(a, 1)
+ a.li(A2, common | O_NONBLOCK | 0x100); read = _action(a, 2)
+ a.li(A2, common | 0xc1)
+ a.patch_j_here(dir); a.patch_j_here(read); a.mv(A3, T6); syscall(a, SYS_OPENAT)
+
+_kind(a *Asm):
+ a.li(T3, _OTHER); a.add(T3, SP, T3); a.lhu(T0, T3, STAT_MODE_OFF as int); a.srli(T0, T0, 12)
+ a.xori(A0, T0, 8); a.seqz(A0, A0)
+ a.li(T1, 4); a.bcc(BR_NE, T0, T1, 2); a.li(A0, 2)
+ a.li(T1, 10); a.bcc(BR_NE, T0, T1, 2); a.li(A0, 3)
+
+_same(a *Asm):
+ a.li(T3, _STAT); a.add(T3, SP, T3); a.li(T4, _OTHER); a.add(T4, SP, T4)
+ a.ld(T0, T3, 0); a.ld(T1, T4, 0); a.xor_(T0, T0, T1)
+ a.ld(T2, T3, 8); a.ld(T1, T4, 8); a.xor_(T2, T2, T1)
+ a.or_(T0, T0, T2); a.seqz(A0, T0)
+
+_private(a *Asm):
+ syscall(a, 175) // geteuid
+ a.li(T3, _STAT); a.add(T3, SP, T3)
+ a.load_sz(T0, T3, 24, 4, false); a.xor_(T0, T0, A0)
+ a.lhu(T1, T3, STAT_MODE_OFF as int); a.li(T2, 0xf1ff); a.and_(T1, T1, T2)
+ a.li(T2, 0x41c0); a.xor_(T1, T1, T2); a.or_(T0, T0, T1); a.seqz(A0, T0)
+
+pkg emit_linux(a *Asm) uint uses alloc:
+ copy = _component(a)
+ p = a.pos()
+ a.bcc(BR_NE, A1, ZERO, 3); a.li(A0, 0); a.ret()
+ a.addi(SP, SP, -(_FRAME as int)); a.sd(RA, SP, 0)
+ a.mv(A6, A5); a.sd(A4, SP, 8)
+ a.li(T0, -1 as uint); current = a.b_fwd(BR_EQ, A0, T0)
+ a.srli(T0, A0, 31); bad_fd = a.b_fwd(BR_NE, T0, ZERO); valid = a.j_fwd()
+ a.patch_j_here(current); a.li(A0, -100 as uint)
+ a.patch_j_here(valid); a.mv(A5, A0)
+ a.andi(T5, A1, 255); a.srli(T6, A1, 8)
+ a.addi(T0, T5, -1); a.sltiu(T0, T0, 11); bad_action = a.b_fwd(BR_EQ, T0, ZERO)
+ a.li(T0, 0x7fffffff); bad_aux_hi = a.b_fwd(BR_LTU, T0, T6)
+ rename_aux = _action(a, 6); same_aux = _action(a, 8); create_aux = _action(a, 9)
+ a.li(T0, 0); bad_aux_zero = a.b_fwd(BR_NE, T6, T0); aux_skip = a.j_fwd()
+ a.patch_j_here(create_aux)
+ a.li(T0, 0o7777); bad_mode = a.b_fwd(BR_LTU, T0, T6); mode_skip = a.j_fwd()
+ a.patch_j_here(rename_aux); a.patch_j_here(same_aux); a.patch_j_here(aux_skip); a.patch_j_here(mode_skip)
+
+ rename_other = _action(a, 6)
+ bad_other = a.b_fwd(BR_NE, A6, ZERO)
+ a.patch_j_here(rename_other)
+ private_arg = _action(a, 10); set_private_arg = _action(a, 11)
+ a.addi(A1, SP, _NAME as int); a.call_pos(copy); bad_path = a.b_fwd(BR_NE, T1, ZERO)
+
+ dir = _action(a, 1); read = _action(a, 2); mkdir = _action(a, 3)
+ unlink = _action(a, 4); rmdir = _action(a, 5); rename = _action(a, 6)
+ stat_at = _action(a, 7); same = _action(a, 8); create = _action(a, 9)
+
+ a.patch_j_here(dir); a.patch_j_here(read); a.patch_j_here(create)
+ a.mv(A0, A5); a.addi(A1, SP, _NAME as int); _open(a)
+ read_action = _action(a, 2); opened = a.j_fwd()
+ a.patch_j_here(read_action); open_err = a.b_fwd(BR_LT, A0, ZERO)
+ a.sd(A0, SP, _SAVED as int); _sp(a, A1, _STAT); syscall(a, SYS_FSTAT)
+ read_stat_err = a.b_fwd(BR_NE, A0, ZERO)
+ a.li(T3, _STAT); a.add(T3, SP, T3); a.lhu(T0, T3, STAT_MODE_OFF as int); a.srli(T0, T0, 12)
+ a.li(T1, 8); not_file = a.b_fwd(BR_NE, T0, T1)
+ a.ld(A0, SP, _SAVED as int); read_ok = a.j_fwd()
+ a.patch_j_here(read_stat_err); a.patch_j_here(not_file)
+ a.ld(A0, SP, _SAVED as int); syscall(a, SYS_CLOSE); a.li(A0, -2 as uint); read_rejected = a.j_fwd()
+ a.patch_j_here(mkdir); a.mv(A0, A5); a.addi(A1, SP, _NAME as int)
+ a.li(A2, 0o700); syscall(a, SYS_MKDIRAT); made = a.j_fwd()
+ a.patch_j_here(unlink); a.patch_j_here(rmdir); a.mv(A0, A5); a.addi(A1, SP, _NAME as int)
+ a.li(A2, 0); a.li(T0, 5); a.bcc(BR_NE, T5, T0, 2); a.li(A2, 0x200)
+ syscall(a, SYS_UNLINKAT); removed = a.j_fwd()
+ a.patch_j_here(rename)
+ a.ld(A2, SP, 8); a.mv(A3, A6); _sp(a, A1, _OTHER); a.call_pos(copy)
+ bad_other_path = a.b_fwd(BR_NE, T1, ZERO)
+ a.mv(A0, A5); a.addi(A1, SP, _NAME as int); a.mv(A2, T6)
+ _sp(a, A3, _OTHER); a.li(A4, 0); syscall(a, 276); renamed = a.j_fwd()
+
+ a.patch_j_here(stat_at); a.mv(A0, A5); a.addi(A1, SP, _NAME as int)
+ _sp(a, A2, _OTHER); a.li(A3, 0x100); syscall(a, SYS_NEWFSTATAT)
+ stat_err = a.b_fwd(BR_NE, A0, ZERO); _kind(a); kind_done = a.j_fwd()
+
+ a.patch_j_here(same); a.mv(A0, A5); _sp(a, A1, _STAT); syscall(a, SYS_FSTAT)
+ same_src_err = a.b_fwd(BR_NE, A0, ZERO)
+ a.mv(A0, T6); a.addi(A1, SP, _NAME as int)
+ _sp(a, A2, _OTHER); a.li(A3, 0x100); syscall(a, SYS_NEWFSTATAT)
+ same_dst_err = a.b_fwd(BR_NE, A0, ZERO); _same(a); same_done = a.j_fwd()
+
+ a.patch_j_here(private_arg); bad_private = a.b_fwd(BR_NE, T6, ZERO)
+ bad_private_name = a.b_fwd(BR_NE, A3, ZERO); bad_private_other = a.b_fwd(BR_NE, A6, ZERO)
+ a.mv(A0, A5); _sp(a, A1, _STAT); syscall(a, SYS_FSTAT)
+ private_stat_err = a.b_fwd(BR_NE, A0, ZERO)
+ _private(a); private_done = a.j_fwd()
+ a.patch_j_here(set_private_arg); bad_set_other = a.b_fwd(BR_NE, A6, ZERO)
+ a.addi(A1, SP, _NAME as int); a.call_pos(copy); bad_set_path = a.b_fwd(BR_NE, T1, ZERO)
+ a.mv(A0, A5); a.addi(A1, SP, _NAME as int); a.li(A2, 0xb0000); a.li(A3, 0); syscall(a, SYS_OPENAT)
+ set_open_err = a.b_fwd(BR_LT, A0, ZERO); a.sd(A0, SP, _SAVED as int)
+ _sp(a, A1, _STAT); syscall(a, SYS_FSTAT); stat_set_err = a.b_fwd(BR_NE, A0, ZERO)
+ syscall(a, 175) // geteuid
+ a.li(T3, _STAT); a.add(T3, SP, T3)
+ a.load_sz(T0, T3, 24, 4, false); owner = a.b_fwd(BR_NE, T0, A0)
+ a.lhu(T1, T3, STAT_MODE_OFF as int); a.li(T2, 0xf000); a.and_(T1, T1, T2)
+ a.li(T2, 0x4000); directory = a.b_fwd(BR_NE, T1, T2)
+ a.ld(A0, SP, _SAVED as int); a.li(A1, 0o700); syscall(a, 52); a.sd(A0, SP, (_SAVED + 8) as int)
+ a.ld(A0, SP, _SAVED as int); syscall(a, SYS_CLOSE); a.ld(A0, SP, (_SAVED + 8) as int); private_set_done = a.j_fwd()
+ a.patch_j_here(set_open_err); a.li(A0, -2 as uint); private_open_err = a.j_fwd()
+ a.patch_j_here(stat_set_err); a.patch_j_here(owner); a.patch_j_here(directory)
+ a.ld(A0, SP, _SAVED as int); syscall(a, SYS_CLOSE); a.li(A0, -2 as uint); private_set_err = a.j_fwd()
+ a.patch_j_here(bad_set_other); a.patch_j_here(bad_set_path); a.li(A0, -2 as uint); private_set_invalid = a.j_fwd()
+
+ a.patch_j_here(opened); a.patch_j_here(open_err); a.patch_j_here(read_ok); a.patch_j_here(read_rejected)
+ a.patch_j_here(made); a.patch_j_here(removed); a.patch_j_here(renamed)
+ a.patch_j_here(stat_err); a.patch_j_here(kind_done); a.patch_j_here(same_done); a.patch_j_here(private_done)
+ a.patch_j_here(private_set_done); a.patch_j_here(private_open_err); a.patch_j_here(private_set_err); a.patch_j_here(private_set_invalid)
+ a.patch_j_here(same_src_err); a.patch_j_here(same_dst_err); a.patch_j_here(private_stat_err)
+ success = a.b_fwd(BR_GE, A0, ZERO)
+ a.li(T0, 1); directory_failure = a.b_fwd(BR_EQ, T5, T0)
+ a.li(T0, 7); stat_failure = a.b_fwd(BR_EQ, T5, T0)
+ a.li(A0, -2 as uint); hard_error = a.j_fwd()
+ a.patch_j_here(directory_failure)
+ a.patch_j_here(stat_failure); a.li(T0, -2 as uint); missing = a.b_fwd(BR_EQ, A0, T0)
+ a.li(A0, -2 as uint); stat_error = a.j_fwd()
+ a.patch_j_here(missing); a.li(A0, -1 as uint); missing_error = a.j_fwd()
+ a.patch_j_here(success); a.patch_j_here(hard_error); a.patch_j_here(stat_error)
+ a.patch_j_here(missing_error)
+ a.ld(RA, SP, 0); a.addi(SP, SP, _FRAME as int); a.ret()
+
+ a.patch_j_here(bad_fd); a.patch_j_here(bad_action); a.patch_j_here(bad_aux_hi)
+ a.patch_j_here(bad_aux_zero); a.patch_j_here(bad_mode); a.patch_j_here(bad_other)
+ a.patch_j_here(bad_path); a.patch_j_here(bad_other_path)
+ a.patch_j_here(bad_private); a.patch_j_here(bad_private_name); a.patch_j_here(bad_private_other)
+ a.li(A0, -2 as uint); a.ld(RA, SP, 0); a.addi(SP, SP, _FRAME as int); a.ret()
+ p

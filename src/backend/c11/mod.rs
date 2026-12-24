@@ -1,5 +1,6 @@
 mod analyze;
 mod emit;
+mod fs_at;
 mod link;
 mod ptr_params;
 mod rt;
@@ -152,14 +153,15 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
     ]);
     let posix = [
-        (u.has_capture || u.any(&[OpenFd, ChmodExec, FdSetNonblock, TcpListen, TcpAccept, TcpConnect]), "#include <fcntl.h>\n"),
-        (u.has_capture || u.any(&[WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, ChmodExec, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
-        (u.any(&[Mkdir, ChmodExec, PathKind, FileSize, Stat]), "#include <sys/stat.h>\n"),
+        (u.has_capture || u.any(&[OpenFd, ReadDir, FsAt, ChmodExec, FdSetNonblock, TcpListen, TcpAccept, TcpConnect]), "#include <fcntl.h>\n"),
+        (u.has_capture || u.any(&[ReadDir, FsAt, WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, ChmodExec, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
+        (u.any(&[FsAt, Mkdir, ChmodExec, PathKind, FileSize, Stat]), "#include <sys/stat.h>\n"),
         (u.any(&[PreadFd, PwriteFd]), "#include <limits.h>\n"),
         (u.any(&[FileSync, TruncateFd]), "#ifdef _WIN32\n#include <io.h>\n#endif\n"),
+        (u.has(FsAt), "#ifdef _WIN32\n#include <io.h>\n#include <windows.h>\n#endif\n"),
         (u.has(ReadDir), "#include <dirent.h>\n"),
         (u.any(&[Rename, RealPath]), ""),
-        (u.has_capture || u.any(&[ReadDir, Mkdir, ChmodExec, WriteFd, ReadFd, TruncateFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
+        (u.has_capture || u.any(&[FsAt, ReadDir, Mkdir, ChmodExec, WriteFd, ReadFd, TruncateFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
         (u.has(RunProc), "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n"),
         (u.has_capture && !u.has(RunProc), "#include <sys/wait.h>\n"),
         (u.has_capture, "#include <signal.h>\n"),

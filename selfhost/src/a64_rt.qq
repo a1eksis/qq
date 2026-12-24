@@ -12,7 +12,7 @@ RT_MU_NEW = 37; RT_MU_FREE = 38; RT_MU_LOCK = 39; RT_MU_UNLOCK = 40
 RT_CV_NEW = 41; RT_CV_FREE = 42; RT_CV_WAIT = 43; RT_CV_SIG = 44; RT_CV_BCAST = 45
 RT_TCP_LISTEN = 46; RT_TCP_PORT = 47; RT_TCP_ACCEPT = 48; RT_TCP_CONN = 49; RT_FD_NB = 50; RT_POLL = 51
 RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_UNIX_MS = 56
-RT_FILE_SYNC = 57; RT_SEEK = 58; RT_PREAD = 59; RT_PWRITE = 60; RT_STAT = 61; RT_TRUNCATE = 62; RT_HASH_SEED = 63; RT_COUNT = 64
+RT_FILE_SYNC = 57; RT_SEEK = 58; RT_PREAD = 59; RT_PWRITE = 60; RT_STAT = 61; RT_TRUNCATE = 62; RT_HASH_SEED = 63; RT_FS_AT = 64; RT_COUNT = 65
 struct RtOut:
  argc_off, data_sz, fmt_pos, trap_pos, init_hwc_pos uint
  rt_pos Vec<uint>
@@ -76,7 +76,7 @@ emit_unix_ms_result(a *Asm, off int) uses alloc:
  a.patch_cc_here(failed, CC_NE); a.patch_cc_here(invalid, CC_HI)
  a.movn(0, 0, 0); a.patch_tbz_here(ok, 0, 63)
 
-emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
+emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
  argc_off = align_up(glob_sz, 16)
  rpos = vec.filled<uint>(RT_COUNT + 1, ast.NO)
  rimp = vec.filled<uint>(RT_COUNT + 1, ast.NO)
@@ -150,7 +150,7 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need
  if need_sha: rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
  if need_crc: rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
  init_hwc_pos = if hwc_off != ast.NO && (need_crc || need_sha): a64_crc.emit_init_hwcaps_macos(a, hwc_off, need_crc, need_sha, imps, ro) else: ast.NO
- if (used >> RT_TH_SPAWN) != 0: a64_rt_ext.emit_ext(a, used, cstr_pos, trap_pos, imps, &rpos, &rimp)
+ if (used >> RT_TH_SPAWN) != 0 || need_fs_at: a64_rt_ext.emit_ext(a, used, need_fs_at, cstr_pos, trap_pos, imps, &rpos, &rimp)
  if need_hs: rpos[RT_HASH_SEED] = a64_linux_sync.emit_hash_seed_macos(a, imps, hs_off, trap_pos)
  RtOut{argc_off=argc_off data_sz=if need_hs: hs_off + 32 else: argc_off + 16 fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=init_hwc_pos rt_pos=rpos rt_imp=rimp}
 
@@ -442,15 +442,21 @@ _emit_realpath(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  a.patch_b_here(j_done)
  a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 32); a.ret()
  p
-
 /// Matches `_emit_getenv` `?str` ABI; macOS arm64: d_namlen@18 (u16), d_name@21.
 _emit_read_dir(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
- p = a.pos()
+ p = a.pos(); path = a64_linux_fs.dir_args(a)
+ a.mov_imm64(2, 0x1100100); call_imp(a, imps, "_openat") // O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
+ a.ldp_post(FP, LR, SP, 32); fd = a.reserve()
+ a.movz(0, 0, 0); a.movz(1, 0, 0); a.ret()
+ a.patch_tbz_here(fd, 0, 31); a.mov32(0, 0); a.movz(2, 0, 0)
+ a.patch_cc_here(path, CC_EQ)
  a.stp_pre(29, 30, 31, -80); a.stp_off(19, 20, 31, 16)
  a.stp_off(21, 22, 31, 32); a.stp_off(23, 24, 31, 48); a.stp_off(25, 26, 31, 64)
- a.bl_pos(cstr_pos); a.mov_reg(20, 0); call_imp(a, imps, "_opendir"); a.mov_reg(19, 0)
+ plain = a.reserve(); a.mov_reg(20, 0); call_imp(a, imps, "_fdopendir"); a.mov_reg(19, 0); opened = a.reserve(); a.cmp_imm(19, 0); owns_fd = a.reserve()
+ a.mov_reg(0, 20); call_imp(a, imps, "_close"); a.patch_cc_here(owns_fd, CC_NE); failed = a.reserve()
+ a.patch_tbnz_here(plain, 2, 63); a.bl_pos(cstr_pos); a.mov_reg(20, 0); call_imp(a, imps, "_opendir"); a.mov_reg(19, 0)
  a.mov_reg(0, 20); call_imp(a, imps, "_free")
- j_err = a.reserve()
+ j_err = a.reserve(); a.patch_cbnz_here(opened, 19)
  a.movz(22, 256, 0); a.movz(21, 0, 0); a.mov_reg(0, 22); call_imp(a, imps, "_malloc"); a.mov_reg(20, 0)
  j_oom0 = a.reserve()
  a.mov_imm64(25, dir_limits.ENTRIES); call_imp(a, imps, "___error"); a.mov_reg(26, 0)
@@ -486,7 +492,7 @@ _emit_read_dir(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint:
  a.patch_cc_here(j_many, CC_LO); a.patch_cc_here(j_large, CC_HI); a.patch_cbnz_here(j_read, 26)
  a.mov_reg(0, 19); call_imp(a, imps, "_closedir")
  a.patch_cbnz_here(j_close, 0); a.mov_reg(0, 20); call_imp(a, imps, "_free")
- a.patch_cbz_here(j_err, 19); a.movz(0, 0, 0); a.movz(1, 0, 0)
+ a.patch_b_here(failed); a.patch_cbz_here(j_err, 19); a.movz(0, 0, 0); a.movz(1, 0, 0)
  a.patch_b_here(j_ret)
  a.ldp_off(25, 26, 31, 64); a.ldp_off(23, 24, 31, 48); a.ldp_off(21, 22, 31, 32)
  a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 80); a.ret()

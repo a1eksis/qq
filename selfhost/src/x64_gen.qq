@@ -1,7 +1,7 @@
 /// Direct AST-to-x86-64 backend driver (Linux ELF64, Windows PE32+, and freestanding raw).
 /// Supports SysV AMD64 (`!is_win`) and Win64 (`is_win`) ABIs, register pinning, frameless leaves, and vtables.
 
-import tys.*; import x64_asm.*; import x64_rt_linux.*
+import tys.*; import x64_asm.*; import x64_rt_linux.*; import x64_fs_at
 _MAX_FRAME = 0x7fff0000
 VAL_RAX = 0xffffffffffffffff
 
@@ -27,7 +27,7 @@ struct XGen:
  hc_v uint[4]
  hc_r byte[4]
  xsaved_regs byte[10]
- has_trap, need_chkstk, need_hs, need_cap, release, unchecked, debug, is_win, is_raw, frameless, is_lf, uses_r89, has_frame_temp bool
+ has_trap, need_chkstk, need_hs, need_cap, need_fs_at, release, unchecked, debug, is_win, is_raw, frameless, is_lf, uses_r89, has_frame_temp bool
  err str
  loc_off, loc_ty, loc_reg, loc_wt, sc_s, sc_e, sc_cpts, sc_r89, sp_ptr, sp_len, ro_f_bits, ro_f_off Vec<uint>
  loc_nopin, sc_spb, loc_xreg, ro_f_nb Vec<byte>
@@ -120,6 +120,7 @@ emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool, debug bool
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  main_pos = x64_entry.emit_main(&g, entry, is_test); main_end = g.a.pos()
  rt = emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap, g.need_hs, g.need_cap, &g.ro)
+ if g.need_fs_at: rt.rt_pos[RT_FS_AT] = x64_fs_at.emit_linux(&g.a)
  if rt.err.len > 0 { em = rt.err; drop_val(&rt); drop_val(&g); return _err_out(em) }
  x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rt.rt_pos)
  start_off = emit_start(&g.a, main_pos, rt.argc_off)
@@ -141,7 +142,7 @@ emit_windows_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out u
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  main_pos = x64_entry.emit_main(&g, entry, is_test)
  use imps = vec.new<str>(); use bc = vec.new<str>(); use ws = vec.new<str>()
- rt = x64_rt_win.emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap, g.need_chkstk, g.need_hs, g.need_cap, &imps, &bc, &ws, &g.ro)
+ rt = x64_rt_win.emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap, g.need_chkstk, g.need_hs, g.need_cap, g.need_fs_at, &imps, &bc, &ws, &g.ro)
  if rt.err.len > 0 { em = rt.err; drop_val(&rt); drop_val(&g); return _err_out(em) }
  x64_vec.emit_fast_rt(&g.a, g.rt_used, true, &rt.rt_pos)
  ent_off = x64_rt_win.emit_entry(&g.a, &imps, &ws, main_pos, rt.argc_off)
@@ -175,7 +176,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  _= g.a.patch_rel32(init_c, g.init_pos)
  raw_ok = (1 << RT_MEMMOVE) | (1 << RT_MEMZERO) | (1 << RT_STR_EQ) | (1 << RT_SHA256_BLOCK) | (1 << RT_CRC32_8) | (1 << RT_CRC32_32) | (1 << RT_CRC32_64)
- if (g.rt_used & (~raw_ok)) != 0 { drop_val(&g); return _err_out("x86_64-raw does not support OS runtime op") }
+ if g.need_fs_at || (g.rt_used & (~raw_ok)) != 0 { drop_val(&g); return _err_out("x86_64-raw does not support OS runtime op") }
  use rpos = vec.filled<uint>(RT_COUNT, ast.NO)
  x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rpos)
  if (g.rt_used & (1 << RT_SHA256_BLOCK)) != 0: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(&g.a, &g.ro, false, ast.NO)
@@ -239,7 +240,7 @@ ld_sret(g *XGen, rd uint) uses alloc { if g.sret_reg != 0: g.a.mov_rr(rd, g.sret
 st_sret(g *XGen, rs uint) uses alloc { if g.sret_reg != 0: g.a.mov_rr(g.sret_reg, rs) else: st64_fp(g, rs, g.sret_off) }
 
 call_rt(g *XGen, rtid uint) uses alloc:
- if rtid == RT_HASH_SEED: g.need_hs = true else: g.rt_used |= (1 << rtid)
+ if rtid == RT_HASH_SEED: g.need_hs = true elif rtid == RT_FS_AT: g.need_fs_at = true else: g.rt_used |= (1 << rtid)
  mem = rtid == RT_MEMMOVE || rtid == RT_MEMZERO || (rtid >= RT_CRC32_8 && rtid <= RT_CRC32_64)
  p = g.a.call_rel32(if mem: rtid as byte else: 0)
  g.a.add_fix(FX_RT, p, rtid)

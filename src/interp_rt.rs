@@ -14,7 +14,7 @@ pub(crate) enum GuestSock {
     Stream(TcpStream),
 }
 
-fn next_free_fd<T>(map: &HashMap<i64, T>, base: i64, cap: usize) -> Option<i64> {
+pub(crate) fn next_free_fd<T>(map: &HashMap<i64, T>, base: i64, cap: usize) -> Option<i64> {
     (base..base + cap as i64).find(|k| !map.contains_key(k))
 }
 
@@ -208,28 +208,10 @@ impl Vm<'_> {
         Some(if ft.is_file() { 1 } else if ft.is_dir() { 2 } else if ft.is_symlink() { 3 } else { 0 })
     }
 
-    pub(crate) fn rt_read_dir(&mut self, ptr: u64, len: u64, out_len_ptr: u64) -> Option<u64> {
-        let path = self.read_string(ptr, len)?;
-        let Ok(rd) = fs::read_dir(&path) else { return self.alloc_opt_bytes(None, out_len_ptr); };
-        let mut buf = Vec::new();
-        for (i, entry) in rd.enumerate() {
-            let Ok(e) = entry else { return self.alloc_opt_bytes(None, out_len_ptr); };
-            let name = e.file_name();
-            let nb = name.as_encoded_bytes();
-            if i >= 1_000_000 || nb.len() + 2 > MAX_OUT_BYTES - buf.len() {
-                return self.alloc_opt_bytes(None, out_len_ptr);
-            }
-            let kind = match e.file_type() {
-                Ok(ft) if ft.is_file() => 1,
-                Ok(ft) if ft.is_dir() => 2,
-                Ok(ft) if ft.is_symlink() => 3,
-                Ok(_) | Err(_) => 0,
-            };
-            buf.push(kind);
-            buf.extend_from_slice(nb);
-            buf.push(0);
-        }
-        self.alloc_opt_bytes(Some(&buf), out_len_ptr)
+    pub(crate) fn rt_read_dir(&mut self, ptr: u64, len: u64, out_len_ptr: u64, dir: u64) -> Option<u64> {
+        let r = self.slice_range(ptr, len)?;
+        let listing = self.listing(dir, &self.mem[r]);
+        self.alloc_opt_bytes(listing.as_deref(), out_len_ptr)
     }
 
     pub(crate) fn rt_rename(&mut self, op: u64, on: u64, np: u64, nn: u64) -> Option<u64> {

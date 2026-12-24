@@ -1,7 +1,7 @@
 /// Guest file descriptors and checked byte transfers for the interpreter.
 import ast.*; import interp_rt.*; import tys.*
 
-_get_fd(vm *Vm, gfd uint) int { if gfd < 3 || gfd - 3 >= vm.fds.len: return -1; vm.fds[gfd - 3] }
+pkg host_fd(vm *Vm, gfd uint) int { if gfd < 3 || gfd - 3 >= vm.fds.len: return -1; vm.fds[gfd - 3] }
 
 _written(vm *Vm, addr, n uint) uses alloc mem:
  interp_mem.mark_init(vm, addr, n, true)
@@ -20,9 +20,9 @@ pkg call_fd(vm *Vm, bid, a0, a1, a2, a3, p0, p1 uint) uint uses alloc mem io net
   gfd = 3 + vm.fds.len; vm.fds.push(hfd); return gfd
  if bid == BI_CLOSE_FD:
   if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_close(vm, a0)
-  hfd = _get_fd(vm, a0); if hfd < 0: return -1 as uint
+  hfd = host_fd(vm, a0); if hfd < 0: return -1 as uint
   vm.fds[a0 - 3] = -1; return close_fd(hfd) as uint
- hfd = if bid == BI_READ_FD && a0 == 0 && !vm.redirect: 0 else: _get_fd(vm, a0)
+ hfd = if bid == BI_READ_FD && a0 == 0 && !vm.redirect: 0 else: host_fd(vm, a0)
  sock = a0 >= interp_net.SOCK_FD_BASE && (bid in BI_READ_FD, BI_WRITE_FD)
  if hfd < 0 && !sock && bid != BI_PATH_STAT: return -1 as uint
  if bid == BI_FILE_SIZE: return file_size(hfd) as uint
@@ -47,3 +47,20 @@ pkg call_fd(vm *Vm, bid, a0, a1, a2, a3, p0, p1 uint) uint uses alloc mem io net
  got = if sock: interp_net.sock_read(vm, a0, p, a2) elif bid == BI_PREAD_FD: pread_fd(hfd as uint, p, a2, a3) as uint elif a2 == 0: 0 else: read_fd(hfd, p, a2) as uint
  if got > 0 && got <= a2: _written(vm, a1, got)
  got
+
+pkg call_fs_at(vm *Vm, guest int, op uint, name, other str) int uses alloc io:
+ hfd = if guest == -1: -1 else: host_fd(vm, guest as uint)
+ if guest != -1 && hfd < 0: return -2
+ act = op & 255; raw_op = op
+ if act == 6 || (act == 8 && (op >> 8 != 0 || sys_fs_at(-1, 0, "", "") != 2)):
+  haux = host_fd(vm, op >> 8); if haux < 0: return -2
+  raw_op = (op & 255) | ((haux as uint) << 8)
+ if act in 1,2,9:
+  slot = NO
+  for i..vm.fds.len { if vm.fds[i] < 0 { slot = i; break } }
+  if slot == NO && vm.fds.len >= MAX_FDS { trap(vm, TRAP_LIMIT); return -2 }
+  fd = sys_fs_at(hfd, raw_op, name, other)
+  if fd < 0: return fd
+  if slot != NO { vm.fds[slot] = fd; return (slot + 3) as int }
+  vm.fds.push(fd); return (vm.fds.len + 2) as int
+ sys_fs_at(hfd, raw_op, name, other)

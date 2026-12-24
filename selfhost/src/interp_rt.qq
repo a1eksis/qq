@@ -332,7 +332,7 @@ req_os(vm *Vm) bool:
  if !vm.allow_os { trap(vm, TRAP_DENIED); return false }
  true
 
-call_builtin_rt(vm *Vm, bid, a0, a1, a2, a3, dst, p0, p1 uint) uint uses alloc mem io sync net:
+call_builtin_rt(vm *Vm, bid, a0, a1, a2, a3, dst, p0, p1, p2, p3 uint) uint uses alloc mem io sync net:
  if bid == BI_PUTS || bid == BI_EPUTS:
   s = rd_gstr(vm, a0, p0)
   if vm.flow == FL_NONE: _push_out(vm, bid == BI_EPUTS, s, true)
@@ -366,7 +366,19 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, a3, dst, p0, p1 uint) uint uses alloc m
  if bid == BI_REMOVE_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (sys_rmdir(s) as uint) }
  if bid == BI_RENAME { if !req_os(vm) { return 0 }; s0 = rd_gstr(vm, a0, p0); s1 = rd_gstr(vm, a1, p1); return if vm.flow != FL_NONE: 0 else: (sys_rename(s0, s1) as uint) }
  if bid == BI_GETENV { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, getenv(s), dst, false) }
- if bid == BI_READ_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_read_dir(s), dst, true) }
+ if bid == BI_READ_DIR {
+  if !req_os(vm) { return 0 }
+  s = rd_gstr(vm, a0, p0); if vm.flow != FL_NONE: return 0
+  if a1 == 0xffffffffffffffff: return _ret_opt_str(vm, sys_read_dir(s), dst, true)
+  hfd = interp_file.host_fd(vm, a1); if hfd < 0 || s != ".": return _ret_opt_str(vm, none, dst, false)
+  return _ret_opt_str(vm, sys_read_dir(s, hfd), dst, true)
+ }
+ if bid == BI_FS_AT {
+  if !req_os(vm) { return 0 }
+  s = rd_gstr(vm, a2, p2); if vm.flow != FL_NONE: return 0
+  o = rd_gstr(vm, a3, p3); if vm.flow != FL_NONE: return 0
+  return interp_file.call_fs_at(vm, a0 as int, a1, s, o) as uint
+ }
  if bid == BI_REALPATH { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_realpath(s), dst, true) }
  if bid == BI_ARGS_LEN: return vm.argv_p.len
  if bid == BI_ARG:

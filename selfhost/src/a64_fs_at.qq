@@ -1,0 +1,209 @@
+/// AArch64 descriptor-relative operations for one path component at a time.
+import a64_asm.*
+import a64_rt: call_imp
+import a64_linux: svc
+import linux_abi.*
+
+// Keep the mode vararg at SP on Darwin. Reuse each name buffer for stat
+// after its last lookup. X19 holds the first descriptor and X20 the action.
+_NAME = 16
+_OTHER = _NAME + 256
+_FRAME = _OTHER + 256
+
+pkg emit_linux(a *Asm) uint uses alloc:
+ imps = vec.new<str>()
+ _emit(a, &imps, false)
+
+pkg emit_mac(a *Asm, imps *Vec<str>) uint uses alloc: _emit(a, imps, true)
+
+_call(a *Asm, imps *Vec<str>, mac bool, nr uint, fn_name str):
+ if mac { call_imp(a, imps, fn_name); a.sxtw(0, 0) }
+ else: svc(a, nr)
+
+// Copy X2/X3 to X1. X10 reaches zero only for a valid component.
+// Only the initial open of "/" may contain a slash.
+_component(a *Asm, cwd uint) uint:
+ p = a.pos()
+ a.mov_reg(9, 2); a.mov_reg(10, 3); a.sub_imm(11, 10, 1)
+ a.cmp_imm(11, 254); bad_len = a.reserve()
+ a.str_reg(31, 1, 10, 1); a.mov_reg(12, 10)
+ a.cmp_imm(12, 2); not_parent = a.reserve()
+ a.cmp_imm(20, 1); dir_open = a.reserve()
+ a.ldr_uoff(11, 9, 1, 0); a.cmp_imm(11, '.' as uint); not_first_dot = a.reserve()
+ a.ldr_uoff(11, 9, 1, 1); a.cmp_imm(11, '.' as uint); not_second_dot = a.reserve()
+ a.movz(10, 1, 0); a.ret()
+ a.patch_cc_here(dir_open, CC_EQ)
+ a.patch_cc_here(not_parent, CC_NE); a.patch_cc_here(not_first_dot, CC_NE); a.patch_cc_here(not_second_dot, CC_NE)
+ lp = a.pos()
+ a.sub_imm(10, 10, 1); a.ldr_reg(11, 9, 10, 1); nul = a.reserve()
+ a.cmp_imm(11, '/' as uint); plain = a.reserve()
+ a.cmp_imm(12, 1); multi = a.reserve()
+ a.cmp_imm(20, 1); not_open = a.reserve()
+ a.adds_imm(31, 0, cwd); not_root = a.reserve()
+ a.patch_cc_here(plain, CC_NE); a.str_reg(11, 1, 10, 1)
+ a.cbnz(10, (lp as int) - (a.pos() as int)); a.ret()
+ a.patch_cc_here(bad_len, CC_HI); a.patch_cbz_here(nul, 11)
+ a.patch_cc_here(multi, CC_NE); a.patch_cc_here(not_open, CC_NE); a.patch_cc_here(not_root, CC_NE)
+ a.movz(10, 1, 0); a.ret()
+ p
+
+_sp(a *Asm, reg, off uint): a.add_imm(reg, SP, off)
+
+_action(a *Asm, op uint) uint { a.cmp_imm(20, op); a.reserve() }
+
+_open(a *Asm, imps *Vec<str>, mac bool):
+ // O_CLOEXEC | O_NOFOLLOW plus O_DIRECTORY | O_PATH (Linux),
+ // O_NONBLOCK | O_NOCTTY for reading, or O_WRONLY | O_CREAT | O_EXCL.
+ common = if mac: 0x1000100 else: O_CLOEXEC | 0x8000
+ a.mov_imm64(2, common | (if mac: 0x100000 else: 0x204000))
+ a.mov_imm64(9, common | (if mac: 0x20004 else: O_NONBLOCK | 0x100))
+ a.cmp_imm(20, 2); a.csel(2, 9, 2, CC_EQ)
+ a.mov_imm64(9, common | (if mac: 0xa01 else: 0xc1))
+ a.cmp_imm(20, 9); a.csel(2, 9, 2, CC_EQ)
+ if mac: a.str_uoff(4, SP, 8, 0)
+ else: a.mov_reg(3, 4)
+ _call(a, imps, mac, SYS_OPENAT, "_openat")
+
+_kind(a *Asm, mode uint):
+ a.ldr_uoff(9, SP, 2, _OTHER + mode); a.lsr_imm(9, 9, 12)
+ a.cmp_imm(9, 8); a.cset(0, CC_EQ)
+ a.cmp_imm(9, 4); a.b_cc(CC_NE, 2); a.movz(0, 2, 0)
+ a.cmp_imm(9, 10); a.b_cc(CC_NE, 2); a.movz(0, 3, 0)
+
+_same(a *Asm, mac bool):
+ width = if mac: 4 else: 8
+ a.ldr_uoff(9, SP, width, _NAME); a.ldr_uoff(10, SP, width, _OTHER); a.eor(9, 9, 10)
+ a.ldr_uoff(11, SP, 8, _NAME + 8); a.ldr_uoff(10, SP, 8, _OTHER + 8); a.eor(11, 11, 10)
+ a.orr(9, 9, 11); a.cmp_imm(9, 0); a.cset(0, CC_EQ)
+
+_private(a *Asm, imps *Vec<str>, mac bool, mode uint):
+ if mac: call_imp(a, imps, "_geteuid")
+ else: svc(a, 175)
+ a.ldr_uoff(9, SP, 4, _NAME + (if mac: 16 else: 24))
+ a.cmp32(9, 0); a.cset(0, CC_EQ)
+ a.ldr_uoff(9, SP, 2, _NAME + mode); a.movz(10, 0xf1ff, 0); a.and_(9, 9, 10)
+ a.movz(10, 0x41c0, 0); a.cmp(9, 10); a.csel(0, 0, 31, CC_EQ)
+
+_set_private(a *Asm, imps *Vec<str>, mac bool, mode, copy uint):
+ a.add_imm(1, SP, _NAME); a.bl_pos(copy)
+ a.cmp_imm(10, 0); bad_name = a.reserve()
+ flags = if mac: 0x1100100 else: O_CLOEXEC | 0x8000 | 0x4000
+ a.mov_reg(0, 19); a.add_imm(1, SP, _NAME); a.mov_imm64(2, flags); a.movz(3, 0, 0)
+ if mac: a.str_uoff(31, SP, 8, 0)
+ _call(a, imps, mac, SYS_OPENAT, "_openat"); a.cmp_imm(0, 0); bad_open = a.reserve()
+ a.str_uoff(0, SP, 8, _OTHER); _sp(a, 1, _NAME)
+ _call(a, imps, mac, SYS_FSTAT, "_fstat"); a.cmp_imm(0, 0); bad_stat = a.reserve()
+ if mac: call_imp(a, imps, "_geteuid") else: svc(a, 175)
+ a.ldr_uoff(9, SP, 4, _NAME + (if mac: 16 else: 24)); a.cmp32(9, 0); bad_owner = a.reserve()
+ a.ldr_uoff(9, SP, 2, _NAME + mode); a.movz(10, 0xf000, 0); a.and_(9, 9, 10)
+ a.movz(10, 0x4000, 0); a.cmp(9, 10); bad_type = a.reserve()
+ a.ldr_uoff(0, SP, 8, _OTHER); a.movz(1, 0o700, 0); _call(a, imps, mac, 52, "_fchmod")
+ a.str_uoff(0, SP, 8, _OTHER + 8); a.ldr_uoff(0, SP, 8, _OTHER); _call(a, imps, mac, SYS_CLOSE, "_close")
+ a.ldr_uoff(0, SP, 8, _OTHER + 8); done = a.reserve()
+ a.patch_cc_here(bad_name, CC_NE); a.movn(0, 1, 0); name_done = a.reserve()
+ a.patch_cc_here(bad_open, CC_LT); a.movn(0, 1, 0); open_done = a.reserve()
+ a.patch_cc_here(bad_stat, CC_NE); a.patch_cc_here(bad_owner, CC_NE); a.patch_cc_here(bad_type, CC_NE)
+ a.ldr_uoff(0, SP, 8, _OTHER); _call(a, imps, mac, SYS_CLOSE, "_close"); a.movn(0, 1, 0); stat_done = a.reserve()
+ a.patch_b_here(done); a.patch_b_here(name_done); a.patch_b_here(open_done); a.patch_b_here(stat_done)
+
+_emit(a *Asm, imps *Vec<str>, mac bool) uint:
+ cwd = if mac: 2 else: 100
+ mode = if mac: 4 else: STAT_MODE_OFF
+ copy = _component(a, cwd)
+ p = a.pos()
+ a.cbnz(1, 3); a.movz(0, 0, 0); a.ret()
+ a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32)
+ a.sub_imm(SP, SP, _FRAME)
+ a.adds_imm(31, 0, 1); cwd_arg = a.reserve()
+ a.lsr_imm(9, 0, 31); bad_fd = a.reserve(); fd_done = a.reserve()
+ a.patch_cc_here(cwd_arg, CC_EQ); a.movn(0, cwd - 1, 0)
+ a.patch_b_here(fd_done); a.mov_reg(19, 0); a.mov_reg(21, 4); a.mov_reg(22, 5)
+ a.uxtb(20, 1); a.lsr_imm(4, 1, 8)
+ a.sub_imm(9, 20, 1); a.cmp_imm(9, 10); bad_action = a.reserve()
+ a.lsr_imm(9, 4, 31); bad_aux = a.reserve()
+ rename_arg = _action(a, 6); same_arg = _action(a, 8); create_arg = _action(a, 9)
+ a.cmp_imm(4, 0); bad_aux_zero = a.reserve(); aux_skip = a.reserve()
+ a.patch_cc_here(create_arg, CC_EQ)
+ a.cmp_imm(4, 0o7777); bad_mode = a.reserve(); mode_skip = a.reserve()
+ a.patch_cc_here(rename_arg, CC_EQ); a.patch_cc_here(same_arg, CC_EQ); a.patch_b_here(aux_skip); a.patch_b_here(mode_skip)
+ other_arg = _action(a, 6); a.cmp_imm(22, 0); bad_other = a.reserve()
+ a.patch_cc_here(other_arg, CC_EQ)
+ private_arg = _action(a, 10); set_private_arg = _action(a, 11)
+ a.add_imm(1, SP, _NAME); a.bl_pos(copy); bad_path = a.reserve()
+ read = _action(a, 2); mkdir = _action(a, 3); unlink = _action(a, 5); rename = _action(a, 6)
+ stat = _action(a, 7); same = _action(a, 8); create = _action(a, 9)
+
+ a.patch_cc_here(create, CC_EQ); a.patch_cc_here(read, CC_LS); _open(a, imps, mac)
+ read_action = _action(a, 2); opened = a.reserve()
+ a.patch_cc_here(read_action, CC_EQ)
+ a.cmp_imm(0, 0); read_open_err = a.reserve()
+ a.str_uoff(0, SP, 8, _OTHER); _sp(a, 1, _NAME)
+ _call(a, imps, mac, SYS_FSTAT, "_fstat"); a.cmp_imm(0, 0); read_stat_err = a.reserve()
+ a.ldr_uoff(9, SP, 2, _NAME + mode); a.lsr_imm(9, 9, 12); a.cmp_imm(9, 8); read_not_file = a.reserve()
+ a.ldr_uoff(0, SP, 8, _OTHER); read_ok = a.reserve()
+ a.patch_cc_here(read_stat_err, CC_NE); a.patch_cc_here(read_not_file, CC_NE)
+ a.ldr_uoff(0, SP, 8, _OTHER); _call(a, imps, mac, SYS_CLOSE, "_close")
+ a.movn(0, 1, 0); read_rejected = a.reserve()
+ a.patch_cc_here(mkdir, CC_EQ); a.movz(2, 0o700, 0); _call(a, imps, mac, SYS_MKDIRAT, "_mkdirat"); made = a.reserve()
+ a.patch_cc_here(unlink, CC_LS); a.movz(2, if mac: 0x80 else: 0x200, 0)
+ a.cmp_imm(20, 5); a.csel(2, 2, 31, CC_EQ)
+ _call(a, imps, mac, SYS_UNLINKAT, "_unlinkat"); removed = a.reserve()
+ a.patch_cc_here(rename, CC_EQ)
+ a.mov_reg(2, 21); a.mov_reg(3, 22); _sp(a, 1, _OTHER); a.bl_pos(copy); bad_other_path = a.reserve()
+ a.mov_reg(3, 1); a.mov_reg(2, 4); a.add_imm(1, SP, _NAME)
+ _call(a, imps, mac, 38, "_renameat"); renamed = a.reserve()
+
+ a.patch_cc_here(stat, CC_EQ)
+ a.mov_reg(0, 19); a.add_imm(1, SP, _NAME); _sp(a, 2, _OTHER)
+ a.movz(3, if mac: 0x20 else: 0x100, 0)
+ _call(a, imps, mac, SYS_NEWFSTATAT, "_fstatat")
+ a.cmp_imm(0, 0); stat_lookup_err = a.reserve()
+ _kind(a, mode); kind_done = a.reserve()
+
+ a.patch_cc_here(same, CC_EQ)
+ a.mov_reg(0, 4); a.add_imm(1, SP, _NAME); _sp(a, 2, _OTHER); a.movz(3, if mac: 0x20 else: 0x100, 0)
+ _call(a, imps, mac, SYS_NEWFSTATAT, "_fstatat")
+ a.cmp_imm(0, 0); same_lookup_err = a.reserve()
+ a.mov_reg(0, 19); a.add_imm(1, SP, _NAME); _call(a, imps, mac, SYS_FSTAT, "_fstat")
+ a.cmp_imm(0, 0); same_stat_err = a.reserve()
+ _same(a, mac); same_done = a.reserve()
+
+ a.patch_cc_here(private_arg, CC_EQ)
+ a.cmp_imm(3, 0); private_name = a.reserve()
+ a.cmp_imm(22, 0); private_other = a.reserve()
+ a.mov_reg(0, 19); a.add_imm(1, SP, _NAME); _call(a, imps, mac, SYS_FSTAT, "_fstat")
+ a.cmp_imm(0, 0); private_stat_err = a.reserve()
+ _private(a, imps, mac, mode); private_done = a.reserve()
+ a.patch_cc_here(set_private_arg, CC_EQ); a.cmp_imm(22, 0); private_set_other = a.reserve()
+ _set_private(a, imps, mac, mode, copy); private_set_done = a.reserve()
+
+ a.patch_b_here(opened); a.patch_b_here(read_ok); a.patch_b_here(read_rejected)
+ a.patch_b_here(made); a.patch_b_here(removed); a.patch_b_here(renamed)
+ a.patch_cc_here(read_open_err, CC_LT)
+ a.patch_cc_here(stat_lookup_err, CC_NE); a.patch_cc_here(same_lookup_err, CC_NE)
+ a.patch_cc_here(same_stat_err, CC_NE); a.patch_cc_here(private_stat_err, CC_NE)
+ a.cmp_imm(0, 0); success = a.reserve()
+ directory = _action(a, 1); other = _action(a, 7)
+ a.movn(0, 1, 0); ordinary_err = a.reserve()
+ a.patch_cc_here(directory, CC_EQ); a.patch_cc_here(other, CC_EQ)
+ if mac { call_imp(a, imps, "___error"); a.ldr_uoff(0, 0, 4, 0); a.cmp_imm(0, 2) }
+ else { a.movn(9, 1, 0); a.cmp(0, 9) }
+ missing = a.reserve(); a.movn(0, 1, 0); err_done = a.reserve()
+ a.patch_cc_here(missing, CC_EQ); a.movn(0, 0, 0); missing_done = a.reserve()
+
+ a.patch_b_here(kind_done); a.patch_b_here(same_done); a.patch_b_here(private_done); a.patch_b_here(private_set_done)
+ a.patch_cc_here(success, CC_GE)
+ a.patch_b_here(ordinary_err); a.patch_b_here(err_done); a.patch_b_here(missing_done)
+ a.add_imm(SP, SP, _FRAME)
+ a.ldp_off(21, 22, SP, 32); a.ldp_off(19, 20, SP, 16); a.ldp_post(FP, LR, SP, 48); a.ret()
+ a.patch_cbnz_here(bad_path, 10);
+ a.patch_cbnz_here(bad_other_path, 10); a.patch_cbnz_here(bad_other, 22)
+ a.patch_cc_here(private_name, CC_NE); a.patch_cc_here(private_other, CC_NE)
+ a.patch_cc_here(private_set_other, CC_NE)
+ a.patch_cbnz_here(bad_fd, 9); a.patch_cc_here(bad_action, CC_HI)
+ a.patch_cbnz_here(bad_aux, 9); a.patch_cc_here(bad_aux_zero, CC_NE)
+ a.patch_cc_here(bad_mode, CC_HI)
+ a.movn(0, 1, 0)
+ a.add_imm(SP, SP, _FRAME)
+ a.ldp_off(21, 22, SP, 32); a.ldp_off(19, 20, SP, 16); a.ldp_post(FP, LR, SP, 48); a.ret()
+ p

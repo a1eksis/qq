@@ -1,0 +1,58 @@
+/// Bounded, lexicographic traversal shared by fs.walk_dir and glob.walk.
+import std/fs
+import std/fs_at
+import std/fs_ops as ops
+import std/str
+import std/vec
+
+const _MAX_ENTRIES=1_000_000
+const _MAX_BYTES=16_777_216
+
+// Charge the full joined path and record overhead before adding names to the stack.
+// Pending siblings share an open parent, so the handle count scales with depth.
+pkg walk_each_impl(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc:
+ r=ops.trim_slash(root)
+ at=fs_at.supported()
+ if !at&&!fs.is_dir(r): fail io
+ rootfd=if at: fs_at.open_dir(r)? else: -1
+ defer fs_at.close(rootfd)
+ if limit==0: return
+ r.len<_MAX_BYTES else io
+ stk=str.buf_new(); cur=str.buf_new(); ops.push_join(&cur,r,"")
+ base=cur.len
+ prefixes=vec.new<uint>(); todo=vec.new<(uint,uint,byte)>(); dirs=vec.new<int>()
+ dirs.push(rootfd); todo.push((0,0,fs.PK_DIR as byte))
+ entries=_MAX_ENTRIES; left=_MAX_BYTES
+ defer:
+  while dirs.len>1: fs_at.close(dirs.pop() ?? -1)
+ while todo.pop() as item:
+  off,dep,kind=item
+  if dep>0:
+   while dirs.len>dep: fs_at.close(dirs.pop() ?? -1)
+   cur.truncate(prefixes[dep-1]); cur.push(stk.as_str()[off..]); stk.truncate(off)
+   cs=cur.as_str(); visit(cs,cs[base..],kind)
+  if dep>=limit||kind!=fs.PK_DIR as byte: continue
+  fd=rootfd
+  if at&&dep>0:
+   fd=fs_at.open_dir_at(dirs[dep-1],cur.as_str()[prefixes[dep-1]..])
+   fd>=0 else io
+   dirs.push(fd)
+  d=if at: fs.list_dir_fd(fd)? else: fs.list_dir(if dep==0: r else: cur.as_str())?
+  i=d.len()
+  if i==0: continue
+  i<=entries else io
+  entries-=i
+  if dep>0: cur.push_byte('/')
+  prefixes.truncate(dep); prefixes.push(cur.len)
+  d.sort_names()
+  while i>0:
+   i--
+   name=d.name(i); size=cur.len+name.len+2
+   size<=left else io
+   left-=size
+   k=d.kind(i) as byte
+   if k==fs.PK_OTHER:
+    if at: k=fs_at.kind_at(fd,name) as byte
+    else:
+     old=cur.len; cur.push(name); k=sys_path_kind(cur.as_str()) as byte; cur.truncate(old)
+   todo.push((stk.len,dep+1,k)); stk.push(name)

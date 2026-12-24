@@ -1,6 +1,8 @@
 /// Streaming and positional file I/O, metadata, atomic writes and directory walking.
 
 import std/fs_ops
+import std/fs_at
+import std/fs_walk
 import std/io
 import std/str
 import std/vec
@@ -248,7 +250,7 @@ make_exec(path str)!io uses io: fs_ops.ok_path(path)&&chmod_exec(path)==0 else i
 /// Renames `old` to `new` using the host filesystem's replacement rules.
 rename(old str,new str)!io uses io: fs_ops.ok_path(old)&&fs_ops.ok_path(new)&&sys_rename(old,new)==0 else io
 /// Removes an empty directory or returns `io` on failure.
-remove_dir(path str)!io uses io: fs_ops.ok_path(path)&&sys_rmdir(path)==0 else io
+remove_dir(path str)!io uses io: fs_ops.remove_dir_impl(path)?
 _owned_raw(s str) str.Buf uses alloc:
  trust:
   if s.len==0 { if s.ptr as uint!=0: free(s.ptr as *byte); return str.buf_new() }
@@ -257,10 +259,16 @@ _owned_raw(s str) str.Buf uses alloc:
 real_path(path str) str.Buf!io uses io alloc:
  fs_ops.ok_path(path) else io
  _owned_raw(sys_realpath(path) else io)
-/// Lists directory entries (excluding `.` and `..`).
+/// Lists entries except `.` and `..`. Returns `io` past 1,000,000 entries or 16 MiB of packed names.
+/// On Linux and macOS each component is opened in order without following symlinks.
 list_dir(path str) DirList!io uses io alloc:
  fs_ops.ok_path(path) else io
+ if fs_at.supported():
+  fd=fs_at.open_dir(path)?
+  defer fs_at.close(fd)
+  return list_dir_fd(fd)?
  _listing(_owned_raw(sys_read_dir(path) else io))
+pkg list_dir_fd(fd int) DirList!io uses io alloc: _listing(_owned_raw(fs_at.list_dir_fd(fd)?))
 /// Creates `path` and any missing parent directories (depth capped at 128).
 mkdir_all(path str)!io uses io: fs_ops.mkdir_all_d(path,0)?
 /// Removes a named file, final symlink or directory tree up to 128 levels deep.
@@ -283,11 +291,12 @@ temp_dir_new(prefix str) str.Buf!io uses io alloc: fs_ops.temp_dir_new_impl(pref
 /// Recursively copies a directory tree (depth capped at 128), refusing symlinks and self-containment.
 copy_dir(src,dst str)!io uses io alloc: fs_ops.copy_dir_impl(src,dst)?
 // The full and relative paths borrow the scratch buffer during visit.
-pkg walk_each(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc: fs_ops.walk_each_impl(root,limit,visit)?
-/// Owns joined paths in one buffer, in lexicographic pre-order without following symlinks (depth capped at 128).
+pkg walk_each(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc: fs_walk.walk_each_impl(root,limit,visit)?
+/// Owns joined paths in lexicographic pre-order without following symlinks, up to 128 levels.
+/// Returns `io` past 1,000,000 entries or 16 MiB of joined paths including two bytes per entry.
 walk_dir(root str) DirList!io uses io alloc:
  pool=str.buf_new()
- fs_ops.walk_each_impl(root,128,|path,_,kind| { pool.push_byte(kind); pool.push(path); pool.push_byte(0) })?
+ fs_walk.walk_each_impl(root,128,|path,_,kind| { pool.push_byte(kind); pool.push(path); pool.push_byte(0) })?
  _listing(pool)
 
 test "fs directory sorting preserves duplicate-name kinds":

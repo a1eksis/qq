@@ -200,10 +200,15 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
  if bid in BI_ARGS_LEN,BI_GETPID,BI_CLOCK_NS { call_rt(g, if bid == BI_ARGS_LEN: RT_ARGS_LEN elif bid == BI_GETPID: RT_GETPID else: RT_CLOCK_NS); return }
  if bid == BI_UNIX_MS || bid == BI_HASH_SEED { if bid == BI_HASH_SEED && g.is_raw { call_trap(g, 0x22); return }; call_rt(g, if bid == BI_UNIX_MS: RT_UNIX_MS else: RT_HASH_SEED); return }
  if bid == BI_CPU_COUNT { call_rt(g, RT_CPU_COUNT); return }
- if bid in BI_ARG,BI_GETENV,BI_REALPATH,BI_READ_DIR:
+ if bid == BI_READ_DIR:
+  ss = _ev_slot(g, ex, 0, T_STR); d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
+  if ex.ival == 2 { _ev(g, ex, 1, T_I64); g.a.mv(A2, A0) } else: g.a.li(A2, -1 as uint)
+  ld_w_fp(g, T0, ss); ld_fat_pair(&g.a, A0, A1, T0)
+  call_rt(g, RT_READ_DIR); fp_addr(g, T0, d); st_fat_pair(&g.a, T0, A0, A1); g.a.snez(T1, A0); g.a.sb(T1, T0, 16); g.a.mv(A0, T0); return
+ if bid in BI_ARG,BI_GETENV,BI_REALPATH:
   d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
   if bid == BI_ARG: _rt1(g, ex, T_U64, RT_ARG)
-  else: _rt_str(g, ex, if bid == BI_GETENV: RT_GETENV elif bid == BI_REALPATH: RT_REALPATH else: RT_READ_DIR)
+  else: _rt_str(g, ex, if bid == BI_GETENV: RT_GETENV else: RT_REALPATH)
   fp_addr(g, T0, d); st_fat_pair(&g.a, T0, A0, A1)
   if bid != BI_ARG { g.a.snez(T1, A0); g.a.sb(T1, T0, 16) }
   g.a.mv(A0, T0); return
@@ -214,6 +219,10 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
  if bid == BI_RENAME:
   s0 = _ev_slot(g, ex, 0, T_STR); s1 = _ev_slot(g, ex, 1, T_STR); ld_w_fp(g, T0, s0); ld_w_fp(g, T1, s1)
   ld_fat_pair(&g.a, A0, A1, T0); ld_fat_pair(&g.a, A2, A3, T1); call_rt(g, RT_RENAME); return
+ if bid == BI_FS_AT:
+  fd = _ev_slot(g,ex,0,T_I64); op = _ev_slot(g,ex,1,T_U64); nm = _ev_slot(g,ex,2,T_STR); other = _ev_slot(g,ex,3,T_STR)
+  ld_w_fp(g,A0,fd); ld_w_fp(g,A1,op); ld_w_fp(g,T0,nm); ld_fat_pair(&g.a,A2,A3,T0)
+  ld_w_fp(g,T0,other); ld_fat_pair(&g.a,A4,A5,T0); g.need_fs_at = true; emit_call_fix(&g.a,FX_RT,RT_FS_AT,false); return
  if bid == BI_OPEN_FD:
   ss = _ev_slot(g, ex, 0, T_STR); fs_ = _ev_slot(g, ex, 1, T_U64); ms = _ev_slot(g, ex, 2, T_U64)
   ld_w_fp(g, T0, ss); ld_fat_pair(&g.a, A0, A1, T0); ld_w_fp(g, A2, fs_); ld_w_fp(g, A3, ms); call_rt(g, RT_OPEN_FD); return

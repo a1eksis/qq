@@ -65,6 +65,8 @@ impl Checker<'_> {
             }
             Builtin::Rt(R::FileExists) => (&[s], bl, Effects::IO),
             Builtin::Rt(R::RemoveFile | R::Mkdir | R::ChmodExec | R::PathKind | R::RemoveDir) => (&[s], i, Effects::IO),
+            Builtin::Rt(R::FsAt) => (&[i, u, s, s], i, Effects::IO),
+            Builtin::ReadDir if call.args.len() == 2 => (&[s, i], self.types.opt(s), Effects::IO.union(Effects::ALLOC)),
             Builtin::Rt(R::Rename) => (&[s, s], i, Effects::IO),
             Builtin::Rt(R::ArgsLen | R::ClockNs | R::GetPid) => (&[], u, Effects::IO),
             Builtin::Rt(R::UnixMs) => (&[], i, Effects::IO),
@@ -132,7 +134,7 @@ impl Checker<'_> {
             Builtin::ReadDir | Builtin::RealPath => Effects::IO.union(Effects::ALLOC),
             Builtin::Rt(R::PrintStr | R::EprintStr | R::PrintU | R::PrintI | R::PrintF | R::OpenFd | R::CloseFd
                 | R::FileSize | R::FileSync | R::SeekFd | R::Stat | R::FileExists | R::RemoveFile | R::Mkdir
-                | R::ChmodExec | R::PathKind | R::RemoveDir | R::Rename | R::ArgsLen | R::ClockNs | R::UnixMs
+                | R::ChmodExec | R::PathKind | R::RemoveDir | R::Rename | R::FsAt | R::ArgsLen | R::ClockNs | R::UnixMs
                 | R::GetPid | R::Exit | R::CpuCount) | Builtin::Arg | Builtin::Getenv => Effects::IO,
             Builtin::Rt(R::AtomicLoad | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas
                 | R::ThreadSpawn | R::ThreadJoin | R::MutexLock | R::MutexUnlock | R::CondWait | R::CondSignal

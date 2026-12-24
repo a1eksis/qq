@@ -151,7 +151,7 @@ pub enum RuntimeFn {
     // Networking (TCP IPv4/host + non-blocking + poll; read/write/close reuse ReadFd/WriteFd/CloseFd).
     TcpListen, TcpLocalPort, TcpAccept, TcpConnect, FdSetNonblock, PollFds,
     // Portable filesystem & process helpers.
-    PathKind, ReadDir, Rename, RemoveDir, RealPath, GetPid,
+    PathKind, ReadDir, FsAt, Rename, RemoveDir, RealPath, GetPid,
     // Portable ISA / bit-manipulation / OS CSPRNG / raw instruction builtins.
     Crc32U8, Crc32U32, Crc32U64, Popcnt, Clz, Ctz, Bswap32, Bswap64, Umulh, SysRandom, HashSeed, AsmU32, Sha256Block,
 }
@@ -191,9 +191,10 @@ impl RuntimeFn {
             | Self::AtomicXchg | Self::ThreadSpawn | Self::CondWait | Self::FdSetNonblock
             | Self::PathKind | Self::RemoveDir | Self::Crc32U8 | Self::Crc32U32 | Self::Crc32U64 | Self::Umulh | Self::SysRandom | Self::Sha256Block => 2,
             Self::SeekFd | Self::WriteFd | Self::ReadFd | Self::RunProc | Self::Getenv | Self::AtomicCas
-            | Self::TcpListen | Self::ReadDir | Self::RealPath => 3,
-            Self::Stat | Self::PreadFd | Self::PwriteFd | Self::OpenFd | Self::Rename => 4,
+            | Self::TcpListen | Self::RealPath => 3,
+            Self::Stat | Self::PreadFd | Self::PwriteFd | Self::OpenFd | Self::ReadDir | Self::Rename => 4,
             Self::TcpConnect | Self::PollFds => 5,
+            Self::FsAt => 6,
         }
     }
 }

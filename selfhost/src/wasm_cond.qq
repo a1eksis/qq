@@ -358,9 +358,15 @@ pkg emit_bi(g *WGen, ex Expr, rty, bid, cty, dst uint) uses alloc mem:
   lget(&g.b, g.fp_loc); lget(&g.b, g.ti0); call_rt(g, RT_ARG_PTR); wasm_enc.op(&g.b, I64_ZEXT32); mem_op(&g.b, I64_ST, 0, d)
   lget(&g.b, g.fp_loc); lget(&g.b, g.ti0); call_rt(g, RT_ARG_LEN); wasm_enc.op(&g.b, I64_ZEXT32); mem_op(&g.b, I64_ST, 0, d + 8)
   fp_addr(g, d); return
+ if bid == BI_FS_AT:
+  // No host directory handles. Evaluate all arguments in source order before reporting unsupported.
+  for i..4 { _ev(g, ex, i, if i==0: T_I64 elif i==1: T_U64 else: T_STR); wasm_enc.op(&g.b, DROP) }
+  i64c(&g.b, -2 as uint); return
  if bid == BI_GETENV || bid == BI_READ_DIR || bid == BI_REALPATH:
   d = if dst != NO: dst else: alloc_tmp_ty(g, rty)
-  _ev_str_pair(g, ex, 0); fp_addr_i32(g, d + 8); call_rt(g, if bid == BI_GETENV: RT_GETENV else: bid - 13); lset(&g.b, g.ti0)
+  _ev_str_pair(g, ex, 0); fp_addr_i32(g, d + 8)
+  if bid == BI_READ_DIR { if ex.ival==2 { _ev(g, ex, 1, T_I64) } else: i64c(&g.b, -1 as uint) }
+  call_rt(g, if bid == BI_GETENV: RT_GETENV else: bid - 13); lset(&g.b, g.ti0)
   lget(&g.b, g.fp_loc); lget(&g.b, g.ti0); wasm_enc.op(&g.b, I64_ZEXT32); mem_op(&g.b, I64_ST, 0, d)
   lget(&g.b, g.fp_loc); lget(&g.b, g.ti0); wasm_enc.op(&g.b, I32_EQZ); wasm_enc.op(&g.b, I32_EQZ); wasm_enc.op(&g.b, I64_ZEXT32); mem_op(&g.b, I64_ST8, 0, d + 16)
   fp_addr(g, d); return

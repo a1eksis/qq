@@ -10,6 +10,7 @@ use std::time::Instant;
 
 mod fs_ops;
 mod proc_cap;
+mod fs_at;
 
 pub const MEM_BASE: u64 = 0x4000_0000;
 pub const MEM_SIZE: usize = 16 * 1024 * 1024;
@@ -416,7 +417,8 @@ impl<'a> Vm<'a> {
             }
             ChmodExec => { self.require_os()?; self.path_op(arg(0), arg(1), proc_cap::chmod_exec_no_follow) }
             PathKind => { self.require_os()?; self.rt_path_kind(arg(0), arg(1)) }
-            ReadDir => { self.require_os()?; self.rt_read_dir(arg(0), arg(1), arg(2)) }
+            ReadDir => { self.require_os()?; self.rt_read_dir(arg(0), arg(1), arg(2), arg(3)) }
+            FsAt => { self.require_os()?; self.rt_fs_at(a) }
             Rename => { self.require_os()?; self.rt_rename(arg(0), arg(1), arg(2), arg(3)) }
             RemoveDir => { self.require_os()?; self.path_op(arg(0), arg(1), |p| fs::remove_dir(p).is_ok()) }
             RealPath => { self.require_os()?; self.rt_real_path(arg(0), arg(1), arg(2)) }

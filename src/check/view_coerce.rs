@@ -199,6 +199,7 @@ impl Checker<'_> {
                     | R::Mkdir | R::ChmodExec | R::PathKind | R::RemoveDir | R::TcpListen | R::TcpConnect
             ) | Builtin::Getenv | Builtin::ReadDir | Builtin::RealPath
         )) || (pi < 2 && matches!(b, Builtin::Rt(R::Rename)))
+            || (matches!(pi, 2 | 3) && matches!(b, Builtin::Rt(R::FsAt)))
     }
 
     /// Plan pending cleanup when a temporary `Buf`/`Vec` is passed directly as a read-only view.

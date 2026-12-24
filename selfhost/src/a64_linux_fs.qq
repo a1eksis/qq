@@ -70,11 +70,29 @@ _open_path(a *Asm, flags, mm_pos uint) uint:
  a.patch_cc_here(opened, CC_GE); a.mov_reg(21, 0)
  p
 
+// Both arm64 targets use X2=-1 for a path or a directory fd and the exact name ".".
+// For the fd form, prepare openat(fd, ".", ...) with a fresh directory offset.
+pkg dir_args(a *Asm) uint uses alloc:
+ a.adds_imm(31, 2, 1); path = a.reserve()
+ a.lsr_imm(9, 2, 31); fd = a.reserve()
+ a.cmp_imm(1, 1); size = a.reserve()
+ a.ldr_uoff(9, 0, 1, 0); a.cmp_imm(9, '.' as uint); dot = a.reserve()
+ a.patch_cbnz_here(fd, 9); a.patch_cc_here(size, CC_NE)
+ a.movz(0, 0, 0); a.movz(1, 0, 0); a.ret()
+ a.patch_cc_here(dot, CC_EQ); a.stp_pre(FP, LR, SP, -32)
+ a.str_uoff(9, SP, 2, 16); a.add_imm(1, SP, 16); a.mov_reg(0, 2)
+ path
+
 // Compact aligned getdents64 batches in place. The output never overtakes
 // d_name. X19 is the packed length, X20 the allocation, X22 its capacity.
 pkg emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint uses alloc:
- p = _open_path(a, _O_DIRECTORY, mm_pos)
- a.add_imm_lsl12(SP, SP, 1); a.movz(19, 0, 0); a.movz(20, 0, 0); a.movz(22, 4096, 0)
+ p = a.pos(); path = dir_args(a)
+ a.mov_imm64(2, _O_DIRECTORY | O_CLOEXEC | 0x8000); svc(a, SYS_OPENAT) // O_NOFOLLOW
+ a.ldp_post(FP, LR, SP, 32); opened = a.reserve()
+ a.movz(0, 0, 0); a.movz(1, 0, 0); a.ret()
+ a.patch_tbz_here(opened, 0, 63); _ = _save(a); a.mov_reg(21, 0); ready = a.reserve()
+ a.patch_cc_here(path, CC_EQ); _ = _open_path(a, _O_DIRECTORY, mm_pos); a.add_imm_lsl12(SP, SP, 1)
+ a.patch_b_here(ready); a.movz(19, 0, 0); a.movz(20, 0, 0); a.movz(22, 4096, 0)
  a.stp_pre(23, 24, SP, -16); a.mov_imm64(23, dir_limits.ENTRIES); a.mov_imm64(24, dir_limits.BYTES)
  grow = a.pos()
  // One extra batch distinguishes exact fit from a truncated directory.

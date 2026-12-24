@@ -198,7 +198,6 @@ _emit_iface_call(g *XGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
  for ai..ex.ival { pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); slots[ab + pi] = _eval_arg_slot(g, g.sm.ctx.cargs[ex.d + ai].val, g.sm.fparams[im.par_s + pi].ty, sret_d, ai + 1 >= li) }
  _dispatch_slots(g, &slots, true, fns, 0, 0)
  if has_sret: fp_addr(g, RAX, sret_d)
-
 _emit_ind_call(g *XGen, ex ast.Expr, cty_id, dst uint):
  cty = g.sm.tys[cty_id]; is_cl = cty.kind == K_CLOSURE; rt = if is_cl: clos_ret(cty) else: cty.c
  x64_expr.emit_val(g, ex.a, 0); envs = 0
@@ -212,7 +211,6 @@ _emit_ind_call(g *XGen, ex ast.Expr, cty_id, dst uint):
  for i..ex.ival { pt = if i < cty.b: g.sm.tids[cty.a + i] else: ast.NO; slots.push(_eval_arg_slot(g, g.sm.ctx.cargs[ex.d + i].val, pt, sret_d, i + 1 >= li)) }
  _dispatch_slots(g, &slots, true, fns, 0, 0)
  if has_sret: fp_addr(g, RAX, sret_d)
-
 _emit_enum_call(g *XGen, ex ast.Expr, ei ExprInfo, eid, vi, dst uint):
  en = g.sm.enums[eid]
  if !en.is_tagged { g.a.mov_ri64(RAX, vi); return }
@@ -227,7 +225,6 @@ _emit_enum_call(g *XGen, ex ast.Expr, ei ExprInfo, eid, vi, dst uint):
   reset_tmp(g, mf)
  if dst != 0 && d != dst { emit_copy_fp(g, dst, d, en.size); d = dst }
  fp_addr(g, RAX, d)
-
 _ev(g *XGen, ex ast.Expr, i, to uint): x64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + i].val, to, 0)
 _ev_slot(g *XGen, ex ast.Expr, i, to uint) uint { _ev(g, ex, i, to); s = alloc_tmp(g, 8, 8); st64_fp(g, RAX, s); s }
 _rt1(g *XGen, ex ast.Expr, to, rtid uint) { _ev(g, ex, 0, to); g.a.mov_rr(x64_rt_linux.arg_reg(g.is_win, 0), RAX); call_rt(g, rtid); g.a.mark_call(1, g.is_win) }
@@ -235,7 +232,6 @@ _rt_str(g *XGen, ex ast.Expr, rtid uint):
  ae = g.sm.ctx.cargs[ex.d].val
  x64_sroa.load_str_pair(g, ae, x64_rt_linux.arg_reg(g.is_win, 0), x64_rt_linux.arg_reg(g.is_win, 1))
  call_rt(g, rtid); g.a.mark_call(2, g.is_win)
-
 _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
  w = g.is_win
  if bid == BI_CAST { x64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, cty, dst); return }
@@ -290,10 +286,15 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
   if bid in BI_FILE_STAT, BI_PATH_STAT: slots.push(_SLOT_IMM | ((bid == BI_PATH_STAT) as uint))
   rt = if bid == BI_FD_NB: RT_FD_NB elif bid == BI_POLL: RT_POLL else: bk_util.file_rt(bid, RT_FILE_SYNC)
   _dispatch_slots(g, &slots, false, 0, FX_RT, rt); return
- if bid == BI_ARG || bid == BI_GETENV || bid == BI_REALPATH || bid == BI_READ_DIR:
+ if bid in BI_ARG, BI_GETENV, BI_REALPATH, BI_READ_DIR:
   d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
   if bid == BI_ARG: _rt1(g, ex, T_U64, RT_ARG)
-  else: _rt_str(g, ex, if bid == BI_GETENV: RT_GETENV elif bid == BI_REALPATH: RT_REALPATH else: RT_READ_DIR)
+  elif bid == BI_READ_DIR:
+   ss = _ev_slot(g, ex, 0, T_STR)
+   if ex.ival == 2 { _ev(g, ex, 1, T_I64); g.a.mov_rr(x64_rt_linux.arg_reg(w, 2), RAX) } else: g.a.mov_ri64(x64_rt_linux.arg_reg(w, 2), -1 as uint)
+   ld64_fp(g, R10, ss); g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
+   call_rt(g, RT_READ_DIR); g.a.mark_call(3, w)
+  else: _rt_str(g, ex, if bid == BI_GETENV: RT_GETENV else: RT_REALPATH)
   fp_addr(g, R10, d); g.a.store(R10, 0, RAX, 8); g.a.store(R10, 8, RDX, 8)
   if bid != BI_ARG { g.a.test_(RAX, RAX); g.a.setcc(CC_NE, R11); g.a.movzx8(R11, R11); g.a.store(R10, 16, R11, 8) }
   g.a.mov_rr(RAX, R10); return
@@ -307,6 +308,11 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
   g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
   g.a.load(x64_rt_linux.arg_reg(w, 2), R11, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 3), R11, 8, 8)
   call_rt(g, RT_RENAME); g.a.mark_call(4, w); return
+ if bid == BI_FS_AT:
+  use slots=vec.with_cap<uint>(6); slots.push(_ev_slot(g,ex,0,T_I64)); slots.push(_ev_slot(g,ex,1,T_U64))
+  for i in 2..4:
+   ss=_ev_slot(g,ex,i,T_STR); ld64_fp(g,R10,ss); g.a.load(RAX,R10,0,8); ps=alloc_tmp(g,8,8); st64_fp(g,RAX,ps); slots.push(ps); g.a.load(RAX,R10,8,8); ns=alloc_tmp(g,8,8); st64_fp(g,RAX,ns); slots.push(ns)
+  _dispatch_slots(g,&slots,false,0,FX_RT,RT_FS_AT); return
  if bid == BI_OPEN_FD:
   ss = _ev_slot(g, ex, 0, T_STR); fs_ = _ev_slot(g, ex, 1, T_U64); ms = _ev_slot(g, ex, 2, T_U64)
   ld64_fp(g, R10, ss)
@@ -390,7 +396,6 @@ emit_u64_to_fp(a *Asm, dbl bool) uses alloc:
  a.test_(RAX, RAX); jb = a.jcc_rel32(CC_S); a.cvtsi2s(dbl, 0, RAX); jd = a.jmp_rel32()
  a.patch_here(jb); a.mov_rr(RCX, RAX); a.shr_i(RAX, 1); a.and_i(RCX, 1); a.or_(RAX, RCX)
  a.cvtsi2s(dbl, 0, RAX); a.fp_bin(dbl, SSE_ADD, 0, 0); a.patch_here(jd); a.mov_rx(dbl, RAX, 0)
-
 /// Exact saturating `f32/f64 -> i64` (`NaN -> 0`, `>= 2^63 -> i64::MAX`, `<= -2^63 -> i64::MIN`).
 emit_fp_to_i64(a *Asm, dbl bool) uses alloc:
  a.mov_xr(dbl, 0, RAX); a.mov_ri64(RCX, if dbl: 0x43e0000000000000 else: 0x5f000000)
@@ -399,7 +404,6 @@ emit_fp_to_i64(a *Asm, dbl bool) uses alloc:
  a.cvtts2si(dbl, RAX, 0); jd0 = a.jmp_rel32(); a.patch_here(jnan); a.mov_ri64(RAX, 0); jd1 = a.jmp_rel32()
  a.patch_here(jmax); a.mov_ri64(RAX, 0x7fffffffffffffff); jd2 = a.jmp_rel32()
  a.patch_here(jmin); a.mov_ri64(RAX, 0x8000000000000000); a.patch_here(jd0); a.patch_here(jd1); a.patch_here(jd2)
-
 /// Exact saturating `f32/f64 -> u64` (`NaN || <= 0.0 -> 0`, `>= 2^64 -> u64::MAX`).
 emit_fp_to_u64(a *Asm, dbl bool) uses alloc:
  a.mov_xr(dbl, 0, RAX); a.xorp(dbl, 1, 1); a.ucomis(dbl, 0, 1); jz = a.jcc_rel32(CC_BE)
@@ -413,7 +417,6 @@ emit_fp_to_u64(a *Asm, dbl bool) uses alloc:
  a.patch_here(jmax); a.mov_ri64(RAX, 0xffffffffffffffff); jd2 = a.jmp_rel32()
  a.patch_here(jz); a.mov_ri64(RAX, 0)
  a.patch_here(jd0); a.patch_here(jd1); a.patch_here(jd2)
-
 /// Signed `RAX / RCX` (or `%`) guarding `INT64_MIN / -1` against x86 `#DE`.
 emit_sdiv_checked(a *Asm, rem bool) uses alloc:
  a.cmp_i(RCX, -1); j_div = a.jcc_rel32(CC_NE)
@@ -421,7 +424,6 @@ emit_sdiv_checked(a *Asm, rem bool) uses alloc:
  j_d = a.jmp_rel32(); a.patch_here(j_div); a.cqo(); a.idiv(RCX)
  if rem: a.mov_rr(RAX, RDX)
  a.patch_here(j_d)
-
 /// Parallel-move incoming scalar/pointer params from ABI arg regs & stack into pinned regs / stack slots.
 emit_params_reg(g *XGen, f *FnInfo, has_sret bool, nslots, n_arg, sbase uint) uses alloc:
  srcs = vec.with_cap<uint>(nslots); dsts = vec.with_cap<uint>(nslots); sl = 0

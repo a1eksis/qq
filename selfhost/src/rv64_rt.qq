@@ -1,6 +1,6 @@
 /// Zero-libc static `riscv64-linux` (`ecall`) runtime thunks and ELF64/raw linkers.
 
-import rv_common.*; import rv64_asm.*; import ast.*
+import rv_common.*; import rv64_asm.*; import ast.*; import rv64_fs_at
 import std/bytes
 import linux_abi.*
 
@@ -27,7 +27,7 @@ _rest_s(a *Asm, sz, ns uint):
  a.ld(RA, SP, (sz - 8) as int); a.addi(SP, SP, sz as int); a.ret()
 
 /// Emits used zero-libc Linux RISC-V 64 runtime thunks.
-emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
+emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, need_fs_at, has_trap bool, ro *Buf) RtOut uses alloc mem:
  // Each forward branch stays within one fixed-size runtime routine.
  saved_short = a.short_br; a.short_br = true
  rpos = vec.filled<uint>(RT_COUNT, NO)
@@ -58,6 +58,7 @@ emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, has_trap bool, ro *Buf) 
   rpos[RT_FILE_SYNC] = a.pos(); full = a.b_fwd(BR_EQ, A1, ZERO)
   _ = _emit_sys_leaf(a, SYS_FDATASYNC); a.patch_j_here(full); _ = _emit_sys_leaf(a, SYS_FSYNC)
  if has_rt(used, RT_TRUNCATE): rpos[RT_TRUNCATE] = _emit_sys_leaf(a, SYS_FTRUNCATE)
+ if need_fs_at: rpos[RT_FS_AT] = rv64_fs_at.emit_linux(a)
  if has_rt(used, RT_SEEK): rpos[RT_SEEK] = _emit_sys_leaf(a, SYS_LSEEK)
  if has_rt(used, RT_PREAD): rpos[RT_PREAD] = _emit_sys_leaf(a, SYS_PREAD64)
  if has_rt(used, RT_PWRITE): rpos[RT_PWRITE] = _emit_sys_leaf(a, SYS_PWRITE64)
@@ -320,31 +321,31 @@ _walk_path(a *Asm):
 
 // Compact getdents64 batches in place. S1 is the output length, S2 the allocation.
 _emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint:
- p = _open_path(a, 1 << 16, mm_pos) // O_DIRECTORY
- a.add_imm(SP, SP, 4096); a.li(S1, 0); a.li(S2, 0); a.li(A1, 4096)
- a.li(A3, dir_limits.ENTRIES); grow = a.pos()
+ p = a.pos(); a.addi(T0, A2, 1); path = a.b_fwd(BR_EQ, T0, ZERO)
+ a.srli(T0, A2, 31); fd = a.b_fwd(BR_NE, T0, ZERO); a.li(T0, 1); size = a.b_fwd(BR_NE, A1, T0)
+ a.lbu(T0, A0, 0); a.li(T1, '.' as uint); name = a.b_fwd(BR_NE, T0, T1)
+ a.addi(SP, SP, -16); a.sh(T0, SP, 0); a.mv(A0, A2); a.mv(A1, SP)
+ a.li(A2, O_CLOEXEC | (3 << 16)); syscall(a, SYS_OPENAT); a.addi(SP, SP, 16) // O_DIRECTORY | O_NOFOLLOW
+ opened = a.b_fwd(BR_GE, A0, ZERO); a.patch_j_here(fd); a.patch_j_here(size); a.patch_j_here(name); a.li(A0, 0); a.li(A1, 0); a.ret()
+ a.patch_j_here(opened); _save_s(a, 64, 3); a.mv(S3, A0); ready = a.j_fwd()
+ a.patch_j_here(path); _ = _open_path(a, 1 << 16, mm_pos); a.add_imm(SP, SP, 4096)
+ a.patch_j_here(ready); a.li(S1, 0); a.li(S2, 0); a.li(A1, 4096); a.li(A3, dir_limits.ENTRIES); grow = a.pos()
  a.li(T0, dir_limits.BYTES); a.bcc(BR_NE, A1, T0, 2); a.addi(A1, A1, 512) // EOF probe at exact fit
  a.sd(A1, SP, 0); a.sd(A3, SP, 8); a.mv(A0, S2); a.call_pos(realloc_pos); a.mv(S2, A0); a.ld(A3, SP, 8)
  batch = a.pos(); a.li(T0, dir_limits.BYTES); large = a.b_fwd(BR_LTU, T0, S1)
- a.ld(T0, SP, 0); a.add(T1, S2, S1)
- a.addi(A1, T1, 7); a.andi(A1, A1, -8) // aligned dirents even after odd-length names
+ a.ld(T0, SP, 0); a.add(T1, S2, S1); a.addi(A1, T1, 7); a.andi(A1, A1, -8) // aligned dirents
  a.sub(T2, A1, S2); a.sub(A2, T0, T2); a.li(T2, 512); room = a.b_fwd(BR_GEU, A2, T2)
- a.slli(A1, T0, 1); a.j_pos(grow)
- a.patch_j_here(room); a.li(T2, 65536); a.bcc(BR_GEU, T2, A2, 2); a.mv(A2, T2)
- a.mv(A0, S3); syscall(a, SYS_GETDENTS64)
- a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, batch)
- err = a.b_fwd(BR_LT, A0, ZERO); eof = a.b_fwd(BR_EQ, A0, ZERO)
- a.add(T0, A1, A0)
+ a.slli(A1, T0, 1); a.j_pos(grow); a.patch_j_here(room); a.li(T2, 65536); a.bcc(BR_GEU, T2, A2, 2); a.mv(A2, T2)
+ a.mv(A0, S3); syscall(a, SYS_GETDENTS64); a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, batch)
+ err = a.b_fwd(BR_LT, A0, ZERO); eof = a.b_fwd(BR_EQ, A0, ZERO); a.add(T0, A1, A0)
  entry = a.pos(); a.lhu(T2, A1, 16); a.lbu(T5, A1, 18); a.addi(T3, A1, 19); a.add(A1, A1, T2)
  a.li(T4, '.' as uint); a.lbu(T2, T3, 0); plain = a.b_fwd(BR_NE, T2, T4)
  a.lbu(T2, T3, 1); dot = a.b_fwd(BR_EQ, T2, ZERO); other = a.b_fwd(BR_NE, T2, T4)
  a.lbu(T2, T3, 2); dots = a.b_fwd(BR_EQ, T2, ZERO)
- a.patch_j_here(plain); a.patch_j_here(other)
- a.addi(A3, A3, -1); many = a.b_fwd(BR_LT, A3, ZERO)
- a.li(T4, 0); a.li(T6, 8); jf = a.b_fwd(BR_EQ, T5, T6); a.li(T6, 4); jd = a.b_fwd(BR_EQ, T5, T6); a.li(T6, 10); jl = a.b_fwd(BR_EQ, T5, T6); jx = a.j_fwd()
- a.patch_j_here(jf); a.li(T4, 1); jfd = a.j_fwd()
- a.patch_j_here(jd); a.li(T4, 2); jdd = a.j_fwd()
- a.patch_j_here(jl); a.li(T4, 3); a.patch_j_here(jx); a.patch_j_here(jfd); a.patch_j_here(jdd)
+ a.patch_j_here(plain); a.patch_j_here(other); a.addi(A3, A3, -1); many = a.b_fwd(BR_LT, A3, ZERO)
+ a.li(T4, 0); a.li(T6, 8); a.bcc(BR_NE, T5, T6, 2); a.li(T4, 1)
+ a.li(T6, 4); a.bcc(BR_NE, T5, T6, 2); a.li(T4, 2)
+ a.li(T6, 10); a.bcc(BR_NE, T5, T6, 2); a.li(T4, 3)
  a.sb(T4, T1, 0); a.addi(T1, T1, 1); copy = a.pos()
  a.lbu(T2, T3, 0); a.sb(T2, T1, 0); a.addi(T3, T3, 1); a.addi(T1, T1, 1); a.b_pos(BR_NE, T2, ZERO, copy)
  a.patch_j_here(dot); a.patch_j_here(dots); a.b_pos(BR_LTU, A1, T0, entry)
@@ -449,7 +450,6 @@ _emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
  if signed { j_n = a.b_fwd(BR_EQ, S1, ZERO); a.addi(A0, A0, -1); a.li(T0, '-' as uint); a.sb(T0, A0, 0); a.addi(A1, A1, 1); a.patch_j_here(j_n) }
  a.addi(A2, A1, 1); a.mv(A1, A0); a.li(A0, 1); syscall(a, SYS_WRITE)
  a.ld(S1, SP, 0); a.ld(RA, SP, 8); a.addi(SP, SP, 48); a.ret(); p
-
 _patch_fixups(g *RGen, rt_pos const []uint, text_va, ro_va, glob_va uint, is_raw bool, err *str) bool:
  a = &g.a
  for fi..a.fixups.len:

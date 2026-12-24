@@ -87,7 +87,17 @@ emit_realpath(a *Asm,ro *Buf,cstr_pos,alloc_pos,free_pos,fmt_pos uint) uint uses
 // Compact each getdents64 batch in place. Output never overtakes d_name.
 emit_read_dir(a *Asm,cstr_pos,realloc_pos,free_pos uint) uint uses alloc:
  p=prolog(a,3,R12,R13,R14,16)
- bad=_open(a,cstr_pos,free_pos,_O_DIRECTORY)
+ // RDX=-1 selects a path. Reopen "." for a fresh directory offset.
+ a.cmp_i(RDX,-1); at=a.jcc_rel32(CC_NE)
+ path_err=_open(a,cstr_pos,free_pos,_O_DIRECTORY); path_ok=a.jmp_rel32()
+ a.patch_here(at); a.cmp_i(RDX,0x7fffffff); fd=a.jcc_rel32(CC_A)
+ a.cmp_i(RSI,1); size=a.jcc_rel32(CC_NE)
+ a.load(R8,RDI,0,1); a.cmp_i(R8,'.' as int); name=a.jcc_rel32(CC_NE)
+ a.store(RSP,0,R8,2); a.mov_rr(RDI,RDX); a.mov_rr(RSI,RSP)
+ a.mov_ri64(RDX,_O_DIRECTORY|_O_CLOEXEC|(1<<17)); sys(a,_SYS_OPENAT) // O_NOFOLLOW
+ a.mov_rr(R12,RAX); a.test_(R12,R12); at_ok=a.jcc_rel32(CC_GE)
+ a.patch_here(fd); a.patch_here(size); a.patch_here(name); a.patch_here(path_err); bad=a.jmp_rel32()
+ a.patch_here(path_ok); a.patch_here(at_ok)
  a.mov_ri64(R13,0); a.mov_ri64(R14,0); a.mov_ri64(RSI,4096)
  a.mov_ri64(R10,dir_limits.ENTRIES)
  grow=a.pos()

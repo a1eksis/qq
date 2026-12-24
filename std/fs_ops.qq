@@ -1,15 +1,9 @@
 /// Internal staging, recursive tree removal, temp-path, and directory-walk helpers for `std/fs`.
 
-import std/fs
-import std/io
-import std/os
-import std/path as paths
-import std/rand
-import std/str
-import std/vec
+import std/fs; import std/fs_at; import std/io
+import std/os; import std/path as paths; import std/rand; import std/str
 
 const _HEX="0123456789abcdef"
-
 pkg ok_path(s str) bool: s.len>0&&str.index_of_byte(s,0)==none
 pkg trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
 pkg mode_with_exec(mode uint) uint: (mode&0o7777)|((mode&0o444)>>2)
@@ -54,6 +48,10 @@ pkg push_join(b *str.Buf,dir,nm str) uses alloc:
 pkg mkdir_all_d(path str,depth uint)!io uses io:
  p=trim_slash(path)
  if !ok_path(p)||depth>128: fail io
+ if fs_at.supported():
+  _at_path_ok(p,depth) else io
+  fs_at.close(fs_at.open_dir(p,true)?)
+  return
  k=sys_path_kind(p)
  if k==fs.PK_DIR: return
  if k==fs.PK_FILE||k==fs.PK_OTHER: fail io
@@ -78,6 +76,33 @@ _remove_all_d(path str,depth uint)!io uses io alloc:
   _remove_all_d(cb.as_str(),depth+1)?
  sys_rmdir(path)==0 else io
 
+_at_path_ok(path str,depth uint) bool:
+ start=0; parts=0
+ for i in 0..path.len:
+  if path[i]=='/':
+   name=path[start..i]
+   if name==".."||name.len>255: return false
+   if name.len>0 { parts+=1; if parts>129-depth: return false }
+   start=i+1
+ name=path[start..]
+ if name==".."||name.len>255: return false
+ if name.len>0: parts+=1
+ parts<=129-depth
+
+_remove_all_at(parent int,name str,depth uint)!io uses io alloc:
+ if depth>128: fail io
+ k=fs_at.kind_at(parent,name)
+ if k==fs.PK_MISSING: return
+ k>=0 else io
+ if k==fs.PK_DIR:
+  fd=fs_at.open_dir_at(parent,name)
+  fd>=0 else io
+  defer fs_at.close(fd)
+  d=fs.list_dir_fd(fd)?
+  for child,_ in d.iter(): _remove_all_at(fd,child,depth+1)?
+  fs_at.rmdir_at(parent,name)==0 else io
+ else: fs_at.unlink_at(parent,name)==0 else io
+
 // Never let an environment override turn a literal POSIX backslash into a separator.
 _windows_path(path str) bool!io uses io alloc:
  if !(path.len>=2&&path[1]==':')&&!str.starts_with(path,"//")&&!str.contains(path,"\\"): return false
@@ -89,10 +114,33 @@ pkg remove_all_impl(path str)!io uses io alloc:
  ok_path(path) else io
  win=_windows_path(path)?
  p=paths.removal_target(path,win) else io
+ if fs_at.supported():
+  pair=fs_at.parent(p,true)?; fd=pair.0; name=pair.1
+  if fd<0: return
+  defer fs_at.close(fd)
+  _remove_all_at(fd,name,0)?
+  return
  _remove_all_d(p,0)?
 
+pkg remove_dir_impl(path str)!io uses io:
+ ok_path(path) else io
+ if fs_at.supported():
+  pair=fs_at.parent(path)?; defer fs_at.close(pair.0)
+  if fs_at.kind_at(pair.0,pair.1)!=fs.PK_DIR||fs_at.rmdir_at(pair.0,pair.1)!=0: fail io
+  return
+ sys_rmdir(path)==0 else io
+
+// A negative parent selects the host's path API on targets without directory handles.
+_kind(parent int,name str) int uses io: if parent<0: sys_path_kind(name) else: fs_at.kind_at(parent,name)
+
+_replaceable(k int,replace_link bool) bool: k==fs.PK_MISSING||k==fs.PK_FILE||(replace_link&&k==fs.PK_LINK)
+
+_discard(parent int,stage str) uses io:
+ if parent<0: _=remove_file(stage)
+ else: _=fs_at.unlink_at(parent,stage)
+
 // Preserve the sibling prefix and refresh only the last 32 bytes on collision.
-_open_stage(name bytes,mode uint) int!open|io uses io:
+_open_stage(parent int,name bytes,mode uint) int!open|io uses io:
  mode!=0 else io
  tail=name[name.len-32..]
  rnd byte[16]
@@ -101,50 +149,68 @@ _open_stage(name bytes,mode uint) int!open|io uses io:
   for i,b in rnd:
    tail[2*i]=_HEX[b>>4]
    tail[2*i+1]=_HEX[b&15]
-  fd=open_fd(name as str,4,mode)
+  stage=name as str
+  fd=if parent<0: open_fd(stage,4,mode) else: fs_at.create_at(parent,stage,mode)
   if fd>=0: return fd
-  if sys_path_kind(name as str)==fs.PK_MISSING: fail open
+  if _kind(parent,stage)==fs.PK_MISSING: fail open
  fail io
 
-_can_replace(path str,replace_link bool) bool uses io:
- k=sys_path_kind(path)
- k==fs.PK_MISSING||k==fs.PK_FILE||(replace_link&&k==fs.PK_LINK)
+_publish(parent int,stage,dst str,replace_link bool)!io uses io:
+ _kind(parent,stage)==fs.PK_FILE&&_replaceable(_kind(parent,dst),replace_link) else io
+ if parent<0: sys_rename(stage,dst)==0 else io
+ else: fs_at.rename_at(parent,stage,parent,dst)==0 else io
 
-_publish(tp,dst str,replace_link bool)!io uses io:
- if !fs.is_file(tp)||!_can_replace(dst,replace_link)||sys_rename(tp,dst)!=0:
-  _=remove_file(tp); fail io
-
-pkg copy_file_impl(src,dst str,exec_bit bool,mode uint,replace_link,preserve_mode bool)!io uses io:
- if !ok_path(src)||!ok_path(dst)||dst[dst.len-1]=='/': fail io
- if sys_path_kind(src)!=fs.PK_FILE||!_can_replace(dst,replace_link): fail io
- if src==dst&&!exec_bit: return
- // The allocation-free copy API uses OS only to choose the staging prefix.
- dir=paths.sibling_prefix(dst,os.is_windows())
- if dir.len>4033||dir.len==dst.len: fail io
- sf=fs.open(src) !open: fail io
- if preserve_mode: mode=sf.stat()?.mode&0o777
- mode=mode&0o7777
- if exec_bit: mode=mode_with_exec(mode)
- tbuf byte[4096]
- pid=sys_getpid()
+_stage_name(dir str,tbuf bytes) bytes!io:
  pfx=".qqcp."
+ dir.len<=tbuf.len-pfx.len-32 else io
  for i,c in dir: tbuf[i]=c
  for i,c in pfx: tbuf[dir.len+i]=c
- pos=dir.len+pfx.len
- for i..8: tbuf[pos+i]=_HEX[(pid>>((7-i)*4))&15]
- tbuf[pos+8]='.'
- name=tbuf[..pos+9+32]
- dfd=_open_stage(name,mode) !_: fail io
- tp=name as str
+ tbuf[..dir.len+pfx.len+32]
+
+_copy_file_at(sp int,src str,dp int,dst str,exec_bit bool,mode uint,replace_link,preserve_mode bool)!io uses io:
+ _kind(sp,src)==fs.PK_FILE else io
+ dk=_kind(dp,dst)
+ _replaceable(dk,replace_link) else io
+ fd=if sp<0: open_fd(src,0,0) else: fs_at.open_file_at(sp,src)
+ fd>=0 else io
+ defer fs_at.close(fd)
+ win=dp<0&&fs_at.windows()
+ if preserve_mode:
+  if dk==fs.PK_FILE&&!exec_bit:
+   if dp>=0||win:
+    same=fs_at.same_file(fd,dst,if dp<0: 0 else: dp)
+    same>=0 else io
+    if same==1: return
+   elif src==dst: return
+  st uint[3]; file_stat(fd as uint,&st)==0 else io
+  mode=st[2]&0o777
+ mode=mode&0o7777
+ if exec_bit: mode=mode_with_exec(mode)
+ dir=if dp<0: paths.sibling_prefix(dst,win) else: ""
+ dir.len<dst.len else io
+ tbuf byte[4096]
+ name=_stage_name(dir,tbuf[..])?
+ out=_open_stage(dp,name,mode) !_: fail io
+ stage=name as str
+ published=false
+ defer { fs_at.close(out); if !published: _discard(dp,stage) }
  buf byte[65536]
- ok=true
  while true:
-  r=sf.read(buf[..]) !read { ok=false; break }
-  if r==0: break
-  if !io.write_all_fd(dfd,buf[..r] as str) { ok=false; break }
- sf.close()
- if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
- _publish(tp,dst,replace_link)?
+  n=io.read_bytes_fd(fd as uint,buf[..]) !read: fail io
+  if n==0: break
+  io.write_all_fd(out,buf[..n] as str) else io
+ fs_at.close(fd); fd= -1
+ rc=close_fd(out as uint); out=-1
+ rc==0 else io
+ _publish(dp,stage,dst,replace_link)?
+ published=true
+
+pkg copy_file_impl(src,dst str,exec_bit bool,mode uint,replace_link,preserve_mode bool)!io uses io:
+ if !ok_path(src)||!ok_path(dst)||src[src.len-1]=='/'||dst[dst.len-1]=='/': fail io
+ if !fs_at.supported(): return _copy_file_at(-1,src,-1,dst,exec_bit,mode,replace_link,preserve_mode)?
+ sp=fs_at.parent(src)?; defer fs_at.close(sp.0)
+ dp=fs_at.parent(dst)?; defer fs_at.close(dp.0)
+ _copy_file_at(sp.0,sp.1,dp.0,dp.1,exec_bit,mode,replace_link,preserve_mode)?
 
 _valid_prefix(p str) bool:
  if p==".."||p.len>128: return false
@@ -157,24 +223,35 @@ _push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
  rand.fill_random(rnd[..nb]) !rand: fail io
  for i..nb { v=rnd[i]; b.push_byte(_HEX[v>>4]); b.push_byte(_HEX[v&15]) }
 
+_write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link bool,name bytes)!open|write|io uses io:
+ _replaceable(_kind(parent,path),replace_link) else io
+ mode=mode&0o7777
+ if exec_bit: mode=mode_with_exec(mode)
+ fd=_open_stage(parent,name,mode)?
+ stage=name as str
+ published=false
+ defer { fs_at.close(fd); if !published: _discard(parent,stage) }
+ io.write_all_fd(fd,data) else write
+ rc=close_fd(fd as uint); fd=-1
+ rc==0 else write
+ _publish(parent,stage,path,replace_link)?
+ published=true
+
 pkg write_atomic_impl(path,data str,mode uint,exec_bit,replace_link bool)!open|write|io uses io alloc:
- if !ok_path(path)||path[path.len-1]=='/'||!_can_replace(path,replace_link): fail io
- win=_windows_path(path)?
- dir=paths.sibling_prefix(path,win)
- if dir.len==path.len: fail io
+ if !ok_path(path)||path[path.len-1]=='/': fail io
  pfx=".qq.tmp."
+ if fs_at.supported():
+  pair=fs_at.parent(path) !io: fail open
+  defer fs_at.close(pair.0)
+  name byte[40]
+  for i,c in pfx: name[i]=c
+  return _write_atomic_at(pair.0,pair.1,data,mode,exec_bit,replace_link,name[..])?
+ dir=paths.sibling_prefix(path,_windows_path(path)?)
+ dir.len<path.len else io
  suffix byte[32]
  tb=str.buf_with_cap(dir.len+pfx.len+suffix.len)
- tb.push(dir)
- tb.push(pfx)
- tb.push(suffix[..] as str)
- stage_mode=mode&0o7777
- if exec_bit: stage_mode=mode_with_exec(stage_mode)
- fd=_open_stage(tb[..],stage_mode)?
- tp=tb.as_str()
- wok=io.write_all_fd(fd,data)
- if close_fd(fd as uint)!=0||!wok { _=remove_file(tp); fail write }
- _publish(tp,path,replace_link)?
+ tb.push(dir); tb.push(pfx); tb.push(suffix[..] as str)
+ _write_atomic_at(-1,path,data,mode,exec_bit,replace_link,tb[..])?
 
 pkg temp_file_path_impl(prefix str) str.Buf!io uses io alloc:
  _valid_prefix(prefix) else io
@@ -235,6 +312,22 @@ _copy_dir_d(src,dst str,depth uint)!io uses io alloc:
   elif k==fs.PK_FILE: copy_file_impl(sb.as_str(),db.as_str(),false,0,false,true)?
   else: fail io
 
+_copy_dir_at(src,dst int,depth uint)!io uses io alloc:
+ if depth>128: fail io
+ d=fs.list_dir_fd(src)?
+ d.sort_names()
+ for name,raw_kind in d.iter():
+  kind=if raw_kind==fs.PK_OTHER: fs_at.kind_at(src,name) else: raw_kind
+  if kind==fs.PK_DIR:
+   sf=fs_at.open_dir_at(src,name); sf>=0 else io
+   defer fs_at.close(sf)
+   if fs_at.kind_at(dst,name)==fs.PK_MISSING: _=fs_at.mkdir_at(dst,name)
+   df=fs_at.open_dir_at(dst,name); df>=0 else io
+   defer fs_at.close(df)
+   _copy_dir_at(sf,df,depth+1)?
+  elif kind==fs.PK_FILE: _copy_file_at(src,name,dst,name,false,0,false,true)?
+  else: fail io
+
 pkg copy_dir_impl(src,dst str)!io uses io alloc:
  if !ok_path(src)||!ok_path(dst): fail io
  win=_windows_path(src)?||_windows_path(dst)?
@@ -245,48 +338,35 @@ pkg copy_dir_impl(src,dst str)!io uses io alloc:
  src_rp=fs.real_path(s)?
  anc_rp=_nearest_real_path(d,win)?
  if _is_same_or_inside(src_rp.as_str(),anc_rp.as_str()): fail io
+ if fs_at.supported():
+  _at_path_ok(d,0) else io
+  sf=fs_at.open_dir(s)?; defer fs_at.close(sf)
+  df=fs_at.open_dir(d,true,false,sf)?; defer fs_at.close(df)
+  return _copy_dir_at(sf,df,0)?
  _copy_dir_d(s,d,0)?
 
 pkg temp_dir_new_impl(prefix str) str.Buf!io uses io alloc:
  _valid_prefix(prefix) else io
  base=os.temp_dir()
+ at=fs_at.supported(); resolved=str.buf_new()
+ if at { resolved=fs.real_path(base)?; base=resolved.as_str() }
+ defer resolved.close()
  b=str.buf_new()
  for _..16:
   b.clear(); push_join(&b,base,prefix)
   _push_rand_hex(&b,8)?
   dp=b.as_str()
+  if at:
+   pair=fs_at.parent(dp)?; parent=pair.0; name=pair.1
+   defer fs_at.close(parent)
+   if fs_at.mkdir_at(parent,name)!=0: continue
+   fd=fs_at.open_dir_at(parent,name)
+   if fd>=0:
+    defer fs_at.close(fd)
+    if fs_at.private_dir(fd): return b
+    if fs_at.set_private_at(parent,name)==0&&fs_at.private_dir(fd): return b
+   _=fs_at.rmdir_at(parent,name)
+   fail io
   if sys_path_kind(dp)!=fs.PK_MISSING: continue
   if mkdir(dp)==0&&sys_path_kind(dp)==fs.PK_DIR: return b
  fail io
-
-// The full and relative paths borrow the scratch buffer during visit.
-pkg walk_each_impl(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc:
- r=trim_slash(root)
- fs.is_dir(r) else io
- if limit==0: return
- stk=str.buf_new(); cur=str.buf_new()
- push_join(&cur,r,"")
- base=cur.len
- prefixes=vec.new<uint>()
- todo=vec.new<(uint,uint,byte)>()
- todo.push((0,0,fs.PK_DIR as byte))
- while todo.pop() as item:
-  off,dep,kind=item
-  // Pending siblings reuse their parent prefix in cur. Only names live in stk.
-  if dep>0:
-   cur.truncate(prefixes[dep-1]); cur.push(stk.as_str()[off..])
-   stk.truncate(off)
-  cs=cur.as_str(); rel=cs[base..]
-  k=if dep==0: fs.PK_DIR as byte elif kind!=fs.PK_OTHER as byte: kind else: sys_path_kind(cs) as byte
-  if dep>0: visit(cs,rel,k)
-  if dep>=limit||k!=fs.PK_DIR as byte: continue
-  dl=fs.list_dir(if dep==0: r else: cs)?
-  i=dl.len()
-  if i==0: continue
-  dl.sort_names()
-  if dep>0: cur.push_byte('/')
-  prefixes.truncate(dep); prefixes.push(cur.len)
-  while i>0:
-   i--
-   todo.push((stk.len,dep+1,dl.kind(i) as byte))
-   stk.push(dl.name(i))

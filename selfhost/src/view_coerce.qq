@@ -87,10 +87,77 @@ check_temp_owner_view(sc *SCtx, id, dst uint) uses alloc mem io:
   return
  safety_borrow.check_temp_view(sc, id)
 
-/// Reject calling a view-retaining function with a temporary `Buf`/`Vec` coerced via D1 (E122).
+// Only standard view getters preserve the storage across a slice.
+pkg slice_source(sm *Sema,id uint) uint:
+ source=safety_alias.store_base(sm.ctx,id)
+ if source==id: return id
+ recv=view_getter(sm,source)
+ if recv==NO: source else: recv
+
+pkg view_getter(sm *Sema,source uint) uint:
+ ex=sm.ctx.exprs[source]
+ if ex.kind!=EK_CALL || ex.ival!=0 || sm.einfo[ex.a].rk!=RK_METHOD: return NO
+ field=sm.ctx.exprs[ex.a]
+ if field.kind!=EK_FIELD: return NO
+ recv=field.a; ty=sm.einfo[recv].ty; pt=sm.einfo[source].ty
+ if ty==NO || sm.is_ptr(ty): return NO
+ sid=sm.struct_of(ty); fid=sm.einfo[ex.a].r1
+ if sid==NO || fid>=sm.fns.len: return NO
+ f=sm.fns[fid]
+ if f.recv==NO || f.module!=sm.structs[sid].module || !sm.ctx.mods[f.module].is_std || f.is_priv || f.fallible || f.par_n!=0: return NO
+ elem=sm.vec_buf_elem(ty)
+ if field.s=="as_str" && sm.structs[sid].name=="Buf" && elem==T_U8 && pt==T_STR: return recv
+ if field.s=="as_slice" && pt!=NO && sm.tys[pt].kind==K_SLICE && !sm.tys[pt].flag && sm.tys[pt].a==elem: return recv
+ if field.s=="as_const_slice" && pt!=NO && sm.tys[pt].kind==K_SLICE && sm.tys[pt].flag && sm.tys[pt].a==elem: return recv
+ NO
+
+pkg field_root(sm const *Sema,root uint) uint:
+ while sm.ctx.exprs[root].kind==EK_FIELD && sm.einfo[root].rk==RK_FIELD:
+  p=sm.ctx.exprs[root].a
+  if sm.einfo[p].ty==NO || sm.tys[sm.einfo[p].ty].kind!=K_STRUCT: break
+  root=p
+ root
+
+_view_parts(sm *Sema,id uint) (uint,uint):
+ source=slice_source(sm,id)
+ (source,if source==id: source else: field_root(sm,source))
+
+// A scalar field of an indexed record still reads the slice backing.
+pkg slice_read_root(sm *Sema,root uint) uint:
+ view=root
+ if sm.ctx.exprs[root].kind==EK_INDEX && sm.einfo[root].ty!=NO && sm.tys[sm.einfo[root].ty].kind==K_STRUCT: view=sm.ctx.exprs[root].a
+ source=slice_source(sm,view)
+ if source==view: NO else: field_root(sm,source)
+
+// A discarded slice or a scalar read finishes the borrow after all its bounds.
+pkg plan_slice_read(sc *SCtx, id, root uint, dest byte) uint uses alloc mem:
+ sm=sc.sm
+ if dest==drop_live.DEST_PLACE || sc.dl.fid==NO || !sc.sum.is_owning_expr(sm,root): return NO
+ kind=sm.ctx.exprs[id].kind
+ if kind==EK_SLICE:
+  if !drop_live.dest_discards(dest): return NO
+ elif kind==EK_INDEX || sm.einfo[id].rk==RK_FIELD:
+  ty=sm.unwrap_opts(sm.einfo[id].ty)
+  if ty==NO || !(ty==T_BOOL || sm.is_int(ty) || sm.is_float(ty)): return NO
+ elif sm.einfo[id].rk!=RK_SLICE_LEN: return NO
+ if !drop_projection.fresh_base(sc,root,sm.vec_buf_elem(sm.einfo[root].ty)!=NO): return NO
+ drop_live.note_temp(sc,root,sc.in_trust,false,scope=id+1)
+ root
+
+// Element writes through an explicit slice do not extend its borrow.
+writable_slice(sm *Sema, owner, arg, pt uint) bool:
+ if owner == arg || pt == NO: return false
+ t = sm.tys[sm.unwrap_opts(pt)]
+ elem = if t.kind == K_BYTES: T_U8 elif t.kind == K_SLICE && !t.flag: t.a else: return false
+ ty = sm.einfo[owner].ty
+ ty != NO && !sm.is_ptr(ty) && sm.vec_buf_elem(ty) == elem
+
+/// Reject calls retaining an implicit or sliced view of a temporary owner (E122).
 check_call_temp_owner_view(sc *SCtx, fid, slot, arg, pt uint) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || !owner_view(sc.sm, arg, pt): return
- if safety_view.temporary_owner(sc, arg) != NO && fstr.may_keep_view(sc, fid, slot):
+ if sc.in_trust || sc.fn_has_mem: return
+ src = slice_source(sc.sm, arg)
+ writable = writable_slice(sc.sm, src, arg, pt)
+ if (writable || owner_view(sc.sm, src, pt)) && safety_view.temporary_owner(sc, src) != NO && fstr.may_keep_view(sc, fid, slot, writable):
   e = sc.sm.ctx.exprs[arg]
   emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
 
@@ -103,11 +170,12 @@ indirect_may_keep_view(sc *SCtx, call, idx, slot, limit, gm uint) bool uses allo
  for d..r.n { if (tbl.rows[r.start + d] & bit) != 0: return true }
  false
 
-/// Reject passing a D1-coerced temporary `Buf`/`Vec` to an indirect call that may retain the view (E122).
+/// Reject indirect calls retaining an implicit or sliced view of a temporary owner (E122).
 check_indirect_temp_owner_view(sc *SCtx, call, arg, pi, idx, limit, gm uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem: return
  pt = safety_alias.param_type(sc.sm, sc.sm.ctx.exprs[call].a, pi)
- if owner_view(sc.sm, arg, pt) && safety_view.temporary_owner(sc, arg) != NO && indirect_may_keep_view(sc, call, idx, pi + 1, limit, gm):
+ src = slice_source(sc.sm, arg)
+ if (owner_view(sc.sm, src, pt) || writable_slice(sc.sm, src, arg, pt)) && safety_view.temporary_owner(sc, src) != NO && indirect_may_keep_view(sc, call, idx, pi + 1, limit, gm):
   e = sc.sm.ctx.exprs[arg]
   emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
 
@@ -115,11 +183,21 @@ check_indirect_temp_owner_view(sc *SCtx, call, arg, pi, idx, limit, gm uint) use
 is_str_builtin_arg(bid, pi uint) bool:
  (pi == 0 && (bid in BI_PUTS, BI_EPUTS, BI_OPEN_FD, BI_PATH_STAT, BI_FILE_EXISTS, BI_REMOVE_FILE, BI_MKDIR, BI_CHMOD_EXEC, BI_PATH_KIND, BI_REMOVE_DIR, BI_GETENV, BI_READ_DIR, BI_REALPATH, BI_TCP_LISTEN, BI_TCP_CONN)) || (pi < 2 && bid == BI_RENAME) || (pi >= 2 && pi < 4 && bid == BI_FS_AT)
 
-/// Plan pending cleanup when a temporary `Buf`/`Vec` is passed directly as a read-only view.
-plan_owner_view(sc *SCtx, call, ai, arg, pt uint) uses alloc mem io:
+// A slice borrows the successful producer, including any try. The slice
+// itself needs no implicit coercion and still evaluates its own bounds.
+pkg plan_call_view(sc *SCtx, call, callee, ai, pi, arg uint) (uint, uint) uses alloc mem io:
+ sm=sc.sm
+ if sm.ctx.exprs[arg].kind==EK_CALL && sm.einfo[arg].ty==T_STR: drop_projection.plan_arg_view(sc,call,ai,arg)
+ source,owner=_view_parts(sm,arg)
+ pt=if sm.einfo[call].rk==RK_PUSH_FSTR: NO else: view_param_type(sm,source,callee,pi)
+ plan_owner_view(sc,call,ai,source,owner,pt,writable_slice(sm,source,arg,pt))
+ (if source==arg: pt else: NO,owner)
+
+/// Keep the temporary owner of an implicit view or explicit slice until dispatch.
+plan_owner_view(sc *SCtx, call, ai, source, arg, pt uint, writable bool=false) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx
- if sc.dl.fid == NO || !owner_view(sm, arg, pt) || !sc.sum.is_owning_expr(sm, arg): return
- storage = safety_field.scalar_storage(sm, sm.einfo[arg].ty)
+ if sc.dl.fid == NO || !(writable || owner_view(sm, source, pt)) || !sc.sum.is_owning_expr(sm, arg): return
+ storage = sm.vec_buf_elem(sm.einfo[arg].ty)!=NO
  if !drop_projection.fresh_base(sc, arg, storage) && !drop_projection.fresh_buf_method(sc, arg): return
  outer = ctx.exprs[call]
  if outer.kind == EK_BINARY:
@@ -136,7 +214,7 @@ plan_owner_view(sc *SCtx, call, ai, arg, pt uint) uses alloc mem io:
   ci = sm.einfo[outer.a]
   if ci.rk in RK_FN, RK_METHOD:
    slot = 1 + safety_util.arg_to_param(sm, call, ai)
-   if !fstr.accepts_views(sc.fc, ci.r1) || fstr.may_keep_view(sc, ci.r1, slot): return
+   if !fstr.accepts_views(sc.fc, ci.r1) || fstr.may_keep_view(sc, ci.r1, slot, writable): return
   elif ci.rk == RK_IFACE_CALL:
    slot = 1 + safety_util.arg_to_param(sm, call, ai); idx = sm.ifaces[ci.r1].im_s + ci.r2
    gm = if idx < sc.sum.iface_sg.len: sc.sum.iface_sg[idx] else: ~0
@@ -145,7 +223,7 @@ plan_owner_view(sc *SCtx, call, ai, arg, pt uint) uses alloc mem io:
    slot = 1 + safety_util.arg_to_param(sm, call, ai)
    kf = if ci.rk == RK_NONE || ci.rk == RK_LOCAL: closure.exact_callee(sm, outer.a, outer.ival) else: NO
    if kf != NO:
-    if !fstr.accepts_views(sc.fc, kf) || fstr.may_keep_view(sc, kf, slot): return
+    if !fstr.accepts_views(sc.fc, kf) || fstr.may_keep_view(sc, kf, slot, writable): return
    else:
     lim = if sm.tys[ci.ty].kind == K_CLOSURE: 63 else: 64
     gm = sc.sum.fnptr_glob.get(ci.ty) ?? ~0
@@ -153,34 +231,50 @@ plan_owner_view(sc *SCtx, call, ai, arg, pt uint) uses alloc mem io:
   elif !(ci.rk == RK_BUILTIN && is_str_builtin_arg(ci.r1, ai)): return
  drop_live.note_temp(sc, arg, sc.in_trust, false)
 
-/// Plan pending cleanup for temporary owners in binary `==` / `!=` byte comparisons.
-plan_cmp_views(sc *SCtx, id, lhs, rhs uint) uses alloc mem io:
- sm = sc.sm; ctx = sm.ctx
- if ctx.exprs[lhs].kind == EK_CALL && sm.einfo[lhs].ty == T_STR: drop_projection.plan_arg_view(sc, id, 0, lhs)
- if ctx.exprs[rhs].kind == EK_CALL && sm.einfo[rhs].ty == T_STR: drop_projection.plan_arg_view(sc, id, 1, rhs)
- if is_str_cmp(sm, sm.einfo[lhs].ty, sm.einfo[rhs].ty):
-  plan_owner_view(sc, id, 0, lhs, T_STR)
-  plan_owner_view(sc, id, 1, rhs, T_STR)
+_plan_byte(sc *SCtx, id, ai, arg uint, cmp bool) uses alloc mem io:
+ sm=sc.sm
+ if sm.ctx.exprs[arg].kind==EK_CALL && sm.einfo[arg].ty==T_STR: drop_projection.plan_arg_view(sc,id,ai,arg)
+ if cmp:
+  source,owner=_view_parts(sm,arg)
+  plan_owner_view(sc,id,ai,source,owner,T_STR)
 
-/// Plan pending cleanup for temporary byte owners in `x in [...]`.
+plan_cmp_views(sc *SCtx, id, lhs, rhs uint) uses alloc mem io:
+ sm=sc.sm
+ cmp=is_str_cmp(sm,sm.einfo[lhs].ty,sm.einfo[rhs].ty)
+ _plan_byte(sc,id,0,lhs,cmp)
+ _plan_byte(sc,id,1,rhs,cmp)
+
 plan_in_list_view(sc *SCtx, id, val, it_s, it_n uint) uses alloc mem io:
- sm = sc.sm; ctx = sm.ctx
- if !is_byte_cmp_ty(sm, sm.einfo[val].ty): return
- if ctx.exprs[val].kind == EK_CALL && sm.einfo[val].ty == T_STR: drop_projection.plan_arg_view(sc, id, 0, val)
- plan_owner_view(sc, id, 0, val, T_STR)
- for i..it_n:
-  it = ctx.ids[it_s + i]
-  if ctx.exprs[it].kind == EK_CALL && sm.einfo[it].ty == T_STR: drop_projection.plan_arg_view(sc, id, i + 1, it)
-  plan_owner_view(sc, id, i + 1, it, T_STR)
+ if !is_byte_cmp_ty(sc.sm, sc.sm.einfo[val].ty): return
+ _plan_byte(sc,id,0,val,true)
+ for i..it_n: _plan_byte(sc,id,i+1,sc.sm.ctx.ids[it_s+i],true)
+
+// A byte getter borrows its receiver. A sliced field borrows the whole record.
+_byte_owner(sm *Sema,id uint) uint:
+ _,owner=_view_parts(sm,id)
+ if owner==id && sm.einfo[id].ty==T_STR:
+  ex=sm.ctx.exprs[id]
+  if ex.kind==EK_CALL && ex.ival==0 && sm.einfo[ex.a].rk==RK_METHOD && sm.ctx.exprs[ex.a].kind==EK_FIELD: return sm.ctx.exprs[ex.a].a
+ owner
+
+_byte_cleanup(sc *SCtx,id uint,later bool) uint uses alloc mem:
+ if !sc.fc.global_close || sc.dl.pend_seen.len==0 || !is_byte_cmp_ty(sc.sm,sc.sm.einfo[id].ty): return NO
+ owner=_byte_owner(sc.sm,id)
+ if drop_projection.pending_view(sc,owner,later)==0: NO else: owner
 
 /// Evaluate lazy `x in [...]` items, moving pending temporary byte owners into their cleanup slots.
-lazy_in_items(sc *SCtx, it_s, it_n uint, st *State) uses alloc mem io:
+lazy_in_items(sc *SCtx, val, it_s, it_n uint, st *State) uses alloc mem io:
  ctx = sc.sm.ctx
+ cm=sc.cleanups.len; left=_byte_cleanup(sc,val,true)
  for i..it_n:
   it = ctx.ids[it_s + i]
   d = drop_projection.receiver_dest(sc, it)
   if i == 0: _ = safety_expr.safety_expr(sc, it, st, d)
   else: _ = safety_expr.lazy_expr(sc, it, st, d)
+  item=_byte_cleanup(sc,it,false)
+  if item!=NO: drop_live.invalidate_temp(sc,st,item)
+ sc.cleanups.len=cm
+ if left!=NO: drop_live.invalidate_temp(sc,st,left)
 
 /// Evaluate a `Buf`/`Vec`-aware struct literal field or array literal element.
 safety_view_item(sc *SCtx, item, dst uint, st *State, later bool) bool uses alloc mem io:
@@ -191,15 +285,23 @@ safety_view_item(sc *SCtx, item, dst uint, st *State, later bool) bool uses allo
 /// Evaluate a binary expression with D1 `Buf == str` pending-temp planning.
 safety_binary(sc *SCtx, id, op, eb, ec uint, st *State) bool uses alloc mem io:
  ctx = sc.sm.ctx
- if op in BO_EQ, BO_NE: plan_cmp_views(sc, id, eb, ec)
+ cmp=op in BO_EQ,BO_NE
+ if cmp: plan_cmp_views(sc, id, eb, ec)
  d = if is_cmp(op) && agg_eq.presence(ctx, eb, ec): drop_live.DEST_STMT else: drop_live.DEST_READ
  ld = if d == drop_live.DEST_READ: drop_projection.receiver_dest(sc, eb) else: d
  le = if ctx.exprs[eb].kind > EK_NONE: safety_expr.safety_expr(sc, eb, st, ld) else: false
+ cm=sc.cleanups.len
+ left=if cmp: _byte_cleanup(sc,eb,true) else: NO
  offset = op in BO_ADD, BO_SUB
  re = false
  rd = if d == drop_live.DEST_READ: drop_projection.receiver_dest(sc, ec) else: d
  if offset && sc.sm.einfo[eb].ty != NO && sc.sm.is_ptr(sc.sm.einfo[eb].ty): re = safety.check_index_arg(sc, eb, ec, st)
  elif ctx.exprs[ec].kind > EK_NONE: re = if op in BO_LAND, BO_LOR: safety_expr.lazy_expr(sc, ec, st, rd) else: safety_expr.safety_expr(sc, ec, st, rd)
+ if cmp:
+  sc.cleanups.len=cm
+  right=_byte_cleanup(sc,ec,false)
+  if right!=NO: drop_live.invalidate_temp(sc,st,right)
+  if left!=NO: drop_live.invalidate_temp(sc,st,left)
  offset && (le || re)
 
 /// Run `safety_if`/`safety_match`/`safety_block` for value-producing control expressions,
@@ -244,23 +346,9 @@ _push_if_blk(sm *Sema, start, n uint, fi, ln, col uint) uint uses alloc:
  sm.if_var.push(NO); sm.if_ty.push(T_VOID)
  sm.add_typed_expr(Expr{kind=EK_IF a=id file=fi line=ln col=col}, ExprInfo{ty=T_BOOL iface_impl=NO})
 
-_bind_in_temp(sm *Sema, fid, eid, cf uint) uint uses alloc:
- lid = sm.fns[fid].nlocals; sm.fns[fid].nlocals++
- ty = sm.einfo[eid].ty
- st = if cf == NO: Stmt{kind=SK_DECL a=NO b=eid} else: Stmt{kind=SK_USE a=eid}
- init = typed.stmt(sm, st, StmtInfo{var_id=lid var2_id=NO var_ty=ty extra=cf})
- sm.ctx.ids.push(init)
- typed.local(sm, lid, ty, "")
-
 _in_temp_owner(sm *Sema, id uint) (uint, uint):
- cf = drop_plan.pending_cf(sm, id)
- if cf != NO: return (id, cf)
- ex = sm.ctx.exprs[id]
- if ex.kind == EK_CALL:
-  recv = sm.ctx.exprs[ex.a].a
-  rcf = drop_plan.pending_cf(sm, recv)
-  if rcf != NO: return (recv, rcf)
- (NO, NO)
+ owner=_byte_owner(sm,id)
+ (owner,drop_plan.pending_cf(sm,owner))
 
 _find_pend_fid(sm *Sema, owner uint) uint:
  for pd in sm.drops.pend_drops:
@@ -286,7 +374,7 @@ pkg lower_cmp_views(sm *Sema) uses alloc mem:
    if eid >= sm.einfo.len || sm.einfo[eid].ty != T_BOOL || e.a >= sm.einfo.len: continue
    if !is_byte_cmp_ty(sm, sm.einfo[e.a].ty): continue
    v_own, v_cf = _in_temp_owner(sm, e.a)
-   fid = if v_own != NO: _find_pend_fid(sm, v_own) else: NO
+   fid = if v_cf != NO: _find_pend_fid(sm, v_own) else: NO
    has_temp = v_cf != NO
    if !has_temp:
     for j..e.c:
@@ -300,13 +388,14 @@ pkg lower_cmp_views(sm *Sema) uses alloc mem:
    start = sm.ctx.ids.len
    val_e = e.a
    if v_cf != NO:
-    _ = sm.drops.pend_map.remove(v_own)
-    vl = _bind_in_temp(sm, fid, v_own, v_cf)
-    if v_own == e.a: val_e = vl
-    else { sm.ctx.exprs[sm.ctx.exprs[e.a].a].a = vl; val_e = _bind_in_temp(sm, fid, e.a, NO) }
+    val_e = drop_emit.bind_view(sm,fid,e.a,v_own,v_cf)
+    if v_own != e.a: val_e = drop_emit.bind_value(sm,fid,val_e,NO)
    else:
     vc = _cast_str(sm, e.a)
-    val_e = _bind_in_temp(sm, fid, vc, NO)
+    val_e = drop_emit.bind_value(sm,fid,vc,NO)
+   // Item blocks append their own statements. Reserve the outer tail first
+   // so each item runs once and only if the earlier comparisons failed.
+   tail = sm.ctx.ids.len; sm.ctx.ids.push(NO)
    v_str = _cast_str(sm, val_e)
    chain = NO
    for j..e.c:
@@ -314,10 +403,9 @@ pkg lower_cmp_views(sm *Sema) uses alloc mem:
     io, icf = _in_temp_owner(sm, it)
     cmp = NO
     if icf != NO:
-     _ = sm.drops.pend_map.remove(io)
      ist = sm.ctx.ids.len
-     il = _bind_in_temp(sm, fid, io, icf)
-     ie = if io == it: _cast_str(sm, il) else { sm.ctx.exprs[sm.ctx.exprs[it].a].a = il; it }
+     bound = drop_emit.bind_view(sm,fid,it,io,icf)
+     ie = _cast_str(sm,bound)
      eq = typed.binary(sm, BO_EQ, v_str, ie, T_BOOL)
      es = typed.expr_stmt(sm, eq); sm.ctx.ids.push(es)
      cmp = _push_if_blk(sm, ist, sm.ctx.ids.len - ist, e.file, e.line, e.col)
@@ -326,7 +414,7 @@ pkg lower_cmp_views(sm *Sema) uses alloc mem:
      cmp = typed.binary(sm, BO_EQ, v_str, ic, T_BOOL)
     chain = if chain == NO: cmp else: typed.binary(sm, BO_LOR, chain, cmp, T_BOOL)
    if chain == NO: chain = typed.boolean(sm, false)
-   cs = typed.expr_stmt(sm, chain); sm.ctx.ids.push(cs)
-   blk = _push_if_blk(sm, start, sm.ctx.ids.len - start, e.file, e.line, e.col)
+   cs = typed.expr_stmt(sm, chain); sm.ctx.ids[tail] = cs
+   blk = _push_if_blk(sm, start, tail + 1 - start, e.file, e.line, e.col)
    sm.ctx.exprs[eid] = sm.ctx.exprs[blk]
    sm.einfo[eid] = sm.einfo[blk]

@@ -156,8 +156,13 @@ impl Checker<'_> {
                         && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) && self.place_root(arena, *base, sc, true).is_some_and(|v| !sc.params.contains_key(&v)))
             }
             Expr::Slice { base, start, end } => {
-                let be = self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
+                let temporary = if dest.discards() { self.plan_projection(arena, sc, sum, id, id, dest) } else { None };
+                if self.warn_leaks && sum.is_owning_expr(&self.types, &self.expr_ty, *base) {
+                    self.warn_projection(arena, sc, sum, self.field_root(arena, *base));
+                }
+                let be = self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum));
                 for x in [*start, *end].into_iter().flatten() { self.check_index_arg(arena, *base, x, sum, sc, st); }
+                if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }
                 let bt = self.expr_ty[base.0 as usize];
                 if !be && bt != NO_TY && matches!(self.types.get(bt), Ty::Array { .. }) {
                     self.local_root_vid(arena, *base, sc).is_some() || self.temp_array_root(arena, *base)
@@ -185,19 +190,23 @@ impl Checker<'_> {
                 self.lazy_operands(arena, &[*lhs, *rhs], 1, sum, sc, st, Dest::Read); false
             }
             Expr::Binary { op, lhs, rhs } => {
-                if matches!(op, BinOp::Eq | BinOp::Ne) { self.plan_cmp_views(arena, sc, sum, id, *lhs, *rhs); }
+                let cmp = matches!(op, BinOp::Eq | BinOp::Ne);
+                if cmp { self.plan_cmp_views(arena, sc, sum, id, *lhs, *rhs); }
                 let d = if op.is_cmp() && arena.presence_operand(*lhs, *rhs).is_some() { Dest::Statement } else { Dest::Read };
                 let le = self.safety_expr(arena, *lhs, sum, sc, st, if d == Dest::Read { self.receiver_dest(*lhs, sum) } else { d });
+                let guard = if cmp { self.byte_cleanup(arena, *lhs).and_then(|v| self.pending_receiver(sc, v, sum)) } else { None };
                 let offset = matches!(op, BinOp::Add | BinOp::Sub);
                 let re = if offset && self.is_ty(*lhs, |t| matches!(t, Ty::Ptr { .. })) {
                     self.check_index_arg(arena, *lhs, *rhs, sum, sc, st)
                 } else { self.safety_expr(arena, *rhs, sum, sc, st, if d == Dest::Read { self.receiver_dest(*rhs, sum) } else { d }) };
+                if cmp && let Some(v) = self.byte_cleanup(arena, *rhs) { self.invalidate_temp(arena, v, sum, sc, st); }
+                self.finish_receiver(arena, guard, sum, sc, st);
                 offset && (le || re)
             }
             Expr::InList { val, items } => {
                 self.plan_in_list_view(arena, sc, sum, id, *val, items);
                 self.safety_expr(arena, *val, sum, sc, st, self.receiver_dest(*val, sum));
-                self.lazy_in_items(arena, items, sum, sc, st); false
+                self.lazy_in_items(arena, *val, items, sum, sc, st); false
             }
             Expr::Catch { inner, arms, propagate } => {
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, dest.nested());
@@ -307,25 +316,23 @@ impl Checker<'_> {
             _ => None,
         };
         let mut arg_owns = Vec::with_capacity(if track { args.len() + usize::from(extra_recv.is_some()) } else { 0 });
-        let (mut arg_escs, mut any_esc) = (Vec::with_capacity(args.len()), false);
+        let (mut arg_escs, mut any_esc, mut view_close) = (Vec::with_capacity(args.len()), false, 0);
         let guard = pending_recv.and_then(|owner| self.pending_receiver(sc, owner, sum));
         let mark = (sc.index_roots.len(), sc.auto.callback);
         self.reserve_callback(arena, id, dispatch, args, sum, sc, st);
         if pending_recv.is_some() { self.check_receiver_args(arena, sc, sum, id, args); }
         for (i, a) in args.iter().enumerate() {
             let pi = ord.as_ref().and_then(|o| o.get(i).copied()).unwrap_or(i);
-            if let Expr::AddrOf(place) = *arena.get_expr(a.value).0 {
-                self.plan_arg_address(arena, sc, sum, id, pi, place);
-            }
-            self.plan_arg_view(arena, sc, sum, id, i, a.value);
-            let pt = self.view_param_type(a.value, callee, res.as_ref(), pi);
-            self.plan_owner_view(arena, sc, sum, id, i, a.value, pt);
+            let (pt, owner) = self.plan_call_view(arena, sc, sum, id, callee, i, pi, a.value);
             let view = self.is_borrowed_view(a.value, pt);
             let later_exit = args[i + 1..].iter().any(|x| super::fstr::may_exit(arena, x.value));
             let prev_aa = std::mem::replace(&mut sc.auto.allowed_addr, self.allow_close_addr(arena, res.as_ref(), pi, a.value, later_exit, sum));
             let mut ae = if view { self.safety_expr(arena, a.value, sum, sc, st, self.view_dest(a.value, pt, sum)) }
                 else { self.operand(arena, a.value, sum, sc, st, i + 1 < args.len()) };
             sc.auto.allowed_addr = prev_aa;
+            if !self.globals.is_empty() && (view || owner != a.value) && !st.diverged {
+                view_close |= self.pending_view(sc, sum, owner, later_exit);
+            }
             if pt != NO_TY { ae = self.stored_escape(arena, a.value, pt, ae, sum, sc, st); }
             if track { arg_owns.push(self.binding_owners(arena, a.value, if view { pt } else { NO_TY }, sum, sc, st)); }
             any_esc |= ae;
@@ -335,8 +342,7 @@ impl Checker<'_> {
         if let Some(recv) = extra_recv && !args.is_empty() {
             arg_owns.push(self.recv_arg_owners(arena, recv, res.as_ref(), sum, sc, st));
         }
-        self.finish_receiver(arena, guard, sum, sc, st);
-        let key = id.0 | (1 << 30);
+        let (key, mut ret) = (id.0 | (1 << 30), false);
         if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.mutates_receiver(*f) && let Some(sv) = sc.self_vid {
             st.invalidate_param_views(None, Some(span));
             let index = if !sc.iter_owners.is_empty() && sc.index_roots.is_empty() { self.iter_forward(arena, sum, sc, None, key) } else { None };
@@ -367,13 +373,13 @@ impl Checker<'_> {
                     else if sum.fn_backing_mut[func.0 as usize] & 1 != 0 { self.invalidate_storage(arena, sum, sc, st, *recv, span); }
                 }
                 let local = recv_is_local && (recv_esc || !rvid.is_some_and(|v| self.input_view(arena, sum, sc, st, *recv, *func, v)));
-                return self.check_call_args(arena, id, *func, Some((*recv, rvid, can_st, local, recv_is_local)), args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st);
+                ret = self.check_call_args(arena, id, *func, Some((*recv, rvid, can_st, local, recv_is_local)), args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st);
             }
             Some(ExprRes::IfaceCall { recv, iface, method }) => {
-                return self.safety_iface_call(arena, id, *recv, *iface, *method, args, ord.as_deref(), &arg_escs, &arg_owns, any_esc, recv_esc, key, span, sum, sc, st);
+                ret = self.safety_iface_call(arena, id, *recv, *iface, *method, args, ord.as_deref(), &arg_escs, &arg_owns, any_esc, recv_esc, key, span, sum, sc, st);
             }
-            Some(ExprRes::Fn(func)) => return self.check_call_args(arena, id, *func, None, args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st),
-            Some(ExprRes::Builtin(_)) if self.is_div_call(arena, id) => { st.diverged = true; return false; }
+            Some(ExprRes::Fn(func)) => ret = self.check_call_args(arena, id, *func, None, args, ord.as_deref(), &arg_escs, &arg_owns, key, span, sum, sc, st),
+            Some(ExprRes::Builtin(_)) if self.is_div_call(arena, id) => { st.diverged = true; }
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Sha256Block))) => if let Some(a0) = args.first() {
                 let pl = if let Expr::AddrOf(p) = arena.get_expr(a0.value).0 { *p } else { a0.value };
                 self.invalidate_target(arena, sum, sc, st, pl, key, span);
@@ -384,15 +390,17 @@ impl Checker<'_> {
                 }
             }
             Some(ExprRes::Builtin(_)) => {}
-            Some(ExprRes::EnumConstruct(..)) => return any_esc,
+            Some(ExprRes::EnumConstruct(..)) => ret = any_esc,
             _ => {
                 let ct = self.expr_ty[callee.0 as usize];
                 if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) {
-                    return self.safety_fnptr_call(arena, id, callee, ct, args, &arg_escs, &arg_owns, any_esc, recv_esc, key, span, sum, sc, st);
+                    ret = self.safety_fnptr_call(arena, id, callee, ct, args, &arg_escs, &arg_owns, any_esc, recv_esc, key, span, sum, sc, st);
                 }
             }
         }
-        false
+        if view_close != 0 { self.invalidate_globals(sc, st, view_close, None, key, span); }
+        self.finish_receiver(arena, guard, sum, sc, st);
+        ret
     }
     #[allow(clippy::too_many_arguments)]
     fn check_call_args(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<(ExprId, Option<VarId>, bool, bool, bool)>, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {

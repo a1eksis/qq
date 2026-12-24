@@ -32,25 +32,63 @@ impl Checker<'_> {
         })
     }
 
-    /// Plan pending cleanup for temporary owners in binary `==` / `!=` byte comparisons.
-    pub(super) fn plan_cmp_views(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, id: ExprId, lhs: ExprId, rhs: ExprId) {
-        self.plan_arg_view(arena, sc, sum, id, 0, lhs);
-        self.plan_arg_view(arena, sc, sum, id, 1, rhs);
-        if self.is_str_cmp(self.expr_ty[lhs.0 as usize], self.expr_ty[rhs.0 as usize]) {
-            self.plan_owner_view(arena, sc, sum, id, 0, lhs, self.types.str_);
-            self.plan_owner_view(arena, sc, sum, id, 1, rhs, self.types.str_);
+    // Only standard view getters preserve the storage across a slice.
+    pub(super) fn slice_source(&self, arena: &Arena, id: ExprId) -> ExprId {
+        let source = Self::store_base(arena, id);
+        if source == id { id } else { self.view_getter(source).unwrap_or(source) }
+    }
+
+    pub(super) fn view_getter(&self, source: ExprId) -> Option<ExprId> {
+        let &ExprRes::MethodCall { recv, func } = self.expr_res.get(&source)? else { return None };
+        let f = &self.fns[func.0 as usize];
+        let ty = self.expr_ty[recv.0 as usize];
+        let (sid, is_ptr, elem) = self.vec_buf_elem(ty)?;
+        if is_ptr || f.module != self.types.structs[sid.0 as usize].module || f.recv.is_none()
+            || !self.modules[f.module].is_std || f.is_private || f.fallible || !f.params.is_empty() { return None; }
+        match f.name.as_str() {
+            "as_str" if self.is_str_buf(sid) && f.ret == self.types.str_ => Some(recv),
+            "as_slice" if matches!(self.types.get(f.ret), Ty::Slice { is_const: false, inner } if *inner == elem) => Some(recv),
+            "as_const_slice" if matches!(self.types.get(f.ret), Ty::Slice { is_const: true, inner } if *inner == elem) => Some(recv),
+            _ => None,
         }
     }
 
-    /// Plan pending cleanup for temporary byte owners in `x in [...]`.
+    pub(super) fn field_root(&self, arena: &Arena, mut root: ExprId) -> ExprId {
+        while let Expr::Field { base, .. } = *arena.get_expr(root).0
+            && matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..)))
+            && self.is_ty(base, |t| matches!(t, Ty::Struct(_))) { root = base; }
+        root
+    }
+
+    // A projected buffer needs the whole fresh record until its consumer finishes.
+    fn view_parts(&self, arena: &Arena, id: ExprId) -> (ExprId, ExprId) {
+        let source = self.slice_source(arena, id);
+        (source, if source == id { source } else { self.field_root(arena, source) })
+    }
+
+    // Comparisons hold the left view across the right operand. Membership
+    // holds the subject across all items, releasing each item before the next.
+    pub(super) fn byte_cleanup(&self, arena: &Arena, id: ExprId) -> Option<ExprId> {
+        if self.globals.is_empty() || self.drops.implicit.temps.is_empty() || !self.is_byte_cmp_ty(self.expr_ty[id.0 as usize]) { return None; }
+        let mut owner = self.view_parts(arena, id).1;
+        if owner == id && self.expr_ty[id.0 as usize] == self.types.str_
+            && let Some(&ExprRes::MethodCall { recv, .. }) = self.expr_res.get(&id) { owner = recv; }
+        matches!(self.drops.implicit.temps.get(&owner), Some((_, super::implicit::Temp::Pending))).then_some(owner)
+    }
+
+    pub(super) fn plan_cmp_views(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, id: ExprId, lhs: ExprId, rhs: ExprId) {
+        let bytes = self.is_str_cmp(self.expr_ty[lhs.0 as usize], self.expr_ty[rhs.0 as usize]);
+        for (ai, arg) in [lhs, rhs].into_iter().enumerate() {
+            self.plan_arg_view(arena, sc, sum, id, ai, arg);
+            if bytes { self.plan_owner_view(arena, sc, sum, id, ai, self.view_parts(arena, arg), self.types.str_, false); }
+        }
+    }
+
     pub(super) fn plan_in_list_view(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, id: ExprId, val: ExprId, items: &[ExprId]) {
-        if self.is_byte_cmp_ty(self.expr_ty[val.0 as usize]) {
-            self.plan_arg_view(arena, sc, sum, id, 0, val);
-            self.plan_owner_view(arena, sc, sum, id, 0, val, self.types.str_);
-            for (i, &it) in items.iter().enumerate() {
-                self.plan_arg_view(arena, sc, sum, id, i + 1, it);
-                self.plan_owner_view(arena, sc, sum, id, i + 1, it, self.types.str_);
-            }
+        if !self.is_byte_cmp_ty(self.expr_ty[val.0 as usize]) { return; }
+        for (ai, arg) in std::iter::once(val).chain(items.iter().copied()).enumerate() {
+            self.plan_arg_view(arena, sc, sum, id, ai, arg);
+            self.plan_owner_view(arena, sc, sum, id, ai, self.view_parts(arena, arg), self.types.str_, false);
         }
     }
 
@@ -145,7 +183,44 @@ impl Checker<'_> {
         self.check_temporary_view(arena, id, sum, sc);
     }
 
-    /// Reject calling a view-retaining function with a temporary `Buf`/`Vec` coerced via D1 (E122).
+    // A scalar field of an indexed record still reads the slice backing.
+    pub(super) fn slice_read_root(&self, arena: &Arena, root: ExprId) -> Option<ExprId> {
+        let view = match *arena.get_expr(root).0 {
+            Expr::Index { base, .. } if self.is_ty(root, |t| matches!(t, Ty::Struct(_))) => base,
+            _ => root,
+        };
+        let source = self.slice_source(arena, view);
+        (source != view).then(|| self.field_root(arena, source))
+    }
+
+    // Keep the owner through all slice bounds and the final independent read.
+    // A discarded slice is itself the consumer. A stored view has no such scope.
+    pub(super) fn plan_slice_read(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries,
+                                  read: ExprId, root: ExprId, dest: Dest) -> Option<ExprId> {
+        if dest == Dest::Place || sc.auto.caller.is_none() || !sum.is_owning_expr(&self.types, &self.expr_ty, root) { return None; }
+        let independent = match arena.get_expr(read).0 {
+            Expr::Slice { .. } => dest.discards(),
+            Expr::Index { .. } => self.independent_scalar(self.expr_ty[read.0 as usize]),
+            _ => matches!(self.expr_res.get(&read), Some(ExprRes::SliceLen))
+                || matches!(self.expr_res.get(&read), Some(ExprRes::FieldAccess(..))) && self.independent_scalar(self.expr_ty[read.0 as usize]),
+        };
+        let ty = self.expr_ty[root.0 as usize];
+        if !independent || !self.fresh_base(arena, root, ty != NO_TY && self.vec_buf_elem(ty).is_some(), sum) { return None; }
+        self.drop_scoped_temp(arena, sc, root, super::implicit::Temp::Pending, None);
+        Some(root)
+    }
+
+    // Only explicit slices can pass writable storage. Element writes do
+    // not extend the borrow, but closing, retaining or returning it does.
+    fn writable_slice(&self, owner: ExprId, arg: ExprId, pt: TyId) -> bool {
+        if owner == arg || pt == NO_TY { return false; }
+        let dst = self.types.unwrap_opts(pt);
+        let ty = self.expr_ty[owner.0 as usize];
+        ty != NO_TY && matches!(self.types.get(dst), Ty::Bytes | Ty::Slice { is_const: false, .. })
+            && self.vec_buf_elem(ty).is_some_and(|(_, ptr, elem)| !ptr && Some(elem) == self.types.elem_ty(dst))
+    }
+
+    /// Reject calls retaining an implicit or sliced view of a temporary owner (E122).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_call_temp_owner_view(
         &mut self,
@@ -157,10 +232,12 @@ impl Checker<'_> {
         sum: &SafetySummaries,
         sc: &mut SCtx,
     ) {
-        if sc.in_trust || sc.fn_has_mem || !self.owner_view(arg, pt) {
-            return;
-        }
-        if self.temporary_owner(arena, arg, sum).is_some() && self.may_keep_view(sum, func, slot) {
+        if sc.in_trust || sc.fn_has_mem { return; }
+        let source = self.slice_source(arena, arg);
+        let writable = self.writable_slice(source, arg, pt);
+        if (writable || self.owner_view(source, pt)) && self.temporary_owner(arena, source, sum).is_some()
+            && self.may_keep_call_view(sum, func, slot, writable)
+        {
             self.emit_e122(sc, arena.get_expr(arg).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
         }
     }
@@ -173,7 +250,7 @@ impl Checker<'_> {
             || stores.iter().any(|&row| row & (1u64 << slot) != 0)
     }
 
-    /// Reject passing a D1-coerced temporary `Buf`/`Vec` to an indirect call that may retain the view (E122).
+    /// Reject indirect calls retaining an implicit or sliced view of a temporary owner (E122).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_indirect_temp_owner_view(
         &mut self, arena: &Arena, call: ExprId, arg: ExprId, pi: usize,
@@ -182,7 +259,9 @@ impl Checker<'_> {
         if sc.in_trust || sc.fn_has_mem { return; }
         let Expr::Call { callee, .. } = *arena.get_expr(call).0 else { return };
         let Some(pt) = self.call_param_type(callee, self.expr_res.get(&call), pi) else { return };
-        if self.owner_view(arg, pt) && self.temporary_owner(arena, arg, sum).is_some()
+        let source = self.slice_source(arena, arg);
+        if (self.owner_view(source, pt) || self.writable_slice(source, arg, pt))
+            && self.temporary_owner(arena, source, sum).is_some()
             && self.indirect_may_keep_view(call, pi + 1, limit, gm, stores)
         {
             self.emit_e122(sc, arena.get_expr(arg).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
@@ -202,7 +281,31 @@ impl Checker<'_> {
             || (matches!(pi, 2 | 3) && matches!(b, Builtin::Rt(R::FsAt)))
     }
 
-    /// Plan pending cleanup when a temporary `Buf`/`Vec` is passed directly as a read-only view.
+    // A slice borrows the successful producer, including any try. The slice
+    // itself needs no implicit coercion and still evaluates its own bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_call_view(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries,
+                                 call: ExprId, callee: ExprId, ai: usize, pi: usize, arg: ExprId) -> (TyId, ExprId) {
+        if let Expr::AddrOf(place) = *arena.get_expr(arg).0 {
+            self.plan_arg_address(arena, sc, sum, call, pi, place);
+        }
+        self.plan_arg_view(arena, sc, sum, call, ai, arg);
+        let (source, owner) = self.view_parts(arena, arg);
+        let pt = self.view_param_type(source, callee, self.expr_res.get(&call), pi);
+        self.plan_owner_view(arena, sc, sum, call, ai, (source, owner), pt, self.writable_slice(source, arg, pt));
+        (if source == arg { pt } else { NO_TY }, owner)
+    }
+
+    // A later argument can exit through this cleanup. On success its
+    // mutations take effect after the callee has written any outputs.
+    pub(super) fn pending_view(&self, sc: &mut SCtx, sum: &SafetySummaries, owner: ExprId, later: bool) -> u64 {
+        let Some(&(method, super::implicit::Temp::Pending)) = self.drops.implicit.temps.get(&owner) else { return 0 };
+        let mask = sum.globals.fn_mut_mask(method);
+        if later && mask != 0 { self.pending_receiver(sc, owner, sum); }
+        mask
+    }
+
+    /// Keep the temporary owner of an implicit view or explicit slice until dispatch.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_owner_view(
         &mut self,
@@ -211,22 +314,24 @@ impl Checker<'_> {
         sum: &SafetySummaries,
         call: ExprId,
         ai: usize,
-        arg: ExprId,
+        (source, arg): (ExprId, ExprId),
         pt: TyId,
+        writable: bool,
     ) {
-        if sc.auto.caller.is_none() || !self.owner_view(arg, pt) {
+        if sc.auto.caller.is_none() || !(writable || self.owner_view(source, pt)) {
             return;
         }
         if !sum.is_owning_expr(&self.types, &self.expr_ty, arg) {
             return;
         }
-        if !self.fresh_base(arena, arg, self.scalar_storage(arg), sum) && !self.fresh_buf_method(sum, arg) {
+        let ty = self.expr_ty[arg.0 as usize];
+        if !self.fresh_base(arena, arg, ty != NO_TY && self.vec_buf_elem(ty).is_some(), sum) && !self.fresh_buf_method(sum, arg) {
             return;
         }
         match self.expr_res.get(&call) {
             Some(&ExprRes::Fn(f) | &ExprRes::MethodCall { func: f, .. }) => {
                 let slot = 1 + self.call_arg_order.get(&call).and_then(|ord| ord.get(ai)).copied().unwrap_or(ai);
-                if !self.accepts_format_views(f) || self.may_keep_view(sum, f, slot) {
+                if !self.accepts_format_views(f) || self.may_keep_call_view(sum, f, slot, writable) {
                     return;
                 }
             }
@@ -242,7 +347,7 @@ impl Checker<'_> {
                 let Expr::Call { callee, args, .. } = arena.get_expr(call).0 else { return };
                 let slot = 1 + self.call_arg_order.get(&call).and_then(|ord| ord.get(ai)).copied().unwrap_or(ai);
                 if let Some(f) = self.known_fn(*callee, args.len()) {
-                    if !self.accepts_format_views(f) || self.may_keep_view(sum, f, slot) { return; }
+                    if !self.accepts_format_views(f) || self.may_keep_call_view(sum, f, slot, writable) { return; }
                 } else {
                     let ct = self.expr_ty[callee.0 as usize];
                     let limit = if matches!(self.types.get(ct), Ty::Closure { .. }) { 63 } else { 64 };
@@ -266,7 +371,8 @@ impl Checker<'_> {
     }
 
     /// Evaluate lazy `x in [...]` items, moving pending temporary byte owners into their cleanup slots.
-    pub(super) fn lazy_in_items(&mut self, arena: &Arena, items: &[ExprId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+    pub(super) fn lazy_in_items(&mut self, arena: &Arena, val: ExprId, items: &[ExprId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        let guard = self.byte_cleanup(arena, val).and_then(|v| self.pending_receiver(sc, v, sum));
         let mut skipped = None;
         for (i, &it) in items.iter().enumerate() {
             let d = self.receiver_dest(it, sum);
@@ -274,10 +380,12 @@ impl Checker<'_> {
                 State::merge_into(&mut skipped, st.clone());
             }
             self.safety_expr(arena, it, sum, sc, st, d);
+            if let Some(v) = self.byte_cleanup(arena, it) { self.invalidate_temp(arena, v, sum, sc, st); }
         }
         if let Some(prev) = skipped {
             if st.diverged { *st = prev; } else { st.union_from(&prev); }
         }
+        self.finish_receiver(arena, guard, sum, sc, st);
     }
 
     /// Run `safety_if`/`safety_match`/`safety_block` for value-producing control expressions,

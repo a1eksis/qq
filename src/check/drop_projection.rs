@@ -97,7 +97,8 @@ impl Checker<'_> {
                 recv
             }
             Expr::AddrOf(place) => {
-                let Expr::Index { base, .. } = *arena.get_expr(*place).0 else { return };
+                let Expr::Index { base, .. } = *arena.get_expr(self.field_root(arena, *place)).0 else { return };
+                let base = self.slice_source(arena, base);
                 let ty = self.expr_ty[base.0 as usize];
                 if ty == NO_TY || self.vec_buf_elem(ty).is_none() { return; }
                 base
@@ -214,7 +215,7 @@ impl Checker<'_> {
                 if !self.accepts_format_views(f) || self.may_keep_view(sum, f, slot) { return; }
             }
             Some(ExprRes::Builtin(b)) if Self::is_str_builtin_arg(*b, ai) => {}
-            None if matches!(arena.get_expr(call).0, Expr::Binary { op: BinOp::Eq | BinOp::Ne, .. }) => {}
+            None if matches!(arena.get_expr(call).0, Expr::Binary { op: BinOp::Eq | BinOp::Ne, .. } | Expr::InList { .. }) => {}
             Some(ExprRes::FStr { parts, .. }) => {
                 let push = &self.fns[parts[ai].0 as usize];
                 if push.name != "push" || !push.recv.is_some_and(|sid| self.is_str_buf(sid)) { return; }
@@ -260,8 +261,9 @@ impl Checker<'_> {
         loop {
             if let Some(guard) = self.pending_receiver(sc, base, sum) { return Some(guard); }
             base = match *arena.get_expr(base).0 {
-                Expr::Field { base, .. } | Expr::Index { base, .. } => base,
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => base,
                 Expr::Try(inner) => inner,
+                Expr::Call { .. } => self.view_getter(base)?,
                 Expr::Cast { inner, .. } if self.expr_ty[base.0 as usize] == self.expr_ty[inner.0 as usize] => inner,
                 _ => return None,
             };
@@ -421,7 +423,7 @@ impl Checker<'_> {
         mask == 0
     }
 
-    fn warn_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId) {
+    pub(super) fn warn_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId) {
         if !self.warn_leaks || self.drops.implicit.temps.contains_key(&id) { return; }
         let source = projection_source(arena, id);
         if matches!(arena.get_expr(source).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. }) {
@@ -470,11 +472,9 @@ impl Checker<'_> {
     }
 
     pub(super) fn plan_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, read: ExprId, base: ExprId, dest: Dest) -> Option<ExprId> {
-        let mut root = base;
-        let mut chained = false;
-        while let Expr::Field { base: parent, .. } = *arena.get_expr(root).0
-            && matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..)))
-            && self.is_ty(parent, |t| matches!(t, Ty::Struct(_))) { root = parent; chained = true; }
+        let root = self.field_root(arena, base);
+        if let Some(owner) = self.slice_read_root(arena, root) { return self.plan_slice_read(arena, sc, sum, read, owner, dest); }
+        let chained = root != base;
         // A fixed length needs no storage after evaluating its by-value receiver.
         if dest != Dest::Place && sc.auto.caller.is_some() && matches!(self.expr_res.get(&read), Some(ExprRes::SliceLen))
             && self.is_ty(base, |t| matches!(t, Ty::Array { .. })) {

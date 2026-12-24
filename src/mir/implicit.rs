@@ -34,10 +34,14 @@ impl Lowerer<'_> {
         }
         self.cleanups.truncate(w);
         let c = self.c;
-        let guarded = matches!(c.expr_res.get(&id), Some(ExprRes::MethodCall { recv, .. })
-            if matches!(c.drops.implicit.temps.get(recv), Some((_, Temp::Pending))));
-        // The outer call consumes the view. Keep its receiver guarded until then.
-        if guarded && c.ty_of(id) == c.types.str_ { return; }
+        // Preserve a borrowed buffer through a getter, including a sliced field.
+        if c.types.is_slice_like(c.ty_of(id)) && let Some(&ExprRes::MethodCall { mut recv, .. }) = c.expr_res.get(&id) {
+            loop {
+                if matches!(c.drops.implicit.temps.get(&recv), Some((_, Temp::Pending))) { return; }
+                let crate::ast::Expr::Field { base, .. } = *c.program.arena.get_expr(recv).0 else { break };
+                recv = base;
+            }
+        }
         if self.cleanups.len() > base { self.run_cleanups_from(base, true); }
     }
 

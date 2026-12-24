@@ -154,6 +154,101 @@ send(w *Writer,n uint) uses alloc io: _=w.emit(f"n={n}")
 """
 
 
+_SLICE_PACK = """import std/str
+mut trace=0
+struct Pack: s str.Buf, tag uint
+Pack.close() uses state alloc { trace=trace*10+tag; s.close() }
+make(n uint) Pack uses alloc: Pack{str.buf_from("abcd"),n}
+"""
+
+
+_SLICE_READ = _SLICE_PACK + """bound(n uint) uint!bad uses state:
+ assert(trace==0)
+ n!=0 else bad
+ n
+read(n uint)!bad uses alloc state: _=make(7).s[..][1..bound(n)?][bound(n-1)?]
+width(s const []byte) uint: s.len
+main() uses alloc state:
+ named=make(9)
+ assert(named.s[..].len==4 && trace==0)
+ assert(make(1).s[..][1..3].len==2 && trace==1)
+ assert(make(2).s[1..][0]=='b' && trace==12)
+ _=make(3).s[0..1]
+ assert(trace==123)
+ assert((make(4).s[..]?[5] ?? 1)==1 && trace==1234)
+ assert((make(5).s[1..]?[1] ?? 0)=='c' && trace==12345)
+ _=false && make(6).s[..].len==4
+ assert(trace==12345)
+ for i..2:
+  trace=0
+  read(i) !bad: assert(trace==7)
+  assert(trace==7)
+ assert(named.s[0]=='a' && trace==7)
+ assert(width(make(1).s[..])==4 && trace==71)
+ assert("abc"==make(2).s.as_str()[..3] && trace==712)
+ assert((make(3).s[..][1..] in make(4).s[..1], make(5).s[1..], make(6).s[..]))
+ assert(trace==712453)
+"""
+
+
+_SLICE_CLOSE = _SLICE_PACK + """stop() uint!bad: fail bad
+run() void!bad uses alloc state:
+ p=&trace
+ """
+
+
+_SLICE_RETAIN = """echo(s const []byte) const []byte: s
+bind(cb fn(const []byte) const []byte) uses alloc:
+ s=echo(str.buf_from("abc")[1..])
+ t=cb(str.buf_from("xyz")[..2])
+ _=s.len+t.len
+run() uses alloc: bind(echo)"""
+
+
+_SLICE_CMP = """import std/vec
+import std/str
+mut seen=0
+text(n uint) str uses state { seen=seen*10+n; "abc" }
+letter(n uint) byte uses state { seen=seen*10+n; 97 }
+bound(stop,n uint) uint!bad uses state:
+ seen=seen*10+n
+ stop!=n else bad
+ 1
+trial(stop uint)!bad uses alloc state:
+ assert(str.buf_from(text(1))[..bound(stop,2)?]==vec.from([letter(3)])[..bound(stop,4)?])
+main() uses alloc state:
+ for i..3:
+  seen=0
+  failed=false
+  trial(i*2) !bad: failed=true
+  assert(failed==(i!=0))
+  if i==1: assert(seen==12)
+  else: assert(seen==1234)
+ seen=0
+ assert(str.buf_from(text(1))==str.buf_from(text(2)).as_str())
+ assert(seen==12)
+ seen=0
+ assert(str.buf_from(text(1)).as_str()==str.buf_from(text(2))[..])
+ assert(seen==12)
+ seen=0
+ assert(str.buf_from(text(1))[..][..1]!=str.buf_from(text(2)).as_str())
+ assert(seen==12)
+"""
+
+
+_SLICE_ARG = """import std/vec
+mut g=0
+struct Leaf: n uint
+Leaf.close() uses state: g+=1
+pass(v vec.Vec<Leaf>) vec.Vec<Leaf>: v
+read(s const []Leaf,n uint) uint: s[0].n+n
+decline() uint!bad: fail bad
+write(s const []Leaf,out **uint) uses state: *out=&g
+run(v vec.Vec<Leaf>) void!bad uses alloc state:
+ p=&g
+ """
+
+
 _DEFAULT_VIEW = _TRACE + """struct Text: data str.Buf, done Leaf
 Text.view(lo uint=1,hi uint=3) str: data.as_str()[lo..hi]
 make(ok bool) Text!bad uses alloc { ok else bad; Text{path.join("x","y"),Leaf{4}} }
@@ -253,6 +348,114 @@ load(n uint) str.Buf!open|read uses alloc io: fs.read_buf(f"p{n}.qq")?"""),
          check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
     Case("projection_view_explicit", "temporal", "check", "warn:E131", _DEFAULT_VIEW.replace("?.view()", "?.view(1)"),
          check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("projection_slice_read", "temporal", "run", "pass", _SLICE_READ,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("slice_read_clean", _SLICE_READ, check_flags=("--warn-leaks",),
+           must_not_contain_re=r"\bE131\b"),
+    *[_check("slice_" + name, _SLICE_CLOSE + body, "err:E130",
+             must_contain=("invalidated by mutation of 'trace'",))
+      for name, body in (
+          ("compare_close", '_="abc"==make(1).s.as_str()[..3]\n _=*p'),
+          ("compare_exit", 'defer: _=*p\n _=make(1).s[..]=="abc"[..stop()?]\n p=&trace'),
+          ("item_close", '_=("abc" in "ab",make(1).s[..])\n _=*p'),
+          ("subject_exit", 'defer: _=*p\n _=(make(1).s[..] in "a","abc"[..stop()?])\n p=&trace'),
+      )],
+    _check("slice_later_item", _SLICE_CLOSE + 'defer: _=*p\n _=("a" in "b"[..stop()?],make(1).s[..])\n p=&trace'),
+    _check("slice_read_close", _SLICE_ARG + "_=pass(v)[..].len\n _=*p", "err:E130",
+           must_contain=("invalidated by mutation of 'g'",)),
+    _check("slice_field_address", _SLICE_ARG + "q=&pass(v).as_slice()[..][0].n\n _=*q", "err:E122",
+           must_contain=("bind the owner first",)),
+    _check("slice_discard_close", _SLICE_ARG + "_=pass(v)[..][..]\n _=*p", "err:E130",
+           must_contain=("invalidated by mutation of 'g'",)),
+    Case("projection_slice_get_field", "temporal", "run", "pass", """import std/vec
+mut g=0
+struct Leaf: n uint
+Leaf.close() uses state:
+ g=g*10+n
+ n=9
+mk() vec.Vec<Leaf> uses alloc:
+ v=vec.new<Leaf>()
+ v.push(Leaf{1})
+ v
+main() uses alloc state:
+ assert(mk()[..][0].n==1 && g==1)
+ assert(mk().as_slice()[..][0].n==1 && g==11)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_slice_defer", "temporal", "run", "pass", """import std/vec
+mut g=0
+struct Leaf: n uint
+Leaf.close() uses state: g=g*10+n
+mk() vec.Vec<Leaf> uses alloc state:
+ v=vec.new<Leaf>()
+ v.push(Leaf{1})
+ v
+read(s const []Leaf) uses state:
+ assert(g==3 && s[0].n==1)
+ g=g*10+2
+work() uses state alloc:
+ defer read(mk().as_slice()[..])
+ assert(g==0)
+ g=3
+main() uses state alloc:
+ work()
+ assert(g==321)
+ g=0
+ assert(mk()[..][0].n==1 && g==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_slice_arg", "temporal", "run", "pass",
+         "import std/vec\n" + _TRACE + """pass(v vec.Vec<Leaf>,stop uint) vec.Vec<Leaf>!bad uses alloc state:
+ stop!=3 else bad
+ v
+read(n uint,s const []Leaf) uint uses state:
+ assert(count==0)
+ s[0].n+n
+step(stop,n uint) uint!bad uses state:
+ assert(count==0)
+ stop!=n else bad
+ n
+trial(stop uint)!bad uses alloc state:
+ v=vec.new<Leaf>()
+ v.push(Leaf{1})
+ v.push(Leaf{2})
+ n=read(s=(pass(v,stop)?)[..][..step(stop,1)?],n=step(stop,2)?)
+ assert(n==3 && count==2 && trace==12)
+main() uses alloc state:
+ for stop..4:
+  trace=0; count=0
+  failed=false
+  trial(stop) !bad: failed=true
+  assert(failed==(stop!=0) && count==2 && trace==12)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    *[_check("slice_arg_" + name, _SLICE_RETAIN.replace("const []byte", ty), "err:E122",
+             min_count=2, must_contain=("bind the owner first",))
+      for name, ty in (("retained", "const []byte"), ("writable_retained", "bytes"))],
+    Case("projection_slice_arg_writable", "temporal", "run", "pass",
+         "import std/vec\n" + _TRACE + """pass(v vec.Vec<Leaf>) vec.Vec<Leaf>: v
+write(s []Leaf) uint uses state:
+ assert(count==0)
+ s[0].n+=4
+ s[0].n
+main() uses alloc state:
+ v=vec.new<Leaf>()
+ v.push(Leaf{1})
+ v.push(Leaf{2})
+ n=write(pass(v)[1..])
+ assert(n==6 && trace==16 && count==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_slice_compare", "temporal", "run", "pass", _SLICE_CMP,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    *[_check("slice_arg_" + name, _SLICE_ARG + body, "err:E130",
+             must_contain=("invalidated by mutation of 'g'",))
+      for name, body in (
+          ("implicit_close", "_=read(pass(v),1)\n _=*p"),
+          ("output_close", "n=0\n q=&n\n write(pass(v)[..],&q)\n _=*q"),
+          ("bound_exit", "defer: _=*p\n _=read(pass(v)[..][..decline()?],1)\n p=&g"),
+          ("later_exit", "defer: _=*p\n _=read(pass(v)[..],decline()?)\n p=&g"),
+      )],
+    _check("slice_arg_before_close", _SLICE_ARG + """_=read(v[..],1)
+ defer: _=*p
+ _=read(n=decline()?,s=pass(v)[..])
+ p=&g"""),
     Case("projection_view_arg", "temporal", "run", "pass", _VIEW,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("projection_view_arg_warning", "temporal", "check", "pass", _VIEW + """create(root str) uses io alloc:
@@ -443,7 +646,7 @@ sample() uint uses alloc:
 Tag.close(): n=0
 Tag.title() str: "ready"
 sample() str: Tag{7}.title()"""),
-    _check("temp_index", _TEMP_VEC + "p=&mk()[0]\n assert(*p==42)", "err:E122",
+    _check("temp_index", _TEMP_VEC + "p=&mk()[0]\n q=&mk()[..][..][0]\n assert(*p==*q)", "err:E122", min_count=2,
            must_contain=("bind the owner first",)),
     _check("temp_index_bound", _TEMP_VEC + "v=mk()\n p=&v[0]\n assert(*p==42)\n assert(*(&mk()[0])==42)"),
     _check("before_growth", _BUF + "n=t.len\n b.push(\"d\")\n n"),

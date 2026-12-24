@@ -9,13 +9,26 @@ _push_if(sm *Sema, data IfData) uint uses alloc:
  sm.if_var.push(NO); sm.if_ty.push(T_VOID)
  id
 
-_bind_value(sm *Sema, fid, eid, cf uint) uint uses alloc:
+pkg bind_value(sm *Sema, fid, eid, cf uint) uint uses alloc:
  lid=sm.fns[fid].nlocals; sm.fns[fid].nlocals++
  ty=sm.einfo[eid].ty
  st=if cf==NO: Stmt{kind=SK_DECL a=NO b=eid} else: Stmt{kind=SK_USE a=eid}
  init=typed.stmt(sm,st,StmtInfo{var_id=lid var2_id=NO var_ty=ty extra=cf})
  sm.ctx.ids.push(init)
  typed.local(sm,lid,ty,"")
+
+// Walk only the receiver chain. Bounds and indices stay at their original sites.
+pkg bind_view(sm *Sema, fid, view, owner, cf uint) uint uses alloc mem:
+ _=sm.drops.pend_map.remove(owner)
+ local=bind_value(sm,fid,owner,cf)
+ if view==owner: return local
+ parent=view
+ while sm.ctx.exprs[parent].a!=owner:
+  ex=sm.ctx.exprs[parent]
+  assert((ex.kind in EK_FIELD,EK_INDEX,EK_SLICE,EK_DEREF,EK_CALL))
+  parent=ex.a
+ sm.ctx.exprs[parent].a=local
+ view
 
 // Both comparison operands are planned together, in evaluation order.
 _bind_views(sm *Sema, start, id uint) uses alloc mem:
@@ -26,21 +39,15 @@ _bind_views(sm *Sema, start, id uint) uses alloc mem:
   if p.scope!=first.scope || p.store!=first.store: break
   cf=pending_cf(sm,p.eid)
   if cf==NO: continue
-  _=sm.drops.pend_map.remove(p.eid)
-  view=e.a
-  if e.kind==EK_BINARY:
-   left=drop_projection.saved_left(sm,p)
-   view=if left==NO: e.b else: e.c
-   if left!=NO:
-    local=_bind_value(sm,p.fid,left,NO)
-    sm.ctx.exprs[id].b=local
-   if p.eid==view:
-    local=_bind_value(sm,p.fid,p.eid,cf)
-    if left==NO: sm.ctx.exprs[id].b=local else: sm.ctx.exprs[id].c=local
-    continue
-  cal=sm.ctx.exprs[view].a
-  local=_bind_value(sm,p.fid,p.eid,cf)
-  sm.ctx.exprs[cal].a=local
+  if e.kind!=EK_BINARY:
+   _=bind_view(sm,p.fid,id,p.eid,cf)
+   continue
+  left=drop_projection.saved_left(sm,p)
+  if left!=NO:
+   local=bind_value(sm,p.fid,left,NO)
+   sm.ctx.exprs[id].b=local
+  bound=bind_view(sm,p.fid,if left==NO: e.b else: e.c,p.eid,cf)
+  if left==NO: sm.ctx.exprs[id].b=bound else: sm.ctx.exprs[id].c=bound
 
 // A hidden block keeps owners inside lazy operands and cleans up on early exits.
 pkg materialize_views(sm *Sema) uses alloc mem:
@@ -61,6 +68,7 @@ pkg materialize_views(sm *Sema) uses alloc mem:
    read = sm.add_typed_expr(sm.ctx.exprs[id], sm.einfo[id])
    inner = typed.expr_stmt(sm,read)
    sm.ctx.ids.push(inner); sm.ctx.exprs[id] = Expr{kind=EK_IF a=block file=p.fi line=p.ln col=p.col}
+   sm.einfo[id].rk=RK_NONE
  // A field is normally lowered as a place. A conditional transfer needs
  // a value expression so every backend applies its drop flag after the read.
  for i..sm.drops.flag_acts.len:

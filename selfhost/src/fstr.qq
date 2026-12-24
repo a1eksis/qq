@@ -330,8 +330,9 @@ std_view_safe(sm *Sema, fi uint) bool:
  if m == "net": return sn == "TcpStream" && (f.name in "write","write_all","write_some","write_str")
  m == "log" && free && (f.name in "debug","info","warn","err")
 
-may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
- if !safety_index.slot_readonly(sc.sum, fid, slot): return true
+may_keep_view(sc *safety_state.SCtx, fid, slot uint, writable bool=false) bool uses alloc mem:
+ ok = if writable: safety_index.slot_nonretaining(sc.sum, fid, slot) else: safety_index.slot_readonly(sc.sum, fid, slot)
+ if !ok: return true
  sm = sc.sm; fc = sc.fc
  // A raw helper can retain an address outside the typed store model.
  // Follow reference-taking callees, stopping at audited read-only stdlib helpers.
@@ -389,13 +390,17 @@ _receiver(sm *Sema, ex Expr) bool uses mem:
  ci = sm.einfo[ex.a]
  if ci.rk != RK_METHOD || ci.r2 != 0: return false
  rv = sm.ctx.exprs[ex.a].a
- drop_plan.pending_cf(sm, rv) != NO || (sm.ctx.exprs[rv].kind == EK_FSTR && sm.einfo[rv].r3 >= FSTR_VIEW)
+ if drop_plan.pending_cf(sm,rv)!=NO || (sm.ctx.exprs[rv].kind==EK_FSTR && sm.einfo[rv].r3>=FSTR_VIEW): return true
+ sm.ctx.exprs[rv].kind==EK_FIELD && drop_plan.pending_cf(sm,view_coerce.field_root(sm,rv))!=NO
 
 _arg_view(sm *Sema, ex Expr) bool uses mem:
  for i..ex.ival:
   id = sm.ctx.cargs[ex.d+i].val
   arg = sm.ctx.exprs[id]
   if drop_plan.pending_cf(sm, id) != NO: return true
+  if arg.kind==EK_SLICE:
+   src=view_coerce.slice_source(sm,id)
+   if drop_plan.pending_cf(sm,view_coerce.field_root(sm,src))!=NO: return true
   if arg.kind == EK_ADDROF:
    base = if sm.einfo[arg.a].rk == RK_FIELD: sm.ctx.exprs[arg.a].a else: arg.a
    if drop_plan.pending_cf(sm, base) != NO || (sm.ctx.exprs[base].kind == EK_FSTR && sm.einfo[base].r3 >= FSTR_VIEW): return true
@@ -404,7 +409,10 @@ _arg_view(sm *Sema, ex Expr) bool uses mem:
  false
 
 has_view(sm *Sema, ex Expr) bool uses mem: _receiver(sm,ex) || _arg_view(sm,ex)
-keep_view_ret(sm *Sema, ex Expr) bool uses mem: _receiver(sm, ex) && sm.fns[sm.einfo[ex.a].r1].ret == T_STR
+keep_view_ret(sm *Sema, ex Expr) bool uses mem:
+ if !_receiver(sm, ex): return false
+ f=&sm.fns[sm.einfo[ex.a].r1]
+ sm.is_slice_like(f.ret)
 
 borrowed_format(sm *Sema, av uint) bool:
  a = sm.ctx.exprs[av]
@@ -463,6 +471,7 @@ _expr_may_mut(ctx *Ctx, id uint) bool:
  if k == EK_INDEX || k == EK_COALESCE: return _expr_may_mut(ctx, ex.a) || _expr_may_mut(ctx, ex.b)
  if k == EK_BINARY: return _expr_may_mut(ctx, ex.b) || _expr_may_mut(ctx, ex.c)
  if k == EK_CHAINED { for i..ex.b { if _expr_may_mut(ctx, ctx.ids[ex.a + i]): return true }; return false }
+ if k == EK_STRUCT { for i..ex.c { if _expr_may_mut(ctx, ctx.lfields[ex.b+i].val): return true }; return false }
  if k == EK_SLICE: return _expr_may_mut(ctx, ex.a) || _expr_may_mut(ctx, ex.b) || _expr_may_mut(ctx, ex.c)
  true
 

@@ -393,7 +393,11 @@ impl Checker<'_> {
     }
 
     pub(in super::super) fn slot_readonly(sum: &SafetySummaries, f: FnId, slot: usize) -> bool {
-        slot < 64 && !sum.mutates_slot(f, slot) && !sum.closes_slot(f, slot) && !sum.stores_to_global(f, slot)
+        Self::slot_nonretaining(sum, f, slot) && !sum.mutates_slot(f, slot)
+    }
+
+    pub(in super::super) fn slot_nonretaining(sum: &SafetySummaries, f: FnId, slot: usize) -> bool {
+        slot < 64 && !sum.closes_slot(f, slot) && !sum.stores_to_global(f, slot)
             && (sum.fn_ret_borrows[f.0 as usize] | sum.fn_ret_arena[f.0 as usize]) & (1u64 << slot) == 0
             && !sum.fn_stores_arg[f.0 as usize].iter().any(|row| row & (1u64 << slot) != 0)
     }

@@ -189,14 +189,23 @@ pkg computed_owner(sm *Sema,id uint) bool:
  if ex.kind==EK_CAST && sm.einfo[id].ty==sm.einfo[ex.b].ty: return computed_owner(sm,ex.b)
  ex.kind in EK_CALL,EK_ARRAY,EK_STRUCT,EK_FSTR,EK_IF,EK_MATCH,EK_TRUST,EK_CATCH,EK_COALESCE
 
+// Keep the acquired owner live while later arguments or slice bounds
+// can exit. On success the close runs after the callee writes its outputs.
+pkg pending_view(sc *SCtx,owner uint,later bool) uint uses alloc mem:
+ if !sc.dl.pend_seen.has(owner): return 0
+ mask=close_mask(sc,sc.sm.einfo[owner].ty)
+ if later && mask!=0: sc.cleanups.push(Cleanup{kind=CK_PENDING cid=owner bind_vid=NO sid=NO in_trust=sc.in_trust})
+ mask
+
 // Resolve only the acquired address chain, never an initializer or index.
 _pending_index(sc *SCtx,base uint) uses alloc mem:
  while true:
-  if sc.dl.pend_seen.has(base) && close_mask(sc,sc.sm.einfo[base].ty)!=0:
-   sc.cleanups.push(Cleanup{kind=CK_PENDING cid=base bind_vid=NO sid=NO in_trust=sc.in_trust})
-   return
+  if pending_view(sc,base,true)!=0: return
   ex=sc.sm.ctx.exprs[base]
-  if ex.kind in EK_FIELD,EK_INDEX,EK_TRY: base=ex.a
+  if ex.kind in EK_FIELD,EK_INDEX,EK_SLICE,EK_TRY: base=ex.a
+  elif ex.kind==EK_CALL:
+   base=view_coerce.view_getter(sc.sm,base)
+   if base==NO: return
   elif ex.kind==EK_CAST && sc.sm.einfo[base].ty==sc.sm.einfo[ex.b].ty: base=ex.b
   else: return
 
@@ -360,10 +369,10 @@ _projection_source(sc *SCtx, id uint, warn bool) uses alloc mem io:
 plan_projection(sc *SCtx, id, base uint, dest byte) uint uses alloc mem io:
  sm = sc.sm
  if dest != DEST_PLACE && sc.dl.fid != NO && sm.einfo[id].rk == RK_ARRAY_LEN { _projection_source(sc,sm.einfo[id].r2,false); return NO }
- index = sm.ctx.exprs[id].kind == EK_INDEX; root = base; ch = false
- while sm.ctx.exprs[root].kind == EK_FIELD && sm.einfo[root].rk == RK_FIELD:
-  p = sm.ctx.exprs[root].a; if sm.einfo[p].ty == NO || sm.tys[sm.einfo[p].ty].kind != K_STRUCT: break
-  root = p; ch = true
+ root=view_coerce.field_root(sm,base)
+ owner=view_coerce.slice_read_root(sm,root)
+ if owner!=NO: return view_coerce.plan_slice_read(sc,id,owner,dest)
+ index = sm.ctx.exprs[id].kind == EK_INDEX; ch = root != base
  if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, root):
   storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[root].ty) != NO
   copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
@@ -465,8 +474,10 @@ pkg saved_left(sm const *Sema, p drop_plan.PendDrop) uint:
  if p.store: return NO
  e=sm.ctx.exprs[(p.scope as uint)-1]
  if e.kind!=EK_BINARY: return NO
- rhs=sm.ctx.exprs[e.c]
- if e.c==p.eid || (rhs.kind==EK_CALL && sm.ctx.exprs[rhs.a].a==p.eid): return e.b
+ rhs=safety_alias.store_base(sm.ctx,e.c)
+ if rhs==p.eid: return e.b
+ if sm.ctx.exprs[rhs].kind==EK_CALL && sm.einfo[sm.ctx.exprs[rhs].a].rk==RK_METHOD: rhs=sm.ctx.exprs[sm.ctx.exprs[rhs].a].a
+ if rhs==p.eid || view_coerce.field_root(sm,rhs)==p.eid: return e.b
  NO
 
 // plan_receiver excludes escaping results and stores through arguments.

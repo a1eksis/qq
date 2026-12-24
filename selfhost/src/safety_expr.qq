@@ -156,7 +156,9 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    if view_coerce.safety_view_item(sc, lv, view_coerce.view_field_type(sm, id, i, lv), st, i + 1 < ec): esc = true
   drop_live.end_late(sc, id, pm, cm, st)
  elif k == EK_SLICE:
-  esc = safety_expr(sc, ea, st, drop_live.DEST_READ, false, transient)
+  temporary = if drop_live.dest_discards(dest): drop_projection.plan_projection(sc,id,id,dest) else: NO
+  if sc.warn_leaks && sc.sum.is_owning_expr(sm,ea): safety_view.warn_projection(sc,view_coerce.field_root(sm,ea))
+  esc = safety_expr(sc, ea, st, drop_projection.receiver_dest(sc,ea), false, transient)
   if !esc:
    bt = sm.einfo[ea].ty
    if bt != NO && sm.tys[bt].kind == K_ARRAY:
@@ -167,6 +169,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
     if is_temp || (!is_ptr && r != NO && r < sc.is_param.len && sc.is_param[r] == 0) || (r != NO && r < st.flags.len && (st.flags[r] & (FL_ALIAS | FL_RD)) != 0): esc = true
   if eb != NO: _=safety.check_index_arg(sc, ea, eb, st)
   if ec != NO: _=safety.check_index_arg(sc, ea, ec, st)
+  if temporary != NO: drop_live.invalidate_temp(sc,st,temporary)
  elif k == EK_ARRAY:
   if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
   cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
@@ -191,7 +194,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
  elif k == EK_IN:
   view_coerce.plan_in_list_view(sc, id, ea, eb, ec)
   _=safety_expr(sc, ea, st, drop_projection.receiver_dest(sc, ea))
-  view_coerce.lazy_in_items(sc, eb, ec, st)
+  view_coerce.lazy_in_items(sc, ea, eb, ec, st)
  elif k == EK_CATCH:
   ie = safety_expr(sc, ea, st, drop_live.dest_nested(dest))
   bst = safety_defer.state_take_clone(sc, st); ae = false
@@ -347,7 +350,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  outputs = need_own && (rk in RK_METHOD,RK_FN) && (sc.sum.stores.spans[r1].n > 1 || sm.fns[r1].par_n >= 64)
  big_a = eival > 64; am = 0; aes = if big_a: vec.with_cap<byte>(eival) else: vec.new<byte>()
  bpm = sc.c_bp.len; apm = sc.c_ap.len; om = sc.c_obs.len
- any_esc = false; cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
+ view_close = 0; any_esc = false; cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
  if pending_recv!=NO && eival!=0 && drop_live.close_mask(sc,sm.einfo[pending_recv].ty)!=0:
   sc.cleanups.push(Cleanup{kind=CK_PENDING cid=pending_recv bind_vid=NO sid=NO in_trust=sc.in_trust})
  mark=sc.idx_own.len
@@ -360,13 +363,12 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
   pi_a = safety_util.arg_to_param(sm,id,ai)
   prev_aa = sc.dl.allowed_addr
   if ak==EK_ADDROF && (rk==RK_FN || (rk==RK_METHOD && r2==0)) && known==NO { drop_projection.plan_arg_address(sc,r1,pi_a,ctx.exprs[av].a); sc.dl.allowed_addr = drop_projection.allow_close_addr(sc,rk,r1,pi_a,av,ed,ai,eival) }
-  if ak == EK_CALL && sm.einfo[av].ty == T_STR: drop_projection.plan_arg_view(sc, id, ai, av)
-  pt_v = if sm.einfo[id].rk == RK_PUSH_FSTR: NO else: view_coerce.view_param_type(sm, av, ea, pi_a)
-  view_coerce.plan_owner_view(sc, id, ai, av, pt_v)
+  pt_v,owner = view_coerce.plan_call_view(sc,id,ea,ai,pi_a,av)
   view = view_coerce.is_borrowed_view(sm, av, pt_v)
   vd = if ak <= EK_NONE || !view: drop_live.DEST_READ else: view_coerce.view_dest(sc, av, pt_v)
   ae = if ak <= EK_NONE: false elif view: safety_expr(sc, av, st, vd) else: safety_operand(sc, av, st, ai + 1 < eival, transient)
   sc.dl.allowed_addr = prev_aa
+  if sc.fc.global_close && (view || owner!=av) && !st.diverged: view_close |= drop_projection.pending_view(sc,owner,ai+1<eival)
   if pt_v != NO: ae = safety_projection.stored_escape(sc, av, pt_v, ae, st)
   elif ak == EK_ARRAY: ae = safety_projection.stored_escape(sc, av, safety_alias.param_type(sm, ea, pi_a), ae, st)
   if ae { any_esc = true; if ai < 64 { am |= 1 << ai } }
@@ -467,6 +469,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
   cty = sm.einfo[ea].ty
   if sm.tys[cty].kind == K_FNPTR || sm.tys[cty].kind == K_CLOSURE:
    ret = safety_arena.safety_fnptr_call(sc, safety_arena.ICallMeta{id=id a=cty b=ea c=0 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
+ if view_close!=0: safety_glob.invalidate_globals(sc,st,view_close,NO,key,fi,ln,col)
  if pending_recv!=NO: drop_live.invalidate_temp(sc,st,pending_recv)
  if big_a: aes.close()
  if need_own { sc.c_bp.truncate(bpm); sc.c_ap.truncate(apm); sc.c_obs.truncate(om); sc.c_obn.truncate(om); sc.c_oas.truncate(om); sc.c_oan.truncate(om) }

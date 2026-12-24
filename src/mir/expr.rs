@@ -71,6 +71,7 @@ impl Lowerer<'_> {
         if self.cleanups.len() > base {
             match e {
                 Expr::Call { .. } => self.finish_call(id, base),
+                Expr::Slice { .. } if discard => self.run_cleanups_from(base, true),
                 Expr::Binary { op: BinOp::Eq | BinOp::Ne, lhs, rhs }
                     if c.types.is_slice_like(c.types.unwrap_opts(c.ty_of(*lhs)))
                         || c.is_str_buf_ty(c.ty_of(*lhs)) || c.is_str_buf_ty(c.ty_of(*rhs)) => self.run_cleanups_from(base, true),

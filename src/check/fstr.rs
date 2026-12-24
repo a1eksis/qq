@@ -21,6 +21,7 @@ pub(super) fn may_exit(a: &Arena, id: ExprId) -> bool {
         Expr::Index { base: l, idx: r, .. } | Expr::Binary { lhs: l, rhs: r, .. }
         | Expr::Coalesce { lhs: l, rhs: r } => may_exit(a, *l) || may_exit(a, *r),
         Expr::ChainedCmp { vals, .. } => vals.iter().any(|&v| may_exit(a, v)),
+        Expr::StructLit { fields, .. } => fields.iter().any(|f| may_exit(a, f.value)),
         Expr::Slice { base, start, end } => may_exit(a, *base) || start.is_some_and(|x| may_exit(a, x)) || end.is_some_and(|x| may_exit(a, x)),
         _ => true,
     }
@@ -142,7 +143,12 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn may_keep_view(&mut self, sum: &SafetySummaries, fid: FnId, slot: usize) -> bool {
-        if !Self::slot_readonly(sum, fid, slot) { return true; }
+        self.may_keep_call_view(sum, fid, slot, false)
+    }
+
+    pub(super) fn may_keep_call_view(&mut self, sum: &SafetySummaries, fid: FnId, slot: usize, writable: bool) -> bool {
+        let ok = if writable { Self::slot_nonretaining(sum, fid, slot) } else { Self::slot_readonly(sum, fid, slot) };
+        if !ok { return true; }
         // A raw helper can retain an address outside the typed store model.
         // Follow reference-taking callees, stopping at audited read-only stdlib helpers.
         let mut todo = vec![fid.0 as usize];

@@ -43,6 +43,16 @@ class Target {
   body.dispatch('keydown', {keyCode: 65});
   assert.equal(env.web_key_held(65), 1);
   assert.deepEqual(calls.pop(), [65n]);
+  body.dispatch('keydown', {key: 'ArrowLeft'});
+  assert.equal(env.web_key_held(37), 1);
+  assert.deepEqual(calls.pop(), [37n]);
+  body.dispatch('keyup', {key: 'ArrowLeft'});
+  assert.equal(env.web_key_held(37), 0);
+  body.dispatch('keydown', {key: ' '});
+  assert.equal(env.web_key_held(32), 1);
+  assert.deepEqual(calls.pop(), [32n]);
+  body.dispatch('keyup', {key: ' '});
+  assert.equal(env.web_key_held(32), 0);
   view.dispatch('blur');
   assert.equal(env.web_key_held(65), 0);
   body.dispatch('keyup', {keyCode: 65});

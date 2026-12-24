@@ -21,8 +21,18 @@ impl Checker<'_> {
     }
 
     pub(super) fn temporary_owner(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> Option<ExprId> {
-        let owner = projection_source(arena, id);
-        (sum.is_owning_expr(&self.types, &self.expr_ty, owner) && self.computed_owner(arena, owner)).then_some(owner)
+        let mut owner = projection_source(arena, id);
+        loop {
+            if sum.is_owning_expr(&self.types, &self.expr_ty, owner) && self.computed_owner(arena, owner) {
+                return Some(owner);
+            }
+            if !sum.is_owning_expr(&self.types, &self.expr_ty, owner) { return None; }
+            owner = match arena.get_expr(owner).0 {
+                Expr::Field { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) => projection_source(arena, *base),
+                Expr::Index { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) => projection_source(arena, *base),
+                _ => return None,
+            };
+        }
     }
 
     pub(super) fn check_opt_try_place(&mut self, arena: &Arena, mut id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, walk: bool) -> bool {

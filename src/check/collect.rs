@@ -48,11 +48,10 @@ pub(super) struct Checker<'a> {
     pub fn_values: super::locals::FnValues,
     pub closure_bounds: super::closure::ClosureBounds,
     pub fn_captures: FxMap<FnId, Vec<ScopeBinding>>,
-    // View provenance captured at each closure construction site.
-    // Closure thunks are checked as standalone functions, so retain the
-    // capture-index edges needed to invalidate a captured view after a reset.
+    // Capture-index view and intra-aggregate provenance retained for standalone thunk checks.
     pub closure_capture_arena: FxMap<FnId, Vec<Vec<usize>>>,
     pub closure_capture_borrows: FxMap<FnId, Vec<Vec<usize>>>,
+    pub closure_capture_intra: FxMap<FnId, Vec<Option<super::safety::intra::IntraBorrow>>>,
     pub tuple_map: FxMap<Vec<TyId>, StructId>,
     pub fn_type_subst: FxMap<FnId, FxMap<String, TyId>>,
     pub pending_mono: Vec<PendingMono>,
@@ -119,7 +118,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         method_map: Vec::new(), enum_method_map: FxMap::default(), global_map: vec_fx(nm), extern_map: vec_fx(nm),
         generic_structs: vec_fx(nm), generic_enums: vec_fx(nm), generic_fns: vec_fx(nm),
         generic_methods: FxMap::default(), mono_structs: FxMap::default(), mono_enums: FxMap::default(),
-        mono_fns: FxMap::default(), mono_methods: FxMap::default(), mono_enum_methods: FxMap::default(), lambda_fns: FxMap::default(), fn_captures: FxMap::default(), closure_capture_arena: FxMap::default(), closure_capture_borrows: FxMap::default(), tuple_map: FxMap::default(), fn_type_subst: FxMap::default(),
+        mono_fns: FxMap::default(), mono_methods: FxMap::default(), mono_enum_methods: FxMap::default(), lambda_fns: FxMap::default(), fn_captures: FxMap::default(), closure_capture_arena: FxMap::default(), closure_capture_borrows: FxMap::default(), closure_capture_intra: FxMap::default(), tuple_map: FxMap::default(), fn_type_subst: FxMap::default(),
         owned: Default::default(), erased: Default::default(), fn_values: Default::default(), closure_bounds: Default::default(), header_ends: Vec::new(), excluded: FxMap::default(),
         pending_mono: Vec::new(), pending_iter_desugar: Vec::new(), pending_vec_lit: Vec::new(), callers: Vec::new(), callbacks: Default::default(), eff_callees: Vec::new(), type_only: FxMap::default(), dirty: Vec::new(),
         seen_e114: FxSet::default(), reported_cycles: FxSet::default(), reported_gen_sigs: FxSet::default(), mono_depth: 0, mono_limit_hit: false, fn_mono_depth: FxMap::default(), fn_inst_span: FxMap::default(), cur_inst_span: None, ty_mono_depth: FxMap::default(),

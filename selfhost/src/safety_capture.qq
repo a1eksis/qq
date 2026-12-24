@@ -1,5 +1,60 @@
 /// Closure capture provenance retained for standalone thunk safety checks.
-import ast.*; import safety_state.*; import safety_store.*; import tys.*
+import ast.*; import safety_state.*; import safety_store.*; import safety_util.*; import tys.*
+
+capture_pointer_mask(sm *Sema, sc *SCtx, pointers *Vec<Pointer>, borrows *Vec<BEdge>, owner uint, vids *Vec<uint>, cn uint) uint uses alloc:
+ use work = vec.new<uint>(); use seen = vec.new<uint>(); work.push(owner)
+ mask=0
+ wi=0
+ while wi<work.len:
+  cur=work[wi]; wi+=1
+  if safety_util.has_u(&seen,cur): continue
+  seen.push(cur)
+  for p in pointers:
+   if p.own != cur: continue
+   for oi..cn: if vids[oi] == p.src: mask |= cap_bit(oi)
+   if !safety_util.has_u(&work,p.src): work.push(p.src)
+  for e in borrows:
+   if e.own != cur || e.src >= sc.var_ty.len || sc.var_ty[e.src] == 0: continue
+   if !sm.is_ptr(sc.var_ty[e.src] - 1): continue
+   for oi..cn: if vids[oi] == e.src: mask |= cap_bit(oi)
+   if !safety_util.has_u(&work,e.src): work.push(e.src)
+ mask
+
+_capture_intra_base(sm *Sema, sc *SCtx, st *State, src uint, out *Vec<uint>) uses alloc:
+ use work = vec.new<uint>(); use seen = vec.new<uint>(); work.push(src)
+ wi=0
+ while wi<work.len:
+  cur=work[wi]; wi+=1
+  if safety_util.has_u(&seen,cur): continue
+  seen.push(cur); out.push(cur)
+  for p in st.pointers: if p.src == cur && !safety_util.has_u(&work,p.own): work.push(p.own)
+  for e in st.borrows:
+   if e.src == cur && e.src < sc.var_ty.len && sc.var_ty[e.src] != 0 && sm.is_ptr(sc.var_ty[e.src] - 1) && !safety_util.has_u(&work,e.own): work.push(e.own)
+
+_push_closure_intra(sm *Sema, rec ClosureIntra) uses alloc:
+ for i..sm.closure_intra.len:
+  x = &sm.closure_intra[i]
+  if x.thunk == rec.thunk && x.ci == rec.ci && x.kind == rec.kind && x.dst == rec.dst && x.src == rec.src && x.own == rec.own && x.elem == rec.elem && x.arena == rec.arena:
+   if rec.dst_sz > x.dst_sz: x.dst_sz = rec.dst_sz
+   if rec.src_sz > x.src_sz: x.src_sz = rec.src_sz
+   if x.loc.line == 0 && rec.loc.line != 0: x.loc = rec.loc
+   return
+ sm.closure_intra.push(rec)
+
+record_capture_intra(sm *Sema, sc *SCtx, st *State, thunk uint, vids *Vec<uint>, cn uint) uses alloc:
+ for ci..cn:
+  src=(*vids)[ci]; if src == NO: continue
+  use bases=vec.new<uint>(); _capture_intra_base(sm,sc,st,src,&bases)
+  for bi..bases.len:
+   base=bases[bi]
+   for e in st.intra_e:
+    if e.vid == base: _push_closure_intra(sm,ClosureIntra{thunk ci 1 e.dst e.dst_sz e.src e.src_sz e.elem e.src e.arena SourceLoc{}})
+   for iv in st.intra_i:
+    if iv.vid == base: _push_closure_intra(sm,ClosureIntra{thunk ci 2 iv.dst iv.dst_sz 0 0 iv.elem iv.vid false iv.loc})
+   for l in st.intra_l:
+    if l.vid == base:
+     for oi..cn:
+      if (*vids)[oi] == l.own: _push_closure_intra(sm,ClosureIntra{thunk ci 3 0 0 l.src l.src_sz l.elem oi l.arena SourceLoc{}})
 
 record_capture_edges(sm *Sema, sc *SCtx, st *State, thunk, cs, cn uint) uses alloc:
  if cn == 0 || sc.fid == NO || sc.fid >= sm.fns.len: return
@@ -10,18 +65,25 @@ record_capture_edges(sm *Sema, sc *SCtx, st *State, thunk, cs, cn uint) uses all
   cp = sm.caps[cs + ci]
   v = if cp.is_self: sc.self_vid elif cp.outer_cap != NO && cp.outer_cap < outer_cn: sc.nloc - outer_cn + cp.outer_cap else: cp.outer_lid
   vids.push(v)
+ record_capture_intra(sm,sc,st,thunk,&vids,cn)
+ use ptrs=vec.new<Pointer>(); for p in st.pointers: ptrs.push(p)
+ use bors=vec.new<BEdge>(); for e in st.borrows: bors.push(e)
  for ci..cn:
   src = vids[ci]
   if src == NO: continue
   for e in st.borrows:
    if e.src != src: continue
-   for oi..cn:
-    if vids[oi] != e.own: continue
-    key = (thunk << 32) | ci; mask = sm.closure_borrow.get(key) ?? 0
-    sm.closure_borrow.set(key, mask | cap_bit(oi))
+   mask = 0
+   for oi..cn: if vids[oi] == e.own: mask |= cap_bit(oi)
+   mask |= capture_pointer_mask(sm,sc,&ptrs,&bors,e.own,&vids,cn)
+   if mask != 0:
+    key = (thunk << 32) | ci; prev = sm.closure_borrow.get(key) ?? 0
+    sm.closure_borrow.set(key, prev | mask)
   for e in st.arena:
    if e.src != src: continue
-   for oi..cn:
-    if vids[oi] != e.own: continue
-    key = (thunk << 32) | ci; mask = sm.closure_arena.get(key) ?? 0
-    sm.closure_arena.set(key, mask | cap_bit(oi))
+   mask = 0
+   for oi..cn: if vids[oi] == e.own: mask |= cap_bit(oi)
+   mask |= capture_pointer_mask(sm,sc,&ptrs,&bors,e.own,&vids,cn)
+   if mask != 0:
+    key = (thunk << 32) | ci; prev = sm.closure_arena.get(key) ?? 0
+    sm.closure_arena.set(key, prev | mask)

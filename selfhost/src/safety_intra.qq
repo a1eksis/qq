@@ -62,6 +62,8 @@ _add_loc(st *State, l IntraLocal) bool uses alloc:
    return false
  st.intra_l.push(l); true
 
+pkg add_local(st *State, l IntraLocal) bool uses alloc: _add_loc(st,l)
+
 pkg clear_dst_range(st *State, vid, off, sz, elem uint):
  if elem != 0: return
  end = off + sz; w = 0
@@ -112,6 +114,10 @@ pkg field_place(sc *SCtx, id_in uint) IntraPlace:
    v = with_vid(sc, ei.r1); if v == NO: return IntraPlace{}
    sf = sm.sfields[sm.structs[ei.r4].f_s + ei.r2]
    return if crossed: IntraPlace{ok=true vid=v off=off sz=ty_size(sm, leaf_ty) elem=1 + sf.off + outer_off} else: IntraPlace{ok=true vid=v off=sf.off + off sz=ty_size(sm, leaf_ty) elem=0}
+  if ei.rk == RK_CAPTURE:
+   if !has: return IntraPlace{}
+   v=safety_arena.cap_vid(sc,ei.r1); if v == NO: return IntraPlace{}
+   return IntraPlace{ok=true vid=v off=off sz=ty_size(sm,leaf_ty) elem=if crossed: 1 + outer_off else: 0}
   if ei.rk == RK_LOCAL:
    return if has: IntraPlace{ok=true vid=ei.r1 off=off sz=ty_size(sm, leaf_ty) elem=if crossed: 1 + outer_off else: 0} else: IntraPlace{}
   ex = &ctx.exprs[id]; k = ex.kind
@@ -122,14 +128,18 @@ pkg field_place(sc *SCtx, id_in uint) IntraPlace:
    if crossed: outer_off += sf.off else: off += sf.off
    has = true; bt = sm.einfo[ex.a].ty
    if bt != NO && sm.is_ptr(bt):
-    return if sm.einfo[ex.a].rk == RK_LOCAL: IntraPlace{ok=true vid=sm.einfo[ex.a].r1 off=off sz=ty_size(sm, leaf_ty) elem=if crossed: 1 + outer_off else: 0} else: IntraPlace{}
+    if sm.einfo[ex.a].rk == RK_LOCAL: return IntraPlace{ok=true vid=sm.einfo[ex.a].r1 off=off sz=ty_size(sm, leaf_ty) elem=if crossed: 1 + outer_off else: 0}
+    if sm.einfo[ex.a].rk == RK_CAPTURE { v=safety_arena.cap_vid(sc,sm.einfo[ex.a].r1); return if v != NO: IntraPlace{ok=true vid=v off=off sz=ty_size(sm, leaf_ty) elem=if crossed: 1 + outer_off else: 0} else: IntraPlace{} }
+    return IntraPlace{}
    id = ex.a
   elif k == EK_INDEX:
    bt = sm.einfo[ex.a].ty
    if !has || crossed || !_is_indexable(sm, bt): return IntraPlace{}
    crossed = true
    if bt != NO && sm.is_ptr(bt):
-    return if sm.einfo[ex.a].rk == RK_LOCAL: IntraPlace{ok=true vid=sm.einfo[ex.a].r1 off=off sz=ty_size(sm, leaf_ty) elem=1} else: IntraPlace{}
+    if sm.einfo[ex.a].rk == RK_LOCAL: return IntraPlace{ok=true vid=sm.einfo[ex.a].r1 off=off sz=ty_size(sm, leaf_ty) elem=1}
+    if sm.einfo[ex.a].rk == RK_CAPTURE { v=safety_arena.cap_vid(sc,sm.einfo[ex.a].r1); return if v != NO: IntraPlace{ok=true vid=v off=off sz=ty_size(sm, leaf_ty) elem=1} else: IntraPlace{} }
+    return IntraPlace{}
    id = ex.a
   elif k == EK_DEREF && has: id = ex.a
   elif k in EK_ADDROF, EK_TRY: id = ex.a

@@ -16,27 +16,10 @@ pub(in super::super) struct ClosureCapFlow {
     pub param_src: u64,
 }
 
+use super::capture::{remember_capture_edges, remember_capture_intra, restore_capture_edges, restore_capture_intra};
+
 #[inline]
 pub(in super::super) fn cap_bit(ci: usize) -> u64 { 1u64 << ci.min(62) }
-
-fn remember_capture_edges(map: &mut FxMap<FnId, Vec<Vec<usize>>>, thunk: FnId, caps: &[Option<VarId>], edges: &FxMap<VarId, FxSet<VarId>>) {
-    let rows = map.entry(thunk).or_insert_with(|| vec![Vec::new(); caps.len()]);
-    if rows.len() < caps.len() { rows.resize_with(caps.len(), Vec::new); }
-    for (ci, src) in caps.iter().enumerate().filter_map(|(i, v)| v.map(|v| (i, v))) {
-        let Some(owners) = edges.get(&src) else { continue };
-        for owner in owners {
-            if let Some(oi) = caps.iter().position(|v| *v == Some(*owner)) && !rows[ci].contains(&oi) { rows[ci].push(oi); }
-        }
-    }
-}
-
-fn restore_capture_edges(edges: Option<&Vec<Vec<usize>>>, caps: &[VarId], dst: &mut FxMap<VarId, FxSet<VarId>>) {
-    let Some(edges) = edges else { return };
-    for (ci, owners) in edges.iter().enumerate() {
-        let Some(&cv) = caps.get(ci) else { continue };
-        for &oi in owners { if let Some(&ov) = caps.get(oi) { dst.entry(cv).or_default().insert(ov); } }
-    }
-}
 
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
@@ -99,8 +82,15 @@ impl Checker<'_> {
         for (cn, oci, is_s) in &captures {
             cap_vids.push(if *is_s { sc.self_vid } else if let Some(oc) = *oci { sc.cap_vids.get(oc).copied() } else { sc.lookup(cn) });
         }
-        remember_capture_edges(&mut self.closure_capture_arena, thunk, &cap_vids, &st.arena_borrows);
-        remember_capture_edges(&mut self.closure_capture_borrows, thunk, &cap_vids, &st.borrows);
+        let mut pointer_sources = FxSet::default();
+        for &(src, _, _, _) in &st.pointers { pointer_sources.insert(src); }
+        for &src in st.borrows.keys() {
+            let ty = sc.var_ty(src);
+            if ty != NO_TY && matches!(self.types.get(ty), Ty::Ptr { .. }) { pointer_sources.insert(src); }
+        }
+        remember_capture_edges(&mut self.closure_capture_arena, thunk, &cap_vids, &st.arena_borrows, &st.pointers, &st.borrows, &pointer_sources);
+        remember_capture_edges(&mut self.closure_capture_borrows, thunk, &cap_vids, &st.borrows, &st.pointers, &st.borrows, &pointer_sources);
+        remember_capture_intra(&mut self.closure_capture_intra, thunk, &cap_vids, &st.intra, &st.pointers, &st.borrows, &pointer_sources);
         for (ci, (cn, outer, is_s)) in captures.iter().enumerate() {
             if !is_s && outer.is_none() && let Some(v) = sc.lookup(cn) {
                 // Captures share the local's address, including callbacks created before a split.
@@ -206,6 +196,7 @@ impl Checker<'_> {
     pub(super) fn restore_capture_edges(&self, fid: FnId, sc: &SCtx, st: &mut State) {
         restore_capture_edges(self.closure_capture_borrows.get(&fid), &sc.cap_vids, &mut st.borrows);
         restore_capture_edges(self.closure_capture_arena.get(&fid), &sc.cap_vids, &mut st.arena_borrows);
+        restore_capture_intra(self.closure_capture_intra.get(&fid), &sc.cap_vids, &mut st.intra);
     }
 
     pub(in super::super) fn closure_mut_owners(&self, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> (FxSet<VarId>, FxSet<VarId>) {
@@ -227,11 +218,25 @@ impl Checker<'_> {
                 if ind && ext && let Some(bs) = st.borrows.get(&v) {
                     out.0.extend(bs.iter().copied().filter(|&o| !st.inherited.contains(&(v, o))));
                 }
+                // A mutable pointer capture can reach an owner through the
+                // pointer table without a corresponding view-borrow edge.
+                // Preserve that owner when the closure is called so a write
+                // through the capture invalidates outstanding views.
+                if ind && ext {
+                    for &(src, _, owner, _) in &st.pointers {
+                        if src == v && owner != v { out.0.insert(owner); }
+                    }
+                }
             }
             if ar {
                 out.1.insert(v);
                 if ind && ext && let Some(bs) = st.borrows.get(&v) {
                     out.1.extend(bs.iter().copied().filter(|&o| !st.inherited.contains(&(v, o))));
+                }
+                if ind && ext {
+                    for &(src, _, owner, _) in &st.pointers {
+                        if src == v && owner != v { out.1.insert(owner); }
+                    }
                 }
                 if let Some(ab) = st.arena_borrows.get(&v) { out.1.extend(ab.iter().copied()); }
             }
@@ -254,7 +259,8 @@ impl Checker<'_> {
                 let cty = fcaps.and_then(|c| c.get(ci)).map_or(NO_TY, |x| x.1);
                 seen.clear();
                 if cty != NO_TY && super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), cty, &mut seen)
-                    && st.borrows.get(&v).is_some_and(|bs| bs.contains(&root) && !st.inherited.contains(&(v, root))) { return true; }
+                    && (st.borrows.get(&v).is_some_and(|bs| bs.contains(&root) && !st.inherited.contains(&(v, root)))
+                        || st.pointers.iter().any(|&(src, _, owner, _)| src == v && owner == root)) { return true; }
             }
         }
         false

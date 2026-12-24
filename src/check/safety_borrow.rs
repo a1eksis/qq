@@ -222,6 +222,8 @@ impl Checker<'_> {
                         if let Some(bs) = st.arena_borrows.get(&v) { out.1.extend(bs.iter().copied()); }
                     }
                 }
+                let (mut_b, mut_a) = self.closure_mut_owners(id, sum, sc, st);
+                out.0.extend(mut_b); out.1.extend(mut_a);
             },
             Expr::Call { callee, args, .. } => match self.expr_res.get(&id) {
                 Some(ExprRes::Builtin(Builtin::Rt(R::Alloc | R::Realloc) | Builtin::Arg | Builtin::Getenv | Builtin::ReadDir | Builtin::RealPath)) => {}

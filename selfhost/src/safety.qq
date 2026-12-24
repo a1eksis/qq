@@ -6,6 +6,7 @@ _run_safety(fc *chk.FnCtx, sum_addr, from, to uint, globals, verify, has_chan bo
  if from == 0:
   sm.closure_arena.clear()
   sm.closure_borrow.clear()
+  sm.closure_intra.clear()
  if sm.erased.sites.len!=0: erased.check_escape(sm,s,from)
  sp=pool.pool_new(); scratch=own_new(); sc=new_sctx(fc,s,&sp,&scratch); st=state_new(0)
  for gi..(if globals: sm.globals.len else: 0):
@@ -34,6 +35,12 @@ safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool) uses alloc 
  safety_defer.reset_sctx(sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, sc.fc.warn_leaks); sc.has_rd = false
  sc.born.reset_zeros(nloc); sc.const_views.reset_zeros(nloc); sc.var_ty.reset_zeros(nloc); sc.lseq = 0; sc.cloop = 0
  drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(st, nloc); fe = 0
+ for rec in sm.closure_intra:
+  if rec.thunk != fi || rec.ci >= f_cn: continue
+  cv=safety_arena.cap_vid(sc,rec.ci)
+  if rec.kind == 1: safety_intra.add_edge(st,safety_intra.IntraEdge{cv rec.dst rec.dst_sz rec.src rec.src_sz rec.elem rec.arena})
+  elif rec.kind == 2: safety_intra.add_inv(st,safety_intra.IntraInv{cv rec.dst rec.dst_sz rec.elem rec.loc})
+  elif rec.own < f_cn: safety_intra.add_local(st,safety_intra.IntraLocal{cv safety_arena.cap_vid(sc,rec.own) rec.src rec.src_sz rec.elem rec.arena})
  if has_r: sc.is_param[svid] = 2
  for ci..f_cn:
   cv = safety_arena.cap_vid(sc, ci); ct = sm.caps[sm.fns[fi].cap_s + ci].ty

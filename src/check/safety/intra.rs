@@ -91,6 +91,10 @@ impl Checker<'_> {
                     return Some(if crossed_idx { IntraPlace { vid: v, off, sz: self.intra_ty_size(leaf_ty), elem: 1 + f.offset as usize + outer_off } }
                         else { IntraPlace { vid: v, off: f.offset as usize + off, sz: self.intra_ty_size(leaf_ty), elem: 0 } });
                 }
+                Some(&ExprRes::Capture(ci, _)) if has => {
+                    let v = sc.cap_vids.get(ci).copied()?;
+                    return Some(IntraPlace { vid: v, off, sz: self.intra_ty_size(leaf_ty), elem: if crossed_idx { 1 + outer_off } else { 0 } });
+                }
                 Some(ExprRes::Local(n)) => return has.then(|| sc.lookup(n).map(|v| IntraPlace { vid: v, off, sz: self.intra_ty_size(leaf_ty), elem: if crossed_idx { 1 + outer_off } else { 0 } })).flatten(),
                 _ => {}
             }
@@ -102,9 +106,12 @@ impl Checker<'_> {
                     if crossed_idx { outer_off += f.offset as usize; } else { off += f.offset as usize; }
                     has = true;
                     if self.is_ty(base, |t| matches!(t, Ty::Ptr { .. })) {
-                        return if let Some(ExprRes::Local(n)) = self.expr_res.get(&base) {
-                            sc.lookup(n).map(|v| IntraPlace { vid: v, off, sz: self.intra_ty_size(leaf_ty), elem: if crossed_idx { 1 + outer_off } else { 0 } })
-                        } else { None };
+                        let v = match self.expr_res.get(&base) {
+                            Some(ExprRes::Local(n)) => sc.lookup(n),
+                            Some(&ExprRes::Capture(ci, _)) => sc.cap_vids.get(ci).copied(),
+                            _ => None,
+                        };
+                        return v.map(|vid| IntraPlace { vid, off, sz: self.intra_ty_size(leaf_ty), elem: if crossed_idx { 1 + outer_off } else { 0 } });
                     }
                     id = base;
                 }
@@ -112,7 +119,12 @@ impl Checker<'_> {
                     if !has || crossed_idx || !self.is_indexable_container(self.expr_ty[base.0 as usize]) { return None; }
                     crossed_idx = true;
                     if self.is_ty(base, |t| matches!(t, Ty::Ptr { .. })) {
-                        return if let Some(ExprRes::Local(n)) = self.expr_res.get(&base) { sc.lookup(n).map(|v| IntraPlace { vid: v, off, sz: self.intra_ty_size(leaf_ty), elem: 1 }) } else { None };
+                        let v = match self.expr_res.get(&base) {
+                            Some(ExprRes::Local(n)) => sc.lookup(n),
+                            Some(&ExprRes::Capture(ci, _)) => sc.cap_vids.get(ci).copied(),
+                            _ => None,
+                        };
+                        return v.map(|vid| IntraPlace { vid, off, sz: self.intra_ty_size(leaf_ty), elem: 1 });
                     }
                     id = base;
                 }

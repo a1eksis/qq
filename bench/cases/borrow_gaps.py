@@ -564,6 +564,23 @@ mk_outer() Outer uses alloc: Outer{inner=mk_inner() extra=str.buf_from("gamma")}
 read() uint uses alloc: mk_outer().inner.tag + mk_outer().inner.a.len
 """, check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
 
+    Case("chained_temp_field_view_err", "temporal", "check", "err:E122", """import std/str
+struct Wrap: inner str.Buf
+mk_wrap() Wrap uses alloc: Wrap{inner=str.buf_from("hello")}
+read() uint uses alloc:
+ s = mk_wrap().inner.as_str()
+ s[0] as uint
+""", selfhost_strict=True),
+
+    Case("chained_temp_array_field_view_err", "temporal", "check", "err:E122", """import std/str
+struct Leaf: b str.Buf
+struct Wrap: arr Leaf[1]
+mk_wrap() Wrap uses alloc: Wrap{arr=[Leaf{b=str.buf_from("hello")}]}
+read() uint uses alloc:
+ s = mk_wrap().arr[0].b.as_str()
+ s[0] as uint
+""", selfhost_strict=True),
+
     # Gap 16: Indirect-call boundaries (iface dispatch, zero-impl iface, unboxed iface, Fn/OwnedFn closures).
     Case("indirect_call_intra_inval_err", "temporal", "check", "err:E130", """import std/str
 struct Pair: b str.Buf, view str
@@ -866,6 +883,59 @@ f() uint uses alloc:
  cb()
 main() uses io alloc: print_u(f())
 """, must_contain=("use of 's' invalidated by mutation of 'b'",), selfhost_strict=True),
+
+    # Closure capture retains intra-aggregate owner-to-view edges.
+    Case("closure_pair_buf_view_e130", "temporal", "check", "err:E130", """import std/str
+struct Pair: b str.Buf, s str
+f() uint uses alloc:
+ p=Pair{b=str.buf_from("hello") s=""}
+ p.s=p.b.as_str()
+ cb=|| { p.b.push("012345678901234567890123456789"); p.s[0] as uint }
+ cb()
+main() uses alloc: f()
+""", must_contain=("use of field in 'p' invalidated by mutation of 'p'",), selfhost_strict=True),
+
+    Case("closure_pair_arena_view_e130", "temporal", "check", "err:E130", """import std/mem
+struct Pair: a mem.Arena, s str
+f() uint uses alloc:
+ p=Pair{a=mem.arena_new(64) s=""}
+ p.s=p.a.dup("hello") ?? ""
+ cb=|| { p.a.reset(); p.s[0] as uint }
+ cb()
+main() uses alloc: f()
+""", must_contain=("use of field in 'p' invalidated by mutation of 'p'",), selfhost_strict=True),
+
+    Case("closure_ptr_pair_buf_view_e130", "temporal", "check", "err:E130", """import std/str
+struct Pair: b str.Buf, s str
+f() uint uses alloc:
+ p=Pair{b=str.buf_from("hello") s=""}
+ p.s=p.b.as_str()
+ q=&p
+ cb=|| { q.b.push("012345678901234567890123456789"); q.s[0] as uint }
+ cb()
+main() uses alloc: f()
+""", must_contain=("use of field in 'q' invalidated by mutation of 'q'",), selfhost_strict=True),
+
+    Case("closure_cap_owner_and_ptr_e130", "temporal", "check", "err:E130", """import std/str
+f() uint uses alloc:
+ b=str.buf_from("hello_world_1234567890")
+ p=&b
+ s=b.as_str()
+ cb=|| { _=b.len; p.push("012345678901234567890123456789"); s[0] as uint }
+ cb()
+main() uses alloc: f()
+""", must_contain=("use of 's' invalidated by mutation of 'p'",), selfhost_strict=True),
+
+    Case("closure_captures_closure_e130", "temporal", "check", "err:E130", """import std/str
+f() uint uses alloc:
+ b=str.buf_from("hello_world_1234567890")
+ p=&b
+ s=b.as_str()
+ c1=|| s[0] as uint
+ c2=|| { p.push("012345678901234567890123456789"); c1() }
+ c2()
+main() uses alloc: f()
+""", must_contain=("use of 'c1' invalidated by mutation of 'p'",), selfhost_strict=True),
 
     # Slice copy overlap is rejected at safe call sites with a shared root.
     Case("copy_slice_overlap_same_root_e132", "temporal", "check", "err:E132", """import std/bytes

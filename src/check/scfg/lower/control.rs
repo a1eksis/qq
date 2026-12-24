@@ -79,7 +79,7 @@ impl<'a> Walker<'a> {
             self.block = yes;
             if let Some((pat, span)) = pattern { self.bind_match_arm(scrut, pat, span, val); }
             self.tail(body, output);
-            self.leave_scope(mark, self.sig.span);
+            self.leave_scope(mark, self.source_span);
             match site {
                 Ok(e) => self.expr_goto(join, e),
                 Err(s) if !self.closed() => self.goto(join, None, self.stmt_ref(s).1),

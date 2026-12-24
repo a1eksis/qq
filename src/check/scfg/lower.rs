@@ -200,7 +200,7 @@ impl<'a> Walker<'a> {
         let mark = self.mark();
         self.bind_opt(parts.cond_bind.as_deref(), parts.cond, cond);
         self.tail(parts.then_body, output);
-        self.leave_scope(mark, self.sig.span);
+        self.leave_scope(mark, self.source_span);
         self.expr_goto(join, origin);
         for (i, (bind, c, body)) in parts.elifs.iter().enumerate() {
             self.block = no;
@@ -212,7 +212,7 @@ impl<'a> Walker<'a> {
             let mark = self.mark();
             self.bind_opt(bind.as_deref(), *c, val);
             self.tail(body, output);
-            self.leave_scope(mark, self.sig.span);
+            self.leave_scope(mark, self.source_span);
             self.expr_goto(join, origin);
         }
         self.block = no;

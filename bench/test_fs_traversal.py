@@ -77,7 +77,16 @@ main() int uses io alloc:
  if hits.len!=1||hits[0].as_str()!="walk/deep/name": return 13
  fs.remove_all("walk")?
  paths=fs.walk_dir("deep")?
- if paths.len()!=128||paths.kind(127)!=fs.PK_FILE: return 18
+ if paths.len()!=129||paths.kind(127)!=fs.PK_DIR||paths.kind(128)!=fs.PK_FILE: return 18
+ // Empty directories at the limit fit. A child beyond it must not disappear from a full walk.
+ extra=f"{paths.name(127)}/extra"
+ fs.write_all(extra,"data")?
+ rejected=false
+ _=fs.walk_dir("deep") !io { rejected=true; fs.DirList{} }
+ if !rejected: return 19
+ clipped=glob.walk("deep","**",128)?
+ if clipped.len!=paths.len(): return 20
+ fs.remove(extra)?
  fs.copy_dir(arg(1),"deep-copy")?
  fs.remove_all("deep")?
  0
@@ -161,6 +170,7 @@ def traversal(cmd, work, settings):
     leaf = Path("deep") / ("d/" * 127) / "leaf"
     (work / leaf.parent).mkdir(parents=True)
     (work / leaf).write_bytes(b"deep data")
+    (work / leaf.parent / "empty").mkdir()
     # Copy pins both trees. Leave room for stdio and the leaf on hosts capped at 256 handles.
     soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     root = Path("deep") / ("d/" * 64) if 0 < soft < 280 else Path("deep")

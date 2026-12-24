@@ -398,3 +398,41 @@ _finish_iface_call(fc *chk.FnCtx, id uint, ex Expr, iid uint, mi uint) uint:
  fc.eff |= im.eff
  _check_args(fc, id, ex, im.par_s, im.par_n, im.name)
  im.ret
+
+// Only by-value fields can be skipped before observing a fixed array length.
+array_source(sm *Sema, base uint) uint:
+ cur = base
+ while sm.einfo[cur].rk == RK_FIELD && sm.einfo[cur].r3 == 0: cur = sm.ctx.exprs[cur].a
+ if sm.ctx.exprs[cur].kind == EK_IDENT || sm.einfo[cur].rk in RK_GLOBAL, RK_CONST_ARR: return NO
+ cur
+
+_atomic_method(nm str) bool:
+ nm in "load", "store", "add", "sub", "xchg", "cas", "inc", "dec"
+
+_is_std_atomic_global(sm const *Sema, from_mod, gid uint) bool:
+ if gid >= sm.globals.len: return false
+ g = sm.globals[gid]
+ if g.module != from_mod || !g.is_priv || g.ty >= sm.tys.len: return false
+ ty = sm.tys[g.ty]
+ if ty.kind != K_STRUCT: return false
+ si = sm.structs[ty.a]
+ if si.name != "Atomic" || si.module >= sm.ctx.mods.len: return false
+ m = sm.ctx.mods[si.module]
+ m.is_std && m.name in "sync", "std_sync", "std/sync"
+
+private_atomic_global_method(fc *chk.FnCtx, receiver uint, method str) bool uses alloc mem:
+ if !_atomic_method(method): return false
+ be = fc.sm.ctx.exprs[receiver]
+ if be.kind != EK_IDENT || fc.lookup(be.s) != NO: return false
+ if fc.cap_n > 0 && closure.lookup_capture(fc, be.s) != NO: return false
+ if find_with_field(fc, be.s) != NO || (fc.recv < RECV_ENUM && fc.sm.field_idx(fc.recv, be.s) != NO): return false
+ kb byte[128]
+ gid = fc.sm.glob_map.get(pool.key_mi_buf(kb, fc.module, be.s, &fc.sm.ctx.sp)) ?? NO
+ if gid == NO: return false
+ _is_std_atomic_global(fc.sm, fc.module, gid)
+
+private_atomic_global_call(sm const *Sema, from_mod, callee uint) bool:
+ ce = sm.ctx.exprs[callee]
+ if ce.kind != EK_FIELD || !_atomic_method(ce.s): return false
+ bei = sm.einfo[ce.a]
+ bei.rk == RK_GLOBAL && _is_std_atomic_global(sm, from_mod, bei.r1)

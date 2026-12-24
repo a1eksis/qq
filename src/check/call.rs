@@ -134,7 +134,10 @@ impl Checker<'_> {
             if ctx.report { self.suggest_name(ctx, call.arena.get_expr(call.callee).1, name, Some(tmi), true); }
             return self.check_args_untyped(ctx, call);
         }
+        let atomic_global = Self::is_atomic_method(name) && self.is_private_atomic_global(ctx, call.arena, base);
+        let had_state = ctx.used_effects.0 & Effects::STATE.0 != 0;
         let bt = self.check_expr(call.arena, ctx, base, None);
+        if atomic_global && !had_state { ctx.used_effects = ctx.used_effects.diff(Effects::STATE); }
         if let Ty::Iface(iid) = *self.types.get(bt)
             && let Some(midx) = self.types.ifaces[iid.0 as usize].method_index(name)
         {
@@ -173,6 +176,35 @@ impl Checker<'_> {
         }
         self.check_args_untyped(ctx, call);
         self.failed_projection(ctx, bt)
+    }
+
+    pub(super) fn is_atomic_method(name: &str) -> bool {
+        matches!(name, "load" | "store" | "add" | "sub" | "xchg" | "cas" | "inc" | "dec")
+    }
+
+    pub(super) fn is_std_atomic_global(&self, from_mod: usize, gid: GlobalId) -> bool {
+        let global = &self.globals[gid.0 as usize];
+        if global.module != from_mod || !global.is_private { return false; }
+        let Ty::Struct(sid) = *self.types.get(global.ty) else { return false; };
+        let atomic = &self.types.structs[sid.0 as usize];
+        if atomic.name != "Atomic" { return false; }
+        let module = &self.modules[atomic.module];
+        module.is_std && matches!(module.name.as_str(), "sync" | "std_sync" | "std/sync")
+    }
+
+    pub(super) fn is_private_atomic_global_call(&self, arena: &Arena, from_mod: usize, callee: ExprId) -> bool {
+        let Expr::Field { base, name } = arena.get_expr(callee).0 else { return false; };
+        Self::is_atomic_method(name)
+            && matches!(self.expr_res.get(base), Some(&ExprRes::Global(gid)) if self.is_std_atomic_global(from_mod, gid))
+    }
+
+    fn is_private_atomic_global(&self, ctx: &FnCtx, arena: &Arena, base: ExprId) -> bool {
+        let Expr::Ident(name) = arena.get_expr(base).0 else { return false; };
+        if ctx.lookup(name).is_some() || ctx.lookup_capture(name).is_some() || self.lookup_implicit_field(ctx, name).is_some() {
+            return false;
+        }
+        let Some(&gid) = self.global_map[ctx.module].get(name) else { return false; };
+        self.is_std_atomic_global(ctx.module, gid)
     }
 
     fn resolve_generic_enum_base<'a>(&mut self, arena: &'a Arena, ctx: &FnCtx, base: ExprId, span: Span) -> Option<(usize, &'a str)> {

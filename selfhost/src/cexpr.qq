@@ -306,13 +306,6 @@ _ty_prop(fc *FnCtx, id, ty uint, ex Expr) uint:
   fc.sm.einfo[id].rk = RK_CONST_STR; fc.sm.einfo[id].r1 = idx; return T_STR
  fc.sm.einfo[id].rk = RK_CONST; fc.sm.einfo[id].r1 = rv.val; rv.ty
 
-// Only by-value fields can be skipped before observing a fixed array length.
-_array_source(sm *Sema, base uint) uint:
- cur=base
- while sm.einfo[cur].rk==RK_FIELD && sm.einfo[cur].r3==0: cur=sm.ctx.exprs[cur].a
- if sm.ctx.exprs[cur].kind==EK_IDENT || sm.einfo[cur].rk in RK_GLOBAL,RK_CONST_ARR: return NO
- cur
-
 _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  as_cal = (mode & 1) != 0
  is_val_prop = ex.s in "size","align","has_close"
@@ -353,14 +346,17 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
    if mv != NO: return mv
    if fc.report: suggest.name(fc,ex,tmi,as_cal)
    return T_ERR
+  atomic_global = as_cal && ccall.private_atomic_global_method(fc,ex.a,ex.s)
+  had_state = (fc.eff & EFF_STATE) != 0
   bt = check_expr(fc, ex.a, NO)
+  if atomic_global && !had_state: fc.eff &= ~EFF_STATE
  bty = fc.sm.tys[bt]
  if (ex.s == "len" || ex.s == "ptr") && (fc.sm.is_slice_like(bt) || bty.kind == K_ARRAY):
   if ex.s == "len":
    n = NO; rk = RK_SLICE_LEN
    if bty.kind == K_ARRAY:
     n = bty.b
-    src = _array_source(fc.sm, ex.a)
+    src = ccall.array_source(fc.sm, ex.a)
     if src != NO { rk = RK_ARRAY_LEN; fc.sm.einfo[id].r2 = src }
    elif fc.sm.einfo[ex.a].rk == RK_CONST_STR: n = fc.sm.strs[fc.sm.einfo[ex.a].r1].len
    elif fc.sm.ctx.exprs[ex.a].kind == EK_STR: n = fc.sm.ctx.exprs[ex.a].s.len

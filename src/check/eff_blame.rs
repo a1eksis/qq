@@ -447,7 +447,8 @@ impl BlameScan<'_, '_> {
                 }
             }
         }
-        self.expr(callee, in_trust).or_else(|| args.iter().find_map(|a| self.expr(a.value, in_trust)))
+        let skip = self.bit == Effects::STATE && self.ck.is_private_atomic_global_call(self.arena, self.from_mod, callee);
+        (!skip).then(|| self.expr(callee, in_trust)).flatten().or_else(|| args.iter().find_map(|a| self.expr(a.value, in_trust)))
     }
 
     fn is_packed_place(&self, mut id: ExprId) -> bool {

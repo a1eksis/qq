@@ -16,6 +16,136 @@ CASES = [
 ]
 
 CASES += [
+    Case(
+        "private_atomic_global_methods_use_sync",
+        "cap",
+        "check",
+        "pass",
+        """import std/sync
+mut _counter sync.Atomic=sync.atomic(0)
+ops() uint uses sync:
+ _counter.store(2)
+ _=_counter.add(1)
+ _=_counter.sub(1)
+ _=_counter.xchg(3)
+ _=_counter.cas(3,4)
+ _=_counter.inc()
+ _=_counter.dec()
+ _counter.load()
+""",
+    ),
+    Case(
+        "ordinary_global_read_requires_state",
+        "cap",
+        "check",
+        "err:E105",
+        """import std/sync
+mut _counter=0
+read() uint: _counter
+""",
+        must_contain=("state",),
+    ),
+    Case(
+        "private_atomic_global_value_read_requires_state",
+        "cap",
+        "check",
+        "err:E105",
+        """import std/sync
+mut _counter sync.Atomic=sync.atomic(0)
+read() sync.Atomic uses sync: _counter
+""",
+        allow_extra=("E123",),
+        must_contain=("state",),
+    ),
+    Case(
+        "private_atomic_global_reassignment_requires_state",
+        "cap",
+        "check",
+        "err:E105",
+        """import std/sync
+mut _counter sync.Atomic=sync.atomic(0)
+replace() uses sync:
+ _counter=sync.atomic(1)
+""",
+        must_contain=("state",),
+    ),
+    Case(
+        "private_atomic_global_address_requires_state",
+        "cap",
+        "check",
+        "err:E105",
+        """import std/sync
+mut _counter sync.Atomic=sync.atomic(0)
+escape() uses sync:
+ _=&_counter
+""",
+        must_contain=("state",),
+    ),
+    Case(
+        "public_atomic_global_method_requires_state",
+        "cap",
+        "check",
+        "err:E105",
+        """import std/sync
+mut counter sync.Atomic=sync.atomic(0)
+read() uint uses sync: counter.load()
+""",
+        must_contain=("state",),
+    ),
+    Case(
+        "cross_module_atomic_global_method_requires_state",
+        "cap",
+        "check",
+        "err:E105",
+        """import dep
+read() uint uses sync: dep.counter.load()
+""",
+        extra_files=(("dep.qq", "import std/sync\nmut counter sync.Atomic=sync.atomic(0)\n"),),
+        must_contain=("state",),
+    ),
+    Case(
+        "ordinary_global_state_survives_atomic_method",
+        "cap",
+        "check",
+        "err:E105",
+        """import std/sync
+mut _plain=1
+mut _counter sync.Atomic=sync.atomic(0)
+read() uint uses sync:
+ n=_plain
+ n+_counter.load()
+""",
+        must_contain=("state", "_plain"),
+    ),
+    Case(
+        "atomic_method_does_not_steal_state_blame",
+        "cap",
+        "check",
+        "err:E105",
+        """import std/sync
+mut _counter sync.Atomic=sync.atomic(0)
+mut _plain=1
+read() uint uses sync:
+ n=_counter.load()
+ n+_plain
+""",
+        must_contain=("state", "_plain"),
+    ),
+    Case(
+        "custom_load_global_requires_state",
+        "cap",
+        "check",
+        "err:E105",
+        """struct Box: value uint
+Box.load() uint uses sync: value
+mut _box=Box{1}
+read() uint uses sync: _box.load()
+""",
+        must_contain=("state",),
+    ),
+]
+
+CASES += [
     Case("m01_null_ptr_default", "cap", "check", "pass",
          "f(p *byte = 0 as *byte) uses mem: _=p\nmain() uses mem: f()\n"),
     Case("m01_null_ptr_default_requires_mem", "cap", "check", "err:E105",

@@ -315,11 +315,12 @@ _push_expr_borrows(sm *Sema, fn_id uint, st const *ScfgState, grp, eid uint, is_
     if d.place==pk && dep_physical(d):
      keys.push(d.target); grps.push(grp); muts.push(_alias_flags(is_mut, _direct_slot_dep(sm, eid, d))); eids.push(eid)
 
-_has_conflict(sm *Sema, fn_id uint, st const *ScfgState, dynamic bool, keys, grps, eids const *Vec<uint>, muts const *Vec<byte>) bool:
+_has_conflict(sm *Sema, fn_id uint, st const *ScfgState, dynamic, overlap_copy bool, keys, grps, eids const *Vec<uint>, muts const *Vec<byte>) bool:
  for i..keys.len:
   for j in (i+1)..keys.len:
    if grps[i]==grps[j] || ((muts[i]&1)==0 && (muts[j]&1)==0): continue
    if eids[i]==NO && eids[j]==NO: continue
+   if overlap_copy && grps[i]==0 && grps[j]==1 && eids[i]!=NO && eids[j]!=NO: continue
    if (muts[i]&2)!=0 && (muts[j]&2)!=0:
     a=_indexed_slot(sm, fn_id, eids[i]); b=_indexed_slot(sm, fn_id, eids[j])
     if a.valid && b.valid && a.root==b.root && a.index!=b.index: continue
@@ -437,7 +438,7 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
   for gi..63:
    if (cs.glob_mut & (1<<gi))!=0:
     keys.push(((SC_ROOT_GLOBAL as uint)<<56) | gi); grps.push(g); muts.push(1); eids.push(NO)
- _has_conflict(sm, cfg.fn_id, st, dynamic, &keys, &grps, &eids, &muts)
+ _has_conflict(sm, cfg.fn_id, st, dynamic, cei.rk==RK_BUILTIN && cei.r1==BI_MEMCPY && ex.ival==3, &keys, &grps, &eids, &muts)
 
 check_lit_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, eid uint) bool uses alloc:
  if eid==NO || eid>=sm.ctx.exprs.len: return false
@@ -459,7 +460,7 @@ check_lit_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *
   eff_t=if ft!=NO && ft<sm.tys.len: ft else: et
   is_m=eff_t<sm.tys.len && (((sm.tys[eff_t].kind in K_PTR,K_SLICE) && !sm.tys[eff_t].flag) || sm.tys[eff_t].kind==K_BYTES)
   _push_expr_borrows(sm, cfg.fn_id, st, i, e, is_m, &keys, &grps, &eids, &muts, 0)
- _has_conflict(sm, cfg.fn_id, st, false, &keys, &grps, &eids, &muts)
+ _has_conflict(sm, cfg.fn_id, st, false, false, &keys, &grps, &eids, &muts)
 
 check_lhs_rhs_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, dst_pid, rhs_eid uint) bool uses alloc:
  if dst_pid==NO || dst_pid>=cfg.places.len || rhs_eid==NO: return false

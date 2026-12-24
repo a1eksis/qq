@@ -382,7 +382,7 @@ impl Checker<'_> {
             let dest = self.array_dest(e, mdest);
             groups.push(self.alias_operand(ctx, sc, (e, dest), self.element_mutable(e, mdest), false, false, false));
         }
-        self.report_aliasing(id, &groups, None, sc, span);
+        self.report_aliasing(id, &groups, None, sc, span, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -418,10 +418,11 @@ impl Checker<'_> {
             groups.push(self.alias_operand(ctx, sc, (a.value, pt), exclusive, false, aslot, known));
         }
         if call_mg != 0 { groups.push(self.global_operand(call_mg)); }
-        self.report_aliasing(id, &groups, Some(ctx), sc, span);
+        let overlap_copy = matches!(res, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3;
+        self.report_aliasing(id, &groups, Some(ctx), sc, span, overlap_copy);
     }
 
-    fn report_aliasing(&mut self, id: ExprId, groups: &[Operand], call: Option<Inputs<'_>>, sc: &mut SCtx, span: Span) {
+    fn report_aliasing(&mut self, id: ExprId, groups: &[Operand], call: Option<Inputs<'_>>, sc: &mut SCtx, span: Span, overlap_copy: bool) {
         if groups.len() < 2 || !groups.iter().any(|g| !g.mutations.is_empty() || g.borrows.iter().any(|b| b.3 != Access::Shared)) { return; }
         let mut chain = None;
         for (i, a) in groups.iter().enumerate() {
@@ -429,7 +430,8 @@ impl Checker<'_> {
             for (j, b) in groups.iter().enumerate() {
                 if i == j || (b.borrows.is_empty() && b.mutations.is_empty()) { continue; }
                 let mut hit = None;
-                if i < j {
+                // memcpy permits overlapping ranges. Mutations during argument evaluation still conflict.
+                if i < j && !(overlap_copy && i == 0 && j == 1) {
                     hit = a.borrows.iter().find_map(|(r, name, p, k)| b.conflicts(r, p, *k).then_some(name));
                     if hit.is_some() && call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j, &mut chain)) { hit = None; }
                 }

@@ -287,7 +287,7 @@ _arg_can_mut(sm *Sema, eid uint, pmut bool) bool:
   return !_is_no_mut(sm, cur, 0, indexed=true)
  true
 
-report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs bool, fi, ln, col uint) uses alloc mem io:
+report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs, overlap_copy bool, fi, ln, col uint) uses alloc mem io:
  gn = sc.al_grps.len; mn = sc.al_muts.len; rn = sc.al_reads.len; an = sc.al_arena.len
  if gn == gm && mn == mm: return
  hit = NO
@@ -298,8 +298,8 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
    for j in (i + 1)..gn:
     b = sc.al_grps[j]
     if a.grp != b.grp && (a.is_mut || b.is_mut) && safety_glob.rk_matches(a.rk, b.rk) && _ap_overlap(sc, a.pid, b.pid):
-     // Two transfers report E123. A transfer and a borrow still conflict here.
-     if a.transfer && b.transfer: continue
+     // Two transfers report E123. Only memcpy allows overlapping source and destination.
+     if (a.transfer && b.transfer) || (overlap_copy && a.grp==0 && b.grp==1): continue
      if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain) { hit=if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: a.rk; break }
    if hit != NO: break
   if hit == NO && an > am:
@@ -343,7 +343,7 @@ check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc
   safety_projection.push_elem(sc,i,e,false,st,false,safety_projection.literal_type(sm,id,i))
   if ek != EK_IDENT: safety_mut.expr(sc, i, e, st)
   _push_arena_own(sc, i, e, st)
- report_aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, fi, ln, col)
+ report_aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, false, fi, ln, col)
  sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()
 
 _unedged_vid(sc *SCtx, st *State, id uint) uint:
@@ -449,7 +449,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    if ar_a && gg < 64: amask |= 1 << gg
    if ng > 64: slots.push(if ar_a: 1 else: 0)
    gg++
- report_aliasing(sc, st, id, gm, mm, rm, am, amask, &slots, true, fi, ln, col)
+ report_aliasing(sc, st, id, gm, mm, rm, am, amask, &slots, true, rk==RK_BUILTIN && r1==BI_MEMCPY && eival==3, fi, ln, col)
  sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()
 
 // Tuple components are evaluated before any of their destinations change.

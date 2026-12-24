@@ -108,12 +108,31 @@ f4() uses net mem:
  fd = 0 as int
  ev = 1
  _ = poll_fds(&fd, &ev, &ev, 1, 0 as int)
-f5() uses mem:
- b byte[4]
- memcpy(b.ptr, b.ptr, 4)
 """,
-        min_count=5,
+        min_count=4,
         selfhost_strict=True,
+    ),
+    Case(
+        "c8_builtin_memcpy_overlap", "temporal", "run", "pass",
+        """main() uses mem panic:
+ b byte[5]=[1,2,3,4,5]
+ memcpy(b.ptr,b.ptr,5)
+ memcpy(b.ptr+1,b.ptr,4)
+ assert(b[0]==1 && b[1]==1 && b[2]==2 && b[3]==3 && b[4]==4)
+ memcpy(b.ptr,b.ptr+1,4)
+ assert(b[0]==1 && b[1]==2 && b[2]==3 && b[3]==4 && b[4]==4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "c9_builtin_memcpy_nested_mutations", "temporal", "check", "err:E132",
+        """bump(p *byte) *byte { *p += 1; p }
+bump_len(p *byte) uint { *p += 1; 1 }
+main() uses mem:
+ b byte[4]=[1,2,3,4]
+ memcpy(bump(b.ptr),b.ptr,1)
+ memcpy(b.ptr+1,bump(b.ptr),1)
+ memcpy(b.ptr,b.ptr,bump_len(b.ptr))
+""", min_count=3, selfhost_strict=True,
     ),
     Case(
         "nc_alias_call_err", "temporal", "check", "err:E132",

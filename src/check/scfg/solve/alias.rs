@@ -134,10 +134,13 @@ fn dep_matches(place: u64, key: u64) -> bool {
     key != u64::MAX && (place == key || (field_tag(key) == 0 && root_only(place) == root_only(key)))
 }
 
-fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: bool) -> bool {
+fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: bool, overlap_copy: bool) -> bool {
     vals.iter().enumerate().any(|(i, a)| vals.iter().skip(i + 1).any(|b| {
+        // Records follow argument order. Nested writes have no expression ID.
+        let direct_copy_pair = overlap_copy && a.group == 0 && b.group == 1 && a.expr.is_some() && b.expr.is_some();
         a.group != b.group && (a.mutable || b.mutable)
             && (a.expr.is_some() || b.expr.is_some())
+            && !direct_copy_pair
             && overlap(a.key, b.key)
             && !(a.slot_address && b.slot_address && distinct_slots(c, cfg, a.expr, b.expr))
             && !split::disjoint_exprs(c, cfg, st, a.expr, b.expr, dynamic)
@@ -361,7 +364,7 @@ pub(super) fn literal_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, 
         if field_ty != c.types.error && !facts.escape(field_ty) && !facts.owns(field_ty) { continue; }
         push_expr_borrows(c, cfg, st, group, value, mutable_ref_ty(c, if field_ty != c.types.error { field_ty } else { ty }), &mut places, 0);
     }
-    conflicts(c, cfg, st, &places, false)
+    conflicts(c, cfg, st, &places, false, false)
 }
 
 pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst: u32, rhs: ExprId) -> bool {
@@ -385,8 +388,9 @@ pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst:
 pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, sum: &Summary, op: ScfgOp) -> bool {
     if op.origin_expr == SC_NO { return false; }
     let eid = ExprId(op.origin_expr);
-    let Expr::Call { callee, .. } = c.program.arena.get_expr(eid).0 else { return false };
-    if matches!(super::super::summary::resolved_call(c, op.origin_expr), Some(ExprRes::Builtin(Builtin::Assert | Builtin::Trap | Builtin::ComptimeError | Builtin::Load | Builtin::Cast(_) | Builtin::Rt(crate::mir::RuntimeFn::Exit)))) { return false; }
+    let Expr::Call { callee, args, .. } = c.program.arena.get_expr(eid).0 else { return false };
+    let resolved = super::super::summary::resolved_call(c, op.origin_expr);
+    if matches!(resolved, Some(ExprRes::Builtin(Builtin::Assert | Builtin::Trap | Builtin::ComptimeError | Builtin::Load | Builtin::Cast(_) | Builtin::Rt(crate::mir::RuntimeFn::Exit)))) { return false; }
     let cs = call_summary(c, sum, op.origin_expr);
     let implicit_self = op.place == SC_NO && implicit_receiver(c, *callee);
     let total = op.target as usize + usize::from(op.place != SC_NO || implicit_self) + usize::from(cs.glob_mut != 0);
@@ -466,7 +470,8 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         group += 1;
     }
     for gi in 0..63 { if cs.glob_mut & (1 << gi) != 0 { vals.push(AliasPlace { key: (SC_ROOT_GLOBAL as u64) << 56 | gi, group, mutable: true, expr: None, slot_address: false }); } }
-    conflicts(c, cfg, st, &vals, dynamic)
+    let overlap_copy = matches!(resolved, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3;
+    conflicts(c, cfg, st, &vals, dynamic, overlap_copy)
 }
 
 pub(super) fn index_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, base: u32, base_eid: ExprId, index: ExprId) -> bool {

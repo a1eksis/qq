@@ -295,6 +295,9 @@ CONTROL_FLOW_CASES = {
     "wide_direct_forward_catch_success_temporary_owner": ("E122",),
     "wide_direct_forward_catch_error_temporary_owner": ("E122",),
     "wide_direct_forward_named_order": (),
+    "c8_builtin_memcpy_overlap": (),
+    "c9_builtin_memcpy_nested_mutations": ("E132",) * 3,
+    "copy_slice_overlap_same_root_e132": ("E132",),
 }
 MALFORMED_INPUTS = {
     "duplicate_named_defaults": '''f(a uint=1,b uint=2,c uint=3) uint: a+b+c

@@ -1,5 +1,4 @@
-/// flexloc: Fast multi-language code, comment, and blank line counter.
-/// Zero `trust`, zero `uses mem`.
+/// Count lines of code, comments and blank lines by language.
 
 import std/fs
 import std/io
@@ -8,18 +7,16 @@ import std/path
 import std/str
 import std/vec
 
-const _HELP="flexloc 0.1.0\nFast multi-language code, comment, and blank line counter\n\nUsage: flexloc [options] [paths...]\n\nOptions:\n  -f, --files          Show per-file statistics\n  -j, --json           Emit structured JSON output\n  -c, --compact        Emit single-line summary\n  -H, --hidden         Include hidden files and directories\n      --no-ignore      Do not apply .gitignore rules\n  -s, --sort <KEY>     Sort by code|lines|comments|blanks|files|name [default: code]\n  -e, --exclude <PAT>  Comma-separated glob patterns to exclude\n  -t, --types <LIST>   Comma-separated language names to include\n  -h, --help           Show help\n  -V, --version        Show version\n"
+const _HELP="flexloc 0.1.0\nCount lines of code, comments and blank lines by language\n\nUsage: flexloc [options] [paths...]\n\nOptions:\n  -f, --files          Show per-file statistics\n  -j, --json           Emit structured JSON output\n  -c, --compact        Emit single-line summary\n  -H, --hidden         Include hidden files and directories\n      --no-ignore      Do not apply .gitignore rules\n  -s, --sort <KEY>     Sort by code|lines|comments|blanks|files|name [default: code]\n  -e, --exclude <PAT>  Comma-separated glob patterns to exclude\n  -t, --types <LIST>   Comma-separated language names to include\n  -h, --help           Show help\n  -V, --version        Show version\n"
 
 struct _Cli:
  show_help,show_version,json_out,compact bool
  cfg walk.Config
  targets vec.Vec<str>
 
-_valid_sort(s str) bool:
- s=="code"||s=="lines"||s=="comments"||s=="blanks"||s=="files"||s=="name"
-
 _parse_cli() _Cli!bad_cli uses io alloc:
- c=_Cli{cfg=walk.Config{sort_key="code" max_bytes=walk.DEFAULT_MAX_BYTES} targets=vec.new<str>()}
+ c=_Cli{cfg=walk.Config{max_bytes=walk.DEFAULT_MAX_BYTES}}
+ key="code"
  n=args_len()
  i uint=1
  rest_pos=false
@@ -36,8 +33,8 @@ _parse_cli() _Cli!bad_cli uses io alloc:
   if a=="--no-ignore" {c.cfg.no_ignore=true;i++;continue}
   if a=="-s"||a=="--sort":
    if i+1>=n {eputs("flexloc: --sort requires a value");fail bad_cli}
-   c.cfg.sort_key=arg(i+1);i+=2;continue
-  if str.starts_with(a,"--sort=") {c.cfg.sort_key=a[7..];i++;continue}
+   key=arg(i+1);i+=2;continue
+  if str.starts_with(a,"--sort=") {key=a[7..];i++;continue}
   if a=="-e"||a=="--exclude":
    if i+1>=n {eputs("flexloc: --exclude requires a value");fail bad_cli}
    c.cfg.excludes=arg(i+1);i+=2;continue
@@ -48,9 +45,7 @@ _parse_cli() _Cli!bad_cli uses io alloc:
   if str.starts_with(a,"--types=") {c.cfg.types=a[8..];i++;continue}
   if a.len>1&&a[0]=='-' {eputs(f"flexloc: unknown option `{a}` (run with --help)");fail bad_cli}
   c.targets.push(a);i++
- if !_valid_sort(c.cfg.sort_key):
-  eputs(f"flexloc: invalid --sort value `{c.cfg.sort_key}`")
-  fail bad_cli
+ c.cfg.sort_key=walk.sort_key(key) else { eputs(f"flexloc: invalid --sort value `{key}`"); fail bad_cli }
  if c.targets.len==0: c.targets.push(".")
  c
 
@@ -71,7 +66,7 @@ test "end-to-end scan with gitignore, types, exclude, and json":
  fs.mkdir_all(sub)?
  fs.mkdir_all(gen)?
  gi=path.join(root,".gitignore")
- fs.write_all(gi,"build/\n*.skip.qq\n")?
+ fs.write_all(gi,"build/\r\n*.skip.qq")?
  f1=path.join(sub,"app.qq")
  fs.write_all(f1,"// hello\nmain():\n puts(\"hi\")\n\n")?
  f2=path.join(sub,"skip.skip.qq")
@@ -80,7 +75,7 @@ test "end-to-end scan with gitignore, types, exclude, and json":
  fs.write_all(f3,"int main() { return 0; }\n")?
  f4=path.join(sub,"lib.rs")
  fs.write_all(f4,"/* comment */\npub fn x() {}\n")?
- cfg=walk.Config{show_files=true sort_key="code" max_bytes=walk.DEFAULT_MAX_BYTES}
+ cfg=walk.Config{show_files=true sort_key=.code max_bytes=walk.DEFAULT_MAX_BYTES}
  t=[root.as_str()]
  rep=walk.scan_targets(t[..],&cfg)
  assert(rep.total_files==2&&rep.total_code==3&&rep.total_comments==2&&rep.total_blanks==1)
@@ -88,6 +83,15 @@ test "end-to-end scan with gitignore, types, exclude, and json":
  assert(json.validate(js))
  langs=json.obj_get(js,"languages")?
  assert(json.arr_len(langs)? == 2)
- cfg_all=walk.Config{no_ignore=true sort_key="name" excludes="*.rs" max_bytes=walk.DEFAULT_MAX_BYTES}
+ cfg_all=walk.Config{no_ignore=true sort_key=.name excludes=", *.rs ,," max_bytes=walk.DEFAULT_MAX_BYTES}
  rep_all=walk.scan_targets(t[..],&cfg_all)
  assert(rep_all.total_files==3)
+
+ // The file with more lines has less code. Both report levels honour --sort.
+ notes=path.join(sub,"notes.qq")
+ fs.write_all(notes,"// a\n// b\n// c\n// d\n// e")?
+ cfg.sort_key=.lines
+ cfg.types="qq"
+ ranked=walk.scan_targets(t,&cfg)
+ assert(ranked.rows.len==1&&ranked.rows[0].entries.len==2)
+ assert(ranked.rows[0].entries[0].file_path==notes)

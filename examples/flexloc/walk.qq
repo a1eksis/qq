@@ -9,10 +9,20 @@ import std/vec
 /// Default maximum file size scanned (64 MiB).
 const DEFAULT_MAX_BYTES uint=64*1024*1024
 
+/// Columns accepted by --sort.
+enum SortKey: code lines comments blanks files name
+
+/// Match the command-line spelling to the column.
+sort_key(s str) ?SortKey:
+ for col in SortKey.variants:
+  if s==col.name: return col.value
+ none
+
 /// Runtime configuration for a scan.
 struct Config:
  show_files,no_ignore,hidden bool
- sort_key,excludes,types str
+ sort_key SortKey
+ excludes,types str
  max_bytes uint
 
 /// Per-file count record for --files output.
@@ -65,12 +75,15 @@ _read_capped(abs_path str,max_bytes uint,out *str.Buf) bool uses io alloc:
  f=fs.open(abs_path) !_: return false
  sz=f.size() !_: return false
  if sz>max_bytes: return false
- if sz==0: return true
  out.reserve(sz)
+ // A file can grow after the size check. Some files report zero until read.
  tmp byte[16384]
  while true:
-  n=f.read_into(tmp[..]) !_: return false
+  left=max_bytes-out.len
+  want=if left<tmp.len: left+1 else: tmp.len
+  n=f.read_into(tmp[..want]) !_: return false
   if n==0: return true
+  if n>left: return false
   out.push(tmp[..n] as str)
 
 _scan_file(abs_path,display_path str,cfg const *Config,rep *Report,lang_map *map.U64Map,scratch *str.Buf) uses io alloc:
@@ -109,30 +122,23 @@ _walk_dir(dir_path,rel_dir str,cfg const *Config,ign *ignore.IgnoreStack,rep *Re
   elif kind==fs.PK_FILE: _scan_file(full,full,cfg,rep,lang_map,scratch)
  if !cfg.no_ignore: ign.pop_dir()
 
-_cmp_u64_desc(a,b uint) int:
- if a>b: -1
- elif a<b: 1
- else: 0
+_metric<T>(key SortKey,row const *T,files uint=1) uint:
+ match key:
+  .lines: row.lines
+  .comments: row.comments
+  .blanks: row.blanks
+  .code: row.code
+  .files: files
+  .name: 0
 
-_sort_report(rep *Report,sort_key str,show_files bool):
- if sort_key=="lines":
-  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.lines,b.lines);if c!=0: c else: str.cmp(a.name,b.name)})
- elif sort_key=="comments":
-  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.comments,b.comments);if c!=0: c else: str.cmp(a.name,b.name)})
- elif sort_key=="blanks":
-  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.blanks,b.blanks);if c!=0: c else: str.cmp(a.name,b.name)})
- elif sort_key=="files":
-  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.files,b.files);if c!=0: c else: str.cmp(a.name,b.name)})
- elif sort_key=="name":
-  rep.rows.sort_by(|a,b|str.cmp(a.name,b.name))
- else:
-  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.code,b.code);if c!=0: c else: str.cmp(a.name,b.name)})
+_order(a,b uint,left,right str) int:
+ if a>b: -1 elif a<b: 1 else: str.cmp(left,right)
+
+_sort_report(rep *Report,key SortKey,show_files bool):
+ rep.rows.sort_by(|a,b| _order(_metric(key,a,a.files),_metric(key,b,b.files),a.name,b.name))
  if show_files:
   for i..rep.rows.len:
-   if sort_key=="name":
-    rep.rows[i].entries.sort_by(|a,b|str.cmp(a.file_path,b.file_path))
-   else:
-    rep.rows[i].entries.sort_by(|a,b| {c=_cmp_u64_desc(a.stats.code,b.stats.code);if c!=0: c else: str.cmp(a.file_path,b.file_path)})
+   rep.rows[i].entries.sort_by(|a,b| _order(_metric(key,&a.stats),_metric(key,&b.stats),a.file_path,b.file_path))
 
 /// Scan one or more file or directory targets and return a sorted report.
 scan_targets(targets const []str,cfg const *Config) Report uses io alloc:

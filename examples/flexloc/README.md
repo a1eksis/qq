@@ -1,26 +1,27 @@
 # flexloc
 
-A fast multi-language source code, comment, and blank line counter built in `qq` with zero external dependencies, zero `trust`, and zero `uses mem`.
+flexloc counts lines of code, comments and blank lines. It uses the qq standard library and needs no `trust` or `uses mem` in the example.
 
 ## Features
 
-- Recognizes 30 source, config, and markup languages by extension and filename (`Makefile`, `Dockerfile`)
-- Zero-allocation single-pass byte scanner supporting single-line comments, block comments, nested block comments (Rust, Kotlin, Swift, WAT), string literals with escapes, raw multiline backtick strings, Python docstrings, CRLF endings, and binary NUL detection
-- Recursive directory traversal with scoped `.gitignore` evaluation (negation, directory-only patterns, anchored paths, and subdirectory push/pop) plus `--exclude` and `--types` filters
-- Reusable file-read buffer via `std/fs.read_into` so scanning large trees avoids per-file heap allocations
-- Aligned summary tables, per-file breakdowns (`--files`), compact single-line output (`--compact`), and RFC 8259 JSON output (`--json`) with configurable sorting (`--sort`)
+- Recognises 30 file types by extension or filename, including `Makefile` and `Dockerfile`.
+- Looks for a NUL byte in the first 512 bytes to skip binary files. The scanner recognises line and block comments, quoted strings and Python docstrings. It counts nested comments in Rust, Kotlin, Swift and WAT.
+- Applies `.gitignore` rules as it descends into directories. Use `--exclude` to skip paths and `--types` to select languages.
+- One reusable buffer for file contents. The scanner skips files over 64 MiB and checks the limit as it reads.
+- Prints a table, a single line (`--compact`) or JSON (`--json`). With `--files`, `--sort lines` orders both languages and files by line count, largest first. Ties use the language name or file path.
 
 ## Build and Run
 
 ```sh
-qq test examples/flexloc/lang.qq examples/flexloc/count.qq examples/flexloc/ignore.qq examples/flexloc/format.qq examples/flexloc/main.qq
+qq test examples/flexloc/*.qq
+mkdir -p target
 qq build -t native --release -o target/flexloc examples/flexloc/main.qq
 ./target/flexloc .
 ./target/flexloc --files --types qq,rust --sort lines .
 ./target/flexloc --json .
 ```
 
-Direct x86-64 native Linux build:
+To emit machine code directly on x86-64 Linux, run
 
 ```sh
 qq build -t x86_64-linux --release --verify-output -o target/flexloc_x64 examples/flexloc/main.qq

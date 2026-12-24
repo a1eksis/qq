@@ -92,6 +92,12 @@ main():
                 ("src/child/lib.qq", "pkg get() uint: 7\n"),)),
             ("select", "err:E113", "import child/lib: Mode\nmain() uint: 1", (
                 ("src/child/lib.qq", "pkg enum Mode: Left, Right\n"),)),
+            ("const_enum", "err:E113", "import child/lib as l\nconst FIRST=l.Mode.Left\nmain() uint: 1", (
+                ("src/child/lib.qq", "pkg enum Mode: Left, Right\n"),)),
+            ("const_enum_private", "err:E113", "import lib\nconst FIRST=lib._Mode.Left\nmain() uint: 1", (
+                ("src/lib.qq", "enum _Mode: Left, Right\n"),)),
+            ("const_enum_peer", "pass", "import lib as l\nconst FIRST=l.Mode.Left\nmain() bool: FIRST==l.Mode.Left", (
+                ("src/lib.qq", "pkg enum Mode: Left, Right\n"),)),
             ("wildcard", "pass", "import left.*\nimport child/right.*\nmain() uint: get()", (
                 ("src/left.qq", "get() uint: 1\n"), ("src/child/right.qq", "pkg get() uint: 2\n"))),
             ("receiver", "pass", "import child/lib\nmain() uint: lib.get()+lib.Visible{3}.get()", (

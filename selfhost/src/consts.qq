@@ -86,6 +86,15 @@ pkg resolve_type_node(sm *Sema, mi uint, eid uint, rep bool, ss uint=0, sn uint=
 
 _eval_const_field(sm *Sema, mi uint, ex Expr, rep bool, ss uint=0, sn uint=0) CVal uses alloc mem io:
  be = sm.ctx.exprs[ex.a]
+ // Check the qualified name even in a speculative pass, before caching its value.
+ owner=NO
+ if be.kind==EK_FIELD:
+  base=sm.ctx.exprs[be.a]
+  if base.kind==EK_IDENT:
+   owner=sm.lookup_mod(mi,base.s)
+   if owner!=NO && imports.hidden(sm.ctx,mi,owner,be.s):
+    mono.check_priv(sm,mi,owner,be.s,ex.file,ex.line,ex.col,rep)
+    return _cbad()
  if reflect.is_any_ty_prop(ex.s):
   t = resolve_type_node(sm, mi, ex.a, rep, ss, sn)
   is_ref = sn > 0 && be.kind == EK_IDENT && mono.subst_lookup(sm, ss, sn, be.s) != NO
@@ -96,47 +105,32 @@ _eval_const_field(sm *Sema, mi uint, ex Expr, rep bool, ss uint=0, sn uint=0) CV
   if be.kind == EK_IDENT:
    ca = imports.lookup_const_arr(sm, mi, be.s, be.file, be.line, be.col, rep)
    if ca != NO: return CVal{ok=true ty=T_U64 val=sm.const_arrs[ca].len ftxt="" is_fl=false}
-  elif be.kind == EK_FIELD:
-   b2 = sm.ctx.exprs[be.a]
-   if b2.kind == EK_IDENT:
-    tmi = sm.lookup_mod(mi, b2.s)
-    if tmi != NO:
-     kb byte[128]
-     if ca = sm.const_arr_map.get(key_mi_buf(kb, tmi, be.s, &sm.ctx.sp)):
-      mono.check_priv(sm, mi, tmi, be.s, be.file, be.line, be.col, rep)
-      return CVal{ok=true ty=T_U64 val=sm.const_arrs[ca].len ftxt="" is_fl=false}
- if be.kind == EK_IDENT:
-  kb byte[128]
-  enid = sm.enum_map.get(key_mi_buf(kb, mi, be.s, &sm.ctx.sp)) ?? NO
-  if enid == NO:
-   etmi = imports.resolve_imported(sm, mi, be.s, imports.PK_ENUM, be.file, be.line, be.col, rep)
-   if etmi < imports.IMP_AMBIG: enid = sm.enum_map.get(key_mi_buf(kb, etmi, be.s, &sm.ctx.sp)) ?? NO
-  if enid != NO:
-   vi = sm.var_idx(enid, ex.s)
-   if vi != NO:
-    if sm.evars[sm.enums[enid].v_s + vi].f_n > 0:
-     if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, join3(&sm.ctx.sp, "payload enum variant '", ex.s, "' cannot be used in a constant expression"))
-     return _cbad()
-    return CVal{ok=true ty=sm.mk_enum(enid) val=vi ftxt="" is_fl=false}
+ kb byte[128]
+ enid=NO
+ if owner!=NO:
+  key=key_mi_buf(kb,owner,be.s,&sm.ctx.sp)
+  if ex.s=="len":
+   if ca=sm.const_arr_map.get(key): return CVal{ok=true ty=T_U64 val=sm.const_arrs[ca].len}
+  enid=sm.enum_map.get(key) ?? NO
+ elif be.kind==EK_IDENT:
+  enid=sm.enum_map.get(key_mi_buf(kb,mi,be.s,&sm.ctx.sp)) ?? NO
+  if enid==NO:
+   etmi=imports.resolve_imported(sm,mi,be.s,imports.PK_ENUM,be.file,be.line,be.col,rep)
+   if etmi<imports.IMP_AMBIG: enid=sm.enum_map.get(key_mi_buf(kb,etmi,be.s,&sm.ctx.sp)) ?? NO
+ if enid != NO:
+  vi = sm.var_idx(enid, ex.s)
+  if vi != NO:
+   if sm.evars[sm.enums[enid].v_s + vi].f_n > 0:
+    if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, join3(&sm.ctx.sp, "payload enum variant '", ex.s, "' cannot be used in a constant expression"))
+    return _cbad()
+   return CVal{ok=true ty=sm.mk_enum(enid) val=vi ftxt="" is_fl=false}
+ if be.kind==EK_IDENT:
   tmi = sm.lookup_mod(mi, be.s)
   if tmi != NO:
    if cid = sm.const_map.get(key_mi_buf(kb, tmi, ex.s, &sm.ctx.sp)):
     if imports.hidden(sm.ctx,mi,tmi,ex.s) { mono.check_priv(sm, mi, tmi, ex.s, ex.file, ex.line, ex.col, rep); return _cbad() }
     ci = sm.consts[cid]
     if ci.ready: return cval_from_info(ci)
- elif be.kind == EK_FIELD:
-  b2 = sm.ctx.exprs[be.a]
-  if b2.kind == EK_IDENT:
-   tmi = sm.lookup_mod(mi, b2.s)
-   if tmi != NO:
-    kb byte[128]
-    if enid = sm.enum_map.get(key_mi_buf(kb, tmi, be.s, &sm.ctx.sp)):
-     vi = sm.var_idx(enid, ex.s)
-     if vi != NO:
-      if sm.evars[sm.enums[enid].v_s + vi].f_n > 0:
-       if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, join3(&sm.ctx.sp, "payload enum variant '", ex.s, "' cannot be used in a constant expression"))
-       return _cbad()
-      return CVal{ok=true ty=sm.mk_enum(enid) val=vi ftxt="" is_fl=false}
  _cbad()
 
 /// Shared integer semantics. Callers reject zero divisors before evaluation.

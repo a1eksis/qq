@@ -217,36 +217,43 @@ bad:
 
 fn emit_sync_net_helpers(s: &mut String, u: &Used) {
     use RuntimeFn::*;
-    if u.rt.iter().any(|r| r.is_atomic()) {
+    // Portable C11 serializes ordinary qq words without casting them to atomic objects.
+    let at = u.rt.iter().any(|r| r.is_atomic());
+    let mu = u.any(&[MutexNew, MutexFree, MutexLock, MutexUnlock, CondWait]);
+    if at || mu || u.has(HashSeed) {
+        s.push_str("#ifndef QQ_SHARED\n#define QQ_SHARED static\n#endif\n");
+    }
+    if at {
         s.push_str(
-            "#if defined(__GNUC__) || defined(__clang__)\n\
-             static inline uint64_t qq_at_ld(uint64_t p){return __atomic_load_n((const uint64_t*)(uintptr_t)p,__ATOMIC_SEQ_CST);}\n\
-             static inline void qq_at_st(uint64_t p,uint64_t v){__atomic_store_n((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
-             static inline uint64_t qq_at_add(uint64_t p,uint64_t v){return __atomic_fetch_add((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
-             static inline uint64_t qq_at_sub(uint64_t p,uint64_t v){return __atomic_fetch_sub((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
-             static inline uint64_t qq_at_xchg(uint64_t p,uint64_t v){return __atomic_exchange_n((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);}\n\
-             static inline uint64_t qq_cas(uint64_t p,uint64_t e,uint64_t d){__atomic_compare_exchange_n((uint64_t*)(uintptr_t)p,&e,d,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return e;}\n\
-             #else\n#include <stdatomic.h>\n\
-             static inline uint64_t qq_at_ld(uint64_t p){return atomic_load((_Atomic uint64_t*)(uintptr_t)p);}\n\
-             static inline void qq_at_st(uint64_t p,uint64_t v){atomic_store((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
-             static inline uint64_t qq_at_add(uint64_t p,uint64_t v){return atomic_fetch_add((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
-             static inline uint64_t qq_at_sub(uint64_t p,uint64_t v){return atomic_fetch_sub((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
-             static inline uint64_t qq_at_xchg(uint64_t p,uint64_t v){return atomic_exchange((_Atomic uint64_t*)(uintptr_t)p,v);}\n\
-             static inline uint64_t qq_cas(uint64_t p,uint64_t e,uint64_t d){atomic_compare_exchange_strong((_Atomic uint64_t*)(uintptr_t)p,&e,d);return e;}\n\
-             #endif\n",
+            "#include <stdatomic.h>\n\
+             QQ_SHARED atomic_uint qq_at_gate;\n\
+             static inline void qq_at_enter(void){while(atomic_exchange(&qq_at_gate,1)){}}\n\
+             static inline void qq_at_leave(void){atomic_store(&qq_at_gate,0);}\n\
+             static inline uint64_t qq_at_take(uint64_t p){uint64_t v;qq_at_enter();memcpy(&v,(const void*)(uintptr_t)p,8);return v;}\n\
+             static inline void qq_at_put(uint64_t p,uint64_t v){memcpy((void*)(uintptr_t)p,&v,8);qq_at_leave();}\n\
+             #if defined(__GNUC__) || defined(__clang__)\n\
+             #define QQ_AT_FAST(p,op) if(!QQ_UNLIKELY((p)&7)){op;}\n\
+             #else\n\
+             #define QQ_AT_FAST(p,op)\n\
+             #endif\n\
+             static inline uint64_t qq_at_ld(uint64_t p){QQ_AT_FAST(p,return __atomic_load_n((const uint64_t*)(uintptr_t)p,__ATOMIC_SEQ_CST))uint64_t v=qq_at_take(p);qq_at_leave();return v;}\n\
+             static inline void qq_at_st(uint64_t p,uint64_t v){QQ_AT_FAST(p,__atomic_store_n((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST);return)qq_at_enter();qq_at_put(p,v);}\n\
+             static inline uint64_t qq_at_add(uint64_t p,uint64_t v){QQ_AT_FAST(p,return __atomic_fetch_add((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST))uint64_t old=qq_at_take(p);qq_at_put(p,old+v);return old;}\n\
+             static inline uint64_t qq_at_sub(uint64_t p,uint64_t v){return qq_at_add(p,0-v);}\n\
+             static inline uint64_t qq_at_xchg(uint64_t p,uint64_t v){QQ_AT_FAST(p,return __atomic_exchange_n((uint64_t*)(uintptr_t)p,v,__ATOMIC_SEQ_CST))uint64_t old=qq_at_take(p);qq_at_put(p,v);return old;}\n\
+             static inline uint64_t qq_cas(uint64_t p,uint64_t e,uint64_t d){QQ_AT_FAST(p,__atomic_compare_exchange_n((uint64_t*)(uintptr_t)p,&e,d,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return e)uint64_t old=qq_at_take(p);if(old==e)qq_at_put(p,d);else qq_at_leave();return old;}\n\
+             #undef QQ_AT_FAST\n",
         );
     }
-    if u.any(&[MutexNew, MutexFree, MutexLock, MutexUnlock, CondWait]) {
+    if mu {
         s.push_str(
-            "typedef struct { pthread_mutex_t m; uint64_t owner; } qq_mu;\n\
-             static inline uint64_t qq_tid(void) { static _Thread_local uint64_t id; if (!id) id = (uint64_t)(uintptr_t)&id | 1ULL; return id; }\n\
-             #if defined(__GNUC__) || defined(__clang__)\n\
-             static inline uint64_t qq_mu_ld(const uint64_t *p){return __atomic_load_n(p,__ATOMIC_ACQUIRE);}\n\
-             static inline void qq_mu_st(uint64_t *p,uint64_t v){__atomic_store_n(p,v,__ATOMIC_RELEASE);}\n\
-             #else\n#include <stdatomic.h>\n\
-             static inline uint64_t qq_mu_ld(const uint64_t *p){return atomic_load_explicit((_Atomic uint64_t*)p,memory_order_acquire);}\n\
-             static inline void qq_mu_st(uint64_t *p,uint64_t v){atomic_store_explicit((_Atomic uint64_t*)p,v,memory_order_release);}\n\
-             #endif\n",
+            "#include <stdatomic.h>\n\
+             typedef struct{pthread_mutex_t m;_Atomic uint64_t owner;unsigned sleepers;}qq_mu;\n\
+             QQ_SHARED _Thread_local uint8_t qq_tid_key;\n\
+             static inline uint64_t qq_tid(void){return(uint64_t)(uintptr_t)&qq_tid_key;}\n\
+             static inline uint64_t qq_mu_ld(qq_mu *p){return atomic_load_explicit(&p->owner,memory_order_acquire);}\n\
+             static inline void qq_mu_st(qq_mu *p,uint64_t v){atomic_store_explicit(&p->owner,v,memory_order_release);}\n\
+             static inline int qq_mu_release(qq_mu *p){qq_mu_st(p,0);return pthread_mutex_unlock(&p->m)==0;}\n",
         );
     }
     let table = [
@@ -254,13 +261,13 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used) {
         (u.has(ThreadJoin), "static uint64_t qq_tjoin(uint64_t h) { return pthread_join((pthread_t)(uintptr_t)h, NULL) == 0 ? 0ULL : UINT64_MAX; }\n"),
         (u.has(SleepNs), "static void qq_sleep_ns(uint64_t ns) { struct timespec ts = { (time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL) }; while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { /* retry */ } }\n"),
         (u.has(CpuCount), "static uint64_t qq_cpu_count(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (uint64_t)n : 1ULL; }\n"),
-        (u.has(MutexNew), "static uint64_t qq_mnew(void) { qq_mu *m = (qq_mu*)malloc(sizeof(*m)); if (QQ_UNLIKELY(!m)) qq_trap(0x12); if (QQ_UNLIKELY(pthread_mutex_init(&m->m, NULL) != 0)) { free(m); qq_trap(0x12); } m->owner = 0; return (uint64_t)(uintptr_t)m; }\n"),
-        (u.has(MutexFree), "static void qq_mfree(uint64_t m) { if (!m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; uint64_t o = qq_mu_ld(&p->owner); if (o == qq_tid()) { qq_mu_st(&p->owner, 0); pthread_mutex_unlock(&p->m); pthread_mutex_destroy(&p->m); } else if (!o) { pthread_mutex_destroy(&p->m); } free(p); }\n"),
-        (u.has(MutexLock), "static inline void qq_mlock(uint64_t m) { if (!m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; pthread_mutex_lock(&p->m); qq_mu_st(&p->owner, qq_tid()); }\n"),
-        (u.has(MutexUnlock), "static inline void qq_munlock(uint64_t m) { if (!m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; if (qq_mu_ld(&p->owner) != qq_tid()) return; qq_mu_st(&p->owner, 0); pthread_mutex_unlock(&p->m); }\n"),
+        (u.has(MutexNew), "static uint64_t qq_mnew(void){qq_mu *m=(qq_mu*)malloc(sizeof(*m));if(QQ_UNLIKELY(!m))qq_trap(0x12);if(QQ_UNLIKELY(pthread_mutex_init(&m->m,NULL)!=0)){free(m);qq_trap(0x12);}atomic_init(&m->owner,0);m->sleepers=0;return(uint64_t)(uintptr_t)m;}\n"),
+        (u.has(MutexFree), "static void qq_mfree(uint64_t m){if(!m)return;qq_mu *p=(qq_mu*)(uintptr_t)m;uint64_t o=qq_mu_ld(p);if(o?o!=qq_tid():pthread_mutex_trylock(&p->m)!=0)return;unsigned busy=p->sleepers;if(qq_mu_release(p)&&!busy&&pthread_mutex_destroy(&p->m)==0)free(p);}\n"),
+        (u.has(MutexLock), "static inline void qq_mlock(uint64_t m){if(!m)return;qq_mu *p=(qq_mu*)(uintptr_t)m;if(!pthread_mutex_lock(&p->m))qq_mu_st(p,qq_tid());}\n"),
+        (u.has(MutexUnlock), "static inline void qq_munlock(uint64_t m){if(!m)return;qq_mu *p=(qq_mu*)(uintptr_t)m;if(qq_mu_ld(p)==qq_tid())qq_mu_release(p);}\n"),
         (u.has(CondNew), "static uint64_t qq_cnew(void) { pthread_cond_t *c = (pthread_cond_t*)malloc(sizeof(*c)); if (QQ_UNLIKELY(!c)) qq_trap(0x12); if (QQ_UNLIKELY(pthread_cond_init(c, NULL) != 0)) { free(c); qq_trap(0x12); } return (uint64_t)(uintptr_t)c; }\n"),
-        (u.has(CondFree), "static void qq_cfree(uint64_t c) { if (!c) return; pthread_cond_t *p = (pthread_cond_t*)(uintptr_t)c; pthread_cond_destroy(p); free(p); }\n"),
-        (u.has(CondWait), "static inline void qq_cwait(uint64_t c, uint64_t m) { if (!c || !m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; uint64_t me = qq_tid(); if (qq_mu_ld(&p->owner) != me) return; qq_mu_st(&p->owner, 0); pthread_cond_wait((pthread_cond_t*)(uintptr_t)c, &p->m); qq_mu_st(&p->owner, me); }\n"),
+        (u.has(CondFree), "static void qq_cfree(uint64_t c) { if (!c) return; pthread_cond_t *p = (pthread_cond_t*)(uintptr_t)c; if (!pthread_cond_destroy(p)) free(p); }\n"),
+        (u.has(CondWait), "static inline void qq_cwait(uint64_t c,uint64_t m){if(!c||!m)return;qq_mu *p=(qq_mu*)(uintptr_t)m;uint64_t me=qq_tid();if(qq_mu_ld(p)!=me)return;p->sleepers++;qq_mu_st(p,0);pthread_cond_wait((pthread_cond_t*)(uintptr_t)c,&p->m);qq_mu_st(p,me);p->sleepers--;}\n"),
         (u.has(CondSignal), "static inline void qq_csig(uint64_t c) { pthread_cond_signal((pthread_cond_t*)(uintptr_t)c); }\n"),
         (u.has(CondBroadcast), "static inline void qq_cbcast(uint64_t c) { pthread_cond_broadcast((pthread_cond_t*)(uintptr_t)c); }\n"),
         (u.any(&[TcpAccept, TcpConnect]), "static void qq_nosigpipe(int fd) {\n int one = 1; (void)one; (void)fd;\n#ifdef SO_NOSIGPIPE\n setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));\n#endif\n#ifdef TCP_NODELAY\n setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));\n#endif\n}\n"),
@@ -445,7 +452,7 @@ fn emit_sha256_helper(s: &mut String) {
 
 fn emit_hash_seed_helper(s: &mut String) {
     s.push_str(
-        "static uint64_t _qq_hs_st=0,_qq_hs_k0=0,_qq_hs_k1=0,_qq_hs_c=0;\n\
+        "#include <stdatomic.h>\nQQ_SHARED _Atomic uint64_t _qq_hs_st,_qq_hs_c;\nQQ_SHARED uint64_t _qq_hs_k0,_qq_hs_k1;\n\
          #ifdef _WIN32\n\
          extern __declspec(dllimport) void *__stdcall LoadLibraryA(const char*);\n\
          extern __declspec(dllimport) void *__stdcall GetProcAddress(void*,const char*);\n\
@@ -453,17 +460,10 @@ fn emit_hash_seed_helper(s: &mut String) {
          #else\n\
          static int _qq_os_seed16(uint64_t k[2]){return getentropy(k,16)==0?0:-1;}\n\
          #endif\n\
-         #if defined(__GNUC__) || defined(__clang__)\n\
-         #define _QQ_HS_LD(p) __atomic_load_n((p),__ATOMIC_ACQUIRE)\n\
-         #define _QQ_HS_ST(p,v) __atomic_store_n((p),(v),__ATOMIC_RELEASE)\n\
-         #define _QQ_HS_CAS(p,e,d) __atomic_compare_exchange_n((p),(e),(d),0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)\n\
-         #define _QQ_HS_ADD(p) (__atomic_fetch_add((p),1ULL,__ATOMIC_RELAXED)+1ULL)\n\
-         #else\n#include <stdatomic.h>\n\
-         #define _QQ_HS_LD(p) atomic_load_explicit((_Atomic uint64_t*)(p),memory_order_acquire)\n\
-         #define _QQ_HS_ST(p,v) atomic_store_explicit((_Atomic uint64_t*)(p),(v),memory_order_release)\n\
-         #define _QQ_HS_CAS(p,e,d) atomic_compare_exchange_strong_explicit((_Atomic uint64_t*)(p),(e),(d),memory_order_acq_rel,memory_order_acquire)\n\
-         #define _QQ_HS_ADD(p) (atomic_fetch_add_explicit((_Atomic uint64_t*)(p),1ULL,memory_order_relaxed)+1ULL)\n\
-         #endif\n\
+         #define _QQ_HS_LD(p) atomic_load_explicit((p),memory_order_acquire)\n\
+         #define _QQ_HS_ST(p,v) atomic_store_explicit((p),(v),memory_order_release)\n\
+         #define _QQ_HS_CAS(p,e,d) atomic_compare_exchange_strong_explicit((p),(e),(d),memory_order_acq_rel,memory_order_acquire)\n\
+         #define _QQ_HS_ADD(p) (atomic_fetch_add_explicit((p),1ULL,memory_order_relaxed)+1ULL)\n\
          #define _QQ_SR(v0,v1,v2,v3) do{v0+=v1;v1=(v1<<13)|(v1>>51);v1^=v0;v0=(v0<<32)|(v0>>32);v2+=v3;v3=(v3<<16)|(v3>>48);v3^=v2;v0+=v3;v3=(v3<<21)|(v3>>43);v3^=v0;v2+=v1;v1=(v1<<17)|(v1>>47);v1^=v2;v2=(v2<<32)|(v2>>32);}while(0)\n\
          static uint64_t qq_hash_seed(void){\n\
           if(QQ_UNLIKELY(_QQ_HS_LD(&_qq_hs_st)!=2ULL)){\n\

@@ -20,6 +20,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIRECT = {"x86_64": "x86_64-linux", "aarch64": "aarch64-linux", "riscv64": "riscv64-linux"}
+WORKER_FAULT_CASES = {"worker_exit", "worker_error", "worker_idle_exit", "worker_boot_error",
+                      "worker_repeated_start_exit", "worker_constructor_error",
+                      "worker_child_exit", "worker_stream_error"}
 PROBE = '''import std/bytes
 import std/fs
 import std/io
@@ -32,15 +35,20 @@ _one(av const []str,cap uint) uses io alloc:
 main() int uses io alloc:
  cap=str.parse_u64(arg(1)) !_: return 90
  repeats=str.parse_u64(arg(2)) !_: return 91
+ check_fds=true
+ end=args_len()
+ if end>3&&arg(end-1)=="--qq-skip-fd-check":
+  check_fds=false
+  end-=1
  av=vec.new<str>()
- for i in 3..args_len(): av.push(arg(i))
+ for i in 3..end: av.push(arg(i))
  before=0
  for i in 0..repeats:
   _one(av.as_slice(),cap)
-  if repeats>1&&i==0:
+  if check_fds&&repeats>1&&i==0:
    fds=fs.list_dir("/proc/self/fd") !_: return 92
    before=fds.len()
- if repeats>1:
+ if check_fds&&repeats>1:
   fds=fs.list_dir("/proc/self/fd") !_: return 93
   if fds.len()!=before: return 94
  0
@@ -246,6 +254,68 @@ def run_cases(prefix: list[str], work: Path, environment: dict, label: str,
     return results
 
 
+def run_worker_fault_case(prefix: list[str], work: Path, environment: dict,
+                          case: str, marker: str | None, replacement: str,
+                          expected: str | tuple[str, ...], child_argv: list[str] | None = None,
+                          repeats: int = 2, timeout: float = 2.0,
+                          ready_marker: Path | None = None,
+                          inject_count: int = 1,
+                          constructor_error: bool = False) -> dict:
+    preload = work / "capture_worker_exit.cjs"
+    preload.write_text('''
+const wt = require('node:worker_threads')
+const OriginalWorker = wt.Worker
+let injected = 0
+wt.Worker = class extends OriginalWorker {
+  constructor(source, options) {
+    if (injected < __INJECT_COUNT__ && typeof source === 'string' && options && options.eval) {
+      injected++
+      if (__CONSTRUCTOR_ERROR__) throw new Error('injected Worker constructor error')
+      const marker = __MARKER__
+      if (marker !== null) {
+        if (!source.includes(marker)) throw new Error('capture worker source marker missing')
+        source = source.replace(marker, __REPLACEMENT__)
+      }
+    }
+    super(source, options)
+  }
+}
+'''.replace("__INJECT_COUNT__", str(inject_count))
+    .replace("__CONSTRUCTOR_ERROR__", "true" if constructor_error else "false")
+    .replace("__MARKER__", json.dumps(marker))
+    .replace("__REPLACEMENT__", json.dumps(replacement)))
+    child_environment = dict(environment, NODE_OPTIONS=f"--require {json.dumps(str(preload))}")
+    argv = child_argv or [sys.executable, "-c", "pass"]
+    command = [*prefix, "4096", str(repeats), *argv, "--qq-skip-fd-check"]
+    got = command_result(command, work, child_environment, timeout)
+    before_cleanup = got["remaining_processes"]
+    live_before_cleanup = []
+    for pid, birth in before_cleanup:
+        try:
+            fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if fields[19] == birth and fields[0] != "Z":
+            live_before_cleanup.append((pid, birth))
+    child_started = (ready_marker is None or ready_marker.is_file()
+                     and ready_marker.read_text().strip().isdecimal())
+    capture_leftovers = sorted(p.name for p in (work / "capture_tmp").iterdir())
+    cleanup_group(got["process_group"])
+    got["remaining_processes"] = group_processes(got["process_group"])
+    expected_outputs = (expected,) if isinstance(expected, str) else expected
+    passed = (not got["timed_out"] and got["code"] == 0
+              and got["stdout"] in expected_outputs
+              and got["stderr"] == "" and child_started and not live_before_cleanup
+              and not got["remaining_processes"] and not capture_leftovers)
+    result = dict(target="wasm32", case=case, passed=passed,
+                  expected=expected, child_started=child_started,
+                  live_processes_before_cleanup=live_before_cleanup,
+                  processes_before_cleanup=before_cleanup,
+                  capture_leftovers=capture_leftovers, **got)
+    print(f"{'PASS' if passed else 'FAIL'} wasm32 {case} {got['seconds']:.3f}s", flush=True)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin" / "qq")
@@ -260,13 +330,19 @@ def main() -> int:
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("this harness requires Linux process groups and Python child execution")
+    targets = args.targets.split(",")
+    selected = set(args.cases.split(",")) if args.cases else None
+    if selected is not None and not selected:
+        parser.error("--cases must name existing capture cases")
+    if selected and selected & WORKER_FAULT_CASES:
+        if targets != ["wasm32"] or args.expect != "fixed":
+            parser.error("worker fault cases require --targets wasm32 --expect fixed")
     # Reap this harness's orphaned descendants after a failed runtime returns.
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         parser.error("cannot enable the Linux child subreaper")
     qq = args.qq.resolve()
     std = args.std.resolve()
     environment = dict(os.environ, QQ_STD=str(std))
-    selected = set(args.cases.split(",")) if args.cases else None
     results = []
     with tempfile.TemporaryDirectory(prefix="qq_capture_probe_") as directory:
         work = Path(directory)
@@ -277,7 +353,7 @@ def main() -> int:
         (work / "capture_child.py").write_text(CHILD)
         subprocess.run([qq, "check", "--dead", "--warn-leaks", source], cwd=work,
                        env=environment, check=True, timeout=30)
-        for target in args.targets.split(","):
+        for target in targets:
             if target == "interp":
                 flags = [] if args.stage0 else ["--strict-borrows"]
                 prefix = [str(qq), "run", "-t", "interp", *flags, str(source), "--"]
@@ -292,10 +368,68 @@ def main() -> int:
                              "riscv64-linux": "qemu-riscv64"}
                 runner = [emulators[target]] if target in emulators and target != host_target else []
                 prefix = [*runner, str(binary)]
-            target_results = run_cases(prefix, work, child_environment, target, selected)
-            if not target_results or selected is not None and selected != {r["case"] for r in target_results}:
+            capture_selected = None if selected is None else selected - WORKER_FAULT_CASES
+            target_results = []
+            if capture_selected is None or capture_selected:
+                target_results = run_cases(prefix, work, child_environment, target, capture_selected)
+            if ((capture_selected is None and not target_results)
+                    or (capture_selected and capture_selected != {r["case"] for r in target_results})):
                 parser.error("--cases must name existing capture cases")
             results.extend(target_results)
+            def add_fault_case(case: str, *fault_args, **fault_kwargs) -> None:
+                if selected is None or case in selected:
+                    results.append(run_worker_fault_case(
+                        prefix, work, child_environment, case, *fault_args, **fault_kwargs))
+
+            if target == "wasm32" and args.expect == "fixed":
+                message = "parentPort.on('message',({argv,max,env})=>{let ch;"
+                add_fault_case(
+                    "worker_exit", message,
+                    "parentPort.on('message',()=>process.exit(0));" + message,
+                    "io\nok 0 0 0 0 0\n")
+                add_fault_case(
+                    "worker_error", message,
+                    "parentPort.on('message',()=>{throw new Error('injected worker error')});"
+                    + message, "io\nok 0 0 0 0 0\n")
+                fin = "rp.postMessage(r);if(Atomics.compareExchange(sig,0,PENDING,COMPLETE)===PENDING)Atomics.notify(sig,0);"
+                add_fault_case(
+                    "worker_idle_exit", fin,
+                    fin + "process.exit(0);",
+                    ("ok 0 0 0 0 0\nok 0 0 0 0 0\nok 0 0 0 0 0\n",
+                     "ok 0 0 0 0 0\nio\nok 0 0 0 0 0\n"),
+                    repeats=3)
+                add_fault_case(
+                    "worker_boot_error", "Atomics.compareExchange(sig,0,STARTING,READY);",
+                    "throw new Error('injected bootstrap error');",
+                    ("io\nok 0 0 0 0 0\n", "ok 0 0 0 0 0\nok 0 0 0 0 0\n"),
+                    timeout=8.0)
+                ready = "Atomics.compareExchange(sig,0,STARTING,READY);"
+                add_fault_case(
+                    "worker_repeated_start_exit", ready,
+                    "process.exit(0);" + ready, "io\n", repeats=1, inject_count=2)
+                add_fault_case(
+                    "worker_constructor_error", None,
+                    "", "io\nok 0 0 0 0 0\n", constructor_error=True)
+                after_spawn = "const out=[],err=[];let ol=0n"
+                child_ready = work / "worker_child_started"
+                child_code = "import os,sys,time;open(sys.argv[1],'w').write(str(os.getpid()));time.sleep(10)"
+                wait_for_child = (
+                    "const fs=require('node:fs'),deadline=Date.now()+1000;"
+                    f"while(!fs.existsSync({json.dumps(str(child_ready))})&&Date.now()<deadline){{}}"
+                    "process.exit(0);"
+                )
+                add_fault_case(
+                    "worker_child_exit", after_spawn,
+                    wait_for_child + after_spawn, "io\n",
+                    [sys.executable, "-c", child_code, str(child_ready)],
+                    repeats=1, ready_marker=child_ready)
+                stream_error = "ch.stdout.on('data',d=>{ol+=BigInt(d.length);"
+                add_fault_case(
+                    "worker_stream_error", stream_error,
+                    "ch.once('spawn',()=>setImmediate(()=>ch.stdout.emit('error',new Error('injected stream error'))));"
+                    + stream_error, "io\n",
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    repeats=1)
     if args.json_out:
         hashes = {name: hashlib.sha256((std / name).read_bytes()).hexdigest()
                   for name in ("os.qq", "fs.qq")}

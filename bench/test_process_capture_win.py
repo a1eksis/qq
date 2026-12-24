@@ -49,6 +49,12 @@ main() int uses io alloc:
  io.println(err.as_str())
  0
 '''
+STDIN_CHILD = r'''import std/io
+main() int uses io alloc:
+ data=io.read_stdin() !read: return 2
+ io.print(data.as_str())
+ 0
+'''
 
 
 def winpath(path: Path) -> str:
@@ -78,6 +84,11 @@ def parse_capture(result: subprocess.CompletedProcess) -> dict:
     stderr = bytes.fromhex(errhex.decode().strip())
     assert len(stdout) == length and len(stderr) == int(errsize[7:])
     return {"kind": "output", "code": int(status[7:]), "stdout_hex": stdout.hex(), "stderr_hex": stderr.hex()}
+
+
+def run_stdin(cmd: list, cwd: Path, env: dict, payload: bytes) -> subprocess.CompletedProcess:
+    return subprocess.run([str(value) for value in cmd], cwd=cwd, env=env, input=payload,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
 
 
 def cases() -> list[tuple]:
@@ -145,7 +156,8 @@ def main() -> None:
     settings = dict(os.environ, QQ_STD=str(args.std.resolve()))
     with tempfile.TemporaryDirectory(prefix="qq_capture_win_") as directory:
         tmp = Path(directory)
-        for name, source in (("argv_hex", CHILD), ("capture_argv", PARENT)):
+        for name, source in (("argv_hex", CHILD), ("capture_argv", PARENT),
+                             ("stdin_echo", STDIN_CHILD)):
             path = tmp / f"{name}.qq"
             path.write_text(source)
             run([args.qq.resolve(), "check", "--dead", path], tmp, settings)
@@ -161,6 +173,19 @@ def main() -> None:
             warmup = run([wine, tmp / "argv_hex.exe", "warmup"], tmp, settings)
             assert warmup.stdout == child_output(winpath(tmp / "argv_hex.exe"), ["warmup"])
             results = check_cases(wine, tmp, settings, args.mode)
+            payload = b"qq-inherited-stdin-probe\n"
+            direct = run_stdin([wine, tmp / "stdin_echo.exe"], tmp, settings, payload)
+            assert direct.returncode == 0 and direct.stdout == payload and direct.stderr == b"", (
+                "direct stdin fixture", direct.returncode, direct.stdout, direct.stderr)
+            captured = run_stdin([wine, tmp / "capture_argv.exe", winpath(tmp / "stdin_echo.exe")],
+                                 tmp, settings, payload)
+            actual = parse_capture(captured)
+            exact = (actual.get("kind") == "output" and actual.get("code") == 0
+                     and actual.get("stdout_hex") == payload.hex() and actual.get("stderr_hex") == "")
+            results.append({"case": "stdin-inheritance", "expected": "echo",
+                            "actual": actual, "pass": exact})
+            print(f"{'PASS' if exact else 'FAIL'} {args.mode} stdin-inheritance expected=echo actual={actual['kind']}",
+                  flush=True)
         finally:
             server = wine.with_name("wineserver64")
             if not server.is_file():

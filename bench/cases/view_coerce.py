@@ -687,4 +687,75 @@ main() uses alloc:
     Case("f043_catch_filter_hint_e108", "cap", "check", "err:E108",
          "import std/str\nboom() uint!bad_a|bad_b: fail bad_a\nmain() uses io alloc:\n _ = boom() !e:\n  puts(f\"failed with {e}\")\n  return\n",
          must_contain=("!_ as e:", "filters error tag 'e'"), selfhost_strict=True),
+    # T08 DX fixes: F-080 indented ':' in braced closures, F-082 'is none', +1 F-069 disjoint nested calls
+    Case("f080_colon_indent_in_brace_closure_e010", "cap", "check", "err:E010",
+         """import std/vec
+main() uses alloc:
+ xs = vec.new<uint>(); xs.push(2); xs.push(1)
+ xs.sort_by(|a const *uint, b const *uint| {
+  for k..1:
+   s = *a
+   if s < *b:
+    return -1
+  return 0
+ })
+""", must_contain=("indented ':' blocks are not allowed inside '{ ... }'",),
+         must_not_contain_re=r"\bE108\b", selfhost_strict=True),
+    Case("f080_inline_colon_in_brace_closure_runtime", "cap", "run", "pass",
+         """import std/vec
+main() uses alloc:
+ xs = vec.new<uint>(); xs.push(3); xs.push(1); xs.push(2)
+ xs.sort_by(|a const *uint, b const *uint| {
+  s = 0
+  for i..2: s += i
+  if *a < *b: return -1
+  if *a > *b: return 1
+  return 0
+ })
+ assert(xs[0] == 1 && xs[1] == 2 && xs[2] == 3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f082_is_none_hint_e010", "cap", "check", "err:E010",
+         """f(x ?uint) uint:
+ if x is none: return 1
+ if x is not none: return 2
+ 0
+""", min_count=2, must_contain=("use '== none' or '!= none' instead of 'is none'",),
+         must_not_contain_re=r"expected ':' or '\{'", selfhost_strict=True),
+    Case("f069_disjoint_nested_call_runtime", "temporal", "run", "pass",
+         _HDR + """struct Cell: off, len uint
+struct Table: pool str.Buf, cells vec.Vec<uint>, rows vec.Vec<Cell>
+Table.add_str(s str) uint uses alloc:
+ off = self.pool.len
+ self.pool.push(s)
+ return off
+Table.push_cell(s str) Cell uses alloc:
+ off = self.pool.len
+ self.pool.push(s)
+ Cell{off = off len = s.len}
+Table.record(s str) uses alloc:
+ self.cells.push(self.add_str(s))
+ rows.push(push_cell(s))
+_add_via_ptr(p *Table, src *str.Buf) uses alloc:
+ p.cells.push(p.add_str("ptr"))
+ p.rows.push(p.push_cell(src.as_str()))
+main() uses alloc:
+ t = Table{pool = str.buf_new() cells = vec.new<uint>() rows = vec.new<Cell>()}
+ t.cells.push(t.add_str("hello"))
+ t.rows.push(t.push_cell("world"))
+ t.record("!")
+ b = str.buf_from("buf")
+ _add_via_ptr(&t, &b)
+ assert(t.cells.len == 3 && t.rows.len == 3 && t.pool.as_str() == "helloworld!!ptrbuf")
+ assert(t.cells[0] == 0 && t.cells[1] == 10 && t.rows[2].off == 15 && t.rows[2].len == 3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f069_same_field_nested_call_e132", "temporal", "check", "err:E132",
+         _HDR + """struct Table: pool str.Buf, cells vec.Vec<uint>
+Table.mutate_cells() uint uses alloc { self.cells.push(99); 1 }
+Table.replace_whole() uint uses alloc { *self = Table{pool = str.buf_new() cells = vec.new<uint>()}; 1 }
+Table.close_cells() uint uses alloc { self.cells.close(); 1 }
+f1() uses alloc { t = Table{pool = str.buf_new() cells = vec.new<uint>()}; t.cells.push(t.mutate_cells()) }
+f2(p *Table) uses alloc: p.cells.push(p.mutate_cells())
+f3() uses alloc { t = Table{pool = str.buf_new() cells = vec.new<uint>()}; t.cells.push(t.replace_whole()) }
+f4() uses alloc { t = Table{pool = str.buf_new() cells = vec.new<uint>()}; t.cells.push(t.close_cells()) }
+""", min_count=4, allow_extra=("E123",), selfhost_strict=True),
 ]

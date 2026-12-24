@@ -2,7 +2,7 @@
 /// A two-phase call borrow still has to be exclusive when the call starts.
 import ast.*; import tys.*; import safety_state.*
 
-struct Head: vid, fid, slot, nested uint
+struct Head: vid, fid, slot, nested, field uint
 
 scalar_leaf(sm *Sema, e uint, input bool=false) bool:
  if !safety_cursor.number(sm, e): return false
@@ -18,20 +18,57 @@ scalar_leaf(sm *Sema, e uint, input bool=false) bool:
  ctx.exprs[v].kind in EK_IDENT, EK_INT, EK_FLOAT, EK_BOOL
 
 // Only a direct address or method receiver on isolated inline storage.
-_local(sc *SCtx, st *State, head uint, method bool) uint:
+_local(sc *SCtx, st *State, head uint, method, rows bool) uint:
  sm = sc.sm; e = sm.ctx.exprs[head]
  if e.kind != EK_ADDROF && !method: return NO
  base = sm.einfo[if e.kind == EK_ADDROF: e.a else: head]
  v = base.r1
  if base.rk != RK_LOCAL || v >= st.flags.len || v >= sc.is_param.len || sc.is_param[v] != 0: return NO
  if (st.flags[v] & (FL_ALIAS | FL_PAL | FL_EDGED | FL_STORED)) != 0: return NO
- if safety_field.isolated_storage(sm, base.ty): v else: NO
+ if safety_field.isolated_storage(sm, base.ty, rows): v else: NO
+
+_distinct_local(sc *SCtx, st *State, root, id uint) bool:
+ ei = sc.sm.einfo[id]
+ if ei.rk != RK_LOCAL || ei.r1 == root: return false
+ v = ei.r1
+ if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
+  for b in st.borrows: if b.src == v && b.own == root: return false
+  for b in st.arena: if b.src == v && b.own == root: return false
+ true
+
+// Read-only inputs to a disjoint-field helper: scalars, literals, string views, or pure method calls on other locals.
+_reserve_arg(sc *SCtx, st *State, root, e, depth uint) bool:
+ if depth > 8 || e == NO: return false
+ sm = sc.sm; ctx = sm.ctx
+ if scalar_leaf(sm, e, true): return true
+ ex = &ctx.exprs[e]; k = ex.kind; ty = sm.einfo[e].ty
+ if k in EK_STR, EK_CHAR, EK_NONE: return true
+ if k == EK_IDENT: return ty == T_STR && _distinct_local(sc, st, root, e)
+ if k == EK_FIELD: return ty == T_STR && _reserve_arg(sc, st, root, ex.a, depth + 1)
+ if k == EK_SLICE:
+  return ty == T_STR && _reserve_arg(sc, st, root, ex.a, depth + 1) && (ex.b == NO || scalar_leaf(sm, ex.b, true)) && (ex.c == NO || scalar_leaf(sm, ex.c, true))
+ if k == EK_CALL:
+  ce = &sm.einfo[ex.a]
+  if ce.rk != RK_METHOD || ce.r2 != 0: return false
+  f = ce.r1; sig = &sm.fns[f]; sum = sc.sum
+  if sig.fallible || sig.has_arena_trust || sum.mut_self[f] != 0 || sum.closes_slot(f, 0) || sum.arena_mutates_slot(f, 0) || sum.globals.fn_mut_mask(f) != 0 || ((sig.decl_eff | sig.inf_eff) & EFF_ENF) != 0: return false
+  base = ctx.exprs[ex.a].a
+  while ctx.exprs[base].kind == EK_FIELD: base = ctx.exprs[base].a
+  if ctx.exprs[base].kind == EK_INDEX:
+   if !scalar_leaf(sm, ctx.exprs[base].b, true): return false
+   base = ctx.exprs[base].a
+   while ctx.exprs[base].kind == EK_FIELD: base = ctx.exprs[base].a
+  if !_distinct_local(sc, st, root, base) || (ty != T_STR && !safety_cursor.number(sm, e)): return false
+  for ai..ex.ival:
+   if !_reserve_arg(sc, st, root, ctx.cargs[ex.d + ai].val, depth + 1): return false
+  return true
+ false
 
 // Reserve the existing pointer evaluated first. Only the outer receiver may
 // descend through inline records. Indexes and pointer fields can move.
-_head(sc *SCtx, st *State, id, skip uint) Head:
+_head(sc *SCtx, st *State, id, skip uint, rows bool, root_hint uint=NO) Head:
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]
- bad = Head{vid=NO}
+ bad = Head{vid=NO field=NO}
  if ex.kind != EK_CALL: return bad
  ce = &sm.einfo[ex.a]; f = ce.r1; head = NO; slot = 0
  if ce.rk == RK_METHOD: head = if ce.r2 == 1: NO else: ctx.exprs[ex.a].a
@@ -47,18 +84,28 @@ _head(sc *SCtx, st *State, id, skip uint) Head:
   if grp == 0: continue
   arg = ctx.cargs[ex.d + ai].val
   if grp == skip: nested = arg
-  elif !scalar_leaf(sm, arg, skip == 0): return bad
+  elif !(scalar_leaf(sm, arg, skip == 0) || (rows && skip == 0 && root_hint != NO && _reserve_arg(sc, st, root_hint, arg, 0))): return bad
+ field = NO
  if slot == 0 && skip != 0:
   while head != NO:
    ei = sm.einfo[head]
    if !(ei.rk in RK_FIELD, RK_SELF_FIELD): break
    if ei.ty == NO || sm.tys[ei.ty].kind != K_STRUCT: return bad
+   field = ei.r2
    head = if ei.rk == RK_SELF_FIELD: NO else: ctx.exprs[head].a
  if head == NO || sm.einfo[head].rk == RK_SELF:
-  return Head{vid=safety_field.direct_param(sc,st,sc.self_vid) fid=f slot=slot nested=nested}
- v = safety_field.param_root(sc,st,head)
- if v == NO: v = _local(sc, st, head, slot == 0)
- Head{vid=v fid=f slot=slot nested=nested}
+  v = safety_field.direct_param(sc, st, sc.self_vid)
+  if v != NO && rows:
+   if sc.fid >= sm.fns.len || sm.fns[sc.fid].recv >= sm.structs.len: return bad
+   budget = 32
+   if !safety_field.isolated_fields(sm, sm.fns[sc.fid].recv, &budget, true, false): return bad
+  return Head{vid=v fid=f slot=slot nested=nested field=field}
+ v = safety_field.param_root(sc, st, head)
+ if v != NO && rows:
+  hty = sm.einfo[head].ty
+  if hty == NO || !sm.is_ptr(hty) || !safety_field.isolated_storage(sm, sm.tys[hty].a, true): v = NO
+ if v == NO: v = _local(sc, st, head, slot == 0, rows)
+ Head{vid=v fid=f slot=slot nested=nested field=field}
 
 // A receiver may refer to a field inside a record. No container may be
 // replaced during the reservation, so require a scalar-only update.
@@ -72,16 +119,121 @@ _scalar_update(sm *Sema, f uint) bool:
   if st.kind == SK_ASSIGN && !scalar_leaf(sm, st.c): return false
  true
 
+// Resolve top-level field index on `self` for direct inline field paths (`self.pool`, `pool`, `self.a.b`).
+_self_top_field(sm *Sema, e uint) uint:
+ ctx = sm.ctx; field = NO
+ while e != NO:
+  ei = &sm.einfo[e]
+  if ei.rk == RK_SELF_FIELD: return ei.r2
+  if ei.rk == RK_FIELD && ctx.exprs[e].kind == EK_FIELD:
+   if field != NO && (ei.ty == NO || sm.tys[ei.ty].kind != K_STRUCT): return NO
+   field = ei.r2; e = ctx.exprs[e].a
+  elif ei.rk == RK_SELF: return field
+  else: return NO
+ NO
+
+_disjoint_expr(sm *Sema, sum const *safety_sum.SafetySum, e, avoid, depth uint) bool:
+ if depth > 16 || e == NO: return false
+ ctx = sm.ctx; ex = ctx.exprs[e]; k = ex.kind
+ if k in EK_INT, EK_FLOAT, EK_BOOL, EK_CHAR, EK_STR, EK_NONE: return true
+ if k == EK_IDENT:
+  ei = sm.einfo[e]
+  if ei.rk == RK_SELF_FIELD: return ei.r2 != avoid
+  if ei.rk == RK_LOCAL: return true
+  return ei.rk in RK_CONST, RK_CONST_STR, RK_CONST_ARR, RK_ENUM_VAL
+ if k == EK_FIELD:
+  fi = _self_top_field(sm, e)
+  return if fi != NO: fi != avoid else: _disjoint_expr(sm, sum, ex.a, avoid, depth + 1)
+ if k in EK_UNARY, EK_CAST: return _disjoint_expr(sm, sum, ex.b, avoid, depth + 1)
+ if k == EK_BINARY: return _disjoint_expr(sm, sum, ex.b, avoid, depth + 1) && _disjoint_expr(sm, sum, ex.c, avoid, depth + 1)
+ if k in EK_COALESCE, EK_INDEX: return _disjoint_expr(sm, sum, ex.a, avoid, depth + 1) && _disjoint_expr(sm, sum, ex.b, avoid, depth + 1)
+ if k == EK_SLICE:
+  return _disjoint_expr(sm, sum, ex.a, avoid, depth + 1) && (ex.b == NO || _disjoint_expr(sm, sum, ex.b, avoid, depth + 1)) && (ex.c == NO || _disjoint_expr(sm, sum, ex.c, avoid, depth + 1))
+ if k == EK_STRUCT:
+  for i..ex.c: if !_disjoint_expr(sm, sum, ctx.lfields[ex.b + i].val, avoid, depth + 1): return false
+  return true
+ if k in EK_ARRAY, EK_CHAINED:
+  for i..ex.b: if !_disjoint_expr(sm, sum, ctx.ids[ex.a + i], avoid, depth + 1): return false
+  return true
+ if k == EK_CALL:
+  ce = sm.einfo[ex.a]
+  if ce.rk == RK_METHOD && ce.r2 == 0:
+   fn_ = ce.r1; sig = sm.fns[fn_]; eff = sig.decl_eff | sig.inf_eff
+   if sig.fallible || sig.has_arena_trust || (eff & (EFF_MEM | EFF_STATE)) != 0 || (sig.has_trust && !safety_util.is_std_mod(ctx, sig.module)): return false
+   if sum.closes_slot(fn_, 0) || sum.arena_mutates_slot(fn_, 0) || sum.stores_to_global(fn_, 0) || sum.globals.fn_mut_mask(fn_) != 0: return false
+   recv = ctx.exprs[ex.a].a; fi = _self_top_field(sm, recv)
+   if fi != NO { if fi == avoid: return false } elif !_disjoint_expr(sm, sum, recv, avoid, depth + 1): return false
+   for ai..ex.ival: if !_disjoint_expr(sm, sum, ctx.cargs[ex.d + ai].val, avoid, depth + 1): return false
+   return true
+  if ce.rk == RK_FN:
+   fn_ = ce.r1; sig = sm.fns[fn_]; eff = sig.decl_eff | sig.inf_eff
+   if sig.recv != NO || sig.fallible || sig.has_trust || sig.has_arena_trust || (eff & (EFF_MEM | EFF_STATE)) != 0 || sum.globals.fn_mut_mask(fn_) != 0: return false
+   for ai..ex.ival: if !_disjoint_expr(sm, sum, ctx.cargs[ex.d + ai].val, avoid, depth + 1): return false
+   return true
+  if ce.rk == RK_ENUM_VAL:
+   for ai..ex.ival: if !_disjoint_expr(sm, sum, ctx.cargs[ex.d + ai].val, avoid, depth + 1): return false
+   return true
+ false
+
+_disjoint_target(sm *Sema, e, avoid uint) bool:
+ fi = _self_top_field(sm, e)
+ if fi != NO: return fi != avoid
+ sm.einfo[e].rk == RK_LOCAL
+
+_disjoint_stmts(sm *Sema, sum const *safety_sum.SafetySum, s, n, avoid, depth uint) bool:
+ if depth > 8: return false
+ ctx = sm.ctx
+ for i..n:
+  st = &ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k in SK_EXPR, SK_RETURN:
+   if st.a != NO && !_disjoint_expr(sm, sum, st.a, avoid, depth + 1): return false
+  elif k == SK_DECL:
+   if st.b != NO && !_disjoint_expr(sm, sum, st.b, avoid, depth + 1): return false
+  elif k == SK_ASSIGN:
+   if !_disjoint_target(sm, st.a, avoid) || !_disjoint_expr(sm, sum, st.c, avoid, depth + 1): return false
+  elif k == SK_INCDEC:
+   if !_disjoint_target(sm, st.a, avoid): return false
+  elif k == SK_IF:
+   d = ctx.ifs[st.a]
+   if d.has_bind || !_disjoint_expr(sm, sum, d.cond, avoid, depth + 1) || !_disjoint_stmts(sm, sum, d.th_s, d.th_n, avoid, depth + 1) || !_disjoint_stmts(sm, sum, d.eb_s, d.eb_n, avoid, depth + 1): return false
+   for j..d.el_n:
+    b = ctx.elifs[d.el_s + j]
+    if b.has_bind || !_disjoint_expr(sm, sum, b.cond, avoid, depth + 1) || !_disjoint_stmts(sm, sum, b.b_s, b.b_n, avoid, depth + 1): return false
+  elif k == SK_FOR_RANGE:
+   if st.f != 0 || !_disjoint_expr(sm, sum, st.a, avoid, depth + 1) || !_disjoint_expr(sm, sum, st.b, avoid, depth + 1): return false
+   if st.filter != NO && !_disjoint_expr(sm, sum, st.filter, avoid, depth + 1): return false
+   if !_disjoint_stmts(sm, sum, st.c, st.d, avoid, depth + 1): return false
+  elif k == SK_WHILE:
+   if st.flag || st.f != 0 || !_disjoint_expr(sm, sum, st.a, avoid, depth + 1) || !_disjoint_stmts(sm, sum, st.b, st.c, avoid, depth + 1): return false
+  elif !(k in SK_BREAK, SK_CONT): return false
+ true
+
+_disjoint_field_update(sm *Sema, sum const *safety_sum.SafetySum, f, avoid uint) bool:
+ sig = sm.fns[f]
+ if sig.recv >= sm.structs.len || sig.fallible || sig.has_trust || sig.has_arena_trust: return false
+ if ((sig.decl_eff | sig.inf_eff) & (~(EFF_ALLOC | EFF_DIV | EFF_PANIC))) != 0: return false
+ if !safety_field.numeric_element(sm, sig.ret, true): return false
+ sig.body_n != 0 && sig.req_n == 0 && sig.ens_n == 0 && _disjoint_stmts(sm, sum, sig.body_s, sig.body_n, avoid, 0)
+
 allows(sc *SCtx, st *State, id, i, j uint) bool:
  if i != 0 || j == 0: return false
- outer = _head(sc, st, id, j); sm = sc.sm
- if outer.vid == NO || outer.nested == NO || !safety_cursor.number(sm, outer.nested): return false
- inner = _head(sc, st, outer.nested, 0)
- if inner.vid != outer.vid || inner.slot >= 16: return false
- f = inner.fid; slot = inner.slot; sig = &sm.fns[f]; sum = sc.sum
- if sig.fallible || sig.has_trust || sig.has_arena_trust || ((sig.decl_eff | sig.inf_eff) & (~(EFF_MEM | EFF_STATE | EFF_DIV))) != 0: return false
- if outer.slot == 0 && (((sig.decl_eff | sig.inf_eff) & (EFF_MEM | EFF_STATE)) != 0 || !_scalar_update(sm, f)): return false
- !sum.closes_slot(f, slot) && !sum.arena_mutates_slot(f, slot) && !sum.stores_to_global(f, slot) && !sum.stores_into(f, slot, slot)
+ sm = sc.sm; sum = sc.sum
+ outer = _head(sc, st, id, j, false)
+ if outer.vid != NO && outer.nested != NO && safety_cursor.number(sm, outer.nested):
+  inner = _head(sc, st, outer.nested, 0, false)
+  if inner.vid == outer.vid && inner.slot < 16:
+   f = inner.fid; slot = inner.slot; sig = &sm.fns[f]; eff = sig.decl_eff | sig.inf_eff
+   if !sig.fallible && !sig.has_trust && !sig.has_arena_trust && (eff & (~(EFF_MEM | EFF_STATE | EFF_DIV))) == 0 && (outer.slot != 0 || ((eff & (EFF_MEM | EFF_STATE)) == 0 && _scalar_update(sm, f))) && !sum.closes_slot(f, slot) && !sum.arena_mutates_slot(f, slot) && !sum.stores_to_global(f, slot) && !sum.stores_into(f, slot, slot):
+    return true
+ // Disjoint-field nested method call: e.g. `t.cells.push(t.add_str("hello"))` where `add_str`
+ // only mutates inline fields of `t` disjoint from `cells` and returns a non-borrowing value.
+ outer2 = _head(sc, st, id, j, true)
+ if outer2.vid == NO || outer2.slot != 0 || outer2.nested == NO || outer2.field == NO: return false
+ if !safety_field.numeric_element(sm, sm.einfo[outer2.nested].ty, true): return false
+ inner2 = _head(sc, st, outer2.nested, 0, true, outer2.vid)
+ if inner2.vid != outer2.vid || inner2.slot != 0: return false
+ f2 = inner2.fid
+ !sum.closes_slot(f2, 0) && !sum.arena_mutates_slot(f2, 0) && !sum.stores_to_global(f2, 0) && !sum.stores_into(f2, 0, 0) && _disjoint_field_update(sm, sum, f2, outer2.field)
 
 // Both indexes and computed destinations need their storage until the store.
 pkg target_first(sm *Sema, indirect uint) bool:

@@ -118,6 +118,7 @@ pub struct Token {
     pub kind: TokKind,
     pub span: Span,
     pub ws_before: bool,
+    pub nl_before: bool,
 }
 
 /// Sentinel token returned when indexing past the end of a (possibly empty) token slice.
@@ -129,6 +130,7 @@ pub(crate) static EOF_TOKEN: Token = Token {
         end: 0,
     },
     ws_before: false,
+    nl_before: false,
 };
 
 pub(crate) fn keyword_or_ident(w: &str) -> TokKind {

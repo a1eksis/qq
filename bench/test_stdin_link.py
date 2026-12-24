@@ -278,6 +278,29 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
     p_sb = run([qq, "run", "-t", "interp", "--strict-borrows", prog, "--", "lines"], tmp, env, stdin_bytes=b"x\r\ny\n")
     assert p_sb.stdout == b"0:x\n1:y\n", p_sb.stdout
 
+    # 6. bufio.writer_stdout() buffered flush, auto-flush (> cap), and fd-1 preservation across close().
+    wprog = tmp / "bufio_stdout.qq"
+    wprog.write_text(
+        "import std/bufio\n"
+        "import std/io\n"
+        "main() int uses io alloc:\n"
+        " if true:\n"
+        "  w = bufio.writer_stdout(4)\n"
+        "  w.write_str(\"ab\") !write: return 1\n"
+        "  w.write_str(\"012345\") !write: return 1\n"
+        "  w.write_line(\"!\") !write: return 1\n"
+        "  w.flush() !write: return 1\n"
+        "  w.write_str(\"tail\") !write: return 1\n"
+        "  w.close()\n"
+        " io.print(\"+after\")\n"
+        " 0\n"
+    )
+    want_w = b"ab012345!\ntail+after"
+    w_nat = tmp / "bufio_stdout_nat"
+    run([qq, "build", "-t", "native", "-o", w_nat, wprog], tmp, env)
+    assert run([w_nat], tmp, env).stdout == want_w
+    assert run([qq, "run", "-t", "interp", "--strict-borrows", wprog], tmp, env).stdout == want_w
+
 
 def main() -> None:
     ap = argparse.ArgumentParser()

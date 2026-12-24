@@ -155,7 +155,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn bump(&mut self) -> Token {
-        if self.pending_eq() { self.set_pending_eq(false); return Token { kind: TokKind::Eq, span: self.prev_span, ws_before: false }; }
+        if self.pending_eq() { self.set_pending_eq(false); return Token { kind: TokKind::Eq, span: self.prev_span, ws_before: false, nl_before: false }; }
         let t = self.cur().clone();
         self.prev_span = t.span;
         if !matches!(t.kind, TokKind::Eof) { self.pos += 1; }
@@ -301,6 +301,7 @@ impl Parser<'_> {
             if opts.require_delim { self.expect(&TokKind::Colon, "`:` or `{`"); }
             return items;
         }
+        let colon_sp = self.prev_span;
         if self.eat(&TokKind::Newline) {
             self.in_brace = false; self.no_inline_catch = false; self.set_in_inline_if(false); self.set_val_end(if opts.val_block { 2 } else { 0 });
             if self.eat(&TokKind::Indent) {
@@ -320,6 +321,10 @@ impl Parser<'_> {
                 self.emit_missing_indent();
             }
             self.in_brace = prev_brace; self.no_inline_catch = prev_catch; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
+            return items;
+        }
+        if self.brace_depth > 0 && opts.require_indent && self.cur().nl_before {
+            self.diags.error("E010", colon_sp, "indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn");
             return items;
         }
         if opts.mode == BlockMode::SingleInline {

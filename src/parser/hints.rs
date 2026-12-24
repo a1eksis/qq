@@ -261,6 +261,21 @@ impl Parser<'_> {
         }
     }
 
+    pub(super) fn eat_is_none_habit(&mut self) -> Option<crate::ast::BinOp> {
+        let TokKind::Ident(s) = &self.cur().kind else { return None };
+        if s != "is" { return None; }
+        let neg = match &self.peek(1).kind {
+            TokKind::None => false,
+            TokKind::Ident(n) if n == "not" && self.peek(2).kind == TokKind::None => true,
+            _ => return None,
+        };
+        let sp = self.bump().span;
+        if neg { self.bump(); }
+        self.bump();
+        self.diags.error("E010", sp, "use '== none' or '!= none' instead of 'is none'");
+        Some(if neg { crate::ast::BinOp::Ne } else { crate::ast::BinOp::Eq })
+    }
+
     pub(super) fn emit_missing_indent(&mut self) {
         let msg = if self.brace_depth > 0 {
             "expected indented block (indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn)"

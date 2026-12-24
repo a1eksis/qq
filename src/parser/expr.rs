@@ -72,6 +72,12 @@ impl Parser<'_> {
                 lhs = self.parse_in_list(lhs);
                 continue;
             }
+            if min_prec <= 3 && let Some(op) = self.eat_is_none_habit() {
+                if !self.step_chain(&mut steps) { break; }
+                let start = self.arena.get_expr(lhs).1;
+                let rhs = self.expr(Expr::None, self.prev_span);
+                lhs = self.expr(Expr::Binary { op, lhs, rhs }, start); continue;
+            }
             let Some(op) = self.peek_binop().filter(|o| o.prec() >= min_prec) else { break };
             if !self.step_chain(&mut steps) { break; }
             self.bump();

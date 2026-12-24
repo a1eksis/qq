@@ -16,15 +16,7 @@ _eq_bytes(a const *byte,ao uint,b const *byte,n uint) bool:
  while n-i>=8 { if r_u64_le(a,ao+i)!=r_u64_le(b,i): return false; i+=8 }
  while i<n { if a[ao+i]!=b[i]: return false; i++ }
  true
-_scan_str(ptr const *byte,n,p uint,wide bool) uint: // Once a run needs UTF-8 validation, skip high bytes in bulk.
- mask=if wide: 0 else: _SWAR_HIGH
- while n-p>=8:
-  w=r_u64_le(ptr,p)
-  m=jx.str_marks(w)|(w&mask)
-  if m!=0: return p+(ctz(m)>>3)
-  p+=8
- while p<n { c=ptr[p]; if c=='"'||c=='\\'||c<0x20||(!wide&&c>=0x80): break; p++ }
- p
+_scan_str(ptr const *byte,n,p uint,wide bool) uint uses mem: jb.scan_inner(ptr,n,p,wide)
 
 /// Advances past spaces, tabs, carriage returns and line feeds.
 Parser.skip_ws(): pos=_ws(src,pos)
@@ -33,23 +25,10 @@ _ws(src str,p uint) uint:
  while p<src.len&&is_ws(src[p]): p++
  p
 
-_simple_escape(c byte) byte: match c { '"'|'\\'|'/': c, 'n': 10, 'r': 13, 't': 9, 'b': 8, 'f': 12, _: 0 }
-
-_surrogate_pair(ptr const *byte,n,p,hi uint) ?uint:
- if hi>=0xdc00||n-p<10||ptr[p+4]!='\\'||ptr[p+5]!='u': return none
- lo=jx.hex4(ptr,n,p+6)?
- if lo-0xdc00>=0x400: return none
- 0x10000+((hi-0xd800)<<10)+(lo-0xdc00)
-
-_escape(ptr const *byte,n,p uint) ?uint:
- if p>=n: return none
- c=ptr[p]; p++
- if c!='u' { d=_simple_escape(c); if d==0: return none; return d as uint }
- hi=jx.hex4(ptr,n,p)?
- if hi-0xd800>=0x800: return hi
- _surrogate_pair(ptr,n,p,hi)
-
-_esc_len(c byte,cp uint) uint: if c!='u': 2 elif cp<0x10000: 6 else: 12
+_simple_escape(c byte) byte: jb.simple_escape(c)
+_surrogate_pair(ptr const *byte,n,p,hi uint) ?uint uses mem: jb.surrogate_pair(ptr,n,p,hi)
+_escape(ptr const *byte,n,p uint) ?uint uses mem: jb.escape(ptr,n,p)
+_esc_len(c byte,cp uint) uint: jb.esc_len(c,cp)
 
 _skip_str_tail(ptr const *byte,n,p uint) uint:
  while p<n:
@@ -166,24 +145,15 @@ pkg raw_str_at(src str,pos *uint) ?str:
 /// Strictly parses a JSON string and appends its unescaped UTF-8 bytes to `out` (restores both on failure).
 Parser.parse_str(out *str.Buf) bool uses alloc: str_at(src,&pos,out)
 pkg str_at(src str,pos *uint,out *str.Buf) bool uses alloc:
- out_saved=out.len; p=*pos; n=src.len
- trust:
-  ptr=src.ptr as const *byte
-  while p<n&&is_ws(ptr[p]): p++
-  if p>=n||ptr[p]!='"': return false
-  p++; run=p; has_hi=false
-  while p<src.len:
-   if src[p]!='\\': p=_scan_str(ptr,n,p,has_hi)
-   if p>=n: break
-   c=ptr[p]
-   if c<0x20: break
-   if c>=0x80 { has_hi=true; p++; continue }
-   if p>run { chunk=src[run..p]; if has_hi&&!str.is_utf8(chunk): break; out.push(chunk) }
-   if c=='"' { *pos=p+1; return true }
-   cp=_escape(ptr,n,p+1) else break
-   if cp<128: out.push_byte(cp as byte) else: unicode.push(out,cp) !_: break
-   p+=_esc_len(ptr[p+1],cp); run=p; has_hi=false
- out.truncate(out_saved); false
+ p=_ws(src,*pos)
+ if p>=src.len||src[p]!='"': return false
+ end=jb.unescape_inner(src,p+1,true,out)
+ if end==0: return false
+ *pos=end; true
+
+/// Unescapes the unquoted interior of a JSON string (such as an `ObjIter.next()` key) into `out`. Restores `out` on `badjson`.
+unescape_str(raw_inner str,out *str.Buf)!badjson uses alloc:
+ if jb.unescape_inner(raw_inner,0,false,out)==0: fail badjson
 
 // Commit only on success and return the integer bits for either signedness.
 pkg integer_at(s str,pos *uint,signed bool) ?uint:
@@ -306,7 +276,7 @@ obj_get_str(json,key str) ?str.Buf uses alloc:
  p=parser(raw); b=str.buf_with_cap(raw.len-2)
  if !p.parse_str(&b): return none
  b
-/// Zero-alloc pull iterator over `(raw_key, raw_val)` pairs of a top-level JSON object.
+/// Zero-alloc pull iterator over `(key, val)` pairs of a top-level JSON object (`key` is unquoted raw interior, `val` is raw JSON slice).
 struct ObjIter: _src str, _pos uint, _done, _err bool
 ObjIter._fail() ?(str,str) { _done=true; _err=true; none }
 /// Creates a pull iterator over a top-level JSON object. Check `.ok()` after exhaustion for syntax validity.
@@ -321,7 +291,8 @@ obj_iter(s str) ObjIter:
  ObjIter{_src=s _pos=p}
 /// Returns `true` if no syntax error has been encountered by this iterator.
 ObjIter.ok() bool: !_err
-/// Advances to the next `(raw_key, raw_val)` pair, or returns `none` at end or on malformed JSON.
+/// Advances to the next `(key, val)` pair, or returns `none` at end or on malformed JSON.
+/// `key` is the unquoted raw interior (pass to `unescape_str` if escaped) while `val` is the raw JSON slice (strings retain outer quotes).
 ObjIter.next() ?(str,str):
  if _done: return none
  p=_pos; n=_src.len; kstart=0; kend=0; vstart=0; ve=0
@@ -346,7 +317,7 @@ ObjIter.next() ?(str,str):
   elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p!=n { return _fail() }; _done=true }
   else: return _fail()
  _pos=p; (_src[kstart..kend],_src[vstart..ve])
-/// Streams each `(raw_key, raw_val)` pair of a top-level JSON object without allocating. Use `obj_iter` for allocating loops.
+/// Streams each `(key, val)` pair of a top-level JSON object without allocating (`key` is unquoted raw interior, `val` is raw JSON slice). Use `obj_iter` for allocating loops.
 obj_each(json str,visit Fn(str,str) bool) bool:
  it=obj_iter(json)
  while it.next() as kv: if !visit(kv.0,kv.1): return true
@@ -441,10 +412,16 @@ test "json valid docs, escapes, surrogates, and obj_get":
  oc0=0; assert(obj_each(" { } ",|_,_| { oc0++; true })&&oc0==0)
  oc1=0; assert(obj_each("{\"a\":1,\"b\":2,\"c\":3}",|k,_| { oc1++; k!="b" })&&oc1==2)
  for bo in ["","[]","{\"a\":1","{\"a\":1,}","{\"a\":1} x","{\"a\":[1,]}","{\"a\nb\":1}"]: assert(!obj_each(bo,|_,_| true))
- // ObjIter keeps earlier yielded str slices live across subsequent .next() calls.
- oi=obj_iter("{\"k1\":\"v1\",\"k2\":42,\"k3\":[1,2]}")
+ // ObjIter keeps earlier yielded str slices live across subsequent .next() calls, and unescape_str decodes escaped keys.
+ oi=obj_iter("{\"k1\":\"v1\",\"k\\n2\":42,\"k3\":[1,2]}")
  kv1=oi.next() ?? ("",""); kv2=oi.next() ?? ("",""); kv3=oi.next() ?? ("","")
- assert(oi.next()==none&&oi.ok()&&kv1.0=="k1"&&kv1.1=="\"v1\""&&kv2.0=="k2"&&kv2.1=="42"&&kv3.0=="k3"&&kv3.1=="[1,2]")
+ assert(oi.next()==none&&oi.ok()&&kv1.0=="k1"&&kv1.1=="\"v1\""&&kv2.0=="k\\n2"&&kv2.1=="42"&&kv3.0=="k3"&&kv3.1=="[1,2]")
+ uk=str.buf_new(); unescape_str(kv2.0,&uk) !_ { assert(false) }; assert(uk.as_str()=="k\n2")
+ uk.clear(); unescape_str("hi\\uD83D\\uDE00\\u00e9\\t\\\"\\\\",&uk) !_ { assert(false) }; assert(uk.as_str()=="hi😀é\t\"\\")
+ uk.clear(); uk.push("keep")
+ for bad_in in ["a\"b","a\nb","\\x41","\\uD800","a\\","\xc3"]:
+  ubad=false; unescape_str(bad_in,&uk) !badjson: ubad=true
+  assert(ubad&&uk.as_str()=="keep")
  oi_bad=obj_iter("{\"a\":1,bad}"); _=oi_bad.next(); assert(oi_bad.next()==none&&!oi_bad.ok()); oi_emp=obj_iter(" { } "); assert(oi_emp.next()==none&&oi_emp.ok())
  ai=arr_iter("[10, [20,30], \"hi\"]")
  ae1=ai.next() ?? ""; ae2=ai.next() ?? ""; ae3=ai.next() ?? ""

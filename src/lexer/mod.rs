@@ -17,6 +17,7 @@ struct Lexer<'a> {
     brace_depth: usize,
     at_line_start: bool,
     saw_ws: bool,
+    saw_nl: bool,
     diags: &'a mut DiagBag,
 }
 
@@ -37,6 +38,7 @@ pub(crate) fn lex_at(file: FileId, src: &str, base: usize, diags: &mut DiagBag) 
         brace_depth: 0,
         at_line_start: true,
         saw_ws: false,
+        saw_nl: false,
         diags,
     };
     lx.run();
@@ -53,13 +55,14 @@ impl Lexer<'_> {
     }
 
     fn push(&mut self, kind: TokKind, start: usize, end: usize, ws_before: bool) {
-        self.out.push(Token { kind, span: self.span(start, end), ws_before });
+        self.saw_nl = false;
+        self.out.push(Token { kind, span: self.span(start, end), ws_before, nl_before: false });
     }
 
     fn push_tok(&mut self, kind: TokKind, start: usize, end: usize) {
-        let ws = self.saw_ws;
-        self.push(kind, start, end, ws);
-        self.saw_ws = false;
+        let (ws, nl) = (self.saw_ws, self.saw_nl);
+        self.out.push(Token { kind, span: self.span(start, end), ws_before: ws, nl_before: nl });
+        (self.saw_ws, self.saw_nl) = (false, false);
     }
 
     fn err(&mut self, code: &'static str, start: usize, msg: impl Into<String>) {
@@ -105,9 +108,7 @@ impl Lexer<'_> {
                         self.emit_newline(start, self.i);
                         self.at_line_start = true;
                         self.saw_ws = false;
-                    } else {
-                        self.saw_ws = true;
-                    }
+                    } else { (self.saw_ws, self.saw_nl) = (true, true); }
                 }
                 b'/' if self.byte(self.i + 1) == b'/' => self.skip_comment(),
                 b'r' if self.byte(self.i + 1) == b'"' => self.lex_raw_string(),
@@ -480,7 +481,7 @@ impl Lexer<'_> {
             let ch = self.src[start..].chars().next().unwrap_or(b as char);
             self.i += ch.len_utf8();
             self.err("E006", start, format!("unexpected character '{ch}'"));
-            self.saw_ws = false;
+            self.saw_ws = false; self.saw_nl = false;
             return;
         };
         match kind {

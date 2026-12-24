@@ -267,7 +267,7 @@ impl Checker<'_> {
     // scalars, numeric storage and inline records containing only those.
     pub(super) fn isolated_storage(&self, ty: TyId, budget: &mut u8) -> bool { self.isolated(ty, budget, false, false) }
 
-    fn isolated_fields(&self, sid: StructId, budget: &mut u8, rows: bool, arrays: bool) -> bool {
+    pub(super) fn isolated_fields(&self, sid: StructId, budget: &mut u8, rows: bool, arrays: bool) -> bool {
         self.types.structs[sid.0 as usize].fields.iter().all(|f| self.isolated(f.ty, budget, rows, arrays))
     }
 

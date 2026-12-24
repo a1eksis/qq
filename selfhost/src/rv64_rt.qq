@@ -326,8 +326,11 @@ _walk_path(a *Asm):
 _emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint:
  p = _open_path(a, 1 << 16, mm_pos) // O_DIRECTORY
  a.add_imm(SP, SP, 4096); a.li(S1, 0); a.li(S2, 0); a.li(A1, 4096)
- grow = a.pos(); a.sd(A1, SP, 0); a.mv(A0, S2); a.call_pos(realloc_pos); a.mv(S2, A0)
- batch = a.pos(); a.ld(T0, SP, 0); a.add(T1, S2, S1)
+ a.li(A3, dir_limits.ENTRIES); grow = a.pos()
+ a.li(T0, dir_limits.BYTES); a.bcc(BR_NE, A1, T0, 2); a.addi(A1, A1, 512) // EOF probe at exact fit
+ a.sd(A1, SP, 0); a.sd(A3, SP, 8); a.mv(A0, S2); a.call_pos(realloc_pos); a.mv(S2, A0); a.ld(A3, SP, 8)
+ batch = a.pos(); a.li(T0, dir_limits.BYTES); large = a.b_fwd(BR_LTU, T0, S1)
+ a.ld(T0, SP, 0); a.add(T1, S2, S1)
  a.addi(A1, T1, 7); a.andi(A1, A1, -8) // aligned dirents even after odd-length names
  a.sub(T2, A1, S2); a.sub(A2, T0, T2); a.li(T2, 512); room = a.b_fwd(BR_GEU, A2, T2)
  a.slli(A1, T0, 1); a.j_pos(grow)
@@ -335,23 +338,22 @@ _emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint:
  a.mv(A0, S3); syscall(a, SYS_GETDENTS64)
  a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, batch)
  err = a.b_fwd(BR_LT, A0, ZERO); eof = a.b_fwd(BR_EQ, A0, ZERO)
- a.add(T0, A1, A0); a.li(T4, '.' as uint)
+ a.add(T0, A1, A0)
  entry = a.pos(); a.lhu(T2, A1, 16); a.lbu(T5, A1, 18); a.addi(T3, A1, 19); a.add(A1, A1, T2)
- a.li(T4, '.' as uint)
- a.lbu(T2, T3, 0); plain = a.b_fwd(BR_NE, T2, T4)
+ a.li(T4, '.' as uint); a.lbu(T2, T3, 0); plain = a.b_fwd(BR_NE, T2, T4)
  a.lbu(T2, T3, 1); dot = a.b_fwd(BR_EQ, T2, ZERO); other = a.b_fwd(BR_NE, T2, T4)
  a.lbu(T2, T3, 2); dots = a.b_fwd(BR_EQ, T2, ZERO)
  a.patch_j_here(plain); a.patch_j_here(other)
+ a.addi(A3, A3, -1); many = a.b_fwd(BR_LT, A3, ZERO)
  a.li(T4, 0); a.li(T6, 8); jf = a.b_fwd(BR_EQ, T5, T6); a.li(T6, 4); jd = a.b_fwd(BR_EQ, T5, T6); a.li(T6, 10); jl = a.b_fwd(BR_EQ, T5, T6); jx = a.j_fwd()
  a.patch_j_here(jf); a.li(T4, 1); jfd = a.j_fwd()
  a.patch_j_here(jd); a.li(T4, 2); jdd = a.j_fwd()
  a.patch_j_here(jl); a.li(T4, 3); a.patch_j_here(jx); a.patch_j_here(jfd); a.patch_j_here(jdd)
- a.sb(T4, T1, 0); a.addi(T1, T1, 1)
- copy = a.pos()
+ a.sb(T4, T1, 0); a.addi(T1, T1, 1); copy = a.pos()
  a.lbu(T2, T3, 0); a.sb(T2, T1, 0); a.addi(T3, T3, 1); a.addi(T1, T1, 1); a.b_pos(BR_NE, T2, ZERO, copy)
  a.patch_j_here(dot); a.patch_j_here(dots); a.b_pos(BR_LTU, A1, T0, entry)
  a.sub(S1, T1, S2); a.j_pos(batch)
- a.patch_j_here(err); a.mv(A0, S2); a.call_pos(free_pos); a.li(S1, 0); a.li(S2, 0)
+ a.patch_j_here(err); a.patch_j_here(large); a.patch_j_here(many); a.mv(A0, S2); a.call_pos(free_pos); a.li(S1, 0); a.li(S2, 0)
  a.patch_j_here(eof); a.mv(A0, S3); syscall(a, SYS_CLOSE)
  a.mv(A0, S2); a.mv(A1, S1); _rest_s(a, 64, 3); p
 

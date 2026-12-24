@@ -179,7 +179,7 @@ pkg emit_positional(a *Asm, imps *Vec<str>, write bool) uint uses alloc:
  p
 
 // WIN32_FIND_DATAA occupies 320 bytes after shadow space. cFileName starts at byte 44.
-_DATA = 32; _NAME = 76; _CAP = 352
+_DATA = 32; _NAME = 76; _CAP = 352; _LEFT = 360
 
 _wildcard(a *Asm):
  a.load_idx(RAX, RBX, RSI, 0, -1, 1)
@@ -205,6 +205,9 @@ _append_name(a *Asm, realloc_pos uint) uint:
  a.test_(RAX, RAX); a.jcc_pos(CC_NE, scan)
  a.cmp_i(RCX, 1); j_empty = a.jcc_rel32(CC_E)
  a.add(RCX, RSI); a.add_i(RCX, 1)
+ a.cmp_i(RCX, dir_limits.BYTES as int); j_large = a.jcc_rel32(CC_A)
+ a.load(RDX, RSP, _LEFT as int, 8); a.sub_i(RDX, 1); j_many = a.jcc_rel32(CC_B)
+ a.store(RSP, _LEFT as int, RDX, 8)
  a.load(RDX, RSP, _CAP as int, 8); a.cmp(RCX, RDX)
  j_fits = a.jcc_rel32(CC_BE)
  a.add(RDX, RDX); a.store(RSP, _CAP as int, RDX, 8)
@@ -224,12 +227,13 @@ _append_name(a *Asm, realloc_pos uint) uint:
  a.add_i(RCX, 1); a.add_i(RSI, 1)
  a.test_(RAX, RAX); a.jcc_pos(CC_NE, copy)
  j_valid = a.jmp_rel32()
+ a.patch_here(j_large); a.patch_here(j_many)
  a.patch_here(j_bad); a.patch_here(j_empty); j_invalid = a.jmp_rel32()
  a.patch_here(j_dot); a.patch_here(j_dots); a.patch_here(j_valid)
  j_invalid
 
 emit_read_dir(a *Asm, imps *Vec<str>, path_pos, alloc_pos, realloc_pos, free_pos uint) uint uses alloc:
- p = prolog(a, 3, RBX, RSI, RDI, 360)
+ p = prolog(a, 3, RBX, RSI, RDI, 368)
  a.call_pos(path_pos); a.test_(RAX, RAX); j_bad = a.jcc_rel32(CC_E)
  a.mov_rr(RBX, RAX); a.mov_rr(RSI, RDX); a.mov_rr(RCX, RAX)
  k32(a, imps, "GetFileAttributesA"); a.mov_rr32(RAX, RAX)
@@ -247,6 +251,7 @@ emit_read_dir(a *Asm, imps *Vec<str>, path_pos, alloc_pos, realloc_pos, free_pos
  a.mov_ri64(RCX, 1); a.call_pos(alloc_pos); a.xor32(RDX, RDX)
  j_empty = a.jmp_rel32()
  a.patch_here(j_start); a.mov_rr(RCX, RBX); a.call_pos(free_pos)
+ a.mov_ri64(RCX, dir_limits.ENTRIES); a.store(RSP, _LEFT as int, RCX, 8)
  a.mov_ri64(RCX, 512); a.store(RSP, _CAP as int, RCX, 8)
  a.call_pos(alloc_pos); a.mov_rr(RBX, RAX); a.xor32(RSI, RSI)
  lp = a.pos()

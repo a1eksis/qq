@@ -75,9 +75,12 @@ _open_path(a *Asm, flags, mm_pos uint) uint:
 pkg emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint uses alloc:
  p = _open_path(a, _O_DIRECTORY, mm_pos)
  a.add_imm_lsl12(SP, SP, 1); a.movz(19, 0, 0); a.movz(20, 0, 0); a.movz(22, 4096, 0)
+ a.stp_pre(23, 24, SP, -16); a.mov_imm64(23, dir_limits.ENTRIES); a.mov_imm64(24, dir_limits.BYTES)
  grow = a.pos()
+ // One extra batch distinguishes exact fit from a truncated directory.
+ a.cmp(22, 24); a.b_cc(CC_NE, 2); a.add_imm(22, 22, 512)
  a.mov_reg(0, 20); a.mov_reg(1, 22); a.bl_pos(realloc_pos); a.mov_reg(20, 0)
- batch = a.pos()
+ batch = a.pos(); a.cmp(19, 24); large = a.reserve()
  a.add_imm(9, 19, 7); a.movn(10, 7, 0); a.and_(9, 9, 10)
  a.sub(2, 22, 9); a.cmp_imm(2, 512); room = a.reserve()
  a.add(22, 22, 22); a.b((grow as int) - (a.pos() as int))
@@ -93,6 +96,7 @@ pkg emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint uses alloc:
  a.ldr_uoff(2, 3, 1, 1); dot = a.reserve(); a.cmp_imm(2, '.' as uint); other = a.reserve()
  a.ldr_uoff(2, 3, 1, 2); dots = a.reserve()
  a.patch_cc_here(plain, CC_NE); a.patch_cc_here(other, CC_NE)
+ a.subs_imm(23, 23, 1); many = a.reserve()
  a.movz(11, 0, 0); a.cmp_imm(10, 8); jf = a.reserve(); a.cmp_imm(10, 4); jd = a.reserve(); a.cmp_imm(10, 10); jl = a.reserve(); jx = a.reserve()
  a.patch_cc_here(jf, CC_EQ); a.movz(11, 1, 0); jf_done = a.reserve()
  a.patch_cc_here(jd, CC_EQ); a.movz(11, 2, 0); jd_done = a.reserve()
@@ -105,11 +109,11 @@ pkg emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint uses alloc:
  a.patch_cbz_here(dot, 2); a.patch_cbz_here(dots, 2)
  a.cmp(1, 0); a.b_cc(CC_LO, (entry as int) - (a.pos() as int))
  a.sub(19, 9, 20); a.b((batch as int) - (a.pos() as int))
- a.patch_cc_here(err, CC_LT)
+ a.patch_cc_here(err, CC_LT); a.patch_cc_here(large, CC_HI); a.patch_cc_here(many, CC_LO)
  a.mov_reg(0, 20); a.bl_pos(free_pos); a.movz(19, 0, 0); a.movz(20, 0, 0)
  a.patch_cc_here(eof, CC_EQ)
  a.mov_reg(0, 21); svc(a, SYS_CLOSE)
- a.mov_reg(0, 20); a.mov_reg(1, 19); _restore(a); p
+ a.mov_reg(0, 20); a.mov_reg(1, 19); a.ldp_post(23, 24, SP, 16); _restore(a); p
 
 // X1 = path, X2 = destination.
 _readlink(a *Asm):

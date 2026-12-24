@@ -10,8 +10,8 @@ const DEFAULT_MAX_BYTES uint=16_777_216
 /// Default maximum document item count, including table and array-of-table headers.
 const DEFAULT_MAX_ITEMS uint=1_000_000
 
-struct Item: kind, sec_off, sec_len, key_off, key_len, val_off, val_len, line uint, has_sec bool
-struct Doc: items vec.Vec<Item>, pool str.Buf
+struct Item: kind, sec_off, sec_len, key_off, key_len, val_off, val_len, line,next uint, has_sec bool
+struct Doc: items vec.Vec<Item>, pool str.Buf, lookup map.U64Map, lookup_seed uint
 struct Kv: key str, val str
 
 /// Counts table headers, array-of-table headers and key-value entries.
@@ -30,15 +30,28 @@ Doc.val(i uint) str { it=items.get(i); item_str(self,it.val_off,it.val_len) }
 /// First matching key in a dot-joined section (empty for root). String values are already unquoted.
 Doc.get(sec,k str) ?str:
  has=sec.len!=0; ps=pool.as_str()
- for i..items.len:
-  it=&items[i]
-  if it.kind!=TK_KV||it.key_len!=k.len||it.sec_len!=sec.len||it.has_sec!=has: continue
-  if ps[it.key_off..it.key_off+it.key_len]==k&&(it.sec_len==0||ps[it.sec_off..it.sec_off+it.sec_len]==sec):
-   return if it.val_len==0: "" else: ps[it.val_off..it.val_off+it.val_len]
+ if lookup.len>0:
+  i=lookup.get(_doc_hash(lookup_seed,sec,k)) ?? 0
+  while i!=0:
+   it=items.get(i-1)
+   if it.kind==TK_KV&&it.key_len==k.len&&it.sec_len==sec.len&&it.has_sec==has:
+    if ps[it.key_off..it.key_off+it.key_len]==k&&(it.sec_len==0||ps[it.sec_off..it.sec_off+it.sec_len]==sec):
+     return if it.val_len==0: "" else: ps[it.val_off..it.val_off+it.val_len]
+   i=it.next
+ else:
+  for i..items.len:
+   it=&items[i]
+   if it.kind!=TK_KV||it.key_len!=k.len||it.sec_len!=sec.len||it.has_sec!=has: continue
+   if ps[it.key_off..it.key_off+it.key_len]==k&&(it.sec_len==0||ps[it.sec_off..it.sec_off+it.sec_len]==sec):
+    return if it.val_len==0: "" else: ps[it.val_off..it.val_off+it.val_len]
  none
 
+_doc_hash(seed uint,sec,k str) uint:
+ h=map.siphash13(seed,seed^0x646f_7261_6e64_6f6d,sec)
+ map.siphash13(h,seed^0x736f_6d65_7073_6575,k)|1
+
 /// Releases the document and invalidates borrowed keys, sections and values.
-Doc.close() uses alloc { items.close(); pool.close() }
+Doc.close() uses alloc { items.close(); pool.close(); lookup.close() }
 /// Borrows `n` bytes of the document pool at `off`, returning an empty string if out of range.
 item_str(d *Doc,off uint,n uint) str { if n==0||off>d.pool.len||n>d.pool.len-off: "" else: d.pool.as_str()[off..off+n] }
 
@@ -298,7 +311,28 @@ parse(src str,max_bytes uint=DEFAULT_MAX_BYTES,max_items uint=DEFAULT_MAX_ITEMS)
  items=vec.with_cap<Item>(est); pool=str.buf_with_cap(pcap)
  // Every document item consumes at least one source byte.
  if src.len<=max_items: _parse_into<_UnboundedItems>(src,&items,&pool,max_items)? else: _parse_into<_BoundedItems>(src,&items,&pool,max_items)?
- Doc{=items pool}
+ lookup=map.u64_new(); lookup_seed=map.mix_seed(src)
+ if items.len>16:
+  lookup.reserve(items.len)
+  ps=pool.as_str()
+  for i..items.len:
+   it=items.get(i)
+   if it.kind!=TK_KV: continue
+   sec=if it.has_sec: ps[it.sec_off..it.sec_off+it.sec_len] else: ""
+   key=ps[it.key_off..it.key_off+it.key_len]
+   h=_doc_hash(lookup_seed,sec,key); head=lookup.get(h) ?? 0
+   if head==0: lookup.set(h,i+1)
+   else:
+    j=head; tail=0; duplicate=false
+    while j!=0:
+     old=items.get(j-1)
+     if old.kind==TK_KV&&old.key_len==key.len&&old.sec_len==sec.len&&old.has_sec==it.has_sec&&ps[old.key_off..old.key_off+old.key_len]==key&&(old.sec_len==0||ps[old.sec_off..old.sec_off+old.sec_len]==sec):
+      duplicate=true
+      break
+     tail=j; j=old.next
+    if !duplicate:
+     if p=items.at_mut(tail-1): p.next=i+1
+ Doc{=items pool lookup =lookup_seed}
 
 /// Returned text borrows the input or pool. Keep both intact while using the result.
 /// Unquotes a single TOML basic `"..."` or literal `'...'` string.

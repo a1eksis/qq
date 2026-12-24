@@ -207,12 +207,12 @@ test "private": trust {_=unused()}
     assert d["root_uses_mem"] == d["root_unsafe_blocks"] == 0, d
     assert "vec.Vec._grow" in sites and not ({"vec.Vec.extend_slice", "vec.Vec.push"} & sites), sites
     # Transitive reachability: std/vec lists ONLY reachable trust/mem functions, excluding dead std/vec functions.
-    d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n assert(v.len==1)\n')
+    d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n x=v.pop()??0\n assert(v.len==0&&x==1)\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d
     v_fns = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert {"vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
-    assert not ({"vec.new", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
-    assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    assert {"vec.Vec._write_slot", "vec.Vec._take_slot", "vec.Vec._grow", "vec.Vec.close", "vec.oom"} <= v_fns, v_fns
+    assert not ({"vec.new", "vec.Vec.push", "vec.Vec.pop", "vec.Vec.set", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
+    assert all(r["is_std"] and r["file"] in {"std/vec.qq", "std/sort.qq"} for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
     # A safe caller can sort through a callback without inheriting `mem` effects.
     d = report('import std/vec\nsort(v *vec.Vec<uint>):\n'
                ' v.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)\n'

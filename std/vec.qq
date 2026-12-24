@@ -88,15 +88,17 @@ Vec<T>.reserve(extra uint) uses alloc:
  need=len+extra; if need>cap: _grow(need)
 
 Vec<T>._grow_one() uses alloc { if len==_UMAX: oom(); _grow(len+1) }
+Vec<T>._write_slot(i uint,val T) { trust { *(ptr+i*T.size)=val } }
+Vec<T>._take_slot(i uint) T: trust { load(ptr+i*T.size) }
 
 /// Append `val`, transferring any ownership to the vector and growing it if needed.
 Vec<T>.push(val T) uses alloc:
  n=len; if n==cap: _grow_one()
- trust { *(ptr+n*T.size)=val }; len=n+1
+ _write_slot(n,val); len=n+1
 
 /// Take ownership of the last element, or return `none` if empty.
 /// Views in the element still depend on their original storage.
-Vec<T>.pop() ?T { if len==0: return none; len--; trust { load(ptr+len*T.size) } }
+Vec<T>.pop() ?T { if len==0: return none; len--; _take_slot(len) }
 /// For non-owning `T`, copy the last element or return `none` if empty. Use `at` for owners.
 Vec<T>.last() ?T { if len==0: return none; self[len-1] }
 /// Borrow element `i` for reading, or return `none` if out of bounds.
@@ -114,7 +116,7 @@ Vec<T>._elem_ptr(i uint,z *uint) *T: trust { (if T.size==0: z as *T else: ptr)+i
 Vec<T>._drop_at(i uint) { z uint=0; drop_val(trust { (if T.size==0: z as *T else: ptr)+i*T.size }) }
 
 /// Replace element `i` with `val`, dropping the old owner first. Requires `i<len`.
-Vec<T>.set(i uint,val T) { assert(i<len); if T.has_close: _drop_at(i); trust { *(ptr+i*T.size)=val } }
+Vec<T>.set(i uint,val T) { assert(i<len); if T.has_close: _drop_at(i); _write_slot(i,val) }
 
 /// Take ownership of element `i` and fill its slot with the last element. Requires `i<len`.
 /// Views in the element still depend on their original storage.

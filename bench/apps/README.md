@@ -2,6 +2,8 @@
 
 Each of four jobs reads a file and writes the answer to stdout. The runner generates each input once and checks every result against an independent reference.
 
+For a larger streaming job, [qq-data](data/) has its own runner. The default input has seven million requests split between CSV and NDJSON. On Linux x86-64, [check both qq builds](data/README.md#run) on small inputs before preparing a timed run.
+
 From the repository root with Python 3.9+, Rust 2024, Go 1.24+, Clang and the self-hosted qq compiler, run both qq backends alongside Rust, Go and Python.
 
 ```sh
@@ -31,7 +33,7 @@ After one warmup per program, paired runs default to ten measured rounds. Across
 
 The table shows median wall time. `--json` includes all measured times in nanoseconds, tool versions and SHA-256 digests. Compare the spread when times are close. Both qq rows share a single source file, so count its lines and tokens once.
 
-Paired runs check each qq file with `qq safety --json`. We require zero application trust blocks, `uses mem` declarations, external functions, ownership errors and possible leaks. With no separate root count for external functions we require zero across the whole import graph. The library can use `trust` internally. The JSON records the compiler digest, the source and executable digests and the executable size. Each program’s `sha256` covers the exact source file. Both qq build receipts must match `qq_source_sha256`, which also covers imported files. The runner checks both qq executable digests against the receipts. For Python the executable is the interpreter.
+Paired runs check each qq file with `qq safety --json`. We require zero application trust blocks, `uses mem` declarations, external functions, ownership errors and possible leaks. The runner checks `root_extern` for external declarations in the application. With an older compiler that omits this field, it requires zero across the whole import graph. The library can use `trust` internally. The JSON records the compiler digest, the source and executable digests and the executable size. Each program’s `sha256` covers the exact source file. Both qq build receipts must match `qq_source_sha256`, which also covers imported files. The runner checks both qq executable digests against the receipts. For Python the executable is the interpreter.
 
 In `reports` and `stacks`, qq uses `map.new` with OS-seeded SipHash-1-3 for string keys. Rust uses its default `HashMap`. In the request report, qq sorts latency values with a radix hybrid and Rust uses `sort_unstable`. Both sort stack paths in byte order.
 

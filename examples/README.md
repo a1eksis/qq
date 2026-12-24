@@ -72,6 +72,40 @@ qq test examples/site_audit/main.qq examples/site_audit/audit.qq examples/site_a
 
 The sample reports one error and five warnings. The pricing page links to `/legacy-plan`, which is missing from both the sitemap and the sample pages.
 
+## Process two request streams
+
+[qq-data](../bench/apps/data/data.qq) reads a TOML policy, streams CSV and NDJSON, counts malformed records and groups matching requests by service. It writes JSON followed by an HTML table.
+
+On Linux x86-64 with Python 3.11+, Clang and GNU strip, check the same program with qq (direct) and qq (C11+Clang). If you built the compiler elsewhere, append `--qq /path/to/qq` to the command.
+
+```sh
+python3 -B bench/apps/data/run.py check
+```
+
+The checks use small inputs. The [full benchmark](../bench/apps/data/README.md) generates seven million synthetic requests by default.
+
+## Compress a multipart upload
+
+[Upload](upload.qq) combines all the `chunk` fields into one gzip member. The log test closes the request before decoding, tries a limit one byte too small and retries with the exact size. The failed attempt leaves the output buffer untouched.
+
+```sh
+qq run examples/upload.qq
+qq test examples/upload.qq
+```
+
+The streaming [encoder](../std/gzip_enc.qq) takes no level. If you already have the whole string, use `gzip_enc.compress_str_level(s,level)` with 1, 6 or 9. `compress_str(s)` uses level 6. For inputs up to 65,535 bytes the encoder can choose a dynamic Huffman block when it saves space. Larger inputs use fixed Huffman or stored blocks.
+
+## Cancel a worker
+
+[Channels](channels.qq) counts bytes and newlines in parallel and prints results in argument order. If one file can’t be opened, only its reply is cancelled. The other jobs continue.
+
+```sh
+qq run examples/channels.qq -- README.md examples/frames.qq
+qq test -k "ancestor cancellation" std/context.qq
+```
+
+To stop a group of workers together, create `ctx=context.with_cancel(none)` and pass `ctx.clone()` to each worker. They share an atomic flag. The [context test](../std/context.qq) shows how `ctx.cancel()` wakes a worker waiting on a child. A deadline alone won’t wake `wait_cancelled()`. Check `done()` between jobs to notice either cancellation or expiry.
+
 ## Pick a smaller problem
 
 | Task | Start here |
@@ -82,8 +116,7 @@ The sample reports one error and five warnings. The pricing page links to `/lega
 | Search text recursively | [flexgrep](flexgrep/README.md) scans literal or regex patterns, reports paths with line and column numbers, and skips binary or oversized files. |
 | Count source lines | [flexloc](flexloc/README.md) counts code, comments and blanks across 30 languages with `.gitignore`, type and JSON filters. |
 | Keep a running balance | [Ledger](ledger.qq) posts double-entry transactions with decimal amounts. [Key-value store](kv_demo.qq) compacts and reopens a write-ahead log. |
-| Move work between threads | [Channels](channels.qq) counts bytes and newlines in parallel and prints results in argument order. |
-| Work with network data | [Upload](upload.qq) streams multipart fields into gzip. [TCP echo](tcp_echo.qq) has loopback and cooperative scheduling tests. |
+| Work with network data | [TCP echo](tcp_echo.qq) has loopback and cooperative scheduling tests. |
 | Use reflection | [Serialization](serde_demo.qq) encodes one record as JSON and binary. [Settings](ui_demo.qq) builds controls from its fields. |
 | Draw a UI | Try a [browser counter](web_counter.qq), [WebGPU with Canvas2D fallback](web_ui.qq), a [desktop window](window_ui.qq) or [Metal on Apple Silicon](metal_ui.qq). |
 | Check an invariant | [Sparkline](contracts.qq) bounds the output width with a precondition, postcondition and loop invariant. |

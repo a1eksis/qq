@@ -6,7 +6,7 @@ import std/iter
 import std/multipart
 import std/str
 
-/// Each part borrows the request. Return bytes only after validating the entire form.
+/// Each part borrows the request. Finish one independent gzip member only after validating the entire form.
 gzip_chunks(rq *http.Req) str.Buf!badmultipart|missing uses alloc:
  form=multipart.reader(rq.body(),rq.header("content-type"))?
  enc=gzip_enc.encoder()
@@ -21,9 +21,9 @@ gzip_chunks(rq *http.Req) str.Buf!badmultipart|missing uses alloc:
  out
 
 // Simulate a client sending a short final chunk. No socket is needed.
-_request(text str,complete bool=true) http.Req!badhttp|limit uses alloc:
+_request(text str,width uint=7,complete bool=true) http.Req!badhttp|limit uses alloc:
  body=str.buf_new()
- for piece in iter.chunks(text,7):
+ for piece in iter.chunks(text,width):
   body.push("--q\r\nContent-Disposition: form-data; name=\"chunk\"\r\n\r\n")
   body.push(piece)
   body.push("\r\n")
@@ -47,7 +47,22 @@ test "join repeated fields in upload order":
  assert(plain=="byte\0stream")
 
 test "a truncated second part rejects the entire upload":
- rq=_request("hello from qq",false)?
+ rq=_request("hello from qq",complete=false)?
  rejected=false
- _=gzip_chunks(&rq) !badmultipart { rejected=true } !_: { assert(false) }
+ _=gzip_chunks(&rq) !badmultipart {rejected=true} !_: {assert(false)}
  assert(rejected)
+
+test "retry a bounded decode after closing the upload request":
+ log=str.buf_new()
+ for i..30: log.push(f"GET /item/{i} HTTP/1.1\r\n")
+ rq=_request(log,width=256)?
+ // The encoder can use one dynamic Huffman block across all three parts.
+ compressed=gzip_chunks(&rq)?
+ rq.close()
+ out=str.buf_from("log:\n")
+ start=out.len
+ refused=false
+ gzip.decompress_into(compressed,&out,log.len-1) !bomb {refused=true} !_: trap()
+ assert(refused&&out=="log:\n")
+ gzip.decompress_into(compressed,&out,log.len)?
+ assert(out.as_str()[start..]==log.as_str())

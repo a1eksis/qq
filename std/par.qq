@@ -136,12 +136,11 @@ Shared<T>.take_last() ?T uses alloc sync:
  none
 /// Release this handle. The last handle drops the shared value.
 Shared<T>.close() uses alloc sync { if _last=take_last() {} }
-
-struct ArcLockBox<T>: rc sync.Atomic, mu sync.Mutex, val T
+struct ArcLockBox<T>: rc sync.Atomic, mu sync.Mutex, cv sync.Cond, val T
 /// Fused `Arc<Mutex<T>>` in one allocation.
 struct SharedLock<T>: p *ArcLockBox<T>
 /// Share a value for mutation under a lock. Keep the guard alive while using `as_mut()`.
-shared_lock<T>(v T) SharedLock<T> uses alloc sync: trust { b=alloc(ArcLockBox<T>.size) as *ArcLockBox<T>; b.rc=sync.atomic(1); b.mu=sync.mutex(); b.val=v; SharedLock<T>{p=b} }
+shared_lock<T>(v T) SharedLock<T> uses alloc sync: trust { b=alloc(ArcLockBox<T>.size) as *ArcLockBox<T>; b.rc=sync.atomic(1); b.mu=sync.mutex(); b.cv=sync.Cond{}; b.val=v; SharedLock<T>{p=b} }
 /// Add a handle to the same value and mutex. Cloning a closed handle panics.
 SharedLock<T>.clone() SharedLock<T> uses sync { assert((p as uint)!=0); prev=p.rc.inc(); assert(prev<0x7fff_ffff_ffff_ffff); SharedLock<T>{=p} }
 /// Lock the shared value until the returned guard closes. A closed handle panics.
@@ -153,27 +152,40 @@ SharedLock<T>.get() T uses sync:
 /// Replace the shared value under the lock and drop the old value after unlocking.
 SharedLock<T>.set(v T) uses sync:
  assert((p as uint)!=0); p.mu.lock()
- if T.has_close { old=_exchange(&p.val,v); p.mu.unlock() }
- else { p.val=v; p.mu.unlock() }
+ if T.has_close { old=_exchange(&p.val,v); p.cv.wake_all_if_live(); p.mu.unlock() }
+ else { p.val=v; p.cv.wake_all_if_live(); p.mu.unlock() }
+/// Lock the shared value for a read-only callback without waking waiters.
+SharedLock<T>.with<R>(f Fn(const *T) R uses alloc sync) R uses alloc sync:
+ assert((p as uint)!=0)
+ p.mu.lock(); out=f((&p.val) as const *T); p.mu.unlock(); out
 /// Lock the shared value, run `f(&val)` while holding the lock, unlock, and return its result.
 SharedLock<T>.with_mut<R>(f Fn(*T) R uses alloc) R uses alloc sync:
  assert((p as uint)!=0)
- p.mu.lock(); out=f(&p.val); p.mu.unlock(); out
+ p.mu.lock(); out=f(&p.val); p.cv.wake_all_if_live(); p.mu.unlock(); out
 /// Lock the shared value, run `f(&val)` while holding the lock, and unlock.
 SharedLock<T>.mutate(f Fn(*T) uses alloc) uses alloc sync:
  assert((p as uint)!=0)
- p.mu.lock(); f(&p.val); p.mu.unlock()
+ p.mu.lock(); f(&p.val); p.cv.wake_all_if_live(); p.mu.unlock()
+/// Wait while `ready` remains true. Shared mutations wake all waiters.
+SharedLock<T>.wait_while(ready Fn(const *T) bool uses alloc sync) uses alloc sync:
+ assert((p as uint)!=0)
+ p.mu.lock()
+ while (ready)((&p.val) as const *T) { p.cv.ensure(); p.cv.wait(&p.mu) }
+ p.mu.unlock()
+/// Wake all condition waiters without changing the shared value.
+SharedLock<T>.wake_all() uses sync:
+ assert((p as uint)!=0)
+ p.mu.lock(); p.cv.wake_all_if_live(); p.mu.unlock()
 /// Read the current number of handles, or zero if this handle is closed.
 SharedLock<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.load()
 /// Release this handle and take the value if it was the last reference, else none.
 SharedLock<T>.take_last() ?T uses alloc sync:
  if (p as uint)==0: return none
  bp=p; trust { p=0 as *ArcLockBox<T> }
- if bp.rc.sub(1)==1 { bp.mu.close(); out=trust { v=(bp as *ArcLockBox<mem.Uninit<T>>).val.take_live(); free(bp); v }; return out }
+ if bp.rc.sub(1)==1 { bp.cv.close(); bp.mu.close(); out=trust { v=(bp as *ArcLockBox<mem.Uninit<T>>).val.take_live(); free(bp); v }; return out }
  none
 /// Release this handle. The last handle frees the mutex and drops the value.
 SharedLock<T>.close() uses alloc sync { if _last=take_last() {} }
-
 struct OsBox<T>: rc uint, mu sync.Mutex, cv sync.Cond, state,waiters,wake_gen uint, val mem.Uninit<T>
 /// Ref-counted single-value cross-thread promise/future.
 struct OneShot<T>: p *OsBox<T>
@@ -212,7 +224,6 @@ OneShot<T>.close() uses alloc sync:
  if rem==0:
   if T.has_close&&bp.state==1: bp.val.drop_live()
   bp.cv.close(); bp.mu.close(); trust { free(bp) }
-
 struct ForJob<C>: ctx C, f fn(uint,uint,const *C)
 /// Run the callback on `[lo, hi)` with a read-only pointer to the job context.
 ForJob<C>.run(lo,hi uint) uses mem sync { (f)(lo,hi,(&ctx) as const *C) }
@@ -221,7 +232,6 @@ for_each<C>(p *sync.Pool,n uint,ctx C,f fn(uint,uint,const *C)) uses sync:
  if n==0: return
  if n==1||p.size()<=1 { (f)(0,n,(&ctx) as const *C); return }
  trust { jb=ForJob<C>{=ctx f}; sl=RangeSlot{w=&jb}; sync.par_for(p,n,_run_rwork,(&sl) as uint) }
-
 struct MapJob<T,R>: src const []T, dst []R, old []mem.Uninit<R>, f fn(T) R
 /// Compute each result and swap the old slot out before any destructor runs on the caller thread.
 MapJob<T,R>.run(lo,hi uint) uses mem sync:
@@ -475,20 +485,3 @@ test "Locked.close is idempotent and does not double-drop":
  a=trust { &lk as uint }; b=a
  trust { (a as *Locked<vec.Vec<uint>>).close() }
  trust { (b as *Locked<vec.Vec<uint>>).close() }
-
-test "SharedLock with_mut and mutate":
- sl=shared_lock(vec.new<uint>())
- sl.mutate(|v| { v.push(10); v.push(20) })
- n=sl.with_mut(|v| { v.push(30); v.len })
- tot=sl.with_mut(|v| v[0]+v[1]+v[2])
- assert(n==3&&tot==60)
- sc=scope()
- for i..4:
-  c=sl.clone(); val=100+i
-  sc.spawn(move || { val2=val; c.mutate(|v| { v.push(val2) }) })?
- sc.wait()
- assert(sl.with_mut(|v| v.len)==7)
- // Returning a fresh owned Send value from with_mut does not borrow the lock.
- snap=sl.with_mut(|v| { out=vec.with_cap<uint>(v.len); out.extend_slice(v[..]); out })
- sl.mutate(|v| { v.push(999) })
- assert(snap.len==7&&sl.with_mut(|v| v.len)==8)

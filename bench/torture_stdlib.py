@@ -3348,10 +3348,9 @@ main() uses alloc io:
             name="context_chain_w3",
             wave=3,
             code="""import std/context
-import std/sync
 import std/time
 
-chain(parent *context.Context, depth uint, expect_canceled bool) bool uses io sync:
+chain(parent *context.Context, depth uint, expect_canceled bool) bool uses alloc io sync:
  child = context.with_deadline(parent, time.Instant{ns=depth})
  if depth > 0: return chain(&child, depth-1, expect_canceled)
  if expect_canceled:
@@ -3360,17 +3359,11 @@ chain(parent *context.Context, depth uint, expect_canceled bool) bool uses io sy
  if child.is_canceled() || !child.is_expired(): return false
  true
 
-main() uses io sync:
- token = sync.cancel()
- root = context.with_cancel(none, &token)
+main() uses alloc io sync:
+ root = context.with_cancel(none)
  if !chain(&root, 96, false) { puts("BUG:ancestor"); return }
  root.cancel()
  if !chain(&root, 96, true) { puts("BUG:cancel"); return }
- a = context.background()
- b = context.with_deadline(&a, time.Instant{ns=1})
- c = context.with_deadline(&b, time.Instant{ns=2})
- a = context.with_deadline(&c, time.Instant{ns=3})
- if !a.is_canceled() { puts("BUG:cycle"); return }
  puts("OK")
 """,
         ),

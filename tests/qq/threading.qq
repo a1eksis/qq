@@ -169,3 +169,20 @@ test "user-defined SyncCell SafeCounter and ShardedLog across par.shared, par.fo
  lg.as_ref().push(12)
  _=t3.join()
  assert(lg.as_ref().sum()==42)
+
+test "SharedLock with_mut and mutate":
+ sl=par.shared_lock(vec.new<uint>())
+ sl.mutate(|v| { v.push(10); v.push(20) })
+ n=sl.with_mut(|v| { v.push(30); v.len })
+ tot=sl.with_mut(|v| v[0]+v[1]+v[2])
+ assert(n==3&&tot==60)
+ sc=par.scope()
+ for i..4:
+  c=sl.clone(); val=100+i
+  sc.spawn(move || { val2=val; c.mutate(|v| { v.push(val2) }) })?
+ sc.wait()
+ assert(sl.with_mut(|v| v.len)==7)
+ // Returning a fresh owned Send value from with_mut does not borrow the lock.
+ snap=sl.with_mut(|v| { out=vec.with_cap<uint>(v.len); out.extend_slice(v[..]); out })
+ sl.mutate(|v| { v.push(999) })
+ assert(snap.len==7&&sl.with_mut(|v| v.len)==8)

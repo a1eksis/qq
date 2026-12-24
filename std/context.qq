@@ -1,93 +1,148 @@
-/// Cooperative cancellation and monotonic deadlines.
-/// Check ctx.err()? between units of work. Parents and tokens must outlive their children.
-/// A blocking call observes cancellation only when the caller checks again.
+/// Shared cooperative cancellation and monotonic deadlines.
+/// Cloned contexts keep their state alive and can move between worker threads.
 
+import std/par
 import std/sync
 import std/time
 
-struct Context:
- _parent ?*Context
- _cancel ?*sync.Cancel
- _dl ?time.Instant
+struct _WaitHub{}
+struct _CancelLink: token par.Shared<sync.Atomic>, parent ?par.Shared<_CancelLink>
+struct _ContextState: deadline ?time.Instant, canceled ?par.Shared<sync.Atomic>, parents ?par.Shared<_CancelLink>, hub par.SharedLock<_WaitHub>
+struct Context: _state par.SharedLock<_ContextState>
 
-/// A context without a deadline or cancellation token.
-background() Context: Context{}
+_hub() par.SharedLock<_WaitHub> uses alloc sync: par.shared_lock(_WaitHub{})
 
-_child(parent ?*Context) Context:
- ctx=Context{_parent=parent}
- if p=parent: ctx._dl=p._dl
- ctx
+_new(dl ?time.Instant, canceled ?par.Shared<sync.Atomic>, parents ?par.Shared<_CancelLink>, hub par.SharedLock<_WaitHub>) Context uses alloc sync:
+ Context{_state=par.shared_lock(_ContextState{deadline=dl, canceled=canceled, parents=parents, hub=hub})}
 
-/// Use the earlier of dl and the inherited deadline.
-with_deadline(parent ?*Context,dl time.Instant) Context:
- ctx=_child(parent)
- if prev=ctx._dl: if prev.ns<=dl.ns: return ctx
- ctx._dl=dl
- ctx
+/// Create a context with no deadline or cancellation parent.
+background() Context uses alloc sync: _new(none, none, none, _hub())
 
-/// Set a timeout of d from now, preserving any earlier inherited deadline.
-with_timeout(parent ?*Context,d time.Dur) Context uses io:
- with_deadline(parent,time.now().add(d))
+/// Clone a context handle. Both handles observe the same deadline and cancellation state.
+Context.clone() Context uses sync: Context{_state=_state.clone()}
 
-/// Borrow a live signal. Use ctx.cancel() with a local token. To trigger a
-/// whole subtree while children are borrowed, pass in a caller-owned *sync.Cancel.
-with_cancel(parent ?*Context,c *sync.Cancel) Context:
- ctx=_child(parent)
- ctx._cancel=c
- ctx
+/// Use the earlier of `dl` and the inherited deadline.
+with_deadline(parent ?*Context, dl time.Instant) Context uses alloc sync:
+ if p=parent:
+  use_dl ?time.Instant=dl
+  if prev=p.deadline(): if prev.ns<dl.ns: use_dl=prev
+  hub,chain=p._state.with(|s| _parent_parts(s))
+  return _new(use_dl, none, chain, hub)
+ _new(dl, none, none, _hub())
+
+/// Set a timeout from now, preserving any earlier inherited deadline.
+with_timeout(parent ?*Context, d time.Dur) Context uses alloc io sync:
+ with_deadline(parent, time.now().add(d))
+
+/// Add a cancellation scope. Cancel it with `Context.cancel()`.
+with_cancel(parent ?*Context) Context uses alloc sync:
+ if p=parent:
+  dl=p.deadline()
+  hub,chain=p._state.with(|s| _parent_parts(s))
+  token=par.shared(sync.atomic(0))
+  return _new(dl, token, chain, hub)
+ token=par.shared(sync.atomic(0))
+ _new(none, token, none, _hub())
+
+_deep_context(parent *Context,n uint) Context uses alloc sync:
+ if n==0: return parent.clone()
+ child=with_cancel(parent)
+ _deep_context(&child,n-1)
+
+_parent_parts(s const *_ContextState) (par.SharedLock<_WaitHub>,?par.Shared<_CancelLink>) uses alloc sync:
+ chain ?par.Shared<_CancelLink>=none
+ if link=s.parents: chain=link.clone()
+ if token=s.canceled: chain=par.shared(_CancelLink{token=token.clone(),parent=chain})
+ (s.hub.clone(),chain)
+
+_cancel_parts(s const *_ContextState) (?par.Shared<sync.Atomic>,?par.Shared<_CancelLink>) uses sync:
+ token ?par.Shared<sync.Atomic>=none
+ chain ?par.Shared<_CancelLink>=none
+ if t=s.canceled: token=t.clone()
+ if link=s.parents: chain=link.clone()
+ (token,chain)
 
 /// Return the effective monotonic deadline, or none if no deadline applies.
-Context.deadline() ?time.Instant: _dl
+Context.deadline() ?time.Instant uses alloc sync:
+ _state.with(|s| s.deadline)
 
-/// Returns none without a deadline, zero once it has elapsed.
-Context.remaining() ?time.Dur uses io:
- if dl=_dl: return dl.since(time.now())
+/// Return none without a deadline, zero once it has elapsed.
+Context.remaining() ?time.Dur uses alloc io sync:
+ if dl=deadline(): return dl.since(time.now())
  none
 
-/// Trigger only this context's own token. A context without one does nothing.
-Context.cancel() uses sync:
- if c=_cancel: c.trigger()
+/// Cancel this context and wake its waiters and descendants.
+Context.cancel() uses alloc sync:
+ changed=_state.with(|s| { if token=s.canceled { token.as_ref().store(1); true } else: false })
+ if changed: _state.with(|s| s.hub.clone()).wake_all()
 
-/// Check every token. A cycle in the parent chain counts as cancellation.
-Context.is_canceled() bool uses sync:
- fast=self; slow=self
+/// Return true if this context or an ancestor has been canceled.
+Context.is_canceled() bool uses alloc sync:
+ token,chain=_state.with(|s| _cancel_parts(s))
+ if t=token: if t.as_ref().load()!=0: return true
  while true:
-  for _..2:
-   if c=fast._cancel: if c.is_canceled(): return true
-   fast=fast._parent else return false
-  slow=slow._parent else return false
-  if fast==slow: return true
+  if link=chain:
+   if link.as_ref().token.as_ref().load()!=0: return true
+   if tail=link.as_ref().parent: chain=tail.clone() else: return false
+  else: return false
  false
 
 /// Return true only if a deadline is set and has been reached.
-Context.is_expired() bool uses io:
+Context.is_expired() bool uses alloc io sync:
  if left=remaining(): return left.is_zero()
  false
 
-/// Check for cancellation of this context or an ancestor, or expiry of the deadline.
-Context.done() bool uses io sync: is_canceled()||is_expired()
+/// Check cancellation or deadline expiry.
+Context.done() bool uses alloc io sync: is_canceled()||is_expired()
 
-/// Explicit cancellation takes priority when the deadline has also elapsed.
-Context.err()!canceled|deadline uses io sync:
+/// Wait until this context or an ancestor is canceled.
+/// The condition-variable loop and shared wake hub prevent missed wakeups.
+Context.wait_cancelled() uses alloc sync:
+ hub=_state.with(|s| s.hub.clone())
+ hub.wait_while(|_| !self.is_canceled())
+
+/// Check cancellation before deadline expiry.
+Context.err()!canceled|deadline uses alloc io sync:
  !is_canceled() else canceled
  !is_expired() else deadline
 
-test "background and local cancellation":
- bg=background()
- assert(bg.deadline()==none&&bg.remaining()==none)
- bg.cancel()
- assert(!bg.done())
- bg.err() !_: assert(false)
- token=sync.cancel()
- ctx=with_cancel(&bg,&token)
- assert(!ctx.done())
- ctx.cancel(); ctx.cancel()
- assert(ctx.done()&&ctx.is_canceled()&&!ctx.is_expired())
- caught=false
- ctx.err() !canceled { caught=true } !deadline { assert(false) }
- assert(caught)
+_wait_context(c Context) uses alloc sync: c.wait_cancelled()
+_cancel_context(c Context) uses alloc sync: c.cancel()
+_shared_context_read(c par.Shared<Context>) uses alloc sync:
+ local=c.as_ref().clone()
+ assert(!local.is_canceled())
 
-test "earliest deadline and saturation":
+test "contexts support shared reads across workers":
+ ctx=background()
+ shared_ctx=par.shared(ctx.clone())
+ par.go_void(_shared_context_read,shared_ctx)?
+
+test "shared cancellation wakes a worker":
+ for _ in 0..16:
+  ctx=with_cancel(none)
+  waiter=par.go_void(_wait_context, ctx.clone())?
+  par.go_void(_cancel_context, ctx.clone())?
+  waiter.join()
+  assert(ctx.is_canceled()&&ctx.done())
+
+test "ancestor cancellation wakes a child waiter":
+ parent=with_cancel(none)
+ child=with_deadline(&parent,time.Instant{ns=0})
+ waiter=par.go_void(_wait_context,child.clone())?
+ parent.cancel()
+ waiter.join()
+ assert(child.is_canceled()&&child.is_expired())
+
+test "deep context chains retain cancellation ancestors":
+ root=with_cancel(none)
+ ctx=_deep_context(&root,256)
+ root.cancel()
+ assert(ctx.is_canceled())
+
+test "background, earliest deadline, and timeout saturation":
+ bg=background()
+ assert(bg.deadline()==none&&bg.remaining()==none&&!bg.done())
+ bg.cancel(); assert(!bg.done())
  outer=with_deadline(none,time.Instant{ns=17})
  later=with_deadline(&outer,time.Instant{ns=32})
  assert((later.deadline()??time.Instant{}).ns==17)
@@ -104,26 +159,3 @@ test "earliest deadline and saturation":
  caught=false
  now.err() !deadline { caught=true } !canceled { assert(false) }
  assert(caught)
-
-_check_tree(signal *sync.Cancel) uses io sync:
- parent=with_cancel(none,signal)
- middle=with_deadline(&parent,time.Instant{ns=0})
- middle.cancel()
- assert(!middle.is_canceled())
- own=sync.cancel()
- child=with_cancel(&middle,&own)
- assert(child.is_expired()&&!child.is_canceled())
- signal.trigger()
- assert(child.is_canceled())
- caught=false
- child.err() !canceled { caught=true } !deadline { assert(false) }
- assert(caught)
-
-test "live ancestor cancellation and inherited expiry":
- signal=sync.cancel()
- _check_tree(&signal)
-
-test "a parent cycle terminates":
- ctx=background()
- ctx=with_deadline(&ctx,time.Instant{ns=5})
- assert(ctx.is_canceled())

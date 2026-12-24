@@ -1,6 +1,16 @@
 import std/http
 import std/str
 
+_bucket_stats(req const *http.Req) (uint, uint):
+ max_chain = 0; non_empty = 0
+ for b..64:
+  idx = req.hdr_buckets[b]
+  if idx != 0:
+   non_empty++; clen = 0
+   while idx != 0 { clen++; idx = req.headers[idx - 1].next }
+   if clen > max_chain: max_chain = clen
+ (non_empty, max_chain)
+
 test "repeated header lookup stays bounded with a full field section":
  raw = str.buf_from("GET / HTTP/1.1\r\nHost: h\r\n")
  for i..252: raw.push(f"X-H{i}: v\r\n")
@@ -10,3 +20,32 @@ test "repeated header lookup stays bounded with a full field section":
  total = 0
  for _..512: total += (req.header("X-LAST") ?? "").len
  assert(total == 512 * 5)
+
+test "mod-64 congruent header names distribute across buckets via SipHash":
+ sb = str.buf_from("GET / HTTP/1.1\r\nHost: example.com\r\n")
+ for i..250:
+  name byte[8]
+  for b..8: name[b] = if ((i >> b) & 1) != 0: 'p' else: '0'
+  sb.push(name[..] as str); sb.push(": v"); sb.push_u64(i); sb.push("\r\n")
+ sb.push("\r\n")
+ req = http.parse_req_buf(sb, 0)?
+ non_empty, max_chain = _bucket_stats(&req)
+ assert(req.headers.len == 251 && non_empty >= 40 && max_chain <= 20)
+ assert((req.header("00000000") ?? "") == "v0")
+ assert((req.header("PPPPPPP0") ?? "") == "v127")
+ assert((req.header("0p0p0p0p") ?? "") == "v170")
+
+test "long (>64-byte) mod-64 congruent header names also distribute and match case-insensitively":
+ sb = str.buf_from("GET / HTTP/1.1\r\nHost: example.com\r\n")
+ pfx = str.repeat("x-", 32)
+ for i..128:
+  name byte[8]
+  for b..8: name[b] = if ((i >> b) & 1) != 0: 'p' else: '0'
+  sb.push(pfx.as_str()); sb.push(name[..] as str); sb.push(": w"); sb.push_u64(i); sb.push("\r\n")
+ sb.push("\r\n")
+ req = http.parse_req_buf(sb, 0)?
+ non_empty, max_chain = _bucket_stats(&req)
+ assert(req.headers.len == 129 && non_empty >= 30 && max_chain <= 16)
+ q = str.buf_from(str.repeat("X-", 32).as_str())
+ q.push("0P0P0P00")
+ assert((req.header(q.as_str()) ?? "") == "w42")

@@ -27,12 +27,21 @@ struct Server: ln net.TcpListener
 /// Persistent buffered HTTP/1.1 TCP connection preserving pipelined/leftover bytes across requests.
 struct Conn: stream net.TcpStream, rbuf str.Buf, keep_alive bool
 
+_sip_round(v0,v1,v2,v3 *uint):
+ a=*v0+*v1; b=(*v1<<13)|(*v1>>51); b^=a; a=(a<<32)|(a>>32); c=*v2+*v3; d=(*v3<<16)|(*v3>>48); d^=c
+ a+=d; d=(d<<21)|(d>>43); d^=a; c+=b; b=(b<<17)|(b>>47); b^=c; c=(c<<32)|(c>>32)
+ *v0=a; *v1=b; *v2=c; *v3=d
+
 _hdr_hash(seed uint,k str) uint:
- h=seed^0x9e37_79b9_7f4a_7c15
- for c in k:
-  x=if 'A'<=c<='Z': (c+32) as uint else: c as uint
-  h=(h^x)*0x1000_0000_01b3
- h
+ k1=seed^0x646f_7261_6e64_6f6d
+ if k.len<=64 { buf byte[64]; for i..k.len { c=k[i]; buf[i]=if 'A'<=c<='Z': c+32 else: c }; return map.siphash13(seed,k1,buf[..k.len] as str) }
+ v0=seed^0x736f_6d65_7073_6575; v1=k1^0x646f_7261_6e64_6f6d; v2=seed^0x6c79_6765_6e65_7261; v3=k1^0x7465_6462_7974_6573
+ i=0; n=k.len
+ while i<=n:
+  m=if n-i>=8: 0 else: (n&0xff)<<56; lim=if n-i>=8: 8 else: n-i
+  for j..lim { c=k[i+j]; x=if 'A'<=c<='Z': (c+32) as uint else: c as uint; m|=x<<(j<<3) }
+  v3^=m; _sip_round(&v0,&v1,&v2,&v3); v0^=m; if n-i<8 { break }; i+=8
+ v2^=0xff; for _..3 { _sip_round(&v0,&v1,&v2,&v3) }; v0^v1^v2^v3
 
 _index_headers(raw *str.Buf, hs *vec.Vec<Header>, buckets []uint, seed uint):
  i=hs.len; s=raw.as_str()

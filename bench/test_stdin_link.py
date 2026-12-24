@@ -187,6 +187,9 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
         "  b = str.buf_new(); b.push(\"stale\")\n"
         "  n = io.read_stdin_into(&b, 64) !read: return 1\n"
         "  io.print(f\"a={a.as_str()}|n={n}|b={b.as_str()}\")\n"
+        " elif mode == \"limit\":\n"
+        "  b = io.read_stdin_limit(5) !limit { io.print(\"limit:\"); io.print(io.read_stdin() !read: return 1); return 3 } !read: return 1\n"
+        "  io.print(b)\n"
         " elif mode == \"lines\":\n"
         "  idx = 0\n"
         "  while true:\n"
@@ -223,6 +226,11 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
 
         p = run([*cmd_prefix, "cap"], tmp, env, stdin_bytes=b"abcdefg")
         assert p.stdout == b"a=abcde|n=2|b=fg", (label, p.stdout)
+
+        p = run([*cmd_prefix, "limit"], tmp, env, stdin_bytes=b"abcde")
+        assert p.stdout == b"abcde", (label, p.stdout)
+        p = run([*cmd_prefix, "limit"], tmp, env, stdin_bytes=b"abcdefg", expect=3)
+        assert p.stdout == b"limit:g", (label, p.stdout)
 
         p = run([*cmd_prefix, "lines"], tmp, env, stdin_bytes=b"alpha\nbeta\r\n\ngamma")
         assert p.stdout == b"0:alpha\n1:beta\n2:\n3:gamma\n", (label, p.stdout)

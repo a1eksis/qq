@@ -67,11 +67,20 @@ pkg fill_fd(fd uint, out *str.Buf, max_bytes uint) uint!read uses io alloc:
    out.push(tmp[..n] as str)
  out.len
 
-/// Returns up to `max_bytes` bytes from stdin. Excess bytes remain available for the next read.
+/// Returns up to `max_bytes` bytes from stdin. Excess bytes remain available. Use `read_stdin_limit` to reject a longer input.
 read_stdin(max_bytes uint = 64 * 1024 * 1024) str.Buf!read uses io alloc:
  b = str.buf_new()
  _ = read_stdin_into(&b, max_bytes)?
  b
+
+/// Reads stdin to EOF. If input exceeds `max_bytes`, consumes one extra byte and fails with `limit`.
+read_stdin_limit(max_bytes uint) str.Buf!read|limit uses io alloc:
+ b=str.buf_new();read_limit_fd(0,max_bytes,&b)?;b
+
+pkg read_limit_fd(fd,max_bytes uint,out *str.Buf)!read|limit uses io alloc:
+ if fill_fd(fd,out,max_bytes)?==max_bytes:
+  probe byte[1]
+  if read_bytes_fd(fd,probe[..])?>0: fail limit
 
 /// Reads through LF or CRLF and strips it. At `max_bytes` returns the prefix and leaves the rest unread. EOF or a zero limit returns `none` before any bytes.
 /// For repeated lines, use `r=bufio.reader_stdin()` and `r.read_line()` to buffer reads and detect oversized lines.

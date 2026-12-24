@@ -341,6 +341,12 @@ _check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = ""
 
 pkg build_req(method, host str, port uint, path, eh, body str, raw_order bool, def_port uint,
  keep_alive bool = false) str.Buf!badhttp uses alloc:
+ rb, _ = prepare_req(none, method, host, port, path, eh, body, raw_order, keep_alive, def_port)?
+ rb
+
+// A nonzero count selects the bytes in buf. Otherwise the returned buffer owns the request.
+pkg prepare_req(buf ?[]byte, method, host str, port uint, path, eh, body str,
+ raw_order, keep_alive bool, def_port uint = 80) (str.Buf, uint)!badhttp uses alloc:
  0 < port <= 65535 && 0 < method.len <= _MAX_HDR else badhttp
  0 < host.len <= _MAX_HDR && 0 < path.len <= _MAX_HDR else badhttp
  (http_wire.token(method, 0, method.len) ?? 0) == method.len else badhttp
@@ -348,6 +354,10 @@ pkg build_req(method, host str, port uint, path, eh, body str, raw_order bool, d
  http_host.endpoint(host) && (!connect || body.len == 0) else badhttp
  authority, tgt_dp = http_host.target_info(method, path) else badhttp
  want_len = body.len > 0 || method in "POST", "PUT", "PATCH"
+ if dst = buf:
+  room = dst.len; room min= _MAX_HDR
+  if !raw_order && !want_len && eh.len == 0 && method.len + path.len + host.len + authority.len + 128 <= room:
+   return (str.buf_new(), http_wire.put_small_req(dst, method, host, port, path, authority, def_port, keep_alive))
  hf = _check_extra_hdrs(eh, if raw_order: 2 else: 1, body.len, want_len, authority, connect, tgt_dp)
  if hf == 0: fail badhttp
  rb = str.buf_with_cap(128 + path.len + eh.len + (if body.len > 65536: 0 else: body.len))
@@ -363,12 +373,7 @@ pkg build_req(method, host str, port uint, path, eh, body str, raw_order bool, d
  rb.push("\r\n")
  rb.len <= _MAX_HDR else badhttp
  if body.len > 0: rb.push(body)
- rb
-
-pkg write_request(c *net.TcpStream, alive *bool, request str, dl uint) uint!net:
- if !*alive || !c.open || c.fd < 0: fail net
- n = c.write_str_deadline(request, dl) !net { *alive = false; fail net }
- n
+ (rb, 0)
 
 pkg resp_prefix(status uint, extra_hdrs, body str, status_s str,
  keep_alive bool = false) str.Buf!badhttp uses alloc:

@@ -102,18 +102,28 @@ verify_accept(client_key, server_accept str) bool uses alloc:
 
 /// Fast in-place RFC 6455 §5.3 XOR masking (8 bytes/iter via LE u64 words).
 mask_bytes(buf []byte, mask byte[4]):
- m0 = mask[0]; m1 = mask[1]; m2 = mask[2]; m3 = mask[3]
- if (m0 | m1 | m2 | m3) == 0: return
- m32 = (m0 as uint) | ((m1 as uint) << 8) | ((m2 as uint) << 16) | ((m3 as uint) << 24)
- m64 = m32 | (m32 << 32)
  n = buf.len
- i uint = 0
- while n - i >= 8:
-  bytes.write_u64_le(buf, i, bytes.read_u64_le(buf, i) ^ m64)
-  i += 8
- while i < n:
-  buf[i] ^= mask[i & 3]
-  i++
+ if n < 8:
+  for i..n: buf[i] ^= mask[i & 3]
+  return
+ m32 = bytes.read_u32_le(mask, 0)
+ if m32 == 0: return
+ m64 = m32 | (m32 << 32)
+ _mask_words(buf, m64)
+
+_mask_words(buf []byte, m64 uint):
+ for k..(buf.len / 8):
+  i = k * 8
+  // This guard lets direct backends combine the checked byte accesses into word operations.
+  if i > buf.len || buf.len - i < 8: break
+  v = ((buf[i] as uint)|((buf[i+1] as uint)<<8)|((buf[i+2] as uint)<<16)|((buf[i+3] as uint)<<24)|((buf[i+4] as uint)<<32)|((buf[i+5] as uint)<<40)|((buf[i+6] as uint)<<48)|((buf[i+7] as uint)<<56)) ^ m64
+  buf[i] = v as byte; buf[i + 1] = (v >> 8) as byte; buf[i + 2] = (v >> 16) as byte; buf[i + 3] = (v >> 24) as byte
+  buf[i + 4] = (v >> 32) as byte; buf[i + 5] = (v >> 40) as byte; buf[i + 6] = (v >> 48) as byte; buf[i + 7] = (v >> 56) as byte
+ rem = buf.len & 7
+ if rem != 0:
+  // Keep the low bytes of the last word unchanged where it overlaps the previous word.
+  i = buf.len - 8
+  bytes.write_u64_le(buf, i, bytes.read_u64_le(buf, i) ^ (m64 << ((8 - rem) * 8)))
 
 /// Encodes a valid RFC 6455 frame into `out` (supports 7-bit, 16-bit, and 64-bit lengths).
 /// Appends nothing for an invalid opcode, control frame, close payload, or text payload.
@@ -298,6 +308,12 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
   assert(_rt_frame(true, OP_BIN, plen, false, z))
   assert(_rt_frame(true, OP_TEXT, plen, true, m))
  assert(_rt_frame(false, OP_CONT, 37, true, m))
+ // A round trip alone cannot detect the same mask offset error in both directions.
+ for size in 8..24:
+  wire = str.repeat("x", size + 2)
+  mask_bytes(wire[1..size + 1], m)
+  assert(wire[0] == 'x' && wire[size + 1] == 'x')
+  for i..size: assert(wire[i + 1] == ('x' ^ m[i & 3]))
  // RFC 6455 §5.7 exact masked "Hello" wire vector: 81 85 37 fa 21 3d 7f 9f 4d 51 58.
  rfc_hello byte[11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
  wh = str.buf_new()

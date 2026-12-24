@@ -228,7 +228,7 @@ test "http/1.1 keep-alive reuse, chunked, pipelining, connection close, and idle
  sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
  total = 0; args uint[2] = [(&sv) as uint, (&total) as uint]
  th = sync.spawn(_ka_srv_fn, (&args[0]) as uint) !_: trap()
- // Conn 1: 4 requests over 1 TCP connection (GET, POST, chunked keep-alive, GET close).
+ // Conn 1: mix sequential requests and an idempotent pipeline on one TCP connection.
  cli = http.connect_keepalive("127.0.0.1", port, 5000)?; assert(cli.is_open())
  r1 = cli.get("127.0.0.1", port, "/one", 1024, true, 5000)?
  assert(r1.status == 200 && r1.body() == "GET /one" && r1.should_keep_alive() && cli.is_open())
@@ -236,34 +236,37 @@ test "http/1.1 keep-alive reuse, chunked, pipelining, connection close, and idle
  assert(r2.status == 200 && r2.body() == "POST /two:hello" && cli.is_open())
  rch = cli.get("127.0.0.1", port, "/ch", 1024, true, 5000)?
  assert(rch.status == 200 && rch.body() == "ch-ok" && rch.should_keep_alive() && cli.is_open())
+ n = cli.write_request("GET", "x", 80, "/first", "", "", 5000)?
+ assert(n == "GET /first HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n".len)
+ _ = cli.write_request("PUT", "x", 80, "/second", "X-Id: 2", "data", 5000)?
+ first = cli.read_resp(1024)?; second = cli.read_resp(1024)?
+ assert(first.body() == "GET /first" && second.body() == "PUT /second:data" && cli.is_open())
  r3 = cli.get("127.0.0.1", port, "/last", 1024, false, 5000)?
  assert(r3.status == 200 && r3.body() == "GET /last" && !r3.should_keep_alive() && !cli.is_open())
+ // Connection: close takes precedence over an invalid timeout for both client methods.
+ closed = false
+ _ = cli.write_request("GET", "x", 80, "/", "", "", 0) !net { closed = true; 0 } !_ { trap() }
+ assert(closed)
+ closed = false
+ _ = cli.request("GET", "x", 80, "/", "", "", 0, true, 0) !net { closed = true; http.Resp{} } !_ { trap() }
+ assert(closed)
  cli.close()
  // Conn 2: silent peer triggers clean idle timeout.
  silent = net.connect_timeout("127.0.0.1", port, 5000, false)?
- // Conn 3: pipeline two GETs, then send chunked POST and HTTP/1.0 keep-alive sequentially.
+ // Conn 3: coalesce a GET, fixed-length PUT, chunked PUT and HTTP/1.0 keep-alive GET in one write.
  raw = net.connect_timeout("127.0.0.1", port, 5000, false)?
+ pb = str.buf_from("GET /p1 HTTP/1.1\r\nHost: x\r\n\r\n")
+ pb.push("PUT /p2 HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok")
+ pb.push("PUT /p3 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+ pb.push("GET /p4 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+ _ = raw.write_str(pb.as_str())?
  rc = http.conn_new(raw)
- _ = rc.write_request("GET", "x", 80, "/p1", "", "", 5000)?
- _ = rc.write_request("GET", "x", 80, "/p2", "", "", 5000)?
  rp1 = rc.read_resp(1024, false, 5000)?; rp2 = rc.read_resp(1024, false, 5000)?
- pb = str.buf_from("POST /p3 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
- _ = rc.write_raw(pb.as_str(), 5000)?
- rp3 = rc.read_resp(1024, false, 5000)?
- _ = rc.write_raw("GET /p4 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", 5000)?
- rp4 = rc.read_resp(1024, false, 5000)?
- assert(rp1.body() == "/p1" && rp2.body() == "/p2" && rp3.body() == "/p3=abc" && rp4.body() == "/p4")
+ rp3 = rc.read_resp(1024, false, 5000)?; rp4 = rc.read_resp(1024, false, 5000)?
+ assert(rp1.body() == "/p1" && rp2.body() == "/p2=ok" && rp3.body() == "/p3=abc" && rp4.body() == "/p4")
  assert(rp1.should_keep_alive() && rp2.should_keep_alive() && rp3.should_keep_alive() && rp4.should_keep_alive())
  rc.close(); silent.close(); th.close()
- dead = http.conn_new(net.TcpStream{})
- closed_net = false
- _ = dead.request("GET", "x", 80, "/", "", "", 0, true, 0) !net { closed_net = true; http.Resp{} } !badhttp { http.Resp{} } !limit { http.Resp{} }
- assert(closed_net)
- closed_net = false
- _ = dead.write_request("GET", "x", 80, "/", "", "", 0) !net { closed_net = true; 0 } !badhttp { 0 }
- assert(closed_net)
- dead.close()
- assert(total == 1144)
+ assert(total == 1146)
 
 test "http/1.1 keep-alive pipelining edge cases (1xx, 204/304/205, HEAD, close-delim, split)":
  sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?

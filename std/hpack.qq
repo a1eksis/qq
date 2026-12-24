@@ -190,38 +190,38 @@ DynTable._compact() uses alloc:
   entries.set(i,h); i++; j++
  entries.truncate(n); head=0; pool.close(); pool=np
 
-DynTable._evict(target uint) uses alloc:
+DynTable._evict(target uint,pending bool=false) uses alloc:
  while size>target&&head<entries.len:
   h=entries[head]; es=h.nlen+h.vlen+32
   size=if size>es: size-es else: 0
   head++
+ if pending: return
  lim=if hard_max>(_U64_MAX-1024)/2: _U64_MAX else: hard_max*2+1024
  if head==entries.len { entries.clear(); pool.clear(); head=0; size=0 }
  elif (head>64&&head>=entries.len-head)||pool.len>lim: _compact()
 
 /// Evicts entries to meet the byte limit, returning false if it exceeds `hard_max`.
-DynTable.set_max(m uint) bool uses alloc:
+DynTable.set_max(m uint) bool uses alloc: _set_max(m,false)
+DynTable._set_max(m uint,pending bool) bool uses alloc:
  if m>hard_max: return false
- max_size=m; _evict(m); true
+ max_size=m; _evict(m,pending); true
 
 /// Copies a header into the table, clearing the table if the entry alone exceeds the limit.
-DynTable.add(name,val str) uses alloc:
- if name.len>_U64_MAX-32||val.len>_U64_MAX-32-name.len { _evict(0); return }
+DynTable.add(name,val str) uses alloc: _add(name,val,false)
+DynTable._add(name,val str,pending bool) uses alloc:
+ if name.len>_U64_MAX-32||val.len>_U64_MAX-32-name.len { _evict(0,pending); return }
  es=name.len+val.len+32
- if es>max_size { _evict(0); return }
- _evict(max_size-es)
+ if es>max_size { _evict(0,pending); return }
+ _evict(max_size-es,pending)
  no=pool.len; pool.push(name); vo=pool.len; pool.push(val)
  entries.push(Hdr{noff=no nlen=name.len voff=vo vlen=val.len})
  size+=es
 
 /// Returns offsets into the current pool, counting from 1 for the newest entry.
-DynTable.get(di uint) ?Hdr:
- if head>entries.len: return none
- live=entries.len-head
- if di<1||di>live: return none
- idx=entries.len-di
- if idx>=entries.len: return none
- entries[idx]
+DynTable.get(di uint) ?Hdr: entries[_index(di)?]
+DynTable._index(di uint) ?uint:
+ if di==0||di>entries.len||entries.len-di<head: return none
+ entries.len-di
 
 /// Releases the entries and pool and resets both size limits to zero.
 DynTable.close() uses alloc { entries.close(); pool.close(); head=0; size=0; max_size=0; hard_max=0 }
@@ -310,13 +310,13 @@ _push_name(dt *DynTable,idx uint,out *str.Buf,rem uint) ?uint uses alloc:
  if idx==0: return none
  pool=_st_blob(); o=0; nl=0
  if idx<=61 { o=_ST_END[idx-1] as uint; nl=(_ST_END[idx] as uint)-o-_vlen(idx) }
- else { h=dt.get(idx-61)?; pool=dt.pool.as_str(); o=h.noff; nl=h.nlen }
+ else { h=dt.entries[dt._index(idx-61)?]; pool=dt.pool.as_str(); o=h.noff; nl=h.nlen }
  if nl>rem: return none
  if nl>0: out.push(pool[o..o+nl])
  nl
 
 _dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs *vec.Vec<Hdr>) bool uses alloc:
- dt=original; staged=DynTable{}; changed=false
+ dt=original; staged=DynTable{}; copied=false
  pos=0; cnt=0; updates=0; base=out.len; stb=_st_blob(); tmp byte[80]
  while pos<data.len:
   b=data[pos]
@@ -330,17 +330,15 @@ _dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Bu
     vl=if idx<=16: _ST_VAL[idx] as uint else: 0
     out.push(stb[o..hi]); hdrs.push(Hdr{no n-vl no+n-vl vl}); cnt++; continue
    if idx<127: pos++ else: idx=dec_int(data,&pos,7) else return false
-   h=dt.get(idx-61) else return false
+   i=dt._index(idx-61) else return false; h=dt.entries[i]
    n=h.nlen+h.vlen; no=out.len
    if n>max_bytes-(no-base): return false
    if n>0: out.push(dt.pool.as_str()[h.noff..h.noff+n])
    hdrs.push(Hdr{no h.nlen no+h.nlen h.vlen}); cnt++; continue
-  // Only size updates and literals with incremental indexing change the table.
-  if b>=0x20&&!changed { _copy_dt(&staged,original); dt=&staged; changed=true }
   if (b&0xe0)==0x20:
    if cnt!=0||updates==2: return false
    ns=dec_int(data,&pos,5) else return false
-   if !dt.set_max(ns): return false
+   if !dt._set_max(ns,true): return false
    updates++; continue
   if cnt>=max_hdrs: return false
   inc=(b&0xc0)==0x40; pb=if inc: 6 else: 4
@@ -352,25 +350,27 @@ _dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Bu
   vo=no+nl
   if !_dec_str(data,&pos,out,rem-nl,&tmp): return false
   h=Hdr{no nl vo out.len-vo}
-  if inc { ps=out.as_str(); dt.add(ps[no..vo],ps[vo..out.len]) }
+  if inc:
+   // Stage only if an unfinished block would relocate the old storage.
+   if !copied&&pos<data.len&&(dt.entries.len==dt.entries.cap||out.len-no>dt.pool.cap-dt.pool.len):
+    staged=DynTable{head=original.head size=original.size max_size=original.max_size hard_max=original.hard_max}
+    staged.entries.extend_slice(original.entries[..]); staged.pool.push(original.pool.as_str())
+    dt=&staged; copied=true
+   ps=out.as_str(); dt._add(ps[no..vo],ps[vo..out.len],!copied&&pos<data.len)
   hdrs.push(h); cnt++
- if changed { original.close(); *original=staged }
+ if copied { original.close(); *original=staged }
  true
-
-_copy_dt(dst,src *DynTable) uses alloc:
- if src.head<src.entries.len:
-  cut=src.entries[src.head].noff
-  dst.pool.push(src.pool.as_str()[cut..])
-  dst.entries.extend_slice(src.entries[src.head..])
-  if cut>0:
-   for i..dst.entries.len { dst.entries[i].noff-=cut; dst.entries[i].voff-=cut }
- dst.size=src.size; dst.max_size=src.max_size; dst.hard_max=src.hard_max
 
 /// Decodes at most `max_bytes` bytes of header names and values.
 /// A malformed block rolls back outputs and leaves `dt` unchanged.
 decode_block_dyn_lim(dt *DynTable,data str,max_hdrs,max_bytes uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
  sb=out_buf.len; sh=out_hdrs.len
- if !_dec_block_inner(dt,data,max_hdrs,max_bytes,out_buf,out_hdrs) { out_buf.truncate(sb); out_hdrs.truncate(sh); fail badhpack }
+ // Append only during decoding. Defer compaction so a failed block can restore the old prefix.
+ ne=dt.entries.len; np=dt.pool.len; head=dt.head; size=dt.size; limit=dt.max_size
+ if !_dec_block_inner(dt,data,max_hdrs,max_bytes,out_buf,out_hdrs):
+  dt.entries.truncate(ne); dt.pool.truncate(np); dt.head=head; dt.size=size; dt.max_size=limit
+  out_buf.truncate(sb); out_hdrs.truncate(sh); fail badhpack
+ if dt.head!=head: dt._evict(dt.max_size)
 
 /// Decodes an HPACK header block against `dt` (default 64 KiB decoded byte budget).
 decode_block_dyn(dt *DynTable,data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:

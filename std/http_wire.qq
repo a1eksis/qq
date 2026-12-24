@@ -1,5 +1,5 @@
 /// Checked HTTP/1.1 lexical primitives and internal wire/HTTPS helpers. End offsets are exclusive.
-import std/net; import std/os; import std/str
+import std/bytes; import std/net; import std/os; import std/str
 
 const _S20 = 0x2020_2020_2020_2020; const _S21 = 0x2121_2121_2121_2121; const _S01 = 0x0101_0101_0101_0101; const _S80 = 0x8080_8080_8080_8080
 // HTTP token characters, one bit per byte value.
@@ -90,18 +90,14 @@ value_end(s str,i,end uint) ?uint:
   break
  i
 
-pkg put(dst []byte,o uint,s str) uint:
- n=s.len
- if o<=dst.len&&n<=dst.len-o:
-  d=dst[o..o+n]; i=0
-  if d.len==n:
-   while n-i>=8:
-    d[i]=s[i]; d[i+1]=s[i+1]; d[i+2]=s[i+2]; d[i+3]=s[i+3]
-    d[i+4]=s[i+4]; d[i+5]=s[i+5]; d[i+6]=s[i+6]; d[i+7]=s[i+7]; i+=8
-   while i<n { d[i]=s[i]; i++ }
- o+n
+pkg put(dst []byte, o uint, s str) uint:
+ _ = bytes.copy_slice(dst[o..o + s.len], s)
+ o + s.len
 
-pkg put_u64(dst []byte,o,v uint) uint { db byte[20]; put(dst,o,str.fmt_u64(v,db[..])) }
+pkg put_u64(dst []byte,o,v uint) uint:
+ end = o + str.digits10(v)
+ _ = str.fmt_u64(v, dst[o..end])
+ end
 pkg push_extra(b *str.Buf,eh str) uses alloc:
  if eh.len==0: return
  b.push(eh)
@@ -143,16 +139,20 @@ pkg write_resp_small(c *net.TcpStream,status uint,status_s,ct,body str,no_body b
  if body.len>0 { o=put(sbuf[..],o,body) }
  _=c.write_str_deadline(sbuf[..o] as str,dl)?
 
-pkg put_small_req(dst []byte, method, host str, port uint, path str) ?uint:
- if port == 0 || port > 65535 || (token(method, 0, method.len) ?? 0) != method.len: return none
- if !clean(path, true): return none
- o = put(dst, 0, method); o = put(dst, o, " ")
+// prepare_req validates all fields and checks that the complete request fits.
+pkg put_small_req(dst []byte, method, host str, port uint, path, authority str, def_port uint, keep bool) uint:
+ o = 0
+ if method == "GET": o = put(dst, 0, "GET ")
+ elif method == "HEAD": o = put(dst, 0, "HEAD ")
+ else { o = put(dst, 0, method); dst[o] = ' '; o++ }
  o = put(dst, o, path); o = put(dst, o, " HTTP/1.1\r\nHost: ")
- if str.contains(host, ":") && host[0] != '[':
-  o = put(dst, o, "["); o = put(dst, o, host); o = put(dst, o, "]")
- else: o = put(dst, o, host)
- if port != 80 { o = put(dst, o, ":"); o = put_u64(dst, o, port) }
- put(dst, o, "\r\nConnection: close\r\n\r\n")
+ if authority.len > 0: o = put(dst, o, authority)
+ else:
+  if host[0] != '[' && str.index_of_byte(host, ':') != none:
+   dst[o] = '['; o = put(dst, o + 1, host); dst[o] = ']'; o++
+  else: o = put(dst, o, host)
+  if port != def_port { dst[o] = ':'; o = put_u64(dst, o + 1, port) }
+ put(dst, o, if keep: "\r\nConnection: keep-alive\r\n\r\n" else: "\r\nConnection: close\r\n\r\n")
 
 _version_part(s str,pos *uint) ?uint:
  i=*pos

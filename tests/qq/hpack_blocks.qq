@@ -19,3 +19,24 @@ test "Indexed HPACK reads preserve offsets after eviction, even before a later u
  assert(bad && dt.max_size == 68 && dt.size == 68 && out == "c3b2c4c4" && hs.len == 4)
  hpack.decode_block_dyn(&dt, "\xbf", 1, &out, &hs)?
  assert(out == "c3b2c4c4c3")
+
+test "HPACK rolls back insertions across storage growth and a header limit":
+ dt = hpack.dyn_table(128)
+ dt.add("a", "1"); dt.add("b", "2"); dt.add("c", "3"); dt.add("d", "4")
+ last = dt.get(1) else trap()
+ out = str.buf_new(); hs = vec.new<hpack.Hdr>()
+ hpack.decode_block_dyn(&dt, "\xbe", 1, &out, &hs)?
+ // Reuse d, then c. The second literal evicts every older entry.
+ block = str.buf_new(); value = str.repeat("x", 90)
+ hpack.enc_lit_inc(&block, 62, "", "5")
+ hpack.enc_lit_inc(&block, 64, "", value.as_str())
+ hpack.enc_indexed(&block, 62)
+ limited = false
+ hpack.decode_block_dyn(&dt, block.as_str(), 2, &out, &hs) !badhpack: limited = true
+ assert(limited && out == "d4" && hs.len == 1 && dt.size == 102)
+ assert(hpack.hdr_val(dt.pool.as_str(), last) == "4")
+ hpack.decode_block_dyn(&dt, "\xbe\xbf\xc0", 3, &out, &hs)?
+ assert(out == "d4d4c3b2")
+ hpack.decode_block_dyn(&dt, block.as_str(), 3, &out, &hs)?
+ assert(dt.size == 123 && dt.get(2) == none && hpack.hdr_name(out.as_str(), hs[6]) == "c")
+ assert(hpack.hdr_val(out.as_str(), hs[6]) == value.as_str())

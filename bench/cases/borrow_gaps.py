@@ -487,7 +487,7 @@ f2() !badhttp|limit uses alloc io { r = http.parse_req_buf(str.buf_from("GET /a 
 f3() !badhttp|limit uses alloc io { r1 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w = Wrap{r=r1}; m = w.r.method(); r2 = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w.r = r2; puts(m) }
 f4(p *http.Req) uses alloc io { m = p.method(); p.close(); puts(m) }
 f5() !io uses alloc io { d = fs.list_dir(".")?; nm = d.name(0); d.close(); puts(nm) }
-f6() !open|read uses alloc io { l = fs.read_lines("Cargo.toml")?; ln = l.get(0); l.close(); puts(ln) }
+f6() !open|read|limit uses alloc io { l = fs.read_lines("Cargo.toml")?; ln = l.get(0); l.close(); puts(ln) }
 f7() uses alloc io { x = Box{b=str.buf_from("hi") s="a" os="b" sp=Span{t="c"}}; v = x.os; sp = x.sp; x.close(); if v != none: puts(sp.t) }
 f8() uses alloc io { a = mem.arena_new(64); s = a.dup("hello") ?? ""; a = mem.arena_new(64); puts(s) }
 """, min_count=10, selfhost_strict=True),

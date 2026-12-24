@@ -1,0 +1,29 @@
+import std/fs
+import std/str
+
+struct _Case: data str, lines uint
+
+test "read_lines byte and line caps preserve exact line boundaries":
+ f,p=fs.temp_file_new("qq_line_caps_")?
+ f.close(); defer _=fs.remove(p)
+ for c in [
+  _Case{"" 0}, _Case{"\n" 1}, _Case{"\r\n" 1},
+  _Case{"a\n" 1}, _Case{"a\r\nb" 2}, _Case{"a\n\n" 2},
+  _Case{"a\nb\nc" 3}, _Case{"x\r" 1}
+ ]:
+  fs.write_all(p,c.data)?
+  full=fs.read_lines(p)?; assert(full.len()==c.lines)
+  exact=fs.read_lines(p,c.data.len,c.lines)?
+  assert(exact.len()==c.lines)
+  for i..c.lines: assert(exact.get(i)==full.get(i))
+  if c.data.len>0:
+   limited=false
+   _=fs.read_lines(p,c.data.len-1,c.lines) !limit { limited=true; fs.Lines{} } !_ { assert(false); fs.Lines{} }
+   assert(limited)
+  if c.lines>0:
+   limited=false
+   _=fs.read_lines(p,c.data.len,c.lines-1) !limit { limited=true; fs.Lines{} } !_ { assert(false); fs.Lines{} }
+   assert(limited)
+ fs.write_all(p,"a\r\nb\r")?
+ lines=fs.read_lines(p,5,2)?
+ assert(lines.get(0)=="a"&&lines.get(1)=="b\r")

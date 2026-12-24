@@ -1,0 +1,210 @@
+import std/fs.*
+import std/str
+
+test "fs read, write, File, atomic, temp, and walk_dir":
+ td=temp_dir_new("qq_fs_test_")?
+ root=td.as_str()
+ pb=f"{root}/f.txt"
+ p=pb.as_str()
+ write_all(p,"hello world 123")?
+ assert(exists(p)&&is_file(p)&&size(p)?==15)
+ if true:
+  rw=open_rw(p)?;assert(rw.size()?==15);rw.write_all("H")?
+ missing_rw=false;_rw=open_rw(f"{root}/absent".as_str()) !open {missing_rw=true;File{fd=-1}};assert(missing_rw&&!exists(f"{root}/absent".as_str()))
+ write_all(p,"hello world 123")?
+ append_all(p,"!")?
+ b=read_buf(p)?
+ assert(b.as_str()=="hello world 123!")
+ got=read_all(p)?; assert(got.as_str()=="hello world 123!")
+ rp=real_path(p)?; assert(rp.len>0); rp.push("/x"); assert(str.ends_with(rp.as_str(),"/x"))
+ // Streaming reads and writes, including a rejected handle.
+ if true:
+  fp=create(p)?
+  assert(fp.write("ab")?==2)
+  fp.write_all("cdef")?
+  assert(fp.size()?==6)
+ fneg=File{fd=-1}
+ failed=false
+ _=fneg.read_buf() !read { failed=true; str.buf_new() }
+ assert(failed)
+ fa=open_append(p)?
+ fa.write_all("!")?
+ fr=open(p)?
+ buf byte[16]
+ n=fr.read_into(buf[..])?
+ assert(n==7&&(buf[..7] as str)=="abcdef!")
+ assert(fr.read(buf[..])?==0)
+ tail=open(p)?
+ assert(tail.read(buf[..2])?==2)
+ rest=tail.read_buf()?
+ assert(rest.as_str()=="cdef!" && tail.read(buf[..])?==0)
+ end=tail.read_buf()?
+ assert(end.len==0 && end.cap==0)
+ // Atomic replace + write_atomic_ex (custom mode/exec + dir/missing-parent rejection) + create_excl.
+ write_atomic(p,"atomic-v2")?
+ dup_ex=false; ex=create_excl(p) !open { dup_ex=true; File{fd=-1} }; assert(dup_ex)
+ b2=str.buf_with_cap(9)
+ read_into(p,&b2)?
+ assert(b2.as_str()=="atomic-v2"&&b2.cap==9)
+ write_atomic_ex(p,"atomic-v3",0o644,true)?
+ read_into(p,&b2)?; assert(b2.as_str()=="atomic-v3"&&b2.cap==9)
+ wa_dir=false; write_atomic(root,"x") !io { wa_dir=true } !_ { assert(false) }; assert(wa_dir)
+ wa_mp=f"{root}/no_such_dir/f.txt"
+ wa_no=false; write_atomic(wa_mp.as_str(),"x") !open { wa_no=true } !_ { assert(false) }; assert(wa_no)
+ // temp_file_path format & prefix validation.
+ tf=temp_file_path("qq_tf_")?
+ assert(str.contains(tf.as_str(),"qq_tf_"))
+ bad=false
+ tb=temp_file_path("a/b") !io { bad=true; str.buf_new() }
+ assert(bad)
+ // copy_file + mkdir_all + walk_dir deterministic order.
+ sub=f"{root}/a/b"
+ mkdir_all(sub.as_str())?
+ listed=list_dir(root)?;listed.sort_names()
+ has_file=false;has_dir=false
+ for name, kind in listed.iter():
+  if name=="f.txt": has_file=kind==PK_FILE
+  elif name=="a": has_dir=kind==PK_DIR
+ assert(has_file&&has_dir);listed.close()
+ f1=f"{sub.as_str()}/y.txt"
+ f2=f"{sub.as_str()}/x.txt"
+ write_all(f1.as_str(),"copy-me")?
+ copy_file(f1.as_str(),f2.as_str())?
+ // Self-copy (exact path and aliased path) preserves content without truncation.
+ copy_file(f1.as_str(),f1.as_str())?
+ f1a=f"{root}/a/./b/y.txt"
+ copy_file(f1.as_str(),f1a.as_str())?
+ bc1=read_buf(f1.as_str())?
+ bc2=read_buf(f2.as_str())?
+ assert(bc1.as_str()=="copy-me"&&bc2.as_str()=="copy-me")
+ // read_all on empty (0-size) file streams cleanly and returns an empty Buf.
+ ef=f"{root}/empty.txt"
+ write_all(ef.as_str(),"")?
+ er=read_all(ef.as_str())?
+ assert(er.as_str()=="")
+ read_into(ef.as_str(),&b2)?; assert(b2.len==0&&b2.cap==9)
+ eb=read_buf(ef.as_str())?; assert(eb.len==0)
+ remove_all(ef.as_str())?
+ lf=f"{root}/lines.txt"
+ write_all(lf.as_str(),"one\r\ntwo\nthree\r")?
+ read_into(lf.as_str(),&b2)?
+ assert(b2.as_str()=="one\r\ntwo\nthree\r")
+ ls=read_lines(lf.as_str())?
+ assert(ls.len()==3&&ls.get(0)=="one"&&ls.get(1)=="two"&&ls.get(2)=="three\r")
+ lcnt=0
+ for line in ls.iter():
+  if lcnt==0: assert(line=="one")
+  elif lcnt==1: assert(line=="two")
+  else: assert(line=="three\r")
+  lcnt++
+ assert(lcnt==3)
+ // Partial iterator cleanup (break early) + final line without newline + CRLF + empty file.
+ pcnt=0
+ for line in ls.iter(): { assert(line=="one"); pcnt++; break }
+ assert(pcnt==1&&ls.len()==3)
+ write_all(lf.as_str(),"alpha\r\nbeta\r\ngamma")?
+ lsc=read_lines(lf.as_str())?
+ assert(lsc.len()==3&&lsc.get(0)=="alpha"&&lsc.get(1)=="beta"&&lsc.get(2)=="gamma")
+ write_all(lf.as_str(),"")?; ls0=read_lines(lf.as_str())?; assert(ls0.len()==0)
+ for _ in ls0.iter(): assert(false)
+ nul_p=f"{lf.as_str()}\x00x"; np=nul_p.as_str()
+ assert(!exists(np)&&!is_file(np)&&path_kind(np)==PK_MISSING)
+ failed=false
+ read_into(np,&b2) !open { failed=true }
+ assert(failed&&b2.len==0)
+ dsz_ok=false; _=size(root) !io { dsz_ok=true; 0 }; assert(dsz_ok)
+ drb_ok=false
+ read_into(root,&b2) !open|read: drb_ok=true
+ assert(drb_ok&&b2.len==0)
+ n1=false; nf=open(np) !open { n1=true; File{fd=-1} }; assert(n1)
+ n2=false; write_all(np,"x") !open { n2=true } !_ { assert(false) }; assert(n2)
+ n3=false; remove_all(np) !io { n3=true }; assert(n3&&is_file(lf.as_str()))
+ r_nul=false; rename(np,lf.as_str()) !io { r_nul=true }; assert(r_nul)
+ l_nul=false; _ld=list_dir(np) !io { l_nul=true; DirList{} }; assert(l_nul)
+ wa_tr=false; write_atomic("foo/","x") !io { wa_tr=true } !_ { assert(false) }; assert(wa_tr)
+ n4=false; mkdir_all("") !io { n4=true }; assert(n4); mkdir_all("/")?
+ n5=false; mkdir_all(lf.as_str()) !io { n5=true }; assert(n5)
+ tr=f"{root}/tr"
+ ts=f"{tr.as_str()}/sub/"
+ mkdir_all(ts.as_str())?
+ ed=list_dir(ts.as_str())?; assert(ed.len()==0)
+ for _ in ed.iter(): assert(false)
+ ew=walk_dir(ts.as_str())?; assert(ew.len()==0)
+ n6=false; _mw=walk_dir("/nonexistent_qq_dir_999") !io { n6=true; DirList{} }; assert(n6)
+ n7=false; copy_file("/nonexistent_qq_src_999",lf.as_str()) !io { n7=true }; assert(n7)
+ remove(lf.as_str())?; remove_all(ts.as_str())?
+ remove_all(tr.as_str())?
+ entries=walk_dir(root)?
+ expect=["/a","/a/b","/a/b/x.txt","/a/b/y.txt","/f.txt"]
+ ekinds=[PK_DIR,PK_DIR,PK_FILE,PK_FILE,PK_FILE]
+ assert(entries.len()==expect.len)
+ for i..expect.len: assert(entries.name(i)[root.len..]==expect[i]&&entries.kind(i)==ekinds[i])
+ // Partial DirList iterator cleanup + duplicate-name sort stability/safety.
+ dcnt=0
+ for nm, kd in entries.iter(): { assert(nm[root.len..]=="/a"&&kd==PK_DIR); dcnt++; break }
+ assert(dcnt==1&&entries.len()==expect.len)
+ remove_all(root)?
+ assert(!exists(root))
+ // Default-initialized File{} must reject I/O and drop without closing fd 0.
+ df=File{}; assert(!df.open)
+ dr=false; db byte[1]; _=df.read_into(db[..]) !read { dr=true; 0 }; assert(dr)
+ dw=false; _=df.write("x") !write { dw=true; 0 }; assert(dw)
+ dwa=false; df.write_all("x") !write { dwa=true }; assert(dwa)
+ ds=false; _=df.size() !io { ds=true; 0 }; assert(ds)
+ df.close()
+
+test "fs read_exact, read_limit, temp_file_new, and copy_dir":
+ td=temp_dir_new("qq_fs_sys_")?
+ defer _=remove_all(td.as_str())
+ root=td.as_str()
+ // temp_file_new atomic creation, write/read round-trip, and prefix validation.
+ tf,tp=temp_file_new("qq_tfn_")?
+ defer _=remove(tp.as_str())
+ assert(is_file(tp.as_str())&&str.contains(tp.as_str(),"qq_tfn_"))
+ tf.write_all("0123456789")?; tf.close()
+ assert(read_all(tp.as_str())?.as_str()=="0123456789")
+ bad_tf=false; _bf,_bp=temp_file_new("a/b") !io { bad_tf=true; (File{fd=-1},str.buf_new()) }; assert(bad_tf)
+ // File.read_exact exact fit, zero-byte read, premature EOF, and closed handle.
+ if true:
+  rf=open(tp.as_str())?
+  hdr byte[4]; rf.read_exact(hdr[..])?; assert((hdr[..] as str)=="0123")
+  rf.read_exact(hdr[..0])?
+  rest byte[6]; rf.read_exact(rest[..])?; assert((rest[..] as str)=="456789")
+  eof_hit=false; one byte[1]; rf.read_exact(one[..]) !eof { eof_hit=true } !_ { assert(false) }; assert(eof_hit)
+ df=File{}; bad_re=false; b0 byte[1]; df.read_exact(b0[..0]) !read { bad_re=true } !_ { assert(false) }; assert(bad_re)
+ // read_limit and File.read_limit across empty, exact, over-limit, and >4 KiB files.
+ ep=f"{root}/empty"; write_all(ep.as_str(),"")?
+ rl0=read_limit(ep.as_str(),0)?; assert(rl0.len==0)
+ lim0=false; _=read_limit(tp.as_str(),0) !limit { lim0=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(lim0)
+ assert(read_limit(tp.as_str(),10)?.as_str()=="0123456789")
+ lim9=false; _=read_limit(tp.as_str(),9) !limit { lim9=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(lim9)
+ big_p=f"{root}/big"; big=str.repeat("abcd",1100); write_all(big_p.as_str(),big.as_str())?
+ assert(read_limit(big_p.as_str(),4400)?.as_str()==big.as_str())
+ lim_big=false; _=read_limit(big_p.as_str(),4399) !limit { lim_big=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(lim_big)
+ if true:
+  pf=open(tp.as_str())?
+  p2 byte[2]; pf.read_exact(p2[..])?
+  assert(pf.read_limit(8)?.as_str()=="23456789")
+ // A limit failure consumes only the first excess byte, leaving the next record available.
+ if true:
+  pf=open(big_p)?
+  hit=false; _=pf.read_limit(4096) !limit { hit=true; str.buf_new() } !_ { assert(false); str.buf_new() }
+  tail=pf.read_limit(0xffff_ffff_ffff_ffff)?
+  assert(hit&&tail==big.as_str()[4097..])
+ // copy_dir nested tree, self/descendant rejection, and non-dir rejection.
+ src=f"{root}/src"; sub=f"{root}/src/nested"
+ mkdir_all(sub.as_str())?
+ write_all(f"{root}/src/a.txt".as_str(),"alpha")?
+ write_all(f"{root}/src/nested/b.txt".as_str(),"beta")?
+ dst=f"{root}/dst"
+ copy_dir(src.as_str(),dst.as_str())?
+ assert(read_all(f"{root}/dst/a.txt".as_str())?.as_str()=="alpha")
+ assert(read_all(f"{root}/dst/nested/b.txt".as_str())?.as_str()=="beta")
+ self_err=false; copy_dir(src.as_str(),src.as_str()) !io { self_err=true }; assert(self_err)
+ child_dst=f"{root}/src/nested/inside"
+ desc_err=false; copy_dir(src.as_str(),child_dst.as_str()) !io { desc_err=true }
+ assert(desc_err&&!exists(child_dst.as_str()))
+ fdst=f"{root}/file_dst"; write_all(fdst.as_str(),"x")?
+ f_err=false; copy_dir(src.as_str(),fdst.as_str()) !io { f_err=true }; assert(f_err)
+ out_p=f"{root}/out"
+ s_err=false; copy_dir(fdst.as_str(),out_p.as_str()) !io { s_err=true }; assert(s_err)

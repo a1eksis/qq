@@ -202,9 +202,37 @@ def check_views(runtime: Path, probe: str) -> None:
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 const js = readFileSync(process.argv[1]).toString('base64');
-const {createWebImports} = await import('data:text/javascript;base64,' + js);
+const {createWebImports, boot_offscreen} = await import('data:text/javascript;base64,' + js);
 const mem = new WebAssembly.Memory({initial:1});
 """ + probe, runtime], check=True, timeout=30)
+
+
+def check_worker_failure(runtime: Path) -> None:
+    check_views(runtime, r"""
+import {getEventListeners} from 'node:events';
+globalThis.Worker = class {};
+globalThis.OffscreenCanvas = class { getContext() { return {}; } };
+for (const reason of ['qqWorkerError', 'error', 'messageerror', 'timeout', 'postMessage']) {
+  const el = new EventTarget(), worker = new EventTarget(), doc = new EventTarget();
+  el.ownerDocument = doc;
+  doc.defaultView = new EventTarget();
+  el.transferControlToOffscreen = () => new OffscreenCanvas();
+  worker.postMessage = () => { if (reason === 'postMessage') throw Error('cannot transfer'); };
+  const start = boot_offscreen('./app.wasm', el, {worker, timeout:5});
+  if (reason === 'postMessage') await assert.rejects(start, /cannot transfer/);
+  else {
+    const {ready} = await start;
+    el.dispatchEvent(new Event('pointerdown'));
+    if (reason === 'qqWorkerError') worker.dispatchEvent(new MessageEvent('message', {data:{qqWorkerError:'start failed'}}));
+    else if (reason !== 'timeout') worker.dispatchEvent(new Event(reason));
+    await assert.rejects(ready, new RegExp(reason === 'qqWorkerError' ? 'start failed' : reason));
+  }
+  for (const event of ['message','error','messageerror']) assert.equal(getEventListeners(worker,event).length, 0, reason);
+  for (const t of [el, doc]) for (const event of ['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture'])
+    assert.equal(getEventListeners(t,event).length, 0, reason);
+  assert.equal(getEventListeners(doc.defaultView,'blur').length, 0, reason);
+}
+""")
 
 
 def check_pcm_views(runtime: Path) -> None:
@@ -392,7 +420,7 @@ def main() -> None:
         source.write_text(SOURCE)
         exports = [arg for name in EXPORTS for arg in ("--export", name)]
         for release in (False, True):
-            mode = ["--release"] if release else []
+            mode = ["--strict-borrows"] + (["--release"] if release else [])
             plain, checked = td / "plain", td / "checked"
             for out, extra in ((plain, []), (checked, ["--verify-output", "--receipt", str(td / "receipt.json")])):
                 subprocess.run([qq, "build", "-t", "web", *mode, *exports, *extra, "-o", out, source], cwd=ROOT, env=env, check=True, timeout=60)
@@ -407,6 +435,7 @@ def main() -> None:
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
+            check_worker_failure(plain / "graphics/qq_web.js")
             check_gl_views(plain / "graphics/qq_web.js")
             check_pcm_views(plain / "sound/qq_web.js")
             simd = ["--wasm-simd"] if release else []

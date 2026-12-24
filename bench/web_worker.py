@@ -38,7 +38,7 @@ def main() -> None:
         src = Path(tmp) / "worker_probe.qq"
         out = Path(tmp) / "web"
         src.write_text(SOURCE)
-        subprocess.run([args.qq, "build", "-t", "web", "--release", "--verify-output", "-o", str(out), str(src)],
+        subprocess.run([args.qq, "build", "-t", "web", "--release", "--strict-borrows", "--verify-output", "-o", str(out), str(src)],
                        cwd=ROOT, env=env, check=True, timeout=60)
         # The worker only needs the four scalar imports above.
         assert "Math.sinh" not in (out / "qq_web.js").read_text()

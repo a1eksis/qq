@@ -110,8 +110,32 @@ try {
     fallbackScreen.transferControlToOffscreen = () => {throw Error('forced fallback')};
     document.body.append(fallbackScreen);
     const fallbackPayload = new Uint8Array([0, 127, 255, 1, 2, 3, 4, 42]).buffer;
-    const mainFallback = await api.boot_offscreen('./app.wasm', fallbackScreen, {worker:{terminate(){}}, doc:document, data:fallbackPayload});
+    let terminated = false;
+    const supplied = {terminate(){terminated = true}};
+    const mainFallback = await api.boot_offscreen('./app.wasm', fallbackScreen, {worker:supplied, doc:document, data:fallbackPayload});
     equal(mainFallback.mode, 'main');
+
+    const broken = 'data:application/wasm;base64,AAAA';
+    const detached = new OffscreenCanvas(8, 8), port = new EventTarget();
+    const owned = globalThis.qqWorkerCanvas;
+    let calls = 0;
+    detached.addEventListener('pointerdown', () => calls++);
+    await api.boot_worker(broken, detached, 'screen', port).then(() => { throw Error('invalid Wasm loaded'); }, () => {});
+    const send = () => port.dispatchEvent(new MessageEvent('message', {data:{qqPointer:{type:'pointerdown', pointerId:6}}}));
+    send();
+    equal([calls, globalThis.qqWorkerCanvas === owned], [0, true], 'failed worker kept its canvas or receiver');
+
+    const retried = await api.boot_worker('./app.wasm', detached, 'screen', port, fallbackPayload);
+    send(); retried.stop(); send();
+    equal(calls, 1, 'retry must install exactly one receiver');
+    equal(terminated, false, 'fallback terminated a caller-owned worker');
+
+    const failed = await api.boot_offscreen(broken, document.createElement('canvas'), {timeout:5000});
+    const terminate = failed.worker.terminate.bind(failed.worker);
+    let exits = 0;
+    failed.worker.terminate = () => { exits++; terminate(); };
+    const error = await failed.ready.then(() => '', e => e.message);
+    check(error && !error.includes('timeout') && exits === 1, 'failed private worker must terminate once');
 
     const screen = document.createElement('canvas');
     screen.width = 64; screen.height = 48; document.body.append(screen);

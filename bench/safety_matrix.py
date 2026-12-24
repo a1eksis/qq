@@ -25,7 +25,7 @@ else:
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STD_DIR = os.path.join(ROOT, "std")
-DEFAULT_STAGE0 = os.path.join(ROOT, "target", "release", "qq")
+DEFAULT_STAGE0 = os.path.join(ROOT, "target", "release", "qqc")
 DEFAULT_SELFHOST = os.path.join(ROOT, "bin", "qq")
 
 TRAP_RE = re.compile(r"(?:qq trap\s+|QQ_TRAP\s+|trapped with code\s+)(0x[0-9a-fA-F]+|[0-9]+)")

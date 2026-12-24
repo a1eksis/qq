@@ -20,6 +20,8 @@ read(x ?uint) uint!Data: dep.get(x) catch {eof: 0}?
 tail_result(x ?uint) uint!eof: x else fail eof
 tail_return(x ?uint) uint!eof: return x else fail eof
 poly<T>(x T) uint!bad(T): fail bad(x)
+schema<T>(x T) uint!z(T)|Read|a|a(T)|z(T)|gone(T)-gone-field: fail z(x)
+!inferred<T>(x T) uint: fail bad(x)
 one(x ?uint) uint:
  a=read(x) !field(e)|column(e): e
  b=poly<byte>(2) catch bad(n): n as uint
@@ -61,16 +63,30 @@ def run(compiler, *args, status=0):
     return p.stdout
 
 
+def unique_keys(pairs):
+    result = dict(pairs)
+    assert len(result) == len(pairs), pairs
+    return result
+
+
 def check(*compilers):
     with tempfile.TemporaryDirectory(prefix="qq_errors_") as root:
         case = Path(root) / "main.qq"
         (case.parent / "dep.qq").write_text(DEP)
         case.write_text(VALID)
         for compiler in compilers:
-            data = json.loads(run(compiler, "sigs", "--json", "--layout", "--no-deps", case))["modules"][0]
+            raw = run(compiler, "sigs", "--json", "--layout", "--no-deps", case)
+            data = json.loads(raw, object_pairs_hook=unique_keys)["modules"][0]
             tags = {item["name"]: item.get("err_payloads") for item in data["err_aliases"] + data["fns"]}
             assert tags["Data"] == tags["sample"] == tags["read"] == {"column": "uint", "field": "uint"}, tags
             assert tags["Token"] == {"field": "byte"} and tags["poly"] == {"bad": "T"}, tags
+            # Uninstantiated templates retain alias names and the first declaration of each tag.
+            errs = {item["name"]: item.get("errs") for item in data["fns"]}
+            assert errs["schema"] == ["Read", "a", "z"] and tags["schema"] == {"z": "T"}, data
+            assert errs["inferred"] == ["*"] and tags["inferred"] is None, data
+            lines = run(compiler, "sigs", "--no-deps", case).splitlines()
+            assert "schema<T>(x T) uint!z(T)|Read|a|a(T)|z(T)|gone(T)-gone-field" in lines, lines
+            assert "inferred<T>(x T) uint!" in lines, lines
         for style in ("--canon", "--pretty", "--dense"):
             case.write_text(VALID)
             formatted = run(compilers[-1], "fmt", style, case)

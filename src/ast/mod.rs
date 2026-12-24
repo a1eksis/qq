@@ -15,6 +15,7 @@ pub struct StmtId(pub u32);
 pub struct Arena {
     pub exprs: Vec<(Expr, Span)>,
     pub stmts: Vec<(Stmt, Span)>,
+    pub has_payload_type: bool,
     pub fail_payloads: std::collections::HashMap<StmtId, ExprId>,
 }
 

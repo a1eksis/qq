@@ -1,8 +1,24 @@
 use super::{SigsOpts, fmt_type_expr, show_member, show_mod};
-use crate::ast::{Arena, Decl, FieldDecl};
+use crate::ast::{Arena, Decl, FieldDecl, FnDecl, TypeExpr};
 use crate::check::Checked;
 use crate::span::json_esc;
 use crate::types::ErrSet;
+use std::collections::BTreeMap;
+
+// Generic signatures keep alias names and the first declaration of each tag.
+fn generic_errors(fd: &FnDecl) -> BTreeMap<&str, Option<&TypeExpr>> {
+    let mut tags = BTreeMap::new();
+    if let Some(es) = &fd.err_set {
+        let mut payloads = es.payloads.iter().peekable();
+        for (i, tag) in es.add.iter().enumerate() {
+            let ty = payloads.next_if(|x| x.0 == i).map(|(_, te, _)| te);
+            tags.entry(tag.as_str()).or_insert(ty);
+        }
+        for tag in &es.sub { tags.remove(tag.as_str()); }
+    }
+    if fd.fallible && tags.is_empty() { tags.insert("*", None); }
+    tags
+}
 
 fn payloads<'a>(out: &mut Vec<String>, values: impl Iterator<Item = (&'a str, String)>) {
     let entries: Vec<_> = values.map(|(tag, ty)| json_kv(tag, &ty)).collect();
@@ -109,11 +125,9 @@ impl Checked {
                         }).collect();
                         let mut fp = vec![format!("\"type_params\":{}", json_str_arr(tps))];
                         let ret = fd.ret.as_ref().map_or_else(|| "void".into(), |t| fmt_type_expr(&self.program.arena, t));
-                        let errs = fd.err_set.iter().flat_map(|es| es.add.iter().map(String::as_str));
-                        push_fn_tail(&mut fp, &ps, &ret, errs, fd.effects.iter().map(String::as_str), crate::check::safety_util::stmts_trust_kind(&self.program.arena, &fd.body));
-                        if let Some(es) = &fd.err_set {
-                            payloads(&mut fp, es.payloads.iter().map(|(i, te, _)| (es.add[*i].as_str(), fmt_type_expr(&self.program.arena, te))));
-                        }
+                        let errs = generic_errors(fd);
+                        push_fn_tail(&mut fp, &ps, &ret, errs.keys().copied(), fd.effects.iter().map(String::as_str), crate::check::safety_util::stmts_trust_kind(&self.program.arena, &fd.body));
+                        payloads(&mut fp, errs.into_iter().filter_map(|(tag, ty)| Some((tag, fmt_type_expr(&self.program.arena, ty?)))));
                         let name = fd.recv.as_ref().map_or_else(|| fd.name.clone(), |r| format!("{r}.{}", fd.name));
                         fns.push((fd.span.start, self.json_item(mi, &name, &fp.join(","))));
                     }

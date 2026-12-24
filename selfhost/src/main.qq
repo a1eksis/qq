@@ -239,6 +239,12 @@ _write_wasm_runner(sp *Pool, wasm_p str, is_test, is_web, trace bool, features *
  if !ok { _ = remove_file(js_p); return "" }
  js_p
 
+_can_emit(sm const *tys.Sema) bool uses io:
+ if sm.ctx.errs!=0: return false
+ if !err_payload.has_payloads(sm): return true
+ io.eprintln("qq: typed error payloads are not yet supported in codegen/run (F-052 Phase 2)")
+ false
+
 _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
  t0=os.now_ns()
  ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
@@ -247,8 +253,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
  if !lok: return 1
  sm=chk.check_ex(&ctx,fl.warn_leaks,fl.freestanding,fl.has_sl,fl.stack_limit)
  t2=os.now_ns()
- if ctx.errs>0: return 1
- if err_payload.has_payloads(&sm) { io.eprintln("qq: typed error payloads are not yet supported in codegen/run (F-052 Phase 2)"); return 1 }
+ if !_can_emit(&sm): return 1
  if !_is_clib(fl.target):
   if sm.main_fn==ast.NO { io.eprint("qq "); io.eprint(cmd); io.eprintln(": no `main()` function found"); return 1 }
   f=&sm.fns[sm.main_fn]
@@ -359,9 +364,8 @@ _cmd_test(st,n uint,cmd str) int:
    else { io.print("  FAIL  "); io.print(fpath); io.println("  [parse error]") }
    continue
   sm = chk.check_ex(&ctx, fl.warn_leaks, fl.freestanding, fl.has_sl, fl.stack_limit)
-  if ctx.errs > 0 || err_payload.has_payloads(&sm):
+  if !_can_emit(&sm):
    total++; failed++
-   if ctx.errs == 0: io.eprintln("qq: typed error payloads are not yet supported in codegen/run (F-052 Phase 2)")
    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, if ctx.errs > 0: "<check>" else: "<compile>", false, false)
    else { io.print("  FAIL  "); io.print(fpath); io.println(if ctx.errs > 0: "  [check error]" else: "  [compile error]") }
    continue

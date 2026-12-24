@@ -232,6 +232,7 @@ impl Parser<'_> {
                 }
                 let ty = self.parse_type();
                 self.end_payload();
+                self.arena.has_payload_type = true;
                 if !remove { set.payloads.push((set.add.len(), ty, self.span_from(start))); }
             }
             if remove { set.sub.push(tag); } else { set.add.push(tag); }

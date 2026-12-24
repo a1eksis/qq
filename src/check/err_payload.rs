@@ -108,12 +108,8 @@ impl Checker<'_> {
 
 impl Checked {
     pub fn has_err_payloads(&self) -> bool {
-        !self.program.arena.fail_payloads.is_empty()
-            || self.program.modules.iter().flat_map(|m| &m.decls).any(|d| match d {
-                Decl::ErrAlias { expr, .. } => !expr.payloads.is_empty(),
-                Decl::Fn(f) => f.err_set.as_ref().is_some_and(|e| !e.payloads.is_empty()),
-                _ => false,
-            })
+        // Subtraction and uninstantiated templates can hide a declared payload from the checked sets.
+        self.program.arena.has_payload_type || !self.program.arena.fail_payloads.is_empty()
             || self.fns.iter().any(|f| f.errs.has_payloads() || f.errs_explicit.as_ref().is_some_and(ErrSet::has_payloads))
             || self.err_aliases.values().any(ErrSet::has_payloads)
     }

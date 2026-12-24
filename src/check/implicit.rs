@@ -492,7 +492,9 @@ impl Checker<'_> {
         if (indirect || drop_state) && !self.drops.implicit.owners.is_empty() && !self.diags.has_errors() {
             let sum = self.compute_summaries(arena);
             self.drops.implicit = Plans::default();
+            let warn_leaks = std::mem::take(&mut self.warn_leaks); // The first pass reported each projection.
             self.check_safety(arena, 0, sum);
+            self.warn_leaks = warn_leaks;
         }
     }
 }

@@ -63,6 +63,33 @@ def run(compiler, *args, status=0):
     return p.stdout
 
 
+def bare_aliases(case, compilers):
+    # A public alias can subtract a tag from a private alias without any payload declarations.
+    case.write_text("type _All=missing|range\ntype Lookup=_All-range\n"
+                    "read() uint!Lookup: fail missing\npkg probe() uint!_All: fail range\n")
+
+    def inspect(exe, *flags, private=False):
+        raw = run(exe, "sigs", "--json", "--no-deps", "--lines", *flags, case)
+        mod, = json.loads(raw, object_pairs_hook=unique_keys)["modules"]
+        aliases = mod.get("err_aliases", [])
+        tags = {"Lookup": ["missing"]}
+        funcs = {"read": tags["Lookup"]}
+        if private:
+            tags["_All"] = ["missing", "range"]
+            funcs["probe"] = tags["_All"]
+        assert {a["name"]: a["tags"] for a in aliases} == tags, mod
+        assert all("err_payloads" not in a for a in aliases), aliases
+        assert {f["name"]: f["errs"] for f in mod["fns"]} == funcs, mod
+        if exe == compilers[-1]:
+            lines = {"_All": 1, "Lookup": 2}
+            assert all(a["line"] == lines[a["name"]] for a in aliases), aliases
+
+    for exe in compilers:
+        inspect(exe, "--layout")
+    inspect(compilers[-1], "--pub")
+    inspect(compilers[-1], private=True)
+
+
 def unique_keys(pairs):
     result = dict(pairs)
     assert len(result) == len(pairs), pairs
@@ -72,6 +99,7 @@ def unique_keys(pairs):
 def check(*compilers):
     with tempfile.TemporaryDirectory(prefix="qq_errors_") as root:
         case = Path(root) / "main.qq"
+        bare_aliases(case, compilers)
         (case.parent / "dep.qq").write_text(DEP)
         case.write_text(VALID)
         for compiler in compilers:

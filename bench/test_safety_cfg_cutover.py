@@ -50,12 +50,30 @@ class CutoverEvidenceTests(unittest.TestCase):
         self.assertEqual(gate.check_report(report(), 0), [])
         self.assertEqual(gate.check_report(report(fns_eligible=0, fns_checked=0), 0), [])
 
+    def test_body_bearing_sources_require_solver_work(self):
+        self.assertTrue(gate.has_function_body("f(x uint) uint: x\n"))
+        self.assertTrue(gate.has_function_body("f(\n x uint\n) uint:\n x\n"))
+        self.assertTrue(gate.has_function_body('f(s str = "http://host/path"): _=s\n'))
+        self.assertTrue(gate.has_function_body('f(s str = "("): _=s\n'))
+        self.assertTrue(gate.has_function_body('f(s str = "\\\")"): _=s\n'))
+        self.assertTrue(gate.has_function_body("Vec<T>.pop() ?T: none\n"))
+        self.assertTrue(gate.has_function_body("!main(): _=0\n"))
+        self.assertFalse(gate.has_function_body("struct S: x uint\n"))
+        with self.assertRaisesRegex(gate.GateError, "no SCFG solver work"):
+            gate.check_report(report(fns_eligible=0, fns_checked=0), 0, require_solver_work=True)
+
+    def test_scfg_findings_cannot_be_downgraded_to_warnings(self):
+        data = report()
+        data["warnings"] = [diagnostic("E130", level="warning")]
+        with self.assertRaisesRegex(gate.GateError, "downgraded"):
+            gate.check_report(data, 0)
+
     def test_frontend_errors_do_not_impersonate_solver_results(self):
-        for code in ("E010", "E105", "E114", "E117", "E133"):
+        for code in ("E010", "E105", "E114", "E117", "E133", "E135"):
             data = report(ok=False, frontend_ok=False)
             data["errors"] = [diagnostic(code)]
             self.assertEqual(gate.check_report(data, 1), data["errors"])
-        for code in gate.SCFG_CODES:
+        for code in gate.SCFG_CODES - {"E122"}:
             data = report(ok=False, frontend_ok=False)
             data["errors"] = [diagnostic(code)]
             with self.subTest(code=code), self.assertRaises(gate.GateError):
@@ -63,6 +81,17 @@ class CutoverEvidenceTests(unittest.TestCase):
         for data in (report(ok=False, frontend_ok=False),
                      report(ok=False, frontend_ok=False, fns_checked=1)):
             with self.assertRaises(gate.GateError):
+                gate.check_report(data, 1)
+
+    def test_only_erased_retention_e122_is_frontend_only(self):
+        for phase in ("invocation", "cleanup"):
+            data = report(ok=False, frontend_ok=False)
+            data["errors"] = [diagnostic("E122", msg=f"OwnedFn {phase} cannot store a reference to its environment in a global")]
+            self.assertEqual(gate.check_report(data, 1), data["errors"])
+        for msg in ("unrelated E122", "cannot keep a view of a temporary owner beyond the call"):
+            data = report(ok=False, frontend_ok=False)
+            data["errors"] = [diagnostic("E122", msg=msg)]
+            with self.subTest(msg=msg), self.assertRaises(gate.GateError):
                 gate.check_report(data, 1)
 
     def test_exit_status_and_error_list_must_agree(self):
@@ -117,6 +146,11 @@ class FixtureExpectationTests(unittest.TestCase):
         gate.check_expectation(replace(case, allow_extra=("E130",)),
                                [*rows, diagnostic("E130")], 1)
         gate.check_expectation(replace(case, must_contain=(".qq:2:2:",)), rows, 1)
+
+    def test_passing_cases_reject_unexpected_warnings(self):
+        case = Case("clean", "temporal", "check", "pass", "f(): _=0\n")
+        with self.assertRaisesRegex(gate.GateError, "unexpected diagnostics E131"):
+            gate.check_expectation(case, [diagnostic("E131", level="warning")], 0)
 
     def test_forbidden_patterns_include_codes_and_error_format(self):
         rows = [diagnostic("E114"), diagnostic("E114")]

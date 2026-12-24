@@ -30,15 +30,83 @@ else:
     from safety_matrix import _NO_WL_CODES
 
 ROOT = Path(__file__).resolve().parents[1]
-SCFG_CODES = frozenset({"E122", "E123", "E130", "E132", "E134", "E135"})
+SCFG_CODES = frozenset({"E122", "E123", "E130", "E132", "E134"})
+FRONTEND_DIAGNOSTICS = frozenset({
+    ("E122", "OwnedFn invocation cannot store a reference to its environment in a global"),
+    ("E122", "OwnedFn cleanup cannot store a reference to its environment in a global"),
+})
 GROUPS = ("matrix", "selfhost", "std")
+
+
+def has_function_body(source):
+    """Recognize top-level qq function headers without counting call sites."""
+    header = re.compile(r"^(?:pkg\s+)?!?[A-Za-z_]\w*(?:<[^\n]+>)?(?:\.[A-Za-z_]\w*(?:<[^\n]+>)?)*\s*\(")
+    lines = source.splitlines()
+
+    def code_part(line):
+        result = []
+        quote = None
+        escaped = False
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if quote is not None:
+                result.append(" ")
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+            elif char in "\"'":
+                quote = char
+                result.append(" ")
+            elif line.startswith("//", index):
+                break
+            else:
+                result.append(char)
+            index += 1
+        return "".join(result)
+
+    for start, line in enumerate(lines):
+        if not line or line[0].isspace() or line.startswith("//"):
+            continue
+        match = header.match(line)
+        if match is None:
+            continue
+        depth = 0
+        closed = False
+        for row in range(start, len(lines)):
+            code = code_part(lines[row])
+            first = match.end() - 1 if row == start else 0
+            for index in range(first, len(code)):
+                if code[index] == "(":
+                    depth += 1
+                elif code[index] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        closed = True
+                        if ":" in code[index + 1:] or "{" in code[index + 1:]:
+                            return True
+                        for tail in lines[row + 1:]:
+                            candidate = code_part(tail)
+                            if not candidate.strip():
+                                continue
+                            if ":" in candidate or "{" in candidate:
+                                return True
+                            if not candidate[0].isspace():
+                                break
+                        break
+            if closed:
+                break
+    return False
 
 
 class GateError(ValueError):
     pass
 
 
-def check_report(data, returncode):
+def check_report(data, returncode, require_solver_work=False):
     """Reject missing mode evidence, legacy execution and incomplete solver work.
 
     The compiler dispatcher must increment legacy_safety_runs when the legacy
@@ -82,6 +150,8 @@ def check_report(data, returncode):
                 raise GateError("invalid diagnostic message or file")
             if any(type(row.get(k)) is not int or row[k] < 0 for k in ("line", "col")):
                 raise GateError("invalid diagnostic position")
+            if level == "warning" and row["code"] in SCFG_CODES:
+                raise GateError("SCFG safety finding was downgraded to a warning")
             diagnostics.append(dict(row, level=level))
     errors = data.get("errors", [])
     if data["ok"] == bool(errors):
@@ -89,8 +159,10 @@ def check_report(data, returncode):
     if marker["frontend_ok"]:
         if marker["fns_eligible"] != marker["fns_checked"]:
             raise GateError("SCFG skipped eligible functions")
+        if require_solver_work and marker["fns_checked"] == 0:
+            raise GateError("body-bearing source has no SCFG solver work")
     else:
-        if not errors or any(row["code"] in SCFG_CODES for row in errors):
+        if not errors or any(row["code"] in SCFG_CODES and (row["code"], row["msg"]) not in FRONTEND_DIAGNOSTICS for row in errors):
             raise GateError("frontend rejection lacks an independent frontend diagnostic")
         if marker["fns_eligible"] or marker["fns_checked"]:
             raise GateError("frontend rejection reports solver work")
@@ -108,6 +180,9 @@ def check_expectation(case, diagnostics, returncode):
     if expected == "pass":
         if returncode:
             raise GateError("unexpected rejection " + ",".join(sorted(codes)))
+        unexpected = set(codes) - set(case.allow_extra)
+        if unexpected:
+            raise GateError("unexpected diagnostics " + ",".join(sorted(unexpected)))
         return
     kind, _, want = expected.partition(":")
     if kind not in ("err", "warn"):
@@ -176,7 +251,7 @@ def entries(root):
     return result
 
 
-def invoke(binary, case, source, directory, root, flags, timeout):
+def invoke(binary, case, source, directory, root, flags, timeout, require_solver_work=False):
     environment = dict(os.environ, QQ_STD=str(root / "std"))
     if case.clear_qq_std:
         environment.pop("QQ_STD", None)
@@ -190,7 +265,7 @@ def invoke(binary, case, source, directory, root, flags, timeout):
         data = json.loads(process.stdout)
     except json.JSONDecodeError as error:
         raise GateError(f"invalid JSON report, exit {process.returncode}, stderr {process.stderr[:1000]}") from error
-    rows = check_report(data, process.returncode)
+    rows = check_report(data, process.returncode, require_solver_work)
     check_expectation(case, rows, process.returncode)
     return rows, data["safety_cfg_cutover"]
 
@@ -210,6 +285,7 @@ def run_entry(entry, binaries, root, folder, timeout):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(code, encoding="utf-8")
         source = fixture_dir / source_relative
+    require_solver_work = has_function_body(source.read_text(encoding="utf-8"))
     variants = [case.check_flags]
     if (case.expected.startswith("err:") and case.expected.split(":", 1)[1] in _NO_WL_CODES
             and "--warn-leaks" in case.check_flags):
@@ -220,7 +296,7 @@ def run_entry(entry, binaries, root, folder, timeout):
         for label, binary in binaries.items():
             key = label if not variant else label + "_no_warn_leaks"
             try:
-                rows, marker = invoke(binary, case, source, directory, root, flags, timeout)
+                rows, marker = invoke(binary, case, source, directory, root, flags, timeout, require_solver_work)
                 signatures[label] = signature(rows, fixture_dir)
                 result["compilers"][key] = {"ok": True, "diagnostics": dict(Counter(row["code"] for row in rows)),
                                              "fns_checked": marker["fns_checked"]}

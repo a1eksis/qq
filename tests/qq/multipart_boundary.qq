@@ -1,0 +1,52 @@
+import std/multipart
+import std/str
+
+_valid(body,ct str) bool:
+ r=multipart.reader(body,ct) !badmultipart: return false
+ while true:
+  p=r.next() !badmultipart: return false
+  if p==none: return true
+ false
+
+test "multipart quoted boundary pairs match decoded bytes and preserve borrowed part values":
+ for row in [["\\x","x"],["a\\:b","a:b"],["a\\ b","a b"],["\\ a"," a"],["\\a\\b\\c","abc"]]:
+  encoded=row[0]; decoded=row[1]
+  ct=f"multipart/form-data; boundary=\"{encoded}\""
+  body=f"--{decoded}\r\nContent-Disposition: form-data; name=\"na\\\"me\"; filename=\"dir\\\\file\"\r\n\r\nfirst\r\n--{decoded}X\r\n--{encoded}\r\nlast\r\n--{decoded}\r\nContent-Disposition: form-data; name=second\r\n\r\n\r\n--{decoded}-- \t\r\n"
+  r=multipart.reader(body,ct)?
+  a=r.next()? else trap()
+  assert(a.name=="na\\\"me"&&(a.filename ?? "")=="dir\\\\file")
+  assert(a.data==f"first\r\n--{decoded}X\r\n--{encoded}\r\nlast")
+  b=r.next()? else trap()
+  assert(b.name=="second"&&b.filename==none&&b.data==""&&r.next()?==none)
+  empty_body=f"--{decoded}--"
+  empty=multipart.reader(empty_body,ct)?
+  assert(empty.next()?==none)
+
+test "multipart boundary length and trailing space checks use decoded bytes":
+ for n in [35,36,69,70]:
+  encoded=str.repeat("\\x",n); decoded=str.repeat("x",n)
+  ct=f"multipart/form-data; boundary=\"{encoded}\""
+  empty_body=f"--{decoded}--"
+  assert(_valid(empty_body,ct))
+  body=f"--{decoded}\r\nContent-Disposition: form-data; name=x\r\n\r\ndata\r\n--{decoded}--"
+  assert(_valid(body,ct))
+ too_long=str.repeat("\\x",71)
+ long_decoded=str.repeat("x",71)
+ long_ct=f"multipart/form-data; boundary=\"{too_long}\""
+ long_body=f"--{long_decoded}--"
+ assert(!_valid(long_body,long_ct))
+ for row in [["x\\ ","x "],["\\ "," "],["a ","a "],["\\\"","\""],["\\\\","\\"],["x\\\t","x\t"],["x\\@","x@"]]:
+  ct=f"multipart/form-data; boundary=\"{row[0]}\""
+  body=f"--{row[1]}--"
+  assert(!_valid(body,ct))
+
+test "multipart rejects unfinished quoted pairs and keeps delimiter prefix checks":
+ for row in [["multipart/form-data; boundary=\"x\\","--x--"],["multipart/form-data; boundary=\"x\\\"","--x--"],["multipart/form-data; boundary=x\\y","--xy--"],["multipart/form-data; boundary=\"\"","----"]]:
+  assert(!_valid(row[1],row[0]))
+ for boundary in ["x","\\x"]:
+  ct=f"multipart/form-data; boundary=\"{boundary}\""
+  assert(!_valid("--xX--",ct))
+  assert(!_valid("--x--junk",ct))
+  assert(!_valid("--x\r\nContent-Disposition: form-data; name=x\r\n\r\ndata\r\n--xX--",ct))
+  assert(_valid("--x\r\nContent-Disposition: form-data; name=x\r\n\r\ndata\r\n--xX\r\ntail\r\n--x--",ct))

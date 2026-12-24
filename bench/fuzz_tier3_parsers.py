@@ -1072,6 +1072,31 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
             ("missing_final_dash", b'--BOUND\r\nContent-Disposition: form-data; name="a"\r\n\r\nx\r\n--BOUND\r\n'),
             ("nul_in_headers", b'--BOUND\r\nContent-Disposition: form-data; name="a\x00b"\r\n\r\nx\r\n--BOUND--\r\n'),
         ]
+        def quoted_boundary(encoded: bytes, decoded: bytes) -> bytes:
+            return (b'CT:multipart/form-data; boundary="' + encoded + b'"\r\n\r\n--'
+                    + decoded + b'\r\nContent-Disposition: form-data; name=field\r\n\r\npayload\r\n--'
+                    + decoded + b'--\r\n')
+
+        pairs = [(b"\\x", b"x"), (b"a\\:b", b"a:b"),
+                 (b"a\\ b", b"a b"), (b"\\ x", b" x"),
+                 (b"\\a\\b\\c", b"abc")]
+        seeds += [quoted_boundary(encoded, decoded) for encoded, decoded in pairs]
+        adv += [(f"quoted_pair_decoded_length_{n}", quoted_boundary(b"\\x" * n, b"x" * n))
+                for n in (35, 36, 69, 70, 71)]
+        adv += [("quoted_pair_invalid_" + label, quoted_boundary(encoded, decoded))
+                for label, encoded, decoded in [
+                    ("trailing_space", b"x\\ ", b"x "),
+                    ("only_space", b"\\ ", b" "),
+                    ("double_quote", b'\\"', b'"'),
+                    ("backslash", b"\\\\", b"\\"),
+                    ("tab", b"x\\\t", b"x\t"),
+                    ("at_sign", b"x\\@", b"x@")]]
+        adv.append(("quoted_pair_false_delimiter_prefixes", quoted_boundary(b"\\x", b"x").replace(
+            b"payload\r\n--x--", b"payload\r\n--xX\r\n--\\x\r\nstill payload\r\n--x--")))
+        adv += [("quoted_pair_" + label, ct + b"\r\n\r\n--x--") for label, ct in [
+            ("incomplete", b'CT:multipart/form-data; boundary="\\x'),
+            ("escaped_closing_quote", b'CT:multipart/form-data; boundary="x\\"'),
+            ("unquoted", b'CT:multipart/form-data; boundary=x\\y')]]
         return seeds, adv
 
     if module == "dns":

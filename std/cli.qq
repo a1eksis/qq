@@ -19,12 +19,20 @@ struct _Opt: name str, value_index uint
 CLI_UNKNOWN = 1 as uint
 /// Validation issue kind for a valued flag without a value.
 CLI_MISSING_VALUE = 2 as uint
-/// Borrowed flag name and reason returned by `Args.validate`.
+/// A boolean flag supplied with a value, including an empty one.
+CLI_UNEXPECTED_VALUE = 3 as uint
+/// A second occurrence of a flag that may appear only once.
+CLI_DUPLICATE = 4 as uint
+/// Borrowed flag name and reason returned by `Args.validate` or `Args.validate_strict`.
 struct Issue: kind uint, name str
 
 /// Formats the offending option and an optional usage line for `io.eprintln`.
 Issue.message(usage str="") str.Buf uses alloc:
- reason=if kind==CLI_MISSING_VALUE: "missing value for option" else: "unknown option"
+ reason=match kind:
+  CLI_MISSING_VALUE: "missing value for option"
+  CLI_UNEXPECTED_VALUE: "unexpected value for option"
+  CLI_DUPLICATE: "duplicate option"
+  _: "unknown option"
  b=f"{reason} '{name}'"
  if usage.len>0 { b.push_byte('\n'); b.push(usage) }
  b
@@ -143,12 +151,28 @@ Values.next() ?str:
   if o.name==_name&&o.value_index>0&&o.value_index<=_args.vals.len: return _args.vals[o.value_index-1]
  none
 
+_Opt._issue(known,valued str,strict bool) ?Issue:
+ if !_takes_val(known,name): return Issue{kind=CLI_UNKNOWN =name}
+ if value_index==0:
+  if _takes_val(valued,name): return Issue{kind=CLI_MISSING_VALUE =name}
+ elif strict&&!_takes_val(valued,name): return Issue{kind=CLI_UNEXPECTED_VALUE =name}
+ none
+
 /// Returns the first unknown flag or missing value. List all names in `known` and repeat the value-taking names in `valued`.
 Args.validate(known str,valued str="") ?Issue:
  for i in 0.._opts.len:
+  if issue=_opts[i]._issue(known,valued,false): return issue
+ none
+
+/// Like `validate`, also rejects values on boolean flags and repeated names outside `repeatable`.
+/// Returns the first issue in command-line order. For example, `a.validate_strict("tag,out,v","tag,out","tag")` allows multiple tags.
+Args.validate_strict(known str,valued str="",repeatable str="") ?Issue uses alloc:
+ seen=map.str_new()
+ for i in 0.._opts.len:
   o=_opts[i]
-  if !_takes_val(known,o.name): return Issue{kind=CLI_UNKNOWN name=o.name}
-  if o.value_index==0&&_takes_val(valued,o.name): return Issue{kind=CLI_MISSING_VALUE name=o.name}
+  if issue=_opts[i]._issue(known,valued,true): return issue
+  if flags.len<_opts.len&&!_takes_val(repeatable,o.name)&&seen.inc(o.name,1)>1:
+   return Issue{kind=CLI_DUPLICATE name=o.name}
  none
 
 /// Returns the value supplied for flag `name`, or `def` if absent/boolean.
@@ -263,6 +287,17 @@ test "cli structured option validation":
  msg=issue.message("tool --out PATH"); assert(msg=="missing value for option 'out'\ntool --out PATH")
  a=parse(["qq","-","--verbose","--"],1)
  assert(a.validate("verbose")==none&&a.pos_at(0)=="-")
+
+test "cli strict options preserve order, empty values and repeatable flags":
+ a=parse(["--tag=", "-v", "--tag", "two", "--", "--bad"],0,"tag")
+ assert(a.validate_strict("tag,v","tag","tag")==none&&a.get_at("tag",0)==""&&a.rest.len==1)
+ a=parse(["--tag=a","--tag","b","--bad"],0,"tag")
+ issue=a.validate_strict("tag","tag")?
+ assert(issue.kind==CLI_DUPLICATE&&issue.name=="tag")
+ a=parse(["--verbose=","--verbose"],0)
+ assert(a.validate("verbose")==none)
+ issue=a.validate_strict("verbose")?
+ assert(issue.kind==CLI_UNEXPECTED_VALUE&&issue.message()=="unexpected value for option 'verbose'")
 
 test "cli boolean defaults and exact option names":
  av=["app","one","-","-v","--out=ok","--out","file"]

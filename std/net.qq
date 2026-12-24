@@ -1,4 +1,4 @@
-/// Portable TCP networking and `poll`-based event multiplexing.
+/// Portable TCP networking and `poll`-based event multiplexing. Connected and accepted streams enable TCP_NODELAY automatically.
 
 import std/vec
 
@@ -17,7 +17,7 @@ _has_nul(s str) bool:
 /// Owned TCP stream handle.
 struct TcpStream: fd int; nonblock bool; open bool
 
-/// Opens a TCP stream with no explicit handshake timeout.
+/// Opens a TCP stream with no explicit handshake timeout. TCP_NODELAY is enabled before it returns.
 connect(host str,port uint) TcpStream!net uses net: _connect(host,port,false,0)?
 
 /// For callers that write immediately and require a reply. Connection errors can surface on I/O.
@@ -76,7 +76,7 @@ TcpStream.set_nonblock(nb bool)!net uses net:
  fd_set_nonblock(fd,nb)>=0 else net
  nonblock=nb
 
-/// Polls this stream for `events` up to `timeout_ms` ms, returning the revents bitmask (0 on timeout).
+/// Polls this stream for `events` up to `timeout_ms` ms, returning the revents bitmask (0 on timeout). A negative timeout waits indefinitely. Large positive values clamp to the host poll range.
 TcpStream.poll_events(events uint,timeout_ms int) uint!net uses net:
  open&&fd>=0 else net
  fds int[1]=[fd]; ev uint[1]=[events]; rev uint[1]=[0]
@@ -84,7 +84,7 @@ TcpStream.poll_events(events uint,timeout_ms int) uint!net uses net:
  r>=0 else net
  if r==0: 0 else: rev[0]
 
-/// Reports readable data, hangup or socket error, returning false on timeout or poll failure.
+/// Reports readable data, hangup or socket error, returning false on timeout or poll failure. A negative timeout waits indefinitely. Large positive values clamp to the host poll range.
 TcpStream.poll_read(timeout_ms int) bool uses net:
  rev=poll_events(POLL_IN,timeout_ms) !net: return false
  (rev&(POLL_IN|POLL_HUP|POLL_ERR))!=0
@@ -191,7 +191,7 @@ TcpListener.port() uint!net uses net:
 /// Alias for `port()` on the listening socket.
 TcpListener.local_port() uint!net uses net: port()?
 
-/// Accepts one connection and returns a separately owned stream.
+/// Accepts one connection and returns a separately owned stream. TCP_NODELAY is enabled before it returns.
 TcpListener.accept() TcpStream!net uses net:
  open&&fd>=0 else net
  c=tcp_accept(fd)
@@ -203,7 +203,7 @@ TcpListener.set_nonblock(nb bool)!net uses net:
  open&&fd>=0 else net
  fd_set_nonblock(fd,nb)>=0 else net
 
-/// Reports a pending connection, hangup or socket error, returning false on timeout or poll failure.
+/// Reports a pending connection, hangup or socket error, returning false on timeout or poll failure. A negative timeout waits indefinitely. Large positive values clamp to the host poll range.
 TcpListener.poll_read(timeout_ms int) bool uses net:
  if !open||fd<0: return false
  fds int[1]=[fd]; ev uint[1]=[POLL_IN]; rev uint[1]=[0]

@@ -1096,28 +1096,32 @@ main() uses alloc io mem sync panic:
     ),
     TsanCase(
         name="hash_seed_concurrent_init",
-        description="Concurrent first-use OS hash seed initialization and counter mixing",
+        description="Barrier-synchronized first-use hash seed calls and counter mixing",
         code="""import std/sync
 
 struct SeedBatch:
+ start *sync.Barrier
  seeds uint[64]
 
-seed_worker(raw uint) uses mem panic:
+seed_worker(raw uint) uses mem sync panic:
  batch = raw as *SeedBatch
+ batch.start.wait()
  for i..64:
   batch.seeds[i] = sys_hash_seed()
 
 main() uses alloc io mem sync panic:
- a SeedBatch
- b SeedBatch
- c SeedBatch
- d SeedBatch
+ start = sync.barrier(4)
+ a = SeedBatch{start=&start}
+ b = SeedBatch{start=&start}
+ c = SeedBatch{start=&start}
+ d = SeedBatch{start=&start}
  trust:
   ta = sync.spawn(seed_worker, (&a) as uint) !_: trap()
   tb = sync.spawn(seed_worker, (&b) as uint) !_: trap()
   tc = sync.spawn(seed_worker, (&c) as uint) !_: trap()
   td = sync.spawn(seed_worker, (&d) as uint) !_: trap()
   _ = ta.join(); _ = tb.join(); _ = tc.join(); _ = td.join()
+ start.close()
  for i..64:
   assert(a.seeds[i] != 0 && b.seeds[i] != 0 && c.seeds[i] != 0 && d.seeds[i] != 0)
  puts("OK")

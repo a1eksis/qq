@@ -167,3 +167,158 @@ fn copied_plain_value_exemption_keeps_coerced_and_embedded_views() {
         });
     }
 }
+
+#[test]
+fn ordinary_ptr_fields_follow_typed_projections_and_indexed_addresses() {
+    let write = "write(a *uint,b const *uint): *a=*b\n";
+    for field in ["ptr", "selected"] {
+        let decl = format!("struct R: {field} uint,other uint\n{write}");
+        for (param, left, right, aliases) in [
+            ("R", format!("r.{field}"), "r.other".to_string(), false),
+            ("R", format!("r.{field}"), format!("r.{field}"), true),
+            ("R[2]", format!("r[0].{field}"), format!("r[1].{field}"), false),
+            ("R[2]", format!("r[0].{field}"), format!("r[0].{field}"), true),
+        ] {
+            let source = format!("{decl}f(r {param}) {{ write(&{left},&{right}) }}\n");
+            with_call(&source, |c, cfg, facts, sum, _| {
+                let out = solve_cfg(c, cfg, sum, facts).diags;
+                assert_eq!(out.iter().any(|d| d.kind == DIAG_ALIAS_MUT), aliases, "{source}\n{out:?}");
+            });
+        }
+        let source = format!("struct R: {field} *uint,other *uint\n{write}f() {{ a=1; b=2; c=3; r=[R{{&a,&b}},R{{&a,&c}}]; write(r[0].{field},r[1].{field}) }}\n");
+        with_call(&source, |c, cfg, facts, sum, op| {
+            let out = solve_cfg(c, cfg, sum, facts).diags;
+            assert!(out.iter().any(|d| d.kind == DIAG_ALIAS_MUT && d.primary == op.span), "{source}\n{out:?}");
+        });
+    }
+}
+
+#[test]
+fn slot_addresses_track_descriptor_writes_between_operands() {
+    let decl = concat!(
+        "write(a *uint,k uint,b const *uint): *a=*b+k\n",
+        "struct R: data []uint,other []uint\n",
+        "shift(p *[]uint) uint { *p=(*p)[1..]; 0 }\n",
+        "relay(p *[]uint) uint: shift(p)\n",
+        "pass(p *[]uint) *[]uint: p\n",
+        "R.advance() uint { data=data[1..]; 0 }\n",
+        "R.skip() uint { other=other[1..]; 0 }\n",
+        "read(p const *[]uint) uint: (*p).len\n");
+    for (pointer, middle, aliases) in [
+        ("&r.data", "shift(q)", true),
+        ("&r.other", "shift(q)", false),
+        ("&r.data", "read(q)", false),
+        ("&r.data", "relay(q)", true),
+        ("&r.data", "shift(pass(q))", true),
+        ("&r.other", "shift(pass(q))", false),
+        ("&r", "shift(&q.data)", true),
+        ("&r", "shift(&(*q).other)", false),
+        ("&r", "q.advance()", true),
+        ("&r", "q.skip()", true),
+    ] {
+        let source = format!("{decl}f():\n a=[1,2,3]\n b=[4,5,6]\n r=R{{a[:],b[:]}}\n q={pointer}\n write(&r.data[1],{middle},&r.data[0])\n");
+        with_call(&source, |c, cfg, facts, sum, _| {
+            let op = cfg.ops.iter().rev().find(|op| op.kind == SC_CALL && op.subkind == 0).unwrap();
+            let out = solve_cfg(c, cfg, sum, facts);
+            assert!(out.converged && !out.widened);
+            assert_eq!(out.diags.iter().any(|d| d.kind == DIAG_ALIAS_MUT && d.primary == op.span), aliases, "{source}\n{:?}", out.diags);
+        });
+    }
+}
+
+#[test]
+fn nested_descriptor_replacement_and_element_mutation_have_different_targets() {
+    let decl = concat!(
+        "struct R: data []uint,other []uint\n",
+        "read(p *uint,k uint): *p=k\n",
+        "change(p *[]uint) uint { (*p)[0]=0; 0 }\n",
+        "shift(p *[]uint) uint { *p=(*p)[1..]; 0 }\n");
+    for (effect, aliases) in [
+        ("change(&r.data)", true), ("change(q)", true), ("change(&r.other)", false),
+        ("shift(&r.data)", false), ("shift(q)", false),
+    ] {
+        let source = format!("{decl}f():\n a=[1,2]\n b=[3,4]\n r=R{{a[:],b[:]}}\n q=&r.data\n read(&a[0],{effect})\n");
+        with_call(&source, |c, cfg, facts, sum, _| {
+            let out = solve_cfg(c, cfg, sum, facts);
+            assert_eq!(out.diags.iter().any(|d| d.kind == DIAG_ALIAS_MUT), aliases, "{source}\n{:?}", out.diags);
+        });
+    }
+}
+
+#[test]
+fn implicit_receiver_keeps_nested_pointer_field_aliases() {
+    let source = concat!(
+        "struct Box: value uint\n",
+        "struct Record: box Box,other *Box\n",
+        "Box.put(n uint): value=n\n",
+        "Record.issue() uint { box.value++; box.value }\n",
+        "f(r *Record) { r.other.put(r.issue()) }\n",
+    );
+    with_call(source, |c, cfg, facts, sum, _| {
+        let out = solve_cfg(c, cfg, sum, facts);
+        assert!(out.diags.iter().any(|d| d.kind == DIAG_ALIAS_MUT), "{:?}", out.diags);
+    });
+}
+
+#[test]
+fn scalar_only_implicit_receiver_masks_remain_field_sensitive() {
+    let source = concat!(
+        "struct R: n uint,m uint\n",
+        "R.issue() uint { n++; n }\n",
+        "write(p *uint,v uint): *p=v\n",
+        "R.f() { write(&m,issue()) }\n",
+    );
+    with_call(source, |c, cfg, facts, sum, _| {
+        let out = solve_cfg(c, cfg, sum, facts);
+        assert!(out.converged && !out.widened);
+        assert!(out.diags.is_empty(), "{:?}", out.diags);
+    });
+}
+
+#[test]
+fn distinct_pointer_slots_do_not_prove_pointees_disjoint() {
+    let source = concat!(
+        "struct S: p *uint\n",
+        "struct R: selected S\n",
+        "write(a **uint,b **uint):\n",
+        " *(*a)=1\n",
+        " *(*b)=2\n",
+        "f(r R[2]) { write(&r[0].selected.p,&r[1].selected.p) }\n",
+    );
+    with_call(source, |c, cfg, facts, sum, _| {
+        let out = solve_cfg(c, cfg, sum, facts);
+        assert!(out.converged && !out.widened);
+        assert!(out.diags.iter().any(|d| d.kind == DIAG_ALIAS_MUT), "{out:?}");
+    });
+}
+
+#[test]
+fn distinct_indexed_aggregate_addresses_do_not_conflict() {
+    let source = concat!(
+        "struct Header: kind byte, opt ?byte, tail byte\n",
+        "stride<T>(p,q *T) uint: (q as uint)-(p as uint)\n",
+        "f(h Header[2]) { stride(&h[0],&h[1]) }\n",
+    );
+    with_call(source, |c, cfg, facts, sum, _| {
+        let out = solve_cfg(c, cfg, sum, facts);
+        assert!(out.converged && !out.widened);
+        assert!(out.diags.is_empty(), "{out:?}");
+    });
+}
+
+#[test]
+fn scalar_slot_replacement_is_distinct_from_nested_pointee_writes() {
+    for (helper, body, expected) in [
+        ("clear", "*a=0 as *uint; *b=0 as *uint", false),
+        ("deep", "*(*a)=1; *(*b)=2", true),
+    ] {
+        let source = format!(
+            "struct R: p *uint\n{helper}(a,b **uint) uses mem {{ {body} }}\nf(r R[2]) uses mem {{ {helper}(&r[0].p,&r[1].p) }}\n"
+        );
+        with_call(&source, |c, cfg, facts, sum, op| {
+            let out = solve_cfg(c, cfg, sum, facts).diags;
+            let alias = out.iter().any(|d| d.kind == DIAG_ALIAS_MUT && d.primary == op.span);
+            assert_eq!(alias, expected, "{helper}: {out:?}");
+        });
+    }
+}

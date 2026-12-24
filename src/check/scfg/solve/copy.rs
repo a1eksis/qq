@@ -127,20 +127,24 @@ pub(super) fn temporary(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, 
     }
     let Some((expr, _)) = c.program.arena.exprs.get(op.origin_expr as usize) else { st.copy_deps(dst, src); return };
     match expr {
-        Expr::Field { base, name } if name == "ptr" || matches!(c.expr_res.get(&ExprId(op.origin_expr)),
-            Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. })) => {
-            st.copy_deps(dst, src);
-            let owner_temp = root_kind(src) == SC_ROOT_TEMP && facts.owns(c.ty_of(*base));
-            let storage_pointer = name == "ptr" && c.vec_buf_elem(c.ty_of(*base)).is_some();
-            if storage_pointer || (!has_deps(st, dst) && facts.owns(c.ty_of(*base))) {
+        Expr::Field { base, name } => {
+            let id = ExprId(op.origin_expr);
+            let storage = alias::storage_pointer(c, id, *base, name);
+            let method = matches!(c.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }));
+            if storage || method { st.copy_deps(dst, src); }
+            else { field(c, cfg, st, facts, op, (dst, src), *base); }
+            // An untracked allocation pointer remains tied to the owning receiver.
+            let owner = facts.owns(c.ty_of(*base));
+            if (storage && c.vec_buf_elem(c.ty_of(*base)).is_some())
+                || (owner && (method || matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. })) && !has_deps(st, dst)) {
                 let key = alias::expr_key(c, cfg, *base, 0);
                 let target = if key != u64::MAX && root_kind(key) != SC_ROOT_TEMP { key } else { src };
                 add_anchor(st, dst, target, op.span);
-            } else if (owner_temp && name != "ptr") || (!has_deps(st, dst) && root_kind(src) != SC_ROOT_TEMP) {
+            } else if (method && owner && root_kind(src) == SC_ROOT_TEMP)
+                || ((method || storage) && !has_deps(st, dst) && root_kind(src) != SC_ROOT_TEMP) {
                 add_anchor(st, dst, src, op.span);
             }
         }
-        Expr::Field { base, .. } => field(c, cfg, st, facts, op, (dst, src), *base),
         Expr::Deref(_) => deref(c, st, facts, op, dst, src),
         Expr::Index { base, .. } => {
             if let Ty::Slice { inner, .. } = *c.types.get(c.ty_of(*base))

@@ -58,6 +58,20 @@ main() uses mem:
  value uint=0
  shadow(&value)
 ''', True, ()),
+    "scalar_pointer_slot_replacement": ('''struct R: p *uint
+clear(a,b **uint) uses mem:
+ *a=0 as *uint
+ *b=0 as *uint
+f(r R[2]) uses mem:
+ clear(&r[0].p,&r[1].p)
+''', True, ()),
+    "nested_pointer_slot_write": ('''struct R: p *uint
+deep(a,b **uint) uses mem:
+ *(*a)=1
+ *(*b)=2
+f(r R[2]) uses mem:
+ deep(&r[0].p,&r[1].p)
+''', True, ("E132",)),
     "tuple_parameter_invalidation": ('''f(x uint) uint:
  p=&x
  x,n=(2,3)

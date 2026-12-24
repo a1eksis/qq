@@ -1,8 +1,9 @@
 use super::*;
 use super::super::args::actual_args;
+mod write;
 
 #[derive(Clone, Copy)]
-struct AliasPlace { key: u64, group: usize, mutable: bool, index: u64, expr: Option<ExprId> }
+struct AliasPlace { key: u64, group: usize, mutable: bool, expr: Option<ExprId>, slot_address: bool }
 
 fn place_for_expr(cfg: &Scfg, eid: ExprId) -> u32 {
     if let Some(&place) = cfg.expr_places.get(&eid.0) { return place; }
@@ -44,7 +45,16 @@ fn field_index(c: &Checked, cfg: &Scfg, eid: ExprId) -> Option<u64> {
     })
 }
 
-/// Build the same root and field-tag encoding as Selfhost's `expr_place_key`.
+// A storage pointer projects its backing. An ordinary field keeps its own index.
+pub(super) fn storage_pointer(c: &Checked, eid: ExprId, base: ExprId, name: &str) -> bool {
+    name == "ptr" && match c.expr_res.get(&eid) {
+        Some(ExprRes::SlicePtr) => true,
+        Some(ExprRes::FieldAccess(_, 0)) => c.vec_buf_elem(c.ty_of(base)).is_some(),
+        _ => false,
+    }
+}
+
+/// Build a canonical key from the resolved root and field path.
 pub(super) fn expr_key(c: &Checked, cfg: &Scfg, eid: ExprId, _depth: u8) -> u64 {
     let mut cur = eid;
     let mut fields = Vec::new();
@@ -55,7 +65,7 @@ pub(super) fn expr_key(c: &Checked, cfg: &Scfg, eid: ExprId, _depth: u8) -> u64 
             Expr::Cast { inner, .. } => cur = *inner,
             Expr::Slice { base, .. } | Expr::Index { base, .. } => { fields.clear(); cur = *base; }
             Expr::Field { base, name } => {
-                if name == "ptr" { fields.clear(); cur = *base; continue; }
+                if storage_pointer(c, cur, *base, name) { fields.clear(); cur = *base; continue; }
                 let Some(index) = field_index(c, cfg, cur) else { return u64::MAX };
                 fields.push(index); cur = *base;
             }
@@ -79,13 +89,37 @@ pub(super) fn expr_key(c: &Checked, cfg: &Scfg, eid: ExprId, _depth: u8) -> u64 
     u64::MAX
 }
 
-fn const_index(c: &Checked, eid: ExprId) -> u64 {
-    let mut id = eid;
-    if let Expr::AddrOf(inner) = c.program.arena.get_expr(id).0 { id = *inner; }
-    if let Expr::Field { base, name } = c.program.arena.get_expr(id).0 && name != "ptr" { id = *base; }
-    if let Expr::Index { idx, .. } = c.program.arena.get_expr(id).0
-        && let Expr::Int(n) = c.program.arena.get_expr(*idx).0 { return n.saturating_add(1); }
-    0
+// Distinct slot addresses can be disjoint even when references loaded from them alias.
+fn indexed_slot(c: &Checked, cfg: &Scfg, eid: ExprId) -> Option<(u64, u64)> {
+    let Expr::AddrOf(mut id) = *c.program.arena.get_expr(eid).0 else { return None };
+    for _ in 0..16 {
+        match *c.program.arena.get_expr(id).0 {
+            Expr::Field { base, .. } if matches!(c.types.get(c.ty_of(base)), Ty::Struct(_))
+                && matches!(c.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) => id = base,
+            Expr::Index { base, idx, .. } => {
+                let Expr::Int(n) = *c.program.arena.get_expr(idx).0 else { return None };
+                if !matches!(c.types.get(c.ty_of(base)), Ty::Array { .. } | Ty::Slice { .. } | Ty::Bytes)
+                    && c.vec_buf_elem(c.ty_of(base)).is_none() { return None; }
+                // An index or dereference in the base can select another descriptor.
+                let mut root = base;
+                while let Expr::Field { base, .. } = *c.program.arena.get_expr(root).0 {
+                    if !matches!(c.types.get(c.ty_of(base)), Ty::Struct(_))
+                        || !matches!(c.expr_res.get(&root), Some(ExprRes::FieldAccess(..))) { return None; }
+                    root = base;
+                }
+                if !matches!(c.expr_res.get(&root), Some(ExprRes::Local(_) | ExprRes::Global(_))) { return None; }
+                let key = expr_key(c, cfg, base, 0);
+                return (key & (1 << 52) == 0).then_some((key, n));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn distinct_slots(c: &Checked, cfg: &Scfg, left: Option<ExprId>, right: Option<ExprId>) -> bool {
+    let Some((a, b)) = left.zip(right) else { return false };
+    indexed_slot(c, cfg, a).zip(indexed_slot(c, cfg, b)).is_some_and(|((a, i), (b, j))| a == b && i != j)
 }
 
 fn ref_ty(c: &Checked, ty: crate::types::TyId) -> bool {
@@ -104,9 +138,9 @@ fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: 
     vals.iter().enumerate().any(|(i, a)| vals.iter().skip(i + 1).any(|b| {
         a.group != b.group && (a.mutable || b.mutable)
             && (a.expr.is_some() || b.expr.is_some())
-            && !(a.index != 0 && b.index != 0 && a.index != b.index)
-            && !split::disjoint_exprs(c, cfg, st, a.expr, b.expr, dynamic)
             && overlap(a.key, b.key)
+            && !(a.slot_address && b.slot_address && distinct_slots(c, cfg, a.expr, b.expr))
+            && !split::disjoint_exprs(c, cfg, st, a.expr, b.expr, dynamic)
     }))
 }
 
@@ -148,11 +182,13 @@ fn push_expr_borrows(c: &Checked, cfg: &Scfg, st: &State, group: usize, eid: Exp
     let key = expr_key(c, cfg, eid, 0);
     if key == u64::MAX { return; }
     let ty = c.ty_of(eid);
-    let index = const_index(c, eid);
-    let add = |out: &mut Vec<AliasPlace>, key| out.push(AliasPlace { key, group, mutable, index, expr: Some(eid) });
-    add(out, key);
+    let add = |out: &mut Vec<AliasPlace>, key, slot_address| out.push(AliasPlace { key, group, mutable,
+        expr: Some(eid), slot_address });
+    add(out, key, matches!(c.program.arena.get_expr(eid).0, Expr::AddrOf(_)));
     if ref_ty(c, ty) {
-        for d in st.deps.iter().filter(|d| d.place == key && d.physical()) { add(out, d.target); }
+        for d in st.deps.iter().filter(|d| d.place == key && d.physical()) {
+            add(out, d.target, write::direct_slot_dep(c, eid, d));
+        }
     }
 }
 
@@ -164,10 +200,11 @@ fn nested_statements(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, body: &
             Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::With(e) | Stmt::UseBind { value: e, .. }
             | Stmt::DeclVar { value: Some(e), .. } => nested_mutations(c, cfg, st, sum, *e, out, depth + 1),
             Stmt::Assign { target, value, .. } => {
-                let key = expr_key(c, cfg, *target, 0); if key != u64::MAX { out.push(key); }
+                write::target(c, cfg, st, *target, out);
+                nested_mutations(c, cfg, st, sum, *target, out, depth + 1);
                 nested_mutations(c, cfg, st, sum, *value, out, depth + 1);
             }
-            Stmt::IncDec { target, .. } => { let key = expr_key(c, cfg, *target, 0); if key != u64::MAX { out.push(key); } }
+            Stmt::IncDec { target, .. } => { write::target(c, cfg, st, *target, out); }
             Stmt::Defer(body) | Stmt::Trust { body, .. } => nested_statements(c, cfg, st, sum, body, out, depth + 1),
             Stmt::If { cond, then_body, elifs, else_body, .. } => {
                 nested_mutations(c, cfg, st, sum, *cond, out, depth + 1);
@@ -198,19 +235,16 @@ fn nested_mutations(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: Exp
         Expr::Call { callee, .. } => {
             let cs = call_summary(c, sum, eid.0);
             let mut_mask = cs.mut_p | cs.scalar_mut | cs.close_p;
+            let fields = call_sig(c, *callee).map_or(0, |sig|
+                write::receiver_fields(c, sig, cs.scalar_self_fmask));
             if implicit_receiver(c, *callee) && !cs.is_arena && mut_mask & 1 != 0 {
-                out.push((SC_ROOT_PARAM as u64) << 56);
+                write::record(out, (SC_ROOT_PARAM as u64) << 56, fields);
             }
             if let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 {
                 nested_mutations(c, cfg, st, sum, *base, out, depth + 1);
                 if !cs.is_arena && (cs.ret_a & 1 == 0 || cs.ret_b & 1 != 0) && mut_mask & 1 != 0 {
-                    let key = expr_key(c, cfg, *base, 0);
-                    if key != u64::MAX {
-                        out.push(key);
-                        if (cs.mut_p | cs.close_p) & 1 != 0 {
-                            for d in st.deps.iter().filter(|d| d.place == key && d.physical() && d.kind == 1) { out.push(d.target); }
-                        }
-                    }
+                    let full = (cs.mut_p | cs.close_p) & 1 != 0;
+                    write::argument(c, cfg, st, *base, full, if full { 0 } else { fields }, out);
                 }
             }
             for (i, arg) in actual_args(c, eid.0).enumerate() {
@@ -218,13 +252,8 @@ fn nested_mutations(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: Exp
                 let pi = arg.param.unwrap_or(i);
                 let bit = if pi < 63 { 1u64 << (pi + 1) } else { 0 };
                 if (cs.ret_a & bit == 0 || cs.ret_b & bit != 0) && !arena_ty(c, c.ty_of(arg.expr)) && mut_mask & bit != 0 {
-                    let key = expr_key(c, cfg, arg.expr, 0);
-                    if key != u64::MAX {
-                        out.push(key);
-                        if (cs.mut_p | cs.close_p) & bit != 0 {
-                            for d in st.deps.iter().filter(|d| d.place == key && d.physical() && d.kind == 1) { out.push(d.target); }
-                        }
-                    }
+                    let full = (cs.mut_p | cs.close_p) & bit != 0;
+                    write::argument(c, cfg, st, arg.expr, full, 0, out);
                 }
             }
             for gi in 0..63 { if cs.glob_mut & (1 << gi) != 0 { out.push((SC_ROOT_GLOBAL as u64) << 56 | gi); } }
@@ -326,7 +355,7 @@ pub(super) fn literal_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, 
         let ty = c.ty_of(value);
         let mut nested = Vec::new();
         nested_mutations(c, cfg, st, sum, value, &mut nested, 0);
-        for key in nested { places.push(AliasPlace { key, group, mutable: true, index: 0, expr: None }); }
+        for key in nested { places.push(AliasPlace { key, group, mutable: true, expr: None, slot_address: false }); }
         if matches!(c.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }) { continue; }
         let field_ty = field_types.get(group).copied().unwrap_or(c.types.error);
         if field_ty != c.types.error && !facts.escape(field_ty) && !facts.owns(field_ty) { continue; }
@@ -366,7 +395,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
     let mut vals = Vec::with_capacity(total * 3);
     let mut group = 0;
     if implicit_self {
-        vals.push(AliasPlace { key: (SC_ROOT_PARAM as u64) << 56, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, index: 0, expr: None });
+        vals.push(AliasPlace { key: (SC_ROOT_PARAM as u64) << 56, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, expr: None, slot_address: false });
         group += 1;
     } else if op.place != SC_NO {
         let key = place_key(cfg, op.place);
@@ -375,17 +404,17 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
             _ => None,
         };
         if key != u64::MAX && root_kind(key) != SC_ROOT_TEMP {
-            vals.push(AliasPlace { key, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, index: 0, expr: recv });
+            vals.push(AliasPlace { key, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, expr: recv, slot_address: false });
         }
         if recv.is_some_and(|r| matches!(c.types.get(c.ty_of(r)), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes)) {
             for d in st.deps.iter().filter(|d| d.place == key && d.physical() && d.kind == 1) {
-                vals.push(AliasPlace { key: d.target, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, index: 0, expr: recv });
+                vals.push(AliasPlace { key: d.target, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, expr: recv, slot_address: false });
             }
         }
         if let Some(recv) = recv {
             let mut nested = Vec::new();
             nested_mutations(c, cfg, st, sum, recv, &mut nested, 0);
-            for key in nested { vals.push(AliasPlace { key, group, mutable: true, index: 0, expr: None }); }
+            for key in nested { vals.push(AliasPlace { key, group, mutable: true, expr: None, slot_address: false }); }
         }
         group += 1;
     }
@@ -396,7 +425,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         let ty = c.ty_of(arg.expr);
         let mut nested = Vec::new();
         nested_mutations(c, cfg, st, sum, arg.expr, &mut nested, 0);
-        for key in nested { vals.push(AliasPlace { key, group, mutable: true, index: 0, expr: None }); }
+        for key in nested { vals.push(AliasPlace { key, group, mutable: true, expr: None, slot_address: false }); }
         if matches!(c.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }) { group += 1; continue; }
         let expected_ty = super::super::args::parameter_ty(c, op.origin_expr, Some(pi));
         let param_ty = expected_ty.unwrap_or(ty);
@@ -406,7 +435,6 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         if param_ty == ty && mutable_ref_ty(c, ty) { mutable = true; }
         if arena_ty(c, ty) { mutable = false; }
         if matches!(c.types.get(param_ty), Ty::Str | Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. }) { mutable = false; }
-        let index = const_index(c, arg.expr);
         let direct = expr_key(c, cfg, arg.expr, 0);
         let ptr_field = direct != u64::MAX && matches!(c.program.arena.get_expr(arg.expr).0, Expr::Field { .. }) && matches!(c.types.get(ty), Ty::Ptr { .. });
         let non_owning_str_field = matches!(c.types.get(ty), Ty::Str) && match c.program.arena.get_expr(arg.expr).0 {
@@ -417,15 +445,18 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         let direct = if ptr_field { u64::MAX } else { direct };
         let key = if direct != u64::MAX { direct } else { place_key(cfg, pid) };
         if !ptr_field && !non_owning_str_field && key != u64::MAX && (direct != u64::MAX || root_kind(key) != SC_ROOT_TEMP) {
-            vals.push(AliasPlace { key, group, mutable, index, expr: Some(arg.expr) });
+            vals.push(AliasPlace { key, group, mutable, expr: Some(arg.expr),
+                slot_address: matches!(c.program.arena.get_expr(arg.expr).0, Expr::AddrOf(_)) });
         }
         let dep_mut = mutable && !((cs.scalar_mut & bit != 0) && (cs.mut_p | cs.close_p) & bit == 0);
+        let scalar_slot_write = cs.scalar_mut & bit != 0 && (cs.mut_p | cs.close_p) & bit == 0;
         if (ref_ty(c, ty) || is_view_ty(c, ty)) && key != u64::MAX {
             for d in st.deps.iter().filter(|d| (dep_matches(d.place, place_key(cfg, pid)) || dep_matches(d.place, direct)) && d.physical()) {
                 let dep_mut = dep_mut && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));
-                vals.push(AliasPlace { key: d.target, group, mutable: dep_mut, index, expr: Some(arg.expr) });
+                let slot_address = write::direct_slot_dep(c, arg.expr, d) || (scalar_slot_write && d.kind == 1);
+                vals.push(AliasPlace { key: d.target, group, mutable: dep_mut, expr: Some(arg.expr), slot_address });
                 for d2 in st.deps.iter().filter(|d2| dep_matches(d2.place, d.target) && d2.physical()) {
-                    vals.push(AliasPlace { key: d2.target, group, mutable: dep_mut, index, expr: Some(arg.expr) });
+                    vals.push(AliasPlace { key: d2.target, group, mutable: dep_mut, expr: Some(arg.expr), slot_address: false });
                 }
             }
         }
@@ -434,7 +465,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         }
         group += 1;
     }
-    for gi in 0..63 { if cs.glob_mut & (1 << gi) != 0 { vals.push(AliasPlace { key: (SC_ROOT_GLOBAL as u64) << 56 | gi, group, mutable: true, index: 0, expr: None }); } }
+    for gi in 0..63 { if cs.glob_mut & (1 << gi) != 0 { vals.push(AliasPlace { key: (SC_ROOT_GLOBAL as u64) << 56 | gi, group, mutable: true, expr: None, slot_address: false }); } }
     conflicts(c, cfg, st, &vals, dynamic)
 }
 

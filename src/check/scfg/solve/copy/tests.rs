@@ -105,3 +105,22 @@ fn indexed_string_getters_keep_backing_without_borrowing_the_table() {
     let source = format!("{decl}f() str {{ b byte[1]; a=[b[..] as str]; first(a[..]) }}\n");
     assert!(findings(&source).iter().any(|d| d.kind == DIAG_ESCAPE), "{source}");
 }
+
+#[test]
+fn named_pointer_fields_copy_only_the_selected_backing() {
+    for field in ["ptr", "selected"] {
+        let decl = format!("struct R: {field} *uint,other *uint\n");
+        for (init, escapes) in [("ext,&a", false), ("&a,ext", true)] {
+            let source = format!("{decl}f(ext *uint) *uint {{ a=1; r=R{{{init}}}; r.{field} }}\n");
+            let out = findings(&source);
+            assert_eq!(out.iter().any(|d| d.kind == DIAG_ESCAPE), escapes, "{source}\n{out:?}");
+        }
+        for (changed, invalid) in [("a", true), ("b", false)] {
+            let source = format!("{decl}f() uint {{ a=1; b=2; r=R{{&a,&b}}; v=r.{field}; {changed}=4; *v }}\n");
+            let out = findings(&source);
+            assert_eq!(out.iter().any(|d| d.kind == DIAG_VIEW_MUT), invalid, "{source}\n{out:?}");
+        }
+        let source = format!("{decl}f(ext *uint) *uint {{ a=1; b=2; r=R{{&a,&b}}; r.{field}=ext; r.{field} }}\n");
+        assert!(findings(&source).is_empty(), "{source}");
+    }
+}

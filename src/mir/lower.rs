@@ -1,6 +1,6 @@
 use crate::ast::{Expr, ExprId, GuardAction, Stmt, StmtId};
 use crate::check::{Checked, FnSig};
-use crate::mir::{BasicBlock, BlockId, ExternFn, ExternTy, Inst, Local, MirFn, MirProgram, TRAP_REQ, Term, fn_is_fallible, fn_uses_sret};
+use crate::mir::{BasicBlock, BlockId, Inst, Local, MirFn, MirProgram, TRAP_REQ, Term, fn_is_fallible, fn_uses_sret};
 use crate::span::Span;
 use crate::types::{Effects, ErrSet, FnId, MAX_TYPE_BYTES, StructId, Ty, TyId, TypeArena, align_up};
 use std::collections::{HashMap, HashSet};
@@ -263,27 +263,7 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
         Some(id)
     } else { None };
 
-    let extern_ty = |id| match *checked.types.get(id) {
-        Ty::Void => ExternTy::Void,
-        Ty::Bool => ExternTy::Bool,
-        Ty::Int { bits, signed } => ExternTy::Int { bits, signed },
-        Ty::Float { bits: 32 } => ExternTy::F32,
-        Ty::Float { .. } => ExternTy::F64,
-        Ty::Enum(_) if checked.types.is_scalar(id) => ExternTy::Int { bits: 32, signed: false },
-        Ty::Ptr { is_const, .. } => ExternTy::Ptr { is_const },
-        // Aggregate addresses and qq function pointers retain their word ABI.
-        _ => ExternTy::Int { bits: 64, signed: false },
-    };
-    let externs = checked
-        .externs
-        .iter()
-        .map(|e| ExternFn {
-            id: e.id,
-            link_name: e.link_name.clone(),
-            params: e.params.iter().map(|p| extern_ty(p.1)).collect(),
-            ret: extern_ty(e.ret),
-        })
-        .collect();
+    let (externs, extern_records) = super::extern_abi::lower(checked)?;
 
     let mut addr_taken_fns: Vec<FnId> = fns
         .iter()
@@ -302,6 +282,7 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
     Ok(MirProgram {
         fns,
         externs,
+        extern_records,
         rodata: rodata.bytes,
         globals_size,
         init_fn,

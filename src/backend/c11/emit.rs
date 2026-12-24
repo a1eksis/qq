@@ -1,23 +1,7 @@
+use super::extern_abi::extern_repr;
 use super::analyze::{FnInfo, LK, analyze_fn, bin_result_kind, branch_layout, is_self_recursive, un_result_kind};
 use super::{push_u64, u64_params};
 use crate::mir::{ExternTy, Inst, Local, MBinOp, MUnOp, MirFn, MirProgram, RuntimeFn, Term};
-
-pub(super) fn extern_repr(ty: ExternTy) -> (&'static str, LK) {
-    use ExternTy::*;
-    match ty {
-        Void => ("void", LK::Int),
-        Bool => ("_Bool", LK::Int),
-        F32 => ("float", LK::F32),
-        F64 => ("double", LK::F64),
-        Ptr { is_const } => (if is_const { "const void*" } else { "void*" }, LK::Ptr),
-        Int { bits, signed } => (match (bits, signed) {
-            (8, true) => "int8_t", (8, false) => "uint8_t",
-            (16, true) => "int16_t", (16, false) => "uint16_t",
-            (32, true) => "int32_t", (32, false) => "uint32_t",
-            (_, true) => "int64_t", (_, false) => "uint64_t",
-        }, LK::Int),
-    }
-}
 
 pub(crate) fn emit_sig(s: &mut String, prog: &MirProgram, f: &MirFn, f_ptr_params: &[bool]) {
     let small = (f.blocks.len() <= 3 && f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= 32)
@@ -265,13 +249,15 @@ fn emit_inst(s: &mut String, ctx: &mut Ctx<'_>, prog: &MirProgram, ptr_params: &
         }
         Inst::ExternCall { dst, func, args } => {
             let ex = &prog.externs[func.0 as usize];
-            let ret = (!matches!(ex.ret, ExternTy::Void)).then(|| extern_repr(ex.ret).1);
+            let sret = matches!(ex.ret, ExternTy::Record(_));
+            let ret = (!sret && !matches!(ex.ret, ExternTy::Void)).then(|| extern_repr(ex.ret).1);
             ctx.emit_call(s, *dst, ret, false, |c, out| {
                 out.push_str("qqx_"); push_u64(out, u64::from(func.0)); out.push('(');
-                for (i, &arg) in args.iter().enumerate() {
+                let params = sret.then_some(ex.ret).into_iter().chain(ex.params.iter().copied());
+                for (i, (&arg, param)) in args.iter().zip(params).enumerate() {
                     if i > 0 { out.push(','); }
-                    let (ty, k) = extern_repr(ex.params[i]);
-                    if matches!(ex.params[i], ExternTy::Int { signed: true, .. }) {
+                    let (ty, k) = extern_repr(param);
+                    if matches!(param, ExternTy::Int { signed: true, .. }) {
                         out.push('('); out.push_str(ty); out.push(')');
                     }
                     c.write_val(out, k, arg);

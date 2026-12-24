@@ -1,6 +1,7 @@
 mod analyze;
 mod crc32;
 mod emit;
+mod extern_abi;
 mod fs_at;
 mod link;
 mod ptr_params;
@@ -278,25 +279,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     if prog.globals_size > 0 && u.globals {
         let _ = writeln!(s, "static _Alignas(16) uint8_t qq_globals[{}];", prog.globals_size);
     }
-    if !u.externs.is_empty() {
-        // Use private C identifiers to avoid collisions with libc declarations and macros.
-        s.push_str("#ifdef __APPLE__\n#define QQ_SYM(s) __asm__(\"_\" s)\n#else\n#define QQ_SYM(s) __asm__(s)\n#endif\n");
-    }
-    for &i in &u.externs {
-        let ex = &prog.externs[i as usize];
-        let _ = write!(s, "extern {} qqx_{}(", emit::extern_repr(ex.ret).0, ex.id.0);
-        if ex.params.is_empty() { s.push_str("void"); }
-        for (pi, &ty) in ex.params.iter().enumerate() {
-            if pi > 0 { s.push(','); }
-            s.push_str(emit::extern_repr(ty).0);
-        }
-        s.push_str(") QQ_SYM(\"");
-        for b in ex.link_name.bytes() {
-            if b.is_ascii_alphanumeric() || b == b'_' { s.push(b as char); }
-            else { let _ = write!(s, "\\{b:03o}"); }
-        }
-        s.push_str("\");\n");
-    }
+    extern_abi::emit(s, prog, &u.externs);
 }
 
 fn emit_body(s: &mut String, prog: &MirProgram, live: &[bool], ptr_params: &[Vec<bool>]) {

@@ -344,18 +344,15 @@ impl Lowerer<'_> {
     fn lower_extern_call(&mut self, call_id: ExprId, eid: ExternId, args: &[CallArg]) -> Val {
         let c = self.c;
         let info = &c.externs[eid.0 as usize];
-        let mut call_args = Vec::with_capacity(info.params.len());
+        let mut call_args = Vec::with_capacity(info.params.len() + usize::from(!c.types.is_scalar(info.ret)));
+        let sret = self.alloc_sret(info.ret, &mut call_args);
         if !self.lower_ordered_args(call_id, args, |i| info.params[i].1, info.params.len(), &[], &mut call_args) {
             return Val::Void;
         }
         let ret = info.ret;
-        let dst = (ret != c.types.void).then(|| self.new_local());
+        let dst = (ret != c.types.void && sret.is_none()).then(|| self.new_local());
         self.emit(Inst::ExternCall { dst, func: eid, args: call_args });
-        match dst {
-            Some(d) if c.types.is_scalar(ret) => Val::Scalar(self.normalize_scalar(d, ret)),
-            Some(d) => Val::Addr(d),
-            None => Val::Void,
-        }
+        call_result(sret, dst.map(|d| self.normalize_scalar(d, ret)))
     }
 
     fn alloc_sret(&mut self, ret: TyId, call_args: &mut Vec<Local>) -> Option<Local> {

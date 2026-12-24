@@ -4,6 +4,7 @@ mod call;
 mod ctrl;
 mod destruction;
 mod expr;
+mod extern_abi;
 mod fmt;
 mod fstr;
 mod globals;
@@ -15,6 +16,7 @@ mod opt;
 mod opt_loop;
 mod stmt;
 
+pub use extern_abi::ExternRecord;
 pub use fmt::sanitize_name;
 pub use lower::{lower, lower_opts, try_lower_opts};
 pub use opt::{eval_bin, eval_un, optimize};
@@ -321,7 +323,7 @@ pub struct MirFn {
     pub blocks: Vec<BasicBlock>,
 }
 
-/// Scalar ABI at a foreign call boundary. MIR locals still hold raw 64-bit words.
+/// C value types at a foreign call boundary. MIR carries records by address.
 #[derive(Debug, Clone, Copy)]
 pub enum ExternTy {
     Void,
@@ -330,6 +332,7 @@ pub enum ExternTy {
     F32,
     F64,
     Ptr { is_const: bool },
+    Record(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -344,6 +347,7 @@ pub struct ExternFn {
 pub struct MirProgram {
     pub fns: Vec<MirFn>,
     pub externs: Vec<ExternFn>,
+    pub extern_records: Vec<ExternRecord>,
     /// Read-only constant bytes (strings). Always non-empty (at least 1 byte).
     pub rodata: Vec<u8>,
     /// Total byte size of writable zero-initialized module globals (16-byte aligned).

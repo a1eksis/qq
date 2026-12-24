@@ -12,7 +12,14 @@ from pathlib import Path
 
 from direct_host import direct_runner
 from torture_output import run_cmd
-from torture_backends import COMPAT_SUITES, ROOT, TARGETS, run_suite_differential, run_trap_parity
+from torture_backends import (
+    COMPAT_SUITES,
+    ROOT,
+    TARGETS,
+    run_suite_differential,
+    run_trap_parity,
+    validate_runner_args,
+)
 
 DEFAULT_SOURCE = ROOT / "tests/qq/backend_interactions.qq"
 FEATURE_TARGETS = ("x86_64-linux", "aarch64-linux", "riscv64-linux", "wasm32")
@@ -102,8 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=30.0)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
-    if args.jobs < 1:
-        ap.error("--jobs must be positive")
+    validate_runner_args(ap, args)
 
     source = (ROOT / args.source).resolve()
     if not source.is_file():

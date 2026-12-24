@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import re
 import sys
@@ -1486,7 +1487,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--timeout", type=float, default=20.0, help="Per-subprocess timeout in seconds (default 20s)")
     ap.add_argument("-v", "--verbose", action="store_true", help="Show full diffs for every mismatch")
     ap.add_argument("--json-out", default=None, help="Optional JSON output path")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    validate_runner_args(ap, args)
+    return args
+
+
+def validate_runner_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--timeout must be positive and finite")
 
 
 def main(argv: list[str] | None = None) -> int:

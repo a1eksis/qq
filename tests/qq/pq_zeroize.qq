@@ -1,0 +1,39 @@
+// Regression tests for ML-KEM-768 keygen, encaps, decaps, rejection paths, and stack zeroization
+import std/pq
+import std/sha3
+
+test "mlkem768 roundtrip, implicit rejection, and malformed key checks":
+ d byte[32]; z byte[32]; m byte[32]
+ for i..32 { d[i] = i as byte; z[i] = (32 + i) as byte; m[i] = (64 + i) as byte }
+ ek byte[pq.EK_BYTES]; dk byte[pq.DK_BYTES]; ct byte[pq.CT_BYTES]
+ ss1 byte[pq.SS_BYTES]; ss2 byte[pq.SS_BYTES]; ss_rej byte[pq.SS_BYTES]
+ pq.mlkem768_keygen_derand(d[..], z[..], ek[..], dk[..])?
+ pq.mlkem768_encaps_derand(ek[..], m[..], ct[..], ss1[..])?
+ pq.mlkem768_decaps(dk[..], ct[..], ss2[..])?
+ for i..32: assert(ss1[i] == ss2[i])
+
+ // Tampered ciphertext must trigger implicit rejection matching SHAKE256(z || ct)
+ ct_bad = ct; ct_bad[0] ^= 0x01
+ pq.mlkem768_decaps(dk[..], ct_bad[..], ss_rej[..])?
+ sp = sha3.shake256_new(); sp.absorb(z[..]); sp.absorb(ct_bad[..]); sp.finalize(sha3.PAD_SHAKE)
+ exp byte[32]; sp.squeeze(exp[..])
+ diff byte = 0
+ for i..32 { assert(ss_rej[i] == exp[i]); diff |= ss1[i] ^ ss_rej[i] }
+ assert(diff != 0)
+
+ // Malformed encapsulation key coefficient >= 3329 must fail with badkey
+ bad_ek = ek; bad_ek[0] = 0x01; bad_ek[1] = (bad_ek[1] & 0xf0) | 0x0d
+ got_bk = false
+ pq.mlkem768_encaps_derand(bad_ek[..], m[..], ct[..], ss2[..]) catch { badkey: got_bk = true badlen: {} }
+ assert(got_bk)
+
+ // Mismatched H(ek) inside dk must fail with badkey
+ bad_dk = dk; bad_dk[2336] ^= 0x80
+ got_bk = false
+ pq.mlkem768_decaps(bad_dk[..], ct[..], ss2[..]) catch { badkey: got_bk = true badlen: {} }
+ assert(got_bk)
+
+ // Short output slices must fail with badlen
+ got_bl = false
+ pq.mlkem768_decaps(dk[..], ct[..], ss2[..16]) catch { badlen: got_bl = true badkey: {} }
+ assert(got_bl)

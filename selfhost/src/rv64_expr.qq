@@ -188,12 +188,28 @@ _emit_val(g *RGen, eid, dst uint):
   return
  if k == EK_COALESCE { _emit_coalesce(g, ex, ei.ty, dst); return }
 
+// Clear whole words before writing narrow fields so padding stays zero.
+// Six frame stores fit in the space of a memset setup and call.
+_zero_gaps(g *RGen, si const *SInfo, d, order, n uint) bool uses alloc:
+ if d>2048 || ((si.size|d)&7)!=0 || si.size>=512: return false
+ words=(1<<(si.size>>3))-1
+ for i..n:
+  fi=g.sm.tids[order+i]
+  if fi==NO: continue
+  f=g.sm.sfields[si.f_s+fi]
+  if (f.off&7)==0 && is_scalar(g.sm,f.ty) && g.sm.ty_size(f.ty)==8: words&=~(1<<(f.off>>3))
+ if popcnt(words)>6: return false
+ while words!=0:
+  st_w_fp(g,ZERO,d-(ctz(words)<<3))
+  words&=words-1
+ true
+
 _emit_struct(g *RGen, ex Expr, ei ExprInfo, dst uint):
  si = g.sm.structs[g.sm.tys[ei.ty].a]
  d = if dst != 0 && !fstr_push.ret_slot(g.sm, g.cur_fn, dst, &g.loc_off): dst else: alloc_tmp_ty(g, ei.ty)
  cov = 0
  if ex.c == si.f_n { for k..si.f_n: cov += g.sm.ty_size(g.sm.sfields[si.f_s + k].ty) }
- if cov != si.size: emit_zero_fp(g, d, si.size)
+ if cov != si.size && !_zero_gaps(g,&si,d,ei.ord_s,ex.c): emit_zero_fp(g, d, si.size)
  cb = g.clean.len
  for i..ex.c:
   fi = g.sm.tids[ei.ord_s + i]; if fi == NO: continue

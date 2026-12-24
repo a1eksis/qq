@@ -489,6 +489,7 @@ def check_rv64_sret_and_std(qq, env, td):
         "import std/url\n"
         "import std/yaml\n"
         "import std/regex\n"
+        "import std/template\n"
         "_read(p *uint) uint:\n"
         " acc = *p\n"
         " for i..4: acc += i\n"
@@ -507,6 +508,7 @@ def check_rv64_sret_and_std(qq, env, td):
         " d = yaml.parse(\"k: v\\n\") !_ { return 3 }\n"
         " _ = d\n"
         " r = regex.compile(\"ab+c\") !_ { return 4 }\n"
+        " _ = template.compile(\"hi {{ user }}\") !_ { return 8 }\n"
         " ok = r.is_match(\"abbc\")\n"
         " r.close()\n"
         " if ok: 0 else: 5\n"
@@ -517,7 +519,7 @@ def check_rv64_sret_and_std(qq, env, td):
         if rel:
             cmd.insert(2, "--release")
         subprocess.run(cmd, env=env, check=True)
-    print("  PASS riscv64-linux  : sret + std/{url,yaml,regex} verified (release + debug)!")
+    print("  PASS riscv64-linux  : sret + std/{url,yaml,regex,template} verified (release + debug)!")
 
 
 def check_rv64_fp_rtz(qq, env, td):

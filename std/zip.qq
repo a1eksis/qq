@@ -74,15 +74,14 @@ struct _Local:
 
 _by_off(a,b _Local) int: (a.off as int)-(b.off as int)
 
-/// Accept only regular files and directories, including Unix and Windows attributes.
+/// Accept only regular files and directories across all creator OS tags.
 _kind(h str,dir bool)!unsafe:
  attrs=bytes.read_u32_le(h,38)
- if (attrs&8)!=0||((attrs&16)!=0&&!dir): fail unsafe
- if h[5] in 0,3,10,14,16,19:
-  // Reject Windows device (0x40) and NTFS reparse point (0x400) flags.
-  if (attrs&0x0440)!=0: fail unsafe
-  kind=(attrs>>28)&15
-  if kind!=0&&kind!=(if dir: 4 else: 8): fail unsafe
+ // Reject volume labels (0x08), file entries marked as dirs (0x10), Windows devices (0x40), and NTFS reparse points (0x400).
+ if (attrs&0x0448)!=0||((attrs&16)!=0&&!dir): fail unsafe
+ // Reject any non-zero Unix file type other than regular file (8) or directory (4).
+ kind=(attrs>>28)&15
+ if kind!=0&&kind!=(if dir: 4 else: 8): fail unsafe
 
 // Parse the central directory first to bound the entire result before decoding.
 _index(s str,start,end,count,max_total uint,a *Archive,locals *vec.Vec<_Local>)!badzip|unsafe|limit uses alloc:
@@ -295,13 +294,25 @@ test "ZIP32 rejects unsafe names, special files, mismatched headers and bad CRC"
  raw[6]|=1; raw[cd+8]|=1; assert(_error(raw.as_str(),1,4)==1)
  raw[6]^=1; raw[cd+8]^=1
  raw[cd+5]=3; raw[cd+41]=0xa0; assert(_error(raw.as_str(),1,4)==2)
- // Reject NTFS reparse points, Windows devices, and Unix symlinks smuggled under DOS/NTFS/VFAT/BeOS.
- for os in [0,10,14,16]:
-  raw[cd+5]=os as byte; raw[cd+41]=0xa0; assert(_error(raw.as_str(),1,4)==2)
+ // Reject NTFS reparse points, Windows devices, and Unix special file types across all creator OS tags.
+ for os in [0,1,3,7,10,11,14,16,19,255]:
+  raw[cd+5]=os as byte
+  for hi in [0x10,0x20,0x40,0x60,0xa0,0xc0]:
+   raw[cd+41]=hi as byte; assert(_error(raw.as_str(),1,4)==2)
   raw[cd+41]=0; bytes.write_u16_le(raw[..],cd+38,0x0400); assert(_error(raw.as_str(),1,4)==2)
   bytes.write_u16_le(raw[..],cd+38,0x0040); assert(_error(raw.as_str(),1,4)==2)
   bytes.write_u16_le(raw[..],cd+38,0x0020); a_win=parse_str(raw.as_str(),1,4)?; assert(a_win.len()==1)
-  bytes.write_u16_le(raw[..],cd+38,0)
+  raw[cd+41]=0x80; a_reg=parse_str(raw.as_str(),1,4)?; assert(a_reg.len()==1)
+  raw[cd+41]=0; bytes.write_u16_le(raw[..],cd+38,0)
+ // Also verify directory entries accept mode 0x4000 and reject symlinks/reparse points under any OS tag.
+ wd=writer_new(); wd.add_dir("d/")?; draw=wd.finish(); dcd=bytes.read_u32_le(draw[..],draw.len-6)
+ for os in [0,3,7,10,11]:
+  draw[dcd+5]=os as byte
+  draw[dcd+41]=0x40; ad=parse_str(draw.as_str(),1,0)?; assert(ad.len()==1&&ad.entries[0].is_dir)
+  draw[dcd+41]=0xa0; assert(_error(draw.as_str(),1,0)==2)
+  draw[dcd+41]=0x80; assert(_error(draw.as_str(),1,0)==2)
+  draw[dcd+41]=0; bytes.write_u16_le(draw[..],dcd+38,0x0410); assert(_error(draw.as_str(),1,0)==2)
+  bytes.write_u16_le(draw[..],dcd+38,0x0010)
  raw[cd+5]=0; raw[cd+41]=0
  raw[cd+46]='/'; raw[30]='/'; assert(_error(raw.as_str(),1,4)==2)
 

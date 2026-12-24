@@ -40,3 +40,19 @@ test "HPACK rolls back insertions across storage growth and a header limit":
  hpack.decode_block_dyn(&dt, block.as_str(), 3, &out, &hs)?
  assert(dt.size == 123 && dt.get(2) == none && hpack.hdr_name(out.as_str(), hs[6]) == "c")
  assert(hpack.hdr_val(out.as_str(), hs[6]) == value.as_str())
+
+test "All byte values survive every HPACK Huffman bit offset":
+ // The digit zero takes five bits. Each copy shifts the alphabet to a different offset.
+ alphabet = str.repeat("0", 7)
+ for i..256: alphabet.push_byte(i as byte)
+ out = str.buf_new()
+ hs = vec.new<hpack.Hdr>()
+ for i..8:
+  src = alphabet.as_str()[i..]
+  wire = str.buf_from("\x00\x01k")
+  hpack.enc_int(&wire, 7, 0x80, hpack.huf_encoded_len(src))
+  hpack.enc_huf(&wire, src)
+  out.clear()
+  hs.clear()
+  hpack.decode_block(wire.as_str(), 1, &out, &hs)?
+  assert(hs.len == 1 && hpack.hdr_val(out.as_str(), hs[0]) == src)

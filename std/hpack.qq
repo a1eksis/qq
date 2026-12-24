@@ -26,7 +26,7 @@ const _NAME byte[64]=[21,57,0,0,0,0,46,54,0,33,0,0,0,0,48,58,43,37,31,0,34,1,50,
 
 // Direct 8-bit ASCII output table for canonical 5..8-bit codes (x < 254).
 const _HUF_B = "000000001111111122222222aaaaaaaacccccccceeeeeeeeiiiiiiiioooooooosssssssstttttttt    %%%%----....////3333444455556666777788889999====AAAA____bbbbddddffffgggghhhhllllmmmmnnnnpppprrrruuuu::BBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQRRSSTTUUVVWWYYjjkkqqvvwwxxyyzz&*,;XZ"
-
+const _HUF_BITS byte[32]=[5,5,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7,8]
 // Packed RFC 7541 Appendix B Huffman encode table: (bit_len << 32) | code.
 const _HUF_ENC uint[256] = [
  0xd00001ff8,0x17007fffd8,0x1c0fffffe2,0x1c0fffffe3,0x1c0fffffe4,0x1c0fffffe5,0x1c0fffffe6,0x1c0fffffe7,0x1c0fffffe8,0x1800ffffea,0x1e3ffffffc,0x1c0fffffe9,0x1c0fffffea,0x1e3ffffffd,0x1c0fffffeb,0x1c0fffffec,
@@ -47,17 +47,20 @@ const _HUF_ENC uint[256] = [
  0x1a03ffffeb,0x1b07ffffe6,0x1a03ffffec,0x1a03ffffed,0x1b07ffffe7,0x1b07ffffe8,0x1b07ffffe9,0x1b07ffffea,0x1b07ffffeb,0x1c0ffffffe,0x1b07ffffec,0x1b07ffffed,0x1b07ffffee,0x1b07ffffef,0x1b07fffff0,0x1a03ffffee
 ]
 
-const _HUF_CNT byte[31] = [0,0,0,0,0,10,26,32,6,0,5,3,2,6,2,3,0,0,0,3,8,13,26,29,12,4,15,19,29,0,4]
-
-const _HUF_SYM byte[256] = [
- 48,49,50,97,99,101,105,111,115,116,32,37,45,46,47,51,52,53,54,55,56,57,61,65,95,98,100,102,103,104,108,109,
- 110,112,114,117,58,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,89,106,107,113,118,
- 119,120,121,122,38,42,44,59,88,90,33,34,40,41,63,39,43,124,35,62,0,36,64,91,93,126,94,125,60,96,123,92,
- 195,208,128,130,131,162,184,194,224,226,153,161,167,172,176,177,179,209,216,217,227,229,230,129,132,133,134,136,146,154,156,160,
- 163,164,169,170,173,178,181,185,186,187,189,190,196,198,228,232,233,1,135,137,138,139,140,141,143,147,149,150,151,152,155,157,
- 158,165,166,168,174,175,180,182,183,188,191,197,231,239,9,142,144,145,148,159,171,206,215,225,236,237,199,207,234,235,192,193,
- 200,201,202,205,210,213,218,219,238,240,242,243,255,203,204,211,212,214,221,222,223,241,244,245,246,247,248,250,251,252,253,254,
- 2,3,4,5,6,7,8,11,12,14,15,16,17,18,19,20,21,23,24,25,26,27,28,29,30,31,127,220,249,10,13,22
+// MIN selects the shortest possible code after each run of leading ones.
+const _HUF_MIN byte[30]=[0,0,0,0,0,0,0,10,10,11,13,13,14,15,15,19,21,22,23,23,24,26,27,27,28,28,28,28,30,30]
+// GAP counts unused prefixes above the last code at width n. BIAS adds that code's index in LONG.
+// The all-ones EOS would be at index 182 and is rejected before lookup.
+const _HUF_GAP byte[31]=[0,0,0,0,0,0,0,0,0,0,3,3,4,2,2,1,0,0,0,13,18,23,20,11,10,16,17,15,1,0,0]
+const _HUF_BIAS byte[31]=[0,0,0,0,0,0,0,0,0,0,7,10,13,17,19,21,0,0,0,36,49,67,90,110,121,131,147,164,179,0,182]
+const _HUF_LONG byte[182]=[
+ 33,34,40,41,63,39,43,124,35,62,0,36,64,91,93,126,94,125,60,96,123,92,195,208,128,130,
+ 131,162,184,194,224,226,153,161,167,172,176,177,179,209,216,217,227,229,230,129,132,133,134,136,146,154,
+ 156,160,163,164,169,170,173,178,181,185,186,187,189,190,196,198,228,232,233,1,135,137,138,139,140,141,
+ 143,147,149,150,151,152,155,157,158,165,166,168,174,175,180,182,183,188,191,197,231,239,9,142,144,145,
+ 148,159,171,206,215,225,236,237,199,207,234,235,192,193,200,201,202,205,210,213,218,219,238,240,242,243,
+ 255,203,204,211,212,214,221,222,223,241,244,245,246,247,248,250,251,252,253,254,2,3,4,5,6,7,
+ 8,11,12,14,15,16,17,18,19,20,21,23,24,25,26,27,28,29,30,31,127,220,249,10,13,22,
 ]
 
 const _U64_MAX = 0xffff_ffff_ffff_ffff
@@ -180,16 +183,18 @@ enc_header(b *str.Buf,name,val str,never_index bool) uses alloc:
 dyn_table(hard_max uint) DynTable: DynTable{=hard_max max_size=hard_max}
 pkg DynTable.ack_limit(m uint): hard_max=m
 
-DynTable._compact() uses alloc:
+DynTable._compact(lim uint) uses alloc:
  if head>=entries.len: return
  cut=entries[head].noff; n=entries.len-head
- np=str.buf_with_cap(pool.len-cut)
- np.push(pool.as_str()[cut..])
- j=head; i=0
- while j<entries.len:
-  h=entries[j]; h.noff-=cut; h.voff-=cut
-  entries.set(i,h); i++; j++
- entries.truncate(n); head=0; pool.close(); pool=np
+ // Keep normal doubling slack but release oversized backing storage.
+ if (pool.cap>>1)>lim:
+  live=str.buf_from(pool.as_str()[cut..])
+  pool.close(); pool=live
+ else: pool.drain_prefix(cut)
+ for i..n:
+  h=entries[head+i]; h.noff-=cut; h.voff-=cut
+  entries.set(i,h)
+ entries.truncate(n); head=0
 
 DynTable._evict(target uint,pending bool=false) uses alloc:
  while size>target&&head<entries.len:
@@ -199,7 +204,7 @@ DynTable._evict(target uint,pending bool=false) uses alloc:
  if pending: return
  lim=if hard_max>(_U64_MAX-1024)/2: _U64_MAX else: hard_max*2+1024
  if head==entries.len { entries.clear(); pool.clear(); head=0; size=0 }
- elif (head>64&&head>=entries.len-head)||pool.len>lim: _compact()
+ elif (head>64&&head>=entries.len-head)||pool.len>lim: _compact(lim)
 
 /// Evicts entries to meet the byte limit, returning false if it exceeds `hard_max`.
 DynTable.set_max(m uint) bool uses alloc: _set_max(m,false)
@@ -229,38 +234,40 @@ DynTable.close() uses alloc { entries.close(); pool.close(); head=0; size=0; max
 
 const _DEFAULT_MAX_BYTES = 65536
 
-_huf_dec(raw str,out *str.Buf,max_rem uint,tmp *byte[80]) bool uses alloc:
+// Return the width above the decoded byte. Zero means EOS.
+_huf_long(buf uint) uint:
+ bits=~buf
+ ones=clz(bits)
+ if ones>=30: return 0
+ n=_HUF_MIN[ones] as uint
+ while n<=30:
+  back=bits>>(64-n)
+  if back>=(_HUF_GAP[n] as uint): return (n<<8)|(_HUF_LONG[(_HUF_BIAS[n] as uint)-back] as uint)
+  n++
+ 0
+
+_huf_dec(raw str,out *str.Buf,max_rem uint) bool uses alloc:
  rn=raw.len
  if rn==0: return true
- k=0; bp=0; rem=max_rem; bi=0
+ symbols=_HUF_B
+ tmp byte[64]; k=0; bp=0; rem=max_rem; bi=0
  while bi<=rn&&rn-bi>=8:
-  if k>72 { if k>rem: return false; out.push((*tmp)[..k] as str); rem-=k; k=0 }
+  // Leave room for seven short codes and up to eleven more in the last seven bytes.
+  if k>tmp.len-18 { if k>rem: return false; out.push(tmp[..k] as str); rem-=k; k=0 }
   buf=read_u64_be(raw,bi)<<(bp&7)
-  x=buf>>56
-  if x<254:
-   nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bp+=nb; x=buf>>56
-   if x<254:
-    nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bp+=nb; x=buf>>56
-    if x<254:
-     nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bp+=nb; x=buf>>56
-     if x<254:
-      nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bp+=nb; x=buf>>56
-      if x<254:
-       nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bp+=nb; x=buf>>56
-       if x<254:
-        nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bp+=nb; x=buf>>56
-        if x<254 { (*tmp)[k]=_HUF_B[x]; k++; bp+=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; bi=bp>>3; continue }
+  if buf>>56>=254:
+   code=_huf_long(buf)
+   if code==0: return false
+   tmp[k]=(code&255) as byte; k++; bp+=code>>8
+  else:
+   // Seven short codes fit even when the first one starts seven bits in.
+   for _..7:
+    x=buf>>56
+    if x>=254: break
+    nb=_HUF_BITS[x>>3] as uint
+    tmp[k]=symbols[x]; k++; buf<<=nb; bp+=nb
   bi=bp>>3
-  if bi>rn||rn-bi<8: break
-  buf=read_u64_be(raw,bi)<<(bp&7)
-  n=10; first=1016; sym=74
-  while n<=30:
-   c=_HUF_CNT[n] as uint; code=buf>>(64-n)
-   if code<first+c { sym+=code-first; break }
-   sym+=c; first=(first+c)<<1; n++
-  if sym>=256: return false
-  (*tmp)[k]=_HUF_SYM[sym]; k++; bp+=n; bi=bp>>3
- // Tail (<8 input bytes remaining).
+ // Load the last seven bytes or fewer into one word.
  i=bp>>3; sk=bp&7; buf=0; bits=0
  if i<=rn&&rn-i>=4:
   buf=read_u32_be(raw,i)<<32; bits=32; i+=4
@@ -268,42 +275,33 @@ _huf_dec(raw str,out *str.Buf,max_rem uint,tmp *byte[80]) bool uses alloc:
  if sk>bits: return false
  buf<<=sk; bits-=sk
  while true:
-  if i==rn:
-   while bits>=8&&k<80:
-    x=buf>>56
-    if x>=254: break
-    nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
-    (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bits-=nb
-  else:
-   while bits<30&&i<rn { buf|=(raw[i] as uint)<<(56-bits); bits+=8; i++ }
-  if i==rn&&(bits==0||(bits<=7&&(buf>>(64-bits))==((1<<bits)-1))):
+  while bits>=8:
+   x=buf>>56
+   if x>=254: break
+   nb=_HUF_BITS[x>>3] as uint
+   tmp[k]=symbols[x]; k++; buf<<=nb; bits-=nb
+  if bits<8:
+   // Any final symbol must be short and followed by at most seven one bits.
+   if bits>0&&clz(~buf)<bits:
+    x=buf>>56; n=_HUF_BITS[x>>3] as uint
+    if n>bits||clz(~(buf<<n))<bits-n: return false
+    tmp[k]=symbols[x]; k++
    if k>rem: return false
-   if k>0: out.push((*tmp)[..k] as str)
+   out.push(tmp[..k] as str)
    return true
-  if k>=80 { if k>rem: return false; out.push((*tmp)[..k] as str); rem-=k; k=0 }
-  x=buf>>56
-  if x<254:
-   n=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }
-   if n>bits: return false
-   (*tmp)[k]=_HUF_B[x]; k++; buf<<=n; bits-=n
-  else:
-   n=10; first=1016; sym=74
-   while n<=30:
-    c=_HUF_CNT[n] as uint; code=buf>>(64-n)
-    if code<first+c { sym+=code-first; break }
-    sym+=c; first=(first+c)<<1; n++
-   if n>bits||sym>=256: return false
-   (*tmp)[k]=_HUF_SYM[sym]; k++; buf<<=n; bits-=n
+  code=_huf_long(buf); n=code>>8
+  if n==0||n>bits: return false
+  tmp[k]=(code&255) as byte; k++; buf<<=n; bits-=n
  true
 
-_dec_str(s str,pos *uint,out *str.Buf,rem uint,tmp *byte[80]) bool uses alloc:
+_dec_str(s str,pos *uint,out *str.Buf,rem uint) bool uses alloc:
  i=*pos
  if i>=s.len: return false
  b0=s[i] as uint; huf=(b0&0x80)!=0; n=b0&127; p=i+1
  if n==127 { n=dec_int(s,pos,7) else return false; p=*pos }
  if n>s.len-p: return false
  *pos=p+n
- if huf: return _huf_dec(s[p..p+n],out,rem,tmp)
+ if huf: return _huf_dec(s[p..p+n],out,rem)
  if n>rem: return false
  out.push(s[p..p+n]); true
 
@@ -318,7 +316,7 @@ _push_name(dt *DynTable,idx uint,out *str.Buf,rem uint) ?uint uses alloc:
 
 _dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs *vec.Vec<Hdr>) bool uses alloc:
  dt=original; staged=DynTable{}; copied=false
- pos=0; cnt=0; updates=0; base=out.len; stb=_st_blob(); tmp byte[80]
+ pos=0; cnt=0; updates=0; base=out.len; stb=_st_blob()
  while pos<data.len:
   b=data[pos]
   if (b&0x80)!=0:
@@ -347,9 +345,9 @@ _dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Bu
   idx=if v<mp { pos++; v } else: dec_int(data,&pos,pb) else return false
   no=out.len; rem=max_bytes-(no-base); nl=0
   if idx>0: nl=_push_name(dt,idx,out,rem) else return false
-  else { if !_dec_str(data,&pos,out,rem,&tmp): return false; nl=out.len-no }
+  else { if !_dec_str(data,&pos,out,rem): return false; nl=out.len-no }
   vo=no+nl
-  if !_dec_str(data,&pos,out,rem-nl,&tmp): return false
+  if !_dec_str(data,&pos,out,rem-nl): return false
   h=Hdr{no nl vo out.len-vo}
   if inc:
    // Stage only if an unfinished block would relocate the old storage.
@@ -483,9 +481,6 @@ test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
  assert(dtc.size<=128&&dtc.head<64)
  he=str.buf_new(); enc_str_huf(&he,"www.example.com"); assert(he.as_str()=="\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"&&huf_encoded_len("www.example.com")==12)
  he.clear(); enc_str_huf(&he,"\x00\xff"); assert(he.as_str()=="\x02\x00\xff")
- all256=str.buf_with_cap(256); for i..256: all256.push_byte(i as byte)
- hb3=str.buf_new(); hb3.push("\x00\x01k"); enc_int(&hb3,7,0x80,huf_encoded_len(all256.as_str())); enc_huf(&hb3,all256.as_str())
- ob3.clear(); oh3.clear(); decode_block(hb3.as_str(),4,&ob3,&oh3)?; assert(oh3.len==1&&hdr_val(ob3.as_str(),oh3[0])==all256.as_str())
 
 test "hpack atomic DynTable rollback on decode failure":
  dt=dyn_table(4096); dt.add("x-orig","keep")

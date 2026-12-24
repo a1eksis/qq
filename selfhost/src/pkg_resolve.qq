@@ -50,6 +50,9 @@ _env_reg(sp *Pool) str uses io alloc:
  t = strip_trail_slash(str.trim(v))
  if t.len > 0: sp.dup(t) else: ""
 
+_is_file_scheme(s str) bool:
+ s.len >= 7 && (s[0] | 32) == 'f' && (s[1] | 32) == 'i' && (s[2] | 32) == 'l' && (s[3] | 32) == 'e' && s[4] == ':' && s[5] == '/' && s[6] == '/'
+
 _split_slash(s str, out *Vec<str>) uses alloc:
  i = 0
  while i < s.len:
@@ -273,11 +276,14 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
    src_str = join2(sp, "url:", it.val)
   else:
    base = reg_env
+   from_lock = false
    if pi != ast.NO:
     ls = pins[pi].source
     if str.starts_with(ls, "registry:"):
-     if h = str.last_index_of_byte(ls, '#'): base = strip_trail_slash(ls[9..h])
+     if h = str.last_index_of_byte(ls, '#') { base = strip_trail_slash(ls[9..h]); from_lock = true }
    if base.len == 0 { ro.err = "no_registry"; break }
+   if from_lock && _is_file_scheme(base) && (reg_env.len == 0 || base != reg_env):
+    ro.err = "lock_file_registry_denied"; break
    iu = join3(sp, base, "/index/", join2(sp, it.name, ".toml"))
    if !_budget_request(&budget, &ro.err): break
    remaining = MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes

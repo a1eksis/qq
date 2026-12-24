@@ -1,0 +1,29 @@
+import std/par
+import std/str
+import std/sync
+
+struct Ctx: jobs par.Shared<sync.Chan<str.Buf>>, total par.SharedLock<uint>
+
+_produce(jobs par.Shared<sync.Chan<str.Buf>>) uses alloc sync:
+ q=jobs.as_ref()
+ assert(q.send(str.buf_from("one")))
+ assert(q.try_send(str.buf_from("four")))
+ q.shutdown()
+
+_drain(c const *Ctx) uses alloc sync:
+ q=c.jobs.as_ref()
+ assert(q.is_closed() && !q.try_send(str.buf_from("late")))
+ first=q.try_recv() else trap()
+ assert(first.as_str()=="one")
+ second=q.recv() else trap()
+ assert(second.as_str()=="four")
+ if extra=q.recv(): assert(false)
+ guard=c.total.lock()
+ *guard.as_mut()+=first.len+second.len
+
+test "shared channel drains transferred owners after shutdown through a const context":
+ c=Ctx{jobs=par.shared(sync.chan<str.Buf>(2)) total=par.shared_lock<uint>(0)}
+ worker=par.go_void(_produce,c.jobs.clone()) !thread: trap()
+ _=worker.join()
+ _drain(&c)
+ assert(c.total.get()==7 && c.jobs.strong_count()==1)

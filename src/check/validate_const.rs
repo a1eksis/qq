@@ -1,7 +1,7 @@
 //! Const storage policy shared by safety-analysis drivers.
 use super::collect::Checker;
 use super::fx::FxMap;
-use super::safety_util::contains_mut_ptr;
+use super::safety_util::{contains_mut_ptr, std_short_name};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,6 +71,22 @@ impl Checker<'_> {
         }
     }
 
+    // A guard borrows the handle for its lifetime but locks a separate allocation.
+    // Channel operations synchronize access to slots and transfer Send values.
+    fn const_sync_call(&self, func: FnId, result: bool) -> bool {
+        let f = &self.fns[func.0 as usize];
+        let Some(sid) = f.recv else { return false };
+        let si = &self.types.structs[sid.0 as usize];
+        let Some((module, name, args)) = &si.generic_origin else { return false };
+        if *module != f.module || si.module != f.module || args.len() != 1 { return false; }
+        match (std_short_name(self.mod_meta(), *module), name.as_str(), f.name.as_str()) {
+            (Some("par"), "SharedLock", "lock") => result,
+            (Some("sync"), "Chan", "recv" | "try_recv") => true,
+            (Some("sync"), "Chan", "send" | "try_send" | "shutdown") => !result,
+            _ => false,
+        }
+    }
+
     // Follow result paths. A method may return fresh storage from a const receiver.
     pub(super) fn const_rooted(&self, arena: &Arena, mut id: ExprId, facts: &ConstFacts, cx: &ConstCtx) -> bool {
         let rooted = |e| self.const_rooted(arena, e, facts, cx);
@@ -91,7 +107,8 @@ impl Checker<'_> {
                 | Expr::Slice { base, .. } | Expr::Cast { inner: base, .. } => id = *base,
                 Expr::AddrOf(base) => { id = *base; addr = true; }
                 Expr::Call { .. } => match self.expr_res.get(&id) {
-                    Some(ExprRes::MethodCall { recv, func }) if facts.function(*func).returns & 1 != 0 => id = *recv,
+                    Some(ExprRes::MethodCall { recv, func }) if facts.function(*func).returns & 1 != 0
+                        && !self.const_sync_call(*func, true) => id = *recv,
                     Some(ExprRes::IfaceCall { recv, iface, method }) => return rooted(*recv)
                         && self.const_iface_receiver(facts, *iface, *method, true),
                     _ => return false,
@@ -180,7 +197,7 @@ impl Checker<'_> {
         facts: &ConstFacts, cx: &ConstCtx, is_close: bool) {
         self.const_check_std_recv_mem(arena, recv, func, facts, cx, is_close);
         if cx.skip_checks || cx.fn_has_mem || !self.const_rooted(arena, recv, facts, cx) { return; }
-        if is_close || self.const_writes_receiver(facts, func) {
+        if is_close || (self.const_writes_receiver(facts, func) && !self.const_sync_call(func, false)) {
             let name = if self.is_owned_invoke(func) { "closure" } else { &self.fns[func.0 as usize].name };
             self.emit_e114(id, arena.get_expr(id).1, format!("cannot call mutating method '{name}' on 'const' receiver"));
         }

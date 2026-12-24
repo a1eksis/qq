@@ -68,6 +68,37 @@ check(p const *Cursor) uint: p.next()""", "err:E114"),
     _check("condition", _CHECK + "(if p.item.read()==0: q else: r).inc()"),
     _check("shared_read", _SHARED + "_=sh.as_ref().get().read()"),
     _check("shared_write", _SHARED + "sh.as_ref().get().inc()", "err:E114"),
+    _check("shared_chan_payload", """import std/par
+import std/sync
+check() uses alloc sync: _=par.shared(sync.chan<*uint>(1))""", "err:E134"),
+    _check("shared_chan_close", """import std/sync
+check(q const *sync.Chan<uint>) uses alloc sync: q.close()""", "err:E114"),
+    _check("shared_chan_lookalike", """struct Chan<T>: val T
+Chan<T>.send(x T): val=x
+check(q const *Chan<uint>): q.send(1)""", "err:E114"),
+    _check("shared_lock_lookalike", """struct SharedLock<T>: val T
+SharedLock<T>.lock() *T: &val
+check(sl const *SharedLock<uint>): *sl.lock()=1""", "err:E114"),
+    _check("shared_lock_callback", """import std/par
+check(sl const *par.SharedLock<uint>) uses alloc sync: sl.mutate(|p| { *p=1 })""", "err:E114"),
+    _check("shared_lock_immediate", """import std/par
+check(sl const *par.SharedLock<uint>) uses sync: *sl.lock().as_mut()=1"""),
+    _check("shared_lock_temporary", """import std/par
+check(sl const *par.SharedLock<uint>) uses sync:
+ p=sl.lock().as_mut()
+ *p=1""", "err:E122"),
+    _check("shared_lock_released", """import std/par
+check(sl const *par.SharedLock<uint>) uses sync:
+ g=sl.lock()
+ p=g.as_mut()
+ g.close()
+ *p=1""", "err:E130"),
+    _check("shared_lock_owner", """import std/par
+check(sl *par.SharedLock<uint>) uses alloc sync:
+ p const *par.SharedLock<uint> = sl
+ g=p.lock()
+ sl.close()
+ _=g.get()""", "err:E130"),
     _check("iface_read", _STORE + "_=s.value.read()"),
     _check("iface_write", _STORE + "s.value.inc()", "err:E114"),
     _check("iface_get_read", _SOURCE + "_=s.value.get().read()"),

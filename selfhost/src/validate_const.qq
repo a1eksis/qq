@@ -55,6 +55,18 @@ _match_rooted(sm *Sema,first,count uint,facts const *ConstFacts,cx const *ConstC
  for i..count { ar=sm.ctx.arms[first+i]; if _tail(sm,ar.b_s,ar.b_n,facts,cx): return true }
  false
 
+// Keep lifetime borrows separate from const access to synchronized storage.
+_sync_call(sm *Sema,fid uint,result bool) bool:
+ if fid>=sm.fns.len: return false
+ f const *FnInfo=&sm.fns[fid]
+ if f.recv>=sm.structs.len: return false
+ si const *SInfo=&sm.structs[f.recv]
+ if !si.is_mono || si.orig_mod!=f.module || si.module!=f.module || si.orig_n!=1: return false
+ orig=si.orig_name; name=f.name; sn=safety_util.std_short_name(sm.ctx,f.module)
+ if sn=="par" && orig=="SharedLock" && name=="lock": return result
+ if sn!="sync" || orig!="Chan": return false
+ (name in "recv","try_recv") || (!result && (name in "send","try_send","shutdown"))
+
 // Follow result paths. Methods may return fresh storage from a const receiver.
 rooted(sm *Sema,id uint,facts const *ConstFacts,cx const *ConstCtx) bool uses alloc mem:
  ctx=sm.ctx; addr=false
@@ -73,7 +85,9 @@ rooted(sm *Sema,id uint,facts const *ConstFacts,cx const *ConstCtx) bool uses al
   elif k==EK_CAST: id=ex.b
   elif k==EK_CALL:
    ce const *ExprInfo=&sm.einfo[ex.a]
-   if ce.rk==RK_METHOD && ce.r2==0 && returns_receiver(facts,ce.r1): id=ctx.exprs[ex.a].a
+   if ce.rk==RK_METHOD && ce.r2==0 && returns_receiver(facts,ce.r1):
+    if _sync_call(sm,ce.r1,true): return false
+    id=ctx.exprs[ex.a].a
    elif ce.rk==RK_IFACE_CALL:
     iid=ce.r1; mi=ce.r2
     return rooted(sm,ctx.exprs[ex.a].a,facts,cx) && iface_receiver(sm,facts,iid,mi,true)
@@ -138,7 +152,7 @@ check_method_call(sm *Sema,id,recv,fid uint,facts const *ConstFacts,cx const *Co
  f const *FnInfo=&sm.fns[fid]
  if writes || safety_chk.std_recv_mut_or_eff(sm,recv,f.ret,f.decl_eff|f.inf_eff,returns_receiver(facts,fid)):
   note_std_recv_mem(sm,recv,cx)
- if writes && !cx.fn_has_mem && rooted(sm,recv,facts,cx):
+ if writes && !cx.fn_has_mem && rooted(sm,recv,facts,cx) && (is_close || !_sync_call(sm,fid,false)):
   name=if owned.is_invoke(sm,fid): "closure" else: sm.fns[fid].name
   ex const *Expr=&sm.ctx.exprs[id]
   _method_error(sm,id,ex.file,ex.line,ex.col,name)

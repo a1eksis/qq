@@ -46,7 +46,7 @@ fn check_ty(c: &Checked, facts: &Facts, ty: TyId, mode: u8, seen: &mut Vec<(TyId
     }
     if let Some((name, args)) = lambda::send_container_args(&c.types, &c.program.modules, ty) {
         if args.iter().any(|t| !send_ty(c, *t)) { return Some(DIAG_NON_SEND); }
-        if shared && !matches!(name, "Shared" | "SharedLock" | "OneShot" | "SyncCell") { return Some(DIAG_NON_SEND); }
+        if shared && !matches!(name, "Shared" | "SharedLock" | "OneShot" | "SyncCell" | "Chan") { return Some(DIAG_NON_SEND); }
         let next = if name == "Shared" { 3 } else if mode == 0 && name == "Chan" { 1 } else { 2 };
         return args.iter().find_map(|t| check_ty(c, facts, *t, next, seen));
     }

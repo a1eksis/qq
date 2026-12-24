@@ -85,8 +85,8 @@ impl Checker<'_> {
             if let Some(&bad) = args.iter().find(|&&t| !is_send_ty(&self.types, mm, t, &mut Vec::new())) {
                 return Some(format!("'{name}<{}>' requires a Send element type", self.diagnostic_type(bad)));
             }
-            if shared && !matches!(name, "Shared" | "SharedLock" | "OneShot" | "SyncCell") { return Some(sync_error()); }
-            // The mutex protects SharedLock/OneShot; SyncCell is an audited Sync boundary.
+            if shared && !matches!(name, "Shared" | "SharedLock" | "OneShot" | "SyncCell" | "Chan") { return Some(sync_error()); }
+            // SharedLock, OneShot and Chan serialize access. SyncCell is an audited Sync boundary.
             let next = if name == "Shared" { 3 } else if mode == 0 && name == "Chan" { 1 } else { 2 };
             return args.iter().find_map(|&t| self.thread_error(t, next, seen));
         }

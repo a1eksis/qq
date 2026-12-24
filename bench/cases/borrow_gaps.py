@@ -783,4 +783,74 @@ f_clos() uses alloc { c=cell.new<str>("init"); f=|| c.get(); b=str.buf_from("dyn
 f_alias() uses alloc { c=cell.new<str>("init"); p const *cell.Cell<str>=&c; b=str.buf_from("dyn"); c.set(b.as_str()); s=p.get(); b.push("x"); _=s.len }
 f_struct() { c=cell.new<W>(W{s="a"}); _=c.get().s.len }
 """, min_count=3, selfhost_strict=True),
+
+    # Wave 1A nested view payloads retain Arena origins through generic containers.
+    Case("arena_vec_nested_view_join_e130", "temporal", "check", "err:E130", """import std/mem
+import std/vec
+struct NameView: label str, bytes const []byte
+struct Row: id uint, inner NameView
+f(use_right bool) uint uses alloc:
+ ar_left=mem.arena_new(128)
+ ar_right=mem.arena_new(128)
+ rows=vec.new<Row>()
+ if use_right:
+  if s=ar_right.dup("right"): rows.push(Row{id=2 inner=NameView{label=s bytes=s as const []byte}})
+ else:
+  if s=ar_left.dup("left"): rows.push(Row{id=1 inner=NameView{label=s bytes=s as const []byte}})
+ ar_right.reset()
+ rows[0].inner.bytes[0] as uint
+""", selfhost_strict=True),
+
+    Case("arena_cell_nested_view_join_e134", "temporal", "check", "err:E134", """import std/cell
+import std/mem
+struct NameView: label str, bytes const []byte
+f(use_right bool) uint uses alloc:
+ ar_left=mem.arena_new(128)
+ ar_right=mem.arena_new(128)
+ if s=ar_left.dup("initial"):
+  c=cell.new(NameView{label=s bytes=s as const []byte})
+  if use_right:
+   if t=ar_right.dup("right"): c.set(NameView{label=t bytes=t as const []byte})
+  ar_right.reset()
+  return c.get().bytes[0] as uint
+ else: return 0
+""", allow_extra=("E130",), selfhost_strict=True),
+
+    Case("arena_vec_nested_static_view_after_reset_ok", "temporal", "check", "pass", """import std/mem
+import std/vec
+struct NameView: label str, bytes const []byte
+struct Row: id uint, inner NameView
+f() uint uses alloc:
+ ar=mem.arena_new(128)
+ rows=vec.new<Row>()
+ rows.push(Row{id=1 inner=NameView{label="static" bytes="static" as const []byte}})
+ ar.reset()
+ rows[0].inner.bytes[0] as uint
+""", selfhost_strict=True),
+
+    Case("arena_vec_helper_return_loop_e130", "temporal", "check", "err:E130", """import std/mem
+import std/vec
+struct NameView: label str, bytes const []byte
+struct Row: id uint, inner NameView
+make_row(ar *mem.Arena, id uint) ?Row uses alloc:
+ if s=ar.dup("helper"):
+  return Row{id=id inner=NameView{label=s bytes=s as const []byte}}
+ none
+f(n uint) uint uses alloc:
+ ar=mem.arena_new(256)
+ rows=vec.new<Row>()
+ i=0
+ while i<n:
+  if r=make_row(&ar,i): rows.push(r)
+  i+=1
+ ar.reset()
+ rows[0].inner.bytes[0] as uint
+""", selfhost_strict=True),
+
+    # Slice copy overlap is rejected at safe call sites with a shared root.
+    Case("copy_slice_overlap_same_root_e132", "temporal", "check", "err:E132", """import std/bytes
+main():
+ a byte[8]
+ _=bytes.copy_slice(a[1..],a[..])
+""", selfhost_strict=True),
 ]

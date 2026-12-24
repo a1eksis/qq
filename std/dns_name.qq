@@ -1,12 +1,14 @@
 /// Internal DNS wire name encoding/decoding and RFC 1035 label escaping for `std/dns`.
 /// Zero `trust`, zero `uses mem`.
 
+import std/bytes: read_u16_be
 import std/str
 import std/vec
 
 const MAX_NAME_LEN uint=255
 const MAX_LABEL_LEN uint=63
 const MAX_JUMPS uint=64
+pkg const MAX_RECORDS uint=2048
 
 pkg encode_name_into(name str,out *Buf)!bad_name uses alloc:
  saved=out.len
@@ -60,82 +62,84 @@ _push_esc_label(out *Buf,lbl const []byte) uses alloc:
    out.push_byte(('0' as uint+(v/10)%10) as byte);out.push_byte(('0' as uint+v%10) as byte)
   else: out.push_byte(ch)
 
-pkg decode_name_checked(pkt const []byte,off uint,out *Buf,lmap *Vec<byte>) uint!bad_dns uses alloc:
- saved=out.len
- if off>=pkt.len: fail bad_dns
- cur=off;end_off=0;jumped=false;jumps=0;wire=0
- while true:
-  if cur>=pkt.len {out.truncate(saved);fail bad_dns}
+// Compression offsets have 14 bits. Only earlier label starts can be pointer targets.
+pkg struct Names: starts Vec<byte>, remaining uint
+
+pkg names(n,budget uint) Names uses alloc:
+ n min=0x4000
+ Names{starts=vec.zeros<byte>((n+7)>>3) remaining=budget}
+
+Names._mark(i uint):
+ if (i>>3)<starts.len: starts[i>>3]|=1<<(i&7)
+
+Names._walk(pkt const []byte,off,limit uint,out ?*Buf=none) uint!bad_dns uses alloc:
+ cur=off;end_off=0;jumps=0;wire=0
+ while cur<limit:
   b=pkt[cur] as uint
-  tag=b & 0xc0
-  if tag==0xc0:
-   if cur+1>=pkt.len||jumps>=MAX_JUMPS {out.truncate(saved);fail bad_dns}
-   ptr=((b & 0x3f) <<8)|(pkt[cur+1] as uint)
-   if ptr < 12||ptr>=cur {out.truncate(saved);fail bad_dns}
-   if lmap.len > 0&&(ptr>=lmap.len||(*lmap)[ptr]==0) {out.truncate(saved);fail bad_dns}
-   if !jumped {end_off=cur+2;jumped=true}
+  if b>=0xc0:
+   if limit-cur<2||jumps>=MAX_JUMPS: fail bad_dns
+   ptr=((b&0x3f)<<8)|(pkt[cur+1] as uint)
+   if ptr<12||ptr>=cur||(ptr>>3)>=starts.len||(starts[ptr>>3]&(1<<(ptr&7)))==0: fail bad_dns
+   if jumps==0 { _mark(cur);end_off=cur+2 }
    jumps++;cur=ptr
    continue
-  if tag!=0 {out.truncate(saved);fail bad_dns}
-  if b==0:
-   wire++
-   if wire > MAX_NAME_LEN {out.truncate(saved);fail bad_dns}
-   if !jumped&&lmap.len > 0&&cur < lmap.len: lmap.set(cur,1)
-   if !jumped: end_off=cur+1
-   return end_off
-  if b > MAX_LABEL_LEN||cur+1+b > pkt.len||wire+1+b > MAX_NAME_LEN - 1 {out.truncate(saved);fail bad_dns}
-  if !jumped&&lmap.len > 0&&cur < lmap.len: lmap.set(cur,1)
-  lbl=pkt[cur+1..cur+1+b]
-  if out.len > saved: out.push_byte('.')
-  _push_esc_label(out,lbl)
+  if b>MAX_LABEL_LEN||b>=limit-cur||wire+1+b>MAX_NAME_LEN: fail bad_dns
+  if jumps==0: _mark(cur)
+  if b==0: return if jumps==0: cur+1 else: end_off
+  if dst=out:
+   if wire>0: dst.push_byte('.')
+   _push_esc_label(dst,pkt[cur+1..cur+1+b])
   wire+=1+b;cur+=1+b
- end_off
+ fail bad_dns
+
+// Only count names retained in the message. RDATA scans just mark label boundaries.
+pkg Names.read(pkt const []byte,off uint,name *Buf,question str="") uint!bad_dns uses alloc:
+ // A full reference to the first question is common in answers. Copy its rendered bytes once.
+ if question.len>0&&off<pkt.len&&pkt.len-off>=2&&pkt[off]==0xc0&&pkt[off+1]==12:
+  question.len<=remaining else bad_dns
+  remaining-=question.len
+  _mark(off)
+  name.push(question)
+  return off+2
+ p=_walk(pkt,off,pkt.len,name)?
+ if name.len>remaining: fail bad_dns
+ remaining-=name.len
+ p
 
 pkg decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc:
- lmap=vec.new<byte>()
- if off > 12:
-  lmap=vec.zeros<byte>(pkt.len)
-  _scan_label_starts(pkt,off,&lmap)
- decode_name_checked(pkt,off,out,&lmap)?
+ n=names(if off>12: off else: 0,0)
+ if off>12: n._scan(pkt,off)
+ saved=out.len
+ n._walk(pkt,off,pkt.len,out) !bad_dns {out.truncate(saved);fail bad_dns}
 
-pkg mark_rdata_labels(pkt const []byte,rtype,p,rdlen,limit uint,lmap *Vec<byte>) uses alloc:
- if p > pkt.len||rdlen > pkt.len - p: return
- tmp=Buf{}
- if rtype==2||rtype==5||rtype==12:
-  if p < limit: _=decode_name_checked(pkt,p,&tmp,lmap) !bad_dns: 0
- elif rtype==6:
-  if p < limit:
-   p2=decode_name_checked(pkt,p,&tmp,lmap) !bad_dns: return
-   if p2 < p+rdlen&&p2 < limit { tmp.clear(); _=decode_name_checked(pkt,p2,&tmp,lmap) !bad_dns: 0 }
- elif rtype==15&&rdlen>=3:
-  if p+2 < limit: _=decode_name_checked(pkt,p+2,&tmp,lmap) !bad_dns: 0
- elif rtype==33&&rdlen>=7:
-  if p+6 < limit: _=decode_name_checked(pkt,p+6,&tmp,lmap) !bad_dns: 0
+pkg Names.mark_rdata(pkt const []byte,rtype,p,rdlen,limit uint) uses alloc:
+ if p>=limit||p>=0x4000||rdlen>pkt.len-p: return
+ limit min=p+rdlen
+ if rtype in 2,5,6,12:
+  q=_walk(pkt,p,limit) !bad_dns: return
+  if rtype==6: _=_walk(pkt,q,limit) !bad_dns: 0
+ elif rtype==15&&rdlen>=3: _=_walk(pkt,p+2,limit) !bad_dns: 0
+ elif rtype==33&&rdlen>=7: _=_walk(pkt,p+6,limit) !bad_dns: 0
 
-// Marks valid label-start offsets inside `pkt[12..limit]` by scanning the DNS wire header + sections up to `limit` when `decode_name` is called directly without `decode()`.
-_scan_label_starts(pkt const []byte,limit uint,lmap *Vec<byte>) uses alloc:
+// Reconstruct the label starts for a standalone name lookup in a full packet.
+Names._scan(pkt const []byte,limit uint) uses alloc:
  if pkt.len < 12||limit > pkt.len: return
- qd=((pkt[4] as uint)<<8)|(pkt[5] as uint)
- an=((pkt[6] as uint)<<8)|(pkt[7] as uint)
- ns=((pkt[8] as uint)<<8)|(pkt[9] as uint)
- ar=((pkt[10] as uint)<<8)|(pkt[11] as uint)
- if qd+an+ns+ar > 2048: return
- off=12; tmp=Buf{}
+ qd=read_u16_be(pkt,4)
+ rem=read_u16_be(pkt,6)+read_u16_be(pkt,8)+read_u16_be(pkt,10)
+ if qd+rem>MAX_RECORDS: return
+ off=12
  for _..qd:
-  if off>=limit: return
-  tmp.clear()
-  p=decode_name_checked(pkt,off,&tmp,lmap) !bad_dns: return
+  if off>=limit||off>=0x4000: return
+  p=_walk(pkt,off,limit) !bad_dns: return
   if p > pkt.len||pkt.len - p < 4: return
   off=p+4
- rem=an+ns+ar
  for _..rem:
-  if off>=limit: return
-  tmp.clear()
-  p=decode_name_checked(pkt,off,&tmp,lmap) !bad_dns: return
+  if off>=limit||off>=0x4000: return
+  p=_walk(pkt,off,limit) !bad_dns: return
   if p > pkt.len||pkt.len - p < 10: return
-  rtype=((pkt[p] as uint)<<8)|(pkt[p+1] as uint)
-  rdlen=((pkt[p+8] as uint)<<8)|(pkt[p+9] as uint)
+  rtype=read_u16_be(pkt,p)
+  rdlen=read_u16_be(pkt,p+8)
   p+=10
   if rdlen > pkt.len - p: return
-  mark_rdata_labels(pkt,rtype,p,rdlen,limit,lmap)
+  mark_rdata(pkt,rtype,p,rdlen,limit)
   off=p+rdlen

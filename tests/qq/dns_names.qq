@@ -1,0 +1,55 @@
+/// DNS name accounting across compressed questions and resource record sections.
+import std/bytes
+import std/dns
+import std/str
+
+_many_questions() bytes.Writer uses alloc:
+ w = bytes.writer()
+ w.u16_be(42); w.u16_be(0x8180); w.u16_be(651)
+ for _..3: w.u16_be(0)
+ label = str.repeat("a", 63)
+ for n in [63, 63, 63, 61]:
+  w.u8(n as byte); w.str(label.as_str()[..n])
+ w.u8(0); w.u16_be(1); w.u16_be(1)
+ for _..650:
+  w.u16_be(0xc00c); w.u16_be(1); w.u16_be(1)
+ w
+
+test "Compressed DNS questions share one rendered name budget":
+ wire = _many_questions()
+ assert(wire.len() == 4171)
+ rejected = false
+ _ = dns.decode(wire.as_str()) !bad_dns { rejected = true }
+ assert(rejected)
+
+test "Explicit DNS budget includes every repeated name and every escape":
+ wire = _many_questions()
+ msg = dns.decode(wire.as_str(), 651 * 253)?
+ assert(msg.questions.len == 651 && msg.questions[650].name.len == 253)
+ w = bytes.writer()
+ w.u16_be(7); w.u16_be(0x8180)
+ for _..4: w.u16_be(1)
+ w.str("\x02a.\x01\x01\x00"); w.u16_be(1); w.u16_be(1)
+ // The final pointer refers to the compressed answer owner, at offset 22.
+ for owner in [0xc00c, 0xc00c, 0xc016]:
+  w.u16_be(owner); w.u16_be(1); w.u16_be(1); w.u32_be(10); w.u16_be(4); w.u32_be(0xc0000201)
+ // Each name renders as a literal a, an escaped dot, a separator and a decimal escape.
+ full = dns.decode(w.as_str(), 32)?
+ assert(full.additionals[0].name_str() == "a\\..\\001")
+ copy = str.buf_from("prefix/")
+ end = dns.decode_name(w.as_str(), 54, &copy)?
+ assert(end == 56 && copy == "prefix/a\\..\\001")
+ rejected = false
+ _ = dns.decode(w.as_str(), 31) !bad_dns { rejected = true }
+ assert(rejected)
+
+test "DNS message length excludes the destination prefix and includes record metadata":
+ payload = str.repeat("x", 65513)
+ for n in [65512, 65513]:
+  m = dns.Message{}
+  m.add_answer(dns.record(".", 10, dns.CLASS_IN, 60, payload.as_str()[..n]))
+  out = str.buf_from("prefix")
+  dns.encode_message_into(&m, &out) !bad_name { assert(n == 65513 && out == "prefix"); continue }
+  assert(n == 65512 && out.len == 6 + 65535)
+  decoded = dns.decode(out.as_str()[6..])?
+  assert(decoded.answers[0].rdata.len == n)

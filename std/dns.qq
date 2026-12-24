@@ -27,10 +27,11 @@ const RCODE_NXDOMAIN uint=3
 const RCODE_NOTIMP uint=4
 const RCODE_REFUSED uint=5
 
-const MAX_NAME_LEN uint=255
-const MAX_LABEL_LEN uint=63
-const MAX_JUMPS uint=64
-const MAX_RECORDS uint=2048
+const MAX_NAME_LEN uint=dns_name.MAX_NAME_LEN
+const MAX_LABEL_LEN uint=dns_name.MAX_LABEL_LEN
+const MAX_JUMPS uint=dns_name.MAX_JUMPS
+const MAX_RECORDS uint=dns_name.MAX_RECORDS
+const _MAX_WIRE = 65535
 
 /// 12-byte RFC 1035 DNS wire header.
 struct Header: id,flags,qdcount,ancount,nscount,arcount uint
@@ -118,8 +119,6 @@ record(name str,rtype,rclass,ttl uint,rdata const []byte) Record uses alloc:
  rb=Buf{};if rdata.len > 0: rb.push(rdata)
  Record{name=nb =rtype rclass ttl rdata=rb}
 
-
-
 /// Encodes an RFC 1035 wire domain name into `out`.
 /// Validates label lengths `1..=63`, total wire length `<= 255`, rejects empty
 /// interior labels (`a..b`), handles trailing `.`, and supports `\DDD` / `\.` escapes and valid raw label octets.
@@ -146,19 +145,20 @@ encode_query(id,qtype uint,name str,rd bool=true) Buf!bad_name uses alloc:
  encode_query_into(id,qtype,name,&out,rd)?
  out
 
-_encode_rrs(rrs const *Vec<Record>,out *Buf)!bad_name uses alloc:
+_encode_rrs(rrs const *Vec<Record>,out *Buf,start uint)!bad_name uses alloc:
  for i..rrs.len:
   r=&(*rrs)[i]
   if r.rtype > 0xffff||r.rclass > 0xffff||r.ttl > 0xffff_ffff||r.rdata.len > 0xffff:
    fail bad_name
   encode_name_into(r.name.as_str(),out)?
+  if out.len-start+10+r.rdata.len>_MAX_WIRE: fail bad_name
   push_u16_be(out,r.rtype)
   push_u16_be(out,r.rclass)
   push_u32_be(out,r.ttl)
   push_u16_be(out,r.rdata.len)
   out.push(r.rdata.as_str())
 
-/// Appends a full RFC 1035 / EDNS0 wire DNS packet for `msg` into `out`.
+/// Appends a DNS message of up to 65,535 bytes to `out`. On error, `out` keeps its original contents.
 encode_message_into(msg const *Message,out *Buf)!bad_name uses alloc:
  qn=msg.questions.len;an=msg.answers.len;nn=msg.authorities.len;rn=msg.additionals.len
  if msg.header.id > 0xffff||msg.header.flags > 0xffff||qn > 0xffff||an > 0xffff||nn > 0xffff||rn > 0xffff:
@@ -174,11 +174,12 @@ encode_message_into(msg const *Message,out *Buf)!bad_name uses alloc:
   q=&msg.questions[i]
   if q.qtype > 0xffff||q.qclass > 0xffff {out.truncate(saved);fail bad_name}
   encode_name_into(q.name.as_str(),out) !bad_name {out.truncate(saved);fail bad_name}
+  if out.len-saved+4>_MAX_WIRE {out.truncate(saved);fail bad_name}
   push_u16_be(out,q.qtype)
   push_u16_be(out,q.qclass)
- _encode_rrs(&msg.answers,out) !bad_name {out.truncate(saved);fail bad_name}
- _encode_rrs(&msg.authorities,out) !bad_name {out.truncate(saved);fail bad_name}
- _encode_rrs(&msg.additionals,out) !bad_name {out.truncate(saved);fail bad_name}
+ _encode_rrs(&msg.answers,out,saved) !bad_name {out.truncate(saved);fail bad_name}
+ _encode_rrs(&msg.authorities,out,saved) !bad_name {out.truncate(saved);fail bad_name}
+ _encode_rrs(&msg.additionals,out,saved) !bad_name {out.truncate(saved);fail bad_name}
 
 /// Encodes a full RFC 1035 / EDNS0 DNS wire message into a fresh `Buf`.
 encode_message(msg const *Message) Buf!bad_name uses alloc:
@@ -191,10 +192,11 @@ encode_message(msg const *Message) Buf!bad_name uses alloc:
 /// bounds checks, and safe RFC 1035 escaping of literal `.`, `\`, and control bytes inside labels.
 decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc: dns_name.decode_name(pkt,off,out)?
 
-_decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>,lmap *Vec<byte>,allow_opt bool,opt_seen *bool)!bad_dns uses alloc:
+_decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>,names *dns_name.Names,question str,allow_opt bool)!bad_dns uses alloc:
+ opt_seen=false
  for _..cnt:
   name=Buf{}
-  p=dns_name.decode_name_checked(pkt,*off,&name,lmap)?
+  p=names.read(pkt,*off,&name,question)?
   if p > pkt.len||pkt.len - p < 10: fail bad_dns
   rtype=read_u16_be(pkt,p)
   rclass=read_u16_be(pkt,p+2)
@@ -203,18 +205,18 @@ _decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>,lmap *Vec<byte>
   p+=10
   if rdlen > pkt.len - p: fail bad_dns
   if rtype==TYPE_OPT:
-   if !allow_opt||*opt_seen||name.len!=0: fail bad_dns
-   *opt_seen=true
-  dns_name.mark_rdata_labels(pkt,rtype,p,rdlen,pkt.len,lmap)
-  rdata=str.buf_with_cap(rdlen)
-  if rdlen > 0: rdata.push(pkt[p..p+rdlen])
+   if !allow_opt||opt_seen||name.len!=0: fail bad_dns
+   opt_seen=true
+  names.mark_rdata(pkt,rtype,p,rdlen,pkt.len)
+  rdata=str.buf_from(pkt[p..p+rdlen] as str)
   out.push(Record{=name rtype rclass ttl rdata rdata_off=p})
   *off=p+rdlen
 
-/// Hardened RFC 1035 / EDNS0 DNS wire packet decoder.
-/// Caps total records (`<= 2048`), validates label-start pointers and OPT placement, and checks every `rdlength`.
-decode(pkt const []byte) Message!bad_dns uses alloc:
- if pkt.len < 12: fail bad_dns
+/// Decodes up to 2,048 questions and records from a DNS message of at most 65,535 bytes.
+/// `max_name_bytes` counts escaped question and owner names across all sections.
+/// It defaults to 20 times the packet size. Exceeding the budget returns `bad_dns`.
+decode(pkt const []byte,max_name_bytes ?uint=none) Message!bad_dns uses alloc:
+ 12<=pkt.len<=_MAX_WIRE else bad_dns
  hdr=Header{
   id=read_u16_be(pkt,0)
   flags=read_u16_be(pkt,2)
@@ -224,29 +226,27 @@ decode(pkt const []byte) Message!bad_dns uses alloc:
   arcount=read_u16_be(pkt,10)
  }
  total=hdr.qdcount+hdr.ancount+hdr.nscount+hdr.arcount
- if total > MAX_RECORDS: fail bad_dns
- qcap=hdr.qdcount;qmax=pkt.len/5;if qcap > qmax: qcap=qmax
- acap=hdr.ancount;amax=pkt.len/11;if acap > amax: acap=amax
- ncap=hdr.nscount;if ncap > amax: ncap=amax
- rcap=hdr.arcount;if rcap > amax: rcap=amax
- questions=vec.with_cap<Question>(qcap)
- answers=vec.with_cap<Record>(acap)
- authorities=vec.with_cap<Record>(ncap)
- additionals=vec.with_cap<Record>(rcap)
- lmap=vec.zeros<byte>(pkt.len)
- opt_seen=false
+ // Even a root owner needs a length byte and the fixed question or record fields.
+ if total>MAX_RECORDS||hdr.qdcount*5+(total-hdr.qdcount)*11>pkt.len-12: fail bad_dns
+ questions=vec.with_cap<Question>(hdr.qdcount)
+ answers=vec.with_cap<Record>(hdr.ancount)
+ authorities=vec.with_cap<Record>(hdr.nscount)
+ additionals=vec.with_cap<Record>(hdr.arcount)
+ names=dns_name.names(if total>1: pkt.len else: 0,max_name_bytes??(pkt.len*20))
  off=12
  for _..hdr.qdcount:
   qname=Buf{}
-  p=dns_name.decode_name_checked(pkt,off,&qname,&lmap)?
+  p=names.read(pkt,off,&qname)?
   if p > pkt.len||pkt.len - p < 4: fail bad_dns
   qt=read_u16_be(pkt,p)
   qc=read_u16_be(pkt,p+2)
   questions.push(Question{name=qname qtype=qt qclass=qc})
   off=p+4
- _decode_rrs(pkt,&off,hdr.ancount,&answers,&lmap,false,&opt_seen)?
- _decode_rrs(pkt,&off,hdr.nscount,&authorities,&lmap,false,&opt_seen)?
- _decode_rrs(pkt,&off,hdr.arcount,&additionals,&lmap,true,&opt_seen)?
+ if total>hdr.qdcount:
+  q0=if questions.len>0: questions[0].name.as_str() else: ""
+  if hdr.ancount>0: _decode_rrs(pkt,&off,hdr.ancount,&answers,&names,q0,false)?
+  if hdr.nscount>0: _decode_rrs(pkt,&off,hdr.nscount,&authorities,&names,q0,false)?
+  if hdr.arcount>0: _decode_rrs(pkt,&off,hdr.arcount,&additionals,&names,q0,true)?
  if off!=pkt.len: fail bad_dns
  Message{header=hdr =questions answers authorities additionals}
 

@@ -1,4 +1,4 @@
-/// DNS name accounting across compressed questions and resource record sections.
+/// DNS wire bounds for compressed names and EDNS options.
 import std/bytes
 import std/dns
 import std/str
@@ -53,3 +53,58 @@ test "DNS message length excludes the destination prefix and includes record met
   assert(n == 65512 && out.len == 6 + 65535)
   decoded = dns.decode(out.as_str()[6..])?
   assert(decoded.answers[0].rdata.len == n)
+
+_reject_opt(m *dns.Message) bool uses alloc:
+ out = str.buf_from("prefix")
+ dns.encode_message_into(m, &out) !bad_name: return out == "prefix"
+ false
+
+test "An encoder cannot emit a misplaced, repeated or non-root EDNS OPT record":
+ for i..4:
+  m = dns.Message{}
+  if i == 0: m.add_answer(dns.opt_record())
+  elif i == 1: m.add_authority(dns.opt_record())
+  elif i == 2: m.add_additional(dns.record("x", dns.TYPE_OPT, 1232, 0, ""))
+  else { m.add_additional(dns.opt_record()); m.add_additional(dns.opt_record()) }
+  assert(_reject_opt(&m))
+
+test "EDNS option lengths are bounded by RDLEN and unknown options remain opaque":
+ // An empty option followed by one containing arbitrary octets.
+ data = "\xfd\xe8\x00\x00\xfd\xe9\x00\x02\xff\x00"
+ for n..data.len + 1:
+  options = data[..n]
+  w = bytes.writer()
+  w.u16_be(0); w.u16_be(0)
+  for _..3: w.u16_be(0)
+  w.u16_be(1); w.u8(0); w.u16_be(dns.TYPE_OPT); w.u16_be(1232); w.u32_be(0)
+  w.u16_be(n); w.str(options)
+  m = dns.Message{}
+  m.add_additional(dns.record(".", dns.TYPE_OPT, 1232, 0, options))
+  if n in 0, 4, 10:
+   parsed = dns.decode(w.as_str())?
+   assert(parsed.additionals[0].rdata == options)
+   encoded = dns.encode_message(&m)?
+   assert(encoded == w.as_str())
+  else:
+   bad = false
+   _ = dns.decode(w.as_str()) !bad_dns { bad = true }
+   assert(bad && _reject_opt(&m))
+
+test "DNS label boundaries survive the local bitmap cutoff and the last 14-bit offset":
+ // The three smallest packets have lengths 255, 256 and 257. The middle of the owner also looks like a name.
+ for off in [220, 221, 222, 255, 256, 16383]:
+  w = bytes.writer()
+  w.u16_be(1); w.u16_be(0x8180); w.u16_be(1); w.u16_be(3); w.u32_be(0)
+  w.str("\x01a\x00"); w.u16_be(1); w.u16_be(1)
+  w.u16_be(0xc00c); w.u16_be(65280); w.u16_be(1); w.u32_be(60); w.u16_be(off - 31)
+  pad = str.repeat("p", off - 31); w.str(pad.as_str())
+  w.str("\x03\x01z\x00\x00"); w.u16_be(1); w.u16_be(1); w.u32_be(60); w.u16_be(4); w.u32_be(0)
+  w.u16_be(0xc000 | off); w.u16_be(1); w.u16_be(1); w.u32_be(60); w.u16_be(4); w.u32_be(0)
+  m = dns.decode(w.as_str())?
+  assert(m.answers[2].name_str() == "\\001z\\000")
+  if off < 16383:
+   bad = str.buf_from(w.as_str())
+   bytes.write_u16_be(bad[..], off + 19, 0xc001 + off)
+   rejected = false
+   _ = dns.decode(bad.as_str()) !bad_dns { rejected = true }
+   assert(rejected)

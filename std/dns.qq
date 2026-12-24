@@ -145,11 +145,24 @@ encode_query(id,qtype uint,name str,rd bool=true) Buf!bad_name uses alloc:
  encode_query_into(id,qtype,name,&out,rd)?
  out
 
-_encode_rrs(rrs const *Vec<Record>,out *Buf,start uint)!bad_name uses alloc:
+// RFC 6891 §6.1.2. Check the option boundaries without interpreting unknown codes.
+_take_opt(allowed *bool,name,data str) bool:
+ if !*allowed||(name.len!=0&&name!="."): return false
+ *allowed=false
+ i=0
+ while i<data.len:
+  if data.len-i<4: return false
+  n=read_u16_be(data,i+2); i+=4
+  if n>data.len-i: return false
+  i+=n
+ true
+
+_encode_rrs(rrs const *Vec<Record>,out *Buf,start uint,allow_opt bool=false)!bad_name uses alloc:
  for i..rrs.len:
   r=&(*rrs)[i]
   if r.rtype > 0xffff||r.rclass > 0xffff||r.ttl > 0xffff_ffff||r.rdata.len > 0xffff:
    fail bad_name
+  if r.rtype==TYPE_OPT&&!_take_opt(&allow_opt,r.name.as_str(),r.rdata.as_str()): fail bad_name
   encode_name_into(r.name.as_str(),out)?
   if out.len-start+10+r.rdata.len>_MAX_WIRE: fail bad_name
   push_u16_be(out,r.rtype)
@@ -158,7 +171,7 @@ _encode_rrs(rrs const *Vec<Record>,out *Buf,start uint)!bad_name uses alloc:
   push_u16_be(out,r.rdata.len)
   out.push(r.rdata.as_str())
 
-/// Appends a DNS message of up to 65,535 bytes to `out`. On error, `out` keeps its original contents.
+/// Appends up to 65,535 bytes and validates EDNS option framing. On error, `out` keeps its original contents.
 encode_message_into(msg const *Message,out *Buf)!bad_name uses alloc:
  qn=msg.questions.len;an=msg.answers.len;nn=msg.authorities.len;rn=msg.additionals.len
  if msg.header.id > 0xffff||msg.header.flags > 0xffff||qn > 0xffff||an > 0xffff||nn > 0xffff||rn > 0xffff:
@@ -179,7 +192,7 @@ encode_message_into(msg const *Message,out *Buf)!bad_name uses alloc:
   push_u16_be(out,q.qclass)
  _encode_rrs(&msg.answers,out,saved) !bad_name {out.truncate(saved);fail bad_name}
  _encode_rrs(&msg.authorities,out,saved) !bad_name {out.truncate(saved);fail bad_name}
- _encode_rrs(&msg.additionals,out,saved) !bad_name {out.truncate(saved);fail bad_name}
+ _encode_rrs(&msg.additionals,out,saved,true) !bad_name {out.truncate(saved);fail bad_name}
 
 /// Encodes a full RFC 1035 / EDNS0 DNS wire message into a fresh `Buf`.
 encode_message(msg const *Message) Buf!bad_name uses alloc:
@@ -193,7 +206,6 @@ encode_message(msg const *Message) Buf!bad_name uses alloc:
 decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc: dns_name.decode_name(pkt,off,out)?
 
 _decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>,names *dns_name.Names,question str,allow_opt bool)!bad_dns uses alloc:
- opt_seen=false
  for _..cnt:
   name=Buf{}
   p=names.read(pkt,*off,&name,question)?
@@ -205,9 +217,8 @@ _decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>,names *dns_name
   p+=10
   if rdlen > pkt.len - p: fail bad_dns
   if rtype==TYPE_OPT:
-   if !allow_opt||opt_seen||name.len!=0: fail bad_dns
-   opt_seen=true
-  names.mark_rdata(pkt,rtype,p,rdlen,pkt.len)
+   _take_opt(&allow_opt,name.as_str(),pkt[p..p+rdlen] as str) else bad_dns
+  elif rtype!=TYPE_A&&rtype!=TYPE_AAAA: names.mark_rdata(pkt,rtype,p,rdlen,pkt.len)
   rdata=str.buf_from(pkt[p..p+rdlen] as str)
   out.push(Record{=name rtype rclass ttl rdata rdata_off=p})
   *off=p+rdlen
@@ -232,7 +243,8 @@ decode(pkt const []byte,max_name_bytes ?uint=none) Message!bad_dns uses alloc:
  answers=vec.with_cap<Record>(hdr.ancount)
  authorities=vec.with_cap<Record>(hdr.nscount)
  additionals=vec.with_cap<Record>(hdr.arcount)
- names=dns_name.names(if total>1: pkt.len else: 0,max_name_bytes??(pkt.len*20))
+ local byte[dns_name.LOCAL_BYTES]; extra=vec.new<byte>()
+ names=dns_name.names(if total>1: pkt.len else: 0,max_name_bytes??(pkt.len*20),local[..],&extra)
  off=12
  for _..hdr.qdcount:
   qname=Buf{}
@@ -476,21 +488,13 @@ test "dns label escaping, strict pointer targets, OPT validation, and raw octets
  mid2.str("\x01a\x00");mid2.u16_be(0x0000);mid2.u16_be(CLASS_IN)
  mid2.u16_be(0xc00f);mid2.u16_be(TYPE_A);mid2.u16_be(CLASS_IN);mid2.u32_be(60);mid2.u16_be(4);mid2.str("\x01\x02\x03\x04")
  bad=false;_=decode(mid2.as_str()) !bad_dns {bad=true};assert(bad)
- // #74: OPT RR must have root owner (.), appear only in Additionals, and occur at most once.
- opt_ans=writer()
- opt_ans.u16_be(1);opt_ans.u16_be(0x8180);opt_ans.u16_be(0);opt_ans.u16_be(1);opt_ans.u16_be(0);opt_ans.u16_be(0)
- opt_ans.str("\x00");opt_ans.u16_be(TYPE_OPT);opt_ans.u16_be(4096);opt_ans.u32_be(0);opt_ans.u16_be(0)
- bad=false;_=decode(opt_ans.as_str()) !bad_dns {bad=true};assert(bad)
- opt_auth=writer()
- opt_auth.u16_be(1);opt_auth.u16_be(0x8180);opt_auth.u16_be(0);opt_auth.u16_be(0);opt_auth.u16_be(1);opt_auth.u16_be(0)
- opt_auth.str("\x00");opt_auth.u16_be(TYPE_OPT);opt_auth.u16_be(4096);opt_auth.u32_be(0);opt_auth.u16_be(0)
- bad=false;_=decode(opt_auth.as_str()) !bad_dns {bad=true};assert(bad)
- opt_nonroot=writer()
- opt_nonroot.u16_be(1);opt_nonroot.u16_be(0x8180);opt_nonroot.u16_be(0);opt_nonroot.u16_be(0);opt_nonroot.u16_be(0);opt_nonroot.u16_be(1)
- opt_nonroot.str("\x01x\x00");opt_nonroot.u16_be(TYPE_OPT);opt_nonroot.u16_be(4096);opt_nonroot.u32_be(0);opt_nonroot.u16_be(0)
- bad=false;_=decode(opt_nonroot.as_str()) !bad_dns {bad=true};assert(bad)
- opt_dup=writer()
- opt_dup.u16_be(1);opt_dup.u16_be(0x8180);opt_dup.u16_be(0);opt_dup.u16_be(0);opt_dup.u16_be(0);opt_dup.u16_be(2)
- opt_dup.str("\x00");opt_dup.u16_be(TYPE_OPT);opt_dup.u16_be(4096);opt_dup.u32_be(0);opt_dup.u16_be(0)
- opt_dup.str("\x00");opt_dup.u16_be(TYPE_OPT);opt_dup.u16_be(4096);opt_dup.u32_be(0);opt_dup.u16_be(0)
- bad=false;_=decode(opt_dup.as_str()) !bad_dns {bad=true};assert(bad)
+ // RFC 6891 permits one OPT record in the additional section, with the root owner.
+ for i..4:
+  opt=writer(); opt.u16_be(1); opt.u16_be(0x8180); opt.u16_be(0)
+  opt.u16_be((i==0) as uint); opt.u16_be((i==1) as uint)
+  opt.u16_be(if i<2: 0 else: i-1)
+  for _..(if i==3: 2 else: 1):
+   if i==2: opt.str("\x01x")
+   opt.u8(0); opt.u16_be(TYPE_OPT); opt.u16_be(4096); opt.u32_be(0); opt.u16_be(0)
+  bad=false; _=decode(opt.as_str()) !bad_dns: bad=true
+  assert(bad)

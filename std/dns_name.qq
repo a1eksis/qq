@@ -50,10 +50,11 @@ pkg encode_name_into(name str,out *Buf)!bad_name uses alloc:
  out.push_byte(0)
 
 _push_esc_label(out *Buf,lbl const []byte) uses alloc:
- need=false
  for ch in lbl:
-  if ch=='.'||ch=='\\'||ch < 0x20||ch==0x7f {need=true;break}
- if !need {out.push(lbl);return}
+  if ch<0x20||ch in '.', '\\', 0x7f { _escape(out,lbl);return }
+ out.push(lbl)
+
+_escape(out *Buf,lbl const []byte) uses alloc:
  for ch in lbl:
   if ch=='.'||ch=='\\' {out.push_byte('\\');out.push_byte(ch)}
   elif ch < 0x20||ch==0x7f:
@@ -63,11 +64,14 @@ _push_esc_label(out *Buf,lbl const []byte) uses alloc:
   else: out.push_byte(ch)
 
 // Compression offsets have 14 bits. Only earlier label starts can be pointer targets.
-pkg struct Names: starts Vec<byte>, remaining uint
+pkg const LOCAL_BYTES = 32
+pkg struct Names: starts []byte, remaining uint
 
-pkg names(n,budget uint) Names uses alloc:
- n min=0x4000
- Names{starts=vec.zeros<byte>((n+7)>>3) remaining=budget}
+pkg names(n,budget uint,local []byte,extra *Vec<byte>) Names uses alloc:
+ n min=0x4000; len=(n+7)>>3
+ if len<=local.len: return Names{starts=local[..len] remaining=budget}
+ extra.reset_zeros(len)
+ Names{starts=(*extra)[..] remaining=budget}
 
 Names._mark(i uint):
  if (i>>3)<starts.len: starts[i>>3]|=1<<(i&7)
@@ -94,20 +98,24 @@ Names._walk(pkt const []byte,off,limit uint,out ?*Buf=none) uint!bad_dns uses al
 
 // Only count names retained in the message. RDATA scans just mark label boundaries.
 pkg Names.read(pkt const []byte,off uint,name *Buf,question str="") uint!bad_dns uses alloc:
+ if off>=pkt.len: fail bad_dns
+ b=pkt[off]
  // A full reference to the first question is common in answers. Copy its rendered bytes once.
- if question.len>0&&off<pkt.len&&pkt.len-off>=2&&pkt[off]==0xc0&&pkt[off+1]==12:
+ if b==0xc0&&question.len>0&&pkt.len-off>=2&&pkt[off+1]==12:
   question.len<=remaining else bad_dns
   remaining-=question.len
   _mark(off)
   name.push(question)
   return off+2
+ if b==0 { _mark(off); return off+1 }
  p=_walk(pkt,off,pkt.len,name)?
  if name.len>remaining: fail bad_dns
  remaining-=name.len
  p
 
 pkg decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc:
- n=names(if off>12: off else: 0,0)
+ local byte[LOCAL_BYTES]; extra=vec.new<byte>()
+ n=names(if off>12: off else: 0,0,local[..],&extra)
  if off>12: n._scan(pkt,off)
  saved=out.len
  n._walk(pkt,off,pkt.len,out) !bad_dns {out.truncate(saved);fail bad_dns}

@@ -2,6 +2,9 @@ import std/io
 
 struct Point: x uint
 Point._slot() *uint: &x
+struct ArrBox: arr uint[2]
+_arr_box(n uint) ArrBox: ArrBox{arr=[n, n + 1]}
+_slice_head(s []uint) *uint: &s[0]
 enum State: empty occupied dead
 State._address() const *State: self
 
@@ -12,6 +15,32 @@ _borrowed_arg(p *uint, n, previous uint) uint:
 _borrowed_arg_add(p *uint, n, previous uint) uint:
  if n > 0: return 1 + _borrowed_arg_add(&[n][0], n - 1, *p)
  previous
+
+_borrowed_slice_temp(p *uint, n, previous uint) uint:
+ if n > 0: return _borrowed_slice_temp(_slice_head([n, n + 1][..]), n - 1, *p)
+ previous
+
+_borrowed_coerce_field(p *uint, n, previous uint) uint:
+ if n > 0: return _borrowed_coerce_field(_slice_head(_arr_box(n).arr), n - 1, *p)
+ previous
+
+_borrowed_cast_slice(p *uint, n, previous uint) uint:
+ if n > 0: return _borrowed_cast_slice(_slice_head([n, n + 1] as []uint), n - 1, *p)
+ previous
+
+mut _sw_last_addr uint = 0
+_sw_fresh(p uint) uint uses state:
+ fresh = (p != _sw_last_addr) as uint
+ _sw_last_addr = p
+ fresh
+
+_sw_coerce_field(n uint) uint uses state:
+ if n <= 0: return 0
+ return _sw_fresh(_slice_head(_arr_box(n).arr) as uint) + _sw_coerce_field(n - 1)
+
+_sw_cast_slice(n uint) uint uses state:
+ if n <= 0: return 0
+ return _sw_fresh(_slice_head([n, n + 1] as []uint) as uint) + _sw_cast_slice(n - 1)
 
 _made_point() Point: Point{}
 
@@ -47,10 +76,17 @@ _item_value(item Item) int:
 
 _apply(x uint, f Fn(uint) uint) uint: f(x)
 
-_interactions():
+_interactions() uses state:
  x = 4
  assert(_borrowed_arg(&x, 2, 0) == 2)
  assert(_borrowed_arg_add(&x, 2, 0) == 4)
+ assert(_borrowed_slice_temp(&x, 3, 0) == 2)
+ assert(_borrowed_coerce_field(&x, 3, 0) == 2)
+ assert(_borrowed_cast_slice(&x, 3, 0) == 2)
+ _sw_last_addr = 0
+ assert(_sw_coerce_field(4) == 4)
+ _sw_last_addr = 0
+ assert(_sw_cast_slice(4) == 4)
  assert(!_borrowed_receiver(&x, 2))
  assert(!_borrowed_return(&x, 2))
  assert(!_borrowed_scalar(&x, 2))
@@ -89,6 +125,6 @@ _interactions():
 
 test "borrowed calls and mixed aggregate operations": _interactions()
 
-main() uses io:
+main() uses io state:
  _interactions()
  io.println("backend-interactions:ok")

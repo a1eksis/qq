@@ -55,7 +55,7 @@ pub(super) struct Checker<'a> {
     pub tuple_map: FxMap<Vec<TyId>, StructId>,
     pub fn_type_subst: FxMap<FnId, FxMap<String, TyId>>,
     pub pending_mono: Vec<PendingMono>,
-    pub pending_iter_desugar: Vec<(StmtId, Option<FnId>, bool)>,
+    pub pending_iter_desugar: Vec<(StmtId, Option<FnId>, super::iter_desugar::IterRewrite)>,
     pub pending_vec_lit: Vec<(ExprId, TyId, Option<FnId>)>,
     pub callers: Vec<Vec<u32>>,
     pub callbacks: super::infer::Callbacks,

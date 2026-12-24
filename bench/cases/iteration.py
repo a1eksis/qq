@@ -142,6 +142,54 @@ main() int:
  for p..72: s+=total((p*5)%18,(p*7+1)%29,(p/3)%8)
  if s==135_313_340_180: 0 else: 1
 """, profiles=ALL_RT_INTERP_PROFILES),
+    Case("iteration_indexed_owner", "temporal", "run", "pass", """import std/str
+import std/vec
+mut trace=0
+struct Batch: text str.Buf
+mark(n uint) uses state: trace=trace*10+n
+Batch.close() uses alloc state { mark(9); text.close() }
+batch(n uint) Batch uses alloc state { mark(1); Batch{str.repeat("ab",n)} }
+build(ok bool) Batch!bad uses alloc state:
+ ok else fail bad
+ batch(1)
+bad()!bad: fail bad
+visit(ok bool)!bad uses alloc state:
+ for b in build(ok)?.text:
+  defer mark(3)
+  if b=='a': continue
+  bad()?
+first() uint uses alloc state:
+ for b in batch(1).text.as_str(): return b as uint
+ 0
+numbers() vec.Vec<uint> uses alloc: [4,5]
+main() uses alloc state panic:
+ visit(false) !bad: mark(7)
+ assert(trace==7)
+ trace=0
+ visit(true) !bad: mark(7)
+ assert(trace==13397)
+ trace=0
+ for _ in batch(0).text: assert(false)
+ assert(trace==19)
+ for i,b in batch(1).text if i>0:
+  assert(b=='b' && trace==191)
+  break
+ assert(trace==1919)
+ for b in [batch(1)][0].text[1..][..1]: assert(b=='b' && trace==19191)
+ assert(trace==191919 && first()==97)
+ assert(trace==19191919)
+ named=batch(1)
+ trace=0
+ for i..2:
+  for b in (if i==0: batch(1).text else: named.text): assert(b=='a'||b=='b')
+  assert(named.text.len==2 && trace==19)
+ v=numbers()
+ total=0
+ for i..2:
+  for n in (if i==1: v else: numbers()): total+=n
+ for n in numbers().as_slice(): total+=n
+ assert(v.len==2 && total==27)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("iteration_once", "temporal", "run", "pass", _TRACE + """accept(x Leaf) bool uses state: x.n==1
 f(n uint) uses state:
  a=Leaf{n}

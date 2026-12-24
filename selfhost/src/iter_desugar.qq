@@ -142,6 +142,109 @@ _source(sm *Sema,id,sid uint) uint uses alloc:
   return init
  NO
 
+// A computed owner must outlive the indexed loop and its bounds.
+// An arm acquires its source only on selection. Named sources stay borrowed.
+struct _Owner: value,parent,arm uint
+
+_arm_source(fc *chk.FnCtx, start,n uint, out *Vec<_Owner>) bool uses alloc mem io:
+ if n==0: return false
+ ctx=fc.sm.ctx; tail=ctx.ids[start+n-1]; st=ctx.stmts[tail]
+ if st.kind==SK_EXPR: return _iter_sources(fc,st.a,tail,out)
+ st.kind in SK_RETURN,SK_FAIL,SK_BREAK,SK_CONT
+
+// Coalesce the bindings only if every arm produces the owner itself.
+_iter_sources(fc *chk.FnCtx, id,arm uint, out *Vec<_Owner>) bool uses alloc mem io:
+ sm=fc.sm; ctx=sm.ctx; parent=NO
+ while true:
+  ty=sm.einfo[id].ty
+  if ty==NO || ty==T_ERR || sm.is_ptr(ty): return false
+  ex=ctx.exprs[id]; k=ex.kind
+  if k in EK_SLICE,EK_INDEX,EK_FIELD { parent=id; id=ex.a; continue }
+  if k==EK_CAST { parent=id; id=ex.b; continue }
+  if k==EK_CALL && ex.ival==0 && sm.is_slice_like(ty) && sm.einfo[ex.a].rk==RK_METHOD:
+   field=ctx.exprs[ex.a]
+   if field.kind!=EK_FIELD || !(field.s in "as_str","as_slice") || sm.vec_buf_elem(sm.einfo[field.a].ty)==NO: return false
+   parent=ex.a; id=field.a; continue
+  mark=out.len
+  fresh=k in EK_CALL,EK_ARRAY,EK_STRUCT,EK_FSTR
+  if k==EK_IF:
+   d=ctx.ifs[ex.a]
+   fresh=_arm_source(fc,d.th_s,d.th_n,out)
+   for i..d.el_n:
+    el=ctx.elifs[d.el_s+i]
+    if !_arm_source(fc,el.b_s,el.b_n,out): fresh=false
+   if !_arm_source(fc,d.eb_s,d.eb_n,out): fresh=false
+  elif k==EK_MATCH:
+   fresh=true
+   for i..ex.c:
+    branch=ctx.arms[ex.b+i]
+    if !_arm_source(fc,branch.b_s,branch.b_n,out): fresh=false
+  elif k==EK_TRUST: fresh=_arm_source(fc,ex.a,ex.b,out)
+  elif k==EK_CATCH && ctx.exprs[ex.a].kind==EK_CALL:
+   fresh=true
+   for i..ex.c:
+    branch=ctx.carms[ex.b+i]
+    if !_arm_source(fc,branch.b_s,branch.b_n,out): fresh=false
+  elif k==EK_COALESCE:
+   // Neither operand may be hoisted past the optional test.
+   fresh=_iter_sources(fc,ex.a,NO,out) && _iter_sources(fc,ex.b,NO,out)
+   out.len=mark
+  elif k==EK_TRY: fresh=ctx.exprs[ex.a].kind==EK_CALL
+  if !fresh || !drop_plan.has_close(fc,ty): return false
+  out.len=mark; out.push(_Owner{id parent arm})
+  return parent==NO
+ false
+
+_bind_owner(sm *Sema, source _Owner, loop *Stmt) uint uses alloc:
+ ctx=sm.ctx; id=source.value; ex=ctx.exprs[id]
+ fi=ex.file; ln=ex.line; col=ex.col
+ name=pool.join_u(&ctx.sp,"__source$iter",id)
+ init,read=_bind(ctx,name,id,fi,ln,col)
+ if source.parent!=NO:
+  p=source.parent; ctx.save_expr(p)
+  if ctx.exprs[p].kind==EK_CAST: ctx.exprs[p].b=read
+  else: ctx.exprs[p].a=read
+ if source.arm!=NO:
+  // Return the complete projection so its base stays a place.
+  a=source.arm
+  result=if source.parent!=NO: ctx.stmts[a].a else: read
+  tn=pool.join_u(&ctx.sp,"__rf$",sm.einfo[id].ty)
+  te=add_te(ctx,TyExpr{kind=TE_NAMED s=tn})
+  bs=ctx.ids.len; ctx.ids.push(init)
+  tail=add_s(ctx,Stmt{kind=SK_EXPR file=fi line=ln =col a=result}); ctx.ids.push(tail)
+  ps=ctx.pats.len; ctx.pats.push(Pat{kind=PK_WILD})
+  arm=ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=bs b_n=2 line=ln =col})
+  z=add_e(ctx,Expr{kind=EK_INT file=fi line=ln =col ival=0})
+  read=add_e(ctx,Expr{kind=EK_MATCH file=fi line=ln =col a=z b=arm c=1})
+  init=add_s(ctx,Stmt{kind=SK_DECL file=fi line=ln =col s=name a=te b=NO})
+  if a<ctx.parsed_stmts: ctx.saved_stmts.push(stmt_shape(a,ctx.stmts[a]))
+  ctx.stmts[a].a=read
+ elif source.parent==NO: loop.a=read
+ init
+
+_wrap(sm *Sema,sid,bs,n uint) uses alloc:
+ ctx=sm.ctx; st=ctx.stmts[sid]
+ fi=st.file; ln=st.line; col=st.col
+ z=add_e(ctx,Expr{kind=EK_INT file=fi line=ln =col ival=0})
+ ps=ctx.pats.len; ctx.pats.push(Pat{kind=PK_WILD})
+ arm=ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=bs b_n=n line=ln =col})
+ if sid<ctx.parsed_stmts: ctx.saved_stmts.push(stmt_shape(sid,st))
+ ctx.stmts[sid]=Stmt{kind=SK_MATCH file=fi line=ln =col a=z b=arm c=1 s=st.s s2=st.s2}
+ sm.sync_tables()
+
+_indexed(fc *chk.FnCtx,sid uint) bool uses alloc mem io:
+ sm=fc.sm; ctx=sm.ctx; st=ctx.stmts[sid]
+ use sources=vec.new<_Owner>()
+ _=_iter_sources(fc,st.a,NO,&sources)
+ if sources.len==0: return false
+ bs=ctx.ids.len; ctx.ids.grow_zeros(bs+sources.len+1)
+ for i..sources.len:
+  init=_bind_owner(sm,sources[i],&st)
+  ctx.ids[bs+i]=init
+ inner=add_s(ctx,st); ctx.ids[bs+sources.len]=inner
+ _wrap(sm,sid,bs,sources.len+1)
+ true
+
 _desugar(fc *chk.FnCtx, sid uint, via_iter bool) uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; st = ctx.stmts[sid]
  fi = st.file; ln = st.line; col = st.col
@@ -177,15 +280,10 @@ _desugar(fc *chk.FnCtx, sid uint, via_iter bool) uses alloc mem io:
  for i..st.d: wb.push(ctx.ids[st.c + i])
  ws = ctx.ids.len; for i..wb.len: ctx.ids.push(wb[i])
  wh = add_s(ctx, Stmt{kind=SK_WHILE file=fi line=ln =col s=bind flag=true a=next_call b=ws c=wb.len e=st.e f=st.f})
- z = add_e(ctx, Expr{kind=EK_INT file=fi line=ln =col ival=0})
  bs = ctx.ids.len
  if source!=NO: ctx.ids.push(source)
  ctx.ids.push(assign_it); ctx.ids.push(wh)
- ps = ctx.pats.len; ctx.pats.push(Pat{kind=PK_WILD})
- as_ = ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=bs b_n=ctx.ids.len-bs line=ln =col})
- if sid<ctx.parsed_stmts: ctx.saved_stmts.push(stmt_shape(sid, st))
- ctx.stmts[sid] = Stmt{kind=SK_MATCH file=fi line=ln =col a=z b=as_ c=1 s=st.s s2=st.s2}
- sm.sync_tables()
+ _wrap(sm,sid,bs,ctx.ids.len-bs)
 
 check_for_iter(fc *chk.FnCtx, sid, tail_exp uint) uint uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; st = ctx.stmts[sid]; before = ctx.errs
@@ -193,6 +291,7 @@ check_for_iter(fc *chk.FnCtx, sid, tail_exp uint) uint uses alloc mem io:
  et = sm.vec_buf_elem(it)
  if et == NO && !sm.is_ptr(it): et = sm.elem_ty(it)
  if et != NO:
+  if fc.report && !fc.in_probe && ctx.errs==before && _indexed(fc,sid): return chk.check_stmt(fc,sid,tail_exp)
   fc.push_scope()
   if st.flag { v2 = fc.define(st.s2, T_U64, true); sm.sinfo[sid].var2_id = v2 }
   vid = fc.define(st.s, et, true); sm.sinfo[sid].var_id = vid; sm.sinfo[sid].var_ty = et

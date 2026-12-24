@@ -31,6 +31,57 @@ fn is_temp_container(arena: &Arena, id: ExprId) -> bool {
         | Expr::Catch { .. } | Expr::Coalesce { .. })
 }
 
+pub(super) enum IterRewrite {
+    Structural(bool),
+    Indexed(Vec<IterOwner>),
+}
+
+// A computed owner is acquired before its projection's indices and bounds.
+// A branch acquires it only when selected. Named sources stay borrowed.
+pub(super) struct IterOwner {
+    value: ExprId,
+    parent: Option<ExprId>,
+    arm: Option<StmtId>,
+}
+
+fn scope_loop(arena: &mut Arena, sid: StmtId, body: Vec<StmtId>, span: Span) {
+    let scrut = arena.expr(Expr::Int(0), span);
+    let arms = vec![MatchArm { pat: Pattern::Wild, body, span }];
+    arena.stmts[sid.0 as usize].0 = Stmt::Match { scrut, arms };
+}
+
+fn bind_iter_owner(arena: &mut Arena, scope: &mut Vec<StmtId>, source: IterOwner, ty: TyId, iter: &mut ExprId) {
+    let IterOwner { value, parent, arm } = source;
+    let span = arena.get_expr(value).1;
+    let name = format!("__source$iter{}", value.0);
+    let mut body = Vec::new();
+    let read = if arm.is_some() {
+        let ty = TypeExpr::Named(format!("__rf${}", ty.0));
+        scope.push(arena.stmt(Stmt::DeclVar { name: name.clone(), ty, value: None }, span));
+        bind_local(arena, &mut body, name, value, span)
+    } else {
+        bind_local(arena, scope, name, value, span)
+    };
+    if let Some(id) = parent {
+        match &mut arena.exprs[id.0 as usize].0 {
+            Expr::Field { base, .. } | Expr::Slice { base, .. } | Expr::Index { base, .. }
+            | Expr::Cast { inner: base, .. } => *base = read,
+            _ => unreachable!(),
+        }
+    }
+    if let Some(id) = arm {
+        // Return the complete projection so its base stays a place.
+        let Stmt::Expr(tail) = *arena.get_stmt(id).0 else { unreachable!() };
+        body.push(arena.stmt(Stmt::Expr(if parent.is_some() { tail } else { read }), span));
+        let scrut = arena.expr(Expr::Int(0), span);
+        let arms = vec![MatchArm { pat: Pattern::Wild, body, span }];
+        let result = arena.expr(Expr::MatchExpr { scrut, arms }, span);
+        arena.stmts[id.0 as usize].0 = Stmt::Expr(result);
+    } else if parent.is_none() {
+        *iter = read;
+    }
+}
+
 fn bind_local(arena: &mut Arena, body: &mut Vec<StmtId>, name: String, value: ExprId, span: Span) -> ExprId {
     let target = arena.expr(Expr::Ident(name.clone()), span);
     body.push(arena.stmt(Stmt::Assign { target, op: AssignOp::Set, value }, span));
@@ -46,6 +97,72 @@ impl Checker<'_> {
         (is_vec && self.mod_names.contains_key("std/vec")).then_some(et)
     }
 
+    // Return true only for an unprojected owner. When all arms produce
+    // owners, one unconditional binding can hold the whole result.
+    fn iter_arm(&mut self, a: &Arena, body: &[StmtId], out: &mut Vec<IterOwner>) -> bool {
+        let Some(&tail) = body.last() else { return false };
+        match *a.get_stmt(tail).0 {
+            Stmt::Expr(id) => self.iter_sources(a, id, Some(tail), out),
+            Stmt::Return(_) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => true,
+            _ => false,
+        }
+    }
+
+    fn iter_sources(&mut self, a: &Arena, mut id: ExprId, arm: Option<StmtId>, out: &mut Vec<IterOwner>) -> bool {
+        let mut parent = None;
+        loop {
+            let ty = self.expr_ty[id.0 as usize];
+            if ty == NO_TY || ty == self.types.error || matches!(self.types.get(ty), Ty::Ptr { .. }) { return false; }
+            let mark = out.len();
+            let (site, base) = match a.get_expr(id).0 {
+                Expr::Slice { base, .. } | Expr::Index { base, .. } | Expr::Field { base, .. } => (id, *base),
+                Expr::Cast { inner, .. } => (id, *inner),
+                Expr::Call { callee, args, .. } if args.is_empty() && self.types.is_slice_like(ty)
+                    && matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. })) => {
+                    let Expr::Field { base, name } = a.get_expr(*callee).0 else { return false };
+                    let bt = self.expr_ty[base.0 as usize];
+                    if !matches!(name.as_str(), "as_str" | "as_slice") || bt == NO_TY || self.vec_buf_elem(bt).is_none() { return false; }
+                    (*callee, *base)
+                }
+                expr => {
+                    let fresh = match expr {
+                        Expr::IfExpr { then_body, elifs, else_body, .. } => {
+                            let mut all = self.iter_arm(a, then_body, out);
+                            for (_, _, b) in elifs { all &= self.iter_arm(a, b, out); }
+                            all & self.iter_arm(a, else_body, out)
+                        }
+                        Expr::MatchExpr { arms, .. } => {
+                            let mut all = true;
+                            for branch in arms { all &= self.iter_arm(a, &branch.body, out); }
+                            all
+                        }
+                        Expr::Trust { body, .. } => self.iter_arm(a, body, out),
+                        Expr::Catch { inner, arms, .. } if matches!(a.get_expr(*inner).0, Expr::Call { .. }) => {
+                            let mut all = true;
+                            for branch in arms { all &= self.iter_arm(a, &branch.body, out); }
+                            all
+                        }
+                        Expr::Coalesce { lhs, rhs } => {
+                            // Neither operand may be hoisted past the optional test.
+                            let all = self.iter_sources(a, *lhs, None, out) && self.iter_sources(a, *rhs, None, out);
+                            out.truncate(mark);
+                            all
+                        }
+                        Expr::Try(inner) => matches!(a.get_expr(*inner).0, Expr::Call { .. }),
+                        Expr::Call { .. } | Expr::ArrayLit(_) | Expr::StructLit { .. } | Expr::FStr(_) => true,
+                        _ => false,
+                    };
+                    if !fresh || !self.has_close(ty) { return false; }
+                    out.truncate(mark);
+                    out.push(IterOwner { value: id, parent, arm });
+                    return parent.is_none();
+                }
+            };
+            parent = Some(site);
+            id = base;
+        }
+    }
+
     pub(super) fn check_for_iter(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, span: Span) {
         let Stmt::ForIter { idx_var, var, iter, filter, invs, body } = arena.get_stmt(sid).0 else { return };
         let (idx_var, iter, filter) = (idx_var.as_deref(), *iter, *filter);
@@ -54,6 +171,13 @@ impl Checker<'_> {
         let elem = self.vec_buf_elem(it).map(|x| x.2)
             .or_else(|| self.types.elem_ty(it).filter(|_| !matches!(self.types.get(it), Ty::Ptr { .. })));
         if let Some(et) = elem {
+            if ctx.report && !ctx.in_probe && self.diags.items.len() == before {
+                let mut sources = Vec::new();
+                self.iter_sources(arena, iter, None, &mut sources);
+                if !sources.is_empty() && !self.pending_iter_desugar.iter().any(|x| x.0 == sid) {
+                    self.pending_iter_desugar.push((sid, ctx.fn_id, IterRewrite::Indexed(sources)));
+                }
+            }
             ctx.push_scope();
             if let Some(iv) = idx_var { ctx.bind(iv, self.types.u64_, BindingKind::Loop { fits_int: false }); }
             ctx.bind(var, et, BindingKind::Loop { fits_int: false });
@@ -84,7 +208,7 @@ impl Checker<'_> {
                 IterProbe::Ready(first_ty, elem_ty, via_iter) => {
                     if !ctx.in_probe && (ctx.report || (!via_iter && temporary_source(arena, iter).is_none()))
                         && !self.pending_iter_desugar.iter().any(|&(s, _, _)| s == sid) {
-                        self.pending_iter_desugar.push((sid, ctx.fn_id, via_iter));
+                        self.pending_iter_desugar.push((sid, ctx.fn_id, IterRewrite::Structural(via_iter)));
                     }
                     ctx.push_scope();
                     if let Some(iv) = idx_var { ctx.bind(iv, first_ty.unwrap_or(self.types.error), BindingKind::Local); }
@@ -182,10 +306,24 @@ impl Checker<'_> {
             }
             touched.push(owner);
         }
-        for (sid, owner, via_iter) in std::mem::take(&mut self.pending_iter_desugar) {
+        for (sid, owner, rewrite) in std::mem::take(&mut self.pending_iter_desugar) {
             let (st, span) = (arena.get_stmt(sid).0.clone(), arena.get_stmt(sid).1);
             let Stmt::ForIter { idx_var, var, iter, filter, invs, body } = st else { continue };
             let mut scope = Vec::with_capacity(3);
+            let via_iter = match rewrite {
+                IterRewrite::Structural(via_iter) => via_iter,
+                IterRewrite::Indexed(sources) => {
+                    let mut iter = iter;
+                    for source in sources {
+                        let ty = self.expr_ty[source.value.0 as usize];
+                        bind_iter_owner(arena, &mut scope, source, ty, &mut iter);
+                    }
+                    scope.push(arena.stmt(Stmt::ForIter { idx_var, var, iter, filter, invs, body }, span));
+                    scope_loop(arena, sid, scope, span);
+                    touched.push(owner);
+                    continue;
+                }
+            };
             let iter_expr = if via_iter {
                 let isp = arena.get_expr(iter).1;
                 let base = if is_temp_container(arena, iter) && self.expr_ty.get(iter.0 as usize).copied().is_some_and(|t| t != NO_TY && self.has_close(t)) {
@@ -245,11 +383,7 @@ impl Checker<'_> {
             }
             wbody.extend(body);
             scope.push(arena.stmt(Stmt::While { bind, cond: next_call, invs, body: wbody }, span));
-            let zero = arena.expr(Expr::Int(0), span);
-            arena.stmts[sid.0 as usize] = (
-                Stmt::Match { scrut: zero, arms: vec![MatchArm { pat: Pattern::Wild, body: scope, span }] },
-                span,
-            );
+            scope_loop(arena, sid, scope, span);
             touched.push(owner);
         }
         if !touched.is_empty() {

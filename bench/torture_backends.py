@@ -27,11 +27,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import difflib
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -40,6 +38,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from direct_host import direct_runner
+from torture_output import decode_output, diff_lines, run_cmd as _run_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = Path(__file__).resolve().parent
@@ -982,8 +981,8 @@ main() uses io alloc panic:
  w0.put("a"); w0.put("b")
  assert(b0 == "a,b")
  b1 = Buf{}; w1 = W1{7, &b1, ':'}
- w1.put("x"); w1.put("y")
- assert(b1 == "x:y")
+ w1.put("x\r\n"); w1.put("\0\xffy")
+ assert(b1 == "x\r\n:\0\xffy")
  puts(b0); puts(b1)
 ''',
 }
@@ -1182,15 +1181,10 @@ class RunResult:
 
 
 def _subproc(cmd: list[str], timeout: float, cwd: Path = ROOT) -> tuple[int, str, str]:
-    try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        err = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+    rc, out, err, timed_out = _run_cmd(cmd, timeout, cwd)
+    if timed_out:
         return -999, out, f"TIMEOUT({timeout}s): {err}"
-    except OSError as e:
-        return -1, "", f"cannot execute {cmd[0]}: {e}"
+    return rc, out, err
 
 
 def _build_artifact(qq: Path, cfg: TargetCfg, src: Path, out_path: Path, timeout: float) -> tuple[bool, str]:
@@ -1242,8 +1236,8 @@ def _run_unicorn(cfg: TargetCfg, artifact: Path) -> RunResult:
             cfg.name,
             rc == 0,
             rc,
-            out_b.decode("utf-8", errors="replace"),
-            err_b.decode("utf-8", errors="replace"),
+            decode_output(out_b),
+            decode_output(err_b),
             "",
             ms,
         )
@@ -1270,16 +1264,7 @@ def parse_trap_code(stderr: str) -> Optional[int]:
 
 
 def _short_diff(ref_name: str, ref_out: str, got_name: str, got_out: str, max_lines: int = 24) -> str:
-    diff = list(difflib.unified_diff(
-        ref_out.splitlines(),
-        got_out.splitlines(),
-        fromfile=ref_name,
-        tofile=got_name,
-        n=2,
-        lineterm="",
-    ))
-    if len(diff) > max_lines:
-        return "\n".join(diff[:max_lines] + [f"... ({len(diff) - max_lines} more diff lines)"])
+    diff = diff_lines(ref_name, ref_out, got_name, got_out, max_lines)
     return "\n".join(diff)
 
 

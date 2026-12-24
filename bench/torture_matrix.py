@@ -28,14 +28,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import difflib
 import json
 import os
 import random
 import re
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -43,6 +40,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from torture_output import decode_output, diff_lines, run_cmd as _run_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = Path(__file__).resolve().parent
@@ -2390,31 +2389,6 @@ def _base_env() -> Dict[str, str]:
     return env
 
 
-def _run_cmd(cmd: Sequence[str], timeout_s: float, cwd: str, env: Dict[str, str]) -> Tuple[int, str, str, bool]:
-    proc = subprocess.Popen(
-        list(cmd),
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-        return proc.returncode, out, err, False
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            out, err = proc.communicate(timeout=2.0)
-        except Exception:
-            out, err = "", ""
-        return -9, out, err, True
-
-
 def _first_err(err: str, out: str) -> str:
     for blob in (err, out):
         for ln in blob.splitlines():
@@ -2599,8 +2573,8 @@ def _run_unicorn_target(target: str, artifact: Path) -> BackendOutcome:
             rc, out_b, err_b = emu_smoke.run_pe64(artifact)
         else:
             return BackendOutcome(target, "CRASH", -1, "", "", f"unknown unicorn target {target}", 0.0)
-        out = out_b.decode("utf-8", errors="replace")
-        err = err_b.decode("utf-8", errors="replace")
+        out = decode_output(out_b)
+        err = decode_output(err_b)
         elapsed = time.monotonic() - t0
         if rc != 0:
             return BackendOutcome(target, "CRASH", rc, out, err, f"unicorn rc={rc}: {_first_err(err, out)}", elapsed)
@@ -2743,15 +2717,7 @@ def evaluate_matrix_case(
         for o in exec_outcomes:
             if o.stdout != best_out:
                 o.status = "STDOUT_DIFF"
-                diff = "\n".join(
-                    difflib.unified_diff(
-                        best_out.splitlines(),
-                        o.stdout.splitlines(),
-                        fromfile=ref_be,
-                        tofile=o.backend,
-                        lineterm="",
-                    )
-                )
+                diff = "\n".join(diff_lines(ref_be, best_out, o.backend, o.stdout))
                 o.detail = f"stdout mismatch vs {ref_be}:\n{diff}"
 
     for o in outcomes:
@@ -2787,7 +2753,7 @@ def _save_failed_repro(keep_dir: Path, rep: SeedReport) -> str:
             if o.c_src:
                 ext = ".h" if o.backend.startswith("dylib-") else ".c"
                 (d / f"{o.backend}{ext}").write_text(o.c_src, encoding="utf-8")
-    (d / "report.txt").write_text("\n".join(lines), encoding="utf-8")
+    (d / "report.txt").write_text("\n".join(lines), encoding="utf-8", errors="backslashreplace")
     return str(d)
 
 

@@ -46,14 +46,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import difflib
 import hashlib
 import os
 import platform
 import random
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -62,6 +59,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from direct_host import direct_runner
+from torture_output import diff_lines, run_cmd as _run_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QQ = ROOT / "bin" / "qq"
@@ -1735,51 +1733,6 @@ def _base_env(tmp_dir: Path, extra: Optional[Dict[str, str]] = None) -> Dict[str
     return env
 
 
-def _run_cmd(
-    cmd: Sequence[str],
-    timeout_s: float,
-    cwd: Path,
-    env: Dict[str, str],
-) -> Tuple[int, str, str, bool]:
-    proc = subprocess.Popen(
-        list(cmd),
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-        return proc.returncode, out, err, False
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            out, err = proc.communicate(timeout=2.0)
-        except Exception:
-            out, err = "", ""
-        return -9, out, err, True
-
-
-def _short_diff(ref_name: str, ref_out: str, got_name: str, got_out: str, max_lines: int = 24) -> str:
-    lines = list(
-        difflib.unified_diff(
-            ref_out.splitlines(keepends=True),
-            got_out.splitlines(keepends=True),
-            fromfile=ref_name,
-            tofile=got_name,
-            n=2,
-        )
-    )
-    if len(lines) > max_lines:
-        lines = lines[:max_lines] + [f"... ({len(lines) - max_lines} more diff lines)\n"]
-    return "".join(lines).rstrip()
-
-
 def _compare(backend: str, ref_rc: int, ref_out: str, rc: int, out: str, err: str, timed_out: bool, elapsed_ms: float) -> BackendRes:
     if timed_out:
         return BackendRes(backend, "CRASH", rc, out, err, "timeout", elapsed_ms)
@@ -1795,7 +1748,7 @@ def _compare(backend: str, ref_rc: int, ref_out: str, rc: int, out: str, err: st
     if out != ref_out:
         return BackendRes(
             backend, "DIFF", rc, out, err,
-            _short_diff("interp", ref_out, backend, out, max_lines=18),
+            "\n".join(diff_lines("interp", ref_out, backend, out, max_lines=18)),
             elapsed_ms,
         )
     return BackendRes(backend, "PASS", rc, out, err, "", elapsed_ms)
@@ -1987,7 +1940,7 @@ def _save_failure(keep_dir: Path, rep: SeedReport) -> Path:
             if bres.stderr.strip():
                 lines.append("stderr:\n" + bres.stderr.strip()[:1200])
             lines.append("")
-    (keep_dir / f"{stem}.report.txt").write_text("\n".join(lines), encoding="utf-8")
+    (keep_dir / f"{stem}.report.txt").write_text("\n".join(lines), encoding="utf-8", errors="backslashreplace")
     return qq_path
 
 

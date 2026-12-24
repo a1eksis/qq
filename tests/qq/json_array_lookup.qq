@@ -1,0 +1,23 @@
+import std/json
+import std/str
+
+test "json arr_get checks the whole array while arr_iter yields a valid prefix":
+ for s in ["[1,bad]","[1,2] trailing","[1,2,3,]","[1,2,3","[1,{\"x\":}]","[1,\"\\uD800\"]","[1,\"\xff\"]"]:
+  it=json.arr_iter(s)
+  assert(it.next()=="1"&&it.ok())
+  while it.next() as _: {}
+  assert(!it.ok()&&!json.validate(s)&&json.arr_len(s)==none)
+  assert(json.arr_get(s,0)==none&&json.arr_get(s,1)==none)
+
+test "json arr_get preserves the raw slice and counts the outer array towards the depth limit":
+ for depth in [127,128]:
+  use doc=str.buf_from(" [0, { \"a\": \"x\\n\" }, ")
+  for _..depth: doc.push_byte('[')
+  doc.push_byte('0')
+  for _..depth: doc.push_byte(']')
+  doc.push(" ]\r\n")
+  s=doc.as_str()
+  if depth==127:
+   assert(json.arr_get(s,1)=="{ \"a\": \"x\\n\" }")
+   assert(json.arr_get(s,0xffff_ffff_ffff_ffff)==none)
+  else: assert(json.arr_get(s,1)==none)

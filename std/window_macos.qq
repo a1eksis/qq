@@ -154,7 +154,7 @@ pkg Host.sync(nw, nh uint, scale f32, recreate_tex bool) uses io:
   pool = metal.pool_push(); sc = _scale as f64; sz = _CGSize{w = (w as f64) * sc, h = (h as f64) * sc}
   _ = _inv_set1(_layer, metal.sel("setContentsScale:\0"), &sc as uint)
   _ = _inv_set1(_layer, metal.sel("setDrawableSize:\0"), &sz as uint)
-  if recreate_tex { ntex = _make_rgba_tex(_bl_dev, w, h); if ntex != 0 { metal.release(_bl_tex); _bl_tex = ntex } }
+  if recreate_tex { ntex = _make_rgba_tex(_bl_dev, w, h); metal.release(_bl_tex); _bl_tex = ntex }
   metal.pool_pop(pool)
 
 Host._init_native(title str) bool uses alloc io:
@@ -174,13 +174,15 @@ Host._init_native(title str) bool uses alloc io:
     _ = metal.msg2(inv, _wrt.s_set_arg, &bk as uint, 4); _ = metal.msg2(inv, _wrt.s_set_arg, &df as uint, 5)
     _ = metal.msg0(inv, _wrt.s_invoke); _ = metal.msg1(inv, _wrt.s_get_ret, &win_id as uint)
    else: metal.release(raw)
+   if win_id != 0: _ = metal.msg1(win_id, metal.sel("setReleasedWhenClosed:\0"), 0)
    dev = metal.default_dev(); layer = metal.msg0(metal.msg0(metal.cls("CAMetalLayer\0"), _wrt.s_alloc), _wrt.s_init)
    q = if dev != 0: metal.msg0(dev, metal.sel("newCommandQueue\0")) else: 0
    pipe = if dev != 0: _make_blit_pipe(dev, bsrc.ptr as uint) else: 0
    rpd = metal.msg0(metal.msg0(metal.cls("MTLRenderPassDescriptor\0"), _wrt.s_alloc), _wrt.s_init)
    if win_id != 0 && dev != 0 && layer != 0 && q != 0 && pipe != 0 && rpd != 0:
-    _ = metal.msg1(win_id, metal.sel("setTitle:\0"), metal.ns_str(tbuf.ptr as uint))
-    _ = metal.msg1(win_id, metal.sel("setReleasedWhenClosed:\0"), 0); _ = metal.msg1(win_id, metal.sel("setAcceptsMouseMovedEvents:\0"), 1)
+    ns = metal.ns_str(tbuf.ptr as uint)
+    if ns != 0: _ = metal.msg1(win_id, metal.sel("setTitle:\0"), ns)
+    _ = metal.msg1(win_id, metal.sel("setAcceptsMouseMovedEvents:\0"), 1)
     _ = metal.msg1(layer, metal.sel("setDevice:\0"), dev); _ = metal.msg1(layer, metal.sel("setPixelFormat:\0"), _FMT_BGRA8); _ = metal.msg1(layer, metal.sel("setFramebufferOnly:\0"), 1)
     cv = metal.msg0(win_id, metal.sel("contentView\0"))
     if cv != 0 { _ = metal.msg1(cv, metal.sel("setLayer:\0"), layer); _ = metal.msg1(cv, metal.sel("setWantsLayer:\0"), 1) }
@@ -207,7 +209,11 @@ pkg present(host const *Host, rgba const []byte) uses io:
 pkg Host.set_title(title str) uses alloc io state:
  if _nswin == 0: return
  tbuf = str.buf_with_cap(title.len + 1); tbuf.push(title); tbuf.push_byte(0)
- trust { pool = metal.pool_push(); _ = metal.msg1(_nswin, metal.sel("setTitle:\0"), metal.ns_str(tbuf.ptr as uint)); metal.pool_pop(pool) }
+ trust:
+  pool = metal.pool_push()
+  ns = metal.ns_str(tbuf.ptr as uint)
+  if ns != 0: _ = metal.msg1(_nswin, metal.sel("setTitle:\0"), ns)
+  metal.pool_pop(pool)
 
 pkg Host.pump<T>(out *T) uses io:
  trust:
@@ -270,5 +276,7 @@ pkg Host.clipboard_set(s str) bool uses alloc io state:
  trust:
   if !_wrt.ok: return false
   pool = metal.pool_push(); ok = false; pb = metal.msg0(metal.cls("NSPasteboard\0"), metal.sel("generalPasteboard\0"))
-  if pb != 0 { _ = metal.msg0(pb, metal.sel("clearContents\0")); ok = (metal.msg2(pb, metal.sel("setString:forType:\0"), metal.ns_str(tmp.ptr as uint), _wrt.k_pb_str) & 0xff) != 0 }
+  if pb != 0:
+   ns = metal.ns_str(tmp.ptr as uint)
+   if ns != 0 { _ = metal.msg0(pb, metal.sel("clearContents\0")); ok = (metal.msg2(pb, metal.sel("setString:forType:\0"), ns, _wrt.k_pb_str) & 0xff) != 0 }
   metal.pool_pop(pool); ok

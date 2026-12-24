@@ -19,6 +19,7 @@ const _FAC_ONE uint = 1
 const _FAC_SRC_A uint = 4
 const _FAC_INV_SRC_A uint = 5
 const _MAX_DIM uint = 16384
+const _MAX_RECTS uint = 1 << 22
 
 type MetalErr = no_device | no_queue | shader_err | pipeline_err | alloc_err | bad_size
 
@@ -284,20 +285,32 @@ MetalCtx.device_name() str.Buf uses alloc io state:
   pool_pop(pool)
  out
 
+_rect_buf_cap(cur, want uint) uint:
+ if want > _MAX_RECTS: return 0
+ ncap = if cur > 0: cur else: 256
+ if ncap > _MAX_RECTS: ncap = _MAX_RECTS
+ while ncap < want:
+  if ncap >= _MAX_RECTS / 2: ncap = _MAX_RECTS
+  else: ncap *= 2
+ ncap
+
 /// Renders `rects` in one instanced Metal GPU draw call into `out_rgba` (`w * h * 4` bytes).
 MetalCtx.render(rects []gfx.SdfRect, clear_rgba word, out_rgba []byte) !MetalErr uses alloc io state:
+ if rects.len > _MAX_RECTS: fail bad_size
  if _dev == 0 || _queue == 0 || _tex == 0: fail no_device
+ if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: fail bad_size
  need = w * h * 4
  if out_rgba.len < need: fail bad_size
  ok = trust:
   pool = pool_push()
   good = true
   if rects.len > _rect_cap:
-   ncap = if _rect_cap > 0: _rect_cap else: 256
-   while ncap < rects.len: ncap *= 2
-   nb = msg2(_dev, _rt.s_buf, ncap * 64, _STOR_SHARED)
-   if nb == 0: good = false
-   else { release(_rect_buf); _rect_buf = nb; _rect_ptr = msg0(nb, _rt.s_cont); _rect_cap = ncap }
+   ncap = _rect_buf_cap(_rect_cap, rects.len)
+   if ncap == 0: good = false
+   else:
+    nb = msg2(_dev, _rt.s_buf, ncap * 64, _STOR_SHARED)
+    if nb == 0: good = false
+    else { release(_rect_buf); _rect_buf = nb; _rect_ptr = msg0(nb, _rt.s_cont); _rect_cap = ncap }
   if good && rects.len > 0:
    if _rect_ptr == 0: good = false
    else: memcpy(_rect_ptr as *byte, rects.ptr as const *byte, rects.len * 64)
@@ -393,3 +406,13 @@ test "metal instanced-sdf gpu render":
  closed_hit = false
  empty_ctx.render(empty_r, bg, gpu2.as_slice()) !no_device { closed_hit = true } !_: {}
  assert(closed_hit)
+
+test "metal rect buffer capacity cap avoids overflow and unbounded growth":
+ assert(_rect_buf_cap(0, 0) == 256)
+ assert(_rect_buf_cap(256, 256) == 256)
+ assert(_rect_buf_cap(256, 280) == 512)
+ assert(_rect_buf_cap(256, _MAX_RECTS) == _MAX_RECTS)
+ assert(_rect_buf_cap(_MAX_RECTS - 1, _MAX_RECTS) == _MAX_RECTS)
+ assert(_rect_buf_cap(256, _MAX_RECTS + 1) == 0)
+ assert(_rect_buf_cap(256, 0xffff_ffff_ffff_ffff) == 0)
+ assert(_rect_buf_cap(0xffff_ffff_ffff_ffff, 16) == _MAX_RECTS)

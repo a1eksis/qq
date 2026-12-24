@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from xml.sax.saxutils import escape, quoteattr
 import zipfile
 
@@ -38,6 +39,7 @@ ALWAYS_EXCLUDE = (
     "package-lock.json",
     "package_vsix.py",
     "*.vsix",
+    "*.vsix.tmp",
 )
 
 
@@ -234,28 +236,30 @@ def _write_entry(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
 def package_vsix(root: Path, out_path: Path) -> list[str]:
     pkg_path = root / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    main_rel = pkg.get("main")
-    if isinstance(main_rel, str) and main_rel:
-        main_file = (root / main_rel).resolve()
-        if not main_file.is_file():
-            raise FileNotFoundError(f"missing compiled main entry '{main_rel}'; run 'npm run compile' first")
-
     rel_files = _collect_files(root, out_path)
-    if "package.json" not in rel_files:
-        raise ValueError("package.json was excluded from VSIX archive")
+    # Check what will ship. A compiled file can still be excluded by .vscodeignore.
+    contributes = pkg.get("contributes", {})
+    required = ["package.json", pkg.get("main"), "dist/reader/app.wasm"]
+    required.extend(g.get("path") for g in contributes.get("grammars", []))
+    required.extend(lang["configuration"] for lang in contributes.get("languages", []) if "configuration" in lang)
+    for entry in required:
+        if not isinstance(entry, str) or Path(entry).as_posix() not in rel_files or not (root / entry).stat().st_size:
+            raise ValueError(f"missing, empty or excluded VSIX file: {entry!r}")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    try:
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as work:
+        tmp_path = Path(work) / "extension.vsix"
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             _write_entry(zf, "[Content_Types].xml", _content_types_xml(rel_files))
             _write_entry(zf, "extension.vsixmanifest", _vsixmanifest_xml(pkg, rel_files))
             for rel in rel_files:
-                _write_entry(zf, f"extension/{rel}", (root / rel).read_bytes())
+                data = (root / rel).read_bytes()
+                if rel == "README.md":
+                    # Only the checkout and offline site can resolve links above the extension.
+                    data = data.replace(b"](../../)", b"](https://github.com/qq-core/qq)")
+                    data = data.replace(b"](../../STABILITY.md#", b"](https://qq-lang.com/stability/#")
+                _write_entry(zf, f"extension/{rel}", data)
         os.replace(tmp_path, out_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
     return ["[Content_Types].xml", "extension.vsixmanifest"] + [f"extension/{r}" for r in rel_files]
 
 

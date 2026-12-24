@@ -902,7 +902,202 @@ main() uses alloc io sync panic:
  puts("OK")
 """,
     ),
+    TsanCase(
+        name="issue41_waitgroup_close_during_work",
+        description="WaitGroup.close waits for active work and blocked waiters before destroying sync state",
+        code="""import std/sync
+import std/time
+
+struct WgCloseArg:
+ wg *sync.WaitGroup
+ finished *sync.Atomic
+
+_wg_wait(raw uint) uses mem sync:
+ a = raw as *WgCloseArg
+ a.wg.wait()
+ _ = a.finished.inc()
+
+_wg_done(raw uint) uses mem sync:
+ a = raw as *WgCloseArg
+ time.sleep_ms(2)
+ a.wg.done()
+
+_wg_close(raw uint) uses mem alloc sync:
+ a = raw as *WgCloseArg
+ a.wg.close()
+ _ = a.finished.inc()
+
+main() uses alloc io mem sync panic:
+ for _..20:
+  wg = sync.waitgroup()
+  wg.add(1)
+  finished = sync.atomic(0)
+  wa = WgCloseArg{wg=&wg finished=&finished}
+  wt = sync.spawn(_wg_wait, (&wa) as uint) !_: trap()
+  registered = false
+  for _..1000:
+   wg.mu.lock()
+   registered = wg.waiters == 1
+   wg.mu.unlock()
+   if registered: break
+   time.sleep_ms(1)
+  assert(registered)
+  ca = WgCloseArg{wg=&wg finished=&finished}
+  ct = sync.spawn(_wg_close, (&ca) as uint) !_: trap()
+  da = WgCloseArg{wg=&wg finished=&finished}
+  dt = sync.spawn(_wg_done, (&da) as uint) !_: trap()
+  _ = wt.join(); _ = dt.join(); _ = ct.join()
+  assert(finished.load() == 2)
+ puts("OK")
+""",
+    ),
+    TsanCase(
+        name="issue41_pool_close_late_waiters",
+        description="Pool.close coordinates waiters that observed pending work before teardown",
+        code="""import std/sync
+import std/time
+import std/vec
+
+struct PoolCloseJob:
+ gate, entered *sync.Atomic
+
+struct PoolCloseArg:
+ pool *sync.Pool
+ entered, finished *sync.Atomic
+
+pool_close_job(raw uint) uses mem sync:
+ a = raw as *PoolCloseJob
+ _ = a.entered.inc()
+ while a.gate.load() == 0: _ = 0
+
+pool_close_wait(raw uint) uses mem sync:
+ a = raw as *PoolCloseArg
+ _ = a.entered.inc()
+ a.pool.wait()
+ _ = a.finished.inc()
+
+pool_close_pool(raw uint) uses alloc mem sync:
+ a = raw as *PoolCloseArg
+ _ = a.entered.inc()
+ a.pool.close()
+ _ = a.finished.inc()
+
+main() uses alloc io mem sync panic:
+ for _..5:
+  pool = sync.pool_new(8) !_: trap()
+  gate = sync.atomic(0)
+  job_entered = sync.atomic(0)
+  job = PoolCloseJob{gate=&gate entered=&job_entered}
+  assert(trust { pool.submit(pool_close_job, (&job) as uint) })
+  while job_entered.load() == 0: _ = 0
+  pool.state.pmu.lock()
+  entered = sync.atomic(0)
+  finished = sync.atomic(0)
+  arg = PoolCloseArg{pool=&pool entered=&entered finished=&finished}
+  ct = sync.spawn(pool_close_pool, (&arg) as uint) !_: trap()
+  closing = false
+  for _..1000:
+   closing = pool.state.closing_f.load() != 0
+   if closing: break
+   time.sleep_ms(1)
+  assert(closing)
+  waits = vec.with_cap<sync.Thread>(8)
+  for _..8: waits.push(sync.spawn(pool_close_wait, (&arg) as uint) !_: trap())
+  registered = false
+  for _..1000:
+   registered = entered.load() >= 9
+   if registered: break
+   time.sleep_ms(1)
+  assert(registered)
+  time.sleep_ms(2)
+  gate.store(1)
+  while pool.state.pending.load() != 0: _ = 0
+  pool.state.pmu.unlock()
+  for i..waits.len: _ = waits[i].join()
+  waits.close()
+  _ = ct.join()
+  assert(finished.load() == 9)
+ puts("OK")
+""",
+    ),
+    TsanCase(
+        name="issue41_chan_close_inflight_send",
+        description="Chan.close waits for a sender that reserved a tail position before publishing its slot",
+        code="""import std/sync
+
+struct ClosePayload:
+ bytes byte[65536]
+
+struct ChanCloseArg:
+ ch *sync.Chan<ClosePayload>
+ ready, finished *sync.Atomic
+
+chan_close_send(raw uint) uses mem sync:
+ a = raw as *ChanCloseArg
+ msg = ClosePayload{}
+ msg.bytes[65535] = 1
+ _ = a.ready.store(1)
+ ok = a.ch.send(msg)
+ _ = a.finished.store(if ok: 1 else: 2)
+
+main() uses alloc io mem sync panic:
+ for _..20:
+  ch = sync.chan<ClosePayload>(1)
+  ready = sync.atomic(0)
+  finished = sync.atomic(0)
+  arg = ChanCloseArg{ch=&ch ready=&ready finished=&finished}
+  th = sync.spawn(chan_close_send, (&arg) as uint) !_: trap()
+  while ready.load() == 0: _ = 0
+  while (ch.tail.load() & 0x7fff_ffff_ffff_ffff) == 0: _ = 0
+  ch.close()
+  _ = th.join()
+  assert(finished.load() == 1)
+ puts("OK")
+""",
+    ),
+    TsanCase(
+        name="issue41_barrier_close_incomplete_round",
+        description="Barrier.close releases and drains participants from an incomplete round",
+        timeout_s=5.0,
+        code="""import std/sync
+import std/time
+
+struct BarrierCloseArg:
+ bar *sync.Barrier
+ entered, finished *sync.Atomic
+
+barrier_close_wait(raw uint) uses mem sync:
+ a = raw as *BarrierCloseArg
+ _ = a.entered.inc()
+ a.bar.wait()
+ _ = a.finished.inc()
+
+main() uses alloc io mem sync panic:
+ for _..20:
+  bar = sync.barrier(3)
+  entered = sync.atomic(0)
+  finished = sync.atomic(0)
+  arg = BarrierCloseArg{bar=&bar entered=&entered finished=&finished}
+  wt0 = sync.spawn(barrier_close_wait, (&arg) as uint) !_: trap()
+  wt1 = sync.spawn(barrier_close_wait, (&arg) as uint) !_: trap()
+  ready = false
+  for _..1000:
+   bar.mu.lock()
+   ready = bar.waiters == 2
+   bar.mu.unlock()
+   if ready: break
+   time.sleep_ms(1)
+  assert(ready && entered.load() == 2)
+  bar.close()
+  _ = wt0.join(); _ = wt1.join()
+  assert(finished.load() == 2)
+ puts("OK")
+""",
+    ),
+
 ]
+
+
 
 
 def _base_env() -> Dict[str, str]:

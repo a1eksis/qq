@@ -45,23 +45,17 @@ Doc.at(id,i uint) ?uint:
  cur=n.a
  for _..i: cur=_entries[cur-1].next
  _entries[cur-1].val
+Doc._lookup_key(id uint,key str,cur uint) ?uint:
+ ps=_pool.as_str()
+ while cur!=0:
+  e=_entries[cur-1]
+  if e.owner==id&&e.klen==key.len&&(e.klen==0||ps[e.koff..e.koff+e.klen]==key): return e.val
+  cur=e.lookup_next
+ none
 /// Looks up `key` in a `Kind.map` node, returning its value node ID.
 Doc.get(id uint,key str) ?uint:
- if id>=_nodes.len||_nodes[id].kind!=Kind.map: return none
- ps=_pool.as_str()
- if _lookup.len>0:
-  cur=_lookup.get(yi.map_hash(_lookup_seed,id,key)) ?? 0
-  while cur!=0:
-   e=_entries[cur-1]
-   if e.owner==id&&e.klen==key.len&&(e.klen==0||ps[e.koff..e.koff+e.klen]==key): return e.val
-   cur=e.lookup_next
-  return none
- cur=_nodes[id].a
- while cur!=0:
-  e=_entries[cur - 1]
-  if e.klen==key.len&&(e.klen==0||ps[e.koff..e.koff+e.klen]==key): return e.val
-  cur=e.next
- none
+ if id>=_nodes.len||_nodes[id].kind!=Kind.map||_lookup.len==0: return none
+ _lookup_key(id,key,_lookup.get(yi.map_hash(_lookup_seed,id,key)) ?? 0)
 /// Follows dot-separated map keys and digit-only sequence indices, as in `services.0.name`. `""` selects the root. Map keys may be empty. Use `get` for literal dots.
 Doc.get_path(path str) ?uint:
  cur=_root;if path.len==0: return cur
@@ -82,13 +76,14 @@ Doc._append(id,koff,klen,val uint) uses alloc:
  tail=_nodes[id].c
  if tail==0 {_nodes[id].a=eid} else {_entries[tail - 1].next=eid}
  _nodes[id].c=eid;_nodes[id].b++
-Doc._index_map(id,ei,koff,klen uint) uses alloc:
- _entries[ei].owner=id;h=yi.map_hash(_lookup_seed,id,if klen==0: "" else: _pool.as_str()[koff..koff+klen])
- _entries[ei].lookup_next=_lookup.get(h) ?? 0;_lookup.set(h,ei+1)
-Doc._append_map(id,koff,klen,val uint,keys *yi.KeyIdx,max_entries uint)!bad_yaml uses alloc:
+Doc._index_map(id,ei,koff,klen uint)!bad_yaml uses alloc:
+ key=if klen==0: "" else: _pool.as_str()[koff..koff+klen]
+ h=yi.map_hash(_lookup_seed,id,key);head=_lookup.get(h) ?? 0
+ if _lookup_key(id,key,head)!=none: fail bad_yaml
+ _entries[ei].owner=id;_entries[ei].lookup_next=head;_lookup.set(h,ei+1)
+Doc._append_map(id,koff,klen,val,max_entries uint)!bad_yaml uses alloc:
  if _nodes[id].b>=max_entries: fail bad_yaml
- yi.key_idx_add(keys,_pool.as_str(),koff,klen)?
- _append(id,koff,klen,val);_index_map(id,_entries.len-1,koff,klen)
+ _append(id,koff,klen,val);_index_map(id,_entries.len-1,koff,klen)?
 struct _P: src str,pos,max_depth,max_map_entries,expanded,anchor_seed uint,ended bool,anchors Vec<_Anchor>,anchor_heads map.U64Map
 _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
  if depth > max_depth||expanded>=_MAX_ALIAS_NODES: fail bad_yaml
@@ -100,8 +95,7 @@ _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
   while cur!=0:
    if n.kind==Kind.map&&d._nodes[id].b>=max_map_entries: fail bad_yaml
    e=d._entries[cur - 1];cv=_clone(d,e.val,depth+1)?
-   // A completed anchor already has unique keys.
-   d._append(id,e.koff,e.klen,cv);if n.kind==Kind.map {d._index_map(id,d._entries.len-1,e.koff,e.klen)};cur=e.next
+   d._append(id,e.koff,e.klen,cv);if n.kind==Kind.map {d._index_map(id,d._entries.len-1,e.koff,e.klen)?};cur=e.next
  id
 _P._col() uint {i=pos;while i > 0&&src[i - 1]!='\n': i--;pos - i}
 _P._hws() {while pos < src.len&&(src[pos]==' '||src[pos]=='\t'): pos++}
@@ -224,7 +218,6 @@ _P._flow(d *Doc,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
  if c=='['||c=='{':
   is_map=c=='{';close=if is_map: '}' else: ']'
   pos++;id=d._new_node(if is_map: Kind.map else: Kind.seq)?
-  keys=yi.key_idx_new(src,id)
   if idx=aidx {anchors[idx].node=id}
   while true:
    _flow_ws();if pos>=src.len: fail bad_yaml
@@ -236,7 +229,7 @@ _P._flow(d *Doc,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
      pos++;_flow_ws()
      if pos < src.len&&(src[pos]==','||src[pos]=='}'): d._new_node(Kind.null)? else: _flow(d,depth+1)?
     else: d._new_node(Kind.null)?
-    d._append_map(id,ko,kl,v,&keys,max_map_entries)?
+    d._append_map(id,ko,kl,v,max_map_entries)?
    else {v=_flow(d,depth+1)?;d._append(id,0,0,v) }
    _flow_ws();if pos>=src.len: fail bad_yaml
    if src[pos]==',' {pos++} elif src[pos]==close {pos++;break} else: fail bad_yaml
@@ -355,7 +348,6 @@ _P._block_seq(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
 _P._block_map(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
  if depth > max_depth: fail bad_yaml
  id=d._new_node(Kind.map)?;if idx=aidx {anchors[idx].node=id}
- keys=yi.key_idx_new(src,id)
  while pos < src.len:
   _skip_blanks()?;if pos>=src.len||ended: break
   c=_col();if c < col: break
@@ -366,7 +358,7 @@ _P._block_map(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
   else {st=pos;while pos < src.len&&!(src[pos]==':'&&_ws_eol(pos+1)): pos++;d._intern(str.trim_right(src[st..pos]))}
   _hws();if pos>=src.len||src[pos]!=':': fail bad_yaml
   pos++;val=_inline(d,col,depth+1,col+1)?
-  d._append_map(id,ko,kl,val,&keys,max_map_entries)?
+  d._append_map(id,ko,kl,val,max_map_entries)?
  _end_anchor(aidx,id);id
 
 _P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:

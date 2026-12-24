@@ -11,3 +11,20 @@ test "yaml wide map indexed lookups preserve values and misses":
   k=str.buf_new();k.push("k");k.push_u64(i)
   assert((d.as_int(d.get(d.root(),k.as_str()) ??999) ??-1)==i as int)
  assert((d.as_str(d.get(d.root(),"") ??999) ??"")=="empty"&&d.get(d.root(),"missing")==none)
+
+test "yaml duplicate map keys compare decoded bytes in each map":
+ for src in ["a: 1\n\"\\u0061\": 2\n","{a: 1, 'a': 2}","{\"\\x61\": 1, a: 2}",": first\n'': second\n","{\"\": first, '': second}","{\"\\0\": 1, \"\\x00\": 2}","a: {k: 1}\na: {k: 2}\n","[{k: 1, k: 2}]"]:
+  failed=false;_=yaml.parse(src) !bad_yaml {failed=true};assert(failed)
+
+test "yaml map index keeps sibling and cloned keys distinct":
+ d=yaml.parse("source: &src {\"\": blank, same: 8, nested: {same: child}}\ncopy: *src\nitems: [*src, {same: other}]\nempty: {}\nsame: root\n")?
+ for path in ["source","copy","items.0"]:
+  id=d.get_path(path) else trap()
+  for key,value in d.entries(id): assert((d.get(id,key) ??99999)==value)
+  assert((d.as_str(d.get(id,"") ??99999) ??"")=="blank")
+  assert((d.as_int(d.get(id,"same") ??99999) ??0)==8&&d.get(id,"source")==none)
+ for path in ["source.nested.same","copy.nested.same","items.0.nested.same"]:
+  assert((d.as_str(d.get_path(path) ??99999) ??"")=="child")
+ assert((d.as_str(d.get_path("items.1.same") ??99999) ??"")=="other")
+ assert((d.as_str(d.get(d.root(),"same") ??99999) ??"")=="root")
+ assert(d.get(d.get_path("empty") ??99999,"")==none)

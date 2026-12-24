@@ -80,6 +80,8 @@ def main() -> int:
             "fuzz_wave2b_proto": [*sh, "--quick", "--fail-on-findings"],
             "fuzz_soundness": [*both, "--quick", "--jobs", "2", "--no-minimize", "--json-out", str(report)],
             "test_process_capture": sh,
+            "test_fmt_source": both,
+            "test_warn_leaks": both,
             "test_pkg_security": sh,
             "test_pkg_verify_security": sh,
             "test_return_cleanup": both,
@@ -95,6 +97,7 @@ def main() -> int:
             "test_dir_limits": sh,
             "test_audit_tcb": sh,
             "test_safety_cfg_cutover": [],
+            "test_sys_stdlib": sh,
             "test_pkg_manifest": sh,
         }
         jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}

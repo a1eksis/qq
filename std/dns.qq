@@ -3,6 +3,7 @@
 /// compression bombs, forged RR counts, truncated packets, and malformed names.
 
 import std/bytes: push_u16_be, push_u32_be, read_u16_be, read_u32_be, writer
+import std/dns_name
 import std/str
 import std/vec
 
@@ -119,34 +120,10 @@ record(name str,rtype,rclass,ttl uint,rdata const []byte) Record uses alloc:
 
 
 
-/// Encodes a domain name into RFC 1035 wire label format inside `out`.
+/// Encodes an RFC 1035 wire domain name into `out`.
 /// Validates label lengths `1..=63`, total wire length `<= 255`, rejects empty
-/// interior labels (`a..b`), NUL/control/space/non-ASCII bytes, and handles trailing `.`.
-encode_name_into(name str,out *Buf)!bad_name uses alloc:
- saved=out.len
- s=name
- if s.len==0||s==".":
-  out.push_byte(0)
-  return
- if s[s.len - 1]=='.': s=s[..s.len - 1]
- if s.len==0 {out.truncate(saved);fail bad_name}
- i=0;wire=0
- while i < s.len:
-  start=i
-  while i < s.len&&s[i]!='.':
-   c=s[i]
-   if c < 0x21||c>=0x7f {out.truncate(saved);fail bad_name}
-   i++
-  llen=i - start
-  if llen==0||llen > MAX_LABEL_LEN||wire+1+llen > MAX_NAME_LEN - 1:
-   out.truncate(saved);fail bad_name
-  out.push_byte(llen as byte)
-  out.push(s[start..i])
-  wire+=1+llen
-  if i < s.len:
-   i++
-   if i==s.len {out.truncate(saved);fail bad_name}
- out.push_byte(0)
+/// interior labels (`a..b`), handles trailing `.`, and supports `\DDD` / `\.` escapes and valid raw label octets.
+encode_name_into(name str,out *Buf)!bad_name uses alloc: dns_name.encode_name_into(name,out)?
 
 /// Appends a single-question RFC 1035 DNS query wire packet into `out`.
 encode_query_into(id,qtype uint,name str,out *Buf,rd bool=true)!bad_name uses alloc:
@@ -210,48 +187,14 @@ encode_message(msg const *Message) Buf!bad_name uses alloc:
  out
 
 /// Decodes an RFC 1035 wire domain name at `off` into `out`, returning the next wire offset.
-/// Enforces pointer cycle detection, max 64 jumps, max 255 wire bytes, and bounds checks.
-decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc:
- saved=out.len
- if off>=pkt.len: fail bad_dns
- cur=off;end_off=0;jumped=false;jumps=0;wire=0
- seen uint[65]
- seen[0]=off;nseen=1
- while true:
-  if cur>=pkt.len {out.truncate(saved);fail bad_dns}
-  b=pkt[cur] as uint
-  tag=b & 0xc0
-  if tag==0xc0:
-   if cur+1>=pkt.len||jumps>=MAX_JUMPS {out.truncate(saved);fail bad_dns}
-   ptr=((b & 0x3f) <<8)|(pkt[cur+1] as uint)
-   if ptr>=pkt.len||ptr==cur {out.truncate(saved);fail bad_dns}
-   for k..nseen:
-    if seen[k]==ptr {out.truncate(saved);fail bad_dns}
-   if !jumped {end_off=cur+2;jumped=true}
-   seen[nseen]=ptr;nseen++;jumps++
-   cur=ptr
-   continue
-  if tag!=0 {out.truncate(saved);fail bad_dns}
-  if b==0:
-   wire++
-   if wire > MAX_NAME_LEN {out.truncate(saved);fail bad_dns}
-   if !jumped: end_off=cur+1
-   return end_off
-  if b > MAX_LABEL_LEN||cur+1+b > pkt.len||wire+1+b > MAX_NAME_LEN - 1:
-   out.truncate(saved);fail bad_dns
-  lbl=pkt[cur+1..cur+1+b]
-  for ch in lbl:
-   if ch==0 {out.truncate(saved);fail bad_dns}
-  if out.len > saved: out.push_byte('.')
-  out.push(lbl)
-  wire+=1+b
-  cur+=1+b
- end_off
+/// Enforces strictly backward pointers past the 12-byte header, max 64 jumps, max 255 wire bytes,
+/// bounds checks, and safe RFC 1035 escaping of literal `.`, `\`, and control bytes inside labels.
+decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc: dns_name.decode_name(pkt,off,out)?
 
-_decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>)!bad_dns uses alloc:
+_decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>,lmap *Vec<byte>,allow_opt bool,opt_seen *bool)!bad_dns uses alloc:
  for _..cnt:
   name=Buf{}
-  p=decode_name(pkt,*off,&name)?
+  p=dns_name.decode_name_checked(pkt,*off,&name,lmap)?
   if p > pkt.len||pkt.len - p < 10: fail bad_dns
   rtype=read_u16_be(pkt,p)
   rclass=read_u16_be(pkt,p+2)
@@ -259,13 +202,17 @@ _decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>)!bad_dns uses a
   rdlen=read_u16_be(pkt,p+8)
   p+=10
   if rdlen > pkt.len - p: fail bad_dns
+  if rtype==TYPE_OPT:
+   if !allow_opt||*opt_seen||name.len!=0: fail bad_dns
+   *opt_seen=true
+  dns_name.mark_rdata_labels(pkt,rtype,p,rdlen,pkt.len,lmap)
   rdata=str.buf_with_cap(rdlen)
   if rdlen > 0: rdata.push(pkt[p..p+rdlen])
   out.push(Record{=name rtype rclass ttl rdata rdata_off=p})
   *off=p+rdlen
 
 /// Hardened RFC 1035 / EDNS0 DNS wire packet decoder.
-/// Caps total records (`<= 2048`) and validates every name and `rdlength` against `pkt`.
+/// Caps total records (`<= 2048`), validates label-start pointers and OPT placement, and checks every `rdlength`.
 decode(pkt const []byte) Message!bad_dns uses alloc:
  if pkt.len < 12: fail bad_dns
  hdr=Header{
@@ -286,18 +233,20 @@ decode(pkt const []byte) Message!bad_dns uses alloc:
  answers=vec.with_cap<Record>(acap)
  authorities=vec.with_cap<Record>(ncap)
  additionals=vec.with_cap<Record>(rcap)
+ lmap=vec.zeros<byte>(pkt.len)
+ opt_seen=false
  off=12
  for _..hdr.qdcount:
   qname=Buf{}
-  p=decode_name(pkt,off,&qname)?
+  p=dns_name.decode_name_checked(pkt,off,&qname,&lmap)?
   if p > pkt.len||pkt.len - p < 4: fail bad_dns
   qt=read_u16_be(pkt,p)
   qc=read_u16_be(pkt,p+2)
   questions.push(Question{name=qname qtype=qt qclass=qc})
   off=p+4
- _decode_rrs(pkt,&off,hdr.ancount,&answers)?
- _decode_rrs(pkt,&off,hdr.nscount,&authorities)?
- _decode_rrs(pkt,&off,hdr.arcount,&additionals)?
+ _decode_rrs(pkt,&off,hdr.ancount,&answers,&lmap,false,&opt_seen)?
+ _decode_rrs(pkt,&off,hdr.nscount,&authorities,&lmap,false,&opt_seen)?
+ _decode_rrs(pkt,&off,hdr.arcount,&additionals,&lmap,true,&opt_seen)?
  if off!=pkt.len: fail bad_dns
  Message{header=hdr =questions answers authorities additionals}
 
@@ -489,3 +438,59 @@ test "dns hardened rejection of pointer cycles, bombs, truncation, and bad names
  rq=encode_query(7,TYPE_NS,".")?
  rm=decode(rq.as_str())?
  assert(rm.questions[0].name.as_str()=="")
+
+test "dns label escaping, strict pointer targets, OPT validation, and raw octets":
+ // #72: literal dots, backslashes, and control bytes in wire labels are escaped cleanly.
+ w_dot=writer()
+ w_dot.u16_be(0x1111);w_dot.u16_be(0x0100);w_dot.u16_be(1);w_dot.u16_be(0);w_dot.u16_be(0);w_dot.u16_be(0)
+ w_dot.str("\x03a.b\x03a\nb\x04c\\d\x7f\x03com\x00");w_dot.u16_be(TYPE_A);w_dot.u16_be(CLASS_IN)
+ m_dot=decode(w_dot.as_str())?
+ assert(m_dot.questions[0].name.as_str()=="a\\.b.a\\010b.c\\\\d\\127.com")
+ // Escaped name roundtrips through encode_name_into back to exact original wire bytes.
+ re_dot=Buf{};encode_name_into(m_dot.questions[0].name.as_str(),&re_dot)?
+ assert(re_dot.as_str()=="\x03a.b\x03a\nb\x04c\\d\x7f\x03com\x00")
+ // #81: valid raw label octets (spaces, UTF-8/non-ASCII >= 0x80, \DDD bytes) encode and roundtrip.
+ raw_out=Buf{};encode_name_into("my service.\xc3\xa9xample.local",&raw_out)?
+ assert(raw_out.as_str()=="\x0amy service\x08\xc3\xa9xample\x05local\x00")
+ q_raw=encode_query(0x2222,TYPE_PTR,"My Printer._ipp._tcp.local")?
+ m_raw=decode(q_raw.as_str())?;assert(m_raw.questions[0].name.as_str()=="My Printer._ipp._tcp.local")
+ // Raw NUL escaped as \000 roundtrips in binary DNS labels.
+ nul_w=Buf{};encode_name_into("a\\000b.test",&nul_w)?
+ assert(nul_w.as_str()=="\x03a\x00b\x04test\x00")
+ // #73: reject forward pointers, header pointers (< 12), and label-middle pointers.
+ // Forward pointer at off 12 pointing to off 18 (within packet).
+ fwd="\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x12\x00\x01\x00\x01\x01a\x00"
+ bad=false;_=decode(fwd) !bad_dns {bad=true};assert(bad)
+ // Pointer into 12-byte DNS header (off 4).
+ hdr_ptr="\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x04\x00\x01\x00\x01"
+ bad=false;_=decode(hdr_ptr) !bad_dns {bad=true};assert(bad)
+ // Pointer into the middle of a previous label (off 13 inside "\x03\x01a\x00").
+ mid=writer()
+ mid.u16_be(0x3333);mid.u16_be(0x8180);mid.u16_be(1);mid.u16_be(1);mid.u16_be(0);mid.u16_be(0)
+ mid.str("\x03\x01a\x00\x00");mid.u16_be(TYPE_A);mid.u16_be(CLASS_IN)
+ mid.u16_be(0xc00d);mid.u16_be(TYPE_A);mid.u16_be(CLASS_IN);mid.u32_be(60);mid.u16_be(4);mid.str("\x01\x02\x03\x04")
+ bad=false;_=decode(mid.as_str()) !bad_dns {bad=true};assert(bad)
+ // Pointer into non-name metadata (QTYPE bytes at off 18) also rejected.
+ mid2=writer()
+ mid2.u16_be(0x3334);mid2.u16_be(0x8180);mid2.u16_be(1);mid2.u16_be(1);mid2.u16_be(0);mid2.u16_be(0)
+ mid2.str("\x01a\x00");mid2.u16_be(0x0000);mid2.u16_be(CLASS_IN)
+ mid2.u16_be(0xc00f);mid2.u16_be(TYPE_A);mid2.u16_be(CLASS_IN);mid2.u32_be(60);mid2.u16_be(4);mid2.str("\x01\x02\x03\x04")
+ bad=false;_=decode(mid2.as_str()) !bad_dns {bad=true};assert(bad)
+ // #74: OPT RR must have root owner (.), appear only in Additionals, and occur at most once.
+ opt_ans=writer()
+ opt_ans.u16_be(1);opt_ans.u16_be(0x8180);opt_ans.u16_be(0);opt_ans.u16_be(1);opt_ans.u16_be(0);opt_ans.u16_be(0)
+ opt_ans.str("\x00");opt_ans.u16_be(TYPE_OPT);opt_ans.u16_be(4096);opt_ans.u32_be(0);opt_ans.u16_be(0)
+ bad=false;_=decode(opt_ans.as_str()) !bad_dns {bad=true};assert(bad)
+ opt_auth=writer()
+ opt_auth.u16_be(1);opt_auth.u16_be(0x8180);opt_auth.u16_be(0);opt_auth.u16_be(0);opt_auth.u16_be(1);opt_auth.u16_be(0)
+ opt_auth.str("\x00");opt_auth.u16_be(TYPE_OPT);opt_auth.u16_be(4096);opt_auth.u32_be(0);opt_auth.u16_be(0)
+ bad=false;_=decode(opt_auth.as_str()) !bad_dns {bad=true};assert(bad)
+ opt_nonroot=writer()
+ opt_nonroot.u16_be(1);opt_nonroot.u16_be(0x8180);opt_nonroot.u16_be(0);opt_nonroot.u16_be(0);opt_nonroot.u16_be(0);opt_nonroot.u16_be(1)
+ opt_nonroot.str("\x01x\x00");opt_nonroot.u16_be(TYPE_OPT);opt_nonroot.u16_be(4096);opt_nonroot.u32_be(0);opt_nonroot.u16_be(0)
+ bad=false;_=decode(opt_nonroot.as_str()) !bad_dns {bad=true};assert(bad)
+ opt_dup=writer()
+ opt_dup.u16_be(1);opt_dup.u16_be(0x8180);opt_dup.u16_be(0);opt_dup.u16_be(0);opt_dup.u16_be(0);opt_dup.u16_be(2)
+ opt_dup.str("\x00");opt_dup.u16_be(TYPE_OPT);opt_dup.u16_be(4096);opt_dup.u32_be(0);opt_dup.u16_be(0)
+ opt_dup.str("\x00");opt_dup.u16_be(TYPE_OPT);opt_dup.u16_be(4096);opt_dup.u32_be(0);opt_dup.u16_be(0)
+ bad=false;_=decode(opt_dup.as_str()) !bad_dns {bad=true};assert(bad)

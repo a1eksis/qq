@@ -1,0 +1,257 @@
+/// Regression tests for Issue #41 Wave 2B: H2/HPACK (#62-#66), TLS 1.3 (#67-#69, #78),
+/// DNS (#72-#74, #81), and WebSocket (#75-#77, #80).
+
+import std/bytes: push_u16_be, push_u24_be, push_u32_be, read_u16_be, read_u32_be, writer
+import std/dns
+import std/ed25519
+import std/h2
+import std/hpack
+import std/net
+import std/str
+import std/tls
+import std/tls13
+import std/tls_net
+import std/vec
+import std/ws
+import std/x25519
+
+_split_hs_records(hs str, split_at uint) str.Buf uses alloc:
+ out = str.buf_with_cap(hs.len + 16)
+ out.push_byte(0x16); push_u16_be(&out, 0x0303); push_u16_be(&out, split_at)
+ out.push(hs[..split_at])
+ rem = hs.len - split_at
+ out.push_byte(0x16); push_u16_be(&out, 0x0303); push_u16_be(&out, rem)
+ out.push(hs[split_at..])
+ out
+
+test "TLS 1.3 #67 multi-record and >16380B fragmented handshake parsing and handshakes":
+ // 1. Multi-record ClientHello (2 records) parses cleanly.
+ cfg = tls.default_config("frag.example")
+ rnd byte[32]; sid byte[32]; ks byte[32]
+ for i..32 { rnd[i] = (i + 3) as byte; sid[i] = (i + 7) as byte; ks[i] = (i + 11) as byte }
+ wire = tls.encode_client_hello(&cfg, rnd[..], sid[..], ks[..])?
+ ch_hs = wire.as_str()[5..]
+ frag_ch = _split_hs_records(ch_hs, 25)
+ p_ch = tls.parse_client_hello(frag_ch.as_str())?
+ assert(p_ch.ciphers.len == 9 && p_ch.groups.len == 3 && p_ch.key_share_groups.len == 1 && p_ch.key_share_groups[0] == 29)
+ // 2. Multi-record ServerHello parses cleanly.
+ sh = tls13.encode_server_hello(rnd[..] as str, sid[..] as str, tls13.GROUP_X25519, ks[..] as str)
+ sh_hs = sh.as_str()[5..]
+ frag_sh = _split_hs_records(sh_hs, 20)
+ p_sh = tls.parse_server_hello(frag_sh.as_str())?
+ assert(p_sh.version == tls.VER_12 && p_sh.selected_ver == tls.VER_13 && p_sh.key_share_group == tls13.GROUP_X25519)
+ // 3. >16380B Certificate message fragmented across 2 TLS records (> 16 KiB single-record cap).
+ cert_body = str.buf_with_cap(17000)
+ cert_body.push_byte(0x0b); push_u24_be(&cert_body, 1 + 3 + 3 + 16500 + 2)
+ cert_body.push_byte(0)
+ push_u24_be(&cert_body, 3 + 16500 + 2)
+ push_u24_be(&cert_body, 16500)
+ blob = str.repeat("C", 16500)
+ cert_body.push(blob.as_str())
+ push_u16_be(&cert_body, 0)
+ frag_cert = _split_hs_records(cert_body.as_str(), 10000)
+ assert(tls.parse_cert_list(frag_cert.as_str(), true)? == 1)
+ // Bare >16380B Certificate handshake message also parses cleanly.
+ assert(tls.parse_cert_list(cert_body.as_str(), true)? == 1)
+ // 4. Full TLS 1.3 handshake with fragmented ClientHello, ServerHello, and encrypted Finished.
+ c = tls13.client_new("frag13.example", tls13.GROUP_X25519)
+ s = tls13.server_new()
+ ch_w = c.start()?
+ frag_ch_w = _split_hs_records(ch_w.as_str()[5..], 17)
+ sh_flight = s.accept(frag_ch_w.as_str())?
+ sh_rl = read_u16_be(sh_flight.as_str(), 3)
+ frag_flight = _split_hs_records(sh_flight.as_str()[5..5 + sh_rl], 19)
+ frag_flight.push(sh_flight.as_str()[5 + sh_rl..])
+ cf_w = c.finish(frag_flight.as_str())?
+ s.finish(cf_w.as_str())?
+ assert(c.state == 2 && s.state == 2)
+ // 5. Loopback TCP tls_net handshake with fragmented ClientHello, ServerHello, and encrypted Finished.
+ ln = net.listen("127.0.0.1", 0)?; port = ln.port()?
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..], pk[..])?
+ c_tcp = net.connect("127.0.0.1", port)?; s_tcp = ln.accept()?
+ c2 = tls13.client_new("netfrag.local", tls13.GROUP_X25519)
+ ch2 = c2.start()?
+ fch2 = _split_hs_records(ch2.as_str()[5..], 23)
+ _ = c_tcp.write_str(fch2.as_str())?
+ sh2 = tls_net.server_start(&s_tcp, seed[..] as str, pk[..] as str, tls13.GROUP_X25519)?
+ assert(sh2.group == tls13.GROUP_X25519)
+ c_tcp.close(); s_tcp.close()
+ // Fragmented ServerHello into tls_net.client_finish.
+ c4_tcp = net.connect("127.0.0.1", port)?; s4_tcp = ln.accept()?
+ c4_hs = tls_net.client_start(&c4_tcp, "shfrag2.local", tls13.GROUP_X25519)?
+ // Read ClientHello from s4_tcp, synthesize server flight with 2-record ServerHello + encrypted flight.
+ ch4_hdr byte[5]; s4_tcp.read_exact(ch4_hdr[..])?
+ ch4_rl = read_u16_be(ch4_hdr[..] as str, 3)
+ ch4_rec = str.buf_with_cap(5 + ch4_rl); ch4_rec.push(ch4_hdr[..] as str)
+ ch4_body byte[2048]; s4_tcp.read_exact(ch4_body[..ch4_rl])?
+ ch4_rec.push(ch4_body[..ch4_rl] as str)
+ s4 = tls13.server_new()
+ fl4 = s4.accept(ch4_rec.as_str())?
+ fl4_rl = read_u16_be(fl4.as_str(), 3)
+ fsh4 = _split_hs_records(fl4.as_str()[5..5 + fl4_rl], 18)
+ fsh4.push(fl4.as_str()[5 + fl4_rl..])
+ _ = s4_tcp.write_str(fsh4.as_str())?
+ cli4 = tls_net.client_finish(c4_tcp, &c4_hs, "")?
+ cf4_hdr byte[5]; s4_tcp.read_exact(cf4_hdr[..])?
+ cf4_rl = read_u16_be(cf4_hdr[..] as str, 3)
+ cf4_rec = str.buf_with_cap(5 + cf4_rl); cf4_rec.push(cf4_hdr[..] as str)
+ cf4_body byte[128]; s4_tcp.read_exact(cf4_body[..cf4_rl])?
+ cf4_rec.push(cf4_body[..cf4_rl] as str)
+ s4.finish(cf4_rec.as_str())?
+ assert(s4.state == 2 && cli4.group == tls13.GROUP_X25519)
+ cli4.close(); s4_tcp.close(); ln.close()
+ // 6. tls13.ClientHand.finish rejects fragmented ServerHello with unoffered ALPN inside EncryptedExtensions (#68)
+ // and accepts fragmented encrypted Finished across 2 records (#67).
+ c5 = tls13.client_new("fragfin.example", tls13.GROUP_X25519)
+ s5 = tls13.server_new()
+ ch5 = c5.start()?
+ sh5 = s5.accept(ch5.as_str())?
+ cf5 = c5.finish(sh5.as_str())?
+ // Re-encrypt client Finished split into two handshake records (20B + 16B).
+ c5_dec byte[64]
+ s5_r_copy = s5.hs_r
+ ct5, pn5 = tls13.decrypt_record_str(&s5_r_copy, cf5.as_str(), c5_dec[..])?
+ assert(ct5 == tls13.CT_HANDSHAKE && pn5 == 36)
+ c5_w = s5.hs_r
+ r5a byte[64]; r5b byte[64]
+ n5a = tls13.encrypt_record(&c5_w, tls13.CT_HANDSHAKE, c5_dec[..20], r5a[..])?
+ n5b = tls13.encrypt_record(&c5_w, tls13.CT_HANDSHAKE, c5_dec[20..36], r5b[..])?
+ frag_cf5 = str.buf_with_cap(n5a + n5b)
+ frag_cf5.push(r5a[..n5a] as str); frag_cf5.push(r5b[..n5b] as str)
+ s5.finish(frag_cf5.as_str())?
+ assert(s5.state == 2)
+ // 7. Reject unoffered ALPN inside an actual encrypted server flight on ClientHand.finish (#68).
+ c6 = tls13.client_new("alpnrej.example", tls13.GROUP_X25519)
+ s6 = tls13.server_new()
+ ch6 = c6.start()?
+ sh6 = s6.accept(ch6.as_str())?
+ sh6_rl = read_u16_be(sh6.as_str(), 3)
+ // Replace encrypted flight with EncryptedExtensions carrying unoffered ALPN "h2" + valid Finished.
+ bad_ee = "\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h2"
+ tr6 = tls13.transcript_new()
+ tr6.update(ch6.as_str()[5..]); tr6.update(sh6.as_str()[5..5 + sh6_rl]); tr6.update(bad_ee)
+ h6 byte[32]; tr6.hash(h6[..])?
+ vd6 byte[32]; tls13.finished_verify(s6.ks.server_hs_secret[..] as str, h6[..] as str, vd6[..])?
+ fl6_pt = str.buf_with_cap(bad_ee.len + 36)
+ fl6_pt.push(bad_ee); fl6_pt.push("\x14\x00\x00\x20"); fl6_pt.push(vd6[..] as str)
+ w6 = tls13.traffic_state(s6.ks.server_hs_secret[..] as str)?
+ e6 byte[128]; e6n = tls13.encrypt_record_str(&w6, tls13.CT_HANDSHAKE, fl6_pt.as_str(), e6[..])?
+ bad_flight = str.buf_with_cap(5 + sh6_rl + e6n)
+ bad_flight.push(sh6.as_str()[..5 + sh6_rl]); bad_flight.push(e6[..e6n] as str)
+ got_alpn_rej = false
+ _ = c6.finish(bad_flight.as_str()) !badtls { got_alpn_rej = true; str.buf_new() } !_ { str.buf_new() }
+ assert(got_alpn_rej)
+
+test "TLS 1.3 #68 duplicate extensions and unoffered ALPN rejected in ee_ok":
+ // Valid empty EncryptedExtensions.
+ assert(tls13.ee_ok("\x08\x00\x00\x02\x00\x00"))
+ // Duplicate extension IDs (two 0x001c record_size_limit or two 0x0000 SNI acks) rejected.
+ dup_ee = "\x08\x00\x00\x0a\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00"
+ assert(!tls13.ee_ok(dup_ee))
+ // Unoffered ALPN rejected by ee_ok (client offers no ALPN).
+ ee_alpn_h2 = "\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h2"
+ assert(!tls13.ee_ok(ee_alpn_h2))
+ // Offered ALPN matches ee_ok_with_alpn, unoffered ALPN is rejected.
+ offered str[2] = ["h2", "http/1.1"]
+ assert(tls13.ee_ok_with_alpn(ee_alpn_h2, offered[..]))
+ ee_alpn_bad = "\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h3"
+ assert(!tls13.ee_ok_with_alpn(ee_alpn_bad, offered[..]))
+ // Multi-protocol ALPN selection in EncryptedExtensions (RFC 7301 requires exactly 1) rejected.
+ ee_alpn_two = "\x08\x00\x00\x0e\x00\x0c\x00\x10\x00\x08\x00\x06\x02h2\x02h2"
+ assert(!tls13.ee_ok_with_alpn(ee_alpn_two, offered[..]))
+ // Duplicate extension alongside valid ALPN rejected.
+ ee_dup_alpn = "\x08\x00\x00\x14\x00\x12\x00\x10\x00\x05\x00\x03\x02h2\x00\x10\x00\x05\x00\x03\x02h2"
+ assert(!tls13.ee_ok_with_alpn(ee_dup_alpn, offered[..]))
+
+test "TLS 1.3 #69 ClientHello compression methods and ServerHello legacy_version validation":
+ // ClientHello with cml != 1 or method != 0 must fail parse_client_hello and ch_extract.
+ // Build valid ClientHello and mutate compression_methods.
+ cfg = tls.default_config("comp.example")
+ rnd byte[32]; sid byte[0]; ks byte[32]
+ ch_ok = tls.encode_client_hello(&cfg, rnd[..], sid[..], ks[..])?
+ s_ok = ch_ok.as_str()
+ // Find compression_methods byte: 5(rec) + 4(hs) + 2(ver) + 32(rnd) + 1(sid_len=0) + 2(cs_len=18) + 18 = 64.
+ assert(s_ok[64] == 1 && s_ok[65] == 0)
+ // Case A: cml == 1, method == 1 (non-null compression).
+ bad_cm1 = str.buf_from(s_ok)
+ bad_cm1[65] = 1
+ got_bad1 = false
+ _ = tls.parse_client_hello(bad_cm1.as_str()) !badtls { got_bad1 = true; tls.default_config("") }
+ assert(got_bad1 && tls13.ch_extract(bad_cm1.as_str()[5..], tls13.GROUP_X25519) == none)
+ // Case B: cml == 2, methods == [0, 1] (non-singleton compression list).
+ bad_cm2 = str.buf_new()
+ bad_cm2.push(s_ok[..64])
+ bad_cm2.push("\x02\x00\x01")
+ bad_cm2.push(s_ok[66..])
+ // Patch record length (+1) and handshake length (+1).
+ rl2 = read_u16_be(s_ok, 3) + 1
+ hl2 = (((s_ok[6] as uint) << 16) | read_u16_be(s_ok, 7)) + 1
+ bad_cm2[3] = ((rl2 >> 8) & 0xff) as byte; bad_cm2[4] = (rl2 & 0xff) as byte
+ bad_cm2[7] = ((hl2 >> 8) & 0xff) as byte; bad_cm2[8] = (hl2 & 0xff) as byte
+ got_bad2 = false
+ _ = tls.parse_client_hello(bad_cm2.as_str()) !badtls { got_bad2 = true; tls.default_config("") }
+ assert(got_bad2 && tls13.ch_extract(bad_cm2.as_str()[5..], tls13.GROUP_X25519) == none)
+ // ServerHello legacy_version validation: TLS 1.3 requires legacy_version == 0x0303, bogus 0x0304/0x0000 rejected.
+ sh_ok = tls13.encode_server_hello(rnd[..] as str, "", tls13.GROUP_X25519, ks[..] as str)
+ for bad_ver in [0x0000, 0x0300, 0x0301, 0x0302, 0x0304, 0xffff]:
+  bsh = str.buf_from(sh_ok.as_str())
+  bsh[9] = ((bad_ver >> 8) & 0xff) as byte; bsh[10] = (bad_ver & 0xff) as byte
+  got_sh = false
+  _ = tls.parse_server_hello(bsh.as_str()) !badtls { got_sh = true; tls.ServerHello{} }
+  assert(got_sh && tls13.sh_extract(bsh.as_str()[5..], tls13.GROUP_X25519) == none)
+
+test "TLS 1.3 #78 server key-share selection verifies group was offered in ch.groups":
+ // Client offers groups=[P256] only, but sends a key_share for X25519 (unoffered group!).
+ cfg = tls.default_config("unoffered.example")
+ vs half[1] = [tls.VER_13]; cs half[1] = [tls13.CS_CHACHA20_POLY1305_SHA256]
+ gs_only_p256 half[1] = [tls.GRP_P256]; ks_x25519 half[1] = [tls13.GROUP_X25519]
+ es half[5] = [tls.EXT_SNI, tls.EXT_GROUPS, tls.EXT_SIG_ALGS, tls.EXT_SUP_VERS, tls.EXT_KEY_SHARE]
+ cfg.set_versions(vs[..]); cfg.set_ciphers(cs[..]); cfg.set_groups(gs_only_p256[..]); cfg.set_key_shares(ks_x25519[..]); cfg.set_ext_order(es[..])
+ rnd byte[32]; sid byte[32]; dk byte[32]; pk byte[32]
+ x25519.x25519_keygen(dk[..], pk[..])?
+ ch_bad = tls.encode_client_hello(&cfg, rnd[..], sid[..], pk[..])?
+ // 1. tls13.ServerHand.accept must reject unoffered key_share group.
+ srv = tls13.server_new()
+ rej13 = false
+ _ = srv.accept(ch_bad.as_str()) !badtls { rej13 = true; str.buf_new() } !_ { str.buf_new() }
+ assert(rej13)
+ // 2. tls_net.server_start (both want_group=0 and want_group=X25519) must reject unoffered key_share group.
+ ln = net.listen("127.0.0.1", 0)?; port = ln.port()?
+ for wg in [0 as half, tls13.GROUP_X25519]:
+  c = net.connect("127.0.0.1", port)?; s = ln.accept()?
+  _ = c.write_str(ch_bad.as_str())?
+  rej_net = false
+  _ = tls_net.server_start(&s, "", "", wg) !badtls { rej_net = true; tls_net.ServerHandshake{tr=tls13.transcript_new()} } !_ { tls_net.ServerHandshake{tr=tls13.transcript_new()} }
+  assert(rej_net)
+  c.close(); s.close()
+ ln.close()
+
+test "H2 #62-#66 + DNS #72-#74/#81 + WS #75-#77/#80 cross-module sanity checks":
+ // H2 #62: reject empty/invalid :authority, invalid :path, and non-port CONNECT authority.
+ b = str.buf_new(); hpack.enc_header(&b, ":method", "CONNECT", false); hpack.enc_header(&b, ":authority", "example.com", false)
+ ob = str.buf_new(); oh = vec.new<hpack.Hdr>(); hpack.decode_block(b.as_str(), 8, &ob, &oh)?
+ assert(!h2.validate_req_headers(ob.as_str(), &oh))
+ b.clear(); hpack.enc_header(&b, ":method", "GET", false); hpack.enc_header(&b, ":scheme", "https", false)
+ hpack.enc_header(&b, ":path", "//evil.com/x", false); hpack.enc_header(&b, ":authority", "ok.test", false)
+ ob.clear(); oh.clear(); hpack.decode_block(b.as_str(), 8, &ob, &oh)?
+ assert(!h2.validate_req_headers(ob.as_str(), &oh))
+ // H2 #66: HPACK dynamic table unchanged after decode failure mid-block.
+ dt = hpack.dyn_table(4096); dt.add("x-a", "1")
+ fail_blk = str.buf_new(); hpack.enc_int(&fail_blk, 5, 0x20, 64); hpack.enc_lit_inc(&fail_blk, 0, "x-b", "2"); fail_blk.push_byte(0x80)
+ ob.clear(); oh.clear(); hfail = false
+ hpack.decode_block_dyn_lim(&dt, fail_blk.as_str(), 16, 4096, &ob, &oh) !badhpack: hfail = true
+ assert(hfail && dt.max_size == 4096 && dt.size == 36)
+ // DNS #72/#73/#74/#81: escaped dot roundtrip, label-middle pointer rejection, OPT validation, non-ASCII encode.
+ raw_n = str.buf_new(); dns.encode_name_into("caf\xc3\xa9.a\\.b.test", &raw_n)?
+ assert(raw_n.as_str() == "\x05caf\xc3\xa9\x03a.b\x04test\x00")
+ // WS #75/#76/#77/#80: Host, Key, Role mask, and OP_CONT UTF-8 checks.
+ req = str.buf_new(); ws.client_handshake_req("evil@host", "/ws", "dGhlIHNhbXBsZSBub25jZQ==", &req); assert(req.len == 0)
+ req.clear(); ws.client_handshake_req("a%00b", "/ws", "dGhlIHNhbXBsZSBub25jZQ==", &req); assert(req.len == 0)
+ sr = str.buf_new(); ws.server_handshake_resp("bad-key", &sr); assert(sr.len == 0)
+ z byte[4] = [0, 0, 0, 0]; m byte[4] = [9, 8, 7, 6]
+ w1 = str.buf_new(); ws.encode_frame(true, ws.OP_TEXT, "ok", false, z, &w1)
+ got_bm = false; _, _ = ws.decode_client_frame(w1[..]) !badmask { got_bm = true; (ws.Frame{}, 0) } !_ { (ws.Frame{}, 0) }
+ assert(got_bm)
+ w2 = str.buf_new(); ws.encode_frame(true, ws.OP_TEXT, "ok", true, m, &w2)
+ got_bm2 = false; _, _ = ws.decode_server_frame(w2[..]) !badmask { got_bm2 = true; (ws.Frame{}, 0) } !_ { (ws.Frame{}, 0) }
+ assert(got_bm2)

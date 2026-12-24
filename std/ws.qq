@@ -3,6 +3,7 @@
 import std/bytes
 import std/crypto
 import std/str
+import std/ws_wire
 
 const OP_CONT byte = 0
 const OP_TEXT byte = 1
@@ -11,9 +12,11 @@ const OP_CLOSE byte = 8
 const OP_PING byte = 9
 const OP_PONG byte = 10
 
-const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const ROLE_ANY byte = 0
+const ROLE_SERVER byte = 1
+const ROLE_CLIENT byte = 2
 
-type WsErr = incomplete | badframe | badopcode | badrsv | badlen | badctrl | toolarge | badtext
+type WsErr = incomplete | badframe | badopcode | badrsv | badlen | badctrl | toolarge | badtext | badmask
 
 /// Decoded RFC 6455 WebSocket frame (payload is already unmasked when `masked == true`).
 struct Frame:
@@ -26,75 +29,57 @@ struct Frame:
 /// Releases the decoded WebSocket payload buffer.
 Frame.close() uses alloc: payload.close()
 
-_rotl32(x word, n uint) word: (x << n) | (x >> (32 - n))
+/// Stateful RFC 6455 fragmented message reassembler with incremental UTF-8 validation.
+struct Reassembler:
+ active bool
+ opcode byte
+ max_len uint
+ buf str.Buf
 
-_sha1_block(h []word, blk str):
- if h.len < 5 || blk.len < 64: return
- w word[80]
- for i..16:
-  o = i * 4
-  w[i] = ((blk[o] as word) << 24) | ((blk[o + 1] as word) << 16) | ((blk[o + 2] as word) << 8) | (blk[o + 3] as word)
- for i in 16..80:
-  w[i] = _rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
- a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]
- for i..80:
-  f word = 0
-  k word = 0
-  if i < 20 { f = (b & c) | ((~b) & d); k = 0x5a827999 }
-  elif i < 40 { f = b ^ c ^ d; k = 0x6ed9eba1 }
-  elif i < 60 { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc }
-  else { f = b ^ c ^ d; k = 0xca62c1d6 }
-  t = _rotl32(a, 5) + f + e + k + w[i]
-  e = d; d = c; c = _rotl32(b, 30); b = a; a = t
- h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e
+/// Creates a message reassembler capping total reassembled message length at `max_len`.
+reassembler(max_len uint = 16_777_216) Reassembler: Reassembler{=max_len buf=str.buf_new()}
 
-/// Pure-qq RFC 3174 SHA-1 digest of `msg` written as 20 bytes into `out`.
-_sha1(msg str, out []byte):
- if out.len < 20: return
- h word[5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
- blk byte[64]
- n = msg.len
- i uint = 0
- while i <= n && n - i >= 64:
-  _sha1_block(h[..], msg[i..i + 64])
-  i += 64
- tail = msg[i..]
- rem = tail.len
- for k..64: blk[k] = 0
- for k..rem:
-  if k < 64: blk[k] = tail[k]
- if rem < 64: blk[rem] = 0x80
- if rem >= 56:
-  _sha1_block(h[..], blk[..] as str)
-  for k..56: blk[k] = 0
- bits = n * 8
- bytes.write_u64_be(blk[..], 56, bits)
- _sha1_block(h[..], blk[..] as str)
- for j..5: bytes.write_u32_be(out, j * 4, h[j] as uint)
+/// Releases internal reassembly buffer storage.
+Reassembler.close() uses alloc { buf.close(); active = false; opcode = 0 }
+
+/// Feeds one decoded data frame (`OP_TEXT`, `OP_BIN`, or `OP_CONT`) into the reassembler.
+/// Control frames pass through without disturbing an in-progress fragmented message.
+/// Returns `some((opcode, message))` when a complete message finishes, or `none` while buffering fragments.
+Reassembler.push(fr const *Frame) ?(byte, str.Buf)!WsErr uses alloc:
+ if fr.opcode >= 8: return none
+ if fr.opcode == OP_CONT:
+  if !active: fail badframe
+  if fr.payload.len > max_len - buf.len { active = false; buf.clear(); fail toolarge }
+  buf.push(fr.payload.as_str())
+  if !fr.fin:
+   if opcode == OP_TEXT && !ws_wire.valid_utf8_prefix(buf.as_str()) { active = false; buf.clear(); fail badtext }
+   return none
+  op = opcode; active = false; opcode = 0
+  if op == OP_TEXT && !str.is_utf8(buf.as_str()) { buf.clear(); fail badtext }
+  out = buf.take(); return (op, out)
+ if active: fail badframe
+ if fr.payload.len > max_len: fail toolarge
+ if fr.fin:
+  if fr.opcode == OP_TEXT && !str.is_utf8(fr.payload.as_str()): fail badtext
+  out = str.buf_with_cap(fr.payload.len); out.push(fr.payload.as_str())
+  return (fr.opcode, out)
+ active = true; opcode = fr.opcode; buf.clear(); buf.push(fr.payload.as_str())
+ if opcode == OP_TEXT && !ws_wire.valid_utf8_prefix(buf.as_str()) { active = false; buf.clear(); fail badtext }
+ none
 
 /// Computes RFC 6455 §1.3 `Sec-WebSocket-Accept = Base64(SHA1(client_key + GUID))`.
-accept_key(client_key str, out *str.Buf) uses alloc:
- comb = str.buf_with_cap(client_key.len + _WS_GUID.len)
- comb.push(client_key)
- comb.push(_WS_GUID)
- dig byte[20]
- _sha1(comb.as_str(), dig[..])
- b64 = crypto.b64_encode_str(dig[..] as str)
- out.push(b64.as_str())
+/// Appends nothing if `client_key` is not a valid 16-byte Base64 WebSocket key.
+accept_key(client_key str, out *str.Buf) uses alloc: ws_wire.accept_key(client_key, out)
 
 _valid_hdr_tok(s str) bool:
  for c in s { if c <= 0x20 || c >= 0x7f: return false }
  true
 
-_valid_ws_key(s str) bool uses alloc:
- if s.len!=24: return false
- d=str.buf_new(); crypto.b64_decode(s,&d)&&d.len==16
-
 /// Builds an RFC 6455 §4.1 HTTP/1.1 client WebSocket Upgrade request into `out`.
-/// Rejects empty `host`, non-16-byte Base64 `key`, or control/whitespace chars (`\r`, `\n`, `\0`, spaces).
+/// Rejects invalid RFC 9110 `host`, invalid `path`, or non-16-byte Base64 `key`.
 client_handshake_req(host, path, key str, out *str.Buf) uses alloc:
  p = if path.len == 0: "/" else: path
- if host.len == 0 || !_valid_ws_key(key) || !_valid_hdr_tok(host) || !_valid_hdr_tok(p): return
+ if !ws_wire.valid_ws_host(host) || !ws_wire.valid_ws_key(key) || p[0] != '/' || !_valid_hdr_tok(p): return
  out.reserve(128 + host.len + p.len + key.len)
  out.push("GET "); out.push(p); out.push(" HTTP/1.1\r\n")
  out.push("Host: "); out.push(host); out.push("\r\n")
@@ -103,18 +88,21 @@ client_handshake_req(host, path, key str, out *str.Buf) uses alloc:
  out.push("Sec-WebSocket-Version: 13\r\n\r\n")
 
 /// Builds an RFC 6455 §4.2.2 HTTP/1.1 101 Switching Protocols response into `out`.
+/// Appends nothing if `client_key` is not a valid 16-byte Base64 WebSocket key.
 server_handshake_resp(client_key str, out *str.Buf) uses alloc:
+ if !ws_wire.valid_ws_key(client_key): return
  out.reserve(140)
  out.push("HTTP/1.1 101 Switching Protocols\r\n")
  out.push("Upgrade: websocket\r\nConnection: Upgrade\r\n")
  out.push("Sec-WebSocket-Accept: ")
- accept_key(client_key, out)
+ ws_wire.accept_key(client_key, out)
  out.push("\r\n\r\n")
 
 /// Constant-time verification of a server `Sec-WebSocket-Accept` header value.
 verify_accept(client_key, server_accept str) bool uses alloc:
+ if !ws_wire.valid_ws_key(client_key) || server_accept.len == 0: return false
  want = str.buf_with_cap(32)
- accept_key(client_key, &want)
+ ws_wire.accept_key(client_key, &want)
  crypto.ct_eq_str(want.as_str(), server_accept)
 
 /// Fast in-place RFC 6455 §5.3 XOR masking (8 bytes/iter via LE u64 words).
@@ -173,8 +161,9 @@ _valid_close_code(code uint) bool:
  (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
 
 /// Decodes one RFC 6455 frame from `data`, returning `(frame, bytes_consumed)`.
-/// Rejects RSV bits, reserved opcodes, non-minimal/MSB lengths, bad control frames, and `> max_len`.
-decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc:
+/// Rejects RSV bits, reserved opcodes, non-minimal/MSB lengths, bad control frames, `> max_len`,
+/// and role masking violations (`ROLE_SERVER` requires masked client frames, `ROLE_CLIENT` requires unmasked server frames).
+decode_frame(data []byte, max_len uint = 16_777_216, role byte = ROLE_ANY) (Frame, uint)!WsErr uses alloc:
  if data.len < 2: fail incomplete
  b0 = data[0]; b1 = data[1]
  if (b0 & 0x70) != 0: fail badrsv
@@ -184,6 +173,7 @@ decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses al
  is_ctrl = opcode >= 8
  if is_ctrl && !fin: fail badctrl
  masked = (b1 & 0x80) != 0
+ if (role == ROLE_SERVER && !masked) || (role == ROLE_CLIENT && masked): fail badmask
  len7 = (b1 & 0x7f) as uint
  pos uint = 2
  plen = len7
@@ -223,6 +213,12 @@ decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses al
  if opcode == OP_TEXT && fin && !str.is_utf8(fr.payload.as_str()): fail badtext
  (fr, pos + plen)
 
+/// Decodes a client->server frame, requiring `masked == true` per RFC 6455 §5.1.
+decode_client_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc: decode_frame(data, max_len, ROLE_SERVER)?
+
+/// Decodes a server->client frame, requiring `masked == false` per RFC 6455 §5.1.
+decode_server_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc: decode_frame(data, max_len, ROLE_CLIENT)?
+
 /// Encodes an RFC 6455 §5.5.1 Close frame with a valid status code and UTF-8 reason, capped at 123B without splitting UTF-8.
 /// Appends nothing if the status code is invalid or `reason` is not valid UTF-8.
 build_close(code half, reason str, masked bool, mask byte[4], out *str.Buf) uses alloc:
@@ -243,13 +239,13 @@ build_pong(ping_payload const []byte, masked bool, mask byte[4], out *str.Buf) u
  plen = if ping_payload.len > 125: 125 else: ping_payload.len
  encode_frame(true, OP_PONG, ping_payload[..plen], masked, mask, out)
 
-_ws_err(d []byte, lim uint = 16_777_216) uint uses alloc:
- _ = decode_frame(d, lim) !incomplete: return 1 !badframe: return 2 !badopcode: return 3 !badrsv: return 4 !badlen: return 5 !badctrl: return 6 !toolarge: return 7 !badtext: return 8
+_ws_err(d []byte, lim uint = 16_777_216, role byte = ROLE_ANY) uint uses alloc:
+ _ = decode_frame(d, lim, role) !incomplete: return 1 !badframe: return 2 !badopcode: return 3 !badrsv: return 4 !badlen: return 5 !badctrl: return 6 !toolarge: return 7 !badtext: return 8 !badmask: return 9
  0
 
 _sha1_eq(msg, want str) bool uses alloc:
  dig byte[20]
- _sha1(msg, dig[..])
+ ws_wire.sha1(msg, dig[..])
  hx = crypto.hex_encode_str(dig[..] as str)
  hx.as_str() == want
 
@@ -366,3 +362,43 @@ test "ws close builder rejects invalid status and UTF-8":
   invalid = str.buf_new(); build_close(status as half, "", false, z, &invalid); assert(invalid.len == 0)
  bad_reason byte[2] = [0xc3, 0x28]
  invalid = str.buf_new(); build_close(1000, bad_reason[..] as str, false, z, &invalid); assert(invalid.len == 0)
+
+test "ws fragment UTF-8, Host/Key validation, and role masking":
+ key = "dGhlIHNhbXBsZSBub25jZQ=="
+ // #76: strict Host validation in client_handshake_req.
+ for bad_h in ["", "a/b", "evil@host", "host#f", "host?q", "a\\b", ":80", ":", "a.com:", "a.com:0", "a.com:65536", "a%00b", "a%2fb"]:
+  ob = str.buf_new(); client_handshake_req(bad_h, "/ws", key, &ob); assert(ob.len == 0)
+ ok_h = str.buf_new(); client_handshake_req("[::1]:8080", "/ws", key, &ok_h); assert(ok_h.len > 0)
+ // #77: accept_key, server_handshake_resp, and verify_accept validate Sec-WebSocket-Key.
+ for bad_k in ["", "short", "not-base64-24-bytes!!!!!", "AAAAAAAAAAAAAAAAAAAAAA=A"]:
+  ka = str.buf_new(); accept_key(bad_k, &ka); assert(ka.len == 0)
+  sr = str.buf_new(); server_handshake_resp(bad_k, &sr); assert(sr.len == 0)
+  assert(!verify_accept(bad_k, ""))
+ // #80: role masking enforcement (client->server masked, server->client unmasked).
+ m byte[4] = [1, 2, 3, 4]; z byte[4] = [0, 0, 0, 0]
+ wm = str.buf_new(); encode_frame(true, OP_TEXT, "hi", true, m, &wm)
+ wu = str.buf_new(); encode_frame(true, OP_TEXT, "hi", false, z, &wu)
+ assert(_ws_err(wu[..], 1024, ROLE_SERVER) == 9 && _ws_err(wm[..], 1024, ROLE_CLIENT) == 9)
+ fm, _ = decode_client_frame(wm[..])?; fu, _ = decode_server_frame(wu[..])?
+ assert(fm.payload.as_str() == "hi" && fu.payload.as_str() == "hi")
+ // #75: fragmented OP_TEXT + OP_CONT UTF-8 validation (split multi-byte ok, invalid rejected).
+ rx = reassembler(1024); f1 = str.buf_new(); f2 = str.buf_new()
+ encode_frame(false, OP_TEXT, "\xf0\x9f", false, z, &f1); encode_frame(true, OP_CONT, "\x98\x80", false, z, &f2)
+ df1, _ = decode_frame(f1[..])?; df2, _ = decode_frame(f2[..])?
+ assert(rx.push(&df1)? == none)
+ op, msg = rx.push(&df2)? else trap(); assert(op == OP_TEXT && msg.as_str() == "\xf0\x9f\x98\x80")
+ // Invalid UTF-8 split across OP_TEXT + OP_CONT fails badtext.
+ b1 = str.buf_new(); b2 = str.buf_new()
+ encode_frame(false, OP_TEXT, "\xc3", false, z, &b1); encode_frame(true, OP_CONT, "\x28", false, z, &b2)
+ db1, _ = decode_frame(b1[..])?; db2, _ = decode_frame(b2[..])?
+ assert(rx.push(&db1)? == none)
+ got_bt = false; _ = rx.push(&db2) !badtext { got_bt = true; none } !_: none
+ assert(got_bt)
+ // Truncated UTF-8 at fin=true fails badtext, and stray OP_CONT fails badframe.
+ t1 = str.buf_new(); encode_frame(false, OP_TEXT, "\xe2\x82", false, z, &t1)
+ t2 = str.buf_new(); encode_frame(true, OP_CONT, "", false, z, &t2)
+ dt1, _ = decode_frame(t1[..])?; dt2, _ = decode_frame(t2[..])?
+ assert(rx.push(&dt1)? == none)
+ got_bt = false; _ = rx.push(&dt2) !badtext { got_bt = true; none } !_: none
+ got_bf = false; _ = rx.push(&dt2) !badframe { got_bf = true; none } !_: none
+ assert(got_bt && got_bf)

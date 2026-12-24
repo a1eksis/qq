@@ -1,0 +1,141 @@
+/// Internal DNS wire name encoding/decoding and RFC 1035 label escaping for `std/dns`.
+/// Zero `trust`, zero `uses mem`.
+
+import std/str
+import std/vec
+
+const MAX_NAME_LEN uint=255
+const MAX_LABEL_LEN uint=63
+const MAX_JUMPS uint=64
+
+pkg encode_name_into(name str,out *Buf)!bad_name uses alloc:
+ saved=out.len
+ s=name
+ if s.len==0||s=="." {out.push_byte(0);return}
+ if s[s.len - 1]=='.':
+  bs=0;k=s.len - 1
+  while k > 0&&s[k - 1]=='\\' {bs++;k--}
+  if (bs & 1)==0: s=s[..s.len - 1]
+ if s.len==0 {out.truncate(saved);fail bad_name}
+ i=0;wire=0
+ lbl byte[63]
+ while i < s.len:
+  llen=0
+  while i < s.len&&s[i]!='.':
+   c=s[i]
+   if c=='\\':
+    if i+1>=s.len {out.truncate(saved);fail bad_name}
+    i++
+    if i+2 < s.len&&'0'<=s[i]<='9'&&'0'<=s[i+1]<='9'&&'0'<=s[i+2]<='9':
+     v=((s[i]-'0') as uint)*100+((s[i+1]-'0') as uint)*10+((s[i+2]-'0') as uint)
+     if v > 255 {out.truncate(saved);fail bad_name}
+     c=v as byte;i+=3
+    else:
+     if s[i] < 0x20||s[i]==0x7f {out.truncate(saved);fail bad_name}
+     c=s[i];i++
+   else:
+    if c < 0x20||c==0x7f {out.truncate(saved);fail bad_name}
+    i++
+   if llen>=MAX_LABEL_LEN {out.truncate(saved);fail bad_name}
+   lbl[llen]=c;llen++
+  if llen==0||wire+1+llen > MAX_NAME_LEN - 1 {out.truncate(saved);fail bad_name}
+  out.push_byte(llen as byte)
+  out.push(lbl[..llen] as str)
+  wire+=1+llen
+  if i < s.len:
+   i++
+   if i==s.len {out.truncate(saved);fail bad_name}
+ out.push_byte(0)
+
+_push_esc_label(out *Buf,lbl const []byte) uses alloc:
+ need=false
+ for ch in lbl:
+  if ch=='.'||ch=='\\'||ch < 0x20||ch==0x7f {need=true;break}
+ if !need {out.push(lbl);return}
+ for ch in lbl:
+  if ch=='.'||ch=='\\' {out.push_byte('\\');out.push_byte(ch)}
+  elif ch < 0x20||ch==0x7f:
+   v=ch as uint
+   out.push_byte('\\');out.push_byte(('0' as uint+v/100) as byte)
+   out.push_byte(('0' as uint+(v/10)%10) as byte);out.push_byte(('0' as uint+v%10) as byte)
+  else: out.push_byte(ch)
+
+pkg decode_name_checked(pkt const []byte,off uint,out *Buf,lmap *Vec<byte>) uint!bad_dns uses alloc:
+ saved=out.len
+ if off>=pkt.len: fail bad_dns
+ cur=off;end_off=0;jumped=false;jumps=0;wire=0
+ while true:
+  if cur>=pkt.len {out.truncate(saved);fail bad_dns}
+  b=pkt[cur] as uint
+  tag=b & 0xc0
+  if tag==0xc0:
+   if cur+1>=pkt.len||jumps>=MAX_JUMPS {out.truncate(saved);fail bad_dns}
+   ptr=((b & 0x3f) <<8)|(pkt[cur+1] as uint)
+   if ptr < 12||ptr>=cur {out.truncate(saved);fail bad_dns}
+   if lmap.len > 0&&(ptr>=lmap.len||(*lmap)[ptr]==0) {out.truncate(saved);fail bad_dns}
+   if !jumped {end_off=cur+2;jumped=true}
+   jumps++;cur=ptr
+   continue
+  if tag!=0 {out.truncate(saved);fail bad_dns}
+  if b==0:
+   wire++
+   if wire > MAX_NAME_LEN {out.truncate(saved);fail bad_dns}
+   if !jumped&&lmap.len > 0&&cur < lmap.len: lmap.set(cur,1)
+   if !jumped: end_off=cur+1
+   return end_off
+  if b > MAX_LABEL_LEN||cur+1+b > pkt.len||wire+1+b > MAX_NAME_LEN - 1 {out.truncate(saved);fail bad_dns}
+  if !jumped&&lmap.len > 0&&cur < lmap.len: lmap.set(cur,1)
+  lbl=pkt[cur+1..cur+1+b]
+  if out.len > saved: out.push_byte('.')
+  _push_esc_label(out,lbl)
+  wire+=1+b;cur+=1+b
+ end_off
+
+pkg decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc:
+ lmap=vec.new<byte>()
+ if off > 12:
+  lmap=vec.zeros<byte>(pkt.len)
+  _scan_label_starts(pkt,off,&lmap)
+ decode_name_checked(pkt,off,out,&lmap)?
+
+pkg mark_rdata_labels(pkt const []byte,rtype,p,rdlen,limit uint,lmap *Vec<byte>) uses alloc:
+ if p > pkt.len||rdlen > pkt.len - p: return
+ tmp=Buf{}
+ if rtype==2||rtype==5||rtype==12:
+  if p < limit: _=decode_name_checked(pkt,p,&tmp,lmap) !bad_dns: 0
+ elif rtype==6:
+  if p < limit:
+   p2=decode_name_checked(pkt,p,&tmp,lmap) !bad_dns: return
+   if p2 < p+rdlen&&p2 < limit { tmp.clear(); _=decode_name_checked(pkt,p2,&tmp,lmap) !bad_dns: 0 }
+ elif rtype==15&&rdlen>=3:
+  if p+2 < limit: _=decode_name_checked(pkt,p+2,&tmp,lmap) !bad_dns: 0
+ elif rtype==33&&rdlen>=7:
+  if p+6 < limit: _=decode_name_checked(pkt,p+6,&tmp,lmap) !bad_dns: 0
+
+// Marks valid label-start offsets inside `pkt[12..limit]` by scanning the DNS wire header + sections up to `limit` when `decode_name` is called directly without `decode()`.
+_scan_label_starts(pkt const []byte,limit uint,lmap *Vec<byte>) uses alloc:
+ if pkt.len < 12||limit > pkt.len: return
+ qd=((pkt[4] as uint)<<8)|(pkt[5] as uint)
+ an=((pkt[6] as uint)<<8)|(pkt[7] as uint)
+ ns=((pkt[8] as uint)<<8)|(pkt[9] as uint)
+ ar=((pkt[10] as uint)<<8)|(pkt[11] as uint)
+ if qd+an+ns+ar > 2048: return
+ off=12; tmp=Buf{}
+ for _..qd:
+  if off>=limit: return
+  tmp.clear()
+  p=decode_name_checked(pkt,off,&tmp,lmap) !bad_dns: return
+  if p > pkt.len||pkt.len - p < 4: return
+  off=p+4
+ rem=an+ns+ar
+ for _..rem:
+  if off>=limit: return
+  tmp.clear()
+  p=decode_name_checked(pkt,off,&tmp,lmap) !bad_dns: return
+  if p > pkt.len||pkt.len - p < 10: return
+  rtype=((pkt[p] as uint)<<8)|(pkt[p+1] as uint)
+  rdlen=((pkt[p+8] as uint)<<8)|(pkt[p+9] as uint)
+  p+=10
+  if rdlen > pkt.len - p: return
+  mark_rdata_labels(pkt,rtype,p,rdlen,limit,lmap)
+  off=p+rdlen

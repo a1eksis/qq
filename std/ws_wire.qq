@@ -1,0 +1,79 @@
+/// Internal RFC 3174 SHA-1, Host/Key validation, and UTF-8 fragment helpers for `std/ws`.
+/// Zero `trust`, zero `uses mem`.
+
+import std/bytes
+import std/crypto
+import std/http_host
+import std/str
+
+const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+_rotl32(x word, n uint) word: (x << n) | (x >> (32 - n))
+
+_sha1_block(h []word, blk str):
+ if h.len < 5 || blk.len < 64: return
+ w word[80]
+ for i..16:
+  o = i * 4
+  w[i] = ((blk[o] as word) << 24) | ((blk[o + 1] as word) << 16) | ((blk[o + 2] as word) << 8) | (blk[o + 3] as word)
+ for i in 16..80:
+  w[i] = _rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+ a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]
+ for i..80:
+  f word = 0; k word = 0
+  if i < 20 { f = (b & c) | ((~b) & d); k = 0x5a827999 }
+  elif i < 40 { f = b ^ c ^ d; k = 0x6ed9eba1 }
+  elif i < 60 { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc }
+  else { f = b ^ c ^ d; k = 0xca62c1d6 }
+  t = _rotl32(a, 5) + f + e + k + w[i]
+  e = d; d = c; c = _rotl32(b, 30); b = a; a = t
+ h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e
+
+pkg sha1(msg str, out []byte):
+ if out.len < 20: return
+ h word[5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+ blk byte[64]
+ n = msg.len; i uint = 0
+ while i <= n && n - i >= 64 { _sha1_block(h[..], msg[i..i + 64]); i += 64 }
+ tail = msg[i..]; rem = tail.len
+ for k..64: blk[k] = 0
+ for k..rem:
+  if k < 64: blk[k] = tail[k]
+ if rem < 64: blk[rem] = 0x80
+ if rem >= 56:
+  _sha1_block(h[..], blk[..] as str)
+  for k..56: blk[k] = 0
+ bytes.write_u64_be(blk[..], 56, n * 8)
+ _sha1_block(h[..], blk[..] as str)
+ for j..5: bytes.write_u32_be(out, j * 4, h[j] as uint)
+
+pkg valid_ws_key(s str) bool uses alloc:
+ if s.len != 24: return false
+ d = str.buf_new(); crypto.b64_decode(s, &d) && d.len == 16
+
+pkg valid_ws_host(s str) bool: http_host.valid(s)
+
+pkg valid_utf8_prefix(s str) bool:
+ if s.len == 0: return true
+ k = s.len; back uint = 0
+ while k > 0 && back < 3 && (s[k - 1] & 0xc0) == 0x80 { k--; back++ }
+ if k > 0 && s[k - 1] >= 0x80:
+  lead = s[k - 1]
+  need uint = if lead >= 0xc2 && lead <= 0xdf: 2 elif lead >= 0xe0 && lead <= 0xef: 3 elif lead >= 0xf0 && lead <= 0xf4: 4 else: 0
+  if need == 0: return false
+  have = s.len - (k - 1)
+  if have < need:
+   if have >= 2:
+    b1 = s[k]
+    if (lead == 0xe0 && b1 < 0xa0) || (lead == 0xed && b1 >= 0xa0) || (lead == 0xf0 && b1 < 0x90) || (lead == 0xf4 && b1 >= 0x90): return false
+   return str.is_utf8(s[..k - 1])
+ str.is_utf8(s)
+
+pkg accept_key(client_key str, out *str.Buf) uses alloc:
+ if !valid_ws_key(client_key): return
+ comb = str.buf_with_cap(client_key.len + _WS_GUID.len)
+ comb.push(client_key); comb.push(_WS_GUID)
+ dig byte[20]
+ sha1(comb.as_str(), dig[..])
+ b64 = crypto.b64_encode_str(dig[..] as str)
+ out.push(b64.as_str())

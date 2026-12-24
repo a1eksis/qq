@@ -3,7 +3,7 @@
 /// See `std/tls13` for pure-`.qq` TLS 1.3 key schedule, encrypted records, and X25519/X25519MLKEM768 handshake.
 /// Pure safe `.qq`: zero `trust`, zero `uses mem`.
 import std/bytes: push_u16_be, push_u24_be, read_u16_be
-import std/crypto; import std/str; import std/vec
+import std/crypto; import std/str; import std/tls_hs; import std/vec
 
 const VER_10 = 0x0301; const VER_11 = 0x0302; const VER_12 = 0x0303; const VER_13 = 0x0304
 const CS_AES_128_GCM_SHA256 = 0x1301; const CS_AES_256_GCM_SHA384 = 0x1302
@@ -17,14 +17,6 @@ const EXT_SUP_VERS = 43; const EXT_PSK_MODES = 45; const EXT_KEY_SHARE = 51; con
 const EXT_RENEG = 65281; const EXT_GREASE = 0x0a0a
 const GRP_P256 = 23; const GRP_P384 = 24; const GRP_P521 = 25; const GRP_X25519 = 29; const GRP_X25519MLKEM768 = 4588
 const GROUP_X25519 = 0x001d; const GROUP_X25519_MLKEM768 = 0x11ec
-
-const _MD5_K word[64] = [
- 0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
- 0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
- 0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
- 0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
-]
-const _MD5_S word[16] = [7,12,17,22, 5,9,14,20, 4,11,16,23, 6,10,15,21]
 /// Custom raw extension payload span backed by `TlsConfig.raw_buf`.
 struct RawExt: id half, off, len uint
 /// TLS `ClientHello` configuration (`sni` and `alpn` borrow caller strings).
@@ -77,13 +69,29 @@ TlsConfig.add_raw_ext(id half,data str) uses alloc:
  found=raw_exts.len; for i,x in raw_exts { if x.id==id { found=i; break } }
  if found<raw_exts.len { raw_exts.set(found,r); return }
  raw_exts.push(r)
+/// Returns true if `g` is present in `groups`.
+TlsConfig.has_group(g half) bool:
+ for x in groups:
+  if x==g: return true
+ false
+/// Selects a mutually offered TLS 1.3 key-share group present in both `key_share_groups` and `groups`.
+TlsConfig.select_key_share(want_group half) half:
+ if want_group!=0:
+  for g in key_share_groups:
+   if g==want_group&&has_group(g): return want_group
+  return 0
+ for g in key_share_groups:
+  if g==GROUP_X25519_MLKEM768&&has_group(g): return GROUP_X25519_MLKEM768
+ for g in key_share_groups:
+  if g==GROUP_X25519&&has_group(g): return GROUP_X25519
+ 0
 /// Releases the configuration's owned lists and extension storage.
 TlsConfig.close() uses alloc:
  versions.close(); ciphers.close(); ext_order.close(); groups.close(); sig_algs.close()
  key_share_groups.close(); cert_comp.close(); ec_formats.close(); psk_modes.close()
  alpn.close(); raw_exts.close(); raw_buf.close()
 
-_raw_ext(cfg *TlsConfig,id half) ?str:
+_raw_ext(cfg const *TlsConfig,id half) ?str:
  for r in cfg.raw_exts: if r.id==id: return if r.len==0: "" else: cfg.raw_buf.as_str()[r.off..r.off+r.len]
  none
 
@@ -223,97 +231,102 @@ parse_alert(rec str) ?(byte,byte):
  if ct!=0x15||frag.len!=2||(frag[0]!=1&&frag[0]!=2): return none
  (frag[0],frag[1])
 
-_unwrap_hs(rec str,htype byte) ?str:
- hs=if rec.len>0&&rec[0]==0x16 { ct,_,frag=parse_record(rec)?; if ct!=0x16: return none; frag } else: rec
- if hs.len<4||hs[0]!=htype: return none
- hl=((hs[1] as uint)<<16)|read_u16_be(hs,2)
- if hl>16380||hl!=hs.len-4: return none
- hs[4..4+hl]
+_unwrap_hs(rec str,htype byte,out *str.Buf) bool uses alloc: tls_hs.unwrap_hs_into(rec,htype,out)
 
 /// Parsed TLS 1.2/1.3 `ServerHello` summary (`is_hrr` set for RFC 8446 HelloRetryRequest).
 struct ServerHello: version, cipher, selected_ver, key_share_group half, session_id_len uint, is_hrr bool
-/// Parses a TLS `ServerHello` record (or bare `0x02` handshake), rejecting truncation/malformed extensions.
+/// Parses a TLS `ServerHello` record (single or multi-record, or bare `0x02` handshake), rejecting truncation/malformed extensions.
 parse_server_hello(rec str) ServerHello!badtls uses alloc:
- b=_unwrap_hs(rec,0x02) else badtls
- if b.len<38: fail badtls
- sh=ServerHello{version=read_u16_be(b,0) as half is_hrr=b[2..34]=="\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"}
- o=34; sl=b[o] as uint; o++; if sl>32||b.len-o<sl+3: fail badtls
- sh.session_id_len=sl; o+=sl; sh.cipher=read_u16_be(b,o) as half; o+=2; if o>=b.len||b[o]!=0 { fail badtls }; o++
- if o==b.len: return sh
- if b.len-o<2||read_u16_be(b,o)!=b.len-o-2: fail badtls
- o+=2; seen=vec.new<half>()
- while o<b.len:
-  if b.len-o<4: fail badtls
-  eid=read_u16_be(b,o) as half; xn=read_u16_be(b,o+2); o+=4; if xn>b.len-o: fail badtls
-  ed=if xn==0: "" else: b[o..o+xn]; o+=xn; seen.push(eid)
-  if eid==EXT_SUP_VERS { if ed.len!=2: fail badtls; sh.selected_ver=read_u16_be(ed,0) as half }
-  elif eid==EXT_KEY_SHARE:
-   if sh.is_hrr { if ed.len!=2: fail badtls; sh.key_share_group=read_u16_be(ed,0) as half }
-   else { if ed.len<5: fail badtls; g=read_u16_be(ed,0) as half; kl=read_u16_be(ed,2); if kl==0||kl!=ed.len-4: fail badtls; sh.key_share_group=g }
- if !_no_dup_h(&seen): fail badtls
- sh
+ v,c,sv,ks,sl,hrr=tls_hs.parse_server_hello(rec) else badtls
+ ServerHello{version=v cipher=c selected_ver=sv key_share_group=ks session_id_len=sl is_hrr=hrr}
 /// Validates a TLS `Certificate` (`0x0b`) record/handshake (`tls13` selects RFC 8446 framing) and returns cert count.
 parse_cert_list(rec str,tls13 bool) uint!badtls:
- b=_unwrap_hs(rec,0x0b) else badtls
- o=0; if tls13 { if b.len<1: fail badtls; cl=b[0] as uint; o=1; if cl>b.len-o: fail badtls; o+=cl }
- if o>b.len||b.len-o<3: fail badtls
- tot=((b[o] as uint)<<16)|read_u16_be(b,o+1); o+=3; if tot!=b.len-o: fail badtls
- cnt=0
- while o<b.len:
-  if b.len-o<3: fail badtls
-  cn=((b[o] as uint)<<16)|read_u16_be(b,o+1); o+=3; if cn==0||cn>b.len-o: fail badtls
-  o+=cn; cnt++
-  if tls13:
-   if b.len-o<2: fail badtls
-   el=read_u16_be(b,o); o+=2; if el>b.len-o: fail badtls
-   ee=o+el; while o<ee { if ee-o<4: fail badtls; xl=read_u16_be(b,o+2); o+=4; if xl>ee-o: fail badtls; o+=xl }
- cnt
+ tls_hs.parse_cert_list(rec,tls13) else badtls
 
-_parse_ch_inner(rec str,cfg *TlsConfig) bool uses alloc:
- if rec.len>=5&&rec[0]==0x16: cfg.record_ver=read_u16_be(rec,1) as half
- b=_unwrap_hs(rec,0x01) else return false
- if b.len<35: return false
+_parse_ch_head(b str,cfg *TlsConfig) ?uint uses alloc:
+ if b.len<35: return none
  cfg.client_ver=read_u16_be(b,0) as half; o=34; sl=b[o] as uint; o++
- if sl>32||sl>b.len-o: return false
- cfg.session_id_len=sl; o+=sl; if b.len-o<2: return false
- cl=read_u16_be(b,o); o+=2; if cl==0||(cl&1)!=0||cl>b.len-o: return false
+ if sl>32||sl>b.len-o: return none
+ cfg.session_id_len=sl; o+=sl; if b.len-o<2: return none
+ cl=read_u16_be(b,o); o+=2; if cl==0||(cl&1)!=0||cl>b.len-o: return none
  if cl<=512: cfg.ciphers.reserve(cl>>1)
  ce=o+cl; while o<ce { cv=read_u16_be(b,o) as half; if is_grease(cv): cfg.grease=true; cfg.ciphers.push(cv); o+=2 }
- if o>=b.len: return false
- cml=b[o] as uint; o++; if cml==0||cml>b.len-o { return false }; o+=cml
- if o==b.len: return true
- if b.len-o<2||read_u16_be(b,o)!=b.len-o-2 { return false }; o+=2; cfg.ext_order.reserve(16)
+ if o>=b.len: return none
+ cml=b[o] as uint; o++; if cml!=1||o>=b.len||b[o]!=0: return none
+ o+=cml
+ if o==b.len: return o
+ if b.len-o<2||read_u16_be(b,o)!=b.len-o-2: return none
+ cfg.ext_order.reserve(16); o+2
+
+_parse_ch_ext_common(eid half,ed str,cfg *TlsConfig) bool uses alloc:
+ if is_grease(eid): cfg.grease=true
+ elif eid==EXT_GROUPS { if !_parse_u16_list(ed,2,&cfg.groups,&cfg.grease): return false }
+ elif eid==EXT_EC_FMT { if !_parse_u8_list(ed,&cfg.ec_formats): return false }
+ elif eid==EXT_SIG_ALGS { g2=false; if !_parse_u16_list(ed,2,&cfg.sig_algs,&g2): return false }
+ elif eid==EXT_CERT_COMP { g2=false; if !_parse_u16_list(ed,1,&cfg.cert_comp,&g2): return false }
+ elif eid==EXT_SUP_VERS { if !_parse_u16_list(ed,1,&cfg.versions,&cfg.grease): return false }
+ elif eid==EXT_PSK_MODES { if !_parse_u8_list(ed,&cfg.psk_modes): return false }
+ elif eid==EXT_KEY_SHARE:
+  if ed.len<2||read_u16_be(ed,0)!=ed.len-2: return false
+  ko=2; while ko<ed.len { if ed.len-ko<4 { return false }; kg=read_u16_be(ed,ko) as half; if is_grease(kg) { cfg.grease=true }; cfg.key_share_groups.push(kg); kl=read_u16_be(ed,ko+2); ko+=4; if kl==0||kl>ed.len-ko { return false }; ko+=kl }
+  if !_no_dup_h(&cfg.key_share_groups): return false
+ elif eid==EXT_PADDING { for c in ed { if c!=0: return false } }
+ elif eid==EXT_EMS { if ed.len!=0: return false }
+ elif eid==EXT_TICKET { if ed.len>0: cfg.add_raw_ext(eid,ed) }
+ elif eid==EXT_RENEG { if ed.len!=1||ed[0]!=0: cfg.add_raw_ext(eid,ed) }
+ else: cfg.add_raw_ext(eid,ed)
+ true
+
+_parse_ch_body(b str,cfg *TlsConfig) bool uses alloc:
+ o=_parse_ch_head(b,cfg) else return false
  while o<b.len:
   if b.len-o<4: return false
   eid=read_u16_be(b,o) as half; xn=read_u16_be(b,o+2); o+=4; if xn>b.len-o: return false
   ed=if xn==0: "" else: b[o..o+xn]; o+=xn; cfg.ext_order.push(eid)
-  if is_grease(eid): cfg.grease=true
-  elif eid==EXT_SNI:
+  if eid==EXT_SNI:
    if ed.len<5||read_u16_be(ed,0)!=ed.len-2||ed[2]!=0: return false
    nl=read_u16_be(ed,3); if nl==0||nl!=ed.len-5||!_sni_ok(ed[5..5+nl]) { return false }; cfg.sni=ed[5..5+nl]
-  elif eid==EXT_GROUPS { if !_parse_u16_list(ed,2,&cfg.groups,&cfg.grease): return false }
-  elif eid==EXT_EC_FMT { if !_parse_u8_list(ed,&cfg.ec_formats): return false }
-  elif eid==EXT_SIG_ALGS { g2=false; if !_parse_u16_list(ed,2,&cfg.sig_algs,&g2): return false }
   elif eid==EXT_ALPN:
    if ed.len<3||read_u16_be(ed,0)==0||read_u16_be(ed,0)!=ed.len-2: return false
    ao=2; while ao<ed.len { al=ed[ao] as uint; ao++; if al==0||al>ed.len-ao { return false }; cfg.alpn.push(ed[ao..ao+al]); ao+=al }
-  elif eid==EXT_CERT_COMP { g2=false; if !_parse_u16_list(ed,1,&cfg.cert_comp,&g2): return false }
-  elif eid==EXT_SUP_VERS { if !_parse_u16_list(ed,1,&cfg.versions,&cfg.grease): return false }
-  elif eid==EXT_PSK_MODES { if !_parse_u8_list(ed,&cfg.psk_modes): return false }
-  elif eid==EXT_KEY_SHARE:
-   if ed.len<2||read_u16_be(ed,0)!=ed.len-2: return false
-   ko=2; while ko<ed.len { if ed.len-ko<4 { return false }; kg=read_u16_be(ed,ko) as half; if is_grease(kg) { cfg.grease=true }; cfg.key_share_groups.push(kg); kl=read_u16_be(ed,ko+2); ko+=4; if kl==0||kl>ed.len-ko { return false }; ko+=kl }
-   if !_no_dup_h(&cfg.key_share_groups): return false
-  elif eid==EXT_PADDING { for c in ed { if c!=0: return false } }
-  elif eid==EXT_EMS { if ed.len!=0: return false }
-  elif eid==EXT_TICKET { if ed.len>0: cfg.add_raw_ext(eid,ed) }
-  elif eid==EXT_RENEG { if ed.len!=1||ed[0]!=0: cfg.add_raw_ext(eid,ed) }
-  else: cfg.add_raw_ext(eid,ed)
+  elif !_parse_ch_ext_common(eid,ed,cfg): return false
  _no_dup_h(&cfg.ext_order)
-/// Parses a raw TLS record (or bare `0x01` Handshake message) into `TlsConfig` (borrows `rec`).
+
+_parse_ch_multi(b str,cfg *TlsConfig) bool uses alloc:
+ o=_parse_ch_head(b,cfg) else return false
+ while o<b.len:
+  if b.len-o<4: return false
+  eid=read_u16_be(b,o) as half; xn=read_u16_be(b,o+2); o+=4; if xn>b.len-o: return false
+  ed=if xn==0: "" else: b[o..o+xn]; o+=xn; cfg.ext_order.push(eid)
+  if eid==EXT_SNI:
+   if ed.len<5||read_u16_be(ed,0)!=ed.len-2||ed[2]!=0: return false
+   nl=read_u16_be(ed,3); if nl==0||nl!=ed.len-5||!_sni_ok(ed[5..5+nl]): return false
+   cfg.add_raw_ext(eid,ed)
+  elif eid==EXT_ALPN:
+   if ed.len<3||read_u16_be(ed,0)==0||read_u16_be(ed,0)!=ed.len-2: return false
+   ao=2; while ao<ed.len { al=ed[ao] as uint; ao++; if al==0||al>ed.len-ao { return false }; ao+=al }
+   cfg.add_raw_ext(eid,ed)
+  elif !_parse_ch_ext_common(eid,ed,cfg): return false
+ _no_dup_h(&cfg.ext_order)
+/// Parses a raw TLS record (single or multi-record, or bare `0x01` Handshake message) into `TlsConfig` (borrows `rec`).
+/// For multi-record input, reassembles the handshake stream and populates all parsed fields (`sni`/`alpn` are validated and stored in `raw_exts`).
 parse_client_hello(rec str) TlsConfig!badtls uses alloc:
  cfg=_empty_cfg("")
- _parse_ch_inner(rec,&cfg) else badtls
+ if rec.len>=5&&rec[0]==0x16: cfg.record_ver=read_u16_be(rec,1) as half
+ if rec.len>0&&rec[0]==0x16:
+  if rec.len>=9:
+   rl=read_u16_be(rec,3)
+   if 5+rl==rec.len&&rl<=16384&&read_u16_be(rec,1)>=0x0301&&read_u16_be(rec,1)<=0x0304&&rec[5]==0x01:
+    hl=((rec[6] as uint)<<16)|read_u16_be(rec,7)
+    if hl==rl-4 { _parse_ch_body(rec[9..9+hl],&cfg) else badtls; return cfg }
+  bb=str.buf_new()
+  _unwrap_hs(rec,0x01,&bb) else badtls
+  _parse_ch_multi(bb.as_str(),&cfg) else badtls
+  return cfg
+ if rec.len<4||rec[0]!=0x01: fail badtls
+ hl=((rec[1] as uint)<<16)|read_u16_be(rec,2)
+ if hl>65536||hl!=rec.len-4: fail badtls
+ _parse_ch_body(rec[4..4+hl],&cfg) else badtls
  cfg
 
 _push_dec_list(b *str.Buf,v *vec.Vec<half>) uses alloc:
@@ -324,7 +337,7 @@ _push_dec_list(b *str.Buf,v *vec.Vec<half>) uses alloc:
   b.push_u64(x as uint); first=false
 
 _ext_active(cfg const *TlsConfig,eid half) bool:
- match eid { 0: cfg.sni.len>0, 10: cfg.groups.len>0, 11: cfg.ec_formats.len>0, 13: cfg.sig_algs.len>0, 16: cfg.alpn.len>0, 43: cfg.versions.len>0, 45: cfg.psk_modes.len>0, 27: cfg.cert_comp.len>0, _: true }
+ match eid { 0: cfg.sni.len>0||_raw_ext(cfg,0)!=none, 10: cfg.groups.len>0, 11: cfg.ec_formats.len>0, 13: cfg.sig_algs.len>0, 16: cfg.alpn.len>0||_raw_ext(cfg,16)!=none, 43: cfg.versions.len>0, 45: cfg.psk_modes.len>0, 27: cfg.cert_comp.len>0, _: true }
 /// Returns the JA3 fingerprint string (GREASE excluded).
 ja3_str(cfg *TlsConfig) str.Buf uses alloc:
  b=str.buf_with_cap(128); b.push_u64(cfg.client_ver as uint); b.push_byte(',')
@@ -335,28 +348,7 @@ ja3_str(cfg *TlsConfig) str.Buf uses alloc:
  for i,f in cfg.ec_formats { if i>0: b.push_byte('-'); b.push_u64(f as uint) }
  b
 
-_rotl32(x,n word) word: (x<<n)|(x>>(32-n))
-_md5_blk(st *word[4],blk str):
- if blk.len<64: return
- m word[16]
- for j..16 { o=j<<2; m[j]=(blk[o] as word)|((blk[o+1] as word)<<8)|((blk[o+2] as word)<<16)|((blk[o+3] as word)<<24) }
- a=(*st)[0]; b=(*st)[1]; c=(*st)[2]; d=(*st)[3]
- for i..16 { f=(b&c)|((~b)&d); t=d; d=c; c=b; b+=_rotl32(a+f+_MD5_K[i]+m[i],_MD5_S[i&3]); a=t }
- for i in 16..32 { f=(d&b)|((~d)&c); t=d; d=c; c=b; b+=_rotl32(a+f+_MD5_K[i]+m[(5*i+1)&15],_MD5_S[4|(i&3)]); a=t }
- for i in 32..48 { f=b^c^d; t=d; d=c; c=b; b+=_rotl32(a+f+_MD5_K[i]+m[(3*i+5)&15],_MD5_S[8|(i&3)]); a=t }
- for i in 48..64 { f=c^(b|(~d)); t=d; d=c; c=b; b+=_rotl32(a+f+_MD5_K[i]+m[(7*i)&15],_MD5_S[12|(i&3)]); a=t }
- (*st)[0]+=a; (*st)[1]+=b; (*st)[2]+=c; (*st)[3]+=d
-/// RFC 1321 MD5 lowercase hex — for standard JA3 fingerprinting ONLY (NOT cryptographic security).
-_md5_hex(s str) str.Buf uses alloc:
- st word[4]=[0x67452301,0xefcdab89,0x98badcfe,0x10325476]; blk byte[64]
- n=s.len; off=0; while n-off>=64 { _md5_blk(&st,s[off..off+64]); off+=64 }
- tail=s[off..]; rem=tail.len
- if rem<64 { for i..rem { blk[i]=tail[i] }; blk[rem]=0x80; if rem>=56 { _md5_blk(&st,blk[..] as str); for i..56: blk[i]=0 } }
- bits=n<<3; for k..8: blk[56+k]=(bits>>(k<<3))&255
- _md5_blk(&st,blk[..] as str)
- hx="0123456789abcdef"; tmp byte[32]
- for k..4 { v=st[k] as uint; o=k<<3; tmp[o]=hx[(v>>4)&15]; tmp[o+1]=hx[v&15]; tmp[o+2]=hx[(v>>12)&15]; tmp[o+3]=hx[(v>>8)&15]; tmp[o+4]=hx[(v>>20)&15]; tmp[o+5]=hx[(v>>16)&15]; tmp[o+6]=hx[(v>>28)&15]; tmp[o+7]=hx[(v>>24)&15] }
- out=str.buf_with_cap(32); out.push(tmp[..] as str); out
+_md5_hex(s str) str.Buf uses alloc: tls_hs.md5_hex(s)
 /// Returns the 32-char lowercase hex MD5 JA3 hash.
 ja3_hash(cfg *TlsConfig) str.Buf uses alloc { j=ja3_str(cfg); _md5_hex(j.as_str()) }
 _sort_h(v *vec.Vec<half>): v.sort_by(|a,b| (*a as int)-(*b as int))

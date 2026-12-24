@@ -353,11 +353,22 @@ _dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs
   hdrs.push(h); cnt++
  true
 
+_copy_dt(dst,src *DynTable) uses alloc:
+ dst.entries.clear(); dst.pool.clear(); dst.head=0
+ if src.head<src.entries.len:
+  cut=src.entries[src.head].noff
+  dst.pool.push(src.pool.as_str()[cut..])
+  j=src.head
+  while j<src.entries.len { h=src.entries[j]; h.noff-=cut; h.voff-=cut; dst.entries.push(h); j++ }
+ dst.size=src.size; dst.max_size=src.max_size; dst.hard_max=src.hard_max
+
 /// Decodes at most `max_bytes` bytes of header names and values.
-/// A malformed block rolls back both outputs. Discard its compression context.
+/// A malformed block rolls back outputs and leaves `dt` unchanged.
 decode_block_dyn_lim(dt *DynTable,data str,max_hdrs,max_bytes uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
  sb=out_buf.len; sh=out_hdrs.len
- _dec_block_inner(dt,data,max_hdrs,max_bytes,out_buf,out_hdrs) else { out_buf.truncate(sb); out_hdrs.truncate(sh); fail badhpack }
+ st=dyn_table(dt.hard_max); _copy_dt(&st,dt)
+ if !_dec_block_inner(&st,data,max_hdrs,max_bytes,out_buf,out_hdrs) { out_buf.truncate(sb); out_hdrs.truncate(sh); fail badhpack }
+ _copy_dt(dt,&st)
 
 /// Decodes an HPACK header block against `dt` (default 64 KiB decoded byte budget).
 decode_block_dyn(dt *DynTable,data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
@@ -472,3 +483,15 @@ test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
  all256=str.buf_with_cap(256); for i..256: all256.push_byte(i as byte)
  hb3=str.buf_new(); hb3.push("\x00\x01k"); enc_int(&hb3,7,0x80,huf_encoded_len(all256.as_str())); enc_huf(&hb3,all256.as_str())
  ob3.clear(); oh3.clear(); decode_block(hb3.as_str(),4,&ob3,&oh3)?; assert(oh3.len==1&&hdr_val(ob3.as_str(),oh3[0])==all256.as_str())
+
+test "hpack atomic DynTable rollback on decode failure":
+ dt=dyn_table(4096); dt.add("x-orig","keep")
+ bad=str.buf_new(); enc_int(&bad,5,0x20,256); enc_lit_inc(&bad,0,"x-new","drop"); bad.push_byte(0x80)
+ ob=str.buf_new(); oh=vec.new<Hdr>(); failed=false
+ decode_block_dyn_lim(&dt,bad.as_str(),16,65536,&ob,&oh) !badhpack: failed=true
+ assert(failed&&ob.len==0&&oh.len==0&&dt.max_size==4096&&dt.size==42)
+ e1=dt.get(1) else trap()
+ assert(hdr_name(dt.pool.as_str(),e1)=="x-orig"&&hdr_val(dt.pool.as_str(),e1)=="keep"&&dt.get(2)==none)
+ okb=str.buf_new(); enc_indexed(&okb,62)
+ decode_block_dyn(&dt,okb.as_str(),16,&ob,&oh)?
+ assert(oh.len==1&&hdr_name(ob.as_str(),oh[0])=="x-orig"&&hdr_val(ob.as_str(),oh[0])=="keep")

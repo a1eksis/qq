@@ -176,6 +176,30 @@ impl Parser<'_> {
         }
     }
 
+    // Only after a required delimiter or statement boundary failed. In comma-free
+    // argument lists and braced blocks these names can be separate expressions.
+    pub(super) fn recover_bool_words(&mut self) -> bool {
+        let mut reported = false;
+        while !self.pending_eq() && self.pos > 0 && self.pos < self.tokens.len() {
+            let prev = &self.tokens[self.pos - 1];
+            let infix = matches!(&self.cur().kind, TokKind::Ident(s) if s == "and" || s == "or");
+            if !infix && !matches!(&prev.kind, TokKind::Ident(s) if s == "not") { break; }
+            if !matches!(self.peek(usize::from(infix)).kind, TokKind::Ident(_) | TokKind::LParen
+                | TokKind::True | TokKind::False | TokKind::Bang | TokKind::Star
+                | TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_)) { break; }
+            if !reported {
+                let sp = if infix { self.cur().span } else { prev.span };
+                self.diags.error("E010", sp, "use '&&' for 'and', '||' for 'or' and '!' for 'not'");
+                reported = true;
+            }
+            if infix { self.bump(); }
+            let before = self.pos;
+            self.parse_expr();
+            if self.pos == before { break; }
+        }
+        reported
+    }
+
     pub(super) fn eat_empty_wild_arm(&mut self, pat: &crate::ast::Pattern) -> bool {
         if !matches!(pat, crate::ast::Pattern::Wild) || !self.at(&TokKind::Colon) { return false; }
         let empty = (self.peek(1).kind == TokKind::Newline && self.peek(2).kind != TokKind::Indent)

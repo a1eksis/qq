@@ -169,6 +169,7 @@ impl Parser<'_> {
 
     pub(super) fn expect(&mut self, k: &TokKind, what: &str) -> Span {
         if self.eat(k) { self.prev_span } else {
+            if *k == TokKind::RParen && self.recover_bool_words() && self.eat(k) { return self.prev_span; }
             let sp = self.cur().span;
             if self.pos >= self.tokens.len() && self.diags.items.last().is_some_and(|d| d.code == "E020") { return sp; }
             self.diags.error("E010", sp, format!("expected {what}, found {:?}", self.cur().kind));
@@ -283,6 +284,7 @@ impl Parser<'_> {
     ) -> Vec<T> {
         let (mut items, prev_brace, prev_iif, prev_ve) = (Vec::new(), self.in_brace, self.in_inline_if(), self.val_end());
         let prev_catch = self.no_inline_catch;
+        if opts.require_delim && !matches!(self.cur().kind, TokKind::Colon | TokKind::LBrace) { self.recover_bool_words(); }
         if self.eat(&TokKind::LBrace) {
             self.brace_depth += 1;
             self.in_brace = true; self.no_inline_catch = false; self.set_in_inline_if(false); self.set_val_end(u8::from(opts.val_block));
@@ -312,7 +314,9 @@ impl Parser<'_> {
                     let prev_ok = self.pos > 0
                         && matches!(self.tokens[self.pos - 1].kind, TokKind::Dedent | TokKind::Newline | TokKind::Semi);
                     if opts.mode == BlockMode::SingleInline && !opts.allow_comma && !self.at_stmt_end() && !prev_ok {
-                        self.diags.error("E010", self.cur().span, format!("unexpected token {:?}", self.cur().kind));
+                        if !self.recover_bool_words() {
+                            self.diags.error("E010", self.cur().span, format!("unexpected token {:?}", self.cur().kind));
+                        }
                         self.recover_line();
                     }
                 }

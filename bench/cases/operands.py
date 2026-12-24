@@ -80,10 +80,21 @@ skip(): return
 empty() bool: skip()==skip()
 callback(f fn(uint) uint) bool: f==0
 """),
+    Case("operands_bool_words_e010", "cap", "check", "err:E010", """f(a,b bool) bool:
+ if a and not b:
+  return true
+ elif (a or b):
+  return false
+ return not b
+""", min_count=3, must_contain=("use '&&' for 'and', '||' for 'or' and '!' for 'not'",),
+         must_not_contain_re=r"\b(?:expected|unexpected)\b", selfhost_strict=True),
     Case("operands_values", "arith", "run", "pass", """enum State: off on
 struct S: x,y uint
 step(n uint) uint: n+1
+pick(and,or,not bool) bool: if not: and else: or
 main():
+ and, or, not = (true,false,true)
+ assert(pick(and or not))
  x=1; y=1; p=&x; q const *uint=p
  assert(p==q && p!=&y && (q in &y,p))
  s=State.on

@@ -39,13 +39,14 @@ mix_ready(ok bool) uses io state:
  mixer = ctx.create_worklet("mix", "{\"outputChannelCount\":[1]}")
  gain = mixer.parameter("gain")
  assert(gain.set_value_at_time(0.75, 0.0) && gain.set_value_at_time(0.25, 0.064))
- input = ctx.create_buffer(2, FRAMES, 32000.0)
  left f32[FRAMES]
  right f32[FRAMES]
  for i..FRAMES { left[i] = left_at(i); right[i] = right_at(i) }
- assert(input.copy_to_channel(left[..], 0) && input.copy_to_channel(right[..], 1))
+ input = audio.pcm_stereo(left[..], right[..], 32000.0)
+ assert(input.valid())
  source = ctx.create_buffer_source()
  assert(source.set_buffer(input) && source.connect(mixer) && mixer.connect(ctx.destination()))
+ input.release()
  assert(source.start() && ctx.render(mixed))
 
 mixed(buf audio.Buffer) uses io state:
@@ -164,6 +165,7 @@ main() uses io alloc state:
   return
  assert(!audio.open().valid())
  assert(!audio.pcm(impulse[..0], 32000.0).valid() && !audio.pcm(impulse[..], 0.0).valid())
+ assert(!audio.pcm_stereo(impulse[..1], impulse[..2], 32000.0).valid())
  assert(!audio.offline(1, 16, 32000.0, -2).valid())
  assert(ctx.state() == audio.SUSPENDED && !ctx.resume() && !ctx.suspend_at(0.125))
  osc = ctx.create_oscillator()

@@ -189,12 +189,25 @@ Node.frequency_response(hz const []f32, magnitude, phase []f32) bool uses io: tr
 _buffer(owner, channels, frames word, rate f32) Buffer uses io:
  Buffer{id=trust { host.context_create_buffer(owner,channels,frames,rate) }}
 
+// The web host limits the total number of f32 samples across channels.
+_MAX_PCM_SAMPLES = 0x3fff_ffff
+
 /// Copy mono samples into a reusable buffer before opening an audio context.
 /// You can overwrite the slice immediately. Call `release()` when done with the buffer.
 pcm(samples const []f32, rate f32) Buffer uses io:
- if samples.len == 0 || samples.len > 0x3fff_ffff: return Buffer{}
+ if samples.len == 0 || samples.len > _MAX_PCM_SAMPLES: return Buffer{}
  clip = _buffer(0, 1, samples.len as word, rate)
  if clip.valid() && !clip.copy_to_channel(samples):
+  clip.release()
+  return Buffer{}
+ clip
+
+/// Copy two nonempty channels of equal length into a reusable stereo buffer without an audio context.
+/// You can overwrite both slices immediately. Call `release()` when done with the buffer.
+pcm_stereo(left, right const []f32, rate f32) Buffer uses io:
+ if left.len != right.len || left.len == 0 || left.len > _MAX_PCM_SAMPLES / 2: return Buffer{}
+ clip = _buffer(0, 2, left.len as word, rate)
+ if clip.valid() && (!clip.copy_to_channel(left) || !clip.copy_to_channel(right, 1)):
   clip.release()
   return Buffer{}
  clip

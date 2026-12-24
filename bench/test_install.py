@@ -296,6 +296,10 @@ def main() -> None:
     guide = run(["qq", "guide", "std"], cwd=WORK, env=env).stdout
     skill = (PREFIX / "skills/qq/SKILL.md").read_text(encoding="utf-8")
     assert guide and f"```text\n{guide}```\n" in skill, "Run python3 scripts/sync_guide.py --write"
+    snippet = WORK / "skill.qq"
+    snippet.write_text(skill.split("```qq\n", 1)[1].split("\n```", 1)[0] + "\n", encoding="utf-8")
+    test = run(["qq", "test", "-t", "interp", "--strict-borrows", "--json", snippet.name], cwd=WORK, env=env)
+    assert json.loads(test.stdout)["passed"] > 0, test.stdout
     version = run(["qq", "--version"], cwd=WORK, env=env).stdout.strip().removeprefix("qq ")
     check_project(env)
 

@@ -5,7 +5,7 @@ import ast.*; import tys.*; import pool.*; import sigs.*
 struct TrustSite:
  fn_name, file str
  line, trust_blocks, trust_arena uint
- uses_mem, is_std bool
+ uses_mem, uses_mmio, is_std bool
 
 struct ExtSite:
  symbol, c_name, file str
@@ -122,9 +122,7 @@ _walk_fn(w *_Walk, fid uint, walk_defs bool) uses alloc:
  if fid < sm.drops.fn_cf_n.len { for k..sm.drops.fn_cf_n[fid]: _mark_fn(w, sm.drops.fn_cfs[sm.drops.fn_cf_s[fid] + k]) }
 
 _mod_is_std(ctx const *Ctx, mi uint) bool:
- if mi >= ctx.mods.len: return false
- m = ctx.mods[mi]
- m.is_std || (m.file < ctx.files.len && sigs.is_std_path(ctx.files[m.file].path))
+ mi < ctx.mods.len && ctx.mods[mi].is_std
 
 _last_std(p str) uint:
  if p.len < 5: return NO
@@ -141,7 +139,7 @@ _norm_file(ctx const *Ctx, sp *Pool, fi uint, is_std bool, root_dir str) str use
  if fi >= ctx.files.len: return "<input>"
  raw = ctx.files[fi].path
  p = if str.contains(raw, "\\"): source_path.logical(sp, raw, true) else: raw
- if is_std || sigs.is_std_path(p):
+ if is_std:
   if str.starts_with(p, "std/"): return p
   pos = _last_std(p)
   if pos != NO: return p[pos + 1..]
@@ -159,12 +157,13 @@ _decl_site(sp *Pool,ctx const *Ctx,mi,di uint,root_dir str,cnt audit.Counts) Tru
  mn=ctx.mods[mi].name
  head=if fd.recv.len>0: pool.join3(sp,mn,".",fd.recv) else: mn
  nm=if head.len>0: pool.join3(sp,head,".",fd.name) else: fd.name
- TrustSite{fn_name=nm file=_norm_file(ctx,sp,fd.file,std_mod,root_dir) line=fd.line trust_blocks=cnt.blocks() trust_arena=cnt.arena uses_mem=cnt.uses_mem>0 is_std=std_mod}
+ TrustSite{fn_name=nm file=_norm_file(ctx,sp,fd.file,std_mod,root_dir) line=fd.line trust_blocks=cnt.blocks() trust_arena=cnt.arena uses_mem=cnt.uses_mem>0 uses_mmio=cnt.uses_mmio>0 is_std=std_mod}
 
 _merge(st *TrustSite,c audit.Counts):
  if c.blocks()>st.trust_blocks: st.trust_blocks=c.blocks()
  if c.arena>st.trust_arena: st.trust_arena=c.arena
  if c.uses_mem>0: st.uses_mem=true
+ if c.uses_mmio>0: st.uses_mmio=true
 
 // Anonymous functions have no declaration ID. Specializations keep their source position.
 _anon(ax *Axioms,sp *Pool,ctx const *Ctx,mi,fi,line,col uint,name,root_dir str,c audit.Counts) uses alloc mem:
@@ -179,7 +178,7 @@ _anon(ax *Axioms,sp *Pool,ctx const *Ctx,mi,fi,line,col uint,name,root_dir str,c
  for i..ax.trust_sites.len:
   st=&ax.trust_sites[i]
   if st.line==line && st.file==file && st.fn_name==nm { _merge(st,c); return }
- ax.trust_sites.push(TrustSite{fn_name=nm =file =line trust_blocks=c.blocks() trust_arena=c.arena uses_mem=c.uses_mem>0 is_std=std_mod})
+ ax.trust_sites.push(TrustSite{fn_name=nm =file =line trust_blocks=c.blocks() trust_arena=c.arena uses_mem=c.uses_mem>0 uses_mmio=c.uses_mmio>0 is_std=std_mod})
 
 _u_cmp(a, b uint) int: if a < b: -1 elif a > b: 1 else: 0
 
@@ -230,14 +229,16 @@ collect(sp *Pool, sm const *Sema, files *Vec<str>, exports ?const *Vec<uint> = n
    counter.totals=audit.Counts{}
    audit.declaration(&counter,di)
    cnt=counter.totals
-   if cnt.blocks()>0 || cnt.uses_mem>0:
+   if cnt.blocks()>0 || cnt.uses_mem>0 || cnt.uses_mmio>0:
     ax.trust_sites.push(_decl_site(sp,ctx,gt.module,di,root_dir,cnt))
     decl_slot[di+1]=ax.trust_sites.len
   for lam in lib.lambdas:
    e=ctx.exprs[lam.id]; counter.totals=audit.Counts{}
    audit.body(&counter,0,0,0,0,e.c,e.d)
    c=counter.totals
-   if c.blocks()>0: _anon(&ax,sp,ctx,lam.module,e.file,e.line,e.col,"",root_dir,c)
+   if c.blocks()>0 || c.asm_u32>0:
+    if c.asm_u32>0: c.uses_mmio=1
+    _anon(&ax,sp,ctx,lam.module,e.file,e.line,e.col,"",root_dir,c)
   if lib.fids.len==0 && lib.templates.len==0:
    for fid..nf:
     f = sm.fns[fid]
@@ -261,7 +262,8 @@ collect(sp *Pool, sm const *Sema, files *Vec<str>, exports ?const *Vec<uint> = n
   // The test harness grants every effect. Only its inferred effects describe the body.
   ef = if f.is_test: f.inf_eff else: f.decl_eff | f.inf_eff
   if (ef & EFF_MEM)!=0: cnt.uses_mem=1
-  if cnt.blocks()==0 && cnt.uses_mem==0: continue
+  if (ef & EFF_MMIO)!=0: cnt.uses_mmio=1
+  if cnt.blocks()==0 && cnt.uses_mem==0 && cnt.uses_mmio==0: continue
   if !f.is_test && f.decl != 0:
    di = f.decl as uint
    if di < decl_slot.len && decl_slot[di] != 0:
@@ -282,7 +284,7 @@ collect(sp *Pool, sm const *Sema, files *Vec<str>, exports ?const *Vec<uint> = n
   mn = if g.module < ctx.mods.len: ctx.mods[g.module].name else: ""
   nm = if mn.len > 0: pool.join3(sp, mn, ".", g.name) else: g.name
   file = _norm_file(ctx, sp, g.file, is_std, root_dir)
-  ax.trust_sites.push(TrustSite{fn_name=nm file=file line=g.line trust_blocks=cnt.blocks() trust_arena=cnt.arena uses_mem=false is_std=is_std})
+  ax.trust_sites.push(TrustSite{fn_name=nm file=file line=g.line trust_blocks=cnt.blocks() trust_arena=cnt.arena uses_mem=false uses_mmio=false is_std=is_std})
  for xid..ne:
   if !ext_live[xid]: continue
   ex = sm.externs[xid]
@@ -305,6 +307,7 @@ write_json(ax const *Axioms, out *Buf) uses alloc:
   out.push(",\"file\":"); sigs.push_jstr(out, s.file)
   out.push(f",\"line\":{s.line},\"trust_blocks\":{s.trust_blocks},\"trust_arena\":{s.trust_arena},\"uses_mem\":")
   out.push(if s.uses_mem: "true" else: "false")
+  if s.uses_mmio: out.push(",\"uses_mmio\":true")
   out.push(",\"is_std\":")
   out.push(if s.is_std: "true" else: "false")
   out.push_byte('}')

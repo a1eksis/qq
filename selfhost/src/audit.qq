@@ -2,7 +2,7 @@
 
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 struct AItem: fi, line, col, kind uint, name str
-struct Counts: trusted, arena, uses_mem, uses_state, external, axioms uint
+struct Counts: trusted, arena, uses_mem, uses_mmio, asm_u32, uses_state, external, axioms uint
 // A valid tree can contain several independently parsed operator chains.
 // Bound the recursive walk by deferring subtrees. NO denotes an expression,
 // otherwise n is the length of a statement range starting at id.
@@ -26,6 +26,8 @@ _add(w *AW, fi, ln, col, kind uint) uses alloc:
  if kind==1: w.totals.trusted++
  elif kind==2: w.totals.arena++
  elif kind==3: w.totals.uses_mem++
+ elif kind==5: w.totals.uses_mmio++
+ elif kind==6: w.totals.asm_u32++
  else: w.totals.external++
  if ln==0 || fi>=w.ctx.files.len: return
  w.hit=true
@@ -95,6 +97,8 @@ _aw_e(w *AW, id, d uint) uses alloc:
  elif k in EK_ADDROF,EK_DEREF,EK_TRY,EK_FIELD,EK_GENERIC_REF: _aw_e(w, ex.a, d + 1)
  elif k == EK_SLICE { _aw_e(w, ex.a, d + 1); _aw_e(w, ex.b, d + 1); _aw_e(w, ex.c, d + 1) }
  elif k==EK_CALL:
+  if ex.a<ctx.exprs.len && ctx.exprs[ex.a].kind==EK_IDENT && ctx.exprs[ex.a].s=="asm_u32":
+   _add(w,ex.file,ex.line,ex.col,6)
   _aw_e(w,ex.a,d+1)
   for i..ex.ival:
    arg=&ctx.cargs[ex.d+i]
@@ -116,7 +120,7 @@ _item_cmp(ctx const *Ctx, a, b AItem) int:
  str.cmp(a.name, b.name)
 
 _kind_str(k uint) str:
- if k == 1: "trust" elif k == 2: "trust_arena" elif k == 3: "uses_mem" else: "extern"
+ if k == 1: "trust" elif k == 2: "trust_arena" elif k == 3: "uses_mem" elif k == 5: "uses_mmio" elif k == 6: "asm_u32" else: "extern"
 
 pkg body(w *AW,rs,rn,es,en,bs,bn uint) uses alloc:
  _aw_ids(w,rs,rn,0); _aw_ids(w,es,en,0)
@@ -128,10 +132,11 @@ pkg declaration(w *AW,di uint) uses alloc:
  if w.detail:
   if fd.recv.len>0 { nb=f"{fd.recv}.{fd.name}"; w.owner=w.names.dup(nb.as_str()) }
   else: w.owner=fd.name
- has_m=false; has_s=false
+ has_m=false; has_mmio=false; has_s=false
  for ei..fd.eff_n:
   en=ctx.strs[fd.eff_s+ei]
   if en=="mem" && !has_m { has_m=true; _add(w,fd.file,fd.line,fd.col,3) }
+  elif en=="mmio" && !has_mmio { has_mmio=true; _add(w,fd.file,fd.line,fd.col,5) }
   elif en=="state" && !has_s { has_s=true; w.totals.uses_state++ }
  // Count defaults at the declaration once, even after materialization at call sites.
  for pi..fd.par_n:
@@ -171,7 +176,7 @@ pkg count(ctx const *Ctx,files *Vec<str>) (Counts,Counts) uses alloc mem io:
   _module(&w,m)
   if m.file<ctx.files.len && roots.has(ctx.files[m.file].path):
    root.trusted+=w.totals.trusted-before.trusted; root.arena+=w.totals.arena-before.arena
-   root.uses_mem+=w.totals.uses_mem-before.uses_mem; root.uses_state+=w.totals.uses_state-before.uses_state
+   root.uses_mem+=w.totals.uses_mem-before.uses_mem; root.uses_mmio+=w.totals.uses_mmio-before.uses_mmio; root.uses_state+=w.totals.uses_state-before.uses_state
  (w.totals,root)
 
 _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc:
@@ -181,7 +186,7 @@ _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc
  for m in ctx.mods:
   if m.file>=ctx.files.len: continue
   f=ctx.files[m.file]
-  if no_std&&(m.is_std||is_std_path(f.path)): continue
+  if no_std&&m.is_std: continue
   // The normal loader already deduplicates paths. Raw parse-only roots can repeat.
   if no_deps:
    if seen.has(f.path): continue
@@ -197,7 +202,8 @@ _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc
  if as_json:
   sb.push("{\"files\":"); sb.push_u64(files); sb.push(",\"lines\":"); sb.push_u64(tot_l)
   sb.push(",\"trust\":"); sb.push_u64(c.trusted); sb.push(",\"trust_arena\":"); sb.push_u64(c.arena)
-  sb.push(",\"uses_mem\":"); sb.push_u64(c.uses_mem); sb.push(",\"extern\":"); sb.push_u64(c.external)
+  sb.push(",\"uses_mem\":"); sb.push_u64(c.uses_mem); sb.push(",\"uses_mmio\":"); sb.push_u64(c.uses_mmio)
+  sb.push(",\"asm_u32\":"); sb.push_u64(c.asm_u32); sb.push(",\"extern\":"); sb.push_u64(c.external)
   sb.push(",\"axioms\":"); sb.push_u64(c.axioms); sb.push(",\"tcb_files\":"); sb.push_u64(tf)
   if !summary:
    sb.push(",\"items\":[")
@@ -210,11 +216,24 @@ _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc
  else:
   sb.push("audit: "); sb.push_u64(files); sb.push(" files ("); sb.push_u64(tot_l)
   sb.push("L) | trust="); sb.push_u64(c.trusted); sb.push(" arena="); sb.push_u64(c.arena)
-  sb.push(" uses_mem="); sb.push_u64(c.uses_mem); sb.push(" extern="); sb.push_u64(c.external)
+  sb.push(" uses_mem="); sb.push_u64(c.uses_mem); sb.push(" uses_mmio="); sb.push_u64(c.uses_mmio)
+  sb.push(" asm_u32="); sb.push_u64(c.asm_u32); sb.push(" extern="); sb.push_u64(c.external)
   sb.push(" axioms="); sb.push_u64(c.axioms); sb.push(" (tcb_files="); sb.push_u64(tf); sb.push(")\n")
   if !summary:
    for i..items.len { it = items[i]; sb.push(ctx.files[it.fi].path); sb.push_byte(':'); sb.push_u64(it.line); sb.push_byte(' '); sb.push(_kind_str(it.kind)); sb.push_byte(' '); sb.push(it.name); sb.push_byte('\n') }
  io.print(sb.as_str())
+
+_mark_std_roots(ctx *Ctx) uses io alloc mem:
+ sp = pool_new()
+ tstd = load.find_trusted_std_dir(&sp)
+ if tstd.len == 0: return
+ tstd_c = pkg_cache.canon(&sp, tstd)
+ if tstd_c.len == 0: return
+ for i..ctx.mods.len:
+  fi = ctx.mods[i].file
+  if fi >= ctx.files.len: continue
+  fc = pkg_cache.canon(&sp, ctx.files[fi].path)
+  if fc.len > 0 && pkg_cache.path_within(fc, tstd_c): ctx.mods[i].is_std = true
 
 /// `qq audit [--no-deps] [--no-std] [--summary] [--json] [files...]`
 cmd_audit(st, n uint) int uses io alloc mem:
@@ -231,5 +250,6 @@ cmd_audit(st, n uint) int uses io alloc mem:
  if !resolve_cli_files(&fsp, &files): return 2
  lok = if no_deps: parse_files_only(&ctx, &files) else: load.load_files(&ctx, &files)
  if !lok: return 1
+ if no_deps && no_std: _mark_std_roots(&ctx)
  _run_audit(&ctx,no_deps,no_std,summary,as_json)
  0

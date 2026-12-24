@@ -11,12 +11,12 @@ _ptr(sm *Sema,id uint) bool:
 _mem_call(sm *Sema,id uint) bool:
  e=sm.einfo[id]
  if e.rk==RK_EXTERN: return true
- if e.rk==RK_BUILTIN: return (pkg_audit.builtin_effects(e.r1)&EFF_MEM)!=0
- if e.rk in RK_FN,RK_METHOD: return (safety_util.fn_eff(sm.fns[e.r1])&EFF_MEM)!=0
- if e.rk==RK_IFACE_CALL: return (sm.imethods[sm.ifaces[e.r1].im_s+e.r2].eff&EFF_MEM)!=0
+ if e.rk==RK_BUILTIN: return (pkg_audit.builtin_effects(e.r1)&(EFF_MEM|EFF_MMIO))!=0
+ if e.rk in RK_FN,RK_METHOD: return (safety_util.fn_eff(sm.fns[e.r1])&(EFF_MEM|EFF_MMIO))!=0
+ if e.rk==RK_IFACE_CALL: return (sm.imethods[sm.ifaces[e.r1].im_s+e.r2].eff&(EFF_MEM|EFF_MMIO))!=0
  if e.ty>=sm.tys.len: return false
  t=sm.tys[e.ty]
- t.kind==K_CLOSURE&&(clos_eff(t)&EFF_MEM)!=0
+ t.kind==K_CLOSURE&&(clos_eff(t)&(EFF_MEM|EFF_MMIO))!=0
 
 // Count typed operation sites, including concrete generic bodies. A cast can wrap another operation.
 _operations(sm *Sema) Ops:
@@ -71,7 +71,7 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
  total=ops.calls+ops.raw+ops.casts
  if json:
   out.push(if ok: "{\"ok\":true" else: "{\"ok\":false")
-  out.push(f",\"unsafe_blocks\":{blocks},\"trust_arena\":{a.arena},\"uses_mem\":{a.uses_mem},\"uses_state\":{a.uses_state},\"root_unsafe_blocks\":{rt.blocks()},\"root_uses_mem\":{rt.uses_mem},\"root_uses_state\":{rt.uses_state},\"extern\":{a.external},\"axioms\":{a.axioms}")
+  out.push(f",\"unsafe_blocks\":{blocks},\"trust_arena\":{a.arena},\"uses_mem\":{a.uses_mem},\"uses_mmio\":{a.uses_mmio},\"uses_state\":{a.uses_state},\"root_unsafe_blocks\":{rt.blocks()},\"root_uses_mem\":{rt.uses_mem},\"root_uses_mmio\":{rt.uses_mmio},\"root_uses_state\":{rt.uses_state},\"extern\":{a.external},\"axioms\":{a.axioms}")
   out.push(f",\"ownership_errors\":{owners},\"possible_leaks\":{ctx.warnings.len}")
   if checked:
    out.push(f",\"unchecked_operations\":{total},\"mem_calls\":{ops.calls},\"raw_pointer_ops\":{ops.raw},\"mem_casts\":{ops.casts},\"global_accesses\":{ops.globals}")
@@ -81,7 +81,7 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
   autofix.diagnostics_json(ctx,!checked,out)
   out.push("}\n")
  else:
-  out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} root_trust={rt.blocks()} root_mem={rt.uses_mem} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
+  out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} mmio={a.uses_mmio} root_trust={rt.blocks()} root_mem={rt.uses_mem} root_mmio={rt.uses_mmio} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
   if checked: out.push(f" unchecked={total} proved={v.proved} disproved={v.disproved} unknown={v.unknown} assumed={v.assumed} reachable_trust={ax.trust_sites.len} reachable_extern={ax.externs.len}")
   else: out.push(" verification=skipped")
   out.push_byte('\n')

@@ -80,7 +80,7 @@ def main() -> int:
             "test_process_capture": sh,
             "diff_fuzz": [*sh, "--stage0", qqc, "--batches", "4", "--jobs", "1", "--all-qemu"],
             "test_kv_recovery": sh,
-            "test_fs_traversal": sh,
+            "test_fs_traversal": both,
             "test_fs_exec_modes": [*sh, "--targets", "native,x86_64-linux,interp,wasm32,aarch64-linux,riscv64-linux"],
             "crypto_oracle": [*both, "--targets", DIGEST_TARGETS],
             "test_scfg_p1_13": [*pair, "--strict"],

@@ -76,6 +76,10 @@ main() int uses io alloc:
  hits=glob.walk("walk","**/name")?
  if hits.len!=1||hits[0].as_str()!="walk/deep/name": return 13
  fs.remove_all("walk")?
+ paths=fs.walk_dir("deep")?
+ if paths.len()!=128||paths.kind(127)!=fs.PK_FILE: return 18
+ fs.copy_dir(arg(1),"deep-copy")?
+ fs.remove_all("deep")?
  0
 '''
 PRIVATE = '''import std/fs
@@ -138,6 +142,8 @@ def windows_aliases(qq, tmp, settings):
 
 
 def traversal(cmd, work, settings):
+    import resource
+
     work.mkdir()
     outside = work / "outside"
     (outside / "sub").mkdir(parents=True)
@@ -152,7 +158,15 @@ def traversal(cmd, work, settings):
     os.link(work / "source", work / "alias")
     (work / "tree").mkdir()
     (work / "tree/entry").write_text("tree")
-    run(cmd, work, settings)
+    leaf = Path("deep") / ("d/" * 127) / "leaf"
+    (work / leaf.parent).mkdir(parents=True)
+    (work / leaf).write_bytes(b"deep data")
+    # Copy pins both trees. Leave room for stdio and the leaf on hosts capped at 256 handles.
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    root = Path("deep") / ("d/" * 64) if 0 < soft < 280 else Path("deep")
+    run([*cmd, root], work, settings)
+    assert (work / "deep-copy" / leaf.relative_to(root)).read_bytes() == b"deep data"
+    assert not (work / "deep").exists()
     assert (outside / "victim").read_text() == (outside / "sub/name").read_text() == "keep"
     assert sorted(p.name for p in outside.iterdir()) == ["sub", "victim"]
     assert (work / "copied").read_text() == "copy"
@@ -176,6 +190,7 @@ def private_mode(cmd, tmp, settings, drop):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    ap.add_argument("--qqc", type=Path)
     ap.add_argument("--std", type=Path, default=ROOT / "std")
     args = ap.parse_args()
     if platform.system() not in ("Linux", "Darwin"):
@@ -203,7 +218,9 @@ def main():
             source.write_text(code)
             cmd = [qq, "run", "-t", "interp", "--strict-borrows", source]
             if title == "probe":
-                traversal(cmd, tmp / "interp", settings)
+                traversal([*cmd, "--"], tmp / "interp", settings)
+                if args.qqc:
+                    traversal([args.qqc.resolve(), "run", "-t", "interp", source, "--"], tmp / "seed", settings)
             else:
                 private_mode(cmd, tmp, private, False)
             for target, prefix in targets:

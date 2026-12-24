@@ -64,6 +64,14 @@ Reassembler.push(fr const *Frame) ?(byte, str.Buf)!WsErr uses alloc:
  op = opcode; active = false; opcode = 0
  out = buf.take(); (op, out)
 
+/// Consumes a decoded frame, reusing its payload for complete messages.
+/// Handle control frames before passing them in. As in `push`, they return `none`.
+Reassembler.push_owned(fr Frame) ?(byte, str.Buf)!WsErr uses alloc:
+ if !active && fr.fin && (fr.opcode in OP_TEXT, OP_BIN) && fr.payload.len <= max_len - buf.len:
+  if fr.opcode == OP_TEXT && !str.is_utf8(fr.payload.as_str()): fail badtext
+  return (fr.opcode, fr.payload.take())
+ push(&fr)?
+
 /// Computes RFC 6455 §1.3 `Sec-WebSocket-Accept = Base64(SHA1(client_key + GUID))`.
 /// Appends nothing if `client_key` is not a valid 16-byte Base64 WebSocket key.
 accept_key(client_key str, out *str.Buf) uses alloc:
@@ -446,3 +454,17 @@ test "ws split text survives empty continuations and interleaved control frames"
  end = Frame{fin = true, opcode = OP_CONT}
  op, msg = rx.push(&end)? else trap()
  assert(op == OP_TEXT && msg.as_str() == text)
+
+test "ws push_owned keeps complete payload storage and validates text across both push modes":
+ rx = reassembler(4)
+ f = Frame{fin = true, opcode = OP_BIN, payload = str.buf_with_cap(32)}
+ f.payload.push("data")
+ kind, body = rx.push_owned(f)? else trap()
+ assert(kind == OP_BIN && body.cap == 32)
+ bad = false
+ _ = rx.push_owned(Frame{fin = true, opcode = OP_TEXT, payload = str.buf_from("\xff")}) !badtext { bad = true; none } !_: none
+ assert(bad)
+ assert(rx.push_owned(Frame{opcode = OP_TEXT, payload = str.buf_from("\xf0\x9f")})? == none)
+ last = Frame{fin = true, opcode = OP_CONT, payload = str.buf_from("\x98\x80")}
+ op, text = rx.push(&last)? else trap()
+ assert(op == OP_TEXT && text.as_str() == "\xf0\x9f\x98\x80" && body.as_str() == "data")

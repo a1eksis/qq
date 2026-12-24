@@ -37,6 +37,25 @@ f(p *R,c bool,ext *uint) uint:
  {side}=7
  *v
 """
+    # Matching the layout of a Buf does not make ptr a storage projection.
+    for receiver in "bc":
+        yield f"buffer_{receiver}", receiver == "b", f"""struct Buffer: ptr *byte, len,cap uint
+Buffer.update(q *byte): ptr=q
+f(b,c *Buffer,q *byte) byte:
+ p=b.ptr
+ {receiver}.update(q)
+ *p
+"""
+    # A local owner can be the only source of the copied pointer's lifetime.
+    for field in ("ptr", "data"):
+        yield f"owner_{field}", True, f"""struct Owner: {field} *byte
+Owner.close() uses alloc: trust {{ free({field}) }}
+f() byte uses alloc:
+ b=Owner{{trust {{ alloc(1) }}}}
+ p=b.{field}
+ b.close()
+ *p
+"""
     for field in ("left", "right"):
         # Copying the whole record preserves independent field paths.
         yield f"record_{field}", field == "left", f"""struct R: left []uint, right []uint

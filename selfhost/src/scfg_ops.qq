@@ -297,6 +297,12 @@ _incoming_parameter(sm *Sema, cfg const *Scfg, st const *ScfgState, base,key uin
   if o.kind==SC_SWAP && (root_key(cfg,o.src)==key || root_key(cfg,o.place)==key): return false
  true
 
+// An allocation pointer without its own backing stays tied to the owner.
+_anchor_owner(sm *Sema, cfg const *Scfg, st *ScfgState, base, dk, sk uint, span ScfgSpan) uses alloc:
+ bk=expr_place_key(sm, cfg.fn_id, base)
+ target=if bk!=NO && key_root_kind(bk)!=SC_ROOT_TEMP: bk else: sk
+ _=st.add_dep(dk, target, 0, span, 0)
+
 /// Propagate non-scalar provenance when `SC_COPY` writes into a `SC_ROOT_TEMP` place.
 pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, drk uint) uses alloc:
  pk0=if op.place!=NO: place_key(cfg, op.place) else: NO
@@ -304,19 +310,17 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
   st.clear_deps_of(dk); return
  if op.origin_expr>=sm.ctx.exprs.len || op.origin_expr>=sm.einfo.len { st.copy_deps(dk, sk); return }
  oex=sm.ctx.exprs[op.origin_expr]; oei=sm.einfo[op.origin_expr]
- if oex.kind==EK_FIELD && (oex.s=="ptr" || (oei.rk in RK_METHOD,RK_IFACE_CALL,RK_NONE)):
-  st.copy_deps(dk, sk)
-  b_own=oex.a<sm.einfo.len && _is_owning_expr(sm, oex.a)
-  owner_tmp=key_root_kind(sk)==SC_ROOT_TEMP && b_own
-  st_ptr=oex.s=="ptr" && oex.a<sm.einfo.len && sm.vec_buf_elem(sm.einfo[oex.a].ty)!=NO
-  if st_ptr || (!has_any_place_dep(st, dk) && b_own):
-   bk=expr_place_key(sm, cfg.fn_id, oex.a)
-   tgt=if bk!=NO && key_root_kind(bk)!=SC_ROOT_TEMP: bk else: sk
-   _=st.add_dep(dk, tgt, 0, op.span, 0)
-  elif (owner_tmp && oex.s!="ptr") || (!has_any_place_dep(st, dk) && key_root_kind(sk)!=SC_ROOT_TEMP):
-   _=st.add_dep(dk, sk, 0, op.span, 0)
-  return
  if oex.kind==EK_FIELD:
+  storage=storage_pointer(sm,oex.s,oex.a,oei.rk,oei.r2)
+  method=oei.rk in RK_METHOD,RK_IFACE_CALL,RK_NONE
+  if storage || method:
+   st.copy_deps(dk, sk)
+   owner=_is_owning_expr(sm,oex.a)
+   if (storage && oei.rk==RK_FIELD) || (owner && !has_any_place_dep(st,dk)):
+    _anchor_owner(sm,cfg,st,oex.a,dk,sk,op.span)
+   elif (method && owner && key_root_kind(sk)==SC_ROOT_TEMP) || (key_root_kind(sk)!=SC_ROOT_TEMP && !has_any_place_dep(st,dk)):
+    _=st.add_dep(dk,sk,0,op.span,0)
+   return
   if pk0!=NO && pk0!=sk && has_any_place_dep(st, pk0) { st.copy_deps(dk, pk0); return }
   fidx=oei.r2
   base_is_ptr=oex.a<sm.einfo.len && sm.einfo[oex.a].ty<sm.tys.len && sm.tys[sm.einfo[oex.a].ty].kind==K_PTR
@@ -347,6 +351,8 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
   st.clear_deps_of(dk)
   if tmp.len==0 && pk0!=NO && _should_anchor_root(sm, op.origin_expr, pk0):
    _=st.add_dep(dk, pk0, 0, op.span, 0)
+  elif tmp.len==0 && oei.ty<sm.tys.len && sm.tys[oei.ty].kind==K_PTR && _is_owning_expr(sm,oex.a):
+   _anchor_owner(sm,cfg,st,oex.a,dk,sk,op.span)
   else:
    for i..tmp.len { d=tmp[i]; _=st.add_dep(dk, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
   return

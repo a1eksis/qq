@@ -1,5 +1,6 @@
 /// Inferred local types and effects from the checked editor snapshot.
 import ast.*; import tys.*
+import err_payload
 
 struct Range: first,last uint
 
@@ -42,6 +43,38 @@ _local(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,name str,ty uint
 
 _bind(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,name str,ty uint) uses alloc mem:
  _local(sm,src,li,r,out,name,ty)
+
+_catch_ty(sm *Sema,err_id uint,arm CatchArm) uint:
+ if !arm.is_payload: return T_STR
+ if err_id>=sm.einfo.len: return NO
+ info=sm.einfo[err_id]
+ ty=NO
+ for i..arm.tag_n:
+  if arm.tag_s+i>=sm.ctx.strs.len: return NO
+  next=err_payload.named(sm,info.err_s,info.err_n,sm.ctx.strs[arm.tag_s+i])
+  if next==NO||next==T_ERR||(ty!=NO&&ty!=next): return NO
+  ty=next
+ ty
+
+_unpack(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,st Stmt,si StmtInfo) uses alloc mem:
+ if si.var_id==NO||si.extra==0: return
+ n=if si.extra<st.b: si.extra else: st.b
+ if st.a>sm.ctx.strs.len||n>sm.ctx.strs.len-st.a: return
+ if si.var_id>sm.tids.len||si.extra>sm.tids.len-si.var_id: return
+ mask_s=si.var_id+si.extra;mask_n=(si.extra-1)>>6
+ if mask_n>sm.tids.len-mask_s: return
+ type_s=mask_s+mask_n
+ if si.flag:
+  if n>sm.tids.len-type_s: return
+ else:
+  if si.var_ty>=sm.tys.len: return
+  ty=sm.tys[si.var_ty]
+  if ty.kind!=K_STRUCT||ty.a>=sm.structs.len: return
+  if n>sm.structs[ty.a].f_n: return
+  field_s=sm.structs[ty.a].f_s
+  if field_s>sm.sfields.len||n>sm.sfields.len-field_s: return
+ for i..n:
+  if sm.unpack_new(si,i): _local(sm,src,li,r,out,sm.ctx.strs[st.a+i],sm.unpack_ty(si,i))
 
 _branch(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,id,depth uint) uses alloc mem:
  ctx=sm.ctx
@@ -91,6 +124,8 @@ _expr(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,id,depth uint) us
    ai=e.b+i
    if ai<ctx.carms.len:
     arm=ctx.carms[ai]
+    if arm.bind.len>0&&ai<sm.carm_var.len&&sm.carm_var[ai]!=NO:
+     _local(sm,src,li,r,out,arm.bind,_catch_ty(sm,e.a,arm))
     _block(sm,src,li,r,out,arm.b_s,arm.b_n,depth+1)
  elif e.kind==EK_CALL:
   _expr(sm,src,li,r,out,e.a,depth+1)
@@ -126,23 +161,34 @@ _stmt(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,sid,depth uint) u
   if ex.kind==EK_IDENT: _local(sm,src,li,r,out,ex.s,si.var_ty)
  elif st.kind in SK_USE,SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE:
   if st.s.len>0: _local(sm,src,li,r,out,st.s,si.var_ty)
+  if st.kind==SK_FOR_ITER&&st.flag&&st.s2.len>0&&si.var2_id!=NO&&st.a<sm.einfo.len:
+   it=sm.einfo[st.a].ty; elem=sm.vec_buf_elem(it)
+   if elem==NO&&!sm.is_ptr(it): elem=sm.elem_ty(it)
+   if elem!=NO: _local(sm,src,li,r,out,st.s2,T_U64)
  if st.kind==SK_EXPR: _expr(sm,src,li,r,out,st.a,depth+1)
  elif st.kind==SK_DECL: _expr(sm,src,li,r,out,st.b,depth+1)
- elif st.kind in SK_ASSIGN,SK_UNPACK: _expr(sm,src,li,r,out,st.c,depth+1)
+ elif st.kind==SK_ASSIGN:
+  _expr(sm,src,li,r,out,st.a,depth+1);_expr(sm,src,li,r,out,st.c,depth+1)
+ elif st.kind==SK_UNPACK:
+  _unpack(sm,src,li,r,out,st,si);_expr(sm,src,li,r,out,st.c,depth+1)
  elif st.kind in SK_INCDEC,SK_WITH,SK_USE,SK_RETURN: _expr(sm,src,li,r,out,st.a,depth+1)
  elif st.kind==SK_GUARD:
   _expr(sm,src,li,r,out,st.a,depth+1)
-  if st.b==GK_RETURN: _expr(sm,src,li,r,out,st.c,depth+1)
+  if st.b in GK_RETURN,GK_FAIL: _expr(sm,src,li,r,out,st.c,depth+1)
+ elif st.kind==SK_FAIL: _expr(sm,src,li,r,out,st.a,depth+1)
  elif st.kind==SK_IF: _branch(sm,src,li,r,out,st.a,depth+1)
  elif st.kind==SK_MATCH: _arms(sm,src,li,r,out,st.a,st.b,st.c,depth+1)
  elif st.kind in SK_DEFER,SK_TRUST: _block(sm,src,li,r,out,st.a,st.b,depth+1)
  elif st.kind in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER:
   _expr(sm,src,li,r,out,st.a,depth+1)
   if st.kind==SK_FOR_RANGE: _expr(sm,src,li,r,out,st.b,depth+1)
+  if st.kind==SK_FOR_RANGE&&st.filter!=NO: _expr(sm,src,li,r,out,st.filter as uint,depth+1)
+  elif st.kind==SK_FOR_ITER: _expr(sm,src,li,r,out,st.b,depth+1)
   start=if st.kind==SK_WHILE: st.b else: st.c
   count=if st.kind==SK_WHILE: st.c else: st.d
   _block(sm,src,li,r,out,start,count,depth+1)
-  for i..st.f: if st.e+i<ctx.ids.len: _stmt(sm,src,li,r,out,ctx.ids[st.e+i],depth+1)
+  if st.e<=ctx.ids.len&&st.f<=ctx.ids.len-st.e:
+   for i..st.f: _expr(sm,src,li,r,out,ctx.ids[st.e+i],depth+1)
 
 _block(sm *Sema,src str,li const *sigs.LineIdx,r Range,out *Buf,start,n,depth uint) uses alloc mem:
  if depth>128||start>sm.ctx.ids.len||n>sm.ctx.ids.len-start: return

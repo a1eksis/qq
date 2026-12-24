@@ -80,12 +80,16 @@ def check_hints_symbols(qq, root):
     init = {"workspaceFolders": [{"uri": root.as_uri(), "name": "workspace"}]}
     with server(qq, root, **init) as c:
         assert not c.edit("Open", (root / "helper.qq").read_text(), 1, uri)
-        main = "main():\n count=42\n _=count\n"
+        unicode_line = ' _="🦘é"; unicode_value=3'
+        main = f"main():\n count=42\n _=count\n{unicode_line}\n _=unicode_value\n"
         assert not c.edit("Open", main, 2, main_uri)
         hints = c.call("textDocument/inlayHint", {
-            "textDocument": {"uri": main_uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 0}},
+            "textDocument": {"uri": main_uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 4, "character": 0}},
         })
         assert any(h["label"] == ": uint" and h["position"] == {"line": 1, "character": 6}
+                   for h in hints), hints
+        unicode_at = units(unicode_line[:unicode_line.index("unicode_value")]) + len("unicode_value")
+        assert any(h["label"] == ": uint" and h["position"] == {"line": 3, "character": unicode_at}
                    for h in hints), hints
         nested = ("enum Choice:\n value(uint)\n empty\n"
                   "selected() Choice: Choice.value(3)\n"
@@ -116,6 +120,57 @@ def check_hints_symbols(qq, root):
         symbols = c.call("workspace/symbol", {"query": "look"})
         assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
         assert {s["location"]["uri"] for s in symbols} == {uri, (root / "closed.qq").as_uri()}, symbols
+        coverage_uri = (root / "coverage.qq").as_uri()
+        coverage = (
+            "_bool(n uint) bool!bad:\n if n==0: fail bad\n true\n"
+            "_fail_value() uint!bad:\n fail bad\n 0\n"
+            "_guard(maybe ?uint) uint!bad(uint):\n"
+            " value=maybe else fail bad(_fail_value() catch _ as guard_tag: 1)\n value\n"
+            "_payload() uint:\n"
+            " value=_guard(none) catch { bad(payload_value): { payload_local=payload_value; payload_local } }\n"
+            " value\n"
+            "_probe():\n"
+            " for i..2 if _bool(i) catch { _ as range_tag: range_tag.len > 0 }:\n"
+            "  range_item=i\n  _=range_item\n"
+            " for item in [1,2] if _bool(item) catch { _ as iter_tag: iter_tag.len > 0 }:\n"
+            "  iter_item=item\n  _=iter_item\n"
+            " for iter_index, indexed in [10,20]:\n"
+            "  indexed_item=indexed\n  _=indexed_item\n"
+            " maybe ?uint=none\n"
+            " coalesced=(if true { coalesce_local=1; maybe } else { maybe }) ?? 2\n"
+            " for inv_item..2 inv (if true { inv_local=1; inv_local } else { 1 })==1:\n"
+            "  _=inv_item\n"
+            " left,right=(1,2)\n _=left\n _=right\n _=_payload()\n"
+        )
+        wide_names = [f"wide{i}" for i in range(65)]
+        wide_values = ",".join("1" for _ in wide_names)
+        coverage += " " + ",".join(wide_names) + "=(" + wide_values + ")\n _=wide0\n _=wide64\n"
+        coverage_lines = coverage.splitlines()
+        assert not c.edit("Open", coverage, 4, coverage_uri)
+        coverage_hints = c.call("textDocument/inlayHint", {
+            "textDocument": {"uri": coverage_uri},
+            "range": {"start": {"line": 0, "character": 0},
+                      "end": {"line": len(coverage_lines) - 1, "character": 0}},
+        })
+        coverage_names = (
+            ("guard_tag", ": str"), ("payload_value", ": uint"),
+            ("payload_local", ": uint"), ("range_tag", ": str"),
+            ("range_item", ": uint"), ("iter_tag", ": str"),
+            ("iter_item", ": uint"), ("iter_index", ": uint"),
+            ("indexed", ": uint"), ("indexed_item", ": uint"),
+            ("coalesce_local", ": uint"), ("inv_local", ": uint"),
+            ("left", ": uint"), ("right", ": uint"),
+            ("wide0", ": uint"), ("wide64", ": uint"),
+        )
+        expected_coverage = set()
+        for name, label in coverage_names:
+            line = next(i for i, text in enumerate(coverage_lines) if name in text)
+            expected_coverage.add((line, coverage_lines[line].index(name) + len(name), label))
+        assert expected_coverage <= {
+            (h["position"]["line"], h["position"]["character"], h["label"])
+            for h in coverage_hints
+        }, coverage_hints
+        assert not c.edit("Close", uri=coverage_uri)
         assert not c.edit("Close", uri=main_uri)
         assert not c.edit("Close", uri=uri)
     with server(qq, root, **init) as c:

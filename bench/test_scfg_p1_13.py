@@ -404,6 +404,221 @@ f(p {qual}[]str.Buf, cb Fn({qual}[]str.Buf) uint) uint:
  _ = cb(p)
  v.len
 """) for name, qual, expected in (("mutable_e130", "", ("E130",)), ("readonly_ok", "const ", ()))),
+    # 7. Deep reverse-order call chains (summary fixpoint convergence)
+    P113Case("summary_chain_depth8_mut_e130", "summary_chain", ("E130",), """import std/str
+f0(b *str.Buf) uses alloc: f1(b)
+f1(b *str.Buf) uses alloc: f2(b)
+f2(b *str.Buf) uses alloc: f3(b)
+f3(b *str.Buf) uses alloc: f4(b)
+f4(b *str.Buf) uses alloc: f5(b)
+f5(b *str.Buf) uses alloc: f6(b)
+f6(b *str.Buf) uses alloc: f7(b)
+f7(b *str.Buf) uses alloc: b.push("grow")
+f() uint uses alloc:
+ b = str.buf_from("init")
+ s = b.as_str()
+ f0(&b)
+ s.len
+"""),
+    P113Case("summary_chain_depth8_read_ok", "summary_chain", (), """import std/str
+r0(b const *str.Buf) uint: r1(b)
+r1(b const *str.Buf) uint: r2(b)
+r2(b const *str.Buf) uint: r3(b)
+r3(b const *str.Buf) uint: r4(b)
+r4(b const *str.Buf) uint: r5(b)
+r5(b const *str.Buf) uint: r6(b)
+r6(b const *str.Buf) uint: r7(b)
+r7(b const *str.Buf) uint: b.len
+f() uint uses alloc:
+ b = str.buf_from("init")
+ s = b.as_str()
+ _ = r0(&b)
+ s.len
+"""),
+    # 8. Owning if/elif/match bindings scope-exit drops
+    P113Case("branch_if_opt_owner_escape_e130", "branch_drops", ("E130",), """import std/str
+make_opt(flag bool) ?str.Buf uses alloc: if flag: str.buf_from("owned") else: none
+f(flag bool) uint uses alloc:
+ s = "init"
+ if b = make_opt(flag): s = b.as_str()
+ s.len
+"""),
+    P113Case("branch_elif_opt_owner_escape_e130", "branch_drops", ("E130",), """import std/str
+make_opt(flag bool) ?str.Buf uses alloc: if flag: str.buf_from("owned") else: none
+f(a, c bool) uint uses alloc:
+ s = "init"
+ if a: _ = 0
+ elif b = make_opt(c): s = b.as_str()
+ s.len
+"""),
+    P113Case("branch_match_opt_owner_escape_e130", "branch_drops", ("E130",), """import std/str
+enum OptBuf: None, Some(b str.Buf)
+make_opt(flag bool) OptBuf uses alloc: if flag: OptBuf.Some(str.buf_from("owned")) else: OptBuf.None
+f(flag bool) uint uses alloc:
+ s = "init"
+ match make_opt(flag):
+  OptBuf.Some(b): s = b.as_str()
+  OptBuf.None: _ = 0
+ s.len
+"""),
+    P113Case("branch_if_opt_const_ptr_borrow_ok", "branch_drops", (), """import std/str
+f(p const *?str.Buf) uint:
+ s = "init"
+ if b = *p: s = b.as_str()
+ s.len
+"""),
+    P113Case("branch_match_ptr_enum_borrow_ok", "branch_drops", (), """import std/str
+enum Holder: Owned(b str.Buf), Empty
+f(h const *Holder) uint:
+ s = "init"
+ match h:
+  Holder.Owned(b): s = b.as_str()
+  Holder.Empty: _ = 0
+ s.len
+"""),
+    # 9. Owning tuple unpack moves and view invalidation
+    P113Case("unpack_owning_tuple_use_after_move_e123", "tuple_unpack", ("E123", "E130"), """import std/str
+f() uint uses alloc:
+ p = (str.buf_from("first"), 1)
+ a, _ = p
+ _ = a.len
+ p.0.as_str().len
+"""),
+    P113Case("unpack_owning_tuple_view_inval_e130", "tuple_unpack", ("E130",), """import std/str
+f() uint uses alloc:
+ p = (str.buf_from("first"), 1)
+ s = p.0.as_str()
+ a, _ = p
+ a.push("grow")
+ s.len
+"""),
+    P113Case("unpack_owning_tuple_valid_ok", "tuple_unpack", (), """import std/str
+f() uint uses alloc:
+ p = (str.buf_from("first"), str.buf_from("second"))
+ a, b = p
+ a.len + b.len
+"""),
+    # 10. Call-returned pointers and slices (stores, field mutations, closes)
+    P113Case("call_ptr_box_assign_escape_e130", "call_returned_ptr", ("E130",), """import std/box
+import std/str
+f() uint uses alloc:
+ bx = box.new("init")
+ if true:
+  b = str.buf_from("temp")
+  *bx.as_mut() = b.as_str()
+ bx.get().len
+"""),
+    P113Case("call_ptr_struct_field_assign_escape_e130", "call_returned_ptr", ("E130",), """import std/str
+struct Holder: s str
+id_ptr(h *Holder) *Holder: h
+f() uint uses alloc:
+ h = Holder{"init"}
+ if true:
+  b = str.buf_from("temp")
+  id_ptr(&h).s = b.as_str()
+ h.s.len
+"""),
+    P113Case("call_ptr_vec_push_escape_e130", "call_returned_ptr", ("E130",), """import std/box
+import std/str
+import std/vec
+f() uint uses alloc:
+ bx = box.new(vec.new<str>())
+ if true:
+  b = str.buf_from("temp")
+  bx.as_mut().push(b.as_str())
+ bx.as_ref()[0].len
+"""),
+    P113Case("call_slice_index_assign_escape_e130", "call_returned_ptr", ("E130",), """import std/str
+import std/vec
+get_sl(v *Vec<str>) []str: v.as_slice()
+f() uint uses alloc:
+ v = vec.new<str>()
+ v.push("init")
+ if true:
+  b = str.buf_from("temp")
+  get_sl(&v)[0] = b.as_str()
+ v[0].len
+"""),
+    P113Case("call_ptr_direct_close_e130", "call_returned_ptr", ("E130",), """import std/str
+id_buf(b *str.Buf) *str.Buf: b
+f() uint uses alloc:
+ b = str.buf_from("hello")
+ s = b.as_str()
+ id_buf(&b).close()
+ s.len
+"""),
+    P113Case("call_ptr_nested_field_mut_e130", "call_returned_ptr", ("E130",), """import std/str
+struct Wrap: b str.Buf
+id_wrap(w *Wrap) *Wrap: w
+f() uint uses alloc:
+ w = Wrap{str.buf_from("hello")}
+ s = w.b.as_str()
+ id_wrap(&w).b.push("grow")
+ s.len
+"""),
+    P113Case("call_ptr_read_const_ok", "call_returned_ptr", (), """import std/str
+struct Wrap: b str.Buf
+id_const(w const *Wrap) const *Wrap: w
+f() uint uses alloc:
+ w = Wrap{str.buf_from("hello")}
+ s = w.b.as_str()
+ n = id_const(&w).b.len
+ n + s.len
+"""),
+    # 11. Owning container metadata writes (Vec/str.Buf clear, truncate, pop)
+    P113Case("container_vec_clear_view_e130", "container_meta", ("E130",), """import std/str
+import std/vec
+f() uint uses alloc:
+ v = vec.new<str.Buf>()
+ v.push(str.buf_from("one"))
+ s = v[0].as_str()
+ v.clear()
+ s.len
+"""),
+    P113Case("container_vec_truncate_view_e130", "container_meta", ("E130",), """import std/str
+import std/vec
+f() uint uses alloc:
+ v = vec.new<str.Buf>()
+ v.push(str.buf_from("one"))
+ v.push(str.buf_from("two"))
+ s = v[1].as_str()
+ v.truncate(1)
+ s.len
+"""),
+    P113Case("container_vec_pop_view_e130", "container_meta", ("E130",), """import std/str
+import std/vec
+f() uint uses alloc:
+ v = vec.new<str.Buf>()
+ v.push(str.buf_from("one"))
+ s = v[0].as_str()
+ if p = v.pop(): p.close()
+ s.len
+"""),
+    P113Case("container_buf_clear_view_e130", "container_meta", ("E130",), """import std/str
+f() uint uses alloc:
+ b = str.buf_from("hello")
+ s = b.as_str()
+ b.clear()
+ s.len
+"""),
+    P113Case("container_buf_truncate_view_e130", "container_meta", ("E130",), """import std/str
+f() uint uses alloc:
+ b = str.buf_from("hello")
+ s = b.as_str()
+ b.truncate(2)
+ s.len
+"""),
+    P113Case("container_vec_clear_then_repush_ok", "container_meta", (), """import std/str
+import std/vec
+f() uint uses alloc:
+ v = vec.new<str>()
+ if true:
+  b = str.buf_from("temp")
+  v.push(b.as_str())
+  v.clear()
+ v.push("lit")
+ v[0].len
+"""),
 )
 
 

@@ -63,6 +63,36 @@ fn add_anchor(st: &mut State, dst: u64, target: u64, span: ScfgSpan) {
     let _ = add_dep(st, Dep { place: dst, target, origin: span, ..Dep::default() });
 }
 
+// A root with the receiver type can supply matching fields through a whole-record copy.
+fn retained_target(c: &Checked, cfg: &Scfg, base: ExprId, field: u32, target: u64) -> bool {
+    let Some(ty) = (match root_kind(target) {
+        SC_ROOT_PARAM => (target as usize & 0x00ff_ffff).checked_sub(1)
+            .and_then(|i| cfg.function(c)?.params.get(i)).map(|p| p.1),
+        SC_ROOT_LOCAL => cfg.ops.iter().find_map(|o| {
+            (o.kind == SC_COPY && root_key(cfg, o.src) == target && cfg.places[o.src as usize].projection_len == 0
+                && matches!(c.program.arena.exprs.get(o.origin_expr as usize), Some((Expr::Ident(_), _))))
+                .then(|| c.ty_of(ExprId(o.origin_expr)))
+        }),
+        _ => None,
+    }) else { return false };
+    let Some(value) = expr_ty(c, field) else { return false };
+    let Ty::Ptr { inner, .. } = *c.types.get(c.ty_of(base)) else { return false };
+    ty == value && !matches!(c.types.get(ty), Ty::Ptr { inner: item, .. } if *item == inner)
+}
+
+// An incoming pointer can retain another object's backing without pointing to that object.
+// Rebinding its slot or taking its address leaves the possible pointees unknown.
+fn incoming_parameter(c: &Checked, cfg: &Scfg, st: &State, base: ExprId, key: u64) -> bool {
+    if root_kind(key) != SC_ROOT_PARAM || key != root_only(key) || st.is_addressed(key)
+        || !matches!(c.program.arena.get_expr(base).0, Expr::Ident(_)) { return false; }
+    let slot = (key & 0x00ff_ffff) as usize;
+    if slot == 0 || cfg.function(c).is_none_or(|f| slot > f.params.len()) { return false; }
+    !cfg.ops.iter().any(|o| {
+        (root_key(cfg, o.dst) == key && cfg.places[o.dst as usize].projection_len == 0)
+            || (o.kind == SC_SWAP && (root_key(cfg, o.src) == key || root_key(cfg, o.place) == key))
+    })
+}
+
 fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, keys: (u64, u64), base: ExprId) {
     let (dst, src) = keys;
     let projected = place_key(cfg, op.place);
@@ -77,6 +107,7 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
     let pointer = matches!(c.types.get(c.ty_of(base)), Ty::Ptr { .. });
     let indexed = matches!(c.program.arena.get_expr(base).0, Expr::Index { .. });
     let base_key = alias::expr_key(c, cfg, base, 0);
+    let mut incoming = None;
     let mut copy = Vec::new();
     for d in &st.deps {
         if d.place != src { continue; }
@@ -85,7 +116,14 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
             let target = compose_field(d.target, index);
             let start = copy.len();
             copy.extend(st.deps.iter().copied().filter(|child| child.place == target && child.target != dst));
-            if copy.len() == start && target != dst {
+            if copy.len() != start { continue; }
+            // Keep a retained root intact unless its address supplied an explicit loan.
+            if !d.address && d.target != base_key && d.target == root_only(d.target)
+                && (root_kind(d.target) == SC_ROOT_LOCAL || (root_kind(d.target) == SC_ROOT_PARAM && !st.is_addressed(d.target)))
+                && *incoming.get_or_insert_with(|| incoming_parameter(c, cfg, st, base, base_key))
+                && retained_target(c, cfg, base, op.origin_expr, d.target) {
+                copy.push(Dep { place: dst, origin: op.span, ..*d });
+            } else if target != dst {
                 copy.push(Dep { place: dst, target, generation: d.generation, reset_op: d.reset_op, conditional: d.conditional, origin: op.span, ..Dep::default() });
             }
         } else if d.target != dst {

@@ -263,6 +263,36 @@ _is_str_or_scalar_record(sm *Sema, ty uint) bool:
   if ft!=T_STR && !_is_scalar_ty(sm, ft): return false
  true
 
+// A root with the receiver type can supply matching fields through a whole-record copy.
+_retained_target(sm *Sema, cfg const *Scfg, base,field,target uint) bool:
+ ty=NO
+ if key_root_kind(target)==SC_ROOT_PARAM:
+  slot=target & 0x00ffffff
+  if cfg.fn_id>=sm.fns.len || slot==0 || slot>sm.fns[cfg.fn_id].par_n: return false
+  ty=sm.fparams[sm.fns[cfg.fn_id].par_s+slot-1].ty
+ elif key_root_kind(target)==SC_ROOT_LOCAL:
+  for i..cfg.ops.len:
+   o=cfg.ops[i]
+   if o.kind!=SC_COPY || root_key(cfg,o.src)!=target || cfg.places[o.src].projection_n!=0: continue
+   if o.origin_expr<sm.ctx.exprs.len && o.origin_expr<sm.einfo.len && sm.ctx.exprs[o.origin_expr].kind==EK_IDENT:
+    ty=sm.einfo[o.origin_expr].ty; break
+ if ty>=sm.tys.len || field>=sm.einfo.len: return false
+ value=sm.einfo[field].ty
+ ty==value && !(sm.tys[ty].kind==K_PTR && sm.tys[ty].a==sm.tys[sm.einfo[base].ty].a)
+
+// An incoming pointer can retain another object's backing without pointing to that object.
+// Rebinding its slot or taking its address leaves the possible pointees unknown.
+_incoming_parameter(sm *Sema, cfg const *Scfg, st const *ScfgState, base,key uint) bool:
+ if key_root_kind(key)!=SC_ROOT_PARAM || key!=key_root_only(key) || st.is_addressed(key): return false
+ if base>=sm.ctx.exprs.len || sm.ctx.exprs[base].kind!=EK_IDENT || cfg.fn_id>=sm.fns.len: return false
+ slot=key & 0x00ffffff
+ if slot==0 || slot>sm.fns[cfg.fn_id].par_n: return false
+ for j..cfg.ops.len:
+  o=cfg.ops[j]
+  if o.dst<cfg.places.len && cfg.places[o.dst].projection_n==0 && root_key(cfg,o.dst)==key: return false
+  if o.kind==SC_SWAP && (root_key(cfg,o.src)==key || root_key(cfg,o.place)==key): return false
+ true
+
 /// Propagate non-scalar provenance when `SC_COPY` writes into a `SC_ROOT_TEMP` place.
 pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, drk uint) uses alloc:
  pk0=if op.place!=NO: place_key(cfg, op.place) else: NO
@@ -288,6 +318,7 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
   base_is_ptr=oex.a<sm.einfo.len && sm.einfo[oex.a].ty<sm.tys.len && sm.tys[sm.einfo[oex.a].ty].kind==K_PTR
   base_is_idx=oex.a<sm.ctx.exprs.len && sm.ctx.exprs[oex.a].kind==EK_INDEX
   base_pk=expr_place_key(sm, cfg.fn_id, oex.a)
+  checked=false; incoming=false
   use tmp=vec.new<ScfgDep>()
   for i..st.deps.len:
    d=st.deps[i]
@@ -298,7 +329,14 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
     for j..st.deps.len:
      d2=st.deps[j]
      if d2.place==fk && d2.target!=dk { tmp.push(d2); found=true }
-    if !found && fk!=dk:
+    if found: continue
+    // Keep a retained root intact unless its address supplied an explicit loan.
+    backing=(d.flags & 1)==0 && d.target!=base_pk && d.target==key_root_only(d.target)
+    backing=backing && (key_root_kind(d.target)==SC_ROOT_LOCAL || (key_root_kind(d.target)==SC_ROOT_PARAM && !st.is_addressed(d.target)))
+    if backing && !checked { incoming=_incoming_parameter(sm,cfg,st,oex.a,base_pk); checked=true }
+    if backing && incoming && _retained_target(sm,cfg,oex.a,op.origin_expr,d.target):
+     d.place=dk; d.origin=op.span; tmp.push(d)
+    elif fk!=dk:
      tmp.push(ScfgDep{place=dk target=fk gen=d.gen origin=op.span kind=0 flags=d.flags & 2})
    elif d.target!=dk:
     tmp.push(ScfgDep{place=dk target=d.target gen=d.gen origin=op.span kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail})

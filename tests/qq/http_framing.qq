@@ -7,6 +7,7 @@ import std/str
 import std/sync
 import std/tls13
 import std/tls_net
+import std/url
 
 _hdr_csv(rq const *http.Req) str.Buf uses alloc:
  ob = str.buf_new(); rs = rq.raw.as_str()
@@ -460,3 +461,36 @@ test "HTTP CONNECT switches to raw bytes on 2xx and keeps ordinary error framing
  assert(c.write_raw("hi", 2000)? == 2)
  peer.read_exact_timeout(data[..2], 2000)?
  assert(data[..2] as str == "hi")
+
+test "The request handler can answer a bad query and read the next pipelined request":
+ ln = net.listen("127.0.0.1", 0)?
+ cli = http.connect_keepalive("127.0.0.1", ln.port()?, 2000)?
+ srv = http.conn_new(ln.accept()?)
+ _ = cli.write_raw("POST /jobs?key=%ZZ HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: test\r\n\r\nGET /end?q=% HTTP/1.1\r\nHost: test\r\n\r\n", 2000)?
+ job = srv.read_req(3, 2000, 2000, raw_query=true)?
+ assert(job.path() == "/jobs?key=%ZZ" && job.body() == "abc" && srv.is_open())
+ bad = false
+ _ = url.query_get_dec(job.path()[6..], "key") !badurl { bad = true; str.buf_new() }
+ assert(bad)
+ srv.write_resp(400, "text/plain", "bad query", true, 2000)?
+ next = srv.read_req(0, 2000, 2000)?
+ assert(next.path() == "/next")
+ srv.write_resp(200, "text/plain", "ok", true, 2000)?
+ // The option applies to one read. The trailing incomplete escape still ends reuse by default.
+ strict = false
+ _ = srv.read_req(0, 2000, 2000) !badhttp { strict = true; http.Req{} }
+ assert(strict && !srv.is_open())
+ first = cli.read_resp(9, false, 2000)?
+ last = cli.read_resp(2, false, 2000)?
+ assert(first.status == 400 && first.should_keep_alive() && last.status == 200 && last.body() == "ok")
+
+test "Raw queries still enforce the path, Host, fragment and %00 rules":
+ ln = net.listen("127.0.0.1", 0)?
+ for target in ["/%ZZ?q=%", "/?q=%00", "/?q=%#f", "http://other/?q=%"]:
+  cli = net.connect_timeout("127.0.0.1", ln.port()?, 2000)?
+  srv = http.conn_new(ln.accept()?)
+  wire = f"GET {target} HTTP/1.1\r\nHost: test\r\n\r\n"
+  _ = cli.write_str_timeout(wire.as_str(), 2000)?
+  bad = false
+  _ = http.read_req_keepalive(&srv, 0, 2000, 2000, true) !badhttp { bad = true; http.Req{} }
+  assert(bad && !srv.is_open())

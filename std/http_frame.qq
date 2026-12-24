@@ -26,7 +26,7 @@ pkg struct Head:
  has_cl, is_ch, tunnel bool
 
 struct RState:
- got_hdr, close_delim, is_ch, in_tr, keep_alive, forbid_content bool
+ got_hdr, close_delim, is_ch, in_tr, keep_alive, forbid_content, raw_query bool
  boff, need, lim_body, cap_lim, scan_pos, scan_tot, scan_meta, pending, trailers, interim, msg_end uint
 
 _no_framing(st uint) bool: st < 200 || st == 204
@@ -49,7 +49,7 @@ _header_line(s str, end uint, pos *uint) ?http.Header:
  while ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t'): ve--
  http.Header{name_off = i, name_len = col - i, val_off = vs, val_len = ve - vs}
 
-_parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>) ?Head:
+_parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>, raw_query bool = false) ?Head:
  is_req = kind == REQUEST
  h = Head{boff = end + 2}
  host = false; v10 = false; i = 0; req_auth = ""; req_dp = 0; is_conn = false
@@ -64,7 +64,7 @@ _parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>) ?Head:
   if ver != "HTTP/1.1\r\n":
    if ver != "HTTP/1.0\r\n": return none
    v10 = true
-  req_auth, req_dp = http_host.target_info(s[..m], s[m + 1..p])?
+  req_auth, req_dp = http_host.target_info(s[..m], s[m + 1..p], raw_query)?
   is_conn = s[..m] == "CONNECT"
   h.sp1 = m; h.sp2 = p
  else:
@@ -212,10 +212,10 @@ pkg decode(raw *str.Buf, hs *vec.Vec<http.Header>, max_body, kind uint) Head!bad
   break
  _finish(raw, h, max_body, kind)?
 
-_rstate_new(max_body uint, no_body bool, keep_alive bool = false) RState:
+_rstate_new(max_body uint, no_body bool, keep_alive bool = false, raw_query bool = false) RState:
  lb = if !no_body && max_body < _U64_MAX: max_body + 1 else: max_body
  cl = if lb > _U64_MAX - _MAX_HDR: _U64_MAX else: _MAX_HDR + lb
- RState{keep_alive = keep_alive, need = cl, lim_body = lb, cap_lim = cl}
+ RState{=keep_alive, =raw_query, need = cl, lim_body = lb, cap_lim = cl}
 
 _rstate_step(st *RState, raw *str.Buf, prev, max_body, kind uint,
  hs *vec.Vec<http.Header>, head *Head) uint uses alloc:
@@ -225,7 +225,7 @@ _rstate_step(st *RState, raw *str.Buf, prev, max_body, kind uint,
  while !st.got_hdr:
   he = _find_hdr_end_from(s, scan) else return if raw.len >= _MAX_HDR: EBAD else: MORE
   hs.clear()
-  h = _parse_head(s, he, kind, hs) else return EBAD
+  h = _parse_head(s, he, kind, hs, st.raw_query) else return EBAD
   if kind != REQUEST && h.status < 200 && h.status != 101:
    if st.interim >= 8: return EBAD
    st.interim++
@@ -281,25 +281,25 @@ _stream_finish(raw *str.Buf, st const *RState, rbuf ?*str.Buf) uses alloc:
  if st.is_ch: raw.truncate(st.boff + st.scan_tot)
 
 /// Reads one message. Persistent connections keep any extra bytes in `rbuf`.
-pkg read_tcp(c *net.TcpStream, rbuf ?*str.Buf, max_body, kind, dl uint, ready uint = 0) (str.Buf, vec.Vec<http.Header>, Head, bool)!net|badhttp|limit|eof uses alloc io net:
- raw = str.buf_new()
- if b = rbuf: raw = b.take()
- hs = vec.new<http.Header>(); h = Head{}; tmp byte[2048]
- st = _rstate_new(max_body, kind == _HEAD || kind == REQUEST, kind == REQUEST || rbuf != none)
- rc = MORE
- if raw.len > 0: rc = _rstate_step(&st, &raw, 0, max_body, kind, &hs, &h)
- while rc == MORE:
-  if raw.len >= st.need || st.need > st.cap_lim: fail badhttp
-  prev = raw.len
-  want = st.need - prev; want min= tmp.len
-  r = c.read_after_poll(tmp[..want], dl, ready)?
-  ready = 0
-  if r == 0:
-   if st.close_delim { rc = OK; break }
-   if rbuf != none && prev == 0 && st.interim == 0: fail eof
-   fail badhttp
-  raw.push(tmp[..r] as str)
-  rc = _rstate_step(&st, &raw, prev, max_body, kind, &hs, &h)
+pkg read_tcp(c *net.TcpStream, rbuf ?*str.Buf, max_body, kind, dl uint, ready uint = 0, raw_query bool = false) (str.Buf, vec.Vec<http.Header>, Head, bool)!net|badhttp|limit|eof uses alloc io net:
+ raw = if b = rbuf: b.take() else: str.buf_new()
+ hs = vec.new<http.Header>(); h = Head{}
+ st = _rstate_new(max_body, kind == _HEAD || kind == REQUEST, kind == REQUEST || rbuf != none, raw_query)
+ rc = if raw.len == 0: MORE else: _rstate_step(&st, &raw, 0, max_body, kind, &hs, &h)
+ if rc == MORE:
+  tmp byte[2048]
+  while rc == MORE:
+   if raw.len >= st.need || st.need > st.cap_lim: fail badhttp
+   prev = raw.len
+   want = st.need - prev; want min= tmp.len
+   r = c.read_after_poll(tmp[..want], dl, ready)?
+   ready = 0
+   if r == 0:
+    if st.close_delim { rc = OK; break }
+    if rbuf != none && prev == 0 && st.interim == 0: fail eof
+    fail badhttp
+   raw.push(tmp[..r] as str)
+   rc = _rstate_step(&st, &raw, prev, max_body, kind, &hs, &h)
  if rc == ELIMIT: fail limit
  rc == OK else badhttp
  _stream_finish(&raw, &st, rbuf)

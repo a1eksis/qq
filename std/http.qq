@@ -6,8 +6,8 @@
 import std/http_frame; import std/http_host; import std/http_wire; import std/map; import std/url
 import std/net; import std/str; import std/vec; import std/tls_net
 
-const _MAX_TO_MS = net.MAX_IO_TIMEOUT_MS
-const _INLINE = http_frame.INLINE
+const _MAX_TO_MS = net.MAX_IO_TIMEOUT_MS; const _INLINE = http_frame.INLINE
+const _HDR_XOR = 0x646f_7261_6e64_6f6d
 /// Default absolute budget (ms) to finish reading HTTP/1.1 headers over TLS.
 const DEFAULT_TLS_HEADER_TIMEOUT_MS = 10_000
 /// Default absolute budget (ms) to finish an HTTP/1.1 request/response over TLS.
@@ -33,7 +33,7 @@ _sip_round(v0,v1,v2,v3 *uint):
  *v0=a; *v1=b; *v2=c; *v3=d
 
 _hdr_hash(seed uint,k str) uint:
- k1=seed^0x646f_7261_6e64_6f6d
+ k1=seed^_HDR_XOR
  if k.len<=64 { buf byte[64]; for i..k.len { c=k[i]; buf[i]=if 'A'<=c<='Z': c+32 else: c }; return map.siphash13(seed,k1,buf[..k.len] as str) }
  v0=seed^0x736f_6d65_7073_6575; v1=k1^0x646f_7261_6e64_6f6d; v2=seed^0x6c79_6765_6e65_7261; v3=k1^0x7465_6462_7974_6573
  i=0; n=k.len
@@ -51,12 +51,12 @@ _index_headers(raw *str.Buf, hs *vec.Vec<Header>, buckets []uint, seed uint):
 
 _find_hdr(raw const *str.Buf, hs const *vec.Vec<Header>, buckets const []uint, seed uint, name str) ?str:
  if name.len == 0: return none
- s = raw.as_str(); i=buckets[_hdr_hash(seed,name)&63]
+ i=0; while i<name.len && !('A' <= name[i] <= 'Z'): i++
+ key=if i==name.len: map.siphash13(seed,seed^_HDR_XOR,name) else: _hdr_hash(seed,name)
+ s=raw.as_str(); i=buckets[key&63]
  while i>0:
-  h=(*hs)[i-1]
-  if h.name_len==name.len&&str.eq_ignore_ascii(s[h.name_off..h.name_off+h.name_len],name):
-   return s[h.val_off..h.val_off+h.val_len]
-  i=h.next
+  h=&(*hs)[i-1]; i=h.next
+  if h.name_len==name.len&&str.eq_ignore_ascii(s[h.name_off..h.name_off+h.name_len],name): return s[h.val_off..h.val_off+h.val_len]
  none
 
 _body(raw const *str.Buf, off, len uint) str:
@@ -83,7 +83,7 @@ Resp.close() uses alloc { raw.close(); headers.close(); for i..64: hdr_buckets[i
 
 /// Borrows the request method (e.g. `"GET"`).
 Req.method() str: _body(&raw, 0, method_len)
-/// Borrows the request target path.
+/// Borrows the request target, including any query string.
 Req.path() str: _body(&raw, path_off, path_len)
 /// Borrows the request body with any chunk framing removed.
 Req.body() str: _body(&raw, body_off, body_len)
@@ -159,10 +159,10 @@ Conn.write_raw(data str, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) uint!net us
 /// Releases the read buffer and closes the underlying TCP stream.
 Conn.close() uses io alloc { keep_alive = false; rbuf.close(); stream.close() }
 
-/// Reads the next HTTP/1.1 request from a persistent `Conn`, preserving pipelined bytes.
-/// Fails `eof` on clean peer close before a request, or `timeout` if idle before any byte arrives.
+/// Reads one request and preserves pipelined bytes. An idle timeout returns `timeout` and a clean peer close returns `eof`.
+/// Malformed query escapes return `badhttp` and end reuse by default. Use `raw_query=true` to check escapes in the handler and send a 400. Paths, Host and `%00` stay strict.
 Conn.read_req(max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS,
- read_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) Req!net|badhttp|limit|eof|timeout uses alloc io net:
+ read_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, raw_query bool = false) Req!net|badhttp|limit|eof|timeout uses alloc io net:
  if !is_open(): fail net
  1 <= read_timeout_ms <= _MAX_TO_MS else net
  ready = 0
@@ -173,7 +173,7 @@ Conn.read_req(max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS,
   ready = stream.poll_events(net.POLL_IN, rm)?
   if ready == 0: fail timeout
  dl = net.deadline_after(read_timeout_ms)?
- raw, hs, h, _ = http_frame.read_tcp(&stream, &rbuf, max_body, http_frame.REQUEST, dl, ready) !eof {
+ raw, hs, h, _ = http_frame.read_tcp(&stream, &rbuf, max_body, http_frame.REQUEST, dl, ready, raw_query) !eof {
   keep_alive = false; fail eof
  } !badhttp { keep_alive = false; fail badhttp } !limit {
   keep_alive = false; fail limit
@@ -182,10 +182,10 @@ Conn.read_req(max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS,
  if !req.should_keep_alive(): keep_alive = false
  req
 
-/// Reads one HTTP/1.1 request from a persistent `Conn` with explicit idle and read timeouts.
+/// Same as `Conn.read_req`, including its strict default for query escapes.
 read_req_keepalive(c *Conn, max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS,
- read_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) Req!net|badhttp|limit|eof|timeout uses alloc io net:
- c.read_req(max_body, idle_timeout_ms, read_timeout_ms)?
+ read_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, raw_query bool = false) Req!net|badhttp|limit|eof|timeout uses alloc io net:
+ c.read_req(max_body, idle_timeout_ms, read_timeout_ms, raw_query)?
 
 /// Writes an HTTP/1.1 response on `Conn`, honoring `keep` (`Connection: keep-alive` vs `close`).
 Conn.write_resp(status uint, ct, body str, keep bool,

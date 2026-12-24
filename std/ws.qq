@@ -42,46 +42,41 @@ reassembler(max_len uint = 16_777_216) Reassembler: Reassembler{=max_len buf=str
 /// Releases internal reassembly buffer storage.
 Reassembler.close() uses alloc { buf.close(); active = false; opcode = 0 }
 
+Reassembler._reset() { active = false; opcode = 0; buf.clear() }
+
 /// Feeds one decoded data frame (`OP_TEXT`, `OP_BIN`, or `OP_CONT`) into the reassembler.
 /// Control frames pass through without disturbing an in-progress fragmented message.
 /// Returns `some((opcode, message))` when a complete message finishes, or `none` while buffering fragments.
 Reassembler.push(fr const *Frame) ?(byte, str.Buf)!WsErr uses alloc:
  if fr.opcode >= 8: return none
- if fr.opcode == OP_CONT:
-  if !active: fail badframe
-  if fr.payload.len > max_len - buf.len { active = false; buf.clear(); fail toolarge }
-  buf.push(fr.payload.as_str())
-  if !fr.fin:
-   if opcode == OP_TEXT && !ws_wire.valid_utf8_prefix(buf.as_str()) { active = false; buf.clear(); fail badtext }
-   return none
-  op = opcode; active = false; opcode = 0
-  if op == OP_TEXT && !str.is_utf8(buf.as_str()) { buf.clear(); fail badtext }
-  out = buf.take(); return (op, out)
- if active: fail badframe
- if fr.payload.len > max_len: fail toolarge
- if fr.fin:
-  if fr.opcode == OP_TEXT && !str.is_utf8(fr.payload.as_str()): fail badtext
-  out = str.buf_with_cap(fr.payload.len); out.push(fr.payload.as_str())
-  return (fr.opcode, out)
- active = true; opcode = fr.opcode; buf.clear(); buf.push(fr.payload.as_str())
- if opcode == OP_TEXT && !ws_wire.valid_utf8_prefix(buf.as_str()) { active = false; buf.clear(); fail badtext }
- none
+ if (fr.opcode == OP_CONT) != active: fail badframe
+ if fr.payload.len > max_len - buf.len { _reset(); fail toolarge }
+ if !active:
+  if fr.fin:
+   if fr.opcode == OP_TEXT && !str.is_utf8(fr.payload.as_str()): fail badtext
+   out = str.buf_with_cap(fr.payload.len); out.push(fr.payload.as_str())
+   return (fr.opcode, out)
+  active = true; opcode = fr.opcode
+ prev = buf.len
+ buf.push(fr.payload.as_str())
+ if opcode == OP_TEXT && !ws_wire.valid_text(buf.as_str(), prev, fr.fin) { _reset(); fail badtext }
+ if !fr.fin: return none
+ op = opcode; active = false; opcode = 0
+ out = buf.take(); (op, out)
 
 /// Computes RFC 6455 §1.3 `Sec-WebSocket-Accept = Base64(SHA1(client_key + GUID))`.
 /// Appends nothing if `client_key` is not a valid 16-byte Base64 WebSocket key.
-accept_key(client_key str, out *str.Buf) uses alloc: ws_wire.accept_key(client_key, out)
-
-_valid_hdr_tok(s str) bool:
- for c in s { if c <= 0x20 || c >= 0x7f: return false }
- true
+accept_key(client_key str, out *str.Buf) uses alloc:
+ if ws_wire.valid_ws_key(client_key): ws_wire.append_accept(client_key, out)
 
 /// Builds an RFC 6455 §4.1 HTTP/1.1 client WebSocket Upgrade request into `out`.
-/// Rejects invalid RFC 9110 `host`, invalid `path`, or non-16-byte Base64 `key`.
+/// An empty path or a query alone gets a leading slash. Invalid hosts, resources or keys append nothing.
 client_handshake_req(host, path, key str, out *str.Buf) uses alloc:
- p = if path.len == 0: "/" else: path
- if !ws_wire.valid_ws_host(host) || !ws_wire.valid_ws_key(key) || p[0] != '/' || !_valid_hdr_tok(p): return
- out.reserve(128 + host.len + p.len + key.len)
- out.push("GET "); out.push(p); out.push(" HTTP/1.1\r\n")
+ if !ws_wire.valid_resource(host, path) || !ws_wire.valid_ws_key(key): return
+ out.reserve(128 + host.len + path.len + key.len)
+ out.push("GET ")
+ if path.len == 0 || path[0] == '?': out.push_byte('/')
+ out.push(path); out.push(" HTTP/1.1\r\n")
  out.push("Host: "); out.push(host); out.push("\r\n")
  out.push("Upgrade: websocket\r\nConnection: Upgrade\r\n")
  out.push("Sec-WebSocket-Key: "); out.push(key); out.push("\r\n")
@@ -95,14 +90,14 @@ server_handshake_resp(client_key str, out *str.Buf) uses alloc:
  out.push("HTTP/1.1 101 Switching Protocols\r\n")
  out.push("Upgrade: websocket\r\nConnection: Upgrade\r\n")
  out.push("Sec-WebSocket-Accept: ")
- ws_wire.accept_key(client_key, out)
+ ws_wire.append_accept(client_key, out)
  out.push("\r\n\r\n")
 
 /// Constant-time verification of a server `Sec-WebSocket-Accept` header value.
 verify_accept(client_key, server_accept str) bool uses alloc:
- if !ws_wire.valid_ws_key(client_key) || server_accept.len == 0: return false
- want = str.buf_with_cap(32)
- ws_wire.accept_key(client_key, &want)
+ if server_accept.len != 28 || !ws_wire.valid_ws_key(client_key): return false
+ want = str.buf_with_cap(28)
+ ws_wire.append_accept(client_key, &want)
  crypto.ct_eq_str(want.as_str(), server_accept)
 
 /// Fast in-place RFC 6455 §5.3 XOR masking (8 bytes/iter via LE u64 words).
@@ -281,6 +276,11 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  client_handshake_req("server.example.com", "/chat", key, &req)
  assert(str.starts_with(req.as_str(), "GET /chat HTTP/1.1\r\nHost: server.example.com\r\n"))
  assert(str.contains(req.as_str(), "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+ slash = str.buf_from("prefix")
+ query = str.buf_from("prefix")
+ client_handshake_req("[::1]:8080", "/?room=a%23b?c", key, &slash)
+ client_handshake_req("[::1]:8080", "?room=a%23b?c", key, &query)
+ assert(str.starts_with(slash, "prefixGET /?room=a%23b?c HTTP/1.1\r\n") && slash == query)
  resp = str.buf_new()
  server_handshake_resp(key, &resp)
  assert(str.starts_with(resp.as_str(), "HTTP/1.1 101 Switching Protocols\r\n"))
@@ -370,7 +370,7 @@ test "ws fragment UTF-8, Host/Key validation, and role masking":
   ob = str.buf_new(); client_handshake_req(bad_h, "/ws", key, &ob); assert(ob.len == 0)
  ok_h = str.buf_new(); client_handshake_req("[::1]:8080", "/ws", key, &ok_h); assert(ok_h.len > 0)
  // #77: accept_key, server_handshake_resp, and verify_accept validate Sec-WebSocket-Key.
- for bad_k in ["", "short", "not-base64-24-bytes!!!!!", "AAAAAAAAAAAAAAAAAAAAAA=A"]:
+ for bad_k in ["", "short", "not-base64-24-bytes!!!!!", "AAAAAAAAAAAAAAAAAAAAAA=A", "AAAAAAAAAAAAAAAAAAAAAB==", "AAAAAAAAAAAAAAAAAAAA_Q=="]:
   ka = str.buf_new(); accept_key(bad_k, &ka); assert(ka.len == 0)
   sr = str.buf_new(); server_handshake_resp(bad_k, &sr); assert(sr.len == 0)
   assert(!verify_accept(bad_k, ""))
@@ -402,3 +402,16 @@ test "ws fragment UTF-8, Host/Key validation, and role masking":
  got_bt = false; _ = rx.push(&dt2) !badtext { got_bt = true; none } !_: none
  got_bf = false; _ = rx.push(&dt2) !badframe { got_bf = true; none } !_: none
  assert(got_bt && got_bf)
+
+test "ws split text survives empty continuations and interleaved control frames":
+ text = "xé水🚀"
+ rx = reassembler(text.len)
+ ping = Frame{fin = true, opcode = OP_PING}
+ empty = Frame{opcode = OP_CONT}
+ for i..text.len:
+  part = Frame{opcode = (if i == 0: OP_TEXT else: OP_CONT), payload = str.buf_from(text[i..i + 1])}
+  assert(rx.push(&part)? == none)
+  assert(rx.push(&ping)? == none && rx.push(&empty)? == none)
+ end = Frame{fin = true, opcode = OP_CONT}
+ op, msg = rx.push(&end)? else trap()
+ assert(op == OP_TEXT && msg.as_str() == text)

@@ -2,9 +2,10 @@
 /// Zero `trust`, zero `uses mem`.
 
 import std/bytes
-import std/crypto
+import std/encoding
 import std/http_host
 import std/str
+import std/url
 
 const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -47,33 +48,46 @@ pkg sha1(msg str, out []byte):
  _sha1_block(h[..], blk[..] as str)
  for j..5: bytes.write_u32_be(out, j * 4, h[j] as uint)
 
-pkg valid_ws_key(s str) bool uses alloc:
- if s.len != 24: return false
- d = str.buf_new(); crypto.b64_decode(s, &d) && d.len == 16
+// A 16-byte nonce encodes to 21 sextets, two remaining bits and two padding characters.
+pkg valid_ws_key(s str) bool:
+ if s.len != 24 || s[22] != '=' || s[23] != '=' || !(s[21] in 'A', 'Q', 'g', 'w'): return false
+ for i..21:
+  c = s[i]
+  if !('a' <= (c | 32) <= 'z' || str.is_digit(c) || c in '+', '/'): return false
+ true
 
-pkg valid_ws_host(s str) bool: http_host.valid(s)
+pkg valid_resource(host, path str) bool:
+ if !http_host.valid(host): return false
+ if path.len == 0: return true
+ if path[0] == '?': return url.valid_target_chars(path)
+ path[0] == '/' && http_host.valid_target("GET", path)
 
-pkg valid_utf8_prefix(s str) bool:
- if s.len == 0: return true
- k = s.len; back uint = 0
- while k > 0 && back < 3 && (s[k - 1] & 0xc0) == 0x80 { k--; back++ }
- if k > 0 && s[k - 1] >= 0x80:
-  lead = s[k - 1]
-  need uint = if lead >= 0xc2 && lead <= 0xdf: 2 elif lead >= 0xe0 && lead <= 0xef: 3 elif lead >= 0xf0 && lead <= 0xf4: 4 else: 0
+// Only the last code point of the previous fragment can be incomplete.
+_tail(s str, end uint) uint:
+ if end == 0 || s[end - 1] < 0x80: return end
+ k = end - 1
+ while k > 0 && end - k < 4 && (s[k] & 0xc0) == 0x80: k--
+ k
+
+pkg valid_text(msg str, prev uint, fin bool) bool:
+ s = msg[_tail(msg, prev)..]
+ if fin: return str.is_utf8(s)
+ k = _tail(s, s.len)
+ if k < s.len:
+  lead = s[k]
+  need = if 0xc2 <= lead <= 0xdf: 2 elif 0xe0 <= lead <= 0xef: 3 elif 0xf0 <= lead <= 0xf4: 4 else: 0
   if need == 0: return false
-  have = s.len - (k - 1)
-  if have < need:
-   if have >= 2:
-    b1 = s[k]
+  if s.len - k < need:
+   if s.len - k >= 2:
+    b1 = s[k + 1]
     if (lead == 0xe0 && b1 < 0xa0) || (lead == 0xed && b1 >= 0xa0) || (lead == 0xf0 && b1 < 0x90) || (lead == 0xf4 && b1 >= 0x90): return false
-   return str.is_utf8(s[..k - 1])
+   return str.is_utf8(s[..k])
  str.is_utf8(s)
 
-pkg accept_key(client_key str, out *str.Buf) uses alloc:
- if !valid_ws_key(client_key): return
- comb = str.buf_with_cap(client_key.len + _WS_GUID.len)
- comb.push(client_key); comb.push(_WS_GUID)
- dig byte[20]
- sha1(comb.as_str(), dig[..])
- b64 = crypto.b64_encode_str(dig[..] as str)
- out.push(b64.as_str())
+// The caller has checked the 24-byte Base64 key.
+pkg append_accept(client_key str, out *str.Buf) uses alloc:
+ comb byte[60]; dig byte[20]
+ _ = bytes.copy_slice(comb, client_key)
+ _ = bytes.copy_slice(comb[24..], _WS_GUID)
+ sha1(comb[..] as str, dig[..])
+ encoding.b64_encode_into(dig[..] as str, out)

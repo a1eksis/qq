@@ -74,11 +74,13 @@ struct _Local:
 
 _by_off(a,b _Local) int: (a.off as int)-(b.off as int)
 
-/// Accept only regular files and directories, including archives with Unix modes.
+/// Accept only regular files and directories, including Unix and Windows attributes.
 _kind(h str,dir bool)!unsafe:
  attrs=bytes.read_u32_le(h,38)
  if (attrs&8)!=0||((attrs&16)!=0&&!dir): fail unsafe
- if h[5]==3||h[5]==19:
+ if h[5] in 0,3,10,14,16,19:
+  // Reject Windows device (0x40) and NTFS reparse point (0x400) flags.
+  if (attrs&0x0440)!=0: fail unsafe
   kind=(attrs>>28)&15
   if kind!=0&&kind!=(if dir: 4 else: 8): fail unsafe
 
@@ -293,7 +295,14 @@ test "ZIP32 rejects unsafe names, special files, mismatched headers and bad CRC"
  raw[6]|=1; raw[cd+8]|=1; assert(_error(raw.as_str(),1,4)==1)
  raw[6]^=1; raw[cd+8]^=1
  raw[cd+5]=3; raw[cd+41]=0xa0; assert(_error(raw.as_str(),1,4)==2)
- raw[cd+41]=0
+ // Reject NTFS reparse points, Windows devices, and Unix symlinks smuggled under DOS/NTFS/VFAT/BeOS.
+ for os in [0,10,14,16]:
+  raw[cd+5]=os as byte; raw[cd+41]=0xa0; assert(_error(raw.as_str(),1,4)==2)
+  raw[cd+41]=0; bytes.write_u16_le(raw[..],cd+38,0x0400); assert(_error(raw.as_str(),1,4)==2)
+  bytes.write_u16_le(raw[..],cd+38,0x0040); assert(_error(raw.as_str(),1,4)==2)
+  bytes.write_u16_le(raw[..],cd+38,0x0020); a_win=parse_str(raw.as_str(),1,4)?; assert(a_win.len()==1)
+  bytes.write_u16_le(raw[..],cd+38,0)
+ raw[cd+5]=0; raw[cd+41]=0
  raw[cd+46]='/'; raw[30]='/'; assert(_error(raw.as_str(),1,4)==2)
 
 test "ZIP32 requires UTF-8 flag for non-ASCII names":

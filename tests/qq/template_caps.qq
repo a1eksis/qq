@@ -1,3 +1,4 @@
+import std/str
 import std/template
 
 struct _Limited: src str, bytes,ops,off,line,col uint
@@ -44,3 +45,14 @@ test "template compile caps allow exact boundaries and zero-instruction comments
   t=template.compile(c.src,&err,c.bytes,c.ops)?
   assert(err.is_ok()&&err.reason_str()=="")
   out=t.render_text(&ctx)?; assert(out.as_str()==c.want)
+
+test "template if and for share the 32 block limit":
+ err=template.error_new()
+ for tag in ["{% if x %}","{% for y in ys %}"]:
+  src=str.repeat("{% if x %}",31); src.push(tag); src.push("\n  ")
+  start=src.len; ends=str.repeat("{% end %}",32); src.push(ends.as_str())
+  _=template.compile(src.as_str(),&err)?
+  src.truncate(start); src.push(tag); src.push("{% end %}"); src.push(ends.as_str())
+  failed=false; _=template.compile(src.as_str(),&err) !bad_tmpl { failed=true }
+  assert(failed&&err.kind==template.ErrorKind.limit)
+  assert(err.line==2&&err.col==3&&err.offset==start&&err.end_offset==start)

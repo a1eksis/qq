@@ -132,7 +132,7 @@ compile(src str,err ?*Error = none,max_bytes uint=DEFAULT_MAX_SOURCE,max_ops uin
  if src.len>max_bytes:
   _set_limit(err,0,1,1,"template source size limit exceeded"); fail bad_tmpl
  ops=vec.with_cap<_Op>(if max_ops<16: max_ops else: 16); pool=str.buf_with_cap(src.len)
- stack _Frame[32]; sp=0; i=0; n=src.len; trim_next=false
+ stack _Frame[_MAX_DEPTH]; sp=0; i=0; n=src.len; trim_next=false
  spos=0; sln=1; scol=1
  while i < n:
   ls=i
@@ -173,10 +173,11 @@ compile(src str,err ?*Error = none,max_bytes uint=DEFAULT_MAX_SOURCE,max_ops uin
    ops.push(_Op{kind=if raw: _OpKind.raw_var else: _OpKind.var_ a=ko b=kl line=tln col=tcol off=tag_off})
    continue
   kw,rest=tc.split_word(body); first=kw=="if"
+  if sp>=_MAX_DEPTH&&(first||kw=="for"):
+   _set_limit(err,tag_off,tln,tcol,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl
   if first||kw=="elif":
    idx=ops.len
    if first:
-    if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,tln,tcol,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
     stack[sp]=_Frame{head_op=idx prev_br=idx}; sp++
    else:
     if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else { _set_syn(err,src,tag_off,tln,tcol,"unexpected '{% elif %}' outside open '{% if %}' block"); fail bad_tmpl }
@@ -195,7 +196,6 @@ compile(src str,err ?*Error = none,max_bytes uint=DEFAULT_MAX_SOURCE,max_ops uin
    ops.push(_Op{kind=if stack[sp - 1].is_for: _OpKind.for_else else: _OpKind.else_ a=stack[sp - 1].head_op line=tln col=tcol off=tag_off})
    stack[sp - 1].prev_br=idx; stack[sp - 1].has_else=true
   elif kw=="for":
-   if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,tln,tcol,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
    vname,r1=tc.split_word(rest); in_kw,lname=tc.split_word(r1)
    if vname=="loop" { _set_syn(err,src,tag_off,tln,tcol,"'loop' is reserved and cannot be used as a loop variable"); fail bad_tmpl }
    if !tc.valid_ident(vname)||in_kw!="in" { _set_syn(err,src,tag_off,tln,tcol,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
@@ -313,7 +313,7 @@ Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error)!bad_tmpl uses al
  saved=out.len; hc=template_html.ctx_new(); tmp=str.buf_new()
  if html&&saved > 0: hc.feed(out.as_str())
  source=_pool.as_str()
- loops _Loop[32]; ldepth=0; branch_taken bool[32]; bdepth=0
+ loops _Loop[_MAX_DEPTH]; ldepth=0; branch_taken bool[_MAX_DEPTH]; bdepth=0
  pc=0; steps=0; nops=_ops.len
  while pc < nops:
   op=_ops[pc]; steps++

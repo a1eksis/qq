@@ -132,7 +132,7 @@ impl Checker<'_> {
                 }
                 tt
             }
-            Expr::StructLit { ty, fields } => self.check_struct_lit(arena, ctx, ty.as_ref(), fields, expected, id),
+            Expr::StructLit { ty, fields } => self.check_struct_lit(arena, ctx, ty.as_ref(), fields, (expected, mode == MODE_STMT), id),
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
                 let p = IfParts { cond_bind, cond: *cond, then_body, elifs, else_body };
                 let r = self.check_if(arena, ctx, &p, expected, None);

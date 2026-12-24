@@ -63,6 +63,11 @@ def check(qq, qqc, wd):
         src.write_text("struct R: n uint\nf() R: {n=7}\n")
         result = run(*preview, exe=exe)
         assert result["ok"] and not result.get("edits"), result
+        src.write_text("f():\n {\n  g=1\n  assert(g==1)\n }\n _={g=1}\n")
+        result = run(*preview, status=1, exe=exe)
+        scope, value = result["errors"][0], result["errors"][-1]
+        assert (scope["code"], scope["line"], scope["col"]) == ("E116", 2, 2) and "if true {" in scope["msg"], result
+        assert (value["code"], value["line"]) == ("E116", 6) and "if true {" not in value["msg"] and not result.get("edits"), result
         src.write_text("f() uint: a=1; a+2\ng() uint: b=1; b+3\n")
         result = run(*preview, status=1, exe=exe)
         assert [(e["code"], e["line"]) for e in result["errors"]] == [("E017", 1), ("E017", 2)], result

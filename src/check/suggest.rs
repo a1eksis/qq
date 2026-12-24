@@ -61,6 +61,13 @@ impl<'a> Choice<'a> {
 }
 
 impl Checker<'_> {
+    // A binding in a bare block parses as a named field. Explain it before any unresolved uses.
+    pub(super) fn scope_error(&mut self, span: Span, fields: &[LitField]) -> bool {
+        if !fields.iter().any(|f| f.name.is_some()) { return false; }
+        self.diags.error("E116", span, "bare `{ ... }` is a struct literal. Use `if true { ... }` for a local scope");
+        true
+    }
+
     // Void calls separated by statement boundaries cannot be record fields.
     pub(super) fn if_block_error(&mut self, arena: &Arena, id: ExprId, fields: &[LitField]) -> bool {
         let span = arena.get_expr(id).1;

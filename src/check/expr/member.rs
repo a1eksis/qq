@@ -84,7 +84,7 @@ impl Checker<'_> {
         self.failed_projection(ctx, bt)
     }
 
-    pub(super) fn check_struct_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, ty: Option<&TypeExpr>, fields: &[LitField], expected: Option<TyId>, id: ExprId) -> TyId {
+    pub(super) fn check_struct_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, ty: Option<&TypeExpr>, fields: &[LitField], (expected, stmt): (Option<TyId>, bool), id: ExprId) -> TyId {
         let span = arena.get_expr(id).1;
         if matches!(ty, Some(TypeExpr::Tuple(v)) if v.is_empty()) {
             return self.check_tuple_lit(arena, ctx, fields, expected, span);
@@ -94,11 +94,13 @@ impl Checker<'_> {
             None => self.unwrap_exp(expected).unwrap_or(self.types.error),
         };
         let Some((sid, false)) = self.types.source_record(st) else {
+            let untyped = ty.is_none() && expected.is_none();
+            let scope = ctx.report && untyped && stmt && self.scope_error(span, fields);
             // Keep checking field values without reporting a missing context at every nested literal.
             let before = self.diags.items.len();
             for lf in fields { self.check_expr(arena, ctx, lf.value, Some(self.types.error)); }
-            if ctx.report && (st != self.types.error || (ty.is_none() && expected.is_none())) {
-                if ty.is_none() && expected.is_none() && before == self.diags.items.len() && self.if_block_error(arena, id, fields) {
+            if ctx.report && !scope && (st != self.types.error || untyped) {
+                if untyped && before == self.diags.items.len() && self.if_block_error(arena, id, fields) {
                     return self.types.error;
                 }
                 self.diags.error("E116", span, "struct literal requires a struct type");

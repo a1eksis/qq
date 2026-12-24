@@ -3,7 +3,7 @@
 /// Checks CRLF and enforces `max_body`. HTTP bodies reject duplicate or conflicting length and transfer fields.
 /// A successful CONNECT ignores those fields and switches to a tunnel after the response head.
 /// Convenience I/O has a 30-second budget. Timeout variants bound each complete operation.
-import std/http_frame; import std/http_host; import std/http_wire; import std/url
+import std/http_frame; import std/http_host; import std/http_wire; import std/map; import std/url
 import std/net; import std/str; import std/vec; import std/tls_net
 
 const _MAX_TO_MS = net.MAX_IO_TIMEOUT_MS
@@ -17,23 +17,37 @@ type TlsDialErr = net|badhttp|limit|eof|badtls|badrec|badtag|badcert|badfin|badl
 type TlsWriteErr = net|badhttp|badlen|seqovf|closed
 
 /// Byte-offset header span into an owning `Resp.raw` or `Req.raw` buffer.
-struct Header: name_off, name_len, val_off, val_len uint
+struct Header: name_off, name_len, val_off, val_len, next uint
 /// Parsed HTTP/1.1 response owning `raw` and `headers`.
-struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, is_head, is_tunnel bool
+struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, is_head, is_tunnel bool, hdr_buckets uint[64], hdr_seed uint
 /// Parsed HTTP/1.1 request owning `raw` and `headers`.
-struct Req: method_len, path_off, path_len uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
+struct Req: method_len, path_off, path_len uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, hdr_buckets uint[64], hdr_seed uint
 /// Owned HTTP/1.1 TCP listening socket wrapper.
 struct Server: ln net.TcpListener
 /// Persistent buffered HTTP/1.1 TCP connection preserving pipelined/leftover bytes across requests.
 struct Conn: stream net.TcpStream, rbuf str.Buf, keep_alive bool
 
-_find_hdr(raw const *str.Buf, hs const *vec.Vec<Header>, name str) ?str:
+_hdr_hash(seed uint,k str) uint:
+ h=seed^0x9e37_79b9_7f4a_7c15
+ for c in k:
+  x=if 'A'<=c<='Z': (c+32) as uint else: c as uint
+  h=(h^x)*0x1000_0000_01b3
+ h
+
+_index_headers(raw *str.Buf, hs *vec.Vec<Header>, buckets []uint, seed uint):
+ i=hs.len; s=raw.as_str()
+ while i>0:
+  i--; h=&(*hs)[i]; key=s[h.name_off..h.name_off+h.name_len]; slot=_hdr_hash(seed,key)&63
+  h.next=buckets[slot]; buckets[slot]=i+1
+
+_find_hdr(raw const *str.Buf, hs const *vec.Vec<Header>, buckets const []uint, seed uint, name str) ?str:
  if name.len == 0: return none
- s = raw.as_str(); n0 = name[0] | 32
- for h in hs:
-  if h.name_len != name.len || (s[h.name_off] | 32) != n0: continue
-  if str.eq_ignore_ascii(s[h.name_off..h.name_off + h.name_len], name):
-   return s[h.val_off..h.val_off + h.val_len]
+ s = raw.as_str(); i=buckets[_hdr_hash(seed,name)&63]
+ while i>0:
+  h=(*hs)[i-1]
+  if h.name_len==name.len&&str.eq_ignore_ascii(s[h.name_off..h.name_off+h.name_len],name):
+   return s[h.val_off..h.val_off+h.val_len]
+  i=h.next
  none
 
 _body(raw const *str.Buf, off, len uint) str:
@@ -48,7 +62,7 @@ Resp.into_body() str.Buf uses alloc:
  if status == 101 || is_tunnel || body_len == 0 { close(); return str.buf_new() }
  http_frame.shift_buf(&raw, body_off, body_len); out = raw.take(); close(); out
 /// Borrows the first response header value matching `name`, ignoring case.
-Resp.header(name str) ?str: _find_hdr(&raw, &headers, name)
+Resp.header(name str) ?str: _find_hdr(&raw, &headers, hdr_buckets[..], hdr_seed, name)
 /// Reports whether this response allows reusing the connection under RFC 9112 §9.3.
 Resp.should_keep_alive() bool: !is_tunnel && http_host.eval_keep_alive(&raw, &headers, false, status, is_head)
 /// Returns the byte length consumed by the HTTP/1.1 response head (status line, headers, and CRLF).
@@ -56,7 +70,7 @@ Resp.head_len() uint: body_off
 /// Returns bytes after a 101 or successful CONNECT. On a persistent Conn, use read_raw instead.
 Resp.upgrade_bytes() str: if status == 101 || is_tunnel: _body(&raw, body_off, body_len) else: ""
 /// Releases the response buffer and invalidates body and header views.
-Resp.close() uses alloc { raw.close(); headers.close(); body_off = 0; body_len = 0; is_head = false; is_tunnel = false }
+Resp.close() uses alloc { raw.close(); headers.close(); for i..64: hdr_buckets[i] = 0; hdr_seed = 0; body_off = 0; body_len = 0; is_head = false; is_tunnel = false }
 
 /// Borrows the request method (e.g. `"GET"`).
 Req.method() str: _body(&raw, 0, method_len)
@@ -65,22 +79,26 @@ Req.path() str: _body(&raw, path_off, path_len)
 /// Borrows the request body with any chunk framing removed.
 Req.body() str: _body(&raw, body_off, body_len)
 /// Borrows the first request header value matching `name`, ignoring case.
-Req.header(name str) ?str: _find_hdr(&raw, &headers, name)
+Req.header(name str) ?str: _find_hdr(&raw, &headers, hdr_buckets[..], hdr_seed, name)
 /// Reports whether this request allows keeping the connection alive under RFC 9112 §9.3.
 Req.should_keep_alive() bool: http_host.eval_keep_alive(&raw, &headers, true)
 /// Releases request storage, invalidating method, path, header and body views.
 Req.close() uses alloc:
- raw.close(); headers.close(); method_len = 0; path_off = 0; path_len = 0; body_off = 0; body_len = 0
+ raw.close(); headers.close()
+ for i..64: hdr_buckets[i] = 0
+ hdr_seed = 0; method_len = 0; path_off = 0; path_len = 0; body_off = 0; body_len = 0
 
 /// Reports whether a parsed request asks to keep the TCP connection open (RFC 9112 §9.3).
 /// HTTP/1.1 defaults to keep-alive unless `Connection: close` is present. HTTP/1.0 defaults to close.
 should_keep_alive(req const *Req) bool: http_host.eval_keep_alive(&req.raw, &req.headers, true)
 
 _response(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head, is_head bool = false) Resp uses alloc:
- Resp{status = h.status, body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs, =is_head, is_tunnel = h.tunnel}
+ seed=map.mix_seed("http.header"); buckets uint[64]; _index_headers(&raw,&hs,buckets[..],seed)
+ Resp{status = h.status, body_off = h.boff, body_len = raw.len - h.boff, hdr_buckets=buckets, hdr_seed=seed, =raw, headers = hs, =is_head, is_tunnel = h.tunnel}
 _request(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head) Req uses alloc:
+ seed=map.mix_seed("http.header"); buckets uint[64]; _index_headers(&raw,&hs,buckets[..],seed)
  Req{method_len = h.sp1, path_off = h.sp1 + 1, path_len = h.sp2 - h.sp1 - 1,
-  body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs}
+  body_off = h.boff, body_len = raw.len - h.boff, hdr_buckets=buckets, hdr_seed=seed, =raw, headers = hs}
 /// Parses an HTTP/1.1 response. Takes ownership of `raw` and closes it on error.
 /// Set `is_head` for HEAD or `is_connect` for CONNECT. Retrieve coalesced tunnel bytes with `upgrade_bytes`.
 parse_resp_buf(raw str.Buf, max_body uint, is_head bool = false, is_connect bool = false) Resp!badhttp|limit uses alloc:

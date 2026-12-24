@@ -5,6 +5,7 @@
 /// Compilation is strict about template syntax. Rendering has no strict missing-variable mode, so callers must enforce required keys themselves.
 
 import std/str
+import std/map
 import std/template_compile as tc
 import std/template_html
 import std/vec
@@ -41,29 +42,34 @@ escape_html_into(s str,out *Buf) uses alloc: template_html.escape_html_into(s,ou
 escape_html(s str) Buf uses alloc { out=str.buf_with_cap(s.len); escape_html_into(s,&out); out }
 
 enum _VKind: vstr,vint,vbool,vlist
-struct _Var: koff,klen uint,kind _VKind,a,b,tail uint
+struct _Var: koff,klen uint,kind _VKind,a,b,tail,next uint
 struct _Item: voff,vlen,fhead,next uint
 // Each value immediately follows its key in the pool.
 struct _Field: koff,klen,vlen,next uint
 
 /// Template rendering context storing strings, integers, booleans, string lists, and row lists.
-struct Ctx: _pool Buf,_vars Vec<_Var>,_items Vec<_Item>,_fields Vec<_Field>,_max_output ?uint
+struct Ctx: _pool Buf,_vars Vec<_Var>,_var_heads map.U64Map,_var_seed uint,_items Vec<_Item>,_fields Vec<_Field>,_max_output ?uint
 
 /// Creates an empty template rendering context.
-ctx_new() Ctx: Ctx{_vars=vec.new<_Var>() _items=vec.new<_Item>() _fields=vec.new<_Field>()}
+ctx_new() Ctx: Ctx{_vars=vec.new<_Var>() _var_heads=map.u64_new() _var_seed=map.mix_seed("template") _items=vec.new<_Item>() _fields=vec.new<_Field>()}
+
+_var_hash(seed uint,k str) uint: map.siphash13(seed,seed^0x646f_7261_6e64_6f6d,k)|1
 
 Ctx._find_var(k str) ?uint:
- ps=_pool.as_str()
- for i.._vars.len:
-  v=_vars[i]
-  if v.klen==k.len&&(v.klen==0||ps[v.koff..v.koff+v.klen]==k): return i
+ ps=_pool.as_str(); i=_var_heads.get(_var_hash(_var_seed,k)) ?? 0
+ while i!=0:
+  v=_vars[i-1]
+  if v.klen==k.len&&(v.klen==0||ps[v.koff..v.koff+v.klen]==k): return i-1
+  i=v.next
  none
 
 Ctx._entry(k str) *_Var uses alloc:
  if i=_find_var(k): return &_vars[i]
  ko,kl=_intern(&_pool,k)
- _vars.push(_Var{koff=ko klen=kl})
- &_vars[_vars.len - 1]
+ h=_var_hash(_var_seed,k); next=_var_heads.get(h) ?? 0
+ _vars.push(_Var{koff=ko klen=kl next=next})
+ i=_vars.len - 1; _var_heads.set(h,i+1)
+ &_vars[i]
 
 Ctx._set(k str,kind _VKind,a,b uint) uses alloc { v=_entry(k); v.kind=kind; v.a=a; v.b=b; v.tail=0 }
 /// Sets a string variable `k` in `Ctx`.

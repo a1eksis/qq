@@ -104,25 +104,6 @@ impl State {
 impl Checker<'_> {
     pub(super) fn copied_row(&self, ty: TyId) -> bool { ty == self.types.str_ || self.flat_record(ty, true) }
 
-    // A flat string record cannot borrow the address of a cursor's scalar fields.
-    pub(super) fn cursor_record(&self, sum: &SafetySummaries, recv: ExprId, func: FnId) -> bool {
-        let i = func.0 as usize;
-        let f = &self.fns[i];
-        if sum.fn_ret_borrows[i] != 1 || sum.fn_ret_arena[i] != 0
-            || !f.params.is_empty() || f.ret == NO_TY || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0 {
-            return false;
-        }
-        if !sum.scalar_receiver(func) {
-            let Some((fid, _, reqs, ens, body)) = self.fn_bodies.get(i) else { return false };
-            if *fid != func || body.is_empty() || !reqs.is_empty() || !ens.is_empty()
-                || f.has_trust || f.has_arena_trust || sum.fn_mutates_param[i] != 0
-                || !Self::preserves_storage(sum, i) { return false; }
-        }
-        let result = self.types.unwrap_opt(f.ret).unwrap_or(f.ret);
-        [self.expr_ty[recv.0 as usize], result].into_iter().all(|ty|
-            self.cursor_row(ty) && !sum.is_owning_ty(&self.types, ty))
-    }
-
     pub(super) fn has_indexed_views(&self, sid: StructId) -> bool {
         self.types.structs[sid.0 as usize].fields.iter().any(|f| {
             f.ty != NO_TY && self.vec_buf_elem(f.ty).is_some_and(|(_, _, elem)| {

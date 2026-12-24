@@ -3,11 +3,61 @@ use super::*;
 
 impl Checker<'_> {
     pub(in super::super) fn cursor_row(&self, elem: TyId) -> bool {
-        self.flat_fields(elem, true, true).is_some()
+        self.cursor_fields(elem).is_some()
+    }
+
+    pub(in super::super) fn cursor_record(&self, sum: &SafetySummaries, recv: ExprId, func: FnId) -> bool {
+        let Ty::Struct(sid) = *self.types.get(self.expr_ty[recv.0 as usize]) else { return false };
+        self.cursor_record_struct(sum, sid, func)
+    }
+
+    pub(in super::super) fn cursor_record_self(&self, sum: &SafetySummaries, func: FnId) -> bool {
+        let Some(sid) = self.fns[func.0 as usize].recv else { return false };
+        self.cursor_record_struct(sum, sid, func)
+    }
+
+    fn cursor_record_struct(&self, sum: &SafetySummaries, recv_sid: StructId, func: FnId) -> bool {
+        let i = func.0 as usize;
+        let f = &self.fns[i];
+        if sum.fn_ret_borrows[i] != 1 || sum.fn_ret_arena[i] != 0
+            || f.ret == NO_TY || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0
+            || !f.params.iter().all(|(_, ty, _)| self.numeric_element(*ty, false)) {
+            return false;
+        }
+        if !sum.scalar_receiver(func) {
+            let Some((fid, _, reqs, ens, body)) = self.fn_bodies.get(i) else { return false };
+            if *fid != func || body.is_empty() || !reqs.is_empty() || !ens.is_empty()
+                || f.has_trust || f.has_arena_trust || sum.fn_mutates_param[i] != 0
+                || !Self::preserves_storage(sum, i) { return false; }
+        }
+        let result = self.types.unwrap_opt(f.ret).unwrap_or(f.ret);
+        self.cursor_struct_fields(recv_sid).is_some() && !sum.owning[recv_sid.0 as usize]
+            && self.cursor_row(result) && !sum.is_owning_ty(&self.types, result)
     }
 
     pub(super) fn flat_record(&self, elem: TyId, strings: bool) -> bool {
         self.flat_fields(elem, strings, !strings).is_some()
+    }
+
+    fn cursor_fields(&self, elem: TyId) -> Option<usize> {
+        if elem == NO_TY { return None; }
+        let Ty::Struct(sid) = *self.types.get(elem) else { return None };
+        self.cursor_struct_fields(sid)
+    }
+
+    fn cursor_struct_fields(&self, sid: StructId) -> Option<usize> {
+        let mut count = 0;
+        for f in &self.types.structs[sid.0 as usize].fields {
+            if f.ty == NO_TY { return None; }
+            match self.types.get(f.ty) {
+                Ty::Int { .. } | Ty::Bool | Ty::Float { .. } => {}
+                Ty::Str => count += 1,
+                Ty::Slice { is_const: true, inner } if *inner == self.types.u8_ => count += 1,
+                Ty::Enum(e) if !self.types.enums[e.0 as usize].is_tagged => {}
+                _ => return None,
+            }
+        }
+        Some(count)
     }
 
     // Count the strings while ruling out fields with inline or mutable storage.

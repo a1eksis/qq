@@ -220,11 +220,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
  state_bind_ref(st, vid, is_esc, is_pa, o)
  if o.b.len>0 && vty!=NO && ((sm.tys[vty].kind in K_PTR,K_SLICE,K_IFACE,K_CLOSURE) || safety_pointee.is_wrapper_target(sm,vty)):
   safety_pointee.mark_inherited(sc,st,val,o.b.len)
- if o.a.len==0:
-  if o.b.len>0: safety_field.bind_storage(sc,st,vid,val)
-  for i..o.b.len { f=safety_field.borrow(sc,st,val,o.b[i]); if f>0: st.borrows[st.borrows.len-o.b.len+i].field=f }
- else:
-  for i..o.b.len: if safety_field.borrow(sc,st,val,o.b[i])==safety_cursor.VIEW: st.borrows[st.borrows.len-o.b.len+i].field=safety_cursor.VIEW
+ safety_field_return.bind_edges(sc,st,vid,val,o)
 
 state_add_borrow(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.borrows, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
 state_add_borrow_inh(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if merge_edge(&st.borrows, BEdge{src=vid own=own inherited=true}) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
@@ -325,9 +321,9 @@ emit_e130(sc *SCtx, key, fi, ln, col uint, msg str, mutation SourceLoc, view uin
  err_fix_at(sc.sm.ctx,"E130",fi,ln,col,msg,FX_NONE,0,"",mutation=mutation,binding=site)
 emit_e132(sc *SCtx, key, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e132, key) { err_code(sc.sm.ctx, "E132", fi, ln, col, msg) } }
 
-invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false,index uint=0,slice_id uint=NO) uses alloc mem io:
+invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false,index uint=0,slice_id uint=NO,field uint=0) uses alloc mem io:
  if st.intra_e.len > 0 && skip != NO && skip != own: safety_intra.invalidate_off(st, own, NO, 0, NO, false, SourceLoc{fi ln col})
- _invalidate_field(sc,st,own,skip,key,fi,ln,col,0,implicit,index,slice_id=slice_id)
+ _invalidate_field(sc,st,own,skip,key,fi,ln,col,field,implicit,index,slice_id=slice_id)
 
 _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false,index uint=0,via uint=NO,guard_vid uint=NO,slice_id uint=NO) uses alloc mem io:
  safety_field.forget_storage(st,own)

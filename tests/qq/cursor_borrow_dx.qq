@@ -1,9 +1,12 @@
-/// Regression tests for F-098 (cursor view survival across casts/user cursors)
+/// Regression tests for F-098 / F-100 / F-106 (cursor view survival across casts,
+/// read-only helpers, self calls, struct/tuple returns, bytes.Reader, and fs.DirList)
 /// and F-099 (std/bytes push_u*_le/be + take_str, std/crypto zero-mem SHA-256).
 import std/bytes
 import std/crypto
 import std/encoding
+import std/fs
 import std/str
+import std/vec
 
 struct StrReader:
  src str
@@ -102,3 +105,127 @@ test "F-099 bytes push_u*_le/be and zero-mem crypto sha256_bytes/sha256_into/fin
  assert(encoding.hex_encode(d2[..] as str).as_str() == want_abc)
  assert(encoding.hex_encode(d3[..] as str).as_str() == want_abc)
  assert(encoding.hex_encode(d0[..] as str).as_str() == want_empty)
+
+struct ByteCursor:
+ src const []byte
+ pos uint
+
+struct PairRec:
+ a str
+ b str
+
+ByteCursor.remaining() uint:
+ if pos <= src.len: src.len - pos else: 0
+
+ByteCursor.take(n uint) const []byte!short:
+ if n > remaining(): fail short
+ out = src[pos..pos+n]
+ pos += n
+ out
+
+ByteCursor.take_str(n uint) str!short:
+ if n > remaining(): fail short
+ out = src[pos..pos+n]
+ pos += n
+ out as str
+
+ByteCursor.take_str_via(n uint) str!short: take(n)? as str
+
+ByteCursor.read_two() bool!short:
+ a = take_str(2)?
+ b = self.take_str_via(2)?
+ a == "AB" && b == "CD"
+
+ByteCursor.next_rec() ?PairRec!short:
+ if pos >= src.len: return none
+ a = take_str_via(2)?
+ b = take_str_via(2)?
+ PairRec{=a =b}
+
+ByteCursor.read_pair() (str, str)!short:
+ a = take_str_via(2)?
+ b = take_str_via(2)?
+ (a, b)
+
+ByteCursor.two_recs() bool!short:
+ r1 = next_rec()?
+ r2 = next_rec()?
+ if x = r1:
+  if y = r2: return x.a == "AB" && x.b == "CD" && y.a == "EF" && y.b == "GH"
+ false
+
+_parse_one_rec(raw const []byte) ?PairRec!short:
+ cur = ByteCursor{src=raw pos=0}
+ cur.next_rec()?
+
+struct BufCursor:
+ b str.Buf
+ pos uint
+
+BufCursor.take_str(n uint) str!short:
+ if pos > b.len || n > b.len - pos: fail short
+ out = b.as_str()[pos..pos+n]
+ pos += n
+ out
+
+BufCursor.next_rec() ?PairRec!short:
+ if pos >= b.len: return none
+ a = take_str(2)?
+ c = take_str(2)?
+ PairRec{a=a b=c}
+
+test "F-100 bytes.Reader.take_str consecutive calls and loop-scoped reader":
+ r = bytes.reader("ABCD\x00\x05EF")
+ a = r.take_str(2) !short: { assert(false); return }
+ b = r.take_str(2) !short: { assert(false); return }
+ v = r.u16_be() !short: { assert(false); return }
+ c = r.take_str(2) !short: { assert(false); return }
+ assert(a == "AB" && b == "CD" && v == 5 && c == "EF")
+ raw = str.buf_from("WXYZ")
+ out = vec.new<str>()
+ for _..2:
+  br = bytes.reader(raw.as_str())
+  s = br.take_str(2) !short: { assert(false); return }
+  out.push(s)
+ assert(out.len == 2 && out[0] == "WX" && out[1] == "WX")
+
+test "F-100 user cursor readonly helper, as str cast, self calls, and struct/tuple returns":
+ c1 = ByteCursor{src="ABCDEFGH" pos=0}
+ a = c1.take(2) !short: { assert(false); return }
+ b = c1.take_str(2) !short: { assert(false); return }
+ c = c1.take_str_via(2) !short: { assert(false); return }
+ assert(a as str == "AB" && b == "CD" && c == "EF")
+ c2 = ByteCursor{src="ABCD" pos=0}
+ ok2 = c2.read_two() !short: { assert(false); return }
+ assert(ok2)
+ c3 = ByteCursor{src="ABCDEFGH" pos=0}
+ r1 = c3.next_rec() !short: { assert(false); return }
+ r2 = c3.next_rec() !short: { assert(false); return }
+ if x = r1:
+  if y = r2: assert(x.a == "AB" && x.b == "CD" && y.a == "EF" && y.b == "GH")
+  else: assert(false)
+ else: assert(false)
+ c4 = ByteCursor{src="ABCDEFGH" pos=0}
+ ok4 = c4.two_recs() !short: { assert(false); return }
+ assert(ok4)
+ c5 = ByteCursor{src="ABCDEFGH" pos=0}
+ x1, y1 = c5.read_pair() !short: { assert(false); return }
+ x2, y2 = c5.read_pair() !short: { assert(false); return }
+ assert(x1 == "AB" && y1 == "CD" && x2 == "EF" && y2 == "GH")
+ rec = _parse_one_rec("ABCDEFGH") !short: { assert(false); return }
+ if z = rec: assert(z.a == "AB" && z.b == "CD")
+ else: assert(false)
+ bc = BufCursor{b=str.buf_from("ABCDEFGH") pos=0}
+ br1 = bc.next_rec() !short: { assert(false); return }
+ br2 = bc.next_rec() !short: { assert(false); return }
+ if bx = br1:
+  if by = br2: assert(bx.a == "AB" && by.a == "EF")
+  else: assert(false)
+ else: assert(false)
+
+test "F-106 fs.DirList for-loop view collection survives iterator advance":
+ walked = fs.list_dir(".") !io: { assert(false); return }
+ rels = vec.new<str>()
+ for name, _ in walked:
+  rels.push(name)
+ assert(rels.len > 0)

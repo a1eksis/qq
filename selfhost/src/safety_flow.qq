@@ -132,8 +132,12 @@ compute_summaries_into(fc *chk.FnCtx, from uint, out *SafetySum) uses alloc mem:
  safety_self_store.compute(fc, &fpc, out, &ord)
  for fi..nf:
   if (out.closes_ptr[fi]&1)!=0 && sm.fns[fi].name=="close": fc.indirect_close=true
-  if sm.fns[fi].recv!=NO && (out.mut_param[fi]&1)!=0:
-   out.mut_self[fi]=if safety_cursor.scalar(sm,out,fi): SCALAR_WRITE else: 1
+  if sm.fns[fi].recv!=NO && (out.mut_param[fi]&1)!=0: out.mut_self[fi]=1
+ for _pass..8:
+  chg=false
+  for fi..nf:
+   if out.mut_self[fi]==1 && safety_cursor.scalar(sm,out,fi) { out.mut_self[fi]=SCALAR_WRITE; chg=true }
+  if !chg: break
  safety_intra.compute(fc, out, &ord)
  if sm.globals.len > 0:
   safety_glob.compute(fc, out, &er, &fpc, &ord)
@@ -262,7 +266,7 @@ cleanup_update(fc *chk.FnCtx, out *SafetySum, recheck *Vec<byte>) int uses alloc
     c = fc.cg_edges[ei].caller; ei = fc.cg_edges[ei].next
     if c < nf:
      recheck[c] = 1
-     if out.mut_self[c] == SCALAR_WRITE && stodo[c] == 0 { stodo[c] = 1; swl.push(c) }
+     if out.mut_self[c] != 0 && stodo[c] == 0 { stodo[c] = 1; swl.push(c) }
  if any_iface:
   use old_cl = vec.with_cap<uint>(out.iface_cl.len); old_cl.extend_slice(out.iface_cl[..])
   use old_sg = vec.with_cap<uint>(out.iface_sg.len); old_sg.extend_slice(out.iface_sg[..])

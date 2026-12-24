@@ -49,11 +49,15 @@ _free_call(sm *Sema,sum const *safety_sum.SafetySum,id,fid uint) bool:
 _read(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
  if id==NO || sm.einfo[id].ty==NO || sm.einfo[id].ty==T_ERR || sum.is_owning_expr(sm,id): return false
  ctx=sm.ctx
+ if ctx.exprs[id].kind==EK_CAST:
+  inner=ctx.exprs[id].b
+  if safety_cursor.number(sm,id) && safety_cursor.number(sm,inner): return _read(sm,sum,inner)
+  if safety_cursor.bytes_view(sm,sm.einfo[id].ty) && safety_cursor.bytes_view(sm,sm.einfo[inner].ty): id=inner
  if ctx.exprs[id].kind==EK_TRY: id=ctx.exprs[id].a
  if ctx.exprs[id].kind==EK_CAST:
   inner=ctx.exprs[id].b
   if safety_cursor.number(sm,id) && safety_cursor.number(sm,inner): return _read(sm,sum,inner)
-  if sm.einfo[id].ty==T_STR: id=inner
+  if safety_cursor.bytes_view(sm,sm.einfo[id].ty) && safety_cursor.bytes_view(sm,sm.einfo[inner].ty): id=inner
  id=safety_cursor.slice_base(sm,id); if id==NO: return false
  e=ctx.exprs[id]
  if e.kind==EK_BINARY: return _read(sm,sum,e.b) && _read(sm,sum,e.c)
@@ -89,16 +93,21 @@ _read(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
   for i..e.ival:
    if !_read(sm,sum,ctx.cargs[e.d+i].val): return false
   return true
- if ci.rk==RK_FN || (ci.rk==RK_METHOD && ci.r2==1):
+ self_method=(ci.rk==RK_METHOD && (ci.r2==1 || sm.einfo[ctx.exprs[e.a].a].rk==RK_SELF)) || (ci.rk==RK_FN && sm.fns[ci.r1].recv!=NO)
+ if self_method:
+  fid=ci.r1; f=sm.fns[fid]
+  safe_std=fstr.std_view_safe(sm,fid) && ((f.decl_eff|f.inf_eff)&EFF_ENF)==0
+  if f.par_n!=e.ival || f.recv>=sm.structs.len || (!safe_std && (f.has_trust || f.has_arena_trust || (f.decl_eff|f.inf_eff)!=0)): return false
+  if !safety_cursor.preserves_storage(sum,fid): return false
+  ok_recv=sum.mut_param[fid]==0 || sum.scalar_receiver(fid) || (sum.mut_param[fid]==1 && safety_cursor.return_field(sm,fid)!=NO)
+  if !ok_recv: return false
+  for i..e.ival:
+   if !_read(sm,sum,ctx.cargs[e.d+i].val): return false
+  return true
+ if ci.rk==RK_FN:
   fid=ci.r1; f=sm.fns[fid]
   safe_std=fstr.std_view_safe(sm,fid) && ((f.decl_eff|f.inf_eff)&EFF_ENF)==0
   if f.par_n!=e.ival || (!safe_std && (f.has_trust || f.has_arena_trust || (f.decl_eff|f.inf_eff)!=0)): return false
-  if f.recv!=NO:
-   // A direct take(n)? can feed a scalar decoder without mutating the input.
-   if f.recv>=sm.structs.len || sum.mut_param[fid]!=1 || safety_cursor.return_field(sm,fid)==NO: return false
-   for i..e.ival:
-    if fstr.expr_may_exit(ctx,ctx.cargs[e.d+i].val): return false
-   return true
   return _free_call(sm,sum,id,fid)
  safety_cursor.storage_view(sm,sum,id)!=NO
 
@@ -128,3 +137,59 @@ pkg block(sm *Sema,sum const *safety_sum.SafetySum,s,n uint) bool:
    if !block(sm,sum,st.c,st.d): return false
   elif !(k in SK_RETURN,SK_BREAK,SK_CONT,SK_FAIL): return false
  true
+
+_struct_ret_stmts(sm *Sema,s,n,depth uint,lids []uint,lslots []uint,ln *uint) bool:
+ ctx=sm.ctx; dummy=NO
+ for i..n:
+  sid=ctx.ids[s+i]; st=ctx.stmts[sid]; k=st.kind
+  if k==SK_DECL:
+   if st.b==NO: return false
+   if safety_cursor.bytes_view(sm,sm.einfo[st.b].ty):
+    slot=safety_cursor.source_slot(sm,st.b,depth)
+    if slot==NO || *ln>=lids.len: return false
+    lids[*ln]=sm.sinfo[sid].var_id; lslots[*ln]=slot; *ln+=1
+   elif !safety_cursor.number(sm,st.b) || !safety_cursor.pure_expr(sm,st.b): return false
+  elif k==SK_GUARD:
+   if st.b!=GK_FAIL || !safety_cursor.pure_expr(sm,st.a): return false
+  elif k==SK_INCDEC:
+   if !safety_cursor.counter(sm,st.a): return false
+  elif k==SK_ASSIGN:
+   ei=sm.einfo[st.a]
+   if st.b==AO_SET && ei.rk==RK_LOCAL && safety_cursor.bytes_view(sm,sm.einfo[st.c].ty):
+    slot=safety_cursor.source_slot(sm,st.c,depth)
+    if slot==NO || *ln>=lids.len: return false
+    lids[*ln]=ei.r1; lslots[*ln]=slot; *ln+=1
+   elif !safety_cursor.counter(sm,st.a) || !safety_cursor.pure_expr(sm,st.c): return false
+  elif k==SK_RETURN && st.a!=NO && ctx.exprs[st.a].kind==EK_NONE: continue
+  elif k==SK_FAIL: continue
+  elif k==SK_IF:
+   d=ctx.ifs[st.a]
+   if d.has_bind || !safety_cursor.pure_expr(sm,d.cond) || !safety_cursor.ret_stmts(sm,d.th_s,d.th_n,NO,&dummy) || !safety_cursor.ret_stmts(sm,d.eb_s,d.eb_n,NO,&dummy): return false
+   for j..d.el_n:
+    b=ctx.elifs[d.el_s+j]
+    if b.has_bind || !safety_cursor.pure_expr(sm,b.cond) || !safety_cursor.ret_stmts(sm,b.b_s,b.b_n,NO,&dummy): return false
+  else: return false
+ true
+
+pkg struct_return_field(sm *Sema,s,n,ret,depth uint) uint:
+ if !safety_field.cursor_row(sm,sm.einfo[ret].ty): return NO
+ lids uint[32]; lslots uint[32]; ln=0
+ if !_struct_ret_stmts(sm,s,n,depth,lids[..],lslots[..],&ln): return NO
+ ctx=sm.ctx; ex=ctx.exprs[ret]; slot=NO
+ for i..ex.c:
+  e=ctx.lfields[ex.b+i].val; ty=sm.einfo[e].ty
+  if safety_cursor.bytes_view(sm,ty):
+   cur=safety_cursor.source_slot(sm,e,depth)
+   if cur==NO:
+    target=if ctx.exprs[e].kind==EK_CAST: ctx.exprs[e].b else: e
+    if sm.einfo[target].rk==RK_LOCAL:
+     lid=sm.einfo[target].r1
+     j=ln
+     while j>0 { j--; if lids[j]==lid { cur=lslots[j]; break } }
+   if cur==NO || (slot!=NO && slot!=cur): return NO
+   slot=cur
+  else:
+   t=if ty!=NO: sm.tys[ty] else: Ty{}
+   plain_e=ty!=NO && t.kind==K_ENUM && !sm.enums[t.a].is_tagged
+   if !safety_cursor.pure_expr(sm,e) || (!safety_cursor.number(sm,e) && !plain_e): return NO
+ slot

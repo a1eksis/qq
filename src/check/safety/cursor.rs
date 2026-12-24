@@ -31,30 +31,7 @@ impl Checker<'_> {
     }
 
     pub(in super::super) fn pure_cursor_expr(&self, a: &Arena, id: ExprId) -> bool {
-        match a.get_expr(id).0 {
-            Expr::Call { args, .. } => match self.expr_res.get(&id) {
-                Some(&ExprRes::Builtin(Builtin::Cast(_))) => matches!(args.as_slice(), [x]
-                    if self.number(id) && self.number(x.value) && self.pure_cursor_expr(a, x.value)),
-                Some(&ExprRes::Fn(f)) => self.std_view_safe(f.0 as usize) && self.fns[f.0 as usize].recv.is_none()
-                    && !self.fns[f.0 as usize].fallible && self.scalar_val(id)
-                    && args.iter().all(|x| self.pure_cursor_expr(a, x.value)),
-                _ => false,
-            },
-            Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Field { base: inner, .. } => self.pure_cursor_expr(a, *inner),
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } =>
-                self.pure_cursor_expr(a, *lhs) && self.pure_cursor_expr(a, *rhs),
-            Expr::ChainedCmp { vals, .. } => vals.iter().all(|&v| self.pure_cursor_expr(a, v)),
-            Expr::Slice { base, start, end } => self.pure_cursor_expr(a, *base)
-                && start.is_none_or(|x| self.pure_cursor_expr(a, x)) && end.is_none_or(|x| self.pure_cursor_expr(a, x)),
-            Expr::IfExpr { cond_bind: None, cond, then_body, elifs, else_body } => self.pure_cursor_expr(a, *cond)
-                && elifs.iter().all(|(b, c, bd)| b.is_none() && self.pure_cursor_expr(a, *c) && self.pure_cursor_val_block(a, bd))
-                && self.pure_cursor_val_block(a, then_body) && self.pure_cursor_val_block(a, else_body),
-            _ => !may_exit(a, id),
-        }
-    }
-
-    fn pure_cursor_val_block(&self, a: &Arena, body: &[StmtId]) -> bool {
-        matches!(body, [s] if matches!(*a.get_stmt(*s).0, Stmt::Expr(e) if self.pure_cursor_expr(a, e)))
+        self.pure_cursor_expr_d(a, id, 0)
     }
 
     fn counter(&self, a: &Arena, id: ExprId) -> bool {
@@ -78,69 +55,10 @@ impl Checker<'_> {
         Some(id)
     }
 
-    // Follow a single projection, including a read through a standard Buf or a direct helper call.
-    fn byte_source(&self, a: &Arena, mut id: ExprId, depth: u8) -> bool {
-        if !self.byte_view(id) { return false; }
-        if let Expr::Cast { inner, .. } = *a.get_expr(id).0 { id = inner; }
-        if let Expr::Try(inner) = *a.get_expr(id).0 { id = inner; }
-        let Some(id) = Self::cursor_base(a, id) else { return false };
-        if self.byte_view(id) && self.direct_self_slot(a, id).is_some() { return true; }
-        let Expr::Call { args, .. } = a.get_expr(id).0 else { return false };
-        if depth < 4 && let Some(func) = match self.expr_res.get(&id) {
-            Some(&ExprRes::Fn(f)) if self.fns[f.0 as usize].recv.is_some() => Some(f),
-            Some(&ExprRes::MethodCall { recv, func })
-                if matches!(self.expr_res.get(&recv), Some(ExprRes::Local(n)) if n == "self") => Some(func),
-            _ => None,
-        } {
-            let f = &self.fns[func.0 as usize];
-            return f.params.len() == args.len()
-                && args.iter().all(|x| self.pure_cursor_expr(a, x.value))
-                && self.byte_return_depth(a, func, depth + 1);
-        }
-        args.is_empty() && matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { recv, func })
-            if self.direct_self_slot(a, *recv).is_some() && self.scalar_storage(*recv)
-                && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some_and(|v| v.2 == self.types.u8_)
-                && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice"))
-    }
-
-    fn byte_return_stmts(&self, a: &Arena, stmts: &[StmtId], ret: Option<ExprId>, init: &mut Option<ExprId>) -> bool {
-        for &sid in stmts {
-            if let Some(r) = ret && let Some(value) = self.local_init(a, sid, r) {
-                if init.replace(value).is_some() { return false; }
-                continue;
-            }
-            match *a.get_stmt(sid).0 {
-                Stmt::Guard { cond, action: GuardAction::Fail(_) } if self.pure_cursor_expr(a, cond) => {}
-                Stmt::IncDec { target, .. } if self.counter(a, target) => {}
-                Stmt::Assign { target, value, .. } if self.counter(a, target) && self.pure_cursor_expr(a, value) => {}
-                Stmt::DeclVar { value: Some(v), .. } if self.number(v) && self.pure_cursor_expr(a, v) => {}
-                Stmt::Return(Some(e)) if matches!(a.get_expr(e).0, Expr::None) => {}
-                Stmt::Fail(_) => {}
-                Stmt::If { cond_bind: None, cond, ref then_body, ref elifs, ref else_body }
-                    if self.pure_cursor_expr(a, cond)
-                        && self.byte_return_stmts(a, then_body, None, init)
-                        && elifs.iter().all(|(b, c, bd)| b.is_none() && self.pure_cursor_expr(a, *c) && self.byte_return_stmts(a, bd, None, init))
-                        && self.byte_return_stmts(a, else_body, None, init) => {}
-                _ => return false,
-            }
-        }
-        true
-    }
+    pub(super) fn byte_source(&self, a: &Arena, id: ExprId, depth: u8) -> bool { self.byte_source_slot(a, id, depth).is_some() }
 
     // Require a straight-line return (plus early `return none` / `fail` guards) with at most one binding.
-    fn byte_return(&self, a: &Arena, fid: FnId) -> bool { self.byte_return_depth(a, fid, 0) }
-
-    fn byte_return_depth(&self, a: &Arena, fid: FnId, depth: u8) -> bool {
-        let Some((f, _, req, ens, body)) = self.fn_bodies.get(fid.0 as usize) else { return false };
-        let sig = &self.fns[fid.0 as usize];
-        if *f != fid || !req.is_empty() || !ens.is_empty() || sig.has_trust || sig.has_arena_trust
-            || sig.declared_effects.0 & Effects::MEM.0 != 0 { return false; }
-        let Some((&last, prefix)) = body.split_last() else { return false };
-        let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *a.get_stmt(last).0 else { return false };
-        let mut init = None;
-        if !self.byte_return_stmts(a, prefix, Some(ret), &mut init) { return false; }
-        self.byte_source(a, init.unwrap_or(ret), depth)
-    }
+    pub(super) fn byte_return(&self, a: &Arena, fid: FnId) -> bool { self.return_field_depth(a, fid, 0).is_some() }
 
     pub(in super::super) fn cursor_view(&self, a: &Arena, id: ExprId, root: VarId, sum: &SafetySummaries, sc: &SCtx) -> bool {
         let bytes = self.byte_view_opt(id);
@@ -156,11 +74,21 @@ impl Checker<'_> {
             Expr::Catch { inner, arms, .. } if arms.iter().all(|arm| self.block_exits(a, &arm.body, false)) => *inner,
             _ => id,
         };
-        if sc.self_vid == Some(root) { return bytes && self.byte_source(a, id, 0); }
+        if sc.self_vid == Some(root) {
+            if bytes && self.byte_source(a, id, 0) { return true; }
+            return !bytes && match self.expr_res.get(&id) {
+                Some(&ExprRes::Fn(func)) if self.fns[func.0 as usize].recv.is_some() =>
+                    self.cursor_record_self(sum, func) || self.byte_return(a, func),
+                Some(&ExprRes::MethodCall { recv, func })
+                    if matches!(self.expr_res.get(&recv), Some(ExprRes::Local(n)) if n == "self") =>
+                    self.cursor_record_self(sum, func) || self.byte_return(a, func),
+                _ => false,
+            };
+        }
         let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&id) else { return false };
         matches!(self.expr_res.get(&recv), Some(ExprRes::Local(n)) if sc.lookup(n) == Some(root))
             && self.is_ty(recv, |t| matches!(t, Ty::Struct(_)))
-            && if bytes { self.byte_return(a, func) } else { self.cursor_record(sum, recv, func) }
+            && (self.byte_return(a, func) || (!bytes && self.cursor_record(sum, recv, func)))
     }
 
     pub(in super::super) fn pure_cursor_method(&self, rt: TyId, func: FnId) -> bool {
@@ -175,6 +103,8 @@ impl Checker<'_> {
             || (sm == Some("map_iter") && fnm == "next" && (si.name == "StrMapIter" || si.generic_origin.as_ref().is_some_and(|o| matches!(o.1.as_str(), "MapIter" | "MapRefIter" | "MapIntoIter"))))
             || (sm == Some("str") && fnm == "next" && matches!(si.name.as_str(), "Lines" | "SplitByte" | "Split"))
             || (sm == Some("json") && fnm == "next" && matches!(si.name.as_str(), "ObjIter" | "ArrIter"))
+            || (sm == Some("fs") && fnm == "next" && matches!(si.name.as_str(), "DirIter" | "LinesIter"))
+            || (sm == Some("bytes") && matches!(fnm, "take" | "take_str") && si.name == "Reader")
     }
 
     // Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
@@ -434,7 +364,9 @@ impl Checker<'_> {
         if field.is_some() && self.scalar_storage(id) { return field; }
         let call = ExprId(key ^ (1 << 30));
         if call == id { return self.scalar_write_slot(a, id).map(|_| ADVANCE); }
-        (self.is_local_expr(id) && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
+        let recv_ok = (self.is_local_expr(id) && self.is_ty(id, |t| matches!(t, Ty::Struct(_))))
+            || matches!(self.expr_res.get(&id), Some(ExprRes::Local(n)) if n == "self");
+        (recv_ok
             && matches!(self.expr_res.get(&call), Some(ExprRes::MethodCall { recv, func }) if *recv == id && sum.scalar_receiver(*func)))
             .then_some(ADVANCE)
     }
@@ -445,16 +377,20 @@ impl Checker<'_> {
     }
 
     pub(in super::super) fn classify_receivers(&self, arena: &Arena, sum: &mut SafetySummaries) {
-        for (fid, _, reqs, ens, body) in &self.fn_bodies {
-            let i = fid.0 as usize;
-            if sum.fn_mutates_param[i] != 1 || body.is_empty() { continue; }
-            let f = &self.fns[i];
-            let Some(sid) = f.recv else { continue };
-            if !reqs.is_empty() || !ens.is_empty() || f.declared_effects.0 & Effects::MEM.0 != 0 { continue; }
-            if f.has_trust || f.has_arena_trust || !Self::preserves_storage(sum, i) { continue; }
-            // A scalar in a raw descriptor can be part of its storage metadata.
-            if self.types.structs[sid.0 as usize].fields.iter().any(|v| v.ty == NO_TY || matches!(self.types.get(v.ty), Ty::Error | Ty::Ptr { .. })) { continue; }
-            if self.scalar_block(arena, sum, body) { sum.receiver_write[i] = ReceiverWrite::Scalar; }
+        for _ in 0..8 {
+            let mut changed = false;
+            for (fid, _, reqs, ens, body) in &self.fn_bodies {
+                let i = fid.0 as usize;
+                if sum.receiver_write[i] == ReceiverWrite::Scalar || sum.fn_mutates_param[i] != 1 || body.is_empty() { continue; }
+                let f = &self.fns[i];
+                let Some(sid) = f.recv else { continue };
+                if !reqs.is_empty() || !ens.is_empty() || f.declared_effects.0 & Effects::MEM.0 != 0 { continue; }
+                if f.has_trust || f.has_arena_trust || !Self::preserves_storage(sum, i) { continue; }
+                // A scalar in a raw descriptor can be part of its storage metadata.
+                if self.types.structs[sid.0 as usize].fields.iter().any(|v| v.ty == NO_TY || matches!(self.types.get(v.ty), Ty::Error | Ty::Ptr { .. })) { continue; }
+                if self.scalar_block(arena, sum, body) { sum.receiver_write[i] = ReceiverWrite::Scalar; changed = true; }
+            }
+            if !changed { break; }
         }
     }
 

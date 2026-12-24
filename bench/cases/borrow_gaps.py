@@ -1136,4 +1136,173 @@ bad() str!short uses alloc:
 main() uses alloc:
  _ = bad() !short: return
 """, selfhost_strict=True),
+
+    # F-100 / F-106 negative soundness controls: loop-scoped bytes.Reader, fs.DirList
+    # iteration, transitive cursor helpers, struct return_field, and tuple swap still catch UAF.
+    Case("f100_bytes_reader_loop_mut_buf_e130", "temporal", "check", "err:E130", """import std/bytes
+import std/str
+import std/vec
+main() uses alloc:
+ raw = str.buf_from("ABCD")
+ out = vec.new<str>()
+ for _..2:
+  br = bytes.reader(raw.as_str())
+  s = br.take_str(2) !short: return
+  out.push(s)
+ raw.push("ZZZZZZZZZZZZZZZZ")
+ _ = out[0].len
+""", selfhost_strict=True),
+
+    Case("f100_bytes_reader_loop_local_buf_e130", "temporal", "check", "err:E130", """import std/bytes
+import std/str
+import std/vec
+main() uses alloc:
+ out = vec.new<str>()
+ for _..2:
+  raw = str.buf_from("ABCD")
+  br = bytes.reader(raw.as_str())
+  s = br.take_str(2) !short: return
+  out.push(s)
+ _ = out[0].len
+""", selfhost_strict=True),
+
+    Case("f100_bytes_reader_take_str_escape_e122", "temporal", "check", "err:E122", """import std/bytes
+import std/str
+bad() str!short uses alloc:
+ raw = str.buf_from("ABCD")
+ br = bytes.reader(raw.as_str())
+ br.take_str(2)?
+main() uses alloc:
+ _ = bad() !short: return
+""", selfhost_strict=True),
+
+    Case("f106_dirlist_for_iter_sort_e130", "temporal", "check", "err:E130", """import std/fs
+import std/vec
+main() uses io alloc:
+ walked = fs.list_dir(".") !io: return
+ rels = vec.new<str>()
+ for name, _ in walked:
+  rels.push(name)
+ walked.sort_names()
+ _ = rels[0].len
+""", selfhost_strict=True),
+
+    Case("f106_dirlist_for_iter_escape_e122", "temporal", "check", "err:E122", """import std/fs
+import std/vec
+bad() Vec<str>!io uses io alloc:
+ walked = fs.list_dir(".")?
+ rels = vec.new<str>()
+ for name, _ in walked:
+  rels.push(name)
+ rels
+main() uses io alloc:
+ _ = bad() !io: return
+""", selfhost_strict=True),
+
+    Case("f100_cursor_helper_mut_src_e130", "temporal", "check", "err:E130", """struct EvilCursor:
+ src const []byte
+ pos uint
+EvilCursor.sneaky() uint:
+ src = "ZZZZZZZZ"
+ src.len - pos
+EvilCursor.take_str(n uint) str!short:
+ if n > sneaky(): fail short
+ out = src[pos..pos+n]
+ pos += n
+ out as str
+main():
+ cur = EvilCursor{src="ABCDEFGH" pos=0}
+ a = cur.take_str(2) !short: return
+ _ = cur.take_str(2) !short: return
+ _ = a.len
+""", selfhost_strict=True),
+
+    Case("f100_cursor_self_rec_then_mut_buf_e130", "temporal", "check", "err:E130", """import std/str
+struct BufCursor:
+ b str.Buf
+ pos uint
+struct Rec:
+ a str
+ c str
+BufCursor.take_str(n uint) str!short:
+ if pos > b.len || n > b.len - pos: fail short
+ out = b.as_str()[pos..pos+n]
+ pos += n
+ out
+BufCursor.next_rec() ?Rec!short:
+ if pos >= b.len: return none
+ a = take_str(2)?
+ c = take_str(2)?
+ Rec{=a =c}
+BufCursor.bad_self() !short uses alloc:
+ r1 = next_rec()?
+ b.push("ZZZZZZZZZZZZZZZZ")
+ if x = r1: _ = x.a.len
+main() uses alloc:
+ cur = BufCursor{b=str.buf_from("ABCDEFGH") pos=0}
+ cur.bad_self() !short: return
+""", selfhost_strict=True),
+
+    Case("f100_cursor_struct_ret_mixed_fields_e130", "temporal", "check", "err:E130", """import std/str
+struct TwoBuf:
+ b1 str.Buf
+ b2 str.Buf
+ pos uint
+struct Rec:
+ a str
+ b str
+TwoBuf.take1(n uint) str!short:
+ if pos > b1.len || n > b1.len - pos: fail short
+ out = b1.as_str()[pos..pos+n]
+ pos += n
+ out
+TwoBuf.next_rec() ?Rec!short:
+ if pos >= b1.len: return none
+ a = take1(2)?
+ b = b2.as_str()
+ Rec{=a =b}
+TwoBuf.grow2() uses alloc: b2.push("ZZZZZZZZZZZZZZZZ")
+main() uses alloc:
+ cur = TwoBuf{b1=str.buf_from("ABCDEFGH") b2=str.buf_from("XY") pos=0}
+ r1 = cur.next_rec() !short: return
+ cur.grow2()
+ if x = r1: _ = x.b.len
+""", selfhost_strict=True),
+
+    Case("f100_cursor_struct_ret_local_buf_escape_e122", "temporal", "check", "err:E122", """import std/str
+struct BufCursor:
+ b str.Buf
+ pos uint
+struct Rec:
+ a str
+ c str
+BufCursor.take_str(n uint) str!short:
+ if pos > b.len || n > b.len - pos: fail short
+ out = b.as_str()[pos..pos+n]
+ pos += n
+ out
+BufCursor.next_rec() ?Rec!short:
+ if pos >= b.len: return none
+ a = take_str(2)?
+ c = take_str(2)?
+ Rec{=a =c}
+bad() ?Rec!short uses alloc:
+ cur = BufCursor{b=str.buf_from("ABCDEFGH") pos=0}
+ cur.next_rec()?
+main() uses alloc:
+ _ = bad() !short: return
+""", selfhost_strict=True),
+
+    Case("f100_tuple_swap_field_borrows_e130", "temporal", "check", "err:E130", """import std/str
+struct PairBuf:
+ a str.Buf
+ b str.Buf
+main() uses alloc:
+ s = PairBuf{a=str.buf_from("AAAA") b=str.buf_from("BBBB")}
+ x = s.a.as_str()
+ y = s.b.as_str()
+ x, y = (y, x)
+ for _..20: s.a.push("ZZZZZZZZZZZZZZZZ")
+ _ = y.len
+""", selfhost_strict=True),
 ]

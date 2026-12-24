@@ -5,8 +5,10 @@ import ast.*; import tys.*; import safety_state.*
 VIEW=(1<<63)-1
 ADVANCE=VIEW-1
 
-_bytes(sm *Sema,ty uint) bool:
+pkg bytes_view(sm *Sema,ty uint) bool:
  ty==T_STR || (sm.is_const_slice(ty) && sm.tys[ty].a==T_U8)
+
+_bytes(sm *Sema,ty uint) bool: bytes_view(sm,ty)
 
 self_field(sm const *Sema,id uint) bool:
  k=sm.einfo[id].rk
@@ -20,7 +22,7 @@ pkg slice_base(sm *Sema,id uint) uint:
   id=e.a
  id
 
-_source(sm *Sema,id uint,depth uint=0) uint:
+pkg source_slot(sm *Sema,id uint,depth uint=0) uint:
  if !_bytes(sm,sm.einfo[id].ty): return NO
  ctx=sm.ctx
  if ctx.exprs[id].kind==EK_CAST: id=ctx.exprs[id].b
@@ -50,44 +52,76 @@ pkg scalar_val(sm *Sema,id uint) bool:
  if ty!=NO && sm.tys[ty].kind==K_OPT: ty=sm.tys[ty].a
  ty!=NO && (sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT)
 
-_pure_val_blk(sm *Sema,s,n uint) bool:
+_pure_val_blk(sm *Sema,s,n,depth uint) bool:
  if n!=1: return false
  st=sm.ctx.stmts[sm.ctx.ids[s]]
- st.kind==SK_EXPR && pure_expr(sm,st.a)
+ st.kind==SK_EXPR && _pure_expr(sm,st.a,depth)
 
-pkg pure_expr(sm *Sema,id uint) bool:
+_readonly_stmts(sm *Sema,s,n,depth uint) bool:
+ ctx=sm.ctx
+ for i..n:
+  st=ctx.stmts[ctx.ids[s+i]]; k=st.kind
+  if k==SK_EXPR || (k==SK_RETURN && st.a!=NO):
+   if !_pure_expr(sm,st.a,depth): return false
+  elif k==SK_DECL:
+   if st.b==NO || !number(sm,st.b) || !_pure_expr(sm,st.b,depth): return false
+  elif k==SK_IF:
+   d=ctx.ifs[st.a]
+   if d.has_bind || !_pure_expr(sm,d.cond,depth) || !_readonly_stmts(sm,d.th_s,d.th_n,depth) || !_readonly_stmts(sm,d.eb_s,d.eb_n,depth): return false
+   for j..d.el_n:
+    b=ctx.elifs[d.el_s+j]
+    if b.has_bind || !_pure_expr(sm,b.cond,depth) || !_readonly_stmts(sm,b.b_s,b.b_n,depth): return false
+  elif k!=SK_RETURN: return false
+ true
+
+_readonly_self_call(sm *Sema,ex Expr,fid,depth uint) bool:
+ f=sm.fns[fid]
+ if f.recv==NO || f.recv>=sm.structs.len || f.fallible || f.has_trust || f.has_arena_trust || f.par_n!=ex.ival: return false
+ if (f.decl_eff|f.inf_eff)!=0 || f.ret==NO || f.body_n==0 || f.req_n!=0 || f.ens_n!=0: return false
+ rt=sm.unwrap_opts(f.ret)
+ if rt==NO || !(sm.tys[rt].kind in K_INT,K_BOOL,K_FLOAT): return false
+ for i..ex.ival: if !_pure_expr(sm,sm.ctx.cargs[ex.d+i].val,depth): return false
+ _readonly_stmts(sm,f.body_s,f.body_n,depth+1)
+
+pkg pure_expr(sm *Sema,id uint) bool: _pure_expr(sm,id,0)
+
+_pure_expr(sm *Sema,id,depth uint) bool:
  if id==NO: return true
  ctx=sm.ctx; ex=ctx.exprs[id]; k=ex.kind
  if k==EK_CALL:
   ci=sm.einfo[ex.a]
   if ci.rk==RK_BUILTIN && ci.r1==BI_CAST && ex.ival==1:
    arg=ctx.cargs[ex.d].val
-   return number(sm,id) && number(sm,arg) && pure_expr(sm,arg)
+   return number(sm,id) && number(sm,arg) && _pure_expr(sm,arg,depth)
+  if ci.rk==RK_METHOD && (ci.r2==1 || sm.einfo[ctx.exprs[ex.a].a].rk==RK_SELF):
+   return depth<4 && _readonly_self_call(sm,ex,ci.r1,depth)
+  if ci.rk==RK_FN && sm.fns[ci.r1].recv!=NO:
+   return depth<4 && _readonly_self_call(sm,ex,ci.r1,depth)
   if ci.rk!=RK_FN || !fstr.std_view_safe(sm,ci.r1): return false
   f=sm.fns[ci.r1]
   if f.recv!=NO || f.fallible || !scalar_val(sm,id): return false
-  for i..ex.ival: if !pure_expr(sm,ctx.cargs[ex.d+i].val): return false
+  for i..ex.ival: if !_pure_expr(sm,ctx.cargs[ex.d+i].val,depth): return false
   return true
- if k==EK_UNARY || k==EK_CAST: return pure_expr(sm,ex.b)
- if k==EK_FIELD: return pure_expr(sm,ex.a)
- if k==EK_INDEX || k==EK_COALESCE: return pure_expr(sm,ex.a) && pure_expr(sm,ex.b)
- if k==EK_BINARY: return pure_expr(sm,ex.b) && pure_expr(sm,ex.c)
+ if k==EK_UNARY || k==EK_CAST: return _pure_expr(sm,ex.b,depth)
+ if k==EK_FIELD: return _pure_expr(sm,ex.a,depth)
+ if k==EK_INDEX || k==EK_COALESCE: return _pure_expr(sm,ex.a,depth) && _pure_expr(sm,ex.b,depth)
+ if k==EK_BINARY: return _pure_expr(sm,ex.b,depth) && _pure_expr(sm,ex.c,depth)
  if k==EK_CHAINED:
-  for i..ex.b: if !pure_expr(sm,ctx.ids[ex.a+i]): return false
+  for i..ex.b: if !_pure_expr(sm,ctx.ids[ex.a+i],depth): return false
   return true
- if k==EK_SLICE: return pure_expr(sm,ex.a) && pure_expr(sm,ex.b) && pure_expr(sm,ex.c)
+ if k==EK_SLICE: return _pure_expr(sm,ex.a,depth) && _pure_expr(sm,ex.b,depth) && _pure_expr(sm,ex.c,depth)
  if k==EK_IF:
   d=ctx.ifs[ex.a]
-  if d.has_bind || !pure_expr(sm,d.cond) || !_pure_val_blk(sm,d.th_s,d.th_n) || !_pure_val_blk(sm,d.eb_s,d.eb_n): return false
+  if d.has_bind || !_pure_expr(sm,d.cond,depth) || !_pure_val_blk(sm,d.th_s,d.th_n,depth) || !_pure_val_blk(sm,d.eb_s,d.eb_n,depth): return false
   for j..d.el_n:
    b=ctx.elifs[d.el_s+j]
-   if b.has_bind || !pure_expr(sm,b.cond) || !_pure_val_blk(sm,b.b_s,b.b_n): return false
+   if b.has_bind || !_pure_expr(sm,b.cond,depth) || !_pure_val_blk(sm,b.b_s,b.b_n,depth): return false
   return true
  !fstr.expr_may_exit(ctx,id)
 
 pkg counter(sm *Sema,id uint) bool: number(sm,id) && (sm.einfo[id].rk==RK_LOCAL || self_field(sm,id))
 
-_ret_stmts(sm *Sema,s,n,ret uint,init *uint) bool:
+pkg ret_stmts(sm *Sema,s,n,ret uint,init *uint) bool:
  ctx=sm.ctx
  for i..n:
   sid=ctx.ids[s+i]; st=ctx.stmts[sid]
@@ -108,10 +142,10 @@ _ret_stmts(sm *Sema,s,n,ret uint,init *uint) bool:
   elif st.kind==SK_FAIL: continue
   elif st.kind==SK_IF:
    d=ctx.ifs[st.a]
-   if d.has_bind || !pure_expr(sm,d.cond) || !_ret_stmts(sm,d.th_s,d.th_n,NO,init) || !_ret_stmts(sm,d.eb_s,d.eb_n,NO,init): return false
+   if d.has_bind || !pure_expr(sm,d.cond) || !ret_stmts(sm,d.th_s,d.th_n,NO,init) || !ret_stmts(sm,d.eb_s,d.eb_n,NO,init): return false
    for j..d.el_n:
     b=ctx.elifs[d.el_s+j]
-    if b.has_bind || !pure_expr(sm,b.cond) || !_ret_stmts(sm,b.b_s,b.b_n,NO,init): return false
+    if b.has_bind || !pure_expr(sm,b.cond) || !ret_stmts(sm,b.b_s,b.b_n,NO,init): return false
   else: return false
  true
 
@@ -124,9 +158,23 @@ _return_field(sm *Sema,fid,depth uint) uint:
  start=f.body_s; n=f.body_n
  last=ctx.stmts[ctx.ids[start+n-1]]
  if !(last.kind in SK_RETURN,SK_EXPR) || last.a==NO: return NO
+ if ctx.exprs[last.a].kind==EK_STRUCT: return safety_advance.struct_return_field(sm,start,n-1,last.a,depth)
  init=NO
- if !_ret_stmts(sm,start,n-1,last.a,&init): return NO
- _source(sm,if init==NO: last.a else: init,depth)
+ ret_target=last.a
+ if _bytes(sm,sm.einfo[ret_target].ty) && ctx.exprs[ret_target].kind==EK_CAST: ret_target=ctx.exprs[ret_target].b
+ if !ret_stmts(sm,start,n-1,ret_target,&init): return NO
+ source_slot(sm,if init==NO: last.a else: init,depth)
+
+_cursor_record(sm *Sema,sum const *safety_sum.SafetySum,recv_sid,i uint) bool:
+ f=sm.fns[i]
+ if sum.ret_b[i]!=1 || sum.ret_a[i]!=0 || f.ret==NO || ((f.decl_eff|f.inf_eff)&EFF_MEM)!=0: return false
+ if !_scalar_params(sm,i): return false
+ if !sum.scalar_receiver(i):
+  if sum.mut_param[i]!=0 || f.body_n==0 || f.req_n!=0 || f.ens_n!=0: return false
+  if f.has_trust || f.has_arena_trust || !preserves_storage(sum,i): return false
+ result=sm.unwrap_opt(f.ret)
+ if recv_sid>=sm.structs.len || sum.owning[recv_sid]!=0 || !safety_field.cursor_struct(sm,recv_sid): return false
+ safety_field.cursor_row(sm,result) && !sum.is_owning_ty(sm,result)
 
 view(sc *SCtx,id,own uint) bool uses alloc:
  sm=sc.sm
@@ -146,23 +194,19 @@ view(sc *SCtx,id,own uint) bool uses alloc:
    arm=sm.ctx.carms[wrap.b+i]
    if !safety_util.block_exits(sm,arm.b_s,arm.b_n): return false
  if wrap.kind in EK_TRY,EK_CATCH: id=wrap.a
- if sc.self_vid==own: return bytes && _source(sm,id)!=NO
+ if sc.self_vid==own:
+  if bytes && source_slot(sm,id)!=NO: return true
+  if bytes || sm.ctx.exprs[id].kind!=EK_CALL: return false
+  ci=sm.einfo[sm.ctx.exprs[id].a]
+  self_call=ci.rk==RK_METHOD && (ci.r2==1 || sm.einfo[sm.ctx.exprs[sm.ctx.exprs[id].a].a].rk==RK_SELF)
+  return self_call && (_cursor_record(sm,sc.sum,sm.fns[ci.r1].recv,ci.r1) || return_field(sm,ci.r1)!=NO)
  ex=sm.ctx.exprs[id]
  if ex.kind!=EK_CALL: return false
  ci=sm.einfo[ex.a]
  if ci.rk!=RK_METHOD || ci.r2!=0: return false
  base=sm.einfo[sm.ctx.exprs[ex.a].a]
  if base.rk!=RK_LOCAL || base.r1!=own || base.ty==NO || sm.tys[base.ty].kind!=K_STRUCT: return false
- if bytes: return return_field(sm,ci.r1)!=NO
- i=ci.r1; f=&sm.fns[i]; sum=sc.sum
- if sum.ret_b[i]!=1 || sum.ret_a[i]!=0: return false
- if !sum.scalar_receiver(i):
-  if sum.mut_param[i]!=0 || f.body_n==0 || f.req_n!=0 || f.ens_n!=0: return false
-  if f.has_trust || f.has_arena_trust || !preserves_storage(sum,i): return false
- if f.par_n!=0 || f.ret==NO || ((f.decl_eff|f.inf_eff)&EFF_MEM)!=0: return false
- result=sm.unwrap_opt(f.ret)
- if !safety_field.cursor_row(sm,base.ty) || sum.is_owning_ty(sm,base.ty): return false
- safety_field.cursor_row(sm,result) && !sum.is_owning_ty(sm,result)
+ return_field(sm,ci.r1)!=NO || (!bytes && _cursor_record(sm,sc.sum,sm.tys[base.ty].a,ci.r1))
 
 pure_cursor_method(sm *Sema,ty,fid uint) bool:
  if ty==NO || sm.tys[ty].kind!=K_STRUCT: return false
@@ -173,6 +217,8 @@ pure_cursor_method(sm *Sema,ty,fid uint) bool:
  if smod=="collections" && si.is_mono && ((si.orig_name=="Deque" && (fnm in "get","front","back","pop_front","pop_back")) || (si.orig_name=="Heap" && (fnm in "peek","pop"))): return true
  if smod=="map_iter" && fnm=="next" && (si.name=="StrMapIter" || (si.is_mono && (si.orig_name in "MapIter","MapRefIter","MapIntoIter"))): return true
  if smod=="json" && fnm=="next" && (si.name in "ObjIter","ArrIter"): return true
+ if smod=="fs" && fnm=="next" && (si.name in "DirIter","LinesIter"): return true
+ if smod=="bytes" && (fnm in "take","take_str") && si.name=="Reader": return true
  smod=="str" && fnm=="next" && (si.name in "Lines","SplitByte","Split")
 
 // Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
@@ -401,7 +447,8 @@ write(sc *SCtx,id,key uint) uint:
  sm=sc.sm; e=sm.einfo[id]; call=key^(1<<30)
  if self_field(sm,id) && safety_field.scalar_storage(sm,e.ty): return e.r2+1
  if call==id: return if scalar_write_slot(sm,id)!=0: ADVANCE else: 0
- if e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_STRUCT && call<sm.ctx.exprs.len:
+ recv_ok=(e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_STRUCT) || e.rk==RK_SELF
+ if recv_ok && call<sm.ctx.exprs.len:
   ex=sm.ctx.exprs[call]
   if ex.kind!=EK_CALL: return 0
   ci=sm.einfo[ex.a]

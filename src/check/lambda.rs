@@ -298,6 +298,7 @@ impl Checker<'_> {
             && names.iter().any(|n| n != "_" && sc.lookup(n).is_some()) {
             frozen.extend(items.iter().map(|f| self.expr_owners(arena, f.value, sum, sc, st)));
         }
+        let rebind_literal = !frozen.is_empty();
         for (i, nm) in names.iter().enumerate() {
             let ft = tuple.and_then(|t| self.types.structs[t.0 as usize].fields.get(i)).map_or(NO_TY, |f| f.ty);
             let key = super::implicit::Binding::Local(sid, i);
@@ -333,7 +334,18 @@ impl Checker<'_> {
                 else if let Some(owners) = &shared { owners.clone() }
                 else { self.expr_owners(arena, src, sum, sc, st) };
             st.bind(vid, esc && f_esc, pa && f_esc, owners);
-            if f_esc { self.bind_globals(arena, vid, src, sum, sc, st); }
+            if f_esc {
+                if rebind_literal {
+                    self.note_const_view(vid, self.expr_ty[src.0 as usize], st);
+                    if !self.globals.is_empty() && !self.is_ty(src, |t| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. })) {
+                        let mut gs = FxSet::default();
+                        self.expr_globals(arena, src, sc, st, &mut gs);
+                        if !gs.is_empty() { st.glob_alias.insert(vid, gs); self.sync_glob_alias(vid, st); }
+                    }
+                } else {
+                    self.bind_globals(arena, vid, src, sum, sc, st);
+                }
+            }
         }
         // A later binding can itself borrow the old destination.
         for (vid, ft) in replaced {

@@ -347,7 +347,8 @@ impl Checker<'_> {
         if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.mutates_receiver(*f) && let Some(sv) = sc.self_vid {
             st.invalidate_param_views(None, Some(span));
             let index = if !sc.iter_owners.is_empty() && sc.index_roots.is_empty() { self.iter_forward(arena, sum, sc, None, key) } else { None };
-            self.invalidate_field(sc, st, (sv, index), None, key, span, None, false, None);
+            let field = sum.scalar_receiver(*f).then_some(super::safety::cursor::ADVANCE);
+            self.invalidate_field(sc, st, (sv, index), None, key, span, field, false, None);
             if sum.arena_mutates_slot(*f, 0) || sum.closes_slot(*f, 0) || sum.fn_backing_mut[f.0 as usize] & 1 != 0 { self.invalidate_arena_owner(st, sv, None, Some(span)); }
         }
         match dispatch {

@@ -258,19 +258,20 @@ check_cache_parents(sp *Pool, allow_missing bool, err *str) str uses io alloc me
   return ""
  base
 
-/// Return a verified package directory, or an empty path with a diagnostic.
-_verified_dir(sp *Pool, hash str, err *str) str uses io alloc mem:
+/// Only list may accept an absent cache entry as an empty path without an error.
+pkg verified_dir(sp *Pool, hash str, err *str, allow_missing bool=false) str uses io alloc mem:
  if !is_valid_sha256(hash) { *err = "bad_sha256"; return "" }
- base = check_cache_parents(sp, false, err)
+ base = check_cache_parents(sp, allow_missing, err)
  if base.len == 0: return ""
  dir = join_raw(sp, base, hash)
+ if allow_missing && fs.path_kind(dir) == fs.PK_MISSING: return ""
  got = hash_dir(sp, dir, err)
  if got.len == 0: return ""
  if got != hash { *err = join2(sp, "sha_mismatch:", got[..12]); return "" }
  dir
 
 verify_cached(sp *Pool, hash str, err *str) bool uses io alloc mem:
- _verified_dir(sp,hash,err).len>0
+ verified_dir(sp,hash,err).len>0
 
 _mkdir_p(path str) bool uses io:
  if path.len == 0: return false
@@ -371,7 +372,7 @@ dir_src_dir(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
  ""
 
 pkg pkg_src_dir(sp *Pool, hash str, err *str) str uses io alloc mem:
- dir = _verified_dir(sp,hash,err)
+ dir = verified_dir(sp,hash,err)
  if dir.len==0: return ""
  dir_src_dir(sp,dir,err)
 

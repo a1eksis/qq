@@ -267,7 +267,7 @@ _audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str) bool uses a
  ok
 
 /// Walks all `.qq` files under `pkg_dir`, parses via `lex`/`prs`, fails on symlinks/bad UTF-8/parse errors/unknown effects.
-audit_effects(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
+audit_effects(sp *Pool, pkg_dir str, err *str, sigs ?*Vec<str>=none) str uses io alloc mem:
  sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
  if sdir.len == 0: return ""
  files = vec.new<str>()
@@ -287,39 +287,20 @@ audit_effects(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
   mid = prs.parse_module(&ctx, str.path_stem(fp), fi, toks)
   if ctx.errs > 0 { *err = join2(sp, "parse_err:", path_base(fp)); return "" }
   if !_audit_mod(sp, &ctx, mid, &mask, err): return ""
+  if out = sigs: _collect_sigs(sp, &ctx, ctx.mods[mid], out)
  eff_fmt(sp, mask)
 
-collect_sigs(sp *Pool, pkg_dir str, out *Vec<str>, err *str) bool uses io alloc mem:
- sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
- if sdir.len == 0: return false
- files = vec.new<str>()
- if !_collect_qq(sp, sdir, &files, err): return false
- sort_strs(&files)
- buf=str.buf_new()
- for i..files.len:
-  fp = files[i]
-  fs.read_into(fp,&buf) !_:
-   *err = "read"; return false
-  src=buf.as_str()
-  if !str.is_utf8(src) { *err = "bad_utf8"; return false }
-  ctx = ctx_new(); ctx.silent = true
-  fi = ctx.files.len; ctx.files.push(File{path=fp =src})
-  toks=lex.lex_vec(&ctx,fi,src)
-  mnm = str.path_stem(fp)
-  mid = prs.parse_module(&ctx, mnm, fi, toks)
-  if ctx.errs > 0 { *err = "parse_err"; return false }
-  md = ctx.mods[mid]
-  for di..md.decl_n:
-   dl = ctx.decls[md.decl_s + di]
-   sb = str.buf_new()
-   if dl.kind == DK_FN:
-    fd = ctx.fndecls[dl.a]
-    if !doc.pub_fn(&ctx,ctx.mods[mid],fd): continue
-    sb.push(mnm); sb.push_byte('.')
-    doc.fmt_ast_fn_to(&ctx,fd,&sb)
-   elif (dl.kind in DK_STRUCT,DK_ENUM,DK_EXTERN) && doc.pub_decl(dl):
-    dl.name=join3(sp,mnm,".",dl.name)
-    if !doc.fmt_ast_decl_to(&ctx,dl,true,&sb): continue
-   else: continue
-   out.push(sp.take(&sb))
- true
+_collect_sigs(sp *Pool, ctx const *Ctx, md Mod, out *Vec<str>) uses alloc mem:
+ for di..md.decl_n:
+  dl = ctx.decls[md.decl_s + di]
+  sb = str.buf_new()
+  if dl.kind == DK_FN:
+   fd = ctx.fndecls[dl.a]
+   if !doc.pub_fn(ctx, md, fd): continue
+   sb.push(md.name); sb.push_byte('.')
+   doc.fmt_ast_fn_to(ctx, fd, &sb)
+  elif (dl.kind in DK_STRUCT,DK_ENUM,DK_EXTERN) && doc.pub_decl(dl):
+   dl.name = join3(sp, md.name, ".", dl.name)
+   if !doc.fmt_ast_decl_to(ctx, dl, true, &sb): continue
+  else: continue
+  out.push(sp.take(&sb))

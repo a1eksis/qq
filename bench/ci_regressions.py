@@ -73,6 +73,7 @@ def main() -> int:
         # Start long single-process compilations first. Keep nested worker pools small.
         suites = {
             "test_sigpipe": [*both, "--targets", "native,x86_64-linux,aarch64-linux,riscv64-linux"],
+            "test_pkg_effects": sh,
             "fuzz_tier3_parsers": [*sh, "--quick", "--fail-on-findings"],
             # Includes safety_cfg_issue41 cases and diagnostic spans.
             "safety_cfg_parity": pair,

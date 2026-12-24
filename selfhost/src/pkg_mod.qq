@@ -176,18 +176,42 @@ _cmd_sync(sp *Pool, root str, is_sync bool, has_allow bool, allow_mask uint, as_
  io.println(sb.as_str())
  0
 
+_check_cached(sp *Pool, p const *LockedPkg, err *str, allow_missing bool, sigs ?*Vec<str>=none) bool uses io alloc mem:
+ dir = pkg_cache.verified_dir(sp, p.sha, err, allow_missing)
+ if dir.len == 0: return false
+ actual = pkg_audit.audit_effects(sp, dir, err, sigs)
+ if actual.len == 0: return false
+ if actual == p.effects: return true
+ *err = join3(sp, "lock_effects_mismatch:", p.name, join2(sp, "=", actual))
+ false
+
 _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
  err = ""; pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
+ // Check all cached entries before printing even the first text row.
+ seen = map.str_new()
+ for i..pkgs.len:
+  p = &pkgs[i]
+  if prev = seen.get(p.sha):
+   if prev == ast.NO || pkgs[prev].effects == p.effects: continue
+  mark = sp.mark()
+  cached = _check_cached(sp, p, &err, true)
+  if err.len > 0: return _print_err(err, as_json)
+  sp.rewind(mark)
+  seen.set(p.sha, if cached: i else: ast.NO)
  sb = str.buf_new()
  if as_json:
   sb.push_byte('[')
-  for i..pkgs.len { if i > 0: sb.push_byte(','); push_pkg_json(&sb, &pkgs[i]) }
+  for i..pkgs.len:
+   if i > 0: sb.push_byte(',')
+   p = &pkgs[i]
+   push_pkg_json(&sb, p, cached=(seen.get(p.sha) ?? ast.NO) != ast.NO)
   sb.push_byte(']'); io.println(sb.as_str())
  else:
   for i..pkgs.len:
    p = &pkgs[i]
    sb.clear(); sb.push(f"{p.name} {p.ver} {p.effects} {p.sha[..12]}")
+   if (seen.get(p.sha) ?? ast.NO) == ast.NO: sb.push(" [uncached]")
    if p.deps.len > 0:
     sb.push(" -> ")
     for j..p.deps.len { if j > 0: sb.push_byte(','); sb.push(p.deps[j]) }
@@ -236,9 +260,8 @@ _cmd_info(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem
  pi = find_pkg(&pkgs, nm)
  if pi == ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
  p = &pkgs[pi]
- if !pkg_cache.verify_cached(sp, p.sha, &err): return _print_err(err, as_json)
  sigs_v = vec.new<str>()
- if !pkg_audit.collect_sigs(sp, pkg_cache.pkg_cache_dir(sp, p.sha), &sigs_v, &err): return _print_err(err, as_json)
+ if !_check_cached(sp, p, &err, false, &sigs_v): return _print_err(err, as_json)
  sb = str.buf_new()
  if as_json:
   push_pkg_json(&sb,p,true,&sigs_v)

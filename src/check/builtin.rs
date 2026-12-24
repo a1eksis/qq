@@ -78,7 +78,14 @@ impl Checker<'_> {
             Builtin::Rt(R::AtomicLoad | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas) => {
                 let pu = self.types.ptr(false, u);
                 let (w2, r2): (&[TyId], TyId) = match b { Builtin::Rt(R::AtomicLoad) => (&[pu], u), Builtin::Rt(R::AtomicStore) => (&[pu, u], v), Builtin::Rt(R::AtomicCas) => (&[pu, u, u], u), _ => (&[pu, u], u) };
-                return self.finish_rt_call(ctx, name, w2, r2, sm, call);
+                self.finish_rt_call(ctx, name, w2, r2, sm, call);
+                if ctx.report && let Some(a) = call.args.first() && self.expr_ty[a.value.0 as usize] == pu
+                    && let (Expr::AddrOf(place), span) = call.arena.get_expr(a.value)
+                    && self.place_qualifiers(call.arena, ctx, *place).1
+                {
+                    self.diags.error("E116", span, "atomic operation requires an aligned uint");
+                }
+                return r2;
             }
             Builtin::Rt(R::ThreadSpawn) => {
                 ctx.used_effects = ctx.used_effects.union(sm);

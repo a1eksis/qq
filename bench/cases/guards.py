@@ -435,6 +435,32 @@ direct_idx(p *Row) int: p.arr[0] + p.arr[1]
 """, selfhost_strict=True,
     ),
     Case(
+        "packed_atomic_address_err", "cap", "check", "err:E116",
+        """struct Aligned: value uint
+packed struct Row: tag byte, value uint, fields uint[2], nest Aligned
+read(p *Row) uint uses sync mem: atomic_load(&p.value)
+write(p *Row) uses sync mem: atomic_store(&p.fields[1],1)
+add(p *Row) uint uses sync mem: atomic_add(&p.nest.value,1)
+Row.sub() uint uses sync mem: atomic_sub(&value,1)
+swap(p *Row) uint uses sync mem { with(p); atomic_xchg(&value,0) }
+compare(p *Row) uint uses sync: trust { atomic_cas(&p.value,1,0) }
+""", min_count=6, must_contain=("atomic operation requires an aligned uint",), selfhost_strict=True,
+    ),
+    Case(
+        "packed_atomic_pointee_ok", "cap", "check", "pass",
+        """struct Aligned: value uint
+packed struct Row: tag byte, value uint, link *Aligned, words []uint, raw *uint
+read(p *Row) uint uses sync mem:
+ b=&p.tag
+ *b=1
+ atomic_store(&p.link.value,3)
+ _=atomic_xchg(&p.words[0],5)
+ _=atomic_cas(p.raw,5,8)
+ v=p.value
+ atomic_load(&v)
+""", selfhost_strict=True,
+    ),
+    Case(
         "packed_method_recv_err", "cap", "check", "err:E116",
         """import std/str
 struct S: x int

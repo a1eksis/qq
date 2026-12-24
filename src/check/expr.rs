@@ -319,7 +319,7 @@ impl Checker<'_> {
 
     // Binding immutability and packed layout follow inline storage. Deep const
     // still applies after crossing a pointer or a view into separate storage.
-    fn place_qualifiers(&self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) -> (bool, bool) {
+    pub(super) fn place_qualifiers(&self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) -> (bool, bool) {
         let root = id;
         let (mut inline, mut packed) = (true, false);
         let read_only = loop {

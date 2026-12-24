@@ -2130,13 +2130,17 @@ main() uses alloc io:
   "http://ex\\r\\nEvil: 1/", "http://ex/a\\r\\nb", "http://ex/?a=1\\n", "http://ex/a\\x00b",
   "http://[::1:8080/", "http://[]/", "http://[:::]", "http://[1::2::3]/",
   "http://[::ffff:01.2.3.4]/", "http://[12345::1]/", "http://[::1]junk/",
-  "http://ex:0/", "http://ex:65536/", "http://ex:99999999999999999999/",
-  "http://ex:/", "http://ex:ab/", "http://ex:000080/"
+  "http://ex:0/", "http://ex:000000/", "http://ex:65536/", "http://ex:99999999999999999999/",
+  "http://ex:ab/", "http://ex:00065536/"
  ]
  for b in bads:
   if try_parse(b): out.push("url_accepted_bad;")
 
- // 2) Valid boundaries: IPv6, port 1 & 65535, # before ?, ? before #, empty query
+ // 2) Valid boundaries: IPv6, empty/zero-padded ports, port 1 & 65535, # before ?, ? before #, empty query
+ u0 = url.parse("http://ex:/") !_: { out.push("url_empty_port_fail;"); url.Url{} }
+ if u0.host != "ex" || u0.port != 80: out.push("url_empty_port_fields;")
+ uz = url.parse("http://ex:000080/") !_: { out.push("url_padded_port_fail;"); url.Url{} }
+ if uz.host != "ex" || uz.port != 80: out.push("url_padded_port_fields;")
  u1 = url.parse("http://[::1]:8080/a?b=1#c") !_: { out.push("url_ipv6_fail;"); url.Url{} }
  if u1.host != "::1" || u1.port != 8080 || u1.path != "/a" || u1.query != "b=1": out.push("url_ipv6_fields;")
  u2 = url.parse("https://ex.com:65535#frag?notq") !_: { out.push("url_65535_fail;"); url.Url{} }

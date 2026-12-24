@@ -10,11 +10,17 @@ import subprocess
 import tempfile
 import time
 
+if __package__:
+    from .torture_output import compiler_env
+else:
+    from torture_output import compiler_env
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(command, **kwargs):
+    if "env" not in kwargs:
+        kwargs["env"] = compiler_env()
     return subprocess.run(command, cwd=ROOT, capture_output=True, timeout=60, **kwargs)
 
 

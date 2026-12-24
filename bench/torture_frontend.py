@@ -39,6 +39,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+if __package__:
+    from .torture_output import compiler_env
+else:
+    from torture_output import compiler_env
+
 
 @dataclass
 class Finding:
@@ -61,6 +66,7 @@ def run_cmd(
     proc = subprocess.Popen(
         list(cmd),
         cwd=cwd,
+        env=compiler_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,

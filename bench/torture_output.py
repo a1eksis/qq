@@ -8,6 +8,17 @@ import signal
 import subprocess
 from typing import Sequence
 
+DEFAULT_STD = Path(__file__).resolve().parents[1] / "std"
+
+
+def std_path() -> str:
+    # Resolve overrides before changing cwd. Shared compilers default to their own SDK.
+    return os.path.abspath(os.environ.get("QQ_STD") or DEFAULT_STD)
+
+
+def compiler_env() -> dict[str, str]:
+    return dict(os.environ, QQ_STD=std_path())
+
 
 def decode_output(data: bytes) -> str:
     # Preserve arbitrary qq strings, including non-UTF-8 bytes, for exact comparison.
@@ -19,7 +30,8 @@ def run_cmd(
 ) -> tuple[int, str, str, bool]:
     try:
         proc = subprocess.Popen(
-            cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cmd, cwd=cwd, env=compiler_env() if env is None else env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=os.name == "posix",
         )
     except OSError as exc:

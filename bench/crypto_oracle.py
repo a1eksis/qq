@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from typing import Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct_host import direct_runner
+from torture_output import std_path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QQ = ROOT / "bin" / "qq"
@@ -275,6 +277,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="qq_crypto_oracle_") as tmp:
         source = Path(tmp) / "crypto_oracle.qq"
         source.write_text(qq_source(lengths), encoding="utf-8")
+        os.environ["QQ_STD"] = std_path()
         got = run_targets(source, targets, args.qq.resolve(), args.qqc.resolve(), args.timeout)
         executed_targets = [name for name, run in got.items() if not run.get("unavailable")]
         unavailable_targets = [name for name, run in got.items() if run.get("unavailable")]

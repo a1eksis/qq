@@ -14,11 +14,11 @@ Please remove credentials, private data and production input before sending a re
 
 qq checks ownership, borrows and declared effects. `trust` and `trust arena` mark code that relies on a programmer-supplied invariant. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` covers only `mem`, while `trust arena` tracks views and uses `alloc`. Public functions declare effects such as `uses mem`, `uses sync` and `uses state`, and a caller cannot silently acquire an undeclared effect. These checks reduce accidental unsafety. They do not make a `trust` block safe by themselves.
 
-The project is pre-1.0. Pin the compiler and standard library to one revision, run `qq check` or `qq safety` and treat diagnostics as part of the security boundary. Read the [stability matrix](../STABILITY.md) before relying on a module in a security-sensitive path.
+The project is pre-1.0. Pin the compiler and standard library to one revision, run `qq check` or `qq safety` and treat diagnostics as part of the security boundary.
 
 Security-sensitive reports may cover memory safety, lifetime and view soundness, concurrency teardown, filesystem and descriptor handling, protocol parsing, resource limits or cryptography. A report involving an accepted safe program that reaches memory unsafety is especially important. Reports that depend on an explicit `trust` boundary still help us check that the boundary and its documentation are clear.
 
-Pending Tier 3 network and protocol modules, parser and format modules, and pending Tier 2 `crypto`, `uuid` and `decimal` modules are labelled `Experimental` in the stability matrix. They remain under hardening until resource caps, strict grammar checks, negative controls and bounded fuzzing pass.
+Read the [module stability matrix](../STABILITY.md#standard-library-module-status) before relying on a module in a security-sensitive path. It lists reviews still in progress and explains how TLS clients authenticate a server.
 
 ## Disclosure
 

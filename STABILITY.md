@@ -33,15 +33,22 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 
 ## Standard Library Module Status
 
-Every public module in `std/` is classified below. Internal files whose names start with `_` are implementation details and are excluded.
+Each public module in `std/` has an API stability tier. Passing an implementation audit does not freeze the API. Files whose names start with `_` are internal.
 
 | Tier | Modules | Verification baseline |
 | --- | --- | --- |
 | `Stable v0.7+` | `bytes`, `cell`, `errors`, `io`, `iter`, `map`, `mem`, `os`, `path`, `str`, `str_float`, `str_hex`, `str_int`, `str_scan`, `vec` | Cross-backend strict-borrow tests and the core `std` checks |
-| `Evolving` | `async`, `box`, `collections`, `context`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `gfx`, `glob`, `json`, `json_builder`, `json_ext`, `kv`, `log`, `map_hash`, `map_iter`, `math`, `math3d`, `math_f32`, `metal`, `mock`, `net`, `owned_map`, `par`, `rand`, `regex`, `regex_ext`, `regex_glob`, `serde`, `sort`, `sort_radix`, `stats`, `sync`, `sync_pool`, `template`, `template_compile`, `template_html`, `testing`, `ui`, `unicode`, `web`, `webaudio`, `webaudio_abi`, `webgl`, `webgl_abi`, `webgl_const`, `window`, `window_macos`, `yaml_idx`, `toml_idx` | Module tests, strict-borrow checks and backend or browser harnesses where available |
-| `Experimental` | `aead`, `bufio`, `cli`, `cookies`, `crypto`, `csv`, `decimal`, `dns`, `dns_name`, `ed25519`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `h2`, `h2_hdr`, `hpack`, `html`, `html_scan`, `http`, `http_frame`, `http_host`, `http_wire`, `multipart`, `png`, `pq`, `sha3`, `sha512`, `tar`, `time`, `tls`, `tls13`, `tls_hs`, `tls_net`, `toml`, `toml_scalar`, `url`, `uuid`, `ws`, `ws_wire`, `x25519`, `xml`, `xml_decl`, `xml_name`, `yaml`, `zip` | Resource caps, strict malformed-input tests and bounded fuzzing are required before promotion |
+| `Evolving` | `async`, `box`, `collections`, `context`, `map_hash`, `map_iter`, `owned_map`, `par`, `sort`, `sort_radix`, `sync`, `sync_pool` | Ownership checks and [threaded stress tests](bench/torture_tsan.py) |
+| `Evolving` | `bufio`, `cli`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `glob`, `kv`, `mock`, `net`, `time` | I/O limits, [filesystem traversal](bench/test_fs_traversal.py) and [recovery tests](bench/test_kv_recovery.py) |
+| `Evolving` | `aead`, `crypto`, `decimal`, `ed25519`, `rand`, `sha3`, `sha512`, `uuid`, `x25519` | Test vectors, input bounds and error handling |
+| `Evolving` | `csv`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `html`, `html_scan`, `json`, `json_builder`, `json_ext`, `png`, `regex`, `regex_ext`, `regex_glob`, `serde`, `tar`, `template`, `template_compile`, `template_html`, `toml`, `toml_idx`, `toml_scalar`, `unicode`, `xml`, `xml_decl`, `xml_name`, `yaml`, `yaml_idx`, `zip` | Resource limits, malformed inputs and [bounded parser fuzzing](bench/fuzz_tier3_parsers.py) |
+| `Evolving` | `cookies`, `dns`, `dns_name`, `h2`, `h2_hdr`, `hpack`, `http`, `http_frame`, `http_host`, `http_wire`, `multipart`, `tls`, `tls13`, `tls_hs`, `tls_net`, `url`, `ws`, `ws_wire` | Framing, resource limits and [protocol fuzzing](bench/fuzz_wave2b_proto.py) |
+| `Evolving` | `log`, `math`, `math3d`, `math_f32`, `stats`, `testing` | Cross-backend tests and boundary values |
+| `Evolving` | `gfx`, `ui`, `web`, `webaudio`, `webaudio_abi`, `webgl`, `webgl_abi`, `webgl_const`, `window` | Headless rendering and [browser tests](bench/web_features.py) |
+| `Evolving` | `metal`, `window_macos` | Native resource and window lifetime checks are in progress |
+| `Experimental` | `pq` | Key material cleanup is still under review |
 
-The protocol, parser and format modules remain `Experimental` until their resource caps, strict grammar, malformed-input tests and bounded fuzzing pass. Cryptography modules remain `Experimental` until their Tier 2 gates pass. Browser and native UI modules remain `Evolving` while their backend and lifecycle contracts continue to gain coverage.
+[`std/tls_net`](std/tls_net.qq) authenticates the server by pinning its raw 32-byte Ed25519 public key. Pass that key as `server_pk`. An empty string disables server authentication. A non-empty `sni` tells the server which name you requested. The client does not verify hostnames or validate X.509 certificate chains against the Web PKI. The hybrid `X25519MLKEM768` exchange uses the `Experimental` [`std/pq`](std/pq.qq) module.
 
 ## Exit-Code Contract (`Stable v0.7+`)
 

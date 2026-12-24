@@ -85,7 +85,7 @@ _check_fn(
       if reg==5: st.bp_ok=false
     if reg < 16 && (cs_mask & (1 << reg)) != 0 && !restored && (st.sv & (1 << reg))==0: st.dirty |= 1 << reg
     st.sp += 8
-    if reg < 16 { st.aliases &= ~(1 << reg); st.alias_unknown &= ~(1 << reg); st.range_valid &= ~(1 << reg) }
+    if reg < 16 { st.aliases &= ~(1 << reg); st.alias_unknown &= ~(1 << reg); range_drop(&st,1 << reg) }
     eq_kill(&st,(1<<4)|(if reg<16: 1<<reg else: 0))
     if reg == 0: st.eax_ok = false
     pc = nx; continue
@@ -94,7 +94,7 @@ _check_fn(
     if st.layout==0 || saves[st.layout-1].reg!=5 || saves[st.layout-1].off!=st.bp || !saves[st.layout-1].saved: return (false,"leave does not restore saved RBP slot",text_off+pc)
     st.layout=saves[st.layout-1].parent
     eq_kill(&st,(1<<4)|(1<<5))
-    st.sp = st.bp + 8; st.sv &= ~(1 << 5); st.bp_ok = false; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue
+    st.sp = st.bp + 8; st.sv &= ~(1 << 5); st.bp_ok = false; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); range_drop(&st,1 << 5); pc = nx; continue
    if k == XK_SUB_SP { eq_kill(&st,1<<4); st.sp -= imm; pc = nx; continue }
    if k == XK_ADD_SP:
     eq_kill(&st,1<<4); st.sp+=imm
@@ -106,12 +106,12 @@ _check_fn(
     pc=nx; continue
    if k == XK_SUB_SP_REG: return (false, "untracked RSP modification", text_off + pc)
    if k == XK_AND_SP { eq_kill(&st,1<<4); st.sp = 0; st.rem = 0; st.sv = 0; st.dirty = 0; st.did_and = true; pc = nx; continue }
-   if k == XK_BP_SP { eq_kill(&st,1<<5); if (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; st.bp = st.sp; st.bp_ok = true; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue }
+   if k == XK_BP_SP { eq_kill(&st,1<<5); if (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; st.bp = st.sp; st.bp_ok = true; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); range_drop(&st,1 << 5); pc = nx; continue }
    if k == XK_SP_BP { if !st.bp_ok { return (false, "mov rsp, rbp without active frame", text_off + pc) }; eq_kill(&st,1<<4); st.sp = st.bp; pc = nx; continue }
-   if k == XK_LEA_BP { if !st.bp_ok { return (false, "lea rbp, [rbp+disp] without active frame", text_off + pc) }; eq_kill(&st,1<<5); st.bp += imm; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue }
+   if k == XK_LEA_BP { if !st.bp_ok { return (false, "lea rbp, [rbp+disp] without active frame", text_off + pc) }; eq_kill(&st,1<<5); st.bp += imm; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); range_drop(&st,1 << 5); pc = nx; continue }
    if k == XK_LEA_SP { if !st.bp_ok { return (false, "lea rsp, [rbp+disp] without active frame", text_off + pc) }; eq_kill(&st,1<<4); st.sp = st.bp + imm; pc = nx; continue }
-   if k == XK_ADJ_BP { eq_kill(&st,1<<5); if st.bp_ok { st.bp += imm } elif (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue }
-   if k == XK_EAX_IMM { eq_kill(&st,1); st.eax = imm; st.eax_ok = true; st.aliases &= ~1; st.alias_unknown &= ~1; st.range_valid &= ~1; if track && (meta.val&7)==1: range_set(&st,0,imm); pc = nx; continue }
+   if k == XK_ADJ_BP { eq_kill(&st,1<<5); if st.bp_ok { st.bp += imm } elif (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); range_drop(&st,1 << 5); pc = nx; continue }
+   if k == XK_EAX_IMM { eq_kill(&st,1); st.eax = imm; st.eax_ok = true; st.aliases &= ~1; st.alias_unknown &= ~1; range_drop(&st,1); if track && (meta.val&7)==1: range_exact(&st,0,imm); pc = nx; continue }
    if mem_write:
     stack_mem,addr=stack_addr(&st,mb,imm)
     if mb<16 && !stack_mem && (st.alias_unknown&(1<<mb))!=0:
@@ -140,7 +140,7 @@ _check_fn(
     volatile=0xffff&~cs_mask
     if track { eq_kill(&st,volatile); mem_kill_mask(&st,volatile) }
     st.eax_ok=false; st.divisors&=cs_mask; st.aliases&=cs_mask
-    st.alias_unknown&=cs_mask; st.range_valid&=cs_mask
+    st.alias_unknown&=cs_mask; st.range_floor_valid&=cs_mask; st.range_valid&=cs_mask
     pc=nx; continue
    if k == XK_JMP:
     t = ((nx as int) + imm) as uint

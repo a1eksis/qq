@@ -1,6 +1,6 @@
 /// Narrow loop facts whose bound follows from the full-width unsigned instruction sequence.
 import verify_x64_decode.*
-import verify_x64_state: XSt, XMem, XJoin, XMEM_N, mem_find
+import verify_x64_state: XSt, XMem, XJoin, XMEM_N, mem_find, range_drop
 
 pkg struct XBr:
  site, next uint
@@ -152,7 +152,7 @@ _merge_state(a *XSt, b const *XSt, back bool, growth *uint) bool:
  while bits!=0:
   r=ctz(bits); bits&=bits-1; bit=1<<r
   if (b.range_valid&bit)==0:
-   a.range_valid&=~bit; changed=true
+   range_drop(a,bit); changed=true
   elif b.range_hi[r]>a.range_hi[r]:
    if back && (*growth&bit)!=0:
     // Widen in at most one step per bit. A dominating loop condition
@@ -164,6 +164,16 @@ _merge_state(a *XSt, b const *XSt, back bool, growth *uint) bool:
     a.range_hi[r]=b.range_hi[r]
     if back: *growth|=bit
    changed=true
+ bits=a.range_floor_valid
+ while bits!=0:
+  r=ctz(bits); bits&=bits-1; bit=1<<r
+  if (b.range_floor_valid&bit)==0 || (b.range_valid&bit)==0:
+   a.range_floor_valid&=~bit; changed=true
+  elif b.range_lo[r]<a.range_lo[r]:
+   a.range_lo[r]=b.range_lo[r]; changed=true
+ old_floor=a.range_floor_valid
+ a.range_floor_valid &= a.range_valid
+ if a.range_floor_valid!=old_floor: changed=true
  if _join_mem(&a.mem,&b.mem,back,b.edge_mask,b.edge_hi,growth): changed=true
  changed
 

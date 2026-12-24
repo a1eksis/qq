@@ -33,6 +33,17 @@ main() int uses io:
  0
 """
 
+DESCENDING_INDEX_PROG = """\
+octal(v uint) byte:
+ h byte[512]
+ i=135
+ while v>0&&i>124&&i<=135 { i--; h[i]=(48+(v&7)) as byte; v>>=3 }
+ h[134]
+main() int:
+ if octal(538) != '2': return 1
+ 0
+"""
+
 ENCODING_PROG = """\
 import std/encoding
 import std/str
@@ -737,6 +748,34 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
         "39 d1 72 04 c6 04 14 01 48 83 c4 10 5b c3"
     )
     elf("32bit_reverse_cmp_does_not_bound_64bit_index", narrow_reverse_cmp_index, "untracked indexed stack write")
+
+    floor_zero_underflow = bytes.fromhex(
+        "53 48 83 ec 10 31 db 48 83 eb 01 c6 04 1c 01 48 83 c4 10 5b c3"
+    )
+    elf("lower_bound_zero_then_subtract_one", floor_zero_underflow, "untracked indexed stack write")
+    signed_upper_guard = bytes.fromhex(
+        "53 48 83 ec 10 48 89 fb 48 83 fb 08 7f 08 48 83 eb 01 "
+        "c6 04 1c 01 48 83 c4 10 5b c3"
+    )
+    elf("signed_branch_does_not_make_unsigned_index_bound", signed_upper_guard,
+        "untracked indexed stack write")
+    bypassed_floor_guard = bytes.fromhex(
+        "53 48 83 ec 10 48 89 fb 48 83 fb 08 77 12 85 f6 75 06 "
+        "48 83 fb 00 74 08 48 83 eb 01 c6 04 1c 01 48 83 c4 10 5b c3"
+    )
+    elf("join_drops_bypassed_positive_floor", bypassed_floor_guard,
+        "untracked indexed stack write")
+    copied_floor_index = bytes.fromhex(
+        "53 48 83 ec 10 48 89 fb 48 89 d9 48 83 fb 08 77 0e "
+        "48 83 fb 00 74 08 48 83 e9 01 c6 04 0c 01 48 83 c4 10 5b c3"
+    )
+    elf("full_width_copy_preserves_guarded_index", copied_floor_index)
+    narrow_copied_floor_index = bytes.fromhex(
+        "53 48 83 ec 10 48 89 fb 89 d9 83 f9 08 77 0d 83 f9 00 74 08 "
+        "48 83 eb 01 c6 04 1c 01 48 83 c4 10 5b c3"
+    )
+    elf("32bit_copy_does_not_preserve_full_width_floor", narrow_copied_floor_index,
+        "untracked indexed stack write")
 
     bounded_header_only_r13 = bytes.fromhex(
         "55 48 89 e5 41 55 48 81 ec 80 00 00 00 45 31 ed "
@@ -1443,6 +1482,17 @@ def main():
                 env=env, check=True,
             )
             print(f"  PASS {tgt:15s}: selfhost/src/main.qq --release --verify-output!")
+
+        descending_src = td / "descending_index.qq"
+        descending_src.write_text(DESCENDING_INDEX_PROG)
+        descending_exe = td / "descending_index"
+        subprocess.run(
+            [qq, "build", "--release", "-t", "x86_64-linux", "--verify-output",
+             "-o", str(descending_exe), str(descending_src)],
+            env=env, check=True,
+        )
+        subprocess.run([str(descending_exe)], env=env, check=True)
+        print("  PASS x86_64-linux: descending indexed stack write retains verifier bounds!")
 
     print("ALL adversarial verification & receipt checks PASSED!")
 

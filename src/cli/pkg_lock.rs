@@ -1,0 +1,420 @@
+//! Read locked package inputs without fetching or updating a dependency.
+use super::pkg_policy::UnsafePolicy;
+use super::pkg_tree::{self, Tree};
+use super::project::{Manifest, manifest_field};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+pub(super) const MAX_METADATA: u64 = 4 << 20;
+pub(super) const MAX_PACKAGES: usize = 512;
+
+pub(super) fn metadata(path: &Path) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(m) if !m.is_file() => return Err(format!("not a regular file: {}", path.display())),
+        Err(e) => return Err(e.to_string()),
+        _ => {}
+    }
+    let mut text = String::new();
+    fs::File::open(path).map_err(|e| e.to_string())?.take(MAX_METADATA + 1)
+        .read_to_string(&mut text).map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_METADATA { return Err("resolve_limit_metadata".into()); }
+    Ok(Some(text))
+}
+
+pub(super) fn valid_name(s: &str) -> bool {
+    s.len() <= 64 && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn outside_strings(s: &str) -> impl Iterator<Item = (usize, u8)> {
+    let mut quote = 0;
+    let mut escape = false;
+    s.bytes().enumerate().filter(move |&(_, b)| {
+        if escape { escape = false; }
+        else if quote == 0 {
+            if !matches!(b, b'"' | b'\'') { return true; }
+            quote = b;
+        } else if b == quote { quote = 0; }
+        else if quote == b'"' && b == b'\\' { escape = true; }
+        false
+    })
+}
+
+fn unquoted(s: &str, sep: u8) -> Option<usize> {
+    outside_strings(s).find(|&(_, b)| b == sep).map(|(i, _)| i)
+}
+
+pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(|line| line[..unquoted(line, b'#').unwrap_or(line.len())].trim()).filter(|s| !s.is_empty())
+}
+
+pub(super) fn pair(line: &str) -> Result<Option<(Cow<'_, str>, &str)>, String> {
+    let (key, rest) = manifest_field(line, true).ok_or("bad_escape")?;
+    if key.contains('\0') { return Err("bad_escape".into()); }
+    Ok(rest.trim_start().strip_prefix('=').map(|s| (key, s.trim())))
+}
+
+pub(super) fn scalar(raw: &str) -> Result<Cow<'_, str>, String> {
+    let (v, tail) = manifest_field(raw, false).ok_or("bad_escape")?;
+    if v.contains('\0') || !tail.trim().is_empty() { return Err("bad_escape".into()); }
+    Ok(v)
+}
+
+pub(super) fn array(s: &str) -> Option<Vec<String>> {
+    let mut t = s.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let mut values = Vec::new();
+    while !t.is_empty() {
+        if !t.starts_with(['"', '\'']) { return None; }
+        let (item, rest) = manifest_field(t, false)?;
+        if item.contains('\0') { return None; }
+        values.push(item.into_owned());
+        t = rest.trim_start();
+        if !t.is_empty() { t = t.strip_prefix(',')?.trim_start(); }
+    }
+    Some(values)
+}
+
+type Dependencies = BTreeMap<String, String>;
+
+fn spec(value: &str) -> Option<String> {
+    let Some(mut body) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        if !value.starts_with(['"', '\'']) { return None; }
+        let v = scalar(value).ok()?;
+        return (v == "latest" || version(&v)).then(|| format!("registry:{v}"));
+    };
+    let mut parts = BTreeMap::new();
+    while !body.is_empty() {
+        let mut depth = 0usize;
+        let mut cut = body.len();
+        for (i, b) in outside_strings(body) {
+            match b {
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.checked_sub(1)?,
+                b',' if depth == 0 => { cut = i; break; }
+                _ => {}
+            }
+        }
+        if depth != 0 || cut + 1 == body.len() { return None; }
+        let part = body[..cut].trim();
+        body = body[cut..].strip_prefix(',').unwrap_or("");
+        if part.is_empty() { return None; }
+        let (k, raw) = pair(part).ok()??;
+        if !matches!(k.as_ref(), "path" | "git" | "rev" | "url" | "version") { continue; }
+        if !raw.starts_with(['"', '\'']) { return None; }
+        let v = scalar(raw).ok()?;
+        if v.is_empty() || (k == "version" && v != "latest" && !version(&v)) { return None; }
+        if parts.insert(k, v).is_some() { return None; }
+    }
+    for key in ["path", "git", "url", "version"] {
+        let Some(v) = parts.get(key) else { continue };
+        return Some(match key {
+            "version" => format!("registry:{v}"),
+            "git" => format!("git:{v}#{}", parts.get("rev").map_or("HEAD", Cow::as_ref)),
+            _ => format!("{key}:{v}"),
+        });
+    }
+    None
+}
+
+// The root and [package] share these two metadata fields.
+fn project_name(s: &str) -> bool {
+    s.len() <= 64 && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn version(s: &str) -> bool {
+    let unpadded = |s: &str| !s.is_empty() && (s == "0" || !s.starts_with('0'));
+    let ids = |s: &str, pre: bool| s.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (!pre || !part.bytes().all(|b| b.is_ascii_digit()) || unpadded(part))
+    });
+    let mut core = s.strip_prefix('v').unwrap_or(s);
+    if let Some((left, build)) = core.split_once('+') {
+        if !ids(build, false) { return false; }
+        core = left;
+    }
+    if let Some((left, pre)) = core.split_once('-') {
+        if !ids(pre, true) { return false; }
+        core = left;
+    }
+    core.split('.').count() == 3 && core.split('.').all(|n| unpadded(n) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Split the TOML path before decoding. A quoted dot belongs to the key.
+fn component(raw: &str) -> Result<(Cow<'_, str>, &str), String> {
+    let (head, tail) = if let Some(i) = unquoted(raw, b'.') {
+        let tail = raw[i + 1..].trim();
+        if tail.is_empty() { return Err("bad_manifest".into()); }
+        (raw[..i].trim(), tail)
+    } else { (raw.trim(), "") };
+    if head.starts_with(['"', '\'']) { return Ok((scalar(head)?, tail)); }
+    if head.is_empty() || !head.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return Err("bad_manifest".into());
+    }
+    Ok((head.into(), tail))
+}
+
+// Consume complete array values even in unrelated tables. A nested row may look like a header.
+fn value<'a>(raw: &'a str, lines: &mut impl Iterator<Item = &'a str>, error: &str) -> Result<Cow<'a, str>, String> {
+    let mut body = Cow::Borrowed(raw);
+    if raw.starts_with('[') {
+        let mut depth = 0usize;
+        let mut line = raw;
+        loop {
+            for (_, b) in outside_strings(line) {
+                match b {
+                    b'[' => depth += 1,
+                    b']' => depth = depth.checked_sub(1).ok_or(error)?,
+                    _ => {}
+                }
+            }
+            if depth == 0 { break; }
+            line = lines.next().ok_or(error)?;
+            body.to_mut().push('\n');
+            body.to_mut().push_str(line);
+        }
+    }
+    Ok(body)
+}
+
+/// Read the project metadata and the application's two package tables.
+pub(super) fn tables(text: &str) -> Result<(Dependencies, UnsafePolicy), String> {
+    let mut deps = Dependencies::new();
+    let mut rules = UnsafePolicy::default();
+    let mut lines = fields(text);
+    let mut section = "";
+    let mut seen = BTreeSet::new();
+    while let Some(line) = lines.next() {
+        let header = line.starts_with('[');
+        let repeated = line.starts_with("[[");
+        let grant = section == "allow-unsafe";
+        let (path, body) = if header {
+            let (prefix, suffix) = if repeated { ("[[", "]]") } else { ("[", "]") };
+            let path = line.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)).ok_or("bad_manifest")?;
+            (path, Cow::Borrowed(""))
+        } else {
+            let bad = match section {
+                "allow-unsafe" => "bad_allow_unsafe_line",
+                "deps" => "bad_dep_line",
+                _ => "bad_manifest",
+            };
+            let eq = unquoted(line, b'=').ok_or(bad)?;
+            let raw = line[eq + 1..].trim();
+            if raw.is_empty() { return Err(bad.into()); }
+            let body = value(raw, &mut lines, if grant { "bad_allow_unsafe" } else { bad })?;
+            (&line[..eq], body)
+        };
+        if !header && section == "other" { continue; }
+        let (mut key, mut tail) = component(path)?;
+        if !header && (grant || section == "deps") {
+            if !tail.is_empty() { return Err(if grant { "bad_allow_unsafe".into() } else { format!("bad_pkg:{key}") }); }
+            if !valid_name(&key) { return Err(format!("bad_pkg:{key}")); }
+            if grant {
+                rules.insert(key.into_owned(), array(&body).ok_or("bad_allow_unsafe")?)?;
+            } else {
+                if deps.contains_key(key.as_ref()) { return Err(format!("dup_dep:{key}")); }
+                if deps.len() == MAX_PACKAGES { return Err("resolve_limit_packages".into()); }
+                let src = spec(&body).ok_or_else(|| format!("bad_spec:{key}"))?;
+                deps.insert(key.into_owned(), src);
+            }
+            continue;
+        }
+        let nested = (header || section.is_empty()) && key == "package" && !tail.is_empty();
+        if nested {
+            // A dotted assignment already defines its parent table.
+            if !header { seen.insert("package"); }
+            (key, tail) = component(tail)?;
+        }
+        let quoted = tail.is_empty() && body.starts_with(['"', '\'']);
+        match key.as_ref() {
+            "name" | "version" => {
+                let (name, bad) = if key == "name" { ("name", "bad_name") } else { ("version", "bad_version") };
+                if !quoted || !seen.insert(name) { return Err(bad.into()); }
+                let v = scalar(&body)?;
+                let valid = if name == "name" { project_name(&v) } else { version(&v) };
+                if !valid { return Err(bad.into()); }
+            }
+            "deps" | "allow-unsafe" | "package" => {
+                if !header || repeated || nested || !tail.is_empty() { return Err("bad_manifest".into()); }
+                let (name, dup) = match key.as_ref() {
+                    "deps" => ("deps", "dup_deps_section"),
+                    "allow-unsafe" => ("allow-unsafe", "dup_allow_unsafe_section"),
+                    _ => ("package", "bad_manifest"),
+                };
+                if !seen.insert(name) { return Err(dup.into()); }
+                section = name;
+            }
+            _ if header => section = "other",
+            "entry" | "src" | "src_dir" | "std" if section.is_empty() && !nested && !quoted =>
+                return Err("bad_manifest".into()),
+            _ => {}
+        }
+    }
+    Ok((deps, rules))
+}
+
+#[derive(Default)]
+struct Pin {
+    pub name: String,
+    pub source: String,
+    pub sha: String,
+    pub deps: BTreeSet<String>,
+    commit: String,
+}
+
+fn finish(row: Pin, pins: &mut BTreeMap<String, Pin>, edges: &mut usize) -> Result<(), String> {
+    if !valid_name(&row.name) { return Err(format!("lock_bad_pkg:{}", row.name)); }
+    if row.source.is_empty() { return Err(format!("lock_no_src:{}", row.name)); }
+    if !row.commit.is_empty() && (!row.source.starts_with("git:") || !matches!(row.commit.len(), 40 | 64)
+        || !row.commit.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+    { return Err(format!("lock_bad_commit:{}", row.name)); }
+    if row.sha.len() != 64 || !row.sha.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+        return Err(format!("lock_bad_sha:{}", row.name));
+    }
+    if row.deps.iter().any(|s| !valid_name(s)) { return Err("lock_bad_dep".into()); }
+    if pins.contains_key(&row.name) { return Err(format!("lock_dup_pkg:{}", row.name)); }
+    if pins.len() >= MAX_PACKAGES { return Err("resolve_limit_packages".into()); }
+    *edges += row.deps.len();
+    if *edges > 4096 { return Err("resolve_limit_edges".into()); }
+    pins.insert(row.name.clone(), row);
+    Ok(())
+}
+
+fn parse(text: &str) -> Result<BTreeMap<String, Pin>, String> {
+    let mut pins = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    let mut edges = 0;
+    let mut active: Option<Pin> = None;
+    for line in fields(text) {
+        if line.starts_with('[') && line.ends_with(']') {
+            if let Some(pin) = active.take() { finish(pin, &mut pins, &mut edges)?; }
+            keys.clear();
+            if line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")).is_some_and(|s| s.trim() == "pkg") {
+                active = Some(Pin::default());
+            }
+        } else if let Some(row) = &mut active {
+            let (k, v) = pair(line)?.ok_or("lock_bad_line")?;
+            if !keys.insert(k.clone()) { return Err(format!("lock_dup_key:{k}")); }
+            match k.as_ref() {
+                "name" => row.name = scalar(v)?.into_owned(),
+                "source" => row.source = scalar(v)?.into_owned(),
+                "commit" => row.commit = scalar(v)?.into_owned(),
+                "sha256" => row.sha = scalar(v)?.into_owned(),
+                "deps" => row.deps = array(v).ok_or("lock_bad_deps")?.into_iter().collect(),
+                "version" | "effects" => { scalar(v)?; }
+                _ => {}
+            }
+        }
+    }
+    if let Some(pin) = active { finish(pin, &mut pins, &mut edges)?; }
+    Ok(pins)
+}
+
+// The first queued reference chooses a module's name and import scope.
+// Other references to the same file can carry different lock identities.
+pub(super) struct Source {
+    pub path: PathBuf,
+    pub owner: Option<String>,
+    pub entry: bool,
+}
+
+impl Source {
+    pub fn local(path: PathBuf) -> Self { Self { path, owner: None, entry: false } }
+
+    fn locked(path: PathBuf, name: &str, entry: bool) -> Self {
+        Self { path, owner: Some(name.to_owned()), entry }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Packages {
+    pins: Option<BTreeMap<String, Pin>>,
+    missing: bool,
+    trees: BTreeMap<String, Tree>,
+    pub mounted: BTreeSet<String>,
+}
+
+fn source_matches(root: &Path, name: &str, wanted: &str, source: &str) -> bool {
+    if let Some(version) = wanted.strip_prefix("registry:") {
+        let Some((_, frag)) = source.strip_prefix("registry:").and_then(|s| s.rsplit_once('#')) else { return false };
+        return frag.strip_prefix(name).and_then(|s| s.strip_prefix('@'))
+            .is_some_and(|actual| version == "latest" || actual == version);
+    }
+    if wanted.starts_with("git:") && wanted.ends_with('#') { return false; }
+    if wanted == source { return true; }
+    if let (Some(a), Some(b)) = (wanted.strip_prefix("path:"), source.strip_prefix("path:")) {
+        let (a, b) = (root.join(a), root.join(b));
+        return a.is_dir() && b.is_dir() && a.canonicalize().is_ok_and(|x| b.canonicalize().is_ok_and(|y| x == y));
+    }
+    false
+}
+
+impl Packages {
+    pub fn tree(&self, name: &str) -> &Tree {
+        &self.trees[&self.pins.as_ref().unwrap()[name].sha]
+    }
+
+    pub fn owners<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a str> {
+        self.mounted.iter().filter(move |name| self.tree(name).sources.contains_key(path)).map(String::as_str)
+    }
+
+    pub fn peer(&self, owner: &str, dir: &Path, imp: &str) -> Result<Option<Source>, String> {
+        let tree = self.tree(owner);
+        let rel = qq_file(imp)?;
+        Ok([dir, &tree.root].into_iter().map(|base| base.join(&rel)).find(|p| tree.sources.contains_key(p))
+            .map(|path| Source::locked(path, owner, false)))
+    }
+
+    // Explicit imports prefer a lock pin, implicit peers prefer the local source tree.
+    pub fn resolve(&mut self, mf: &Manifest, parent: Option<&str>, imp: &str, explicit: bool) -> Result<Option<Source>, String> {
+        let (root, deps) = (&mf.root, &mf.deps);
+        if self.missing || imp.starts_with("./") || imp.starts_with("std/") { return Ok(None); }
+        let (name, rest) = imp.split_once('/').unwrap_or((imp, ""));
+        if !valid_name(name) { return Ok(None); }
+        if self.pins.is_none() {
+            let Some(text) = metadata(&root.join("qq.lock"))? else { self.missing = true; return Ok(None) };
+            self.pins = Some(parse(&text)?);
+        }
+        let pins = self.pins.as_ref().unwrap();
+        if let Some(owner) = parent && owner != name && !pins[owner].deps.contains(name) {
+            return Ok(None);
+        }
+        let Some(pin) = pins.get(name) else {
+            if explicit && parent.is_none() && deps.contains_key(name) { return Err("not_locked".into()); }
+            return Ok(None);
+        };
+        if !self.mounted.contains(name) {
+            if let Some(wanted) = deps.get(name) && !source_matches(root, name, wanted, &pin.source) {
+                return Err(format!("drift:{name}"));
+            }
+            if !self.trees.contains_key(&pin.sha) {
+                self.trees.insert(pin.sha.clone(), pkg_tree::load(&pin.sha)?);
+            }
+            self.mounted.insert(name.to_string());
+        }
+        let tree = &self.trees[&pin.sha];
+        if !rest.is_empty() {
+            let path = tree.root.join(qq_file(rest)?);
+            return Ok(tree.sources.contains_key(&path).then(|| Source::locked(path, name, false)));
+        }
+        for base in ["lib", name, "main"] {
+            let path = tree.root.join(format!("{base}.qq"));
+            if tree.sources.contains_key(&path) {
+                return Ok(Some(Source::locked(path, name, true)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn qq_file(path: &str) -> Result<PathBuf, String> {
+    let rel = pkg_tree::relative(path)?;
+    let mut p = PathBuf::from(rel.as_ref());
+    if p.as_os_str().is_empty() { return Err("empty package path".into()); }
+    if !rel.ends_with(".qq") { p.add_extension("qq"); }
+    Ok(p)
+}

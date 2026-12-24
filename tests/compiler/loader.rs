@@ -253,7 +253,7 @@ fn quoted_manifest_paths_select_entry_and_imports() {
         r#""s\u0072c" = "code\U000000231=app"
 entry = 'app#1/start.qq' # entry"#,
     ] {
-        dir.write("qq.toml", &format!("{header}\n[deps]\nsrc = 'ignored'\n"));
+        dir.write("qq.toml", &format!("{header}\n[deps]\nsrc = '1.2.3'\n"));
         let r = Command::new(env!("CARGO_BIN_EXE_qqc")).current_dir(&dir.0).arg("check").output().unwrap();
         assert!(r.status.success(), "{header}: {}", String::from_utf8_lossy(&r.stderr));
     }

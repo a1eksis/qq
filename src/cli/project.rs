@@ -1,4 +1,6 @@
+use super::{pkg_lock, pkg_policy::UnsafePolicy};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -10,14 +12,16 @@ pub struct Manifest {
     pub entry: PathBuf,
     pub src_dir: PathBuf,
     pub std_dir: Option<PathBuf>,
+    pub allow_unsafe: UnsafePolicy,
+    pub deps: BTreeMap<String, String>,
 }
 
 impl Manifest {
     pub fn discover(start: &Path) -> Result<Option<Self>, String> {
-        Self::nearest(start, None)
+        Self::nearest(start, None, false)
     }
 
-    pub(super) fn nearest(start: &Path, stop: Option<&Path>) -> Result<Option<Self>, String> {
+    pub(super) fn nearest(start: &Path, stop: Option<&Path>, project: bool) -> Result<Option<Self>, String> {
         let mut dir = if start.is_file() {
             let Some(p) = start.parent() else { return Ok(None); };
             p.to_path_buf()
@@ -34,7 +38,7 @@ impl Manifest {
                 }
                 if meta.file_type().is_file() {
                     let text = fs::read_to_string(&cand).map_err(|e| format!("cannot read {}: {e}", cand.display()))?;
-                    if !text.is_empty() { return parse_manifest(root, &text).map(Some); }
+                    if !text.is_empty() { return parse_manifest(root, &text, project).map(Some); }
                 }
             }
             // Preserve named paths, including symlink/.., until only the cwd or its parents remain.
@@ -64,7 +68,7 @@ fn safe_manifest_path(root: &Path, val: &str) -> Option<PathBuf> {
 }
 
 // Read only a root-level key or string value. '#' and '=' inside quotes are data.
-fn manifest_field(raw: &str, key: bool) -> Option<(Cow<'_, str>, &str)> {
+pub(super) fn manifest_field(raw: &str, key: bool) -> Option<(Cow<'_, str>, &str)> {
     let s = raw.trim_start();
     let mut chars = s.chars();
     let Some(q @ ('\'' | '"')) = chars.next() else {
@@ -93,7 +97,7 @@ fn manifest_field(raw: &str, key: bool) -> Option<(Cow<'_, str>, &str)> {
     None
 }
 
-fn parse_manifest(root: &Path, text: &str) -> Result<Manifest, String> {
+fn parse_manifest(root: &Path, text: &str, project: bool) -> Result<Manifest, String> {
     let mp = |val: &str| safe_manifest_path(root, val).ok_or_else(|| format!("unsafe or escaping path in {}/qq.toml: '{val}'", root.display()));
     let mut entry = Cow::Borrowed("src/main.qq");
     let mut src_dir = Cow::Borrowed("src");
@@ -115,12 +119,17 @@ fn parse_manifest(root: &Path, text: &str) -> Result<Manifest, String> {
         if !tail.is_empty() && !tail.starts_with('#') { return Err(bad_string()); }
         if !val.is_empty() { *path = val; }
     }
+    let (deps, allow_unsafe) = if project {
+        pkg_lock::tables(text).map_err(|e| format!("{}/qq.toml: {e}", root.display()))?
+    } else { Default::default() };
     // Check the paths the manifest selected, including any defaults still in use.
     Ok(Manifest {
         root: root.to_path_buf(),
         entry: mp(&entry)?,
         src_dir: mp(&src_dir)?,
         std_dir: if std_dir.is_empty() { None } else { Some(mp(&std_dir)?) },
+        allow_unsafe,
+        deps,
     })
 }
 
@@ -180,13 +189,6 @@ pub(super) fn safe_join_file_cached(base: &Path, rel: &str, canon_bases: &mut st
     let pc = fs::canonicalize(&p).map_err(|e| format!("canonicalize {}: {e}", p.display()))?;
     if !pc.starts_with(base_canon.as_path()) { return Err(format!("import escapes root: '{rel}'")); }
     Ok(Some(pc))
-}
-
-pub fn ensure_no_locked_import(root: &Path) -> Result<(), String> {
-    if root.join("qq.lock").is_file() {
-        return Err("locked package imports are handled by pure-qq bin/qq (run ./selfhost/bootstrap.sh --install)".into());
-    }
-    Ok(())
 }
 
 #[cfg(unix)]

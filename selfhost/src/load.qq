@@ -1,7 +1,7 @@
 /// Manifest discovery (`qq.toml`), hardened BFS module loader, dir cache, and locked-pkg resolution.
 
 import ast.*; import pkg_cache.*; import pool.*
-struct Manifest: found bool, err,root, entry, src_dir, std_dir str
+struct Manifest: found bool, err,root, entry, src_dir, std_dir, text str
 
 _ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
 
@@ -9,10 +9,11 @@ struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, canons Vec<str>, canon_i
 struct PkgInfo: src_dir,src_canon str
 struct PkgState:
  root,err str
- probed,has_lock,loaded,declared bool
+ probed,has_lock,loaded bool
  pkgs Vec<pkg_lock.LockedPkg>
  deps Vec<pkg_manifest.Dep>
  resolved Vec<PkgInfo>
+ policy pkg_policy.Policy
  pp Pool
 struct QMod: path str, canon str, forced str, pkg_root str, pkg_canon str, pkg_idx uint, in_std bool
 struct ImpRes: st uint, item QMod
@@ -53,7 +54,7 @@ _has_dir(dirs const *Vec<str>, d str) bool:
 discover_manifest(sp *Pool, start str, win bool=false, stop str="", fresh ?const *Manifest=none, dc ?*DirCache=none) Manifest uses alloc mem io:
  dir = sp.dup(start)
  while stop.len==0 || dir!=stop:
-  if mf=fresh { if mf.found && dir==mf.root: return Manifest{found=true err=sp.dup(mf.err) root=sp.dup(mf.root) entry=sp.dup(mf.entry) src_dir=sp.dup(mf.src_dir) std_dir=sp.dup(mf.std_dir)} }
+  if mf=fresh { if mf.found && dir==mf.root: return Manifest{found=true err=sp.dup(mf.err) root=sp.dup(mf.root) entry=sp.dup(mf.entry) src_dir=sp.dup(mf.src_dir) std_dir=sp.dup(mf.std_dir) text=sp.dup(mf.text)} }
   cand = join_raw(sp, dir, "qq.toml")
   k = fs.path_kind(cand)
   if k == fs.PK_LINK: return Manifest{err=join2(sp,"qqc: symlinked manifest rejected: ", cand)}
@@ -120,7 +121,7 @@ _parse_manifest(sp *Pool, root str, text str, dc ?*DirCache=none) Manifest uses 
  if raw_std.len > 0:
   stdd = _check_mf_rel(sp, root, rc, "std", raw_std, &err, dc)
   if stdd.len == 0: return Manifest{=err}
- Manifest{=root found=true entry=ep src_dir=sd std_dir=stdd}
+ Manifest{=root found=true entry=ep src_dir=sd std_dir=stdd =text}
 
 find_trusted_std_dir(sp *Pool, dc ?*DirCache=none) str uses alloc mem io:
  if ep = os.env("QQ_STD"):
@@ -219,9 +220,6 @@ _pkg_get(ps *PkgState, name str, check_unlocked bool, dc ?*DirCache=none) uint u
  li=pkg_lock.find_pkg(&ps.pkgs,name)
  if li==NO && !check_unlocked: return NO
  if li!=NO && ps.resolved[li].src_dir.len>0: return li
- if !ps.declared:
-  if !pkg_manifest.read_deps(&ps.pp,ps.root,&ps.deps,&ps.err): return NO
-  ps.declared=true
  sd=pkg_resolve.resolve_dep_dir(&ps.pp,ps.root,name,&ps.pkgs,li,&ps.deps,&ps.err)
  if sd.len==0: return NO
  sc=_canon(&ps.pp,sd,dc)
@@ -395,6 +393,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
   _push_dir(&dirs, mf.root); mc2 = dc.canon(&lsp,mf.root); if mc2.len > 0: _push_dir(&user_roots, mc2)
  if sdir.len > 0: _push_dir(&dirs, sdir)
  ps = _pkg_new(if mf.found: mf.root else: "")
+ if mf.found && !pkg_manifest.parse_deps_str(&lsp,mf.text,&ps.deps,&ps.err,&ps.policy): return load_error(ctx,join2(&lsp,"qqc: qq.toml: ",ps.err))
  seen_p = map.str_new(); seen_n = map.str_new(); miss = map.str_new(); rmap = map.str_new()
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
  tail=query_cache.Tail{copy=pool_new()}
@@ -493,7 +492,8 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    target=sc.seen.get(b.path) ?? NO
    if ctx.imports[b.slot].target!=target { ctx.imports[b.slot].target=target; plan.changed=true }
  if ok && (ctx.errs==0 || docs.len>0): source_path.assign_origins(ctx,&lsp,&q,&seen_p,tstd_c,plan)
- if docs.len>0 && ps.declared: pkg_resolve.editor_roots(ctx,&ps)
+ if ok && ctx.errs==0: pkg_policy.bind(ctx,&ps,plan)
+ if docs.len>0 && ps.deps.len>0: pkg_resolve.editor_roots(ctx,&ps)
  if out=peers: opened.publish(&ctx.sp,out)
- plan.locked=ps.has_lock
+ plan.locked=ps.has_lock || ps.deps.len!=0
  ok && ctx.errs == 0

@@ -91,7 +91,8 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
  if alias.len > 0 && pos.len > 1: return _print_err("as_single_spec", as_json)
  err = ""
  deps = vec.new<Dep>();manifest=""
- if !read_deps(sp, root, &deps, &err,&manifest): return _print_err(err, as_json)
+ policy=pkg_policy.Policy{}
+ if !read_deps(sp, root, &deps, &err,&manifest,policy=&policy): return _print_err(err, as_json)
  pins = vec.new<LockedPkg>(); has_l = false;lock=""
  if !read_lockfile(sp, root, &pins, &has_l, &err,&lock): return _print_err(err, as_json)
  added = vec.new<Dep>()
@@ -108,7 +109,7 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
   if changed.has(deps[i].name): _ = deps.swap_remove(i)
  if has_l: _prune_added_pins(&deps, &changed, &pins)
  deps.extend_slice(added[..])
- ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, has_l, true, true)
+ ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pins, has_l, true, true)
  if !ro.ok: return _print_err(ro.err, as_json)
  if has_allow && !_check_allow(sp, &ro.pkgs, allow_mask, &err): return _print_err(err, as_json)
  if !dry:
@@ -136,13 +137,14 @@ _cmd_rm(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem:
  nm = sp.dup(pos[0])
  err = ""
  deps = vec.new<Dep>();manifest=""
- if !read_deps(sp, root, &deps, &err,&manifest): return _print_err(err, as_json)
+ policy=pkg_policy.Policy{}
+ if !read_deps(sp, root, &deps, &err,&manifest,policy=&policy): return _print_err(err, as_json)
  di = find_pkg(&deps,nm)
  if di==ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
  _=deps.swap_remove(di)
  pins = vec.new<LockedPkg>(); has_l = false;lock=""
  if !read_lockfile(sp, root, &pins, &has_l, &err,&lock): return _print_err(err, as_json)
- ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, has_l, true, true)
+ ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pins, has_l, true, true)
  if !ro.ok: return _print_err(ro.err, as_json)
  changed = map.str_new()
  changed.set(nm, ast.NO)
@@ -156,11 +158,12 @@ _cmd_rm(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem:
 _cmd_sync(sp *Pool, root str, is_sync bool, has_allow bool, allow_mask uint, as_json bool, locked bool=false) int uses io alloc mem:
  err = ""
  deps = vec.new<Dep>()
- if !read_deps(sp, root, &deps, &err): return _print_err(err, as_json)
+ policy=pkg_policy.Policy{}
+ if !read_deps(sp, root, &deps, &err,policy=&policy): return _print_err(err, as_json)
  pins = vec.new<LockedPkg>(); has_l = false
  if is_sync && !read_lockfile(sp, root, &pins, &has_l, &err): return _print_err(err, as_json)
  if locked && !has_l: return _print_err("missing_lock", as_json)
- ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, is_sync && has_l, is_sync, is_sync, locked)
+ ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pins, is_sync && has_l, is_sync, is_sync, locked)
  if !ro.ok: return _print_err(ro.err, as_json)
  if has_allow && !_check_allow(sp, &ro.pkgs, allow_mask, &err): return _print_err(err, as_json)
  if !locked && !pkg_lock.write_lockfile(sp, root, &ro.pkgs, &err): return _print_err(err, as_json)
@@ -220,7 +223,8 @@ _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
 
 _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem state:
  err = ""; deps = vec.new<Dep>()
- if !read_deps(sp, root, &deps, &err): return _print_err(err, as_json)
+ policy=pkg_policy.Policy{}
+ if !read_deps(sp, root, &deps, &err,policy=&policy): return _print_err(err, as_json)
  pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
  if !has_l:
@@ -243,7 +247,7 @@ _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem state:
  if fails > 0:
   if as_json { sb.push(f"],\"ok\":false,\"n\":{cnt}}}"); io.println(sb.as_str()) }
   return 1
- ro = pkg_resolve.resolve_all(sp, root, &deps, &pkgs, true, true, true, true)
+ ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pkgs, true, true, true, true)
  if !ro.ok: return _print_err(ro.err, as_json)
  if as_json:
   sb.clear(); sb.push(f"{{\"ok\":true,\"n\":{cnt}}}")

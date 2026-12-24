@@ -1,0 +1,312 @@
+/// Default-deny external-dependency policy for `trust`, `mem`, and `extern`.
+///
+/// External packages loaded via `[deps]` / `qq.lock` cannot use `trust`, `trust arena`,
+/// `uses mem` (or raw-memory operations), or `extern` FFI unless explicitly allowlisted
+/// under `[allow-unsafe]` in the root project's `qq.toml`.
+
+import ast.*; import pkg_manifest.*; import pool.*; import tys.*
+
+CAP_TRUST = 1
+CAP_MEM = 2
+CAP_EXTERN = 4
+CAP_ALL = 7
+
+struct AllowRule:
+ name str
+ caps uint
+
+struct Policy:
+ rules Vec<AllowRule>
+
+Policy.close() uses alloc: rules.close()
+
+struct Finding:
+ cap uint
+ file str
+ line, col uint
+ sym, recv str
+
+Policy.caps_for(name str) uint:
+ for r in rules:
+  if r.name == name: return r.caps
+ 0
+
+cap_bit(name str) uint:
+ if name == "trust": CAP_TRUST
+ elif name == "mem": CAP_MEM
+ elif name == "extern": CAP_EXTERN
+ elif name == "all": CAP_ALL
+ else: 0
+
+cap_name(bit uint) str:
+ if bit == CAP_TRUST: "trust"
+ elif bit == CAP_MEM: "mem"
+ elif bit == CAP_EXTERN: "extern"
+ else: "unknown"
+
+// std/toml has already checked duplicate keys and table boundaries.
+pkg Policy.add(sp *Pool,name,raw str,err *str) bool uses alloc:
+ if !is_valid_pkg_name(name) { *err=join2(sp,"bad_pkg:",name); return false }
+ if rules.len>=MAX_RESOLVE_PACKAGES { *err="resolve_limit_packages"; return false }
+ items=vec.new<str>(); storage=str.buf_new()
+ toml.parse_str_array(raw,&items,&storage) !_ { *err="bad_allow_unsafe"; return false }
+ caps=0
+ for item in items:
+  bit=cap_bit(item)
+  if bit==0 { *err=join2(sp,"bad_allow_unsafe_cap:",item); return false }
+  caps|=bit
+ rules.push(AllowRule{name=sp.dup(name) =caps})
+ true
+
+/// Keep grants separate from module visibility. Several names can mount one source.
+struct Grant: mid,caps uint, name Buf
+Grant.close() uses alloc: name.close()
+
+struct _Root: path,name str
+
+_grant(ctx *Ctx,policy const *Policy,mi uint,name str,at *uint,plan *query_cache.Plan) uses alloc:
+ caps=policy.caps_for(name)
+ if *at<ctx.grants.len:
+  g=&ctx.grants[*at]
+  if g.mid==mi && g.caps==caps && g.name.as_str()==name { *at+=1; return }
+  ctx.grants.truncate(*at)
+ plan.changed=true
+ ctx.grants.push(Grant{mid=mi =caps name=str.buf_from(name)})
+ *at+=1
+
+// Rebuild from all mounted names, including canonical duplicates that the
+// loader only parsed once. A path checkout belongs to its closest declared root.
+bind(ctx *Ctx,ps *load.PkgState,plan *query_cache.Plan) uses alloc mem io:
+ if ps.deps.len==0 && ps.resolved.len==0:
+  if ctx.grants.len>0 { ctx.grants.clear(); plan.changed=true }
+  return
+ at=0
+ local=vec.new<_Root>(); loaded=map.str_new()
+ for di..ps.deps.len:
+  d=ps.deps[di]
+  if d.kind!=SPEC_PATH: continue
+  dir=if str.starts_with(d.val,"/")||source_path.volume(d.val)!=0: d.val else: pkg_cache.join_raw(&ps.pp,ps.root,d.val)
+  canon=pkg_cache.canon(&ps.pp,dir)
+  if canon.len>0: local.push(_Root{canon,d.name})
+ for mi..ctx.mods.len:
+  m=ctx.mods[mi]
+  if m.is_std: continue
+  path=pkg_cache.canon(&ps.pp,ctx.files[m.file].path)
+  before=at
+  for i..ps.resolved.len:
+   if pkg_cache.path_within(path,ps.resolved[i].src_canon):
+    _grant(ctx,&ps.policy,mi,ps.pkgs[i].name,&at,plan)
+  if at!=before { loaded.set(path,1); continue }
+  best=0
+  for root in local:
+   if root.path.len>best && pkg_cache.path_within(path,root.path): best=root.path.len
+  if best>0:
+   for root in local:
+    if root.path.len==best && pkg_cache.path_within(path,root.path): _grant(ctx,&ps.policy,mi,root.name,&at,plan)
+ // A warm load can drop the last import or an alias of an earlier module.
+ if at<ctx.grants.len { ctx.grants.truncate(at); plan.changed=true }
+ check_ast(ctx)
+ if ctx.errs==0:
+  // Include unused modules but never reparse a file already checked above.
+  scratch=pool_new(); err=""
+  for i..ps.resolved.len:
+   if ps.resolved[i].src_dir.len==0: continue
+   p=&ps.pkgs[i]
+   dir=pkg_cache.pkg_cache_dir(&scratch,p.sha)
+   if !check_pkg_dir(&scratch,p.name,dir,&ps.policy,&err,&loaded):
+    err_code(ctx,"E105",NO,1,1,ctx.sp.dup(err))
+    break
+
+_collect_qq(sp *Pool, dir str, out *Vec<str>, err *str, depth uint = 0) bool uses io alloc:
+ if depth > pkg_cache.MAX_PATH_DEPTH { *err = "path_too_deep"; return false }
+ if !pkg_cache.require_real_dir(sp, dir, err): return false
+ dl = fs.list_dir(dir) !_:
+  *err = "readdir"; return false
+ for nm, _ in dl:
+  if pkg_cache.is_ignored(nm) || nm in ".", "..": continue
+  p = pkg_cache.join_raw(sp, dir, nm)
+  k = fs.path_kind(p)
+  if k == fs.PK_DIR { if !_collect_qq(sp, p, out, err, depth + 1): return false }
+  elif k == fs.PK_FILE { if str.ends_with(nm, ".qq"): out.push(p) }
+  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", p); return false }
+  else { *err = join2(sp, "non_regular:", p); return false }
+ true
+
+_rel_in_pkg(pkg_dir, fp str) str:
+ if pkg_dir.len > 0 && str.starts_with(fp, pkg_dir):
+  rest = fp[pkg_dir.len..]
+  if rest.len > 0 && rest[0] == '/': return rest[1..]
+  if rest.len > 0: return rest
+ path_base(fp)
+
+// A call spelling is conclusive only if there is no competing binding.
+// Let the checker resolve imported items, callbacks and implicit methods.
+_bi_has_mem(ctx const *Ctx,md Mod,nm str,ln,col uint) bool:
+ if (pkg_audit.builtin_effects(builtin_id(nm)) & EFF_MEM)==0: return false
+ for i..md.imp_n:
+  im=ctx.imports[md.imp_s+i]
+  if im.kind==IK_ALL: return false
+  for j..im.item_n: if ctx.imp_items[im.item_s+j].name==nm: return false
+ start=0; owner=NO
+ for i..md.decl_n:
+  d=ctx.decls[md.decl_s+i]
+  if d.name==nm && (d.kind!=DK_FN || ctx.fndecls[d.a].recv.len==0): return false
+  if d.line<ln || (d.line==ln && d.col<=col) { start=d.line; owner=md.decl_s+i }
+ if owner!=NO && ctx.decls[owner].kind==DK_FN:
+  f=ctx.fndecls[ctx.decls[owner].a]
+  if f.recv.len>0: return false
+  for j..f.par_n:
+   p=ctx.params[f.par_s+j]
+   if p.name==nm || p.use_fields: return false
+ for i in _start(&ctx.stmts,md.file)..ctx.stmts.len:
+  st=ctx.stmts[i]
+  if st.file!=md.file: break
+  if st.line<start || st.line>ln: continue
+  if st.s==nm || st.s2==nm: return false
+  if st.kind==SK_ASSIGN && ctx.exprs[st.a].kind==EK_IDENT && ctx.exprs[st.a].s==nm: return false
+  if st.kind==SK_UNPACK:
+   for j..st.b: if ctx.strs[st.a+j]==nm: return false
+ for i in _start(&ctx.exprs,md.file)..ctx.exprs.len:
+  e=ctx.exprs[i]
+  if e.file!=md.file: break
+  if e.kind==EK_LAMBDA && start<=e.line<=ln:
+   for j..e.b: if ctx.lam_params[e.a+j].name==nm: return false
+ true
+
+// Before checking, each parser arena is contiguous in file order. Inspect
+// every syntactic site, including defaults, tests and unused generic bodies.
+_owner(ctx const *Ctx,md Mod,cap uint,file str,ln,col uint) Finding:
+ hit=Finding{=cap =file line=ln =col sym=md.name}
+ for i..md.decl_n:
+  d=ctx.decls[md.decl_s+i]
+  if d.line>ln || (d.line==ln && d.col>col): break
+  hit.sym=d.name
+  hit.recv=if d.kind==DK_FN: ctx.fndecls[d.a].recv else: ""
+ hit
+
+_start<T>(nodes const *Vec<T>,fi uint) uint:
+ lo=0; hi=nodes.len
+ while lo<hi:
+  mid=lo+(hi-lo)/2
+  if nodes[mid].file<fi: lo=mid+1
+  else: hi=mid
+ lo
+
+_mem(ctx const *Ctx,s,n uint) bool:
+ for i..n: if ctx.strs[s+i]=="mem": return true
+ false
+
+_scan(ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc:
+ need_mem=(allow & CAP_MEM)==0
+ for i..md.decl_n:
+  d=ctx.decls[md.decl_s+i]
+  if d.kind==DK_EXTERN:
+   if (allow & CAP_EXTERN)==0: return Finding{cap=CAP_EXTERN =file line=d.line col=d.col sym=d.name}
+   if need_mem && _mem(ctx,d.c,d.d): return Finding{cap=CAP_MEM =file line=d.line col=d.col sym=d.name}
+  elif need_mem && d.kind==DK_FN:
+   f=ctx.fndecls[d.a]
+   if _mem(ctx,f.eff_s,f.eff_n): return Finding{cap=CAP_MEM =file line=f.line col=f.col sym=f.name recv=f.recv}
+  elif need_mem && d.kind==DK_IFACE:
+   for j..d.b:
+    it=ctx.imethods[d.a+j]
+    if _mem(ctx,it.eff_s,it.eff_n): return Finding{cap=CAP_MEM =file line=it.line col=it.col sym=it.name recv=d.name}
+ if (allow & CAP_TRUST)==0:
+  for i in _start(&ctx.stmts,md.file)..ctx.stmts.len:
+   st=ctx.stmts[i]
+   if st.file!=md.file: break
+   if st.kind==SK_TRUST: return _owner(ctx,md,CAP_TRUST,file,st.line,st.col)
+ for i in _start(&ctx.exprs,md.file)..ctx.exprs.len:
+  ex=ctx.exprs[i]
+  if ex.file!=md.file: break
+  if ex.kind==EK_TRUST && (allow & CAP_TRUST)==0: return _owner(ctx,md,CAP_TRUST,file,ex.line,ex.col)
+  if !need_mem: continue
+  if ex.kind==EK_DEREF: return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
+  if ex.kind!=EK_CALL: continue
+  ce=ctx.exprs[ex.a]
+  if ce.kind==EK_IDENT && _bi_has_mem(ctx,md,ce.s,ex.line,ex.col): return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
+ Finding{}
+
+_fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding) str uses alloc:
+ cn = cap_name(f.cap)
+ sb = str.buf_with_cap(160)
+ sb.push("unsafe_policy: dependency '"); sb.push(pkg_name)
+ sb.push("' uses disallowed capability '"); sb.push(cn); sb.push("'")
+ if f.sym.len > 0 { sb.push(" in '"); if f.recv.len>0 { sb.push(f.recv); sb.push_byte('.') }; sb.push(f.sym); sb.push("'") }
+ if f.file.len > 0 { sb.push(" ("); sb.push(f.file); sb.push_byte(':'); sb.push_u64(f.line); sb.push_byte(')') }
+ sb.push(". Add under [allow-unsafe] in qq.toml: "); sb.push(pkg_name); sb.push(" = [")
+ first=true
+ for bit in [CAP_TRUST,CAP_MEM,CAP_EXTERN]:
+  if ((allow|f.cap)&bit)==0: continue
+  if !first: sb.push(", ")
+  json.push_str(&sb,cap_name(bit))
+  first=false
+ sb.push_byte(']')
+ sp.take(&sb)
+
+_check_one_file(sp *Pool, pkg_name, pkg_dir, fp str, allow uint, err *str) bool uses io alloc mem:
+ buf = str.buf_new()
+ fs.read_into(fp,&buf) !_ { *err=join2(sp,"read:",fp); return false }
+ src=buf.as_str()
+ if !str.is_utf8(src) { *err=join2(sp,"bad_utf8:",fp); return false }
+ ctx=ctx_new(); ctx.silent=true
+ ctx.files.push(File{path=fp =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ mid=prs.parse_module(&ctx,str.path_stem(fp),0,toks)
+ if ctx.errs>0 { *err=join2(sp,"parse_err:",path_base(fp)); return false }
+ hit=_scan(&ctx,ctx.mods[mid],_rel_in_pkg(pkg_dir,fp),allow)
+ if hit.cap==0: return true
+ *err=_fmt_violation(sp,pkg_name,allow,hit)
+ false
+
+/// Inspects an external package directory against its explicit allowlist in root `qq.toml`.
+check_pkg_dir(sp *Pool, pkg_name, pkg_dir str, policy const *Policy, err *str, loaded ?const *map.StrMap=none) bool uses io alloc mem:
+ allow = policy.caps_for(pkg_name)
+ if allow == CAP_ALL: return true
+ sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
+ if sdir.len == 0: return false
+ files = vec.new<str>()
+ if !_collect_qq(sp, sdir, &files, err): return false
+ sort_strs(&files)
+ for i..files.len:
+  if seen=loaded { if seen.has(pkg_cache.canon(sp,files[i])): continue }
+  if !_check_one_file(sp, pkg_name, pkg_dir, files[i], allow, err): return false
+ true
+
+// The calling application owns the policy for the entire graph.
+check_locked_pkgs(sp *Pool,policy const *Policy,pkgs const *Vec<pkg_lock.LockedPkg>,err *str) bool uses io alloc mem:
+ for i..pkgs.len:
+  p=&pkgs[i]
+  if !check_pkg_dir(sp,p.name,pkg_cache.pkg_cache_dir(sp,p.sha),policy,err): return false
+ true
+
+// Check the exact parsed inputs, including path imports and package overlays.
+check_ast(ctx *Ctx) uses alloc mem io:
+ for i..ctx.grants.len:
+  g=&ctx.grants[i]
+  if g.caps==CAP_ALL: continue
+  m=ctx.mods[g.mid]
+  hit=_scan(ctx,m,path_base(ctx.files[m.file].path),g.caps)
+  if hit.cap==0: continue
+  use sp=pool_new(); msg=_fmt_violation(&sp,g.name.as_str(),g.caps,hit)
+  err_code(ctx,"E105",m.file,hit.line,hit.col,ctx.sp.dup(msg))
+  return
+
+// Inferred effects include pointer access, implicit drops and specialised code.
+// An extern grant does not authorise additional memory operations.
+check_sema(sm *Sema) uses alloc mem io:
+ ctx=sm.ctx
+ if ctx.grants.len==0: return
+ first=vec.zeros<uint>(ctx.mods.len+1)
+ for i..ctx.grants.len: first[ctx.grants[i].mid+1]++
+ for i..ctx.mods.len: first[i+1]+=first[i]
+ for fi..sm.fns.len:
+  f=sm.fns[fi]
+  if f.module>=ctx.mods.len: continue
+  for i in first[f.module]..first[f.module+1]:
+   g=&ctx.grants[i]
+   cap=if (f.has_trust||f.has_arena_trust) && (g.caps&CAP_TRUST)==0: CAP_TRUST elif (f.inf_eff&EFF_MEM)!=0 && (g.caps&CAP_MEM)==0: CAP_MEM else: 0
+   if cap==0: continue
+   hit=Finding{=cap file=path_base(ctx.files[f.file].path) line=f.line col=f.col sym=safety_util.fn_disp(sm,f)}
+   use sp=pool_new(); msg=_fmt_violation(&sp,g.name.as_str(),g.caps,hit)
+   err_code(ctx,"E105",f.file,f.line,f.col,ctx.sp.dup(msg))
+   return

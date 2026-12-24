@@ -1,6 +1,7 @@
 use crate::ast::{Arena, Decl, ImportItems, Module, Program};
 use crate::check::{self, CheckOpts, Checked};
-use crate::cli::project::{Manifest, ensure_no_locked_import, find_std_dir, is_safe_rel_import, safe_join_file, safe_join_file_cached};
+use crate::cli::pkg_lock::{Packages, Source};
+use crate::cli::project::{Manifest, find_std_dir, is_safe_rel_import, safe_join_file, safe_join_file_cached};
 use crate::interp::RunResult;
 use crate::lexer;
 use crate::mir::{self, MirProgram};
@@ -131,6 +132,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     let mut arena = Arena::default();
     let mut modules: Vec<Module> = Vec::new();
     let mut seen_paths = HashMap::new();
+    let mut origins: Vec<Origin> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(_, Option<(usize, usize)>)> = VecDeque::with_capacity(files.len());
     for path in files {
@@ -138,7 +140,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
             return Err(fail(sm, diags, format!("qqc: expected a regular file: {}", path.display())));
         }
-        queue.push_back((path.clone(), None));
+        queue.push_back((Source::local(path.clone()), None));
     }
 
     let first_dir = files
@@ -148,83 +150,35 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         .map(Path::to_path_buf)
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let manifest = match Manifest::discover(&first_dir) {
+    let manifest = match Manifest::nearest(&first_dir, None, true) {
         Ok(m) => m,
         Err(e) => return Err(fail(sm, diags, format!("qq: {e}"))),
     };
-    let root_canon = manifest.as_ref().and_then(|m| fs::canonicalize(&m.root).ok());
     let trusted_dir = trusted_std.map(Path::to_path_buf).or_else(super::project::find_trusted_std_dir);
     let std_dir = trusted_std.map(Path::to_path_buf).or_else(|| find_std_dir(manifest.as_ref()));
     if let Some(ref s) = std_dir && let Err(msg) = super::project::check_sdk_version(s) {
         return Err(fail(sm, diags, msg));
     }
     let std_canon = trusted_dir.as_ref().and_then(|d| fs::canonicalize(d).ok());
-    let std_search_canon = std_dir.as_ref().and_then(|d| fs::canonicalize(d).ok());
-
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    let mut push_dir = |d: PathBuf| {
-        if !d.as_os_str().is_empty() && !search_dirs.contains(&d) {
-            search_dirs.push(d);
-        }
-    };
-    for p in files {
-        if let Some(d) = p.parent() {
-            push_dir(if d.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                d.to_path_buf()
-            });
-        }
-    }
-    if let Some(ref m) = manifest {
-        if m.src_dir.is_dir() {
-            push_dir(m.src_dir.clone());
-        }
-        push_dir(m.root.clone());
-    }
-    if let Some(ref s) = std_dir {
-        push_dir(s.clone());
-    }
-
-    let mut dir_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
-    let mut canon_bases = HashMap::new();
-    let has_qq = |cache: &mut HashMap<PathBuf, HashSet<String>>, dir: &Path, stem: &str| -> bool {
-        if let Some(set) = cache.get(dir) {
-            return set.contains(stem);
-        }
-        let mut set = HashSet::new();
-        if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("qq")
-                    && let Some(st) = p.file_stem().and_then(|s| s.to_str())
-                {
-                    set.insert(st.to_string());
-                }
-            }
-        }
-        let ok = set.contains(stem);
-        cache.insert(dir.to_path_buf(), set);
-        ok
-    };
+    let mut search = super::imports::Search::new(files, manifest.as_ref(), std_dir.as_deref());
 
     let mut d_lex = Duration::ZERO;
     let mut d_parse = Duration::ZERO;
     let mut d_scan = Duration::ZERO;
     let mut fallback = Vec::new();
-    while let Some((path, from)) = queue.pop_front() {
+    while let Some((Source { path, owner, entry }, from)) = queue.pop_front() {
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let is_std = std_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
-        // SDK modules search their own directory and SDK root, never application peers.
-        // The search path alone does not grant standard-library privileges.
-        let in_sdk = std_search_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
-        let dirs = if in_sdk { std_search_canon.as_slice() } else { &search_dirs };
+        let is_std = owner.is_none() && std_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
+        let in_sdk = owner.is_none() && search.sdk.as_ref().is_some_and(|sd| canon.starts_with(sd));
         let mi = *seen_paths.entry(canon).or_insert(modules.len());
         if let Some((source, slot)) = from {
             modules[source].imports[slot].target = Some(mi);
         }
-        if mi != modules.len() { continue; }
-        let mut mod_name = mod_name_of(&path);
+        if mi != modules.len() {
+            if origins[mi].owner != owner { origins[mi].ambiguous = true; }
+            continue;
+        }
+        let mut mod_name = owner.as_ref().filter(|_| entry).cloned().unwrap_or_else(|| mod_name_of(&path));
         if seen_names.contains(&mod_name) {
             let parent = path.parent().and_then(Path::file_name).and_then(|s| s.to_str());
             let prefix = if is_std { "std" } else {
@@ -241,10 +195,16 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         }
         seen_names.insert(mod_name.clone());
 
-        let staged = edits.iter().find(|e| e.path == path);
-        let src = match staged.map_or_else(|| fs::read_to_string(&path), |e| Ok(e.after.clone())) {
-            Ok(s) => s,
-            Err(e) => return Err(fail(sm, diags, format!("qqc: cannot read {}: {e}", path.display()))),
+        // Use the exact source bytes that participated in the package hash.
+        let src = if let Some(name) = &owner {
+            search.packages.tree(name).sources[&path].clone()
+        } else if let Some(edit) = edits.iter().find(|e| e.path == path) {
+            edit.after.clone()
+        } else {
+            match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => return Err(fail(sm, diags, format!("qqc: cannot read {}: {e}", path.display()))),
+            }
         };
 
         let fid = sm.add(path.display().to_string(), Some(path.clone()), src);
@@ -282,17 +242,14 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             .unwrap_or_else(|| Path::new("."));
 
         // 1. Explicit `import path [as alias]` declarations.
-        for (ii, imp) in m.imports.iter().enumerate() {
-            match resolve_import_path(&imp.path, cur_dir, dirs, root_canon.as_deref(), std_search_canon.as_deref(), in_sdk, &mut canon_bases) {
-                Ok(Some(found)) => queue.push_back((found, Some((mi, ii)))),
-                Ok(None) => {
-                    if let Some(ref mf) = manifest
-                        && !imp.path.starts_with("std/")
-                        && let Err(e) = ensure_no_locked_import(&mf.root)
-                    {
-                        return Err(fail(sm, diags, format!("qqc: {e}")));
-                    }
-                }
+        for (ii, imp) in m.imports.iter_mut().enumerate() {
+            match search.explicit(&imp.path, cur_dir, owner.as_deref(), in_sdk) {
+                // An already parsed module binds directly and keeps its original scope.
+                Ok(Some(found)) => match seen_paths.get(&found.path) {
+                    Some(&target) => imp.target = Some(target),
+                    None => queue.push_back((found, Some((mi, ii)))),
+                },
+                Ok(None) => {}
                 Err(e) => return Err(fail(sm, diags, format!("qqc: import error for '{}': {e}", imp.path))),
             }
         }
@@ -301,35 +258,35 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         if let Some(ref sd) = std_dir {
             for (sym, mname, file) in [("Vec", "vec", "vec.qq"), ("Buf", "str", "str.qq")] {
                 if refs.contains(sym) && m.name != mname && !mod_shadows_prelude(&m, sym)
-                    && let Ok(Some(p)) = safe_join_file_cached(sd, file, &mut canon_bases)
-                { queue.push_back((p, None)); }
+                    && let Ok(Some(p)) = safe_join_file_cached(sd, file, &mut search.canons)
+                { queue.push_back((Source::local(p), None)); }
             }
         }
         for r in refs {
             if seen_names.contains(r) || r.as_bytes().first().is_some_and(u8::is_ascii_uppercase) { continue; }
-            let rel = format!("{r}.qq");
-            if has_qq(&mut dir_cache, cur_dir, r)
-                && let Ok(Some(p)) = safe_join_file_cached(cur_dir, &rel, &mut canon_bases)
-                && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
-            { queue.push_back((p, None)); continue; }
-            for dir in dirs {
-                if has_qq(&mut dir_cache, dir, r)
-                    && let Ok(Some(p)) = safe_join_file_cached(dir, &rel, &mut canon_bases)
-                    && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
-                { queue.push_back((p, None)); break; }
+            match search.peer(r, cur_dir, owner.as_deref(), in_sdk) {
+                Ok(Some(p)) if !seen_paths.contains_key(&p.path) => queue.push_back((p, None)),
+                Ok(_) => {}
+                Err(e) => return Err(fail(sm, diags, e)),
             }
         }
+        origins.push(Origin { owner, ambiguous: false });
         modules.push(m);
         d_scan += ts.elapsed();
     }
 
     if modules.iter().any(|m| m.has_pkg) {
-        assign_origins(&mut modules, &sm, std_canon.as_deref());
+        assign_origins(&mut modules, &sm, std_canon.as_deref(), &origins, &search.packages);
     }
     let t_ck = Instant::now();
     let prog = Program { arena, modules };
     // A recovered syntax tree can produce spurious type errors and conflicting edits.
-    let checked = (!diags.has_errors()).then(|| check::check_with_opts(prog, &sm, &mut diags, opts));
+    let owners = super::pkg_policy::inspect(&prog, &sm, manifest.as_ref(), &search.packages, &mut diags);
+    let checked = (!diags.has_errors()).then(|| {
+        let c = check::check_with_opts(prog, &sm, &mut diags, opts);
+        owners.enforce(&c, &sm, &mut diags);
+        c
+    });
     // A missing prelude can precede thousands of errors in the SDK itself.
     if checked.is_some() && !fallback.is_empty()
         && let Some(d) = diags.items.iter_mut().find(|d| d.level == crate::span::Level::Error
@@ -351,49 +308,34 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     }
 }
 
+struct Origin {
+    owner: Option<String>,
+    ambiguous: bool,
+}
+
 // Use physical directories, independently of the first CLI root and import spelling.
 // A nested manifest masks its parent even for files outside its own source tree.
-fn assign_origins(modules: &mut [Module], sm: &SourceMap, sdk: Option<&Path>) {
+fn assign_origins(modules: &mut [Module], sm: &SourceMap, sdk: Option<&Path>, origins: &[Origin], packages: &Packages) {
     let mut dirs = HashMap::new();
     let mut groups = HashMap::new();
     for (i, m) in modules.iter_mut().enumerate() {
         let Some(dir) = sm.get(m.file).path.as_deref().and_then(Path::parent) else { continue };
         let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        let stop = sdk.filter(|_| m.is_std);
-        m.origin = *dirs.entry((m.is_std, dir)).or_insert_with(|| {
+        // Conflicting lock identities have no common package visibility.
+        if origins[i].ambiguous { m.origin = 0; continue; }
+        let owner = origins[i].owner.as_deref();
+        let stop = owner.map(|name| packages.tree(name).root.as_path()).or(sdk.filter(|_| m.is_std));
+        m.origin = *dirs.entry((m.is_std, owner, dir)).or_insert_with(|| {
             let Ok(dir) = fs::canonicalize(dir) else { return 0 };
-            let root = match Manifest::nearest(&dir, stop) {
+            let root = match Manifest::nearest(&dir, stop, false) {
                 Err(_) => return 0,
                 Ok(Some(mf)) if dir.starts_with(&mf.src_dir) => mf.src_dir,
                 Ok(Some(_)) => dir,
                 Ok(None) => stop.map_or(dir, Path::to_owned),
             };
-            *groups.entry((m.is_std, root)).or_insert((i + 1) as u32)
+            *groups.entry((m.is_std, owner, root)).or_insert((i + 1) as u32)
         });
     }
-}
-
-fn within_allowed(pc: &Path, root_canon: Option<&Path>, std_canon: Option<&Path>) -> bool {
-    if std_canon.is_some_and(|sd| pc.starts_with(sd)) { return true; }
-    root_canon.is_none_or(|rc| pc.starts_with(rc))
-}
-
-fn resolve_import_path(imp: &str, cur_dir: &Path, search_dirs: &[PathBuf], root_canon: Option<&Path>, std_canon: Option<&Path>, in_sdk: bool, canon_bases: &mut HashMap<PathBuf, PathBuf>) -> Result<Option<PathBuf>, String> {
-    if !is_safe_rel_import(imp) { return Err(format!("unsafe import path '{imp}'")); }
-    let rel = if imp.ends_with(".qq") { imp.to_string() } else { format!("{imp}.qq") };
-    let chk = |c: PathBuf| if within_allowed(&c, root_canon, std_canon) { Ok(Some(c)) } else { Err(format!("import escapes root: '{imp}'")) };
-    if !in_sdk || !imp.starts_with("std/") {
-        if let Some(c) = safe_join_file_cached(cur_dir, &rel, canon_bases)? { return chk(c); }
-        for dir in search_dirs {
-            if let Some(cand) = safe_join_file_cached(dir, &rel, canon_bases)? { return chk(cand); }
-        }
-    }
-    if let (Some(dir), Some(name)) = (std_canon, rel.strip_prefix("std/"))
-        && let Some(found) = safe_join_file_cached(dir, name, canon_bases)?
-    {
-        return chk(found);
-    }
-    Ok(None)
 }
 
 fn mod_shadows_prelude(m: &Module, sym: &str) -> bool {

@@ -254,23 +254,28 @@ _parse_dep_val(sp *Pool, name, raw, val str) Dep uses alloc:
 
 sort_deps(v *Vec<Dep>): v.sort_by(|a, b| str.cmp(a.name, b.name))
 
-// Keep the specific duplicate dependency diagnostics on the TOML error path.
+// Preserve actionable package table diagnostics on the TOML error path.
 _manifest_error(sp *Pool, text str) str uses alloc mem:
  if !str.is_utf8(text): return "bad_manifest"
- i = 0; in_deps = false; saw_deps = false; seen = map.str_new()
+ i=0; scope=""; deps=false; grants=false; seen=map.str_new()
  while true:
-  ln = next_toml_line(text, &i)
-  if ln.len == 0: break
-  if ln[0] == '[':
-   in_deps = ln.len >= 2 && ln[ln.len - 1] == ']' && unquote(sp, ln[1..ln.len - 1]) == "deps"
-   if in_deps && saw_deps: return "dup_deps_section"
-   if in_deps: saw_deps = true
-  elif in_deps:
-   eq = find_eq(ln) else return "bad_dep_line"
-   k = unquote(sp, ln[..eq])
-   if seen.has(k): return join2(sp, "dup_dep:", k)
-   if seen.len >= MAX_RESOLVE_PACKAGES: break
-   seen.set(k, 1)
+  ln=next_toml_line(text,&i)
+  if ln.len==0: break
+  if ln[0]=='[':
+   scope=if ln.len>=2 && ln[ln.len-1]==']': unquote(sp,ln[1..ln.len-1]) else: ""
+   if scope=="deps" { if deps: return "dup_deps_section"; deps=true }
+   if scope=="allow-unsafe" { if grants: return "dup_allow_unsafe_section"; grants=true }
+   seen.clear()
+  elif scope in "deps","allow-unsafe":
+   grant=scope=="allow-unsafe"
+   eq=find_eq(ln) else return (if grant: "bad_allow_unsafe_line" else: "bad_dep_line")
+   k=unquote(sp,ln[..eq])
+   if seen.has(k): return join2(sp,if grant: "dup_allow_unsafe:" else: "dup_dep:",k)
+   if seen.len>=MAX_RESOLVE_PACKAGES: break
+   seen.set(k,1)
+   if grant:
+    items=vec.new<str>()
+    if !parse_str_arr(sp,ln[eq+1..],&items): return "bad_allow_unsafe"
  "bad_manifest"
 
 // Split a validated TOML path without treating dots inside quotes as separators.
@@ -282,7 +287,7 @@ _key_part(sp *Pool, path str, pos *uint) str uses alloc:
  s = str.trim(path[start..end])
  if _quoted(s): unquote(sp, s) else: s
 
-read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes uint=MAX_METADATA_BYTES, retained ?*uint=none, meta ?*PkgMeta=none) bool uses io alloc mem:
+read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes uint=MAX_METADATA_BYTES, retained ?*uint=none, meta ?*PkgMeta=none, policy ?*pkg_policy.Policy=none) bool uses io alloc mem:
  if used=retained: *used=0
  p = pkg_cache.join_raw(sp, dir, "qq.toml")
  if fs.path_kind(p) == fs.PK_MISSING: return true
@@ -290,6 +295,10 @@ read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes 
  if (*err).len > 0: return false
  if used=retained: *used=text.len
  if dest=raw: *dest=text
+ parse_deps_str(sp,text,out,err,policy,meta)
+
+// Resolve imports and permissions against the exact manifest discovered for this load.
+pkg parse_deps_str(sp *Pool,text str,out *Vec<Dep>,err *str,policy ?*pkg_policy.Policy,meta ?*PkgMeta=none) bool uses alloc mem:
  doc = toml.parse(text) !_ { *err = _manifest_error(sp, text); return false }
  m = PkgMeta{}; scope = ""
  lines = str.lines(text); n = 0; line = ""
@@ -308,6 +317,11 @@ read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes 
    key = line[..eq]; src = str.trim_left(line[eq + 1..])
    if _ = str.index_of_byte(v, 0) { *err = "bad_escape"; return false }
   if _ = str.index_of_byte(doc.key(i), 0) { *err = "bad_escape"; return false }
+  if scope == "allow-unsafe":
+   if pol=policy:
+    if src.len==0 || src[0]!='[' || doc.section(i)!=scope { *err="bad_allow_unsafe"; return false }
+    if !pol.add(sp,doc.key(i),v,err): return false
+   continue
   if scope == "deps":
    k = doc.key(i)
    if doc.section(i) != "deps" || !is_valid_pkg_name(k) { *err = join2(sp, "bad_pkg:", k); return false }
@@ -326,9 +340,9 @@ read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes 
   elif k == "version":
    if m.ver.len > 0 || !scalar || !pkg_lock.valid_semver(v) { *err = "bad_version"; return false }
    m.ver = sp.dup(v)
-  elif k in "deps", "package":
+  elif k in "deps", "package", "allow-unsafe":
    if kind != toml.TK_TABLE || pos < key.len || nested { *err = "bad_manifest"; return false }
-   scope = if k == "deps": "deps" else: "package"
+   scope = k
   elif header: scope = "other"
   elif scope == "" && !nested && (k in "entry", "src", "src_dir", "std") && !scalar:
    *err = "bad_manifest"; return false

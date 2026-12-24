@@ -1,7 +1,11 @@
 mod fix;
 mod init_fs;
+mod imports;
 mod loader;
 mod peer_refs;
+mod pkg_lock;
+mod pkg_policy;
+mod pkg_tree;
 mod project;
 mod query;
 mod test;

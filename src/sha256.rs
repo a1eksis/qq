@@ -38,6 +38,53 @@ pub fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
     }
 }
 
+/// Streaming SHA-256 for file trees and length-prefixed input fingerprints.
+pub(crate) struct Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    blen: usize,
+    total: u64,
+}
+
+impl Hasher {
+    pub(crate) fn new() -> Self {
+        Self { h: [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19], buf: [0; 64], blen: 0, total: 0 }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        let mut i = 0;
+        if self.blen > 0 {
+            let take = (64 - self.blen).min(data.len());
+            self.buf[self.blen..self.blen + take].copy_from_slice(&data[..take]);
+            self.blen += take;
+            i += take;
+            if self.blen == 64 { compress(&mut self.h, &self.buf); self.blen = 0; }
+        }
+        if i == data.len() { return; }
+        let (blocks, tail) = data[i..].as_chunks::<64>();
+        for block in blocks { compress(&mut self.h, block); }
+        self.buf[..tail.len()].copy_from_slice(tail);
+        self.blen = tail.len();
+    }
+
+    pub(crate) fn update_u64(&mut self, v: u64) { self.update(&v.to_le_bytes()); }
+    pub(crate) fn update_lp(&mut self, s: &[u8]) { self.update_u64(s.len() as u64); self.update(s); }
+
+    pub(crate) fn finish_hex(mut self) -> String {
+        let bits = self.total.wrapping_mul(8);
+        self.buf[self.blen] = 0x80;
+        self.blen += 1;
+        if self.blen > 56 { self.buf[self.blen..64].fill(0); compress(&mut self.h, &self.buf); self.blen = 0; }
+        self.buf[self.blen..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        compress(&mut self.h, &self.buf);
+        let mut out = String::with_capacity(64);
+        for w in self.h { use std::fmt::Write; let _ = write!(out, "{w:08x}"); }
+        out
+    }
+}
+
 #[inline]
 fn sipround(v: &mut [u64; 4]) {
     v[0] = v[0].wrapping_add(v[1]); v[1] = v[1].rotate_left(13); v[1] ^= v[0]; v[0] = v[0].rotate_left(32);

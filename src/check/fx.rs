@@ -333,43 +333,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn resolve_builtin(&self, name: &str) -> Option<Builtin> {
-        use RuntimeFn as R;
-        Some(match name {
-            "puts" => Builtin::Rt(R::PrintStr), "eputs" => Builtin::Rt(R::EprintStr),
-            "print_u" => Builtin::Rt(R::PrintU), "print_i" => Builtin::Rt(R::PrintI), "print_f" => Builtin::Rt(R::PrintF),
-            "alloc" => Builtin::Rt(R::Alloc), "realloc" => Builtin::Rt(R::Realloc), "free" => Builtin::Rt(R::Free),
-            "write_fd" => Builtin::Rt(R::WriteFd), "read_fd" => Builtin::Rt(R::ReadFd), "open_fd" => Builtin::Rt(R::OpenFd),
-            "close_fd" => Builtin::Rt(R::CloseFd), "file_size" => Builtin::Rt(R::FileSize), "file_exists" => Builtin::Rt(R::FileExists),
-            "truncate_fd" => Builtin::Rt(R::TruncateFd),
-            "file_sync" => Builtin::Rt(R::FileSync), "seek_fd" => Builtin::Rt(R::SeekFd),
-            "pread_fd" => Builtin::Rt(R::PreadFd), "pwrite_fd" => Builtin::Rt(R::PwriteFd), "file_stat" | "path_stat" => Builtin::Rt(R::Stat),
-            "remove_file" => Builtin::Rt(R::RemoveFile), "mkdir" => Builtin::Rt(R::Mkdir), "chmod_exec" => Builtin::Rt(R::ChmodExec),
-            "sys_fs_at" => Builtin::Rt(R::FsAt), "sys_path_kind" => Builtin::Rt(R::PathKind), "sys_read_dir" => Builtin::ReadDir, "sys_rename" => Builtin::Rt(R::Rename),
-            "sys_rmdir" => Builtin::Rt(R::RemoveDir), "sys_realpath" => Builtin::RealPath, "sys_getpid" => Builtin::Rt(R::GetPid),
-            "args_len" => Builtin::Rt(R::ArgsLen), "arg" => Builtin::Arg, "run_proc" => Builtin::Rt(R::RunProc),
-            "getenv" => Builtin::Getenv, "clock_ns" => Builtin::Rt(R::ClockNs), "exit" => Builtin::Rt(R::Exit),
-            "sys_unix_ms" => Builtin::Rt(R::UnixMs),
-            "atomic_load" => Builtin::Rt(R::AtomicLoad), "atomic_store" => Builtin::Rt(R::AtomicStore),
-            "atomic_add" => Builtin::Rt(R::AtomicAdd), "atomic_sub" => Builtin::Rt(R::AtomicSub),
-            "atomic_xchg" => Builtin::Rt(R::AtomicXchg), "atomic_cas" => Builtin::Rt(R::AtomicCas),
-            "thread_spawn" => Builtin::Rt(R::ThreadSpawn), "thread_join" => Builtin::Rt(R::ThreadJoin),
-            "sleep_ns" => Builtin::Rt(R::SleepNs), "cpu_count" => Builtin::Rt(R::CpuCount),
-            "mutex_new" => Builtin::Rt(R::MutexNew), "mutex_free" => Builtin::Rt(R::MutexFree),
-            "mutex_lock" => Builtin::Rt(R::MutexLock), "mutex_unlock" => Builtin::Rt(R::MutexUnlock),
-            "cond_new" => Builtin::Rt(R::CondNew), "cond_free" => Builtin::Rt(R::CondFree),
-            "cond_wait" => Builtin::Rt(R::CondWait), "cond_signal" => Builtin::Rt(R::CondSignal), "cond_broadcast" => Builtin::Rt(R::CondBroadcast),
-            "tcp_listen" => Builtin::Rt(R::TcpListen), "tcp_local_port" => Builtin::Rt(R::TcpLocalPort),
-            "tcp_accept" => Builtin::Rt(R::TcpAccept), "tcp_connect" => Builtin::Rt(R::TcpConnect),
-            "fd_set_nonblock" => Builtin::Rt(R::FdSetNonblock), "poll_fds" => Builtin::Rt(R::PollFds),
-            "crc32_u8" => Builtin::Rt(R::Crc32U8), "crc32_u32" => Builtin::Rt(R::Crc32U32), "crc32_u64" => Builtin::Rt(R::Crc32U64),
-            "popcnt" => Builtin::Rt(R::Popcnt), "clz" => Builtin::Rt(R::Clz), "ctz" => Builtin::Rt(R::Ctz),
-            "bswap32" => Builtin::Rt(R::Bswap32), "bswap64" => Builtin::Rt(R::Bswap64), "umulh" => Builtin::Rt(R::Umulh),
-            "sys_random" => Builtin::Rt(R::SysRandom), "sys_hash_seed" => Builtin::Rt(R::HashSeed), "asm_u32" => Builtin::AsmU32(0), "sha256_block" => Builtin::Rt(R::Sha256Block),
-            "assert" => Builtin::Assert, "trap" => Builtin::Trap, "comptime_error" => Builtin::ComptimeError, "load" => Builtin::Load, "store" => Builtin::Store,
-            "memzero" => Builtin::MemZero, "memcpy" => Builtin::MemCopy, "align_up" => Builtin::AlignUp,
-            "sizeof" => Builtin::SizeOf, "alignof" => Builtin::AlignOf, "drop_val" => Builtin::DropVal(None),
-            _ => return self.types.scalar_by_name(name).map(Builtin::Cast),
-        })
+        Builtin::named(name).or_else(|| self.types.scalar_by_name(name).map(Builtin::Cast))
     }
 
     pub(super) fn check_mem_builtin(&mut self, ctx: &mut FnCtx, b: Builtin, name: &str, call: &super::call::CallSite<'_>) -> TyId {
@@ -467,5 +431,51 @@ impl Checker<'_> {
             if let Some(et) = exp { self.check_compat_expr(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
         }
         i
+    }
+}
+
+impl Builtin {
+    pub(crate) fn named_effects(name: &str) -> Effects {
+        Self::named(name).map_or(Effects::EMPTY, Checker::builtin_effects)
+    }
+
+    fn named(name: &str) -> Option<Builtin> {
+        use RuntimeFn as R;
+        Some(match name {
+            "puts" => Builtin::Rt(R::PrintStr), "eputs" => Builtin::Rt(R::EprintStr),
+            "print_u" => Builtin::Rt(R::PrintU), "print_i" => Builtin::Rt(R::PrintI), "print_f" => Builtin::Rt(R::PrintF),
+            "alloc" => Builtin::Rt(R::Alloc), "realloc" => Builtin::Rt(R::Realloc), "free" => Builtin::Rt(R::Free),
+            "write_fd" => Builtin::Rt(R::WriteFd), "read_fd" => Builtin::Rt(R::ReadFd), "open_fd" => Builtin::Rt(R::OpenFd),
+            "close_fd" => Builtin::Rt(R::CloseFd), "file_size" => Builtin::Rt(R::FileSize), "file_exists" => Builtin::Rt(R::FileExists),
+            "truncate_fd" => Builtin::Rt(R::TruncateFd),
+            "file_sync" => Builtin::Rt(R::FileSync), "seek_fd" => Builtin::Rt(R::SeekFd),
+            "pread_fd" => Builtin::Rt(R::PreadFd), "pwrite_fd" => Builtin::Rt(R::PwriteFd), "file_stat" | "path_stat" => Builtin::Rt(R::Stat),
+            "remove_file" => Builtin::Rt(R::RemoveFile), "mkdir" => Builtin::Rt(R::Mkdir), "chmod_exec" => Builtin::Rt(R::ChmodExec),
+            "sys_fs_at" => Builtin::Rt(R::FsAt), "sys_path_kind" => Builtin::Rt(R::PathKind), "sys_read_dir" => Builtin::ReadDir, "sys_rename" => Builtin::Rt(R::Rename),
+            "sys_rmdir" => Builtin::Rt(R::RemoveDir), "sys_realpath" => Builtin::RealPath, "sys_getpid" => Builtin::Rt(R::GetPid),
+            "args_len" => Builtin::Rt(R::ArgsLen), "arg" => Builtin::Arg, "run_proc" => Builtin::Rt(R::RunProc),
+            "getenv" => Builtin::Getenv, "clock_ns" => Builtin::Rt(R::ClockNs), "exit" => Builtin::Rt(R::Exit),
+            "sys_unix_ms" => Builtin::Rt(R::UnixMs),
+            "atomic_load" => Builtin::Rt(R::AtomicLoad), "atomic_store" => Builtin::Rt(R::AtomicStore),
+            "atomic_add" => Builtin::Rt(R::AtomicAdd), "atomic_sub" => Builtin::Rt(R::AtomicSub),
+            "atomic_xchg" => Builtin::Rt(R::AtomicXchg), "atomic_cas" => Builtin::Rt(R::AtomicCas),
+            "thread_spawn" => Builtin::Rt(R::ThreadSpawn), "thread_join" => Builtin::Rt(R::ThreadJoin),
+            "sleep_ns" => Builtin::Rt(R::SleepNs), "cpu_count" => Builtin::Rt(R::CpuCount),
+            "mutex_new" => Builtin::Rt(R::MutexNew), "mutex_free" => Builtin::Rt(R::MutexFree),
+            "mutex_lock" => Builtin::Rt(R::MutexLock), "mutex_unlock" => Builtin::Rt(R::MutexUnlock),
+            "cond_new" => Builtin::Rt(R::CondNew), "cond_free" => Builtin::Rt(R::CondFree),
+            "cond_wait" => Builtin::Rt(R::CondWait), "cond_signal" => Builtin::Rt(R::CondSignal), "cond_broadcast" => Builtin::Rt(R::CondBroadcast),
+            "tcp_listen" => Builtin::Rt(R::TcpListen), "tcp_local_port" => Builtin::Rt(R::TcpLocalPort),
+            "tcp_accept" => Builtin::Rt(R::TcpAccept), "tcp_connect" => Builtin::Rt(R::TcpConnect),
+            "fd_set_nonblock" => Builtin::Rt(R::FdSetNonblock), "poll_fds" => Builtin::Rt(R::PollFds),
+            "crc32_u8" => Builtin::Rt(R::Crc32U8), "crc32_u32" => Builtin::Rt(R::Crc32U32), "crc32_u64" => Builtin::Rt(R::Crc32U64),
+            "popcnt" => Builtin::Rt(R::Popcnt), "clz" => Builtin::Rt(R::Clz), "ctz" => Builtin::Rt(R::Ctz),
+            "bswap32" => Builtin::Rt(R::Bswap32), "bswap64" => Builtin::Rt(R::Bswap64), "umulh" => Builtin::Rt(R::Umulh),
+            "sys_random" => Builtin::Rt(R::SysRandom), "sys_hash_seed" => Builtin::Rt(R::HashSeed), "asm_u32" => Builtin::AsmU32(0), "sha256_block" => Builtin::Rt(R::Sha256Block),
+            "assert" => Builtin::Assert, "trap" => Builtin::Trap, "comptime_error" => Builtin::ComptimeError, "load" => Builtin::Load, "store" => Builtin::Store,
+            "memzero" => Builtin::MemZero, "memcpy" => Builtin::MemCopy, "align_up" => Builtin::AlignUp,
+            "sizeof" => Builtin::SizeOf, "alignof" => Builtin::AlignOf, "drop_val" => Builtin::DropVal(None),
+            _ => return None,
+        })
     }
 }

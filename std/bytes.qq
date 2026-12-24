@@ -302,6 +302,30 @@ crc32(data str,init word=0) word: _crc32_str(init as uint,data) as word
 /// Computes the IEEE CRC-32 of a byte slice. Pass the previous result as `init` to continue.
 crc32_bytes(data const []byte,init word=0) word: _crc32_str(init as uint,data) as word
 
+// Each bit of the byte count selects x^(8 * 2^i) modulo the IEEE polynomial.
+// Coefficients are stored low degree first. The powers repeat after 32 squarings.
+const _CRC_POWERS u32[32] = [
+ 0x00000100,0x00010000,0x04c11db7,0x490d678d,0xe8a45605,0x75be46b7,0xe6228b11,0x567fddeb,
+ 0x88fe2237,0x0e857e71,0x7001e426,0x075de2b2,0xf12a7f90,0xf0b4a1c1,0x58f46c0c,0xc3395ade,
+ 0x96837f8c,0x544037f9,0x23b7b136,0xb2e16ba8,0x725e7bfa,0xec709b5d,0xf77a7274,0x2845d572,
+ 0x034e2515,0x79695942,0x540cb128,0x0b65d023,0x3c344723,0x00000002,0x00000004,0x00000010
+]
+
+/// Computes the IEEE CRC-32 of two concatenated sequences from their CRCs and the byte length of the second.
+/// Apply any custom initial CRC to the first sequence only.
+crc32_combine(left,right word,right_len uint) word:
+ i=0
+ while right_len!=0:
+  if (right_len&1)!=0:
+   p=_CRC_POWERS[i&31]; v word=0
+   while p!=0:
+    v^=left*(p&1)
+    left=(left>>1)^(0xedb88320*(left&1))
+    p>>=1
+   left=v
+  right_len>>=1; i++
+ left^right
+
 test "Reader matches Writer and leaves position unchanged on short input":
  w=writer_with_cap(13)
  w.u8(0); w.u16_le(0x1234); w.u16_be(0x1234)
@@ -412,6 +436,12 @@ test "search unaligned bytes, high bits and CRC-32":
   assert(crc32_bytes(ubuf[1..1+ln])==want&&crc32(ubuf[1..1+ln])==want)
  big byte[4105]; for i..4105: big[i]=((i*37+17)&255) as byte
  assert(crc32_bytes(big[..1024])==crc32_bytes(big[512..1024],crc32_bytes(big[..512]))&&crc32_bytes(big[..4096])==crc32(big[..4096])&&crc32_bytes(big[137..],crc32_bytes(big[..137]))==crc32_bytes(big))
+ // Joining chunks uses the original seed only on the left.
+ seeded=crc32_bytes(big[..],17)
+ for n in [0,1,31,1023,1024,4095,4096,4105]:
+  assert(crc32_combine(crc32_bytes(big[..n],17),crc32_bytes(big[n..]),big.len-n)==seeded)
+ // zlib reference for a suffix of 2^63 copies of byte 0xa5.
+ assert(crc32_combine(0x57966918,0x90065e28,0x8000000000000000)==0x78c7bb99)
 
 test "short reads at the end of uint do not commit":
  top uint=0xffff_ffff_ffff_ffff

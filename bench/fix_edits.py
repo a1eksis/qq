@@ -8,6 +8,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from .fix_suggestions import SUGGESTIONS
+else:
+    from fix_suggestions import SUGGESTIONS
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -280,13 +285,17 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
             assert dense == before
         path.write_bytes(dense)
 
-    # Only named buffers against other names or literal bytes have a local edit.
-    verify('f() uses alloc:\n a=str.buf_new(); b=str.buf_new()\n _="漢"; _=a@=="x"; _="y"!=b@; _=a@==b@\n',
-           *(".as_str()",) * 4)
+    # Byte equality borrows named and temporary buffers without inserting .as_str().
+    equality = ('f() uses alloc:\n a=str.buf_new(); b=str.buf_new()\n'
+                ' _="漢"; _=a=="x"; _="y"!=b; _=a==b; _=str.buf_new()=="x"\n').encode()
     for q in filter(None, (qq, stage0)):
-        path.write_text('f() uses alloc:\n a=str.buf_new()\n _=a<"x"; _=a==1; _=str.buf_new()=="x"\n')
+        path.write_bytes(equality)
+        for mode in ("--dry-run", "--atomic"):
+            assert report(q, 0, "--fix", mode) == {"ok": True} and path.read_bytes() == equality
+        path.write_bytes(equality + b' _=a<"x"; _=a==1\n')
         result = report(q, 1, "--fix", "--dry-run")
-        assert len(result["errors"]) >= 3 and not result.get("edits"), result
+        errors = [(e["code"], e["line"], e["col"]) for e in result["errors"]]
+        assert errors == [("E116", 4, 4), ("E116", 4, 13)] and not result.get("edits"), result
 
         # A trailing '?' would propagate from the fallback call, leaving the catch unhandled.
         before = b"g() uint!open|read: fail read\nfallback() uint: 42\nmain() uint: g() catch open: fallback()\n"
@@ -370,43 +379,11 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
             assert len(errs) == 1 and errs[0]["code"] == code, (q, errs)
 
     (wd / "peer.qq").write_text("receive() uint: 1\n_secret() uint: 4\n")
-    for src, code, miss, answer in (
-        ("f(total) uint: totla", "E108", "totla", "total"),
-        ('f(total) uses alloc { use b=f"π🪷 {totl}" }', "E108", "totl", "total"),
-        ("f(total) uint: totaal", "E108", "totaal", "total"),
-        ("f(total) uint: toTal", "E108", "toTal", "total"),
-        ("import peer\r\nf() uint: peer.recieve()", "E108", "recieve", "receive"),
-        ("enum E: Ready, Done\nf() E: .Raedy", "E107", "Raedy", "Ready"),
-        ("enum E: Ready, Done\nf() E: E.Raedy", "E107", "Raedy", "Ready"),
-        ("struct R: count uint\nf() R: R{coutn=3}", "E115", "coutn", "count"),
-        ("struct R<T>: count T\r\nf() R<uint>: {coutn:1}", "E115", "coutn", "count"),
-        ("struct R: cat,car uint\nf() R: R{cap=1}", "E115", "cap", None),
-        ("struct R: count uint\nf(coutn) R: R{=coutn}", "E115", "coutn", None),
-        ("struct R: count uint\nf() R: R{coutn=1 count=2}", "E115", "coutn", None),
-        ("struct R: count uint\nf() R: R{1 coutn=2}", "E115", "coutn", None),
-        ("struct R: n,mat uint\nf() R: R{n=1 max=2}", "E115", "max", "mat"),
-        ("struct Rec: count uint\nf(t Rec) uint: t.coutn", "E109", "coutn", "count"),
-        ("struct R: n uint\nR.index() uint: n\nf(t R) uint: t.indxe()", "E109", "indxe", "index"),
-        ("f(s str) uint: s.lne", "E109", "lne", "len"),
-        ("f(s str) uint: (\r\n s.\r\n lne\r\n)", "E109", "lne", "len"),
-        ('f(s str) uses alloc { msg=f"π: {s.lne}" }', "E109", "lne", "len"),
-        ("f(s str) uint: s[1..].lne", "E109", "lne", "len"),
-        ("enum E<T>: Ready(T), Done\nf() E<uint>: E<uint>.Raedy(1)", "E107", "Raedy", "Ready"),
-        ("decode<T>(x T) T: x\nf() uint: decoed<uint>(1)", "E108", "decoed", "decode"),
-        ("struct R: green uint\nenum E: Ready\nf(E R) uint: E.gree", "E109", "gree", "green"),
-        ("f(x (uint,byte)) uint: x.noname()", "E109", "noname", None),
-        ("struct R: cat,car uint\nf(t R) uint: t.cap", "E109", "cap", None),
-        ("enum Kind: A,B\nf() Kind: Kind.Missing", "E107", "Missing", None),
-        ("enum E<T>: Ready(T), Done\nf() E<byte>: E.Raedy(1)", "E107", "Raedy", "Ready"),
-        ("f(cat,car) uint: cap", "E108", "cap", None),
-        ("import peer\nf() uint: peer._secre()", "E108", "_secre", None),
-    ):
+    for src, code, miss, answer in SUGGESTIONS:
         raw = src.encode()
         a = raw.rindex(miss.encode())
         b = a + len(miss)
-        for q in (qq, stage0):
-            if not q:
-                continue
+        for q in filter(None, (qq, stage0)):
             path.write_bytes(raw)
             errors = report(q, 1, "--fix")["errors"]
             assert path.read_bytes() == raw
@@ -418,9 +395,7 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
                 path.write_bytes(raw[:a] + answer.encode() + raw[b:])
                 run(q, 0)
 
-    for q in (qq, stage0):
-        if not q:
-            continue
+    for q in filter(None, (qq, stage0)):
         path.write_text("enum Tag<T>: Data(T), End\nf() Tag<word>: Tag<byte>.Data(1)\n")
         errors = report(q, 1)["errors"]
         assert len(errors) == 1 and errors[0]["code"] == "E116", errors

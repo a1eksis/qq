@@ -126,6 +126,7 @@ impl Checker<'_> {
             }
             Expr::Field { .. } if self.folded_field(id) => false,
             Expr::Field { base, name } => {
+                if !projected && dest != Dest::Place { self.plan_deref(arena, id, sc, sum); }
                 let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
                 let carries_ref = name == "ptr" || self.is_escape_expr_ty(id);
                 let skip_e130 = !carries_ref && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && self.can_skip_e130(arena, *base);

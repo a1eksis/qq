@@ -671,6 +671,20 @@ f() *uint uses alloc sync:
  use l=par.locked<uint>(1)
  use g=l.lock()
  *(&g.as_mut())""", "err:E122"),
+    Case("projection_temp_pointer_field_read", "temporal", "run", "pass", """mut closed=0
+struct Box: x uint
+struct Guard: item Box
+Guard.as_mut() *Box: &item
+Guard.close() uses state:
+ closed++
+ item.x=91
+make() Guard: Guard{Box{2}}
+implicit() uint uses state: make().as_mut().x
+explicit() uint uses state: (*make().as_mut()).x
+main() uses state:
+ assert(implicit()==2 && closed==1)
+ assert(explicit()==2 && closed==2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("dependent_row", """import std/str
 struct Row: label str
 f() uint uses alloc:

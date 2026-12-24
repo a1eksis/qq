@@ -311,8 +311,15 @@ _par_owner(sm *Sema, recv uint, getter FnInfo) bool:
 // Only the direct scalar load or store consumes this pointer. Address-taking
 // and other places never enter this path.
 plan_deref(sc *SCtx, id uint, sid uint=NO) uses alloc mem:
- sm=sc.sm; ty=sm.einfo[id].ty; ptr=sm.ctx.exprs[id].a
- if sc.dl.fid==NO || sm.ctx.exprs[ptr].kind!=EK_CALL || ty==NO || !(ty==T_BOOL || sm.is_int(ty) || sm.is_float(ty)): return
+ sm=sc.sm; ty=sm.einfo[id].ty; ptr=id; parent=NO
+ if sc.dl.fid==NO || ty==NO || !(ty==T_BOOL || sm.is_int(ty) || sm.is_float(ty)): return
+ // The final scalar load consumes the getter pointer, including an implicit dereference.
+ while sm.ctx.exprs[ptr].kind==EK_FIELD && sm.einfo[ptr].rk==RK_FIELD:
+  parent=ptr; ptr=sm.ctx.exprs[ptr].a
+ deref=NO
+ if sm.ctx.exprs[ptr].kind==EK_DEREF:
+  deref=ptr; ptr=sm.ctx.exprs[ptr].a
+ if sm.ctx.exprs[ptr].kind!=EK_CALL || !sm.is_ptr(sm.einfo[ptr].ty): return
  call=sm.ctx.exprs[ptr]; ce=sm.einfo[call.a]
  if ce.rk!=RK_METHOD || ce.r2!=0 || call.ival!=0: return
  recv=sm.ctx.exprs[call.a].a; rt=sm.einfo[recv].ty; fid=ce.r1; g=sm.fns[fid]
@@ -321,6 +328,11 @@ plan_deref(sc *SCtx, id uint, sid uint=NO) uses alloc mem:
  if sc.sum.closes_slot(fid,0) || sc.sum.stores_to_global(fid,0) || !_stores_static(sc,fid,ptr): return
  if !(sm.ctx.exprs[recv].kind in EK_STRUCT,EK_CALL) || sm.einfo[recv].fallible: return
  if !fresh_base(sc,recv,false) && !_par_owner(sm,recv,g): return
+ // The compacted field read keeps its owner in the enclosing hidden block.
+ // Normalize only that field's explicit dereference so the binder sees the call receiver.
+ if deref!=NO && parent!=NO:
+  sm.ctx.exprs[parent].a=ptr
+  sm.einfo[parent].r3=1
  site=if sid==NO: id else: sid
  note_temp(sc,recv,sc.in_trust,false,scope=site+1,store=sid!=NO)
 

@@ -154,8 +154,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn plan_deref(&mut self, arena: &Arena, id: ExprId, sc: &SCtx, sum: &SafetySummaries) {
-        let Expr::Deref(ptr) = *arena.get_expr(id).0 else { return };
         if sc.auto.caller.is_none() || !self.is_ty(id, |t| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. })) { return; }
+        // The final scalar load consumes the getter pointer, including an implicit dereference.
+        let mut ptr = id;
+        while let Expr::Field { base, .. } = *arena.get_expr(ptr).0 && matches!(self.expr_res.get(&ptr), Some(ExprRes::FieldAccess(..))) { ptr = base; }
+        if let Expr::Deref(inner) = *arena.get_expr(ptr).0 { ptr = inner; }
+        if !self.is_ty(ptr, |t| matches!(t, Ty::Ptr { .. })) { return; }
         let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&ptr) else { return };
         let fi = func.0 as usize;
         let getter = &self.fns[fi];
@@ -163,18 +167,15 @@ impl Checker<'_> {
         if getter.fallible || !getter.params.is_empty() || !self.is_ty(recv, |t| matches!(t, Ty::Struct(s) if *s == sid))
             || !sum.is_owning_expr(&self.types, &self.expr_ty, recv)
             || (sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi]) & 1 == 0
-            || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
-            || !self.receiver_stores_static(arena, sum, func, ptr) { return; }
-        match arena.get_expr(recv).0 {
-            Expr::StructLit { .. } => {}
-            Expr::Call { .. } if self.par_deref_owner(recv, getter, sid) => {
-                self.drop_scoped_temp(arena, sc, recv, Temp::Deref, None);
-                return;
-            }
-            Expr::Call { .. } if self.free_call(recv).is_some_and(|f| !self.fns[f.0 as usize].fallible) => {}
+            || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0) || !self.receiver_stores_static(arena, sum, func, ptr) { return; }
+        let candidate = match arena.get_expr(recv).0 {
+            Expr::StructLit { .. } => true,
+            Expr::Call { .. } => self.free_call(recv).is_some_and(|f| !self.fns[f.0 as usize].fallible),
             _ => return,
+        };
+        if self.par_deref_owner(recv, getter, sid) || candidate && self.fresh_base(arena, recv, false, sum) {
+            self.drop_scoped_temp(arena, sc, recv, Temp::Deref, None);
         }
-        if self.fresh_base(arena, recv, false, sum) { self.drop_scoped_temp(arena, sc, recv, Temp::Deref, None); }
     }
 
     // A const pointer may borrow the fresh record or one scalar field through dispatch.

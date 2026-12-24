@@ -390,9 +390,9 @@ impl Checker<'_> {
                 self.closure_return(arena, ctx, vt, &[], Some(v));
                 if ret_inferred {
                     if ctx.report && vt == self.types.void && !self.expr_exits(arena, v, false) { ctx.empty_return.get_or_insert(span); }
-                    if vt != self.types.error { self.merge_inferred_ret_expr(arena, ctx, vt, Some(v), span); }
+                    if vt != self.types.error { self.merge_inferred_ret_expr(arena, ctx, vt, Some(v), arena.get_expr(v).1); }
                 } else {
-                    self.check_compat_expr(arena, ctx, v, vt, ret, span);
+                    self.check_compat_expr(arena, ctx, v, vt, ret, arena.get_expr(v).1);
                 }
             }
             None if ret_inferred && ctx.report => { ctx.empty_return.get_or_insert(span); }

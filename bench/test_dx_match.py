@@ -45,6 +45,11 @@ def cases():
         yield name + "_nested", form(NESTED), [("E016", 5, 10), ("E016", 11, 4)]
         yield name + "_braced", form(BRACED), []
         yield name + "_indented", form(PAD.replace("match v {", "match v:").replace("\n }\n", "\n")), []
+    # A mismatched return should underline its value, including in a guard.
+    yield "return_value", "main() uint: match 1 { 0: { return true }, _: 5 }\n", [("E116", 1, 36)]
+    yield "guard_value", "f(v bool) uint:\n v else return true\n 1\n", [("E116", 2, 16)]
+    yield "tuple_value", "f() (uint,uint): return (  true,2)\n", [("E116", 1, 28)]
+    yield "inferred_return", 'f(x bool):\n if x: return true\n return "bad"\n', [("E116", 3, 9)]
     # A sibling missing its delimiter may have the same spelling as the previous binding.
     yield "sibling", '''enum V: Int(int), Other
 f(v V) int:

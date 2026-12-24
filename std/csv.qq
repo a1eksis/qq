@@ -5,11 +5,12 @@
 
 import std/str
 import std/str_float
+import std/str_scan
 import std/vec
 
 const _POOL_BIT = 0x8000_0000_0000_0000
 const _OFF_MASK = 0x7fff_ffff_ffff_ffff
-const _Q_WINDOW = 65536
+const _WINDOW = 65536
 
 struct _Cell: tag_off, len uint
 
@@ -19,15 +20,17 @@ _cell_at(src str,pool const *str.Buf,cell _Cell) str:
  if (cell.tag_off&_POOL_BIT)!=0: pool.as_str()[off..off+cell.len] else: src[off..off+cell.len]
 
 /// Streaming RFC 4180 CSV reader borrowing `src`.
-/// Each non-EOF line yields at least one field. For example, `"\n"` yields `[""]`.
-/// Empty input `""` yields 0 rows. A trailing newline does not add an extra row.
+/// Quoted fields may span lines. A blank row yields one empty field. A trailing delimiter adds an empty field.
+/// Empty input and a final newline add no extra row.
 struct Reader:
  src str
  pos, q_lim uint
  delim byte
  trailing bool
+ _no_cr, _no_delim bool
+ _nul_lim word
 
-/// Creates a streaming CSV reader over `src` with delimiter `delim` (default `','`).
+/// Reads `src` as supplied. Skip a UTF-8 BOM with `str.strip_prefix(src,"\xef\xbb\xbf")`.
 reader(src str,delim byte = ',') Reader: Reader{=src delim}
 
 /// Single field returned by `Reader.next_field`. `val` may borrow `src` or `scratch`, so consume it before reusing `scratch`. `end_row` is true on the last field of a row.
@@ -84,16 +87,30 @@ Table.close() uses alloc { pool.close(); cells.close(); row_starts.close(); src=
 
 _bad_delim(d byte) bool: d in 0,'"','\n','\r'
 
-_read_quoted(src str,pos *uint,pool *str.Buf) _Cell!badquote uses alloc:
- p=*pos+1; n=src.len; po=pool.len
+_window(n,lo,hi uint) uint:
+ if n-lo<=_WINDOW: n elif hi-lo>_WINDOW: hi else: lo+_WINDOW
+
+Reader._check_nul(lo,hi uint)!badquote:
+ // The limit fits in Reader's padding. From 4 GiB, check each span directly.
+ if src.len>0xffff_ffff:
+  str.index_of_byte(src[lo..hi],0)==none else badquote
+ else:
+  lo max= _nul_lim as uint
+  win=_window(src.len,lo,hi)
+  end=if off=str.index_of_byte(src[lo..win],0): lo+off else: win
+  hi<=end else badquote
+  _nul_lim=end as word
+
+Reader._read_quoted(pool *str.Buf) _Cell!badquote uses alloc:
+ p=pos+1; n=src.len; po=pool.len
  while str.index_of_byte(src[p..],'"') as rel:
   q=p+rel
-  if _=str.index_of_byte(src[p..q],0): fail badquote
+  if q>_nul_lim: _check_nul(p,q)?
   if q+1<n&&src[q+1]=='"':
    if p==q: pool.push_byte('"') else: pool.push(src[p..q+1])
    p=q+2
   else:
-   *pos=q+1
+   pos=q+1
    if pool.len!=po:
     if q>p: pool.push(src[p..q])
     return _Cell{tag_off=_POOL_BIT|po len=pool.len-po}
@@ -111,10 +128,34 @@ _end_quoted(src str,pos *uint,delim byte) uint!badquote:
 
 Reader._no_quote_until(raw_end uint) bool:
  if raw_end>q_lim&&(q_lim<pos||q_lim>=src.len||src[q_lim]!='"'):
-  win=if src.len-pos>_Q_WINDOW: pos+_Q_WINDOW else: src.len
-  if win<raw_end: win=raw_end
+  win=_window(src.len,pos,raw_end)
   q_lim=if off=str.index_of_byte(src[pos..win],'"'): pos+off else: win
+  if raw_end<=q_lim:
+   plain=src[pos..q_lim]
+   _no_cr=str.index_of_byte(plain,'\r')==none
+   _no_delim=raw_end-pos<96&&str.index_of_byte(plain,delim)==none
  raw_end<=q_lim
+
+Reader._plain_cells(cells *vec.Vec<_Cell>,raw_end uint) uses alloc:
+ line=src[pos..raw_end]; i=0; d=delim
+ // Scan short records once. For long fields, skip directly to each delimiter.
+ if _no_delim { cells.push(_Cell{tag_off=pos len=line.len}); return }
+ if line.len>=96:
+  while str.index_of_byte(line[i..],d) as off { cells.push(_Cell{tag_off=pos+i len=off}); i+=off+1 }
+ else:
+  step=0; pat=(d as uint)*_ONES; low=0x7f7f_7f7f_7f7f_7f7f
+  while step<=line.len&&line.len-step>=8:
+   x=str_scan.u64_at(line,step)^pat
+   // Mask the high bits before adding so every marked byte is a delimiter.
+   hits=~(x|((x&low)+low))&(~low)
+   while hits!=0:
+    j=step+(ctz(hits)>>3); cells.push(_Cell{tag_off=pos+i len=j-i})
+    i=j+1; hits&=hits-1
+   step+=8
+  while step<line.len:
+   if line[step]==d { cells.push(_Cell{tag_off=pos+i len=step-i}); i=step+1 }
+   step++
+ cells.push(_Cell{tag_off=pos+i len=line.len-i})
 
 Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
  n=src.len; d=delim
@@ -123,25 +164,24 @@ Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
   line_end=if off=str.index_of_byte(src[pos..],'\n'): pos+off else: n
   raw_end=if line_end<n&&line_end>pos&&src[line_end-1]=='\r': line_end-1 else: line_end
   if _no_quote_until(raw_end):
-   if _=str.index_of_byte(src[pos..raw_end],'\r'): fail badquote
-   if _=str.index_of_byte(src[pos..raw_end],0): fail badquote
-   i=pos
-   while str.index_of_byte(src[i..raw_end],d) as off { cells.push(_Cell{tag_off=i len=off}); i+=off+1 }
-   cells.push(_Cell{tag_off=i len=raw_end-i})
+   if !_no_cr&&str.index_of_byte(src[pos..raw_end],'\r')!=none: fail badquote
+   if raw_end>_nul_lim: _check_nul(pos,raw_end)?
+   _plain_cells(cells,raw_end)
    pos=if line_end<n: line_end+1 else: n
    return
  while true:
   if pos<n&&src[pos]=='"':
-   cells.push(_read_quoted(src,&pos,pool)?)
+   cells.push(_read_quoted(pool)?)
    if _end_quoted(src,&pos,d)?==0: break
   else:
    i=pos
    while i<n:
     c=src[i]
-    if c==d||c=='\n': break
-    if c=='\r'&&(i+1>=n||src[i+1]!='\n'): fail badquote
-    if c==0: fail badquote
-    if c=='"': fail badquote
+    if c==d: break
+    if c<='"':
+     if c=='\n': break
+     if c in 0,'"': fail badquote
+     if c=='\r'&&(i+1>=n||src[i+1]!='\n'): fail badquote
     i++
    size=i-pos
    if i<n&&src[i]=='\n'&&size>0&&src[i-1]=='\r': size--
@@ -171,7 +211,7 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
   if trailing { trailing=false; return Field{val="" end_row=true} }
   return none
  if src[pos]=='"':
-  cell=_read_quoted(src,&pos,scratch) !badquote { pos=n; trailing=false; fail badquote }
+  cell=_read_quoted(scratch) !badquote { pos=n; trailing=false; fail badquote }
   more=_end_quoted(src,&pos,d) !badquote { pos=n; trailing=false; fail badquote }
   trailing=more!=0
   return Field{val=_cell_at(src,scratch,cell) end_row=more==0}
@@ -325,6 +365,9 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
  t3=parse_all(",a,,\r\n\r\nx,y\n")?
  assert(t3.rows()==3&&t3.row_len(0)==4&&t3.get(0,0)==""&&t3.get(0,1)=="a"&&t3.get(0,3)=="")
  assert(t3.row_len(1)==1&&t3.get(1,0)==""&&t3.row_len(2)==2&&t3.get(2,0)=="x"&&t3.get(2,1)=="y")
+ // A comma followed by a dash must not propagate a match to the next byte.
+ pair=parse_all("a,,-,,x,,-,")?
+ assert(pair.row_len(0)==8&&pair.get(0,2)=="-"&&pair.get(0,4)=="x"&&pair.get(0,6)=="-")
  tnl=parse_all("\n")?; assert(tnl.rows()==1&&tnl.row_len(0)==1&&tnl.get(0,0)=="")
  // Quoted fields: zero-copy, escaped "", embedded comma & LF/CRLF, multiple escaped cols on 1 row.
  qsrc="\"plain\",\"a\"\"b,c\nd\",\"line1\r\nline2\",\"\",\"\"\"\"\"\",\"x\"\"y\",tail,\r\n"

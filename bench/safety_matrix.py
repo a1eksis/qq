@@ -450,6 +450,9 @@ def run_owner_drop_regressions(stage0_bin: str, selfhost_bin: str) -> int:
     wanted = (
         "iteration_indexed_owner",
         "for_method_temp_owner_f134",
+        "iteration_view_direct_control",
+        "iteration_view_may_return",
+        "iteration_view_guard_may_return",
         "projection_slice_read",
         "projection_slice_defer",
         "projection_slice_get_field",

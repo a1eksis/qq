@@ -8,7 +8,7 @@ MAX_OUT = 4194304; MAX_FDS = 64; MAX_SLEEP_NS = 10000000000; RO_PAD = 524288; BT
 // Flow control tags
 FL_NONE = 0; FL_RET = 1; FL_FAIL = 2; FL_BREAK = 3; FL_CONT = 4; FL_TRAP = 5; FL_EXIT = 6
 // A returned error can be caught or discarded. FL_FAIL exits the current function.
-FL_RESULT_ERR = 7
+FL_RESULT_ERR = 7; FL_TAIL = 8
 
 // Trap codes
 TRAP_ASSERT = 0x01; TRAP_REQ = 0x02; TRAP_ENS = 0x03; TRAP_TRAP = 0x04; TRAP_BOUNDS = 0x05; TRAP_INV = 0x06
@@ -24,8 +24,8 @@ struct Vm:
  mem Vec<byte>
  sp, fp, stack_lim, stack_top, hp, heap_start, ro_start, ro_hp, ro_end, call_depth, last_ci, quar_head uint
  tid, sched_seed, mt, borrows, trace, cur_line, tr_trap_fn, tr_trap_line, last_prov, ret_prov uint
- allow_os,redirect,release,used_mt,trap_bt_trunc bool
- steps, max_steps uint
+ allow_os,redirect,release,used_mt,trap_bt_trunc,tail_ok bool
+ steps, max_steps, tail_osp, tail_cb, tc_fid, tc_self, tc_prov, tc_arg_s, tc_arg_n uint
  flow, code, err_tag, ret_val uint
  cur_fn, lay_s, self_slot, ret_skip_lid uint
  glob_off, ca_off, argv_p, argv_n, quar Vec<uint>
@@ -36,7 +36,7 @@ struct Vm:
  ro_map map.StrMap
  fds, socks Vec<int>
  fn_lay_s, fn_lay_sz, lay_offs, expr_off, astack Vec<uint>
- addr_taken Vec<byte>
+ addr_taken, fn_tco_ok Vec<byte>
  clean Vec<Cleanup>
  frames Vec<Frame>
  trap_bt Frame[64]
@@ -193,7 +193,7 @@ vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
   chunks=vec.new<Chunk>() heap_live=vec.new<byte>() init_bm=vec.new<byte>() sock_nb=vec.new<byte>() syncs=vec.new<interp_dpor.SyncObj>()
   ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
   fn_lay_s=vec.filled<uint>(sm.fns.len, NO) fn_lay_sz=vec.zeros<uint>(sm.fns.len)
-  lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>() frames=vec.with_cap<Frame>(16)
+  lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.zeros<byte>(sm.fns.len) fn_tco_ok=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>() frames=vec.with_cap<Frame>(16)
   stdout=str.buf_new() stderr=str.buf_new()
  }
  for ei..sm.einfo.len { if (sm.einfo[ei].rk == RK_FNVAL || sm.einfo[ei].rk == RK_CLOSURE) && sm.einfo[ei].r1 < vm.addr_taken.len { vm.addr_taken[sm.einfo[ei].r1] = 1 } }
@@ -238,7 +238,7 @@ Vm.close() uses alloc io mem sync:
  interp_net.close_all_socks(self); mem.close()
  glob_off.close(); ca_off.close(); argv_p.close(); argv_n.close(); quar.close(); ro_map.close(); fds.close(); socks.close()
  fn_lay_s.close(); fn_lay_sz.close(); lay_offs.close(); expr_off.close()
- astack.close(); addr_taken.close(); clean.close(); frames.close(); chunks.close(); heap_live.close(); init_bm.close(); slot_free.close(); init_work.close(); sock_nb.close(); syncs.close()
+ astack.close(); addr_taken.close(); fn_tco_ok.close(); clean.close(); frames.close(); chunks.close(); heap_live.close(); init_bm.close(); slot_free.close(); init_work.close(); sock_nb.close(); syncs.close()
  stdout.close(); stderr.close()
 
 /// Formats IEEE-754 f64 bits matching C `printf("%.15g", v)`.

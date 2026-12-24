@@ -8,74 +8,76 @@ _rec_loc(lt *Vec<uint>, lid, ty uint):
 
 _rec_rv(rv *Vec<uint>, eid uint) { if eid != NO: rv.push(eid) }
 
-_loc_s(sm *tys.Sema, lt, rv *Vec<uint>, s, n uint):
+_loc_s(sm *tys.Sema, lt, rv *Vec<uint>, esc *bool, s, n uint):
  for i..n:
   sid = sm.ctx.ids[s + i]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
-  if k == SK_EXPR || k == SK_INCDEC: _loc_e(sm, lt, rv, st.a)
-  elif k == SK_WITH || k == SK_USE { _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, rv, st.a) }
-  elif k == SK_DECL { _rec_loc(lt, si.var_id, si.var_ty); if st.b != NO: _loc_e(sm, lt, rv, st.b) }
+  if k == SK_EXPR || k == SK_INCDEC: _loc_e(sm, lt, rv, esc, st.a)
+  elif k == SK_WITH { _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, rv, esc, st.a) }
+  elif k == SK_USE { *esc = true; _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, rv, esc, st.a) }
+  elif k == SK_DECL { _rec_loc(lt, si.var_id, si.var_ty); if st.b != NO: _loc_e(sm, lt, rv, esc, st.b) }
   elif k == SK_UNPACK:
    if si.var_id != NO && si.var_ty != NO && sm.tys[si.var_ty].kind == tys.K_STRUCT { for j..si.extra { _rec_loc(lt, sm.tids[si.var_id + j], sm.unpack_ty(si,j)) } }
-   _loc_e(sm, lt, rv, st.c)
-  elif k == SK_ASSIGN { if si.is_new: _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, rv, st.a); _loc_e(sm, lt, rv, st.c) }
-  elif k == SK_RETURN { if st.a != NO: _loc_e(sm, lt, rv, st.a) }
-  elif k == SK_GUARD { _loc_e(sm, lt, rv, st.a); if st.b == GK_RETURN && st.c != NO: _loc_e(sm, lt, rv, st.c) }
-  elif k == SK_IF: _loc_if(sm, lt, rv, st.a)
-  elif k == SK_WHILE { _loc_e(sm, lt, rv, st.a); if st.flag { _rec_loc(lt, si.var_id, si.var_ty) }; for q..st.f { _loc_e(sm, lt, rv, sm.ctx.ids[st.e + q]) }; _loc_s(sm, lt, rv, st.b, st.c) }
+   _loc_e(sm, lt, rv, esc, st.c)
+  elif k == SK_ASSIGN { if si.is_new: _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, rv, esc, st.a); _loc_e(sm, lt, rv, esc, st.c) }
+  elif k == SK_RETURN { if st.a != NO: _loc_e(sm, lt, rv, esc, st.a) }
+  elif k == SK_GUARD { _loc_e(sm, lt, rv, esc, st.a); if st.b == GK_RETURN && st.c != NO: _loc_e(sm, lt, rv, esc, st.c) }
+  elif k == SK_IF: _loc_if(sm, lt, rv, esc, st.a)
+  elif k == SK_WHILE { _loc_e(sm, lt, rv, esc, st.a); if st.flag { _rec_loc(lt, si.var_id, si.var_ty) }; for q..st.f { _loc_e(sm, lt, rv, esc, sm.ctx.ids[st.e + q]) }; _loc_s(sm, lt, rv, esc, st.b, st.c) }
   elif k in SK_FOR_RANGE, SK_FOR_ITER:
-   _loc_e(sm, lt, rv, st.a)
+   _loc_e(sm, lt, rv, esc, st.a)
    if k == SK_FOR_RANGE:
-    _loc_e(sm, lt, rv, st.b)
+    _loc_e(sm, lt, rv, esc, st.b)
     _rec_loc(lt, si.var_id, tys.T_U64)
-    if st.filter != NO: _loc_e(sm, lt, rv, st.filter)
+    if st.filter != NO: _loc_e(sm, lt, rv, esc, st.filter)
    else:
     if st.flag: _rec_loc(lt, si.var2_id, tys.T_U64)
     _rec_loc(lt, si.var_id, si.var_ty)
-    if st.b != NO: _loc_e(sm, lt, rv, st.b)
-   for q..st.f: _loc_e(sm, lt, rv, sm.ctx.ids[st.e + q])
-   _loc_s(sm, lt, rv, st.c, st.d)
-  elif k == SK_MATCH: _loc_m(sm, lt, rv, st.a, st.b, st.c)
-  elif k == SK_DEFER || k == SK_TRUST: _loc_s(sm, lt, rv, st.a, st.b)
+    if st.b != NO: _loc_e(sm, lt, rv, esc, st.b)
+   for q..st.f: _loc_e(sm, lt, rv, esc, sm.ctx.ids[st.e + q])
+   _loc_s(sm, lt, rv, esc, st.c, st.d)
+  elif k == SK_MATCH: _loc_m(sm, lt, rv, esc, st.a, st.b, st.c)
+  elif k == SK_DEFER { *esc = true; _loc_s(sm, lt, rv, esc, st.a, st.b) }
+  elif k == SK_TRUST: _loc_s(sm, lt, rv, esc, st.a, st.b)
 
-_loc_if(sm *tys.Sema, lt, rv *Vec<uint>, id uint):
- d = sm.ctx.ifs[id]; _loc_e(sm, lt, rv, d.cond)
+_loc_if(sm *tys.Sema, lt, rv *Vec<uint>, esc *bool, id uint):
+ d = sm.ctx.ifs[id]; _loc_e(sm, lt, rv, esc, d.cond)
  if d.has_bind: _rec_loc(lt, sm.if_var[id], sm.if_ty[id])
- _loc_s(sm, lt, rv, d.th_s, d.th_n)
+ _loc_s(sm, lt, rv, esc, d.th_s, d.th_n)
  for i..d.el_n:
-  eid = d.el_s + i; el = sm.ctx.elifs[eid]; _loc_e(sm, lt, rv, el.cond)
+  eid = d.el_s + i; el = sm.ctx.elifs[eid]; _loc_e(sm, lt, rv, esc, el.cond)
   if el.has_bind: _rec_loc(lt, sm.elif_var[eid], sm.elif_ty[eid])
-  _loc_s(sm, lt, rv, el.b_s, el.b_n)
- _loc_s(sm, lt, rv, d.eb_s, d.eb_n)
+  _loc_s(sm, lt, rv, esc, el.b_s, el.b_n)
+ _loc_s(sm, lt, rv, esc, d.eb_s, d.eb_n)
 
-_loc_m(sm *tys.Sema, lt, rv *Vec<uint>, sc, a_s, a_n uint):
- _loc_e(sm, lt, rv, sc)
+_loc_m(sm *tys.Sema, lt, rv *Vec<uint>, esc *bool, sc, a_s, a_n uint):
+ _loc_e(sm, lt, rv, esc, sc)
  for i..a_n:
   ar = sm.ctx.arms[a_s + i]
   for j..ar.p_n:
    pi = sm.pinfo[ar.p_s + j]
    for bi..pi.b_n { pb = sm.pbinds[pi.b_s + bi]; _rec_loc(lt, pb.var_id, pb.ty) }
-  _loc_s(sm, lt, rv, ar.b_s, ar.b_n)
-_loc_e(sm *tys.Sema, lt, rv *Vec<uint>, id uint):
+  _loc_s(sm, lt, rv, esc, ar.b_s, ar.b_n)
+_loc_e(sm *tys.Sema, lt, rv *Vec<uint>, esc *bool, id uint):
  ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
  if (ei.array_slot in bk_util.ARRAY_FRAME,bk_util.ARRAY_ARG) || k == EK_ARRAY || (k == EK_CALL && sm.tys[ei.ty].kind == tys.K_ARRAY): _rec_rv(rv, id)
- if k == EK_UNARY || k == EK_CAST: _loc_e(sm, lt, rv, ex.b)
- elif k == EK_BINARY { _loc_e(sm, lt, rv, ex.b); _loc_e(sm, lt, rv, ex.c) }
- elif k == EK_INDEX || k == EK_COALESCE { _loc_e(sm, lt, rv, ex.a); _loc_e(sm, lt, rv, ex.b) }
- elif k == EK_CHAINED { for i..ex.b: _loc_e(sm, lt, rv, sm.ctx.ids[ex.a + i]) }
- elif k == EK_IN { _loc_e(sm, lt, rv, ex.a); for i..ex.c: _loc_e(sm, lt, rv, sm.ctx.ids[ex.b + i]) }
- elif k == EK_ADDROF { _rec_rv(rv, bk_util.rval_root(sm, ex.a)); _loc_e(sm, lt, rv, ex.a) }
- elif k == EK_DEREF || k == EK_TRY: _loc_e(sm, lt, rv, ex.a)
- elif k == EK_FIELD { if ei.rk == tys.RK_SLICE_PTR && ei.r1 != 0 { _rec_rv(rv, bk_util.rval_root(sm, ex.a)) }; _loc_e(sm, lt, rv, ex.a) }
- elif k == EK_SLICE { _loc_e(sm, lt, rv, ex.a); if ex.b != NO { _loc_e(sm, lt, rv, ex.b) }; if ex.c != NO { _loc_e(sm, lt, rv, ex.c) } }
- elif k == EK_CALL { _loc_e(sm, lt, rv, ex.a); for i..ex.ival: _loc_e(sm, lt, rv, sm.ctx.cargs[ex.d + i].val) }
- elif k == EK_STRUCT { for i..ex.c: _loc_e(sm, lt, rv, sm.ctx.lfields[ex.b + i].val) }
- elif k == EK_FSTR { for i..ex.c { pe = sm.ctx.ids[ex.a + i]; if pe != NO: _loc_e(sm, lt, rv, pe) } }
- elif k == EK_LAMBDA && ei.rk == tys.RK_CLOSURE { if ei.r2 != NO && ei.ord_s != NO: _rec_loc(lt, ei.r2, ei.ord_s) }
- elif k == EK_ARRAY { for i..ex.b: _loc_e(sm, lt, rv, sm.ctx.ids[ex.a + i]) }
- elif k == EK_IF: _loc_if(sm, lt, rv, ex.a)
- elif k == EK_MATCH: _loc_m(sm, lt, rv, ex.a, ex.b, ex.c)
- elif k == EK_TRUST: _loc_s(sm, lt, rv, ex.a, ex.b)
- elif k == EK_CATCH { _loc_e(sm, lt, rv, ex.a); for i..ex.c { ca = sm.ctx.carms[ex.b + i]; _loc_s(sm, lt, rv, ca.b_s, ca.b_n) } }
+ if k == EK_UNARY || k == EK_CAST: _loc_e(sm, lt, rv, esc, ex.b)
+ elif k == EK_BINARY { _loc_e(sm, lt, rv, esc, ex.b); _loc_e(sm, lt, rv, esc, ex.c) }
+ elif k == EK_INDEX || k == EK_COALESCE { _loc_e(sm, lt, rv, esc, ex.a); _loc_e(sm, lt, rv, esc, ex.b) }
+ elif k == EK_CHAINED { for i..ex.b: _loc_e(sm, lt, rv, esc, sm.ctx.ids[ex.a + i]) }
+ elif k == EK_IN { _loc_e(sm, lt, rv, esc, ex.a); for i..ex.c: _loc_e(sm, lt, rv, esc, sm.ctx.ids[ex.b + i]) }
+ elif k == EK_ADDROF { *esc = true; _rec_rv(rv, bk_util.rval_root(sm, ex.a)); _loc_e(sm, lt, rv, esc, ex.a) }
+ elif k == EK_DEREF || k == EK_TRY: _loc_e(sm, lt, rv, esc, ex.a)
+ elif k == EK_FIELD { if ei.rk == tys.RK_SLICE_PTR && ei.r1 != 0 { *esc = true; _rec_rv(rv, bk_util.rval_root(sm, ex.a)) }; _loc_e(sm, lt, rv, esc, ex.a) }
+ elif k == EK_SLICE { if sm.tys[sm.einfo[ex.a].ty].kind == tys.K_ARRAY { *esc = true }; _loc_e(sm, lt, rv, esc, ex.a); if ex.b != NO { _loc_e(sm, lt, rv, esc, ex.b) }; if ex.c != NO { _loc_e(sm, lt, rv, esc, ex.c) } }
+ elif k == EK_CALL { ci = sm.einfo[ex.a]; if ci.rk == tys.RK_METHOD && ci.r2 == 0 && !sm.is_ptr(sm.einfo[sm.ctx.exprs[ex.a].a].ty) { *esc = true }; _loc_e(sm, lt, rv, esc, ex.a); for i..ex.ival: _loc_e(sm, lt, rv, esc, sm.ctx.cargs[ex.d + i].val) }
+ elif k == EK_STRUCT { for i..ex.c: _loc_e(sm, lt, rv, esc, sm.ctx.lfields[ex.b + i].val) }
+ elif k == EK_FSTR { *esc = true; for i..ex.c { pe = sm.ctx.ids[ex.a + i]; if pe != NO: _loc_e(sm, lt, rv, esc, pe) } }
+ elif k == EK_LAMBDA && ei.rk == tys.RK_CLOSURE { *esc = true; if ei.r2 != NO && ei.ord_s != NO: _rec_loc(lt, ei.r2, ei.ord_s) }
+ elif k == EK_ARRAY { *esc = true; for i..ex.b: _loc_e(sm, lt, rv, esc, sm.ctx.ids[ex.a + i]) }
+ elif k == EK_IF: _loc_if(sm, lt, rv, esc, ex.a)
+ elif k == EK_MATCH: _loc_m(sm, lt, rv, esc, ex.a, ex.b, ex.c)
+ elif k == EK_TRUST: _loc_s(sm, lt, rv, esc, ex.a, ex.b)
+ elif k == EK_CATCH { _loc_e(sm, lt, rv, esc, ex.a); for i..ex.c { ca = sm.ctx.carms[ex.b + i]; _loc_s(sm, lt, rv, esc, ca.b_s, ca.b_n) } }
 
 _frame_slot(vm *Vm, cur *uint, ty uint) uint:
  a = slot_align(vm.sm.ty_align(ty))
@@ -105,23 +107,27 @@ _pack(vm *Vm, locals, temps const []uint, receiver bool, result uint) uint:
  pool.align_u(cur, 16)
 
 build_fn_lay(vm *Vm, fid uint) uses alloc mem:
- sm = vm.sm; f = sm.fns[fid]
+ sm = vm.sm; f = sm.fns[fid]; esc = false
  lt = vec.filled<uint>(f.nlocals, tys.T_U64); rv = vec.new<uint>()
  for i..f.par_n: _rec_loc(&lt, i, sm.fparams[f.par_s + i].ty)
  if f.ret_lid != NO: _rec_loc(&lt, f.ret_lid, f.ret)
- for i..f.req_n: _loc_e(sm, &lt, &rv, sm.ctx.ids[f.req_s + i])
- for i..f.ens_n: _loc_e(sm, &lt, &rv, sm.ctx.ids[f.ens_s + i])
- _loc_s(sm, &lt, &rv, f.body_s, f.body_n)
+ for i..f.req_n: _loc_e(sm, &lt, &rv, &esc, sm.ctx.ids[f.req_s + i])
+ for i..f.ens_n: _loc_e(sm, &lt, &rv, &esc, sm.ctx.ids[f.ens_s + i])
+ _loc_s(sm, &lt, &rv, &esc, f.body_s, f.body_n)
  fs, fn_ = drop_plan.fn_flags(sm, fid); for fi..fn_: _rec_loc(&lt, fs + fi, tys.T_BOOL)
+ if rv.len > 0: esc = true
+ for ty in lt: if sm.tys[ty].kind == tys.K_ARRAY { esc = true; break }
  ls = vm.lay_offs.len
  fsz = _pack(vm, lt[..], rv[..], f.recv != NO, if f.ret_lid == NO: f.ret else: tys.T_VOID)
  vm.fn_lay_s[fid] = ls; vm.fn_lay_sz[fid] = fsz
+ tco_ok = !esc && !f.fallible && f.ens_n == 0 && f.ret_lid == NO && !drop_plan.fn_has_drops(sm, fid) && (f.recv == NO || !safety_flags.is_uninit_struct(sm, f.recv))
+ vm.fn_tco_ok[fid] = if tco_ok: 1 else: 0
 
 init_globals(vm *Vm) uses alloc mem io sync net:
- sm = vm.sm; has = false; lt = vec.new<uint>(); rv = vec.new<uint>()
+ sm = vm.sm; has = false; esc = false; lt = vec.new<uint>(); rv = vec.new<uint>()
  for gi..sm.globals.len:
   gl = sm.globals[gi]
-  if gl.val != NO { has = true; _loc_e(sm, &lt, &rv, gl.val) }
+  if gl.val != NO { has = true; _loc_e(sm, &lt, &rv, &esc, gl.val) }
   else: interp_mem.poison_uninit_ty(vm, GLOB_BASE + vm.glob_off[gi], gl.ty)
  if !has: return
  ls = vm.lay_offs.len

@@ -1,6 +1,7 @@
 // Regression tests for ML-KEM-768 keygen, encaps, decaps, rejection paths, and stack zeroization
 import std/pq
 import std/sha3
+import std/crypto
 
 test "mlkem768 roundtrip, implicit rejection, and malformed key checks":
  d byte[32]; z byte[32]; m byte[32]
@@ -20,6 +21,7 @@ test "mlkem768 roundtrip, implicit rejection, and malformed key checks":
  diff byte = 0
  for i..32 { assert(ss_rej[i] == exp[i]); diff |= ss1[i] ^ ss_rej[i] }
  assert(diff != 0)
+ crypto.ct_zero_val(&sp)
 
  // Malformed encapsulation key coefficient >= 3329 must fail with badkey
  bad_ek = ek; bad_ek[0] = 0x01; bad_ek[1] = (bad_ek[1] & 0xf0) | 0x0d
@@ -37,3 +39,52 @@ test "mlkem768 roundtrip, implicit rejection, and malformed key checks":
  got_bl = false
  pq.mlkem768_decaps(dk[..], ct[..], ss2[..16]) catch { badlen: got_bl = true badkey: {} }
  assert(got_bl)
+
+ crypto.ct_zero_slice(d[..]); crypto.ct_zero_slice(z[..]); crypto.ct_zero_slice(m[..])
+ crypto.ct_zero_slice(dk[..]); crypto.ct_zero_slice(bad_dk[..])
+ crypto.ct_zero_slice(ss1[..]); crypto.ct_zero_slice(ss2[..]); crypto.ct_zero_slice(ss_rej[..])
+
+test "mlkem768_keypair, mlkem768_keygen, and sha3_512_into zeroizing paths":
+ // Verify mlkem768_keypair defer-wipe preserves returned KeyPair while wiping callee local
+ kp = pq.mlkem768_keypair()?
+ nz_ek byte = 0; nz_dk byte = 0
+ for i..pq.EK_BYTES: nz_ek |= kp.ek[i]
+ for i..pq.DK_BYTES: nz_dk |= kp.dk[i]
+ assert(nz_ek != 0 && nz_dk != 0)
+ ct byte[pq.CT_BYTES]; ss1 byte[pq.SS_BYTES]; ss2 byte[pq.SS_BYTES]
+ pq.mlkem768_encaps(kp.ek[..], ct[..], ss1[..])?
+ pq.mlkem768_decaps(kp.dk[..], ct[..], ss2[..])?
+ for i..pq.SS_BYTES: assert(ss1[i] == ss2[i])
+ crypto.ct_zero_val(&kp)
+ for i..pq.DK_BYTES: assert(kp.dk[i] == 0)
+
+ // Verify out-parameter mlkem768_keygen round-trip and wipe
+ ek byte[pq.EK_BYTES]; dk byte[pq.DK_BYTES]
+ pq.mlkem768_keygen(ek[..], dk[..])?
+ pq.mlkem768_encaps(ek[..], ct[..], ss1[..])?
+ pq.mlkem768_decaps(dk[..], ct[..], ss2[..])?
+ for i..pq.SS_BYTES: assert(ss1[i] == ss2[i])
+ crypto.ct_zero_slice(dk[..])
+ for i..pq.DK_BYTES: assert(dk[i] == 0)
+
+ // Verify sha3_512_into matches sha3_512 and guards short output slices safely
+ msg byte[3] = ['a', 'b', 'c']
+ ref = sha3.sha3_512(msg[..])
+ got byte[64]
+ sha3.sha3_512_into(msg[..], got[..])
+ for i..64: assert(got[i] == ref[i])
+ short_buf byte[63]
+ for i..63: short_buf[i] = 0x5a
+ sha3.sha3_512_into(msg[..], short_buf[..])
+ for i..63: assert(short_buf[i] == 0x5a)
+ crypto.ct_zero_val(&ref); crypto.ct_zero_slice(got[..])
+
+ // Verify Sponge.reset wipes internal lanes cleanly
+ sp = sha3.sha3_512_new(); sp.absorb(msg[..]); sp.finalize(sha3.PAD_SHA3)
+ sp.reset()
+ for i..25: assert(sp.st[i] == 0)
+ sp.absorb(msg[..]); sp.finalize(sha3.PAD_SHA3)
+ got2 byte[64]; sp.squeeze(got2[..])
+ ref2 = sha3.sha3_512_str("abc")
+ for i..64: assert(got2[i] == ref2[i])
+ crypto.ct_zero_val(&sp); crypto.ct_zero_slice(got2[..]); crypto.ct_zero_val(&ref2)

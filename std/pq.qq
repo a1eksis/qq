@@ -288,7 +288,7 @@ _kpke_keygen(d []byte,ek_pke []byte,dk_pke []byte):
  dk_in byte[33]
  for i..32: dk_in[i]=d[i]
  dk_in[32]=3
- g=sha3.sha3_512(dk_in[..])
+ g byte[64]; sha3.sha3_512_into(dk_in[..],g[..])
  rho=g[..32]; sigma=g[32..64]
  s0 half[256]; s1 half[256]; s2 half[256]; sc0 half[128]; sc1 half[128]; sc2 half[128]
  _sample_cbd2(sigma,0,s0[..]); _ntt(s0[..]); _mulcache(s0[..],sc0[..]); _encode12(s0[..],dk_pke[..384])
@@ -372,7 +372,7 @@ mlkem768_encaps_derand(ek []byte,m []byte,ct []byte,ss []byte)!badlen|badkey:
  h=sha3.sha3_256(ek)
  mh byte[64]
  for i..32 { mh[i]=m[i]; mh[32+i]=h[i] }
- kr=sha3.sha3_512(mh[..])
+ kr byte[64]; sha3.sha3_512_into(mh[..],kr[..])
  _kpke_encrypt(ek,m,kr[32..64],ct)
  for i..32: ss[i]=kr[i]
  crypto.ct_zero_slice(mh[..]); crypto.ct_zero_val(&kr)
@@ -391,7 +391,7 @@ mlkem768_decaps(dk []byte,ct []byte,ss []byte)!badlen|badkey:
  _kpke_decrypt(dk[..1152],ct,m_prime[..])
  mh byte[64]
  for i..32 { mh[i]=m_prime[i]; mh[32+i]=h_dk[i] }
- kr=sha3.sha3_512(mh[..])
+ kr byte[64]; sha3.sha3_512_into(mh[..],kr[..])
  sp=sha3.shake256_new(); sp.absorb(dk[2368..2400]); sp.absorb(ct); sp.finalize(sha3.PAD_SHAKE)
  k_bar byte[32]; sp.squeeze(k_bar[..])
  ct_prime byte[1088]
@@ -410,9 +410,10 @@ mlkem768_keygen(ek []byte,dk []byte)!badlen|rand uses io:
 
 /// Ergonomic stack-allocated ML-KEM-768 keypair generation via OS CSPRNG.
 mlkem768_keypair() KeyPair!rand uses io:
- d byte[32]; z byte[32]; defer { crypto.ct_zero_slice(d[..]); crypto.ct_zero_slice(z[..]) }
+ d byte[32]; z byte[32]; kp KeyPair
+ defer { crypto.ct_zero_slice(d[..]); crypto.ct_zero_slice(z[..]); crypto.ct_zero_val(&kp) }
  rand.fill_random(d[..])?; rand.fill_random(z[..])?
- ek byte[1184]; dk byte[2400]; _keygen_raw(d[..],z[..],ek[..],dk[..]); KeyPair{=ek dk}
+ _keygen_raw(d[..],z[..],kp.ek[..],kp.dk[..]); kp
 
 /// FIPS 203 Algorithm 20 (`ML-KEM.Encaps`): randomized ML-KEM-768 encapsulation via OS CSPRNG.
 mlkem768_encaps(ek []byte,ct []byte,ss []byte)!badlen|badkey|rand uses io:

@@ -58,28 +58,71 @@ read() sync.Atomic uses sync: _counter
         must_contain=("state",),
     ),
     Case(
-        "private_atomic_global_reassignment_requires_state",
+        "private_atomic_global_reassignment_rejected",
         "cap",
         "check",
-        "err:E105",
+        "err:E114",
         """import std/sync
 mut _counter sync.Atomic=sync.atomic(0)
-replace() uses sync:
+replace_sync() uses sync:
+ _counter=sync.atomic(1)
+replace_state() uses sync state:
  _counter=sync.atomic(1)
 """,
-        must_contain=("state",),
+        allow_extra=("E105",),
+        must_contain=("cannot reassign a private sync.Atomic global directly",),
+        min_count=2,
+        selfhost_strict=True,
     ),
     Case(
-        "private_atomic_global_address_requires_state",
+        "private_atomic_global_address_rejected",
         "cap",
         "check",
-        "err:E105",
+        "err:E114",
         """import std/sync
 mut _counter sync.Atomic=sync.atomic(0)
-escape() uses sync:
+escape_sync() uses sync:
+ _=&_counter
+escape_state() uses sync state:
  _=&_counter
 """,
-        must_contain=("state",),
+        allow_extra=("E105",),
+        must_contain=("cannot take address of a private sync.Atomic global",),
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_concurrent_reassign_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        """import std/par
+import std/sync
+mut _g sync.Atomic=sync.atomic(0)
+_reader() uint uses sync: _g.load()
+main() uses alloc sync state:
+ t=par.spawn(move || { _reader() }) !thread: return
+ _g=sync.atomic(1)
+ _=t.join()
+""",
+        must_contain=("cannot reassign a private sync.Atomic global directly",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_concurrent_store_ok",
+        "cap",
+        "check",
+        "pass",
+        """import std/par
+import std/sync
+mut _g sync.Atomic=sync.atomic(0)
+_reader() uint uses sync: _g.load()
+main() uses alloc sync:
+ t=par.spawn(move || { _reader() }) !thread: return
+ _g.store(1)
+ _=t.join()
+""",
+        selfhost_strict=True,
     ),
     Case(
         "public_atomic_global_method_requires_state",

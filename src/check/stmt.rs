@@ -339,7 +339,12 @@ impl Checker<'_> {
                 Some(t)
             } else if let Some(&gid) = self.global_map[ctx.module].get(name) {
                 ctx.used_effects = ctx.used_effects.union(Effects::STATE);
-                if ctx.report { self.expr_res.insert(target, ExprRes::Global(gid)); }
+                if ctx.report {
+                    self.expr_res.insert(target, ExprRes::Global(gid));
+                    if self.is_std_atomic_global(ctx.module, gid) {
+                        self.diags.error("E114", span, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'");
+                    }
+                }
                 Some(self.globals[gid.0 as usize].ty)
             } else if self.consts[ctx.module].contains_key(name) {
                 if ctx.report { self.diags.error("E114", span, format!("cannot assign to constant '{name}'")); }

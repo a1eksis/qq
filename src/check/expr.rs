@@ -226,6 +226,9 @@ impl Checker<'_> {
             Expr::AddrOf(inner) => {
                 let it = self.check_expr(arena, ctx, *inner, None);
                 self.retire_local_fn(arena, ctx, *inner);
+                if ctx.report && matches!(self.expr_res.get(inner), Some(&ExprRes::Global(gid)) if self.is_std_atomic_global(ctx.module, gid)) {
+                    self.diags.error("E114", span, "cannot take address of a private sync.Atomic global, call atomic methods directly");
+                }
                 let (is_c, packed) = self.place_qualifiers(arena, ctx, *inner);
                 if !is_c { self.check_std_field_write(arena, ctx, *inner); }
                 if packed && it != NO_TY && self.types.layout(it).align > 1 { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }

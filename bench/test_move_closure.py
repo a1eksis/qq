@@ -12,6 +12,20 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SCALAR = "owned closure parameters must be numeric or bool"
 CASES = (
+    ("fallible_literal", "E116", "fallible move", """main() uint uses alloc:
+ f OwnedFn()=move || { fail bad }
+ 0
+"""),
+    ("fallible_branch", "E116", "fallible move", """main() uint uses alloc:
+ z=move || { fail bad }
+ f OwnedFn()=if true: z else: return 1
+ 0
+"""),
+    ("result_guard", "E116", "signature does not match", """opt<F>(f F) ?F: f
+main() uint uses alloc:
+ f OwnedFn()=opt(move || { 8 }) else return 1
+ 0
+"""),
     ("callback_pointer", "E116", SCALAR, '''import std/par
 import std/str
 import std/vec

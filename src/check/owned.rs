@@ -162,10 +162,8 @@ impl Checker<'_> {
             let span = arena.get_expr(id).1;
             let fid = self.types.owned_invoke(sid).expect("owned closure method");
             let f = &self.fns[fid.0 as usize];
-            if f.fallible || !f.errs.is_empty()
-                || !matches!(self.types.get(f.ret), Ty::Void | Ty::Int { .. } | Ty::Float { .. } | Ty::Bool | Ty::Error)
-            {
-                self.diags.error("E116", span, "owned closure must be infallible and return a scalar or void");
+            if !matches!(self.types.get(f.ret), Ty::Void | Ty::Int { .. } | Ty::Float { .. } | Ty::Bool | Ty::Error) {
+                self.diags.error("E116", span, "owned closure must return a scalar or void");
             }
             let record = &self.types.structs[sid.0 as usize];
             let mut fields = Vec::with_capacity(record.fields.len());
@@ -177,6 +175,8 @@ impl Checker<'_> {
                 fields.push(LitField { name: None, name_start: 0, value });
             }
             arena.exprs[id.0 as usize].0 = Expr::StructLit { ty: Some(TypeExpr::Named(record.name.clone())), fields };
+            // A failed conversion leaves a concrete literal, even when inference recovered with OwnedFn.
+            self.expr_ty[id.0 as usize] = self.types.intern(Ty::Struct(sid));
         }
         for (id, recv, func) in std::mem::take(&mut self.owned.calls) {
             // Preserve the callee's value resolution, including an inner call.

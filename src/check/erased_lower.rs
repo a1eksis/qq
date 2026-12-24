@@ -36,6 +36,7 @@ impl Checker<'_> {
             let call = Expr::Call { callee, type_args: vec![], args: vec![CallArg { name: None, value: child }] };
             let old = std::mem::replace(&mut arena.exprs[id.0 as usize].0, call);
             arena.expr(old, span);
+            self.expr_ty[id.0 as usize] = self.fns[pack.0 as usize].ret;
             self.expr_ty.push(concrete);
             self.expr_has_err.push(false);
             if let Some(res) = self.expr_res.insert(id, ExprRes::Fn(pack)) { self.expr_res.insert(child, res); }

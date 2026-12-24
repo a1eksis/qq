@@ -27,6 +27,15 @@ def _invalidated(name, body, prefix=""):
 
 
 CASES = [
+    _check("fallible_conversion", "E116", """take<T>(f OwnedFn(T) T,x T) T uses alloc: f(x)
+bad() uint uses alloc:
+ f=move |x uint| { if x==0: fail stop else: x }
+ take(f,0)
+""", "fallible move"),
+    _check("unhandled_error", "E112", """bad():
+ f=move || { fail stop }
+ defer f()
+""", "stop"),
     _check("scalar_move", "E123", """bad() uses alloc:
  f OwnedFn() uint=move || { 1 }
  g=f

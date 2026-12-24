@@ -113,10 +113,15 @@ impl Checker<'_> {
         self.prepare_erased();
         let span = arena.get_expr(id).1;
         let f = &self.fns[invoke.0 as usize];
+        // Recover with the expected type. An exiting sibling arm must not turn the value into void.
+        if f.fallible || !f.errs.is_empty() {
+            self.diags.error("E116", span, "cannot convert a fallible move closure to OwnedFn (handle errors inside the closure)");
+            return to;
+        }
         let interface = &self.fns[self.types.owned_invoke(dst).unwrap().0 as usize];
         if f.ret != interface.ret || f.params.iter().map(|p| p.1).ne(interface.params.iter().map(|p| p.1)) {
             self.diags.error("E116", span, format!("move closure signature does not match '{}'", self.types.display(to)));
-            return self.types.error;
+            return to;
         }
         let effects = interface.effective_effects();
         let close = self.lookup_close_fn(arena, from, span, true);

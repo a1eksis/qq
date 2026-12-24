@@ -25,7 +25,7 @@ For peak resident memory on Linux, add `--rss` with GNU time installed. After ti
 
 ## What counts
 
-The runner builds once with `qq build --release -O3`, `rustc --edition=2024 -F unsafe-code -O` and `go build`. It uses the Python interpreter running the script. Each sample starts a fresh process. The clock includes startup, file input, computation, output through a pipe and exit. It excludes builds, fixture generation and output comparison.
+The runner builds once with `qq build --release -O3`, `rustc --edition=2024 -F unsafe-code -O` and `go build -trimpath`. We pass `--remap-path-prefix` to rustc to map the checkout root to `.`. Both flags keep the checkout path out of the executable. The runner uses the Python interpreter running the script. Each sample starts a fresh process. The clock includes startup, file input, computation, output through a pipe and exit. It excludes builds, fixture generation and output comparison.
 
 After one warmup per program, paired runs default to ten measured rounds. Across those ten rounds each of the five programs occupies each position twice and follows each other program twice within rounds. The single-backend default is 12 rounds. Each language runs once in every position per block of four rounds. Counting the transition from the last warmup run, each language follows every other language four times across the 12 rounds.
 

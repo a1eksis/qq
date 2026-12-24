@@ -46,8 +46,10 @@ def build_qq(src, tmp, qq, targets, env):
 
 def build(src, tmp, qq, targets, env):
     commands = build_qq(src, tmp, qq, targets, env)
-    run(["rustc", "--edition=2024", "-F", "unsafe-code", "-O", src["Rust"], "-o", tmp / "rust"])
-    run(["go", "build", "-o", tmp / "go", src["Go"]])
+    # Keep the checkout location out of source paths embedded in release binaries.
+    run(["rustc", "--edition=2024", "-F", "unsafe-code", "-O", f"--remap-path-prefix={ROOT}=.",
+         src["Rust"], "-o", tmp / "rust"])
+    run(["go", "build", "-trimpath", "-o", tmp / "go", src["Go"]])
     return {**commands, "Rust": [tmp / "rust"], "Go": [tmp / "go"], "Python": [sys.executable, src["Python"]]}
 
 

@@ -311,13 +311,15 @@ Ui.slider_f64(s str, v *f64, lo, hi f64) bool uses alloc:
  changed = false
  if active == id && (input.down || input.pressed) && hi > lo:
   nt = _clamp_f64(((input.mx - tx) as f64) / (tw as f64), 0, 1)
-  nv = if lo < 0 && hi > 0: lo * (1 - nt) + hi * nt else: lo + nt * (hi - lo)
+  nv = if nt == 1: hi elif lo < 0 && hi > 0: lo * (1 - nt) + hi * nt else: lo + nt * (hi - lo)
   if nv != *v { *v = nv; changed = true }
  if active == id && !input.down: active = 0
  ly = _round_px(ry + (rh - 7 * sc) * 0.5)
  bdr = if hov || active == id: theme.accent else: theme.border
  dl.rrect(tx, ty, tw, th, theme.radius, theme.btn, bdr, 1)
- tf = (if hi > lo: _clamp_f64((*v - lo) / (hi - lo), 0, 1) else: 0) as f32
+ value = *v
+ if hi - lo > 1.7976931348623157e308 { value *= 0.5; lo *= 0.5; hi *= 0.5 }
+ tf = (if hi > lo: _clamp_f64((value - lo) / (hi - lo), 0, 1) else: 0) as f32
  fw = _round_px((tw - 2) * tf)
  if fw >= 2: dl.rrect(tx + 1, ty + 1, fw, th - 2, 3, theme.accent, 0, 0)
  kx = tx + _round_px((tw - 6) * tf)
@@ -469,12 +471,17 @@ test "integer steppers cover the full width":
  assert(u.stepper_uint("x",&n,0,0xffff_ffff_ffff_ffff,9) && n==0xffff_ffff_ffff_ffff)
  u.end_frame()
 
-test "wide finite slider ranges stay bounded":
+test "wide finite sliders draw the midpoint and reach the upper bound":
  u=new()
- lo f64=-1e308; hi f64=1e308; v f64=0
- u.begin_frame(Input{mx=200 my=10 down=true pressed=true},320,40)
- assert(u.slider_f64("wide",&v,lo,hi))
- assert(v==v && v-v==0.0 && v>=lo && v<=hi)
+ v f64=1
+ // Press the center of the 179 px track, then drag beyond its right edge.
+ u.begin_frame(Input{mx=224.5 my=10 down=true pressed=true},320,40)
+ assert(u.slider_f64("wide",&v,-1e308,1e308) && v==0)
+ u.end_frame()
+ r=u.dl.as_rects()
+ assert(r[3].x==r[1].x+_round_px((r[1].w-r[3].w)*0.5))
+ u.begin_frame(Input{mx=320 my=10 down=true},320,40)
+ assert(u.slider_f64("wide",&v,-1e308,-1) && v== -1)
  u.end_frame()
 
 test "groups beyond the stack preserve their parent":

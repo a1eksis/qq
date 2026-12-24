@@ -7,7 +7,6 @@ import linux_abi.*
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM
 // | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
 _CLONE_FLAGS = 0x01350f00
-_TH_STACK = 0x200000 // 2 MiB demand-paged thread stack + 64B 16B-aligned TCB at top
 _FUTEX_WAIT = 0; _FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
 _CPU_BUF = 8192
 
@@ -91,22 +90,24 @@ _emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
  a.patch_cbz_here(j_null, 0); a.ret()
  p
 
-/// `thread_spawn(fn_ptr, arg) -> handle`: mmaps 2 MiB stack + 64B TCB at top `{ctid u32, pad u32, base u64, len u64, fn u64, arg u64}`,
+/// `thread_spawn(fn_ptr, arg) -> handle`: maps a guarded 2 MiB stack with 64B TCB at top `{ctid u32, pad u32, base u64, len u64, fn u64, arg u64}`,
 /// calls ARM64 Linux `SYS_clone(flags, stack, ptid, tls=0, ctid)`, runs `fn_ptr(arg)` in child, and exits thread via `SYS_exit`.
 _emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
  p = a.pos()
  j_fn0 = a.reserve()
  a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32)
  a.mov_reg(19, 0); a.mov_reg(20, 1)
- a.movz(0, 0, 0); a.mov_imm64(1, _TH_STACK); a.movz(2, 3, 0)
+ a.movz(0, 0, 0); a.mov_imm64(1, THREAD_MAP); a.movz(2, 3, 0)
  a.movz(3, 0x22, 0); a.movn(4, 0, 0); a.movz(5, 0, 0)
  svc(a, SYS_MMAP)
  a.adds_imm(31, 0, 4095); j_nomem0 = a.reserve(); j_nomem1 = a.reserve()
- a.mov_imm64(9, _TH_STACK - 64); a.add(21, 0, 9)
+ a.mov_imm64(9, THREAD_MAP - 64); a.add(21, 0, 9)
  a.movz(10, 1, 0); a.str_uoff(10, 21, 8, 0) // ctid = 1 (non-zero before clone), pad = 0
  a.str_uoff(0, 21, 8, 8) // stack_base
- a.mov_imm64(10, _TH_STACK); a.str_uoff(10, 21, 8, 16) // stack_len
+ a.mov_imm64(10, THREAD_MAP); a.str_uoff(10, 21, 8, 16) // stack_len
  a.stp_off(19, 20, 21, 24) // [tcb+24] = fn_ptr, [tcb+32] = arg
+ a.mov_imm64(1, THREAD_GUARD); a.movz(2, 0, 0); svc(a, SYS_MPROTECT)
+ j_guard = a.reserve()
  if mt_off != ast.NO:
   emit_glob_addr(a, 9, mt_off)
   a.ldr_uoff(10, 9, 4, 0); j_mt = a.reserve()
@@ -118,7 +119,7 @@ _emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
  j_child = a.reserve()
  a.cmp_imm(0, 0); j_cerr = a.reserve()
  a.mov_reg(0, 21); j_ok = a.reserve()
- a.patch_cc_here(j_cerr, CC_LT)
+ a.patch_cbnz_here(j_guard, 0); a.patch_cc_here(j_cerr, CC_LT)
  a.ldp_off(0, 1, 21, 8); svc(a, SYS_MUNMAP)
  a.patch_cc_here(j_nomem0, CC_HS); a.patch_cbz_here(j_nomem1, 0); a.movz(0, 0, 0)
  a.patch_b_here(j_ok)
@@ -162,7 +163,7 @@ _emit_sleep_ns(a *Asm) uint uses alloc:
 /// `cpu_count() -> uint` via `SYS_sched_getaffinity` bit-popcount (fallback `1`).
 _emit_cpu_count(a *Asm) uint uses alloc:
  p = a.pos()
- a.add_sub_const(SP, SP, _CPU_BUF, 10, true)
+ a64_gen.reserve_stack(a, _CPU_BUF)
  a.movz(0, 0, 0); a.movz(1, _CPU_BUF, 0); a.mov_sp(2, SP); svc(a, SYS_SCHED_GETAFFINITY)
  a.movz(9, 0, 0)
  a.cmp_imm(0, 0); j_err = a.reserve()

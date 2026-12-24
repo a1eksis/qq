@@ -338,14 +338,28 @@ _finish_epilog(g *XGen):
 
 _begin_frame(g *XGen) uint:
  g.a.push(RBP); g.a.mov_rr(RBP, RSP); for i..g.n_saved: g.a.push(g.saved_regs[i])
- p = g.a.pos(); nres = if g.is_win: 10 else: 7; for _i..nres { g.a.nop() }; p
+ p = g.a.pos(); nres = if g.is_win: 10 else: 7
+ if !g.is_win && !g.is_raw && g.tmax >= linux_abi.STACK_STEP && g.tmax < 2 * linux_abi.STACK_STEP: nres = 14
+ for _i..nres: g.a.nop()
+ p
 
 _patch_frame(g *XGen, p uint):
  sh = if g.is_win: 32 else: 0; save_sz = g.n_saved * 8
  if g.tmax > _MAX_FRAME - sh { set_err(g, "x86_64 stack frame too large"); return }
- tot = pool.align_u(g.tmax + sh, 16); sub = if tot > save_sz: tot - save_sz else: 0; nres = if g.is_win: 10 else: 7
+ tot = pool.align_u(g.tmax + sh, 16); sub = if tot > save_sz: tot - save_sz else: 0; nres = g.a.fn_nres
  if sub == 0 { g.a.nop_pad_at(p, nres); return }
  if g.is_win && sub >= 4096 { g.need_chkstk = true; g.a.code[p] = 0xb8; g.a.put32_at(p + 1, sub); g.a.code[p + 5] = 0xe8; g.a.add_fix(FX_CHKSTK, p + 6, 0) }
+ elif !g.is_win && !g.is_raw && sub >= linux_abi.STACK_STEP:
+  // A one-page probe and SUB fit in 14 bytes. Late temporaries can grow
+  // the final frame past the reservation, in which case use a local stub.
+  if nres == 14 && sub < 2 * linux_abi.STACK_STEP:
+   x64_icf.opt_fn(&g.a, nres)
+   end = g.a.pos(); reserve_stack(&g.a, sub); assert(g.a.pos() == end + nres)
+   for i..nres: g.a.code[p + i] = g.a.code[end + i]
+   g.a.code.truncate(end)
+  else:
+   g.a.code[p] = 0xe9; g.a.nop_pad_at(p + 5, nres - 5); g.a.patch_here(p + 1)
+   reserve_stack(&g.a, sub); g.a.jmp_pos(p + 5)
  elif sub <= 127 { g.a.code[p] = 0x48; g.a.code[p + 1] = 0x83; g.a.code[p + 2] = 0xec; g.a.code[p + 3] = sub as byte; g.a.nop_pad_at(p + 4, nres - 4) }
  else { g.a.code[p] = 0x48; g.a.code[p + 1] = 0x81; g.a.code[p + 2] = 0xec; g.a.put32_at(p + 3, sub); if nres > 7: g.a.nop_pad_at(p + 7, nres - 7) }
 

@@ -47,9 +47,11 @@ flush_epilog(g *AGen) uses alloc mem:
 _patch_sp_adj(g *AGen, idx, fsz uint, is_sub bool) uses alloc:
  bi = if is_sub: 0xd10003ff else: 0x910003ff
  if fsz <= 0xfff: g.a.words[idx] = (bi | (fsz << 10)) as word
- elif (fsz & 0xfff) == 0 && (fsz >> 12) <= 0xfff: g.a.words[idx] = (bi | 0x00400000 | ((fsz >> 12) << 10)) as word
+ elif !(is_sub && g.is_linux) && (fsz & 0xfff) == 0 && (fsz >> 12) <= 0xfff: g.a.words[idx] = (bi | 0x00400000 | ((fsz >> 12) << 10)) as word
  else:
-  th = g.a.pos(); g.a.movz(16, fsz & 0xffff, 0); g.a.movk(16, (fsz >> 16) & 0xffff, 1)
+  th = g.a.pos()
+  if is_sub && g.is_linux: probe_stack(&g.a, fsz)
+  g.a.movz(16, fsz & 0xffff, 0); g.a.movk(16, (fsz >> 16) & 0xffff, 1)
   g.a.emit(if is_sub: 0xcb3063ff else: 0x8b3063ff); g.a.b(((idx + 1) as int) - (g.a.pos() as int))
   d = (th as int) - (idx as int); g.a.chk26(d); g.a.words[idx] = encode_b(d)
 

@@ -49,6 +49,18 @@ lea_ro(a *Asm, dst, off uint) uses alloc:
 lea_glob(a *Asm, dst, off uint) uses alloc:
  p = a.lea_rip(dst); a.add_fix(FX_GLOB, p, off)
 
+// Probe downwards with RSP fixed until the entire adjustment is safe.
+// TEST reads each page even when the result flags are dead.
+pkg reserve_stack(a *Asm, n uint, probe bool = true) uses alloc:
+ if probe && n >= linux_abi.STACK_STEP && n < 2 * linux_abi.STACK_STEP:
+  a.u8(0x84); a.u8(0x84); a.u8(0x24); a.u32(0 - linux_abi.STACK_STEP) // test byte ptr [rsp - 4096], al
+ elif probe && n >= linux_abi.STACK_STEP:
+  a.mov_rr(RAX, RSP); a.mov_ri64(R11, n / linux_abi.STACK_STEP)
+  lp = a.pos(); a.sub_i(RAX, linux_abi.STACK_STEP as int)
+  a.u8(0x84); a.u8(0x00) // test byte ptr [rax], al
+  a.sub_i(R11, 1); a.jcc_pos(CC_NE, lp)
+ a.sub_i(RSP, n as int)
+
 prolog(a *Asm, nsave uint, r0, r1, r2, locals uint) uint uses alloc:
  p = a.pos()
  a.push(RBP); a.mov_rr(RBP, RSP)
@@ -57,7 +69,7 @@ prolog(a *Asm, nsave uint, r0, r1, r2, locals uint) uint uses alloc:
  if nsave >= 3: a.push(r2)
  sb = nsave * 8
  sub = pool.align_u(sb + locals, 16) - sb
- if sub > 0: a.sub_i(RSP, sub as int)
+ if sub > 0: reserve_stack(a, sub)
  p
 
 epilog(a *Asm, nsave uint, r0, r1, r2 uint) uses alloc:

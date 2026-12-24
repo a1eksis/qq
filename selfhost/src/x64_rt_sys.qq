@@ -2,10 +2,9 @@
 
 import x64_asm.*; import x64_rt_linux.*
 
-_SYS_WRITE = 1; _SYS_MMAP = 9; _SYS_MUNMAP = 11; _SYS_CLONE = 56; _SYS_EXIT = 60; _SYS_FUTEX = 202
+_SYS_WRITE = 1; _SYS_MMAP = 9; _SYS_MPROTECT = 10; _SYS_MUNMAP = 11; _SYS_CLONE = 56; _SYS_EXIT = 60; _SYS_FUTEX = 202
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID
 _CLONE_FLAGS = 0x350f00
-_TH_STACK = 0x200000 // 2 MiB demand-paged thread stack + 64B TCB at top
 _FUTEX_WAIT = 0; _FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
 
 _fscale(a *Asm, cmp_bits, op, fac_bits uint, delta int, is_ge bool) uses alloc:
@@ -199,20 +198,22 @@ _emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
  a.patch_here(j_null); a.ret_()
  p
 
-/// `thread_spawn(fn_ptr, arg) -> handle`: mmaps 2 MiB stack + 64B TCB `{ctid u32, pad u32, base u64, len u64}`,
+/// `thread_spawn(fn_ptr, arg) -> handle`: maps a guarded 2 MiB stack with 64B TCB `{ctid u32, pad u32, base u64, len u64}`,
 /// invokes `SYS_CLONE`, runs `fn_ptr(arg)` on 16B-aligned child stack, and exits thread via `SYS_EXIT`.
 _emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
  p = prolog(a, 3, RBX, R12, R13, 0)
  a.mov_rr(R12, RDI); a.mov_rr(R13, RSI)
  a.test_(R12, R12); j_null = a.jcc_rel32(CC_E)
- a.mov_ri64(RDI, 0); a.mov_ri64(RSI, _TH_STACK); a.mov_ri64(RDX, 3)
+ a.mov_ri64(RDI, 0); a.mov_ri64(RSI, linux_abi.THREAD_MAP); a.mov_ri64(RDX, 3)
  a.mov_ri64(R10, 0x22); a.mov_ri64(R8, U64_MAX); a.mov_ri64(R9, 0)
  sys(a, _SYS_MMAP); norm_sys(a, true); a.test_(RAX, RAX); j_nomem = a.jcc_rel32(CC_E)
- a.lea(RBX, RAX, (_TH_STACK - 64) as int) // 16B-aligned TCB at top of stack mapping
+ a.lea(RBX, RAX, (linux_abi.THREAD_MAP - 64) as int) // 16B-aligned TCB at top of stack mapping
  a.mov_ri64(RCX, 1); a.store(RBX, 0, RCX, 8) // ctid = 1, pad = 0
  a.store(RBX, 8, RAX, 8) // stack_base
- a.mov_ri64(RCX, _TH_STACK); a.store(RBX, 16, RCX, 8) // stack_len
+ a.mov_ri64(RCX, linux_abi.THREAD_MAP); a.store(RBX, 16, RCX, 8) // stack_len
  a.store(RBX, -16, R12, 8); a.store(RBX, -8, R13, 8) // stash fn_ptr & arg on child stack
+ a.mov_rr(RDI, RAX); a.mov_ri64(RSI, linux_abi.THREAD_GUARD); a.mov_ri64(RDX, 0)
+ sys(a, _SYS_MPROTECT); a.test_(RAX, RAX); j_guard = a.jcc_rel32(CC_NE)
  if mt_off != ast.NO:
   lea_glob(a, RCX, mt_off)
   a.load(RAX, RCX, 0, 4); a.test_(RAX, RAX); j_mt = a.jcc_rel32(CC_NE)
@@ -223,7 +224,7 @@ _emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
  sys(a, _SYS_CLONE)
  a.test_(RAX, RAX); j_child = a.jcc_rel32(CC_E); j_err = a.jcc_rel32(CC_S)
  a.mov_rr(RAX, RBX); j_ok = a.jmp_rel32()
- a.patch_here(j_err)
+ a.patch_here(j_guard); a.patch_here(j_err)
  a.load(RDI, RBX, 8, 8); a.load(RSI, RBX, 16, 8); sys(a, _SYS_MUNMAP)
  a.patch_here(j_null); a.patch_here(j_nomem); a.mov_ri64(RAX, 0)
  a.patch_here(j_ok); epilog(a, 3, RBX, R12, R13)

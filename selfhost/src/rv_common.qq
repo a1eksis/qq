@@ -395,6 +395,7 @@ patch_frame(g *RGen, p uint, wide bool) uses alloc:
  if tot <= 2032 { g.a.words[p] = enc_i(0x13, SP, 0, SP, 0 - (tot as int)) as word; g.a.words[p + 1] = enc_s(0x23, f3, SP, RA, (tot - ws) as int) as word; g.a.words[p + 2] = enc_s(0x23, f3, SP, FP, (tot - ws * 2) as int) as word; g.a.words[p + 3] = enc_i(0x13, FP, 0, SP, tot as int) as word; return }
  hi, lo = split12(tot as int); op_lo = if g.a.rv64: 0x1b else: 0x13
  if wide:
+  if !g.is_raw && tot >= linux_abi.STACK_STEP: p = rv64_gen.insert_probe(&g.a, p, tot)
   g.a.words[p] = enc_u(0x37, T6, hi as uint) as word; g.a.words[p + 1] = enc_i(op_lo, T6, 0, T6, lo) as word
   g.a.words[p + 2] = enc_r(0x33, SP, 0, SP, T6, 0x20) as word; g.a.words[p + 3] = enc_r(0x33, T6, 0, SP, T6, 0x00) as word
   g.a.words[p + 4] = enc_s(0x23, f3, T6, RA, 0 - (ws as int)) as word; g.a.words[p + 5] = enc_s(0x23, f3, T6, FP, 0 - ((ws * 2) as int)) as word
@@ -428,7 +429,7 @@ push_imp(g *RGen, lid uint, init bool) uses alloc:
 ld_slot(g *RGen, dst, sv uint) uses alloc { if (sv & SLOT_ADDR) != 0: fp_addr(g, dst, sv & SLOT_MASK) elif (sv & SLOT_IMM) != 0: g.a.li(dst, sv & SLOT_MASK) else: ld_w_fp(g, dst, sv) }
 dispatch_slots(g *RGen, slots const []uint, is_ind bool, fn_slot, fx_kind, fx_id uint) uses alloc:
  n = slots.len; ws = if g.a.rv64: 8 else: 4; extra = 0
- if n > 8 { extra = pool.align_u((n - 8) * ws, 16); g.a.add_imm(SP, SP, 0 - (extra as int)); for k in 8..n { ld_slot(g, T0, slots[k]); g.a.store_sz(T0, SP, ((k - 8) * ws) as int, ws) } }
+ if n > 8 { extra = pool.align_u((n - 8) * ws, 16); rv64_gen.reserve_stack(&g.a, extra, g.a.rv64 && !g.is_raw); for k in 8..n { ld_slot(g, T0, slots[k]); g.a.store_sz(T0, SP, ((k - 8) * ws) as int, ws) } }
  for k..(if n < 8: n else: 8): ld_slot(g, A0 + k, slots[k])
  if is_ind { ld_w_fp(g, T0, fn_slot); g.a.jalr(RA, T0, 0) } elif fx_kind == FX_RT: call_rt(g, fx_id) else: call_fn(g, fx_id)
  if extra > 0: g.a.add_imm(SP, SP, extra as int)

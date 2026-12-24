@@ -324,6 +324,19 @@ intern_ro(g *AGen, s str) uint uses alloc mem:
  if off = g.ro_map.get(s): return off
  off = g.ro.len; g.ro.push(s); g.ro.push_byte(0); g.ro_map.set(s, off); off
 
+// X17 can hold the incoming stack argument base. Leave it and X0..X7 intact.
+pkg probe_stack(a *Asm, n uint) uses alloc:
+ if n < 2 * linux_abi.STACK_STEP:
+  a.add_sub_const(16, SP, linux_abi.STACK_STEP, 16, true); a.ldr_uoff(31, 16, 8, 0); return
+ a.mov_sp(16, SP); a.mov_imm64(15, n / linux_abi.STACK_STEP)
+ lp = a.pos(); a.add_sub_const(16, 16, linux_abi.STACK_STEP, 16, true)
+ a.ldr_uoff(31, 16, 8, 0); a.sub_imm(15, 15, 1)
+ a.cbnz(15, (lp as int) - (a.pos() as int))
+
+pkg reserve_stack(a *Asm, n uint, linux bool = true) uses alloc:
+ if linux && n >= linux_abi.STACK_STEP: probe_stack(a, n)
+ a.add_sub_const(SP, SP, n, 16, true)
+
 begin_frame(g *AGen) uint uses alloc:
  if g.compact_sp { a64_opt4.begin_compact_frame(g); return 0 }
  p = g.a.reserve(); g.a.stp_off(FP, LR, SP, 0); g.a.mov_sp(FP, SP); pi = 0

@@ -8,7 +8,6 @@ _SYS_EXIT = 93; _SYS_FUTEX = 98; _SYS_NANOSLEEP = 101; _SYS_MUNMAP = 215; _SYS_C
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM
 // | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
 _CLONE_FLAGS = 0x01350f00
-_TH_STACK = 0x200000 // 2 MiB demand-paged thread stack + 64B 16B-aligned TCB at top
 _FUTEX_WAIT = 0; _FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
 
 _ecall(a *Asm, nr uint) uses alloc { a.li(A7, nr); a.ecall() }
@@ -88,28 +87,30 @@ _emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
  a.patch_j_here(j_null); a.ret()
  p
 
-/// `thread_spawn(fn_ptr, arg) -> handle`: mmaps 2 MiB stack + 64B TCB `{ctid u32, pad u32, base u64, len u64, fn u64, arg u64}`,
+/// `thread_spawn(fn_ptr, arg) -> handle`: maps a guarded 2 MiB stack with 64B TCB `{ctid u32, pad u32, base u64, len u64, fn u64, arg u64}`,
 /// calls RISC-V Linux `SYS_clone(flags, stack, ptid, tls=0, ctid)`, runs `fn_ptr(arg)` in child, and exits thread via `SYS_exit`.
 _emit_th_spawn(a *Asm) uint uses alloc:
  p = a.pos()
  j_fn0 = a.b_fwd(BR_EQ, A0, ZERO)
  a.addi(SP, SP, -32); a.sd(RA, SP, 24); a.sd(S1, SP, 16); a.sd(S2, SP, 8); a.sd(S3, SP, 0)
  a.mv(S1, A0); a.mv(S2, A1)
- a.li(A0, 0); a.li(A1, _TH_STACK); a.li(A2, 3); a.li(A3, 0x22); a.li(A4, -1 as uint); a.li(A5, 0)
+ a.li(A0, 0); a.li(A1, linux_abi.THREAD_MAP); a.li(A2, 3); a.li(A3, 0x22); a.li(A4, -1 as uint); a.li(A5, 0)
  _ecall(a, _SYS_MMAP)
  a.li(T0, -4095 as uint); j_nomem0 = a.b_fwd(BR_GEU, A0, T0); j_nomem1 = a.b_fwd(BR_EQ, A0, ZERO)
- a.li(T0, _TH_STACK - 64); a.add(S3, A0, T0)
+ a.li(T0, linux_abi.THREAD_MAP - 64); a.add(S3, A0, T0)
  a.li(T0, 1); a.sd(T0, S3, 0) // ctid = 1 (non-zero before clone), pad = 0
  a.sd(A0, S3, 8) // stack_base
- a.li(T0, _TH_STACK); a.sd(T0, S3, 16) // stack_len
+ a.li(T0, linux_abi.THREAD_MAP); a.sd(T0, S3, 16) // stack_len
  a.sd(S1, S3, 24); a.sd(S2, S3, 32) // [tcb+24] = fn_ptr, [tcb+32] = arg
+ a.li(A1, linux_abi.THREAD_GUARD); a.li(A2, 0); _ecall(a, linux_abi.SYS_MPROTECT)
+ j_guard = a.b_fwd(BR_NE, A0, ZERO)
  // RISC-V CONFIG_CLONE_BACKWARDS: clone(a0=flags, a1=child_stack, a2=ptid, a3=tls, a4=ctid).
  a.li(A0, _CLONE_FLAGS); a.mv(A1, S3); a.mv(A2, S3); a.li(A3, 0); a.mv(A4, S3)
  _ecall(a, _SYS_CLONE)
  j_child = a.b_fwd(BR_EQ, A0, ZERO)
  j_cerr = a.b_fwd(BR_LT, A0, ZERO)
  a.mv(A0, S3); j_ok = a.j_fwd()
- a.patch_j_here(j_cerr)
+ a.patch_j_here(j_guard); a.patch_j_here(j_cerr)
  a.ld(A0, S3, 8); a.ld(A1, S3, 16); _ecall(a, _SYS_MUNMAP)
  a.patch_j_here(j_nomem0); a.patch_j_here(j_nomem1); a.li(A0, 0)
  a.patch_j_here(j_ok)

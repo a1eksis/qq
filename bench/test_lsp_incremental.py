@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Exercise incremental editing and semantic editor queries over framed JSON-RPC."""
+import argparse
+import os
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+if __package__:
+    from .lsp_session import Client, ROOT, span, stdio_process, units
+else:
+    from lsp_session import Client, ROOT, span, stdio_process, units
+
+
+@contextmanager
+def server(qq, root, **params):
+    settings = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(root / "cache"))
+    with stdio_process([qq, "lsp"], cwd=root, env=settings) as proc:
+        c = Client(proc)
+        caps = c.call("initialize", params)["capabilities"]
+        assert caps["textDocumentSync"] == 2 and caps["positionEncoding"] == "utf-16", caps
+        c.send("initialized", {})
+        yield c
+        assert c.call("shutdown", None) is None
+        c.send("exit", None)
+
+
+def change(c, uri, version, *changes, expect=True):
+    doc = {"uri": uri, "version": version}
+    c.send("textDocument/didChange", {"textDocument": doc, "contentChanges": changes}, escaped=True)
+    if expect:
+        return c.receive(uri, version)["params"]["diagnostics"]
+
+
+def replace(row, lo, hi, text):
+    return {"range": span(row, lo, hi), "text": text}
+
+
+def check_edits(c, root):
+    uri = (root / "edits.qq").as_uri()
+    line = 'main() { _="🦘é"; _=get() }'
+    src = "get() uint: 1\r\n" + line + "\r\n"
+    assert not c.edit("Open", src, 1, uri)
+    # New coordinates are relative to the result of every preceding event.
+    at = units(line[:line.index("🦘")])
+    call = units(line[:line.index("get")]) - 2
+    diag, = change(c, uri, 2, {**replace(1, at, at + 3, "x"), "rangeLength": 3},
+                   replace(0, 0, 0, "// 🦘\n"), replace(2, call, call + 3, "unknown"))
+    assert diag["code"] == "E108" and diag["range"] == span(2, call, call + 7), diag
+    assert not change(c, uri, 3, replace(2, call, call + 7, "get"),
+                      {"range": {"start": {"line": 0, "character": 0},
+                                 "end": {"line": 1, "character": 0}},
+                       "rangeLength": 6, "text": ""})
+    assert c.definition(1, call, uri) == {"uri": uri, "range": span(0, 0, 3)}
+    # A rejected batch must leave both the text and version untouched.
+    change(c, uri, 3, replace(0, 0, 3, "stale"), expect=False)
+    for bad in (replace(0, 2, 1, ""), replace(0, 100, 100, ""), replace(4, 0, 0, ""),
+                replace(0, -1, 2, ""), replace(0, 0, 1.5, ""), replace(2**31, 0, 0, ""),
+                {**replace(0, 0, 1, ""), "rangeLength": 0}, {"text": "", "range": None},
+                {"text": 123}, {}, {**replace(0, 1, 2, "x"), "range": {"start": {}}}):
+        change(c, uri, 4, replace(0, 0, 3, "oops"), bad, expect=False)
+    change(c, uri, 4, {"text": src}, replace(1, at + 1, at + 2, "x"), expect=False)
+    assert "get() uint" in c.hover(1, call, uri)
+    c.check_errors(uri, 3)
+    assert not change(c, uri, 4, {"text": src}, replace(2, 0, 0, "last() uint: 3\r"))
+    assert "last() uint" in c.hover(2, 0, uri)
+    # Keep lone CR boundaries exact across notifications and CRLF joins.
+    assert not change(c, uri, 5, replace(3, 0, 0, "\nadded() bool: true\n"))
+    assert "added() bool" in c.hover(3, 0, uri)
+    assert not change(c, uri, 6, replace(0, 0, 0, "// a\r"), replace(1, 0, 0, "\n"))
+    assert "get() uint" in c.hover(1, 0, uri)
+    assert not c.edit("Close", uri=uri)
+
+
+def check_hints_symbols(qq, root):
+    (root / "helper.qq").write_text("import std/str\nlookup() uint: 2\n_alloc() str.Buf: str.buf_with_cap(16)\n")
+    (root / "closed.qq").write_text("lookup_more() uint: 3\n")
+    uri = (root / "helper.qq").as_uri()
+    main_uri = (root / "main.qq").as_uri()
+    init = {"workspaceFolders": [{"uri": root.as_uri(), "name": "workspace"}]}
+    with server(qq, root, **init) as c:
+        assert not c.edit("Open", (root / "helper.qq").read_text(), 1, uri)
+        main = "main():\n count=42\n _=count\n"
+        assert not c.edit("Open", main, 2, main_uri)
+        hints = c.call("textDocument/inlayHint", {
+            "textDocument": {"uri": main_uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 0}},
+        })
+        assert any(h["label"] == ": uint" and h["position"] == {"line": 1, "character": 6}
+                   for h in hints), hints
+        effects = c.call("textDocument/inlayHint", {
+            "textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 0}},
+        })
+        assert any(h["label"] == "uses alloc" and h["position"]["line"] == 2 for h in effects), effects
+        symbols = c.call("workspace/symbol", {"query": "look"})
+        assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
+        assert {s["location"]["uri"] for s in symbols} == {uri, (root / "closed.qq").as_uri()}, symbols
+        assert not c.edit("Close", uri=main_uri)
+        assert not c.edit("Close", uri=uri)
+    with server(qq, root, **init) as c:
+        symbols = c.call("workspace/symbol", {"query": "look"})
+        assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
+    with server(qq, root, rootUri=root.as_uri()) as c:
+        symbols = c.call("workspace/symbol", {"query": "look"})
+        assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
+
+
+def run(qq):
+    with tempfile.TemporaryDirectory(prefix="qq-lsp-incremental-") as temp:
+        root = Path(temp).resolve()
+        with server(qq, root) as c:
+            check_edits(c, root)
+        with server(qq, root) as c:
+            check_hints_symbols(qq, root)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    args = parser.parse_args()
+    run(args.qq.resolve())
+    print("LSP incremental, inlay and workspace symbol checks passed")

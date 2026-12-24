@@ -1,0 +1,55 @@
+/// Bounded workspace source discovery for workspace/symbol.
+import ast.*; import lsp_workspace.*
+
+pkg search(ctx const *Ctx,entries *Vec<Document>,roots const *Vec<Buf>,win bool,query str) Buf uses alloc mem io:
+ out=Buf{};out.push_byte('[')
+ scan=lsp_rename_graph.Scan{references=true}
+ paths=vec.new<Buf>()
+ problem=""
+ if !scan.files(ctx,entries,roots,win,&paths,&problem):
+  paths.close()
+  out.clear();out.push("[]");return out
+ count=0
+ for pi..paths.len:
+  path=&paths[pi]
+  source=""
+  is_open=false
+  for di..entries.len:
+   d=&entries[di]
+   if d.path==path.as_str():
+    copy=alloc(d.text.len+1)
+    if d.text.len>0: memcpy(copy,d.text.ptr,d.text.len)
+    copy[d.text.len]=0
+    source=copy[..d.text.len] as str
+    is_open=true
+    break
+  if !is_open:
+   source=pkg_cache.read_src(path.as_str()) !_ { continue }
+  local=ctx_new()
+  local.quiet=true
+  file_src=source
+  file_path=local.sp.dup(path.as_str())
+  local.files.push(File{path=file_path src=file_src})
+  toks=lex.lex_vec(&local,0,file_src)
+  if local.errs==0: _=prs.parse_module(&local,local.sp.dup(str.path_stem(path.as_str())),0,toks)
+  if local.mods.len>0:
+   uri=Buf{}
+   for di..entries.len:
+    d=&entries[di]
+    if d.path==path.as_str() { uri.push(d.uri); break }
+   if uri.len==0: _=lsp_uri.encode(path.as_str(),&uri,win)
+   if uri.len>0:
+    lines=sigs.build_lines(file_src)
+    lsp_symbols.workspace(&out,&local,file_src,uri.as_str(),query,&lines,1048576)
+    lines.close()
+   local.close()
+   pkg_cache.free_str(source)
+   count++
+   if count>=1000||out.len>=1048576: break
+  else:
+   local.close()
+   pkg_cache.free_str(source)
+ paths.close()
+ if out.len>2: out.push_byte(']')
+ else { out.clear(); out.push("[]") }
+ out

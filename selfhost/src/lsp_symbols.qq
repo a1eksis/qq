@@ -154,3 +154,35 @@ outline(c *Ctx,root uint,uri str,opts Options,lines const *sigs.LineIdx) Buf use
    out.push_byte('}')
  out.push_byte(']')
  out
+
+_contains(src,query str) bool:
+ if query.len==0: return true
+ if query.len>src.len: return false
+ i=0
+ while i+query.len<=src.len:
+  if str.eq_ignore_ascii(src[i..i+query.len],query): return true
+  i++
+ false
+
+/// Append flat workspace symbol results from one parsed source file.
+pkg workspace(out *Buf,c *Ctx,src,uri,query str,lines const *sigs.LineIdx,limit uint) uses alloc:
+ if c.mods.len==0: return
+ m=c.mods[0]
+ s=Source{text=src =lines}
+ for i..m.decl_n:
+  if out.len>=limit: return
+  d=c.decls[m.decl_s+i]
+  if d.name.len==0||d.kind==DK_TEST: continue
+  recv=if d.kind==DK_FN: c.fndecls[d.a].recv else: ""
+  label=Buf{}
+  if recv.len>0 {label.push(recv);label.push_byte('.')}
+  label.push(d.name)
+  if !_contains(label.as_str(),query): continue
+  lo=s.begin(d);hi=s.end(lo,src.len,d.end_at)
+  if hi<=lo||hi>src.len: continue
+  p,q=_select(src,d.name,lo,hi,false)
+  if out.len>1: out.push_byte(',')
+  out.push("{\"name\":");json.push_str(out,label.as_str())
+  out.push(f",\"kind\":{_kind(d.kind,recv.len>0,true)},\"location\":{{\"uri\":")
+  json.push_str(out,uri)
+  out.push(",\"range\":");s.range(out,p,q,true);out.push("}}")

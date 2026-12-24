@@ -1,0 +1,84 @@
+/// Inferred local types and effects from the checked editor snapshot.
+import ast.*; import tys.*
+
+struct Range: first,last uint
+
+_range(params str,li const *sigs.LineIdx) ?Range:
+ raw=json.obj_get(params,"range") else return none
+ a=lsp_sync.position(raw,"start") else return none
+ b=lsp_sync.position(raw,"end") else return none
+ if b<a || a>>32>=li.offs.len || b>>32>=li.offs.len: return none
+ Range{a b}
+
+_location(src str,li const *sigs.LineIdx,at uint) (uint,uint):
+ row=sort.upper_bound(li.offs[..],at)-1
+ off=li.offs[row]
+ line=sigs.get_line(src,li,row+1)
+ (row,lsp.utf16(line[..at-off]))
+
+_in_range(r Range,loc (uint,uint)) bool:
+ point=(loc.0<<32)|loc.1
+ point>=r.first&&point<r.last
+
+_name(src str,name str) uint:
+ if name.len==0: return ast.NO
+ p=trust { (name.ptr as uint)-(src.ptr as uint) }
+ if p<=src.len&&name.len<=src.len-p: p+name.len else: ast.NO
+
+_hint(out *Buf,src str,li const *sigs.LineIdx,r Range,at uint,label str,kind uint) uses alloc:
+ if at>src.len: return
+ loc=_location(src,li,at)
+ if !_in_range(r,loc): return
+ if out.len>1: out.push_byte(',')
+ out.push(f"{{\"position\":{{\"line\":{loc.0},\"character\":{loc.1}}},\"label\":")
+ json.push_str(out,label)
+ out.push(f",\"kind\":{kind},\"paddingLeft\":true}}")
+
+pkg hints(sm *Sema,root uint,params str,li const *sigs.LineIdx) Buf uses alloc mem:
+ out=Buf{}
+ if root>=sm.ctx.mods.len {out.push("[]");return out}
+ src=sm.ctx.files[sm.ctx.mods[root].file].src
+ r=_range(params,li) else {out.push("[]");return out}
+ out.push_byte('[')
+ m=sm.ctx.mods[root]
+ for i..m.decl_n:
+  d=sm.ctx.decls[m.decl_s+i]
+  if d.kind!=DK_FN: continue
+  fd=sm.ctx.fndecls[d.a]
+  if fd.eff_n!=0: continue
+  fid=NO
+  for j..sm.fns.len:
+   f=sm.fns[j]
+   if f.decl as uint!=d.a+1: continue
+   if fid!=NO && sm.fns[fid].inf_eff!=f.inf_eff { fid=NO; break }
+   fid=j
+  if fid==NO: continue
+  eff=sm.fns[fid].inf_eff
+  if (eff & EFF_ENF)==0: continue
+  at=fd.eff_at as uint
+  text=Buf{}
+  text.push("uses ");sigs.push_eff(&text,eff,' ')
+  _hint(&out,src,li,r,at,text.as_str(),1)
+ for di in m.decl_s..m.decl_s+m.decl_n:
+  d=sm.ctx.decls[di]
+  if d.kind!=DK_FN: continue
+  fd=sm.ctx.fndecls[d.a]
+  for k in fd.body_s..fd.body_s+fd.body_n:
+   if k>=sm.ctx.ids.len: break
+   stid=sm.ctx.ids[k]
+   if stid>=sm.ctx.stmts.len||stid>=sm.sinfo.len: continue
+   st=sm.ctx.stmts[stid];si=sm.sinfo[stid]
+   if st.file!=m.file: continue
+   if st.kind==SK_DECL&&st.a==NO:
+    at=_name(src,st.s)
+    ty=si.var_ty
+    if at!=NO&&ty<sm.tys.len {label=Buf{};label.push(": ");label.push(sm.fmt_ty(ty));_hint(&out,src,li,r,at,label.as_str(),1)}
+   elif st.kind==SK_ASSIGN&&si.is_new&&st.a<sm.ctx.exprs.len:
+    ex=sm.ctx.exprs[st.a];ty=si.var_ty
+    at=_name(src,ex.s)
+    if ex.kind==EK_IDENT&&at!=NO&&ty<sm.tys.len {label=Buf{};label.push(": ");label.push(sm.fmt_ty(ty));_hint(&out,src,li,r,at,label.as_str(),1)}
+   elif st.kind in SK_USE,SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE:
+    at=_name(src,st.s);ty=si.var_ty
+    if at!=NO&&ty<sm.tys.len {label=Buf{};label.push(": ");label.push(sm.fmt_ty(ty));_hint(&out,src,li,r,at,label.as_str(),1)}
+ out.push_byte(']')
+ out

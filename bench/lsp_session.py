@@ -162,7 +162,7 @@ def check(c):
     raw = {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": change(3, "INVALID")}
     c.write(json.dumps(raw).encode().replace(b"INVALID", b"\xff"))
     partial = change(3, "x")
-    partial["contentChanges"][0]["range"] = span(1, 0, 3)
+    partial["contentChanges"][0]["range"] = span(99, 0, 3)
     c.send("textDocument/didChange", partial)
     assert "foo() uint" in c.hover(3, col)
     assert c.edit("Save", v=2) == errors
@@ -838,7 +838,7 @@ def run(qq, version, client=None, quickfix=False, n=0):
         init = c.call("initialize", {"capabilities": client or {}})
         assert init["serverInfo"]["version"] == version, init["serverInfo"]
         caps = init["capabilities"]
-        assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
+        assert caps["textDocumentSync"] == 2 and caps.get("positionEncoding", "utf-16") == "utf-16"
         c.send("initialized", {})
         text = (client or {}).get("textDocument", {})
         check_borrow(c, text.get("publishDiagnostics", {}).get("relatedInformation", False))

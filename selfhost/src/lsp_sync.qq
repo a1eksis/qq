@@ -1,0 +1,69 @@
+/// Stage a complete didChange batch before replacing the checked snapshot.
+import ast.*
+
+pkg position(r,key str) ?uint:
+ pos=json.obj_get(r,key) else return none
+ ln=lsp.get_u64(pos,"line")
+ ch=lsp.get_u64(pos,"character")
+ if ln>0x7fffffff || ch>0x7fffffff: return none
+ (ln<<32)|ch
+
+// The compiler accepts LF and CRLF. Preserve the original bytes when a lone
+// CR was normalized so an edit can still join that CR to an adjacent LF.
+pkg normalize(raw,original *Buf) uses alloc:
+ first=str.index_of_byte(raw.as_str(),'\r') else return
+ for i in first..raw.len:
+  if raw[i]!='\r' || (i+1<raw.len && raw[i+1]=='\n'): continue
+  if original.len==0: original.push_buf(raw)
+  raw[i]='\n'
+
+_offset(text str,li const *sigs.LineIdx,point uint) ?uint:
+ row=point>>32
+ if row>=li.offs.len: return none
+ col=lsp.cursor(sigs.get_line(text,li,row+1),point&NO)
+ if col==NO: return none
+ li.offs[row]+col
+
+_span(text,r,change str,li const *sigs.LineIdx) ?(uint,uint):
+ a=position(r,"start")?
+ b=position(r,"end")?
+ if b<a: return none
+ lo=_offset(text,li,a)?
+ hi=if a==b: lo else: _offset(text,li,b)?
+ if json.obj_get(change,"rangeLength")!=none && lsp.get_u64(change,"rangeLength")!=lsp.utf16(text[lo..hi]):
+  return none
+ (lo,hi)
+
+pkg changes(arr str,d *lsp_workspace.Document,active const *sigs.LineIdx,current bool,out *Buf) bool uses alloc:
+ it=json.arr_iter(arr)
+ first=true
+ scratch=sigs.LineIdx{}
+ saved=Buf{}
+ tail=Buf{}
+ while it.next() as change:
+  raw=json.obj_get(change,"text") else return false
+  parser=json.parser(raw)
+  if r=json.obj_get(change,"range"):
+   // Only the first event can reuse the editor's current line index.
+   if !first: normalize(out,&saved)
+   src=if first: d.text else: out.as_str()
+   li=lsp_workspace.lines_for(src,first&&current,active,&scratch)
+   lo,hi=_span(src,r,change,li) else return false
+   if first || saved.len>0:
+    base=if !first: saved.as_str() elif d.original.len>0: d.original.as_str() else: d.text
+    out.clear()
+    out.push(base[..lo])
+    if !parser.parse_str(out) || out.len+base.len-hi>lsp_wire.MAX_BODY: return false
+    out.push(base[hi..])
+    saved.clear()
+   else:
+    tail.clear()
+    tail.push(out.as_str()[hi..])
+    out.truncate(lo)
+    if !parser.parse_str(out) || out.len+tail.len>lsp_wire.MAX_BODY: return false
+    out.push_buf(&tail)
+  else:
+   out.clear()
+   if !parser.parse_str(out): return false
+  first=false
+ !first && it.ok()

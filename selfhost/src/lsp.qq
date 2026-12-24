@@ -54,27 +54,22 @@ Docs._refresh(skip uint,path str="") uses io alloc mem:
  for i in todo: publish(i)
 
 Docs.set(uri str,raw *Buf,v int,opening bool) uses alloc mem io:
- // LSP also permits lone CR as a line ending. Keep CRLF intact.
- if first=str.index_of_byte(raw.as_str(),'\r'):
-  for k in first..raw.len:
-   if raw[k]=='\r' && (k+1==raw.len || raw[k+1]!='\n'): raw[k]='\n'
+ i=idx.get(uri) ?? NO
+ if i==NO:
+  if !opening: return
+  i=entries.len
+  entries.push(lsp_workspace.document(uri,"",v,win))
+  _index(&idx,&entries,i)
+ entries[i].original.clear()
+ lsp_sync.normalize(raw,&entries[i].original)
  text=raw.as_str()
- if i=idx.get(uri):
-  prev=entries[i].version
-  if !opening && v!=NO && prev!=NO && v<=prev: return
-  changed=entries[i].text!=text
-  entries[i].version=v
-  if changed || opening:
-   _reset()
-   if changed: entries[i].replace(text)
-  publish(i)
-  if changed || opening: _refresh(i)
- elif opening:
-  slot=entries.len
-  entries.push(lsp_workspace.document(uri,text,v,win))
-  _index(&idx,&entries,slot)
-  publish(slot)
-  _refresh(slot)
+ changed=entries[i].text!=text
+ entries[i].version=v
+ if changed || opening:
+  _reset()
+  if changed: entries[i].replace(text)
+ publish(i)
+ if changed || opening: _refresh(i)
 
 Docs.save(i uint) uses alloc mem io:
  if current==i && reply.len>0:
@@ -113,31 +108,16 @@ _get_uri(params str, out *Buf) bool uses alloc:
 
 eat(p *json.Parser,c byte) bool uses mem:
  p.skip_ws()
- if p.pos>=p.src.len || p.src[p.pos]!=c: return false
+ if p.pos>=p.src.len||p.src[p.pos]!=c: return false
  p.pos++
  true
 
-// Full synchronization sends replacements. Decode each text once and keep the last.
-_change_text(arr str,out *Buf) bool uses alloc:
- p=json.parser(arr)
- if !eat(&p,'['): return false
- key=str.buf_new()
- while eat(&p,'{'):
-  found=false
-  while true:
-   key.clear()
-   if !p.parse_str(&key) || !eat(&p,':'): return false
-   if key.as_str()=="range": return false
-   if key.as_str()=="text":
-    out.clear()
-    if !p.parse_str(out): return false
-    found=true
-   elif !p.skip_val(): return false
-   if !eat(&p,','): break
-  if !found || !eat(&p,'}'): return false
-  if eat(&p,']'): return true
-  if !eat(&p,','): return false
- false
+Docs.change(uri,params str,v int,out *Buf) uses io alloc mem:
+ i=idx.get(uri) else return
+ prev=entries[i].version
+ if prev!=NO && (v==NO || v<=prev): return
+ arr=json.obj_get(params,"contentChanges") else return
+ if lsp_sync.changes(arr,&entries[i],&li,current==i,out): set(uri,out,v,false)
 
 begin_diag(sb *Buf, cnt *uint, ln, ch, ech uint, code str, msg str) uses alloc:
  if *cnt > 0: sb.push_byte(',')
@@ -152,7 +132,7 @@ begin_diag(sb *Buf, cnt *uint, ln, ch, ech uint, code str, msg str) uses alloc:
 // JSON validation already excludes invalid UTF-8 and unpaired surrogates.
 _units(b byte) uint: if b<128: 1 elif b<192: 0 elif b<240: 1 else: 2
 
-_utf16(s str) uint:
+pkg utf16(s str) uint:
  n=0
  for c in s: n+=_units(c)
  n
@@ -161,7 +141,7 @@ _utf16(s str) uint:
 struct Columns: line,off,ch uint
 Columns.at(src str,ln,pos uint) uint:
  if ln!=line || pos<off { line=ln; off=0; ch=0 }
- ch+=_utf16(src[off..pos]); off=pos; ch
+ ch+=utf16(src[off..pos]); off=pos; ch
 
 tok_width(line str,i uint) uint:
  if i>=line.len: return 0
@@ -258,7 +238,7 @@ Docs.format(id_raw,params str) uses io alloc mem:
  fb = fmt.format_file(text, fmt.FM_CANON); formatted = fb.as_str()
  sb = str.buf_with_cap(formatted.len + 96)
  ln = li.offs.len - 1
- sb.push(f"[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{ln},\"character\":{_utf16(sigs.get_line(text,&li,ln+1))}}}}},\"newText\":")
+ sb.push(f"[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{ln},\"character\":{utf16(sigs.get_line(text,&li,ln+1))}}}}},\"newText\":")
  json.push_str(&sb, formatted); sb.push("}]")
  lsp_wire.send_res(id_raw, sb.as_str())
 
@@ -354,6 +334,14 @@ Docs.symbols(id_raw,params str,opts lsp_symbols.Options) uses io alloc mem:
  if !_select(params) || sm.ctx.mods.len==0 { lsp_wire.send_res(id_raw,"[]"); return }
  out=lsp_symbols.outline(sm.ctx,0,entries[current].uri,opts,&li)
  lsp_wire.send_res(id_raw,out.as_str())
+Docs.inlay(params str) Buf uses io alloc mem:
+ if !_select(params)||!checked(current): return str.buf_from("[]")
+ lsp_inlay.hints(&sm,0,params,&li)
+
+Docs.workspace_symbols(query str) Buf uses io alloc mem:
+ if entries.len==0&&roots.len==0: return str.buf_from("[]")
+ if entries.len>0: _load(0)
+ lsp_workspace_symbols.search(sm.ctx,&entries,&roots,win,query)
 
 run_lsp() int uses io alloc mem:
  rd=lsp_wire.Reader{buf=str.buf_new()}
@@ -373,9 +361,8 @@ run_lsp() int uses io alloc mem:
    td = json.obj_get(params,"textDocument") else continue
    if !_get_str(td,"uri",&ub): continue
    v = _version(td) else continue
-   opening=m=="textDocument/didOpen"
-   ok=if opening: _get_str(td,"text",&tb) else: _change_text(json.obj_get(params,"contentChanges") ?? "",&tb)
-   if ok: docs.set(ub.as_str(),&tb,v,opening)
+   if m=="textDocument/didChange": docs.change(ub.as_str(),params,v,&tb)
+   elif _get_str(td,"text",&tb): docs.set(ub.as_str(),&tb,v,true)
   elif m == "textDocument/didSave":
    if _get_uri(params,&ub):
     if i=docs.idx.get(ub.as_str()):
@@ -387,10 +374,10 @@ run_lsp() int uses io alloc mem:
    if m=="shutdown": shutdown=true
    if id_raw=json.obj_get(ms,"id"):
     if m=="initialize":
-     tb.clear(); tb.push("{\"capabilities\":{\"textDocumentSync\":1,\"positionEncoding\":\"utf-16\",\"hoverProvider\":true,\"documentFormattingProvider\":true")
+     tb.clear(); tb.push("{\"capabilities\":{\"textDocumentSync\":2,\"positionEncoding\":\"utf-16\",\"hoverProvider\":true,\"documentFormattingProvider\":true")
      tb.push(",\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentSymbolProvider\":true")
      tb.push(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
-     tb.push(",\"referencesProvider\":true,\"documentHighlightProvider\":true")
+     tb.push(",\"referencesProvider\":true,\"documentHighlightProvider\":true,\"inlayHintProvider\":true,\"workspaceSymbolProvider\":true")
      symbols=lsp_symbols.options(params)
      lsp_rename_graph.roots(params,&docs.roots,docs.win)
      docs.related_info=lsp_actions.supports_related(params)
@@ -407,5 +394,12 @@ run_lsp() int uses io alloc mem:
     elif m=="textDocument/formatting": docs.format(id_raw,params)
     elif m in "textDocument/hover","textDocument/definition","textDocument/completion","textDocument/signatureHelp","textDocument/references","textDocument/documentHighlight": docs.navigate(id_raw,params,m)
     elif m=="textDocument/documentSymbol": docs.symbols(id_raw,params,symbols)
+    elif m=="textDocument/inlayHint":
+     out=docs.inlay(params)
+     lsp_wire.send_res(id_raw,out.as_str())
+    elif m=="workspace/symbol":
+     _= _get_str(params,"query",&tb)
+     out=docs.workspace_symbols(tb.as_str())
+     lsp_wire.send_res(id_raw,out.as_str())
     else: lsp_wire.send_err(id_raw,-32601,"method not found")
  code

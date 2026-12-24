@@ -23,7 +23,8 @@ poly<T>(x T) uint!bad(T): fail bad(x)
 one(x ?uint) uint:
  a=read(x) !field(e)|column(e): e
  b=poly<byte>(2) catch bad(n): n as uint
- a+b+(poly<uint>(3) !bad(n): n)
+ c=poly<uint>(4) !bad(n)|bad(n): n
+ a+b+c+(poly<uint>(3) !bad(n): n)
 """
 DEP = """get(x ?uint) uint!eof|field(uint)|column(uint):
  n=x else fail eof
@@ -73,6 +74,10 @@ def check(*compilers):
             assert formatted == run(compilers[-1], "fmt", style, case)
             for compiler in compilers:
                 run(compiler, "check", case)
+        (case.parent / "peer.qq").write_text("struct Code: n uint\n")
+        case.write_text("type E=bad(peer.Code)\nonly_fn() uint!bad(peer.Code): 0\n")
+        for compiler in compilers:
+            run(compiler, "check", case)
         for code, line, src in INVALID:
             case.write_text(src + "\n")
             previous = None

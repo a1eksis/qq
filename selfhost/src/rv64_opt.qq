@@ -418,11 +418,17 @@ try_assign_fast(g *RGen, sid uint, st Stmt, si StmtInfo) bool uses alloc mem:
     g.a.store_sz(T4, br, off, sm.ty_size(tt)); return true
  if !sm.is_float(tt) && (st.b in AO_ADD,AO_SUB,AO_MUL,AO_AND,AO_OR,AO_XOR,AO_SHL,AO_SHR) && is_pure_lval_addr(g, st.a) && is_call_free(sm, st.c) && !has_blk_expr(sm, st.c) && drop_plan.expr_acts(sm, st.c).1 == 0 && !drop_plan.has_temp(sm, st.c):
   aex = sm.ctx.exprs[st.a]; bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
-  rv64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mv(T4, A0)
-  br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
-  if br == A0 { g.a.mv(T3, A0); br = T3 }
-  sz = sm.ty_size(tt); g.a.load_sz(A0, br, off, sz, sm.is_signed(tt))
-  emit_int_rr(g, bop, tt, A0, A0, T4); g.a.store_sz(A0, br, off, sz); return true
+  sz = sm.ty_size(tt); vc = const_u64(sm, st.c); br uint; off int
+  if vc.ok:
+   br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
+   if br == A0 { g.a.mv(T3, A0); br = T3 }
+   g.a.load_sz(A0, br, off, sz, sm.is_signed(tt)); _emit_imm_scratch(g, bop, tt, A0, A0, vc.v, T4)
+  else:
+   rv64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mv(T4, A0)
+   br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
+   if br == A0 { g.a.mv(T3, A0); br = T3 }
+   g.a.load_sz(A0, br, off, sz, sm.is_signed(tt)); emit_int_rr(g, bop, tt, A0, A0, T4)
+  g.a.store_sz(A0, br, off, sz); return true
  if sm.is_float(tt) && (st.b in AO_ADD,AO_SUB,AO_MUL,AO_DIV) && is_pure_lval_addr(g, st.a) && can_fp_tree(g, st.c, tt, 1):
   dbl = sm.tys[tt].a == 64; aex = sm.ctx.exprs[st.a]
   emit_fp_tree(g, st.c, tt, FT1)

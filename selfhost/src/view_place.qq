@@ -33,21 +33,25 @@ _address(use v *View,id uint) uses alloc:
  else {v.helper("ref");place(v,id);v.put(")")}
 
 _save(use v *View,id uint) uses alloc:
- v.put("slot = ");_address(v,id);v.line(seen)
+ v.put(place_slot);v.put(" = ");_address(v,id);v.line(seen)
+
+_indirect(use v *View) uses alloc:
+ if lang==GO: v.put("*")
+ v.put(place_slot)
+ if lang!=GO: v.put("[0]")
 
 // qq reads the scalar only after evaluating the right-hand side.
 update(use v *View,st Stmt,op str) uses alloc:
- if !v.available("slot")||!v.available("rhs") {raw=true;return}
  if lang!=PY {v.put("{");depth++;v.line(seen)}
- v.put(v.style("slot, rhs = ","const [slot, rhs] = [","slot, rhs := "))
+ if lang==JS: v.put("const [")
+ v.put(place_slot);v.put(", ");v.put(place_rhs);v.put(v.style(" = ","] = ["," := "))
  _address(v,st.a);v.put(", ");v.expr(st.c)
  if lang==JS: v.put("]")
- v.line(seen);v.put(if lang==GO: "*slot" else: "slot[0]");v.put(op);v.put("rhs")
+ v.line(seen);_indirect(v);v.put(op);v.put(place_rhs)
  if lang!=PY: v.end_block()
 
 through(use v *View,st Stmt) uses alloc:
- if !v.available("slot") {raw=true;return}
- _save(v,st.a);v.put("slot[0] = ");v.expr(st.c)
+ _save(v,st.a);_indirect(v);v.put(" = ");v.expr(st.c)
 
 missing(use v *View,condition uint,name str) uses alloc:
  if lang==JS: v.put("const ")
@@ -59,14 +63,14 @@ fill(use v *View,st Stmt) uses alloc:
  with tree
  if lang==JS {place(v,st.a);v.put(" ??= ");v.expr(st.c);return}
  named=exprs[st.a].kind==EK_IDENT
- if !named&&!v.available("slot") {raw=true;return}
  if !named&&lang==PY: _save(v,st.a)
  v.put("if ")
  if named: place(v,st.a)
- elif lang==GO {v.put("slot := ");_address(v,st.a);v.put("; *slot")}
- else: v.put("slot[0]")
+ else:
+  if lang==GO {v.put(place_slot);v.put(" := ");_address(v,st.a);v.put("; ")}
+  _indirect(v)
  v.put(if lang==PY: " is None" else: " == nil")
  v.begin();v.line(seen)
  if named: bind_to(v,st.a,false)
- else: v.put(if lang==PY: "slot[0] = " else: "*slot = ")
+ else {_indirect(v);v.put(" = ")}
  v.expr(st.c);v.end_block()

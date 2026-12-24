@@ -174,9 +174,7 @@ _operand(use v *View,id uint,direct bool=false,allow_inline bool=false) uint:
     return NO
  elif e.kind!=EK_IF||ifs[e.a].bind!="$v"||!exits(tree,ifs[e.a].eb_s,ifs[e.a].eb_n): return NO
  if direct: return NO
- buf=f"result{e.line}"
- while has_name(source_names.as_slice(),buf.as_str())||v.known(buf.as_str()): buf.push_byte('_')
- tmp=tree.sp.take(&buf);if !v.available(tmp) {raw=true;return NO}
+ tmp=view_names.generated(v,"result",e.line)
  slot=names.len;names.push(Binding{name=tmp ty=NO})
  if e.kind==EK_CATCH: _catch(v,e,NO,false,false,tmp)
  else:
@@ -192,6 +190,8 @@ _local_type(use v *View,e Expr) uint:
   di=view_names.declaration(v,e)
   if di!=NO: return fndecls[di].ret
  v.bound_type(e)
+_binding(v *View,name str,id,elem uint) Binding:
+ Binding{=name ty=_local_type(v,v.tree.exprs[id]) iteration=view_loop.iteration(v,id) initial=id has_initial=true vec_elem=elem has_vec_elem=elem!=NO}
 _assign(use v *View,st Stmt,written bool,extract bool=true):
  with tree
  target=exprs[st.a]
@@ -202,9 +202,9 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
    v.line(seen);_assign(v,st,written,false)
    replacement=saved;return
   replacement=saved
- fresh=st.b==AO_SET&&target.kind==EK_IDENT&&target.s!="_"&&!v.known(target.s)&&!v.field(target.s)&&!has_name(globals.as_slice(),target.s)
+ fresh=st.b==AO_SET&&target.kind==EK_IDENT&&target.s!="_"&&!view_scope.implicit(v)&&!v.known(target.s)&&!v.field(target.s)&&!has_name(globals.as_slice(),target.s)
  vec_elem=view_names.go_vec_element_expr(v,st.c)
- if fresh: names.push(Binding{name=target.s ty=_local_type(v,e) iteration=view_loop.iteration(v,st.c) initial=st.c has_initial=true vec_elem=vec_elem has_vec_elem=vec_elem!=NO})
+ if fresh: names.push(_binding(v,target.s,st.c,vec_elem))
  elif st.b==AO_SET&&target.kind==EK_IDENT:
   for i..names.len:
    j=names.len-1-i
@@ -226,7 +226,7 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
    if target.kind!=EK_INDEX||target.flag||e.kind!=EK_IF {raw=true;return}
    if lang==JS {bind_to(v,st.a,false);v.expr(st.c);return}
    if lang==GO:
-    if !v.available("slot")||!view_go.typed_choice(v,"slot",e,st.a): raw=true
+    if !view_go.typed_choice(v,place_slot,e,st.a): raw=true
     return
    return view_place.through(v,st)
   if lang==GO&&e.kind==EK_IF:
@@ -244,7 +244,7 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
    v.put(if lang==JS: "let " else: "var ");v.expr(st.a)
    if lang==GO {v.put(" ");view_go.branch_type(v,e)}
    v.line(seen)
-  if e.kind==EK_MATCH: _match(v,e.a,e.b,e.c,true,st.a)
+  if e.kind==EK_MATCH: view_match.render(v,e.a,e.b,e.c,true,st.a)
   else: _branch(v,ifs[e.a],true,st.a)
   return
  if st.b in AO_ADD,AO_SUB&&target.kind==EK_IDENT&&(e.kind==EK_CATCH||e.kind==EK_IF&&ifs[e.a].bind=="$v"&&v.known(target.s)):
@@ -317,21 +317,10 @@ _tuple_if_body(use v *View,start,count,targets,n uint):
 _tuple_if(use v *View,b IfData,targets,n,fresh uint) bool:
  with tree
  if b.has_bind||b.th_n==0||b.eb_n==0: return false
- if lang==JS&&fresh>0:
-  v.put("let ")
-  emitted=0
-  for j..n:
-   name=strs[targets+j]
-   if name=="_"||v.known(name): continue
-   if emitted>0: v.put(", ")
-   v.put(name);emitted++
-  if emitted>0: v.line(seen)
- elif lang==GO&&fresh>0:
+ if lang==GO&&fresh>0:
   view_unpack.declare_tuple_if(v,b.th_s,b.th_n,targets,n);if raw: return true
  if lang==GO {view_unpack.declare_tuple_error(v,b,n);if raw: return true}
- for j..n:
-  name=strs[targets+j]
-  if name!="_"&&!v.known(name): names.push(Binding{name=name ty=NO})
+ _=view_unpack.bind_targets(v,targets,n)
  _condition(v,"if ",b.cond)
  _tuple_if_body(v,b.th_s,b.th_n,targets,n);v.end_block()
  for i..b.el_n:
@@ -352,26 +341,15 @@ _unpack(use v *View,st Stmt,written bool):
  for j..st.b:
   name=strs[st.a+j]
   if name=="_": continue
-  if v.known(name) {used++} else: fresh++
+  if v.known(name) {used++;continue}
+  if lang==JS: for k..j: if strs[st.a+k]==name {raw=true;return}
+  fresh++
  if e.kind==EK_IF&&(lang==GO||!view_lit.value_arms(v,ifs[e.a]))&&_tuple_if(v,ifs[e.a],st.a,st.b,fresh): return
- for j..st.b:
-  name=strs[st.a+j]
-  if name=="_": continue
-  if v.known(name) {used++;if lang==PY&&has_name(py_captures.as_slice(),name) {py_nonlocals.push(name)}}
-  else {names.push(Binding{name=name ty=NO});fresh++}
- if lang==JS:
-  if used>0&&fresh>0 {raw=true;return}
-  v.put(if fresh==0: ";[" elif written: "let [" else: "const [")
- for j..st.b:
-  if j>0: v.put(", ")
-  name=strs[st.a+j]
-  if name!="_"||lang!=JS: v.put(name)
- if lang==JS: v.put("]")
+ _=view_unpack.bind_targets(v,st.a,st.b,used>0)
+ view_unpack.targets(v,st.a,st.b,if used>0||fresh==0: "" elif written: "let " else: "const ")
  v.put(if lang==GO&&fresh>0: " := " else: " = ")
  if tmp!=NO&&lang==GO: view_go.unpack(v,tmp,st.b)
  elif tmp!=NO: v.put(names[tmp].name) elif lang==GO: view_go.tuple(v,st.c) else: v.expr(st.c)
-_match(use v *View,value,start,count uint,tail bool,dest uint):
- view_match.render(v,value,start,count,tail,dest)
 range_body(use v *View,start,count uint,tail bool,dest uint) uses alloc: _block(v,start,count,tail,"",dest)
 _fail(use v *View,tag str):
  if lang==GO {view_go.failure(v,tag,true);return}
@@ -406,7 +384,7 @@ _extract_binary_catch(use v *View,id uint) bool uses alloc:
 
 _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
  with tree
- mark=names.len
+ mark=names.len;scope=view_scope.State{}
  tasks=py_tasks.len;defer py_tasks.truncate(tasks)
  if bind.len>0: names.push(Binding{name=bind ty=NO})
  if count==0&&lang==PY {v.line(seen);v.put("pass")}
@@ -431,7 +409,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
    elif e.kind==EK_IF&&target!=NO&&exprs[target].kind==EK_IDENT:
     tmp=_operand(v,st.a);bind_to(v,target,false)
     if tmp!=NO: v.put(names[tmp].name) else: v.expr(st.a)
-   elif e.kind==EK_MATCH: _match(v,e.a,e.b,e.c,last,target)
+   elif e.kind==EK_MATCH: view_match.render(v,e.a,e.b,e.c,last,target)
    else:
     trap_call=lang!=JS&&e.kind==EK_CALL&&exprs[e.a].kind==EK_IDENT&&exprs[e.a].s=="trap"&&tree.explicit_args(&e)==0
     saved=replacement
@@ -447,7 +425,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
   elif k==SK_RETURN:
    if st.a!=NO&&exprs[st.a].kind==EK_CATCH {_catch(v,exprs[st.a],NO,false,true);continue}
    if st.a!=NO&&exprs[st.a].kind==EK_MATCH:
-    e=exprs[st.a];_match(v,e.a,e.b,e.c,true,NO);continue
+    e=exprs[st.a];view_match.render(v,e.a,e.b,e.c,true,NO);continue
    saved=replacement
    extracted=st.a!=NO&&_extract_binary_catch(v,st.a)
    if extracted: v.line(seen)
@@ -458,7 +436,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
   elif k==SK_ASSIGN: _assign(v,st,written)
   elif k==SK_DECL {names.push(Binding{name=st.s ty=view_names.local_type(v,st) initial=st.b has_initial=st.b!=NO});view_lit.declaration(v,st,written)}
   elif k==SK_IF: _branch(v,ifs[st.a],last,dest)
-  elif k==SK_MATCH: _match(v,st.a,st.b,st.c,last,dest)
+  elif k==SK_MATCH: view_match.render(v,st.a,st.b,st.c,last,dest)
   elif k in SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE: view_loop.render(v,st)
   elif k==SK_UNPACK: _unpack(v,st,written)
   elif k in SK_TRUST,SK_DEFER:
@@ -476,11 +454,12 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
    if lang==PY&&k==SK_DEFER: render(v,st.a,st.b) else: _block(v,st.a,st.b,last&&k==SK_TRUST,"",dest)
    v.end_block()
    if lang==JS&&k==SK_DEFER: v.put(")")
+  elif k==SK_WITH: view_scope.open(v,st.a,i+1==count,&scope)
   elif k==SK_USE:
    if lang==JS: v.put("using ")
    v.put(st.s);v.put(if lang==GO: " := " else: " = ");v.expr(st.a)
    if lang!=JS: v.put(if lang==PY: "  # close on scope exit" else: "  // close on scope exit")
-   names.push(Binding{name=st.s ty=NO})
+   names.push(_binding(v,st.s,st.a,view_names.go_vec_element_expr(v,st.a)))
   elif k==SK_GUARD:
    _unless(v,st.a);v.line(seen)
    if st.b==GK_RETURN&&lang==GO: view_go.success(v,st.c)
@@ -497,4 +476,4 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
   elif k==SK_BREAK: v.put("break")
   elif k==SK_FAIL: _fail(v,st.s)
   else: raw=true
- names.truncate(mark)
+ names.truncate(mark);view_scope.restore(v,scope)

@@ -40,9 +40,8 @@ _fn(use v *View,f FnDecl,fi uint):
  for i..f.par_n:
   p=params[f.par_s+i]
   if p.use_fields:
-   if receiver.len>0 {raw=true;return}
+   if receiver.len>0||fields_of.len>0 {raw=true;return}
    receiver=view_names.record(tree,p.ty)
-   if receiver.len==0 {raw=true;return}
    fields_of=p.name
   if i>0: v.comma()
   names.push(Binding{name=p.name ty=p.ty})
@@ -55,6 +54,7 @@ _fn(use v *View,f FnDecl,fi uint):
  elif lang==GO&&(result||go_fallible) {v.put(" ");view_go.result_type(v,f.ret,go_fallible)}
  elif result {v.put(if lang==PY: " -> " else: ": ");v.ty(f.ret)}
  v.begin()
+ if view_scope.implicit(v): view_scope.parameter(v)
  if f.fallible||f.eff_n>0:
   v.line(seen);v.put(if lang==PY: "# " else: "// ")
   if f.fallible:
@@ -388,7 +388,6 @@ _index_comments(use v *View,tokens const *Vec<tok.Tok>) uses alloc:
    if t.kind==tok.TK_IDENT:
     name=src[t.start..t.start+t.len]
     if str.starts_with(name,"qq_")||(t.len>6&&src[t.start..t.start+6]=="result"&&str.is_digit(src[t.start+6])): source_names.push(name)
-    if t.len>6&&src[t.start..t.start+6]=="result"&&str.is_digit(src[t.start+6]): result_names.push(name)
    if t.kind>tok.TK_DOC: pos=t.start+t.len
   pos max=lo
   while pos<hi&&str.is_space(src[pos]): pos++
@@ -417,6 +416,9 @@ _next_writes(ctx const *Ctx) Vec<uint>:
 _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,lines_only bool) int:
  v=View{tree=ctx src=src idx=sigs.build_lines(src) lang=lang go_expected=NO}
  _index_comments(&v,tokens)
+ v.place_slot=view_names.local(&v,tokens,"slot")
+ v.place_rhs=view_names.local(&v,tokens,"rhs")
+ v.variant_ns=view_names.local(&v,tokens,"variant")
  for d in ctx.decls: if d.kind==DK_GLOBAL: v.globals.push(d.name)
  if lang==JS:
   v.writes=_next_writes(ctx)

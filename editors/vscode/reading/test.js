@@ -86,6 +86,80 @@ test "array and vector":
     assert.match(contextual, /r = Vec\[uint\]\{\}/)
     assert.match(contextual, /t = Vec\[uint\]\{9\}\s+\} else \{\s+t = Vec\[uint\]\{10\}/)
   }
+  const scope = project(`import view_expr.*
+struct Local: seen uint
+_update(use v *View,n uint) uint:
+ seen=n
+ seen
+_select(use outer *Local,inner *View,flag bool) uint:
+ if flag:
+  with inner
+  seen=1
+  return seen
+ seen`)
+  assert.match(scope, /Fields of v are in scope\n\s+seen = n/)
+  assert.match(scope, /Fields of inner and outer are in scope\n\s+seen = 1\n\s+return seen/)
+  assert.match(scope, /return outer\.seen/)
+  const callScope = read('_get() uint:\n with current()\n seen\n', style)
+  assert.ok(callScope.mixed && callScope.text.includes('current()'))
+
+  const picked = project(`import std/str.*
+_pick(i *uint) bool { *i=1; true }
+_write(slot uint, rhs uint):
+ data uint[2]
+ i=0
+ data[i]=if _pick(&i): slot else: rhs`)
+  assert.match(picked, [/slot1 = qq\.ref\(data\[i\]\)[\s\S]*slot1\[0\] = slot if _pick\(/, /data\[i\] = _pick\([\s\S]*\? slot : rhs/, /if slot1 := &data\[i\]; _pick\(&i\)[\s\S]*\*slot1 = slot/][style - 1])
+
+  const mixed = project(`_mix(a uint) uint:
+ a,b=(a+1,a)
+ a+b`)
+  assert.match(mixed, [/a, b = \(a \+ 1, a\)/, /let b\s+;\[a, b\] = \[a \+ 1, a\]/, /a, b := a \+ 1, a/][style - 1])
+
+  const lazyArm = project('f(a,b bool) uint:\n n=0\n if a && (if b: true else { mark(7); n=4; n>3 }): n++\n n')
+  assert.match(lazyArm, style === 1 ? /a and \(True if b else \(mark\(7\), \(n := 4\), n > 3\)\[-1\]/ : style === 2 ? /a && \(b \? true : \(mark\(7\), n = 4, n > 3\)/ : /a && func\(\) bool \{ if b \{ return true \}; mark\(7\); n = 4; return n > 3/)
+  const nestedArm = project('f(n uint,b bool) uint: one(match n { 0: if b: x() else: y(), _: z() })')
+  assert.match(nestedArm, style === 1 ? /\(x\(\) if b else y\(\)\) if n == 0 else z\(\)/ : style === 2 ? /n === 0 \? \(b \? x\(\) : y\(\)\) : z\(\)/ : /if n == 0 \{\s+return func\(\) auto \{ if b \{ return x\(\) \}; return y\(\) \}\(\)/)
+  assert.ok(read('f(a,b bool) uint:\n if a && (if b: true else { n=4; n>3 }): return 1\n 0\n', style).mixed)
+  if (style === 1) assert.ok(read('f(a ?bool,b bool) uint:\n n=0\n _=a ?? (if b: true else { n=4; n>3 })\n n\n', style).mixed)
+
+  const modeSource = `import std/decimal
+enum Local: HalfEven Other
+_mode(x decimal.Round) decimal.Round: x
+_round(d decimal.Decimal) ?decimal.Decimal:
+ _=_mode(.HalfEven)
+ d.rescale(2,.HalfEven)
+`
+  const mode = read(modeSource, style)
+  assert.ok(!mode.paused && !mode.mixed, mode.text)
+  assert.match(mode.text, /_mode\(decimal\.Round\.HalfEven\)/)
+  assert.match(mode.text, /d\.rescale\(2, variant\.HalfEven\)/)
+  assert.ok(mode.sites.some(s => s.symbol && s.start === modeSource.lastIndexOf('HalfEven') && s.at === mode.text.lastIndexOf('HalfEven')))
+  for (const names of [': Round', '.*']) {
+    const direct = project(`import std/decimal${names}\n_mode(n Round) Round: n\n_choose() Round: _mode(.HalfEven)`)
+    assert.match(direct, /_mode\(Round\.HalfEven\)/)
+  }
+  const shadowed = project(`enum Main: A B
+enum Side: A C
+struct Inner: choose fn(Main)uint, variant byte
+choose(x Side) uint: 2
+_show(other *Inner) uint:
+ with other
+ variant=1
+ choose(.A)`)
+  assert.match(shadowed, /choose\(variant1\.A\)/)
+  assert.doesNotMatch(shadowed, /choose\(Side[._]A\)/)
+
+  const pair = `_pair() (uint,uint)!bad|late: fail bad
+_total() uint!late:
+ seen=false
+ a,b=_pair() !bad { seen=true; (1,2) } !late: (3,4)
+ a+b`
+  const handled = project(pair)
+  assert.match(handled, [/except bad:\s+seen = True\s+a, b = \(1, 2\)\s+except late:/, /err\.tag === "bad"[\s\S]*?;\[a, b\] = \[1, 2\][\s\S]*?err\.tag === "late"/, /err\.Error\(\) == "bad"[\s\S]*?a, b = 1, 2[\s\S]*?err\.Error\(\) == "late"/][style - 1])
+  const partialPair = read(pair.replace(' !late: (3,4)', '') + '\n', style)
+  assert.ok(partialPair.mixed && !partialPair.paused, partialPair.text)
+
   const trusted = project(`_value() ?uint: 1
 _inc(n uint) uint: n+1
 test "require a value inside trust":

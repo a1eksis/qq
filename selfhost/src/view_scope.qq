@@ -1,0 +1,34 @@
+/// Keep implicit names unqualified when their record is outside the file.
+import ast.*
+import view_expr.*
+
+pkg implicit(use v *View) bool: receiver.len==0&&fields_of.len>0
+
+_header(use v *View):
+ v.put(if lang==PY: "# Fields of " else: "// Fields of ")
+
+pkg parameter(use v *View) uses alloc:
+ if lang==PY&&globals.len>0 {raw=true;return}
+ v.line(seen);_header(v);v.put(fields_of);v.put(" are in scope")
+
+// QQ searches the newest scope first. An imported record may shadow any outer field.
+// Save the receiver by source position so rendering can grow the view's buffers.
+pkg struct State: pos,size uint, added bool
+
+pkg open(use v *View,id uint,last bool,old *State) uses alloc:
+ if tree.exprs[id].kind!=EK_IDENT||(lang==PY&&globals.len>0) {raw=true;return}
+ _header(v);v.expr(id)
+ if receiver.len>0:
+  p=suggest.name_start(tree,Expr{s=receiver}) else {raw=true;return}
+  old.pos=p;old.size=receiver.len
+  v.put(" and ")
+  if fields_of.len>0: v.put(fields_of)
+  else: v.put(if lang==JS: "this" else: "self")
+  receiver=""
+ if fields_of.len==0 {old.added=true;fields_of=tree.exprs[id].s}
+ v.put(" are in scope")
+ if lang==PY&&last {v.line(seen);v.put("pass")}
+
+pkg restore(use v *View,old State):
+ if old.size>0: receiver=src[old.pos..old.pos+old.size]
+ if old.added: fields_of=""

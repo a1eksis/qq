@@ -20,7 +20,7 @@ struct View:
  lines Vec<uint>
  hints Vec<view_layout.Hint>
  row_start uint
- in_string bool
+ in_string,py_lambda bool
  py_task str
  py_tasks Vec<PyTask>
  lang,depth,seen uint
@@ -30,8 +30,8 @@ struct View:
  writes Vec<uint>
  tests,block_start,js_start,return_ty,go_expected,py_suffix,go_prefix uint
  names Vec<Binding>
- globals,py_writes,py_nonlocals,py_captures,result_names,source_names Vec<str>
- receiver,fields_of,go_err,go_result,js_err,go_error_pkg str
+ globals,py_writes,py_nonlocals,py_captures,source_names Vec<str>
+ receiver,fields_of,go_err,go_result,js_err,go_error_pkg,place_slot,place_rhs,variant_ns str
  replacement ?Replacement
  go_enums Vec<str>
  modules Vec<Namespace>
@@ -360,6 +360,11 @@ View.call(e Expr,tight bool=false,wrapper str="",owner uint=NO) uses alloc:
 View.value_arms(b IfData,stable bool=false) bool: view_lit.value_arms(self,b,stable)
 View.inline_if(b IfData,expected uint=NO) uses alloc: view_lit.inline_if(self,b,expected)
 
+// Python assigns a walrus target in the innermost lambda.
+View.closure_expr(id uint,outer uint=0) uses alloc:
+ saved=py_lambda;py_lambda=lang==PY
+ expr(id,outer);py_lambda=saved
+
 View._recover(e Expr):
  with tree
  if e.c!=1 {raw=true;return}
@@ -371,11 +376,11 @@ View._recover(e Expr):
  if lang==GO&&view_go.immediate(tree,st.a):
   put("onError(");expr(e.a);put(", ");put(tag);put(", ");expr(st.a);put(")");return
  callback=style("lambda: ","() => ","func() auto { return ")
- put(style("on_error(","onError(","onError("));put(callback);expr(e.a)
+ put(style("on_error(","onError(","onError("));put(callback);closure_expr(e.a)
  put(if lang==GO: " }, " else: ", ")
  if lang==JS {put("\"");put(tag);put("\"")} else: put(tag)
  put(", ")
- put(callback);expr(st.a,if lang==JS: 1 else: 0);put(if lang==GO: " })" else: ")")
+ put(callback);closure_expr(st.a,if lang==JS: 1 else: 0);put(if lang==GO: " })" else: ")")
 View.expr(id uint,outer uint=0,tight bool=false,expected uint=NO) uses alloc:
  with tree
  if raw||id==NO: return
@@ -479,7 +484,7 @@ View.expr(id uint,outer uint=0,tight bool=false,expected uint=NO) uses alloc:
   else:
    put(style("or_else(","","orElse("));expr(e.a)
    put(if lang==PY: ", lambda: " else: ", func() auto { return ")
-   expr(e.b);put(if lang==PY: ")" else: " })")
+   closure_expr(e.b);put(if lang==PY: ")" else: " })")
  elif k==EK_TRUST:
   inner=view_trust.inline_value(tree,e,in_test)
   if inner==NO: view_trust.expression(self,e)

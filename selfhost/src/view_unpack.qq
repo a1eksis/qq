@@ -1,4 +1,4 @@
-/// Render tuple assignment from a fallible call with tuple-valued catch arms.
+/// Bind tuple targets and render the branches that supply their values.
 import ast.*
 import std/json
 import view_expr.*
@@ -6,10 +6,26 @@ import view_go
 import view_names
 import view_place
 
-pkg targets(use v *View,start,count uint) uses alloc:
+// A mixed destructuring assignment needs a separate declaration for new names.
+pkg bind_targets(use v *View,start,count uint,separate bool=true) bool uses alloc:
+ with tree
+ fresh=false
+ for j..count:
+  name=strs[start+j]
+  if name=="_": continue
+  if v.known(name):
+   if lang==PY&&has_name(py_captures.as_slice(),name): py_nonlocals.push(name)
+   continue
+  if lang==JS&&separate {v.put(if fresh: ", " else: "let ");v.put(name)}
+  names.push(Binding{name=name ty=NO});fresh=true
+ if lang==JS&&separate&&fresh: v.line(seen)
+ fresh
+
+pkg targets(use v *View,start,count uint,prefix str="") uses alloc:
  with tree
  if lang==JS:
-  if row_start>block_start+1: js_start=out.len
+  if prefix.len>0: v.put(prefix)
+  elif row_start>block_start+1: js_start=out.len
   v.put("[")
  for j..count:
   if j>0: v.put(", ")
@@ -64,18 +80,11 @@ pkg declare_tuple_if(use v *View,start,count,targets,n uint) uses alloc:
   inner=stmts[ids[value.a+value.b-1]]
   if inner.kind!=SK_EXPR {v.raw=true;return}
   value_id=inner.a;value=exprs[value_id]
+ ret=NO
  if value.kind in EK_TRY,EK_CALL:
   ret=_tuple_call_ret(v,value_id,n)
-  if ret==NO {v.raw=true;return}
-  for i..n:
-   name=strs[targets+i]
-   if name=="_"||v.known(name): continue
-   duplicate=false
-   for j..i: if strs[targets+j]==name {duplicate=true;break}
-   if duplicate: continue
-   v.put("var ");v.put(name);v.put(" ");v.ty(ids[tys[ret].a+i]);v.line(seen)
-  return
- if value.kind!=EK_STRUCT||value.a!=NO||!value.flag||value.c!=n {v.raw=true;return}
+  if ret==NO&&(value.kind==EK_TRY||view_names.declaration(v,value)!=NO) {raw=true;return}
+ elif value.kind!=EK_STRUCT||value.a!=NO||!value.flag||value.c!=n {raw=true;return}
  for i..n:
   name=strs[targets+i]
   if name=="_"||v.known(name): continue
@@ -83,7 +92,8 @@ pkg declare_tuple_if(use v *View,start,count,targets,n uint) uses alloc:
   for j..i: if strs[targets+j]==name {duplicate=true;break}
   if duplicate: continue
   v.put("var ");v.put(name);v.put(" ")
-  if !view_go.infer_block_value(v,start,count-1,lfields[value.b+i].val) {v.raw=true;return}
+  if ret!=NO: v.ty(ids[tys[ret].a+i])
+  elif value.kind==EK_CALL||!view_go.infer_block_value(v,start,count-1,lfields[value.b+i].val): v.put("auto")
   v.line(seen)
 
 pkg tuple_if_value(use v *View,start,n,id uint) uses alloc:
@@ -131,9 +141,27 @@ pkg trust_try_assign(use v *View,st Stmt,e Expr,fresh,written bool) bool uses al
   v.put("/* trust */ ");view_place.bind_to(v,st.a,fresh,written);v.expr(tried.a)
  true
 
+// Inline !tag arms propagate any remaining errors. Only omit propagation
+// when the call declares every tag here and none could be an error alias.
+_exhaustive(use v *View,e Expr) bool:
+ with tree
+ di=view_names.declaration(v,exprs[e.a])
+ if di==NO: return false
+ f=fndecls[di]
+ if f.ea_n==0||f.es_n>0: return false
+ for m in imports: if m.kind==IK_ALL: return false
+ for i..f.ea_n:
+  tag=strs[f.ea_s+i]
+  for d in decls: if d.kind==DK_ERRALIAS&&d.name==tag: return false
+  for item in imp_items: if item.name==tag: return false
+  handled=false
+  for j..e.c: if tree.catch_has(carms[e.b+j],tag) {handled=true;break}
+  if !handled: return false
+ true
+
 _supported(use v *View,e Expr,start,count uint) bool:
  with tree
- if e.kind!=EK_CATCH||e.flag||e.c==0||exprs[e.a].kind!=EK_CALL: return false
+ if e.kind!=EK_CATCH||e.c==0||exprs[e.a].kind!=EK_CALL: return false
  wildcard=false
  for i..e.c:
   arm=carms[e.b+i]
@@ -158,7 +186,7 @@ _supported(use v *View,e Expr,start,count uint) bool:
    if name=="_": continue
    if name==go_err: return false
    for j..i: if strs[start+j]==name: return false
- wildcard
+ wildcard||_exhaustive(v,e)
 
 _next_arm(use v *View,at uint) uses alloc:
  if lang==GO&&at>seen+1 {v.put(" ");return}
@@ -182,36 +210,14 @@ _branch(use v *View,st Stmt,arm CatchArm) uses alloc:
 
 _render(use v *View,st Stmt,e Expr):
  with tree
- fresh=0
- for j..st.b:
-  name=strs[st.a+j]
-  if name=="_"||v.known(name): continue
-  duplicate=false
-  for k..j: if strs[st.a+k]==name {duplicate=true;break}
-  if !duplicate: fresh++
- if lang==JS&&fresh>0:
-  v.put("let ")
-  emitted=0
-  for j..st.b:
-   name=strs[st.a+j]
-   if name=="_"||v.known(name): continue
-   duplicate=false
-   for k..j: if strs[st.a+k]==name {duplicate=true;break}
-   if !duplicate {if emitted>0: v.put(", ");v.put(name);emitted++}
-  v.line(seen)
- for j..st.b:
-  name=strs[st.a+j]
-  if name=="_": continue
-  if v.known(name):
-   if lang==PY&&has_name(py_captures.as_slice(),name): py_nonlocals.push(name)
-  else: names.push(Binding{name=name ty=NO})
+ fresh=bind_targets(v,st.a,st.b)
  known_err=v.known(go_err)
  if lang==GO&&!known_err: names.push(Binding{name=go_err ty=NO})
  if lang!=GO:
   v.put("try");v.begin();v.line(seen)
  targets(v,st.a,st.b)
  if lang==GO:
-  v.put(", ");v.put(go_err);v.put(if fresh>0||!known_err: " := " else: " = ")
+  v.put(", ");v.put(go_err);v.put(if fresh||!known_err: " := " else: " = ")
  else: v.put(" = ")
  v.expr(e.a)
  if lang!=GO: v.end_block()

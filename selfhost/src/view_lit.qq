@@ -186,30 +186,55 @@ _params(use v *View,e Expr,inline_py bool=false,sig uint=NO,elem uint=NO,compara
   if comparator&&i<2 {v.put(p.name);v.put(" /* readonly */ *");v.ty(elem)}
   elif !inline_py&&p.ty!=NO: v.typed(p.name,p.ty)
   else {v.put(p.name);if lang==GO: v.put(" auto")}
-_value_arm(use v *View,st Stmt,stable bool) bool:
+pkg value_arm(use v *View,st Stmt,stable bool=false) bool:
  with tree
  if st.kind==SK_EXPR: return !stable||!reach.has_call(tree,st.a)
- if st.kind!=SK_IF: return false
- child=ifs[st.a]
- !child.has_bind&&_value_arms(v,child,stable)
-_value_arms(use v *View,b IfData,stable bool=false) bool:
+ st.kind==SK_IF&&value_arms(v,ifs[st.a],stable)
+pkg value_arms(use v *View,b IfData,stable bool=false) bool:
  with tree
  if b.has_bind||b.th_n!=1||b.eb_n!=1: return false
  yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
- if !_value_arm(v,yes,stable)||!_value_arm(v,no,stable)||stable&&reach.has_call(tree,b.cond): return false
+ if !value_arm(v,yes,stable)||!value_arm(v,no,stable)||stable&&reach.has_call(tree,b.cond): return false
  for i..b.el_n:
   alt=elifs[b.el_s+i]
   if alt.has_bind||alt.b_n!=1||stable&&reach.has_call(tree,alt.cond): return false
-  if !_value_arm(v,stmts[ids[alt.b_s]],stable): return false
+  if !value_arm(v,stmts[ids[alt.b_s]],stable): return false
  true
-pkg value_arms(use v *View,b IfData,stable bool=false) bool:
- _value_arms(v,b,stable)
 
-_value_expr(use v *View,st Stmt,expected uint=NO) uses alloc:
+pkg value_expr(use v *View,st Stmt,expected uint=NO) uses alloc:
  with tree
- if st.kind==SK_EXPR: v.expr(st.a,expected=expected)
- elif st.kind==SK_IF: inline_if(v,ifs[st.a],expected)
+ if st.kind==SK_EXPR:
+  wrap=lang!=GO&&exprs[st.a].kind in EK_IF,EK_MATCH,EK_LAMBDA
+  v.expr(st.a,if wrap: 1 else: 0,expected=expected)
+ elif st.kind==SK_IF:
+  if lang!=GO: v.put("(")
+  inline_if(v,ifs[st.a],expected)
+  if lang!=GO: v.put(")")
  else: v.raw=true
+
+// Keep the prefix inside the selected arm, even on the right of a short circuit.
+_arm(use v *View,start,count,expected uint) uses alloc:
+ with tree
+ last=stmts[ids[start+count-1]]
+ if count>1:
+  if lang!=GO: v.put("(")
+  for i..count-1:
+   st=stmts[ids[start+i]]
+   if st.kind==SK_ASSIGN&&st.b==AO_SET&&exprs[st.a].kind==EK_IDENT:
+    name=exprs[st.a].s
+    local=v.binding(name) else {raw=true;return}
+    // An enclosing initializer follows its operands in the expression arena.
+    if !local.has_initial||local.initial>=st.a||name in "_","self"||has_name(globals.as_slice(),name) {raw=true;return}
+    if py_lambda||has_name(py_captures.as_slice(),name)||!view_chain.go_simple(tree,st.c) {raw=true;return}
+    if lang==PY: v.put("(")
+    v.expr(st.a);v.put(if lang==PY: " := " else: " = ");v.expr(st.c)
+    if lang==PY: v.put(")")
+   elif st.kind==SK_EXPR&&exprs[st.a].kind==EK_CALL&&view_chain.go_simple(tree,st.a): v.expr(st.a)
+   else {raw=true;return}
+   v.put(if lang==GO: "; " else: ", ")
+ if lang==GO: v.put("return ")
+ value_expr(v,last,expected)
+ if count>1&&lang!=GO: v.put(if lang==PY: ")[-1]" else: ")")
 
 _bound_arm(use v *View,st Stmt) bool:
  with tree
@@ -219,7 +244,7 @@ _bound_arm(use v *View,st Stmt) bool:
  if b.th_n!=1||b.eb_n!=1||b.el_n>0: return false
  yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
  if b.has_bind: return _bound_arm(v,yes)&&_bound_arm(v,no)
- _value_arms(v,b)
+ value_arms(v,b)
 
 _bound_inline(use v *View,b IfData,expected uint) bool uses alloc:
  with tree
@@ -231,17 +256,18 @@ _bound_inline(use v *View,b IfData,expected uint) bool uses alloc:
   tmp=if v.available("qq_opt"): "qq_opt" else: "qq_opt_"
   if lang==PY:
    v.put("(lambda ");v.put(tmp);v.put(": ");v.put(tmp);v.put(" if ");v.put(tmp);v.put(" is not None else ")
-   _value_expr(v,no,expected);v.put(")(");v.expr(b.cond);v.put(")")
+   saved=py_lambda;py_lambda=true;value_expr(v,no,expected);py_lambda=saved
+   v.put(")(");v.expr(b.cond);v.put(")")
   else:
    v.put("func() auto { ");v.put(tmp);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(tmp);v.put(" != nil { return ");v.put(tmp);v.put(" }; return ")
-   _value_expr(v,no,expected);v.put(" }()")
+   value_expr(v,no,expected);v.put(" }()")
   return true
  if lang==PY:
-  v.put("(");_value_expr(v,yes,expected);v.put(" if (");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put(") is not None else ");_value_expr(v,no,expected);v.put(")")
+  v.put("(");value_expr(v,yes,expected);v.put(" if (");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put(") is not None else ");value_expr(v,no,expected);v.put(")")
  elif lang==JS:
-  v.put("(() => { const ");v.put(b.bind);v.put(" = ");v.expr(b.cond);v.put("; if (");v.put(b.bind);v.put(" !== null) { return ");_value_expr(v,yes,expected);v.put(" } return ");_value_expr(v,no,expected);v.put(" })()")
+  v.put("(() => { const ");v.put(b.bind);v.put(" = ");v.expr(b.cond);v.put("; if (");v.put(b.bind);v.put(" !== null) { return ");value_expr(v,yes,expected);v.put(" } return ");value_expr(v,no,expected);v.put(" })()")
  else:
-  v.put("func() auto { ");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(b.bind);v.put(" != nil { return ");_value_expr(v,yes,expected);v.put(" }; return ");_value_expr(v,no,expected);v.put(" }()")
+  v.put("func() auto { ");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(b.bind);v.put(" != nil { return ");value_expr(v,yes,expected);v.put(" }; return ");value_expr(v,no,expected);v.put(" }()")
  true
 
 pkg inline_if(use v *View,b IfData,expected uint=NO) uses alloc:
@@ -257,23 +283,29 @@ pkg inline_if(use v *View,b IfData,expected uint=NO) uses alloc:
    v.put("require_some(");v.expr(b.cond);v.put(", ");v.put(alt.s);v.put(")");return
   if alt.kind==SK_RETURN&&alt.a==NO {v.put("unwrap_or_return(");v.expr(b.cond);v.put(")");return}
  if b.has_bind&&_bound_inline(v,b,expected): return
- if !_value_arms(v,b) {v.raw=true;return}
- no=stmts[ids[b.eb_s]]
+ predicate=false
+ if b.th_n>1||b.eb_n>1:
+  if b.has_bind||b.th_n==0||b.eb_n==0||b.el_n>0||!view_chain.go_simple(tree,b.cond) {raw=true;return}
+  for end in [b.th_s+b.th_n,b.eb_s+b.eb_n]:
+   last=stmts[ids[end-1]]
+   if last.kind!=SK_EXPR||!view_chain.go_simple(tree,last.a) {raw=true;return}
+   if view_go.predicate(exprs[last.a]): predicate=true
+ elif !value_arms(v,b) {raw=true;return}
  cond=b.cond;body=b.th_s
  if v.lang==PY&&view_py.extremum(v,b): return
  if v.lang==GO&&view_go.choose(v,b): return
- if v.lang==GO: v.put("func() auto { ")
+ if v.lang==GO: v.put(if predicate: "func() bool { " else: "func() auto { ")
  if v.lang==PY: v.hint(view_layout.CONDITION)
  for i..b.el_n+1:
   if i>0:
    part=elifs[b.el_s+i-1]
    cond=part.cond;body=part.b_s
-  yes=stmts[ids[body]]
   if v.lang==PY:
-   _value_expr(v,yes,expected);v.hint(view_layout.LOGIC);v.put(" if ");v.expr(cond,1);v.hint(view_layout.LOGIC);v.put(" else ")
-  elif v.lang==JS {v.expr(cond,1);v.put(" ? ");_value_expr(v,yes,expected);v.put(" : ")}
-  else {v.put("if ");v.expr(cond);v.put(" { return ");_value_expr(v,yes,expected);v.put(" }; ")}
- if v.lang==GO {v.put("return ");_value_expr(v,no,expected);v.put(" }()")} else: _value_expr(v,no,expected)
+   _arm(v,body,b.th_n,expected);v.hint(view_layout.LOGIC);v.put(" if ");v.expr(cond,1);v.hint(view_layout.LOGIC);v.put(" else ")
+  elif v.lang==JS {v.expr(cond,1);v.put(" ? ");_arm(v,body,b.th_n,expected);v.put(" : ")}
+  else {v.put("if ");v.expr(cond);v.put(" { ");_arm(v,body,b.th_n,expected);v.put(" }; ")}
+ _arm(v,b.eb_s,b.eb_n,expected)
+ if v.lang==GO: v.put(" }()")
  if v.lang==PY: v.hint(view_layout.END)
 
 // A callback has its own infallible return context, even inside a fallible function.
@@ -391,7 +423,7 @@ selector(use v *View,id uint,e Expr,outer uint) uses alloc:
  if lang==GO&&!view_go.lambda_result(v,e): v.put("auto")
  if lang==GO: v.put(" { return ")
  was_test=in_test;in_test=false
- v.expr(st.a,if lang==JS: 1 else: 0);names.truncate(mark);in_test=was_test
+ v.closure_expr(st.a,if lang==JS: 1 else: 0);names.truncate(mark);in_test=was_test
  if lang==GO: v.put(" }")
  if outer>0: v.put(")")
 

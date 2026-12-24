@@ -286,7 +286,10 @@ _emit_for_range(g *RGen, st Stmt, si StmtInfo):
   if bl != NO && bl != lid && g.loc_reg[bl] != 0 && g.sm.einfo[st.b].ty == T_U64 && drop_plan.expr_acts(g.sm, st.b).1 == 0 && !rv64_opt_mut(g.sm, bl, st, g.release):
    rb = g.loc_reg[bl]
   else { bslot = alloc_tmp(g, 8, 8); rv64_expr.emit_coerce(g, st.b, T_U64, 0); st_w_fp(g, A0, bslot) }
- if st.flag:
+ // A pinned index cannot escape. Use the exclusive backedge when end + 1 fits.
+ simple = st.filter == NO && (g.release || st.f == 0)
+ if st.flag && simple && ri != 0 && cb.ok && cb.v != ~0: cb.v++
+ elif st.flag:
   ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
   br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
   j_end = g.a.b_fwd(BR_LTU, br, ir); body = g.a.loop_top()
@@ -296,7 +299,7 @@ _emit_for_range(g *RGen, st Stmt, si StmtInfo):
   j_done = g.a.b_fwd(BR_GEU, ir2, br2)
   g.a.addi(ir2, ir2, 1); if ri == 0: st_loc_from(g, ir2, lid, T_U64)
   g.a.j_pos(body); g.a.patch_j_here(j_end); g.a.patch_j_here(j_done); pop_loop(g); return
- if st.filter == NO && (g.release || st.f == 0):
+ if simple:
   ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
   br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
   j_end = g.a.b_fwd(BR_GEU, ir, br); push_loop(g); body = g.a.loop_top()

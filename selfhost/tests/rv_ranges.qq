@@ -1,0 +1,24 @@
+import ast; import lex; import prs; import chk; import rv64_gen
+
+_emit_range(src str, code *str.Buf) uses alloc mem:
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="range.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"range",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ use out=rv64_gen.emit_raw_ex(&sm,0,true,false)
+ assert(out.ok)
+ code.push(out.data.as_str())
+
+_check_ranges(end, next str, same bool) uses alloc mem:
+ use a=f"sum(lo uint) uint:\n s=0\n for i in lo..={end}: s+=i\n s"
+ use b=f"sum(lo uint) uint:\n s=0\n for i in lo..{next}: s+=i\n s"
+ use inclusive=str.buf_new(); use exclusive=str.buf_new()
+ _emit_range(a.as_str(),&inclusive); _emit_range(b.as_str(),&exclusive)
+ assert((inclusive.as_str()==exclusive.as_str())==same)
+
+test "RV64 folds constant inclusive range ends only when the successor fits":
+ _check_ranges("0xffffffff","0x100000000",true)
+ _check_ranges("0xfffffffffffffffe","0xffffffffffffffff",true)
+ _check_ranges("0xffffffffffffffff","0",false)

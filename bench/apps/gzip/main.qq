@@ -1,4 +1,5 @@
-/// Compresses a file as concatenated gzip members with a bounded input buffer.
+/// Compresses a file into concatenated gzip members with a bounded input buffer.
+/// Rejects canonical input aliases and publishes output atomically.
 /// Each member is at most 65,535 input bytes and uses the requested qq profile.
 
 import std/fs
@@ -14,7 +15,13 @@ main() int uses io alloc:
   io.eprintln("usage: qq-gzip INPUT OUTPUT")
   return 2
  src=fs.open(os.argv(1)) !open: { io.eprintln("qq-gzip: cannot open input"); return 1 }
- dst=fs.create(os.argv(2)) !open: { src.close(); io.eprintln("qq-gzip: cannot create output"); return 1 }
+ src_path=fs.real_path(os.argv(1)) !io: { src.close(); io.eprintln("qq-gzip: cannot resolve input path"); return 1 }
+ same=false
+ if fs.path_kind(os.argv(2))!=fs.PK_MISSING:
+  dst_path=fs.real_path(os.argv(2)) !io: { src.close(); io.eprintln("qq-gzip: cannot resolve output path"); return 1 }
+  same=src_path.as_str()==dst_path.as_str()
+ if same: { src.close(); io.eprintln("qq-gzip: output aliases input"); return 1 }
+ dst=fs.atomic_file(os.argv(2),0o644) !open|io: { src.close(); io.eprintln("qq-gzip: cannot create output"); return 1 }
  use buf=vec.zeros<byte>(_CHUNK); total=0
  while true:
   n=src.read_into(buf.as_slice()) !read: { src.close(); dst.close(); io.eprintln("qq-gzip: read failed"); return 1 }
@@ -26,5 +33,6 @@ main() int uses io alloc:
   empty=gzip.compress_level(buf.as_slice()[..0],6)
   dst.write_all(empty.as_str()) !write: { empty.close(); src.close(); dst.close(); io.eprintln("qq-gzip: write failed"); return 1 }
   empty.close()
+ dst.commit() !write|io: { src.close(); dst.close(); io.eprintln("qq-gzip: cannot publish output"); return 1 }
  src.close(); dst.close()
  0

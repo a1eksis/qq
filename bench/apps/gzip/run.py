@@ -120,6 +120,8 @@ def main() -> int:
         expected_sha = digest_file(corpus)
         expected_size = corpus.stat().st_size
         child_env = {"PATH": os.environ.get("PATH", os.defpath), "QQ_STD": str(ROOT / "std")}
+        if os.environ.get("CARGO_TARGET_DIR"):
+            child_env["CARGO_TARGET_DIR"] = os.environ["CARGO_TARGET_DIR"]
         build = subprocess.run([str(qq), "build", "--release", "-O3", "-t", args.target, "-o", str(binary), str(APP)], capture_output=True, text=True, env=child_env)
         if build.returncode:
             raise RuntimeError(f"qq build failed: {build.stderr or build.stdout}")

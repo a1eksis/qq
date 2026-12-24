@@ -163,7 +163,7 @@ _emit_stored(s str,pos0,cend,bfinal,blk_start,bb,bn uint,out *str.Buf) (uint,uin
  out.push(sh[..sl] as str); out.push(s[pos0..cend])
  (bb,bn)
 
-_encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf []byte,out *str.Buf,bb0,bn0 uint) (uint,uint) uses alloc:
+_encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf []byte,out *str.Buf,bb0,bn0,chain_limit uint) (uint,uint) uses alloc:
  sn=s.len
  if mask>=head.len||pmask>=prev.len||cend>sn||pos0>cend||wbuf.len<4096: return (bb0,bn0)
  wp=0; bb=bb0; bn=bn0
@@ -191,7 +191,7 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
       c4^=j
       le=if c4!=0: 4+(ctz(c4)>>3) else: _match_len(s,c0,pos,mlim)
      else: le=_match_len(s,c0,pos,mlim)
-     mc=if miss>=32: 1 elif miss>=8: 4 else: _MAX_CHAIN
+     mc=if miss>=32: 1 elif miss>=8: (if chain_limit>4: 4 else: chain_limit) else: chain_limit
      pi=c0&pmask; v1=prev[pi] as uint
      if le>=32||le>=mlim||mc<=1||v1==0||idx-v1>_WSIZE: res=(le<<16)|(pos-c0)
      else:
@@ -203,7 +203,7 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
     elif miss<32:
      pi=c0&pmask; v1=prev[pi] as uint
      if v1!=0&&idx-v1<=_WSIZE:
-      mc=if miss>=8: 4 else: _MAX_CHAIN; mlim=cend-pos; if mlim>258: mlim=258
+      mc=if miss>=8: (if chain_limit>4: 4 else: chain_limit) else: chain_limit; mlim=cend-pos; if mlim>258: mlim=258
       res=_find_chain(s,pos,prev,(v1<<32)|cur4,(mlim<<48)|((mc-1)<<32)|(3<<16))
   pi=pos&pmask; prev[pi]=v as u32; head[h]=idx as u32
   if res!=0:
@@ -295,7 +295,7 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
  (bb,bn)
 
 /// Appends a raw RFC 1951 DEFLATE stream for `src` onto `out`.
-_deflate_fixed_into(src str,out *str.Buf) uses alloc:
+_deflate_fixed_into(src str,out *str.Buf,chain_limit uint) uses alloc:
  n=src.len
  if n<5:
   w byte[8]; wl=0; bb=3; bn=3
@@ -324,13 +324,14 @@ _deflate_fixed_into(src str,out *str.Buf) uses alloc:
    for hi..head.len: head[hi]=0
    base=chunk_start; s=src[base..]
   out.reserve(chunk_len+(chunk_len>>3)+32)
-  bb,bn=_encode_chunk(s,chunk_start-base,chunk_end-base,bfinal,head,prev,mask,pmask,wbuf[..],out,bb,bn)
+  bb,bn=_encode_chunk(s,chunk_start-base,chunk_end-base,bfinal,head,prev,mask,pmask,wbuf[..],out,bb,bn,chain_limit)
   chunk_start=chunk_end
  if bn>0: out.push_byte((bb&0xff) as byte)
 
 /// Appends the smaller fixed-Huffman or dynamic-Huffman encoding at level 1, 6, or 9.
 deflate_level_into(src str,out *str.Buf,level uint) uses alloc:
- use fixed=str.buf_new(); _deflate_fixed_into(src,&fixed)
+ chain=if level<=1: 4 elif level>=9: 128 else: 32
+ use fixed=str.buf_new(); _deflate_fixed_into(src,&fixed,chain)
  n=src.len
  if n>_CHUNK: { out.push(fixed.as_str()); return }
  if n>=8192:
@@ -419,7 +420,7 @@ Encoder._block(dst *str.Buf,last bool) uses alloc:
    h=((bytes.read_u32_le(s,pos)*2654435761)>>(32-_HBITS))&(_HSIZE-1)
    prev[pos]=head[h]; head[h]=(pos+1) as u32; pos+=43
   dst.reserve(n+(n>>3)+32)
-  bb,bn=_encode_chunk(s,start,s.len,last as uint,head.as_slice(),prev.as_slice(),_HSIZE-1,_WSIZE-1,wbuf[..],dst,_bits,_nbits)
+  bb,bn=_encode_chunk(s,start,s.len,last as uint,head.as_slice(),prev.as_slice(),_HSIZE-1,_WSIZE-1,wbuf[..],dst,_bits,_nbits,_MAX_CHAIN)
   _bits=bb; _nbits=bn
   if last&&bn>0: dst.push_byte(bb as byte)
  if last: _pending.clear()
@@ -469,7 +470,7 @@ test "dynamic Huffman is selected when skewed literals repay its header":
  for _..8192:
   x^=x<<13; x^=x>>7; x^=x<<17
   data.push_byte(if x%10<8: 65 else: (66+(x%63)) as byte)
- s=data.as_str(); fixed=str.buf_new(); _deflate_fixed_into(s,&fixed); dyn=dynamic.deflate(s); picked=deflate_str(s)
+ s=data.as_str(); fixed=str.buf_new(); _deflate_fixed_into(s,&fixed,32); dyn=dynamic.deflate(s); picked=deflate_str(s)
  assert(dyn.len<fixed.len&&picked.as_str()==dyn.as_str()&&(picked[0]&7)==5)
 
 test "incremental gzip drains a block before finish and resets":

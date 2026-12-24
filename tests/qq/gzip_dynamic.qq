@@ -2,6 +2,35 @@ import std/gzip
 import std/gzip_enc as enc
 import std/str
 
+// Balanced bytes avoid the dynamic shortcut while the repeated block prevents stored fallback.
+// The 29-byte candidate fits level 6's budget. Level 9 reaches an older 30-byte candidate.
+// The short final tail keeps the probe below adaptive-search reduction.
+_profile_chunk() str.Buf uses alloc:
+ n=65535; raw=str.buf_with_cap(n); x=0x9e3779b97f4a7c15; base byte[256]
+ for i..256: base[i]=i as byte
+ for i..255:
+  x^=x<<13; x^=x>>7; x^=x<<17; j=i+(x%(256-i))
+  t=base[i]; base[i]=base[j]; base[j]=t
+ for i..40000: raw.push_byte(base[i&255])
+ prefix byte[200]
+ for i..200: prefix[i]=base[i]
+ raw.push(prefix[..] as str)
+ for rec..200:
+  m=if rec==130: 30 elif rec==170: 29 else: 20
+  record_len=if rec==130||rec==170: 32 else: 24
+  start=raw.len; raw.push(prefix[..m] as str); raw.push_byte((255-m) as byte)
+  while raw.len<start+record_len:
+   x^=x<<13; x^=x>>7; x^=x<<17; raw.push_byte((x&0xff) as byte)
+ raw.push(prefix[..] as str)
+ while raw.len<n: { x^=x<<13; x^=x>>7; x^=x<<17; raw.push_byte((x&0xff) as byte) }
+ raw
+
+_profile_input(n uint) str.Buf uses alloc:
+ raw=str.buf_with_cap(n)
+ for _..(n/65535):
+  chunk=_profile_chunk(); raw.push(chunk.as_str()); chunk.close()
+ raw
+
 test "dynamic Huffman level profiles pass the independent decoder":
  skew=str.buf_with_cap(8192); x=0x9e3779b97f4a7c15
  for _..8192:
@@ -21,3 +50,26 @@ test "dynamic one-shot and streaming gzip both accept multi-block inputs":
  one=enc.compress_str(raw.as_str()); u1=gzip.decompress_str(one.as_str(),raw.len)?; assert(u1.as_str()==raw.as_str())
  e=enc.encoder(); dst=str.buf_new(); e.write(raw.as_str()[..65535],&dst); e.write(raw.as_str()[65535..],&dst); e.finish(&dst)
  stream=gzip.decompress_str(dst.as_str(),raw.len)?; assert(stream.as_str()==raw.as_str())
+
+_assert_level_profiles(data str)!baddeflate|bomb:
+ use a=enc.deflate_str_level(data,1); use b=enc.deflate_str_level(data,6); use c=enc.deflate_str_level(data,9)
+ use ua=gzip.inflate_str(a.as_str(),data.len)?; use ub=gzip.inflate_str(b.as_str(),data.len)?; use uc=gzip.inflate_str(c.as_str(),data.len)?
+ assert((a[0]&6)==2&&(b[0]&6)==2&&(c[0]&6)==2)
+ assert(ua.as_str()==data&&ub.as_str()==data&&uc.as_str()==data)
+ assert(a.as_str()!=b.as_str())
+ assert(b.as_str()!=c.as_str())
+
+_high_entropy(data str) bool:
+ freq uint[256]; distinct=0; peak=0
+ for i..data.len:
+  b=data[i] as uint
+  if freq[b]==0: distinct++
+  freq[b]++
+  if freq[b]>peak: peak=freq[b]
+ distinct>200&&peak*128<data.len
+
+test "level profiles affect high-entropy fallback input":
+ use data=_profile_input(65535); assert(_high_entropy(data.as_str())); _assert_level_profiles(data.as_str())?
+
+test "level profiles affect inputs above the fixed chunk size":
+ use data=_profile_input(131070); _assert_level_profiles(data.as_str())?

@@ -189,6 +189,11 @@ borrow_pair(p ViewPair) uint uses alloc:
  s=p.left.as_str()
  p.right+=1
  s.len+p.right
+struct BufPair: left,right str.Buf
+borrow_buf_pair(p BufPair) uint uses alloc:
+ s=p.left.as_str()
+ p.right.push("!")
+ s.len+p.right.len
 field_return() uses state:
  defer mark(6)
  v=pick(Box<Item>{0,Item{3}},Box<Item>{1,Item{4}},true) else { assert(false); return }
@@ -197,6 +202,10 @@ field_borrow() uses alloc state:
  defer mark(6)
  p=ViewPair{str.repeat("a",4),2}
  mark(borrow_pair(p))
+field_buf_borrow() uses alloc state:
+ defer mark(6)
+ p=BufPair{str.buf_from("abc"),str.buf_from("xy")}
+ mark(borrow_buf_pair(p))
 struct Bundle: first Item,second ?Item
 transfer(x Box<Bundle>,ok bool) Bundle!stop uses state:
  defer mark(6)
@@ -224,6 +233,7 @@ def field_program():
     source = PRELUDE + FIELD_CASES + """main() uses io alloc state:
  field_return(); dump()
  field_borrow(); dump()
+ field_buf_borrow(); dump()
  bundle(true); dump()
  bundle(false); dump()
  a,b=split_fields(); dump()
@@ -232,6 +242,7 @@ def field_program():
     rows = [
         ("field return", "4336"),
         ("intra-struct field borrow", "76"),
+        ("intra-struct sibling buffer borrow", "66"),
         # The defer runs first. Success transfers both children to the caller,
         # while failure closes them in reverse order before the catch.
         ("owning field transferred", "6732"),
@@ -560,6 +571,13 @@ def main():
         if name not in targets:
             parser.error(f"unknown target {name!r}")
 
+    field_source, field_rows = field_program()
+    field_output = [
+        value
+        for _, events in field_rows
+        for value in (str(int(events)), str(len(events)))
+    ]
+
     suites = (
         ("tuple", program),
         ("fields", field_program),
@@ -593,9 +611,10 @@ def main():
             suite_inputs.append((suite, src, rows))
 
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            strict_cases = [*ownership_map_uninit.strict_cases(), *interp_builtins.strict_cases(),
+                            ("fields", field_source, field_output, None)]
             strict = [(case[0], pool.submit(strict_check, qq_bin, Path(tmp), *case))
-                      for cases in (ownership_map_uninit.strict_cases(), interp_builtins.strict_cases())
-                      for case in cases]
+                      for case in strict_cases]
             task_futs = [
                 (suite, name, rows, pool.submit(run, qq_bin, qqc_bin, targets[name], src))
                 for suite, src, rows in suite_inputs

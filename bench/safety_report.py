@@ -9,6 +9,7 @@ from pathlib import Path
 
 from query_session import ROOT, same, session
 
+UNRESOLVED = ("root_unresolved_obligations", "std_unresolved_obligations", "dependency_unresolved_obligations")
 OWNER = """struct Handle: n uint, text str
 Handle.close(): n=0
 f():
@@ -68,13 +69,14 @@ def check(qq, seed, cwd):
         assert data["ok"] == (code == 0), data
         if seed:
             old = run("safety", "--json", exe=seed, code=code)
-            fields = ("root_extern", "root_unresolved_obligations", "std_unresolved_obligations",
-                      "dependency_unresolved_obligations")
-            assert old == {k: v for k, v in data.items() if k not in fields}, data
+            # qqc delegates to bin/qq, which may predate all four source counters.
+            fields = ("root_extern", *UNRESOLVED)
+            assert old == data or old == {k: v for k, v in data.items() if k not in fields}, (old, data)
         if data.get("unchecked_operations") is None:
             assert code == 1 and data["errors"]
             if "unchecked_operations" in data:
                 assert data["reachable_trust_count"] is None and data["reachable_extern_count"] is None, data
+                assert all(data[k] is None for k in ("unresolved_obligations", *UNRESOLVED)), data
             return data
         audit = run("audit", "--summary", "--json")
         verify = run("verify", "--brief", "--json", code=code)
@@ -84,8 +86,7 @@ def check(qq, seed, cwd):
         for key in ("proved", "disproved", "assumed"):
             assert data[key] == verify[key], (key, data, verify)
         assert data["unresolved_obligations"] == verify["unknown"]
-        assert sum(data[k] for k in ("root_unresolved_obligations", "std_unresolved_obligations",
-                                     "dependency_unresolved_obligations")) == data["unresolved_obligations"], data
+        assert sum(data[k] for k in UNRESOLVED) == data["unresolved_obligations"], data
         parts = ("mem_calls", "raw_pointer_ops", "mem_casts")
         assert data["unchecked_operations"] == sum(data[k] for k in parts)
         assert data["possible_leaks"] == len(data.get("warnings", []))
@@ -132,8 +133,6 @@ close_lock(s *par.SharedLock<uint>) uses alloc sync: s.close()
     assert d["root_uses_mem"] == 0, d
     assert "mem.Uninit.take_live" not in {row["fn"] for row in d["reachable_trust_sites"]}, d
     d = report(MEM)
-    assert sum(d[k] for k in ("root_unresolved_obligations", "std_unresolved_obligations",
-                              "dependency_unresolved_obligations")) == d["unresolved_obligations"], d
     assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"], d["uses_state"]) == (2, 1, 2, 2)
     assert (d["root_unsafe_blocks"], d["root_uses_mem"], d["root_uses_state"]) == (2, 2, 2), d
     assert (d["mem_calls"], d["raw_pointer_ops"], d["mem_casts"], d["global_accesses"]) == (3, 5, 1, 2), d
@@ -263,16 +262,19 @@ main() uses alloc sync panic:
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
     assert "vec.oom" in sites and not ({"vec._oom", "str._oom", "sync._oom", "map_hash.oom"} & sites), sites
     assert d["root_uses_mem"] == 0, d
-    d = report("""import std/vec
+    # Only elements with a close method need the per-element drop helper.
+    vector = """import std/vec
 struct Drop: n uint
 Drop.close(): n=0
 main() uses alloc:
  v=vec.new<Drop>()
  v.push(Drop{1})
  v.close()
-""")
-    v_fns = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert {"vec.Vec._drop_at", "vec.Vec.close"} <= v_fns and "vec.Vec._elem_ptr" not in v_fns, v_fns
+"""
+    owning = {r["fn"] for r in report(vector)["reachable_trust_sites"]}
+    plain = {r["fn"] for r in report(vector.replace("Drop.close(): n=0", ""))["reachable_trust_sites"]}
+    assert "vec.Vec.close" in owning and "vec.Vec._elem_ptr" not in owning, owning
+    assert owning - plain == {"vec._drop_raw"}, (owning, plain)
     # Only the table lookup and the initialized key read need trust for scalar keys.
     d = report("import std/map\nhas(m *map.Map<uint,uint>) bool: m.has(7)\n")
     assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
@@ -290,12 +292,16 @@ main() uses alloc:
     s_fns = {r["fn"] for r in d["reachable_trust_sites"]}
     assert {"sync.mutex", "sync.Mutex.lock", "sync.Mutex.unlock", "sync.Mutex.close"} <= s_fns, s_fns
     assert not ({"sync.chan", "sync.pool_new", "sync.par_for"} & s_fns), s_fns
-    # Live shared values need only synchronization and guard cleanup for scalar access.
-    d = report("import std/par\nview(s const *par.Shared<uint>,v *par.SharedLock<uint>) uint uses sync panic:\n"
-               " v.set(*s.as_ref())\n value=v.get()\n g=v.lock()\n value+*g.as_mut()\n")
+    # Reading a shared value does not touch the condition variable.
+    d = report("import std/par\nview(s const *par.Shared<uint>,v *par.SharedLock<uint>) uint uses sync:\n"
+               " value=v.get()\n g=v.lock()\n value+*g.as_mut()+*s.as_ref()\n")
     locks = {"sync.Mutex.lock", "sync.Mutex.unlock"}
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
     assert locks <= sites <= locks | {"par.LockGuard.close"}, sites
+    # Writers wake existing waiters without allocating a condition variable.
+    d = report("import std/par\nset(v *par.SharedLock<uint>) uses sync: v.set(7)\n")
+    sites = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert sites == locks | {"sync.Cond.wake_all_if_live", "sync._aload"}, sites
     # Public Shared/OneShot callers keep `mem` private while initialized values use the live helper.
     d = report('import std/par\nmain() uses alloc sync panic:\n'
                ' s=par.shared(1); _=s.take_last()\n t=par.shared(2); t.close()\n'

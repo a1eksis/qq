@@ -3,12 +3,10 @@
 
 Modes:
   --build --qq <path> --out <dir>
-      Cross-compiles direct native binaries (zero clang/ld) into:
-        <dir>/win-x64/   (x86_64-windows PE32+: hello, ui_demo, sqrt_check, sync_threads, trap_oob)
-        <dir>/linux-x64/ (x86_64-linux ELF64:   hello, ui_demo, sqrt_check, sync_threads, trap_oob)
-        <dir>/linux-a64/ (aarch64-linux ELF64:  hello, ui_demo, sqrt_check, sync_threads, trap_oob)
-      All three direct OS targets build and verify `sync_threads` (native OS
-      threads, mutexes, condvars, channels, and `std/par`).
+      Cross-compiles hello, ui_demo, sqrt_check, sync_threads, trap_oob and
+      backend_interactions into win-x64, linux-x64 and linux-a64 directories.
+      The sync_threads program exercises native OS threads, mutexes, condvars,
+      channels and std/par.
       Validates non-empty outputs and runs bench/validate_bins.py when objdump+file exist.
 
   --verify-windows --dir <dir>
@@ -32,6 +30,7 @@ import ctypes
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -303,13 +302,14 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
             ("sqrt_check", sqrt_src),
             ("sync_threads", sync_src),
             ("trap_oob", trap_src),
+            ("backend_interactions", ROOT / "tests/qq/backend_interactions.qq"),
         ]
 
         build_jobs: list[tuple[str, str, Path, list[str], Path, list[Path]]] = []
         for target, subdir, ext, collector in specs:
             for name, src in programs:
                 out_bin = subdir / f"{name}{ext}"
-                cmd = [str(qq), "build", "-t", target, "--release", str(src), "-o", str(out_bin)]
+                cmd = [str(qq), "build", "-t", target, "--release", "--verify-output", str(src), "-o", str(out_bin)]
                 build_jobs.append((target, name, out_bin, cmd, src, collector))
 
         def _do_build(item: tuple[str, str, Path, list[str], Path, list[Path]]):
@@ -409,39 +409,27 @@ def _verify_native_dir(bin_dir: Path, *, ext: str, label: str) -> int:
             )
         return r
 
-    # 1. hello
-    r_hello = exec_bin("hello")
-    assert "hello from qq" in r_hello.stdout, f"{label}/hello: unexpected stdout={r_hello.stdout!r}"
-    print(f"  PASS  {label}/hello: {r_hello.stdout.strip()!r}")
+    def check_stdout(name: str, expected: str, timeout: float = 30.0) -> None:
+        got = exec_bin(name, timeout=timeout).stdout
+        if got != expected:
+            raise AssertionError(f"{label}/{name}: got stdout={got!r}, expected {expected!r}")
+        print(f"  PASS  {label}/{name}: {got.strip()!r}")
 
-    # 2. ui_demo
-    r_ui = exec_bin("ui_demo", timeout=45.0)
-    assert "crc=0x4ca56efd" in r_ui.stdout, f"{label}/ui_demo: missing crc=0x4ca56efd in {r_ui.stdout!r}"
-    print(f"  PASS  {label}/ui_demo: {r_ui.stdout.strip()}")
+    check_stdout("hello", "hello from qq\n")
+    # The UI timings vary. Check the complete CRC field.
+    ui = exec_bin("ui_demo", timeout=45.0).stdout
+    if "crc=0x4ca56efd" not in ui.split():
+        raise AssertionError(f"{label}/ui_demo: missing crc=0x4ca56efd in {ui!r}")
+    print(f"  PASS  {label}/ui_demo: {ui.strip()}")
+    check_stdout("sqrt_check", "\n".join(EXPECTED_SQRT_BITS) + "\n")
+    check_stdout("sync_threads", "SYNC_THREADS_OK\n", timeout=45.0)
 
-    # 3. sqrt_check
-    r_sqrt = exec_bin("sqrt_check")
-    got_bits = [ln.strip() for ln in r_sqrt.stdout.splitlines() if ln.strip()]
-    assert got_bits == EXPECTED_SQRT_BITS, (
-        f"{label}/sqrt_check: IEEE-754 bit mismatch:\n  got ={got_bits}\n  want={EXPECTED_SQRT_BITS}"
-    )
-    print(f"  PASS  {label}/sqrt_check: exact 5/5 IEEE-754 bits matched")
-
-    # 4. sync_threads
-    r_sync = exec_bin("sync_threads", timeout=45.0)
-    assert "SYNC_THREADS_OK" in r_sync.stdout, (
-        f"{label}/sync_threads: missing SYNC_THREADS_OK in {r_sync.stdout!r}"
-    )
-    print(f"  PASS  {label}/sync_threads: SYNC_THREADS_OK")
-
-    # 5. trap_oob
-    r_trap = exec_bin("trap_oob", expect_zero=False, timeout=15.0)
-    assert r_trap.returncode != 0, f"{label}/trap_oob: expected non-zero trap exit, got rc=0"
-    combined = (r_trap.stderr + "\n" + r_trap.stdout).strip()
-    assert "qq trap" in combined.lower(), (
-        f"{label}/trap_oob: non-zero rc={r_trap.returncode} without qq trap message: {combined!r}"
-    )
-    print(f"  PASS  {label}/trap_oob: clean trap exit rc={r_trap.returncode} ({combined.splitlines()[0]})")
+    trap = exec_bin("trap_oob", expect_zero=False, timeout=15.0)
+    combined = (trap.stderr + "\n" + trap.stdout).strip()
+    if trap.returncode <= 0 or not re.fullmatch(r"qq trap (?:0x)?0*5", combined, re.IGNORECASE):
+        raise AssertionError(f"{label}/trap_oob: expected bounds trap 5, got rc={trap.returncode} {combined!r}")
+    print(f"  PASS  {label}/trap_oob: {combined}")
+    check_stdout("backend_interactions", "backend-interactions:ok\n")
 
     print(f"OK: all {label} native execution checks passed!")
     return 0

@@ -91,6 +91,10 @@ impl Checker<'_> {
         }
         let Expr::Call { args, .. } = a.get_expr(id).0 else { return !may_exit(a, id) };
         use RuntimeFn as R;
+        if let Some(ExprRes::Builtin(Builtin::Cast(_))) = self.expr_res.get(&id)
+            && let [arg] = args.as_slice() && self.number(id) && self.number(arg.value) {
+            return self.scalar_read(a, sum, arg.value);
+        }
         if let Some(ExprRes::Builtin(Builtin::Rt(R::Crc32U8 | R::Crc32U32 | R::Crc32U64 | R::Popcnt
             | R::Clz | R::Ctz | R::Bswap32 | R::Bswap64 | R::Umulh))) = self.expr_res.get(&id) {
             return args.iter().all(|x| self.scalar_read(a, sum, x.value));
@@ -109,5 +113,29 @@ impl Checker<'_> {
             return f.recv_enum.is_none() && self.scanner_call(a, sum, id, func, args);
         }
         self.storage_view(a, sum, id).is_some()
+    }
+
+    fn scalar_target(&self, a: &Arena, sum: &SafetySummaries, id: ExprId) -> bool {
+        if !self.is_ty(id, |t| !matches!(t, Ty::Error)) || sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
+        if matches!(self.expr_res.get(&id), Some(ExprRes::Local(n)) if n != "self") { return true; }
+        self.number(id) && self.direct_self_slot(a, id).is_some()
+    }
+
+    pub(super) fn scalar_block(&self, a: &Arena, sum: &SafetySummaries, body: &[StmtId]) -> bool {
+        let read = |e| self.scalar_read(a, sum, e);
+        let block = |b: &[StmtId]| self.scalar_block(a, sum, b);
+        body.iter().all(|&s| match a.get_stmt(s).0 {
+            Stmt::Assign { target, value, .. } => self.scalar_target(a, sum, *target) && read(*value),
+            Stmt::IncDec { target, .. } => self.scalar_target(a, sum, *target),
+            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::DeclVar { value: Some(e), .. } => read(*e),
+            Stmt::Guard { cond, action } => read(*cond) && !matches!(action, GuardAction::Return(Some(e)) if !read(*e)),
+            Stmt::If { cond_bind: None, cond, then_body, elifs, else_body } => read(*cond) && block(then_body)
+                && elifs.iter().all(|(n, c, b)| n.is_none() && read(*c) && block(b)) && block(else_body),
+            Stmt::While { bind: None, cond, invs, body } => invs.is_empty() && read(*cond) && block(body),
+            Stmt::ForRange { start, end, filter, invs, body, .. } =>
+                invs.is_empty() && read(*start) && read(*end) && filter.is_none_or(read) && block(body),
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Fail(_) => true,
+            _ => false,
+        })
     }
 }

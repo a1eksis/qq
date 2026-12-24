@@ -72,10 +72,17 @@ Sha256._finish_slice(out []byte):
 /// Writes the 32-byte SHA-256 digest into `out[0..32]` and resets the hasher (no `uses mem`).
 Sha256.finish_into(out []byte) req out.len>=32 { _finish_slice(out); reset() }
 
+/// Returns the 32-byte SHA-256 digest by value and resets the hasher (no `uses mem`, zero heap alloc).
+Sha256.finish_bytes() byte[32] { dig byte[32]; _finish_slice(dig[..]); reset(); dig }
+
 /// Writes the 32-byte SHA-256 digest into `out[0..32]` and resets the hasher.
 Sha256.finish(out *byte) uses mem { _finish_slice(out[..32]); reset() }
 _sha256_into(s str,out []byte) { st=sha256_init(); st.update_str(s); st._finish_slice(out) }
 
+/// Writes the 32-byte FIPS 180-4 SHA-256 digest of `data` into `out[0..32]` (no `uses mem`).
+sha256_into(data const []byte,out []byte) req out.len>=32: _sha256_into(data as str,out)
+/// Returns the 32-byte FIPS 180-4 SHA-256 digest of `s` by value (no `uses mem`, zero heap alloc).
+sha256_bytes(s str) byte[32] { dig byte[32]; _sha256_into(s,dig[..]); dig }
 /// Computes the 32-byte FIPS 180-4 SHA-256 digest of `data[0..n]` into `out[0..32]`.
 sha256(data const *byte,n uint,out *byte) uses mem: _sha256_into(if n>0: data[..n] as str else: "",out[..32])
 /// Computes the 32-byte FIPS 180-4 SHA-256 digest of string `s` into `out[0..32]`.
@@ -279,6 +286,13 @@ test "sha256 NIST FIPS 180-4 vectors":
  assert(hx2.as_str()=="635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
  st2.update_str("abc"); st2.finish_into(dig2[..]); hx3=hex_encode_str(dig2[..] as str)
  assert(hx3.as_str()=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+ // Safe zero-mem one-shot / by-value digest API: sha256_bytes / sha256_into / finish_bytes.
+ d_abc=sha256_bytes("abc"); assert(hex_encode_str(d_abc[..] as str).as_str()=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+ d_empty=sha256_bytes(""); assert(hex_encode_str(d_empty[..] as str).as_str()=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+ d_in byte[32]; sha256_into(aa[..65],d_in[..]); assert(hex_encode_str(d_in[..] as str).as_str()=="635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+ st2.update_bytes(aa[..65]); d_fb=st2.finish_bytes(); assert(d_fb[..] as str==d_in[..] as str)
+ // Verify finish_bytes() resets state cleanly for reuse.
+ d_fb0=st2.finish_bytes(); assert(d_fb0[..] as str==d_empty[..] as str)
 
 test "hmac-sha256 RFC 4231 and hkdf RFC 5869":
  k1 byte[20]; for i..20: k1[i]=0x0b

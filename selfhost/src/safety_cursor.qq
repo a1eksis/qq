@@ -20,16 +20,23 @@ pkg slice_base(sm *Sema,id uint) uint:
   id=e.a
  id
 
-_source(sm *Sema,id uint) uint:
+_source(sm *Sema,id uint,depth uint=0) uint:
  if !_bytes(sm,sm.einfo[id].ty): return NO
  ctx=sm.ctx
  if ctx.exprs[id].kind==EK_CAST: id=ctx.exprs[id].b
+ if ctx.exprs[id].kind==EK_TRY: id=ctx.exprs[id].a
  id=slice_base(sm,id); if id==NO: return NO
  if _bytes(sm,sm.einfo[id].ty) && self_field(sm,id): return sm.einfo[id].r2
  ex=ctx.exprs[id]
- if ex.kind!=EK_CALL || ex.ival!=0: return NO
+ if ex.kind!=EK_CALL: return NO
  ci=sm.einfo[ex.a]
- if ci.rk!=RK_METHOD || ci.r2!=0: return NO
+ self_call=ci.rk==RK_FN || (ci.rk==RK_METHOD && (ci.r2==1 || sm.einfo[ctx.exprs[ex.a].a].rk==RK_SELF))
+ if self_call && depth<4:
+  f=sm.fns[ci.r1]
+  if f.recv!=NO && f.recv<sm.structs.len && f.par_n==ex.ival:
+   for i..ex.ival: if !pure_expr(sm,ctx.cargs[ex.d+i].val): return NO
+   return _return_field(sm,ci.r1,depth+1)
+ if ex.ival!=0 || ci.rk!=RK_METHOD || ci.r2!=0: return NO
  recv=ctx.exprs[ex.a].a; ty=sm.einfo[recv].ty
  if self_field(sm,recv) && safety_field.scalar_storage(sm,ty) && sm.vec_buf_elem(ty)==T_U8 && (sm.fns[ci.r1].name in "as_str","as_slice"): return sm.einfo[recv].r2
  NO
@@ -53,6 +60,9 @@ pkg pure_expr(sm *Sema,id uint) bool:
  ctx=sm.ctx; ex=ctx.exprs[id]; k=ex.kind
  if k==EK_CALL:
   ci=sm.einfo[ex.a]
+  if ci.rk==RK_BUILTIN && ci.r1==BI_CAST && ex.ival==1:
+   arg=ctx.cargs[ex.d].val
+   return number(sm,id) && number(sm,arg) && pure_expr(sm,arg)
   if ci.rk!=RK_FN || !fstr.std_view_safe(sm,ci.r1): return false
   f=sm.fns[ci.r1]
   if f.recv!=NO || f.fallible || !scalar_val(sm,id): return false
@@ -95,6 +105,7 @@ _ret_stmts(sm *Sema,s,n,ret uint,init *uint) bool:
   elif st.kind==SK_DECL:
    if st.b==NO || !number(sm,st.b) || !pure_expr(sm,st.b): return false
   elif st.kind==SK_RETURN && st.a!=NO && ctx.exprs[st.a].kind==EK_NONE: continue
+  elif st.kind==SK_FAIL: continue
   elif st.kind==SK_IF:
    d=ctx.ifs[st.a]
    if d.has_bind || !pure_expr(sm,d.cond) || !_ret_stmts(sm,d.th_s,d.th_n,NO,init) || !_ret_stmts(sm,d.eb_s,d.eb_n,NO,init): return false
@@ -104,8 +115,10 @@ _ret_stmts(sm *Sema,s,n,ret uint,init *uint) bool:
   else: return false
  true
 
-// Follow a straight-line return (plus early `return none` guards) through at most one local binding.
-return_field(sm *Sema,fid uint) uint:
+// Follow a straight-line return (plus early `return none` / `fail` guards) through at most one local binding.
+return_field(sm *Sema,fid uint) uint: _return_field(sm,fid,0)
+
+_return_field(sm *Sema,fid,depth uint) uint:
  f=&sm.fns[fid]; ctx=sm.ctx
  if f.body_n==0 || f.req_n!=0 || f.ens_n!=0 || f.has_trust || f.has_arena_trust || (f.decl_eff&EFF_MEM)!=0: return NO
  start=f.body_s; n=f.body_n
@@ -113,7 +126,7 @@ return_field(sm *Sema,fid uint) uint:
  if !(last.kind in SK_RETURN,SK_EXPR) || last.a==NO: return NO
  init=NO
  if !_ret_stmts(sm,start,n-1,last.a,&init): return NO
- _source(sm,if init==NO: last.a else: init)
+ _source(sm,if init==NO: last.a else: init,depth)
 
 view(sc *SCtx,id,own uint) bool uses alloc:
  sm=sc.sm
@@ -233,11 +246,18 @@ _literal_inputs(sc *SCtx,st *State,id,count uint,factory bool) bool:
   strings++
  strings==count
 
+_scalar_params(sm *Sema,fid uint) bool:
+ f=&sm.fns[fid]
+ for i..f.par_n:
+  ty=sm.fparams[f.par_s+i].ty
+  if ty==NO || !(sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT): return false
+ true
+
 _returns_strings(sc *SCtx,fid,slot uint,root bool=false) bool:
  sm=sc.sm; sum=sc.sum; f=sm.fns[fid]; bit=1<<slot
  if f.ret==NO || f.has_trust || f.has_arena_trust || ((f.decl_eff|f.inf_eff)&EFF_MEM)!=0: return false
  if sum.ret_b[fid]!=bit || sum.ret_a[fid]!=0: return false
- if sum.mutates_slot(fid,slot) && !(root && slot==0 && f.par_n==0 && sum.scalar_receiver(fid)): return false
+ if sum.mutates_slot(fid,slot) && !(root && slot==0 && _scalar_params(sm,fid) && sum.scalar_receiver(fid)): return false
  if sum.closes_slot(fid,slot) || sum.stores_to_global(fid,slot): return false
  if sum.arena_mutates_slot(fid,slot) || (sum.backing_mut[fid]&bit)!=0: return false
  ty=sm.unwrap_opts(f.ret)

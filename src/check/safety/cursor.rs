@@ -32,10 +32,14 @@ impl Checker<'_> {
 
     pub(in super::super) fn pure_cursor_expr(&self, a: &Arena, id: ExprId) -> bool {
         match a.get_expr(id).0 {
-            Expr::Call { args, .. } => matches!(self.expr_res.get(&id), Some(&ExprRes::Fn(f))
-                if self.std_view_safe(f.0 as usize) && self.fns[f.0 as usize].recv.is_none()
-                    && !self.fns[f.0 as usize].fallible && self.scalar_val(id))
-                && args.iter().all(|x| self.pure_cursor_expr(a, x.value)),
+            Expr::Call { args, .. } => match self.expr_res.get(&id) {
+                Some(&ExprRes::Builtin(Builtin::Cast(_))) => matches!(args.as_slice(), [x]
+                    if self.number(id) && self.number(x.value) && self.pure_cursor_expr(a, x.value)),
+                Some(&ExprRes::Fn(f)) => self.std_view_safe(f.0 as usize) && self.fns[f.0 as usize].recv.is_none()
+                    && !self.fns[f.0 as usize].fallible && self.scalar_val(id)
+                    && args.iter().all(|x| self.pure_cursor_expr(a, x.value)),
+                _ => false,
+            },
             Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Field { base: inner, .. } => self.pure_cursor_expr(a, *inner),
             Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } =>
                 self.pure_cursor_expr(a, *lhs) && self.pure_cursor_expr(a, *rhs),
@@ -74,17 +78,29 @@ impl Checker<'_> {
         Some(id)
     }
 
-    // Follow a single projection, including a read through a standard Buf.
-    fn byte_source(&self, a: &Arena, mut id: ExprId) -> bool {
+    // Follow a single projection, including a read through a standard Buf or a direct helper call.
+    fn byte_source(&self, a: &Arena, mut id: ExprId, depth: u8) -> bool {
         if !self.byte_view(id) { return false; }
         if let Expr::Cast { inner, .. } = *a.get_expr(id).0 { id = inner; }
+        if let Expr::Try(inner) = *a.get_expr(id).0 { id = inner; }
         let Some(id) = Self::cursor_base(a, id) else { return false };
         if self.byte_view(id) && self.direct_self_slot(a, id).is_some() { return true; }
-        matches!(a.get_expr(id).0, Expr::Call { args, .. } if args.is_empty())
-            && matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { recv, func })
-                if self.direct_self_slot(a, *recv).is_some() && self.scalar_storage(*recv)
-                    && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some_and(|v| v.2 == self.types.u8_)
-                    && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice"))
+        let Expr::Call { args, .. } = a.get_expr(id).0 else { return false };
+        if depth < 4 && let Some(func) = match self.expr_res.get(&id) {
+            Some(&ExprRes::Fn(f)) if self.fns[f.0 as usize].recv.is_some() => Some(f),
+            Some(&ExprRes::MethodCall { recv, func })
+                if matches!(self.expr_res.get(&recv), Some(ExprRes::Local(n)) if n == "self") => Some(func),
+            _ => None,
+        } {
+            let f = &self.fns[func.0 as usize];
+            return f.params.len() == args.len()
+                && args.iter().all(|x| self.pure_cursor_expr(a, x.value))
+                && self.byte_return_depth(a, func, depth + 1);
+        }
+        args.is_empty() && matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { recv, func })
+            if self.direct_self_slot(a, *recv).is_some() && self.scalar_storage(*recv)
+                && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some_and(|v| v.2 == self.types.u8_)
+                && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice"))
     }
 
     fn byte_return_stmts(&self, a: &Arena, stmts: &[StmtId], ret: Option<ExprId>, init: &mut Option<ExprId>) -> bool {
@@ -99,6 +115,7 @@ impl Checker<'_> {
                 Stmt::Assign { target, value, .. } if self.counter(a, target) && self.pure_cursor_expr(a, value) => {}
                 Stmt::DeclVar { value: Some(v), .. } if self.number(v) && self.pure_cursor_expr(a, v) => {}
                 Stmt::Return(Some(e)) if matches!(a.get_expr(e).0, Expr::None) => {}
+                Stmt::Fail(_) => {}
                 Stmt::If { cond_bind: None, cond, ref then_body, ref elifs, ref else_body }
                     if self.pure_cursor_expr(a, cond)
                         && self.byte_return_stmts(a, then_body, None, init)
@@ -110,8 +127,10 @@ impl Checker<'_> {
         true
     }
 
-    // Require a straight-line return (plus early `return none` guards) with at most one binding.
-    fn byte_return(&self, a: &Arena, fid: FnId) -> bool {
+    // Require a straight-line return (plus early `return none` / `fail` guards) with at most one binding.
+    fn byte_return(&self, a: &Arena, fid: FnId) -> bool { self.byte_return_depth(a, fid, 0) }
+
+    fn byte_return_depth(&self, a: &Arena, fid: FnId, depth: u8) -> bool {
         let Some((f, _, req, ens, body)) = self.fn_bodies.get(fid.0 as usize) else { return false };
         let sig = &self.fns[fid.0 as usize];
         if *f != fid || !req.is_empty() || !ens.is_empty() || sig.has_trust || sig.has_arena_trust
@@ -120,7 +139,7 @@ impl Checker<'_> {
         let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *a.get_stmt(last).0 else { return false };
         let mut init = None;
         if !self.byte_return_stmts(a, prefix, Some(ret), &mut init) { return false; }
-        self.byte_source(a, init.unwrap_or(ret))
+        self.byte_source(a, init.unwrap_or(ret), depth)
     }
 
     pub(in super::super) fn cursor_view(&self, a: &Arena, id: ExprId, root: VarId, sum: &SafetySummaries, sc: &SCtx) -> bool {
@@ -137,7 +156,7 @@ impl Checker<'_> {
             Expr::Catch { inner, arms, .. } if arms.iter().all(|arm| self.block_exits(a, &arm.body, false)) => *inner,
             _ => id,
         };
-        if sc.self_vid == Some(root) { return bytes && self.byte_source(a, id); }
+        if sc.self_vid == Some(root) { return bytes && self.byte_source(a, id, 0); }
         let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&id) else { return false };
         matches!(self.expr_res.get(&recv), Some(ExprRes::Local(n)) if sc.lookup(n) == Some(root))
             && self.is_ty(recv, |t| matches!(t, Ty::Struct(_)))
@@ -275,7 +294,8 @@ impl Checker<'_> {
     fn returns_strings(&self, sum: &SafetySummaries, fid: FnId, slot: usize, root: bool) -> bool {
         let i = fid.0 as usize;
         let sig = &self.fns[i];
-        let advance = root && slot == 0 && sig.params.is_empty() && sum.scalar_receiver(fid);
+        let scalar_args = sig.params.iter().all(|(_, ty, _)| matches!(self.types.get(*ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }));
+        let advance = root && slot == 0 && scalar_args && sum.scalar_receiver(fid);
         if sig.ret == NO_TY || sig.has_trust || sig.has_arena_trust
             || (sig.declared_effects.0 | sig.inferred_effects.0) & Effects::MEM.0 != 0
             || sum.fn_ret_borrows[i] != 1 << slot || sum.fn_ret_arena[i] != 0 || sum.mutates_slot(fid, slot) && !advance
@@ -438,12 +458,6 @@ impl Checker<'_> {
         }
     }
 
-    fn scalar_target(&self, a: &Arena, sum: &SafetySummaries, id: ExprId) -> bool {
-        if !self.is_ty(id, |t| !matches!(t, Ty::Error)) || sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
-        if matches!(self.expr_res.get(&id), Some(ExprRes::Local(n)) if n != "self") { return true; }
-        self.number(id) && self.direct_self_slot(a, id).is_some()
-    }
-
     // A direct standard view has exactly one origin and leaves its owner intact.
     pub(in super::super) fn storage_view(&self, a: &Arena, sum: &SafetySummaries, id: ExprId) -> Option<ExprId> {
         let Expr::Call { args, .. } = a.get_expr(id).0 else { return None };
@@ -455,24 +469,6 @@ impl Checker<'_> {
             && f.declared_effects.0 | f.inferred_effects.0 == 0 && !may_exit(a, recv)
             && sum.fn_ret_borrows[i] == 1 && sum.fn_ret_arena[i] == 0
             && !sum.mutates_slot(func, 0) && Self::preserves_storage(sum, i)).then_some(recv)
-    }
-
-    fn scalar_block(&self, a: &Arena, sum: &SafetySummaries, body: &[StmtId]) -> bool {
-        let read = |e| self.scalar_read(a, sum, e);
-        let block = |b: &[StmtId]| self.scalar_block(a, sum, b);
-        body.iter().all(|&s| match a.get_stmt(s).0 {
-            Stmt::Assign { target, value, .. } => self.scalar_target(a, sum, *target) && read(*value),
-            Stmt::IncDec { target, .. } => self.scalar_target(a, sum, *target),
-            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::DeclVar { value: Some(e), .. } => read(*e),
-            Stmt::Guard { cond, action } => read(*cond) && !matches!(action, GuardAction::Return(Some(e)) if !read(*e)),
-            Stmt::If { cond_bind: None, cond, then_body, elifs, else_body } => read(*cond) && block(then_body)
-                && elifs.iter().all(|(n, c, b)| n.is_none() && read(*c) && block(b)) && block(else_body),
-            Stmt::While { bind: None, cond, invs, body } => invs.is_empty() && read(*cond) && block(body),
-            Stmt::ForRange { start, end, filter, invs, body, .. } =>
-                invs.is_empty() && read(*start) && read(*end) && filter.is_none_or(read) && block(body),
-            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Fail(_) => true,
-            _ => false,
-        })
     }
 
     // Packing a pointer into a fresh record behaves like the literal. Share

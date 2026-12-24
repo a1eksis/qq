@@ -1,0 +1,104 @@
+/// Regression tests for F-098 (cursor view survival across casts/user cursors)
+/// and F-099 (std/bytes push_u*_le/be + take_str, std/crypto zero-mem SHA-256).
+import std/bytes
+import std/crypto
+import std/encoding
+import std/str
+
+struct StrReader:
+ src str
+ pos uint
+
+StrReader.take_str(n uint) str!short:
+ if n > src.len - pos:
+  fail short
+ lo = pos
+ pos += n
+ src[lo..pos]
+
+StrReader.u32_le() word!short:
+ if 4 > src.len - pos:
+  fail short
+ p = pos
+ pos += 4
+ word(src[p]) | (word(src[p+1]) << 8) | (word(src[p+2]) << 16) | (word(src[p+3]) << 24)
+
+StrReader.take_alias(n uint) str!short: take_str(n)?
+
+_parse_bytes_cast(buf const []byte) uint!short:
+ r = bytes.reader(buf)
+ pbytes = r.take(4) !short { fail short }
+ pstr = pbytes as str
+ sz = r.u64_le() !short { fail short }
+ pstr.len + sz
+
+_parse_bytes_take_str(buf const []byte) (str, uint)!short:
+ r = bytes.reader(buf)
+ hdr = r.take_str(4)?
+ sz = r.u64_le()?
+ (hdr, sz)
+
+_parse_user_reader(raw str) (str, word)!short:
+ r = StrReader{src=raw pos=0}
+ hdr = r.take_str(4)?
+ n = r.u32_le()?
+ (hdr, n)
+
+_parse_user_alias(raw str) (str, word)!short:
+ r = StrReader{src=raw pos=0}
+ hdr = r.take_alias(4)?
+ n = r.u32_le()?
+ (hdr, n)
+
+test "F-098 bytes.Reader take cast as str and take_str survive scalar advances":
+ out = str.buf_new()
+ out.push("HDR1")
+ bytes.push_u64_le(&out, 42)
+ n = _parse_bytes_cast(out.as_str()) !short: { assert(false); return }
+ assert(n == 46)
+ hdr, sz = _parse_bytes_take_str(out.as_str()) !short: { assert(false); return }
+ assert(hdr == "HDR1" && sz == 42)
+ // Inline cast of r.take(...) !short { ... } as str also survives advance.
+ r = bytes.reader(out.as_str())
+ pstr = (r.take(4) !short: { assert(false); return }) as str
+ v = r.u64_le() !short: { assert(false); return }
+ assert(pstr == "HDR1" && v == 42 && r.remaining() == 0)
+
+test "F-098 user StrReader with if/fail and scalar constructor casts survives advances":
+ raw = "ABCD\x05\x00\x00\x00"
+ hdr, n = _parse_user_reader(raw) !short: { assert(false); return }
+ assert(hdr == "ABCD" && n == 5)
+ hdr2, n2 = _parse_user_alias(raw) !short: { assert(false); return }
+ assert(hdr2 == "ABCD" && n2 == 5)
+ // Short input leaves position unchanged and propagates short cleanly.
+ bad = false
+ _ = _parse_user_reader("AB") !short { bad = true }
+ assert(bad)
+
+test "F-099 bytes push_u*_le/be and zero-mem crypto sha256_bytes/sha256_into/finish_bytes":
+ b = str.buf_new()
+ bytes.push_u16_le(&b, 0x1234)
+ bytes.push_u32_le(&b, 0x89abcdef)
+ bytes.push_u64_le(&b, 0x0123_4567_89ab_cdef)
+ bytes.push_u64_be(&b, 0x0123_4567_89ab_cdef)
+ r = bytes.reader(b.as_str())
+ assert(r.u16_le()? == 0x1234)
+ assert(r.u32_le()? == 0x89abcdef)
+ assert(r.u64_le()? == 0x0123_4567_89ab_cdef)
+ assert(r.u64_be()? == 0x0123_4567_89ab_cdef)
+ assert(r.remaining() == 0)
+ // Zero-mem SHA-256 helpers match FIPS 180-4 and streaming finish_bytes resets state.
+ d1 = crypto.sha256_bytes("abc")
+ d2 byte[32]
+ crypto.sha256_into("abc", d2[..])
+ st = crypto.sha256_init()
+ st.update_str("a")
+ st.update_bytes("bc")
+ d3 = st.finish_bytes()
+ d0 = st.finish_bytes()
+ want_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+ want_empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ assert(encoding.hex_encode(d1[..] as str).as_str() == want_abc)
+ assert(encoding.hex_encode(d2[..] as str).as_str() == want_abc)
+ assert(encoding.hex_encode(d3[..] as str).as_str() == want_abc)
+ assert(encoding.hex_encode(d0[..] as str).as_str() == want_empty)

@@ -75,6 +75,22 @@ push_u24_be(out *str.Buf,v uint) uses alloc:
 push_u32_be(out *str.Buf,v uint) uses alloc:
  t byte[4]=[(v>>24) as byte,(v>>16) as byte,(v>>8) as byte,v as byte]
  out.push(t)
+/// Appends `v` in big-endian order.
+push_u64_be(out *str.Buf,v uint) uses alloc:
+ t byte[8]=[(v>>56) as byte,(v>>48) as byte,(v>>40) as byte,(v>>32) as byte,(v>>24) as byte,(v>>16) as byte,(v>>8) as byte,v as byte]
+ out.push(t)
+/// Appends the low 16 bits of `v` in little-endian order.
+push_u16_le(out *str.Buf,v uint) uses alloc:
+ t byte[2]=[v as byte,(v>>8) as byte]
+ out.push(t)
+/// Appends the low 32 bits of `v` in little-endian order.
+push_u32_le(out *str.Buf,v uint) uses alloc:
+ t byte[4]=[v as byte,(v>>8) as byte,(v>>16) as byte,(v>>24) as byte]
+ out.push(t)
+/// Appends `v` in little-endian order.
+push_u64_le(out *str.Buf,v uint) uses alloc:
+ t byte[8]=[v as byte,(v>>8) as byte,(v>>16) as byte,(v>>24) as byte,(v>>32) as byte,(v>>40) as byte,(v>>48) as byte,(v>>56) as byte]
+ out.push(t)
 
 const _Z64 byte[64] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 
@@ -92,6 +108,9 @@ Reader.take(n uint) const []byte!short:
  s=src[pos..pos+n]
  pos+=n
  s
+
+/// Read n bytes as a borrowed string view without copying. Prior views survive cursor advances.
+Reader.take_str(n uint) str!short: take(n)? as str
 
 /// Reads one byte or returns `short` without advancing.
 Reader.u8() byte!short:
@@ -417,4 +436,8 @@ test "24-bit fields reject short and wrapped offsets":
  out=str.buf_with_cap(1)
  out.push_byte(0xa5)
  push_u16_be(&out,0xdead_1234); push_u24_be(&out,0xdead_56789a); push_u32_be(&out,0xdead_bcdef012)
- assert(out.as_str()=="\xa5\x12\x34\x56\x78\x9a\xbc\xde\xf0\x12")
+ push_u64_be(&out,0x0123_4567_89ab_cdef)
+ push_u16_le(&out,0xdead_1234); push_u32_le(&out,0xdead_56789abc); push_u64_le(&out,0x0123_4567_89ab_cdef)
+ assert(out.as_str()=="\xa5\x12\x34\x56\x78\x9a\xbc\xde\xf0\x12\x01\x23\x45\x67\x89\xab\xcd\xef\x34\x12\xbc\x9a\x78\x56\xef\xcd\xab\x89\x67\x45\x23\x01")
+ rr=reader("ABCD\x08\x00\x00\x00\x00\x00\x00\x00")
+ hdr=rr.take_str(4)?; sz=rr.u64_le()?; assert(hdr=="ABCD"&&sz==8&&rr.remaining()==0)

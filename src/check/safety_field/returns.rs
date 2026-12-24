@@ -2,12 +2,14 @@
 use super::*;
 
 impl Checker<'_> {
-    // A subslice or an unchanged descriptor carries the same field. A later
-    // argument could rebind the source before we look up its field.
+    // A subslice, byte-view cast, or unchanged descriptor carries the same field.
+    // A later argument could rebind the source before we look up its field.
     pub(super) fn view_base(&self, a: &Arena, mut id: ExprId) -> ExprId {
         loop {
             id = match a.get_expr(id).0 {
                 Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. })) => *base,
+                Expr::Cast { inner, .. } if self.is_ty(id, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. }))
+                    && self.is_ty(*inner, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. })) => *inner,
                 Expr::Call { args, .. } if args.len() == 1 && self.is_ty(id, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. }))
                     && let Some(f) = self.free_call(id) && self.fns[f.0 as usize].params.len() == 1
                     && let Some(arg) = self.forwarded_arg(a, id, None) => arg,

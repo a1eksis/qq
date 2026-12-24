@@ -980,4 +980,70 @@ main() uses alloc:
  a.reset()
  _ = v[1].len
 """, selfhost_strict=True),
+
+    # F-098 negative soundness controls: cursor views cast to str or returned via helper
+    # still invalidate if the cursor's own backing buffer mutates or closes.
+    Case("f098_cursor_cast_mut_buf_e130", "temporal", "check", "err:E130", """import std/str
+struct BufReader:
+ src str.Buf
+ pos uint
+BufReader.take(n uint) const []byte!short:
+ if n > src.len - pos: fail short
+ lo = pos
+ pos += n
+ src.as_str()[lo..pos]
+BufReader.take_str(n uint) str!short: take(n)? as str
+BufReader.grow() uses alloc: src.push("ZZZZZZZZZZZZZZZZ")
+main() uses alloc:
+ r = BufReader{src=str.buf_from("abcdefgh") pos=0}
+ p = r.take_str(4) !short: return
+ r.grow()
+ _ = p.len
+""", selfhost_strict=True),
+
+    Case("f098_cursor_cast_rebind_src_e130", "temporal", "check", "err:E130", """import std/bytes
+import std/str
+main() uses alloc:
+ b = str.buf_from("ABCD12345678")
+ r = bytes.reader(b.as_str())
+ p = (r.take(4) !short: return) as str
+ b.clear()
+ for _..8: b.push("ZZZZZZZZZZZZZZZZ")
+ _ = p.len
+""", selfhost_strict=True),
+
+    Case("f098_cursor_nested_helper_mut_e130", "temporal", "check", "err:E130", """import std/str
+struct BadReader:
+ src str.Buf
+ pos uint
+BadReader.mutate_and_take(n uint) str!short uses alloc:
+ src.push("XXXXXXXXXXXXXXXX")
+ if n > src.len - pos: fail short
+ lo = pos
+ pos += n
+ src.as_str()[lo..pos]
+BadReader.wrap(n uint) str!short uses alloc: mutate_and_take(n)?
+main() uses alloc:
+ r = BadReader{src=str.buf_from("abcdefgh") pos=0}
+ p = r.wrap(4) !short: return
+ _ = r.wrap(4) !short: return
+ _ = p.len
+""", selfhost_strict=True),
+
+    Case("f098_str_reader_local_buf_return_e122", "temporal", "check", "err:E122", """import std/str
+struct StrReader:
+ src str
+ pos uint
+StrReader.take_str(n uint) str!short:
+ if n > src.len - pos: fail short
+ lo = pos
+ pos += n
+ src[lo..pos]
+bad() str!short uses alloc:
+ b = str.buf_from("abcdefgh")
+ r = StrReader{src=b.as_str() pos=0}
+ r.take_str(4)?
+main() uses alloc:
+ _ = bad() !short: return
+""", selfhost_strict=True),
 ]

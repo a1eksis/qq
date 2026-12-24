@@ -15,6 +15,7 @@ mod eff_blame;
 mod effects;
 mod erased;
 mod erased_lower;
+mod err_payload;
 mod expr;
 mod ffi;
 mod fstr;

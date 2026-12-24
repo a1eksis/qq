@@ -93,6 +93,10 @@ impl Checked {
         else { format!("{val}") }
     }
 
+    fn error_label(&self, set: &ErrSet) -> String {
+        set.iter().map(|tag| set.payload(tag).map_or_else(|| tag.clone(), |ty| format!("{tag}({})", self.types.display(ty)))).collect::<Vec<_>>().join("|")
+    }
+
     fn fmt_decl_sig(&self, mi: usize, d: &Decl, opts: &SigsOpts, sm: Option<&SourceMap>) -> Option<String> {
         if !d.has_public_name() { return None; }
         match d {
@@ -108,8 +112,8 @@ impl Checked {
                 Some(format!("mut {name} {}", self.result_label(g.ty)))
             }
             Decl::ErrAlias { name, .. } => {
-                let tags: Vec<&str> = self.err_aliases.get(&(mi, name.clone()))?.iter().map(String::as_str).collect();
-                Some(format!("type {name}={}", tags.join("|")))
+                let set = self.err_aliases.get(&(mi, name.clone()))?;
+                Some(format!("type {name}={}", self.error_label(set)))
             }
             Decl::Enum { name, type_params, variants, .. } => {
                 if !type_params.is_empty() {
@@ -173,8 +177,7 @@ impl Checked {
         let mut line = format!("{}({})", f.display_name(&self.types), ps);
         if f.ret != self.types.void { line.push(' '); line.push_str(&grouped_result(self.result_label(f.ret))); }
         if !f.errs.is_empty() {
-            let tags: Vec<&str> = f.errs.iter().map(String::as_str).collect();
-            line.push('!'); line.push_str(&tags.join("|"));
+            line.push('!'); line.push_str(&self.error_label(&f.errs));
         } else if f.fallible { line.push('!'); }
         if !eff.is_empty() { line.push_str(&format!(" uses {}", eff.format())); }
         if f.has_trust { line.push_str(if f.has_arena_trust { " [trust arena]" } else { " [trust]" }); }
@@ -272,7 +275,13 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bo
     let mut line = format!("{head}({ps})");
     if let Some(ret) = &fd.ret { line.push(' '); line.push_str(&grouped_result(fmt_type_expr(arena, ret))); }
     if let Some(es) = &fd.err_set {
-        line.push('!'); line.push_str(&es.add.join("|"));
+        line.push('!');
+        let mut payloads = es.payloads.iter().peekable();
+        for (i, tag) in es.add.iter().enumerate() {
+            if i > 0 { line.push('|'); }
+            line.push_str(tag);
+            if let Some((_, te, _)) = payloads.next_if(|x| x.0 == i) { line.push('('); line.push_str(&fmt_type_expr(arena, te)); line.push(')'); }
+        }
         for s in &es.sub { line.push('-'); line.push_str(s); }
     } else if fd.fallible { line.push('!'); }
     if !fd.effects.is_empty() { line.push_str(&format!(" uses {}", fd.effects.join(" "))); }

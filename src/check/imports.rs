@@ -261,7 +261,7 @@ impl Checker<'_> {
         None
     }
 
-    pub(super) fn resolve_all_err_aliases(&mut self, modules: &[Module]) {
+    pub(super) fn resolve_all_err_aliases(&mut self, arena: &Arena, modules: &[Module]) {
         if self.known_aliases.is_empty() { return; }
         let mut nodes: Vec<(usize, String, ErrSetExpr, Span)> = Vec::new();
         let mut id_of: FxMap<(usize, String), usize> = FxMap::default();
@@ -293,6 +293,7 @@ impl Checker<'_> {
                     continue;
                 }
                 *ti += 1;
+                if expr.payloads.iter().any(|x| x.0 == cur) { continue; }
                 let term = if cur < expr.add.len() { &expr.add[cur] } else { &expr.sub[cur - expr.add.len()] };
                 let target = id_of.get(&(mi, term.clone())).copied().or_else(|| {
                     self.find_imported_mod_ro(mi, term, Self::has_err_alias).ok().flatten()
@@ -315,12 +316,12 @@ impl Checker<'_> {
         for u in order {
             if cyclic[u] { continue; }
             let (mi, ref name, ref expr, span) = nodes[u];
-            let set = self.resolve_err_set(mi, expr, span, false, false);
+            let set = self.resolve_err_set(arena, mi, expr, span, None, false);
             self.err_aliases.insert((mi, name.clone()), set);
         }
         for (mi, name, _, span) in &nodes {
-            for tag in self.err_aliases.get(&(*mi, name.clone())).cloned().unwrap_or_default() {
-                self.register_tag_checked(&tag, *span, true);
+            for tag in &self.err_aliases.get(&(*mi, name.clone())).cloned().unwrap_or_default() {
+                self.register_tag_checked(tag, *span, true);
             }
         }
     }

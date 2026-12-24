@@ -102,7 +102,7 @@ same_expr(a, b const *Ctx, ea, eb uint) bool:
    if x.c != y.c || !same_expr(a, b, x.a, y.a): return false
    for i..x.c:
     ca = &a.carms[x.b + i]; cb = &b.carms[y.b + i]
-    if ca.bind != cb.bind || !_same_strs(a, b, ca.tag_s, ca.tag_n, cb.tag_s, cb.tag_n) || !same_stmts(a, b, ca.b_s, ca.b_n, cb.b_s, cb.b_n): return false
+    if ca.is_payload != cb.is_payload || ca.bind != cb.bind || !_same_strs(a, b, ca.tag_s, ca.tag_n, cb.tag_s, cb.tag_n) || !same_stmts(a, b, ca.b_s, ca.b_n, cb.b_s, cb.b_n): return false
    true
   EK_LAMBDA:
    if x.b != y.b: return false
@@ -116,11 +116,11 @@ same_stmt(a, b const *Ctx, sa, sb uint) bool:
  x = &a.stmts[sa]; y = &b.stmts[sb]
  if x.kind != y.kind || x.flag != y.flag || x.s != y.s || x.s2 != y.s2: return false
  match x.kind:
-  SK_EXPR | SK_INCDEC | SK_RETURN | SK_WITH | SK_USE: same_expr(a, b, x.a, y.a)
+  SK_EXPR | SK_INCDEC | SK_RETURN | SK_FAIL | SK_WITH | SK_USE: same_expr(a, b, x.a, y.a)
   SK_DECL: same_ty(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b)
   SK_ASSIGN: x.b == y.b && same_expr(a, b, x.a, y.a) && same_expr(a, b, x.c, y.c)
-  SK_FAIL | SK_BREAK | SK_CONT: true
-  SK_GUARD: x.b == y.b && same_expr(a, b, x.a, y.a) && (x.b != GK_RETURN || same_expr(a, b, x.c, y.c))
+  SK_BREAK | SK_CONT: true
+  SK_GUARD: x.b == y.b && same_expr(a, b, x.a, y.a) && (!(x.b in GK_RETURN,GK_FAIL) || same_expr(a, b, x.c, y.c))
   SK_IF: _same_if(a, b, x.a, y.a)
   SK_WHILE: same_expr(a, b, x.a, y.a) && same_stmts(a, b, x.b, x.c, y.b, y.c) && _same_expr_ids(a, b, x.e, x.f, y.e, y.f)
   SK_FOR_RANGE: same_expr(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b) && same_expr(a, b, x.filter as uint, y.filter as uint) && same_stmts(a, b, x.c, x.d, y.c, y.d) && _same_expr_ids(a, b, x.e, x.f, y.e, y.f)
@@ -149,6 +149,12 @@ _same_fields(a, b const *Ctx, sa, na, sb, nb uint) bool:
   if fa.name != fb.name || !same_ty(a, b, fa.ty, fb.ty): return false
  true
 
+_same_error_set(a,b const *Ctx,x,xn,y,yn uint) bool:
+ if !_same_strs(a,b,x,xn,y,yn): return false
+ if a.err_tys.len!=0||b.err_tys.len!=0:
+  for i..xn: if !same_ty(a,b,err_syntax.ty(a,x+i),err_syntax.ty(b,y+i)): return false
+ true
+
 same_decl_non_body(a, b const *Ctx, da, db Decl) bool:
  if da.kind != db.kind || da.name != db.name || da.link != db.link || da.is_pkg != db.is_pkg || da.flag != db.flag: return false
  match da.kind:
@@ -165,7 +171,7 @@ same_decl_non_body(a, b const *Ctx, da, db Decl) bool:
     ma = &a.imethods[da.a + i]; mb = &b.imethods[db.a + i]
     if ma.name != mb.name || !_same_params(a, b, ma.par_s, ma.par_n, mb.par_s, mb.par_n) || !same_ty(a, b, ma.ret, mb.ret) || !_same_strs(a, b, ma.eff_s, ma.eff_n, mb.eff_s, mb.eff_n): return false
    true
-  DK_ERRALIAS: _same_strs(a, b, da.a, da.b, db.a, db.b) && _same_strs(a, b, da.c, da.d, db.c, db.d)
+  DK_ERRALIAS: _same_error_set(a, b, da.a, da.b, db.a, db.b) && _same_strs(a, b, da.c, da.d, db.c, db.d)
   DK_CONST | DK_GLOBAL: same_ty(a, b, da.ty, db.ty) && same_expr(a, b, da.val, db.val)
   DK_EXTERN:
    if !same_ty(a, b, da.ty, db.ty) || !_same_params(a, b, da.a, da.b, db.a, db.b) || !_same_strs(a, b, da.c, da.d, db.c, db.d): return false
@@ -177,7 +183,7 @@ same_decl_non_body(a, b const *Ctx, da, db Decl) bool:
    if fa.name != fb.name || fa.recv != fb.recv || fa.is_pkg != fb.is_pkg || fa.fallible != fb.fallible || fa.has_err != fb.has_err: return false
    if !_same_strs(a, b, fa.rtp_s, fa.rtp_n, fb.rtp_s, fb.rtp_n) || !_same_strs(a, b, fa.tp_s, fa.tp_n, fb.tp_s, fb.tp_n): return false
    if !_same_params(a, b, fa.par_s, fa.par_n, fb.par_s, fb.par_n) || !same_ty(a, b, fa.ret, fb.ret): return false
-   if !_same_strs(a, b, fa.ea_s, fa.ea_n, fb.ea_s, fb.ea_n) || !_same_strs(a, b, fa.es_s, fa.es_n, fb.es_s, fb.es_n) || !_same_strs(a, b, fa.eff_s, fa.eff_n, fb.eff_s, fb.eff_n): return false
+   if !_same_error_set(a, b, fa.ea_s, fa.ea_n, fb.ea_s, fb.ea_n) || !_same_strs(a, b, fa.es_s, fa.es_n, fb.es_s, fb.es_n) || !_same_strs(a, b, fa.eff_s, fa.eff_n, fb.eff_s, fb.eff_n): return false
    _same_expr_ids(a, b, fa.req_s, fa.req_n, fb.req_s, fb.req_n) && _same_expr_ids(a, b, fa.ens_s, fa.ens_n, fb.ens_s, fb.ens_n)
   DK_TEST: true
   _: false
@@ -363,10 +369,10 @@ _copy_stmt(live *serve_inc.Live, fi, id uint) uint uses alloc:
  st = live.tmp.stmts[id]; ns = st; ns.file = fi
  match st.kind:
   SK_EXPR | SK_INCDEC | SK_WITH | SK_USE: ns.a = _copy_expr(live, fi, st.a)
-  SK_RETURN: ns.a = _copy_opt_e(live, fi, st.a)
+  SK_RETURN | SK_FAIL: ns.a = _copy_opt_e(live, fi, st.a)
   SK_DECL: { ns.a = _copy_ty(live, st.a); ns.b = _copy_opt_e(live, fi, st.b) }
   SK_ASSIGN: { ns.a = _copy_expr(live, fi, st.a); ns.c = _copy_expr(live, fi, st.c) }
-  SK_GUARD: { ns.a = _copy_expr(live, fi, st.a); if st.b == GK_RETURN { ns.c = _copy_opt_e(live, fi, st.c) } }
+  SK_GUARD: { ns.a = _copy_expr(live, fi, st.a); if st.b in GK_RETURN,GK_FAIL { ns.c = _copy_opt_e(live, fi, st.c) } }
   SK_IF: ns.a = _copy_if(live, fi, st.a)
   SK_WHILE: { ns.a = _copy_expr(live, fi, st.a); ns.b = copy_stmts(live, fi, st.b, st.c); if st.f > 0 { ns.e = _copy_expr_ids(live, fi, st.e, st.f) } }
   SK_FOR_RANGE: { ns.a = _copy_expr(live, fi, st.a); ns.b = _copy_expr(live, fi, st.b); if st.filter != NO { ns.filter = _copy_expr(live, fi, st.filter as uint) as word }; ns.c = copy_stmts(live, fi, st.c, st.d); if st.f > 0 { ns.e = _copy_expr_ids(live, fi, st.e, st.f) } }

@@ -153,6 +153,7 @@ impl Walk<'_> {
     fn walk_stmts(&mut self, stmts: &[StmtId]) {
         let arena = &self.c.program.arena;
         for &sid in stmts {
+            if let Some(&e) = arena.fail_payloads.get(&sid) { self.walk_expr(e); }
             if let Some(&cf) = self.c.stmt_close.get(&sid) { self.mark_fn(cf); }
             match arena.get_stmt(sid).0 {
                 Stmt::Assign { target, value, .. } => { self.walk_expr(*target); self.walk_expr(*value); }

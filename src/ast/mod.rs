@@ -15,6 +15,7 @@ pub struct StmtId(pub u32);
 pub struct Arena {
     pub exprs: Vec<(Expr, Span)>,
     pub stmts: Vec<(Stmt, Span)>,
+    pub fail_payloads: std::collections::HashMap<StmtId, ExprId>,
 }
 
 impl Arena {
@@ -202,9 +203,10 @@ pub struct FnDecl {
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ErrSetExpr {
     pub add: Vec<String>,
+    pub payloads: Vec<(usize, TypeExpr, Span)>,
     pub sub: Vec<String>,
 }
 
@@ -387,6 +389,7 @@ impl LitField {
 pub struct CatchArm {
     /// Empty for a wildcard, otherwise literal error tags sharing one body.
     pub tags: Vec<String>,
+    pub is_payload: bool,
     pub bind: Option<String>,
     pub body: Vec<StmtId>,
 }

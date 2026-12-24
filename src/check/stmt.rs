@@ -121,16 +121,15 @@ impl Checker<'_> {
         if !has_exp_errs {
             if !ctx.raised_errs.is_empty() { self.fns[fi].fallible = true; }
             if self.fns[fi].errs != ctx.raised_errs {
-                self.fns[fi].errs.clear();
-                self.fns[fi].errs.append(&mut ctx.raised_errs);
+                self.fns[fi].errs = std::mem::take(&mut ctx.raised_errs);
                 changed = true;
             }
         } else if report && let Some(allowed) = self.fns[fi].errs_explicit.as_ref() {
             let missing: Vec<_> = ctx.raised_errs.difference(allowed).map(String::as_str).collect();
             if !missing.is_empty() {
-                let tags = missing.join("|");
+                let tags = missing.iter().map(|tag| ctx.raised_errs.payload(tag).map_or_else(|| tag.to_string(), |ty| format!("{tag}({})", self.types.display(ty)))).collect::<Vec<_>>().join("|");
                 let msg = format!("function '{}' raises undeclared error(s): {tags}", self.fns[fi].display_name(&self.types));
-                if self.excluded.get(&fid).is_some_and(|set| missing.iter().any(|t| set.contains(*t))) {
+                if self.excluded.get(&fid).is_some_and(|set| missing.iter().any(|t| set.contains(t))) {
                     self.diags.error("E104", sig_span, msg);
                 } else {
                     let at = self.header_ends.get(fi).map_or(0, |h| h.0);
@@ -154,12 +153,6 @@ impl Checker<'_> {
         }
         ctx.withs.truncate(saved_withs); (ctx.in_inf_ret_tail, ctx.tail_mode) = (saved_inf, saved_mode);
         last
-    }
-
-    fn check_fail(&mut self, ctx: &mut FnCtx, tag: &str, span: Span) {
-        if ctx.in_defer && ctx.report { self.diags.error("E116", span, "'fail' cannot exit a 'defer' block"); }
-        self.register_tag_checked(tag, span, ctx.report);
-        if !ctx.raised_errs.contains(tag) { ctx.raised_errs.insert(tag.into()); }
     }
 
     pub(super) fn check_cond(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, bind: Option<&str>, exp: Option<TyId>) -> TyId {
@@ -240,11 +233,11 @@ impl Checker<'_> {
                 self.check_operands(ctx, &[tt], span, before, false);
             }
             Stmt::Return(val) => self.check_return_val(arena, ctx, *val, span),
-            Stmt::Fail(tag) => self.check_fail(ctx, tag, span),
+            Stmt::Fail(tag) => self.check_fail(arena, ctx, sid, tag, span),
             Stmt::Guard { cond, action } => {
                 self.check_cond(arena, ctx, *cond, None, None);
                 match action {
-                    GuardAction::Fail(tag) => self.check_fail(ctx, tag, span),
+                    GuardAction::Fail(tag) => self.check_fail(arena, ctx, sid, tag, span),
                     GuardAction::Return(v) => self.check_return_val(arena, ctx, *v, span),
                     GuardAction::Break | GuardAction::Continue if ctx.report && ctx.loop_depth == 0 => {
                         if ctx.in_defer { self.diags.error("E116", span, "'break'/'continue' cannot exit a 'defer' block"); }

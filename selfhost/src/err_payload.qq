@@ -1,0 +1,202 @@
+/// Typed members have a sparse entry keyed by their slot in Sema.strs.
+import ast.*
+import tys.*
+import chk: FnCtx
+
+pkg struct ErrMember: slot,ty uint, origin SourceLoc
+pkg struct Raised: tag str, ty uint, origin SourceLoc
+
+_lookup(sm const *Sema,slot uint) ?ErrMember:
+ lo=0; hi=sm.err_schema.len
+ while lo<hi:
+  mid=lo+(hi-lo)/2; item=sm.err_schema[mid]
+  if item.slot==slot: return item
+  if item.slot<slot: lo=mid+1 else: hi=mid
+ none
+
+pkg ty(sm const *Sema,slot uint) uint:
+ if item=_lookup(sm,slot): item.ty else: NO
+
+_slot(sm const *Sema,start,count uint,tag str) uint:
+ for i..count: if sm.strs[start+i]==tag: return start+i
+ NO
+
+pkg named(sm const *Sema,start,count uint,tag str) uint:
+ if sm.err_schema.len==0: return NO
+ ty(sm,_slot(sm,start,count,tag))
+
+_find(items const *Vec<Raised>,tag str) uint:
+ for i..items.len: if items[i].tag==tag: return i
+ NO
+
+_typed(items const *Vec<Raised>,tag str) uint:
+ idx=_find(items,tag)
+ if idx==NO: NO else: items[idx].ty
+
+pkg write(sm *Sema,sb *Buf,tag str,t uint) uses alloc mem:
+ sb.push(tag)
+ if t!=NO { sb.push_byte('('); sb.push(sm.fmt_ty(t)); sb.push_byte(')') }
+
+pkg write_set(sm *Sema,s,n uint,sb *Buf) uses alloc mem:
+ for i..n:
+  if i>0: sb.push_byte('|')
+  write(sm,sb,sm.strs[s+i],ty(sm,s+i))
+
+_conflict(sm *Sema,prev Raised,t uint,at SourceLoc):
+ if prev.ty==t||prev.ty==T_ERR||t==T_ERR: return
+ msg=Buf{}; msg.push("error '"); write(sm,&msg,prev.tag,t)
+ msg.push("' conflicts with '"); write(sm,&msg,prev.tag,prev.ty)
+ msg.push("' at "); msg.push(sm.ctx.files[prev.origin.file].path); msg.push_byte(':'); msg.push_u64(prev.origin.line)
+ msg.push(". Use a different tag or remap the error in a handler")
+ err_code(sm.ctx,"E116",at.file,at.line,at.col,sm.ctx.sp.take(&msg))
+
+_merge(sm *Sema,items *Vec<Raised>,tag str,t uint,at SourceLoc):
+ idx=_find(items,tag)
+ if idx==NO: items.push(Raised{tag t at})
+ else: _conflict(sm,items[idx],t,at)
+
+_attach(sm *Sema,s,n uint,items const *Vec<Raised>):
+ for i..n:
+  idx=_find(items,sm.strs[s+i])
+  if idx!=NO&&items[idx].ty!=NO: sm.err_schema.push(ErrMember{s+i items[idx].ty items[idx].origin})
+
+// The ordinary alias resolver determines membership, including subtraction.
+// Resolve types in their declaring module before combining the remaining tags.
+pkg resolve(sm *Sema,mi,ea,en,es,sn uint,at SourceLoc,fdid uint=NO,ss uint=0,ns uint=0) (uint,uint) uses alloc mem io:
+ tags=mono.resolve_err_set(sm,mi,ea,en,es,sn,fdid)
+ count=tags.len
+ if sm.ctx.err_tys.len==0 { start=sm.push_strs(tags); return (start,count) }
+ use items=Vec<Raised>{}
+ for i..en:
+  tag=sm.ctx.strs[ea+i]
+  if te=err_syntax.lookup(sm.ctx,ea+i):
+   loc=SourceLoc{at.file te.line te.col}
+   t=mono.resolve_ty(sm,mi,te.ty,ss,ns,at.file,te.line,te.col,true)
+   if t==T_VOID:
+    err_code(sm.ctx,"E116",at.file,te.line,te.col,"an error payload cannot be void, use the bare tag")
+    t=T_ERR
+   _merge(sm,&items,tag,t,loc)
+  else:
+   aid=imports.lookup_err_alias(sm,mi,tag)
+   if aid==NO { _merge(sm,&items,tag,NO,at); continue }
+   a=sm.ealiases[aid]
+   for j..a.n:
+    t=sm.strs[a.s+j]
+    if item=_lookup(sm,a.s+j): _merge(sm,&items,t,item.ty,item.origin)
+    else: _merge(sm,&items,t,NO,at)
+ start=sm.push_strs(tags)
+ _attach(sm,start,count,&items)
+ (start,count)
+
+_raise(fc *FnCtx,tag str,t uint,at SourceLoc):
+ sm=fc.sm
+ if fc.report&&fc.fn_id!=NO:
+  f=sm.fns[fc.fn_id]
+  if f.has_err_exp:
+   slot=_slot(sm,f.exp_e_s,f.exp_e_n,tag)
+   if slot!=NO:
+    prev=if item=_lookup(sm,slot): Raised{tag item.ty item.origin} else: Raised{tag NO SourceLoc{f.file f.line f.col}}
+    if prev.ty!=t { _conflict(sm,prev,t,at); return }
+ if fc.in_probe||!fc.report { fc.add_err(tag); return }
+ if fc.raised_types.len>fc.raised.len: fc.raised_types.truncate(fc.raised.len)
+ _merge(sm,&fc.raised_types,tag,t,at)
+ fc.add_err(tag)
+
+pkg fail_value(fc *FnCtx,st Stmt) uses alloc mem io:
+ sm=fc.sm; loc=SourceLoc{st.file st.line st.col}
+ if fc.in_defer&&fc.report: err_code(sm.ctx,"E116",st.file,st.line,st.col,"'fail' cannot exit a 'defer' block")
+ sm.register_tag(st.s,st.file,st.line,st.col,fc.report)
+ id=if st.kind==SK_FAIL: st.a else: st.c
+ if id==NO { _raise(fc,st.s,NO,loc); return }
+ expected=NO
+ if fc.fn_id!=NO:
+  f=sm.fns[fc.fn_id]
+  if f.has_err_exp: expected=named(sm,f.exp_e_s,f.exp_e_n,st.s)
+ t=cexpr.check_expr(fc,id,expected)
+ if fc.report&&t!=T_ERR:
+  e=sm.ctx.exprs[id]
+  literal=t==T_STR&&(e.kind==EK_STR||sm.einfo[id].rk==RK_CONST_STR)
+  if t==T_VOID: err_code(sm.ctx,"E116",e.file,e.line,e.col,"an error payload cannot be void, use the bare tag")
+  elif !literal&&!safety_util.is_send_ty0(sm,t):
+   err_code(sm.ctx,"E116",e.file,e.line,e.col,"error payloads must be self-contained values or static text. Copy the borrowed data into an owner")
+ _raise(fc,st.s,t,loc)
+
+_missing(fc *FnCtx, fid uint) bool uses alloc mem io:
+ sm=fc.sm; raised=&fc.raised
+ f = sm.fns[fid]; sb = str.buf_new()
+ for i..raised.len:
+  tg = raised[i]; ok = false
+  for j..f.exp_e_n { if sm.strs[f.exp_e_s + j] == tg { ok = true; break } }
+  if !ok:
+   if fc.in_fp: return true
+   if sb.len>0: sb.push_byte('|')
+   write(sm,&sb,tg,_typed(&fc.raised_types,tg))
+ if sb.len == 0: return false
+ ms = sm.ctx.sp.take(&sb)
+ msg = pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", safety_util.fn_disp(sm, f), "' raises undeclared error(s): "), ms)
+ if f.decl!=0:
+  fd=sm.ctx.fndecls[(f.decl as uint)-1]
+  if fd.es_n>0:
+   use excluded=mono.resolve_err_set(sm,f.module,fd.es_s,fd.es_n,0,0)
+   for i..excluded.len { for j..raised.len { if excluded[i]==raised[j] { err_code(sm.ctx,"E104",f.file,f.line,f.col,msg); return true } } }
+  err_fix_at(sm.ctx,"E104",f.file,f.line,f.col,msg,FX_ADD_ERR,fd.err_at as uint,ms)
+ else: err_code(sm.ctx,"E104",f.file,f.line,f.col,msg)
+ true
+
+pkg finish(fc *FnCtx,fid uint) bool uses alloc mem io:
+ sm=fc.sm; f=sm.fns[fid]
+ if fc.raised.len>1: pool.sort_strs(&fc.raised)
+ if f.has_err_exp:
+  if _missing(fc,fid): fc.need_rep=true
+  return false
+ changed=false
+ if !f.is_test&&fc.raised.len>0&&!f.fallible { sm.fns[fid].fallible=true; changed=true }
+ same=f.err_n==fc.raised.len
+ if same:
+  for i..f.err_n:
+   tag=fc.raised[i]
+   if sm.strs[f.err_s+i]!=tag||ty(sm,f.err_s+i)!=_typed(&fc.raised_types,tag) { same=false; break }
+ if same: return changed
+ start=sm.strs.len
+ for tag in fc.raised: sm.strs.push(tag)
+ _attach(sm,start,fc.raised.len,&fc.raised_types)
+ sm.fns[fid].err_s=start; sm.fns[fid].err_n=fc.raised.len
+ true
+
+pkg propagate(fc *FnCtx,ii ExprInfo,e Expr) uses alloc mem io:
+ for j..ii.err_n:
+  _raise(fc,fc.sm.strs[ii.err_s+j],ty(fc.sm,ii.err_s+j),SourceLoc{e.file e.line e.col})
+
+pkg discard(fc *FnCtx,t uint,e Expr) uses alloc mem io:
+ if t==NO||t==T_ERR: return
+ cf=drop_plan.lookup_close_fn(fc,t,e.file,e.line,e.col)
+ if cf!=NO: tuple_chk.apply_close(fc,cf,e.file,e.line,e.col,false)
+
+pkg discard_all(fc *FnCtx,ii ExprInfo,e Expr) uses alloc mem io:
+ if fc.sm.err_schema.len==0: return
+ for j..ii.err_n: discard(fc,ty(fc.sm,ii.err_s+j),e)
+
+pkg catch_type(fc *FnCtx,ii ExprInfo,rem const *Vec<str>,a CatchArm,e Expr) uint uses alloc mem io:
+ if !a.is_payload: return T_STR
+ first=NO; count=0
+ for tag in *rem:
+  if !fc.sm.ctx.catch_has(a,tag): continue
+  t=named(fc.sm,ii.err_s,ii.err_n,tag)
+  if t==NO||first!=NO&&t!=first: break
+  first=t; count++
+ if first!=NO&&count==a.tag_n: return first
+ if fc.report: err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"a payload binding requires every matched tag to carry the same payload type")
+ T_ERR
+
+pkg residual(fc *FnCtx,id uint,e Expr,ii ExprInfo,rem Vec<str>,unhandled bool) uses alloc mem io:
+ defer rem.close()
+ sm=fc.sm
+ if e.flag:
+  if fc.in_defer&&fc.report&&unhandled: err_code(sm.ctx,"E116",e.file,e.line,e.col,"'?' cannot exit a 'defer' block")
+  for tag in rem: _raise(fc,tag,named(sm,ii.err_s,ii.err_n,tag),SourceLoc{e.file e.line e.col})
+ elif unhandled:
+  sm.einfo[id].fallible=true
+  sm.einfo[id].err_s=sm.strs.len; sm.einfo[id].err_n=rem.len
+  for tag in rem:
+   if item=_lookup(sm,_slot(sm,ii.err_s,ii.err_n,tag)): sm.err_schema.push(ErrMember{sm.strs.len item.ty item.origin})
+   sm.strs.push(tag)

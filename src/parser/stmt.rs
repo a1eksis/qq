@@ -58,7 +58,7 @@ impl Parser<'_> {
         let start = self.cur().span;
         match self.stmt_kind(0) {
             TokKind::Return => { self.bump(); let val = self.parse_opt_return_val(); self.stmt(Stmt::Return(val), start) }
-            TokKind::Fail => { self.bump(); let (tag, _) = self.expect_ident("error tag"); self.stmt(Stmt::Fail(tag), start) }
+            TokKind::Fail => self.parse_failure(start),
             TokKind::Break => { self.bump(); self.stmt(Stmt::Break, start) }
             TokKind::Continue => { self.bump(); self.stmt(Stmt::Continue, start) }
             TokKind::Defer => {
@@ -142,8 +142,8 @@ impl Parser<'_> {
             body
         } else if let Some(exit) = self.try_parse_else_trap() { vec![exit] } else {
             let exit = match self.cur().kind {
-                TokKind::Return | TokKind::Break | TokKind::Continue | TokKind::Fail => self.parse_stmt(),
-                _ => { let (tag, sp) = self.expect_ident("error tag"); self.stmt(Stmt::Fail(tag), sp) }
+                TokKind::Return | TokKind::Break | TokKind::Continue => self.parse_stmt(),
+                _ => self.parse_failure(self.cur().span),
             };
             vec![exit]
         };
@@ -177,21 +177,22 @@ impl Parser<'_> {
                 if self.at_val_tail() { let e = self.wrap_opt_else(lhs, vec![exit], start); return self.stmt(Stmt::Expr(e), start); }
                 return self.stmt(Stmt::If { cond_bind: None, cond: lhs, then_body: vec![], elifs: vec![], else_body: vec![exit] }, start);
             }
+            let mut payload = None;
             let action = if self.eat(&TokKind::Return) { GuardAction::Return(self.parse_opt_return_val()) }
                 else if self.eat(&TokKind::Break) { GuardAction::Break }
                 else if self.eat(&TokKind::Continue) { GuardAction::Continue }
-                else { self.eat(&TokKind::Fail); GuardAction::Fail(self.expect_ident("error tag").0) };
+                else { let (tag, value) = self.fail_term(); payload = value; GuardAction::Fail(tag) };
             if self.at_val_tail() {
                 let exit = match action {
                     GuardAction::Return(v) => self.stmt(Stmt::Return(v), esp),
                     GuardAction::Break => self.stmt(Stmt::Break, esp),
                     GuardAction::Continue => self.stmt(Stmt::Continue, esp),
-                    GuardAction::Fail(t) => self.stmt(Stmt::Fail(t), esp),
+                    GuardAction::Fail(t) => self.finish_failure(Stmt::Fail(t), esp, payload),
                 };
                 let e = self.wrap_opt_else(lhs, vec![exit], start);
                 return self.stmt(Stmt::Expr(e), start);
             }
-            return self.stmt(Stmt::Guard { cond: lhs, action }, start);
+            return self.finish_failure(Stmt::Guard { cond: lhs, action }, start, payload);
         }
         self.check_stmt_trailing_habit();
         self.stmt(Stmt::Expr(lhs), start)

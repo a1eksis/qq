@@ -1,6 +1,6 @@
 /// Statement, block, control-flow, and match-pattern parsing.
 
-import ast.*; import prs.*; import tok.*
+import ast.*; import phead.*; import prs.*; import tok.*
 
 const _AOP byte[17] = [AO_QQ,0,0,0,AO_ADD,AO_SUB,AO_MUL,AO_DIV,AO_REM,AO_AND,AO_OR,AO_XOR,AO_SHL,AO_SHR,AO_SET,AO_MAX,AO_MIN]
 
@@ -107,8 +107,7 @@ parse_stmt(p *Parser) uint uses alloc mem io:
      p.pos++; _mk_s(p, SK_BREAK, ln, col, 0, 0, 0)
     TK_CONTINUE:
      p.pos++; _mk_s(p, SK_CONT, ln, col, 0, 0, 0)
-    TK_FAIL:
-     p.pos++; tg = p.expect_id("error tag"); _mk_ss(p, SK_FAIL, ln, col, 0, 0, tg)
+    TK_FAIL: phead.failure(p)
     TK_TRUST:
      if _trust_has_cont(p): _parse_expr_stmt(p, ln, col)
      else:
@@ -152,7 +151,7 @@ _trust_has_cont(p *Parser) bool:
  if k == TK_ELSE { k1 = p.peek_kind(i + 1); return k1 != TK_COLON && !(p.in_inline_if && k1 == TK_LBRACE) }
  if k in TK_ANDAND, TK_OROR, TK_EQEQ, TK_BANGEQ, TK_LT, TK_LTEQ, TK_GT, TK_GTEQ, TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH, TK_PCT, TK_AMP, TK_PIPE, TK_CARET, TK_SHL, TK_SHR, TK_QDOT, TK_QLBRACK, TK_QQ, TK_QUESTION, TK_AS, TK_IN, TK_CATCH: return true
  if k in TK_DOT, TK_LBRACK, TK_LPAREN: return !nx.ws
- if k == TK_BANG: return !p.no_icatch && p.at_catch_tags(i + 1)
+ if k == TK_BANG: return !p.no_icatch && phead.at_catch_tags(p,i + 1)
  false
 
 _try_else_trap(p *Parser) uint:
@@ -209,8 +208,8 @@ finish_bound_else(p *Parser, cond uint) uint uses alloc mem io:
  exit = _try_else_trap(p)
  if exit == NO:
   k = p.peek_kind(0)
-  if k in TK_RETURN,TK_BREAK,TK_CONTINUE,TK_FAIL: exit = parse_stmt(p)
-  else { fail_st = mk_s(SK_FAIL, p.file, p.cur_line(), p.cur_col()); fail_st.s = p.expect_id("error tag"); exit = add_s(p.ctx, fail_st) }
+  if k in TK_RETURN,TK_BREAK,TK_CONTINUE: exit = parse_stmt(p)
+  else: exit = phead.failure(p)
  eb = p.one_id(exit); _wrap_opt_else(p, cond, eb)
 
 parse_bound_value(p *Parser) uint uses alloc mem io:
@@ -283,7 +282,7 @@ _parse_expr_stmt(p *Parser, ln, col uint, scoped bool=false) uint:
   if p.eat(TK_RETURN) { st.b = GK_RETURN; st.c = _opt_ret_val(p) }
   elif p.eat(TK_BREAK): st.b = GK_BREAK
   elif p.eat(TK_CONTINUE): st.b = GK_CONT
-  else { _=p.eat(TK_FAIL); st.b = GK_FAIL; st.s = p.expect_id("error tag") }
+  else { tag,pay=phead.fail_term(p); st.b=GK_FAIL; st.s=tag; st.c=pay }
   if p.at_val_tail():
    ex_s = mk_s(if st.b == GK_RETURN: SK_RETURN elif st.b == GK_BREAK: SK_BREAK elif st.b == GK_CONT: SK_CONT else: SK_FAIL, p.file, et.line, et.col)
    ex_s.a = st.c; ex_s.s = st.s; eb = p.one_id(add_s(p.ctx, ex_s))

@@ -28,7 +28,7 @@ struct FnCtx:
  withs Vec<WithVar>
  next_lid, inf_ret, empty_return, probe_fid uint
  has_inf, has_callbacks, value_return, flow_failed, indirect_close, global_close bool; inf_ret_af byte
- raised Vec<str>
+ raised Vec<str>; raised_types Vec<err_payload.Raised>
  eff, decl_eff, type_eff, loop_d uint
  sole_write bool; catch_tag str
  report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, in_probe, warn_leaks bool
@@ -69,17 +69,17 @@ FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
  next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_af = 0; value_return = false; discard_tail = false; tail_mode = 0
- raised.len = 0; eff = 0; type_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
+ raised.len = 0; raised_types.len = 0; eff = 0; type_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
  in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false; catch_tag = ""
 
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
 check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint, safety_cfg_cutover bool=false) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit,safety_cfg_cutover=safety_cfg_cutover); sm }
 
 check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*ownership.Flows = none,base ?*Baseline = none,safety_cfg_cutover bool=false) uses alloc mem io:
- coll.reg_mods(sm); dup = coll.reg_shells(sm); coll.resolve_aliases(sm)
+ coll.reg_mods(sm); dup = coll.reg_shells(sm)
  pending = layout.resolve(sm, dup[..])
  _=coll.step_types(sm, true); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
- _=consts.step_consts(sm, dup[..], true); coll.reg_vals_fns(sm, dup[..]); dup.close()
+ _=consts.step_consts(sm, dup[..], true); coll.resolve_aliases(sm); coll.reg_vals_fns(sm, dup[..]); dup.close()
  imports.validate_imports(sm); sm.sync_tables()
  fc = _new_fctx(sm); saw_diag = vec.zeros<byte>(fc.sm.fns.len)
  old_sil = fc.sm.ctx.silent; fc.old_sil = old_sil; fc.sm.ctx.silent = true; fc.in_fp = true; mr0 = fc.sm.mono_rep.len
@@ -332,14 +332,7 @@ pkg check_fn(fc *FnCtx, fid uint) bool:
  if f.ens_n > 0 && fr != T_VOID: fc.ret_lid = fc.define("ret", fr)
  for i..f.ens_n: _=check_cond(fc, sm.ctx.ids[f.ens_s + i])
  sm.fns[fid].inf_eff = fc.eff | fc.type_eff; sm.fns[fid].type_eff = fc.type_eff & (~(fc.eff|f.decl_eff))
- if fc.raised.len > 1: pool.sort_strs(&fc.raised)
- if !f.has_err_exp:
-  if !f.is_test && fc.raised.len > 0 && !sm.fns[fid].fallible { sm.fns[fid].fallible = true; chg = true }
-  cur = sm.fns[fid]; ed = cur.err_n != fc.raised.len
-  if !ed { for i..fc.raised.len { if sm.strs[cur.err_s + i] != fc.raised[i] { ed = true; break } } }
-  if ed { es = sm.strs.len; for i..fc.raised.len: sm.strs.push(fc.raised[i]); sm.fns[fid].err_s = es; sm.fns[fid].err_n = fc.raised.len; chg = true }
- elif f.has_err_exp:
-  if safety_chk.missing_errors(sm, fid, &fc.raised, !fc.in_fp): fc.need_rep = true
+ if err_payload.finish(fc,fid): chg=true
  if fc.has_trust && !sm.fns.ptr[fid].has_trust: sm.fns.ptr[fid].has_trust = true
  sm.fns.ptr[fid].has_arena_trust = fc.has_arena_trust; sm.fns.ptr[fid].sole_write = fc.sole_write; sm.fns.ptr[fid].nlocals = fc.next_lid; sm.fns.ptr[fid].ret_lid = fc.ret_lid
  sm.mono_depth = prev_md; sm.restore_inst(prev_inst); chg
@@ -394,9 +387,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   return T_VOID
  if k == SK_GUARD: _=check_cond(fc, st.a)
  if k == SK_FAIL || (k == SK_GUARD && st.b == GK_FAIL):
-  if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "'fail' cannot exit a 'defer' block")
-  fc.sm.register_tag(st.s,st.file,st.line,st.col,fc.report)
-  fc.add_err(st.s); return T_VOID
+  err_payload.fail_value(fc,st); return T_VOID
  if k == SK_RETURN || (k == SK_GUARD && st.b == GK_RETURN) { _check_ret(fc, sid, if k == SK_RETURN: st.a else: st.c); return T_VOID }
  if k == SK_BREAK || k == SK_CONT || k == SK_GUARD:
   if k == SK_BREAK || (k == SK_GUARD && st.b == GK_BREAK): fc.loop_break = true

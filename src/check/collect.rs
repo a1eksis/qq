@@ -131,8 +131,8 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     c.register_modules(&mut modules);
     c.modules = &modules;
     c.register_shells(&modules);
-    c.resolve_all_err_aliases(&modules);
     c.resolve_types_and_consts(&arena, &modules);
+    c.resolve_all_err_aliases(&arena, &modules);
     let ntypes = c.types.structs.len() + c.types.enums.len();
     c.register_externs_globals_fns(&arena, &modules);
     c.prepare_erased();
@@ -244,28 +244,17 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn resolve_err_set(&mut self, mi: usize, expr: &ErrSetExpr, span: Span, register: bool, report: bool) -> ErrSet {
-        let mut set = ErrSet::new();
-        for (is_add, list) in [(true, &expr.add), (false, &expr.sub)] {
-            for t in list {
-                match self.lookup_err_alias_any(mi, t, span, report) {
-                    Some(Some(alias)) => if is_add { set.extend(alias); } else { for a in alias { set.remove(&a); } },
-                    Some(None) => {}
-                    None if is_add => { if register { self.register_tag_checked(t, span, report); } set.insert(t.clone()); }
-                    None => { set.remove(t); }
-                }
-            }
-        }
-        set
-    }
-
     pub(super) fn record_header(&mut self, id: FnId, mi: usize, f: &FnDecl) {
         let i = id.0 as usize;
         if i >= self.header_ends.len() { self.header_ends.resize(i + 1, (0, 0)); }
         self.header_ends[i] = f.header_ends;
         if let Some(set) = &f.err_set && !set.sub.is_empty() {
-            let terms = ErrSetExpr { add: set.sub.clone(), sub: Vec::new() };
-            let removed = self.resolve_err_set(mi, &terms, f.span, false, false);
+            let mut removed = ErrSet::new();
+            for t in &set.sub {
+                if let Some(Some(alias)) = self.lookup_err_alias_any(mi, t, f.span, false) {
+                    for tag in &alias { removed.insert(tag.clone()); }
+                } else { removed.insert(t.clone()); }
+            }
             self.excluded.insert(id, removed);
         }
     }

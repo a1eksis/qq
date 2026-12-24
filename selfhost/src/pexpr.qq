@@ -48,25 +48,6 @@ _parse_arm_block(p *Parser) Span:
  if p.at(TK_COLON) && p.peek_kind(1) == TK_LBRACE: p.bump()
  pstmt.parse_block(p)
 
-_catch_tags(p *Parser) Span:
- if !p.at_id(): return Span{}
- m = p.sc.strs.len; wild = false
- while true:
-  tag = p.expect_id("error tag")
-  if tag.len == 0: break
-  if tag == "_" && !wild:
-   if p.sc.strs.len == m && !p.at(TK_PIPE): return Span{}
-   t = p.toks[p.pos - 1]; wild = true; p.sc.strs.truncate(m)
-   err_code(p.ctx, "E010", p.file, t.line, t.col, "wildcard '_' must stand alone in a catch arm")
-  if !wild: p.sc.strs.push(tag)
-  if !p.eat(TK_PIPE): break
- p.commit_strs(m)
-
-_catch_bind(p *Parser) str:
- if !p.eat(TK_AS): return ""
- nm = p.expect_id("error tag binding name")
- if nm == "_": "" else: nm
-
 _parse_catch_arms(p *Parser) Span:
  am = p.sc.carms.len
  if p.eat(TK_LBRACE):
@@ -75,20 +56,20 @@ _parse_catch_arms(p *Parser) Span:
   while !p.at(TK_RBRACE) && !p.at(TK_EOF):
    p.skip_nl_doc()
    if p.at(TK_RBRACE) || p.at(TK_EOF): break
-   bef = p.pos; tags = _catch_tags(p); bind = _catch_bind(p)
+   bef=p.pos; arm=phead.catch_arm(p) else break
    pb = p.in_brace; p.in_brace = true; bd = _parse_arm_block(p); p.in_brace = pb
-   p.sc.carms.push(CatchArm{tag_s=tags.s tag_n=tags.n =bind b_s=bd.s b_n=bd.n})
+   arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
    _=p.eat(TK_SEMI); _=p.eat(TK_COMMA)
    if p.pos == bef: p.bump()
   p.in_inline_if = pi; p.no_icatch = outer
   p.brace_depth--
   _=p.expect(TK_RBRACE, "`}`")
  else:
-  tags = Span{}; bind = ""
-  if p.at_id() && (p.peek_kind(1) == TK_COLON || (p.peek_kind(1) == TK_AS && p.peek_kind(2) == TK_IDENT && p.peek_kind(3) == TK_COLON)) { tags = _catch_tags(p); bind = _catch_bind(p); p.bump() }
+  arm=CatchArm{}
+  if p.at_id()&&phead.at_catch_tags(p,0,false) { arm=phead.catch_arm(p) ??CatchArm{}; p.bump() }
   pc = p.in_arg; pa = p.stop_as; pb = p.in_brace; pv = p.val_end; p.in_arg = false; p.stop_as = false; p.val_end = 0
   bd = if p.at(TK_LBRACE) { p.in_brace = true; pstmt.parse_block(p) } else { one = pstmt.parse_stmt(p); p.one_id(one) }
-  p.sc.carms.push(CatchArm{tag_s=tags.s tag_n=tags.n =bind b_s=bd.s b_n=bd.n})
+  arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
   p.in_arg = pc; p.stop_as = pa; p.in_brace = pb; p.val_end = pv
  commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
 
@@ -277,7 +258,7 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
    TK_QLBRACK:
     e = _parse_idx(p, e, true, ln, col)
    TK_BANG:
-    if p.no_icatch || !p.at_catch_tags(1): break
+    if p.no_icatch || !phead.at_catch_tags(p,1): break
     e = _parse_icatch(p, e, ln, col)
    _: break
   if _hit_chain(p, depth + skipped): break
@@ -389,12 +370,12 @@ _parse_icatch(p *Parser, inn uint, ln uint, col uint) uint:
  am = p.sc.carms.len
  // Nested delimiters allow !tag: again. A bare !Flag{...} can start the next argument.
  while true:
-  p.bump(); tags = _catch_tags(p); bind = _catch_bind(p); outer = p.in_inline_arm
+  p.bump(); arm=phead.catch_arm(p) else break; outer=p.in_inline_arm
   p.in_inline_arm = true; p.no_icatch = true
   if outer && !p.in_arg && p.nested_empty_arm_has_sibling(0): p.perr("nested braced error handlers require ':' before '{ ... }' (use '!tag: { ... }')", "E010")
   bd = if p.pos == p.fmt_at: fstr.parse_tail(p) else: _parse_arm_block(p); p.no_icatch = false; p.in_inline_arm = outer
-  p.sc.carms.push(CatchArm{tag_s=tags.s tag_n=tags.n =bind b_s=bd.s b_n=bd.n})
-  if !p.at(TK_BANG) || !p.at_catch_tags(1): break
+  arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
+  if !p.at(TK_BANG) || !phead.at_catch_tags(p,1): break
  ap = commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
  add_e(p.ctx, Expr{kind=EK_CATCH file=p.file line=ln =col a=inn b=ap.s c=ap.n flag=true})
 

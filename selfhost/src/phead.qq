@@ -1,6 +1,27 @@
 /// Look ahead to distinguish statements, names and record literals.
 import ast.*; import prs.*; import tok.*
 
+at_catch_tags(p *Parser, first uint, inline bool=true) bool:
+ i=first; count=0; payload=false
+ while p.peek_kind(i)==TK_IDENT:
+  i++; count++
+  if p.peek_kind(i)==TK_LPAREN:
+   i++; payload=true
+   if p.peek_kind(i)!=TK_IDENT: return inline&&(p.peek_kind(i) in TK_NL,TK_EOF)
+   i++
+   if p.peek_kind(i)!=TK_RPAREN: return inline&&(p.peek_kind(i) in TK_NL,TK_EOF)
+   i++
+  if p.peek_kind(i)==TK_PIPE&&(inline||payload) { i++; continue }
+  bound=p.peek_kind(i)==TK_AS&&p.peek_kind(i+1)==TK_IDENT
+  if bound: i+=2
+  k=p.peek_kind(i)
+  if inline&&k==TK_NL&&(count>1||bound): return p.pos+i==p.fmt_at
+  if k==TK_COLON: return true
+  if inline&&!payload&&k==TK_LBRACE:
+   return (count==1||bound||!p.in_arg)&&(!p.in_inline_arm||!p.in_arg)&&p.peek(i).ws&&(!p.in_inline_arm||p.nested_empty_arm_has_sibling(i))
+  return false
+ false
+
 remove_block_colon(p *Parser) uses alloc mem io:
  t=p.bump(); sep=if t.ws || p.cur().ws: "" else: " "
  err_fix_at(p.ctx,"E017",p.file,t.line,t.col,"remove `:` before `{ ... }` for a statement block",FX_REMOVE_COLON,t.start,sep)
@@ -114,3 +135,57 @@ at_brace_block(p *Parser, match_arm bool) bool uses alloc:
   if k == TK_QQEQ || TK_PLUSPLUS <= k <= TK_SHLEQ: return true
   i++; k = p.peek_kind(i)
  false
+
+pkg end_payload(p *Parser) uses alloc mem io:
+ if !p.at(TK_COMMA) { _=p.expect(TK_RPAREN,"`)`"); return }
+ p.perr("an error tag carries one payload, use a tuple for multiple values","E010")
+ depth=0
+ while !p.at_stmt_end():
+  if p.at(TK_LPAREN): depth++
+  elif p.at(TK_RPAREN):
+   if depth==0: break
+   depth--
+  p.bump()
+ _=p.eat(TK_RPAREN)
+
+pkg fail_term(p *Parser) (str,uint) uses alloc mem io:
+ explicit=p.eat(TK_FAIL); t=p.cur(); tag=p.expect_id("error tag")
+ if !p.eat(TK_LPAREN): return (tag,NO)
+ if !explicit: err_fix_at(p.ctx,"E018",p.file,t.line,t.col,"a guard with a payload requires 'else fail tag(value)'",FX_REPLACE,t.start,"fail ",t.start)
+ sf=p.enter_sub(false); e=pexpr.parse_expr(p); p.leave_sub(sf)
+ end_payload(p)
+ (tag,e)
+
+pkg failure(p *Parser) uint uses alloc mem io:
+ st=mk_s(SK_FAIL,p.file,p.cur_line(),p.cur_col())
+ tag,e=fail_term(p); st.s=tag; st.a=e
+ add_s(p.ctx,st)
+
+pkg catch_arm(p *Parser) ?CatchArm uses alloc mem io:
+ mark=p.sc.strs.len; wild=false; arm=CatchArm{}
+ while p.at_id():
+  pos=p.cur(); tag=p.expect_id("error tag"); name=""
+  if p.at(TK_LPAREN):
+   open=p.bump(); at=p.cur()
+   if !p.at_id():
+    err_code(p.ctx,"E010",p.file,open.line,open.col,"expected a payload binding name followed by '):'")
+    p.sc.strs.truncate(mark); return none
+   name=p.expect_id("payload binding name")
+   if !p.eat(TK_RPAREN):
+    err_code(p.ctx,"E010",p.file,at.line,at.col,"expected ')' after the payload binding")
+    p.sc.strs.truncate(mark); return none
+   if name=="_"||tag=="_": err_code(p.ctx,"E116",p.file,at.line,at.col,"bind a named tag to a variable or omit the payload binding")
+  if p.sc.strs.len!=mark&&arm.bind!=name: err_code(p.ctx,"E116",p.file,pos.line,pos.col,"every grouped tag must bind the same payload name")
+  if name.len>0 { arm.bind=name; arm.is_payload=true }
+  if tag=="_":
+   if !wild&&(p.sc.strs.len!=mark||p.at(TK_PIPE)): err_code(p.ctx,"E010",p.file,pos.line,pos.col,"wildcard '_' must stand alone in a catch arm")
+   wild=true; p.sc.strs.truncate(mark)
+  elif !wild: p.sc.strs.push(tag)
+  if !p.eat(TK_PIPE): break
+  if !p.at_id() { _=p.expect_id("error tag"); break }
+ if p.eat(TK_AS):
+  at=p.cur(); name=p.expect_id("error tag binding name")
+  if arm.is_payload: err_code(p.ctx,"E116",p.file,at.line,at.col,"choose a payload binding or an 'as' tag binding")
+  elif name!="_": arm.bind=name
+ tags=p.commit_strs(mark); arm.tag_s=tags.s; arm.tag_n=tags.n
+ arm

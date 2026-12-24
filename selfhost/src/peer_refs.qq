@@ -11,10 +11,10 @@ struct Walk:
 Walk.close() uses alloc { structs.close(); names.close(); fields.close() }
 
 // Before walking bodies, rule out modules with no matching binding.
-struct Start: stmts,pats,params,fields,lam_params,strs,ifs,elifs uint
+struct Start: stmts,pats,params,fields,lam_params,strs,ifs,elifs,carms uint
 start(ctx const *Ctx) Start:
  with ctx
- Start{stmts.len pats.len params.len fields.len lam_params.len strs.len ifs.len elifs.len}
+ Start{stmts.len pats.len params.len fields.len lam_params.len strs.len ifs.len elifs.len carms.len}
 
 Walk._pending(name str) bool uses mem:
  name.len!=0 && (counts.get(name) ?? 0)>gen+1
@@ -28,6 +28,7 @@ Walk._can_bind(m Mod,first Start) bool uses mem:
  for i in first.fields..ctx.fields.len { if _pending(ctx.fields[i].name): return true }
  for i in first.lam_params..ctx.lam_params.len { if _pending(ctx.lam_params[i].name): return true }
  for i in first.strs..ctx.strs.len { if _pending(ctx.strs[i]): return true }
+ for i in first.carms..ctx.carms.len { if _pending(ctx.carms[i].bind): return true }
  for i in first.ifs..ctx.ifs.len { if _pending(ctx.ifs[i].bind): return true }
  for i in first.elifs..ctx.elifs.len { if _pending(ctx.elifs[i].bind): return true }
  for i in first.stmts..ctx.stmts.len:
@@ -102,7 +103,7 @@ Walk._match(scrut,s,n uint) uses alloc mem:
 Walk._block(s,n uint) uses alloc mem:
  for i..n:
   st=ctx.stmts[ctx.ids[s+i]]; k=st.kind
-  if k in SK_EXPR,SK_WITH,SK_INCDEC,SK_RETURN: _expr(st.a)
+  if k in SK_EXPR,SK_WITH,SK_INCDEC,SK_RETURN,SK_FAIL: _expr(st.a)
   elif k==SK_DECL { _ty(st.a); _expr(st.b); _bind(st.s) }
   elif k==SK_USE { _expr(st.a); _bind(st.s) }
   elif k==SK_ASSIGN:
@@ -112,7 +113,7 @@ Walk._block(s,n uint) uses alloc mem:
   elif k==SK_UNPACK:
    _expr(st.c)
    for j..st.b: _bind(ctx.strs[st.a+j])
-  elif k==SK_GUARD { _expr(st.a); if st.b==GK_RETURN: _expr(st.c) }
+  elif k==SK_GUARD { _expr(st.a); if st.b in GK_RETURN,GK_FAIL: _expr(st.c) }
   elif k==SK_IF: _if(st.a)
   elif k in SK_WHILE,SK_FOR_ITER,SK_FOR_RANGE:
    _expr(st.a)
@@ -152,7 +153,7 @@ Walk._expr(id uint,ty_pos bool=false) uses alloc mem:
  elif k==EK_MATCH: _match(e.a,e.b,e.c)
  elif k==EK_CATCH:
   _expr(e.a)
-  for i..e.c { arm=ctx.carms[e.b+i]; _branch(arm.b_s,arm.b_n) }
+  for i..e.c { arm=ctx.carms[e.b+i]; _branch(arm.b_s,arm.b_n,arm.bind) }
  elif k==EK_TRUST: _branch(e.a,e.b)
  elif k==EK_LAMBDA:
   mark=names.len; prev=in_lambda; in_lambda=true
@@ -178,7 +179,12 @@ Walk._decl_tys(d Decl) uses alloc mem:
  elif k==DK_ENUM: for i..d.d { v=ctx.variants[d.c+i]; for j..v.f_n: _ty(ctx.fields[v.f_s+j].ty) }
  elif k==DK_EXTERN { for i..d.b { _ty(ctx.params[d.a+i].ty) }; _ty(d.ty) }
  elif k==DK_IFACE: for i..d.b { im=ctx.imethods[d.a+i]; for j..im.par_n { _ty(ctx.params[im.par_s+j].ty) }; _ty(im.ret) }
- elif k==DK_FN { f=ctx.fndecls[d.a]; for i..f.par_n { _ty(ctx.params[f.par_s+i].ty) }; _ty(f.ret) }
+ elif k==DK_ERRALIAS: for i..d.b: _ty(err_syntax.ty(ctx,d.a+i))
+ elif k==DK_FN:
+  f=ctx.fndecls[d.a]
+  for i..f.par_n: _ty(ctx.params[f.par_s+i].ty)
+  for i..f.ea_n: _ty(err_syntax.ty(ctx,f.ea_s+i))
+  _ty(f.ret)
 
 Walk._fn(ps,pn,ret,rs,rn,es,en,bs,bn uint) uses alloc mem:
  // Defaults are evaluated in module scope and keep their original counts.

@@ -57,6 +57,7 @@ pub(crate) trait Visit<'a> {
     fn block(&mut self, body: &[StmtId]) {
         for &sid in body {
             let mark = self.locals().len();
+            if let Some(&e) = self.arena().fail_payloads.get(&sid) { self.expr(e); }
             match self.arena().get_stmt(sid).0 {
                 Stmt::Assign { target, op, value } => {
                     self.expr(*value);

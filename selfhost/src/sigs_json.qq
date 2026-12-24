@@ -13,6 +13,19 @@ pkg fmt_json(sm *Sema, opts SigsOpts, sb *Buf) uses alloc mem:
   _j_decls(sm, mi, m, opts, sb, &tmp); _j_fns(sm, mi, opts, sb, &tmp); sb.push_byte('}')
  sb.push("]}\n")
 
+_members(sm *Sema,s,n uint,key str,sb *Buf):
+ sb.push(",\""); sb.push(key); sb.push("\":[")
+ for i..n { if i>0: sb.push_byte(','); push_jstr(sb,sm.strs[s+i]) }
+ sb.push_byte(']')
+ if sm.err_schema.len==0: return
+ opened=false
+ for i..n:
+  t=err_payload.ty(sm,s+i)
+  if t==NO: continue
+  if !opened { sb.push(",\"err_payloads\":{"); opened=true } else: sb.push_byte(',')
+  push_jstr(sb,sm.strs[s+i]); sb.push_byte(':'); push_jstr(sb,sm.fmt_ty(t))
+ if opened: sb.push_byte('}')
+
 _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb, tmp *Buf):
  sc = false; sg = false; se = false; ss = false
  for di..m.decl_n:
@@ -32,6 +45,15 @@ _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb, tmp *Buf):
    j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":")
    push_jstr(sb, owned.fmt_result(sm, sm.globals[gid].ty)); jline(sb, dl.line, opts.lines); sb.push_byte('}')
  if sg: sb.push_byte(']')
+ if sm.err_schema.len>0:
+  opened=false
+  for di..m.decl_n:
+   dl=sm.ctx.decls[m.decl_s+di]
+   if dl.kind!=DK_ERRALIAS||!doc.pub_decl(dl): continue
+   if aid=sm.ealias_map.get(key_mi(&sm.ctx.sp,mi,dl.name)):
+    a=sm.ealiases[aid]; j_open(sb,&opened,"err_aliases"); sb.push("{\"name\":"); push_jstr(sb,dl.name)
+    _members(sm,a.s,a.n,"tags",sb); jline(sb,dl.line,opts.lines); sb.push_byte('}')
+  if opened: sb.push_byte(']')
  for di..m.decl_n:
   dl = sm.ctx.decls[m.decl_s + di]
   if dl.kind != DK_ENUM || !doc.pub_decl(dl): continue
@@ -89,7 +111,7 @@ _j_fns(sm *Sema, mi uint, opts SigsOpts, sb, tmp *Buf):
   push_json_esc(sb, f.name); sb.push_byte('"')
   doc.j_fparams(sm, f.par_s, f.par_n, f.ret, sb, tmp)
   doc.j_contracts(sm.ctx, fd.req_s, fd.req_n, fd.ens_s, fd.ens_n, sb, tmp)
-  if f.err_n > 0 { sb.push(",\"errs\":["); for i..f.err_n { if i > 0: sb.push_byte(','); push_jstr(sb, sm.strs[f.err_s + i]) }; sb.push_byte(']') }
+  if f.err_n>0: _members(sm,f.err_s,f.err_n,"errs",sb)
   elif f.fallible: sb.push(",\"errs\":[\"*\"]")
   if f.has_trust: sb.push(if f.has_arena_trust: ",\"trust\":true,\"arena\":true" else: ",\"trust\":true")
   j_uses(sb, f.decl_eff); jline(sb, f.line, opts.lines); sb.push_byte('}')

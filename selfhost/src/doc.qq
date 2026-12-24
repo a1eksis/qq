@@ -187,19 +187,27 @@ pkg ast_result(ctx const *Ctx, id uint, sb *Buf) uses alloc:
  if group: sb.push_byte(')')
 
 fmt_ast_fn_to(ctx const *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc:
- fmt_signature(ctx, fd, sb, keep_uint, "", [])
+ fmt_signature(ctx, fd, sb, keep_uint, "", "")
  push_trust_tag(scan_trust(ctx, fd.body_s, fd.body_n), sb)
 
-pkg fmt_signature(ctx const *Ctx, fd FnDecl, sb *Buf, keep_uint bool, inferred str, errors const []str) uses alloc:
+pkg ast_errors(ctx const *Ctx,s,n,r,k uint,sb *Buf) uses alloc:
+ for i..n:
+  if i>0: sb.push_byte('|')
+  sb.push(ctx.strs[s+i])
+  t=err_syntax.ty(ctx,s+i)
+  if t!=NO { sb.push_byte('('); fmt_te_to(ctx,t,sb); sb.push_byte(')') }
+ for i..k { sb.push_byte('-'); sb.push(ctx.strs[r+i]) }
+
+pkg fmt_signature(ctx const *Ctx, fd FnDecl, sb *Buf, keep_uint bool, inferred, errors str) uses alloc:
  if fd.recv.len > 0 { sb.push(fd.recv); push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
  sb.push(fd.name); push_targs(ctx, fd.tp_s, fd.tp_n, sb)
  fmt_ast_params(ctx, fd.par_s, fd.par_n, keep_uint, sb)
  if !is_void_te(ctx, fd.ret) { sb.push_byte(' '); ast_result(ctx, fd.ret, sb) }
  elif inferred.len>0 { sb.push_byte(' '); owned.result_to(sb, inferred) }
  if errors.len>0 || fd.ea_n>0:
-  tags = if errors.len>0: errors else: ctx.strs[fd.ea_s..fd.ea_s+fd.ea_n]
   sb.push_byte('!')
-  for i..tags.len { if i>0: sb.push_byte('|'); sb.push(tags[i]) }
+  if errors.len==0: ast_errors(ctx,fd.ea_s,fd.ea_n,fd.es_s,fd.es_n,sb)
+  else: sb.push(errors)
  elif fd.fallible: sb.push_byte('!')
  if fd.eff_n > 0 { sb.push(" uses"); for i..fd.eff_n { sb.push_byte(' '); sb.push(ctx.strs[fd.eff_s + i]) } }
  push_contracts(ctx, fd.req_s, fd.req_n, fd.ens_s, fd.ens_n, sb)
@@ -222,8 +230,7 @@ fmt_ast_decl_to(ctx const *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc
   return true
  elif k == DK_ERRALIAS:
   sb.push("type "); sb.push(dl.name); sb.push_byte('=')
-  for i..dl.b { if i > 0: sb.push_byte('|'); sb.push(ctx.strs[dl.a + i]) }
-  for i..dl.d { sb.push_byte('-'); sb.push(ctx.strs[dl.c + i]) }
+  ast_errors(ctx,dl.a,dl.b,dl.c,dl.d,sb)
   return true
  elif k == DK_EXTERN:
   sb.push("extern ")
@@ -406,6 +413,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if dl.ty != NO: _j_te(ctx, dl.ty, sb) else: sb.push("\"uint\"")
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
   if sg: sb.push_byte(']')
+  if ctx.err_tys.len>0: find.push_aliases_json(ctx,&aliases,opts,sb)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_ENUM || (opts.only_pub && !pub_decl(dl)): continue

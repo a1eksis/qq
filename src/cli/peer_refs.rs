@@ -35,12 +35,13 @@ pub(super) fn collect<'a>(arena: &'a Arena, module: &'a Module) -> BTreeSet<&'a 
                 w.contracts(ret, reqs, ens, &[]);
             }
             Decl::Fn(f) => {
+                if let Some(set) = &f.err_set { for (_, ty, _) in &set.payloads { w.ty(ty); } }
                 w.signature(&f.params, &f.ret, f.type_params.is_empty() && f.recv_type_params.is_empty());
                 if let Some(name) = &f.recv { w.bind("self"); w.members(name); }
                 w.contracts(&f.ret, &f.reqs, &f.ens, &f.body);
             }
             Decl::Test { body, .. } => w.block(body),
-            Decl::ErrAlias { .. } => {}
+            Decl::ErrAlias { expr, .. } => for (_, ty, _) in &expr.payloads { w.ty(ty); },
         }
         w.names.truncate(mark);
         w.fields.clear();

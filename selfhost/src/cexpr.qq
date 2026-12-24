@@ -140,7 +140,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   ty = check_expr_m(fc, ex.a, exp, 2 | (mode & 12) | _peer(mode))
   if fc.in_defer && fc.report && (fc.sm.einfo[ex.a].fallible || fc.sm.is_opt(ty)): err_code(ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
   if !fc.sm.einfo[ex.a].fallible && fc.sm.is_opt(ty): ty = tuple_chk.check_opt_try(fc, id, ex, ty)
-  else { en = fc.sm.einfo[ex.a].err_n; es = fc.sm.einfo[ex.a].err_s; for j..en: fc.add_err(fc.sm.strs[es + j]) }
+  else: err_payload.propagate(fc,fc.sm.einfo[ex.a],ex)
  elif k == EK_COALESCE:
   if fc.sm.ctx.exprs[ex.a].kind == EK_NONE && exp == NO:
    rt = check_expr_m(fc, ex.b, NO, mode & MODE_CAUGHT)
@@ -158,6 +158,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  fc.sm.einfo[id].ty = ty
  if fc.report && (k in EK_SLICE,EK_CAST) && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty)): safety_chk.pin_array(fc.sm,if k==EK_SLICE: ex.a else: ex.b)
  safety_chk.check_arr_flags(fc, id, ty)
+ if (mode&6)==4&&fc.sm.einfo[id].fallible: err_payload.discard_all(fc,fc.sm.einfo[id],ex)
  if fc.report && !allow_err && fc.sm.einfo[id].fallible:
   safety_chk.emit_e112(fc.sm, id, (mode & MODE_CAUGHT)!=0)
  ty
@@ -469,7 +470,10 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
  has_wild = false
  for i..ex.c:
   ai = ex.b + i; ca = fc.sm.ctx.carms[ai]
-  if ca.bind.len > 0: safety_chk.record_catch_cands(fc.sm, ai, ca, ii, i)
+  bind_ty=err_payload.catch_type(fc,ii,&rem,ca,ex)
+  if !ca.is_payload&&fc.sm.err_schema.len>0:
+   for tag in rem: if fc.sm.ctx.catch_has(ca,tag): err_payload.discard(fc,err_payload.named(fc.sm,ii.err_s,ii.err_n,tag),ex)
+  if !ca.is_payload&&ca.bind.len > 0: safety_chk.record_catch_cands(fc.sm, ai, ca, ii, i)
   if ca.tag_n == 0 { rem.len = 0; has_wild = true }
   else:
    for j..ca.tag_n: fc.sm.register_tag(fc.sm.ctx.strs[ca.tag_s+j],ex.file,ex.line,ex.col,fc.report)
@@ -477,7 +481,7 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
    for j..rem.len { if !fc.sm.ctx.catch_has(ca, rem[j]) { rem[w] = rem[j]; w++ } }
    rem.len = w
   fc.push_scope()
-  if ca.bind.len > 0 { cv = fc.define(ca.bind, T_STR); fc.sm.carm_var[ai] = cv }
+  if ca.bind.len > 0 { cv = fc.define(ca.bind, bind_ty); fc.sm.carm_var[ai] = cv }
   prev_tag = fc.catch_tag
   fc.catch_tag = if ca.tag_n == 1 && ca.bind.len == 0: fc.sm.ctx.strs[ca.tag_s] else: ""
   at = check_block(fc, ca.b_s, ca.b_n, if need_val && it != T_VOID: it else: NO)
@@ -488,13 +492,5 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
  unhandled = ii.fallible && !has_wild && (rem.len > 0 || ii.err_n == 0)
  // Cleanup needs an actual error exit. An exhaustive inline catch also sets ex.flag.
  fc.sm.einfo[id].r3 = if ex.flag && unhandled: 1 else: 0
- if ex.flag:
-  if fc.in_defer && fc.report && unhandled: err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
-  for j..rem.len: fc.add_err(rem[j])
- elif unhandled:
-  fc.sm.einfo[id].fallible = true
-  rn = rem.len; rs = fc.sm.push_strs(rem)
-  fc.sm.einfo[id].err_s = rs; fc.sm.einfo[id].err_n = rn
-  return it
- rem.close()
+ err_payload.residual(fc,id,ex,ii,rem,unhandled)
  it

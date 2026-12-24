@@ -15,6 +15,7 @@ ErrAliases.close() uses alloc:
 _append_err_tags(ctx const *Ctx, ea ?const *ErrAliases, s, n uint, out *Vec<str>) uses alloc:
  for i..n:
   tg = ctx.strs[s + i]
+  if err_syntax.ty(ctx,s+i)!=NO { out.push(tg); continue }
   if al = ea:
    if aid = al.names.get(tg):
     st = al.starts[aid]
@@ -49,10 +50,6 @@ pkg resolve_err_aliases(ctx const *Ctx, m Mod) ErrAliases uses alloc:
  na = ea.decls.len
  if na == 0: return ea
  ea.starts = vec.filled<uint>(na, NO); ea.lens = vec.zeros<uint>(na)
- use tag_id = map.str_new()
- for u..na:
-  dl = ctx.decls[ea.decls[u]]
-  for j..dl.b: tag_id.set(ctx.strs[dl.a + j], dl.a + j)
  use color = vec.zeros<byte>(na); use cyclic = vec.zeros<byte>(na)
  use in_pos = vec.zeros<uint>(na)
  use stk_u = vec.new<uint>(); use stk_i = vec.new<uint>(); use order = vec.with_cap<uint>(na)
@@ -64,6 +61,7 @@ pkg resolve_err_aliases(ctx const *Ctx, m Mod) ErrAliases uses alloc:
    dl = ctx.decls[ea.decls[u]]; tot = dl.b + dl.d
    if ti >= tot { stk_u.truncate(top); stk_i.truncate(top); color[u] = 2; order.push(u); continue }
    stk_i[top] = ti + 1
+   if ti<dl.b&&err_syntax.ty(ctx,dl.a+ti)!=NO: continue
    tg = if ti < dl.b: ctx.strs[dl.a + ti] else: ctx.strs[dl.c + (ti - dl.b)]
    v = ea.names.get(tg) ?? NO
    if v == NO: continue
@@ -76,20 +74,62 @@ pkg resolve_err_aliases(ctx const *Ctx, m Mod) ErrAliases uses alloc:
   _resolve_err_set(ctx, &ea, dl.a, dl.b, dl.c, dl.d, &ev)
   ea.starts[u] = ea.tags.len
   for t in ev:
-   if tid = tag_id.get(t): ea.tags.push(tid)
+   tid=_slot(ctx,&ea,dl.a,dl.b,t)
+   if tid!=NO: ea.tags.push(tid)
   ea.lens[u] = ea.tags.len - ea.starts[u]
  ea
+
+// Keep the slot from the alias being expanded. A different alias can give the same tag another type.
+_slot(ctx const *Ctx,ea ?const *ErrAliases,s,n uint,tag str) uint:
+ for i..n:
+  tg=ctx.strs[s+i]
+  if err_syntax.ty(ctx,s+i)==NO:
+   if al=ea:
+    if aid=al.names.get(tg):
+     st=al.starts[aid]
+     if st==NO: continue
+     for j..al.lens[aid]:
+      id=al.tags[st+j]
+      if ctx.strs[id]==tag: return id
+     continue
+  if tg==tag: return s+i
+ NO
+
+_member(ctx const *Ctx,slot uint,sb *Buf,opened *bool) uses alloc:
+ if slot==NO: return
+ t=err_syntax.ty(ctx,slot)
+ if t==NO: return
+ if !(*opened) { sb.push(",\"err_payloads\":{"); *opened=true } else: sb.push_byte(',')
+ push_jstr(sb,ctx.strs[slot]); sb.push_byte(':')
+ use tmp=Buf{}; fmt_te_to(ctx,t,&tmp); push_jstr(sb,tmp.as_str())
+
+pkg push_aliases_json(ctx const *Ctx,ea const *ErrAliases,opts SigsOpts,sb *Buf) uses alloc:
+ first=false
+ for i..ea.decls.len:
+  dl=ctx.decls[ea.decls[i]]
+  if ea.starts[i]==NO||opts.only_pub&&!doc.pub_decl(dl): continue
+  j_open(sb,&first,"err_aliases"); sb.push("{\"name\":"); push_jstr(sb,dl.name); sb.push(",\"tags\":[")
+  for j..ea.lens[i] { if j>0: sb.push_byte(','); push_jstr(sb,ctx.strs[ea.tags[ea.starts[i]+j]]) }
+  sb.push_byte(']'); opened=false
+  for j..ea.lens[i]: _member(ctx,ea.tags[ea.starts[i]+j],sb,&opened)
+  if opened: sb.push_byte('}')
+  jline(sb,dl.line,opts.lines); sb.push_byte('}')
+ if first: sb.push_byte(']')
 
 pkg push_ast_errs_json(ctx const *Ctx, ea ?const *ErrAliases, fd FnDecl, sb *Buf) uses alloc:
  if fd.ea_n > 0:
   has_al = if al = ea: al.decls.len > 0 else: false
-  if !has_al && fd.ea_n == 1 && fd.es_n == 0:
+  if !has_al && fd.ea_n == 1 && fd.es_n == 0 && ctx.err_tys.len==0:
    sb.push(",\"errs\":["); push_jstr(sb, ctx.strs[fd.ea_s]); sb.push_byte(']')
    return
   use ev = vec.new<str>()
   _resolve_err_set(ctx, ea, fd.ea_s, fd.ea_n, fd.es_s, fd.es_n, &ev)
   if ev.len > 0 { sb.push(",\"errs\":["); for i..ev.len { if i > 0: sb.push_byte(','); push_jstr(sb, ev[i]) }; sb.push_byte(']') }
   elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
+  if ctx.err_tys.len>0:
+   opened=false
+   for tg in ev: _member(ctx,_slot(ctx,ea,fd.ea_s,fd.ea_n,tg),sb,&opened)
+   if opened: sb.push_byte('}')
  elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
 
 new_index() Index: Index{wp=pool_new()}

@@ -98,6 +98,7 @@ impl Checker<'_> {
 
     fn rf_expand_stmt(&mut self, arena: &mut Arena, sid: StmtId, ec: &mut ExpCtx, lim: &mut RfLim, out: &mut Vec<StmtId>) -> bool {
         let (st, span) = (arena.get_stmt(sid).0.clone(), arena.get_stmt(sid).1);
+        let payload = arena.fail_payloads.get(&sid).copied().map(|e| self.rf_expand_expr(arena, e, ec, lim));
         if !self.rf_tick(lim, span) { return true; }
         match st {
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
@@ -294,11 +295,11 @@ impl Checker<'_> {
                 if is_comptime_err_stmt(arena, nsid, ec) { return true; }
             }
             Stmt::Return(v) => { let v2 = v.map(|e| self.rf_expand_expr(arena, e, ec, lim)); out.push(arena.stmt(Stmt::Return(v2), span)); }
-            Stmt::Fail(tag) => out.push(arena.stmt(Stmt::Fail(tag), span)),
+            Stmt::Fail(tag) => { let n = arena.stmt(Stmt::Fail(tag), span); if let Some(e) = payload { arena.fail_payloads.insert(n, e); } out.push(n); }
             Stmt::Guard { cond, action } => {
                 let c2 = self.rf_expand_expr(arena, cond, ec, lim);
                 let a2 = match action { GuardAction::Return(v) => GuardAction::Return(v.map(|e| self.rf_expand_expr(arena, e, ec, lim))), x => x };
-                out.push(arena.stmt(Stmt::Guard { cond: c2, action: a2 }, span));
+                let n = arena.stmt(Stmt::Guard { cond: c2, action: a2 }, span); if let Some(e) = payload { arena.fail_payloads.insert(n, e); } out.push(n);
             }
             Stmt::Break => out.push(arena.stmt(Stmt::Break, span)),
             Stmt::Continue => out.push(arena.stmt(Stmt::Continue, span)),
@@ -465,7 +466,7 @@ impl Checker<'_> {
             Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.map(|t| self.rf_expand_te(&t, ec)), fields: fields.into_iter().map(|f| LitField { value: self.rf_expand_expr(arena, f.value, ec, lim), ..f }).collect() },
             Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.rf_expand_stmts(arena, &body, ec, lim) },
             Expr::Try(x) => Expr::Try(self.rf_expand_expr(arena, x, ec, lim)),
-            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.rf_expand_expr(arena, inner, ec, lim), arms: arms.into_iter().map(|a| CatchArm { tags: a.tags, bind: a.bind, body: self.rf_expand_stmts(arena, &a.body, ec, lim) }).collect(), propagate },
+            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.rf_expand_expr(arena, inner, ec, lim), arms: arms.into_iter().map(|a| CatchArm { tags: a.tags, is_payload: a.is_payload, bind: a.bind, body: self.rf_expand_stmts(arena, &a.body, ec, lim) }).collect(), propagate },
             Expr::Coalesce { lhs, rhs } => Expr::Coalesce { lhs: self.rf_expand_expr(arena, lhs, ec, lim), rhs: self.rf_expand_expr(arena, rhs, ec, lim) },
             Expr::AddrOf(x) => Expr::AddrOf(self.rf_expand_expr(arena, x, ec, lim)),
             Expr::Deref(x) => Expr::Deref(self.rf_expand_expr(arena, x, ec, lim)),

@@ -101,7 +101,7 @@ impl Checker<'_> {
         }).collect();
         let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_impl(arena, mi, t, f.span, subst, report), false));
         self.record_header(id, mi, f);
-        let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(mi, e, f.span, true, report));
+        let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(arena, mi, e, f.span, subst, true));
         let (errs, declared_effects) = (errs_explicit.clone().unwrap_or_default(), self.parse_effects(&f.effects, f.span, report));
         let defaults = super::defaults::extract_param_defaults(f);
         let is_private = f.is_pkg || f.name.starts_with('_') || f.recv.as_ref().is_some_and(|n| self.modules[mi].pkg_item(n));
@@ -451,7 +451,9 @@ impl Checker<'_> {
             Stmt::Unpack { names, value, shadow } => Stmt::Unpack { names, value: self.clone_expr(a, value, mi, s), shadow },
             other @ (Stmt::Fail(_) | Stmt::Break | Stmt::Continue) => other,
         };
-        a.stmt(ns, span)
+        let sid = a.stmt(ns, span);
+        if let Some(&e) = a.fail_payloads.get(&id) { let v = self.clone_expr(a, e, mi, s); a.fail_payloads.insert(sid, v); }
+        sid
     }
 
     fn clone_expr(&self, a: &mut Arena, id: ExprId, mi: usize, s: &FxMap<String, TyId>) -> ExprId {
@@ -477,7 +479,7 @@ impl Checker<'_> {
             Expr::MatchExpr { scrut, arms } => Expr::MatchExpr { scrut: self.clone_expr(a, scrut, mi, s), arms: self.clone_arms(a, &arms, mi, s) },
             Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.clone_stmts(a, &body, mi, s) },
             Expr::Try(i) => Expr::Try(self.clone_expr(a, i, mi, s)),
-            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.clone_expr(a, inner, mi, s), arms: arms.into_iter().map(|x| CatchArm { tags: x.tags, bind: x.bind, body: self.clone_stmts(a, &x.body, mi, s) }).collect(), propagate },
+            Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.clone_expr(a, inner, mi, s), arms: arms.into_iter().map(|x| CatchArm { tags: x.tags, is_payload: x.is_payload, bind: x.bind, body: self.clone_stmts(a, &x.body, mi, s) }).collect(), propagate },
             Expr::Coalesce { lhs, rhs } => Expr::Coalesce { lhs: self.clone_expr(a, lhs, mi, s), rhs: self.clone_expr(a, rhs, mi, s) },
             Expr::AddrOf(i) => Expr::AddrOf(self.clone_expr(a, i, mi, s)),
             Expr::Deref(i) => Expr::Deref(self.clone_expr(a, i, mi, s)),

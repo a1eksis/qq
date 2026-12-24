@@ -155,23 +155,31 @@ _parse_err_alias(p *Parser, ln, col uint) Decl:
  p.bump()
  nm = p.expect_id("error alias")
  _=p.expect(TK_EQ, "`=`")
- am = p.sc.strs.len; sm = p.sc.strs2.len
+ am = p.sc.strs.len; sm = p.sc.strs2.len; tm = p.ctx.err_tys.len
  _parse_err_set(p)
- ap = commit<str>(&p.ctx.strs, &p.sc.strs, am)
+ ap = _commit_errors(p, am, tm)
  sp = commit<str>(&p.ctx.strs, &p.sc.strs2, sm)
  Decl{kind=DK_ERRALIAS file=p.file line=ln =col name=nm a=ap.s b=ap.n c=sp.s d=sp.n ty=NO val=NO}
 
 _parse_err_set(p *Parser):
- first = p.expect_id("error tag")
- if first.len > 0: p.sc.strs.push(first)
+ base=p.sc.strs.len; remove=false
  while true:
-  if p.eat(TK_PIPE):
-   s = p.expect_id("error tag")
-   if s.len > 0: p.sc.strs.push(s)
-  elif p.eat(TK_MINUS):
-   s = p.expect_id("error tag")
-   if s.len > 0: p.sc.strs2.push(s)
-  else: break
+  t=p.cur(); tag=p.expect_id("error tag")
+  if tag.len==0: break
+  if p.at(TK_LPAREN):
+   open=p.bump()
+   if remove: err_code(p.ctx,"E010",p.file,open.line,open.col,"subtract the bare error tag without its payload type")
+   ty=p.parse_ty()
+   phead.end_payload(p)
+   if !remove: p.ctx.err_tys.push(ErrorType{p.sc.strs.len-base ty t.line t.col})
+  if remove: p.sc.strs2.push(tag) else: p.sc.strs.push(tag)
+  remove=p.eat(TK_MINUS)
+  if !remove&&!p.eat(TK_PIPE): break
+
+_commit_errors(p *Parser,am,tm uint) Span:
+ tags=p.commit_strs(am)
+ for i in tm..p.ctx.err_tys.len: p.ctx.err_tys[i].slot+=tags.s
+ tags
 
 _opt_decl_ty(p *Parser) uint:
  if p.eat(TK_COLON) || (!p.at(TK_EQ) && !p.at_stmt_end()): return p.parse_ty()
@@ -241,9 +249,9 @@ _parse_iface_method(p *Parser):
  rt = p.parse_opt_ret()
  sb = p.eat(TK_BANG)
  if sb && p.at_id():
-  am = p.sc.strs.len; sm = p.sc.strs2.len
+  am = p.sc.strs.len; sm = p.sc.strs2.len; tm = p.ctx.err_tys.len
   _parse_err_set(p)
-  p.sc.strs.truncate(am); p.sc.strs2.truncate(sm)
+  p.sc.strs.truncate(am); p.sc.strs2.truncate(sm); p.ctx.err_tys.truncate(tm)
  ef = _parse_effects(p)
  if pb || sb: err(p.ctx, p.file, ml, mc, "fallible methods are not allowed in `iface` declarations")
  p.ctx.imethods.push(IfaceMethod{name=nm par_s=ps.s par_n=ps.n ret=rt eff_s=ef.s eff_n=ef.n line=ml col=mc})
@@ -360,7 +368,7 @@ _parse_fn(p *Parser, ln, col uint, fall bool) Decl:
  ps = _parse_params(p, true)
  rt = p.parse_opt_ret()
  is_fall = fall; has_e = false
- am = p.sc.strs.len; sm = p.sc.strs2.len
+ am = p.sc.strs.len; sm = p.sc.strs2.len; tm = p.ctx.err_tys.len
  if p.eat(TK_BANG):
   is_fall = true
   if p.at_id() && !(p.cur().ws && (p.at_clause_kw("req", true) || p.at_clause_kw("ens", true))) { has_e = true; _parse_err_set(p) }
@@ -372,7 +380,7 @@ _parse_fn(p *Parser, ln, col uint, fall bool) Decl:
  has_ret = rt != NO && p.ctx.tys[rt].kind != TE_VOID
  if tp.n==0 && rtp.n==0 && phead.at_typed_block(p,rt): phead.remove_block_colon(p)
  bd = if p.at(TK_MATCH) { ms = pstmt.parse_match(p, p.cur_line(), p.cur_col(), has_ret); p.one_id(ms) } else: pstmt.parse_fn_body(p, has_ret)
- ea = commit<str>(&p.ctx.strs, &p.sc.strs, am)
+ ea = _commit_errors(p, am, tm)
  es = commit<str>(&p.ctx.strs, &p.sc.strs2, sm)
  rq = commit<uint>(&p.ctx.ids, &p.sc.ids2, rm)
  en = commit<uint>(&p.ctx.ids, &p.sc.ids3, em)

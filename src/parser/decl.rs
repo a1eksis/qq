@@ -220,25 +220,25 @@ impl Parser<'_> {
     }
 
     fn parse_err_set(&mut self) -> ErrSetExpr {
-        let (mut add, mut sub) = (Vec::new(), Vec::new());
-        let (first, _) = self.expect_ident("error tag");
-        if !first.is_empty() {
-            add.push(first);
-        }
+        let mut set = ErrSetExpr::default();
+        let mut remove = false;
         loop {
-            let dst = if self.eat(&TokKind::Pipe) {
-                &mut add
-            } else if self.eat(&TokKind::Minus) {
-                &mut sub
-            } else {
-                break;
-            };
-            let (t, _) = self.expect_ident("error tag");
-            if !t.is_empty() {
-                dst.push(t);
+            let (tag, start) = self.expect_ident("error tag");
+            if tag.is_empty() { break; }
+            if self.at(&TokKind::LParen) {
+                let paren = self.bump().span;
+                if remove {
+                    self.diags.error("E010", paren, "subtract the bare error tag without its payload type");
+                }
+                let ty = self.parse_type();
+                self.end_payload();
+                if !remove { set.payloads.push((set.add.len(), ty, self.span_from(start))); }
             }
+            if remove { set.sub.push(tag); } else { set.add.push(tag); }
+            remove = self.eat(&TokKind::Minus);
+            if !remove && !self.eat(&TokKind::Pipe) { break; }
         }
-        ErrSetExpr { add, sub }
+        set
     }
 
     fn parse_opt_decl_type(&mut self) -> Option<TypeExpr> {

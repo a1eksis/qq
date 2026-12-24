@@ -1,7 +1,7 @@
 use super::Parser;
-use crate::ast::{CatchArm, Expr, ExprId, StmtId};
+use crate::ast::{CatchArm, Expr, ExprId, Stmt, StmtId};
 use crate::lexer::{TokKind, lex_at};
-use crate::span::Span;
+use crate::span::{Fix, Span};
 
 impl Parser<'_> {
     fn nested_empty_arm_has_sibling(&self, open: usize) -> bool {
@@ -11,56 +11,123 @@ impl Parser<'_> {
         !matches!(self.peek(i).kind, TokKind::RBrace | TokKind::Dedent | TokKind::Eof)
     }
 
-    pub(super) fn at_inline_catch(&self, mut i: usize) -> bool {
-        if self.no_inline_catch || self.pending_eq() || self.peek(i).kind != TokKind::Bang { return false; }
-        let first = i;
-        while matches!(self.peek(i + 1).kind, TokKind::Ident(_)) {
-            if self.peek(i + 2).kind == TokKind::Pipe { i += 2; continue; }
-            let mut end = i + 2;
-            let bound = self.peek(end).kind == TokKind::As && matches!(self.peek(end + 1).kind, TokKind::Ident(_));
-            if bound { end += 2; }
-            return match self.peek(end).kind {
+    pub(super) fn end_payload(&mut self) {
+        if self.at(&TokKind::Comma) {
+            self.diags.error("E010", self.cur().span, "an error tag carries one payload, use a tuple for multiple values");
+            let mut depth = 0;
+            while !self.at_stmt_end() {
+                match self.cur().kind {
+                    TokKind::LParen => depth += 1,
+                    TokKind::RParen if depth == 0 => break,
+                    TokKind::RParen => depth -= 1,
+                    _ => {}
+                }
+                self.bump();
+            }
+            self.eat(&TokKind::RParen);
+        } else { self.expect(&TokKind::RParen, "`)`"); }
+    }
+
+    pub(super) fn fail_term(&mut self) -> (String, Option<ExprId>) {
+        let explicit = self.eat(&TokKind::Fail);
+        let (tag, span) = self.expect_ident("error tag");
+        if !self.eat(&TokKind::LParen) { return (tag, None); }
+        if !explicit {
+            self.diags.error_fix("E018", span, "a guard with a payload requires 'else fail tag(value)'",
+                Fix { line: 0, at: span.start as usize, old: String::new(), new: "fail ".into() });
+        }
+        let e = self.with_delim(false, false, Self::parse_expr);
+        self.end_payload();
+        (tag, Some(e))
+    }
+
+    pub(super) fn finish_failure(&mut self, stmt: Stmt, span: Span, value: Option<ExprId>) -> StmtId {
+        let id = self.stmt(stmt, span);
+        if let Some(e) = value { self.arena.fail_payloads.insert(id, e); }
+        id
+    }
+
+    pub(super) fn parse_failure(&mut self, start: Span) -> StmtId {
+        let (tag, value) = self.fail_term();
+        self.finish_failure(Stmt::Fail(tag), start, value)
+    }
+
+    pub(super) fn at_inline_catch(&self, i: usize) -> bool {
+        !self.no_inline_catch && !self.pending_eq() && self.peek(i).kind == TokKind::Bang && self.catch_head(i + 1, true)
+    }
+
+    fn catch_head(&self, mut i: usize, inline: bool) -> bool {
+        let mut payload = false;
+        let mut count = 0;
+        while matches!(self.peek(i).kind, TokKind::Ident(_)) {
+            i += 1;
+            count += 1;
+            if self.peek(i).kind == TokKind::LParen {
+                payload = true;
+                i += 1;
+                if matches!(self.peek(i).kind, TokKind::Ident(_)) {
+                    i += 1;
+                    if self.peek(i).kind == TokKind::RParen { i += 1; }
+                    else { return inline && matches!(self.peek(i).kind, TokKind::Eof | TokKind::Newline); }
+                } else { return inline && matches!(self.peek(i).kind, TokKind::Eof | TokKind::Newline); }
+            }
+            if self.peek(i).kind == TokKind::Pipe && (inline || payload) { i += 1; continue; }
+            let grouped = count > 1;
+            let bound = self.peek(i).kind == TokKind::As && matches!(self.peek(i + 1).kind, TokKind::Ident(_));
+            if bound { i += 2; }
+            return match self.peek(i).kind {
                 TokKind::Colon => true,
-                TokKind::Newline if i > first || bound => self.format_tail.is_some_and(|(_, at)| at == self.peek(end).span.start as usize),
+                TokKind::Newline if inline && (grouped || bound) => self.format_tail.is_some_and(|(_, at)| at == self.peek(i).span.start as usize),
                 // In a comma-free call, `1 !a|b {3}` can be three arguments.
-                TokKind::LBrace => (i == first || bound || !self.in_call_arg)
-                    && (!self.in_inline_arm || !self.in_call_arg) && self.peek(end).ws_before
-                    && (!self.in_inline_arm || self.nested_empty_arm_has_sibling(end)),
+                TokKind::LBrace if inline && !payload => (count == 1 || bound || !self.in_call_arg)
+                    && (!self.in_inline_arm || !self.in_call_arg) && self.peek(i).ws_before
+                    && (!self.in_inline_arm || self.nested_empty_arm_has_sibling(i)),
                 _ => false,
             };
         }
         false
     }
 
-    fn parse_catch_bind(&mut self) -> Option<String> {
-        if !self.eat(&TokKind::As) { return None; }
-        let (name, _) = self.expect_ident("error tag binding name");
-        (name != "_").then_some(name)
-    }
-
-    fn at_single_catch_head(&self) -> bool {
-        if !self.at_ident() { return false; }
-        let k1 = self.peek(1).kind.clone();
-        k1 == TokKind::Colon || (k1 == TokKind::As && matches!(self.peek(2).kind, TokKind::Ident(_)) && self.peek(3).kind == TokKind::Colon)
-    }
-
-    fn parse_catch_tags(&mut self) -> Vec<String> {
-        let mut tags = Vec::new();
+    fn catch_arm(&mut self) -> Option<CatchArm> {
+        let mut arm = CatchArm { tags: Vec::new(), bind: None, is_payload: false, body: Vec::new() };
         let mut wildcard = false;
-        loop {
+        while self.at_ident() {
             let (tag, span) = self.expect_ident("error tag");
+            let name = if self.eat(&TokKind::LParen) {
+                if !self.at_ident() {
+                    self.diags.error("E010", self.prev_span, "expected a payload binding name followed by '):'");
+                    return None;
+                }
+                let (name, at) = self.expect_ident("payload binding name");
+                if !self.eat(&TokKind::RParen) {
+                    self.diags.error("E010", at, "expected ')' after the payload binding");
+                    return None;
+                }
+                if name == "_" || tag == "_" {
+                    self.diags.error("E116", at, "bind a named tag to a variable or omit the payload binding");
+                }
+                Some(name)
+            } else { None };
+            if !arm.tags.is_empty() && arm.bind != name {
+                self.diags.error("E116", span, "every grouped tag must bind the same payload name");
+            }
+            if name.is_some() { arm.bind = name; arm.is_payload = true; }
             if tag == "_" {
-                if !wildcard && (!tags.is_empty() || self.at(&TokKind::Pipe)) {
+                if !wildcard && (!arm.tags.is_empty() || self.at(&TokKind::Pipe)) {
                     self.diags.error("E010", span, "wildcard '_' must stand alone in a catch arm");
                 }
-                // Recover as a wildcard to avoid a secondary unhandled-error diagnostic.
                 wildcard = true;
-                tags.clear();
-            } else if !wildcard {
-                tags.push(tag);
-            }
-            if !self.eat(&TokKind::Pipe) { return tags; }
+                arm.tags.clear();
+            } else if !wildcard { arm.tags.push(tag); }
+            if !self.eat(&TokKind::Pipe) { break; }
+            if !self.at_ident() { self.expect_ident("error tag"); break; }
         }
+        if self.eat(&TokKind::As) {
+            let (name, at) = self.expect_ident("error tag binding name");
+            if arm.is_payload { self.diags.error("E116", at, "choose a payload binding or an 'as' tag binding"); }
+            else if name != "_" { arm.bind = Some(name); }
+        }
+        Some(arm)
     }
 
     fn parse_catch_block(&mut self) -> Vec<StmtId> {
@@ -78,9 +145,9 @@ impl Parser<'_> {
                 self.skip_nl_and_docs();
                 if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
                 let before = self.pos;
-                let (tags, bind) = if self.at_ident() { (self.parse_catch_tags(), self.parse_catch_bind()) } else { (Vec::new(), None) };
-                let body = self.with_brace(Self::parse_catch_block);
-                arms.push(CatchArm { tags, bind, body });
+                let Some(mut arm) = self.catch_arm() else { break };
+                arm.body = self.with_brace(Self::parse_catch_block);
+                arms.push(arm);
                 self.eat(&TokKind::Semi); self.eat(&TokKind::Comma);
                 if self.pos == before { self.bump(); }
             }
@@ -91,33 +158,31 @@ impl Parser<'_> {
             return arms;
         }
         // In `xs[f() catch lo | mask:end]`, the pipe belongs to the fallback expression.
-        let (tags, bind) = if self.at_single_catch_head() {
-            let tags = self.parse_catch_tags();
-            let bind = self.parse_catch_bind();
-            self.bump(); // colon
-            (tags, bind)
-        } else { (Vec::new(), None) };
+        let mut arm = if self.at_ident() && self.catch_head(0, false) {
+            let Some(arm) = self.catch_arm() else { return Vec::new() };
+            self.bump();
+            arm
+        } else { CatchArm { tags: Vec::new(), bind: None, is_payload: false, body: Vec::new() } };
         let pv = self.val_end(); self.set_val_end(0);
-        let body = self.with_flags(false, false, |p| {
+        arm.body = self.with_flags(false, false, |p| {
             if p.at(&TokKind::LBrace) { p.with_brace(Self::parse_block) } else { vec![p.parse_stmt()] }
         });
         self.set_val_end(pv);
-        vec![CatchArm { tags, bind, body }]
+        vec![arm]
     }
 
     pub(super) fn parse_inline_catch(&mut self, inner: ExprId, start: Span) -> ExprId {
         let mut arms = Vec::new();
         while self.at_inline_catch(0) {
             self.bump();
-            let tags = self.parse_catch_tags();
-            let bind = self.parse_catch_bind();
+            let Some(mut arm) = self.catch_arm() else { break };
             let outer = std::mem::replace(&mut self.in_inline_arm, true);
             if outer && !self.in_call_arg && self.nested_empty_arm_has_sibling(0) {
                 self.diags.error("E010", self.cur().span,
                     "nested braced error handlers require ':' before '{ ... }' (use '!tag: { ... }')");
             }
             self.no_inline_catch = true;
-            let body = if self.at(&TokKind::Newline) && let Some((tail, at)) = self.format_tail.take() {
+            arm.body = if self.at(&TokKind::Newline) && let Some((tail, at)) = self.format_tail.take() {
                 let tokens = lex_at(start.file, tail, at, self.diags);
                 let mut sub = self.interpolation(&tokens, start);
                 let body = sub.parse_block();
@@ -128,7 +193,7 @@ impl Parser<'_> {
             } else { self.parse_catch_block() };
             self.no_inline_catch = false;
             self.in_inline_arm = outer;
-            arms.push(CatchArm { tags, bind, body });
+            arms.push(arm);
         }
         self.expr(Expr::Catch { inner, arms, propagate: true }, start)
     }

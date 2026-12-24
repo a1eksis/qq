@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 mod coerce;
 mod display;
@@ -192,7 +192,8 @@ impl Effects {
     }
 }
 
-pub type ErrSet = BTreeSet<String>;
+mod err;
+pub use err::ErrSet;
 
 /// Single source of truth for built-in scalar type names (shared by lexer/parser/checker).
 pub fn is_scalar_type_name(name: &str) -> bool {

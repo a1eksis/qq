@@ -161,8 +161,8 @@ impl Checker<'_> {
                 if ctx.in_defer && ctx.report && (self.expr_has_err[inner.0 as usize] || self.types.is_opt(it)) {
                     self.diags.error("E116", span, "'?' cannot exit a 'defer' block");
                 }
-                if self.expr_has_err[inner.0 as usize] && let Some(errs) = self.expr_err.get(inner) {
-                    for tag in errs { if !ctx.raised_errs.contains(tag) { ctx.raised_errs.insert(tag.clone()); } }
+                if self.expr_has_err[inner.0 as usize] && let Some(errs) = self.expr_err.get(inner).cloned() {
+                    self.propagate_errors(ctx, &errs, span);
                     it
                 } else if self.types.is_opt(it) { self.check_opt_try(ctx, id, it, span) }
                 else { it }
@@ -174,13 +174,15 @@ impl Checker<'_> {
                 let it_slice = self.types.is_slice_like(self.types.unwrap_opts(it));
                 let mut fl = u8::from(self.const_arr_exprs.contains(inner)) | (u8::from(self.packed_arr_exprs.contains(inner)) << 1);
                 for arm in arms {
+                    let bind_ty = self.catch_ty(arm, &rem, span, ctx.report);
+                    if !arm.is_payload { self.discard_errors(arena, ctx, &rem, Some(arm), span); }
                     if arm.tags.is_empty() { rem.clear(); unknown = false; }
                     for tag in &arm.tags {
                         self.register_tag_checked(tag, span, ctx.report);
                         rem.remove(tag);
                     }
                     ctx.push_scope();
-                    if let Some(b) = &arm.bind { ctx.define(b, self.types.str_); }
+                    if let Some(b) = &arm.bind { ctx.define(b, bind_ty); }
                     let prev_tag = ctx.catch_tag.take();
                     if arm.tags.len() == 1 && arm.bind.is_none() { ctx.catch_tag = Some(arm.tags[0].clone()); }
                     let at = self.check_block(arena, ctx, &arm.body, (disc == 0 && it != self.types.void).then_some(it));
@@ -200,7 +202,7 @@ impl Checker<'_> {
                 if fl & 1 != 0 { self.const_arr_exprs.insert(id); }
                 if fl & 2 != 0 { self.packed_arr_exprs.insert(id); }
                 if *propagate && (unknown || !rem.is_empty()) && ctx.in_defer && ctx.report { self.diags.error("E116", span, "'?' cannot exit a 'defer' block"); }
-                if *propagate { ctx.raised_errs.append(&mut rem); } else if unknown || !rem.is_empty() { self.set_expr_err(id, rem); }
+                if *propagate { self.propagate_errors(ctx, &rem, span); } else if unknown || !rem.is_empty() { self.set_expr_err(id, rem); }
                 it
             }
             Expr::Coalesce { lhs, rhs } => {
@@ -252,6 +254,11 @@ impl Checker<'_> {
             let (is_c, packed) = self.place_qualifiers(arena, ctx, id);
             if is_c { self.const_arr_exprs.insert(id); }
             if packed && self.types.layout(inner).align > 1 { self.packed_arr_exprs.insert(id); }
+        }
+        if mode & (MODE_ALLOW_ERR | MODE_DISCARD) == MODE_DISCARD && self.expr_has_err[id.0 as usize]
+            && let Some(errs) = self.expr_err.get(&id).cloned()
+        {
+            self.discard_errors(arena, ctx, &errs, None, span);
         }
         if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize] && let Some(errs) = self.expr_err.get(&id)
         { super::sigs::emit_e112(self.sm, self.diags, e, span, errs, mode & MODE_CAUGHT != 0); }

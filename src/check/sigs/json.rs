@@ -2,8 +2,18 @@ use super::{SigsOpts, fmt_type_expr, show_member, show_mod};
 use crate::ast::{Arena, Decl, FieldDecl};
 use crate::check::Checked;
 use crate::span::json_esc;
+use crate::types::ErrSet;
+
+fn payloads<'a>(out: &mut Vec<String>, values: impl Iterator<Item = (&'a str, String)>) {
+    let entries: Vec<_> = values.map(|(tag, ty)| json_kv(tag, &ty)).collect();
+    if !entries.is_empty() { out.push(format!("\"err_payloads\":{{{}}}", entries.join(","))); }
+}
 
 impl Checked {
+    fn error_types(&self, out: &mut Vec<String>, set: &ErrSet) {
+        payloads(out, set.iter().filter_map(|t| Some((t.as_str(), self.types.display(set.payload(t)?)))));
+    }
+
     pub fn format_sigs_json(&self) -> String { self.format_sigs_json_opts(&SigsOpts::default()) }
 
     pub fn format_sigs_json_opts(&self, opts: &SigsOpts) -> String {
@@ -33,7 +43,9 @@ impl Checked {
                     }
                     Decl::ErrAlias { name, .. } => {
                         if let Some(set) = self.err_aliases.get(&(mi, name.clone())) {
-                            aliases.push(self.json_item(mi, name, &format!("\"tags\":{}", json_str_arr(set.iter().map(String::as_str)))));
+                            let mut parts = vec![format!("\"tags\":{}", json_str_arr(set.iter().map(String::as_str)))];
+                            self.error_types(&mut parts, set);
+                            aliases.push(self.json_item(mi, name, &parts.join(",")));
                         }
                     }
                     Decl::Enum { name, type_params, variants, .. } => {
@@ -99,6 +111,9 @@ impl Checked {
                         let ret = fd.ret.as_ref().map_or_else(|| "void".into(), |t| fmt_type_expr(&self.program.arena, t));
                         let errs = fd.err_set.iter().flat_map(|es| es.add.iter().map(String::as_str));
                         push_fn_tail(&mut fp, &ps, &ret, errs, fd.effects.iter().map(String::as_str), crate::check::safety_util::stmts_trust_kind(&self.program.arena, &fd.body));
+                        if let Some(es) = &fd.err_set {
+                            payloads(&mut fp, es.payloads.iter().map(|(i, te, _)| (es.add[*i].as_str(), fmt_type_expr(&self.program.arena, te))));
+                        }
                         let name = fd.recv.as_ref().map_or_else(|| fd.name.clone(), |r| format!("{r}.{}", fd.name));
                         fns.push((fd.span.start, self.json_item(mi, &name, &fp.join(","))));
                     }
@@ -113,6 +128,7 @@ impl Checked {
                 let mut fp = Vec::new();
                 let eff = f.effective_effects();
                 push_fn_tail(&mut fp, &ps, &self.result_label(f.ret), f.errs.iter().map(String::as_str), eff.names(), (f.has_trust, f.has_arena_trust));
+                self.error_types(&mut fp, &f.errs);
                 fns.push((f.span.start, self.json_item(mi, &f.display_name(&self.types), &fp.join(","))));
             }
             fns.sort_by_key(|(offset, _)| *offset);

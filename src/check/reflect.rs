@@ -107,7 +107,7 @@ fn expr_mentions_reflect(arena: &Arena, id: ExprId, is_type: &impl Fn(ExprId) ->
 pub(super) fn stmts_need_reflect(arena: &Arena, stmts: &[StmtId], is_type: &impl Fn(ExprId) -> bool) -> bool {
     let expr = |e| expr_mentions_reflect(arena, e, is_type);
     let block = |b: &[StmtId]| stmts_need_reflect(arena, b, is_type);
-    stmts.iter().any(|&sid| match arena.get_stmt(sid).0 {
+    stmts.iter().any(|&sid| arena.fail_payloads.get(&sid).is_some_and(|&e| expr(e)) || match arena.get_stmt(sid).0 {
         Stmt::ForIter { iter, filter, body, .. } => expr(*iter) || filter.is_some_and(expr) || block(body),
         Stmt::If { cond, then_body, elifs, else_body, .. } => expr(*cond) || block(then_body)
             || elifs.iter().any(|(_, c, b)| expr(*c) || block(b)) || block(else_body),

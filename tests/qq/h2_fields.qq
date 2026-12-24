@@ -9,7 +9,7 @@ _accepts(block str, bound word, settings str = "") bool!net|badh2 uses io net al
  ln=net.listen("127.0.0.1",0)?
  cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?
  srv=ln.accept()?
- if settings.len>0: h2.write_frame(&srv,h2.FT_SETTINGS,0,0,settings)?
+ h2.write_frame(&srv,h2.FT_SETTINGS,0,0,settings)?
  h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,block)?
  rq=h2.request("GET","example.test","http","/")
  _=cli.send_timeout(&cfg,&rq,0,3000) !badh2: return false !limit: return false
@@ -30,3 +30,27 @@ test "No Content excludes even a zero length field, Reset Content allows it":
   b=str.buf_new()
   hpack.enc_header(&b,":status",status,false); hpack.enc_header(&b,"content-length","0",false)
   assert(_accepts(b.as_str(),128)?==(status=="205"))
+
+_peer(preface,ack bool,window word,payload str) bool!net|badh2|limit uses io net alloc:
+ cfg=h2.default_config(); cfg.clear_settings(); cfg.add_setting(h2.SET_INIT_WIN,window)
+ ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?
+ srv=ln.accept()?
+ if preface: h2.write_frame(&srv,h2.FT_SETTINGS,0,0,"")?
+ if ack: h2.write_frame(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"")?
+ h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,1,"\x88")?
+ flags=if payload.len==0: h2.FL_END_STREAM else: h2.FL_END_STREAM|h2.FL_PADDED
+ h2.write_frame(&srv,h2.FT_DATA,flags as byte,1,payload)?
+ rq=h2.request("GET","example.test","http","/")
+ resp=cli.send_timeout(&cfg,&rq,1,3000) !badh2 { assert(cli.dead&&!cli.c.nonblock); return false }
+ assert(!cli.c.nonblock&&resp.body==(if payload.len==0: "" else: "x"))
+ true
+
+test "HTTP/2 server preface requires settings before any ACK or response":
+ assert(_peer(true,true,0,"")?)
+ assert(!_peer(false,false,0,"")? && !_peer(false,true,0,"")?)
+
+test "HTTP/2 receive window counts padding after the settings acknowledgment":
+ assert(_peer(true,true,3,"\x01x\x00")?)
+ assert(_peer(true,false,3,"\x02x\x00\x00")?)
+ assert(!_peer(true,true,3,"\x02x\x00\x00")?)

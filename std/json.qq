@@ -76,7 +76,6 @@ pkg skip_at(src str,p0,limit uint) uint!badjson|baddepth:
   while true:
    if p>=n: break
    c=ptr[p]
-   if is_ws(c) { p++; continue }
    if c=='"':
     p++; m=0
     while n-p>=8:
@@ -96,13 +95,22 @@ pkg skip_at(src str,p0,limit uint) uint!badjson|baddepth:
      while p<n&&is_ws(ptr[p]): p++
      if p>=n||ptr[p]!=':': break
      p++; sp--; continue
+   elif is_ws(c) { p++; continue }
    elif (sp&1)!=0: break
    elif c=='-'||(c-'0')<=9:
     if c=='-' { p++; if p>=n: break; c=ptr[p]; if (c-'0')>9: break }
     p++
     if p<n&&(ptr[p]-'0')<=9:
      if c=='0': break
-     p++; while p<n&&(ptr[p]-'0')<=9: p++
+     // Only the first nondigit matters. Leave fractions and exponents to the grammar below.
+     p++
+     while p<n:
+      if n-p<8:
+       while p<n&&(ptr[p]-'0')<=9: p++
+       break
+      m=dec.nondigits(scan.u64_at(src,p)^dec.EIGHT_ZEROS)
+      if m!=0 { p+=ctz(m)>>3; break }
+      p+=8
     if p<n&&(ptr[p]=='.'||((ptr[p]|0x20)=='e')) { p=_skip_frac_exp(ptr,n,p); if p==0: break }
    elif c=='{'||c=='[':
     if (sp>>1)>=limit:

@@ -6,7 +6,7 @@ import std/unicode; import std/math; import std/str; import std/json_ext as jx; 
 const _MAX_DEPTH = 128; const _U64_MAX_DIV10 = 1844674407370955161
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff; const _I64_MIN_MAG = 0x8000_0000_0000_0000
 
-/// Cursor over a UTF-8 JSON input slice.
+/// Cursor over UTF-8 JSON. Use `parser(s)`, `advance` and `skip_byte` to move without `mem`. Direct construction and field writes require `mem`.
 struct Parser: src str, pos, depth uint
 /// Creates a cursor borrowing the input at byte offset zero.
 parser(s str) Parser: Parser{src=s}
@@ -18,6 +18,16 @@ _eq_bytes(a const *byte,ao uint,b const *byte,n uint) bool:
  true
 _scan_str(ptr const *byte,n,p uint,wide bool) uint uses mem: jb.scan_inner(ptr,n,p,wide)
 
+/// Returns the next byte without consuming it, or `none` at end of input.
+Parser.peek() ?byte: src?[pos]
+/// Moves forward by `n` bytes, even across UTF-8 boundaries. Returns false without moving if fewer bytes remain.
+Parser.advance(n uint) bool:
+ if pos>src.len||n>src.len-pos: return false
+ pos+=n; true
+/// Consumes one matching byte. A mismatch leaves the cursor in place. Call `skip_ws()` first to ignore whitespace.
+Parser.skip_byte(b byte) bool:
+ if pos>=src.len||src[pos]!=b: return false
+ pos++; true
 /// Advances past spaces, tabs, carriage returns and line feeds.
 Parser.skip_ws(): pos=_ws(src,pos)
 pkg is_ws(b byte) bool: b<=0x20&&b in ' ','\n','\t','\r'
@@ -323,7 +333,7 @@ obj_each(json str,visit Fn(str,str) bool) bool:
  it=obj_iter(json)
  while it.next() as kv: if !visit(kv.0,kv.1): return true
  it.ok()
-/// Appends escaped UTF-8 text without enclosing quotes. Use `push_str` for a complete JSON string.
+/// Appends escaped UTF-8 text without quotes. Escapes quotes and backslashes, uses `\b`, `\t`, `\n`, `\f`, `\r` and writes other control bytes below 0x20 as lowercase `\u00xx`. Use `push_str` for a complete JSON string.
 push_escaped(b *str.Buf,s str) uses alloc: jx.push_str_esc(b,s,0,b.len,close_quote=false)
 /// Appends `s` as an RFC 8259 JSON string, including quotes. Pass valid UTF-8.
 push_str(b *str.Buf,s str) uses alloc: jx.push_str(b,s)

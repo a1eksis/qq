@@ -52,9 +52,11 @@ qq test -k "typed worker" examples/channels.qq
 qq run examples/multi/main.qq -- 9 14 9 30 12
 qq run examples/contracts.qq
 qq verify --no-tests examples/contracts.qq
-qq build -t riscv64-linux -o target/hello-rv64 examples/hello.qq
+qq build -t riscv64-linux -g --verify-output -o target/hello-rv64 examples/hello.qq
 qq run examples/elf_header.qq -- target/hello-rv64
 ```
+
+The RISC-V build includes function symbols. The same `-g` flag works on `aarch64-linux` and `x86_64-linux`.
 
 Search the standard library by task and try the matching examples.
 
@@ -87,6 +89,12 @@ int main(void) {
 }
 C
 target/distance
+```
+
+Run the [window demo](examples/window_ui.qq) without opening a window. It replays pointer and keyboard input, resizes the window and reports frame checksums. It uses the CPU when Metal is unavailable.
+
+```sh
+QQ_WINDOW_HEADLESS=1 qq run -t native --release examples/window_ui.qq
 ```
 
 [Web settings](examples/web_ui.qq) uses the same controls and draw list for WebGPU and Canvas2D. Run `qq run -t web examples/web_ui.qq` in the Node runner or set `QQ_WEB_GPU=0` to exercise the software renderer.

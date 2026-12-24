@@ -145,21 +145,24 @@ main() int uses alloc io state:
  run_metal_showcase() !_ { eputs("metal_ui: demo failed"); return 1 }
  0
 
-test "metal_ui reflected dashboard gpu-vs-cpu parity and png roundtrip":
- assert(gfx.SdfRect.size == 64 && metal.available())
+test "metal_ui reflected dashboard png roundtrip and Metal parity when available":
+ assert(gfx.SdfRect.size == 64)
  cfg = default_settings()
  u = ui.new(512)
  ax, ay = render_dashboard(&u, &cfg, ui.input_new(), 320.0, 240.0)
  _, _ = render_dashboard(&u, &cfg, ui.input_new(mx = ax, my = ay), 320.0, 240.0)
  assert(u.rect_count() >= 100)
+ fb = gfx.fb_new(320, 240)
+ fb.clear(u.theme.bg)
+ fb.rasterize(u.draw_list())
+ if !metal.available():
+  assert(_verify_png(&fb)? > 64)
+  return
  ctx = metal.init(320, 240)?
  dev = ctx.device_name()
  assert(dev.len > 0)
  px = gfx.fb_new(ctx.w, ctx.h)
  ctx.render_dl(u.draw_list(), u.theme.bg, px.as_bytes())?
- fb = gfx.fb_new(320, 240)
- fb.clear(u.theme.bg)
- fb.rasterize(u.draw_list())
  par = compare_rgba(px.as_bytes(), fb.as_bytes())
  assert(par.within3_px * 100 >= par.total_px * 99 && par.max_diff <= 4)
  png_len = _verify_png(&px) !_: 0

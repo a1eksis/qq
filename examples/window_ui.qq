@@ -5,6 +5,7 @@
 import std/bytes
 import std/gfx
 import std/io
+import std/metal
 import std/os
 import std/str
 import std/ui
@@ -105,7 +106,7 @@ _bench_present(win *window.Window, dl const *gfx.DrawList) uint uses alloc io:
  samples[7]
 
 /// Runs a deterministic scripted session through the exact `while win.running():` loop.
-run_scripted_session(use_gpu bool) (word, word, uint, f64, uint, uint, uint, word)!DemoErr uses alloc io state:
+run_scripted_session(use_gpu bool, rendered_gpu ?*bool = none) (word, word, uint, f64, uint, uint, uint, word)!DemoErr uses alloc io state:
  win = window.open_headless("Ridgeline", 320, 240, use_gpu)?
  u = ui.new(512)
  scene_dl = gfx.draw_list_new(256)
@@ -149,7 +150,10 @@ run_scripted_session(use_gpu bool) (word, word, uint, f64, uint, uint, uint, wor
  draw_ridgeline(&scene_dl, win.width(), win.height(), scene, sun_height, &cfg)
  win.present(&scene_dl)
  scene_crc = win.last_frame_crc()
+ started_gpu = win.uses_gpu()
  med_ns = _bench_present(&win, u.draw_list())
+ if started_gpu && !win.uses_gpu(): med_ns = _bench_present(&win, u.draw_list())
+ if gpu = rendered_gpu: *gpu = win.uses_gpu()
  (ui_crc, scene_crc, scene, sun_height, win.frame_count(), u.rect_count(), med_ns, ev_mask)
 
 run_demo() !DemoErr uses alloc io state:
@@ -166,35 +170,46 @@ run_demo() !DemoErr uses alloc io state:
    _ = render_ui_frame(&u, win.input(), win.width(), win.height(), &scene, &sun_height, &cfg)
    win.present(u.draw_list())
   return
- // Headless CI mode: run scripted session, GPU-vs-CPU parity check, and warm timing.
+ // Report only the renderer that produced the samples.
+ gpu = false
+ ui_crc, scene_crc, scene, sun_h, frames, rects, elapsed, _ = run_scripted_session(win.uses_gpu(), &gpu)?
  dev = win.device_name()
- ui_crc, scene_crc, scene, sun_h, frames, rects, gpu_ns, _ = run_scripted_session(true)?
- cpu_ui_crc, _, _, _, _, _, cpu_ns, _ = run_scripted_session(false)?
- // Compare GPU vs CPU pixels at 320x240 on identical UI state.
- gwin = window.open_headless("G", 320, 240, true)?
- cwin = window.open_headless("C", 320, 240, false)?
- u = ui.new(512)
- cfg = default_settings(); sc = scene; sh = sun_h
- _ = render_ui_frame(&u, ui.input_new(), 320.0, 240.0, &sc, &sh, &cfg)
- gwin.present(u.draw_list()); cwin.present(u.draw_list())
- par = compare_rgba(gwin.readback_rgba(), cwin.readback_rgba())
- pct_x100 = if par.total_px > 0: (par.within3_px * 10000 + par.total_px / 2) / par.total_px else: 0
+ label = if gpu: dev.as_str() else: "cpu-sdf"
  out = str.buf_with_cap(256)
- out.push(f"WINDOW_UI_OK dev=\"{dev}\" scene={scene} rects={rects} frames={frames}")
- out.push(f" gpu_us={gpu_ns / 1000} cpu_us={cpu_ns / 1000}")
- out.push(f" parity_le3={pct_x100 / 100}.{pct_x100 % 100:02}% max_diff={par.max_diff}")
- out.push(f" ui_crc=0x{ui_crc:08x} scene_crc=0x{scene_crc:08x} cpu_crc=0x{cpu_ui_crc:08x}")
+ out.push(f"WINDOW_UI_OK dev=\"{label}\" scene={scene} rects={rects} frames={frames}")
+ if gpu:
+  cpu_ui_crc, _, _, _, _, _, cpu_ns, _ = run_scripted_session(false)?
+  out.push(f" gpu_us={elapsed / 1000} cpu_us={cpu_ns / 1000}")
+  // Compare GPU and CPU only if the additional window also used Metal.
+  gwin = window.open_headless("G", 320, 240, true)?
+  cwin = window.open_headless("C", 320, 240, false)?
+  u = ui.new(512)
+  cfg = default_settings()
+  _ = render_ui_frame(&u, ui.input_new(), 320.0, 240.0, &scene, &sun_h, &cfg)
+  gwin.present(u.draw_list()); cwin.present(u.draw_list())
+  if gwin.uses_gpu():
+   par = compare_rgba(gwin.readback_rgba(), cwin.readback_rgba())
+   pct_x100 = (par.within3_px * 10000 + par.total_px / 2) / par.total_px
+   out.push(f" parity_le3={pct_x100 / 100}.{pct_x100 % 100:02}% max_diff={par.max_diff}")
+  out.push(f" cpu_crc=0x{cpu_ui_crc:08x}")
+ else: out.push(f" cpu_us={elapsed / 1000}")
+ out.push(f" ui_crc=0x{ui_crc:08x} scene_crc=0x{scene_crc:08x}")
  io.println(out)
 
 main() int uses alloc io state:
  run_demo() !_ { eputs("window_ui: demo failed"); return 1 }
  0
 
-test "window_ui appkit bridge and CAMetalLayer probe":
- assert(window.available() && window.appkit_probe())
+test "window_ui reports the active headless renderer":
+ win = window.open_headless("Device", 64, 48)?
+ name = win.device_name()
+ if metal.available(): assert(win.uses_gpu() && name.len > 0 && name != "cpu-sdf")
+ else: assert(!win.uses_gpu() && name == "cpu-sdf")
 
 test "window_ui headless scripted gestures, state updates, resize, clipboard, and deterministic CRC":
- ui_crc1, scene_crc1, scene1, sun1, frames1, rects1, _, mask1 = run_scripted_session(true)?
+ gpu = false
+ ui_crc1, scene_crc1, scene1, sun1, frames1, rects1, _, mask1 = run_scripted_session(true, &gpu)?
+ assert(gpu == metal.available())
  ui_crc2, scene_crc2, scene2, sun2, frames2, rects2, _, mask2 = run_scripted_session(true)?
  assert(scene1 == 2 && scene2 == 2 && sun1 > 70.0 && sun1 < 80.0 && sun1 == sun2 && mask1 == 15 && mask2 == 15)
  assert(ui_crc1 != 0 && ui_crc1 == ui_crc2 && scene_crc1 != 0 && scene_crc1 == scene_crc2)
@@ -211,21 +226,24 @@ test "window_ui headless scripted gestures, state updates, resize, clipboard, an
  win.present(u.draw_list()); c2 = win.last_frame_crc()
  assert(c1 != 0 && c1 == c2)
 
-test "window_ui gpu vs cpu pixel parity and decoupled present_rgba":
+test "window_ui renderer parity and decoupled present_rgba":
  gwin = window.open_headless("GPU", 320, 240, true)?
  cwin = window.open_headless("CPU", 320, 240, false)?
- assert(gwin.uses_gpu() && !cwin.uses_gpu())
+ gpu = metal.available()
+ assert(gwin.uses_gpu() == gpu && !cwin.uses_gpu())
  u = ui.new(512)
  cfg = default_settings(); sc = 2; sh = 75.0
  _ = render_ui_frame(&u, ui.input_new(mx = 40.0, my = 32.0), 320.0, 240.0, &sc, &sh, &cfg)
  gwin.present(u.draw_list()); cwin.present(u.draw_list())
  par = compare_rgba(gwin.readback_rgba(), cwin.readback_rgba())
+ assert(gwin.uses_gpu() == gpu && (gpu || par.max_diff == 0))
  assert(par.total_px == 320 * 240 && par.within3_px * 100 >= par.total_px * 99 && par.max_diff <= 4)
  // Also check decoupled pure `std/gfx` ridgeline scene GPU-vs-CPU parity.
  dl = gfx.draw_list_new(256)
  draw_ridgeline(&dl, 320.0, 240.0, sc, sh, &cfg)
  gwin.present(&dl); cwin.present(&dl)
  spar = compare_rgba(gwin.readback_rgba(), cwin.readback_rgba())
+ assert(gwin.uses_gpu() == gpu && (gpu || spar.max_diff == 0))
  assert(spar.within3_px * 100 >= spar.total_px * 99 && spar.max_diff <= 4)
  // Decoupled raw RGBA8 presentation produces exact CRC parity.
  gwin.present_rgba(cwin.readback_rgba())

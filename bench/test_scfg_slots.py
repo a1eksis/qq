@@ -41,6 +41,14 @@ right({params}) str: z
 {setup} cb fn({"uint," * padding}str,str,str) str=left
  if b: cb=right
  v=cb({args}){read}"""
+        # Sharing the signature does not make right reachable through a fixed field.
+        # The mutable local above still joins the two targets after reassignment.
+        yield "fixed_" + owner, ["E130"] if owner == "x" else [], f"""struct Callbacks: pick,other fn({"uint," * padding}str,str,str) str
+left({params}) str: x
+right({params}) str: z
+{setup} pair=Callbacks{{left,right}}
+ copy=pair
+ v=copy.pick({args}){read}"""
         yield "iface_" + owner, returned, f"""iface Select: pick({params}) str
 struct L: n uint
 struct R: n uint

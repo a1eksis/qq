@@ -22,7 +22,6 @@ pub(super) struct FnValues {
 
 impl FnValues {
     fn known_fn(&self, expr_res: &HashMap<ExprId, ExprRes>, fns: &[FnSig], callee: ExprId, nargs: usize) -> Option<FnId> {
-        if nargs >= 64 { return None; }
         let target = self.target(callee)?;
         let &ExprRes::FnVal(f) = expr_res.get(&target)? else { return None };
         let sig = &fns[f.0 as usize];
@@ -134,6 +133,8 @@ impl Checker<'_> {
     }
 
     pub(super) fn known_fn(&self, callee: ExprId, nargs: usize) -> Option<FnId> {
+        // Legacy callers still use a fixed-width argument mask.
+        if nargs >= 64 { return None; }
         self.fn_values.known_fn(&self.expr_res, &self.fns, callee, nargs)
     }
 }

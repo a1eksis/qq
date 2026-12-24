@@ -1094,6 +1094,35 @@ main() uses alloc io mem sync panic:
  puts("OK")
 """,
     ),
+    TsanCase(
+        name="hash_seed_concurrent_init",
+        description="Concurrent first-use OS hash seed initialization and counter mixing",
+        code="""import std/sync
+
+struct SeedBatch:
+ seeds uint[64]
+
+seed_worker(raw uint) uses mem panic:
+ batch = raw as *SeedBatch
+ for i..64:
+  batch.seeds[i] = sys_hash_seed()
+
+main() uses alloc io mem sync panic:
+ a SeedBatch
+ b SeedBatch
+ c SeedBatch
+ d SeedBatch
+ trust:
+  ta = sync.spawn(seed_worker, (&a) as uint) !_: trap()
+  tb = sync.spawn(seed_worker, (&b) as uint) !_: trap()
+  tc = sync.spawn(seed_worker, (&c) as uint) !_: trap()
+  td = sync.spawn(seed_worker, (&d) as uint) !_: trap()
+  _ = ta.join(); _ = tb.join(); _ = tc.join(); _ = td.join()
+ for i..64:
+  assert(a.seeds[i] != 0 && b.seeds[i] != 0 && c.seeds[i] != 0 && d.seeds[i] != 0)
+ puts("OK")
+""",
+    ),
 
 ]
 

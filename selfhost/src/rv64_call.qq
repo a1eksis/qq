@@ -64,6 +64,16 @@ _emit_fn_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint):
   all_sc = true
   for pi..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + pi].ty) { all_sc = false; break } }
   if all_sc && nslots <= 8:
+   if !is_m && !hs && ex.ival == f.par_n && ei.ord_s == 0 && f.par_n <= 8:
+    srcs uint[8]; dsts uint[8]; pinned = true
+    for ai..f.par_n:
+     av = g.sm.ctx.cargs[ex.d + ai].val; pt = g.sm.fparams[f.par_s + ai].ty
+     pr = rv_reg.pinned_read(g, av)
+     if pr == 0 || !rv_reg.can_simple(g, av, pt) { pinned = false; break }
+     srcs[ai] = pr; dsts[ai] = A0 + ai
+    if pinned:
+     rv_reg.emit_par_moves(&g.a, dsts[..f.par_n], srcs[..f.par_n], f.par_n)
+     call_fn(g, fid); return
    rest_simple = true
    for ai..ex.ival:
     if !is_m && ai == 0: continue

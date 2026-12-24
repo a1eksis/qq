@@ -66,13 +66,22 @@ pkg valid_ip_literal(h str) bool:
  while i<h.len { c=h[i]; if !_is_unres(c)&&!_is_sub_delim(c)&&c!=':': return false; i++ }
  i>start
 
-// RFC reg-name syntax. Validation does not decode or normalize the spelling.
+// Returns true for percent-encoded control, space, DEL, or authority-delimiter octets forbidden in hosts.
+pkg bad_host_pct(hi, lo byte) bool:
+ b = (hi << 4) | lo
+ b <= 0x20 || b == 0x7f || (b in '/', '\\', '?', '#', '@')
+
+// RFC reg-name syntax. Rejects malformed escapes and percent-encoded C0/DEL/slash octets.
 pkg valid_reg_name(h str) bool:
  i=0
  while i<h.len:
   c=h[i]
   if _is_unres(c)||_is_sub_delim(c): i++
-  elif c=='%' { if h.len-i<3||_CLS[h[i+1] as uint]>'?'||_CLS[h[i+2] as uint]>'?': return false; i+=3 }
+  elif c=='%':
+   if h.len-i<3: return false
+   hi=_CLS[h[i+1] as uint]-'0'; lo=_CLS[h[i+2] as uint]-'0'
+   if (hi|lo)>15||bad_host_pct(hi,lo): return false
+   i+=3
   else: return false
  true
 
@@ -108,7 +117,7 @@ parse_target(s str) (Url,str)!badurl:
    elif c=='%':
     if n-k<3: fail badurl
     hi=_CLS[s[k+1] as uint]-'0'; lo=_CLS[s[k+2] as uint]-'0'
-    if (hi|lo)>15||(hi|lo)==0: fail badurl
+    if (hi|lo)>15||bad_host_pct(hi,lo): fail badurl
     k+=3
    else: break
   if k==i: fail badurl
@@ -151,6 +160,11 @@ parse_target(s str) (Url,str)!badurl:
  query=if qi<end: s[qi+1..end] else: ""
  (Url{=scheme host path query port},s[ae..end])
 
+_slash_piece(path str,i,end uint) uint:
+ if i<end&&path[i]=='/': return 1
+ if end-i>=3&&path[i]=='%'&&path[i+1]=='2'&&(path[i+2]=='f'||path[i+2]=='F'): return 3
+ 0
+
 _dot_piece(path str,i,end uint) uint:
  if i<end&&path[i]=='.': return 1
  if end-i>=3&&path[i]=='%'&&path[i+1]=='2'&&(path[i+2]=='e'||path[i+2]=='E'): return 3
@@ -165,36 +179,40 @@ _dot_kind(path str,lo,hi uint) uint:
  if w>0&&i+w==hi: return 2
  0
 
-/// Resolves literal and percent-encoded dot segments in HTTP(S) URL paths.
+_next_slash(path str,i,n uint) uint:
+ while i<n:
+  if _slash_piece(path,i,n)>0: return i
+  i++
+ n
+
+_pop_seg(out *str.Buf,is_abs bool):
+ if out.len==0: return
+ while out.len>0&&out[out.len-1]!='/': out.truncate(out.len-1)
+ if out.len>0:
+  if is_abs||out.len>1||out[0]!='/': out.truncate(out.len-1)
+
+/// Resolves literal and percent-encoded dot segments and slash separators in URL paths.
 normalize_path(path str) str.Buf uses alloc:
  n=path.len
  if n==0 { out=str.buf_with_cap(1); out.push_byte('/'); return out }
- out=str.buf_with_cap(n)
- i=0
+ is_abs=_slash_piece(path,0,n)>0
+ out=str.buf_with_cap(n); i=0
  while i<n:
-  if path[i]=='/':
-   j=i+1; while j<n&&path[j]!='/': j++
-   dots=_dot_kind(path,i+1,j)
-   if dots==1:
-    if j==n { out.push_byte('/'); break }
-    i=j; continue
+  sw=_slash_piece(path,i,n)
+  if sw>0:
+   seg_lo=i+sw; j=_next_slash(path,seg_lo,n); dots=_dot_kind(path,seg_lo,j)
+   if dots==1 { if j==n { if is_abs||out.len>0: out.push_byte('/'); break }; i=j; continue }
    if dots==2:
-    while out.len>0&&out[out.len-1]!='/': out.truncate(out.len-1)
-    if out.len>0: out.truncate(out.len-1)
-    if j==n { out.push_byte('/'); break }
+    _pop_seg(&out,is_abs)
+    if j==n { if is_abs||out.len>0: out.push_byte('/'); break }
     i=j; continue
-   out.push(path[i..j]); i=j
+   if is_abs||out.len>0: out.push_byte('/')
+   out.push(path[seg_lo..j]); i=j
   else:
-   j=i; while j<n&&path[j]!='/': j++
-   dots=_dot_kind(path,i,j)
-   if dots==1:
-    if j==n: break
-    i=j+1; continue
-   if dots==2:
-    if j==n { i=n; continue }
-    i=j+1; continue
+   j=_next_slash(path,i,n); dots=_dot_kind(path,i,j)
+   if dots==1||dots==2 { if j==n: break; i=j+_slash_piece(path,j,n); continue }
    out.push(path[i..j]); i=j
- if out.len==0&&path.len>0&&path[0]=='/': out.push_byte('/')
+ if out.len==0&&is_abs: out.push_byte('/')
  out
 
 const _HEX = "0123456789ABCDEF"
@@ -282,36 +300,53 @@ query_get_dec(query,key str) str.Buf!badurl uses alloc:
  decode(raw)?
 
 /// Appends RFC 3986 query pairs to a caller-owned buffer without per-field temporaries.
-/// Keys and values are percent-encoded. A prefix with `/` and no `?` is a path, even if it ends in `&`.
-struct Query: _out *str.Buf, _prefix_len uint
+/// Keys and values are percent-encoded, inserting before any trailing `#fragment`.
+struct Query: _out *str.Buf, _prefix_len, _frag_off uint
 
-/// Builds on a path or query without a fragment. Only the first `?` starts the query. Existing pairs use `&`.
-query(out *str.Buf) Query: Query{_out=out _prefix_len=out.len}
+/// Builds on a URL, path, or query string, keeping any trailing `#fragment` at the end.
+query(out *str.Buf) Query:
+ foff=str.index_of_byte(out.as_str(),'#') ?? out.len
+ Query{_out=out _prefix_len=foff _frag_off=foff}
 
-Query._start() uses alloc:
- n=_out.len
- if n==0: return
- last=_out[n-1]
- if n==_prefix_len:
-  s=_out.as_str()
-  if sep=str.index_of_byte(s,'?'):
-   if sep+1==n: return
-  elif s[0]=='/'||str.index_of_byte(s,'/')!=none { _out.push_byte('?'); return }
- elif last=='?': return
- if last!='&': _out.push_byte('&')
+_is_raw_query_prefix(s str) bool:
+ if s.len==0||s[0]=='/'||str.index_of_byte(s,'/')!=none: return false
+ str.index_of_byte(s,'=')!=none||s[s.len-1]=='&'
 
-Query._key(key str) uses alloc { _start(); encode_into(key,_out); _out.push_byte('=') }
+Query._insert_pair(key str,has_val bool,val str,kind uint,uv uint,iv int,bv bool) uses alloc:
+ n=_frag_off
+ frag_len=_out.len-n
+ tail=str.buf_new()
+ if frag_len>0 { tail.push(_out.as_str()[n..]); _out.truncate(n) }
+ if n>0:
+  last=_out[n-1]
+  if n==_prefix_len:
+   s=_out.as_str()
+   if sep=str.index_of_byte(s,'?'):
+    if sep+1<n&&last!='&': _out.push_byte('&')
+   elif _is_raw_query_prefix(s):
+    if last!='&': _out.push_byte('&')
+   else: _out.push_byte('?')
+  elif last!='?'&&last!='&': _out.push_byte('&')
+ encode_into(key,_out)
+ if has_val:
+  _out.push_byte('=')
+  if kind==0: encode_into(val,_out)
+  elif kind==1: _out.push_u64(uv)
+  elif kind==2: _out.push_i64(iv)
+  else: _out.push_bool(bv)
+ _frag_off=_out.len
+ if frag_len>0: _out.push(tail.as_str())
 
 /// Appends one percent-encoded `key=value` pair.
-Query.add(key,val str) uses alloc { _key(key); encode_into(val,_out) }
+Query.add(key,val str) uses alloc { _insert_pair(key,true,val,0,0,0,false) }
 /// Appends one percent-encoded flag without an equals sign.
-Query.flag(key str) uses alloc { _start(); encode_into(key,_out) }
+Query.flag(key str) uses alloc { _insert_pair(key,false,"",0,0,0,false) }
 /// Appends an unsigned decimal query value without a temporary buffer.
-Query.add_u64(key str,val uint) uses alloc { _key(key); _out.push_u64(val) }
+Query.add_u64(key str,val uint) uses alloc { _insert_pair(key,true,"",1,val,0,false) }
 /// Appends a signed decimal query value without a temporary buffer.
-Query.add_i64(key str,val int) uses alloc { _key(key); _out.push_i64(val) }
+Query.add_i64(key str,val int) uses alloc { _insert_pair(key,true,"",2,0,val,false) }
 /// Appends `true` or `false` as a query value.
-Query.add_bool(key str,val bool) uses alloc { _key(key); _out.push_bool(val) }
+Query.add_bool(key str,val bool) uses alloc { _insert_pair(key,true,"",3,0,0,val) }
 /// Appends the text from `Buf.push_f64`, encoding a positive exponent's `+` as `%2B`.
 Query.add_f64(key str,val f64) uses alloc { tmp byte[64]; add(key,str_float.fmt_f64(val,tmp)) }
 
@@ -393,13 +428,22 @@ test "url adversarial RFC 3986 hardening and path normalization":
  // Invalid % escapes and %00 NUL smuggling in host, path, query, and fragment.
  assert(_bad_url("http://ex.com/a%")&&_bad_url("http://ex.com/a%2")&&_bad_url("http://ex.com/a%GG")&&_bad_url("http://ex.com/a%00b"))
  assert(_bad_url("http://ex.com/?k=%2")&&_bad_url("http://ex.com/?k=%00")&&_bad_url("http://ex.com/#%ZZ")&&_bad_url("http://a%00b/"))
- // RFC 3986 §5.2.4 path normalization (blocks .. traversal above root).
+ // Host percent-encoded NUL/CR/LF/DEL/slash rejection (#51)
+ for bad_h in ["http://a%00b/", "http://a%0db/", "http://a%0Db/", "http://a%0ab/", "http://a%0Ab/", "http://a%7fb/", "http://a%7Fb/", "http://a%2fb/", "http://a%2Fb/", "http://a%1fb/"]:
+  assert(_bad_url(bad_h))
+ u_ok = parse("http://a%41b.example/")?; assert(u_ok.host == "a%41b.example")
+ // RFC 3986 §5.2.4 path normalization (blocks .. traversal above root, preserves relative paths, resolves %2e/%2f) (#10)
  n1=normalize_path("/a/b/c/./../../g"); n2=normalize_path("/../../etc/passwd"); n3=normalize_path("/a/b/..")
  n4=normalize_path("/a/b/."); n5=normalize_path(""); n6=normalize_path("mid/content=5/../6")
  n7=normalize_path("/a/%2e/b"); n8=normalize_path("/a/.%2E/b"); n9=normalize_path("/a/%2e./b")
  n10=normalize_path("/a/%2E%2e/b"); n11=normalize_path("/a/%2e.x/b"); n12=normalize_path("/a//%2e%2e/b")
+ n13=normalize_path("a/../../../secret"); n14=normalize_path("../../../secret")
+ n15=normalize_path("/a/%2e%2e%2fsecret"); n16=normalize_path("a/%2e%2e%2f%2e%2e%2fsecret")
+ n17=normalize_path("/a/b%2F%2e%2e%2Fc"); n18=normalize_path("a/b/..")
  assert(n1.as_str()=="/a/g"&&n2.as_str()=="/etc/passwd"&&n3.as_str()=="/a/"&&n4.as_str()=="/a/b/"&&n5.as_str()=="/"&&n6.as_str()=="mid/6")
  assert(n7.as_str()=="/a/b"&&n8.as_str()=="/b"&&n9.as_str()=="/b"&&n10.as_str()=="/b"&&n11.as_str()=="/a/%2e.x/b"&&n12.as_str()=="/a/b")
+ assert(n13.as_str()=="secret"&&n14.as_str()=="secret"&&n15.as_str()=="/secret"&&n16.as_str()=="secret")
+ assert(n17.as_str()=="/a/c"&&n18.as_str()=="a/")
 
 test "preserve absent and empty queries in request targets":
  a,x=parse_target("http://example.test/items#?")?
@@ -432,3 +476,12 @@ test "url query builder encodes pairs and typed values in one buffer":
  escaped=str.buf_new(); qe=query(&escaped); qe.add("a&b","x=y"); qe.flag("sp ace")
  qe.add_f64("scale",1e16); qe.add_f64("step",1e-6)
  assert(escaped=="a%26b=x%3Dy&sp%20ace&scale=1e%2B16&step=1e-6")
+ // Preserve #fragment and slashless relative paths (#50)
+ fr=str.buf_from("http://h/p#f"); qf=query(&fr); qf.add("a","1"); qf.add("b","2")
+ assert(fr=="http://h/p?a=1&b=2#f")
+ fr2=str.buf_from("http://h/p?x=0#sec"); qf2=query(&fr2); qf2.add("y","1")
+ assert(fr2=="http://h/p?x=0&y=1#sec")
+ fr3=str.buf_from("items#top"); qf3=query(&fr3); qf3.add("a","1")
+ assert(fr3=="items?a=1#top")
+ rel=str.buf_from("items"); qrel=query(&rel); qrel.add("a","1"); qrel.flag("f")
+ assert(rel=="items?a=1&f")

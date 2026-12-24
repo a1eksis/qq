@@ -1,37 +1,151 @@
-/// HTTP Host grammar, shared by inbound fields and outbound request builders.
+/// HTTP Host authority, request-target, and keep-alive helpers shared by `std/http` and `std/http_frame`.
+import std/http
+import std/http_wire
+import std/str
 import std/url
+import std/vec
 
-/// Validates uri-host [ ":" port ], preserving the RFC's empty Host case.
-pkg valid(s str) bool:
- if s.len==0: return true
- i=0
- if s[0]=='[':
-  i=1
-  while i<s.len&&s[i]!=']': i++
-  if i==s.len||!url.valid_ip_literal(s[1..i]): return false
-  i++
- else:
-  while i<s.len&&s[i]!=':': i++
-  if !url.valid_reg_name(s[..i]): return false
- if i==s.len: return true
- if s[i]!=':': return false
- i++
- while i<s.len { if s[i]<'0'||s[i]>'9': return false; i++ }
- true
-
-/// Connection hosts are separate from the port and may contain bare IPv6.
-pkg endpoint(s str) bool:
- if s.len==0: return false
- if s[0]=='[': return s.len>=3&&s[s.len-1]==']'&&url.valid_ip_literal(s[1..s.len-1])
+/// Validates a non-empty host component (`reg-name`, bracketed `IP-literal`, or bare IPv6 if `bare_v6`).
+_valid_host(s str, bare_v6 bool) bool:
+ if s.len == 0: return false
+ if s[0] == '[':
+  return s.len >= 3 && s[s.len - 1] == ']' && url.valid_ip_literal(s[1..s.len - 1])
  if url.valid_reg_name(s): return true
- // IPvFuture is only valid in brackets. An unbracketed literal must be IPv6.
- for c in s: if c==':': return url.valid_ip_literal(s)&&s[0]!='v'&&s[0]!='V'
+ if bare_v6:
+  for c in s: if c == ':': return url.valid_ip_literal(s) && s[0] != 'v' && s[0] != 'V'
  false
 
-test "Host authority grammar preserves valid RFC spellings":
- for s in ["","example.com","example.com:80","example.com:","example.com:0","example.com:65536","[::1]","[::1]:8080","[2001:db8::ffff:192.0.2.128]","[v1.a:b]","a%41.example","a!$&'()*+,;=._~-"]:
+/// Validates a non-empty decimal TCP port in `1..=65535`.
+_valid_port(s str) bool:
+ if s.len == 0 || s.len > 5: return false
+ v = 0
+ for c in s:
+  if c < '0' || c > '9': return false
+  v = v * 10 + ((c - '0') as uint)
+ v >= 1 && v <= 65535
+
+/// Validates RFC 9110 `Host = uri-host [ ":" port ]` with non-empty host and valid port `1..=65535`.
+pkg valid(s str) bool:
+ if s.len == 0: return false
+ i = 0
+ if s[0] == '[':
+  i = 1
+  while i < s.len && s[i] != ']': i++
+  if i == s.len || !_valid_host(s[..i + 1], false): return false
+  i++
+ else:
+  while i < s.len && s[i] != ':': i++
+  if !_valid_host(s[..i], false): return false
+ if i == s.len: return true
+ if s[i] != ':': return false
+ _valid_port(s[i + 1..])
+
+/// Connection hosts are separate from the port and may contain bare IPv6.
+pkg endpoint(s str) bool: _valid_host(s, true)
+
+// Returns true for RFC 3986 path/query bytes permitted in HTTP/1.1 origin-form targets.
+_target_byte(c byte) bool:
+ if c <= 0x20 || c >= 0x7f: return false
+ if c in '\\', '#', '[', ']', '"', '<', '>', '^', '`', '{', '|', '}': return false
+ true
+
+// Validates percent-encoded sequences in origin/absolute request-target path/query parts.
+_valid_target_chars(s str) bool:
+ i = 0
+ while i < s.len:
+  c = s[i]
+  if !_target_byte(c): return false
+  if c == '%':
+   if s.len - i < 3: return false
+   if !str.is_hex(s[i + 1]) || !str.is_hex(s[i + 2]): return false
+   if s[i + 1] == '0' && s[i + 2] == '0': return false
+   i += 3
+  else: i++
+ true
+
+/// Validates an RFC 9112 §3.2 request-target for `method` (`origin-form`, `absolute-form`,
+/// `authority-form` for `CONNECT`, or `asterisk-form` `*` for `OPTIONS`).
+pkg valid_target(method, target str) bool:
+ if target.len == 0: return false
+ if target == "*": return method == "OPTIONS"
+ if method == "CONNECT":
+  c = str.index_of_byte(target, ':') else return false
+  if target[0] == '[':
+   rb = str.index_of_byte(target, ']') else return false
+   if rb + 1 >= target.len || target[rb + 1] != ':': return false
+   return valid(target)
+  return c > 0 && valid(target)
+ if target[0] == '/':
+  if target.len >= 2 && target[1] == '/': return false
+  return _valid_target_chars(target)
+ if target.len >= 7 && (str.eq_ignore_ascii(target[..7], "http://") || (target.len >= 8 && str.eq_ignore_ascii(target[..8], "https://"))):
+  if str.index_of_byte(target, '#') != none: return false
+  _, tail = url.parse_target(target) !badurl: return false
+  return _valid_target_chars(tail)
+ false
+
+// Checks whether a comma-separated RFC 9110 Connection header value contains `tok` (ASCII CI).
+_conn_has_token(val, tok str) bool:
+ i = 0
+ while i < val.len:
+  while i < val.len && (val[i] == ',' || val[i] == ' ' || val[i] == '\t'): i++
+  s = i
+  while i < val.len && val[i] != ',': i++
+  e = i
+  while e > s && (val[e - 1] == ' ' || val[e - 1] == '\t'): e--
+  if e > s && str.eq_ignore_ascii(val[s..e], tok): return true
+ false
+
+/// Scans all `Connection` headers in `raw`/`hs` and returns bitmask: 1=close, 2=keep-alive.
+_conn_flags(raw const *str.Buf, hs const *vec.Vec<http.Header>) uint:
+ s = raw.as_str()
+ fl = 0
+ for h in hs:
+  if h.name_len != 10 || (s[h.name_off] | 32) != 'c': continue
+  if !str.eq_ignore_ascii(s[h.name_off..h.name_off + 10], "connection"): continue
+  v = s[h.val_off..h.val_off + h.val_len]
+  if _conn_has_token(v, "close"): fl |= 1
+  if _conn_has_token(v, "keep-alive"): fl |= 2
+ fl
+
+/// True if `raw` begins with an HTTP/1.0 request or response start-line.
+_is_http10_raw(raw const *str.Buf, is_req bool) bool:
+ s = raw.as_str()
+ if !is_req: return str.starts_with(s, "HTTP/1.0 ")
+ bad = false
+ le = http_wire.crlf(s, 0, s.len, &bad) else return false
+ le >= 8 && s[le - 8..le] == "HTTP/1.0"
+
+/// Scans `Resp` headers for explicit framing (`Content-Length` or `Transfer-Encoding`).
+_is_close_delim(raw const *str.Buf, hs const *vec.Vec<http.Header>, st uint) bool:
+ if st < 200 || st == 204 || st == 205 || st == 304: return false
+ s = raw.as_str()
+ for h in hs:
+  if h.name_len == 14 && (s[h.name_off] | 32) == 'c' && str.eq_ignore_ascii(s[h.name_off..h.name_off + 14], "content-length"): return false
+  if h.name_len == 17 && (s[h.name_off] | 32) == 't' && str.eq_ignore_ascii(s[h.name_off..h.name_off + 17], "transfer-encoding"): return false
+ true
+
+/// Evaluates RFC 9112 §9.3 connection persistence from HTTP version, framing, and `Connection` headers.
+pkg eval_keep_alive(raw const *str.Buf, hs const *vec.Vec<http.Header>, is_req bool,
+ status uint = 0, is_head bool = false) bool:
+ if !is_req && (status == 101 || (!is_head && _is_close_delim(raw, hs, status))): return false
+ fl = _conn_flags(raw, hs)
+ if (fl & 1) != 0: return false
+ if _is_http10_raw(raw, is_req): return (fl & 2) != 0
+ true
+
+test "Host authority grammar rejects empty hosts, bad ports, and encoded controls":
+ for s in ["example.com", "example.com:80", "example.com:65535", "[::1]", "[::1]:8080", "[2001:db8::ffff:192.0.2.128]", "[v1.a:b]", "a%41.example", "a!$&'()*+,;=._~-"]:
   assert(valid(s))
- for s in ["evil.com@trusted.com","a/b","[bad","a\\b","host#frag","host?q","a b","[::1]x","::1","host:abc","host:1:2","[1:2]","[v.a]","[v1.]","[v1.a%41]","a%","a%4x"]:
+ for s in ["", ":", ":80", "example.com:", "example.com:0", "example.com:65536", "example.com:999999", "a%00b", "a%0db", "a%0Ab", "a%7fb", "a%2fb", "evil.com@trusted.com", "a/b", "[bad", "a\\b", "host#frag", "host?q", "a b", "[::1]x", "::1", "host:abc", "host:1:2", "[1:2]", "[v.a]", "[v1.]", "[v1.a%41]", "a%", "a%4x"]:
   assert(!valid(s))
- assert(endpoint("::1")&&endpoint("[::1]")&&endpoint("example.com"))
- assert(!endpoint("example.com:80")&&!endpoint("")&&!endpoint("a/b"))
+ assert(endpoint("::1") && endpoint("[::1]") && endpoint("example.com") && endpoint("a%41.example"))
+ for s in ["", ":", ":80", "example.com:80", "example.com:", "a/b", "a%00b", "a%0db", "a%0ab", "a%7fb", "a%2fb"]:
+  assert(!endpoint(s))
+
+test "request-target validation enforces RFC 9112 forms":
+ assert(valid_target("GET", "/") && valid_target("GET", "/a/b?x=1&y=2") && valid_target("GET", "http://example.com:80/a?b=1"))
+ assert(valid_target("OPTIONS", "*") && valid_target("CONNECT", "example.com:443") && valid_target("CONNECT", "[::1]:443"))
+ for bad in ["", "//evil.com/a", "/a\\b", "/a#frag", "/a[0]", "/a]b", "/a b", "/a\x7f", "http://example.com/a#f", "ftp://example.com/", "relative", "*"]:
+  assert(!valid_target("GET", bad))
+ assert(!valid_target("CONNECT", "example.com") && !valid_target("CONNECT", "example.com:65536") && !valid_target("CONNECT", ":443"))

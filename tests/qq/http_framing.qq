@@ -363,3 +363,59 @@ test "http PQ HTTPS loopback (Content-Length, chunked, order, close_notify, badc
  got_to = false
  _ = http.read_req_tls_timeout(&srv5, 1024, 20, 5000) !net { got_to = true; http.Req{} } !_ { http.Req{} }
  assert(got_bc && got_bh && got_to)
+
+_norm_srv(arg uint):
+ a = arg as *uint; sv = a[0] as *http.Server
+ c = sv.accept() !_: return
+ rq = http.read_req_timeout(&c, 1024, 5000) !_: return
+ http.write_resp_timeout(&c, 200, "text/plain", rq.path(), 5000) !_: {}
+ store(a[1] as *uint, 1)
+
+test "http loopback 101 upgrade handoff, coalesced pipelining, get_url normalization, and TLS eof":
+ sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
+ // 101 Switching Protocols preserves trailing bytes in Conn and supports raw read/write handoff.
+ cli = net.connect("127.0.0.1", port)?; srv = sv.accept()?
+ _ = srv.write_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: custom\r\n\r\nHELLO")?
+ cc = http.conn_new(cli)
+ up = cc.read_resp(0, false, 5000)?
+ assert(up.status == 101 && up.body() == "" && !cc.is_open() && cc.buffered_bytes() == "HELLO")
+ _ = srv.write_str("-WORLD")?
+ buf byte[16]
+ n1 = cc.read_raw(buf[..5], 5000)?; assert(n1 == 5 && (buf[..5] as str) == "HELLO")
+ n2 = cc.read_raw(buf[..6], 5000)?; assert(n2 == 6 && (buf[..6] as str) == "-WORLD")
+ _ = cc.write_raw("ACK", 5000)?
+ sbuf byte[8]
+ sn = srv.read_into_deadline(sbuf[..3], net.deadline_after(5000)?)?
+ assert(sn == 3 && (sbuf[..3] as str) == "ACK")
+ cc.close(); srv.close()
+ // One-shot read_req handles coalesced pipelined GET and Content-Length POST requests.
+ c2 = net.connect("127.0.0.1", port)?; s2 = sv.accept()?
+ _ = c2.write_str("GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET /second HTTP/1.1\r\nHost: x\r\n\r\n")?
+ q2 = http.read_req_timeout(&s2, 64, 5000)?
+ assert(q2.method() == "GET" && q2.path() == "/first" && q2.body() == "")
+ c2.close(); s2.close()
+ c3 = net.connect("127.0.0.1", port)?; s3 = sv.accept()?
+ _ = c3.write_str("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nokGET /q HTTP/1.1\r\nHost: x\r\n\r\n")?
+ q3 = http.read_req_timeout(&s3, 64, 5000)?
+ assert(q3.method() == "POST" && q3.path() == "/p" && q3.body() == "ok")
+ c3.close(); s3.close()
+ // get_url normalizes dot and encoded slash segments before sending the request target.
+ done = 0; args uint[2] = [(&sv) as uint, (&done) as uint]
+ th = sync.spawn(_norm_srv, (&args[0]) as uint) !_: trap()
+ addr = f"http://127.0.0.1:{port}/a/b/../../c/%2e%2e/d?x=1"
+ body = http.get_url(addr.as_str(), 1024, 5)?
+ assert(body.as_str() == "/d?x=1")
+ th.close(); assert(done == 1)
+ // TLS read_req_tls and send_tls map authenticated close_notify without close_delim to eof.
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..], pk[..])?
+ tc1, ts1 = _pq_pair(&sv, port, seed[..] as str, pk[..] as str)?
+ tc1.shutdown()
+ got_eof1 = false
+ _ = http.read_req_tls_timeout(&ts1, 1024, 2000, 5000) !eof { got_eof1 = true; http.Req{} } !_ { http.Req{} }
+ ts1.shutdown()
+ tc2, ts2 = _pq_pair(&sv, port, seed[..] as str, pk[..] as str)?
+ ts2.shutdown()
+ got_eof2 = false
+ _ = http.send_tls_timeout(&tc2, "GET", "pq.local", port, "/", "", "", 1024, 5000) !eof { got_eof2 = true; http.Resp{} } !_ { http.Resp{} }
+ assert(got_eof1 && got_eof2)
+ tc2.shutdown(); sv.close()

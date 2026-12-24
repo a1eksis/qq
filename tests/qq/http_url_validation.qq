@@ -1,0 +1,103 @@
+/// Pure protocol-validation regression tests for HTTP/1.1 framing, request targets, header caps,
+/// keep-alive predicates, 101 upgrades, and URL normalization/query handling (portable across wasm32).
+import std/http
+import std/str
+import std/url
+
+_parse_req_err(src str, lim uint) uint uses alloc:
+ _ = http.parse_req_buf(str.buf_from(src), lim) !badhttp: return 1 !limit: return 2
+ 0
+
+_parse_resp_err(src str, lim uint, is_head bool = false) uint uses alloc:
+ _ = http.parse_resp_buf(str.buf_from(src), lim, is_head) !badhttp: return 1 !limit: return 2
+ 0
+
+_bad_url(s str) bool { _ = url.parse(s) !badurl: return true; false }
+
+test "Host authority and URL host percent-escape validation":
+ for bad in [
+  "http://a%00b/", "http://a%0db/", "http://a%0Db/", "http://a%0ab/", "http://a%0Ab/",
+  "http://a%7fb/", "http://a%7Fb/", "http://a%2fb/", "http://a%2Fb/", "http://a%1fb/",
+  "http://a%20b/", "http://a%3fb/", "http://a%23b/", "http://a%40b/", "http://a%5cb/",
+ ]: assert(_bad_url(bad))
+ for bad_h in ["", ":", ":80", "example.com:", "example.com:0", "example.com:65536",
+  "a%00b", "a%0db", "a%0ab", "a%7fb", "a%2fb", "a%20b", "a%5cb"]:
+  raw_h = f"GET / HTTP/1.1\r\nHost: {bad_h}\r\n\r\n"
+  assert(_parse_req_err(raw_h.as_str(), 64) == 1)
+ u = url.parse("http://a%41b.example/")?; assert(u.host == "a%41b.example")
+
+test "URL normalize_path relative depth and encoded dot/slash segments":
+ assert(url.normalize_path("a/../../../secret").as_str() == "secret")
+ assert(url.normalize_path("../../../secret").as_str() == "secret")
+ assert(url.normalize_path("/a/%2e%2e%2fsecret").as_str() == "/secret")
+ assert(url.normalize_path("a/%2e%2e%2f%2e%2e%2fsecret").as_str() == "secret")
+ assert(url.normalize_path("/a/b%2F%2e%2e%2Fc").as_str() == "/a/c")
+ assert(url.normalize_path("a/b/..").as_str() == "a/")
+ assert(url.normalize_path("/a/b/%2e%2e").as_str() == "/a/")
+ assert(url.normalize_path("a/%2e%2e").as_str() == "")
+ assert(url.normalize_path("a/..").as_str() == "")
+
+test "URL Query preserves fragments and handles slashless relative paths":
+ fr = str.buf_from("http://h/p#f"); qf = url.query(&fr); qf.add("a", "1"); qf.add("b", "2")
+ assert(fr.as_str() == "http://h/p?a=1&b=2#f")
+ fr2 = str.buf_from("http://h/p?x=0#sec"); qf2 = url.query(&fr2); qf2.add("y", "1")
+ assert(fr2.as_str() == "http://h/p?x=0&y=1#sec")
+ fr3 = str.buf_from("items#top"); qf3 = url.query(&fr3); qf3.add("a", "1")
+ assert(fr3.as_str() == "items?a=1#top")
+ rel = str.buf_from("items"); qrel = url.query(&rel); qrel.add("a", "1"); qrel.flag("f")
+ assert(rel.as_str() == "items?a=1&f")
+ raw = str.buf_from("a=1"); qraw = url.query(&raw); qraw.add("b", "2")
+ assert(raw.as_str() == "a=1&b=2")
+
+test "HTTP Resp.should_keep_alive, HEAD parse_resp_buf, 101 bytes, and header count cap":
+ // Close-delimited responses cannot keep alive.
+ rc = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\n\r\nhello"), 64)?
+ assert(!rc.should_keep_alive())
+ rc10 = http.parse_resp_buf(str.buf_from("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\nhi"), 64)?
+ assert(!rc10.should_keep_alive())
+ // Explicitly framed or bodyless responses keep alive on HTTP/1.1 unless Connection: close.
+ rcl = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"), 64)?
+ assert(rcl.should_keep_alive())
+ r204 = http.parse_resp_buf(str.buf_from("HTTP/1.1 204 No Content\r\n\r\n"), 64)?
+ assert(r204.should_keep_alive())
+ r304 = http.parse_resp_buf(str.buf_from("HTTP/1.1 304 Not Modified\r\n\r\n"), 64)?
+ assert(r304.should_keep_alive())
+ r205 = http.parse_resp_buf(str.buf_from("HTTP/1.1 205 Reset Content\r\n\r\n"), 64)?
+ assert(r205.should_keep_alive())
+ // HEAD responses accept Content-Length or Transfer-Encoding: chunked with zero body bytes.
+ rh_cl = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n"), 0, true)?
+ assert(rh_cl.status == 200 && rh_cl.body() == "" && rh_cl.should_keep_alive())
+ rh_ch = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"), 0, true)?
+ assert(rh_ch.status == 200 && rh_ch.body() == "" && rh_ch.should_keep_alive())
+ assert(_parse_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", 64, true) == 1)
+ assert(_parse_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 64, false) == 1)
+ // 101 Switching Protocols preserves trailing protocol bytes without failing badhttp.
+ raw101 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nFRAME123"
+ r101 = http.parse_resp_buf(str.buf_from(raw101), 0)?
+ assert(r101.status == 101 && r101.body() == "" && !r101.should_keep_alive())
+ assert(r101.upgrade_bytes() == "FRAME123" && r101.head_len() + 8 == raw101.len)
+ empty_b = r101.into_body(); assert(empty_b.len == 0)
+ // Header count cap: 256 headers accepted, 257 rejected.
+ ok_h = str.buf_from("GET / HTTP/1.1\r\nHost: example.com\r\n")
+ for i..255: ok_h.push(f"X-H{i}: v\r\n")
+ ok_h.push("\r\n")
+ rq_ok = http.parse_req_buf(ok_h, 0)?; assert(rq_ok.headers.len == 256)
+ bad_h = str.buf_from("GET / HTTP/1.1\r\nHost: example.com\r\n")
+ for i..256: bad_h.push(f"X-H{i}: v\r\n")
+ bad_h.push("\r\n")
+ assert(_parse_req_err(bad_h.as_str(), 0) == 1)
+ bad_r = str.buf_from("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n")
+ for i..256: bad_r.push(f"X-H{i}: v\r\n")
+ bad_r.push("\r\n")
+ assert(_parse_resp_err(bad_r.as_str(), 0) == 1)
+ // Request-target validation on parse_req_buf and outbound request.
+ for bad_t in ["//evil.com/a", "/a\\b", "/a#frag", "/a[0]", "/a]b", "/a%00b", "relative", "*"]:
+  raw_t = f"GET {bad_t} HTTP/1.1\r\nHost: example.com\r\n\r\n"
+  assert(_parse_req_err(raw_t.as_str(), 0) == 1)
+  rej = false
+  _ = http.request_timeout("GET", "127.0.0.1", 1, bad_t, "", "", 0, 100) !badhttp { rej = true; http.Resp{} } !_ { http.Resp{} }
+  assert(rej)
+ ropt = http.parse_req_buf(str.buf_from("OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n"), 0)?
+ assert(ropt.path() == "*")
+ rcon = http.parse_req_buf(str.buf_from("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"), 0)?
+ assert(rcon.path() == "example.com:443")

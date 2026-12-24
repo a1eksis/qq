@@ -19,7 +19,7 @@ type TlsWriteErr = net|badhttp|badlen|seqovf|closed
 /// Byte-offset header span into an owning `Resp.raw` or `Req.raw` buffer.
 struct Header: name_off, name_len, val_off, val_len uint
 /// Parsed HTTP/1.1 response owning `raw` and `headers`.
-struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
+struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, is_head bool
 /// Parsed HTTP/1.1 request owning `raw` and `headers`.
 struct Req: method_len, path_off, path_len uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
 /// Owned HTTP/1.1 TCP listening socket wrapper.
@@ -42,17 +42,21 @@ _body(raw const *str.Buf, off, len uint) str:
  raw.as_str()[off..off + len]
 
 /// Borrows the response body with any chunk framing removed.
-Resp.body() str: _body(&raw, body_off, body_len)
+Resp.body() str: if status == 101: "" else: _body(&raw, body_off, body_len)
 /// Consumes the response and returns its body in the original buffer, shifted to the start.
 Resp.into_body() str.Buf uses alloc:
- if body_len == 0 { close(); return str.buf_new() }
+ if status == 101 || body_len == 0 { close(); return str.buf_new() }
  http_frame.shift_buf(&raw, body_off, body_len); out = raw.take(); close(); out
 /// Borrows the first response header value matching `name`, ignoring case.
 Resp.header(name str) ?str: _find_hdr(&raw, &headers, name)
 /// Reports whether this response allows reusing the connection under RFC 9112 §9.3.
-Resp.should_keep_alive() bool: http_frame.eval_keep_alive(&raw, &headers, false)
+Resp.should_keep_alive() bool: http_host.eval_keep_alive(&raw, &headers, false, status, is_head)
+/// Returns the byte length consumed by the HTTP/1.1 response head (status line, headers, and CRLF).
+Resp.head_len() uint: body_off
+/// Returns any trailing protocol bytes preserved after a `101 Switching Protocols` response.
+Resp.upgrade_bytes() str: if status == 101: _body(&raw, body_off, body_len) else: ""
 /// Releases the response buffer and invalidates body and header views.
-Resp.close() uses alloc { raw.close(); headers.close(); body_off = 0; body_len = 0 }
+Resp.close() uses alloc { raw.close(); headers.close(); body_off = 0; body_len = 0; is_head = false }
 
 /// Borrows the request method (e.g. `"GET"`).
 Req.method() str: _body(&raw, 0, method_len)
@@ -63,25 +67,27 @@ Req.body() str: _body(&raw, body_off, body_len)
 /// Borrows the first request header value matching `name`, ignoring case.
 Req.header(name str) ?str: _find_hdr(&raw, &headers, name)
 /// Reports whether this request allows keeping the connection alive under RFC 9112 §9.3.
-Req.should_keep_alive() bool: http_frame.eval_keep_alive(&raw, &headers, true)
+Req.should_keep_alive() bool: http_host.eval_keep_alive(&raw, &headers, true)
 /// Releases request storage, invalidating method, path, header and body views.
 Req.close() uses alloc:
  raw.close(); headers.close(); method_len = 0; path_off = 0; path_len = 0; body_off = 0; body_len = 0
 
 /// Reports whether a parsed request asks to keep the TCP connection open (RFC 9112 §9.3).
 /// HTTP/1.1 defaults to keep-alive unless `Connection: close` is present. HTTP/1.0 defaults to close.
-should_keep_alive(req const *Req) bool: http_frame.eval_keep_alive(&req.raw, &req.headers, true)
+should_keep_alive(req const *Req) bool: http_host.eval_keep_alive(&req.raw, &req.headers, true)
 
-_response(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head) Resp uses alloc:
- Resp{status = h.status, body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs}
+_response(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head, is_head bool = false) Resp uses alloc:
+ Resp{status = h.status, body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs, =is_head}
 _request(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head) Req uses alloc:
  Req{method_len = h.sp1, path_off = h.sp1 + 1, path_len = h.sp2 - h.sp1 - 1,
   body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs}
 _parse_resp_impl(raw str.Buf, max_body uint, no_body bool) Resp!badhttp|limit uses alloc:
  hs = vec.with_cap<Header>(4); h = http_frame.decode(&raw, &hs, max_body, false, no_body)?
- _response(raw, hs, h)
+ _response(raw, hs, h, no_body)
 /// Parses an HTTP/1.1 response. Takes ownership of `raw` and closes it on error.
-parse_resp_buf(raw str.Buf, max_body uint) Resp!badhttp|limit uses alloc: _parse_resp_impl(raw, max_body, false)?
+/// Set `is_head=true` when parsing a response to a `HEAD` request.
+parse_resp_buf(raw str.Buf, max_body uint, is_head bool = false) Resp!badhttp|limit uses alloc:
+ _parse_resp_impl(raw, max_body, is_head)?
 /// Parses an HTTP/1.1 request. Takes ownership of `raw` and closes it on error.
 parse_req_buf(raw str.Buf, max_body uint) Req!badhttp|limit uses alloc:
  hs = vec.with_cap<Header>(4); h = http_frame.decode(&raw, &hs, max_body, true, false)?
@@ -108,6 +114,22 @@ Conn.fd() int: stream.fd
 Conn.set_nonblock(nb bool)!net uses net: stream.set_nonblock(nb)?
 /// Reports readable buffered/socket data, hangup, or socket error within `timeout_ms`.
 Conn.poll_read(timeout_ms int) bool uses net: rbuf.len > 0 || stream.poll_read(timeout_ms)
+/// Returns any unread buffered bytes (including trailing bytes after a `101 Switching Protocols` response).
+Conn.buffered_bytes() str: rbuf.as_str()
+/// Drains up to `buf.len` bytes from buffered upgrade/pipelined data, then reads from the underlying stream.
+Conn.read_raw(buf bytes, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) uint!net uses io net:
+ if rbuf.len > 0:
+  n = if buf.len < rbuf.len: buf.len else: rbuf.len
+  if n > 0:
+   for i..n: buf[i] = rbuf[i]
+   http_frame.shift_buf(&rbuf, n, rbuf.len - n)
+  return n
+ if !stream.open || stream.fd < 0: fail net
+ stream.read_into_deadline(buf, net.deadline_after(timeout_ms)?)?
+/// Writes raw protocol bytes directly to the underlying TCP stream (e.g. after `101 Switching Protocols`).
+Conn.write_raw(data str, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) uint!net uses io net:
+ if !stream.open || stream.fd < 0: fail net
+ stream.write_str_timeout(data, timeout_ms)?
 /// Releases the read buffer and closes the underlying TCP stream.
 Conn.close() uses io alloc { keep_alive = false; rbuf.close(); stream.close() }
 
@@ -187,7 +209,7 @@ Conn.request(method, host str, port uint, path, extra_hdrs, body str, max_body u
  } !badhttp { keep_alive = false; fail badhttp } !limit {
   keep_alive = false; fail limit
  } !net { keep_alive = false; fail net }
- resp = _response(raw, hs, h)
+ resp = _response(raw, hs, h, method == "HEAD")
  if !keep || cd || !resp.should_keep_alive(): keep_alive = false
  resp
 
@@ -203,7 +225,7 @@ Conn.read_resp(max_body uint, is_head bool = false,
  } !badhttp { keep_alive = false; fail badhttp } !limit {
   keep_alive = false; fail limit
  } !net { keep_alive = false; fail net }
- resp = _response(raw, hs, h)
+ resp = _response(raw, hs, h, is_head)
  if cd || !resp.should_keep_alive(): keep_alive = false
  resp
 
@@ -219,7 +241,7 @@ _req_impl(method, host str, port uint, path, eh, body str, max_body uint,
  sbuf byte[512]; rb = str.buf_new(); req_s = ""
  small = !raw_order && eh.len == 0 && body.len == 0 && method.len > 0 && host.len > 0 && path.len > 0
  if small && !(method in "POST", "PUT", "PATCH") && method.len + path.len + host.len <= 384:
-  if !http_host.endpoint(host): fail badhttp
+  if !http_host.endpoint(host) || !http_host.valid_target(method, path): fail badhttp
   o = http_wire.put_small_req(sbuf[..], method, host, port, path) else badhttp
   req_s = sbuf[..o] as str
  else:
@@ -231,7 +253,7 @@ _req_impl(method, host str, port uint, path, eh, body str, max_body uint,
  _ = c.write_str_deadline(req_s, dl)?
  raw = str.buf_new(); hs = vec.with_cap<Header>(4)
  h = http_frame.read_to(&c, &raw, &hs, max_body, is_head, dl)?
- _response(raw, hs, h)
+ _response(raw, hs, h, is_head)
 
 /// Sends an HTTP/1.1 request (`extra_hdrs` is `Name: Value\r\n` lines, validated against injection).
 request(method, host str, port uint, path, extra_hdrs, body str,
@@ -271,11 +293,9 @@ del(host str, port uint, path str, max_body uint) Resp!net|badhttp|limit uses al
 get_url(address str, max_body uint = 4194304, timeout_s uint = 15) str.Buf!badurl|fetch|limit|io uses net io alloc:
  u, target = url.parse_target(address)?; 0 < timeout_s <= 86400 else badurl
  if u.scheme == "https": return http_wire.https_get(address, max_body, timeout_s)?
- path = str.buf_new()
- if target.len == 0: target = "/"
- elif target[0] == '?':
-  path.reserve(target.len + 1); path.push_byte('/'); path.push(target); target = path.as_str()
- r = request_timeout("GET", u.host, u.port, target, "", "", max_body, (timeout_s * 1000) as int) !limit: fail limit !_: fail fetch
+ path = url.normalize_path(u.path)
+ if q = str.index_of_byte(target, '?'): path.push(target[q..])
+ r = request_timeout("GET", u.host, u.port, path.as_str(), "", "", max_body, (timeout_s * 1000) as int) !limit: fail limit !_: fail fetch
  200 <= r.status < 300 else fetch
  if r.raw.cap - r.body_len > r.body_len: return str.buf_from(r.body())
  r.into_body()
@@ -295,11 +315,8 @@ status_text(code uint) str:
 // --- One-shot HTTP/1.1 server & streaming chunk writers ---
 
 _read_req_deadline(c *net.TcpStream, max_body, dl uint) Req!net|badhttp|limit uses alloc io net:
- raw = str.buf_new(); hs = vec.with_cap<Header>(4)
- st = http_frame.rstate_new(max_body, true); h = http_frame.Head{}; rc = _MORE; tmp byte[2048]
- while rc == _MORE: rc = http_frame.read_step_dl(c, &st, &raw, tmp[..], max_body, true, false, &hs, &h, dl)
- rc == _OK else { if rc == _ELIMIT: fail limit elif rc == _ENET: fail net else: fail badhttp }
- _ = http_frame.finish(&raw, h, max_body, true, false)?; _request(raw, hs, h)
+ raw, hs, h = http_frame.read_req_one(c, max_body, dl)?
+ _request(raw, hs, h)
 /// Reads one request under the default 30-second total header-and-body deadline.
 read_req(c *net.TcpStream, max_body uint) Req!net|badhttp|limit uses alloc io net:
  _read_req_deadline(c, max_body, net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?

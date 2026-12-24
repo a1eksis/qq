@@ -434,6 +434,13 @@ impl Checker<'_> {
             if i == 0 || j == 0 { return false; }
             if !self.split_receiver(sum, f, base) { return false; }
             if !pair(i - 1, j - 1) { return ordered(sc, i - 1, j - 1); }
+            if let (Some(ExprRes::Local(a)), Some(ExprRes::Local(b))) = (
+                self.expr_res.get(&args[i - 1].value), self.expr_res.get(&args[j - 1].value))
+                && let (Some(a), Some(b)) = (sc.lookup(a), sc.lookup(b))
+                && st.split_facts.disjoint_locals(a, b) {
+                sc.auto.proof_uses += 1;
+                return true;
+            }
             let Some(x) = self.slice_arg(arena, sc, st, args[i - 1].value, true) else { return false };
             let Some(y) = self.slice_arg(arena, sc, st, args[j - 1].value, true) else { return false };
             if sc.splits.addressed.iter().any(|&v| x.touches(v) || y.touches(v)) { return false; }

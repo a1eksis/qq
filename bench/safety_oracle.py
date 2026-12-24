@@ -5735,7 +5735,7 @@ main() uses io:
 
 def _gen_slice_split(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
     variants = [
-        # Must ACCEPT (8 templates)
+        # Must ACCEPT (15 templates)
         "sp_accept_named_split_mut_read_both",
         "sp_accept_2arg_direct_and_named",
         "sp_accept_const_and_mut_pair",
@@ -5744,7 +5744,14 @@ def _gen_slice_split(rng: random.Random, seed: int, slot: int = 0, wave: str = "
         "sp_accept_param_array_vec",
         "sp_accept_nonconflicting_mut_read_both",
         "sp_accept_deferred_reuse",
-        # Must REJECT (11 templates)
+        "sp_accept_correlated_branch_join",
+        "sp_accept_correlated_loop_join",
+        "sp_accept_nested_const_reborrow",
+        "sp_accept_branch_scope_reborrow",
+        "sp_accept_correlated_multiarg_method",
+        "sp_accept_correlated_loop_method",
+        "sp_accept_correlated_deferred_method",
+        # Must REJECT (13 templates)
         "sp_reject_mut_pivot_direct",
         "sp_reject_mut_pivot_branch_loop",
         "sp_reject_mut_pivot_closure",
@@ -5756,6 +5763,8 @@ def _gen_slice_split(rng: random.Random, seed: int, slot: int = 0, wave: str = "
         "sp_reject_retain_or_escape",
         "sp_reject_global_pivot",
         "sp_reject_const_overlap",
+        "sp_reject_correlated_partial_join",
+        "sp_reject_correlated_reslice",
         # Differential Parity Probe (1 template)
         "sp_parity_default_arg_3rd",
     ]
@@ -6034,7 +6043,165 @@ main() uses io:
 """
         return GeneratedCase(seed, "slice_split", "sp_accept_reuse", code, "value", {"want": 5}, expect_accept=True, check_c11=True)
 
-    # --- Must REJECT (11 templates) ---
+    if variant == "sp_accept_correlated_branch_join":
+        code = """mix(dst []uint, src const []uint): dst[0] += src[0]
+run(a, b []uint, m uint, c bool) uint:
+ left = a[..m]
+ right = a[m..]
+ if c { left = b[..m]; right = b[m..] }
+ mix(left, right)
+ left[0] + right[0]
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ print_u(run(a, b, 2, false) + run(a, b, 2, true))
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_correlated_branch_join", code, "value", {"want": 26}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_correlated_loop_join":
+        code = """mix(dst []uint, src const []uint): dst[0] += src[0]
+run(a, b []uint, m uint, c bool, k uint) uint:
+ left = a[..m]
+ right = a[m..]
+ for i..k:
+  if c { left = b[..m]; right = b[m..] }
+ mix(left, right)
+ left[0] + right[0]
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ print_u(run(a, b, 2, false, 0) + run(a, b, 2, true, 1))
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_correlated_loop_join", code, "value", {"want": 26}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_nested_const_reborrow":
+        code = """mix(dst []uint, src const []uint): dst[0] += src[0]
+run(a []uint, m uint) uint:
+ left = a[..m]
+ right const []uint = a[m..]
+ tail const []uint = right[..]
+ deep const []uint = tail[..]
+ mix(left, deep)
+ left[0] + deep[0]
+main() uses io:
+ a = [1, 2, 3, 4]
+ print_u(run(a, 2))
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_nested_const_reborrow", code, "value", {"want": 7}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_branch_scope_reborrow":
+        code = """mix(dst []uint, src const []uint): dst[0] += src[0]
+run(a, b []uint, m uint, c bool) uint:
+ left = a[..m]
+ right = a[m..]
+ if c {
+  left = b[..m]
+  temp = b[m..]
+  right = temp[..]
+ }
+ mix(left, right)
+ left[0] + right[0]
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ print_u(run(a, b, 2, false) + run(a, b, 2, true))
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_branch_scope_reborrow", code, "value", {"want": 26}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_correlated_multiarg_method":
+        code = """struct Mixer: n uint
+Mixer.mix(dst []uint, src const []uint, k uint):
+ n++
+ dst[0] += src[k] + n
+run(a, b []uint, m uint, c bool) uint:
+ left = a[..m]
+ right = a[m..]
+ if c { left = b[..m]; right = b[m..] }
+ mixer = Mixer{}
+ mixer.mix(dst=left, k=0, src=right)
+ left[0] + right[0]
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ print_u(run(a, b, 2, false) + run(a, b, 2, true))
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_correlated_multiarg_method", code, "value", {"want": 28}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_correlated_loop_method":
+        code = """struct Mixer: n uint
+Mixer.mix(dst []uint, src const []uint):
+ n++
+ dst[0] += src[0]
+run(a, b []uint, m uint, c bool, k uint) uint:
+ left = a[..m]
+ right = a[m..]
+ for i..k:
+  if c { left = b[..m]; right = b[m..] }
+ mixer = Mixer{}
+ mixer.mix(left, right)
+ left[0] + right[0]
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ print_u(run(a, b, 2, false, 0) + run(a, b, 2, true, 1))
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_correlated_loop_method", code, "value", {"want": 26}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_accept_correlated_deferred_method":
+        code = """struct Mixer: n uint
+Mixer.mix(dst []uint, src const []uint):
+ n++
+ dst[0] += src[0]
+run(a, b []uint, m uint, c bool):
+ left = a[..m]
+ right = a[m..]
+ if c { left = b[..m]; right = b[m..] }
+ mixer = Mixer{}
+ defer mixer.mix(left, right)
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ run(a, b, 2, false)
+ run(a, b, 2, true)
+ print_u(a[0] + a[2] + b[0] + b[2])
+"""
+        return GeneratedCase(seed, "slice_split", "sp_accept_correlated_deferred_method", code, "value", {"want": 26}, expect_accept=True, check_c11=True)
+
+    if variant == "sp_reject_correlated_partial_join":
+        code = """write(dst []uint, src const []uint):
+ dst[0] = 41
+ dst[0] += src[0]
+run(a, b []uint, m uint, c bool):
+ left = a[..m]
+ right = a[m..]
+ if c: left = b[..m]
+ write(left, right)
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ run(a, b, 2, true)
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "slice_split", "sp_reject_correlated_partial_join", code, "const", {"want": 41}, expect_accept=False)
+
+    if variant == "sp_reject_correlated_reslice":
+        code = """write(dst []uint, src const []uint):
+ dst[0] = 41
+ dst[0] += src[0]
+run(a, b []uint, m uint, c bool):
+ left = a[..m]
+ right = a[m..]
+ if c { left = b[..m]; right = b[m..] }
+ write(left, right[..])
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ run(a, b, 2, true)
+ print_u(a[0])
+"""
+        return GeneratedCase(seed, "slice_split", "sp_reject_correlated_reslice", code, "const", {"want": 41}, expect_accept=False)
+
+    # --- Must REJECT (13 templates) ---
     if variant == "sp_reject_mut_pivot_direct":
         mode = rng.choice(["set_zero", "add_assign", "sub_assign", "dec", "addr_bump", "rebind_other", "unpack"])
         if mode == "set_zero":

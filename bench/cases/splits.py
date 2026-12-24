@@ -252,6 +252,50 @@ run(a,b []uint,m uint,c bool):
  l=a[..m]; r=a[m..]
  if c: l=b[..m]
  mix(l,r)"""),
+    Case("correlated_method_pair_join", "temporal", "run", "pass", """struct Mixer: n uint
+Mixer.mix(dst []uint, src const []uint, k uint=1):
+ n++
+ dst[0] += src[k] + n
+run(a, b []uint, m uint, c bool) uint:
+ left = a[..m]
+ right = a[m..]
+ if c { left = b[..m]; right = b[m..] }
+ mixer = Mixer{}
+ mixer.mix(dst=left, k=0, src=right)
+ left[0] + right[0]
+main() uses io:
+ a = [1, 2, 3, 4]
+ b = [5, 6, 7, 8]
+ print_u(run(a, b, 2, false) + run(a, b, 2, true))
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("correlated_method_overlap", """struct Mixer: n uint
+Mixer.mix(dst []uint,src const []uint):
+ n++
+ dst[0]=src[0]
+run(a,b []uint,m uint,c bool):
+ left=a[..m]; right=a[m..]
+ if c { left=b[..m]; right=b[..m] }
+ mixer=Mixer{}
+ mixer.mix(left,right)"""),
+    _check("correlated_method_loop_join", """struct Mixer: n uint
+Mixer.mix(dst []uint,src const []uint):
+ n++
+ dst[0]+=src[0]
+run(a,b []uint,m uint,c bool,k uint):
+ left=a[..m]; right=a[m..]
+ for i..k:
+  if c { left=b[..m]; right=b[m..] }
+ mixer=Mixer{}
+ mixer.mix(left,right)""", "pass"),
+    _check("correlated_method_defer_join", """struct Mixer: n uint
+Mixer.mix(dst []uint,src const []uint):
+ n++
+ dst[0]+=src[0]
+run(a,b []uint,m uint,c bool):
+ left=a[..m]; right=a[m..]
+ if c { left=b[..m]; right=b[m..] }
+ mixer=Mixer{}
+ defer mixer.mix(left,right)""", "pass"),
     _check("correlated_branch_reslice", """mix(dst []uint,src const []uint): dst[0]=src[0]
 run(a,b []uint,m uint,c bool):
  l=a[..m]; r=a[m..]

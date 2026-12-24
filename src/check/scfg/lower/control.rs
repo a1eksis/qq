@@ -114,6 +114,31 @@ impl<'a> Walker<'a> {
             }
         }
     }
+    pub(super) fn unpack(&mut self, id: StmtId, names: &'a [String], value: ExprId, shadow: bool) -> u32 {
+        let keep = self.expr_value(value);
+        let ty = self.c.ty_of(value);
+        let owning = self.facts.owns(ty);
+        let fields = match *self.c.types.get(ty) {
+            Ty::Struct(sid) => Some(&self.c.types.structs[sid.0 as usize].fields),
+            _ => None,
+        };
+        let base = if owning { self.source_place(value, keep) } else { keep };
+        for (i, name) in names.iter().enumerate() {
+            if name == "_" || !shadow && name == "self" && self.receiver_binding() { continue; }
+            let before = self.bindings.len();
+            let p = if shadow { self.bind(name) } else { self.local(name) };
+            let fresh = self.bindings.len() != before;
+            if fresh && let Some(ft) = fields.and_then(|fs| fs.get(i)).map(|f| f.ty) && self.facts.owns(ft) {
+                self.locals.push(Local { place: p, ty: ft, stmt: id, managed: false });
+            }
+            let src = self.project(base, SC_PROJ_FIELD, i as u32, value);
+            self.stmt_op(id, op(SC_MOVE).sub(1).data(p, src, p).aux(i as u32));
+        }
+        if owning && self.cfg.places.get(base as usize).is_some_and(|p| p.root_kind != SC_ROOT_TEMP) {
+            self.stmt_op(id, op(SC_MOVE).sub(1).data(SC_NO, base, SC_NO).aux(SC_NO));
+        }
+        keep
+    }
 }
 
 #[cfg(test)]

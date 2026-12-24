@@ -363,7 +363,10 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     projection::carry_backing(c, cfg, st, op, sk, dk);
                 }
                 let _ = add_event(&mut st.moved, sk, op.span);
-                if sk == srk && (root_kind(drk) == SC_ROOT_TEMP || (op.origin_expr != SC_NO && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|t| facts.owns(*t)))) { st.inval(srk, op.span, false); }
+                if (sk == srk && (root_kind(drk) == SC_ROOT_TEMP || (op.origin_expr != SC_NO && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|t| facts.owns(*t)))))
+                    || (op.subkind == 1 && op.dst == SC_NO) {
+                    st.inval(sk, op.span, false);
+                }
             }
         }
         SC_BORROW => projection::borrow(c, cfg, st, sum, op, emit_it, out),

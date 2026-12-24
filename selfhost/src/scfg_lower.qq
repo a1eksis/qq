@@ -390,10 +390,21 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
    if !w.cfg.blocks[w.block].closed: stmt_op(w,SC_TRUST,SC_TRUST_EXIT,sid,NO,NO,NO,0,0,0,0)
   SK_UNPACK:
    v=_expr(w,st.c); keep_temp=v
+   vty=if st.c<w.sm.einfo.len: w.sm.einfo[st.c].ty else: NO
+   owning=is_owns_ty(w.sm,vty)
+   base=if owning: source_place(w,st.c,v) else: v
+   tsid=if vty<w.sm.tys.len && w.sm.tys[vty].kind==K_STRUCT: w.sm.tys[vty].a else: NO
    for i..si.extra:
     lid=if si.var_id!=NO && si.var_id+i<w.sm.tids.len: w.sm.tids[si.var_id+i] else: NO
     if lid==NO: continue
-    p=mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,lid),local_root_id(w.sm,w.cfg.fn_id,lid),0); src=proj_place(w,v,SC_PROJ_FIELD,i,st.c); stmt_op(w,SC_MOVE,1,sid,p,src,p,i,0,0,0)
+    p=mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,lid),local_root_id(w.sm,w.cfg.fn_id,lid),0)
+    is_new=if i<64: (si.var2_id & (1<<i))!=0 else: (w.sm.tids[si.var_id+si.extra+(i>>6)-1] & (1<<(i & 63)))!=0
+    if is_new && tsid!=NO && i<w.sm.structs[tsid].f_n:
+     ft=w.sm.sfields[w.sm.structs[tsid].f_s+i].ty
+     if is_owns_ty(w.sm,ft): w.locals.push(LocalEntry{place=p ty=ft stmt=sid})
+    src=proj_place(w,base,SC_PROJ_FIELD,i,st.c); stmt_op(w,SC_MOVE,1,sid,p,src,p,i,0,0,0)
+   if owning && base<w.cfg.places.len && w.cfg.places[base].root_kind!=SC_ROOT_TEMP:
+    stmt_op(w,SC_MOVE,1,sid,NO,base,NO,NO,0,0,0)
   _: w.cfg.failed=true
  if w.temp_drops.len>w.temp_base:
   if w.cfg.blocks[w.block].closed: w.temp_drops.truncate(w.temp_base)

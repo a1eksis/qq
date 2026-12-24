@@ -1,0 +1,73 @@
+/// Single-symbol SDK documentation lookup.
+import ast.*; import cli_aux.*; import doc.*; import pool.*; import sigs.*
+
+is_query(a str) bool:
+ if !str.starts_with(a,"std/")||str.ends_with(a,".qq"): return false
+ i=4
+ while i<a.len:
+  if a[i]=='.': return i>4&&i+1<a.len
+  i++
+ false
+
+run_query(a str) int uses io alloc mem:
+ dot=4
+ while dot<a.len&&a[dot]!='.': dot++
+ if dot>=a.len: return 2
+ modpath=a[..dot]; symbol=a[dot+1..]
+ use sp=pool_new(); use files=vec.new<str>()
+ files.push(modpath)
+ if !resolve_cli_files(&sp,&files): return 2
+ ctx=ctx_new(); defer close_ctx_srcs(&ctx)
+ if !load.load_files(&ctx,&files): return 1
+ sm=chk.check(&ctx)
+ if ctx.errs>0: return 1
+ modname=str.path_stem(modpath)
+ found=false; selected_mi=NO; selected_di=NO; selected_fid=NO
+ notes=str.buf_new(); has_notes=false
+ for mi..sm.ctx.mods.len:
+  m=sm.ctx.mods[mi]
+  if !m.is_std||m.name!=modname: continue
+  for di..m.decl_n:
+   dl=sm.ctx.decls[m.decl_s+di]
+   if dl.kind!=DK_FN: continue
+   fd=sm.ctx.fndecls[dl.a]
+   same=fd.name==symbol
+   if fd.recv.len>0:
+    dot=0
+    while dot<symbol.len&&symbol[dot]!='.': dot++
+    same=dot<symbol.len&&symbol[..dot]==fd.recv&&symbol[dot+1..]==fd.name
+   if !same||!doc.pub_fn(sm.ctx,m,fd): continue
+   if found { io.eprintln(f"qq doc: ambiguous symbol '{a}'"); return 2 }
+   found=true; selected_mi=mi; selected_di=m.decl_s+di
+   for fi..sm.fns.len:
+    cand=sm.fns[fi]
+    if cand.module==mi&&cand.decl==(dl.a+1) { selected_fid=fi; break }
+   if m.file<sm.ctx.files.len:
+    src=sm.ctx.files[m.file].src; li=build_lines(src)
+    has_notes=doc.emit_doc_above(src,&li,fd.line,&notes)
+   break
+  if found: break
+ if !found:
+  io.eprintln(f"qq doc: public symbol not found: {a}")
+  return 2
+ dl=sm.ctx.decls[selected_di]; fd=sm.ctx.fndecls[dl.a]
+ sig=str.buf_new(); out=str.buf_new()
+ doc.fmt_ast_fn_to(sm.ctx,fd,&sig,true)
+ if selected_fid!=NO:
+  chosen=sm.fns[selected_fid]; effects=str.buf_new(); errs=str.buf_new()
+  sigs.push_eff(&effects,chosen.decl_eff|chosen.inf_eff,' ')
+  for ei..chosen.err_n { if ei>0: errs.push(", "); errs.push(sm.strs[chosen.err_s+ei]) }
+  out.push(f"Signature: {sig.as_str()}\n")
+  if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
+  if errs.len>0: out.push(f"Error triggers: {errs.as_str()}\n")
+ else:
+  out.push(f"Signature: {sig.as_str()}\n")
+ if has_notes:
+  out.push("Documentation: "); out.push(notes.as_str())
+ out.push_byte('\n')
+ io.print(out.as_str())
+ 0
+
+run(st,n uint) int uses io alloc mem:
+ if n==st+1&&is_query(os.argv(st)): return run_query(os.argv(st))
+ 2

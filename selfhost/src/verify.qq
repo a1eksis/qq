@@ -17,6 +17,7 @@ struct VerOpts:
 
 struct VerRes:
  proved, disproved, unknown, assumed uint
+ root_unknown, std_unknown, dependency_unknown uint
  text str
 
 struct JoinAcc:
@@ -38,6 +39,8 @@ struct Ver:
  field_masks FieldMasks
  fid, addr_mask, fs_roots, smt_idx, par_mut_mask uint
  proved, disproved, unknown, assumed, elidable uint
+ root_unknown, std_unknown, dependency_unknown uint
+ root_mods Vec<bool>
  loop_def_base, fn_def_n, dst_lid, dst_ty, ind_nc, ind_mask uint
  fn_name str
  peek, want_obs, track_elid, div_only, assume_req, in_ind bool
@@ -196,7 +199,16 @@ pkg ver_rec(v *Ver, e *Env, kind uint, ln uint, st uint, det str, eid uint, g Sm
  if !v.opts.counts_only: v.obs.push(Ob{=fn_name=v.fn_name line=ln kind status=eff detail=if eff == ST_DISPROVED: det else: ""})
  if eff == ST_PROVED: v.proved++
  elif eff == ST_DISPROVED: v.disproved++
- elif eff == ST_UNKNOWN: v.unknown++
+ elif eff == ST_UNKNOWN:
+  v.unknown++
+  if v.fid < v.sm.fns.len && v.sm.fns[v.fid].module < v.ctx.mods.len:
+   mi=v.sm.fns[v.fid].module
+   if v.ctx.mods[mi].is_std: v.std_unknown++
+   elif v.root_mods.len>0:
+    if mi<v.root_mods.len && v.root_mods[mi]: v.root_unknown++
+    else: v.dependency_unknown++
+   else: v.root_unknown++
+  else: v.dependency_unknown++
  else: v.assumed++
  if el: v.elidable++
  if v.has_smt && eff != ST_ASSUMED && g.gl != 0:
@@ -291,9 +303,12 @@ compute_elidable_ex(ctx *Ctx, sm *Sema, fn_live *Vec<bool>, div_only, assume_req
  out.reset_zeros(ctx.exprs.len)
  for eid in v.elid_trail if v.elid[eid] == 1: out[eid] = true
 
-run_verify(sm *Sema, opts VerOpts) VerRes uses alloc mem io:
+run_verify(sm *Sema, opts VerOpts, roots ?const *Vec<bool> = none) VerRes uses alloc mem io:
  ctx = sm.ctx
  v = _ver_new(ctx, sm, opts, true, false)
+ if rootmods=roots:
+  v.root_mods=vec.new<bool>()
+  for root in *rootmods: v.root_mods.push(root)
  v.assume_req = true
  h = crypto.sha256_init()
  for xi..sm.externs.len:
@@ -318,7 +333,7 @@ run_verify(sm *Sema, opts VerOpts) VerRes uses alloc mem io:
    if !drop_plan.is_helper(sm, fid) && !(opts.no_tests && f.is_test): cert_hash_fn(&h, ctx, f, name)
  use live = vec.new<bool>()
  ip_exec(&v, &live, opts.no_tests)
- if opts.counts_only: return VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed}
+ if opts.counts_only: return VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed root_unknown=v.root_unknown std_unknown=v.std_unknown dependency_unknown=v.dependency_unknown}
  if v.smt_q.len > 0:
   tpc = vec.new<uint>(); tpn = vec.new<bool>(); tpv = vec.new<bool>()
   for i..v.smt_q.len:
@@ -328,7 +343,7 @@ run_verify(sm *Sema, opts VerOpts) VerRes uses alloc mem io:
    smt_emit(ctx, sm, v.smt_q[i], &tpc, &tpn, &tpv)
  cert = cert_finish(&h, &v.obs, &ctx.sp)
  st = RepStats{=proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed elidable=v.elidable cert brief=opts.brief json=opts.json}
- VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed text=fmt_report(&v.obs, st, &ctx.sp)}
+ VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed root_unknown=v.root_unknown std_unknown=v.std_unknown dependency_unknown=v.dependency_unknown text=fmt_report(&v.obs, st, &ctx.sp)}
 
 /// Counts static bounds obligations proved/elidable vs retained across live functions.
 bounds_stats(ctx *Ctx, sm *Sema, fn_live *Vec<bool>, assume_req bool, roots ?const *Vec<uint> = none) (uint, uint) uses alloc:

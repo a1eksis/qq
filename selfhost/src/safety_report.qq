@@ -1,5 +1,5 @@
 /// One checked project, including dependencies. Unknown obligations are not proofs.
-import ast.*; import tys.*; import cli_aux.*
+import ast.*; import tys.*; import cli_aux.*; import source_path.*
 
 struct Ops: calls, raw, casts, globals uint
 
@@ -60,10 +60,15 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
  a,rt=audit.count(ctx,files)
  owners=ownership_errors(ctx)
  checked=ctx.errs==0
+ use roots=source_path.roots(&ctx.sp,files)
+ use rootmods=vec.zeros<bool>(ctx.mods.len)
+ for mi..ctx.mods.len:
+  m=ctx.mods[mi]
+  rootmods[mi]=m.file<ctx.files.len&&roots.has(ctx.files[m.file].path)
  v=verify.VerRes{}; ops=Ops{}
  if checked:
   ops=_operations(sm)
-  v=verify.run_verify(sm,verify.VerOpts{counts_only=true})
+  v=verify.run_verify(sm,verify.VerOpts{counts_only=true},&rootmods)
  use ax_sp=pool.pool_new()
  use ax=if checked: safety_axioms.collect(&ax_sp,sm,files) else: safety_axioms.empty()
  ok=checked&&v.disproved==0
@@ -71,18 +76,18 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
  total=ops.calls+ops.raw+ops.casts
  if json:
   out.push(if ok: "{\"ok\":true" else: "{\"ok\":false")
-  out.push(f",\"unsafe_blocks\":{blocks},\"trust_arena\":{a.arena},\"uses_mem\":{a.uses_mem},\"uses_mmio\":{a.uses_mmio},\"uses_state\":{a.uses_state},\"root_unsafe_blocks\":{rt.blocks()},\"root_uses_mem\":{rt.uses_mem},\"root_uses_mmio\":{rt.uses_mmio},\"root_uses_state\":{rt.uses_state},\"extern\":{a.external},\"axioms\":{a.axioms}")
+  out.push(f",\"unsafe_blocks\":{blocks},\"trust_arena\":{a.arena},\"uses_mem\":{a.uses_mem},\"uses_mmio\":{a.uses_mmio},\"uses_state\":{a.uses_state},\"root_unsafe_blocks\":{rt.blocks()},\"root_uses_mem\":{rt.uses_mem},\"root_uses_mmio\":{rt.uses_mmio},\"root_uses_state\":{rt.uses_state},\"root_extern\":{rt.external},\"extern\":{a.external},\"axioms\":{a.axioms}")
   out.push(f",\"ownership_errors\":{owners},\"possible_leaks\":{ctx.warnings.len}")
   if checked:
    out.push(f",\"unchecked_operations\":{total},\"mem_calls\":{ops.calls},\"raw_pointer_ops\":{ops.raw},\"mem_casts\":{ops.casts},\"global_accesses\":{ops.globals}")
-   out.push(f",\"proved\":{v.proved},\"disproved\":{v.disproved},\"unresolved_obligations\":{v.unknown},\"assumed\":{v.assumed}")
+   out.push(f",\"proved\":{v.proved},\"disproved\":{v.disproved},\"unresolved_obligations\":{v.unknown},\"root_unresolved_obligations\":{v.root_unknown},\"std_unresolved_obligations\":{v.std_unknown},\"dependency_unresolved_obligations\":{v.dependency_unknown},\"assumed\":{v.assumed}")
    safety_axioms.write_json(&ax,out)
-  else: out.push(",\"unchecked_operations\":null,\"unresolved_obligations\":null,\"reachable_trust_count\":null,\"reachable_extern_count\":null")
+  else: out.push(",\"unchecked_operations\":null,\"unresolved_obligations\":null,\"root_unresolved_obligations\":null,\"std_unresolved_obligations\":null,\"dependency_unresolved_obligations\":null,\"reachable_trust_count\":null,\"reachable_extern_count\":null")
   autofix.diagnostics_json(ctx,!checked,out)
   out.push("}\n")
  else:
-  out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} mmio={a.uses_mmio} root_trust={rt.blocks()} root_mem={rt.uses_mem} root_mmio={rt.uses_mmio} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
-  if checked: out.push(f" unchecked={total} proved={v.proved} disproved={v.disproved} unknown={v.unknown} assumed={v.assumed} reachable_trust={ax.trust_sites.len} reachable_extern={ax.externs.len}")
+  out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} mmio={a.uses_mmio} root_trust={rt.blocks()} root_mem={rt.uses_mem} root_mmio={rt.uses_mmio} root_extern={rt.external} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
+  if checked: out.push(f" unchecked={total} proved={v.proved} disproved={v.disproved} unknown={v.unknown} root_unknown={v.root_unknown} std_unknown={v.std_unknown} dependency_unknown={v.dependency_unknown} assumed={v.assumed} reachable_trust={ax.trust_sites.len} reachable_extern={ax.externs.len}")
   else: out.push(" verification=skipped")
   out.push_byte('\n')
  ok

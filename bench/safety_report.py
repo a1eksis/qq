@@ -67,7 +67,10 @@ def check(qq, seed, cwd):
         data = run("safety", "--json", code=code)
         assert data["ok"] == (code == 0), data
         if seed:
-            assert run("safety", "--json", exe=seed, code=code) == data
+            old = run("safety", "--json", exe=seed, code=code)
+            fields = ("root_extern", "root_unresolved_obligations", "std_unresolved_obligations",
+                      "dependency_unresolved_obligations")
+            assert old == {k: v for k, v in data.items() if k not in fields}, data
         if data.get("unchecked_operations") is None:
             assert code == 1 and data["errors"]
             if "unchecked_operations" in data:
@@ -81,6 +84,8 @@ def check(qq, seed, cwd):
         for key in ("proved", "disproved", "assumed"):
             assert data[key] == verify[key], (key, data, verify)
         assert data["unresolved_obligations"] == verify["unknown"]
+        assert sum(data[k] for k in ("root_unresolved_obligations", "std_unresolved_obligations",
+                                     "dependency_unresolved_obligations")) == data["unresolved_obligations"], data
         parts = ("mem_calls", "raw_pointer_ops", "mem_casts")
         assert data["unchecked_operations"] == sum(data[k] for k in parts)
         assert data["possible_leaks"] == len(data.get("warnings", []))
@@ -103,7 +108,7 @@ def check(qq, seed, cwd):
     d = report('extern "c_first" first() f64\nextern "c_second" second() f64\nextern "c_unused" unused() f64\n'
                f'deep() f64: {expr}\nleaf() f64: trust {{ second() }}\ndead() f64: trust {{ unused() }}\n'
                f'main():\n _=deep()\n {nested}\n')
-    assert (d["unsafe_blocks"], d["reachable_trust_count"], d["reachable_extern_count"]) == (3, 2, 2), d
+    assert (d["unsafe_blocks"], d["reachable_trust_count"], d["reachable_extern_count"], d["root_extern"]) == (3, 2, 2, 3), d
     sites = run("audit", "--json")["items"]
     assert [site["name"] for site in sites if site["kind"] == "trust"] == ["deep", "leaf", "dead"], sites
 
@@ -127,6 +132,8 @@ close_lock(s *par.SharedLock<uint>) uses alloc sync: s.close()
     assert d["root_uses_mem"] == 0, d
     assert "mem.Uninit.take_live" not in {row["fn"] for row in d["reachable_trust_sites"]}, d
     d = report(MEM)
+    assert sum(d[k] for k in ("root_unresolved_obligations", "std_unresolved_obligations",
+                              "dependency_unresolved_obligations")) == d["unresolved_obligations"], d
     assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"], d["uses_state"]) == (2, 1, 2, 2)
     assert (d["root_unsafe_blocks"], d["root_uses_mem"], d["root_uses_state"]) == (2, 2, 2), d
     assert (d["mem_calls"], d["raw_pointer_ops"], d["mem_casts"], d["global_accesses"]) == (3, 5, 1, 2), d
@@ -536,7 +543,7 @@ forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
         main.write_text("mine(p *uint) uint uses mem: load(p)\nmain(p *uint) uint: helper.value(p)+helper.arena_v(p)+trust {mine(p)}\n")
     with session(qq, cwd, main.name, dep.name) as query:
         d = same(query, "safety")
-        assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"]) == (3, 2, 3, 2), d
+    assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"], d["root_extern"]) == (3, 2, 3, 2, 0), d
     (cwd / "qq.toml").write_text('entry = "main.qq"\n')
     with session(qq, cwd) as query:
         d = same(query, "safety")

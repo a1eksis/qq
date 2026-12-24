@@ -1,5 +1,4 @@
-/// Linear-time, ReDoS-proof Thompson NFA / PikeVM regex engine and zero-alloc `glob`.
-/// Patterns with `<= 64` ops and no alternation, lazy quantifiers, `\b`/`\B`, or `(?m)` use a 64-bit VM. Overlapping group repeats use ordered PikeVM for match spans.
+/// Leftmost-first byte regexes with ASCII case folding, linear-time searches and allocation-free `glob`.
 /// Supports `^`, `$`, `\A`, `\z`, `\b`, `\B`, `.`, `*`, `+`, `?`, `{m,n}`, lazy `*?`/`+?`/`??`/`{m,n}?`, `|`, `(...)`, `(?:...)`, `(?ims)`, `[...]`, `[^...]`, `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, `\n`, `\r`, `\t`, and escaped literals.
 
 import std/str
@@ -34,7 +33,7 @@ Regex.close() uses alloc { ops.close(); classes.close(); tmask.close(); eps.clos
 struct Comp:
  pat str
  pos, depth, qcnt, flags, ngroups uint
- has_lazy, has_wb, has_ml, has_alt, has_wide_rep bool
+ nullable, has_lazy, has_wb, has_ml, has_alt, has_wide_rep bool
  ops *vec.Vec<re.Op>; classes *vec.Vec<uint>
 
 Comp._push_char(c byte):
@@ -100,9 +99,9 @@ Comp._parse_group() bool:
  if save { if ops.len>=_MAX_OPS: return false; ops.push(re.Op{kind=re.OP_SAVE a=gid*2+1}) }
  true
 
-Comp._atom() bool:
- if pos>=pat.len||ops.len>=_MAX_OPS: return false
- c=pat[pos]
+Comp._atom(c byte) bool:
+ if ops.len>=_MAX_OPS: return false
+ nullable=c in '(','^','$'
  if c=='(': return _parse_group()
  if c=='[' { pos++; return _parse_class() }
  if c=='.' { pos++; ops.push(re.Op{kind=re.OP_ANY a=if (flags&_FL_S)!=0: 1 else: 0}); return true }
@@ -111,11 +110,9 @@ Comp._atom() bool:
   ops.push(re.Op{kind=if c=='^': re.OP_BOL else: re.OP_EOL a=ml}); return true
  if c=='\\':
   pos++; if pos>=pat.len: return false
-  ch=pat[pos]
-  if ch=='A' { pos++; ops.push(re.Op{kind=re.OP_BOL}); return true }
-  if ch=='z' { pos++; ops.push(re.Op{kind=re.OP_EOL}); return true }
-  if ch=='b' { pos++; has_wb=true; ops.push(re.Op{kind=re.OP_WB}); return true }
-  if ch=='B' { pos++; has_wb=true; ops.push(re.Op{kind=re.OP_NWB}); return true }
+  ch=pat[pos]; nullable=ch in 'A','z','b','B'
+  if ch in 'A','z' { pos++; ops.push(re.Op{kind=if ch=='A': re.OP_BOL else: re.OP_EOL}); return true }
+  if ch in 'b','B' { pos++; has_wb=true; ops.push(re.Op{kind=if ch=='b': re.OP_WB else: re.OP_NWB}); return true }
   if ch in 'd','w','s','D','W','S':
    id=re.cls_new(classes); _=re.cls_add_shorthand(classes,id,ch)
    pos++; ops.push(re.Op{kind=re.OP_CLASS a=id}); return true
@@ -130,15 +127,22 @@ Comp._parse_num_rep() ?uint:
  if pos==st: none else: v
 
 Comp._apply_repeat(s,e uint) bool:
- pos++; mn=_parse_num_rep() else return false; mx=mn; has_mx=true
- if pos<pat.len&&pat[pos]==',' { pos++; if pos<pat.len&&pat[pos]=='}' { has_mx=false } elif v2=_parse_num_rep() { mx=v2 } else: return false }
- if pos>=pat.len||pat[pos]!='}'||(has_mx&&mx<mn): return false
+ q=pat[pos]; mn=if q=='+': 1 else: 0; mx=1; has_mx=q=='?'
+ if q=='{':
+  pos++; mn=_parse_num_rep() else return false; mx=mn; has_mx=true
+  if pos<pat.len&&pat[pos]==',' { pos++; if pos<pat.len&&pat[pos]=='}' { has_mx=false } elif v2=_parse_num_rep() { mx=v2 } else: return false }
+  if pos>=pat.len||pat[pos]!='}'||(has_mx&&mx<mn): return false
  pos++; lazy=false; if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
  qcnt++; if qcnt>_MAX_QUANT: return false
+ if !has_mx&&mn==0:
+  if ops.len+2>_MAX_OPS: return false
+  // A nullable X needs distinct entry and loop splits so X* can exit via an empty X.
+  split=re.mk_split(s+1,e+2,lazy); re.ins_op(ops,s,split)
+  ops.push(if nullable: split else: re.Op{kind=re.OP_JMP a=s}); nullable=true; return true
+ if mn==0: nullable=true
  if has_mx&&mx==0 { ops.truncate(s); return true }
- if !has_mx&&mn==0 { if ops.len+2>_MAX_OPS: return false; re.ins_op(ops,s,re.mk_split(s+1,ops.len+2,lazy)); ops.push(re.Op{kind=re.OP_JMP a=s}); return true }
- ln=e-s; mand=if mn>0: mn else: 1
- for _i in 1..mand { if !re.clone_ops(ops,s,e,_MAX_OPS): return false }
+ ln=e-s
+ for _i in 1..mn { if !re.clone_ops(ops,s,e,_MAX_OPS): return false }
  if !has_mx { if ops.len>=_MAX_OPS: return false; ops.push(re.mk_split(ops.len-ln,ops.len+1,lazy)); return true }
  opt=mx-mn; skip=if mn==0: 1 else: 0; rem=opt-skip
  if rem*(1+ln)+(if mn==0: 1 else: 0)>_MAX_OPS-ops.len: return false
@@ -148,35 +152,31 @@ Comp._apply_repeat(s,e uint) bool:
  true
 
 Comp._cat() bool:
+ empty=true
  while pos<pat.len:
   c=pat[pos]; if c=='|'||c==')': break
-  s=ops.len; if !_atom() { return false }; e=ops.len
+  s=ops.len; if !_atom(c) { return false }; e=ops.len
   if pos<pat.len&&pat[pos] in '*','+','?','{':
-   q=pat[pos]; if e==s: return false
+   if e==s: return false
    if qcnt>0&&e>s+1&&!has_wide_rep: has_wide_rep=re.wide_repeat(ops,s,e)
-   if q=='{' { if !_apply_repeat(s,e): return false }
-   else:
-    pos++; lazy=false; if pos<pat.len&&pat[pos]=='?' { pos++; lazy=true; has_lazy=true }
-    qcnt++; if qcnt>_MAX_QUANT||ops.len+2>_MAX_OPS: return false
-    if q=='?': re.ins_op(ops,s,re.mk_split(s+1,ops.len+1,lazy))
-    elif q=='*' { re.ins_op(ops,s,re.mk_split(s+1,ops.len+2,lazy)); ops.push(re.Op{kind=re.OP_JMP a=s}) }
-    else: ops.push(re.mk_split(s,ops.len+1,lazy))
-   if pos<pat.len&&pat[pos] in '*','+','?','{': return false
- true
+   if !_apply_repeat(s,e): return false
+  if !nullable: empty=false
+ nullable=empty; true
 
 Comp._alt() bool:
- s=ops.len; if !_cat(): return false
+ s=ops.len; if !_cat() { return false }; empty=nullable
  while pos<pat.len&&pat[pos]=='|':
   has_alt=true; pos++; if ops.len+2>_MAX_OPS: return false
   re.ins_op(ops,s,re.Op{kind=re.OP_SPLIT a=s+1 b=ops.len+2}); j=ops.len; ops.push(re.Op{kind=re.OP_JMP})
   if !_cat(): return false
+  if nullable: empty=true
   sl=ops.as_slice(); if j<sl.len: sl[j].a=sl.len
- true
+ nullable=empty; true
 
-/// Compiles `pat` into a linear-time NFA/PikeVM. Fails with `badregex` if invalid.
+/// Compiles `pat` once for reuse. Fails with `badregex` on invalid syntax or more than 1024 bytes, 32 nesting levels, 256 quantifiers or 4096 instructions.
 compile(pat str) Regex!badregex uses alloc:
  if pat.len>_MAX_PAT: fail badregex
- ops=vec.new<re.Op>(); classes=vec.new<uint>()
+ ops=vec.with_cap<re.Op>(16); classes=vec.new<uint>()
  cp=Comp{=pat ngroups=1 ops=&ops classes=&classes}
  cp._alt()&&cp.pos==pat.len&&ops.len<_MAX_OPS else badregex
  ops.push(re.Op{kind=re.OP_MATCH})
@@ -211,7 +211,7 @@ compile(pat str) Regex!badregex uses alloc:
   if has_bm&&cp.has_wide_rep&&re.overlap(tm,ep,mbit): has_bm=false
   if pfx_len<2&&ep.len>=64:
    s0=ep[0]
-   if s0!=0&&(s0&mbit)==0&&(!has_anchor||(ep.len>=256&&ep[64]==s0&&(ep[128]&mbit)==0)):
+   if s0!=0&&(s0&mbit)==0&&(!has_anchor||(ep.len>=256&&ep[64]==s0&&((ep[128]|ep[192])&mbit)==0)):
     fc_cnt=re.first_bytes(ops.as_slice(),cs,s0,fc[..])
  ng=if cp.ngroups>re.MAX_CAPS: re.MAX_CAPS else: cp.ngroups
  r=Regex{=ops classes tmask eps pfx pfx_len fc_cnt has_bm has_bm_match has_anchor pfx_exact match_bit=mbit ngroups=ng}
@@ -397,7 +397,7 @@ Regex._replace(s,rep str,all bool) str.Buf uses alloc:
  if last<s.len: b.push(s[last..])
  b
 
-/// Replaces the first / all non-overlapping matches in `s` with `rep` (`$0`, `$1..$9`, `$$`).
+/// Replaces the first match in a new buffer, expanding `$0` through `$9` and `$$`.
 Regex.replace(s,rep str) str.Buf uses alloc: _replace(s,rep,false)
 /// Replaces all non-overlapping matches in a new buffer, expanding `$0` through `$9` and `$$`.
 Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
@@ -484,13 +484,17 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  lit=compile("(ab)")?; changed=lit.replace_all("ababa","X"); hits=lit.find_all("ababa"); parts=lit.split("ababa")
  assert(changed.as_str()=="XXa"&&hits.len==2&&hits[1].start==2&&hits[1].end==4&&parts.len==3&&parts[2]=="a")
  comma=compile("(,)")?; fields=comma.split(",a,,"); assert(fields.len==4&&fields[0]==""&&fields[1]=="a"&&fields[2]==""&&fields[3]=="")
+ for p in ["(a??)*","(|a){0,}"]:
+  r=compile(p)?; c=r.captures("aa") else trap(); z=r.replace_all("aa","X")
+  assert(c.ends[0]==0&&(c.get(1,"aa") ?? "!")==""&&z=="XaXaX")
+ assert(_chk_find("(a??)*b","aab",0,3)&&_chk_find("(.*?)+a","baa",0,2))
  assert(_chk_find("a?(ab)?","ab",0,1)&&_chk_find("za?(ab)?","zab",0,2)&&_chk_find("a+(ab)?","aaab",0,3)&&_chk_find("^a?(ab)?","ab",0,1)&&_chk_find("a?(^a*)?","aaa",0,1)&&_check_par("(a+)+a","aaa")&&_check_par("a?b(ca)?","abca")&&_check_par("(?:ab)+a?","aba"))
  pick=compile("za?(ab)?")?; pm=pick.find_all("zab-zab"); ps=pick.split("zab-zab"); cp3=pick.captures("zab") else trap(); pr=pick.replace_all("zab-zab","X")
  assert(pm.len==2&&pm[1].start==4&&pm[1].end==6&&ps.len==3&&ps[1]=="b-"&&cp3.ends[0]==2&&cp3.starts[1]==NO_GROUP&&pr.as_str()=="Xb-Xb")
  rrng=compile("[0-9]+")?; rlong=rrng.replace_all("9","LONG_REPLACEMENT")
  assert(rrng.fc_cnt==4&&rrng.fc[0]=='0'&&rrng.fc[1]=='9'&&_check_par("[0-9]+","......../\x80\xff:0123")&&_check_par("[A-Z][a-z]+","........@\x80\xfe[Abc")&&rlong.as_str()=="LONG_REPLACEMENT")
  assert(_check_par("^NEEDLE_[0-9]+","xxxxNEEDLE_1")&&_check_par("[0-9]+$","xxxx1234yyyy56")&&_check_par("[0-9]+$","xxxx1234yyyy"))
- assert(_chk_find("^foo|$","bar",3,3)&&_chk_find("^a|b$","a",0,1)&&_chk_find("^a|b$","xxb",2,3)&&_chk_find("b|$","xx",2,2))
+ assert(_chk_find("a|^$","",0,0)&&_chk_find("^foo|$","bar",3,3)&&_chk_find("^a|b$","a",0,1)&&_chk_find("^a|b$","xxb",2,3)&&_chk_find("b|$","xx",2,2))
  rcp=compile("(a*)(a)")?; cpa=rcp.captures("xxaaa") else trap(); rb=compile("^abc")?; deep=str.repeat("(",35); deep.push("a"); deep.push_buf(&str.repeat(")",35))
  assert((cpa.get(1,"xxaaa") ?? "")=="aa"&&(cpa.get(2,"xxaaa") ?? "")=="a"&&rb.find_from("xabc",1)==none&&_bad_re("((a{10}){10}){50}")&&_bad_re(deep.as_str()))
  assert(glob("*","*x")&&glob("a*b","a*xxb")&&glob("*.qq","main.qq")&&glob("a?c*e","abcxxe")&&!glob("a?c","ac"))

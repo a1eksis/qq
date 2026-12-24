@@ -1,0 +1,161 @@
+namespace search
+
+priv enum Job {
+    Dir(std.path.OsPath)
+    Files(Vec<std.path.OsPath>)
+}
+
+priv struct Report {
+    ok: bool = true
+    out: std.bytes.Bytes
+}
+
+// Skip past the matching line, even when more literals occur on it.
+priv fn count(data: [u8], literal: [u8], matcher: Option<regex.Matcher>, mut scratch: regex.Scratch) -> u64 {
+    let hits: u64 = 0
+    let at: u64 = 0
+    let end = data.len()
+    if matcher is .Some(m) {
+        while at < end {
+            let hit = m.next_candidate(data, at, end)
+            if hit == end { break }
+            if hit > at {
+                if std.bytes.rfind_byte(data[at..hit], '\n') is .Some(i) { at += i + 1 }
+            }
+            let lf = data.find_byte(hit, end, '\n')
+            if m.is_match_bytes_at_scratch(data[at..lf], 0, mut scratch) { hits += 1 }
+            at = lf + 1
+        }
+    } else {
+        while at < end {
+            let hit = data.find(at, end, literal)
+            if hit == end { break }
+            hits += 1
+            at = data.find_byte(hit + literal.len(), end, '\n') + 1
+        }
+    }
+    hits
+}
+
+priv fn scan(path: std.path.OsPath, literal: [u8], matcher: Option<regex.Matcher>,
+             mut buf: std.bytes.Bytes, mut scratch: regex.Scratch) -> u64
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open_bytes(path.view_of(), std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    buf.clear()
+    let hits: u64 = 0
+    loop {
+        let prev = buf.len()
+        let n = buf.read_from_fd_upto(fd, 65536)?
+        let data = buf.view_of()
+        if n == 0 { return hits + count(data, literal, matcher, mut scratch) }
+        if data.find_byte(prev, data.len(), 0) != data.len() { return 0 }
+        // Keep the partial line. Only the new bytes can contain an LF.
+        if std.bytes.rfind_byte(data[prev..data.len()], '\n') is .Some(i) {
+            let end = prev + i + 1
+            hits += count(data[0..end], literal, matcher, mut scratch)
+            buf.consume(end)
+        }
+    }
+}
+
+priv fn enqueue(jobs: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>, move job: Job) {
+    let _ = pending.fetch_add(1, .Relaxed)
+    let _ = jobs.send(move job)
+}
+
+priv fn walk(folder: std.path.OsPath, jobs: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>,
+             mut buf: std.bytes.Bytes) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(folder.view_of())?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cur = std.os.DirCursor.new()
+    let files: Vec<std.path.OsPath> = []
+    loop {
+        let .Some(e) = cur.next(dir, mut buf, 65536)? else { break }
+        let name = buf.view_range(e.name_off, e.name_off + e.name_len)
+        if name[0] == '.' { continue }
+        let path = folder.join(name)
+        let kind = match e.dtype {
+            4 => std.sys.FileKind.Dir,
+            8 => std.sys.FileKind.File,
+            0 => std.sys.Fs.stat_os(path)?.kind,
+            _ => continue
+        }
+        if kind == .Dir {
+            enqueue(jobs, pending, .Dir(move path))
+        } else if kind == .File {
+            files.push(move path)
+            if files.len() == 8 {
+                enqueue(jobs, pending, .Files(move files))
+                files = []
+            }
+        }
+    }
+    if files.len() > 0 { enqueue(jobs, pending, .Files(move files)) }
+}
+
+priv fn worker(jobs: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>,
+               literal: [u8], matcher: Option<regex.Matcher>) -> Report needs { std.os.Libc, std.sys.Fs } {
+    let report = Report { out: std.bytes.Bytes.new() }
+    let entries = std.bytes.Bytes.with_capacity(65536)
+    let buf = std.bytes.Bytes.with_capacity(131072)
+    let scratch = regex.Scratch.new()
+    try {
+        while !jobs.is_closed() {
+            match jobs.recv()? {
+                .Dir(folder) => walk(folder, jobs, pending, mut entries)?,
+                .Files(paths) => {
+                    for path in paths {
+                        let hits = scan(path, literal, matcher, mut buf, mut scratch)?
+                        if hits == 0 { continue }
+                        report.out.push_bytes(path.view_of())
+                        report.out.push_byte(0)
+                        report.out.push_u64(hits)
+                        report.out.push_byte('\n')
+                    }
+                }
+            }
+            // Pending includes queued and active jobs. Children are counted before retiring their parent.
+            if pending.fetch_sub(1, .AcqRel) == 1 { jobs.close() }
+        }
+    } catch {
+        std.sync.ChannelClosed {} => report.ok = pending.load(.Acquire) == 0,
+        std.os.Errno { .. } | std.sys.IoError { .. } => {
+            report.ok = false
+            jobs.close()
+        }
+    }
+    report
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args_bytes()
+    if args.len() != 3 { return 2 }
+    let n: u64 = 0
+    for b in args[0].view_of() {
+        if b < '0' || b > '9' { return 2 }
+        n = n * 10 + (b - '0').to_u64()
+        if n > 64 { return 2 }
+    }
+    let literal = args[2].view_of()
+    if n == 0 || literal.len() == 0 || literal.find_byte(0, literal.len(), '\n') != literal.len() { return 2 }
+    try {
+        let matcher: Option<regex.Matcher> = match args[1].to_str()? {
+            "fixed" => .None,
+            "regex" => .Some(regex.Matcher.compile(args[2].to_str()?, regex.CompileOptions { unicode: false, budget: .Runtime })?),
+            _ => return 2
+        }
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let pending = std.sync.Atomic.new(0u64)
+        enqueue(jobs, pending, .Dir(std.path.OsPath.from_str(".")))
+        let reports = provide { std.tasks.PoolTasks } {
+            std.tasks.for_n_bounded(n, n) { _ => worker(jobs, pending, literal, matcher) }
+        }
+        for r in reports { if !r.ok { return 1 } }
+        for r in reports { std.sys.Stdio.write_out(r.out)? }
+        0
+    } catch {
+        std.Malformed { .. } | std.sys.IoError { .. } | regex.Refused { .. } => 1
+    }
+}

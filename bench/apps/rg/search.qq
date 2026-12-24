@@ -1,0 +1,232 @@
+import std/fs
+import std/glob
+import std/io
+import std/par
+import std/regex
+import std/str
+import std/sync
+import std/vec
+
+struct Query: fixed bool,needle str.Buf,re regex.Regex
+struct Search:
+ query Query
+ tail,output str.Buf
+
+// Each input ends at a line boundary. A required prefix lets us skip whole
+// stretches of lines, but the expression still sees the entire candidate line.
+Query.count(data str) uint uses alloc:
+ key=needle.as_str()
+ pos=0
+ hits=0
+ while pos<data.len:
+  start=pos
+  if key.len!=0:
+   i=str.find(data[pos..],key) else break
+   pos+=i
+   if !fixed:
+    if prev=str.last_index_of_byte(data[start..pos],'\n'): start+=prev+1
+   if fixed: pos+=key.len
+  end=if n=str.index_of_byte(data[pos..],'\n'): pos+n else: data.len
+  if fixed||re.is_match(data[start..end]): hits++
+  pos=end+1
+ hits
+
+Search.scan(path str,block bytes)!io uses io alloc:
+ file=fs.open(path) !_: fail io
+ tail.clear()
+ hits=0
+ while true:
+  n=file.read_into(block) !_: fail io
+  if n==0: break
+  data=block[..n] as str
+  if str.index_of_byte(data,0)!=none: return
+  start=0
+  if tail.len!=0:
+   first=str.index_of_byte(data,'\n')??data.len
+   if first==data.len:
+    tail.push(data)
+    continue
+   tail.push(data[..first+1])
+   hits+=query.count(tail.as_str())
+   tail.clear()
+   start=first+1
+  if last=str.last_index_of_byte(data[start..],'\n'):
+   hits+=query.count(data[start..start+last+1])
+   start+=last+1
+  tail.push(data[start..])
+ hits+=query.count(tail.as_str())
+ if hits!=0:
+  output.push(path)
+  output.push_byte(0)
+  output.push_u64(hits)
+  output.push_byte('\n')
+
+struct Rule: pattern str.Buf,base uint,path,dir,allow bool
+struct Folder: name str.Buf,rules vec.Vec<Rule>
+
+Folder.load_rules(path str)!io uses io alloc:
+ text=fs.read_all(path) !_: fail io
+ for raw in str.lines(text):
+  end=raw.len
+  while end>0&&raw[end-1]==' '&&(end==1||raw[end-2]!='\\'): end--
+  line=raw[..end]
+  if line.len==0||line[0]=='#': continue
+  allow=line[0]=='!'
+  if allow: line=line[1..]
+  dir=line.len!=0&&line[line.len-1]=='/'
+  if dir: line=line[..line.len-1]
+  path_rule=str.index_of_byte(line,'/')!=none
+  if line.len!=0&&line[0]=='/': line=line[1..]
+  if line.len!=0:
+   rules.push(Rule{pattern=str.buf_from(line) base=name.len+1 path=path_rule dir=dir allow=allow})
+
+Folder.ignored(full,leaf str,dir bool) bool:
+ i=rules.len
+ while i>0:
+  i--
+  r=&rules[i]
+  if r.dir&&!dir: continue
+  pat=r.pattern.as_str()
+  if (if r.path: glob.match_path(pat,full[r.base..]) else: glob.is_match(pat,leaf)): return !r.allow
+ false
+
+Folder.child(path str) Folder uses alloc:
+ copy=vec.with_cap<Rule>(rules.len)
+ for i..rules.len:
+  r=&rules[i]
+  copy.push(Rule{pattern=str.buf_from(r.pattern) base=r.base path=r.path dir=r.dir allow=r.allow})
+ Folder{name=str.buf_from(path) rules=copy}
+
+enum Job:
+ Directory(Folder)
+ Files(str.Buf)
+
+struct Work:
+ stacks vec.Vec<vec.Vec<Job>>
+ pending uint
+ failed bool
+
+struct Worker: id uint,repo,parallel bool,work par.SharedLock<Work>,ready par.Shared<sync.Chan<byte>>,search Search
+struct Report: ok bool,data str.Buf
+
+// Owners take their latest job. Idle workers steal an older one.
+// Pending counts queued and active jobs, including the root.
+Worker.next() ?Job uses sync:
+ while true:
+  guard=work.lock()
+  w=guard.as_mut()
+  if w.failed||w.pending==0: return none
+  if mine=w.stacks[id].pop(): return mine
+  for i..w.stacks.len:
+   if w.stacks[i].len!=0: return w.stacks[i].swap_remove(0)
+  guard.close()
+  if ready.as_ref().recv()==none: return none
+ none
+
+Worker.publish(batch *vec.Vec<Job>) uses alloc sync:
+ if batch.len==0: return
+ guard=work.lock()
+ w=guard.as_mut()
+ wake=batch.len
+ w.pending+=wake
+ while batch.pop() as task: w.stacks[id].push(task)
+ guard.close()
+ for i..wake:
+  if !ready.as_ref().try_send(1): break
+
+// Recheck between batches. Keep scanning locally while the other workers have work.
+Worker.needs_work() bool uses sync:
+ guard=work.lock()
+ w=guard.as_mut()
+ w.pending<w.stacks.len*2
+
+Worker.visit(task Job,block bytes)!io uses io alloc sync:
+ match task:
+  .Directory(folder): directory(folder,block)?
+  .Files(paths):
+   for path in str.split_by(paths.as_str(),0):
+    if path.len!=0: search.scan(path,block)?
+
+Worker.directory(folder Folder,block bytes)!io uses io alloc sync:
+ entries=fs.list_dir(folder.name) !_: fail io
+ path=str.buf_from(folder.name)
+ path.push_byte('/')
+ base=path.len
+ if repo:
+  for name,kind in entries:
+   if name==".gitignore":
+    path.push(name)
+    if kind==fs.PK_FILE||(kind==fs.PK_OTHER&&fs.path_kind(path)==fs.PK_FILE):
+     folder.load_rules(path)?
+    break
+ children=vec.new<Job>()
+ wide=parallel&&entries.len()>=128
+ share=false
+ files=str.buf_new()
+ count=0
+ for name,kind in entries:
+  if name.len==0||name[0]=='.': continue
+  path.truncate(base)
+  path.push(name)
+  k=if kind==fs.PK_OTHER: fs.path_kind(path) else: kind
+  if repo&&folder.ignored(path,name,k==fs.PK_DIR): continue
+  if k==fs.PK_DIR:
+   children.push(Job.Directory(folder.child(path)))
+   if children.len>=8: publish(&children)
+  elif k==fs.PK_FILE:
+   if wide:
+    if count%16==0: share=needs_work()
+    count++
+    if share:
+     // Pack a batch in one buffer. A path cannot contain NUL.
+     if files.len==0: files.reserve(16*(path.len+1))
+     files.push(path)
+     files.push_byte(0)
+     if count%16==0:
+      children.push(Job.Files(files.take()))
+      publish(&children)
+     continue
+   search.scan(path,block)?
+  elif k==fs.PK_MISSING: fail io
+ if files.len!=0: children.push(Job.Files(files.take()))
+ publish(&children)
+
+run(job Worker) Report uses io alloc sync:
+ block=vec.zeros<byte>(65536)
+ while job.next() as task:
+  job.visit(task,block.as_slice()) !io:
+   guard=job.work.lock()
+   w=guard.as_mut()
+   w.failed=true
+   job.ready.as_ref().shutdown()
+   return Report{}
+  guard=job.work.lock()
+  w=guard.as_mut()
+  w.pending--
+  if w.pending==0: job.ready.as_ref().shutdown()
+ Report{ok=true data=job.search.output.take()}
+
+main() int uses io alloc sync panic:
+ if args_len()!=4&&(args_len()!=5||arg(4)!="repo"): return 2
+ n=str.parse_u64_strict(arg(1)) !_: return 2
+ fixed=arg(2)=="fixed"
+ if n==0||n>64||(!fixed&&arg(2)!="regex"): return 2
+ pattern=arg(3)
+ if pattern.len==0||str.index_of_byte(pattern,'\n')!=none: return 2
+ stacks=vec.with_cap<vec.Vec<Job>>(n)
+ for i..n: stacks.push(vec.new<Job>())
+ stacks[0].push(Job.Directory(Folder{name=str.buf_from(".")}))
+ work=par.shared_lock(Work{=stacks pending=1})
+ ready=par.shared(sync.chan<byte>(n))
+ tasks=vec.with_cap<par.Future<Report>>(n)
+ for i..n:
+  re=if fixed: regex.Regex{} else: regex.compile(pattern) !_: return 2
+  needle=if fixed: str.buf_from(pattern) else: str.buf_from(re.pfx[..re.pfx_len] as str)
+  search=Search{query=Query{=fixed needle re}}
+  worker=Worker{id=i parallel=n>1 repo=args_len()==5 work=work.clone() ready=ready.clone() search=search}
+  task=par.go(run,worker) !_: return 1
+  tasks.push(task)
+ for i..n:
+  report=tasks[i].join()
+  if !report.ok||!io.write_all_fd(1,report.data): return 1
+ 0

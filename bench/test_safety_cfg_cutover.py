@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Negative controls for SCFG-only evidence and shared fixture expectations."""
+from dataclasses import replace
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import safety_cfg_cutover as gate
+    from .cases import Case
+else:
+    import safety_cfg_cutover as gate
+    from cases import Case
+
+
+def report(*, ok=True, frontend_ok=True, **counts):
+    marker = dict(version=1, checker="scfg", legacy_safety_runs=0, frontend_ok=frontend_ok,
+                  complete=True, fns_eligible=2 if frontend_ok else 0,
+                  fns_checked=2 if frontend_ok else 0, fns_failed=0,
+                  fns_unconverged=0, findings_truncated=False)
+    marker.update(counts)
+    return dict(ok=ok, safety_cfg_cutover=marker)
+
+
+def diagnostic(code="E133", *, msg="non-null pointer", level="error"):
+    return dict(level=level, code=code, file="main.qq", line=2, col=2, msg=msg)
+
+
+class CutoverEvidenceTests(unittest.TestCase):
+    def test_rejects_missing_forged_and_partial_evidence(self):
+        variants = [dict(ok=True), dict(ok=False)]
+        for update in (dict(checker="legacy"), dict(legacy_safety_runs=1),
+                       dict(legacy_safety_runs=False), dict(version=True),
+                       dict(complete=False), dict(findings_truncated=True),
+                       dict(fns_failed=1), dict(fns_unconverged=1),
+                       dict(fns_eligible=3), dict(fns_checked=-1), dict(frontend_ok=1)):
+            variants.append(report(**update))
+        missing = report()
+        del missing["safety_cfg_cutover"]["fns_unconverged"]
+        variants.append(missing)
+        for data in variants:
+            with self.subTest(data=data), self.assertRaises(gate.GateError):
+                gate.check_report(data, 0)
+
+    def test_accepts_declaration_only_and_instrumented_typed_reports(self):
+        self.assertEqual(gate.check_report(report(), 0), [])
+        self.assertEqual(gate.check_report(report(fns_eligible=0, fns_checked=0), 0), [])
+
+    def test_frontend_errors_do_not_impersonate_solver_results(self):
+        for code in ("E010", "E105", "E114", "E117", "E133"):
+            data = report(ok=False, frontend_ok=False)
+            data["errors"] = [diagnostic(code)]
+            self.assertEqual(gate.check_report(data, 1), data["errors"])
+        for code in gate.SCFG_CODES:
+            data = report(ok=False, frontend_ok=False)
+            data["errors"] = [diagnostic(code)]
+            with self.subTest(code=code), self.assertRaises(gate.GateError):
+                gate.check_report(data, 1)
+        for data in (report(ok=False, frontend_ok=False),
+                     report(ok=False, frontend_ok=False, fns_checked=1)):
+            with self.assertRaises(gate.GateError):
+                gate.check_report(data, 1)
+
+    def test_exit_status_and_error_list_must_agree(self):
+        bad = report()
+        bad["errors"] = [diagnostic()]
+        for data, code in ((report(), 1), (report(ok=False), 0), (report(), -11),
+                           (report(), 2), (bad, 0), (report(ok=False), 1)):
+            with self.subTest(data=data, code=code), self.assertRaises(gate.GateError):
+                gate.check_report(data, code)
+
+    def test_invalid_diagnostics_cannot_hide_behind_valid_marker(self):
+        for changes in (dict(level="note"), dict(code="X133"), dict(msg=None),
+                        dict(file=None), dict(line=True), dict(col=-1)):
+            data = report(ok=False)
+            data["errors"] = [dict(diagnostic(), **changes)]
+            with self.subTest(changes=changes), self.assertRaises(gate.GateError):
+                gate.check_report(data, 1)
+
+    def test_grouped_selfhost_diagnostics_get_their_declared_level(self):
+        data = report(ok=False)
+        row = diagnostic()
+        del row["level"]
+        data["errors"] = [row]
+        self.assertEqual(gate.check_report(data, 1), [dict(row, level="error")])
+        self.assertNotIn("level", row)
+
+
+class FixtureExpectationTests(unittest.TestCase):
+    def test_root_override_uses_that_trees_matrix_fixtures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixtures = root / "bench/cases/__init__.py"
+            fixtures.parent.mkdir(parents=True)
+            fixtures.write_text("from types import SimpleNamespace\n"
+                                "def build_cases(): return [SimpleNamespace(name='target_fixture')]\n",
+                                encoding="utf-8")
+            (root / "std").mkdir()
+            (root / "std/module.qq").write_text("", encoding="utf-8")
+            entries = gate.entries(root)
+        self.assertEqual(entries[0].case.name, "target_fixture")
+        self.assertEqual([entry.group for entry in entries], ["matrix", "selfhost", "std"])
+
+    def test_count_text_and_unexpected_codes_remain_required(self):
+        case = Case("nonnull", "temporal", "check", "err:E133", "",
+                    min_count=2, must_contain=("pointer",))
+        rows = [diagnostic(), diagnostic()]
+        gate.check_expectation(case, rows, 1)
+        for changed in (rows[:1], [diagnostic(msg="unrelated")] * 2,
+                        [*rows, diagnostic("E130")]):
+            with self.subTest(rows=changed), self.assertRaises(gate.GateError):
+                gate.check_expectation(case, changed, 1)
+        gate.check_expectation(replace(case, allow_extra=("E130",)),
+                               [*rows, diagnostic("E130")], 1)
+        gate.check_expectation(replace(case, must_contain=(".qq:2:2:",)), rows, 1)
+
+    def test_forbidden_patterns_include_codes_and_error_format(self):
+        rows = [diagnostic("E114"), diagnostic("E114")]
+        case = Case("const", "temporal", "check", "err:E114", "",
+                    must_not_contain_re=r"(?s)error\[E114\].*error\[E114\]")
+        with self.assertRaises(gate.GateError):
+            gate.check_expectation(case, rows, 1)
+        case = replace(case, expected="pass", must_not_contain_re=r"\bE131\b")
+        with self.assertRaises(gate.GateError):
+            gate.check_expectation(case, [diagnostic("E131", level="warning")], 0)
+
+    def test_runtime_traps_remain_statically_accepted(self):
+        case = Case("bounds", "spatial", "run", "trap:0x05", "")
+        gate.check_expectation(case, [], 0)
+        with self.assertRaises(gate.GateError):
+            gate.check_expectation(case, [diagnostic("E130")], 1)
+
+    def test_selfhost_failure_cannot_be_replaced_by_stage0_success(self):
+        case = Case("capture", "temporal", "check", "pass", "f(): _=0\n")
+        binaries = {"stage0": Path("/compiler/qqc"), "selfhost": Path("/compiler/qq")}
+        seen = []
+
+        def invoke(binary, *_args):
+            seen.append(binary)
+            if binary == binaries["selfhost"]:
+                raise gate.GateError("unexpected Selfhost rejection")
+            return [], report()["safety_cfg_cutover"]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(gate, "invoke", side_effect=invoke):
+                result = gate.run_entry(gate.Entry("matrix", case), binaries, root, root, 1)
+        self.assertEqual(seen, list(binaries.values()))
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["compilers"]["stage0"]["ok"])
+        self.assertFalse(result["compilers"]["selfhost"]["ok"])
+
+    def test_equal_codes_with_different_diagnostics_fail_parity(self):
+        case = Case("capture", "temporal", "check", "err:E130", "")
+        binaries = {"stage0": Path("/compiler/qqc"), "selfhost": Path("/compiler/qq")}
+
+        def invoke(binary, *_args):
+            return [diagnostic("E130", msg=str(binary))], report()["safety_cfg_cutover"]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(gate, "invoke", side_effect=invoke):
+                result = gate.run_entry(gate.Entry("matrix", case), binaries, root, root, 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(result["parity_errors"]), 1)
+
+    def test_invoke_rejects_mode_ignored_by_compiler(self):
+        completed = subprocess.CompletedProcess([], 0, '{"ok":true}', "")
+        with patch.object(gate.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(gate.GateError, "missing safety_cfg_cutover"):
+                gate.invoke(Path("qqc"), Case("probe", "probe", "check", "pass", ""),
+                            Path("main.qq"), Path("."), Path("."), (), 1)
+
+    def test_capability_probe_rejects_forged_zero_work_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = root / "compiler"
+            fake.write_text("", encoding="utf-8")
+            fake.chmod(0o700)
+            other = root / "selfhost"
+            other.write_text("", encoding="utf-8")
+            other.chmod(0o700)
+            entry = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", ""))
+            no_work = report(fns_eligible=0, fns_checked=0)["safety_cfg_cutover"]
+            with patch.object(gate, "entries", return_value=[entry]), \
+                    patch.object(gate, "invoke", return_value=([], no_work)), \
+                    patch("sys.stdout", new_callable=io.StringIO) as output:
+                code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root)])
+            data = json.loads(output.getvalue())
+        self.assertEqual(code, 1)
+        self.assertFalse(data["static_gate_passed"])
+        self.assertIn("capability probe", data["error"])
+
+    def test_partial_selection_never_claims_readiness(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = root / "compiler"
+            fake.write_text("", encoding="utf-8")
+            fake.chmod(0o700)
+            other = root / "selfhost"
+            other.write_text("", encoding="utf-8")
+            other.chmod(0o700)
+            selected = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", "f(): _=0\n"))
+            omitted = gate.Entry("matrix", Case("other", "temporal", "check", "pass", "f(): _=0\n"))
+            with patch.object(gate, "entries", return_value=[selected, omitted]), \
+                    patch.object(gate, "invoke", return_value=([], report()["safety_cfg_cutover"])), \
+                    patch("sys.stdout", new_callable=io.StringIO) as output:
+                code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root),
+                                  "-k", "capture"])
+            data = json.loads(output.getvalue())
+        self.assertEqual(code, 0)
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["complete"])
+        self.assertFalse(data["static_gate_passed"])
+        self.assertFalse(data["cutover_ready"])
+
+    def test_binary_replacement_invalidates_the_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binaries = [root / "compiler", root / "selfhost"]
+            for binary in binaries:
+                binary.write_text("original", encoding="utf-8")
+                binary.chmod(0o700)
+            entry = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", "f(): _=0\n"))
+
+            def invoke(*_args):
+                binaries[0].write_text("replaced", encoding="utf-8")
+                return [], report()["safety_cfg_cutover"]
+
+            with patch.object(gate, "entries", return_value=[entry]), \
+                    patch.object(gate, "invoke", side_effect=invoke), \
+                    patch("sys.stdout", new_callable=io.StringIO) as output:
+                code = gate.main(["--qq", str(binaries[0]), "--selfhost", str(binaries[1]),
+                                  "--root", str(root)])
+            data = json.loads(output.getvalue())
+        self.assertEqual(code, 1)
+        self.assertFalse(data["static_gate_passed"])
+        self.assertIn("executable changed", data["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

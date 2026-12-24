@@ -1,0 +1,392 @@
+/// Deterministic in-memory files and virtual time. Pass `mem_fs()` and `clock()` to generic helpers in tests, and `live_fs()` and `live_clock()` for host I/O.
+
+import std/fs
+import std/fs_ops
+import std/math
+import std/owned_map
+import std/path
+import std/str
+import std/time
+import std/vec
+
+/// Clears the fault for this path.
+ERR_NONE = 0 as uint
+/// Fails the open step of a read or write.
+ERR_OPEN = 1 as uint
+/// Fails a read after opening an existing file.
+ERR_READ = 2 as uint
+/// Fails a write, append or rename to this path.
+ERR_WRITE = 3 as uint
+/// Fails the next matching file or directory operation with its I/O error.
+ERR_IO = 4 as uint
+/// Simulates a missing path when opening a file or reading metadata.
+ERR_NOT_FOUND = 5 as uint
+
+const _FAULT_ONCE_BIT = 0x8000_0000 as uint
+const _FAULT_TAG_MASK = 0x00ff_ffff as uint
+
+/// Single directory listing entry returned by `MemFs.list_dir`.
+struct DirEntry:
+ name str.Buf
+ kind int
+
+/// Releases the entry name buffer.
+DirEntry.close() uses alloc: name.close()
+
+/// Portable file metadata snapshot returned by `MemFs.stat` and `LiveFs.stat`.
+struct Stat:
+ size uint
+ mtime int
+ mode uint
+
+struct _MemFile:
+ data str.Buf
+ mtime int
+ mode uint
+
+_MemFile.close() uses alloc: data.close()
+
+struct _MemDir:
+ mtime int
+ mode uint
+
+/// Calls the host filesystem through `std/fs`.
+struct LiveFs: _pad byte
+
+/// Constructs a `LiveFs` backed by the host filesystem.
+live_fs() LiveFs: LiveFs{}
+
+/// Creates or truncates a host file and writes `data`.
+LiveFs.write_all(p, data str)!open|write uses io: fs.write_all(p, data)?
+/// Reads a host file into a new buffer.
+LiveFs.read_all(p str) str.Buf!open|read uses io alloc: fs.read_all(p)?
+/// Reads a host file into `out`, reusing its capacity.
+LiveFs.read_into(p str, out *str.Buf)!open|read uses io alloc: fs.read_into(p, out)?
+/// Checks whether the host path exists.
+LiveFs.exists(p str) bool uses io: fs.exists(p)
+/// Checks whether the host path names a regular file.
+LiveFs.is_file(p str) bool uses io: fs.is_file(p)
+/// Checks whether the host path names a directory.
+LiveFs.is_dir(p str) bool uses io: fs.is_dir(p)
+/// Removes a host file.
+LiveFs.remove(p str)!io uses io: fs.remove(p)?
+/// Creates one directory on the host.
+LiveFs.mkdir(p str)!io uses io: fs.make_dir(p)?
+/// Reads size, modification time and mode from the host.
+LiveFs.stat(p str) Stat!io uses io:
+ st = fs.stat(p)?
+ Stat{size=st.size mtime=st.mtime mode=st.mode}
+
+/// Reads and sleeps on the host clock through `std/time`.
+struct LiveClock: _pad byte
+
+/// Constructs a `LiveClock` backed by the host clock and `time.sleep`.
+live_clock() LiveClock: LiveClock{}
+
+/// Reads the host monotonic clock.
+LiveClock.now() time.Instant uses io: time.now()
+/// Reads host wall time in milliseconds since the Unix epoch.
+LiveClock.unix_ms() uint!badtime uses io: time.unix_ms()?
+/// Sleeps on the host thread for `d`.
+LiveClock.sleep(d time.Dur) uses sync: time.sleep(d)
+
+/// Deterministic in-memory virtual filesystem with path normalization and fault injection.
+struct MemFs:
+ _files owned_map.OwnedStrMap<_MemFile>
+ _dirs owned_map.OwnedStrMap<_MemDir>
+ _faults owned_map.OwnedStrMap<uint>
+ _now_sec int
+
+/// Creates an empty filesystem rooted at `/`. Relative paths start there. Empty paths and NUL bytes are invalid.
+mem_fs(now_sec int = 0) MemFs uses alloc:
+ dirs = owned_map.new<_MemDir>()
+ dirs.set("/", _MemDir{mtime=now_sec mode=0o755})
+ MemFs{
+  _files=owned_map.new<_MemFile>()
+  _dirs=dirs
+  _faults=owned_map.new<uint>()
+  _now_sec=now_sec
+ }
+
+/// Releases all owned buffers and maps held by `MemFs`.
+MemFs.close() uses alloc:
+ _files.close()
+ _dirs.close()
+ _faults.close()
+
+/// Sets the timestamp (Unix seconds) used for subsequent `mtime` updates.
+MemFs.set_time_sec(sec int): _now_sec = sec
+
+_norm_path(p str) ?str.Buf uses alloc:
+ if !fs_ops.ok_path(p): return none
+ if path.is_abs(p): return path.norm(p)
+ rooted=path.join("/",p)
+ path.norm(rooted.as_str())
+
+MemFs._fault(p str, tag, flags uint) uses alloc:
+ canon = _norm_path(p) else return
+ if tag == ERR_NONE { _ = _faults.remove(canon.as_str()); return }
+ _faults.set(canon.as_str(), (tag & _FAULT_TAG_MASK) | flags)
+
+/// Fails each matching operation on `p` with an `ERR_*` tag until the fault is cleared.
+MemFs.fail_path(p str, tag uint) uses alloc: _fault(p,tag,0)
+
+/// Fails the next matching operation on `p` and clears the fault.
+MemFs.fail_once(p str, tag uint) uses alloc: _fault(p,tag,_FAULT_ONCE_BIT)
+
+/// Clears the fault registered for `p`.
+MemFs.clear_fault(p str) uses alloc: fail_path(p,ERR_NONE)
+
+/// Clears all injected faults across the filesystem.
+MemFs.clear_faults(): _faults.clear()
+
+MemFs._take_fault(canon str, mask_a, mask_b uint) uint:
+ raw = _faults.get(canon) else return ERR_NONE
+ tag = raw & _FAULT_TAG_MASK
+ if tag != mask_a && tag != mask_b && tag != ERR_IO: return ERR_NONE
+ if (raw & _FAULT_ONCE_BIT) != 0: _ = _faults.remove(canon)
+ tag
+
+/// Creates one directory. Fails with `io` if the parent is missing or the path already exists.
+MemFs.mkdir(p str)!io uses io alloc:
+ canon = _norm_path(p) else io
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_IO, ERR_OPEN) != ERR_NONE: fail io
+ if cs == "/" || _dirs.has(cs) || _files.has(cs): fail io
+ par = path.dir(cs)
+ _dirs.has(par) else io
+ _dirs.set(cs, _MemDir{mtime=_now_sec mode=0o755})
+
+/// Creates `p` and any missing parent directories. Fails `io` if an ancestor is a regular file.
+MemFs.mkdir_all(p str)!io uses alloc:
+ canon = _norm_path(p) else io
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_IO, ERR_OPEN) != ERR_NONE: fail io
+ if _files.has(cs): fail io
+ if _dirs.has(cs): return
+ i = 1
+ while i < cs.len:
+  while i < cs.len && cs[i] != '/': i++
+  seg = cs[..i]
+  if _files.has(seg): fail io
+  if !_dirs.has(seg): _dirs.set(seg, _MemDir{mtime=_now_sec mode=0o755})
+  if i < cs.len: i++
+
+MemFs._write(p, data str, add bool)!open|write uses alloc:
+ canon = _norm_path(p) else open
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_OPEN, ERR_NOT_FOUND) != ERR_NONE: fail open
+ if _dirs.has(cs) || !_dirs.has(path.dir(cs)): fail open
+ if _take_fault(cs, ERR_WRITE, ERR_IO) != ERR_NONE: fail write
+ if fp = _files.get_mut(cs):
+  if !add: fp.data.clear()
+  fp.data.push(data)
+  fp.mtime = _now_sec
+ else: _files.set(cs, _MemFile{data=str.buf_from(data) mtime=_now_sec mode=0o644})
+
+/// Creates or truncates a file under an existing parent directory.
+MemFs.write(p, data str)!open|write uses alloc: _write(p,data,false)?
+
+/// Matches `LiveFs.write_all` for generic helpers.
+MemFs.write_all(p, data str)!open|write uses io alloc: write(p, data)?
+
+/// Creates missing parent directories and writes `data` to `p`.
+MemFs.seed_file(p, data str)!open|write|io uses alloc:
+ canon = _norm_path(p) else open
+ par = path.dir(canon.as_str())
+ if par != "/": mkdir_all(par)?
+ write(canon.as_str(), data)?
+
+/// Appends bytes under an existing parent directory, creating the file if absent.
+MemFs.append(p, data str)!open|write uses alloc: _write(p,data,true)?
+
+MemFs._read(p str, out *str.Buf)!open|read uses alloc:
+ canon = _norm_path(p) else open
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_OPEN, ERR_NOT_FOUND) != ERR_NONE: fail open
+ if !_files.has(cs): fail open
+ if _take_fault(cs, ERR_READ, ERR_IO) != ERR_NONE: fail read
+ fp = _files.get_ref(cs) else open
+ out.push(fp.data.as_str())
+
+/// Reads the entire file into a new buffer.
+MemFs.read(p str) str.Buf!open|read uses alloc:
+ out = str.buf_new()
+ _read(p,&out)?
+ out
+
+/// Matches `LiveFs.read_all` for generic helpers.
+MemFs.read_all(p str) str.Buf!open|read uses io alloc: read(p)?
+
+/// Replaces `out` with the file contents. On error `out` stays empty.
+MemFs.read_into(p str, out *str.Buf)!open|read uses io alloc:
+ out.clear()
+ _read(p,out)?
+
+/// Returns `fs.PK_FILE`, `fs.PK_DIR`, or `fs.PK_MISSING` for `p`.
+MemFs.path_kind(p str) int uses alloc:
+ canon = _norm_path(p) else return fs.PK_MISSING
+ cs = canon.as_str()
+ if _files.has(cs): return fs.PK_FILE
+ if _dirs.has(cs): return fs.PK_DIR
+ fs.PK_MISSING
+
+/// Returns true if `p` exists as either a file or a directory.
+MemFs.exists(p str) bool uses io alloc: path_kind(p) != fs.PK_MISSING
+
+/// Returns true if `p` exists and is a regular file.
+MemFs.is_file(p str) bool uses io alloc: path_kind(p) == fs.PK_FILE
+
+/// Returns true if `p` exists and is a directory.
+MemFs.is_dir(p str) bool uses io alloc: path_kind(p) == fs.PK_DIR
+
+/// Removes a regular file at `p`. Fails `io` if missing or a directory.
+MemFs.remove(p str)!io uses io alloc:
+ canon = _norm_path(p) else io
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
+ _files.remove(cs) else io
+
+MemFs._dir_has_children(dir_canon str) bool:
+ for i.._files.len():
+  if path.dir(_files.key_at(i)) == dir_canon: return true
+ for i.._dirs.len():
+  dk = _dirs.key_at(i)
+  if dk != "/" && path.dir(dk) == dir_canon: return true
+ false
+
+/// Removes an empty directory. The root directory cannot be removed.
+MemFs.remove_dir(p str)!io uses alloc:
+ canon = _norm_path(p) else io
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
+ if cs == "/" || !_dirs.has(cs): fail io
+ if _dir_has_children(cs): fail io
+ _ = _dirs.remove(cs)
+
+/// Renames a regular file from `old_p` to `new_p`, replacing an existing destination file.
+MemFs.rename(old_p, new_p str)!io uses alloc:
+ oc = _norm_path(old_p) else io
+ nc = _norm_path(new_p) else io
+ os = oc.as_str()
+ ns = nc.as_str()
+ if _take_fault(os, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
+ if _take_fault(ns, ERR_IO, ERR_WRITE) != ERR_NONE: fail io
+ if _dirs.has(ns) || !_dirs.has(path.dir(ns)): fail io
+ fp = _files.get_mut(os) else io
+ if os == ns: return
+ moved = _MemFile{data=fp.data.take() mtime=fp.mtime mode=fp.mode}
+ _files.set(ns,moved)
+ _ = _files.remove(os)
+
+/// Returns metadata (`mock.Stat`) for a file or directory at `p`.
+MemFs.stat(p str) Stat!io uses io alloc:
+ canon = _norm_path(p) else io
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
+ if fp = _files.get_ref(cs): return Stat{size=fp.data.len mtime=fp.mtime mode=0o100000 | fp.mode}
+ if dp = _dirs.get_ref(cs): return Stat{size=0 mtime=dp.mtime mode=0o040000 | dp.mode}
+ fail io
+
+/// Lists direct children of directory `p`, sorted lexicographically by entry name.
+MemFs.list_dir(p str) vec.Vec<DirEntry>!io uses alloc:
+ canon = _norm_path(p) else io
+ cs = canon.as_str()
+ if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
+ _dirs.has(cs) else io
+ out = vec.new<DirEntry>()
+ for i.._files.len():
+  k = _files.key_at(i)
+  if path.dir(k) == cs:
+   out.push(DirEntry{name=str.buf_from(path.base(k)) kind=fs.PK_FILE})
+ for i.._dirs.len():
+  k = _dirs.key_at(i)
+  if k != "/" && path.dir(k) == cs:
+   out.push(DirEntry{name=str.buf_from(path.base(k)) kind=fs.PK_DIR})
+ out.sort_by(|a, b| str.cmp(a.name.as_str(), b.name.as_str()))
+ out
+
+/// Returns total count of regular files currently stored in `MemFs`.
+MemFs.file_count() uint: _files.len()
+
+/// Returns total count of directories currently stored in `MemFs` (including `"/"`).
+MemFs.dir_count() uint: _dirs.len()
+
+_advance_wall(a int, delta uint) int:
+ // Flip the sign bit to put signed timestamps in unsigned order.
+ sign = 1 << 63
+ rank = math.checked_add_u64((a as uint)^sign,delta) else return 0x7fff_ffff_ffff_ffff
+ (rank^sign) as int
+
+/// A frozen clock with separate monotonic and wall time and a log of virtual sleeps.
+struct MockClock:
+ _mono time.Instant
+ _unix_ms int
+ _wall_sub_ns uint
+ _slept time.Dur
+ _sleep_log vec.Vec<time.Dur>
+ _auto_advance bool
+ _fail_wall bool
+
+/// Starts a clock at `unix_ms` wall milliseconds and `mono_ns` monotonic nanoseconds.
+clock(unix_ms int = 0, mono_ns uint = 0) MockClock:
+ MockClock{_mono=time.Instant{ns=mono_ns} _unix_ms=unix_ms _auto_advance=true}
+
+/// Releases the recorded sleep log buffer.
+MockClock.close() uses alloc: _sleep_log.close()
+
+/// Returns the current frozen monotonic timestamp (`time.Instant`).
+MockClock.now() time.Instant uses io: _mono
+
+/// Returns the elapsed virtual duration since `start` (saturating at 0).
+MockClock.elapsed_since(start time.Instant) time.Dur: _mono.since(start)
+
+/// Returns virtual Unix milliseconds, failing `badtime` if faulted or before the Unix epoch.
+MockClock.unix_ms() uint!badtime uses io:
+ if _fail_wall || _unix_ms < 0: fail badtime
+ _unix_ms as uint
+
+/// Sets wall-clock Unix milliseconds directly without altering monotonic time (supports backward jumps).
+MockClock.set_unix_ms(ms int) { _unix_ms = ms; _wall_sub_ns = 0 }
+
+/// Toggles deterministic `badtime` failure on `unix_ms()`.
+MockClock.fail_unix_ms(should_fail bool): _fail_wall = should_fail
+
+/// Configures whether `sleep` auto-advances virtual time (default `true`).
+MockClock.set_auto_advance(enabled bool): _auto_advance = enabled
+
+/// Advances both clocks, carrying fractional milliseconds into the next wall-clock tick.
+MockClock.advance_ns(ns uint):
+ _mono = _mono.add(time.from_ns(ns))
+ sub = _wall_sub_ns + ns%1_000_000
+ _wall_sub_ns = sub%1_000_000
+ _unix_ms = _advance_wall(_unix_ms,ns/1_000_000 + sub/1_000_000)
+
+/// Advances both clocks by `d`.
+MockClock.advance(d time.Dur): advance_ns(d.as_ns())
+
+/// Advances both clocks by whole milliseconds. Each clock saturates independently.
+MockClock.advance_ms(ms uint):
+ _mono = _mono.add(time.from_ms(ms))
+ _unix_ms = _advance_wall(_unix_ms,ms)
+
+/// Records a virtual sleep of `d` and advances virtual time without blocking the OS thread.
+MockClock.sleep(d time.Dur) uses alloc sync:
+ _slept = _slept.add(d)
+ _sleep_log.push(d)
+ if _auto_advance && !d.is_zero(): advance(d)
+
+/// Convenience wrapper for `sleep(time.from_ms(ms))`.
+MockClock.sleep_ms(ms uint) uses alloc sync: sleep(time.from_ms(ms))
+
+/// Counts sleeps since construction or the last `reset_log()`.
+MockClock.sleeps() uint: _sleep_log.len
+
+/// Returns the total virtual duration passed to `sleep` (saturating).
+MockClock.slept() time.Dur: _slept
+
+/// Returns the duration of the `i`-th recorded sleep call (`0 <= i < sleeps()`).
+MockClock.sleep_at(i uint) time.Dur: _sleep_log.get(i)
+
+/// Clears the recorded sleep history and counters without resetting virtual time.
+MockClock.reset_log() { _slept = time.from_ns(0); _sleep_log.clear() }

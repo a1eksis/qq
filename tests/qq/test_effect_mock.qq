@@ -1,0 +1,277 @@
+import std/fs
+import std/mock
+import std/str
+import std/testing
+import std/time
+
+_write_lease<F, C>(f *F, c *C, p str, ttl_ms uint) str.Buf!open|read|write|badtime uses io alloc sync:
+ start = c.now()
+ exp = c.unix_ms()? + ttl_ms
+ body = f"exp={exp}"
+ f.write_all(p, body.as_str())?
+ c.sleep(time.from_ms(50))
+ if c.now().since(start).as_ms() >= 50:
+  return f.read_all(p)?
+ str.buf_new()
+
+_retry_read<F, C>(f *F, c *C, p str) str.Buf!open|read uses io alloc sync:
+ delay = 10 as uint
+ for attempt..3:
+  got = f.read_all(p) !open|read:
+   if attempt == 2: fail open
+   c.sleep(time.from_ms(delay))
+   delay *= 2
+   continue
+  return got
+ fail open
+
+test "MemFs path normalization, hierarchy, CRUD, and stat":
+ m = mock.mem_fs(1_700_000_000)
+ testing.eq_bool(m.is_dir("/"), true, "root is dir")
+ testing.eq_bool(m.exists("/missing"), false, "missing path")
+ testing.eq_i(m.path_kind("/missing"), fs.PK_MISSING, "kind missing")
+
+ m.mkdir("/etc")?
+ m.mkdir_all("/var/log/app")?
+ testing.eq_bool(m.is_dir("/var/log/app"), true, "nested dir")
+ testing.eq_bool(m.is_dir("var//log/./app/"), true, "relative normalized dir")
+
+ m.write("/etc/app.conf", "port=8080\n")?
+ m.append("etc//sub/../app.conf", "mode=prod\n")?
+ got = m.read("/etc/app.conf")?
+ testing.eq_s(got.as_str(), "port=8080\nmode=prod\n", "write + append via normalized path")
+
+ reusable = str.buf_from("stale")
+ m.read_into("/etc/app.conf", &reusable)?
+ testing.eq_s(reusable.as_str(), "port=8080\nmode=prod\n", "read_into replaces contents")
+
+ m.set_time_sec(1_700_000_123)
+ m.seed_file("/var/data/item.txt", "hello")?
+ st = m.stat("/var/data/item.txt")?
+ testing.eq_u(st.size, 5, "file stat size")
+ testing.eq_i(st.mtime, 1_700_000_123, "file stat mtime")
+ testing.eq_u(st.mode & 0o170000, 0o100000, "file stat mode type")
+
+ dst = m.stat("/var/data")?
+ testing.eq_u(dst.mode & 0o170000, 0o040000, "dir stat mode type")
+
+ m.rename("/var/data/item.txt", "/var/data/moved.txt")?
+ testing.eq_bool(m.exists("/var/data/item.txt"), false, "old removed after rename")
+ moved = m.read("/var/data/moved.txt")?
+ testing.eq_s(moved.as_str(), "hello", "renamed content intact")
+
+ m.remove("/var/data/moved.txt")?
+ testing.eq_bool(m.is_file("/var/data/moved.txt"), false, "file removed")
+ m.remove_dir("/var/data")?
+ testing.eq_bool(m.is_dir("/var/data"), false, "empty dir removed")
+
+test "MemFs sorted list_dir and error edge cases":
+ m = mock.mem_fs()
+ m.mkdir_all("/root/b_dir")?
+ m.write("/root/c.txt", "c")?
+ m.write("/root/a.txt", "a")?
+ m.mkdir("/root/a_dir")?
+ m.write("/root/a_dir/nested.txt", "n")?
+
+ entries = m.list_dir("/root")?
+ testing.eq_u(entries.len, 4, "list_dir only returns direct children")
+ testing.eq_s(entries[0].name.as_str(), "a.txt", "sorted 0")
+ testing.eq_i(entries[0].kind, fs.PK_FILE, "kind 0")
+ testing.eq_s(entries[1].name.as_str(), "a_dir", "sorted 1")
+ testing.eq_i(entries[1].kind, fs.PK_DIR, "kind 1")
+ testing.eq_s(entries[2].name.as_str(), "b_dir", "sorted 2")
+ testing.eq_s(entries[3].name.as_str(), "c.txt", "sorted 3")
+
+ // Non-empty dir and root cannot be removed.
+ failed_nonempty = false
+ m.remove_dir("/root") !io { failed_nonempty = true }
+ testing.eq_bool(failed_nonempty, true, "remove_dir fails on non-empty")
+
+ failed_root = false
+ m.remove_dir("/") !io { failed_root = true }
+ testing.eq_bool(failed_root, true, "remove_dir fails on root")
+
+ // Writing with missing parent or NUL byte fails with !open.
+ failed_parent = false
+ m.write("/no_such_dir/f.txt", "x") !open|write { failed_parent = true }
+ testing.eq_bool(failed_parent, true, "write fails without parent")
+
+ failed_nul = false
+ nul_path byte[4] = ['/', 'a', 0, 'b']
+ m.write(nul_path[..] as str, "x") !open|write { failed_nul = true }
+ testing.eq_bool(failed_nul, true, "write rejects NUL path")
+
+ // read_into clears output buffer on failure.
+ out = str.buf_from("old_data")
+ failed_missing = false
+ m.read_into("/nope", &out) !open|read { failed_missing = true }
+ testing.eq_bool(failed_missing, true, "read_into missing fails")
+ testing.eq_u(out.len, 0, "read_into clears out on error")
+
+test "MemFs persistent and one-shot fault injection":
+ m = mock.mem_fs()
+ m.write("/cfg.toml", "ok=true")?
+
+ // Persistent !read fault.
+ m.fail_path("/cfg.toml", mock.ERR_READ)
+ got_read_err = false
+ _ = m.read("/cfg.toml") !open { assert(false) } !read { got_read_err = true }
+ testing.eq_bool(got_read_err, true, "fail_path ERR_READ triggers !read")
+
+ // Clear fault restores normal reads.
+ m.clear_fault("/cfg.toml")
+ restored = m.read("/cfg.toml")?
+ testing.eq_s(restored.as_str(), "ok=true", "clear_fault restores read")
+
+ // Persistent !write fault.
+ m.fail_path("/cfg.toml", mock.ERR_WRITE)
+ got_write_err = false
+ m.write("/cfg.toml", "next") !open { assert(false) } !write { got_write_err = true }
+ testing.eq_bool(got_write_err, true, "fail_path ERR_WRITE triggers !write")
+ m.clear_faults()
+
+ // Persistent !open fault via ERR_NOT_FOUND.
+ m.fail_path("/cfg.toml", mock.ERR_NOT_FOUND)
+ got_open_err = false
+ _ = m.read("/cfg.toml") !open { got_open_err = true } !read { assert(false) }
+ testing.eq_bool(got_open_err, true, "ERR_NOT_FOUND triggers !open")
+ m.clear_faults()
+
+ // Persistent !io fault on stat.
+ m.fail_path("/cfg.toml", mock.ERR_IO)
+ got_io_err = false
+ _ = m.stat("/cfg.toml") !io { got_io_err = true }
+ testing.eq_bool(got_io_err, true, "ERR_IO triggers !io on stat")
+ m.clear_faults()
+
+ // One-shot fault fires once and clears automatically.
+ m.fail_once("/cfg.toml", mock.ERR_OPEN)
+ first_failed = false
+ _ = m.read("/cfg.toml") !open { first_failed = true } !read { assert(false) }
+ testing.eq_bool(first_failed, true, "fail_once fires first time")
+ retry = m.read("/cfg.toml")?
+ testing.eq_s(retry.as_str(), "ok=true", "fail_once clears on second attempt")
+
+test "MockClock freeze, sub-ms carry, wall jumps, badtime, and zero-wait sleep":
+ c = mock.clock(1_700_000_000_000, 10_000)
+ t0 = c.now()
+ testing.eq_u(t0.ns, 10_000, "initial mono")
+ testing.eq_u(c.now().ns, 10_000, "frozen clock does not drift")
+ testing.eq_u(c.unix_ms()?, 1_700_000_000_000, "initial unix_ms")
+
+ // Sub-millisecond carry into unix_ms.
+ c.advance_ns(500_000)
+ testing.eq_u(c.unix_ms()?, 1_700_000_000_000, "500us does not round up unix_ms")
+ c.advance_ns(500_000)
+ testing.eq_u(c.unix_ms()?, 1_700_000_000_001, "two 500us steps carry 1ms")
+ testing.eq_u(c.elapsed_since(t0).as_us(), 1000, "mono elapsed 1000us")
+
+ // Virtual sleep auto-advances without wall-clock blocking (1 hour finishes instantly).
+ c.sleep(time.from_sec(3600))
+ testing.eq_u(c.sleeps(), 1, "one sleep recorded")
+ testing.eq_u(c.slept().as_sec(), 3600, "slept 3600s virtually")
+ testing.eq_u(c.sleep_at(0).as_sec(), 3600, "sleep_at(0)")
+ testing.eq_u(c.unix_ms()?, 1_700_003_600_001, "unix_ms advanced by virtual sleep")
+
+ // Backward NTP wall-clock jump does not rewind monotonic clock.
+ mono_before = c.now()
+ c.set_unix_ms(1_600_000_000_000)
+ testing.eq_u(c.unix_ms()?, 1_600_000_000_000, "wall jumped backward")
+ testing.eq_u(c.now().ns, mono_before.ns, "mono unaffected by wall jump")
+
+ // Pre-epoch wall time and explicit fault trigger !badtime.
+ c.set_unix_ms(-5)
+ bad_neg = false
+ _ = c.unix_ms() !badtime { bad_neg = true }
+ testing.eq_bool(bad_neg, true, "negative unix_ms fails badtime")
+
+ c.set_unix_ms(5000)
+ c.fail_unix_ms(true)
+ bad_flag = false
+ _ = c.unix_ms() !badtime { bad_flag = true }
+ testing.eq_bool(bad_flag, true, "fail_unix_ms triggers badtime")
+ c.fail_unix_ms(false)
+ testing.eq_u(c.unix_ms()?, 5000, "unix_ms recovers after clearing fault")
+
+ // Auto-advance disabled logs sleep without advancing time.
+ c.set_auto_advance(false)
+ snap = c.now()
+ c.sleep_ms(250)
+ testing.eq_u(c.now().ns, snap.ns, "sleep with auto_advance=false keeps clock frozen")
+ testing.eq_u(c.sleeps(), 2, "second sleep logged")
+ c.reset_log()
+ testing.eq_u(c.sleeps(), 0, "reset_log clears count")
+ testing.eq_u(c.slept().as_ns(), 0, "reset_log clears total")
+
+test "Generic FS and Clock adapters compose cleanly with backoff retries and leases":
+ mfs = mock.mem_fs()
+ clk = mock.clock(1_700_000_000_000)
+ mfs.mkdir("/run")?
+
+ lease = _write_lease(&mfs, &clk, "/run/lease", 500)?
+ testing.eq_s(lease.as_str(), "exp=1700000000500", "lease payload written and read back")
+ testing.eq_u(clk.sleeps(), 1, "lease slept once")
+ testing.eq_u(clk.slept().as_ms(), 50, "lease slept 50ms")
+
+ // Test retry backoff with one-shot injected !open fault.
+ clk.reset_log()
+ mfs.fail_once("/run/lease", mock.ERR_OPEN)
+ retried = _retry_read(&mfs, &clk, "/run/lease")?
+ testing.eq_s(retried.as_str(), "exp=1700000000500", "retry succeeds after one-shot fault")
+ testing.eq_u(clk.sleeps(), 1, "exactly one backoff sleep")
+ testing.eq_u(clk.sleep_at(0).as_ms(), 10, "first backoff step 10ms")
+
+ // Persistent fault exhausts retries with exponential backoff [10ms, 20ms].
+ clk.reset_log()
+ mfs.fail_path("/run/lease", mock.ERR_OPEN)
+ exhausted = false
+ _ = _retry_read(&mfs, &clk, "/run/lease") !open|read { exhausted = true }
+ testing.eq_bool(exhausted, true, "persistent fault exhausts retries")
+ testing.eq_u(clk.sleeps(), 2, "two backoff sleeps before giving up")
+ testing.eq_u(clk.sleep_at(0).as_ms(), 10, "backoff[0] == 10ms")
+ testing.eq_u(clk.sleep_at(1).as_ms(), 20, "backoff[1] == 20ms")
+
+test "a saturated monotonic clock still advances wall milliseconds":
+ once=mock.clock(11)
+ split=mock.clock(11)
+ once.advance_ns(999999)
+ split.advance_ns(999999)
+ n=18_446_744_073_710
+ once.advance_ms(n)
+ split.advance_ms(n-1)
+ split.advance_ms(1)
+ assert(once.now().ns==split.now().ns)
+ assert(split.unix_ms()?==n+11)
+ assert(once.unix_ms()?==split.unix_ms()?)
+ once.advance_ns(1)
+ assert(once.unix_ms()?==n+12)
+
+test "wall advance uses the full signed epoch range":
+ c=mock.clock(-9223372036854775807-1)
+ c.advance_ms(9223372036854775807)
+ assert((c.unix_ms() !badtime: 7)==7)
+ c.advance_ms(1)
+ assert(c.unix_ms()?==0)
+ c.advance_ms(18_446_744_073_709_551_615)
+ assert(c.unix_ms()?==9223372036854775807)
+
+test "read failure waits for a read, rename replaces, output owns its snapshot":
+ m=mock.mem_fs()
+ m.seed_file("cfg/v","source")?
+ m.write("cfg/target","old")?
+ m.fail_once("cfg/./target",mock.ERR_READ)
+ m.rename("cfg/v","cfg/target")?
+ assert(!m.exists("cfg/v"))
+ s=m.stat("cfg/target")?
+ assert(s.size==6)
+ out=str.buf_from("stale")
+ hit=false
+ m.read_into("/cfg/target",&out) !read: { hit=true }
+ assert(hit&&out.len==0)
+ m.read_into("cfg/target",&out)?
+ m.write("cfg/target","new")?
+ assert(out.as_str()=="source")
+ m.rename("cfg/target","cfg/./target")?
+ assert(m.file_count()==1)
+ now=m.read("cfg/target")?
+ assert(now.as_str()=="new")

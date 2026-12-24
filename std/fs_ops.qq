@@ -160,6 +160,18 @@ _publish(parent int,stage,dst str,replace_link bool)!io uses io:
  if parent<0: sys_rename(stage,dst)==0 else io
  else: fs_at.rename_at(parent,stage,parent,dst)==0 else io
 
+// A durable replacement flushes the staged bytes before publication and the
+// containing directory after the rename. A missing directory descriptor is
+// an error instead of an implied no-op.
+_sync_parent(parent int,dir str)!io uses io:
+ d="."
+ if dir.len>0: d=dir
+ fd=open_fd(d,0,0)
+ fd>=0 else io
+ rc=file_sync(fd as uint,false)
+ _=close_fd(fd as uint)
+ rc==0 else io
+
 _stage_name(dir str,tbuf bytes) bytes!io:
  pfx=".qqcp."
  dir.len<=tbuf.len-pfx.len-32 else io
@@ -261,30 +273,32 @@ pkg finish_atomic(fd,parent int,names str,split uint,commit bool)!write|io uses 
  _publish(parent,stage,names[split..],false)?
  published=true
 
-_write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link bool,name bytes)!open|write|io uses io:
+_write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link,durable bool,name bytes,dir str)!open|write|io uses io:
  if exec_bit: mode=mode_with_exec(mode)
  fd=_begin_atomic(parent,path,mode,replace_link,name)?
  stage=name as str
  published=false
  defer { fs_at.close(fd); if !published: _discard(parent,stage) }
  io.write_all_fd(fd,data) else write
+ if durable: file_sync(fd as uint,false)==0 else write
  rc=close_fd(fd as uint); fd=-1
  rc==0 else write
  _publish(parent,stage,path,replace_link)?
  published=true
+ if durable: _sync_parent(parent,dir)?
 
-pkg write_atomic_impl(path,data str,mode uint,exec_bit,replace_link bool)!open|write|io uses io alloc:
+pkg write_atomic_impl(path,data str,mode uint,exec_bit,replace_link,durable bool)!open|write|io uses io alloc:
  if !ok_path(path)||path[path.len-1]=='/': fail io
+ dir=paths.sibling_prefix(path,_windows_path(path)?)
+ dir.len<path.len else io
  if fs_at.supported():
   pair=fs_at.parent(path) !io: fail open
   defer fs_at.close(pair.0)
   name byte[40]
   for i,c in _ATOMIC_PREFIX: name[i]=c
-  return _write_atomic_at(pair.0,pair.1,data,mode,exec_bit,replace_link,name[..])?
- dir=paths.sibling_prefix(path,_windows_path(path)?)
- dir.len<path.len else io
+  return _write_atomic_at(pair.0,pair.1,data,mode,exec_bit,replace_link,durable,name[..],dir)?
  tb=_atomic_name(dir,0)
- _write_atomic_at(-1,path,data,mode,exec_bit,replace_link,tb[..])?
+ _write_atomic_at(-1,path,data,mode,exec_bit,replace_link,durable,tb[..],dir)?
 
 pkg temp_file_path_impl(prefix str) str.Buf!io uses io alloc:
  _valid_prefix(prefix) else io

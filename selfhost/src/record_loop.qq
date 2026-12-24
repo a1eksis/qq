@@ -1,0 +1,213 @@
+/// Pure 32-bit lane arithmetic for an indexed collection loop that writes one packed record per item.
+/// Backends prove that the slices and broadcast operands are stable and retain the scalar tail.
+import ast.*; import tys.*
+
+pkg const INPUT = 0
+pkg const LITERAL = 1
+pkg const MEMBER = 2
+pkg const UNIFORM = 3
+pkg const MIN = 4
+pkg const MAX = 5
+pkg const STEP_LIMIT = 96
+
+// Arithmetic uses BO_* tags. For shifts y is an immediate. A member reads a fixed byte offset y from pointer x.
+pkg struct Step: op, x, y, ty uint
+pkg struct Plan:
+ item, iv, dst, inputs, outputs, src_ty, dst_ty, n uint
+ out uint[4]
+ code Step[STEP_LIMIT]
+
+struct _Scope:
+ inner bool
+ n uint
+ lid, val uint[16]
+ arg uint[4]
+
+_packed(sm *Sema, ty uint) (uint, uint):
+ if sm.tys[ty].kind != K_STRUCT: return (0,0)
+ rec = sm.structs[sm.tys[ty].a]
+ if rec.f_n < 2 || rec.f_n > 4: return (0,0)
+ elem = sm.sfields[rec.f_s].ty
+ sz = sm.ty_size(elem)
+ if !(elem in T_U8,T_I8,T_U16,T_I16,T_U32,T_I32) || rec.size != rec.f_n*sz: return (0,0)
+ for i..rec.f_n:
+  f = sm.sfields[rec.f_s+i]
+  if f.ty != elem || f.off != i*sz: return (0,0)
+ (rec.f_n,elem)
+
+_push(p *Plan, op, x, y, ty uint) uint:
+ if op == LITERAL:
+  for i in p.inputs+1..p.n+1:
+   if p.code[i].op == LITERAL && p.code[i].x == x: return i
+ if p.n+1 == p.code.len: return 0
+ p.n++
+ p.code[p.n] = Step{=op =x =y =ty}
+ p.n
+
+_find(s const *_Scope, lid uint) uint:
+ for i..s.n:
+  if s.lid[i] == lid: return i
+ s.n
+
+_offset(sm *Sema, t ExprInfo) uint: sm.sfields[sm.structs[t.r1].f_s+t.r2].off
+
+// A record helper may read fields of the current item or of a record-valued pointer field.
+_field(sm *Sema, p *Plan, s const *_Scope, id uint) uint:
+ e = sm.ctx.exprs[id]; t = sm.einfo[id]
+ a = e.a; b = sm.einfo[a]
+ if sm.ctx.exprs[a].kind != EK_IDENT || b.rk != RK_LOCAL: return 0
+ off = _offset(sm,t)
+ if s.inner:
+  if b.r1 >= s.arg.len || s.arg[b.r1] == NO: return 0
+  a = s.arg[b.r1]; b = sm.einfo[a]
+  if b.rk == RK_FIELD:
+   off += _offset(sm,b)
+   return _push(p,MEMBER,sm.ctx.exprs[a].a,off,t.ty)
+ if b.r1 == p.item:
+  if t.r2 >= p.inputs || t.ty != p.src_ty: return 0
+  return t.r2+1
+ if s.inner || b.r1 == p.iv: return 0
+ if t.r3 == 1: return _push(p,MEMBER,a,off,t.ty)
+ if t.r3 == 0: return _push(p,UNIFORM,id,0,t.ty)
+ 0
+
+_call(sm *Sema, p *Plan, caller *_Scope, id, depth uint, tail bool) uint uses mem:
+ e = sm.ctx.exprs[id]; c = sm.einfo[e.a]
+ fid = if c.rk == RK_FN: c.r1 else: closure.exact_callee(sm,e.a,e.ival)
+ if fid == NO || e.ival > 4: return 0
+ f = sm.fns[fid]
+ if f.par_n != e.ival || f.recv != NO || f.cap_n != 0 || f.body_n < 1 || f.body_n > 10 || f.fallible || f.ret_lid != NO: return 0
+ if f.inf_eff != 0 || f.decl_eff != 0 || f.req_n != 0 || f.ens_n != 0 || f.has_trust || drop_plan.fn_has_drops(sm,fid): return 0
+ inner = _Scope{n=f.par_n inner=true}
+ for i..inner.arg.len: inner.arg[i] = NO
+ for i..f.par_n:
+  a = sm.call_arg(id,i); b = sm.einfo[a]
+  if b.ty != sm.fparams[f.par_s+i].ty: return 0
+  inner.lid[i] = i
+  if sm.tys[b.ty].kind == K_STRUCT:
+   ae = sm.ctx.exprs[a]
+   if ae.kind == EK_FIELD && b.rk == RK_FIELD && b.r3 == 1:
+    root = sm.einfo[ae.a]
+    if sm.ctx.exprs[ae.a].kind != EK_IDENT || root.rk != RK_LOCAL || root.r1 == p.item || root.r1 == p.iv: return 0
+   elif !bk_util.is_local(sm,a,p.item): return 0
+   inner.arg[i] = a
+  else:
+   v = _expr(sm,p,caller,a,depth+1,false)
+   if v == 0: return 0
+   inner.val[i] = v
+ if !_body(sm,p,&inner,f.body_s,f.body_n-1): return 0
+ ret = sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-1]]
+ if !(ret.kind in SK_EXPR,SK_RETURN) || ret.a == NO || sm.einfo[ret.a].ty != f.ret: return 0
+ _expr(sm,p,&inner,ret.a,depth+1,tail)
+
+_expr(sm *Sema, p *Plan, s *_Scope, id, depth uint, tail bool) uint uses mem:
+ if depth >= 16 || drop_plan.has_temp(sm,id) || drop_plan.expr_acts(sm,id).1 != 0: return 0
+ e = sm.ctx.exprs[id]; t = sm.einfo[id]; ty = t.ty
+ if !(ty in T_I32,T_U32,T_I16,T_U16,T_I8,T_U8):
+  c = bk_util.const_u64(sm,id)
+  if c.ok && c.v <= 0xffffffff: return _push(p,LITERAL,c.v,0,T_U32)
+  return 0
+ if e.kind == EK_IDENT && t.rk == RK_LOCAL:
+  j = _find(s,t.r1)
+  if j < s.n: return s.val[j]
+  if s.inner || t.r1 == p.iv: return 0
+  return _push(p,UNIFORM,id,0,ty)
+ if e.kind == EK_FIELD && t.rk == RK_FIELD: return _field(sm,p,s,id)
+ if e.kind == EK_CAST:
+  if !(ty in T_I32,T_U32) && !(tail && ty == p.dst_ty): return 0
+  return _expr(sm,p,s,e.b,depth+1,false)
+ if e.kind == EK_CALL && !s.inner: return _call(sm,p,s,id,depth,tail)
+ c = bk_util.const_u64(sm,id)
+ if c.ok: return _push(p,LITERAL,c.v & 0xffffffff,0,ty)
+ if !(ty in T_I32,T_U32): return 0
+ if e.kind == EK_UNARY && e.a == UO_NEG:
+  x = _expr(sm,p,s,e.b,depth+1,false); z = _push(p,LITERAL,0,0,ty)
+  if x == 0 || z == 0: return 0
+  return _push(p,BO_SUB,z,x,ty)
+ if e.kind != EK_BINARY || !(e.a in BO_ADD,BO_SUB,BO_MUL,BO_AND,BO_OR,BO_XOR,BO_SHL,BO_SHR): return 0
+ x = _expr(sm,p,s,e.b,depth+1,false)
+ if x == 0: return 0
+ if e.a in BO_SHL,BO_SHR:
+  k = bk_util.const_u64(sm,e.c)
+  if !k.ok || k.v >= 32: return 0
+  if k.v == 0: return x
+  return _push(p,e.a,x,k.v,ty)
+ y = _expr(sm,p,s,e.c,depth+1,false)
+ if y == 0: return 0
+ _push(p,e.a,x,y,ty)
+
+_body(sm *Sema, p *Plan, s *_Scope, start, n uint) bool uses mem:
+ for i..n:
+  sid = sm.ctx.ids[start+i]; st = sm.ctx.stmts[sid]; info = sm.sinfo[sid]
+  if !(st.kind in SK_DECL,SK_ASSIGN) || drop_plan.stmt_acts(sm,sid).1 != 0: return false
+  init = if st.kind == SK_DECL: st.b else: st.c
+  if init == NO: return false
+  x = 0
+  if st.kind == SK_ASSIGN && (st.b in AO_SHL,AO_SHR):
+   k = bk_util.const_u64(sm,init)
+   if !k.ok || k.v >= 32: return false
+   x = k.v
+  else:
+   x = _expr(sm,p,s,init,0,false)
+   if x == 0: return false
+  if st.kind == SK_DECL || (info.is_new && st.b == AO_SET):
+   if s.n == s.lid.len || info.var_id == NO || info.var_ty != sm.einfo[init].ty || !(info.var_ty in T_I32,T_U32): return false
+   s.lid[s.n] = info.var_id; s.val[s.n] = x; s.n++
+  else:
+   a = sm.einfo[st.a]; j = _find(s,a.r1)
+   if sm.ctx.exprs[st.a].kind != EK_IDENT || a.rk != RK_LOCAL || j == s.n || !(a.ty in T_I32,T_U32): return false
+   if !(st.b in AO_ADD,AO_SUB,AO_MUL,AO_MIN,AO_MAX,AO_SHL,AO_SHR): return false
+   op = if st.b == AO_MIN: MIN elif st.b == AO_MAX: MAX else: ao_to_bo(st.b)
+   if (op in BO_SHL,BO_SHR) && x == 0: continue
+   s.val[j] = _push(p,op,s.val[j],x,a.ty)
+   if s.val[j] == 0: return false
+ true
+
+pkg parse(sm *Sema, st Stmt, si StmtInfo, p *Plan) bool uses mem:
+ if !st.flag || st.b != NO || st.f != 0 || st.d == 0 || st.d > 17: return false
+ sid = sm.ctx.ids[st.c+st.d-1]; last = sm.ctx.stmts[sid]
+ if last.kind != SK_ASSIGN || last.b != AO_SET || sm.sinfo[sid].is_new || drop_plan.stmt_acts(sm,sid).1 != 0 || drop_plan.rep_act(sm,sid,0).cfid != NO: return false
+ if drop_plan.has_temp(sm,last.c) || drop_plan.expr_acts(sm,last.c).1 != 0: return false
+ e = sm.ctx.exprs[last.a]; dst = sm.einfo[last.a]; rhs = sm.ctx.exprs[last.c]; t = sm.einfo[last.c]
+ if e.kind != EK_INDEX || e.flag || !bk_util.is_local(sm,e.b,si.var2_id) || rhs.kind != EK_STRUCT || dst.ty != t.ty: return false
+ base = sm.einfo[e.a]
+ if sm.ctx.exprs[e.a].kind != EK_IDENT || base.rk != RK_LOCAL || sm.tys[base.ty].kind != K_SLICE: return false
+ ni,src = _packed(sm,si.var_ty); no,to = _packed(sm,dst.ty)
+ if ni == 0 || no == 0 || no != rhs.c || src in T_I8,T_U8: return false
+ p.item = si.var_id; p.iv = si.var2_id; p.dst = base.r1
+ p.inputs = ni; p.outputs = no; p.src_ty = src; p.dst_ty = to
+ for i..ni: _ = _push(p,INPUT,i,0,src)
+ local _Scope
+ if !_body(sm,p,&local,st.c,st.d-1): return false
+ for j..no:
+  f = sm.tids[t.ord_s+j]
+  if f >= no || p.out[f] != 0: return false
+  id = sm.ctx.lfields[rhs.b+j].val
+  if sm.einfo[id].ty != to: return false
+  val = _expr(sm,p,&local,id,0,true)
+  if val == 0: return false
+  p.out[f] = val
+ true
+
+// Each field accumulates independently. Re-reading a partial block is valid for min and max.
+pkg struct Fold: lid, off, op, lane uint
+pkg struct Extrema: ty, fields uint, updates Fold[8]
+
+pkg extrema(sm *Sema, st Stmt, si StmtInfo, p *Extrema) bool uses mem:
+ if st.flag || st.b != NO || st.f != 0 || st.d == 0 || st.d > p.updates.len: return false
+ n,ty = _packed(sm,si.var_ty)
+ if n == 0: return false
+ p.fields = n; p.ty = ty
+ for i..st.d:
+  sid = sm.ctx.ids[st.c+i]; s = sm.ctx.stmts[sid]
+  if s.kind != SK_ASSIGN || !(s.b in AO_MIN,AO_MAX) || drop_plan.stmt_acts(sm,sid).1 != 0: return false
+  l = sm.ctx.exprs[s.a]; r = sm.ctx.exprs[s.c]
+  if l.kind != EK_FIELD || r.kind != EK_FIELD || !bk_util.is_local(sm,r.a,si.var_id): return false
+  a = sm.einfo[s.a]; b = sm.einfo[s.c]; base = sm.einfo[l.a]
+  if a.rk != RK_FIELD || a.r3 != 0 || b.rk != RK_FIELD || a.ty != ty || b.ty != ty: return false
+  if sm.ctx.exprs[l.a].kind != EK_IDENT || base.rk != RK_LOCAL || base.r1 == si.var_id: return false
+  off = _offset(sm,a)
+  for j..i:
+   if p.updates[j].lid == base.r1 && p.updates[j].off == off: return false
+  p.updates[i] = Fold{base.r1,off,if s.b == AO_MIN: MIN else: MAX,b.r2}
+ true

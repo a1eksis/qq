@@ -1,0 +1,205 @@
+/// Four-record NEON prefixes. V0–V3 stage contiguous results and V8–V15 stay untouched.
+import a64_asm.*; import a64_gen.*; import ast.*; import record_loop.*; import tys.*
+
+_SCRATCH = 0xffff00f0
+
+struct _Regs:
+ v, last uint[STEP_LIMIT]
+ half_lane bool[STEP_LIMIT]
+ fixed, n uint
+ ptr, size uint[4]
+
+// Keep reused values through their last read. Spare registers cache broadcasts between iterations.
+_allocate(p const *Plan, r *_Regs) bool:
+ uses_n byte[STEP_LIMIT]
+ for i in p.inputs+1..p.n+1:
+  e = p.code[i]
+  if e.op <= UNIFORM: continue
+  uses_n[e.x]++
+  r.last[e.x] = i
+  if !(e.op in BO_SHL,BO_SHR) { r.last[e.y] = i; uses_n[e.y]++ }
+ for j..p.outputs { r.last[p.out[j]] = p.n+1; uses_n[p.out[j]]++ }
+ free = _SCRATCH
+ seen = 0
+ for i in 1..p.n+1:
+  e = p.code[i]
+  if e.op > UNIFORM:
+   if (e.op in BO_SUB,BO_ADD,BO_MUL) && uses_n[e.x] == 1 && uses_n[e.y] == 1:
+    x = p.code[e.x]; y = p.code[e.y]
+    if (x.op == INPUT || y.op == INPUT) && x.ty == y.ty && (x.ty in T_U16,T_I16) && x.op != LITERAL && y.op != LITERAL:
+     r.half_lane[e.x] = true; r.half_lane[e.y] = true
+   if r.last[e.x] == i: free |= 1 << r.v[e.x]
+   if !(e.op in BO_SHL,BO_SHR) && r.last[e.y] == i: free |= 1 << r.v[e.y]
+  if free == 0: return false
+  v = if i <= p.inputs: 15+i else: ctz(free)
+  r.v[i] = v; seen |= 1 << v
+  if r.last[i] != 0: free &= ~(1 << v)
+ if p.dst_ty in T_I32,T_U32:
+  for j..p.outputs:
+   i = p.out[j]
+   if p.code[i].op > UNIFORM && r.v[i] >= 4: r.v[i] = j
+ spare = _SCRATCH & ~seen
+ for pass..2:
+  for i in p.inputs+1..p.n+1:
+   if spare == 0: return true
+   op = p.code[i].op
+   if op > UNIFORM || (op == LITERAL) != (pass == 1): continue
+   v = ctz(spare); r.v[i] = v; r.fixed |= 1 << v; spare &= spare-1
+ true
+
+// Pointer fields are invariant only if their whole owner stays outside the output range.
+_guard(r *_Regs, ptr, size uint) bool:
+ for i..r.n:
+  if r.ptr[i] == ptr: return r.size[i] == size
+ if r.n == r.ptr.len || size == 0 || size > 4096: return false
+ r.ptr[r.n] = ptr; r.size[r.n] = size; r.n++
+ true
+
+_stable(g *AGen, p const *Plan, r *_Regs) bool:
+ sm = g.sm
+ for i in p.inputs+1..p.n+1:
+  e = p.code[i]
+  if !(e.op in UNIFORM,MEMBER): continue
+  base = if sm.ctx.exprs[e.x].kind == EK_FIELD: sm.ctx.exprs[e.x].a else: e.x
+  b = sm.einfo[base]; lid = b.r1
+  if b.rk != RK_LOCAL || (g.loc_nopin[lid] & 2) != 0: return false
+  if e.op == MEMBER:
+   ty = sm.tys[b.ty]; sz = sm.ty_size(e.ty)
+   if ty.kind != K_PTR || e.y % sz != 0 || e.y+sz > sm.ty_size(ty.a) || !_guard(r,lid,sm.ty_size(ty.a)): return false
+  else:
+   if !a64_reg.can_simple(sm,e.x,e.ty): return false
+   if is_ptr_param(g,lid) && !_guard(r,g.sp_ptr[lid],sm.ty_size(b.ty)): return false
+ true
+
+_splat(g *AGen, e Step, dst uint, narrow bool) uses alloc:
+ if e.op == LITERAL { a64_map.splat_imm(&g.a,dst,e.x,32); return }
+ reg = 17
+ if e.op == MEMBER:
+  b = g.sm.einfo[e.x]
+  ld_loc(g,16,b.r1,b.ty)
+  g.a.ldr_uoff(17,16,g.sm.ty_size(e.ty),e.y)
+  if e.ty == T_I16: g.a.sxth(17,17)
+  if e.ty == T_I8: g.a.sxtb(17,17)
+ else:
+  reg = a64_reg.pinned_read(g,e.x)
+  if reg == 0 { reg = 17; _ = a64_reg.try_emit_simple(g,e.x,reg) }
+ g.a.emit((if narrow: 0x4e020c00 else: 0x4e040c00)|(reg << 5)|dst)
+
+_block(g *AGen, p const *Plan, r const *_Regs, high bool) uses alloc:
+ narrow = p.src_ty in T_I16,T_U16
+ g.a.emit((if narrow: 0x0c408400 else: 0x4c408800)-((p.inputs-2)<<14)|(9<<5)|16)
+ g.a.add_imm(9,9,4*p.inputs*g.sm.ty_size(p.src_ty))
+ if narrow:
+  for k..p.inputs:
+   if !r.half_lane[k+1]: g.a.fp1(if p.src_ty == T_U16: 0x2f10a400 else: 0x0f10a400,16+k,16+k)
+ skip = 0
+ for i in p.inputs+1..p.n+1:
+  if i == skip: continue
+  e = p.code[i]; dst = r.v[i]
+  if e.op <= UNIFORM:
+   if (r.fixed & (1<<dst)) == 0: _splat(g,e,dst,r.half_lane[i])
+   continue
+  x = r.v[e.x]; u = if e.ty == T_I32: 0 else: 0x20000000
+  if r.half_lane[e.x]:
+   op = if e.op == BO_SUB: 0x0e602000 elif e.op == BO_ADD: 0x0e600000 else: 0x0e60c000
+   g.a.rrr(if p.src_ty == T_U16: op|0x20000000 else: op,dst,x,r.v[e.y])
+   continue
+  if e.op == BO_MUL && i < p.n && r.last[i] == i+1:
+   next = p.code[i+1]; v = r.v[i+1]
+   if (next.op in BO_ADD,BO_SUB) && next.y == i && next.x != i && v == r.v[next.x]:
+    g.a.rrr(if next.op == BO_ADD: 0x4ea09400 else: 0x6ea09400,v,x,r.v[e.y])
+    skip = i+1; continue
+  if e.op == BO_SHR: g.a.emit(0x4f000400|u|((64-e.y)<<16)|(x<<5)|dst)
+  elif e.op == BO_SHL: g.a.emit(0x4f005400|((32+e.y)<<16)|(x<<5)|dst)
+  else: a64_map.lane_op(&g.a,e.op,dst,x,r.v[e.y],0,u)
+ size = g.sm.ty_size(p.dst_ty)
+ for k..p.outputs:
+  v = r.v[p.out[k]]
+  if size == 4 { if k != v: g.a.rrr(0x4ea01c00,k,v,v) }
+  else:
+   g.a.fp1(if high: 0x4e612800 else: 0x0e612800,k,v)
+   if high: g.a.fp1(0x0e212800,k,k)
+
+// Intervals intersect iff (source - destination) lies in [1-source_bytes, destination_bytes-1].
+_overlap(a *Asm, src, span uint) uint:
+ a.sub(17,src,10); a.add(17,17,span); a.sub_imm(17,17,1)
+ a.and_imm(17,17,1,0,55)
+ a.add(16,15,span); a.sub_imm(16,16,1)
+ a.cmp(17,16); a.reserve()
+
+pkg prefix(g *AGen, st Stmt, si StmtInfo, ir, er, pr, lid uint) bool uses alloc mem:
+ if !g.release || g.is_raw || g.esp != 0 || g.esp_lim < 2 || ir == 0 || ir == er || lid == NO: return false
+ p Plan; r _Regs
+ if !record_loop.parse(g.sm,st,si,&p) || !is_sp_param(g,p.dst) || !_stable(g,&p,&r) || !_allocate(&p,&r): return false
+ size = g.sm.ty_size(p.dst_ty); count = if size == 1: 8 else: 4
+ g.a.cmp_imm(er,count); short = g.a.reserve()
+ // Keep both byte ranges and their sum below the untagged address limit.
+ ld_loc(g,17,g.sp_len[p.dst],T_U64); g.a.lsr_imm(16,er,50)
+ g.a.cmp(17,er); g.a.ccmp(16,31,0,CC_HS); invalid = g.a.reserve()
+ ld_loc(g,9,g.sp_ptr[lid],T_U64); ld_loc(g,10,g.sp_ptr[p.dst],T_U64)
+ g.a.movz(14,g.sm.ty_size(si.var_ty),0); g.a.mul(14,er,14)
+ g.a.movz(15,size*p.outputs,0); g.a.mul(15,er,15)
+ alias = _overlap(&g.a,9,14)
+ guards uint[4]
+ for j..r.n:
+  ld_loc(g,14,r.ptr[j],T_U64); g.a.movz(0,r.size[j],0)
+  guards[j] = _overlap(&g.a,14,0)
+ for i in p.inputs+1..p.n+1:
+  if (r.fixed & (1<<r.v[i])) != 0: _splat(g,p.code[i],r.v[i],r.half_lane[i])
+ g.a.and_imm(ir,er,1,64-ctz(count),63-ctz(count)); g.a.mov_reg(14,ir)
+ g.a.align16(); top = g.a.pos()
+ _block(g,&p,&r,false)
+ // Pack two four-lane results before storing byte records.
+ if size == 1: _block(g,&p,&r,true)
+ op = if size == 4: 0x4c008800 elif size == 2: 0x0c008400 else: 0x0c008000
+ g.a.emit((op-((p.outputs-2)<<14))|(10<<5))
+ g.a.add_imm(10,10,count*size*p.outputs)
+ g.a.subs_imm(14,14,count); g.a.b_cc(CC_NE,(top as int)-(g.a.pos() as int))
+ if pr != 0: g.a.mov_reg(pr,9)
+ for j..r.n: g.a.patch_cc_here(guards[j],CC_LO)
+ g.a.patch_cc_here(alias,CC_LO); g.a.patch_cc_here(invalid,CC_NE); g.a.patch_cc_here(short,CC_LO)
+ true
+
+_fold(a *Asm, p const *Extrema, n, input, shift, u uint) uses alloc:
+ for i..n:
+  f = p.updates[i]
+  a64_map.lane_op(a,f.op,i,i,input+f.lane,(2-shift)<<22,u)
+
+pkg reduce(g *AGen, st Stmt, si StmtInfo, pr, count, lid uint) uint uses alloc mem:
+ if !g.release || g.is_raw || g.esp != 0 || (pr == 0 && (lid == NO || g.esp_lim < 1)): return NO
+ p Extrema
+ if !record_loop.extrema(g.sm,st,si,&p): return NO
+ shift = ctz(g.sm.ty_size(p.ty)); u = if g.sm.is_signed(p.ty): 0 else: 0x20000000
+ lanes = 16 >> shift
+ offsets uint[8]
+ for i..st.d:
+  f = p.updates[i]; l = f.lid
+  if is_ptr_param(g,l) || is_sp_param(g,l) || is_sroa_loc(g,l) || g.loc_off[l] == 0 || (g.loc_nopin[l] & 2) != 0: return NO
+  off = g.loc_off[l]+f.off
+  if off >= (4096 << shift) || (off & ((1<<shift)-1)) != 0: return NO
+  offsets[i] = off
+ g.a.cmp_imm(count,lanes); short = g.a.reserve()
+ if pr == 0 { pr = 9; ld_loc(g,pr,g.sp_ptr[lid],T_U64) }
+ // Preload the final block. Overlap is idempotent for min and max.
+ g.a.sub_imm(17,count,lanes); g.a.movz(16,p.fields<<shift,0)
+ g.a.madd(14,17,16,pr)
+ load = 0x4c408000-((p.fields-2)<<14)|(shift<<10)
+ g.a.emit(load|(14<<5)|20)
+ for i..st.d:
+  fp_addr(g,16,offsets[i])
+  g.a.emit(0x4d40c800-((2-shift)<<10)|(16<<5)|i)
+ g.a.cmp(pr,14); single = g.a.reserve()
+ g.a.align16(); top = g.a.pos()
+ g.a.emit(load|(pr<<5)|16)
+ _fold(&g.a,&p,st.d,16,shift,u)
+ g.a.add_imm(pr,pr,16*p.fields)
+ g.a.cmp(pr,14); g.a.b_cc(CC_LO,(top as int)-(g.a.pos() as int))
+ g.a.patch_cc_here(single,CC_EQ)
+ _fold(&g.a,&p,st.d,20,shift,u)
+ for i..st.d:
+  op = if p.updates[i].op == MIN: 0x4eb1a800 else: 0x4eb0a800
+  g.a.fp1((op-((2-shift)<<22))|u,i,i)
+  g.a.emit(0x3d000000|(shift<<30)|((offsets[i]>>shift)<<10)|(FP<<5)|i)
+ done = g.a.reserve()
+ g.a.patch_cc_here(short,CC_LO)
+ done

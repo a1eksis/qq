@@ -182,6 +182,11 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  elif ir != 0: g.a.movz(ir, 0, 0)
  else: st64_fp(g, 31, ioff)
  if pr != 0: _iter_ptr(g, ity, sp_lid, islot, pr)
+ done = NO; fold = NO
+ if !scalar && st.flag && a64_map_fields.prefix(g,st,si,ir,initial,pr,sp_lid):
+  g.a.cmp(ir,initial); done = g.a.reserve()
+ elif !scalar && !st.flag && (countdown || initial != ir):
+  fold = a64_map_fields.reduce(g,st,si,pr,if countdown: ir else: initial,sp_lid)
  if g.release { g.a.align16() }; body = g.a.pos()
  idx_r = if ir != 0: ir else { ld64_fp(g, 0, ioff); 0 }
  if pr == 0: _iter_ptr(g, ity, sp_lid, islot, 1)
@@ -206,6 +211,8 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   _inc_u64(g, ir, ioff)
   if lr == 0: _iter_len(g, ity, sp_lid, islot, bound)
   g.a.cmp(ir, bound); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int))
+ if done != NO: g.a.patch_cc_here(done,a64_asm.CC_EQ)
+ if fold != NO: g.a.patch_b_here(fold)
  g.a.patch_cbz_here(j_empty, initial); pop_loop(g)
 
 // Header jumps still target the enclosing loop. A rejected item skips both invariant checks.

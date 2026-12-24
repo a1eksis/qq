@@ -6,8 +6,8 @@ _LOAD = 0
 _LITERAL = 1
 _MULTIPLIER = 2
 _UNIFORM = 3
-_MIN = 4
-_MAX = 5
+_MIN = record_loop.MIN
+_MAX = record_loop.MAX
 _POW2 = 6
 _BY_SIGN = 7
 _COMPARE = 8
@@ -92,6 +92,18 @@ _small(p const *_Plan, result uint) bool:
    if value[i] > 65535: return false
  true
 
+// MOVI can put a byte in any one byte position of each lane.
+pkg splat_imm(a *Asm, dst, v, bits uint):
+ v &= (1 << bits) - 1
+ pos = if v == 0: 0 else: ctz(v)/8
+ b = v >> (8*pos)
+ if b <= 255:
+  enc = if bits == 32: 0x4f000400 elif bits == 16: 0x4f008400 else: 0x4f00e400
+  a.emit(enc|(pos << 13)|((b >> 5) << 16)|((b&31) << 5)|dst)
+ else:
+  a.mov_imm64(17, v)
+  a.emit(0x4e000c00|(bits << 13)|(17 << 5)|dst)
+
 // Use the shorter reciprocal when ceil(scale/d)*d - scale <= 2^k.
 // Signed lanes get one less numerator bit, then add the sign to truncate toward zero.
 _splat(g *AGen, p *_Plan, bits uint):
@@ -104,21 +116,12 @@ _splat(g *AGen, p *_Plan, bits uint):
    v = (scale - 1) / s.x + 1
    p.step[i].aux = k; p.step[i].carry = v*s.x - scale > (1 << k)
    if p.step[i].carry: v = (scale*2-1) / s.x + 1
-  dst = _reg(16 + i); r = 17
+  dst = _reg(16 + i)
   if s.op == _UNIFORM:
-   reg = a64_reg.pinned_read(g, s.x)
-   if reg != 0: r = reg else: _ = a64_reg.try_emit_simple(g, s.x, r)
-  else:
-   // MOVI can put a byte in any one byte position of each lane.
-   v &= (1 << bits) - 1
-   pos = if v == 0: 0 else: ctz(v)/8
-   b = v >> (8*pos)
-   if b <= 255:
-    enc = if bits == 32: 0x4f000400 elif bits == 16: 0x4f008400 else: 0x4f00e400
-    g.a.emit(enc|(pos << 13)|((b >> 5) << 16)|((b&31) << 5)|dst)
-    continue
-   g.a.mov_imm64(r, v)
-  g.a.emit(0x4e000c00|(bits << 13)|(r << 5)|dst)
+   r = a64_reg.pinned_read(g, s.x)
+   if r == 0 { r = 17; _ = a64_reg.try_emit_simple(g, s.x, r) }
+   g.a.emit(0x4e000c00|(bits << 13)|(r << 5)|dst)
+  else: splat_imm(&g.a, dst, v, bits)
 
 _input(elem, ty uint) bool:
  elem == ty || (ty == T_I16 && elem == T_I32) || (ty == T_U16 && elem == T_U32)
@@ -247,6 +250,18 @@ _accumulator(p const *_Plan, i, result uint) uint:
   if next.op == _BY_SIGN && next.aux == id: return 0
  acc
 
+pkg lane_op(a *Asm, op, v, x, y, sz, u uint) uses alloc:
+ enc = match op:
+  _MIN: (0x4ea06c00-sz)|u
+  _MAX: (0x4ea06400-sz)|u
+  BO_ADD: 0x4ea08400-sz
+  BO_SUB: 0x6ea08400-sz
+  BO_MUL: 0x4ea09c00-sz
+  BO_AND: 0x4e201c00
+  BO_OR: 0x4ea01c00
+  _: 0x6e201c00 // EOR
+ a.rrr(enc, v, x, y)
+
 _block(a *Asm, p const *_Plan, result, bits, dst uint) uses alloc:
  sz =(5-ctz(bits)) << 22
  u = if p.signed: 0 else: 0x20000000
@@ -304,17 +319,7 @@ _block(a *Asm, p const *_Plan, result, bits, dst uint) uses alloc:
     a.emit(0x0f008400|((bits-shift) << 16)|(x << 5)); narrowed = true
    else: a.emit(0x4f000400|u|((bits*2-shift) << 16)|(x << 5)|v)
   elif op == BO_SHL: a.emit(0x4f005400|((bits + y) << 16)|(x << 5)|v)
-  else:
-   enc = match op:
-    _MIN: (0x4ea06c00-sz)|u
-    _MAX: (0x4ea06400-sz)|u
-    BO_ADD: 0x4ea08400-sz
-    BO_SUB: 0x6ea08400-sz
-    BO_MUL: 0x4ea09c00-sz
-    BO_AND: 0x4e201c00
-    BO_OR: 0x4ea01c00
-    _: 0x6e201c00 // EOR
-   a.rrr(enc, v, x, y)
+  else: lane_op(a, op, v, x, y, sz, u)
  if p.elem == p.ty: a.emit(0x3c810400|(dst << 5)|result)
  else:
   if !narrowed: a.emit((0x0e612800-sz)|(result << 5))

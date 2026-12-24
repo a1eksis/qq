@@ -174,3 +174,30 @@ test "overlapping copies preserve the whole source and both boundaries":
  for i..a.len: assert(a[i]==(if 5<=i<133: i-4 else: i) as byte)
  trust { memcpy(a.ptr+1,a.ptr+5,PackedRow.size) }
  for i..a.len: assert(a[i]==(if 66<=i<133: i-4 else: i) as byte)
+
+struct OffsetPair: x,y i16
+struct CenteredPair: x,y i32
+
+_center(src const []OffsetPair, dst []CenteredPair, origin OffsetPair):
+ for i,p in src:
+  dx i32=p.x as i32-origin.x as i32
+  dy=p.y as i32-origin.y as i32
+  dst[i]=CenteredPair{y=dy x=dx}
+
+_bounds(points const []CenteredPair) CenteredPair:
+ b=CenteredPair{x=-7 y=-100}
+ for p in points:
+  b.x max=p.x
+  b.y min=p.y
+ b
+
+test "packed fields widen before subtracting and include the final partial group":
+ src OffsetPair[9]
+ dst CenteredPair[10]
+ for i..src.len: src[i]=OffsetPair{i as i16,-(i as i16)}
+ src[8].x=32767
+ _center(src[..],dst[..],OffsetPair{-32768,3})
+ for i..8: assert(dst[i].x==32768+i as i32&&dst[i].y== -3-i as i32)
+ assert(dst[8].y== -11&&dst[9].x==0&&dst[9].y==0)
+ b=_bounds(dst[..9])
+ assert(b.x==65535&&b.y== -100)

@@ -118,6 +118,15 @@ esac
         return json.loads(run(["qq", "update", *args, "--json"], cwd=WORK, env=offline, expect_rc=rc).stdout)
 
     old = (PREFIX / "current").resolve(strict=True)
+    # A healthy QQ_STD must not hide an incompatible library in the staged SDK.
+    shutil.unpack_archive(archive, WORK)
+    bundle = WORK / f"qq-{tag}-{target}"
+    (bundle / "std/_sdk.qq").write_text('const _SDK_VERSION str = "0.0.0"\n')
+    failed = run(["sh", str(bundle / "scripts/install.sh"), "--prefix", str(PREFIX), "--json"],
+                 cwd=WORK, env=dict(env, QQ_STD=str(ROOT / "std")), expect_rc=1)
+    assert not json.loads(failed.stdout)["ok"] and "incompatible stdlib" in failed.stderr
+    assert (PREFIX / "current").resolve(strict=True) == old
+
     sums.write_text(f"{'0' * 64}  {archive.name}\n")
     assert update(rc=1)["ok"] is False
     assert (PREFIX / "current").resolve(strict=True) == old

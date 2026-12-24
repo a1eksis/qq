@@ -122,6 +122,8 @@ function Test-Sdk([string]$Dir) {
         if ($LASTEXITCODE -ne 0 -or ($ver -isnot [string]) -or $ver -cnotmatch '\Aqq [0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Cannot run qq' }
         $probe = & "$Dir/bin/qq.exe" find 'parse decimal' --json
         if ($LASTEXITCODE -ne 0 -or ($probe -join '') -notmatch 'parse_f64') { throw 'Cannot find the standard library' }
+        $null = & "$Dir/bin/qq.exe" check "$Dir/std/fs.qq"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot check the installed standard library' }
         $result.version = $ver.Substring(3)
         return $ver
     } finally { $env:QQ_STD = $saved }

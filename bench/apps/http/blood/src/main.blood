@@ -1,0 +1,83 @@
+namespace loopback
+
+@derive(std.Json, Copy)
+priv struct Usage { account: u64, r#region: u64, units: u64 }
+
+@derive(std.Json, Copy)
+priv struct Totals {
+    account: u64,
+    r#region: u64,
+    account_units: u64,
+    region_units: u64,
+}
+
+priv linear struct Worker { counters: std.sync.Shared<Vec<std.sync.Atomic<u64>>> }
+
+priv fn increment(c: std.sync.Atomic<u64>, units: u64) -> u64 {
+    c.fetch_add(units, .Relaxed) + units
+}
+
+priv fn usage(cs: Vec<std.sync.Atomic<u64>>, req: http.WireRequest, rx: [u8]) -> Option<Totals> {
+    if req.head.method != .Post || req.head.target.len != req.head.path_len ||
+       !std.bytes.eq(http.path_bytes(rx, req.head), "/usage") || req.body.len > 1024 {
+        return .None
+    }
+    let .Ok(u) = try http.body_value<Usage>(req, rx) else { return .None }
+    if u.account == 0 || u.account > 64 { return .None }
+    if u.r#region == 0 || u.r#region > 64 { return .None }
+    if u.units == 0 || u.units > 1_000_000 { return .None }
+    let account_units = increment(cs[u.account - 1], u.units)
+    let region_units = increment(cs[u.r#region + 63], u.units)
+    .Some(Totals { account: u.account, r#region: u.r#region, account_units, region_units })
+}
+
+impl http.Handler for Worker {
+    fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes)
+        -> bool { true }
+
+    fn handle(mut w: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let result = w.counters.with { cs => usage(cs, req, rx) }
+        let .Some(totals) = result else {
+            http.write_bytes_response(mut tx, 400, "application/json", "{}", date, close)
+            return
+        }
+        http.write_json_response(mut tx, 200, "", totals, date, close, .Full)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    let workers = std.num.parse_u64(args[0]) ?? 0
+    if workers == 0 || workers > 256 { return 2 }
+    let opts = std.sys.ListenOptions { reuse_port: workers > 1, backlog: 4096 }
+    let sockets = Vec.with_capacity<std.os.Fd>(workers)
+    defer { for fd in move sockets { std.sys.Net.close_quiet(move fd) } }
+    let port = 0u16
+    for i in 0..workers {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), opts)?
+        sockets.push(move fd)
+        std.sys.Net.set_nonblocking(sockets[i], true)?
+        if i == 0 { port = std.sys.Net.local_port(sockets[i])? }
+    }
+    let listeners = Vec.with_capacity<std.os.BorrowedFd>(workers)
+    for fd in sockets { listeners.push(fd.borrow()) }
+    let values = Vec.with_capacity<std.sync.Atomic<u64>>(128)
+    for _ in 0..128 { values.push(std.sync.Atomic.new(0u64)) }
+    let counters = std.sync.Shared.new(move values)
+    defer std.sync.Shared.release(move counters)
+    let stop = std.sync.Atomic.new(false)
+    std.sys.Stdio.write_out("PORT $port\n")?
+    provide { std.tasks.PoolTasks } {
+        http.serve_sharded_until<Worker>(
+            listeners, stop, 0,
+            |_id: u64| -> Worker { Worker { counters: counters.share() } },
+            |move w: Worker| -> () {
+                let Worker { counters } = move w
+                std.sync.Shared.release(move counters)
+            },
+        )?
+    }
+    0
+}

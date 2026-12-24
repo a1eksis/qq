@@ -1,0 +1,83 @@
+import std/http
+import std/net
+import std/par
+import std/serde
+import std/str
+import std/sync
+import std/vec
+
+struct Usage: account,region,units uint
+struct Totals: account,region,account_units,region_units uint
+
+struct Worker:
+ listener par.SharedLock<http.Server>
+ fd int
+ counters par.Shared<vec.Vec<sync.Atomic>>
+
+Worker.update(req const *http.Req) ?Totals uses alloc sync:
+ if req.method()!="POST"||req.path()!="/usage": return none
+ u=serde.from_json<Usage>(req.body()) !_: return none
+ if !(1 <=u.account <=64&&1 <=u.region <=64&&1 <=u.units <=1_000_000): return none
+ table=counters.as_ref()
+ a=(*table)[u.account - 1].add(u.units)
+ r=(*table)[u.region+63].add(u.units)
+ Totals{u.account u.region a+u.units r+u.units}
+
+Worker.service(c *http.Conn,body *str.Buf) bool uses alloc io net sync:
+ while c.is_open():
+  req=c.read_req(1024) !_: return false
+  if totals=update(&req):
+   body.clear()
+   serde.to_json(&totals,body)
+   c.write_resp(200,"application/json",body.as_str(),true) !_: return false
+  else:
+   c.write_resp(400,"application/json","{}",true) !_: return false
+  if c.buffered()==0: return c.is_open()
+ false
+
+Worker.accept(clients *vec.Vec<http.Conn>) uses alloc io net sync:
+ // Grow the accept budget with the active set, then give existing clients a turn.
+ for _..(32+clients.len):
+  guard=listener.lock()
+  c=guard.as_mut().accept_conn() !net: return
+  c.set_nonblock(true) !net: return
+  clients.push(c)
+
+serve(w Worker) uses alloc io net sync:
+ clients=vec.new<http.Conn>()
+ poll=net.poller()
+ body=str.buf_with_cap(96)
+ changed=true
+ while true:
+  if changed:
+   poll.clear()
+   poll.add(w.fd,net.POLL_IN)
+   for i..clients.len: poll.add(clients[i].fd(),net.POLL_IN)
+   changed=false
+  _=poll.wait(-1) !net: return
+  i=clients.len
+  while i > 0:
+   i--
+   if poll.revents(i+1)!=0&&!w.service(&clients[i],&body):
+    _old=clients.swap_remove(i)
+    changed=true
+  if poll.revents(0)!=0:
+   w.accept(&clients)
+   changed=true
+
+!main() uses io net alloc sync:
+ workers=str.parse_u64_strict(arg(1))?
+ 1 <=workers <=256 else badint
+ server=http.serve_listen("127.0.0.1",0)?
+ server.set_nonblock(true)?
+ fd=server.fd()
+ port=server.port()?
+ listener=par.shared_lock(server)
+ counts=vec.with_cap<sync.Atomic>(128)
+ for _..128: counts.push(sync.atomic(0))
+ counters=par.shared(counts)
+ group=par.scope()
+ for _..workers:
+  group.go(serve,Worker{listener.clone() fd counters.clone()})?
+ puts(f"PORT {port}")
+ group.wait()

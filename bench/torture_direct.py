@@ -3,7 +3,7 @@
 
 Generates deterministic, seeded, high-signal `.qq` stress programs targeting subtle
 optimizer and codegen passes across AArch64 Phase 5 (`a64_opt*`, `a64_tco`, `a64_for`,
-`a64_fp`, `a64_inl`, `a64_crc`), C11 (`-O0/-O2/-O3` + ASan/UBSan), WASM32, and
+`a64_fp`, `a64_inl`, `a64_crc`), RV64 Linux, C11 (`-O0/-O2/-O3` + ASan/UBSan), WASM32, and
 x86_64-linux (native Linux or Blink), comparing exact `(exit_code, stdout)` against `./bin/qq run -t interp`.
 
 Categories:
@@ -65,7 +65,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QQ = ROOT / "bin" / "qq"
 STD_DIR = ROOT / "std"
 A64_TARGET = "aarch64" if platform.system() == "Darwin" else "aarch64-linux"
-A64_RUNNER = direct_runner(A64_TARGET, ROOT)
+DIRECT_TARGETS = (
+    ("aarch64", A64_TARGET, direct_runner(A64_TARGET, ROOT)),
+    ("riscv64-linux", "riscv64-linux", direct_runner("riscv64-linux", ROOT)),
+)
+DIRECT_MODES = (("dev", ()), ("rel", ("--release",)))
 X64_RUNNER = direct_runner("x86_64-linux", ROOT)
 CLANG_BIN = shutil.which("clang") or "/usr/bin/clang"
 NODE_BIN = shutil.which("node")
@@ -1875,27 +1879,22 @@ def run_one_seed(
         if not ref_ok:
             return rep
 
-        # Direct AArch64 with a host-compatible container and execution path.
-        for mode, flags in (("dev", []), ("rel", ["--release"])):
-            name = f"aarch64-{mode}"
-            if A64_RUNNER is None:
-                rep.results[name] = BackendRes(name, "SKIP", detail=f"no runner for {A64_TARGET}")
-            else:
-                rep.results[name] = _run_build_and_exec(
-                    name, qq, ["-t", A64_TARGET, *flags], src, sdir / f"a64_{mode}",
-                    A64_RUNNER, sdir, timeout_s, ref_rc, ref_out
-                )
+        for label, target, runner in DIRECT_TARGETS:
+            for mode, flags in DIRECT_MODES:
+                name = f"{label}-{mode}"
+                if runner is None:
+                    rep.results[name] = BackendRes(name, "SKIP", detail=f"no runner for {target}")
+                else:
+                    rep.results[name] = _run_build_and_exec(
+                        name, qq, ["-t", target, *flags], src, sdir / name,
+                        runner, sdir, timeout_s, ref_rc, ref_out
+                    )
 
-        # C11 Native (-O0, -O2, -O3)
-        rep.results["native-O0"] = _run_build_and_exec(
-            "native-O0", qq, ["-t", "native", "-O0"], src, sdir / "nat_o0", [], sdir, timeout_s, ref_rc, ref_out
-        )
-        rep.results["native-O2"] = _run_build_and_exec(
-            "native-O2", qq, ["-t", "native", "-O2"], src, sdir / "nat_o2", [], sdir, timeout_s, ref_rc, ref_out
-        )
-        rep.results["native-O3"] = _run_build_and_exec(
-            "native-O3", qq, ["-t", "native", "-O3"], src, sdir / "nat_o3", [], sdir, timeout_s, ref_rc, ref_out
-        )
+        for opt in ("O0", "O2", "O3"):
+            name = f"native-{opt}"
+            rep.results[name] = _run_build_and_exec(
+                name, qq, ["-t", "native", f"-{opt}"], src, sdir / name, [], sdir, timeout_s, ref_rc, ref_out
+            )
 
         # WASM32 via Node — alternate dev vs --release per category ordinal so every category tests both!
         w_flags = ["--release"] if (cat_idx % 2 == 1) else []
@@ -1947,7 +1946,7 @@ def _save_failure(keep_dir: Path, rep: SeedReport) -> Path:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Adversarial Direct-Backend Optimizer & Codegen Soundness Fuzzer")
     ap.add_argument("--seeds", type=int, default=60, help="Number of seeds to generate & test (default: 60)")
-    ap.add_argument("--seed-start", type=int, default=1, help="Starting seed number (default: 1)")
+    ap.add_argument("--seed-start", type=int, default=1, help="First seed to replay with the same --category and sampling options (default: 1)")
     ap.add_argument(
         "--category",
         choices=("all", *CATEGORIES),
@@ -1955,13 +1954,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Category to fuzz (default: all)",
     )
     ap.add_argument("--qq", default=str(DEFAULT_QQ), help="Path to qq compiler binary (default: ./bin/qq)")
-    ap.add_argument("-j", "--jobs", type=int, default=2, help="Max concurrent seed workers, RAM-polite <=2 (default: 2)")
+    ap.add_argument("-j", "--jobs", type=int, default=2, help="Concurrent seed workers (default: 2, each may launch clang)")
     ap.add_argument("--asan-every", type=int, default=7, help="Run C11 ASan+UBSan every N seeds (and on every failure; default: 7)")
     ap.add_argument("--x64-every", type=int, default=1 if X64_RUNNER == () else 2, help="Run x86_64-linux every N per-category seeds (default: 1 natively, 2 with Blink, 0 disables)")
     ap.add_argument("--timeout", type=float, default=20.0, help="Per-subprocess timeout in seconds (default: 20)")
     ap.add_argument("--keep-fail", default=None, help="Directory to save failing .qq reproducers and reports")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print per-seed status and detailed diffs")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.jobs < 1 or args.seeds < 1:
+        ap.error("--jobs and --seeds must be positive")
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1971,19 +1973,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"error: qq binary not found at {qq}", file=sys.stderr)
         return 2
 
-    jobs = max(1, min(args.jobs, 2))
+    jobs = min(args.jobs, args.seeds)
     keep_dir = Path(args.keep_fail).resolve() if args.keep_fail else None
     cats = list(CATEGORIES) if args.category == "all" else [args.category]
 
     work: List[Tuple[int, str, int, bool, bool, bool]] = []
-    cat_counts: Dict[str, int] = {c: 0 for c in cats}
-    for idx in range(args.seeds):
-        seed = args.seed_start + idx
-        # Rotate category offset each full round so every category sees both odd and even seeds!
-        round_no = idx // len(cats)
-        cat = cats[(idx + round_no) % len(cats)]
-        cat_idx = cat_counts[cat]
-        cat_counts[cat] += 1
+    for seed in range(args.seed_start, args.seed_start + args.seeds):
+        # Replaying a shard must retain the category, generator variant and sampled modes.
+        idx = seed - 1
+        cat_idx, offset = divmod(idx, len(cats))
+        cat = cats[(offset + cat_idx) % len(cats)]
         run_asan = args.asan_every > 0 and (idx % args.asan_every == 0)
         run_x64 = args.x64_every > 0 and (cat_idx % args.x64_every == 0)
         x64_rel = ((cat_idx // max(1, args.x64_every)) % 2) == 0
@@ -1992,35 +1991,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t_start = time.perf_counter()
     reports: List[SeedReport] = []
 
-    if jobs == 1:
-        for seed, cat, cat_idx, r_asan, r_x64, x64_rel in work:
-            rep = run_one_seed(seed, cat, cat_idx, qq, args.timeout, r_asan, r_x64, x64_rel)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        futs = [
+            ex.submit(run_one_seed, seed, cat, cat_idx, qq, args.timeout, r_asan, r_x64, x64_rel)
+            for seed, cat, cat_idx, r_asan, r_x64, x64_rel in work
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            rep = fut.result()
             reports.append(rep)
             if args.verbose:
                 bad = [f"{b}:{r.status}" for b, r in rep.results.items() if r.status in ("FAIL", "DIFF", "CRASH")]
                 tag = "PASS" if not bad else " ".join(bad)
-                print(f"  seed={seed:<4} cat={cat:<12} idx={cat_idx:<3} -> {tag}", flush=True)
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-            futs = [
-                ex.submit(run_one_seed, seed, cat, cat_idx, qq, args.timeout, r_asan, r_x64, x64_rel)
-                for seed, cat, cat_idx, r_asan, r_x64, x64_rel in work
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                rep = fut.result()
-                reports.append(rep)
-                if args.verbose:
-                    bad = [f"{b}:{r.status}" for b, r in rep.results.items() if r.status in ("FAIL", "DIFF", "CRASH")]
-                    tag = "PASS" if not bad else " ".join(bad)
-                    print(f"  seed={rep.seed:<4} cat={rep.category:<12} idx={rep.cat_idx:<3} -> {tag}", flush=True)
+                print(f"  seed={rep.seed:<4} cat={rep.category:<12} idx={rep.cat_idx:<3} -> {tag}", flush=True)
 
     reports.sort(key=lambda r: r.seed)
     elapsed = time.perf_counter() - t_start
 
     backends_order = [
         "interp",
-        "aarch64-dev",
-        "aarch64-rel",
+        *(f"{label}-{mode}" for label, _, _ in DIRECT_TARGETS for mode, _ in DIRECT_MODES),
         "native-O0",
         "native-O2",
         "native-O3",
@@ -2057,7 +2046,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(f"=== qq Direct-Backend Optimizer & Codegen Soundness Fuzzer ({elapsed:.2f}s) ===")
     print(f"Compiler : {qq} | seeds={args.seeds} (start={args.seed_start}) | category={args.category} | jobs={jobs}")
-    for target, runner in ((A64_TARGET, A64_RUNNER), ("x86_64-linux", X64_RUNNER)):
+    for _, target, runner in (*DIRECT_TARGETS, ("x86_64-linux", "x86_64-linux", X64_RUNNER)):
         mode = "unavailable" if runner is None else "native" if not runner else " ".join(runner)
         print(f"{target:<13} execution {mode}")
     print(f"Node {'yes' if NODE_BIN else 'no'} | Clang {CLANG_BIN}")
@@ -2070,10 +2059,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  {c:<14} {st['PASS']:>6} {st['FAIL']:>6} {st['DIFF']:>6} {st['CRASH']:>6} {tot:>6}")
 
     print("\n[Per-Backend Summary]")
-    print(f"  {'BACKEND':<14} {'PASS':>6} {'FAIL':>6} {'DIFF':>6} {'CRASH':>6} {'SKIP':>6}")
+    print(f"  {'BACKEND':<18} {'PASS':>6} {'FAIL':>6} {'DIFF':>6} {'CRASH':>6} {'SKIP':>6}")
     for b in backends_order:
         st = bk_stats[b]
-        print(f"  {b:<14} {st['PASS']:>6} {st['FAIL']:>6} {st['DIFF']:>6} {st['CRASH']:>6} {st['SKIP']:>6}")
+        print(f"  {b:<18} {st['PASS']:>6} {st['FAIL']:>6} {st['DIFF']:>6} {st['CRASH']:>6} {st['SKIP']:>6}")
 
     if failures:
         print(f"\n[Failures / Disagreements: {len(failures)}]")

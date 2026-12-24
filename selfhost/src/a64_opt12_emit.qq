@@ -310,6 +310,34 @@ pkg try_br_ccmp12(g *AGen, cond uint, on_true bool) bool uses alloc mem:
   prev_cc = cc_k
  g.brs.push((g.a.reserve() << 10) | ((if on_true: prev_cc else: prev_cc ^ 1) << 5)); true
 
+_csneg(a *Asm, rd, pos, neg, cc uint):
+ a.emit(0xda800400 | (neg << 16) | (cc << 12) | (pos << 5) | rd)
+
+// Both arms read the tested value. Load it once and preserve narrow negation at the signed minimum.
+pkg try_sign_select12(g *AGen, if_id, ty, rd uint) bool uses alloc mem:
+ sm = g.sm; d = sm.ctx.ifs[if_id]
+ if !sm.is_signed(ty) || d.has_bind || d.el_n != 0 || d.th_n != 1 || d.eb_n != 1: return false
+ c = sm.ctx.exprs[d.cond]
+ if c.kind != EK_BINARY || !(c.a in BO_LT,BO_GE,BO_GT,BO_LE) || a64_reg.small_imm(sm, c.c) != 0: return false
+ if !sm.is_signed(sm.unify(sm.einfo[c.b].ty, sm.einfo[c.c].ty)) || !a64_reg.can_simple(sm, c.b, ty): return false
+ t = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; e = sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
+ if t.kind != SK_EXPR || e.kind != SK_EXPR: return false
+ first = sm.ctx.exprs[t.a].kind == EK_UNARY
+ neg = sm.ctx.exprs[if first: t.a else: e.a]; pos = if first: e.a else: t.a
+ if neg.kind != EK_UNARY || neg.a != UO_NEG || !a64_opt15.if_drop_free(sm, g.cur_fn, if_id): return false
+ a = sm.ctx.exprs[c.b]; v = sm.einfo[c.b]
+ for id in [pos,neg.b]:
+  b = sm.ctx.exprs[id]; u = sm.einfo[id]
+  if a.kind != b.kind || !a64_reg.can_simple(sm, id, ty) || v.rk != u.rk || v.r1 != u.r1: return false
+  if a.kind == EK_FIELD && v.rk == RK_FIELD:
+   if v.r2 != u.r2 || v.r3 != u.r3 || sm.einfo[a.a].r1 != sm.einfo[b.a].r1: return false
+  elif a.kind != EK_IDENT || v.rk != RK_LOCAL: return false
+ src = a64_reg.pinned_read(g, c.b)
+ if src == 0 && !a64_reg.try_emit_simple(g, c.b, 0): return false
+ g.a.cmp_imm(src, 0)
+ _csneg(&g.a, rd, src, src, a64_opt.int_cc(c.a, true) ^ (first as uint))
+ norm_reg(g, rd, ty); true
+
 /// Emits optimal `cset` / `csinc` / `csel xzr` / `csel` for pure scalar `if c: te else: ee` into `rd`.
 pkg emit_csel_res12(g *AGen, te, ee, rty, rd, r9, r10, cc uint) uses alloc mem:
  tc = a64_opt.const_u64(g.sm, te); ec = a64_opt.const_u64(g.sm, ee); rt = g.sm.tys[rty]
@@ -321,7 +349,7 @@ pkg emit_csel_res12(g *AGen, te, ee, rty, rd, r9, r10, cc uint) uses alloc mem:
    n = a64_reg.pinned_of(g, arm.b)
    if n == 0: continue
    p = a64_inl.emit_csel_arm_pub(g, if i == 0: te else: ee, r9)
-   g.a.emit(0xda800400 | (n << 16) | ((cc ^ i) << 12) | (p << 5) | rd); return
+   _csneg(&g.a, rd, p, n, cc ^ i); return
  if tc.ok && ec.ok:
   tv = a64_chk.norm_const(tc.v, rt); ev = a64_chk.norm_const(ec.v, rt)
   if tv == 1 && ev == 0 { g.a.cset(rd, cc); return }

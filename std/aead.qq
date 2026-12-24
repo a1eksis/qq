@@ -204,6 +204,7 @@ _chacha20_xor_8x(key,nonce str,counter word,src str,dst []byte,do_poly bool,st *
    db[p+56]=u as byte; db[p+57]=(u>>8) as byte; db[p+58]=(u>>16) as byte; db[p+59]=(u>>24) as byte; db[p+60]=(u>>32) as byte; db[p+61]=(u>>40) as byte; db[p+62]=(u>>48) as byte; db[p+63]=(u>>56) as byte
   if do_poly: _=_poly_blocks(st,db as str)
   counter+=8; i+=512
+ crypto.ct_zero_slice(x0[..]); crypto.ct_zero_slice(x1[..]); crypto.ct_zero_slice(x2[..]); crypto.ct_zero_slice(x3[..]); crypto.ct_zero_slice(x4[..]); crypto.ct_zero_slice(x5[..]); crypto.ct_zero_slice(x6[..]); crypto.ct_zero_slice(x7[..]); crypto.ct_zero_slice(x8[..]); crypto.ct_zero_slice(x9[..]); crypto.ct_zero_slice(x10[..]); crypto.ct_zero_slice(x11[..]); crypto.ct_zero_slice(x12[..]); crypto.ct_zero_slice(x13[..]); crypto.ct_zero_slice(x14[..]); crypto.ct_zero_slice(x15[..])
  i
 
 _chacha20_xor_tail(key,nonce str,counter word,src str,dst []byte):
@@ -336,13 +337,14 @@ seal(key,nonce,aad,pt,ct,tag []byte)!badlen: seal_parts(key as str,nonce as str,
 verify_tag_str(key,nonce,aad,ct,tag str)!badlen|badtag:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  calc byte[16]; _aead_tag(key,nonce,aad,ct,calc[..])
- if !crypto.ct_eq_str(calc[..] as str,tag): fail badtag
+ ok=crypto.ct_eq_str(calc[..] as str,tag); crypto.ct_zero_slice(calc[..])
+ if !ok: fail badtag
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD decryption with read-only `str` inputs (no `E132` on sub-slices).
 open_str(key,nonce,aad,ct,tag str,pt []byte)!badlen|badtag:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||ct.len!=pt.len||tag.len!=TAG_BYTES||ct.len>MAX_MSG_BYTES: fail badlen
  ok=true; verify_tag_str(key,nonce,aad,ct,tag) catch { badlen: fail badlen badtag: ok=false }
- if !ok { for i..pt.len { pt[i]=0 }; fail badtag }
+ if !ok { crypto.ct_zero_slice(pt); fail badtag }
  chacha20_xor_str(key,nonce,1,ct,pt)?
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD decryption with constant-time tag check (`crypto.ct_eq`).
@@ -357,7 +359,7 @@ seal_inplace(key,nonce,aad,buf,tag []byte)!badlen:
 open_inplace(key,nonce,aad,buf,tag []byte)!badlen|badtag:
  if key.len!=KEY_BYTES||nonce.len!=NONCE_BYTES||tag.len!=TAG_BYTES||buf.len>MAX_MSG_BYTES: fail badlen
  ok=true; verify_tag_str(key as str,nonce as str,aad as str,buf as str,tag as str) catch { badlen: fail badlen badtag: ok=false }
- if !ok { for i..buf.len { buf[i]=0 }; fail badtag }
+ if !ok { crypto.ct_zero_slice(buf); fail badtag }
  chacha20_xor_inplace(key,nonce,1,buf)?
 
 /// `draft-irtf-cfrg-xchacha` §2.3 XChaCha20-Poly1305 AEAD encryption (24-byte nonce).

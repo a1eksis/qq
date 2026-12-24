@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dynamic ASan + UBSan C11 Sanitizer Gate for `qq` (`bench/torture_sanitizers.py`).
+"""Dynamic ASan + UBSan + Linux LSan C11 Sanitizer Gate for `qq` (`bench/torture_sanitizers.py`).
 
 Compiles and executes `qq` programs emitted via BOTH Selfhost (`./bin/qq`) and
 Stage 0 (`./target/release/qqc`) C11 backends under strict AddressSanitizer and
@@ -10,6 +10,7 @@ UndefinedBehaviorSanitizer:
         <src.c> -lm -lpthread -o <bin>
 
 Runtime sanitizer environment:
+  Linux adds detect_leaks=1 to ASAN_OPTIONS for explicit LeakSanitizer coverage.
   ASAN_OPTIONS=detect_stack_use_after_return=1:strict_string_checks=1:
                check_initialization_order=1:strict_init_order=1:abort_on_error=1
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
@@ -80,6 +81,7 @@ def _clang_san_flags(opt: str = "0") -> List[str]:
     return [f"-O{opt}" if f == "-O0" else f for f in CLANG_SAN_FLAGS]
 
 ASAN_OPTIONS = (
+    ("detect_leaks=1:" if sys.platform == "linux" else "") +
     "detect_stack_use_after_return=1:"
     "strict_string_checks=1:"
     "check_initialization_order=1:"
@@ -279,7 +281,9 @@ def _count_clang_warnings(stderr: str) -> int:
 
 def _classify_sanitizer_text(out: str, err: str) -> Optional[str]:
     blob = f"{err}\n{out}"
-    if "AddressSanitizer" in blob or "LeakSanitizer" in blob:
+    if "LeakSanitizer" in blob:
+        return "LSAN_ERR"
+    if "AddressSanitizer" in blob:
         return "ASAN_ERR"
     if (
         "UndefinedBehaviorSanitizer" in blob
@@ -510,6 +514,31 @@ def _emit_compile_run_c11(
         status="PASS",
         elapsed_s=elapsed,
         warnings=nwarn,
+    )
+
+
+def run_single_source_c11_lsan(
+    case_name: str,
+    compiler_name: str,
+    compiler_bin: Path,
+    src_qq: Path,
+    workdir: Path,
+    timeout_s: float = 30.0,
+) -> RunResult:
+    """Compile and run one source through C11 ASan/UBSan with Linux LSan enabled."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    return _emit_compile_run_c11(
+        suite="safety_matrix",
+        case_name=case_name,
+        compiler_name=compiler_name,
+        compiler_bin=compiler_bin,
+        src_qq=src_qq,
+        workdir=workdir,
+        timeout_s=timeout_s,
+        strict_warnings=False,
+        keep_dir=None,
+        cwd=str(ROOT),
+        check_output_fn=_check_zero_exit,
     )
 
 
@@ -1387,8 +1416,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     suites_present = [s for s in ("stdlib", "examples", "tests", "oracle") if any(r.suite == s for r in all_results)]
 
     print(f"\n=== Summary ({len(all_results)} runs across {len(suites_present)} suites in {elapsed:.2f}s) ===")
-    print("| Suite | Compiler | Runs | Subtests | PASS | ASAN | UBSAN | CLANG | EMIT | CRASH/OUT/TO | Warnings |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Suite | Compiler | Runs | Subtests | PASS | ASAN | LSAN | UBSAN | CLANG | EMIT | CRASH/OUT/TO | Warnings |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for s in suites_present:
         for cname, _ in compilers:
             rs = [r for r in all_results if r.suite == s and r.compiler == cname]
@@ -1396,6 +1425,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
             n_pass = sum(1 for r in rs if r.status == "PASS")
             n_asan = sum(1 for r in rs if r.status == "ASAN_ERR")
+            n_lsan = sum(1 for r in rs if r.status == "LSAN_ERR")
             n_ubsan = sum(1 for r in rs if r.status == "UBSAN_ERR")
             n_clang = sum(1 for r in rs if r.status == "CLANG_ERR")
             n_emit = sum(1 for r in rs if r.status == "EMIT_ERR")
@@ -1403,7 +1433,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             n_warn = sum(r.warnings for r in rs)
             n_sub = sum(r.subtests for r in rs)
             print(
-                f"| `{s}` | `{cname}` | {len(rs)} | {n_sub} | {n_pass} | {n_asan} | {n_ubsan} | {n_clang} | {n_emit} | {n_other} | {n_warn} |"
+                f"| `{s}` | `{cname}` | {len(rs)} | {n_sub} | {n_pass} | {n_asan} | {n_lsan} | {n_ubsan} | {n_clang} | {n_emit} | {n_other} | {n_warn} |"
             )
 
     failures = [r for r in all_results if r.status != "PASS"]

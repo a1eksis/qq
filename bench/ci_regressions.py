@@ -84,6 +84,8 @@ def main() -> int:
             "test_warn_leaks": both,
             "test_pkg_security": sh,
             "test_pkg_verify_security": sh,
+            "test_pkg_audit_completeness": sh,
+            "test_lsp_incremental": sh,
             "test_return_cleanup": both,
             "test_dx_queries": sh,
             "test_fs_at_setgid": [*sh, "--qqc", qqc],
@@ -93,6 +95,7 @@ def main() -> int:
             "test_fs_exec_modes": [*sh, "--targets", "native,x86_64-linux,interp,wasm32,aarch64-linux,riscv64-linux"],
             "crypto_oracle": [*both, "--targets", DIGEST_TARGETS],
             "test_scfg_p1_13": [*pair, "--strict"],
+            "test_scfg_projection_loans": pair,
             "test_x64_simd": sh,
             "test_dir_limits": sh,
             "test_audit_tcb": sh,
@@ -205,7 +208,8 @@ def main() -> int:
         with ThreadPoolExecutor(4) as pool:
             heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz", "fuzz_soundness",
                            "verify_marks", "fuzz_wave2b_proto", "test_process_capture",
-                           "test_fs_traversal", "test_fs_exec_modes", "test_kv_recovery", "crypto_oracle")
+                           "test_fs_traversal", "test_fs_exec_modes", "test_kv_recovery", "crypto_oracle",
+                           "test_pkg_audit_completeness", "test_scfg_projection_loans", "test_lsp_incremental")
             priority = {name: i for i, name in enumerate(heavy_first)}
             ordered = sorted([*jobs.items(), ("verify_marks", None)],
                              key=lambda item: (item[0] not in priority,

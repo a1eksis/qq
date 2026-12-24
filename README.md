@@ -24,18 +24,9 @@ main() uses io alloc:
 
 This prints `read the docs -> /docs`. The URL borrows the original HTML. One buffer collects the text across nested tags. The compiler checks ownership, borrows and effects. No garbage collector or lifetime annotations.
 
-The [full program](bench/links/links.qq) reads a file or URL, extracts links and form fields, and writes JSON. We ran four implementations on [the same page](bench/links/fixture.html) and checked that all four produced [the same result](bench/links/fixture.json).
+The [full program](bench/links/links.qq) reads a file or URL and writes links and form fields as JSON. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves.
 
-| Program | Lines | Source tokens | Parse + JSON |
-| --- | ---: | ---: | ---: |
-| [qq](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.qq) | 112 | 1,245 | 1.21 µs |
-| [Rust](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.rs) | 320 | 2,662 | 3.64 µs |
-| [Go](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.go) | 279 | 2,013 | 6.78 µs |
-| [Python](https://github.com/qq-core/qq/blob/v0.8.11/bench/links/links.py) | 135 | 1,036 | 113.50 µs |
-
-The libraries make a difference here. qq uses [std/html](std/html.qq) and Python uses `html.parser`. Go and Rust scan the tags themselves. The Rust example also handles HTTP over TCP without external crates. [Compare three other programs](bench/apps/).
-
-This historical run used the same 995-byte page in memory. Times are medians of seven batches on Apple Silicon with qq 0.8.11. We counted whole files with `o200k_base`, including qq’s two tests. [File and HTTP timings, sources and method](bench/links/README.md#results).
+[Run the comparison](bench/links/README.md#results) with both qq backends, Rust, Go and Python. **qq (direct)** emits machine code without LLVM. **qq (C11+Clang)** compiles generated C with Clang.
 
 ## Try it
 

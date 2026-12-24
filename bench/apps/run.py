@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import fixtures
@@ -23,13 +24,22 @@ TASKS = {"reports": fixtures.reports, "stacks": fixtures.stacks,
 LANGS = {"qq": "qq", "Rust": "rs", "Go": "go", "Python": "py"}
 
 
-def build(src, tmp, qq, target, env):
-    run([qq, "build", "-t", target, "--release", "-O3", src["qq"], "-o", tmp / "qq"],
-        env=env)
+def direct_target():
+    if RUN_A64:
+        return "aarch64"
+    if sys.platform == "linux":
+        return {"x86_64": "x86_64-linux", "aarch64": "aarch64-linux"}.get(platform.machine())
+
+
+def build(src, tmp, qq, targets, env):
+    commands = {}
+    for lang, backend in targets.items():
+        exe = tmp / ("qq-native" if backend == "native" else "qq")
+        run([qq, "build", "-t", backend, "--release", "-O3", src["qq"], "-o", exe], env=env)
+        commands[lang] = [exe]
     run(["rustc", "--edition=2024", "-O", src["Rust"], "-o", tmp / "rust"])
     run(["go", "build", "-o", tmp / "go", src["Go"]])
-    return {"qq": [tmp / "qq"], "Rust": [tmp / "rust"], "Go": [tmp / "go"],
-            "Python": [sys.executable, src["Python"]]}
+    return {**commands, "Rust": [tmp / "rust"], "Go": [tmp / "go"], "Python": [sys.executable, src["Python"]]}
 
 
 def measure(commands, path, expected, runs):
@@ -60,15 +70,34 @@ def sha(data):
 
 
 def benchmark(names, runs, target):
-    qq = os.environ.get("QQ_BIN", str(Path(ROOT) / ("bin/qq" if RUN_A64 else "target/release/qqc")))
+    paired = target == "both"
+    targets = {"qq (direct)": direct_target(), "qq (C11+Clang)": "native"} if paired else {"qq": target}
+    binary = "bin/qq" if RUN_A64 or paired else "target/release/qqc"
+    qq = os.environ.get("QQ_BIN", str(Path(ROOT) / binary))
     require_tools(qq, "rustc", "go")
-    env = dict(os.environ, QQ_STD=str(Path(ROOT) / "std"))
+    # The downloadable benchmark archive uses the caller’s SDK.
+    std = Path(ROOT) / "std"
+    env = dict(os.environ, QQ_STD=str(std)) if std.is_dir() else None
     versions = {"qq": run([qq, "--version"], env=env).stdout.strip(), "Rust": run(["rustc", "-V"]).stdout.split(" (")[0],
                 "Go": run(["go", "version"]).stdout.split()[2], "Python": platform.python_version()}
-    if target == "native":
+    if "native" in targets.values():
         versions["Clang"] = run(["clang", "--version"]).stdout.splitlines()[0]
     system = "macOS" if sys.platform == "darwin" else platform.system()
     report = {"platform": system + " " + platform.machine(), "target": target, "versions": versions, "tasks": {}}
+    if paired:
+        cpu = platform.processor() or platform.machine()
+        if RUN_A64:
+            cpu = run(["sysctl", "-n", "machdep.cpu.brand_string"]).stdout.strip()
+        elif Path("/proc/cpuinfo").is_file():
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "model name":
+                    cpu = value.strip()
+                    break
+        report.update(qq_targets=targets, cpu=cpu, os_version=platform.mac_ver()[0] if RUN_A64 else platform.release(),
+                      date=datetime.now(timezone.utc).date().isoformat(), runs=runs, warmup=1)
+        if hasattr(os, "sched_getaffinity"):
+            report["cpu_affinity"] = sorted(os.sched_getaffinity(0))
     sources = {}
     for name in names:
         folder = (HERE.parent if name == "links" else HERE) / name
@@ -78,12 +107,13 @@ def benchmark(names, runs, target):
     for name, paths in sources.items():
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
-            commands = build(paths, tmp, qq, target, env)
+            commands = build(paths, tmp, qq, targets, env)
             path = tmp / name
             expected = TASKS[name](path)
             samples, outputs = measure(commands, path, expected, runs)
             rows = {}
-            for lang, p in paths.items():
+            for lang in commands:
+                p = paths["qq" if lang in targets else lang]
                 text = texts[p.name]
                 rows[lang] = {"lines": len(text.splitlines()), "o200k": tokens[p.name]["o200k"] if tokens else None,
                               "sha256": sha(text.encode()), "ns": samples[lang]}
@@ -96,12 +126,16 @@ def benchmark(names, runs, target):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=int, default=12, help="measured runs per program after one warmup")
+    parser.add_argument("--runs", type=int, help="measured runs after one warmup (10 for both, otherwise 12)")
     parser.add_argument("--only", choices=TASKS)
     targets = ("aarch64", "native") if RUN_A64 else ("native",)
-    parser.add_argument("--target", choices=targets, default=targets[0], help="qq backend to measure")
+    if direct_target():
+        targets += ("both",)
+    parser.add_argument("--target", choices=targets, default=targets[0], help="qq backend or both in one run")
     parser.add_argument("--json", action="store_true", help="include raw nanoseconds and checksums")
     args = parser.parse_args()
+    if args.runs is None:
+        args.runs = 10 if args.target == "both" else 12
     if args.runs < 1:
         parser.error("--runs must be positive")
     data = benchmark([args.only] if args.only else TASKS, args.runs, args.target)
@@ -112,10 +146,12 @@ def main():
     print(f"Median of {args.runs} runs after one warmup. Startup, input and output included.")
     for task, info in data["tasks"].items():
         print(f"\n{task} · {info['input_bytes']:,} bytes in · {info['output_bytes']:,} reference bytes verified")
-        print("Language    Median ms   Lines   o200k_base")
+        print("Program           Median ms   Lines   o200k_base")
         for lang, row in info["programs"].items():
             ms = statistics.median(row["ns"]) / 1e6
-            print(f"{lang:<8} {ms:12.2f} {row['lines']:7} {row['o200k'] or '—':>12}")
+            if lang == "qq":
+                lang = "qq (C11+Clang)" if args.target == "native" else "qq (direct)"
+            print(f"{lang:<15} {ms:11.2f} {row['lines']:7} {row['o200k'] or '—':>12}")
 
 
 if __name__ == "__main__":

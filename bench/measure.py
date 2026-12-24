@@ -52,7 +52,7 @@ def bench(cmd, runs=5, warmup=2, cwd=ROOT, env=None, ok_codes=(0,), stable=True)
 
 
 def round_orders(commands, runs, warmup):
-    """Balance four programs by position and predecessor. Rotate other group sizes.
+    """Balance four or five programs by position and predecessor. Rotate other group sizes.
 
     >>> from itertools import permutations
     >>> rows = list(round_orders("ABCD", 12, 1))
@@ -63,8 +63,21 @@ def round_orders(commands, runs, warmup):
     ...     block = rows[i:i+4]
     ...     assert all(set(col) == set("ABCD") for col in zip(*block))
     ...     assert {p for row in block for p in zip(row, row[1:])} == pairs
+    >>> from collections import Counter
+    >>> rows = list(round_orders("ABCDE", 10, 1))[1:]
+    >>> all(Counter(col) == Counter("ABCDE" * 2) for col in zip(*rows))
+    True
+    >>> Counter(p for row in rows for p in zip(row, row[1:])) == {p: 2 for p in permutations("ABCDE", 2)}
+    True
     """
     order = tuple(commands)
+    if len(order) == 5:
+        # A Williams design for an odd number of treatments needs both directions.
+        first = (0, 1, 4, 2, 3)
+        for i in range(-warmup, runs):
+            row = first if i % 10 < 5 else reversed(first)
+            yield tuple(order[(j + i) % 5] for j in row)
+        return
     if len(order) != 4:
         for _ in range(warmup + runs):
             yield order

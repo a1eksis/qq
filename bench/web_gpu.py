@@ -46,6 +46,18 @@ raster(e web.El, w, h word) bool uses io alloc:
  ctx=web.canvas_ctx(e,w,h)
  web.blit(ctx,&fb)
  ctx.valid()
+probe_glyphs() bool uses io alloc state:
+ bg=web.rgb(11,23,47)
+ fg=web.rgb(221,37,19)
+ use dl=gfx.draw_list_new(16)
+ dl.text(0.501,0,"H!",fg)
+ dl.text(-0.499,8.501,"aX7q",fg,0.9)
+ dl.text(-0.501,15.501,"Y5_Hi",fg,1.2)
+ use fb=gfx.fb_new(32,24)
+ fb.clear(bg)
+ fb.rasterize(&dl)
+ web.blit(web.canvas_ctx(other,32,24),&fb)
+ web.gpu_present(cv,dl.as_rects(),32,24,bg)
 probe_fallback(w, h word) bool uses io alloc state: raster(cv,w,h)
 probe_other_fallback(w, h word) bool uses io alloc state: raster(other,w,h)
 main() uses io alloc mem state:
@@ -91,7 +103,7 @@ def main() -> None:
             run([str(qq), "build", "-t", "web", *flags, "--verify-output", "-o", str(output / "ui"), "examples/web_ui.qq"])
             probe = output / "probe.qq"
             probe.write_text(PROBE)
-            names = ["probe_started_gpu", "probe_clicks", "probe_ready", "probe_other_ready", "probe_init", "probe_other_init", "probe_context", "probe_present", "probe_other_present", "probe_raw", "probe_fallback", "probe_other_fallback"]
+            names = ["probe_started_gpu", "probe_clicks", "probe_ready", "probe_other_ready", "probe_init", "probe_other_init", "probe_context", "probe_present", "probe_other_present", "probe_raw", "probe_glyphs", "probe_fallback", "probe_other_fallback"]
             exports = [arg for name in names for arg in ("--export", name)]
             run([str(qq), "build", "-t", "web", *flags, "--verify-output", *exports, "-o", str(output / "probe"), str(probe)])
             source = (output / "ui/qq_web.js").read_text()

@@ -10,7 +10,7 @@ const FLAG_RECT word = 0
 const FLAG_GLYPH word = 1
 const FLAG_SHADOW word = 2
 
-// Bitpacked 5x7 ASCII bitmap font (ASCII 32..127); bit (ry * 5 + rx) = pixel (rx, ry).
+// Bitpacked 5x7 ASCII bitmap font (ASCII 32..127). Bit (ry * 5 + rx) = pixel (rx, ry).
 const FONT_5X7 uint[96] = [
  0x000000000, 0x100421084, 0x00000294a, 0x295f57d4a, 0x11f4717c4, 0x031911173,
  0x593511526, 0x000000884, 0x208210888, 0x088842082, 0x009575480, 0x0084f9080,
@@ -38,10 +38,7 @@ rgb(r, g, b byte) word: rgba(r, g, b, 255)
 
 _pack16(a, b uint) word: ((a & 0xffff) | ((b & 0xffff) << 16)) as word
 
-_clamp_u16(v f32) uint:
- if !(v > 0.0): 0
- elif v >= 65535.0: 65535
- else: v as uint
+_clamp_u16(v f32) uint: _clamp_floor(v as f64, 0, 65535)
 
 /// Universal 64-byte GPU-aligned instanced SDF primitive (1:1 Metal/WGSL/CPU layout).
 struct SdfRect:
@@ -121,14 +118,11 @@ DrawList.rrect(x, y, w, h, radius f32, fill, border word, border_w f32 = 0.0) us
 DrawList.shadow(x, y, w, h, radius, soft f32, color word) uses alloc:
  rects.push(SdfRect{=x =y =w =h =radius =soft fill=color =clip_xy =clip_wh flags=FLAG_SHADOW})
 
-/// Measures width of ASCII text `s` rendered with the built-in 5x7 font.
-measure_text(s str, scale f32 = 1.0) f32:
- if s.len == 0: return 0.0
- ((s.len * 6 - 1) as f32) * scale
+_text_width(s str, scale f32) f32: if s.len == 0: 0.0 else: ((s.len * 6 - 1) as f32) * scale
+/// Measures the width of ASCII text rendered with the 5x7 font.
+measure_text(s str, scale f32 = 1.0) f32: _text_width(s, scale)
 /// Returns the scaled 5x7 ASCII width without trailing spacing.
-DrawList.measure_text(s str, scale f32 = 1.0) f32:
- if s.len == 0: return 0.0
- ((s.len * 6 - 1) as f32) * scale
+DrawList.measure_text(s str, scale f32 = 1.0) f32: _text_width(s, scale)
 
 /// Queues 5x7 glyphs, advancing over spaces and replacing unsupported bytes with `?`.
 DrawList.text(x, y f32, s str, color word, scale f32 = 1.0) uses alloc:
@@ -231,27 +225,48 @@ _edge(q int, lo, hi uint) uint:
  x max= lo as int; x min= hi as int
  x as uint
 
-_rast_glyph(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
- gidx = rec.glyph as uint
- if gidx >= 96: return
- bits = FONT_5X7[gidx]
- if bits == 0: return
- fa = (rec.fill >> 24) as uint
- if fa == 0: return
- rx_q, rw_q = _span_q8(rec.x, rec.w); ry_q, rh_q = _span_q8(rec.y, rec.h)
- if rw_q <= 0 || rh_q <= 0: return
- // ceil(i * width / 5) is the first subpixel in column i.
- edges uint[6]
- for i..6: edges[i] = _edge(rx_q + ((i as int) * rw_q + 4) / 5, bx0, bx1)
- if edges[0] == edges[5]: return
- for py in _edge(ry_q, by0, by1).._edge(ry_q + rh_q, by0, by1):
-  gy = ((((py as int) << 8) + 128 - ry_q) * 7) / rh_q
-  columns = (bits >> ((gy as uint) * 5)) & 31
-  row_off = py * w * 4
-  while columns != 0:
-   j = ctz(columns); columns &= columns - 1
-   for px_i in edges[j]..edges[j + 1]:
-    _blend(buf, row_off + px_i * 4, rec.fill)
+// Through 65536 pixels the origin and seven steps lose <8 Q8 units and f32
+// sampling adds <4. Resolve close calls at the center, larger spans by bisection.
+_glyph_edges(e []uint, origin, extent f32, lo, hi uint):
+ n = e.len - 1; q = _to_q8(origin as f64); step = _to_q8((extent as f64) / (n as f64))
+ for i..e.len:
+  edge = q + (i as int) * step
+  if extent <= 65536 && _abs_i((edge & 255) - 128) > 12 { e[i] = _edge(edge, lo, hi); continue }
+  a = lo; b = hi
+  if extent <= 65536 { a = _edge(edge - 12, lo, hi); b min= a + 1 }
+  while a < b:
+   p = (a + b) >> 1; d = (p as f32) + 0.5 - origin
+   before = if i == 0: d < 0 elif i == n: d < extent else: d * (n as f32) / extent < (i as f32)
+   if before: a = p + 1 else: b = p
+  e[i] = a
+
+struct _GlyphRows: y, h f32, lo, hi uint, at uint[8]
+
+_rast_glyph(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint, rows *_GlyphRows):
+ if rec.glyph >= 96 || rec.fill >> 24 == 0: return
+ bits = FONT_5X7[rec.glyph as uint]
+ // Each set bit paints one pixel on an unclipped integer grid.
+ if rec.w == 5 && rec.h == 7:
+  x0 = rec.x as uint; y0 = rec.y as uint
+  if bx0 <= x0 && by0 <= y0 && x0 + 5 <= bx1 && y0 + 7 <= by1 && rec.x == (x0 as f32) && rec.y == (y0 as f32):
+   while bits != 0:
+    i = ctz(bits); bits &= bits - 1
+    _blend(buf, ((y0 + i / 5) * w + x0 + i % 5) * 4, rec.fill)
+   return
+ if rows.y != rec.y || rows.h != rec.h || rows.lo != by0 || rows.hi != by1:
+  rows.y = rec.y; rows.h = rec.h; rows.lo = by0; rows.hi = by1
+  _glyph_edges(rows.at[..], rec.y, rec.h, by0, by1)
+ xs uint[6]; _glyph_edges(xs[..], rec.x, rec.w, bx0, bx1)
+ while bits != 0:
+  i = ctz(bits); bits &= bits - 1
+  y = i / 5; x = i - y * 5
+  left = xs[x]; right = xs[x + 1]
+  for py in rows.at[y]..rows.at[y + 1]:
+   if left + 1 == right: _blend(buf, (py * w + left) * 4, rec.fill)
+   elif left + 2 == right && rec.fill >> 24 == 255:
+    c = rec.fill as uint; bytes.write_u64_le(buf, (py * w + left) * 4, c | (c << 32))
+   else:
+    for px in left..right: _blend(buf, (py * w + px) * 4, rec.fill)
 
 // Pixel centers in [cx - span_x, cx + span_x], clipped to [bx0, bx1).
 _interior(cx, span_x int, bx0, bx1 uint) (uint, uint):
@@ -376,6 +391,7 @@ _rast_rect(buf []byte, w uint, rec SdfRect, left, right, top, bottom uint):
 Framebuffer.rasterize(dl const *DrawList):
  buf = px.as_slice()
  if w == 0 || h == 0 || w > (buf.len / 4) / h: return
+ rows _GlyphRows
  for i..dl.rects.len:
   rec = dl.rects[i]
   if !(rec.w > 0.0 && rec.h > 0.0 && rec.radius == rec.radius && rec.border_w == rec.border_w && rec.soft == rec.soft): continue
@@ -393,7 +409,7 @@ Framebuffer.rasterize(dl const *DrawList):
    if cx0 >= cx1 || cy0 >= cy1: continue
    _rast_shadow(buf, w, rec, cx0, cx1, cy0, cy1)
   elif !(x0 < (cx1 as f64) && y0 < (cy1 as f64) && x1 > (cx0 as f64) && y1 > (cy0 as f64)): continue
-  elif rec.flags == FLAG_GLYPH: _rast_glyph(buf, w, rec, cx0, cx1, cy0, cy1)
+  elif rec.flags == FLAG_GLYPH: _rast_glyph(buf, w, rec, cx0, cx1, cy0, cy1, &rows)
   else: _rast_rect(buf, w, rec, cx0, cx1, cy0, cy1)
 
 /// Appends binary PPM (P6) RGB image encoding of the framebuffer into `out`.
@@ -468,14 +484,6 @@ test "gfx sdf rect layout, rasterize, ppm, checksum":
  assert(ppm.len == 13 + 64 * 48 * 3)
  dl.clear()
  assert(dl.len() == 0 && dl.cap() == cap0)
-
-test "gfx clipped shadow covers uniform rows and one distinct last pixel":
- dl = draw_list_new()
- dl.rect(33, 4, 1, 4, rgb(180, 42, 1))
- dl.push_clip(1, 2, 33, 9)
- dl.shadow(-8, 1, 50, 11, 3, 2.5, rgba(217, 124, 39, 109))
- fb = fb_new(35, 12); fb.clear(rgba(10, 30, 90, 47)); fb.rasterize(&dl)
- assert(fb.checksum() == 0x42c46cf5)
 
 test "RGBA fill handles unaligned spans and preserves trailing bytes":
  buf byte[138]

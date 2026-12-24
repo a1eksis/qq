@@ -285,6 +285,14 @@ async function evaluateProbe(page, mode) {
       equal(E.probe_present(1, 32, 24), 1, 'guest memory growth');
       equal(pixel(), red, 'memory growth pixel');
       const other = document.getElementById('other');
+      equal(E.probe_glyphs(), 1, 'fractional glyph present');
+      await firstDevice.queue.onSubmittedWorkDone();
+      equal(pixel(0, 0), clear, 'glyph starts after first pixel center');
+      equal(pixel(1, 0), red, 'first H column');
+      const gpu = visible.getImageData(0, 0, 32, 24).data;
+      const cpu = other.getContext('2d').getImageData(0, 0, 32, 24).data;
+      const diff = gpu.findIndex((value, i) => value !== cpu[i]);
+      if (diff >= 0) throw Error(`glyph RGBA byte ${diff} differs, GPU ${gpu[diff]} CPU ${cpu[diff]}`);
       equal(E.probe_other_init(16, 16), 1, 'second canvas init');
       equal(E.probe_other_present(1, 16, 16), 1, 'second canvas present');
       equal(pixel(5, 5, other), red, 'second canvas pixel');

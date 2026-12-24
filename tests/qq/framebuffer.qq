@@ -15,6 +15,14 @@ test "clipped fractional glyphs, borders and shadows over translucent spans":
  // Golden RGBA bytes from the per-pixel rasterizer.
  assert(fb.checksum() == 0x57cad18c)
 
+test "gfx clipped shadow covers uniform rows and one distinct last pixel":
+ dl = gfx.draw_list_new()
+ dl.rect(33, 4, 1, 4, gfx.rgb(180, 42, 1))
+ dl.push_clip(1, 2, 33, 9)
+ dl.shadow(-8, 1, 50, 11, 3, 2.5, gfx.rgba(217, 124, 39, 109))
+ fb = gfx.fb_new(35, 12); fb.clear(gfx.rgba(10, 30, 90, 47)); fb.rasterize(&dl)
+ assert(fb.checksum() == 0x42c46cf5)
+
 test "subpixel rectangle at a pixel center still has coverage after Q8 truncation":
  use fb = gfx.fb_new(2, 1)
  use dl = gfx.draw_list_new(1)
@@ -32,3 +40,23 @@ test "invalid framebuffer dimensions cannot wrap into a valid byte count":
  fb.w = 1
  fb.rasterize(&dl)
  assert(fb.as_bytes()[0] == 1)
+
+test "glyphs sample pixel centers before rounding positions or scaling":
+ use dl = gfx.draw_list_new(1)
+ use fb = gfx.fb_new(6, 2)
+ // The last column of H covers (3.5,1.5) but starts below (3.5,0.5).
+ dl.text(-0.501, 0.501, "H", gfx.rgb(255, 255, 255), 0.9)
+ fb.rasterize(&dl)
+ assert(fb.as_bytes()[12] == 0 && fb.as_bytes()[36] == 255)
+ dl.clear()
+ fb.clear(0)
+ // The same column starts exactly at the center of pixel 4.
+ dl.text(-0.3, 0, "H", gfx.rgb(255, 255, 255), 1.2)
+ fb.rasterize(&dl)
+ assert(fb.as_bytes()[12] == 0 && fb.as_bytes()[16] == 255)
+ dl.clear()
+ fb.clear(0)
+ // At a large zoom, adjacent pixel centers can round to the same local coordinate.
+ dl.text(-33554428, 0, "!", gfx.rgb(255, 255, 255), 16777216)
+ fb.rasterize(&dl)
+ assert(fb.as_bytes()[8] == 0 && fb.as_bytes()[12] == 255)

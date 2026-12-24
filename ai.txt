@@ -51,7 +51,7 @@ main() uses io alloc:
 ## Ownership and effects
 
 - Pass a `Buf` as `str` or `const []byte`, a `Vec<T>` as `const []T`. `s str=b` borrows a buffer. `s=b` moves it. Finish reading `s` before changing `b`. Compare bytes with `b=="ok"`.
-- Independent fields can change while a view is live. `r.take(2)?` (and `r.take_str(2)?` or `r.take(2)? as str`) can survive `r.u16_be()?` when only `pos` changes. For E130 check `mutation` and `binding` when present.
+- A `bytes.Reader` can advance while earlier `r.take(n)?` or `r.take_str(n)?` views are live. Names collected with `for name,kind in entries:` borrow the `fs.DirList`. Keep it alive. For E130 check `mutation` and `binding` when present.
 - `m=owned_map.new<uint>()` creates an `OwnedStrMap<uint>`. `m.set(key,n)` copies new keys so you can reuse the buffer. `for k,v in m:` yields `k str` and `v const *uint`. `m.into_iter()` transfers entries to an owning iterator.
 - `if x=opt` takes an owned payload. `if x=*p` for `p const *?T` and `if x=r.item` through `r const *Row` borrow read-only. Use `if` for an owning field. A guard would move it.
 - Owners drop in reverse order on exit. Infallible `T.close()` replaces field cleanup. `send(mk(),read()?)` cleans up the pending argument on failure. `x.buf=next()?` drops the old buffer only on success. To replace a direct pointer parameter, prepare `v` then `drop_val(p); *p=v`.
@@ -63,7 +63,8 @@ main() uses io alloc:
 
 ## Standard library
 
-- Safe binary packing & SHA-256 (zero `mem`): `bytes.push_u{16,32,64}_{le,be}(&buf,v)` and `bytes.Writer` append endian ints, `bytes.reader(s)` reads `take(n)?`, `take_str(n)?`, `u{8,16,32,64}_{le,be}()?`. SHA-256: `crypto.sha256_bytes(s)` -> `byte[32]`, `sha256_into(b,out)`, `sha256_hex_buf(s)`, or `crypto.sha256_init()` + `update_str`/`update_bytes` + `finish_bytes`/`finish_into` (`sha256`/`sha256_str` take raw pointers and need `mem`).
+- `bytes.push_u{16,32,64}_{le,be}(&buf,v)` and `bytes.Writer` append integers. `bytes.reader(s)` reads `take(n)?`, `take_str(n)?`, `u8()?` and `u{16,32,64}_{le,be}()?` without `mem`.
+- `crypto.sha256_bytes(s)` returns `byte[32]`, `sha256_into(data,out)` writes 32 bytes and `sha256_hex_buf(s)` returns hex. For streaming SHA-256 or HMAC use `crypto.sha256_init()` or `crypto.hmac_sha256_init(key)`, then `update_str` or `update_bytes`. `finish_bytes()` and `finish_into(out)` reset SHA-256 but leave HMAC intact. Use `h.fork()` to branch an HMAC and `crypto.ct_eq_bytes(a[..],b[..])` to compare tags.
 - `json.object()`/`json.array()` build typed values. `json.obj_get_str()` decodes a string to `Buf`. `json.obj_iter(s)` and `json.arr_iter(s)` pull zero-alloc raw views and allow `alloc` in loops. Check `it.ok()` after exhaustion. `json.obj_each()` validates the whole object and lends callback-only raw views. `csv.writer(&buf)?` streams fields (`field`, `end`) and `csv.Reader.next_row(&row)` reuses `row` while borrowing its source.
 - `url.query(&buf)` appends encoded fields and chooses `?` or `&`. `yaml.Doc.entries(id)` iterates `(key,child)` pairs in one pass, and `Doc.at(id,i)` reads by index. `json.Parser` direct field writes infer `mem` (use `peek`, `advance`, `skip_byte`, `skip_ws`), and `obj_get()`/`arr_get()` return raw slices.
 - `io.read_stdin()` reads bounded chunks into `Buf`. `io.read_line()` returns an owned line, strips LF/CRLF, but reads one byte at a time. For buffered lines, use `bufio.reader_file(f).read_line_into(&buf)` or `bufio.reader_stdin().read_line_into(&buf)`.
@@ -74,7 +75,7 @@ main() uses io alloc:
 
 - `qq init demo` creates an app. `qq init --lib units` creates a library. Work in the directory containing `qq.toml`.
 - Preview `qq add github.com/owner/units@v0.1.0 --dry-run --json`. Check `pkgs[0]` for the commit, hash and effects. Replace the tag with that commit and drop `--dry-run` to add. Import `units/lib`. Commit `qq.toml` and `qq.lock` together.
-- `qq sync --json` fills the shared cache. Check the lockfile diff. `qq sync --locked --json` requires the lockfile and cache, never fetches or rewrites the lock. `qq info units --json` shows the resolution.
+- `qq sync --json` fills the shared cache. Check the lockfile diff. `qq sync --locked --json` requires the lockfile and cache, never fetches or rewrites the lock. `qq pkg-verify --json` checks the dependency graph, sources and effects offline. `qq info units --json` shows the resolution.
 
 ## Find code and check changes
 

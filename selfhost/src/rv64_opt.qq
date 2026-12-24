@@ -343,6 +343,16 @@ emit_br_list(g *RGen, cond uint, on_true bool, brs *Vec<uint>) uses alloc mem:
  else { rv64_expr.emit_val(g, cond, 0); brs.push(g.a.b_fwd(if on_true: BR_NE else: BR_EQ, A0, ZERO)) }
 
 // --- 4. Direct-to-Reg & Zero-Spill Assignments ---
+_store_reg(g *RGen, eid, tt uint) uint:
+ sm = g.sm
+ if sm.einfo[eid].ty != tt: return 0
+ ex = sm.ctx.exprs[eid]
+ // A narrow integer store already discards high bits. Keep any inner conversion.
+ if ex.kind == EK_CAST && sm.tys[tt].kind == K_INT:
+  src = sm.tys[sm.einfo[ex.b].ty]
+  if src.kind == K_INT && src.a >= sm.tys[tt].a && drop_plan.expr_acts(sm, eid).1 == 0 && !drop_plan.has_temp(sm, eid): return pinned_read(g, ex.b)
+ pinned_read(g, eid)
+
 try_assign_fast(g *RGen, sid uint, st Stmt, si StmtInfo) bool uses alloc mem:
  sm = g.sm; aei = sm.einfo[st.a]; tt = aei.ty
  if si.is_new && is_scalar(sm, si.var_ty):
@@ -365,16 +375,16 @@ try_assign_fast(g *RGen, sid uint, st Stmt, si StmtInfo) bool uses alloc mem:
  // Fast RK_SELF_FIELD store when self is pinned
  if aei.rk == RK_SELF_FIELD && st.b == AO_SET && g.self_reg != 0 && (is_callee_saved(g.self_reg) || is_call_free(sm, st.c)) && drop_plan.rep_act(sm, sid, 0).lid == NO:
   off = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off as int
-  vr = pinned_read(g, st.c)
-  if vr != 0 && sm.einfo[st.c].ty == tt { g.a.store_sz(vr, g.self_reg, off, sm.ty_size(tt)); return true }
+  vr = _store_reg(g, st.c, tt)
+  if vr != 0 { g.a.store_sz(vr, g.self_reg, off, sm.ty_size(tt)); return true }
   if sm.is_float(tt) && can_fp_tree(g, st.c, tt, 0) { emit_fp_tree(g, st.c, tt, FT0); fsd_sz(&g.a, sm.tys[tt].a == 64, FT0, g.self_reg, off); return true }
   rv64_expr.emit_coerce(g, st.c, tt, 0); g.a.store_sz(A0, g.self_reg, off, sm.ty_size(tt)); return true
  if st.b == AO_SET && drop_plan.rep_act(sm, sid, 0).lid == NO:
   aex = sm.ctx.exprs[st.a]
   if (aex.kind == EK_INDEX && !aex.flag) || (aex.kind == EK_FIELD && aei.rk == RK_FIELD):
    if is_simple_lval_addr(g, st.a) && !has_blk_expr(sm, st.c):
-    vr = pinned_read(g, st.c)
-    if vr != 0 && sm.einfo[st.c].ty == tt:
+    vr = _store_reg(g, st.c, tt)
+    if vr != 0:
      br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
      g.a.store_sz(vr, br, off, sm.ty_size(tt)); return true
    if sm.is_float(tt) && is_pure_lval_addr(g, st.a) && can_fp_tree(g, st.c, tt, 0):

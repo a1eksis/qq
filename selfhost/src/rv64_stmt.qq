@@ -20,6 +20,9 @@ emit_fn_body(g *RGen, fid uint) uses alloc mem:
     else: emit_match_val(g, lst.a, lst.b, lst.c, VAL_A0, f.ret)
     if f.fallible: g.a.li(A1, 0)
     _emit_ret_epilog(g); return
+   if g.sret_reg != 0:
+    tail = if lst.kind == SK_TRUST && lst.b == 1: g.sm.ctx.stmts[g.sm.ctx.ids[lst.a]] else: lst
+    if tail.kind == SK_EXPR && _try_opt_ret(g, tail.a): return
    rs = if f.ret_lid != NO && g.con.has_ens(fid, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
    sk = if lst.kind == SK_EXPR: drop_plan.ret_skip_lid(g.sm, fid, lst.a) else: NO
    emit_zero_fp(g, rs, g.sm.ty_size(f.ret))
@@ -112,12 +115,26 @@ emit_block_val(g *RGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
  else: emit_cleanups(g, base, sk)
  g.clean.len = base
 
+// Return an optional 64-bit scalar directly in a leaf with a reserved result register.
+_try_opt_ret(g *RGen, eid uint) bool:
+ if g.sret_reg == 0 || g.clean.len != 0: return false
+ sm = g.sm; f = sm.fns[g.cur_fn]; t = sm.tys[f.ret]
+ if t.kind != K_OPT || f.fallible || g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return false
+ if !is_scalar(sm, t.a) || sm.ty_size(t.a) != 8 || drop_plan.expr_acts(sm, eid).1 != 0 || drop_plan.has_temp(sm, eid): return false
+ if sm.ctx.exprs[eid].kind == EK_NONE && sm.einfo[eid].ty == f.ret { _emit_default_ret(g); return true }
+ if sm.einfo[eid].ty != t.a: return false
+ rv64_expr.emit_val(g, eid, 0)
+ // Evaluate first in case the payload reads the result slot. The high word sets the tag and clears padding.
+ g.a.li(T0, 1); st_fat_pair(&g.a, g.sret_reg, A0, T0)
+ ld_sret(g, A0); _emit_ret_epilog(g); true
+
 _emit_return(g *RGen, eid uint):
  f = g.sm.fns[g.cur_fn]
  if eid != NO && f.ret != T_VOID:
   if is_scalar(g.sm, f.ret) && g.clean.len == 0 && !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked):
    if rv64_tco.try_emit_tco(g, eid): return
    rv64_expr.emit_coerce(g, eid, f.ret, 0); if f.fallible { g.a.li(A1, 0) }; _emit_ret_epilog(g); return
+  if _try_opt_ret(g, eid): return
   rs = if f.ret_lid != NO && g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
   sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, eid)
   rv64_expr.emit_coerce(g, eid, f.ret, if is_scalar(g.sm, f.ret): 0 else: rs)
@@ -308,20 +325,33 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  islot = if ity.kind == K_PTR: alloc_tmp(g, 16, 8) else: alloc_tmp_ty(g, it_ty)
  if ity.kind == K_PTR { rv64_expr.emit_val(g, st.a, 0); ld_fat_pair(&g.a, T0, T1, A0); st_w_fp(g, T0, islot); st_w_fp(g, T1, islot - 8) }
  else: rv64_expr.emit_val(g, st.a, islot)
- iri = if st.flag && si.var2_id < g.loc_reg.len: g.loc_reg[si.var2_id] else: 0
- ioff = if iri != 0: 0 elif st.flag: g.loc_off[si.var2_id] else: alloc_tmp(g, 8, 8)
- if iri != 0: g.a.li(iri, 0) else: st_w_fp(g, ZERO, ioff)
- esz = g.sm.ty_size(si.var_ty); top = g.a.loop_top()
- if iri != 0: g.a.mv(A0, iri) else: ld_w_fp(g, A0, ioff)
- if ity.kind == K_ARRAY: g.a.li(T0, ity.b) else: ld_w_fp(g, T0, islot - 8)
- j_end = g.a.b_fwd(BR_GEU, A0, T0)
- if ity.kind == K_ARRAY: fp_addr(g, T0, islot) else: ld_w_fp(g, T0, islot)
- emit_scale_add(&g.a, A0, T0, esz)
+ fixed = ity.kind == K_ARRAY
+ if fixed && ity.b == 0: return
+ pinned = if st.flag && si.var2_id < g.loc_reg.len: g.loc_reg[si.var2_id] else: 0
+ ioff = if pinned != 0: 0 elif st.flag: g.loc_off[si.var2_id] else: alloc_w(g)
+ ir = if pinned != 0: pinned else: A0
+ g.a.li(ir, 0)
+ if pinned == 0: st_w_fp(g, ZERO, ioff)
+ // A hidden fixed-array index can count bytes. Visible indices always count elements.
+ esz = g.sm.ty_size(si.var_ty)
+ step = if fixed && !st.flag && esz > 1 && fits12(esz as int): esz else: 1
+ // The backedge reuses the incremented index. Only dynamic lengths need an entry test.
+ j_end = NO
+ if !fixed { ld_w_fp(g, T0, islot - 8); j_end = g.a.b_fwd(BR_EQ, T0, ZERO) }
+ top = g.a.loop_top()
+ g.a.mv(A0, ir)
+ if fixed: fp_addr(g, T0, islot) else: ld_w_fp(g, T0, islot)
+ emit_scale_add(&g.a, A0, T0, if step == 1: esz else: 1)
  if is_scalar(g.sm, si.var_ty) { ld_sc_addr(g, A0, A0, si.var_ty); st_loc(g, si.var_id, si.var_ty) }
  else { fp_addr(g, T0, g.loc_off[si.var_id]); emit_copy(g, T0, A0, esz) }
  _emit_for_body(g, st, st.b)
- if iri != 0: g.a.addi(iri, iri, 1) else { ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff) }
- g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
+ if pinned == 0: ld_w_fp(g, ir, ioff)
+ g.a.addi(ir, ir, step as int)
+ if pinned == 0: st_w_fp(g, ir, ioff)
+ if fixed: g.a.li(T0, ity.b * step) else: ld_w_fp(g, T0, islot - 8)
+ g.a.b_pos(BR_LTU, ir, T0, top)
+ if j_end != NO: g.a.patch_j_here(j_end)
+ pop_loop(g)
 
 _emit_if_arm(g *RGen, cond, bs, bn, rslot, rty, m uint, has_bind, more bool, br_k, br_id, bid, bty uint, ends *Vec<uint>):
  if !has_bind:

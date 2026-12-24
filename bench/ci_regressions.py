@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Bounded Linux x64 regression suites for both compiler generations."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+from safety_cfg_issue41 import CASES as ISSUE41_CASES
+from torture_output import run_cmd
+
+ROOT = Path(__file__).resolve().parents[1]
+DIGEST_TARGETS = "interp-sh,interp-s0,c11,native,x86_64-linux,aarch64-linux,riscv64-linux,wasm32"
+
+
+def check_inventory() -> str:
+    modules = {p.stem for p in (ROOT / "std").glob("*.qq") if not p.name.startswith("_")}
+    text = (ROOT / "STABILITY.md").read_text(encoding="utf-8")
+    section = text.partition("## Standard Library Module Status\n")[2].partition("\n## ")[0]
+    # Only the Modules column counts. Mentions in prose do not classify a module.
+    listed = Counter(name for row in section.splitlines() if row.startswith("| `")
+                     for name in re.findall(r"`([^`]+)`", row.split("|")[2]))
+    missing = sorted(modules - listed.keys())
+    extra = sorted(listed.keys() - modules)
+    duplicates = sorted(name for name, count in listed.items() if count > 1)
+    if not modules or missing or extra or duplicates:
+        raise ValueError(f"STABILITY.md inventory: {missing=}, {extra=}, {duplicates=}")
+    return f"{len(modules)} std modules classified"
+
+
+def check_soundness(report: Path) -> None:
+    # Two broken drivers can agree on every rejection without testing a program.
+    counts = json.loads(report.read_text())
+    if (counts["total"] != 100 or counts["both_ok"] + counts["both_err"] != counts["total"]
+            or not 0 < counts["runtime_tested"] == counts["both_ok"]
+            or any(counts[k] for k in ("s0_only_ok", "sh_only_ok", "code_mismatch",
+                                       "compiler_crashes", "soundness_hits"))):
+        raise ValueError(f"incomplete soundness run or checker disagreement: {counts}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    args = parser.parse_args()
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        parser.error("requires Linux x86_64")
+    qq, qqc = str(args.qq.resolve()), str(args.qqc.resolve())
+    for tool in (qq, qqc, "node", "clang", "qemu-aarch64", "qemu-riscv64"):
+        if not shutil.which(tool):
+            parser.error(f"required tool missing: {tool}")
+    # Several standalone probes use Python assertions. Never inherit -O in their processes.
+    settings = dict(os.environ, QQ_STD=str(ROOT / "std"), PYTHONOPTIMIZE="0")
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="qq_regressions_") as td:
+        tmp = Path(td)
+        report = tmp / "soundness.json"
+        alias = tmp / "alias"
+        (tmp / "real").mkdir()
+        alias.symlink_to("real", target_is_directory=True)
+        sh = ["--qq", qq]
+        both = [*sh, "--qqc", qqc]
+        pair = ["--stage0", qqc, "--selfhost", qq]
+        # Start long single-process compilations first. Keep nested worker pools small.
+        suites = {
+            "fuzz_tier3_parsers": [*sh, "--quick", "--fail-on-findings"],
+            # Includes safety_cfg_issue41 cases and diagnostic spans.
+            "safety_cfg_parity": pair,
+            "fuzz_wave2b_proto": [*sh, "--quick", "--fail-on-findings"],
+            "fuzz_soundness": [*both, "--quick", "--jobs", "2", "--no-minimize", "--json-out", str(report)],
+            "test_process_capture": sh,
+            "diff_fuzz": [*sh, "--stage0", qqc, "--batches", "4", "--jobs", "1", "--all-qemu"],
+            "test_kv_recovery": sh,
+            "test_fs_traversal": sh,
+            "test_fs_exec_modes": [*sh, "--targets", "native,x86_64-linux,interp,wasm32,aarch64-linux,riscv64-linux"],
+            "crypto_oracle": [*both, "--targets", DIGEST_TARGETS],
+            "test_scfg_p1_13": [*pair, "--strict"],
+            "test_x64_simd": sh,
+            "test_dir_limits": sh,
+            "test_audit_tcb": sh,
+        }
+        jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}
+        for part in ("parser_lexer", "sema_mono_const", "agent_cli"):
+            jobs[part] = [sys.executable, "bench/torture_frontend.py", *pair, "--suite", part]
+        jobs["guide"] = [sys.executable, "scripts/sync_guide.py", *sh]
+        jobs["TMPDIR alias"] = [qq, "test", "--json", "-t", "wasm32", "--release", "tests/qq/fs_module.qq"]
+
+        def run(item):
+            name, cmd = item
+            env = dict(settings, TMPDIR=str(alias)) if name == "TMPDIR alias" else settings
+            t0 = time.monotonic()
+            rc, out, err, expired = run_cmd(cmd, 120, ROOT, env)
+            if expired or rc:
+                status = "timeout" if expired else f"exit {rc}"
+                raise ValueError(f"{status}\n{out}{err}")
+            if name == "fuzz_soundness":
+                check_soundness(report)
+            elif name == "safety_cfg_parity":
+                result = json.loads(out)
+                missing = ISSUE41_CASES.keys() - set(result["cases"])
+                if not result["ok"] or not ISSUE41_CASES or missing:
+                    raise ValueError(f"incomplete SCFG parity report: {sorted(missing)}")
+            elif name == "TMPDIR alias":
+                result = json.loads(out)
+                if not (result["total"] == result["passed"] > 0 and result["failed"] == 0):
+                    raise ValueError(f"expected nonempty test run: {out}")
+            elif name == "crypto_oracle":
+                if json.loads(out)["executed_targets"] != DIGEST_TARGETS.split(","):
+                    raise ValueError(f"incomplete digest target coverage: {out}")
+            skips = "".join("\n" + line for line in out.splitlines() if line.startswith("SKIP "))
+            return f"{time.monotonic() - t0:.2f}s{skips}"
+
+        def examples():
+            paths = sorted(p.relative_to(ROOT) for p in (ROOT / "examples").rglob("*.qq"))
+            if not paths:
+                raise ValueError("no examples found")
+            # Check each root independently, including imported files and nested demos.
+            t0 = time.monotonic()
+            with ThreadPoolExecutor(2) as pool:
+                checks = {p: pool.submit(run, (str(p), [qq, "check", "--compact", str(p)])) for p in paths}
+                errors = [f"{p}: {error}" for p, f in checks.items() if (error := f.exception())]
+            if errors:
+                raise ValueError("\n".join(errors))
+            return f"{len(paths)} files in {time.monotonic() - t0:.2f}s"
+
+        failures = 0
+        with ThreadPoolExecutor(4) as pool:
+            pending = {name: pool.submit(run, (name, cmd)) for name, cmd in jobs.items()}
+            pending["examples"] = pool.submit(examples)
+            pending["STABILITY"] = pool.submit(check_inventory)
+            for name, future in pending.items():
+                try:
+                    print(f"PASS {name} {future.result()}", flush=True)
+                except (ValueError, OSError, KeyError) as error:
+                    print(f"FAIL {name} {error}", file=sys.stderr, flush=True)
+                    failures += 1
+    print(f"Regression gate: {len(pending) - failures}/{len(pending)} passed in {time.monotonic() - start:.2f}s")
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

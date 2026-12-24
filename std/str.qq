@@ -3,7 +3,6 @@
 import std/vec; import std/mem; import std/str_float; import std/str_hex; import std/str_int; import std/str_scan
 
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
-const _I64_MIN_MAG = 0x8000_0000_0000_0000
 const _U64_MAX = 0xffff_ffff_ffff_ffff
 const _SWAR_ONES = 0x0101_0101_0101_0101
 const _SWAR_HIGH = 0x8080_8080_8080_8080
@@ -166,57 +165,59 @@ read_digits8(s str,i uint) ?uint:
  if i>s.len||s.len-i<8: return none
  d=trust { _u64_le(s.ptr,i) }^str_int.EIGHT_ZEROS
  if str_int.nondigits(d)!=0: none else: str_int.swar8(d)
-_parse_u64_slow(p const *byte,n uint)!badint:
- // Align the suffix to whole groups. Retain at least one padding byte
- // so zeros followed only by separators still parse as zero.
- if n>20:
-  head=_u64_le(p,0)
-  if head==str_int.EIGHT_ZEROS||head==0x5f5f_5f5f_5f5f_5f5f { p+=n&7; n&=~7 }
- v=0; seen=0
- while n>=8&&v<str_int.LIMIT8:
-  d=_u64_le(p,0)^str_int.EIGHT_ZEROS
-  if d==0x6f6f_6f6f_6f6f_6f6f { p+=8; n-=8; continue }
-  if str_int.nondigits(d)!=0: break
-  v=v*str_int.SCALE8+str_int.swar8(d); seen=1; p+=8; n-=8
- if n==0&&seen!=0: return v
- str_int.finish(p,n,v,seen)?
-_plain_u64(p const *byte,n uint) uint!badint|irregular:
- n>0 else badint
- if n<4:
-  x=(p[0]-'0') as uint; y=(p[(n-1)>>1]-'0') as uint; z=(p[n-1]-'0') as uint
-  if x>9||y>9||z>9:
-   sep='_'-'0'; x==sep||y==sep||z==sep else badint
-   fail irregular
-  return (if n==3: x*100 else: 0)+(if n>1: y*10 else: 0)+z
- if n<=8:
-  // Overlapping digits occupy identical lanes and leading lanes stay zero.
-  d=((str_int.read4(p,0)^0x3030_3030)<<((8-n)*8))|((str_int.read4(p,n-4)^0x3030_3030)<<32)
-  if str_int.nondigits(d)!=0: fail irregular
-  return str_int.swar8(d)
- hi=_u64_le(p,0)^str_int.EIGHT_ZEROS; lo=_u64_le(p,n-8)^str_int.EIGHT_ZEROS
- if n<=16:
-  hi<<=(16-n)*8
-  if str_int.nondigits(hi)|str_int.nondigits(lo)!=0: fail irregular
-  return str_int.swar8(hi)*str_int.SCALE8+str_int.swar8(lo)
- mid=_u64_le(p,n-16)^str_int.EIGHT_ZEROS; hi<<=(24-n)*8
- if str_int.nondigits(hi)|str_int.nondigits(mid)|str_int.nondigits(lo)!=0: fail irregular
- prefix=str_int.groups(hi)>>48; rest=str_int.swar8(mid)*str_int.SCALE8+str_int.swar8(lo)
- prefix<str_int.LIMIT16||(prefix==str_int.LIMIT16&&rest<=str_int.REM16) else badint
- prefix*str_int.SCALE16+rest
 /// Parses an unsigned decimal integer without allocation. Allows `_` separators and checks overflow.
 parse_u64(s str) uint!badint:
+ n=s.len; n>0 else badint
  trust:
-  if s.len>20: return _parse_u64_slow(s.ptr,s.len)?
-  _plain_u64(s.ptr,s.len) catch {irregular: _parse_u64_slow(s.ptr,s.len)?}?
+  p=s.ptr; a=0; b=0; c=0
+  if n>20: return str_int.parse_slow(p,n)?
+  if n<4:
+   a=(p[0]-'0') as uint; b=(p[(n-1)>>1]-'0') as uint; c=(p[n-1]-'0') as uint
+   if a>9||b>9||c>9:
+    a=='_'-'0'||b=='_'-'0'||c=='_'-'0' else badint
+    return str_int.parse_slow(p,n)?
+   return (if n==3: a*100 else: 0)+(if n>1: b*10 else: 0)+c
+  if n<=8:
+   // Overlapping digits occupy identical lanes and leading lanes stay zero.
+   a=((str_int.read4(p,0)^0x3030_3030)<<((8-n)*8))|((str_int.read4(p,n-4)^0x3030_3030)<<32)
+   if str_int.nondigits(a)!=0: return str_int.parse_slow(p,n)?
+   return str_int.swar8(a)
+  a=_u64_le(p,0)^str_int.EIGHT_ZEROS; b=_u64_le(p,n-8)^str_int.EIGHT_ZEROS
+  if n<=16:
+   a<<=(16-n)*8
+   if str_int.nondigits(a)|str_int.nondigits(b)!=0: return str_int.parse_slow(p,n)?
+   return str_int.swar8(a)*str_int.SCALE8+str_int.swar8(b)
+  c=_u64_le(p,n-16)^str_int.EIGHT_ZEROS; a<<=(24-n)*8
+  if str_int.nondigits(a)|str_int.nondigits(c)|str_int.nondigits(b)!=0: return str_int.parse_slow(p,n)?
+  a=str_int.groups(a)>>48; b=str_int.swar8(c)*str_int.SCALE8+str_int.swar8(b)
+  a<str_int.LIMIT16||(a==str_int.LIMIT16&&b<=str_int.REM16) else badint
+  a*str_int.SCALE16+b
+_signed(u uint,neg bool) int!badint:
+ u<=_I64_MAX_U+(neg as uint) else badint
+ (if neg: 0-u else: u) as int
 /// Parses a signed decimal integer without allocation. Checks the full `i64::MIN..=i64::MAX` range.
 parse_i64(s str) int!badint:
  s.len>0 else badint; neg=s[0]=='-'; u=parse_u64(s[(neg as uint)..])?
- if neg { u<=_I64_MIN_MAG else badint; (0-u) as int }
- else { u<=_I64_MAX_U else badint; u as int }
+ _signed(u,neg)?
 /// Parses a strict unsigned decimal integer (digits `0-9` only, rejecting `_`, `+`, whitespace, and overflow).
-parse_u64_strict(s str) uint!badint: str_int.parse_u64_strict(s)?
+parse_u64_strict(s str) uint!badint:
+ n=s.len; n>0 else badint
+ v=(s[0]-'0') as uint; v<=9 else badint
+ if n==1: return v
+ i=1; top=0
+ // Only zero padding and a single 0 or 1 can precede the low 19 digits, which always fit.
+ if n>19:
+  while i<n-19 { v==0 else badint; v=(s[i]-'0') as uint; i++ }
+  v<=1 else badint; top=v; v=0
+ while i<n:
+  d=(s[i]-'0') as uint; d<=9 else badint
+  v=v*10+d; i++
+ if top==0: return v
+ v<=str_int.REM19 else badint; v+str_int.SCALE19
 /// Parses a strict signed decimal integer (optional leading `-` + digits `0-9` only, rejecting `_`, `+`, whitespace, and overflow).
-parse_i64_strict(s str) int!badint: str_int.parse_i64_strict(s)?
+parse_i64_strict(s str) int!badint:
+ s.len>0 else badint; neg=s[0]=='-'; u=parse_u64_strict(s[(neg as uint)..])?
+ _signed(u,neg)?
 
 /// Growable mutable byte/string builder.
 struct Buf: ptr *byte, len,cap uint

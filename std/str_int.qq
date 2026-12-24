@@ -6,10 +6,12 @@ const _REM1=_MAX%10
 const _LIMIT4=_MAX/10_000
 pkg const EIGHT_ZEROS=0x3030_3030_3030_3030
 pkg const SCALE8=100_000_000
-pkg const LIMIT8=_MAX/SCALE8
+const _LIMIT8=_MAX/SCALE8
 pkg const SCALE16=10_000_000_000_000_000
 pkg const LIMIT16=_MAX/SCALE16
 pkg const REM16=_MAX%SCALE16
+pkg const SCALE19=1000*SCALE16
+pkg const REM19=_MAX%SCALE19
 
 // Bit i marks a separator. Scale the prefix by 10 for each digit in the group.
 const _SCALES half[_]=[10000,1000,1000,100,1000,100,100,10,1000,100,100,10,100,10,10,1]
@@ -31,19 +33,29 @@ pkg groups(d uint) uint:
  a=((d*0x0a01)>>8)&0x00ff_00ff_00ff_00ff
  a*0x0064_0001
 pkg swar8(d uint) uint:
- a=((d*0x0a01)>>8)&0x00ff_00ff_00ff_00ff
- ((((a*0x0064_0001)>>16)&0x0000_ffff_0000_ffff)*0x0000_2710_0000_0001)>>32
+ (((((((d*0x0a01)>>8)&0x00ff_00ff_00ff_00ff)*0x0064_0001)>>16)&0x0000_ffff_0000_ffff)*0x0000_2710_0000_0001)>>32
 
 pkg read4(p const *byte,o uint) uint uses mem: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
 
-pkg finish(p const *byte,n,v,seen uint) uint!badint uses mem:
+pkg parse_slow(p const *byte,n uint) uint!badint uses mem:
+ d=0
+ // Align the suffix to whole groups. Retain at least one padding byte
+ // so zeros followed only by separators still parse as zero.
+ if n>20:
+  d=read4(p,0)|(read4(p,4)<<32)
+  if d==EIGHT_ZEROS||d==0x5f5f_5f5f_5f5f_5f5f { p+=n&7; n&=~7 }
+ v=0; seen=0
+ while n>=8&&v<_LIMIT8:
+  d=(read4(p,0)|(read4(p,4)<<32))^EIGHT_ZEROS
+  if d==0x6f6f_6f6f_6f6f_6f6f { p+=8; n-=8; continue }
+  if nondigits(d)!=0: break
+  v=v*SCALE8+swar8(d); seen=1; p+=8; n-=8
  while n>=4&&v<_LIMIT4:
   // Pad the partial first group with separators so the remaining groups are full.
   d=read4(p,0); used=4
   if n&3!=0:
    used=n&3
-   keep=(1<<(used*8))-1
-   d=(d&keep)|(0x5f5f_5f5f&~keep)
+   d=(d&((1<<(used*8))-1))|(0x5f5f_5f5f&~((1<<(used*8))-1))
   // XOR maps digits to 0..9 and underscore to 0x6f. Only the latter sets bit 6.
   d^=0x3030_3030
   z=(d>>6)&0x0101_0101; u=d^(z*0x6f)
@@ -56,25 +68,9 @@ pkg finish(p const *byte,n,v,seen uint) uint!badint uses mem:
   v=v*(_SCALES[mask] as uint)+((a*_WEIGHTS[mask>>1])>>48); p+=used; n-=used
   seen|=mask^15
  while n>0:
-  b=p[0]; p++; n--
-  if b=='_': continue
-  d=(b-'0') as uint; d<=9 else badint
+  d=p[0] as uint; p++; n--
+  if d=='_': continue
+  d=(d-'0')&255; d<=9 else badint
   v<_LIMIT1||(v==_LIMIT1&&d<=_REM1) else badint
   v=v*10+d; seen=1
  seen!=0 else badint; v
-
-pkg parse_u64_strict(s str) uint!badint:
- s.len>0 else badint
- v=0
- for b in s:
-  d=(b-'0') as uint; d<=9 else badint
-  v<_LIMIT1||(v==_LIMIT1&&d<=_REM1) else badint
-  v=v*10+d
- v
-
-pkg parse_i64_strict(s str) int!badint:
- s.len>0 else badint
- neg=s[0]=='-'
- u=parse_u64_strict(s[(neg as uint)..])?
- if neg { u<=0x8000_0000_0000_0000 else badint; (0-u) as int }
- else { u<=0x7fff_ffff_ffff_ffff else badint; u as int }

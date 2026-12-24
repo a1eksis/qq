@@ -27,7 +27,7 @@ fn local_key(c: &Checked, cfg: &Scfg, eid: ExprId, name: &str, tag: u64) -> u64 
     let root = root_key(cfg, place_for_expr(cfg, eid));
     if root != u64::MAX { return tagged_key(root, tag); }
     if name == "self" { return tagged_key((SC_ROOT_PARAM as u64) << 56, tag); }
-    if let Some(sig) = c.fns.get(cfg.fn_id as usize)
+    if let Some(sig) = cfg.function(c)
         && let Some(i) = sig.params.iter().position(|p| p.0 == name) {
         return tagged_key((SC_ROOT_PARAM as u64) << 56 | (i as u64 + 1), tag);
     }

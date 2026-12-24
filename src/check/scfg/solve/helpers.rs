@@ -124,7 +124,7 @@ pub(super) fn single_deref(cfg: &Scfg, pid: u32) -> bool {
 pub(super) fn parameter_backing(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
     if d.generation != 0 || !d.physical() || root_kind(d.target) != SC_ROOT_PARAM || d.target != root_only(d.target) { return false; }
     let Some(pi) = (d.target as u32 & 0x00ff_ffff).checked_sub(1) else { return false };
-    c.fns.get(cfg.fn_id as usize).and_then(|f| f.params.get(pi as usize))
+    cfg.function(c).and_then(|f| f.params.get(pi as usize))
         .is_some_and(|p| c.vec_buf_elem(p.1).is_some_and(|(_, ptr, _)| !ptr))
 }
 

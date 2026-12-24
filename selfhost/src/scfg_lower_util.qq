@@ -9,7 +9,9 @@ pkg struct LocalEntry: place, ty, stmt uint, managed bool
 pkg struct LowerWalk:
  sm *Sema
  cfg *Scfg
- lines sigs.LineIdx
+ lines const *sigs.LineIdx
+ source ScfgSpan
+ ret_ty uint
  block, depth, next_temp uint
  defers Vec<DeferEntry>
  loops Vec<LoopEntry>
@@ -19,8 +21,14 @@ pkg struct LowerWalk:
  temp_base uint
  in_helper bool
 
+pkg source_text(sm *Sema, file uint) str: if file<sm.ctx.files.len: sm.ctx.files[file].src else: ""
+
+pkg new_walk(sm *Sema, cfg *Scfg, ret_ty uint, source ScfgSpan, lines const *sigs.LineIdx, in_helper bool=false) LowerWalk uses alloc:
+ LowerWalk{=sm =cfg =source =ret_ty =lines next_temp=sm.ctx.exprs.len
+  defers=vec.new<DeferEntry>() loops=vec.new<LoopEntry>() locals=vec.new<LocalEntry>() generations=vec.new<uint>() temp_drops=vec.new<TempDrop>() =in_helper}
+
 pkg LowerWalk.close() uses alloc:
- lines.close(); defers.close(); loops.close(); locals.close(); generations.close(); temp_drops.close()
+ defers.close(); loops.close(); locals.close(); generations.close(); temp_drops.close()
 
 pkg add_temp_drop(w *LowerWalk, eid, val uint) uses alloc:
  if val!=NO && eid<w.sm.einfo.len && is_owns_ty(w.sm,w.sm.einfo[eid].ty): w.temp_drops.push(TempDrop{eid val})
@@ -32,7 +40,7 @@ pkg flush_temp_drops(w *LowerWalk, file, line, col uint, keep uint=NO) uses allo
  w.temp_drops.truncate(base)
 
 pkg branch_value(w *LowerWalk, eid, source, val, dst uint) uses alloc:
- target=if eid<w.sm.einfo.len: w.sm.einfo[eid].ty else: w.sm.fns[w.cfg.fn_id].ret
+ target=if eid<w.sm.einfo.len: w.sm.einfo[eid].ty else: w.ret_ty
  if view_target(w.sm,source,target):
   src=bind_temp(w,source,val)
   expr_op(w,SC_BORROW,0,source,dst,val,src,0,0,0,1)
@@ -43,7 +51,7 @@ pkg branch_value(w *LowerWalk, eid, source, val, dst uint) uses alloc:
   e=w.sm.ctx.exprs[source]; record_op(w,SC_COPY,0,NO,e.file,e.line,e.col,0,dst,val,NO,0,0,0,0)
 
 pkg mk_span(w *LowerWalk, file, line, col, end uint) ScfgSpan uses alloc:
- ScfgSpan{=file =line =col start=span_offset(w.sm,w.cfg.fn_id,&w.lines,file,line,col) =end has_end=end!=0}
+ ScfgSpan{=file =line =col start=span_offset(w.sm,w.source.file,w.lines,file,line,col) =end has_end=end!=0}
 
 pkg record_op(w *LowerWalk, kind byte, sub, origin, file, line, col, end uint,
  dst, src, place, aux, target, target2 uint, flags byte) uses alloc:
@@ -170,7 +178,7 @@ pkg bind_match_arm(w *LowerWalk, ar MatchArm, scr uint) uses alloc:
   for bi..pi.b_n:
    pb=w.sm.pbinds[pi.b_s+bi]
    if pb.var_id==NO: continue
-   p=mk_root(w,SC_ROOT_LOCAL,pb.var_id,0); record_op(w,SC_COPY,0,NO,w.sm.fns[w.cfg.fn_id].file,ar.line,ar.col,0,p,scr,p,0,0,0,0)
+   p=mk_root(w,SC_ROOT_LOCAL,pb.var_id,0); record_op(w,SC_COPY,0,NO,w.source.file,ar.line,ar.col,0,p,scr,p,0,0,0,0)
 
 pkg bind_opt(w *LowerWalk, vid, cond_eid, cond_val uint) uses alloc:
  if vid==NO: return

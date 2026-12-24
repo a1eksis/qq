@@ -187,7 +187,7 @@ impl<'a> Walker<'a> {
                 self.stmt(last, output);
             }
         }
-        self.leave_scope(mark, self.sig.span);
+        self.leave_scope(mark, self.source_span);
     }
 
     fn if_else(&mut self, origin: ExprId, parts: IfParts<'a>, output: Option<Tail>) {
@@ -359,14 +359,14 @@ impl<'a> Walker<'a> {
         let mut v = value.map_or(SC_NO, |e| self.expr_value(e));
         let mut skip = SC_NO;
         if let Some(e) = value {
-            if self.view_target(e, self.sig.ret) {
+            if self.view_target(e, self.ret) {
                 let dst = self.temp();
                 let p = self.bind_temp(e, v);
                 self.expr_op(e, op(SC_BORROW).data(dst, v, p).flag(true));
                 v = dst;
             } else if matches!(self.expr(e), Expr::Ident(_)) { skip = self.place(e); }
         }
-        let span = sid.map_or(self.sig.span, |s| self.stmt_ref(s).1);
+        let span = sid.map_or(self.source_span, |s| self.stmt_ref(s).1);
         self.flush(span, v);
         self.cleanup(Mark::default(), None, span, skip, sid.is_some());
         let ret = op(SC_EXIT).sub(SC_RETURN).data(SC_NO, v, SC_NO).flag(failed);
@@ -458,25 +458,24 @@ impl<'a> Walker<'a> {
     fn stmts(&mut self, body: &'a [StmtId]) {
         let mark = self.mark();
         self.sequence(body);
-        self.leave_scope(mark, self.sig.span);
+        self.leave_scope(mark, self.source_span);
     }
 
     pub(super) fn body(&mut self, body: &'a [StmtId]) {
-        let sig = self.sig;
-        for ty in sig.params.iter().map(|p| p.1).chain([sig.ret]) {
-            if self.facts.send(ty) { self.point(None, sig.span, op(SC_CHECK_SEND).sub(2).aux(ty.0)); }
+        for ty in self.params().iter().map(|p| p.1).chain([self.ret]) {
+            if self.facts.send(ty) { self.point(None, self.source_span, op(SC_CHECK_SEND).sub(2).aux(ty.0)); }
         }
-        if sig.ret != self.c.types.void && let Some((&last, head)) = body.split_last()
+        if self.ret != self.c.types.void && let Some((&last, head)) = body.split_last()
             && let Stmt::Expr(e) = *self.stmt_ref(last).0 {
             self.sequence(head);
             if !self.closed() { self.finish(None, Some(e), false); }
-        } else if sig.ret != self.c.types.void && body.last().is_some_and(|&s|
+        } else if self.ret != self.c.types.void && body.last().is_some_and(|&s|
             matches!(self.stmt_ref(s).0, Stmt::If { .. } | Stmt::Match { .. } | Stmt::Trust { .. })) {
             let dst = self.temp();
             self.tail(body, Some(Tail { dst, origin: None }));
             if !self.closed() {
-                self.flush(sig.span, dst);
-                self.point(None, sig.span, op(SC_EXIT).sub(SC_RETURN).data(SC_NO, dst, SC_NO).aux(SC_NO));
+                self.flush(self.source_span, dst);
+                self.point(None, self.source_span, op(SC_EXIT).sub(SC_RETURN).data(SC_NO, dst, SC_NO).aux(SC_NO));
             }
         } else {
             self.stmts(body);

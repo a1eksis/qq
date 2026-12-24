@@ -219,8 +219,8 @@ impl Cleanup<'_, '_> {
 
 impl Walker<'_> {
     pub(super) fn cleanup_body(&mut self, ty: TyId) {
-        for t in self.sig.params.iter().map(|p| p.1).chain([self.sig.ret]) {
-            if self.facts.send(t) { self.point(None, self.sig.span, op(SC_CHECK_SEND).sub(2).aux(t.0)); }
+        for t in self.params().iter().map(|p| p.1).chain([self.ret]) {
+            if self.facts.send(t) { self.point(None, self.source_span, op(SC_CHECK_SEND).sub(2).aux(t.0)); }
         }
         let mut lower = Cleanup { w: self, ty, locals: Vec::new() };
         match lower.w.c.types.get(ty) {
@@ -241,10 +241,10 @@ impl Walker<'_> {
             _ => lower.w.cfg.failed = true,
         }
         for (place, ty) in lower.locals.into_iter().rev() {
-            if lower.w.facts.owns(ty) { lower.w.point(None, lower.w.sig.span, op(SC_DROP).data(SC_NO, SC_NO, place).aux(SC_NO)); }
+            if lower.w.facts.owns(ty) { lower.w.point(None, lower.w.source_span, op(SC_DROP).data(SC_NO, SC_NO, place).aux(SC_NO)); }
         }
         if !lower.w.closed() {
-            lower.w.point(None, lower.w.sig.span, op(SC_EXIT).sub(SC_RETURN).aux(SC_NO));
+            lower.w.point(None, lower.w.source_span, op(SC_EXIT).sub(SC_RETURN).aux(SC_NO));
         }
     }
 }

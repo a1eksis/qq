@@ -4,7 +4,7 @@ use crate::ast::Pattern;
 
 impl<'a> Walker<'a> {
     pub(super) fn branch_value(&mut self, out: Tail, source: ExprId, val: u32) {
-        let target = out.origin.map_or(self.sig.ret, |id| self.c.ty_of(id));
+        let target = out.origin.map_or(self.ret, |id| self.c.ty_of(id));
         if self.view_target(source, target) {
             let place = self.bind_temp(source, val);
             self.expr_op(source, op(SC_BORROW).data(out.dst, val, place).flag(true));
@@ -26,7 +26,7 @@ impl<'a> Walker<'a> {
     }
 
     // Early exits emit cleanup for this edge. Sibling paths still see the lexical scope.
-    pub(super) fn cleanup(&mut self, mark: Mark, origin: Option<ExprId>, span: Span, skip: u32, restore: bool) {
+    pub(in crate::check::scfg) fn cleanup(&mut self, mark: Mark, origin: Option<ExprId>, span: Span, skip: u32, restore: bool) {
         let mut saved = Vec::new();
         while self.defers.len() > mark.defers {
             let mut d = self.defers.pop().unwrap();
@@ -49,8 +49,8 @@ impl<'a> Walker<'a> {
 
     pub(in crate::check::scfg) fn receiver_binding(&self) -> bool {
         !self.bindings.iter().any(|(name, _)| *name == "self")
-            && (self.sig.recv.is_some() || self.sig.recv_enum.is_some()
-                || self.facts.receiver_closures.contains(&self.sig.id))
+            && self.sig.is_some_and(|sig| sig.recv.is_some() || sig.recv_enum.is_some()
+                || self.facts.receiver_closures.contains(&sig.id))
     }
 
     pub(super) fn lambda_captures(&mut self, id: ExprId, dst: u32) {

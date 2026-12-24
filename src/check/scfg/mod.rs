@@ -2,6 +2,7 @@
 mod ir;
 mod args;
 mod lower;
+mod global;
 #[cfg(test)]
 mod dropval_tests;
 mod cleanup;
@@ -18,6 +19,7 @@ use crate::ast::{AssignOp, BinOp, CallArg, Expr, ExprId, Stmt, StmtId};
 use crate::span::{SourceMap, Span};
 use crate::types::{Ty, TyId};
 use ir::*;
+use global::lower_global;
 
 // Propagate ownership, Send and view facts once per program.
 const OWN: u8 = 8;
@@ -119,7 +121,9 @@ struct Walker<'a> {
     c: &'a Checked,
     sm: &'a SourceMap,
     facts: &'a Facts,
-    sig: &'a FnSig,
+    sig: Option<&'a FnSig>,
+    source_span: Span,
+    ret: TyId,
     cfg: Scfg,
     block: u32,
     depth: u32,
@@ -201,7 +205,7 @@ impl<'a> Walker<'a> {
         if let Some(&(_, id)) = self.bindings.iter().rev().find(|(n, _)| *n == name) {
             return self.root(SC_ROOT_LOCAL, id);
         }
-        if let Some(i) = self.sig.params.iter().position(|p| p.0 == name) {
+        if let Some(i) = self.params().iter().position(|p| p.0 == name) {
             return self.root(SC_ROOT_PARAM, i as u32 + 1);
         }
         self.bind(name)
@@ -469,11 +473,7 @@ impl Walker<'_> {
 }
 
 fn lower_fn(c: &Checked, sm: &SourceMap, facts: &Facts, sig: &FnSig, body: &[StmtId]) -> Scfg {
-    let mut w = Walker {
-        c, sm, sig, facts, cfg: Scfg::new(sig.id.0), block: 0, depth: 0, next_temp: c.program.arena.exprs.len() as u32,
-        defers: Vec::new(), loops: Vec::new(), locals: Vec::new(), bindings: Vec::new(),
-        generations: vec![0; sig.params.len()], temp_drops: Vec::new(), temp_base: 0,
-    };
+    let mut w = Walker::new(c, sm, facts, Some(sig), sig.span, sig.ret, Scfg::new(sig.id.0));
     if let Some(&ty) = c.drops.helpers.get(&sig.id) { w.cleanup_body(ty); }
     else { w.body(body); }
     w.cfg

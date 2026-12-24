@@ -121,8 +121,7 @@ pkg extract_split(sm *Sema, fn_id, eid uint, dynamic bool) ?ScfgSplit:
  t=sm.tys[bei.ty]
  if t.kind!=K_ARRAY && !(dynamic && (t.kind in K_SLICE,K_BYTES)): return none
  if t.kind!=K_BYTES && !(sm.tys[t.a].kind in K_INT,K_FLOAT,K_BOOL): return none
- f=sm.fns[fn_id]
- base_key=if bei.r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((bei.r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (bei.r1 & 0x00ffffff)
+ base_key=local_root_key(sm,fn_id,bei.r1)
  limit=if t.kind==K_ARRAY: t.b else: 0xffff_ffff_ffff_ffff
  lo=_parse_bound(sm, fn_id, e.b, 0, bei.r1, limit, dynamic) else return none
  hi=_parse_bound(sm, fn_id, e.c, limit, bei.r1, limit, dynamic) else return none
@@ -142,8 +141,7 @@ _parse_bound(sm *Sema, fn_id, id, omitted, root_lid, limit uint, dynamic bool) ?
  if e.kind==EK_IDENT:
   if ei.rk==RK_CONST: return ScfgBound{val=ei.r1 is_var=false}
   if dynamic && ei.rk==RK_LOCAL:
-   f=sm.fns[fn_id]
-   vk=if ei.r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((ei.r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (ei.r1 & 0x00ffffff)
+   vk=local_root_key(sm,fn_id,ei.r1)
    return ScfgBound{val=vk is_var=true}
  none
 
@@ -166,15 +164,13 @@ pkg resolve_expr_split(sm *Sema, fn_id uint, st const *ScfgState, eid uint, dyna
  if e.kind==EK_SLICE && e.b==NO && e.c==NO && e.a<sm.ctx.exprs.len && sm.ctx.exprs[e.a].kind==EK_IDENT:
   cur=e.a; e=sm.ctx.exprs[cur]
  if e.kind==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_LOCAL:
-  f=sm.fns[fn_id]
-  lk=if sm.einfo[cur].r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((sm.einfo[cur].r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (sm.einfo[cur].r1 & 0x00ffffff)
+  lk=local_root_key(sm,fn_id,sm.einfo[cur].r1)
   if !dynamic: return none
   si=st.find_split(lk)
   return if si!=NO: st.splits[si] else: none
  // Sub-slice of an already-split local (`t = a[m..]` then `r = t[1..]`) stays inside `t`'s interval!
  if dynamic && e.kind==EK_SLICE && e.a<sm.ctx.exprs.len && sm.ctx.exprs[e.a].kind==EK_IDENT && e.a<sm.einfo.len && sm.einfo[e.a].rk==RK_LOCAL:
-  f=sm.fns[fn_id]
-  lk=if sm.einfo[e.a].r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((sm.einfo[e.a].r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (sm.einfo[e.a].r1 & 0x00ffffff)
+  lk=local_root_key(sm,fn_id,sm.einfo[e.a].r1)
   si=st.find_split(lk)
   if si!=NO: return st.splits[si]
  sp=extract_split(sm, fn_id, cur, dynamic) else return none

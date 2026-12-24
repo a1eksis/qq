@@ -20,7 +20,7 @@ pub(super) fn pure_value(c: &Checked, cfg: &Scfg, facts: &Facts, op: ScfgOp) -> 
 fn scalar_parameter(c: &Checked, cfg: &Scfg, old: &[Dep], key: u64) -> bool {
     if root_kind(key) != SC_ROOT_PARAM || key != root_only(key) { return false; }
     let slot = (key & 0x00ff_ffff) as usize;
-    let Some(ty) = slot.checked_sub(1).and_then(|i| c.fns[cfg.fn_id as usize].params.get(i)).map(|p| p.1) else { return false };
+    let Some(ty) = slot.checked_sub(1).and_then(|i| cfg.function(c)?.params.get(i)).map(|p| p.1) else { return false };
     let ty = match *c.types.get(ty) { Ty::Slice { inner, .. } => inner, _ => ty };
     if !matches!(c.types.get(ty), Ty::Ptr { inner, .. } if is_scalar_ty(c, *inner)) { return false; }
     if old.iter().any(|d| d.physical() && root_only(d.place) == key) { return false; }

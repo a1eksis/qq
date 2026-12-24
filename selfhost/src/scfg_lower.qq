@@ -169,11 +169,11 @@ _expr(w *LowerWalk, eid uint) uint uses alloc mem io:
    if !w.cfg.blocks[w.block].closed: expr_op(w,SC_TRUST,SC_TRUST_EXIT,eid,NO,NO,NO,0,0,0,0)
   EK_LAMBDA:
    if eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_CLOSURE:
-    cs=w.sm.einfo[eid].r3; cn=w.sm.einfo[eid].r4; f0=w.sm.fns[w.cfg.fn_id]
+    cs=w.sm.einfo[eid].r3; cn=w.sm.einfo[eid].r4; par_n=param_count(w.sm,w.cfg.fn_id)
     for ci..cn:
      cp=w.sm.caps[cs+ci]
      if !cp.is_self && cp.outer_cap==NO:
-      cp_p=if cp.outer_lid<f0.par_n: mk_root(w,SC_ROOT_PARAM,cp.outer_lid+1,0) else: mk_root(w,SC_ROOT_LOCAL,cp.outer_lid,0)
+      cp_p=if cp.outer_lid<par_n: mk_root(w,SC_ROOT_PARAM,cp.outer_lid+1,0) else: mk_root(w,SC_ROOT_LOCAL,cp.outer_lid,0)
       expr_op(w,SC_BORROW,3,eid,dst,cp_p,cp_p,0,0,0,1)
    expr_op(w,SC_ASSIGN,0,eid,dst,NO,NO,ex.a,ex.b,0,0)
   EK_FSTR:
@@ -205,9 +205,9 @@ _cleanup(w *LowerWalk, dm, lm uint, origin, file, line, col uint, skip_p uint=NO
 
 _return(w *LowerWalk, sid, eid, mode uint) uses alloc mem io:
  st=w.sm.ctx.stmts[sid]; v=if eid==NO: NO else: _expr(w,eid)
- if eid!=NO && view_target(w.sm,eid,w.sm.fns[w.cfg.fn_id].ret):
+ if eid!=NO && view_target(w.sm,eid,w.ret_ty):
   dst=mk_temp(w); src=bind_temp(w,eid,v); expr_op(w,SC_BORROW,0,eid,dst,v,src,0,0,0,1); v=dst
- skip_p=if eid!=NO && eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind==EK_IDENT && !view_target(w.sm,eid,w.sm.fns[w.cfg.fn_id].ret): lower_place(w,eid) else: NO
+ skip_p=if eid!=NO && eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind==EK_IDENT && !view_target(w.sm,eid,w.ret_ty): lower_place(w,eid) else: NO
  flush_temp_drops(w,st.file,st.line,st.col,v)
  _cleanup(w,0,0,NO,st.file,st.line,st.col,skip_p,false)
  stmt_op(w,SC_EXIT,SC_RETURN,sid,NO,v,NO,0,0,0,mode as byte)
@@ -405,18 +405,22 @@ _stmts(w *LowerWalk, s, n uint) uses alloc mem io:
 
 _leave_scope(w *LowerWalk, dm,lm uint) uses alloc mem io:
  if !w.cfg.blocks[w.block].closed:
-  fi=w.sm.fns[w.cfg.fn_id]; _cleanup(w,dm,lm,NO,fi.file,fi.line,fi.col)
+  sp=w.source; _cleanup(w,dm,lm,NO,sp.file,sp.line,sp.col)
  else:
   if w.defers.len>dm: w.defers.truncate(dm)
   if w.locals.len>lm: w.locals.truncate(lm)
+
+pkg lower_expr(w *LowerWalk, eid uint) uint uses alloc mem io: _expr(w,eid)
+
+pkg cleanup_scope(w *LowerWalk, skip_p uint=NO) uses alloc mem io:
+ sp=w.source; _cleanup(w,0,0,NO,sp.file,sp.line,sp.col,skip_p)
 
 lower_fn(sm *Sema, fid uint) Scfg uses alloc mem io:
  cfg=scfg_ir.new()
  if fid>=sm.fns.len { cfg.failed=true; return cfg }
  cfg.fn_id=fid; f=sm.fns[fid]
- src=if f.file<sm.ctx.files.len: sm.ctx.files[f.file].src else: ""
- w=LowerWalk{=sm cfg=&cfg lines=sigs.build_lines(src) block=0 next_temp=sm.ctx.exprs.len
-  defers=vec.new<DeferEntry>() loops=vec.new<LoopEntry>() locals=vec.new<LocalEntry>() generations=vec.new<uint>() temp_drops=vec.new<TempDrop>() in_helper=drop_plan.is_helper(sm, fid)}
+ use lines=sigs.build_lines(source_text(sm,f.file))
+ w=new_walk(sm,&cfg,f.ret,ScfgSpan{file=f.file line=f.line col=f.col},&lines,drop_plan.is_helper(sm,fid))
  for pi..f.par_n { pt=sm.fparams[f.par_s+pi].ty; if check_send_decl(sm, pt): record_op(&w,SC_CHECK_SEND,2,NO,f.file,f.line,f.col,0,NO,NO,NO,pt,0,0,0) }
  if check_send_decl(sm, f.ret): record_op(&w,SC_CHECK_SEND,2,NO,f.file,f.line,f.col,0,NO,NO,NO,f.ret,0,0,0)
  ret_v=NO

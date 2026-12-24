@@ -98,6 +98,8 @@ pub struct ScfgBlock {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Scfg {
     pub fn_id: u32,
+    pub global_id: u32,
+    pub is_global: bool,
     pub entry: u32,
     pub ops: Vec<ScfgOp>,
     pub blocks: Vec<ScfgBlock>,
@@ -111,6 +113,10 @@ pub struct Scfg {
 }
 
 impl Scfg {
+    pub fn function<'a>(&self, c: &'a super::Checked) -> Option<&'a super::FnSig> {
+        if self.is_global { None } else { c.fns.get(self.fn_id as usize) }
+    }
+
     pub fn new(fn_id: u32) -> Self {
         let mut cfg = Self { fn_id, entry: 0, ..Self::default() };
         cfg.blocks.push(ScfgBlock { id: 0, terminator_op: SC_NO, ..ScfgBlock::default() });

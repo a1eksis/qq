@@ -17,6 +17,8 @@ REPORT_KEYS = {
     "ok", "replay_ok", "digest", "groups", "fns_total", "fns_lowered", "fns_failed",
     "fns_solved", "fns_converged", "fns_widened", "blocks", "ops", "iterations",
     "elapsed_ms", "findings_count", "findings",
+    "globals_total", "globals_lowered", "globals_failed", "globals_solved",
+    "globals_converged", "globals_widened",
 }
 FINDING_KEYS = {"code", "fn_id", "primary", "origin", "invalidation", "msg"}
 CASES = {
@@ -320,6 +322,9 @@ def validate(report):
     assert set(report) == REPORT_KEYS, ("report keys", sorted(report))
     assert report["ok"] and report["replay_ok"], report
     assert report["fns_failed"] == 0, report
+    assert report["globals_failed"] == 0, report
+    assert report["globals_total"] == report["globals_lowered"] == report["globals_solved"], report
+    assert report["globals_solved"] == report["globals_converged"] + report["globals_widened"], report
     assert report["fns_total"] == report["fns_lowered"] == report["fns_solved"], report
     assert report["fns_solved"] == report["fns_converged"] + report["fns_widened"], report
     assert report["findings_count"] == len(report["findings"]), report

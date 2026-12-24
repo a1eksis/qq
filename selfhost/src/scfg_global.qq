@@ -1,0 +1,37 @@
+/// Global initializer lowering shares expression and cleanup operations with functions.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_lower_util.*; import scfg_lower.*; import sigs
+
+/// Reuse the source line index across initializers and deterministic replay.
+struct GlobalLines: file uint, lines sigs.LineIdx
+GlobalLines.close() uses alloc: lines.close()
+
+GlobalLines.lower_global(sm *Sema, gi uint) Scfg uses alloc mem io:
+ cfg=scfg_ir.new(); cfg.fn_id=NO; cfg.is_global=true; cfg.global_id=gi
+ if gi>=sm.globals.len { cfg.failed=true; return cfg }
+ g=sm.globals[gi]
+ if file!=g.file || lines.offs.len==0:
+  file=g.file
+  sigs.build_lines_into(source_text(sm,file),&lines)
+ w=new_walk(sm,&cfg,g.ty,ScfgSpan{file=g.file line=g.line col=g.col},&lines)
+ if check_send_decl(sm,g.ty): record_op(&w,SC_CHECK_SEND,2,NO,g.file,g.line,g.col,0,NO,NO,NO,g.ty,0,0,0)
+ if g.val!=NO:
+  value=lower_expr(&w,g.val)
+  if !cfg.blocks[w.block].closed && !cfg.failed:
+   moved=is_move_ty(sm,g.ty)
+   coerced=view_target(sm,g.val,g.ty)
+   if coerced:
+    dst=mk_temp(&w); source=bind_temp(&w,g.val,value)
+    expr_op(&w,SC_BORROW,0,g.val,dst,value,source,0,0,0,1); value=dst
+   source=if moved: source_place(&w,g.val,value) else: value
+   dst=mk_root(&w,SC_ROOT_GLOBAL,gi,0)
+   // The generated transfer consumes the coerced view, whose source can be a plain array.
+   if coerced:
+    ex=sm.ctx.exprs[g.val]
+    record_op(&w,SC_ASSIGN,0,NO,ex.file,ex.line,ex.col,ex.end,dst,source,dst,0,0,0,0)
+   else: expr_op(&w,if moved: SC_MOVE else: SC_ASSIGN,0,g.val,dst,source,dst,0,0,0,0)
+   if moved: remove_temp(&w.temp_drops,value)
+   flush_temp_drops(&w,g.file,g.line,g.col)
+   cleanup_scope(&w,if moved: source else: NO)
+ if !cfg.blocks[w.block].closed && !cfg.failed:
+  record_op(&w,SC_EXIT,SC_RETURN,NO,g.file,g.line,g.col,0,NO,NO,NO,NO,0,0,0)
+ w.close(); cfg

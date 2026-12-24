@@ -1,10 +1,11 @@
 /// Deterministic replay smoke gate and shadow Safety CFG solver runner.
 import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum_util.*; import scfg_sum.*
-import sigs; import std/vec; import std/str; import std/os; import std/io
+import scfg_global; import sigs; import std/vec; import std/str; import std/os; import std/io
 
 struct ScfgShadowReport:
  ok, replay_ok bool
  fns_total, fns_lowered, fns_failed, fns_solved, fns_converged, fns_widened uint
+ globals_total, globals_lowered, globals_failed, globals_solved, globals_converged, globals_widened uint
  blocks_total, ops_total, iters_total, elapsed_ns uint
  replay_digest uint
  group_digest, group_ops Vec<uint>
@@ -76,6 +77,26 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   for i..sr.diags.len:
    if rep.diags.len<256: rep.diags.push(sr.diags[i])
   sr.close(); a.close()
+ use sources=scfg_global.GlobalLines{}
+ for gi..sm.globals.len:
+  rep.globals_total++
+  a=sources.lower_global(sm,gi)
+  if a.failed:
+   rep.globals_failed++; rep.ok=false; a.close(); continue
+  b=sources.lower_global(sm,gi)
+  if b.failed || _digest(&a)!=_digest(&b) || a.blocks.len!=b.blocks.len:
+   rep.replay_ok=false; rep.ok=false
+  b.close()
+  rep.globals_lowered++
+  rep.blocks_total+=a.blocks.len
+  rep.ops_total+=a.ops.len
+  sr=solve_cfg(sm,&a,&sum)
+  rep.globals_solved++; rep.iters_total+=sr.iterations
+  if sr.converged: rep.globals_converged++
+  if sr.widened: rep.globals_widened++
+  for i..sr.diags.len:
+   if rep.diags.len<256: rep.diags.push(sr.diags[i])
+  sr.close(); a.close()
  if full_selfhost && (replay_checked==0 || seen[0]==0 || seen[1]==0 || seen[2]==0 || seen[3]==0):
   rep.replay_ok=false; rep.ok=false
  elif !full_selfhost && rep.fns_total>0 && replay_checked==0:
@@ -121,6 +142,12 @@ format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses al
  sb.push(",\"iterations\":"); sb.push_u64(rep.iters_total)
  sb.push(",\"elapsed_ms\":"); sb.push_u64(rep.elapsed_ns / 1000000)
  sb.push(",\"findings_count\":"); sb.push_u64(rep.diags.len)
+ sb.push(",\"globals_total\":"); sb.push_u64(rep.globals_total)
+ sb.push(",\"globals_lowered\":"); sb.push_u64(rep.globals_lowered)
+ sb.push(",\"globals_failed\":"); sb.push_u64(rep.globals_failed)
+ sb.push(",\"globals_solved\":"); sb.push_u64(rep.globals_solved)
+ sb.push(",\"globals_converged\":"); sb.push_u64(rep.globals_converged)
+ sb.push(",\"globals_widened\":"); sb.push_u64(rep.globals_widened)
  sb.push(",\"findings\":[")
  for i..rep.diags.len:
   if i>0: sb.push_byte(',')

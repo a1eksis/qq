@@ -1,4 +1,4 @@
-use super::{Facts, Scfg, lower_fn};
+use super::{Facts, Scfg, lower_fn, lower_global};
 use super::solve::{diag_code, diag_msg, solve_cfg, Diag};
 use super::summary::build_summaries;
 use crate::check::Checked;
@@ -12,6 +12,12 @@ pub(crate) struct Report {
     pub replay_ok: bool,
     pub digest: u64,
     pub fns_total: u32,
+    pub globals_total: u32,
+    pub globals_lowered: u32,
+    pub globals_failed: u32,
+    pub globals_solved: u32,
+    pub globals_converged: u32,
+    pub globals_widened: u32,
     pub fns_lowered: u32,
     pub fns_failed: u32,
     pub ops: u32,
@@ -137,6 +143,29 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
             seen[g] = true;
         }
     }
+    for gi in 0..c.globals.len() {
+        report.globals_total += 1;
+        let cfg = lower_global(c, sm, &facts, gi);
+        if cfg.failed {
+            report.globals_failed += 1;
+            report.ok = false;
+            continue;
+        }
+        let replay = lower_global(c, sm, &facts, gi);
+        if replay.failed || cfg_digest(&cfg) != cfg_digest(&replay) || cfg.blocks.len() != replay.blocks.len() {
+            report.ok = false;
+            report.replay_ok = false;
+        }
+        report.globals_lowered += 1;
+        report.ops += cfg.ops.len() as u32;
+        report.blocks += cfg.blocks.len() as u32;
+        let solved = solve_cfg(c, &cfg, &sums, &facts);
+        report.iterations += solved.iterations;
+        report.globals_solved += 1;
+        report.globals_converged += u32::from(solved.converged);
+        report.globals_widened += u32::from(solved.widened);
+        for d in solved.diags { if findings.len() < 256 { findings.push(d); } }
+    }
     if (full && seen.into_iter().any(|group| !group))
         || (!full && report.fns_total > 0 && report.fns_lowered == 0)
     {
@@ -167,6 +196,7 @@ impl Report {
         }
         out.push(']');
         let _ = write!(out, ",\"fns_total\":{},\"fns_lowered\":{},\"fns_failed\":{},\"fns_solved\":{},\"fns_converged\":{},\"fns_widened\":{},\"blocks\":{},\"ops\":{},\"iterations\":{},\"elapsed_ms\":{},\"findings_count\":{}", self.fns_total, self.fns_lowered, self.fns_failed, self.fns_solved, self.fns_converged, self.fns_widened, self.blocks, self.ops, self.iterations, self.elapsed_ms, self.findings.len());
+        let _ = write!(out, ",\"globals_total\":{},\"globals_lowered\":{},\"globals_failed\":{},\"globals_solved\":{},\"globals_converged\":{},\"globals_widened\":{}", self.globals_total, self.globals_lowered, self.globals_failed, self.globals_solved, self.globals_converged, self.globals_widened);
         out.push_str(",\"findings\":[");
         for (i, d) in self.findings.iter().enumerate() {
             if i > 0 { out.push(','); }

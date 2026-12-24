@@ -27,7 +27,8 @@ struct ScfgOp:
  flags byte
 struct ScfgBlock: id, op_count, terminator_op uint, closed bool
 struct Scfg:
- fn_id, entry, block_n uint
+ fn_id, global_id, entry, block_n uint
+ is_global bool
  ops Vec<ScfgOp>
  blocks Vec<ScfgBlock>
  places Vec<ScfgPlace>
@@ -141,11 +142,17 @@ pkg is_scalar_expr(sm *Sema, eid, ty uint) bool:
 pkg is_owns_ty(sm *Sema, ty uint) bool:
  ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty]&8)!=0
 
+pkg param_count(sm *Sema, fid uint) uint:
+ if fid<sm.fns.len: sm.fns[fid].par_n else: 0
+
 pkg local_root_kind(sm *Sema, fid, lid uint) byte:
- if lid<sm.fns[fid].par_n: SC_ROOT_PARAM else: SC_ROOT_LOCAL
+ if lid<param_count(sm,fid): SC_ROOT_PARAM else: SC_ROOT_LOCAL
 
 pkg local_root_id(sm *Sema, fid, lid uint) uint:
- if lid<sm.fns[fid].par_n: lid+1 else: lid
+ if lid<param_count(sm,fid): lid+1 else: lid
+
+pkg local_root_key(sm *Sema, fid, lid uint) uint:
+ ((local_root_kind(sm,fid,lid) as uint)<<56) | (local_root_id(sm,fid,lid) & 0x00ffffff)
 
 pkg is_recv_expr(sm *Sema, eid uint) bool:
  if eid==NO || eid>=sm.einfo.len: return false
@@ -164,8 +171,8 @@ Scfg.cover_stmt(kind uint) uses alloc:
  stmt_seen[kind]=1
 
 /// A materialized default argument can refer to the callee's source file.
-pkg span_offset(sm *Sema, fid uint, lines const *sigs.LineIdx, file, line, col uint) uint uses alloc:
+pkg span_offset(sm *Sema, source_file uint, lines const *sigs.LineIdx, file, line, col uint) uint uses alloc:
  if line==0 || col==0 || file>=sm.ctx.files.len: return 0
- if file==sm.fns[fid].file: return if line<=lines.offs.len: lines.offs[line-1]+col-1 else: 0
+ if file==source_file: return if line<=lines.offs.len: lines.offs[line-1]+col-1 else: 0
  use other=sigs.build_lines(sm.ctx.files[file].src)
  if line<=other.offs.len: other.offs[line-1]+col-1 else: 0

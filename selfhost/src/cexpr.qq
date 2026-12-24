@@ -386,7 +386,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   fi = fc.sm.field_idx(sid, ex.s)
   if fi != NO:
    fc.sm.einfo[id].rk = RK_FIELD; fc.sm.einfo[id].r1 = sid; fc.sm.einfo[id].r2 = fi; fc.sm.einfo[id].r3 = if fc.sm.is_ptr(bt): 1 else: 0
-   ft = fc.sm.sfields[fc.sm.structs[sid].f_s + fi].ty; safety_chk.check_std_ptr_field(fc, sid, ft)
+   ft = fc.sm.sfields[fc.sm.structs[sid].f_s + fi].ty; safety_chk.check_field_access(fc,sid,fi,ft,ex)
    if as_cal && fc.sm.tys[ft].kind==K_FNPTR: closure.note_callee(fc,id,closure.binding_init(fc,id))
    return ft
   fc.sm.mono_limit_hit = false
@@ -418,9 +418,8 @@ _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint, stmt bool) uint:
   for i..ex.c: _=check_expr(fc, fc.sm.ctx.lfields[ex.b + i].val, T_ERR)
   if fc.report && !scope && st!=T_ERR: suggest.literal_error(fc.sm,id,ex,st,ein==NO && ex.a==NO && before==fc.sm.ctx.errs)
   return T_ERR
- sid = fc.sm.tys[st].a
- safety_chk.check_foreign_struct_lit(fc, sid, ex)
- si = fc.sm.structs[sid]; n = ex.c; os = 0; seen = 0
+ sid=fc.sm.tys[st].a; safety_chk.check_foreign_struct_lit(fc,sid,ex)
+ si=fc.sm.structs[sid]; n=ex.c; os=0; seen=0
  for i..n:
   lf = fc.sm.ctx.lfields[ex.b + i]
   fi = if !lf.has_name: (if i < si.f_n: i else: NO) elif i < si.f_n && fc.sm.sfields[si.f_s + i].name == lf.name: i else: fc.sm.field_idx(sid, lf.name)
@@ -428,12 +427,13 @@ _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint, stmt bool) uint:
    os = fc.sm.tids.len; for j..n { fc.sm.tids.push(j) }
   if os != 0: fc.sm.tids[os + i] = fi
   if fc.report && fi != NO:
+   safety_chk.check_field_privacy(fc,sid,fi,ex.file,lf.line,lf.col)
    bit = 1 << (fi & 63)
    if (seen & bit) != 0:
     for j..i:
      if fc.sm.tids[os + j] == fi { err_code(fc.sm.ctx, "E108", ex.file, lf.line, lf.col, pool.join3(&fc.sm.ctx.sp, "duplicate struct field '", fc.sm.sfields[si.f_s + fi].name, "'")); break }
    seen |= bit
-  if fi == NO && fc.report: suggest.literal_field(fc, st, &ex, i)
+  elif fc.report: suggest.literal_field(fc, st, &ex, i)
   ft = if fi != NO: fc.sm.sfields[si.f_s + fi].ty else: T_ERR
   ccall.check_initializer(fc, lf.val, ft, ex.file, lf.line, lf.col)
  fc.sm.einfo[id].ord_s = os; fc.sm.einfo[id].ord_n = n

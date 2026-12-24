@@ -57,7 +57,7 @@ impl Checker<'_> {
         if let Some((s, _)) = self.types.source_record(bt) {
             if let Some(idx) = self.types.structs[s.0 as usize].field_index(name) {
                 let ft = self.types.structs[s.0 as usize].fields[idx].ty;
-                self.check_std_ptr_field(ctx, s, ft);
+                self.check_field_access(ctx, s, idx, ft, span);
                 if ctx.report { self.expr_res.insert(id, ExprRes::FieldAccess(s, idx)); }
                 return ft;
             }
@@ -129,6 +129,7 @@ impl Checker<'_> {
                 if let Some(k) = slot {
                     if used[k] { self.diags.error("E108", lf.key_span(span.file, fspan), format!("duplicate struct field '{}'", info.fields[k].name)); }
                     used[k] = true;
+                    self.check_field_privacy(ctx, sid, k, lf.key_span(span.file, fspan));
                 } else {
                     self.suggest_literal_field(ctx, lf.key_span(span.file, fspan), st, fields, i, fspan);
                 }
@@ -202,7 +203,21 @@ impl Checker<'_> {
         ty
     }
 
-    #[inline] pub(in crate::check) fn check_std_ptr_field(&self, ctx: &mut FnCtx, sid: StructId, fty: TyId) {
+    // Resolve the slot before checking visibility. Positional literals have no field name.
+    fn check_field_privacy(&mut self, ctx: &FnCtx, sid: StructId, idx: usize, span: Span) {
+        let si = &self.types.structs[sid.0 as usize];
+        if ctx.report && si.module != ctx.module && si.fields[idx].name.starts_with('_') && !si.name.starts_with("__tup$") {
+            self.privacy_error(si.module, &si.fields[idx].name.clone(), span);
+            // A shorthand key and its implicit read share a token.
+            if let [.., prev, last] = self.diags.items.as_slice()
+                && prev.span == span && prev.code == last.code && prev.msg == last.msg {
+                self.diags.items.pop();
+            }
+        }
+    }
+
+    pub(in crate::check) fn check_field_access(&mut self, ctx: &mut FnCtx, sid: StructId, idx: usize, fty: TyId, span: Span) {
+        self.check_field_privacy(ctx, sid, idx, span);
         let si = &self.types.structs[sid.0 as usize];
         if !si.name.starts_with("__tup$") && si.module != ctx.module && self.modules[si.module].is_std
             && (matches!(self.types.get(fty), Ty::Ptr { .. }) || crate::check::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), sid)
@@ -224,7 +239,7 @@ impl Checker<'_> {
     }
 
     #[inline]
-    pub(in crate::check) fn check_implicit_std_ptr(&self, ctx: &mut FnCtx, im: ImplicitField, fty: TyId) {
-        if let ImplicitField::WithField(_, sid, _) = im { self.check_std_ptr_field(ctx, sid, fty); }
+    pub(in crate::check) fn check_implicit_field(&mut self, ctx: &mut FnCtx, im: ImplicitField, fty: TyId, span: Span) {
+        if let ImplicitField::WithField(_, sid, i) = im { self.check_field_access(ctx, sid, i, fty, span); }
     }
 }

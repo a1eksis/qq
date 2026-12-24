@@ -1,6 +1,6 @@
 // Scope-aware spelling suggestions are offered for review, never applied by --fix.
 use super::collect::Checker;
-use super::fx::{FnCtx, NO_TY};
+use super::fx::{FnCtx, ImplicitField, NO_TY};
 use super::*;
 
 fn near(a: &str, b: &str) -> bool {
@@ -134,6 +134,15 @@ impl Checker<'_> {
             self.global_map[mi].keys().for_each(&mut add);
             self.consts[mi].keys().for_each(&mut add);
             self.const_array_map[mi].keys().for_each(&mut add);
+        }
+        // A private field in a nearer `with` can hide an otherwise visible spelling.
+        if module.is_none() && !choice.ambiguous && let Some(n) = choice.hit.as_deref()
+            && n.starts_with('_') && ctx.binding(n).is_none()
+            && let Some(im @ ImplicitField::WithField(_, sid, _)) = self.lookup_implicit_field(ctx, n)
+            && (!call || self.callable_field(self.implicit_field_ty(im)))
+        {
+            let info = &self.types.structs[sid.0 as usize];
+            if info.module != ctx.module && !info.name.starts_with("__tup$") { choice.hit = None; }
         }
         if module.is_none() && !call && name == "move" && choice.hit.is_none()
             && let Some(tail) = self.sm.files.get(span.file.0 as usize).and_then(|f| f.src.get(span.end as usize..))

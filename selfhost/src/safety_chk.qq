@@ -300,7 +300,24 @@ std_recv_mut_or_eff(sm *Sema, recv, ret, eff uint, ret_borrows bool) bool uses a
  rsid = sm.struct_of(sm.einfo[recv].ty)
  rsid != NO && is_foreign_std_no_empty(sm, NO, rsid)
 
-check_std_ptr_field(fc *chk.FnCtx, sid, fty uint):
+// Positional initializers and implicit fields share the resolved declaration.
+pkg check_field_privacy(fc *chk.FnCtx,sid,idx,file,ln,col uint) uses alloc mem io:
+ if !fc.report: return
+ sm=fc.sm; si=sm.structs[sid]
+ // Tuples and closure environments have no declaring module.
+ if si.module==fc.module || si.module==NO: return
+ name=sm.sfields[si.f_s+idx].name
+ if pool.is_priv(name):
+  msg=pool.join3(&sm.ctx.sp,"'",name,"' is private to module '")
+  msg=pool.join3(&sm.ctx.sp,msg,sm.ctx.mods[si.module].name,"'")
+  // A shorthand key and its implicit read share a token.
+  if sm.ctx.diags.len!=0:
+   d=&sm.ctx.diags[sm.ctx.diags.len-1]
+   if d.file==file && d.line==ln && d.col==col && d.code=="E113" && d.msg==msg: return
+  err_code(sm.ctx,"E113",file,ln,col,msg)
+
+pkg check_field_access(fc *chk.FnCtx,sid,idx,fty uint,ex Expr) uses alloc mem io:
+ check_field_privacy(fc,sid,idx,ex.file,ex.line,ex.col)
  sm = fc.sm
  if sid >= sm.structs.len || (!sm.is_ptr(fty) && !safety_flags.is_uninit_struct(sm, sid) && !safety_flags.is_interior_mut_struct(sm, sid)): return
  smod = sm.structs[sid].module
@@ -344,7 +361,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
    if wi != NO:
     wv = fc.withs[wi]; fi = fc.sm.field_idx(wv.sid, te.s)
     tt = fc.sm.sfields[fc.sm.structs[wv.sid].f_s + fi].ty
-    check_std_ptr_field(fc, wv.sid, tt)
+    check_field_access(fc,wv.sid,fi,tt,te)
     if is_foreign_std_invariant(fc.sm, fc.module, wv.sid): _std_write(fc,wv.sid,st.a,st.b,st.c)
     fc.sm.einfo[st.a].rk = RK_WITH_FIELD; fc.sm.einfo[st.a].r1 = wv.lid
     fc.sm.einfo[st.a].r2 = fi; fc.sm.einfo[st.a].r3 = if wv.is_ptr: 1 else: 0

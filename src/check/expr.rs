@@ -381,7 +381,7 @@ impl Checker<'_> {
         if let Some((ci, t, is_s)) = ctx.lookup_capture(name) { if ctx.report { self.expr_res.insert(id, ExprRes::Capture(ci, is_s)); } return t; }
         if let Some(im) = self.lookup_implicit_field(ctx, name) {
             let t = self.implicit_field_ty(im);
-            self.check_implicit_std_ptr(ctx, im, t);
+            self.check_implicit_field(ctx, im, t, span);
             if ctx.report { self.expr_res.insert(id, self.implicit_to_res(ctx, im)); }
             return t;
         }

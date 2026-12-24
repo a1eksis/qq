@@ -341,7 +341,7 @@ impl Checker<'_> {
                 Some(t)
             } else if let Some(im) = self.lookup_implicit_field(ctx, name) {
                 let t = self.implicit_field_ty(im);
-                self.check_implicit_std_ptr(ctx, im, t);
+                self.check_implicit_field(ctx, im, t, arena.get_expr(target).1);
                 if ctx.report { self.expr_res.insert(target, self.implicit_to_res(ctx, im)); }
                 Some(t)
             } else if let Some(&gid) = self.global_map[ctx.module].get(name) {

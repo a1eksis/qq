@@ -400,7 +400,7 @@ fn emit_sha256_helper(s: &mut String) {
          s0=Q_R(a,2)^Q_R(a,13)^Q_R(a,22),t2=s0+((a&bb)^(a&c)^(bb&c));hh=g;g=f;f=e;e=d+t1;d=c;c=bb;bb=a;a=t1+t2;}\n\
          #undef Q_R\n\
          h[0]+=a;h[1]+=bb;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;memcpy(sp,h,32);}\n\
-         #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(QQ_SHA256_SCALAR)\n\
+         #ifdef QQ_X64_SHANI\n\
          static int _qq_shani_st=0;\n\
          QQ_COLD static int _qq_shani_probe(void){uint32_t a,b,c,d;int ok=1;\
          __asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(0),\"c\"(0));\

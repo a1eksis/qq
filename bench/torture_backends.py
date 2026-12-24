@@ -958,7 +958,10 @@ tail_sum(n uint, acc uint) uint:
  if n == 0: return acc
  tail_sum(n - 1, acc + n)
 main() uses io:
- print_u(tail_sum(2000, 0))
+ n = 4096
+ total = tail_sum(n, 0)
+ assert(total == n * (n + 1) / 2)
+ print_u(total)
 ''',
     "compat_cold_ptr_field": r'''
 enum S: start, empty, more

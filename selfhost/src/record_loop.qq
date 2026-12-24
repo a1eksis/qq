@@ -1,20 +1,25 @@
-/// Pure 32-bit lane arithmetic for an indexed collection loop that writes one packed record per item.
-/// Backends prove that the slices and broadcast operands are stable and retain the scalar tail.
+/// Pure 32-bit arithmetic on packed records, with one output per item and independent field updates.
+/// Backends prove that the source and broadcast operands stay stable across all stores.
 import ast.*; import tys.*
 
 pkg const INPUT = 0
 pkg const LITERAL = 1
 pkg const MEMBER = 2
 pkg const UNIFORM = 3
-pkg const MIN = 4
-pkg const MAX = 5
+pkg const PATTERN = 4
+pkg const FACTOR = 5
+pkg const MIN = 6
+pkg const MAX = 7
+pkg const COMPARE = 18
 pkg const STEP_LIMIT = 96
 
-// Arithmetic uses BO_* tags. For shifts y is an immediate. A member reads a fixed byte offset y from pointer x.
+// Arithmetic uses BO_* tags, comparisons use COMPARE + BO_*. Shifts store the immediate in y.
 pkg struct Step: op, x, y, ty uint
 pkg struct Plan:
  item, iv, dst, inputs, outputs, src_ty, dst_ty, n uint
  out uint[4]
+ folds uint
+ reduce Fold[6]
  code Step[STEP_LIMIT]
 
 struct _Scope:
@@ -36,9 +41,9 @@ _packed(sm *Sema, ty uint) (uint, uint):
  (rec.f_n,elem)
 
 _push(p *Plan, op, x, y, ty uint) uint:
- if op == LITERAL:
+ if op in LITERAL,FACTOR:
   for i in p.inputs+1..p.n+1:
-   if p.code[i].op == LITERAL && p.code[i].x == x: return i
+   if p.code[i].op == op && p.code[i].x == x: return i
  if p.n+1 == p.code.len: return 0
  p.n++
  p.code[p.n] = Step{=op =x =y =ty}
@@ -55,6 +60,10 @@ _offset(sm *Sema, t ExprInfo) uint: sm.sfields[sm.structs[t.r1].f_s+t.r2].off
 _field(sm *Sema, p *Plan, s const *_Scope, id uint) uint:
  e = sm.ctx.exprs[id]; t = sm.einfo[id]
  a = e.a; b = sm.einfo[a]
+ if !s.inner && t.r3 == 0 && b.rk == RK_FIELD && b.r3 == 1:
+  root = sm.ctx.exprs[a].a; r = sm.einfo[root]
+  if sm.ctx.exprs[root].kind != EK_IDENT || r.rk != RK_LOCAL || r.r1 == p.item || r.r1 == p.iv: return 0
+  return _push(p,MEMBER,root,_offset(sm,b)+_offset(sm,t),t.ty)
  if sm.ctx.exprs[a].kind != EK_IDENT || b.rk != RK_LOCAL: return 0
  off = _offset(sm,t)
  if s.inner:
@@ -77,7 +86,8 @@ _call(sm *Sema, p *Plan, caller *_Scope, id, depth uint, tail bool) uint uses me
  if fid == NO || e.ival > 4: return 0
  f = sm.fns[fid]
  if f.par_n != e.ival || f.recv != NO || f.cap_n != 0 || f.body_n < 1 || f.body_n > 10 || f.fallible || f.ret_lid != NO: return 0
- if f.inf_eff != 0 || f.decl_eff != 0 || f.req_n != 0 || f.ens_n != 0 || f.has_trust || drop_plan.fn_has_drops(sm,fid): return 0
+ // Every division is separately proved to have a nonzero constant divisor.
+ if (f.inf_eff & ~EFF_DIV) != 0 || f.decl_eff != 0 || f.req_n != 0 || f.ens_n != 0 || f.has_trust || drop_plan.fn_has_drops(sm,fid): return 0
  inner = _Scope{n=f.par_n inner=true}
  for i..inner.arg.len: inner.arg[i] = NO
  for i..f.par_n:
@@ -100,6 +110,28 @@ _call(sm *Sema, p *Plan, caller *_Scope, id, depth uint, tail bool) uint uses me
  if !(ret.kind in SK_EXPR,SK_RETURN) || ret.a == NO || sm.einfo[ret.a].ty != f.ret: return 0
  _expr(sm,p,&inner,ret.a,depth+1,tail)
 
+// Each group reads the same contiguous row of a constant power-of-two table.
+_pattern(sm *Sema, p *Plan, s const *_Scope, e Expr, ty uint) uint:
+ if s.inner || e.flag || !(ty in T_U32,T_I32): return 0
+ arr = sm.einfo[e.a]; idx = sm.ctx.exprs[e.b]
+ if arr.rk != RK_CONST_ARR || sm.ctx.exprs[e.a].kind != EK_IDENT || sm.tys[arr.ty].kind != K_ARRAY: return 0
+ n = sm.tys[arr.ty].b; row = NO
+ if n < 4 || (n & (n-1)) != 0 || idx.kind != EK_BINARY: return 0
+ if idx.a == BO_ADD:
+  stride = sm.ctx.exprs[idx.b]
+  if stride.kind != EK_BINARY || stride.a != BO_MUL || sm.einfo[idx.b].ty != T_U64: return 0
+  size = bk_util.const_u64(sm,stride.c); sel = sm.ctx.exprs[stride.b]
+  if !size.ok || size.v != 4 || sel.kind != EK_BINARY || sel.a != BO_AND: return 0
+  mask = bk_util.const_u64(sm,sel.c); b = sm.einfo[sel.b]
+  if !mask.ok || mask.v != n/4-1 || b.ty != T_U64 || b.rk != RK_LOCAL || sm.ctx.exprs[sel.b].kind != EK_IDENT: return 0
+  if b.r1 == p.iv || b.r1 == p.item || _find(s,b.r1) < s.n: return 0
+  if n > 4: row = b.r1
+  idx = sm.ctx.exprs[idx.c]
+ if idx.kind != EK_BINARY || idx.a != BO_AND || !bk_util.is_local(sm,idx.b,p.iv): return 0
+ mask = bk_util.const_u64(sm,idx.c)
+ if !mask.ok || mask.v != 3: return 0
+ _push(p,PATTERN,e.a,row,ty)
+
 _expr(sm *Sema, p *Plan, s *_Scope, id, depth uint, tail bool) uint uses mem:
  if depth >= 16 || drop_plan.has_temp(sm,id) || drop_plan.expr_acts(sm,id).1 != 0: return 0
  e = sm.ctx.exprs[id]; t = sm.einfo[id]; ty = t.ty
@@ -113,6 +145,15 @@ _expr(sm *Sema, p *Plan, s *_Scope, id, depth uint, tail bool) uint uses mem:
   if s.inner || t.r1 == p.iv: return 0
   return _push(p,UNIFORM,id,0,ty)
  if e.kind == EK_FIELD && t.rk == RK_FIELD: return _field(sm,p,s,id)
+ if e.kind == EK_INDEX: return _pattern(sm,p,s,e,ty)
+ if e.kind == EK_CAST && (ty in T_I32,T_U32) && sm.einfo[e.b].ty == T_BOOL:
+  cmp = sm.ctx.exprs[e.b]
+  if cmp.kind != EK_BINARY || !is_cmp(cmp.a): return 0
+  ct = sm.unify(sm.einfo[cmp.b].ty,sm.einfo[cmp.c].ty)
+  if !(ct in T_I32,T_U32): return 0
+  x = _expr(sm,p,s,cmp.b,depth+1,false); y = _expr(sm,p,s,cmp.c,depth+1,false)
+  if x == 0 || y == 0: return 0
+  return _push(p,COMPARE+cmp.a,x,y,ct)
  if e.kind == EK_CAST:
   if !(ty in T_I32,T_U32) && !(tail && ty == p.dst_ty): return 0
   return _expr(sm,p,s,e.b,depth+1,false)
@@ -124,9 +165,17 @@ _expr(sm *Sema, p *Plan, s *_Scope, id, depth uint, tail bool) uint uses mem:
   x = _expr(sm,p,s,e.b,depth+1,false); z = _push(p,LITERAL,0,0,ty)
   if x == 0 || z == 0: return 0
   return _push(p,BO_SUB,z,x,ty)
- if e.kind != EK_BINARY || !(e.a in BO_ADD,BO_SUB,BO_MUL,BO_AND,BO_OR,BO_XOR,BO_SHL,BO_SHR): return 0
+ if e.kind != EK_BINARY || !(e.a in BO_ADD,BO_SUB,BO_MUL,BO_AND,BO_OR,BO_XOR,BO_SHL,BO_SHR,BO_DIV): return 0
  x = _expr(sm,p,s,e.b,depth+1,false)
  if x == 0: return 0
+ if e.a == BO_DIV:
+  d = bk_util.const_u64(sm,e.c)
+  if ty != T_U32 || p.outputs != 1 || !d.ok || d.v == 0 || d.v > 0xffffffff: return 0
+  if d.v == 1: return x
+  if (d.v&(d.v-1)) == 0: return _push(p,BO_SHR,x,ctz(d.v),ty)
+  factor = _push(p,FACTOR,d.v,0,ty)
+  if factor == 0: return 0
+  return _push(p,BO_DIV,x,factor,ty)
  if e.a in BO_SHL,BO_SHR:
   k = bk_util.const_u64(sm,e.c)
   if !k.ok || k.v >= 32: return 0
@@ -153,6 +202,16 @@ _body(sm *Sema, p *Plan, s *_Scope, start, n uint) bool uses mem:
   if st.kind == SK_DECL || (info.is_new && st.b == AO_SET):
    if s.n == s.lid.len || info.var_id == NO || info.var_ty != sm.einfo[init].ty || !(info.var_ty in T_I32,T_U32): return false
    s.lid[s.n] = info.var_id; s.val[s.n] = x; s.n++
+  elif !s.inner && p.outputs == 1 && sm.ctx.exprs[st.a].kind == EK_FIELD:
+   if !(st.b in AO_ADD,AO_MIN,AO_MAX) || p.folds == p.reduce.len: return false
+   a = sm.einfo[st.a]; id = sm.ctx.exprs[st.a].a; base = sm.einfo[id]
+   if a.rk != RK_FIELD || a.r3 != 0 || !(a.ty in T_U32,T_I32) || sm.einfo[init].ty != a.ty: return false
+   if sm.ctx.exprs[id].kind != EK_IDENT || base.rk != RK_LOCAL || base.r1 == p.item: return false
+   off = _offset(sm,a)
+   for j..p.folds:
+    if p.reduce[j].lid == base.r1 && p.reduce[j].off == off: return false
+   op = if st.b == AO_MIN: MIN elif st.b == AO_MAX: MAX else: BO_ADD
+   p.reduce[p.folds] = Fold{base.r1,off,op,x,a.ty}; p.folds++
   else:
    a = sm.einfo[st.a]; j = _find(s,a.r1)
    if sm.ctx.exprs[st.a].kind != EK_IDENT || a.rk != RK_LOCAL || j == s.n || !(a.ty in T_I32,T_U32): return false
@@ -165,20 +224,31 @@ _body(sm *Sema, p *Plan, s *_Scope, start, n uint) bool uses mem:
 
 pkg parse(sm *Sema, st Stmt, si StmtInfo, p *Plan) bool uses mem:
  if !st.flag || st.b != NO || st.f != 0 || st.d == 0 || st.d > 17: return false
- sid = sm.ctx.ids[st.c+st.d-1]; last = sm.ctx.stmts[sid]
+ pos = 0
+ while pos < st.d:
+  a = sm.ctx.stmts[sm.ctx.ids[st.c+pos]]
+  if a.kind == SK_ASSIGN && a.b == AO_SET && sm.ctx.exprs[a.a].kind == EK_INDEX: break
+  pos++
+ if pos == st.d: return false
+ sid = sm.ctx.ids[st.c+pos]; last = sm.ctx.stmts[sid]
  if last.kind != SK_ASSIGN || last.b != AO_SET || sm.sinfo[sid].is_new || drop_plan.stmt_acts(sm,sid).1 != 0 || drop_plan.rep_act(sm,sid,0).cfid != NO: return false
  if drop_plan.has_temp(sm,last.c) || drop_plan.expr_acts(sm,last.c).1 != 0: return false
  e = sm.ctx.exprs[last.a]; dst = sm.einfo[last.a]; rhs = sm.ctx.exprs[last.c]; t = sm.einfo[last.c]
- if e.kind != EK_INDEX || e.flag || !bk_util.is_local(sm,e.b,si.var2_id) || rhs.kind != EK_STRUCT || dst.ty != t.ty: return false
+ if e.flag || !bk_util.is_local(sm,e.b,si.var2_id) || dst.ty != t.ty: return false
  base = sm.einfo[e.a]
  if sm.ctx.exprs[e.a].kind != EK_IDENT || base.rk != RK_LOCAL || sm.tys[base.ty].kind != K_SLICE: return false
  ni,src = _packed(sm,si.var_ty); no,to = _packed(sm,dst.ty)
- if ni == 0 || no == 0 || no != rhs.c || src in T_I8,T_U8: return false
+ if ni == 0 || src in T_I8,T_U8: return false
+ if dst.ty in T_I16,T_U16,T_I32,T_U32 { no = 1; to = dst.ty }
+ elif no == 0 || rhs.kind != EK_STRUCT || no != rhs.c || pos+1 != st.d: return false
  p.item = si.var_id; p.iv = si.var2_id; p.dst = base.r1
  p.inputs = ni; p.outputs = no; p.src_ty = src; p.dst_ty = to
  for i..ni: _ = _push(p,INPUT,i,0,src)
  local _Scope
- if !_body(sm,p,&local,st.c,st.d-1): return false
+ if !_body(sm,p,&local,st.c,pos): return false
+ if no == 1:
+  value = _expr(sm,p,&local,last.c,0,true); p.out[0] = value
+  return value != 0 && _body(sm,p,&local,st.c+pos+1,st.d-pos-1)
  for j..no:
   f = sm.tids[t.ord_s+j]
   if f >= no || p.out[f] != 0: return false
@@ -189,8 +259,8 @@ pkg parse(sm *Sema, st Stmt, si StmtInfo, p *Plan) bool uses mem:
   p.out[f] = val
  true
 
-// Each field accumulates independently. Re-reading a partial block is valid for min and max.
-pkg struct Fold: lid, off, op, lane uint
+// Sums wrap at the field width. Only min and max tolerate repeated terms.
+pkg struct Fold: lid, off, op, lane, ty uint
 pkg struct Extrema: ty, fields uint, updates Fold[8]
 
 pkg extrema(sm *Sema, st Stmt, si StmtInfo, p *Extrema) bool uses mem:
@@ -209,5 +279,5 @@ pkg extrema(sm *Sema, st Stmt, si StmtInfo, p *Extrema) bool uses mem:
   off = _offset(sm,a)
   for j..i:
    if p.updates[j].lid == base.r1 && p.updates[j].off == off: return false
-  p.updates[i] = Fold{base.r1,off,if s.b == AO_MIN: MIN else: MAX,b.r2}
+  p.updates[i] = Fold{base.r1,off,if s.b == AO_MIN: MIN else: MAX,b.r2,ty}
  true

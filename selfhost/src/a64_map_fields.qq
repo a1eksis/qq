@@ -1,29 +1,56 @@
-/// Four-record NEON prefixes. V0–V3 stage contiguous results and V8–V15 stay untouched.
+/// Four-record NEON maps. Scalar stores free V0–V1 for products and V2–V7 for reductions.
 import a64_asm.*; import a64_gen.*; import ast.*; import record_loop.*; import tys.*
 
 _SCRATCH = 0xffff00f0
 
 struct _Regs:
  v, last uint[STEP_LIMIT]
- half_lane bool[STEP_LIMIT]
+ half_lane, rounded bool[STEP_LIMIT]
  fixed, n uint
  ptr, size uint[4]
+ off uint[6]
+
+// URSHR includes the carry bit. Fuse a rounding bias only when the qq addition cannot wrap.
+_rounding(p const *Plan, r *_Regs, uses_n []byte):
+ hi uint[STEP_LIMIT]
+ for i in 1..p.n+1:
+  e = p.code[i]
+  hi[i] = 0xffffffff
+  if e.op == LITERAL: hi[i] = e.x
+  elif e.ty == T_U16: hi[i] = 65535
+  elif e.ty == T_U8: hi[i] = 255
+  elif e.ty == T_U32:
+   if e.op == BO_SUB && p.code[e.x].op == LITERAL && hi[e.x] >= hi[e.y]: hi[i] = hi[e.x]
+   elif e.op == BO_MUL: hi[i] min= hi[e.x]*hi[e.y]
+   elif e.op == BO_SHR: hi[i] = hi[e.x] >> e.y
+   elif e.op == BO_ADD && i < p.n:
+    sum = hi[e.x]+hi[e.y]; hi[i] min= sum
+    if sum > 0xffffffff || uses_n[i] != 1: continue
+    next = p.code[i+1]; b = p.code[e.y]
+    if next.op == BO_SHR && next.ty == T_U32 && next.x == i && b.op == LITERAL && b.x == (1 << (next.y-1)):
+     r.rounded[i] = true
+     uses_n[e.y]--
+     if uses_n[e.y] == 0: r.last[e.y] = 0
 
 // Keep reused values through their last read. Spare registers cache broadcasts between iterations.
 _allocate(p const *Plan, r *_Regs) bool:
  uses_n byte[STEP_LIMIT]
  for i in p.inputs+1..p.n+1:
   e = p.code[i]
-  if e.op <= UNIFORM: continue
+  if e.op < MIN: continue
   uses_n[e.x]++
   r.last[e.x] = i
   if !(e.op in BO_SHL,BO_SHR) { r.last[e.y] = i; uses_n[e.y]++ }
  for j..p.outputs { r.last[p.out[j]] = p.n+1; uses_n[p.out[j]]++ }
- free = _SCRATCH
- seen = 0
+ for j..p.folds { k = p.reduce[j].lane; r.last[k] = p.n+1; uses_n[k]++ }
+ _rounding(p,r,uses_n[..])
+ pool = _SCRATCH & (~0 << (2+p.folds))
+ free = pool
+ seen = 0; shared = 0
  for i in 1..p.n+1:
   e = p.code[i]
-  if e.op > UNIFORM:
+  if e.op == LITERAL && r.last[i] == 0: continue
+  if e.op >= MIN:
    if (e.op in BO_SUB,BO_ADD,BO_MUL) && uses_n[e.x] == 1 && uses_n[e.y] == 1:
     x = p.code[e.x]; y = p.code[e.y]
     if (x.op == INPUT || y.op == INPUT) && x.ty == y.ty && (x.ty in T_U16,T_I16) && x.op != LITERAL && y.op != LITERAL:
@@ -32,18 +59,19 @@ _allocate(p const *Plan, r *_Regs) bool:
    if !(e.op in BO_SHL,BO_SHR) && r.last[e.y] == i: free |= 1 << r.v[e.y]
   if free == 0: return false
   v = if i <= p.inputs: 15+i else: ctz(free)
-  r.v[i] = v; seen |= 1 << v
+  r.v[i] = v; shared |= seen & (1 << v); seen |= 1 << v
   if r.last[i] != 0: free &= ~(1 << v)
- if p.dst_ty in T_I32,T_U32:
+ if p.outputs > 1 && (p.dst_ty in T_I32,T_U32):
   for j..p.outputs:
    i = p.out[j]
-   if p.code[i].op > UNIFORM && r.v[i] >= 4: r.v[i] = j
- spare = _SCRATCH & ~seen
+   if p.code[i].op >= MIN && r.v[i] >= 4: r.v[i] = j
+ spare = pool & ~seen
  for pass..2:
   for i in p.inputs+1..p.n+1:
-   if spare == 0: return true
    op = p.code[i].op
-   if op > UNIFORM || (op == LITERAL) != (pass == 1): continue
+   if op >= MIN || r.last[i] == 0 || (op == LITERAL) != (pass == 1): continue
+   if (shared & (1 << r.v[i])) == 0 { r.fixed |= 1 << r.v[i]; continue }
+   if spare == 0: continue
    v = ctz(spare); r.v[i] = v; r.fixed |= 1 << v; spare &= spare-1
  true
 
@@ -55,14 +83,27 @@ _guard(r *_Regs, ptr, size uint) bool:
  r.ptr[r.n] = ptr; r.size[r.n] = size; r.n++
  true
 
+_offset(g *AGen, f Fold, shift uint) uint:
+ l = f.lid
+ if is_ptr_param(g,l) || is_sp_param(g,l) || is_sroa_loc(g,l) || g.loc_off[l] == 0 || (g.loc_nopin[l] & 2) != 0: return NO
+ off = g.loc_off[l]+f.off
+ if off >= (4096 << shift) || (off & ((1<<shift)-1)) != 0: return NO
+ off
+
 _stable(g *AGen, p const *Plan, r *_Regs) bool:
  sm = g.sm
+ for j..p.folds:
+  r.off[j] = _offset(g,p.reduce[j],2)
+  if r.off[j] == NO: return false
  for i in p.inputs+1..p.n+1:
   e = p.code[i]
+  if e.op == PATTERN && e.y != NO && (g.loc_nopin[e.y] & 2) != 0: return false
   if !(e.op in UNIFORM,MEMBER): continue
   base = if sm.ctx.exprs[e.x].kind == EK_FIELD: sm.ctx.exprs[e.x].a else: e.x
   b = sm.einfo[base]; lid = b.r1
   if b.rk != RK_LOCAL || (g.loc_nopin[lid] & 2) != 0: return false
+  for j..p.folds:
+   if p.reduce[j].lid == lid: return false
   if e.op == MEMBER:
    ty = sm.tys[b.ty]; sz = sm.ty_size(e.ty)
    if ty.kind != K_PTR || e.y % sz != 0 || e.y+sz > sm.ty_size(ty.a) || !_guard(r,lid,sm.ty_size(ty.a)): return false
@@ -73,11 +114,22 @@ _stable(g *AGen, p const *Plan, r *_Regs) bool:
 
 _splat(g *AGen, e Step, dst uint, narrow bool) uses alloc:
  if e.op == LITERAL { a64_map.splat_imm(&g.a,dst,e.x,32); return }
+ if e.op == FACTOR { m,_,_ = a64_map.reciprocal(e.x,32,false); a64_map.splat_imm(&g.a,dst,m,32); return }
+ if e.op == PATTERN:
+  arr = g.sm.einfo[e.x]
+  if e.y != NO:
+   ld_loc(g,17,e.y,T_U64)
+   g.a.and_imm(17,17,1,0,ctz(g.sm.tys[arr.ty].b)-3)
+  a64_rt.emit_ro_addr(&g.a,16,g.ca_off[arr.r1])
+  if e.y != NO: g.a.add_lsl(16,16,17,4)
+  g.a.emit(0x3dc00000|(16<<5)|dst)
+  return
  reg = 17
  if e.op == MEMBER:
   b = g.sm.einfo[e.x]
-  ld_loc(g,16,b.r1,b.ty)
-  g.a.ldr_uoff(17,16,g.sm.ty_size(e.ty),e.y)
+  base = g.loc_reg[b.r1]
+  if base == 0 { base = 16; ld_loc(g,base,b.r1,b.ty) }
+  g.a.ldr_uoff(17,base,g.sm.ty_size(e.ty),e.y)
   if e.ty == T_I16: g.a.sxth(17,17)
   if e.ty == T_I8: g.a.sxtb(17,17)
  else:
@@ -96,10 +148,14 @@ _block(g *AGen, p const *Plan, r const *_Regs, high bool) uses alloc:
  for i in p.inputs+1..p.n+1:
   if i == skip: continue
   e = p.code[i]; dst = r.v[i]
-  if e.op <= UNIFORM:
-   if (r.fixed & (1<<dst)) == 0: _splat(g,e,dst,r.half_lane[i])
+  if e.op < MIN:
+   if r.last[i] != 0 && (r.fixed & (1<<dst)) == 0: _splat(g,e,dst,r.half_lane[i])
    continue
   x = r.v[e.x]; u = if e.ty == T_I32: 0 else: 0x20000000
+  if r.rounded[i]:
+   skip = i+1
+   g.a.emit(0x6f002400|((64-p.code[skip].y)<<16)|(x<<5)|r.v[skip])
+   continue
   if r.half_lane[e.x]:
    op = if e.op == BO_SUB: 0x0e602000 elif e.op == BO_ADD: 0x0e600000 else: 0x0e60c000
    g.a.rrr(if p.src_ty == T_U16: op|0x20000000 else: op,dst,x,r.v[e.y])
@@ -109,16 +165,54 @@ _block(g *AGen, p const *Plan, r const *_Regs, high bool) uses alloc:
    if (next.op in BO_ADD,BO_SUB) && next.y == i && next.x != i && v == r.v[next.x]:
     g.a.rrr(if next.op == BO_ADD: 0x4ea09400 else: 0x6ea09400,v,x,r.v[e.y])
     skip = i+1; continue
-  if e.op == BO_SHR: g.a.emit(0x4f000400|u|((64-e.y)<<16)|(x<<5)|dst)
+  if e.op == BO_DIV:
+   _,k,carry = a64_map.reciprocal(p.code[e.y].x,32,false)
+   a64_map.mul_high(&g.a,0,x,r.v[e.y],0,0x20000000)
+   if carry: g.a.rrr(0x6ea00400,0,0,x)
+   g.a.emit(0x6f000400|((64-k)<<16)|dst)
+  elif e.op > COMPARE: a64_map.compare_lanes(&g.a,e.op-COMPARE,dst,x,r.v[e.y],32,0,u)
+  elif e.op == BO_SHR: g.a.emit(0x4f000400|u|((64-e.y)<<16)|(x<<5)|dst)
   elif e.op == BO_SHL: g.a.emit(0x4f005400|((32+e.y)<<16)|(x<<5)|dst)
   else: a64_map.lane_op(&g.a,e.op,dst,x,r.v[e.y],0,u)
  size = g.sm.ty_size(p.dst_ty)
+ if p.outputs == 1:
+  for j..p.folds:
+   f = p.reduce[j]; s = r.v[f.lane]
+   a64_map.lane_op(&g.a,f.op,2+j,2+j,s,0,if f.ty == T_I32: 0 else: 0x20000000)
+  return
  for k..p.outputs:
   v = r.v[p.out[k]]
   if size == 4 { if k != v: g.a.rrr(0x4ea01c00,k,v,v) }
   else:
    g.a.fp1(if high: 0x4e612800 else: 0x0e612800,k,v)
    if high: g.a.fp1(0x0e212800,k,k)
+
+// Replay a whole final block ending at the slice boundary. X14 is minus the overlap.
+// Drop the repeated terms from the previous sums. Repeated extrema and stores are idempotent.
+_overhang(a *Asm, p const *Plan, r const *_Regs, src, dst, count, top, ir, er uint) uses alloc:
+ // A single item is cheaper in the scalar tail. After replay X14 is below -count.
+ a.adds_imm(31,14,count-1); a.cset(16,CC_EQ); a.sub(ir,er,16); done = a.reserve()
+ mask = false
+ for j..p.folds:
+  f = p.reduce[j]
+  if f.op != BO_ADD: continue
+  if !mask:
+   // Shift in one zero per new item, leaving ones on the duplicated high lanes.
+   a64_map.splat_imm(a,0,255,8); a.movi_16b_0(1)
+   a.tbz(14,0,2); a.rrr(0x6e006000,0,1,0)
+   a.tbz(14,1,2); a.rrr(0x6e004000,0,1,0)
+   mask = true
+  a.rrr(0x4e201c00,1,0,r.v[f.lane])
+  a.rrr(0x6ea08400,2+j,2+j,1)
+ for i in p.inputs+1..p.n+1:
+  if p.code[i].op != PATTERN: continue
+  v = r.v[i]
+  a.tbz(14,0,2); a.rrr(0x6e002000,v,v,v)
+  a.tbz(14,1,2); a.rrr(0x6e004000,v,v,v)
+ a.movz(16,src,0); a.madd(9,14,16,9)
+ a.movz(16,dst,0); a.madd(10,14,16,10)
+ a.b((top as int)-(a.pos() as int))
+ a.patch_cc_here(done,CC_LE)
 
 // Intervals intersect iff (source - destination) lies in [1-source_bytes, destination_bytes-1].
 _overlap(a *Asm, src, span uint) uint:
@@ -144,21 +238,44 @@ pkg prefix(g *AGen, st Stmt, si StmtInfo, ir, er, pr, lid uint) bool uses alloc 
  for j..r.n:
   ld_loc(g,14,r.ptr[j],T_U64); g.a.movz(0,r.size[j],0)
   guards[j] = _overlap(&g.a,14,0)
+ replay = true
  for i in p.inputs+1..p.n+1:
   if (r.fixed & (1<<r.v[i])) != 0: _splat(g,p.code[i],r.v[i],r.half_lane[i])
- g.a.and_imm(ir,er,1,64-ctz(count),63-ctz(count)); g.a.mov_reg(14,ir)
+  elif p.code[i].op == PATTERN: replay = false
+ for j..p.folds:
+  _seed(g,p.reduce[j],2+j,r.off[j],2)
+ if replay { g.a.sub_imm(14,er,count) }
+ else { g.a.and_imm(ir,er,1,64-ctz(count),63-ctz(count)); g.a.mov_reg(14,ir) }
  g.a.align16(); top = g.a.pos()
  _block(g,&p,&r,false)
  // Pack two four-lane results before storing byte records.
  if size == 1: _block(g,&p,&r,true)
  op = if size == 4: 0x4c008800 elif size == 2: 0x0c008400 else: 0x0c008000
- g.a.emit((op-((p.outputs-2)<<14))|(10<<5))
+ if p.outputs != 1: g.a.emit((op-((p.outputs-2)<<14))|(10<<5))
+ elif size == 4: g.a.emit(0x3d800000|(10<<5)|r.v[p.out[0]])
+ else { g.a.fp1(0x0e612800,0,r.v[p.out[0]]); g.a.emit(0xfd000000|(10<<5)) }
  g.a.add_imm(10,10,count*size*p.outputs)
- g.a.subs_imm(14,14,count); g.a.b_cc(CC_NE,(top as int)-(g.a.pos() as int))
+ g.a.subs_imm(14,14,count); g.a.b_cc(if replay: CC_GE else: CC_NE,(top as int)-(g.a.pos() as int))
+ if replay: _overhang(&g.a,&p,&r,g.sm.ty_size(si.var_ty),size*p.outputs,count,top,ir,er)
+ for j..p.folds:
+  _finish(g,p.reduce[j],2+j,r.off[j],2)
  if pr != 0: g.a.mov_reg(pr,9)
  for j..r.n: g.a.patch_cc_here(guards[j],CC_LO)
  g.a.patch_cc_here(alias,CC_LO); g.a.patch_cc_here(invalid,CC_NE); g.a.patch_cc_here(short,CC_LO)
  true
+
+_seed(g *AGen, f Fold, v, off, shift uint) uses alloc:
+ // A scalar load clears the other lanes, so the sum includes the seed just once.
+ if f.op == BO_ADD { g.a.emit(0xbd400000|((off>>2)<<10)|(FP<<5)|v); return }
+ fp_addr(g,16,off)
+ g.a.emit(0x4d40c800-((2-shift)<<10)|(16<<5)|v)
+
+_finish(g *AGen, f Fold, v, off, shift uint) uses alloc:
+ if f.op == BO_ADD: g.a.fp1(0x4eb1b800,v,v)
+ else:
+  op = if f.op == MIN: 0x4eb1a800 else: 0x4eb0a800
+  g.a.fp1((op-((2-shift)<<22))|(if g.sm.is_signed(f.ty): 0 else: 0x20000000),v,v)
+ g.a.emit(0x3d000000|(shift<<30)|((off>>shift)<<10)|(FP<<5)|v)
 
 _fold(a *Asm, p const *Extrema, n, input, shift, u uint) uses alloc:
  for i..n:
@@ -173,11 +290,8 @@ pkg reduce(g *AGen, st Stmt, si StmtInfo, pr, count, lid uint) uint uses alloc m
  lanes = 16 >> shift
  offsets uint[8]
  for i..st.d:
-  f = p.updates[i]; l = f.lid
-  if is_ptr_param(g,l) || is_sp_param(g,l) || is_sroa_loc(g,l) || g.loc_off[l] == 0 || (g.loc_nopin[l] & 2) != 0: return NO
-  off = g.loc_off[l]+f.off
-  if off >= (4096 << shift) || (off & ((1<<shift)-1)) != 0: return NO
-  offsets[i] = off
+  offsets[i] = _offset(g,p.updates[i],shift)
+  if offsets[i] == NO: return NO
  g.a.cmp_imm(count,lanes); short = g.a.reserve()
  if pr == 0 { pr = 9; ld_loc(g,pr,g.sp_ptr[lid],T_U64) }
  // Preload the final block. Overlap is idempotent for min and max.
@@ -185,9 +299,7 @@ pkg reduce(g *AGen, st Stmt, si StmtInfo, pr, count, lid uint) uint uses alloc m
  g.a.madd(14,17,16,pr)
  load = 0x4c408000-((p.fields-2)<<14)|(shift<<10)
  g.a.emit(load|(14<<5)|20)
- for i..st.d:
-  fp_addr(g,16,offsets[i])
-  g.a.emit(0x4d40c800-((2-shift)<<10)|(16<<5)|i)
+ for i..st.d: _seed(g,p.updates[i],i,offsets[i],shift)
  g.a.cmp(pr,14); single = g.a.reserve()
  g.a.align16(); top = g.a.pos()
  g.a.emit(load|(pr<<5)|16)
@@ -196,10 +308,7 @@ pkg reduce(g *AGen, st Stmt, si StmtInfo, pr, count, lid uint) uint uses alloc m
  g.a.cmp(pr,14); g.a.b_cc(CC_LO,(top as int)-(g.a.pos() as int))
  g.a.patch_cc_here(single,CC_EQ)
  _fold(&g.a,&p,st.d,20,shift,u)
- for i..st.d:
-  op = if p.updates[i].op == MIN: 0x4eb1a800 else: 0x4eb0a800
-  g.a.fp1((op-((2-shift)<<22))|u,i,i)
-  g.a.emit(0x3d000000|(shift<<30)|((offsets[i]>>shift)<<10)|(FP<<5)|i)
+ for i..st.d: _finish(g,p.updates[i],i,offsets[i],shift)
  done = g.a.reserve()
  g.a.patch_cc_here(short,CC_LO)
  done

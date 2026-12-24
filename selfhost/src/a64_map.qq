@@ -8,8 +8,8 @@ _MULTIPLIER = 2
 _UNIFORM = 3
 _MIN = record_loop.MIN
 _MAX = record_loop.MAX
-_POW2 = 6
-_BY_SIGN = 7
+_POW2 = 4
+_BY_SIGN = 5
 _COMPARE = 8
 _SRC uint[_] = [14, 15, 10]
 _STEPS = 22
@@ -106,16 +106,20 @@ pkg splat_imm(a *Asm, dst, v, bits uint):
 
 // Use the shorter reciprocal when ceil(scale/d)*d - scale <= 2^k.
 // Signed lanes get one less numerator bit, then add the sign to truncate toward zero.
+pkg reciprocal(d, bits uint, signed bool) (uint,uint,bool):
+ k = 63 - clz(d); scale = 1 << (bits+k-(signed as uint))
+ v = (scale-1)/d+1
+ if v*d-scale <= (1 << k): return (v,k,false)
+ ((scale*2-1)/d+1,k,true)
+
 _splat(g *AGen, p *_Plan, bits uint):
  for i..p.n:
   s = p.step[i]
   if !(s.op in _LITERAL, _MULTIPLIER, _UNIFORM): continue
   v = s.x
   if s.op == _MULTIPLIER:
-   k = 63 - clz(s.x); scale = 1 << (bits + k - (p.signed as uint))
-   v = (scale - 1) / s.x + 1
-   p.step[i].aux = k; p.step[i].carry = v*s.x - scale > (1 << k)
-   if p.step[i].carry: v = (scale*2-1) / s.x + 1
+   m,k,carry = reciprocal(s.x,bits,p.signed)
+   v = m; p.step[i].aux = k; p.step[i].carry = carry
   dst = _reg(16 + i)
   if s.op == _UNIFORM:
    r = a64_reg.pinned_read(g, s.x)
@@ -250,6 +254,17 @@ _accumulator(p const *_Plan, i, result uint) uint:
   if next.op == _BY_SIGN && next.aux == id: return 0
  acc
 
+pkg compare_lanes(a *Asm, cmp, v, x, y, bits, sz, u uint) uses alloc:
+ enc = if cmp in BO_EQ, BO_NE: 0x6ea08c00 elif cmp in BO_GT, BO_LT: 0x4ea03400|u else: 0x4ea03c00|u
+ if cmp in BO_LT, BO_LE: a.rrr(enc-sz, v, y, x) else: a.rrr(enc-sz, v, x, y)
+ if cmp == BO_NE: a.fp1(0x6e205800, v, v)
+ // A true lane is all ones. The qq integer conversion produces one.
+ a.emit(0x6f000400|((bits+1) << 16)|(v << 5)|v)
+
+pkg mul_high(a *Asm, v, x, y, sz, u uint) uses alloc:
+ a.rrr((0x0ea0c000-sz)|u, 0, x, y); a.rrr((0x4ea0c000-sz)|u, 1, x, y)
+ a.rrr(0x4e805800-sz, v, 0, 1)
+
 pkg lane_op(a *Asm, op, v, x, y, sz, u uint) uses alloc:
  enc = match op:
   _MIN: (0x4ea06c00-sz)|u
@@ -286,13 +301,7 @@ _block(a *Asm, p const *_Plan, result, bits, dst uint) uses alloc:
    if p.input == p.ty: continue
    if p.input == T_U8: a.emit(0x2f08a400|(v << 5)|v)
    if bits == 32: a.emit(0x0f10a400|u|(v << 5)|v)
-  elif op == _COMPARE:
-   cmp = s.aux
-   enc = if cmp in BO_EQ, BO_NE: 0x6ea08c00 elif cmp in BO_GT, BO_LT: 0x4ea03400|u else: 0x4ea03c00|u
-   if cmp in BO_LT, BO_LE: a.rrr(enc-sz, v, y, x) else: a.rrr(enc-sz, v, x, y)
-   if cmp == BO_NE: a.fp1(0x6e205800, v, v)
-   // A true lane is all ones. The qq integer conversion produces one.
-   a.emit(0x6f000400|((bits+1) << 16)|(v << 5)|v)
+  elif op == _COMPARE: compare_lanes(a,s.aux,v,x,y,bits,sz,u)
   elif op in _BY_SIGN, _POW2:
    // For division by 2^k, add 2^k-1 to negative lanes before the shift.
    a.emit((0x4ea0a800-sz)|(x << 5)|v)
@@ -307,8 +316,7 @@ _block(a *Asm, p const *_Plan, result, bits, dst uint) uses alloc:
     // SQDMULH is exact here because the shorter signed multiplier is positive.
     if p.signed && !m.carry: a.rrr(0x4ea0b400-sz, v, x, y)
     else:
-     a.rrr((0x0ea0c000-sz)|u, 0, x, y); a.rrr((0x4ea0c000-sz)|u, 1, x, y)
-     a.rrr(0x4e805800-sz, v, 0, 1)
+     mul_high(a,v,x,y,sz,u)
      if m.carry: a.rrr((if p.signed: 0x4ea08400 else: 0x6ea00400)-sz, v, v, x)
     if p.signed:
      a.emit(0x4f000400|((bits*2-shift) << 16)|(v << 5)|v)

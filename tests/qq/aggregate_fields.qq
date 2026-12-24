@@ -201,3 +201,39 @@ test "packed fields widen before subtracting and include the final partial group
  assert(dst[8].y== -11&&dst[9].x==0&&dst[9].y==0)
  b=_bounds(dst[..9])
  assert(b.x==65535&&b.y== -100)
+
+struct RowSample: x,y half
+struct RowStats: sum,peak,above word
+_WEIGHTS word[_]=[4,35,3,14,21,0,49,7]
+
+_score_row(src const []RowSample,dst []half,row uint) RowStats:
+ stats=RowStats{0xfffffffe,5,3}
+ for i,p in src:
+  w=_WEIGHTS[(row&1)*4+(i&3)]
+  level=(p.x as word*p.y as word+32768)>>16
+  bias=(p.x as word*65537+1)>>1
+  v=(level*w+bias)/7
+  dst[i]=v as half
+  stats.sum+=v
+  stats.peak max=v
+  stats.above+=(v>30) as word
+ stats
+
+test "packed row tails keep the table phase and count each term once":
+ src RowSample[11]
+ for i..src.len: src[i]=RowSample{(65535-31*i) as half,(65535-5001*i) as half}
+ for row..2:
+  for n..src.len+1:
+   dst half[12]
+   got=_score_row(src[..n],dst[..],row)
+   expected=RowStats{0xfffffffe,5,3}
+   for i..n:
+    x=src[i].x as word
+    level=(x*src[i].y as word+32768)/65536
+    bias=if x==65535: 0 else: (x*65537+1)/2
+    v=(level*_WEIGHTS[4*row+i%4]+bias)/7
+    assert(dst[i]==v as half)
+    expected.sum+=v
+    expected.peak max=v
+    if v>30: expected.above++
+   assert(got==expected&&dst[n]==0)

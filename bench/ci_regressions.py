@@ -104,6 +104,10 @@ def main() -> int:
             "test_pkg_manifest": sh,
         }
         jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}
+        jobs["safety_matrix_owner_drops"] = [
+            sys.executable, "bench/safety_matrix.py", "--both", "--owner-drop-regressions",
+            "--qq", qqc, "--selfhost", qq,
+        ]
         for part in ("parser_lexer", "sema_mono_const", "agent_cli"):
             jobs[part] = [sys.executable, "bench/torture_frontend.py", *pair, "--suite", part]
         jobs["guide"] = [sys.executable, "scripts/sync_guide.py", *sh]
@@ -209,7 +213,8 @@ def main() -> int:
             heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz", "fuzz_soundness",
                            "verify_marks", "fuzz_wave2b_proto", "test_process_capture",
                            "test_fs_traversal", "test_fs_exec_modes", "test_kv_recovery", "crypto_oracle",
-                           "test_pkg_audit_completeness", "test_scfg_projection_loans", "test_lsp_incremental")
+                           "test_pkg_audit_completeness", "test_scfg_projection_loans", "test_lsp_incremental",
+                           "safety_matrix_owner_drops")
             priority = {name: i for i, name in enumerate(heavy_first)}
             ordered = sorted([*jobs.items(), ("verify_marks", None)],
                              key=lambda item: (item[0] not in priority,

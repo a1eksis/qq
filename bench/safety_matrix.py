@@ -428,6 +428,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--selfhost", default=None, help=f"Self-hosted compiler binary (default {DEFAULT_SELFHOST})")
     ap.add_argument("--strict", "--expect-selfhost-strict", dest="strict", action="store_true",
                     help="Require E122-E135 (strict safety) to pass on selfhost")
+    ap.add_argument("--owner-drop-regressions", action="store_true",
+                    help="Run the F-134/F-135 temporary-owner runtime, shadow, and LSan gate")
     ap.add_argument("--category", choices=("spatial", "arith", "cap", "temporal"), default=None)
     ap.add_argument("-k", "--filter", action="append", help="Match any of these case name substrings (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=min(8, _avail_cpus()))
@@ -439,6 +441,88 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.both:
         args.mode = "both"
     return args
+
+
+def run_owner_drop_regressions(stage0_bin: str, selfhost_bin: str) -> int:
+    if sys.platform != "linux":
+        print("error: --owner-drop-regressions requires Linux LeakSanitizer", file=sys.stderr)
+        return 2
+    wanted = (
+        "iteration_indexed_owner",
+        "for_method_temp_owner_f134",
+        "projection_slice_read",
+        "projection_slice_defer",
+        "projection_slice_get_field",
+        "projection_slice_arg",
+        "projection_slice_arg_writable",
+        "projection_slice_compare",
+    )
+    available = build_cases()
+    all_cases = {case.name: case for case in available}
+    if len(all_cases) != len(available):
+        print("error: duplicate safety case names", file=sys.stderr)
+        return 2
+    missing = set(wanted) - all_cases.keys()
+    if missing:
+        print(f"error: missing temporary-owner cases {sorted(missing)}", file=sys.stderr)
+        return 2
+    cases = [replace(all_cases[name], profiles=(("interp", ("-t", "interp")),)) for name in wanted]
+    env = os.environ.copy()
+    env["QQ_STD"] = os.path.abspath(env.get("QQ_STD", STD_DIR))
+    Path(ROOT, "target").mkdir(exist_ok=True)
+    failures: list[str] = []
+    failed_cases: set[str] = set()
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="qq_owner_drop_", dir=os.path.join(ROOT, "target")) as td:
+        temp_root = Path(td)
+        try:
+            import safety_cfg_parity
+            import torture_sanitizers
+        except ImportError:
+            from . import safety_cfg_parity, torture_sanitizers
+        for case in cases:
+            for tag, binary in (("stage0", stage0_bin), ("selfhost", selfhost_bin)):
+                result = run_case(binary, tag, case, td, env, False)
+                status = "PASS" if result.ok else f"FAIL {result.summary}"
+                print(f"{status} {case.name} {tag} runtime", flush=True)
+                if not result.ok:
+                    failed_cases.add(case.name)
+                    failures.append(f"{case.name} {tag} runtime: {result.detail or result.summary}")
+
+            source_dir = temp_root / case.name
+            source_dir.mkdir()
+            source = source_dir / case.src_rel
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(case.code, encoding="utf-8")
+            entry = str(source.relative_to(ROOT))
+            try:
+                reports = []
+                for tag, binary in (("stage0", stage0_bin), ("selfhost", selfhost_bin)):
+                    report, elapsed_ms = safety_cfg_parity.run(binary, entry, True)
+                    reports.append(report)
+                    print(f"PASS {case.name} {tag} safety_cfg_shadow {elapsed_ms:.2f}ms", flush=True)
+                safety_cfg_parity.compare(*reports)
+                print(f"PASS {case.name} Stage 0/Selfhost safety_cfg_shadow parity", flush=True)
+            except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
+                failed_cases.add(case.name)
+                failures.append(f"{case.name} safety_cfg_shadow: {error}")
+                print(f"FAIL {case.name} safety_cfg_shadow {error}", file=sys.stderr, flush=True)
+
+            for tag, binary in (("stage0", stage0_bin), ("selfhost", selfhost_bin)):
+                result = torture_sanitizers.run_single_source_c11_lsan(
+                    case.name, tag, Path(binary), source, temp_root / "lsan" / case.name, timeout_s=30.0
+                )
+                print(f"{result.status} {case.name} {tag} C11 ASan/UBSan/LSan", flush=True)
+                if result.status != "PASS":
+                    failed_cases.add(case.name)
+                    failures.append(f"{case.name} {tag} sanitizer {result.status}: {result.detail}")
+
+    elapsed = time.monotonic() - t0
+    print(f"Temporary-owner gate: {len(cases) - len(failed_cases)}/{len(cases)} cases PASS, "
+          f"{len(failures)} findings ({elapsed:.2f}s)")
+    for failure in failures:
+        print(f"FAIL {failure}", file=sys.stderr)
+    return int(bool(failures))
 
 
 def main(argv: list[str]) -> int:
@@ -461,6 +545,12 @@ def main(argv: list[str]) -> int:
     if run_sh and not os.path.isfile(selfhost_bin):
         print(f"error: selfhost binary not found: {selfhost_bin}", file=sys.stderr)
         return 2
+
+    if args.owner_drop_regressions:
+        if not (run_s0 and run_sh):
+            print("error: --owner-drop-regressions requires --both", file=sys.stderr)
+            return 2
+        return run_owner_drop_regressions(stage0_bin, selfhost_bin)
 
     cases = build_cases()
     if args.category:

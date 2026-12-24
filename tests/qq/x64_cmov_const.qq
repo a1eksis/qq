@@ -1,0 +1,78 @@
+/// Regression tests for x86-64 branchless cmov/if-conversion with folded constant expressions.
+
+_f_neg64(x int) uint:
+ c uint = 0
+ y = (x + 1) * (x + 2)
+ if x < -5000000000: c += 1
+ if x < -5000000000: c++
+ v uint = if x < -5000000000: 10 else: 20
+ c + v + ((y & 0) as uint)
+
+_f_cast(x uint) uint:
+ c uint = 0
+ y = (x + 1) * (x + 2)
+ if x < (0x8000_0000 as u32 as uint): c += 1
+ if x >= (0x8000_0000 as u32 as uint): c += 4
+ v uint = if x < (0x8000_0000 as u32 as uint): 100 else: 200
+ c + v + (y & 0)
+
+_f_lhs_and_two_const(x int) uint:
+ y = (x + 1) * (x + 2)
+ c uint = 0
+ if (-1 as int) < 0: c += 1
+ if (-5000000000) < x: c += 2
+ if (-5000000000) < (-4000000000): c += 4
+ if (-5000000000) > (-4000000000): c += 8
+ if (0x8000_0000 as u32 as uint) < (0x9000_0000 as u32 as uint): c += 16
+ c + ((y & 0) as uint)
+
+_f_const_arms(x int) int:
+ y = (x + 1) * (x + 2)
+ v = if x < 0: -5000000000 else: (0x8000_0000 as u32 as int)
+ v + (y & 0)
+
+_f_stmt_assign_const_arm(x int) int:
+ y = (x + 1) * (x + 2)
+ r int = 7
+ if x < -5000000000: r = -6000000000
+ if x >= (0x8000_0000 as u32 as int): r = (0x9000_0000 as u32 as int)
+ r + (y & 0)
+
+_f_float_cmov(x f64) f64:
+ y = x * 2.0
+ v = if x < -1.5: -2.5 else: 3.5
+ v + (y - y)
+
+_f_and_zero_rhs(a, b, x uint) uint:
+ y = (x + 1) * (x + 2)
+ (a + b) + (y & 0)
+
+_f_and_zero_lhs(a, b, x uint) uint:
+ y = (x + 1) * (x + 2)
+ (a + b) + (0 & y)
+
+_f_and_zero_cmp(a, b, x uint) bool:
+ y = (x + 1) * (x + 2)
+ (a + b) == (y & 0)
+
+test "x86-64 cmov materializes folded negative and cast constants":
+ assert(_f_neg64(-10) == 20)
+ assert(_f_neg64(-5000000000) == 20)
+ assert(_f_neg64(-6000000000) == 12)
+ assert(_f_cast(0x7fff_ffff) == 101)
+ assert(_f_cast(0x8000_0000) == 204)
+ assert(_f_cast(0x9000_0000) == 204)
+ assert(_f_lhs_and_two_const(0) == 23)
+ assert(_f_lhs_and_two_const(-6000000000) == 21)
+ assert(_f_const_arms(-1) == -5000000000)
+ assert(_f_const_arms(1) == 2147483648)
+ assert(_f_stmt_assign_const_arm(-6000000000) == -6000000000)
+ assert(_f_stmt_assign_const_arm(0) == 7)
+ assert(_f_stmt_assign_const_arm(2147483648) == 2415919104)
+ assert(_f_float_cmov(-2.0) == -2.5)
+ assert(_f_float_cmov(-1.5) == 3.5)
+ assert(_f_float_cmov(0.0) == 3.5)
+ assert(_f_and_zero_rhs(10, 20, 5) == 30)
+ assert(_f_and_zero_lhs(10, 20, 5) == 30)
+ assert(_f_and_zero_cmp(0, 0, 5))
+ assert(!_f_and_zero_cmp(10, 32, 5))

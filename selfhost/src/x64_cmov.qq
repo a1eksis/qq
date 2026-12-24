@@ -113,7 +113,7 @@ _can_cmov_arm(sm *Sema, eid, rty uint) bool:
  if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  if ei.ty != rty || !is_scalar(sm, ei.ty): return false
- if ei.rk == RK_CONST || (ei.rk == RK_ENUM_VAL && !sm.enums[ei.r1].is_tagged) || (ex.kind in EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT): return true
+ if ei.rk == RK_CONST || const_u64(sm, eid).ok || (ex.kind in EK_FLOAT) || (ex.kind == EK_UNARY && ex.a == UO_NEG && sm.is_float(ei.ty) && sm.ctx.exprs[ex.b].kind == EK_FLOAT): return true
  if _is_pure_loc(sm, eid): return true
  if sm.tys[rty].kind != K_INT: return false
  if ex.kind == EK_UNARY && ex.a == UO_NEG && sm.tys[rty].a == 64 && _is_pure_loc(sm, ex.b): return true
@@ -128,7 +128,9 @@ _emit_cmov_arm(g *XGen, eid, dst uint) uint uses alloc:
  pr = pinned_read(g, eid); if pr != 0: return pr
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  if ex.kind == EK_IDENT && ei.rk == RK_LOCAL { ld_loc(g, dst, ei.r1, ei.ty); return dst }
- if ex.kind == EK_UNARY && ex.a == UO_NEG { ld_loc(g, dst, sm.einfo[ex.b].r1, ei.ty); g.a.neg(dst); return dst }
+ c = const_u64(sm, eid)
+ if c.ok { hr = x64_opt2.find_hc(g, c.v); if hr != 0: return hr; g.a.mov_ri64(dst, c.v); return dst }
+ if ex.kind == EK_UNARY && ex.a == UO_NEG && !sm.is_float(ei.ty) { ld_loc(g, dst, sm.einfo[ex.b].r1, ei.ty); g.a.neg(dst); return dst }
  if ex.kind == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB):
   lr = pinned_read(g, ex.b); c = const_u64(sm, ex.c)
   if c.ok:
@@ -145,9 +147,15 @@ _emit_cmov_arm(g *XGen, eid, dst uint) uint uses alloc:
 
 _is_simple_cmp_op(sm *Sema, eid uint) bool:
  if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
- ex = sm.ctx.exprs[eid]
- if ex.kind == EK_FLOAT || (ex.kind == EK_UNARY && ex.a == UO_NEG && sm.is_float(sm.einfo[eid].ty) && sm.ctx.exprs[ex.b].kind == EK_FLOAT): return true
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if (ei.rk == RK_CONST && sm.is_float(ei.ty)) || ex.kind == EK_FLOAT || (ex.kind == EK_UNARY && ex.a == UO_NEG && sm.is_float(ei.ty) && sm.ctx.exprs[ex.b].kind == EK_FLOAT): return true
  const_u64(sm, eid).ok || _is_pure_loc(sm, eid)
+
+_emit_cmp_op(g *XGen, eid, rd uint) uint uses alloc:
+ pr = pinned_read(g, eid); if pr != 0: return pr
+ c = const_u64(g.sm, eid)
+ if c.ok { hr = x64_opt2.find_hc(g, c.v); if hr != 0: return hr; g.a.mov_ri64(rd, c.v); return rd }
+ _= try_emit_simple(g, eid, rd); rd
 
 _emit_cmp_flags(g *XGen, ce Expr) uint uses alloc mem:
  // Emits flags for comparison `ce` using ONLY RAX/RCX/XMM0/XMM1 (NEVER touches R10/R11!).
@@ -167,15 +175,13 @@ _emit_cmp_flags(g *XGen, ce Expr) uint uses alloc mem:
  sg = t.kind == K_INT && t.flag; cc = int_cc(ce.a, sg)
  rc = const_u64(sm, ce.c)
  if rc.ok && fits_i32(rc.v):
-  lr = pinned_read(g, ce.b); if lr == 0 { _= try_emit_simple(g, ce.b, RAX); lr = RAX }
+  lr = _emit_cmp_op(g, ce.b, RAX)
   g.a.cmp_i(lr, rc.v as int); return cc
  lc = const_u64(sm, ce.b)
  if lc.ok && fits_i32(lc.v):
-  rr = pinned_read(g, ce.c); if rr == 0 { _= try_emit_simple(g, ce.c, RAX); rr = RAX }
+  rr = _emit_cmp_op(g, ce.c, RAX)
   g.a.cmp_i(rr, lc.v as int); return int_cc(swap_cmp(ce.a), sg)
- lr = pinned_read(g, ce.b); rr = pinned_read(g, ce.c)
- if lr == 0 { _= try_emit_simple(g, ce.b, RAX); lr = RAX }
- if rr == 0 { _= try_emit_simple(g, ce.c, RCX); rr = RCX }
+ lr = _emit_cmp_op(g, ce.b, RAX); rr = _emit_cmp_op(g, ce.c, RCX)
  g.a.cmp(lr, rr); cc
 
 /// Returns true if `if_id` can be emitted branchlessly via `try_emit_cmov`.

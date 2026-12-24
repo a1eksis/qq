@@ -314,6 +314,13 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
                            0x01F10133, 0x00008067]
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(wide_frame_saved_ra), td,
               "wide_frame_t6_base_save_restore", None)
+    page_frame = wide_frame_saved_ra[:1] + wide_frame_saved_ra[2:]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(page_frame), td,
+              "wide_frame_folded_zero_addiw", None)
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf([jal(0, 8)] + page_frame), td,
+              "wide_frame_skipped_page_size", "invalid wide RV64 frame size")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(page_frame[:2] + page_frame[3:]), td,
+              "wide_frame_missing_base", "invalid wide RV64 frame prologue")
     stale_t6_after_addw = [addi(2, 2, -16), 0x00000FB7, addiw(31, 31, 16),
                            0x00000FBB, 0x01F10133, 0x00008067]
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(stale_t6_after_addw), td,

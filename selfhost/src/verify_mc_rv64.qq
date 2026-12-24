@@ -218,12 +218,16 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       elif k == 2: rv_set_reg(&st, rd, 2, 0, 0)
       else: rv_set_reg(&st, rd, 0, 0, 0)
      pc++; st.pc = pc; continue
-    if op == 0x33 && ((w >> 12) & 7) == 0 && (w >> 25) == 0x20 && ((w >> 7) & 31) == 2 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31:
-     if pc < 2 || pc + 1 >= n: return _fail("invalid wide RV64 frame prologue", off + pc * 4)
-     up = _u32(p, off + (pc - 2) * 4); lo = _u32(p, off + (pc - 1) * 4); nx = _u32(p, off + (pc + 1) * 4)
-     if (up & 0x7f) != 0x37 || ((up >> 7) & 31) != 31 || (lo & 0x707f) != 0x1b || ((lo >> 7) & 31) != 31 || ((lo >> 15) & 31) != 31 || (nx & 0x7f) != 0x33 || (nx >> 25) != 0 || ((nx >> 12) & 7) != 0 || ((nx >> 7) & 31) != 31 || ((nx >> 15) & 31) != 2 || ((nx >> 20) & 31) != 31:
+    if w == 0x41f10133: // sub sp, sp, t6
+     if pc == 0 || pc + 1 >= n || _u32(p, off + (pc + 1) * 4) != 0x01f10fb3:
       return _fail("invalid wide RV64 frame prologue", off + pc * 4)
-     frame = rv_sext(up & 0xfffff000, 32) + rv_sext(lo >> 20, 12)
+     // A page multiple needs only LUI. The peephole removes ADDIW t6, t6, 0.
+     up = _u32(p, off + (pc - 1) * 4); low int = 0
+     if (up & 0xfffff) == 0xf8f9b:
+      if pc < 2: return _fail("invalid wide RV64 frame prologue", off + pc * 4)
+      low = rv_sext(up >> 20, 12); up = _u32(p, off + (pc - 2) * 4)
+     if (up & 0xfff) != 0xfb7: return _fail("invalid wide RV64 frame prologue", off + pc * 4)
+     frame = rv_sext(up & 0xfffff000, 32) + low
      if !st.t6_imm_ok || st.t6_imm != frame || frame <= 2032 || (frame & 15) != 0: return _fail("invalid wide RV64 frame size", off + pc * 4)
      st.sp -= frame; rv_set_reg(&st, 31, 1, st.sp + frame, st.sp + frame)
      pc++; st.pc = pc; continue

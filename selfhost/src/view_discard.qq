@@ -3,18 +3,26 @@ import ast.*
 import view_expr.*
 import view_chain
 
+// Leave the last Go result for the error binding or the final discard.
+pkg go_targets(use v *View,decl uint,caught bool=false,fallback uint=1) uses alloc:
+ with tree
+ n=fallback
+ if decl!=NO:
+  f=&fndecls[decl]
+  n=if f.fallible: 1 else: 0
+  if !sigs.is_void_te(tree,f.ret):
+   t=tys[f.ret];n+=if t.kind==TE_TUPLE: t.b else: 1
+  elif !f.fallible&&f.ret==NO&&view_names.tail_value(v,f.body_s,f.body_n)!=NO: n=1
+ if n==0: return
+ for _..n-1: v.put("_, ")
+ if !caught: v.put("_ = ")
+
 render(use v *View,id uint) uses alloc:
  with tree
  e=exprs[id]
  decl=view_names.declaration(v,e)
  if lang==GO:
-  if decl!=NO:
-   f=&fndecls[decl]
-   if f.fallible&&!sigs.is_void_te(tree,f.ret):
-    t=tys[f.ret]
-    n=if t.kind==TE_TUPLE: t.b else: 1
-    for _i..n: v.put("_, ")
-  v.put("_ = ");v.expr(id);return
+  go_targets(v,decl);v.expr(id);return
  if decl==NO {v.call(e,wrapper="discard_result");return}
  if !fndecls[decl].fallible {v.put(if lang==PY: "_ = " else: "void ");v.expr(id);return}
  for i..tree.explicit_args(&e):

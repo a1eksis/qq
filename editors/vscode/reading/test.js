@@ -150,6 +150,23 @@ _show(other *Inner) uint:
   assert.match(shadowed, /choose\(variant1\.A\)/)
   assert.doesNotMatch(shadowed, /choose\(Side[._]A\)/)
 
+  const arms = project(`_try() !bad|late: fail bad
+_value() uint!bad: fail bad
+_pair() (uint,uint)!bad: fail bad
+struct State: code str
+State.recover() str:
+ _=_try() !_ as code { assert(code=="bad") }
+ _value() !bad {}
+ _=_pair() !bad {}
+ code`)
+  assert.match(arms, [/except Exception as code:\s+code = code\.__class__\.__name__/, /catch \(err\) \{\s+let code = err\.tag/, /if err := _try\(\); err != nil \{\s+code := err\.Error\(\)/][style - 1])
+  assert.match(arms, /assert[ (]code ===? "bad"/)
+  assert.match(arms, style === 2 ? /return this\.code/ : /return self\.code/)
+  if (style === 3) {
+    assert.match(arms, /if _, err := _value\(\);/)
+    assert.match(arms, /if _, _, err := _pair\(\);/)
+  }
+
   const pair = `_pair() (uint,uint)!bad|late: fail bad
 _total() uint!late:
  seen=false

@@ -1,5 +1,5 @@
 import ast.*
-import std/json
+import view_catch
 import view_expr.*
 import view_place.*
 import view_match
@@ -87,79 +87,6 @@ emit_invariants(use v *View,s Stmt) uses alloc:
   id=tree.ids[s.e+i];v.before(tree.exprs[id].line);v.line(seen)
   v.put(if lang==PY: "# invariant " else: "// invariant ");v.expr(id)
 emit_body(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO) uses alloc: _block(v,start,count,tail,bind,dest)
-_catch(use v *View,e Expr,lhs uint,fresh bool,ret bool=false,temp str="",discard bool=false,unpack bool=false):
- with tree
- scoped=lang==GO&&lhs==NO&&!ret&&temp.len==0&&!unpack
- if lang==JS&&(fresh||temp.len>0):
-  v.put("let ")
-  if fresh: v.expr(lhs) else: v.put(temp)
-  v.line(seen)
- if lang!=GO {v.put("try");v.begin();v.line(seen)}
- if lang==GO:
-  if scoped:
-   v.put("if ")
-   if discard: v.put("_, ")
-  elif lhs!=NO:
-   if !fresh&&!v.known(go_err) {v.put("var ");v.put(go_err);v.put(" error");v.line(seen)}
-   v.expr(lhs);v.put(", ")
-  elif ret {v.put(go_result);v.put(", ")}
-  elif temp.len>0 {v.put(temp);v.put(", ")}
-  if !scoped&&!v.known(go_err): names.push(Binding{name=go_err ty=NO})
-  v.put(go_err);v.put(if (lhs!=NO||unpack)&&!fresh: " = " else: " := ")
- elif temp.len>0 {v.put(temp);v.put(" = ")}
- elif lhs!=NO: bind_to(v,lhs,false)
- elif ret: v.put("return ")
- v.expr(e.a)
- if lang!=GO: v.end_block()
- if lang==JS:
-  v.put(" catch")
-  if e.c!=1||carms[e.b].tag_n!=0 {v.put(" (");v.put(js_err);v.put(")")}
-  v.begin()
- wildcard=false;exited=lang==GO&&!scoped
- for i..e.c:
-  a=carms[e.b+i]
-  if a.b_n==0&&(lhs!=NO||ret||temp.len>0||unpack) {raw=true;return}
-  wildcard=a.tag_n==0
-  at=if a.b_n==0: seen else: stmts[ids[a.b_s]].line
-  if !wildcard&&(lang==PY||a.b_n==0):
-   if off=suggest.name_start(tree,Expr{s=strs[a.tag_s]}):
-    while at<idx.nlines&&idx.offs[at]<=off: at++
-    while at>seen&&idx.offs[at-1]>off: at--
-  if lang==JS&&wildcard&&i==0:
-   _block(v,a.b_s,a.b_n,lhs!=NO||ret,"",lhs)
-   continue
-  if scoped&&i==0: v.put("; ")
-  elif i==0||lang==PY||exited {v.before(at);v.line(seen)}
-  else {next_arm(v,at);v.put(if wildcard&&lang==JS: "else" else: "else ")}
-  if lang==PY:
-   v.put("except ")
-   if a.tag_n==0: v.put("Exception")
-   if a.tag_n>1: v.put("(")
-   for j..a.tag_n:
-    if j>0: v.put(", ")
-    v.put(strs[a.tag_s+j])
-   if a.tag_n>1: v.put(")")
-  elif lang!=JS||!wildcard:
-   if !scoped||i>0: v.put(if lang==JS: "if (" else: "if ")
-   if wildcard {v.put(go_err);v.put(" != nil")}
-   else:
-    if lang==GO {v.put(go_err);v.put(" != nil && (")}
-    for j..a.tag_n:
-     if j>0: v.put(" || ")
-     if lang==JS {v.put(js_err);v.put(".tag === ")} else {v.put(go_err);v.put(".Error() == ")}
-     json.push_str(&out,strs[a.tag_s+j])
-    v.put(")")
-  v.begin();_block(v,a.b_s,a.b_n,lhs!=NO||ret,"",lhs);v.end_block()
-  // Split only when every preceding arm exits and the error outlives the chain.
-  exited=exited&&exits(tree,a.b_s,a.b_n)
- if !wildcard&&e.flag&&(lang==JS||(lang==GO&&go_fallible)):
-  if lang==JS:
-   v.put(" else");v.begin();v.line(seen);v.put("throw ");v.put(js_err);v.end_block()
-  else:
-   if exited {v.line(seen);v.put("if ")} else: v.put(" else if ")
-   v.put(go_err);v.put(" != nil");v.begin();v.line(seen);view_go.failure(v,go_err);v.end_block()
- if lang==JS: v.end_block()
- if lang==GO&&ret {v.line(seen);v.put("return ");v.put(go_result);if go_fallible: v.put(", nil")}
 exits(ctx const *Ctx,start,count uint) bool:
  count>0&&(ctx.stmts[ctx.ids[start+count-1]].kind in SK_RETURN,SK_FAIL,SK_BREAK,SK_CONT)
 // Only extract a value when the fallback exits the enclosing control flow.
@@ -176,7 +103,7 @@ _operand(use v *View,id uint,direct bool=false,allow_inline bool=false) uint:
  if direct: return NO
  tmp=view_names.generated(v,"result",e.line)
  slot=names.len;names.push(Binding{name=tmp ty=NO})
- if e.kind==EK_CATCH: _catch(v,e,NO,false,false,tmp)
+ if e.kind==EK_CATCH: view_catch.render(v,e,NO,false,false,tmp)
  else:
   b=ifs[e.a]
   missing(v,b.cond,tmp);_block(v,b.eb_s,b.eb_n);v.end_block()
@@ -214,7 +141,7 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
   if e.kind==EK_TRY&&(lang==JS||(lang==PY&&exprs[e.a].kind==EK_CALL)) {v.expr(st.c);return}
  if st.b==AO_SET&&e.kind==EK_CATCH:
   drop=target.kind==EK_IDENT&&target.s=="_"
-  _catch(v,e,if drop: NO else: st.a,fresh,false,"",drop)
+  view_catch.render(v,e,if drop: NO else: st.a,fresh,false,"",drop)
   return
  if st.b==AO_SET&&view_unpack.trust_try_assign(v,st,e,fresh,written): return
  if st.b==AO_QQ: return view_place.fill(v,st)
@@ -400,7 +327,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
    e=exprs[st.a]
    target=if last: dest else: NO
    if lang==PY&&e.kind==EK_CALL&&view_py.assertion(v,e): continue
-   if e.kind==EK_CATCH: _catch(v,e,target,false,last&&target==NO)
+   if e.kind==EK_CATCH: view_catch.render(v,e,target,false,last&&target==NO)
    elif e.kind==EK_IF&&ifs[e.a].bind!="$v": _branch(v,ifs[e.a],last,target)
    elif e.kind==EK_IF&&last&&ifs[e.a].bind=="$v":
     tmp=_operand(v,st.a)
@@ -423,7 +350,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
     v.expr(st.a,if lang==JS&&e.kind==EK_STRUCT: 1 else: 0,expected=expected)
     replacement=saved
   elif k==SK_RETURN:
-   if st.a!=NO&&exprs[st.a].kind==EK_CATCH {_catch(v,exprs[st.a],NO,false,true);continue}
+   if st.a!=NO&&exprs[st.a].kind==EK_CATCH {view_catch.render(v,exprs[st.a],NO,false,true);continue}
    if st.a!=NO&&exprs[st.a].kind==EK_MATCH:
     e=exprs[st.a];view_match.render(v,e.a,e.b,e.c,true,NO);continue
    saved=replacement

@@ -1,0 +1,109 @@
+/// Project a handled call and keep its error tag local to each arm.
+import ast.*
+import std/json
+import view_expr.*
+import view_block
+import view_discard
+import view_place
+import view_go
+import view_names
+
+_bind(a CatchArm) str: if a.bind=="_"||a.b_n==0: "" else: a.bind
+
+// Python treats the exception target as a local throughout the function and clears it after the arm.
+_python_bind(use v *View,bind str) bool:
+ if bind=="Exception"||(!v.field(bind)&&!v.available(bind)): return false
+ for arm in tree.carms:
+  for i..arm.tag_n: if tree.strs[arm.tag_s+i]==bind: return false
+ true
+
+_body(use v *View,a CatchArm,bind str,lhs uint,ret bool):
+ if bind.len>0:
+  v.line(seen)
+  if lang==PY:
+   v.py_name(bind);v.put(" = ");v.py_name(bind);v.put(".__class__.__name__")
+  elif lang==JS {v.put("let ");v.put(bind);v.put(" = ");v.put(js_err);v.put(".tag")}
+  else {v.put(bind);v.put(" := ");v.put(go_err);v.put(".Error()")}
+ view_block.emit_body(v,a.b_s,a.b_n,lhs!=NO||ret,bind,lhs)
+
+pkg render(use v *View,e Expr,lhs uint,fresh bool,ret bool=false,temp str="",discard bool=false) uses alloc:
+ with tree
+ scoped=lang==GO&&lhs==NO&&!ret&&temp.len==0
+ if lang==JS&&(fresh||temp.len>0):
+  v.put("let ")
+  if fresh: v.expr(lhs) else: v.put(temp)
+  v.line(seen)
+ if lang!=GO {v.put("try");v.begin();v.line(seen)}
+ if lang==GO:
+  if scoped:
+   v.put("if ")
+   call=exprs[e.a]
+   decl=if call.kind==EK_CALL: view_names.declaration(v,call) else: NO
+   view_discard.go_targets(v,decl,true,if discard: 2 else: 1)
+  elif lhs!=NO:
+   if !fresh&&!v.known(go_err) {v.put("var ");v.put(go_err);v.put(" error");v.line(seen)}
+   v.expr(lhs);v.put(", ")
+  elif ret {v.put(go_result);v.put(", ")}
+  elif temp.len>0 {v.put(temp);v.put(", ")}
+  if !scoped&&!v.known(go_err): names.push(Binding{name=go_err ty=NO})
+  v.put(go_err);v.put(if lhs!=NO&&!fresh: " = " else: " := ")
+ elif temp.len>0 {v.put(temp);v.put(" = ")}
+ elif lhs!=NO: view_place.bind_to(v,lhs,false)
+ elif ret: v.put("return ")
+ v.expr(e.a)
+ if lang!=GO: v.end_block()
+ if lang==JS:
+  v.put(" catch")
+  if e.c!=1||carms[e.b].tag_n!=0||_bind(carms[e.b]).len>0 {v.put(" (");v.put(js_err);v.put(")")}
+  v.begin()
+ wildcard=false;exited=lang==GO&&!scoped
+ for i..e.c:
+  a=carms[e.b+i]
+  if a.b_n==0&&(lhs!=NO||ret||temp.len>0) {raw=true;return}
+  bind=_bind(a)
+  if bind.len>0:
+   if lang==PY&&!_python_bind(v,bind) {raw=true;return}
+   if lhs!=NO&&(exprs[lhs].kind!=EK_IDENT||exprs[lhs].s==bind) {raw=true;return}
+   if bind==fields_of||(lang!=JS&&receiver.len>0&&bind=="self") {raw=true;return}
+  wildcard=a.tag_n==0
+  at=if a.b_n==0: seen else: stmts[ids[a.b_s]].line
+  if !wildcard&&(lang==PY||a.b_n==0):
+   if off=suggest.name_start(tree,Expr{s=strs[a.tag_s]}):
+    while at<idx.nlines&&idx.offs[at]<=off: at++
+    while at>seen&&idx.offs[at-1]>off: at--
+  if lang==JS&&wildcard&&i==0:
+   _body(v,a,bind,lhs,ret)
+   continue
+  if scoped&&i==0: v.put("; ")
+  elif i==0||lang==PY||exited {v.before(at);v.line(seen)}
+  else {view_block.next_arm(v,at);v.put(if wildcard&&lang==JS: "else" else: "else ")}
+  if lang==PY:
+   v.put("except ")
+   if a.tag_n==0: v.put("Exception")
+   if a.tag_n>1: v.put("(")
+   for j..a.tag_n:
+    if j>0: v.put(", ")
+    v.put(strs[a.tag_s+j])
+   if a.tag_n>1: v.put(")")
+   if bind.len>0 {v.put(" as ");v.put(bind)}
+  elif lang!=JS||!wildcard:
+   if !scoped||i>0: v.put(if lang==JS: "if (" else: "if ")
+   if wildcard {v.put(go_err);v.put(" != nil")}
+   else:
+    if lang==GO {v.put(go_err);v.put(" != nil && (")}
+    for j..a.tag_n:
+     if j>0: v.put(" || ")
+     if lang==JS {v.put(js_err);v.put(".tag === ")} else {v.put(go_err);v.put(".Error() == ")}
+     json.push_str(&out,strs[a.tag_s+j])
+    v.put(")")
+  v.begin();_body(v,a,bind,lhs,ret);v.end_block()
+  // Split only when every preceding arm exits and the error outlives the chain.
+  exited=exited&&view_block.exits(tree,a.b_s,a.b_n)
+ if !wildcard&&e.flag&&(lang==JS||(lang==GO&&go_fallible)):
+  if lang==JS:
+   v.put(" else");v.begin();v.line(seen);v.put("throw ");v.put(js_err);v.end_block()
+  else:
+   if exited {v.line(seen);v.put("if ")} else: v.put(" else if ")
+   v.put(go_err);v.put(" != nil");v.begin();v.line(seen);view_go.failure(v,go_err);v.end_block()
+ if lang==JS: v.end_block()
+ if lang==GO&&ret {v.line(seen);v.put("return ");v.put(go_result);if go_fallible: v.put(", nil")}

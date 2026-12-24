@@ -293,14 +293,15 @@ def main() -> None:
     for binary in binaries:
         result = run([binary, "find", "parse decimal", "--json"], cwd=WORK, env=env)
         assert any(row.get("name") == "Parser.parse_f64" for row in json.loads(result.stdout))
-    guide = run(["qq", "guide", "std"], cwd=WORK, env=env).stdout
-    assert "TcpStream.fd int" in guide, "qq guide std must include the public Poller descriptor field"
+    run([sys.executable, str(ROOT / "scripts/sync_guide.py"), "--sdk", str(PREFIX)], cwd=WORK, env=env)
     skill = (PREFIX / "skills/qq/SKILL.md").read_text(encoding="utf-8")
-    assert guide and f"```text\n{guide}```\n" in skill, "Run python3 scripts/sync_guide.py --write"
+    assert "TcpStream.fd int" in skill, "keep the public Poller descriptor field in the guide"
     snippet = WORK / "skill.qq"
-    snippet.write_text(skill.split("```qq\n", 1)[1].split("\n```", 1)[0] + "\n", encoding="utf-8")
-    test = run(["qq", "test", "-t", "interp", "--strict-borrows", "--json", snippet.name], cwd=WORK, env=env)
-    assert json.loads(test.stdout)["passed"] > 0, test.stdout
+    for block in skill.split("```qq\n")[1:]:
+        snippet.write_text(block.split("\n```", 1)[0] + "\n", encoding="utf-8")
+        test = run(["qq", "test", "-t", "interp", "--strict-borrows", "--json", snippet.name], cwd=WORK, env=env)
+        result = json.loads(test.stdout)
+        assert result["passed"] == result["total"] > 0, result
     version = run(["qq", "--version"], cwd=WORK, env=env).stdout.strip().removeprefix("qq ")
     check_project(env)
 

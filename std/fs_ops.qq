@@ -19,18 +19,7 @@ pkg read_file_to(f *fs.File,out *str.Buf,whole bool)!read uses io alloc:
  if whole&&out.cap==0:
   sz=file_size(f.fd as uint)
   if sz>0: out.reserve(if (sz as uint)<67_108_864: (sz as uint)+1 else: 67_108_864)
- while true:
-  if out.len<out.cap:
-   // Only expose the prefix initialised by a successful read.
-   trust:
-    n=f.read_into(out.ptr[out.len..out.cap]) !read { out.clear(); fail read }
-    if n==0: return
-    out.len+=n
-  else:
-   tmp byte[4096]
-   n=f.read_into(tmp[..]) !read { out.clear(); fail read }
-   if n==0: return
-   out.push(tmp[..n] as str)
+ _=io.fill_fd(f.fd as uint,out,0xffff_ffff_ffff_ffff)?
 
 pkg read_file_buf(f *fs.File,whole bool) str.Buf!read uses io alloc:
  b=str.buf_new(); read_file_to(f,&b,whole)?; b
@@ -38,13 +27,9 @@ pkg read_file_buf(f *fs.File,whole bool) str.Buf!read uses io alloc:
 pkg read_file_limit(f *fs.File,max_bytes,hint uint) str.Buf!read|limit uses io alloc:
  f.open&&f.fd>=0 else read
  b=if hint>0: str.buf_with_cap(hint) else: str.buf_new()
- tmp byte[4096]
- while true:
-  rem=max_bytes-b.len
-  n=f.read_into(tmp[..if rem<tmp.len-1: rem+1 else: tmp.len])?
-  if n==0: return b
-  if n>rem: fail limit
-  b.push(tmp[..n] as str)
+ if io.fill_fd(f.fd as uint,&b,max_bytes)?==max_bytes:
+  probe byte[1]
+  if f.read_into(probe[..])?>0: fail limit
  b
 
 pkg push_join(b *str.Buf,dir,nm str) uses alloc:

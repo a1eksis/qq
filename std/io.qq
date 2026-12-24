@@ -35,39 +35,46 @@ eflush() uses io: _ = trust { write_fd(2, "".ptr, 0) }
 pkg proc_exit(code uint) uses io: exit(code)
 
 /// Reads up to `buf.len` bytes from stdin (`0` indicates EOF).
-read_stdin_bytes(buf bytes) uint!read uses io:
+read_stdin_bytes(buf bytes) uint!read uses io: read_bytes_fd(0, buf)?
+
+pkg read_bytes_fd(fd uint, buf bytes) uint!read uses io:
  if buf.len == 0: return 0
- r = trust { read_fd(0, buf.ptr, buf.len) }
+ r = trust { read_fd(fd, buf.ptr, buf.len) }
  r >= 0 && (r as uint) <= buf.len else read
  r as uint
 
 /// Clears `out` and reads up to `max_bytes` bytes from stdin, returning bytes read. On error `out` is empty.
 read_stdin_into(out *str.Buf, max_bytes uint = 64 * 1024 * 1024) uint!read uses io alloc:
  out.clear()
+ fill_fd(0, out, max_bytes)?
+
+// Read directly into spare capacity. When full, probe EOF before growing the buffer.
+pkg fill_fd(fd uint, out *str.Buf, max_bytes uint) uint!read uses io alloc:
  while out.len < max_bytes:
   rem = max_bytes - out.len
   if out.len < out.cap:
    avail = out.cap - out.len
    want = if rem < avail: rem else: avail
    trust:
-    n = read_stdin_bytes(out.ptr[out.len..out.len + want]) !read { out.clear(); fail read }
+    n = read_bytes_fd(fd, out.ptr[out.len..out.len + want]) !read { out.clear(); fail read }
     if n == 0: break
     out.len += n
   else:
    tmp byte[4096]
    want = if rem < tmp.len: rem else: tmp.len
-   n = read_stdin_bytes(tmp[..want]) !read { out.clear(); fail read }
+   n = read_bytes_fd(fd, tmp[..want]) !read { out.clear(); fail read }
    if n == 0: break
    out.push(tmp[..n] as str)
  out.len
 
-/// Reads up to `max_bytes` bytes from stdin into an owned `str.Buf`.
+/// Returns up to `max_bytes` bytes from stdin. Excess bytes remain available for the next read.
 read_stdin(max_bytes uint = 64 * 1024 * 1024) str.Buf!read uses io alloc:
  b = str.buf_new()
  _ = read_stdin_into(&b, max_bytes)?
  b
 
-/// Reads one line from stdin (stripping trailing `\n` or `\r\n`, capped at `max_bytes`), or returns `none` at EOF.
+/// Reads through LF or CRLF and strips it. At `max_bytes` returns the prefix and leaves the rest unread. EOF or a zero limit returns `none` before any bytes.
+/// For repeated lines, use `r=bufio.reader_stdin()` and `r.read_line()` to buffer reads and detect oversized lines.
 read_line(max_bytes uint = 1024 * 1024) ?str.Buf!read uses io alloc:
  out = str.buf_new()
  got = false

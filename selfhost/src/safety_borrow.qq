@@ -355,38 +355,6 @@ check_chan_send(sc *SCtx, ty, fi, ln, col uint) uses alloc mem io:
  if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & safety_flags.SEND) == 0: return
  _ = lambda.check_thread_type(sc, ty, fi, ln, col, 0)
 
-check_struct_lit_init(sc *SCtx, sid, ty uint, ex Expr, fi, ln, col uint) uses alloc mem io:
- sm = sc.sm
- if sc.in_trust || sc.fn_has_mem || !safety_util.has_nonnull_default0(sm, ty): return
- si = sm.structs[sid]; fn_ = si.f_n
- if fn_ <= 64:
-  mask = 0
-  for i..ex.c:
-   lf = sm.ctx.lfields[ex.b + i]
-   k = if !lf.has_name: i elif i < fn_ && sm.sfields[si.f_s + i].name == lf.name: i else: sm.field_idx(sid, lf.name)
-   if k < fn_: mask |= 1 << k
-  full = if fn_ == 64: NO else: (1 << fn_) - 1
-  if mask == full: return
-  for k..fn_:
-   if (mask & (1 << k)) == 0:
-    sf = sm.sfields[si.f_s + k]
-    if safety_util.has_nonnull_default0(sm, sf.ty):
-     msg = trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "struct literal '", si.name, "' omits non-null field '"), sf.name, "'") }
-     err_code(sm.ctx, "E133", fi, ln, col, msg)
-  return
- init = vec.zeros<byte>(fn_)
- for i..ex.c:
-  lf = sm.ctx.lfields[ex.b + i]
-  k = if !lf.has_name: i elif i < fn_ && sm.sfields[si.f_s + i].name == lf.name: i else: sm.field_idx(sid, lf.name)
-  if k < fn_: init[k] = 1
- for k..fn_:
-  if init[k] == 0:
-   sf = sm.sfields[si.f_s + k]
-   if safety_util.has_nonnull_default0(sm, sf.ty):
-    msg = trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "struct literal '", si.name, "' omits non-null field '"), sf.name, "'") }
-    err_code(sm.ctx, "E133", fi, ln, col, msg)
- init.close()
-
 pkg is_ref_or_pal(sc *SCtx, st *State, v uint) bool:
  (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0)
 

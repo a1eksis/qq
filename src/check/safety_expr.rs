@@ -26,11 +26,9 @@ impl Checker<'_> {
         let (ret_pos, consume) = (dest == Dest::Return, dest.takes());
         let (e, span) = arena.get_expr(id);
         if let Some(&ExprRes::FnVal(f)) = self.expr_res.get(&id) { self.check_par_call_send(f, None, span, sc); }
-        let mut dfe = 0u64;
         if let Some(r) = self.safety_block_expr(arena, id, sum, sc, st, dest) { return r; }
         if ret_pos {
             let rt = sc.auto.caller.map(|f| self.fns[f.0 as usize].ret);
-            self.check_const_value(arena, id, rt, sum, sc);
             self.check_temp_owner_view(arena, id, rt.unwrap_or(NO_TY), sum, sc);
         }
         let esc = match e {
@@ -65,7 +63,7 @@ impl Checker<'_> {
             Expr::AddrOf(inner) => {
                 self.check_addrof_temp(arena, id, *inner, sum, sc);
                 if !sc.in_trust && !self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. })) && self.in_ar_place(arena, &sum.is_ar, *inner) { self.invalidate_target_arena(arena, sum, sc, st, *inner, span); }
-                self.safety_place(arena, *inner, sum, sc, st, &mut dfe)
+                self.safety_place(arena, *inner, sum, sc, st)
             }
             Expr::Call { callee, args, .. } => self.safety_call(arena, id, *callee, args, span, sum, sc, st)
                 || self.array_call_storage(arena, id),
@@ -79,7 +77,7 @@ impl Checker<'_> {
                 self.is_format_view_ty(self.expr_ty[id.0 as usize])
             }
             Expr::ArrayLit(es) => {
-                self.check_const_array_lit(arena, id, es, sum, sc); self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
+                self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
                 let et = self.array_element_type(id);
                 let mut a = false;
                 for (i, &x) in es.iter().enumerate() {
@@ -92,11 +90,8 @@ impl Checker<'_> {
             Expr::StructLit { fields, .. } => {
                 let ty = self.expr_ty[id.0 as usize];
                 self.check_chan_send(ty, span, sc);
-                if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty) {
-                    self.check_const_struct_lit(arena, sid, fields, sum, sc);
-                    self.check_struct_lit_init(sid, ty, fields, span, sc);
-                    if self.types.owned_invoke(sid).is_some() && !self.check_owned_fields(arena, fields, sum, sc, st) { return false; }
-                }
+                if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty)
+                    && self.types.owned_invoke(sid).is_some() && !self.check_owned_fields(arena, fields, sum, sc, st) { return false; }
                 self.check_elements((arena, sum, st), sc, id, fields.iter().map(|f| f.value), span);
                 let mut a = false;
                 for (fi, f) in fields.iter().enumerate() {
@@ -129,6 +124,7 @@ impl Checker<'_> {
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                 be && self.deref_escapes(arena, id, sc, st)
             }
+            Expr::Field { .. } if self.folded_field(id) => false,
             Expr::Field { base, name } => {
                 let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
                 let carries_ref = name == "ptr" || self.is_escape_expr_ty(id);
@@ -214,7 +210,7 @@ impl Checker<'_> {
                         sc.scopes.push(FxMap::default()); let vid = sc.def_var((id.0 | 0x4000_0000, ai as u32), b);
                         sc.set_var_ty(vid, self.types.str_); as_.bind(vid, false, false, Default::default());
                     }
-                    ae |= self.safety_block(arena, &a.body, sum, sc, &mut as_, dest, &mut dfe);
+                    ae |= self.safety_block(arena, &a.body, sum, sc, &mut as_, dest);
                     if a.bind.is_some() { sc.scopes.pop(); }
                     if !as_.diverged { st.union_from(&as_); }
                 }
@@ -239,7 +235,6 @@ impl Checker<'_> {
             Some(ExprRes::MethodCall { recv, func }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
-                self.check_const_method_call(arena, id, *recv, *func, span, sum, sc, true);
                 self.close_explicit(arena, id, *recv, sum, sc, st);
                 self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*func), None, id.0 | (1 << 30), span);
                 if self.fns[func.0 as usize].params.is_empty() { self.note_param_close(*recv, sc, st); }
@@ -248,7 +243,6 @@ impl Checker<'_> {
             Some(ExprRes::IfaceCall { recv, iface, method }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
-                self.check_std_iface_recv_mem(arena, *recv, *iface, *method, sum, sc, true);
                 self.close_explicit(arena, id, *recv, sum, sc, st);
                 self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(*iface, *method), None, id.0 | (1 << 30), span);
                 return false;
@@ -297,7 +291,6 @@ impl Checker<'_> {
         let mut recv_esc = false;
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, Dest::Read); }
         let ord = self.call_arg_order.get(&id).cloned();
-        self.check_const_call_args(arena, callee, args, res.as_ref(), ord.as_deref(), sum, sc);
         let known = if matches!(res, None | Some(ExprRes::Local(_))) {
             self.known_fn(callee, args.len()).map(ExprRes::Fn)
         } else { None };
@@ -353,7 +346,6 @@ impl Checker<'_> {
         }
         match dispatch {
             Some(ExprRes::MethodCall { recv, func }) => {
-                self.check_const_method_call(arena, id, *recv, *func, span, sum, sc, false);
                 let rt = self.expr_ty[recv.0 as usize];
                 let can_st = rt != NO_TY && can_store_escape(&self.types, self.mod_meta(), rt, &mut Vec::new());
                 let rvid = self.local_root_vid(arena, *recv, sc);
@@ -404,11 +396,6 @@ impl Checker<'_> {
     }
     #[allow(clippy::too_many_arguments)]
     fn check_call_args(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<(ExprId, Option<VarId>, bool, bool, bool)>, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
-        if !sc.in_trust && !sc.fn_has_mem && let Some(vty) = self.map_entry_val(func)
-            && has_nonnull_default(&self.types, self.mod_meta(), vty, &mut Vec::new())
-        {
-            self.diags.error("E133", span, format!("cannot zero-initialize non-null type '{}' via Map.entry (use .set() or ?T)", self.types.display(vty)));
-        }
         let rebind = if recv.is_none() && args.len() == 2 && arg_owns.len() == 2 {
             self.wrapper_rebind(arena, (id, func), arg_owns, sum, sc, st)
         } else { None };

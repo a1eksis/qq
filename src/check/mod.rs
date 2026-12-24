@@ -53,6 +53,12 @@ mod safety_util;
 mod sigs;
 mod stmt;
 mod suggest;
+mod validate;
+mod validate_const;
+mod validate_const_value;
+mod validate_expr;
+mod validate_facts;
+mod validate_frame;
 pub(crate) mod scfg;
 
 use crate::ast::*;

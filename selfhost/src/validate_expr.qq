@@ -1,0 +1,150 @@
+/// Expression traversal for standalone validation.
+import ast.*; import tys.*; import validate; import validate_const; import validate_const_value
+import safety_util; import safety_flags
+
+// A storing expression checks const policy. NO leaves its target type unconstrained.
+expr(sm *Sema,id uint,vc *validate.Ctx,target uint=NO,storing bool=false) bool uses alloc mem io:
+ if id==NO: return !vc.dead
+ k=sm.ctx.exprs[id].kind
+ if k<=EK_NONE || (!storing && k<=EK_DOTIDENT): return !vc.dead
+ _expr(sm,id,k,vc,target,storing) && !vc.dead
+
+_expr(sm *Sema,id,k uint,vc *validate.Ctx,target uint,storing bool) bool uses alloc mem io:
+ if vc.policy.skip_checks || vc.policy.fn_has_mem: storing=false
+ if storing:
+  control=k in EK_IF,EK_MATCH,EK_CATCH,EK_COALESCE,EK_TRY,EK_CAST,EK_TRUST
+  if control:
+   ty=sm.einfo[id].ty
+   if (target!=NO && !safety_util.contains_mut_ptr0(sm,target)) || ty==NO || !safety_util.contains_mut_ptr0(sm,ty): storing=false
+  if storing && (vc.dead || !control): validate_const_value.check_value(sm,id,target,&vc.facts.constants,&vc.policy)
+ // Only the outer projection stores a value. Its base may still contain a call or a block.
+ while true:
+  if k<=EK_DOTIDENT || k==EK_LAMBDA: return true
+  if k==EK_FIELD && (sm.einfo[id].rk in RK_CONST,RK_CONST_STR): return true
+  if k in EK_FIELD,EK_DEREF,EK_ADDROF,EK_GENERIC_REF: id=sm.ctx.exprs[id].a
+  elif k==EK_UNARY: id=sm.ctx.exprs[id].b
+  else: break
+  if id==NO: return true
+  k=sm.ctx.exprs[id].kind; storing=false; target=NO
+ if k==EK_CALL: return _call(sm,id,vc)
+ ex const *Expr=&sm.ctx.exprs[id]
+ if k==EK_STRUCT:
+  first=ex.b; count=ex.c
+  if !vc.policy.skip_checks && !vc.policy.fn_has_mem: validate.struct_init(sm,id)
+  ty=sm.einfo[id].ty; sid=if ty!=NO && sm.tys[ty].kind==K_STRUCT: sm.tys[ty].a else: NO
+  live=true
+  for i..count:
+   lf const *LitField=&sm.ctx.lfields[first+i]; ft=NO
+   if sid!=NO:
+    si const *SInfo=&sm.structs[sid]; fk=if lf.has_name: sm.field_idx(sid,lf.name) else: i
+    if fk<si.f_n: ft=sm.sfields[si.f_s+fk].ty
+   live=operand(sm,lf.val,vc,ft,true,live)
+  return live
+ if k==EK_TRY:
+  base=ex.a; live=expr(sm,base,vc,target,storing)
+  if live && drop_live.try_can_exit(sm,id,base): vc.exits|=validate.RETURN
+  return live
+ if k==EK_CAST: return expr(sm,ex.b,vc,sm.einfo[id].ty,storing)
+ if k==EK_BINARY:
+  lhs=ex.b; rhs=ex.c; op=ex.a
+  live=expr(sm,lhs,vc)
+  rhs_live=operand(sm,rhs,vc,NO,false,live)
+  return live && ((op in BO_LOR,BO_LAND)||rhs_live)
+ if k==EK_COALESCE:
+  lhs=ex.a; rhs=ex.b
+  live=expr(sm,lhs,vc,target,storing)
+  _=operand(sm,rhs,vc,target,storing,live)
+  return live
+ if k==EK_INDEX:
+  base=ex.a; index=ex.b
+  live=expr(sm,base,vc); return operand(sm,index,vc,NO,false,live)
+ if k==EK_SLICE:
+  base=ex.a; start=ex.b; end=ex.c
+  live=expr(sm,base,vc); live=operand(sm,start,vc,NO,false,live)
+  return operand(sm,end,vc,NO,false,live)
+ if k==EK_ARRAY:
+  first=ex.a; count=ex.b
+  ty=sm.einfo[id].ty
+  et=if ty!=NO && (sm.tys[ty].kind in K_ARRAY,K_SLICE): sm.tys[ty].a else: NO
+  live=true
+  for i..count: live=operand(sm,sm.ctx.ids[first+i],vc,et,true,live)
+  return live
+ if k==EK_CHAINED:
+  first=ex.a; count=ex.b
+  live=true; skipped=false
+  for i..count:
+   if i>=2: skipped|=live
+   live=operand(sm,sm.ctx.ids[first+i],vc,NO,false,live)
+  return live||skipped
+ if k==EK_IN:
+  value=ex.a; first=ex.b; count=ex.c
+  live=expr(sm,value,vc); skipped=false
+  for i..count:
+   if i>=1: skipped|=live
+   live=operand(sm,sm.ctx.ids[first+i],vc,NO,false,live)
+  return live||skipped
+ if k==EK_FSTR:
+  first=ex.a; count=ex.c
+  live=true
+  for i..count: live=operand(sm,sm.ctx.ids[first+i],vc,NO,false,live)
+  return live
+ if k==EK_IF: return validate.choices(sm,ex.a,vc,target,storing)
+ if k==EK_MATCH: return validate.arms(sm,ex.a,ex.b,ex.c,vc,target,storing)
+ if k==EK_CATCH:
+  value=ex.a; first=ex.b; count=ex.c
+  live=expr(sm,value,vc,target,storing)
+  if live && sm.einfo[id].r3!=0: vc.exits|=validate.RETURN
+  dead=vc.dead; vc.dead|=!live
+  for i..count:
+   ar const *CatchArm=&sm.ctx.carms[first+i]
+   live=validate.block(sm,ar.b_s,ar.b_n,vc,target,storing)||live
+  vc.dead=dead
+  return live
+ if k==EK_TRUST:
+  first=ex.a; count=ex.b
+  old=vc.policy.skip_checks; vc.policy.skip_checks=true
+  live=validate.block(sm,first,count,vc,target,storing); vc.policy.skip_checks=old; return live
+ // Concrete closure bodies have their own inferred effects and are checked once.
+ true
+
+operand(sm *Sema,id uint,vc *validate.Ctx,target uint,storing,live bool) bool uses alloc mem io:
+ if live: return expr(sm,id,vc,target,storing)
+ dead=vc.dead; vc.dead=true
+ result=expr(sm,id,vc,target,storing); vc.dead=dead
+ result
+
+_call(sm *Sema,id uint,vc *validate.Ctx) bool uses alloc mem io:
+ ex const *Expr=&sm.ctx.exprs[id]; ce const *ExprInfo=&sm.einfo[ex.a]; callee const *Expr=&sm.ctx.exprs[ex.a]
+ rk=ce.rk; fid=ce.r1; ct=ce.ty
+ if rk==RK_BUILTIN && (fid in BI_SIZEOF,BI_ALIGNOF): return true
+ receiver=(rk==RK_METHOD && ce.r2==0) || rk==RK_IFACE_CALL
+ is_close=receiver && ex.ival==0 && callee.kind==EK_FIELD && callee.s=="close"
+ value=ex.a; first=ex.d; count=ex.ival; fi=ex.file; ln=ex.line; col=ex.col
+ if is_close: _receiver_policy(sm,id,vc,true)
+ builtin=rk in RK_BUILTIN,RK_CONST
+ direct=rk in RK_BUILTIN,RK_CONST,RK_FN,RK_METHOD,RK_IFACE_CALL,RK_EXTERN,RK_ENUM_VAL
+ live=expr(sm,value,vc,NO,!direct && ct!=NO && sm.tys[ct].kind==K_CLOSURE)
+ policy=!vc.policy.skip_checks && !vc.policy.fn_has_mem
+ for ai..count:
+  av=sm.ctx.cargs[first+ai].val; target=NO
+  store=policy && !builtin && safety_util.contains_mut_ptr0(sm,sm.einfo[av].ty)
+  if store:
+   pi=safety_util.arg_to_param(sm,id,ai)
+   if (rk in RK_FN,RK_METHOD) && validate_const.slot_readonly(&vc.facts.constants,fid,pi+1): store=false
+   else: target=validate_const_value.arg_type(sm,value,ai,pi)
+  live=operand(sm,av,vc,target,store,live)
+ if receiver && !is_close: _receiver_policy(sm,id,vc,false)
+ if policy && (rk in RK_FN,RK_METHOD):
+  ty=safety_flags.map_entry_val(sm,fid)
+  if safety_util.has_nonnull_default0(sm,ty):
+   msg=f"cannot zero-initialize non-null type '{sm.fmt_ty(ty)}' via Map.entry (use .set() or ?T)"
+   err_code(sm.ctx,"E133",fi,ln,col,sm.ctx.sp.take(&msg))
+ live && (rk!=RK_BUILTIN || !safety_util.expr_exits(sm,id,false))
+
+_receiver_policy(sm *Sema,id uint,vc const *validate.Ctx,is_close bool) uses alloc mem io:
+ ex const *Expr=&sm.ctx.exprs[id]; ce const *ExprInfo=&sm.einfo[ex.a]; callee const *Expr=&sm.ctx.exprs[ex.a]; rk=ce.rk
+ if rk==RK_METHOD && ce.r2==0:
+  validate_const.check_method_call(sm,id,callee.a,ce.r1,&vc.facts.constants,&vc.policy,is_close)
+ elif rk==RK_IFACE_CALL:
+  if is_close: validate_const.check_std_iface_recv_mem(sm,callee.a,ce.r1,ce.r2,&vc.facts.constants,&vc.policy,true)
+  else: validate_const.check_iface_call(sm,id,callee.a,ce.r1,ce.r2,&vc.facts.constants,&vc.policy)

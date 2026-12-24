@@ -1,0 +1,20 @@
+/// Frame storage contributed by the executable cleanup plan.
+import ast.*; import tys.*
+import safety_util; import drop_projection
+
+_size(sm *Sema,ty uint) uint:
+ if ty==NO || ty==T_ERR: 0 else: sm.ty_size(ty)
+
+// A single completed function owns the newly committed range.
+finish(sm *Sema,fi,first,locals uint) uses alloc mem io:
+ total=locals
+ for i in first..sm.drops.pend_drops.len:
+  p=sm.drops.pend_drops[i]
+  if p.scope==0: continue
+  total=safety_util.sat_add_sz(total,_size(sm,p.ty))
+  left=drop_projection.saved_left(sm,p)
+  if left!=NO: total=safety_util.sat_add_sz(total,_size(sm,sm.einfo[left].ty))
+ if total>safety_util.MAX_TY_BYTES:
+  f=sm.fns[fi]
+  msg=f"function '{safety_util.fn_disp(sm,f)}' local stack size exceeds 1 GiB"
+  err_code(sm.ctx,"E117",f.file,f.line,f.col,sm.ctx.sp.take(&msg))

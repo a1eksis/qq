@@ -21,7 +21,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
 _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool) bool uses alloc mem io:
  if id == NO: return false
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
- if k <= EK_NONE: return false
+ if k <= EK_NONE || (k==EK_FIELD && (sm.einfo[id].rk in RK_CONST,RK_CONST_STR)): return false
  if sm.einfo[id].array_slot==bk_util.ARRAY_LOCAL: safety_projection.place(sc,id)
  if k==EK_FIELD && sm.einfo[id].rk==RK_SLICE_LEN: safety_projection.array_arg(sm,ex.a)
  if k==EK_FIELD && sm.einfo[id].rk==RK_SLICE_PTR && sm.einfo[id].r1!=0: safety_projection.place(sc,ex.a)
@@ -110,7 +110,6 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   return esc
  hb, br = view_coerce.safety_block_expr(sc, id, st, dest)
  if hb: return br
- dfe = 0
  ea = ex.a; eb = ex.b; ec = ex.c; fi = ex.file; ln = ex.line; col = ex.col; esc = false
  if k == EK_BINARY: esc = view_coerce.safety_binary(sc, id, ea, eb, ec, st)
  elif k==EK_CALL: esc=_safety_call(sc,id,st,!transient && !drop_live.dest_discards(dest)) || safety_projection.array_call_storage(sm,id)
@@ -150,7 +149,6 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if !sc.skip_send: safety_borrow.check_chan_send(sc, ty, fi, ln, col)
   sid = if sm.tys[ty].kind == K_STRUCT: sm.tys[ty].a else: NO
   if sid != NO && owned.invoke(sm, sid) != NO && !owned_safety.check_fields(sc, id, st): return false
-  if sid != NO { safety_index.check_const_struct_lit(sc, sid, id); if !sc.in_trust && !sc.fn_has_mem && ty < sm.ty_flags.len && (sm.ty_flags[ty] & 4) != 0 { safety_borrow.check_struct_lit_init(sc, sid, ty, ctx.exprs[id], fi, ln, col) } }
   if ec >= 2: safety_alias.check_sibling_list_aliasing(sc, id, true, st)
   cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
   for i..ec:
@@ -170,7 +168,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if eb != NO: _=safety.check_index_arg(sc, ea, eb, st)
   if ec != NO: _=safety.check_index_arg(sc, ea, ec, st)
  elif k == EK_ARRAY:
-  safety_index.check_const_array_lit(sc, id); if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
+  if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
   cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
   et=safety_projection.literal_type(sm,id,0)
   for i..eb:
@@ -201,7 +199,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    ai = eb + i; ca = &ctx.carms[ai]
    cs_ = ca.b_s; cn_ = ca.b_n; ast_ = safety_defer.state_take_clone(sc, &bst)
    if ca.bind.len > 0 && ai < sm.carm_var.len && sm.carm_var[ai] != NO { safety_state.state_bind_expr(sc, &ast_, sm.carm_var[ai], false, false, NO) }
-   if safety.safety_block(sc, cs_, cn_, &ast_, dest, &dfe): ae = true
+   if safety.safety_block(sc, cs_, cn_, &ast_, dest): ae = true
    if !ast_.diverged: _=state_union_chg(st, &ast_)
    safety_defer.state_put(sc, ast_)
   if sm.einfo[id].r3 != 0: drop_live.on_try_exit(sc, &bst)
@@ -318,13 +316,11 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  if !sc.skip_send && (rk == RK_FN || rk == RK_METHOD): lambda.check_par_call_send(sc, r1, id, fi, ln, col)
  if rk==RK_METHOD && r2==0: safety_projection.place(sc,ce_a)
  if rk == RK_METHOD && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
-  if !sc.in_trust: safety_arena.check_const_method_call(sc, id, ce_a, r1, fi, ln, col, true)
   drop_projection.close_explicit(sc,id,ce_a,st)
   safety_glob.invalidate_globals(sc, st, sc.sum.globals.fn_mut_mask(r1), NO, id | (1 << 30), fi, ln, col)
   if r2==0 && sm.fns[r1].par_n==0: drop_field.note_param_close(sc,st,ce_a)
   return false
  if rk == RK_IFACE_CALL && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
-  safety_arena.check_std_iface_recv_mem(sc, ce_a, r1, r2, true)
   drop_projection.close_explicit(sc,id,ce_a,st)
   safety_glob.invalidate_globals(sc, st, sc.sum.globals.iface_mut_mask(sm, r1, r2), NO, id | (1 << 30), fi, ln, col); return false
  if rk == RK_BUILTIN:
@@ -337,7 +333,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
    return false
   if r1 == BI_SIZEOF || r1 == BI_ALIGNOF: return false
  if rk == RK_CONST: return false
- safety_alias.check_call_aliasing(sc, id, st); safety_projection.check_const_call_args(sc, id, ea, rk, r1, r2, ed, eival)
+ safety_alias.check_call_aliasing(sc, id, st)
  transient=rk==RK_FN && eival>0 && safety_projection.transient(sc,r1)
  pending_recv=if rk==RK_METHOD && r2==0: drop_projection.plan_receiver(sc,r1,ce_a,id) else: NO
  if rk==RK_METHOD && r2==0 && pending_recv==NO: drop_projection.check_receiver_temp(sc,r1,ce_a,id)
@@ -385,11 +381,6 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  if sc.dl.active: drop_live.arm_call_args(sc, id, rk, r1, ea, ed, eival, st)
  if rk == RK_METHOD || rk == RK_FN:
   fid = r1; fm = sc.sum.ret_b[fid] | sc.sum.ret_a[fid]; rv = NO; can_st = false; rvid = NO; recv_is_local = false
-  if !sc.in_trust && !sc.fn_has_mem:
-   ev = safety_flags.map_entry_val(sm, fid)
-   if ev != NO && safety_util.has_nonnull_default0(sm, ev):
-    msg = f"cannot zero-initialize non-null type '{sm.fmt_ty(ev)}' via Map.entry (use .set() or ?T)"
-    err_code(ctx, "E133", fi, ln, col, ctx.sp.take(&msg))
   if rk == RK_METHOD:
    rv = if r2 == 1: NO else: ce_a
    need_rl = (fm & 1) != 0 || (rv != NO && (sc.sum.stores_to_global(fid, 0) || outputs))
@@ -399,7 +390,6 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
    recv_is_local = resc
    if rv != NO:
     safety_projection.receiver(sc,id,rv,fid,keep_result)
-    if !sc.in_trust: safety_arena.check_const_method_call(sc, id, rv, fid, fi, ln, col, false)
     if need_rl:
      if !recv_is_local:
       rp = sm.is_ptr(sm.einfo[rv].ty)

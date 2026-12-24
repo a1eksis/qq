@@ -165,53 +165,8 @@ impl Checker<'_> {
         false
     }
 
-    pub(super) fn note_std_recv_mem(&mut self, arena: &crate::ast::Arena, recv: super::ExprId, sc: &super::safety_state::SCtx) {
-        if sc.in_trust { return; }
-        if let Some(caller) = sc.auto.caller {
-            let from_mod = self.fns[caller.0 as usize].module;
-            if self.is_foreign_std_field_target(arena, from_mod, recv) {
-                self.fns[caller.0 as usize].inferred_effects = self.fns[caller.0 as usize].inferred_effects.union(Effects::MEM);
-                self.std_recv_mem_sites.entry(caller.0 as usize).or_insert(recv);
-            }
-        } else if let Some(gi) = sc.cur_global {
-            let (gmod, gspan, gname, ginit) = {
-                let g = &self.globals[gi];
-                (g.module, g.span, g.name.clone(), g.init)
-            };
-            if self.is_foreign_std_field_target(arena, gmod, recv) {
-                let origin = ginit.and_then(|e| self.blame_std_recv_in_expr(arena, gmod, e, recv));
-                self.diags.error("E105", gspan, format!("global '{gname}' initializer performs disallowed effect(s): mem"));
-                self.diags.items.last_mut().unwrap().origin = origin;
-            }
-        }
-    }
 
-    pub(super) fn check_std_recv_mem(&mut self, arena: &crate::ast::Arena, recv: super::ExprId, func: FnId, sum: &super::safety_sum::SafetySummaries, sc: &super::safety_state::SCtx, is_close: bool) {
-        if sc.in_trust { return; }
-        let fi = func.0 as usize;
-        let f = &self.fns[fi];
-        let eff = f.effective_effects().0;
-        let mut_ret = ((sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi]) & 1 != 0)
-            && super::safety_util::contains_mut_ptr(&self.types, f.ret, &mut Vec::new());
-        let no_empty = self.types.struct_id_of(self.expr_ty[recv.0 as usize])
-            .is_some_and(|(sid, _)| self.is_foreign_std_no_empty(usize::MAX, sid));
-        let side_eff = eff & (Effects::IO.0 | Effects::NET.0 | Effects::SYNC.0) != 0;
-        if is_close || self.writes_receiver(sum, func) || mut_ret || no_empty || side_eff {
-            self.note_std_recv_mem(arena, recv, sc);
-        }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_std_iface_recv_mem(&mut self, arena: &crate::ast::Arena, recv: super::ExprId, iface: super::IfaceId, method: usize, sum: &super::safety_sum::SafetySummaries, sc: &super::safety_state::SCtx, is_close: bool) {
-        if sc.in_trust { return; }
-        let m = &self.types.ifaces[iface.0 as usize].methods[method];
-        let mut_ret = self.iface_receiver(sum, iface, method, true)
-            && super::safety_util::contains_mut_ptr(&self.types, m.ret, &mut Vec::new());
-        let side_eff = m.effects.0 & (Effects::IO.0 | Effects::NET.0 | Effects::SYNC.0) != 0;
-        if is_close || self.iface_receiver(sum, iface, method, false) || mut_ret || side_eff {
-            self.note_std_recv_mem(arena, recv, sc);
-        }
-    }
 
     pub(super) fn report_effects(&mut self, arena: &crate::ast::Arena, ctx: &mut FnCtx) {
         let had_err = self.diags.has_errors();

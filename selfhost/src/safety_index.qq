@@ -379,15 +379,6 @@ taint_escape_arg(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc mem i
   return
  if !safety_arena.taint_closure_escape(sc, st, target, fi, ln, col): safety_view.taint_escape_target(sc, st, target, fi, ln, col)
 
-_emit_const_copy(sc *SCtx, id uint, msg str) uses alloc mem io:
- if safety_util.set_has_add(&sc.sm.seen_e114, id):
-  ex = sc.sm.ctx.exprs[id]; err_code(sc.sm.ctx, "E114", ex.file, ex.line, ex.col, msg)
-
-_check_const_tail(sc *SCtx, s, n, tty uint) uses alloc mem io:
- if n == 0: return
- ls = &sc.sm.ctx.stmts[sc.sm.ctx.ids[s + n - 1]]
- if ls.kind == SK_EXPR: check_const_value(sc, ls.a, tty)
-
 _const_tail(sc *SCtx,s,n uint) bool uses alloc mem:
  if n==0: return false
  ctx=sc.sm.ctx; stmt=ctx.stmts[ctx.ids[s+n-1]]
@@ -431,64 +422,12 @@ const_rooted(sc *SCtx,id uint) bool uses alloc mem:
   else: return false
  false
 
-check_const_write_target(sc *SCtx, target uint) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || target == NO: return
- ex = &sc.sm.ctx.exprs[target]; k = ex.kind
- if (k == EK_FIELD || k == EK_INDEX || k == EK_DEREF) && const_rooted(sc, ex.a):
-  _emit_const_copy(sc, target, "cannot mutate through 'const' pointer or immutable target")
-
-check_const_value(sc *SCtx, id, tty uint) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || id == NO: return
- sm = sc.sm
- if tty != NO && !safety_util.contains_mut_ptr0(sm, tty): return
- ty = sm.einfo[id].ty
- if ty == NO || !safety_util.contains_mut_ptr0(sm, ty): return
- ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
- if k == EK_COALESCE { ea = ex.a; eb = ex.b; check_const_value(sc, ea, tty); check_const_value(sc, eb, tty); return }
- if k == EK_TRY { check_const_value(sc, ex.a, tty); return }
- if k == EK_CAST { check_const_value(sc, ex.b, ty); return }
- if k == EK_IF:
-  d = &ctx.ifs[ex.a]; ts = d.th_s; tn = d.th_n; es = d.eb_s; en = d.eb_n; ls_ = d.el_s; ln_ = d.el_n
-  _check_const_tail(sc, ts, tn, tty); _check_const_tail(sc, es, en, tty)
-  for i..ln_ { el = &ctx.elifs[ls_ + i]; _check_const_tail(sc, el.b_s, el.b_n, tty) }
-  return
- if k == EK_MATCH { eb = ex.b; ec = ex.c; for i..ec { ar = &ctx.arms[eb + i]; _check_const_tail(sc, ar.b_s, ar.b_n, tty) }; return }
- if k == EK_CATCH { ea = ex.a; eb = ex.b; ec = ex.c; check_const_value(sc, ea, tty); for i..ec { ca = &ctx.carms[eb + i]; _check_const_tail(sc, ca.b_s, ca.b_n, tty) }; return }
- if const_rooted(sc, id):
-  msg = if sm.tys[ty].kind==K_CLOSURE: "cannot use a closure from 'const' storage, use 'fn' for noncapturing callbacks" else: "cannot copy mutable pointer or slice out of 'const' target"
-  _emit_const_copy(sc,id,msg)
-
 check_stored_value(sc *SCtx, id, tty uint, discard bool=false) uses alloc mem io:
- check_const_value(sc, id, tty)
  if !discard: view_coerce.check_temp_owner_view(sc, id, tty)
 
 check_stored_ret(sc *SCtx, id uint) uses alloc mem io:
  rt = if sc.fid != NO: sc.sm.fns[sc.fid].ret else: NO
  check_stored_value(sc, id, rt)
-
-check_const_match(sc *SCtx, scrut, bty uint) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || bty == NO || !safety_util.contains_mut_ptr0(sc.sm, bty): return
- if const_rooted(sc, scrut): _emit_const_copy(sc, scrut, "cannot copy mutable pointer or slice out of 'const' target")
- else: check_const_value(sc, scrut, NO)
-
-check_const_for(sc *SCtx, iter, ety, fi, ln, col uint) uses alloc mem io:
- if !sc.in_trust && !sc.fn_has_mem && ety != NO && safety_util.contains_mut_ptr0(sc.sm, ety) && const_rooted(sc, iter):
-  if safety_util.set_has_add(&sc.sm.seen_e114, iter): err_code(sc.sm.ctx, "E114", fi, ln, col, "cannot iterate mutable pointers or slices out of 'const' target")
-
-check_const_struct_lit(sc *SCtx, sid, id uint) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem: return
- sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; eb = ex.b; ec = ex.c; si = &sm.structs[sid]; fs = si.f_s; fn_ = si.f_n
- for i..ec:
-  lf = &ctx.lfields[eb + i]; lv = lf.val
-  fk = if lf.has_name: sm.field_idx(sid, lf.name) else: i
-  fty = if fk < fn_: sm.sfields[fs + fk].ty else: NO
-  check_const_value(sc, lv, fty)
-
-check_const_array_lit(sc *SCtx, id uint) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem: return
- sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ea = ex.a; eb = ex.b; ty = sm.einfo[id].ty
- et = if ty != NO && (sm.tys[ty].kind in K_ARRAY, K_SLICE): sm.tys[ty].a else: NO
- for i..eb: check_const_value(sc, ctx.ids[ea + i], et)
 
 slot_readonly(sum *safety_sum.SafetySum, fid, slot uint) bool:
  if slot >= 64 || sum.mutates_slot(fid, slot) || sum.closes_slot(fid, slot) || sum.stores_to_global(fid, slot): return false

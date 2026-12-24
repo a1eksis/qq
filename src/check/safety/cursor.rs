@@ -212,11 +212,11 @@ impl Checker<'_> {
     // earlier break or continue could still carry writes out of the arm.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_arm(&mut self, a: &Arena, body: &[StmtId], sum: &SafetySummaries,
-                             sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
+                             sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         let saved = (!sc.auto.string_records.is_empty() && sc.loops.is_empty()
             && body.last().is_some_and(|&s| matches!(a.get_stmt(s).0, Stmt::Return(_) | Stmt::Fail(_))))
             .then(|| sc.auto.string_records.clone());
-        let escaped = self.safety_block(a, body, sum, sc, st, dest, fe);
+        let escaped = self.safety_block(a, body, sum, sc, st, dest);
         if st.diverged && let Some(records) = saved { sc.auto.string_records = records; }
         escaped
     }

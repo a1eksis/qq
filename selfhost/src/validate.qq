@@ -1,0 +1,222 @@
+/// Initialization, const storage and local-frame checks independent of borrow analysis.
+import ast.*; import tys.*; import validate_const.*; import validate_facts.*
+import validate_expr; import validate_const_value; import safety_util; import safety_chk
+
+RETURN = 1
+BREAK = 2
+CONTINUE = 4
+
+struct Deferred: s,n,locals,earlier uint
+struct Ctx: policy ConstCtx, facts const *ValidationFacts, ret,frame,exits uint, dead,frame_only,loop_tail bool, defers Vec<Deferred>
+Ctx.close() uses alloc { policy.close(); defers.close() }
+
+_ctx(facts const *ValidationFacts) Ctx uses alloc: Ctx{policy=validate_const.ctx_new() =facts ret=T_VOID}
+
+check_globals(sm *Sema,facts const *ValidationFacts) uses alloc mem io:
+ for gi..sm.globals.len:
+  g=sm.globals[gi]
+  if g.val==NO:
+   if safety_util.has_nonnull_default0(sm,g.ty): _nonnull(sm,"global",g.name,g.ty,g.file,g.line,g.col)
+   elif safety_chk.has_no_empty_std(sm,g.module,g.ty,0):
+    msg=f"uninitialized global '{g.name}' contains resource handle '{sm.fmt_ty(g.ty)}'"
+    err_code(sm.ctx,"E105",g.file,g.line,g.col,sm.ctx.sp.take(&msg))
+  else { use vc=_ctx(facts); vc.policy.global=gi; _=validate_expr.expr(sm,g.val,&vc) }
+
+check_fn(sm *Sema,facts const *ValidationFacts,fi uint) uint uses alloc mem io:
+ if sm.fns[fi].erased_helper || drop_plan.is_helper(sm,fi): return 0
+ f const *FnInfo=&sm.fns[fi]
+ first=f.body_s; count=f.body_n; ret=f.ret; eff=if f.is_test: f.inf_eff else: f.decl_eff
+ use vc=_ctx(facts)
+ vc.policy.caller=fi; vc.policy.fn_has_mem=(eff&EFF_MEM)!=0; vc.ret=ret
+ _=block(sm,first,count,&vc,ret,ret!=T_VOID)
+ // Lowering emits the false edge of literal true loops. Count its storage only.
+ if vc.loop_tail:
+  vc.policy.skip_checks=true; vc.frame_only=true; vc.frame=0; vc.exits=0
+  _=block(sm,first,count,&vc)
+ vc.frame
+
+_nonnull(sm *Sema,kind,name str,ty,fi,ln,col uint) uses alloc mem io:
+ msg=f"uninitialized {kind} '{name}' contains non-null pointer, interface, or fn pointer '{sm.fmt_ty(ty)}'"
+ err_code(sm.ctx,"E133",fi,ln,col,sm.ctx.sp.take(&msg))
+
+_slot(sm *Sema,vc *Ctx,ty uint):
+ if ty==NO || ty==T_ERR: return
+ size=sm.ty_size(ty); vc.frame=safety_util.sat_add_sz(vc.frame,if size==0: 1 else: size)
+
+struct_init(sm *Sema,id uint) uses alloc mem io:
+ ty=sm.einfo[id].ty
+ if !safety_util.has_nonnull_default0(sm,ty) || sm.tys[ty].kind!=K_STRUCT: return
+ ex=sm.ctx.exprs[id]; sid=sm.tys[ty].a; si=sm.structs[sid]
+ mask=0
+ use init=vec.zeros<byte>(if si.f_n>64: si.f_n else: 0)
+ for i..ex.c:
+  lf=sm.ctx.lfields[ex.b+i]
+  k=if !lf.has_name: i elif i<si.f_n && sm.sfields[si.f_s+i].name==lf.name: i else: sm.field_idx(sid,lf.name)
+  if k<si.f_n:
+   if si.f_n<=64: mask|=1<<k
+   else: init[k]=1
+ if si.f_n<=64 && mask==(if si.f_n==64: ~0 else: (1<<si.f_n)-1): return
+ for k..si.f_n:
+  sf=sm.sfields[si.f_s+k]
+  missing=if si.f_n<=64: (mask&(1<<k))==0 else: init[k]==0
+  if missing && safety_util.has_nonnull_default0(sm,sf.ty):
+   msg=f"struct literal '{si.name}' omits non-null field '{sf.name}'"
+   err_code(sm.ctx,"E133",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+
+_cond_readonly(sm *Sema,cond uint,vc const *Ctx) bool:
+ ty=sm.einfo[cond].ty
+ if ty==NO || sm.tys[ty].kind!=K_OPT || !vc.facts.is_move(sm.tys[ty].a): return false
+ e=sm.ctx.exprs[cond]
+ if !(e.kind in EK_DEREF,EK_FIELD): return false
+ bt=sm.einfo[e.a].ty
+ bt!=NO && sm.is_const_ptr(bt)
+
+_branch(sm *Sema,s,n,lid uint,readonly bool,vc *Ctx,target uint,storing bool) bool uses alloc mem io:
+ mark=vc.policy.locals.len
+ if lid!=NO: vc.policy.bind(lid,readonly)
+ live=block(sm,s,n,vc,target,storing)
+ vc.policy.locals.len=mark
+ live
+
+choices(sm *Sema,id uint,vc *Ctx,target uint,storing bool) bool uses alloc mem io:
+ d=sm.ctx.ifs[id]; dead=vc.dead
+ ro=d.has_bind && _cond_readonly(sm,d.cond,vc)
+ condition_live=validate_expr.expr(sm,d.cond,vc,NO,d.has_bind && !ro); vc.dead|=!condition_live
+ live=_branch(sm,d.th_s,d.th_n,if d.has_bind: sm.if_var[id] else: NO,ro,vc,target,storing)
+ for i..d.el_n:
+  ei=d.el_s+i; el=sm.ctx.elifs[ei]; ro2=el.has_bind && _cond_readonly(sm,el.cond,vc)
+  condition_live=validate_expr.expr(sm,el.cond,vc,NO,el.has_bind && !ro2); vc.dead|=!condition_live
+  live=_branch(sm,el.b_s,el.b_n,if el.has_bind: sm.elif_var[ei] else: NO,ro2,vc,target,storing)||live
+ live=block(sm,d.eb_s,d.eb_n,vc,target,storing)||live
+ vc.dead=dead
+ live
+
+arms(sm *Sema,scrut,a_s,a_n uint,vc *Ctx,target uint,storing bool) bool uses alloc mem io:
+ if !validate_expr.expr(sm,scrut,vc): return false
+ ty=sm.einfo[scrut].ty
+ borrowed=ty!=NO && sm.is_ptr(ty)
+ readonly=borrowed && rooted(sm,scrut,&vc.facts.constants,&vc.policy)
+ live=ty==NO || !safety_util.match_is_exhaustive(sm,ty,a_s,a_n)
+ for i..a_n:
+  ar=sm.ctx.arms[a_s+i]; mark=vc.policy.locals.len
+  if ar.p_n>0:
+   pi=sm.pinfo[ar.p_s]
+   for bi..pi.b_n:
+    pb=sm.pbinds[pi.b_s+bi]
+    if pb.var_id==NO: continue
+    owner=vc.facts.is_move(pb.ty)
+    if !(borrowed && owner): validate_const_value.check_match(sm,scrut,pb.ty,&vc.facts.constants,&vc.policy)
+    vc.policy.bind(pb.var_id,readonly && owner)
+  live=block(sm,ar.b_s,ar.b_n,vc,target,storing)||live
+  vc.policy.locals.len=mark
+ live
+
+block(sm *Sema,s,n uint,vc *Ctx,target uint=NO,storing bool=false) bool uses alloc mem io:
+ mark=vc.policy.locals.len; live=!vc.dead; dm=vc.defers.len
+ for i..n:
+  if !live: break
+  sid=sm.ctx.ids[s+i]; st=&sm.ctx.stmts[sid]; si=&sm.sinfo[sid]; k=st.kind
+  a=st.a; b=st.b; c=st.c; d=st.d; ty=si.var_ty; lid=si.var_id; extra=si.extra; is_new=si.is_new
+  tail=storing && i+1==n
+  if k==SK_DECL:
+   _slot(sm,vc,ty)
+   if b!=NO: live=validate_expr.expr(sm,b,vc,ty,true)
+   elif !vc.policy.skip_checks && !vc.policy.fn_has_mem && safety_util.has_nonnull_default0(sm,ty): _nonnull(sm,"variable",sm.ctx.stmts[sid].s,ty,sm.ctx.stmts[sid].file,sm.ctx.stmts[sid].line,sm.ctx.stmts[sid].col)
+  elif k==SK_ASSIGN:
+   te=&sm.ctx.exprs[a]; ident=te.kind==EK_IDENT
+   store=(b in AO_SET,AO_QQ) && !(ident && te.s=="_"); target_ty=sm.einfo[a].ty
+   if ident:
+    rhs_live=validate_expr.expr(sm,c,vc,target_ty,store)
+    live=b==AO_QQ || rhs_live
+    if is_new && store && b==AO_SET && sm.einfo[a].rk==RK_LOCAL: _slot(sm,vc,target_ty)
+   else:
+    // Reserve computed addresses first. A present optional skips its right side.
+    if b==AO_QQ || reserve.target_first(sm,safety_util.indirect_target(sm,a)):
+     live=validate_expr.expr(sm,a,vc)
+     rhs_live=validate_expr.operand(sm,c,vc,target_ty,store,live)
+     if b!=AO_QQ: live=rhs_live
+    else:
+     live=validate_expr.expr(sm,c,vc,target_ty,store)
+     live=validate_expr.operand(sm,a,vc,NO,false,live)
+    validate_const_value.check_write(sm,a,&vc.facts.constants,&vc.policy)
+  elif k==SK_USE:
+   live=validate_expr.expr(sm,a,vc,ty,true); _slot(sm,vc,ty)
+  elif k==SK_UNPACK:
+   live=validate_expr.expr(sm,c,vc,NO,true)
+   if lid!=NO && ty!=NO && sm.tys[ty].kind==K_STRUCT:
+    first=sm.structs[sm.tys[ty].a].f_s
+    for j..extra:
+     bound=sm.tids[lid+j]
+     if bound!=NO && sm.unpack_new(sm.sinfo[sid],j): _slot(sm,vc,sm.sfields[first+j].ty)
+  elif k==SK_EXPR: live=validate_expr.expr(sm,a,vc,target,tail)
+  elif k==SK_INCDEC:
+   live=validate_expr.expr(sm,a,vc); validate_const_value.check_write(sm,a,&vc.facts.constants,&vc.policy)
+  elif k==SK_WITH:
+   readonly=rooted(sm,a,&vc.facts.constants,&vc.policy)
+   live=validate_expr.expr(sm,a,vc,NO,true)
+   // A with field refers to a unique local id even when a branch tail is revisited.
+   if lid!=NO && readonly: vc.policy.with_const.push(lid)
+  elif k==SK_RETURN:
+   if a==NO || validate_expr.expr(sm,a,vc,vc.ret,true): vc.exits|=RETURN
+   live=false
+  elif k in SK_FAIL,SK_BREAK,SK_CONT:
+   vc.exits|=if k==SK_FAIL: RETURN elif k==SK_BREAK: BREAK else: CONTINUE
+   live=false
+  elif k==SK_GUARD:
+   live=validate_expr.expr(sm,a,vc)
+   acts=live
+   if b==GK_RETURN && c!=NO: acts=validate_expr.operand(sm,c,vc,vc.ret,true,live)
+   if acts: vc.exits|=if b==GK_BREAK: BREAK elif b==GK_CONT: CONTINUE else: RETURN
+  elif k==SK_IF: live=choices(sm,a,vc,target,tail)
+  elif k==SK_MATCH: live=arms(sm,a,b,c,vc,target,tail)
+  elif k==SK_WHILE:
+   flag=sm.ctx.stmts[sid].flag; es=sm.ctx.stmts[sid].e; en=sm.ctx.stmts[sid].f
+   readonly=flag && _cond_readonly(sm,a,vc)
+   live=validate_expr.expr(sm,a,vc,NO,flag && !readonly)
+   for j..en: _=validate_expr.operand(sm,sm.ctx.ids[es+j],vc,NO,false,live)
+   m=vc.policy.locals.len; outer=vc.exits; vc.exits=0
+   if flag: vc.policy.bind(lid,readonly)
+   dead=vc.dead; vc.dead|=!live
+   _=block(sm,b,c,vc); vc.policy.locals.len=m
+   vc.dead=dead
+   if !vc.frame_only && sm.ctx.exprs[a].kind==EK_BOOL && sm.ctx.exprs[a].flag && (vc.exits&BREAK)==0:
+    vc.loop_tail=true; live=false
+   vc.exits=outer|(vc.exits&RETURN)
+  elif k==SK_FOR_RANGE:
+   filter=sm.ctx.stmts[sid].filter; es=sm.ctx.stmts[sid].e; en=sm.ctx.stmts[sid].f
+   live=validate_expr.expr(sm,a,vc); live=validate_expr.operand(sm,b,vc,NO,false,live)
+   enters=live
+   if filter!=NO: enters=validate_expr.operand(sm,filter,vc,NO,false,enters)
+   for j..en: _=validate_expr.operand(sm,sm.ctx.ids[es+j],vc,NO,false,enters)
+   outer=vc.exits; vc.exits=0
+   dead=vc.dead; vc.dead|=!enters
+   _=block(sm,c,d,vc)
+   vc.exits=outer|(vc.exits&RETURN)
+   vc.dead=dead
+  elif k==SK_FOR_ITER:
+   fi=sm.ctx.stmts[sid].file; ln=sm.ctx.stmts[sid].line; col=sm.ctx.stmts[sid].col
+   es=sm.ctx.stmts[sid].e; en=sm.ctx.stmts[sid].f
+   live=validate_expr.expr(sm,a,vc)
+   validate_const_value.check_for(sm,a,ty,fi,ln,col,&vc.facts.constants,&vc.policy)
+   enters=live
+   if b!=NO: enters=validate_expr.operand(sm,b,vc,NO,false,enters)
+   for j..en: _=validate_expr.operand(sm,sm.ctx.ids[es+j],vc,NO,false,enters)
+   outer=vc.exits; vc.exits=0
+   dead=vc.dead; vc.dead|=!enters
+   _=block(sm,c,d,vc)
+   vc.exits=outer|(vc.exits&RETURN)
+   vc.dead=dead
+  elif k==SK_DEFER:
+   vc.defers.push(Deferred{a b vc.policy.locals.len vc.exits})
+   vc.exits=0
+  elif k==SK_TRUST:
+   old=vc.policy.skip_checks; vc.policy.skip_checks=true
+   live=block(sm,a,b,vc,target,tail); vc.policy.skip_checks=old
+ // Process only exits after registration. Terminating cleanups cut off older ones.
+ while vc.defers.len>dm:
+  last=vc.defers.len-1; item=vc.defers[last]; vc.defers.len=last
+  vc.policy.locals.len=item.locals
+  if (live || vc.exits!=0) && !block(sm,item.s,item.n,vc) { live=false; vc.exits=0 }
+  vc.exits|=item.earlier
+ vc.policy.locals.len=mark
+ live

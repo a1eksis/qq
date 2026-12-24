@@ -6,6 +6,8 @@ use super::safety_state::{Dest, OwnerPair, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
 
+mod temp;
+
 pub(crate) fn borrowed_format(arena: &Arena, id: ExprId) -> Option<ExprId> {
     let Expr::AddrOf(src) = *arena.get_expr(id).0 else { return None };
     matches!(arena.get_expr(src).0, Expr::FStr(_)).then_some(src)
@@ -56,6 +58,7 @@ pub(crate) enum Temp { Pending, ArgGuard, Deref, Discard }
 pub(crate) struct Plans {
     pub owners: Vec<Owner>,
     pub temps: FxMap<ExprId, (FnId, Temp)>,
+    pub frame_slots: FxMap<FnId, Vec<TyId>>,
     pub by_site: FxMap<Binding, usize>,
     pub arm_moves: FxMap<Arm, usize>,
     pub changes: FxMap<ExprId, Vec<(usize, bool)>>,
@@ -183,63 +186,6 @@ impl Checker<'_> {
             || matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..)))
     }
 
-    // Until dispatch, a later operand can return through the receiver's
-    // cleanup. Its close may invalidate a global read by an outer defer.
-    pub(super) fn pending_receiver(&self, sc: &mut SCtx, owner: ExprId, sum: &SafetySummaries) -> Option<(ExprId, usize)> {
-        let &(method, Temp::Pending) = self.drops.implicit.temps.get(&owner)? else { return None };
-        if sum.globals.fn_mut_mask(method) == 0 { return None; }
-        let scope = sc.cleanups.last_mut()?;
-        let depth = scope.len();
-        scope.push(Cleanup::Pending(owner, sc.in_trust));
-        Some((owner, depth))
-    }
-
-    pub(super) fn check_temp_cleanup(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, sum: &SafetySummaries, id: ExprId) {
-        if self.closes_borrow(sum, self.expr_ty[id.0 as usize]) {
-            let owners = self.expr_owners(arena, id, sum, sc, st).0;
-            self.check_live_borrow(sc, st, id, arena.get_expr(id).1, owners.into_iter());
-        }
-    }
-
-    pub(super) fn invalidate_temp(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
-        if let Some(&(method, _)) = self.drops.implicit.temps.get(&id) {
-            self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(method), None, id.0 | (1 << 30), arena.get_expr(id).1);
-        }
-    }
-
-    pub(super) fn drop_temp(&mut self, arena: &Arena, sc: &SCtx, id: ExprId, trusted: bool, when: Temp) {
-        if self.drops.implicit.temps.contains_key(&id) { return; }
-        if let Some((_, method)) = self.temp_owner(arena, sc, self.expr_ty[id.0 as usize], arena.get_expr(id).1, trusted) {
-            self.drops.implicit.temps.insert(id, (method, when));
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn drop_ignored(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries,
-                              site: Binding, ty: TyId, span: Span) {
-        let idx = if let Some(&i) = self.drops.implicit.by_site.get(&site) { i } else {
-            let Some((i, _)) = self.temp_owner(arena, sc, ty, span, sc.in_trust) else { return };
-            self.drops.implicit.by_site.insert(site, i);
-            i
-        };
-        self.invalidate_drop(sc, st, sum, idx, idx as u32 | (1 << 28), span);
-    }
-
-    fn invalidate_drop(&mut self, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries, idx: usize, key: u32, span: Span) {
-        if let Some(method) = self.drops.implicit.owners[idx].method {
-            self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(method), None, key, span);
-        }
-    }
-
-    fn temp_owner(&mut self, arena: &Arena, sc: &SCtx, ty: TyId, span: Span, trusted: bool) -> Option<(usize, FnId)> {
-        let caller = sc.auto.caller?;
-        let method = self.lookup_close_fn(arena, ty, span, true)?;
-        let owners = &mut self.drops.implicit.owners;
-        let index = owners.len();
-        owners.push(Owner { method: Some(method), exits: LIVE, trusted, ..Owner::new(caller, span, ty) });
-        Some((index, method))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn track_local(&mut self, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries, site: Binding,
                                var: VarId, ty: TyId, span: Span, armed: bool) {
@@ -293,7 +239,6 @@ impl Checker<'_> {
                 && owners.0.contains(&root) { view = Some(root); }
             sc.match_owners.push((var, true));
         } else {
-            self.check_const_value(arena, id, None, sum, sc);
             if let Some(inner) = payload {
                 self.consume_place(arena, id, sum, sc, st);
                 self.track_local(sc, st, sum, Binding::Cond(id), var, inner, arena.get_expr(id).1, true);
@@ -417,11 +362,11 @@ impl Checker<'_> {
     pub(super) fn check_exit(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         if sc.cleanups.iter().any(|scope| !scope.is_empty()) {
             let mut fail = st.clone();
-            self.function_exit(arena, None, sum, sc, &mut fail, &mut 0);
+            self.function_exit(arena, None, sum, sc, &mut fail);
         }
     }
 
-    pub(super) fn function_exit(&mut self, arena: &Arena, value: Option<ExprId>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+    pub(super) fn function_exit(&mut self, arena: &Arena, value: Option<ExprId>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         // An operand can break or continue a loop inside an index. In that case, keep
         // the base protected until the operand completes and the exit is certain.
         let indexed = !sc.index_roots.is_empty();
@@ -432,7 +377,7 @@ impl Checker<'_> {
             self.capture_ret_snap(arena, v, sum, sc, st)
         });
         if delay { active = Some(std::mem::take(&mut sc.index_roots)); }
-        self.run_cleanups_checking_ret(arena, 0, snap.as_ref(), sum, sc, st, fe);
+        self.run_cleanups_checking_ret(arena, 0, snap.as_ref(), sum, sc, st);
         if let Some(roots) = active { sc.index_roots = roots; }
     }
 

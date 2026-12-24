@@ -1,0 +1,65 @@
+/// Const checks for assignments, aggregate values and call arguments.
+import ast.*; import tys.*; import validate_const.*
+import safety_util
+
+_error(sm *Sema,id uint,msg str) uses alloc mem io:
+ ex const *Expr=&sm.ctx.exprs[id]; validate_const.error(sm,id,ex.file,ex.line,ex.col,msg)
+
+check_write(sm *Sema,target uint,facts const *ConstFacts,cx const *ConstCtx) uses alloc mem io:
+ if cx.skip_checks || cx.fn_has_mem || target==NO: return
+ ex const *Expr=&sm.ctx.exprs[target]
+ if (ex.kind in EK_FIELD,EK_INDEX,EK_DEREF) && rooted(sm,ex.a,facts,cx):
+  _error(sm,target,"cannot mutate through 'const' pointer or immutable target")
+
+check_tail(sm *Sema,s,n,tty uint,facts const *ConstFacts,cx const *ConstCtx) uses alloc mem io:
+ if n==0: return
+ st const *Stmt=&sm.ctx.stmts[sm.ctx.ids[s+n-1]]
+ if st.kind==SK_EXPR: check_value(sm,st.a,tty,facts,cx)
+
+check_value(sm *Sema,id,tty uint,facts const *ConstFacts,cx const *ConstCtx) uses alloc mem io:
+ if cx.skip_checks || cx.fn_has_mem || id==NO: return
+ if tty!=NO && !safety_util.contains_mut_ptr0(sm,tty): return
+ ty=sm.einfo[id].ty
+ if ty==NO || !safety_util.contains_mut_ptr0(sm,ty): return
+ ctx=sm.ctx; ex const *Expr=&ctx.exprs[id]; k=ex.kind
+ if k==EK_COALESCE { b=ex.b; check_value(sm,ex.a,tty,facts,cx); check_value(sm,b,tty,facts,cx); return }
+ if k==EK_TRY { check_value(sm,ex.a,tty,facts,cx); return }
+ if k==EK_CAST { check_value(sm,ex.b,ty,facts,cx); return }
+ if k==EK_IF:
+  d=ctx.ifs[ex.a]
+  check_tail(sm,d.th_s,d.th_n,tty,facts,cx); check_tail(sm,d.eb_s,d.eb_n,tty,facts,cx)
+  for i..d.el_n { el=ctx.elifs[d.el_s+i]; check_tail(sm,el.b_s,el.b_n,tty,facts,cx) }
+  return
+ if k==EK_MATCH:
+  first=ex.b; count=ex.c
+  for i..count { ar=ctx.arms[first+i]; check_tail(sm,ar.b_s,ar.b_n,tty,facts,cx) }
+  return
+ if k==EK_CATCH:
+  first=ex.b; count=ex.c
+  check_value(sm,ex.a,tty,facts,cx)
+  for i..count { ar=ctx.carms[first+i]; check_tail(sm,ar.b_s,ar.b_n,tty,facts,cx) }
+  return
+ if rooted(sm,id,facts,cx):
+  msg=if sm.tys[ty].kind==K_CLOSURE: "cannot use a closure from 'const' storage, use 'fn' for noncapturing callbacks" else: "cannot copy mutable pointer or slice out of 'const' target"
+  _error(sm,id,msg)
+
+check_match(sm *Sema,scrut,bty uint,facts const *ConstFacts,cx const *ConstCtx) uses alloc mem io:
+ if cx.skip_checks || cx.fn_has_mem || bty==NO || !safety_util.contains_mut_ptr0(sm,bty): return
+ if rooted(sm,scrut,facts,cx): _error(sm,scrut,"cannot copy mutable pointer or slice out of 'const' target")
+ else: check_value(sm,scrut,NO,facts,cx)
+
+check_for(sm *Sema,iter,ety,fi,ln,col uint,facts const *ConstFacts,cx const *ConstCtx) uses alloc mem io:
+ if !cx.skip_checks && !cx.fn_has_mem && ety!=NO && safety_util.contains_mut_ptr0(sm,ety) && rooted(sm,iter,facts,cx):
+  validate_const.error(sm,iter,fi,ln,col,"cannot iterate mutable pointers or slices out of 'const' target")
+
+arg_type(sm *Sema,callee,ai,pi uint) uint:
+ ce const *ExprInfo=&sm.einfo[callee]; rk=ce.rk; ct=ce.ty
+ if rk==RK_FN || rk==RK_METHOD:
+  f const *FnInfo=&sm.fns[ce.r1]; if pi<f.par_n: return sm.fparams[f.par_s+pi].ty
+ elif rk==RK_IFACE_CALL:
+  im const *ImInfo=&sm.imethods[sm.ifaces[ce.r1].im_s+ce.r2]; if pi<im.par_n: return sm.fparams[im.par_s+pi].ty
+ elif rk==RK_ENUM_VAL:
+  vi const *VInfo=&sm.evars[sm.enums[ce.r1].v_s+ce.r2]; if ai<vi.f_n: return sm.vfields[vi.f_s+ai].ty
+ elif ct!=NO && (sm.tys[ct].kind in K_FNPTR,K_CLOSURE):
+  t const *Ty=&sm.tys[ct]; if pi<t.b: return sm.tids[t.a+pi]
+ NO

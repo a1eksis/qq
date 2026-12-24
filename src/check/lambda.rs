@@ -280,8 +280,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, shadow: bool, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State, fe: &mut u64) {
-        self.check_const_value(arena, value, None, sum, sc);
+    pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, shadow: bool, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State) {
         let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
         let esc = self.safety_expr(arena, value, sum, sc, st, super::safety_state::Dest::Move);
         let vt = self.expr_ty[value.0 as usize];
@@ -324,7 +323,6 @@ impl Checker<'_> {
             } else {
                 let vid = sc.def_var(((1 << 31) | i as u32, sid.0), nm);
                 self.track_local(sc, st, sum, key, vid, ft, span, true);
-                if ft != NO_TY { *fe = fe.saturating_add(self.types.layout(ft).size.max(1)); }
                 vid
             };
             if ft != NO_TY { self.check_chan_send(ft, span, sc); }

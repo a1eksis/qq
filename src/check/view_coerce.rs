@@ -260,7 +260,9 @@ impl Checker<'_> {
             None if self.expr_ty[call.0 as usize] == self.types.void && matches!(arena.get_expr(call).0, Expr::FStr(_)) => {}
             _ => return,
         }
-        self.drop_temp(arena, sc, arg, sc.in_trust, super::implicit::Temp::Pending);
+        if let Expr::Binary { lhs, .. } = *arena.get_expr(call).0 {
+            self.drop_scoped_temp(arena, sc, arg, super::implicit::Temp::Pending, (ai == 1).then_some(lhs));
+        } else { self.drop_temp(arena, sc, arg, sc.in_trust, super::implicit::Temp::Pending); }
     }
 
     /// Evaluate lazy `x in [...]` items, moving pending temporary byte owners into their cleanup slots.
@@ -284,7 +286,6 @@ impl Checker<'_> {
     pub(super) fn safety_block_expr(
         &mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest,
     ) -> Option<bool> {
-        let mut dfe = 0u64;
         let ety = self.expr_ty[id.0 as usize];
         let prev = sc.arm_view_ty;
         if dest != Dest::Return && ety != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(ety)) {
@@ -292,12 +293,12 @@ impl Checker<'_> {
         }
         let res = match arena.get_expr(id).0 {
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => Some(self.safety_if(
-                arena, &super::stmt::IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest, &mut dfe,
+                arena, &super::stmt::IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest,
             )),
-            Expr::MatchExpr { scrut, arms } => Some(self.safety_match(arena, *scrut, arms, sum, sc, st, dest, &mut dfe)),
+            Expr::MatchExpr { scrut, arms } => Some(self.safety_match(arena, *scrut, arms, sum, sc, st, dest)),
             Expr::Trust { body, .. } => {
                 let pt = sc.in_trust; sc.in_trust = true;
-                let r = self.safety_block(arena, body, sum, sc, st, dest, &mut dfe);
+                let r = self.safety_block(arena, body, sum, sc, st, dest);
                 sc.in_trust = pt;
                 Some(r)
             }

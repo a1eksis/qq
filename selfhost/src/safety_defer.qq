@@ -249,7 +249,7 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
  else: emit_e130(sc,cid,fi,ln,col,msg,inv.mutation,vid)
  false
 
-_run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
+_run_item(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  if it.kind == CK_PENDING:
   safety_pointee.check_temp(sc,st,it.cid)
   drop_live.note_temp(sc,it.cid,it.in_trust,false,is_guard=true)
@@ -283,30 +283,30 @@ _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
   state_rem_dpath(st, cp.vid, cp.pid)
  ot = sc.in_trust; ol = sc.warn_leaks; od = st.diverged
  sc.in_trust = it.in_trust; sc.warn_leaks = false; st.diverged = false; outer = sc.defer_base; sc.defer_base = sc.cleanups.len
- s0 = sc.sm.ctx.stmts[it.sid]; dfe = *fe
- _=safety.safety_block(sc, s0.a, s0.b, st, drop_live.DEST_STMT, &dfe)
+ s0 = sc.sm.ctx.stmts[it.sid]
+ _=safety.safety_block(sc, s0.a, s0.b, st, drop_live.DEST_STMT)
  sc.defer_base = outer; sc.in_trust = ot; sc.warn_leaks = ol; st.diverged = od
 
 // An operand can break or continue a loop inside an index. Keep that index until cleanup.
-function_exit(sc *SCtx,id uint,st *State,fe *uint) uses alloc mem io:
+function_exit(sc *SCtx,id uint,st *State) uses alloc mem io:
  outer=sc.idx_base
  if id==NO || sc.loops.len==0 || !sc.loops[sc.loops.len-1].in_index: sc.idx_base=sc.idx_own.len
- if id==NO: run_cleanups_to(sc,0,st,fe)
+ if id==NO: run_cleanups_to(sc,0,st)
  elif sc.cleanups.len==0: _=safety_expr.safety_expr(sc,id,st,drop_live.DEST_RET)
  else:
   skip=sc.skip_ret_vid; sc.skip_ret_vid=drop_live.ret_direct_vid(sc,id,0)
   _=safety_expr.safety_expr(sc,id,st,drop_live.DEST_RET)
   sn=capture_ret_snap(sc,id,st)
   sc.idx_base=sc.idx_own.len
-  run_cleanups_checking_ret(sc,0,&sn,st,fe)
+  run_cleanups_checking_ret(sc,0,&sn,st)
   sc.skip_ret_vid=skip
  sc.idx_base=outer
 
-run_cleanups_to(sc *SCtx, from uint, st *State, fe *uint) uses alloc mem io:
+run_cleanups_to(sc *SCtx, from uint, st *State) uses alloc mem io:
  // Do not re-enter an active cleanup through an invalid exit.
  if from < sc.defer_base: return
  i = sc.cleanups.len
- while i > from { i--; it = sc.cleanups[i]; _run_item(sc, it, st, fe) }
+ while i > from { i--; it = sc.cleanups[i]; _run_item(sc, it, st) }
 
 _tail_ret_vids(sc *SCtx, s, n uint, out *Vec<uint>, d uint) uses alloc:
  if n == 0: return
@@ -347,13 +347,13 @@ capture_ret_snap(sc *SCtx, id uint, st *State) RetSnap uses alloc:
 
 set_ret_snap(sc *SCtx, id uint, st *State) uses alloc { tmp = capture_ret_snap(sc, id, st); rsnap_move_into(&sc.ret_snap, &tmp) }
 
-run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uint) uses alloc mem io:
+run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State) uses alloc mem io:
  if from >= sc.cleanups.len: return
  has_act = false
  for i in from..sc.cleanups.len:
   it = sc.cleanups[i]
   if it.kind != CK_IMP || (it.bind_vid != sc.skip_ret_vid && it.bind_vid < st.live.len && (st.live[it.bind_vid] & drop_live.LV_LIVE) != 0) { has_act = true; break }
- if !has_act { run_cleanups_to(sc, from, st, fe); return }
+ if !has_act { run_cleanups_to(sc, from, st); return }
  // Each active result has its own borrow slot after the real locals.
  sent = st.flags.len + sc.defer_base; pre_inv = 0
  if snap.has:
@@ -364,7 +364,7 @@ run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uin
   for i..snap.own.b.len: st.borrows.push(BEdge{src=sent own=snap.own.b[i] field=snap.field})
   for i..snap.own.a.len: st.arena.push(BEdge{src=sent own=snap.own.a[i]})
   for i..snap.vids.len { v = snap.vids[i]; if i < 64 && v < st.inv_own.len && st.inv_own[v].own != NO { pre_inv |= 1 << i } }
- run_cleanups_to(sc, from, st, fe)
+ run_cleanups_to(sc, from, st)
  if snap.has:
   inv=Invalidation{own=NO}
   if sent<st.inv_own.len { inv=st.inv_own[sent]; st.inv_own[sent].own=NO }
@@ -390,8 +390,8 @@ run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uin
     emit_e130(sc, snap.eid | (1 << 28), snap.fi, snap.ln, snap.col, msg, inv.mutation,view)
 
 // A branch's result is live across its local cleanup even before it is bound.
-run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, dest byte) uses alloc mem io:
- if dest == drop_live.DEST_RET && sc.ret_snap.has { run_block_cleanups_ret(sc, from, st, fe); return }
+run_scope_cleanups(sc *SCtx, from uint, st *State, s,n uint, dest byte) uses alloc mem io:
+ if dest == drop_live.DEST_RET && sc.ret_snap.has { run_block_cleanups_ret(sc, from, st); return }
  if !drop_live.dest_discards(dest) && dest != drop_live.DEST_RET && n>0:
   sid=sc.sm.ctx.ids[s+n-1]; last=sc.sm.ctx.stmts[sid]
   if last.kind==SK_EXPR || last.kind==SK_IF || last.kind==SK_MATCH || last.kind==SK_TRUST:
@@ -401,11 +401,11 @@ run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, dest byte
     snap.own=safety_borrow.tail_owners(sc,s,n,st,sc.arm_view_ty)
     snap.has=snap.own.b.len!=0 || snap.own.a.len!=0
     snap.fi=last.file; snap.ln=last.line; snap.col=last.col; snap.eid=sid | (1<<27)
-   run_cleanups_checking_ret(sc,from,&snap,st,fe)
+   run_cleanups_checking_ret(sc,from,&snap,st)
    return
- run_cleanups_to(sc,from,st,fe)
+ run_cleanups_to(sc,from,st)
 
-run_block_cleanups_ret(sc *SCtx, from uint, st *State, fe *uint) uses alloc mem io:
+run_block_cleanups_ret(sc *SCtx, from uint, st *State) uses alloc mem io:
  if from >= sc.cleanups.len: return
  has = sc.ret_snap.has; fi = sc.ret_snap.fi; ln = sc.ret_snap.ln; col = sc.ret_snap.col; eid = sc.ret_snap.eid
  ob = vec.with_cap<uint>(sc.ret_snap.own.b.len); oa = vec.with_cap<uint>(sc.ret_snap.own.a.len); vs = vec.with_cap<uint>(sc.ret_snap.vids.len)
@@ -414,7 +414,7 @@ run_block_cleanups_ret(sc *SCtx, from uint, st *State, fe *uint) uses alloc mem 
   for i..sc.ret_snap.own.a.len: oa.push(sc.ret_snap.own.a[i])
   for i..sc.ret_snap.vids.len: vs.push(sc.ret_snap.vids[i])
  sn = RetSnap{has=has fi=fi ln=ln col=col eid=eid field=sc.ret_snap.field own=OwnPair{b=ob a=oa} vids=vs}
- run_cleanups_checking_ret(sc, from, &sn, st, fe)
+ run_cleanups_checking_ret(sc, from, &sn, st)
 
 loop_edge(sc *SCtx, is_brk bool, st *State) uses alloc:
  if sc.loops.len == 0: return
@@ -428,10 +428,10 @@ loop_edge(sc *SCtx, is_brk bool, st *State) uses alloc:
   else: _=state_union_chg(&sc.loops[i].cont,&edge)
  state_put(sc,edge)
 
-loop_jump(sc *SCtx, is_brk bool, st *State, fe *uint) uses alloc mem io:
+loop_jump(sc *SCtx, is_brk bool, st *State) uses alloc mem io:
  if sc.loops.len == 0: return
  d = sc.loops[sc.loops.len - 1].cleanup_depth
- run_cleanups_to(sc, d, st, fe)
+ run_cleanups_to(sc, d, st)
  loop_edge(sc, is_brk, st)
 
 state_reset_n(st *State, nloc uint) uses alloc:
@@ -461,12 +461,12 @@ state_put(sc *SCtx, s State) uses alloc:
  if sc.spool.len<32: sc.spool.push(s)
 
 // Body defers precede the postcondition. Its binding outlives both.
-finish_iteration(sc *SCtx, ed *LoopEdges, brk *State, has_brk *bool, st *State, mark, start, n uint, fe *uint) uses alloc mem io:
+finish_iteration(sc *SCtx, ed *LoopEdges, brk *State, has_brk *bool, st *State, mark, start, n uint) uses alloc mem io:
  if !st.diverged:
   for i..n: _=safety_expr.safety_expr(sc,sc.sm.ctx.ids[start+i],st,drop_live.DEST_READ)
  if sc.cleanups.len > mark:
-  if !st.diverged: run_cleanups_to(sc, mark, st, fe)
-  if ed.has_brk: run_cleanups_to(sc, mark, &ed.brk, fe)
+  if !st.diverged: run_cleanups_to(sc, mark, st)
+  if ed.has_brk: run_cleanups_to(sc, mark, &ed.brk)
   sc.cleanups.truncate(mark)
  if ed.has_brk:
   eb = _take_state(&ed.brk)

@@ -228,9 +228,6 @@ impl SCtx {
 }
 
 impl Checker<'_> {
-    pub(super) fn emit_e114(&mut self, id: ExprId, span: Span, msg: String) {
-        if self.seen_e114.insert(id.0) { self.diags.error("E114", span, msg); }
-    }
 
     pub(super) fn emit_e122(&mut self, sc: &mut SCtx, span: Span, msg: String) {
         if sc.seen_e122.insert((span.file.0, span.start)) { self.diags.error("E122", span, msg); }
@@ -244,11 +241,6 @@ impl Checker<'_> {
         if sc.seen_e132.insert(key) { self.diags.error("E132", span, msg); }
     }
 
-    pub(super) fn emit_e133(&mut self, span: Span, kind: &str, name: &str, ty: TyId) {
-        let ty = self.types.display(ty);
-        self.diags.error("E133", span, format!(
-            "uninitialized {kind} '{name}' contains non-null pointer, interface, or fn pointer '{ty}'"));
-    }
 
     pub(super) fn invalidate_owner(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span) {
         if !st.intra.is_empty() && skip.is_some() && skip != Some(owner) { self.intra_invalidate_off(st, owner, usize::MAX, 0, usize::MAX, false, Some(span)); }

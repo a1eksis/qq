@@ -130,7 +130,7 @@ impl Checker<'_> {
         Some(guard)
     }
 
-    fn run_cleanup_item(&mut self, arena: &Arena, item: &Cleanup, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+    fn run_cleanup_item(&mut self, arena: &Arena, item: &Cleanup, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         match item {
             Cleanup::Pending(id, trusted) => {
                 self.check_temp_cleanup(arena, sc, st, sum, *id);
@@ -162,8 +162,7 @@ impl Checker<'_> {
                 let diverged = std::mem::take(&mut st.diverged);
                 let outer = std::mem::replace(&mut sc.defer_base, sc.cleanups.len());
                 if let Stmt::Defer(body) = arena.get_stmt(*sid).0 {
-                    let mut dfe = *fe;
-                    self.safety_block(arena, body, sum, sc, st, Dest::Statement, &mut dfe);
+                    self.safety_block(arena, body, sum, sc, st, Dest::Statement);
                 }
                 sc.defer_base = outer;
                 (sc.in_trust, st.diverged) = (trust, diverged);
@@ -171,7 +170,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn run_cleanups_to(&mut self, arena: &Arena, from_depth: usize, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+    pub(super) fn run_cleanups_to(&mut self, arena: &Arena, from_depth: usize, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         // An invalid exit inside a defer must not re-enter the active cleanup.
         if from_depth < sc.defer_base || from_depth >= sc.cleanups.len() { return; }
         let mut later = Vec::new();
@@ -179,7 +178,7 @@ impl Checker<'_> {
             let frame = std::mem::take(&mut sc.cleanups[fi]);
             for item in frame.iter().rev() {
                 if let Cleanup::Defer { depth, .. } = item { later.extend(sc.scopes.drain(*depth..).rev()); }
-                self.run_cleanup_item(arena, item, sum, sc, st, fe);
+                self.run_cleanup_item(arena, item, sum, sc, st);
             }
             sc.cleanups[fi] = frame;
         }
@@ -241,13 +240,13 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_cleanups_checking_ret(&mut self, arena: &Arena, from_depth: usize, snap: Option<&RetSnap>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+    pub(super) fn run_cleanups_checking_ret(&mut self, arena: &Arena, from_depth: usize, snap: Option<&RetSnap>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         if from_depth >= sc.cleanups.len() || sc.cleanups[from_depth..].iter().all(Vec::is_empty) { return; }
         // A move can invalidate a view already packed with its owner. No cleanup ran to invalidate it.
         if snap.is_some() && sc.cleanups[from_depth..].iter().flatten().all(|c| {
             matches!(c, Cleanup::Implicit(v) if st.live.get(v).is_none_or(|bits| bits & super::implicit::LIVE == 0))
         }) {
-            return self.run_cleanups_to(arena, from_depth, sum, sc, st, fe);
+            return self.run_cleanups_to(arena, from_depth, sum, sc, st);
         }
         // A nested defer may itself contain a value-producing block.
         let sent = RET_SENTINEL - sc.defer_base as VarId;
@@ -265,7 +264,7 @@ impl Checker<'_> {
                 if root < 64 && super::safety_field::param_vec(*f) { st.param_roots |= 1 << root; st.param_views |= 1 << root; }
             }
         }
-        self.run_cleanups_to(arena, from_depth, sum, sc, st, fe);
+        self.run_cleanups_to(arena, from_depth, sum, sc, st);
         if let Some((span, eid, own, vids, field)) = snap {
             let sent_inv = st.invalidated.remove(&sent);
             st.borrows.remove(&sent);
@@ -332,9 +331,9 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn loop_jump(&mut self, arena: &Arena, is_break: bool, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+    pub(super) fn loop_jump(&mut self, arena: &Arena, is_break: bool, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let Some((depth, split_depth)) = sc.loops.last().map(|l| (l.cleanup_depth, l.split_depth)) else { return };
-        self.run_cleanups_to(arena, depth, sum, sc, st, fe);
+        self.run_cleanups_to(arena, depth, sum, sc, st);
         sc.splits.leave_loop(&mut st.split_facts, split_depth);
         if let Some(l) = sc.loops.last_mut() {
             if is_break {

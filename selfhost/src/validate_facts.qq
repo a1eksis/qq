@@ -1,0 +1,20 @@
+/// Adapter from interprocedural summaries to standalone validation facts.
+import ast.*; import tys.*; import validate_const.*
+import safety_sum; import std/vec
+
+struct ValidationFacts: constants ConstFacts, move_types Vec<byte>
+ValidationFacts.close() uses alloc { constants.close(); move_types.close() }
+ValidationFacts.is_move(ty uint) bool: ty<move_types.len && move_types[ty]!=0
+
+from_legacy(sm *Sema,sum const *safety_sum.SafetySum) ValidationFacts uses alloc:
+ out=ValidationFacts{constants=facts_new(sm.fns.len) move_types=vec.with_cap<byte>(sm.tys.len)}
+ for i..sm.fns.len:
+  f=ConstFnFacts{returns=sum.ret_b[i]|sum.ret_a[i] writes=sum.mut_param[i]|sum.closes_arg[i]|sum.stores_global[i]}
+  if sum.mut_self[i]!=0: f.writes|=1
+  sp=sum.stores.spans[i]
+  for d..sp.n:
+   row=sum.stores.rows[sp.start+d]; f.exports|=row
+   if d>0 && (row&1)!=0: f.receiver_export=true
+  out.constants.fns.push(f)
+ for ty..sm.tys.len: out.move_types.push(if sum.is_move_ty(sm,ty): 1 else: 0)
+ out

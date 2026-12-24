@@ -294,9 +294,6 @@ impl Checker<'_> {
         let Some((eid, borrowed)) = self.types.enum_id_of(sty) else { return };
         let alts = match &a.pat { Pattern::Or(ps) => ps.as_slice(), p => std::slice::from_ref(p) };
         let Some(first) = alts.first() else { return };
-        let en = &self.types.enums[eid.0 as usize];
-        let mut_b = binding_layout(first, en).find_map(|(b, t)| (b != "_" && !(borrowed && sum.is_move_ty(&self.types, t)) && super::safety_util::contains_mut_ptr(&self.types, t, &mut Vec::new())).then_some(t));
-        if let Some(bt) = mut_b { self.check_const_match(arena, arm.0, bt, sum, sc); }
         let readonly = borrowed && self.is_const_rooted(arena, arm.0, sum, sc);
         let en = &self.types.enums[eid.0 as usize];
         let takes = !borrowed && binding_layout(first, en).any(|(b, t)| b != "_" && sum.is_move_ty(&self.types, t));

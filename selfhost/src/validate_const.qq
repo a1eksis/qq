@@ -1,0 +1,150 @@
+/// Const storage policy shared by safety-analysis drivers.
+import ast.*; import tys.*
+import std/vec
+import safety_util; import safety_flags; import safety_arena; import safety_chk; import owned
+
+struct ConstFnFacts:
+ returns, writes, exports uint
+ receiver_export bool
+
+struct ConstFacts: fns Vec<ConstFnFacts>
+ConstFacts.close() uses alloc: fns.close()
+facts_new(count uint) ConstFacts uses alloc: ConstFacts{fns=vec.with_cap<ConstFnFacts>(count)}
+
+returns_receiver(facts const *ConstFacts,fid uint) bool:
+ fid>=facts.fns.len || (facts.fns[fid].returns&1)!=0
+
+slot_readonly(facts const *ConstFacts,fid,slot uint) bool:
+ if slot>=64 || fid>=facts.fns.len: return false
+ f const *ConstFnFacts=&facts.fns[fid]
+ ((f.returns|f.writes|f.exports)&(1<<slot))==0
+
+struct ConstCtx:
+ skip_checks, fn_has_mem bool
+ caller, global uint
+ with_const, locals Vec<uint>
+
+ctx_new() ConstCtx: ConstCtx{caller=NO global=NO}
+
+ConstCtx.close() uses alloc { with_const.close(); locals.close() }
+ConstCtx.bind(lid uint, readonly bool) uses alloc:
+ if readonly: locals.push(lid)
+
+_readonly(ids const *Vec<uint>,lid uint) bool:
+ i=ids.len
+ while i>0 { i--; if ids[i]==lid: return true }
+ false
+
+error(sm *Sema,id,fi,ln,col uint,msg str) uses alloc mem io:
+ if safety_util.set_has_add(&sm.seen_e114,id): err_code(sm.ctx,"E114",fi,ln,col,msg)
+
+_tail(sm *Sema,s,n uint,facts const *ConstFacts,cx const *ConstCtx) bool uses alloc mem:
+ if n==0: return false
+ st const *Stmt=&sm.ctx.stmts[sm.ctx.ids[s+n-1]]
+ if st.kind==SK_IF: return _if_rooted(sm,st.a,facts,cx)
+ if st.kind==SK_MATCH: return _match_rooted(sm,st.b,st.c,facts,cx)
+ st.kind==SK_EXPR && rooted(sm,st.a,facts,cx)
+
+_if_rooted(sm *Sema,id uint,facts const *ConstFacts,cx const *ConstCtx) bool uses alloc mem:
+ d=sm.ctx.ifs[id]
+ if _tail(sm,d.th_s,d.th_n,facts,cx)||_tail(sm,d.eb_s,d.eb_n,facts,cx): return true
+ for i..d.el_n { el=sm.ctx.elifs[d.el_s+i]; if _tail(sm,el.b_s,el.b_n,facts,cx): return true }
+ false
+
+_match_rooted(sm *Sema,first,count uint,facts const *ConstFacts,cx const *ConstCtx) bool uses alloc mem:
+ for i..count { ar=sm.ctx.arms[first+i]; if _tail(sm,ar.b_s,ar.b_n,facts,cx): return true }
+ false
+
+// Follow result paths. Methods may return fresh storage from a const receiver.
+rooted(sm *Sema,id uint,facts const *ConstFacts,cx const *ConstCtx) bool uses alloc mem:
+ ctx=sm.ctx; addr=false
+ while id!=NO && id<sm.einfo.len:
+  ei const *ExprInfo=&sm.einfo[id]; ty=ei.ty
+  if (ei.arr_flags&ARR_CONST)!=0 || ei.rk==RK_CONST_ARR: return true
+  if !addr && ty!=NO:
+   t const *Ty=&sm.tys[ty]
+   if t.kind==K_STR || (t.flag && (t.kind in K_PTR,K_SLICE)): return true
+  addr=false
+  if ei.rk==RK_WITH_FIELD: return _readonly(&cx.with_const,ei.r1)
+  if ei.rk==RK_LOCAL && _readonly(&cx.locals,ei.r1): return true
+  ex const *Expr=&ctx.exprs[id]; k=ex.kind
+  if k in EK_FIELD,EK_INDEX,EK_DEREF,EK_TRY,EK_SLICE: id=ex.a
+  elif k==EK_ADDROF { id=ex.a; addr=true }
+  elif k==EK_CAST: id=ex.b
+  elif k==EK_CALL:
+   ce const *ExprInfo=&sm.einfo[ex.a]
+   if ce.rk==RK_METHOD && ce.r2==0 && returns_receiver(facts,ce.r1): id=ctx.exprs[ex.a].a
+   elif ce.rk==RK_IFACE_CALL:
+    iid=ce.r1; mi=ce.r2
+    return rooted(sm,ctx.exprs[ex.a].a,facts,cx) && iface_receiver(sm,facts,iid,mi,true)
+   else: return false
+  elif k==EK_COALESCE:
+   b=ex.b
+   return rooted(sm,ex.a,facts,cx)||rooted(sm,b,facts,cx)
+  elif k==EK_IF: return _if_rooted(sm,ex.a,facts,cx)
+  elif k==EK_MATCH: return _match_rooted(sm,ex.b,ex.c,facts,cx)
+  elif k==EK_CATCH:
+   first=ex.b; count=ex.c
+   if rooted(sm,ex.a,facts,cx): return true
+   for i..count { ar=ctx.carms[first+i]; if _tail(sm,ar.b_s,ar.b_n,facts,cx): return true }
+   return false
+  else: return false
+ false
+
+writes_receiver(sm *Sema,facts const *ConstFacts,fid uint) bool uses alloc:
+ if fid>=facts.fns.len: return true
+ f const *ConstFnFacts=&facts.fns[fid]
+ if (f.writes&1)!=0: return true
+ if !f.receiver_export: return false
+ elem=safety_flags.cell_method_elem(sm,fid,"Cell","swap")
+ elem==NO || safety_util.contains_mut_ptr0(sm,elem)
+
+_receiver_effect(sm *Sema,facts const *ConstFacts,fid uint,returns bool) bool uses alloc:
+ if returns: returns_receiver(facts,fid)
+ else: writes_receiver(sm,facts,fid)
+
+iface_receiver(sm *Sema,facts const *ConstFacts,iid,mi uint,returns bool) bool uses alloc mem:
+ known=false
+ for ii..sm.iimpls.len:
+  imp=sm.iimpls[ii]
+  if imp.iid==iid:
+   known=true
+   if _receiver_effect(sm,facts,sm.tids[imp.fids_s+mi],returns): return true
+ use tmp=vec.new<uint>()
+ for sid..sm.structs.len:
+  if safety_arena.struct_impls_iface(sm,sid,iid,&tmp):
+   known=true
+   if _receiver_effect(sm,facts,tmp[mi],returns): return true
+ !known
+
+note_std_recv_mem(sm *Sema,recv uint,cx const *ConstCtx) uses alloc mem io:
+ if !cx.skip_checks: safety_chk.note_std_recv_mem(sm,cx.caller,cx.global,recv)
+
+check_std_iface_recv_mem(sm *Sema,recv,iid,mi uint,facts const *ConstFacts,cx const *ConstCtx,is_close bool) uses alloc mem io:
+ if cx.skip_checks: return
+ im=sm.imethods[sm.ifaces[iid].im_s+mi]
+ returns=iface_receiver(sm,facts,iid,mi,true)
+ if is_close || iface_receiver(sm,facts,iid,mi,false) || safety_chk.std_recv_mut_or_eff(sm,recv,im.ret,im.eff,returns):
+  note_std_recv_mem(sm,recv,cx)
+
+_method_error(sm *Sema,id,fi,ln,col uint,name str) uses alloc mem io:
+ if safety_util.set_has_add(&sm.seen_e114,id):
+  msg=pool.join3(&sm.ctx.sp,"cannot call mutating method '",name,"' on 'const' receiver")
+  err_code(sm.ctx,"E114",fi,ln,col,msg)
+
+check_method_call(sm *Sema,id,recv,fid uint,facts const *ConstFacts,cx const *ConstCtx,is_close bool=false) uses alloc mem io:
+ if cx.skip_checks: return
+ writes=is_close || writes_receiver(sm,facts,fid)
+ f const *FnInfo=&sm.fns[fid]
+ if writes || safety_chk.std_recv_mut_or_eff(sm,recv,f.ret,f.decl_eff|f.inf_eff,returns_receiver(facts,fid)):
+  note_std_recv_mem(sm,recv,cx)
+ if writes && !cx.fn_has_mem && rooted(sm,recv,facts,cx):
+  name=if owned.is_invoke(sm,fid): "closure" else: sm.fns[fid].name
+  ex const *Expr=&sm.ctx.exprs[id]
+  _method_error(sm,id,ex.file,ex.line,ex.col,name)
+
+check_iface_call(sm *Sema,id,recv,iid,mi uint,facts const *ConstFacts,cx const *ConstCtx) uses alloc mem io:
+ check_std_iface_recv_mem(sm,recv,iid,mi,facts,cx,false)
+ if !cx.skip_checks && !cx.fn_has_mem && rooted(sm,recv,facts,cx) && iface_receiver(sm,facts,iid,mi,false):
+  ex const *Expr=&sm.ctx.exprs[id]
+  _method_error(sm,id,ex.file,ex.line,ex.col,sm.imethods[sm.ifaces[iid].im_s+mi].name)

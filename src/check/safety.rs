@@ -36,28 +36,24 @@ impl Checker<'_> {
     pub(super) fn check_safety(&mut self, arena: &Arena, start: usize, sum: SafetySummaries) -> bool {
         if start == 0 { self.closure_capture_arena.clear(); self.closure_capture_borrows.clear(); self.closure_capture_intra.clear(); }
         if !self.diags.has_errors() { self.check_erased_retention(&sum); }
+        let end = self.fn_bodies.len();
+        let facts = super::validate_facts::from_legacy(self, &sum);
+        if start == 0 { self.validate_globals(arena, &facts); }
         let mut seen = Vec::new();
         for gi in 0..if start == 0 { self.globals.len() } else { 0 } {
-            let (gt, init, gspan, gmod, gname) = {
+            let (gt, init, gspan, gmod) = {
                 let g = &self.globals[gi];
-                (g.ty, g.init, g.span, g.module, g.name.clone())
+                (g.ty, g.init, g.span, g.module)
             };
             let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod) || thread::is_cell_mod(self.mod_meta(), gmod));
             sc.cur_global = Some(gi);
-            if init.is_none() {
-                if has_nonnull_default(&self.types, self.mod_meta(), gt, &mut Vec::new()) {
-                    self.emit_e133(gspan, "global", &gname, gt);
-                } else if self.ty_has_no_empty(gmod, gt, &mut Vec::new()) {
-                    self.diags.error("E105", gspan, format!("uninitialized global '{gname}' contains resource handle '{}'", self.types.display(gt)));
-                }
-            }
             self.check_chan_send(gt, gspan, &mut sc);
             if let Some(ie) = init {
                 let mut st = State::default();
                 self.safety_expr(arena, ie, &sum, &mut sc, &mut st, Dest::Move);
             }
         }
-        for bi in start..self.fn_bodies.len() {
+        for bi in start..end {
             // Compiler-generated adapters transfer ownership with explicit operations.
             // Their source arguments and each concrete closure body are checked normally.
             if self.erased.generated.contains(&self.fn_bodies[bi].0) { continue; }
@@ -107,12 +103,11 @@ impl Checker<'_> {
             }
             self.check_chan_send(ret, sig_span, &mut sc);
             let body = std::mem::take(&mut self.fn_bodies[bi].4);
-            let mut frame_est = 0u64;
-            self.safety_block(arena, &body, &sum, &mut sc, &mut st, if ret == self.types.void { Dest::Statement } else { Dest::Return }, &mut frame_est);
-            if frame_est > MAX_TYPE_BYTES {
-                let nm = self.fns[fi].display_name(&self.types);
-                self.diags.error("E117", sig_span, format!("function '{nm}' local stack size exceeds 1 GiB"));
-            }
+            // A const diagnostic takes precedence over a dependent owner mutation.
+            let fid = self.fn_bodies[bi].0;
+            let locals = self.validate_body(arena, fid, &body, &facts);
+            self.safety_block(arena, &body, &sum, &mut sc, &mut st, if ret == self.types.void { Dest::Statement } else { Dest::Return });
+            self.validate_frame(fid, locals);
             self.fn_bodies[bi].4 = body;
         }
         !self.globals.is_empty() && self.drops.implicit.owners.iter()
@@ -138,7 +133,7 @@ impl Checker<'_> {
         escapes
     }
 
-    pub(super) fn safety_place(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, _fe: &mut u64) -> bool {
+    pub(super) fn safety_place(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         match arena.get_expr(id).0 {
             Expr::Ident(_) => {
                 self.safety_expr(arena, id, sum, sc, st, Dest::Read);
@@ -154,7 +149,7 @@ impl Checker<'_> {
             Expr::Deref(p) => self.safety_expr(arena, *p, sum, sc, st, Dest::Read),
             Expr::Field { base, .. } => {
                 if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { self.safety_expr(arena, *base, sum, sc, st, Dest::Read) }
-                else if self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) { self.safety_place(arena, *base, sum, sc, st, _fe) }
+                else if self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) { self.safety_place(arena, *base, sum, sc, st) }
                 else { self.safety_expr(arena, *base, sum, sc, st, Dest::Read) }
             }
             Expr::Index { base, idx, .. } => {
@@ -165,7 +160,7 @@ impl Checker<'_> {
                     let e = self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
                     e || (!matches!(self.types.get(bt), Ty::Ptr { .. }) && self.local_root_vid(arena, *base, sc).is_some_and(|v| !sc.params.contains_key(&v)))
                 } else {
-                    self.safety_place(arena, *base, sum, sc, st, _fe)
+                    self.safety_place(arena, *base, sum, sc, st)
                 };
                 self.check_index_arg(arena, *base, *idx, sum, sc, st);
                 b_esc
@@ -175,7 +170,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_block(&mut self, arena: &Arena, stmts: &[StmtId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
+    pub(super) fn safety_block(&mut self, arena: &Arena, stmts: &[StmtId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         let depth = sc.scopes.len();
         sc.splits.depth += 1;
         sc.scopes.push(FxMap::default());
@@ -190,7 +185,7 @@ impl Checker<'_> {
             let is_t = i + 1 == stmts.len();
             if is_t { sc.arm_view_ty = arm_vt; }
             if dest == Dest::Return && is_t { sc.ret_snap = None; }
-            last = self.safety_stmt(arena, sid, sum, sc, st, if is_t { dest } else { Dest::Statement }, fe);
+            last = self.safety_stmt(arena, sid, sum, sc, st, if is_t { dest } else { Dest::Statement });
         }
         sc.arm_view_ty = arm_vt;
         let d = sc.cleanups.len() - 1;
@@ -200,7 +195,7 @@ impl Checker<'_> {
                 self.snapshot_arm_owners(arena, stmts, arm_vt, sum, sc, st);
                 if sc.cleanups[d].is_empty() { None } else { self.scope_result(arena, stmts, sum, sc, st) }
             };
-            self.run_cleanups_checking_ret(arena, d, snap.as_ref(), sum, sc, st, fe);
+            self.run_cleanups_checking_ret(arena, d, snap.as_ref(), sum, sc, st);
         }
         sc.arm_view_ty = arm_vt;
         sc.cleanups.pop();
@@ -211,24 +206,19 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn safety_stmt(&mut self, arena: &Arena, sid: StmtId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
+    fn safety_stmt(&mut self, arena: &Arena, sid: StmtId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         let (node, span) = arena.get_stmt(sid);
         match node {
             Stmt::Expr(e) => return self.safety_tail_expr(arena, *e, sum, sc, st, dest),
             Stmt::DeclVar { name, value, .. } => {
                 let vt = self.stmt_var_ty.get(&sid).copied().unwrap_or(NO_TY);
-                if vt != NO_TY { *fe = fe.saturating_add(self.types.layout(vt).size.max(1)); }
                 let (mut esc, pa, own) = if let Some(v) = value {
                     let pa = self.is_param_alias_expr(arena, *v, sum, sc, st);
                     self.move_views(sc, st, *v, vt, (2, sid.0), name);
-                    self.check_const_value(arena, *v, Some(vt), sum, sc);
                     if name != "_" { self.check_temp_owner_view(arena, *v, vt, sum, sc); }
                     let e = self.safety_expr(arena, *v, sum, sc, st, self.view_dest(*v, vt, sum));
                     (e, pa, self.binding_owners(arena, *v, vt, sum, sc, st))
                 } else {
-                    if !sc.in_trust && !sc.fn_has_mem && vt != NO_TY && self.check_nonnull_ty(vt) {
-                        self.emit_e133(span, "variable", name, vt);
-                    }
                     (false, false, Default::default())
                 };
                 if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc, sum, sc, st); }
@@ -243,7 +233,7 @@ impl Checker<'_> {
             Stmt::UseBind { name, value } => {
                 let pa = self.is_param_alias_expr(arena, *value, sum, sc, st);
                 self.move_views(sc, st, *value, self.expr_ty[value.0 as usize], (3, sid.0), name);
-                self.check_const_value(arena, *value, self.stmt_var_ty.get(&sid).copied(), sum, sc); let esc = self.safety_expr(arena, *value, sum, sc, st, Dest::Move);
+                let esc = self.safety_expr(arena, *value, sum, sc, st, Dest::Move);
                 let own = self.expr_owners(arena, *value, sum, sc, st);
                 let vid = self.def_local(arena, (3, sid.0), name, Some(*value), sum, sc, st);
                 if let Some(&vt) = self.stmt_var_ty.get(&sid) { sc.set_var_ty(vid, vt); self.check_chan_send(vt, span, sc); }
@@ -252,11 +242,11 @@ impl Checker<'_> {
                 st.raii.insert(vid);
                 self.register_raii(arena, sid, vid, *value, span, sum, sc, st);
             }
-            Stmt::Unpack { names, value, shadow } => self.safety_unpack(arena, sid, names, *value, *shadow, span, sum, sc, st, fe),
-            Stmt::Assign { target, op, value } => self.safety_assign(arena, sid, *target, *op, *value, span, sum, sc, st, fe),
+            Stmt::Unpack { names, value, shadow } => self.safety_unpack(arena, sid, names, *value, *shadow, span, sum, sc, st),
+            Stmt::Assign { target, op, value } => self.safety_assign(arena, sid, *target, *op, *value, span, sum, sc, st),
             Stmt::IncDec { target, .. } => {
                 self.safety_expr(arena, *target, sum, sc, st, Dest::Place);
-                self.check_const_write_target(arena, *target, sum, sc); self.arm_write(arena, *target, sid, sc, st);
+                self.arm_write(arena, *target, sid, sc, st);
                 self.invalidate_target(arena, sum, sc, st, *target, target.0 | (1 << 30), span);
                 if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, *target) || self.ty_has_ar_expr(&sum.has_ar, *target)) { self.invalidate_target_arena(arena, sum, sc, st, *target, span); }
             }
@@ -265,7 +255,7 @@ impl Checker<'_> {
                 let is_p = self.escape_store_target(arena, *target, sum, sc, st, true).is_some();
                 let vid = self.local_root_vid(arena, *target, sc);
                 let is_c = self.is_const_rooted(arena, *target, sum, sc);
-                self.check_const_value(arena, *target, None, sum, sc); let e_esc = self.safety_expr(arena, *target, sum, sc, st, Dest::Read);
+                let e_esc = self.safety_expr(arena, *target, sum, sc, st, Dest::Read);
                 let is_l = e_esc || (!self.is_ty(*target, |t| matches!(t, Ty::Ptr { .. })) && vid.is_some());
                 if let Some((key, _)) = self.stmt_with_key.get(&sid) {
                     let place = self.with_place(arena, *target, sc);
@@ -274,50 +264,49 @@ impl Checker<'_> {
                     sc.with_roots.insert(key.clone(), WithRoot { is_param_esc: is_p, is_local_esc: is_l, is_const: is_c, vid, place, aliases, owner, named });
                 }
             }
-            Stmt::Return(val) => { self.function_exit(arena, *val, sum, sc, st, fe); st.diverged = true; }
-            Stmt::Fail(_) => { self.function_exit(arena, None, sum, sc, st, fe); st.diverged = true; }
-            Stmt::Break => { self.loop_jump(arena, true, sum, sc, st, fe); st.diverged = true; }
-            Stmt::Continue => { self.loop_jump(arena, false, sum, sc, st, fe); st.diverged = true; }
+            Stmt::Return(val) => { self.function_exit(arena, *val, sum, sc, st); st.diverged = true; }
+            Stmt::Fail(_) => { self.function_exit(arena, None, sum, sc, st); st.diverged = true; }
+            Stmt::Break => { self.loop_jump(arena, true, sum, sc, st); st.diverged = true; }
+            Stmt::Continue => { self.loop_jump(arena, false, sum, sc, st); st.diverged = true; }
             Stmt::Guard { cond, action } => {
                 self.safety_expr(arena, *cond, sum, sc, st, Dest::Read);
                 match action {
                     GuardAction::Return(v) => {
                         let mut gs = st.clone();
-                        self.function_exit(arena, *v, sum, sc, &mut gs, fe);
+                        self.function_exit(arena, *v, sum, sc, &mut gs);
                     }
-                    GuardAction::Fail(_) => { let mut gs = st.clone(); self.function_exit(arena, None, sum, sc, &mut gs, fe); }
-                    GuardAction::Break | GuardAction::Continue => { let mut gs = st.clone(); self.loop_jump(arena, matches!(action, GuardAction::Break), sum, sc, &mut gs, fe); }
+                    GuardAction::Fail(_) => { let mut gs = st.clone(); self.function_exit(arena, None, sum, sc, &mut gs); }
+                    GuardAction::Break | GuardAction::Continue => { let mut gs = st.clone(); self.loop_jump(arena, matches!(action, GuardAction::Break), sum, sc, &mut gs); }
                 }
             }
             Stmt::If { cond_bind, cond, then_body, elifs, else_body } =>
-                return self.safety_if(arena, &IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest, fe),
-            Stmt::Match { scrut, arms } => return self.safety_match(arena, *scrut, arms, sum, sc, st, dest, fe),
+                return self.safety_if(arena, &IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest),
+            Stmt::Match { scrut, arms } => return self.safety_match(arena, *scrut, arms, sum, sc, st, dest),
             Stmt::While { bind, cond, invs, body } => {
-                self.safety_loop(arena, &LoopParts { sid, cond: Some(*cond), vars: [bind.as_deref(), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), filter: None, invs, body }, sum, sc, st, fe);
+                self.safety_loop(arena, &LoopParts { sid, cond: Some(*cond), vars: [bind.as_deref(), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), filter: None, invs, body }, sum, sc, st);
             }
             Stmt::ForRange { var, start, end, filter, invs, body, .. } => {
                 self.safety_expr(arena, *start, sum, sc, st, Dest::Read);
                 self.safety_expr(arena, *end, sum, sc, st, Dest::Read);
                 self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), None], v0_esc: false,
-                    v0_pa: false, v0_owners: Default::default(), filter: *filter, invs, body }, sum, sc, st, fe);
+                    v0_pa: false, v0_owners: Default::default(), filter: *filter, invs, body }, sum, sc, st);
             }
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
                 let ipa = self.is_param_alias_expr(arena, *iter, sum, sc, st);
                 let ie = self.safety_expr(arena, *iter, sum, sc, st, Dest::Read);
                 let elem = self.stmt_var_ty.get(&sid).copied();
-                if let Some(et) = elem {
-                    self.check_const_for(arena, *iter, et, span, sum, sc);
-                    if sum.is_move_ty(&self.types, et) { self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for' (use '.iter_ref()' to borrow, '.into_iter()' to consume, or index with '&')".into()); }
+                if let Some(et) = elem && sum.is_move_ty(&self.types, et) {
+                    self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for' (use '.iter_ref()' to borrow, '.into_iter()' to consume, or index with '&')".into());
                 }
                 let mark = sc.iter_owners.len();
                 let iown = self.element_owners(arena, *iter, elem, sum, sc, st);
-                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), idx_var.as_deref()], v0_esc: ie, v0_pa: ipa, v0_owners: iown, filter: *filter, invs, body }, sum, sc, st, fe);
+                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), idx_var.as_deref()], v0_esc: ie, v0_pa: ipa, v0_owners: iown, filter: *filter, invs, body }, sum, sc, st);
                 sc.iter_owners.truncate(mark);
             }
             Stmt::Defer(body) => self.register_defer(arena, sid, body, sum, sc, st),
             Stmt::Trust { body, .. } => {
                 let prev = sc.in_trust; sc.in_trust = true;
-                let r = self.safety_block(arena, body, sum, sc, st, dest, fe);
+                let r = self.safety_block(arena, body, sum, sc, st, dest);
                 sc.in_trust = prev;
                 return r;
             }
@@ -326,7 +315,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn safety_assign(&mut self, arena: &Arena, sid: StmtId, target: ExprId, op: AssignOp, value: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+    fn safety_assign(&mut self, arena: &Arena, sid: StmtId, target: ExprId, op: AssignOp, value: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let (te, tt) = (arena.get_expr(target).0, self.expr_ty[target.0 as usize]);
         if op == AssignOp::Set && matches!(te, Expr::Deref(_)) { self.plan_deref(arena, target, sc, sum); }
         let (mark, indirect) = (sc.index_roots.len(), indirect_target(arena, target));
@@ -347,7 +336,6 @@ impl Checker<'_> {
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
             else if op == AssignOp::Set { self.view_dest(value, tt, sum) } else { Dest::Read };
         if matches!(op, AssignOp::Set | AssignOp::QQ) && dest != Dest::Discard {
-            if op == AssignOp::Set { self.check_const_value(arena, value, Some(tt), sum, sc); }
             self.check_temp_owner_view(arena, value, tt, sum, sc);
         }
         let mut val_esc = if reserved && op == AssignOp::QQ { self.lazy_operands(arena, &[value], 0, sum, sc, st, Dest::Move) }
@@ -371,7 +359,6 @@ impl Checker<'_> {
                     v
                 }
                 None => {
-                    if tt != NO_TY { *fe = fe.saturating_add(self.types.layout(tt).size.max(1)); }
                     let v = self.def_local(arena, (1, sid.0), n, Some(value), sum, sc, st);
                     self.track_local(sc, st, sum, Binding::Local(sid, 0), v, tt, span, true);
                     v
@@ -400,7 +387,7 @@ impl Checker<'_> {
         if owning && !restored && dest != Dest::Discard {
             self.replace_field(arena, sid, target, reinit, &own, sum, sc, st);
         }
-        self.check_const_write_target(arena, target, sum, sc); self.arm_write(arena, target, sid, sc, st);
+        self.arm_write(arena, target, sid, sc, st);
         self.invalidate_target(arena, sum, sc, st, target, target.0 | (1 << 30), span);
         if !sc.in_trust && ((owning && !restored) || self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
@@ -423,7 +410,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_if(&mut self, arena: &Arena, p: &IfParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
+    pub(super) fn safety_if(&mut self, arena: &Arena, p: &IfParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         let (mut acc, has_else, mut esc, mut rsnap) = (None, !p.else_body.is_empty(), false, None);
         let mut branch = |cond: ExprId, bind: Option<&str>, body: &[StmtId], cur: &mut State| {
             let arg = self.binding_dest(arena, cond, bind.is_some(), sum);
@@ -439,7 +426,7 @@ impl Checker<'_> {
             }
             sc.ret_snap = None;
             let out = if has_else { dest } else { Dest::Statement };
-            esc |= self.safety_arm(arena, body, sum, sc, &mut arm, out, fe) && has_else;
+            esc |= self.safety_arm(arena, body, sum, sc, &mut arm, out) && has_else;
             if out == Dest::Return && !arm.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
             sc.scopes.pop();
             sc.match_owners.truncate(mark);
@@ -452,7 +439,7 @@ impl Checker<'_> {
         }
         if has_else {
             sc.ret_snap = None;
-            esc |= self.safety_arm(arena, p.else_body, sum, sc, &mut cur, dest, fe);
+            esc |= self.safety_arm(arena, p.else_body, sum, sc, &mut cur, dest);
             if dest == Dest::Return && !cur.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
         }
         if dest == Dest::Return { sc.ret_snap = rsnap; }
@@ -464,7 +451,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_match(&mut self, arena: &Arena, scrut: ExprId, arms: &[MatchArm], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
+    pub(super) fn safety_match(&mut self, arena: &Arena, scrut: ExprId, arms: &[MatchArm], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         let spa = self.is_param_alias_expr(arena, scrut, sum, sc, st);
         let binding = self.binding_dest(arena, scrut, true, sum);
         let se = self.safety_expr(arena, scrut, sum, sc, st, binding);
@@ -478,7 +465,7 @@ impl Checker<'_> {
             let mark = sc.match_owners.len();
             self.bind_pat(arena, (scrut, i), a, st_ty, sum, sc, &mut sa, se, spa, &sown, root);
             sc.ret_snap = None;
-            esc |= self.safety_arm(arena, &a.body, sum, sc, &mut sa, dest, fe);
+            esc |= self.safety_arm(arena, &a.body, sum, sc, &mut sa, dest);
             if dest == Dest::Return && !sa.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
             sc.match_owners.truncate(mark);
             sc.scopes.pop();

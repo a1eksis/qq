@@ -124,7 +124,7 @@ impl Checker<'_> {
         own
     }
 
-    pub(super) fn safety_loop(&mut self, arena: &Arena, lp: &LoopParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+    pub(super) fn safety_loop(&mut self, arena: &Arena, lp: &LoopParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let mark = sc.match_owners.len();
         sc.auto.lseq += 1;
         let myl = sc.auto.lseq;
@@ -181,8 +181,7 @@ impl Checker<'_> {
             if binding { sc.cleanups.push(std::mem::take(&mut sc.auto.bindings)); }
             edges.cleanup_depth = sc.cleanups.len();
             sc.loops.push(edges);
-            let mut lfe = *fe;
-            self.safety_block(arena, lp.body, sum, sc, &mut ls, Dest::Statement, if iter == 0 { fe } else { &mut lfe });
+            self.safety_block(arena, lp.body, sum, sc, &mut ls, Dest::Statement);
             let mut edges = sc.loops.pop().unwrap();
             if !ls.diverged {
                 if edges.has_cont { edges.cont.union_from(&ls); }
@@ -194,8 +193,8 @@ impl Checker<'_> {
             }
             if binding {
                 let depth = sc.cleanups.len() - 1;
-                if edges.has_cont { self.run_cleanups_to(arena, depth, sum, sc, &mut edges.cont, &mut lfe); }
-                if edges.has_brk { self.run_cleanups_to(arena, depth, sum, sc, &mut edges.brk, &mut lfe); }
+                if edges.has_cont { self.run_cleanups_to(arena, depth, sum, sc, &mut edges.cont); }
+                if edges.has_brk { self.run_cleanups_to(arena, depth, sum, sc, &mut edges.brk); }
                 sc.cleanups.pop();
             }
             if edges.has_cont { self.check_loop_escapes(arena, lp.sid, &edges.cont, sum, sc, myl); }

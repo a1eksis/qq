@@ -9,21 +9,6 @@ pub(super) struct BoundPlace {
 }
 
 impl Checker<'_> {
-    pub(super) fn check_struct_lit_init(&mut self, sid: StructId, ty: TyId, fields: &[LitField], span: Span, sc: &SCtx) {
-        if sc.in_trust || sc.fn_has_mem || self.vec_buf_elem(ty).is_some() { return; }
-        let si = &self.types.structs[sid.0 as usize];
-        let mut init = vec![false; si.fields.len()];
-        for (i, lf) in fields.iter().enumerate() {
-            if let Some(fnm) = &lf.name { if let Some(k) = si.field_index(fnm) { init[k] = true; } } else if i < init.len() { init[i] = true; }
-        }
-        let sname = si.name.clone();
-        let flds: Vec<(String, TyId)> = si.fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
-        for (k, (fnm, fty)) in flds.into_iter().enumerate() {
-            if !init[k] && super::safety_util::has_nonnull_default(&self.types, self.mod_meta(), fty, &mut Vec::new()) {
-                self.diags.error("E133", span, format!("struct literal '{sname}' omits non-null field '{fnm}'"));
-            }
-        }
-    }
 
     pub(super) fn named_array_arg(&self, id: ExprId, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> bool {
         self.is_borrowed_view(id, self.view_param_type(id, callee, res, pi))

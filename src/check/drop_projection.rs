@@ -167,13 +167,13 @@ impl Checker<'_> {
         match arena.get_expr(recv).0 {
             Expr::StructLit { .. } => {}
             Expr::Call { .. } if self.par_deref_owner(recv, getter, sid) => {
-                self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Deref);
+                self.drop_scoped_temp(arena, sc, recv, Temp::Deref, None);
                 return;
             }
             Expr::Call { .. } if self.free_call(recv).is_some_and(|f| !self.fns[f.0 as usize].fallible) => {}
             _ => return,
         }
-        if self.fresh_base(arena, recv, false, sum) { self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Deref); }
+        if self.fresh_base(arena, recv, false, sum) { self.drop_scoped_temp(arena, sc, recv, Temp::Deref, None); }
     }
 
     // A const pointer may borrow the fresh record or one scalar field through dispatch.
@@ -223,7 +223,9 @@ impl Checker<'_> {
             None if self.expr_ty[call.0 as usize] == self.types.void && matches!(arena.get_expr(call).0, Expr::FStr(_)) => {}
             _ => return,
         }
-        self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Pending);
+        if let Expr::Binary { lhs, .. } = *arena.get_expr(call).0 {
+            self.drop_scoped_temp(arena, sc, recv, Temp::Pending, (ai == 1).then_some(lhs));
+        } else { self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Pending); }
     }
 
     // Return the live owner. Projected callbacks borrow their entire temporary
@@ -356,7 +358,6 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_push_fstr_recv(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries, (push_fn, r, id): (FnId, ExprId, ExprId)) {
-        self.check_const_method_call(arena, id, r, push_fn, arena.get_expr(id).1, sum, sc, false);
         if self.plan_receiver(arena, sc, sum, push_fn, r, id).is_none() { self.check_receiver_temp(arena, sc, sum, push_fn, r, id); }
         self.safety_expr(arena, r, sum, sc, st, self.receiver_dest(r, sum));
     }

@@ -1,0 +1,33 @@
+/// Byte boundaries shared by the lexer and formatter.
+
+// Detect invalid line breaks before a comment can consume the following code.
+pkg issue(s str) (uint, str):
+ if str.starts_with(s,"\xef\xbb\xbf"): return (0,"remove the UTF-8 byte order mark (BOM)")
+ i=0
+ while off=str.index_of_byte(s[i..],'\r'):
+  i+=off
+  if i+1==s.len || s[i+1]!='\n': return (i,"bare carriage return (CR), use LF or CRLF")
+  i+=2
+ (0,"")
+
+// Return the exclusive end, closing quote status and line position after the literal.
+// In an interpolation, q=1 denotes a string delimited by escaped double quotes.
+pkg scan_fstr(s str, st uint, ln uint=1, ls uint=0) (uint, bool, uint, uint):
+ n = s.len; j = st + 2; d = 0; q byte = 0
+ while j < n:
+  b = s[j]
+  if b == '\\' && (d == 0 || q != 0) && j + 1 < n { if q == 1 && s[j + 1] == '"' { q = 0 }; j++; b = s[j] }
+  elif q != 0 { if q != 1 && b == q: q = 0 }
+  elif d == 0:
+   if b == '"': return (j + 1, true, ln, ls)
+   if b == '\n' || b == '\r': break
+   if b == '{' { if j + 1 < n && s[j + 1] == '{' { j += 2; continue }; d = 1; j++; continue }
+   if b == '}' && j + 1 < n && s[j + 1] == '}' { j += 2; continue }
+  else:
+   if b == '\\' && j + 1 < n && s[j + 1] == '"' { q = 1; j += 2; continue }
+   if b == '"' || b == '\'': q = b
+   elif b == '{': d++
+   elif b == '}': d--
+  if b == '\n' { ln++; ls=j+1 }
+  j++
+ (j, false, ln, ls)

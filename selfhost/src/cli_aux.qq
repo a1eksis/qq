@@ -144,8 +144,7 @@ _write_atomic(sp *Pool, dst str, data str) bool uses io alloc mem:
  false
 
 cmd_fmt(st, n uint) int uses io alloc mem state:
- mode = fmt.FM_CANON
- chk_only = false; write_back = false
+ mode = fmt.FM_CANON; chk_only = false; write_back = false
  use files=vec.new<str>()
  for i in st..n:
   a = os.argv(i)
@@ -161,17 +160,18 @@ cmd_fmt(st, n uint) int uses io alloc mem state:
   ent=resolve_entry(&sp)
   if ent.len==0: return 2
   files.push(ent)
- diff_n = 0; fail_n = 0
- input=str.buf_new()
+ diff_n = 0; fail_n = 0; input=str.buf_new()
  for fp in files:
   fs.read_into(fp,&input) !_ { io.eprint("qq fmt: read failed: "); io.eprintln(fp); fail_n++; continue }
   raw=input.as_str()
+  _,msg=lex_source.issue(raw)
+  if msg.len>0 || !str.is_utf8(raw):
+   io.eprint(fp); io.eprint(": qq fmt: "); io.eprintln(if msg.len>0: msg else: "invalid UTF-8 source"); fail_n++; continue
   use ob=fmt.format_file(raw,mode); out=ob.as_str()
   changed = out != raw
   if chk_only { if changed { io.println(fp); diff_n++ } }
   elif write_back { if changed && !_write_atomic(&sp, fp, out): fail_n++ }
   else: io.print(out)
-
  if fail_n > 0 || (chk_only && diff_n > 0): 1 else: 0
 
 _stack_bytes(s str) ?uint:

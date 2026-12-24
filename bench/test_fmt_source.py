@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Check source validity, comment boundaries and stable formatting across both lexers."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+LITERAL = br'f"{\"x//}\"}"'
+SOURCE = (b"/// Preserve docs.\nmain() uses alloc:\n  _ = " + LITERAL +
+          b" // tail\n  _ = 0 // next\n")
+BARE_CR = (
+    b"main() uint:\r 1\n",
+    b"main() uint: 1 // tail\rbad syntax\n",
+    b"// line\rbad syntax\nmain() uint: 1\n",
+)
+CR_MESSAGE = rb"carriage return|\bcr\b|crlf|\\r"
+BAD_INPUTS = [
+    *((raw, CR_MESSAGE) for raw in BARE_CR),
+    (b"// \xff\nmain() uint: 1\n", rb"utf-?8"),
+    (b"\xef\xbb\xbfmain() uint: 1\n", rb"bom|byte.order|utf-?8"),
+]
+
+
+def verify(qq, qqc, cwd):
+    source = cwd / "input.qq"
+    settings = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_NO_CACHE="1")
+
+    def run(exe, *args, status=0, message=None):
+        p = subprocess.run([exe, *args], cwd=cwd, env=settings, capture_output=True, timeout=20)
+        assert p.returncode == status, p
+        if message:
+            assert b"input.qq" in p.stderr and re.search(message, p.stderr, re.I), p
+            p.stderr.decode("utf-8")
+        else:
+            assert not p.stderr, p
+        return p.stdout
+
+    def check(data, message=None):
+        source.write_bytes(data)
+        for exe in (qq, qqc):
+            run(exe, "check", source.name, status=int(bool(message)), message=message)
+
+    # The escaped string contains comment and brace tokens. Only the actual
+    # trailing comments disappear in dense mode. All modes preserve the docs.
+    crlf = SOURCE.replace(b"\n", b"\r\n")
+    check(crlf)
+    check(SOURCE)
+    for mode in ("--canon", "--pretty", "--dense"):
+        source.write_bytes(SOURCE)
+        out = run(qq, "fmt", mode, source.name)
+        assert out.count(LITERAL) == 1 and out.count(b"/// Preserve docs.") == 1, out
+        assert re.search(rb"(?m)^ +_ *= *0\b", out), out
+        for comment in (b"// tail", b"// next"):
+            assert out.count(comment) == int(mode != "--dense"), out
+        check(out)
+        assert run(qq, "fmt", mode, source.name) == out
+        assert not run(qq, "fmt", mode, "--check", source.name)
+        source.write_bytes(crlf)
+        assert not run(qq, "fmt", mode, "-w", source.name)
+        assert source.read_bytes() == out
+        source.write_bytes(b"")
+        assert not run(qq, "fmt", mode, source.name)
+
+    # Columns use original UTF-8 byte offsets, even after a CRLF and a multibyte scalar.
+    source.write_bytes("// header\r\n// π\rmain() uint: 1\n".encode())
+    for exe in (qq, qqc):
+        data = json.loads(run(exe, "check", "--json", source.name, status=1))
+        assert [(d["code"], d["line"], d["col"]) for d in data["errors"]] == [("E006", 2, 6)], data
+
+    for raw, message in BAD_INPUTS:
+        if raw in BARE_CR:
+            check(raw, message)
+        else:
+            source.write_bytes(raw)
+        for flags in ((), ("--check",), ("--dense", "-w")):
+            assert not run(qq, "fmt", *flags, source.name, status=1, message=message)
+            assert source.read_bytes() == raw, (flags, raw)
+
+    # A failed input must neither poison the next file nor hide its own error.
+    good = cwd / "next.qq"
+    good.write_bytes(SOURCE)
+    original, message = BAD_INPUTS[-1]
+    source.write_bytes(original)
+    expected = run(qq, "fmt", "--pretty", good.name)
+    assert not run(qq, "fmt", "--pretty", "-w", source.name, good.name,
+                   status=1, message=message)
+    assert source.read_bytes() == original and good.read_bytes() == expected
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="qq_fmt_source_") as td:
+        verify(args.qq.resolve(), args.qqc.resolve(), Path(td))
+    print("PASS formatter stability, source diagnostics and multi-file writes")
+
+
+if __name__ == "__main__":
+    main()

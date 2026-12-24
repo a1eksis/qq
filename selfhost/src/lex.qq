@@ -67,6 +67,13 @@ Lexer._scan(ln,col uint) uses alloc mem io:
  indents.push(0)
  // A subexpression can start mid-line. Unsigned offsets wrap until its first LF.
  line = ln; lstart = 1-col; at_start = true
+ if ln==1 && col==1:
+  at,msg=lex_source.issue(src)
+  if msg.len>0:
+   for k..at { if src[k]=='\n' { line++; lstart=k+1 } }
+   err_at(at,"E006",msg)
+   push_raw(TK_EOF,src.len,src.len,0,"",false)
+   return
  _run()
 
 lex_vec(ctx *ast.Ctx, fi uint, src str, ln uint=1, col uint=1) Vec<Tok> uses alloc mem io:
@@ -384,26 +391,13 @@ Lexer.lex_esc(st uint) byte uses alloc mem io:
  err_at(st, "E007", "unknown escape sequence"); c
 
 Lexer.lex_fstr() uses alloc mem io:
- s = src; n = s.len; st = i; j = st + 2; bst = j; d = 0; q byte = 0; closed = false
- // Keep the opening position for push, then resume after any interpolation lines.
- ln=line; ls=lstart
- while j < n:
-  b = s[j]
-  if b == '\\' && (d == 0 || q != 0) && j + 1 < n { if q == 1 && s[j + 1] == '"' { q = 0 }; j++; b = s[j] }
-  elif q != 0 { if q != 1 && b == q: q = 0 }
-  elif d == 0:
-   if b == '"' { ben = j; j++; i = j; push(TK_FSTR, st, j, 0, s[bst..ben]); closed = true; break }
-   if b == '\n' || b == '\r' { err_at(st, "E003", "unescaped newline in f-string literal"); i = j; push(TK_FSTR, st, j, 0, ""); closed = true; break }
-   if b == '{' { if j + 1 < n && s[j + 1] == '{' { j += 2; continue }; d = 1; j++; continue }
-   if b == '}' && j + 1 < n && s[j + 1] == '}' { j += 2; continue }
-  else:
-   if b == '\\' && j + 1 < n && s[j + 1] == '"' { q = 1; j += 2; continue }
-   if b == '"' || b == '\'': q = b
-   elif b == '{': d++
-   elif b == '}': d--
-  if b == '\n' { ln++; ls=j+1 }
-  j++
- if !closed { err_at(st, "E003", "unterminated f-string literal"); i = j; push(TK_FSTR, st, j, 0, "") }
+ st=i
+ end,closed,ln,ls=lex_source.scan_fstr(src,st,line,lstart)
+ i=end
+ if closed: push(TK_FSTR,st,i,0,src[st+2..i-1])
+ else:
+  err_at(st,"E003",if i<src.len: "unescaped newline in f-string literal" else: "unterminated f-string literal")
+  push(TK_FSTR,st,i,0,"")
  line=ln; lstart=ls
 
 Lexer.lex_raw_str() uses alloc mem io:

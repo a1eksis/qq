@@ -22,7 +22,14 @@ struct Lexer<'a> {
 }
 
 pub fn lex(file: FileId, src: &str, diags: &mut DiagBag) -> Vec<Token> {
-    lex_at(file, src, 0, diags)
+    if src.starts_with('\u{feff}') {
+        diags.error("E006", Span::new(file, 0, 3), "remove the UTF-8 byte order mark (BOM)");
+    } else if let Some((i, _)) = src.match_indices('\r').find(|(i, _)| src.as_bytes().get(i + 1) != Some(&b'\n')) {
+        diags.error("E006", Span::new(file, i, i + 1), "bare carriage return (CR), use LF or CRLF");
+    } else {
+        return lex_at(file, src, 0, diags);
+    }
+    lex_at(file, "", src.len(), diags)
 }
 
 pub(crate) fn lex_at(file: FileId, src: &str, base: usize, diags: &mut DiagBag) -> Vec<Token> {
@@ -159,11 +166,9 @@ impl Lexer<'_> {
             return true;
         }
         let is_doc = self.is_doc_comment();
-        if !is_doc && self.bytes[self.i] == b'/' && self.byte(self.i + 1) == b'/' {
+        if !is_doc && self.src[self.i..].starts_with("//") {
             self.skip_comment();
-            if self.byte(self.i) == b'\n' {
-                self.i += 1;
-            }
+            self.i += usize::from(self.i < n);
             return true;
         }
         if saw_space && saw_tab {
@@ -197,9 +202,7 @@ impl Lexer<'_> {
     }
 
     fn skip_comment(&mut self) {
-        while self.i < self.bytes.len() && self.bytes[self.i] != b'\n' {
-            self.i += 1;
-        }
+        self.i += self.src[self.i..].find('\n').unwrap_or(self.bytes.len() - self.i);
     }
 
     fn lex_fstr(&mut self) {

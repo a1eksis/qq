@@ -1,0 +1,48 @@
+import ast; import lex; import prs; import chk; import tys; import cgen
+
+const _WRAP="touch(p *uint): *p+=1\nwrapper(x uint) uint { n=x; touch(&n); n }\nmain(): _=wrapper(4)\n"
+const _LOOP="wrapper(x uint) uint { n=0; for i..x { n+=i }; n }\nmain(): _=wrapper(4)\n"
+const _BRANCH="wrapper(x uint) uint { if x>0 { return x }; 0 }\nmain(): _=wrapper(4)\n"
+const _LARGE="wrapper(x uint) uint { a=x+1; b=a+1; c=b+1; c }\nmain(): _=wrapper(4)\n"
+const _REQ="wrapper(x uint) uint req x>0: x+1\nmain(): _=wrapper(4)\n"
+const _ENS="wrapper(x uint) uint ens ret>x: x+1\nmain(): _=wrapper(4)\n"
+const _FALLIBLE="wrapper(x uint) uint!bad: x\nmain(): _=wrapper(4) !bad: 0\n"
+const _METHOD="struct Box: n uint\nBox.wrapper(x uint) uint: n+x\nmain() { b=Box{}; _=b.wrapper(4) }\n"
+
+_emitted(src str,std,release,trace,debug,want bool):
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="inline.qq" =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"app",0,toks)
+ ctx.mods[0].is_std=std
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ _code(&sm,release,trace,debug,want)
+
+_code(sm *tys.Sema,release,trace,debug,want bool) uses alloc mem:
+ entry=ast.NO; wrapper=ast.NO
+ for i,f in sm.fns:
+  if f.name=="main" && f.recv==ast.NO: entry=i
+  if f.name=="wrapper": wrapper=i
+ assert(entry!=ast.NO && wrapper!=ast.NO)
+ code=cgen.emit_c_ex(sm,entry,release,false,false,trace,debug)
+ needle=f" qqf_{wrapper}("
+ pos=str.find(code,needle) else { assert(false); return }
+ start=str.rfind(code[..pos],"\n") ?? 0
+ assert(str.contains(code[start..pos],"inline ")==want)
+
+test "C11 inline hints select small straight-line user wrappers":
+ _emitted(_WRAP,false,true,false,false,true)
+ _emitted(_WRAP,true,true,false,false,false)
+ _emitted(_LOOP,false,true,false,false,false)
+ _emitted(_BRANCH,false,true,false,false,false)
+ _emitted(_LARGE,false,true,false,false,false)
+ _emitted(_METHOD,false,true,false,false,false)
+ _emitted(_REQ,false,true,false,false,false)
+ _emitted(_ENS,false,true,false,false,false)
+ _emitted(_FALLIBLE,false,true,false,false,false)
+
+test "C11 inline hints leave debug tracing and nonrelease emission unchanged":
+ _emitted(_WRAP,false,false,false,false,false)
+ _emitted(_WRAP,false,true,true,false,false)
+ _emitted(_WRAP,false,true,false,true,false)

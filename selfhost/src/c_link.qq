@@ -59,6 +59,10 @@ _fn_line_id(line str, is_def bool) uint:
   if d > 0 && j < line.len && line[j] == '(': return v
  ast.NO
 
+_fn_external(src str) str:
+ n=if str.starts_with(src,"static inline "): 14 else: 7
+ src[n..]
+
 _write_unit(path str, data str) bool uses io alloc:
  fs.write_atomic(path, data) !_: return false
  true
@@ -137,7 +141,7 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_wi
  inl_n = 0
  if oflag != "-O0":
   for fi..fn_s.len:
-   fsz = fn_e[fi] - fn_s[fi]
+   fsz = _fn_external(c_src[fn_s[fi]..fn_e[fi]]).len + 7
    if fsz <= _INLINE_MAX && !str.contains(c_src[fn_s[fi]..fn_e[fi]], "qqit_"):
     is_inl[fi] = 1; inl_id[fn_id[fi]] = 1; inl_n++
 
@@ -166,8 +170,8 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_wi
   else:
    pfid = _fn_line_id(line, false)
    if pfid != ast.NO:
-    if pfid < inl_id.len && inl_id[pfid] != 0 { hdr.push("static inline "); hdr.push(line[7..]) }
-    else { hdr.push("extern "); hdr.push(line[7..]) }
+    if pfid < inl_id.len && inl_id[pfid] != 0 { hdr.push("static inline "); hdr.push(_fn_external(line)) }
+    else { hdr.push("extern "); hdr.push(_fn_external(line)) }
    else:
     hdr.push(line)
   pos = le
@@ -175,7 +179,7 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_wi
  if inl_n > 0:
   for fi..fn_s.len:
    if is_inl[fi] != 0:
-    hdr.push("static inline "); hdr.push(c_src[fn_s[fi] + 7..fn_e[fi]])
+    hdr.push("static inline "); hdr.push(_fn_external(c_src[fn_s[fi]..fn_e[fi]]))
 
  // Group adjacent small functions into ~16 KiB chunks (preserving intra-module inlining)
  // while keeping large functions isolated, then LPT-pack chunks across deterministic TUs
@@ -186,7 +190,7 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_wi
  cs = 0; cw = 0
  for fi..fn_s.len:
   if is_inl[fi] != 0: continue
-  fsz = fn_e[fi] - fn_s[fi]
+  fsz = _fn_external(c_src[fn_s[fi]..fn_e[fi]]).len + 7
   if fi > cs && cw + fsz > _CHUNK_BYTES { ch_s.push(cs); ch_e.push(fi); ch_w.push(cw); cs = fi; cw = 0 }
   cw += fsz
  if cs < fn_s.len { ch_s.push(cs); ch_e.push(fn_s.len); ch_w.push(cw) }
@@ -227,8 +231,8 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_wi
    if ch_tu[ci] != ui: continue
    for k in ch_s[ci]..ch_e[ci]:
     if is_inl[k] != 0: continue
-    // Strip leading `static ` so functions have external linkage across the split units.
-    ubuf.push(c_src[fn_s[k] + 7..fn_e[k]])
+    // Remove internal linkage and inline hints for functions shared across split units.
+    ubuf.push(_fn_external(c_src[fn_s[k]..fn_e[k]]))
   if ui == 0: ubuf.push(c_src[defs_end..])
   cp = join_su(sp, join2(sp, stage_dir, "/u"), ui, ".c")
   op = join_su(sp, join2(sp, stage_dir, "/u"), ui, ".o")

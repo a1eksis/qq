@@ -121,14 +121,9 @@ Reader.read_until_into(delim byte, out *str.Buf, max_bytes uint = 1048576) bool!
  out.len > start
 
 /// Appends the next line into `out`, stripping trailing `\n` or `\r\n` (zero alloc when `out` is reused).
-/// Returns `false` on clean EOF. Fails `toolong` if raw line bytes exceed `max_bytes`.
+/// Returns `false` on clean EOF. Fails `toolong` if line bytes before `\n` exceed `max_bytes`.
 Reader.read_line_into(out *str.Buf, max_bytes uint = 1048576) bool!read|toolong uses io alloc:
  start = out.len
- if max_bytes == 0:
-  while _pos < _end || _refill_for(out, start)?:
-   if _buffer()[_pos] == '\n': { _pos++; return true }
-   out.truncate(start); fail toolong
-  return false
  while _pos < _end || _refill_for(out, start)?:
   n = max_bytes; n min= buffered()
   chunk = _buffer()[_pos.._pos + n]
@@ -350,6 +345,18 @@ test "bufio fs.File round-trip with tiny 3-byte refill, split CRLF, and zero-all
   split = reader_file(fs.open(ep.as_str())?, 4)
   split_line = str.buf_new()
   assert(split.read_line_into(&split_line, 4)? && split_line.as_str() == "abc")
+ fs.write_all(ep.as_str(), "12345\n")?
+ if true:
+  over = reader_file(fs.open(ep.as_str())?, 4)
+  over_line = str.buf_from("keep:")
+  too = false
+  _ = over.read_line_into(&over_line, 4) !toolong { too = true; false } !read { assert(false); false }
+  assert(too && over_line.as_str() == "keep:")
+ fs.write_all(ep.as_str(), "1234\n")?
+ if true:
+  exact_split = reader_file(fs.open(ep.as_str())?, 4)
+  exact_line = str.buf_new()
+  assert(exact_split.read_line_into(&exact_line, 4)? && exact_line.as_str() == "1234")
  // Refill the full configured capacity, including above the default.
  if true:
   data = str.repeat("x", 8193)

@@ -3515,9 +3515,9 @@ main() uses alloc io:
  if !(rlf.read_line_into(&pre) !_: false) || pre.as_str() != "hdr\\r": out.push("preserve_cr;")
 
  // 4) Exact max_bytes boundary + max_bytes=0 + huge read_exact_into without OOM
- rm = bufio.reader_str("1234\\n12345\\n")
+ rm = bufio.reader_str("1234\\n123456\\n")
  tb = str.buf_new()
- if !(rm.read_line_into(&tb, 5) !_: false) || tb.as_str() != "1234": out.push("max_exact;")
+ if !(rm.read_line_into(&tb, 4) !_: false) || tb.as_str() != "1234": out.push("max_exact;")
  tb.clear(); tb.push("keep")
  tl = false; _ = rm.read_line_into(&tb, 5) !toolong { tl = true; false } !read { false }
  if !tl || tb.as_str() != "keep": out.push("max_over;")

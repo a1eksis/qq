@@ -124,6 +124,39 @@ try_emit_strided_byte_fill(g *CGen, st Stmt) bool uses alloc mem:
  w_lv(g, plid); wb(g, '['); w_lv(g, jlid); w(g, "]=(uint8_t)"); wu(g, kv); w(g, "U;"); w_lv(g, jlid); w(g, "+="); w_lv(g, slid); w(g, ";\n}\n}\n")
  true
 
+// Search a bounded span in `while i<n && s[i]!=K: i++`.
+// Keep the scalar loop for oversized limits. It may hit before the first bad index.
+pkg emit_scan_prefix(g *CGen, st Stmt) uses alloc mem:
+ if !g.release || g.trace || g.debug || g.unchecked || g.cur_fn == NO || st.flag || st.f != 0 || st.c != 1: return
+ sm = g.sm; cond = sm.ctx.exprs[st.a]
+ if cond.kind != EK_BINARY || cond.a != BO_LAND: return
+ guard = sm.ctx.exprs[cond.b]; cmp = sm.ctx.exprs[cond.c]
+ if guard.kind != EK_BINARY || guard.a != BO_LT || cmp.kind != EK_BINARY || cmp.a != BO_NE: return
+ i, ty = _inc_cnt_lid(sm, st.b, st.c, NO, NO, NO)
+ if ty != T_U64 || !bk_util.is_local(sm, guard.b, i) || drop_plan.stmt_acts(sm, sm.ctx.ids[st.b]).1 != 0: return
+ ix = sm.ctx.exprs[cmp.b]
+ if ix.kind != EK_INDEX || ix.flag || !bk_util.is_local(sm, ix.b, i): return
+ base = sm.einfo[ix.a]; s = base.r1
+ if !bk_util.is_local(sm, ix.a, s) || !sm.is_str_like(base.ty) || sm.einfo[cmp.b].ty != T_U8: return
+ end = sm.einfo[guard.c]; len = sm.ctx.exprs[guard.c]
+ if end.ty != T_U64: return
+ own = len.kind == EK_FIELD && end.rk == RK_SLICE_LEN && bk_util.is_local(sm, len.a, s)
+ if !own && (!bk_util.is_local(sm, guard.c, end.r1) || end.r1 == i): return
+ if !(sm.ctx.exprs[cmp.c].kind in EK_CHAR, EK_INT): return
+ ch = bk_util.const_byte(sm, cmp.c); if ch > 255: return
+ // A raw byte view could observe updates to an address-taken counter.
+ f = sm.fns[g.cur_fn]; if i >= f.nlocals: return
+ use flags = vec.zeros<byte>(f.nlocals); copt_hoist.mark_addrs(&flags, sm, f)
+ if flags[i] != 0: return
+ n = next_tmp(g); probe = next_tmp(g)
+ w(g, "\n#if __STDC_HOSTED__ && defined(__PTRDIFF_MAX__) && (defined(__clang__) || defined(__GNUC__))\nuint64_t "); w_tm(g,n); wb(g,'=')
+ if own { w_lv(g,s); w(g,".len") } else: w_lv(g,end.r1)
+ w(g,";\nif("); w_lv(g,i); wb(g,'<'); w_tm(g,n); w(g,"&&"); w_tm(g,n); w(g,"<="); w_lv(g,s); w(g,".len&&")
+ w_tm(g,n); w(g,"<=__PTRDIFF_MAX__&&"); w_tm(g,n); wb(g,'-'); w_lv(g,i); w(g,">=16ULL){\n")
+ w(g,"uint64_t "); w_tm(g,probe); w(g,"=0ULL;for(;"); w_tm(g,probe); w(g,"<12ULL&&"); w_lv(g,s); w(g,".ptr["); w_lv(g,i); w(g,"]!="); wu(g,ch); w(g,"U;"); w_tm(g,probe); w(g,"++)"); w_lv(g,i); w(g,"++;\nif("); w_tm(g,probe); w(g,"==12ULL){\n")
+ w(g,"const uint8_t *p="); w_lv(g,s); w(g,".ptr+"); w_lv(g,i); w(g,",*q=__builtin_memchr(p,"); wu(g,ch); wb(g,','); w_tm(g,n); wb(g,'-'); w_lv(g,i); w(g,");\n")
+ w_lv(g,i); w(g,"=q?"); w_lv(g,i); w(g,"+(uint64_t)(q-p):"); w_tm(g,n); w(g,";\n}\n}else\n#endif\n")
+
 // --- 3. Range-loop prefixes: GEMM 4-way k-unroll-and-jam, byte count, byte classify ---
 _u64_arg(sm *Sema, eid uint) U64Arg:
  ok, v = _const_i64(sm, eid, false)

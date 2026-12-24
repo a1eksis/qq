@@ -124,12 +124,13 @@ impl<'a> Proof<'a, '_> {
         for &sid in body {
             match self.arena.get_stmt(sid).0 {
                 Stmt::Return(v) => { if let Some(e) = v { self.expr(*e); } self.exits &= self.closed; self.closed = !0; break; }
-                Stmt::Fail(_) => { self.exits &= self.closed; self.closed = !0; break; }
+                Stmt::Fail(_) => { if let Some(&e) = self.arena.fail_payloads.get(&sid) { self.expr(e); } self.exits &= self.closed; self.closed = !0; break; }
                 Stmt::Break | Stmt::Continue => { self.closed = !0; break; }
                 Stmt::Guard { cond, action } => {
                     self.expr(*cond);
                     let before = self.closed;
                     if let GuardAction::Return(Some(e)) = action { self.expr(*e); }
+                    else if matches!(action, GuardAction::Fail(_)) && let Some(&e) = self.arena.fail_payloads.get(&sid) { self.expr(e); }
                     if matches!(action, GuardAction::Return(_) | GuardAction::Fail(_)) { self.exits &= self.closed; }
                     self.closed = before;
                 }

@@ -204,9 +204,9 @@ _cleanup(w *LowerWalk, dm, lm uint, origin, file, line, col uint, skip_p uint=NO
 
 _return(w *LowerWalk, sid, eid, mode uint) uses alloc mem io:
  st=w.sm.ctx.stmts[sid]; v=if eid==NO: NO else: _expr(w,eid)
- if eid!=NO && view_target(w.sm,eid,w.ret_ty):
+ if eid!=NO && mode==0 && view_target(w.sm,eid,w.ret_ty):
   dst=mk_temp(w); src=bind_temp(w,eid,v); expr_op(w,SC_BORROW,0,eid,dst,v,src,0,0,0,1); v=dst
- skip_p=if eid!=NO && eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind==EK_IDENT && !view_target(w.sm,eid,w.ret_ty): lower_place(w,eid) else: NO
+ skip_p=if eid!=NO && eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind==EK_IDENT && (mode!=0 || !view_target(w.sm,eid,w.ret_ty)): lower_place(w,eid) else: NO
  flush_temp_drops(w,st.file,st.line,st.col,v)
  _cleanup(w,0,0,NO,st.file,st.line,st.col,skip_p,false)
  stmt_op(w,SC_EXIT,SC_RETURN,sid,NO,v,NO,0,0,0,mode as byte)
@@ -357,13 +357,13 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
   SK_INCDEC:
    p=_lvalue(w,st.a); stmt_op(w,SC_ASSIGN,if st.flag: AO_ADD else: AO_SUB,sid,p,p,p,1,0,0,0); next_generation(w,p,p,false)
   SK_RETURN: _return(w,sid,st.a,0)
-  SK_FAIL: _return(w,sid,NO,1)
+  SK_FAIL: _return(w,sid,st.a,1)
   SK_GUARD:
    v=_expr(w,st.a); pass=new_block(w); exit=new_block(w)
    stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,v,NO,0,pass,exit,0); w.block=exit
    if st.b==GK_RETURN: _return(w,sid,st.c,0)
    elif st.b in GK_BREAK,GK_CONT: _loop_jump(w,sid,st.b==GK_BREAK)
-   else: _return(w,sid,NO,1)
+   else: _return(w,sid,st.c,1)
    w.block=pass
   SK_BREAK,SK_CONT: _loop_jump(w,sid,k==SK_BREAK)
   SK_IF: _if(w,st.a,w.sm.ctx.ifs[st.a].cond,dst_out,eid)

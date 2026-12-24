@@ -407,19 +407,23 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             emit(out, diag(kind, cfg, if op.subkind == 1 { 0 } else { place_key(cfg, op.src) }, op.span, op.span, op.span));
         },
         SC_EXIT if op.subkind == SC_RETURN => {
-            let ret = c.fns.get(cfg.fn_id as usize).map_or(c.types.error, |f| f.ret);
-            if is_view_ty(c, ret) || facts.owns(ret) {
-                check_read(cfg, st, op.src, op.span, emit_it, out);
-                let sk = place_key(cfg, op.src);
-                check_descendant_read(cfg, st, sk, op.span, emit_it, out);
-                if emit_it && st.trust == 0 {
-                    for d in st.source_deps(sk) {
-                        if d.escapes(sk) {
-                            emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
-                            break;
-                        }
-                        if parameter_backing(c, cfg, *d) {
-                            emit(out, diag(DIAG_VIEW_CLOSED, cfg, d.target, op.span, d.origin, op.span));
+            if op.flags != 0 {
+                if op.src != SC_NO { check_read(cfg, st, op.src, op.span, emit_it, out); }
+            } else {
+                let ret = c.fns.get(cfg.fn_id as usize).map_or(c.types.error, |f| f.ret);
+                if is_view_ty(c, ret) || facts.owns(ret) {
+                    check_read(cfg, st, op.src, op.span, emit_it, out);
+                    let sk = place_key(cfg, op.src);
+                    check_descendant_read(cfg, st, sk, op.span, emit_it, out);
+                    if emit_it && st.trust == 0 {
+                        for d in st.source_deps(sk) {
+                            if d.escapes(sk) {
+                                emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
+                                break;
+                            }
+                            if parameter_backing(c, cfg, *d) {
+                                emit(out, diag(DIAG_VIEW_CLOSED, cfg, d.target, op.span, d.origin, op.span));
+                            }
                         }
                     }
                 }

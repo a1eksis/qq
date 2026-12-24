@@ -15,6 +15,7 @@ impl PartialEq for ErrSet {
 impl ErrSet {
     pub fn new() -> Self { Self::default() }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn has_payloads(&self) -> bool { self.0.values().any(|(ty, _)| ty.is_some()) }
     pub fn contains(&self, tag: &str) -> bool { self.0.contains_key(tag) }
     pub fn iter(&self) -> Keys<'_, String, (Option<TyId>, Span)> { self.0.keys() }
     pub fn payload(&self, tag: &str) -> Option<TyId> { self.0.get(tag)?.0 }

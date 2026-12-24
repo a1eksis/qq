@@ -371,7 +371,7 @@ impl<'a> Walker<'a> {
         let mut v = value.map_or(SC_NO, |e| self.expr_value(e));
         let mut skip = SC_NO;
         if let Some(e) = value {
-            if self.view_target(e, self.ret) {
+            if !failed && self.view_target(e, self.ret) {
                 let dst = self.temp();
                 let p = self.bind_temp(e, v);
                 self.expr_op(e, op(SC_BORROW).data(dst, v, p).flag(true));
@@ -403,7 +403,7 @@ impl<'a> Walker<'a> {
             Stmt::UseBind { ref name, value } => keep = self.declare(id, name, Some(value), true),
             Stmt::Expr(e) => { self.expr_value(e); }
             Stmt::Return(e) => self.finish(Some(id), e, false),
-            Stmt::Fail(_) => self.finish(Some(id), None, true),
+            Stmt::Fail(_) => self.finish(Some(id), self.c.program.arena.fail_payloads.get(&id).copied(), true),
             Stmt::Guard { cond, ref action } => {
                 let v = self.expr_value(cond);
                 let pass = self.cfg.new_block();
@@ -414,7 +414,7 @@ impl<'a> Walker<'a> {
                     GuardAction::Return(e) => self.finish(Some(id), e, false),
                     GuardAction::Break => self.jump_loop(id, true),
                     GuardAction::Continue => self.jump_loop(id, false),
-                    GuardAction::Fail(_) => self.finish(Some(id), None, true),
+                    GuardAction::Fail(_) => self.finish(Some(id), self.c.program.arena.fail_payloads.get(&id).copied(), true),
                 }
                 self.block = pass;
             }

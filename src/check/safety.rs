@@ -266,7 +266,7 @@ impl Checker<'_> {
                 }
             }
             Stmt::Return(val) => { self.function_exit(arena, *val, sum, sc, st); st.diverged = true; }
-            Stmt::Fail(_) => { self.function_exit(arena, None, sum, sc, st); st.diverged = true; }
+            Stmt::Fail(_) => { self.function_exit(arena, arena.fail_payloads.get(&sid).copied(), sum, sc, st); st.diverged = true; }
             Stmt::Break => { self.loop_jump(arena, true, sum, sc, st); st.diverged = true; }
             Stmt::Continue => { self.loop_jump(arena, false, sum, sc, st); st.diverged = true; }
             Stmt::Guard { cond, action } => {
@@ -276,7 +276,7 @@ impl Checker<'_> {
                         let mut gs = st.clone();
                         self.function_exit(arena, *v, sum, sc, &mut gs);
                     }
-                    GuardAction::Fail(_) => { let mut gs = st.clone(); self.function_exit(arena, None, sum, sc, &mut gs); }
+                    GuardAction::Fail(_) => { let mut gs = st.clone(); self.function_exit(arena, arena.fail_payloads.get(&sid).copied(), sum, sc, &mut gs); }
                     GuardAction::Break | GuardAction::Continue => { let mut gs = st.clone(); self.loop_jump(arena, matches!(action, GuardAction::Break), sum, sc, &mut gs); }
                 }
             }

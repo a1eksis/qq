@@ -208,13 +208,17 @@ impl Checker<'_> {
                     if value.is_none_or(|id| self.validation_expr(arena, id, vc, Some(vc.ret))) { vc.exits |= RETURN; }
                     live = false;
                 }
-                Stmt::Fail(_) => { vc.exits |= RETURN; live = false; }
+                Stmt::Fail(_) => {
+                    if arena.fail_payloads.get(&sid).is_none_or(|&id| self.validation_expr(arena, id, vc, None)) { vc.exits |= RETURN; }
+                    live = false;
+                }
                 Stmt::Break => { vc.exits |= BREAK; live = false; }
                 Stmt::Continue => { vc.exits |= CONTINUE; live = false; }
                 Stmt::Guard { cond, action } => {
                     live = self.validation_expr(arena, *cond, vc, None);
                     let exit = match action {
                         GuardAction::Return(Some(id)) if !self.validation_operand(arena, *id, vc, Some(vc.ret), live) => 0,
+                        GuardAction::Fail(_) if arena.fail_payloads.get(&sid).is_some_and(|&id| !self.validation_operand(arena, id, vc, None, live)) => 0,
                         GuardAction::Return(_) | GuardAction::Fail(_) => RETURN,
                         GuardAction::Break => BREAK,
                         GuardAction::Continue => CONTINUE,

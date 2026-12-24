@@ -48,6 +48,10 @@ INVALID = [
     ("E116", 1, "!read(s str) uint: fail bad(s)"),
     ("E116", 5, "import std/vec\n!read(s str) uint uses alloc:\n v=vec.new<str>()\n v.push(s)\n fail bad(v)"),
     ("E105", 5, "mut log=0\nstruct M: id uint\nM.close() uses state: log+=id\n_give() void!bad(M): fail bad(M{1})\nread(): _=_give()"),
+    ("E130", 7, "import std/vec\nf() uint!bad(uint) uses alloc:\n v=vec.new<uint>()\n v.push(42)\n s=v.as_slice()\n v.close()\n fail bad(s[0])"),
+    ("E123", 6, "import std/vec\nf() uint!bad(Vec<uint>) uses alloc:\n v=vec.new<uint>()\n v.push(42)\n v.close()\n fail bad(v)"),
+    ("E123", 6, "import std/vec\nf(x uint) uint!bad(Vec<uint>) uses alloc:\n v=vec.new<uint>()\n v.push(42)\n v.close()\n x>0 else fail bad(v)\n x"),
+    ("E123", 6, "import std/vec\nf() uint!bad(Vec<uint>) uses alloc:\n v=vec.new<uint>()\n v.push(1)\n defer v.close()\n fail bad(v)"),
 ]
 
 
@@ -78,6 +82,21 @@ def check(*compilers):
         case.write_text("type E=bad(peer.Code)\nonly_fn() uint!bad(peer.Code): 0\n")
         for compiler in compilers:
             run(compiler, "check", case)
+        guard_cases = [
+            "f() uint!bad(uint): fail bad(42)\nmain(): _=f() !bad(n): n\n",
+            "_dead<T>(x T) uint!bad(T): 7\nmain() uint: 7\ntest \"t\": assert(true)\n",
+            "!_dead<T>(x T) uint: fail bad(x)\nmain() uint: 7\ntest \"t\": assert(true)\n",
+            "type State=bad(uint)|missing-bad\nmain() uint: 7\ntest \"t\": assert(true)\n",
+        ]
+        for src in guard_cases:
+            case.write_text(src)
+            for compiler in compilers:
+                run(compiler, "check", case)
+                p = subprocess.run([compiler, "run", "-t", "interp", case], text=True, capture_output=True, timeout=20)
+                assert p.returncode == 1 and "F-052 Phase 2" in (p.stdout + p.stderr), (compiler, src, p.returncode, p.stdout, p.stderr)
+                if 'test "' in src:
+                    t = subprocess.run([compiler, "test", "-t", "interp", case], text=True, capture_output=True, timeout=20)
+                    assert t.returncode == 1 and "F-052 Phase 2" in (t.stdout + t.stderr), (compiler, src, t.returncode, t.stdout, t.stderr)
         for code, line, src in INVALID:
             case.write_text(src + "\n")
             previous = None

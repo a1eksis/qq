@@ -10,40 +10,54 @@ const DEFAULT_MAX_BYTES uint=16_777_216
 /// Default maximum document item count, including table and array-of-table headers.
 const DEFAULT_MAX_ITEMS uint=1_000_000
 
-struct Item: kind, sec_off, sec_len, key_off, key_len, val_off, val_len, line,next uint, has_sec bool
+/// TOML value types. Dates and times are local unless the type is `offset_datetime`.
+enum ValKind: none_, str_, int_, float_, bool_, date, time, datetime, offset_datetime, array, inline_table
+struct Item: kind, sec_off, sec_len, key_off, key_len, val_off, val_len, line,next uint, has_sec bool, val_kind ValKind, val_col uint
 struct Doc: items vec.Vec<Item>, pool str.Buf, lookup map.U64Map, lookup_seed uint
 struct Kv: key str, val str
 
 /// Counts table headers, array-of-table headers and key-value entries.
 Doc.len() uint: items.len
 /// Returns `TK_TABLE`, `TK_ARRAY_TABLE` or `TK_KV` for item `i`.
-Doc.kind(i uint) uint: items.get(i).kind
+Doc.kind(i uint) uint: items[i].kind
 /// Returns the one-based source line where item `i` begins.
-Doc.line(i uint) uint: items.get(i).line
+Doc.line(i uint) uint: items[i].line
+/// Returns the value type of item `i`, or `.none_` for a table header.
+Doc.val_kind(i uint) ValKind: items[i].val_kind
+/// Returns the one-based UTF-8 byte column of the value's first character, or 0 for a table header.
+Doc.val_col(i uint) uint: items[i].val_col
 /// Borrows the dot-joined section name, empty for root keys.
-Doc.section(i uint) str { it=items.get(i); item_str(self,it.sec_off,it.sec_len) }
+Doc.section(i uint) str { it=&items[i]; item_str(self,it.sec_off,it.sec_len) }
 /// Borrows the key of item `i`, empty for table headers.
-Doc.key(i uint) str { it=items.get(i); item_str(self,it.key_off,it.key_len) }
+Doc.key(i uint) str { it=&items[i]; item_str(self,it.key_off,it.key_len) }
 /// Borrows the value of item `i`, with strings decoded and other values kept as text.
-Doc.val(i uint) str { it=items.get(i); item_str(self,it.val_off,it.val_len) }
+Doc.val(i uint) str { it=&items[i]; item_str(self,it.val_off,it.val_len) }
 
 /// First matching key in a dot-joined section (empty for root). String values are already unquoted.
-Doc.get(sec,k str) ?str:
+Doc.get(sec,k str) ?str: _lookup<str>(sec,k)
+
+/// Returns the first matching item index for `val_kind`, `val`, `line` and `val_col`. Use `""` for the root section.
+Doc.find(sec,k str) ?uint: _lookup<uint>(sec,k)
+
+Doc._lookup<T>(sec,k str) ?T:
  has=sec.len!=0; ps=pool.as_str()
  if lookup.len>0:
   i=lookup.get(ti.hash(lookup_seed,sec,k)) ?? 0
   while i!=0:
-   it=items.get(i-1)
+   it=&items[i-1]
    if it.kind==TK_KV&&it.key_len==k.len&&it.sec_len==sec.len&&it.has_sec==has:
     if ps[it.key_off..it.key_off+it.key_len]==k&&(it.sec_len==0||ps[it.sec_off..it.sec_off+it.sec_len]==sec):
-     return if it.val_len==0: "" else: ps[it.val_off..it.val_off+it.val_len]
+     if T.is_int: return i-1
+     else: return ps[it.val_off..it.val_off+it.val_len]
    i=it.next
  else:
   for i..items.len:
    it=&items[i]
-   if it.kind!=TK_KV||it.key_len!=k.len||it.sec_len!=sec.len||it.has_sec!=has: continue
-   if ps[it.key_off..it.key_off+it.key_len]==k&&(it.sec_len==0||ps[it.sec_off..it.sec_off+it.sec_len]==sec):
-    return if it.val_len==0: "" else: ps[it.val_off..it.val_off+it.val_len]
+   if it.key_len!=k.len||it.has_sec!=has: continue
+   if ps[it.key_off..it.key_off+it.key_len]!=k: continue
+   if has&&(it.kind!=TK_KV||it.sec_len!=sec.len||ps[it.sec_off..it.sec_off+it.sec_len]!=sec): continue
+   if T.is_int: return i
+   else: return ps[it.val_off..it.val_off+it.val_len]
  none
 
 /// Releases the document and invalidates borrowed keys, sections and values.
@@ -57,13 +71,14 @@ const _CH = "DDDDDDDDDHDDDDDDDDDDDDDDDDDDDDDDIY@AYYY@YYYYI[YY[[[[[[[[[[YYYIYYY[[
 _is_hws(c byte) bool: c==' '||c=='\t'
 _skip_hws(s str,p *uint) { i=*p; n=s.len; while i<n&&(s[i]==' '||s[i]=='\t'): i++; *p=i }
 
-_skip_ws_nl(s str,p,ln *uint) bool:
+_skip_ws_nl(s str,p,ln *uint,line_start ?*uint=none) bool:
  i=*p; l=*ln; n=s.len
  while i<n:
   c=s[i]
   if c==' '||c=='\t': i++
-  elif c=='\r' { if i+1>=n||s[i+1]!='\n': return false; i+=2; l++ }
-  elif c=='\n' { i++; l++ }
+  elif c=='\r'||c=='\n':
+   if c=='\r' { i++; if i>=n||s[i]!='\n': return false }
+   i++; l++; if at=line_start: *at=i
   elif c=='#':
    while i<n&&s[i]!='\n'&&s[i]!='\r' { if (_CH[s[i] as uint]&4)!=0: return false; i++ }
   else: break
@@ -189,7 +204,7 @@ _scan_bare_in_group(s str,start uint) uint:
   if b==' '&&i-start==10&&n-i>3&&s[i+3]==':'&&scalar.dig2(s,i+1,0,23) { i++; continue }
   if b in ',','}',']','#','\r','\n',' ','\t': break
   return start
- if i==start||!scalar.valid_bare(s[start..i]): return start
+ if scalar.bare_kind(s[start..i])==.none_: return start
  i
 
 _scan_arr(s str,p,ln *uint,pool *str.Buf,depth uint) bool uses alloc:
@@ -245,13 +260,13 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
 struct _UnboundedItems:
 struct _BoundedItems: marker bool
 _parse_into<L>(src str,items *vec.Vec<Item>,pool *str.Buf,max_items uint)!badtoml|limit uses alloc:
- pos=0; ln=1; cur_so=0; cur_sl=0; section=0; sn=src.len
+ pos=0; ln=1; line_start=0; cur_so=0; cur_sl=0; section=0; sn=src.len
  joined=str.buf_new(); plim=if sn<=0x1fff_ffff_ffff_f000: sn*4+4096 else: sn
  kest=sn>>5; kest min=4096; kest min=max_items
  keys=_keys(map.mix_seed(src)); if kest>=16 { keys.ids.reserve(kest); keys.parts.reserve(kest) }
  while true:
   before=ln
-  if !_skip_ws_nl(src,&pos,&ln): fail badtoml
+  if !_skip_ws_nl(src,&pos,&ln,&line_start): fail badtoml
   if pos>=sn: return
   if items.len>0&&ln==before: fail badtoml
   if L.size>0:
@@ -280,17 +295,17 @@ _parse_into<L>(src str,items *vec.Vec<Item>,pool *str.Buf,max_items uint)!badtom
       ps=pool.as_str(); joined.clear()
       joined.push(ps[cur_so..cur_so+cur_sl]); joined.push_byte('.'); joined.push(ps[start..k.off-1])
       iso=pool.len; parent.joined=iso; pool.push(joined)
-   vo=pool.len
+   vo=pool.len; val_col=pos-line_start+1; val_kind=ValKind.str_
    if vc=='"'||vc=='\'': _=_read_str(src,&pos,pool,_COPY) else fail badtoml
-   elif vc=='[' { vs=pos; if !_scan_arr(src,&pos,&ln,pool,0): fail badtoml; pool.push(src[vs..pos]) }
-   elif vc=='{' { vs=pos; if !_group(src,&pos,&ln,pool,0,none): fail badtoml; pool.push(src[vs..pos]) }
+   elif vc=='[' { val_kind=.array; vs=pos; if !_scan_arr(src,&pos,&ln,pool,0): fail badtoml; pool.push(src[vs..pos]) }
+   elif vc=='{' { val_kind=.inline_table; vs=pos; if !_group(src,&pos,&ln,pool,0,none): fail badtoml; pool.push(src[vs..pos]) }
    else:
     vs=pos; while pos<sn&&(_CH[src[pos] as uint]&8)!=0: pos++
     if pos<sn&&src[pos]!='\n'&&src[pos]!='\r'&&src[pos]!='#': fail badtoml
     raw_v=src[vs..pos]; ve=raw_v.len; while ve>0&&_is_hws(raw_v[ve-1]): ve--
-    if ve==0||!scalar.valid_bare(raw_v[..ve]): fail badtoml
+    val_kind=scalar.bare_kind(raw_v[..ve]); if val_kind==.none_: fail badtoml
     pool.push(raw_v[..ve])
-   items.push(Item{kind=TK_KV sec_off=iso sec_len=isl key_off=k.off key_len=k.len val_off=vo val_len=pool.len-vo line=start_ln has_sec=(k.parent!=0)})
+   items.push(Item{kind=TK_KV sec_off=iso sec_len=isl key_off=k.off key_len=k.len val_off=vo val_len=pool.len-vo line=start_ln has_sec=(k.parent!=0) =val_kind val_col})
 
 /// Parses `src` with single-line strings and up to 64 nested arrays/inline tables.
 /// Bare scalars are validated per TOML 1.0 and stored as raw text.
@@ -312,7 +327,7 @@ parse(src str,max_bytes uint=DEFAULT_MAX_BYTES,max_items uint=DEFAULT_MAX_ITEMS)
   lookup.reserve(items.len);hashes=ti.new(lookup_seed)
   ps=pool.as_str()
   for i..items.len:
-   it=items.get(i)
+   it=&items[i]
    if it.kind!=TK_KV {hashes.section(it.sec_off,it.sec_len);continue}
    sec=if it.has_sec: ps[it.sec_off..it.sec_off+it.sec_len] else: ""
    key=ps[it.key_off..it.key_off+it.key_len]
@@ -321,7 +336,7 @@ parse(src str,max_bytes uint=DEFAULT_MAX_BYTES,max_items uint=DEFAULT_MAX_ITEMS)
    else:
     j=head; tail=0; duplicate=false
     while j!=0:
-     old=items.get(j-1)
+     old=&items[j-1]
      if old.kind==TK_KV&&old.key_len==key.len&&old.sec_len==sec.len&&old.has_sec==it.has_sec&&ps[old.key_off..old.key_off+old.key_len]==key&&(old.sec_len==0||ps[old.sec_off..old.sec_off+old.sec_len]==sec):
       duplicate=true
       break

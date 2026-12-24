@@ -1,7 +1,7 @@
 /// Internal TOML scalar validation shared by the main and grouped-value scanners.
 import std/str
+import std/toml
 
-// Strict TOML 1.0 bare scalar validation (bool, i64 dec / u64 radix int, float, RFC 3339 date/time).
 _valid_dec(s str,lead_zero bool) bool:
  if s.len==0||(!lead_zero&&s.len>1&&s[0]=='0'): return false
  prev_u=true
@@ -13,64 +13,63 @@ pkg dig2(s str,o,lo,hi uint) bool:
  a=s[o]; b=s[o+1]
  '0'<=a<='9'&&'0'<=b<='9'&&lo<=(((a-'0') as uint)*10+((b-'0') as uint))<=hi
 
-_valid_time(t str,tz bool) bool:
- if t.len<8||!dig2(t,0,0,23)||t[2]!=':'||!dig2(t,3,0,59)||t[5]!=':'||!dig2(t,6,0,60): return false
+_time_kind(t str,datetime bool) toml.ValKind:
+ if t.len<8||!dig2(t,0,0,23)||t[2]!=':'||!dig2(t,3,0,59)||t[5]!=':'||!dig2(t,6,0,60): return .none_
  i=8
- if i<t.len&&t[i]=='.' { i++; fd=i; while i<t.len&&'0'<=t[i]<='9': i++; if i==fd: return false }
- if i==t.len: return true
- if !tz: return false
- if t[i]=='Z'||t[i]=='z': return i+1==t.len
- if i<t.len:
-  tzs=t[i..]
-  if tzs.len==6&&(tzs[0]=='+'||tzs[0]=='-')&&dig2(tzs,1,0,23)&&tzs[3]==':'&&dig2(tzs,4,0,59): return true
- false
+ if i<t.len&&t[i]=='.' { i++; fd=i; while i<t.len&&'0'<=t[i]<='9': i++; if i==fd: return .none_ }
+ if i==t.len: return if datetime: .datetime else: .time
+ if !datetime: return .none_
+ if t[i]=='Z'||t[i]=='z': return if i+1==t.len: .offset_datetime else: .none_
+ tzs=t[i..]
+ if tzs.len==6&&(tzs[0]=='+'||tzs[0]=='-')&&dig2(tzs,1,0,23)&&tzs[3]==':'&&dig2(tzs,4,0,59): return .offset_datetime
+ .none_
 
 _days_in_month(y, m uint) uint:
  if m in 4, 6, 9, 11: 30
  elif m == 2: if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0): 29 else: 28
  else: 31
 
-_valid_bare_slow(v str) bool:
- n=v.len; if n==0: return false
+_bare_slow(v str) toml.ValKind:
+ n=v.len
  if n>=3&&v[0]=='0'&&(v[1] in 'x','o','b'):
   base=if v[1]=='x': 16 elif v[1]=='o': 8 else: 2
   lim=0x7fff_ffff_ffff_ffff; lq=lim/base; lr=lim%base; u=0; pu=true
   for c in v[2..]:
-   if c=='_' { if pu: return false; pu=true; continue }
-   d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return false
-   if d>=base||u>lq||(u==lq&&d>lr): return false
+   if c=='_' { if pu: return .none_; pu=true; continue }
+   d=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: return .none_
+   if d>=base||u>lq||(u==lq&&d>lr): return .none_
    u=u*base+d; pu=false
-  return !pu
+  return if pu: .none_ else: .int_
  if n>=10&&v[4]=='-'&&v[7]=='-':
   y=0
-  for k..4 { if v[k]<'0'||v[k]>'9': return false; y=y*10+((v[k]-'0') as uint) }
-  if !dig2(v,5,1,12): return false
+  for k..4 { if v[k]<'0'||v[k]>'9': return .none_; y=y*10+((v[k]-'0') as uint) }
+  if !dig2(v,5,1,12): return .none_
   mo=((v[5]-'0') as uint)*10+((v[6]-'0') as uint)
-  if !dig2(v,8,1,_days_in_month(y,mo)): return false
-  return if n==10: true elif v[10] in 'T','t',' ': _valid_time(v[11..],true) else: false
- if n>=8&&v[2]==':': return _valid_time(v,false)
+  if !dig2(v,8,1,_days_in_month(y,mo)): return .none_
+  return if n==10: .date elif v[10] in 'T','t',' ': _time_kind(v[11..],true) else: .none_
+ if n>=8&&v[2]==':': return _time_kind(v,false)
  neg=v[0]=='-'; r=v[(if v[0]=='+'||neg: 1 else: 0)..]
- if r.len==0: return false
- if r=="inf"||r=="nan": return true
+ if r.len==0: return .none_
+ if r=="inf"||r=="nan": return .float_
  dp=str.index_of_byte(r,'.') ?? r.len
  ep=if x=str.index_of_byte(r,'e'): x elif y=str.index_of_byte(r,'E'): y else: r.len
  if dp<r.len||ep<r.len:
   ie=if dp<ep: dp else: ep
-  if !_valid_dec(r[..ie],false): return false
-  if dp<r.len { if ep<=dp+1||!_valid_dec(r[dp+1..ep],true): return false }
-  if ep<r.len { es=ep+1; if es<r.len&&(r[es]=='+'||r[es]=='-'): es++; if !_valid_dec(r[es..],true): return false }
-  return true
- if !_valid_dec(r,false): return false
+  if !_valid_dec(r[..ie],false): return .none_
+  if dp<r.len { if ep<=dp+1||!_valid_dec(r[dp+1..ep],true): return .none_ }
+  if ep<r.len { es=ep+1; if es<r.len&&(r[es]=='+'||r[es]=='-'): es++; if !_valid_dec(r[es..],true): return .none_ }
+  return .float_
+ if !_valid_dec(r,false): return .none_
  lim=if neg: 0x8000_0000_0000_0000 else: 0x7fff_ffff_ffff_ffff
  lq=lim/10; lr=lim%10; u=0
- for c in r { if c=='_': continue; d=(c-'0') as uint; if u>lq||(u==lq&&d>lr): return false; u=u*10+d }
- true
+ for c in r { if c=='_': continue; d=(c-'0') as uint; if u>lq||(u==lq&&d>lr): return .none_; u=u*10+d }
+ .int_
 
-pkg valid_bare(v str) bool:
- n=v.len; if n==0: return false
+pkg bare_kind(v str) toml.ValKind:
+ n=v.len; if n==0: return .none_
  c0=v[0]
- if c0=='t': return v=="true"
- if c0=='f': return v=="false"
+ if c0=='t': return if v=="true": .bool_ else: .none_
+ if c0=='f': return if v=="false": .bool_ else: .none_
  if '0'<=c0<='9'&&n<=18&&(n==1||c0!='0'):
-  ok=true; for c in v { if c<'0'||c>'9' { ok=false; break } }; if ok: return true
- _valid_bare_slow(v)
+  ok=true; for c in v { if c<'0'||c>'9' { ok=false; break } }; if ok: return .int_
+ _bare_slow(v)

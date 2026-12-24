@@ -1,0 +1,104 @@
+import std/bytes
+import std/png
+import std/str
+
+_be32(out *str.Buf,v uint) uses alloc:
+ b byte[4];bytes.write_u32_be(b[..],0,v);out.push(b[..])
+
+_chunk(out *str.Buf,tag str,data const []byte) uses alloc:
+ _be32(out,data.len);out.push(tag);out.push(data)
+ _be32(out,bytes.crc32_bytes(data,bytes.crc32(tag)) as uint)
+
+_image(w,h uint,ctype byte,rows,before,after str) str.Buf uses alloc:
+ assert(rows.len<=65535)
+ ihdr byte[13];bytes.write_u32_be(ihdr[..],0,w);bytes.write_u32_be(ihdr[..],4,h)
+ ihdr[8]=8;ihdr[9]=ctype
+ z=str.buf_from("\x78\x01\x01");n=rows.len
+ z.push_byte(n as byte);z.push_byte((n>>8) as byte)
+ z.push_byte((n^65535) as byte);z.push_byte(((n^65535)>>8) as byte);z.push(rows)
+ a=1;b=0
+ for c in rows {a=(a+c as uint)%65521;b=(b+a)%65521}
+ _be32(&z,(b<<16)|a)
+ out=str.buf_from("\x89PNG\r\n\x1a\n");_chunk(&out,"IHDR",ihdr[..])
+ out.push(before);_chunk(&out,"IDAT",z[..]);out.push(after);_chunk(&out,"IEND",ihdr[..0])
+ out
+
+_key(ctype byte,r,g,b byte) str.Buf uses alloc:
+ out=str.buf_new();key byte[6]=[0,r,0,g,0,b]
+ _chunk(&out,"tRNS",key[..if ctype==0: 2 else: 6]);out
+
+_filtered(row str,bpp uint) str.Buf uses alloc:
+ out=str.buf_new()
+ for filter..5:
+  out.push_byte(filter as byte)
+  for i..row.len:
+   cur=row[i];left=if i>=bpp: row[i-bpp] else: 0 as byte
+   up=if filter>0: cur else: 0 as byte
+   ul=if filter>0&&i>=bpp: row[i-bpp] else: 0 as byte
+   pred byte=0
+   if filter==1: pred=left
+   elif filter==2: pred=up
+   elif filter==3: pred=(((left as uint)+(up as uint))>>1) as byte
+   elif filter==4:
+    p=(left as int)+(up as int)-(ul as int)
+    da=p-(left as int);if da<0: da=0-da
+    db=p-(up as int);if db<0: db=0-db
+    dc=p-(ul as int);if dc<0: dc=0-dc
+    pred=if da<=db&&da<=dc: left elif db<=dc: up else: ul
+   out.push_byte(cur-pred)
+ out
+
+_bad(data const []byte)!badpng|crc|deflate|oom|badsize uses alloc:
+ _=png.decode(data) !badpng: return
+ assert(false)
+
+test "png grayscale and RGB tRNS select complete 8-bit samples":
+ for ctype in [0 as byte,2 as byte]:
+  for key in [0 as byte,1 as byte,127 as byte,128 as byte,254 as byte,255 as byte]:
+   for w in [1,2,63,64,65,127,128,129]:
+    g=key^0x80;b=key^0xff;row=str.buf_new()
+    for x..w:
+     if ctype==0: row.push_byte(if x%3==0: key else: key^1)
+     else:
+      row.push_byte(if x%4==1: key^1 else: key)
+      row.push_byte(if x%4==2: g^1 else: g)
+      row.push_byte(if x%4==3: b^1 else: b)
+    bpp=if ctype==0: 1 else: 3
+    rows=_filtered(row.as_str(),bpp);trns=_key(ctype,key,g,b)
+    data=_image(w,5,ctype,rows.as_str(),trns.as_str(),"");image=png.decode(data[..])?
+    px=image.as_bytes();assert(px.len==w*5*4)
+    for y..5:
+     for x..w:
+      p=(y*w+x)*4;s=x*bpp
+      r=row[s];gg=if ctype==0: r else: row[s+1];bb=if ctype==0: r else: row[s+2]
+      assert(px[p]==r&&px[p+1]==gg&&px[p+2]==bb)
+      assert(px[p+3]==if (ctype==0&&x%3==0)||(ctype==2&&x%4==0): 0 else: 255)
+
+test "png tRNS validates payload, color type, duplication and chunk order":
+ for ctype in [0 as byte,2 as byte]:
+  n=if ctype==0: 2 else: 6;raw=str.repeat("\x00",if ctype==0: 2 else: 4)
+  for len in [0,1,2,3,4,5,6,7,8]:
+   if len==n: continue
+   payload=str.repeat("\x00",len);extra=str.buf_new();_chunk(&extra,"tRNS",payload[..])
+   data=_image(1,1,ctype,raw.as_str(),extra.as_str(),"");_bad(data[..])?
+  key=_key(ctype,0,0,0);twice=str.buf_from(key.as_str());twice.push(key.as_str())
+  duplicate=_image(1,1,ctype,raw.as_str(),twice.as_str(),"");_bad(duplicate[..])?
+  late=_image(1,1,ctype,raw.as_str(),"",key.as_str());_bad(late[..])?
+ for ctype in [4 as byte,6 as byte]:
+  raw=str.repeat("\x00",if ctype==4: 3 else: 5);extra=_key(2,0,0,0)
+  data=_image(1,1,ctype,raw.as_str(),extra.as_str(),"");_bad(data[..])?
+ pal=str.buf_new();_chunk(&pal,"PLTE","\x12\x34\x56")
+ key=_key(2,0x12,0x34,0x56);before=str.buf_from(pal.as_str());before.push(key.as_str())
+ valid=_image(1,1,2,"\x00\x12\x34\x56",before.as_str(),"");image=png.decode(valid[..])?
+ assert(image.as_bytes()[3]==0)
+ before.clear();before.push(key.as_str());before.push(pal.as_str())
+ invalid=_image(1,1,2,"\x00\x12\x34\x56",before.as_str(),"");_bad(invalid[..])?
+
+test "png 8-bit tRNS masks unused high sample bits":
+ for ctype in [0 as byte,2 as byte]:
+  for high in [1 as byte,0x80 as byte,0xff as byte]:
+   payload byte[6]=[high,0x12,high,0x34,high,0x56]
+   n=if ctype==0: 2 else: 6;extra=str.buf_new();_chunk(&extra,"tRNS",payload[..n])
+   raw=if ctype==0: "\x00\x12\x13" else: "\x00\x12\x34\x56\x12\x34\x57"
+   data=_image(2,1,ctype,raw,extra.as_str(),"");image=png.decode(data[..])?
+   px=image.as_bytes();assert(px.len==8&&px[3]==0&&px[7]==255)

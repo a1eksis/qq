@@ -1,5 +1,5 @@
 /// Pure-qq RFC 2083 lossless PNG encoder and decoder (RGBA8/RGB8 encode,
-/// 8-bit Gray/RGB/Gray+Alpha/RGBA decode, all 5 scanline filters, CRC-32 + Adler-32).
+/// 8-bit Gray/RGB/Gray+Alpha/RGBA decode with tRNS, all 5 filters, CRC-32 + Adler-32).
 
 import std/bytes
 import std/gzip
@@ -13,6 +13,9 @@ const _PNG_SIG = "\x89PNG\r\n\x1a\n"
 const DEFAULT_MAX_PIXELS uint = 8_388_608
 
 type PngErr = badpng | crc | deflate | oom | badsize
+
+struct _Opaque:
+struct _ColorKey: r, g, b byte
 
 /// Decoded RGBA8 image (`w * h * 4` bytes, row-major top-to-bottom).
 struct Image:
@@ -175,7 +178,7 @@ _unfilter(rb []byte, h, stride, bpp uint)!PngErr:
     if lx < stride: row[x] += _paeth(row[lx], prev[x], prev[lx])
   else: fail badpng
 
-_expand_rgba(rb const []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses alloc:
+_expand_rgba<T>(rb const []byte, w, h, bpp uint, ctype byte, key T) vec.Vec<byte> uses alloc:
  stride = w * bpp; row_bytes = stride + 1
  px = vec.with_cap<byte>(w * h * 4)
  if ctype == 6:
@@ -200,6 +203,7 @@ _expand_rgba(rb const []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses all
     so uint = 0
     while so <= s.len && s.len - so >= 3 && do <= 252:
      tmp[do] = s[so]; tmp[do + 1] = s[so + 1]; tmp[do + 2] = s[so + 2]; tmp[do + 3] = 255
+     if T.size > 0: tmp[do + 3] = if s[so] == key.r && s[so + 1] == key.g && s[so + 2] == key.b: 0 else: 255
      so += 3; do += 4
    elif ctype == 4:
     sb = x * 2; se = sb + cnt * 2
@@ -217,6 +221,7 @@ _expand_rgba(rb const []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses all
     while so < s.len && do <= 252:
      g = s[so]
      tmp[do] = g; tmp[do + 1] = g; tmp[do + 2] = g; tmp[do + 3] = 255
+     if T.size > 0: tmp[do + 3] = if g == key.r: 0 else: 255
      so++; do += 4
    px.extend_slice(tmp[..do])
    x += cnt
@@ -229,13 +234,14 @@ _chunk_tag_ok(tag str) bool:
   if !(('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z')): return false
  true
 
-/// Decodes an RFC 2083 PNG within a caller-supplied pixel ceiling.
+/// Decodes an RFC 2083 PNG within a caller-supplied pixel ceiling, applying grayscale/RGB tRNS color keys.
 decode_limited(data const []byte, max_pixels uint) Image!PngErr uses alloc:
  if max_pixels == 0: fail badsize
  if data.len < 33 || data[..8] != _PNG_SIG: fail badpng
  pos uint = 8; w uint = 0; h uint = 0; ctype byte = 0; bpp uint = 0
  stride uint = 0; raw_len uint = 0; max_idat uint = 0
- seen_ihdr = false; seen_idat = false; seen_iend = false; idat_done = false; seen_plte = false
+ seen_ihdr = false; seen_idat = false; seen_iend = false; idat_done = false; seen_plte = false; seen_trns = false
+ key = _ColorKey{}
  idat = str.buf_new()
  while pos < data.len:
   if data.len - pos < 12: fail badpng
@@ -272,8 +278,16 @@ decode_limited(data const []byte, max_pixels uint) Image!PngErr uses alloc:
   else:
    if seen_idat: idat_done = true
    if tag == "PLTE":
-    if seen_plte || ctype == 0 || ctype == 4 || seen_idat || clen == 0 || clen > 768 || clen % 3 != 0: fail badpng
+    if seen_plte || seen_trns || ctype == 0 || ctype == 4 || seen_idat || clen == 0 || clen > 768 || clen % 3 != 0: fail badpng
     seen_plte = true
+   elif tag == "tRNS":
+    if seen_trns || seen_idat || (ctype != 0 && ctype != 2): fail badpng
+    if clen != (if ctype == 0: 2 else: 6): fail badpng
+    // PNG Third Edition requires masking unused high sample bits at 8-bit depth.
+    key.r = cdata[1]
+    if ctype == 2:
+     key.g = cdata[3]; key.b = cdata[5]
+    seen_trns = true
    elif (tag[0] & 0x20) == 0: fail badpng
  if !seen_ihdr || !seen_idat || !seen_iend || pos != data.len: fail badpng
  z = idat[..]
@@ -285,7 +299,7 @@ decode_limited(data const []byte, max_pixels uint) Image!PngErr uses alloc:
  if _adler32(raw[..]) != (bytes.read_u32_be(z, z.len - 4) as word): fail crc
  idat.close()
  _unfilter(raw[..], h, stride, bpp)?
- px = _expand_rgba(raw[..], w, h, bpp, ctype)
+ px = if seen_trns: _expand_rgba(raw[..], w, h, bpp, ctype, key) else: _expand_rgba(raw[..], w, h, bpp, ctype, _Opaque{})
  raw.close()
  Image{=w =h =px}
 

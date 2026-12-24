@@ -1331,7 +1331,13 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
         p_rgba = _make_png(4, 4, 6)
         p_rgb = _make_png(4, 4, 2)
         p_gray = _make_png(4, 4, 0)
-        seeds = [p_rgba, p_rgb, p_gray]
+        gray_key = (b"tRNS", b"\x00A")
+        rgb_key = (b"tRNS", b"\x00A" * 3)
+        palette = (b"PLTE", b"ABC")
+        seeds = [p_rgba, p_rgb, p_gray,
+                 _make_png(4, 4, 0, extra_chunks=(gray_key,)),
+                 _make_png(4, 4, 2, extra_chunks=(rgb_key,)),
+                 _make_png(4, 4, 2, extra_chunks=(palette, rgb_key))]
         ihdr_max = struct.pack(">IIBBBBB", 0x7FFFFFFF, 0x7FFFFFFF, 8, 6, 0, 0, 0)
         p_dim_ovf = b"\x89PNG\r\n\x1a\n" + _make_png_chunk(b"IHDR", ihdr_max) + _make_png_chunk(b"IDAT", zlib.compress(b"\x00")) + _make_png_chunk(b"IEND", b"")
         ihdr_zero = struct.pack(">IIBBBBB", 0, 10, 8, 6, 0, 0, 0)
@@ -1357,6 +1363,15 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
             ("chunk_len_msb", p_bad_clen),
             ("dup_ihdr", b"\x89PNG\r\n\x1a\n" + _make_png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)) * 2 + _make_png_chunk(b"IEND", b"")),
             ("missing_iend", p_rgba[:-12]),
+            ("trns_gray_short", _make_png(1, 1, 0, extra_chunks=((b"tRNS", b"\x00"),))),
+            ("trns_rgb_long", _make_png(1, 1, 2, extra_chunks=((b"tRNS", b"\x00A" * 3 + b"\x00"),))),
+            ("trns_gray_high_sample", _make_png(1, 1, 0, extra_chunks=((b"tRNS", b"\x01A"),))),
+            ("trns_rgb_high_sample", _make_png(1, 1, 2, extra_chunks=((b"tRNS", b"\x01A\x00A\x00A"),))),
+            ("trns_gray_alpha", _make_png(1, 1, 4, extra_chunks=(gray_key,))),
+            ("trns_rgba", _make_png(1, 1, 6, extra_chunks=(rgb_key,))),
+            ("trns_duplicate", _make_png(1, 1, 2, extra_chunks=(rgb_key, rgb_key))),
+            ("trns_before_palette", _make_png(1, 1, 2, extra_chunks=(rgb_key, palette))),
+            ("trns_after_idat", p_rgb[:-12] + _make_png_chunk(*rgb_key) + p_rgb[-12:]),
         ]
         return seeds, adv
 

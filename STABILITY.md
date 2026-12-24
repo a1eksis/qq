@@ -40,15 +40,14 @@ Each public module in `std/` has an API stability tier. Passing an implementatio
 | `Stable v0.7+` | `bytes`, `cell`, `errors`, `io`, `iter`, `map`, `mem`, `os`, `path`, `str`, `str_float`, `str_hex`, `str_int`, `str_scan`, `vec` | Cross-backend strict-borrow tests and the core `std` checks |
 | `Evolving` | `async`, `box`, `collections`, `context`, `map_hash`, `map_iter`, `owned_map`, `par`, `sort`, `sort_radix`, `sync`, `sync_pool` | Ownership checks and [threaded stress tests](bench/torture_tsan.py) |
 | `Evolving` | `bufio`, `cli`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `glob`, `kv`, `mock`, `net`, `time` | I/O limits, [filesystem traversal](bench/test_fs_traversal.py) and [recovery tests](bench/test_kv_recovery.py) |
-| `Evolving` | `aead`, `crypto`, `decimal`, `ed25519`, `rand`, `sha3`, `sha512`, `uuid`, `x25519` | Test vectors, input bounds and error handling |
+| `Evolving` | `aead`, `crypto`, `decimal`, `ed25519`, `pq`, `rand`, `sha3`, `sha512`, `uuid`, `x25519` | Test vectors, input bounds and error handling |
 | `Evolving` | `csv`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `html`, `html_scan`, `json`, `json_builder`, `json_ext`, `png`, `regex`, `regex_ext`, `regex_glob`, `serde`, `tar`, `template`, `template_compile`, `template_html`, `toml`, `toml_idx`, `toml_scalar`, `unicode`, `xml`, `xml_decl`, `xml_name`, `yaml`, `yaml_idx`, `zip` | Resource limits, malformed inputs and [bounded parser fuzzing](bench/fuzz_tier3_parsers.py) |
 | `Evolving` | `cookies`, `dns`, `dns_name`, `h2`, `h2_hdr`, `hpack`, `http`, `http_frame`, `http_host`, `http_wire`, `multipart`, `tls`, `tls13`, `tls_hs`, `tls_net`, `url`, `ws`, `ws_wire` | Framing, resource limits and [protocol fuzzing](bench/fuzz_wave2b_proto.py) |
 | `Evolving` | `log`, `math`, `math3d`, `math_f32`, `stats`, `testing` | Cross-backend tests and boundary values |
 | `Evolving` | `gfx`, `ui`, `web`, `webaudio`, `webaudio_abi`, `webgl`, `webgl_abi`, `webgl_const`, `window` | Headless rendering and [browser tests](bench/web_features.py) |
-| `Evolving` | `metal`, `window_macos` | Native resource and window lifetime checks are in progress |
-| `Experimental` | `pq` | Key material cleanup is still under review |
+| `Evolving` | `metal`, `window_macos` | Native resource lifetimes, window teardown and buffer growth limits |
 
-[`std/tls_net`](std/tls_net.qq) authenticates the server by pinning its raw 32-byte Ed25519 public key. Pass that key as `server_pk`. An empty string disables server authentication. A non-empty `sni` tells the server which name you requested. The client does not verify hostnames or validate X.509 certificate chains against the Web PKI. The hybrid `X25519MLKEM768` exchange uses the `Experimental` [`std/pq`](std/pq.qq) module.
+[`std/tls_net`](std/tls_net.qq) authenticates the server by pinning its raw 32-byte Ed25519 public key. Pass that key as `server_pk`. An empty string disables server authentication. A non-empty `sni` tells the server which name you requested. The client does not verify hostnames or validate X.509 certificate chains against the Web PKI. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
 
 ## Exit-Code Contract (`Stable v0.7+`)
 

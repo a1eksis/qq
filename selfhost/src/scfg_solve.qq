@@ -55,6 +55,18 @@ _is_pure_scalar_field_write(sm *Sema, cfg const *Scfg, op ScfgOp) bool:
 _single_deref(cfg const *Scfg, pid uint) bool:
  pid<cfg.places.len && cfg.places[pid].projection_n==1 && cfg.projections[cfg.places[pid].projection_s].kind==SC_PROJ_DEREF
 
+// Keep concrete pointer backing across uint bindings and branch results.
+_address_bits(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, src uint) bool:
+ if st.deps.len==0 || op.origin_expr>=sm.einfo.len || sm.einfo[op.origin_expr].ty!=T_U64: return false
+ if op.dst>=cfg.places.len || cfg.places[op.dst].projection_n!=0 || (op.kind!=SC_ASSIGN && op.subkind!=0): return false
+ if op.origin_expr>=sm.ctx.exprs.len: return false
+ ex=sm.ctx.exprs[op.origin_expr]
+ direct=ex.kind==EK_IDENT
+ if ex.kind==EK_CAST && ex.b<sm.ctx.exprs.len: direct=sm.ctx.exprs[ex.b].kind==EK_IDENT
+ if !direct: return false
+ for i..st.deps.len { if st.deps[i].place==src: return true }
+ false
+
 _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi uint, emit bool, out *Vec<ScfgDiag>) uses alloc mem:
  op=cfg.ops[oi]; st.current_op=oi+1
  match op.kind:
@@ -91,7 +103,7 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
      if p_dst.projection_n>0:
       for di..st.deps.len: aliases.push(st.deps[di])
      if !assign_indexed(sm, cfg, st, op, &aliases):
-      if assign_pure_value(sm, cfg, op): st.clear_deps_of(dk)
+      if assign_pure_value(sm, cfg, op) && !_address_bits(sm,cfg,st,op,sk): st.clear_deps_of(dk)
       else: st.reborrow_deps(dk, sk)
      anchor_external(sm, st, dk, sk, op)
      if _is_slice_or_str_expr(sm, op.origin_expr) && (key_root_kind(sk)==SC_ROOT_PARAM || key_root_kind(sk)==SC_ROOT_GLOBAL) && op.src<cfg.places.len && cfg.places[op.src].projection_n>0:
@@ -125,14 +137,16 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
    dk=place_key(cfg, op.dst); sk=place_key(cfg, op.src); drk=root_key(cfg, op.dst)
    if dk==NO: return
    is_vw=_is_view_expr(sm, op.origin_expr)
+   bits=_address_bits(sm,cfg,st,op,sk)
    is_pure_sc=op.origin_expr<sm.einfo.len && _is_scalar_ty(sm, sm.einfo[op.origin_expr].ty)
    if key_root_kind(drk)!=SC_ROOT_TEMP:
     st.clear_moved_closed(dk)
-    if dk==drk: st.clear_moved_closed(drk)
-    if is_pure_sc || (op.origin_expr<sm.einfo.len && !is_vw): st.clear_deps_of(dk)
+    if bits: st.reborrow_deps(dk, sk)
+    elif op.origin_expr<sm.einfo.len && !is_vw: st.clear_deps_of(dk)
     else: st.reborrow_or_anchor(dk, sk, if key_root_kind(sk)!=SC_ROOT_TEMP: sk else: NO, op.span, 0)
     if !is_vw: st.invalidate_deps_on(dk, op.span)
     update_split_fact(sm, cfg, st, dk, sk, op.origin_expr)
+   elif bits: st.copy_deps(dk,sk)
    elif is_pure_sc || (op.subkind==1 && !is_vw): st.clear_deps_of(dk)
    elif op.src!=NO: copy_temp_deps(sm, cfg, st, op, dk, sk, drk)
   SC_MOVE:
@@ -147,9 +161,9 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
     if key_root_kind(drk)!=SC_ROOT_TEMP:
      st.clear_moved_closed(dk)
      if dk==drk || _single_deref(cfg, op.dst): st.clear_moved_closed(drk)
+     st.invalidate_deps_on(dk, op.span)
      if is_sc_mv: st.clear_deps_of(dk)
      else: st.reborrow_deps(dk, sk)
-     st.invalidate_deps_on(dk, op.span)
      st.kill_splits_touching(dk)
     else:
      st.copy_deps(dk, sk)
@@ -158,6 +172,7 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
       for j..n_d { d=st.deps[j]; if d.place==sk: _=st.add_dep(drk, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
    if srk!=NO && srk!=drk && key_root_kind(srk)!=SC_ROOT_TEMP:
     if dk!=NO && dk==drk && key_root_kind(drk)==SC_ROOT_LOCAL && sk==srk: st.reparent_field_deps(srk, drk)
+    if st.trust_depth!=0 && sk==srk && dk!=drk && key_root_kind(drk)==SC_ROOT_TEMP: carry_backing(sm,cfg,st,op,sk,dk)
     st.mark_moved(sk, op.span)
     if sk==srk && (key_root_kind(drk)==SC_ROOT_TEMP || _is_owning_expr(sm, op.origin_expr)):
      st.invalidate_deps_on(srk, op.span)
@@ -184,6 +199,11 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
        for pi..st.partial_closed.len:
         if st.partial_closed[pi].owner==k:
          emit_diag(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, k, op.span, ScfgSpan{}, st.partial_closed[pi].span); break
+     if op.subkind==2 && emit && st.trust_depth==0:
+      for i..st.deps.len:
+       d=st.deps[i]
+       if dep_lifetime(d) && key_root_only(d.target)==k && key_root_kind(d.place)!=SC_ROOT_TEMP:
+        emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, k, op.span, d.origin, op.span); break
      st.mark_closed(k, op.span)
      st.end_lifetime(k, op.span)
   SC_UNINIT:

@@ -29,6 +29,7 @@ pub const SC_ROOT_LOCAL: u8 = 1;
 pub const SC_ROOT_PARAM: u8 = 2;
 pub const SC_ROOT_GLOBAL: u8 = 3;
 pub const SC_ROOT_TEMP: u8 = 4;
+pub const SC_ROOT_CONST: u8 = 5;
 pub const SC_PROJ_FIELD: u8 = 1;
 pub const SC_PROJ_INDEX: u8 = 2;
 pub const SC_PROJ_DEREF: u8 = 3;

@@ -1,8 +1,52 @@
-//! Match and catch branch lowering with lexical payload bindings.
+//! Branch values, lexical bindings and cleanup edges.
 use super::*;
 use crate::ast::Pattern;
 
 impl<'a> Walker<'a> {
+    pub(super) fn branch_value(&mut self, out: Tail, source: ExprId, val: u32) {
+        let target = out.origin.map_or(self.sig.ret, |id| self.c.ty_of(id));
+        if self.view_target(source, target) {
+            let place = self.bind_temp(source, val);
+            self.expr_op(source, op(SC_BORROW).data(out.dst, val, place).flag(true));
+        } else {
+            // A moved result keeps the owner. A borrowed result still needs the
+            // source temporary until its surrounding statement has finished.
+            if self.facts.owns(target) { self.consume_temp(val); }
+            let copy = op(SC_COPY).data(out.dst, val, SC_NO);
+            if let Some(id) = out.origin { self.expr_op(id, copy); }
+            else { self.point(None, self.span(source), copy); }
+        }
+    }
+
+    pub(super) fn leave_scope(&mut self, mark: Mark, span: Span) {
+        if !self.closed() { self.cleanup(mark, None, span, SC_NO, false); }
+        self.defers.truncate(mark.defers);
+        self.locals.truncate(mark.locals);
+        self.bindings.truncate(mark.bindings);
+    }
+
+    // Early exits emit cleanup for this edge. Sibling paths still see the lexical scope.
+    pub(super) fn cleanup(&mut self, mark: Mark, origin: Option<ExprId>, span: Span, skip: u32, restore: bool) {
+        let mut saved = Vec::new();
+        while self.defers.len() > mark.defers {
+            let mut d = self.defers.pop().unwrap();
+            std::mem::swap(&mut self.bindings, &mut d.bindings);
+            self.stmt_op(d.stmt, op(SC_DROP).sub(1).targets(d.body.len() as u32, 0));
+            self.stmts(d.body);
+            std::mem::swap(&mut self.bindings, &mut d.bindings);
+            if restore { saved.push(d); }
+        }
+        self.defers.extend(saved.into_iter().rev());
+        for i in (mark.locals..self.locals.len()).rev() {
+            let v = &self.locals[i];
+            let moved = self.cfg.places.get(skip as usize).zip(self.cfg.places.get(v.place as usize))
+                .is_some_and(|(a, b)| a.root_kind == b.root_kind && a.root == b.root);
+            if !moved && self.facts.owns(v.ty) {
+                self.point(origin, span, op(SC_DROP).data(SC_NO, SC_NO, v.place).aux(v.stmt.0).flag(v.managed));
+            }
+        }
+    }
+
     pub(in crate::check::scfg) fn receiver_binding(&self) -> bool {
         !self.bindings.iter().any(|(name, _)| *name == "self")
             && (self.sig.recv.is_some() || self.sig.recv_enum.is_some()
@@ -19,10 +63,9 @@ impl<'a> Walker<'a> {
     }
 
     pub(super) fn arms(&mut self, site: Result<ExprId, StmtId>, scrut: ExprId,
-            mut arms: impl ExactSizeIterator<Item = (&'a [StmtId], Option<(&'a Pattern, Span)>)>, catch: bool) -> u32 {
+            mut arms: impl ExactSizeIterator<Item = (&'a [StmtId], Option<(&'a Pattern, Span)>)>, catch: bool, output: Option<Tail>) {
         let val = self.expr_value(scrut);
         let join = self.cfg.new_block();
-        let dst = if site.is_ok() { self.temp() } else { SC_NO };
         while let Some((body, pattern)) = arms.next() {
             let scope = self.bindings.len();
             let yes = self.cfg.new_block();
@@ -34,23 +77,21 @@ impl<'a> Walker<'a> {
             }
             self.block = yes;
             if let Some((pat, span)) = pattern { self.bind_match_arm(pat, span, val); }
+            self.tail(body, output);
             match site {
-                Ok(e) => { self.tail(body, dst, e); self.expr_goto(join, e); }
-                Err(s) => {
-                    self.stmts(body);
-                    if !self.closed() { self.goto(join, None, self.stmt_ref(s).1); }
-                }
+                Ok(e) => self.expr_goto(join, e),
+                Err(s) if !self.closed() => self.goto(join, None, self.stmt_ref(s).1),
+                _ => {}
             }
             self.bindings.truncate(scope);
             self.block = no;
         }
         // Only the success edge carries the fallible call's result. Each handled error has its own tail.
-        if catch && let Ok(e) = site {
-            self.expr_op(e, op(SC_COPY).data(dst, val, SC_NO));
+        if catch && let (Ok(e), Some(out)) = (site, output) {
+            self.branch_value(out, scrut, val);
             self.expr_goto(join, e);
         }
         self.block = join;
-        dst
     }
 
     fn bind_match_arm(&mut self, pat: &'a Pattern, span: Span, value: u32) {

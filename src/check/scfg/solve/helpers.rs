@@ -120,6 +120,39 @@ pub(super) fn single_deref(cfg: &Scfg, pid: u32) -> bool {
     cfg.places.get(pid as usize).is_some_and(|p| p.projection_len == 1 && cfg.projections.get(p.projection_start as usize).is_some_and(|q| q.kind == SC_PROJ_DEREF))
 }
 
+// A by-value Vec or Buf parameter owns its allocation until it is moved or dropped.
+pub(super) fn parameter_backing(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
+    if d.generation != 0 || !d.physical() || root_kind(d.target) != SC_ROOT_PARAM || d.target != root_only(d.target) { return false; }
+    let Some(pi) = (d.target as u32 & 0x00ff_ffff).checked_sub(1) else { return false };
+    c.fns.get(cfg.fn_id as usize).and_then(|f| f.params.get(pi as usize))
+        .is_some_and(|p| c.vec_buf_elem(p.1).is_some_and(|(_, ptr, _)| !ptr))
+}
+
+pub(super) fn copied_dep(mut d: Dep, place: u64, dst: u64, src: u64) -> Dep {
+    if d.carried {
+        // Moving the whole record relocates both fields. Extracting only the view
+        // keeps its dependency on the original owner.
+        if let Some(target) = copy_dep_place(d.target, dst, src).filter(|k| k & (1 << 52) == 0) {
+            d.target = target;
+        } else { d.carried = false; }
+    }
+    if place & (1 << 52) != 0 {
+        d.place = root_only(place);
+        if d.kind == 0 && !d.epoch { d.kind = 1; }
+    } else { d.place = place; }
+    d
+}
+
+// A local ending at the return itself is reported as E122 by the escape check.
+// An earlier close or a managed cleanup is a distinct event.
+pub(super) fn return_drop(cfg: &Scfg, st: &State, d: Dep) -> bool {
+    if d.reset_op == 0 || st.current_op == 0 || root_kind(d.target) != SC_ROOT_LOCAL { return false; }
+    let Some(drop) = cfg.ops.get(d.reset_op as usize - 1) else { return false };
+    let Some(exit) = cfg.ops.get(st.current_op as usize - 1) else { return false };
+    drop.kind == SC_DROP && drop.subkind == 0 && drop.flags == 0 && drop.block == exit.block
+        && exit.kind == SC_EXIT && exit.subkind == SC_RETURN && exit.span == drop.span
+}
+
 pub(super) fn invalidation_span(cfg: &Scfg, st: &State, dep: Dep, fallback: ScfgSpan) -> ScfgSpan {
     // Zero retains root-event diagnostics for dependencies without a recorded reset.
     dep.reset_op.checked_sub(1).and_then(|i| cfg.ops.get(i as usize)).map_or_else(
@@ -129,7 +162,7 @@ pub(super) fn invalidation_span(cfg: &Scfg, st: &State, dep: Dep, fallback: Scfg
 pub(super) fn check_descendant_read(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
     if !emit_it || st.trust != 0 { return; }
     // check_read already classified the value itself, including any owner close.
-    if let Some(d) = st.source_deps(key).find(|d| d.generation != 0 && d.place != key && root_only(d.place) == key) {
+    if let Some(d) = st.source_deps(key).find(|d| d.generation != 0 && d.place != key && root_only(d.place) == key && !return_drop(cfg, st, **d)) {
         let invalidation = invalidation_span(cfg, st, *d, span);
         emit(out, diag(DIAG_VIEW_MUT, cfg, d.place, span, d.origin, invalidation));
     }

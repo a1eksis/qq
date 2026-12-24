@@ -200,11 +200,22 @@ fn non_owning_record(c: &Checked, facts: &Facts, id: ExprId) -> bool {
     matches!(c.types.get(ty), Ty::Struct(_)) && !facts.owns(ty) && !inline_storage(c, ty, 0)
 }
 
+fn preserve_pointer_return(c: &Checked, eid: u32) -> bool {
+    expr_ty(c, eid).is_some_and(|ty| matches!(c.types.get(ty), Ty::Ptr { inner, .. } if c.vec_buf_elem(*inner).is_some()))
+}
+
 fn copy_backing(cfg: &Scfg, st: &mut State, dst: u64, src: u32, kind: u8) {
     let (key, root) = (place_key(cfg, src), root_key(cfg, src));
     let deps: Vec<_> = st.deps.iter().copied().filter(|d|
         d.place == key || d.place == root || (key == root && root_only(d.place) == root)).collect();
-    for d in deps { let _ = add_dep(st, Dep { place: dst, kind: if kind == 3 { 3 } else { d.kind }, ..d }); }
+    for mut d in deps {
+        // Whole-record returns relocate carried backing fields with their descriptor.
+        if d.carried {
+            if let Some(target) = copy_dep_place(d.target, dst, root).filter(|k| k & (1 << 52) == 0) { d.target = target; }
+            else { d.carried = false; }
+        }
+        let _ = add_dep(st, Dep { place: dst, kind: if kind == 3 { 3 } else { d.kind }, ..d });
+    }
 }
 
 fn vec_receiver(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, recv: Option<ExprId>) -> Option<u64> {
@@ -376,12 +387,28 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                 } else if !owns_return && kind != 3 && receiver::returned(c, cfg, st, facts, cs, op, dk) { }
                 else if owned_value_return || (owns_return && allow_temp)
                     || (external_view && recv.is_some_and(|id| non_owning_record(c, facts, id))) { copy_backing(cfg, st, dk, op.place, kind); }
-                else { prop_slot(cfg, st, dk, op.place, op.span, kind, allow_temp, false); }
+                else { prop_slot(cfg, st, dk, op.place, op.span, kind, allow_temp, preserve_pointer_return(c, op.origin_expr)); }
             }
             for (i, arg) in args.clone().enumerate().take(op.target as usize) {
                 let (pi, bit) = arg_bit(i, arg.param);
                 if ((cs.ret_b | cs.ret_a) & bit != 0 || (cs.ret_all && pi >= 63))
-                    && (facts.owns(c.ty_of(arg.expr)) || view_arg(arg)) {
+                    && (facts.owns(c.ty_of(arg.expr)) || view_arg(arg) || c.ty_of(arg.expr) == c.types.u64_) {
+                    // An integer address may carry a real loan but never owns storage itself.
+                    if c.ty_of(arg.expr) == c.types.u64_ {
+                        copy_backing(cfg, st, dk, arg_place(i), 0);
+                        continue;
+                    }
+                    // The overflow slot forwards views only when every backing owner is stable.
+                    if pi >= 63 && emit_it && st.trust == 0 && !owns_return && view_arg(arg) {
+                        for d in st.source_deps(place_key(cfg, arg_place(i))) {
+                            if !d.lifetime() || root_kind(d.target) != SC_ROOT_TEMP { continue; }
+                            if let Some(drop) = cfg.ops.iter().find(|o| o.kind == SC_DROP && o.subkind == 2
+                                && root_key(cfg, o.place) == root_only(d.target)) {
+                                emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, drop.span));
+                                break;
+                            }
+                        }
+                    }
                     let kind = if cs.ret_a & bit != 0 && cs.ret_b & bit == 0 { 3 } else { 0 };
                     if vec == VecOp::From && pi == 0 {
                         projection::copy_elements(st, dk, place_key(cfg, arg_place(i)), true);
@@ -391,13 +418,16 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                         parameter::returned(cfg, st, dk, arg_place(i), cs.ret_p0_fmask, kind, op.span);
                     } else if owned_value_return || (owns_return && facts.owns(c.ty_of(arg.expr))) { copy_backing(cfg, st, dk, arg_place(i), kind); }
                     else if !super::copy::copied_slot(c, cfg, st, op.origin_expr, arg_place(i), arg.expr) {
-                        prop_slot(cfg, st, dk, arg_place(i), op.span, kind, facts.owns(c.ty_of(arg.expr)), false);
+                        prop_slot(cfg, st, dk, arg_place(i), op.span, kind, facts.owns(c.ty_of(arg.expr)),
+                            preserve_pointer_return(c, op.origin_expr));
                     }
                 }
             }
         }
         // Return masks identify argument slots without proving an exact address.
-        for d in &mut st.deps { if d.place == dk { d.address = false; } }
+        if !preserve_pointer_return(c, op.origin_expr) {
+            for d in &mut st.deps { if d.place == dk { d.address = false; } }
+        }
     }
     for gi in 0..63 { if cs.glob_mut & (1 << gi) != 0 { st.kill_splits((SC_ROOT_GLOBAL as u64) << 56 | gi); } }
     if mut_recv && recv.is_some_and(|id| facts.owns(c.ty_of(id))) {

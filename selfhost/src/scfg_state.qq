@@ -42,10 +42,10 @@ diag_msg(kind byte) str:
   SC_DIAG_CELL_VIEW: "interior-mutable cell requires a view-free element type"
   _: "safety CFG violation"
 
-SC_DEP_TABLE=4; SC_DEP_EMBEDDED_TABLE=5
+SC_DEP_TABLE=4; SC_DEP_EMBEDDED_TABLE=5; SC_FLAG_CARRIED=8
 
 /// Generation 0 is live, 1 is stale, and values >=2 record the first invalidating operation plus two.
-/// `flags`: bit 0 = address (pointer identity), bit 1 = conditional, bit 2 = epoch-only.
+/// `flags`: bit 0 = address (pointer identity), bit 1 = conditional, bit 2 = epoch-only, bit 3 = carried backing.
 /// `storage_place`: 0 if none, otherwise `pid + 1` for partial-cleanup storage reference.
 struct ScfgDep:
  place, target, gen uint
@@ -142,17 +142,13 @@ root_key(c const *Scfg, pid uint) uint:
 key_root_kind(k uint) byte: ((k >> 56) & 0xff) as byte
 key_root_only(k uint) uint: k & 0xff00000000ffffff
 key_field_tag(k uint) uint: (k >> 24) & 0x0fffffff
-key_is_local_or_temp(k uint) bool:
- rk=key_root_kind(k)
- rk==SC_ROOT_LOCAL || rk==SC_ROOT_TEMP
+key_is_local_or_temp(k uint) bool: key_root_kind(k) in SC_ROOT_LOCAL,SC_ROOT_TEMP
 
 _tag_is_prefix(anc, desc uint) bool:
  if anc==0: return true
  cur=desc
- while cur>anc:
-  cur=(cur - 1) / 31
-  if cur==anc: return true
- false
+ while cur>anc: cur=(cur - 1) / 31
+ cur==anc
 
 /// Two place keys overlap iff they share the same root and either is whole-root (`field == 0`),
 /// is deref-tagged (`(k >> 52) & 1 != 0`), or one field path is a prefix of the other.
@@ -316,7 +312,8 @@ ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte, flags byt
   if d.place==place && d.target==target && d.storage_place==st_pl && d.storage_tail==st_tail && (d.flags & 4)==(flags & 4) && _dep_class(d.kind)==_dep_class(kind):
    chg=false
    if gen!=0 && d.gen==0 { deps[i].gen=gen; chg=true }
-   if (d.flags & 1)!=0 && (flags & 1)==0 { deps[i].flags&=~1; chg=true }
+   lost=(d.flags & (1|SC_FLAG_CARRIED)) & (~flags)
+   if lost!=0 { deps[i].flags&=~lost; chg=true }
    if (d.flags & 2)==0 && (flags & 2)!=0 { deps[i].flags|=2; chg=true }
    return chg
  if deps.len>=256: return false
@@ -329,6 +326,10 @@ pkg ScfgState.collect_copied(dst, src uint, strip_self bool, out *Vec<ScfgDep>) 
   if strip_self && d.target==dst: continue
   p=copy_dep_place(d.place, dst, src)
   if p!=NO && p!=d.target:
+   if (d.flags & SC_FLAG_CARRIED)!=0:
+    t=copy_dep_place(d.target,dst,src)
+    if t!=NO && (t & (1<<52))==0: d.target=t
+    else: d.flags&=~SC_FLAG_CARRIED
    if (p & (1 << 52))!=0 { d.place=key_root_only(p); if d.kind==0 && (d.flags & 4)==0: d.kind=1 }
    else: d.place=p
    out.push(d)

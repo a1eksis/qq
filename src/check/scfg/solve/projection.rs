@@ -67,6 +67,20 @@ pub(super) fn anchor_external(c: &Checked, st: &mut State, dst: u64, src: u64, o
     let _ = add_dep(st, Dep { place: dst, target: src, origin: op.span, kind, address: kind == 1, ..Dep::default() });
 }
 
+// A trusted cast of an unchanged incoming address borrows the caller's storage.
+// Keep the ordinary fallback for computed, rebound or address-taken values.
+fn slice_anchor(c: &Checked, cfg: &Scfg, st: &State, expr: Option<&Expr>, fallback: u64) -> u64 {
+    if st.trust == 0 || root_kind(fallback) != SC_ROOT_TEMP { return fallback; }
+    let Some(Expr::Slice { base, .. }) = expr else { return fallback };
+    let Expr::Cast { inner, .. } = c.program.arena.get_expr(*base).0 else { return fallback };
+    if !matches!(c.types.get(c.ty_of(*base)), Ty::Ptr { .. }) || c.ty_of(*inner) != c.types.u64_
+        || !matches!(c.program.arena.get_expr(*inner).0, Expr::Ident(_)) { return fallback; }
+    let key = alias::expr_key(c, cfg, *inner, 0);
+    if root_kind(key) != SC_ROOT_PARAM || key != root_only(key) || key & 0x00ff_ffff == 0
+        || st.addressed.contains(&key) || cfg.ops.iter().any(|o| root_key(cfg, o.dst) == key) { return fallback; }
+    key
+}
+
 fn view_table(c: &Checked, expr: &Expr, id: u32) -> bool {
     let base = match expr {
         Expr::AddrOf(_) => return false,
@@ -139,7 +153,10 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
     else if with_pointer {
         st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, 2);
     } else if borrowed_field { st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, op.flags); }
-    else if view_base { st.reborrow_or_anchor(dk, trk, tk, op.span, op.flags); }
+    else if view_base {
+        let target = slice_anchor(c, cfg, st, expression, tk);
+        st.reborrow_or_anchor(dk, trk, target, op.span, op.flags);
+    }
     else if pointer_projection && cfg.places.get(op.place as usize).is_some_and(|p| p.projection_len > 0) {
         st.clear_deps(dk);
         let deps: Vec<_> = st.deps.iter().copied().filter(|d| d.place == trk && d.physical()).collect();
@@ -174,6 +191,44 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
     }
     storage::bind(st, dk, &storage);
     if root_kind(drk) != SC_ROOT_TEMP { st.update_split(c, cfg, dk, tk, op.origin_expr); }
+}
+
+// A trusted record can carry a view alongside the Vec or Buf that owns its backing.
+// Retarget only live payload loans already in this record, never outside views or slot addresses.
+fn pointer_origin(c: &Checked, cfg: &Scfg, place: u64, span: ScfgSpan) -> bool {
+    cfg.ops.iter().any(|candidate| candidate.span == span && place_key(cfg, candidate.dst) == place && candidate.origin_expr != SC_NO && (candidate.origin_expr as usize) < c.program.arena.exprs.len()
+        && (expr_ty(c, candidate.origin_expr).is_some_and(|t| matches!(c.types.get(t), Ty::Ptr { .. }))
+            || matches!(c.program.arena.get_expr(ExprId(candidate.origin_expr)).0, Expr::AddrOf(_))))
+}
+
+pub(super) fn carry_backing(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, src: u64, dst: u64) {
+    if dst & (1 << 52) != 0 || !expr_ty(c, op.origin_expr).is_some_and(|t|
+        c.vec_buf_elem(t).is_some_and(|(_, ptr, _)| !ptr)) { return; }
+    for d in &mut st.deps {
+        if d.target == src && root_only(d.place) == root_only(dst) && d.place != dst
+            && d.generation == 0 && d.physical() && !d.address && d.storage.is_none()
+            && !pointer_origin(c, cfg, d.place, d.origin) {
+            d.target = dst;
+            d.carried = true;
+        }
+    }
+}
+
+pub(super) fn drop_value(cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
+    if op.place == SC_NO { return; }
+    let k = if op.subkind == 2 { place_key(cfg, op.place) } else { root_key(cfg, op.place) };
+    if k != u64::MAX && (op.subkind == 2 || (op.subkind == 0 && root_kind(k) != SC_ROOT_TEMP)) {
+        if op.subkind == 0 && op.flags != 0 && emit_it && st.trust == 0
+            && let Some(span) = event(&st.closed, k).map(|i| st.closed[i].span)
+                .or_else(|| st.partial_closed.iter().find(|e| e.owner == k).map(|e| e.span)) {
+            emit(out, diag(DIAG_DBL_CLOSE, cfg, k, op.span, ScfgSpan::default(), span));
+        }
+        if op.subkind == 2 && emit_it && st.trust == 0 && let Some(d) = st.deps.iter().find(|d|
+            d.lifetime() && root_only(d.target) == k && root_kind(d.place) != SC_ROOT_TEMP) {
+            emit(out, diag(DIAG_ESCAPE, cfg, k, op.span, d.origin, op.span));
+        }
+        let _ = add_event(&mut st.closed, k, op.span); st.end_lifetime(k, op.span);
+    }
 }
 
 fn mark_closed(cfg: &Scfg, st: &mut State, key: u64, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {

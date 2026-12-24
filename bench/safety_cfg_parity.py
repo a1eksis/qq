@@ -186,8 +186,84 @@ main() uint uses state:
  x=Wrapper{Leaf{1}}
  sum(&count,stamp(&x))
 ''', False, ("E132",)),
+    "borrowed_argument_scope": ('''import std/str
+struct Counts: a,b uint
+counts(a,b str) Counts: Counts{a.len,b.len}
+pick() str!missing: fail missing
+f(flag bool, opt ?str) uint uses alloc:
+ a=counts(str.repeat("a",2).as_str(), opt ?? str.repeat("b",2).as_str())
+ b=counts(str.repeat("c",2).as_str(), if flag { n=2; str.repeat("d",n).as_str() } else: "")
+ c=counts(str.repeat("e",2).as_str(), pick() !_: str.repeat("f",2).as_str())
+ a.a+b.b+c.b
+''', True, ()),
+    "named_branch_owner": ('''import std/str
+width(s str) uint: s.len
+f(flag bool) uint uses alloc:
+ width(if flag { b=str.repeat("x",2); b.as_str() } else: "")
+''', False, ("E130",)),
+    "branch_result_owner": ('''import std/str
+f(flag bool) uint uses alloc:
+ s=(if flag: str.repeat("a",1) else: str.repeat("b",2)).as_str()
+ s.len
+''', False, ("E122", "E122")),
+    "constant_array_fallback": ('''const K byte[4]=[1,2,3,4]
+pick(b const []byte) const []byte!missing: b
+f(b const []byte, flag bool) const []byte:
+ if flag: K else: pick(b) !_: K
+''', True, ()),
+    "branch_array_escape": ('''const K byte[4]=[1,2,3,4]
+f(b const []byte, flag bool) const []byte:
+ a byte[4]=[1,2,3,4]
+ if flag:
+  match flag { true: a, false: b }
+ else: K
+''', False, ("E122",)),
+    "defer_after_early_exit": ('''import std/str
+f(flag bool) str uses alloc:
+ b=str.repeat("x",1)
+ view=b.as_str()
+ defer b.close()
+ flag else return view
+ view
+''', False, ("E122", "E130", "E122", "E130")),
+    "returned_owner_record": ('''import std/str
+struct Packet: text str, raw str.Buf
+pack(raw str.Buf) Packet:
+ s=raw.as_str()
+ p=trust { Packet{s raw} }
+ q=p
+ q
+''', True, ()),
+    "extracted_owner_field": ('''import std/str
+struct Packet: text str, raw str.Buf
+pack(raw str.Buf) str uses alloc:
+ s=raw.as_str()
+ p=trust { Packet{s raw} }
+ q=p
+ q.text
+''', False, ("E122",)),
+    "different_returned_owner": ('''import std/str
+struct Packet: text str, raw str.Buf
+pack(raw,other str.Buf) Packet uses alloc:
+ s=raw.as_str()
+ trust { Packet{s other} }
+''', False, ("E130",)),
 }
 CASES.update(ISSUE41_CASES)
+# Compare the code set as well as both compilers. A lost loan can otherwise
+# cause two empty reports to agree.
+CONTROL_FLOW_CASES = {
+    "a3_c1_catch_const_arr_err": (),
+    "m3b_index_siblings": (),
+    "m3b_index_sibling_alias": ("E132",),
+    "projection_temp_coalesce": ("E122", "E122"),
+    "w127_iter_address": ("E122", "E130", "E122", "E130"),
+    "wide_direct_forward_temporary_owner": ("E122",),
+    "wide_direct_forward_coalesce_temporary_owner": ("E122",),
+    "wide_direct_forward_catch_success_temporary_owner": ("E122",),
+    "wide_direct_forward_catch_error_temporary_owner": ("E122",),
+    "wide_direct_forward_named_order": (),
+}
 MALFORMED_INPUTS = {
     "duplicate_named_defaults": '''f(a uint=1,b uint=2,c uint=3) uint: a+b+c
 g() uint: f(a=1,a=2)
@@ -289,19 +365,23 @@ def check_cases(binaries):
             # Recovery from a malformed call must preserve legacy errors and defined shadow output.
             reports = [run(binary, entry, False)[0] for binary in binaries]
             compare(*reports)
-        cases = {case.name: case for case in build_cases() if case.name in RECOVERY_CASES}
-        assert set(cases) == set(RECOVERY_CASES)
-        for name in RECOVERY_CASES:
+        names = (*RECOVERY_CASES, *CONTROL_FLOW_CASES)
+        cases = {case.name: case for case in build_cases() if case.name in names}
+        assert set(cases) == set(names)
+        for name in names:
             case = cases[name]
             directory = Path(folder) / name
             for relative, source in (*case.extra_files, (case.src_rel, case.code)):
                 path = directory / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(source)
-            reports = [run(binary, case.src_rel, False, cwd=directory, flags=case.check_flags,
+            reports = [run(binary, case.src_rel, case.expected == "pass", cwd=directory, flags=case.check_flags,
                            clear_qq_std=case.clear_qq_std)[0] for binary in binaries]
             try:
                 compare(*reports)
+                if name in CONTROL_FLOW_CASES:
+                    actual = Counter(row["code"] for row in reports[0]["findings"])
+                    assert actual == Counter(CONTROL_FLOW_CASES[name]), (actual, CONTROL_FLOW_CASES[name])
             except AssertionError as error:
                 raise AssertionError(name, *error.args) from error
 
@@ -333,7 +413,7 @@ def main():
         if reference is not None:
             compare(reference, pair[0])
         reference = pair[0]
-    output = {"ok": True, "entry": args.entry, "cases": list(CASES),
+    output = {"ok": True, "entry": args.entry, "cases": [*CASES, *CONTROL_FLOW_CASES],
               "rejected_inputs": [*MALFORMED_INPUTS, *RECOVERY_CASES], "warmups": args.warmups,
               **{key: reference[key] for key in ("fns_solved", "ops", "blocks", "iterations",
                                                  "fns_widened", "findings_count")}}

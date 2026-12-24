@@ -16,6 +16,7 @@ pkg struct LowerWalk:
  locals Vec<LocalEntry>
  generations Vec<uint>
  temp_drops Vec<uint>
+ temp_base uint
  in_helper bool
 
 pkg LowerWalk.close() uses alloc:
@@ -25,9 +26,21 @@ pkg add_temp_drop(w *LowerWalk, val, ty uint) uses alloc:
  if val!=NO && is_owns_ty(w.sm, ty): w.temp_drops.push(val)
 
 pkg flush_temp_drops(w *LowerWalk, file, line, col uint, keep uint=NO) uses alloc:
+ base=w.temp_base
  i=w.temp_drops.len
- while i>0 { i--; p=w.temp_drops[i]; if p!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
- w.temp_drops.clear()
+ while i>base { i--; p=w.temp_drops[i]; if p!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
+ w.temp_drops.truncate(base)
+
+pkg branch_value(w *LowerWalk, eid, source, val, dst uint) uses alloc:
+ target=if eid<w.sm.einfo.len: w.sm.einfo[eid].ty else: w.sm.fns[w.cfg.fn_id].ret
+ if view_target(w.sm,source,target):
+  src=bind_temp(w,source,val)
+  expr_op(w,SC_BORROW,0,source,dst,val,src,0,0,0,1)
+  return
+ if is_owns_ty(w.sm,target): remove_temp(&w.temp_drops,val)
+ if eid!=NO: expr_op(w,SC_COPY,0,eid,dst,val,NO,0,0,0,0)
+ else:
+  e=w.sm.ctx.exprs[source]; record_op(w,SC_COPY,0,NO,e.file,e.line,e.col,0,dst,val,NO,0,0,0,0)
 
 pkg mk_span(w *LowerWalk, file, line, col, end uint) ScfgSpan uses alloc:
  ScfgSpan{=file =line =col start=span_offset(w.sm,w.cfg.fn_id,&w.lines,file,line,col) =end has_end=end!=0}
@@ -78,6 +91,7 @@ pkg proj_place(w *LowerWalk, base uint, pk byte, value, origin uint) uint uses a
 pkg lower_place(w *LowerWalk, eid uint) uint uses alloc:
  if eid==NO || eid>=w.sm.ctx.exprs.len || eid>=w.sm.einfo.len { w.cfg.failed=true; return NO }
  ex=w.sm.ctx.exprs[eid]; ei=w.sm.einfo[eid]
+ if ei.rk==RK_CONST_ARR: return mk_root(w,SC_ROOT_CONST,ei.r1,0)
  if ex.kind==EK_IDENT:
   if ei.rk==RK_GLOBAL: return mk_root(w,SC_ROOT_GLOBAL,ei.r1,0)
   if ei.rk==RK_LOCAL: return mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,ei.r1),local_root_id(w.sm,w.cfg.fn_id,ei.r1),0)

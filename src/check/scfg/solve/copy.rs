@@ -119,7 +119,41 @@ fn deref(c: &Checked, st: &mut State, facts: &Facts, op: ScfgOp, dst: u64, src: 
     } else { st.copy_deps(dst, src); }
 }
 
-pub(super) fn temporary(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp) {
+// A pointer cast to uint can cross a branch or a direct binding before a caller
+// reinterprets it. Preserve concrete backing only, without anchoring plain numbers.
+pub(super) fn address_bits(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, src: u64) -> bool {
+    if expr_ty(c, op.origin_expr) != Some(c.types.u64_) { return false; }
+    let Some((expr, _)) = c.program.arena.exprs.get(op.origin_expr as usize) else { return false };
+    let direct = match expr {
+        Expr::Ident(_) => true,
+        Expr::Cast { inner, .. } => matches!(c.program.arena.get_expr(*inner).0, Expr::Ident(_)),
+        _ => false,
+    };
+    direct
+        && cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len == 0)
+        && (op.kind == SC_ASSIGN || op.subkind == 0)
+        && st.deps.iter().any(|d| d.place == src)
+}
+
+pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp) {
+    let dst = place_key(cfg, op.dst); let src = place_key(cfg, op.src);
+    if dst == u64::MAX { return; }
+    let ty = expr_ty(c, op.origin_expr);
+    let view = ty.is_some_and(|t| is_view_ty(c, t));
+    let bits = address_bits(c, cfg, st, op, src);
+    if root_kind(dst) != SC_ROOT_TEMP {
+        st.clear_moved_closed(dst);
+        if bits { st.reborrow(dst, src); }
+        else if ty.is_some() && !view { st.clear_deps(dst); }
+        else { st.reborrow_or_anchor(dst, src, if root_kind(src) != SC_ROOT_TEMP { src } else { u64::MAX }, op.span, 0); }
+        if !view { st.inval(dst, op.span, false); }
+        st.update_split(c, cfg, dst, src, op.origin_expr);
+    } else if bits { st.copy_deps(dst, src); }
+    else if ty.is_some_and(|t| is_scalar_ty(c, t)) || (op.subkind == 1 && !view) { st.clear_deps(dst); }
+    else { temporary(c, cfg, st, facts, op); }
+}
+
+fn temporary(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp) {
     let (dst, src, root) = (place_key(cfg, op.dst), place_key(cfg, op.src), root_key(cfg, op.dst));
     if dst != root && expr_ty(c, op.origin_expr).is_some_and(|ty| !is_view_ty(c, ty) && !facts.owns(ty)) {
         st.clear_deps(dst);

@@ -34,6 +34,30 @@ _invalidation_span(cfg const *Scfg, st const *ScfgState, d ScfgDep, fallback Scf
  idx=st.find_inval(key_root_only(d.target))
  if idx!=NO: st.inval_spans[idx].span else: fallback
 
+// A local ending at the return itself is reported by the escape check.
+_return_drop(cfg const *Scfg, st const *ScfgState, d ScfgDep) bool:
+ if d.gen<2 || d.gen-2>=cfg.ops.len || st.current_op==0 || st.current_op>cfg.ops.len || key_root_kind(d.target)!=SC_ROOT_LOCAL: return false
+ drop=cfg.ops[d.gen-2]; ret=cfg.ops[st.current_op-1]
+ drop.kind==SC_DROP && drop.subkind==0 && drop.flags==0 && drop.block==ret.block && ret.kind==SC_EXIT && ret.subkind==SC_RETURN && ret.span==drop.span
+
+// Only the view stored alongside its Vec or Buf moves with the owner.
+_pointer_origin(sm *Sema, cfg const *Scfg, place uint, sp ScfgSpan) bool:
+ for i..cfg.ops.len:
+  o=cfg.ops[i]
+  if o.span.file!=sp.file || o.span.line!=sp.line || o.span.col!=sp.col || place_key(cfg,o.dst)!=place || o.origin_expr==NO || o.origin_expr>=sm.ctx.exprs.len: continue
+  if o.origin_expr<sm.einfo.len && sm.einfo[o.origin_expr].ty<sm.tys.len && sm.tys[sm.einfo[o.origin_expr].ty].kind==K_PTR: return true
+  if o.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[o.origin_expr].kind==EK_ADDROF: return true
+ false
+
+pkg carry_backing(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, src, dst uint):
+ if (dst & (1<<52))!=0 || op.origin_expr>=sm.einfo.len: return
+ ty=sm.einfo[op.origin_expr].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT || sm.vec_buf_elem(ty)==NO: return
+ for i..st.deps.len:
+  d=st.deps[i]
+  if d.target==src && key_root_only(d.place)==key_root_only(dst) && d.place!=dst && d.gen==0 && dep_physical(d) && (d.flags & 1)==0 && d.storage_place==0 && !_pointer_origin(sm,cfg,d.place,d.origin):
+   st.deps[i].target=dst; st.deps[i].flags|=SC_FLAG_CARRIED
+
 pkg check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if !emit || pid==NO || pid>=cfg.places.len || st.trust_depth>0: return
  k=place_key(cfg, pid); rk=root_key(cfg, pid)
@@ -51,6 +75,7 @@ pkg check_loans(cfg const *Scfg, st const *ScfgState, k uint, sp ScfgSpan, out *
   d=st.deps[i]
   if d.place!=k && (has_exact || d.place!=rk): continue
   if k!=rk && !has_exact && d.place==rk && d.kind==0: continue
+  if _return_drop(cfg,st,d): continue
   tk=d.target; trk=key_root_only(tk)
   if dep_lifetime(d):
    tci=st.find_closed(tk); if tci==NO && trk!=tk: tci=st.find_closed(trk)
@@ -117,9 +142,19 @@ pkg check_descendant_read(cfg const *Scfg, st const *ScfgState, key uint, sp Scf
  collect_source_deps(&st.deps, key, &sdeps)
  for i..sdeps.len:
   d=sdeps[i]
-  if d.gen!=0 && d.place!=key && key_root_only(d.place)==key:
+  if d.gen!=0 && d.place!=key && key_root_only(d.place)==key && !_return_drop(cfg,st,d):
    inv_sp=_invalidation_span(cfg, st, d, sp)
    emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
+
+_escapes(d ScfgDep, source uint) bool:
+ dep_lifetime(d) && key_is_local_or_temp(d.target) && !((d.flags & SC_FLAG_CARRIED)!=0 && key_root_only(d.target)==source)
+
+_parameter_backing(sm *Sema, fid uint, d ScfgDep) bool:
+ if d.gen!=0 || !dep_physical(d) || key_root_kind(d.target)!=SC_ROOT_PARAM || key_root_only(d.target)!=d.target || fid>=sm.fns.len: return false
+ slot=d.target & 0x00ffffff; f=sm.fns[fid]
+ if slot==0 || slot>f.par_n: return false
+ ty=sm.fparams[f.par_s+slot-1].ty
+ ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && sm.vec_buf_elem(ty)!=NO
 
 pkg transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if !emit || op.src==NO || op.src>=cfg.places.len || st.trust_depth>0: return
@@ -133,8 +168,10 @@ pkg transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, e
  collect_source_deps(&st.deps, sk, &sdeps)
  for i..sdeps.len:
   d=sdeps[i]
-  if dep_lifetime(d) && key_is_local_or_temp(d.target):
+  if _escapes(d,sk):
    emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); return
+  if _parameter_backing(sm,cfg.fn_id,d):
+   emit_diag(out, SC_DIAG_VIEW_CLOSED as byte, cfg.fn_id, d.target, op.span, d.origin, op.span)
 
 pkg check_assign_escape(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  sk=place_key(cfg, op.src)
@@ -148,7 +185,7 @@ pkg check_assign_escape(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgO
  collect_source_deps(&st.deps, sk, &sdeps)
  for i..sdeps.len:
   d=sdeps[i]
-  if dep_lifetime(d) && key_is_local_or_temp(d.target) { has_loc=true; loc_tgt=d.target; loc_orig=d.origin; break }
+  if _escapes(d,sk) { has_loc=true; loc_tgt=d.target; loc_orig=d.origin; break }
  if !has_loc: return
  dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst)
  proj=op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0

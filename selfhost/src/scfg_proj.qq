@@ -78,6 +78,20 @@ _indexed_address(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, inner, dst
   _=st.add_dep(dst, tgt, d.gen, op.span, op.flags, d.flags & (~1), d.storage_place, d.storage_tail)
  true
 
+// A trusted cast of an unchanged incoming address borrows the caller's storage.
+_slice_anchor(sm *Sema, cfg const *Scfg, st *ScfgState, eid, fallback uint) uint:
+ if st.trust_depth==0 || key_root_kind(fallback)!=SC_ROOT_TEMP || eid>=sm.ctx.exprs.len: return fallback
+ ex=sm.ctx.exprs[eid]
+ if ex.kind!=EK_SLICE || ex.a>=sm.ctx.exprs.len || ex.a>=sm.einfo.len: return fallback
+ base=sm.ctx.exprs[ex.a]; ty=sm.einfo[ex.a].ty
+ if base.kind!=EK_CAST || ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return fallback
+ id=base.b
+ if id>=sm.ctx.exprs.len || sm.ctx.exprs[id].kind!=EK_IDENT || id>=sm.einfo.len || sm.einfo[id].ty!=T_U64: return fallback
+ key=expr_place_key(sm,cfg.fn_id,id)
+ if key_root_kind(key)!=SC_ROOT_PARAM || key!=key_root_only(key) || (key & 0x00ffffff)==0 || st.is_addressed(key): return fallback
+ for i..cfg.ops.len { if root_key(cfg,cfg.ops[i].dst)==key: return fallback }
+ key
+
 _view_table(sm *Sema, eid uint) bool:
  if eid>=sm.ctx.exprs.len: return false
  ex=sm.ctx.exprs[eid]; if ex.kind==EK_ADDROF: return false
@@ -128,7 +142,9 @@ pkg transfer_borrow(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum
  if !did_idx:
   if with_ptr: st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, 2, 0)
   elif brw_fld: st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, op.flags, 0)
-  elif vw_base: st.reborrow_or_anchor(dk, trk, tk, op.span, op.flags, 0)
+  elif vw_base:
+   target=_slice_anchor(sm,cfg,st,op.origin_expr,tk)
+   st.reborrow_or_anchor(dk, trk, target, op.span, op.flags, 0)
   elif ptr_proj && op.place<cfg.places.len && cfg.places[op.place].projection_n>0:
    st.clear_deps_of(dk)
    use pdeps=vec.new<ScfgDep>()

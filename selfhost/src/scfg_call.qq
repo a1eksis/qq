@@ -31,6 +31,10 @@ _non_owning_record(sm *Sema, eid uint) bool:
  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: ty=sm.tys[ty].a
  ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && !_is_owning_ty(sm, ty) && !_inline_storage(sm, ty)
 
+_preserve_pointer_return(sm *Sema, eid uint) bool:
+ if eid>=sm.einfo.len || sm.einfo[eid].ty>=sm.tys.len || sm.tys[sm.einfo[eid].ty].kind!=K_PTR: return false
+ sm.vec_buf_elem(sm.tys[sm.einfo[eid].ty].a)!=NO
+
 _copy_backing(cfg const *Scfg, st *ScfgState, dst, src_pid uint, kind byte) uses alloc:
  sk=place_key(cfg, src_pid); srk=root_key(cfg, src_pid)
  use tmp=vec.new<ScfgDep>()
@@ -39,6 +43,10 @@ _copy_backing(cfg const *Scfg, st *ScfgState, dst, src_pid uint, kind byte) uses
   if d.place==sk || d.place==srk || (sk==srk && key_root_only(d.place)==srk): tmp.push(d)
  for i..tmp.len:
   d=tmp[i]; dk=if kind==3: 3 as byte else: d.kind
+  if (d.flags & SC_FLAG_CARRIED)!=0:
+   t=copy_dep_place(d.target,dst,srk)
+   if t!=NO && (t & (1<<52))==0: d.target=t
+   else: d.flags&=~SC_FLAG_CARRIED
   _=st.add_dep(dst, d.target, d.gen, d.origin, dk, d.flags, d.storage_place, d.storage_tail)
 
 _vec_receiver(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, recv uint) uint uses alloc:
@@ -178,6 +186,18 @@ _swap_cell_deps(cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<S
     d=tmp_a[i]
     if dep_lifetime(d) && key_is_local_or_temp(d.target) { emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); break }
 
+// The overflow slot forwards views only when every backing owner is stable.
+_check_forward(cfg const *Scfg, st const *ScfgState, slot uint, sp ScfgSpan, out *Vec<ScfgDiag>) uses alloc:
+ use deps=vec.new<ScfgDep>(); collect_source_deps(&st.deps,place_key(cfg,slot),&deps)
+ for i..deps.len:
+  d=deps[i]
+  if !dep_lifetime(d) || key_root_kind(d.target)!=SC_ROOT_TEMP: continue
+  for j..cfg.ops.len:
+   o=cfg.ops[j]
+   if o.kind==SC_DROP && o.subkind==2 && root_key(cfg,o.place)==key_root_only(d.target):
+    emit_diag(out,SC_DIAG_ESCAPE as byte,cfg.fn_id,d.target,sp,d.origin,o.span)
+    return
+
 pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  dk=place_key(cfg, op.dst)
  if op.subkind==3 && op.src!=NO:
@@ -268,7 +288,8 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
     elif !owns_ret && d_k!=3 && receiver_returned(sm, cfg, st, cs, op, dk): _=0
     elif owned_val_ret || (owns_ret && allow_t) || (ext_vw && recv_e!=NO && _non_owning_record(sm, recv_e)):
      _copy_backing(cfg, st, dk, op.place, d_k)
-    else: prop_slot_to_dst(cfg, st, dk, op.place, op.span, d_k, allow_t)
+    else: prop_slot_to_dst(cfg, st, dk, op.place, op.span, d_k, allow_t,
+     _preserve_pointer_return(sm,eid))
    if has_call:
     ex0=sm.ctx.exprs[eid]
     for i..arg_n:
@@ -278,7 +299,11 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
      ae=sm.ctx.cargs[ex0.d+i].val
      pt=call_param_ty(sm, eid, pi)
      a_own=_is_owning_expr(sm, ae); a_vw=_is_view_expr(sm, ae) || _is_view_ty(sm, pt)
+     if ae<sm.einfo.len && sm.einfo[ae].ty==T_U64:
+      _copy_backing(cfg, st, dk, cfg.values[arg_s+i], 0)
+      continue
      if !a_own && !a_vw: continue
+     if pi>=63 && emit && st.trust_depth==0 && !owns_ret && a_vw: _check_forward(cfg,st,cfg.values[arg_s+i],op.span,out)
      d_k=if (cs.ret_a & bit)!=0 && (cs.ret_b & bit)==0: 3 as byte else: 0 as byte
      if vo==SC_VEC_FROM && pi==0: copy_elements(st, dk, place_key(cfg, cfg.values[arg_s+i]))
      elif pi==0 && cs.ret_p0_fmask!=0 && (cs.ret_p0_fmask & (1<<63))==0 && efid!=NO && param_precise(sm, cfg, st, cfg.values[arg_s+i], ae):
@@ -286,8 +311,11 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
      elif owned_val_ret || (owns_ret && a_own):
       _copy_backing(cfg, st, dk, cfg.values[arg_s+i], d_k)
      elif !copied_slot(sm, cfg, st, eid, cfg.values[arg_s+i], ae):
-      prop_slot_to_dst(cfg, st, dk, cfg.values[arg_s+i], op.span, d_k, a_own)
-  for di..st.deps.len { if st.deps[di].place==dk: st.deps[di].flags&=~1 }
+      prop_slot_to_dst(cfg, st, dk, cfg.values[arg_s+i], op.span, d_k, a_own,
+       _preserve_pointer_return(sm,eid))
+  ptr_ret=_preserve_pointer_return(sm,eid)
+  if !ptr_ret:
+   for di..st.deps.len { if st.deps[di].place==dk: st.deps[di].flags&=~1 }
  if cs.glob_mut!=0:
   for gi..63 { if (cs.glob_mut & (1<<gi))!=0: st.kill_splits_touching(((SC_ROOT_GLOBAL as uint)<<56) | gi) }
  // 3. Self-borrow, global escape, and argument mutations

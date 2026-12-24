@@ -130,6 +130,7 @@ struct Walker<'a> {
     bindings: Vec<(&'a str, u32)>,
     generations: Vec<u32>,
     temp_drops: Vec<u32>,
+    temp_base: usize,
 }
 
 impl<'a> Walker<'a> {
@@ -219,8 +220,14 @@ impl<'a> Walker<'a> {
         self.cfg.project(base, ScfgProjection { kind, value, origin_expr: id.0 })
     }
     fn place(&mut self, id: ExprId) -> u32 {
+        let place = self.resolved_place(id);
+        self.cfg.expr_places.insert(id.0, place);
+        place
+    }
+    fn resolved_place(&mut self, id: ExprId) -> u32 {
         let res = self.c.expr_res.get(&id);
-        let place = match self.expr(id) {
+        if let Some(ExprRes::ConstArray(index)) = res { return self.root(SC_ROOT_CONST, *index); }
+        match self.expr(id) {
             Expr::Ident(_) => match res {
                 Some(ExprRes::Global(g)) => self.root(SC_ROOT_GLOBAL, g.0),
                 Some(ExprRes::Local(name)) => self.local(name),
@@ -249,9 +256,7 @@ impl<'a> Walker<'a> {
                 self.project(p, SC_PROJ_INDEX, idx.0, id)
             }
             _ => self.root(SC_ROOT_TEMP, id.0),
-        };
-        self.cfg.expr_places.insert(id.0, place);
-        place
+        }
     }
     fn bind_temp(&mut self, id: ExprId, value: u32) -> u32 {
         let place = self.place(id);
@@ -306,10 +311,15 @@ impl<'a> Walker<'a> {
     fn add_temp_drop(&mut self, id: ExprId, dst: u32) {
         if self.facts.owns(self.c.ty_of(id)) { self.temp_drops.push(dst); }
     }
+    fn consume_temp(&mut self, val: u32) {
+        if let Some(i) = self.temp_drops.iter().rposition(|&p| p == val) { self.temp_drops.swap_remove(i); }
+    }
     fn flush(&mut self, span: Span, keep: u32) {
-        while let Some(p) = self.temp_drops.pop() {
+        for i in (self.temp_base..self.temp_drops.len()).rev() {
+            let p = self.temp_drops[i];
             if p != keep { self.point(None, span, op(SC_DROP).sub(2).data(SC_NO, SC_NO, p).aux(SC_NO)); }
         }
+        self.temp_drops.truncate(self.temp_base);
     }
 }
 
@@ -335,7 +345,7 @@ impl Walker<'_> {
                 self.expr_op(id, op(SC_MOVE).data(dst, p, SC_NO).aux(pi as u32));
                 return dst;
             }
-            if let Some(i) = self.temp_drops.iter().position(|&p| p == val) { self.temp_drops.swap_remove(i); }
+            self.consume_temp(val);
         }
         val
     }
@@ -428,8 +438,9 @@ impl Walker<'_> {
             self.expr_op(value, op(SC_BORROW).data(d, val, p).flag(true));
         } else {
             let moved = ty.is_some_and(|t| self.facts.owns(t));
-            if moved && self.cfg.places.get(src as usize).is_none_or(|p| p.root_kind == SC_ROOT_TEMP)
-                && let Some(i) = self.temp_drops.iter().position(|&p| p == val) { self.temp_drops.swap_remove(i); }
+            if moved && self.cfg.places.get(src as usize).is_none_or(|p| p.root_kind == SC_ROOT_TEMP) {
+                self.consume_temp(val);
+            }
             let source = if moved { src } else { val };
             let d = self.next_generation(dst, source, moved);
             self.expr_op(value, op(if moved { SC_MOVE } else { SC_COPY }).data(d, source, SC_NO));
@@ -441,7 +452,7 @@ fn lower_fn(c: &Checked, sm: &SourceMap, facts: &Facts, sig: &FnSig, body: &[Stm
     let mut w = Walker {
         c, sm, sig, facts, cfg: Scfg::new(sig.id.0), block: 0, depth: 0, next_temp: c.program.arena.exprs.len() as u32,
         defers: Vec::new(), loops: Vec::new(), locals: Vec::new(), bindings: Vec::new(),
-        generations: vec![0; sig.params.len()], temp_drops: Vec::new(),
+        generations: vec![0; sig.params.len()], temp_drops: Vec::new(), temp_base: 0,
     };
     if let Some(&ty) = c.drops.helpers.get(&sig.id) { w.cleanup_body(ty); }
     else { w.body(body); }

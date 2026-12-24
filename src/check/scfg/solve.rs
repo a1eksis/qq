@@ -22,7 +22,7 @@ use crate::types::Ty;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Event { key: u64, span: ScfgSpan }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Dep { place: u64, target: u64, generation: u8, reset_op: u32, origin: ScfgSpan, kind: u8, address: bool, conditional: bool, epoch: bool, storage: Option<storage::StorageRef> }
+struct Dep { place: u64, target: u64, generation: u8, reset_op: u32, origin: ScfgSpan, kind: u8, address: bool, conditional: bool, epoch: bool, carried: bool, storage: Option<storage::StorageRef> }
 // A slice of descriptors borrows the table and the backing of its elements separately.
 const TABLE: u8 = 4;
 const EMBEDDED_TABLE: u8 = 5;
@@ -31,6 +31,9 @@ impl Dep {
     fn physical(self) -> bool { !self.epoch && self.kind != 3 }
     fn closes_target(self) -> bool { self.physical() && self.kind < TABLE }
     fn lifetime(self) -> bool { !self.epoch }
+    fn escapes(self, source: u64) -> bool {
+        self.lifetime() && local_temp(self.target) && !(self.carried && root_only(self.target) == source)
+    }
     fn invalidate(&mut self, index: u32) {
         if self.generation == 0 { self.generation = 1; self.reset_op = index; }
     }
@@ -139,11 +142,7 @@ impl State {
     }
     fn copied_deps(&self, dst: u64, src: u64, strip_self: bool) -> Vec<Dep> {
         self.deps.iter().filter(|d| !strip_self || d.target != dst).filter_map(|d| {
-            copy_dep_place(d.place, dst, src).map(|place| {
-                if place & (1 << 52) != 0 {
-                    Dep { place: root_only(place), kind: if d.kind == 0 && !d.epoch { 1 } else { d.kind }, ..*d }
-                } else { Dep { place, ..*d } }
-            })
+            copy_dep_place(d.place, dst, src).map(|place| copied_dep(*d, place, dst, src))
         }).collect()
     }
     fn reborrow(&mut self, dst: u64, src: u64) {
@@ -204,6 +203,7 @@ fn check_loans(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, out: &mut Vec<D
     for d in &st.deps {
         if d.place != key && (exact || d.place != rk) { continue; }
         if key != rk && !exact && d.place == rk && d.kind == 0 { continue; }
+        if return_drop(cfg, st, *d) { continue; }
         let tk = d.target; let tr = root_only(tk);
         if let Some(i) = d.lifetime().then(|| event(&st.closed, tk).or_else(|| (tr != tk).then(|| event(&st.closed, tr)).flatten())).flatten() {
             let kind = if root_kind(tk) == SC_ROOT_TEMP { DIAG_ESCAPE } else { DIAG_VIEW_CLOSED };
@@ -241,7 +241,7 @@ fn check_assign_escape(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, op: S
     let own = c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|t| facts.owns(*t));
     if c.expr_ty.contains_key(&ExprId(op.origin_expr)) && !is_view_expr(c, op.origin_expr) && !own { return; }
     let mut local = (local_temp(sk) && own && op.kind != SC_MOVE).then_some((sk, op.span));
-    if let Some(d) = st.source_deps(sk).find(|d| d.lifetime() && local_temp(d.target)) { local = Some((d.target, d.origin)); }
+    if let Some(d) = st.source_deps(sk).find(|d| d.escapes(sk)) { local = Some((d.target, d.origin)); }
     let Some((target, origin)) = local else { return };
     let dk = place_key(cfg, op.dst); let drk = root_key(cfg, op.dst);
     let projected = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0);
@@ -291,7 +291,8 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                         st.deps.clone()
                     } else { Vec::new() };
                     if !assign::indexed(c, cfg, st, op, &aliases) {
-                        if assign::pure_value(c, cfg, facts, op) { st.clear_deps(dk); } else { st.reborrow(dk, sk); }
+                        if assign::pure_value(c, cfg, facts, op) && !copy::address_bits(c, cfg, st, op, sk) { st.clear_deps(dk); }
+                        else { st.reborrow(dk, sk); }
                     }
                     projection::anchor_external(c, st, dk, sk, op);
                     if is_slice_or_str_expr(c, op.origin_expr) && matches!(root_kind(sk), SC_ROOT_PARAM | SC_ROOT_GLOBAL)
@@ -324,19 +325,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             if emit_it && st.trust == 0 && op.origin_expr != SC_NO && let Expr::Index { base, idx, .. } = c.program.arena.get_expr(ExprId(op.origin_expr)).0
                 && alias::index_alias(c, cfg, st, sum, op.src, *base, *idx) { emit(out, diag(DIAG_ALIAS_MUT, cfg, place_key(cfg, op.src), op.span, op.span, op.span)); }
 
-            let dk = place_key(cfg, op.dst); let sk = place_key(cfg, op.src); let drk = root_key(cfg, op.dst);
-            if dk == u64::MAX { return; }
-            let is_view = is_view_expr(c, op.origin_expr);
-            let pure_scalar = expr_ty(c, op.origin_expr).is_some_and(|ty| is_scalar_ty(c, ty));
-            let typed_non_view = expr_ty(c, op.origin_expr).is_some() && !is_view;
-            if root_kind(drk) != SC_ROOT_TEMP {
-                st.clear_moved_closed(dk);
-                if dk == drk { st.clear_moved_closed(drk); }
-                if pure_scalar || typed_non_view { st.clear_deps(dk); } else { st.reborrow_or_anchor(dk, sk, if root_kind(sk) != SC_ROOT_TEMP { sk } else { u64::MAX }, op.span, 0); }
-                if !is_view { st.inval(dk, op.span, false); }
-                st.update_split(c, cfg, dk, sk, op.origin_expr);
-            } else if pure_scalar || (op.subkind == 1 && !is_view) { st.clear_deps(dk); }
-            else { copy::temporary(c, cfg, st, facts, op); }
+            copy::transfer(c, cfg, st, facts, op);
         }
         SC_MOVE => {
             check_read(cfg, st, op.src, op.span, emit_it, out);
@@ -352,8 +341,9 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                 if root_kind(drk) != SC_ROOT_TEMP {
                     st.clear_moved_closed(dk);
                     if dk == drk || single_deref(cfg, op.dst) { st.clear_moved_closed(drk); }
-                    if scalar_move { st.clear_deps(dk); } else { st.reborrow(dk, sk); }
+                    // Replacement expires old contents before installing carried fields.
                     st.inval(dk, op.span, false);
+                    if scalar_move { st.clear_deps(dk); } else { st.reborrow(dk, sk); }
                     st.kill_splits(dk);
                 } else {
                     st.copy_deps(dk, sk);
@@ -365,6 +355,9 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             }
             if srk != u64::MAX && srk != drk && root_kind(srk) != SC_ROOT_TEMP {
                 if dk != u64::MAX && dk == drk && root_kind(drk) == SC_ROOT_LOCAL && sk == srk { st.reparent(srk, drk); }
+                if st.trust != 0 && sk == srk && dk != drk && root_kind(drk) == SC_ROOT_TEMP {
+                    projection::carry_backing(c, cfg, st, op, sk, dk);
+                }
                 let _ = add_event(&mut st.moved, sk, op.span);
                 if sk == srk && (root_kind(drk) == SC_ROOT_TEMP || (op.origin_expr != SC_NO && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|t| facts.owns(*t)))) { st.inval(srk, op.span, false); }
             }
@@ -379,17 +372,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
         }
         SC_CALL => transfer_call(c, cfg, st, facts, sum, op, emit_it, out),
         SC_CLOSE => projection::close(c, cfg, st, facts, op, emit_it, out),
-        SC_DROP => if op.place != SC_NO {
-            let k = if op.subkind == 2 { place_key(cfg, op.place) } else { root_key(cfg, op.place) };
-            if k != u64::MAX && (op.subkind == 2 || (op.subkind == 0 && root_kind(k) != SC_ROOT_TEMP)) {
-                if op.subkind == 0 && op.flags != 0 && emit_it && st.trust == 0
-                    && let Some(span) = event(&st.closed, k).map(|i| st.closed[i].span)
-                        .or_else(|| st.partial_closed.iter().find(|e| e.owner == k).map(|e| e.span)) {
-                    emit(out, diag(DIAG_DBL_CLOSE, cfg, k, op.span, ScfgSpan::default(), span));
-                }
-                let _ = add_event(&mut st.closed, k, op.span); st.end_lifetime(k, op.span);
-            }
-        },
+        SC_DROP => projection::drop_value(cfg, st, op, emit_it, out),
         SC_UNINIT => {
             let key = place_key(cfg, op.place);
             if key != u64::MAX && op.subkind == 0 { if !has(&st.uninit_tracked, key) { st.uninit_tracked.push(key); } }
@@ -411,8 +394,16 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                 check_read(cfg, st, op.src, op.span, emit_it, out);
                 let sk = place_key(cfg, op.src);
                 check_descendant_read(cfg, st, sk, op.span, emit_it, out);
-                if emit_it && st.trust == 0 && let Some(d) = st.source_deps(sk).find(|d| d.lifetime() && local_temp(d.target)) {
-                    emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
+                if emit_it && st.trust == 0 {
+                    for d in st.source_deps(sk) {
+                        if d.escapes(sk) {
+                            emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
+                            break;
+                        }
+                        if parameter_backing(c, cfg, *d) {
+                            emit(out, diag(DIAG_VIEW_CLOSED, cfg, d.target, op.span, d.origin, op.span));
+                        }
+                    }
                 }
             }
         }

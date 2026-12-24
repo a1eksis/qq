@@ -1,0 +1,21 @@
+import std/hpack
+import std/str
+import std/vec
+
+test "Indexed HPACK reads preserve offsets after eviction, even before a later update":
+ dt = hpack.dyn_table(68)
+ dt.add("a", "1"); dt.add("b", "2"); dt.add("c", "3")
+ last = dt.get(1) else trap()
+ out = str.buf_new(); hs = vec.new<hpack.Hdr>()
+ hpack.decode_block_dyn(&dt, "\xbe\xbf", 2, &out, &hs)?
+ assert(out == "c3b2" && hpack.hdr_val(dt.pool.as_str(), last) == "3")
+ // An incremental literal uses a dynamic name. A following index sees its new value immediately.
+ change = "\x7e\x014\xbe"
+ hpack.decode_block_dyn(&dt, change, 2, &out, &hs)?
+ assert(out == "c3b2c4c4" && hs.len == 4 && dt.size == 68)
+ // Roll back a resize and a partial literal without discarding the caller's earlier output.
+ bad = false
+ hpack.decode_block_dyn(&dt, "\x20\x40\x01x", 2, &out, &hs) !badhpack: bad = true
+ assert(bad && dt.max_size == 68 && dt.size == 68 && out == "c3b2c4c4" && hs.len == 4)
+ hpack.decode_block_dyn(&dt, "\xbf", 1, &out, &hs)?
+ assert(out == "c3b2c4c4c3")

@@ -315,7 +315,8 @@ _push_name(dt *DynTable,idx uint,out *str.Buf,rem uint) ?uint uses alloc:
  if nl>0: out.push(pool[o..o+nl])
  nl
 
-_dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs *vec.Vec<Hdr>) bool uses alloc:
+_dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs *vec.Vec<Hdr>) bool uses alloc:
+ dt=original; staged=DynTable{}; changed=false
  pos=0; cnt=0; updates=0; base=out.len; stb=_st_blob(); tmp byte[80]
  while pos<data.len:
   b=data[pos]
@@ -334,6 +335,8 @@ _dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs
    if n>max_bytes-(no-base): return false
    if n>0: out.push(dt.pool.as_str()[h.noff..h.noff+n])
    hdrs.push(Hdr{no h.nlen no+h.nlen h.vlen}); cnt++; continue
+  // Only size updates and literals with incremental indexing change the table.
+  if b>=0x20&&!changed { _copy_dt(&staged,original); dt=&staged; changed=true }
   if (b&0xe0)==0x20:
    if cnt!=0||updates==2: return false
    ns=dec_int(data,&pos,5) else return false
@@ -351,24 +354,23 @@ _dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs
   h=Hdr{no nl vo out.len-vo}
   if inc { ps=out.as_str(); dt.add(ps[no..vo],ps[vo..out.len]) }
   hdrs.push(h); cnt++
+ if changed { original.close(); *original=staged }
  true
 
 _copy_dt(dst,src *DynTable) uses alloc:
- dst.entries.clear(); dst.pool.clear(); dst.head=0
  if src.head<src.entries.len:
   cut=src.entries[src.head].noff
   dst.pool.push(src.pool.as_str()[cut..])
-  j=src.head
-  while j<src.entries.len { h=src.entries[j]; h.noff-=cut; h.voff-=cut; dst.entries.push(h); j++ }
+  dst.entries.extend_slice(src.entries[src.head..])
+  if cut>0:
+   for i..dst.entries.len { dst.entries[i].noff-=cut; dst.entries[i].voff-=cut }
  dst.size=src.size; dst.max_size=src.max_size; dst.hard_max=src.hard_max
 
 /// Decodes at most `max_bytes` bytes of header names and values.
 /// A malformed block rolls back outputs and leaves `dt` unchanged.
 decode_block_dyn_lim(dt *DynTable,data str,max_hdrs,max_bytes uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:
  sb=out_buf.len; sh=out_hdrs.len
- st=dyn_table(dt.hard_max); _copy_dt(&st,dt)
- if !_dec_block_inner(&st,data,max_hdrs,max_bytes,out_buf,out_hdrs) { out_buf.truncate(sb); out_hdrs.truncate(sh); fail badhpack }
- _copy_dt(dt,&st)
+ if !_dec_block_inner(dt,data,max_hdrs,max_bytes,out_buf,out_hdrs) { out_buf.truncate(sb); out_hdrs.truncate(sh); fail badhpack }
 
 /// Decodes an HPACK header block against `dt` (default 64 KiB decoded byte budget).
 decode_block_dyn(dt *DynTable,data str,max_hdrs uint,out_buf *str.Buf,out_hdrs *vec.Vec<Hdr>)!badhpack uses alloc:

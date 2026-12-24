@@ -258,7 +258,7 @@ _proc_frame(c *net.TcpStream,dt *hpack.DynTable,sid word,r *H2Req,max_body,max_h
    (ps.len%6)==0 else badh2; o=0
    while o<=ps.len&&ps.len-o>=6:
     id=((ps[o] as uint)<<8)|(ps[o+1] as uint); val=read_u32_be(ps,o+2); o+=6
-    if ((id==SET_PUSH||id==SET_NO_RFC7540)&&val>1)||(id==SET_INIT_WIN&&val>_MAX_WIN): fail badh2
+    if (id==SET_PUSH&&val!=0)||(id==SET_NO_RFC7540&&val>1)||(id==SET_INIT_WIN&&val>_MAX_WIN): fail badh2
     if id==SET_INIT_WIN { delta=(val as int)-(*peer_init_win as int); if *stream_win+delta>(_MAX_WIN as int): fail badh2; *stream_win+=delta; *peer_init_win=val as word }
     elif id==SET_MAX_FRAME { 16384<=val<=_MAX_FRAME_CAP else badh2; *peer_max_frame=val as word }
    write_frame_deadline(c,FT_SETTINGS,FL_ACK,0,"",dl)?
@@ -282,8 +282,9 @@ _proc_frame(c *net.TcpStream,dt *hpack.DynTable,sid word,r *H2Req,max_body,max_h
   sp=_strip_pad(ps,f.flags) else badh2
   if (f.flags&FL_PRIORITY)!=0 { sp.len>=5&&(read_u32_be(sp,0)&_MAX_WIN)!=(sid as uint) else badh2; sp=sp[5..] }
   sp.len<=max_hl else limit
-  hblk.clear(); hblk.push(sp); *hdr_es=(f.flags&FL_END_STREAM)!=0; *in_hdr=(f.flags&FL_END_HEADERS)==0; *cont_n=0
-  if !*in_hdr { _finish_hdrs(dt,max_hl,hblk.as_str(),*hdr_es,got_hdr,got_end,interim,has_cl,cl_val,resp) else badh2; hblk.clear() }
+  *hdr_es=(f.flags&FL_END_STREAM)!=0; *in_hdr=(f.flags&FL_END_HEADERS)==0; *cont_n=0
+  if *in_hdr { hblk.clear(); hblk.push(sp) }
+  else: _finish_hdrs(dt,max_hl,sp,*hdr_es,got_hdr,got_end,interim,has_cl,cl_val,resp) else badh2
  elif f.ftype==FT_CONT&&f.sid==sid:
   *cont_n<_MAX_CONT else limit; *cont_n=*cont_n+1
   ps.len<=max_hl-hblk.len else limit
@@ -368,7 +369,7 @@ test "h2 header validation and request encoding":
  assert(h2_hdr.valid_h2_val("ok")&&!h2_hdr.valid_h2_val(" lead")&&!h2_hdr.valid_h2_val("a\r\nb")&&!h2_hdr.valid_h2_val("a\x00b"))
  assert((h2_hdr.parse_status3("200") ?? 0)==200&&(h2_hdr.parse_status3("99") ?? 0)==0&&(h2_hdr.parse_status3("101") ?? 0)==0&&(h2_hdr.parse_status3("0200") ?? 0)==0&&(h2_hdr.parse_status3("600") ?? 0)==0)
  brq=request("GET","e","http","/"); brq.header("Connection","keep-alive"); assert(!_valid_req(&brq))
- brq2=request("GET","e","http","/"); brq2.header("TE","trailers"); assert(_valid_req(&brq2)); brq2.header("TE","gzip"); assert(!_valid_req(&brq2))
+ brq2=request("GET","e","http","/"); brq2.header("TE","Trailers"); assert(_valid_req(&brq2)); brq2.header("TE","gzip"); assert(!_valid_req(&brq2))
  brq3=request("GET","e","http","/"); brq3.header("Content-Length","5"); assert(!_valid_req(&brq3))
  b3=request("GET /","e","http","/"); b4=request("GET","a b","http","/"); b5=request("GET","e","ht tp","/"); b6=request("GET","e","http","/a b")
  assert(!_valid_req(&b3)&&!_valid_req(&b4)&&!_valid_req(&b5)&&!_valid_req(&b6))

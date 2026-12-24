@@ -127,3 +127,27 @@ test "Truncated domain-name RDATA does not bleed label-start bits into later com
  w2.u16_be(0xc017); w2.u16_be(dns.TYPE_A); w2.u16_be(1); w2.u32_be(0); w2.u16_be(4); w2.u32_be(0x01020304)
  m2 = dns.decode(w2.as_str())?
  assert(m2.answers[1].name_str() == "abc")
+
+test "DNS decoding rejects SRV target compression forbidden by RFC 2782":
+ w = bytes.writer()
+ w.u16_be(1); w.u16_be(0x8180); w.u16_be(1); w.u16_be(1); w.u16_be(0); w.u16_be(0)
+ w.str("\x01a\x00"); w.u16_be(dns.TYPE_SRV); w.u16_be(dns.CLASS_IN)
+ w.u16_be(0xc00c); w.u16_be(dns.TYPE_SRV); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(8)
+ w.u16_be(5); w.u16_be(10); w.u16_be(443); w.u16_be(0xc00c)
+ pkt = w.as_str(); wire = pkt as []byte
+ rejected = false
+ _ = dns.decode(wire) !bad_dns { rejected = true }
+ assert(rejected)
+ rejected = false
+ _ = dns.decode_srv(wire, wire[31..], 31) !bad_dns { rejected = true }
+ assert(rejected)
+
+test "Valid uncompressed SRV targets remain compression pointer sources":
+ w = bytes.writer()
+ w.u16_be(2); w.u16_be(0x8180); w.u16_be(1); w.u16_be(2); w.u16_be(0); w.u16_be(0)
+ w.str("\x01x\x00"); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN)
+ w.u16_be(0xc00c); w.u16_be(dns.TYPE_SRV); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(9)
+ w.u16_be(5); w.u16_be(10); w.u16_be(443); w.str("\x01s\x00")
+ w.u16_be(0xc025); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(4); w.u32_be(0x01020304)
+ msg = dns.decode(w.as_str())?
+ assert(msg.answers[1].name_str() == "s")

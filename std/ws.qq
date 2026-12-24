@@ -115,9 +115,13 @@ mask_bytes(buf []byte, mask byte[4]):
   buf[i] ^= mask[i & 3]
   i++
 
-/// Encodes an RFC 6455 frame into `out` (supports 7-bit, 16-bit, and 64-bit lengths).
+/// Encodes a valid RFC 6455 frame into `out` (supports 7-bit, 16-bit, and 64-bit lengths).
+/// Appends nothing for an invalid opcode, control frame, close payload, or text payload.
 encode_frame(fin bool, opcode byte, payload const []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
  plen = payload.len
+ if !_valid_opcode(opcode) || (opcode >= 8 && (!fin || plen > 125)): return
+ if opcode == OP_CLOSE && !_valid_close_payload(payload): return
+ if opcode == OP_TEXT && !ws_wire.valid_text(payload as str, 0, fin): return
  out.reserve(14 + plen)
  fbit byte = if fin: 0x80 else: 0
  b0 = fbit | (opcode & 0x0f)
@@ -155,6 +159,12 @@ _valid_opcode(op byte) bool:
 _valid_close_code(code uint) bool:
  (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
 
+_valid_close_payload(payload const []byte) bool:
+ if payload.len == 1: return false
+ if payload.len >= 2:
+  if !_valid_close_code(bytes.read_u16_be(payload, 0)) || !str.is_utf8(payload[2..] as str): return false
+ true
+
 /// Decodes one RFC 6455 frame from `data`, returning `(frame, bytes_consumed)`.
 /// Rejects RSV bits, reserved opcodes, non-minimal/MSB lengths, bad control frames, `> max_len`,
 /// and role masking violations (`ROLE_SERVER` requires masked client frames, `ROLE_CLIENT` requires unmasked server frames).
@@ -183,7 +193,6 @@ decode_frame(data []byte, max_len uint = 16_777_216, role byte = ROLE_ANY) (Fram
   pos += 8
   if (plen >> 63) != 0 || plen < 65536: fail badlen
  if is_ctrl && plen > 125: fail badctrl
- if opcode == OP_CLOSE && plen == 1: fail badctrl
  if plen > max_len: fail toolarge
  m0 byte = 0; m1 byte = 0; m2 byte = 0; m3 byte = 0
  if masked:
@@ -199,12 +208,7 @@ decode_frame(data []byte, max_len uint = 16_777_216, role byte = ROLE_ANY) (Fram
  if plen > 0:
   fr.payload.push(data[pos..pos + plen] as str)
   if masked: mask_bytes(fr.payload[..], fr.mask)
- if opcode == OP_CLOSE && plen >= 2:
-  if fr.payload.len < 2: fail badctrl
-  code = bytes.read_u16_be(fr.payload[..], 0)
-  if !_valid_close_code(code): fail badctrl
-  ps = fr.payload.as_str()
-  if ps.len > 2 && !str.is_utf8(ps[2..]): fail badctrl
+ if opcode == OP_CLOSE && !_valid_close_payload(fr.payload[..]): fail badctrl
  if opcode == OP_TEXT && fin && !str.is_utf8(fr.payload.as_str()): fail badtext
  (fr, pos + plen)
 
@@ -348,6 +352,16 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  bad_req = str.buf_new(); client_handshake_req("server.example.com", "/chat", "short", &bad_req); assert(bad_req.len == 0)
  u_r = str.repeat("é", 70); ub = str.buf_new(); build_close(1000, u_r.as_str(), false, z, &ub)
  fu, _ = decode_frame(ub[..])?; assert(fu.payload.len == 124 && str.is_utf8(fu.payload.as_str()[2..]))
+
+test "ws encoder rejects invalid opcodes, control payloads, close codes, and text":
+ z byte[4] = [0, 0, 0, 0]
+ out = str.buf_from("prefix")
+ encode_frame(true, 3, "", false, z, &out)
+ encode_frame(false, OP_PING, "x", false, z, &out)
+ encode_frame(true, OP_PING, str.repeat("x", 126), false, z, &out)
+ encode_frame(true, OP_CLOSE, "\x03\xed", false, z, &out)
+ encode_frame(true, OP_TEXT, "\xff", false, z, &out)
+ assert(out.as_str() == "prefix")
 
 test "ws close status registry roundtrip":
  z byte[4] = [0, 0, 0, 0]

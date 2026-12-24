@@ -76,12 +76,12 @@ pkg names(n,budget uint,local []byte,extra *Vec<byte>) Names uses alloc:
 Names._mark(i uint):
  if (i>>3)<starts.len: starts[i>>3]|=1<<(i&7)
 
-Names._walk(pkt const []byte,off,limit uint,out ?*Buf=none,commit bool=true) uint!bad_dns uses alloc:
+Names._walk(pkt const []byte,off,limit uint,out ?*Buf=none,commit bool=true,allow_ptr bool=true) uint!bad_dns uses alloc:
  cur=off;end_off=0;jumps=0;wire=0
  while cur<limit:
   b=pkt[cur] as uint
   if b>=0xc0:
-   if limit-cur<2||jumps>=MAX_JUMPS: fail bad_dns
+   if !allow_ptr||limit-cur<2||jumps>=MAX_JUMPS: fail bad_dns
    ptr=((b&0x3f)<<8)|(pkt[cur+1] as uint)
    if ptr<12||ptr>=cur||(ptr>>3)>=starts.len||(starts[ptr>>3]&(1<<(ptr&7)))==0: fail bad_dns
    if jumps==0 { if commit { _mark(cur) }; end_off=cur+2 }
@@ -120,6 +120,19 @@ pkg decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc:
  saved=out.len
  n._walk(pkt,off,pkt.len,out) !bad_dns {out.truncate(saved);fail bad_dns}
 
+pkg decode_name_uncompressed(pkt const []byte,off,limit uint,out *Buf) uint!bad_dns uses alloc:
+ if off>limit||limit>pkt.len: fail bad_dns
+ local byte[LOCAL_BYTES]; n=Names{starts=local[..] remaining=0}
+ saved=out.len
+ n._walk(pkt,off,limit,out,true,false) !bad_dns {out.truncate(saved);fail bad_dns}
+
+pkg validate_name_uncompressed(pkt const []byte,off,limit uint) uint!bad_dns uses alloc:
+ if off>limit||limit>pkt.len: fail bad_dns
+ local byte[LOCAL_BYTES]; n=Names{starts=local[..] remaining=0}
+ end=n._walk(pkt,off,limit,none,false,false)?
+ if end!=limit: fail bad_dns
+ end
+
 Names._commit_range(pkt const []byte,off,end uint):
  cur=off
  while cur<end:
@@ -153,7 +166,7 @@ pkg Names.mark_rdata(pkt const []byte,rtype,p,rdlen,limit uint) uses alloc:
   end=_walk(pkt,p+2,rd_end,none,false) !bad_dns: return
   if end==rd_end: _commit_range(pkt,p+2,end)
  elif rtype==33&&rdlen>=7:
-  end=_walk(pkt,p+6,rd_end,none,false) !bad_dns: return
+  end=_walk(pkt,p+6,rd_end,none,false,false) !bad_dns: return
   if end==rd_end: _commit_range(pkt,p+6,end)
 
 // Reconstruct the label starts for a standalone name lookup in a full packet.

@@ -218,6 +218,9 @@ _decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>,names *dns_name
   if rdlen > pkt.len - p: fail bad_dns
   if rtype==TYPE_OPT:
    _take_opt(&allow_opt,name.as_str(),pkt[p..p+rdlen] as str) else bad_dns
+  elif rtype==TYPE_SRV:
+   _=dns_name.validate_name_uncompressed(pkt,p+6,p+rdlen)?
+   names.mark_rdata(pkt,rtype,p,rdlen,pkt.len)
   elif rtype!=TYPE_A&&rtype!=TYPE_AAAA: names.mark_rdata(pkt,rtype,p,rdlen,pkt.len)
   rdata=str.buf_from(pkt[p..p+rdlen] as str)
   out.push(Record{=name rtype rclass ttl rdata rdata_off=p})
@@ -342,7 +345,7 @@ decode_srv(pkt const []byte,rdata const []byte,rdata_off uint) Srv!bad_dns uses 
  weight=read_u16_be(rdata,2)
  port=read_u16_be(rdata,4)
  target=Buf{}
- end=decode_name(pkt,rdata_off+6,&target)?
+ end=dns_name.decode_name_uncompressed(pkt,rdata_off+6,rdata_off+rdata.len,&target)?
  if end!=rdata_off+rdata.len: fail bad_dns
  Srv{=priority weight port target}
 
@@ -380,9 +383,9 @@ test "dns multi-hop compression, MX, SRV, TXT, and CNAME decoding":
  // Answer 1: MX with name ptr->12, rdata pref=10 + 4mail + ptr->16 (example.com)
  w.u16_be(0xc00c);w.u16_be(TYPE_MX);w.u16_be(CLASS_IN);w.u32_be(600);w.u16_be(9)
  w.u16_be(10);w.str("\x04mail");w.u16_be(0xc010)
- // Answer 2: SRV with name ptr->12, rdata prio=5 wt=10 port=443 + 3api + ptr->16
- w.u16_be(0xc00c);w.u16_be(TYPE_SRV);w.u16_be(CLASS_IN);w.u32_be(120);w.u16_be(12)
- w.u16_be(5);w.u16_be(10);w.u16_be(443);w.str("\x03api");w.u16_be(0xc010)
+ // Answer 2: SRV with name ptr->12 and uncompressed Target as required by RFC 2782.
+ w.u16_be(0xc00c);w.u16_be(TYPE_SRV);w.u16_be(CLASS_IN);w.u32_be(120);w.u16_be(23)
+ w.u16_be(5);w.u16_be(10);w.u16_be(443);w.str("\x03api\x07example\x03com\x00")
  // Answer 3: TXT with two character strings "v=spf1 " + "all"
  w.u16_be(0xc00c);w.u16_be(TYPE_TXT);w.u16_be(CLASS_IN);w.u32_be(60);w.u16_be(12)
  w.str("\x07v=spf1 \x03all")
@@ -392,12 +395,8 @@ test "dns multi-hop compression, MX, SRV, TXT, and CNAME decoding":
  a0=&msg.answers[0]
  mx_pref,mx_host=decode_mx(pkt,a0.rdata.as_str(),a0.rdata_off)?
  assert(mx_pref==10&&mx_host.as_str()=="mail.example.com")
- a1=&msg.answers[1]
- srv=decode_srv(pkt,a1.rdata.as_str(),a1.rdata_off)?
- assert(srv.priority==5&&srv.weight==10&&srv.port==443&&srv.target.as_str()=="api.example.com")
- a2=&msg.answers[2]
- txt=decode_txt(a2.rdata.as_str())?
- assert(txt.as_str()=="v=spf1 all")
+ srv=decode_srv(pkt,msg.answers[1].rdata.as_str(),msg.answers[1].rdata_off)?; assert(srv.priority==5&&srv.weight==10&&srv.port==443&&srv.target.as_str()=="api.example.com")
+ txt=decode_txt(msg.answers[2].rdata.as_str())?; assert(txt.as_str()=="v=spf1 all")
  // CNAME/domain RDATA pointer decompression check
  w2=writer()
  w2.u16_be(0x0002);w2.u16_be(0x8180);w2.u16_be(1);w2.u16_be(1);w2.u16_be(0);w2.u16_be(0)

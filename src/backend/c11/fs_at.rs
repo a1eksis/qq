@@ -27,7 +27,7 @@ pub(super) const C11_FS_AT: &str = r#"static uint64_t qq_fs_at(uint64_t f,uint64
  struct stat st;
  if(a==10){
   if(n||d<0||fstat(d,&st))return -2;
-  return S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&(st.st_mode&0777)==0700;
+  return S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&(st.st_mode&07777)==0700;
  }
  if(!n||n>255||memchr(p,0,n)||(a!=1&&n==2&&!memcmp(p,"..",2)))return -2;
  if(memchr(p,'/',n)&&!(a==1&&d==AT_FDCWD&&n==1))return -2;

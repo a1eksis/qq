@@ -142,7 +142,7 @@ mod unix {
         if act == 10 {
             let Some(m) = files.get(&guest).and_then(|f| f.metadata().ok()) else { return -2 };
             // SAFETY: geteuid has no arguments or preconditions.
-            return i64::from(m.is_dir() && m.uid() == unsafe { geteuid() } && m.mode() & 0o777 == 0o700);
+            return i64::from(m.is_dir() && m.uid() == unsafe { geteuid() } && m.mode() & 0o7777 == 0o700);
         }
         let component = |s: &[u8]| !s.is_empty() && s.len() <= 255 && (act == 1 || s != b"..") && !s.contains(&b'/');
         if !(component(name) || act == 1 && guest == -1 && name == b"/") { return -2; }

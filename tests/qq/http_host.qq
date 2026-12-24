@@ -24,3 +24,13 @@ test "HTTP accepts valid Host authority values":
   raw=f"GET / HTTP/1.1\r\nHost: {h}\r\n\r\n"
   r=http.parse_req_buf(raw,100)?
   assert((r.header("Host") ?? "missing")==h)
+
+test "HTTP persistence respects repeated Connection fields and complete options":
+ for version in ["1.0","1.1"]:
+  line=f"GET /docs/HTTP/1.0 HTTP/{version}\r\nX: 1\r\nHost: example.test\r\n"
+  plain=http.parse_req_buf(f"{line}\r\n",0)?
+  assert(plain.should_keep_alive()==(version=="1.1"))
+  line.push("Connection: ,\tkeep-alive , Upgrade\r\n")
+  open=http.parse_req_buf(f"{line}Connection: closed\r\n\r\n",0)?
+  shut=http.parse_req_buf(f"{line}Connection: foo,\tCloSe\r\n\r\n",0)?
+  assert(open.should_keep_alive()&&!shut.should_keep_alive())

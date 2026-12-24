@@ -145,7 +145,7 @@ test "http parser, security hardening, and loopback":
  assert(_resp_err("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n", 10) == 1)
  assert(_resp_err("HTTP/1.1 205 Reset Content\r\n\r\nx", 10) == 1)
  assert(_resp_err("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx", 10) == 1)
- assert(_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", 10) == 1)
+ assert(_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 10) == 1)
  assert(_resp_err("HTTP/1.1 100 Continue\r\n\r\n", 10) == 1)
  assert(_req_err("/a\r\nEvil: 1", "") == 1 && _req_err("/a\x00b", "") == 1)
  assert(_req_err("/a", "X-A: 1\r\nHost: evil\r\n") == 1 && _req_err("/a", "Content-Length: 9") == 1)
@@ -263,7 +263,7 @@ test "http/1.1 keep-alive pipelining edge cases (1xx, 204/304/205, HEAD, close-d
  m1 = str.buf_from("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
  m1.push("HTTP/1.1 204 No Content\r\n\r\n")
  m1.push("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Tr: 1\r\n\r\n")
- m1.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 999\r\n\r\nHTTP/1.1 205 Reset Content\r\n\r\n")
+ m1.push("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n")
  _ = s1.write_str(m1.as_str())?; s1.close()
  cc1 = http.conn_new(c1)
  a = cc1.read_resp(64, false, 5000)?; b = cc1.read_resp(64, false, 5000)?
@@ -278,6 +278,11 @@ test "http/1.1 keep-alive pipelining edge cases (1xx, 204/304/205, HEAD, close-d
  _ = s2.write_str("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\nby-eof")?; s2.close()
  cc2 = http.conn_new(c2); r2 = cc2.read_resp(64, false, 5000)?
  assert(r2.body() == "by-eof" && !cc2.is_open()); cc2.close()
+ // An unframed 205 ends at EOF, even on HTTP/1.1.
+ c205 = net.connect("127.0.0.1", port)?; s205 = sv.accept()?
+ _ = s205.write_str("HTTP/1.1 205 Reset Content\r\n\r\n")?; s205.close()
+ cc205 = http.conn_new(c205); r205 = cc205.read_resp(0, false, 5000)?
+ assert(r205.status == 205 && r205.body() == "" && !cc205.is_open()); cc205.close()
  // HEAD keep-alive response followed by pipelined GET response on the same Conn.
  c3 = net.connect("127.0.0.1", port)?; s3 = sv.accept()?
  _ = s3.write_str("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")?
@@ -419,3 +424,27 @@ test "http loopback 101 upgrade handoff, coalesced pipelining, get_url normaliza
  _ = http.send_tls_timeout(&tc2, "GET", "pq.local", port, "/", "", "", 1024, 5000) !eof { got_eof2 = true; http.Resp{} } !_ { http.Resp{} }
  assert(got_eof1 && got_eof2)
  tc2.shutdown(); sv.close()
+
+test "HTTP CONNECT switches to raw bytes on 2xx and keeps ordinary error framing":
+ ln = net.listen("127.0.0.1", 0)?
+ c = http.connect_keepalive("127.0.0.1", ln.port()?)?
+ peer = ln.accept()?
+ _ = peer.write_str("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 3\r\n\r\nno!")?
+ deny = c.request("CONNECT", "proxy.test", 8080, "[::1]:443", "", "", 3, true, 2000)?
+ assert(deny.status == 407 && deny.body() == "no!" && c.is_open())
+ req = http.read_req_timeout(&peer, 0, 2000)?
+ assert(req.path() == "[::1]:443" && req.header("Host") == "[::1]:443")
+ _ = peer.write_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Connection Established\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n\x00xyz")?
+ ok = c.request("CONNECT", "proxy.test", 8080, "h:80", "", "", 0, true, 2000)?
+ assert(ok.status == 200 && ok.body() == "" && !ok.should_keep_alive() && !c.is_open())
+ data byte[4]; off = 0
+ while off < 4:
+  n = c.read_raw(data[off..], 2000)?
+  assert(n > 0)
+  off += n
+ assert(data[..] as str == "\x00xyz")
+ req2 = http.read_req_timeout(&peer, 0, 2000)?
+ assert(req2.path() == "h:80")
+ assert(c.write_raw("hi", 2000)? == 2)
+ peer.read_exact_timeout(data[..2], 2000)?
+ assert(data[..2] as str == "hi")

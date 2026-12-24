@@ -63,7 +63,8 @@ test "HTTP Resp.should_keep_alive, HEAD parse_resp_buf, 101 bytes, and header co
  r304 = http.parse_resp_buf(str.buf_from("HTTP/1.1 304 Not Modified\r\n\r\n"), 64)?
  assert(r304.should_keep_alive())
  r205 = http.parse_resp_buf(str.buf_from("HTTP/1.1 205 Reset Content\r\n\r\n"), 64)?
- assert(r205.should_keep_alive())
+ reset = http.parse_resp_buf(str.buf_from("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"), 0)?
+ assert(!r205.should_keep_alive() && reset.should_keep_alive())
  // HEAD responses accept Content-Length or Transfer-Encoding: chunked with zero body bytes.
  rh_cl = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n"), 0, true)?
  assert(rh_cl.status == 200 && rh_cl.body() == "" && rh_cl.should_keep_alive())
@@ -101,3 +102,24 @@ test "HTTP Resp.should_keep_alive, HEAD parse_resp_buf, 101 bytes, and header co
  assert(ropt.path() == "*")
  rcon = http.parse_req_buf(str.buf_from("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"), 0)?
  assert(rcon.path() == "example.com:443")
+
+test "HTTP chunk trailers have a separate field count limit":
+ for n in [256, 257]:
+  fields = str.repeat("X:v\r\n", n)
+  wire = f"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n{fields.as_str()}\r\n"
+  assert(_parse_resp_err(wire.as_str(), 1) == (if n == 256: 0 else: 1))
+
+test "CONNECT has no HTTP request content":
+ for hdr in ["Content-Length: 1\r\n\r\nx", "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"]:
+  rejected = false
+  _ = http.parse_req_buf(f"CONNECT h:80 HTTP/1.1\r\nHost: h:80\r\n{hdr}", 64) !badhttp { rejected = true; http.Req{} }
+  assert(rejected)
+
+test "CONNECT ignores response length fields only on success":
+ tail = "\x01\x00abc"
+ heads = "Transfer-Encoding: other\r\nContent-Length: invalid\r\n\r\n"
+ for code in ["200", "201", "204", "205", "299"]:
+  resp = http.parse_resp_buf(f"HTTP/1.1 {code} OK\r\n{heads}{tail}", 0, false, true)?
+  assert(resp.is_tunnel && resp.upgrade_bytes() == tail && resp.body() == "" && !resp.should_keep_alive())
+ response = f"HTTP/1.1 200 OK\r\n{heads}{tail}"
+ assert(_parse_resp_err(response.as_str(), 99) == 1)

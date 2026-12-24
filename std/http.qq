@@ -1,13 +1,13 @@
 /// RFC 9112 HTTP/1.1 client, server, keep-alive `Conn`, chunked transfer, and PQ HTTPS (`std/tls_net`).
-/// Caps headers and chunk framing at 64 KiB each. Checks CRLF, enforces `max_body`, and rejects
-/// duplicate or conflicting `Content-Length` and `Transfer-Encoding`.
+/// Caps the message head and chunk framing at 64 KiB each. Headers and trailers each allow up to 256 fields.
+/// Checks CRLF and enforces `max_body`. HTTP bodies reject duplicate or conflicting length and transfer fields.
+/// A successful CONNECT ignores those fields and switches to a tunnel after the response head.
 /// Convenience I/O has a 30-second budget. Timeout variants bound each complete operation.
 import std/http_frame; import std/http_host; import std/http_wire; import std/url
 import std/net; import std/str; import std/vec; import std/tls_net
 
 const _MAX_TO_MS = net.MAX_IO_TIMEOUT_MS
-const _OK = http_frame.OK; const _EBAD = http_frame.EBAD; const _ELIMIT = http_frame.ELIMIT
-const _ENET = http_frame.ENET; const _MORE = http_frame.MORE; const _INLINE = http_frame.INLINE
+const _INLINE = http_frame.INLINE
 /// Default absolute budget (ms) to finish reading HTTP/1.1 headers over TLS.
 const DEFAULT_TLS_HEADER_TIMEOUT_MS = 10_000
 /// Default absolute budget (ms) to finish an HTTP/1.1 request/response over TLS.
@@ -19,7 +19,7 @@ type TlsWriteErr = net|badhttp|badlen|seqovf|closed
 /// Byte-offset header span into an owning `Resp.raw` or `Req.raw` buffer.
 struct Header: name_off, name_len, val_off, val_len uint
 /// Parsed HTTP/1.1 response owning `raw` and `headers`.
-struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, is_head bool
+struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, is_head, is_tunnel bool
 /// Parsed HTTP/1.1 request owning `raw` and `headers`.
 struct Req: method_len, path_off, path_len uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
 /// Owned HTTP/1.1 TCP listening socket wrapper.
@@ -42,21 +42,21 @@ _body(raw const *str.Buf, off, len uint) str:
  raw.as_str()[off..off + len]
 
 /// Borrows the response body with any chunk framing removed.
-Resp.body() str: if status == 101: "" else: _body(&raw, body_off, body_len)
+Resp.body() str: if status == 101 || is_tunnel: "" else: _body(&raw, body_off, body_len)
 /// Consumes the response and returns its body in the original buffer, shifted to the start.
 Resp.into_body() str.Buf uses alloc:
- if status == 101 || body_len == 0 { close(); return str.buf_new() }
+ if status == 101 || is_tunnel || body_len == 0 { close(); return str.buf_new() }
  http_frame.shift_buf(&raw, body_off, body_len); out = raw.take(); close(); out
 /// Borrows the first response header value matching `name`, ignoring case.
 Resp.header(name str) ?str: _find_hdr(&raw, &headers, name)
 /// Reports whether this response allows reusing the connection under RFC 9112 §9.3.
-Resp.should_keep_alive() bool: http_host.eval_keep_alive(&raw, &headers, false, status, is_head)
+Resp.should_keep_alive() bool: !is_tunnel && http_host.eval_keep_alive(&raw, &headers, false, status, is_head)
 /// Returns the byte length consumed by the HTTP/1.1 response head (status line, headers, and CRLF).
 Resp.head_len() uint: body_off
-/// Returns any trailing protocol bytes preserved after a `101 Switching Protocols` response.
-Resp.upgrade_bytes() str: if status == 101: _body(&raw, body_off, body_len) else: ""
+/// Returns bytes after a 101 or successful CONNECT. On a persistent Conn, use read_raw instead.
+Resp.upgrade_bytes() str: if status == 101 || is_tunnel: _body(&raw, body_off, body_len) else: ""
 /// Releases the response buffer and invalidates body and header views.
-Resp.close() uses alloc { raw.close(); headers.close(); body_off = 0; body_len = 0; is_head = false }
+Resp.close() uses alloc { raw.close(); headers.close(); body_off = 0; body_len = 0; is_head = false; is_tunnel = false }
 
 /// Borrows the request method (e.g. `"GET"`).
 Req.method() str: _body(&raw, 0, method_len)
@@ -77,20 +77,19 @@ Req.close() uses alloc:
 should_keep_alive(req const *Req) bool: http_host.eval_keep_alive(&req.raw, &req.headers, true)
 
 _response(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head, is_head bool = false) Resp uses alloc:
- Resp{status = h.status, body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs, =is_head}
+ Resp{status = h.status, body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs, =is_head, is_tunnel = h.tunnel}
 _request(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head) Req uses alloc:
  Req{method_len = h.sp1, path_off = h.sp1 + 1, path_len = h.sp2 - h.sp1 - 1,
   body_off = h.boff, body_len = raw.len - h.boff, =raw, headers = hs}
-_parse_resp_impl(raw str.Buf, max_body uint, no_body bool) Resp!badhttp|limit uses alloc:
- hs = vec.with_cap<Header>(4); h = http_frame.decode(&raw, &hs, max_body, false, no_body)?
- _response(raw, hs, h, no_body)
 /// Parses an HTTP/1.1 response. Takes ownership of `raw` and closes it on error.
-/// Set `is_head=true` when parsing a response to a `HEAD` request.
-parse_resp_buf(raw str.Buf, max_body uint, is_head bool = false) Resp!badhttp|limit uses alloc:
- _parse_resp_impl(raw, max_body, is_head)?
+/// Set `is_head` for HEAD or `is_connect` for CONNECT. Retrieve coalesced tunnel bytes with `upgrade_bytes`.
+parse_resp_buf(raw str.Buf, max_body uint, is_head bool = false, is_connect bool = false) Resp!badhttp|limit uses alloc:
+ if is_head && is_connect: fail badhttp
+ hs = vec.new<Header>(); h = http_frame.decode(&raw, &hs, max_body, http_frame.response_kind(is_head, is_connect))?
+ _response(raw, hs, h, is_head)
 /// Parses an HTTP/1.1 request. Takes ownership of `raw` and closes it on error.
 parse_req_buf(raw str.Buf, max_body uint) Req!badhttp|limit uses alloc:
- hs = vec.with_cap<Header>(4); h = http_frame.decode(&raw, &hs, max_body, true, false)?
+ hs = vec.new<Header>(); h = http_frame.decode(&raw, &hs, max_body, http_frame.REQUEST)?
  _request(raw, hs, h)
 
 // --- Persistent HTTP/1.1 `Conn` (server and client keep-alive) ---
@@ -139,13 +138,15 @@ Conn.read_req(max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS,
  read_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) Req!net|badhttp|limit|eof|timeout uses alloc io net:
  if !is_open(): fail net
  1 <= read_timeout_ms <= _MAX_TO_MS else net
+ ready = 0
  if rbuf.len == 0:
   idle_dl = net.deadline_after(idle_timeout_ms)?
   rm = net.deadline_remaining(idle_dl)
   if rm == 0: fail timeout
-  if stream.poll_events(net.POLL_IN, rm)? == 0: fail timeout
+  ready = stream.poll_events(net.POLL_IN, rm)?
+  if ready == 0: fail timeout
  dl = net.deadline_after(read_timeout_ms)?
- raw, hs, h, _ = http_frame.read_conn_msg(&stream, &rbuf, max_body, true, false, dl) !eof {
+ raw, hs, h, _ = http_frame.read_tcp(&stream, &rbuf, max_body, http_frame.REQUEST, dl, ready) !eof {
   keep_alive = false; fail eof
  } !badhttp { keep_alive = false; fail badhttp } !limit {
   keep_alive = false; fail limit
@@ -197,6 +198,7 @@ write_resp_ex_keepalive(c *Conn, status uint, extra_hdrs, body str, keep bool,
 
 /// Sends one HTTP/1.1 request over an open persistent `Conn` and reads its framed response.
 /// Updates `keep_alive` from both the outgoing flag and the server's response headers.
+/// After a successful CONNECT or 101 response, use `read_raw` and `write_raw` for the new protocol.
 Conn.request(method, host str, port uint, path, extra_hdrs, body str, max_body uint,
  keep bool = true, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) Resp!net|badhttp|limit uses alloc io net:
  if !is_open(): fail net
@@ -204,7 +206,7 @@ Conn.request(method, host str, port uint, path, extra_hdrs, body str, max_body u
  rb = http_frame.build_req(method, host, port, path, extra_hdrs, body, false, 80, keep)?
  dl = net.deadline_after(timeout_ms)?
  _ = stream.write_str_deadline(rb.as_str(), dl) !net { keep_alive = false; fail net }
- raw, hs, h, cd = http_frame.read_conn_msg(&stream, &rbuf, max_body, false, method == "HEAD", dl) !eof {
+ raw, hs, h, cd = http_frame.read_tcp(&stream, &rbuf, max_body, http_frame.response_kind(method == "HEAD", method == "CONNECT"), dl) !eof {
   keep_alive = false; fail badhttp
  } !badhttp { keep_alive = false; fail badhttp } !limit {
   keep_alive = false; fail limit
@@ -214,13 +216,14 @@ Conn.request(method, host str, port uint, path, extra_hdrs, body str, max_body u
  resp
 
 /// Reads the next HTTP/1.1 response from an open persistent `Conn` (for pipelined workflows).
-/// Preserves any trailing bytes for subsequent responses and updates `keep_alive`.
+/// Preserves trailing bytes and updates `keep_alive`. Set `is_head` or `is_connect` to match the sent request.
 Conn.read_resp(max_body uint, is_head bool = false,
- timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) Resp!net|badhttp|limit|eof uses alloc io net:
+ timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, is_connect bool = false) Resp!net|badhttp|limit|eof uses alloc io net:
  if !is_open(): fail net
+ if is_head && is_connect: fail badhttp
  1 <= timeout_ms <= _MAX_TO_MS else badhttp
  dl = net.deadline_after(timeout_ms)?
- raw, hs, h, cd = http_frame.read_conn_msg(&stream, &rbuf, max_body, false, is_head, dl) !eof {
+ raw, hs, h, cd = http_frame.read_tcp(&stream, &rbuf, max_body, http_frame.response_kind(is_head, is_connect), dl) !eof {
   keep_alive = false; fail eof
  } !badhttp { keep_alive = false; fail badhttp } !limit {
   keep_alive = false; fail limit
@@ -240,19 +243,18 @@ _req_impl(method, host str, port uint, path, eh, body str, max_body uint,
  to_ms int, raw_order bool) Resp!net|badhttp|limit uses alloc io net:
  sbuf byte[512]; rb = str.buf_new(); req_s = ""
  small = !raw_order && eh.len == 0 && body.len == 0 && method.len > 0 && host.len > 0 && path.len > 0
- if small && !(method in "POST", "PUT", "PATCH") && method.len + path.len + host.len <= 384:
+ if small && (path[0] == '/' || path == "*") && !(method in "POST", "PUT", "PATCH") && method.len + path.len + host.len <= 384:
   if !http_host.endpoint(host) || !http_host.valid_target(method, path): fail badhttp
   o = http_wire.put_small_req(sbuf[..], method, host, port, path) else badhttp
   req_s = sbuf[..o] as str
  else:
   rb = http_frame.build_req(method, host, port, path, eh, body, raw_order, 80)?; req_s = rb.as_str()
- is_head = method == "HEAD"; dl = net.deadline_after(to_ms)?
+ is_head = method == "HEAD"; is_connect = method == "CONNECT"; dl = net.deadline_after(to_ms)?
  // A write-first connection is pending until the reply. Do not replay a failed write.
  first = !raw_order && 0 < req_s.len <= 2048
  c = net.connect_timeout(host, port, to_ms, first)?; c.set_nonblock(true)?
  _ = c.write_str_deadline(req_s, dl)?
- raw = str.buf_new(); hs = vec.with_cap<Header>(4)
- h = http_frame.read_to(&c, &raw, &hs, max_body, is_head, dl)?
+ raw, hs, h, _ = http_frame.read_tcp(&c, none, max_body, http_frame.response_kind(is_head, is_connect), dl) !eof: fail badhttp
  _response(raw, hs, h, is_head)
 
 /// Sends an HTTP/1.1 request (`extra_hdrs` is `Name: Value\r\n` lines, validated against injection).
@@ -315,7 +317,7 @@ status_text(code uint) str:
 // --- One-shot HTTP/1.1 server & streaming chunk writers ---
 
 _read_req_deadline(c *net.TcpStream, max_body, dl uint) Req!net|badhttp|limit uses alloc io net:
- raw, hs, h = http_frame.read_req_one(c, max_body, dl)?
+ raw, hs, h, _ = http_frame.read_tcp(c, none, max_body, http_frame.REQUEST, dl) !eof: fail badhttp
  _request(raw, hs, h)
 /// Reads one request under the default 30-second total header-and-body deadline.
 read_req(c *net.TcpStream, max_body uint) Req!net|badhttp|limit uses alloc io net:
@@ -329,7 +331,8 @@ _write_resp_ex_deadline(c *net.TcpStream, status uint, extra_hdrs, body str,
  b = http_frame.resp_prefix(status, extra_hdrs, body, status_text(status), keep_alive) !badhttp: fail net
  _ = c.write_str_deadline(b.as_str(), dl)?
  if body.len > _INLINE: _ = c.write_str_deadline(body, dl)?
-/// Writes a response. For chunked transfer, pass an empty body and use `write_chunk` / `write_chunk_end`.
+/// For chunked transfer, pass an empty body and use `write_chunk` and `write_chunk_end`.
+/// On a 304, Transfer-Encoding describes the original response. Do not write chunks.
 write_resp_ex(c *net.TcpStream, status uint, extra_hdrs, body str)!net uses alloc io net:
  _write_resp_ex_deadline(c, status, extra_hdrs, body, net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
 /// Writes one response within a total header-and-body deadline. A timeout closes `c`.
@@ -378,16 +381,17 @@ Server.close() uses io: ln.close()
 
 // --- Zero-trust Post-Quantum HTTPS (HTTP/1.1 over `std/tls_net.TlsStream`) ---
 
-_send_tls_raw_deadline(ts *tls_net.TlsStream, req_wire str, is_head bool,
+_send_tls_raw_deadline(ts *tls_net.TlsStream, req_wire, method str,
  max_body, hdr_dl, tot_dl uint) Resp!TlsHttpErr uses io alloc net:
- ts.write_all_deadline(req_wire, tot_dl)?; raw = str.buf_new()
- http_frame.read_tls_deadline(ts, max_body, false, is_head, &raw, hdr_dl, tot_dl)?
- _parse_resp_impl(raw, max_body, is_head)?
+ ts.write_all_deadline(req_wire, tot_dl)?
+ is_head = method == "HEAD"
+ raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.response_kind(is_head, method == "CONNECT"), hdr_dl, tot_dl)?
+ _response(raw, hs, h, is_head)
 /// Sends an HTTP/1.1 request over TLS with finite header (10 s), record-idle (30 s), and total (30 s) deadlines.
 send_tls(ts *tls_net.TlsStream, method, host str, port uint, path, hdrs, body str,
  max_body uint, raw_order bool = false) Resp!TlsHttpErr uses io alloc net:
  rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443)?
- _send_tls_raw_deadline(ts, rb.as_str(), method == "HEAD", max_body,
+ _send_tls_raw_deadline(ts, rb.as_str(), method, max_body,
   net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?, net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)?
 /// Sends and reads one TLS HTTP exchange within total `timeout_ms` (and optional tighter `header_timeout_ms`).
 send_tls_timeout(ts *tls_net.TlsStream, method, host str, port uint, path, hdrs, body str,
@@ -395,13 +399,13 @@ send_tls_timeout(ts *tls_net.TlsStream, method, host str, port uint, path, hdrs,
  header_timeout_ms ?int = none) Resp!TlsHttpErr uses io alloc net:
  rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443)?
  tot = net.deadline_after(timeout_ms)?; hdr = if h = header_timeout_ms: net.deadline_after(h)? else: tot
- _send_tls_raw_deadline(ts, rb.as_str(), method == "HEAD", max_body, hdr, tot)?
+ _send_tls_raw_deadline(ts, rb.as_str(), method, max_body, hdr, tot)?
 _request_pq_deadline(method, host str, port uint, path, hdrs, body, server_pk str,
  max_body uint, sni str, raw_order bool, hdr_dl, tot_dl uint) Resp!TlsDialErr uses net io alloc:
  rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443)?
  rm = net.deadline_remaining(tot_dl); if rm == 0: fail net
  ts = tls_net.dial_pq_timeout(host, port, server_pk, if sni.len > 0: sni else: host, rm)?
- r = _send_tls_raw_deadline(&ts, rb.as_str(), method == "HEAD", max_body, hdr_dl, tot_dl)?
+ r = _send_tls_raw_deadline(&ts, rb.as_str(), method, max_body, hdr_dl, tot_dl)?
  ts.shutdown_deadline(tot_dl); r
 /// Post-quantum `X25519MLKEM768` + `Ed25519` + `ChaCha20-Poly1305` HTTPS request over TCP.
 request_pq(method, host str, port uint, path, hdrs, body, server_pk str,
@@ -423,16 +427,15 @@ get_pq_timeout(host str, port uint, path, server_pk str, timeout_ms int,
  request_pq_timeout("GET", host, port, path, "", "", server_pk, max_body, sni, false, timeout_ms)?
 /// Reads one TLS HTTP request with finite header (10 s), record-idle (30 s), and total (30 s) deadlines.
 read_req_tls(ts *tls_net.TlsStream, max_body uint = 65536) Req!TlsHttpErr uses io alloc net:
- raw = str.buf_new()
- http_frame.read_tls_deadline(ts, max_body, true, false, &raw,
+ raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.REQUEST,
   net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?, net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)?
- parse_req_buf(raw, max_body)?
+ _request(raw, hs, h)
 /// Reads one TLS HTTP request within `header_timeout_ms` and optional `total_timeout_ms`.
 read_req_tls_timeout(ts *tls_net.TlsStream, max_body uint,
  header_timeout_ms int, total_timeout_ms ?int = none) Req!TlsHttpErr uses io alloc net:
  hdr = net.deadline_after(header_timeout_ms)?; tot = if t = total_timeout_ms: net.deadline_after(t)? else: hdr
- raw = str.buf_new(); http_frame.read_tls_deadline(ts, max_body, true, false, &raw, hdr, tot)?
- parse_req_buf(raw, max_body)?
+ raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.REQUEST, hdr, tot)?
+ _request(raw, hs, h)
 _write_resp_ex_tls_deadline(ts *tls_net.TlsStream, status uint, extra_hdrs, body str,
  dl uint)!TlsWriteErr uses io alloc net:
  b = http_frame.resp_prefix(status, extra_hdrs, body, status_text(status))?

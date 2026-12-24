@@ -104,35 +104,33 @@ deadline_remaining(deadline_ns uint) int uses io:
 
 /// Reads once before an absolute deadline. Deadline or I/O failure closes the stream.
 TcpStream.read_into_deadline(buf bytes,deadline_ns uint) uint!net uses io net:
+ read_after_poll(buf,deadline_ns,0)?
+
+// Reuse a read poll once, passing zero to wait. In exact mode a short count means EOF.
+pkg TcpStream.read_after_poll(buf bytes,deadline_ns,ready uint,exact bool=false) uint!net uses io net:
  open&&fd>=0 else net
  if buf.len==0: return 0
  restore=!nonblock
  if restore: set_nonblock(true) !net { _reset(); fail net }
- retries=0
- while true:
+ off=0; retries=0
+ while buf.len>0:
   rm=deadline_remaining(deadline_ns); if rm==0 { _reset(); fail net }
-  rv=poll_events(POLL_IN,rm) !net { _reset(); fail net }
+  rv=if ready!=0: ready else: poll_events(POLL_IN,rm) !net { _reset(); fail net }
+  ready=0
   if rv==0 { _reset(); fail net }
   r=read_into(buf) !net {
    retries+=1; if (rv&(POLL_ERR|POLL_HUP))!=0||retries>16 { _reset(); fail net }
    continue
   }
-  if restore: set_nonblock(false) !net { _reset(); fail net }
-  return r
- 0
+  off+=r
+  if !exact||r==0||r==buf.len: break
+  buf=buf[r..]; retries=0
+ if restore: set_nonblock(false) !net { _reset(); fail net }
+ off
 
 /// Fills `buf` before one absolute deadline. A timeout closes the stream to prevent partial reads from being reused.
 TcpStream.read_exact_deadline(buf bytes,deadline_ns uint)!net|eof uses io net:
- open&&fd>=0 else net
- if buf.len==0: return
- restore=!nonblock
- if restore: set_nonblock(true) !net { _reset(); fail net }
- off=0
- while off<buf.len:
-  r=read_into_deadline(buf[off..],deadline_ns)?
-  if r==0 { if restore { set_nonblock(false) !net { _reset(); fail net } }; fail eof }
-  off+=r
- if restore: set_nonblock(false) !net { _reset(); fail net }
+ read_after_poll(buf,deadline_ns,0,true)?==buf.len else eof
 
 /// Fills `buf` within `timeout_ms` using one operation-wide deadline.
 TcpStream.read_exact_timeout(buf bytes,timeout_ms int)!net|eof uses io net:
@@ -271,13 +269,22 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  bad_dl=false; _=deadline_after(0) !net { bad_dl=true; 0 }; assert(bad_dl)
  bad_hi=false; _=deadline_after(MAX_IO_TIMEOUT_MS+1) !net { bad_hi=true; 0 }; assert(bad_hi)
  assert(fd_set_nonblock(-1,true)<0)
- c.set_nonblock(true)?; c.set_nonblock(false)?; ln.set_nonblock(true)?; c.close(); ln.close()
+ c.set_nonblock(true)?; c.set_nonblock(false)?; ln.set_nonblock(true)?
+ _=c.write_str("x")?; c.close(); ln.close()
  e=false; s.read_exact(buf[..]) !eof: e=true !net: assert(false)
- assert(e&&s.read_into(buf[..])?==0)
+ assert(e&&buf[0]=='x'&&!s.nonblock&&s.read_into(buf[..])?==0)
  // Deadline expiry on a silent peer must fail `net` and close the stream.
  ln2=listen("127.0.0.1",0)?; p2=ln2.port()?; c2=connect("127.0.0.1",p2)?; s2=ln2.accept()?
  timed_out=false; s2.read_exact_timeout(buf[..1],20) !net { timed_out=true } !eof { assert(false) }
- assert(timed_out&&s2.fd<0&&!s2.nonblock); c2.close(); ln2.close()
+ assert(timed_out&&s2.fd<0&&!s2.nonblock); c2.close()
+ // A ready descriptor keeps its mode on success and cannot bypass an expired deadline.
+ c3=connect("127.0.0.1",p2)?; s3=ln2.accept()?; ln2.close()
+ s3.set_nonblock(true)?; _=c3.write_str("xy")?
+ rv=s3.poll_events(POLL_IN,1000)?; assert((rv&POLL_IN)!=0)
+ assert(s3.read_after_poll(buf[..1],deadline_after(1000)?,rv)?==1&&buf[0]=='x'&&s3.nonblock)
+ rv=s3.poll_events(POLL_IN,1000)?; assert((rv&POLL_IN)!=0)
+ timed_out=false; _=s3.read_after_poll(buf[..1],clock_ns(),rv) !net { timed_out=true; 0 }
+ assert(timed_out&&s3.fd<0&&!s3.nonblock)
  sc=TcpStream{fd=-1}; lc=TcpListener{fd=-1}; assert(!sc.poll_read(0)&&!lc.poll_read(0))
  e=false; _=sc.write_str("") !net { e=true; 0 }; assert(e)
  e=false; _=sc.write_some("a") !net { e=true; 0 }; assert(e)

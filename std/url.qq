@@ -7,8 +7,8 @@ import std/bytes
 /// Parsed HTTP(S) URL borrowing slices from the original input string.
 struct Url: scheme, host, path, query str, port uint
 
-// 256B register-hoisted LUT ('0'+0..15: hex, '@': other unres, 'A': sub-delim, 'B': other).
-const _CLS = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBABAAAAAAA@@B0123456789BABABBB:;<=>?@@@@@@@@@@@@@@@@@@@@BBBB@B:;<=>?@@@@@@@@@@@@@@@@@@@@BBB@BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+// Hex digits map to '0'..'?'. '@' covers other unreserved bytes, 'A' sub-delimiters and 'B' /:@.
+const _CLS = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCACCACAAAAAAA@@B0123456789BACACCB:;<=>?@@@@@@@@@@@@@@@@@@@@CCCC@C:;<=>?@@@@@@@@@@@@@@@@@@@@CCC@CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
 
 _cls(c byte) uint: (_CLS[c as uint]-'0') as uint
 _is_unres(c byte) bool: _CLS[c as uint]<='@'
@@ -85,9 +85,39 @@ pkg valid_reg_name(h str) bool:
   else: return false
  true
 
+// RFC 3986 §§3.3–3.5. The first '?' before a fragment starts the query.
+_split_tail(s str,allow_frag bool) ?(uint,uint):
+ n=s.len; end=n; qi=n; i=0
+ // Setting bit 7 isolates each lane. Skip ASCII letters and bytes 0x26..0x3b.
+ while n-i>=8:
+  w=bytes.read_u64_le(s,i); z=w|0x8080_8080_8080_8080; x=z|0x2020_2020_2020_2020
+  alpha=(x-0x6161_6161_6161_6161)^(x-0x7b7b_7b7b_7b7b_7b7b)
+  punct=(z-0x2626_2626_2626_2626)^(z-0x3c3c_3c3c_3c3c_3c3c)
+  m=(~(alpha|punct)|w)&0x8080_8080_8080_8080
+  if m!=0 { i+=ctz(m)>>3; break }
+  i+=8
+ while i<n:
+  c=s[i]
+  if _CLS[c as uint]<='B':
+   i++
+   if i<n&&_CLS[s[i] as uint]<='B': i++
+   continue
+  if c=='%':
+   if n-i<3: return none
+   hi=_CLS[s[i+1] as uint]-'0'; lo=_CLS[s[i+2] as uint]-'0'
+   if (hi|lo)>15||(hi|lo)==0: return none
+   i+=3; continue
+  if c=='?': qi min=i
+  elif c=='#'&&allow_frag&&end==n: end=i
+  else: return none
+  i++
+ qi min=end
+ (qi,end)
+
+pkg valid_target_chars(s str) bool: _split_tail(s,false)!=none
+
 /// Parses `http://host[:port][/path][?query]` or `https://...` (strips `#fragment`).
-/// Rejects control chars, whitespace, userinfo (`@`), backslashes, empty hosts,
-/// invalid `%XX` / `%00` escapes, and ports outside `1..=65535`.
+/// Checks RFC 3986 path, query and fragment syntax. Rejects userinfo, empty hosts, `%00` and ports outside `1..=65535`.
 parse(s str) Url!badurl: (parse_target(s)?).0
 
 /// Also returns the original path and query before any fragment, preserving an explicit `?`.
@@ -130,35 +160,12 @@ parse_target(s str) (Url,str)!badurl:
   if k==ps||pv==0||pv>65535: fail badurl
   port=pv
  if k<n&&!(s[k] in '/','?','#'): fail badurl
- ae=k; has_pct=0; end=n; qi=n
- while k<=n&&n-k>=8:
-  w=(s[k] as uint)|((s[k+1] as uint)<<8)|((s[k+2] as uint)<<16)|((s[k+3] as uint)<<24)|((s[k+4] as uint)<<32)|((s[k+5] as uint)<<40)|((s[k+6] as uint)<<48)|((s[k+7] as uint)<<56)
-  bs=w^0x5c5c_5c5c_5c5c_5c5c
-  if ((w|(w-0x2121_2121_2121_2121)|(w+0x0101_0101_0101_0101)|((bs-0x0101_0101_0101_0101)&(~bs)))&0x8080_8080_8080_8080)!=0: fail badurl
-  xp=w^0x2525_2525_2525_2525; has_pct|=(xp-0x0101_0101_0101_0101)&(~xp)
-  if end==n { xh=w^0x2323_2323_2323_2323; mh=((xh-0x0101_0101_0101_0101)&(~xh))&0x8080_8080_8080_8080; if mh!=0: end=k+(ctz(mh)>>3) }
-  if qi==n { xq=w^0x3f3f_3f3f_3f3f_3f3f; mq=((xq-0x0101_0101_0101_0101)&(~xq))&0x8080_8080_8080_8080; if mq!=0: qi=k+(ctz(mq)>>3) }
-  k+=8
- while k<n:
-  c=s[k]
-  if c<=0x20||c>=0x7f||c=='\\': fail badurl
-  if c<='?':
-   if c=='%': has_pct=0x80
-   elif c=='#'&&end==n: end=k
-   elif c=='?'&&qi==n: qi=k
-  k++
- if (has_pct&0x8080_8080_8080_8080)!=0:
-  p=ae
-  while str.index_of_byte(s[p..],'%') as off:
-   p+=off
-   if p>n||n-p<3: fail badurl
-   hi=_CLS[s[p+1] as uint]-'0'; lo=_CLS[s[p+2] as uint]-'0'
-   if (hi|lo)>15||(hi|lo)==0: fail badurl
-   p+=3
- if qi>end: qi=end
- path=if qi>ae: s[ae..qi] else: "/"
- query=if qi<end: s[qi+1..end] else: ""
- (Url{=scheme host path query port},s[ae..end])
+ tail=s[k..]
+ qi,end=_split_tail(tail,true) else badurl
+ target=tail[..end]
+ path=if qi>0: target[..qi] else: "/"
+ query=if qi<end: target[qi+1..] else: ""
+ (Url{=scheme host path query port},target)
 
 _slash_piece(path str,i,end uint) uint:
  if i<end&&path[i]=='/': return 1
@@ -179,40 +186,26 @@ _dot_kind(path str,lo,hi uint) uint:
  if w>0&&i+w==hi: return 2
  0
 
-_next_slash(path str,i,n uint) uint:
- while i<n:
-  if _slash_piece(path,i,n)>0: return i
-  i++
- n
-
-_pop_seg(out *str.Buf,is_abs bool):
- if out.len==0: return
- while out.len>0&&out[out.len-1]!='/': out.truncate(out.len-1)
- if out.len>0:
-  if is_abs||out.len>1||out[0]!='/': out.truncate(out.len-1)
-
 /// Resolves literal and percent-encoded dot segments and slash separators in URL paths.
 normalize_path(path str) str.Buf uses alloc:
  n=path.len
- if n==0 { out=str.buf_with_cap(1); out.push_byte('/'); return out }
- is_abs=_slash_piece(path,0,n)>0
- out=str.buf_with_cap(n); i=0
- while i<n:
-  sw=_slash_piece(path,i,n)
-  if sw>0:
-   seg_lo=i+sw; j=_next_slash(path,seg_lo,n); dots=_dot_kind(path,seg_lo,j)
-   if dots==1 { if j==n { if is_abs||out.len>0: out.push_byte('/'); break }; i=j; continue }
-   if dots==2:
-    _pop_seg(&out,is_abs)
-    if j==n { if is_abs||out.len>0: out.push_byte('/'); break }
-    i=j; continue
-   if is_abs||out.len>0: out.push_byte('/')
-   out.push(path[seg_lo..j]); i=j
-  else:
-   j=_next_slash(path,i,n); dots=_dot_kind(path,i,j)
-   if dots==1||dots==2 { if j==n: break; i=j+_slash_piece(path,j,n); continue }
-   out.push(path[i..j]); i=j
- if out.len==0&&is_abs: out.push_byte('/')
+ if n==0: return str.buf_from("/")
+ // Only a leading dot, a slash followed by a dot or a percent escape can change the result.
+ if path[0]!='.'&&str.index_of_byte(path,'%')==none&&!str.contains(path,"/."): return str.buf_from(path)
+ i=_slash_piece(path,0,n)
+ absolute=i>0
+ out=str.buf_with_cap(n)
+ while true:
+  j=i
+  while j<n&&path[j]!='/'&&!(path[j]=='%'&&_slash_piece(path,j,n)>0): j++
+  dots=if j==i||j-i>6||(path[i]!='.'&&path[i]!='%'): 0 else: _dot_kind(path,i,j)
+  if dots==2: out.truncate(str.last_index_of_byte(out.as_str(),'/')??0)
+  // Final dot segments still contribute a trailing slash.
+  if dots==0||j==n:
+   if absolute||out.len>0: out.push_byte('/')
+   if dots==0: out.push(path[i..j])
+  if j==n: break
+  i=j+(if path[j]=='/': 1 else: 3)
  out
 
 const _HEX = "0123456789ABCDEF"
@@ -299,34 +292,31 @@ query_get_dec(query,key str) str.Buf!badurl uses alloc:
  raw=query_get(query,key) else badurl
  decode(raw)?
 
-/// Appends RFC 3986 query pairs to a caller-owned buffer without per-field temporaries.
-/// Keys and values are percent-encoded, inserting before any trailing `#fragment`.
-struct Query: _out *str.Buf, _prefix_len, _frag_off uint
+/// Appends percent-encoded pairs to a caller-owned buffer, keeping any `#fragment` at the end.
+struct Query: _out *str.Buf, _frag_off uint, _sep byte
 
-/// Builds on a URL, path, or query string, keeping any trailing `#fragment` at the end.
+_query_sep(s str) byte:
+ if s.len==0: return '?'
+ last=s[s.len-1]
+ if sep=str.index_of_byte(s,'?'):
+  if sep+1==s.len: return 0
+ elif s[0]=='/'||str.index_of_byte(s,'/')!=none||(last!='&'&&str.index_of_byte(s,'=')==none): return '?'
+ if last=='&': return 0
+ '&'
+
+/// Builds on a URL, path or query string. An empty buffer starts a bare query.
+/// Without `?`, a slashless prefix containing `=` or ending in `&` counts as a query.
 query(out *str.Buf) Query:
- foff=str.index_of_byte(out.as_str(),'#') ?? out.len
- Query{_out=out _prefix_len=foff _frag_off=foff}
-
-_is_raw_query_prefix(s str) bool:
- if s.len==0||s[0]=='/'||str.index_of_byte(s,'/')!=none: return false
- str.index_of_byte(s,'=')!=none||s[s.len-1]=='&'
+ s=out.as_str()
+ n=str.index_of_byte(s,'#')??s.len
+ Query{_out=out _frag_off=n _sep=if s.len==0: 0 else: _query_sep(s[..n])}
 
 Query._insert_pair(key str,has_val bool,val str,kind uint,uv uint,iv int,bv bool) uses alloc:
  n=_frag_off
- frag_len=_out.len-n
  tail=str.buf_new()
- if frag_len>0 { tail.push(_out.as_str()[n..]); _out.truncate(n) }
- if n>0:
-  last=_out[n-1]
-  if n==_prefix_len:
-   s=_out.as_str()
-   if sep=str.index_of_byte(s,'?'):
-    if sep+1<n&&last!='&': _out.push_byte('&')
-   elif _is_raw_query_prefix(s):
-    if last!='&': _out.push_byte('&')
-   else: _out.push_byte('?')
-  elif last!='?'&&last!='&': _out.push_byte('&')
+ if _out.len>n { tail.push(_out.as_str()[n..]); _out.truncate(n) }
+ if _sep!=0: _out.push_byte(_sep)
+ _sep='&'
  encode_into(key,_out)
  if has_val:
   _out.push_byte('=')
@@ -334,8 +324,9 @@ Query._insert_pair(key str,has_val bool,val str,kind uint,uv uint,iv int,bv bool
   elif kind==1: _out.push_u64(uv)
   elif kind==2: _out.push_i64(iv)
   else: _out.push_bool(bv)
+ elif key.len==0: _sep=0
  _frag_off=_out.len
- if frag_len>0: _out.push(tail.as_str())
+ if tail.len>0: _out.push(tail.as_str())
 
 /// Appends one percent-encoded `key=value` pair.
 Query.add(key,val str) uses alloc { _insert_pair(key,true,val,0,0,0,false) }
@@ -397,7 +388,7 @@ test "url parse, encode/decode, and query":
   c=k as byte; all[k]=c
   exp_u=('A'<=c<='Z')||('a'<=c<='z')||('0'<=c<='9')||(c in '-','_','.','~')
   assert(_is_unres(c)==exp_u&&_is_sub_delim(c)==(c in '!','$','&','\'','(',')','*','+',',',';','='))
-  exp_h=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint elif exp_u: 16 elif _is_sub_delim(c): 17 else: 18
+  exp_h=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint elif exp_u: 16 elif _is_sub_delim(c): 17 elif c in '/',':','@': 18 else: 19
   assert(_cls(c)==exp_h)
  ea=encode(all)
  path=str.buf_from("/files/"); encode_into(all,&path)
@@ -445,7 +436,15 @@ test "url adversarial RFC 3986 hardening and path normalization":
  assert(n13.as_str()=="secret"&&n14.as_str()=="secret"&&n15.as_str()=="/secret"&&n16.as_str()=="secret")
  assert(n17.as_str()=="/a/c"&&n18.as_str()=="a/")
 
-test "preserve absent and empty queries in request targets":
+test "RFC 3986 path, query and fragment boundaries":
+ for prefix in ["http://h/123456","http://h/?","http://h/#"]:
+  for c in ['"','<','>','[',']','^','`','{','|','}']:
+   bad=str.buf_from(prefix); bad.push_byte(c)
+   assert(_bad_url(bad.as_str()))
+ assert(_bad_url("https://h/p?q=1#one#two"))
+ u,t=parse_target("http://h/%7B:a@?list=%5B%5D?/#frag?/%23")?
+ assert(u.path=="/%7B:a@"&&u.query=="list=%5B%5D?/"&&t=="/%7B:a@?list=%5B%5D?/")
+ assert(valid_target_chars(t)&&!valid_target_chars("/items#note"))
  a,x=parse_target("http://example.test/items#?")?
  b,y=parse_target("http://example.test/items?#note")?
  c,z=parse_target("https://example.test?")?
@@ -479,9 +478,9 @@ test "url query builder encodes pairs and typed values in one buffer":
  // Preserve #fragment and slashless relative paths (#50)
  fr=str.buf_from("http://h/p#f"); qf=query(&fr); qf.add("a","1"); qf.add("b","2")
  assert(fr=="http://h/p?a=1&b=2#f")
- fr2=str.buf_from("http://h/p?x=0#sec"); qf2=query(&fr2); qf2.add("y","1")
- assert(fr2=="http://h/p?x=0&y=1#sec")
- fr3=str.buf_from("items#top"); qf3=query(&fr3); qf3.add("a","1")
- assert(fr3=="items?a=1#top")
  rel=str.buf_from("items"); qrel=query(&rel); qrel.add("a","1"); qrel.flag("f")
  assert(rel=="items?a=1&f")
+ // A fragment by itself is a relative reference. Its first field needs a query delimiter.
+ pad=str.repeat("x",80); ref=f"#top?{pad}"
+ qfrag=query(&ref); qfrag.add_u64("page",2); qfrag.add("q",f"{pad}!"); qfrag.flag(f"k{pad.len}")
+ assert(ref==f"?page=2&q={pad}%21&k80#top?{pad}")

@@ -1,6 +1,6 @@
 /// HTTP Host authority, request-target, and keep-alive helpers shared by `std/http` and `std/http_frame`.
 import std/http
-import std/http_wire
+import std/http_frame
 import std/str
 import std/url
 import std/vec
@@ -24,101 +24,53 @@ _valid_port(s str) bool:
   v = v * 10 + ((c - '0') as uint)
  v >= 1 && v <= 65535
 
-/// Validates RFC 9110 `Host = uri-host [ ":" port ]` with non-empty host and valid port `1..=65535`.
-pkg valid(s str) bool:
- if s.len == 0: return false
- i = 0
- if s[0] == '[':
-  i = 1
-  while i < s.len && s[i] != ']': i++
-  if i == s.len || !_valid_host(s[..i + 1], false): return false
-  i++
- else:
-  while i < s.len && s[i] != ':': i++
-  if !_valid_host(s[..i], false): return false
- if i == s.len: return true
- if s[i] != ':': return false
- _valid_port(s[i + 1..])
+/// Validates an HTTP Host authority. CONNECT requires an explicit port.
+pkg valid(s str, require_port bool = false) bool:
+ // A port ends in a digit. IP literals without a port end in a closing bracket.
+ if s.len > 0 && str.is_digit(s[s.len - 1]):
+  if i = str.last_index_of_byte(s, ':'):
+   return _valid_port(s[i + 1..]) && _valid_host(s[..i], false)
+ !require_port && _valid_host(s, false)
 
 /// Connection hosts are separate from the port and may contain bare IPv6.
 pkg endpoint(s str) bool: _valid_host(s, true)
 
-// Returns true for RFC 3986 path/query bytes permitted in HTTP/1.1 origin-form targets.
-_target_byte(c byte) bool:
- if c <= 0x20 || c >= 0x7f: return false
- if c in '\\', '#', '[', ']', '"', '<', '>', '^', '`', '{', '|', '}': return false
- true
-
-// Validates percent-encoded sequences in origin/absolute request-target path/query parts.
-_valid_target_chars(s str) bool:
- i = 0
- while i < s.len:
-  c = s[i]
-  if !_target_byte(c): return false
-  if c == '%':
-   if s.len - i < 3: return false
-   if !str.is_hex(s[i + 1]) || !str.is_hex(s[i + 2]): return false
-   if s[i + 1] == '0' && s[i + 2] == '0': return false
-   i += 3
-  else: i++
- true
-
 /// Validates an RFC 9112 §3.2 request-target for `method` (`origin-form`, `absolute-form`,
 /// `authority-form` for `CONNECT`, or `asterisk-form` `*` for `OPTIONS`).
-pkg valid_target(method, target str) bool:
- if target.len == 0: return false
- if target == "*": return method == "OPTIONS"
- if method == "CONNECT":
-  c = str.index_of_byte(target, ':') else return false
-  if target[0] == '[':
-   rb = str.index_of_byte(target, ']') else return false
-   if rb + 1 >= target.len || target[rb + 1] != ':': return false
-   return valid(target)
-  return c > 0 && valid(target)
+pkg valid_target(method, target str) bool: target_authority(method, target) != none
+
+/// Returns the target authority for the Host field, or an empty string to use the endpoint.
+pkg target_authority(method, target str) ?str:
+ if target.len == 0: return none
+ if target == "*": return if method == "OPTIONS": "" else: none
+ if method == "CONNECT": return if valid(target, true): target else: none
  if target[0] == '/':
-  if target.len >= 2 && target[1] == '/': return false
-  return _valid_target_chars(target)
- if target.len >= 7 && (str.eq_ignore_ascii(target[..7], "http://") || (target.len >= 8 && str.eq_ignore_ascii(target[..8], "https://"))):
-  if str.index_of_byte(target, '#') != none: return false
-  _, tail = url.parse_target(target) !badurl: return false
-  return _valid_target_chars(tail)
- false
+  if target.len >= 2 && target[1] == '/': return none
+  return if url.valid_target_chars(target[1..]): "" else: none
+ if str.index_of_byte(target, '#') != none: return none
+ u, tail = url.parse_target(target) !badurl: return none
+ target[u.scheme.len + 3..target.len - tail.len]
 
-// Checks whether a comma-separated RFC 9110 Connection header value contains `tok` (ASCII CI).
-_conn_has_token(val, tok str) bool:
- i = 0
- while i < val.len:
-  while i < val.len && (val[i] == ',' || val[i] == ' ' || val[i] == '\t'): i++
-  s = i
-  while i < val.len && val[i] != ',': i++
-  e = i
-  while e > s && (val[e - 1] == ' ' || val[e - 1] == '\t'): e--
-  if e > s && str.eq_ignore_ascii(val[s..e], tok): return true
- false
-
-/// Scans all `Connection` headers in `raw`/`hs` and returns bitmask: 1=close, 2=keep-alive.
-_conn_flags(raw const *str.Buf, hs const *vec.Vec<http.Header>) uint:
- s = raw.as_str()
- fl = 0
- for h in hs:
-  if h.name_len != 10 || (s[h.name_off] | 32) != 'c': continue
-  if !str.eq_ignore_ascii(s[h.name_off..h.name_off + 10], "connection"): continue
-  v = s[h.val_off..h.val_off + h.val_len]
-  if _conn_has_token(v, "close"): fl |= 1
-  if _conn_has_token(v, "keep-alive"): fl |= 2
- fl
+// An explicit Host must agree with an absolute target. CONNECT can elide a default port in Host.
+pkg matches_target(value, authority str, connect bool) bool:
+ if authority.len == 0: return valid(value)
+ if str.eq_ignore_ascii(value, authority): return true
+ if !connect: return false
+ port = str.last_index_of_byte(authority, ':') else return false
+ str.eq_ignore_ascii(value, authority[..port])
 
 /// True if `raw` begins with an HTTP/1.0 request or response start-line.
-_is_http10_raw(raw const *str.Buf, is_req bool) bool:
+_is_http10_raw(raw const *str.Buf, hs const *vec.Vec<http.Header>, is_req bool) bool:
  s = raw.as_str()
  if !is_req: return str.starts_with(s, "HTTP/1.0 ")
- bad = false
- le = http_wire.crlf(s, 0, s.len, &bad) else return false
- le >= 8 && s[le - 8..le] == "HTTP/1.0"
+ // The first field follows the version and CRLF. HTTP/1.0 also permits a headerless request.
+ if hs.len == 0: return str.ends_with(s, "HTTP/1.0\r\n\r\n")
+ p = hs[0].name_off
+ 10 <= p <= s.len && s[p - 10..p - 2] == "HTTP/1.0"
 
 /// Scans `Resp` headers for explicit framing (`Content-Length` or `Transfer-Encoding`).
 _is_close_delim(raw const *str.Buf, hs const *vec.Vec<http.Header>, st uint) bool:
- if st < 200 || st == 204 || st == 205 || st == 304: return false
+ if http_frame.no_body_st(st): return false
  s = raw.as_str()
  for h in hs:
   if h.name_len == 14 && (s[h.name_off] | 32) == 'c' && str.eq_ignore_ascii(s[h.name_off..h.name_off + 14], "content-length"): return false
@@ -129,10 +81,21 @@ _is_close_delim(raw const *str.Buf, hs const *vec.Vec<http.Header>, st uint) boo
 pkg eval_keep_alive(raw const *str.Buf, hs const *vec.Vec<http.Header>, is_req bool,
  status uint = 0, is_head bool = false) bool:
  if !is_req && (status == 101 || (!is_head && _is_close_delim(raw, hs, status))): return false
- fl = _conn_flags(raw, hs)
- if (fl & 1) != 0: return false
- if _is_http10_raw(raw, is_req): return (fl & 2) != 0
- true
+ s = raw.as_str()
+ keep = false
+ for h in hs:
+  if h.name_len != 10 || (s[h.name_off] | 32) != 'c': continue
+  if !str.eq_ignore_ascii(s[h.name_off..h.name_off + 10], "connection"): continue
+  i = h.val_off; end = i + h.val_len
+  while i < end:
+   while i < end && (s[i] in ',', ' ', '\t'): i++
+   lo = i
+   while i < end && s[i] != ',': i++
+   hi = i
+   while hi > lo && (s[hi - 1] in ' ', '\t'): hi--
+   if hi - lo == 5 && str.eq_ignore_ascii(s[lo..hi], "close"): return false
+   if hi - lo == 10 && str.eq_ignore_ascii(s[lo..hi], "keep-alive"): keep = true
+ keep || !_is_http10_raw(raw, hs, is_req)
 
 test "Host authority grammar rejects empty hosts, bad ports, and encoded controls":
  for s in ["example.com", "example.com:80", "example.com:65535", "[::1]", "[::1]:8080", "[2001:db8::ffff:192.0.2.128]", "[v1.a:b]", "a%41.example", "a!$&'()*+,;=._~-"]:
@@ -148,4 +111,6 @@ test "request-target validation enforces RFC 9112 forms":
  assert(valid_target("OPTIONS", "*") && valid_target("CONNECT", "example.com:443") && valid_target("CONNECT", "[::1]:443"))
  for bad in ["", "//evil.com/a", "/a\\b", "/a#frag", "/a[0]", "/a]b", "/a b", "/a\x7f", "http://example.com/a#f", "ftp://example.com/", "relative", "*"]:
   assert(!valid_target("GET", bad))
- assert(!valid_target("CONNECT", "example.com") && !valid_target("CONNECT", "example.com:65536") && !valid_target("CONNECT", ":443"))
+ for bad in ["example.com", "example.com:65536", ":443", "[::1]", "[v1.a:443]", "[::1]:", "[::1]:80:81"]:
+  assert(!valid_target("CONNECT", bad))
+ assert(valid_target("CONNECT", "[v1.a:443]:80"))

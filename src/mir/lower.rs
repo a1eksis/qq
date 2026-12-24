@@ -264,7 +264,7 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
         Some(id)
     } else { None };
 
-    let (externs, extern_records) = super::extern_abi::lower(checked)?;
+    let (externs, extern_records, callbacks) = super::extern_abi::lower(checked)?;
 
     let mut addr_taken_fns: Vec<FnId> = fns
         .iter()
@@ -284,6 +284,7 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
         fns,
         externs,
         extern_records,
+        callbacks,
         rodata: rodata.bytes,
         globals_size,
         init_fn,

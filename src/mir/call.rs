@@ -55,9 +55,10 @@ impl Lowerer<'_> {
             }
             _ => {}
         }
-        match c.types.get(c.ty_of(callee)) {
-            Ty::FnPtr { params, ret } => return (self.lower_indirect_call(call_id, callee, params, *ret, args, false), None),
-            Ty::Closure { params, ret, .. } => return (self.lower_indirect_call(call_id, callee, params, *ret, args, true), None),
+        let ct = c.ty_of(callee);
+        match c.types.get(ct) {
+            Ty::FnPtr { params, ret } => return (self.lower_indirect_call(call_id, callee, params, *ret, args, Some(ct)), None),
+            Ty::Closure { params, ret, .. } => return (self.lower_indirect_call(call_id, callee, params, *ret, args, None), None),
             _ => {}
         }
         (self.zero_val(ret_ty), None)
@@ -364,10 +365,10 @@ impl Lowerer<'_> {
         })
     }
 
-    fn emit_indirect(&mut self, callee: Local, ret: TyId, sret: Option<Local>, call_args: Vec<Local>) -> Val {
+    fn emit_indirect(&mut self, callee: Local, fn_ptr: Option<TyId>, ret: TyId, sret: Option<Local>, call_args: Vec<Local>) -> Val {
         let returns_val = ret != self.c.types.void && sret.is_none();
         let dst = returns_val.then(|| self.new_local());
-        let sig = CallSig { params: call_args.len() as u32, returns_val, has_sret: sret.is_some(), sret_size: if sret.is_some() { self.c.types.layout(ret).size as u32 } else { 0 } };
+        let sig = CallSig { fn_ptr, params: call_args.len() as u32, returns_val, has_sret: sret.is_some(), sret_size: if sret.is_some() { self.c.types.layout(ret).size as u32 } else { 0 } };
         self.emit(Inst::CallIndirect { dst, callee, sig, args: call_args });
         call_result(sret, dst)
     }
@@ -389,11 +390,11 @@ impl Lowerer<'_> {
         if !self.lower_ordered_args(call_id, args, |i| m.params[i].1, m.params.len(), &[], &mut call_args) {
             return Val::Void;
         }
-        self.emit_indirect(fp, m.ret, sret, call_args)
+        self.emit_indirect(fp, None, m.ret, sret, call_args)
     }
 
-    fn lower_indirect_call(&mut self, call_id: ExprId, callee: ExprId, params: &[TyId], ret: TyId, args: &[CallArg], is_clos: bool) -> Val {
-        let (callee_loc, env_opt) = if is_clos {
+    fn lower_indirect_call(&mut self, call_id: ExprId, callee: ExprId, params: &[TyId], ret: TyId, args: &[CallArg], fn_ptr: Option<TyId>) -> Val {
+        let (callee_loc, env_opt) = if fn_ptr.is_none() {
             let a = self.lower_recv_ptr(callee);
             if self.terminated { return Val::Void; }
             let u64_ = self.c.types.u64_;
@@ -408,7 +409,7 @@ impl Lowerer<'_> {
         let sret = self.alloc_sret(ret, &mut call_args);
         if let Some(ev) = env_opt { call_args.push(ev); }
         if !self.lower_ordered_args(call_id, args, |i| params[i], params.len(), &[], &mut call_args) { return Val::Void; }
-        self.emit_indirect(callee_loc, ret, sret, call_args)
+        self.emit_indirect(callee_loc, fn_ptr, ret, sret, call_args)
     }
 
     pub(super) fn capture_ptr(&mut self, idx: usize) -> Local {

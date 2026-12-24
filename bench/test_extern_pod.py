@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Round-trip plain records and views through separately compiled C functions."""
+"""Round-trip records, views and callbacks through separately compiled C functions."""
 
 import argparse
 import os
@@ -22,7 +22,37 @@ extern "pod_sum" sum(a Parcel,n uint,b Parcel) uint
 extern "pod_rotate" rotate(t Triplet) Triplet
 extern "pod_tail" tail(v const []word) const []word
 extern "pod_text" text(s str,v const []word) str
+struct Packet: p Pair, tag uint, op fn(Pair) Pair
+extern "cb_save" save(f,g fn(Pair,f64) Pair) bool
+extern "cb_get" get(i word) fn(Pair,f64) Pair
+extern "cb_same" same(f fn(Pair,f64) Pair,i word) bool
+extern "cb_packet" packet(f fn(Packet,uint) Packet) fn(Packet,uint) Packet
+shift(p Pair,k f64) Pair: Pair{p.y+k,p.x-k}
+scale(p Pair,k f64) Pair: Pair{p.x*k,p.y*k}
+swap(p Pair) Pair: Pair{p.y,p.x}
+step(a Packet,n uint) Packet:
+ op=a.op
+ Packet{op(a.p),a.tag+n,op}
+_callbacks() int uses mem:
+ if !save(shift,scale): return 21
+ f=get(0)
+ g=get(1)
+ h=get(2)
+ if f!=shift || g!=scale || h!=get(2): return 25
+ if !same(f,0) || !same(g,1) || !same(h,2) || !same(shift,0): return 22
+ p=Pair{1.5,4.0}
+ a=f(p,2.0)
+ b=g(p,2.0)
+ c=h(p,2.0)
+ if a.x!=6.0 || a.y!=-0.5 || b.x!=3.0 || b.y!=8.0 || c.x!=3.5 || c.y!=6.0: return 23
+ run=packet(step)
+ r=run(Packet{p,88,swap},9)
+ if r.p.x!=1.5 || r.p.y!=4.0 || r.tag!=79 || r.op!=swap: return 24
+ 0
+
 main() int uses mem:
+ rc=_callbacks()
+ if rc!=0: return rc
  if !scalar(7,-11,1.5): return 11
  a=Pair{1.5,-2.25}
  b=Pair{4.0,3.5}
@@ -75,6 +105,24 @@ Triplet pod_rotate(Triplet t){ return (Triplet){{t.v[1],t.v[2],t.v[0]}}; }
 Words pod_tail(Words v){
     if(v.len!=3) return (Words){0};
     return (Words){v.ptr+1,v.len-1};
+}
+typedef struct {Pair p; uint64_t tag; Pair (*op)(Pair);} Packet;
+typedef Pair (*Map)(Pair,double);
+typedef Packet (*Step)(Packet,uint64_t);
+static Pair add(Pair p,double k){return (Pair){p.x+k,p.y+k};}
+static Map saved[3]={0,0,add};
+bool cb_save(Map f,Map g){
+    saved[0]=f;
+    saved[1]=g;
+    Pair p={1.25,-2.5}, a=f(p,0.5), b=g(p,0.5);
+    return f!=g && a.x==-2.0 && a.y==0.75 && b.x==0.625 && b.y==-1.25;
+}
+Map cb_get(uint32_t i){return saved[i];}
+bool cb_same(Map f,uint32_t i){return f==saved[i];}
+static Packet adjust(Packet a,uint64_t n){a.tag-=n;return a;}
+Step cb_packet(Step f){
+    Packet a=f((Packet){{2.5,1.0},77,pod_flip},33);
+    return a.p.x==1.0 && a.p.y==2.5 && a.tag==110 && a.op==pod_flip ? adjust : f;
 }
 """
 

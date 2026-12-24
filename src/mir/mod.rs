@@ -16,7 +16,7 @@ mod opt;
 mod opt_loop;
 mod stmt;
 
-pub use extern_abi::ExternRecord;
+pub use extern_abi::{Callbacks, ExternRecord, ExternSig};
 pub use fmt::sanitize_name;
 pub use lower::{lower, lower_opts, try_lower_opts};
 pub use opt::{eval_bin, eval_un, optimize};
@@ -204,6 +204,8 @@ impl RuntimeFn {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallSig {
+    /// Plain fn pointer type. Interfaces and capturing closures have a private ABI.
+    pub fn_ptr: Option<crate::types::TyId>,
     pub params: u32,
     pub returns_val: bool,
     pub has_sret: bool,
@@ -333,11 +335,13 @@ pub enum ExternTy {
     F64,
     Ptr { is_const: bool },
     Record(usize),
+    Callback(usize),
 }
 
 #[derive(Debug, Clone)]
 pub struct ExternFn {
     pub id: ExternId,
+    pub callbacks: Vec<usize>,
     pub link_name: String,
     pub params: Vec<ExternTy>,
     pub ret: ExternTy,
@@ -348,6 +352,7 @@ pub struct MirProgram {
     pub fns: Vec<MirFn>,
     pub externs: Vec<ExternFn>,
     pub extern_records: Vec<ExternRecord>,
+    pub callbacks: Callbacks,
     /// Read-only constant bytes (strings). Always non-empty (at least 1 byte).
     pub rodata: Vec<u8>,
     /// Total byte size of writable zero-initialized module globals (16-byte aligned).

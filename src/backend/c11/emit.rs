@@ -24,7 +24,7 @@ pub(crate) fn emit_sig(s: &mut String, prog: &MirProgram, f: &MirFn, f_ptr_param
     s.push(')');
 }
 
-pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: &[Vec<bool>]) {
+pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: &[Vec<bool>], callbacks: &[bool]) {
     let fpp = &ptr_params[f.id.0 as usize];
     if super::rt_proc::is_capture_proc(f) {
         emit_sig(s, prog, f, fpp);
@@ -69,7 +69,7 @@ pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: 
         }
         if !first { s.push_str(";\n"); }
     }
-    let mut ctx = Ctx { info: &info, exprs: vec![None; f.locals as usize] };
+    let mut ctx = Ctx { info: &info, callbacks, exprs: vec![None; f.locals as usize] };
     for (bi, bb) in f.blocks.iter().enumerate() {
         if info.label_used[bi] {
             s.push_str("bb");
@@ -91,6 +91,7 @@ pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: 
 
 struct Ctx<'a> {
     info: &'a FnInfo,
+    callbacks: &'a [bool],
     exprs: Vec<Option<(LK, String)>>,
 }
 
@@ -202,8 +203,10 @@ fn emit_inst(s: &mut String, ctx: &mut Ctx<'_>, prog: &MirProgram, ptr_params: &
         Inst::GlobalAddr(d, o) => emit_addr(s, ctx, *d, *o, "((uint8_t*)qq_rodata)", "((uint8_t*)&qq_rodata["),
         Inst::GlobalDataAddr(d, o) => emit_addr(s, ctx, *d, *o, "qq_globals", "(&qq_globals["),
         Inst::StackAddr(d, o) => emit_addr(s, ctx, *d, *o, "frame", "(&frame["),
-        Inst::FnAddr(d, fid) => ctx.emit_def(s, *d, LK::Int, |_, out| {
-            out.push_str("(uint64_t)(uintptr_t)&qq_f"); push_u64(out, u64::from(fid.0));
+        Inst::FnAddr(d, fid) => ctx.emit_def(s, *d, LK::Int, |c, out| {
+            let thunk = prog.callbacks.by_fn.get(fid).is_some_and(|&n| c.callbacks[n]);
+            out.push_str(if thunk { "(uint64_t)(uintptr_t)&qq_cbfn" } else { "(uint64_t)(uintptr_t)&qq_f" });
+            push_u64(out, u64::from(fid.0));
         }),
         Inst::Bin { dst, op, a, b } => {
             if !ctx.info.is_emitted(*dst) { return; }
@@ -239,6 +242,11 @@ fn emit_inst(s: &mut String, ctx: &mut Ctx<'_>, prog: &MirProgram, ptr_params: &
             }
         }
         Inst::CallIndirect { dst, callee, sig, args } => {
+            if let Some(&n) = sig.fn_ptr.and_then(|t| prog.callbacks.by_type.get(&t)) && ctx.callbacks[n] {
+                let cb = &prog.callbacks.sigs[n];
+                emit_foreign(ctx, s, *dst, args, &cb.params, cb.ret, (n as u32, Some(*callee)));
+                return;
+            }
             let ret = if sig.returns_val { "uint64_t" } else { "void" };
             let ps = u64_params(sig.params);
             ctx.emit_call(s, *dst, sig.returns_val.then_some(LK::Int), false, |c, out| {
@@ -249,21 +257,7 @@ fn emit_inst(s: &mut String, ctx: &mut Ctx<'_>, prog: &MirProgram, ptr_params: &
         }
         Inst::ExternCall { dst, func, args } => {
             let ex = &prog.externs[func.0 as usize];
-            let sret = matches!(ex.ret, ExternTy::Record(_));
-            let ret = (!sret && !matches!(ex.ret, ExternTy::Void)).then(|| extern_repr(ex.ret).1);
-            ctx.emit_call(s, *dst, ret, false, |c, out| {
-                out.push_str("qqx_"); push_u64(out, u64::from(func.0)); out.push('(');
-                let params = sret.then_some(ex.ret).into_iter().chain(ex.params.iter().copied());
-                for (i, (&arg, param)) in args.iter().zip(params).enumerate() {
-                    if i > 0 { out.push(','); }
-                    let (ty, k) = extern_repr(param);
-                    if matches!(param, ExternTy::Int { signed: true, .. }) {
-                        out.push('('); out.push_str(ty); out.push(')');
-                    }
-                    c.write_val(out, k, arg);
-                }
-                out.push(')');
-            });
+            emit_foreign(ctx, s, *dst, args, &ex.params, ex.ret, (func.0, None));
         }
         Inst::Runtime { dst, func, args } => {
             let rk = if matches!(func, RuntimeFn::Alloc | RuntimeFn::Realloc) { LK::Ptr } else { LK::Int };
@@ -271,6 +265,23 @@ fn emit_inst(s: &mut String, ctx: &mut Ctx<'_>, prog: &MirProgram, ptr_params: &
         }
         Inst::Trap { code } => { s.push_str(" qq_trap("); push_u64(s, u64::from(*code)); s.push_str(");\n"); }
     }
+}
+
+fn emit_foreign(ctx: &mut Ctx<'_>, s: &mut String, dst: Option<Local>, args: &[Local], params: &[ExternTy], ret: ExternTy, (id, fp): (u32, Option<Local>)) {
+    let sret = matches!(ret, ExternTy::Record(_));
+    let kind = (!sret && !matches!(ret, ExternTy::Void)).then(|| extern_repr(ret).1);
+    ctx.emit_call(s, dst, kind, false, |c, out| {
+        out.push_str(if fp.is_some() { "qq_call" } else { "qqx_" }); push_u64(out, u64::from(id)); out.push('(');
+        if let Some(f) = fp { c.write_val(out, LK::Int, f); }
+        let types = sret.then_some(ret).into_iter().chain(params.iter().copied());
+        for (i, (&arg, param)) in args.iter().zip(types).enumerate() {
+            if i != 0 || fp.is_some() { out.push(','); }
+            let (ty, k) = extern_repr(param);
+            if matches!(param, ExternTy::Int { signed: true, .. }) { out.push('('); out.push_str(ty); out.push(')'); }
+            c.write_val(out, k, arg);
+        }
+        out.push(')');
+    });
 }
 
 fn emit_memop(s: &mut String, ctx: &mut Ctx<'_>, dst: Local, src: Option<Local>, len: Local) {

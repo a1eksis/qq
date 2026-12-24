@@ -37,6 +37,7 @@ pub(crate) struct Used {
     has_capture: bool,
     has_crc32_str: bool,
     externs: BTreeSet<u32>,
+    callbacks: Vec<bool>,
 }
 
 impl Used {
@@ -55,7 +56,10 @@ impl Used {
 fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
     use MBinOp as B;
     use MUnOp as U;
-    let mut u = Used::default();
+    let uses_float = |params: &[ExternTy], ret: ExternTy| {
+        params.iter().chain([&ret]).any(|t| matches!(t, ExternTy::F32 | ExternTy::F64))
+    };
+    let mut u = Used { callbacks: vec![false; prog.callbacks.sigs.len()], ..Used::default() };
     for (i, f) in prog.fns.iter().enumerate() {
         if !live[i] {
             continue;
@@ -71,9 +75,10 @@ fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
                     Inst::GlobalAddr(..) => u.rodata = true,
                     Inst::GlobalDataAddr(..) => u.globals = true,
                     Inst::ExternCall { func, .. } => {
-                        if u.externs.insert(func.0) && !u.floats {
+                        if u.externs.insert(func.0) {
                             let ex = &prog.externs[func.0 as usize];
-                            u.floats = ex.params.iter().chain([&ex.ret]).any(|t| matches!(t, ExternTy::F32 | ExternTy::F64));
+                            for &n in &ex.callbacks { u.callbacks[n] = true; }
+                            u.floats |= uses_float(&ex.params, ex.ret);
                         }
                     }
                     Inst::Trap { .. } => u.has_trap = true,
@@ -107,7 +112,7 @@ fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
     }
     u.has_capture = rt_proc::has_capture_proc(prog, live);
     u.has_crc32_str = crc32::has_std_bytes_crc32_str(prog, live);
-    u.floats |= u.has(RuntimeFn::PrintF);
+    u.floats |= u.has(RuntimeFn::PrintF) || extern_abi::active(prog, &u).any(|(_, sig)| uses_float(&sig.params, sig.ret));
     u.has_trap |= u.any(&[RuntimeFn::Alloc, RuntimeFn::Realloc, RuntimeFn::RunProc, RuntimeFn::MutexNew, RuntimeFn::CondNew, RuntimeFn::HashSeed]) || u.need_cstr();
     u
 }
@@ -121,7 +126,7 @@ fn emit_unit(prog: &MirProgram, live: &[bool], report_mode: bool, driver: Driver
     let mut s = String::with_capacity(live.iter().filter(|&&b| b).count() * 256 + 2048);
     if report_mode { s.push_str("#ifdef _WIN32\n#include <fcntl.h>\n#include <io.h>\n#endif\n"); }
     emit_preamble(&mut s, prog, &used, report_mode, driver);
-    emit_body(&mut s, prog, live, &ptr_params);
+    emit_body(&mut s, prog, live, &ptr_params, &used.callbacks);
     (s, used)
 }
 
@@ -283,19 +288,20 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     if prog.globals_size > 0 && u.globals {
         let _ = writeln!(s, "static _Alignas(16) uint8_t qq_globals[{}];", prog.globals_size);
     }
-    extern_abi::emit(s, prog, &u.externs);
+    extern_abi::emit(s, prog, u);
 }
 
-fn emit_body(s: &mut String, prog: &MirProgram, live: &[bool], ptr_params: &[Vec<bool>]) {
+fn emit_body(s: &mut String, prog: &MirProgram, live: &[bool], ptr_params: &[Vec<bool>], callbacks: &[bool]) {
     for (i, f) in prog.fns.iter().enumerate() {
         if live[i] {
             emit::emit_sig(s, prog, f, &ptr_params[i]);
             s.push_str(";\n");
         }
     }
+    extern_abi::emit_thunks(s, prog, live, callbacks);
     for (i, f) in prog.fns.iter().enumerate() {
         if live[i] {
-            emit::emit_fn(s, prog, f, ptr_params);
+            emit::emit_fn(s, prog, f, ptr_params, callbacks);
         }
     }
 }

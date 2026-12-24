@@ -72,8 +72,8 @@ fn is_qq_fn_line(line: &str, is_def: bool) -> bool {
     } else if !line.ends_with(");\n") {
         return false;
     }
-    let Some(pos) = line.find(" qq_f") else { return false };
-    let rest = &line.as_bytes()[pos + 5..];
+    let Some((_, rest)) = line.split_once(" qq_f").or_else(|| line.split_once(" qq_cbfn")) else { return false };
+    let rest = rest.as_bytes();
     let mut i = 0;
     while i < rest.len() && rest[i].is_ascii_digit() { i += 1; }
     i > 0 && i < rest.len() && rest[i] == b'('
@@ -304,6 +304,8 @@ fn test_split_c_source_handles_rodata_and_inline_modes() {
         let q = if i % 5 == 0 { "static inline " } else { "static " };
         c.push_str(&format!("{q}uint64_t qq_f{i}(void);\n"));
     }
+    // The same callback can be referenced by functions in multiple objects.
+    c.push_str("static uint64_t qq_cbfn1(void);\nstatic uint64_t qq_cbfn1(void) {\nreturn qq_f1();\n}\n");
     let pad = " ".repeat(MIN_SPLIT_BYTES / 20 + 64);
     for i in 0..20 {
         let q = if i % 5 == 0 { "static inline " } else { "static " };
@@ -313,7 +315,7 @@ fn test_split_c_source_handles_rodata_and_inline_modes() {
 
     let s0 = split_c_source(&c, "0").expect("split -O0");
     assert!(!s0.keep_inline);
-    assert_eq!(s0.fns.len(), 20);
+    assert_eq!(s0.fns.len(), 21);
     assert!(s0.hdr.contains("extern const uint8_t qq_rodata[];\n"));
     assert!(s0.hdr.contains("extern uint8_t qq_globals[16];\n"));
     assert!(s0.hdr.contains("extern uint64_t qq_f0(void);\n"));
@@ -321,7 +323,8 @@ fn test_split_c_source_handles_rodata_and_inline_modes() {
 
     let s2 = split_c_source(&c, "2").expect("split -O2");
     assert!(s2.keep_inline);
-    assert_eq!(s2.fns.len(), 16);
+    assert_eq!(s2.fns.len(), 17);
+    assert!(s2.hdr.contains("extern uint64_t qq_cbfn1(void);\n"));
     assert!(s2.hdr.contains("static inline uint64_t qq_f0(void){"));
     assert!(s2.hdr.contains("extern uint64_t qq_f1(void);\n"));
 }

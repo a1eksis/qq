@@ -51,14 +51,25 @@ pub(super) fn should_delegate(args: &[String]) -> bool {
     let mut flags = args.iter().map(String::as_str);
     while let Some(arg) = flags.next() {
         match arg {
-            "--affected" | "--strict-borrows" => return true,
+            "--affected" | "--strict-borrows" | "--interleave" => return true,
+            s if s.starts_with("--interleave=") => return true,
             "--" => break,
             "-k" | "--filter" => {
                 flags.next();
             }
             "-t" | "--target" => {
                 let Some(target) = flags.next() else { break };
-                if super::is_wasm_test_target(target) {
+                if super::is_wasm_test_target(target)
+                    || matches!(target, "aarch64" | "arm64" | "macho" | "fast" | "aarch64-linux" | "arm64-linux" | "x86_64-linux" | "x64-linux")
+                {
+                    return true;
+                }
+            }
+            s if s.starts_with("-t=") || s.starts_with("--target=") => {
+                if let Some((_, target)) = s.split_once('=')
+                    && (super::is_wasm_test_target(target)
+                        || matches!(target, "aarch64" | "arm64" | "macho" | "fast" | "aarch64-linux" | "arm64-linux" | "x86_64-linux" | "x64-linux"))
+                {
                     return true;
                 }
             }
@@ -87,6 +98,13 @@ fn delegate_wasm_tests() {
     ]));
     assert!(should_delegate(&["-t".into(), "interp".into(), "--strict-borrows".into()]));
     assert!(!should_delegate(&["-k".into(), "--strict-borrows".into()]));
+    assert!(should_delegate(&["-t".into(), "interp".into(), "--interleave".into()]));
+    assert!(should_delegate(&["-t".into(), "interp".into(), "--interleave=4".into()]));
+    assert!(!should_delegate(&["-k".into(), "--interleave=4".into()]));
+    for t in ["aarch64", "aarch64-linux", "x86_64-linux"] {
+        assert!(should_delegate(&["-t".into(), t.into()]));
+        assert!(should_delegate(&[format!("--target={t}")]));
+    }
 }
 
 pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {

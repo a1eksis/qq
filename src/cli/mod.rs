@@ -66,7 +66,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "guide" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
-        | "fmt" | "doc" | "lsp" | "refactor" | "update" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
+        | "fmt" | "doc" | "lsp" | "refactor" | "update" | "view" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
             eprintln!("qqc: unknown subcommand '{other}'");
             print_usage(None);
@@ -103,8 +103,8 @@ fn has_delegated_target(args: &[String]) -> bool {
             s if s.starts_with("-t=") || s.starts_with("--target=") => {
                 if let Some((_, t)) = s.split_once('=') && is_delegated_target(t) { return true; }
             }
-            "--verify-output" | "--receipt" => return true,
-            s if s.starts_with("--receipt=") => return true,
+            "--verify-output" | "--receipt" | "--strict-borrows" | "--interleave" => return true,
+            s if s.starts_with("--receipt=") || s.starts_with("--interleave=") => return true,
             "-o" | "--header" | "--export" => { i += 2; continue; }
             _ => {}
         }
@@ -127,7 +127,10 @@ fn delegate_riscv_builds() {
     assert!(has_delegated_target(&["--verify-output".into(), "src/main.qq".into()]));
     assert!(has_delegated_target(&["--receipt".into(), "-".into(), "src/main.qq".into()]));
     assert!(has_delegated_target(&["--receipt=out.json".into(), "src/main.qq".into()]));
+    assert!(has_delegated_target(&["-t".into(), "interp".into(), "--strict-borrows".into()]));
+    assert!(has_delegated_target(&["-t".into(), "interp".into(), "--interleave=4".into()]));
     assert!(!has_delegated_target(&["--".into(), "--verify-output".into()]));
+    assert!(!has_delegated_target(&["--".into(), "--interleave=4".into()]));
 }
 
 fn selfhost_exe_from(exe: &Path) -> Option<PathBuf> {
@@ -173,6 +176,8 @@ fn print_usage(stdout: Option<&mut Output>) {
          Usage:\n  \
            qq init [dir] [--json] | qq init --lib <name> [--json]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
+           qq view [--style python|js|go] [--diff [OLD]] FILE | qq view --flow NAME FILE (via bin/qq)\n  \
+           qq update [--check | --version X.Y.Z] [--json] (via bin/qq)\n  \
            qq explain E### [--json] (via bin/qq)\n  \
            qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--dead] [--warn-leaks] [--freestanding] [--safety-cfg-shadow] [--stack-limit <bytes>] [--timings] [files...]\n  \
            qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
@@ -194,9 +199,9 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq refactor rename <file> <byte-offset> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq refactor extract <file> <start> <end> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--verify-output] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
-           qq test [-t native|wasm32|web|interp] [--diff] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
+           qq test [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
            qq test --affected Name [...] (via bin/qq)\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"

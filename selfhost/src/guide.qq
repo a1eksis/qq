@@ -1,0 +1,96 @@
+/// A short list of public signatures from the active SDK.
+import ast.*;import cli_aux.*;import pool.*
+
+struct _Group: name,keys str
+
+const USAGE="usage: qq guide std [mod...]"
+
+_result(sm *tys.Sema,ret uint) str:
+ if ret==tys.T_VOID: return ""
+ if ret<=tys.T_BYTES: return sm.fmt_ty(ret)
+ use labels=map.str_new()
+ for d in sm.ctx.decls:
+  if d.kind in DK_STRUCT,DK_ENUM,DK_IFACE: labels.set(d.name,1)
+ closure=false
+ ty_text.format(sm,ret,&labels,&closure)
+
+_module(sm *tys.Sema,mi uint,names str,out *Buf) bool uses alloc io mem:
+ ctx=sm.ctx;m=ctx.mods[mi]
+ use fns=map.str_new()
+ for i in m.decl_s..m.decl_s+m.decl_n:
+  d=ctx.decls[i]
+  if d.kind!=DK_FN: continue
+  f=ctx.fndecls[d.a]
+  if !doc.pub_fn(ctx,m,f): continue
+  key=if f.recv.len==0: f.name else: join3(&ctx.sp,f.recv,".",f.name)
+  fns.set(key,if fns.has(key): NO else: d.a)
+ out.push("std/");out.push(m.name)
+ for key in str.split_by(names,' '):
+  id=fns.get(key) ??NO
+  if id==NO:
+   io.eprintln(f"qq guide std: expected one public {m.name}.{key} in this SDK")
+   return false
+  out.push("  ")
+  // Keep module qualifiers and generic names from the declaration. Fill in inferred results.
+  f=ctx.fndecls[id];inferred="";errors const []str=[]
+  if f.ret==NO||f.fallible:
+   fid=sigs.lookup_fn_id(sm,mi,f)
+   if fid!=NO:
+    info=sm.fns[fid]
+    if f.ret==NO: inferred=_result(sm,info.ret)
+    if info.err_n>0: errors=sm.strs[info.err_s..info.err_s+info.err_n]
+  doc.fmt_signature(ctx,f,out,true,inferred,errors)
+ out.push_byte('\n')
+ true
+
+run(n uint) int uses io alloc mem:
+ if n<3||os.argv(2)!="std" {io.eprintln(USAGE);return 2}
+ // The order is deliberate. Keep only names here so defaults, errors and effects stay live.
+ rows=[
+  _Group{"str" "buf_new buf_with_cap buf_from Buf.push Buf.push_byte Buf.push_bytes Buf.push_u64 Buf.as_str Buf.clear Buf.take contains starts_with split_once split_by SplitByte.next trim parse_u64_strict parse_i64_strict"}
+  _Group{"bytes" "crc32 crc32_bytes reader Reader.take Reader.u32_le writer Writer.u32_le Writer.as_str"}
+  _Group{"vec" "new with_cap filled Vec.push Vec.pop Vec.at Vec.at_mut Vec.as_slice Vec.extend_slice Vec.sort_by Vec.sort_by_key Vec.take"}
+  _Group{"map" "new Map.get Map.set Map.get_or_put"}
+  _Group{"owned_map" "new with_cap OwnedStrMap.len OwnedStrMap.get OwnedStrMap.get_ref OwnedStrMap.get_mut OwnedStrMap.set OwnedStrMap.get_or_put OwnedStrMap.get_or_put_with OwnedStrMap.key_at OwnedStrMap.val_at"}
+  _Group{"collections" "deque_new heap_new str_set"}
+  _Group{"json" "validate obj_iter ObjIter.next ObjIter.ok unescape_str obj_get obj_get_str arr_iter ArrIter.next ArrIter.ok parser Parser.parse_str Parser.parse_u64 push_str"}
+  _Group{"json_builder" "new array Obj.add_str Obj.add_u64 Obj.add_raw Obj.finish Obj.into_buf"}
+  _Group{"io" "println eprintln flush read_stdin_limit"}
+  _Group{"fs" "open create read_limit write_atomic File.read_into File.write_all File.sync_data"}
+  _Group{"bufio" "reader_stdin reader_file Reader.read_line_into writer_stdout Writer.write_str Writer.flush"}
+  _Group{"os" "argc argv arg_at now_ns exit"}
+  _Group{"time" "now Instant.elapsed Dur.as_ms sleep_ms"}
+  _Group{"math" "min_u max_u checked_add_u64 checked_mul_i64"}
+  _Group{"sync" "atomic Atomic.load Atomic.add pool_new Pool.wait"}
+  _Group{"par" "shared Shared.as_ref shared_lock SharedLock.clone SharedLock.get SharedLock.lock LockGuard.as_mut LockGuard.close SharedLock.with_mut scope Scope.go Scope.spawn Scope.wait pool_submit"}
+  _Group{"net" "listen connect TcpListener.port TcpListener.accept TcpStream.read_into TcpStream.write_str_timeout poller Poller.add Poller.wait Poller.revents Poller.clear"}
+  _Group{"http" "serve_listen Server.accept_conn Conn.read_req Conn.write_resp Conn.write_raw Req.method Req.path Req.body Req.header Req.should_keep_alive"}
+ ]
+ use picks=vec.new<uint>()
+ if n==3:
+  for i..rows.len: picks.push(i)
+ else:
+  use by_name=map.str_new()
+  for i..rows.len: by_name.set(rows[i].name,i)
+  for i in 3..n:
+   arg=os.argv(i)
+   name=str.strip_suffix(str.strip_prefix(arg,"std/"),".qq")
+   idx=by_name.get(name) else {
+    io.eprintln(f"qq guide std: no selection for '{arg}'. Use qq std <mod> for the full API.")
+    return 2
+   }
+   if idx!=NO {picks.push(idx);by_name.set(name,NO)}
+ use sp=pool_new()
+ dir=find_cli_std_dir(&sp)
+ if dir.len==0 {io.eprintln("qq guide std: set QQ_STD to the SDK's std directory");return 1}
+ use files=vec.new<str>()
+ for i in picks: files.push(join2(&sp,pkg_cache.join_raw(&sp,dir,rows[i].name),".qq"))
+ ctx=ctx_new();defer close_ctx_srcs(&ctx)
+ if !load.load_files(&ctx,&files): return 1
+ sm=chk.check(&ctx)
+ if ctx.errs>0: return 1
+ out=str.buf_new()
+ for i..picks.len:
+  if !_module(&sm,i,rows[picks[i]].keys,&out): return 1
+ io.print(out.as_str())
+ 0

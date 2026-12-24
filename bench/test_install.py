@@ -293,6 +293,9 @@ def main() -> None:
     for binary in binaries:
         result = run([binary, "find", "parse decimal", "--json"], cwd=WORK, env=env)
         assert any(row.get("name") == "Parser.parse_f64" for row in json.loads(result.stdout))
+    guide = run(["qq", "guide", "std"], cwd=WORK, env=env).stdout
+    skill = (PREFIX / "skills/qq/SKILL.md").read_text(encoding="utf-8")
+    assert guide and f"```text\n{guide}```\n" in skill, "Run python3 scripts/sync_guide.py --write"
     version = run(["qq", "--version"], cwd=WORK, env=env).stdout.strip().removeprefix("qq ")
     check_project(env)
 

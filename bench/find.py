@@ -117,6 +117,30 @@ def check_contracts(run, qqc, qq=None, expected_stderr=b""):
                         same(query, "s", "c", "s", "safety", "s", "cost", "s")
 
 
+def check_guide(run, qq, forward, wd, std):
+    # The guide keeps the SDK's generic spellings, defaults, inferred results and error sets.
+    rows = run("guide", "std", "std/net.qq", "vec", "net", std=std, exe=forward).splitlines()
+    assert [r.split()[0] for r in rows] == ["std/net", "std/vec"]
+    assert "TcpListener.port() uint!net uses net" in rows[0] and "Vec<T>.at_mut(i uint) ?*T" in rows[1]
+    sdk = wd / "guide"
+    sdk.mkdir()
+    (sdk / "other.qq").write_text("struct Pair: a,b uint\npair(a,b uint) Pair: Pair{=a =b}\n")
+    math = sdk / "math.qq"
+    src = """import std/other
+min_u(a,b uint): other.pair(a,b)
+max_u(a uint,b uint=1) uint!: if a>b: fail flipped else: b
+checked_add_u64(a,b uint) ?uint: a+b
+checked_mul_i64(a,b int) ?int: a*b
+"""
+    math.write_text(src)
+    line = run("guide", "std", "math", std=sdk)
+    assert "min_u(a, b uint) other.Pair" in line and "max_u(a, b uint = 1) uint!flipped" in line, line
+    math.write_text(src.replace("max_u(", "pkg max_u("))
+    p = subprocess.run([qq, "guide", "std", "math"], cwd=wd, env=dict(os.environ, QQ_STD=str(sdk)),
+                       capture_output=True, text=True, timeout=8)
+    assert p.returncode == 1 and not p.stdout and "math.max_u" in p.stderr, p
+
+
 def check(qq, qqc, wd):
     def run(*args, std=wd, status=0, exe=qq):
         p = subprocess.run([exe, *args], cwd=wd, env=dict(os.environ, QQ_STD=str(std)),
@@ -241,6 +265,8 @@ pkg Box.hidden() uint: HIDDEN
         p = subprocess.run([qq, "std", "json", bad_mod], cwd=wd,
                            env=dict(os.environ, QQ_STD=str(std)), capture_output=True, text=True, timeout=8)
         assert p.returncode == want_rc and p.stderr, (bad_mod, p)
+
+    check_guide(run, qq, forward, wd, std)
 
     # Variadic multi-query `qq find` (quoted phrases, comma-separated, distinct bare symbols, backwards-compat AND).
     pair_json = run("find", "read line", "parse u64", "--json", std=std)

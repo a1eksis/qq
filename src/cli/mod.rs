@@ -64,7 +64,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "run" => cmd_run(&args[1..], stdout),
         "test" if test::should_delegate(&args[1..]) => delegate_selfhost(&args),
         "test" => test::cmd_test(&args[1..], stdout),
-        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "ownership"
+        "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "guide" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
         | "fmt" | "doc" | "lsp" | "refactor" | "update" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
@@ -182,6 +182,7 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq ownership <Name> [--full] [--json] [files...]\n  \
            qq context <Name> [--json] [files...]\n  \
            qq find [--json] <terms...> (via bin/qq)\n  \
+           qq guide std [mod...] (via bin/qq)\n  \
            qq std [module]\n  \
            qq audit [--json] [files...]\n  \
            qq cost [--fn Name] [--json] [files...]\n  \

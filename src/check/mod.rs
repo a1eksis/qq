@@ -24,6 +24,7 @@ mod imports;
 pub(crate) mod implicit;
 mod infer;
 mod iter_desugar;
+mod iter_view;
 mod lambda;
 mod layout;
 mod locals;

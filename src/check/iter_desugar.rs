@@ -51,6 +51,14 @@ fn scope_loop(arena: &mut Arena, sid: StmtId, body: Vec<StmtId>, span: Span) {
     arena.stmts[sid.0 as usize].0 = Stmt::Match { scrut, arms };
 }
 
+fn named_iter_place(checker: &Checker<'_>, a: &Arena, id: ExprId) -> bool {
+    match a.get_expr(id).0 {
+        Expr::Ident(_) => true,
+        Expr::Field { base, .. } if matches!(checker.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) => named_iter_place(checker, a, *base),
+        _ => false,
+    }
+}
+
 // An inner break must never be retargeted to the synthetic loop.
 fn named_fallback(checker: &Checker<'_>, a: &Arena, expr: &Expr) -> Option<ExprId> {
     let (call, fallback) = match expr {
@@ -64,7 +72,7 @@ fn named_fallback(checker: &Checker<'_>, a: &Arena, expr: &Expr) -> Option<ExprI
         _ => return None,
     };
     let Expr::Call { callee, args, .. } = a.get_expr(call).0 else { return None };
-    (matches!(a.get_expr(fallback).0, Expr::Ident(_)) && !fstr::may_exit(a, *callee)
+    (named_iter_place(checker, a, fallback) && !fstr::may_exit(a, *callee)
         && !args.iter().any(|x| fstr::may_exit(a, x.value))).then_some(fallback)
 }
 
@@ -180,11 +188,17 @@ impl Checker<'_> {
             let (site, base) = match a.get_expr(id).0 {
                 Expr::Slice { base, .. } | Expr::Index { base, .. } | Expr::Field { base, .. } => (id, *base),
                 Expr::Cast { inner, .. } => (id, *inner),
-                Expr::Call { callee, args, .. } if args.is_empty() && self.types.is_slice_like(ty)
+                Expr::Call { callee, args, .. } if self.types.is_slice_like(ty)
                     && matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. })) => {
                     let Expr::Field { base, name } = a.get_expr(*callee).0 else { return false };
                     let bt = self.expr_ty[base.0 as usize];
-                    if !matches!(name.as_str(), "as_str" | "as_slice") || bt == NO_TY || self.vec_buf_elem(bt).is_none() { return false; }
+                    let custom_view = match self.expr_res.get(&id) {
+                        Some(ExprRes::MethodCall { func, .. }) =>
+                            iter_view::method_returns_self_view(self, a, *func, &mut Vec::new()),
+                        _ => false,
+                    };
+                    if !custom_view && (!args.is_empty() || !matches!(name.as_str(), "as_str" | "as_slice") || bt == NO_TY || self.vec_buf_elem(bt).is_none()) { return false; }
+                    if custom_view && (bt == NO_TY || !self.has_close(bt)) { return false; }
                     (*callee, *base)
                 }
                 expr => {

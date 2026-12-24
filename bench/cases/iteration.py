@@ -200,6 +200,58 @@ main() uses alloc state panic:
  for n in numbers().as_slice(): total+=n
  assert(v.len==2 && total==27)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_view_may_return", "temporal", "run", "pass", """import std/str
+mut trace=0
+struct Text: data str.Buf
+Text.close() uses alloc state { trace+=1; data.close() }
+Text.mixed(ok bool) str:
+ if ok: return data.as_str()
+ "z"
+make_text() Text uses alloc: Text{str.repeat("abc",64)}
+main() uses alloc state:
+ total=0
+ for ch in make_text().mixed(true):
+  assert(trace==0)
+  total+=ch
+ assert(total==18816)
+ assert(trace==1)
+ trace=0
+ total=0
+ for ch in make_text().mixed(false):
+  assert(trace==0)
+  total+=ch
+ assert(total==122)
+ assert(trace==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_view_direct_control", "temporal", "run", "pass", """import std/str
+mut trace=0
+struct Text: data str.Buf
+Text.close() uses alloc state { trace+=1; data.close() }
+Text.view() str: data.as_str()
+make_text() Text uses alloc: Text{str.repeat("abc",64)}
+main() uses alloc state:
+ total=0
+ for ch in make_text().view():
+  assert(trace==0)
+  total+=ch
+ assert(total==18816)
+ assert(trace==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_view_guard_may_return", "temporal", "run", "pass", """import std/str
+mut trace=0
+struct Text: data str.Buf
+Text.close() uses alloc state { trace+=1; data.close() }
+Text.guard_view(ok bool) str:
+ ok else return data.as_str()
+ "z"
+make_text() Text uses alloc: Text{str.repeat("abc",64)}
+main() uses alloc state:
+ total=0
+ for ch in make_text().guard_view(false):
+  assert(trace==0)
+  total+=ch
+ assert(total==18816 && trace==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("iteration_once", "temporal", "run", "pass", _TRACE + """accept(x Leaf) bool uses state: x.n==1
 f(n uint) uses state:
  a=Leaf{n}

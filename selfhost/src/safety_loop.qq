@@ -98,6 +98,69 @@ _operand(sm *Sema,call uint) (uint,uint):
   elif !_value(sm,ty) || fstr.expr_may_exit(ctx,arg): return (NO,NO)
  (fid,field)
 
+// A joined buffer value lacks an edge to its storage. Walk only result tails.
+_choice_tail(sc *SCtx,st *State,s,n,slot uint) uses alloc:
+ if n==0 || safety_util.block_exits(sc.sm,s,n-1): return
+ ctx=sc.sm.ctx; tail=ctx.stmts[ctx.ids[s+n-1]]
+ if tail.kind==SK_EXPR: _choices(sc,st,tail.a,true,slot)
+ elif tail.kind==SK_IF: _if_choices(sc,st,tail.a,slot)
+ elif tail.kind==SK_MATCH: _match_choices(sc,st,tail.b,tail.c,slot)
+ elif tail.kind==SK_TRUST: _choice_tail(sc,st,tail.a,tail.b,slot)
+
+_if_choices(sc *SCtx,st *State,id,slot uint) uses alloc:
+ ctx=sc.sm.ctx; d=ctx.ifs[id]
+ _choice_tail(sc,st,d.th_s,d.th_n,slot)
+ for i..d.el_n:
+  el=ctx.elifs[d.el_s+i]
+  _choice_tail(sc,st,el.b_s,el.b_n,slot)
+ _choice_tail(sc,st,d.eb_s,d.eb_n,slot)
+
+_match_choices(sc *SCtx,st *State,start,n,slot uint) uses alloc:
+ for i..n:
+  arm=sc.sm.ctx.arms[start+i]
+  _choice_tail(sc,st,arm.b_s,arm.b_n,slot)
+
+_choices(sc *SCtx,st *State,id uint,selected bool,slot uint) uses alloc:
+ sm=sc.sm; ctx=sm.ctx; cur=id
+ while true:
+  ex=ctx.exprs[cur]; k=ex.kind
+  if k==EK_FIELD:
+   ei=sm.einfo[cur]
+   slot=if ei.rk==RK_FIELD && safety_field.scalar_storage(sm,ei.ty,true): ei.r2+1 else: 0
+   cur=ex.a
+  elif k in EK_SLICE,EK_INDEX,EK_TRY: cur=ex.a
+  elif k==EK_CAST: cur=ex.b
+  elif k==EK_CALL && ex.ival==0 && sm.einfo[ex.a].rk==RK_METHOD:
+   field=ctx.exprs[ex.a]
+   if field.kind!=EK_FIELD || !(field.s in "as_str","as_slice") || sm.vec_buf_elem(sm.einfo[field.a].ty)==NO: break
+   cur=field.a
+  elif k==EK_IF { _if_choices(sc,st,ex.a,slot); return }
+  elif k==EK_MATCH { _match_choices(sc,st,ex.b,ex.c,slot); return }
+  elif k==EK_TRUST { _choice_tail(sc,st,ex.a,ex.b,slot); return }
+  elif k==EK_CATCH:
+   for i..ex.c:
+    arm=ctx.carms[ex.b+i]
+    _choice_tail(sc,st,arm.b_s,arm.b_n,slot)
+   _choices(sc,st,ex.a,true,slot)
+   return
+  elif k==EK_COALESCE:
+   _choices(sc,st,ex.a,true,slot)
+   _choices(sc,st,ex.b,true,slot)
+   return
+  else: break
+ if !selected || (!sc.sum.is_owning_expr(sm,id) && !sc.sum.is_owning_expr(sm,cur)): return
+ use owners=vec.new<uint>()
+ collect_place_owners(sc,id,st,&owners)
+ if owners.len==1:
+  root,field=safety_index.index_slot(sc,st,id,true)
+  ei=sm.einfo[id]
+  if field==0 && slot!=0 && ei.rk==RK_LOCAL && sm.tys[ei.ty].kind==K_STRUCT && ei.r1<st.flags.len && (st.flags[ei.r1]&FL_EDGED)==0:
+   root=ei.r1; field=slot
+  if field!=0 && root==owners[0]:
+   sc.iter_own.push(safety_index.IterRoot{root field NO})
+   return
+ for root in owners: sc.iter_own.push(safety_index.IterRoot{root 0 NO})
+
 // The loop reserves the container. A copied row keeps the dependencies of an indexed read.
 element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
  sm=sc.sm; ty=sm.einfo[id].ty
@@ -110,6 +173,7 @@ element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
   if field!=0 && root==own.b[0]:
    sc.iter_own.push(safety_index.IterRoot{root field NO})
    own.b.clear(); own.a.clear(); return own
+ _choices(sc,st,id,false,0)
  if own.b.len>0:
   copy=if safety_index.copied_ptr(sm,elem): elem else: NO
   for root in own.b: sc.iter_own.push(safety_index.IterRoot{root,0,if (root&SLICE_PARAM)!=0: copy else: NO})

@@ -100,6 +100,75 @@ impl Checker<'_> {
         Some((fid, target))
     }
 
+    // The value of a joined buffer has no borrow edge back to its storage.
+    // Reserve the places selected by result tails, without borrowing the condition.
+    fn iter_choices(&self, a: &Arena, stmt: &Stmt, sc: &mut SCtx, data: (&SafetySummaries, &State), selected: bool, mut slot: Option<usize>) {
+        let (sum, st) = data;
+        let mut root = None;
+        if let Stmt::Expr(id) = *stmt {
+            let mut cur = id;
+            loop {
+                cur = match *a.get_expr(cur).0 {
+                    Expr::Field { base, .. } => {
+                        slot = match self.expr_res.get(&cur) {
+                            Some(ExprRes::FieldAccess(_, f)) if self.numeric_storage(cur, true) => Some(*f),
+                            _ => None,
+                        };
+                        base
+                    }
+                    Expr::Slice { base, .. } | Expr::Index { base, .. } | Expr::Cast { inner: base, .. } | Expr::Try(base) => base,
+                    Expr::Call { callee, ref args, .. } if args.is_empty()
+                        && matches!(a.get_expr(callee).0, Expr::Field { name, .. } if matches!(name.as_str(), "as_str" | "as_slice"))
+                        && let Some(&ExprRes::MethodCall { recv, .. }) = self.expr_res.get(&cur)
+                        && self.expr_ty[recv.0 as usize] != NO_TY && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some() => recv,
+                    _ => break,
+                };
+            }
+            root = Some(cur);
+        }
+        let mut tail = |body: &[StmtId]| {
+            if let Some((&last, prefix)) = body.split_last() && !self.stmts_diverge(a, prefix) {
+                self.iter_choices(a, a.get_stmt(last).0, sc, data, true, slot);
+            }
+        };
+        match (stmt, root.map(|id| a.get_expr(id).0)) {
+            (Stmt::If { then_body, elifs, else_body, .. }, _) | (_, Some(Expr::IfExpr { then_body, elifs, else_body, .. })) => {
+                tail(then_body);
+                for (_, _, b) in elifs { tail(b); }
+                tail(else_body);
+            }
+            (Stmt::Match { arms, .. }, _) | (_, Some(Expr::MatchExpr { arms, .. })) => for arm in arms { tail(&arm.body); },
+            (Stmt::Trust { body, .. }, _) | (_, Some(Expr::Trust { body, .. })) => tail(body),
+            (_, Some(Expr::Catch { inner, arms, .. })) => {
+                for arm in arms { tail(&arm.body); }
+                self.iter_choices(a, &Stmt::Expr(*inner), sc, data, true, slot);
+            }
+            (_, Some(Expr::Coalesce { lhs, rhs })) => for &e in [lhs, rhs] {
+                self.iter_choices(a, &Stmt::Expr(e), sc, data, true, slot);
+            },
+            (Stmt::Expr(id), _) if selected => {
+                let Some(root) = root else { return };
+                if !sum.is_owning_expr(&self.types, &self.expr_ty, *id) && !sum.is_owning_expr(&self.types, &self.expr_ty, root) { return; }
+                let mut owners = FxSet::default();
+                self.collect_place_owners(a, *id, sum, sc, st, &mut owners);
+                if owners.len() == 1 {
+                    let pinned = self.index_slot(a, *id, sc, st, true).or_else(|| {
+                        let ExprRes::Local(n) = self.expr_res.get(id)? else { return None };
+                        let v = sc.lookup(n)?;
+                        (self.is_ty(*id, |t| matches!(t, Ty::Struct(_))) && !st.borrows.contains_key(&v)
+                            && !st.arena_borrows.contains_key(&v) && !st.glob_alias.contains_key(&v)).then_some((v, slot?))
+                    });
+                    if let Some((v, f)) = pinned && owners.contains(&v) {
+                        sc.iter_owners.push(((v, Some(f)), None));
+                        return;
+                    }
+                }
+                sc.iter_owners.extend(owners.into_iter().map(|v| ((v, None), None)));
+            }
+            _ => {}
+        }
+    }
+
     // Reserve the container for the loop, then bind the element like an indexed read.
     pub(super) fn element_owners(&self, arena: &Arena, iter: ExprId, elem: Option<TyId>, sum: &SafetySummaries, sc: &mut SCtx, st: &State) -> OwnerPair {
         let ty = self.expr_ty[iter.0 as usize];
@@ -111,6 +180,7 @@ impl Checker<'_> {
             sc.iter_owners.push(((v, Some(f)), None));
             return Default::default();
         }
+        self.iter_choices(arena, &Stmt::Expr(iter), sc, (sum, st), false, None);
         let copy = elem.filter(|&t| self.copied_pointer(t));
         sc.iter_owners.extend(own.0.iter().map(|&root| ((root, None), copy.filter(|_| root & SLICE_PARAM != 0))));
         if elem.is_some_and(|t| self.copied_row(t)) {

@@ -42,6 +42,7 @@ pub(super) struct IterOwner {
     value: ExprId,
     parent: Option<ExprId>,
     arm: Option<StmtId>,
+    fallback: Option<ExprId>,
 }
 
 fn scope_loop(arena: &mut Arena, sid: StmtId, body: Vec<StmtId>, span: Span) {
@@ -50,14 +51,76 @@ fn scope_loop(arena: &mut Arena, sid: StmtId, body: Vec<StmtId>, span: Span) {
     arena.stmts[sid.0 as usize].0 = Stmt::Match { scrut, arms };
 }
 
+// An inner break must never be retargeted to the synthetic loop.
+fn named_fallback(checker: &Checker<'_>, a: &Arena, expr: &Expr) -> Option<ExprId> {
+    let (call, fallback) = match expr {
+        Expr::Catch { inner, arms, .. } => {
+            let [CatchArm { bind: None, body, .. }] = arms.as_slice() else { return None };
+            let [s] = body.as_slice() else { return None };
+            let Stmt::Expr(rhs) = *a.get_stmt(*s).0 else { return None };
+            (*inner, rhs)
+        }
+        Expr::Coalesce { lhs, rhs } if checker.types.is_opt(checker.expr_ty[lhs.0 as usize]) => (*lhs, *rhs),
+        _ => return None,
+    };
+    let Expr::Call { callee, args, .. } = a.get_expr(call).0 else { return None };
+    (matches!(a.get_expr(fallback).0, Expr::Ident(_)) && !fstr::may_exit(a, *callee)
+        && !args.iter().any(|x| fstr::may_exit(a, x.value))).then_some(fallback)
+}
+
+// A failed acquisition breaks before the assignment. Only success arms the
+// owner's cleanup, and the original named fallback is read only on failure.
+fn bind_fallback(a: &mut Arena, id: ExprId, field: Option<ExprId>, fallback: ExprId, name: String, span: Span) {
+    let exit = a.stmt(Stmt::Break, span);
+    let init = match a.get_expr(id).0.clone() {
+        Expr::Catch { inner, mut arms, propagate } => {
+            arms[0].body = vec![exit];
+            Expr::Catch { inner, arms, propagate }
+        }
+        Expr::Coalesce { lhs, .. } => {
+            let v = a.expr(Expr::Ident("$v".into()), span);
+            let then_body = vec![a.stmt(Stmt::Expr(v), span)];
+            Expr::IfExpr { cond_bind: Some("$v".into()), cond: lhs, then_body, elifs: vec![], else_body: vec![exit] }
+        }
+        _ => unreachable!(),
+    };
+    let init = a.expr(init, span);
+    let mut body = Vec::with_capacity(3);
+    let owner = bind_local(a, &mut body, name, init, span);
+    let mut setup = Vec::with_capacity(3);
+    let flag = format!("__acquired${}", id.0);
+    let no = a.expr(Expr::Bool(false), span);
+    let ready = bind_local(a, &mut setup, flag.clone(), no, span);
+    let yes = a.expr(Expr::Bool(true), span);
+    bind_local(a, &mut body, flag, yes, span);
+    // Both exits break so a by-value argument is consumed exactly once.
+    body.push(a.stmt(Stmt::Break, span));
+    let cond = a.expr(Expr::Bool(true), span);
+    setup.push(a.stmt(Stmt::While { bind: None, cond, invs: vec![], body }, span));
+    setup.push(a.stmt(Stmt::Expr(ready), span));
+    let arms = vec![MatchArm { pat: Pattern::Wild, body: setup, span }];
+    let scrut = a.expr(Expr::Int(0), span);
+    let cond = a.expr(Expr::MatchExpr { scrut, arms }, span);
+    let mut project = |base| {
+        let value = if let Some(p) = field && let Expr::Field { name, .. } = a.get_expr(p).0 {
+            a.expr(Expr::Field { base, name: name.clone() }, a.get_expr(p).1)
+        } else { base };
+        vec![a.stmt(Stmt::Expr(value), span)]
+    };
+    let then_body = project(owner);
+    let else_body = project(fallback);
+    a.exprs[field.unwrap_or(id).0 as usize].0 = Expr::IfExpr { cond_bind: None, cond, then_body, elifs: vec![], else_body };
+}
+
 fn bind_iter_owner(arena: &mut Arena, scope: &mut Vec<StmtId>, source: IterOwner, ty: TyId, iter: &mut ExprId) {
-    let IterOwner { value, parent, arm } = source;
+    let IterOwner { value, parent, arm, fallback } = source;
     let span = arena.get_expr(value).1;
     let name = format!("__source$iter{}", value.0);
     let mut body = Vec::new();
-    let read = if arm.is_some() {
+    let read = if arm.is_some() || fallback.is_some() {
         let ty = TypeExpr::Named(format!("__rf${}", ty.0));
         scope.push(arena.stmt(Stmt::DeclVar { name: name.clone(), ty, value: None }, span));
+        if let Some(rhs) = fallback { return bind_fallback(arena, value, parent, rhs, name, span); }
         bind_local(arena, &mut body, name, value, span)
     } else {
         bind_local(arena, scope, name, value, span)
@@ -125,6 +188,11 @@ impl Checker<'_> {
                     (*callee, *base)
                 }
                 expr => {
+                    if let Some(rhs) = named_fallback(self, a, expr) && self.has_close(ty) {
+                        let field = parent.filter(|p| matches!(self.expr_res.get(p), Some(ExprRes::FieldAccess(..))));
+                        out.push(IterOwner { value: id, parent: field, arm: None, fallback: Some(rhs) });
+                        return false;
+                    }
                     let fresh = match expr {
                         Expr::IfExpr { then_body, elifs, else_body, .. } => {
                             let mut all = self.iter_arm(a, then_body, out);
@@ -154,7 +222,7 @@ impl Checker<'_> {
                     };
                     if !fresh || !self.has_close(ty) { return false; }
                     out.truncate(mark);
-                    out.push(IterOwner { value: id, parent, arm });
+                    out.push(IterOwner { value: id, parent, arm, fallback: None });
                     return parent.is_none();
                 }
             };
@@ -316,6 +384,7 @@ impl Checker<'_> {
                     let mut iter = iter;
                     for source in sources {
                         let ty = self.expr_ty[source.value.0 as usize];
+                        if source.fallback.is_some() { self.expr_res.remove(&source.parent.unwrap_or(source.value)); }
                         bind_iter_owner(arena, &mut scope, source, ty, &mut iter);
                     }
                     scope.push(arena.stmt(Stmt::ForIter { idx_var, var, iter, filter, invs, body }, span));

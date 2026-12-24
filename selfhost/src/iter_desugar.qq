@@ -144,7 +144,69 @@ _source(sm *Sema,id,sid uint) uint uses alloc:
 
 // A computed owner must outlive the indexed loop and its bounds.
 // An arm acquires its source only on selection. Named sources stay borrowed.
-struct _Owner: value,parent,arm uint
+struct _Owner: value,parent,arm,fallback uint
+
+// An inner break must never be retargeted to the synthetic loop.
+_named_fallback(sm *Sema, ex Expr) uint:
+ ctx=sm.ctx; rhs=ex.b
+ if ex.kind==EK_CATCH:
+  if ex.c!=1: return NO
+  arm=ctx.carms[ex.b]
+  if arm.bind.len>0 || arm.b_n!=1: return NO
+  tail=ctx.stmts[ctx.ids[arm.b_s]]
+  if tail.kind!=SK_EXPR: return NO
+  rhs=tail.a
+ elif ex.kind!=EK_COALESCE || !sm.is_opt(sm.einfo[ex.a].ty): return NO
+ call=ctx.exprs[ex.a]
+ if ctx.exprs[rhs].kind!=EK_IDENT || call.kind!=EK_CALL || fstr.expr_may_exit(ctx,call.a): return NO
+ for i..call.ival:
+  if fstr.expr_may_exit(ctx,ctx.cargs[call.d+i].val): return NO
+ rhs
+
+// Failure breaks before the owner is assigned. The fallback stays borrowed.
+_bind_fallback(ctx *Ctx, source _Owner, name str) uses alloc:
+ id=source.value; ex=ctx.exprs[id]; fi=ex.file; ln=ex.line; col=ex.col
+ stop=add_s(ctx,Stmt{kind=SK_BREAK file=fi line=ln =col})
+ eb=ctx.ids.len; ctx.ids.push(stop)
+ if ex.kind==EK_CATCH:
+  branch=ctx.carms[ex.b]; branch.b_s=eb
+  ex.b=ctx.carms.len; ctx.carms.push(branch)
+ else:
+  v=add_e(ctx,Expr{kind=EK_IDENT file=fi line=ln =col s="$v"})
+  yield=add_s(ctx,Stmt{kind=SK_EXPR file=fi line=ln =col a=v})
+  th=ctx.ids.len; ctx.ids.push(yield)
+  iff=ctx.ifs.len
+  ctx.ifs.push(IfData{bind="$v" has_bind=true cond=ex.a th_s=th th_n=1 eb_s=eb eb_n=1})
+  ex=Expr{kind=EK_IF file=fi line=ln =col a=iff}
+ init=add_e(ctx,ex)
+ assign,owner=_bind(ctx,name,init,fi,ln,col)
+ flag=pool.join_u(&ctx.sp,"__acquired$",id)
+ no=add_e(ctx,Expr{kind=EK_BOOL file=fi line=ln =col})
+ setup,ready=_bind(ctx,flag,no,fi,ln,col)
+ yes=add_e(ctx,Expr{kind=EK_BOOL file=fi line=ln =col flag=true})
+ done,_=_bind(ctx,flag,yes,fi,ln,col)
+ // Both exits break so a by-value argument is consumed exactly once.
+ leave=add_s(ctx,Stmt{kind=SK_BREAK file=fi line=ln =col})
+ enter=add_e(ctx,Expr{kind=EK_BOOL file=fi line=ln =col flag=true})
+ body=ctx.ids.len; ctx.ids.push(assign); ctx.ids.push(done); ctx.ids.push(leave)
+ once=add_s(ctx,Stmt{kind=SK_WHILE file=fi line=ln =col a=enter b=body c=3})
+ tail=add_s(ctx,Stmt{kind=SK_EXPR file=fi line=ln =col a=ready})
+ bs=ctx.ids.len; ctx.ids.push(setup); ctx.ids.push(once); ctx.ids.push(tail)
+ ps=ctx.pats.len; ctx.pats.push(Pat{kind=PK_WILD})
+ arm=ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=bs b_n=3 line=ln =col})
+ z=add_e(ctx,Expr{kind=EK_INT file=fi line=ln =col ival=0})
+ cond=add_e(ctx,Expr{kind=EK_MATCH file=fi line=ln =col a=z b=arm c=1})
+ site=id; fallback=source.fallback
+ if source.parent!=NO:
+  site=source.parent; field=ctx.exprs[site]
+  field.a=owner; owner=add_e(ctx,field)
+  field.a=fallback; fallback=add_e(ctx,field)
+ chosen=add_s(ctx,Stmt{kind=SK_EXPR file=fi line=ln =col a=owner})
+ other=add_s(ctx,Stmt{kind=SK_EXPR file=fi line=ln =col a=fallback})
+ th=ctx.ids.len; ctx.ids.push(chosen); ctx.ids.push(other)
+ iff=ctx.ifs.len; ctx.ifs.push(IfData{=cond th_s=th th_n=1 eb_s=th+1 eb_n=1})
+ ctx.save_expr(site)
+ ctx.exprs[site]=Expr{kind=EK_IF file=fi line=ln =col a=iff}
 
 _arm_source(fc *chk.FnCtx, start,n uint, out *Vec<_Owner>) bool uses alloc mem io:
  if n==0: return false
@@ -165,6 +227,11 @@ _iter_sources(fc *chk.FnCtx, id,arm uint, out *Vec<_Owner>) bool uses alloc mem 
    field=ctx.exprs[ex.a]
    if field.kind!=EK_FIELD || !(field.s in "as_str","as_slice") || sm.vec_buf_elem(sm.einfo[field.a].ty)==NO: return false
    parent=ex.a; id=field.a; continue
+  rhs=_named_fallback(sm,ex)
+  if rhs!=NO && drop_plan.has_close(fc,ty):
+   if parent!=NO && sm.einfo[parent].rk!=RK_FIELD: parent=NO
+   out.push(_Owner{id parent NO rhs})
+   return false
   mark=out.len
   fresh=k in EK_CALL,EK_ARRAY,EK_STRUCT,EK_FSTR
   if k==EK_IF:
@@ -191,7 +258,7 @@ _iter_sources(fc *chk.FnCtx, id,arm uint, out *Vec<_Owner>) bool uses alloc mem 
    out.len=mark
   elif k==EK_TRY: fresh=ctx.exprs[ex.a].kind==EK_CALL
   if !fresh || !drop_plan.has_close(fc,ty): return false
-  out.len=mark; out.push(_Owner{id parent arm})
+  out.len=mark; out.push(_Owner{id parent arm NO})
   return parent==NO
  false
 
@@ -199,6 +266,13 @@ _bind_owner(sm *Sema, source _Owner, loop *Stmt) uint uses alloc:
  ctx=sm.ctx; id=source.value; ex=ctx.exprs[id]
  fi=ex.file; ln=ex.line; col=ex.col
  name=pool.join_u(&ctx.sp,"__source$iter",id)
+ if source.fallback!=NO:
+  _bind_fallback(ctx,source,name)
+  site=if source.parent!=NO: source.parent else: id
+  sm.einfo[site]=ExprInfo{ty=sm.einfo[site].ty iface_impl=NO}
+  tn=pool.join_u(&ctx.sp,"__rf$",sm.einfo[id].ty)
+  te=add_te(ctx,TyExpr{kind=TE_NAMED s=tn})
+  return add_s(ctx,Stmt{kind=SK_DECL file=fi line=ln =col s=name a=te b=NO})
  init,read=_bind(ctx,name,id,fi,ln,col)
  if source.parent!=NO:
   p=source.parent; ctx.save_expr(p)

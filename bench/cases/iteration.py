@@ -152,6 +152,10 @@ batch(n uint) Batch uses alloc state { mark(1); Batch{str.repeat("ab",n)} }
 build(ok bool) Batch!bad uses alloc state:
  ok else fail bad
  batch(1)
+maybe(ok bool, text str.Buf) ?Batch uses alloc state:
+ if !ok: return none
+ mark(1)
+ Batch{text}
 bad()!bad: fail bad
 visit(ok bool)!bad uses alloc state:
  for b in build(ok)?.text:
@@ -183,6 +187,12 @@ main() uses alloc state panic:
  for i..2:
   for b in (if i==0: batch(1).text else: named.text): assert(b=='a'||b=='b')
   assert(named.text.len==2 && trace==19)
+ trace=0
+ for i..2:
+  for _ in (build(i==1) !bad: named).text: break
+  text=str.buf_from("ab")
+  for _ in (maybe(i==1,text) ?? named).text: break
+  assert(trace==i*1919 && named.text.len==2)
  v=numbers()
  total=0
  for i..2:
@@ -200,6 +210,36 @@ main() uses state:
  f(2)
  assert(trace==123&&count==3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+]
+
+_CHOICES = """import std/str
+struct Group: left,right,other str.Buf
+group() Group uses alloc: Group{str.buf_new(),str.buf_new(),str.buf_new()}
+load(ok bool) Group!bad uses alloc:
+ ok else fail bad
+ group()
+maybe(ok bool) ?Group uses alloc:
+ if ok: return group()
+ none
+f(ok bool) uses alloc:
+ a=group()
+ b=group()
+ """
+
+CASES += [
+    *[_check("choice_" + name, _CHOICES + f"for _ in ({source}): a.left.push(\"x\")", "err:E130")
+      for name, source in (
+          ("fields", "if ok: a.left else: a.right"),
+          ("match", "match ok { true: b.right; false: a.left }"),
+          ("projected", "(if ok: a else: b).left"),
+          ("fallback", "(load(ok) !bad: a).left"),
+          ("optional", "(maybe(ok) ?? a).left"),
+          ("mixed", "if ok: group().left else: a.left"),
+          ("slice", "(if ok: b.left else: a.left)[..]"),
+      )],
+    _check("choice_siblings", _CHOICES + """for _ in (if a.other.len==0: a.left else: a.right): a.other.push("x")
+ for _ in (if ok: a else: b).left: a.right.push("y")
+ a.left.push("done")""", "pass"),
 ]
 
 _COPY = """import std/vec

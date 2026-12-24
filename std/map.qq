@@ -50,10 +50,9 @@ StrMap.reserve(extra uint) uses alloc:
 StrMap._rehash() uses alloc mem:
  if cap==0: _grow(16)
  elif len==0 { memzero(ctrl as *byte,cap); fill=0 }
- else: _grow(if len*2<cap: cap else: cap*2)
+ else: _grow(if len<cap-(cap>>2): cap else: cap*2)
 StrMap._slot(key str) uint uses alloc mem:
- kp=key.ptr; kl=key.len
- if fill>=cap-(cap>>3): _rehash()
+ kp=key.ptr; kl=key.len; if cap==0: _grow(16)
  h=if keyed: sip13_raw(seed,k1,kp,kl) else: hash_bytes(kp,kl,seed)
  gmask=(cap>>3)-1; c=ctrl; e=ents as *uint; tag=0x80|(h>>57); tpat=tag*SWAR_ONES; g=h&gmask; ft=U64_MAX
  while true:
@@ -64,6 +63,7 @@ StrMap._slot(key str) uint uses alloc mem:
    em&=em-1
   em=swar_empty(w)
   if em!=0:
+   if ft==U64_MAX&&fill>=cap-(cap>>3) { _rehash(); return _slot(key) }
    idx=if ft!=U64_MAX: reuse_tomb(c,ft,tag) else { sh=ctz(em)&56; c[g]=w|(tag<<sh); fill++; (g<<3)+(sh>>3) }
    nb=idx<<2; ents[idx].key=key; e[nb+3]=h; len++; return (idx<<1)|1
   if ft==U64_MAX&&((~w)&SWAR_HIGH)!=0: ft=g
@@ -187,9 +187,9 @@ U64Map.reserve(extra uint) uses alloc:
 U64Map._rehash() uses alloc mem:
  if cap==0: _grow(16)
  elif len==0 { memzero(ctrl as *byte,cap); fill=0 }
- else: _grow(if len*2<cap: cap else: cap*2)
+ else: _grow(if len<cap-(cap>>2): cap else: cap*2)
 U64Map._set_slow(key,val uint) uses alloc mem:
- if fill>=cap-(cap>>2): _rehash()
+ if cap==0: _grow(16)
  h=wymix1(key^seed); if keyed: h=wymix2(h^k1)
  gmask=(cap>>3)-1; c=ctrl; p=kv; tag=0x80|(h>>57); tpat=tag*SWAR_ONES; g=h&gmask; ft=U64_MAX
  while true:
@@ -200,6 +200,7 @@ U64Map._set_slow(key,val uint) uses alloc mem:
    em&=em-1
   em=swar_empty(w)
   if em!=0:
+   if ft==U64_MAX&&fill>=cap-(cap>>2) { _rehash(); _set_slow(key,val); return }
    idx=if ft!=U64_MAX: reuse_tomb(c,ft,tag) else { sh=ctz(em)&56; c[g]=w|(tag<<sh); fill++; (g<<3)+(sh>>3) }
    nb=idx<<1; p[nb]=key; p[nb+1]=val; len++; return
   if ft==U64_MAX&&((~w)&SWAR_HIGH)!=0: ft=g
@@ -262,10 +263,8 @@ U64Map.close() uses alloc: if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *ui
 
 /// Generic SwissTable hash map for `str`, integer, `bool`, or plain-enum keys and any value type `V`.
 struct Map<K,V>:
- ctrl *uint
- slots *map_iter.Slot<K,V>
- len,cap,fill,seed,k1 uint
- keyed bool
+ ctrl *uint, slots *map_iter.Slot<K,V>
+ len,cap,fill,seed,k1 uint, keyed bool
 /// Creates an empty generic `Map<K, V>` using OS-seeded keyed hashing.
 new<K,V>() Map<K,V>: new_keyed<K,V>(sys_hash_seed(),sys_hash_seed())
 /// Creates an empty generic `Map<K, V>` using deterministic unkeyed wyhash for trusted keys.
@@ -310,7 +309,7 @@ Map<K,V>.reserve(extra uint) uses alloc:
 Map<K,V>._rehash() uses alloc mem:
  if cap==0: _grow(16)
  elif len==0 { memzero(ctrl as *byte,cap); fill=0 }
- else: _grow(if len*2<cap: cap else: cap*2)
+ else: _grow(if len<cap-(cap>>2): cap else: cap*2)
 Map<K,V>._find(key K) uint:
  if len==0: return U64_MAX
  c=ctrl; sl=slots; gmask=(cap>>3)-1
@@ -326,7 +325,7 @@ Map<K,V>._find(key K) uint:
   g=(g+1)&gmask
 
 Map<K,V>._insert_idx(key K) uint uses alloc mem:
- if fill>=cap-(cap>>3): _rehash()
+ if cap==0: _grow(16)
  h=if K.kind=="str" { if keyed: sip13_raw(seed,k1,key.ptr,key.len) else: hash_bytes(key.ptr,key.len,seed) } else: scalar_hash<K>(key,seed,k1,keyed)
  gmask=(cap>>3)-1; c=ctrl; sl=slots; tag=0x80|(h>>57); tpat=tag*SWAR_ONES; g=h&gmask; ft=U64_MAX
  while true:
@@ -337,6 +336,7 @@ Map<K,V>._insert_idx(key K) uint uses alloc mem:
    em&=em-1
   emp=swar_empty(w)
   if emp!=0:
+   if ft==U64_MAX&&fill>=cap-(cap>>3) { _rehash(); return _insert_idx(key) }
    idx=if ft!=U64_MAX: reuse_tomb(c,ft,tag) else { sh=ctz(emp)&56; c[g]=w|(tag<<sh); fill++; (g<<3)+(sh>>3) }
    store((sl+idx*map_iter.Slot<K,V>.size).key.as_ptr(),key); len++; return (idx<<1)|1
   if ft==U64_MAX&&((~w)&SWAR_HIGH)!=0: ft=g

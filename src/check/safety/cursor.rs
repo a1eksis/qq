@@ -103,6 +103,7 @@ impl Checker<'_> {
             || (sm == Some("map_iter") && fnm == "next" && (si.name == "StrMapIter" || si.generic_origin.as_ref().is_some_and(|o| matches!(o.1.as_str(), "MapIter" | "MapRefIter" | "MapIntoIter"))))
             || (sm == Some("str") && fnm == "next" && matches!(si.name.as_str(), "Lines" | "SplitByte" | "Split"))
             || (sm == Some("json") && fnm == "next" && matches!(si.name.as_str(), "ObjIter" | "ArrIter"))
+            || (sm == Some("cli") && fnm == "next" && si.name == "Values")
             || (sm == Some("fs") && fnm == "next" && matches!(si.name.as_str(), "DirIter" | "LinesIter"))
             || (sm == Some("bytes") && matches!(fnm, "take" | "take_str") && si.name == "Reader")
     }

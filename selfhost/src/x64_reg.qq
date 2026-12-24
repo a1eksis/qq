@@ -208,14 +208,19 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
    if sp_it == NO: _scan_e(g, sc, sa, depth)
    sc.pt++; lp_s = sc.pt
    if sp_it != NO { _touch(g, sc, g.sp_ptr[sp_it], wi); _touch(g, sc, g.sp_len[sp_it], wi) }
-   if st.flag: _rec(g, sc, si.var2_id, T_U64, wi * 2)
+   // Element -> implicit index -> slice parameter. Virtual IDs start after the real locals.
+   idx = if st.flag: si.var2_id else: NO
+   if !st.flag && sp_it != NO && g.release && !sc.in_defer:
+    idx = g.loc_ty.len; g.iter_idx.grow_fill(idx + 1, NO)
+    g.iter_idx[si.var_id] = idx; g.iter_idx[idx] = sp_it
+   if idx != NO: _rec(g, sc, idx, T_U64, if st.flag: wi * 2 else: 2)
    _rec(g, sc, si.var_id, si.var_ty, wi)
    sc.pt++
    if sb != NO: _scan_e(g, sc, sb, depth + 1)
    if !g.release { for q..st.f: _scan_e(g, sc, sm.ctx.ids[st.e + q], depth + 1) }
    _scan_stmts(g, sc, sc_, sd, depth + 1)
    sc.pt++
-   if st.flag: _touch(g, sc, si.var2_id, 0)
+   if idx != NO: _touch(g, sc, idx, 0)
    if sp_it != NO { _touch(g, sc, g.sp_ptr[sp_it], 0); _touch(g, sc, g.sp_len[sp_it], 0) }
    _touch(g, sc, si.var_id, 0); _ext_loop(g, sc, lp_s, sc.pt)
   elif k == SK_MATCH: _scan_match(g, sc, sa, sb, sc_, depth)
@@ -260,6 +265,8 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
  pinned = 0; used_all = 0
  for ci..g.loc_off.len:
   best = g.loc_off[ci]
+  if best >= f.nlocals && best < g.iter_idx.len && g.iter_idx[best] != NO:
+   p = g.iter_idx[best]; if !x64_sroa.is_sp_param(g, p) || (g.loc_reg[g.sp_ptr[p]] == 0 && g.loc_reg[g.sp_len[p]] == 0): continue
   bs, be, used = reg_alloc.conflicts(g, sc, best, pinned)
   no_call = is_lf || (!sc.has_cl && !reg_alloc.crosses(&g.sc_cpts, bs, be)); pref = NO; got = 0
   if no_call:
@@ -288,7 +295,7 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
 
 plan_fn(g *XGen, fid uint) uses alloc mem:
  f = g.sm.fns[fid]
- g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
+ g.loc_ty.clear(); g.loc_off.clear(); g.iter_idx.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
  g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.hc_n = 0; g.is_lf = false; g.uses_r89 = false; g.has_frame_temp = false
  sc = _scan_new(g, f.nlocals, true)
  if !is_scalar(g.sm, f.ret): _r89_pt(g, &sc)
@@ -312,6 +319,8 @@ plan_fn(g *XGen, fid uint) uses alloc mem:
   if g.loc_nopin[i] == 0 && (!is_scalar(g.sm, ty) || g.sm.ty_size(ty) == 0 || g.sm.ty_size(ty) > 8): g.loc_nopin[i] = 3
  _color_fn(g, &f, &sc, !is_scalar(g.sm, f.ret) && f.ret != T_VOID)
  x64_sroa.finalize_sroa_post(g, f.par_n)
+ // Spilled indices reuse the loop temporary.
+ for i in f.nlocals..g.iter_idx.len { if g.iter_idx[i] != NO: g.loc_nopin[i] = 2 }
 
 // --- Fast operand queries (no-op casts, pinned regs, simple scalar emission into `rd` using only `rd`/`R10`) ---
 is_noop_cast(sm *Sema, fr, to uint) bool:

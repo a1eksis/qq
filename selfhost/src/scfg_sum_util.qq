@@ -45,10 +45,11 @@ struct ScfgSum:
  intra_edges Vec<ScfgIntraEdge>
  fnptr_tys Vec<uint>
  fnptr_sums Vec<ScfgFnSum>
+ fnptr_stores Vec<ScfgStoreEdge>
 
 ScfgSum.close() uses alloc:
  fns.close(); iface_sums.close(); iface_has.close(); iface_stores.close(); stores.close()
- store_s.close(); store_n.close(); intra_edges.close(); fnptr_tys.close(); fnptr_sums.close()
+ store_s.close(); store_n.close(); intra_edges.close(); fnptr_tys.close(); fnptr_sums.close(); fnptr_stores.close()
 
 pkg struct PathBuf:
  fields uint[6]
@@ -148,9 +149,7 @@ iface_summary(sm *Sema, sum const *ScfgSum, iid, midx uint) ScfgFnSum:
  if iid>=sm.ifaces.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  idx=sm.ifaces[iid].im_s + midx
  if idx>=sum.iface_sums.len || sum.iface_has[idx]==0:
-  m_eff=if idx<sm.imethods.len: sm.imethods[idx].eff else: EFF_STATE
-  gp=if (m_eff & (EFF_MEM | EFF_STATE))!=0: ~0 else: 0
-  return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gp}
+  return _unknown_iface_summary(sm, idx)
  sum.iface_sums[idx]
 
 /// Unwrap `EK_GENERIC_REF` on a call's callee expression so `x.m<T>()` exposes `EK_FIELD`.
@@ -244,7 +243,7 @@ call_summary(sm *Sema, sum const *ScfgSum, call_eid uint) ScfgFnSum:
   if bid==BI_LOAD || bid==BI_CAST: return ScfgFnSum{ret_b=2}
   return ScfgFnSum{}
  if cei.rk==RK_ENUM_VAL: return ScfgFnSum{ret_b=~0}
- if cei.rk==RK_EXTERN: return ScfgFnSum{}
+ if cei.rk==RK_EXTERN: return _unknown_extern_summary(sm, cei.r1)
  if cei.ty!=NO && cei.ty<sm.tys.len:
   if sm.tys[cei.ty].kind==K_FNPTR: return fnptr_summary(sm, sum, cei.ty)
   if sm.tys[cei.ty].kind==K_CLOSURE:
@@ -269,17 +268,53 @@ pkg rebuild_store_index(sum *ScfgSum, nf uint) uses alloc:
  sum.stores.clear()
  for i..cur: sum.stores.push(sorted[i])
 
-_unknown_fnptr_summary(sm *Sema, t Ty) ScfgFnSum uses alloc:
- out=ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0}
+_ty_ext_mut(sm *Sema, ty uint) bool:
+ ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.EXTERNAL)!=0
+
+_is_const_read_only_param(sm *Sema, pt uint) bool:
+ if pt==NO || pt>=sm.tys.len: return false
+ pt_t=sm.tys[pt]
+ if !(pt_t.kind in K_PTR,K_SLICE) || !pt_t.flag: return false
+ !_ty_ext_mut(sm, pt) && !_ty_ext_mut(sm, pt_t.a)
+
+_unknown_fnptr_summary(sm *Sema, t Ty) ScfgFnSum:
+ ovf=t.b>=63
+ out=ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 ret_all=ovf glob_all=ovf}
  lim=if t.b<63: t.b else: 63
  for i..lim:
   if i==62 && t.b>63: break
-  pt=sm.tids[t.a+i]
-  if pt>=sm.tys.len: continue
-  pt_t=sm.tys[pt]
-  if (pt_t.kind in K_PTR,K_SLICE) && pt_t.flag:
-   if !safety_arena.has_ext_mut_ptr0(sm, pt) && !safety_arena.has_ext_mut_ptr0(sm, pt_t.a):
-    out.mut_p&=~(1 << (i + 1))
+  if _is_const_read_only_param(sm, sm.tids[t.a+i]): out.mut_p&=~(1 << (i + 1))
+ out
+
+_unknown_iface_summary(sm *Sema, idx uint) ScfgFnSum:
+ if idx>=sm.imethods.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+ m=sm.imethods[idx]
+ gp=if (m.eff & (EFF_MEM | EFF_STATE))!=0: ~0 else: 0
+ ovf=m.par_n>=63
+ out=ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gp ret_all=ovf glob_all=ovf && gp!=0}
+ lim=if m.par_n<63: m.par_n else: 63
+ for i..lim:
+  if i==62 && m.par_n>63: break
+  if _is_const_read_only_param(sm, sm.fparams[m.par_s+i].ty): out.mut_p&=~(1 << (i + 1))
+ out
+
+_unknown_extern_summary(sm *Sema, xid uint) ScfgFnSum:
+ if xid>=sm.externs.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+ exf=sm.externs[xid]
+ out=ScfgFnSum{glob_mut=~0}
+ ret_view=is_view_ty(sm, exf.ret)
+ for i..exf.par_n:
+  pt=sm.tids[exf.par_s+i]
+  slot=if i+1<63: i+1 else: 63
+  bit=1 << slot
+  ext_mut=_ty_ext_mut(sm, pt)
+  if !_is_const_read_only_param(sm, pt) && ext_mut: out.mut_p|=bit
+  if is_view_ty(sm, pt) || ext_mut:
+   if ret_view:
+    out.ret_b|=bit
+    if i>=62: out.ret_all=true
+   out.glob_p|=bit
+   if i>=62: out.glob_all=true
  out
 
 pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, fnvals const *Vec<uint>) bool uses alloc:
@@ -288,12 +323,20 @@ pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, fnvals const *Vec<uint>) bool uses
   ty=sum.fnptr_tys[i]; t=sm.tys[ty]; out=ScfgFnSum{}; found=false
   for j..fnvals.len:
    fid=fnvals[j]; f=sm.fns[fid]
-   if f.recv!=NO || f.par_n!=t.b || f.ret!=t.c: continue
+   if f.fallible || f.err_n>0 || f.recv!=NO || f.par_n!=t.b || f.ret!=t.c: continue
    ok_p=true
    for pi..t.b:
     if !closure.fn_param_accepts(sm, sm.fparams[f.par_s+pi].ty, sm.tids[t.a+pi]) { ok_p=false; break }
    if !ok_p: continue
    found=true; _=merge_fn_sum(&out, sum.fns[fid])
+   if fid<sum.store_n.len && sum.store_n[fid]>0:
+    ss=sum.store_s[fid]; sn=sum.store_n[fid]
+    for si in ss..ss+sn:
+     se=sum.stores[si]; dup=false
+     for k..sum.fnptr_stores.len:
+      fe=sum.fnptr_stores[k]
+      if fe.fid==ty && fe.dst_slot==se.dst_slot && fe.src_slot==se.src_slot && fe.dst_path==se.dst_path && fe.src_path==se.src_path && fe.borrow_src==se.borrow_src && fe.arena_src==se.arena_src { dup=true; break }
+     if !dup { sum.fnptr_stores.push(ScfgStoreEdge{fid=ty dst_slot=se.dst_slot src_slot=se.src_slot dst_path=se.dst_path src_path=se.src_path borrow_src=se.borrow_src arena_src=se.arena_src}); chg=true }
   if !found: out=_unknown_fnptr_summary(sm, t)
   if merge_fn_sum(&sum.fnptr_sums[i], out): chg=true
  chg

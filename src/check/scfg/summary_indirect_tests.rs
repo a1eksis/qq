@@ -85,7 +85,8 @@ fn unknown_const_callback_slots_preserve_overflow_aliasing() {
         let mut expected = u64::MAX;
         for slot in 1..=len.min(if len > 63 { 62 } else { 63 }) { expected &= !(1 << slot); }
         assert_eq!(out.mut_p, expected, "{len}");
-        assert_eq!(FnSummary { mut_p: u64::MAX, ..out }, FnSummary { glob_mut: 0, ..top() });
+        let overflow = len >= 63;
+        assert_eq!(FnSummary { mut_p: u64::MAX, ..out }, FnSummary { glob_mut: 0, ret_all: overflow, glob_all: overflow, ..top() });
     }
 }
 
@@ -136,4 +137,57 @@ fn cached_leaf_scans_preserve_late_cleanup_mutations() {
     for fid in [finish, helper, cleanup] {
         assert_ne!(sum.fns[fid.0 as usize].glob_mut, 0, "{}", c.fns[fid.0 as usize].name);
     }
+}
+
+#[test]
+fn unknown_extern_and_open_iface_summaries_enforce_tier1_bounds() {
+    let (c, sm) = checked(concat!(
+        "import std/str\nimport std/cell\n",
+        "extern \"c_mut\" c_mut(p *str.Buf) uses mem\n",
+        "extern \"c_peek\" c_peek(p const *str.Buf) uint uses mem\n",
+        "extern \"c_view\" c_view(p const *str.Buf) str uses mem\n",
+        "extern \"c_cell\" c_cell(p const *cell.Cell<uint>) uses mem\n",
+        "iface OpenRead:\n peek(p const *str.Buf) uint\n",
+        "use_ext(b *str.Buf, cc const *cell.Cell<uint>, r OpenRead) uint uses mem {\n",
+        " c_mut(b); _=c_peek(b); v=c_view(b); c_cell(cc); r.peek(b) + v.len\n",
+        "}\n",
+    ));
+    let sum = build_summaries(&c, &sm, &super::super::Facts::new(&c));
+    let ext = |name: &str| unknown_extern_summary(&c, c.externs.iter().find(|e| e.name == name).unwrap().id);
+    assert_ne!(ext("c_mut").mut_p & 2, 0);
+    assert_eq!(ext("c_mut").ret_b, 0);
+    assert_ne!(ext("c_mut").glob_p & 2, 0);
+    assert_eq!(ext("c_mut").glob_mut, u64::MAX);
+    assert_eq!(ext("c_peek").mut_p & 2, 0);
+    assert_eq!(ext("c_peek").ret_b, 0);
+    assert_ne!(ext("c_view").ret_b & 2, 0);
+    assert_eq!(ext("c_view").mut_p & 2, 0);
+    assert_ne!(ext("c_cell").mut_p & 2, 0);
+    let iid = c.types.ifaces.iter().position(|i| i.name == "OpenRead").unwrap();
+    let iface_sum = unknown_iface_summary(&c, iid, 0);
+    assert_eq!(iface_sum.mut_p & 2, 0);
+    assert_ne!(iface_sum.mut_p & 1, 0);
+    assert_eq!(iface_sum.glob_p, 0);
+    assert!(!sum.iface_has[iid][0]);
+}
+
+#[test]
+fn multi_target_fnptr_joins_store_edges() {
+    let (c, sm) = checked(concat!(
+        "import std/str\nstruct Slot: text str\n",
+        "noop(d *Slot, v str): _=v.len\n",
+        "save(d *Slot, v str): d.text=v\n",
+        "run(flag bool) uint uses alloc {\n",
+        " s=Slot{\"a\"}; use b=str.buf_from(\"hello\")\n",
+        " cb fn(*Slot, str)=noop; if flag: cb=save\n",
+        " cb(&s, b.as_str()); b.push(\"x\"); s.text.len\n",
+        "}\n",
+    ));
+    let facts = super::super::Facts::new(&c);
+    let sum = build_summaries(&c, &sm, &facts);
+    let f = c.fns.iter().find(|f| f.name == "run").unwrap();
+    let body = &c.fn_bodies.iter().find(|(fid, ..)| *fid == f.id).unwrap().4;
+    let cfg = super::super::lower_fn(&c, &sm, &facts, f, body);
+    let diags = super::super::solve::solve_cfg(&c, &cfg, &sum, &facts).diags;
+    assert!(diags.iter().any(|d| d.kind == super::super::solve::DIAG_VIEW_MUT), "{diags:?}");
 }

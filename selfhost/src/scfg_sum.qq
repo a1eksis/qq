@@ -175,7 +175,8 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
     ret0=anchor_receiver(w, ce.a, ret0, is_p)
   out=sum_join(out, ret0)
  if (cs.ret_a & 1)!=0: out.a|=rm
- has_es=(efid!=NO && efid<w.sum.store_n.len && w.sum.store_n[efid]>0) || (cei0.rk==RK_IFACE_CALL && cei0.r1<sm.ifaces.len)
+ is_fp_call=efid==NO && cei0.rk!=RK_IFACE_CALL && cei0.ty!=NO && cei0.ty<sm.tys.len && sm.tys[cei0.ty].kind==K_FNPTR
+ has_es=(efid!=NO && efid<w.sum.store_n.len && w.sum.store_n[efid]>0) || (cei0.rk==RK_IFACE_CALL && cei0.r1<sm.ifaces.len) || is_fp_call
  use act_sl=vec.new<uint>(); use act_m=vec.new<SumMask>(); use act_g=vec.new<uint>(); use act_e=vec.new<uint>()
  for i..ex.ival:
   av=sm.ctx.cargs[ex.d+i].val
@@ -215,6 +216,9 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    idx=sm.ifaces[cei0.r1].im_s + cei0.r2
    for si..w.sum.iface_stores.len:
     if w.sum.iface_stores[si].fid==idx: edges.push(w.sum.iface_stores[si])
+  elif is_fp_call:
+   for si..w.sum.fnptr_stores.len:
+    if w.sum.fnptr_stores[si].fid==cei0.ty: edges.push(w.sum.fnptr_stores[si])
   for ei..edges.len:
    e=edges[ei]
    dm=SumMask{}; dg=0; de=NO
@@ -340,7 +344,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
 /// Build closed-world monotone interprocedural summaries for all functions and interfaces.
 build_summaries(sm *Sema) ScfgSum uses alloc mem:
  nf=sm.fns.len; nim=sm.imethods.len
- sum=ScfgSum{fns=vec.with_cap<ScfgFnSum>(nf) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>()}
+ sum=ScfgSum{fns=vec.with_cap<ScfgFnSum>(nf) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>() fnptr_stores=vec.new<ScfgStoreEdge>()}
  for fid..nf:
   f=sm.fns[fid]
   is_ar=f.has_arena_trust || (f.recv!=NO && f.recv<sm.structs.len && ((sm.structs[f.recv].name=="Pool" && sm.structs[f.recv].module<sm.ctx.mods.len && sm.ctx.mods[sm.structs[f.recv].module].name=="pool") || (sm.structs[f.recv].name=="Arena" && safety_util.std_short_name(sm.ctx, sm.structs[f.recv].module)=="mem")))

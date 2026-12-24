@@ -61,6 +61,7 @@ pub(crate) struct Summary {
     // Calls propagate the sorted store prefix completed in the previous round.
     pub(super) indexed_stores: usize,
     fnptr: Vec<FnSummary>,
+    fnptr_stores: Vec<Vec<StoreEdge>>,
 }
 
 fn merge(dst: &mut FnSummary, src: FnSummary) -> bool {
@@ -164,7 +165,14 @@ pub(super) fn closes_value(c: &Checked, eid: u32) -> bool {
 }
 
 pub(crate) fn call_store_edges<'a>(c: &Checked, sum: &'a Summary, eid: u32) -> &'a [StoreEdge] {
-    let Some((fid, iid, mid)) = call_target(c, eid) else { return &[] };
+    let Some((fid, iid, mid)) = call_target(c, eid) else {
+        if eid == SC_NO { return &[]; }
+        let Expr::Call { callee, .. } = c.program.arena.get_expr(crate::ast::ExprId(eid)).0 else { return &[] };
+        if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::FnPtr { .. })) {
+            return sum.fnptr_stores.get(c.ty_of(*callee).0 as usize).map_or(&[], Vec::as_slice);
+        }
+        return &[];
+    };
     if fid != u32::MAX {
         let stores = &sum.stores[..sum.indexed_stores];
         let start = stores.partition_point(|e| e.fid < fid);
@@ -193,7 +201,7 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd | RuntimeFn::PreadFd | RuntimeFn::Stat))) => FnSummary { mut_p: 4, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PollFds))) => FnSummary { mut_p: 8, ..FnSummary::default() },
             Some(ExprRes::EnumVal(..) | ExprRes::EnumConstruct(..)) => FnSummary { ret_b: u64::MAX, ..FnSummary::default() },
-            Some(ExprRes::ExternFn(..)) => FnSummary::default(),
+            Some(ExprRes::ExternFn(xid)) => unknown_extern_summary(c, *xid),
             _ if c.expr_ty.get(callee).is_some_and(|t| matches!(c.types.get(*t), Ty::FnPtr { .. })) => {
                 sum.fnptr.get(c.ty_of(*callee).0 as usize).copied().unwrap_or_else(top)
             }
@@ -209,24 +217,66 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
     if sum.iface_has.get(iid).and_then(|row| row.get(mid)).copied().unwrap_or(false) {
         return sum.iface[iid][mid];
     }
-    let effect = c.types.ifaces.get(iid).and_then(|i| i.methods.get(mid)).map_or(Effects::STATE.0, |m| m.effects.0);
-    let gp = if effect & (Effects::MEM.0 | Effects::STATE.0) != 0 { u64::MAX } else { 0 };
-    FnSummary { ret_b: u64::MAX, mut_p: u64::MAX, glob_p: gp, glob_mut: gp, ..FnSummary::default() }
+    unknown_iface_summary(c, iid, mid)
 }
 
 fn top() -> FnSummary {
     FnSummary { ret_b: u64::MAX, mut_p: u64::MAX, glob_p: u64::MAX, glob_mut: u64::MAX, ..FnSummary::default() }
 }
 
-fn unknown_fnptr_summary(c: &Checked, params: &[TyId]) -> FnSummary {
-    let mut out = FnSummary { glob_mut: 0, ..top() };
+fn is_const_read_only_param(c: &Checked, ty: TyId) -> bool {
+    let (Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner }) = *c.types.get(ty) else { return false };
+    let external_mut = |t| super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, t, &mut Vec::new());
+    // Keep embedded Cells and external mutable handles conservative.
+    !external_mut(ty) && !external_mut(inner)
+}
+
+fn clear_const_mut_params(c: &Checked, params: &[TyId], out: &mut FnSummary) {
     for (i, &ty) in params.iter().take(63).enumerate() {
         // Slot 63 also represents every later argument.
         if i == 62 && params.len() > 63 { break; }
-        let (Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner }) = *c.types.get(ty) else { continue };
-        let external_mut = |t| super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, t, &mut Vec::new());
-        // Keep embedded Cells and external mutable handles conservative.
-        if !external_mut(ty) && !external_mut(inner) { out.mut_p &= !(1 << (i + 1)); }
+        if is_const_read_only_param(c, ty) { out.mut_p &= !(1 << (i + 1)); }
+    }
+}
+
+fn unknown_fnptr_summary(c: &Checked, params: &[TyId]) -> FnSummary {
+    let overflow = params.len() >= 63;
+    let mut out = FnSummary { glob_mut: 0, ret_all: overflow, glob_all: overflow, ..top() };
+    clear_const_mut_params(c, params, &mut out);
+    out
+}
+
+fn unknown_iface_summary(c: &Checked, iid: usize, mid: usize) -> FnSummary {
+    let method = c.types.ifaces.get(iid).and_then(|i| i.methods.get(mid));
+    let effect = method.map_or(Effects::STATE.0, |m| m.effects.0);
+    let gp = if effect & (Effects::MEM.0 | Effects::STATE.0) != 0 { u64::MAX } else { 0 };
+    let params: Vec<TyId> = method.map_or_else(Vec::new, |m| m.params.iter().map(|p| p.1).collect());
+    let overflow = params.len() >= 63;
+    let mut out = FnSummary {
+        ret_b: u64::MAX, mut_p: u64::MAX, glob_p: gp, glob_mut: gp,
+        ret_all: overflow, glob_all: overflow && gp != 0, ..FnSummary::default()
+    };
+    clear_const_mut_params(c, &params, &mut out);
+    out
+}
+
+fn unknown_extern_summary(c: &Checked, xid: crate::types::ExternId) -> FnSummary {
+    let Some(ex) = c.externs.get(xid.0 as usize) else { return top() };
+    let mut out = FnSummary { glob_mut: u64::MAX, ..FnSummary::default() };
+    let ret_view = super::super::safety_util::is_escape_ty(&c.types, ex.ret, &mut Vec::new());
+    for (i, &(_, ty)) in ex.params.iter().enumerate() {
+        let bit = 1u64 << (i + 1).min(63);
+        let ext_mut = super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, ty, &mut Vec::new());
+        if !is_const_read_only_param(c, ty) && ext_mut { out.mut_p |= bit; }
+        let esc = super::super::safety_util::is_escape_ty(&c.types, ty, &mut Vec::new()) || ext_mut;
+        if esc {
+            if ret_view {
+                out.ret_b |= bit;
+                if i >= 62 { out.ret_all = true; }
+            }
+            out.glob_p |= bit;
+            if i >= 62 { out.glob_all = true; }
+        }
     }
     out
 }
@@ -276,10 +326,20 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
         let mut found = false;
         for fid in fnvals {
             let f = &c.fns[fid.0 as usize];
-            if f.recv.is_some() || f.recv_enum.is_some() || f.params.len() != params.len() || f.ret != *ret
+            if f.fallible || !f.errs.is_empty() || f.recv.is_some() || f.recv_enum.is_some()
+                || f.params.len() != params.len() || f.ret != *ret
                 || !f.params.iter().zip(params).all(|(p, ty)| c.types.fn_param_accepts(p.1, *ty)) { continue; }
             found = true;
             merge(&mut out, sum.fns[fid.0 as usize]);
+            let start = sum.stores.partition_point(|e| e.fid < fid.0);
+            let end = sum.stores.partition_point(|e| e.fid <= fid.0);
+            for edge in &sum.stores[start..end] {
+                let edge = StoreEdge { fid: 0, ..*edge };
+                if !sum.fnptr_stores[ti].contains(&edge) {
+                    sum.fnptr_stores[ti].push(edge);
+                    changed = true;
+                }
+            }
         }
         if !found { out = unknown_fnptr_summary(c, params); }
         changed |= merge(&mut sum.fnptr[ti], out);
@@ -308,7 +368,9 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         iface: c.types.ifaces.iter().map(|i| vec![FnSummary::default(); i.methods.len()]).collect(),
         iface_has: c.types.ifaces.iter().map(|i| vec![false; i.methods.len()]).collect(),
         iface_stores: c.types.ifaces.iter().map(|i| vec![Vec::new(); i.methods.len()]).collect(),
-        stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0, fnptr: vec![FnSummary::default(); c.types.tys.len()],
+        stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0,
+        fnptr: vec![FnSummary::default(); c.types.tys.len()],
+        fnptr_stores: vec![Vec::new(); c.types.tys.len()],
     };
     let impls = interface_impls(c);
     for (iid, fids) in &impls {

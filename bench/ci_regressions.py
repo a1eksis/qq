@@ -86,6 +86,9 @@ def main() -> int:
             "test_pkg_verify_security": sh,
             "test_pkg_audit_completeness": sh,
             "test_lsp_incremental": sh,
+            "test_roots": [*sh, "--stage0", qqc],
+            "test_stdin_link": sh,
+            "lsp_refs_workspace": sh,
             "test_return_cleanup": both,
             "test_dx_queries": sh,
             "test_fs_at_setgid": [*sh, "--qqc", qqc],
@@ -211,6 +214,7 @@ def main() -> int:
         failures = 0
         with ThreadPoolExecutor(4) as pool:
             heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz", "fuzz_soundness",
+                           "test_roots", "test_stdin_link", "lsp_refs_workspace",
                            "verify_marks", "fuzz_wave2b_proto", "test_process_capture",
                            "test_fs_traversal", "test_fs_exec_modes", "test_kv_recovery", "crypto_oracle",
                            "test_pkg_audit_completeness", "test_scfg_projection_loans", "test_lsp_incremental",

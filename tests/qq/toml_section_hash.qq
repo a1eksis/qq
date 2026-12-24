@@ -1,0 +1,28 @@
+import std/str
+import std/toml
+
+test "TOML index preserves long shared sections and alternating dotted parents":
+ name=str.repeat("s",4096);src=str.buf_new()
+ src.push("[\"");src.push(name);src.push("\"]\n")
+ for i..64:
+  src.push(f"root{i} = {i}\nleft.k{i} = {i}\nright.k{i} = {i}\n")
+ d=toml.parse(src.as_str())?
+ left=str.buf_from(name);left.push(".left")
+ right=str.buf_from(name);right.push(".right")
+ for i..64:
+  key=f"k{i}";value=f"{i}";root=f"root{i}"
+  assert(d.get(name.as_str(),root)==value.as_str())
+  assert(d.get(left.as_str(),key)==value.as_str()&&d.get(right.as_str(),key)==value.as_str())
+ assert(d.get(name.as_str(),"missing")==none)
+
+test "TOML index keeps empty literal dotted and array-table sections distinct":
+ src=str.buf_new();name=str.repeat("é",65)
+ for head in ["[\"\"]\n", "[\"literal.section\"]\n", "[[array]]\n"]:
+  src.push(head)
+  for i..20: src.push(f"k{i} = {i}\n")
+ src.push("[\"");src.push(name);src.push("\"]\n")
+ for i..20: src.push(f"k{i} = {i}\n")
+ src.push("[[array]]\nk0 = 99\n")
+ d=toml.parse(src.as_str())?
+ assert(d.get("","k0")==none&&d.get("literal.section","k0")=="0")
+ assert(d.get("array","k0")=="0"&&d.get(name.as_str(),"k19")=="19")

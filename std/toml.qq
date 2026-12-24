@@ -2,7 +2,7 @@
 /// sparse registry indices. Uses an arena `str.Buf` with `(off, len)` spans in
 /// `Doc` so internal reallocation never invalidates stored strings.
 
-import std/map; import std/str; import std/str_scan; import std/toml_scalar as scalar; import std/unicode; import std/vec
+import std/map; import std/str; import std/str_scan; import std/toml_idx as ti; import std/toml_scalar as scalar; import std/unicode; import std/vec
 
 const TK_TABLE = 1; const TK_ARRAY_TABLE = 2; const TK_KV = 3
 /// Default maximum TOML input length in bytes.
@@ -31,7 +31,7 @@ Doc.val(i uint) str { it=items.get(i); item_str(self,it.val_off,it.val_len) }
 Doc.get(sec,k str) ?str:
  has=sec.len!=0; ps=pool.as_str()
  if lookup.len>0:
-  i=lookup.get(_doc_hash(lookup_seed,sec,k)) ?? 0
+  i=lookup.get(ti.hash(lookup_seed,sec,k)) ?? 0
   while i!=0:
    it=items.get(i-1)
    if it.kind==TK_KV&&it.key_len==k.len&&it.sec_len==sec.len&&it.has_sec==has:
@@ -45,10 +45,6 @@ Doc.get(sec,k str) ?str:
    if ps[it.key_off..it.key_off+it.key_len]==k&&(it.sec_len==0||ps[it.sec_off..it.sec_off+it.sec_len]==sec):
     return if it.val_len==0: "" else: ps[it.val_off..it.val_off+it.val_len]
  none
-
-_doc_hash(seed uint,sec,k str) uint:
- h=map.siphash13(seed,seed^0x646f_7261_6e64_6f6d,sec)
- map.siphash13(h,seed^0x736f_6d65_7073_6575,k)|1
 
 /// Releases the document and invalidates borrowed keys, sections and values.
 Doc.close() uses alloc { items.close(); pool.close(); lookup.close() }
@@ -313,14 +309,14 @@ parse(src str,max_bytes uint=DEFAULT_MAX_BYTES,max_items uint=DEFAULT_MAX_ITEMS)
  if src.len<=max_items: _parse_into<_UnboundedItems>(src,&items,&pool,max_items)? else: _parse_into<_BoundedItems>(src,&items,&pool,max_items)?
  lookup=map.u64_new(); lookup_seed=map.mix_seed(src)
  if items.len>16:
-  lookup.reserve(items.len)
+  lookup.reserve(items.len);hashes=ti.new(lookup_seed)
   ps=pool.as_str()
   for i..items.len:
    it=items.get(i)
-   if it.kind!=TK_KV: continue
+   if it.kind!=TK_KV {hashes.section(it.sec_off,it.sec_len);continue}
    sec=if it.has_sec: ps[it.sec_off..it.sec_off+it.sec_len] else: ""
    key=ps[it.key_off..it.key_off+it.key_len]
-   h=_doc_hash(lookup_seed,sec,key); head=lookup.get(h) ?? 0
+   h=hashes.doc_hash(it.sec_off,sec,key); head=lookup.get(h) ?? 0
    if head==0: lookup.set(h,i+1)
    else:
     j=head; tail=0; duplicate=false

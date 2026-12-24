@@ -1,0 +1,55 @@
+/// Internal TOML document lookup hashing and section-span cache.
+import std/map
+import std/str
+import std/vec
+
+pkg hash(seed uint,sec,key str) uint:
+ h=map.siphash13(seed,seed^0x646f_7261_6e64_6f6d,sec)
+ _key_hash(seed,h,key)
+
+_key_hash(seed,section_hash uint,key str) uint: map.siphash13(section_hash,seed^0x736f_6d65_7073_6575,key)|1
+
+const _SECTION_CACHE_THRESHOLD=512
+struct _Section: len,hash,next uint
+pkg struct Hashes: _heads map.U64Map,_sections Vec<_Section>,_seed,_off,_len,_hash,_max_off uint,_valid bool
+pkg new(seed uint) Hashes: Hashes{_heads=map.u64_new_keyed(seed,seed^0x646f_7261_6e64_6f6d) _sections=vec.new<_Section>() _seed=seed}
+
+pkg Hashes.section(off,len uint) {_off=off;_len=len;_valid=false}
+// The pool is immutable during index construction, so offset and length identify a section.
+pkg Hashes.doc_hash(off uint,sec,key str) uint uses alloc:
+ if off==_off&&sec.len==_len:
+  if !_valid {_hash=map.siphash13(_seed,_seed^0x646f_7261_6e64_6f6d,sec);_valid=true}
+  return _key_hash(_seed,_hash,key)
+ // Dotted root keys repeat their prefix in the input. Only a shared long header adds repeated work.
+ if _len<=_SECTION_CACHE_THRESHOLD||sec.len<=_SECTION_CACHE_THRESHOLD: return hash(_seed,sec,key)
+ // New section spans have increasing offsets. Defer the index until a span may have appeared before.
+ if off>_max_off {_max_off=off;return hash(_seed,sec,key)}
+ head=_heads.get(off) ??0;cur=head
+ while cur!=0:
+  e=_sections[cur-1]
+  if e.len==sec.len: return _key_hash(_seed,e.hash,key)
+  cur=e.next
+ h=map.siphash13(_seed,_seed^0x646f_7261_6e64_6f6d,sec)
+ _sections.push(_Section{len=sec.len hash=h next=head});_heads.set(off,_sections.len)
+ _key_hash(_seed,h,key)
+
+test "TOML section hashes distinguish prefix lengths and reused offsets":
+ seed=12345;cache=new(seed);pool=str.repeat("s",4096);cache.section(3000,1024)
+ for _..3:
+  for n in [513,1024,700,512,0]:
+   sec=pool.as_str()[..n]
+   for key in ["", "key", "é😀", "different"]: assert(cache.doc_hash(0,sec,key)==hash(seed,sec,key))
+ assert(cache._sections.len==3)
+ // Distinct spans may contain equal text and still share no borrowed storage.
+ for off in [1,2,3]:
+  for key in ["key","again"]: assert(cache.doc_hash(off,pool.as_str()[..600],key)==hash(seed,pool.as_str()[..600],key))
+ assert(cache._sections.len==6)
+ cache.section(100,1024)
+ for key in ["one","two","three"]: assert(cache.doc_hash(100,pool.as_str()[..1024],key)==hash(seed,pool.as_str()[..1024],key))
+ assert(cache._sections.len==6)
+ for n in [513,1024,513]:
+  cache.section(0,n);assert(cache.doc_hash(0,pool.as_str()[..n],"key")==hash(seed,pool.as_str()[..n],"key"))
+
+ cold=new(seed);cold.section(3000,1024)
+ for off in 1..65: assert(cold.doc_hash(off,pool.as_str()[..600],"key")==hash(seed,pool.as_str()[..600],"key"))
+ assert(cold._heads.len==0&&cold._sections.len==0)

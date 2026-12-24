@@ -82,17 +82,24 @@ CASES: List[TsanCase] = [
         expect_tsan_race=True,
         code="""import std/sync
 
-racer_write(raw uint) uses mem:
- cell = raw as *uint
- for r in 1..=2000:
-  *cell = r
+struct RaceCtx:
+ cell *uint
+ go sync.Atomic
+
+racer_write(raw uint) uses mem sync:
+ ctx = raw as *RaceCtx
+ ctx.go.store(1)
+ for r in 1..=20000:
+  *(ctx.cell) = r
 
 main() uses alloc io mem sync panic:
  cell = trust { alloc(8) as *uint }
  trust { *cell = 0 }
- t = trust { sync.spawn(racer_write, cell as uint) !_: trap() }
+ ctx = RaceCtx{cell=cell go=sync.atomic(0)}
+ t = trust { sync.spawn(racer_write, (&ctx) as uint) !_: trap() }
+ while ctx.go.load() == 0: _ = 0
  acc uint = 0
- for r in 1..=2000:
+ for r in 1..=20000:
   acc += trust { *cell }
   trust { *cell = r ^ 1 }
  _ = t.join()

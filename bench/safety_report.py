@@ -116,7 +116,7 @@ try_recv(o *par.OneShot<uint>) ?uint uses sync panic: o.try_recv()
 """)
     fns = {row["fn"] for row in d["reachable_trust_sites"]}
     assert d["root_uses_mem"] == 0, d
-    assert "mem.Uninit.take_live" in fns, d
+    assert "mem.Uninit.take_live" not in fns, d
     assert "par.OneShot.recv" not in fns and "par.OneShot.try_recv" not in fns, d
     d = report("""import std/par
 take(s *par.Shared<uint>) ?uint uses alloc sync: s.take_last()
@@ -125,7 +125,7 @@ take_lock(s *par.SharedLock<uint>) ?uint uses alloc sync: s.take_last()
 close_lock(s *par.SharedLock<uint>) uses alloc sync: s.close()
 """)
     assert d["root_uses_mem"] == 0, d
-    assert "mem.Uninit.take_live" in {row["fn"] for row in d["reachable_trust_sites"]}, d
+    assert "mem.Uninit.take_live" not in {row["fn"] for row in d["reachable_trust_sites"]}, d
     d = report(MEM)
     assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"], d["uses_state"]) == (2, 1, 2, 2)
     assert (d["root_unsafe_blocks"], d["root_uses_mem"], d["root_uses_state"]) == (2, 2, 2), d

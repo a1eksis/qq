@@ -319,24 +319,39 @@ ObjIter.next() ?(str,str):
  p=_pos; n=_src.len; kstart=0; kend=0; vstart=0; ve=0
  trust:
   ptr=_src.ptr as const *byte
-  if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+  // obj_iter and the preceding comma have already consumed whitespace.
   if p>=n||ptr[p]!='"': return _fail()
-  p++; kstart=p; p=_scan_str(ptr,n,p,false)
+  p++; kstart=p; marks=0
+  // Skip plain ASCII words. Leave escapes and UTF-8 to the checked tail.
+  while n-p>=8:
+   w=r_u64_le(ptr,p)
+   marks=(jx.str_marks(w)|w)&_SWAR_HIGH
+   if marks!=0: break
+   p+=8
+  if marks!=0: p+=ctz(marks)>>3
+  else: p=_scan_str(ptr,n,p,false)
   if p>=n: return _fail()
   c=ptr[p]
   if c=='"' { kend=p; p++ }
   elif c<0x20: return _fail()
   else { st=p; p=_skip_str_tail(ptr,n,p); if p==0||!str.is_utf8(_src[st..p]) { return _fail() }; kend=p-1 }
-  if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
-  if p>=n||ptr[p]!=':': return _fail()
+  if p>=n: return _fail()
+  if ptr[p]!=':':
+   p=_ws(_src,p)
+   if p>=n||ptr[p]!=':': return _fail()
   p++; if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
   vstart=p; p=skip_at(_src,p,_MAX_DEPTH-1) !_: return _fail()
-  ve=p; if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
-  if p>=n: return _fail()
-  sep=ptr[p]
-  if sep==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p>=n||ptr[p]!='"': return _fail() }
-  elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p!=n { return _fail() }; _done=true }
-  else: return _fail()
+  ve=p
+  if n-p>=2&&ptr[p]==','&&ptr[p+1]=='"': p++
+  else:
+   if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+   if p>=n: return _fail()
+   sep=ptr[p]; p++
+   if sep==',':
+    p=_ws(_src,p)
+    if p>=n||ptr[p]!='"': return _fail()
+   elif sep=='}'&&(p==n||_ws(_src,p)==n) { p=n; _done=true }
+   else: return _fail()
  _pos=p; (_src[kstart..kend],_src[vstart..ve])
 /// Streams each `(key, val)` pair of a top-level JSON object without allocating (`key` is unquoted raw interior, `val` is raw JSON slice). Use `obj_iter` for allocating loops.
 obj_each(json str,visit Fn(str,str) bool) bool:

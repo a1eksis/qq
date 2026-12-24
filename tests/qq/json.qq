@@ -106,3 +106,22 @@ test "json ArrIter and ObjIter pull iteration with alloc, live views, and error 
  i128=arr_iter(d128.as_str()); assert(i128.next()!=none&&i128.next()==none&&i128.ok())
  d129=str.buf_new(); for _..129 { d129.push_byte('[') }; for _..129 { d129.push_byte(']') }
  i129=arr_iter(d129.as_str()); assert(i129.next()==none&&!i129.ok())
+
+test "json ObjIter keeps raw keys and validates the next separator at word boundaries":
+ for n in [0,6,7,8,9,15,16]:
+  prefix=str.repeat("a",n)
+  for tail in ["","\\\"","\\uD83D\\uDE80","é","\x80","\x1f","\\uD800"]:
+   key=f"{prefix}{tail}"
+   doc=str.buf_from("{ \t\"")
+   doc.push(key); doc.push("\" : 42 ,\n\"\":0 }\r\n")
+   it=obj_iter(doc.as_str())
+   if tail in "\x80","\x1f","\\uD800":
+    assert(it.next()==none&&!it.ok())
+   else:
+    a=it.next() else trap()
+    b=it.next() else trap()
+    assert(a.0==key&&a.1=="42"&&b.0==""&&b.1=="0")
+    assert(it.next()==none&&it.ok())
+ for bad in ["{\"abcde\":0, }","{\"abcde\":0,\t","{\"abcde\":0} x"]:
+  it=obj_iter(bad)
+  assert(it.next()==none&&!it.ok())

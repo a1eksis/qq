@@ -121,7 +121,10 @@ CHECKSUMS = {
 def bench_kernel(name, binaries, runs=5):
     expected = CHECKSUMS[name]
     results = bench_group({key: [exe] for key, exe in binaries.items()}, runs)
-    outputs = {key: p.stdout.strip() for key, (_, _, p) in results.items()}
+    outputs = {}
+    for key, (_, _, p) in results.items():
+        output = p.stdout[:-1] if p.stdout.endswith("\n") else p.stdout
+        outputs[key] = output
     if any(out != expected for out in outputs.values()):
         raise AssertionError(f"{name}: expected {expected}, got {outputs}")
     return {key: f"{med:.2f} / {mn:.2f}" for key, (med, mn, _) in results.items()}, expected

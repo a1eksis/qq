@@ -1,0 +1,114 @@
+"""Guard against a second handler statement becoming an unconditional argument."""
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HEADER = """mut count=0
+load() uint!bad: 7
+tick() uint uses state:
+ count+=1
+ 8
+take(a uint,b uint=0) uint: a+b
+main() uint uses state:
+"""
+AMBIGUOUS = """ _=take(load() !bad:
+  tick()
+  tick()
+ )
+ count
+"""
+NEGATIVE = """ok() int!bad: 7
+take(a int,b int=0) int: a+b
+wrapper() int!stop:
+ take(ok() catch bad:
+  fail stop
+  -1)
+main() int: wrapper() !stop: 9
+"""
+CONTROLS = """both() uint!bad|other: fail other
+identity<T>(x T) T: x
+label() str!bad: "ok"
+pair(x str,y uint) uint: x.len+y
+""" + HEADER + """ a=take(load() !bad: {
+  tick()
+  tick()
+ })
+ b=take(load() catch bad:
+  tick(),
+  1)
+ c=take(load() !bad:
+  tick()
+ )
+ d=take(both() !bad:
+  tick()
+ !other: 4)
+ e=take(load() !bad: 8
+  2)
+ f=load() !bad:
+  tick()
+  tick()
+ g,h=(load() !bad:
+  tick(),
+  load() catch bad:
+  tick())
+ i=take(load() !bad:
+  identity<uint>(8)
+  -1)
+ j=take(load() !bad:
+  r"hello
+world"
+  .len)
+ k=pair(label() !bad:
+  r"two
+lines" 3)
+ assert(a==7 && b==8 && c==7 && d==4 && e==9 && f==7)
+ assert(g==7 && h==7 && i==7 && j==7 && k==5)
+ count
+"""
+
+
+def check(driver, folder):
+    def run(source, *args):
+        (folder / "main.qq").write_text(source, encoding="utf-8")
+        return subprocess.run([driver, *args, "main.qq"], check=False, cwd=folder, text=True,
+                              env=dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_NO_CACHE="1"),
+                              capture_output=True, timeout=30)
+
+    for body in (
+        HEADER + AMBIGUOUS,
+        HEADER + AMBIGUOUS.replace("!bad", "catch bad"),
+        HEADER + AMBIGUOUS.replace("take(", "[").replace(" )", " ]"),
+        HEADER + AMBIGUOUS.replace("take(", "(1, "),
+        HEADER + AMBIGUOUS.replace("load()", "if false: 9 else: load()"),
+        HEADER + AMBIGUOUS.replace("!bad:", "!bad: // fallback"),
+        NEGATIVE,
+    ):
+        report = run(body, "check", "--json")
+        assert report.returncode == 1, (driver, body, report.stdout, report.stderr)
+        errors = json.loads(report.stdout)["errors"]
+        where = [(e["code"], e["line"], e["col"]) for e in errors]
+        stop = body.rindex("bad:") + len("bad")
+        assert where == [("E010", body.count("\n", 0, stop) + 1, stop - body.rindex("\n", 0, stop))], errors
+        assert "'{ ... }'" in errors[0]["msg"] and "','" in errors[0]["msg"], errors
+
+    result = run(CONTROLS, "run", "-t", "interp")
+    assert not result.returncode, (driver, result.returncode, result.stdout, result.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    ap.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    args = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="qq-handler-") as td:
+        for exe in (args.qqc, args.qq):
+            check(exe.resolve(), Path(td))
+    print("PASS handler boundaries in both compilers")
+
+
+if __name__ == "__main__":
+    main()

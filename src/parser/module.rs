@@ -7,7 +7,7 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
     let first_diag = diags.items.len();
     let init = tokens.first().map_or(0, |t| t.span.start as usize);
     let mut p = Parser {
-        format_tail: None, tokens, pos: 0, prev_span: Span::new(file, init, init),
+        format_tail: None, tokens, pos: 0, handler: (0, 0), prev_span: Span::new(file, init, init),
         no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_list_item: false, in_brace: false,
         pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, brace_close: Vec::new(), arena, diags,
     };

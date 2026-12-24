@@ -131,7 +131,7 @@ fn split_fmt_spec(s: &str) -> (&str, u32) {
 impl<'a> Parser<'a> {
     pub(super) fn interpolation<'s>(&'s mut self, tokens: &'s [Token], start: Span) -> Parser<'s> {
         Parser {
-            format_tail: None, tokens, pos: 0, prev_span: start,
+            format_tail: None, tokens, pos: 0, handler: (0, 0), prev_span: start,
             no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_list_item: false, in_brace: false,
             pending_gt: false, type_arg_depth: 0, depth: self.depth + 1, brace_depth: 0, brace_close: Vec::new(),
             arena: self.arena, diags: self.diags,

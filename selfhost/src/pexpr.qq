@@ -48,6 +48,24 @@ _parse_arm_block(p *Parser) Span:
  if p.at(TK_COLON) && p.peek_kind(1) == TK_LBRACE: p.bump()
  pstmt.parse_block(p)
 
+// Only report when the list parser starts a new item at this exact token.
+// A comma, a chained handler or a continued expression advances past it.
+_note_handler(p *Parser, colon uint):
+ if p.pending_eq || p.pos>=p.toks.len || p.pos<=colon+1: return
+ head=p.toks[colon]; first=p.toks[colon+1]
+ if head.kind!=TK_COLON || first.line<=head.line || (first.kind in TK_NL,TK_LBRACE): return
+ prev=p.toks[p.pos-1]; next=p.toks[p.pos]
+ if next.line<=prev.line: return
+ // A raw string can itself span multiple lines.
+ if (prev.kind in TK_STR,TK_FSTR) && p.file<p.ctx.files.len:
+  src=p.ctx.files[p.file].src; start=prev.start+prev.len
+  if start<=next.start && next.start<=src.len && !str.contains(src[start..next.start],"\n"): return
+ p.handler_end=p.pos; p.handler_colon=colon
+
+_ambiguous_handler(p *Parser):
+ head=p.toks[p.handler_colon]
+ err_code(p.ctx,"E010",p.file,head.line,head.col,"ambiguous error handler in a list, use '{ ... }' for multiple statements or ',' before the next item")
+
 _parse_catch_arms(p *Parser) Span:
  am = p.sc.carms.len
  if p.eat(TK_LBRACE):
@@ -65,12 +83,13 @@ _parse_catch_arms(p *Parser) Span:
   p.brace_depth--
   _=p.expect(TK_RBRACE, "`}`")
  else:
-  arm=CatchArm{}
-  if p.at_id()&&phead.at_catch_tags(p,0,false) { arm=phead.catch_arm(p) ??CatchArm{}; p.bump() }
+  arm=CatchArm{}; colon=NO
+  if p.at_id()&&phead.at_catch_tags(p,0,false) { arm=phead.catch_arm(p) ??CatchArm{}; colon=p.pos; p.bump() }
   pc = p.in_arg; pa = p.stop_as; pb = p.in_brace; pv = p.val_end; p.in_arg = false; p.stop_as = false; p.val_end = 0
   bd = if p.at(TK_LBRACE) { p.in_brace = true; pstmt.parse_block(p) } else { one = pstmt.parse_stmt(p); p.one_id(one) }
   arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
   p.in_arg = pc; p.stop_as = pa; p.in_brace = pb; p.val_end = pv
+  if colon!=NO: _note_handler(p,colon)
  commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
 
 _peek_binop(p *Parser) uint:
@@ -154,6 +173,7 @@ _parse_in(p *Parser, val uint) uint:
   p.in_arg = false; p.stop_as = false; p.no_icatch = false
   while !p.at(TK_RPAREN) && !p.at_stmt_end():
    bef = p.pos
+   if p.pos==p.handler_end: _ambiguous_handler(p)
    iv = _parse_bin(p, 4); p.sc.ids.push(iv)
    _=p.eat(TK_COMMA)
    if p.pos == bef: p.bump()
@@ -317,6 +337,7 @@ _parse_call(p *Parser, cal uint, tas Span, ln, col uint) uint:
    if p.pos >= tl: break
    k = p.toks.ptr[p.pos].kind
    if k in TK_RPAREN, TK_RBRACE, TK_DEDENT, TK_EOF: break
+   if p.pos==p.handler_end: _ambiguous_handler(p)
    bef = p.pos
    if k == TK_IDENT && p.pos + 1 < tl && (p.toks.ptr[p.pos + 1].kind in TK_EQ, TK_COLON) { nm = p.bump_str(); p.pos++ }
    elif k == TK_MAXEQ { p.pos++; nm = "max" }
@@ -371,9 +392,10 @@ _parse_icatch(p *Parser, inn uint, ln uint, col uint) uint:
  // Nested delimiters allow !tag: again. A bare !Flag{...} can start the next argument.
  while true:
   p.bump(); arm=phead.catch_arm(p) else break; outer=p.in_inline_arm
-  p.in_inline_arm = true; p.no_icatch = true
+  colon=p.pos; p.in_inline_arm = true; p.no_icatch = true
   if outer && !p.in_arg && p.nested_empty_arm_has_sibling(0): p.perr("nested braced error handlers require ':' before '{ ... }' (use '!tag: { ... }')", "E010")
   bd = if p.pos == p.fmt_at: fstr.parse_tail(p) else: _parse_arm_block(p); p.no_icatch = false; p.in_inline_arm = outer
+  _note_handler(p,colon)
   arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
   if !p.at(TK_BANG) || !phead.at_catch_tags(p,1): break
  ap = commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
@@ -389,6 +411,7 @@ _parse_primary_slow(p *Parser, k, ln, col, st uint) uint:
    if p.eat(TK_COMMA):
     fm = p.sc.lfields.len; p.sc.lfields.push(LitField{val=inn line=first_ln col=first_col})
     while !p.at(TK_RPAREN) && !p.at_stmt_end():
+     if p.pos==p.handler_end: _ambiguous_handler(p)
      bef = p.pos; fl = p.cur_line(); fc = p.cur_col(); fv = pstmt.parse_bound_value(p)
      p.sc.lfields.push(LitField{val=fv line=fl col=fc})
      _=p.eat(TK_COMMA); if p.pos == bef: _=p.bump()
@@ -440,6 +463,7 @@ _try_paren_cast(p *Parser, ln, col uint) uint:
 _parse_arr_lit(p *Parser, ln, col uint) uint:
  p.bump(); sf = p.enter_sub(true); im = p.sc.ids.len
  while !p.at(TK_RBRACK) && !p.at_stmt_end():
+  if p.pos==p.handler_end: _ambiguous_handler(p)
   bef = p.pos; ae = pstmt.parse_bound_value(p); p.sc.ids.push(ae); _=p.eat(TK_COMMA)
   if p.pos == bef: p.bump()
  p.leave_sub(sf)
@@ -454,6 +478,7 @@ _parse_struct_lit(p *Parser, ln, col, te uint) uint:
  while true:
   p.skip_nl_doc()
   if p.at_stmt_end(): break
+  if p.pos==p.handler_end: _ambiguous_handler(p)
   bef = p.pos; fl = p.cur_line(); fc = p.cur_col()
   ish = !(shorthand && p.sc.lfields.len == fm) && p.eat(TK_EQ)
   if ish && (p.peek_kind(0) in TK_RBRACE, TK_EOF, TK_COMMA, TK_NL, TK_SEMI):

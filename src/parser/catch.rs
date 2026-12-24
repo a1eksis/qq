@@ -135,6 +135,24 @@ impl Parser<'_> {
         self.parse_block()
     }
 
+    // A colon at the end of a line can look like a multi-statement handler.
+    // Wait until the list parser confirms that the next line is another item.
+    fn note_handler(&mut self, colon: usize) {
+        if self.pos <= colon + 1 || !self.cur().nl_before || self.pending_eq() { return; }
+        let first = &self.tokens[colon + 1];
+        if self.tokens[colon].kind == TokKind::Colon && first.nl_before && first.kind != TokKind::LBrace {
+            self.handler = (self.pos, colon);
+        }
+    }
+
+    pub(super) fn check_list_item(&mut self) {
+        let (end, colon) = self.handler;
+        if self.pos == end && end != 0 {
+            self.diags.error("E010", self.tokens[colon].span,
+                "ambiguous error handler in a list, use '{ ... }' for multiple statements or ',' before the next item");
+        }
+    }
+
     pub(super) fn parse_catch_arms(&mut self) -> Vec<CatchArm> {
         if self.eat(&TokKind::LBrace) {
             self.brace_depth += 1;
@@ -158,8 +176,10 @@ impl Parser<'_> {
             return arms;
         }
         // In `xs[f() catch lo | mask:end]`, the pipe belongs to the fallback expression.
+        let mut colon = None;
         let mut arm = if self.at_ident() && self.catch_head(0, false) {
             let Some(arm) = self.catch_arm() else { return Vec::new() };
+            colon = Some(self.pos);
             self.bump();
             arm
         } else { CatchArm { tags: Vec::new(), bind: None, is_payload: false, body: Vec::new() } };
@@ -168,6 +188,7 @@ impl Parser<'_> {
             if p.at(&TokKind::LBrace) { p.with_brace(Self::parse_block) } else { vec![p.parse_stmt()] }
         });
         self.set_val_end(pv);
+        if let Some(i) = colon { self.note_handler(i); }
         vec![arm]
     }
 
@@ -181,6 +202,7 @@ impl Parser<'_> {
                 self.diags.error("E010", self.cur().span,
                     "nested braced error handlers require ':' before '{ ... }' (use '!tag: { ... }')");
             }
+            let colon = self.pos;
             self.no_inline_catch = true;
             arm.body = if self.at(&TokKind::Newline) && let Some((tail, at)) = self.format_tail.take() {
                 let tokens = lex_at(start.file, tail, at, self.diags);
@@ -193,6 +215,7 @@ impl Parser<'_> {
             } else { self.parse_catch_block() };
             self.no_inline_catch = false;
             self.in_inline_arm = outer;
+            self.note_handler(colon);
             arms.push(arm);
         }
         self.expr(Expr::Catch { inner, arms, propagate: true }, start)

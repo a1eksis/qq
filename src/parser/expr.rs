@@ -290,6 +290,7 @@ impl Parser<'_> {
             loop {
                 p.skip_nl_and_docs();
                 if p.at(close) || p.at_stmt_end() { break; }
+                p.check_list_item();
                 let (before, eq_sp) = (p.pos, p.cur().span);
                 let item_sh = is_struct && !(shorthand && out.is_empty()) && p.eat(&TokKind::Eq);
                 if item_sh && (p.at(close) || matches!(p.cur().kind, TokKind::Eof | TokKind::Comma | TokKind::Newline | TokKind::Semi)) {

@@ -24,7 +24,7 @@ const VE_SHIFT: u32 = 18;
 const VE_MASK: usize = 3 << 18;
 
 #[derive(Clone, Copy)]
-pub(super) struct Mark { pub(super) pos: usize, pub(super) prev_span: Span, pub(super) diags_len: usize, pub(super) pending_gt: bool, pub(super) type_arg_depth: usize, pub(super) depth: u32 }
+pub(super) struct Mark { handler: (usize, usize), pub(super) pos: usize, pub(super) prev_span: Span, pub(super) diags_len: usize, pub(super) pending_gt: bool, pub(super) type_arg_depth: usize, pub(super) depth: u32 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BlockMode { SingleInline, MultiInline }
@@ -58,6 +58,7 @@ pub struct Parser<'a> {
     pub(super) tokens: &'a [Token],
     pub(super) pos: usize,
     pub(super) prev_span: Span,
+    handler: (usize, usize),
     pub(super) no_inline_catch: bool,
     pub(super) in_inline_arm: bool,
     pub(super) stop_at_as: bool,
@@ -99,11 +100,11 @@ impl Parser<'_> {
     }
 
     pub(super) fn save(&self) -> Mark {
-        Mark { pos: self.pos, prev_span: self.prev_span, diags_len: self.diags.items.len(), pending_gt: self.pending_gt, type_arg_depth: self.type_arg_depth, depth: self.depth }
+        Mark { handler: self.handler, pos: self.pos, prev_span: self.prev_span, diags_len: self.diags.items.len(), pending_gt: self.pending_gt, type_arg_depth: self.type_arg_depth, depth: self.depth }
     }
 
     pub(super) fn restore(&mut self, m: Mark) {
-        (self.pos, self.prev_span, self.pending_gt, self.type_arg_depth, self.depth) = (m.pos, m.prev_span, m.pending_gt, m.type_arg_depth, m.depth);
+        (self.handler, self.pos, self.prev_span, self.pending_gt, self.type_arg_depth, self.depth) = (m.handler, m.pos, m.prev_span, m.pending_gt, m.type_arg_depth, m.depth);
         self.diags.items.truncate(m.diags_len);
     }
 
@@ -349,9 +350,7 @@ impl Parser<'_> {
         items
     }
 
-    pub(super) fn starts_explicit_type(&self) -> bool {
-        !self.pending_gt && !self.pending_eq() && self.starts_type_at(self.pos)
-    }
+    pub(super) fn starts_explicit_type(&self) -> bool { !self.pending_gt && !self.pending_eq() && self.starts_type_at(self.pos) }
 
     pub(super) fn starts_type_at(&self, i: usize) -> bool {
         let cur = self.tokens.get(i).unwrap_or(&EOF_TOKEN);
@@ -464,6 +463,7 @@ impl Parser<'_> {
     pub(super) fn parse_csv<T>(&mut self, close: &TokKind, mut f: impl FnMut(&mut Self) -> Option<T>) -> Vec<T> {
         let mut out = Vec::new();
         while !self.at(close) && !self.at_stmt_end() {
+            self.check_list_item();
             let before = self.pos;
             if let Some(v) = f(self) { out.push(v); }
             self.eat(&TokKind::Comma);

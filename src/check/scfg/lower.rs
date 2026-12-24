@@ -262,7 +262,7 @@ impl<'a> Walker<'a> {
         let val = self.expr_value(rhs);
         let ty = self.c.ty_of(lhs);
         let view = self.view_target(rhs, ty);
-        let moved = !view && mode == AssignOp::Set && self.facts.owns(self.c.ty_of(rhs));
+        let moved = !view && mode == AssignOp::Set && self.facts.moves(self.c.ty_of(rhs));
         let p = if view { self.bind_temp(rhs, val) } else if moved { self.source_place(rhs, val) } else { val };
         let d = self.next_generation(dst, p, moved);
         // A first assignment binds an inferred local for the lifetime of this scope.
@@ -289,7 +289,7 @@ impl<'a> Walker<'a> {
                 p = self.next_generation(p, source, false);
                 self.stmt_op(sid, op(SC_BORROW).data(p, val, source).flag(true));
             } else {
-                let moved = managed || self.facts.owns(ty);
+                let moved = managed || self.facts.moves(ty);
                 let source = if moved { self.source_place(v, val) } else { val };
                 p = self.next_generation(p, source, moved);
                 if moved { keep = val; }
@@ -334,7 +334,7 @@ impl<'a> Walker<'a> {
             let ty = self.var_ty(sid);
             let p = self.bind(name);
             self.locals.push(Local { place: p, ty, stmt: sid, managed: false });
-            let moved = self.facts.owns(ty);
+            let moved = self.facts.moves(ty);
             self.stmt_op(sid, op(if moved { SC_MOVE } else { SC_COPY }).data(p, cond, p));
         } else if let Loop::Iter(_, name, _) = kind {
             let ty = self.var_ty(sid);

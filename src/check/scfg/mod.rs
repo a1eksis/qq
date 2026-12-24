@@ -23,6 +23,8 @@ use global::lower_global;
 
 // Propagate ownership, Send and view facts once per program.
 const OWN: u8 = 8;
+// Cell and Uninit can require moves without an implicit destructor.
+const MOVE: u8 = 16;
 const SEND: u8 = 32;
 const ESCAPE: u8 = 64;
 
@@ -62,24 +64,24 @@ impl Facts {
         for (i, ty) in types.tys.iter().enumerate() {
             let id = TyId(i as u32);
             let mut edge = |child: TyId, mask| parents[child.0 as usize].push((i, mask));
-            if super::layout::value_node(types, id, false).is_some_and(|n| closes[n]) { flags[i] |= OWN; }
+            if super::layout::value_node(types, id, false).is_some_and(|n| closes[n]) { flags[i] |= OWN | MOVE; }
             if send_container_args(types, modules, id).is_some() { flags[i] |= SEND; }
             if matches!(ty, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. }) {
                 flags[i] |= ESCAPE;
             }
             match *ty {
                 Ty::Struct(s) => {
-                    if is_interior_mut_struct(types, modules, s) { flags[i] |= SEND; }
-                    let mut mask = if is_uninit_struct(types, modules, s) { SEND } else { OWN | SEND };
+                    if is_interior_mut_struct(types, modules, s) { flags[i] |= SEND | MOVE; }
+                    let mut mask = if is_uninit_struct(types, modules, s) { MOVE | SEND } else { OWN | MOVE | SEND };
                     if types.erased_signature(id).is_none() { mask |= ESCAPE; }
                     for field in &types.structs[s.0 as usize].fields { edge(field.ty, mask); }
                 }
                 Ty::Enum(e) => {
                     for variant in &types.enums[e.0 as usize].variants {
-                        for (_, t, _) in &variant.fields { edge(*t, OWN | SEND | ESCAPE); }
+                        for (_, t, _) in &variant.fields { edge(*t, OWN | MOVE | SEND | ESCAPE); }
                     }
                 }
-                Ty::Opt(t) | Ty::Array { inner: t, len: 1.. } => edge(t, OWN | SEND | ESCAPE),
+                Ty::Opt(t) | Ty::Array { inner: t, len: 1.. } => edge(t, OWN | MOVE | SEND | ESCAPE),
                 Ty::Array { inner, len: 0 } => edge(inner, SEND | ESCAPE),
                 Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } => edge(inner, SEND),
                 _ => {}
@@ -103,6 +105,7 @@ impl Facts {
     }
 
     fn non_owning_receiver(&self, sid: crate::types::StructId) -> bool { self.non_owning_receivers[sid.0 as usize] }
+    fn moves(&self, ty: TyId) -> bool { ty != super::fx::NO_TY && self.flags[ty.0 as usize] & MOVE != 0 }
     fn owns(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & OWN != 0 }
     fn send(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & SEND != 0 }
     fn escape(&self, ty: TyId) -> bool { ty != super::fx::NO_TY && self.flags[ty.0 as usize] & ESCAPE != 0 }
@@ -360,7 +363,7 @@ impl Walker<'_> {
             self.expr_op(id, op(SC_BORROW).data(dst, val, p).aux(pi as u32).flag(true));
             return dst;
         }
-        if self.facts.owns(t) {
+        if self.facts.moves(t) {
             let p = self.source_place(id, val);
             if self.cfg.places.get(p as usize).is_some_and(|p| p.root_kind != SC_ROOT_TEMP) {
                 let dst = self.temp();
@@ -461,7 +464,7 @@ impl Walker<'_> {
             let d = self.next_generation(dst, p, false);
             self.expr_op(value, op(SC_BORROW).data(d, val, p).flag(true));
         } else {
-            let moved = ty.is_some_and(|t| self.facts.owns(t));
+            let moved = ty.is_some_and(|t| self.facts.moves(t));
             if moved && self.cfg.places.get(src as usize).is_none_or(|p| p.root_kind == SC_ROOT_TEMP) {
                 self.consume_temp(val);
             }

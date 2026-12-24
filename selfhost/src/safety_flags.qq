@@ -111,8 +111,8 @@ Uses.add(child, parent uint, mask byte) uses alloc:
  edges.push(Edge{parent=parent next=head[child] mask=mask})
  head[child] = edges.len - 1
 
-propagate(sm *Sema, owning, has_ar, non_copy *Vec<byte>) uses alloc:
- n = sm.ty_flags.len
+propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
+ n = sm.ty_flags.len; sm.non_copy.reset_zeros(n)
  use graph = Uses{head=vec.filled<uint>(n, NO) edges=vec.with_cap<Edge>(n)}
  use queue = vec.with_cap<uint>(n)
  for i..n:
@@ -150,30 +150,22 @@ propagate(sm *Sema, owning, has_ar, non_copy *Vec<byte>) uses alloc:
   elif k == K_OPT: graph.add(t.a, i, NO_DEFAULT)
   elif k == K_SLICE: graph.add(t.a, i, SEND)
   elif k == K_PTR: graph.add(t.a, i, SEND)
-  if (sm.ty_flags[i] & ALL) != 0: queue.push(i)
+  if (sm.ty_flags[i] & OWN) != 0 || is_interior_mut_ty(sm, i): sm.non_copy[i] = 1
+  if (sm.ty_flags[i] & ALL) != 0 || sm.non_copy[i]!=0: queue.push(i)
  // A fact can only be added once. Cycles through pointers or slices cannot
  // cause repeated traversal after the reachable flags have settled.
  cursor = 0
  while cursor < queue.len:
   child = queue[cursor]; cursor++
-  b = sm.ty_flags[child]
+  b = sm.ty_flags[child]; moves = sm.non_copy[child]!=0
   edge = graph.head[child]
   while edge != NO:
    e = graph.edges[edge]; edge = e.next
    before = sm.ty_flags[e.parent]; after = before | (b & e.mask)
-   if before != after { sm.ty_flags[e.parent] = after; queue.push(e.parent) }
- // Propagate move-only status across value containers including mem.Uninit<T>.
- non_copy.reset_zeros(n); queue.clear()
- for i..n:
-  if (sm.ty_flags[i] & OWN) != 0 || is_interior_mut_ty(sm, i) { non_copy[i] = 1; queue.push(i) }
- cursor = 0
- while cursor < queue.len:
-  child = queue[cursor]; cursor++
-  edge = graph.head[child]
-  while edge != NO:
-   e = graph.edges[edge]; edge = e.next
-   if non_copy[e.parent] == 0 && ((e.mask & OWN) != 0 || is_uninit_ty(sm, e.parent)):
-    non_copy[e.parent] = 1; queue.push(e.parent)
+   // Uninit<T> transfers T but does not close it automatically.
+   fresh = moves && sm.non_copy[e.parent]==0 && ((e.mask & OWN)!=0 || is_uninit_ty(sm,e.parent))
+   if fresh: sm.non_copy[e.parent]=1
+   if before!=after || fresh { sm.ty_flags[e.parent]=after; queue.push(e.parent) }
  // Include records used only as receivers, even without an interned type.
  for i..sm.structs.len:
   s = sm.structs[i]

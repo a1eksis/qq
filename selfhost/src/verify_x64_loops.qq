@@ -144,7 +144,15 @@ _same_frame(a, b const *XSt) bool:
   if a.xslot[r]!=b.xslot[r]: return false
  true
 
-_merge_state(a *XSt, b const *XSt, growth *XGrowth) bool:
+_alias_changes(a, b const *XSt) uint:
+ bits=a.aliases&b.aliases
+ changed=0
+ while bits!=0:
+  r=ctz(bits); bits&=bits-1
+  if a.alias_off[r]!=b.alias_off[r]: changed|=1<<r
+ changed
+
+_merge_state(a *XSt, b const *XSt, growth *XGrowth, moved uint) bool:
  changed=false
  if (b.dirty&~a.dirty)!=0 { a.dirty|=b.dirty; changed=true }
  if (b.xdirty&~a.xdirty)!=0 { a.xdirty|=b.xdirty; changed=true }
@@ -156,11 +164,7 @@ _merge_state(a *XSt, b const *XSt, growth *XGrowth) bool:
  if (a.divisors&~b.divisors)!=0 { a.divisors&=b.divisors; changed=true }
  if a.cmp_kind!=0 && (a.cmp_kind!=b.cmp_kind || a.cmp_left!=b.cmp_left || a.cmp_right!=b.cmp_right || a.cmp_imm!=b.cmp_imm):
   a.cmp_kind=0; changed=true
- exact=a.aliases&b.aliases
- bits=exact
- while bits!=0:
-  r=ctz(bits); bits&=bits-1
-  if a.alias_off[r]!=b.alias_off[r]: exact&=~(1<<r)
+ exact=a.aliases&b.aliases&~moved
  unknown=a.alias_unknown|b.alias_unknown|((a.aliases|b.aliases)&~exact)
  if exact!=a.aliases || unknown!=a.alias_unknown:
   a.aliases=exact; a.alias_unknown=unknown; changed=true
@@ -197,19 +201,25 @@ _merge_state(a *XSt, b const *XSt, growth *XGrowth) bool:
 pkg visit(st *XSt, pc, ix uint, join_idx *Vec<word>, joins *Vec<XJoin>) int uses alloc:
  j=join_idx[ix] as uint
  if j>joins.len || (j!=0 && joins[j-1].st.pc!=pc): j=0
- first=j; variants=0
- // Keep the small stack buffer and the larger heap allocation on distinct
- // paths (e.g. poll). Merge additional alternatives conservatively.
+ first=j; variants=0; moved=0; compatible=0
+ // Distinguish a choice of local buffers as well as stack vs heap.
+ // At four alternatives, merge further paths conservatively.
  while j!=0:
   old=&joins[j-1].st
   if !_same_frame(old,st): return -1
-  if (old.aliases|old.alias_unknown)==(st.aliases|st.alias_unknown) || variants>=3: break
+  moved=_alias_changes(old,st)
+  if moved==0:
+   if (old.aliases|old.alias_unknown)==(st.aliases|st.alias_unknown): break
+   compatible=j
+  if variants>=3:
+   if compatible!=0 { j=compatible; moved=0 }
+   break
   j=joins[j-1].next; variants++
  if j==0:
   st.pc=pc; joins.push(XJoin{st=*st next=first}); join_idx[ix]=joins.len as word
  else:
   growth=joins[j-1].growth
-  if !_merge_state(&joins[j-1].st,st,&growth): return 0
+  if !_merge_state(&joins[j-1].st,st,&growth,moved): return 0
   joins[j-1].growth=growth
   *st=joins[j-1].st
  1

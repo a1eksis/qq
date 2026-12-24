@@ -1001,11 +1001,31 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
     )
     elf("pop_invalidates_index_bound", popped_index, "untracked indexed stack write")
 
-    merge_alias = bytes.fromhex(
-        "53 48 83 ec 10 48 89 e0 85 c0 74 05 48 8d 44 24 08 "
-        "48 89 c1 c7 01 01 00 00 00 48 83 c4 10 5b c3"
+    # Pick one of several stack slots and store through a register copy.
+    # The first 40 bytes are local. The saved RBX begins at offset 40.
+    def alias_write(offsets):
+        code = bytearray.fromhex("53 48 83 ec 28")
+        for i, offset in enumerate(offsets):
+            code.extend((0x48, 0x8d, 0x44, 0x24, offset))  # LEA RAX,[RSP+offset]
+            left = len(offsets) - i - 1
+            if left:
+                code.extend((0x83, 0xff, i, 0x74, 10 * left - 5))  # CMP EDI,i / JE store
+        code.extend(bytes.fromhex("48 89 c1 c7 01 01 00 00 00 48 83 c4 28 5b c3"))
+        return bytes(code)
+
+    elf("merged_local_offsets", alias_write((0, 8, 16, 24)))
+    elf("merged_offset_limit", alias_write((0, 8, 16, 24, 32)), "write through unknown stack alias")
+    for a, b in ((8, 40), (40, 8)):
+        elf(f"merged_saved_slot_{a}_{b}", alias_write((a, b)), "write overlaps saved register slot")
+
+    # R8 still points at the previous element when the two paths meet.
+    # MOV R8,RAX replaces it before the current iteration stores a value.
+    alias_loop = bytes.fromhex(
+        "48 83 ec 10 31 c9 f7 c1 01 00 00 00 75 06 48 8d 04 24 eb 05 "
+        "48 8d 44 24 08 49 89 c0 48 8d 41 05 49 89 00 48 83 c1 01 "
+        "48 83 f9 08 72 d9 48 83 c4 10 c3"
     )
-    elf("merged_unknown_stack_alias_write", merge_alias, "write through unknown stack alias")
+    elf("alternating_local_alias_loop", alias_loop)
 
     merge_unused_alias = bytes.fromhex(
         "53 48 83 ec 10 48 89 e0 85 c0 74 05 48 8d 44 24 08 "

@@ -290,8 +290,12 @@ write_f64(b *str.Buf,v f64) bool uses alloc:
 const _NL_SP = "\n                                                                "
 const _C_NL_SP = ",\n                                                                "
 const _MAX_INDENT_COLS uint = 64
-/// Default output byte cap for `pretty_valid_bounded` and `json.pretty` (16 MiB).
+/// Hard ceiling for the default input-relative pretty-print budget (16 MiB).
 const DEFAULT_PRETTY_MAX_BYTES uint = 16_777_216
+const _PRETTY_OUTPUT_RATIO uint = 20
+_pretty_default_limit(n uint) uint:
+ if n>DEFAULT_PRETTY_MAX_BYTES/_PRETTY_OUTPUT_RATIO: DEFAULT_PRETTY_MAX_BYTES
+ elif n*_PRETTY_OUTPUT_RATIO<1024: 1024 else: n*_PRETTY_OUTPUT_RATIO
 
 _pretty_into(s str,indent,max_bytes uint,out *str.Buf)!limit uses alloc:
  step=if indent>16: 16 else: indent; n=s.len
@@ -345,11 +349,11 @@ _pretty_into(s str,indent,max_bytes uint,out *str.Buf)!limit uses alloc:
    if i-st>max_bytes-out.len: fail limit
    out.push(s[st..i])
 
-/// Pretty-prints a pre-validated RFC 8259 JSON document with bounded indentation (<= 64 cols) and output byte cap.
-pretty_valid_bounded(s str,indent uint,max_bytes uint=DEFAULT_PRETTY_MAX_BYTES) str.Buf!limit uses alloc:
- n=s.len; if n>max_bytes: fail limit
- cap=if n>65536: 65536 elif n<64: 64 else: n+(n>>1); cap min=max_bytes
- out=str.buf_with_cap(cap); _pretty_into(s,indent,max_bytes,&out)?; out
+/// Pretty-prints a pre-validated RFC 8259 JSON document with bounded indentation (<= 64 cols) and output byte cap. A zero `max_bytes` uses 20 times the input, capped at 16 MiB.
+pretty_valid_bounded(s str,indent uint,max_bytes uint=0) str.Buf!limit uses alloc:
+ n=s.len; lim=if max_bytes==0: _pretty_default_limit(n) else: max_bytes; if n>lim: fail limit
+ cap=if n>65536: 65536 elif n<64: 64 else: n+(n>>1); cap min=lim
+ out=str.buf_with_cap(cap); _pretty_into(s,indent,lim,&out)?; out
 
 /// Pretty-prints a pre-validated RFC 8259 JSON document with `indent` spaces per level (step <= 16, total indent <= 64 cols).
 pretty_valid(s str,indent uint) str.Buf uses alloc:

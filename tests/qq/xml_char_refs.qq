@@ -1,0 +1,36 @@
+import std/str
+import std/xml
+
+_reference(radix,digits str,zeros uint) str.Buf uses alloc:
+ out=str.buf_from("&#"); out.push(radix)
+ for _..zeros: out.push_byte('0')
+ out.push(digits); out.push(";"); out
+
+test "XML decimal and hexadecimal references allow leading zeros":
+ for radix in ["","x"]:
+  for zeros in [0,8,9,10,16,17,4096]:
+   for high in [false,true]:
+    digits=if high: (if radix=="": "1114111" else: "10FFFF") else: (if radix=="": "65" else: "41")
+    expected=if high: "\xf4\x8f\xbf\xbf" else: "A"
+    source=_reference(radix,digits,zeros)
+    decoded=xml.unescape(source.as_str())?
+    assert(decoded.as_str()==expected)
+    out=str.buf_from("prefix"); xml.unescape_into(source.as_str(),&out)?
+    want=str.buf_from("prefix"); want.push(expected)
+    assert(out.as_str()==want.as_str())
+
+test "long XML references retain scalar validation and output rollback":
+ for radix in ["","x"]:
+  invalid=if radix=="": ["0","55296","1114112","18446744073709551615","65x"] else: ["0","D800","110000","FFFFFFFFFFFFFFFF","41G"]
+  for zeros in [0,17,4096]:
+   for digits in invalid:
+    source=str.buf_from("ok&amp;"); ref=_reference(radix,digits,zeros); source.push(ref.as_str())
+    out=str.buf_from("prefix"); failed=false
+    xml.unescape_into(source.as_str(),&out) !bad_xml: failed=true
+    assert(failed&&out.as_str()=="prefix")
+ source=str.buf_from("ok&amp;&")
+ for _..4096: source.push_byte('a')
+ source.push(";")
+ out=str.buf_from("prefix"); failed=false
+ xml.unescape_into(source.as_str(),&out) !bad_xml: failed=true
+ assert(failed&&out.as_str()=="prefix")

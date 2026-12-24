@@ -861,6 +861,8 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
     """Return (valid_seeds, named_adversarial_cases) for a Tier 3 module."""
     if module == "xml":
         seeds = [
+            b'<r a="&#' + b'0' * 11 + b'65;">&#x' + b'0' * 17 + b'41;</r>',
+            b'<r>&#' + b'0' * 4096 + b'1114111;&#x' + b'0' * 4096 + b'10FFFF;</r>',
             b'<?xml version="1.0"?><root a="1" b=\'2\'>hello &amp; <![CDATA[<x>]]><br/></root>',
             b'<!-- comment --><ns:doc xmlns:ns="http://a"><item id="1">&#65;&#x42;</item></ns:doc>',
             b'<?xml version="1.0" encoding="UTF-8" \t\r\n?><root/>',
@@ -873,6 +875,9 @@ def build_corpus(module: str) -> Tuple[List[bytes], List[Tuple[str, bytes]]]:
             ("unclosed_cdata", b"<![CDATA[" + b"]]" * 512),
             ("unclosed_pi", b"<?xml " + b"?" * 512),
             ("invalid_entity_overflow", b"<r>&#999999999999999999999999;&#x110000;&#0;&bogus;</r>"),
+            ("long_entity_scalar_overflow", b"<r>&#x" + b"0" * 4096 + b"110000;</r>"),
+            ("long_entity_zero", b"<r>&#" + b"0" * 4096 + b";</r>"),
+            ("long_entity_unterminated", b"<r>&#x" + b"0" * 4096 + b"41</r>"),
             ("huge_attrs", b"<a " + b'k="v" ' * 1500 + b"/>"),
             ("nul_and_c0", b"<a\x00b>\x01\x02\x0b\x0c\x1f</a>"),
             ("bad_utf8_name", b"<\xff\xfe attr=\"\xc0\xaf\">\xed\xa0\x80</\xff\xfe>"),

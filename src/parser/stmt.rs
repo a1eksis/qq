@@ -433,13 +433,13 @@ impl Parser<'_> {
             TokKind::Minus => {
                 self.bump();
                 if let TokKind::Int(v) = self.cur().kind { self.bump(); Some(-i128::from(v)) } else {
-                    self.diags.error("E017", self.cur().span, "expected integer after `-` in range pattern");
+                    self.diags.error("E011", self.cur().span, "expected integer after `-` in range pattern");
                     None
                 }
             }
             TokKind::Char(c) => { let c = i128::from(*c); self.bump(); Some(c) }
             _ => {
-                self.diags.error("E017", self.cur().span, "expected integer or char upper bound in range pattern");
+                self.diags.error("E011", self.cur().span, "expected integer or char upper bound in range pattern");
                 None
             }
         }
@@ -454,7 +454,7 @@ impl Parser<'_> {
             TokKind::Minus => {
                 self.bump();
                 if let TokKind::Int(v) = self.cur().kind { self.bump(); Pattern::Int(-i128::from(v)) } else {
-                    self.diags.error("E017", self.cur().span, "expected integer after `-` in pattern");
+                    self.diags.error("E011", self.cur().span, "expected integer after `-` in pattern");
                     Pattern::Wild
                 }
             }
@@ -475,7 +475,7 @@ impl Parser<'_> {
                 Pattern::Variant { name, dot: false, binds: self.parse_pat_binds() }
             }
             _ => {
-                self.diags.error("E017", self.cur().span, "expected match pattern");
+                self.diags.error("E011", self.cur().span, "expected match pattern");
                 self.bump();
                 Pattern::Wild
             }

@@ -56,6 +56,27 @@ def check(qq, qqc, wd):
             assert [(e["line"], e["col"]) for e in errors] == positions, errors
             assert all(e["code"] == "E014" and "default" in e["msg"] for e in errors), errors
         preview = ("check", "--fix", "--dry-run", "--json", src.name)
+        # A malformed pattern needs a token, never a block repair. Keep all
+        # parser diagnostics out of the generic semantic fallback.
+        for code, line, col, text in (
+            ("E011", 1, 16, "import std/str:\n"),
+            ("E011", 1, 8, "struct : n int\n"),
+            ("E012", 1, 1, "true\n"),
+            ("E013", 1, 6, "test { assert(true) }\n"),
+            ("E014", 1, 3, "f(123) uint: 0\n"),
+            ("E015", 1, 10, "f(x uint[]) uint: 0\n"),
+            ("E019", 2, 2, "iface I:\n f() !bad\n"),
+            ("E011", 3, 3, "f(x int):\n match x:\n  if: return\n"),
+            ("E011", 3, 7, "f(x int):\n match x:\n  1..-: return\n"),
+        ):
+            src.write_text(text)
+            result = run(*preview, status=1, exe=exe)
+            err, = result["errors"]
+            assert (err["code"], err["line"], err["col"]) == (code, line, col), result
+            assert not result.get("edits"), result
+        assert "0..10" in answers["E011"]["action"]
+        src.write_text("f(x int) int:\n match x:\n  -5..=5: return 0\n  _: return 1\n")
+        assert run(*preview, exe=exe)["ok"]
         src.write_text("f():\n tmp byte[4] = {}\n _=tmp\ng() uint[2]: {1,2}\n")
         result = run(*preview, status=1, exe=exe)
         zero, values = result["errors"]

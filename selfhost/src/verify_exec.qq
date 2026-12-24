@@ -75,25 +75,17 @@ _exec_while(v *Ver, e *Env, tail bool, sa, sb, sc, se, sf, svid, svty uint, sfl 
  if !sfl:
   imask = loop_ind(v, &pre, e, sa, sb, sc, w, cands[..], &nc)
   for j..nc { if (imask & (1 << j)) != 0: _ = env_add_rel(e, cands[j].a, cands[j].op, cands[j].b) }
- ipc = if !sfl && sf > 0: refine_invs(v, e, se, sf, true) else: 0
- eval_cond(v, e, sa)
- if sfl { if svid < e.nloc: env_set(e, svid, v_for_ty(v.sm, svty)); if sf > 0: ipc += refine_invs(v, e, se, sf, true) }
- else: refine(v, e, sa, true)
- pu = if v.has_smt && !sfl && !e.dead: ver_push_pc(v, sa, false) else: false
- oinv = v.inv_ctx; oldb = v.loop_def_base; v.loop_def_base = v.defers.len
- v.inv_ctx = InvCtx{s=se n=sf iv=NO elem=if sfl: svid else: NO base=base + sf}
- if !e.dead { v.in_tail = v.tail_ok && v.ind_nc == 0 && sf == 0; exec_blk(v, e, sb, sc, 0); if v.ind_nc != 0 || v.inv_ctx.n != 0: check_cont_invs(v, e) }
- v.inv_ctx = oinv; v.loop_def_base = oldb
- if pu: ver_pop_pc(v, true)
- for _..ipc: ver_pop_pc(v, true)
+ if sfl { eval_cond(v, e, sa); if svid < e.nloc: env_set(e, svid, v_for_ty(v.sm, svty)) }
+ inv = InvCtx{s=se n=sf iv=NO elem=if sfl: svid else: NO base=base + sf}
+ exec_loop(v, e, inv, sb, sc, if sfl: NO else: sa)
  if tail && v.tail_ok && sf == 0 && v.ind_nc == 0 && v.inv_ctx.n == 0 { ver_env_put(v, pre); e.dead = true; return }
- ok = if sf > 0: finish_invs(v, &pre, spv, se, sf, base, t0) else: true
+ ok = if sf > 0: finish_invs(v, &pre, spv, inv, t0) else: true
  ver_env_take(v, e, pre)
  if v.has_smt: ver_pv_rest(v, spv)
  ver_havoc_mut(v, e, w); e.over = true
  if !sfl && !w.brk:
   for j..nc { if (imask & (1 << j)) != 0: _ = env_add_rel(e, cands[j].a, cands[j].op, cands[j].b) }
-  if sf > 0 && ok: _ = refine_invs(v, e, se, sf, true)
+  if sf > 0 && ok: refine_invs(v, e, se, sf)
   refine(v, e, sa, false)
   if v.has_smt: _ = ver_push_pc(v, sa, true)
 
@@ -132,14 +124,10 @@ _exec_for(v *Ver, e *Env, tail, ir, sfl bool, sa, sb, sc, sd, se, sf, svid, sv2,
   eval_cond(v, e, filter); refine(v, e, filter, true)
   if e.dead: stf = 0
   if stf > 0: base = begin_invs(v, e, se, stf)
- ipc = if stf > 0: refine_invs(v, e, se, stf, true) else: 0
- oinv = v.inv_ctx; oldb = v.loop_def_base; v.loop_def_base = v.defers.len
- v.inv_ctx = InvCtx{=s=se n=stf iv=if filter == NO: iv else: NO elem=if ir || filter != NO: NO else: svid base=base + stf}
- if !e.dead { v.in_tail = v.tail_ok && v.ind_nc == 0 && stf == 0; exec_blk(v, e, sc, sd, 0); if v.ind_nc != 0 || v.inv_ctx.n != 0: check_cont_invs(v, e) }
- v.inv_ctx = oinv; v.loop_def_base = oldb
- for _..ipc: ver_pop_pc(v, true)
+ inv = InvCtx{=s=se n=stf iv=if filter == NO: iv else: NO elem=if ir || filter != NO: NO else: svid base=base + stf}
+ exec_loop(v, e, inv, sc, sd, NO)
  if tail && v.tail_ok && stf == 0 && v.ind_nc == 0 && v.inv_ctx.n == 0 { if !skip_pre: ver_env_put(v, pre); e.dead = true; return }
- if stf > 0: _ = finish_invs(v, &pre, spv, se, stf, base, t0)
+ if stf > 0: _ = finish_invs(v, &pre, spv, inv, t0)
  ver_env_take(v, e, pre)
  if v.has_smt: ver_pv_rest(v, spv)
  ver_havoc_mut(v, e, w); e.over = true

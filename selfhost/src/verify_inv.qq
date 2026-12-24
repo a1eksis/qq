@@ -7,7 +7,8 @@ import verify_ip.*
 import verify_contract.*
 import verify_scan.*
 import verify_refine.*
-import verify: Ver, ver_rec, ver_eval, ver_exec_blk, ver_mk_goal, ver_trunc, ver_cmp_sg, ver_env_clone, ver_env_put, ver_push_pc, ver_pv_rest, ver_pv_kill, ver_forget_loc_fs
+import verify_eval: eval_cond
+import verify: Ver, InvCtx, ver_pop_pc, ver_rec, ver_eval, ver_exec_blk, ver_mk_goal, ver_trunc, ver_cmp_sg, ver_env_clone, ver_env_put, ver_push_pc, ver_pv_rest, ver_pv_kill, ver_forget_loc_fs
 
 pkg step_iv(e *Env, iv uint, v *Ver) uses alloc:
  if iv >= e.vals.len: return
@@ -171,13 +172,11 @@ pkg begin_invs(v *Ver, e *Env, is uint, in_ uint) uint uses alloc:
  for _..in_: v.inv_st.push(0)
  base
 
-pkg refine_invs(v *Ver, e *Env, is uint, in_ uint, push bool) uint uses alloc:
- cnt = 0
+pkg refine_invs(v *Ver, e *Env, is, in_ uint) uses alloc:
  for q..in_:
   ie = v.ctx.ids[is + q]
   refine(v, e, ie, true)
-  if push && !e.dead && ver_push_pc(v, ie, false): cnt++
- cnt
+  if !e.dead: _ = ver_push_pc(v, ie, false)
 
 _check_ind_cur(v *Ver, e *Env):
  if v.ind_nc == 0 || v.ind_mask == 0 || e.dead: return
@@ -199,22 +198,59 @@ pkg check_cont_invs(v *Ver, e *Env) uses alloc:
  v.peek = op
  ver_env_put(v, pe)
 
-pkg finish_invs(v *Ver, pre *Env, spv uint, is uint, in_ uint, base uint, t0 uint) bool uses alloc:
- if in_ == 0: return true
+_proved(v *Ver, inv InvCtx) bool:
+ for q..inv.n:
+  if _merge_inv(v.inv_st[inv.base - inv.n + q], v.inv_st[inv.base + q]) != ST_PROVED: return false
+ true
+
+_loop_body(v *Ver, e *Env, inv InvCtx, bs, bn, cond uint, assume bool) uses alloc:
+ pc = v.pc.len
+ if assume: refine_invs(v, e, inv.s, inv.n)
+ if cond != NO:
+  eval_cond(v, e, cond)
+  refine(v, e, cond, true)
+  if v.has_smt && !e.dead: _ = ver_push_pc(v, cond, false)
+ old = v.inv_ctx; oldb = v.loop_def_base
+ v.inv_ctx = inv; v.loop_def_base = v.defers.len
+ if !e.dead:
+  v.in_tail = v.tail_ok && v.ind_nc == 0 && inv.n == 0
+  ver_exec_blk(v, e, bs, bn, 0)
+  if v.ind_nc != 0 || inv.n != 0: check_cont_invs(v, e)
+ v.inv_ctx = old; v.loop_def_base = oldb
+ if v.has_smt:
+  while v.pc.len > pc: ver_pop_pc(v, true)
+
+pkg exec_loop(v *Ver, e *Env, inv InvCtx, bs, bn, cond uint) uses alloc:
+ assume = inv.n != 0
+ if assume && v.want_obs:
+  // Check preservation on a copy before recording observations, counts or SMT goals.
+  // An unproved entry needs no trial. Nested loops already in induction never replay.
+  if _proved(v, inv):
+   trial = ver_env_clone(v, e)
+   v.want_obs = false; v.in_ind = true
+   _loop_body(v, &trial, inv, bs, bn, cond, true)
+   v.in_ind = false; v.want_obs = true
+   ver_env_put(v, trial)
+  assume = _proved(v, inv)
+ // Recheck the condition and body from the unrefined header if any clause failed.
+ _loop_body(v, e, inv, bs, bn, cond, assume)
+
+pkg finish_invs(v *Ver, pre *Env, spv uint, inv InvCtx, t0 uint) bool uses alloc:
  ver_pv_rest(v, spv); ok = true
- for q..in_:
-  es = v.inv_st[base + q]; ps = v.inv_st[base + in_ + q]
+ base = inv.base - inv.n
+ for q..inv.n:
+  es = v.inv_st[base + q]; ps = v.inv_st[inv.base + q]
   fs = _merge_inv(es, ps)
   if fs != ST_PROVED: ok = false
-  ie = v.ctx.ids[is + q]
+  ie = v.ctx.ids[inv.s + q]
   det = if es == ST_DISPROVED: "invariant fails on entry" else: "invariant not preserved"
   ver_rec(v, pre, OK_INV, v.ctx.exprs[ie].line, fs, det, NO, ver_mk_goal(GL_BOOL, ie))
- if !ok:
+ if !ok && !v.in_ind:
   if v.track_elid:
    for j in t0..v.elid_trail.len: v.elid[v.elid_trail[j]] = 2
   if v.ip.cur_ret_fid == v.fid: ip_invalidate_ret(v)
   con_invalidate_inv(v, v.fid)
- while v.inv_st.len > base: _ = v.inv_st.pop()
+ v.inv_st.truncate(base)
  ok
 
 _add_cand(v *Ver, r Rel):
@@ -247,8 +283,8 @@ _seed_cond_cand(v *Ver, pre *Env, cond uint, w Walk) uses alloc:
 
 pkg loop_ind(v *Ver, pre, hdr *Env, cond, bs, bn uint, w Walk, out []Rel, nc *uint) uint uses alloc:
  *nc = 0
- if v.peek || v.in_ind: return 0
- v.ind_nc = 0
+ // Only an active induction search owns the shared candidate slots.
+ if v.peek || v.ind_nc != 0: return 0
  for r in pre.rels:
   ma = slot_mut(v, r.a, pre.nloc, w, v.addr_mask)
   mb = slot_mut(v, r.b, pre.nloc, w, v.addr_mask)
@@ -267,7 +303,8 @@ pkg loop_ind(v *Ver, pre, hdr *Env, cond, bs, bn uint, w Walk, out []Rel, nc *ui
    if (mask & (1 << j)) != 0 { c = v.ind_cands[j]; _ = env_add_rel(&te, c.a, c.op, c.b) }
   if cond != NO { _ = ver_eval(v, &te, cond); refine(v, &te, cond, true) }
   v.ind_mask = mask
-  if !te.dead { ver_exec_blk(v, &te, bs, bn, 0); _check_ind_cur(v, &te) }
+  // An inner continue must not check the enclosing loop before its own backedge.
+  if !te.dead: _loop_body(v, &te, InvCtx{}, bs, bn, NO, false)
   ver_env_put(v, te)
   if v.ind_mask == mask: break
   mask = if pass == 1: 0 else: v.ind_mask

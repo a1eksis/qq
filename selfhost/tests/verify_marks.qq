@@ -121,3 +121,42 @@ _exit_marks(sm *tys.Sema) uses alloc mem io:
  use live=vec.new<bool>()
  use marks=_elid_live(sm,&live,false,false)
  assert(marks.len==0)
+
+test "failed invariants recheck reachable sites and preserve independent proofs":
+ src="f(buf const []byte,n uint) uint:\n i=0\n s=0\n while i<n inv i<buf.len:\n  if i<buf.len: s+=buf[i] as uint\n  s+=buf[i] as uint\n  i++\n s\ng(n uint) uint:\n s=0\n for i..n inv i>0:\n  if i==0: s+=n/i\n  s+=n%(i|1)\n s\nh() uint:\n i=1\n while 8/i>0 inv i>0 inv i<=2 { i--; continue }\n i\n"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="inv.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"inv",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ _inv_reports(&sm)
+
+_inv_reports(sm *tys.Sema) uses alloc mem io:
+ // The range starts at zero. Assuming i>0 would hide the division entirely.
+ r=verify.run_verify(sm,verify.VerOpts{no_tests=true})
+ assert(str.contains(r.text,"[unknown] g:12 div"))
+ assert(str.contains(r.text,"[disproved] g:11 inv"))
+ assert(str.contains(r.text,"[proved] f:5 bounds"))
+ assert(str.contains(r.text,"[unknown] f:6 bounds"))
+ assert(str.contains(r.text,"[unknown] f:4 inv"))
+ // The backedge can reach zero. Neither the condition nor its sibling clause can assume i>0.
+ assert(str.contains(r.text,"[unknown] h:17 div"))
+ assert(str.contains(r.text,"2 proved, 1 disproved, 6 unknown, 0 assumed (2 elidable)"))
+ j=verify.run_verify(sm,verify.VerOpts{no_tests=true json=true})
+ assert(str.contains(j.text,"\"line\":6,\"kind\":\"bounds\",\"status\":\"unknown\""))
+ assert(str.contains(j.text,"\"line\":12,\"kind\":\"div\",\"status\":\"unknown\""))
+ assert(str.contains(j.text,"\"elidable\":2,"))
+ c=verify.run_verify(sm,verify.VerOpts{counts_only=true})
+ assert(c.proved==2 && c.disproved==1 && c.unknown==6 && c.assumed==0)
+
+test "only continues of the current loop check its invariants":
+ src="f(n uint) uint:\n i=1\n s=0\n while i<3 inv i>0:\n  s+=9/i\n  k=0\n  i=0\n  while k<n { k++; continue }\n  if k<=n: i=3\n s\nmain() uint: f(2)\n"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="nested.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"nested",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ r=verify.run_verify(&sm,verify.VerOpts{counts_only=true})
+ assert(r.proved==2 && r.unknown==0 && r.disproved==0)

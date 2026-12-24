@@ -4,7 +4,7 @@ import std/map
 import std/str
 import std/vec
 
-/// Owns its tables and borrows the strings in `argv`.
+/// Owns its tables and borrows argument strings. A lone `-` stays in `pos`. Tokens after `--` go to `rest` unchanged.
 struct Args:
  flags map.StrMap
  vals vec.Vec<str>
@@ -22,11 +22,19 @@ CLI_MISSING_VALUE = 2 as uint
 /// Borrowed flag name and reason returned by `Args.validate`.
 struct Issue: kind uint, name str
 
+/// Formats the offending option and an optional usage line for `io.eprintln`.
+Issue.message(usage str="") str.Buf uses alloc:
+ reason=if kind==CLI_MISSING_VALUE: "missing value for option" else: "unknown option"
+ b=f"{reason} '{name}'"
+ if usage.len>0 { b.push_byte('\n'); b.push(usage) }
+ b
+
 _takes_val(valued,name str) bool:
  i=0; n0=name[0]; nl=name.len
  // A fast first-byte match may land inside a name. Check both boundaries below.
  if valued.len>=8&&valued[0]!=n0:
   i=str.index_of_byte(valued,n0) else return false
+  if nl==1&&n0!=','&&valued[i-1]==','&&(i+1==valued.len||valued[i+1]==','): return true
  while i<valued.len:
   s=i
   while i<valued.len&&valued[i]!=',': i++
@@ -35,7 +43,6 @@ _takes_val(valued,name str) bool:
  false
 
 _is_neg_num(s str) bool:
- if !str.is_digit(s[0]): return false
  i=1; dots=0; exponent=false
  while i<s.len:
   c=s[i]
@@ -50,38 +57,58 @@ _is_neg_num(s str) bool:
   i++
  true
 
-/// From `start`, flags listed in `valued` (e.g. "o,j,out") take the next token unless it is `--`. Any flag accepts `=value`. Repeats keep the last supplied value. A lone `-` is positional.
-parse(argv const []str,start uint,valued str="") Args uses alloc:
+// Specialise the same parser for slices and process arguments. Only the latter reads argv via arg().
+struct _Process: len uint
+
+_parse<T>(argv T,start uint,valued str) Args:
  flags=map.str_new(); vals=vec.new<str>(); pos=vec.new<str>(); rest=vec.new<str>(); opts=vec.new<_Opt>()
  i=start
+ // Allow a flag-heavy command to skip the first growth without allocating for every positional.
+ if start<argv.len&&argv.len-start>8:
+  first=if T.kind=="slice": argv[start] else: arg(start)
+  if first.len>=2&&first[0]=='-': opts.reserve(16)
  while i<argv.len:
-  a=argv[i]; i++
+  a=if T.kind=="slice": argv[i] else: arg(i)
+  i++
   if a.len<2||a[0]!='-':
-   begin=i-1
-   while i<argv.len&&(argv[i].len<2||argv[i][0]!='-'): i++
-   if i-begin==1: pos.push(a) else { pos.reserve(i-begin); for k in begin..i: pos.push(argv[k]) }
+   if T.kind=="slice":
+    begin=i-1
+    while i<argv.len&&(argv[i].len<2||argv[i][0]!='-'): i++
+    if i-begin==1: pos.push(a) else: pos.extend_slice(argv[begin..i])
+   else: pos.push(a)
    continue
   long=a[1]=='-'
   body=a[if long: 2 else: 1..]
-  if body.len==0 { rest.reserve(argv.len-i); for k in i..argv.len: rest.push(argv[k]); break } // --
+  if body.len==0:
+   rest.reserve(argv.len-i)
+   for k in i..argv.len: rest.push(if T.kind=="slice": argv[k] else: arg(k))
+   break
   if body[0] in '-','=' { pos.push(a); continue }
-  num=!long&&_is_neg_num(body)
+  num=!long&&str.is_digit(body[0])&&_is_neg_num(body)
   if !num&&body.len>1:
    if eq=str.index_of_byte(body,'='):
     name=body[..eq]; vals.push(body[eq+1..]); flags.set(name,vals.len); opts.push(_Opt{name=name value_index=vals.len}); continue
   if body.len<=valued.len&&_takes_val(valued,body):
-   if i<argv.len&&argv[i]!="--":
-    vals.push(argv[i]); flags.set(body,vals.len); opts.push(_Opt{name=body value_index=vals.len}); i++; continue
+   if i<argv.len:
+    next=if T.kind=="slice": argv[i] else: arg(i)
+    if next.len!=2||next[0]!='-'||next[1]!='-':
+     vals.push(next); flags.set(body,vals.len); opts.push(_Opt{name=body value_index=vals.len}); i++; continue
   elif num { pos.push(a); continue }
   opts.push(_Opt{name=body value_index=0})
   // Skip the lookup if a repeat can neither grow the table nor erase a value.
   if flags.len==0||vals.len==0&&flags.spare()!=0||!flags.has(body): flags.set(body,0)
  Args{=flags vals pos rest _opts=opts}
 
-/// Returns true iff flag `name` was supplied (boolean or valued).
+/// Parses `argv` from `start`. Names in `valued` (e.g. `"o,tag"`) take the next token unless it is `--`. Any flag accepts `=value`. Repeats keep the last supplied value.
+parse(argv const []str,start uint,valued str="") Args uses alloc: _parse(argv,start,valued)
+
+/// Parses process arguments after the program name. `cli.args("o,tag")` accepts `-o file` and repeated `--tag=value`. See `parse` for the slice form.
+args(valued str="") Args uses io alloc: _parse(_Process{len=args_len()},1,valued)
+
+/// Returns true if flag `name` was supplied (boolean or valued).
 Args.has(name str) bool: flags.has(name)
 
-/// Returns the last value supplied for flag `name`, or `none` if absent/boolean.
+/// Returns the last supplied value, or `none` if no occurrence of `name` had a value.
 Args.get(name str) ?str:
  v=flags.get(name)?
  if v>0&&v<=vals.len: vals[v-1] else: none
@@ -103,7 +130,20 @@ Args.get_at(name str,i uint) ?str:
    n++
  none
 
-/// Returns the first unknown or valueless required flag using comma-separated flag names.
+/// Borrows the values supplied for one flag, in command-line order.
+struct Values: _args const *Args, _name str, _i uint
+
+/// Iterates over supplied values in one pass. `for tag in a.values("tag")` includes empty values and skips bare flags.
+Args.values(name str) Values: Values{_args=self _name=name}
+
+/// Returns the next value or `none` when the iterator is exhausted.
+Values.next() ?str:
+ while _i<_args._opts.len:
+  o=_args._opts[_i]; _i++
+  if o.name==_name&&o.value_index>0&&o.value_index<=_args.vals.len: return _args.vals[o.value_index-1]
+ none
+
+/// Returns the first unknown flag or missing value. List all names in `known` and repeat the value-taking names in `valued`.
 Args.validate(known str,valued str="") ?Issue:
  for i in 0.._opts.len:
   o=_opts[i]
@@ -122,10 +162,10 @@ Args.get_u64(name str) ?uint:
 Args.get_i64(name str) ?int:
  str.parse_i64(get(name)?) !_: return none
 
-/// Number of positional arguments.
+/// Counts positional arguments before `--`, including a lone `-` for stdin.
 Args.pos_len() uint: pos.len
 
-/// Returns positional argument `i` with a bounds check. The name `pos_at` avoids a clash with the `pos` field.
+/// Returns positional argument `i`. Check `i < a.pos_len()` first.
 Args.pos_at(i uint) str req i<pos.len: pos[i]
 
 /// Releases internal storage (does not free borrowed `argv` strings).
@@ -200,6 +240,9 @@ test "cli repeated valued and boolean option access":
  assert((a.get_at("tag",2) ?? "")=="third")
  assert(a.get_at("tag",3)==none&&a.get_at("v",0)==none)
  assert((a.get("tag") ?? "")=="third"&&a.rest.len==0)
+ a=parse(["-v=1","-q=q","-v","-v=","-v=3"],0)
+ it=a.values("v")
+ assert(it.next()=="1"&&it.next()==""&&it.next()=="3"&&it.next()==none&&a.count("v")==4)
  a=parse(["qq","-o","first","-o","--"],1,"o")
  assert(a.count("o")==2&&(a.get("o") ?? "")=="first")
  assert((a.get_at("o",0) ?? "")=="first"&&a.get_at("o",1)==none)
@@ -213,9 +256,11 @@ test "cli structured option validation":
  a=parse(["qq","--wat","--"],1)
  issue=a.validate("out,verbose")?
  assert(issue.kind==CLI_UNKNOWN&&issue.name=="wat")
+ unknown=issue.message(); assert(unknown=="unknown option 'wat'")
  a=parse(["qq","--out","--"],1,"out")
  issue=a.validate("out,verbose","out")?
  assert(issue.kind==CLI_MISSING_VALUE&&issue.name=="out")
+ msg=issue.message("tool --out PATH"); assert(msg=="missing value for option 'out'\ntool --out PATH")
  a=parse(["qq","-","--verbose","--"],1)
  assert(a.validate("verbose")==none&&a.pos_at(0)=="-")
 

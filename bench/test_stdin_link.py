@@ -158,7 +158,7 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
     prog = tmp / "stdin_app.qq"
     prog.write_text(
         "import std/io\n"
-        "import std/os\n"
+        "import std/cli\n"
         "import std/str\n"
         "count_raw() uint!read uses io:\n"
         " buf byte[17]\n"
@@ -169,7 +169,16 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
         "  total += n\n"
         " total\n"
         "main() int uses io alloc:\n"
-        " mode = if os.argc() > 1: os.argv(1) else: \"all\"\n"
+        " opts = cli.args(\"tag\")\n"
+        " if e = opts.validate(\"tag\", \"tag\"):\n"
+        "  msg = e.message(\"tool [--tag TEXT] -\")\n"
+        "  io.eprintln(msg)\n"
+        "  return 2\n"
+        " mode = if opts.pos_len() > 0: opts.pos_at(0) else: \"all\"\n"
+        " if mode == \"-\":\n"
+        "  for tag in opts.values(\"tag\"): io.println(tag)\n"
+        "  for v in opts.rest: io.println(v)\n"
+        "  mode = \"all\"\n"
         " if mode == \"all\":\n"
         "  b = io.read_stdin() !read { io.eprintln(\"read_err\"); return 1 }\n"
         "  io.print(f\"len={b.len}:\"); io.print(b.as_str())\n"
@@ -206,6 +215,11 @@ def test_safe_stdin(qq: Path, env: dict[str, str], tmp: Path) -> None:
 
         p = run([*cmd_prefix, "all"], tmp, env, stdin_bytes=big_payload)
         assert p.stdout == f"len={len(big_payload)}:".encode() + big_payload, (label, len(p.stdout))
+
+        p = run([*cmd_prefix, "--tag=one", "--tag", "two", "-", "--", "--raw"], tmp, env, stdin_bytes=b"x")
+        assert p.stdout == b"one\ntwo\n--raw\nlen=1:x", (label, p.stdout)
+        p = run([*cmd_prefix, "--tag", "--", "-"], tmp, env, expect=2)
+        assert p.stderr == b"missing value for option 'tag'\ntool [--tag TEXT] -\n", (label, p.stderr)
 
         p = run([*cmd_prefix, "cap"], tmp, env, stdin_bytes=b"abcdefg")
         assert p.stdout == b"a=abcde|n=2|b=fg", (label, p.stdout)

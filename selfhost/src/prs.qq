@@ -4,7 +4,7 @@ import ast.*; import tok.*
 MAX_NEST = 512; MAX_CHAIN = 256
 
 struct Mark:
- pos, errs, handler_end, handler_colon uint
+ pos, errs, body_end, body_colon uint
  silent, pending_gt, pending_eq bool
  tdepth, depth uint
 
@@ -39,7 +39,7 @@ struct Parser:
  sc *Scratch
  file uint
  toks []Tok
- pos, handler_end, handler_colon uint
+ pos, body_end, body_colon uint
  no_icatch, in_inline_arm, stop_as, in_arg, in_list_item, in_brace, in_inline_if, pending_gt, pending_eq, depth_hit bool
  val_end, tdepth, depth, fmt_at, brace_depth uint
  fmt_tail str
@@ -94,7 +94,7 @@ Parser.open_frame(mode uint, ind_err str, val_block bool = false, if_branch bool
     if !depth_hit: err_code(ctx, "E010", file, col_ln, col_col, "indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn")
     return Frame{=mode saved_brace=sb saved_iif=si saved_ve=sv}
    if mode == 1 { if if_branch { in_inline_if = true }; val_end = if val_block: 3 else: 0 }
-   return Frame{=kind=if mode == 0: 4 else: 3 mode saved_brace=sb saved_iif=si saved_ve=sv}
+   return Frame{=kind=if mode == 0: 4 else: 3 mode bef=pos saved_brace=sb saved_iif=si saved_ve=sv}
  if mode != 0: perr("expected `:` or `{`", "E010")
  Frame{=mode saved_brace=sb saved_iif=si saved_ve=sv}
 
@@ -121,6 +121,8 @@ Parser.frame_next(fr *Frame) bool:
 
 Parser.frame_step(fr *Frame, fn_body bool = false) uses alloc mem io:
  if fr.kind == 3:
+  // A single inline statement or match arm starts just after its colon.
+  pexpr.note_list_body(self,fr.bef-1)
   if fr.mode == 1 && !fr.saved_brace && !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_SEMI && !depth_hit:
    t = &toks.ptr[pos]; err_code(ctx, "E017", file, t.line, t.col, "use `{ ... }` for multiple statements after `:`")
    if fn_body: recover_line()
@@ -306,11 +308,11 @@ Parser.bad_e() uint uses alloc:
  t = cur(); add_e(ctx, mk_e(EK_INT, file, t.line, t.col))
 
 Parser.save() Mark:
- Mark{=pos errs=ctx.errs silent=ctx.silent pending_gt pending_eq tdepth depth handler_end handler_colon}
+ Mark{=pos errs=ctx.errs silent=ctx.silent pending_gt pending_eq tdepth depth body_end body_colon}
 
 Parser.restore(m Mark):
  pos = m.pos
- handler_end=m.handler_end; handler_colon=m.handler_colon
+ body_end=m.body_end; body_colon=m.body_colon
  ctx.errs = m.errs
  ctx.silent = m.silent
  pending_gt = m.pending_gt

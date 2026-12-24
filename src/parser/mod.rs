@@ -24,7 +24,7 @@ const VE_SHIFT: u32 = 18;
 const VE_MASK: usize = 3 << 18;
 
 #[derive(Clone, Copy)]
-pub(super) struct Mark { handler: (usize, usize), pub(super) pos: usize, pub(super) prev_span: Span, pub(super) diags_len: usize, pub(super) pending_gt: bool, pub(super) type_arg_depth: usize, pub(super) depth: u32 }
+pub(super) struct Mark { list_body: (usize, usize), pub(super) pos: usize, pub(super) prev_span: Span, pub(super) diags_len: usize, pub(super) pending_gt: bool, pub(super) type_arg_depth: usize, pub(super) depth: u32 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BlockMode { SingleInline, MultiInline }
@@ -58,7 +58,7 @@ pub struct Parser<'a> {
     pub(super) tokens: &'a [Token],
     pub(super) pos: usize,
     pub(super) prev_span: Span,
-    handler: (usize, usize),
+    list_body: (usize, usize),
     pub(super) no_inline_catch: bool,
     pub(super) in_inline_arm: bool,
     pub(super) stop_at_as: bool,
@@ -100,11 +100,11 @@ impl Parser<'_> {
     }
 
     pub(super) fn save(&self) -> Mark {
-        Mark { handler: self.handler, pos: self.pos, prev_span: self.prev_span, diags_len: self.diags.items.len(), pending_gt: self.pending_gt, type_arg_depth: self.type_arg_depth, depth: self.depth }
+        Mark { list_body: self.list_body, pos: self.pos, prev_span: self.prev_span, diags_len: self.diags.items.len(), pending_gt: self.pending_gt, type_arg_depth: self.type_arg_depth, depth: self.depth }
     }
 
     pub(super) fn restore(&mut self, m: Mark) {
-        (self.handler, self.pos, self.prev_span, self.pending_gt, self.type_arg_depth, self.depth) = (m.handler, m.pos, m.prev_span, m.pending_gt, m.type_arg_depth, m.depth);
+        (self.list_body, self.pos, self.prev_span, self.pending_gt, self.type_arg_depth, self.depth) = (m.list_body, m.pos, m.prev_span, m.pending_gt, m.type_arg_depth, m.depth);
         self.diags.items.truncate(m.diags_len);
     }
 
@@ -303,7 +303,7 @@ impl Parser<'_> {
             if opts.require_delim { self.expect(&TokKind::Colon, "`:` or `{`"); }
             return items;
         }
-        let colon_sp = self.prev_span;
+        let colon = self.pos - 1;
         if self.eat(&TokKind::Newline) {
             self.in_brace = false; self.no_inline_catch = false; self.set_in_inline_if(false); self.set_val_end(if opts.val_block { 2 } else { 0 });
             if self.eat(&TokKind::Indent) {
@@ -328,7 +328,7 @@ impl Parser<'_> {
             return items;
         }
         if self.brace_depth > 0 && opts.require_indent && self.cur().nl_before {
-            self.diags.error("E010", colon_sp, "indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn");
+            self.diags.error("E010", self.tokens[colon].span, "indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn");
             return items;
         }
         if opts.mode == BlockMode::SingleInline {
@@ -336,6 +336,7 @@ impl Parser<'_> {
             self.set_val_end(if opts.val_block { 3 } else { 0 });
             if !self.at_stmt_end() && let Some(v) = parse_item(self) {
                 items.push(v);
+                self.note_list_body(colon);
                 if opts.fn_body && self.at(&TokKind::Comma) { self.statement_comma(true); }
                 if !prev_brace && !opts.allow_comma && self.at(&TokKind::Semi) {
                     self.diags.error("E017", self.cur().span, "use `{ ... }` for multiple statements after `:`");

@@ -1,4 +1,4 @@
-"""Guard against a second handler statement becoming an unconditional argument."""
+"""Guard against a second indented statement becoming an unconditional argument."""
 import argparse
 import json
 import os
@@ -29,6 +29,14 @@ wrapper() int!stop:
   -1)
 main() int: wrapper() !stop: 9
 """
+ESCAPED = r'''label() str!bad: "ok"
+pair(x str,y uint=0) uint: x.len+y
+main() uint uses alloc:
+ a=f"{pair(label() !bad:
+  \"two\"
+ 3)}"
+ 0
+'''
 CONTROLS = """both() uint!bad|other: fail other
 identity<T>(x T) T: x
 label() str!bad: "ok"
@@ -67,6 +75,17 @@ world"
 lines" 3)
  assert(a==7 && b==8 && c==7 && d==4 && e==9 && f==7)
  assert(g==7 && h==7 && i==7 && j==7 && k==5)
+ p=take(if true { 7 } else:
+  tick(),
+  1)
+ q=take(if true { 7 } else {
+  tick()
+  tick()
+ })
+ r=take(match true:
+  _: 7,
+  1)
+ assert(p==8 && q==7 && r==8)
  count
 """
 
@@ -85,16 +104,26 @@ def check(driver, folder):
         HEADER + AMBIGUOUS.replace("take(", "(1, "),
         HEADER + AMBIGUOUS.replace("load()", "if false: 9 else: load()"),
         HEADER + AMBIGUOUS.replace("!bad:", "!bad: // fallback"),
+        HEADER + AMBIGUOUS.replace("load() !bad:", "if true { 7 } else:"),
+        HEADER + AMBIGUOUS.replace("!bad:", "!bad: if false { 2 } else:"),
+        HEADER + AMBIGUOUS.replace("!bad:", "catch bad: if false: 2 else:"),
+        HEADER + AMBIGUOUS.replace("load() !bad:", "trust:"),
+        HEADER + AMBIGUOUS.replace("load() !bad:\n  tick()", "match true:\n  _ => tick()"),
         NEGATIVE,
+        ESCAPED,
     ):
         report = run(body, "check", "--json")
         assert report.returncode == 1, (driver, body, report.stdout, report.stderr)
         errors = json.loads(report.stdout)["errors"]
         where = [(e["code"], e["line"], e["col"]) for e in errors]
-        stop = body.rindex("bad:") + len("bad")
+        stop = body.rindex(":", 0, body.rindex("\n "))
         assert where == [("E010", body.count("\n", 0, stop) + 1, stop - body.rindex("\n", 0, stop))], errors
         assert "'{ ... }'" in errors[0]["msg"] and "','" in errors[0]["msg"], errors
 
+    same_line = ESCAPED.replace(r'\"two\"' + "\n", 'r"two\n"')
+    same_line = same_line.replace("pair(x", "pair(h,x").replace("pair(label", r'pair(\"one\", label')
+    result = run(same_line, "check", "--json")
+    assert not result.returncode, (driver, result.stdout, result.stderr)
     result = run(CONTROLS, "run", "-t", "interp")
     assert not result.returncode, (driver, result.returncode, result.stdout, result.stderr)
 

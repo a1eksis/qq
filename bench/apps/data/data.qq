@@ -1,0 +1,201 @@
+/// Summarise service errors and slow requests across CSV and NDJSON.
+import std/bufio
+import std/bytes
+import std/csv
+import std/fs
+import std/html
+import std/io
+import std/json
+import std/owned_map
+import std/serde
+import std/str
+import std/toml
+import std/vec
+
+struct Policy: title,region str,min_status,slow_ms uint,include_slow bool
+struct Service: service,hits uint,bytes uint,worst_ms uint,note str.Buf
+struct Report:
+ rows,invalid,selected uint
+ index owned_map.OwnedStrMap<uint>
+ groups vec.Vec<Service>
+
+value(d const *toml.Doc,key str,kind toml.ValKind) ?str:
+ i=d.find("",key) else return none
+ if d.val_kind(i)!=kind: return none
+ d.val(i)
+
+printable(s str) bool:
+ for b in s: if b < 32: return false
+ true
+
+// Limit the policy to bare keys, one value per line and literal strings.
+spelling(src str,d const *toml.Doc) bool:
+ for raw in str.lines(src):
+  line=str.trim(raw)
+  if line.len==0||line[0]=='#': continue
+  left,right=str.split_once(line,"=") else return false
+  key=str.trim(left)
+  if d.find("",key)==none: return false
+  v=str.trim(right)
+  if key=="title"||key=="region":
+   if v.len<2||v[0]!='\''||v[v.len-1]!='\''||str.contains(v[1..v.len-1],"'"): return false
+  elif str.contains(v,"#"): return false
+ true
+
+policy(d const *toml.Doc,src str) ?Policy:
+ if d.len()!=5||!spelling(src,d): return none
+ title=value(d,"title",.str_) else return none
+ region=value(d,"region",.str_) else return none
+ status=value(d,"min_status",.int_) else return none
+ slow=value(d,"slow_ms",.int_) else return none
+ include=value(d,"include_slow",.bool_) else return none
+ floor=str.parse_u64_strict(status) !_: return none
+ limit=str.parse_u64_strict(slow) !_: return none
+ if title.len==0||title.len > 128||region.len==0||region.len > 128: return none
+ if !printable(title)||!printable(region): return none
+ if floor < 100||floor > 599||limit > 86400000: return none
+ Policy{=title region min_status=floor slow_ms=limit include_slow=include=="true"}
+
+Report.add(p const *Policy,service uint,local bool,status,latency,size uint,note str) bool uses alloc:
+ if service==0||service > 1000000000: return false
+ if status < 100||status > 599||latency > 86400000||size > 1000000000||note.len > 256: return false
+ if !printable(note): return false
+ if !local||(status < p.min_status&&(!p.include_slow||latency < p.slow_ms)): return true
+ selected++
+ // Use SipHash-1-3 over the eight little-endian bytes of the service ID.
+ key byte[8]
+ bytes.write_u64_le(key[..],0,service)
+ pos=*index.get_or_put(key[..] as str,groups.len)
+ if pos==groups.len: groups.push(Service{service=service note=str.buf_from(note)})
+ g=&groups[pos]
+ g.hits++
+ g.bytes+=size
+ g.worst_ms max=latency
+ true
+
+number(reader *csv.Reader,scratch *str.Buf) ?uint uses alloc:
+ f=reader.next_field(scratch) !_: return none
+ v=f else return none
+ if v.end_row: return none
+ str.parse_u64_strict(v.val) !_: return none
+
+Report.csv_line(p const *Policy,src str,region,scratch *str.Buf) bool uses alloc:
+ r=csv.reader(src)
+ service=number(&r,scratch) else return false
+ place=r.next_field(region) !_: return false
+ name=place else return false
+ if name.end_row||name.val.len==0||name.val.len > 32||!printable(name.val): return false
+ if !str.is_utf8(name.val): return false
+ local=name.val==p.region
+ status=number(&r,scratch) else return false
+ latency=number(&r,scratch) else return false
+ size=number(&r,scratch) else return false
+ last=r.next_field(scratch) !_: return false
+ note=last else return false
+ note.end_row&&str.is_utf8(note.val)&&add(p,service,local,status,latency,size,note.val)
+
+decode(raw str,out *str.Buf) bool uses alloc:
+ if raw.len < 2||raw[0]!='"': return false
+ out.clear()
+ json.unescape_str(raw[1..raw.len-1],out) !_: return false
+ true
+
+Report.json_line(p const *Policy,src str,region,note *str.Buf) bool uses alloc:
+ it=json.obj_iter(src)
+ service=0
+ status=0
+ latency=0
+ size=0
+ seen=0
+ count=0
+ while it.next() as kv:
+  k,v=kv
+  count++
+  if k=="service":
+   service=str.parse_u64_strict(v) !_: return false
+   seen|=1
+  elif k=="region":
+   if !decode(v,region): return false
+   seen|=2
+  elif k=="status":
+   status=str.parse_u64_strict(v) !_: return false
+   seen|=4
+  elif k=="latency_ms":
+   latency=str.parse_u64_strict(v) !_: return false
+   seen|=8
+  elif k=="bytes":
+   size=str.parse_u64_strict(v) !_: return false
+   seen|=16
+  elif k=="note":
+   if !decode(v,note): return false
+   seen|=32
+  else: return false
+ if !it.ok()||count!=6||seen!=63: return false
+ if region.len==0||region.len > 32||!printable(region.as_str()): return false
+ add(p,service,region.as_str()==p.region,status,latency,size,note.as_str())
+
+Report.read(p const *Policy,path str,is_csv bool)!open|read|toolong|header uses io alloc:
+ input=bufio.reader_file(fs.open(path)?,65536)
+ line=str.buf_new()
+ if is_csv:
+  input.read_line_into(&line,8192)? &&line.as_str()=="service,region,status,latency_ms,bytes,note" else header
+ region=str.buf_new()
+ note=str.buf_new()
+ while true:
+  line.clear()
+  // Leave room for CR before LF. Discard the rest of an oversized record.
+  got=input.read_line_into(&line,8193) !toolong {
+   _=input.skip_until('\n')?
+   rows++
+   invalid++
+   continue
+  } !read: fail read
+  if !got: break
+  rows++
+  if line.len > 8192:
+   invalid++
+   continue
+  ok=if is_csv: csv_line(p,line.as_str(),&region,&note) else: json_line(p,line.as_str(),&region,&note)
+  if !ok: invalid++
+
+flush(out *str.Buf)!write uses io:
+ if out.len>=65536:
+  io.write_all_fd(1,out.as_str()) else write
+  out.clear()
+
+Report.render(title str)!write uses io alloc:
+ out=str.buf_with_cap(65536+2048)
+ out.push_byte('{')
+ json.push_kv_str(&out,true,"title",title)
+ json.push_kv_u64(&out,false,"rows",rows)
+ json.push_kv_u64(&out,false,"invalid",invalid)
+ json.push_kv_u64(&out,false,"selected",selected)
+ out.push(",\"services\":[")
+ for i..groups.len:
+  if i!=0: out.push_byte(',')
+  serde.to_json(&groups[i],&out)
+  flush(&out)?
+ out.push("]}\n<table><caption>")
+ html.push_escaped(&out,title)
+ out.push("</caption>")
+ for i..groups.len:
+  g=&groups[i]
+  out.push(f"<tr><td>{g.service}</td><td>{g.hits}</td><td>{g.bytes}</td><td>{g.worst_ms}</td><td>")
+  html.push_escaped(&out,g.note.as_str())
+  out.push("</td></tr>")
+  flush(&out)?
+ out.push("</table>\n")
+ io.write_all_fd(1,out.as_str()) else write
+
+main() int uses io alloc:
+ if args_len()!=5||arg(1)!="keyed": return 2
+ text=fs.read_limit(arg(2),4096) !_: return 1
+ doc=toml.parse(text.as_str()) !_: return 1
+ config=policy(&doc,text.as_str()) else return 1
+ table=owned_map.new<uint>()
+ report=Report{index=table groups=vec.new<Service>()}
+ report.read(&config,arg(3),true) !_: return 1
+ report.read(&config,arg(4),false) !_: return 1
+ report.groups.sort_by_key(|g|g.service)
+ report.render(config.title) !_: return 1
+ 0

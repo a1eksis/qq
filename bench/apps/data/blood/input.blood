@@ -1,0 +1,112 @@
+namespace data
+
+@inline
+priv fn csv_number(d: [u8], mut at: u64) -> u64 fails { Invalid } {
+    let start = at
+    let end = d.find_byte(start, d.len(), ',')
+    if end == d.len() { fail Invalid {} }
+    at = end + 1
+    if end > start + 1 && d[start] == '"' && d[end - 1] == '"' {
+        return decimal(d[start + 1..end - 1])?
+    }
+    decimal(d[start..end])?
+}
+
+// The common path borrows a span. Only doubled quotes need an unescape buffer.
+priv fn csv_text(d: [u8], mut at: u64, last: bool) -> str fails { Invalid, std.Malformed } {
+    let start = at
+    let end = d.len()
+    let out = std.bytes.Bytes.new()
+    let lo = start
+    let hi = end
+    if start < end && d[start] == '"' {
+        lo += 1
+        loop {
+            hi = d.find_byte(lo, end, '"')
+            if hi == end { fail Invalid {} }
+            at = hi + 1
+            if at == end || d[at] != '"' { break }
+            out.push_bytes(d[lo..at])
+            lo = at + 1
+        }
+    } else {
+        hi = d.find_byte2(start, end, ',', '"')
+        at = hi
+    }
+    if last {
+        if at != end { fail Invalid {} }
+    } else {
+        if at == end || d[at] != ',' { fail Invalid {} }
+        at += 1
+    }
+    if out.is_empty() { return std.text.from_utf8_slice(d[lo..hi])? }
+    out.push_bytes(d[lo..hi])
+    std.bytes.Bytes.into_str(move out)?
+}
+
+priv fn csv_record(d: [u8]) -> Event fails { Invalid, std.Malformed } {
+    let at: u64 = 0
+    let service = csv_number(d, mut at)?
+    let r#region = csv_text(d, mut at, false)?
+    let status = csv_number(d, mut at)?
+    let latency_ms = csv_number(d, mut at)?
+    let bytes = csv_number(d, mut at)?
+    let note = csv_text(d, mut at, true)?
+    Event { service, r#region, status, latency_ms, bytes, note }
+}
+
+priv fn process(mut report: Report, cfg: Policy, line: [u8], csv: bool) {
+    report.rows += 1
+    try {
+        let event = if csv { csv_record(line)? } else { std.json.decode_bytes<Event>(line)? }
+        add(mut report, cfg, move event)
+    } catch {
+        Invalid {} | std.Malformed { .. } | std.json.Bad { .. } => report.invalid += 1
+    }
+}
+
+priv fn scan(path: str, csv: bool, cfg: Policy, mut report: Report)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(65536 + 8193)
+    let header = csv
+    let dropping = false
+    loop {
+        let eof = std.sys.Fs.read_some_max(fd, mut buf, 65536)? == 0
+        let src = buf.view_of()
+        let at: u64 = 0
+        while at < src.len() {
+            let lf = src.find_byte(at, src.len(), '\n')
+            if lf == src.len() && !eof { break }
+            let end = if lf < src.len() && lf > at && src[lf - 1] == '\r' { lf - 1 } else { lf }
+            let line = src[at..end]
+            if header {
+                if std.bytes.cmp(line, "service,region,status,latency_ms,bytes,note") != .Equal {
+                    fail Invalid {}
+                }
+                header = false
+            } else if dropping {
+                dropping = false
+            } else if line.len() > 8192 {
+                report.rows += 1
+                report.invalid += 1
+            } else {
+                process(mut report, cfg, line, csv)
+            }
+            at = lf + 1
+        }
+        if eof { break }
+        buf.consume(at)
+        if buf.len() > 8193 {
+            if header { fail Invalid {} }
+            if !dropping {
+                report.rows += 1
+                report.invalid += 1
+                dropping = true
+            }
+            buf.clear()
+        }
+    }
+    if header { fail Invalid {} }
+}

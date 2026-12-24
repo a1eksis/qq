@@ -1,0 +1,81 @@
+namespace data
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Event {
+    service: u64
+    r#region: str
+    status: u64
+    latency_ms: u64
+    bytes: u64
+    note: str
+}
+
+priv struct Service {
+    service: u64
+    hits: u64
+    bytes: u64
+    worst_ms: u64
+    note: str
+}
+
+priv struct Report {
+    index: std.SecureMap<u64, ()>
+    services: Vec<Service> = []
+    rows: u64 = 0
+    invalid: u64 = 0
+    selected: u64 = 0
+}
+
+@inline
+priv fn has_control(d: [u8]) -> bool {
+    for c in d {
+        if c < 32 { return true }
+    }
+    false
+}
+
+priv fn add(mut report: Report, cfg: Policy, move event: Event) {
+    if event.service == 0 || event.service > 1000000000 ||
+       event.status < 100 || event.status > 599 || event.latency_ms > 86400000 ||
+       event.bytes > 1000000000 || event.r#region.is_empty() ||
+       event.r#region.len() > 32 || event.note.len() > 256 ||
+       has_control(event.r#region) || has_control(event.note) {
+        report.invalid += 1
+        return
+    }
+    if event.r#region != cfg.r#region { return }
+    if event.status < cfg.min_status && !(cfg.include_slow && event.latency_ms >= cfg.slow_ms) { return }
+    report.selected += 1
+    // SecureMap.put returns the insertion index, stable until aggregation ends.
+    let i = report.index.put(event.service, ())
+    if i == report.services.len() {
+        report.services.push(Service {
+            service: event.service, hits: 1, bytes: event.bytes,
+            worst_ms: event.latency_ms, note: move event.note,
+        })
+    } else {
+        report.services[i].hits += 1
+        report.services[i].bytes += event.bytes
+        if event.latency_ms > report.services[i].worst_ms {
+            report.services[i].worst_ms = event.latency_ms
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 4 || args[0] != "keyed" { return 2 }
+    try {
+        let cfg = policy(args[1])?
+        // Reserve a small table so even the first four services use SipHash-1-3.
+        let report = Report { index: std.SecureMap.with_capacity(8)? }
+        scan(args[2], true, cfg, mut report)?
+        scan(args[3], false, cfg, mut report)?
+        report.services.sort_by { a, b => a.service.cmp(b.service) }
+        emit(cfg.title, report)?
+        0
+    } catch {
+        Invalid {} | std.Malformed { .. } | std.sys.IoError { .. } => 1
+    }
+}

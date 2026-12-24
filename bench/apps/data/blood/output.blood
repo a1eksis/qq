@@ -1,0 +1,75 @@
+namespace data
+
+priv fn html(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let escape = match bytes[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => continue
+        }
+        out.push_bytes(bytes[start..i])
+        out.push_str(escape)
+        start = i + 1
+    }
+    out.push_bytes(bytes[start..])
+}
+
+priv fn flush(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() >= 65536 {
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+    }
+}
+
+priv fn emit(title: str, report: Report)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(65536 + 2048)
+    out.push_str("{\"title\":")
+    std.json.push_str(mut out, title)
+    out.push_str(",\"rows\":")
+    out.push_u64(report.rows)
+    out.push_str(",\"invalid\":")
+    out.push_u64(report.invalid)
+    out.push_str(",\"selected\":")
+    out.push_u64(report.selected)
+    out.push_str(",\"services\":[")
+    for i in 0..report.services.len() {
+        let s = report.services[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"service\":")
+        out.push_u64(s.service)
+        out.push_str(",\"hits\":")
+        out.push_u64(s.hits)
+        out.push_str(",\"bytes\":")
+        out.push_u64(s.bytes)
+        out.push_str(",\"worst_ms\":")
+        out.push_u64(s.worst_ms)
+        out.push_str(",\"note\":")
+        std.json.push_str(mut out, s.note)
+        out.push_byte('}')
+        flush(mut out)?
+    }
+    out.push_str("]}\n<table><caption>")
+    html(mut out, title)
+    out.push_str("</caption>")
+    for s in report.services {
+        out.push_str("<tr><td>")
+        out.push_u64(s.service)
+        out.push_str("</td><td>")
+        out.push_u64(s.hits)
+        out.push_str("</td><td>")
+        out.push_u64(s.bytes)
+        out.push_str("</td><td>")
+        out.push_u64(s.worst_ms)
+        out.push_str("</td><td>")
+        html(mut out, s.note)
+        out.push_str("</td></tr>")
+        flush(mut out)?
+    }
+    out.push_str("</table>\n")
+    std.sys.Stdio.write_out(out)?
+}

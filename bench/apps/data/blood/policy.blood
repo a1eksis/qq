@@ -1,0 +1,79 @@
+namespace data
+
+@derive(Copy)
+priv struct Invalid {}
+
+priv struct Policy {
+    title: str = ""
+    r#region: str = ""
+    min_status: u64 = 0
+    slow_ms: u64 = 0
+    include_slow: bool = false
+}
+
+priv fn literal(s: str) -> str fails { Invalid } {
+    if s.len() < 3 || s.len() > 130 || !s.starts_with("'") || !s.ends_with("'") {
+        fail Invalid {}
+    }
+    let text: view str = s[1..s.len() - 1]
+    let bs: [u8] = text
+    for c in bs {
+        if c < 32 || c == 127 || c == '\'' { fail Invalid {} }
+    }
+    text.to_owned()
+}
+
+// Every numeric field in the workload is at most 10^9.
+@inline
+priv fn decimal(d: [u8]) -> u64 fails { Invalid } {
+    if d.len() == 0 { fail Invalid {} }
+    let n: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { fail Invalid {} }
+        n = n * 10 + (c - '0').to_u64()
+        if n > 1000000000 { fail Invalid {} }
+    }
+    n
+}
+
+priv fn integer(s: str, low: u64, high: u64) -> u64 fails { Invalid } {
+    if s.len() > 1 && s.starts_with("0") { fail Invalid {} }
+    let n = decimal(s)?
+    if n < low || n > high { fail Invalid {} }
+    n
+}
+
+priv fn policy(path: str) -> Policy needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Invalid } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4097)
+    while std.sys.Fs.read_some_max(fd, mut buf, 4097 - buf.len())? > 0 {
+        if buf.len() > 4096 { fail Invalid {} }
+    }
+    let src = std.bytes.Bytes.into_str(move buf)?
+    let seen = Vec.with_capacity<str>(5)
+    let cfg = Policy {}
+    for line in src.lines() {
+        let pair = line.trim()
+        if pair.is_empty() || pair.starts_with("#") { continue }
+        let eq = pair.find("=") ?? pair.len()
+        if eq == pair.len() { fail Invalid {} }
+        let key = pair[..eq].trim()
+        let value = pair[eq + 1..].trim()
+        if seen.contains(key) { fail Invalid {} }
+        seen.push(key.clone())
+        match key {
+            "title" => cfg.title = literal(value)?
+            "region" => cfg.r#region = literal(value)?
+            "min_status" => cfg.min_status = integer(value, 100, 599)?
+            "slow_ms" => cfg.slow_ms = integer(value, 0, 86400000)?
+            "include_slow" => {
+                if value != "true" && value != "false" { fail Invalid {} }
+                cfg.include_slow = value == "true"
+            }
+            _ => fail Invalid {}
+        }
+    }
+    if seen.len() != 5 { fail Invalid {} }
+    cfg
+}

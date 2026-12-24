@@ -55,10 +55,11 @@ impl<'a> Walker<'a> {
 
     pub(super) fn lambda_captures(&mut self, id: ExprId, dst: u32) {
         let Some(ExprRes::Closure { captures, .. }) = self.c.expr_res.get(&id) else { return };
-        for (name, outer_capture, is_self) in captures {
-            if *is_self || outer_capture.is_some() { continue; }
-            let place = self.local(name);
-            self.expr_op(id, op(SC_BORROW).sub(3).data(dst, place, place).flag(true));
+        for (i, (name, outer_capture, is_self)) in captures.iter().enumerate() {
+            let place = if *is_self { self.root(SC_ROOT_PARAM, 0) }
+                else if let Some(ci) = outer_capture { self.root(SC_ROOT_PARAM, 100_000 + *ci as u32) }
+                else { self.local(name) };
+            self.expr_op(id, op(SC_BORROW).sub(3).data(dst, place, place).aux(i as u32).flag(true));
         }
     }
 

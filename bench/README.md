@@ -88,6 +88,7 @@ The suite defaults to the checked-in cases and the `bin/qq` release compiler. Se
 | [qq-http](apps/http/) | POST JSON over loopback and check account and region totals under load | See the [smoke run requirements](apps/http/README.md#run) for Linux x86-64 |
 | [qq-rg](apps/rg/) | Search a directory tree in parallel and compare per-file line counts with a Python reference | [Run the checks](apps/rg/README.md#run) on Linux x86-64 with Python 3.11+, Clang and GNU strip |
 | [qq-gzip](apps/gzip/) | Compress a 200 MiB file, then check each decoded result against the input | [Run the comparison](apps/README.md#separate-runners), GNU gzip and Python with zlib |
+| [qq-hash](apps/hash/) | Stream SHA-256 and CRC-32 over 20,000 small files and 1 GiB of file data, then authenticate the sorted manifest with HMAC-SHA-256 | [Run the comparison](apps/hash/README.md#run) on Linux x86-64 with Clang, OpenSSL 3, zlib, Go, Rust and Cargo |
 | [links.py](links.py) | HTML extraction, loopback HTTP, startup and peak memory in qq, Rust, Go and Python | Rust, Go and optional curl. See [the examples](links/) |
 | [links/latency.qq](links/README.md#check-individual-gets) | Per-request loopback HTTP latency and failures, with exact body checks | qq |
 | `suite.py` | Compile time, runtime, sizes and token counts for the default `qq build --release` and reference programs | Clang and Rust. Node.js enables WebAssembly timings with `--targets wasm32` and `js-tiktoken` enables `o200k_base` counts |

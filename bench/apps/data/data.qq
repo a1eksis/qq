@@ -59,7 +59,6 @@ policy(d const *toml.Doc,src str) ?Policy:
 Report.add(p const *Policy,service uint,local bool,status,latency,size uint,note str) bool uses alloc:
  if service==0||service > 1000000000: return false
  if status < 100||status > 599||latency > 86400000||size > 1000000000||note.len > 256: return false
- if !printable(note): return false
  if !local||(status < p.min_status&&(!p.include_slow||latency < p.slow_ms)): return true
  selected++
  // Use SipHash-1-3 over the eight little-endian bytes of the service ID.
@@ -73,16 +72,16 @@ Report.add(p const *Policy,service uint,local bool,status,latency,size uint,note
  g.worst_ms max=latency
  true
 
-number(reader *csv.Reader,scratch *str.Buf) ?uint uses alloc:
- f=reader.next_field(scratch) !_: return none
- v=f else return none
- if v.end_row: return none
- str.parse_u64_strict(v.val) !_: return none
+number(r *csv.Reader,scratch *str.Buf) ?uint uses alloc:
+ field=r.next_field(scratch) !_: return none
+ value=field else return none
+ if value.end_row: return none
+ str.parse_u64_strict(value.val) !_: return none
 
-Report.csv_line(p const *Policy,src str,region,scratch *str.Buf) bool uses alloc:
+Report.csv_line(p const *Policy,src str,scratch *str.Buf) bool uses alloc:
  r=csv.reader(src)
  service=number(&r,scratch) else return false
- place=r.next_field(region) !_: return false
+ place=r.next_field(scratch) !_: return false
  name=place else return false
  if name.end_row||name.val.len==0||name.val.len > 32||!printable(name.val): return false
  if !str.is_utf8(name.val): return false
@@ -92,69 +91,74 @@ Report.csv_line(p const *Policy,src str,region,scratch *str.Buf) bool uses alloc
  size=number(&r,scratch) else return false
  last=r.next_field(scratch) !_: return false
  note=last else return false
- note.end_row&&str.is_utf8(note.val)&&add(p,service,local,status,latency,size,note.val)
+ note.end_row&&str.is_utf8(note.val)&&printable(note.val)&&add(p,service,local,status,latency,size,note.val)
 
-// ObjIter has already validated this string. Only escapes need decoding.
-decode(raw str,out *str.Buf) bool uses alloc:
- if raw.len < 2||raw[0]!='"': return false
+// ObjIter validated the raw string. Borrow plain text and decode only escaped values.
+decode(raw str,out *str.Buf) ?str uses alloc:
+ if raw.len < 2||raw[0]!='"': return none
  text=raw[1..raw.len-1]
+ if str.index_of_byte(text,'\\')==none: return text
  out.clear()
- if str.index_of_byte(text,'\\')==none: out.push(text)
- else: json.unescape_str(text,out) !_: return false
- true
+ json.unescape_str(text,out) !_: return none
+ if !printable(out.as_str()): return none
+ out.as_str()
 
-Report.json_line(p const *Policy,src str,region,note *str.Buf) bool uses alloc:
+Report.json_line(p const *Policy,src str,scratch *str.Buf) bool uses alloc:
  it=json.obj_iter(src)
  service=0
  status=0
  latency=0
  size=0
+ raw_region=""
+ raw_note=""
  seen=0
  count=0
- name=str.buf_new()
  while it.next() as kv:
   k,v=kv
   count++
   // Match a raw name first. Decode at most once, even for a literal backslash.
   decoded=false
   while true:
-   if k=="service":
-    service=str.parse_u64_strict(v) !_: return false
-    seen|=1
-   elif k=="region":
-    if !decode(v,region): return false
-    seen|=2
-   elif k=="status":
-    status=str.parse_u64_strict(v) !_: return false
-    seen|=4
-   elif k=="latency_ms":
-    latency=str.parse_u64_strict(v) !_: return false
-    seen|=8
-   elif k=="bytes":
-    size=str.parse_u64_strict(v) !_: return false
-    seen|=16
-   elif k=="note":
-    if !decode(v,note): return false
-    seen|=32
-   else:
-    if decoded: return false
-    name.clear()
-    json.unescape_str(kv.0,&name) !_: return false
-    k=name.as_str()
-    decoded=true
-    continue
+   match k:
+    "service":
+     service=str.parse_u64_strict(v) !_: return false
+     seen|=1
+    "region":
+     raw_region=v
+     seen|=2
+    "status":
+     status=str.parse_u64_strict(v) !_: return false
+     seen|=4
+    "latency_ms":
+     latency=str.parse_u64_strict(v) !_: return false
+     seen|=8
+    "bytes":
+     size=str.parse_u64_strict(v) !_: return false
+     seen|=16
+    "note":
+     raw_note=v
+     seen|=32
+    _:
+     if decoded: return false
+     scratch.clear()
+     json.unescape_str(kv.0,scratch) !_: return false
+     k=scratch.as_str()
+     decoded=true
+     continue
    break
  if !it.ok()||count!=6||seen!=63: return false
- if region.len==0||region.len > 32||!printable(region.as_str()): return false
- add(p,service,region.as_str()==p.region,status,latency,size,note.as_str())
+ region=decode(raw_region,scratch) else return false
+ if region.len==0||region.len > 32: return false
+ local=region==p.region
+ note=decode(raw_note,scratch) else return false
+ add(p,service,local,status,latency,size,note)
 
 Report.read(p const *Policy,path str,is_csv bool)!open|read|toolong|header uses io alloc:
  input=bufio.reader_file(fs.open(path)?,65536)
  line=str.buf_new()
  if is_csv:
   input.read_line_into(&line,8192)? &&line.as_str()=="service,region,status,latency_ms,bytes,note" else header
- region=str.buf_new()
- note=str.buf_new()
+ scratch=str.buf_new()
  while true:
   line.clear()
   // Leave room for CR before LF. Discard the rest of an oversized record.
@@ -169,7 +173,7 @@ Report.read(p const *Policy,path str,is_csv bool)!open|read|toolong|header uses 
   if line.len > 8192:
    invalid++
    continue
-  ok=if is_csv: csv_line(p,line.as_str(),&region,&note) else: json_line(p,line.as_str(),&region,&note)
+  ok=if is_csv: csv_line(p,line.as_str(),&scratch) else: json_line(p,line.as_str(),&scratch)
   if !ok: invalid++
 
 flush(out *str.Buf)!write uses io:

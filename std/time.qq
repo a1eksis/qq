@@ -20,10 +20,12 @@ struct Instant: ns uint
 struct Dur: ns uint
 
 /// Proleptic Gregorian date/time with nanosecond fraction and UTC offset (`off_sec` in `-86340..=86340`).
+/// `off_unknown` preserves RFC 3339 `-00:00` when UTC is known but the local offset is unknown.
 struct DateTime:
  year int
  month, day, hour, min, sec, nsec uint
  off_sec int
+ off_unknown bool
 
 _sat_mul(a,b uint) uint:
  if b==0: return 0
@@ -114,9 +116,9 @@ days_in_month(year int,month uint) uint:
  if month==2&&is_leap_year(year): return 29
  _MDAYS[month] as uint
 
-/// Validates all civil date/time fields and UTC offset (`±23:59`, no leap seconds).
+/// Validates civil fields and UTC offset (`±23:59`, no leap seconds). Unknown offsets require `off_sec == 0`.
 DateTime.is_valid() bool:
- day>=1&&day<=days_in_month(year,month)&&hour<=23&&min<=59&&sec<=59&&nsec<1_000_000_000&&off_sec>=-86340&&off_sec<=86340
+ day>=1&&day<=days_in_month(year,month)&&hour<=23&&min<=59&&sec<=59&&nsec<1_000_000_000&&off_sec>=-86340&&off_sec<=86340&&(!off_unknown||off_sec==0)
 
 /// Days since 1970-01-01 (Howard Hinnant's O(1) civil algorithm).
 days_from_civil(year int,month,day uint) int:
@@ -207,7 +209,7 @@ DateTime.to_unix_ms_i64() int!badtime:
 
 /// Parses a strict RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`).
 /// Rejects invalid calendar dates (incl. non-leap Feb 29), leap second 60, and offsets > `±23:59`.
-/// Validates the entire fraction and truncates after nine digits.
+/// Preserves `-00:00` as an unknown local offset. Validates the full fraction and truncates after nine digits.
 parse_rfc3339(s str) DateTime!badtime:
  n=s.len
  if n<20: fail badtime
@@ -220,7 +222,7 @@ parse_rfc3339(s str) DateTime!badtime:
  d6=(s[8]-'0') as uint; d7=(s[9]-'0') as uint
  bad=nondigits(x0)|nondigits(x2)|(x0&0xff00_00ff_0000_0000)|(x2&0x0000_ff00_00ff_0000)
  if bad!=0||d6>9||d7>9: fail badtime
- i=n-1; off int=0
+ i=n-1; off int=0; unknown=false
  if s[i]!='Z'&&s[i]!='z':
   if n<25: fail badtime
   i=n-6; tz=s[i]
@@ -231,6 +233,7 @@ parse_rfc3339(s str) DateTime!badtime:
   if oh>23||om>59: fail badtime
   mag=(oh*3600+om*60) as int
   off=if tz=='-': -mag else: mag
+  unknown=tz=='-'&&mag==0
  ns=0
  if i!=19:
   if i<21||s[19]!='.': fail badtime
@@ -259,9 +262,9 @@ parse_rfc3339(s str) DateTime!badtime:
  mo=(date>>40)&255; dy=d6*10+d7
  hr=clock&255; mn=(clock>>24)&255; sc=clock>>48
  if dy==0||dy>days_in_month(yr,mo)||hr>23||mn>59||sc>59: fail badtime
- DateTime{year=yr month=mo day=dy hour=hr min=mn sec=sc nsec=ns off_sec=off}
+ DateTime{year=yr month=mo day=dy hour=hr min=mn sec=sc nsec=ns off_sec=off off_unknown=unknown}
 
-/// Formats `self` as RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
+/// Formats `self` as RFC 3339, preserving the unknown-offset `-00:00` marker.
 /// For offsets with seconds, adjust the displayed second and offset to preserve the instant and local minute.
 /// Years outside 0000..9999 clamp to that range, with the day clipped if needed to stay calendar-valid.
 DateTime.fmt_rfc3339(b *str.Buf) uses alloc:
@@ -310,7 +313,9 @@ DateTime.fmt_rfc3339(b *str.Buf) uses alloc:
     if shifted<0||shifted>=60: mins++
     i=(((shifted+60) as uint)%60)*2
     tmp[17]=_DIG2[i]; tmp[18]=_DIG2[i+1]
-  if mins==0 { tmp[p]='Z'; p++ }
+  if off_unknown&&off_sec==0:
+   tmp[p]='-'; tmp[p+1]='0'; tmp[p+2]='0'; tmp[p+3]=':'; tmp[p+4]='0'; tmp[p+5]='0'; p+=6
+  elif mins==0 { tmp[p]='Z'; p++ }
   else:
    oh=(mins*1093)>>16; om=mins-oh*60
    if oh<100&&om<100:

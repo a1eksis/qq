@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check native linker flags and manifest-driven builds in both compilers."""
+"""Check native linker flags and C library output in both compilers."""
 import argparse
 import json
 import os
@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from pkg_test_cases import require_cases
+from seed_fixture import seed_copy
 
 LINK_CASE = "native test driver receives ordered link flags"
 
@@ -219,6 +220,29 @@ def check(qqc: Path, qq: Path) -> None:
         assert run_cc.returncode == 0, (run_cc.returncode, run_cc.stderr)
 
         env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"))
+        paired_qqc = seed_copy(root, qqc, forward_to=qq)
+        library_tools = (qq, paired_qqc)
+        integer_macros = (
+            "INT8_MIN", "INT8_MAX", "UINT8_MAX", "INT16_MIN", "INT16_MAX", "UINT16_MAX",
+            "INT32_MIN", "INT32_MAX", "UINT32_MAX", "INT64_MIN", "INT64_MAX", "UINT64_MAX",
+            "INT_LEAST8_MIN", "INT_LEAST8_MAX", "UINT_LEAST8_MAX", "INT_LEAST16_MIN", "INT_LEAST16_MAX", "UINT_LEAST16_MAX",
+            "INT_LEAST32_MIN", "INT_LEAST32_MAX", "UINT_LEAST32_MAX", "INT_LEAST64_MIN", "INT_LEAST64_MAX", "UINT_LEAST64_MAX",
+            "INT_FAST8_MIN", "INT_FAST8_MAX", "UINT_FAST8_MAX", "INT_FAST16_MIN", "INT_FAST16_MAX", "UINT_FAST16_MAX",
+            "INT_FAST32_MIN", "INT_FAST32_MAX", "UINT_FAST32_MAX", "INT_FAST64_MIN", "INT_FAST64_MAX", "UINT_FAST64_MAX",
+            "INTPTR_MIN", "INTPTR_MAX", "UINTPTR_MAX", "INTMAX_MIN", "INTMAX_MAX", "UINTMAX_MAX",
+            "PTRDIFF_MIN", "PTRDIFF_MAX", "SIZE_MAX", "SIG_ATOMIC_MIN", "SIG_ATOMIC_MAX", "WCHAR_MIN", "WCHAR_MAX", "WINT_MIN", "WINT_MAX",
+            "INT8_C", "UINT8_C", "INT16_C", "UINT16_C", "INT32_C", "UINT32_C", "INT64_C", "UINT64_C", "INTMAX_C", "UINTMAX_C",
+        )
+        macro_source = root / "integer_macro.qq"
+        macro_source.write_text("".join(f"{name}() uint: {i}\n" for i, name in enumerate(integer_macros)) + "valid(value uint) uint: value\n")
+        for tool in library_tools:
+            macro_archive = root / f"{tool.name}_integer_macro.a"
+            run(tool, ["build", "-t", "staticlib", "--emit-header", "-o", str(macro_archive), str(macro_source)], root, env)
+            macro_header = macro_archive.with_suffix(".h").read_text(encoding="utf-8")
+            assert "valid(" in macro_header and all(name not in macro_header for name in integer_macros), macro_header
+            consumer = root / f"{tool.name}_integer_macro.c"
+            consumer.write_text(f'#include "{macro_archive.with_suffix(".h").name}"\nint main(void) {{ return valid(17) == 17 ? 0 : 1; }}\n')
+            run(cc, ["-fsyntax-only", str(consumer)], root, env)
         runtime_env = dict(env)
         loader_var = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
         runtime_env[loader_var] = str(lib_dir) + os.pathsep + runtime_env.get(loader_var, "")

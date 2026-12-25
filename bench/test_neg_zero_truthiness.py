@@ -197,8 +197,9 @@ def check_direct(compiler: Path, target: str, source: Path, temp: Path, env: dic
 
 def check_wasi(compiler: Path, source: Path, temp: Path, env: dict[str, str]) -> bool:
     wasmtime = shutil.which("wasmtime")
-    if wasmtime is None:
-        print(f"SKIP {compiler.name} wasm32-wasi: wasmtime unavailable")
+    node = shutil.which("node")
+    if wasmtime is None and node is None:
+        print(f"SKIP {compiler.name} wasm32-wasi: wasmtime and node unavailable")
         return False
     binary = temp / f"{compiler.name}_neg_zero_wasi.wasm"
     built = run(
@@ -208,7 +209,22 @@ def check_wasi(compiler: Path, source: Path, temp: Path, env: dict[str, str]) ->
         env,
     )
     assert built.returncode == 0, (compiler, "wasm32-wasi", built.stdout, built.stderr)
-    check_output(f"{compiler.name} wasm32-wasi", run([wasmtime, "run", str(binary)], ROOT, env))
+    if wasmtime is not None:
+        result = run([wasmtime, "run", str(binary)], ROOT, env)
+    else:
+        runner = temp / "neg_zero_wasi_runner.cjs"
+        runner.write_text(
+            "const fs = require('node:fs');\n"
+            "const { WASI } = require('node:wasi');\n"
+            "const wasmPath = process.argv[2];\n"
+            "const wasi = new WASI({version: 'preview1', args: [wasmPath], env: process.env, returnOnExit: true});\n"
+            "WebAssembly.instantiate(fs.readFileSync(wasmPath), {wasi_snapshot_preview1: wasi.wasiImport})\n"
+            ".then(({instance}) => { process.exitCode = wasi.start(instance); })\n"
+            ".catch((error) => { console.error(error); process.exitCode = 1; });\n",
+            encoding="utf-8",
+        )
+        result = run([node, "--no-warnings", str(runner), str(binary)], temp, env)
+    check_output(f"{compiler.name} wasm32-wasi", result)
     return True
 
 

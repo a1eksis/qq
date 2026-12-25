@@ -9,21 +9,39 @@ _valid_dec(s str,lead_zero bool) bool:
  for c in s { if '0'<=c<='9': prev_u=false elif c=='_' { if prev_u: return false; prev_u=true } else: return false }
  !prev_u
 
+// An invalid pair yields 100, outside every two-digit field.
+_pair(s str,o uint) uint:
+ a=s[o]-'0'; b=s[o+1]-'0'
+ if a>9||b>9: 100 else: (a as uint)*10+(b as uint)
+
 pkg dig2(s str,o,lo,hi uint) bool:
  if o>s.len||s.len-o<2: return false
- a=s[o]; b=s[o+1]
- '0'<=a<='9'&&'0'<=b<='9'&&lo<=(((a-'0') as uint)*10+((b-'0') as uint))<=hi
+ v=_pair(s,o)
+ v<100&&lo<=v<=hi
 
-_time_kind(t str,datetime bool) toml.ValKind:
- if t.len<8||!dig2(t,0,0,23)||t[2]!=':'||!dig2(t,3,0,59)||t[5]!=':'||!dig2(t,6,0,60): return .none_
+// RFC 3339 §5.7 permits a leap second only at UTC month end. Check the
+// position, leaving the historical announcement schedule to the caller.
+_leap_minute(zone str,minute,day,last uint) bool:
+ offset=0
+ if zone.len==6:
+  offset=_pair(zone,1)*60+_pair(zone,4)
+  if zone[0]=='+'&&offset>0: return day==1&&minute+1==offset
+ day==last&&minute+offset==1439
+
+_time_kind(t str,day,last uint) toml.ValKind:
+ if t.len<8||t[2]!=':'||t[5]!=':': return .none_
+ h=_pair(t,0); m=_pair(t,3); sec=_pair(t,6)
+ if h>23||m>59||sec>60: return .none_
  i=8
  if i<t.len&&t[i]=='.' { i++; fd=i; while i<t.len&&'0'<=t[i]<='9': i++; if i==fd: return .none_ }
- if i==t.len: return if datetime: .datetime else: .time
- if !datetime: return .none_
- if t[i]=='Z'||t[i]=='z': return if i+1==t.len: .offset_datetime else: .none_
- tzs=t[i..]
- if tzs.len==6&&(tzs[0]=='+'||tzs[0]=='-')&&dig2(tzs,1,0,23)&&tzs[3]==':'&&dig2(tzs,4,0,59): return .offset_datetime
- .none_
+ if i==t.len: return if day==0: .time else: .datetime
+ if day==0: return .none_
+ zone=t[i..]
+ if zone[0] in 'Z','z':
+  if zone.len!=1: return .none_
+ elif zone.len!=6||!(zone[0] in '+','-')||_pair(zone,1)>23||zone[3]!=':'||_pair(zone,4)>59: return .none_
+ if sec==60&&!_leap_minute(zone,h*60+m,day,last): return .none_
+ .offset_datetime
 
 _days_in_month(y, m uint) uint:
  if m in 4, 6, 9, 11: 30
@@ -44,11 +62,12 @@ _bare_slow(v str) toml.ValKind:
  if n>=10&&v[4]=='-'&&v[7]=='-':
   y=0
   for k..4 { if v[k]<'0'||v[k]>'9': return .none_; y=y*10+((v[k]-'0') as uint) }
-  if !dig2(v,5,1,12): return .none_
-  mo=((v[5]-'0') as uint)*10+((v[6]-'0') as uint)
-  if !dig2(v,8,1,_days_in_month(y,mo)): return .none_
-  return if n==10: .date elif v[10] in 'T','t',' ': _time_kind(v[11..],true) else: .none_
- if n>=8&&v[2]==':': return _time_kind(v,false)
+  mo=_pair(v,5)
+  if mo==0||mo>12: return .none_
+  last=_days_in_month(y,mo); day=_pair(v,8)
+  if day==0||day>last: return .none_
+  return if n==10: .date elif v[10] in 'T','t',' ': _time_kind(v[11..],day,last) else: .none_
+ if n>=8&&v[2]==':': return _time_kind(v,0,0)
  neg=v[0]=='-'; r=v[(if v[0]=='+'||neg: 1 else: 0)..]
  if r.len==0: return .none_
  if r=="inf"||r=="nan": return .float_

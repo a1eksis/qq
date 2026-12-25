@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parent.parent
 IS_INTERP_EXPR = "(trust { x = 0; a = (&x) as uint; a >= 0x10000000 && a < 0x11000000 })"
 
 
-def run(cmd, expected=0):
-    rc, out, err, timeout = run_cmd(cmd, 120, ROOT, {**os.environ, "QQ_STD": str(ROOT / "std")})
+def run(cmd, expected=0, *, cwd=ROOT):
+    rc, out, err, timeout = run_cmd(cmd, 120, cwd, {**os.environ, "QQ_STD": str(ROOT / "std")})
     if timeout or rc != expected:
         reason = "timeout" if timeout else f"exit {rc}, expected {expected}"
         raise RuntimeError(f"{' '.join(cmd)}: {reason}\n{out}{err}")
@@ -36,6 +36,24 @@ def check_json(cmd, failed):
     if (report["total"], report["passed"], report["failed"]) != (1, 1 - failed, failed):
         raise RuntimeError(f"{' '.join(cmd)}: unexpected counts in {out}")
     return report
+
+
+def check_trace_roots(qq, project):
+    src = project / "src"
+    src.mkdir(parents=True)
+    (project / "qq.toml").write_text('name="sample"\nentry="src/app.qq"\nsrc="src"\n')
+    (src / "app.qq").write_text("main() uint: 0\n")
+    (src / "no_tests.qq").write_text("import app\nvalue() uint: 7\n")
+    (src / "other.qq").write_text('test "selected": assert(true)\n')
+    exe = str(ROOT / qq) if os.path.dirname(qq) else qq
+    out, _ = run([exe, "test", "--trace", "--json"], cwd=project)
+    report = json.loads(out)
+    cases = [(Path(row["file"]).name, row["name"]) for row in report.get("cases", [])]
+    if report["passed"] != 2 or cases != [("app.qq", "main"), ("other.qq", "selected")]:
+        raise RuntimeError(f"unexpected project trace selection {report}")
+    out, _ = run([exe, "d", "--trace", "src/no_tests.qq"], cwd=project)
+    if out.strip() != "ok 0":
+        raise RuntimeError(f"testless root traced an imported main {out!r}")
 
 
 def check_divergences(qq: str, target: str, td: Path):
@@ -129,6 +147,7 @@ def main():
         raise RuntimeError(f"no tests in {features}")
     with tempfile.TemporaryDirectory(prefix="qq_d_trace_") as d, ThreadPoolExecutor(args.jobs) as pool:
         td = Path(d)
+        check_trace_roots(args.qq, td / "project")
         prog = td / "standalone.qq"
         prog.write_text(
             "finish(): _=1\n"

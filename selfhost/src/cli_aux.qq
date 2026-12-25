@@ -202,7 +202,7 @@ pkg check_usage(st,n uint,msg str) int uses io alloc mem:
  2
 
 cmd_check(st,n uint,compact bool) int uses io alloc mem:
- as_json=false; fix=false; dry_run=false; atomic=false; dead=false; timings=false; cfg_shadow=false; cfg_cutover=false; warn_leaks=false; freestanding=false; has_sl=false; stack_limit=0
+ as_json=false; fix=false; dry_run=false; atomic=false; dead=false; timings=false; cfg_shadow=false; cfg_cutover=false; no_cache=false; warn_leaks=false; freestanding=false; has_sl=false; stack_limit=0
  use fsp=pool_new(); use files=vec.new<str>(); use given=vec.new<str>()
  i = st
  while i < n:
@@ -215,6 +215,7 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   elif a == "--dead": dead = true
   elif a == "--safety-cfg-shadow": cfg_shadow = true
   elif a == "--safety-cfg-cutover": cfg_cutover = true
+  elif a == "--no-cache": no_cache = true
   elif a == "--timings": timings = true
   elif a == "--warn-leaks": warn_leaks = true
   elif a == "--freestanding": freestanding = true
@@ -230,9 +231,8 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
  if atomic&&(!fix||dry_run): return check_usage(st,n,"qq check: --atomic requires --fix without --dry-run")
  mf=load.Manifest{}
  // Repairs, including previews, must target the literal path supplied by the caller.
- if files.len==0 || !fix:
-  msg=resolve_inputs(&fsp,&files,&mf)
-  if msg.len>0: return check_usage(st,n,msg)
+ if files.len==0 || !fix { msg=resolve_inputs(&fsp,&files,&mf); if msg.len>0: return check_usage(st,n,msg) }
+ reuse = !fix && !dead && !timings && !cfg_shadow && !cfg_cutover && !check_cache.disabled(no_cache)
  use edits=vec.new<load.Edit>(); use preview=str.buf_new(); use touched=vec.new<Buf>()
  tot_ed = 0; tot_fl = 0; remaining = 8; aborted = false
  t_start = os.now_ns(); load_ns = 0; chk_ns = 0; has_err = false
@@ -241,14 +241,15 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
   ctx.quiet = compact || as_json || fix
   lok = load.load_edits(&ctx,&files,edits.as_slice())
-  t1 = os.now_ns(); load_ns += t1 - t0
-  has_err = !lok
+  t1 = os.now_ns(); load_ns += t1 - t0; has_err = !lok
   use ds_b = str.buf_new(); use sh_b = str.buf_new(); use co_b = str.buf_new()
-  if lok:
+  use key=if reuse && lok: check_cache.check_key(&fsp,&ctx,&files,warn_leaks,freestanding,has_sl,stack_limit) else: check_cache.Entry{}
+  if lok && (!reuse || !key.clean()):
    sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit, cfg_cutover)
    t2 = os.now_ns(); chk_ns += t2 - t1
    if cfg_cutover: scfg_cutover.run_emit(&sm, as_json, &co_b)
    has_err = ctx.errs > 0
+   if reuse && !has_err && ctx.warnings.len==0: key.mark_clean()
    if cfg_shadow && !scfg_smoke.shadow_emit(&sm, as_json, &sh_b) && !has_err: has_err=true
    if !has_err && dead && !aborted:
     use rr=reach.compute(&sm,sm.main_fn,false,include_tests=true)

@@ -1,0 +1,233 @@
+/// SemVer precedence and conjunction/disjunction range checks for package resolution.
+
+import pkg_lock.*
+
+_is_digits(s str) bool:
+ if s.len == 0: return false
+ for b in s:
+  if !('0' <= b <= '9'): return false
+ true
+
+_cmp_digits(a, b str) int:
+ ai = 0; bi = 0
+ while ai + 1 < a.len && a[ai] == '0': ai++
+ while bi + 1 < b.len && b[bi] == '0': bi++
+ al = a.len - ai; bl = b.len - bi
+ if al < bl: return -1
+ if al > bl: return 1
+ str.cmp(a[ai..], b[bi..])
+
+_cmp_ident(a, b str, prerelease bool) int:
+ an = _is_digits(a); bn = _is_digits(b)
+ if an && bn: return _cmp_digits(a, b)
+ if prerelease:
+  if an: return -1
+  if bn: return 1
+ str.cmp(a, b)
+
+_cmp_parts(a, b str, prerelease bool) int:
+ ia = 0; ib = 0
+ while ia < a.len || ib < b.len:
+  if prerelease:
+   if ia >= a.len: return -1
+   if ib >= b.len: return 1
+  sa = ia
+  while ia < a.len && a[ia] != '.': ia++
+  pa = if ia > sa: a[sa..ia] else: "0"
+  if ia < a.len: ia++
+  sb = ib
+  while ib < b.len && b[ib] != '.': ib++
+  pb = if ib > sb: b[sb..ib] else: "0"
+  if ib < b.len: ib++
+  c = _cmp_ident(pa, pb, prerelease)
+  if c != 0: return c
+  if prerelease && ia >= a.len && ib >= b.len: return 0
+ 0
+
+/// Compare valid SemVer values by precedence, ignoring build metadata.
+pkg cmp(a str, b str) int:
+ av = if x = str.index_of_byte(a, '+'): a[..x] else: a
+ bv = if x = str.index_of_byte(b, '+'): b[..x] else: b
+ ac = av; ap = ""; ah = false
+ if x = str.index_of_byte(av, '-') { ac = av[..x]; ap = av[x + 1..]; ah = ap.len > 0 }
+ bc = bv; bp = ""; bh = false
+ if x = str.index_of_byte(bv, '-') { bc = bv[..x]; bp = bv[x + 1..]; bh = bp.len > 0 }
+ if ac.len > 0 && ac[0] == 'v': ac = ac[1..]
+ if bc.len > 0 && bc[0] == 'v': bc = bc[1..]
+ c = _cmp_parts(ac, bc, false)
+ if c != 0: return c
+ if !ah && bh: return 1
+ if ah && !bh: return -1
+ if ah: return _cmp_parts(ap, bp, true)
+ 0
+
+_valid_atom(s str) bool:
+ if s in "*", "latest": return true
+ t = s
+ has_op = false
+ if t.len > 0 && t[0] in '^', '~' { has_op = true; t = t[1..] }
+ elif str.starts_with(t, ">=") || str.starts_with(t, "<=") { has_op = true; t = t[2..] }
+ elif t.len > 0 && t[0] in '>', '<', '=' { has_op = true; t = t[1..] }
+ if t.len == 0: return false
+ if t in "*", "latest": return !has_op
+ if pkg_lock.valid_semver(t): return true
+ if _has_wild(t):
+  if has_op: return false
+  parts = str.split_byte(t, '.')
+  if parts.len == 0 || parts.len > 3: return false
+  wildcard = false
+  for i, p in parts:
+   if p in "*", "x", "X":
+    if wildcard || i + 1 != parts.len: return false
+    wildcard = true
+   elif wildcard || !_is_digits(p) || (p.len > 1 && p[0] == '0'): return false
+  return wildcard
+ false
+
+_has_wild(s str) bool:
+ for p in str.split_byte(s,'.'):
+  if p in "*", "x", "X": return true
+ false
+
+_has_prerelease(s str) bool:
+ if i = str.index_of_byte(s, '+'): s = s[..i]
+ str.contains(s, "-")
+
+_valid_clause(s str) bool:
+ i = 0; n = 0
+ while i < s.len:
+  while i < s.len && (s[i] in ' ', '\t', ','): i++
+  if i >= s.len: break
+  st = i
+  while i < s.len && !(s[i] in ' ', '\t', ','): i++
+  if !_valid_atom(s[st..i]): return false
+  n++
+ n > 0
+
+/// Accept exact lower bounds, caret/tilde ranges, comparators, wildcards and `||` alternatives.
+pkg valid_range(s str) bool:
+ s = str.trim(s)
+ if s.len == 0: return false
+ start = 0; i = 0
+ while i < s.len:
+  if i + 1 < s.len && s[i] == '|' && s[i + 1] == '|':
+   if !_valid_clause(str.trim(s[start..i])): return false
+   i += 2; start = i
+  else: i++
+ _valid_clause(str.trim(s[start..]))
+
+_core(s str) str:
+ if s.len > 0 && s[0] == 'v': s = s[1..]
+ if i = str.index_of_byte(s, '+'): s = s[..i]
+ if i = str.index_of_byte(s, '-'): s = s[..i]
+ s
+
+_parts(s str) (str, str, str):
+ core = _core(s)
+ a = str.index_of_byte(core, '.') ?? core.len
+ st = a + (if a < core.len: 1 else: 0)
+ b = if x = str.index_of_byte(core[st..], '.'): st + x else: core.len
+ major = core[..a]
+ minor = if a < core.len: core[a + 1..b] else: "0"
+ patch = if b < core.len: core[b + 1..] else: "0"
+ (major, minor, patch)
+
+_pre_bound_for(v, s str) bool:
+ i=0
+ core=_core(v)
+ while i<s.len:
+  while i<s.len && (s[i] in ' ', '\t', ','): i++
+  if i>=s.len: break
+  st=i
+  while i<s.len && !(s[i] in ' ', '\t', ','): i++
+  atom=s[st..i]
+  if str.starts_with(atom,">=") || str.starts_with(atom,"<="): atom=atom[2..]
+  elif atom.len>0 && atom[0] in '>', '<', '=', '^', '~': atom=atom[1..]
+  if _has_prerelease(atom) && _core(atom)==core: return true
+ false
+
+_atom_matches(v, atom str) bool:
+ if atom in "*", "latest": return true
+ op = ""; t = atom
+ if str.starts_with(t, ">=") || str.starts_with(t, "<=") { op = t[..2]; t = t[2..] }
+ elif t.len > 0 && t[0] in '>', '<', '=' { op = t[..1]; t = t[1..] }
+ elif t.len > 0 && t[0] in '^', '~':
+  op = t[..1]; t = t[1..]
+ elif !pkg_lock.valid_semver(t) && _has_wild(t):
+  vp = _parts(v); rp = str.split_byte(t, '.')
+  for i, p in rp:
+   if p in "*", "x", "X": return true
+   if i == 0 && p != vp.0: return false
+   if i == 1 && p != vp.1: return false
+   if i == 2 && p != vp.2: return false
+  true
+ else: return cmp(v, t) == 0
+ if op == "^" || op == "~":
+  if cmp(v, t) < 0: return false
+  vp = _parts(v); tp = _parts(t)
+  if vp.0 != tp.0: return false
+  if op == "~": return vp.1 == tp.1
+  if tp.0 != "0": return true
+  if tp.1 != "0": return vp.1 == tp.1
+  vp.1 == "0" && vp.2 == tp.2
+ c = cmp(v, t)
+ if op == ">=": c >= 0
+ elif op == ">": c > 0
+ elif op == "<=": c <= 0
+ elif op == "<": c < 0
+ else: c == 0
+
+_clause_matches(v, s str) bool:
+ if _has_prerelease(v) && !_pre_bound_for(v,s): return false
+ i = 0
+ while i < s.len:
+  while i < s.len && (s[i] in ' ', '\t', ','): i++
+  if i >= s.len: break
+  st = i
+  while i < s.len && !(s[i] in ' ', '\t', ','): i++
+  if !_atom_matches(v, s[st..i]): return false
+ true
+
+/// Test whether a SemVer value satisfies a package requirement expression.
+pkg satisfies(ver str, req str) bool:
+ if !pkg_lock.valid_semver(ver) || !valid_range(req): return false
+ req = str.trim(req); start = 0; i = 0
+ while i < req.len:
+  if i + 1 < req.len && req[i] == '|' && req[i + 1] == '|':
+   if _clause_matches(ver, str.trim(req[start..i])): return true
+   i += 2; start = i
+  else: i++
+ _clause_matches(ver, str.trim(req[start..]))
+
+test "package SemVer ranges":
+ assert(satisfies("1.5.0", "^1.0.0"))
+ assert(satisfies("1.5.0", ">=1.4.0 <2.0.0"))
+ assert(satisfies("3.9.0", "3.x"))
+ assert(!satisfies("4.0.0", "3.x"))
+ assert(satisfies("1.2.9", "~1.2.3"))
+ assert(!satisfies("1.3.0", "~1.2.3"))
+ assert(!satisfies("1.5.0", "<1.5.0"))
+ assert(satisfies("1.4.9", "<1.5.0"))
+ assert(!satisfies("1.4.0", "1.5.0"))
+ assert(satisfies("0.2.9", "^0.2.3"))
+ assert(!satisfies("0.3.0", "^0.2.3"))
+ assert(satisfies("0.0.3", "^0.0.3"))
+ assert(!satisfies("0.0.4", "^0.0.3"))
+ assert(satisfies("1.8.0", "^1.0.0 || ^2.0.0"))
+ assert(!valid_range(">=1.0.0 ||"))
+ assert(!valid_range("1.*.3"))
+ assert(!valid_range("^1.2"))
+ assert(!valid_range(">=1.x"))
+ assert(!valid_range("^1.*"))
+ assert(!valid_range(">latest"))
+ assert(!valid_range("~latest"))
+ assert(valid_range("1.2.3-rc.x"))
+ assert(satisfies("1.2.3-rc.x", "1.2.3-rc.x"))
+ assert(satisfies("1.2.3+ci-linux", "*"))
+ assert(!satisfies("1.2.3-rc.1", "^1.0.0"))
+ assert(satisfies("1.2.3-rc.1", "^1.2.3-rc.1"))
+ assert(!satisfies("1.3.0-rc.1", "^1.2.3-rc.1"))
+ assert(satisfies("1.2.3-extra", "1.2.3-extra"))
+ assert(cmp("1.2.3", "1.2.3-rc.1") > 0)
+ assert(cmp("1.2.3+one", "1.2.3+two") == 0)
+ assert(cmp("1.1000000000000000000000.0", "1.999999999999999999999.0") > 0)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep nested SDK diagnostics portable and literal repair targets replayable."""
+"""Keep local and SDK diagnostics portable and literal repair targets replayable."""
 import argparse
 import json
 import os
@@ -8,8 +8,10 @@ import subprocess
 import tempfile
 
 if __package__:
+    from .cases.guards import CASES
     from .query_session import same, session
 else:
+    from cases.guards import CASES
     from query_session import same, session
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,8 +44,16 @@ def check(qq, qqc, work):
 
     (sdk / "stale.qq").write_bytes(b"read():\n x=1\n p=&x\n x=3\n _=*p\n")
     (work / "caller.qq").write_bytes(b"import std/stale\nmain(): stale.read()\n")
+    # The packed origin can lie beyond a long chain of inline fields.
+    packed = next(c.code for c in CASES if c.name == "packed_inline_address")
+    (sdk / "deep.qq").write_text(packed, encoding="utf-8")
+    expected = [(i, s.index("&") + 1) for i, s in enumerate(packed.splitlines(), 1)
+                if "&" in s and not s.startswith("aligned(")]
     tools = (qq, qqc) if qqc else (qq,)
     for tool in tools:
+        deep = run(tool, "check", "--json", "std/deep")
+        locations(deep, ["std/deep.qq"] * len(expected))
+        assert [(e["origin"]["line"], e["origin"]["col"]) for e in deep["errors"]] == expected, deep
         for path in (first, local):
             locations(run(tool, "check", "--json", path, literal=True), [str(path)])
             dry = run(tool, "check", "--json", "--fix", "--dry-run", path, literal=True)
@@ -65,8 +75,58 @@ def check(qq, qqc, work):
     served = run(qq, "serve", first, code=0, stdin="c\n", literal=True)
     assert served == literal, (served, literal)
 
-    # A manifest entry can also be a writable source in a local SDK checkout.
+    # Retain both directories when two local imports have the same name.
+    # The first import also reaches a sibling through an implicit reference.
+    app = work / "app"
+    for directory in ("local/one", "two"):
+        (app / directory).mkdir(parents=True)
+    (app / "two/item.qq").write_bytes(source)
+    (app / "local/one/peer.qq").write_bytes(source)
+    (app / "local/one/item.qq").write_bytes(source + b"call() uses io: peer.emit()\n")
+    entry = app / "main.qq"
+    entry.write_bytes(b"import local/one/item as a\nimport two/item as b\nmain() uses io: a.call()\n")
+    expected = ["app/local/one/item.qq", "app/local/one/peer.qq", "app/two/item.qq"]
+    for tool in tools:
+        for command in ("check", "sigs"):
+            locations(run(tool, command, "--json", "app/main.qq"), expected)
+        absolute = run(tool, "check", "--json", entry, literal=True)
+        locations(absolute, [str(work / name) for name in expected])
+    if os.name == "posix":
+        (app / "alias").symlink_to("local", target_is_directory=True)
+        (app / "alias.qq").write_bytes(b"import alias/one/item\nmain() uses io: item.call()\n")
+        for tool in tools:
+            locations(run(tool, "check", "--json", "app/alias.qq"), ["app/alias/one/item.qq", "app/alias/one/peer.qq"])
+
+    # Local imports and SDK modules can both resolve in the same graph.
+    # Repeating the root must not promote the first import to a literal.
+    (sdk / "local.qq").write_bytes(b"other(): print_u(2)\n")
+    (sdk / "choose.qq").write_bytes(b"import std/local as c\nchoose() uses io: c.other()\n")
+    (work / "shadow.qq").write_bytes(b"import std/local as a\nimport std/choose as b\nmain() uses io: a.emit()\n")
+    for tool in tools:
+        locations(run(tool, "check", "--json", "shadow.qq", "shadow.qq"), ["./std/local.qq", "std/local.qq"])
+        locations(run(tool, "check", "--json", "std/local.qq"), ["std/local.qq"])
+        for paths in (("shadow.qq", "std/local.qq"), ("std/local.qq", "shadow.qq")):
+            dry = run(tool, "check", "--json", "--fix", "--dry-run", *paths)
+            locations(dry, ["./std/local.qq", "std/local.qq"])
+            edit, = dry["edits"]
+            assert edit["file"] == "./std/local.qq" and edit["p"] == [6, 6], dry
+        explicit = run(tool, "check", "--json", "shadow.qq", local, literal=True)
+        locations(explicit, sorted([str(local), "std/local.qq"]))
+
+    # A custom SDK may live under the manifest entry directory. Only an
+    # explicit entry may receive fixes there, even in non-JSON mode.
     manifest = work / "qq.toml"
+    manifest.write_bytes(b'entry="main.qq"\nsrc="app"\n')
+    for tool in tools:
+        dry = run(tool, "check", "--json", "--fix", "--dry-run")
+        locations(dry, names)
+        assert not dry.get("edits"), dry
+        for mode in ("--atomic", "--json"):
+            r = subprocess.run([tool, "check", "--fix", mode], cwd=work, env=dict(QQ_STD=str(sdk), QQ_NO_CACHE="1"),
+                               capture_output=True, timeout=15)
+            assert r.returncode == 1 and first.read_bytes() == (sdk / "two/item.qq").read_bytes() == source, r
+
+    # A manifest entry can also be a writable source in a local SDK checkout.
     manifest.write_bytes(b'entry="sdk/one/item.qq"\nsrc="sdk/one"\n')
     for tool in tools:
         dry = run(tool, "check", "--json", "--fix", "--dry-run", literal=True)
@@ -76,6 +136,24 @@ def check(qq, qqc, work):
     manifest.unlink()
 
     if os.name == "posix":
+        # Each import can be opened separately. Replaying a composed path
+        # with 42 symlinks can fail even though both probes succeeded.
+        chain = work / "chain"
+        chain.mkdir()
+        (chain / "again").symlink_to(".", target_is_directory=True)
+        hops = "again/" * 21
+        (chain / "start.qq").write_text(f"import {hops}middle\nmain() uses io: middle.f()\n")
+        (chain / "middle.qq").write_text(f"import {hops}end\nf() uses io: end.emit()\n")
+        (chain / "end.qq").write_bytes(source)
+        manifest.write_bytes(b'entry="chain/start.qq"\nsrc="chain"\n')
+        for tool in tools:
+            dry = run(tool, "check", "--json", "--fix", "--dry-run", literal=True)
+            edit, = dry["edits"]
+            locations(dry, [edit["file"]])
+            target = work / edit["file"]
+            assert target.read_bytes() == source and target.samefile(chain / "end.qq"), dry
+        manifest.unlink()
+
         # Only the canonical path changes when both modules have the same bytes.
         (work / "via.qq").write_bytes(b"import std/alias/item as x\nmain() uses io: x.emit()\n")
         link = sdk / "alias"

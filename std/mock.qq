@@ -1,5 +1,6 @@
 /// Deterministic in-memory files and virtual time. Pass `mem_fs()` and `clock()` to generic helpers in tests, and `live_fs()` and `live_clock()` for host I/O.
 
+import std/_mock_hooks as mock_hooks
 import std/fs
 import std/fs_ops
 import std/math
@@ -99,12 +100,13 @@ struct MemFs:
 
 /// Creates an empty filesystem rooted at `/`. Relative paths start there. Empty paths and NUL bytes are invalid.
 mem_fs(now_sec int = 0) MemFs uses alloc:
- dirs = owned_map.new<_MemDir>()
+ // Use repeatable map traversal in mock filesystem traces.
+ dirs = owned_map.new_keyed<_MemDir>(7,11)
  dirs.set("/", _MemDir{mtime=now_sec mode=0o755})
  MemFs{
-  _files=owned_map.new<_MemFile>()
+  _files=owned_map.new_keyed<_MemFile>(7,11)
   _dirs=dirs
-  _faults=owned_map.new<uint>()
+  _faults=owned_map.new_keyed<uint>(7,11)
   _now_sec=now_sec
  }
 
@@ -117,14 +119,14 @@ MemFs.close() uses alloc:
 /// Sets the timestamp (Unix seconds) used for subsequent `mtime` updates.
 MemFs.set_time_sec(sec int): _now_sec = sec
 
-_norm_path(p str) ?str.Buf uses alloc:
+pkg norm_path(p str) ?str.Buf uses alloc:
  if !fs_ops.ok_path(p): return none
  if path.is_abs(p): return path.norm(p)
  rooted=path.join("/",p)
  path.norm(rooted.as_str())
 
 MemFs._fault(p str, tag, flags uint) uses alloc:
- canon = _norm_path(p) else return
+ canon = norm_path(p) else return
  if tag == ERR_NONE { _ = _faults.remove(canon.as_str()); return }
  _faults.set(canon.as_str(), (tag & _FAULT_TAG_MASK) | flags)
 
@@ -149,7 +151,7 @@ MemFs._take_fault(canon str, mask_a, mask_b uint) uint:
 
 /// Creates one directory. Fails with `io` if the parent is missing or the path already exists.
 MemFs.mkdir(p str)!io uses io alloc:
- canon = _norm_path(p) else io
+ canon = norm_path(p) else io
  cs = canon.as_str()
  if _take_fault(cs, ERR_IO, ERR_OPEN) != ERR_NONE: fail io
  if cs == "/" || _dirs.has(cs) || _files.has(cs): fail io
@@ -159,7 +161,7 @@ MemFs.mkdir(p str)!io uses io alloc:
 
 /// Creates `p` and any missing parent directories. Fails `io` if an ancestor is a regular file.
 MemFs.mkdir_all(p str)!io uses alloc:
- canon = _norm_path(p) else io
+ canon = norm_path(p) else io
  cs = canon.as_str()
  if _take_fault(cs, ERR_IO, ERR_OPEN) != ERR_NONE: fail io
  if _files.has(cs): fail io
@@ -173,7 +175,7 @@ MemFs.mkdir_all(p str)!io uses alloc:
   if i < cs.len: i++
 
 MemFs._write(p, data str, add bool)!open|write uses alloc:
- canon = _norm_path(p) else open
+ canon = norm_path(p) else open
  cs = canon.as_str()
  if _take_fault(cs, ERR_OPEN, ERR_NOT_FOUND) != ERR_NONE: fail open
  if _dirs.has(cs) || !_dirs.has(path.dir(cs)): fail open
@@ -190,9 +192,48 @@ MemFs.write(p, data str)!open|write uses alloc: _write(p,data,false)?
 /// Matches `LiveFs.write_all` for generic helpers.
 MemFs.write_all(p, data str)!open|write uses io alloc: write(p, data)?
 
+pkg MemFs.set_mode(p str,mode uint)!io uses alloc:
+ canon=norm_path(p) else io
+ fp=_files.get_mut(canon.as_str()) else io
+ fp.mode=mode&0o7777
+
+const _MAX_VIRTUAL_FILE = 67_108_864 as uint
+
+// Handles always store the canonical name.
+pkg MemFs.write_at(cs,data str,offset uint) uint!open|write uses alloc:
+ if _take_fault(cs, ERR_OPEN, ERR_NOT_FOUND) != ERR_NONE: fail open
+ if _take_fault(cs, ERR_WRITE, ERR_IO) != ERR_NONE: fail write
+ fp = _files.get_mut(cs) else open
+ if data.len==0: return 0
+ if offset>_MAX_VIRTUAL_FILE || data.len>_MAX_VIRTUAL_FILE-offset: fail write
+ end=offset+data.len
+ if end>fp.data.len:
+  fp.data.reserve(end-fp.data.len)
+  while fp.data.len<offset: fp.data.push_byte(0)
+  fp.data.truncate(offset)
+  fp.data.push(data)
+ else:
+  for j..data.len: fp.data[offset+j]=data[j]
+ fp.mtime=_now_sec
+ data.len
+
+pkg MemFs.read_at(cs str,dst bytes,offset uint) uint!read:
+ fp=_files.get_ref(cs) else read
+ if offset>=fp.data.len: return 0
+ n=fp.data.len-offset
+ n min=dst.len
+ for j..n: dst[j]=fp.data[offset+j]
+ n
+
+pkg MemFs.real_path(p str) ?str.Buf uses alloc:
+ canon=norm_path(p) else return none
+ cs=canon.as_str()
+ if !_files.has(cs) && !_dirs.has(cs): return none
+ canon
+
 /// Creates missing parent directories and writes `data` to `p`.
 MemFs.seed_file(p, data str)!open|write|io uses alloc:
- canon = _norm_path(p) else open
+ canon = norm_path(p) else open
  par = path.dir(canon.as_str())
  if par != "/": mkdir_all(par)?
  write(canon.as_str(), data)?
@@ -201,7 +242,7 @@ MemFs.seed_file(p, data str)!open|write|io uses alloc:
 MemFs.append(p, data str)!open|write uses alloc: _write(p,data,true)?
 
 MemFs._read(p str, out *str.Buf)!open|read uses alloc:
- canon = _norm_path(p) else open
+ canon = norm_path(p) else open
  cs = canon.as_str()
  if _take_fault(cs, ERR_OPEN, ERR_NOT_FOUND) != ERR_NONE: fail open
  if !_files.has(cs): fail open
@@ -225,7 +266,7 @@ MemFs.read_into(p str, out *str.Buf)!open|read uses io alloc:
 
 /// Returns `fs.PK_FILE`, `fs.PK_DIR`, or `fs.PK_MISSING` for `p`.
 MemFs.path_kind(p str) int uses alloc:
- canon = _norm_path(p) else return fs.PK_MISSING
+ canon = norm_path(p) else return fs.PK_MISSING
  cs = canon.as_str()
  if _files.has(cs): return fs.PK_FILE
  if _dirs.has(cs): return fs.PK_DIR
@@ -242,7 +283,7 @@ MemFs.is_dir(p str) bool uses io alloc: path_kind(p) == fs.PK_DIR
 
 /// Removes a regular file at `p`. Fails `io` if missing or a directory.
 MemFs.remove(p str)!io uses io alloc:
- canon = _norm_path(p) else io
+ canon = norm_path(p) else io
  cs = canon.as_str()
  if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
  _files.remove(cs) else io
@@ -257,7 +298,7 @@ MemFs._dir_has_children(dir_canon str) bool:
 
 /// Removes an empty directory. The root directory cannot be removed.
 MemFs.remove_dir(p str)!io uses alloc:
- canon = _norm_path(p) else io
+ canon = norm_path(p) else io
  cs = canon.as_str()
  if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
  if cs == "/" || !_dirs.has(cs): fail io
@@ -266,31 +307,55 @@ MemFs.remove_dir(p str)!io uses alloc:
 
 /// Renames a regular file from `old_p` to `new_p`, replacing an existing destination file.
 MemFs.rename(old_p, new_p str)!io uses alloc:
- oc = _norm_path(old_p) else io
- nc = _norm_path(new_p) else io
+ oc = norm_path(old_p) else io
+ nc = norm_path(new_p) else io
  os = oc.as_str()
  ns = nc.as_str()
  if _take_fault(os, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
  if _take_fault(ns, ERR_IO, ERR_WRITE) != ERR_NONE: fail io
- if _dirs.has(ns) || !_dirs.has(path.dir(ns)): fail io
- fp = _files.get_mut(os) else io
- if os == ns: return
- moved = _MemFile{data=fp.data.take() mtime=fp.mtime mode=fp.mode}
- _files.set(ns,moved)
- _ = _files.remove(os)
+ _=relink(os,ns,false)?
+
+// Preserve a replaced file while descriptors still refer to it.
+pkg MemFs.relink(src,dst str,save bool) _MemFile!io uses alloc:
+ if dst.len!=0:
+  if _dirs.has(dst) || !_dirs.has(path.dir(dst)) || !_files.has(src): fail io
+  if src==dst: return _MemFile{}
+ old=_MemFile{}
+ if save:
+  victim=if dst.len==0: src else: dst
+  fp=_files.get_mut(victim) else io
+  old=_MemFile{data=fp.data.take() mtime=fp.mtime mode=fp.mode}
+ if dst.len>0:
+  fp=_files.get_mut(src) else io
+  moved=_MemFile{data=fp.data.take() mtime=fp.mtime mode=fp.mode}
+  _files.set(dst,moved)
+ _files.remove(src) else io
+ old
+
+pkg MemFs.hold(key str,file _MemFile) uses alloc: _files.set(key,file)
 
 /// Returns metadata (`mock.Stat`) for a file or directory at `p`.
 MemFs.stat(p str) Stat!io uses io alloc:
- canon = _norm_path(p) else io
+ canon = norm_path(p) else io
  cs = canon.as_str()
  if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
  if fp = _files.get_ref(cs): return Stat{size=fp.data.len mtime=fp.mtime mode=0o100000 | fp.mode}
  if dp = _dirs.get_ref(cs): return Stat{size=0 mtime=dp.mtime mode=0o040000 | dp.mode}
  fail io
 
+/// Resizes a regular file without reading its contents.
+pkg MemFs.resize(cs str,n uint)!io uses alloc:
+ if n>_MAX_VIRTUAL_FILE: fail io
+ if _take_fault(cs,ERR_WRITE,ERR_IO)!=ERR_NONE: fail io
+ fp=_files.get_mut(cs) else io
+ fp.data.truncate(n)
+ fp.data.reserve(n-fp.data.len)
+ while fp.data.len<n: fp.data.push_byte(0)
+ fp.mtime=_now_sec
+
 /// Lists direct children of directory `p`, sorted lexicographically by entry name.
 MemFs.list_dir(p str) vec.Vec<DirEntry>!io uses alloc:
- canon = _norm_path(p) else io
+ canon = norm_path(p) else io
  cs = canon.as_str()
  if _take_fault(cs, ERR_IO, ERR_NOT_FOUND) != ERR_NONE: fail io
  _dirs.has(cs) else io
@@ -390,3 +455,18 @@ MockClock.sleep_at(i uint) time.Dur: _sleep_log.get(i)
 
 /// Clears the recorded sleep history and counters without resetting virtual time.
 MockClock.reset_log() { _slept = time.from_ns(0); _sleep_log.clear() }
+
+/// Restores the previous filesystem or clock on scope exit.
+struct Guard: _id uint
+
+/// Installs an empty virtual filesystem on the calling test thread.
+fs_guard(now_sec int=0) Guard uses state sync alloc:
+ Guard{_id=mock_hooks.push_files(now_sec)}
+
+/// Freezes time on the calling test thread. Sleeps advance that clock immediately.
+clock_guard(unix_ms int=0,mono_ns uint=0) Guard uses state sync alloc:
+ Guard{_id=mock_hooks.push_clock(unix_ms,mono_ns)}
+
+/// Restores the enclosing guard on this thread.
+Guard.close() uses state sync alloc:
+ if _id!=0 { mock_hooks.pop(_id); _id=0 }

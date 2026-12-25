@@ -1,0 +1,177 @@
+/// Verifies virtual filesystem and clock guards at compiler-selected test call sites.
+import std/fs
+import std/mock
+import std/time
+import std/os
+
+load(path str) str.Buf!open|read uses io alloc: fs.read_all(path)?
+save(path,data str)!open|write uses io: fs.write_all(path,data)?
+
+test "file adapter binds seek truncate read write and close":
+ use _fsg=mock.fs_guard()
+ f=fs.create("state")?
+ f.write_all("abcdef")?
+ f.close()
+ f=fs.open_rw("state")?
+ assert(f.size()?==6)
+ assert(f.seek(2,fs.SEEK_SET)?==2)
+ data="XY"
+ _=f.write(data)?
+ raw byte[2]
+ assert(f.pread(raw[..],0)?==2 && raw[..] as str=="ab")
+ f.pwrite("CD",4)?
+ assert(f.seek(0,fs.SEEK_SET)?==0)
+ b=f.read_buf()?
+ assert(b.as_str()=="abXYCD")
+ b.close()
+ f.truncate(3)?
+ assert(f.size()?==3)
+ f.close()
+ f=fs.open("state")?
+ raw byte[8]
+ n=f.read_into(raw[..])?
+ assert(n==3 && raw[..3] as str=="abX")
+ f.close()
+ f=fs.open_append("state")?
+ assert(f.seek(0,fs.SEEK_SET)?==0)
+ _=f.write("!")?
+ f.close()
+ b=load("state")?
+ assert(b.as_str()=="abX!")
+ b.close()
+ assert(fs.exists("state") && !fs.exists("missing"))
+
+test "virtual handles preserve access modes":
+ use _fsg=mock.fs_guard()
+ save("state","abc")?
+ read_only=fs.open("state")?
+ assert(read_only.seek(1,fs.SEEK_SET)?==1)
+ read_only.truncate(1) !io: {}
+ read_only.write_all("blocked") !write: {}
+ read_only.close()
+ b=load("state")?
+ assert(b.as_str()=="abc")
+ b.close()
+ write_only=fs.create("output")?
+ raw byte[1]
+ write_only.read_into(raw[..]) !read: {}
+ write_only.write_all("ok")?
+ write_only.close()
+ b=load("output")?
+ assert(b.as_str()=="ok")
+ b.close()
+
+test "path wrappers never expose host entries":
+ use _fsg=mock.fs_guard()
+ assert(!fs.exists("host-sentinel"))
+ save("virtual","ok")?
+ assert(fs.is_file("virtual"))
+ assert(fs.path_kind("virtual")==fs.PK_FILE)
+ fs.make_dir("folder")?
+ assert(fs.is_dir("folder"))
+ fs.remove("virtual")?
+ assert(!fs.exists("virtual"))
+
+test "nested fs and clock guards restore outer frames":
+ use _fsg=mock.fs_guard()
+ use _cg=mock.clock_guard(1234)
+ save("outer","one")?
+ assert(time.unix_ms()?==1234)
+ if true {
+  use _inner_fs=mock.fs_guard()
+  use _inner_clock=mock.clock_guard(890)
+  assert(!fs.exists("outer"))
+  save("inner","two")?
+  assert(time.unix_ms()?==890)
+ }
+ outer=load("outer")?
+ assert(outer.as_str()=="one")
+ outer.close()
+ assert(!fs.exists("inner"))
+ assert(time.unix_ms()?==1234)
+
+_inner_file() fs.File!open uses state sync alloc io:
+ use _fs=mock.fs_guard()
+ use _clock=mock.clock_guard(999)
+ return fs.create("same")?
+
+_inner_error()!open|read uses state sync alloc io:
+ use _fs=mock.fs_guard()
+ use _clock=mock.clock_guard(888)
+ _=load("same")?
+
+test "return and propagated errors pop both guards and expire inner descriptors":
+ use _fs=mock.fs_guard()
+ use _clock=mock.clock_guard(17)
+ save("same","outer")?
+ stale=_inner_file()?
+ failed=false
+ stale.write_all("bad") !write { failed=true }
+ assert(failed && time.unix_ms()?==17)
+ missing=false
+ _inner_error() !open { missing=true } !read { assert(false) }
+ assert(missing && time.unix_ms()?==17)
+ b=load("same")?
+ assert(b.as_str()=="outer")
+
+test "virtual sleeps carry fractional milliseconds across the Unix epoch":
+ use _clock=mock.clock_guard(-1,42)
+ start=time.now()
+ assert(start.ns==42 && os.now_ns()==42)
+ time.sleep_us(900)
+ bad=false
+ _=time.unix_ms() !badtime { bad=true }
+ assert(bad && start.elapsed().as_ns()==900_000)
+ time.sleep_us(101)
+ assert(time.unix_ms()?==0 && os.now_ns()==1_001_042)
+
+test "atomic replacement and directory operations stay inside the guard":
+ use _fs=mock.fs_guard(123)
+ fs.mkdir_all("dir/nested")?
+ closed=false
+ _=fs.open("dir") !open { closed=true }
+ assert(closed)
+ fs.write_atomic("dir/data","xyz")?
+ stage=fs.atomic_file("dir/data")?
+ stage.write_all("discarded")?
+ stage.close()
+ fs.rename("dir/data","dir/item")?
+ fs.make_exec("dir/item")?
+ path=fs.real_path("dir/./item")?
+ assert(path.as_str()=="/dir/item")
+ st=fs.stat("dir/item")?
+ assert(st.mode==0o100700 && st.mtime==123 && st.size==3)
+ f=fs.open("dir/item")?
+ fst=f.stat()?
+ assert(fst.size==st.size && fst.mtime==st.mtime && fst.mode==st.mode)
+ entries=fs.list_dir("dir")?
+ assert(entries.len()==2)
+ assert(entries.name(0)=="item" && entries.kind(0)==fs.PK_FILE)
+ assert(entries.name(1)=="nested" && entries.kind(1)==fs.PK_DIR)
+ empty=fs.list_dir("dir/nested")?
+ assert(empty.len()==0)
+
+test "open descriptors follow renames and keep replaced contents alive":
+ use _fs=mock.fs_guard(123)
+ save("before","abc")?
+ save("after","xyz")?
+ a=fs.open_rw("./before")?
+ b=fs.open_rw("after")?
+ c=fs.open("/after")?
+ fs.rename("before","./after")?
+ a.pwrite_all("A",0)?
+ b.pwrite_all("Z",2)?
+ old=c.read_buf()?
+ assert(old.as_str()=="xyZ")
+ current=load("after")?
+ assert(current.as_str()=="Abc")
+ fs.remove("after")?
+ save("after","fresh")?
+ a.pwrite_all("!",4)?
+ after=a.stat()?
+ assert(after.mtime==123 && after.size==5)
+ raw byte[5]
+ a.pread_exact(raw[..],0)?
+ assert(raw[3]==0 && raw[4]=='!')
+ fresh=load("after")?
+ assert(fresh.as_str()=="fresh")

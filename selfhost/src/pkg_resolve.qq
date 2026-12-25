@@ -1,6 +1,6 @@
 /// Deterministic BFS transitive dependency resolver with strict lockfile pinning and cycle checks.
 
-import pkg_lock.*; import pkg_manifest.*; import pool.*
+import pkg_lock.*; import pkg_manifest.*; import pkg_mvs.*; import pool.*
 struct QItem:
  name str
  kind uint
@@ -20,25 +20,6 @@ struct ResOut:
 
 ResOut.close() uses alloc: pkgs.close()
 
-MAX_RESOLVE_REQUESTS = MAX_RESOLVE_PACKAGES * 2
-MAX_RESOLVE_NS = 15 * 60 * 1_000_000_000
-MAX_RESOLVE_TEXT_BYTES = 64 * 1024 * 1024
-
-struct ResolveBudget:
- started uint
- requests uint
- retained_bytes uint
-
-_budget_check(b *ResolveBudget, err *str) bool uses io:
- if clock_ns() - b.started >= MAX_RESOLVE_NS { *err = "resolve_limit_time"; return false }
- true
-
-_budget_request(b *ResolveBudget, err *str) bool uses io:
- if !_budget_check(b, err): return false
- if b.requests >= MAX_RESOLVE_REQUESTS { *err = "resolve_limit_requests"; return false }
- b.requests++
- true
-
 _queue_item(q *Vec<QItem>, it QItem, err *str) bool uses alloc:
  if q.len >= MAX_RESOLVE_EDGES { *err = "resolve_limit_edges"; return false }
  if it.depth > MAX_RESOLVE_DEPTH { *err = "resolve_limit_depth"; return false }
@@ -49,9 +30,6 @@ _env_reg(sp *Pool) str uses io alloc:
  v = os.env("QQ_REGISTRY") else return ""
  t = strip_trail_slash(str.trim(v))
  if t.len > 0: sp.dup(t) else: ""
-
-_is_file_scheme(s str) bool:
- s.len >= 7 && (s[0] | 32) == 'f' && (s[1] | 32) == 'i' && (s[2] | 32) == 'l' && (s[3] | 32) == 'e' && s[4] == ':' && s[5] == '/' && s[6] == '/'
 
 _split_slash(s str, out *Vec<str>) uses alloc:
  i = 0
@@ -109,67 +87,16 @@ _matches_src(sp *Pool, root str, it QItem, locked_src str, reg_env str) bool use
  base = rest[..h]; frag = rest[h + 1..]
  if reg_env.len > 0 && base != reg_env: return false
  pre = join2(sp, it.name, "@")
- if it.val == "latest": return str.starts_with(frag, pre)
- frag == join2(sp, pre, it.val)
+ if !str.starts_with(frag, pre): return false
+ pkg_semver.satisfies(frag[pre.len..], it.val)
 
-// Select `latest` with SemVer precedence and unbounded numeric identifiers.
-_is_digits(s str) bool:
- if s.len == 0: return false
- for b in s:
-  if !('0' <= b <= '9'): return false
- true
-
-_cmp_digits(a, b str) int:
- ai = 0; bi = 0
- while ai + 1 < a.len && a[ai] == '0': ai++
- while bi + 1 < b.len && b[bi] == '0': bi++
- al = a.len - ai; bl = b.len - bi
- if al < bl: return -1
- if al > bl: return 1
- str.cmp(a[ai..], b[bi..])
-
-_cmp_ident(a, b str, prerelease bool) int:
- an = _is_digits(a); bn = _is_digits(b)
- if an && bn: return _cmp_digits(a, b)
- if prerelease:
-  if an: return -1
-  if bn: return 1
- str.cmp(a, b)
-
-_cmp_parts(a, b str, prerelease bool) int:
- ia = 0; ib = 0
- while ia < a.len || ib < b.len:
-  if prerelease:
-   if ia >= a.len: return -1
-   if ib >= b.len: return 1
-  sa = ia
-  while ia < a.len && a[ia] != '.': ia++
-  pa = if ia > sa: a[sa..ia] else: "0"
-  if ia < a.len: ia++
-  sb = ib
-  while ib < b.len && b[ib] != '.': ib++
-  pb = if ib > sb: b[sb..ib] else: "0"
-  if ib < b.len: ib++
-  c = _cmp_ident(pa, pb, prerelease)
-  if c != 0: return c
-  if prerelease && ia >= a.len && ib >= b.len: return 0
- 0
-
-_cmp_ver(a str, b str) int:
- av = if x = str.index_of_byte(a, '+'): a[..x] else: a
- bv = if x = str.index_of_byte(b, '+'): b[..x] else: b
- ac = av; ap = ""; ah = false
- if x = str.index_of_byte(av, '-') { ac = av[..x]; ap = av[x + 1..]; ah = ap.len > 0 }
- bc = bv; bp = ""; bh = false
- if x = str.index_of_byte(bv, '-') { bc = bv[..x]; bp = bv[x + 1..]; bh = bp.len > 0 }
- if ac.len > 0 && ac[0] == 'v': ac = ac[1..]
- if bc.len > 0 && bc[0] == 'v': bc = bc[1..]
- c = _cmp_parts(ac, bc, false)
- if c != 0: return c
- if !ah && bh: return 1
- if ah && !bh: return -1
- if ah: return _cmp_parts(ap, bp, true)
- 0
+_same_registry_pkg(sp *Pool,name,source,reg_env str) bool uses alloc mem:
+ if !str.starts_with(source,"registry:"): return false
+ rest=source[9..]
+ h=str.last_index_of_byte(rest,'#') else return false
+ base=strip_trail_slash(rest[..h]); frag=rest[h+1..]
+ pre=join2(sp,name,"@")
+ str.starts_with(frag,pre) && (reg_env.len==0 || base==reg_env)
 
 _check_cycles(pkgs const *Vec<LockedPkg>, pm *map.StrMap, err *str) bool uses alloc:
  use col = vec.zeros<uint>(pkgs.len)
@@ -190,190 +117,351 @@ _check_cycles(pkgs const *Vec<LockedPkg>, pm *map.StrMap, err *str) bool uses al
     col[child] = 1; nodes.push(child); edges.push(0)
  true
 
-_registry_version(lp const *LockedPkg) str:
- if i=str.last_index_of_byte(lp.source,'@'): return lp.source[i+1..]
- lp.ver
-
 _same_edges(a,b const *Vec<str>) bool:
  if a.len!=b.len: return false
  for i..a.len: if a[i]!=b[i]: return false
  true
 
-resolve_all(sp *Pool, root str, policy const *pkg_policy.Policy, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins bool, use_cache bool, strict bool, locked bool=false) ResOut uses io alloc mem state:
- ro = ResOut{pkgs=vec.new<LockedPkg>()}
- if deps.len > MAX_RESOLVE_PACKAGES || (use_pins && pins.len > MAX_RESOLVE_PACKAGES):
-  ro.err = "resolve_limit_packages"; return ro
- pin_edges = 0
- if use_pins:
-  for i..pins.len:
-   if pins[i].deps.len > MAX_RESOLVE_EDGES - pin_edges { ro.err = "resolve_limit_edges"; return ro }
-   pin_edges += pins[i].deps.len
- budget = ResolveBudget{started=clock_ns()}
- reg_env = _env_reg(sp)
- pmap = map.str_new()
- if use_pins:
-  for i..pins.len: pmap.set(pins[i].name, i)
- rmap = map.str_new()
- q = vec.new<QItem>()
- sort_deps(deps)
- for i..deps.len:
-  d = deps[i]
-  if !_queue_item(&q, QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true}, &ro.err): break
- qi = 0
- while ro.err.len == 0 && qi < q.len:
-  if !_budget_check(&budget, &ro.err): break
-  it = q[qi]; qi++
-  if !is_valid_pkg_name(it.name) { ro.err = "bad_pkg"; break }
-  if it.kind == SPEC_PATH && !it.allow_path { ro.err = join2(sp, "remote_path:", it.name); break }
-  if it.kind == SPEC_GIT:
-   if pkg_fetch.validate_git_url(it.val, it.direct, &ro.err) < 0: break
-   if !pkg_fetch.validate_git_rev(it.rev, &ro.err): break
-  if ei = rmap.get(it.name):
-   if _matches_src(sp, root, it, ro.pkgs[ei].source, reg_env): continue
-   ro.err = join2(sp, "conflict:", it.name); break
-  if ro.pkgs.len >= MAX_RESOLVE_PACKAGES { ro.err = "resolve_limit_packages"; break }
-  pi = ast.NO
-  if use_pins:
-   if li = pmap.get(it.name):
-    lp = &pins[li]
-    if !pkg_cache.is_valid_sha256(lp.sha) { ro.err = "bad_lock_sha"; break }
-    if _matches_src(sp, root, it, lp.source, reg_env): pi = li
-    elif strict { ro.err = join2(sp, "drift:", it.name); break }
-  if locked && pi==ast.NO { ro.err=join2(sp,"not_locked:",it.name); break }
-  exp_sha = if pi != ast.NO: pins[pi].sha else: ""
-  commit = if pi != ast.NO: pins[pi].commit else: ""
-  if commit.len>0 && pkg_cache.is_git_oid(it.rev) && it.rev!=commit:
-   ro.err=join2(sp,"lock_commit_mismatch:",it.name); break
-  cached = locked || (use_cache && pi!=ast.NO && it.kind!=SPEC_PATH && fs.path_kind(pkg_cache.pkg_cache_dir(sp,exp_sha))!=fs.PK_MISSING)
-  src_dir = ""; tmp_dir = ""; src_str = ""; ver_str = ""; child_base = ""; child_allow = false
-  children = vec.new<Dep>()
-  if cached:
-   if !pkg_cache.verify_cached(sp,exp_sha,&ro.err): break
-   if it.kind==SPEC_PATH:
-    child_base=_local_path(sp,it); child_allow=true
-    if pkg_cache.hash_dir(sp,child_base,&ro.err)!=exp_sha:
-     if ro.err.len==0: ro.err=join2(sp,"drift:",it.name)
-     break
-   src_str=normalize_source(sp,pins[pi].source)
-   ver_str=sp.dup(pins[pi].ver)
-   if locked && it.kind==SPEC_VER && !str.ends_with(src_str,join3(sp,"#",it.name,join2(sp,"@",ver_str))):
-    ro.err=join2(sp,"lock_version_mismatch:",it.name); break
-  elif it.kind == SPEC_PATH:
-   ap = _local_path(sp,it)
-   if !pkg_cache.require_real_dir(sp, ap, &ro.err): break
-   src_dir = ap; src_str = _path_src(sp, root, it); child_base = ap; child_allow = true
-  elif it.kind == SPEC_GIT:
-   rev=if commit.len==0: it.rev else: commit
-   if !_budget_request(&budget, &ro.err): break
-   src_dir = pkg_fetch.clone_git(sp, it.val, rev, it.direct, &tmp_dir, &commit, &ro.err)
-   if src_dir.len == 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); break }
-   src_str = join3(sp, join2(sp, "git:", it.val), "#", it.rev)
-   if it.rev != "HEAD": ver_str = sp.dup(it.rev)
-  elif it.kind == SPEC_URL:
-   if !_budget_request(&budget, &ro.err): break
-   src_dir = pkg_fetch.fetch_url_tgz(sp, it.val, exp_sha, &tmp_dir, &ro.err)
-   if src_dir.len == 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); break }
-   src_str = join2(sp, "url:", it.val)
-  else:
-   base = reg_env
-   from_lock = false
-   if pi != ast.NO:
-    ls = pins[pi].source
-    if str.starts_with(ls, "registry:"):
-     if h = str.last_index_of_byte(ls, '#') { base = strip_trail_slash(ls[9..h]); from_lock = true }
-   if base.len == 0 { ro.err = "no_registry"; break }
-   if from_lock && _is_file_scheme(base) && (reg_env.len == 0 || base != reg_env):
-    ro.err = "lock_file_registry_denied"; break
-   iu = join3(sp, base, "/index/", join2(sp, it.name, ".toml"))
-   if !_budget_request(&budget, &ro.err): break
-   remaining = MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes
-   if remaining == 0 { ro.err = "resolve_limit_index_bytes"; break }
-   itxt = pkg_fetch.fetch_index_text(sp, iu, remaining, &ro.err)
-   if ro.err.len > 0: break
-   budget.retained_bytes += itxt.len
-   vers = vec.new<IdxVer>()
-   if !parse_index(sp, itxt, &vers, &ro.err): break
-   if vers.len == 0 { ro.err = join2(sp, "no_versions:", it.name); break }
-   want = if it.val == "latest" && pi != ast.NO: _registry_version(&pins[pi]) else: it.val
-   ci = ast.NO
-   if want == "latest":
-    ci = 0
-    for vi in 1..vers.len:
-     if _cmp_ver(vers[vi].num, vers[ci].num) > 0: ci = vi
+// Path children are relative to their parent, while pins are relative to the
+// project. Lock-only checkouts need not exist when using the cached snapshot.
+_child_path(sp *Pool,root,base,relative,source str,live bool) bool uses io alloc mem:
+ if !str.starts_with(source,"path:"): return false
+ expected=_local_path(sp,QItem{from_dir=base val=relative})
+ locked=_local_path(sp,QItem{from_dir=root val=source[5..]})
+ if live && fs.path_kind(expected)==fs.PK_DIR && fs.path_kind(locked)==fs.PK_DIR:
+  actual=pkg_cache.canon(sp,expected)
+  return actual.len>0 && actual==pkg_cache.canon(sp,locked)
+ norm_path(sp,expected)==norm_path(sp,locked)
+
+// The first path in breadth-first name order supplies one shortest chain.
+// No checkout is opened until an import actually needs it.
+pkg path_routes(pins const *Vec<LockedPkg>,deps const *Vec<Dep>,routes *Vec<load.PkgInfo>) uses alloc:
+ routes.grow_fill(pins.len,load.PkgInfo{via=ast.NO})
+ pending=vec.new<uint>()
+ for d in *deps:
+  if d.kind!=SPEC_PATH: continue
+  i=find_pkg(pins,d.name)
+  if i==ast.NO || routes[i].via!=ast.NO || !str.starts_with(pins[i].source,"path:"): continue
+  routes[i].via=i; pending.push(i)
+ head=0
+ while head<pending.len:
+  i=pending[head]; head++
+  for name in pins[i].deps:
+   n=find_pkg(pins,name)
+   if n==ast.NO || routes[n].via!=ast.NO || !str.starts_with(pins[n].source,"path:"): continue
+   routes[n].via=i; pending.push(n)
+
+pkg check_direct(sp *Pool,root,project str,d Dep,pin const *LockedPkg,err *str) bool uses io alloc mem:
+ it=QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=project direct=project==root}
+ if d.name==pin.name && _matches_src(sp,root,it,pin.source,""): return true
+ *err=join2(sp,"drift:",d.name); false
+
+// A test can apply both a regular and a dev requirement to the same pin.
+_matches_direct(sp *Pool,root,project str,pin const *LockedPkg,deps const *Vec<Dep>,err *str) bool uses io alloc mem:
+ i=find_pkg(deps,pin.name)
+ if i==ast.NO: return true
+ while i>0 && deps[i-1].name==pin.name: i--
+ while i<deps.len && deps[i].name==pin.name:
+  if !check_direct(sp,root,project,deps[i],pin,err): return false
+  i++
+ true
+
+// A descendant may be imported before its parent. Check only the manifests
+// on its path and leave unused packages out of the mounted source set.
+_check_ancestors(sp *Pool,root,project str,pins const *Vec<LockedPkg>,deps const *Vec<Dep>,routes *Vec<load.PkgInfo>,li uint,err *str) bool uses io alloc mem:
+ chain=vec.new<uint>(); i=li
+ while routes[i].via!=ast.NO && routes[i].via!=i:
+  i=routes[i].via
+  chain.push(i)
+ for j..chain.len:
+  i=chain[chain.len-j-1]
+  if !_matches_direct(sp,root,project,&pins[i],deps,err): return false
+  if selected_dir(sp,root,pins,i,true,err,routes).len==0: return false
+ true
+
+// Source loading and link collection read the same verified directory.
+pkg selected_dir(sp *Pool,root str,pins const *Vec<LockedPkg>,li uint,live bool,err *str,routes ?*Vec<load.PkgInfo>=none) str uses io alloc mem:
+ p=&pins[li]; base=""
+ if str.starts_with(p.source,"path:"): base=_local_path(sp,QItem{from_dir=root val=p.source[5..]})
+ if live && !pkg_cache.require_real_dir(sp,base,err): return ""
+ dir=if live: base else: pkg_cache.verified_dir(sp,p.sha,err)
+ if dir.len==0 || !_check_manifest(sp,root,base,dir,pins,p,live,routes,err): return ""
+ dir
+
+_check_manifest(sp *Pool,root,base,dir str,pins const *Vec<LockedPkg>,parent const *LockedPkg,live bool,routes ?*Vec<load.PkgInfo>,err *str) bool uses io alloc mem:
+ scratch=pool_new(); issue=""
+ children=vec.new<Dep>()
+ if !read_deps(&scratch,dir,&children,&issue) { *err=sp.dup(issue); return false }
+ i=0
+ for d in children:
+  while i<parent.deps.len && str_lt(parent.deps[i],d.name): i++
+  if i==parent.deps.len || parent.deps[i]!=d.name:
+   *err=join2(sp,"lock_deps_mismatch:",parent.name); return false
+  n=find_pkg(pins,d.name)
+  if n==ast.NO { *err=join2(sp,"lock_missing_dep:",d.name); return false }
+  source=pins[n].source
+  if d.kind==SPEC_PATH:
+   if base.len==0 { *err="remote_path"; return false }
+   if _child_path(&scratch,root,base,d.val,source,live): continue
+  elif _matches_src(&scratch,root,QItem{name=d.name kind=d.kind val=d.val rev=d.rev},source,""): continue
+  *err=join2(sp,if d.kind==SPEC_VER: "lock_mvs_conflict:" else: "drift:",d.name)
+  return false
+ if children.len==parent.deps.len:
+  // Prefer the verified edge if another parent is offline.
+  if live: if paths=routes:
+   for d in children:
+    if d.kind!=SPEC_PATH: continue
+    n=find_pkg(pins,d.name); paths[n].via=n
+  return true
+ if str.starts_with(parent.source,"registry:"):
+  if !parent.index_known: return _legacy_edges(sp,&parent.deps,pins,&children,err)
+  names=map.str_new()
+  for d in children: names.set(d.name,1)
+  for edge in parent.index_deps:
+   if at=str.index_of_byte(edge,'@'): names.set(edge[..at],1)
+  if names.len==parent.deps.len: return true
+ *err=join2(sp,"lock_deps_mismatch:",parent.name)
+ false
+
+// Cache each selected source for the lifetime of one command. A pass can retire
+// a version without fetching its peers again or retaining its requirements.
+struct Prepared:
+ it QItem
+ source,ver,commit,sha,effects,child_base str
+ cached,index_known bool
+ deps,index_deps Vec<str>
+ children Vec<Dep>
+
+Prepared.close() uses alloc:
+ deps.close()
+ index_deps.close()
+ children.close()
+
+_copy_edges(sp *Pool,src const *Vec<str>) Vec<str> uses alloc:
+ dst=vec.new<str>()
+ for edge in *src: dst.push(sp.dup(edge))
+ dst
+
+Prepared.lock_row(sp *Pool) LockedPkg uses alloc:
+ LockedPkg{name=sp.dup(it.name) source=sp.dup(source) ver=sp.dup(ver) commit=sp.dup(commit) sha=sp.dup(sha) effects=sp.dup(effects)
+           =index_known deps=_copy_edges(sp,&deps) index_deps=_copy_edges(sp,&index_deps)}
+
+// Legacy lock records have only child names. Keep the old exact fallback for
+// index-only edges until a fresh resolution records their requirements.
+_legacy_edges(sp *Pool,names const *Vec<str>,pins const *Vec<LockedPkg>,children *Vec<Dep>,err *str) bool uses alloc:
+ n=children.len; mi=0
+ for name in *names:
+  while mi<n && str_lt(children[mi].name,name): mi++
+  if mi<n && children[mi].name==name: continue
+  li=find_pkg(pins,name)
+  if li==ast.NO { *err=join2(sp,"lock_missing_dep:",name); return false }
+  if !str.starts_with(pins[li].source,"registry:") { *err=join2(sp,"drift:",name); return false }
+  children.push(Dep{name=sp.dup(name) kind=SPEC_VER val=sp.dup(pins[li].ver)})
+ true
+
+_prepare(sp *Pool,root,registry str,plan *Plan,si uint,pins const *Vec<LockedPkg>,pi uint,use_cache,strict,locked bool,p *Prepared,err *str) bool uses io alloc mem state:
+ it=p.it
+ exp_sha=if pi!=ast.NO: sp.dup(pins[pi].sha) else: ""
+ if pi!=ast.NO: p.commit=sp.dup(pins[pi].commit)
+ p.cached=locked || (use_cache && pi!=ast.NO && it.kind!=SPEC_PATH && fs.path_kind(pkg_cache.pkg_cache_dir(sp,exp_sha))!=fs.PK_MISSING)
+ src_dir=""; tmp_dir=""; ci=ast.NO
+ if p.cached:
+  if !pkg_cache.verify_cached(sp,exp_sha,err): return false
+  if it.kind==SPEC_PATH:
+   p.child_base=_local_path(sp,it)
+   if pkg_cache.hash_dir(sp,p.child_base,err)!=exp_sha:
+    if (*err).len==0: *err=join2(sp,"drift:",it.name)
+    return false
+  p.source=normalize_source(sp,pins[pi].source)
+  p.ver=sp.dup(pins[pi].ver)
+ elif it.kind==SPEC_PATH:
+  src_dir=_local_path(sp,it)
+  if !pkg_cache.require_real_dir(sp,src_dir,err): return false
+  p.source=_path_src(sp,root,it)
+  p.child_base=src_dir
+ elif it.kind==SPEC_GIT:
+  rev=if p.commit.len==0: it.rev else: p.commit
+  if !plan.budget.request(err): return false
+  src_dir=pkg_fetch.clone_git(sp,it.val,rev,it.direct,&tmp_dir,&p.commit,err)
+  p.source=join3(sp,join2(sp,"git:",it.val),"#",it.rev)
+  if it.rev!="HEAD": p.ver=it.rev
+ elif it.kind==SPEC_URL:
+  if !plan.budget.request(err): return false
+  src_dir=pkg_fetch.fetch_url_tgz(sp,it.val,exp_sha,&tmp_dir,err)
+  p.source=join2(sp,"url:",it.val)
+ else:
+  ci=plan.release(sp,si,registry,err)
+  if ci==ast.NO: return false
+  if !plan.budget.request(err): return false
+  base=plan.items[si].base
+  ch=&plan.items[si].vers[ci]
+  p.ver=sp.dup(ch.num)
+  p.source=join3(sp,join2(sp,"registry:",base),"#",join3(sp,it.name,"@",ch.num))
+  if pi!=ast.NO && normalize_source(sp,pins[pi].source)!=p.source { *err=join2(sp,"drift:",it.name); return false }
+  if ch.sha.len>0 && exp_sha.len>0 && ch.sha!=exp_sha { *err=join2(sp,"sha_conflict:",it.name); return false }
+  if ch.sha.len>0: exp_sha=sp.dup(ch.sha)
+  src_dir=pkg_fetch.materialize_source(sp,base,ch.source,exp_sha,&tmp_dir,err)
+ if p.cached: p.sha=exp_sha
+ elif src_dir.len>0: p.sha=pkg_cache.store_dir(sp,src_dir,exp_sha,err)
+ if tmp_dir.len>0: _=fs.remove_all(tmp_dir)
+ if p.sha.len==0: return false
+ cdir=pkg_cache.pkg_cache_dir(sp,p.sha)
+ if p.child_base.len==0: p.child_base=cdir
+ retained=0; mt=PkgMeta{}
+ if !read_deps(sp,cdir,&p.children,err,none,MAX_RESOLVE_TEXT_BYTES-plan.budget.retained_bytes,&retained,&mt): return false
+ plan.budget.retained_bytes+=retained
+ if !p.cached && it.kind!=SPEC_VER && mt.ver.len>0: p.ver=mt.ver
+ if p.ver.len==0: p.ver="0.0.0"
+ p.effects=pkg_audit.audit_effects(sp,cdir,err)
+ if p.effects.len==0: return false
+ if strict && pi!=ast.NO && p.effects!=pins[pi].effects:
+  *err=join3(sp,"lock_effects_mismatch:",it.name,join2(sp,"=",p.effects)); return false
+ if it.kind==SPEC_VER:
+  p.index_known=!p.cached || pins[pi].index_known
+  if !p.cached:
+   if !append_index(sp,&plan.items[si].vers[ci].deps,&p.children,&p.index_deps,err): return false
+   if pi!=ast.NO && pins[pi].index_known && !_same_edges(&pins[pi].index_deps,&p.index_deps):
+    *err=join2(sp,"lock_deps_mismatch:",it.name); return false
+  elif p.index_known:
+   if !append_index(sp,&pins[pi].index_deps,&p.children,&p.index_deps,err): return false
+  elif !_legacy_edges(sp,&pins[pi].deps,pins,&p.children,err): return false
+ for j..p.children.len:
+  cd=p.children[j]
+  if it.kind!=SPEC_PATH && cd.kind==SPEC_PATH { *err="remote_path"; return false }
+  p.deps.push(sp.dup(cd.name))
+ sort_strs(&p.deps); dedup_strs(&p.deps)
+ if pi!=ast.NO && !_same_edges(&p.deps,&pins[pi].deps):
+  *err=join2(sp,"lock_deps_mismatch:",it.name); return false
+ true
+
+_lookup(memo const *Vec<Prepared>,it QItem,ver str) uint:
+ for i..memo.len:
+  old=memo[i].it
+  if old.name!=it.name || old.kind!=it.kind: continue
+  if it.kind==SPEC_VER:
+   if memo[i].ver==ver: return i
+  elif old.val==it.val && old.rev==it.rev && old.direct==it.direct && old.from_dir==it.from_dir: return i
+ ast.NO
+
+// Every pass starts at the manifest. Only edges reached in this pass constrain
+// the next choice, including requirements from an already cached registry.
+_pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>,use_pins,use_cache,strict,locked bool,plan *Plan,memo *Vec<Prepared>,active *map.StrMap,err *str) bool uses io alloc mem state:
+ active.clear(); plan.reset()
+ q=vec.new<QItem>()
+ for d in *deps:
+  if !_queue_item(&q,QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true},err): return false
+ // Only a replacement retires previously visited nodes and needs a new pass.
+ // Keep the queue intact while the next breadth of registry choices is pending.
+ pending=vec.new<uint>(); ready=vec.new<uint>()
+ // Visit the fixed sources before expanding any replaceable release, even
+ // on a retry with known versions. A later path can rule out a remote fetch.
+ fixed=!locked
+ qi=0; ri=0
+ while true:
+  if !plan.budget.check(err): return false
+  if qi==q.len && ri==ready.len:
+   if fixed:
+    if pending.len==0: return true
+    fixed=false
    else:
-    for vi..vers.len:
-     if vers[vi].num == want { ci = vi; break }
-   if ci == ast.NO { ro.err = join2(sp, "no_ver:", want); break }
-   ch = &vers[ci]
-   src_str = join3(sp, join2(sp, "registry:", base), "#", join3(sp, it.name, "@", ch.num))
-   if pi != ast.NO && normalize_source(sp, pins[pi].source) != src_str { ro.err = join2(sp, "drift:", it.name); break }
-   if ch.sha.len > 0 && exp_sha.len > 0 && ch.sha != exp_sha { ro.err = join2(sp, "sha_conflict:", it.name); break }
-   chk_sha = if exp_sha.len > 0: exp_sha else: ch.sha
-   if !_budget_request(&budget, &ro.err): break
-   src_dir = pkg_fetch.materialize_source(sp, base, ch.source, chk_sha, &tmp_dir, &ro.err)
-   if src_dir.len == 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); break }
-   ver_str = sp.dup(ch.num)
-   if ch.sha.len > 0: exp_sha = sp.dup(ch.sha)
-   for di..ch.deps.len:
-    ds = str.trim(ch.deps[di])
-    dn = ds; dv = "latest"
-    if a = str.index_of_byte(ds, '@') { dn = str.trim(ds[..a]); dv = str.trim(ds[a + 1..]) }
-    if dv.len == 0: dv = "latest"
-    if !is_valid_pkg_name(dn) { ro.err = "bad_idx_dep"; break }
-    if children.len >= MAX_RESOLVE_PACKAGES { ro.err = "resolve_limit_packages"; break }
-    children.push(Dep{name=sp.dup(dn) kind=SPEC_VER val=sp.dup(dv)})
-   if ro.err.len > 0 { if tmp_dir.len > 0: _=fs.remove_all(tmp_dir); break }
-  sha = if cached: exp_sha else: pkg_cache.store_dir(sp, src_dir, exp_sha, &ro.err)
-  if tmp_dir.len > 0: _=fs.remove_all(tmp_dir)
-  if sha.len == 0: break
-  cdir = pkg_cache.pkg_cache_dir(sp, sha)
-  // Read metadata and edges from the same manifest, including for cached packages.
-  retained = 0; mt = PkgMeta{}
-  read_ok = read_deps(sp,cdir,&children,&ro.err,none,MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes,&retained,&mt)
-  budget.retained_bytes += retained
-  if !read_ok: break
-  if !cached && it.kind != SPEC_VER && mt.ver.len > 0: ver_str = mt.ver
-  if ver_str.len == 0: ver_str = "0.0.0"
-  eff = pkg_audit.audit_effects(sp, cdir, &ro.err)
-  if eff.len == 0: break
-  if strict && pi != ast.NO && eff != pins[pi].effects { ro.err = join3(sp, "lock_effects_mismatch:", it.name, join2(sp, "=", eff)); break }
-  // Check both index and manifest constraints. Deduplicate edges only after
-  // queuing them, so a fresh resolution cannot hide a conflict on cache reuse.
-  it_name = sp.dup(it.name)
-  cbase = if child_base.len > 0: sp.dup(child_base) else: cdir
-  cnames = vec.new<str>()
-  for cd in children:
-   if !child_allow && cd.kind==SPEC_PATH { ro.err="remote_path"; break }
-   cnames.push(cd.name)
-   if !_queue_item(&q, QItem{name=cd.name kind=cd.kind val=cd.val rev=cd.rev from_dir=cbase allow_path=child_allow depth=it.depth + 1}, &ro.err): break
-  if ro.err.len>0: break
-  // Cached registries can also have index-only edges. Both input lists are sorted.
-  if cached && it.kind==SPEC_VER:
-   mi=0
-   for di..pins[pi].deps.len:
-    dn=sp.dup(pins[pi].deps[di])
-    while mi<children.len && str_lt(children[mi].name,dn): mi++
-    if mi<children.len && children[mi].name==dn: continue
-    li=pmap.get(dn) else { ro.err=join2(sp,"lock_missing_dep:",dn); break }
-    if !str.starts_with(pins[li].source,"registry:") { ro.err=join2(sp,"drift:",dn); break }
-    cnames.push(dn)
-    ver=sp.dup(_registry_version(&pins[li]))
-    if !_queue_item(&q, QItem{name=dn kind=SPEC_VER val=ver from_dir=cdir depth=it.depth + 1}, &ro.err): break
-   if ro.err.len>0: break
-  sort_strs(&cnames); dedup_strs(&cnames)
-  if pi != ast.NO && !_same_edges(&cnames,&pins[pi].deps):
-   ro.err=join2(sp,"lock_deps_mismatch:",it_name); break
-  rmap.set(it_name, ro.pkgs.len)
-  ro.pkgs.push(LockedPkg{=sha =commit name=it_name ver=ver_str source=src_str effects=eff deps=cnames})
-  if cached: ro.cached++
-  else: ro.fetched++
-  if !_budget_check(&budget, &ro.err): break
- if locked && ro.err.len==0 && ro.pkgs.len!=pins.len: ro.err="lock_extra_packages"
- if ro.err.len == 0:
-  _ = _check_cycles(&ro.pkgs, &rmap, &ro.err)
- if ro.err.len == 0:
+    if locked || !plan.advance(sp,registry,err): return (*err).len==0
+    if plan.retry: return true
+   ready=pending.take(); ri=0
+   if ready.len==0 { *err="resolve_no_progress"; return false }
+  pos=qi
+  if ri<ready.len { pos=ready[ri]; ri++ }
+  else: qi++
+  it=q[pos]
+  if fixed && it.kind==SPEC_VER { pending.push(pos); continue }
+  if !is_valid_pkg_name(it.name) { *err="bad_pkg"; return false }
+  if it.kind==SPEC_PATH && !it.allow_path { *err=join2(sp,"remote_path:",it.name); return false }
+  if it.kind==SPEC_GIT:
+   if pkg_fetch.validate_git_url(it.val,it.direct,err)<0 || !pkg_fetch.validate_git_rev(it.rev,err): return false
+  pi=if use_pins: find_pkg(pins,it.name) else: ast.NO
+  si=ast.NO; ver=""
+  if it.kind==SPEC_VER && !locked:
+   if it.direct && !pkg_semver.valid_range(it.val) { *err=join2(sp,"bad_range:",it.name); return false }
+   base=registry; pin=""
+   if pi!=ast.NO:
+    src=pins[pi].source
+    if _same_registry_pkg(sp,it.name,src,registry):
+     if h=str.last_index_of_byte(src,'#'): base=strip_trail_slash(src[9..h])
+     pin=pins[pi].ver
+    elif strict:
+     if it.direct { *err=join2(sp,"drift:",it.name); return false }
+     plan.defer_source(sp,"drift:",it.name)
+     continue
+    else: pi=ast.NO
+   si=plan.require(sp,it.name,it.val,base,pin)
+   if plan.items[si].ver!=pin: pi=ast.NO
+  elif pi!=ast.NO:
+   if !_matches_src(sp,root,it,pins[pi].source,registry):
+    if strict && !locked && !fixed:
+     plan.defer_source(sp,"drift:",it.name)
+     continue
+    if strict || locked:
+     kind=if it.kind==SPEC_VER && !pkg_lock.valid_semver(it.val) && _same_registry_pkg(sp,it.name,pins[pi].source,registry): "lock_mvs_conflict:" else: "drift:"
+     *err=join2(sp,kind,it.name); return false
+    pi=ast.NO
+   else: ver=pins[pi].ver
+  if locked && pi==ast.NO { *err=join2(sp,"not_locked:",it.name); return false }
+  if ei=active.get(it.name):
+   if ei==ast.NO && si!=ast.NO:
+    if plan.items[si].ver.len==0: continue
+   elif ei!=ast.NO && ((it.kind==SPEC_VER && memo[ei].it.kind==SPEC_VER) || _matches_src(sp,root,it,memo[ei].source,registry)): continue
+   elif !locked && !fixed && !it.direct:
+    plan.defer_source(sp,"conflict:",it.name,si)
+    continue
+   else { *err=join2(sp,"conflict:",it.name); return false }
+  elif active.len>=MAX_RESOLVE_PACKAGES { *err="resolve_limit_packages"; return false }
+  if si!=ast.NO: ver=plan.items[si].ver
+  if si!=ast.NO && ver.len==0:
+   active.set(sp.dup(it.name),ast.NO)
+   pending.push(pos)
+   continue
+  idx=_lookup(memo,it,ver)
+  if idx==ast.NO:
+   if memo.len>=MAX_RESOLVE_EDGES { *err="resolve_limit_edges"; return false }
+   p=Prepared{=it deps=vec.new<str>() index_deps=vec.new<str>() children=vec.new<Dep>()}
+   if !_prepare(sp,root,registry,plan,si,pins,pi,use_cache,strict,locked,&p,err): return false
+   idx=memo.len
+   memo.push(p)
+  active.set(sp.dup(it.name),idx)
+  for d in memo[idx].children:
+   child=QItem{name=sp.dup(d.name) kind=d.kind val=sp.dup(d.val) rev=sp.dup(d.rev) from_dir=sp.dup(memo[idx].child_base) allow_path=it.kind==SPEC_PATH depth=it.depth+1}
+   if !_queue_item(&q,child,err): return false
+ true
+
+resolve_all(sp *Pool,root str,policy const *pkg_policy.Policy,deps *Vec<Dep>,pins *Vec<LockedPkg>,use_pins,use_cache,strict,locked bool=false) ResOut uses io alloc mem state:
+ ro=ResOut{pkgs=vec.new<LockedPkg>()}
+ if deps.len>MAX_RESOLVE_PACKAGES || (use_pins && pins.len>MAX_RESOLVE_PACKAGES):
+  ro.err="resolve_limit_packages"; return ro
+ sort_deps(deps)
+ // qq add prunes pins with swap_remove before passing them to the resolver.
+ if use_pins: sort_locked(pins)
+ registry=_env_reg(sp)
+ active=map.str_new()
+ memo=vec.new<Prepared>()
+ plan=new_plan()
+ for _..MAX_RESOLVE_PACKAGES:
+  if !_pass(sp,root,registry,deps,pins,use_pins,use_cache,strict,locked,&plan,&memo,&active,&ro.err): return ro
+  if plan.retry: continue
+  if ro.err.len>0: return ro
+  if locked && active.len!=pins.len { ro.err="lock_extra_packages"; return ro }
+  pm=map.str_new()
+  for i..memo.len:
+   name=sp.dup(memo[i].it.name)
+   if (active.get(name) ?? ast.NO)!=i: continue
+   pm.set(name,ro.pkgs.len)
+   if memo[i].cached: ro.cached++
+   else: ro.fetched++
+   ro.pkgs.push(memo[i].lock_row(sp))
+  if ro.pkgs.len!=active.len { ro.err="resolve_no_progress"; return ro }
+  if !_check_cycles(&ro.pkgs,&pm,&ro.err): return ro
   sort_locked(&ro.pkgs)
-  ro.ok = pkg_policy.check_locked_pkgs(sp,policy,&ro.pkgs,&ro.err)
+  ro.ok=pkg_policy.check_locked_pkgs(sp,policy,&ro.pkgs,&ro.err)
+  return ro
+ ro.err="resolve_limit_mvs_rounds"
  ro
 
 // Distinct checkouts can share a cache tree. Only redirect a unique, direct path.
@@ -394,14 +482,15 @@ pkg editor_roots(ctx *ast.Ctx,ps const *load.PkgState) uses io alloc mem:
   ctx.editor_roots.push(ast.EditorRoot{=cached local=ctx.sp.dup(local)})
 
 // Check only the requested source. Unused packages do not require a cache read.
-pkg resolve_dep_dir(sp *Pool,root,name str,pkgs const *Vec<LockedPkg>,li uint,deps const *Vec<Dep>,err *str) str uses io alloc mem:
- di=find_pkg(deps,name)
+pkg resolve_dep_dir(sp *Pool,root,project,name str,pins const *Vec<LockedPkg>,li uint,deps const *Vec<Dep>,routes *Vec<load.PkgInfo>,err *str) ?str uses io alloc mem:
  if li==ast.NO:
-  if di!=ast.NO: *err="not_locked"
-  return ""
- lp=&pkgs[li]
- if di!=ast.NO:
-  d=deps[di]
-  it=QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true}
-  if !_matches_src(sp,root,it,lp.source,"") { *err="drift"; return "" }
- pkg_cache.pkg_src_dir(sp,lp.sha,err)
+  if find_pkg(deps,name)!=ast.NO: *err="not_locked"
+  return none
+ live=routes[li].via!=ast.NO
+ if live && !_check_ancestors(sp,root,project,pins,deps,routes,li,err): return none
+ pin=&pins[li]
+ if !_matches_direct(sp,root,project,pin,deps,err): return none
+ dir=selected_dir(sp,root,pins,li,live,err,routes)
+ if dir.len==0: return none
+ sd=pkg_cache.dir_src_dir(sp,dir,err)
+ if sd.len==0: none else: sd

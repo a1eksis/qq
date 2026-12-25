@@ -117,7 +117,20 @@ pub(super) fn input_error(sm: &mut SourceMap, diags: &mut DiagBag, msg: impl Int
     diags.error("E001", crate::span::Span::new(file, 0, 0), msg);
 }
 
-fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool, shadow: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, mut timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool, shadow: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+    let input = load_inputs(files, trusted_std, timings.as_deref_mut(), edits, json)?;
+    check_inputs(input, opts, timings, shadow)
+}
+
+pub(super) struct Inputs {
+    pub sm: SourceMap,
+    pub prog: Program,
+    pub diags: DiagBag,
+    pub owners: super::pkg_policy::Owners,
+    fallback: Vec<(crate::span::FileId, Option<&'static str>)>,
+}
+
+pub(super) fn load_inputs(files: &[PathBuf], trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool) -> Result<Inputs, (SourceMap, DiagBag)> {
     let fail = |mut sm: SourceMap, mut diags: DiagBag, msg: String| {
         if json {
             input_error(&mut sm, &mut diags, msg);
@@ -126,7 +139,6 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         }
         (sm, diags)
     };
-    let mut sdk_fallback = None;
     let mut sm = SourceMap::new();
     let mut diags = DiagBag::default();
     let mut arena = Arena::default();
@@ -166,10 +178,19 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     let mut d_parse = Duration::ZERO;
     let mut d_scan = Duration::ZERO;
     let mut fallback = Vec::new();
+    // Roots precede imports in the queue, including duplicate input files.
+    let mut roots_left = files.len();
     while let Some((Source { path, owner, entry }, from)) = queue.pop_front() {
+        let literal = roots_left != 0;
+        if literal { roots_left -= 1; }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let is_std = owner.is_none() && std_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
         let in_sdk = owner.is_none() && search.sdk.as_ref().is_some_and(|sd| canon.starts_with(sd));
+        let sdk_name = if json && in_sdk && let Some(sub) = search.sdk.as_ref().and_then(|d| canon.strip_prefix(d).ok()) {
+            let mut name = String::from("std");
+            for part in sub { name.push('/'); name.push_str(&part.to_string_lossy()); }
+            Some(name)
+        } else { None };
         let mi = *seen_paths.entry(canon).or_insert(modules.len());
         if let Some((source, slot)) = from {
             modules[source].imports[slot].target = Some(mi);
@@ -207,7 +228,10 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             }
         };
 
-        let fid = sm.add(path.display().to_string(), Some(path.clone()), src);
+        let label = search.labels.source_name(&path, literal, json && !in_sdk && owner.is_none());
+        if json && !in_sdk && label.starts_with("std/") { search.labels.local_std.push(sm.files.len()); }
+        let fid = sm.add(label, Some(path.clone()), src);
+        sm.files[fid.0 as usize].in_sdk = in_sdk;
         if in_sdk && trusted_dir.is_none() {
             let missing = match mod_name.as_str() {
                 "vec" | "std_vec" => Some("unknown generic type 'Vec'"),
@@ -216,17 +240,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             };
             fallback.push((fid, missing));
         }
-        if json && in_sdk {
-            // SDK imports have canonical paths. A literal root can retain a different spelling.
-            if std_canon.is_none() && sdk_fallback.is_none() {
-                sdk_fallback = std_dir.as_ref().and_then(|d| d.canonicalize().ok());
-            }
-            if let Some(sub) = std_canon.as_ref().or(sdk_fallback.as_ref()).and_then(|d| path.strip_prefix(d).ok()) {
-                let mut name = String::from("std");
-                for part in sub { name.push('/'); name.push_str(&part.to_string_lossy()); }
-                sm.files[fid.0 as usize].sdk_name = Some(name);
-            }
-        }
+        sm.files[fid.0 as usize].sdk_name = sdk_name;
         let tl = Instant::now();
         let toks = lexer::lex(fid, &sm.get(fid).src, &mut diags);
         d_lex += tl.elapsed();
@@ -275,16 +289,33 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         d_scan += ts.elapsed();
     }
 
+    // The SDK and a local std/ file can appear in either order.
+    for i in search.labels.local_std {
+        if sm.files.iter().any(|f| f.sdk_name.as_ref() == Some(&sm.files[i].name)) {
+            sm.files[i].name.insert_str(0, "./");
+        }
+    }
     if modules.iter().any(|m| m.has_pkg) {
         assign_origins(&mut modules, &sm, std_canon.as_deref(), &origins, &search.packages);
     }
-    let t_ck = Instant::now();
     let prog = Program { arena, modules };
     // A recovered syntax tree can produce spurious type errors and conflicting edits.
-    let owners = super::pkg_policy::inspect(&prog, &sm, manifest.as_ref(), &search.packages, &mut diags);
+    let owners = super::pkg_policy::inspect(&prog, &sm, manifest.as_ref(), &search.packages, &seen_paths, &mut diags);
+    if let Some(t) = timings {
+        t.lex = d_lex;
+        t.parse = d_parse;
+        t.scan = d_scan;
+    }
+    Ok(Inputs { sm, prog, diags, owners, fallback })
+}
+
+pub(super) fn check_inputs(input: Inputs, opts: CheckOpts, timings: Option<&mut Timings>, shadow: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+    let Inputs { sm, prog, mut diags, fallback, owners } = input;
+    let t_ck = Instant::now();
     let checked = (!diags.has_errors()).then(|| {
         let c = check::check_with_opts(prog, &sm, &mut diags, opts);
         owners.enforce(&c, &sm, &mut diags);
+        super::test_hooks::check(&c, &sm, &mut diags);
         c
     });
     // A missing prelude can precede thousands of errors in the SDK itself.
@@ -295,12 +326,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     {
         d.msg.push_str(" (SDK fallback in use. Set QQ_STD to the std directory of a trusted matching qq SDK.)");
     }
-    if let Some(t) = timings {
-        t.lex = d_lex;
-        t.parse = d_parse;
-        t.scan = d_scan;
-        t.check = t_ck.elapsed();
-    }
+    if let Some(t) = timings { t.check = t_ck.elapsed(); }
     match checked {
         // Shadow and cutover reports retain typed inputs alongside diagnostics.
         Some(c) if shadow || opts.safety_cfg_cutover || !diags.has_errors() => Ok((sm, c, diags)),
@@ -349,8 +375,9 @@ fn mod_shadows_prelude(m: &Module, sym: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct CompileOpts {
+pub struct CompileOpts<'a> {
     pub executable: bool,
+    pub test_filter: Option<&'a str>,
     pub release: bool,
     pub unchecked: bool,
     pub opt: bool,
@@ -359,15 +386,17 @@ pub struct CompileOpts {
     pub stack_limit: Option<u64>,
 }
 
-pub fn compile_mir(files: &[PathBuf], co: CompileOpts, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
+pub fn compile_mir(files: &[PathBuf], co: CompileOpts<'_>, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
     match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit, safety_cfg_cutover: false }, timings.as_deref_mut(), &[], false, false) {
-        Ok((sm, checked, diags)) => {
+        Ok((sm, mut checked, diags)) => {
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
             let tl = Instant::now();
+            let thread = co.test_filter.and_then(|filter| super::test_hooks::install(&mut checked, &sm, filter));
             let mut mir = match mir::try_lower_opts(&checked, co.release, co.unchecked) {
                 Ok(m) => m,
                 Err(e) => { eprintln!("qqc: {e}"); return Err(1); }
             };
+            if let Some(fid) = thread { mir.fns[fid.0 as usize].name = mir::MirFn::TEST_THREAD.into(); }
             let dl = tl.elapsed();
             if co.executable && let Some(entry) = mir.main_fn {
                 let f = &checked.fns[entry.0 as usize];

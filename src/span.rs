@@ -20,6 +20,7 @@ pub struct SourceFile {
     pub name: String,
     pub path: Option<PathBuf>,
     pub(crate) sdk_name: Option<String>,
+    pub(crate) in_sdk: bool,
     pub src: String,
     line_starts: Vec<u32>,
 }
@@ -36,6 +37,7 @@ impl SourceFile {
             name,
             path,
             sdk_name: None,
+            in_sdk: false,
             src,
             line_starts,
         }

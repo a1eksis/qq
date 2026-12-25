@@ -42,21 +42,6 @@ eff_parse_list(s str, sep byte, ok *bool) uint:
   mask |= b
  mask
 
-_collect_qq(sp *Pool, dir str, out *Vec<str>, err *str, depth uint = 0) bool uses io alloc:
- if depth > pkg_cache.MAX_PATH_DEPTH { *err = "path_too_deep"; return false }
- if !pkg_cache.require_real_dir(sp, dir, err): return false
- dl = fs.list_dir(dir) !_:
-  *err = "readdir"; return false
- for nm, _ in dl:
-  if pkg_cache.is_ignored(nm) || nm in ".", "..": continue
-  p = pkg_cache.join_raw(sp, dir, nm)
-  k = fs.path_kind(p)
-  if k == fs.PK_DIR { if !_collect_qq(sp, p, out, err, depth + 1): return false }
-  elif k == fs.PK_FILE { if str.ends_with(nm, ".qq"): out.push(p) }
-  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", p); return false }
-  else { *err = join2(sp, "non_regular:", p); return false }
- true
-
 _bi_eff(nm str) uint:
  if nm == "sys_poll": return EFF_NET
  if nm == "sys_hash_seed": return EFF_IO
@@ -166,7 +151,10 @@ _add_eff_list(sp *Pool, ctx const *Ctx, es, en uint, mask *uint, err *str) bool 
   *mask |= b
  true
 
-struct AuditW: ctx const *Ctx, mid uint, mask uint, err str
+struct AuditW: ctx const *Ctx, mid uint, mask uint, err str, sites []byte
+
+// Keep an uncertain implicit receiver conservative in a package summary.
+AuditW._free(id uint) bool: sites[id] in peer_refs.FREE,peer_refs.UNCERTAIN
 
 _std_mod_name(ip str) str:
  if str.starts_with(ip, "std/"): ip = ip[4..]
@@ -190,6 +178,7 @@ _import_member_eff(w *AuditW, owner, member str, bare bool) uint:
       break
     if !found: continue
   ip = _std_mod_name(im.path)
+  if ip=="mem" && (member in "align","copy_within","init","uninit"): continue
   e = _std_member_eff(ip, member)
   if e == 0: e = _std_mod_eff(ip)
   res |= e
@@ -239,8 +228,8 @@ _aw_ss(w *AuditW, s, n, d uint):
   elif k == SK_DECL { if st.a != NO: _aw_ty(w, st.a, 0); if st.b != NO: _aw_e(w, st.b, d + 1) }
   elif k == SK_UNPACK: _aw_e(w, st.c, d + 1)
   elif k == SK_ASSIGN { _aw_e(w, st.a, d + 1); _aw_e(w, st.c, d + 1) }
-  elif k == SK_RETURN { if st.a != NO: _aw_e(w, st.a, d + 1) }
-  elif k == SK_GUARD { _aw_e(w, st.a, d + 1); if st.b == GK_RETURN && st.c != NO: _aw_e(w, st.c, d + 1) }
+  elif k in SK_RETURN, SK_FAIL { if st.a != NO: _aw_e(w, st.a, d + 1) }
+  elif k == SK_GUARD { _aw_e(w, st.a, d + 1); if (st.b in GK_RETURN,GK_FAIL) && st.c != NO: _aw_e(w, st.c, d + 1) }
   elif k == SK_IF: _aw_if(w, st.a, d + 1)
   elif k == SK_WHILE { _aw_e(w, st.a, d + 1); for q..st.f { _aw_e(w, w.ctx.ids[st.e + q], d + 1) }; _aw_ss(w, st.b, st.c, d + 1) }
   elif k in SK_FOR_RANGE, SK_FOR_ITER:
@@ -257,15 +246,16 @@ _aw_e(w *AuditW, id, d uint):
  if id == NO || id >= w.ctx.exprs.len || w.err.len > 0: return
  if d > 256 { w.err = "audit_depth"; return }
  ex = w.ctx.exprs[id]; k = ex.kind
+ if k==EK_DEREF || ((k in EK_INDEX,EK_SLICE) && (w.sites[id] in peer_refs.RAW_PTR,peer_refs.LOCAL_PTR)): w.mask |= EFF_MEM
  if k == EK_UNARY: _aw_e(w, ex.b, d + 1)
  elif k == EK_CAST { _aw_ty(w, ex.a, 0); _aw_e(w, ex.b, d + 1) }
  elif k == EK_BINARY { _aw_e(w, ex.b, d + 1); _aw_e(w, ex.c, d + 1) }
  elif k == EK_INDEX || k == EK_COALESCE { _aw_e(w, ex.a, d + 1); _aw_e(w, ex.b, d + 1) }
  elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY: _aw_e(w, ex.a, d + 1)
- elif k == EK_IDENT:
+ elif k == EK_IDENT && w._free(id):
   w.mask |= _import_member_eff(w, "", ex.s, true)
  elif k == EK_FIELD:
-  if ex.a < w.ctx.exprs.len && w.ctx.exprs[ex.a].kind == EK_IDENT:
+  if w._free(id) && ex.a < w.ctx.exprs.len && w.ctx.exprs[ex.a].kind == EK_IDENT:
    w.mask |= _import_member_eff(w, w.ctx.exprs[ex.a].s, ex.s, false)
   _aw_e(w, ex.a, d + 1)
  elif k == EK_SLICE { _aw_e(w, ex.a, d + 1); if ex.b != NO: _aw_e(w, ex.b, d + 1); if ex.c != NO: _aw_e(w, ex.c, d + 1) }
@@ -275,8 +265,8 @@ _aw_e(w *AuditW, id, d uint):
    if w.ctx.exprs[cid].kind == EK_GENERIC_REF: cid = w.ctx.exprs[cid].a
    if cid < w.ctx.exprs.len:
     ce = w.ctx.exprs[cid]
-    if ce.kind == EK_IDENT: w.mask |= _bi_eff(ce.s)
-    elif ce.kind == EK_FIELD: w.mask |= _import_method_eff(w, ce.s, ex.ival)
+    if ce.kind == EK_IDENT && w._free(cid): w.mask |= _bi_eff(ce.s)
+    elif ce.kind == EK_FIELD && !(w.sites[cid] in peer_refs.LOCAL_TYPE,peer_refs.LOCAL_PTR): w.mask |= _import_method_eff(w, ce.s, ex.ival)
   _aw_e(w, ex.a, d + 1)
   for i..ex.ival: _aw_e(w, w.ctx.cargs[ex.d + i].val, d + 1)
  elif k == EK_FSTR { for i..ex.c { pe = w.ctx.ids[ex.a + i]; if pe != NO: _aw_e(w, pe, d + 1) } }
@@ -290,9 +280,11 @@ _aw_e(w *AuditW, id, d uint):
  elif k == EK_GENERIC_REF: _aw_e(w, ex.a, d + 1)
  elif k == EK_LAMBDA: _aw_ss(w, ex.c, ex.d, d + 1)
 
-_audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str) bool uses alloc:
+_audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str) bool uses alloc mem:
  md = ctx.mods[mid]
- w = AuditW{=ctx mid=mid mask=*mask}
+ // Package audit parses each file in its own arena.
+ use slots=peer_refs.bindings(ctx,md,0,ctx.exprs.len,true)
+ w = AuditW{=ctx mid=mid mask=*mask sites=slots[..]}
  ok = true
  for di..md.decl_n:
   dl = ctx.decls[md.decl_s + di]
@@ -338,8 +330,7 @@ audit_effects(sp *Pool, pkg_dir str, err *str, sigs ?*Vec<str>=none) str uses io
  sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
  if sdir.len == 0: return ""
  files = vec.new<str>()
- if !_collect_qq(sp, sdir, &files, err): return ""
- sort_strs(&files)
+ if !pkg_cache.collect_qq(sp, sdir, &files, err): return ""
  buf=str.buf_new()
  mask = 0
  for i..files.len:

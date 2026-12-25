@@ -60,6 +60,7 @@ test "an invalid suffix fails the whole object":
  assert(false)
 ```
 
+- For test-local files or time, import `std/mock` and bind `use files=mock.fs_guard()` or `use clock=mock.clock_guard(1234)`. Child threads use the host.
 - `par.Shared<T>` requires `Sync` (`sync.Chan<T>` with `Send` `T` works via `par.shared(sync.chan<T>(cap))`, or `E134` rejects non-`Send` payloads). Clone a handle per worker, or pass input with `job=par.go(f,arg)?` and collect `job.join()`.
 - `with_mut` and `mutate` allow `alloc` in the callback. For I/O, bind `g=lock.lock()` before `p=g.as_mut()`. Finish using `p` before `g.close()`. Use `move ||` for an owning closure.
 
@@ -113,10 +114,10 @@ std/http  serve_listen(host str, port uint) Server!net uses net  Server.accept_c
 
 ## Make and verify a change
 
-- Preview dependencies with `qq add SOURCE --dry-run --json`. Run `qq pkg-verify --json` offline to check the lockfile, sources and effects.
+- Preview dependencies with `qq add SOURCE --dry-run --json`. Run `qq pkg-verify --json` offline to check the lockfile, sources and effects. Review dependency E105 before granting `trust`, `mem` or `extern` under `[allow-unsafe]`.
 - `qq x NAME -b 512 FILE` caps context at 512 bytes. Use `qq cost --fn NAME --json FILE` to inspect effects and exact generic names.
 - Run `qq c --json FILE` and `qq explain CODE`. Preview UTF-8 byte edits with `qq check --fix --dry-run --json FILE` even at exit 1. `--fix --atomic` writes after a clean recheck.
-- Use `qq impact NAME --tests FILE` and `qq t --affected NAME FILE` while iterating. Check how many tests ran.
+- Use `qq impact NAME --tests FILE` and `qq t --affected NAME FILE` while iterating. Check how many tests ran. For a fresh compile use `--no-cache` on `check` or `test`, or set `QQ_NO_CACHE=1`. Tests always run.
 - Run `qq fmt --check FILE`, `qq check --warn-leaks --dead FILE`, `qq test -t interp --strict-borrows FILE` and the project’s target tests. `qq d FILE` compares backends. Inspect `unresolved_obligations` and `assumed` in `qq safety --json FILE` even on success.
 
 Use `qq help COMMAND` for flags, [SPEC.md](../../SPEC.md) for language rules and [STABILITY.md](../../STABILITY.md) for JSON contracts. For the Rust bootstrap use `qqc check --json FILE` and `qqc test -t interp FILE`.

@@ -1,6 +1,6 @@
 //! Source queries and transactional edits for the bootstrap CLI.
 use super::loader::{self, Timings, load_and_check_timed};
-use super::{Output, fix, parse_stack_limit};
+use super::{Output, cache, fix, parse_stack_limit};
 use crate::check::CheckOpts;
 use crate::span::{DiagBag, SourceMap, json_esc, terminal_esc};
 use std::collections::HashSet;
@@ -40,6 +40,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let (mut fix, mut show_t, mut warn_leaks, mut freestanding, mut safety_shadow, mut safety_cutover) = (false, false, false, false, false, false);
     let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
     let mut batch = fix::Batch::default();
+    let mut no_cache = false;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
@@ -58,6 +59,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
                 Err(e) => return usage(&e),
             },
             "--timings" => show_t = true,
+            "--no-cache" => no_cache = true,
             s if s.starts_with('-') => return usage(&format!("qq check: unknown flag '{s}'")),
             _ => files.push(PathBuf::from(&args[i])),
         }
@@ -81,11 +83,20 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let opts = CheckOpts { warn_leaks, freestanding, stack_limit, safety_cfg_cutover: safety_cutover };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
+    let reuse = !fix && !show_t && !safety_shadow && !safety_cutover && !dead && !cache::disabled(no_cache);
     let (ok, sm, diags, dead_out, shadow_report, cutover_report) = loop {
-        let (mut ok, mut sm, checked, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl, safety_shadow) {
+        let input = loader::load_inputs(&files, None, show_t.then_some(&mut tm), &batch.edits, json || jsonl);
+        let key = input.as_ref().ok().filter(|_| reuse).and_then(|i| cache::check_key(i, &files, opts));
+        if key.as_ref().is_some_and(cache::Entry::clean) {
+            if json { stdout.print(format_args!("{{\"ok\":true}}\n")); }
+            return 0;
+        }
+        let result = input.and_then(|i| loader::check_inputs(i, opts, show_t.then_some(&mut tm), safety_shadow));
+        let (mut ok, mut sm, checked, mut diags) = match result {
             Ok((s, c, d)) => (!d.has_errors(), s, Some(c), d),
             Err((s, d)) => (false, s, None, d),
         };
+        if ok && diags.items.is_empty() && let Some(key) = key { key.mark_clean(); }
         if fix && passes < 8 && !aborted {
             let n = fix::apply_fixes(&mut sm, &diags, &files, manifest_src.as_deref(), &mut batch, json || jsonl);
             total_fixed += n;

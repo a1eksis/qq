@@ -7,9 +7,12 @@ struct LockedPkg:
  source, commit str
  sha str
  effects str
- deps Vec<str>
+ deps, index_deps Vec<str>
+ index_known bool
 
-LockedPkg.close() uses alloc: deps.close()
+LockedPkg.close() uses alloc:
+ deps.close()
+ index_deps.close()
 
 struct IdxVer:
  num str
@@ -76,18 +79,63 @@ _index_version_key(s str) str:
 
 sort_locked(v *Vec<LockedPkg>): v.sort_by(|a, b| str.cmp(a.name, b.name))
 
-_empty_pkg() LockedPkg: LockedPkg{deps=vec.new<str>()}
+_empty_pkg() LockedPkg: LockedPkg{deps=vec.new<str>() index_deps=vec.new<str>()}
 _empty_idx() IdxVer: IdxVer{deps=vec.new<str>()}
+
+// A registry pin carries the same exact release in its version and source.
+_registry_version(cur *LockedPkg) bool:
+ h=str.last_index_of_byte(cur.source,'#') else return false
+ if h<=9: return false
+ fragment=cur.source[h+1..]
+ at=str.index_of_byte(fragment,'@') else return false
+ if fragment[..at]!=cur.name: return false
+ v=fragment[at+1..]
+ if !valid_semver(v): return false
+ if cur.ver.len==0: cur.ver=v
+ cur.ver==v
+
+_check_requirement(sp *Pool,pins const *Vec<LockedPkg>,name,req str,err *str) bool uses alloc:
+ child=find_pkg(pins,name)
+ if child==ast.NO { *err=join2(sp,"lock_missing_dep:",name); return false }
+ pin=&pins[child]
+ if !str.starts_with(pin.source,"registry:") || !pkg_semver.satisfies(pin.ver,req):
+  *err=join2(sp,"lock_mvs_conflict:",name); return false
+ true
+
+// Validate after sorting the complete lock so forward references are equivalent.
+_check_index(sp *Pool, pins const *Vec<LockedPkg>, err *str) bool uses alloc:
+ names=map.str_new()
+ for i..pins.len:
+  parent=&pins[i]
+  if !parent.index_known: continue
+  if !str.starts_with(parent.source,"registry:") || parent.deps.len==0:
+   *err="lock_bad_index_deps"; return false
+  names.clear()
+  for name in parent.deps: names.set(name,1)
+  for edge in parent.index_deps:
+   at=str.index_of_byte(edge,'@') else { *err="lock_bad_index_deps"; return false }
+   name=edge[..at]; req=edge[at+1..]
+   if !names.has(name) || !pkg_semver.valid_range(req) { *err="lock_bad_index_deps"; return false }
+   if !_check_requirement(sp,pins,name,req,err): return false
+ true
 
 _check_pkg(sp *Pool, cur *LockedPkg, err *str) bool uses alloc:
  if !is_valid_pkg_name(cur.name) { *err = join2(sp, "lock_bad_pkg:", cur.name); return false }
  if cur.source.len == 0 { *err = join2(sp, "lock_no_src:", cur.name); return false }
  if cur.commit.len>0 && (!str.starts_with(cur.source,"git:") || !pkg_cache.is_git_oid(cur.commit)):
   *err=join2(sp,"lock_bad_commit:",cur.name); return false
+ if cur.commit.len>0:
+  if h=str.last_index_of_byte(cur.source,'#'):
+   rev=cur.source[h+1..]
+   if pkg_cache.is_git_oid(rev) && rev!=cur.commit:
+    *err=join2(sp,"lock_commit_mismatch:",cur.name); return false
  if !pkg_cache.is_valid_sha256(cur.sha) { *err = join2(sp, "lock_bad_sha:", cur.name); return false }
  for d in cur.deps:
   if !is_valid_pkg_name(d) { *err = "lock_bad_dep"; return false }
  sort_strs(&cur.deps); dedup_strs(&cur.deps)
+ sort_strs(&cur.index_deps); dedup_strs(&cur.index_deps)
+ if str.starts_with(cur.source,"registry:") && !_registry_version(cur):
+  *err=join2(sp,"lock_version_mismatch:",cur.name); return false
  if cur.ver.len == 0: cur.ver = "0.0.0"
  if cur.effects.len == 0: cur.effects = "pure"
  true
@@ -129,10 +177,10 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str,
  if dest=raw: *dest=text
  seen = map.str_new()
  it = _ArrIter{=text hdr="pkg" strict=true keys=map.str_new()}
- cur = _empty_pkg(); k = ""; v = ""; edges = 0
+ cur = _empty_pkg(); k = ""; v = ""; edges = 0; index_edges = 0
  while true:
   st = it.step(sp, &k, &v, err)
-  if st == 0 { sort_locked(out); return true }
+  if st == 0 { sort_locked(out); return _check_index(sp,out,err) }
   if st == 3: break
   if st == 1:
    if !_check_pkg(sp, &cur, err): break
@@ -154,6 +202,11 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str,
   elif k == "effects": cur.effects = unquote_checked(sp, v, &vo)
   elif k == "deps":
    if !parse_str_arr(sp, v, &cur.deps) { *err = "lock_bad_deps"; break }
+  elif k=="index_deps":
+   if !parse_str_arr(sp,v,&cur.index_deps) { *err="lock_bad_index_deps"; break }
+   if cur.index_deps.len>MAX_RESOLVE_EDGES-index_edges { *err="resolve_limit_edges"; break }
+   index_edges+=cur.index_deps.len
+   cur.index_known=true
   if !vo { *err = "bad_escape"; break }
  false
 
@@ -166,19 +219,21 @@ render_lockfile(sp *Pool, pkgs *Vec<LockedPkg>) str uses alloc mem:
  sb.push("# qq.lock v1 — deterministic; do not hand-edit\n")
  for i..pkgs.len:
   p = &pkgs[i]
-  sort_strs(&p.deps); dedup_strs(&p.deps)
   sb.push("\n[[pkg]]\nname = "); json.push_str(&sb, p.name)
   sb.push("\nversion = "); json.push_str(&sb, p.ver)
   sb.push("\nsource = "); json.push_str(&sb, p.source)
   if p.commit.len>0 { sb.push("\ncommit = "); json.push_str(&sb,p.commit) }
   sb.push("\nsha256 = "); json.push_str(&sb, p.sha)
   sb.push("\neffects = "); json.push_str(&sb, p.effects)
-  sb.push("\ndeps = [")
-  for j..p.deps.len:
-   if j > 0: sb.push(", ")
-   json.push_str(&sb, p.deps[j])
-  sb.push("]\n")
+  sb.push("\ndeps = "); _lock_edges(&sb,&p.deps)
+  if p.index_known && p.deps.len>0 && str.starts_with(p.source,"registry:"):
+   sb.push("index_deps = "); _lock_edges(&sb,&p.index_deps)
  take_toml(sp, &sb)
+
+_lock_edges(sb *Buf, edges *Vec<str>):
+ sort_strs(edges); dedup_strs(edges)
+ _strings(sb,edges,", ")
+ sb.push_byte(10)
 
 parse_index(sp *Pool, text str, out *Vec<IdxVer>, err *str) bool uses alloc mem:
  seen = map.str_new()
@@ -233,9 +288,9 @@ push_pkg_json(sb *Buf, p const *LockedPkg, full bool=false, sigs ?const *Vec<str
   if names.len>0 { sb.push(",\"sigs\":"); _strings(sb,names) }
  sb.push_byte('}')
 
-_strings(sb *Buf, names const *Vec<str>):
+_strings(sb *Buf, names const *Vec<str>, sep str=","):
  sb.push_byte('[')
  for i..names.len:
-  if i>0: sb.push_byte(',')
+  if i>0: sb.push(sep)
   json.push_str(sb,names[i])
  sb.push_byte(']')

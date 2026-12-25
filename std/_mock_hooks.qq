@@ -1,0 +1,431 @@
+/// Test-only call targets for the checked SDK effects.
+import std/mock
+import std/vec
+import std/fs
+import std/fs_ops
+
+struct _Frame:
+ id,thread uint
+ clock bool
+ files,held mock.MemFs
+ clk mock.MockClock
+
+_Frame.close() uses alloc:
+ if clock: clk.close()
+ else { files.close(); held.close() }
+
+// The zero-initialized lock needs no startup code for non-test roots.
+mut _gate uint
+
+_lock() uses sync state:
+ trust:
+  while atomic_xchg(&_gate,1)!=0:
+   while atomic_load(&_gate)!=0: _=0
+
+_unlock() uses sync state: trust { atomic_store(&_gate,0) }
+
+mut _frames vec.Vec<_Frame>
+mut _serial uint
+mut _fd_serial uint
+mut _handles vec.Vec<_Handle>
+
+// Single-thread targets have one slot. Threaded test drivers supply the current thread key.
+_thread() uint req _ready(): 0
+_ready() bool: false
+_yes() bool: true
+
+_push(frame _Frame) uint uses state sync alloc:
+ assert(_ready())
+ _lock()
+ defer: _unlock()
+ _serial++
+ assert(_serial!=0)
+ frame.id=_serial
+ frame.thread=_thread()
+ _frames.push(frame)
+ _serial
+
+pkg push_files(now_sec int) uint uses state sync alloc:
+ f=_Frame{files=mock.mem_fs(now_sec)}
+ f.held.set_time_sec(now_sec)
+ _push(f)
+
+pkg push_clock(unix_ms int,mono_ns uint) uint uses state sync alloc:
+ _push(_Frame{clock=true clk=mock.clock(unix_ms,mono_ns)})
+
+pkg pop(id uint) uses state sync alloc:
+ _lock()
+ defer: _unlock()
+ for i.._frames.len:
+  if _frames[i].id==id:
+   assert(_frames[i].thread==_thread())
+   frame_id=_frames[i].id
+   j=0
+   while j<_handles.len:
+    if _handles[j].frame==frame_id { dead=_handles.swap_remove(j); dead.close() }
+    else: j++
+   old=_frames.swap_remove(i)
+   old.close()
+   if _handles.len==0: _handles.close()
+   if _frames.len==0: _frames.close()
+   return
+
+_current(clock bool) ?uint uses state:
+ tid=_thread(); latest=0; slot=0
+ for i.._frames.len:
+  f=&_frames[i]
+  if f.thread==tid && f.clock==clock && f.id>latest { slot=i; latest=f.id }
+ if latest==0: return none
+ slot
+
+const _FD_MARK = 0x1000_0000_0000_0000 as uint
+
+struct _Handle:
+ id, frame, thread, pos uint
+ readable, writable bool
+ append,detached bool
+ path str.Buf
+
+_Handle.close() uses alloc: path.close()
+
+_store(fi uint,h const *_Handle) *mock.MemFs uses state:
+ if h.detached: return &_frames[fi].held
+ &_frames[fi].files
+
+_relink(i uint,a,b str) int uses state alloc io:
+ f=&_frames[i]
+ src=mock.norm_path(a) else return -1
+ dst=str.buf_new()
+ if b.len>0:
+  named=mock.norm_path(b) else return -1
+  dst=named.take()
+  if dst.as_str()==src.as_str(): return if f.files.is_file(a): 0 else: -1
+ victim=if b.len==0: src.as_str() else: dst.as_str()
+ key=str.buf_new()
+ for j.._handles.len:
+  h=&_handles[j]
+  if h.frame==f.id && !h.detached && h.path.as_str()==victim:
+   key.push("/"); key.push_u64(h.id)
+   break
+ old=f.files.relink(src.as_str(),dst.as_str(),key.len>0) !io: return -1
+ if key.len>0: f.held.hold(key.as_str(),old)
+ for j.._handles.len:
+  h=&_handles[j]
+  if h.frame!=f.id || h.detached: continue
+  if h.path.as_str()==victim:
+   h.path.clear(); h.path.push(key.as_str()); h.detached=true
+  elif h.path.as_str()==src.as_str():
+   h.path.clear(); h.path.push(dst.as_str())
+ 0
+
+_reap(h const *_Handle) uses state alloc io:
+ if !h.detached: return
+ for j.._handles.len:
+  other=&_handles[j]
+  if other.frame==h.frame && other.detached && other.path.as_str()==h.path.as_str(): return
+ if fi=_frame_slot(h.frame):
+  _frames[fi].held.remove(h.path.as_str()) !io: {}
+
+_is_virtual(fd uint) bool: (fd & _FD_MARK) != 0
+
+_fd_slot(fd uint) ?uint:
+ if !_is_virtual(fd): return none
+ id=fd & (~_FD_MARK)
+ for i.._handles.len:
+  if _handles[i].id==id && _handles[i].thread==_thread():
+   return i
+ none
+
+_frame_slot(id uint) ?uint:
+ for i.._frames.len:
+  if _frames[i].id==id && _frames[i].thread==_thread(): return i
+ none
+
+_write_mem(files *mock.MemFs,p,data str) bool uses alloc:
+ _=files.write(p,data) !open: return false !write: return false
+ true
+
+pkg fd_open(p str,flags,mode uint) int uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  files=&_frames[i].files
+  kind=files.path_kind(p)
+  if kind==fs.PK_DIR: return -1
+  has=kind==fs.PK_FILE
+  if flags==0 || flags==5:
+   if !has: return -1
+  elif flags==1:
+   if !_write_mem(files,p,""): return -1
+  elif flags in 2,3:
+   if !has && !_write_mem(files,p,""): return -1
+  elif flags==4:
+   if has || !_write_mem(files,p,""): return -1
+  else: return -1
+  if !has && mode!=0: files.set_mode(p,mode) !io: return -1
+  _fd_serial++
+  assert(_fd_serial!=0 && _fd_serial<0x0fff_ffff_ffff_ffff)
+  pos=0
+  if flags==3:
+   st=files.stat(p) !io: return -1
+   pos=st.size
+  canon=mock.norm_path(p) else return -1
+  _handles.push(_Handle{id=_fd_serial frame=_frames[i].id thread=_thread() pos readable=(flags in 0,2,5) writable=(flags in 1,2,3,4,5) append=(flags==3) path=canon})
+  return (_FD_MARK|_fd_serial) as int
+ _unlock()
+ open_fd(p,flags,mode)
+
+pkg fd_close(fd uint) int uses state sync alloc io:
+ if !_is_virtual(fd): return close_fd(fd)
+ _lock()
+ defer: _unlock()
+ if i=_fd_slot(fd):
+  old=_handles.swap_remove(i); _reap(&old); old.close(); return 0
+ -1
+
+_fd_read_at(fd uint,dst bytes,offset uint,move bool) int uses state sync io alloc:
+ _lock()
+ defer: _unlock()
+ hi=_fd_slot(fd) else return -1
+ h=&_handles[hi]
+ if !h.readable: return -1
+ if move: offset=h.pos
+ fi=_frame_slot(h.frame) else return -1
+ n=_store(fi,h).read_at(h.path.as_str(),dst,offset) !read: return -1
+ if move: _handles[hi].pos=offset+n
+ n as int
+
+_fd_write_at(fd uint,data str,offset uint,move bool) int uses state sync io alloc:
+ _lock()
+ defer: _unlock()
+ hi=_fd_slot(fd) else return -1
+ h=&_handles[hi]
+ if !h.writable: return -1
+ fi=_frame_slot(h.frame) else return -1
+ files=_store(fi,h)
+ path=h.path.as_str()
+ if move:
+  if h.append:
+   st=files.stat(path) !io: return -1
+   offset=st.size
+  else: offset=h.pos
+ n=files.write_at(path,data,offset) !open|write: return -1
+ if move: _handles[hi].pos=offset+n
+ n as int
+
+pkg fd_size(fd uint) int uses state sync io alloc:
+ if !_is_virtual(fd): return file_size(fd)
+ _lock()
+ defer: _unlock()
+ if hi=_fd_slot(fd):
+  h=&_handles[hi]; fi=_frame_slot(h.frame) else return -1
+  st=_store(fi,h).stat(h.path.as_str()) !io: return -1
+  return st.size as int
+ -1
+
+pkg fd_seek(fd uint,off,whence int) int uses state sync io alloc:
+ if !_is_virtual(fd): return seek_fd(fd,off,whence)
+ _lock()
+ defer: _unlock()
+ if hi=_fd_slot(fd):
+  h=&_handles[hi]; fi=_frame_slot(h.frame) else return -1
+  st=_store(fi,h).stat(h.path.as_str()) !io: return -1
+  base=if whence==fs.SEEK_SET: 0 elif whence==fs.SEEK_CUR: h.pos as int elif whence==fs.SEEK_END: st.size as int else: -1
+  if base<0: return -1
+  if off<0:
+   if off==0x8000_0000_0000_0000 as int || base < -off: return -1
+  elif off>0 && base > 0x7fff_ffff_ffff_ffff as int - off: return -1
+  pos=base+off
+  if pos<0: return -1
+  _handles[hi].pos=pos as uint
+  return pos
+ -1
+
+pkg fd_truncate(fd uint,n uint) int uses state sync io alloc:
+ if !_is_virtual(fd): return truncate_fd(fd,n)
+ _lock()
+ defer: _unlock()
+ if hi=_fd_slot(fd):
+  h=&_handles[hi]; fi=_frame_slot(h.frame) else return -1
+  if !h.writable: return -1
+  _store(fi,h).resize(h.path.as_str(),n) !io: return -1
+  return 0
+ -1
+
+pkg fd_sync(fd uint,full bool) int uses state sync io:
+ if _is_virtual(fd):
+  _lock()
+  defer: _unlock()
+  if hi=_fd_slot(fd): return 0
+  return -1
+ file_sync(fd,full)
+
+_raw_read_fd(fd uint,dst *byte,n uint) int uses state alloc sync io mem:
+ if _is_virtual(fd): return _fd_read_at(fd,dst[0..n],0,true)
+ read_fd(fd,dst,n)
+
+_raw_write_fd(fd uint,src const *byte,n uint) int uses state alloc sync io mem:
+ if _is_virtual(fd): return _fd_write_at(fd,src[0..n] as str,0,true)
+ write_fd(fd,src,n)
+
+_raw_pread_fd(fd uint,dst *byte,n,off uint) int uses state alloc sync io mem:
+ if _is_virtual(fd): return _fd_read_at(fd,dst[0..n],off,false)
+ pread_fd(fd,dst,n,off)
+
+_raw_pwrite_fd(fd uint,src const *byte,n,off uint) int uses state alloc sync io mem:
+ if _is_virtual(fd): return _fd_write_at(fd,src[0..n] as str,off,false)
+ pwrite_fd(fd,src,n,off)
+
+_raw_get_exists(p str) bool uses state sync io alloc:
+ _lock()
+ if i=_current(false) { defer: _unlock(); return _frames[i].files.exists(p) }
+ _unlock()
+ file_exists(p)
+
+_raw_get_path_kind(p str) int uses state sync io alloc:
+ _lock()
+ if i=_current(false) { defer: _unlock(); return _frames[i].files.path_kind(p) }
+ _unlock()
+ sys_path_kind(p)
+
+_raw_remove(p str) int uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  return _relink(i,p,"")
+ _unlock()
+ remove_file(p)
+
+_raw_mkdir(p str) int uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  rc=0 as int
+  _=_frames[i].files.mkdir(p) !io: rc=-1
+  return rc
+ _unlock()
+ mkdir(p)
+
+_raw_rename(a,b str) int uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  if b.len==0: return -1
+  return _relink(i,a,b)
+ _unlock()
+ sys_rename(a,b)
+
+_raw_rmdir(p str) int uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  rc=0 as int
+  _=_frames[i].files.remove_dir(p) !io: rc=-1
+  return rc
+ _unlock()
+ sys_rmdir(p)
+
+_clock_ns() uint uses state sync io:
+ _lock()
+ if i=_current(true) { defer: _unlock(); return _frames[i].clk.now().ns }
+ _unlock()
+ clock_ns()
+
+_sys_unix_ms() int uses state sync io:
+ _lock()
+ if i=_current(true):
+  defer: _unlock()
+  t=_frames[i].clk.unix_ms() !badtime: return -1
+  return t as int
+ _unlock()
+ sys_unix_ms()
+
+_sleep_ns(ns uint) uses state sync:
+ _lock()
+ if i=_current(true):
+  _frames[i].clk.advance_ns(ns)
+  _unlock()
+  return
+ _unlock()
+ sleep_ns(ns)
+
+// A guarded thread uses the path-based SDK fallback. Never open host directory descriptors.
+_guarded() bool uses state sync:
+ _lock()
+ defer: _unlock()
+ _current(false)!=none
+
+_raw_fs_at(fd int,op uint,name,other str) int uses state sync io:
+ if _guarded(): return -2
+ sys_fs_at(fd,op,name,other)
+
+_raw_read_dir_fd(p str,fd int) ?str uses state sync io alloc:
+ if _guarded(): return none
+ sys_read_dir(p,fd)
+
+_stat(st mock.Stat,out *uint[3]) int:
+ (*out)[0]=st.size; (*out)[1]=st.mtime as uint; (*out)[2]=st.mode
+ 0
+
+_raw_stat_path(p str,out *uint[3]) int uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  st=_frames[i].files.stat(p) !io: return -1
+  return _stat(st,out)
+ _unlock()
+ path_stat(p,out)
+
+_raw_stat_fd(fd uint,out *uint[3]) int uses state sync io alloc:
+ if !_is_virtual(fd): return file_stat(fd,out)
+ _lock()
+ defer: _unlock()
+ hi=_fd_slot(fd) else return -1
+ h=&_handles[hi]
+ fi=_frame_slot(h.frame) else return -1
+ st=_store(fi,h).stat(h.path.as_str()) !io: return -1
+ _stat(st,out)
+
+_raw_chmod(p str) int uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  files=&_frames[i].files
+  st=files.stat(p) !io: return -1
+  files.set_mode(p,fs_ops.mode_with_exec(st.mode)) !io: return -1
+  return 0
+ _unlock()
+ chmod_exec(p)
+
+// Transfer to fs._owned_raw, which takes ownership of the returned allocation.
+_owned(b str.Buf) str:
+ trust:
+  p=b.ptr as uint; n=b.len
+  b.ptr=0 as *byte; b.len=0; b.cap=0
+  (p as const *byte)[..n] as str
+
+_raw_read_dir(p str) ?str uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  use entries=_frames[i].files.list_dir(p) !io: return none
+  if entries.len>1_000_000: return none
+  raw=str.buf_new()
+  for j..entries.len:
+   name=entries[j].name.as_str()
+   if name.len+2>16_777_216-raw.len: return none
+   raw.push_byte(entries[j].kind as byte)
+   raw.push(name)
+   raw.push_byte(0)
+  return _owned(raw.take())
+ _unlock()
+ sys_read_dir(p)
+
+_raw_real_path(p str) ?str uses state sync io alloc:
+ _lock()
+ if i=_current(false):
+  defer: _unlock()
+  canon=_frames[i].files.real_path(p) else return none
+  return _owned(canon.take())
+ _unlock()
+ sys_realpath(p)

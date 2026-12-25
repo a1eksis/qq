@@ -105,32 +105,18 @@ bind(ctx *Ctx,ps *load.PkgState,plan *query_cache.Plan) uses alloc mem io:
     if root.path.len==best && pkg_cache.path_within(path,root.path): _grant(ctx,&ps.policy,mi,root.name,&at,plan)
  // A warm load can drop the last import or an alias of an earlier module.
  if at<ctx.grants.len { ctx.grants.truncate(at); plan.changed=true }
- check_ast(ctx)
+ sdk=_new_sdk()
+ _check_ast(ctx,&sdk)
  if ctx.errs==0:
   // Include unused modules but never reparse a file already checked above.
   scratch=pool_new(); err=""
   for i..ps.resolved.len:
    if ps.resolved[i].src_dir.len==0: continue
    p=&ps.pkgs[i]
-   dir=pkg_cache.pkg_cache_dir(&scratch,p.sha)
-   if !check_pkg_dir(&scratch,p.name,dir,&ps.policy,&err,&loaded):
-    err_code(ctx,"E105",NO,1,1,ctx.sp.dup(err))
+   if !_check_sources(&scratch,p.name,ps.resolved[i].src_dir,&ps.policy,&err,&sdk,&loaded):
+    if str.starts_with(err,"unsafe_policy:") || str.starts_with(err,"parse_err:"): err_code(ctx,"E105",NO,1,1,ctx.sp.dup(err))
+    else: err_code(ctx,"E001",NO,1,1,ctx.sp.dup(err))
     break
-
-_collect_qq(sp *Pool, dir str, out *Vec<str>, err *str, depth uint = 0) bool uses io alloc:
- if depth > pkg_cache.MAX_PATH_DEPTH { *err = "path_too_deep"; return false }
- if !pkg_cache.require_real_dir(sp, dir, err): return false
- dl = fs.list_dir(dir) !_:
-  *err = "readdir"; return false
- for nm, _ in dl:
-  if pkg_cache.is_ignored(nm) || nm in ".", "..": continue
-  p = pkg_cache.join_raw(sp, dir, nm)
-  k = fs.path_kind(p)
-  if k == fs.PK_DIR { if !_collect_qq(sp, p, out, err, depth + 1): return false }
-  elif k == fs.PK_FILE { if str.ends_with(nm, ".qq"): out.push(p) }
-  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", p); return false }
-  else { *err = join2(sp, "non_regular:", p); return false }
- true
 
 _rel_in_pkg(pkg_dir, fp str) str:
  if pkg_dir.len > 0 && str.starts_with(fp, pkg_dir):
@@ -139,39 +125,79 @@ _rel_in_pkg(pkg_dir, fp str) str:
   if rest.len > 0: return rest
  path_base(fp)
 
-// A call spelling is conclusive only if there is no competing binding.
-// Let the checker resolve imported items, callbacks and implicit methods.
-_bi_has_mem(ctx const *Ctx,md Mod,nm str,ln,col uint) bool:
- if (pkg_audit.builtin_effects(builtin_id(nm)) & EFF_MEM)==0: return false
- for i..md.imp_n:
-  im=ctx.imports[md.imp_s+i]
-  if im.kind==IK_ALL: return false
-  for j..im.item_n: if ctx.imp_items[im.item_s+j].name==nm: return false
- start=0; owner=NO
+// Keep just the free function effects, including explicit pure shadows.
+// A module used only in an unused file needs one bounded parse and no recursion.
+struct _Sdk: sp Pool, names map.StrMap, members Vec<map.StrMap>, root str, resolved bool
+_new_sdk() _Sdk: _Sdk{sp=pool_new() names=map.str_new() members=vec.new<map.StrMap>()}
+_Sdk.close() uses alloc { members.close(); names.close(); sp.close() }
+
+_ABSENT=0; _SHADOW=1; _USES_MEM=2
+
+_record(sdk *_Sdk,ctx const *Ctx,md Mod) uint uses alloc:
+ tab=map.str_new()
  for i..md.decl_n:
   d=ctx.decls[md.decl_s+i]
-  if d.name==nm && (d.kind!=DK_FN || ctx.fndecls[d.a].recv.len==0): return false
-  if d.line<ln || (d.line==ln && d.col<=col) { start=d.line; owner=md.decl_s+i }
- if owner!=NO && ctx.decls[owner].kind==DK_FN:
-  f=ctx.fndecls[ctx.decls[owner].a]
-  if f.recv.len>0: return false
-  for j..f.par_n:
-   p=ctx.params[f.par_s+j]
-   if p.name==nm || p.use_fields: return false
- for i in _start(&ctx.stmts,md.file)..ctx.stmts.len:
-  st=ctx.stmts[i]
-  if st.file!=md.file: break
-  if st.line<start || st.line>ln: continue
-  if st.s==nm || st.s2==nm: return false
-  if st.kind==SK_ASSIGN && ctx.exprs[st.a].kind==EK_IDENT && ctx.exprs[st.a].s==nm: return false
-  if st.kind==SK_UNPACK:
-   for j..st.b: if ctx.strs[st.a+j]==nm: return false
- for i in _start(&ctx.exprs,md.file)..ctx.exprs.len:
-  e=ctx.exprs[i]
-  if e.file!=md.file: break
-  if e.kind==EK_LAMBDA && start<=e.line<=ln:
-   for j..e.b: if ctx.lam_params[e.a+j].name==nm: return false
- true
+  raw=false
+  if d.kind==DK_FN:
+   f=ctx.fndecls[d.a]
+   if f.recv.len>0: continue
+   raw=_mem(ctx,f.eff_s,f.eff_n)
+  elif d.kind==DK_EXTERN: raw=true
+  else: continue
+  tab.set(sdk.sp.dup(d.name),if raw: _USES_MEM else: _SHADOW)
+ idx=sdk.members.len
+ sdk.members.push(tab)
+ idx
+
+_read_sdk(sdk *_Sdk,stem str) uint uses alloc mem io:
+ if !sdk.resolved:
+  sdk.root=load.find_trusted_std_dir(&sdk.sp)
+  sdk.resolved=true
+ if sdk.root.len==0: return NO
+ sp=pool_new(); leaf=join2(&sp,stem,".qq"); path=pkg_cache.join_raw(&sp,sdk.root,leaf); err=""
+ src=read_text(&sp,path,&err)
+ if err.len!=0 || !str.is_utf8(src): return NO
+ ctx=ctx_new(); ctx.silent=true
+ ctx.files.push(File{=path =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ mid=prs.parse_module(&ctx,stem,0,toks)
+ if ctx.errs>0: return NO
+ _record(sdk,&ctx,ctx.mods[mid])
+
+_member(sdk *_Sdk,ctx const *Ctx,im Import,nm str) uint uses alloc mem io:
+ if !str.starts_with(im.path,"std/"): return _SHADOW
+ stem=im.path[4..]
+ if str.ends_with(stem,".qq"): stem=stem[..stem.len-3]
+ if !is_valid_pkg_name(stem) || (im.target<ctx.mods.len && !ctx.mods[im.target].is_std): return _SHADOW
+ idx=sdk.names.get(stem) ?? sdk.members.len
+ if idx==sdk.members.len:
+  idx=if im.target<ctx.mods.len: _record(sdk,ctx,ctx.mods[im.target]) else: _read_sdk(sdk,stem)
+  sdk.names.set(sdk.sp.dup(stem),idx)
+ if idx==NO: return _SHADOW
+ sdk.members[idx].get(nm) ?? _ABSENT
+
+_matches(ctx const *Ctx,im Import,owner,nm str) bool:
+ if owner.len>0: return import_alias(im)==owner
+ if im.kind==IK_ALL: return true
+ for j..im.item_n: if ctx.imp_items[im.item_s+j].name==nm: return true
+ false
+
+_call_mem(sdk *_Sdk,ctx const *Ctx,md Mod,ce Expr,externs const *map.StrMap) bool uses alloc mem io:
+ owner=""; nm=ce.s
+ if ce.kind==EK_FIELD:
+  base=ctx.exprs[ce.a]
+  if base.kind!=EK_IDENT: return false
+  owner=base.s
+ elif ce.kind!=EK_IDENT: return false
+ if owner.len==0 && externs.has(nm): return true
+ mem_call=owner.len==0 && (pkg_audit.builtin_effects(builtin_id(nm)) & EFF_MEM)!=0
+ for i..md.imp_n:
+  im=ctx.imports[md.imp_s+i]
+  if !_matches(ctx,im,owner,nm): continue
+  kind=_member(sdk,ctx,im,nm)
+  if kind==_SHADOW || (kind==_ABSENT && (owner.len>0 || im.kind!=IK_ALL)): return false
+  if kind==_USES_MEM: mem_call=true
+ mem_call
 
 // Before checking, each parser arena is contiguous in file order. Inspect
 // every syntactic site, including defaults, tests and unused generic bodies.
@@ -196,11 +222,13 @@ _mem(ctx const *Ctx,s,n uint) bool:
  for i..n: if ctx.strs[s+i]=="mem": return true
  false
 
-_scan(ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc:
+_scan(sdk *_Sdk,ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc mem io:
+ externs=map.str_new()
  need_mem=(allow & CAP_MEM)==0
  for i..md.decl_n:
   d=ctx.decls[md.decl_s+i]
   if d.kind==DK_EXTERN:
+   if need_mem: externs.set(d.name,1)
    if (allow & CAP_EXTERN)==0: return Finding{cap=CAP_EXTERN =file line=d.line col=d.col sym=d.name}
    if need_mem && _mem(ctx,d.c,d.d): return Finding{cap=CAP_MEM =file line=d.line col=d.col sym=d.name}
   elif need_mem && d.kind==DK_FN:
@@ -215,15 +243,21 @@ _scan(ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc:
    st=ctx.stmts[i]
    if st.file!=md.file: break
    if st.kind==SK_TRUST: return _owner(ctx,md,CAP_TRUST,file,st.line,st.col)
- for i in _start(&ctx.exprs,md.file)..ctx.exprs.len:
+ first=_start(&ctx.exprs,md.file)
+ end=_start(&ctx.exprs,md.file+1)
+ sites=vec.new<byte>()
+ for i in first..end:
   ex=ctx.exprs[i]
-  if ex.file!=md.file: break
   if ex.kind==EK_TRUST && (allow & CAP_TRUST)==0: return _owner(ctx,md,CAP_TRUST,file,ex.line,ex.col)
   if !need_mem: continue
   if ex.kind==EK_DEREF: return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
-  if ex.kind!=EK_CALL: continue
-  ce=ctx.exprs[ex.a]
-  if ce.kind==EK_IDENT && _bi_has_mem(ctx,md,ce.s,ex.line,ex.col): return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
+  if !(ex.kind in EK_INDEX,EK_SLICE,EK_CALL): continue
+  if sites.len==0: sites=peer_refs.bindings(ctx,md,first,end-first)
+  b=sites[i-first]
+  if ex.kind==EK_CALL:
+   if b!=peer_refs.FREE || !_call_mem(sdk,ctx,md,ctx.exprs[ex.a],&externs): continue
+  elif b!=peer_refs.RAW_PTR: continue
+  return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
  Finding{}
 
 _fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding) str uses alloc:
@@ -243,49 +277,50 @@ _fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding) str uses alloc:
  sb.push_byte(']')
  sp.take(&sb)
 
-_check_one_file(sp *Pool, pkg_name, pkg_dir, fp str, allow uint, err *str) bool uses io alloc mem:
+_check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, allow uint, err *str) bool uses io alloc mem:
  buf = str.buf_new()
  fs.read_into(fp,&buf) !_ { *err=join2(sp,"read:",fp); return false }
  src=buf.as_str()
- if !str.is_utf8(src) { *err=join2(sp,"bad_utf8:",fp); return false }
+ if !str.is_utf8(src) { *err=join2(sp,"bad_utf8:",_rel_in_pkg(pkg_dir,fp)); return false }
+ // A full grant only skips capability checks. The source tree must still be readable.
+ if allow==CAP_ALL: return true
  ctx=ctx_new(); ctx.silent=true
  ctx.files.push(File{path=fp =src})
  toks=lex.lex_vec(&ctx,0,src)
  mid=prs.parse_module(&ctx,str.path_stem(fp),0,toks)
  if ctx.errs>0 { *err=join2(sp,"parse_err:",path_base(fp)); return false }
- hit=_scan(&ctx,ctx.mods[mid],_rel_in_pkg(pkg_dir,fp),allow)
+ hit=_scan(sdk,&ctx,ctx.mods[mid],_rel_in_pkg(pkg_dir,fp),allow)
  if hit.cap==0: return true
  *err=_fmt_violation(sp,pkg_name,allow,hit)
  false
 
-/// Inspects an external package directory against its explicit allowlist in root `qq.toml`.
-check_pkg_dir(sp *Pool, pkg_name, pkg_dir str, policy const *Policy, err *str, loaded ?const *map.StrMap=none) bool uses io alloc mem:
+// Use the same source directory as the loader, including local edits to unused modules.
+_check_sources(sp *Pool, pkg_name, sdir str, policy const *Policy, err *str, sdk *_Sdk, loaded ?const *map.StrMap=none) bool uses io alloc mem:
  allow = policy.caps_for(pkg_name)
- if allow == CAP_ALL: return true
- sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
- if sdir.len == 0: return false
  files = vec.new<str>()
- if !_collect_qq(sp, sdir, &files, err): return false
- sort_strs(&files)
+ if !pkg_cache.collect_qq(sp, sdir, &files, err): return false
  for i..files.len:
   if seen=loaded { if seen.has(pkg_cache.canon(sp,files[i])): continue }
-  if !_check_one_file(sp, pkg_name, pkg_dir, files[i], allow, err): return false
+  if !_check_one_file(sdk,sp, pkg_name, sdir, files[i], allow, err): return false
  true
 
 // The calling application owns the policy for the entire graph.
 check_locked_pkgs(sp *Pool,policy const *Policy,pkgs const *Vec<pkg_lock.LockedPkg>,err *str) bool uses io alloc mem:
+ sdk=_new_sdk()
  for i..pkgs.len:
   p=&pkgs[i]
-  if !check_pkg_dir(sp,p.name,pkg_cache.pkg_cache_dir(sp,p.sha),policy,err): return false
+  if policy.caps_for(p.name)==CAP_ALL: continue
+  dir=pkg_cache.dir_src_dir(sp,pkg_cache.pkg_cache_dir(sp,p.sha),err)
+  if dir.len==0 || !_check_sources(sp,p.name,dir,policy,err,&sdk): return false
  true
 
 // Check the exact parsed inputs, including path imports and package overlays.
-check_ast(ctx *Ctx) uses alloc mem io:
+_check_ast(ctx *Ctx,sdk *_Sdk) uses alloc mem io:
  for i..ctx.grants.len:
   g=&ctx.grants[i]
   if g.caps==CAP_ALL: continue
   m=ctx.mods[g.mid]
-  hit=_scan(ctx,m,path_base(ctx.files[m.file].path),g.caps)
+  hit=_scan(sdk,ctx,m,path_base(ctx.files[m.file].path),g.caps)
   if hit.cap==0: continue
   use sp=pool_new(); msg=_fmt_violation(&sp,g.name.as_str(),g.caps,hit)
   err_code(ctx,"E105",m.file,hit.line,hit.col,ctx.sp.dup(msg))

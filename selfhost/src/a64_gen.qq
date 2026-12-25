@@ -1,6 +1,6 @@
 /// Direct AST-to-AArch64 backend driver and frame/slot helpers.
 
-import a64_asm.*; import a64_linux.*; import ast.*
+import a64_asm.*; import a64_linux.*; import ast.*; import test_hooks
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
 struct Callback: caller, arg, target uint
@@ -10,15 +10,12 @@ struct SroaLoc: lid, pt, w, n uint, fidx_off, ty_flid uint[12]
 struct AGen:
  sm *tys.Sema
  a Asm
- ro Buf
- ro_map map.StrMap
+ ro Buf; ro_map map.StrMap
  glob_off, fn_pos, fn_end, ca_off Vec<uint>
  glob_sz, init_pos, init_end, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
  has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, need_cap, need_fs_at, is_raw, shared_ep, is_linux bool
  iter_locals Vec<IterLocals>
- callbacks Vec<uint>
- loop_calls uint
- callback ?Callback
+ callbacks Vec<uint>; loop_calls uint; callback ?Callback
  hc_v, hc_r uint[4]
  loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts, peep_mp Vec<uint>
  loc_nopin, sc_spb, ty_sc, peep_b, fn_inl Vec<byte>
@@ -29,7 +26,6 @@ struct AGen:
  elid Vec<bool>; con verify_contract.ConElid
 
 is_elid(g *AGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
-
 is_scalar(sm *tys.Sema, ty uint) bool: bk_util.is_scalar(sm, ty)
 
 is_reg_opt(sm *tys.Sema, ty uint) bool:
@@ -351,6 +347,10 @@ patch_frame(g *AGen, p uint) uses alloc mem: a64_opt4.patch_pos_frame(g, p)
 
 _emit_fn(g *AGen, fid uint, fallback bool = false) uint:
  f = g.sm.fns[fid]
+ if !g.is_raw && test_hooks.is_thread(&f):
+  if g.is_linux: svc(&g.a,178) // gettid
+  else: g.a.emit(0xd53bd060) // mrs x0, TPIDRRO_EL0 on Darwin
+  g.a.ret(); return 0
  if g.is_linux && bk_util.is_run_proc_stderr(g.sm, &f) { a64_linux_proc.redirect(g); return 0 }
  if !g.is_raw && cgen_proc.is_capture_proc(g.sm, &f) { g.need_cap = true; j = g.a.reserve(); g.a.add_fix(FX_RT, j, a64_rt.RT_COUNT, 0, true); return 0 }
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false

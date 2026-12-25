@@ -1,0 +1,165 @@
+/// Registry choices persist across graph passes. Requirements come only from reachable parents.
+
+import pkg_lock.*; import pkg_manifest.*; import pool.*
+
+MAX_RESOLVE_REQUESTS = MAX_RESOLVE_PACKAGES * 2
+MAX_RESOLVE_NS = 15 * 60 * 1_000_000_000
+MAX_RESOLVE_TEXT_BYTES = 64 * 1024 * 1024
+
+struct ResolveBudget:
+ started, requests, retained_bytes uint
+
+ResolveBudget.check(err *str) bool uses io:
+ if clock_ns() - started >= MAX_RESOLVE_NS { *err = "resolve_limit_time"; return false }
+ true
+
+ResolveBudget.request(err *str) bool uses io:
+ if !check(err): return false
+ if requests >= MAX_RESOLVE_REQUESTS { *err = "resolve_limit_requests"; return false }
+ requests++
+ true
+
+struct Selection:
+ name,base,pin,ver,index_error str
+ reqs Vec<str>
+ vers Vec<IdxVer>
+ chosen,checked uint
+
+Selection.close() uses alloc:
+ reqs.close()
+ vers.close()
+
+struct Plan:
+ ids map.StrMap
+ items Vec<Selection>
+ budget ResolveBudget
+ source_error str
+ retry bool
+
+pkg new_plan() Plan uses alloc io:
+ Plan{ids=map.str_new() items=vec.new<Selection>() budget=ResolveBudget{started=clock_ns()}}
+
+Plan.close() uses alloc:
+ ids.close()
+ items.close()
+
+Plan.reset():
+ retry=false; source_error=""
+ for i..items.len:
+  items[i].reqs.truncate(0)
+  items[i].checked=0
+
+// A provisional registry edge may disappear on the next pass. Keep its
+// error until the graph settles, without fetching an incompatible source.
+Plan.defer_source(sp *Pool,reason,name str,i uint=ast.NO) uses alloc mem:
+ if source_error.len==0: source_error=join2(sp,reason,name)
+ if i!=ast.NO:
+  items[i].reqs.clear()
+  items[i].checked=0
+
+Plan.require(sp *Pool,name,req,base,pin str) uint uses alloc:
+ i=ids.get(name) ?? items.len
+ if i==items.len:
+  name=sp.dup(name)
+  ids.set(name,i)
+  items.push(Selection{=name base=sp.dup(base) pin=sp.dup(pin) reqs=vec.new<str>() vers=vec.new<IdxVer>() chosen=ast.NO})
+ for old in items[i].reqs: if old==req: return i
+ items[i].reqs.push(sp.dup(req))
+ i
+
+_is_file_scheme(s str) bool:
+ s.len >= 7 && (s[0] | 32) == 'f' && (s[1] | 32) == 'i' && (s[2] | 32) == 'l' && (s[3] | 32) == 'e' && s[4] == ':' && s[5] == '/' && s[6] == '/'
+
+// Load an index at most once, and only for an unpinned choice or a missing cached tree.
+Plan.load_index(sp *Pool,i uint,registry str,err *str) bool uses io alloc mem state:
+ if items[i].index_error.len>0 { *err=sp.dup(items[i].index_error); return false }
+ if items[i].vers.len>0: return true
+ base=sp.dup(items[i].base)
+ if base.len==0 { *err="no_registry"; return false }
+ if _is_file_scheme(base) && base!=registry { *err="lock_file_registry_denied"; return false }
+ if !budget.request(err): return false
+ remaining=MAX_RESOLVE_TEXT_BYTES-budget.retained_bytes
+ if remaining==0 { *err="resolve_limit_index_bytes"; return false }
+ url=join3(sp,base,"/index/",join2(sp,items[i].name,".toml"))
+ text=pkg_fetch.fetch_index_text(sp,url,remaining,err)
+ if (*err).len>0: return false
+ budget.retained_bytes+=text.len
+ if !parse_index(sp,text,&items[i].vers,err): return false
+ if items[i].vers.len==0 { *err=join2(sp,"no_versions:",items[i].name); return false }
+ true
+
+// A compatible lock wins. An unconstrained latest request chooses the newest
+// stable release. Otherwise use the minimum satisfying the whole intersection.
+_matches(ver str,reqs const *Vec<str>) bool:
+ for req in *reqs: if !pkg_semver.satisfies(ver,req): return false
+ true
+
+_best(s const *Selection) uint:
+ latest=s.reqs.len==1 && s.reqs[0]=="latest"
+ best=ast.NO
+ for i..s.vers.len:
+  v=s.vers[i].num
+  if !_matches(v,&s.reqs): continue
+  if best==ast.NO { best=i; continue }
+  cmp=pkg_semver.cmp(v,s.vers[best].num)
+  if (latest && cmp>0) || (!latest && cmp<0): best=i
+ best
+
+// Settle previously selected parents before fetching newly discovered children.
+// Defer an empty intersection until no other selection can retire its edges.
+Plan.advance(sp *Pool,registry str,err *str) bool uses io alloc mem state:
+ changed=false; conflict=""
+ // Settle known versions, expand new parents, then reconsider an incompatible
+ // pin. A new ancestor can remove the requirement without any registry I/O.
+ for phase..3:
+  for i..items.len:
+   if items[i].reqs.len==items[i].checked: continue
+   group=if items[i].ver.len==0: 1 elif items[i].vers.len==0: 2 else: 0
+   if group!=phase: continue
+   if !budget.check(err): return false
+   next=items[i].pin
+   if next.len==0 || !_matches(next,&items[i].reqs):
+    issue=""
+    if !load_index(sp,i,registry,&issue):
+     if str.starts_with(issue,"resolve_limit_") { *err=issue; return false }
+     if items[i].index_error.len==0: items[i].index_error=issue
+     if conflict.len==0: conflict=issue
+     continue
+    ci=_best(&items[i])
+    if ci==ast.NO:
+     if conflict.len==0:
+      req=items[i].reqs[0]
+      conflict=if items[i].reqs.len==1 && pkg_lock.valid_semver(req): join2(sp,"no_ver:",req) else: join2(sp,"no_range:",items[i].name)
+     continue
+    items[i].chosen=ci
+    next=items[i].vers[ci].num
+   if next!=items[i].ver:
+    items[i].ver=next
+    changed=true
+   items[i].checked=items[i].reqs.len
+  if changed { retry=phase!=1; return true }
+ if source_error.len>0: *err=sp.dup(source_error)
+ elif conflict.len>0: *err=conflict
+ false
+
+Plan.release(sp *Pool,i uint,registry str,err *str) uint uses io alloc mem state:
+ if !load_index(sp,i,registry,err): return ast.NO
+ ci=items[i].chosen
+ if ci!=ast.NO && items[i].vers[ci].num==items[i].ver: return ci
+ for vi..items[i].vers.len:
+  if items[i].vers[vi].num==items[i].ver: return vi
+ *err=join2(sp,"no_ver:",items[i].ver)
+ ast.NO
+
+// Keep sparse requirements distinct from the manifest, even for the same child.
+pkg append_index(sp *Pool,edges const *Vec<str>,out *Vec<Dep>,canonical *Vec<str>,err *str) bool uses alloc:
+ for edge in *edges:
+  dn=str.trim(edge); dv="latest"
+  if a=str.index_of_byte(dn,'@') { dv=str.trim(dn[a+1..]); dn=str.trim(dn[..a]) }
+  if dv.len==0: dv="latest"
+  if !is_valid_pkg_name(dn) || !pkg_semver.valid_range(dv) { *err="bad_idx_dep"; return false }
+  if out.len>=MAX_RESOLVE_EDGES { *err="resolve_limit_edges"; return false }
+  out.push(Dep{name=sp.dup(dn) kind=SPEC_VER val=sp.dup(dv)})
+  canonical.push(join3(sp,dn,"@",dv))
+ sort_strs(canonical); dedup_strs(canonical)
+ true

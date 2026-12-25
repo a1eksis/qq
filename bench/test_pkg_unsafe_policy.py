@@ -95,7 +95,7 @@ def policy(p):
 
 def independent(p):
     p.package("calc", 'extern "host" read(x uint) uint uses io\n'
-                      '_raw(p *uint) uint: read(p[0])\nvalue() uint: 7\n')
+                      '_raw(x uint) uint: read(x)\nvalue() uint: 7\n')
     (p.src / "main.qq").write_text("import calc\nmain() uint: calc.value()\n")
     base = 'name="client"\n[deps]\ncalc="1.0.0"\n[allow-unsafe]\n'
     p.doc.write_text(base + 'calc=["mem"]\n')
@@ -105,7 +105,9 @@ def independent(p):
     p.run("sync")
     p.both()
     p.doc.write_text(base + 'calc=["extern"]\n')
-    p.both("calc", "mem", "_raw", "extern", "[allow-unsafe]")
+    deny = ("calc", "mem", "_raw", "extern", "[allow-unsafe]")
+    p.run("sync", "--locked", fail=deny)
+    p.both(*deny)
     # Preserve the existing extern grant in the suggested repair.
     for tool in p.qq, p.seed:
         error = p.run("check", tool=tool, fail=("unsafe_policy",))["errors"][0]
@@ -114,17 +116,38 @@ def independent(p):
 
 def snapshots(p):
     dep = p.package("calc", 'value() uint: "trust { extern }".len\n')
-    (dep / "src/extra.qq").write_text('_unused<T>(x T) T: trust { x }\n')
+    extra = dep / "src/extra.qq"
+    dirty = '_unused<T>(x T) T: trust { x }\n'
+    clean = dirty.replace('trust { x }', 'x'.ljust(11))
+    extra.write_text(dirty)
     base = 'name="client"\n[deps]\ncalc={path="../registry/dist/calc"}\n'
-    (p.src / "main.qq").write_text("main() uint: calc.value()\n")
+    (p.src / "main.qq").write_text("import calc\nmain() uint: calc.value()\n")
     p.doc.write_text(base)
     deny = ("calc", "trust", "_unused", "[allow-unsafe]")
     p.run("sync", fail=deny)
-    p.doc.write_text(base+'[allow-unsafe]\ncalc=["trust"]\n')
+    grant = '[allow-unsafe]\ncalc=["trust"]\n'
+    p.doc.write_text(base + grant)
     p.run("sync")
+    pin = p.pin.read_bytes()
     (dep / "src/lib.qq").write_text("changed() uint: 0\n")
-    p.both()
+    p.both("E108", "value")
+    p.run("sync", "--locked", fail=("drift:calc",))
+    (dep / "src/lib.qq").write_text("value() uint: 8\n")
     p.doc.write_text(base)
+    before = extra.stat()
+
+    def edit():
+        # Recheck the loaded path's unused modules even if the lock and timestamps match.
+        for text in (clean, dirty, clean):
+            extra.write_text(text)
+            os.utime(extra, ns=(before.st_atime_ns, before.st_mtime_ns))
+            p.both(*(() if text == clean else deny))
+            yield text == clean
+    replay(p, edit)
+    assert p.pin.read_bytes() == pin
+
+    # With no manifest path, use the pinned copy, including its unused modules.
+    p.doc.write_text('name="client"\n')
     p.pin.write_text(p.pin.read_text().replace('"mem trust"', '"pure"'))
     p.both(*deny)
     (next((p.cache / "sha256").iterdir()) / "src/extra.qq").write_text("")
@@ -133,10 +156,12 @@ def snapshots(p):
 
 def aliases(p):
     # Two direct names share one physical tree. Neither name grants rights to the other.
-    p.package("calc", 'value() uint: 7\n_read(p *uint) uint: p[0]\n')
-    base = 'name="client"\n[deps]\n' + "".join(
-        f'{n}={{path="../registry/dist/calc"}}\n' for n in ("calc", "clone"))
-    base += '[allow-unsafe]\n'
+    dep = p.package("calc", "import sub/parts\nvalue() uint: parts.read()\n")
+    sub = dep / "src/sub"
+    sub.mkdir()
+    (sub / "parts.qq").write_text("read() uint: 7\n_read(p *uint) uint: p[0]\n")
+    base = ('name="client"\n[deps]\ncalc={path="../registry/dist/calc"}\n'
+            'clone={path="../registry/./dist/calc/."}\n[allow-unsafe]\n')
     both = 'calc=["mem"]\nclone=["mem"]\n'
     p.doc.write_text(base + both)
     p.run("sync")
@@ -146,7 +171,43 @@ def aliases(p):
         p.doc.write_text(base + both)
         p.both()
         p.doc.write_text(base + f'{granted}=["mem"]\n')
-        p.both(denied, "mem", "_read", "[allow-unsafe]")
+        deny = (denied, "mem", "_read", "[allow-unsafe]")
+        p.both(*deny)
+        # A second CLI root can name the same file before its package import is parsed.
+        for tool in p.qq, p.seed:
+            p.run("check", "src/main.qq", "../registry/dist/calc/src/sub/parts.qq", tool=tool, fail=deny)
+        (p.src / "main.qq").write_text(f"import {granted} as a\nmain() uint: a.value()\n")
+        for entry in (sub / "parts.qq", dep / "src/lib.qq"):
+            for path in (entry, os.path.relpath(entry, p.app)):
+                for tool in p.qq, p.seed:
+                    p.run("check", "src/main.qq", path, tool=tool)
+
+
+def source_tree(p):
+    dep = p.package("calc", "value() uint: 7\n")
+    main = p.src / "main.qq"
+    main.write_text("import calc\nmain() uint: calc.value()\n")
+    base = 'name="client"\n[deps]\ncalc={path="../registry/dist/calc"}\n'
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["all"]\n')
+    p.run("sync")
+    pin = p.pin.read_bytes()
+    root = dep / "src"
+    unused = root / "unused.qq"
+    unused.write_bytes(b"\xff")
+    p.both("E001", "bad_utf8:unused.qq")
+    unused.unlink()
+    # Ignored directories never contribute importable package files, even by name.
+    (root / "target").mkdir()
+    (root / "target/added.qq").write_text("value() uint: 1\n")
+    (root / "target.qq").write_text("value() uint: 2\n")
+    main.write_text("import calc/target\nmain() uint: target.value()\n")
+    p.both()
+    main.write_text("import calc/target/added\nmain() uint: added.value()\n")
+    p.both("E108", "target/added")
+    main.write_text("import calc\nmain() uint: calc.value()\n")
+    (root / "lib.qq").write_text("import target/added\nvalue() uint: added.value()\n")
+    p.both("E108", "target/added")
+    assert pin == p.pin.read_bytes()
 
 
 def bindings(p):
@@ -165,10 +226,88 @@ def bindings(p):
             assert r.returncode == code and not r.stderr, r
 
 
+def memory(p):
+    # Keep each operation isolated so a single finding cannot mask another.
+    public = "value() uint: 7\n"
+    src = p.package("calc", public) / "src"
+    (p.src / "main.qq").write_text("import calc\nmain() uint: calc.value()\n")
+    base = 'name="client"\n[deps]\ncalc={path="../registry/dist/calc"}\n'
+    grant = base + '[allow-unsafe]\ncalc=["mem"]\n'
+    for imports, body in (
+        ("import std/math.*\n", "_copy(dst,src *byte): memcpy(dst,src,1)\n"),
+        ("", "_read(p *uint) uint: p[0]\n"),
+        ("", "_tuple(p,q *uint) uint:\n p,n=(q,1)\n p[0]+n\n"),
+        ("struct Read: p *uint\n", "Read._peek(i uint) uint: p[i]\n"),
+        ("struct Read: p *uint\n", "_peek(r Read) uint:\n with r\n p[0]\n"),
+        ("import std/mem\nstruct Row: mem int\n",
+         "_after(r Row,ok bool,a,b *byte) int:\n if ok { with r; return mem }\n mem.cmp(a,b,1)\n"),
+        ("import std/time\nstruct Row: p *uint\n", "_later(use t time.Instant,use r Row) uint: p[0]\n"),
+        ("struct Copy: n uint\n", "Copy._transfer(dst,src *byte): memcpy(dst,src,1)\n"),
+        ("", "_window(p const *uint) uint: p[..1].len\n"),
+        ("import std/mem\n", "_cmp(a,b *byte) int: mem.cmp(a,b,1)\n"),
+        ("import std/sort as s\n", "_sort(p *uint): s.sort_u64(p,1)\n"),
+    ):
+        name, args = body.split("(", 1)
+        generic = imports + name + "<T>(x T," + args
+        for template in (False, True):
+            # Only lib is imported and no generic is instantiated.
+            (src / "lib.qq").write_text((generic if template else "") + public)
+            (src / "unused.qq").write_text("" if template else imports + body)
+            p.doc.write_text(grant)
+            p.run("sync")
+            p.doc.write_text(base)
+            deny = ("calc", "'mem'", name, "[allow-unsafe]")
+            p.run("sync", "--locked", fail=deny)
+            p.both(*deny)
+            p.doc.write_text(grant)
+            p.both()
+            p.pin.unlink()
+
+
 def shadowed(p):
     # Pure callbacks and SDK helpers have no memory effect, even with familiar names.
     p.package("calc", """import std/mem
+import std/vec as v
 value() uint: mem.align(7,1)
+_vec(p const *v.Vec<uint>) uint: p[0]
+_buf(p *Buf) byte: p[0]
+_get<uint>(p *uint) byte: p[0]
+_generic(p *v.Vec<byte>) byte: _get(p)
+_scopes(v uint,k bool) uint:
+ if k { p *uint=&v; _=p }
+ p=[v]
+ p[0]
+_array(p [1]uint) uint: p[0]
+_slice(p []uint) uint: p[0]
+_shadow(memcpy Fn(uint) uint) uint: memcpy(3)
+struct Compare: n int
+Compare.cmp(a,b,n uint) int: self.n
+_receiver(mem Compare) int: mem.cmp(0,0,0)
+struct Hooks: load fn(uint) uint, mem Compare
+_identity(n uint) uint: n
+mut hooks=Hooks{_identity,Compare{0}}
+mut typed Hooks={_identity,Compare{0}}
+_global(k bool) uint uses state:
+ if k { with typed; return load(1) }
+ with hooks
+ load(3)
+_scoped(arg Hooks) uint:
+ with arg
+ _=mem.cmp(0,0,0)
+ load(7)
+enum Ev: Empty, Present(Compare)
+_present(e Ev) int:
+ match e {
+  .Present(mem): return mem.cmp(0,0,0)
+  .Empty: return 0
+ }
+_option(t ?Compare) int:
+ if false: return 1
+ elif mem=t: return mem.cmp(0,0,0)
+ 0
+_tuple(p const *uint,s []uint) uint:
+ f=|t []uint| { p,n=(t,1); p[0]+n }
+ f(s)
 _apply(load Fn(uint) uint) uint: load(3)
 _local() uint:
  load=|x uint| x+1
@@ -266,7 +405,7 @@ def main():
     ap.add_argument("--qq", type=Path, default=ROOT/"bin/qq")
     ap.add_argument("--qqc", type=Path, default=ROOT/"target/release/qqc")
     args = ap.parse_args()
-    for group in policy, independent, snapshots, aliases, bindings, shadowed, boundaries, sessions, shrink:
+    for group in policy, independent, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
         with tempfile.TemporaryDirectory() as d:
             group(Project(Path(d), args.qq.resolve(), args.qqc.resolve()))
         print(group.__name__, "PASS")

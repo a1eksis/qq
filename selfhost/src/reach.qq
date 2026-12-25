@@ -12,7 +12,7 @@ Reach.close() uses alloc:
  ca_live.close()
 
 // Impact assigns globals IDs after the functions. Tree shaking follows their initializers directly.
-struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect, scoped bool, limit uint, callbacks ?*Vec<uint>
+struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect, scoped bool, limit uint, callbacks,refs ?*Vec<uint>
 
 // A single reachable function value is a dispatch hint. Foreign pointers still need a fallback.
 pkg candidate(callbacks const *Vec<uint>, ty uint) uint:
@@ -93,7 +93,9 @@ _walk_e(w *Walk, id uint):
  if id == NO || id >= ctx.exprs.len: return
  if id < sm.einfo.len:
   ei = sm.einfo[id]; rk = ei.rk
-  if rk in RK_FN, RK_METHOD, RK_FNVAL, RK_CLOSURE: _mark_fn(w, ei.r1)
+  if rk in RK_FN, RK_METHOD, RK_FNVAL, RK_CLOSURE:
+   _mark_fn(w, ei.r1)
+   if refs=w.refs: if ei.r1<refs.len && (*refs)[ei.r1]==NO: (*refs)[ei.r1]=id
   elif rk == RK_BUILTIN && ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
   elif rk == RK_GLOBAL: _mark_glob(w, ei.r1)
   elif rk == RK_CONST_ARR: if ei.r1 < w.ca_live.len: w.ca_live[ei.r1] = true
@@ -129,7 +131,7 @@ _walk_e(w *Walk, id uint):
  elif k == EK_IN { _walk_e(w, ex.a); for i..ex.c: _walk_e(w, ctx.ids[ex.b + i]) }
  elif k == EK_STRUCT:
   // The factory depends on the body even when no call needs code emitted.
-  if w.for_impact && id<sm.einfo.len && sm.einfo[id].ty<sm.tys.len:
+  if (w.for_impact || w.refs!=none) && id<sm.einfo.len && sm.einfo[id].ty<sm.tys.len:
    _mark_fn(w,owned.invoke(sm,sm.struct_of(sm.einfo[id].ty)))
   for i..ex.c: _walk_e(w, ctx.lfields[ex.b + i].val)
  elif k == EK_IF: _walk_if(w, ex.a)
@@ -141,21 +143,22 @@ startup(sm const *Sema,gi uint) bool:
  id=sm.globals[gi].val
  id!=NO && has_call(sm.ctx,id)
 
-_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>, include_tests bool=false) uses alloc:
+_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>, include_tests bool,refs ?*Vec<uint>) uses alloc:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
  use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
- w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks}
+ w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks =refs}
  if is_test { for fid..nf { if sm.fns[fid].is_test: _mark_fn(&w, fid) } }
  elif entry != NO: _mark_fn(&w, entry)
  else:
   for fid..nf:
    f = sm.fns[fid]
    if !f.is_test && f.recv == NO && f.name == "main": _mark_fn(&w, fid)
-  if w.wl.len == 0:
-   for fid..nf:
-    f = sm.fns[fid]
-    if !f.is_test && !f.is_mono && !f.is_priv && !_is_std(ctx, f.module) && (f.recv == NO || !pool.is_priv(sm.recv_name(f.recv))):
-     _mark_fn(&w, fid)
+ // Test guards must be unreachable from exports even when main() is present.
+ if !is_test && (w.wl.len==0 || refs!=none):
+  for fid..nf:
+   f = sm.fns[fid]
+   if !f.is_test && (!f.is_mono || refs!=none) && !f.is_priv && !_is_std(ctx, f.module) && (f.recv == NO || !pool.is_priv(sm.recv_name(f.recv))):
+    _mark_fn(&w, fid)
  if include_tests && !is_test:
   for fid..nf:
    if sm.fns[fid].is_test && !_is_std(ctx, sm.fns[fid].module): _mark_fn(&w, fid)
@@ -183,12 +186,12 @@ pkg calls_before(sm *Sema, fid, limit uint) bool uses alloc:
  w.limit != 0
 
 /// Computes reachable functions and globals via deterministic BFS (zero string allocs).
-compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false) Reach uses alloc mem:
+compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false, refs ?*Vec<uint> = none) Reach uses alloc mem:
  nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
  fl = vec.zeros<bool>(nf)
  gl = vec.zeros<bool>(ng)
  cl = vec.zeros<bool>(nc)
- _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks, include_tests)
+ _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks, include_tests,refs)
  Reach{fn_live=fl glob_live=gl ca_live=cl}
 
 _is_dead_user(sm *Sema, r *Reach, fid uint) bool:

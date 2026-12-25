@@ -6,35 +6,45 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Search<'a> {
-    root: Option<PathBuf>,
+    roots: Vec<PathBuf>,
     pub sdk: Option<PathBuf>,
     manifest: Option<&'a Manifest>,
     dirs: Vec<PathBuf>,
     pub packages: Packages,
     pub canons: HashMap<PathBuf, PathBuf>,
     names: HashMap<PathBuf, HashSet<String>>,
+    pub labels: Labels,
 }
 
 impl<'a> Search<'a> {
     pub fn new(files: &[PathBuf], manifest: Option<&'a Manifest>, std: Option<&Path>) -> Self {
         let mut dirs = Vec::new();
-        let mut push = |d: &Path| {
+        let mut roots: Vec<_> = manifest.and_then(|m| m.root.canonicalize().ok()).into_iter().collect();
+        let mut canons = HashMap::new();
+        let mut push = |d: &Path, explicit: bool| {
             let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
-            if !dirs.iter().any(|p| p == d) { dirs.push(d.to_owned()); }
+            if dirs.iter().any(|p| p == d) { return; }
+            dirs.push(d.to_owned());
+            // Explicit files outside the first project can import their own peers.
+            if explicit && files.len() > 1 && !roots.is_empty() && let Ok(dir) = d.canonicalize() {
+                if !roots.iter().any(|r| dir.starts_with(r)) { roots.push(dir.clone()); }
+                canons.insert(d.to_owned(), dir);
+            }
         };
         for p in files {
-            if let Some(d) = p.parent() { push(d); }
+            if let Some(d) = p.parent() { push(d, true); }
         }
         if let Some(m) = manifest {
-            if m.src_dir.is_dir() { push(&m.src_dir); }
-            push(&m.root);
+            if m.src_dir.is_dir() { push(&m.src_dir, false); }
+            push(&m.root, false);
         }
-        if let Some(dir) = std { push(dir); }
+        if let Some(dir) = std { push(dir, false); }
         Self {
-            root: manifest.and_then(|m| m.root.canonicalize().ok()),
+            roots, canons,
             sdk: std.and_then(|s| s.canonicalize().ok()),
             manifest, dirs, packages: Packages::default(),
-            canons: HashMap::new(), names: HashMap::new(),
+            names: HashMap::new(),
+            labels: Labels::default(),
         }
     }
 
@@ -65,7 +75,7 @@ impl<'a> Search<'a> {
             for base in std::iter::once(cur).chain(dirs.iter().map(PathBuf::as_path)) {
                 if let Some(p) = safe_join_file_cached(base, &rel, &mut self.canons)? {
                     if !self.allowed(&p) { return Err(format!("import escapes root: '{imp}'")); }
-                    return Ok(Some(Source::local(p)));
+                    return Ok(Some(self.labels.local(p, base, cur, &rel)));
                 }
             }
         }
@@ -77,7 +87,7 @@ impl<'a> Search<'a> {
 
     fn allowed(&self, p: &Path) -> bool {
         self.sdk.as_ref().is_some_and(|sd| p.starts_with(sd))
-            || self.root.as_ref().is_none_or(|root| p.starts_with(root))
+            || self.roots.is_empty() || self.roots.iter().any(|root| p.starts_with(root))
     }
 
     pub fn peer(&mut self, stem: &str, cur: &Path, owner: Option<&str>, in_sdk: bool) -> Result<Option<Source>, String> {
@@ -107,10 +117,46 @@ impl<'a> Search<'a> {
                 && let Ok(Some(p)) = safe_join_file_cached(base, &rel, &mut self.canons)
                 && self.allowed(&p)
             {
-                return Ok(Some(Source::local(p)));
+                return Ok(Some(self.labels.local(p, base, cur, &rel)));
             }
         }
         if in_sdk { return Ok(None); }
         self.pinned(owner, stem, false)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Labels {
+    pending: HashMap<PathBuf, PathBuf>,
+    dir: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    pub local_std: Vec<usize>,
+}
+
+impl Labels {
+    // Keep the first successful import spelling for diagnostics. A queued
+    // literal root has priority even if an earlier root also imports it.
+    pub fn source_name(&mut self, path: &Path, literal: bool, local_json: bool) -> String {
+        self.dir = None;
+        if !local_json { return path.display().to_string(); }
+        let label = self.pending.remove(path).filter(|name| {
+            // Two valid imports can exceed the symlink limit when joined.
+            if literal { return false; }
+            if name.is_relative() && self.cwd.is_none() { self.cwd = std::env::current_dir().ok(); }
+            path == name || self.cwd.as_ref().and_then(|d| path.strip_prefix(d).ok()) == Some(name)
+                || fs::canonicalize(name).is_ok_and(|p| p == path)
+        });
+        let name = label.as_deref().unwrap_or(path);
+        self.dir = name.parent().map(Path::to_owned);
+        name.display().to_string()
+    }
+
+    fn local(&mut self, path: PathBuf, base: &Path, cur: &Path, rel: &str) -> Source {
+        if let Some(dir) = &self.dir && !self.pending.contains_key(&path) {
+            let dir = if base == cur { dir } else { base };
+            let label = dir.strip_prefix(".").unwrap_or(dir).join(rel);
+            self.pending.insert(path.clone(), label);
+        }
+        Source::local(path)
     }
 }

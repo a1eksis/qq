@@ -1,3 +1,4 @@
+mod cache;
 mod fix;
 mod init_fs;
 mod imports;
@@ -9,6 +10,7 @@ mod pkg_tree;
 mod project;
 mod query;
 mod test;
+mod test_hooks;
 
 use crate::backend::{Target, c11};
 use crate::interp;
@@ -183,7 +185,7 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq view [--style python|js|go] [--diff [OLD]] FILE | qq view --flow NAME FILE (via bin/qq)\n  \
            qq update [--check | --version X.Y.Z] [--json] (via bin/qq)\n  \
            qq explain E### [--json] (via bin/qq)\n  \
-           qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--dead] [--warn-leaks] [--freestanding] [--safety-cfg-shadow|--safety-cfg-cutover] [--stack-limit <bytes>] [--timings] [files...]\n  \
+           qq check [--no-cache] [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--dead] [--warn-leaks] [--freestanding] [--safety-cfg-shadow|--safety-cfg-cutover] [--stack-limit <bytes>] [--timings] [files...]\n  \
            qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \
@@ -205,7 +207,7 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
            qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--verify-output] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [files...] [-- args...]\n  \
-           qq test [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--trace] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--json|--jsonl] [--fail-only] [-k|--filter substr] [files...]\n  \
+           qq test [--no-cache] [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--trace] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--json|--jsonl] [--fail-only] [-k|--filter substr] [files...]\n  \
            qq test --affected Name [...] (via bin/qq)\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"
@@ -298,7 +300,7 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
     let files = resolve_or_exit(&f.files, &format!("qqc {cmd}"))?;
     let mut tm = Timings::default();
     let co = CompileOpts {
-        executable: true, release: f.release, unchecked: f.unchecked, opt: f.mir_opt,
+        executable: true, test_filter: None, release: f.release, unchecked: f.unchecked, opt: f.mir_opt,
         warn_leaks: f.warn_leaks, freestanding: f.freestanding, stack_limit: f.stack_limit,
     };
     let (_, mir) = compile_mir(&files, co, (want_tm && (f.timings || f.json)).then_some(&mut tm))?;

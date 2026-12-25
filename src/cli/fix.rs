@@ -101,9 +101,8 @@ pub(super) fn apply_fixes(sm: &mut SourceMap, diags: &DiagBag, files: &[PathBuf]
     for (id, fixes) in per_file {
         let f = sm.get(id);
         let Some(path) = &f.path else { continue };
-        if !files.contains(path) && !roots.iter().flatten().any(|r| {
-            path.starts_with(r) && !path.components().any(|c| c.as_os_str() == "std")
-        }) { continue; }
+        if !files.contains(path) && (f.in_sdk || path.components().any(|c| c.as_os_str() == "std")
+            || !roots.iter().flatten().any(|r| path.starts_with(r))) { continue; }
         let mut seen = BTreeSet::new();
         let mut marks = Vec::new();
         for (d, fx) in fixes {

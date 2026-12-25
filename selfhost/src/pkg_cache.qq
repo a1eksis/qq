@@ -30,6 +30,32 @@ has_rel_seg(raw str) bool:
 is_ignored(name str) bool:
  name in ".git", "target", ".DS_Store", "qq.lock"
 
+pkg collect_qq(sp *Pool, dir str, out *Vec<str>, err *str, depth uint = 0) bool uses io alloc:
+ if depth > MAX_PATH_DEPTH { *err = "path_too_deep"; return false }
+ if !require_real_dir(sp, dir, err): return false
+ dl = fs.list_dir(dir) !_:
+  *err = "readdir"; return false
+ for nm, _ in dl:
+  if !str.is_utf8(nm) { *err="invalid package filename"; return false }
+  if is_ignored(nm) || nm in ".", "..": continue
+  p = join_raw(sp, dir, nm)
+  k = fs.path_kind(p)
+  if k == fs.PK_DIR { if !collect_qq(sp, p, out, err, depth + 1): return false }
+  elif k == fs.PK_FILE { if str.ends_with(nm, ".qq"): out.push(p) }
+  elif k == fs.PK_LINK { *err = join2(sp, "symlink:", p); return false }
+  else { *err = join2(sp, "non_regular:", p); return false }
+ if depth==0: sort_strs(out)
+ true
+
+// Package imports can only enter directories included in the package tree.
+pkg ignored_parent(rel str) bool:
+ start=0
+ for i..rel.len:
+  if rel[i]!='/': continue
+  if is_ignored(rel[start..i]): return true
+  start=i+1
+ false
+
 join_raw(sp *Pool, a str, b str) str uses alloc mem:
  if a.len == 0 || a == ".": return sp.dup(b)
  if b.len == 0: return sp.dup(a)
@@ -370,11 +396,6 @@ dir_src_dir(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
  if sk == fs.PK_MISSING || sk == fs.PK_FILE: return sp.dup(pkg_dir)
  *err = join2(sp, "non_regular:", sd)
  ""
-
-pkg pkg_src_dir(sp *Pool, hash str, err *str) str uses io alloc mem:
- dir = verified_dir(sp,hash,err)
- if dir.len==0: return ""
- dir_src_dir(sp,dir,err)
 
 _dir_bytes(sp *Pool, dir str, depth uint = 0) uint uses io alloc:
  if depth > MAX_PATH_DEPTH: return 0

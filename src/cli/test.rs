@@ -1,3 +1,4 @@
+use super::cache;
 use crate::backend::{self, c11};
 use crate::cli::loader::{CompileOpts, compile_mir, err_tag_name};
 use crate::interp;
@@ -144,6 +145,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut jsonl, mut freestanding) = (false, false);
     let mut target = None;
     let mut filter = "";
+    let mut no_cache = false;
     let mut ai = 0;
     while ai < args.len() {
         match args[ai].as_str() {
@@ -158,6 +160,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             "--json" => json = true,
             "--jsonl" => jsonl = true,
             "--freestanding" => freestanding = true,
+            "--no-cache" => no_cache = true,
             "--fail-only" => fail_only = true,
             "-k" | "--filter" => {
                 let Some(value) = args.get(ai + 1) else {
@@ -192,11 +195,12 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut total, mut failed, mut skipped) = (0usize, 0usize, 0usize);
 
     let mut roots = HashSet::new();
+    let reuse = !cache::disabled(no_cache);
     for file in &files {
         if files.len() > 1 && fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
             && let Ok(path) = file.canonicalize() && !roots.insert(path) { continue; }
         // Lower every root for diagnostics. Only optimize calls reachable from selected tests.
-        let opts = CompileOpts { release, unchecked, warn_leaks, freestanding, opt: false, ..Default::default() };
+        let opts = CompileOpts { test_filter: Some(filter), release, unchecked, warn_leaks, freestanding, opt: false, ..Default::default() };
         let (checked, mut mir) = match compile_mir(std::slice::from_ref(file), opts, None) {
             Ok(x) => x,
             Err(_) => {
@@ -223,11 +227,19 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
 
         if diff || (!interp_only && entries.iter().any(|id| native[id.0 as usize])) {
             let c_src = c11::emit_test_driver_c(&mir, &entries);
-            match c11::compile_temp(&c_src, "2", &std::env::temp_dir()) {
-                Ok(bin) => c_bin = Some(bin),
-                Err(e) => eprintln!("qq test: {} c11 build failed: {e}", file.display()),
+            let key = if reuse { cache::driver(&c_src, "2") } else { None };
+            c_bin = key.as_ref().and_then(cache::Entry::restore);
+            if c_bin.is_none() {
+                match c11::compile_temp(&c_src, "2", &std::env::temp_dir()) {
+                    Ok(bin) => {
+                        if let Some(k) = key { k.save(&bin.path); }
+                        c_bin = Some(bin);
+                    }
+                    Err(e) => eprintln!("qq test: {} c11 build failed: {e}", file.display()),
+                }
             }
         }
+        let bin_path = c_bin.as_ref().map(|b| &b.path);
 
         for (ti, (tname, fid)) in mir.tests.iter().enumerate() {
             total += 1;
@@ -241,7 +253,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             let (mut ok, mut notes) = (true, Vec::new());
 
             if native_only {
-                let res = c_bin.as_ref().map_or_else(|| Err(("native", "no native driver".into())), |b| backend::run_bin_reported(&b.path, &[&idx_s]).map_err(|e| ("c11", e)));
+                let res = bin_path.map_or_else(|| Err(("native", "no native driver".into())), |p| backend::run_bin_reported(p, &[&idx_s]).map_err(|e| ("c11", e)));
                 match res {
                     Ok(r) => {
                         if let Some(reason) = test_failure(&mir, &r) { ok = false; notes.push(format!("c11 failed: {reason}")); }
@@ -256,7 +268,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
                     notes.push(format!("interp failed: {reason}"));
                 }
                 if diff {
-                    match c_bin.as_ref().map(|b| backend::run_bin_reported(&b.path, &[&idx_s])) {
+                    match bin_path.map(|p| backend::run_bin_reported(p, &[&idx_s])) {
                         None => { ok = false; notes.push("c11 unavailable".into()); }
                         Some(Err(e)) => { ok = false; notes.push(format!("c11 err: {e}")); }
                         Some(Ok(rc)) if !r.matches(&rc) => { ok = false; notes.push(format!("DIFF c11={rc:?} vs interp={r:?}")); }

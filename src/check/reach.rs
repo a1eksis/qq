@@ -2,9 +2,11 @@
 use super::*;
 use crate::span::SourceMap;
 
+enum Roots<'a> { Report, Production, Tests(&'a str) }
+
 impl Checked {
     pub fn format_dead(&self, _sm: &SourceMap) -> String {
-        let live = self.reachable_fns();
+        let live = self.reachable_fns(Roots::Report, &mut []);
         let dead: Vec<_> = (0..self.fns.len())
             .filter(|&fid| !live[fid] && self.is_dead_user_fn(fid))
             .collect();
@@ -47,7 +49,16 @@ impl Checked {
         !self.recv_is_mono(f)
     }
 
-    fn reachable_fns(&self) -> Vec<bool> {
+    // Record the first reachable reference to each requested function, including function values.
+    pub(crate) fn production_refs(&self, refs: &mut [(FnId, Option<Span>)]) {
+        self.reachable_fns(Roots::Production, refs);
+    }
+
+    pub(crate) fn test_fns(&self, filter: &str) -> Vec<bool> {
+        self.reachable_fns(Roots::Tests(filter), &mut [])
+    }
+
+    fn reachable_fns(&self, roots: Roots<'_>, refs: &mut [(FnId, Option<Span>)]) -> Vec<bool> {
         let nf = self.fns.len();
         let mut fn_drops: Vec<Vec<FnId>> = vec![Vec::new(); nf];
         for owner in &self.drops.implicit.owners {
@@ -56,7 +67,7 @@ impl Checked {
             }
         }
         let mut w = Walk {
-            c: self,
+            c: self, refs,
             fn_live: vec![false; nf],
             glob_live: vec![false; self.globals.len()],
             wl: Vec::new(),
@@ -69,19 +80,29 @@ impl Checked {
                 main_fn = Some(f.id);
             }
         }
-        if let Some(entry) = main_fn {
-            w.mark_fn(entry);
-        } else {
+        if let Roots::Tests(filter) = roots {
+            // The test driver executes only cases from its explicitly selected root.
             for f in &self.fns {
-                if !f.is_test && !f.is_mono && !f.is_private && !self.is_std_mod(f.module)
+                if f.is_test && f.module == 0 && f.name.contains(filter) { w.mark_fn(f.id); }
+            }
+        } else if let Some(entry) = main_fn {
+            w.mark_fn(entry);
+        }
+        // Public declarations can be exported even when a file also has main().
+        if matches!(roots, Roots::Production) || (matches!(roots, Roots::Report) && main_fn.is_none()) {
+            for f in &self.fns {
+                if !f.is_test && !f.is_private && !self.is_std_mod(f.module)
+                    && (!f.is_mono || matches!(roots, Roots::Production))
                     && self.recv_name(f).is_none_or(|rn| !rn.starts_with('_'))
                 {
                     w.mark_fn(f.id);
                 }
             }
         }
-        for f in &self.fns {
-            if f.is_test && !self.is_std_mod(f.module) { w.mark_fn(f.id); }
+        if matches!(roots, Roots::Report) {
+            for f in &self.fns {
+                if f.is_test && !self.is_std_mod(f.module) { w.mark_fn(f.id); }
+            }
         }
         for (gi, g) in self.globals.iter().enumerate() {
             if let Some(init) = g.init && has_call(&self.program.arena, init) {
@@ -98,14 +119,15 @@ impl Checked {
     }
 }
 
-struct Walk<'a> {
+struct Walk<'a, 'b> {
+    refs: &'b mut [(FnId, Option<Span>)],
     c: &'a Checked,
     fn_live: Vec<bool>,
     glob_live: Vec<bool>,
     wl: Vec<usize>,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     fn mark_fn(&mut self, id: FnId) {
         let i = id.0 as usize;
         if i < self.fn_live.len() && !self.fn_live[i] {
@@ -213,8 +235,17 @@ impl Walk<'_> {
         }
         if let Some(res) = self.c.expr_res.get(&id) {
             match res {
-                ExprRes::Fn(f) | ExprRes::FnVal(f) | ExprRes::MethodCall { func: f, .. }
-                | ExprRes::Closure { thunk: f, .. } | ExprRes::Builtin(Builtin::DropVal(Some(f))) => self.mark_fn(*f),
+                ExprRes::Fn(f) | ExprRes::FnVal(f) => {
+                    for (target, first) in &mut *self.refs {
+                        if f == target && first.is_none() {
+                            let arena = &self.c.program.arena;
+                            let (expr, span) = arena.get_expr(id);
+                            *first = Some(if let Expr::Call { callee, .. } = expr { arena.get_expr(*callee).1 } else { span });
+                        }
+                    }
+                    self.mark_fn(*f);
+                }
+                ExprRes::MethodCall { func: f, .. } | ExprRes::Closure { thunk: f, .. } | ExprRes::Builtin(Builtin::DropVal(Some(f))) => self.mark_fn(*f),
                 ExprRes::Global(gid) => self.mark_glob(gid.0 as usize),
                 ExprRes::FStr { buf_new, parts, close_fn, mode } => {
                     if *mode != FStrMode::ViewStack { self.mark_fn(*buf_new); }
@@ -251,7 +282,15 @@ impl Walk<'_> {
             Expr::ChainedCmp { vals, .. } | Expr::ArrayLit(vals) => for &e in vals { self.walk_expr(e); },
             Expr::FStr(parts) => for p in parts { if let FPart::Expr(e, _) = p { self.walk_expr(*e); } },
             Expr::InList { val, items } => { self.walk_expr(*val); for &e in items { self.walk_expr(e); } }
-            Expr::StructLit { fields, .. } => for f in fields { self.walk_expr(f.value); },
+            Expr::StructLit { fields, .. } => {
+                // An exported factory can hand a concrete callback to an external caller.
+                if !self.refs.is_empty() && let Ty::Struct(s) = self.c.types.get(self.c.ty_of(id))
+                    && let Some(invoke) = self.c.types.owned_invoke(*s)
+                {
+                    self.mark_fn(invoke);
+                }
+                for f in fields { self.walk_expr(f.value); }
+            }
             Expr::IfExpr { cond, then_body, elifs, else_body, .. } => self.walk_if(*cond, then_body, elifs, else_body),
             Expr::MatchExpr { scrut, arms } => self.walk_match(*scrut, arms),
             Expr::Trust { body, .. } => self.walk_stmts(body),

@@ -1,5 +1,5 @@
-//! Read the exact package bytes covered by a qq-tree-v1 pin.
-use super::pkg_lock::{MAX_METADATA, fields, scalar};
+//! Load a declared local tree or verify the exact bytes covered by a qq-tree-v1 pin.
+use super::pkg_lock::{MAX_METADATA, child_deps, fields, scalar};
 use super::project::is_safe_rel_import;
 use crate::sha256::Hasher;
 use std::borrow::Cow;
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct Tree {
     pub root: PathBuf,
+    pub deps: BTreeMap<String, String>,
     pub sources: BTreeMap<PathBuf, String>,
 }
 
@@ -116,7 +117,42 @@ fn hash_file(hash: &mut Hasher, name: &str, path: &Path) -> io::Result<Option<Ve
     Ok(None)
 }
 
-pub(super) fn load(pin: &str) -> Result<Tree, String> {
+// Identical pins can belong to distinct local checkouts that have since diverged.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum Origin {
+    Cached(String),
+    Local(PathBuf),
+}
+
+impl Origin {
+    pub fn local(dir: &Path) -> Result<Self, String> {
+        if !directory(dir)? { return Err(format!("missing:{}", dir.display())); }
+        Ok(Self::Local(dir.canonicalize().map_err(|e| e.to_string())?))
+    }
+
+    pub fn load(&self) -> Result<Tree, String> {
+        let dir = match self {
+            Self::Local(dir) => dir,
+            Self::Cached(pin) => return pinned(pin),
+        };
+        let doc = super::pkg_lock::metadata(&dir.join("qq.toml"))?.unwrap_or_default();
+        let root = src_root(dir, &doc)?;
+        if !directory(&root)? { return Err(format!("missing:{}", root.display())); }
+        let mut files = BTreeMap::new();
+        collect(&root, "", 0, &mut files)?;
+        let mut sources = BTreeMap::new();
+        for (name, path) in files {
+            if name.ends_with(".qq") {
+                let bytes = fs::read(&path).map_err(|e| format!("read:{name}: {e}"))?;
+                let text = String::from_utf8(bytes).map_err(|_| format!("bad_utf8:{name}"))?;
+                sources.insert(path, text);
+            }
+        }
+        Ok(Tree { root, sources, deps: child_deps(&doc)? })
+    }
+}
+
+fn pinned(pin: &str) -> Result<Tree, String> {
     let cache = cache_dir();
     let base = cache.join("sha256");
     let path = base.join(pin);
@@ -144,9 +180,9 @@ pub(super) fn load(pin: &str) -> Result<Tree, String> {
     let mut sources = BTreeMap::new();
     for (path, bytes) in data {
         if path.starts_with(&root) {
-            let text = String::from_utf8(bytes).map_err(|_| format!("bad_utf8:{}", path.display()))?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("bad_utf8:{}", path.strip_prefix(&root).unwrap_or(&path).display()))?;
             sources.insert(path, text);
         }
     }
-    Ok(Tree { root, sources })
+    Ok(Tree { root, sources, deps: child_deps(&manifest)? })
 }

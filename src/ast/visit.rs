@@ -1,11 +1,26 @@
 //! Lexical scope shared by capture analysis and implicit module discovery.
-use super::{Arena, AssignOp, Expr, ExprId, FPart, GuardAction, MatchArm, Pattern, Stmt, StmtId, TypeExpr};
+use super::{Arena, AssignOp, Decl, Expr, ExprId, FnDecl, FPart, GuardAction, MatchArm, Module, Pattern, Stmt, StmtId, TypeExpr};
+
+impl Module {
+    // A method can omit the parameters already declared by its receiver.
+    pub(crate) fn receiver_params<'a>(&'a self, fd: &'a FnDecl) -> &'a [String] {
+        if !fd.recv_type_params.is_empty() { return &fd.recv_type_params; }
+        let Some(recv) = &fd.recv else { return &[] };
+        self.decls.iter().find_map(|d| match d {
+            Decl::Struct { name, type_params, .. } | Decl::Enum { name, type_params, .. }
+                if name == recv => Some(type_params.as_slice()),
+            _ => None,
+        }).unwrap_or_default()
+    }
+}
 
 pub(crate) trait Visit<'a> {
     fn arena(&self) -> &'a Arena;
     fn locals(&mut self) -> &mut Vec<&'a str>;
     fn expr(&mut self, id: ExprId);
     fn assign(&mut self, name: &'a str);
+    fn assign_typed(&mut self, name: &'a str, _ty: Option<&'a TypeExpr>) { self.assign(name); }
+    fn open_fields(&mut self, _value: ExprId) {}
 
     // Tuple destinations shadow captures except for the immutable receiver.
     fn unpack(&mut self, name: &'a str) {
@@ -15,7 +30,9 @@ pub(crate) trait Visit<'a> {
     fn ty(&mut self, _ty: &'a TypeExpr) {}
     fn qualified_pattern(&mut self, _prefix: &'a str) {}
 
-    fn bind(&mut self, name: &'a str) {
+    fn bind(&mut self, name: &'a str) { self.bind_typed(name, None); }
+
+    fn bind_typed(&mut self, name: &'a str, _ty: Option<&'a TypeExpr>) {
         if name != "_" { self.locals().push(name); }
     }
 
@@ -60,25 +77,32 @@ pub(crate) trait Visit<'a> {
         }
     }
 
-    fn block(&mut self, body: &[StmtId]) {
+    fn literal_type(&self, id: ExprId) -> Option<&'a TypeExpr> {
+        if let Expr::StructLit { ty, .. } = self.arena().get_expr(id).0 { ty.as_ref() } else { None }
+    }
+
+    fn block(&mut self, body: &[StmtId]) { self.walk_block(body); }
+
+    fn walk_block(&mut self, body: &[StmtId]) {
         for &sid in body {
             let mark = self.locals().len();
             if let Some(&e) = self.arena().fail_payloads.get(&sid) { self.expr(e); }
             match self.arena().get_stmt(sid).0 {
                 Stmt::Assign { target, op, value } => {
                     self.expr(*value);
-                    if *op == AssignOp::Set && let Expr::Ident(n) = self.arena().get_expr(*target).0 { self.assign(n); }
+                    if *op == AssignOp::Set && let Expr::Ident(n) = self.arena().get_expr(*target).0 { self.assign_typed(n, self.literal_type(*value)); }
                     else { self.expr(*target); }
                 }
-                Stmt::DeclVar { name, value, ty } => { self.ty(ty); if let Some(v) = value { self.expr(*v); } self.bind(name); }
-                Stmt::UseBind { name, value } => { self.expr(*value); self.bind(name); }
+                Stmt::DeclVar { name, value, ty } => { self.ty(ty); if let Some(v) = value { self.expr(*v); } self.bind_typed(name, Some(ty)); }
+                Stmt::UseBind { name, value } => { self.expr(*value); self.bind_typed(name, self.literal_type(*value)); }
                 Stmt::Unpack { names, value, shadow } => {
                     self.expr(*value);
                     for n in names {
                         if *shadow { self.bind(n); } else { self.unpack(n); }
                     }
                 }
-                Stmt::IncDec { target: e, .. } | Stmt::Expr(e) | Stmt::With(e) | Stmt::Return(Some(e)) => self.expr(*e),
+                Stmt::With(e) => { self.expr(*e); self.open_fields(*e); }
+                Stmt::IncDec { target: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e)) => self.expr(*e),
                 Stmt::Guard { cond, action } => {
                     self.expr(*cond);
                     if let GuardAction::Return(Some(e)) = action { self.expr(*e); }
@@ -147,7 +171,7 @@ pub(crate) trait Visit<'a> {
             Expr::Trust { body, .. } => self.branch(body, None),
             Expr::Lambda { params, body, .. } => {
                 let mark = self.locals().len();
-                for p in params { self.maybe_ty(&p.ty); self.bind(&p.name); }
+                for p in params { self.maybe_ty(&p.ty); self.bind_typed(&p.name, p.ty.as_ref()); }
                 self.block(body);
                 self.locals().truncate(mark);
             }

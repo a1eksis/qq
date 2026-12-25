@@ -1,0 +1,228 @@
+/// Reuse clean checks and compiled native drivers. Each test still runs every time.
+import pool.*
+import std/bytes
+
+_MAX_DRIVER=16<<20
+
+struct Entry: dir int, name,key str
+
+disabled(flag bool) bool uses io:
+ flag || !(os.env_or("QQ_NO_CACHE","") in "","0")
+
+_base(sp *Pool) str uses io alloc:
+ dir=os.env_or("QQ_CACHE_DIR","")
+ if dir.len>0: return dir
+ xdg=os.env_or("XDG_CACHE_HOME","")
+ if xdg.len>0: return pkg_cache.join_raw(sp,xdg,"qq/check_cache")
+ home=os.env_or("HOME","")
+ if home.len==0: home=os.env_or("USERPROFILE","")
+ if home.len==0: "" else: pkg_cache.join_raw(sp,home,".cache/qq/check_cache")
+
+// Keep a private directory handle through lookup and publication. On systems
+// without descriptor-relative operations the CLI runs without a cache.
+_dir(sp *Pool) int uses io alloc mem:
+ root=pkg_manifest.strip_trail_slash(_base(sp))
+ while str.ends_with(root,"/."): root=pkg_manifest.strip_trail_slash(root[..root.len-2])
+ if root.len==0 || root[0]!='/' || sys_fs_at(-1,0,"","")!=0: return -1
+ if str.contains(root,"/../") || str.ends_with(root,"/.."): return -1
+ dir=pkg_cache.join_raw(sp,root,"v2/qq")
+ fd=sys_fs_at(-1,1,"/","")
+ i=1
+ while i<dir.len && fd>=0:
+  if dir[i]=='/' { i++; continue }
+  start=i
+  while i<dir.len && dir[i]!='/': i++
+  name=dir[start..i]
+  if name==".": continue
+  next=sys_fs_at(fd,1,name,"")
+  if next== -1:
+   _=sys_fs_at(fd,3,name,"")
+   next=sys_fs_at(fd,1,name,"")
+  _=close_fd(fd as uint)
+  fd=next
+  if fd>=0 && i>=root.len && sys_fs_at(fd,10,"","")!=1:
+   _=close_fd(fd as uint)
+   return -1
+ fd
+
+_num(h *crypto.Sha256,v uint):
+ b byte[8]
+ bytes.write_u64_le(b[..],0,v)
+ h.update_bytes(b[..])
+
+_field(h *crypto.Sha256,s str):
+ _num(h,s.len)
+ h.update_str(s)
+
+_digest(h *crypto.Sha256) Buf uses alloc:
+ d byte[32]
+ h.finish_into(d[..])
+ b=str.buf_with_cap(64)
+ b.push_hex_slice(d[..])
+ b
+
+// A slot holds one complete key. Collisions only evict an older entry.
+_entry(sp *Pool,h *crypto.Sha256,driver bool) Entry uses io alloc mem:
+ dir=_dir(sp)
+ if dir<0: return Entry{}
+ dig=_digest(h)
+ key=sp.take(&dig)
+ name=if driver: join2(sp,key[..2],".bin") else: join2(sp,key[..3],".ok")
+ Entry{dir name key}
+
+Entry.close() uses io:
+ if name.len!=0 { _=close_fd(dir as uint); name="" }
+
+Entry._read(limit uint) Buf!read|limit uses io alloc mem:
+ name.len!=0 else read
+ fd=sys_fs_at(dir,2,name,"")
+ fd>=0 else read
+ use f=fs.File{fd open=true}
+ f.read_limit(limit)?
+
+Entry._publish(data str) uses io alloc:
+ if name.len==0: return
+ use tmp=str.buf_new()
+ tmp.push(".tmp-"); tmp.push_u64(os.pid()); tmp.push_byte('-'); tmp.push_u64(os.now_ns())
+ stage=tmp.as_str()
+ fd=sys_fs_at(dir,9|(0o600<<8),stage,"")
+ if fd<0: return
+ ok=io.write_all_fd(fd,data)
+ if close_fd(fd as uint)!=0 || !ok || sys_fs_at(dir,6|((dir as uint)<<8),stage,name)!=0:
+  _=sys_fs_at(dir,4,stage,"")
+
+Entry.clean() bool uses io alloc mem:
+ use mark=self._read(64) !_: return false
+ mark.as_str()==key
+
+Entry.mark_clean() uses io alloc: self._publish(key)
+
+// Linker build IDs bind the compiler image. Hash the entire file when there is no build ID.
+_has_id(s str) bool:
+ if str.starts_with(s,"\x7fELF"):
+  if i=str.find(s,"\x03\0\0\0GNU\0"):
+   if i>=8 && bytes.read_u32_le(s,i-8)==4:
+    n=bytes.read_u32_le(s,i-4)
+    return n>=8 && i+8+n<=s.len
+ if str.starts_with(s,"\xcf\xfa\xed\xfe"):
+  if i=str.find(s,"\x1b\0\0\0\x18\0\0\0"): return i+24<=s.len
+ false
+
+_image(h *crypto.Sha256,path str,compiler bool,small bool=false) bool uses io:
+ if path.len==0: return false
+ use f=fs.open(path) !_: return false
+ st=f.stat() !_: return false
+ if st.size==0 || st.mode&0o170000!=0o100000: return false
+ _field(h,path)
+ _num(h,st.size)
+ _num(h,st.mtime as uint)
+ buf byte[16384]
+ total=0
+ while total<st.size:
+  n=f.read(buf[..]) !_: return false
+  if n==0: return false
+  h.update_bytes(buf[..n])
+  if compiler && total==0:
+   if _has_id(buf[..n] as str): return true
+   // Hashing a direct compiler without a build ID costs more than a small check.
+   if small && os.env_or("QQ_CACHE_DIR","").len==0: return false
+  total+=n
+ total==st.size
+
+// Read the running image even when another process has replaced its pathname.
+_compiler(sp *Pool,h *crypto.Sha256,small bool=false) bool uses io alloc mem:
+ path=if fs.is_symlink("/proc/self/exe"): "/proc/self/exe" else: source_path.resolve_exe(sp,os.argv(0))
+ _image(h,path,true,small)
+
+// Hash the ordered modules, target bindings and actual text parsed by the loader.
+check_key(sp *Pool,ctx const *ast.Ctx,roots const *Vec<str>,warn,free,has_sl bool,limit uint) Entry uses io alloc mem:
+ if ctx.diags.len>0 || ctx.warnings.len>0: return Entry{}
+ h=crypto.sha256_init()
+ _field(&h,"qq-check-v2")
+ // Weight statements more heavily to estimate the checking work a hit can save.
+ if !_compiler(sp,&h,ctx.exprs.len+3*ctx.stmts.len<22_000): return Entry{}
+ _num(&h,warn as uint)
+ _num(&h,free as uint)
+ _num(&h,has_sl as uint)
+ _num(&h,limit)
+ _num(&h,roots.len)
+ for root in *roots: _field(&h,root)
+ _num(&h,ctx.grants.len)
+ for i..ctx.grants.len:
+  g=&ctx.grants[i]
+  _num(&h,g.mid)
+  _field(&h,g.name.as_str())
+  _num(&h,g.caps)
+ _num(&h,ctx.mods.len)
+ for m in ctx.mods:
+  f=ctx.files[m.file]
+  _field(&h,f.path)
+  _field(&h,f.src)
+  _field(&h,m.name)
+  _num(&h,m.is_std as uint)
+  _num(&h,m.sdk_fallback as uint)
+  _num(&h,m.origin as uint)
+  _num(&h,m.imp_n)
+  for i..m.imp_n: _num(&h,ctx.imports[m.imp_s+i].target)
+ _entry(sp,&h,false)
+
+_tool(sp *Pool,path,name str,win bool) str uses io alloc mem:
+ if win: return ""
+ i=0
+ while i<path.len:
+  start=i
+  while i<path.len && path[i]!=':': i++
+  dir=path[start..i]
+  i++
+  if dir.len==0 || dir[0]!='/': return ""
+  tool=pkg_cache.join_raw(sp,dir,name)
+  if fs.path_kind(tool)==fs.PK_MISSING: continue
+  st=fs.stat(tool) !_: return ""
+  if st.mode&0o111==0: return ""
+  return pkg_cache.canon(sp,tool)
+ ""
+
+driver(sp *Pool,source,opt str,mac,win bool) Entry uses io alloc mem:
+ // Custom headers and search paths can refer to files outside the source graph.
+ for name in ["CPATH","C_INCLUDE_PATH","CPLUS_INCLUDE_PATH","OBJC_INCLUDE_PATH",
+              "LIBRARY_PATH","COMPILER_PATH","GCC_EXEC_PREFIX","CCC_OVERRIDE_OPTIONS",
+              "SDKROOT","MACOSX_DEPLOYMENT_TARGET","SOURCE_DATE_EPOCH","LD_RUN_PATH",
+              "LDEMULATION","GNUTARGET","LD_LIBRARY_PATH","LD_PRELOAD",
+              "LD_AUDIT"]:
+  if _=os.env(name): return Entry{}
+ h=crypto.sha256_init()
+ _field(&h,"qq-native-driver-v2")
+ if !_compiler(sp,&h): return Entry{}
+ path=os.env_or("PATH","")
+ _field(&h,path)
+ for tool in ["clang","ld"]:
+  if !_image(&h,_tool(sp,path,tool,win),false): return Entry{}
+ _field(&h,opt)
+ _num(&h,mac as uint)
+ _num(&h,win as uint)
+ _field(&h,source)
+ _entry(sp,&h,true)
+
+Entry._tag(data str) Buf uses alloc:
+ h=crypto.sha256_init()
+ h.update_str(key)
+ h.update_str(data)
+ _digest(&h)
+
+// Run a fresh private copy of the verified bytes. The cache file stays non-executable.
+Entry.restore(out str) bool uses io alloc mem:
+ use raw=self._read(_MAX_DRIVER+64) !_: return false
+ if raw.len<=64: return false
+ data=raw.as_str()[64..]
+ use tag=self._tag(data)
+ if tag.as_str()!=raw.as_str()[..64]: return false
+ fs.write_atomic_ex(out,data,0o600,true) !_: return false
+ true
+
+Entry.save(out str) uses io alloc:
+ if name.len==0: return
+ use raw=fs.read_limit(out,_MAX_DRIVER) !_: return
+ if raw.len==0: return
+ use tagged=self._tag(raw.as_str())
+ tagged.push(raw.as_str())
+ self._publish(tagged.as_str())

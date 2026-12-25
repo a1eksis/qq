@@ -12,14 +12,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _run(qq: Path, source: str, allow: str = "pure", check_first: bool = False):
+def _run(qq: Path, source: str, allow: str = "pure", check_first: bool = False, effect: str = ""):
     with tempfile.TemporaryDirectory(prefix="qq-pkg-audit-complete-") as td:
         root = Path(td)
         app = root / "app"
         pkg = root / "fixture"
         app.mkdir()
         pkg.mkdir()
-        (app / "qq.toml").write_text('name="app"\n[deps]\nfixture={path="../fixture"}\n')
+        # The explicit grant must pass before --allow-effects can test the summary.
+        doc = 'name="app"\n[deps]\nfixture={path="../fixture"}\n'
+        caps = [cap for cap in effect.split() if cap in ("mem", "trust")]
+        if caps:
+            doc += f"[allow-unsafe]\nfixture={json.dumps(caps)}\n"
+        (app / "qq.toml").write_text(doc)
         (pkg / "qq.toml").write_text('name="fixture"\nversion="1.0.0"\n')
         lib = pkg / "lib.qq"
         lib.write_text(source)
@@ -49,7 +54,7 @@ def _denied(
     if old is not None and old_missed:
         old_rc, old_data = _run(old, source)
         assert old_rc == 0 and old_data["pkgs"][0]["uses"] == "pure", (source, old_rc, old_data)
-    new_rc, new_data = _run(new, source, check_first=compile_check)
+    new_rc, new_data = _run(new, source, check_first=compile_check, effect=effect)
     assert new_rc == 1 and new_data["err"] == "fixture effect_denied:" + effect, (source, new_rc, new_data)
 
 
@@ -130,6 +135,19 @@ def main() -> None:
     # 5. Parameter default expression using newly classified APIs (parser-level audit, like bench/test_pkg_audit.py).
     _denied(old, new, 'import std/metal\nprobe(ok bool = metal.available()) bool: ok\n', "io state", compile_check=False)
     _denied(old, new, 'import std/time\nprobe(d time.Dur = time.Instant{ns=0}.elapsed()) time.Dur: d\n', "io", compile_check=False)
+
+    # The grant filter and the lock summary see the same lexical binding.
+    for expr in ("*p", "p[0]", "p[..1].len"):
+        _denied(None, new, f"_read(p *uint) uint: {expr}\n", "mem")
+    _denied(None, new, "_read(p *uint) uint!bad(uint): fail bad(trust { *p })\n", "mem trust")
+    _denied(None, new, "_read(n uint) uint!bad(uint):\n n>0 else fail bad(sys_hash_seed())\n n\n", "io")
+    _pure(None, new, "import std/mem as self\nstruct Row: n int\nRow.cmp(a,b,n uint) int: self.n\n"
+                     "Row.read() int:\n f=|| self.cmp(0,0,0)\n f()\n")
+    _pure(None, new, "struct Op: n uint\nOp.load(x uint) uint: n+x\nOp.apply() uint: load(3)\n")
+    _pure(None, new, "import std/time\nstruct Meter: n uint\nMeter.elapsed() uint: n\n_read(x *Meter) uint: x.elapsed()\n")
+    _denied(None, new, "struct Read: p *uint\n_read(use r Read) uint: p[0]\n", "mem")
+    _pure(None, new, "import std/mem\n_f(load Fn(uint) uint) uint: load(mem.align(7,1))\n")
+    _pure(None, new, "_read(a [1]uint,b []uint,v *Vec<uint>) uint: a[0]+b[0]+v[0]+b[..1].len\n")
 
     # 6. Pure counterparts in every mixed module MUST stay strictly pure!
     _pure(old, new, 'import std/bytes\ntest "pure":\n a byte[8]\n _ = bytes.read_u64_le(a[..], 0)\n bytes.write_u64_le(a[..], 0, 7)\n')

@@ -86,6 +86,9 @@ mod imp {
         fn c_openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
         #[link_name = "mkdirat"]
         fn c_mkdirat(dir: c_int, path: *const c_char, mode: Mode) -> c_int;
+        fn geteuid() -> c_uint;
+        fn renameat(src: c_int, from: *const c_char, dst: c_int, to: *const c_char) -> c_int;
+        fn unlinkat(dir: c_int, name: *const c_char, flags: c_int) -> c_int;
     }
 
     pub(crate) struct Root(File);
@@ -147,13 +150,17 @@ mod imp {
         }
 
         pub(crate) fn open_or_create_dir(&self, name: &str) -> io::Result<Dir> {
+            self.ensure_dir(name, 0o777)
+        }
+
+        fn ensure_dir(&self, name: &str, mode: Mode) -> io::Result<Dir> {
             let open = || open_at(&self.0, name, DIR_FLAGS, 0);
             match open() {
                 Ok(dir) => Ok(Dir(dir)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     let name = c_name(name)?;
                     // SAFETY: name is NUL-terminated and the root descriptor is live for the call.
-                    let rc = unsafe { c_mkdirat(self.0.as_raw_fd(), name.as_ptr(), 0o777) };
+                    let rc = unsafe { c_mkdirat(self.0.as_raw_fd(), name.as_ptr(), mode) };
                     if rc < 0 {
                         let e = io::Error::last_os_error();
                         if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
@@ -170,6 +177,52 @@ mod imp {
     }
 
     impl Dir {
+        // Pin each component before descending. Existing cache directories must
+        // be private to this user. Do not chmod a directory supplied by the caller.
+        pub(crate) fn cache(path: &Path) -> Option<Self> {
+            use std::os::unix::fs::MetadataExt;
+            use std::path::Component;
+            if !path.is_absolute() || path.parent().is_none() || path.components().any(|c| c == Component::ParentDir) {
+                return None;
+            }
+            let mut root = Root::open(Path::new("/")).ok()?;
+            let mut pos = PathBuf::new();
+            for part in path.join("v2/qqc").components() {
+                pos.push(part);
+                if part == Component::RootDir { continue; }
+                let Component::Normal(name) = part else { return None };
+                let dir = root.ensure_dir(name.to_str()?, 0o700).ok()?;
+                if pos.starts_with(path) {
+                    let m = dir.0.metadata().ok()?;
+                    // SAFETY: geteuid has no arguments or preconditions.
+                    if m.uid() != unsafe { geteuid() } || m.mode() & 0o7777 != 0o700 { return None; }
+                }
+                root = Root(dir.0);
+            }
+            Some(Self(root.0))
+        }
+
+        pub(crate) fn open_entry(&self, name: &str) -> Option<File> {
+            let nonblock = if cfg!(target_vendor = "apple") { 4 } else { 0o4000 };
+            open_at(&self.0, name, O_NOFOLLOW | O_CLOEXEC | nonblock, 0).ok()
+        }
+
+        pub(crate) fn replace(&self, tmp: &str, name: &str, tag: &[u8], data: &[u8]) {
+            use std::io::Write;
+            let (Ok(from), Ok(to)) = (c_name(tmp), c_name(name)) else { return };
+            let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+            let Ok(mut f) = open_at(&self.0, tmp, flags, 0o600) else { return };
+            let ok = f.write_all(tag).and_then(|_| f.write_all(data)).is_ok();
+            drop(f);
+            let dir = self.0.as_raw_fd();
+            // SAFETY: both names are live C strings relative to this open directory.
+            unsafe {
+                if !ok || renameat(dir, from.as_ptr(), dir, to.as_ptr()) != 0 {
+                    unlinkat(dir, from.as_ptr(), 0);
+                }
+            }
+        }
+
         pub(crate) fn regular_file_exists(&self, name: &str) -> io::Result<bool> {
             match open_at(&self.0, name, INSPECT_FLAGS, 0) {
                 Ok(file) if file.metadata()?.is_file() => Ok(true),
@@ -258,6 +311,11 @@ mod imp {
     }
 
     impl Dir {
+        // Cache reuse requires descriptor-relative operations.
+        pub(crate) fn cache(_: &Path) -> Option<Self> { None }
+        pub(crate) fn open_entry(&self, _: &str) -> Option<File> { None }
+        pub(crate) fn replace(&self, _: &str, _: &str, _: &[u8], _: &[u8]) {}
+
         fn check(&self) -> io::Result<()> {
             checked_dir(&self.root, &self.path)
         }
@@ -279,4 +337,4 @@ mod imp {
     }
 }
 
-pub(super) use imp::Root;
+pub(super) use imp::{Dir, Root};

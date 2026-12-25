@@ -119,16 +119,29 @@ duplicate(sp *Pool,seen *map.StrMap,path str) bool uses io alloc mem:
  seen.len==n
 
 // Keep the complete path under the resolved SDK, including nested modules.
-pkg sdk_name(sp *Pool,canon,root str) str uses alloc:
+pkg sdk_name(sp *Pool,cur const *load.QMod,root str,sdk bool) str uses alloc:
+ if !sdk:
+  if !cur.in_std && cur.pkg_idx==ast.NO && str.starts_with(cur.path,"std/"): return join2(sp,"./",cur.path)
+  return ""
+ canon=cur.canon
  if root.len==0 || canon.len<=root.len: return ""
  at=root.len
  if canon[at]=='/': at++
  join2(sp,"std/",canon[at..])
 
+// Never attach a later import's string to an earlier cached module.
+// A local std/ spelling needs ./ only when an SDK file has that exact label.
+pkg local_label(ctx const *ast.Ctx,fi uint) str:
+ f=&ctx.files[fi]
+ if str.starts_with(f.sdk_name,"./"):
+  for i..ctx.files.len: if ctx.files[i].sdk_name==f.path: return f.sdk_name
+ f.path
+
 pkg diagnostic(ctx const *ast.Ctx,fi uint,literal ?const *map.StrMap) str:
  if fi>=ctx.files.len: return "<input>"
  f=&ctx.files[fi]
  if f.sdk_name.len==0: return f.path
+ if str.starts_with(f.sdk_name,"./"): return local_label(ctx,fi)
  if names=literal: if names.has(f.path): return f.path
  f.sdk_name
 
@@ -142,7 +155,7 @@ pkg literals(sp *Pool,ctx const *ast.Ctx,given,files const *Vec<str>) map.StrMap
 
 // Display SDK paths without changing file identity for queries and edits.
 pkg json_file(out *Buf,ctx const *ast.Ctx,fi uint,sdk bool=false) uses alloc:
- if ctx.files[fi].sdk_name.len>0 { sigs.push_jstr(out,ctx.files[fi].sdk_name); return }
+ if ctx.files[fi].sdk_name.len>0 { sigs.push_jstr(out,diagnostic(ctx,fi,none)); return }
  p=ctx.files[fi].path
  if !sdk && fi<ctx.mods.len && ctx.mods[fi].file==fi: sdk=ctx.mods[fi].is_std || ctx.mods[fi].sdk_fallback
  if !sdk { sigs.push_jstr(out,p); return }

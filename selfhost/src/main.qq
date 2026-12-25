@@ -3,7 +3,7 @@
 import cli_aux.*; import doc_compact; import pool.*
 struct Flags:
  target, opt, out, hdr_out, def_out, filter, affected, receipt str
- release, unchecked, debug, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd bool
+ release, unchecked, debug, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd, no_cache bool
  stack_limit, interleave uint
  files, pargs, exports, link_dirs, link_libs Vec<str>
 
@@ -128,6 +128,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
    fl.has_sl = true
   elif a == "--warn-leaks": fl.warn_leaks = true
   elif a == "--timings": fl.timings = true
+  elif is_test && a == "--no-cache": fl.no_cache = true
   elif interp_dpor.parse_interleave(a, &fl.interleave): if fl.interleave == ast.NO { io.eprintln("qq: invalid --interleave value"); fl.target = "ERR"; return fl }
   elif a == "--strict-borrows": fl.strict_borrows = true
   elif is_test && a == "--fail-only": fl.fail_only = true
@@ -191,7 +192,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
   if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan, is_dll), false): return 1
  0
 
-_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, link_dirs const []str, link_libs const []str, trace bool = false, runner ?*str = none, simd bool = false, debug bool = false) int:
+_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, link_dirs const []str, link_libs const []str, trace bool = false, runner ?*str = none, simd bool = false, debug bool = false, reuse bool = false) int:
  if _is_a64(tgt):
   use b = a64_gen.emit_macho_ex(sm, entry, release, is_test, unchecked)
   return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 else: 1
@@ -228,8 +229,13 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
   return 0
  if tgt in "c11","native":
   c_src = cgen.emit_c_ex(sm, entry, release, is_test, unchecked, trace, debug)
-  ok = if tgt == "c11": write_file_out(out, c_src, false) else: c_link.compile_c(sp, c_src, out, opt, tgt, _mac_host(), _win_host(), link_dirs, link_libs, trace, debug)
-  return if ok: 0 else: 1
+  if tgt == "c11": return if write_file_out(out, c_src, false): 0 else: 1
+  mac=_mac_host(); win=_win_host()
+  use key=if reuse && link_dirs.len==0 && link_libs.len==0: check_cache.driver(sp,c_src,opt,mac,win) else: check_cache.Entry{}
+  if key.restore(out): return 0
+  if !c_link.compile_c(sp,c_src,out,opt,tgt,mac,win,link_dirs,link_libs,trace,debug): return 1
+  key.save(out)
+  return 0
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
  2
 
@@ -348,6 +354,7 @@ _cmd_test(st,n uint,cmd str) int:
  if fl.files.len==0 && !test_roots.project(&paths,&fl.files,fl.affected.len>0): return 2
  wasm = _is_wasm(fl.target) || _is_web(fl.target)
  use_interp = fl.target == "interp"
+ reuse = !fl.trace && !check_cache.disabled(fl.no_cache)
  diff_tgt = if fl.trace: "" elif fl.target == "native": (if _mac_host(): "aarch64" else: "") else: "native"
  total = 0; failed = 0; skips=0; jcnt = 0
  use jb = str.buf_with_cap(if fl.as_json: 256 else: 0)
@@ -389,18 +396,19 @@ _cmd_test(st,n uint,cmd str) int:
     if pending!=0 { impact.affected(&sm,pending,&depth); pending=0 }
     if depth.len==0 || depth[i]!=ast.NO { cases.push(i); continue }
    sm.fns[i].is_test=false
-  run_main = fl.trace && cases.len == 0 && fl.filter.len == 0 && fl.affected.len == 0 && sm.main_fn != ast.NO
+  run_main = fl.trace && cases.len == 0 && fl.filter.len == 0 && fl.affected.len == 0 && sm.main_fn != ast.NO && sm.fns[sm.main_fn].module == 0
   if run_main: cases.push(sm.main_fn)
   if cases.len==0: continue
+  if !run_main: test_hooks.install(&sm,!wasm)
   drop_emit.materialize_views(&sm)
   use sp=pool_new()
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""; tr_p = if fl.trace: tmp_path(&sp, "trc", ".bin") else: ""
   entry_id = if run_main: sm.main_fn else: ast.NO
-  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], fl.link_dirs[..], fl.link_libs[..], fl.trace, &js_p, fl.simd) == 0
+  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], fl.link_dirs[..], fl.link_libs[..], fl.trace, &js_p, fl.simd, reuse=reuse) == 0
   if bok && fl.diff && diff_tgt.len > 0:
    dbin = tmp_path(&sp, "tdf", if _win_host(): ".exe" else: "")
-   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, [], fl.link_dirs[..], fl.link_libs[..]) != 0: bok = false
+   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, [], fl.link_dirs[..], fl.link_libs[..], reuse=reuse) != 0: bok = false
   if !bok:
    total += cases.len; failed += cases.len
    for ti..cases.len:

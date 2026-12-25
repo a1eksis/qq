@@ -44,13 +44,7 @@ impl Checked {
     }
 
     fn receiver_params<'a>(&'a self, mi: usize, fd: &'a FnDecl) -> &'a [String] {
-        if !fd.recv_type_params.is_empty() { return &fd.recv_type_params; }
-        let Some(recv) = &fd.recv else { return &[] };
-        self.program.modules[mi].decls.iter().find_map(|d| match d {
-            Decl::Struct { name, type_params, .. } | Decl::Enum { name, type_params, .. }
-                if name == recv => Some(type_params.as_slice()),
-            _ => None,
-        }).unwrap_or_default()
+        self.program.modules[mi].receiver_params(fd)
     }
 
     fn show_generic_fn(&self, mi: usize, fd: &FnDecl, opts: &SigsOpts) -> bool {

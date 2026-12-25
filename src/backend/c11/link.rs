@@ -14,7 +14,7 @@ impl Drop for TempBin {
 }
 
 // Reserve the directory before linking. A recycled PID can match an older run.
-pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path) -> Result<TempBin, String> {
+pub(crate) fn reserve_temp(parent: &Path) -> Result<TempBin, String> {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dirs = &mut std::fs::DirBuilder::new();
@@ -26,10 +26,14 @@ pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path) -> Result<Temp
             if e.kind() == std::io::ErrorKind::AlreadyExists { continue; }
             return Err(format!("mkdir {}: {e}", d.display()));
         }
-        let bin = TempBin { path: d.join("qq").with_extension(std::env::consts::EXE_EXTENSION) };
-        link_c(c_src, &bin.path, opt)?;
-        return Ok(bin);
+        return Ok(TempBin { path: d.join("qq").with_extension(std::env::consts::EXE_EXTENSION) });
     }
+}
+
+pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path) -> Result<TempBin, String> {
+    let bin = reserve_temp(parent)?;
+    link_c(c_src, &bin.path, opt)?;
+    Ok(bin)
 }
 
 pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), String> {

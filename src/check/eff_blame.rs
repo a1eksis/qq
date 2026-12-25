@@ -452,7 +452,7 @@ impl BlameScan<'_, '_> {
     }
 
     fn is_packed_place(&self, mut id: ExprId) -> bool {
-        for _ in 0..32 {
+        loop {
             match self.arena.get_expr(id).0 {
                 Expr::Field { base, .. } => {
                     let bt = self.ck.expr_ty[base.0 as usize];
@@ -470,7 +470,6 @@ impl BlameScan<'_, '_> {
                 _ => return false,
             }
         }
-        false
     }
 
     fn first_eff_callee(&self, id: ExprId, in_trust: bool, out: &mut Option<(Span, FnId)>) {

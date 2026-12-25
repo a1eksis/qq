@@ -6,7 +6,7 @@ struct Manifest: found bool, err,root, entry, src_dir, std_dir, text str
 _ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
 
 struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, canons Vec<str>, canon_idx map.StrMap, canon_vals Vec<str>, dp Pool }
-struct PkgInfo: src_dir,src_canon str
+struct PkgInfo: src_dir,src_canon str, via uint
 struct PkgState:
  root,err str
  probed,has_lock,loaded bool
@@ -215,16 +215,15 @@ _pkg_get(ps *PkgState, name str, check_unlocked bool, dc ?*DirCache=none) uint u
  if !ps.loaded:
   found=false
   if !pkg_lock.read_lockfile(&ps.pp,ps.root,&ps.pkgs,&found,&ps.err): return NO
+  pkg_resolve.path_routes(&ps.pkgs,&ps.deps,&ps.resolved)
   ps.loaded=true
-  ps.resolved.grow_fill(ps.pkgs.len,PkgInfo{})
  li=pkg_lock.find_pkg(&ps.pkgs,name)
  if li==NO && !check_unlocked: return NO
  if li!=NO && ps.resolved[li].src_dir.len>0: return li
- sd=pkg_resolve.resolve_dep_dir(&ps.pp,ps.root,name,&ps.pkgs,li,&ps.deps,&ps.err)
- if sd.len==0: return NO
+ sd=pkg_resolve.resolve_dep_dir(&ps.pp,ps.root,ps.root,name,&ps.pkgs,li,&ps.deps,&ps.resolved,&ps.err) else return NO
  sc=_canon(&ps.pp,sd,dc)
  if sc.len==0 { ps.err=join2(&ps.pp,"canonicalize:",sd); return NO }
- ps.resolved[li]=PkgInfo{sd sc}
+ ps.resolved[li].src_dir=sd; ps.resolved[li].src_canon=sc
  li
 // --- File containment & candidate probing ---
 
@@ -249,6 +248,7 @@ _accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label
 _probe(sp *Pool, cfg ScopeCfg, sc *Scope, base str, rel str, single_root str, label str, forced str, pr str, pc str, pi uint, in_std bool) ImpRes uses io alloc mem:
  cand = ""; dcan = ""; pstem = ""
  if _ = str.index_of_byte(rel, '/'):
+  if pi!=NO && ignored_parent(rel): return _res_none()
   r = if str.ends_with(rel, ".qq"): rel else: join2(sp, rel, ".qq")
   cand = source_path.logical(sp,join_raw(sp,base,r),cfg.win || source_path.volume(single_root)!=0)
  else:
@@ -434,7 +434,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
   trusted=path_within(canon,tstd_c) && (slot==NO || (mid==0 && load_overlay.matches_disk(canon,src)))
   fallback=cur.in_std && tstd.len==0
   replay=mid<plan.edges.len
-  sdk=if trusted || fallback: source_path.sdk_name(&lsp,canon,sdir_c) else: ""
+  sdk=source_path.sdk_name(&lsp,&cur,sdir_c,trusted || fallback)
   if replay && (ctx.files[mid].sdk_name!=sdk || !plan.matches(ctx,mid,np,mnm,src,trusted,fallback)):
    // The queue only refers to roots and the verified prefix. Parse this read in place.
    tail.save(plan,ctx,mid)

@@ -1,0 +1,89 @@
+/// Bind test guards only after ordinary effect, ownership and call checks.
+import ast.*
+import tys.*
+
+THREAD="$qq_test_thread"
+
+_mod(sm const *Sema,name str) uint:
+ for i,m in sm.ctx.mods:
+  if m.is_std && m.file<sm.ctx.files.len && str.path_stem(sm.ctx.files[m.file].path)==name: return i
+ NO
+
+_fn(sm const *Sema,mi uint,name str) uint:
+ for i,f in sm.fns:
+  if f.module==mi && f.recv==NO && f.name==name && !f.is_test: return i
+ NO
+
+_guard(f const *FnInfo,mi uint) bool:
+ f.module==mi && f.recv==NO && (f.name in "fs_guard","clock_guard") && !f.is_test
+
+check(sm *Sema) uses io alloc mem:
+ mi=_mod(sm,"mock")
+ if mi==NO || sm.ctx.errs!=0: return
+ use refs=vec.filled<uint>(sm.fns.len,NO)
+ use live=reach.compute(sm,sm.main_fn,false,refs=&refs)
+ for i..sm.fns.len:
+  if !live.fn_live[i] || !_guard(&sm.fns[i],mi): continue
+  f=sm.fns[i]
+  file=f.file; line=f.line; col=f.col
+  if refs[i]!=NO { ex=sm.ctx.exprs[refs[i]]; file=ex.file; line=ex.line; col=ex.col }
+  ast.err_code(sm.ctx,"E105",file,line,col,"mock guards are only available to tests and their private helpers")
+
+// The label is assigned only to the trusted SDK function in selected test programs.
+is_thread(f const *FnInfo) bool:
+ f.name==THREAD && !f.is_test && f.ret==T_U64 && f.par_n==0
+
+install(sm *Sema,threaded bool) uses alloc mem:
+ h=_mod(sm,"_mock_hooks")
+ if h==NO: return
+ mi=_mod(sm,"mock")
+ use live=reach.compute(sm,NO,true)
+ active=false
+ for i,f in sm.fns:
+  if live.fn_live[i] && _guard(&f,mi) { active=true; break }
+ if !active: return
+ thread=_fn(sm,h,"_thread")
+ if threaded && thread!=NO: sm.fns[thread].name=THREAD
+ ready=_fn(sm,h,"_ready"); yes=_fn(sm,h,"_yes")
+ use targets=vec.filled<uint>(BI_COUNT,NO)
+ targets[BI_CLOCK_NS]=_fn(sm,h,"_clock_ns")
+ targets[BI_UNIX_MS]=_fn(sm,h,"_sys_unix_ms")
+ targets[BI_SLEEP_NS]=_fn(sm,h,"_sleep_ns")
+ targets[BI_OPEN_FD]=_fn(sm,h,"fd_open")
+ targets[BI_CLOSE_FD]=_fn(sm,h,"fd_close")
+ targets[BI_READ_FD]=_fn(sm,h,"_raw_read_fd")
+ targets[BI_WRITE_FD]=_fn(sm,h,"_raw_write_fd")
+ targets[BI_PREAD_FD]=_fn(sm,h,"_raw_pread_fd")
+ targets[BI_PWRITE_FD]=_fn(sm,h,"_raw_pwrite_fd")
+ targets[BI_FILE_SIZE]=_fn(sm,h,"fd_size")
+ targets[BI_FILE_SYNC]=_fn(sm,h,"fd_sync")
+ targets[BI_SEEK_FD]=_fn(sm,h,"fd_seek")
+ targets[BI_TRUNCATE_FD]=_fn(sm,h,"fd_truncate")
+ targets[BI_PATH_KIND]=_fn(sm,h,"_raw_get_path_kind")
+ targets[BI_FILE_EXISTS]=_fn(sm,h,"_raw_get_exists")
+ targets[BI_REMOVE_FILE]=_fn(sm,h,"_raw_remove")
+ targets[BI_MKDIR]=_fn(sm,h,"_raw_mkdir")
+ targets[BI_RENAME]=_fn(sm,h,"_raw_rename")
+ targets[BI_REMOVE_DIR]=_fn(sm,h,"_raw_rmdir")
+ targets[BI_CHMOD_EXEC]=_fn(sm,h,"_raw_chmod")
+ targets[BI_FS_AT]=_fn(sm,h,"_raw_fs_at")
+ targets[BI_READ_DIR]=_fn(sm,h,"_raw_read_dir")
+ read_fd=_fn(sm,h,"_raw_read_dir_fd")
+ targets[BI_REALPATH]=_fn(sm,h,"_raw_real_path")
+ targets[BI_FILE_STAT]=_fn(sm,h,"_raw_stat_fd")
+ targets[BI_PATH_STAT]=_fn(sm,h,"_raw_stat_path")
+ for i..sm.einfo.len:
+  if i>=sm.ctx.exprs.len: continue
+  if sm.ctx.exprs[i].file==sm.ctx.mods[h].file:
+   // Only the guard availability predicate changes inside the adapter module.
+   ei=sm.einfo[i]
+   if ei.rk==RK_FN && ei.r1==ready && yes!=NO: sm.einfo[i].r1=yes
+   continue
+  ex=sm.ctx.exprs[i]
+  if ex.kind==EK_CALL && ex.a<sm.einfo.len:
+   ci=sm.einfo[ex.a]
+   if ci.rk==RK_BUILTIN && ci.r1<BI_COUNT:
+    dst=if ci.r1==BI_READ_DIR && ex.ival==2: read_fd else: targets[ci.r1]
+    if dst!=NO:
+     sm.einfo[ex.a].rk=RK_FN; sm.einfo[ex.a].r1=dst
+     sm.einfo[i].ord_s=0; sm.einfo[i].ord_n=ex.ival

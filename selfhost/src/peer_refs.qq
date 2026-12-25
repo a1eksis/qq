@@ -1,14 +1,64 @@
 /// Keep a peer unless every possible module prefix resolves to a value in scope.
 import ast.*
 
+struct _Binding: ty uint, tag byte
+
 struct Walk:
  ctx const *Ctx
  counts *map.StrMap
  structs map.StrMap
  gen uint
- names,fields Vec<str>
+ names,fields,methods Vec<str>
  in_const,in_lambda,structs_ready bool
-Walk.close() uses alloc { structs.close(); names.close(); fields.close() }
+ first,fn_idx,globals,local_start,recv_s,recv_n uint
+ decl_s,decl_n,field_start uint
+ tags Vec<_Binding>
+ sites,field_tags Vec<byte>
+ unknown_fields,values bool
+Walk.close() uses alloc { structs.close(); names.close(); fields.close(); methods.close(); field_tags.close(); tags.close(); sites.close() }
+
+// Indexing an SDK Vec or Buf uses its stored length, even through a pointer.
+// A generic parameter could also refer to either container.
+FREE=0; BOUND=1; RAW_PTR=2; UNCERTAIN=3; LOCAL_TYPE=4; LOCAL_PTR=5
+
+Walk._tag(ty uint) byte uses mem:
+ if ty==NO: return BOUND
+ t=ctx.tys[ty]; ptr=t.kind==TE_PTR
+ if ptr: t=ctx.tys[t.a]
+ if values && (t.kind in TE_NAMED,TE_GENERIC):
+  nm=if t.kind==TE_NAMED: t.s else: t.s2
+  if (t.kind==TE_NAMED || t.s.len==0) && (counts.get(nm) ?? 0)==LOCAL_TYPE:
+   return if ptr: LOCAL_PTR else: LOCAL_TYPE
+ if !ptr: return BOUND
+ if (t.kind==TE_NAMED && t.s=="Buf") || (t.kind==TE_QUAL && t.s2=="Buf") || (t.kind==TE_GENERIC && t.s2=="Vec"): return BOUND
+ if t.kind==TE_NAMED && fn_idx!=NO:
+  f=ctx.fndecls[fn_idx]
+  for i..f.tp_n: if ctx.strs[f.tp_s+i]==t.s: return BOUND
+  for i..recv_n: if ctx.strs[recv_s+i]==t.s: return BOUND
+ RAW_PTR
+
+Walk._site(ex Expr) byte uses mem:
+ base=if ex.kind==EK_IDENT: ex else: ctx.exprs[ex.a]
+ if ex.kind==EK_CALL && base.kind==EK_FIELD: base=ctx.exprs[base.a]
+ if (ex.kind in EK_INDEX,EK_SLICE) && base.kind==EK_CAST: return _tag(base.a)
+ if base.kind!=EK_IDENT: return UNCERTAIN
+ i=names.len
+ while i>globals { i--; if names[i]==base.s: return tags[i].tag }
+ if base.s=="self" && fn_idx!=NO && ctx.fndecls[fn_idx].recv.len>0: return LOCAL_TYPE
+ j=fields.len
+ while j>field_start { j--; if fields[j]==base.s: return field_tags[j] }
+ if !in_lambda:
+  if unknown_fields: return UNCERTAIN
+  for nm in methods: if nm==base.s: return BOUND
+ while i>0 { i--; if names[i]==base.s: return tags[i].tag }
+ if counts.has(base.s): BOUND else: FREE
+
+// Use the same lexical scopes as peer discovery for explicit memory operations.
+bindings(ctx const *Ctx,m Mod,first,n uint,values bool=false) Vec<byte> uses alloc mem:
+ counts=map.str_new()
+ w=Walk{=ctx counts=&counts =first =values sites=vec.zeros<byte>(n) fn_idx=NO}
+ w._scan(m)
+ w.sites.take()
 
 // Before walking bodies, rule out modules with no matching binding.
 struct Start: stmts,pats,params,fields,lam_params,strs,ifs,elifs,carms uint
@@ -17,7 +67,7 @@ start(ctx const *Ctx) Start:
  Start{stmts.len pats.len params.len fields.len lam_params.len strs.len ifs.len elifs.len carms.len}
 
 Walk._pending(name str) bool uses mem:
- name.len!=0 && (counts.get(name) ?? 0)>gen+1
+ name.len!=0 && (sites.len>0 || (counts.get(name) ?? 0)>gen+1)
 
 Walk._can_bind(m Mod,first Start) bool uses mem:
  if _pending("ret"): return true
@@ -39,43 +89,84 @@ Walk._can_bind(m Mod,first Start) bool uses mem:
    if target.kind==EK_IDENT && _pending(target.s): return true
  false
 
-Walk._bind(name str) uses alloc mem:
- if name!="_" && _pending(name): names.push(name)
+Walk._bind(name str,ty uint=NO) uses alloc mem:
+ if name=="_" || !_pending(name): return
+ if sites.len>0 { tags.truncate(names.len); tags.push(_Binding{ty _tag(ty)}) }
+ names.push(name)
 
 // A closure captures named locals, not a receiver's implicit field names.
 Walk._implicit(name str) bool:
- if !in_lambda { for i..fields.len { if fields[i]==name: return true } }
+ for i in field_start..fields.len { if fields[i]==name: return true }
  false
 
-Walk._fields(m Mod,name str) uses alloc mem:
+// An unresolved use can shadow any earlier field. Later uses still take precedence.
+Walk._hide_fields():
+ if sites.len==0: return
+ fields.clear(); field_tags.clear(); unknown_fields=true
+
+Walk._fields(name str,hide bool=false) uses alloc mem:
  if !structs_ready:
   structs_ready=true
-  for i..m.decl_n:
-   d=ctx.decls[m.decl_s+i]
-   if d.kind==DK_STRUCT && structs.get(d.name)==none: structs.set(d.name,m.decl_s+i)
+  for i in decl_s..decl_s+decl_n:
+   d=ctx.decls[i]
+   if d.kind==DK_STRUCT && structs.get(d.name)==none: structs.set(d.name,i)
  if di=structs.get(name):
   d=ctx.decls[di]
   for j..d.d:
-   field=ctx.fields[d.c+j].name
-   if _pending(field): fields.push(field)
+   field=ctx.fields[d.c+j]
+   if !_pending(field.name): continue
+   fields.push(field.name)
+   if sites.len>0: field_tags.push(_tag(field.ty))
+ elif hide: _hide_fields()
+
+Walk._open(ty uint,hide bool=false) uses alloc mem:
+ if ty==NO: return
+ t=ctx.tys[ty]
+ if t.kind==TE_PTR: t=ctx.tys[t.a]
+ if t.kind==TE_NAMED: _fields(t.s,hide)
+ elif t.kind==TE_GENERIC && t.s.len==0: _fields(t.s2,hide)
+ elif hide: _hide_fields()
+
+Walk._literal(id uint) uint:
+ if sites.len>0 && id!=NO && ctx.exprs[id].kind==EK_STRUCT: ctx.exprs[id].a else: NO
+
+// Only open known records. An unrelated call in the same block can still be a builtin.
+Walk._with(id uint) uses alloc mem:
+ if sites.len==0: return
+ e=ctx.exprs[id]
+ if e.kind==EK_ADDROF: e=ctx.exprs[e.a]
+ if e.kind==EK_STRUCT: _open(e.a)
+ elif e.kind==EK_IDENT:
+  i=names.len
+  while i>0:
+   i--
+   if names[i]==e.s { _open(tags[i].ty); return }
+  if e.s=="self" && fn_idx!=NO: _fields(ctx.fndecls[fn_idx].recv)
 
 Walk._params(m Mod,f FnDecl) uses alloc mem:
- if f.recv.len>0: _fields(m,f.recv)
- if f.tp_n+f.rtp_n!=0: return
+ if sites.len>0:
+  recv_s=f.rtp_s; recv_n=f.rtp_n
+  if f.recv.len>0:
+   for i..m.decl_n:
+    d=ctx.decls[m.decl_s+i]
+    if d.kind==DK_FN && ctx.fndecls[d.a].recv==f.recv: methods.push(d.name)
+    elif recv_n==0 && (d.kind in DK_STRUCT,DK_ENUM) && d.name==f.recv { recv_s=d.a; recv_n=d.b }
+ if f.recv.len>0: _fields(f.recv)
+ if sites.len==0 && f.tp_n+f.rtp_n!=0: return
  for i..f.par_n:
   p=ctx.params[f.par_s+i]
-  if !p.use_fields: continue
-  t=ctx.tys[p.ty]
-  if t.kind==TE_PTR: t=ctx.tys[t.a]
-  if t.kind==TE_NAMED: _fields(m,t.s)
-  elif t.kind==TE_GENERIC && t.s.len==0: _fields(m,t.s2)
+  if p.use_fields: _open(p.ty,true)
+
+Walk._local(name str) bool:
+ for i in local_start..names.len { if names[i]==name: return true }
+ false
 
 Walk._has(name str) bool:
  for i..names.len { if names[i]==name: return true }
  _implicit(name)
 
 Walk._field(name str) uses alloc mem:
- if !_has(name): return
+ if sites.len>0 || !_has(name): return
  n=counts.get(name) ?? 0
  if n>gen+1: counts.set(name,n-1)
 
@@ -86,9 +177,9 @@ Walk._branch(s,n uint,name str="") uses alloc mem:
  mark=names.len; _bind(name); _block(s,n); names.truncate(mark)
 
 Walk._if(id uint) uses alloc mem:
- d=ctx.ifs[id]; _expr(d.cond); _branch(d.th_s,d.th_n,d.bind)
+ d=ctx.ifs[id]; _expr(d.cond); _branch(d.th_s,d.th_n,ctx.ifs[id].bind)
  for i..d.el_n:
-  el=ctx.elifs[d.el_s+i]; _expr(el.cond); _branch(el.b_s,el.b_n,el.bind)
+  el=ctx.elifs[d.el_s+i]; _expr(el.cond); _branch(el.b_s,el.b_n,ctx.elifs[d.el_s+i].bind)
  _branch(d.eb_s,d.eb_n)
 
 Walk._match(scrut,s,n uint) uses alloc mem:
@@ -101,25 +192,31 @@ Walk._match(scrut,s,n uint) uses alloc mem:
   _block(ar.b_s,ar.b_n); names.truncate(mark)
 
 Walk._block(s,n uint) uses alloc mem:
+ opened=fields.len
  for i..n:
-  st=ctx.stmts[ctx.ids[s+i]]; k=st.kind
-  if k in SK_EXPR,SK_WITH,SK_INCDEC,SK_RETURN,SK_FAIL: _expr(st.a)
-  elif k==SK_DECL { _ty(st.a); _expr(st.b); _bind(st.s) }
-  elif k==SK_USE { _expr(st.a); _bind(st.s) }
+  sid=ctx.ids[s+i]; st=ctx.stmts[sid]; k=st.kind
+  if k in SK_EXPR,SK_INCDEC,SK_RETURN,SK_FAIL: _expr(st.a)
+  elif k==SK_WITH { _expr(st.a); _with(st.a) }
+  elif k==SK_DECL { _ty(st.a); _expr(st.b); _bind(ctx.stmts[sid].s,st.a) }
+  elif k==SK_USE { _expr(st.a); _bind(ctx.stmts[sid].s,_literal(st.a)) }
   elif k==SK_ASSIGN:
    _expr(st.c); target=ctx.exprs[st.a]
-   if st.b==AO_SET && target.kind==EK_IDENT { if !_implicit(target.s): _bind(target.s) }
+   if st.b==AO_SET && target.kind==EK_IDENT:
+    if values: sites[st.a-first]=BOUND
+    if !_implicit(target.s) && (sites.len==0 || !_has(target.s)): _bind(target.s,_literal(st.c))
    else: _expr(st.a)
   elif k==SK_UNPACK:
    _expr(st.c)
-   for j..st.b: _bind(ctx.strs[st.a+j])
+   for j..st.b:
+    nm=ctx.strs[st.a+j]
+    if sites.len==0 || !_local(nm): _bind(nm)
   elif k==SK_GUARD { _expr(st.a); if st.b in GK_RETURN,GK_FAIL: _expr(st.c) }
   elif k==SK_IF: _if(st.a)
   elif k in SK_WHILE,SK_FOR_ITER,SK_FOR_RANGE:
    _expr(st.a)
    if k==SK_FOR_RANGE: _expr(st.b)
-   mark=names.len; _bind(st.s)
-   if k==SK_FOR_ITER { _bind(st.s2); _expr(st.b) }
+   mark=names.len; _bind(ctx.stmts[sid].s)
+   if k==SK_FOR_ITER { _bind(ctx.stmts[sid].s2); _expr(st.b) }
    elif k==SK_FOR_RANGE: _expr(st.filter)
    _list(st.e,st.f)
    if k==SK_WHILE: _block(st.b,st.c)
@@ -127,14 +224,17 @@ Walk._block(s,n uint) uses alloc mem:
    names.truncate(mark)
   elif k==SK_MATCH: _match(st.a,st.b,st.c)
   elif k in SK_DEFER,SK_TRUST: _branch(st.a,st.b)
+ if fields.len!=opened { fields.truncate(opened); field_tags.truncate(opened) }
 
 Walk._expr(id uint,ty_pos bool=false) uses alloc mem:
  if id==NO: return
  e=ctx.exprs[id]; k=e.kind
+ if sites.len>0 && ((k in EK_CALL,EK_INDEX,EK_SLICE) || (values && (k in EK_IDENT,EK_FIELD))): sites[id-first]=_site(e)
  if k<=EK_DOTIDENT: return
  if k==EK_FIELD:
   b=ctx.exprs[e.a]
   if b.kind==EK_IDENT:
+   if values: sites[e.a-first]=sites[id-first]
    if (!in_const || e.s=="len") && (!ty_pos || !pool.is_upper(e.s)): _field(b.s)
   else: _expr(e.a,reflect.is_any_ty_prop(e.s) || reflect.is_member_list(e.s))
  elif k in EK_UNARY,EK_CAST: _expr(e.b)
@@ -156,9 +256,10 @@ Walk._expr(id uint,ty_pos bool=false) uses alloc mem:
   for i..e.c { arm=ctx.carms[e.b+i]; _branch(arm.b_s,arm.b_n,arm.bind) }
  elif k==EK_TRUST: _branch(e.a,e.b)
  elif k==EK_LAMBDA:
-  mark=names.len; prev=in_lambda; in_lambda=true
-  for i..e.b: _bind(ctx.lam_params[e.a+i].name)
-  _block(e.c,e.d); names.truncate(mark); in_lambda=prev
+  mark=names.len; prev=in_lambda; in_lambda=true; outer=local_start; local_start=mark
+  visible=field_start; field_start=fields.len
+  for i..e.b { p=ctx.lam_params[e.a+i]; _bind(p.name,p.ty) }
+  _block(e.c,e.d); names.truncate(mark); in_lambda=prev; local_start=outer; field_start=visible
 
 Walk._ty(tid uint) uses alloc mem:
  if tid==NO: return
@@ -167,7 +268,7 @@ Walk._ty(tid uint) uses alloc mem:
  elif k==TE_ARRAY:
   _ty(t.a)
   if t.c>0 { prev=in_const; in_const=true; _expr(t.c-1); in_const=prev }
-  elif t.flag && t.s2=="len": _field(t.s)
+  elif t.flag && ctx.tys[tid].s2=="len": _field(ctx.tys[tid].s)
  elif k in TE_GENERIC,TE_TUPLE,TE_FNPTR,TE_CLOSURE:
   for i..t.b: _ty(ctx.ids[t.a+i])
   if (k in TE_FNPTR,TE_CLOSURE) && t.c!=NO: _ty(t.c)
@@ -188,38 +289,46 @@ Walk._decl_tys(d Decl) uses alloc mem:
 
 Walk._fn(ps,pn,ret,rs,rn,es,en,bs,bn uint) uses alloc mem:
  // Defaults are evaluated in module scope and keep their original counts.
- for i..pn: _bind(ctx.params[ps+i].name)
+ if sites.len>0: for i..pn: _expr(ctx.params[ps+i].def_e)
+ for i..pn:
+  p=ctx.params[ps+i]
+  _bind(p.name,p.ty)
  _list(rs,rn); _block(bs,bn)
  if en>0 && ret!=NO && ctx.tys[ret].kind!=TE_VOID: _bind("ret")
  _list(es,en)
 
 Walk._scan(m Mod) uses alloc mem:
+ decl_s=m.decl_s; decl_n=m.decl_n
  // Constant evaluation recognizes a local array's length before a module member.
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
   if d.kind==DK_CONST: _bind(d.name)
- if names.len>0:
+  elif values && (d.kind in DK_IFACE,DK_STRUCT,DK_ENUM): counts.set(d.name,LOCAL_TYPE)
+  elif sites.len>0 && d.kind==DK_FN && ctx.fndecls[d.a].recv.len==0: counts.set(d.name,BOUND)
+ if names.len>0 || sites.len>0:
   in_const=true
   for i..m.decl_n:
    d=ctx.decls[m.decl_s+i]
    if d.kind==DK_CONST: _expr(d.val)
-   _decl_tys(d)
+   _decl_tys(ctx.decls[m.decl_s+i])
   in_const=false; names.clear()
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
-  if d.kind in DK_CONST,DK_GLOBAL: _bind(d.name)
- mark=names.len
+  if d.kind in DK_CONST,DK_GLOBAL:
+   ty=if d.kind==DK_GLOBAL && d.ty==NO: _literal(d.val) else: d.ty
+   _bind(d.name,ty)
+ mark=names.len; globals=mark; local_start=mark
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
   if d.kind==DK_GLOBAL: _expr(d.val)
   elif d.kind==DK_TEST: _block(d.a,d.b)
   elif d.kind==DK_FN:
-   f=ctx.fndecls[d.a]; _params(m,f)
+   f=ctx.fndecls[d.a]; fn_idx=d.a; _params(m,f)
    _fn(f.par_s,f.par_n,f.ret,f.req_s,f.req_n,f.ens_s,f.ens_n,f.body_s,f.body_n)
   elif d.kind==DK_EXTERN && d.val!=NO:
    c=ctx.ext_clauses[d.val]
    _fn(d.a,d.b,d.ty,c.req_s,c.req_n,c.ens_s,c.ens_n,0,0)
-  names.truncate(mark); fields.clear()
+  names.truncate(mark); fields.clear(); field_tags.clear(); methods.clear(); fn_idx=NO; unknown_fields=false
 
 prune(ra *query_cache.RefAcc,m Mod,first Start) uses alloc mem:
  use w=Walk{ctx=ra.ctx counts=ra.rmap gen=ra.gen}

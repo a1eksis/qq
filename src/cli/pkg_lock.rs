@@ -1,6 +1,9 @@
 //! Read locked package inputs without fetching or updating a dependency.
+mod edges;
+mod requirement;
+
 use super::pkg_policy::UnsafePolicy;
-use super::pkg_tree::{self, Tree};
+use super::pkg_tree::{self, Origin, Tree};
 use super::project::{Manifest, manifest_field};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const MAX_METADATA: u64 = 4 << 20;
 pub(super) const MAX_PACKAGES: usize = 512;
+const MAX_EDGES: usize = 4096;
 
 pub(super) fn metadata(path: &Path) -> Result<Option<String>, String> {
     match fs::symlink_metadata(path) {
@@ -84,7 +88,7 @@ fn spec(value: &str) -> Option<String> {
     let Some(mut body) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
         if !value.starts_with(['"', '\'']) { return None; }
         let v = scalar(value).ok()?;
-        return (v == "latest" || version(&v)).then(|| format!("registry:{v}"));
+        return requirement::valid(&v).then(|| format!("registry:{v}"));
     };
     let mut parts = BTreeMap::new();
     while !body.is_empty() {
@@ -106,7 +110,7 @@ fn spec(value: &str) -> Option<String> {
         if !matches!(k.as_ref(), "path" | "git" | "rev" | "url" | "version") { continue; }
         if !raw.starts_with(['"', '\'']) { return None; }
         let v = scalar(raw).ok()?;
-        if v.is_empty() || (k == "version" && v != "latest" && !version(&v)) { return None; }
+        if v.is_empty() || (k == "version" && !requirement::valid(&v)) { return None; }
         if parts.insert(k, v).is_some() { return None; }
     }
     for key in ["path", "git", "url", "version"] {
@@ -183,11 +187,20 @@ fn value<'a>(raw: &'a str, lines: &mut impl Iterator<Item = &'a str>, error: &st
 
 /// Read the project metadata and the application's two package tables.
 pub(super) fn tables(text: &str) -> Result<(Dependencies, UnsafePolicy), String> {
+    parse_tables(text, true)
+}
+
+pub(super) fn child_deps(text: &str) -> Result<Dependencies, String> {
+    parse_tables(text, false).map(|(deps, _)| deps)
+}
+
+fn parse_tables(text: &str, root: bool) -> Result<(Dependencies, UnsafePolicy), String> {
     let mut deps = Dependencies::new();
     let mut rules = UnsafePolicy::default();
     let mut lines = fields(text);
     let mut section = "";
     let mut seen = BTreeSet::new();
+    let mut skipped = BTreeSet::new();
     while let Some(line) = lines.next() {
         let header = line.starts_with('[');
         let repeated = line.starts_with("[[");
@@ -208,7 +221,15 @@ pub(super) fn tables(text: &str) -> Result<(Dependencies, UnsafePolicy), String>
             let body = value(raw, &mut lines, if grant { "bad_allow_unsafe" } else { bad })?;
             (&line[..eq], body)
         };
-        if !header && section == "other" { continue; }
+        // Grants in a dependency carry no authority. Each table still has unique keys.
+        if header { skipped.clear(); }
+        if !header && (section == "other" || (grant && !root)) {
+            let (key, tail) = component(path)?;
+            if !skipped.insert((key.clone(), tail)) {
+                return Err(if grant { format!("dup_allow_unsafe:{key}") } else { "bad_manifest".into() });
+            }
+            continue;
+        }
         let (mut key, mut tail) = component(path)?;
         if !header && (grant || section == "deps") {
             if !tail.is_empty() { return Err(if grant { "bad_allow_unsafe".into() } else { format!("bad_pkg:{key}") }); }
@@ -263,23 +284,41 @@ struct Pin {
     pub source: String,
     pub sha: String,
     pub deps: BTreeSet<String>,
+    version: String,
+    index_deps: Option<BTreeSet<String>>,
     commit: String,
 }
 
-fn finish(row: Pin, pins: &mut BTreeMap<String, Pin>, edges: &mut usize) -> Result<(), String> {
+fn registry_version<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    let (base, frag) = source.strip_prefix("registry:")?.rsplit_once('#')?;
+    if base.is_empty() { return None; }
+    frag.strip_prefix(name)?.strip_prefix('@')
+}
+
+fn finish(mut row: Pin, pins: &mut BTreeMap<String, Pin>, edges: &mut usize) -> Result<(), String> {
     if !valid_name(&row.name) { return Err(format!("lock_bad_pkg:{}", row.name)); }
     if row.source.is_empty() { return Err(format!("lock_no_src:{}", row.name)); }
-    if !row.commit.is_empty() && (!row.source.starts_with("git:") || !matches!(row.commit.len(), 40 | 64)
-        || !row.commit.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
-    { return Err(format!("lock_bad_commit:{}", row.name)); }
+    if !row.commit.is_empty() {
+        let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        if !row.source.starts_with("git:") || !oid(&row.commit) { return Err(format!("lock_bad_commit:{}", row.name)); }
+        if let Some((_, rev)) = row.source.rsplit_once('#') && oid(rev) && rev != row.commit {
+            return Err(format!("lock_commit_mismatch:{}", row.name));
+        }
+    }
     if row.sha.len() != 64 || !row.sha.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
         return Err(format!("lock_bad_sha:{}", row.name));
     }
     if row.deps.iter().any(|s| !valid_name(s)) { return Err("lock_bad_dep".into()); }
+    if row.source.starts_with("registry:") {
+        let actual = registry_version(&row.source, &row.name).filter(|v| version(v))
+            .ok_or_else(|| format!("lock_version_mismatch:{}", row.name))?;
+        if row.version.is_empty() { row.version = actual.to_owned(); }
+        if row.version != actual { return Err(format!("lock_version_mismatch:{}", row.name)); }
+    }
     if pins.contains_key(&row.name) { return Err(format!("lock_dup_pkg:{}", row.name)); }
     if pins.len() >= MAX_PACKAGES { return Err("resolve_limit_packages".into()); }
     *edges += row.deps.len();
-    if *edges > 4096 { return Err("resolve_limit_edges".into()); }
+    if *edges > MAX_EDGES { return Err("resolve_limit_edges".into()); }
     pins.insert(row.name.clone(), row);
     Ok(())
 }
@@ -288,6 +327,7 @@ fn parse(text: &str) -> Result<BTreeMap<String, Pin>, String> {
     let mut pins = BTreeMap::new();
     let mut keys = BTreeSet::new();
     let mut edges = 0;
+    let mut index_edges = 0;
     let mut active: Option<Pin> = None;
     for line in fields(text) {
         if line.starts_with('[') && line.ends_with(']') {
@@ -305,12 +345,20 @@ fn parse(text: &str) -> Result<BTreeMap<String, Pin>, String> {
                 "commit" => row.commit = scalar(v)?.into_owned(),
                 "sha256" => row.sha = scalar(v)?.into_owned(),
                 "deps" => row.deps = array(v).ok_or("lock_bad_deps")?.into_iter().collect(),
-                "version" | "effects" => { scalar(v)?; }
+                "index_deps" => {
+                    let values = array(v).ok_or("lock_bad_index_deps")?;
+                    index_edges += values.len();
+                    if index_edges > MAX_EDGES { return Err("resolve_limit_edges".into()); }
+                    row.index_deps = Some(values.into_iter().collect());
+                }
+                "version" => row.version = scalar(v)?.into_owned(),
+                "effects" => { scalar(v)?; }
                 _ => {}
             }
         }
     }
     if let Some(pin) = active { finish(pin, &mut pins, &mut edges)?; }
+    edges::check_index(&pins)?;
     Ok(pins)
 }
 
@@ -334,32 +382,32 @@ impl Source {
 pub(super) struct Packages {
     pins: Option<BTreeMap<String, Pin>>,
     missing: bool,
-    trees: BTreeMap<String, Tree>,
-    pub mounted: BTreeSet<String>,
+    live: edges::LivePaths,
+    trees: BTreeMap<Origin, Tree>,
+    pub mounted: BTreeMap<String, Origin>,
 }
 
-fn source_matches(root: &Path, name: &str, wanted: &str, source: &str) -> bool {
+fn source_matches(project: &Path, lock: &Path, name: &str, wanted: &str, source: &str) -> bool {
     if let Some(version) = wanted.strip_prefix("registry:") {
-        let Some((_, frag)) = source.strip_prefix("registry:").and_then(|s| s.rsplit_once('#')) else { return false };
-        return frag.strip_prefix(name).and_then(|s| s.strip_prefix('@'))
-            .is_some_and(|actual| version == "latest" || actual == version);
+        return registry_version(source, name).is_some_and(|actual| requirement::satisfies(actual, version));
     }
     if wanted.starts_with("git:") && wanted.ends_with('#') { return false; }
-    if wanted == source { return true; }
     if let (Some(a), Some(b)) = (wanted.strip_prefix("path:"), source.strip_prefix("path:")) {
-        let (a, b) = (root.join(a), root.join(b));
+        let (a, b) = (project.join(a), lock.join(b));
+        if a == b { return true; }
         return a.is_dir() && b.is_dir() && a.canonicalize().is_ok_and(|x| b.canonicalize().is_ok_and(|y| x == y));
     }
-    false
+    wanted == source
 }
 
 impl Packages {
     pub fn tree(&self, name: &str) -> &Tree {
-        &self.trees[&self.pins.as_ref().unwrap()[name].sha]
+        &self.trees[&self.mounted[name]]
     }
 
     pub fn owners<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a str> {
-        self.mounted.iter().filter(move |name| self.tree(name).sources.contains_key(path)).map(String::as_str)
+        self.mounted.iter().filter(move |(_, key)| self.trees[*key].sources.contains_key(path))
+            .map(|(name, _)| name.as_str())
     }
 
     pub fn peer(&self, owner: &str, dir: &Path, imp: &str) -> Result<Option<Source>, String> {
@@ -371,13 +419,15 @@ impl Packages {
 
     // Explicit imports prefer a lock pin, implicit peers prefer the local source tree.
     pub fn resolve(&mut self, mf: &Manifest, parent: Option<&str>, imp: &str, explicit: bool) -> Result<Option<Source>, String> {
-        let (root, deps) = (&mf.root, &mf.deps);
+        let (lock, deps) = (&mf.root, &mf.deps);
         if self.missing || imp.starts_with("./") || imp.starts_with("std/") { return Ok(None); }
         let (name, rest) = imp.split_once('/').unwrap_or((imp, ""));
         if !valid_name(name) { return Ok(None); }
         if self.pins.is_none() {
-            let Some(text) = metadata(&root.join("qq.lock"))? else { self.missing = true; return Ok(None) };
-            self.pins = Some(parse(&text)?);
+            let Some(text) = metadata(&lock.join("qq.lock"))? else { self.missing = true; return Ok(None) };
+            let pins = parse(&text)?;
+            self.live = edges::LivePaths::new(deps, &pins);
+            self.pins = Some(pins);
         }
         let pins = self.pins.as_ref().unwrap();
         if let Some(owner) = parent && owner != name && !pins[owner].deps.contains(name) {
@@ -387,16 +437,16 @@ impl Packages {
             if explicit && parent.is_none() && deps.contains_key(name) { return Err("not_locked".into()); }
             return Ok(None);
         };
-        if !self.mounted.contains(name) {
-            if let Some(wanted) = deps.get(name) && !source_matches(root, name, wanted, &pin.source) {
-                return Err(format!("drift:{name}"));
+        if !self.mounted.contains_key(name) {
+            let origin = self.live.origin(&mf.root, lock, deps, pins, pin)?;
+            if !self.trees.contains_key(&origin) {
+                self.trees.insert(origin.clone(), origin.load()?);
             }
-            if !self.trees.contains_key(&pin.sha) {
-                self.trees.insert(pin.sha.clone(), pkg_tree::load(&pin.sha)?);
-            }
-            self.mounted.insert(name.to_string());
+            // A shared tree can be mounted by different lock rows. Check each parent's edges.
+            self.live.check(lock, pins, pin, &self.trees[&origin].deps)?;
+            self.mounted.insert(name.to_string(), origin);
         }
-        let tree = &self.trees[&pin.sha];
+        let tree = self.tree(name);
         if !rest.is_empty() {
             let path = tree.root.join(qq_file(rest)?);
             return Ok(tree.sources.contains_key(&path).then(|| Source::locked(path, name, false)));

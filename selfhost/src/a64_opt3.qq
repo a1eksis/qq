@@ -266,39 +266,46 @@ try_emit_pair_mem(g *AGen, s, i, n uint) uint uses alloc mem:
      return cnt
  0
 
-/// Emits a 64B/iter NEON byte-equality counter prefix for `for k in lo..hi: if p[k] == K: cnt++`,
-/// leaving `0..63` tail bytes for the scalar `for` loop. Uses caller-saved `V0, V4..V7, V16..V19` only.
+// X9 points to the first unread byte. X10 holds at least 64 bytes on entry and 0..63 on exit.
+// Only X14..X16 are scratch. X11..X13 may contain live locals in leaf functions.
+pkg count_blocks(a *Asm, c byte_count.Count, dst, index uint) uses alloc:
+ if c.value != 0: a64_map.splat_imm(a, 0, c.value, 8)
+ a.align16(); outer = a.pos()
+ // Four byte accumulators can be combined without wrapping after at most 63 rounds.
+ a.lsr_imm(15, 10, 6); a.movz(14, 63, 0)
+ a.cmp_imm(15, 63); a.csel(15, 15, 14, CC_LS); a.mov_reg(16, 15)
+ for r in 4..8: a.movi_16b_0(r)
+ a.align16(); inner = a.pos()
+ a.ldp_q_post(16, 17, 9, 32); a.ldp_q_post(18, 19, 9, 32)
+ for v in 16..20:
+  if c.value == 0: a.cmeq_16b_0(v, v)
+  else: a.cmeq_16b(v, v, 0)
+ for r in 4..8: a.sub_16b(r, r, r+12)
+ a.subs_imm(16, 16, 1); a.b_cc(CC_NE, (inner as int) - (a.pos() as int))
+ a.add_16b(4, 4, 5); a.add_16b(6, 6, 7); a.add_16b(4, 4, 6)
+ a.uaddlv_16b(4, 4); a.umov_h0(14, 4)
+ if c.ne { a.add_lsl(dst, dst, 15, 6); a.sub(dst, dst, 14) }
+ else: a.add(dst, dst, 14)
+ if index != 0: a.add_lsl(index, index, 15, 6)
+ a.sub_lsl(10, 10, 15, 6); a.cmp_imm(10, 64)
+ a.b_cc(CC_HS, (outer as int) - (a.pos() as int))
+
+/// Count whole blocks of a pointer range. The ordinary loop consumes the remaining bytes.
 try_neon_count_byte(g *AGen, st Stmt, si tys.StmtInfo, eimm, er, eslot uint) uses alloc mem:
- if g.esp != 0 || g.esp_lim < 5 || st.d != 1: return
- sm = g.sm; klid = si.var_id; kr = g.loc_reg[klid]; if kr == 0: return
- bs = sm.ctx.stmts[sm.ctx.ids[st.c]]; if bs.kind != SK_IF: return
- d = sm.ctx.ifs[bs.a]; if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return
- ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; if ts.kind != SK_INCDEC || !ts.flag: return
- ct = sm.tys[sm.einfo[ts.a].ty]; if ct.kind != tys.K_INT || ct.a != 64: return
- cnt_r = pinned_of(g, ts.a); if cnt_r == 0 || sm.einfo[ts.a].r1 == klid: return
- ce = sm.ctx.exprs[d.cond]; if ce.kind != EK_BINARY || ce.a != BO_EQ: return
- ieid = NO; kval = 0x1000; kc = small_imm(sm, ce.c); kb = small_imm(sm, ce.b)
- if kc <= 255 { ieid = ce.b; kval = kc } elif kb <= 255 { ieid = ce.c; kval = kb } else: return
- ix = sm.ctx.exprs[ieid]; if ix.kind != EK_INDEX || ix.flag || a64_chk.idx_needs_chk(g, ieid, ix): return
- et = sm.tys[sm.einfo[ieid].ty]; if et.kind != tys.K_INT || et.flag || et.a != 8: return
- bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != tys.K_PTR || sm.vec_buf_elem(bt) != NO: return
- pr = pinned_of(g, ix.a); if pr == 0 || pr == cnt_r || sm.einfo[ix.a].r1 == klid: return
- be = sm.ctx.exprs[ix.b]; bei = sm.einfo[ix.b]
- if be.kind != EK_IDENT || bei.rk != tys.RK_LOCAL || bei.r1 != klid: return
+ if !g.release || g.is_raw || g.esp != 0 || g.esp_lim < 2 || st.d != 1: return
+ sm = g.sm; kr = g.loc_reg[si.var_id]; if kr == 0: return
+ c = byte_count.plan(sm, st, si) else return
+ dst = pinned_of(g, c.lhs)
+ if dst == 0 || dst == kr || dst == er || g.loc_nopin[sm.einfo[c.lhs].r1] != 0: return
+ ix = sm.ctx.exprs[c.item]
+ if ix.kind != EK_INDEX || ix.flag || a64_chk.idx_needs_chk(g, c.item, ix) || !bk_util.is_local(sm, ix.b, si.var_id): return
+ bt = sm.tys[sm.einfo[ix.a].ty]; if bt.kind != tys.K_PTR || bt.a != sm.einfo[c.item].ty: return
+ pr = pinned_of(g, ix.a); if pr == 0 || pr == dst || pr == kr: return
  if eimm <= 0xfff: g.a.movz(9, eimm, 0) elif er != 0: g.a.mov_reg(9, er) else: ld64_fp(g, 9, eslot)
- g.a.subs(10, 9, kr); j_sk0 = g.a.reserve(); g.a.cmp_imm(10, 64); j_sk1 = g.a.reserve(); g.a.add(11, pr, kr)
- if kval != 0 { g.a.movz(14, kval, 0); g.a.dup_16b(0, 14) }
- g.a.align16(); outer = g.a.pos(); g.a.lsr_imm(12, 10, 6)
- g.a.cmp_imm(12, 63); j_cap = g.a.reserve(); g.a.movz(12, 63, 0); g.a.patch_cc_here(j_cap, CC_LS); g.a.mov_reg(13, 12)
- g.a.movi_16b_0(4); g.a.movi_16b_0(5); g.a.movi_16b_0(6); g.a.movi_16b_0(7)
- g.a.align16(); inner = g.a.pos(); g.a.ldp_q_post(16, 17, 11, 32); g.a.ldp_q_post(18, 19, 11, 32)
- if kval == 0 { g.a.cmeq_16b_0(16, 16); g.a.cmeq_16b_0(17, 17); g.a.cmeq_16b_0(18, 18); g.a.cmeq_16b_0(19, 19) }
- else { g.a.cmeq_16b(16, 16, 0); g.a.cmeq_16b(17, 17, 0); g.a.cmeq_16b(18, 18, 0); g.a.cmeq_16b(19, 19, 0) }
- g.a.sub_16b(4, 4, 16); g.a.sub_16b(5, 5, 17); g.a.sub_16b(6, 6, 18); g.a.sub_16b(7, 7, 19)
- g.a.subs_imm(13, 13, 1); g.a.b_cc(CC_NE, (inner as int) - (g.a.pos() as int))
- g.a.add_16b(4, 4, 5); g.a.add_16b(6, 6, 7); g.a.add_16b(4, 4, 6); g.a.uaddlv_16b(4, 4); g.a.umov_h0(14, 4); g.a.add(cnt_r, cnt_r, 14)
- g.a.add_lsl(kr, kr, 12, 6); g.a.sub(10, 9, kr); g.a.cmp_imm(10, 64); g.a.b_cc(CC_HS, (outer as int) - (g.a.pos() as int))
- g.a.patch_cc_here(j_sk0, CC_LO); g.a.patch_cc_here(j_sk1, CC_LO)
+ g.a.subs(10, 9, kr); empty = g.a.reserve()
+ g.a.cmp_imm(10, 64); small = g.a.reserve(); g.a.add(9, pr, kr)
+ count_blocks(&g.a, c, dst, kr)
+ g.a.patch_cc_here(empty, CC_LO); g.a.patch_cc_here(small, CC_LO)
 
 /// Emits direct `[xSelf, #off]` store for `self.field = val` when `self` is pinned in `g.self_reg`.
 try_self_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:

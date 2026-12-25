@@ -160,9 +160,17 @@ _term(sm *Sema, id, iv, tmp, ty uint) bool:
 
 /// X9 and X10 hold the view pointer and count. Return the jump past the scalar loop.
 try_iter(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
- if !g.release || g.is_raw || g.esp != 0 || st.flag || st.b != NO || st.d == 0: return NO
+ if !g.release || g.is_raw || g.esp != 0 || st.flag || st.d == 0: return NO
  sm = g.sm; el = sm.tys[si.var_ty]
  if el.kind != K_INT || !(el.a in 8, 16, 32): return NO
+ if el.a == 8 && st.d == 1 && st.f == 0:
+  if c = byte_count.plan(sm, st, si):
+   dst = a64_reg.pinned_of(g, c.lhs)
+   if dst != 0 && g.loc_nopin[sm.einfo[c.lhs].r1] == 0:
+    g.a.cmp_imm(10, 64); small = g.a.reserve()
+    a64_opt3.count_blocks(&g.a, c, dst, 0)
+    return _tail(&g.a, small)
+ if st.b != NO: return NO
  if st.d == 1 && st.f == 0:
   head = sm.ctx.stmts[sm.ctx.ids[st.c]]
   if head.kind == SK_IF:
@@ -407,8 +415,11 @@ _try32(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
  _finish32(&g.a, &p, us)
  // Let the original scalar loop consume the remaining zero to three samples.
  g.a.and_imm(10, 10, 1, 0, 1)
- more = g.a.reserve(); done = g.a.reserve()
- g.a.patch_cbnz_here(more, 10); g.a.patch_cc_here(small, CC_LO)
+ _tail(&g.a, small)
+
+_tail(a *Asm, small uint) uint uses alloc:
+ more = a.reserve(); done = a.reserve()
+ a.patch_cbnz_here(more, 10); a.patch_cc_here(small, CC_LO)
  done
 
 _scan_load(a *Asm, ptr uint) uses alloc:

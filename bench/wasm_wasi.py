@@ -140,6 +140,18 @@ main() uses io:
             ("QQ_WASI_VALUE=value 雪", "QQ_WASI_EMPTY="),
             stdout="4\nalpha\n\n雪\npresent\nvalue 雪\npresent\n\nabsent\nabsent\nabsent\nabsent\nabsent\nabsent\n".encode())
 
+    # Copying 384 bytes per read would exceed the guest's 8 MiB memory limit.
+    repeat, _ = build(qq, root, "repeat", '''
+import std/os
+main() uses io:
+ first=os.env("QQ_WASI_REPEAT") ?? ""
+ assert(first.len==384)
+ for _..32768: assert((os.env("QQ_WASI_REPEAT") ?? "")==first)
+''', release)
+    result = run([wasmtime, "run", "-W", "max-memory-size=8388608",
+                  "--env", "QQ_WASI_REPEAT=" + "雪" * 128, str(repeat)])
+    assert result.returncode == 0 and not result.stdout and not result.stderr, result
+
     echo, _ = build(qq, root, "echo", '''
 import std/io
 main() uses io mem:

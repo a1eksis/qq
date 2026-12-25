@@ -21,7 +21,7 @@ pub(super) struct FnValues {
 }
 
 impl FnValues {
-    fn known_fn(&self, expr_res: &HashMap<ExprId, ExprRes>, fns: &[FnSig], callee: ExprId, nargs: usize) -> Option<FnId> {
+    fn known_fn<S: std::hash::BuildHasher>(&self, expr_res: &HashMap<ExprId, ExprRes, S>, fns: &[FnSig], callee: ExprId, nargs: usize) -> Option<FnId> {
         let target = self.target(callee)?;
         let &ExprRes::FnVal(f) = expr_res.get(&target)? else { return None };
         let sig = &fns[f.0 as usize];

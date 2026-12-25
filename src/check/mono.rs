@@ -267,6 +267,9 @@ impl Checker<'_> {
         if let Some(&fid) = self.mono_fns.get(&key) { return Some(fid); }
         if !self.check_mono_limit(&args, span, report) { return None; }
         let mangled = self.try_mangle(name, &args, span, report)?;
+        if super::mono_name::has_compact_fn_name_collision(&self.fns, tmpl_mod, None, None, &mangled) {
+            self.mono_error(span, report, "generic specialization name fingerprint collision"); return None;
+        }
         let subst = Self::make_subst(&tmpl.type_params, &args);
         let fid = FnId(self.fns.len() as u32);
         self.mono_fns.insert(key, fid);
@@ -297,6 +300,9 @@ impl Checker<'_> {
         if let Some(&fid) = self.mono_methods.get(&key) { return Some(fid); }
         if !self.check_mono_limit(&recv_args, span, report) || !self.check_mono_limit(&extra, span, report) { return None; }
         let mangled = if extra.is_empty() { method_name.to_string() } else { self.try_mangle(method_name, &extra, span, report)? };
+        if super::mono_name::has_compact_fn_name_collision(&self.fns, tmpl_mod, Some(sid), None, &mangled) {
+            self.mono_error(span, report, "generic specialization name fingerprint collision"); return None;
+        }
         let mut subst = Self::make_subst(&rparams, &recv_args);
         subst.extend(Self::make_subst(&tmpl.type_params, &extra));
         let fid = FnId(self.fns.len() as u32);
@@ -326,7 +332,7 @@ impl Checker<'_> {
         self.mono_error(span, report, "monomorphization depth limit exceeded");
     }
 
-    fn mono_error(&mut self, span: Span, report: bool, message: &str) {
+    pub(super) fn mono_error(&mut self, span: Span, report: bool, message: &str) {
         self.mono_limit_hit = true;
         if report && self.reported_gen_sigs.insert((usize::MAX, format!("m:{}:{}", span.file.0, span.start))) {
             self.diags.error("E020", span, message);

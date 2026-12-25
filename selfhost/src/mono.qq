@@ -56,6 +56,10 @@ _mono_key(sm *Sema,mi uint,base str,args const []uint) str uses alloc mem:
  data=if args.len==0: "" else: (args.ptr as const *byte)[..args.len*8] as str
  key_mi2(&sm.ctx.sp,mi,base,data)
 
+_fn_name_collision(sm const *Sema, mi, recv uint, name str) bool:
+ for f in sm.fns: if f.module==mi && f.recv==recv && f.name==name: return true
+ false
+
 check_priv(sm *Sema, fm uint, tm uint, nm str, fi uint, ln uint, col uint, rep bool) uses alloc mem io:
  if rep && imports.hidden(sm.ctx,fm,tm,nm):
   err_code(sm.ctx,"E113",fi,ln,col,imports.privacy_message(sm.ctx,tm,nm))
@@ -420,6 +424,9 @@ inst_fn(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi, ln, col uint, rep boo
  if !diag_hints.check_map_key(sm, tmi, nm, args[..], fi, ln, col, rep): return NO
  mnm = try_mangle(sm, nm, args[..], fi, ln, col, rep)
  if mnm.len == 0: return NO
+ if mono_name.is_compact_name(mnm) && _fn_name_collision(sm, tmi, NO, mnm):
+  emit_mono_limit(sm, fi, ln, col, rep, "generic specialization name fingerprint collision")
+  return NO
  ss = push_subst(sm, fd.tp_s, args[..])
  sm.mono_depth++
  fid = build_fn(sm, tmi, NO, mnm, dl.a, ss, fd.tp_n, true)
@@ -468,6 +475,9 @@ lookup_method(sm *Sema, sid uint, mname str, extra_in Vec<uint>, fi, ln, col uin
   return NO
  mnm = if is_empty: mname else: try_mangle(sm, mname, extra[..], fi, ln, col, rep)
  if !is_empty && mnm.len == 0: return NO
+ if mono_name.is_compact_name(mnm) && _fn_name_collision(sm, tmi, sid, mnm):
+  emit_mono_limit(sm, fi, ln, col, rep, "generic specialization name fingerprint collision")
+  return NO
  ts = fd.rtp_s; tn = fd.rtp_n
  if tn == 0 && is_m:
   di = if is_e: sm.enums[sid - RECV_ENUM].decl_idx else: sm.structs[sid].decl_idx

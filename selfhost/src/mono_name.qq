@@ -6,6 +6,10 @@ _push(out *str.Buf,s str):
  if s.len<=4096-out.len: out.push(s)
  else: for _ in 0..4097-out.len: out.push_byte('_')
 
+_push_u64(out *str.Buf,v uint):
+ tmp byte[20]
+ _push(out,str.fmt_u64(v,tmp[..]))
+
 _push_name(out *str.Buf,s str):
  if out.len>4096: return
  for b in s:
@@ -19,23 +23,23 @@ _mangle_ty(sm const *Sema,id uint,out *str.Buf):
   _push(out,match id { T_ERR:"err",T_VOID:"void",T_BOOL:"bool",T_U8:"u8",T_U16:"u16",T_U32:"u32",T_U64:"u64",T_I8:"i8",T_I16:"i16",T_I32:"i32",T_I64:"i64",T_F32:"f32",T_F64:"f64",T_STR:"str",_:"bytes" })
   return
  t=sm.tys[id]
- if t.kind==K_INT { out.push(if t.flag:"i" else:"u"); out.push_u64(t.a); return }
- if t.kind==K_FLOAT { out.push("f"); out.push_u64(t.a); return }
+ if t.kind==K_INT { _push(out,if t.flag:"i" else:"u"); _push_u64(out,t.a); return }
+ if t.kind==K_FLOAT { _push(out,"f"); _push_u64(out,t.a); return }
  if t.kind==K_PTR||t.kind==K_SLICE:
   _push(out,if t.kind==K_PTR: (if t.flag:"cptr_" else:"ptr_") else: (if t.flag:"cslice_" else:"slice_"))
   _mangle_ty(sm,t.a,out); return
- if t.kind==K_OPT { out.push("opt_"); _mangle_ty(sm,t.a,out); return }
- if t.kind==K_ARRAY { out.push("arr_"); out.push_u64(t.b); out.push_byte('_'); _mangle_ty(sm,t.a,out); return }
+ if t.kind==K_OPT { _push(out,"opt_"); _mangle_ty(sm,t.a,out); return }
+ if t.kind==K_ARRAY { _push(out,"arr_"); _push_u64(out,t.b); _push(out,"_"); _mangle_ty(sm,t.a,out); return }
  if t.kind==K_STRUCT { _push_name(out,sm.structs[t.a].name); return }
  if t.kind==K_ENUM { _push_name(out,sm.enums[t.a].name); return }
  if t.kind==K_IFACE { _push_name(out,sm.ifaces[t.a].name); return }
  if t.kind==K_FNPTR:
-  out.push("fn")
-  for i..t.b { out.push_byte('_'); _mangle_ty(sm,sm.tids[t.a+i],out) }
-  out.push_byte('_'); _mangle_ty(sm,t.c,out); return
+  _push(out,"fn")
+  for i..t.b { _push(out,"_"); _mangle_ty(sm,sm.tids[t.a+i],out) }
+  _push(out,"_"); _mangle_ty(sm,t.c,out); return
  if t.kind==K_CLOSURE:
-  out.push("cl"); out.push_u64(clos_eff(t)); out.push_byte('_')
-  for i..t.b { _mangle_ty(sm,sm.tids[t.a+i],out); out.push_byte('_') }
+  _push(out,"cl"); _push_u64(out,clos_eff(t)); _push(out,"_")
+  for i..t.b { _mangle_ty(sm,sm.tids[t.a+i],out); _push(out,"_") }
   _mangle_ty(sm,clos_ret(t),out)
 
 _hash_num(h *crypto.Sha256,v uint):

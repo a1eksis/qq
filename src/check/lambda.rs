@@ -414,6 +414,9 @@ impl Checker<'_> {
         if let Some(&fid) = self.mono_enum_methods.get(&key) { return Some(fid); }
         if !self.check_mono_limit(&rargs, span, report) || !self.check_mono_limit(&extra, span, report) { return None; }
         let mangled = if extra.is_empty() { name.to_string() } else { self.try_mangle(name, &extra, span, report)? };
+        if super::mono_name::has_compact_fn_name_collision(&self.fns, tmod, None, Some(eid), &mangled) {
+            self.mono_error(span, report, "generic specialization name fingerprint collision"); return None;
+        }
         let mut subst = Self::make_subst(&rparams, &rargs);
         subst.extend(Self::make_subst(&tmpl.type_params, &extra));
         let fid = FnId(self.fns.len() as u32);

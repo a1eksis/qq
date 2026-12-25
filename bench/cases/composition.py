@@ -4,6 +4,11 @@ import hashlib
 
 from . import ALL_RT_INTERP_PROFILES, Case
 from .destruction import _TRACE
+from .mono_names import (
+    _compact_enum_method_case,
+    _compact_fn_collision,
+    _compact_method_collision,
+)
 
 
 def _run(name, code):
@@ -257,6 +262,18 @@ bad(raw uint):
     Case("compose_long_nested_generic", "cap", "check", "pass", _long_nested_generic(4200), selfhost_strict=True),
     Case("compose_compact_name_collision", "cap", "check", "err:E020", _compact_name_collision(),
          must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
+    Case("compose_compact_fn_collision", "cap", "check", "err:E020", _compact_fn_collision(),
+         must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
+    Case("compose_compact_method_collision", "cap", "check", "err:E020", _compact_method_collision(),
+         must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
+    Case("compose_compact_enum_method_forward", "cap", "check", "err:E020",
+         _compact_enum_method_case(("short", "long")),
+         must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
+    Case("compose_compact_enum_method_reverse", "cap", "check", "err:E020",
+         _compact_enum_method_case(("long", "short")),
+         must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
+    Case("compose_compact_enum_method_reuse", "cap", "check", "pass",
+         _compact_enum_method_case(("long", "long")), selfhost_strict=True),
     _run("late_callback", """mut result=0
 struct Item: x uint
 struct Receipt<T>: val T

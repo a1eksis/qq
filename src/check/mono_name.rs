@@ -137,6 +137,18 @@ pub(super) fn is_compact_name(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
+pub(super) fn has_compact_fn_name_collision(
+    fns: &[super::FnSig],
+    module: usize,
+    recv: Option<crate::types::StructId>,
+    recv_enum: Option<crate::types::EnumId>,
+    name: &str,
+) -> bool {
+    is_compact_name(name)
+        && fns.iter().any(|f| f.module == module && f.recv == recv
+            && f.recv_enum == recv_enum && f.name == name)
+}
+
 fn compact_prefix(base: &str) -> String {
     let mut prefix = String::with_capacity(12);
     for (i, &b) in base.as_bytes().iter().take(12).enumerate() {

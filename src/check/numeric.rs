@@ -356,6 +356,16 @@ impl Checker<'_> {
     // Match the arithmetic precision of the checked expression at every node.
     pub(super) fn fold_float(&mut self, arena: &Arena, l: (ExprId, EvalRes), r: (ExprId, EvalRes),
                              op: BinOp, hint: Option<TyId>, report: bool) -> Option<EvalRes> {
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            let truthy = |(v, _, exact, _): EvalRes| match v {
+                ConstVal::Int(v) => Some(v != 0 || exact.is_some_and(|n| n.mag != 0 || n.ovf)),
+                ConstVal::Float(v) => Some(v != 0.0),
+                ConstVal::Str(_) => None,
+            };
+            let (a, b) = (truthy(l.1)?, truthy(r.1)?);
+            let value = if op == BinOp::LogAnd { a && b } else { a || b };
+            return Some((ConstVal::Int(i128::from(value)), self.types.bool_, None, false));
+        }
         let mut ty = None;
         for (_, (_, t, _, uf)) in [l, r] {
             if self.types.is_float(t) && !uf { ty = Some(ty.map_or(t, |prev| self.unify_ty(prev, t))); }

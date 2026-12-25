@@ -60,18 +60,65 @@ fn link_c(c_src: &str, link_path: &Path, opt: &str, link_args: &[String]) -> Res
 
 fn link_c_single(c_src: &str, link_path: &Path, opt: &str, link_args: &[String]) -> Result<(), String> {
     let opt_flag = format!("-O{opt}");
+    let link_str = link_path.to_str().ok_or_else(|| format!("non-UTF-8 stage path: {}", link_path.display()))?;
+    let args = single_link_args(&opt_flag, link_str, link_args);
+    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes())?;
+    if ok { Ok(()) } else { Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))) }
+}
+
+fn single_link_args<'a>(opt_flag: &'a str, link_str: &'a str, link_args: &'a [String]) -> Vec<&'a str> {
     let mut args = vec![
-        "-std=c11", &opt_flag, "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unused-label",
+        "-std=c11", opt_flag, "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unused-label",
         "-Wno-unused-variable", "-Wno-unused-function", "-Wno-incompatible-pointer-types",
     ];
     #[cfg(target_os = "linux")] args.push("-pthread");
     #[cfg(target_os = "macos")] args.push("-Wl,-reproducible");
-    let link_str = link_path.to_str().ok_or_else(|| format!("non-UTF-8 stage path: {}", link_path.display()))?;
     args.extend(["-x", "c", "-", "-o", link_str]);
-    args.extend(link_args.iter().map(String::as_str));
+    let mut reset_language = false;
+    let mut takes_path = false;
+    for arg in link_args {
+        let arg = arg.as_str();
+        if takes_path {
+            args.push(arg);
+            takes_path = false;
+            continue;
+        }
+        if matches!(arg, "-I" | "-L" | "-l" | "-F" | "-isystem" | "-include") {
+            args.push(arg);
+            takes_path = true;
+            continue;
+        }
+        // Clang's stdin language override otherwise makes object files look like C source.
+        if !reset_language && is_object_input(arg) {
+            args.extend(["-x", "none"]);
+            reset_language = true;
+        }
+        args.push(arg);
+    }
     #[cfg(target_os = "linux")] args.push("-lm");
-    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes())?;
-    if ok { Ok(()) } else { Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))) }
+    args
+}
+
+fn is_object_input(path: &str) -> bool {
+    if path.starts_with('-') {
+        return false;
+    }
+    let p = Path::new(path);
+    let ext = p.extension().and_then(|ext| ext.to_str());
+    if ext.is_some_and(|ext| {
+        ["o", "obj", "a", "lib", "so", "dylib", "dll", "tbd", "bc", "lo"]
+            .iter().any(|known| ext.eq_ignore_ascii_case(known))
+    }) {
+        return true;
+    }
+    p.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        name.rfind(".so.").is_some_and(|at| {
+            let version = &name[at + 4..];
+            !version.is_empty() && version.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+    })
 }
 
 fn is_qq_fn_line(line: &str, is_def: bool) -> bool {
@@ -337,4 +384,66 @@ fn test_split_c_source_handles_rodata_and_inline_modes() {
     assert!(s2.hdr.contains("extern uint64_t qq_cbfn1(void);\n"));
     assert!(s2.hdr.contains("static inline uint64_t qq_f0(void){"));
     assert!(s2.hdr.contains("extern uint64_t qq_f1(void);\n"));
+}
+
+#[test]
+fn test_single_c_link_resets_language_before_object_inputs() {
+    let bin = reserve_temp(&std::env::temp_dir()).expect("reserve stage");
+    let object = bin.path.parent().expect("stage directory").join("dep.o");
+    let object_str = object.to_str().expect("UTF-8 object path");
+    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin(
+        "clang",
+        &["-std=c11", "-Werror", "-x", "c", "-", "-c", "-o", object_str],
+        b"int qq_obj(void) { return 42; }\n",
+    )
+    .expect("start clang");
+    assert!(ok, "clang object compile failed: {}", String::from_utf8_lossy(&stderr));
+
+    let link_args = [object_str.to_owned()];
+    let args = single_link_args("-O0", bin.path.to_str().unwrap(), &link_args);
+    assert!(args.windows(2).any(|pair| pair == ["-x", "none"]));
+    let mut strict_args = vec!["-Werror"];
+    strict_args.extend(args);
+    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin(
+        "clang",
+        &strict_args,
+        b"int qq_obj(void); int main(void) { return qq_obj() == 42 ? 0 : 1; }\n",
+    )
+    .expect("start clang");
+    assert!(ok, "object link failed: {}", String::from_utf8_lossy(&stderr));
+    assert!(std::process::Command::new(&bin.path).status().unwrap().success());
+}
+
+#[test]
+fn test_single_c_link_leaves_language_default_for_flags_only() {
+    let bin = reserve_temp(&std::env::temp_dir()).expect("reserve stage");
+    let cases = [
+        Vec::new(),
+        vec!["-L.".to_owned()],
+        vec!["-L./search.a".to_owned()],
+        vec!["-I".to_owned(), "include.o".to_owned()],
+    ];
+    for link_args in cases {
+        let args = single_link_args("-O0", bin.path.to_str().unwrap(), &link_args);
+        assert!(!args.windows(2).any(|pair| pair == ["-x", "none"]));
+        let mut strict_args = vec!["-Werror"];
+        strict_args.extend(args);
+        let (ok, _, stderr) = crate::backend::run_cmd_with_stdin(
+            "clang",
+            &strict_args,
+            b"int main(void) { return 0; }\n",
+        )
+        .expect("start clang");
+        assert!(ok, "flags-only link failed: {}", String::from_utf8_lossy(&stderr));
+    }
+}
+
+#[test]
+fn test_is_object_input_covers_common_linker_suffixes() {
+    for path in ["dep.o", "dep.OBJ", "lib.a", "lib.lib", "lib.so", "lib.dylib", "lib.dll", "lib.tbd", "lib.so.1.2"] {
+        assert!(is_object_input(path), "missed linker input {path}");
+    }
+    for path in ["source.c", "include", "-L/usr/lib", "-L./search.a", "-lfoo.a", "-lm"] {
+        assert!(!is_object_input(path), "treated option or C source as object {path}");
+    }
 }

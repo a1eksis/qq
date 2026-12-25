@@ -83,3 +83,23 @@ test "Uploads wait for both connection and stream credit in either order":
    assert(ack.ftype==h2.FT_SETTINGS&&ack.flags==h2.FL_ACK)
   data=h2.read_frame_deadline(&srv,16384,dl)?
   assert(data.ftype==h2.FT_DATA&&data.sid==3&&data.payload=="0123456789"&&data.flags==h2.FL_END_STREAM)
+
+test "A reset cancels one response while retaining HPACK state and connection credit":
+ cfg=h2.default_config(); dl=net.deadline_after(2000)?
+ cli,srv=_capacity_pair(&cfg,"",dl)?
+ get=h2.request("GET","one.test","http","/")
+ // Insert x=v, receive two bytes plus padding, then cancel before END_STREAM.
+ h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,3,"\x88\x40\x01x\x01v",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_PADDED,3,"\x01ab\x00",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_RST,0,3,"\x00\x00\x00\x08",dl)?
+ canceled=false
+ _=cli.send_timeout(&cfg,&get,2,net.deadline_remaining(dl)) !badh2 { canceled=true; h2.H2Resp{} }
+ assert(canceled&&!cli.dead&&!cli.c.nonblock)
+ h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,5,"\x88\xbe",dl)?
+ next=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl))?
+ assert(next.status==200&&(next.header("x")??"")=="v")
+ h=h2.read_frame_deadline(&srv,16384,dl)?
+ credit=h2.read_frame_deadline(&srv,16384,dl)?
+ last=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(h.ftype==h2.FT_HEADERS&&h.sid==3&&last.ftype==h2.FT_HEADERS&&last.sid==5)
+ assert(credit.ftype==h2.FT_WINUPD&&credit.sid==0&&credit.payload=="\x00\x00\x00\x04")

@@ -199,7 +199,7 @@ _restore_blocking(c *net.TcpStream,restore bool) uses io net:
 /// Sends an HTTP/2 request on a new odd stream ID and collects headers + body.
 H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses alloc io net: send_timeout(cfg,r,max_body,net.DEFAULT_IO_TIMEOUT_MS)?
 /// Bounds the entire request, including every frame, payload chunk, and control-frame ACK.
-/// Timeout closes the stream and leaves the connection unusable.
+/// A timeout leaves the connection unusable. A peer reset returns `badh2` for that request. Check `dead` before sending again.
 H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!net|badh2|limit uses alloc io net:
  dl=net.deadline_after(timeout_ms)?
  if dead||(next_sid as uint)>0x7fff_fffd||!_valid_req(r): fail badh2
@@ -243,8 +243,8 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
  resp=H2Resp{}; hblk=str.buf_new()
  in_hdr=false; hdr_es=false; got_end=false; got_hdr=false; has_cl=false; cl_val=0; interim=0; cont_n=0
  // Process any ready SETTINGS and WINDOW_UPDATE frames before sending request DATA.
- drain=r.body.len>0
- while true:
+ drain=r.body.len>0; reset=false
+ while !reset:
   if bo<r.body.len&&(!drain||got_end||!c.poll_read(0)):
    drain=false
    _send_body_chunks(&c,sid,r.body,&bo,peer_max_frame as uint,&conn_win,&stream_win,dl)?
@@ -265,15 +265,16 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
    got_end=(f.flags&FL_END_STREAM)!=0
   elif f.ftype in FT_HEADERS,FT_CONT:
    _proc_hdr(sid,max_hl,&f,&hblk,&in_hdr,&hdr_es,&got_end,&got_hdr,&has_cl,&cl_val,&interim,&cont_n,&resp)?
-  else: _control(sid,&conn_win,&stream_win,&f,&got_goaway,dl)?
-  if credit>0&&(got_end||credit>=batch) { _send_winupd(&c,sid,credit,got_end,dl)?; credit=0 }
- got_hdr else badh2
- if has_cl&&r.method!="HEAD"&&resp.status!=304&&resp.body.len!=cl_val: fail badh2
- // Cancel the unfinished upload before reusing its concurrency slot (RFC 9113 §§5.1, 8.1).
- if bo<r.body.len: write_frame_deadline(&c,FT_RST,0,sid,"\x00\x00\x00\x08",dl)?
+  else { _control(sid,&conn_win,&stream_win,&f,&got_goaway,dl)?; reset=f.ftype==FT_RST&&f.sid==sid }
+  if credit>0&&(got_end||reset||credit>=batch) { _send_winupd(&c,sid,credit,got_end||reset,dl)?; credit=0 }
+ if !reset:
+  got_hdr else badh2
+  if has_cl&&r.method!="HEAD"&&resp.status!=304&&resp.body.len!=cl_val: fail badh2
+  // Cancel the unfinished upload before reusing its concurrency slot (RFC 9113 §§5.1, 8.1).
+  if bo<r.body.len: write_frame_deadline(&c,FT_RST,0,sid,"\x00\x00\x00\x08",dl)?
  if restore: c.set_nonblock(false)?
  peer_conn_win=if conn_win>0: conn_win as word else: 0; dead=got_goaway
- resp
+ if reset: fail badh2 else: resp
 
 H2Conn._next_frame(n *uint,dl uint) Frame!net|badh2|limit uses alloc io net:
  *n<2048 else limit; *n+=1
@@ -312,8 +313,7 @@ H2Conn._control(sid word,conn_win,stream_win *int,f *Frame,got_goaway *bool,dl u
  elif f.ftype==FT_GOAWAY:
   sid!=0&&f.sid==0&&ps.len>=8&&(read_u32_be(ps,0)&_MAX_WIN)>=(sid as uint) else badh2
   *got_goaway=true
- elif f.ftype==FT_RST:
-  f.sid!=0&&ps.len==4&&f.sid!=sid&&f.sid<next_sid&&(f.sid&1)!=0 else badh2
+ elif f.ftype==FT_RST { ps.len==4&&f.sid<next_sid&&(f.sid&1)!=0 else badh2 }
 
 H2Conn._proc_hdr(sid word,max_hl uint,f *Frame,hblk *str.Buf,in_hdr,hdr_es,got_end,got_hdr,has_cl *bool,cl_val,interim,cont_n *uint,resp *H2Resp)!badh2|limit uses alloc:
  ps=f.payload.as_str()

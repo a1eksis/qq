@@ -21,6 +21,109 @@ f() uses alloc:
  s=b.as_str()
  """
 
+_VIEW_RETENTION = """import std/str
+mut trace=0
+struct Text: data str.Buf
+Text.close() uses alloc state { trace+=1; data.close() }
+Text.view() str: data.as_str()
+Text.forward() str: view()
+Text.alias() str:
+ v=data.as_str()
+ v
+Text.branch(ok bool) str:
+ v="z"
+ if ok: v=data.as_str()
+ v
+make_text() Text uses alloc: Text{str.repeat("abc",64)}
+main() uses alloc state:
+ total=0
+ for ch in make_text().forward(): { assert(trace==0); total+=1 }
+ assert(trace==1)
+ assert(total==192)
+ total=0
+ for ch in make_text().alias(): { assert(trace==1); total+=ch }
+ assert(trace==2)
+ assert(total==18816)
+ total=0
+ for ch in make_text().branch(true): { assert(trace==2); total+=ch }
+ assert(trace==3)
+ assert(total==18816)
+"""
+
+_FALLIBLE_VIEW = """import std/str
+mut trace=0
+struct Text: data str.Buf
+Text.close() uses alloc state { trace+=1; data.close() }
+Text.maybe_view(ok bool) str!bad uses alloc:
+ ok else fail bad
+ data.as_str()
+make_text() Text uses alloc: Text{str.repeat("abc",64)}
+visit(ok bool) uint!bad uses alloc state:
+ total=0
+ for ch in make_text().maybe_view(ok)?:
+  assert(trace==0)
+  total+=ch
+ total
+main() uses alloc state:
+ total=visit(true) !bad: assert(false)
+ assert(total==18816 && trace==1)
+ trace=0
+ visit(false) !bad: assert(trace==1)
+ assert(trace==1)
+"""
+
+_VIEW_SCOPE_EDGES = """import std/str
+mut trace=0
+struct Text: data str.Buf
+Text.close() uses alloc state { trace+=1; data.close() }
+Text.while_ret() str:
+ i=0
+ while i<1:
+  i+=1
+  return data.as_str()
+ "z"
+Text.trusted() str:
+ trust:
+  v=data.as_str()
+  return v
+ "z"
+Text.deep(ok bool) str:
+ v=data.as_str()
+ if ok:
+  if ok: return v
+ "z"
+make_text() Text uses alloc: Text{str.repeat("abc",64)}
+main() uses alloc state:
+ total=0
+ for ch in make_text().while_ret(): { assert(trace==0); total+=ch }
+ assert(total==18816 && trace==1)
+ trace=0; total=0
+ for ch in make_text().trusted(): { assert(trace==0); total+=ch }
+ assert(total==18816 && trace==1)
+ trace=0; total=0
+ for ch in make_text().deep(true): { assert(trace==0); total+=ch }
+ assert(total==18816 && trace==1)
+"""
+
+_VIEW_NON_TAIL = """import std/str
+struct Text: data str.Buf
+Text.close() uses alloc { data.close() }
+Text.non_tail_if() str:
+ if true { data.as_str() }
+ "z"
+Text.non_tail_match(ok bool) str:
+ match ok { true: data.as_str(), false: "z" }
+ "z"
+Text.non_tail_trust() str:
+ trust { data.as_str() }
+ "z"
+make_text() Text uses alloc: Text{str.repeat("abc",64)}
+main() uses alloc:
+ for _ in make_text().non_tail_if(): break
+ for _ in make_text().non_tail_match(true): break
+ for _ in make_text().non_tail_trust(): break
+"""
+
 CASES = [
     _check("index", 'f(a []byte): _=a["x"]', "err:E116"),
     _check("checked_index", "f(a []byte): _=a?[1.25]", "err:E116"),
@@ -252,6 +355,16 @@ main() uses alloc state:
   total+=ch
  assert(total==18816 && trace==1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_view_receiver_cleanup", "temporal", "run", "pass", _VIEW_RETENTION,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_view_receiver_no_warning", "temporal", "check", "pass", _VIEW_RETENTION,
+         check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    Case("iteration_view_fallible_receiver", "temporal", "run", "pass", _FALLIBLE_VIEW,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_view_scope_edges", "temporal", "run", "pass", _VIEW_SCOPE_EDGES,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_view_non_tail_control", "temporal", "check", "warn:E131", _VIEW_NON_TAIL,
+         check_flags=("--warn-leaks",), selfhost_strict=True),
     Case("iteration_once", "temporal", "run", "pass", _TRACE + """accept(x Leaf) bool uses state: x.n==1
 f(n uint) uses state:
  a=Leaf{n}

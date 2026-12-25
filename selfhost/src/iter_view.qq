@@ -1,0 +1,151 @@
+/// Tracks whether a method result can retain a view into its receiver.
+import ast.*; import pool.*; import safety_state.*; import tys.*; import view_coerce
+import std/vec
+
+/// Resolves local aliases by scanning their lexical assignments in order.
+_local_view(sm *Sema,start,n,upto,lid uint,seen *Vec<uint>,pstart,pn,plimit,ppstart,ppn,pplimit,depth uint) bool uses alloc mem:
+ if depth>64: return false
+ value=false
+ if pn!=NO: value=_local_view(sm,pstart,pn,plimit,lid,seen,ppstart,ppn,pplimit,NO,NO,0,depth+1)
+ for i..upto:
+  sid=sm.ctx.ids[start+i]; st=sm.ctx.stmts[sid]
+  if st.kind in SK_DECL,SK_USE && sm.sinfo[sid].var_id==lid:
+   expr=if st.kind==SK_USE: st.a else: st.b
+   value=expr!=NO && _self_view_expr(sm,expr,seen,start,n,i,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+  elif st.kind==SK_ASSIGN && sm.ctx.exprs[st.a].kind==EK_IDENT && sm.einfo[st.a].rk==RK_LOCAL && sm.einfo[st.a].r1==lid:
+   value=_self_view_expr(sm,st.c,seen,start,n,i,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+  elif st.kind==SK_IF:
+   d=sm.ctx.ifs[st.a]
+   branch=_local_view(sm,d.th_s,d.th_n,d.th_n,lid,seen,start,n,i,pstart,pn,plimit,depth+1)
+   other=_local_view(sm,d.eb_s,d.eb_n,d.eb_n,lid,seen,start,n,i,pstart,pn,plimit,depth+1)
+   branch=branch||other
+   for j..d.el_n:
+    item=sm.ctx.elifs[d.el_s+j]
+    hit=_local_view(sm,item.b_s,item.b_n,item.b_n,lid,seen,start,n,i,pstart,pn,plimit,depth+1)
+    branch=branch||hit
+   value=branch
+  elif st.kind==SK_MATCH:
+   branch=false
+   for j..st.c:
+    arm=sm.ctx.arms[st.b+j]
+    hit=_local_view(sm,arm.b_s,arm.b_n,arm.b_n,lid,seen,start,n,i,pstart,pn,plimit,depth+1)
+    branch=branch||hit
+   value=branch
+  elif st.kind==SK_WHILE:
+   hit=_local_view(sm,st.b,st.c,st.c,lid,seen,start,n,i,pstart,pn,plimit,depth+1)
+   value=value||hit
+  elif st.kind in SK_FOR_RANGE,SK_FOR_ITER:
+   hit=_local_view(sm,st.c,st.d,st.d,lid,seen,start,n,i,pstart,pn,plimit,depth+1)
+   value=value||hit
+  elif st.kind in SK_TRUST,SK_DEFER:
+   hit=_local_view(sm,st.a,st.b,st.b,lid,seen,start,n,i,pstart,pn,plimit,depth+1)
+   value=value||hit
+ value
+
+_self_view_place(sm *Sema,id uint,seen *Vec<uint>,start,n,upto uint,pstart,pn,plimit,ppstart,ppn,pplimit,depth uint) bool uses alloc mem:
+ if depth>64: return false
+ ei=sm.einfo[id]
+ if ei.rk in RK_SELF,RK_SELF_FIELD: return true
+ ex=sm.ctx.exprs[id]
+ if ex.kind==EK_IDENT:
+  if ex.s=="self": return true
+  return ei.rk==RK_LOCAL && _local_view(sm,start,n,upto,ei.r1,seen,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ if ex.kind==EK_FIELD || ex.kind==EK_INDEX || ex.kind==EK_SLICE: return _self_view_place(sm,ex.a,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ if ex.kind==EK_CAST: return _self_view_place(sm,ex.b,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ if ex.kind==EK_TRY: return _self_view_place(sm,ex.a,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ false
+
+_self_view_expr(sm *Sema,id uint,seen *Vec<uint>,start,n,upto uint,pstart,pn,plimit,ppstart,ppn,pplimit,depth uint) bool uses alloc mem:
+ if depth>64: return false
+ recv=view_coerce.view_getter(sm,id)
+ if recv!=NO: return _self_view_place(sm,recv,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ ex=sm.ctx.exprs[id]
+ if ex.kind==EK_IDENT:
+  return sm.einfo[id].rk==RK_LOCAL && _local_view(sm,start,n,upto,sm.einfo[id].r1,seen,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ if ex.kind==EK_CALL:
+  ei=sm.einfo[ex.a]; callee=sm.ctx.exprs[ex.a]
+  recv=if ei.rk==RK_METHOD && callee.kind==EK_FIELD: callee.a else: NO
+  if recv!=NO && _self_view_place(sm,recv,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1):
+   return method_returns_self_view(sm,ei.r1,seen)
+  if ei.rk==RK_METHOD && ei.r2==1:
+   return method_returns_self_view(sm,ei.r1,seen)
+  if ei.rk==RK_FN && ei.r1<sm.fns.len && sm.fns[ei.r1].recv!=NO:
+   return method_returns_self_view(sm,ei.r1,seen)
+  return false
+ if ex.kind==EK_SLICE:
+  bt=sm.einfo[ex.a].ty
+  return bt!=NO && sm.tys[bt].kind==K_ARRAY && _self_view_place(sm,ex.a,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ if ex.kind==EK_CAST: return _self_view_expr(sm,ex.b,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ if ex.kind==EK_TRY: return _self_view_expr(sm,ex.a,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1)
+ if ex.kind==EK_TRUST:
+  return _self_view_block(sm,ex.a,ex.b,seen,start,n,upto,pstart,pn,plimit,true,depth+1)
+ if ex.kind==EK_IF:
+  d=sm.ctx.ifs[ex.a]
+  th=_self_view_block(sm,d.th_s,d.th_n,seen,start,n,upto,pstart,pn,plimit,true,depth+1)
+  el=_self_view_block(sm,d.eb_s,d.eb_n,seen,start,n,upto,pstart,pn,plimit,true,depth+1)
+  found=th||el
+  for i..d.el_n:
+   item=sm.ctx.elifs[d.el_s+i]
+   branch=_self_view_block(sm,item.b_s,item.b_n,seen,start,n,upto,pstart,pn,plimit,true,depth+1)
+   found=found||branch
+  return found
+ if ex.kind==EK_MATCH:
+  for i..ex.c:
+   arm=sm.ctx.arms[ex.b+i]
+   if _self_view_block(sm,arm.b_s,arm.b_n,seen,start,n,upto,pstart,pn,plimit,true,depth+1): return true
+  return false
+ if ex.kind==EK_CATCH:
+  if _self_view_expr(sm,ex.a,seen,start,n,upto,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1): return true
+  for i..ex.c:
+   arm=sm.ctx.carms[ex.b+i]
+   if _self_view_block(sm,arm.b_s,arm.b_n,seen,start,n,upto,pstart,pn,plimit,true,depth+1): return true
+  return false
+ false
+
+_self_view_block(sm *Sema,start,n uint,seen *Vec<uint>,pstart,pn,plimit,ppstart,ppn,pplimit uint,tail bool,depth uint) bool uses alloc mem:
+ if depth>64: return false
+ for i..n:
+  st=sm.ctx.stmts[sm.ctx.ids[start+i]]
+  stmt_tail=tail && i+1==n
+  if st.kind==SK_RETURN && st.a!=NO && _self_view_expr(sm,st.a,seen,start,n,i,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1): return true
+  if st.kind==SK_GUARD && st.b==GK_RETURN && st.c!=NO && _self_view_expr(sm,st.c,seen,start,n,i,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1): return true
+  if st.kind in SK_RETURN,SK_FAIL,SK_BREAK,SK_CONT: return false
+  if st.kind==SK_IF:
+   d=sm.ctx.ifs[st.a]
+   found=_self_view_block(sm,d.th_s,d.th_n,seen,start,n,i,pstart,pn,plimit,stmt_tail,depth+1)
+   found=found||_self_view_block(sm,d.eb_s,d.eb_n,seen,start,n,i,pstart,pn,plimit,stmt_tail,depth+1)
+   for j..d.el_n:
+    item=sm.ctx.elifs[d.el_s+j]
+    found=found||_self_view_block(sm,item.b_s,item.b_n,seen,start,n,i,pstart,pn,plimit,stmt_tail,depth+1)
+   if found: return true
+  elif st.kind==SK_MATCH:
+   for j..st.c:
+    arm=sm.ctx.arms[st.b+j]
+    if _self_view_block(sm,arm.b_s,arm.b_n,seen,start,n,i,pstart,pn,plimit,stmt_tail,depth+1): return true
+  elif st.kind==SK_TRUST:
+   if _self_view_block(sm,st.a,st.b,seen,start,n,i,pstart,pn,plimit,stmt_tail,depth+1): return true
+  elif st.kind==SK_WHILE:
+   if _self_view_block(sm,st.b,st.c,seen,start,n,i,pstart,pn,plimit,false,depth+1): return true
+  elif st.kind in SK_FOR_RANGE,SK_FOR_ITER:
+   if _self_view_block(sm,st.c,st.d,seen,start,n,i,pstart,pn,plimit,false,depth+1): return true
+  elif st.kind==SK_DEFER:
+   if _self_view_block(sm,st.a,st.b,seen,start,n,i,pstart,pn,plimit,false,depth+1): return true
+  elif st.kind==SK_EXPR && stmt_tail && _self_view_expr(sm,st.a,seen,start,n,i,pstart,pn,plimit,ppstart,ppn,pplimit,depth+1): return true
+ false
+
+method_returns_self_view(sm *Sema,fid uint,seen *Vec<uint>) bool uses alloc mem:
+ if fid>=sm.fns.len: return false
+ for i..seen.len: if seen[i]==fid: return false
+ f=sm.fns[fid]
+ if f.recv==NO || !sm.is_slice_like(sm.unwrap_opt(f.ret)): return false
+ seen.push(fid)
+ found=_self_view_block(sm,f.body_s,f.body_n,seen,NO,NO,0,NO,NO,0,true,0)
+ seen.len--
+ found
+
+method_returns_optional_self_view(sm *Sema,fid uint,seen *Vec<uint>) bool uses alloc mem:
+ if fid>=sm.fns.len: return false
+ f=sm.fns[fid]
+ if f.recv==NO: return false
+ optional_view=sm.is_opt(f.ret) && sm.is_slice_like(sm.unwrap_opt(f.ret))
+ (optional_view || f.fallible && sm.is_slice_like(f.ret)) && method_returns_self_view(sm,fid,seen)

@@ -201,6 +201,16 @@ impl Checker<'_> {
                     if custom_view && (bt == NO_TY || !self.has_close(bt)) { return false; }
                     (*callee, *base)
                 }
+                Expr::Try(inner) if self.types.is_slice_like(ty) => {
+                    let Expr::Call { callee, .. } = a.get_expr(*inner).0 else { return false };
+                    let Some(ExprRes::MethodCall { func, .. }) = self.expr_res.get(inner) else { return false };
+                    let func = *func;
+                    let Expr::Field { base, .. } = a.get_expr(*callee).0 else { return false };
+                    let bt = self.expr_ty[base.0 as usize];
+                    if bt == NO_TY || !self.has_close(bt)
+                        || !iter_view::method_returns_optional_self_view(self, a, func, &mut Vec::new()) { return false; }
+                    (*callee, *base)
+                }
                 expr => {
                     if let Some(rhs) = named_fallback(self, a, expr) && self.has_close(ty) {
                         let field = parent.filter(|p| matches!(self.expr_res.get(p), Some(ExprRes::FieldAccess(..))));

@@ -1,6 +1,6 @@
 /// Structural `for x in iter:` / `for x in c:` and `Vec<T>` literal desugaring.
 
-import ast.*; import pool.*; import tys.*
+import ast.*; import pool.*; import tys.*; import iter_view
 
 _IT_NONE = 0
 _IT_PENDING = 1
@@ -213,75 +213,6 @@ _bind_fallback(ctx *Ctx, source _Owner, name str) uses alloc:
  ctx.save_expr(site)
  ctx.exprs[site]=Expr{kind=EK_IF file=fi line=ln =col a=iff}
 
-_self_view_place(sm *Sema,id uint) bool:
- ei=sm.einfo[id]
- if ei.rk in RK_SELF,RK_SELF_FIELD: return true
- ex=sm.ctx.exprs[id]
- if ex.kind in EK_FIELD,EK_INDEX,EK_SLICE: return _self_view_place(sm,ex.a)
- if ex.kind==EK_CAST: return _self_view_place(sm,ex.b)
- if ex.kind==EK_TRY: return _self_view_place(sm,ex.a)
- false
-
-_self_view_expr(sm *Sema,id uint) bool:
- recv=view_coerce.view_getter(sm,id)
- if recv!=NO: return _self_view_place(sm,recv)
- ex=sm.ctx.exprs[id]
- // Delegated helper calls remain unresolved here. Direct receiver-backed
- // getters are handled by view_coerce.view_getter above.
- if ex.kind==EK_SLICE:
-  bt=sm.einfo[ex.a].ty
-  return bt!=NO && sm.tys[bt].kind==K_ARRAY && _self_view_place(sm,ex.a)
- if ex.kind==EK_CAST: return _self_view_expr(sm,ex.b)
- if ex.kind==EK_TRY: return _self_view_expr(sm,ex.a)
- if ex.kind==EK_TRUST: return _self_view_block(sm,ex.a,ex.b)
- if ex.kind==EK_IF:
-  d=sm.ctx.ifs[ex.a]
-  if _self_view_block(sm,d.th_s,d.th_n) || _self_view_block(sm,d.eb_s,d.eb_n): return true
-  for i..d.el_n:
-   el=sm.ctx.elifs[d.el_s+i]
-   if _self_view_block(sm,el.b_s,el.b_n): return true
-  return false
- if ex.kind==EK_MATCH:
-  for i..ex.c:
-   arm=sm.ctx.arms[ex.b+i]
-   if _self_view_block(sm,arm.b_s,arm.b_n): return true
-  return false
- if ex.kind==EK_CATCH:
-  if _self_view_expr(sm,ex.a): return true
-  for i..ex.c:
-   arm=sm.ctx.carms[ex.b+i]
-   if _self_view_block(sm,arm.b_s,arm.b_n): return true
-  return false
- false
-
-_self_view_block(sm *Sema,start,n uint) bool:
- for i..n:
-  st=sm.ctx.stmts[sm.ctx.ids[start+i]]
-  if st.kind==SK_RETURN && st.a!=NO && _self_view_expr(sm,st.a): return true
-  if st.kind==SK_GUARD && st.b==GK_RETURN && st.c!=NO && _self_view_expr(sm,st.c): return true
-  if st.kind==SK_IF:
-   d=sm.ctx.ifs[st.a]
-   if _self_view_block(sm,d.th_s,d.th_n) || _self_view_block(sm,d.eb_s,d.eb_n): return true
-   for j..d.el_n:
-    el=sm.ctx.elifs[d.el_s+j]
-    if _self_view_block(sm,el.b_s,el.b_n): return true
-  elif st.kind==SK_MATCH:
-   for j..st.c:
-    arm=sm.ctx.arms[st.b+j]
-    if _self_view_block(sm,arm.b_s,arm.b_n): return true
-  elif st.kind==SK_WHILE:
-   if _self_view_block(sm,st.b,st.c): return true
-  elif st.kind in SK_FOR_RANGE,SK_FOR_ITER:
-   if _self_view_block(sm,st.c,st.d): return true
-  elif st.kind in SK_TRUST,SK_DEFER:
-   if _self_view_block(sm,st.a,st.b): return true
-  elif st.kind==SK_EXPR && i==n-1 && _self_view_expr(sm,st.a): return true
- false
-
-_method_returns_self_view(sm *Sema,fid uint) bool:
- f=sm.fns[fid]
- f.recv!=NO && sm.is_slice_like(f.ret) && _self_view_block(sm,f.body_s,f.body_n)
-
 _arm_source(fc *chk.FnCtx, start,n uint, out *Vec<_Owner>) bool uses alloc mem io:
  if n==0: return false
  ctx=fc.sm.ctx; tail=ctx.ids[start+n-1]; st=ctx.stmts[tail]
@@ -300,13 +231,22 @@ _iter_sources(fc *chk.FnCtx, id,arm uint, out *Vec<_Owner>) bool uses alloc mem 
   if k==EK_CALL && sm.is_slice_like(ty) && sm.einfo[ex.a].rk==RK_METHOD:
    field=ctx.exprs[ex.a]
    if field.kind!=EK_FIELD: return false
-   recv_ty=sm.einfo[field.a].ty
-   fid=sm.einfo[ex.a].r1
-   custom_view=fid<sm.fns.len && _method_returns_self_view(sm,fid)
+   recv_ty=sm.einfo[field.a].ty; fid=sm.einfo[ex.a].r1
+   seen=vec.new<uint>()
+   custom_view=fid<sm.fns.len && iter_view.method_returns_self_view(sm,fid,&seen)
    if custom_view && recv_ty!=NO && drop_plan.has_close(fc,recv_ty):
     parent=ex.a; id=field.a; continue
    if !custom_view && (ex.ival!=0 || !(field.s in "as_str","as_slice") || sm.vec_buf_elem(recv_ty)==NO): return false
    parent=ex.a; id=field.a; continue
+  if k==EK_TRY && sm.is_slice_like(ty):
+   call=ctx.exprs[ex.a]
+   if call.kind!=EK_CALL || sm.einfo[call.a].rk!=RK_METHOD: return false
+   field=ctx.exprs[call.a]
+   if field.kind!=EK_FIELD: return false
+   recv_ty=sm.einfo[field.a].ty; fid=sm.einfo[call.a].r1
+   seen=vec.new<uint>()
+   if recv_ty==NO || !drop_plan.has_close(fc,recv_ty) || !iter_view.method_returns_optional_self_view(sm,fid,&seen): return false
+   parent=call.a; id=field.a; continue
   rhs=_named_fallback(sm,ex)
   if rhs!=NO && drop_plan.has_close(fc,ty):
    if parent!=NO && sm.einfo[parent].rk!=RK_FIELD: parent=NO

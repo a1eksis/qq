@@ -1,164 +1,205 @@
 /// AES-GCM record primitive for TLS 1.3 AES-128-GCM and AES-256-GCM suites.
-/// The AES S-box and GHASH use fixed-iteration arithmetic with no secret-indexed tables.
-/// Pure safe `.qq`: zero `trust`, zero `uses mem`, zero heap allocations.
+/// The AES S-box and GHASH use fixed-operation arithmetic with no secret-indexed tables.
+/// Pure safe `.qq` with zero heap allocations.
 
+import std/bytes: read_u32_le, read_u64_be, write_u32_le, write_u64_be
 import std/crypto
 
 const TAG_BYTES = 16
-const _U64_MAX uint = 0xffff_ffff_ffff_ffff
 const _CTR_MAX_BYTES uint = 0xffff_fffe_0
 
-_xtime(x uint) uint:
- top=(x>>7)&1; mask=_U64_MAX*top
- ((x<<1)&255)^(0x1b&mask)
+// Boyar and Peralta's depth-16 AES S-box circuit, with 64 independent byte lanes.
+// Circuit labels number the most significant bit first. Plane zero holds the low bit.
+_sub(q *uint[8]):
+ x0=(*q)[7]; x1=(*q)[6]; x2=(*q)[5]; x3=(*q)[4]
+ x4=(*q)[3]; x5=(*q)[2]; x6=(*q)[1]; x7=(*q)[0]
 
-_gf256_mul(x,y uint) uint:
- z=0; a=x; b=y
- for _..8:
-  z^=a&(_U64_MAX*(b&1)); a=_xtime(a); b>>=1
- z&255
+ y14=x3^x5; y13=x0^x6; y9=x0^x3; y8=x0^x5
+ t0=x1^x2; y1=t0^x7; y4=y1^x3; y12=y13^y14
+ y2=y1^x0; y5=y1^x6; y3=y5^y8; t1=x4^y12
+ y15=t1^x5; y20=t1^x1; y6=y15^x7; y10=y15^t0
+ y11=y20^y9; y7=x7^y11; y17=y10^y11; y19=y10^y8
+ y16=t0^y11; y21=y13^y16; y18=x0^y16
 
-_sbox(x uint) uint:
- x2=_gf256_mul(x,x); x4=_gf256_mul(x2,x2); x8=_gf256_mul(x4,x4)
- x16=_gf256_mul(x8,x8); x32=_gf256_mul(x16,x16); x64=_gf256_mul(x32,x32)
- x128=_gf256_mul(x64,x64)
- inv=_gf256_mul(_gf256_mul(_gf256_mul(_gf256_mul(_gf256_mul(_gf256_mul(x128,x64),x32),x16),x8),x4),x2)
- r1=((inv<<1)|(inv>>7))&255; r2=((inv<<2)|(inv>>6))&255
- r3=((inv<<3)|(inv>>5))&255; r4=((inv<<4)|(inv>>4))&255
- inv^r1^r2^r3^r4^0x63
+ t2=y12&y15; t3=y3&y6; t4=t3^t2; t5=y4&x7
+ t6=t5^t2; t7=y13&y16; t8=y5&y1; t9=t8^t7
+ t10=y2&y7; t11=t10^t7; t12=y9&y11; t13=y14&y17
+ t14=t13^t12; t15=y8&y10; t16=t15^t12; t17=t4^t14
+ t18=t6^t16; t19=t9^t14; t20=t11^t16; t21=t17^y20
+ t22=t18^y19; t23=t19^y21; t24=t20^y18; t25=t21^t22
+ t26=t21&t23; t27=t24^t26; t28=t25&t27; t29=t28^t22
+ t30=t23^t24; t31=t22^t26; t32=t31&t30; t33=t32^t24
+ t34=t23^t33; t35=t27^t33; t36=t24&t35; t37=t36^t34
+ t38=t27^t36; t39=t29&t38; t40=t25^t39; t41=t40^t37
+ t42=t29^t33; t43=t29^t40; t44=t33^t37; t45=t42^t41
 
-_expand_key(key str,round_keys []byte) (uint,uint)!badlen:
+ z0=t44&y15; z1=t37&y6; z2=t33&x7; z3=t43&y16
+ z4=t40&y1; z5=t29&y7; z6=t42&y11; z7=t45&y17
+ z8=t41&y10; z9=t44&y12; z10=t37&y3; z11=t33&y4
+ z12=t43&y13; z13=t40&y5; z14=t29&y2; z15=t42&y9
+ z16=t45&y14; z17=t41&y8
+
+ t46=z15^z16; t47=z10^z11; t48=z5^z13; t49=z9^z10
+ t50=z2^z12; t51=z2^z5; t52=z7^z8; t53=z0^z3
+ t54=z6^z7; t55=z16^z17; t56=z12^t48; t57=t50^t53
+ t58=z4^t46; t59=z3^t54; t60=t46^t57; t61=z14^t57
+ t62=t52^t58; t63=t49^t58; t64=z4^t59; t65=t61^t62
+ t66=z1^t63; s0=t59^t63; s6=~(t56^t62); s3=t53^t66; t67=t64^t65
+ (*q)[7]=s0; (*q)[6]=~(t64^s3); (*q)[5]=~(t55^t67); (*q)[4]=s3
+ (*q)[3]=t51^t66; (*q)[2]=t47^t65; (*q)[1]=s6; (*q)[0]=~(t48^t60)
+
+// Interleave the four bytes of two columns, then transpose eight independent 8x8 matrices.
+_spread(v uint) uint:
+ w=(v|(v<<16))&0x0000ffff0000ffff
+ (w|(w<<8))&0x00ff00ff00ff00ff
+
+_gather(v uint) uint:
+ x=v&0x00ff00ff00ff00ff; y=(x|(x>>8))&0x0000ffff0000ffff
+ (y|(y>>16))&0xffffffff
+
+_swap(q *uint[8],a,b,d,mask uint):
+ tmp=(((*q)[a]>>d)^(*q)[b])&mask
+ (*q)[a]^=tmp<<d; (*q)[b]^=tmp
+
+_transpose(q *uint[8]):
+ m1=0x5555555555555555; m2=0x3333333333333333; m4=0x0f0f0f0f0f0f0f0f
+ _swap(q,0,1,1,m1); _swap(q,2,3,1,m1); _swap(q,4,5,1,m1); _swap(q,6,7,1,m1)
+ _swap(q,0,2,2,m2); _swap(q,1,3,2,m2); _swap(q,4,6,2,m2); _swap(q,5,7,2,m2)
+ _swap(q,0,4,4,m4); _swap(q,1,5,4,m4); _swap(q,2,6,4,m4); _swap(q,3,7,4,m4)
+
+_sub_word(w uint) uint:
+ q uint[8]; defer crypto.ct_zero_slice(q[..])
+ for i..8: q[i]=(w>>i)&0x01010101
+ _sub(&q); x=0
+ for i..8: x|=(q[i]&0x01010101)<<i
+ x
+
+_expand_key(key str,rk *uint[120]) uint!badlen:
  if key.len!=16&&key.len!=32: fail badlen
- nk=key.len/4; nr=nk+6; total=(nr+1)*16
- if round_keys.len<total: fail badlen
- for i..key.len: round_keys[i]=key[i]
- rc=1; words=total/4
- for wi in nk..words:
-  t byte[4]; base=4*(wi-1)
-  for j..4: t[j]=round_keys[base+j]
-  if wi%nk==0:
-   q=t[0]; t[0]=(_sbox(t[1])^rc) as byte; t[1]=_sbox(t[2]) as byte
-   t[2]=_sbox(t[3]) as byte; t[3]=_sbox(q) as byte; rc=_xtime(rc)
-  elif nk>6&&wi%nk==4:
-   for j..4: t[j]=_sbox(t[j]) as byte
-  prev=4*(wi-nk); dst=4*wi
-  for j..4: round_keys[dst+j]=round_keys[prev+j]^t[j]
- (nr,total)
+ nk=key.len/4; nr=nk+6; words=(nr+1)*4
+ w uint[60]; defer crypto.ct_zero_slice(w[..])
+ for i..nk: w[i]=read_u32_le(key,4*i)
+ rc=1
+ for i in nk..words:
+  t=w[i-1]
+  if i%nk==0:
+   t=_sub_word((t>>8)|((t&255)<<24))^rc
+   rc=((rc<<1)&255)^((rc>>7)*0x1b)
+  elif nk==8&&i%nk==4: t=_sub_word(t)
+  w[i]=w[i-nk]^t
+ lanes=0x0101010101010101
+ for r..nr+1:
+  a=_spread(w[4*r])|(_spread(w[4*r+2])<<8)
+  b=_spread(w[4*r+1])|(_spread(w[4*r+3])<<8)
+  // The round key repeats in all four blocks. Expand each bit into a nibble.
+  for i..8:
+   bits=((a>>i)&lanes)|(((b>>i)&lanes)<<4)
+   (*rk)[8*r+i]=(bits<<4)-bits
+ nr
 
-_add_round(st *byte[16],rk []byte,off uint):
- for i..16: (*st)[i]^=rk[off+i]
+// A bit plane keeps each row in 16 consecutive bits. Each four-bit group spans four blocks.
+_shift(x uint) uint:
+ (x&0xffff)|((x>>4)&0x0fff0000)|((x<<12)&0xf0000000)|((x>>8)&0xff00000000)|((x<<8)&0xff0000000000)|((x>>12)&0x000f000000000000)|((x<<4)&0xfff0000000000000)
 
-_sub_bytes(st *byte[16]):
- for i..16: (*st)[i]=_sbox((*st)[i] as uint) as byte
+_mix(q *uint[8],rk *uint[120],off uint):
+ // Adjacent rows XOR to the inputs of xtime. Its high bit reduces into bits 0, 1, 3 and 4.
+ prev=0
+ for i..8:
+  x=_shift((*q)[i]); y=(x>>16)|(x<<48); d=x^y
+  (*q)[i]=y^((d>>32)|(d<<32))^prev^(*rk)[off+i]; prev=d
+ (*q)[0]^=prev; (*q)[1]^=prev; (*q)[3]^=prev; (*q)[4]^=prev
 
-_shift_rows(st *byte[16]):
- t byte[16]; defer crypto.ct_zero_slice(t[..])
- for r..4:
-  for c..4: t[4*c+r]=(*st)[4*((c+r)&3)+r]
- for i..16: (*st)[i]=t[i]
-
-_mix_columns(st *byte[16]):
- for c..4:
-  o=4*c; a=(*st)[o] as uint; b=(*st)[o+1] as uint
-  d=(*st)[o+2] as uint; e=(*st)[o+3] as uint
-  x=a^b^d^e
-  (*st)[o]=(a^x^_xtime(a^b)) as byte
-  (*st)[o+1]=(b^x^_xtime(b^d)) as byte
-  (*st)[o+2]=(d^x^_xtime(d^e)) as byte
-  (*st)[o+3]=(e^x^_xtime(e^a)) as byte
-
-_aes_block(round_keys []byte,nr uint,src []byte,out []byte)!badlen:
- if src.len<16||out.len<16||round_keys.len<(nr+1)*16: fail badlen
- st byte[16]; defer crypto.ct_zero_slice(st[..])
- for i..16: st[i]=src[i]
- _add_round(&st,round_keys,0)
+_encrypt(q *uint[8],rk *uint[120],nr uint):
+ _transpose(q)
+ for i..8: (*q)[i]^=(*rk)[i]
  for r in 1..nr:
-  _sub_bytes(&st); _shift_rows(&st); _mix_columns(&st); _add_round(&st,round_keys,16*r)
- _sub_bytes(&st); _shift_rows(&st); _add_round(&st,round_keys,16*nr)
- for i..16: out[i]=st[i]
+  _sub(q); _mix(q,rk,r*8)
+ _sub(q)
+ for i..8: (*q)[i]=_shift((*q)[i])^(*rk)[nr*8+i]
+ _transpose(q)
 
-_get_hi(b []byte) uint:
- ((b[0] as uint)<<56)|((b[1] as uint)<<48)|((b[2] as uint)<<40)|((b[3] as uint)<<32)|((b[4] as uint)<<24)|((b[5] as uint)<<16)|((b[6] as uint)<<8)|(b[7] as uint)
+_blocks(rk *uint[120],nr uint,nonce str,ctr uint,out *byte[64]):
+ q uint[8]; defer crypto.ct_zero_slice(q[..])
+ a=_spread(read_u32_le(nonce,0))|(_spread(read_u32_le(nonce,8))<<8)
+ b=_spread(read_u32_le(nonce,4))
+ for i..4:
+  q[i]=a; q[4+i]=b|(_spread(bswap32((ctr+i) as word) as uint)<<8)
+ if ctr==0 { q[0]=0; q[4]=0 }
+ _encrypt(&q,rk,nr)
+ for i..4:
+  write_u32_le((*out)[..],i*16,_gather(q[i]))
+  write_u32_le((*out)[..],i*16+4,_gather(q[4+i]))
+  write_u32_le((*out)[..],i*16+8,_gather(q[i]>>8))
+  write_u32_le((*out)[..],i*16+12,_gather(q[4+i]>>8))
 
-_get_lo(b []byte) uint:
- ((b[8] as uint)<<56)|((b[9] as uint)<<48)|((b[10] as uint)<<40)|((b[11] as uint)<<32)|((b[12] as uint)<<24)|((b[13] as uint)<<16)|((b[14] as uint)<<8)|(b[15] as uint)
-
-_put64be(out []byte,o,v uint):
- out[o]=(v>>56) as byte; out[o+1]=(v>>48) as byte; out[o+2]=(v>>40) as byte; out[o+3]=(v>>32) as byte
- out[o+4]=(v>>24) as byte; out[o+5]=(v>>16) as byte; out[o+6]=(v>>8) as byte; out[o+7]=v as byte
-
-_mul128(xh,xl,hh,hl uint) (uint,uint):
- zh=0; zl=0; vh=hh; vl=hl
- for i..128:
-  bit=if i<64: (xh>>(63-i))&1 else: (xl>>(127-i))&1
-  mask=_U64_MAX*bit; zh^=vh&mask; zl^=vl&mask
-  lsb=vl&1; vl=(vl>>1)|(vh<<63); vh=(vh>>1)^(0xe100_0000_0000_0000*lsb)
- (zh,zl)
-
+// Fixed four-bit GHASH steps. Select each multiple with a mask, never a table lookup.
 struct _Hash: yhi,ylo,hhi,hlo uint
 
-_hash_block(st *_Hash,b []byte):
- hi,lo=_mul128(st.yhi^_get_hi(b),st.ylo^_get_lo(b),st.hhi,st.hlo)
- st.yhi=hi; st.ylo=lo
+_Hash.block(hi,lo uint):
+ xh=yhi^hi; xl=ylo^lo; zh=0; zl=0
+ h0=hhi; l0=hlo; r=0xe100_0000_0000_0000
+ h1=(h0>>1)^(r&(0-(l0&1))); l1=(l0>>1)|(h0<<63)
+ h2=(h1>>1)^(r&(0-(l1&1))); l2=(l1>>1)|(h1<<63)
+ h3=(h2>>1)^(r&(0-(l2&1))); l3=(l2>>1)|(h2<<63)
+ for _..32:
+  m0=0-((xl>>3)&1); m1=0-((xl>>2)&1); m2=0-((xl>>1)&1); m3=0-(xl&1)
+  // Four applications of the reduction polynomial in SP 800-38D, Algorithm 1.
+  tail=zl&15; carry=(tail<<53)^(tail<<58)^(tail<<59)^(tail<<60)
+  zl=(zl>>4)^(zh<<60)^(l0&m0)^(l1&m1)^(l2&m2)^(l3&m3)
+  zh=(zh>>4)^carry^(h0&m0)^(h1&m1)^(h2&m2)^(h3&m3)
+  xl=(xl>>4)|(xh<<60); xh>>=4
+ yhi=zh; ylo=zl
 
-_hash_data(st *_Hash,data str):
+_Hash.update(data str):
  off=0
- while off<data.len:
-  n=data.len-off; if n>16: n=16
-  b byte[16]; for i..n: b[i]=data[off+i]
-  _hash_block(st,b[..]); off+=n
+ while data.len-off>=16:
+  block(read_u64_be(data,off),read_u64_be(data,off+8)); off+=16
+ if off<data.len:
+  tail byte[16]
+  for i..data.len-off: tail[i]=data[off+i]
+  block(read_u64_be(tail[..],0),read_u64_be(tail[..],8))
 
-_inc32(block *byte[16]):
- i=16
- while i>12:
-  i-=1; v=(*block)[i] as uint; (*block)[i]=(v+1) as byte
-  if v<255: return
-
-_gcm_tag(round_keys []byte,nr uint,nonce str,aad,ciphertext str,out []byte)!badlen:
- if nonce.len!=12||out.len<16||aad.len>0x1fff_ffff_ffff_ffff||ciphertext.len>0x1fff_ffff_ffff_ffff: fail badlen
- zero byte[16]; h byte[16]; defer crypto.ct_zero_slice(h[..])
- _aes_block(round_keys,nr,zero[..],h[..])?
- st=_Hash{hhi=_get_hi(h[..]) hlo=_get_lo(h[..])}
+_gcm_tag(masks const []byte,aad,ciphertext str,tag []byte):
+ st=_Hash{hhi=read_u64_be(masks,0) hlo=read_u64_be(masks,8)}
  defer crypto.ct_zero_val(&st)
- _hash_data(&st,aad); _hash_data(&st,ciphertext)
- lens byte[16]; _put64be(lens[..],0,aad.len*8); _put64be(lens[..],8,ciphertext.len*8); _hash_block(&st,lens[..])
- j0 byte[16]
- for i..12: j0[i]=nonce[i]
- j0[15]=1
- mask byte[16]; defer crypto.ct_zero_slice(mask[..])
- _aes_block(round_keys,nr,j0[..],mask[..])?
- _put64be(out,0,st.yhi^_get_hi(mask[..])); _put64be(out,8,st.ylo^_get_lo(mask[..]))
+ st.update(aad); st.update(ciphertext); st.block(aad.len*8,ciphertext.len*8)
+ write_u64_be(tag,0,st.yhi^read_u64_be(masks,16)); write_u64_be(tag,8,st.ylo^read_u64_be(masks,24))
 
-_ctr(round_keys []byte,nr uint,nonce str,src str,dst []byte)!badlen:
- if nonce.len!=12||dst.len!=src.len||src.len>_CTR_MAX_BYTES: fail badlen
- counter byte[16]
- for i..12: counter[i]=nonce[i]
- counter[15]=1
- off=0
+// The initial batch encrypts zero, J0 and the first two CTR blocks.
+_ctr(rk *uint[120],nr uint,nonce,src str,dst []byte,first const []byte):
+ off=src.len; off min=32
+ for i..off: dst[i]=src[i]^first[i+32]
+ if off==src.len: return
+ stream byte[64]; defer crypto.ct_zero_slice(stream[..])
  while off<src.len:
-  _inc32(&counter); stream byte[16]
-  _aes_block(round_keys,nr,counter[..],stream[..])?
-  n=src.len-off; if n>16: n=16
+  _blocks(rk,nr,nonce,2+off/16,&stream)
+  n=src.len-off; n min=64
   for i..n: dst[off+i]=src[off+i]^stream[i]
-  crypto.ct_zero_slice(stream[..])
   off+=n
+
+_valid(nonce,aad str,n,out,tag uint) bool:
+ nonce.len==12&&aad.len<=0x1fff_ffff_ffff_ffff&&n<=_CTR_MAX_BYTES&&out==n&&tag==TAG_BYTES
 
 /// AES-GCM encryption with a 12-byte nonce and detached 16-byte tag.
 /// `out` must have the same length as `plaintext` and `tag` must hold 16 bytes.
 seal(key,nonce,aad,plaintext str,out,tag []byte)!badlen:
- if out.len!=plaintext.len||tag.len!=TAG_BYTES||plaintext.len>_CTR_MAX_BYTES: fail badlen
- rk byte[240]; defer crypto.ct_zero_slice(rk[..]); nr,_=_expand_key(key,rk[..])?
- _ctr(rk[..],nr,nonce,plaintext,out)?
- _gcm_tag(rk[..],nr,nonce,aad,out as str,tag)?
+ if !_valid(nonce,aad,plaintext.len,out.len,tag.len): fail badlen
+ rk uint[120]; defer crypto.ct_zero_slice(rk[..]); nr=_expand_key(key,&rk)?
+ first byte[64]; defer crypto.ct_zero_slice(first[..])
+ _blocks(&rk,nr,nonce,0,&first)
+ _ctr(&rk,nr,nonce,plaintext,out,first[..])
+ _gcm_tag(first[..],aad,out as str,tag)
 
 /// AES-GCM authentication and decryption with a detached 16-byte tag.
 /// The output is left untouched when authentication fails.
 open(key,nonce,aad,ciphertext,tag str,out []byte)!badlen|badtag:
- if tag.len!=TAG_BYTES||out.len!=ciphertext.len||ciphertext.len>_CTR_MAX_BYTES: fail badlen
- rk byte[240]; defer crypto.ct_zero_slice(rk[..]); nr,_=_expand_key(key,rk[..])?
- want byte[TAG_BYTES]; _gcm_tag(rk[..],nr,nonce,aad,ciphertext,want[..])?
+ if !_valid(nonce,aad,ciphertext.len,out.len,tag.len): fail badlen
+ rk uint[120]; defer crypto.ct_zero_slice(rk[..]); nr=_expand_key(key,&rk)?
+ first byte[64]; defer crypto.ct_zero_slice(first[..])
+ _blocks(&rk,nr,nonce,0,&first)
+ want byte[TAG_BYTES]; _gcm_tag(first[..],aad,ciphertext,want[..])
  if !crypto.ct_eq_str(tag,want[..] as str): fail badtag
- _ctr(rk[..],nr,nonce,ciphertext,out)?
+ _ctr(&rk,nr,nonce,ciphertext,out,first[..])
 
 test "AES-GCM NIST AES-128 and AES-256 vectors":
  k128 byte[16]; k256 byte[32]; nonce byte[12]; plain byte[16]; out byte[16]; tag byte[16]
@@ -187,3 +228,13 @@ test "AES-GCM authenticates before writing plaintext":
  tag[0]^=1; bad=false
  open(k[..] as str,nonce[..] as str,"aad",ct[..] as str,tag[..] as str,pt[..]) !badtag: bad=true
  assert(bad&&pt[0]==0xa5&&pt[15]==0xa5)
+
+test "AES-256-GCM checks both four-block transitions and the final partial counter":
+ // OpenSSL EVP via cryptography, with a 96-byte payload and the TLS application content type.
+ key byte[32]; nonce byte[12]; inner byte[97]; out byte[97]; tag byte[16]
+ for i..32: key[i]=i as byte
+ for i..12: nonce[i]=i as byte
+ for i..96: inner[i]=i as byte
+ inner[96]=0x17
+ seal(key[..] as str,nonce[..] as str,"\x17\x03\x03\x00\x71",inner[..] as str,out[..],tag[..])?
+ assert(out[96]==0xdc&&tag[..] as str=="\x4a\x1a\x55\x64\x60\x8a\x3b\xb8\xae\x65\xb3\x47\x77\xea\x2e\x0c")

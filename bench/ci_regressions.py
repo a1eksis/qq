@@ -80,6 +80,12 @@ def main() -> int:
         # Start long single-process compilations first. Keep nested worker pools small.
         suites = {
             "test_sigpipe": [*both, "--targets", "native,x86_64-linux,aarch64-linux,riscv64-linux"],
+            "test_reactor": [*sh, "--targets", "x86_64-linux", "aarch64-linux", "riscv64-linux"],
+            "test_rv64_traps": [*sh, "--proof-dir", str(tmp / "rv64_traps")],
+            "test_x64_traps": sh,
+            "test_x64_last_byte": sh,
+            "test_c11_traps": ["--qq", qqc, "--selfhost", qq],
+            "test_tls_webpki": [*sh, "--target", "x86_64-linux"],
             "test_doctor": sh,
             "test_cli_bench": sh,
             "test_doc_html": sh,

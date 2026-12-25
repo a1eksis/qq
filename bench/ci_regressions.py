@@ -80,7 +80,7 @@ def main() -> int:
             "test_pkg_effects": sh,
             "fuzz_tier3_parsers": [*sh, "--quick", "--fail-on-findings"],
             # Includes safety_cfg_issue41 cases and diagnostic spans.
-            "safety_cfg_parity": pair,
+            "safety_cfg_parity": [*pair, "--parallel"],
             "fuzz_wave2b_proto": [*sh, "--quick", "--fail-on-findings"],
             "fuzz_soundness": [*both, "--quick", "--jobs", "2", "--no-minimize", "--json-out", str(report)],
             "test_process_capture": sh,

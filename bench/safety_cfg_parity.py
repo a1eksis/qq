@@ -2,6 +2,7 @@
 """Compare Safety CFG structure and three-location diagnostics across both compilers."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -432,37 +433,64 @@ def check_cases(binaries):
                 raise AssertionError(name, *error.args) from error
 
 
+def measurements(binaries, args):
+    if args.parallel:
+        # The full Stage 0 check only reads the compiler sources. Overlap it
+        # with the fixtures and selfhost check in CI, never a timing series.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            seed = pool.submit(run, binaries[0], args.entry)
+            check_cases(binaries)
+            host = run(binaries[1], args.entry)
+            yield seed.result(), host
+        return
+    check_cases(binaries)
+    for turn in range(args.warmups + args.rounds):
+        pair = [None, None]
+        for index in (range(2) if turn % 2 == 0 else reversed(range(2))):
+            pair[index] = run(binaries[index], args.entry)
+        yield pair
+
+
 def main():
+    entry = "selfhost/src/main.qq"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage0", type=Path, default=ROOT / "target/release/qqc")
     parser.add_argument("--selfhost", type=Path, default=ROOT / "bin/qq")
-    parser.add_argument("--entry", default="selfhost/src/main.qq")
+    parser.add_argument("--entry", default=entry)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--warmups", type=int, default=0)
+    parser.add_argument("--parallel", action="store_true", help="overlap checks for a single parity run")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("requires Python assertions")
+    if args.parallel and (args.rounds != 1 or args.warmups):
+        parser.error("--parallel requires one round without warmups")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     if args.warmups < 0:
         parser.error("--warmups must be nonnegative")
     binaries = [args.stage0.resolve(), args.selfhost.resolve()]
-    check_cases(binaries)
+    if os.path.samefile(*binaries):
+        parser.error("need distinct Stage 0 and selfhost compilers")
     samples = [[], []]
     reference = None
-    for turn in range(args.warmups + args.rounds):
-        pair = [None, None]
-        for index in (range(2) if turn % 2 == 0 else reversed(range(2))):
-            report, elapsed = run(binaries[index], args.entry)
-            pair[index] = report
-            if turn >= args.warmups:
-                samples[index].append({"wall_ms": elapsed, "shadow_ms": report["elapsed_ms"]})
+    for turn, results in enumerate(measurements(binaries, args)):
+        pair = [report for report, _ in results]
         compare(*pair)
+        if turn >= args.warmups:
+            for index, (report, elapsed) in enumerate(results):
+                samples[index].append({"wall_ms": elapsed, "shadow_ms": report["elapsed_ms"]})
         if reference is not None:
             compare(reference, pair[0])
         reference = pair[0]
+    if args.entry == entry and not reference["fns_solved"]:
+        raise ValueError("no compiler functions solved")
     output = {"ok": True, "entry": args.entry, "cases": [*CASES, *CONTROL_FLOW_CASES],
               "rejected_inputs": [*MALFORMED_INPUTS, *RECOVERY_CASES], "warmups": args.warmups,
               **{key: reference[key] for key in ("fns_solved", "ops", "blocks", "iterations",
                                                  "fns_widened", "findings_count")}}
+    if args.parallel:
+        output["parallel"] = True
     for name, binary, rows in zip(("stage0", "selfhost"), binaries, samples):
         output[name] = {"binary": str(binary), "samples": rows,
                         **{key + "_median": statistics.median(row[key] for row in rows)

@@ -1,0 +1,48 @@
+/// Regression tests for std/par readers and writers.
+import std/par
+import std/str
+import std/sync
+
+struct Reader: lk par.RwLock<str.Buf>, held par.OneShot<uint>, done par.OneShot<uint>
+_reader(job Reader) uses alloc sync:
+ g=job.lk.read()
+ assert(g.as_ref().as_str()=="unchanged")
+ assert(job.held.send(1))
+ n=job.done.recv() else trap()
+ assert(n==2&&g.as_ref().as_str()=="unchanged")
+
+_writer(lk par.RwLock<str.Buf>) uses alloc sync:
+ w=lk.write()
+ assert(w.as_mut().as_str()=="unchanged")
+ w.as_mut().push(" and updated")
+
+_last() par.ReadGuard<str.Buf> uses alloc sync:
+ l=par.rwlock(str.buf_from("last"))
+ l.read()
+
+_detached() par.WriteGuard<str.Buf> uses alloc sync:
+ l=par.rwlock(str.buf_from("owned"))
+ l.write()
+
+test "par.RwLock overlaps readers, excludes writers, and guards own the lock":
+ lk=par.rwlock(str.buf_from("unchanged"))
+ held=par.oneshot<uint>()
+ done=par.oneshot<uint>()
+ if true:
+  r=lk.read()
+  reader=par.go_void(_reader,Reader{lk.clone(),held.clone(),done.clone()}) !thread: trap()
+  n=held.recv() else trap()
+  assert(n==1&&r.as_ref().as_str()=="unchanged")
+  writer=par.go_void(_writer,lk.clone()) !thread: trap()
+  assert(done.send(2))
+  _=reader.join()
+  assert(r.as_ref().as_str()=="unchanged")
+  r.close()
+  _=writer.join()
+ final=lk.read()
+ assert(final.as_ref().as_str()=="unchanged and updated")
+ g=_last()
+ assert(g.as_ref().as_str()=="last")
+ w=_detached()
+ w.as_mut().push(" twice")
+ assert(w.as_mut().as_str()=="owned twice")

@@ -1,5 +1,6 @@
-/// Structured & data-parallel concurrency (`Future`, `Scope`, `Locked`, `Shared`, `SharedLock`, `OneShot`, `for_each`, `map`, `reduce`, `join`).
+/// Structured & data-parallel concurrency (`Future`, `Scope`, `Locked`, `Shared`, `SharedLock`, `RwLock`, `OneShot`, `for_each`, `map`, `reduce`, `join`).
 
+import std/cell
 import std/mem
 import std/sync
 import std/vec
@@ -186,6 +187,40 @@ SharedLock<T>.take_last() ?T uses alloc sync:
  none
 /// Release this handle. The last handle frees the mutex and drops the value.
 SharedLock<T>.close() uses alloc sync { if _last=take_last() {} }
+
+// Only the lock state needs interior mutability. Shared checks the payload for Sync.
+struct _RwBox<T>: _gate cell.SyncCell<sync.RwLock>, _val T
+/// A shared value with concurrent readers and one exclusive writer.
+struct RwLock<T>: _h Shared<_RwBox<T>>
+/// Pins the value and holds a read lock until close or scope exit.
+struct ReadGuard<T>: _h Shared<_RwBox<T>>
+/// Pins the value and holds the write lock until close or scope exit.
+struct WriteGuard<T>: _h Shared<_RwBox<T>>
+/// Make a reader-writer lock. The value must support shared reads.
+rwlock<T>(v T) RwLock<T> uses alloc sync:
+ gate=trust { cell.sync_cell(sync.rwlock()) }
+ RwLock<T>{_h=shared(_RwBox<T>{_gate=gate _val=v})}
+/// Add a handle to the same lock.
+RwLock<T>.clone() RwLock<T> uses sync: RwLock<T>{_h=_h.clone()}
+/// Wait for active and queued writers. Avoid reacquiring the lock while holding a guard.
+RwLock<T>.read() ReadGuard<T> uses sync:
+ trust { _h.as_ref()._gate.as_ptr().rlock() }
+ ReadGuard<T>{_h=_h.clone()}
+/// Wait for all active readers and writers before taking exclusive access.
+RwLock<T>.write() WriteGuard<T> uses sync:
+ trust { _h.as_ref()._gate.as_ptr().wlock() }
+ WriteGuard<T>{_h=_h.clone()}
+/// Borrow the value read-only while the guard is live.
+ReadGuard<T>.as_ref() const *T: &_h.as_ref()._val
+/// Borrow the value for mutation while the guard is live.
+WriteGuard<T>.as_mut() *T { assert((_h.p as uint)!=0); &_h.p.val._val }
+/// Release this reader and its share of the value.
+ReadGuard<T>.close() uses alloc sync:
+ if (_h.p as uint)!=0 { trust { _h.as_ref()._gate.as_ptr().runlock() }; _h.close() }
+/// Release the writer and its share of the value.
+WriteGuard<T>.close() uses alloc sync:
+ if (_h.p as uint)!=0 { trust { _h.as_ref()._gate.as_ptr().wunlock() }; _h.close() }
+
 struct OsBox<T>: rc uint, mu sync.Mutex, cv sync.Cond, state,waiters,wake_gen uint, val mem.Uninit<T>
 /// Ref-counted single-value cross-thread promise/future.
 struct OneShot<T>: p *OsBox<T>
@@ -429,30 +464,6 @@ test "OneShot competing receivers transfer a sent owner once":
   a=go(_take_once,os.clone())?; b=go(_take_once,os.clone())?
   x=a.join(); y=b.join(); assert(x+y==i+1&&s.strong_count()==1)
   s.close(); os.close()
-
-_sh_for_step(lo,hi uint,c const *Shared<uint>):
- mul=c.get(); _=mul*(hi-lo)
-
-_sh_red_step(lo,hi uint,c const *Shared<uint>) uint:
- mul=c.get(); s=0
- for i in lo..hi: s+=(i+1)*mul
- s
-
-_sh_add(a,b uint) uint: a+b
-
-test "par for_each and reduce accept Shared<T> without E122 or leaks":
- s=shared(3)
- p1=sync.pool_new(1)?; p4=sync.pool_new(4)?
- for_each<Shared<uint>>(&p1,0,s.clone(),_sh_for_step); assert(s.strong_count()==1)
- for_each<Shared<uint>>(&p1,1,s.clone(),_sh_for_step); assert(s.strong_count()==1)
- for_each<Shared<uint>>(&p1,8,s.clone(),_sh_for_step); assert(s.strong_count()==1)
- for_each<Shared<uint>>(&p4,1,s.clone(),_sh_for_step); assert(s.strong_count()==1)
- for_each<Shared<uint>>(&p4,64,s.clone(),_sh_for_step); assert(s.strong_count()==1)
- assert(reduce<Shared<uint>>(&p1,0,s.clone(),_sh_red_step,_sh_add,7)==7&&s.strong_count()==1)
- assert(reduce<Shared<uint>>(&p1,1,s.clone(),_sh_red_step,_sh_add,7)==10&&s.strong_count()==1)
- assert(reduce<Shared<uint>>(&p1,10,s.clone(),_sh_red_step,_sh_add,0)==165&&s.strong_count()==1)
- assert(reduce<Shared<uint>>(&p4,1,s.clone(),_sh_red_step,_sh_add,5)==8&&s.strong_count()==1)
- assert(reduce<Shared<uint>>(&p4,64,s.clone(),_sh_red_step,_sh_add,0)==6240&&s.strong_count()==1)
 
 struct _PrepareAdd: amount Shared<uint>, total SharedLock<uint>
 

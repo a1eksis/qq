@@ -450,6 +450,8 @@ def generate_qq_harness(f64_vecs: list[tuple[int, int]], f32_vecs: list[tuple[in
     for _, want in f32_vecs:
         expected_hash = ((expected_hash ^ want) * 0x100_0000_01B3) & 0xFFFF_FFFF_FFFF_FFFF
 
+    # sqrt widens f32 arguments before computing the full f64 result.
+    wide = [oracle_sqrt_f64_bits(f64_to_bits(bits_to_f32(x))) for x, _ in f32_vecs]
     parts = [
         "import std/math",
         "",
@@ -457,9 +459,12 @@ def generate_qq_harness(f64_vecs: list[tuple[int, int]], f32_vecs: list[tuple[in
         _fmt_const_array("F64_OUT", "uint", [b for _, b in f64_vecs], 16),
         _fmt_const_array("F32_IN", "word", [a for a, _ in f32_vecs], 8),
         _fmt_const_array("F32_OUT", "word", [b for _, b in f32_vecs], 8),
+        _fmt_const_array("F32_WIDE", "uint", wide, 16),
         "",
         "f32_from_bits(u word) f32 { x f32 = 0.0; trust { memcpy(&x, &u, 4) }; x }",
         "f32_bits(x f32) word { u word = 0; trust { memcpy(&u, &x, 4) }; u }",
+        # Keep the local to exercise direct XMM lowering.
+        "wide_root(x f32) f64 { y = math.sqrt(x); y }",
         "",
         "main() uses io:",
         " fail64 = 0; fail32 = 0",
@@ -473,11 +478,14 @@ def generate_qq_harness(f64_vecs: list[tuple[int, int]], f32_vecs: list[tuple[in
         "   fail64 += 1",
         "  h = (h ^ got) * 0x100000001b3",
         f" for i..{len(f32_vecs)}:",
-        "  got32 = f32_bits(math.sqrt_f32(f32_from_bits(F32_IN[i])))",
+        "  x = f32_from_bits(F32_IN[i])",
+        "  got32 = f32_bits(math.sqrt_f32(x))",
+        "  got64 = math.f64_bits(wide_root(x))",
         "  want32 = F32_OUT[i]",
-        "  if got32 != want32:",
+        "  if got32 != want32 || got64 != F32_WIDE[i]:",
         "   if fail32 < 8:",
         '    puts("FAIL32"); print_u(i); print_u(F32_IN[i] as uint); print_u(got32 as uint); print_u(want32 as uint)',
+        "    print_u(got64); print_u(F32_WIDE[i])",
         "   fail32 += 1",
         "  h = (h ^ (got32 as uint)) * 0x100000001b3",
         ' puts("sqrt_oracle_summary:")',

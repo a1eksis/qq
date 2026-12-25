@@ -76,6 +76,33 @@ import assert from "node:assert/strict";
 let crypto, Date;
 const mem = new WebAssembly.Memory({initial: 1});
 const {env} = createWebImports({}, {mem});
+let input, next = 16;
+const seen = [], live = [];
+const body = {addEventListener(type, cb) {
+    assert.equal(type, "input");
+    input = value => cb({target: {value}});
+}};
+const bridge = createWebImports({body}, {mem, exports: {
+    qq_alloc(n) {
+        const p = next;
+        next += n;
+        if (next > mem.buffer.byteLength) mem.grow(Math.ceil(n / 65536));
+        live.push(p);
+        if (seen.length === 1 && live.length === 1) { input("nested"); mem.grow(1); }
+        return p;
+    },
+    qq_free(p) { assert.equal(p, live.pop()); },
+    __qq_tbl: {get: () => (cb, p, n) => seen.push(new TextDecoder().decode(new Uint8Array(mem.buffer, Number(p), Number(n))))}
+}}).env;
+bridge.web_on_text(bridge.web_body(), 1, 2);
+const edge = "雪".repeat(65536);
+input("warm");
+input("outer");
+input(edge);
+input(edge + "!");
+assert.deepEqual(seen.slice(0, 3), ["warm", "nested", "outer"]);
+assert.ok(seen.length === 5 && seen[3] === edge && seen[4] === edge + "!");
+assert.equal(live.length, 0);
 assert.equal(env.sys_random(0, 0), 0);
 for (crypto of [undefined, {}, {getRandomValues(){throw Error()}}])
     assert.equal(env.sys_random(4, 1), -1);

@@ -206,8 +206,17 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features, worke
  sb.push(" const allocStr=(b)=>{const p=state.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(state.mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
  on_text = wasm_web_features.has(features, "web_on_text")
  if on_text || (features.webaudio && str.contains(features.calls.as_str(), "auListen")):
+  // UTF-8 needs at most three bytes per UTF-16 unit. An allocator can reenter this callback.
+  sb.push(" let textBytes;\n")
   sb.push(" const sendText=(ci,invoke,v)=>{\n")
-  sb.push("   const b=enc.encode(v),p=allocStr(b);try{\n")
+  sb.push("   let b,u;\n")
+  sb.push("   if(v.length<=65536&&enc.encodeInto){\n")
+  sb.push("    u=textBytes;\n")
+  sb.push("    if(!u||u.length<3*v.length){let n=512;while(n<3*v.length)n*=2;u=new Uint8Array(n);}\n")
+  sb.push("    textBytes=null;\n")
+  sb.push("    b=u.subarray(0,enc.encodeInto(v,u).written);\n")
+  sb.push("   }else b=enc.encode(v);\n")
+  sb.push("   const p=allocStr(b);if(u)textBytes=u;try{\n")
   sb.push("    if(invoke===undefined)callCb(ci,BigInt(p),BigInt(b.length));else callCb(invoke,BigInt(ci),BigInt(p),BigInt(b.length));\n")
   sb.push("   }finally{state.exports.qq_free(p);}\n };\n")
  if on_text:

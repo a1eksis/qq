@@ -1,0 +1,23 @@
+import std/async
+import std/net
+import std/vec
+
+// One more event than a single kernel batch. Repeated notifications count once.
+main() int uses alloc io net sync:
+ seen bool[65]
+ use w=vec.with_cap<async.Waker>(seen.len)
+ use p=net.poller()
+ for i..seen.len:
+  w.push(async.waker()?)
+  p.add(w[i].fd(),net.POLL_IN)
+  if !w[i].wake(): return 1
+ if p.wait(0)?!=w.len: return 2
+ for i..w.len:
+  k=p.ready_at(i) else return 3
+  if k>=w.len||seen[k]||p.revents(k)!=net.POLL_IN: return 4
+  seen[k]=true
+  w[k].drain()
+ if p.wait(0)?!=0: return 5
+ for i..w.len:
+  if p.revents(i)!=0: return 6
+ 0

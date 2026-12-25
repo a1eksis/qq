@@ -23,28 +23,32 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq find --json` and `find TERMS...` in `qq serve` | `Evolving` | `bench/find.py`, `bench/cli_resources.py` |
 | `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
 | `qq bench --json` timing fields and `"p95_method":"nearest_rank"` | `Evolving` | `bench/test_cli_bench.py` |
-| `qq lint [--fix] [--json]` warnings `L001` to `L003` and whitespace repair | `Evolving` | `bench/test_cli_lint.py` |
+| Root-scoped `qq lint [--fix] [--json]` diagnostics `E131`, `L001` to `L003` and whitespace repair | `Evolving` | `bench/test_cli_lint.py` |
+| `qq doctor --json` host-tool status and feature report | `Evolving` | `bench/test_doctor.py` |
+| `qq refactor ... --json` checked edit preview and write result | `Evolving` | `bench/cli_resources.py`, `bench/lsp_session.py` |
 | `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
-| Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
+| Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py`, `bench/test_dx_private_fields.py` |
 | Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
 | Reproducible build guarantees | `Stable v0.7+` | `bench/repro_check.py --strict` |
-| `qq init`, `qq add`, `qq sync`, `qq list`, `qq info` and `qq pkg-verify --json` | `Evolving` | `bench/cli_resources.py`, `bench/test_pkg_unsafe_policy.py` |
+| `qq init`, `qq add`, `qq sync`, `qq list`, `qq info` and `qq pkg-verify --json` with dependency capability policy | `Evolving` | `bench/cli_resources.py`, `bench/test_pkg_unsafe_policy.py` |
 | `[workspace]` and `[link]` manifest sections | `Evolving` | `bench/test_pkg_workspace.py`, `bench/test_pkg_link.py` |
 | `qq test --workspace` root and member test discovery | `Evolving` | `bench/test_pkg_workspace.py` |
 | `qq update --json`, `qq update --check --json` | `Evolving` | `bench/test_install.py` |
 | `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
-| `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/repro_check.py` |
+| `qq lsp`, module and single-symbol `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/test_doc_html.py`, `bench/repro_check.py` |
+| Incremental LSP document sync, inlay hints, and workspace symbols | `Evolving` | `bench/test_lsp_incremental.py`, `bench/lsp_session.py` |
+| Implicit cleanup effect checking | `Evolving` | `bench/test_scfg_drop_effects.py`, `bench/safety_matrix.py` |
 | `-g` / `--debug` output and trap frames | `Evolving` | `bench/test_debuginfo.py`, `bench/test_a64_traps.py`, `bench/test_c11_traps.py` |
 | `x86_64-windows` execution, `aarch64-raw`/`x86_64-raw`, SMT `.smt2` export format | `Experimental` | `bench/x64_runtime.py`, `bench/validate_bins.py` |
 
 ## Standard Library Module Status
 
-Each public module in `std/` has an API stability tier. Passing an implementation audit does not freeze the API. Files whose names start with `_` are internal.
+Each public module in `std/` has an API stability tier. These tiers describe API stability, not implementation-audit completion. Passing an implementation audit does not freeze an API. Files whose names start with `_` are internal.
 
 | Tier | Modules | Verification baseline |
 | --- | --- | --- |
 | `Stable v0.7+` | `bytes`, `cell`, `errors`, `io`, `iter`, `map`, `mem`, `os`, `path`, `str`, `str_float`, `str_hex`, `str_int`, `str_scan`, `vec` | Cross-backend strict-borrow tests and the core `std` checks |
-| `Evolving` | `async`, `box`, `channel`, `collections`, `context`, `map_hash`, `map_iter`, `owned_map`, `par`, `sort`, `sort_radix`, `sync`, `sync_pool` | Ownership checks and [threaded stress tests](bench/torture_tsan.py) |
+| `Evolving` | `async`, `box`, `channel`, `collections`, `context`, `map_hash`, `map_iter`, `owned_map`, `par`, `sort`, `sort_radix`, `sync`, `sync_pool` | Ownership checks, [shared-channel coverage](tests/qq/shared_chan.qq) and [threaded stress tests](bench/torture_tsan.py) |
 | `Evolving` | `bufio`, `cli`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `glob`, `kv`, `mock`, `net`, `signal`, `time` | I/O limits, [signal handling](bench/test_signal.py), [filesystem traversal](bench/test_fs_traversal.py) and [recovery tests](bench/test_kv_recovery.py) |
 | `Evolving` | `aead`, `crypto`, `decimal`, `ed25519`, `pq`, `rand`, `sha3`, `sha512`, `uuid`, `x25519` | Test vectors, input bounds and error handling |
 | `Evolving` | `csv`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `html`, `html_scan`, `json`, `json_builder`, `json_ext`, `png`, `regex`, `regex_ext`, `regex_glob`, `serde`, `tar`, `template`, `template_compile`, `template_html`, `toml`, `toml_idx`, `toml_scalar`, `unicode`, `xml`, `xml_decl`, `xml_name`, `yaml`, `yaml_idx`, `zip` | Resource limits, malformed inputs, [streaming gzip checks](bench/apps/gzip/test_cli.py) and [bounded parser fuzzing](bench/fuzz_tier3_parsers.py) |
@@ -55,13 +59,17 @@ Each public module in `std/` has an API stability tier. Passing an implementatio
 
 [`std/context`](std/context.qq) shares cancellation state across `Context.clone()` and worker threads. `with_cancel` adds a cancellation scope. A child observes cancellation of its parent. Cancelling the child leaves its parent and siblings alone. `wait_cancelled()` only waits for cancellation. Use `done()` or `err()` to include deadline expiry.
 
+[`std/par`](std/par.qq) provides reference-counted `Shared<T>` and lock-protected `SharedLock<T>` handles. Workers can share a bounded `sync.Chan<T>` through `Shared<T>`.
+
 [`std/signal`](std/signal.qq) supports `SIGINT`, `SIGTERM` and `SIGHUP` in POSIX C11, CGen and direct Linux executables. C11 and CGen map Windows console events to `SIGINT` or `SIGTERM`, though those events cannot wake a blocking `accept`. The interpreter accepts installation but does not report OS signals. C11 and CGen library outputs decline process-global handlers.
 
-[`std/gzip_enc`](std/gzip_enc.qq) offers compression levels 1, 6 and 9. The default is 6. Its streaming path keeps a rolling 32 KiB history across dynamic blocks and can choose stored, fixed or dynamic Huffman blocks. Compare the decompressed bytes when checking a round trip.
+[`std/log`](std/log.qq) stores its global minimum level in `sync.Atomic`. `set_level` and `get_level` use `sync` without `state`. Structured events can transfer an owned `str.Buf` to a caller-provided `Sink`. The built-in helpers write one NDJSON line to stderr.
 
-[`std/gzip`](std/gzip.qq) verifies concatenated gzip members as a stream and can enforce a decoded-byte limit without retaining the full decoded output. The `qq-gzip` example exposes this as `-t INPUT [MAX_BYTES]`.
+[`std/gzip_enc`](std/gzip_enc.qq) offers levels 1, 6 and 9, with 6 as the default. One-shot encoding compares fixed and dynamic Huffman output through 65,535 input bytes, then uses the fixed-Huffman path for larger inputs. Streaming uses `encoder(level uint=6)`, emits dynamic-Huffman blocks with a stored-block fallback, and keeps 32 KiB of history plus up to 65,535 pending bytes. Compare decompressed bytes when checking a round trip.
 
-[`std/tls_net`](std/tls_net.qq) supports TLS 1.3 with either pinned raw Ed25519 server keys or WebPKI X.509 validation. WebPKI accepts RSA PKCS#1, RSA-PSS, ECDSA P-256/P-384 and Ed25519 certificate signatures. TLS `CertificateVerify` accepts RSA-PSS, ECDSA P-256/P-384 and Ed25519. WebPKI uses system trust, a PEM CA bundle or an OpenSSL hash directory. [`std/http_tls`](std/http_tls.qq) uses WebPKI validation for HTTPS. With a nonempty `server_pk`, raw-key `dial` verifies the pin without validating hostnames or certificate chains. An empty key disables server authentication. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
+[`std/gzip`](std/gzip.qq) verifies concatenated gzip members as a stream and can enforce a decoded-byte limit without retaining the full decoded output. The `qq-gzip` example exposes this as `-t INPUT|- [MAX_BYTES]`.
+
+[`std/tls_net`](std/tls_net.qq) supports TLS 1.3 with either pinned raw Ed25519 server keys or WebPKI X.509 validation. WebPKI accepts RSA PKCS#1, RSA-PSS, ECDSA P-256/P-384 and Ed25519 certificate signatures. TLS `CertificateVerify` accepts RSA-PSS, ECDSA P-256/P-384 and Ed25519. WebPKI uses system trust, a PEM CA bundle or an OpenSSL hash directory. [`std/http_tls`](std/http_tls.qq) uses WebPKI validation for HTTPS. With a nonempty `server_pk`, raw-key `dial` verifies the pin without validating hostnames or certificate chains. An empty key disables authentication in this raw-key mode. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
 
 `qq build -g` emits `#line` directives for C11 output, DWARF for native builds and ELF64 function symbols on `x86_64-linux`, `aarch64-linux` and `riscv64-linux`. Debug traps on the three direct Linux targets include up to 64 function, file and line frames. `qq run -t interp` prints a trap stack trace.
 
@@ -111,7 +119,7 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
 
 ### `qq audit --json` (`Evolving`)
 
-The audit counts source declarations and calls, including unused code. `"uses_mmio": uint` counts functions and methods that explicitly declare `mmio`. `"asm_u32": uint` counts `asm_u32(...)` call sites. The `items` array lists their locations with `kind` set to `"uses_mmio"` or `"asm_u32"`. Use `--summary` for totals alone or `--no-deps` to count only the requested files.
+The audit counts source declarations and calls, including unused code. Its JSON summary fields are `files`, `lines`, `trust`, `trust_arena`, `uses_mem`, `uses_mmio`, `asm_u32`, `extern`, `axioms` and `tcb_files`. Without `--summary`, the object also has an `items` array. Each item contains `file`, `line`, `kind` and `name`. Kinds are `trust`, `trust_arena`, `uses_mem`, `uses_mmio`, `asm_u32` and `extern`. Use `--summary` for totals alone or `--no-deps` to count only the requested files.
 
 ### `qq cost --json` (`Stable v0.7+`)
 
@@ -151,8 +159,8 @@ The audit counts source declarations and calls, including unused code. `"uses_mm
 
 ### `qq lint [--fix] [--json]` (`Evolving`)
 
-- `L001` reports unreachable functions. `L002` reports trailing whitespace and `L003` reports a missing final newline. JSON diagnostics use the `warnings` array. Lint warnings return exit status 1 without entries in `errors`.
-- `--fix` repairs trailing whitespace and final newlines after a clean recheck. It does not repair unreachable functions.
+- Lint checks named roots or the project entry. It reports `E131` ownership warnings, `L001` for unreachable functions, `L002` for trailing whitespace and `L003` for a missing final newline. JSON diagnostics use the `warnings` array. Lint warnings return exit status 1 without entries in `errors`.
+- `--fix` repairs trailing whitespace and final newlines after a clean recheck. It does not repair `E131` or unreachable functions. JSON includes `fixed` when formatting repairs are applied.
 
 ### `qq sigs --json` / `qq s --json` (`Stable v0.7+`)
 
@@ -254,7 +262,7 @@ Allocated diagnostic codes are permanent and NEVER reassigned to a different mea
 
 - **CLI & Lexer (`E001..E007`)** — `E001` CLI invocation / input / file I/O / mixed-tab indentation error. `E002` numeric literal overflow or malformed float/radix or inconsistent dedent. `E003` unterminated/unescaped string or f-string literal. `E004` invalid/non-ASCII/unterminated char literal. `E006` unexpected character. `E007` invalid escape sequence.
 - **Parser & Syntactic Limits (`E010..E020`)** — `E010` missing expressions, expected delimiters and malformed f-string interpolation. `E011` expected token. `E012` unexpected top-level token. `E013` invalid test declaration. `E014` malformed parameter list or forbidden default in `extern` or `iface`. `E015` invalid array length expression. `E016` expected indented block. `E017` unbraced `: a; b` multi-statement body or redundant `:` before a braced statement block. `E018` invalid struct shorthand, empty f-string `{}`, or empty/non-terminating `else { ... }` guard. `E019` invalid interface method declaration. `E020` parser nesting (`512`) or generic monomorphization (`64` depth / `8,192` total / `4,096 B` per mangled name in the compiler’s internal encoding) limit exceeded.
-- **Semantic & Type System (`E100..E124`)** — `E100` fallback/generic semantic error. `E101` unknown effect. `E102` unknown type. `E104` undeclared error tag (autofixable). `E105` undeclared effect, denied dependency capability or forbidden foreign/container field write (no automatic edit if `mem` is missing). `E106` compound-assign to undeclared variable. `E107` unknown enum variant or pattern error (optional `suggest`). `E108` undefined identifier or duplicate struct literal field (optional `suggest`), nonconstant default or required parameter after a default. `E109` undefined field or method (optional `suggest`). `E110` call to non-callable value or invalid `with` target. `E111` wrong argument arity. `E112` unhandled fallible call (autofixable). `E113` access to a file-private `_` name from another file or a `pkg` name from another package. `E114` immutable/`const` mutation or coercion. `E115` unknown or excess literal field (optional `suggest` on explicit names). `E116` type/range/mixed-sign/return/cleanup/inference mismatch. `E117` type/frame size `> 1 GiB` or recursive value cycle. `E118` ambiguous wildcard import. `E119` `break`/`continue` without an enclosing loop body (a condition, bound, iterable or filter targets the nearest outer loop). `E120` error-tag FNV-1a hash collision. `E121` unknown or duplicate named argument. `E124` invalid constant declarations and nonconstant `asm_u32` arguments.
+- **Semantic & Type System (`E100..E124`)** — `E100` fallback/generic semantic error. `E101` unknown effect. `E102` unknown type. `E104` undeclared error tag (autofixable). `E105` undeclared effect, denied dependency capability or forbidden foreign/container field write (no automatic edit if `mem` is missing). `E106` compound-assign to undeclared variable. `E107` unknown enum variant or pattern error (optional `suggest`). `E108` undefined identifier or duplicate struct literal field (optional `suggest`), nonconstant default or required parameter after a default. `E109` undefined field or method (optional `suggest`). `E110` call to non-callable value or invalid `with` target. `E111` wrong argument arity. `E112` unhandled fallible call (autofixable). `E113` access to a file-private `_` name or struct field from another file, or a `pkg` name from another package. `E114` immutable/`const` mutation or coercion. `E115` unknown or excess literal field (optional `suggest` on explicit names). `E116` type/range/mixed-sign/return/cleanup/inference mismatch. `E117` type/frame size `> 1 GiB` or recursive value cycle. `E118` ambiguous wildcard import. `E119` `break`/`continue` without an enclosing loop body (a condition, bound, iterable or filter targets the nearest outer loop). `E120` error-tag FNV-1a hash collision. `E121` unknown or duplicate named argument. `E124` invalid constant declarations and nonconstant `asm_u32` arguments.
 - **Ownership, Borrowing, Safety, & Resource Limits (`E122..E123`, `E130..E136`)** — `E122` stack or arena escape, escaping scoped `Fn`, or borrowed capture in an owned closure. `E123` use-after-move, use-after-close, double-close, partial-field drop, or ambiguous multi-owner close. `E130` borrow/iterator/stale-pointer invalidation (optional `mutation` and `binding` locations). `E131` discarded-owner/projection leak warning (`--warn-leaks`, `qq safety`). `E132` call-site or expression aliasing XOR mutability. `E133` uninitialized non-null `*T`/`iface`/`fn` or forbidden zero-init opaque resource. `E134` thread transfer (`Send`) or shared read (`Sync`) restriction. `E135` `--freestanding` violation. `E136` `--stack-limit <bytes>` violation.
 
 ## CLI Preset Permanence (`Stable v0.7+`)
@@ -277,6 +285,7 @@ Single-letter presets are permanent aliases that forward all additional flags (i
 - **Contextual keywords (usable as normal identifiers outside their syntactic positions):**
   - `req` and `ens` mark preconditions and postconditions on function or extern headers or at the start of the body. `inv` marks loop invariants on `while` and `for`. You can also use all three as variable, parameter, struct field, enum payload, function, and method names.
   - `use` introduces a scoped binding in `use x = expr` and exposes parameter fields in `f(use p Point)`. In a parameter list, `use S` still names a parameter `S` of default type `uint`. Write `use: Point` for a parameter named `use`.
+  - `pkg` marks a package-visible top-level declaration at the start of a declaration. It remains an ordinary identifier elsewhere, including `pkg(...)`, `pkg.method(...)` and typed constants named `pkg`. `mmio` is an effect name in `uses` lists, not a reserved keyword.
   - `with` opens a field scope in `with p` and standalone `with(p)`. Use `v = with(p)` for a call. Tight `with[i]` indexes the variable. Put a space before an array literal to open a scope, as in `with [p][0]`.
   - `move` introduces an owned closure with a braced body in `move || { ... }` or `move |b byte| { ... }`. Keep the braces around a single expression. Owned parameters must be numeric or `bool`. An owned closure cannot supply a scoped `Fn` argument. Parenthesized `in` lists allow adjacent items, so `x in (1+move || { 2 }())` still has two items, `1+move` and `|| { 2 }()`. To use an owned closure there, parenthesize the closure itself, as in `x in ((move || { 2 })())`.
   - `arena` is a keyword immediately after `trust` in `trust arena { ... }` or `trust arena: stmt`. Elsewhere it is a normal identifier.
@@ -288,8 +297,8 @@ Single-letter presets are permanent aliases that forward all additional flags (i
 ## Reproducible Build Contract (`Stable v0.7+`)
 
 - Run `python3 bench/repro_check.py --strict` to check the reproducible build guarantees in this checkout.
-- **Bit-exact direct binaries:** `aarch64`, `aarch64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `aarch64-raw`, `x86_64-raw`, and `c11` outputs are byte-identical across different working directories, consecutive builds separated by wall-clock time, `bin/qq` vs `bin/qq-a64`, and self-hosted bootstrap stages (`s2 == s3`).
-- **Zero environment leakage** — PE32+ binaries emit `TimeDateStamp == 0x00000000`. `bin/qq` and `bin/qq-a64` contain zero `/Users/` or `/tmp/` path strings (`strings` check enforced in `repro_check.py`). C11 output is identical for absolute and relative input paths.
+- **Bit-exact outputs:** `bench/repro_check.py` builds `aarch64`, `aarch64-linux`, `aarch64-raw`, `x86_64-linux`, `x86_64-windows`, `x86_64-raw`, `riscv64-linux`, `riscv64-raw`, `riscv32-raw`, `wasm32`, `wasm32-wasi` and `c11`. It checks output bytes across working directories and compares `bin/qq` with the host direct executable. The script also checks repeated builds of selected targets and selfhost builds for C11, AArch64 and Wasm. The host direct executable is `bin/qq-x64` on Linux x86-64 and `bin/qq-a64` elsewhere.
+- **Zero environment leakage** — PE32+ binaries emit `TimeDateStamp == 0x00000000`. `bin/qq` and the host direct executable contain zero `/Users/` or `/tmp/` path strings (`strings` check enforced in `repro_check.py`). C11 output is identical for absolute and relative input paths.
 - **Deterministic tooling outputs:** `qq check --json`, `qq test --json`, `qq check --fix --dry-run --json`, `qq x ... -b N`, `qq doc`, `qq verify --smt-dir`, and `qq sync` (`qq.lock`) emit byte-identical output across repeated runs and directories.
 
 ## Language & Standard Library Evolution Policy

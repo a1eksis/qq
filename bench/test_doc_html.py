@@ -26,6 +26,10 @@ def check(qq: Path, std: Path, tmp: Path):
         assert result.returncode == 0, result
         return result.stdout
 
+    symbol = doc("std/html.Tag.attr")
+    assert "Signature: Tag.attr(key str) ?str" in symbol, symbol
+    assert "Documentation: First raw value" in symbol, symbol
+
     base = tmp / "base.qq"
     base.write_text("other() uint: 3\n")
     src = tmp / "a&b'c.qq"

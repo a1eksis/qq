@@ -21,7 +21,7 @@ pub(super) const C11_FS_AT: &str = r#"static uint64_t qq_fs_at(uint64_t f,uint64
  if(!op)return 0;
  unsigned a=op&255;
  uint64_t aux=op>>8;
- if(!a||a>11||(f!=UINT64_MAX&&f>INT32_MAX)||aux>INT32_MAX)return -2;
+ if(!a||a>12||(f!=UINT64_MAX&&f>INT32_MAX)||aux>INT32_MAX)return -2;
  if((aux&&a!=6&&a!=8&&a!=9)||(a==9&&aux>07777)||(a!=6&&qn))return -2;
  int d=f==UINT64_MAX?AT_FDCWD:(int)f;
  struct stat st;
@@ -50,7 +50,7 @@ pub(super) const C11_FS_AT: &str = r#"static uint64_t qq_fs_at(uint64_t f,uint64
   return st.st_dev==z.st_dev&&st.st_ino==z.st_ino;
  }
  int fl=O_NOFOLLOW|O_CLOEXEC;
- if(a==1||a==11)fl|=O_DIRECTORY;
+ if(a==1||a==11||a==12)fl|=O_DIRECTORY;
 #ifdef __linux__
  if(a==1)fl|=0x200000; /* O_PATH */
 #endif
@@ -59,6 +59,7 @@ pub(super) const C11_FS_AT: &str = r#"static uint64_t qq_fs_at(uint64_t f,uint64
  int x=openat(d,s,fl,(mode_t)aux);
  if(x<0)return a==1&&errno==ENOENT?-1:-2;
  if(a==2&&(fstat(x,&st)||!S_ISREG(st.st_mode))){close(x);return -2;}
+ if(a==12&&(fstat(x,&st)||!S_ISDIR(st.st_mode))){close(x);return -2;}
  if(a==11){
   int ok=!fstat(x,&st)&&S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&!fchmod(x,0700);
   return !close(x)&&ok?0:-2;

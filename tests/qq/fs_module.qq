@@ -1,6 +1,17 @@
 import std/fs.*
 import std/str
 
+_durable_parent_supported() bool uses io:
+ if sys_fs_at(-1,0,"","")!=0: return false
+ parent=sys_fs_at(-1,1,".","")
+ if parent<0: return false
+ sync=sys_fs_at(parent,12,".","")
+ _=close_fd(parent as uint)
+ if sync<0: return false
+ ok=file_sync(sync as uint,false)==0
+ closed=close_fd(sync as uint)==0
+ ok&&closed
+
 test "fs read, write, File, atomic, temp, and walk_dir":
  td=temp_dir_new("qq_fs_test_")?
  root=td.as_str()
@@ -48,10 +59,17 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  assert(b2.as_str()=="atomic-v2"&&b2.cap==9)
  write_atomic_ex(p,"atomic-v3",0o644,true)?
  read_into(p,&b2)?; assert(b2.as_str()=="atomic-v3"&&b2.cap==9)
- write_atomic(p,"atomic-durable",true)?
- assert(read_all(p)?.as_str()=="atomic-durable")
- write_atomic_ex(p,"atomic-durable-ex",0o644,false,false,true)?
- assert(read_all(p)?.as_str()=="atomic-durable-ex")
+ if _durable_parent_supported():
+  write_atomic(p,"atomic-durable",true)?
+  assert(read_all(p)?.as_str()=="atomic-durable")
+  write_atomic_ex(p,"atomic-durable-ex",0o644,false,false,true)?
+  assert(read_all(p)?.as_str()=="atomic-durable-ex")
+ else:
+  rejected=false
+  write_atomic(p,"unsupported",true) !io { rejected=true }
+  assert(rejected&&read_all(p)?.as_str()=="atomic-v3")
+  listing=list_dir(root)?
+  for name,_ in listing.iter(): assert(!str.starts_with(name,".qq.tmp."))
  wa_dir=false; write_atomic(root,"x") !io { wa_dir=true } !_ { assert(false) }; assert(wa_dir)
  wa_mp=f"{root}/no_such_dir/f.txt"
  wa_no=false; write_atomic(wa_mp.as_str(),"x") !open { wa_no=true } !_ { assert(false) }; assert(wa_no)
@@ -242,3 +260,32 @@ test "atomic file publishes only a completed stream":
  make_dir(dst)?
  rejected=false; pending.commit() !io { rejected=true } !write: assert(false)
  assert(rejected&&is_dir(dst)&&list_dir(root)?.len()==1)
+
+test "atomic commit rejects a replaced stage entry":
+ probe=sys_fs_at(-1,0,"","")
+ if probe!=0&&probe!=2: return
+ dir=temp_dir_new("qq_atomic_stage_")?
+ root=dir.as_str(); dst=f"{root}/dst"
+ defer {
+  remove_all(root) !io: assert(false)
+  dir.close()
+ }
+ write_all(dst,"before")?
+ a=atomic_file(dst)?
+ defer a.close()
+ a.write_all("owned")?
+ entries=list_dir(root)?
+ stage_name=str.buf_new()
+ for name,_ in entries.iter():
+  if name!="dst": stage_name.push(name)
+ entries.close()
+ assert(stage_name.len>0)
+ stage_path=f"{root}/{stage_name.as_str()}"
+ // This replaces the stage before commit's identity check. Concurrent mutation during check-to-rename remains excluded by the documented parent-directory trust requirement.
+ remove_all(stage_path.as_str())?
+ write_all(stage_path.as_str(),"foreign")?
+ rejected=false
+ a.commit() !io { rejected=true } !write: assert(false)
+ old=read_all(dst)?; other=read_all(stage_path.as_str())?
+ defer old.close(); defer other.close()
+ assert(rejected&&old.as_str()=="before"&&other.as_str()=="foreign")

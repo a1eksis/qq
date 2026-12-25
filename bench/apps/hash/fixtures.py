@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Create the qq-hash trees and stream their independent manifest references."""
+import hashlib
+import hmac
+import os
+import stat
+import subprocess
+import struct
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+
+KEY = b"qq-hash benchmark key"
+BLOCK = 128 * 1024
+SMALL_FILES = 20_000
+LARGE_FILES = 8
+LARGE_FILE_BYTES = 128 * 1024 * 1024
+
+
+def reference(root):
+    """Return manifest, total input bytes, and file count using one bounded buffer."""
+    names = sorted(p.relative_to(root).as_posix().encode("utf8")
+                   for p in root.rglob("*") if not p.is_symlink() and p.is_file())
+    body = bytearray(b"QHASH001" + struct.pack("<I", len(names)))
+    total = 0
+    block = bytearray(BLOCK)
+    view = memoryview(block)
+    for raw_name in names:
+        path = root.joinpath(*raw_name.decode("utf8").split("/"))
+        sha = hashlib.sha256()
+        crc = 0
+        size = 0
+        with path.open("rb", buffering=0) as stream:
+            while True:
+                count = stream.readinto(block)
+                if not count:
+                    break
+                chunk = view[:count]
+                sha.update(chunk)
+                crc = zlib.crc32(chunk, crc)
+                size += count
+        body.extend(struct.pack("<I", len(raw_name)))
+        body.extend(raw_name)
+        body.extend(struct.pack("<Q32sI", size, sha.digest(), crc))
+        total += size
+    body.extend(hmac.digest(KEY, body, "sha256"))
+    return bytes(body), total, len(names)
+
+
+def create_small(root):
+    for i in range(SMALL_FILES):
+        name = f"dir-{i % 200:03}/file-{i:05}.bin"
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(hashlib.shake_256(f"qq-hash-small-{i}".encode()).digest(512))
+
+
+def create_large(root):
+    for i in range(LARGE_FILES):
+        path = root / f"part-{i:02}.bin"
+        with path.open("wb") as stream:
+            for j in range(LARGE_FILE_BYTES // BLOCK):
+                pattern = hashlib.shake_256(f"qq-hash-large-{i}-{j}".encode()).digest(BLOCK)
+                stream.write(pattern)
+
+
+def create_edge(root):
+    records = {
+        "empty": b"",
+        "a/x": b"x",
+        "a-b": b"-",
+        "a.y": b".",
+        "Ω/你好": b"utf8",
+        "with space": b"space",
+        "size-55": b"x" * 55,
+        "size-56": b"x" * 56,
+        "size-64": b"x" * 64,
+        "size-128k": b"x" * BLOCK,
+        "size-128k-plus": b"x" * (BLOCK + 1),
+    }
+    for name, data in records.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    (root / "empty-dir").mkdir()
+    for name, target in (("to-file", "a/x"), ("to-dir", "a"), ("dangling", "absent")):
+        (root / name).symlink_to(target)
+    os.mkfifo(root / "pipe")
+
+
+def check_path_controls(work, bins, modes):
+    root = work / "tree" / "edge"
+    expected = (work / "reference" / "edge.manifest").read_bytes()
+    with tempfile.TemporaryDirectory(prefix="path-controls-", dir=work) as td:
+        directory = Path(td)
+        root_link = directory / "root-link"
+        root_link.symlink_to(root, target_is_directory=True)
+        (directory / "real").mkdir()
+        victim = directory / "victim"
+        victim.write_bytes(b"preserve-output")
+        target = directory / "manifest"
+        for name, binary in bins.items():
+            permissions = set()
+            for mode in modes:
+                def check(src, dst, success):
+                    done = subprocess.run([binary, src, dst, "1", mode], cwd=directory,
+                                          capture_output=True, timeout=20)
+                    if (done.returncode < 0 or (done.returncode == 0) != success or
+                            victim.read_bytes() != b"preserve-output"):
+                        raise AssertionError((name, mode, src, dst, done.returncode, done.stderr))
+                    if success:
+                        if target.is_symlink() or target.read_bytes() != expected:
+                            raise AssertionError((name, mode, dst, "incorrect publication"))
+                        permissions.add(stat.S_IMODE(target.stat().st_mode))
+                        target.unlink()
+                    if sorted(p.name for p in directory.iterdir()) != ["real", "root-link", "victim"]:
+                        raise AssertionError((name, mode, src, dst, "unexpected file after publication"))
+
+                for suffix in ("", "/", "///"):
+                    check(str(root_link) + suffix, target, False)
+                for spelling in ("", ".", "..", "victim/", "victim///", "missing/", "victim/.",
+                                 "victim/..", "missing/../victim", "victim/../victim", "real"):
+                    check(root, spelling, False)
+                # A valid parent followed by .. must still work. Resolve parents in order.
+                check(str(root) + "///", "real/../manifest", True)
+                target.symlink_to(victim.name)
+                check(root, target, True)
+                os.link(victim, target)
+                check(root, "manifest", True)
+            if len(permissions) != 1:
+                raise AssertionError((name, permissions, "publication modes differ"))
+
+
+def prepare(work, variants=("small", "large", "edge")):
+    work.mkdir(parents=True, exist_ok=True)
+    for variant in variants:
+        root = work / "tree" / variant
+        root.mkdir(parents=True, exist_ok=False)
+        if variant == "small":
+            create_small(root)
+        elif variant == "large":
+            create_large(root)
+        elif variant == "edge":
+            create_edge(root)
+        else:
+            raise ValueError("unknown fixture variant " + variant)
+        manifest, total, count = reference(root)
+        expected = work / "reference" / f"{variant}.manifest"
+        expected.parent.mkdir(parents=True, exist_ok=True)
+        expected.write_bytes(manifest)
+        sha = hashlib.sha256(manifest).hexdigest()
+        print(f"{variant} files={count} bytes={total} manifest_sha256={sha}", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: fixtures.py WORK [small large edge ...]")
+    prepare(Path(sys.argv[1]).resolve(), sys.argv[2:] or ("small", "large", "edge"))

@@ -197,6 +197,53 @@ def private_mode(cmd, tmp, settings, drop):
     assert not list((tmp / "private").iterdir())
 
 
+def durable_errors(compiler, tmp, settings):
+    # Report each failure at the correct publication boundary. Move the directory
+    # during the successful write to check which parent is actually synced.
+    (tmp / "sync.qq").write_text("""import std/fs
+
+main() int uses io alloc:
+ fs.write_atomic("out/data","after",true) !io { return 1 } !write { return 2 } !open: return 3
+ 0
+""")
+    (tmp / "sync.c").write_text("""#include <errno.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int __wrap_fsync(int fd) {
+    static int step, fail_at;
+    struct stat st, parent;
+    if (!step) fail_at = getchar() - '0';
+    ++step;
+    if (fstat(fd, &st) || step > 3) _exit(10);
+    if (step == 2) {
+        if (!S_ISREG(st.st_mode)) _exit(11);
+        if (!fail_at && (rename("out", "moved") || mkdir("out", 0700))) _exit(12);
+    } else {
+        const char *name = !fail_at && step == 3 ? "moved" : "out";
+        if (!S_ISDIR(st.st_mode) || stat(name, &parent) ||
+            st.st_dev != parent.st_dev || st.st_ino != parent.st_ino) _exit(13);
+    }
+    if (step == fail_at) { errno = EIO; return -1; }
+    return 0;
+}
+""")
+    run([compiler, "build", "--release", "-t", "c11", "-o", "program.c", "sync.qq"], tmp, settings)
+    run(["cc", "-O1", "program.c", "sync.c", "-Wl,--wrap=fsync", "-o", "sync"], tmp, settings)
+    for step, expected in ((1, 1), (2, 2), (3, 1), (0, 0)):
+        work = tmp / f"case-{step}"
+        out = work / "out"
+        out.mkdir(parents=True)
+        (out / "data").write_bytes(b"before")
+        result = subprocess.run([tmp / "sync"], input=str(step).encode(), cwd=work, env=settings, timeout=10)
+        assert result.returncode == expected, (step, result.returncode)
+        if step == 0:
+            assert not list(out.iterdir())
+            out = work / "moved"
+        assert list(out.iterdir()) == [out / "data"]
+        assert (out / "data").read_bytes() == (b"before" if step in (1, 2) else b"after")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -218,6 +265,10 @@ def main():
         private = dict(settings, TMPDIR=str(tmp / "private-link"))
         targets = [("native", [])]
         if platform.system() == "Linux":
+            for index, compiler in enumerate([qq] + ([args.qqc.resolve()] if args.qqc else [])):
+                work = tmp / f"sync-{index}"
+                work.mkdir()
+                durable_errors(compiler, work, settings)
             for arch, name in (("x86_64", "x86_64"), ("aarch64", "aarch64"), ("riscv64", "riscv64")):
                 if platform.machine() == arch:
                     targets.append((arch + "-linux", []))

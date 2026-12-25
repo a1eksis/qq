@@ -18,6 +18,14 @@ SEEK_END = 2 as int
 
 /// Owned streaming file handle. Scope exit closes it unless ownership moves.
 struct File: fd int, open, _can_pread, _can_pwrite bool
+/// Read-only owned copy of file bytes. This type does not hold an OS mapping.
+struct MmapRo: _bytes str.Buf
+/// Returns the byte length of the copied contents.
+MmapRo.len() uint: _bytes.len
+/// Borrows the copied bytes. The view ends when this owner is closed or dropped.
+MmapRo.bytes() str: _bytes.as_str()
+/// Releases the copied contents and invalidates borrowed views.
+MmapRo.close() uses alloc: _bytes.close()
 /// `size` counts bytes. `mtime` is whole Unix seconds. `mode` contains POSIX file type and permission bits.
 /// Windows approximates permissions from file attributes. WASI supplies type bits only.
 struct Stat: size uint, mtime int, mode uint
@@ -208,6 +216,14 @@ read_limit(path str,max_bytes uint) str.Buf!open|read|limit uses io alloc:
  // Leave room for EOF detection without another stack-buffer read, within the byte cap.
  hint=if sz>0: (if (sz as uint)<67_108_864: (sz as uint)+(((sz as uint)<max_bytes) as uint) else: 67_108_864) else: 0
  fs_ops.read_file_limit(&f,max_bytes,hint)?
+
+/// Copies at most `max_bytes` of file data into a stable, read-only owned buffer. This is not an OS file mapping.
+/// Changes to the source after return do not change `bytes()`. Concurrent writes during the copy
+/// may be reflected in the returned contents. It uses the file-read backends provided by `read_limit`.
+/// Fails `limit` when the file exceeds `max_bytes`.
+mmap_ro(path str,max_bytes uint) MmapRo!open|read|limit uses io alloc:
+ MmapRo{_bytes=read_limit(path,max_bytes)?}
+
 _listing(_raw str.Buf) DirList uses alloc:
  if _raw.len==0: return DirList{}
  s=_raw.as_str(); _entries=vec.new<_DirEnt>(); i=0
@@ -327,10 +343,13 @@ mkdir_all(path str)!io uses io: fs_ops.mkdir_all_d(path,0)?
 /// Missing entries succeed. Volume roots, . and .. are rejected before traversal.
 remove_all(path str)!io uses io alloc: fs_ops.remove_all_impl(path)?
 /// Copies a regular file atomically, preserving read/write/execute permissions subject to umask. Refuses symlinks and zero permission modes.
+/// Path checks and rename are separate. The parent directory must not be concurrently modified by an untrusted process.
 copy_file(src str,dst str)!io uses io: fs_ops.copy_file_impl(src,dst,false,0,false,true)?
 /// Atomically copies using nonzero `mode` subject to umask. `exec_bit` adds execute bits matching read permissions. Zero mode fails `io`.
+/// Path checks and rename are separate. The parent directory must not be concurrently modified by an untrusted process.
 copy_file_ex(src,dst str,exec_bit bool,mode uint=0o644,replace_link bool=false)!io uses io: fs_ops.copy_file_impl(src,dst,exec_bit,mode,replace_link,false)?
 /// Streaming sibling file. Dropping it before commit discards the staged bytes.
+/// Commit path checks and rename are separate. The parent directory must not be concurrently modified by an untrusted process.
 struct AtomicFile: _fd,_parent int, _split uint, _names str.Buf
 /// Opens an exclusive temporary sibling with nonzero permissions subject to umask. Refuses final symlinks.
 atomic_file(path str,mode uint=0o600) AtomicFile!open|io uses io alloc:
@@ -346,7 +365,8 @@ AtomicFile.write_all(data str)!write uses io:
  if !io.write_all_fd(_fd,data):
   _finish(false) !_ {}
   fail write
-/// Closes and renames the stage. Success gives atomic visibility without a durability guarantee.
+/// Closes and renames the stage. A detected stage replacement returns `io` before publication.
+/// Success gives atomic visibility without a durability guarantee.
 AtomicFile.commit()!write|io uses io: _finish(true)?
 /// Discards uncommitted output and releases resources. May also be called after commit.
 AtomicFile.close() uses io alloc:
@@ -354,9 +374,19 @@ AtomicFile.close() uses io alloc:
  _names.close()
 /// Atomically replaces a regular file via an `O_EXCL` sibling (mode 0600).
 /// `durable=true` syncs the staged file before rename and its parent directory after rename.
+/// A staged-file sync or close failure returns `write` before publication.
+/// An unsupported pinned-directory handle or preflight sync returns `io` before staging.
+/// A detected stage replacement returns `io` before publication.
+/// Parent sync or sync-handle close failure returns `io` after publication.
+/// Path checks and rename are separate. The parent directory must not be concurrently modified by an untrusted process.
 write_atomic(path,data str,durable bool=false)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,0o600,false,false,durable)?
 /// Creates with nonzero `mode` subject to umask. `exec_bit` adds execute bits matching read permissions. Zero mode fails `io`.
 /// `durable=true` syncs the staged file before rename and its parent directory after rename.
+/// A staged-file sync or close failure returns `write` before publication.
+/// An unsupported pinned-directory handle or preflight sync returns `io` before staging.
+/// A detected stage replacement returns `io` before publication.
+/// Parent sync or sync-handle close failure returns `io` after publication.
+/// Path checks and rename are separate. The parent directory must not be concurrently modified by an untrusted process.
 write_atomic_ex(path,data str,mode uint,exec_bit bool,replace_link bool=false,durable bool=false)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,mode,exec_bit,replace_link,durable)?
 /// Generates a random path under `os.temp_dir()` (`<prefix><16hex>`) without creating it.
 temp_file_path(prefix str) str.Buf!io uses io alloc: fs_ops.temp_file_path_impl(prefix)?

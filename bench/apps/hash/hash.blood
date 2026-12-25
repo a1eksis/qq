@@ -1,0 +1,132 @@
+namespace qhash
+
+priv fn collect(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending: Vec<str> = [""]
+    let names: Vec<str> = []
+    while !pending.is_empty() {
+        let rel = pending.pop() catch { NotFound { .. } => break }
+        let dir = std.path.join(root, rel)
+        let entries = std.sys.Fs.list(dir)?
+        for i in 0u64..entries.len() {
+            let name = entries[i].name
+            let child = std.path.join(rel, name)
+            let kind = entries[i].kind
+            if kind is std.sys.FileKind.Other {
+                kind = std.sys.Fs.lstat(std.path.join(dir, name))?.kind
+            }
+            match kind {
+                .File => names.push(move child),
+                .Dir => pending.push(move child),
+                .Symlink => {},
+                .Other => {},
+            }
+        }
+    }
+    names.sort_by { (a: str, b: str) -> Ordering => std.bytes.cmp(a, b) }
+    names
+}
+
+priv fn record(root: str, name: str, mut block: std.bytes.Bytes, mut output: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(root, name), .ReadNonBlockNoFollow)?
+    let hash = std.crypto.Sha256.new()
+    let total = 0u64
+    let crc = 0u32
+    loop {
+        block.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut block, 131072u64) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                hash.wipe()
+                fail e
+            },
+        }
+        if n == 0u64 { break }
+        total += n
+        let chunk = block.view_of()
+        hash.update(chunk)
+        crc = std.hash.crc32_from(crc, chunk)
+    }
+    let digest = hash.finish()
+    std.sys.Fs.close(move fd)?
+    output.push_u32_le(name.len().to_u32())
+    output.push_str(name)
+    output.push_u64_le(total)
+    output.push_bytes(digest)
+    output.push_u32_le(crc)
+}
+
+priv fn records(root: str, names: [str], mut output: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let block = std.bytes.Bytes.with_capacity(131072u64)
+    for i in 0u64..names.len {
+        record(root, names[i], mut block, mut output)?
+    }
+}
+
+priv fn parallel(root: str, names: [str], workers: u64, mut output: std.bytes.Bytes)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count = if workers < names.len { workers } else { names.len }
+    if count == 0u64 { return }
+    let batches = std.tasks.for_n_bounded(count, count, { i =>
+        let start = names.len * i / count
+        let end = names.len * (i + 1u64) / count
+        let part = std.bytes.Bytes.with_capacity((end - start) * 80u64)
+        let result: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            records(root, names[start..end], mut part)?
+            Result.Ok(move part)
+        } catch {
+            e => Result.Err(e),
+        }
+        result
+    })
+    for i in 0u64..batches.len() {
+        match batches[i] {
+            .Ok(part) => output.push_bytes(part.view_of()),
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+priv fn run(root: str, dst: str, workers: u64, durable: bool) -> u8
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(root)?
+    if !(st.kind is std.sys.FileKind.Dir) { return 1u8 }
+    let names = collect(root)?
+    let output = std.bytes.Bytes.with_capacity(44u64 + names.len() * 80u64)
+    output.push_str("QHASH001")
+    output.push_u32_le(names.len().to_u32())
+    if workers == 1u64 {
+        records(root, names, mut output)?
+    } else {
+        parallel(root, names, workers, mut output)?
+    }
+    let tag = std.crypto.hmac_sha256("qq-hash benchmark key", output.view_of())
+    output.push_bytes(tag)
+    if durable {
+        std.sys.Fs.write_durable(dst, output.view_of(), std.os.SyncMode.Stable)?
+    } else {
+        std.sys.Fs.write_atomic(dst, output.view_of())?
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 4u64 || args[2u64].starts_with("+") { return 2u8 }
+        let workers = std.num.parse_u64(args[2u64]) catch {
+            std.Malformed { .. } => return 2u8,
+            std.Overflow { .. } => return 2u8,
+        }
+        if workers == 0u64 || workers > 64u64 { return 2u8 }
+        let durable = args[3u64] == "--durable"
+        if !durable && args[3u64] != "--no-fsync" { return 2u8 }
+        let path = args[0u64]
+        let end = path.len()
+        while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+        run(path[0u64..end].clone(), args[1u64], workers, durable) catch {
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
+}

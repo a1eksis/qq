@@ -50,6 +50,7 @@ Run these from the repository root on Linux x86-64 with `QQ_BIN` set as above.
 - [qq-rg](rg/README.md#run) counts matching lines per file in parallel. The full run searches a subset of Linux 6.12 with three ASCII patterns.
 - [qq-http](http/README.md#run) takes JSON at `POST /usage` over loopback. The smoke run checks account and region totals and replays the timing records from CSV. Pass `--qq "$QQ_BIN"` to the builder if your compiler is outside `bin/`.
 - [qq-gzip](gzip/) compresses a 200 MiB file in chunks of up to 65,535 bytes. Each chunk gets its own gzip member. GNU gzip and Python zlib each write one member for the whole file. Compare output sizes as well as times.
+- [qq-hash](hash/) streams SHA-256 and CRC-32 over 20,000 small files and 1 GiB of file data, then authenticates the sorted manifest with HMAC-SHA-256. Each executable measures `--no-fsync` and `--durable` modes.
 
 Check qq-data and qq-rg on small fixtures with Python 3.11+, Clang and GNU strip. Neither check downloads a dataset.
 

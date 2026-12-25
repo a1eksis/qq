@@ -155,22 +155,11 @@ _open_stage(parent int,name bytes,mode uint) int!open|io uses io:
   if _kind(parent,stage)==fs.PK_MISSING: fail open
  fail io
 
+// Entry checks and rename are separate syscalls. Callers must exclude hostile directory writers.
 _publish(parent int,stage,dst str,replace_link bool)!io uses io:
  _kind(parent,stage)==fs.PK_FILE&&_replaceable(_kind(parent,dst),replace_link) else io
  if parent<0: sys_rename(stage,dst)==0 else io
  else: fs_at.rename_at(parent,stage,parent,dst)==0 else io
-
-// A durable replacement flushes the staged bytes before publication and the
-// containing directory after the rename. A missing directory descriptor is
-// an error instead of an implied no-op.
-_sync_parent(parent int,dir str)!io uses io:
- d="."
- if dir.len>0: d=dir
- fd=open_fd(d,0,0)
- fd>=0 else io
- rc=file_sync(fd as uint,false)
- _=close_fd(fd as uint)
- rc==0 else io
 
 _stage_name(dir str,tbuf bytes) bytes!io:
  pfx=".qqcp."
@@ -178,6 +167,25 @@ _stage_name(dir str,tbuf bytes) bytes!io:
  for i,c in dir: tbuf[i]=c
  for i,c in pfx: tbuf[dir.len+i]=c
  tbuf[..dir.len+pfx.len+32]
+
+// Check the entry while the stage handle is still open. A reused name belongs to another file.
+_finish_stage(fd,parent int,stage,dst str,commit,replace_link bool)!write|io uses io:
+ owned=parent<0&&!fs_at.windows()||fs_at.same_file(fd,stage,if parent>=0: parent else: 0)==1
+ rc=close_fd(fd as uint)
+ owned else io
+ published=false
+ defer { if !published: _discard(parent,stage) }
+ rc==0 else write
+ if !commit: return
+ _publish(parent,stage,dst,replace_link)?
+ published=true
+
+_copy_stream(fd,out int) bool uses io:
+ buf byte[65536]
+ while true:
+  n=io.read_bytes_fd(fd as uint,buf[..]) !read: return false
+  if n==0: return true
+  if !io.write_all_fd(out,buf[..n] as str): return false
 
 _copy_file_at(sp int,src str,dp int,dst str,exec_bit bool,mode uint,replace_link,preserve_mode bool)!io uses io:
  _kind(sp,src)==fs.PK_FILE else io
@@ -203,19 +211,10 @@ _copy_file_at(sp int,src str,dp int,dst str,exec_bit bool,mode uint,replace_link
  tbuf byte[4096]
  name=_stage_name(dir,tbuf[..])?
  out=_open_stage(dp,name,mode) !_: fail io
- stage=name as str
- published=false
- defer { fs_at.close(out); if !published: _discard(dp,stage) }
- buf byte[65536]
- while true:
-  n=io.read_bytes_fd(fd as uint,buf[..]) !read: fail io
-  if n==0: break
-  io.write_all_fd(out,buf[..n] as str) else io
+ ok=_copy_stream(fd,out)
  fs_at.close(fd); fd= -1
- rc=close_fd(out as uint); out=-1
- rc==0 else io
- _publish(dp,stage,dst,replace_link)?
- published=true
+ _finish_stage(out,dp,name as str,dst,ok,replace_link) !_: fail io
+ ok else io
 
 pkg copy_file_impl(src,dst str,exec_bit bool,mode uint,replace_link,preserve_mode bool)!io uses io:
  if !ok_path(src)||!ok_path(dst)||src[src.len-1]=='/'||dst[dst.len-1]=='/': fail io
@@ -262,43 +261,38 @@ pkg atomic_file_impl(path str,mode uint) (int,int,uint,str.Buf)!open|io uses io 
 
 pkg finish_atomic(fd,parent int,names str,split uint,commit bool)!write|io uses io:
  defer fs_at.close(parent)
- stage=names[..split]
- // Check the open handle before closing. A reused stage name belongs to another file.
- if parent>=0||fs_at.windows():
-  if fs_at.same_file(fd,stage,if parent>=0: parent else: 0)!=1 { fs_at.close(fd); fail io }
- published=false
- defer { if !published: _discard(parent,stage) }
- close_fd(fd as uint)==0 else write
- if !commit: return
- _publish(parent,stage,names[split..],false)?
- published=true
+ _finish_stage(fd,parent,names[..split],names[split..],commit,false)?
 
-_write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link,durable bool,name bytes,dir str)!open|write|io uses io:
+_write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link,durable bool,name bytes)!open|write|io uses io:
  if exec_bit: mode=mode_with_exec(mode)
+ sync_fd= -1
+ defer fs_at.close(sync_fd)
+ if durable:
+  // Check directory sync support before staging. The parent stays pinned through rename.
+  sync_fd=fs_at.open_sync_dir_at(parent)
+  sync_fd>=0&&file_sync(sync_fd as uint,false)==0 else io
  fd=_begin_atomic(parent,path,mode,replace_link,name)?
- stage=name as str
- published=false
- defer { fs_at.close(fd); if !published: _discard(parent,stage) }
- io.write_all_fd(fd,data) else write
- if durable: file_sync(fd as uint,false)==0 else write
- rc=close_fd(fd as uint); fd=-1
- rc==0 else write
- _publish(parent,stage,path,replace_link)?
- published=true
- if durable: _sync_parent(parent,dir)?
+ ok=io.write_all_fd(fd,data)&&(!durable||file_sync(fd as uint,false)==0)
+ _finish_stage(fd,parent,name as str,path,ok,replace_link)?
+ ok else write
+ if durable:
+  rc=file_sync(sync_fd as uint,false)
+  cr=close_fd(sync_fd as uint); sync_fd= -1
+  rc==0&&cr==0 else io
 
 pkg write_atomic_impl(path,data str,mode uint,exec_bit,replace_link,durable bool)!open|write|io uses io alloc:
  if !ok_path(path)||path[path.len-1]=='/': fail io
- dir=paths.sibling_prefix(path,_windows_path(path)?)
- dir.len<path.len else io
  if fs_at.supported():
   pair=fs_at.parent(path) !io: fail open
   defer fs_at.close(pair.0)
   name byte[40]
   for i,c in _ATOMIC_PREFIX: name[i]=c
-  return _write_atomic_at(pair.0,pair.1,data,mode,exec_bit,replace_link,durable,name[..],dir)?
+  return _write_atomic_at(pair.0,pair.1,data,mode,exec_bit,replace_link,durable,name[..])?
+ if durable: fail io
+ dir=paths.sibling_prefix(path,_windows_path(path)?)
+ dir.len<path.len else io
  tb=_atomic_name(dir,0)
- _write_atomic_at(-1,path,data,mode,exec_bit,replace_link,durable,tb[..],dir)?
+ _write_atomic_at(-1,path,data,mode,exec_bit,replace_link,false,tb[..])?
 
 pkg temp_file_path_impl(prefix str) str.Buf!io uses io alloc:
  _valid_prefix(prefix) else io

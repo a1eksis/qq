@@ -155,10 +155,11 @@ mod unix {
             return if unsafe { fchmod(child.as_raw_fd(), 0o700) } == 0 { 0 } else { -2 };
         }
         let rc = match act {
-            1 | 2 | 9 => {
+            1 | 2 | 9 | 12 => {
                 let flags = match act {
                     1 => PATH | DIRECTORY,
                     2 => NONBLOCK | NOCTTY,
+                    12 => DIRECTORY,
                     _ if aux <= 0o7777 => CREATE_EXCL,
                     _ => return -2,
                 };

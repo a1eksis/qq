@@ -1,0 +1,29 @@
+import std/fs
+
+test "fs mmap_ro owns immutable copied bytes":
+ td=fs.temp_dir_new("qq_fs_mmap_")?
+ root=td.as_str()
+ defer {
+  fs.remove_all(root) !io: assert(false)
+  td.close()
+ }
+ path=f"{root}/data"
+ fs.write_all(path,"before")?
+ view=fs.mmap_ro(path,64)?
+ defer view.close()
+ assert(view.len()==6&&view.bytes()=="before")
+ fs.write_all(path,"")?
+ fs.write_all(path,"rewritten")?
+ assert(view.bytes()=="before")
+ empty_path=f"{root}/empty"
+ fs.write_all(empty_path.as_str(),"")?
+ empty=fs.mmap_ro(empty_path.as_str(),0)?
+ assert(empty.len()==0&&empty.bytes().len==0)
+ empty.close()
+ fs.write_all(path,"four")?
+ exact=fs.mmap_ro(path,4)?
+ assert(exact.bytes()=="four")
+ exact.close()
+ limited=false
+ _=fs.mmap_ro(path,3) !limit { limited=true; fs.MmapRo{} } !_ { assert(false); fs.MmapRo{} }
+ assert(limited)

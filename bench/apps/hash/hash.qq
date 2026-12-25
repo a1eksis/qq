@@ -1,0 +1,81 @@
+import std/bytes
+import std/crypto
+import std/fs
+import std/io
+import std/par
+import std/str
+import std/vec
+
+struct Digest:
+ size uint
+ sha byte[32]
+ crc word
+ ok bool
+
+digest(path str,chunk bytes) Digest uses io:
+ f=fs.open(path) !open: return Digest{}
+ sha=crypto.sha256_init()
+ crc word=0
+ size=0
+ while true:
+  n=f.read_into(chunk[..]) !read: return Digest{}
+  if n==0: break
+  sha.update_bytes(chunk[..n])
+  crc=bytes.crc32_bytes(chunk[..n],crc)
+  size+=n
+ Digest{=size sha=sha.finish_bytes() =crc ok=true}
+
+scan(files vec.Vec<str.Buf>) vec.Vec<Digest> uses alloc io:
+ chunk byte[131072]
+ result=vec.with_cap<Digest>(files.len)
+ for i..files.len: result.push(digest(files[i].as_str(),chunk[..]))
+ result
+
+manifest(root,out str,workers uint,durable bool)!io|open|write|thread uses alloc io sync:
+ while root.len>1&&root[root.len-1]=='/': root=root[..root.len-1]
+ if fs.path_kind(root)!=fs.PK_DIR: fail io
+ base=if root=="/": 1 else: root.len+1
+ walked=fs.walk_dir(root)?
+ paths=vec.with_cap<str>(walked.len())
+ for path,kind in walked:
+  if kind==fs.PK_FILE: paths.push(path)
+ paths.sort()
+ n=paths.len
+ tasks=vec.new<par.Future<vec.Vec<Digest>>>()
+ for i in 1..workers:
+  files=vec.with_cap<str.Buf>(n*(i+1)/workers-n*i/workers)
+  for j in n*i/workers..n*(i+1)/workers: files.push(str.buf_from(paths[j]))
+  tasks.push(par.go(scan,files)?)
+ chunk byte[131072]
+ results=vec.with_cap<Digest>(n)
+ for i..n/workers: results.push(digest(paths[i],chunk[..]))
+ for i..tasks.len:
+  part=tasks[i].join()
+  results.extend_slice(part[..])
+ mac=crypto.hmac_sha256_init("qq-hash benchmark key")
+ block=str.buf_with_cap(12+paths.len*80)
+ block.push("QHASH001")
+ bytes.push_u32_le(&block,paths.len)
+ for i..paths.len:
+  info=results[i]
+  info.ok else io
+  name=paths[i][base..]
+  bytes.push_u32_le(&block,name.len)
+  block.push(name)
+  bytes.push_u64_le(&block,info.size)
+  block.push(info.sha[..] as str)
+  bytes.push_u32_le(&block,info.crc as uint)
+ mac.update_str(block.as_str())
+ tag=mac.finish_bytes()
+ block.push(tag[..] as str)
+ fs.write_atomic_ex(out,block.as_str(),0o600,false,true,durable)?
+
+main() int uses alloc io sync:
+ if args_len()!=5: return 2
+ workers=str.parse_u64_strict(arg(3)) !_: return 2
+ if workers<1||workers>64: return 2
+ mode=arg(4)
+ durable=mode=="--durable"
+ if !durable&&mode!="--no-fsync": return 2
+ manifest(arg(1),arg(2),workers,durable) !_ { io.eprintln("could not publish manifest"); return 1 }
+ 0

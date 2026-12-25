@@ -271,7 +271,14 @@ emit_bin64(g *RGen, op, ty uint) uses alloc:
 
 _emit_bin(g *RGen, ex Expr, ty uint):
  op = ex.a
- if op == BO_LAND || op == BO_LOR { emit_val(g, ex.b, 0); j_sc = g.a.b_fwd(if op == BO_LAND: BR_EQ else: BR_NE, A0, ZERO); emit_val(g, ex.c, 0); g.a.patch_j_here(j_sc); return }
+ if op == BO_LAND || op == BO_LOR:
+  use brs = vec.new<uint>()
+  rv32_opt.emit_br_list32(g, ex.b, op == BO_LOR, &brs)
+  rv32_opt.emit_br_list32(g, ex.c, op == BO_LOR, &brs)
+  g.a.li(A0, if op == BO_LAND: 1 else: 0); j_end = g.a.j_fwd()
+  for j in brs: g.a.patch_j_here(j)
+  g.a.li(A0, if op == BO_LAND: 0 else: 1); g.a.patch_j_here(j_end)
+  return
  lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
  if is_cmp(op) && g.sm.is_opt(lt) { emit_val(g, numeric.opt_arg(g.sm, ex.b, ex.c), 0); g.a.load_sz(A0, A0, g.sm.ty_size(g.sm.unwrap_opt(lt)) as int, 1, false); if op == BO_EQ { g.a.seqz(A0, A0) }; return }
  if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):

@@ -3,7 +3,7 @@
 import std/bytes: r_u32_le, r_u64_le
 import std/math
 import std/str
-import std/str_float: Mant, POW10, POW10_HI
+import std/str_float: Mant, POW10, POW10_HI; import std/str_scan as scan
 
 _decimal_slow(digits str,e int) f64:
  a=Mant{}; b=Mant{}
@@ -231,6 +231,55 @@ pkg hex4(ptr const *byte,n,p uint) ?uint uses mem:
 // XOR 2 permutes controls 0..31 and maps the quote to 32. Only the first flagged byte is exact.
 pkg str_marks(w uint) uint:
  (((w^0x0202_0202_0202_0202)-0x2121_2121_2121_2121)|((w^0x5c5c_5c5c_5c5c_5c5c)-_SWAR_ONES))&~w&_SWAR_HIGH
+
+pkg pair_window(s str,p uint) uint:
+ if s.len-p>=8: return scan.u64_at(s[p..p+8],0)
+ scan.u64_at(s[s.len-8..],0)>>((8-(s.len-p))<<3)
+
+pkg pair_plain_end(s str,p uint) uint:
+ n=s.len
+ if p>=n: return 0
+ c=s[p]
+ if c-'0'<=9:
+  i=p+1
+  if c!='0':
+   while i<n&&s[i]-'0'<=9: i++
+  return i
+ elif c=='"'&&n>=8&&n-p>=2:
+  w=pair_window(s,p+1); m=(str_marks(w)|w)&_SWAR_HIGH
+  if m!=0:
+   i=p+1+(ctz(m)>>3)
+   if i<n&&s[i]=='"': return i+1
+ elif c=='t'&&n-p>=4&&s[p..p+4]=="true": return p+4
+ elif c=='f'&&n-p>=5&&s[p..p+5]=="false": return p+5
+ elif c=='n'&&n-p>=4&&s[p..p+4]=="null": return p+4
+ 0
+
+/// Scans compact ASCII objects with simple values and returns raw value spans.
+pkg pair_spans(s,a,b str) ?(uint,uint,uint,uint):
+ n=s.len
+ if n<2||s[0]!='{'||s[n-1]!='}': return none
+ if n==2: return (0,0,0,0)
+ p=1; al=0; ah=0; bl=0; bh=0; fa=false; fb=false; same=a==b
+ while p<n-1:
+  if s[p]!='"'||n<8: return none
+  ks=p+1
+  if n-ks<3: return none
+  w=pair_window(s,ks); m=(str_marks(w)|w)&_SWAR_HIGH
+  shift=ctz(m|0x8000_0000_0000_0000)&56
+  if ((w>>shift)&0xffff)!=0x3a22: return none
+  ke=ks+(shift>>3); vs=ke+2; if vs>=n: return none
+  ve=pair_plain_end(s,vs)
+  if ve==0||ve>=n: return none
+  if !fa&&ke-ks==a.len&&s[ks..ke]==a:
+   al=vs; ah=ve; fa=true
+   if same { bl=al; bh=ah; fb=true }
+  elif !same&&!fb&&ke-ks==b.len&&s[ks..ke]==b:
+   bl=vs; bh=ve; fb=true
+  if s[ve]==','&&n-ve>1&&s[ve+1]=='"': p=ve+1
+  elif s[ve]=='}'&&ve==n-1: return (al,ah,bl,bh)
+  else: return none
+ none
 
 pkg push_str_esc(b *str.Buf,s str,i,o uint,close_quote bool=true) uses alloc:
  n=s.len

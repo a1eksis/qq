@@ -1,6 +1,7 @@
 /// HTTP Host authority, request-target, and keep-alive helpers shared by `std/http` and `std/http_frame`.
 import std/http
 import std/http_frame
+import std/http_wire
 import std/str
 import std/str_hex
 import std/url
@@ -127,6 +128,29 @@ _is_close_delim(raw const *str.Buf, hs const *vec.Vec<http.Header>, st uint) boo
   if h.name_len == 17 && (s[h.name_off] | 32) == 't' && str.eq_ignore_ascii(s[h.name_off..h.name_off + 17], "transfer-encoding"): return false
  true
 
+pkg requires_upgrade(status uint) bool: status in 101, 426
+
+// RFC 9110 §7.8 requires one or more protocols and an Upgrade connection option.
+pkg valid_upgrade(value str) bool:
+ items = str.split_by(value, ',')
+ while items.next() as item:
+  protocol = str.trim(item)
+  i = http_wire.token(protocol, 0, protocol.len) else return false
+  if i == protocol.len: continue
+  if protocol[i] != '/': return false
+  if (http_wire.token(protocol, i + 1, protocol.len) ?? 0) != protocol.len: return false
+ true
+
+pkg has_upgrade(value str) bool:
+ options = str.split_by(value, ',')
+ while options.next() as opt:
+  if str.eq_ignore_ascii(str.trim(opt), "upgrade"): return true
+ false
+
+pkg connection(keep, upgrade bool) str:
+ if upgrade: return if keep: "Connection: Upgrade\r\n" else: "Connection: close, Upgrade\r\n"
+ if keep: "Connection: keep-alive\r\n" else: "Connection: close\r\n"
+
 /// Evaluates RFC 9112 §9.3 connection persistence from HTTP version, framing, and `Connection` headers.
 pkg eval_keep_alive(raw const *str.Buf, hs const *vec.Vec<http.Header>, is_req bool,
  status uint = 0, is_head bool = false) bool:
@@ -165,3 +189,26 @@ test "request-target validation enforces RFC 9112 forms":
  for bad in ["example.com", "example.com:65536", ":443", "[::1]", "[v1.a:443]", "[::1]:", "[::1]:80:81"]:
   assert(!valid_target("CONNECT", bad))
  assert(valid_target("CONNECT", "[v1.a:443]:80"))
+
+test "Upgrade names its Connection option and a 101 switches away from HTTP":
+ for keep in [false, true]:
+  req = http_frame.build_req("GET", "h", 80, "/", "Upgrade: demo/2, demo/1", "", false, 80, keep)?
+  sent = http.parse_req_buf(req, 0)?
+  assert(sent.header("Connection") == (if keep: "Upgrade" else: "close, Upgrade"))
+  assert(sent.should_keep_alive() == keep)
+  for code in [101, 426]:
+   raw = http_frame.resp_prefix(code, "uPgRaDe: demo/2", "", http.status_text(code), keep)?
+   response = http.parse_resp_buf(raw, 0)?
+   assert(response.header("Connection") == (if code == 101 || keep: "Upgrade" else: "close, Upgrade"))
+   assert(response.should_keep_alive() == (code != 101 && keep))
+ for code in [101, 426]:
+  for hdr in ["", "Upgrade:", "Upgrade: foo/", "Upgrade: a /2", "Upgrade: a,,b"]:
+   b = http_frame.resp_prefix(code, hdr, "", "Status") !badhttp: str.buf_new()
+   assert(b.len == 0)
+ ordered = "Connection: keep-alive, uPgRaDe\r\nUpgrade: demo"
+ ok = http_frame.build_req("GET", "h", 80, "/", ordered, "", true, 80)?
+ parsed = http.parse_req_buf(ok, 0)?
+ assert(parsed.headers.len == 3 && parsed.header("Connection") == "keep-alive, uPgRaDe")
+ bad = "Connection: no-upgrade\r\nUpgrade: demo"
+ rejected = http_frame.build_req("GET", "h", 80, "/", bad, "", true, 80) !badhttp: str.buf_new()
+ assert(rejected.len == 0)

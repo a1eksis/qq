@@ -1,14 +1,8 @@
 /// Internal HTTP/1.1 framing, keep-alive connection helpers, and TLS HTTP helpers for `std/http`.
 /// Pure safe `.qq`: zero `trust`, zero `uses mem`.
 
-import std/bytes
-import std/http
-import std/http_host
-import std/http_wire
-import std/net
-import std/str
-import std/tls_net
-import std/vec
+import std/bytes; import std/http; import std/http_host; import std/http_wire
+import std/net; import std/str; import std/tls_net; import std/vec
 
 const _MAX_HDR uint = 65536
 const _MAX_HDR_COUNT uint = 256
@@ -306,16 +300,16 @@ pkg read_tcp(c *net.TcpStream, rbuf ?*str.Buf, max_body, kind, dl uint, ready ui
  (raw, hs, h, st.close_delim)
 
 /// Validates `Name: Value` lines (`\r\n`-sep). `mode`: 0=resp, 1=req, 2=ordered req.
-/// Returns 0 invalid, else bitmask: 1=ok, 2=TE:chunked, 4=Host, 8=Connection, 16=Content-Length.
+/// Returns zero on failure. Bits mark valid (1), chunked (2), Host (4), Connection (8), Content-Length (16) and Upgrade (32).
 _check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = "", connect bool = false, def_port uint = 0) uint:
  if eh.len == 0: return 1
  if eh.len > _MAX_HDR: return 0
- i = 0; fl = 1; hcnt = 0
+ i = 0; fl = 1; hcnt = 0; conn_upgrade = false
  while i < eh.len:
   hcnt++
   if hcnt > _MAX_HDR_COUNT: return 0
   h = _header_line(eh, eh.len, &i) else return 0
-  if !(h.name_len in 4, 10, 14, 17): continue
+  if !(h.name_len in 4, 7, 10, 14, 17): continue
   nm = eh[h.name_off..h.name_off + h.name_len]; vl = eh[h.val_off..h.val_off + h.val_len]
   if nm.len == 14 && str.eq_ignore_ascii(nm, "content-length"):
    if mode != 2 || (fl & 16) != 0: return 0
@@ -324,7 +318,11 @@ _check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = ""
    fl |= 16
   elif nm.len == 10 && str.eq_ignore_ascii(nm, "connection"):
    if mode != 2 || (fl & 8) != 0: return 0
+   conn_upgrade = http_host.has_upgrade(vl)
    fl |= 8
+  elif nm.len == 7 && str.eq_ignore_ascii(nm, "upgrade"):
+   if !http_host.valid_upgrade(vl): return 0
+   fl |= 32
   elif nm.len == 4 && str.eq_ignore_ascii(nm, "host"):
    if mode == 1: return 0
    if mode == 2:
@@ -333,6 +331,7 @@ _check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = ""
   elif nm.len == 17 && str.eq_ignore_ascii(nm, "transfer-encoding"):
    if mode != 0 || (fl & 2) != 0 || !str.eq_ignore_ascii(vl, "chunked"): return 0
    fl |= 2
+ if (fl & 32) != 0 && (fl & 8) != 0 && !conn_upgrade: return 0
  // Count the fields the writer still needs to add.
  if mode != 0 && (fl & 4) == 0: hcnt++
  if (fl & 8) == 0: hcnt++
@@ -366,7 +365,7 @@ pkg prepare_req(buf ?[]byte, method, host str, port uint, path, eh, body str,
  if (hf & 4) == 0:
   if authority.len > 0 { rb.push("Host: "); rb.push(authority); rb.push("\r\n") }
   else: http_wire.push_host(&rb, host, port, def_port)
- if (hf & 8) == 0: rb.push(if keep_alive: "Connection: keep-alive\r\n" else: "Connection: close\r\n")
+ if (hf & 8) == 0: rb.push(http_host.connection(keep_alive, (hf & 32) != 0))
  if !raw_order: http_wire.push_extra(&rb, eh)
  if want_len && (hf & 16) == 0:
   rb.push("Content-Length: "); rb.push_u64(body.len); rb.push("\r\n")
@@ -380,6 +379,7 @@ pkg resp_prefix(status uint, extra_hdrs, body str, status_s str,
  no_b = no_body_st(status)
  ehk = _check_extra_hdrs(extra_hdrs, 0, 0, !no_b); chunk = (ehk & 2) != 0
  if ehk == 0 || status < 100 || status > 599 || (chunk && _no_framing(status)): fail badhttp
+ if http_host.requires_upgrade(status) && (ehk & 32) == 0: fail badhttp
  if (chunk || no_b || status == 205) && body.len > 0: fail badhttp
  inline_len = if body.len <= INLINE: body.len else: 0
  cap_hint = 104 + extra_hdrs.len + inline_len
@@ -391,7 +391,7 @@ pkg resp_prefix(status uint, extra_hdrs, body str, status_s str,
   b.push(start[..] as str); b.push(status_s); b.push("\r\n")
  http_wire.push_extra(&b, extra_hdrs)
  if !chunk && !no_b { b.push("Content-Length: "); b.push_u64(body.len); b.push("\r\n") }
- b.push(if keep_alive: "Connection: keep-alive\r\n\r\n" else: "Connection: close\r\n\r\n")
+ b.push(http_host.connection(keep_alive || status == 101, (ehk & 32) != 0)); b.push("\r\n")
  b.len <= _MAX_HDR else badhttp
  if inline_len > 0: b.push(body)
  b

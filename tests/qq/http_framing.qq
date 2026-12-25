@@ -167,8 +167,8 @@ test "http parser, security hardening, and loopback":
  assert(dl.header("content-length") == none && dl.status == 204 && dl.body() == "")
  nm = http.get("127.0.0.1", port, "/304", 1024)?
  assert(nm.header("content-length") == none && nm.status == 304 && nm.body() == "")
- sw = http.get("127.0.0.1", port, "/101", 1024)?
- assert(sw.status == 101 && (sw.header("upgrade") ?? "") == "websocket")
+ sw = http.request("GET", "127.0.0.1", port, "/101", "Upgrade: websocket", "", 1024)?
+ assert(sw.status == 101 && sw.header("upgrade") == "websocket" && sw.header("connection") == "Upgrade")
  r1 = http.get("127.0.0.1", port, "/100", 1024)?; assert(r1.status == 200 && r1.body() == "after1xx")
  b100 = false; _ = http.get("127.0.0.1", port, "/100x9", 1024) !badhttp { b100 = true; http.Resp{} } !_ { trap() }
  assert(b100)
@@ -395,7 +395,7 @@ test "http loopback 101 upgrade handoff, coalesced pipelining, get_url normaliza
  sv = http.serve_listen("127.0.0.1", 0)?; port = sv.port()?
  // 101 Switching Protocols preserves trailing bytes in Conn and supports raw read/write handoff.
  cli = net.connect("127.0.0.1", port)?; srv = sv.accept()?
- _ = srv.write_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: custom\r\n\r\nHELLO")?
+ _ = srv.write_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: custom\r\nConnection: Upgrade\r\n\r\nHELLO")?
  cc = http.conn_new(cli)
  up = cc.read_resp(0, false, 5000)?
  assert(up.status == 101 && up.body() == "" && !cc.is_open() && cc.buffered_bytes() == "HELLO")

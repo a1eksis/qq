@@ -221,7 +221,7 @@ write_resp_ex_keepalive(c *Conn, status uint, extra_hdrs, body str, keep bool,
  if !c.stream.open || c.stream.fd < 0: fail net
  ka = keep && c.keep_alive; dl = net.deadline_after(timeout_ms)?
  _write_resp_ex_deadline(&c.stream, status, extra_hdrs, body, dl, ka) !net { c.keep_alive = false; fail net }
- if !ka: c.keep_alive = false
+ if !ka || status == 101: c.keep_alive = false
 
 Conn._send(method, host str, port uint, path, extra_hdrs, body str, keep bool,
  timeout_ms int) (uint, uint)!net|badhttp uses alloc io net:
@@ -337,7 +337,7 @@ status_text(code uint) str:
   301: "Moved Permanently", 302: "Found", 304: "Not Modified"
   400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found"
   405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large"
-  422: "Unprocessable Entity", 429: "Too Many Requests"
+  422: "Unprocessable Entity", 426: "Upgrade Required", 429: "Too Many Requests"
   500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable"
   _: "Unknown"
 
@@ -359,7 +359,7 @@ _write_resp_ex_deadline(c *net.TcpStream, status uint, extra_hdrs, body str,
  _ = c.write_str_deadline(b.as_str(), dl)?
  if body.len > _INLINE: _ = c.write_str_deadline(body, dl)?
 /// For chunked transfer, pass an empty body and use `write_chunk` and `write_chunk_end`.
-/// On a 304, Transfer-Encoding describes the original response. Do not write chunks.
+/// On a 304, Transfer-Encoding describes the original response. Do not write chunks. Include Upgrade for 101 and 426. Use raw I/O after a 101.
 write_resp_ex(c *net.TcpStream, status uint, extra_hdrs, body str)!net uses alloc io net:
  _write_resp_ex_deadline(c, status, extra_hdrs, body, net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
 /// Writes one response within a total header-and-body deadline. A timeout closes `c`.
@@ -368,7 +368,7 @@ write_resp_ex_timeout(c *net.TcpStream, status uint, extra_hdrs, body str, timeo
 _write_resp_deadline(c *net.TcpStream, status uint, ct str, body str,
  dl uint, keep_alive bool = false)!net uses alloc io net:
  no_b = http_frame.no_body_st(status)
- if status < 100 || status > 599 || !http_wire.clean(ct, false) || ((no_b || status == 205) && body.len > 0): fail net
+ if status < 100 || status > 599 || http_host.requires_upgrade(status) || !http_wire.clean(ct, false) || ((no_b || status == 205) && body.len > 0): fail net
  if body.len <= 1792 && ct.len <= 128:
   http_wire.write_resp_small(c, status, status_text(status), ct, body, no_b, dl, keep_alive)?; return
  hb = http_wire.ct_hdr(ct) !badhttp { fail net }

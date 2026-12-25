@@ -11,6 +11,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import cache
 import hashlib
 import importlib.util
 import json
@@ -283,13 +284,42 @@ def invoke(binary, case, source, directory, root, flags, timeout, require_solver
     return rows, data["safety_cfg_cutover"], process.returncode
 
 
+def check_fixture(case, rows, status, is_local, item):
+    """Keep local expectations visible even when imports fail the full check."""
+    local, outside = [], Counter()
+    for row in rows:
+        if is_local(row["file"]):
+            local.append(row)
+        else:
+            outside[row["code"]] += 1
+    local_status = status
+    if outside:
+        item["outside_fixture"] = dict(outside)
+        local_status = int(any(row["level"] == "error" for row in local))
+    item["local_diagnostics"] = dict(Counter(row["code"] for row in local)) if outside else item["diagnostics"]
+    try:
+        check_expectation(case, local, local_status)
+        item["local_ok"] = True
+    except GateError as error:
+        item.update(local_ok=False, local_error=str(error))
+    if outside:
+        # Preserve forbidden text, extra codes and the compiler's actual exit status.
+        check_expectation(case, rows, status)
+        imported = SCFG_CODES.intersection(outside)
+        if imported:
+            raise GateError("SCFG diagnostics outside fixture " + ",".join(sorted(imported)))
+    # Imported diagnostics cannot supply a required count or message.
+    if not item["local_ok"]:
+        raise GateError(item["local_error"])
+
+
 def run_entry(entry, binaries, root, folder, timeout):
     case = entry.case
     fixture_dir = folder / entry.group / case.name.replace("/", "_")
     fixture_dir.mkdir(parents=True)
     directory = fixture_dir if case.clear_qq_std else root
     source = entry.path
-    fixture_paths = set()
+    fixture_paths = {source.resolve()} if source else set()
     if source is None:
         source_relative = case.src_rel if case.extra_files else case.name + ".qq"
         for relative, code in (*case.extra_files, (source_relative, case.code)):
@@ -304,11 +334,21 @@ def run_entry(entry, binaries, root, folder, timeout):
         expected_file = getattr(case, "expected_file", None)
         if expected_file:
             fixture_paths = {(root / expected_file).resolve()}
+    # A selfhost run covers the compiler project. Each std file has its own entry.
+    project = source.parent.resolve() if entry.group == "selfhost" else None
+
+    @cache
+    def is_local(filename):
+        path = (directory / filename).resolve()
+        return path.is_relative_to(project) if project else path in fixture_paths
+
     require_solver_work = has_function_body(source.read_text(encoding="utf-8"))
-    variants = [case.check_flags]
+    # Shadow fixtures still use shadow in the shared matrix. The modes are exclusive.
+    flags = tuple(flag for flag in case.check_flags if flag != "--safety-cfg-shadow")
+    variants = [flags]
     if (case.expected.startswith("err:") and case.expected.split(":", 1)[1] in _NO_WL_CODES
-            and "--warn-leaks" in case.check_flags):
-        variants.append(tuple(flag for flag in case.check_flags if flag != "--warn-leaks"))
+            and "--warn-leaks" in flags):
+        variants.append(tuple(flag for flag in flags if flag != "--warn-leaks"))
     result = {"group": entry.group, "case": case.name, "ok": True, "compilers": {}}
     for variant, flags in enumerate(variants):
         signatures = {}
@@ -324,22 +364,7 @@ def run_entry(entry, binaries, root, folder, timeout):
                 item["globals_checked"] = marker["globals_checked"]
                 if require_solver_work and marker["frontend_ok"] and not marker["fns_checked"]:
                     raise GateError("body-bearing source has no checked functions")
-                local, outside = [], Counter()
-                for row in rows:
-                    if fixture_paths and (directory / row["file"]).resolve() not in fixture_paths:
-                        outside[row["code"]] += 1
-                    else:
-                        local.append(row)
-                if outside:
-                    item["outside_fixture"] = dict(outside)
-                # Keep the full report for forbidden text, extra codes and parity.
-                check_expectation(case, rows, status)
-                if outside:
-                    imported = SCFG_CODES.intersection(outside)
-                    if imported:
-                        raise GateError("SCFG diagnostics outside fixture " + ",".join(sorted(imported)))
-                    # Imported diagnostics cannot supply a required count or message.
-                    check_expectation(case, local, status)
+                check_fixture(case, rows, status, is_local, item)
                 item["ok"] = True
             except GateError as error:
                 result["ok"] = False

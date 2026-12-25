@@ -182,6 +182,24 @@ class FixtureExpectationTests(unittest.TestCase):
         with self.assertRaises(gate.GateError):
             gate.check_expectation(case, [diagnostic("E130")], 1)
 
+    def test_cutover_replaces_shadow_with_and_without_warn_leaks(self):
+        case = Case("capture", "temporal", "check", "err:E130", "f(): _=0\n",
+                    check_flags=("--safety-cfg-shadow", "--freestanding", "--warn-leaks"))
+
+        def run(command, **_kwargs):
+            data = report(ok=False)
+            data["errors"] = [dict(diagnostic("E130"), file=command[-1])]
+            return subprocess.CompletedProcess(command, 1, json.dumps(data), "")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(gate.subprocess, "run", side_effect=run) as calls:
+                result = gate.run_entry(gate.Entry("matrix", case), {"stage0": Path("qqc")}, root, root, 1)
+        self.assertTrue(result["ok"])
+        flags = ["--json", "--safety-cfg-cutover", "--freestanding"]
+        self.assertEqual([call.args[0][2:-1] for call in calls.call_args_list],
+                         [[*flags, "--warn-leaks"], flags])
+
     def test_selfhost_failure_cannot_be_replaced_by_stage0_success(self):
         case = Case("capture", "temporal", "check", "pass", "f(): _=0\n")
         binaries = {"stage0": Path("/compiler/qqc"), "selfhost": Path("/compiler/qq")}
@@ -201,6 +219,7 @@ class FixtureExpectationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["compilers"]["stage0"]["ok"])
         self.assertFalse(result["compilers"]["selfhost"]["ok"])
+        self.assertNotIn("local_ok", result["compilers"]["selfhost"])
 
     def test_equal_codes_with_different_diagnostics_fail_parity(self):
         case = Case("capture", "temporal", "check", "err:E130", "")
@@ -261,6 +280,33 @@ class FixtureExpectationTests(unittest.TestCase):
             for item in result["compilers"].values():
                 self.assertEqual(item["outside_fixture"], {"E130": 2})
                 self.assertIn("outside fixture", item["error"])
+                self.assertEqual(item["local_diagnostics"], {"E130": retained} if retained else {})
+                self.assertEqual(item["local_ok"], retained == 2)
+                if retained == 1:
+                    self.assertIn("at least 2 times, got 1", item["local_error"])
+
+    def test_imports_do_not_hide_std_and_selfhost_local_results(self):
+        binaries = {"stage0": Path("qqc"), "selfhost": Path("qq")}
+        imported = dict(diagnostic("E130"), file="std/lib.qq")
+        for group, path, local in (("std", "std/module.qq", "std/module.qq"),
+                                   ("selfhost", "selfhost/src/main.qq", "selfhost/src/helper.qq")):
+            with self.subTest(group=group), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                entry = gate.Entry(group, Case(path, group, "check", "pass", ""), root / path)
+                entry.path.parent.mkdir(parents=True)
+                entry.path.write_text("f(): _=0\n", encoding="utf-8")
+                marker = report()["safety_cfg_cutover"]
+                rows = [imported, dict(diagnostic("E132"), file=str(root / local))]
+                with patch.object(gate, "invoke", side_effect=[([imported], marker, 1), (rows, marker, 1)]):
+                    result = gate.run_entry(entry, binaries, root, root, 1)
+                first, second = result["compilers"].values()
+                self.assertFalse(first["ok"])
+                self.assertTrue(first["local_ok"])
+                self.assertEqual(first["local_diagnostics"], {})
+                self.assertEqual(second["outside_fixture"], {"E130": 1})
+                self.assertFalse(second["local_ok"])
+                self.assertEqual(second["local_error"], "unexpected rejection E132")
+                self.assertEqual(len(result["parity_errors"]), 1)
 
     def test_generic_diagnostics_must_match_the_declared_source(self):
         binaries = {"stage0": Path("qqc"), "selfhost": Path("qq")}
@@ -272,7 +318,10 @@ class FixtureExpectationTests(unittest.TestCase):
                 root = Path(temporary)
                 answer = (rows, report()["safety_cfg_cutover"], 1)
                 with patch.object(gate, "invoke", return_value=answer):
-                    return gate.run_entry(gate.Entry("matrix", fixture), binaries, root, root, 1)["ok"]
+                    result = gate.run_entry(gate.Entry("matrix", fixture), binaries, root, root, 1)
+                for item in result["compilers"].values():
+                    self.assertEqual(item["local_ok"], result["ok"])
+                return result["ok"]
 
         row = dict(diagnostic("E123"), file="std/vec.qq")
         self.assertTrue(run(case, [row]))

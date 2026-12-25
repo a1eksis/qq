@@ -16,6 +16,8 @@ SCALARS = (("flag", "bool"), ("byte", "byte"), ("signed_byte", "i8"),
            ("signed_word", "i32"), ("wide", "uint"), ("signed_wide", "int"),
            ("single", "f32"), ("double", "f64"))
 SOURCE = "import std/math\nmut _seed int=41\n" + "".join(f"as_{name}(x {ty}) {ty}: x\n" for name, ty in SCALARS) + """
+resize(p uint,n word) uint uses alloc: trust { realloc(p as *byte,n as uint) as uint }
+release_block(p uint) uses alloc: trust { free(p as *byte) }
 seed() int uses state: _seed
 set_seed(x int) uses state: _seed=x
 mag64(b uint) uint: math.f64_bits(math.abs(math.f64_from_bits(b)))
@@ -27,7 +29,7 @@ mag32(b word) word:
  b
 main() {}
 """
-EXPORTS = [f"as_{name}" for name, _ in SCALARS] + ["seed", "set_seed", "mag64", "mag32"]
+EXPORTS = [f"as_{name}" for name, _ in SCALARS] + ["resize", "release_block", "seed", "set_seed", "mag64", "mag32"]
 
 
 def build(qq: Path, target: str, release: bool, out: Path, source: Path, exports=EXPORTS, verify=False, simd=False):
@@ -226,6 +228,17 @@ assert(Object.isFrozen(api));
 assert.equal(api.seed(),0n);
 instance.exports.__qq_init();
 assert.equal(api.seed(),41n);
+// A smaller free block must not prevent tail growth across a page boundary.
+const tiny=api.resize(0n,32),p=api.resize(0n,17),mem=instance.exports.memory;
+api.release_block(tiny);
+new Uint8Array(mem.buffer)[Number(p)]=91;
+for(let n=4096;n<=262144;n+=4096)assert.equal(api.resize(p,n),p);
+assert.throws(()=>api.resize(p,0xffffffff),e=>e.qqTrap===0x12);
+assert.equal(new Uint8Array(mem.buffer)[Number(p)],91);
+const q=api.resize(0n,48);
+assert(q>=p+262144n);
+api.release_block(q);
+api.release_block(p);
 api.set_seed(43);
 assert.equal(bindExports(instance).seed(),43n);
 assert.throws(()=>bindExports({}),TypeError);

@@ -228,30 +228,44 @@ emit_chk_idx_fn(sec *Buf, trap_fn uint) uses alloc mem:
  op(&b, IF); op(&b, VOID); i32c(&b, 5); call(&b, trap_fn); op(&b, UNREACHABLE); op(&b, END)
  lget(&b, 0); op(&b, I32_WRAP); op(&b, END); put_body(sec, &b); b.close()
 
-emit_alloc(sec *Buf, trap_fn uint, has_fl bool) uses alloc mem:
- // (sz: i32) -> i32; locals 1:asz, 2:cur, 3:prev, 4:next, 5:need
- b = str.buf_with_cap(128); b.push_byte(1); b.push_byte(5); b.push_byte(I32)
- lget(&b, 0); i32c_u(&b, 0x7fffffe0); op(&b, I32_GT_U); if_oom(&b, trap_fn)
- lget(&b, 0); i32c(&b, 15); op(&b, I32_ADD); i32c(&b, -16); op(&b, I32_AND); ltee(&b, 1)
- op(&b, I32_EQZ); op(&b, IF); op(&b, VOID); i32c(&b, 16); lset(&b, 1); op(&b, END)
+// Both entry points use locals 1..5 for capacity, current and previous headers,
+// heap end and page count. During resize local 6 retains the old capacity.
+_alloc_block(b *Buf, trap_fn uint, has_fl, resize bool) uses alloc:
+ size = if resize: 1 else: 0
+ lget(b, size); i32c_u(b, 0x7fffffe0); op(b, I32_GT_U); if_oom(b, trap_fn)
+ lget(b, size); i32c(b, 15); op(b, I32_ADD); i32c(b, -16); op(b, I32_AND); ltee(b, 1)
+ op(b, I32_EQZ); op(b, IF); op(b, VOID); i32c(b, 16); lset(b, 1); op(b, END)
  if has_fl:
-  gget(&b, GLOB_FL); lset(&b, 2); i32c(&b, 0); lset(&b, 3)
-  op(&b, BLOCK); op(&b, VOID); op(&b, LOOP); op(&b, VOID)
-  lget(&b, 2); op(&b, I32_EQZ); br_if(&b, 1)
-  lget(&b, 2); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); op(&b, I32_GE_U); op(&b, IF); op(&b, VOID)
-  lget(&b, 3); op(&b, I32_EQZ); op(&b, IF); op(&b, VOID)
-  lget(&b, 2); mem_op(&b, I32_LD, 0, 4); gset(&b, GLOB_FL)
-  op(&b, ELSE); lget(&b, 3); lget(&b, 2); mem_op(&b, I32_LD, 0, 4); mem_op(&b, I32_ST, 0, 4); op(&b, END)
-  lget(&b, 2); i32c(&b, 16); op(&b, I32_ADD); op(&b, RET); op(&b, END)
-  lget(&b, 2); lset(&b, 3); lget(&b, 2); mem_op(&b, I32_LD, 0, 4); lset(&b, 2)
-  br(&b, 0); op(&b, END); op(&b, END)
- gget(&b, GLOB_HP); ltee(&b, 2); lget(&b, 1); i32c(&b, 16); op(&b, I32_ADD); op(&b, I32_ADD); ltee(&b, 4)
- lget(&b, 2); op(&b, I32_LT_U); lget(&b, 4); i32c(&b, -65536); op(&b, I32_GT_U); op(&b, I32_OR); if_oom(&b, trap_fn)
- lget(&b, 4); i32c_u(&b, 65535); op(&b, I32_ADD); i32c(&b, 16); op(&b, I32_SHR_U); ltee(&b, 5)
- mem_size(&b); op(&b, I32_GT_U); op(&b, IF); op(&b, VOID)
- lget(&b, 5); mem_size(&b); op(&b, I32_SUB); mem_grow(&b); i32c(&b, -1); op(&b, I32_EQ); if_oom(&b, trap_fn)
- op(&b, END); lget(&b, 2); lget(&b, 1); mem_op(&b, I32_ST, 0, 0); lget(&b, 4); gset(&b, GLOB_HP)
- lget(&b, 2); i32c(&b, 16); op(&b, I32_ADD); op(&b, END); put_body(sec, &b); b.close()
+  gget(b, GLOB_FL); lset(b, 2); i32c(b, 0); lset(b, 3)
+  op(b, BLOCK); op(b, VOID); op(b, LOOP); op(b, VOID)
+  lget(b, 2); op(b, I32_EQZ); br_if(b, 1)
+  lget(b, 2); mem_op(b, I32_LD, 0, 0); lget(b, 1); op(b, I32_GE_U); op(b, IF); op(b, VOID)
+  lget(b, 3); op(b, I32_EQZ); op(b, IF); op(b, VOID)
+  lget(b, 2); mem_op(b, I32_LD, 0, 4); gset(b, GLOB_FL)
+  op(b, ELSE); lget(b, 3); lget(b, 2); mem_op(b, I32_LD, 0, 4); mem_op(b, I32_ST, 0, 4); op(b, END)
+  lget(b, 2); i32c(b, 16); op(b, I32_ADD)
+  if resize: br(b, 3) else: op(b, RET)
+  op(b, END)
+  lget(b, 2); lset(b, 3); lget(b, 2); mem_op(b, I32_LD, 0, 4); lset(b, 2)
+  br(b, 0); op(b, END); op(b, END)
+ // Reuse the old header only if the payload ends at the heap cursor.
+ if resize:
+  lget(b, 0); i32c(b, 16); op(b, I32_SUB); gget(b, GLOB_HP)
+  lget(b, 0); lget(b, 6); op(b, I32_ADD); gget(b, GLOB_HP); op(b, I32_EQ); op(b, SELECT)
+ else: gget(b, GLOB_HP)
+ ltee(b, 2); lget(b, 1); i32c(b, 16); op(b, I32_ADD); op(b, I32_ADD); ltee(b, 4)
+ lget(b, 2); op(b, I32_LT_U); lget(b, 4); i32c(b, -65536); op(b, I32_GT_U); op(b, I32_OR); if_oom(b, trap_fn)
+ lget(b, 4); i32c_u(b, 65535); op(b, I32_ADD); i32c(b, 16); op(b, I32_SHR_U); ltee(b, 5)
+ mem_size(b); op(b, I32_GT_U); op(b, IF); op(b, VOID)
+ lget(b, 5); mem_size(b); op(b, I32_SUB); mem_grow(b); i32c(b, -1); op(b, I32_EQ); if_oom(b, trap_fn)
+ op(b, END); lget(b, 2); lget(b, 1); mem_op(b, I32_ST, 0, 0); lget(b, 4); gset(b, GLOB_HP)
+ lget(b, 2); i32c(b, 16); op(b, I32_ADD)
+
+emit_alloc(sec *Buf, trap_fn uint, has_fl bool) uses alloc mem:
+ use b = str.buf_with_cap(224)
+ b.push_byte(1); b.push_byte(5); b.push_byte(I32)
+ _alloc_block(&b, trap_fn, has_fl, false)
+ op(&b, END); put_body(sec, &b)
 
 emit_free(sec *Buf) uses alloc mem:
  b = str.buf_with_cap(32); b.push_byte(0)
@@ -259,13 +273,19 @@ emit_free(sec *Buf) uses alloc mem:
  lget(&b, 0); i32c(&b, 16); op(&b, I32_SUB); ltee(&b, 0); gget(&b, GLOB_FL); mem_op(&b, I32_ST, 0, 4)
  lget(&b, 0); gset(&b, GLOB_FL); op(&b, END); put_body(sec, &b); b.close()
 
-emit_realloc(sec *Buf, af, ff uint) uses alloc mem:
- b = str.buf_with_cap(64); b.push_byte(1); b.push_byte(2); b.push_byte(I32)
+emit_realloc(sec *Buf, af, ff, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(288)
+ b.push_byte(1); b.push_byte(5); b.push_byte(I32)
  lget(&b, 0); op(&b, I32_EQZ); op(&b, IF); op(&b, VOID); lget(&b, 1); call(&b, af); op(&b, RET); op(&b, END)
- lget(&b, 0); i32c(&b, 16); op(&b, I32_SUB); mem_op(&b, I32_LD, 0, 0); ltee(&b, 2)
+ lget(&b, 0); i32c(&b, 16); op(&b, I32_SUB); mem_op(&b, I32_LD, 0, 0); ltee(&b, 6)
  lget(&b, 1); op(&b, I32_GE_U); op(&b, IF); op(&b, VOID); lget(&b, 0); op(&b, RET); op(&b, END)
- lget(&b, 1); call(&b, af); ltee(&b, 3); lget(&b, 0); lget(&b, 2); mem_copy(&b)
- lget(&b, 0); call(&b, ff); lget(&b, 3); op(&b, END); put_body(sec, &b); b.close()
+ // First fit and checked heap growth both yield the new payload here.
+ op(&b, BLOCK); op(&b, I32)
+ _alloc_block(&b, trap_fn, true, true)
+ op(&b, END); ltee(&b, 3); lget(&b, 0); op(&b, I32_NE); op(&b, IF); op(&b, VOID)
+ lget(&b, 3); lget(&b, 0); lget(&b, 6); mem_copy(&b)
+ lget(&b, 0); call(&b, ff); op(&b, END)
+ lget(&b, 3); op(&b, END); put_body(sec, &b)
 
 emit_copy16(sec *Buf) uses alloc mem:
  use b = str.buf_with_cap(28); b.push_byte(0)

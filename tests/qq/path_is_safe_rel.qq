@@ -1,3 +1,4 @@
+import std/str
 import std/path
 import std/tar
 import std/zip
@@ -31,3 +32,21 @@ test "is_safe_rel preserves valid relative paths and non-reserved names":
  ]:
   assert(path.is_safe_rel(ok))
   assert(tar.is_safe_rel_path(ok))
+
+
+test "safe relative paths limit each component to 255 bytes":
+ ascii255=str.repeat("x",255)
+ ascii256=str.repeat("x",256)
+ utf8254=str.repeat("é",127)
+ utf8255=str.buf_from(utf8254.as_str()); utf8255.push_byte('x')
+ utf8256=str.repeat("é",128)
+ assert(path.is_safe_rel(ascii255.as_str())&&path.is_safe_rel(utf8254.as_str())&&path.is_safe_rel(utf8255.as_str()))
+ assert(!path.is_safe_rel(ascii256.as_str())&&!path.is_safe_rel(utf8256.as_str()))
+ assert(path.is_safe_rel(f"root/{ascii255.as_str()}/leaf"))
+ assert(!path.is_safe_rel(f"root/{ascii256.as_str()}/leaf"))
+ assert(tar.is_safe_rel_path(ascii255.as_str())&&!tar.is_safe_rel_path(ascii256.as_str()))
+ w=zip.writer_new()
+ w.add_file(ascii255.as_str(),"x",false)?
+ rejected=false
+ w.add_file(ascii256.as_str(),"x",false) !badzip { rejected=true }
+ assert(rejected)

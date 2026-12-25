@@ -37,10 +37,10 @@ Worker.service(c *http.Conn,body *str.Buf,ready uint) bool uses alloc io net syn
  false
 
 Worker.accept(clients *vec.Vec<http.Conn>,poll *net.Poller) uses alloc io net sync:
- // Grow the accept budget with the active set, then give existing clients a turn.
- for _..(32+clients.len):
-  guard=listener.lock()
-  c=guard.as_mut().accept_conn() !net: return
+ // Drain a bounded accept batch while holding one listener lock.
+ guard=listener.lock()
+ for _..128:
+  c=guard.as_mut().accept_conn() !net: break
   c.set_nonblock(true) !net: return
   slot=clients.len+1
   if slot<poll.len(): _=poll.set(slot,c.fd(),net.POLL_IN)
@@ -51,10 +51,11 @@ serve(w Worker) uses alloc io net sync:
  clients=vec.new<http.Conn>()
  poll=net.poller()
  body=str.buf_with_cap(96)
+ dead=vec.new<uint>()
  poll.add(w.fd,net.POLL_IN)
  while true:
   n=poll.wait(-1) !net: return
-  dead=false
+  dead.clear()
   for k..n:
    if poll.ready_at(k) as slot:
     ready=poll.revents(slot)
@@ -64,13 +65,13 @@ serve(w Worker) uses alloc io net sync:
      elif slot>0:
       i=slot-1
       if i<clients.len&&!w.service(&clients[i],&body,ready):
-       dead=true
-  if dead:
-   i=0
-   while i<clients.len:
-    if clients[i].is_open():
-     i++
-     continue
+       dead.push(i)
+  if dead.len!=0:
+   dead.sort()
+   k=dead.len
+   while k>0:
+    k--
+    i=dead[k]
     last=clients.len-1
     _old=clients.swap_remove(i)
     if i<clients.len: _=poll.set(i+1,clients[i].fd(),net.POLL_IN)

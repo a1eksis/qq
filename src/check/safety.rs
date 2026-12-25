@@ -343,11 +343,11 @@ impl Checker<'_> {
             }
         }
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
-            else if op == AssignOp::Set { self.view_dest(value, tt, sum) } else { Dest::Read };
+            else if matches!(op, AssignOp::Set | AssignOp::QQ) { self.view_dest(value, tt, sum) } else { Dest::Read };
         if matches!(op, AssignOp::Set | AssignOp::QQ) && dest != Dest::Discard {
             self.check_temp_owner_view(arena, value, tt, sum, sc);
         }
-        let mut val_esc = if reserved && op == AssignOp::QQ { self.lazy_operands(arena, &[value], 0, sum, sc, st, Dest::Move) }
+        let mut val_esc = if op == AssignOp::QQ && dest != Dest::Discard { self.lazy_operands(arena, &[value], 0, sum, sc, st, dest) }
             else { self.safety_expr(arena, value, sum, sc, st, dest) };
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         sc.index_roots.truncate(mark);

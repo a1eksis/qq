@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Reproducible multi-language benchmark: qq (aarch64 & native -O3) vs C, Rust, Go, Python 3, plus ilo source-token calibration."""
+"""Reproducible multi-language benchmark for the default qq build and reference programs."""
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -104,6 +105,14 @@ def tool_version(cmd):
     return txt[0] if txt else "unknown"
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def split_qq_tests(src):
     """Separate benchmark fixtures from their top-level indented tests without reformatting."""
     out, tests = [], []
@@ -141,7 +150,7 @@ def check_qq_task(qq_bin, src_path, env):
         raise ValueError(f"qq d did not pass all tests on {src_path}: {diff!r}")
     safe = report("safety")
     required_zero = ("root_unsafe_blocks", "root_uses_mem", "ownership_errors", "possible_leaks")
-    if safe.get("ok") is not True or any(safe.get(k) != 0 for k in required_zero):
+    if safe.get("ok") is not True or any(type(safe.get(k)) is not int or safe[k] for k in required_zero):
         raise ValueError(f"{src_path} failed the benchmark safety checks with {safe!r}")
     return safe
 
@@ -234,29 +243,16 @@ def run_suite(qq_bin, compile_runs, exec_runs, warmup):
                     "bin_bytes": bin_bytes,
                 }
 
-            # 1. qq direct aarch64
-            out_a64 = tmp_dir / f"{t}_qq_a64"
-            def build_a64():
-                if out_a64.exists():
-                    out_a64.unlink()
-                subprocess.run([str(qq_bin), "build", "-t", "aarch64", "--release", str(tdir / "prog.qq"), "-o", str(out_a64)],
+            out_qq = tmp_dir / f"{t}_qq"
+            def build_qq():
+                if out_qq.exists():
+                    out_qq.unlink()
+                subprocess.run([str(qq_bin), "build", "--release", str(tdir / "prog.qq"), "-o", str(out_qq)],
                                cwd=ROOT, env=env, capture_output=True, check=True, timeout=60)
-                return out_a64
-            cms, bsz, exe = timed_compile(build_a64, runs=compile_runs)
+                return out_qq
+            cms, bsz, exe = timed_compile(build_qq, runs=compile_runs)
             rms, out_txt = timed_run([str(exe), *args], runs=exec_runs, warmup=warmup)
-            record("qq_a64", "qq", cms, rms, bsz, out_txt)
-
-            # 2. qq native -O3
-            out_nat = tmp_dir / f"{t}_qq_nat"
-            def build_nat():
-                if out_nat.exists():
-                    out_nat.unlink()
-                subprocess.run([str(qq_bin), "build", "-t", "native", "-O3", "--release", str(tdir / "prog.qq"), "-o", str(out_nat)],
-                               cwd=ROOT, env=env, capture_output=True, check=True, timeout=60)
-                return out_nat
-            cms, bsz, exe = timed_compile(build_nat, runs=compile_runs)
-            rms, out_txt = timed_run([str(exe), *args], runs=exec_runs, warmup=warmup)
-            record("qq_native", "qq", cms, rms, bsz, out_txt)
+            record("qq", "qq", cms, rms, bsz, out_txt)
 
             # 3. C (clang -O3)
             if has_clang:
@@ -307,7 +303,10 @@ def run_suite(qq_bin, compile_runs, exec_runs, warmup):
 
     meta = {
         "platform": f"{platform.system()} {platform.machine()}",
+        "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "qq": tool_version([str(qq_bin), "--version"]),
+        "qq_sha256": file_sha256(qq_bin),
+        "qq_build": "qq build --release",
         "clang": tool_version(["clang", "--version"]),
         "rustc": tool_version(["rustc", "--version"]),
         "go": tool_version(["go", "version"]),
@@ -335,13 +334,15 @@ def render_markdown(report):
     lines.append(f"# Shared-task source and runtime (`qq v{ver}`)")
     lines.append("")
     tools = ", ".join(f"`{m[k]}`" for k in ("qq", "clang", "rustc", "go", "python3") if m[k])
-    lines.append(f"Measured on `{m['platform']}` with {tools}. Tokenizer `{m['tokenizer']}`. Runs per task use `compile_runs={m['compile_runs']}`, `exec_runs={m['exec_runs']}`, `warmup={m['warmup']}`.")
+    affinity = m.get("cpu_affinity")
+    cpu_text = f" CPUs `{','.join(map(str, affinity))}`." if affinity else ""
+    lines.append(f"Measured on `{m['platform']}` with {tools}.{cpu_text} The qq compiler SHA-256 is `{m['qq_sha256']}`. Tokenizer `{m['tokenizer']}`. Each task uses {m['compile_runs']} compile samples and {m['exec_runs']} timed samples after a {m['warmup']}-run warm-up.")
     lines.append("")
-    lines.append("Tables 1 and 2 count both full `.qq` files and code excluding top-level `test` blocks. The benchmark builds qq with `-t aarch64 --release` and `-t native -O3 --release`. Each build writes a fresh binary. Compiler caches remain enabled where configured. The benchmark compares decoded stdout after trimming surrounding whitespace.")
+    lines.append(f"Tables 1 and 2 count both full `.qq` files and code excluding top-level `test` blocks. The benchmark uses `{m['qq_build']}` and the default target and optimisation settings. On Linux x86-64 that selects `native` with Clang `-O3`. Each build writes a fresh binary. Compiler caches remain enabled where configured. The benchmark compares decoded stdout after trimming surrounding whitespace.")
     lines.append("")
 
     # Table 1: Aggregate source compactness
-    langs_src = [("qq_a64", "`qq` (incl. `test`)"), ("python", "`Python 3`"), ("rust", "`Rust`"), ("go", "`Go`"), ("c", "`C`")]
+    langs_src = [("qq", "`qq` (incl. `test`)"), ("python", "`Python 3`"), ("rust", "`Rust`"), ("go", "`Go`"), ("c", "`C`")]
     count = len(report["tasks"])
     lines.append(f"## 1. Source Token & Size Totals Across {count} {'Task' if count == 1 else 'Tasks'}")
     lines.append("")
@@ -363,7 +364,7 @@ def render_markdown(report):
                 "loc": sum(r["langs"][k]["loc"] for r in report["tasks"]),
             }
     qq_code_o = totals["qq_code"]["o200k"]
-    qq_o = totals["qq_a64"]["o200k"]
+    qq_o = totals["qq"]["o200k"]
     ordered_rows = [("qq_code", "`qq` (code-only, excl. `test`)"), *langs_src]
     for k, label in ordered_rows:
         if k not in totals:
@@ -392,11 +393,11 @@ def render_markdown(report):
     lines.append("")
 
     # Table 3: Compile latency (ms)
-    langs_cmp = [("qq_a64", "`qq aarch64`"), ("qq_native", "`qq native -O3`"), ("c", "`clang -O3`"), ("rust", "`rustc -O`"), ("go", "`go build`")]
+    langs_cmp = [("qq", "`qq build --release`"), ("c", "`clang -O3`"), ("rust", "`rustc -O`"), ("go", "`go build`")]
     lines.append("## 3. Compile Latency (Median ms)")
     lines.append("")
-    lines.append("| Task | `qq aarch64` | `qq native -O3` | `clang -O3` | `rustc -O` | `go build` |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Task | `qq build --release` | `clang -O3` | `rustc -O` | `go build` |")
+    lines.append("| --- | ---: | ---: | ---: | ---: |")
     for r in report["tasks"]:
         cells = [fmt_num(r["langs"][k]["compile_ms"], 1) if k in r["langs"] else "—" for k, _ in langs_cmp]
         lines.append(f"| `{r['task']}` | " + " | ".join(cells) + " |")
@@ -411,8 +412,8 @@ def render_markdown(report):
     langs_run = [*langs_cmp, ("python", "`Python 3`")]
     lines.append("## 4. Runtime Latency (Median ms, Includes Process Startup)")
     lines.append("")
-    lines.append("| Task | `qq aarch64` | `qq native -O3` | `clang -O3` | `rustc -O` | `go build` | `Python 3` |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Task | `qq build --release` | `clang -O3` | `rustc -O` | `go build` | `Python 3` |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
     for r in report["tasks"]:
         cells = [fmt_num(r["langs"][k]["run_ms"], 2) if k in r["langs"] else "—" for k, _ in langs_run]
         lines.append(f"| `{r['task']}` | " + " | ".join(cells) + " |")
@@ -421,8 +422,8 @@ def render_markdown(report):
     # Table 5: Binary size (bytes)
     lines.append("## 5. Output Binary Size (Bytes)")
     lines.append("")
-    lines.append("| Task | `qq aarch64` | `qq native -O3` | `clang -O3` | `rustc -O` | `go build` |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Task | `qq build --release` | `clang -O3` | `rustc -O` | `go build` |")
+    lines.append("| --- | ---: | ---: | ---: | ---: |")
     for r in report["tasks"]:
         cells = [fmt_num(r["langs"][k]["bin_bytes"]) if k in r["langs"] else "—" for k, _ in langs_cmp]
         lines.append(f"| `{r['task']}` | " + " | ".join(cells) + " |")
@@ -451,10 +452,10 @@ def render_markdown(report):
 
     lines.append("## 8. qq Summary")
     lines.append("")
-    a64 = [r["langs"]["qq_a64"] for r in report["tasks"]]
-    compile_ms = statistics.median(d["compile_ms"] for d in a64)
-    size = statistics.median(d["bin_bytes"] for d in a64)
-    lines.append(f"Across tasks, `qq aarch64` median compile time was `{compile_ms:.1f} ms` and median binary size was `{size:,} B`.")
+    qq = [r["langs"]["qq"] for r in report["tasks"]]
+    compile_ms = statistics.median(d["compile_ms"] for d in qq)
+    size = statistics.median(d["bin_bytes"] for d in qq)
+    lines.append(f"Across tasks, `qq build --release` median compile time was `{compile_ms:.1f} ms` and median binary size was `{size:,} B`.")
     if qq_code_o is not None and qq_o is not None:
         lines.append("")
         lines.append(f"qq source totaled `{qq_code_o:,}` `o200k_base` tokens for code alone and `{qq_o:,}` including tests.")

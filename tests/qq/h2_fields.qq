@@ -2,6 +2,7 @@ import std/h2
 import std/hpack
 import std/net
 import std/str
+import std/sync
 import std/vec
 
 // Supply complete peer frames on loopback so even the old receiver never waits on a silent socket.
@@ -149,3 +150,32 @@ test "HTTP/2 batches padding and DATA credit across SETTINGS ACK and final empty
   update=h2.read_frame_deadline(&srv,16384,dl)?
   assert(update.ftype==h2.FT_WINUPD&&update.sid==sid)
   assert(update.payload==(if i==2: "\x00\x00\x00\x03" else: "\x00\x00\x00\x06"))
+
+struct _ZeroWindowPeer: ln *net.TcpListener, ok uint
+
+_zero_window_peer(raw uint):
+ a=raw as *_ZeroWindowPeer
+ srv=a.ln.accept() !_: { a.ok=0; return }
+ dl=net.deadline_after(1000) !_: { a.ok=0; srv.close(); return }
+ pre byte[24]; srv.read_exact_deadline(pre[..],dl) !_: { a.ok=0; srv.close(); return }
+ initial=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ request=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ update=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if initial.ftype!=h2.FT_SETTINGS||initial.payload.len<6||initial.payload[..6]!="\x00\x04\x00\x00\x00\x00"||request.ftype!=h2.FT_HEADERS||update.ftype!=h2.FT_WINUPD||update.sid!=1||update.payload!="\x00\x00\xff\xff" { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl) !_: { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,1,"\x88",dl) !_: { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_END_STREAM,1,"body",dl) !_: { a.ok=0; srv.close(); return }
+ ack=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ credit=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ a.ok=(ack.ftype==h2.FT_SETTINGS&&ack.flags==h2.FL_ACK&&credit.ftype==h2.FT_WINUPD&&credit.sid==0&&credit.payload=="\x00\x00\x00\x04") as uint
+ srv.close()
+
+test "HTTP/2 grants a zero initial stream window for synchronous responses":
+ cfg=h2.default_config(); cfg.clear_settings(); cfg.add_setting(h2.SET_INIT_WIN,0); cfg.set_window_update(0)
+ ln=net.listen("127.0.0.1",0)?; args=_ZeroWindowPeer{ln=&ln ok=0}
+ th=sync.spawn(_zero_window_peer,(&args) as uint) !_: trap()
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,&cfg,2000)?
+ get=h2.request("GET","one.test","http","/")
+ resp=cli.send_timeout(&cfg,&get,4,1800) !_: h2.H2Resp{}
+ _=th.join(); ln.close()
+ assert(args.ok==1&&resp.status==200&&resp.body=="body")

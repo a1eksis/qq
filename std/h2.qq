@@ -232,10 +232,10 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
    ch=plen-ho; ch min=mfu; end=ho+ch
    encode_frame(&wire,FT_CONT,if end==plen: FL_END_HEADERS else: 0,sid,ps[ho..end])?; ho=end
   _=c.write_str_deadline(wire.as_str(),dl)?
- bo=0; max_hl=local_max_hdr_list as uint
- // Use the smaller window even before ACK so pending credit cannot stall a reduction.
- credit=0; batch=(local_init_win as uint)>>1; batch min=32768
- resp=H2Resp{}; hblk=str.buf_new()
+ bo=0; max_hl=local_max_hdr_list as uint; resp=H2Resp{}; hblk=str.buf_new()
+ // Keep receive credit live when the advertised stream window is zero.
+ recv_win=local_init_win as uint; if recv_win==0 { write_frame_deadline(&c,FT_WINUPD,0,sid,"\x00\x00\xff\xff",dl)?; recv_win=65535 }
+ credit=0; batch=recv_win>>1; batch min=32768
  in_hdr=false; hdr_es=false; got_end=false; got_hdr=false; has_cl=false; cl_val=0; interim=0; cont_n=0
  // Process any ready SETTINGS and WINDOW_UPDATE frames before sending request DATA.
  drain=r.body.len>0; reset=false
@@ -252,7 +252,7 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
    f.sid==sid&&got_hdr&&!got_end else badh2
    // Charge padding too. The initial window may shrink when SETTINGS is acknowledged.
    credit+=f.payload.len
-   if credit>local_conn_win||credit>local_init_win: fail badh2
+   if credit>local_conn_win||credit>recv_win: fail badh2
    dp=_strip_pad(f.payload.as_str(),f.flags) else badh2
    if dp.len>0&&(r.method=="HEAD"||resp.status in 204,205,304): fail badh2
    dp.len<=max_body-resp.body.len else limit

@@ -4,7 +4,6 @@ import std/bytes
 import std/crypto
 import std/str
 import std/ws_wire
-
 const OP_CONT byte = 0
 const OP_TEXT byte = 1
 const OP_BIN byte = 2
@@ -47,7 +46,9 @@ Reassembler._reset() { active = false; opcode = 0; buf.clear() }
 /// Feeds one decoded data frame (`OP_TEXT`, `OP_BIN`, or `OP_CONT`) into the reassembler.
 Reassembler.push(fr const *Frame) ?(byte, str.Buf)!WsErr uses alloc:
  if !_valid_opcode(fr.opcode): fail badframe
- if fr.opcode >= 8: return none
+ if fr.opcode >= 8:
+  if !fr.fin || fr.payload.len > 125 || (fr.opcode == OP_CLOSE && !_valid_close_payload(fr.payload[..])): fail badctrl
+  return none
  if (fr.opcode == OP_CONT) != active: fail badframe
  if fr.payload.len > max_len - buf.len { _reset(); fail toolarge }
  if !active:

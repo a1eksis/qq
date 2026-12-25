@@ -1,4 +1,5 @@
 import std/ws
+import std/str
 
 test "ws reassembler rejects reserved data opcodes directly":
  rx = ws.reassembler(32)
@@ -10,3 +11,16 @@ test "ws reassembler rejects reserved data opcodes directly":
   rejected_owned = false
   _ = rx.push_owned(ws.Frame{fin = true, opcode = op as byte}) !badframe { rejected_owned = true; none } !_: none
   assert(rejected_owned)
+
+test "ws reassembler rejects malformed control frames directly":
+ for case in 0..=4:
+  rx = ws.reassembler(256)
+  payload = if case == 1: str.buf_from(str.repeat("x", 126)) elif case == 2: str.buf_from("\x03\xed") elif case == 3: str.buf_from("x") elif case == 4: str.buf_from("\x03\xe8\xff") else: str.buf_new()
+  fr = ws.Frame{fin = case != 0, opcode = if case < 2: 9 else: 8, payload = payload}
+  rejected = false
+  if (case & 1) == 0:
+   _ = rx.push(&fr) !badctrl { rejected = true; none } !_: none
+  else:
+   _ = rx.push_owned(fr) !badctrl { rejected = true; none } !_: none
+  assert(rejected)
+  rx.close()

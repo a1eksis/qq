@@ -286,7 +286,7 @@ def run_wasm32(compiler: Path, temp: Path) -> None:
     check_clean_run("wasm32/fd_width", run)
 
 
-def run_wasm32_wasi(compiler: Path, wasmtime: str, temp: Path) -> None:
+def run_wasm32_wasi(compiler: Path, runtime: tuple[str, str], temp: Path) -> None:
     env = {**os.environ, "QQ_STD": str(ROOT / "std")}
     qq_file = temp / "wasi_fd.qq"
     wasm_file = temp / "wasi_fd.wasm"
@@ -301,8 +301,26 @@ def run_wasm32_wasi(compiler: Path, wasmtime: str, temp: Path) -> None:
     )
     if build.returncode != 0:
         raise RuntimeError(f"wasm32-wasi build failed:\n{build.stdout}{build.stderr}")
+    if runtime[0] == "wasmtime":
+        command = [runtime[1], f"--dir={temp}::.", str(wasm_file), "wasi_fd.dat"]
+    else:
+        node_runner = temp / "wasi-runner.cjs"
+        node_runner.write_text(
+            """\
+const fs = require("node:fs");
+const { WASI } = require("node:wasi");
+const wasmPath = process.argv[2];
+const wasi = new WASI({ version: "preview1", args: [wasmPath, ...process.argv.slice(3)],
+  env: process.env, preopens: { ".": process.cwd() }, returnOnExit: true });
+WebAssembly.instantiate(fs.readFileSync(wasmPath), { wasi_snapshot_preview1: wasi.wasiImport })
+  .then(({ instance }) => { process.exitCode = wasi.start(instance); })
+  .catch((error) => { console.error(error); process.exitCode = 1; });
+""",
+            encoding="utf-8",
+        )
+        command = [runtime[1], "--no-warnings", str(node_runner), str(wasm_file), "wasi_fd.dat"]
     run = subprocess.run(
-        [wasmtime, f"--dir={temp}::.", str(wasm_file), "wasi_fd.dat"],
+        command,
         cwd=temp,
         env=env,
         text=True,
@@ -316,6 +334,8 @@ def run_wasm32_wasi(compiler: Path, wasmtime: str, temp: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--qq", "--selfhost", dest="qq", default=str(ROOT / "bin" / "qq"))
+    parser.add_argument("--require-wasi", action="store_true",
+                        help="fail if wasm32-wasi cannot be executed")
     args = parser.parse_args()
 
     compiler = Path(args.qq)
@@ -350,9 +370,18 @@ def main() -> int:
                     wasmtime = str(home_wasmtime)
             except OSError:
                 wasmtime = None
-        if wasmtime:
-            run_wasm32_wasi(compiler, wasmtime, temp)
+        wasi_runtime = ("wasmtime", wasmtime) if wasmtime else None
+        if not wasi_runtime:
+            node = shutil.which("node")
+            if node:
+                wasi_runtime = ("node", node)
+        if wasi_runtime:
+            run_wasm32_wasi(compiler, wasi_runtime, temp)
             ran.append("wasm32-wasi")
+        elif args.require_wasi:
+            raise RuntimeError("wasm32-wasi coverage required but neither wasmtime nor node is available")
+        else:
+            print("SKIP: wasm32-wasi needs wasmtime or node", flush=True)
 
     print(f"OK: direct POSIX and WASM fd width checks passed ({', '.join(ran)})")
     return 0

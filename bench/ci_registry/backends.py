@@ -16,5 +16,5 @@ def suites(c):
         ("test_x64_simd", c.sh),
         ("test_x64_traps", c.sh),
         ("test_x64_wrapper_inline", c.sh),
-        ("test_fd_width_direct", c.sh),
+        ("test_fd_width_direct", [*c.sh, "--require-wasi"]),
     ]

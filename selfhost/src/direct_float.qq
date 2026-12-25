@@ -1,0 +1,52 @@
+/// Powers for the zero-libc binary64 print_f thunks. Only emitted when used.
+import a64_asm: put64
+
+// Normalize |v| = m * 2^(b-52), with 2^52 <= m < 2^53. Let q = floor(b log10(2))
+// and k = 14-q. Then x = |v| * 10^k lies in [1e14,2e15). Split k = j+r, j a
+// multiple of 16 and 0 <= r < 16. Write p(k) = floor(k log2(10)).
+pkg const LOG10_2 = 78913  // >> 18
+pkg const LOG2_10 = 217706 // >> 16
+pkg const OFFSET = 304     // -293 <= k <= 338
+pkg const LIMIT = 1_000_000_000_000_000
+pkg const HIDDEN = 1 << 52
+
+_p(k int) int: (k * (LOG2_10 as int)) >> 16
+
+// Advance a normalized 128-bit power by 16 decades, rounding upwards.
+// Each step adds at most one unit, relative error <= 2^-127 per step.
+_next(hi, lo, shift uint) (uint, uint):
+ f = 10_000_000_000_000_000
+ product = hi*f
+ mid = product + umulh(lo,f)
+ top = umulh(hi,f) + ((mid < product) as uint)
+ left = 64-shift
+ l = ((mid << left) | ((lo*f) >> shift)) + 1
+ h = ((top << left) | (mid >> shift)) + ((l == 0) as uint)
+ (h,l)
+
+// F = 10^r * 2^(63-p(r)) is exact. Add two units to the coarse power so
+// C = floor(P*F / 2^64) is still an upper bound after dropping the low word.
+// C approximates 10^k * 2^(126-p(j)-p(r)) to within 86 integer units.
+// The top bit of C is p(k)-p(j)-p(r). Thus m*C / 2^128 approximates
+// x * 2^s from above, s = 50-b-p(k)+(C>>127) in 1..5, with error < 2^-68.
+// Across binary64 exponents the distance of a noninteger x*2^s to any
+// integer exceeds 2^-62. The high word is its floor and the middle word
+// is zero exactly for integers. Divide by 2^s (or 10 times that if x >=
+// 1e15) and use the middle word as the sticky bits for ties to even.
+// bench/test_numeric_runtime_edges.py checks these inequalities on the emitted table.
+pkg powers(ro *Buf) uint uses alloc:
+ while (ro.len & 7) != 0: ro.push_byte(0)
+ off = ro.len
+ f = 1
+ for _..16:
+  put64(ro, f << clz(f))
+  f *= 10
+ // ceil(10^-304 * 2^1137)
+ hi = 0x8c71dcd9ba0b4925
+ lo = 0x9ff0c08b7f1d0b15
+ for i..41:
+  put64(ro, lo+2)
+  put64(ro, hi + ((lo+2 < lo) as uint))
+  j = (i as int)*16 - (OFFSET as int)
+  hi,lo = _next(hi,lo,(_p(j+16)-_p(j)) as uint)
+ off

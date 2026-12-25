@@ -7,14 +7,83 @@ _SYS_WRITE = 1; _SYS_MMAP = 9; _SYS_MPROTECT = 10; _SYS_MUNMAP = 11; _SYS_CLONE 
 _CLONE_FLAGS = 0x350f00
 _FUTEX_WAIT = 0; _FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
 
-_fscale(a *Asm, cmp_bits, op, fac_bits uint, delta int, is_ge bool) uses alloc:
- a.mov_ri64(RAX, cmp_bits); a.mov_xr(true, 1, RAX)
- src = if cmp_bits == fac_bits: 1 else: 2
- if src == 2 { a.mov_ri64(RCX, fac_bits); a.mov_xr(true, 2, RCX) }
+// R10 = fraction, R9 = exponent field. Return the rounded coefficient in
+// RAX and decimal exponent in R13. See direct_float for the scale bounds.
+_fdigits(a *Asm, ro *Buf) uses alloc:
+ a.mov_ri64(RCX, direct_float.HIDDEN)
+ a.test_(R9, R9)
+ subnormal = a.jcc_rel32(CC_E)
+ a.or_(R10, RCX)
+ normal = a.jmp_rel32()
+ a.patch_here(subnormal)
+ a.mov_ri64(R9, 1)
  lp = a.pos()
- a.ucomis(true, 0, 1); jd = a.jcc_rel32(if is_ge: CC_B else: CC_AE)
- a.fp_bin(true, op, 0, src); a.add_i(R13, delta); a.jmp_pos(lp)
- a.patch_here(jd)
+ a.shl_i(R10, 1)
+ a.sub_i(R9, 1)
+ a.cmp(R10, RCX)
+ a.jcc_pos(CC_B, lp)
+ a.patch_here(normal)
+ a.sub_i(R9, 1023)
+ a.imul_i(R13, R9, direct_float.LOG10_2 as int)
+ a.sar_i(R13, 18)
+ a.mov_ri64(R11, 14)
+ a.sub(R11, R13)
+ a.imul_i(RCX, R11, direct_float.LOG2_10 as int)
+ a.sar_i(RCX, 16)
+ a.add(R9, RCX)
+ a.neg(R9)
+ a.add_i(R9, 50)
+ // Load the fine multiplier and the 128-bit coarse power.
+ lea_ro(a, R8, direct_float.powers(ro))
+ a.add_i(R11, direct_float.OFFSET as int)
+ a.mov_rr(RCX, R11)
+ a.and_i(RCX, 15)
+ a.load_idx(RCX, R8, RCX, 3, 0, 8)
+ a.and_i(R11, -16)
+ a.lea_idx(R8, R8, R11, 0, 128)
+ a.load(RAX, R8, 0, 8)
+ a.mul(RCX)
+ a.mov_rr(R11, RDX)
+ a.load(RAX, R8, 8, 8)
+ a.mul(RCX)
+ a.add(RAX, R11)
+ a.adc_i0(RDX)
+ // RDX:RAX = C. Compute the high two words of m*C.
+ a.mov_rr(R8, RDX)
+ a.shr_i(RDX, 63)
+ a.add(R9, RDX)
+ a.mul(R10)
+ a.mov_rr(R11, RDX)
+ a.mov_rr(RAX, R8)
+ a.mul(R10)
+ a.add(R11, RAX)
+ a.adc_i0(RDX)
+ a.mov_rr(RCX, R9)
+ a.mov_ri64(R10, 1)
+ a.shl(R10)
+ a.mov_ri64(R8, direct_float.LIMIT)
+ a.shl(R8)
+ a.cmp(RDX, R8)
+ small = a.jcc_rel32(CC_B)
+ a.imul_i(R10, R10, 10)
+ a.add_i(R13, 1)
+ a.patch_here(small)
+ a.mov_rr(RAX, RDX)
+ a.xor_(RDX, RDX)
+ a.div(R10)
+ a.shr_i(R10, 1)
+ a.cmp(RDX, R10)
+ down = a.jcc_rel32(CC_B)
+ up = a.jcc_rel32(CC_A)
+ a.test_(R11, R11)
+ sticky = a.jcc_rel32(CC_NE)
+ a.test_i(RAX, 1)
+ even = a.jcc_rel32(CC_E)
+ a.patch_here(up)
+ a.patch_here(sticky)
+ a.add_i(RAX, 1)
+ a.patch_here(even)
+ a.patch_here(down)
 
 _copy_digs(a *Asm, idx, end uint) uses alloc:
  lp = a.pos()
@@ -32,7 +101,7 @@ _emit_zeros(a *Asm, cnt uint) uses alloc:
 
 /// Formats IEEE-754 f64 bits (`arg0`) into `buf` (`arg1`, >= 32 B) matching `printf("%.15g\n")`.
 /// Returns byte length in `RAX`. Preserves all SysV & Win64 callee-saved registers (incl. RSI/RDI/XMM6..15).
-emit_fmt_f64(a *Asm, is_win bool) uint uses alloc:
+emit_fmt_f64(a *Asm, ro *Buf, is_win bool) uint uses alloc:
  p = prolog(a, 3, RBX, R12, R13, 32)
  a.mov_rr(R12, arg_reg(is_win, 1)); a.mov_rr(RBX, R12)
  a.mov_rr(RAX, arg_reg(is_win, 0))
@@ -55,22 +124,10 @@ emit_fmt_f64(a *Asm, is_win bool) uint uses alloc:
  a.patch_here(j_pos)
  a.mov_rr(R11, R9); a.or_(R11, R10); j_nz = a.jcc_rel32(CC_NE)
  a.mov_ri64(RCX, '0' as uint); a.store(R12, 0, RCX, 1); a.add_i(R12, 1); j_z_done = a.jmp_rel32()
- // Scale positive |x| into [1.0, 10.0) tracking decimal exponent in R13
  a.patch_here(j_nz)
- a.mov_ri64(RCX, 0x7fffffffffffffff); a.and_(RAX, RCX)
- a.mov_xr(true, 0, RAX); a.mov_ri64(R13, 0)
- _fscale(a, 0x4341c37937e08000, SSE_DIV, 0x4341c37937e08000, 16, true)   // 1e16
- _fscale(a, 0x40c3880000000000, SSE_DIV, 0x40c3880000000000, 4, true)    // 1e4
- _fscale(a, 0x4024000000000000, SSE_DIV, 0x4024000000000000, 1, true)    // 10.0
- _fscale(a, 0x3c9cd2b297d889bc, SSE_MUL, 0x4341c37937e08000, -16, false) // 1e-16 -> *1e16
- _fscale(a, 0x3f1a36e2eb1c432d, SSE_MUL, 0x40c3880000000000, -4, false)  // 1e-4  -> *1e4
- _fscale(a, 0x3ff0000000000000, SSE_MUL, 0x4024000000000000, -1, false)  // 1.0   -> *10.0
- // Round to 15 significant digits: m = (x * 1e14 + 0.5) as uint
- a.mov_ri64(RAX, 0x42d6bcc41e900000); a.mov_xr(true, 1, RAX); a.fp_bin(true, SSE_MUL, 0, 1)
- a.mov_ri64(RAX, 0x3fe0000000000000); a.mov_xr(true, 1, RAX); a.fp_bin(true, SSE_ADD, 0, 1)
- a.cvtts2si(true, RAX, 0)
- a.mov_ri64(RCX, 1000000000000000); a.cmp(RAX, RCX); j_mok = a.jcc_rel32(CC_B)
- a.mov_ri64(RAX, 100000000000000); a.add_i(R13, 1)
+ _fdigits(a, ro)
+ a.mov_ri64(RCX, direct_float.LIMIT); a.cmp(RAX, RCX); j_mok = a.jcc_rel32(CC_B)
+ a.mov_ri64(RAX, direct_float.LIMIT / 10); a.add_i(R13, 1)
  a.patch_here(j_mok)
  // Fill [0,15) backwards. The unsigned comparison bounds each store
  // and exits when the index wraps after digit zero.
@@ -130,8 +187,8 @@ emit_fmt_f64(a *Asm, is_win bool) uint uses alloc:
  epilog(a, 3, RBX, R12, R13)
  p
 
-emit_print_f_linux(a *Asm) uint uses alloc:
- fmt_f = emit_fmt_f64(a, false)
+emit_print_f_linux(a *Asm, ro *Buf) uint uses alloc:
+ fmt_f = emit_fmt_f64(a, ro, false)
  p = prolog(a, 0, 0, 0, 0, 48)
  a.mov_rr(RSI, RSP); a.call_pos(fmt_f)
  a.mov_rr(RDX, RAX); a.mov_rr(RSI, RSP); a.mov_ri64(RDI, 1); sys(a, _SYS_WRITE)

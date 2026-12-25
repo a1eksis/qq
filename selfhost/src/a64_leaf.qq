@@ -192,8 +192,17 @@ pkg mut_stmt(sm *Sema, fid, sid, par_n uint, nl *uint, nodes *uint) bool uses me
   return _is_mut_lhs(sm, st.a, par_n, nodes) && expr_ok(sm, st.c, 0, 36, nodes, false) && a64_opt.is_call_free(sm, fid, st.a) && a64_opt.is_call_free(sm, fid, st.c)
  st.kind == SK_INCDEC && _is_mut_lhs(sm, st.a, par_n, nodes) && a64_opt.is_call_free(sm, fid, st.a)
 
+// Liveness must allow for a direct branch to none, which skips the call epilogue.
+pkg ropt_site(sm *Sema, id uint, br_none bool = true) bool uses mem:
+ a64_call.is_reg_opt_call(sm, id) && (!br_none || drop_plan.expr_acts(sm, id).1 == 0)
+
+// Liveness groups void and register-optional leaves together. Only a direct store can split a descriptor.
+pkg void_site(sm *Sema, id, fid uint, is_m bool) (bool, bool) uses mem:
+ if sm.fns[fid].ret != T_VOID: return (ropt_site(sm, id), false)
+ (true, is_m && a64_opt15.is_direct_store_sp(sm, fid, true))
+
 /// True if `fid` is a small `?T` leaf method/fn (e.g. `Ring.pop`) inlineable directly into `(X0=val, X1=tag)`.
-pkg can_inline_ropt(sm *Sema, cur_fn, fid uint, is_m bool) bool uses mem:
+pkg can_inline_ropt(sm *Sema, cur_fn, fid uint, is_m bool, depth uint = 0) bool uses mem:
  if fid == cur_fn: return false
  f = sm.fns[fid]
  if f.body_n < 1 || f.body_n > 6 || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || !is_reg_opt(sm, f.ret): return false
@@ -209,7 +218,24 @@ pkg can_inline_ropt(sm *Sema, cur_fn, fid uint, is_m bool) bool uses mem:
   elif !mut_stmt(sm, fid, sid, f.par_n, &nl, &nodes): return false
  if nl != f.nlocals: return false
  be = body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1])
- be != NO && sm.einfo[be].ty == inn && expr_ok(sm, be, 0, 36, &nodes, false) && a64_opt.is_call_free(sm, fid, be)
+ if be == NO: return false
+ if sm.einfo[be].ty == inn:
+  return expr_ok(sm, be, 0, 36, &nodes, false) && a64_opt.is_call_free(sm, fid, be)
+ // Preflight the whole chain before liveness treats this as a call-free leaf.
+ // Bound the walk even for mutually recursive forwards.
+ if depth >= 4 || f.body_n != 1 || sm.einfo[be].ty != f.ret || !ropt_site(sm, be): return false
+ ex = sm.ctx.exprs[be]
+ ci = sm.einfo[ex.a]
+ if ci.rk != RK_FN: return false
+ cf = sm.fns[ci.r1]
+ if cf.recv != NO || cf.ret != f.ret || !a64_opt15.inline_call_ok(sm, fid, ci.r1, ex): return false
+ // Check by parameter slot. The binder still evaluates arguments in source order.
+ for pi..cf.par_n:
+  arg = sm.call_arg(be, pi)
+  ai = sm.einfo[arg]
+  if sm.ctx.exprs[arg].kind != EK_IDENT || ai.rk != RK_LOCAL || ai.r1 >= f.par_n: return false
+  if ai.ty != sm.fparams[cf.par_s + pi].ty: return false
+ can_inline_ropt(sm, fid, ci.r1, false, depth + 1)
 
 _is_void_s(sm *Sema, fid, sid, depth uint, nodes *uint) bool:
  st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]

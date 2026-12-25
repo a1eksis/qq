@@ -246,6 +246,16 @@ _ropt_some_ok(sm *Sema, fid, eid uint, nodes *uint, allow_method bool) bool uses
    return be.kind == EK_IDENT && sm.einfo[base].rk == RK_LOCAL
  false
 
+// Only the innermost leaf materializes the tag, preserving the forwarded (X0, X1) pair.
+pkg finish_ropt(g *AGen, b_none uint) uses alloc mem:
+ g.a.movz(1, 1, 0)
+ if g.brs.len == b_none: return
+ j_dn = g.a.reserve()
+ a64_opt.patch_br_list_here(g, b_none)
+ g.a.movz(0, 0, 0)
+ g.a.movz(1, 0, 0)
+ g.a.patch_b_here(j_dn)
+
 /// Inline a conditional optional result, optionally preceded by a scalar local.
 try_inline_ropt_1call(g *AGen, eid uint, br_none bool) bool uses alloc mem:
  if g.esp != 0 || (g.leaf_mask & 64) != 0 || g.frameless || g.compact_sp: return false
@@ -279,7 +289,7 @@ try_inline_ropt_1call(g *AGen, eid uint, br_none bool) bool uses alloc mem:
  if bn == 2: a64_inl.emit_inl_loc(g, si0.var_id, s0.c, si0.var_ty, true)
  b_none = g.brs.len; a64_opt2.emit_br_list(g, d.cond, t_none)
  a64_expr.emit_coerce(g, some_e, inn, 0)
- if !br_none { g.a.movz(1, 1, 0); if g.brs.len > b_none { j_dn = g.a.reserve(); a64_opt.patch_br_list_here(g, b_none); g.a.movz(0, 0, 0); g.a.movz(1, 0, 0); g.a.patch_b_here(j_dn) } }
+ if !br_none: finish_ropt(g, b_none)
  _wrap_pop(g, &ws); emit_expr_acts(g, eid); true
 
 /// Inlines a 1..5-statement 1-call scalar wrapper (e.g. `StrMap.inc`, `vec._cmp_key`) in loop callers.

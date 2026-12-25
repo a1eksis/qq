@@ -398,25 +398,46 @@ try_inline_br_call(g *AGen, cond uint, on_true bool) bool uses alloc mem:
 
 /// Inlines a small `?T` leaf call at `emit_reg_opt_call` sites (or directly onto `g.brs` when `br_none` is true).
 try_inline_ropt(g *AGen, eid uint, br_none bool = false) bool uses alloc mem:
- sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind != EK_CALL || ei.fallible || ei.rk == RK_PUSH_FSTR || !is_ropt(g, ei.ty) || drop_plan.has_temp(sm, eid) || fstr.has_view(sm, ex) || (br_none && drop_plan.expr_acts(sm, eid).1 != 0): return false
- ci = sm.einfo[ex.a]; is_m = ci.rk == RK_METHOD; if ci.rk != RK_FN && !is_m: return false
- fid = ci.r1
- if !a64_opt.inline_args_ok(sm, fid, ex.ival, g.cur_fn): return false
- if !a64_leaf.can_inline_ropt(sm, g.cur_fn, fid, is_m): return a64_opt16.try_inline_ropt_1call(g, eid, br_none)
- f = sm.fns[fid]
- sv_tcur = g.tcur; sv_esp = g.esp; new_self = 0; new_sreg = 0
- if is_m: bind_inl_self(g, ex, ci, true, &new_self, &new_sreg)
- b_reg uint[4]; b_off uint[4]; bind_inl_args(g, f, ex, ei, true, false, &b_reg, &b_off)
- sv = inl_push(g, fid, f.nlocals, new_self, new_sreg, sv_esp, sv_tcur, &b_off, &b_reg); b_none = g.brs.len
+ sm = g.sm
+ if !a64_leaf.ropt_site(sm, eid, br_none): return false
+ ex = sm.ctx.exprs[eid]
+ ci = sm.einfo[ex.a]
+ if !(ci.rk in RK_FN, RK_METHOD) || !a64_opt15.inline_call_ok(sm, g.cur_fn, ci.r1, ex): return false
+ if !a64_leaf.can_inline_ropt(sm, g.cur_fn, ci.r1, ci.rk == RK_METHOD):
+  return a64_opt16.try_inline_ropt_1call(g, eid, br_none)
+ _emit_ropt(g, eid, br_none, false)
+ true
+
+_emit_ropt(g *AGen, eid uint, br_none, forwarded bool) uses alloc mem:
+ sm = g.sm
+ ex = sm.ctx.exprs[eid]
+ ci = sm.einfo[ex.a]
+ f = sm.fns[ci.r1]
+ sv_tcur = g.tcur
+ sv_esp = g.esp
+ new_self = 0
+ new_sreg = 0
+ if ci.rk == RK_METHOD: bind_inl_self(g, ex, ci, true, &new_self, &new_sreg)
+ b_reg uint[4]
+ b_off uint[4]
+ bind_inl_args(g, f, ex, sm.einfo[eid], true, forwarded, &b_reg, &b_off)
+ sv = inl_push(g, ci.r1, f.nlocals, new_self, new_sreg, sv_esp, sv_tcur, &b_off, &b_reg)
+ b_none = g.brs.len
  for k..(f.body_n - 1):
-  sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
-  if st.kind == SK_IF { a64_opt2.emit_br_list(g, sm.ctx.ifs[st.a].cond, true) }
-  elif st.kind == SK_ASSIGN && si.is_new { emit_inl_loc(g, si.var_id, st.c, si.var_ty, true) }
-  else { a64_stmt.emit_stmt(g, sid) }
- a64_expr.emit_coerce(g, a64_leaf.body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1]), sm.unwrap_opt(f.ret), 0)
- if !br_none { g.a.movz(1, 1, 0); if g.brs.len > b_none { j_dn = g.a.reserve(); a64_opt.patch_br_list_here(g, b_none); g.a.movz(0, 0, 0); g.a.movz(1, 0, 0); g.a.patch_b_here(j_dn) } }
- inl_pop(g, &sv); emit_expr_acts(g, eid); true
+  sid = sm.ctx.ids[f.body_s + k]
+  st = sm.ctx.stmts[sid]
+  si = sm.sinfo[sid]
+  if st.kind == SK_IF: a64_opt2.emit_br_list(g, sm.ctx.ifs[st.a].cond, true)
+  elif st.kind == SK_ASSIGN && si.is_new: emit_inl_loc(g, si.var_id, st.c, si.var_ty, true)
+  else: a64_stmt.emit_stmt(g, sid)
+ tail = a64_leaf.body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1])
+ if sm.einfo[tail].ty == f.ret:
+  _emit_ropt(g, tail, br_none, true)
+ else:
+  a64_expr.emit_coerce(g, tail, sm.unwrap_opt(f.ret), 0)
+  if !br_none: a64_opt16.finish_ropt(g, b_none)
+ inl_pop(g, &sv)
+ emit_expr_acts(g, eid)
 
 _match_catch_arm(sm *Sema, cex Expr, tag str) uint { for i..cex.c { ca = sm.ctx.carms[cex.b + i]; if sm.ctx.catch_has(ca, tag): return i }; NO }
 can_inline_catch(sm *Sema, cur_fn uint, ex Expr, ei ExprInfo) bool uses mem:

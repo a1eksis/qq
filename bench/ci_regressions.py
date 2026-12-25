@@ -192,7 +192,7 @@ def main() -> int:
             if expired or rc or not out:
                 raise ValueError(f"cannot list examples and benchmarks: {err}")
             paths = {p: p for p in out.rstrip("\0").split("\0")}
-            for doc in ("README.md", "ai.txt", "skills/qq/SKILL.md"):
+            for doc in ("README.md", "ai.txt", "llms.txt", "skills/qq/SKILL.md"):
                 text = (ROOT / doc).read_text(encoding="utf-8")
                 blocks = re.findall(r"(?ms)^```qq[ \t]*\n(.*?)^```[ \t]*$", text)
                 if not blocks or not all(block.strip() for block in blocks):

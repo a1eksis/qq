@@ -1,12 +1,15 @@
 /// Both C11 generators embed the same x86 fold. Vector loads use memcpy for unaligned input.
 import cgen.*
 
+// Whole batches need no scalar tail. Favor the vector path there to keep Clang
+// from inlining the fallback into fixed-size callers.
 pkg emit_body(g *CGen) uses alloc mem:
  w(g, r"
     typedef long long qq_pair __attribute__((vector_size(16)));
     typedef unsigned qq_quad __attribute__((vector_size(16)));
     const qq_pair k12 = {0x154442bd4LL, 0x1c6e41596LL}, k34 = {0x1751997d0LL, 0x0ccaa009eLL};
     const qq_pair k5 = {0x163cd6124LL, 0}, m32 = {0xffffffffLL, 0}, mup = {0x1f7011641LL, 0x1db710641LL};
+#define QQ_CRC_BATCH 64ULL
 #define QQ_CRC_MUL __builtin_ia32_pclmulqdq128
 #define QQ_CRC_FOLD(x,k) (QQ_CRC_MUL(x,k,0x00) ^ QQ_CRC_MUL(x,k,0x11))
     qq_pair x0, x1, x2, x3;
@@ -15,9 +18,9 @@ pkg emit_body(g *CGen) uses alloc mem:
     memcpy(&x1, p + 16, 16);
     memcpy(&x2, p + 32, 16);
     memcpy(&x3, p + 48, 16);
-    p += 64;
-    len -= 64;
-    while (len >= 64) {
+    p += QQ_CRC_BATCH;
+    len -= QQ_CRC_BATCH;
+    while (len >= QQ_CRC_BATCH) {
         qq_pair a;
         memcpy(&a, p, 16);
         x0 = QQ_CRC_FOLD(x0, k12) ^ a;
@@ -27,8 +30,8 @@ pkg emit_body(g *CGen) uses alloc mem:
         x2 = QQ_CRC_FOLD(x2, k12) ^ a;
         memcpy(&a, p + 48, 16);
         x3 = QQ_CRC_FOLD(x3, k12) ^ a;
-        p += 64;
-        len -= 64;
+        p += QQ_CRC_BATCH;
+        len -= QQ_CRC_BATCH;
     }
     x1 ^= QQ_CRC_FOLD(x0, k34);
     x2 ^= QQ_CRC_FOLD(x1, k34);
@@ -65,5 +68,6 @@ pkg emit_body(g *CGen) uses alloc mem:
     while (len--) c = qq_crc32_u8(c, *p++);
     return c ^ 0xffffffffU;
 }
+#define _qq_pclmul_for(n) ((n) >= QQ_CRC_BATCH && (__builtin_constant_p(n) && (n) % QQ_CRC_BATCH == 0 ? __builtin_expect(_qq_pclmul_ok(), 1) : _qq_pclmul_ok()))
 #endif
 ")

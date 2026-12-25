@@ -48,7 +48,7 @@ pub(crate) fn emit_pclmul_guard(s: &mut String, crc_reg: Local, str_reg: Local, 
     let _ = writeln!(
         s,
         "#ifdef QQ_X64_PCLMUL\n\
-         {{ uint64_t _cl; memcpy(&_cl,{sp}+8,8); if(_cl>=64ULL && _qq_pclmul_ok()){{ const uint8_t *_cp; memcpy(&_cp,{sp},8); return _qq_crc32_pclmul((uint32_t)r{},_cp,_cl); }} }}\n\
+         {{ uint64_t _cl; memcpy(&_cl,{sp}+8,8); if(_qq_pclmul_for(_cl)){{ const uint8_t *_cp; memcpy(&_cp,{sp},8); return _qq_crc32_pclmul((uint32_t)r{},_cp,_cl); }} }}\n\
          #endif",
         crc_reg.0
     );

@@ -41,17 +41,39 @@ project(sp *Pool, roots *Vec<str>, affected bool) bool uses io alloc mem:
 
 // Bind qualified names to one source file. An import alias, a package
 // name and the file stem can all refer to the same declaration.
-struct Workspace: prefix,path,suffix,issue str,candidate,candidate_suffix str,candidate_ambiguous,candidate_callable bool
+struct WorkspaceCandidate: package,src,entry str
+
+struct Workspace: prefix,path,suffix,issue str,candidates Vec<WorkspaceCandidate>
 
 Workspace._bind(sp *Pool,file,tail str) uses io alloc mem:
  key=pkg_cache.canon(sp,file)
  if path.len>0 && (path!=key || suffix!=tail): issue="ambiguous function, qualify with module or receiver"
  path=key; suffix=sp.dup(tail)
 
-Workspace._candidate(sp *Pool,file,tail str) uses io alloc mem:
+Workspace._candidate(sp *Pool,package,src,file str) uses alloc mem:
+ pkg=pkg_cache.canon(sp,package)
+ root=pkg_cache.canon(sp,src)
  key=pkg_cache.canon(sp,file)
- if candidate.len>0 && (candidate!=key || candidate_suffix!=tail): candidate_ambiguous=true
- else { candidate=key; candidate_suffix=sp.dup(tail) }
+ for old in candidates:
+  if old.package==pkg && old.src==root && old.entry==key: return
+ candidates.push(WorkspaceCandidate{package=sp.dup(pkg) src=sp.dup(root) entry=key})
+
+Workspace._candidate_file(sp *Pool,file str) bool uses io alloc mem:
+ key=pkg_cache.canon(sp,file)
+ for candidate in candidates:
+  if key==candidate.entry: return true
+  if !pkg_cache.path_within(key,candidate.src): continue
+  offset=candidate.src.len + (if candidate.src[candidate.src.len-1]=='/': 0 else: 1)
+  rel=key[offset..]; dir=candidate.src; nested=false
+  while slash=str.index_of_byte(rel,'/'):
+   part=rel[..slash]
+   if pkg_cache.is_ignored(part) || (part=="vendor" && dir==candidate.package): { nested=true; break }
+   dir=pkg_cache.join_raw(sp,dir,part)
+   manifest=pkg_cache.join_raw(sp,dir,"qq.toml")
+   if fs.path_kind(manifest)==fs.PK_FILE && (fs.size(manifest) !_: 0)>0: { nested=true; break }
+   rel=rel[slash+1..]
+  if !nested: return true
+ false
 
 // Only a qualifier outside the member names needs an import lookup.
 // Collect aliases before running tests, independent of the order of the files.
@@ -61,20 +83,43 @@ Workspace._alias(sp *Pool,file,query str,receiver_only bool=false) uses io alloc
  one=vec.with_cap<str>(1); one.push(file)
  if !load.load_files(&ctx,&one,true): return
  if receiver_only:
-  if _=str.index_of_byte(query,'.'):
+  if dot=str.index_of_byte(query,'.'):
    use query_pool=pool_new()
-   if candidate.len>0:
-    for m in ctx.mods:
-     if pkg_cache.canon(&query_pool,ctx.files[m.file].path)!=candidate: continue
-     qualified=join2(&query_pool,m.name,candidate_suffix)
-     id,msg=impact.resolve_fn(&ctx,qualified)
-     if msg.len==0 && ctx.fndecls[id-1].recv.len==0: candidate_callable=true
+   prefix=query[..dot]
+   target=ast.NO
+   for imp in ctx.imports:
+    if imp.alias==prefix && imp.target<ctx.mods.len:
+     if target!=ast.NO && target!=imp.target: issue="ambiguous import alias, qualify with module or receiver"
+     target=imp.target
+   if target!=ast.NO:
+    qualified=join2(&query_pool,ctx.mods[target].name,suffix)
+    id,msg=impact.resolve_fn(&ctx,qualified)
+    if msg!="function not found":
+     if msg.len>0 { issue=sp.dup(msg); return }
+     f=&ctx.fndecls[id-1]
+     name=if f.recv.len==0: f.name else: join3(&query_pool,f.recv,".",f.name)
+     _bind(sp,ctx.files[f.file].path,join2(sp,".",name))
+   candidate_modules=vec.new<str>()
+   for m in ctx.mods:
+    if _candidate_file(&query_pool,ctx.files[m.file].path): candidate_modules.push(m.name)
+   for module in candidate_modules:
+    qualified=join2(&query_pool,module,suffix)
+    id,msg=impact.resolve_fn(&ctx,qualified)
+    if msg=="function not found": continue
+    if msg.len>0 { issue=sp.dup(msg); return }
+    f=&ctx.fndecls[id-1]
+    if f.recv.len==0: _bind(sp,ctx.files[f.file].path,suffix)
    modules=vec.new<str>()
    for m in ctx.mods: modules.push(m.name)
    for module in modules:
-    qualified=join3(&query_pool,module,".",query)
+    receiver_query=query
+    if suffix.len>1:
+     rest=suffix[1..]
+     if _=str.index_of_byte(rest,'.'): receiver_query=rest
+    qualified=join3(&query_pool,module,".",receiver_query)
     id,msg=impact.resolve_fn(&ctx,qualified)
-    if msg.len>0: continue
+    if msg=="function not found": continue
+    if msg.len>0 { issue=sp.dup(msg); return }
     f=&ctx.fndecls[id-1]
     if f.recv.len==0: continue
     name=join3(&query_pool,f.recv,".",f.name)
@@ -102,7 +147,7 @@ _member(sp *Pool, dir str, roots *Vec<str>, ws *Workspace) bool uses io alloc me
  mf=load.discover_manifest(sp,dir,source_path.volume(dir)!=0)
  if mf.err.len>0 { io.eprintln(mf.err); return false }
  if !mf.found || mf.root!=dir { io.eprint("qq test --workspace: missing member manifest: "); io.eprintln(dir); return false }
- entry=mf.entry; src=mf.src_dir; kind=fs.path_kind(entry)
+ entry=mf.entry; src=mf.src_dir; kind=fs.path_kind(entry); candidate_target=""
  if kind==fs.PK_MISSING || ws.prefix.len>0 || fs.path_kind(src)==fs.PK_MISSING:
   doc=toml.parse(mf.text) !_ { io.eprintln("bad_manifest"); return false }
   name=doc.get("","name") ?? (doc.get("package","name") ?? path_base(dir))
@@ -124,10 +169,12 @@ _member(sp *Pool, dir str, roots *Vec<str>, ws *Workspace) bool uses io alloc me
     if fallback { entry=file; src=base; kind=k }
     target=file
     break
-   if qualified: ws._candidate(sp,target,ws.suffix)
+   if qualified: candidate_target=target
  if kind!=fs.PK_FILE:
   io.eprint("qq test --workspace: missing project entry: "); io.eprintln(mf.entry); return false
- _append(sp,roots,entry,src,false,dir)
+ if !_append(sp,roots,entry,src,false,dir): return false
+ if candidate_target.len>0: ws._candidate(sp,dir,src,candidate_target)
+ true
 
 /// Collect every test file once, including callers outside the entry's import graph.
 project_workspace(sp *Pool, roots *Vec<str>, ws *Workspace, query str) bool uses io alloc mem:
@@ -151,14 +198,10 @@ project_workspace(sp *Pool, roots *Vec<str>, ws *Workspace, query str) bool uses
   if !_member(sp,dir,roots,ws): return false
  roots.sort_by(|a,b| str.cmp(*a,*b))
  if ws.prefix.len>0 && ws.path.len==0:
-  if ws.candidate.len>0:
+  if ws.candidates.len>0:
    for file in *roots:
     ws._alias(sp,file,query,true)
-   if ws.path.len>0 && ws.candidate_callable:
-    ws.issue="ambiguous function, qualify with module or receiver"
-   elif ws.path.len==0:
-    if ws.candidate_ambiguous: ws.issue="ambiguous function, qualify with module or receiver"
-    else: ws._bind(sp,ws.candidate,ws.candidate_suffix)
+    if ws.issue.len>0: break
   else:
    for file in *roots:
     ws._alias(sp,file,query)

@@ -294,6 +294,13 @@ main() int uses io alloc mem:
 '''
 
 OOB_PROGS = {
+    "oob_index_i8_wrap": r'''
+index(a const []byte, i, j i8) byte:
+ a[i + j]
+main() int:
+ a byte[256]
+ index(a[..], 127, 1) as int
+''',
     "oob_count_offset": r'''
 count(a const []byte, start, size uint) uint:
  n = 0

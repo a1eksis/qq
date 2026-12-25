@@ -1,0 +1,45 @@
+/// Checked byte readers at arbitrary offsets. Legacy read_u* keeps its zero sentinel.
+/// reader_at separates valid zero fields from missing or truncated fields without advancing on failure.
+import std/bytes
+
+test "reader_at accepts valid zero and rejects short or wrapped offsets":
+ raw byte[12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+ for n..13:
+  s=raw[..n]
+  for off in [0,1,2,3,4,5,6,7,8,9,10,11,12,0xffff_ffff_ffff_fff8,0xffff_ffff_ffff_ffff]:
+   r=bytes.reader_at(s,off)
+   avail=if off<=n: n-off else: 0
+   assert(r.pos==off&&r.remaining()==avail)
+   if avail>=8:
+    assert(r.u64_le()?==0&&r.pos==off+8)
+   else:
+    assert((r.u64_le() !short: 1)==1&&r.pos==off)
+   r=bytes.reader_at(s,off)
+   if avail>=4:
+    assert(r.u32_be()?==0&&r.pos==off+4)
+   else:
+    assert((r.u32_be() !short: 1)==1&&r.pos==off)
+   r=bytes.reader_at(s,off)
+   if avail>=3:
+    assert(r.u24_be()?==0&&r.pos==off+3)
+   else:
+    assert((r.u24_be() !short: 1)==1&&r.pos==off)
+   r=bytes.reader_at(s,off)
+   if avail>=2:
+    assert(r.u16_le()?==0&&r.pos==off+2)
+   else:
+    assert((r.u16_le() !short: 1)==1&&r.pos==off)
+   r=bytes.reader_at(s,off)
+   bad=false
+   _=r.take(0) !short { bad=true }
+   assert(bad == (off > n)&&r.pos==off)
+
+test "reader_at preserves nonzero endian fields and cursor views":
+ raw byte[16]
+ bytes.write_u16_be(raw[..],2,0x1234)
+ raw[4]=0x56; raw[5]=0x78; raw[6]=0x9a
+ bytes.write_u64_le(raw[..],7,0x0123_4567_89ab_cdef)
+ r=bytes.reader_at(raw[..],2)
+ assert(r.u16_be()?==0x1234&&r.pos==4)
+ assert(r.u24_be()?==0x56789a&&r.pos==7)
+ assert(r.u64_le()?==0x0123_4567_89ab_cdef&&r.remaining()==1)

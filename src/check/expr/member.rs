@@ -233,7 +233,7 @@ impl Checker<'_> {
         }
         if !matches!(self.types.get(tt), Ty::Ptr { .. }) { return; }
         if matches!(op, AssignOp::Add | AssignOp::Sub) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
-        else if ctx.report && matches!(op, AssignOp::Mul | AssignOp::Div | AssignOp::Rem | AssignOp::And | AssignOp::Or | AssignOp::Xor | AssignOp::Shl | AssignOp::Shr) {
+        else if ctx.report && matches!(op, AssignOp::Mul | AssignOp::Div | AssignOp::Rem | AssignOp::And | AssignOp::Or | AssignOp::Xor | AssignOp::Shl | AssignOp::Shr | AssignOp::Min | AssignOp::Max) {
             self.diags.error("E116", span, "invalid compound assignment operator on pointer type");
         }
     }

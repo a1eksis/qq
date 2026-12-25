@@ -12,7 +12,7 @@ import shutil
 
 HERE = Path(__file__).resolve().parent
 
-ARMS = ["direct", "native", "hyper", "nethttp", "fasthttp", "c", "blood"]
+ARMS = ["qq", "hyper", "nethttp", "fasthttp", "c", "blood"]
 CONNECTIONS = [64, 512, 4096]
 WORKERS = [1, 2]
 PERCENTILES = {"p50": 5000, "p99": 9900, "p99.9": 9990, "p99.99": 9999}
@@ -134,22 +134,19 @@ def replay_csv(path, row, tasks):
     require(row["latency_us"] == expected_quantiles, (path, "quantiles"))
 
 
-def verify_qq_receipts(build, manifest):
-    tools = manifest["tools"]
-    if "qq" not in tools:
-        return
-    for name in ("direct", "native"):
-        receipt_path = build / (name + ".json")
-        arm = manifest["arms"][name]
-        require(digest(receipt_path) == arm["receipt_sha256"], (name, "receipt hash"))
-        receipt = read(receipt_path)
-        require(receipt["source_sha256"] == tools["qq"]["source_sha256"], (name, "source hash"))
-        require(receipt["artifact_sha256"] == digest(build / (name + ".unstripped")), (name, "artifact hash"))
-        require(receipt["release"] is True, (name, "release"))
-        if name == "direct":
-            require(receipt["target"].endswith("-linux") and receipt["backend_verified"], (name, "direct target"))
-        else:
-            require(receipt["target"] == "native", (name, "C11 target"))
+def verify_qq_receipt(build, manifest):
+    receipt_path = build / "qq.json"
+    tool = manifest["tools"]["qq"]
+    arm = manifest["arms"]["qq"]
+    require(arm["label"] == "qq" and arm["build"][1:3] == ["build", "--release"], "qq command")
+    require(digest(receipt_path) == arm["receipt_sha256"], "qq receipt hash")
+    receipt = read(receipt_path)
+    require(receipt["schema"] == 1 and "qq " + receipt["compiler"] == tool["version"], "qq version")
+    require(receipt["source_sha256"] == tool["source_sha256"], "qq source hash")
+    exe = build / "qq.unstripped"
+    require(receipt["artifact_sha256"] == digest(exe) and receipt["artifact_bytes"] == exe.stat().st_size,
+            "qq artifact")
+    require(receipt["release"] is True and receipt["target"] == "native", "qq release")
 
 
 def main():
@@ -162,14 +159,15 @@ def main():
     settings = read(out / "settings.json")
     manifest = read(build / "build.json")
     complete = read(out / "complete.json")
-    require(settings["profile"] == "spread" and settings["rounds"] >= 9, "settings")
+    require(settings["profile"] == "spread" and settings["rounds"] == 9, "settings")
     require(settings["connections"] == CONNECTIONS and settings["workers"] == WORKERS, "grid")
     require(settings["build"] == digest(build / "build.json"), "manifest hash")
     require(complete["settings"] == digest(out / "settings.json"), "settings seal")
     require(complete["controls"] == digest(out / "controls.json"), "control seal")
     require(complete["samples"] == digest(out / "samples.ndjson"), "sample seal")
     require(manifest["build_cpus"] == [28, 29], "build CPUs")
-    verify_qq_receipts(build, manifest)
+    require(list(manifest["arms"]) == ARMS, "servers")
+    verify_qq_receipt(build, manifest)
     require(settings["hardware"]["server_cpus"] == [28, 29], "server CPUs")
     require(settings["hardware"]["load_cpus"] == [30, 31], "load CPUs")
     oha = Path(shutil.which(args.oha) or args.oha).absolute()
@@ -194,7 +192,8 @@ def main():
                 (path, "input"))
     records = [json.loads(line) for line in (out / "samples.ndjson").read_text().splitlines()]
     jobs = list(schedule(settings["rounds"]))
-    require(len(records) == len(jobs) == complete["count"] == 378, "sample count")
+    per_round = len(CONNECTIONS) * len(WORKERS) * len(ARMS)
+    require(len(records) == len(jobs) == complete["count"] == per_round * settings["rounds"], "sample count")
     require([row["id"] for row in records] == jobs, "schedule")
     for index, row in enumerate(records):
         iteration, connections, workers, name = jobs[index]
@@ -205,7 +204,7 @@ def main():
         require(row["connections"] == connections and row["requests"] == settings["requests"],
                 (index, "load"))
         replay_csv(out / f"{index:04d}.csv.gz", row, workload(iteration))
-        if (index + 1) % 42 == 0:
+        if (index + 1) % per_round == 0:
             print(index + 1, "of", len(records), "independently replayed", flush=True)
     require({path.name for path in out.glob("*.csv.gz")} == {f"{i:04d}.csv.gz" for i in range(len(records))},
             "raw files")

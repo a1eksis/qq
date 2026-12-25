@@ -19,15 +19,13 @@ sys.path.insert(0, str(ROOT / "bench"))
 from agent_cost.compare_langs import tokenize_batch
 
 LABEL = {
-    "direct": "qq (direct, zero-LLVM)",
-    "native": "qq (C11+Clang)",
+    "qq": "qq",
     "hyper": "Rust hyper + Tokio",
     "nethttp": "Go net/http",
     "fasthttp": "Go fasthttp",
     "c": "C libevent + Jansson",
     "blood": "Blood http",
 }
-QQ = ("direct", "native")
 GO = ("nethttp", "fasthttp")
 
 
@@ -40,7 +38,7 @@ def fingerprints(paths, base=HERE):
 
 
 def inputs(name):
-    if name in QQ:
+    if name == "qq":
         return ["http.qq"], []
     if name in GO:
         handler = "http" if name == "nethttp" else "fast"
@@ -120,12 +118,8 @@ def archives(prefix):
 def prepare(out, name, qq, cpus, prefix, libs):
     dest = out / name
     cwd = HERE
-    if name in QQ:
-        target = platform.machine().replace("arm64", "aarch64") + "-linux" if name == "direct" else "native"
-        cmd = [qq, "build", "--release", "-O3", "-t", target]
-        if name == "direct":
-            cmd.append("--verify-output")
-        cmd += ["--receipt", dest.with_suffix(".json"), "-o", dest, "http.qq"]
+    if name == "qq":
+        cmd = [qq, "build", "--release", "--receipt", dest.with_suffix(".json"), "-o", dest, "http.qq"]
     elif name == "c":
         cmd = ["clang", "-std=c11", "-O3", "-pthread", "-Wall", "-Wextra", "-Werror"]
         if prefix:
@@ -169,12 +163,11 @@ def build(out, name, args, tokens, libs):
     sp.run(["taskset", "-c", cpu_list] + cmd, cwd=cwd, check=True)
     elapsed = (time.monotonic_ns() - start) / 1e6
     exe = out / name
-    if name in QQ:
+    if name == "qq":
         receipt = json.loads(exe.with_suffix(".json").read_bytes())
-        require(receipt["release"] is True and receipt["target"] == cmd[cmd.index("-t") + 1], name)
+        require(receipt["release"] is True and receipt["target"] == "native", name)
         require(receipt["artifact_sha256"] == digest(exe) and receipt["artifact_bytes"] == exe.stat().st_size,
                 f"{name} receipt does not match the unstripped binary")
-        require(name != "direct" or receipt["backend_verified"], "direct output verification")
         shutil.copyfile(exe, out / (name + ".unstripped"))
     if name == "hyper":
         shutil.copyfile(out / "cargo/release/usage-hyper", exe)
@@ -193,7 +186,7 @@ def build(out, name, args, tokens, libs):
                 compile_ms=elapsed, build=[Path(cmd[0]).name,
                                            *[display_arg(s, out, args.qq, args.c_prefix) for s in cmd[1:]]],
                 prod_o200k=sum(tokens[p] for p in sources), test_o200k=tokens["check.py"],
-                qq_pretty_prod_o200k=tokens["pretty"] if name in QQ else None)
+                qq_pretty_prod_o200k=tokens["pretty"] if name == "qq" else None)
 
 
 def main():
@@ -218,7 +211,7 @@ def main():
     libs = archives(args.c_prefix) if "c" in args.arms else {}
     if libs:
         tools["archives"] = {k: dict(version=v["version"], sha256=v["sha256"]) for k, v in libs.items()}
-    if set(args.arms) & set(QQ):
+    if "qq" in args.arms:
         tools["qq"] = tool(args.qq)
         tools["qq"]["revision"] = args.compiler_revision
         tools["qq"]["safety"] = check_qq(args.qq, args.seed)
@@ -238,14 +231,11 @@ def main():
     if libs:
         require(libs == archives(args.c_prefix), "C archives changed during build")
     if "qq" in tools:
-        sources = set()
-        for name in QQ:
-            if name in rows:
-                receipt_path = (out / name).with_suffix(".json")
-                rows[name]["receipt_sha256"] = digest(receipt_path)
-                sources.add(json.loads(receipt_path.read_bytes())["source_sha256"])
-        require(len(sources) == 1, "qq receipt source digests differ")
-        tools["qq"]["source_sha256"] = sources.pop()
+        receipt_path = out / "qq.json"
+        rows["qq"]["receipt_sha256"] = digest(receipt_path)
+        receipt = json.loads(receipt_path.read_bytes())
+        require(receipt["schema"] == 1 and "qq " + receipt["compiler"] == tools["qq"]["version"], "qq version")
+        tools["qq"]["source_sha256"] = receipt["source_sha256"]
         require(tools["qq"]["sha256"] == digest(args.qq), "qq compiler changed during build")
         require(tools["qq"]["std"] == fingerprints(tools["qq"]["std"], ROOT / "std"), "SDK source changed")
     commit = sp.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()

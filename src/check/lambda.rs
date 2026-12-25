@@ -365,29 +365,36 @@ impl Checker<'_> {
     }
 
     pub(super) fn register_method_decl(&mut self, arena: &Arena, mi: usize, rn: &str, f: &FnDecl) {
-        if self.generic_structs[mi].get(rn).is_some_and(|g| g.fields.iter().any(|fd| fd.name == f.name))
-            || self.struct_map[mi].get(rn).is_some_and(|&sid| self.types.structs[sid.0 as usize].fields.iter().any(|fd| fd.name == f.name))
+        let sid = self.struct_map[mi].get(rn).copied();
+        let eid = self.enum_map[mi].get(rn).copied();
+        let gs = self.generic_structs[mi].get(rn);
+        let ge = self.generic_enums[mi].get(rn);
+        let conflict = if gs.is_some_and(|g| g.fields.iter().any(|fd| fd.name == f.name))
+            || sid.is_some_and(|s| self.types.structs[s.0 as usize].field_index(&f.name).is_some())
         {
-            self.diags.error("E116", f.span, format!("method '{rn}.{}' conflicts with field of the same name", f.name)); return;
-        }
-        if self.generic_enums[mi].get(rn).is_some_and(|g| g.variants.iter().any(|v| v.name == f.name))
-            || self.enum_map[mi].get(rn).is_some_and(|&eid| self.types.enums[eid.0 as usize].variants.iter().any(|v| v.name == f.name))
+            Some("field")
+        } else if ge.is_some_and(|g| g.variants.iter().any(|v| v.name == f.name))
+            || eid.is_some_and(|e| self.types.enums[e.0 as usize].variant_index(&f.name).is_some())
         {
-            self.diags.error("E116", f.span, format!("method '{rn}.{}' conflicts with variant of the same name", f.name)); return;
+            Some("variant")
+        } else { None };
+        if let Some(kind) = conflict {
+            self.diags.error("E116", f.span, format!("method '{rn}.{}' conflicts with a {kind}. Rename either declaration", f.name));
+            return;
         }
-        let is_gen_recv = !f.recv_type_params.is_empty() || self.generic_structs[mi].contains_key(rn) || self.generic_enums[mi].contains_key(rn);
+        let is_gen_recv = !f.recv_type_params.is_empty() || gs.is_some() || ge.is_some();
         if is_gen_recv || !f.type_params.is_empty() {
-            if !is_gen_recv && !self.struct_map[mi].contains_key(rn) && !self.enum_map[mi].contains_key(rn) {
+            if !is_gen_recv && sid.is_none() && eid.is_none() {
                 self.diags.error("E100", f.span, format!("unknown receiver type '{rn}'"));
             } else { self.generic_methods.insert((mi, rn.to_string(), f.name.clone()), f.clone()); }
             return;
         }
         let id = FnId(self.fns.len() as u32);
-        if let Some(&sid) = self.struct_map[mi].get(rn) {
+        if let Some(sid) = sid {
             let sig = self.build_fn_sig(arena, id, mi, Some(sid), f.name.clone(), f, None);
             self.method_map[sid.0 as usize].insert(f.name.clone(), id);
             self.fns.push(sig); self.fn_bodies.push((id, mi, f.reqs.clone(), f.ens.clone(), f.body.clone()));
-        } else if let Some(&eid) = self.enum_map[mi].get(rn) {
+        } else if let Some(eid) = eid {
             let mut sig = self.build_fn_sig(arena, id, mi, None, f.name.clone(), f, None);
             sig.recv_enum = Some(eid);
             self.enum_method_map.insert((eid, f.name.clone()), id);

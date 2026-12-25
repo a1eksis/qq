@@ -284,35 +284,40 @@ reg_vals_fns(sm *Sema, dup const []bool) uses alloc mem io:
    elif k == DK_FN:
     fd = sm.ctx.fndecls[dl.a]
     if fd.recv.len > 0:
-     is_gm = fd.rtp_n > 0 || fd.tp_n > 0 || sm.gstruct_map.has(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)) || sm.genum_map.has(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp))
+     // Method type parameters do not make the receiver generic.
+     key = key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)
+     rid = NO; gen_recv = fd.rtp_n > 0; conflict = ""
+     if sid = sm.struct_map.get(key):
+      rid = sid
+      if sm.field_idx(sid, fd.name) != NO: conflict = "field"
+     elif eid = sm.enum_map.get(key):
+      rid = RECV_ENUM | eid
+      if sm.var_idx(eid, fd.name) != NO: conflict = "variant"
+     elif gsi = sm.gstruct_map.get(key):
+      gen_recv = true
+      gdl = sm.ctx.decls[sm.gstructs[gsi].decl_idx]
+      for fi..gdl.d:
+       if sm.ctx.fields[gdl.c + fi].name == fd.name { conflict = "field"; break }
+     elif gei = sm.genum_map.get(key):
+      gen_recv = true
+      gdl = sm.ctx.decls[sm.genums[gei].decl_idx]
+      for vi..gdl.d:
+       if sm.ctx.variants[gdl.c + vi].name == fd.name { conflict = "variant"; break }
+     is_gm = gen_recv || fd.tp_n > 0
+     _check_param_defaults(sm, fd, is_gm)
+     if conflict.len > 0:
+      msg = f"method '{fd.recv}.{fd.name}' conflicts with a {conflict}. Rename either declaration"
+      err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, sm.ctx.sp.take(&msg))
+      continue
+     if !gen_recv && rid == NO:
+      err(sm.ctx, fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "unknown receiver type '", fd.recv, "'"))
+      continue
      if is_gm:
-      _check_param_defaults(sm, fd, true)
-      if gsi = sm.gstruct_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
-       gdl = sm.ctx.decls[sm.gstructs[gsi].decl_idx]
-       for fi..gdl.d:
-        if sm.ctx.fields[gdl.c + fi].name == fd.name { err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with field of the same name")); break }
-      elif gei = sm.genum_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
-       gdl = sm.ctx.decls[sm.genums[gei].decl_idx]
-       for vi..gdl.d:
-        if sm.ctx.variants[gdl.c + vi].name == fd.name { err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with variant of the same name")); break }
       gid = sm.gmethods.len
       sm.gmethods.push(GenTmpl{module=mi decl_idx=idx})
       sm.gmethod_map.set(key_mi2(&sm.ctx.sp, mi, fd.recv, fd.name), gid)
       if fd.tp_n > 0: sm.add_poly_mname(fd.name)
      else:
-      rid = NO
-      _check_param_defaults(sm, fd, false)
-      if sid = sm.struct_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
-       if sm.field_idx(sid, fd.name) != NO:
-        err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with field of the same name"))
-       rid = sid
-      elif eid = sm.enum_map.get(key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)):
-       if sm.var_idx(eid, fd.name) != NO:
-        err_code(sm.ctx, "E116", fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "method '", fd.name, "' conflicts with variant of the same name"))
-       rid = RECV_ENUM | eid
-      if rid == NO:
-       err(sm.ctx, fd.file, fd.line, fd.col, join3(&sm.ctx.sp, "unknown receiver type '", fd.recv, "'"))
-       continue
       fid = mono.build_fn(sm, mi, rid, fd.name, dl.a, 0, 0, false)
       sm.method_map.set(key_mi(&sm.ctx.sp, rid, fd.name), fid)
     elif fd.tp_n > 0:

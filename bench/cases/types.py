@@ -310,9 +310,28 @@ const X4 = E.a
     ),
     Case(
         "a5_field_method_collision_err", "cap", "check", "err:E116",
-        "struct A: pos uint\nA.pos(i uint): _ = i\n",
-        selfhost_strict=True,
+        """struct A: pos uint
+A.pos(i uint): _=i
+enum E: on off
+E.on<T>(x T): _=x
+struct B: size uint
+B.size<T>(x T): _=x
+struct Box<T>: item T
+Box<T>.item(): _=0
+enum State<T>: value(T) empty
+State<T>.value(): _=0
+""",
+        min_count=5, must_contain=("'A.pos' conflicts with a field", "'E.on' conflicts with a variant", "'B.size'", "'Box.item'", "'State.value'", "Rename either declaration"), selfhost_strict=True,
     ),
+    Case("method_generic_missing_receiver", "cap", "check", "err:E100",
+         "Missing.echo<T>(x T): _=x\n", must_contain=("unknown receiver type 'Missing'",), selfhost_strict=True),
+    Case("method_generic_concrete_receivers", "cap", "run", "pass",
+         """struct A: pos uint
+A.echo<T>(x T) T: x
+enum E: on off
+E.echo<T>(x T) T: x
+main() { a=A{7}; e=E.on; assert(a.echo(true) && e.echo(4)==4) }
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "p12_lambda_fallible_err", "cap", "check", "err:E116",
         """bad() uint!e: fail e

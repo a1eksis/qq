@@ -43,6 +43,7 @@ if len(log.read_bytes().splitlines()) == int(sys.argv[1]):
 
 def verify(stats: dict, warmup: int, runs: int) -> None:
     assert stats["ok"] and (stats["warmup"], stats["runs"]) == (warmup, runs), stats
+    assert stats["p95_method"] == "nearest_rank", stats
     times = sorted(stats["samples_ns"])
     assert len(times) == runs and all(type(value) is int and value > 0 for value in times)
     assert stats["min_ns"] == times[0] and stats["max_ns"] == times[-1]
@@ -88,6 +89,7 @@ def check(compiler: Path, root: Path) -> None:
         log.unlink()
     text = run("--warmup", "0", "--runs", "1", *cmd, "0", "--json")
     assert b"warmup=0 runs=1 median=" in text.stdout and not text.stderr
+    assert b"(nearest rank)" in text.stdout
     log.unlink()
 
     for flags in (("--runs", "0"), ("--runs", "18446744073709551616"),

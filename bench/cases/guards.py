@@ -206,6 +206,16 @@ main():
  assert(s==124)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case("guard_exit_scope", "arith", "check", "err:E119", """f(ok bool):
+ ok else break
+g(ok bool):
+ ok else continue
+""", must_contain=("'break' requires an enclosing loop", "'continue' requires an enclosing loop"), selfhost_strict=True),
+    Case("guard_defer_exit", "arith", "check", "err:E116", """f(ok bool):
+ for i..2:
+  defer: ok else continue
+  defer: break
+""", must_contain=("'break' cannot exit", "'continue' cannot exit", "move the exit outside 'defer'"), selfhost_strict=True),
     Case(
         "loop_header_scope", "arith", "check", "err:E119",
         """count() ?uint: none

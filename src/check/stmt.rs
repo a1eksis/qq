@@ -191,6 +191,15 @@ impl Checker<'_> {
         std::mem::replace(&mut self.loop_break, outer)
     }
 
+    fn loop_exit_error(&mut self, ctx: &FnCtx, span: Span, is_break: bool) {
+        let kw = if is_break { "break" } else { "continue" };
+        if ctx.in_defer {
+            self.diags.error("E116", span, format!("'{kw}' cannot exit a 'defer' block (move the exit outside 'defer')"));
+        } else {
+            self.diags.error("E119", span, format!("'{kw}' requires an enclosing loop"));
+        }
+    }
+
     fn check_stmt(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, tail_exp: Option<TyId>) -> TyId {
         let (st, span) = arena.get_stmt(sid);
         if ctx.tail_mode & MODE_CAUGHT != 0 && !matches!(st, Stmt::Expr(_) | Stmt::If { .. } | Stmt::Match { .. } | Stmt::Trust { .. }) { ctx.tail_mode &= !MODE_CAUGHT; }
@@ -239,20 +248,16 @@ impl Checker<'_> {
                     GuardAction::Fail(tag) => self.check_fail(arena, ctx, sid, tag, span),
                     GuardAction::Return(v) => self.check_return_val(arena, ctx, *v, span),
                     GuardAction::Break | GuardAction::Continue if ctx.report && ctx.loop_depth == 0 => {
-                        if ctx.in_defer { self.diags.error("E116", span, "'break'/'continue' cannot exit a 'defer' block"); }
-                        else { self.diags.error("E119", span, "'break'/'continue' used outside of a loop"); }
+                        self.loop_exit_error(ctx, span, matches!(action, GuardAction::Break));
                     }
                     GuardAction::Break => self.loop_break = true,
                     GuardAction::Continue => {}
                 }
             }
             Stmt::Break | Stmt::Continue => {
-                if matches!(st, Stmt::Break) { self.loop_break = true; }
-                if ctx.report && ctx.loop_depth == 0 {
-                    let kw = if matches!(st, Stmt::Break) { "break" } else { "continue" };
-                    if ctx.in_defer { self.diags.error("E116", span, format!("'{kw}' cannot exit a 'defer' block")); }
-                    else { self.diags.error("E119", span, format!("'{kw}' used outside of a loop")); }
-                }
+                let is_break = matches!(st, Stmt::Break);
+                if is_break { self.loop_break = true; }
+                if ctx.report && ctx.loop_depth == 0 { self.loop_exit_error(ctx, span, is_break); }
             }
             Stmt::If { cond_bind, cond, then_body, elifs, else_body } => {
                 let parts = IfParts { cond_bind, cond: *cond, then_body, elifs, else_body };

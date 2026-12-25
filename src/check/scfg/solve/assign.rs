@@ -395,10 +395,7 @@ pub(super) fn check_assign_escape(c: &Checked, cfg: &Scfg, st: &State, facts: &F
     let projected = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0);
     if projected && assign::local_store(c, cfg, &st.deps, op.dst) { return; }
     let escaped = root_kind(drk) == SC_ROOT_GLOBAL || (root_kind(drk) == SC_ROOT_PARAM && projected)
-        || (projected && st.deps.iter().any(|d| (d.place == drk || d.place == dk) && d.physical()
-            && (matches!(root_kind(d.target), SC_ROOT_PARAM | SC_ROOT_GLOBAL)
-                || st.deps.iter().any(|next| next.place == d.target && next.physical()
-                    && matches!(root_kind(next.target), SC_ROOT_PARAM | SC_ROOT_GLOBAL)))));
+        || (projected && reach::external(&st.deps, dk, Some(drk), single_deref(cfg, op.dst)));
     if escaped { emit(out, diag(DIAG_ESCAPE, cfg, target, op.span, origin, op.span)); }
 }
 

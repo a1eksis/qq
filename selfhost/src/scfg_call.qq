@@ -1,8 +1,8 @@
 /// Call-op transfer rules (provenance, mutations, self-borrows, global/out-param escapes) for Safety CFG.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_reach; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_close_effects; import scfg_call_loans
 import scfg_alias.*; import scfg_ops.*; import scfg_call_util.*
-import scfg_drop_mut; import scfg_capture_owner; import scfg_reserved; import scfg_captured_close; import scfg_assign.*; import safety_flags; import safety_util; import std/vec; import scfg_capture
+import scfg_drop_mut; import scfg_reserved; import scfg_captured_close; import scfg_assign.*; import safety_flags; import safety_util; import std/vec; import scfg_capture
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -85,9 +85,10 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
  pk=place_key(cfg, pid); rk=root_key(cfg, pid)
  epk=if arg_eid!=NO: expr_place_key(sm, cfg.fn_id, arg_eid) else: NO
  exc=if epk!=NO: epk else: pk
- direct_ptr=false; owner_slice=false
+ direct_ptr=false; owner_slice=false; iface_ptr=false
  if arg_eid<sm.einfo.len && sm.einfo[arg_eid].ty<sm.tys.len:
   t=sm.tys[sm.einfo[arg_eid].ty]; direct_ptr=t.kind==K_PTR
+  iface_ptr=direct_ptr && sm.is_iface(t.a)
   owner_slice=t.kind==K_SLICE && !t.flag && _is_owning_ty(sm,t.a)
  is_ptr=direct_ptr || _has_ptr_base(sm, arg_eid)
  if key_root_kind(rk)!=SC_ROOT_TEMP:
@@ -97,7 +98,7 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
  use frontier=vec.new<uint>(); frontier.push(pk); if rk!=pk: frontier.push(rk)
  initial=frontier.len; fi=0
  while fi<frontier.len:
-  if do_close && direct_ptr && fi>=initial: break
+  if do_close && direct_ptr && !iface_ptr && fi>=initial: break
   current=frontier[fi]; fi++
   base=slot_base(&st.deps,current)
   for j..st.deps.len:
@@ -154,15 +155,8 @@ _apply_store_edge(sm *Sema, cfg const *Scfg, st *ScfgState, edge ScfgStoreEdge, 
   if has_loc && !(key_root_only(dk)==self_root && key_root_only(loc_tgt)==self_root):
    par_ptr=key_root_kind(dk)==SC_ROOT_PARAM && (key_root_only(dk)==self_root || dst_e==NO || (dst_e<sm.einfo.len && sm.einfo[dst_e].ty<sm.tys.len && (sm.tys[sm.einfo[dst_e].ty].kind in K_PTR,K_SLICE)))
    esc=key_root_kind(dk)==SC_ROOT_GLOBAL || par_ptr
-   if !esc && !loc_st:
-    for di..st.deps.len:
-     d=st.deps[di]
-     if (d.place==dk || (key_field_tag(dk)==0 && key_root_only(d.place)==key_root_only(dk))) && d.target!=dk && dep_physical(d):
-      if key_root_kind(d.target)==SC_ROOT_PARAM || key_root_kind(d.target)==SC_ROOT_GLOBAL { esc=true; break }
-      for dj..st.deps.len:
-       d2=st.deps[dj]
-       if d2.place==d.target && dep_physical(d2) && (key_root_kind(d2.target)==SC_ROOT_PARAM || key_root_kind(d2.target)==SC_ROOT_GLOBAL) { esc=true; break }
-      if esc: break
+   direct=inst && edge.dst_path==0 && dst_e<sm.einfo.len && sm.einfo[dst_e].ty<sm.tys.len && sm.tys[sm.einfo[dst_e].ty].kind==K_PTR
+   if !esc && !loc_st: esc=scfg_reach.external(&old,dk,NO,direct)
    if esc: emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span)
  if loc_st || inst: return
  if edge.dst_slot!=0:
@@ -171,13 +165,8 @@ _apply_store_edge(sm *Sema, cfg const *Scfg, st *ScfgState, edge ScfgStoreEdge, 
    use tables=vec.new<uint>(); table_targets(&old, dk, true, &tables)
    for j in 1..tables.len: content_propagate(&cont, st, tables[j], op.span)
    break
- // Read destination aliases from the state before the store.
- ptr_dst=dst_e!=NO && dst_e<sm.einfo.len && sm.einfo[dst_e].ty<sm.tys.len && sm.tys[sm.einfo[dst_e].ty].kind==K_PTR
- // Stale payloads can still select fields of the same owner.
- for d in old:
-  if d.place!=dk || d.target==dk || !dep_physical(d): continue
-  if d.kind==1 || d.kind==2 || (ptr_dst && d.kind==0 && (d.gen==0 || (d.flags & 1)!=0 || key_root_only(d.target)==key_root_only(dk))):
-   content_propagate(&cont, st, d.target, op.span)
+ use keys=scfg_reach.store_targets(sm,&old,dk,dst_e)
+ for i..keys.len: content_propagate(&cont, st, keys[i], op.span)
 
 _swap_cell_deps(cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  rk0=place_key(cfg, op.place); ak0=place_key(cfg, cfg.values[op.aux])
@@ -347,7 +336,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
  // Receiver writes expire previous loans before installing a fresh return value.
  use rkeys=vec.new<uint>(); has_rkeys=false
  if op.place!=NO && ((cs.mut_p | cs.scalar_mut) & 1)!=0 && efid!=NO:
-  scfg_capture_owner.apply(sm,cfg,st,op,efid,cs)
+  scfg_capture.apply_owned(sm,cfg,st,sum,op,efid,out)
  if (cs.scalar_mut & 1)!=0 && op.place!=NO:
   receiver_keys(sm, cfg, st, op, &rkeys); has_rkeys=true
   for ri..rkeys.len:

@@ -76,6 +76,9 @@ pub(crate) struct IntraEdge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ClosePath { pub slot: u32, pub path: u32, pub callback: u32, pub arg: u32 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CaptureWrite { pub slot: u32, pub expr: u32, pub flags: u16, pub store: bool }
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub(super) slots: SlotTable,
@@ -88,6 +91,7 @@ pub(crate) struct Summary {
     pub iface_has: Vec<Vec<bool>>,
     pub iface_stores: Vec<Vec<Vec<StoreEdge>>>,
     pub invoke_args: Vec<Vec<InvokeArg>>,
+    pub(super) capture_writes: Vec<Vec<CaptureWrite>>,
     pub(super) close_paths: Vec<Vec<ClosePath>>,
     pub stores: Vec<StoreEdge>,
     pub intra_edges: Vec<IntraEdge>,
@@ -385,6 +389,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         iface: c.types.ifaces.iter().map(|i| vec![FnSummary::default(); i.methods.len()]).collect(),
         iface_has: c.types.ifaces.iter().map(|i| vec![false; i.methods.len()]).collect(),
         iface_stores: c.types.ifaces.iter().map(|i| vec![Vec::new(); i.methods.len()]).collect(), invoke_args: vec![Vec::new(); c.fns.len()],
+        capture_writes: vec![Vec::new(); c.fns.len()],
         stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0, close_paths: vec![Vec::new(); c.fns.len()],
         fnptr: vec![FnSummary::default(); c.types.tys.len()],
         fnptr_stores: vec![Vec::new(); c.types.tys.len()],
@@ -422,7 +427,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
             if CACHE_LEAVES && round != 0 && helper.is_none() && !has_calls[fid.0 as usize] { continue; }
             let sig = &c.fns[fid.0 as usize];
             let old_len = (sum.stores.len(), sum.intra_edges.len());
-            let rows = |s: &Summary| s.invoke_args[fid.0 as usize].len() + s.close_paths[fid.0 as usize].len() + s.returned_global_count(fid.0);
+            let rows = |s: &Summary| s.capture_writes[fid.0 as usize].len() + s.invoke_args[fid.0 as usize].len() + s.close_paths[fid.0 as usize].len() + s.returned_global_count(fid.0);
             let old_rows = rows(&sum);
             let mut ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
                 else {
@@ -444,6 +449,6 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         if !changed && sum.slots.changes == changes { sum.converged = true; break; }
     }
     sum.intra_edges.sort_by_key(|e| e.fid);
-    if !sum.converged { widen_summaries(&mut sum); sum.close_paths.clear(); }
+    if !sum.converged { widen_summaries(&mut sum); sum.close_paths.clear(); sum.capture_writes.clear(); }
     sum
 }

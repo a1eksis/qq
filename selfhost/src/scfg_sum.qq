@@ -118,7 +118,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    if is_view_ty(sm, sm.einfo[a1].ty): add_store_edges(w, dm, sm0, NO, NO, NO, NO, false)
   elif ex.ival!=3 || memcpy_copies_views(sm, a0, a1, sm.ctx.cargs[ex.d+2].val, w.const_validation):
    add_store_edges(w, dm, sm0, NO, NO, NO, NO, false)
-  du=dm.b | dm.a; mark_effect(w, dm, SLOT_MUTATE)
+  du=dm.b | dm.a; mark_effect(w, dm, SLOT_MUTATE, a0)
   if (du&1)!=0: w.cur.mut_self_fmask|=1<<63
   if (du&2)!=0: w.cur.mut_p0_fmask|=1<<63
   return SumMask{}
@@ -138,24 +138,30 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
  impl_recv=ce.kind==EK_IDENT && efid!=NO && efid<sm.fns.len && sm.fns[efid].recv!=NO
  if impl_recv: recv=sum_self()
  recv_param=(ce.kind==EK_FIELD && is_direct_param(w, ce.a)) || impl_recv
- if closes_value(sm, eid):
+ closing=closes_value(sm,eid)
+ // A dereference has no name resolution of its own. Keep the pointer parameter.
+ if (closing || (cs.close_p&1)!=0) && ce.kind==EK_FIELD && ce.a<sm.ctx.exprs.len:
+  base=sm.ctx.exprs[ce.a]
+  if base.kind==EK_DEREF && is_direct_param(w,base.a):
+   recv_param=true; recv_base=base.a
+ if closing:
   arg0_e=NO; arg0_m=SumMask{}
   for i..ex.ival:
    av=sm.ctx.cargs[ex.d+i].val; vm=_expr_masks(w, av)
    if i==0 { arg0_e=av; arg0_m=vm }
   if (cs.glob_p & 1)!=0: mark_effect(w,if arg0_e!=NO: arg0_m else: recv,SLOT_GLOBAL)
   ru=recv.b | recv.a
-  if ce.kind==EK_FIELD { mark_effect(w, recv, SLOT_MUTATE); if (ru&1)!=0: mark_self_mut(w, ce.a) }
+  if ce.kind==EK_FIELD { mark_effect(w, recv, SLOT_MUTATE, recv_base); if (ru&1)!=0: mark_self_mut(w, ce.a) }
   w.cur.glob_mut|=recv_glob
   tm=if recv_param: recv elif arg0_e!=NO && is_direct_param(w, arg0_e): arg0_m else: SumMask{}
   scfg_drop_mut.close_borrow(w,if arg0_e!=NO: arg0_m else: recv,if arg0_e!=NO: arg0_e else: recv_base,if arg0_e==NO: cs.close_borrow else: 0)
-  mark_effect(w, tm, SLOT_CLOSE | SLOT_MUTATE); close_path(w,recv_base,recv,SumMask{},0,true)
+  mark_effect(w, tm, SLOT_CLOSE | SLOT_MUTATE, if recv_param: recv_base else: arg0_e); close_path(w,recv_base,recv,SumMask{},0,true)
   return SumMask{}
  rm=recv.b | recv.a
  if (rm & 1)!=0 && (recv.sf & (1<<63))!=0: w.cur.close_borrow|=cs.close_borrow
- if (cs.reset_p & 1)!=0: mark_effect(w, recv, SLOT_RESET)
+ if (cs.reset_p & 1)!=0: mark_effect(w, recv, SLOT_RESET, recv_base)
  if (cs.mut_p & 1)!=0:
-  mark_effect(w, recv, SLOT_MUTATE); w.cur.glob_mut|=recv_glob
+  mark_effect(w, recv, SLOT_MUTATE, recv_base); w.cur.glob_mut|=recv_glob
   if (rm&1)!=0:
    if ce.kind==EK_FIELD: mark_self_mut(w, ce.a)
    else: w.cur.mut_self_fmask|=if cs.mut_self_fmask!=0: cs.mut_self_fmask else: 1<<63
@@ -163,15 +169,15 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    if ce.kind==EK_FIELD: mark_param0_mut(w, ce.a)
    else: w.cur.mut_p0_fmask|=1<<63
  if (cs.scalar_mut & 1)!=0:
-  mark_effect(w, recv, SLOT_SCALAR); w.cur.glob_mut|=recv_glob
+  mark_effect(w, recv, SLOT_SCALAR, recv_base); w.cur.glob_mut|=recv_glob
   if (rm&1)!=0:
    if ce.kind==EK_FIELD:
     if is_receiver_ident(w, ce.a): w.cur.scalar_self_fmask|=cs.scalar_self_fmask
     else: mark_self_scalar(w, ce.a)
    else: w.cur.scalar_self_fmask|=cs.scalar_self_fmask
  if (cs.close_p & 1)!=0:
-  close_path(w,recv_base,recv,SumMask{},0,(cs.must_close&1)!=0); if recv_param: mark_effect(w, recv, SLOT_CLOSE)
-  mark_effect(w, recv, SLOT_MUTATE); w.cur.glob_mut|=recv_glob
+  close_path(w,recv_base,recv,SumMask{},0,(cs.must_close&1)!=0); if recv_param: mark_effect(w, recv, SLOT_CLOSE, recv_base)
+  mark_effect(w, recv, SLOT_MUTATE, recv_base); w.cur.glob_mut|=recv_glob
   if (rm&1)!=0:
    if ce.kind==EK_FIELD: mark_self_mut(w, ce.a)
    else: w.cur.mut_self_fmask|=1<<63
@@ -205,21 +211,21 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   g=global_root_bit(sm, av)
   if indirect: record_invoke_args(w,invoked,ce_id,slot,0,m,av,0)
   if effect.invoke_p { mark_effect(w, m, SLOT_INVOKE); _=scfg_nested.invoke(w,m.lambdas) }
-  if effect.reset_p: mark_effect(w, m, SLOT_RESET)
+  if effect.reset_p: mark_effect(w, m, SLOT_RESET, av)
   if effect.mut_p:
-   mark_effect(w, m, SLOT_MUTATE); w.cur.glob_mut|=g
+   mark_effect(w, m, SLOT_MUTATE, av); w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_mut(w, av)
    if (au&2)!=0:
     if pi==0 && is_param0_ident(w, av) && cs.mut_p0_fmask!=0: w.cur.mut_p0_fmask|=cs.mut_p0_fmask
     else: mark_param0_mut(w, av)
   if effect.scalar_mut:
-   mark_effect(w, m, SLOT_SCALAR); w.cur.glob_mut|=g
+   mark_effect(w, m, SLOT_SCALAR, av); w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_scalar(w, av)
   if effect.close_p:
    scfg_drop_mut.close_borrow(w,m,av)
    close_path(w,av,m,invoked,slot,efid!=NO && slot_must_close(w.sum,efid,slot))
-   if is_direct_param(w, av): mark_effect(w, m, SLOT_CLOSE)
-   mark_effect(w, m, SLOT_MUTATE); w.cur.glob_mut|=g
+   if is_direct_param(w, av): mark_effect(w, m, SLOT_CLOSE, av)
+   mark_effect(w, m, SLOT_MUTATE, av); w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_mut(w, av)
    if (au&2)!=0: mark_param0_mut(w, av)
   if efid<w.sum.close_paths.len: forward_closes(w,efid,slot,av,m)
@@ -300,11 +306,11 @@ _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
  if intra_d!=NO && intra_s!=NO && intra_d!=intra_s:
   ek=if (r.b & 1)==0 && (r.a & 1)!=0: 3 as byte else: 0 as byte
   if add_intra_edge(w.sum, w.fid, intra_d, intra_s, ek): w.changed=true
-  mark_effect(w, l, SLOT_SCALAR); if (lu&1)!=0: mark_self_scalar(w, lhs)
+  mark_effect(w, l, SLOT_SCALAR, lhs, true); if (lu&1)!=0: mark_self_scalar(w, lhs)
  elif (is_fld && ((is_scalar_ty(sm, ei.ty) && !scalar_metadata_receiver(w, lhs)) || non_own)) || (ex.kind==EK_DEREF && ei.ty<sm.tys.len && (sm.tys[ei.ty].kind in K_STR,K_BYTES,K_SLICE,K_PTR)):
-  mark_effect(w, l, SLOT_SCALAR); if (lu&1)!=0: mark_self_scalar(w, lhs)
+  mark_effect(w, l, SLOT_SCALAR, lhs, true); if (lu&1)!=0: mark_self_scalar(w, lhs)
  else:
-  mark_effect(w, l, SLOT_MUTATE)
+  mark_effect(w, l, SLOT_MUTATE, lhs, true)
   if (lu&1)!=0: mark_self_mut(w, lhs)
   if (lu&2)!=0: mark_param0_mut(w, lhs)
  if store_ty && ex.kind==EK_FIELD && ex.a<sm.einfo.len && sm.einfo[ex.a].rk==RK_LOCAL:
@@ -343,9 +349,9 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
    m=_expr_masks(w, st.a); mu=m.b | m.a; ex0=sm.ctx.exprs[st.a]
    w.cur.glob_mut|=global_root_bit(sm, st.a)
    if (ex0.kind==EK_FIELD || ei0.rk==RK_SELF_FIELD) && is_scalar_ty(sm, ei0.ty) && !scalar_metadata_receiver(w, st.a):
-    mark_effect(w, m, SLOT_SCALAR); if (mu&1)!=0: mark_self_scalar(w, st.a)
+    mark_effect(w, m, SLOT_SCALAR, st.a, true); if (mu&1)!=0: mark_self_scalar(w, st.a)
    else:
-    mark_effect(w, m, SLOT_MUTATE)
+    mark_effect(w, m, SLOT_MUTATE, st.a, true)
     if (mu&1)!=0: mark_self_mut(w, st.a)
     if (mu&2)!=0: mark_param0_mut(w, st.a)
   elif k==SK_RETURN:
@@ -383,7 +389,7 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
  nf=sm.fns.len; nim=sm.imethods.len
  closed_entry=sm.main_fn<sm.fns.len && sm.fns[sm.main_fn].module==0
  sum=ScfgSum{slots=SlotTable{rows=vec.new<Vec<u16>>()} fns=vec.with_cap<ScfgFnSum>(nf) extern_sums=vec.with_cap<ScfgFnSum>(sm.externs.len) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() invoke_args=vec.new<Vec<ScfgInvokeArg>>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>() fnptr_stores=vec.new<ScfgStoreEdge>() open_world=sm.library_mode || !closed_entry}
- for _..nf { sum.invoke_args.push(vec.new<ScfgInvokeArg>()); sum.close_paths.push(vec.new<ScfgClosePath>()) }
+ for _..nf { sum.invoke_args.push(vec.new<ScfgInvokeArg>()); sum.close_paths.push(vec.new<ScfgClosePath>()); sum.capture_writes.push(vec.new<ScfgCaptureWrite>()) }
  for fid..nf:
   f=sm.fns[fid]
   is_ar=f.has_arena_trust || (f.recv!=NO && f.recv<sm.structs.len && ((sm.structs[f.recv].name=="Pool" && sm.structs[f.recv].module<sm.ctx.mods.len && sm.ctx.mods[sm.structs[f.recv].module].name=="pool") || (sm.structs[f.recv].name=="Arena" && safety_util.std_short_name(sm.ctx, sm.structs[f.recv].module)=="mem")))
@@ -478,7 +484,7 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
   for i..sum.iface_sums.len: sum.iface_sums[i]=scfg_top_sum()
   for i..sum.fnptr_sums.len: sum.fnptr_sums[i]=scfg_top_sum()
   sum.stores.clear(); sum.iface_stores.clear(); sum.fnptr_stores.clear(); sum.intra_edges.clear()
-  sum.invoke_args.clear(); sum.close_paths.clear()
+  sum.invoke_args.clear(); sum.close_paths.clear(); sum.capture_writes.clear()
   rebuild_store_index(&sum, nf)
  sum
 

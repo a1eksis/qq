@@ -51,7 +51,33 @@ impl Walk<'_> {
         Mask(super::ir::slot_bit(slot), 0, 0, 0, if slot == 1 { 1 << 63 } else { 0 }, self.origins.param(slot), NONE, NONE)
     }
 
-    fn mark(&mut self, m: Mask, flags: u16) {
+    fn mark(&mut self, m: Mask, flags: u16) { self.mark_at(m, flags, None, false); }
+
+    fn mark_at(&mut self, m: Mask, flags: u16, expr: Option<ExprId>, store: bool) {
+        let bits = m.0 | m.1;
+        let base = self.sig.params.len() + 1;
+        if flags & (MUTATE | SCALAR | CLOSE | RESET) != 0 {
+            let owned = bits & 1 != 0 && self.sig.recv.and_then(|s| self.c.types.owned_invoke(s)) == Some(self.sig.id);
+            if owned || bits >> base.min(63) != 0 {
+                self.record_writes(m, flags, expr, store, owned);
+            }
+        }
+        self.mark_bits(m, flags);
+    }
+
+    fn record_writes(&mut self, m: Mask, flags: u16, expr: Option<ExprId>, store: bool, owned: bool) {
+        // Hidden arguments need the selected path, including implicit pointer loads.
+        for (slot, _) in self.origins.slots(m.0, m.1, m.5) {
+            if slot as usize <= self.sig.params.len() && !(owned && slot == 0) { continue; }
+            let write = super::summary::CaptureWrite {
+                slot, expr: expr.map_or(super::ir::SC_NO, |e| e.0), flags, store,
+            };
+            let row = &mut self.sum.capture_writes[self.fid as usize];
+            if !row.contains(&write) { row.push(write); }
+        }
+    }
+
+    fn mark_bits(&mut self, m: Mask, flags: u16) {
         let bits = m.0 | m.1;
         if flags & MUTATE != 0 { self.cur.mut_p |= bits; }
         if flags & SCALAR != 0 { self.cur.scalar_mut |= bits; }
@@ -320,10 +346,10 @@ impl Walk<'_> {
                     self.cur.glob_mut |= self.global_root(target);
                     if (matches!(self.c.program.arena.get_expr(target).0, Expr::Field { .. }) || matches!(self.c.expr_res.get(&target), Some(ExprRes::SelfField(..))))
                         && is_scalar(self.c, self.c.ty_of(target)) && !self.scalar_metadata_receiver(target) {
-                        self.mark(m, SCALAR);
+                        self.mark_at(m, SCALAR, Some(target), true);
                         if (m.0 | m.1) & 1 != 0 { self.mark_self_scalar(target); }
                     } else {
-                        self.mark(m, MUTATE);
+                        self.mark_at(m, MUTATE, Some(target), true);
                         if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(target); }
                         if (m.0 | m.1) & 2 != 0 { self.mark_param0_mut(target); }
                     }

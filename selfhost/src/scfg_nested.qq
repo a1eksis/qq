@@ -29,15 +29,20 @@ pkg invoke(w *SumWalk, lambdas SlotRange) SumMask uses alloc:
    cp=sm.caps[ei.r3+i]
    m=if cp.outer_cap!=NO: param_mask(w,sm.fns[w.fid].par_n+cp.outer_cap+1) elif cp.is_self: sum_self() elif cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
    effect=slot_facts(w.sum,cs,base+i)
+   flags=effect.write_flags()
+   if effect.close_p: flags|=SLOT_MUTATE
+   if cp.outer_cap!=NO && flags!=0:
+    // An outer capture is the same binding in the nested thunk.
+    for j..w.sum.capture_writes[fid].len:
+     write=w.sum.capture_writes[fid][j]
+     if write.slot!=base+i: continue
+     mark_effect(w,m,write.flags,write.expr,write.store)
+     flags&=~write.flags
+   if flags!=0: mark_effect(w,m,flags)
    if effect.mut_p || effect.close_p:
-    mark_effect(w,m,SLOT_MUTATE)
     if ((m.b | m.a) & 1)!=0: w.cur.mut_self_fmask|=1<<63
     if ((m.b | m.a) & 2)!=0: w.cur.mut_p0_fmask|=1<<63
-   if effect.scalar_mut:
-    mark_effect(w,m,SLOT_SCALAR)
-    if ((m.b | m.a) & 1)!=0: w.cur.scalar_self_fmask|=1<<63
-   if effect.close_p: mark_effect(w,m,SLOT_CLOSE)
-   if effect.reset_p: mark_effect(w,m,SLOT_RESET)
+   if effect.scalar_mut && ((m.b | m.a) & 1)!=0: w.cur.scalar_self_fmask|=1<<63
    if effect.glob_p: mark_effect(w,m,SLOT_GLOBAL)
    if effect.invoke_p:
     mark_effect(w,m,SLOT_INVOKE)

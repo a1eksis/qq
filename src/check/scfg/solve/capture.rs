@@ -1,6 +1,6 @@
 //! Effects of a closure's hidden arguments at invocation.
 use super::*;
-use super::super::{args::actual_args, summary::{call_invoke_args, FnSummary, SlotFacts, StoreEdge}};
+use super::super::{args::actual_args, summary::{call_invoke_args, CaptureWrite, FnSummary, SlotFacts, StoreEdge, CLOSE, MUTATE, RESET, SCALAR}};
 
 // The closure value carries the identity of its first capture operation through
 // copies, rebindings and joins. The identity itself has no storage lifetime.
@@ -105,50 +105,96 @@ impl Call<'_> {
         }
     }
 
-    fn effect(&mut self, key: u64, active: u64, effect: SlotFacts, indirect: bool) {
+    // Walk the projection in reverse, then resolve each load against the caller's
+    // current bindings. A store to a pointer slot stops at the slot itself.
+    fn targets(&self, key: &mut u64, write: CaptureWrite) -> Option<Vec<u64>> {
+        let mut id = ExprId(write.expr);
+        if write.expr == SC_NO { return None; }
+        let pointer = |e| matches!(self.c.types.get(self.c.ty_of(e)), Ty::Ptr { .. });
+        let mut steps = Vec::new();
+        if !write.store && pointer(id) { steps.push(None); }
+        loop {
+            match *self.c.program.arena.get_expr(id).0 {
+                Expr::Ident(_) => match self.c.expr_res.get(&id) {
+                    Some(ExprRes::Capture(..)) if write.slot != 0 => break,
+                    Some(ExprRes::SelfField(_, index)) if write.slot == 0 => {
+                        *key = compose_field(*key, *index as u64);
+                        break;
+                    }
+                    _ => return None,
+                },
+                Expr::Field { base, .. } => {
+                    let Some(ExprRes::FieldAccess(_, i)) = self.c.expr_res.get(&id) else { return None };
+                    steps.push(Some(*i as u64));
+                    if pointer(base) { steps.push(None); }
+                    id = base;
+                }
+                Expr::Deref(base) => { steps.push(None); id = base; }
+                Expr::AddrOf(base) if steps.last() == Some(&None) => { steps.pop(); id = base; }
+                Expr::Cast { inner, .. } if self.c.ty_of(inner) == self.c.ty_of(id) => id = inner,
+                _ => return None,
+            }
+        }
+        let mut keys = vec![*key];
+        for step in steps.into_iter().rev() {
+            if let Some(field) = step {
+                for k in &mut keys {
+                    *k = compose_field(*k, field);
+                    if *k & (1 << 52) != 0 { return None; }
+                }
+            } else {
+                let mut next = Vec::new();
+                for k in keys {
+                    if !self.st.deps.iter().any(|d| d.place == k && d.physical() && d.kind <= 2) {
+                        return None;
+                    }
+                    reach::follow(&self.st.deps, &mut next, k, reach::Edges::Pointer);
+                }
+                if next.is_empty() { return None; }
+                keys = next;
+            }
+        }
+        Some(keys)
+    }
+
+    fn write(&mut self, mut key: u64, active: u64, write: CaptureWrite) {
         let span = self.op.span;
-        if effect.scalar_mut {
-            // Follow the addresses held at invocation, including joined and nested pointers.
-            let mut keys = vec![key];
-            let mut i = 0;
-            while i < keys.len() {
-                let target = keys[i];
-                i += 1;
-                self.st.inval_scalar_fields(target, span);
-                for d in &self.st.deps {
-                    if d.place == target && d.address && d.physical() && !keys.contains(&d.target) {
-                        keys.push(d.target);
+        let selected = self.targets(&mut key, write);
+        let through = !write.store || selected.is_none();
+        let mut keys = selected.unwrap_or_else(|| vec![key]);
+        if through { reach::extend(&self.st.deps, &mut keys, 0, reach::Edges::Pointee); }
+        for target in keys {
+            if write.flags & SCALAR != 0 { self.st.inval_scalar_fields(target, span); }
+            if write.flags & (MUTATE | CLOSE | RESET) == 0 { continue; }
+            if self.emit {
+                for i in 0..self.op.target {
+                    let Some(&pid) = self.cfg.values.get((self.op.aux + i) as usize) else { break };
+                    let arg = place_key(self.cfg, pid);
+                    if arg != active && self.st.source_deps(arg).any(|d| d.lifetime() && overlap(d.target, target)) {
+                        emit(self.out, diag(DIAG_ALIAS_MUT, self.cfg, key, span, span, span));
                     }
                 }
             }
-        }
-        if effect.mut_p || effect.close_p || effect.reset_p {
-            let mut keys = vec![key];
-            for d in &self.st.deps {
-                if d.place == key && d.physical() && d.address { keys.push(d.target); }
-            }
-            for target in keys {
-                if self.emit {
-                    for i in 0..self.op.target {
-                        let Some(&pid) = self.cfg.values.get((self.op.aux + i) as usize) else { break };
-                        let arg = place_key(self.cfg, pid);
-                        if arg != active && self.st.source_deps(arg).any(|d| d.lifetime() && overlap(d.target, target)) {
-                            emit(self.out, diag(DIAG_ALIAS_MUT, self.cfg, key, span, span, span));
-                        }
-                    }
-                }
-                self.st.kill_splits(target);
-                if effect.close_p {
-                    let _ = add_event(&mut self.st.closed, target, span);
-                    self.st.end_lifetime(target, span);
-                } else {
-                    self.st.inval_except(target, key, span, effect.reset_p);
-                }
+            self.st.kill_splits(target);
+            if write.flags & CLOSE != 0 {
+                let _ = add_event(&mut self.st.closed, target, span);
+                self.st.end_lifetime(target, span);
+            } else {
+                self.st.inval_except(target, key, span, write.flags & RESET != 0);
             }
         }
-        if effect.glob_p { self.forward(u64::MAX, key, false); }
-        if !indirect && (effect.ret_b || effect.ret_a) {
-            self.forward(place_key(self.cfg, self.op.dst), key, !effect.ret_b);
+    }
+
+    fn writes(&mut self, key: u64, active: u64, effect: SlotFacts, fid: usize, slot: u32) {
+        let mut pending = effect.write_flags();
+        if pending != 0 && let Some(row) = self.sum.capture_writes.get(fid) {
+            for &write in row.iter().filter(|w| w.slot == slot) {
+                self.write(key, active, write);
+                pending &= !write.flags;
+            }
+        }
+        if pending != 0 {
+            self.write(key, active, CaptureWrite { slot, expr: SC_NO, flags: pending, store: false });
         }
     }
 
@@ -174,7 +220,11 @@ impl Call<'_> {
                 if cap.origin_expr != first.origin_expr { break; }
                 keys.push(cap.key);
                 let effect = self.sum.slot_facts(cs, base + i);
-                self.effect(cap.key, active, effect, indirect || nested);
+                self.writes(cap.key, active, effect, fid, (base + i) as u32);
+                if effect.glob_p { self.forward(u64::MAX, cap.key, false); }
+                if !indirect && !nested && (effect.ret_b || effect.ret_a) {
+                    self.forward(place_key(cfg, self.op.dst), cap.key, !effect.ret_b);
+                }
                 if effect.invoke_p {
                     for d in &self.st.deps {
                         if d.place == cap.key && marker(d) && !ids.contains(&d.target) { ids.push(d.target); }
@@ -223,6 +273,16 @@ impl Call<'_> {
         }
         None
     }
+}
+
+// A move closure's generated receiver stores captures as fields of slot zero.
+pub(super) fn owned(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, fid: u32, out: &mut Vec<Diag>) {
+    let f = &c.fns[fid as usize];
+    if f.recv.and_then(|s| c.types.owned_invoke(s)) != Some(f.id) { return; }
+    let effect = sum.slot_facts(sum.fns[fid as usize], 0);
+    let mut call = Call { c, cfg, st, sum, op, emit: false, out };
+    let key = place_key(cfg, op.place);
+    call.writes(key, key, effect, fid as usize, 0);
 }
 
 #[allow(clippy::too_many_arguments)]

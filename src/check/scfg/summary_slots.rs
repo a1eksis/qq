@@ -24,6 +24,17 @@ pub(crate) struct SlotFacts {
     pub invoke_p: bool,
 }
 
+impl SlotFacts {
+    pub(in crate::check::scfg) fn write_flags(self) -> u16 {
+        let mut flags = 0;
+        if self.scalar_mut { flags |= SCALAR; }
+        if self.mut_p { flags |= MUTATE; }
+        if self.close_p { flags |= CLOSE; }
+        if self.reset_p { flags |= RESET; }
+        flags
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::check::scfg) struct SlotTable {
     rows: Vec<Vec<u16>>,

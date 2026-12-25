@@ -149,14 +149,14 @@ impl Walk<'_> {
         if let Some((dst_fidx, src_fidx)) = dst.zip(src).filter(|(d, s)| d != s) {
             let edge = IntraEdge { fid: self.fid, dst_fidx, src_fidx, kind: if r.0 & 1 == 0 && r.1 & 1 != 0 { 3 } else { 0 } };
             if !self.sum.intra_edges.contains(&edge) { self.sum.intra_edges.push(edge); }
-            self.mark(l, SCALAR);
+            self.mark_at(l, SCALAR, Some(lhs), true);
             if lu & 1 != 0 { self.mark_self_scalar(lhs); }
         } else if field && ((is_scalar(self.c, self.c.ty_of(lhs)) && !self.scalar_metadata_receiver(lhs)) || non_owning)
             || matches!(expr, Expr::Deref(_)) && matches!(self.c.types.get(self.c.ty_of(lhs)), Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Ptr { .. }) {
-            self.mark(l, SCALAR);
+            self.mark_at(l, SCALAR, Some(lhs), true);
             if lu & 1 != 0 { self.mark_self_scalar(lhs); }
         } else {
-            self.mark(l, MUTATE);
+            self.mark_at(l, MUTATE, Some(lhs), true);
             if lu & 1 != 0 { self.mark_self_mut(lhs); }
             if lu & 2 != 0 { self.mark_param0_mut(lhs); }
         }

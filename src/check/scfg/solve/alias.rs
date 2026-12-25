@@ -131,10 +131,6 @@ fn mutable_ref_ty(c: &Checked, ty: crate::types::TyId) -> bool {
     matches!(c.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. } | Ty::Bytes)
 }
 
-fn dep_matches(place: u64, key: u64) -> bool {
-    key != u64::MAX && (place == key || (field_tag(key) == 0 && root_only(place) == root_only(key)))
-}
-
 fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: bool, overlap_copy: bool) -> bool {
     vals.iter().enumerate().any(|(i, a)| vals.iter().skip(i + 1).any(|b| {
         // Records follow argument order. Nested writes have no expression ID.
@@ -192,6 +188,7 @@ fn push_expr_borrows(c: &Checked, cfg: &Scfg, st: &State, group: usize, eid: Exp
     if ref_ty(c, ty) {
         for d in st.deps.iter().filter(|d| d.place == key && d.physical()) {
             add(out, d.target, write::direct_slot_dep(c, eid, d));
+            for key in reach::targets(&st.deps, d.target, reach::Edges::Exact) { add(out, key, false); }
         }
     }
 }
@@ -375,12 +372,9 @@ pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst:
     let root = root_key(cfg, dst);
     let mut lhs = Vec::new();
     if root_kind(root) != SC_ROOT_TEMP { lhs.push(key); }
-    for d in &st.deps {
-        if (d.place == key || d.place == root) && d.physical() {
-            lhs.push(d.target);
-            for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.physical()) { lhs.push(d2.target); }
-        }
-    }
+    let start = lhs.len();
+    lhs.extend(st.deps.iter().filter(|d| (d.place == key || d.place == root) && d.physical()).map(|d| d.target));
+    reach::extend(&st.deps, &mut lhs, start, reach::Edges::Exact);
     if lhs.len() == 1 && write::direct_reallocation(c, cfg, p, rhs) { return false; }
     let mut muts = Vec::new();
     nested_mutations(c, cfg, st, sum, rhs, &mut muts, 0);
@@ -457,12 +451,12 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         let dep_mut = mutable && !scalar_slot_write;
         table::reads(c, cfg, st, arg.expr, group, &mut vals);
         if (ref_ty(c, ty) || is_view_ty(c, ty)) && key != u64::MAX {
-            for d in st.deps.iter().filter(|d| (dep_matches(d.place, place_key(cfg, pid)) || dep_matches(d.place, direct)) && d.physical()) {
+            for d in st.deps.iter().filter(|d| (reach::matches(d.place, place_key(cfg, pid)) || reach::matches(d.place, direct)) && d.physical()) {
                 let dep_mut = dep_mut && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));
                 let slot_address = write::direct_slot_dep(c, arg.expr, d) || (scalar_slot_write && d.kind == 1);
                 vals.push(AliasPlace { key: d.target, group, mutable: dep_mut, expr: Some(arg.expr), slot_address });
-                for d2 in st.deps.iter().filter(|d2| dep_matches(d2.place, d.target) && d2.physical()) {
-                    vals.push(AliasPlace { key: d2.target, group, mutable: dep_mut, expr: Some(arg.expr), slot_address: false });
+                for key in reach::targets(&st.deps, d.target, reach::Edges::Fields) {
+                    vals.push(AliasPlace { key, group, mutable: dep_mut, expr: Some(arg.expr), slot_address: false });
                 }
             }
         }
@@ -484,12 +478,9 @@ pub(super) fn index_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, ba
     let mut keys = Vec::new();
     if bk != u64::MAX && root_kind(brk) != SC_ROOT_TEMP { keys.push(bk); }
     if bpk != u64::MAX { keys.push(bpk); }
-    for d in &st.deps {
-        if (d.place == bk || d.place == brk || (bpk != u64::MAX && d.place == bpk)) && d.physical() {
-            keys.push(d.target);
-            for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.physical()) { keys.push(d2.target); }
-        }
-    }
+    let start = keys.len();
+    keys.extend(st.deps.iter().filter(|d| (d.place == bk || d.place == brk || (bpk != u64::MAX && d.place == bpk)) && d.physical()).map(|d| d.target));
+    reach::extend(&st.deps, &mut keys, start, reach::Edges::Exact);
     keys.iter().any(|a| muts.iter().any(|b| overlap(*a, *b)))
 }
 

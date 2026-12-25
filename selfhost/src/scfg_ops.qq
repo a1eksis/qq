@@ -1,5 +1,5 @@
 /// Read checks, slot propagation, return/escape checks, and temp-copy provenance for Safety CFG.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_alias.*
+import scfg_reach; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_alias.*
 import scfg_drop_mut; import scfg_assign.*; import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
@@ -100,7 +100,8 @@ pkg check_loans(cfg const *Scfg, st const *ScfgState, k uint, sp ScfgSpan, out *
     return
   if d.gen!=0:
    inv_sp=_invalidation_span(cfg, st, d, sp)
-   scfg_drop_mut.view(cfg,d,sp,inv_sp,out); return
+   kind=if scfg_reach.operand_conflict(cfg,st,d): SC_DIAG_ALIAS_MUT else: SC_DIAG_VIEW_MUT
+   scfg_drop_mut.view(cfg,d,sp,inv_sp,kind as byte,out); return
 
 /// A store through a slice also changes the backing table and other handles to it.
 pkg table_targets(old const *Vec<ScfgDep>, key uint, through_slice bool, tables *Vec<uint>) uses alloc:
@@ -162,7 +163,7 @@ pkg check_descendant_read(cfg const *Scfg, st const *ScfgState, key uint, sp Scf
   d=sdeps[i]
   if d.gen!=0 && d.place!=key && key_root_only(d.place)==key && !_return_drop(cfg,st,d):
    inv_sp=_invalidation_span(cfg, st, d, sp)
-   scfg_drop_mut.view(cfg,d,sp,inv_sp,out); return
+   scfg_drop_mut.view(cfg,d,sp,inv_sp,SC_DIAG_VIEW_MUT as byte,out); return
 
 _escapes(d ScfgDep, source uint) bool:
  dep_lifetime(d) && key_is_local_or_temp(d.target) && !((d.flags & SC_FLAG_CARRIED)!=0 && key_root_only(d.target)==source)
@@ -211,17 +212,9 @@ pkg check_assign_escape(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgO
  proj=op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0
  if proj && local_store(sm,cfg,&st.deps,op.dst): return
  is_esc=key_root_kind(drk)==SC_ROOT_GLOBAL || (key_root_kind(drk)==SC_ROOT_PARAM && proj)
- if is_esc { emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span); return }
- if proj:
-  for di..st.deps.len:
-   d=st.deps[di]
-   if (d.place==drk || d.place==dk) && dep_physical(d):
-    if key_root_kind(d.target)==SC_ROOT_PARAM || key_root_kind(d.target)==SC_ROOT_GLOBAL:
-     emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span); return
-    for dj..st.deps.len:
-     d2=st.deps[dj]
-     if d2.place==d.target && dep_physical(d2) && (key_root_kind(d2.target)==SC_ROOT_PARAM || key_root_kind(d2.target)==SC_ROOT_GLOBAL):
-      emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span); return
+ direct=proj && cfg.places[op.dst].projection_n==1 && cfg.projections[cfg.places[op.dst].projection_s].kind==SC_PROJ_DEREF
+ if is_esc || (proj && scfg_reach.external(&st.deps, dk, drk, direct)):
+  emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span)
 
 _has_inline_storage(sm *Sema, ty uint, depth uint = 0) bool:
  if ty==NO || ty>=sm.tys.len || depth>=8: return false

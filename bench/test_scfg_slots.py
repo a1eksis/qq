@@ -87,6 +87,21 @@ f() uint:
  end({zeros}&x,&y)
  {owner}.n
 """
+        # The receiver may name the owner or an interface descriptor. Reversing
+        # the slots at the forwarding call must close only the second argument.
+        for ty, init in (("D", ""), ("Closable", " a Closable=&x\n b Closable=&y\n")):
+            actual = "&a,&b" if init else "&x,&y"
+            yield f"deref_{ty}_{owner}", ["E123"] if owner == "y" else [], f"""iface Closable: close()
+struct D: n uint
+D.close(): _=n
+end({prefix}x,y *{ty}): (*x).close()
+relay({prefix}x,y *{ty}): end({names},y,x)
+f() uint:
+ x=D{{}}
+ y=D{{}}
+{init} relay({zeros}{actual})
+ {owner}.n
+"""
         pools = """f() uint uses alloc:
  use x=mem.arena_new(64)
  use y=mem.arena_new(64)

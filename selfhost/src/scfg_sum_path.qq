@@ -1,6 +1,6 @@
 /// Field-mask, receiver-storage, param-0, and bounded store-path helpers for Safety CFG summaries.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*
-import safety_util; import std/vec; import scfg_slots.*
+import owned; import safety_util; import std/vec; import scfg_slots.*
 
 pkg struct SumMask:
  b, a, sf, sa, p0f uint
@@ -35,8 +35,21 @@ pkg SumWalk.close() uses alloc { origins.close(); globals.close(); loc.close() }
 pkg param_mask(w *SumWalk, slot uint) SumMask uses alloc:
  SumMask{b=slot_bit(slot) p0f=if slot==1: 1<<63 else: 0 high=param_source(&w.origins,slot)}
 
-pkg mark_effect(w *SumWalk, m SumMask, flags uint) uses alloc:
+_capture_write(w *SumWalk, write ScfgCaptureWrite) uses alloc:
+ for old in w.sum.capture_writes[w.fid] { if old==write: return }
+ w.sum.capture_writes[w.fid].push(write)
+ w.changed=true
+
+pkg mark_effect(w *SumWalk, m SumMask, flags uint, expr uint=NO, store bool=false) uses alloc:
  bits=m.b | m.a
+ if (flags & (SLOT_MUTATE | SLOT_SCALAR | SLOT_CLOSE | SLOT_RESET))!=0:
+  base=w.sm.fns[w.fid].par_n+1
+  moved=(bits & 1)!=0 && owned.is_invoke(w.sm,w.fid)
+  if moved || (bits >> (if base<63: base else: 63))!=0:
+   // Hidden arguments need the selected path, including implicit pointer loads.
+   slots=slot_iter(m.b,m.a,m.high)
+   while src=slots.next(&w.origins):
+    if src.slot>=base || (moved && src.slot==0): _capture_write(w,ScfgCaptureWrite{slot=src.slot =expr =flags =store})
  if (flags & SLOT_MUTATE)!=0: w.cur.mut_p|=bits
  if (flags & SLOT_SCALAR)!=0: w.cur.scalar_mut|=bits
  if (flags & SLOT_CLOSE)!=0: w.cur.close_p|=bits

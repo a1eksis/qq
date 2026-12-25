@@ -128,15 +128,7 @@ pub(super) fn argument(
     }
     // Only a write through the descriptor can reach its backing.
     if full {
-        for i in first..out.len() {
-            let key = out[i];
-            out.extend(
-                st.deps
-                    .iter()
-                    .filter(|d| d.place == key && d.physical() && d.kind == 1)
-                    .map(|d| d.target),
-            );
-        }
+        reach::extend(&st.deps, out, first, reach::Edges::Backing);
     }
 }
 

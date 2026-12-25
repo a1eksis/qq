@@ -1,5 +1,5 @@
 /// E132 call/literal/index/assign aliasing checks and self-borrow helpers for Safety CFG.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_split.*
+import scfg_reach; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_split.*
 import safety_flags; import safety_util; import safety_arena; import reserve
 import scfg_table; import std/vec
 
@@ -186,10 +186,7 @@ _write_arg(sm *Sema, cfg const *Scfg, st const *ScfgState, eid uint, full bool, 
    if src==NO: return
    first=out.len
    for i..st.deps.len { d=st.deps[i]; if d.place==src && dep_physical(d): _record_write(out, d.target, fields) }
- if full:
-  end=out.len
-  for i in first..end:
-   for j..st.deps.len { d=st.deps[j]; if d.place==out[i] && dep_physical(d) && d.kind==1: out.push(d.target) }
+ if full: scfg_reach.extend(&st.deps,out,first,scfg_reach.BACKING)
 
 _collect_stmt_muts(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, s, n, depth uint, out *Vec<uint>) uses alloc:
  if depth>=16: return
@@ -315,6 +312,8 @@ _push_expr_borrows(sm *Sema, fn_id uint, st const *ScfgState, grp, eid uint, is_
     d=st.deps[di]
     if d.place==pk && dep_physical(d):
      keys.push(d.target); grps.push(grp); muts.push(_alias_flags(is_mut, _direct_slot_dep(sm, eid, d))); eids.push(eid)
+     use more=scfg_reach.targets(&st.deps,d.target,scfg_reach.EXACT)
+     for j..more.len { keys.push(more[j]); grps.push(grp); muts.push(_alias_flags(is_mut,false)); eids.push(eid) }
 
 _has_conflict(sm *Sema, fn_id uint, st const *ScfgState, dynamic, overlap_copy bool, keys, grps, eids const *Vec<uint>, muts const *Vec<byte>) bool:
  for i..keys.len:
@@ -418,19 +417,15 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
    start=keys.len
    scfg_table.reads(sm,cfg,st,ae,&keys)
    for _ in start..keys.len { grps.push(g); muts.push(0); eids.push(ae) }
-   ak_ro=if ak!=NO: key_root_only(ak) else: NO
-   apk_ro=if apk!=NO: key_root_only(apk) else: NO
    for di..st.deps.len:
     d=st.deps[di]
-    hit=d.place==ak || (apk!=NO && d.place==apk) || (ak!=NO && key_field_tag(ak)==0 && key_root_only(d.place)==ak_ro) || (apk!=NO && key_field_tag(apk)==0 && key_root_only(d.place)==apk_ro)
+    hit=scfg_reach.matches(d.place,ak) || scfg_reach.matches(d.place,apk)
     if hit && dep_physical(d):
      dm=if d.kind==0 && dep_m!=0 && sm.tys[at].kind==K_PTR && sm.tys[sm.tys[at].a].kind==K_STRUCT: 0 as byte else: dep_m
      slot=_direct_slot_dep(sm, ae, d) || (scalar_slot_write && d.kind==1)
      keys.push(d.target); grps.push(g); muts.push(_alias_flags(dm!=0, slot)); eids.push(ae)
-     for dj..st.deps.len:
-      d2=st.deps[dj]
-      if (d2.place==d.target || (key_field_tag(d.target)==0 && key_root_only(d2.place)==key_root_only(d.target))) && dep_physical(d2):
-       keys.push(d2.target); grps.push(g); muts.push(_alias_flags(dm!=0, false)); eids.push(ae)
+     use more=scfg_reach.targets(&st.deps,d.target,scfg_reach.FIELDS)
+     for j..more.len { keys.push(more[j]); grps.push(g); muts.push(_alias_flags(dm!=0,false)); eids.push(ae) }
   if sm.ctx.exprs[ae].kind in EK_ARRAY,EK_STRUCT,EK_CALL:
    _push_expr_borrows(sm, cfg.fn_id, st, g, ae, am, &keys, &grps, &eids, &muts, 0)
   g++
@@ -469,11 +464,11 @@ check_lhs_rhs_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum con
  lpk=place_key(cfg, dst_pid); lrk=root_key(cfg, dst_pid)
  use lkeys=vec.new<uint>()
  if key_root_kind(lrk)!=SC_ROOT_TEMP: lkeys.push(lpk)
+ start=lkeys.len
  for di..st.deps.len:
   d=st.deps[di]
-  if (d.place==lpk || d.place==lrk) && dep_physical(d):
-   lkeys.push(d.target)
-   for dj..st.deps.len { d2=st.deps[dj]; if d2.place==d.target && dep_physical(d2): lkeys.push(d2.target) }
+  if (d.place==lpk || d.place==lrk) && dep_physical(d): lkeys.push(d.target)
+ scfg_reach.extend(&st.deps,&lkeys,start,scfg_reach.EXACT)
  if lkeys.len==0 || (lkeys.len==1 && direct_reallocation(sm,cfg,&p,rhs_eid)): return false
  use rmuts=vec.new<uint>()
  collect_nested_muts(sm, cfg, st, sum, rhs_eid, 0, &rmuts)
@@ -490,10 +485,10 @@ check_index_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const
  if bk!=NO && key_root_kind(brk)!=SC_ROOT_TEMP: lkeys.push(bk)
  bpk=expr_place_key(sm, cfg.fn_id, base_eid)
  if bpk!=NO: lkeys.push(bpk)
+ start=lkeys.len
  for di..st.deps.len:
   d=st.deps[di]
-  if (d.place==bk || d.place==brk || (bpk!=NO && d.place==bpk)) && dep_physical(d):
-   lkeys.push(d.target)
-   for dj..st.deps.len { d2=st.deps[dj]; if d2.place==d.target && dep_physical(d2): lkeys.push(d2.target) }
+  if (d.place==bk || d.place==brk || (bpk!=NO && d.place==bpk)) && dep_physical(d): lkeys.push(d.target)
+ scfg_reach.extend(&st.deps,&lkeys,start,scfg_reach.EXACT)
  for i..lkeys.len { for j..rmuts.len { if keys_overlap(lkeys[i], rmuts[j]): return true } }
  false

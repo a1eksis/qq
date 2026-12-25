@@ -1,0 +1,83 @@
+/// Reachable physical storage for call effects, aliases and escapes.
+import ast.*; import tys.*; import scfg_state.*; import scfg_ir.*; import safety_util; import std/vec
+
+EXACT=0
+FIELDS=1
+ADDRESS=2
+BACKING=3
+POINTEE=4
+POINTER=5
+
+matches(place,key uint) bool:
+ key!=NO && (place==key || (key_field_tag(key)==0 && key_root_only(place)==key_root_only(key)))
+
+pkg follow(deps const *Vec<ScfgDep>, keys *Vec<uint>, key, edges uint) uses alloc:
+ if key==NO: return
+ for i..deps.len:
+  d=deps[i]
+  if d.place!=key && !(edges==FIELDS && matches(d.place,key)): continue
+  if !dep_physical(d) || (edges==ADDRESS && !(d.kind in 1,2)): continue
+  if edges==POINTER && d.kind>2: continue
+  if edges==POINTEE && (d.flags & 1)==0: continue
+  if edges==BACKING && d.kind!=1: continue
+  // Stale payloads can select fields of the same owner but no new external slot.
+  if edges==POINTER && d.kind==0 && d.gen!=0 && (d.flags & 1)==0 && key_root_only(d.target)!=key_root_only(key): continue
+  target=d.target
+  if !safety_util.has_u(keys,target): keys.push(target)
+
+// The queue doubles as the visited set. A cycle can enqueue each place only once.
+extend(deps const *Vec<ScfgDep>, keys *Vec<uint>, start, edges uint) uses alloc:
+ head=start
+ while head<keys.len:
+  key=keys[head]; head++
+  follow(deps,keys,key,edges)
+
+targets(deps const *Vec<ScfgDep>, key, edges uint) Vec<uint> uses alloc:
+ keys=vec.new<uint>()
+ follow(deps,&keys,key,edges)
+ extend(deps,&keys,0,edges)
+ keys
+
+// Follow possible addresses for the typed pointer chain, then explicit addresses only.
+store_targets(sm *Sema, deps const *Vec<ScfgDep>, key, expr uint) Vec<uint> uses alloc:
+ keys=vec.new<uint>()
+ ty=if expr<sm.einfo.len: sm.einfo[expr].ty else: NO
+ first=if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: POINTER else: ADDRESS
+ follow(deps,&keys,key,first)
+ head=0
+ while ty<sm.tys.len && sm.tys[ty].kind==K_PTR:
+  ty=sm.tys[ty].a
+  if head==keys.len || ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: break
+  end=keys.len
+  while head<end:
+   next_key=keys[head]; head++
+   follow(deps,&keys,next_key,POINTER)
+ extend(deps,&keys,head,POINTEE)
+ keys
+
+// Replacing a pointer slot cannot write into its previous backing.
+external(deps const *Vec<ScfgDep>, key, root uint, replace_slot bool) bool uses alloc:
+ use keys=vec.new<uint>()
+ for i..deps.len:
+  d=deps[i]
+  selected=if root==NO: matches(d.place,key) else: d.place==root || d.place==key
+  if selected && dep_physical(d) && d.target!=key && !safety_util.has_u(&keys,d.target): keys.push(d.target)
+ if !replace_slot: extend(deps,&keys,0,EXACT)
+ for i..keys.len { if key_root_kind(keys[i]) in SC_ROOT_PARAM,SC_ROOT_GLOBAL: return true }
+ false
+
+// A later argument or index can invalidate an earlier operand during evaluation.
+operand_conflict(cfg const *Scfg, st const *ScfgState, d ScfgDep) bool:
+ if key_root_kind(d.place)!=SC_ROOT_TEMP || d.gen<2 || d.gen-1>=st.current_op || st.current_op>cfg.ops.len: return false
+ reset=cfg.ops[d.gen-2]
+ op=cfg.ops[st.current_op-1]
+ if reset.kind!=SC_CALL || reset.dst==NO || reset.block!=op.block: return false
+ if op.kind==SC_COPY: return op.place==reset.dst && place_key(cfg,op.src)==d.place
+ if op.kind!=SC_CALL: return false
+ earlier=false
+ for i..op.target:
+  if op.aux+i>=cfg.values.len: break
+  pid=cfg.values[op.aux+i]
+  if pid==reset.dst: return earlier
+  if place_key(cfg,pid)==d.place: earlier=true
+ false

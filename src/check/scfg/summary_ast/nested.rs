@@ -28,17 +28,24 @@ impl Walk<'_> {
                     else if *receiver { SELF }
                     else { self.named(name) };
                 let effect = self.sum.slot_facts(summary, base + i);
+                let mut flags = effect.write_flags();
+                if effect.close_p { flags |= MUTATE; }
+                if outer.is_some() && flags != 0 {
+                    // An outer capture is the same binding in the nested thunk.
+                    let row = thunk.0 as usize;
+                    for j in 0..self.sum.capture_writes[row].len() {
+                        let w = self.sum.capture_writes[row][j];
+                        if w.slot as usize != base + i { continue; }
+                        self.mark_at(m, w.flags, (w.expr != super::super::ir::SC_NO).then_some(ExprId(w.expr)), w.store);
+                        flags &= !w.flags;
+                    }
+                }
+                if flags != 0 { self.mark(m, flags); }
                 if effect.mut_p || effect.close_p {
-                    self.mark(m, MUTATE);
                     if (m.0 | m.1) & 1 != 0 { self.cur.mut_self_fmask |= 1 << 63; }
                     if (m.0 | m.1) & 2 != 0 { self.cur.mut_p0_fmask |= 1 << 63; }
                 }
-                if effect.scalar_mut {
-                    self.mark(m, SCALAR);
-                    if (m.0 | m.1) & 1 != 0 { self.cur.scalar_self_fmask |= 1 << 63; }
-                }
-                if effect.close_p { self.mark(m, CLOSE); }
-                if effect.reset_p { self.mark(m, RESET); }
+                if effect.scalar_mut && (m.0 | m.1) & 1 != 0 { self.cur.scalar_self_fmask |= 1 << 63; }
                 if effect.glob_p { self.mark(m, GLOBAL); }
                 if effect.invoke_p {
                     self.mark(m, INVOKE);

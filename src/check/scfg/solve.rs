@@ -15,6 +15,7 @@ mod send;
 mod projection;
 mod capture;
 mod assign;
+mod reach;
 mod copy;
 mod storage;
 mod join;
@@ -248,7 +249,12 @@ fn check_loans(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, out: &mut Vec<D
             let kind = if !closed { DIAG_VIEW_MOVED } else if root_kind(tk) == SC_ROOT_TEMP { DIAG_ESCAPE } else { DIAG_VIEW_CLOSED };
             emit(out, diag(kind, cfg, d.place, span, d.origin, inv)); return;
         }
-        if d.generation != 0 { let inv = invalidation_span(cfg, st, *d, span); emit(out, drop_mut::view(cfg, *d, span, inv)); return; }
+        if d.generation != 0 {
+            let mut fault = drop_mut::view(cfg, *d, span, invalidation_span(cfg, st, *d, span));
+            if reach::operand_conflict(cfg, st, *d) { fault.kind = DIAG_ALIAS_MUT; }
+            emit(out, fault);
+            return;
+        }
     }
 }
 #[allow(clippy::too_many_arguments)]

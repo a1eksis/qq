@@ -1,7 +1,6 @@
 //! Call provenance, mutation and storage effects for the Safety CFG solver.
 use super::*;
 mod receiver;
-mod captured_owner;
 use receiver::{receiver_keys, slot_keys};
 mod reserved;
 mod loans;
@@ -40,6 +39,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
     let except = if ek == u64::MAX { pk } else { ek };
     let ty = expr_ty(c, eid).map(|ty| c.types.get(ty));
     let direct_ptr = matches!(ty, Some(Ty::Ptr { .. }));
+    let iface_ptr = matches!(ty, Some(Ty::Ptr { inner, .. }) if c.types.is_iface(*inner));
     let pointer = direct_ptr || receiver::has_ptr_base(c, eid);
     // Replacing an owning element can drop its storage even through a slice alias.
     let owner_slice = matches!(ty, Some(Ty::Slice { is_const: false, inner }) if facts.owns(*inner));
@@ -53,7 +53,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
     let initial = frontier.len();
     let mut index = 0;
     while index < frontier.len() {
-        if closes && direct_ptr && index >= initial { break; }
+        if closes && direct_ptr && !iface_ptr && index >= initial { break; }
         let current = frontier[index]; index += 1;
         let base = receiver::slot_base(&st.deps, current);
         for j in 0..st.deps.len() {
@@ -135,11 +135,10 @@ fn store_edge(c: &Checked, cfg: &Scfg, st: &mut State, edge: super::super::summa
         let self_root = (SC_ROOT_PARAM as u64) << 56;
         if let Some((target, origin)) = local
             && !(root_only(dk) == self_root && root_only(target) == self_root) {
-            let escaping = |key| matches!(root_kind(key), SC_ROOT_PARAM | SC_ROOT_GLOBAL);
             let param_ptr = root_kind(dk) == SC_ROOT_PARAM && (root_only(dk) == self_root || dst_expr.is_none_or(|id|
                 matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. } | Ty::Slice { .. })));
-            let escaped = root_kind(dk) == SC_ROOT_GLOBAL || param_ptr || (!local_storage && st.deps.iter().any(|d| (d.place == dk || (field_tag(dk) == 0 && root_only(d.place) == root_only(dk))) && d.target != dk && d.physical()
-                && (escaping(d.target) || st.deps.iter().any(|d2| d2.place == d.target && d2.physical() && escaping(d2.target)))));
+            let direct = installed && edge.dst_path == 0 && dst_expr.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }));
+            let escaped = root_kind(dk) == SC_ROOT_GLOBAL || param_ptr || (!local_storage && reach::external(&old, dk, None, direct));
             if escaped { emit(out, diag(DIAG_ESCAPE, cfg, target, op.span, origin, op.span)); }
         }
     }
@@ -149,16 +148,7 @@ fn store_edge(c: &Checked, cfg: &Scfg, st: &mut State, edge: super::super::summa
             content.propagate(st, target, op.span);
         }
     }
-    // Read destination aliases from the state before the store.
-    let ptr_dst = dst_expr.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }));
-    // Stale payloads can still select fields of the same owner.
-    for d in old {
-        if d.place != dk || d.target == dk || !d.physical() { continue; }
-        if matches!(d.kind, 1 | 2) || (ptr_dst && d.kind == 0
-            && (d.generation == 0 || d.address || root_only(d.target) == root_only(dk))) {
-            content.propagate(st, d.target, op.span);
-        }
-    }
+    for key in reach::store_targets(c, &old, dk, dst_expr) { content.propagate(st, key, op.span); }
 }
 pub(super) fn receiver(c: &Checked, op: ScfgOp) -> Option<ExprId> {
     if op.origin_expr == SC_NO { return None; }
@@ -323,7 +313,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     }
     // Receiver writes expire earlier loans. The view returned by this call observes the new state.
     if op.place != SC_NO && (cs.mut_p | cs.scalar_mut) & 1 != 0 && let Some(fid) = callee {
-        captured_owner::apply(c, cfg, st, op, fid, cs);
+        capture::owned(c, cfg, st, sum, op, fid, out);
     }
     if cs.scalar_mut & 1 != 0 && op.place != SC_NO {
         let keys = receiver_key_cache.get_or_insert_with(|| receiver_keys(c, cfg, st, op));

@@ -95,10 +95,10 @@ impl Walk<'_> {
             let sig = &self.c.fns[f as usize]; sig.recv.is_some() || sig.recv_enum.is_some()
         });
         if implicit_receiver { recv = SELF; }
-        let recv_param = matches!(ce, Expr::Field { base, .. } if self.direct_param(*base))
+        let mut recv_param = matches!(ce, Expr::Field { base, .. } if self.direct_param(*base))
             || implicit_receiver;
         let recv_global = match ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
-        let recv_expr = match ce { Expr::Field { base, .. } => Some(*base), _ => None };
+        let mut recv_expr = match ce { Expr::Field { base, .. } => Some(*base), _ => None };
         let cs = call_summary(self.c, self.sum, id.0);
         let callee_m = if matches!(self.c.types.get(self.c.ty_of(callee)), Ty::Closure { .. }) { self.expr(callee) } else { EMPTY };
         // An invoked closure parameter contributes writes at its binding site.
@@ -107,7 +107,13 @@ impl Walk<'_> {
             || (invoked.0 | invoked.1 == 0 && invoked.6 == super::NONE) {
             self.cur.glob_mut |= cs.glob_mut;
         }
-        if closes_value(self.c, id.0) {
+        let closing = closes_value(self.c, id.0);
+        if (closing || cs.close_p & 1 != 0) && let Expr::Field { base, .. } = ce
+            && let Expr::Deref(p) = *c.program.arena.get_expr(*base).0 && self.direct_param(p) {
+            recv_param = true;
+            recv_expr = Some(p);
+        }
+        if closing {
             let mut arg = None;
             let mut argument = EMPTY;
             for actual in actual_args(c, id.0) {
@@ -118,7 +124,7 @@ impl Walk<'_> {
                 self.mark(if arg.is_some() { argument } else { recv }, GLOBAL);
             }
             if let Expr::Field { base, .. } = ce {
-                self.mark(recv, MUTATE);
+                self.mark_at(recv, MUTATE, recv_expr, false);
                 if (recv.0 | recv.1) & 1 != 0 { self.mark_self_mut(*base); }
             }
             self.cur.glob_mut |= recv_global;
@@ -130,7 +136,7 @@ impl Walk<'_> {
                 self.close_borrow(recv, id);
                 if recv.0 & 1 != 0 && cs.close_borrow != 0 { self.cur.close_borrow |= recv.2; }
             }
-            self.mark(m, CLOSE | MUTATE);
+            self.mark_at(m, CLOSE | MUTATE, if recv_param { recv_expr } else { arg.map(|a| a.expr) }, false);
             if let Some(base) = recv_expr { self.close_path(base, recv, EMPTY, 0, true); }
             return EMPTY;
         }
@@ -147,16 +153,16 @@ impl Walk<'_> {
                 // Copying a descriptor retains its views. Copying scalar elements does not.
                 self.add_edges(d, s);
             }
-            self.mark(d, MUTATE);
+            self.mark_at(d, MUTATE, Some(args[0].value), false);
             if (d.0 | d.1) & 1 != 0 { self.cur.mut_self_fmask |= 1 << 63; }
             if (d.0 | d.1) & 2 != 0 { self.cur.mut_p0_fmask |= 1 << 63; }
             return EMPTY;
         }
         let rm = recv.0 | recv.1;
         if rm & 1 != 0 && recv.2 & (1 << 63) != 0 { self.cur.close_borrow |= cs.close_borrow; }
-        if cs.reset_p & 1 != 0 { self.mark(recv, RESET); }
+        if cs.reset_p & 1 != 0 { self.mark_at(recv, RESET, recv_expr, false); }
         if cs.mut_p & 1 != 0 {
-            self.mark(recv, MUTATE);
+            self.mark_at(recv, MUTATE, recv_expr, false);
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
                 if let Expr::Field { base, .. } = ce { self.mark_self_mut(*base); }
@@ -168,7 +174,7 @@ impl Walk<'_> {
             }
         }
         if cs.scalar_mut & 1 != 0 {
-            self.mark(recv, SCALAR); self.cur.glob_mut |= recv_global;
+            self.mark_at(recv, SCALAR, recv_expr, false); self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
                 if let Expr::Field { base, .. } = ce {
                     if self.receiver_ident(*base) { self.cur.scalar_self_fmask |= cs.scalar_self_fmask; }
@@ -177,9 +183,9 @@ impl Walk<'_> {
             }
         }
         if cs.close_p & 1 != 0 {
-            if recv_param { self.mark(recv, CLOSE); }
+            if recv_param { self.mark_at(recv, CLOSE, recv_expr, false); }
             if let Some(base) = recv_expr { self.close_path(base, recv, EMPTY, 0, cs.must_close & 1 != 0); }
-            self.mark(recv, MUTATE);
+            self.mark_at(recv, MUTATE, recv_expr, false);
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
                 if let Expr::Field { base, .. } = ce { self.mark_self_mut(*base); }
@@ -223,9 +229,9 @@ impl Walk<'_> {
             let global = self.global_root(a.expr);
             if indirect { self.record_invoke_args(invoked, callee, slot as u32, m, a.expr); }
             if effect.invoke_p { self.mark(m, super::INVOKE); self.nested(m.6); }
-            if effect.reset_p { self.mark(m, RESET); }
+            if effect.reset_p { self.mark_at(m, RESET, Some(a.expr), false); }
             if effect.mut_p {
-                self.mark(m, MUTATE);
+                self.mark_at(m, MUTATE, Some(a.expr), false);
                 self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(a.expr); }
                 if (m.0 | m.1) & 2 != 0 {
@@ -234,15 +240,15 @@ impl Walk<'_> {
                 }
             }
             if effect.scalar_mut {
-                self.mark(m, SCALAR); self.cur.glob_mut |= global;
+                self.mark_at(m, SCALAR, Some(a.expr), false); self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_scalar(a.expr); }
             }
             if effect.close_p {
                 self.close_borrow(m, a.expr);
-                if self.direct_param(a.expr) { self.mark(m, CLOSE); }
+                if self.direct_param(a.expr) { self.mark_at(m, CLOSE, Some(a.expr), false); }
                 let definite = close_fid.is_some_and(|fid| self.sum.must_close(fid, slot as u32));
                 self.close_path(a.expr, m, invoked, slot as u32, definite);
-                self.mark(m, MUTATE);
+                self.mark_at(m, MUTATE, Some(a.expr), false);
                 self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(a.expr); }
                 if (m.0 | m.1) & 2 != 0 { self.mark_param0_mut(a.expr); }

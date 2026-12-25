@@ -86,6 +86,51 @@ def cases():
  c({passed})
  *v
 """, "c(" if index == count - 1 else None
+    prefix = """struct Inner: left, right *Owner
+struct Outer: q, other *Inner
+grow(p *Owner): p.mutate()
+""" + OWNER.replace(" v=o.view()\n", "")
+    for name, setup, body, action, stale in (
+        ("double", "p=&o\npp=&p", "grow(*pp)", "c()", True),
+        ("triple", "p=&o\npp=&p\nppp=&pp", "grow(**ppp)", "c()", True),
+        ("move", "p=&o\npp=&p", "grow(*pp)", "c()", True),
+        ("callback", "p=&o\npp=&p", "grow(*pp)", "forward(c)", True),
+        ("ignored", "p=&o\npp=&p", "grow(*pp)", "ignore(c)", False),
+        ("unrelated", "p=&q\npp=&p", "grow(*pp)", "c()", False),
+        ("switch", "p=&q\npp=&p", "grow(*pp)", "p=&o\nc()", True),
+        ("replace", "p=&o\npp=&p", "grow(*pp)", "p=&q\nc()", False),
+        ("branch", "p=&q\npp=&p", "grow(*pp)", "if flag: p=&o\nc()", True),
+    ):
+        intro = "move " if name == "move" else ""
+        lines = ["q=Owner{1}", *setup.splitlines(), f"c={intro}|| {{ {body} }}", "v=o.view()", *action.splitlines(), "*v"]
+        yield "pointer_chain_" + name, prefix + "".join(f" {line}\n" for line in lines), lines[-2] if stale else None
+    for name, body, stale in (
+        ("selected", "out.q.left.mutate()", True),
+        ("move", "out.q.left.mutate()", True),
+        ("move_other", "out.q.right.mutate()", False),
+        ("nested", "d=|| { out.q.left.mutate() }; d()", True),
+        ("nested_other", "d=|| { out.q.right.mutate() }; d()", False),
+        ("sibling", "out.q.right.mutate()", False),
+        ("other", "out.other.left.mutate()", False),
+        ("mixed", "_=out.q.left.n; out.q.right.mutate()", False),
+        ("joined", "if flag { out.other.left.mutate() } else { out.q.left.mutate() }", True),
+        ("arg", "grow(out.q.left)", True),
+        ("arg_other", "grow(out.q.right)", False),
+        ("scalar", "out.q.left.n++", True),
+        ("scalar_other", "out.q.right.n++", False),
+    ):
+        intro = "move " if name.startswith("move") else ""
+        yield "pointer_fields_" + name, prefix + f""" q=Owner{{1}}
+ inn=Inner{{&o, &q}}
+ r=Owner{{2}}
+ t=Owner{{3}}
+ other=Inner{{&r, &t}}
+ out=Outer{{&inn, &other}}
+ c={intro}|| {{ {body} }}
+ v=o.view()
+ c()
+ *v
+""", "c()" if stale else None
     for name, recv in (("owner", "o"), ("address", "(&o)"), ("pointer", "p"), ("deref", "(*p)")):
         pre = "p=&o\n" if "p" in recv else ""
         body = "|| { " + recv + ".mutate() }"
@@ -105,6 +150,20 @@ run() uint uses alloc:
  c=|| {{ {write} }}
  c()
  v.len
+""", "c()"
+    for name, setup, write in (("double", "p=&b\n pp=&p", "grow(*pp)"),
+                               ("fields", "inn=Inner{&b}\n out=Outer{&inn}", 'out.q.p.push("extra")')):
+        yield "buffer_pointer_" + name, f"""import std/str
+struct Inner: p *str.Buf
+struct Outer: q *Inner
+grow(p *str.Buf) uses alloc: p.push("long enough for another allocation")
+run() uint uses alloc:
+ use b=str.buf_from("first")
+ {setup}
+ c=|| {{ {write} }}
+ v=b.as_str()
+ c()
+ v[0] as uint
 """, "c()"
     yield "buffer_callback", """import std/str
 call_it(cb Fn() uses alloc) uses alloc: cb()
@@ -127,6 +186,10 @@ def expected(source, call):
     if call:
         binding = next(line.split("=", 1)[1] for line in body if line.startswith(" v="))
         rows.append(("E130", (len(body), body[-1].index("v") + 1), at(binding), at(call)))
+    # Replacing a borrowed pointer invalidates the closure using that slot.
+    for i, line in enumerate(body):
+        if line.endswith(("p=&o", "p=&q")) and " pp=&p" in body[:i]:
+            rows.append(("E130", at("c()"), at("&p"), (i + 1, line.index("p=") + 1)))
     if "o.close()" in source:
         rows.append(("E123", at("o.close()"), None, None))
     if "move ||" in source:

@@ -1,0 +1,93 @@
+//! Reachable physical storage for call effects, aliases and escapes.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Edges { Exact, Fields, Address, Backing, Pointee, Pointer }
+
+pub(super) fn matches(place: u64, key: u64) -> bool {
+    key != u64::MAX && (place == key || field_tag(key) == 0 && root_only(place) == root_only(key))
+}
+
+pub(super) fn follow(deps: &[Dep], keys: &mut Vec<u64>, key: u64, edges: Edges) {
+    if key == u64::MAX { return; }
+    for d in deps {
+        if d.place != key && !(matches!(edges, Edges::Fields) && matches(d.place, key)) { continue; }
+        if !d.physical() || matches!(edges, Edges::Address) && !matches!(d.kind, 1 | 2) { continue; }
+        if matches!(edges, Edges::Pointer) && d.kind > 2 { continue; }
+        if matches!(edges, Edges::Pointee) && !d.address { continue; }
+        if matches!(edges, Edges::Backing) && d.kind != 1 { continue; }
+        // Stale payloads can select fields of the same owner but no new external slot.
+        if matches!(edges, Edges::Pointer) && d.kind == 0 && d.generation != 0 && !d.address
+            && root_only(d.target) != root_only(key) { continue; }
+        let target = d.target;
+        if !keys.contains(&target) { keys.push(target); }
+    }
+}
+
+// The queue doubles as the visited set. A cycle can enqueue each place only once.
+pub(super) fn extend(deps: &[Dep], keys: &mut Vec<u64>, mut head: usize, edges: Edges) {
+    while head < keys.len() {
+        let key = keys[head];
+        head += 1;
+        follow(deps, keys, key, edges);
+    }
+}
+
+pub(super) fn targets(deps: &[Dep], key: u64, edges: Edges) -> Vec<u64> {
+    let mut keys = Vec::new();
+    follow(deps, &mut keys, key, edges);
+    extend(deps, &mut keys, 0, edges);
+    keys
+}
+
+// A pointer returned by a helper can lose its exact address. Follow its possible
+// pointees for each typed dereference. A retained view past the last dereference
+// keeps storage alive but does not make it a destination for the store.
+pub(super) fn store_targets(c: &Checked, deps: &[Dep], key: u64, expr: Option<ExprId>) -> Vec<u64> {
+    let mut keys = Vec::new();
+    let mut ty = expr.map(|e| c.types.get(c.ty_of(e)));
+    let first = if matches!(ty, Some(Ty::Ptr { .. })) { Edges::Pointer } else { Edges::Address };
+    follow(deps, &mut keys, key, first);
+    let mut head = 0;
+    while let Some(Ty::Ptr { inner, .. }) = ty {
+        ty = Some(c.types.get(*inner));
+        if head == keys.len() || !matches!(ty, Some(Ty::Ptr { .. })) { break; }
+        let end = keys.len();
+        while head < end {
+            let next = keys[head];
+            head += 1;
+            follow(deps, &mut keys, next, Edges::Pointer);
+        }
+    }
+    extend(deps, &mut keys, head, Edges::Pointee);
+    keys
+}
+
+// A store through one dereference replaces the descriptor itself. Its previous
+// target cannot make a local pointer slot part of the caller's storage.
+pub(super) fn external(deps: &[Dep], key: u64, root: Option<u64>, replace_slot: bool) -> bool {
+    let mut keys = Vec::new();
+    for d in deps {
+        let selected = root.map_or_else(|| matches(d.place, key), |r| d.place == r || d.place == key);
+        if selected && d.physical() && d.target != key && !keys.contains(&d.target) { keys.push(d.target); }
+    }
+    if !replace_slot { extend(deps, &mut keys, 0, Edges::Exact); }
+    keys.into_iter().any(|k| matches!(root_kind(k), SC_ROOT_PARAM | SC_ROOT_GLOBAL))
+}
+
+// When evaluating a later operand invalidates an earlier temporary, report the
+// conflicting operands. A saved loan from another statement remains a view error.
+pub(super) fn operand_conflict(cfg: &Scfg, st: &State, d: Dep) -> bool {
+    if root_kind(d.place) != SC_ROOT_TEMP || d.reset_op == 0 || d.reset_op >= st.current_op { return false; }
+    let Some(reset) = cfg.ops.get(d.reset_op as usize - 1) else { return false };
+    let Some(op) = cfg.ops.get(st.current_op as usize - 1) else { return false };
+    if reset.kind != SC_CALL || reset.dst == SC_NO || reset.block != op.block { return false; }
+    if op.kind == SC_COPY { return op.place == reset.dst && place_key(cfg, op.src) == d.place; }
+    if op.kind != SC_CALL { return false; }
+    let mut earlier = false;
+    for &pid in cfg.values.iter().skip(op.aux as usize).take(op.target as usize) {
+        if pid == reset.dst { return earlier; }
+        earlier |= place_key(cfg, pid) == d.place;
+    }
+    false
+}

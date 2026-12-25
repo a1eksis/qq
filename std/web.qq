@@ -33,22 +33,8 @@ rgba(r, g, b, a byte) word:
 rgb(r, g, b byte) word: rgba(r, g, b, 255)
 
 // A snapshot belongs to this page. Keep it separate from numbered slots used by older apps.
-struct _State: name str, size, n uint, data uint[64], shape uint[4]
+struct _State: saved ?uint, n uint, data uint[64]
 mut _state _State
-
-_leaf_code<T>(unused const *T) byte:
- if T.kind == "bool": 1
- elif T.kind == "uint": (2 + (T.size >> 1)) as byte
- elif T.kind == "int": (7 + (T.size >> 1)) as byte
- elif T.kind == "float": (12 + (T.size >> 2)) as byte
- else: 0
-
-_shape_set(s *_State, i uint, code byte) uses state:
- slot = i >> 4; shift = (i & 15) << 2; mask = 0xf << shift
- s.shape[slot] = (s.shape[slot] & ~mask) | ((code as uint) << shift)
-
-_shape_get(s const *_State, i uint) byte uses state:
- ((s.shape[i >> 4] >> ((i & 15) << 2)) & 0xf) as byte
 
 _put<T>(s *_State, v const *T) bool:
  if T.has_close: return false
@@ -58,9 +44,6 @@ _put<T>(s *_State, v const *T) bool:
   for i..(*v).len: if !_put(s, &(*v)[i]): return false
  else:
   if s.n == s.data.len: return false
-  code = _leaf_code<T>(v)
-  if code == 0: return false
-  _shape_set(s, s.n, code)
   if T.kind == "bool" || T.kind == "uint" || T.kind == "int": s.data[s.n] = *v as uint
   elif T.kind == "float": s.data[s.n] = math.f64_bits(*v as f64)
   else: return false
@@ -75,7 +58,6 @@ _get<T>(s const *_State, i *uint, v *T) bool:
   for j..(*v).len: if !_get(s, i, &(*v)[j]): return false
  else:
   if *i >= s.n: return false
-  if _shape_get(s, *i) != _leaf_code<T>(v): return false
   x = s.data[*i]
   if T.kind == "bool": *v = x != 0
   elif T.kind == "uint" || T.kind == "int": *v = x as T
@@ -87,7 +69,7 @@ _get<T>(s const *_State, i *uint, v *T) bool:
 /// Saves one record across callbacks on this page. Supports up to 64 numbers and booleans, including nested records, arrays and web handles.
 /// Returns false without replacing the last snapshot for owners, references, strings and other unsupported fields.
 save<T>(v const *T) bool uses state:
- s = _State{name = T.name, size = T.size}
+ s = _State{saved = T.type_id}
  if !_put<T>(&s, v): return false
  _state = s
  true
@@ -96,8 +78,9 @@ save<T>(v const *T) bool uses state:
 load<T>() ?T uses state:
  if T.has_close: none
  else:
+  id = _state.saved else { return none }
+  if id != T.type_id: return none
   i = 0; out T
-  if _state.name != T.name || _state.size != T.size: return none
   if !_get<T>(&_state, &i, &out) || i != _state.n: return none
   out
 

@@ -342,11 +342,14 @@ def main() -> int:
             run_wasm32(compiler, temp)
             ran.append("wasm32")
 
-        wasmtime = shutil.which("wasmtime") or (
-            "/root/.wasmtime/bin/wasmtime"
-            if Path("/root/.wasmtime/bin/wasmtime").exists()
-            else None
-        )
+        wasmtime = shutil.which("wasmtime")
+        if not wasmtime:
+            home_wasmtime = Path.home() / ".wasmtime" / "bin" / "wasmtime"
+            try:
+                if home_wasmtime.is_file():
+                    wasmtime = str(home_wasmtime)
+            except OSError:
+                wasmtime = None
         if wasmtime:
             run_wasm32_wasi(compiler, wasmtime, temp)
             ran.append("wasm32-wasi")

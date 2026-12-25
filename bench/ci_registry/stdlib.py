@@ -11,6 +11,7 @@ def suites(c):
         ("test_fs_exec_modes", [*c.sh, "--targets", "native,x86_64-linux,interp,wasm32,aarch64-linux,riscv64-linux"]),
         ("test_fs_traversal", c.both),
         ("test_kv_recovery", c.sh),
+        ("test_poll_fds", c.both),
         ("test_process_capture", c.sh),
         ("test_reactor", [*c.sh, "--targets", "x86_64-linux", "aarch64-linux", "riscv64-linux"]),
         ("test_sigpipe", [*c.both, "--targets", "native,x86_64-linux,aarch64-linux,riscv64-linux"]),

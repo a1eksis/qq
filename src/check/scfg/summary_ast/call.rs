@@ -81,9 +81,9 @@ impl Walk<'_> {
         if indirect { self.mark(invoked, super::INVOKE); }
         let inherited_invokes = call_invoke_args(c, self.sum, id.0).to_vec();
         let mut recv = EMPTY;
-        // Address and dereference expressions have a type but no name resolution.
+        // A computed receiver can have a type without its own name resolution.
         if let Expr::Field { base, .. } = ce
-            && ((matches!(c.program.arena.get_expr(*base).0, Expr::Deref(_) | Expr::AddrOf(_))
+            && ((matches!(c.program.arena.get_expr(*base).0, Expr::Deref(_) | Expr::AddrOf(_) | Expr::Call { .. })
                 && c.ty_of(*base) != c.types.error)
                 || !matches!(c.expr_res.get(base), None | Some(ExprRes::Fn(..) | ExprRes::FnVal(..)
                     | ExprRes::MethodCall { .. } | ExprRes::Builtin(..) | ExprRes::ExternFn(..)

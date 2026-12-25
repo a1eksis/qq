@@ -40,7 +40,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
     let ty = expr_ty(c, eid).map(|ty| c.types.get(ty));
     let direct_ptr = matches!(ty, Some(Ty::Ptr { .. }));
     let iface_ptr = matches!(ty, Some(Ty::Ptr { inner, .. }) if c.types.is_iface(*inner));
-    let pointer = direct_ptr || receiver::has_ptr_base(c, eid);
+    let pointer = direct_ptr || matches!(ty, Some(Ty::Iface(_))) || receiver::has_ptr_base(c, eid);
     // Replacing an owning element can drop its storage even through a slice alias.
     let owner_slice = matches!(ty, Some(Ty::Slice { is_const: false, inner }) if facts.owns(*inner));
     if root_kind(rk) != SC_ROOT_TEMP {

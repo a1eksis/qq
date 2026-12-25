@@ -39,6 +39,19 @@ two_hop_close() uint uses alloc:
  q=&p
  (**q).p.close()
  v.len
+iface Getter: get() *str.Buf
+struct Entry: item str.Buf
+Entry.get() *str.Buf: &item
+update(g Getter) uses alloc: g.get().push("grow")
+forward(g Getter) uses alloc: update(g)
+interface_field() uint uses alloc:
+ a=Entry{str.buf_from("a")}
+ b=Entry{str.buf_from("b")}
+ x=a.item.as_str()
+ y=b.item.as_str()
+ forward(&a as Getter)
+ n=y.len
+ x.len+n
 '''
 
 
@@ -73,10 +86,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="scfg_receiver_transitive_", dir=ROOT / "target") as directory:
         source = Path(directory) / "receiver_transitive.qq"
         source.write_text(SOURCE)
-        expected = (("E130", 8), ("E130", 15), ("E130", 23), ("E130", 31))
+        expected = (("E130", 8), ("E130", 15), ("E130", 23), ("E130", 31), ("E130", 44))
         reports = tuple(run(binary.resolve(), source) for binary in (args.stage0, args.selfhost))
         assert reports == (expected, expected), reports
-    print("Transitive receiver aliases 4/4 paired cases passed")
+    print("Transitive receiver aliases 5/5 paired cases passed")
     return 0
 
 

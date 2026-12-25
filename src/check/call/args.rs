@@ -52,6 +52,23 @@ impl Checker<'_> {
         }
     }
 
+    fn mutable_arg_error(&mut self, fid: FnId, index: usize, from: TyId, span: Span) -> bool {
+        let f = &self.fns[fid.0 as usize];
+        if f.is_mono { return false; }
+        let (name, to, _) = &f.params[index];
+        let hint = match (self.types.get(from), self.types.get(*to)) {
+            (Ty::Ptr { is_const: true, inner: a }, Ty::Ptr { is_const: false, inner: b }) if a == b =>
+                "pass a pointer to a mutable value",
+            (Ty::Slice { is_const: true, inner: a }, Ty::Slice { is_const: false, inner: b }) if a == b =>
+                "pass a mutable slice",
+            (Ty::Slice { is_const: true, inner }, Ty::Bytes) if *inner == self.types.u8_ => "pass a mutable slice",
+            _ => return false,
+        };
+        self.diags.error("E116", span, format!("parameter '{name}' of '{}' expects '{}', got '{}' ({hint})",
+            f.display_name(&self.types), self.diagnostic_type(*to), self.diagnostic_type(from)));
+        true
+    }
+
     // Propagate a direct return to its uses. Keep any aggregate bound local to this call.
     fn closure_slot(&self, fid: FnId, index: usize, pt: TyId, call: &CallSite<'_>) -> Option<ClosureArg> {
         let (slot, shared, result) = self.closure_bounds.slot(fid, index)?;
@@ -93,6 +110,8 @@ impl Checker<'_> {
                 && matches!(call.arena.get_expr(id).0, Expr::FStr(_))
                 && *views.get_or_insert_with(|| this.accepts_format_views(fid))
                 && this.borrow_format(call.arena, ctx, id, ty, pt) { return; }
+            if ctx.report && ty != pt && let (ParamList::Fn(fid), Some(i)) = (pl, index)
+                && this.mutable_arg_error(fid, i, ty, call.arena.get_expr(id).1) { return; }
             this.check_argument(call.arena, ctx, id, ty, pt, param);
         };
         if !call.args.iter().any(|a| a.name.is_some()) {

@@ -177,6 +177,42 @@ f2() uses mem: _ = e
         min_count=3,
         selfhost_strict=True,
     ),
+    Case(
+        "argument_const_mutability", "cap", "check", "err:E116",
+        """save(value uint, target []uint): target[0]=value
+struct Row: n uint
+Row.fill(dst *uint): *dst=n
+bad(xs const []uint,p const *uint):
+ save(target=xs,value=3)
+ row=Row{7}
+ row.fill(p)
+put(data bytes): data[0]=1
+wrong(data const []byte): put(data)
+""",
+        min_count=3, selfhost_strict=True,
+        must_contain=("parameter 'target' of 'save' expects '[]uint', got 'const []uint' (pass a mutable slice)",
+                      "parameter 'dst' of 'Row.fill' expects '*uint', got 'const *uint' (pass a pointer to a mutable value)",
+                      "parameter 'data' of 'put' expects 'bytes', got 'const []byte' (pass a mutable slice)"),
+    ),
+    Case(
+        "checked_integer_conversion", "cap", "check", "err:E116",
+        """unsigned(n uint) byte: n
+signed(x int) byte: x
+nonnegative(k int) uint: k
+narrow(i int) i8: i
+mut N=0
+next() uint uses state:
+ N+=1
+ N
+other() byte uses state: next()
+""",
+        min_count=5, selfhost_strict=True,
+        must_contain=("check 'n <= 255' before 'n as byte'",
+                      "check 'x >= 0 && x <= 255' before 'x as byte'",
+                      "check 'k >= 0' before 'k as uint'",
+                      "check 'i >= -128 && i <= 127' before 'i as i8'",
+                      "check the result is at most 255 before 'as byte'"),
+    ),
     Case("fstr_missing_constructor", "cap", "check", "err:E108",
          'import std/str\nf(n uint) str.Buf uses alloc: f"{n:d}"\n',
          extra_files=(("qq.toml", 'name = "tiny"\nstd = "std"\n'),

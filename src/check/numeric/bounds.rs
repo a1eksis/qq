@@ -32,7 +32,7 @@ impl Checker<'_> {
         }
     }
 
-    fn integer_max(&self, ty: TyId) -> Option<u64> {
+    pub(in super::super) fn integer_max(&self, ty: TyId) -> Option<u64> {
         let Ty::Int { bits, signed } = *self.types.get(ty) else { return None };
         Some(u64::MAX >> (64 - bits + u8::from(signed)))
     }

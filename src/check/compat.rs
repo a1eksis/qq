@@ -94,8 +94,30 @@ impl Checker<'_> {
         if self.is_owned_closure(to) && self.is_owned_closure(from) && self.types.erased_signature(to).is_none() && self.types.erased_signature(from).is_none() {
             self.diags.error("E116", span, "type mismatch: each 'move' closure expression has a distinct type");
         } else {
-            self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'",
-                self.diagnostic_type(to), self.diagnostic_type(from)));
+            self.diags.error("E116", span, self.type_mismatch(eid, from, to));
         }
+    }
+
+    fn type_mismatch(&self, eid: ExprId, from: TyId, to: TyId) -> String {
+        let want = self.diagnostic_type(to);
+        let mut msg = format!("type mismatch: expected '{want}', got '{}'", self.diagnostic_type(from));
+        if let (Some(src), Some(max)) = (self.integer_max(from), self.integer_max(to)) {
+            let lower = self.types.is_signed(from);
+            let upper = src > max;
+            let min = if self.types.is_signed(to) && lower { -1 - max as i64 } else { 0 };
+            // Only name a local. Repeating a call or field access may read a different value.
+            if self.expr_ty.get(eid.0 as usize) == Some(&from) && let Some(ExprRes::Local(x)) = self.expr_res.get(&eid) {
+                let guard = if !lower { format!("{x} <= {max}") }
+                    else if !upper { format!("{x} >= 0") }
+                    else { format!("{x} >= {min} && {x} <= {max}") };
+                msg.push_str(&format!(" (check '{guard}' before '{x} as {want}')"));
+            } else {
+                let range = if !lower { format!("at most {max}") }
+                    else if !upper { "nonnegative".into() }
+                    else { format!("between {min} and {max}") };
+                msg.push_str(&format!(" (check the result is {range} before 'as {want}')"));
+            }
+        }
+        msg
     }
 }

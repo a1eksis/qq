@@ -51,6 +51,7 @@ struct Lexer:
  src str
  out *Vec<Tok>
  indents *Vec<uint>
+ cuts ?const []uint
  at_start, saw_ws bool
 
 /// Scan a registered source file into caller-owned token and indent buffers.
@@ -82,8 +83,17 @@ lex_vec(ctx *ast.Ctx, fi uint, src str, ln uint=1, col uint=1) Vec<Tok> uses all
  lx._scan(ln,col)
  toks
 
+pkg lex_quoted(ctx *ast.Ctx,fi uint,src,original str,ln,col uint,cuts Vec<uint>) Vec<Tok> uses alloc mem io:
+ toks=vec.new<Tok>(); ind=vec.new<uint>()
+ lx=Lexer{=ctx file=fi =src out=&toks indents=&ind cuts=cuts[..]}
+ lx._scan(ln,col)
+ fstr_source.restore(&toks,original,cuts[..])
+ toks
+
 Lexer.err_at(st uint, code, msg str) uses io alloc mem:
- ast.err_code(ctx,code,file,line,st-lstart+1,msg)
+ col=st-lstart+1
+ if skips=cuts: col=fstr_source.column(skips,st,col)
+ ast.err_code(ctx,code,file,line,col,msg)
 
 Lexer.push_raw(k byte, st uint, en uint, iv uint, tx str, ws bool) uses alloc:
  last_k = k

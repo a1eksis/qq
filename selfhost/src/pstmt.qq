@@ -30,7 +30,7 @@ _mk_sf(p *Parser, k, ln, col, a, b uint, fl bool) uint uses alloc mem:
 
 parse_block(p *Parser) Span uses alloc mem io: _parse_body(p, 0, false, false)
 parse_block_in(p *Parser, vb, ib bool) Span uses alloc mem io: _parse_body(p, 0, vb, ib)
-parse_fn_body(p *Parser, vb bool = false) Span uses alloc mem io: _parse_body(p, 1, vb, false)
+parse_fn_body(p *Parser, vb,typed bool) Span uses alloc mem io: _parse_body(p,1,vb,false,if typed && vb: p.pos else: NO)
 
 struct LoopBody: s, n, inv_s, inv_n uint
 
@@ -42,7 +42,7 @@ _parse_loop_body(p *Parser) LoopBody:
  isp = commit<uint>(&p.ctx.ids, &p.sc.ids2, im)
  LoopBody{s=bd.s n=bd.n inv_s=if isp.n > 0: isp.s else: 0 inv_n=isp.n}
 
-_parse_body(p *Parser, mode uint, vb, ib bool) Span uses alloc mem io:
+_parse_body(p *Parser, mode uint, vb, ib bool, scalar uint=NO) Span uses alloc mem io:
  if p.depth_hit || p.depth >= MAX_NEST { if !p.enter(): return Span{} }
  else: p.depth++
  pc = p.in_arg; pa = p.stop_as; p.in_arg = false; p.stop_as = false
@@ -70,19 +70,19 @@ _parse_body(p *Parser, mode uint, vb, ib bool) Span uses alloc mem io:
      p.recover_line()
    if p.pos == bef { if fk == 2: p.recover_line() else: _=p.bump() }
  elif fk == 3 && (p.pending_eq || (p.pos < tl && !(p.toks.ptr[p.pos].kind in TK_NL, TK_SEMI, TK_DEDENT, TK_RBRACE, TK_EOF))):
+  errors=p.ctx.errs
   if !started && mode == 1 && p.at_clause_kw("req", true) { p.pos++; e1 = pexpr.parse_expr(p); p.sc.ids2.push(e1) }
   elif !started && mode == 1 && p.at_clause_kw("ens", true) { p.pos++; e2 = pexpr.parse_expr(p); p.sc.ids3.push(e2) }
   elif !started && mode == 2 && p.at_clause_kw("inv", true) { p.pos++; e3 = pexpr.parse_expr(p); p.sc.ids2.push(e3) }
   else { s1 = parse_stmt(p); p.sc.ids.push(s1) }
+  if scalar!=NO && p.ctx.errs==errors && p.sc.ids.len>im && phead.single_result(p,scalar,p.sc.ids[im]):
+   phead.report_block_colon(p,scalar)
+   while p.at(TK_SEMI): p.pos++
   if mode == 1 && p.at(TK_COMMA): diag_hints.statement_comma(p, true)
   p.frame_step(&fr, mode == 1)
  p.close_frame(fr); p.in_arg = pc; p.stop_as = pa; p.depth--
  if p.sc.ids.len == im: return Span{}
- n = p.sc.ids.len - im; s = p.ctx.ids.len
- if s + n > p.ctx.ids.cap: p.ctx.ids.reserve(n)
- for k..n { v = p.sc.ids.ptr[im + k]; p.ctx.ids.ptr[s + k] = v }
- p.ctx.ids.len = s + n; p.sc.ids.len = im
- Span{=s =n}
+ p.commit_ids(im)
 
 parse_stmt(p *Parser) uint uses alloc mem io:
  if p.depth_hit || p.depth >= MAX_NEST { if !p.enter(): return _mk_s(p, SK_BREAK, p.cur_line(), p.cur_col(), 0, 0, 0) }
@@ -306,8 +306,7 @@ _try_unpack(p *Parser, ln, col uint) uint:
  add_s(p.ctx, st)
 
 _try_typed_decl(p *Parser, ln, col uint, scoped bool) uint:
- k1 = p.toks.ptr[p.pos + 1].kind
- star_sp = k1 == TK_STAR && p.pos + 2 < p.toks.len && p.toks.ptr[p.pos + 2].ws && p.toks.ptr[p.pos + 2].kind != TK_CONST
+ star_sp = phead.spaced_product(p,p.pos+1)
  mk = p.save(); p.ctx.silent = true
  nm = p.bump_str(); ty = p.parse_ty()
  if p.ctx.errs != mk.errs { p.restore(mk); return NO }

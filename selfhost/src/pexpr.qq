@@ -83,12 +83,14 @@ _parse_catch_arms(p *Parser) Span:
   _=p.expect(TK_RBRACE, "`}`")
  else:
   arm=CatchArm{}; colon=NO
-  if p.at_id()&&phead.at_catch_tags(p,0,false) { arm=phead.catch_arm(p) ??CatchArm{}; colon=p.pos; p.bump() }
+  if p.at_id()&&phead.at_catch_tags(p,0,false) { arm=phead.catch_arm(p) ??CatchArm{}; colon=p.pos; _=p.eat(TK_COLON) }
   pc = p.in_arg; pa = p.stop_as; pb = p.in_brace; pv = p.val_end; p.in_arg = false; p.stop_as = false; p.val_end = 0
-  bd = if p.at(TK_LBRACE) { p.in_brace = true; pstmt.parse_block(p) } else { one = pstmt.parse_stmt(p); p.one_id(one) }
+  bd = if colon==p.fmt_at: fstr.parse_tail(p)
+  elif p.at(TK_LBRACE) { p.in_brace = true; pstmt.parse_block(p) }
+  else { one = pstmt.parse_stmt(p); p.one_id(one) }
   arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
   p.in_arg = pc; p.stop_as = pa; p.in_brace = pb; p.val_end = pv
-  if colon!=NO: note_list_body(p,colon)
+  if colon!=NO&&colon!=p.fmt_at: note_list_body(p,colon)
  commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
 
 _peek_binop(p *Parser) uint:
@@ -226,7 +228,7 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
   t0 = p.cur(); ln = t0.line; col = t0.col; diag_hints.unexpected_expr(p)
   e = _mk_eiv(p, EK_INT, ln, col, 0, false)
  else:
-  t0 = &p.toks.ptr[p.pos]; k0 = t0.kind; ln = t0.line; col = t0.col; iv = t0.ival; st = t0.start
+  t0 = &p.toks.ptr[p.pos]; k0 = t0.kind; ln = t0.line; col = t0.col; iv = t0.ival
   if k0 == TK_IDENT && t0.text == "move" && plambda.move_header(p):
    p.bump(); e = plambda.parse(p, ln, col, true)
   elif k0 == TK_IDENT:
@@ -241,7 +243,7 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
   elif k0 == TK_TRUE || k0 == TK_FALSE { p.pos++; e = _mk_eiv(p, EK_BOOL, ln, col, 0, k0 == TK_TRUE) }
   elif k0 == TK_CHAR { p.pos++; e = _mk_eiv(p, EK_CHAR, ln, col, iv, false) }
   elif k0 == TK_NONE { p.pos++; e = _mk_e3(p, EK_NONE, ln, col, 0, 0, 0) }
-  else { p.depth++; e = _parse_primary_slow(p, k0, ln, col, st); p.depth-- }
+  else { p.depth++; e = _parse_primary_slow(p, k0, ln, col); p.depth-- }
  while !p.pending_eq && p.pos < p.toks.len:
   t = &p.toks.ptr[p.pos]; k = t.kind
   if k < TK_QDOT: break
@@ -399,7 +401,7 @@ _parse_icatch(p *Parser, inn uint, ln uint, col uint) uint:
  ap = commit<CatchArm>(&p.ctx.carms, &p.sc.carms, am)
  add_e(p.ctx, Expr{kind=EK_CATCH file=p.file line=ln =col a=inn b=ap.s c=ap.n flag=true})
 
-_parse_primary_slow(p *Parser, k, ln, col, st uint) uint:
+_parse_primary_slow(p *Parser, k, ln, col uint) uint:
  match k:
   TK_LPAREN:
    pc = _try_paren_cast(p, ln, col)
@@ -423,7 +425,7 @@ _parse_primary_slow(p *Parser, k, ln, col, st uint) uint:
   TK_LBRACK: _parse_arr_lit(p, ln, col)
   TK_LBRACE: _parse_struct_lit(p, ln, col, NO)
   TK_FSTR:
-   raw = p.bump_str(); fstr.parse_fstr(p, raw, ln, col, st + 2)
+   fstr.parse_fstr(p,ln,col)
   TK_DOT:
    p.pos++; s = p.expect_id("enum variant"); _mk_es(p, EK_DOTIDENT, ln, col, 0, s)
   TK_FLOAT:

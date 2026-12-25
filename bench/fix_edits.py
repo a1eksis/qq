@@ -222,9 +222,9 @@ def check(qq, stage0, wd):
     verify('YES=true\nmain() uses alloc:\n use s=f"猫 {if YES@{ i=1; i++; i } else: 0}"\n assert(s.len>0)\n', " ", old=":")
     verify('FLAG=1\nmain() { x=1; _=if x==FLAG@{x++; x} else { 0 } }\n', " ", old=":")
     verify('fn main() uint@ {\n 0\n}\nflag() bool@{ true }\n', "", " ", old=":")
-    verify('peek() uint@ { pad byte[64]; pad[0] as uint }\n'
-           'reset() void@ { n uint; _=n }\n'
-           'next() uint@ { n byte=4; n as uint }\n', old=":")
+    verify('struct One: n uint\nread(x One) uint: x.n\nZERO=0\nget() uint@ { (ZERO+1) };; f() uint@ { get() }\ng() uint@ { match true { _: read({2})+(1,2).0 } }\n', old=":")
+    verify('P.read() int@ { n * 2 }\nstruct P<uint>: n int, x uint\nP.local() void@ { v uint=4; _=v }\nprobe(p P<byte>) int { p.local(); p.read() }\n', old=":")
+    verify('peek() uint@ { pad byte[64]; pad[0] as uint }\nreset() void@ { n uint; _=n }\nnext() uint@ { n byte=4; n as uint }\n', old=":")
     verify('peek() uint@{ // scratch\r\n pad byte[64]\r\n pad[0] as uint\r\n}\r\n'
            'last() byte@{ b byte[2]=[1,2]; b[1] }\n', " ", " ", old=":")
     # Only the function body needs repair. The statement controls must stay byte-identical.

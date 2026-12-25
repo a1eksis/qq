@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check stray statement commas and legal separators on both compilers."""
+"""Check statement boundaries and legal separators on both compilers."""
 import argparse
 import json
 from pathlib import Path
@@ -27,7 +27,25 @@ BAD = (
     "p() uint:\n f=|x uint| { return x@,2 }\n f(1)",
 )
 
+# Removing a colon can split a value, change a guard or leave a record in a scalar result.
+KEEP_COLON = (
+    "f() uint: { ({1}) }",
+    "f() uint: { if true: 1 elif false: {2} else: 3 }",
+    "f() uint: { match true { _: {1,} } }",
+    "f() uint: { if true: match true { _: {1} } else: 2 }",
+    "main() int: { if true { 5 } else { 6 }-2 }",
+    "g(x int) int: x+1\nmain() int: { match true { _: g }(3) }",
+    "f(x ?uint) uint: { match true { _: x else { 7 } } }",
+    "f(x uint, uint: uint) uint: { x *uint }",
+    "f(req int) int: { req -1 }",
+    FALLIBLE + "sum(x,y uint) uint: x+y\nf() uint: { sum(go(1) !a|b:\n  2,\n  3) }",
+)
+
 GOOD = FALLIBLE + """struct Pair: x,y uint
+struct One: a uint
+Wrap.single() uint: {(0)}
+struct Wrap<uint>: item uint
+wrap(w Wrap<One>) One: w.single()
 member(x uint) bool { return x in 1,2 }
 pick(x uint) uint: match x { 1: return 3, 2,3: return 4, _: 0 }
 early(x uint) uint: go(x) catch { a: return 1, b: return 2 }
@@ -60,6 +78,9 @@ def verify(tool, root):
         errors = row["errors"]
         assert [(e["code"], e["line"], e["col"]) for e in errors] == [("E010", line, col)], (marked, row)
         assert "return (a, b)" in errors[0]["msg"], row
+    for source in KEEP_COLON:
+        row = check(source + "\n", 1)
+        assert all(e["code"] != "E017" for e in row["errors"]), (source, row)
     check(GOOD, 0)
 
 

@@ -27,6 +27,11 @@ one(x ?uint) uint:
  b=poly<byte>(2) catch bad(n): n as uint
  c=poly<uint>(4) !bad(n)|bad(n): n
  a+b+c+(poly<uint>(3) !bad(n): n)
+fallback(n uint) uint: n+1
+interpolate(x ?uint,n uint) uses alloc:
+ _=f"{poly<uint>(3) !bad(d):d} {read(x) catch field(e)|column(e):e}"
+ _=f"{poly<uint>(2) catch bad(m):0} {poly<uint>(1) !bad(t):t:04x}"
+ _=f"{read(x) catch fallback(n):x}"
 """
 DEP = """get(x ?uint) uint!eof|field(uint)|column(uint):
  n=x else fail eof

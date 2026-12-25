@@ -388,13 +388,14 @@ impl Parser<'_> {
         let header_ends = (err_at, self.prev_span.end);
         let (mut reqs, mut ens) = self.parse_contracts(true);
         let has_ret = ret.as_ref().is_some_and(|t| !matches!(t, TypeExpr::Void));
-        if type_params.is_empty() && recv_type_params.is_empty() && self.at_typed_block(ret.as_ref()) {
-            self.remove_block_colon();
-        }
+        let first = if type_params.is_empty() && recv_type_params.is_empty() {
+            self.typed_body_start(ret.as_ref(), recv.as_deref())
+        } else { None };
+        if first.is_some_and(|i| self.starts_local(i)) { self.remove_block_colon(); }
         let body = if self.at(&TokKind::Match) {
             let msp = self.cur().span; vec![self.parse_match_in(msp, has_ret)]
         } else {
-            self.parse_fn_body(&mut reqs, &mut ens, has_ret)
+            self.parse_fn_body(&mut reqs, &mut ens, has_ret, first.is_some() && self.at(&TokKind::Colon))
         };
         FnDecl {
             is_pkg: false,
@@ -403,13 +404,19 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>, has_ret: bool) -> Vec<StmtId> {
+    fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>, has_ret: bool, typed: bool) -> Vec<StmtId> {
+        let (pos, errors) = (self.pos, self.diags.items.len());
         let (mut started, opts) = (false, if has_ret { VAL_BLOCK_OPTS } else { BLOCK_OPTS });
         self.parse_body(FrameOpts { fn_body: true, ..opts }, |p| {
             if !started && p.at_clause_kw("req", true) { p.bump(); reqs.push(p.parse_expr()); return None; }
             if !started && p.at_clause_kw("ens", true) { p.bump(); ens.push(p.parse_expr()); return None; }
             started = true;
-            Some(p.parse_stmt())
+            let stmt = p.parse_stmt();
+            if typed && has_ret && p.diags.items.len() == errors && p.single_result(pos, stmt) {
+                p.report_block_colon(pos);
+                while p.eat(&TokKind::Semi) {}
+            }
+            Some(stmt)
         })
     }
 

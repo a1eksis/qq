@@ -8,10 +8,8 @@ mod module;
 mod move_closure;
 pub use module::parse_module;
 mod stmt;
-
 use crate::ast::{Arena, ArrayLen, Expr, ExprId, Stmt, StmtId, TypeExpr};
-use crate::lexer::token::EOF_TOKEN;
-use crate::lexer::{TokKind, Token};
+use crate::lexer::{TokKind, Token, token::EOF_TOKEN};
 use crate::span::{DiagBag, Fix, Span};
 use crate::types::is_scalar_type_name;
 
@@ -55,6 +53,7 @@ pub(super) const MATCH_OPTS: FrameOpts = FrameOpts::new(BlockMode::SingleInline,
 
 pub struct Parser<'a> {
     pub(super) format_tail: Option<(&'a str, usize)>,
+    literal_sources: &'a [fstr::LiteralSource<'a>],
     pub(super) tokens: &'a [Token],
     pub(super) pos: usize,
     pub(super) prev_span: Span,
@@ -67,6 +66,7 @@ pub struct Parser<'a> {
     pub(super) in_brace: bool, // permits semicolons, including in inline value arms
     pub(super) brace_depth: u32,
     pub(super) brace_close: Vec<u32>,
+    scalar_receivers: Vec<(&'a str, &'a str)>,
     pub(super) pending_gt: bool,
     pub(super) type_arg_depth: usize,
     pub(super) depth: u32,
@@ -206,10 +206,10 @@ impl Parser<'_> {
         (end > idx).then(|| end - self.pos)
     }
 
-    fn remove_block_colon(&mut self) {
-        let colon = self.bump();
-        // Keep FLAG:{...} from becoming a FLAG{...} literal.
-        let sep = if colon.ws_before || self.cur().ws_before { "" } else { " " };
+    fn remove_block_colon(&mut self) { self.report_block_colon(self.pos); self.bump(); }
+    fn report_block_colon(&mut self, pos: usize) {
+        let colon = &self.tokens[pos];
+        let sep = if colon.ws_before || self.tokens[pos + 1].ws_before { "" } else { " " }; // Keep FLAG:{...} from becoming FLAG{...}
         self.diags.error_fix("E017", colon.span, "remove `:` before `{ ... }` for a statement block",
             Fix { line: 0, at: colon.span.start as usize, old: ":".into(), new: sep.into() });
     }

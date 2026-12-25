@@ -6,28 +6,93 @@ use crate::types::is_scalar_type_name;
 use super::Parser;
 
 impl Parser<'_> {
+    fn spaced_product(&self, star: usize) -> bool {
+        self.tokens[star].kind == TokKind::Star
+            && self.tokens.get(star + 1).is_some_and(|t| t.ws_before && t.kind != TokKind::Const)
+    }
+
+    // Follow result positions only. A call can give a record argument its own type.
+    fn record_tail(&self, body: &[StmtId]) -> bool {
+        let Some(&last) = body.last() else { return false };
+        match self.arena.get_stmt(last).0 {
+            Stmt::Expr(id) | Stmt::Return(Some(id)) => self.record_value(*id),
+            Stmt::If { then_body, elifs, else_body, .. } => self.record_if(then_body, elifs, else_body),
+            Stmt::Match { arms, .. } => arms.iter().any(|a| self.record_tail(&a.body)),
+            Stmt::Trust { body, .. } => self.record_tail(body),
+            _ => false,
+        }
+    }
+
+    fn record_if(&self, yes: &[StmtId], elifs: &[(Option<String>, ExprId, Vec<StmtId>)], no: &[StmtId]) -> bool {
+        self.record_tail(yes) || self.record_tail(no) || elifs.iter().any(|(_, _, b)| self.record_tail(b))
+    }
+
+    fn record_value(&self, id: ExprId) -> bool {
+        match self.arena.get_expr(id).0 {
+            Expr::StructLit { ty: None, .. } => true,
+            Expr::IfExpr { then_body, elifs, else_body, .. } => self.record_if(then_body, elifs, else_body),
+            Expr::MatchExpr { arms, .. } => arms.iter().any(|a| self.record_tail(&a.body)),
+            Expr::Trust { body, .. } => self.record_tail(body),
+            Expr::Field { base, .. } => self.record_value(*base),
+            Expr::Binary { lhs, rhs, .. } => self.record_value(*lhs) || self.record_value(*rhs),
+            Expr::Catch { arms, .. } => arms.iter().any(|a| self.record_tail(&a.body)),
+            _ => false,
+        }
+    }
+
+    // Reuse the parsed fields. A trailing comma still signals a record.
+    pub(super) fn single_result(&self, colon: usize, id: StmtId) -> bool {
+        let Stmt::Expr(e) = self.arena.get_stmt(id).0 else { return false };
+        let Expr::StructLit { ty: None, fields } = self.arena.get_expr(*e).0 else { return false };
+        if fields.len() != 1 || fields[0].name.is_some() { return false; }
+        let mut i = self.pos - 2;
+        while matches!(self.tokens[i].kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { i -= 1; }
+        if self.tokens[i].kind == TokKind::Comma || self.record_value(fields[0].value) { return false; }
+        let mut first = colon + 2;
+        while matches!(self.tokens[first].kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { first += 1; }
+        // A statement may end before a postfix call or a trailing subtraction.
+        let head = &self.tokens[first].kind;
+        let value = self.arena.get_expr(fields[0].value).0;
+        match head {
+            TokKind::If if !matches!(value, Expr::IfExpr { .. }) => return false,
+            TokKind::Match if !matches!(value, Expr::MatchExpr { .. }) => return false,
+            TokKind::Trust => return false,
+            TokKind::Ident(_) if self.tokens[first + 1].ws_before && !self.spaced_product(first + 1)
+                && self.starts_type_at(first + 1) => return false,
+            _ => {}
+        }
+        // Layout and optional guard rules change on entering statement blocks.
+        let branch = matches!(head, TokKind::If | TokKind::Match);
+        !self.tokens[first..=i].windows(2).any(|w| match w[0].kind {
+            TokKind::Colon => w[1].nl_before || w[1].kind == TokKind::Newline,
+            TokKind::Else => branch && w[1].kind != TokKind::Colon,
+            _ => false,
+        })
+    }
+
     // Only disambiguate a complete function body when its result rules out a record.
-    pub(super) fn at_typed_block(&mut self, ret: Option<&TypeExpr>) -> bool {
-        if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return false; }
+    pub(super) fn typed_body_start(&mut self, ret: Option<&TypeExpr>, receiver: Option<&str>) -> Option<usize> {
+        if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return None; }
         match ret {
             Some(TypeExpr::Named(n)) if is_scalar_type_name(n) => {}
             Some(TypeExpr::Void) => {}
-            _ => return false,
+            _ => return None,
         }
-        let mut i = 2;
-        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Doc(_)) { i += 1; }
-        // A lone scalar literal can be the result. A postfix or binary
-        // operation on the closing brace still belongs to an expression.
-        if self.peek(i).kind == TokKind::Minus && matches!(self.peek(i + 1).kind, TokKind::Int(_) | TokKind::Float(_)) { i += 1; }
-        if matches!(ret, Some(TypeExpr::Named(_))) && matches!(self.peek(i).kind,
-            TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_) | TokKind::True | TokKind::False)
+        let end = self.after_brace(1)?;
+        if let (Some(recv), Some(TypeExpr::Named(n))) = (receiver, ret)
+            && self.scalar_receivers.contains(&(recv, n.as_str()))
         {
-            i += 1;
-            while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { i += 1; }
-            return self.peek(i).kind == TokKind::RBrace && matches!(self.peek(i + 1).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof);
+            return None;
         }
+        if !matches!(self.peek(end).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof) { return None; }
+        let mut i = 2;
+        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { i += 1; }
+        if matches!(&self.peek(i).kind, TokKind::Ident(n) if matches!(n.as_str(), "with" | "use" | "req" | "ens")) { return None; }
+        Some(i)
+    }
+
+    pub(super) fn starts_local(&self, mut i: usize) -> bool {
         let TokKind::Ident(name) = &self.peek(i).kind else { return false };
-        if name == "with" || name == "use" { return false; }
         let ty = self.peek(i + 1);
         i += 2;
         if ty.kind == TokKind::Eq {
@@ -52,7 +117,7 @@ impl Parser<'_> {
                 }
                 i += 1;
             }
-            return used && depth == 0 && matches!(self.peek(i + 1).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof);
+            return used && depth == 0;
         }
         if !matches!(&ty.kind, TokKind::Ident(s) if ty.ws_before && is_scalar_type_name(s)) { return false; }
         if self.peek(i).kind == TokKind::LBrack && !self.peek(i).ws_before {
@@ -61,7 +126,6 @@ impl Parser<'_> {
             i += 3;
         }
         matches!(self.peek(i).kind, TokKind::Semi | TokKind::Newline | TokKind::Eq)
-            && self.after_brace(1).is_some_and(|end| matches!(self.peek(end).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof))
     }
 
     pub(super) fn try_parse_unpack(&mut self, start: Span) -> Option<StmtId> {
@@ -86,9 +150,7 @@ impl Parser<'_> {
         let TokKind::Ident(s) = &self.cur().kind else { return None };
         if !self.peek(1).ws_before { return None; }
         let name = s.clone();
-        let star_spaced_rhs = self.peek(1).kind == TokKind::Star
-            && self.peek(2).ws_before
-            && self.peek(2).kind != TokKind::Const;
+        let star_spaced_rhs = self.spaced_product(self.pos + 1);
         let mark = self.save();
         self.bump();
         if !self.starts_explicit_type() { self.restore(mark); return None; }

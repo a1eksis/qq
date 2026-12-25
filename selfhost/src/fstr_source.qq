@@ -1,0 +1,63 @@
+/// Map interpolation tokens back to the source when a quote delimiter used a backslash.
+import tok.*
+
+pkg decode(sp *pool.Pool,s str) str uses alloc mem:
+ out=str.buf_with_cap(s.len); i=0; q=0 as byte
+ while i<s.len:
+  c=s[i]
+  if c=='\\' && i+1<s.len:
+   if (q in 0,1) && s[i+1]=='"':
+    out.push_byte('"'); q=1-q; i+=2; continue
+   if q!=0 { out.push(s[i..i+2]); i+=2; continue }
+  if q==0 && (c in '"','\''): q=c
+  elif c==q && q!=1: q=0
+  out.push_byte(c); i++
+ sp.take(&out)
+
+// A nested formatted token keeps its decoded text. Its source can include
+// backslashes removed by any enclosing interpolation.
+pkg original(ctx const *ast.Ctx,fi,start,len uint,raw str) (str,uint):
+ if len>=3 && fi<ctx.files.len:
+  src=ctx.files[fi].src
+  if start<=src.len && len<=src.len-start:
+   whole=src[start..start+len]
+   prefix=1
+   while prefix<len && whole[prefix]=='\\': prefix++
+   prefix++
+   // Only body offsets are mapped. The closing quote can have different padding.
+   if prefix+raw.len<len: return (whole[prefix..len-1],prefix)
+ (raw,2)
+
+// Entry i is the decoded byte boundary before a removed delimiter escape.
+pkg removed(source,text str) Vec<uint> uses alloc:
+ cuts=vec.new<uint>()
+ if text.len<source.len:
+  for i..text.len:
+   j=i+cuts.len
+   if text[i]=='"':
+    while j<source.len && source[j]=='\\' { cuts.push(i); j++ }
+ cuts
+
+pkg before(cuts const []uint,at uint) uint:
+ lo=0; hi=cuts.len
+ while lo<hi:
+  mid=lo+(hi-lo)/2
+  if cuts[mid]<at: lo=mid+1
+  else: hi=mid
+ lo
+
+// The first line can start in the middle of a source line.
+pkg column(cuts const []uint,at,col uint) uint:
+ n=before(cuts,at)
+ if col<=at: n-=before(cuts,at-col+1)
+ col+n
+
+pkg restore(toks *Vec<Tok>,source str,cuts const []uint) uses mem:
+ for i..toks.len:
+  t=&toks[i]; at=t.start; end=at+t.len
+  t.col=column(cuts,at,t.col)
+  t.start+=before(cuts,at); end+=before(cuts,end)
+  if end>source.len: continue
+  // Editor lookups use the identifier's address in the original source.
+  if t.kind==TK_IDENT: t.text=source[t.start..end]
+  t.len=end-t.start

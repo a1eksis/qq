@@ -15,7 +15,10 @@ at_catch_tags(p *Parser, first uint, inline bool=true) bool:
   bound=p.peek_kind(i)==TK_AS&&p.peek_kind(i+1)==TK_IDENT
   if bound: i+=2
   k=p.peek_kind(i)
-  if inline&&k==TK_NL&&(count>1||bound): return p.pos+i==p.fmt_at
+  if k==TK_NL && p.pos+i==p.fmt_at:
+   if inline: return payload||count>1||bound
+   // Preserve valid formats on fallback calls like `read() catch fallback(n):x`.
+   return payload && !fstr.valid_suffix(p.fmt_tail)
   if k==TK_COLON: return true
   if inline&&!payload&&k==TK_LBRACE:
    return (count==1||bound||!p.in_arg)&&(!p.in_inline_arm||!p.in_arg)&&p.peek(i).ws&&(!p.in_inline_arm||p.nested_empty_arm_has_sibling(i))
@@ -23,7 +26,11 @@ at_catch_tags(p *Parser, first uint, inline bool=true) bool:
  false
 
 remove_block_colon(p *Parser) uses alloc mem io:
- t=p.bump(); sep=if t.ws || p.cur().ws: "" else: " "
+ report_block_colon(p,p.pos)
+ p.bump()
+
+pkg report_block_colon(p *Parser,pos uint) uses alloc mem io:
+ t=p.toks[pos]; sep=if t.ws || p.toks[pos+1].ws: "" else: " "
  err_fix_at(p.ctx,"E017",p.file,t.line,t.col,"remove `:` before `{ ... }` for a statement block",FX_REMOVE_COLON,t.start,sep)
 
 // An unpaired statement if yields void. Do not consume a record with a continuation.
@@ -48,6 +55,12 @@ _build_braces(p *Parser) uses alloc:
  for i..n:
   k = p.toks[i].kind
   if k == TK_LBRACE: stk.push(i)
+  // Methods can inherit type parameters from a later receiver declaration.
+  elif k==TK_LT && i>=2 && (p.toks[i-2].kind in TK_STRUCT,TK_PACKED,TK_ENUM):
+   j=i+1
+   while j<n && (p.toks[j].kind in TK_IDENT,TK_COMMA,TK_NL,TK_DOC):
+    if p.toks[j].kind==TK_IDENT && pool.is_scalar_name(p.toks[j].text): p.scalar_receivers.push(ScalarParam{i-1,j})
+    j++
   elif k == TK_RBRACE:
    if open = stk.pop(): p.brace_close[open] = i + 1
 
@@ -58,20 +71,79 @@ after_brace(p *Parser,open uint) ?uint uses alloc:
  end = p.brace_close[idx]
  if end > idx: end - p.pos else: none
 
+pkg spaced_product(p *Parser,star uint) bool:
+ p.toks[star].kind==TK_STAR && star+1<p.toks.len && p.toks[star+1].ws && p.toks[star+1].kind!=TK_CONST
+
+// Follow result positions only. A call can give a record argument its own type.
+_record_tail(ctx const *Ctx,s,n uint) bool:
+ if n==0: return false
+ st=&ctx.stmts[ctx.ids[s+n-1]]
+ if st.kind==SK_IF: return _record_if(ctx,st.a)
+ if st.kind==SK_MATCH: return _record_match(ctx,st.b,st.c)
+ if st.kind==SK_TRUST: return _record_tail(ctx,st.a,st.b)
+ (st.kind in SK_EXPR,SK_RETURN) && st.a!=NO && _record_value(ctx,st.a)
+
+_record_if(ctx const *Ctx,id uint) bool:
+ d=&ctx.ifs[id]
+ if _record_tail(ctx,d.th_s,d.th_n) || _record_tail(ctx,d.eb_s,d.eb_n): return true
+ for i in d.el_s..d.el_s+d.el_n { arm=&ctx.elifs[i]; if _record_tail(ctx,arm.b_s,arm.b_n): return true }
+ false
+
+_record_match(ctx const *Ctx,s,n uint) bool:
+ for i in s..s+n { arm=&ctx.arms[i]; if _record_tail(ctx,arm.b_s,arm.b_n): return true }
+ false
+
+_record_value(ctx const *Ctx,id uint) bool:
+ e=&ctx.exprs[id]
+ if e.kind==EK_STRUCT: return e.a==NO && !e.flag
+ if e.kind==EK_IF: return _record_if(ctx,e.a)
+ if e.kind==EK_MATCH: return _record_match(ctx,e.b,e.c)
+ if e.kind==EK_TRUST: return _record_tail(ctx,e.a,e.b)
+ if e.kind==EK_FIELD: return _record_value(ctx,e.a)
+ if e.kind==EK_BINARY: return _record_value(ctx,e.b) || _record_value(ctx,e.c)
+ if e.kind==EK_CATCH:
+  for i in e.b..e.b+e.c { arm=&ctx.carms[i]; if _record_tail(ctx,arm.b_s,arm.b_n): return true }
+ false
+
+// A single unnamed value can be a statement. Keep record markers intact.
+pkg single_result(p *Parser, colon, id uint) bool:
+ st=p.ctx.stmts[id]
+ if st.kind!=SK_EXPR: return false
+ e=p.ctx.exprs[st.a]
+ if e.kind!=EK_STRUCT || e.a!=NO || e.c!=1 || p.ctx.lfields[e.b].has_name: return false
+ i=p.pos-2
+ while p.toks[i].kind in TK_NL,TK_SEMI,TK_DOC: i--
+ if p.toks[i].kind==TK_COMMA || _record_value(p.ctx,p.ctx.lfields[e.b].val): return false
+ first=colon+2
+ while p.toks[first].kind in TK_NL,TK_SEMI,TK_DOC: first++
+ // A statement may end before a postfix call or a trailing subtraction.
+ head=p.toks[first].kind; value=p.ctx.exprs[p.ctx.lfields[e.b].val].kind
+ if (head==TK_IF && value!=EK_IF) || (head==TK_MATCH && value!=EK_MATCH) || head==TK_TRUST: return false
+ if head==TK_IDENT && p.toks[first+1].ws && !spaced_product(p,first+1) && p.starts_ty_at(first+1): return false
+ // Layout and optional guard rules change on entering statement blocks.
+ for j in first..i:
+  k=p.toks[j].kind
+  if k==TK_COLON && (p.toks[j+1].kind==TK_NL || p.toks[j+1].line>p.toks[j].line): return false
+  if k==TK_ELSE && (head in TK_IF,TK_MATCH) && p.toks[j+1].kind!=TK_COLON: return false
+ true
+
 // Only disambiguate a whole function body whose explicit result rules out a record.
-at_typed_block(p *Parser,rt uint) bool uses alloc:
- if !p.at(TK_COLON) || p.peek_kind(1)!=TK_LBRACE || rt==NO: return false
+typed_body_start(p *Parser,rt uint,recv str) uint uses alloc:
+ if !p.at(TK_COLON) || p.peek_kind(1)!=TK_LBRACE || rt==NO: return NO
  ret=&p.ctx.tys[rt]
- if ret.kind!=TE_VOID && !(ret.kind==TE_NAMED && pool.is_scalar_name(ret.s)): return false
- i=2
- while p.peek_kind(i) in TK_NL,TK_DOC: i++
- // Keep postfix and binary operations on the closing brace in the expression.
- if p.peek_kind(i)==TK_MINUS && (p.peek_kind(i+1) in TK_INT,TK_FLOAT): i++
- if ret.kind==TE_NAMED && (p.peek_kind(i) in TK_INT,TK_FLOAT,TK_CHAR,TK_STR,TK_TRUE,TK_FALSE):
-  end=p.after_seps(i+1)
-  return p.peek_kind(end)==TK_RBRACE && (p.peek_kind(end+1) in TK_NL,TK_SEMI,TK_EOF)
+ scalar=ret.kind==TE_NAMED && pool.is_scalar_name(ret.s)
+ if ret.kind!=TE_VOID && !scalar: return NO
+ end=after_brace(p,1) else return NO
+ if scalar && recv.len>0:
+  for row in p.scalar_receivers:
+   if p.toks[row.recv].text==recv && p.toks[row.name].text==p.ctx.tys[rt].s: return NO
+ if !(p.peek_kind(end) in TK_NL,TK_SEMI,TK_EOF): return NO
+ i=p.after_seps(2)
+ if p.peek_kind(i)==TK_IDENT && (p.peek(i).text in "with","use","req","ens"): NO else: i
+
+pkg starts_local(p *Parser,i uint) bool:
+ if p.peek_kind(i)!=TK_IDENT: return false
  name=p.peek(i); ty=p.peek(i+1)
- if name.kind!=TK_IDENT || name.text=="with" || name.text=="use": return false
  i+=2
  if ty.kind==TK_EQ:
   // A separate statement must start with this local, outside argument lists.
@@ -87,14 +159,12 @@ at_typed_block(p *Parser,rt uint) bool uses alloc:
     if p.peek_kind(i-1) in TK_IDENT,TK_INT,TK_FLOAT,TK_CHAR,TK_STR,TK_TRUE,TK_FALSE,TK_RPAREN,TK_RBRACK:
      if p.peek_kind(i+1)==TK_IDENT && p.peek(i+1).text==name.text: used=true
    i++
-  return used && depth==0 && (p.peek_kind(i+1) in TK_NL,TK_SEMI,TK_EOF)
+  return used && depth==0
  if ty.kind!=TK_IDENT || !ty.ws || !pool.is_scalar_name(ty.text): return false
  if p.peek_kind(i)==TK_LBRACK && !p.peek(i).ws:
   if !(p.peek_kind(i+1) in TK_INT,TK_IDENT) || p.peek_kind(i+2)!=TK_RBRACK: return false
   i+=3
- if !(p.peek_kind(i) in TK_SEMI,TK_NL,TK_EQ): return false
- end=after_brace(p,1) else return false
- p.peek_kind(end) in TK_NL,TK_SEMI,TK_EOF
+ p.peek_kind(i) in TK_SEMI,TK_NL,TK_EQ
 
 // Statement-only tags. Preserve `with(x)` and pointer access as scopes.
 stmt_kind(p *Parser, i uint) uint:

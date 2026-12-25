@@ -41,6 +41,57 @@ BAD_INPUTS = [
 ]
 
 
+def interpolation(qq, qqc, cwd, source, run, settings):
+    if __package__:
+        from .lsp_session import Client, span, stdio_process, units
+    else:
+        from lsp_session import Client, span, stdio_process, units
+    base = ("measure(s str,x uint) uint: s.len+x\nlater() uint: 7\n"
+            "take(a,b,c str,d uint) uint: a.len+b.len+c.len+d\n"
+            "parse(s str) uint!bad|other: s.len\nmain() uint uses alloc:\n")
+    nested = r'a=f"{f\"é{measure(\"🙂\", later()):04x}\"}"'
+
+    def diagnostic(expression, needle, code):
+        text = base + " " + expression + "\n 0\n"
+        source.write_text(text)
+        prefix = text[:text.index(needle)]
+        where = (prefix.count("\n") + 1, len(prefix.rsplit("\n", 1)[-1].encode()) + 1)
+        for exe in (qq, qqc):
+            errors = json.loads(run(exe, "check", "--json", source.name, status=1))["errors"]
+            assert [(e["code"], e["line"], e["col"]) for e in errors] == [(code, *where)], errors
+
+    for expression in (
+        nested,
+        # Two enclosing interpolations remove escapes at the same byte boundary.
+        r'a=f"{f\"{take("α\", \\"🙂", \"é\\", later()):04x}\"}"',
+        r'a=f"{f\"{take("a\", f\\"b{parse("x") !bad|other:later}", f\"c\\", 7)}\"}"',
+        r'a=f"π{measure(r\"🙂\", later()):04x}"',
+        r'a=f"{measure(\"🙂\",' + "\n  later())}\"",
+    ):
+        diagnostic(expression.replace("later", "missing"), "missing", "E108")
+    diagnostic(nested.replace("later()", "`"), "`", "E006")
+
+    # Restoring a position must not decode the inner token a second time.
+    source.write_text('pair(x str,y str="default") uint: 20*x.len+y.len\nmain() uint uses alloc:\n'
+                      + r' s=f"{f\"{pair("x\", \"y")}\"}"' + "\n s.len\n")
+    for exe in (qq, qqc):
+        run(exe, "run", "-t", "interp", source.name, status=2)
+
+    # Reference lookup needs the original token slice even before the first escape.
+    text = base + " " + nested + "\n" + r' b=f"{later()+measure(\"ok\", 0)}"' + "\n 0\n"
+    uri = source.as_uri()
+    with stdio_process([qq, "lsp"], cwd=cwd, env=settings) as proc:
+        client = Client(proc)
+        client.call("initialize", {"capabilities": {}})
+        client.send("initialized", {})
+        assert not client.edit("Open", text, 1, uri)
+        for line in (base.count("\n"), base.count("\n") + 1):
+            pos = units(text.splitlines()[line].split("later")[0]) + 1
+            assert client.definition(line, pos, uri) == {"uri": uri, "range": span(1, 0, 5)}
+        client.call("shutdown", None)
+        client.send("exit", None)
+
+
 def verify(qq, qqc, cwd):
     source = cwd / "input.qq"
     settings = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_NO_CACHE="1")
@@ -59,6 +110,8 @@ def verify(qq, qqc, cwd):
         source.write_bytes(data)
         for exe in (qq, qqc):
             run(exe, "check", source.name, status=int(bool(message)), message=message)
+
+    interpolation(qq, qqc, cwd, source, run, settings)
 
     # The escaped string contains comment and brace tokens. Only the actual
     # trailing comments disappear in dense mode. All modes preserve the docs.

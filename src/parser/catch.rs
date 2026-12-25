@@ -77,7 +77,10 @@ impl Parser<'_> {
             if bound { i += 2; }
             return match self.peek(i).kind {
                 TokKind::Colon => true,
-                TokKind::Newline if inline && (grouped || bound) => self.format_tail.is_some_and(|(_, at)| at == self.peek(i).span.start as usize),
+                // A valid format still belongs to a fallback call in `read() catch fallback(n):x`.
+                TokKind::Newline if payload || inline && (grouped || bound) => self.format_tail.is_some_and(|(tail, at)| {
+                    at == self.peek(i).span.start as usize && (inline || !super::fstr::valid_suffix(tail))
+                }),
                 // In a comma-free call, `1 !a|b {3}` can be three arguments.
                 TokKind::LBrace if inline && !payload => (count == 1 || bound || !self.in_call_arg)
                     && (!self.in_inline_arm || !self.in_call_arg) && self.peek(i).ws_before
@@ -178,7 +181,11 @@ impl Parser<'_> {
         // In `xs[f() catch lo | mask:end]`, the pipe belongs to the fallback expression.
         let mut colon = None;
         let mut arm = if self.at_ident() && self.catch_head(0, false) {
-            let Some(arm) = self.catch_arm() else { return Vec::new() };
+            let Some(mut arm) = self.catch_arm() else { return Vec::new() };
+            if let Some(body) = self.format_body() {
+                arm.body = body;
+                return vec![arm];
+            }
             colon = Some(self.pos);
             self.bump();
             arm
@@ -192,6 +199,19 @@ impl Parser<'_> {
         vec![arm]
     }
 
+    fn format_body(&mut self) -> Option<Vec<StmtId>> {
+        if !self.at(&TokKind::Newline) { return None; }
+        let (tail, at) = self.format_tail.take()?;
+        let start = self.cur().span;
+        let tokens = lex_at(start.file, tail, at, self.diags);
+        let mut sub = self.interpolation(&tokens, start);
+        let body = sub.parse_block();
+        if !matches!(sub.cur().kind, TokKind::Eof | TokKind::Newline) {
+            sub.diags.error("E010", sub.cur().span, "unexpected trailing tokens in f-string interpolation");
+        }
+        Some(body)
+    }
+
     pub(super) fn parse_inline_catch(&mut self, inner: ExprId, start: Span) -> ExprId {
         let mut arms = Vec::new();
         while self.at_inline_catch(0) {
@@ -203,15 +223,7 @@ impl Parser<'_> {
                     "nested braced error handlers require ':' before '{ ... }' (use '!tag: { ... }')");
             }
             self.no_inline_catch = true;
-            arm.body = if self.at(&TokKind::Newline) && let Some((tail, at)) = self.format_tail.take() {
-                let tokens = lex_at(start.file, tail, at, self.diags);
-                let mut sub = self.interpolation(&tokens, start);
-                let body = sub.parse_block();
-                if !matches!(sub.cur().kind, TokKind::Eof | TokKind::Newline) {
-                    sub.diags.error("E010", sub.cur().span, "unexpected trailing tokens in f-string interpolation");
-                }
-                body
-            } else { self.parse_catch_block() };
+            arm.body = self.format_body().unwrap_or_else(|| self.parse_catch_block());
             self.no_inline_catch = false;
             self.in_inline_arm = outer;
             arms.push(arm);

@@ -62,19 +62,8 @@ parse_fspec(sp str) uint:
   return 0x10000 | (kind << 8) | w
  0x20000
 
+pkg valid_suffix(tail str) bool: tail.len>1 && parse_fspec(tail[1..])!=0x20000
 fspec_arg(code uint) uint: code & 0xffff
-
-_unesc_q(sp *pool.Pool, s str) str uses alloc mem:
- out = str.buf_with_cap(s.len); n = s.len; i = 0; q = 0 as byte
- while i < n:
-  c = s[i]
-  if q != 0:
-   if c == '\\' && i + 1 < n { if q == 1 && s[i + 1] == '"' { out.push_byte('"'); q = 0 } else { out.push_byte(c); out.push_byte(s[i + 1]) }; i += 2; continue }
-   if q != 1 && c == q: q = 0
-  elif c == '\\' && i + 1 < n && s[i + 1] == '"' { out.push_byte('"'); q = 1; i += 2; continue }
-  elif c == '"' || c == '\'': q = c
-  out.push_byte(c); i++
- sp.take(&out)
 
 // Plain runs live in the source file. Only decoded escapes need pooled bytes.
 _push_lit(p *prs.Parser, lit *str.Buf, tail str) uses alloc mem:
@@ -83,11 +72,15 @@ _push_lit(p *prs.Parser, lit *str.Buf, tail str) uses alloc mem:
   lit.push(tail); s=p.ctx.sp.dup(lit.as_str()); lit.clear()
  if s.len!=0 { p.sc.ids.push(NO); p.sc.strs.push(s) }
 
-parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
- ctx = p.ctx
+parse_fstr(p *prs.Parser,ln,col uint) uint uses alloc mem io:
+ ctx=p.ctx; pos=p.toks[p.pos].start; len=p.toks[p.pos].len
+ raw=p.bump_str()
+ original,prefix=fstr_source.original(ctx,p.file,pos,len,raw)
+ inherited=fstr_source.removed(original,raw)
+ base=pos+prefix
  im=p.sc.ids.len; sm=p.sc.strs.len
  lit = str.buf_new(); start=0
- n = raw.len; i = 0; at=0; el=ln; ec=col+2
+ n = raw.len; i = 0; at=0; el=ln; ec=col+prefix
  while i < n:
   b = raw[i]
   if b=='{' && (i+1==n || raw[i+1]!='{'):
@@ -108,17 +101,25 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
    while es<i && str.is_space(raw[es]): es++
    inner=str.trim_right(raw[es..i]); i++; start=i
    if inner.len == 0 { err_code(ctx, "E018", p.file, ln, col, "empty interpolation '{}' in f-string"); continue }
-   if has_eq: inner = _unesc_q(&p.ctx.sp, inner)
+   last=es+inner.len
+   if inherited.len>0:
+    es+=fstr_source.before(inherited[..],es)
+    last+=fstr_source.before(inherited[..],last)
+   source=original[es..last]
+   if has_eq: inner=fstr_source.decode(&p.ctx.sp,inner)
+   cuts=fstr_source.removed(source,inner)
+   if cuts.len==0: inner=source
    esrc, spec = _split_spec(inner)
    while at<es:
-    if raw[at]=='\n' { el++; ec=1 } else: ec++
+    if original[at]=='\n' { el++; ec=1 } else: ec++
     at++
-   stoks=lex.lex_vec(p.ctx,p.file,esrc,el,ec)
+   end=esrc.len+cuts.len
+   stoks=if cuts.len>0: lex.lex_quoted(p.ctx,p.file,esrc,source,el,ec,cuts.take()) else: lex.lex_vec(p.ctx,p.file,esrc,el,ec)
    // Keep :x outside indentation. A real postfix !a|b can claim the suffix.
-   tail = if spec.len > 0: inner[esrc.len..] else: ""
+   tail = if spec.len > 0: source[end..] else: ""
    fmt_at = 0
    for j..stoks.len:
-    if tail.len > 0 && stoks[j].kind == TK_NL && stoks[j].start == esrc.len && !str.contains(tail, "\n"): fmt_at = j
+    if tail.len > 0 && stoks[j].kind == TK_NL && stoks[j].start == end && !str.contains(tail, "\n"): fmt_at = j
     stoks[j].start+=base+es
    sub = prs.Parser{ctx=p.ctx sc=p.sc file=p.file toks=stoks.as_slice() depth=p.depth + 1 =fmt_at fmt_tail=tail}
    eid = pexpr.parse_expr(&sub)

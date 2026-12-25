@@ -7,9 +7,9 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
     let first_diag = diags.items.len();
     let init = tokens.first().map_or(0, |t| t.span.start as usize);
     let mut p = Parser {
-        format_tail: None, tokens, pos: 0, list_body: (0, 0), prev_span: Span::new(file, init, init),
+        format_tail: None, literal_sources: &[], tokens, pos: 0, list_body: (0, 0), prev_span: Span::new(file, init, init),
         no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_list_item: false, in_brace: false,
-        pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, brace_close: Vec::new(), arena, diags,
+        pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, brace_close: Vec::new(), scalar_receivers: Vec::new(), arena, diags,
     };
     let (mut imports, mut decls) = (Vec::new(), Vec::new());
     let mut has_pkg = false;
@@ -58,6 +58,17 @@ impl Parser<'_> {
         for (i, t) in self.tokens.iter().enumerate() {
             match t.kind {
                 TokKind::LBrace => stack.push(i),
+                // A method may inherit a scalar spelling from a receiver declared later.
+                TokKind::Lt if i >= 2 && matches!(self.tokens[i - 2].kind, TokKind::Struct | TokKind::Packed | TokKind::Enum) => {
+                    let TokKind::Ident(recv) = &self.tokens[i - 1].kind else { continue };
+                    for param in &self.tokens[i + 1..] {
+                        match &param.kind {
+                            TokKind::Ident(n) if crate::types::is_scalar_type_name(n) => self.scalar_receivers.push((recv, n)),
+                            TokKind::Ident(_) | TokKind::Comma | TokKind::Newline | TokKind::Doc(_) => {}
+                            _ => break,
+                        }
+                    }
+                }
                 TokKind::RBrace => if let Some(o) = stack.pop() { self.brace_close[o] = (i + 1) as u32; },
                 _ => {}
             }

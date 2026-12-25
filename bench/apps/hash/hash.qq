@@ -6,30 +6,33 @@ import std/par
 import std/str
 import std/vec
 
-struct Digest:
- size uint
- sha byte[32]
- crc word
- ok bool
-
-digest(path str,chunk bytes) Digest uses io:
- f=fs.open(path) !open: return Digest{}
+record(path str, base uint, chunk bytes, out *str.Buf) !io uses io alloc:
+ f=fs.open(path) !open: fail io
  sha=crypto.sha256_init()
  crc word=0
  size=0
  while true:
-  n=f.read_into(chunk[..]) !read: return Digest{}
+  n=f.read_into(chunk) !read: fail io
   if n==0: break
   sha.update_bytes(chunk[..n])
   crc=bytes.crc32_bytes(chunk[..n],crc)
   size+=n
- Digest{=size sha=sha.finish_bytes() =crc ok=true}
+ name=path[base..]
+ bytes.push_u32_le(out,name.len)
+ out.push(name)
+ bytes.push_u64_le(out,size)
+ digest=sha.finish_bytes()
+ out.push(digest[..] as str)
+ bytes.push_u32_le(out,crc as uint)
 
-scan(files vec.Vec<str.Buf>) vec.Vec<Digest> uses alloc io:
+struct Batch: names str.Buf,base,count uint
+
+scan(files Batch) ?str.Buf uses alloc io:
  chunk byte[131072]
- result=vec.with_cap<Digest>(files.len)
- for i..files.len: result.push(digest(files[i].as_str(),chunk[..]))
- result
+ part=str.buf_with_cap(files.count*80)
+ for path in str.split_by(files.names,0):
+  if path.len!=0: record(path,files.base,chunk[..],&part) !io: return none
+ part
 
 manifest(root,out str,workers uint,durable bool)!io|open|write|thread uses alloc io sync:
  while root.len>1&&root[root.len-1]=='/': root=root[..root.len-1]
@@ -41,30 +44,24 @@ manifest(root,out str,workers uint,durable bool)!io|open|write|thread uses alloc
   if kind==fs.PK_FILE: paths.push(path)
  paths.sort()
  n=paths.len
- tasks=vec.new<par.Future<vec.Vec<Digest>>>()
+ tasks=vec.with_cap<par.Future<?str.Buf>>(workers-1)
  for i in 1..workers:
-  files=vec.with_cap<str.Buf>(n*(i+1)/workers-n*i/workers)
-  for j in n*i/workers..n*(i+1)/workers: files.push(str.buf_from(paths[j]))
-  tasks.push(par.go(scan,files)?)
+  lo=n*i/workers
+  hi=n*(i+1)/workers
+  names=str.buf_with_cap((hi-lo)*(base+32))
+  for j in lo..hi:
+   names.push(paths[j])
+   names.push_byte(0)
+  tasks.push(par.go(scan,Batch{=names base count=hi-lo})?)
  chunk byte[131072]
- results=vec.with_cap<Digest>(n)
- for i..n/workers: results.push(digest(paths[i],chunk[..]))
- for i..tasks.len:
-  part=tasks[i].join()
-  results.extend_slice(part[..])
- mac=crypto.hmac_sha256_init("qq-hash benchmark key")
- block=str.buf_with_cap(12+paths.len*80)
+ block=str.buf_with_cap(44+n*80)
  block.push("QHASH001")
- bytes.push_u32_le(&block,paths.len)
- for i..paths.len:
-  info=results[i]
-  info.ok else io
-  name=paths[i][base..]
-  bytes.push_u32_le(&block,name.len)
-  block.push(name)
-  bytes.push_u64_le(&block,info.size)
-  block.push(info.sha[..] as str)
-  bytes.push_u32_le(&block,info.crc as uint)
+ bytes.push_u32_le(&block,n)
+ for i..n/workers: record(paths[i],base,chunk[..],&block)?
+ for i..tasks.len:
+  part=tasks[i].join() else io
+  block.push(part)
+ mac=crypto.hmac_sha256_init("qq-hash benchmark key")
  mac.update_str(block.as_str())
  tag=mac.finish_bytes()
  block.push(tag[..] as str)

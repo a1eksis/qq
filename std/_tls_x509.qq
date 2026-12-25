@@ -42,7 +42,7 @@ _digits(s str,start,n uint) ?uint:
   v=v*10+((c-'0') as uint)
  v
 
-_parse_time(s str,t _tls_der.Tlv) ?int:
+_parse_time(s str,t _tls_der.Tlv,anchor bool=false) ?int:
  if t.tag!=23&&t.tag!=24: return none
  v=s[t.head..t.end]
  year uint; off uint
@@ -52,8 +52,7 @@ _parse_time(s str,t _tls_der.Tlv) ?int:
  else:
   if v.len!=15||v[14]!='Z': return none
   year=_digits(v,0,4)?; off=4
-  if year<2050: return none
- if year==0: return none
+  if year<2050&&(!anchor||year<1950): return none
  month=_digits(v,off,2)?; day=_digits(v,off+2,2)?
  hour=_digits(v,off+4,2)?; minute=_digits(v,off+6,2)?; second=_digits(v,off+8,2)?
  dt=time.DateTime{year=year as int month=month day=day hour=hour min=minute sec=second off_sec=0}
@@ -69,9 +68,6 @@ _algorithm(s str,t _tls_der.Tlv) bool:
   q=_need_tlv(s,p,t.end) !bad_der: return false
   p=q.end
  p==t.end
-
-_name(s str,t _tls_der.Tlv,allow_empty bool) bool:
- _tls_name.valid_name_parsed(s,t,allow_empty)
 
 _valid_dns(s str,wild bool) bool:
  if s.len>0&&s[s.len-1]=='.': s=s[..s.len-1]
@@ -100,11 +96,7 @@ _implicit_bits(s str,t _tls_der.Tlv) bool:
  unused==0||(s[t.end-1]&((1<<unused)-1))==0
 
 _general_name(s str,n _tls_der.Tlv) bool:
- if n.tag==0x82:
-  v=s[n.head..n.end]
-  if !_valid_dns(v,true): return false
-  for c in v: if c>127: return false
-  return true
+ if n.tag==0x82: return _valid_dns(s[n.head..n.end],true)
  if n.tag==0x87: return n.end-n.head==4||n.end-n.head==16
  if n.tag==0x81||n.tag==0x86:
   if n.head==n.end: return false
@@ -118,7 +110,7 @@ _general_name(s str,n _tls_der.Tlv) bool:
     if any=_tls_der.read_tlv(s,v.head,v.end): return any.end==v.end&&_tls_der.valid_tree(s,any)
   false
  if n.tag==0xa4:
-  if name=_tls_der.read_tlv(s,n.head,n.end): return name.tag==0x30&&name.end==n.end&&_name(s,name,true)
+  if name=_tls_der.read_tlv(s,n.head,n.end): return name.tag==0x30&&name.end==n.end&&_tls_name.valid_name_parsed(s,name,true)
   false
  if n.tag==0xa3||n.tag==0xa5: return _tls_der.valid_tree(s,n)
  if n.tag==0x88: return _tls_der.valid_oid_contents(s,n.head,n.end)
@@ -221,7 +213,13 @@ _extensions(s str,t _tls_der.Tlv,c *Certificate) bool:
 
 /// Parses one complete DER-encoded X.509 v3 certificate or returns `none`.
 /// Unknown critical extensions, unsupported policy extensions, duplicate extensions and noncanonical DER are rejected.
-parse_cert(der str) ?Certificate:
+parse_cert(der str) ?Certificate: _parse(der,false)
+
+// RFC 5280 §6.1.1 treats configured anchors separately from the peer path.
+// Permit a canonical zero serial and four-digit years on local CAs only.
+pkg parse_anchor(der str) ?Certificate: _parse(der,true)
+
+_parse(der str,anchor bool) ?Certificate:
  if der.len==0||der.len>_MAX_CERT_BYTES: return none
  root=_tls_der.read_tlv(der,0,der.len)?
  if root.tag!=0x30||root.end!=der.len||!_tls_der.valid_tree(der,root): return none
@@ -239,21 +237,20 @@ parse_cert(der str) ?Certificate:
  p=version.end; serial=_tls_der.read_tlv(der,p,t.end)?
  if serial.tag!=2||serial.head==serial.end||serial.end-serial.head>21||(der[serial.head]&128)!=0: return none
  if serial.end-serial.head==21&&der[serial.head]!=0: return none
- nonzero=false; for i in serial.head..serial.end: if der[i]!=0: nonzero=true
- if !nonzero: return none
+ if !anchor&&serial.end-serial.head==1&&der[serial.head]==0: return none
  p=serial.end; alg_start=p; alg=_tls_der.read_tlv(der,p,t.end)?
  if !_algorithm(der,alg)||der[alg_start..alg.end]!=c.signature_alg: return none
  p=alg.end; issuer_start=p; issuer=_tls_der.read_tlv(der,p,t.end)?
- if !_name(der,issuer,false): return none
+ if !_tls_name.valid_name_parsed(der,issuer,false): return none
  c.issuer=der[issuer_start..issuer.end]; p=issuer.end
  validity=_tls_der.read_tlv(der,p,t.end)?
  if validity.tag!=0x30: return none
  nb=_tls_der.read_tlv(der,validity.head,validity.end)?; na=_tls_der.read_tlv(der,nb.end,validity.end)?
  if na.end!=validity.end: return none
- c.not_before=_parse_time(der,nb)?; c.not_after=_parse_time(der,na)?
+ c.not_before=_parse_time(der,nb,anchor)?; c.not_after=_parse_time(der,na,anchor)?
  if c.not_before>c.not_after: return none
  p=validity.end; subject_start=p; subject=_tls_der.read_tlv(der,p,t.end)?
- if !_name(der,subject,true): return none
+ if !_tls_name.valid_name_parsed(der,subject,true): return none
  c.subject=der[subject_start..subject.end]; p=subject.end
  spki_start=p; spki=_tls_der.read_tlv(der,p,t.end)?
  if spki.tag!=0x30: return none
@@ -269,7 +266,7 @@ parse_cert(der str) ?Certificate:
    if !_extensions(der,x,&c): return none
   elif !_implicit_bits(der,x): return none
   p=x.end
- if p!=t.end: return none
+ if p!=t.end||anchor&&!c.is_ca: return none
  if subject.end==subject.head&&!c.san_critical: return none
  if c.key_cert_sign&&!c.is_ca: return none
  if c.is_ca&&(!c.basic_critical||(c.has_key_usage&&!c.key_cert_sign)): return none
@@ -365,7 +362,7 @@ _ipv6(host str,out *byte[16]) bool:
    if split!=none: return false
    split=i; i++
   i++
- left byte[16]; right byte[16]; ln=0; rn=0
+ left byte[16]; ln=0
  if split==none:
   if host[0]==':'||host[host.len-1]==':': return false
   if !_ipv6_side(host,0,host.len,&left,&ln,true)||ln!=16: return false
@@ -486,6 +483,7 @@ test "X.509 canonical time tags enforce the 2050 boundary":
  gen_2050=_tls_der.read_tlv("\x18\x0f20500101000000Z",0,17)?
  testing.ok(_parse_time("\x17\x0d491231235959Z",utc)!=none,"2049 UTCTime accepted")
  testing.ok(_parse_time("\x18\x0f20491231235959Z",gen_2049)==none,"2049 GeneralizedTime rejected")
+ assert(_parse_time("\x18\x0f20491231235959Z",gen_2049,true)==_parse_time("\x17\x0d491231235959Z",utc))
  testing.ok(_parse_time("\x18\x0f20500101000000Z",gen_2050)!=none,"2050 GeneralizedTime accepted")
 
 test "numeric dotted DNS names remain eligible for DNS SAN matching":

@@ -161,9 +161,11 @@ def keypair(name, curve=None):
             "-keyout", name + ".key", "-out", name + ".csr")
 
 
-def sign(name, issuer, usage, digest, pss=False):
+def sign(name, issuer, usage, digest, pss=False, zero=False):
     Path("extensions").write_text(usage + "\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
     opts = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest"] if pss else []
+    if zero:
+        opts += ["-set_serial", "0"]
     signer = ["-CA", issuer + ".pem", "-CAkey", issuer + ".key", "-CAcreateserial"] if issuer else [
         "-signkey", name + ".key",
     ]
@@ -177,6 +179,13 @@ def certificates():
     for name, curve in (("rsa", None), ("p256", "prime256v1"), ("p384", "secp384r1")):
         keypair(name, curve)
         sign(name, None, ca, "sha256")
+    # Older locally distributed trust anchors may have a zero serial. Peer leaves may not.
+    keypair("legacy", "prime256v1")
+    sign("legacy", None, ca, "sha256", zero=True)
+    for name in ("current-leaf", "zero-leaf"):
+        keypair(name, "prime256v1")
+        sign(name, "legacy", ee + "subjectAltName=IP:" + IP, "sha256", zero=name == "zero-leaf")
+    openssl("verify", "-purpose", "sslserver", "-CAfile", "legacy.pem", "-verify_ip", IP, "current-leaf.pem")
     keypair("rsa-leaf")
     sign("rsa-leaf", "rsa", ee + "subjectAltName=DNS:localhost,DNS:service.example.test,IP:" + IP, "sha256", pss=True)
     keypair("ec-leaf", "prime256v1")
@@ -400,6 +409,8 @@ def main():
             os.chdir(here)
         pooled(build("pooled", POOLED), tmp)
         for suite, leaf, ca, host, result in [
+            (AES128, "current-leaf", "legacy.pem", IP, "accept"),
+            (AES128, "zero-leaf", "legacy.pem", IP, "reject"),
             (AES128, "ec-leaf", "p256.pem", "localhost", "optional"),
             (AES256, "rsa-leaf", "rsa.pem", IP, "optional"),
             (AES128, "pss-sha384", "rsa.pem", IP, "accept"),

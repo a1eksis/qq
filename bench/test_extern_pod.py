@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import sys
 import subprocess
 import tempfile
 
@@ -149,7 +150,8 @@ def main():
     san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else []
     run_env = os.environ.copy()
     if args.sanitize:
-        run_env.update(ASAN_OPTIONS="abort_on_error=1", UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
+        leak = "detect_leaks=1:" if sys.platform == "linux" else ""
+        run_env.update(ASAN_OPTIONS=f"{leak}abort_on_error=1", UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
         source, oracle = tmp / "call.qq", tmp / "oracle.c"

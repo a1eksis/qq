@@ -19,6 +19,8 @@ from safety_cfg_issue41 import CASES as ISSUE41_CASES
 from torture_output import run_cmd
 
 ROOT = Path(__file__).resolve().parents[1]
+OWNERSHIP = ("tests/qq/owned_fn.qq", "tests/qq/packed_index.qq",
+             "tests/qq/container_swap_before_drop.qq", "tests/qq/threading.qq")
 DIGEST_TARGETS = "interp-sh,interp-s0,c11,native,x86_64-linux,aarch64-linux,riscv64-linux,wasm32"
 
 
@@ -64,6 +66,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="qq_regressions_") as td:
         tmp = Path(td)
         report = tmp / "soundness.json"
+        sanitized = tmp / "ownership.json"
+        expected = Counter((path, name) for path in OWNERSHIP
+                           for name in re.findall(r'^test\s+"([^"]+)"', (ROOT / path).read_text(), re.MULTILINE))
+        if {path for path, _ in expected} != set(OWNERSHIP):
+            raise ValueError("missing inline ownership tests")
         alias = tmp / "alias"
         (tmp / "real").mkdir()
         alias.symlink_to("real", target_is_directory=True)
@@ -103,6 +110,10 @@ def main() -> int:
             "test_stdin_link": sh,
             "lsp_refs_workspace": sh,
             "test_extern_ffi": both,
+            "test_extern_pod": [*both, "--sanitize"],
+            "test_cli_lint": sh,
+            "test_introspection": sh,
+            "test_pkg_unsafe_policy": both,
             "test_return_cleanup": both,
             "test_dx_queries": sh,
             "test_fs_at_setgid": [*sh, "--qqc", qqc],
@@ -124,6 +135,14 @@ def main() -> int:
             "test_pkg_manifest": sh,
         }
         jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}
+        jobs["ownership_diff"] = [qq, "test", "--diff", "--json", "--release", "-t",
+                                   "x86_64-linux", *OWNERSHIP]
+        jobs["ownership_interp"] = [qq, "test", "--json", "--release", "-t", "interp", *OWNERSHIP]
+        jobs["ownership_sanitizers"] = [
+            sys.executable, "bench/torture_sanitizers.py", *both, "--suite", "examples",
+            "--examples-filter", ",".join(OWNERSHIP), "--no-batch", "-j", "2",
+            "--json-out", str(sanitized),
+        ]
         jobs["safety_matrix_owner_drops"] = [
             sys.executable, "bench/safety_matrix.py", "--both", "--owner-drop-regressions",
             "--qq", qqc, "--selfhost", qq,
@@ -148,6 +167,23 @@ def main() -> int:
                 missing = ISSUE41_CASES.keys() - set(result["cases"])
                 if not result["ok"] or not ISSUE41_CASES or missing:
                     raise ValueError(f"incomplete SCFG parity report: {sorted(missing)}")
+            elif name == "test_extern_pod":
+                passes = [line for line in out.splitlines() if line.startswith("PASS ")]
+                if len(passes) != 2 or any(line.startswith("SKIP ") for line in (out + "\n" + err).splitlines()):
+                    raise ValueError(f"incomplete Stage 0/Selfhost extern POD coverage: {out}{err}")
+            elif name in ("ownership_diff", "ownership_interp"):
+                result = json.loads(out)
+                passed = Counter((row["file"], row["name"]) for row in result["cases"]
+                                 if row.get("ok") is True and not row.get("skipped"))
+                if not (passed == expected and result["total"] == result["passed"] == len(result["cases"]) == expected.total()
+                        and not result["failed"] and not result.get("skipped")):
+                    raise ValueError(f"incomplete {name}: {out}")
+            elif name == "ownership_sanitizers":
+                data = json.loads(sanitized.read_text())
+                runs = 2 * len(OWNERSHIP)
+                if not (data["total_runs"] == data["passed_runs"] == runs and not data["failed_runs"]
+                        and data["total_subtests"] == 2 * expected.total() and not data["findings"]):
+                    raise ValueError(f"incomplete ownership sanitizer run: {data}")
             elif name == "TMPDIR alias":
                 result = json.loads(out)
                 if not (result["total"] == result["passed"] > 0 and result["failed"] == 0):

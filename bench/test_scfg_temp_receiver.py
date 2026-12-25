@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from cases import build_cases
+from safety_cfg_cutover import check_report
 from safety_cfg_parity import compare
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +32,7 @@ CASES = {
     "readonly_owned": (OWNER + "Own.fresh() Own: Own{}\nf() Own: Own{}.fresh()\n", False),
     "generic_owned": (OWNER + "Own.next<T>() Own { n=0; Own{} }\nf() Own: Own{}.next<uint>()\n", True),
     "temporary_close": (OWNER + "Own.end(): close()\nf(): Own{}.end()\n", True),
+    "alias_close": (OWNER + "Own.end() { p=self; p.close() }\nf(): Own{}.end()\n", True),
     "bound_close": (OWNER + "Own.end(): close()\nf() { x=Own{}; x.end() }\n", False),
     "trusted": (OWNER + "Own.next() Own { n=0; Own{} }\nf() Own uses mem: trust { Own{}.next() }\n", False),
     "retained_store": (OWNER + "struct Target: p ?*uint\nOwn.send(dst *Target,p *uint): dst.p=p\n"
@@ -44,23 +46,29 @@ MATRIX_TERMS = ("temp_branch", "temp_recv", "receiver_format", "pending_receiver
                 "projected_owner", "projected_temp")
 
 
-def check(binary, source, flags, environment):
-    process = subprocess.run([str(binary), "check", "--json", "--safety-cfg-shadow", *flags,
+def check(binary, source, flags, environment, cutover=False):
+    mode = "--safety-cfg-cutover" if cutover else "--safety-cfg-shadow"
+    process = subprocess.run([str(binary), "check", "--json", mode, *flags,
                               str(source.relative_to(ROOT))], cwd=ROOT, env=environment,
                              capture_output=True, text=True, timeout=120)
     if process.returncode not in (0, 1):
         raise AssertionError((binary, process.returncode, process.stdout, process.stderr))
     data = json.loads(process.stdout)
-    if "safety_cfg_shadow" not in data:
+    if cutover:
+        check_report(data, process.returncode, require_solver_work=True)
+        if not data["safety_cfg_cutover"]["frontend_ok"]:
+            raise AssertionError(data)
+    elif "safety_cfg_shadow" not in data:
         raise AssertionError(data)
     return data
 
 
-def policy_sites(data, shadow=False):
+def policy_sites(data, shadow=False, source=None):
     rows = data["safety_cfg_shadow"]["findings"] if shadow else data.get("errors", [])
     return Counter((row["primary"]["line"], row["primary"]["col"]) if shadow
                    else (row["line"], row["col"])
-                   for row in rows if row["code"] == "E123" and row["msg"] == MESSAGE)
+                   for row in rows if row["code"] == "E123" and row["msg"] == MESSAGE
+                   and (source is None or Path(row["file"]).name == source.name))
 
 
 def main(argv=None):
@@ -88,6 +96,7 @@ def main(argv=None):
             source = Path(temporary) / (name + ".qq")
             source.write_text(content)
             results = {}
+            cutover = {}
             issues = []
             for label, binary in binaries:
                 try:
@@ -101,6 +110,12 @@ def main(argv=None):
                             issues.append([label, "ordinary policy", bool(expected), rejects])
                         if not rejects and (not data["ok"] or data["safety_cfg_shadow"]["findings_count"]):
                             issues.append([label, "accepted control"])
+                    # A lifetime in cutover mode cannot authorize a mutating receiver on its own.
+                    if expected or name.startswith(("bound_", "borrowed_")):
+                        cutover[label] = check(binary, source, flags, environment, cutover=True)
+                        sites = policy_sites(cutover[label], source=source)
+                        if sites != expected:
+                            issues.append([label, "cutover diagnostics", str(expected), str(sites)])
                 except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
                     issues.append([label, str(error)])
             if rejects is not None and len(results) == 2:
@@ -110,7 +125,7 @@ def main(argv=None):
                         raise AssertionError("widened function")
                 except AssertionError as error:
                     issues.append(["paired shadow", str(error)])
-            rows.append(dict(case=name, ok=not issues, issues=issues, results=results))
+            rows.append(dict(case=name, ok=not issues, issues=issues, results=results, cutover=cutover))
             if issues:
                 print(f"FAIL {name} {issues}")
     report = dict(ok=all(row["ok"] for row in rows), cases=len(rows), results=rows)

@@ -4,6 +4,7 @@ def suites(c):
         ("test_a64_traps", c.sh),
         ("test_c11_sync", c.both),
         ("test_c11_traps", ["--qq", c.qqc, "--selfhost", c.qq]),
+        ("test_fd_width_c11", c.pair),
         ("test_debuginfo", c.sh),
         ("test_linux_slab", c.sh),
         ("test_rv64_traps", [*c.sh, "--proof-dir", str(c.tmp / "rv64_traps")]),

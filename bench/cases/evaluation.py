@@ -96,6 +96,31 @@ main() uses state:
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "deref_after_block", "arith", "run", "pass",
+        """guard(ok bool) !bad:
+ ok else bad
+get() uint!bad: fail bad
+scale(n uint) uint: n
+write(out *uint,ok bool) !bad:
+ guard(ok) !_:
+  fail bad
+ *out=6
+ delta=if ok:
+  2
+ else:
+  3
+ *out+=delta
+main():
+ n=0
+ write(&n,false) !bad: assert(n==0)
+ write(&n,true) !bad: assert(false)
+ x=get() !bad:
+  3
+ *scale(n=14)
+ assert(n==8 && x==42)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "format_eq", "arith", "run", "pass",
         """step(p *uint) uint { *p+=1; *p }
 eq(a,b str) bool: false

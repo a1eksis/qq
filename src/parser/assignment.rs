@@ -167,8 +167,31 @@ impl Parser<'_> {
         None
     }
 
-    pub(super) fn parse_assignment(&mut self) -> Option<(AssignOp, ExprId)> {
-        let op = match self.cur().kind {
+    // A block consumes its dedent. Only a top-level update makes the next
+    // '*' a new statement, since a product can include named call arguments.
+    pub(super) fn deref_update(&self) -> bool {
+        if self.pos == 0 || self.tokens[self.pos - 1].kind != TokKind::Dedent { return false; }
+        let mut depth = 0;
+        for token in &self.tokens[self.pos + 1..] {
+            match &token.kind {
+                TokKind::LParen | TokKind::LBrack | TokKind::QLBrack | TokKind::LBrace => depth += 1,
+                TokKind::RParen | TokKind::RBrack | TokKind::RBrace => {
+                    if depth == 0 { return false; }
+                    depth -= 1;
+                }
+                _ if depth > 0 => {}
+                TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::Colon
+                | TokKind::If | TokKind::Else | TokKind::Catch => return false,
+                TokKind::PlusPlus | TokKind::MinusMinus => return true,
+                k if Self::assignment_op(k).is_some() => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn assignment_op(kind: &TokKind) -> Option<AssignOp> {
+        Some(match kind {
             TokKind::Eq | TokKind::ColonEq => AssignOp::Set, TokKind::PlusEq => AssignOp::Add,
             TokKind::MinusEq => AssignOp::Sub, TokKind::StarEq => AssignOp::Mul,
             TokKind::SlashEq => AssignOp::Div, TokKind::PctEq => AssignOp::Rem,
@@ -177,7 +200,11 @@ impl Parser<'_> {
             TokKind::ShrEq => AssignOp::Shr, TokKind::QQEq => AssignOp::QQ,
             TokKind::MaxEq => AssignOp::Max, TokKind::MinEq => AssignOp::Min,
             _ => return None,
-        };
+        })
+    }
+
+    pub(super) fn parse_assignment(&mut self) -> Option<(AssignOp, ExprId)> {
+        let op = Self::assignment_op(&self.cur().kind)?;
         self.bump();
         let value = if op == AssignOp::Set {
             self.parse_assigned_value()

@@ -82,6 +82,8 @@ python3 bench/suite_all.py --section cross --runs 1 --warmup 0
 
 The suite defaults to the checked-in cases and the `bin/qq` release compiler. Set `QQ_BIN` or pass `--qq PATH` to select another compiler. Package tests use a temporary local registry. Standard library timings come from `clock_ns` inside each program. CLI and build timings include process startup. Peak RSS is reported per invocation where available on macOS and Linux.
 
+For `qq bench --json`, `p95_method` reports `nearest_rank`. Text output labels the method `(nearest rank)`.
+
 | Script | Measures | Additional tools |
 | --- | --- | --- |
 | [apps/run.py](apps/) | Request percentiles, stack profiles, terrain routing and HTML extraction. The runner uses `qq build --release` alongside Rust, Go and Python | [Supported hosts](apps/README.md), Clang, Rust 2024, Go 1.24+ and optional Node.js with `js-tiktoken` |

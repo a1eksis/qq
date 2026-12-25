@@ -21,6 +21,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq ownership NAME [--full] --json` and `ownership NAME [--full]` in `qq serve` | `Evolving` | `bench/query_session.py` |
 | `qq find --json` and `find TERMS...` in `qq serve` | `Evolving` | `bench/find.py`, `bench/cli_resources.py` |
 | `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
+| `qq bench --json` timing fields and `"p95_method":"nearest_rank"` | `Evolving` | `bench/test_cli_bench.py` |
 | `qq lint [--fix] [--json]` diagnostics and whitespace repair | `Evolving` | `bench/test_cli_lint.py` |
 | `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |

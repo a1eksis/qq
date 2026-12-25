@@ -4,6 +4,7 @@ def suites(c):
         ("test_array_slice_escape", c.pair),
         ("test_audit_tcb", c.sh),
         ("test_bool_enum_arith", c.pair),
+        ("test_closure_indirection", c.pair),
         ("test_global_init_safety", c.pair),
         ("test_lvalue_const_assign", c.pair),
         ("test_ptr_minmax_assign", c.pair),

@@ -137,9 +137,7 @@ struct _BarCloseArg: bar *sync.Barrier, ready,go sync.Atomic
 _bar_wait_w(raw uint) uses mem sync { a=raw as *_BarCloseArg; _=a.ready.inc(); while a.go.load()==0 { _=0 }; a.bar.wait() }
 _bar_two_w(raw uint) uses mem sync { b=raw as *sync.Barrier; b.wait(); b.wait() }
 
-struct _PoolCloseArg: p *sync.Pool, ready,go sync.Atomic
-_pool_nop(raw uint) uses mem sync { _=0 }
-_pool_wait_w(raw uint) uses mem sync { a=raw as *_PoolCloseArg; _=a.ready.inc(); while a.go.load()==0 { _=0 }; a.p.wait() }
+_pool_wait_w(raw uint) uses mem sync { p=raw as *sync.Pool; p.wait() }
 
 struct _ChanCloseArg: ch *sync.Chan<vec.Vec<uint>>, go sync.Atomic
 _ch_tsend_w(raw uint) uses alloc mem sync:
@@ -168,10 +166,13 @@ test "sync teardown races WaitGroup, Barrier, Pool, Chan":
   m1=sync.spawn(_bar_two_w,(&bar2) as uint)?; m2=sync.spawn(_bar_two_w,(&bar2) as uint)?
   bar2.wait(); bar2.wait(); bar2.close(); _=m1.join(); _=m2.join()
  for _..8:
-  p=sync.pool_new(2)?; assert(p.submit(_pool_nop,0))
-  pa=_PoolCloseArg{p=&p ready=atomic(0) go=atomic(0)}
-  pw=sync.spawn(_pool_wait_w,(&pa) as uint)?
-  while pa.ready.load()==0 { _=0 }; pa.go.store(1); p.wait(); p.close(); _=pw.join()
+  tc=_TryCtx{started=atomic(0) gate=atomic(0) done=atomic(0)}
+  p=sync.pool_new(2)?; assert(p.submit(_block_job,(&tc) as uint))
+  pw=sync.spawn(_pool_wait_w,(&p) as uint) !_ { tc.gate.store(1); fail thread }
+  // Keep work pending until the waiter has entered the pool.
+  while p.state.waiters.load()==0: _=0
+  tc.gate.store(1); p.close(); _=pw.join()
+  assert(tc.done.load()==1)
  for _..16:
   ch=sync.chan<vec.Vec<uint>>(3)
   ca=_ChanCloseArg{ch=&ch go=atomic(0)}

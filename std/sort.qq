@@ -2,6 +2,58 @@
 
 import std/sort_radix
 
+// Same-width integer and float scalars accept every bit pattern. Avoid widening signalling NaNs.
+_float_bitcast<T,U>(v T) U:
+ if T.size!=U.size||!(T.is_float&&U.is_int||T.is_int&&U.is_float):
+  comptime_error("float bitcast requires a float and an integer of the same size")
+ u U=0
+ trust { memcpy(&u,&v,T.size) }
+ u
+
+// Invert the magnitude bits of negative encodings to get signed integer order.
+// Applying the same operation twice restores the original bits.
+_flip<I>(x I) I:
+ mask=(1<<(I.size*8-1))-1
+ x^(((0-(x<0) as uint)&mask) as I)
+
+pkg float_key<T>(v T) int:
+ if T.size==4: _flip(_float_bitcast<T,i32>(v)) as int
+ else: _flip(_float_bitcast<T,int>(v))
+
+// Equal nonzero numbers have the same bits. Leave zero ties and NaNs to the full comparator.
+pkg float_run<T,K>(s const []T,key Fn(const *T) K) int:
+ if s.len<2: return 1
+ prev=key(&s[0]); desc=prev>key(&s[s.len-1])
+ for i in 1..s.len:
+  x=key(&s[i])
+  if !(if desc: prev>x else: prev<x)&&!(prev==x&&x!=0): return 0
+  prev=x
+ if desc: -1 else: 1
+
+pkg cmp_key<K>(a,b K) int:
+ if K.kind=="str": cmp_str(a,b)
+ elif K.is_int: if a<b: -1 elif a>b: 1 else: 0
+ elif K.is_float:
+  if a<b: return -1 elif a>b: return 1
+  if a==b&&a!=0: return 0
+  x=float_key(a); y=float_key(b)
+  (x>y) as int-(x<y) as int
+ elif K.kind=="bool": (a as int)-(b as int)
+ else: comptime_error("Vec.sort_by_key requires a str, integer, float, or bool key type")
+
+_cmp_i32(a,b i32) int: (a>b) as int-(a<b) as int
+
+// The caller owns n live float slots on the heap. Reuse them for equal-width signed keys.
+pkg sort_float<T,I>(a *T,n uint) uses mem:
+ if !T.is_float||!I.is_signed: comptime_error("sort_float requires a float and a signed key")
+ keys=a as *I
+ for i..n: keys[i]=_flip(_float_bitcast<T,I>(a[i]))
+ if I.size==8: sort_i64(keys,n)
+ else: sort_by(keys[..n],_cmp_i32)
+ for i..n:
+  key=(a as *I)[i]
+  a[i]=_float_bitcast<I,T>(_flip(key))
+
 /// Sorts `n` unsigned 64-bit integers in ascending order in place.
 sort_u64(a *uint,n uint) uses mem:
  if n<=8 { sort_radix.sort_le8(a,0,n); return }
@@ -43,25 +95,63 @@ sort_i64(a *int,n uint) uses mem:
 slice_u64(s []uint): if s.len>1: trust { sort_u64(s.ptr,s.len) }
 /// Sort the signed integer slice in ascending order in place (no `uses mem`).
 slice_i64(s []int): if s.len>1: trust { sort_i64(s.ptr,s.len) }
-/// Returns true iff `s` is sorted in non-decreasing order (no `uses mem`).
-is_sorted<T>(s const []T) bool { for i in 1..s.len { if s[i-1]>s[i]: return false }; true }
-/// Finds any index `i` in sorted `s` with `s[i] == key`, or returns `none` (no `uses mem`).
+/// Checks nondecreasing order. Floats use IEEE 754 total order, including signed zeros and NaN payloads.
+is_sorted<T>(s const []T) bool:
+ if T.is_float:
+  i=1
+  while i+4<=s.len:
+   a=s[i-1]; b=s[i]; c=s[i+1]; d=s[i+2]; e=s[i+3]
+   if !(a<b&&b<c&&c<d&&d<e): break
+   i+=4
+  for j in i..s.len:
+   a=s[j-1]; b=s[j]
+   if a<b||a==b&&a!=0: continue
+   if a>b||float_key(a)>float_key(b): return false
+ else: for i in 1..s.len { if s[i-1]>s[i]: return false }
+ true
+
+// For a nonzero number, only a leading negative NaN can fool the lower-bound scan.
+// The upper-bound scan compares in reverse, so only a trailing positive NaN matters there.
+_needs_bits<T>(key,edge T) bool: key==0||key!=key||edge!=edge
+
+/// Finds any matching index in sorted `s`, or returns `none`. Floats match by bit pattern.
 bsearch<T>(s const []T,key T) ?uint:
+ if T.is_float:
+  i=lower_bound(s,key)
+  if i<s.len&&float_key(s[i])==float_key(key): return i
+  return none
  lo=0; hi=s.len
  while lo<hi { mid=lo+((hi-lo)>>1); v=s[mid]; if v==key: return mid elif v<key: lo=mid+1 else: hi=mid }
  none
-/// First index `i` in `0..=s.len` with `s[i] >= key` in sorted `s` (no `uses mem`).
+/// First index in sorted `s` at or above `key`, or `s.len`. Floats use IEEE 754 total order.
 lower_bound<T>(s const []T,key T) uint:
  n=s.len; if n==0: return 0
+ if T.is_float:
+  if _needs_bits(key,s[0]): return _float_bound(s,key,false)
  lo=0
- while n>1 { h=n>>1; mid=lo+h; n-=h; lo=if s[mid]<key: mid else: lo }
+ while n>1:
+  h=n>>1; mid=lo+h; n-=h
+  if T.is_float: lo+=h&(0-(s[mid]<key) as uint)
+  else: lo=if s[mid]<key: mid else: lo
  lo+((s[lo]<key) as uint)
-/// First index `i` in `0..=s.len` with `s[i] > key` in sorted `s` (no `uses mem`).
+/// First index in sorted `s` above `key`, or `s.len`. Floats use IEEE 754 total order.
 upper_bound<T>(s const []T,key T) uint:
  n=s.len; if n==0: return 0
+ if T.is_float:
+  if _needs_bits(key,s[n-1]): return _float_bound(s,key,true)
  lo=0
- while n>1 { h=n>>1; mid=lo+h; n-=h; lo=if key<s[mid]: lo else: mid }
+ while n>1:
+  h=n>>1; mid=lo+h; n-=h
+  if T.is_float: lo+=h&(0-(!(key<s[mid])) as uint)
+  else: lo=if key<s[mid]: lo else: mid
  lo+((!(key<s[lo])) as uint)
+
+_float_bound<T>(s const []T,key T,upper bool) uint:
+ k=float_key(key); lo=0; hi=s.len
+ while lo<hi:
+  mid=lo+((hi-lo)>>1); v=float_key(s[mid])
+  if v<k||upper&&v==k: lo=mid+1 else: hi=mid
+ lo
 
 _heap_by<T>(s []T,cmp fn(T,T) int):
  m=s.len; if m<=1: return
@@ -75,11 +165,31 @@ _heap_by<T>(s []T,cmp fn(T,T) int):
    if c+1<e&&cmp(s[c],s[c+1])<0: c++
    if c<e&&r<e { if cmp(s[r],s[c])>=0: break; t=s[r]; s[r]=s[c]; s[c]=t; r=c }
    else: break
-/// Stable insertion sort for short or nearly sorted samples. Worst case O(n²).
+/// Stable insertion sort for short or nearly sorted samples. Floats use IEEE 754 total order. Worst case O(n²).
 insertion<T>(s []T):
+ if T.is_float:
+  for i in 1..s.len:
+   v=s[i]; j=i
+   p=s[i-1]
+   if p<=v&&(v>0||p<0): continue
+   if p>v:
+    s[j]=p; j--
+    if j==0||s[j-1]<v { s[j]=v; continue }
+    // Shift four places at a time only when a long prefix can repay the extra comparison.
+    if s.len>=48:
+     while j>=4&&s[j-4]>v:
+      s[j]=s[j-1]; s[j-1]=s[j-2]; s[j-2]=s[j-3]; s[j-3]=s[j-4]
+      j-=4
+    while j>0&&s[j-1]>v { s[j]=s[j-1]; j-- }
+    if (v as bool) { s[j]=v; continue }
+   // Only NaNs and a possible tie between signed zeros need the bitwise scan.
+   k=float_key(v)
+   while j>0&&float_key(s[j-1])>k { s[j]=s[j-1]; j-- }
+   s[j]=v
+  return
  for i in 1..s.len:
   v=s[i]; j=i
-  while j>0 && s[j-1]>v { s[j]=s[j-1]; j-- }
+  while j>0&&s[j-1]>v { s[j]=s[j-1]; j-- }
   s[j]=v
 
 _insertion<T>(s []T,cmp fn(T,T) int,partial bool) bool:

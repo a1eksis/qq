@@ -1,0 +1,48 @@
+import std/math
+import std/sort
+import std/vec
+
+struct Reading: key f64, tag Vec<uint>
+
+test "float sorting and searches distinguish signed zeros and NaN payloads":
+ bits uint[12]=[
+  0xfff8_0000_0000_0002,0xfff8_0000_0000_0001,0xfff0_0000_0000_0001,0xfff0_0000_0000_0000,
+  0x8000_0000_0000_0001,0x8000_0000_0000_0000,0,1,0x7ff0_0000_0000_0000,
+  0x7ff0_0000_0000_0001,0x7ff8_0000_0000_0001,0x7ff8_0000_0000_0002
+ ]
+ for method..3:
+  v=vec.new<f64>()
+  for i..bits.len*6: v.push(math.f64_from_bits(bits[i*7%bits.len]))
+  if method==0: v.sort()
+  elif method==1: v.sort_by_key(|p| *p)
+  else: sort.insertion(v[..])
+  assert(sort.is_sorted(v[..]))
+  for i..v.len: assert(math.f64_bits(v[i])==bits[i/6])
+  for i..bits.len:
+   key=math.f64_from_bits(bits[i])
+   assert(sort.lower_bound(v[..],key)==i*6&&sort.upper_bound(v[..],key)==(i+1)*6)
+   assert((sort.bsearch(v[..],key) ?? v.len)/6==i)
+
+ rows=vec.new<Reading>()
+ for i..36:
+  rows.push(Reading{key=math.f64_from_bits(bits[i*7%bits.len]) tag=vec.from<uint>([i])})
+ rows.sort_by_key(|p| p.key)
+ seen uint[36]
+ for i..rows.len:
+  j=rows[i].tag[0]
+  assert(j*7%bits.len==i/3&&math.f64_bits(rows[i].key)==bits[i/3])
+  seen[j]++
+ for n in seen: assert(n==1)
+
+test "f32 NaNs cannot hide inversions":
+ nan=math.nan() as f32
+ nz=math.f64_from_bits(1<<63) as f32
+ a f32[5]=[1,nan,-1,0,nz]
+ assert(!sort.is_sorted(a[..3])&&!sort.is_sorted(a[3..]))
+ v=vec.from(a[..])
+ v.sort()
+ assert(sort.is_sorted(v[..])&&sort.lower_bound(v[..],nz)==1&&sort.lower_bound(v[..],0)==2)
+ assert(math.f64_bits(v[1] as f64)==1<<63&&(sort.bsearch(v[..],nan) ?? 5)==4)
+ v.extend_slice(a[..]); v.sort()
+ assert(sort.is_sorted(v[..])&&sort.lower_bound(v[..],nz)==2&&sort.upper_bound(v[..],nz)==4)
+ assert(sort.lower_bound(v[..],nan)==8&&sort.upper_bound(v[..],nan)==10)

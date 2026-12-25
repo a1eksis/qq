@@ -126,6 +126,13 @@ def check(qq: Path, std: Path) -> None:
     assert "open(path str)" in cards[0] and "std/fs" in cards[0], cards[0]
     assert all(len(card.encode()) <= 340 for card in cards), [len(c.encode()) for c in cards]
 
+    api = run(qq, std, "api", "std/fs", "std/http")
+    assert api.returncode == 0 and api.stdout == compact.stdout, (api.stdout, api.stderr)
+    api_empty = run(qq, std, "api")
+    assert api_empty.returncode == 2 and not api_empty.stdout and "usage: qq api <mod...>" in api_empty.stderr, api_empty
+    api_help = run(qq, std, "help", "api")
+    assert api_help.returncode == 0 and "qq api <mod...>" in api_help.stdout, api_help
+
     guide = run(qq, std, "guide", "std", "fz")
     assert guide.returncode == 2 and "std/fs" in guide.stderr, (guide.stdout, guide.stderr)
 

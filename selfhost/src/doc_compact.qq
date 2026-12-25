@@ -1,5 +1,5 @@
-/// Short public API cards for the unified `qq doc --compact` command.
-import ast.*; import cli_aux.*; import doc.*; import pool.*; import source_path.*; import tys.*
+/// Short public API cards for `qq api` and `qq doc --compact`.
+import ast.*;import cli_aux.*;import doc.*;import pool.*;import source_path.*;import tys.*
 
 const USAGE="usage: qq doc --compact <mod...>"
 const CARD_BYTES=340
@@ -41,14 +41,23 @@ _card(sm *Sema,mi uint,out *Buf) uses alloc mem:
  if out.len>0: out.push_byte('\n')
  out.push(card.as_str())
 
-run(st,n uint) int uses io alloc mem:
- if st+1>=n||os.argv(st)!="--compact":
-  io.eprintln(USAGE)
-  return 2
+_run(st,n uint,api bool) int uses io alloc mem:
+ sub=if api: "api" else: "doc"
+ usage=if api: "usage: qq api <mod...>" else: USAGE
+ start=st
+ if api:
+  if st>=n:
+   io.eprintln(usage)
+   return 2
+ else:
+  if st+1>=n||os.argv(st)!="--compact":
+   io.eprintln(usage)
+   return 2
+  start=st+1
  use fsp=pool_new();use files=vec.new<str>()
- for i in st+1..n:
+ for i in start..n:
   a=os.argv(i)
-  if str.starts_with(a,"-"): return err_flag("doc",a)
+  if str.starts_with(a,"-"): return err_flag(sub,a)
   files.push(a)
  if files.len==0:
   io.eprintln(USAGE)
@@ -66,3 +75,6 @@ run(st,n uint) int uses io alloc mem:
   if m.file<ctx.files.len&&roots.has(ctx.files[m.file].path): _card(&sm,mi,&out)
  io.print(out.as_str())
  0
+
+run(st,n uint) int uses io alloc mem: _run(st,n,false)
+run_api(st,n uint) int uses io alloc mem: _run(st,n,true)

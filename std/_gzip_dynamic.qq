@@ -30,9 +30,12 @@ _dist_code(n uint) uint:
  sym=2*(eb+1)+((x>>eb)&1)
  sym|((x&((1<<eb)-1))<<5)|(eb<<18)
 
-_hash(s str,p uint) uint:
- x=(s[p] as uint)|((s[p+1] as uint)<<8)|((s[p+2] as uint)<<16)
- (x*0x9e3779b1>>17)&_WMASK
+_hash_key(s str,p uint) uint:
+ (s[p] as uint)|((s[p+1] as uint)<<8)|((s[p+2] as uint)<<16)
+
+_hash_slot(key uint) uint: (key*0x9e3779b1>>17)&_WMASK
+
+_hash(s str,p uint) uint: _hash_slot(_hash_key(s,p))
 
 _put(out *str.Buf,bb_p,bn_p *uint,v,n uint) uses alloc:
  bb=*bb_p|(v<<*bn_p); bn=*bn_p+n
@@ -43,7 +46,7 @@ _finish(out *str.Buf,bb,bn uint) uses alloc: if bn>0: out.push_byte(bb as byte)
 
 // Start a full search at the first distinct byte after a run when available.
 // First retain a short nearby match in case no older run extends as far.
-_best(s str,pos,lim,v,ml uint,head,prev const []u32,chain uint) (uint,uint):
+_best(s str,pos,lim,v,ml,key uint,head,prev const []u32,chain uint) (uint,uint):
  dist=0; shift=0
  if chain>_CHAIN_FAST&&s[pos]==s[pos+1]&&s[pos]==s[pos+2]:
   run=3
@@ -67,12 +70,11 @@ _best(s str,pos,lim,v,ml uint,head,prev const []u32,chain uint) (uint,uint):
   v=head[_hash(s,pos+shift)] as uint
   chain=_LOOK_SUFFIX
  end=if ml==0: 0 else: bytes.read_u32_le(s,pos+ml-3)
- prefix=(s[pos] as uint)|((s[pos+1] as uint)<<8)|((s[pos+2] as uint)<<16)
  while v>shift&&chain>0:
   cand=v-1-shift
   if pos-cand>_WSIZE: break
   // cand precedes pos, so its prefix has a fourth byte available.
-  if (ml==0||bytes.read_u32_le(s,cand+ml-3)==end)&&(bytes.read_u32_le(s,cand)&0xffffff)==prefix:
+  if (ml==0||bytes.read_u32_le(s,cand+ml-3)==end)&&(bytes.read_u32_le(s,cand)&0xffffff)==key:
    k=3
    while lim-k>=8:
     d=bytes.read_u64_le(s,cand+k)^bytes.read_u64_le(s,pos+k)
@@ -118,12 +120,12 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
  while pos<n:
   ml=pending; dist=pending_d; pending=0; pending_d=0
   if n-pos>=3:
-   h=_hash(s,pos); v=head[h] as uint
+   key=_hash_key(s,pos); h=_hash_slot(key); v=head[h] as uint
    if ml==0&&v>0&&pos+1-v<=_WSIZE:
     lim=if n-pos>258: 258 else: n-pos
     budget=chain_limit
     while v>0&&pos+1-v<=_WSIZE&&budget>0&&s[v-1]!=s[pos]: { v=prev[(v-1)&_WMASK] as uint; budget-- }
-    if v>0&&pos+1-v<=_WSIZE&&budget>0: ml,dist=_best(s,pos,lim,v,0,head,prev,budget)
+    if v>0&&pos+1-v<=_WSIZE&&budget>0: ml,dist=_best(s,pos,lim,v,0,key,head,prev,budget)
    // Start each symbol at one and estimate bit widths from the current token counts.
    // Charge five bits for the distance symbol plus its actual extra bits.
    if lazy&&3<=ml<=4&&dist>4:
@@ -137,11 +139,11 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
   if !deep&&chain_limit==_CHAIN_BEST&&ml<32&&lf[s[pos] as uint]>=(used_tokens+lf.len)>>5: deep=true
   extra=if deep: 0 else: 1
   if ml>=3&&ml<32&&n-pos>ml+1+extra:
-   v=head[_hash(s,pos+1)] as uint
+   key_next=_hash_key(s,pos+1); v=head[_hash_slot(key_next)] as uint
    if v>0&&pos+2-v<=_WSIZE:
     look_chain=if !deep: _CHAIN_FAST elif chain_limit==_CHAIN_MID: _LOOK_MID else: chain_limit
     lim=if n-pos>259: 258 else: n-pos-1
-    next_ml,next_d=_best(s,pos+1,lim,v,ml+extra,head,prev,look_chain)
+    next_ml,next_d=_best(s,pos+1,lim,v,ml+extra,key_next,head,prev,look_chain)
     // A single extra byte rarely pays for both a literal and a much greater distance.
     if next_d!=0&&(next_ml>ml+1||next_d<=dist*4):
      // Reuse a winning deep search. Only a short probe needs another pass.
@@ -152,7 +154,11 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
    tokens[used_tokens]=((c&0x3fff)|((ds&0x3ffff)<<14)) as u32; used_tokens++
    lf[lsym]++; df[dsym]++; extra_bits+=(c>>14)+(ds>>18)
    end=pos+ml; p=pos+1
-   while p<end&&n-p>=3: { h=_hash(s,p); prev[p&_WMASK]=head[h]; head[h]=(p+1) as u32; p++ }
+   if p<end&&n-p>=3:
+    insert_key=_hash_key(s,p)
+    while p<end&&n-p>=3:
+     h=_hash_slot(insert_key); prev[p&_WMASK]=head[h]; head[h]=(p+1) as u32; p++
+     if p<end&&n-p>=3: insert_key=(insert_key>>8)|((s[p+2] as uint)<<16)
    pos=end
   else:
    b=s[pos] as uint; tokens[used_tokens]=b as u32; used_tokens++; lf[b]++
@@ -286,5 +292,6 @@ test "full-window suffix lookup finds runs hidden by repeated prefixes":
  for i.._WSIZE:
   h=_hash(s,i); prev[i]=head[h]; head[h]=(i+1) as u32
  for chain in [_CHAIN_MID,_CHAIN_BEST]:
-  ml,dist=_best(s,_WSIZE,6,head[_hash(s,_WSIZE)] as uint,0,head[..],prev[..],chain)
+  key=_hash_key(s,_WSIZE)
+  ml,dist=_best(s,_WSIZE,6,head[_hash_slot(key)] as uint,0,key,head[..],prev[..],chain)
   assert(ml==6&&dist==_WSIZE)

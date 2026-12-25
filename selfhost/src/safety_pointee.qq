@@ -107,12 +107,27 @@ close_aliases(sc *SCtx,st *State,vid,tt,cid,fi,ln,col uint,kd str,owner uint) bo
    any=true
  any
 
-_reject_elem_close(sc *SCtx,cid,tt,v,fi,ln,col uint,kd str,all_vars bool=true,glob_any bool=false) bool uses alloc mem io:
+_is_elem_ct(sm *Sema,ty uint) bool:
+ if ty==NO || ty>=sm.tys.len: return false
+ if sm.tys[ty].kind==K_SLICE || sm.vec_buf_elem(ty)!=NO: return true
+ if sm.tys[ty].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[ty].a]; if !si.is_mono: return false
+ sn=safety_util.std_short_name(sm.ctx,si.orig_mod)
+ (sn=="box" && si.orig_name=="Box") || (sn=="map" && si.orig_name=="Map") || (sn=="owned_map" && si.orig_name=="OwnedStrMap") || (sn=="collections" && (si.orig_name in "Deque","Heap"))
+
+_elem_ct_owner(sc *SCtx,v uint) bool:
+ if safety_glob.is_global_owner(v): return v==safety_glob.GLOBAL_ANY || ((v&(~safety_glob.GLOBAL_OWNER))<sc.sm.globals.len && _is_elem_ct(sc.sm,sc.sm.globals[v&(~safety_glob.GLOBAL_OWNER)].ty))
+ if (v&SLICE_PARAM)!=0: return true
+ oty=if v<sc.var_ty.len && sc.var_ty[v]>0: sc.var_ty[v]-1 else: NO
+ while oty!=NO && v<sc.is_param.len && sc.is_param[v]!=0 && sc.sm.is_ptr(oty): oty=sc.sm.tys[oty].a
+ _is_elem_ct(sc.sm,oty)
+
+_reject_elem_close(sc *SCtx,cid,tt,v,fi,ln,col uint,kd str,all_vars bool=true,glob_any bool=false,proj bool=false) bool uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || kd!="close" || tt==NO || !sc.sm.is_ptr(tt): return false
  inner=sc.sm.tys[tt].a; sm=sc.sm
  oty=if v<sc.var_ty.len && sc.var_ty[v]>0: sc.var_ty[v]-1 else: NO
- if oty!=NO && v<sc.is_param.len && sc.is_param[v]!=0 && sm.is_ptr(oty): oty=sm.tys[oty].a
- bad=if !all_vars: (v<sc.dl.nloc && sc.dl.elig[v]!=0 && sc.dl.loc_info[v].ty!=inner) || (oty!=NO && oty!=inner && (sm.vec_buf_elem(oty)!=NO || sm.tys[oty].kind==K_SLICE)) elif safety_glob.is_global_owner(v): glob_any || v==safety_glob.GLOBAL_ANY || ((v&(~safety_glob.GLOBAL_OWNER))<sm.globals.len && sc.sum.is_owning_ty(sm,sm.globals[v&(~safety_glob.GLOBAL_OWNER)].ty) && sm.globals[v&(~safety_glob.GLOBAL_OWNER)].ty!=inner) elif (v&SLICE_PARAM)!=0: true else:
+ while oty!=NO && v<sc.is_param.len && sc.is_param[v]!=0 && sm.is_ptr(oty): oty=sm.tys[oty].a
+ bad=if proj: true elif !all_vars: (v<sc.dl.nloc && sc.dl.elig[v]!=0 && sc.dl.loc_info[v].ty!=inner) || (oty!=NO && oty!=inner && _is_elem_ct(sm,oty)) elif safety_glob.is_global_owner(v): glob_any || v==safety_glob.GLOBAL_ANY || ((v&(~safety_glob.GLOBAL_OWNER))<sm.globals.len && sc.sum.is_owning_ty(sm,sm.globals[v&(~safety_glob.GLOBAL_OWNER)].ty) && sm.globals[v&(~safety_glob.GLOBAL_OWNER)].ty!=inner) elif (v&SLICE_PARAM)!=0: true else:
   if oty!=NO: (sc.sum.is_owning_ty(sm,oty) || sm.tys[oty].kind==K_SLICE) && oty!=inner elif v==sc.self_vid && sm.fns[sc.fid].recv!=NO: sm.tys[inner].kind!=K_STRUCT || sm.tys[inner].a!=sm.fns[sc.fid].recv else: v<sc.dl.nloc && sc.dl.elig[v]!=0 && sc.dl.loc_info[v].ty!=inner
  if sc.sum.is_owning_ty(sm,inner) && bad { msg=f"cannot manually close element borrowed from '{lname(sc,v)}'"; emit_e123(sc,cid,fi,ln,col,sm.ctx.sp.take(&msg)); return true }
  false
@@ -126,8 +141,9 @@ _close_alias(sc *SCtx,st *State,vid,tt,v,cid,fi,ln,col uint,kd str) uses alloc m
   for j..paths.len { if paths[j]==path { dup=true; break } }
   if !dup: paths.push(path)
  if paths.len==0: paths.push("")
+ ct=_elem_ct_owner(sc,v)
  for p in paths:
-  if p.len==0 && _reject_elem_close(sc,cid,tt,v,fi,ln,col,kd): return
+  if (p.len==0 || ct) && _reject_elem_close(sc,cid,tt,v,fi,ln,col,kd,true,false,ct && p.len>0): return
  if paths.len>1 && v<st.live.len && st.live[v]!=0 { emit_e123(sc,cid,fi,ln,col,"ambiguous cleanup target, close each owner in its own branch"); return }
  for path in paths: safety.close_vid(sc,cid,v,path,fi,ln,col,st,kd,cid|(1<<30),vid)
  if v!=vid: _=state_set_inv(st,vid,invalidated(v,fi,ln,col),true)
@@ -192,7 +208,8 @@ affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc 
     use unique=vec.new<PtrPath>(); live=false
     for r in roots:
      v=r.base; if v==root.vid: continue
-     if r.via.pid==0 && _reject_elem_close(sc,cid,ei.ty,v,fi,ln,col,kd,false): return
+     ct=r.via.pid!=0 && _elem_ct_owner(sc,v)
+     if (r.via.pid==0 || ct) && _reject_elem_close(sc,cid,ei.ty,v,fi,ln,col,kd,ct,false,ct): return
      dup=false
      for a in unique { if a.base==v && a.via.pid==r.via.pid { dup=true; break } }
      if dup: continue
@@ -319,49 +336,33 @@ _inherited_place(sm *Sema,st *State,id,root uint) bool:
 // A dependency inherited through &record or a wrapper constrains its lifetime without being a write target.
 inherited(sc *SCtx,st *State,id,root uint) bool uses alloc:
  sm=sc.sm; ctx=sm.ctx; ex=&ctx.exprs[id]; k=ex.kind
- if k==EK_ADDROF:
-  return _inherited_place(sm,st,ex.a,root)
+ if k==EK_ADDROF: return _inherited_place(sm,st,ex.a,root)
  if k==EK_LAMBDA && sm.einfo[id].rk==RK_CLOSURE: return !lambda.closure_mutates_owner(sc,id,root,st)
  if k==EK_CAST: return inherited(sc,st,ex.b,root)
  if k==EK_TRY: return inherited(sc,st,ex.a,root)
  if k==EK_SLICE:
   bt=sm.einfo[ex.a].ty
-  if bt!=NO && sm.tys[bt].kind==K_SLICE: return inherited(sc,st,ex.a,root)
-  return _inherited_place(sm,st,ex.a,root)
+  return if bt!=NO && sm.tys[bt].kind==K_SLICE: inherited(sc,st,ex.a,root) else: _inherited_place(sm,st,ex.a,root)
  if k==EK_STRUCT:
-  eb=ex.b; ec=ex.c
-  for i..ec:
-   fv=ctx.lfields[eb+i].val; ft=safety_projection.literal_type(sm,id,i)
-   if is_writable_field(sm,if ft!=NO: ft else: sm.einfo[fv].ty) && !inherited(sc,st,fv,root): return false
+  for i..ex.c { fv=ctx.lfields[ex.b+i].val; ft=safety_projection.literal_type(sm,id,i); if is_writable_field(sm,if ft!=NO: ft else: sm.einfo[fv].ty) && !inherited(sc,st,fv,root): return false }
   return true
  if k==EK_ARRAY:
-  ea=ex.a; eb=ex.b
-  for i..eb:
-   ev=ctx.ids[ea+i]
-   if is_writable_field(sm,sm.einfo[ev].ty) && !inherited(sc,st,ev,root): return false
+  for i..ex.b { ev=ctx.ids[ex.a+i]; if is_writable_field(sm,sm.einfo[ev].ty) && !inherited(sc,st,ev,root): return false }
   return true
  if k==EK_CALL && sm.einfo[ex.a].rk==RK_ENUM_VAL:
-  ed=ex.d; en=ex.ival
-  for i..en:
-   av=ctx.cargs[ed+i].val
-   if is_writable_field(sm,sm.einfo[av].ty) && !inherited(sc,st,av,root): return false
+  for i..ex.ival { av=ctx.cargs[ex.d+i].val; if is_writable_field(sm,sm.einfo[av].ty) && !inherited(sc,st,av,root): return false }
   return true
  if sm.einfo[id].rk==RK_LOCAL:
   v=sm.einfo[id].r1
   for e in st.borrows { if e.src==v && e.own==root: return e.inherited }
   return true
  if k==EK_MATCH:
-  eb=ex.b; ec=ex.c
-  for i..ec:
-   a=ctx.arms[eb+i]
-   if !_inh_tail(sc,st,a.b_s,a.b_n,root): return false
+  for i..ex.c { a=ctx.arms[ex.b+i]; if !_inh_tail(sc,st,a.b_s,a.b_n,root): return false }
   return true
  if k!=EK_IF: return false
  d=ctx.ifs[ex.a]
  if !_inh_tail(sc,st,d.th_s,d.th_n,root) || !_inh_tail(sc,st,d.eb_s,d.eb_n,root): return false
- for i..d.el_n:
-  el=ctx.elifs[d.el_s+i]
-  if !_inh_tail(sc,st,el.b_s,el.b_n,root): return false
+ for i..d.el_n { el=ctx.elifs[d.el_s+i]; if !_inh_tail(sc,st,el.b_s,el.b_n,root): return false }
  true
 
 _inh_tail(sc *SCtx,st *State,s,n,root uint) bool uses alloc:
@@ -388,13 +389,9 @@ mark_inherited(sc *SCtx,st *State,val,n uint) uses alloc:
   root=st.borrows[i].own
   if (known && root!=receiver) || inherited(sc,st,val,root): st.borrows[i].inherited=true
 
-_push_tgt(st const *State, out *Vec<uint>, v uint) uses alloc:
- if v<st.flags.len: safety_util.push_u_uniq(out,v)
-
+_push_tgt(st const *State, out *Vec<uint>, v uint) uses alloc: if v<st.flags.len: safety_util.push_u_uniq(out,v)
 push_direct_borrows(st const *State, v uint, out *Vec<uint>) uses alloc:
- for e in st.borrows:
-  if e.src==v && !e.inherited && e.own!=v: _push_tgt(st,out,e.own)
-
+ for e in st.borrows { if e.src==v && !e.inherited && e.own!=v: _push_tgt(st,out,e.own) }
 _wrap_tail(sc *SCtx,st *State,s,n uint,through,roots *Vec<uint>) uses alloc:
  if n==0: return
  stmt=sc.sm.ctx.stmts[sc.sm.ctx.ids[s+n-1]]

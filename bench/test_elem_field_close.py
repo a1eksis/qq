@@ -384,7 +384,376 @@ CASES = (
         old_stage0_fail=True,
         old_selfhost_fail=True,
     ),
+    Case(
+        "vec_param_elem_field_addr_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " p = &v[0].b\n"
+        " p.close()\n"
+        "main() uses alloc:\n"
+        " use v = vec.new<Holder>()\n"
+        " v.push(Holder{b=str.buf_from(\"hi\")})\n"
+        " f(&v)\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_nested_elem_field_addr_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Inner:\n"
+        " b str.Buf\n"
+        "struct Outer:\n"
+        " inn Inner\n"
+        "f(v *vec.Vec<Outer>) uses alloc:\n"
+        " p = &v[0].inn.b\n"
+        " p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_field_addr_wrapper_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "struct Link:\n"
+        " p *str.Buf\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " lk = Link{p=&v[0].b}\n"
+        " lk.p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_nested_addr_then_field_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "struct Mid:\n"
+        " h Holder\n"
+        "struct Top:\n"
+        " m Mid\n"
+        "f(v *vec.Vec<Top>) uses alloc:\n"
+        " p = &v[0].m\n"
+        " p.h.b.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_nested_addr_wrapper_field_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "struct Mid:\n"
+        " h Holder\n"
+        "struct Top:\n"
+        " m Mid\n"
+        "struct Link:\n"
+        " p *Mid\n"
+        "f(v *vec.Vec<Top>) uses alloc:\n"
+        " lk = Link{p=&v[0].m}\n"
+        " lk.p.h.b.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_field_addr_defer_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " p = &v[0].b\n"
+        " defer p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_field_addr_drop_val",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " p = &v[0].b\n"
+        " drop_val(p)\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_field_addr_helper_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "retire(b *str.Buf) uses alloc:\n"
+        " b.close()\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " p = &v[0].b\n"
+        " retire(p)\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_field_addr_deref_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " p = &v[0].b\n"
+        " (*p).close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_field_addr_getter_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "get_buf(h *Holder) *str.Buf:\n"
+        " &h.b\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " p = get_buf(&v[0])\n"
+        " p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_elem_field_addr_two_step_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " p = &v[0]\n"
+        " q = &p.b\n"
+        " q.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_param_recursive_children_field_addr_close",
+        "import std/vec\n"
+        "struct Node:\n"
+        " children vec.Vec<Node>\n"
+        "f(v *vec.Vec<Node>) uses alloc:\n"
+        " p = &v[0].children\n"
+        " p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "vec_double_ptr_param_elem_field_addr_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(v **vec.Vec<Holder>) uses alloc:\n"
+        " p = &(*v)[0].b\n"
+        " p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "box_param_as_mut_field_addr_close",
+        "import std/str\n"
+        "import std/box\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(bx *box.Box<Holder>) uses alloc:\n"
+        " h = bx.as_mut()\n"
+        " p = &h.b\n"
+        " p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "box_param_as_mut_wrapper_field_addr_close",
+        "import std/str\n"
+        "import std/box\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "struct Link:\n"
+        " p *str.Buf\n"
+        "f(bx *box.Box<Holder>) uses alloc:\n"
+        " h = bx.as_mut()\n"
+        " lk = Link{p=&h.b}\n"
+        " lk.p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "map_param_get_mut_field_addr_close",
+        "import std/str\n"
+        "import std/map\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(m *map.Map<int, Holder>) uses alloc:\n"
+        " if h = m.get_mut(1):\n"
+        "  p = &h.b\n"
+        "  p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "map_param_entry_field_addr_close",
+        "import std/str\n"
+        "import std/map\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(m *map.Map<int, Holder>) uses alloc:\n"
+        " h = m.entry(1)\n"
+        " p = &h.b\n"
+        " p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "owned_map_param_val_mut_at_field_addr_close",
+        "import std/str\n"
+        "import std/owned_map\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(m *owned_map.OwnedStrMap<Holder>) uses alloc:\n"
+        " h = m.val_mut_at(0)\n"
+        " p = &h.b\n"
+        " p.close()\n",
+        ("E123",),
+        old_stage0_fail=True,
+        old_selfhost_fail=True,
+    ),
+    Case(
+        "slice_param_elem_field_addr_close",
+        "import std/str\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(xs []Holder) uses alloc:\n"
+        " p = &xs[0].b\n"
+        " p.close()\n",
+        ("E123",),
+    ),
+    Case(
+        "local_vec_elem_field_addr_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "main() uses alloc:\n"
+        " use v = vec.new<Holder>()\n"
+        " v.push(Holder{b=str.buf_from(\"hi\")})\n"
+        " p = &v[0].b\n"
+        " p.close()\n",
+        ("E123",),
+    ),
+    Case(
+        "global_vec_elem_field_addr_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "mut g = vec.new<Holder>()\n"
+        "main() uses alloc state:\n"
+        " g.push(Holder{b=str.buf_from(\"hi\")})\n"
+        " p = &g[0].b\n"
+        " p.close()\n"
+        " g.close()\n",
+        ("E123",),
+    ),
     # Positive controls
+    Case(
+        "ok_param_struct_field_ptr_close",
+        "import std/str\n"
+        "struct Pair:\n"
+        " a str.Buf\n"
+        " b str.Buf\n"
+        "f(h *Pair) uses alloc:\n"
+        " p = &h.a\n"
+        " p.close()\n"
+        " _ = h.b.len\n",
+        (),
+    ),
+    Case(
+        "ok_param_struct_vec_field_whole_ptr_close",
+        "import std/vec\n"
+        "struct Wrap:\n"
+        " items vec.Vec<int>\n"
+        " other vec.Vec<int>\n"
+        "f(w *Wrap) uses alloc:\n"
+        " p = &w.items\n"
+        " p.close()\n"
+        " _ = w.other.len\n",
+        (),
+    ),
+    Case(
+        "ok_param_vec_direct_ptr_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "f(v *vec.Vec<str.Buf>) uses alloc:\n"
+        " p = v\n"
+        " p.close()\n",
+        (),
+    ),
+    Case(
+        "ok_param_recursive_vec_whole_close",
+        "import std/vec\n"
+        "struct Node:\n"
+        " children vec.Vec<Node>\n"
+        "f(v *vec.Vec<Node>) uses alloc:\n"
+        " p = v\n"
+        " p.close()\n"
+        "g(n *Node) uses alloc:\n"
+        " p = &n.children\n"
+        " p.close()\n",
+        (),
+    ),
+    Case(
+        "ok_local_struct_field_ptr_reinit",
+        "import std/str\n"
+        "struct Pair:\n"
+        " a str.Buf\n"
+        " b str.Buf\n"
+        "main() uses alloc:\n"
+        " h = Pair{a=str.buf_from(\"x\") b=str.buf_from(\"y\")}\n"
+        " p = &h.a\n"
+        " p.close()\n"
+        " h.a = str.buf_from(\"z\")\n",
+        (),
+    ),
+    Case(
+        "ok_trust_vec_param_elem_field_addr_close",
+        "import std/str\n"
+        "import std/vec\n"
+        "struct Holder:\n"
+        " b str.Buf\n"
+        "f(v *vec.Vec<Holder>) uses alloc:\n"
+        " trust { p = &v[0].b; p.close() }\n",
+        (),
+    ),
     Case(
         "ok_slice_elem_non_owning_mutation",
         "import std/vec\n"

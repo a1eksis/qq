@@ -374,7 +374,8 @@ impl Checker<'_> {
                     let mut seen = FxSet::default();
                     for (v, _, origin) in roots {
                         if root.as_ref().is_some_and(|p| p.0 == v) { continue; }
-                        if origin.is_none() && self.reject_container_elem_close(cid, self.expr_ty[id.0 as usize], v, span, sum, sc, kind, false) { return; }
+                        let elem_ct = origin.is_some() && self.elem_container_owner(v, sc);
+                        if (origin.is_none() || elem_ct) && self.reject_container_elem_close(cid, self.expr_ty[id.0 as usize], v, span, sum, sc, kind, elem_ct, elem_ct) { return; }
                         let mut path = origin.map_or_else(String::new, |p| p.path.clone());
                         path.push_str(&suffix);
                         seen.insert((v, path));

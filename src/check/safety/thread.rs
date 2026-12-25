@@ -229,29 +229,54 @@ impl Checker<'_> {
                         self.emit_e123(sc, call_id, span, "cannot manually close value borrowed from call result".into());
                         return true;
                     }
-                    return ow.into_iter().any(|o| self.reject_container_elem_close(call_id, ct, o, span, sum, sc, kind, true));
+                    return ow.into_iter().any(|o| self.reject_container_elem_close(call_id, ct, o, span, sum, sc, kind, true, false));
                 }
                 _ => return false,
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn reject_container_ptr_close(&mut self, call_id: ExprId, tt: TyId, owner: VarId, paths: &FxSet<String>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str) -> bool {
-        if !paths.iter().any(String::is_empty) { return false; }
-        self.reject_container_elem_close(call_id, tt, owner, span, sum, sc, kind, true)
+    fn is_elem_container_ty(&self, ty: TyId) -> bool {
+        if ty == NO_TY { return false; }
+        if matches!(self.types.get(ty), Ty::Slice { .. }) || self.vec_buf_elem(ty).is_some() { return true; }
+        let Ty::Struct(sid) = *self.types.get(ty) else { return false };
+        self.types.structs[sid.0 as usize].generic_origin.as_ref().is_some_and(|(om, name, _)| matches!(
+            (std_short_name(self.mod_meta(), *om), name.as_str()),
+            (Some("box"), "Box") | (Some("map"), "Map") | (Some("owned_map"), "OwnedStrMap")
+            | (Some("collections"), "Deque" | "Heap")
+        ))
+    }
+
+    pub(in super::super) fn elem_container_owner(&self, owner: VarId, sc: &SCtx) -> bool {
+        if super::globals::is_global_owner(owner) {
+            return owner == super::globals::GLOBAL_ANY || self.globals.get((owner & !super::globals::GLOBAL_OWNER) as usize).is_some_and(|g| self.is_elem_container_ty(g.ty));
+        }
+        if owner & SLICE_PARAM != 0 { return true; }
+        let mut oty = sc.var_ty(owner);
+        while oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
+        self.is_elem_container_ty(oty)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn reject_container_elem_close(&mut self, call_id: ExprId, tt: TyId, owner: VarId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str, all_vars: bool) -> bool {
+    pub(in super::super) fn reject_container_ptr_close(&mut self, call_id: ExprId, tt: TyId, owner: VarId, paths: &FxSet<String>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str) -> bool {
+        let ct = self.elem_container_owner(owner, sc);
+        let non_empty = paths.iter().any(|p| !p.is_empty());
+        if !paths.iter().any(String::is_empty) && !ct { return false; }
+        self.reject_container_elem_close(call_id, tt, owner, span, sum, sc, kind, true, ct && non_empty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn reject_container_elem_close(&mut self, call_id: ExprId, tt: TyId, owner: VarId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str, all_vars: bool, projected: bool) -> bool {
         if sc.in_trust || sc.fn_has_mem || kind != "close" { return false; }
         let Ty::Ptr { inner, .. } = *self.types.get(tt) else { return false };
         if !sum.is_owning_ty(&self.types, inner) { return false; }
-        let mismatch = if !all_vars {
+        let mismatch = if projected {
+            true
+        } else if !all_vars {
             let mut oty = sc.var_ty(owner);
-            if oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
+            while oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
             sc.auto.ids.get(&owner).is_some_and(|&id| self.drops.implicit.owners[id].ty != inner)
-                || (oty != NO_TY && oty != inner && (self.vec_buf_elem(oty).is_some() || matches!(self.types.get(oty), Ty::Slice { .. })))
+                || (oty != NO_TY && oty != inner && self.is_elem_container_ty(oty))
         } else if super::globals::is_global_owner(owner) {
             owner == super::globals::GLOBAL_ANY
                 || self.globals.get((owner & !super::globals::GLOBAL_OWNER) as usize)
@@ -260,7 +285,7 @@ impl Checker<'_> {
             true
         } else {
             let mut oty = sc.var_ty(owner);
-            if oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
+            while oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
             if oty != NO_TY { (sum.is_owning_ty(&self.types, oty) || matches!(self.types.get(oty), Ty::Slice { .. })) && oty != inner }
             else if sc.self_vid == Some(owner) {
                 sc.auto.caller.and_then(|f| self.fns[f.0 as usize].recv)
@@ -288,7 +313,7 @@ impl Checker<'_> {
                     self.emit_e123(sc, call_id, span, format!("cannot manually close element borrowed from '{}'", sc.name_of(o)));
                     return true;
                 }
-                if self.reject_container_elem_close(call_id, tt, o, span, sum, sc, kind, true) { return true; }
+                if self.reject_container_elem_close(call_id, tt, o, span, sum, sc, kind, true, false) { return true; }
             }
         }
         false
@@ -405,34 +430,18 @@ impl Checker<'_> {
     }
 }
 
-#[inline]
-pub(in super::super) fn is_cell_mod(m: ModMeta<'_>, mi: usize) -> bool {
-    std_short_name(m, mi) == Some("cell")
-}
-
+#[inline] pub(in super::super) fn is_cell_mod(m: ModMeta<'_>, mi: usize) -> bool { std_short_name(m, mi) == Some("cell") }
 pub(in super::super) fn is_no_sync_struct(types: &TypeArena, m: ModMeta<'_>, sid: StructId) -> bool {
     types.structs.get(sid.0 as usize).is_some_and(|si| si.name == "NoSync" && is_cell_mod(m, si.module))
 }
-
 pub(in super::super) fn cell_generic_elem(types: &TypeArena, m: ModMeta<'_>, sid: StructId, want: &str) -> Option<TyId> {
-    types.structs.get(sid.0 as usize).and_then(|si| {
-        si.generic_origin.as_ref().and_then(|(orig_m, name, args)| {
-            (name == want && args.len() == 1 && is_cell_mod(m, *orig_m)).then_some(args[0])
-        })
-    })
+    types.structs.get(sid.0 as usize).and_then(|si| si.generic_origin.as_ref().and_then(|(orig_m, name, args)| {
+        (name == want && args.len() == 1 && is_cell_mod(m, *orig_m)).then_some(args[0])
+    }))
 }
-
-pub(in super::super) fn is_cell_struct(types: &TypeArena, m: ModMeta<'_>, sid: StructId) -> bool {
-    cell_generic_elem(types, m, sid, "Cell").is_some()
-}
-
-pub(in super::super) fn is_sync_cell_struct(types: &TypeArena, m: ModMeta<'_>, sid: StructId) -> bool {
-    cell_generic_elem(types, m, sid, "SyncCell").is_some()
-}
-
-pub(in super::super) fn is_interior_mut_struct(types: &TypeArena, m: ModMeta<'_>, sid: StructId) -> bool {
-    is_cell_struct(types, m, sid) || is_sync_cell_struct(types, m, sid)
-}
+pub(in super::super) fn is_cell_struct(types: &TypeArena, m: ModMeta<'_>, sid: StructId) -> bool { cell_generic_elem(types, m, sid, "Cell").is_some() }
+pub(in super::super) fn is_sync_cell_struct(types: &TypeArena, m: ModMeta<'_>, sid: StructId) -> bool { cell_generic_elem(types, m, sid, "SyncCell").is_some() }
+pub(in super::super) fn is_interior_mut_struct(types: &TypeArena, m: ModMeta<'_>, sid: StructId) -> bool { is_cell_struct(types, m, sid) || is_sync_cell_struct(types, m, sid) }
 
 pub(in super::super) fn has_interior_mut(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut Vec<TyId>) -> bool {
     if ty == NO_TY || seen.contains(&ty) { return false; }

@@ -111,6 +111,7 @@ def main() -> int:
             "test_safety_cfg_cutover": [],
             "test_array_slice_escape": pair,
             "test_global_init_safety": pair,
+            "test_x64_wrapper_inline": sh,
             "test_sys_stdlib": sh,
             "test_pkg_manifest": sh,
         }
@@ -220,7 +221,7 @@ def main() -> int:
             return f"{len(paths)} files in {time.monotonic() - t0:.2f}s"
 
         failures = 0
-        with ThreadPoolExecutor(4) as pool:
+        with ThreadPoolExecutor(6) as pool:
             heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz", "fuzz_soundness",
                            "test_roots", "test_stdin_link", "lsp_refs_workspace",
                            "verify_marks", "fuzz_wave2b_proto", "test_process_capture",

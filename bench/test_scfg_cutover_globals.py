@@ -104,7 +104,8 @@ def check(binary, entry, case):
     if case.name == "uncapped":
         status, shadow = run(binary, entry, "--safety-cfg-shadow")
         sample = shadow["safety_cfg_shadow"]
-        if (status != 1 or shadow["ok"] or shadow.get("errors") or sample["ok"]
+        legacy_codes = [row["code"] for row in shadow.get("errors", [])]
+        if (status != 1 or shadow["ok"] or legacy_codes != ["E122"] * case.globals or sample["ok"]
                 or not sample["findings_truncated"] or sample["findings_count"] != 256
                 or [row["code"] for row in sample["findings"]] != ["E122"] * 256):
             raise GateError(f"unexpected shadow sample or frontend errors {shadow.get('errors', [])[:2]}")

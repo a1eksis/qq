@@ -218,7 +218,7 @@ impl Walk<'_> {
         let close_fid = direct_call_id(c, id.0);
         if let Some(fid) = close_fid { self.inherit_globals(fid, &mut out); }
         let edges = call_store_edges(self.c, self.sum, id.0).to_vec();
-        let track_actuals = !edges.is_empty() || !inherited_invokes.is_empty();
+        let track_actuals = !edges.is_empty() || !inherited_invokes.is_empty() || invoked.6 != NONE;
         let mut actuals = Vec::with_capacity(if track_actuals { actual_args(self.c, id.0).len() } else { 0 });
         for (i, a) in actual_args(self.c, id.0).enumerate() {
             let expected = super::super::args::parameter_ty(self.c, id.0, a.param);
@@ -272,6 +272,7 @@ impl Walk<'_> {
                 }
             }
         }
+        if invoked.6 != NONE { self.nested_stores(invoked.6, &actuals); }
         for edge in inherited_invokes {
             let (callback, callback_expr) = if edge.callback_slot == 0 { (recv, recv_expr) }
                 else { actuals.iter().find(|(slot, ..)| *slot == edge.callback_slot as usize)

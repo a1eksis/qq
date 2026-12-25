@@ -61,4 +61,32 @@ impl Walk<'_> {
         }
         result
     }
+
+    // Propagate explicit argument stores into captures of an invoked concrete closure.
+    pub(super) fn nested_stores(&mut self, lambdas: Sources, actuals: &[(usize, Mask, u64, ExprId)]) {
+        if lambdas == NONE || actuals.is_empty() { return; }
+        let ids: Vec<_> = self.origins.get(lambdas).iter().map(|&(id, _)| id).collect();
+        for raw in ids {
+            let Some(ExprRes::Closure { thunk, captures }) = self.c.expr_res.get(&ExprId(raw)) else { continue };
+            let par_n = self.c.fns[thunk.0 as usize].params.len();
+            let base = par_n + 1;
+            let indexed = &self.sum.stores[..self.sum.indexed_stores];
+            let start = indexed.partition_point(|e| e.fid < thunk.0);
+            let end = indexed.partition_point(|e| e.fid <= thunk.0);
+            let edges: Vec<_> = indexed[start..end].to_vec();
+            for e in edges {
+                if (e.dst_slot as usize) < base || e.src_slot < 2 || e.src_slot as usize > par_n { continue; }
+                let Some((name, outer, receiver)) = captures.get(e.dst_slot as usize - base) else { continue };
+                let dst = if let Some(j) = outer { self.param_mask(self.sig.params.len() + j + 1) }
+                    else if *receiver { SELF }
+                    else { self.named(name) };
+                let arg_slot = (e.src_slot - 1) as usize;
+                let mut src = EMPTY;
+                for &(slot, m, _, _) in actuals {
+                    if slot == arg_slot { src = join(src, m, &mut self.origins); }
+                }
+                if (dst.0 | dst.1) != 0 && (src.0 | src.1) != 0 { self.add_edges(dst, src); }
+            }
+        }
+    }
 }

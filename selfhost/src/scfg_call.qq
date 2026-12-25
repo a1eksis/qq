@@ -190,15 +190,16 @@ _swap_cell_deps(cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<S
     d=tmp_a[i]
     if dep_lifetime(d) && key_is_local_or_temp(d.target) { emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); break }
 
-_thunk_escapes_param(sum const *ScfgSum, fid uint, is_fn bool) bool:
- mask=if is_fn: ~1 else: ~3
+_thunk_escapes_param(sm *Sema, sum const *ScfgSum, fid uint, is_fn bool) bool:
+ par_n=if fid<sm.fns.len: sm.fns[fid].par_n else: 0
+ mask=if is_fn: ~1 elif par_n<63: ((1<<(par_n+1))-1) & ~3 else: ~3
  if fid<sum.fns.len && (sum.fns[fid].glob_p & mask)!=0: return true
  if is_fn: return false
  if fid<sum.store_n.len && sum.store_n[fid]>0:
   ss=sum.store_s[fid]; sn=sum.store_n[fid]
   for si in ss..ss+sn:
    e=sum.stores[si]
-   if e.dst_slot==1 && e.src_slot>=2: return true
+   if (e.dst_slot==1 || e.dst_slot>par_n) && e.src_slot>=2 && e.src_slot<=par_n: return true
  false
 
 _shared_lock_callback_escapes(sm *Sema, sum const *ScfgSum, efid, eid uint) bool:
@@ -213,8 +214,8 @@ _shared_lock_callback_escapes(sm *Sema, sum const *ScfgSum, efid, eid uint) bool
  ex=sm.ctx.exprs[eid]
  if ex.kind!=EK_CALL || ex.ival==0: return false
  cb=sm.ctx.cargs[ex.d].val; cbei=sm.einfo[cb]
- if cbei.rk==RK_CLOSURE: return _thunk_escapes_param(sum, cbei.r1, false)
- if cbei.rk==RK_FNVAL: return _thunk_escapes_param(sum, cbei.r1, true)
+ if cbei.rk==RK_CLOSURE: return _thunk_escapes_param(sm, sum, cbei.r1, false)
+ if cbei.rk==RK_FNVAL: return _thunk_escapes_param(sm, sum, cbei.r1, true)
  if cbei.ty!=NO && cbei.ty<sm.tys.len && sm.tys[cbei.ty].kind==K_CLOSURE:
   ct=sm.tys[cbei.ty]; rt=clos_ret(ct)
   for ei..sm.einfo.len:
@@ -226,7 +227,7 @@ _shared_lock_callback_escapes(sm *Sema, sum const *ScfgSum, efid, eid uint) bool
    if tf.fallible || tf.err_n>0 || tf.recv!=NO || tf.ret!=rt || tf.par_n!=ct.b+sh: continue
    ok=true
    for pi..ct.b { if sm.fparams[tf.par_s+sh+pi].ty!=sm.tids[ct.a+pi] { ok=false; break } }
-   if ok && _thunk_escapes_param(sum, th, is_fn): return true
+   if ok && _thunk_escapes_param(sm, sum, th, is_fn): return true
  false
 
 // The wide forwarding rule requires every backing owner to be stable.

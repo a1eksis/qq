@@ -54,3 +54,25 @@ pkg invoke(w *SumWalk, lambdas SlotRange) SumMask uses alloc:
     if effect.ret_b: result=sum_join(w,result,m)
     if effect.ret_a { a=arena_mask(w,m); result=sum_join(w,result,a) }
  result
+
+// Propagate explicit argument stores into captures of an invoked concrete closure.
+pkg invoke_stores(w *SumWalk, lambdas SlotRange, act_sl const *Vec<uint>, act_m const *Vec<SumMask>) uses alloc:
+ if lambdas.end==0 || act_sl.len==0: return
+ sm=w.sm
+ for li in lambdas.start..lambdas.end:
+  ei=sm.einfo[w.origins[li].slot]
+  if ei.rk!=RK_CLOSURE: continue
+  fid=ei.r1; par_n=sm.fns[fid].par_n; base=par_n+1
+  if fid>=w.sum.store_n.len || w.sum.store_n[fid]==0: continue
+  ss=w.sum.store_s[fid]; sn=w.sum.store_n[fid]
+  use edges=vec.new<ScfgStoreEdge>()
+  for si in ss..ss+sn: edges.push(w.sum.stores[si])
+  for e in edges:
+   if e.dst_slot<base || e.src_slot<2 || e.src_slot>par_n: continue
+   ci=e.dst_slot-base
+   if ci>=ei.r4: continue
+   cp=sm.caps[ei.r3+ci]
+   dst=if cp.outer_cap!=NO: param_mask(w,sm.fns[w.fid].par_n+cp.outer_cap+1) elif cp.is_self: sum_self() elif cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
+   arg_slot=e.src_slot-1; src=SumMask{}
+   for ai..act_sl.len { if act_sl[ai]==arg_slot: src=sum_join(w,src,act_m[ai]) }
+   if (dst.b | dst.a)!=0 && (src.b | src.a)!=0: add_store_edges(w, dst, src, NO, NO, NO, NO, false)

@@ -36,7 +36,7 @@ main() uses alloc io sync:
  sl.close()
  *escaped = 99
  print_u(*escaped)
-""", [("E130", 9), ("E130", 10)]),
+""", [("E130", 7), ("E130", 9), ("E130", 10)]),
     "shared_lock_with_mut_capture": ("""import std/par
 
 main() uses alloc io sync:
@@ -47,7 +47,7 @@ main() uses alloc io sync:
  sl.close()
  *escaped = 99
  print_u(*escaped)
-""", [("E130", 9), ("E130", 10)]),
+""", [("E130", 7), ("E130", 9), ("E130", 10)]),
     "shared_lock_with_view_return": ("""import std/par
 import std/str
 
@@ -56,14 +56,14 @@ main() uses alloc io sync:
  sl=par.shared_lock(b)
  view=sl.with(|p| p.as_str())
  print_u(view.len)
-""", [("E122", 7)]),
+""", [("E122", 7), ("E134", 7)]),
     "shared_lock_with_pointer_return": ("""import std/par
 
 main() uses alloc io sync:
  sl=par.shared_lock(77 as uint)
  p=sl.with(|x| x)
  print_u(*p)
-""", [("E122", 5)]),
+""", [("E122", 5), ("E134", 5)]),
     "shared_lock_with_mut_pointer_return": ("""import std/par
 
 main() uses alloc io sync:
@@ -79,7 +79,7 @@ main() uses alloc io sync:
  sl=par.shared_lock(77 as uint)
  view=sl.with(|p| b.as_str())
  print_u(view.len)
-""", []),
+""", [("E134", 7)]),
     "shared_lock_with_scalar_return": ("""import std/par
 
 main() uses alloc io sync:

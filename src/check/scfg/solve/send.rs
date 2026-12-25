@@ -108,14 +108,17 @@ pub(super) fn diagnose(c: &Checked, facts: &Facts, op: ScfgOp) -> Option<u8> {
     }.then_some(DIAG_NON_SEND)
 }
 
-fn thunk_escapes_param(sum: &Summary, fid: u32, is_fn: bool) -> bool {
-    let mask = if is_fn { !1 } else { !3 };
+fn thunk_escapes_param(c: &Checked, sum: &Summary, fid: u32, is_fn: bool) -> bool {
+    let par_n = c.fns.get(fid as usize).map_or(0, |f| f.params.len());
+    let mask = if is_fn { !1 } else if par_n < 63 { ((1u64 << (par_n + 1)) - 1) & !3 } else { !3 };
     if sum.fns.get(fid as usize).is_some_and(|f| f.glob_p & mask != 0) { return true; }
     if is_fn { return false; }
     let stores = &sum.stores[..sum.indexed_stores];
     let start = stores.partition_point(|e| e.fid < fid);
     let end = stores.partition_point(|e| e.fid <= fid);
-    stores[start..end].iter().any(|e| e.dst_slot == 1 && e.src_slot >= 2)
+    stores[start..end].iter().any(|e| {
+        (e.dst_slot == 1 || e.dst_slot as usize > par_n) && e.src_slot >= 2 && e.src_slot as usize <= par_n
+    })
 }
 
 pub(super) fn shared_lock_callback_escapes(c: &Checked, sum: &Summary, op: ScfgOp) -> bool {
@@ -128,8 +131,8 @@ pub(super) fn shared_lock_callback_escapes(c: &Checked, sum: &Summary, op: ScfgO
     if safety_util::std_short_name(&c.program.modules, *om) != Some("par") || on != "SharedLock" { return false; }
     let Some(arg) = super::super::args::actual_args(c, op.origin_expr).next() else { return false };
     match c.expr_res.get(&arg.expr) {
-        Some(&ExprRes::Closure { thunk, .. }) => thunk_escapes_param(sum, thunk.0, false),
-        Some(&ExprRes::FnVal(fid)) => thunk_escapes_param(sum, fid.0, true),
+        Some(&ExprRes::Closure { thunk, .. }) => thunk_escapes_param(c, sum, thunk.0, false),
+        Some(&ExprRes::FnVal(fid)) => thunk_escapes_param(c, sum, fid.0, true),
         _ => if let Ty::Closure { params, ret, .. } = c.types.get(c.ty_of(arg.expr)) {
             c.expr_res.values().any(|r| match *r {
                 ExprRes::Closure { thunk, .. } => {
@@ -137,14 +140,14 @@ pub(super) fn shared_lock_callback_escapes(c: &Checked, sum: &Summary, op: ScfgO
                     !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret
                         && s.params.len() == params.len() + 1
                         && s.params[1..].iter().zip(params).all(|((_, pt, _), p)| pt == p)
-                        && thunk_escapes_param(sum, thunk.0, false)
+                        && thunk_escapes_param(c, sum, thunk.0, false)
                 }
                 ExprRes::FnVal(fid) => {
                     let s = &c.fns[fid.0 as usize];
                     !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret
                         && s.params.len() == params.len()
                         && s.params.iter().zip(params).all(|((_, pt, _), p)| pt == p)
-                        && thunk_escapes_param(sum, fid.0, true)
+                        && thunk_escapes_param(c, sum, fid.0, true)
                 }
                 _ => false,
             })

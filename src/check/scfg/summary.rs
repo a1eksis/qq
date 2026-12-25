@@ -330,7 +330,11 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
             let shift = shift as u32;
             for edge in &sum.stores[start..end] {
                 if shift != 0 && edge.src_slot <= shift { continue; }
-                let dst_slot = edge.dst_slot.saturating_sub(shift);
+                let dst_slot = if shift != 0 && (edge.dst_slot <= shift || edge.dst_slot as usize > params.len() + shift as usize) {
+                    0
+                } else {
+                    edge.dst_slot.saturating_sub(shift)
+                };
                 let src_slot = edge.src_slot - shift;
                 if dst_slot as usize > params.len() || src_slot as usize > params.len() { continue; }
                 let edge = StoreEdge { fid: 0, dst_slot, src_slot, ..*edge };

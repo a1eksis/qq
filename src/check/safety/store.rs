@@ -260,7 +260,7 @@ impl Checker<'_> {
         if self.is_escape_expr_ty(target)
             && let Some(kind) = self.escape_store_target(arena, target, sum, sc, st, false)
         {
-            self.emit_e122(sc, arena.get_expr(value).1, format!("cannot store reference to local stack variable into {kind} (dangling pointer)"));
+            self.store_escape(arena, (value, target), kind, sum, sc, st);
             return;
         }
         if let Some(root) = self.local_root_vid(arena, target, sc) {
@@ -269,7 +269,7 @@ impl Checker<'_> {
         if !self.is_escape_expr_ty(target) { return; }
         let (targets, esc) = self.indirect_store_targets(arena, target, sum, sc, st);
         if targets.is_empty() && let Some(kind) = esc {
-            self.emit_e122(sc, arena.get_expr(value).1, format!("cannot store reference to local stack variable into {kind} (dangling pointer)"));
+            self.store_escape(arena, (value, target), kind, sum, sc, st);
             return;
         }
         for v in targets { st.alias.insert(v); }

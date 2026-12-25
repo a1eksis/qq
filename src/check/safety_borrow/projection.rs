@@ -107,19 +107,34 @@ impl Checker<'_> {
         } else { self.emit_e122_origin(sc, span, msg, Some(origin)); }
     }
 
-    // The result can depend on several bindings. Report a declaration only
-    // when the borrow and arena analyses agree on a single source.
-    pub(in super::super) fn return_escape(&mut self, arena: &Arena, id: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
-        let ret = sc.auto.caller.map_or(NO_TY, |f| self.fns[f.0 as usize].ret);
+    // A view can depend on several bindings. Name a declaration only when
+    // the borrow and arena analyses agree on a single source.
+    fn escape_source(&self, arena: &Arena, id: ExprId, ret: TyId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Option<(TyId, crate::span::EffectOrigin)> {
         let (owners, arenas) = self.binding_owners(arena, id, ret, sum, sc, st);
         let mut roots = owners.union(&arenas);
-        let source = roots.next().filter(|_| roots.next().is_none()).and_then(|&v| {
+        roots.next().filter(|_| roots.next().is_none()).and_then(|&v| {
             let name = sc.name_of(v);
             if name.contains('$') || name == "?" { return None; }
             Some((sc.var_ty(v), crate::span::EffectOrigin {
                 span: self.view_site(arena, sc, v)?, reason: format!("local '{name}' declared here"), chain: Vec::new(),
             }))
-        });
+        })
+    }
+
+    pub(in super::super) fn store_escape(&mut self, arena: &Arena, (value, target): (ExprId, ExprId), kind: &str, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
+        let origin = self.escape_source(arena, value, self.expr_ty[target.0 as usize], sum, sc, st).map(|(_, o)| o);
+        let msg = match kind {
+            "global variable" => "cannot store a local reference in a global (copy the value or borrow global data)",
+            "receiver field" => "cannot store a local reference in a receiver field (copy the value or borrow data that outlives the receiver)",
+            "captured outer variable" => "cannot store a local reference in a captured variable (copy the value or return it from the closure)",
+            _ => "cannot store a local reference through a parameter (copy the value or borrow from the caller)",
+        };
+        self.emit_e122_origin(sc, arena.get_expr(value).1, msg.into(), origin);
+    }
+
+    pub(in super::super) fn return_escape(&mut self, arena: &Arena, id: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
+        let ret = sc.auto.caller.map_or(NO_TY, |f| self.fns[f.0 as usize].ret);
+        let source = self.escape_source(arena, id, ret, sum, sc, st);
         let ty = source.as_ref().map_or(NO_TY, |(t, _)| *t);
         let result = if ret == NO_TY { NO_TY } else { self.types.unwrap_opts(ret) };
         let view = result != NO_TY && self.types.is_slice_like(result);

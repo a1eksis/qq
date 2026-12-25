@@ -461,6 +461,20 @@ choose(flag bool) str uses alloc:
         assert notes.count(b"note:") == 1 and b"main.qq:2:2: note: local 'b' declared here" in notes, notes
         compact, _ = run("check", "--compact", exe=exe, code=1)
         assert compact.count(b"(origin at ") == 1 and b"(origin at 2:2)" in compact, compact
+    # Follow a stored alias to its local, but do not pick a branch at a join.
+    d = report("""store(out **uint,flag bool):
+ x=1
+ y=2
+ link=&x
+ *out=link
+ *out=if flag: &x else: &y
+""", 1)
+    for exe in filter(None, (qq, seed)):
+        first, other = run("check", "--json", exe=exe, code=1)["errors"]
+        assert first["code"] == other["code"] == "E122" and first["line"] == 5, first
+        assert first["origin"] == d["errors"][0]["origin"] == {
+            "file": "main.qq", "line": 2, "col": 2, "reason": "local 'x' declared here", "chain": []}, first
+        assert "origin" not in other, other
     # Named arguments still use source order when a call can store through a parameter and in a global.
     d = report("""iface Sink: put(p *uint) uses state
 save(s Sink,p *uint) uses state: s.put(p)

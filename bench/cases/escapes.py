@@ -126,7 +126,7 @@ f() ?uint uses alloc: read(f"v={{1}}")
  x = 1 as int
  *out = &x
 """,
-        selfhost_strict=True,
+        must_contain=("through a parameter", "copy the value or borrow from the caller"), selfhost_strict=True,
     ),
     *[
         Case("receiver_address_" + field, "temporal", "check", expected,
@@ -192,7 +192,7 @@ f2() uses state:
  x = 1
  save(&x)
 """,
-        min_count=2,
+        min_count=2, must_contain=("cannot store a local reference in a global", "copy the value or borrow global data"),
         selfhost_strict=True,
     ),
     Case(

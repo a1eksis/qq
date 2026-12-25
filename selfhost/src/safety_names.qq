@@ -145,10 +145,9 @@ pkg global_escape(sc *SCtx,id,av,ai uint,kind str) uses alloc mem io:
  reason=pool.join3(sp,"argument ",pool.fmt_u(sp,ai+1)," borrows local data")
  emit_e122(sc,e.file,e.line,e.col,msg,SourceLoc{a.file a.line a.col},reason)
 
-// Only name a declaration if the returned view has a single source.
-pkg return_escape(sc *SCtx,st *State,id uint) uses alloc mem io:
+// Only name a declaration if the view has a single source.
+_escape_source(sc *SCtx,st *State,id,ret uint) (SourceLoc,str,uint) uses alloc mem io:
  sm=sc.sm; e=sm.ctx.exprs[id]
- ret=if sc.fid==NO: NO else: sm.fns[sc.fid].ret
  src=if e.kind==EK_CATCH: e.a else: id
  own=safety_borrow.expr_owners(sc,src,st,view_coerce.borrow_view(sm,src,ret))
  for v in own.a: safety_util.push_u_uniq(&own.b,v)
@@ -161,6 +160,22 @@ pkg return_escape(sc *SCtx,st *State,id uint) uses alloc mem io:
     site=sc.lid_name[v].binding
     reason=pool.join3(&sm.ctx.sp,"local '",name,"' declared here")
     if v<sc.var_ty.len && sc.var_ty[v]!=0: ty=sc.var_ty[v]-1
+ (site,reason,ty)
+
+pkg store_escape(sc *SCtx,st *State,val,target uint,kind str) uses alloc mem io:
+ e=sc.sm.ctx.exprs[val]
+ site,reason,_=_escape_source(sc,st,val,sc.sm.einfo[target].ty)
+ msg=
+  if kind=="global variable": "cannot store a local reference in a global (copy the value or borrow global data)"
+  elif kind=="receiver field": "cannot store a local reference in a receiver field (copy the value or borrow data that outlives the receiver)"
+  elif kind=="captured outer variable": "cannot store a local reference in a captured variable (copy the value or return it from the closure)"
+  else: "cannot store a local reference through a parameter (copy the value or borrow from the caller)"
+ emit_e122(sc,e.file,e.line,e.col,msg,site,reason)
+
+pkg return_escape(sc *SCtx,st *State,id uint) uses alloc mem io:
+ sm=sc.sm; e=sm.ctx.exprs[id]
+ ret=if sc.fid==NO: NO else: sm.fns[sc.fid].ret
+ site,reason,ty=_escape_source(sc,st,id,ret)
  result=if ret==NO: NO else: sm.unwrap_opts(ret)
  view=result!=NO && sm.is_slice_like(result)
  hint=

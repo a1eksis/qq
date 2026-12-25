@@ -39,8 +39,11 @@ octal(v uint) byte:
  i=135
  while v>0&&i>124&&i<=135 { i--; h[i]=(48+(v&7)) as byte; v>>=3 }
  h[134]
-main() int:
+main() int uses io:
  if octal(538) != '2': return 1
+ print_f(123456789012345.0)
+ print_f(-0.03125)
+ print_f(1.25e-8)
  0
 """
 
@@ -1589,14 +1592,16 @@ def main():
 
         descending_src = td / "descending_index.qq"
         descending_src.write_text(DESCENDING_INDEX_PROG)
-        descending_exe = td / "descending_index"
-        subprocess.run(
-            [qq, "build", "--release", "-t", "x86_64-linux", "--verify-output",
-             "-o", str(descending_exe), str(descending_src)],
-            env=env, check=True,
-        )
-        subprocess.run([str(descending_exe)], env=env, check=True)
-        print("  PASS x86_64-linux: descending indexed stack write retains verifier bounds!")
+        for tgt in ("x86_64-linux", "x86_64-windows"):
+            exe = td / f"descending_{tgt}"
+            subprocess.run(
+                [qq, "build", "--release", "-t", tgt, "--verify-output", "-o", str(exe), str(descending_src)],
+                env=env, check=True,
+            )
+            if tgt == "x86_64-linux":
+                output = subprocess.check_output([str(exe)], env=env, timeout=10)
+                assert output == b"123456789012345\n-0.03125\n1.25e-08\n", output
+            print(f"  PASS {tgt} descending stack writes in octal and print_f")
 
     print("ALL adversarial verification & receipt checks PASSED!")
 

@@ -86,7 +86,7 @@ pub(crate) struct Summary {
     pub(super) indexed_stores: usize,
     pub converged: bool,
     fnptr: Vec<FnSummary>,
-    fnptr_stores: Vec<Vec<StoreEdge>>,
+    pub fnptr_stores: Vec<Vec<StoreEdge>>,
 }
 
 fn merge(dst: &mut FnSummary, src: FnSummary) -> bool {
@@ -357,7 +357,7 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
             let shift = shift as u32;
             for edge in &sum.stores[start..end] {
                 if shift != 0 && edge.src_slot <= shift { continue; }
-                let dst_slot = if edge.dst_slot <= shift { 0 } else { edge.dst_slot - shift };
+                let dst_slot = edge.dst_slot.saturating_sub(shift);
                 let src_slot = edge.src_slot - shift;
                 if dst_slot as usize > params.len() || src_slot as usize > params.len() { continue; }
                 let edge = StoreEdge { fid: 0, dst_slot, src_slot, ..*edge };

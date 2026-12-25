@@ -10,6 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
 from direct_host import direct_runner
+from validate_bins import _objdump_cmd
 
 SOURCE = r'''import std/io
 
@@ -143,7 +144,7 @@ def main() -> int:
                 continue
             for name in ("probe_dead", "probe_live", "probe_nested", "probe_iv_later_index"):
                 assembly = subprocess.check_output(
-                    ["llvm-objdump", "-d", f"--disassemble-symbols={name}", str(binary)],
+                    [_objdump_cmd(), "-d", f"--disassemble-symbols={name}", str(binary)],
                     cwd=ROOT, text=True)
                 shapes[name] = counter_steps(assembly)
         assert shapes["probe_dead"] == [4], shapes

@@ -1,6 +1,6 @@
 # Checks and benchmarks
 
-Run from the repository root with Python 3.9 or later. See the [build guide](../CONTRIBUTING.md) for the self-hosted compiler and run `cargo build --release --bins` for both Rust entry points. The full suite uses Apple Silicon macOS and Clang. The scripts use Python's standard library.
+Run from the repository root with Python 3.9 or later. `bench/test_pkg_workspace.py` requires Python 3.10 or later. See the [build guide](../CONTRIBUTING.md) for the self-hosted compiler and run `cargo build --release --bins` for both Rust entry points. The shared suite is exercised on Apple Silicon macOS with Clang. Some added checks have extra host requirements listed below.
 
 ## Checks
 
@@ -10,6 +10,11 @@ python3 bench/query_session.py
 python3 bench/lsp_session.py
 python3 bench/cli_resources.py
 python3 bench/test_cli_lint.py
+python3 bench/test_pkg_workspace.py --qq ./bin/qq
+python3 bench/test_pkg_link.py --qq ./bin/qq
+python3 bench/test_tls_webpki.py --qq ./bin/qq
+python3 bench/test_signal.py --qqc target/release/qqc
+python3 -B bench/apps/gzip/test_cli.py --qq-bin ./bin/qq
 python3 bench/find.py --qqc target/release/qqc
 python3 bench/safety_report.py --qqc target/release/qqc
 python3 bench/test_roots.py --wasm
@@ -19,6 +24,8 @@ python3 bench/safety_matrix.py --both --strict -j 1
 python3 bench/ownership_model.py
 python3 bench/diff_fuzz.py --batches 1 --jobs 1
 ```
+
+`test_pkg_link.py` exercises SQLite linking when `pkg-config` finds `sqlite3`. `test_tls_webpki.py` requires the OpenSSL 3 command-line tools. `test_signal.py` needs a POSIX host and C compiler. Add `--selfhost-qq ./bin/qq` only on Linux x86-64, where the extended check runs direct Linux binaries.
 
 - `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
 - `python3 bench/wasm_abi.py --web` checks generated bindings, exported entry points, scalar and SIMD128 execution, and optimizer traps. Add `--tsc PATH` to check TypeScript declarations.

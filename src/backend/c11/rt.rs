@@ -57,6 +57,7 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
         RunProc => "qq_run_proc",
         Getenv => "qq_getenv",
         UnixMs => "qq_unix_ms",
+        ClockMs => "qq_clock_ms",
         Exit => "qq_exit",
         AtomicLoad => "qq_at_ld",
         AtomicStore => "qq_at_st",
@@ -207,7 +208,8 @@ bad:
         (u.has_capture, super::rt_proc::C11_CAPTURE_PROC),
         (u.has(Getenv), "static uint64_t qq_getenv(uint64_t p, uint64_t n, uint64_t ol) { char *r = qq_cstr(p, n); const char *v = getenv(r); free(r); uint64_t len = v ? (uint64_t)strlen(v) : 0; if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return v ? (uint64_t)(uintptr_t)v : 0; }\n"),
         (u.any(&[ClockNs, TcpConnect, PollFds]), "static uint64_t qq_clock_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec; }\n"),
-        (u.has(UnixMs), "static uint64_t qq_unix_ms(void) { struct timespec ts; if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) return UINT64_MAX; uint64_t ms = (uint64_t)ts.tv_nsec / 1000000; if ((uint64_t)ts.tv_sec > (INT64_MAX - ms) / 1000) return UINT64_MAX; return (uint64_t)ts.tv_sec * 1000 + ms; }\n"),
+        (u.any(&[ClockMs, UnixMs]), include_str!("clock.c")),
+        (u.has(UnixMs), "static int64_t qq_unix_ms(void){int64_t t=qq_clock_ms(0);return t<0?-1:t;}\n"),
         (u.has(Exit), exit_code),
         (u.any(&[PrintStr, EprintStr]), "static inline void qq_fputs(uint64_t p, uint64_t n, FILE *f) { if (n) fwrite((const void*)(uintptr_t)p, 1, (size_t)n, f); fputc('\\n', f); fflush(f); }\n"),
     ];

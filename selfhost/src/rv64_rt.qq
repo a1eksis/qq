@@ -81,7 +81,7 @@ emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, need_fs_at, has_trap boo
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)
  if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
  _emit_net(a, ro, used, &rpos, alloc_pos, free_pos)
- if has_rt(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_unix_ms(a)
+ if has_rt(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_clock_ms(a)
  if has_rt(used, RT_GETPID) { p = a.pos(); syscall(a, SYS_GETPID); a.ret(); rpos[RT_GETPID] = p }
  if has_rt(used, RT_PUTS) || has_rt(used, RT_EPUTS):
   nl = ro.len; ro.push_byte('\n')
@@ -420,15 +420,17 @@ _emit_clock_ns(a *Asm) uint:
  a.ld(A0, SP, 0); a.ld(A1, SP, 8); a.li(T0, 1000000000); a.mul(A0, A0, T0); a.add(A0, A0, A1)
  a.patch_j_here(failed); a.addi(SP, SP, 16); a.ret(); p
 
-_emit_unix_ms(a *Asm) uint:
- p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 0); a.mv(A1, SP); syscall(a, SYS_CLOCK_GETTIME)
- j_err = a.b_fwd(BR_NE, A0, ZERO)
- // An unsigned bound also excludes pre-epoch seconds before multiplying.
- a.ld(A0, SP, 0); a.li(T0, 0x7fff_ffff_ffff_ffff / 1000); j_invalid = a.b_fwd(BR_LTU, T0, A0)
- a.ld(A1, SP, 8); a.li(T0, 1_000_000); a.divu(A1, A1, T0)
- a.li(T0, 1000); a.mul(A0, A0, T0); a.add(A0, A0, A1); j_ok = a.b_fwd(BR_GE, A0, ZERO)
- a.patch_j_here(j_err); a.patch_j_here(j_invalid); a.li(A0, -1 as uint)
- a.patch_j_here(j_ok); a.addi(SP, SP, 16); a.ret(); p
+_emit_clock_ms(a *Asm) uint:
+ p = a.pos(); a.addi(SP, SP, -16); a.li(T0, clock_rt.LINUX_BOOTTIME); a.mul(A0, A0, T0)
+ a.mv(A1, SP); syscall(a, SYS_CLOCK_GETTIME); failed = a.b_fwd(BR_NE, A0, ZERO)
+ a.ld(A0, SP, 0); a.li(T0, clock_rt.LAST_SEC + 1); a.add(T1, T0, A0)
+ a.li(T0, 2 * clock_rt.LAST_SEC + 1); invalid = a.b_fwd(BR_LTU, T0, T1)
+ a.ld(A1, SP, 8); a.li(T0, 1_000_000_000); ns = a.b_fwd(BR_GEU, A1, T0)
+ a.li(T0, 1_000_000); a.divu(A1, A1, T0)
+ a.li(T0, 1000); a.mul(T1, A0, T0); a.add(A1, T1, A1); a.xor_(T0, A1, A0); a.mv(A0, A1)
+ ok = a.b_fwd(BR_GE, T0, ZERO)
+ a.patch_j_here(failed); a.patch_j_here(invalid); a.patch_j_here(ns); a.li(A0, clock_rt.FAILURE)
+ a.patch_j_here(ok); a.addi(SP, SP, 16); a.ret(); p
 
 _emit_sys_random(a *Asm) uint:
  p = a.pos(); a.mv(T1, A0); a.mv(T2, A1); lp = a.pos(); j_ok = a.b_fwd(BR_EQ, T2, ZERO)

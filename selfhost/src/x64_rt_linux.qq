@@ -208,7 +208,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_s
  if rt_bit(used, RT_RENAME): rpos[RT_RENAME] = _emit_rename(a, cstr_pos, free_pos)
  if rt_bit(used, RT_CLOCK_NS) || rt_bit(used, RT_TCP_TIMED) || rt_bit(used, RT_POLL):
   rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
- if rt_bit(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_unix_ms(a)
+ if rt_bit(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_clock_ms(a)
  x64_linux_net.emit(a,used,&rpos,alloc_pos,free_pos)
  if rt_bit(used, RT_GETPID): rpos[RT_GETPID] = _leaf_sys(a, _SYS_GETPID)
  if rt_bit(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
@@ -309,17 +309,16 @@ _emit_clock_ns(a *Asm) uint:
  a.patch_here(err); a.add_i(RSP, 16); a.ret_()
  p
 
-_emit_unix_ms(a *Asm) uint:
+_emit_clock_ms(a *Asm) uint:
  p = a.pos()
- a.sub_i(RSP, 16); a.xor32(RDI, RDI); a.mov_rr(RSI, RSP) // CLOCK_REALTIME
+ a.sub_i(RSP, 16); a.imul_i(RDI, RDI, clock_rt.LINUX_BOOTTIME as int); a.mov_rr(RSI, RSP)
  sys(a, _SYS_CLOCK_GETTIME); a.test_(RAX, RAX); failed = a.jcc_rel32(CC_NE)
- // An unsigned bound rejects pre-epoch seconds and multiplication overflow.
- a.load(R8, RSP, 0, 8); a.mov_ri64(RCX, 0x7fff_ffff_ffff_ffff / 1000)
- a.cmp(R8, RCX); invalid = a.jcc_rel32(CC_A)
- a.imul_i(R8, R8, 1000)
- a.load(RAX, RSP, 8, 8); a.xor32(RDX, RDX); a.mov_ri64(RCX, 1_000_000); a.div(RCX)
- a.add(RAX, R8); a.test_(RAX, RAX); ok = a.jcc_rel32(CC_GE)
- a.patch_here(failed); a.patch_here(invalid); a.mov_ri64(RAX, U64_MAX)
+ a.load(R8, RSP, 0, 8); a.mov_ri64(R9, clock_rt.LAST_SEC + 1); a.add(R9, R8)
+ a.mov_ri64(RCX, 2 * clock_rt.LAST_SEC + 1); a.cmp(R9, RCX); invalid = a.jcc_rel32(CC_A)
+ a.load(RAX, RSP, 8, 8); a.cmp_i(RAX, 999_999_999); ns = a.jcc_rel32(CC_A)
+ a.xor32(RDX, RDX); a.mov_ri64(RCX, 1_000_000); a.div(RCX)
+ a.imul_i(R9, R8, 1000); a.add(RAX, R9); a.xor_(R8, RAX); ok = a.jcc_rel32(CC_GE)
+ a.patch_here(failed); a.patch_here(invalid); a.patch_here(ns); a.mov_ri64(RAX, clock_rt.FAILURE)
  a.patch_here(ok); a.add_i(RSP, 16); a.ret_()
  p
 

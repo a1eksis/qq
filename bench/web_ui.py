@@ -73,10 +73,14 @@ for (crypto of [undefined, {}, {getRandomValues(){throw Error()}}])
 crypto = {getRandomValues(s){s.fill(42)}};
 assert.equal(env.sys_random(4, 1), 0);
 assert.equal(new Uint8Array(mem.buffer)[4], 42);
+const unavailable = -(1n << 63n);
 assert.equal(env.sys_unix_ms(), -1n);
-for (const [t, result] of [[-2, -1n], [0, 0n], [1700000000123, 1700000000123n], [NaN, -1n], [2**53, -1n]]) {
+assert.equal(env.sys_clock_ms(0), unavailable);
+for (const [t, result] of [[-2, -1n], [-1, -1n], [0, 0n], [1700000000123, 1700000000123n], [NaN, -1n], [2**53, -1n]]) {
     Date = {now: () => t};
     assert.equal(env.sys_unix_ms(), result);
+    assert.equal(env.sys_clock_ms(0), Number.isSafeInteger(t) ? BigInt(t) : unavailable);
+    assert.equal(env.sys_clock_ms(1), unavailable);
 }
 """
             subprocess.run(["node", "--input-type=module"], input=js, text=True, check=True, timeout=30)

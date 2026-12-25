@@ -146,8 +146,8 @@ pub enum RuntimeFn {
     PrintI, PrintF,
     // Atomics (64-bit seq_cst on aligned address; AtomicCas returns previous value).
     AtomicLoad, AtomicStore, AtomicAdd, AtomicSub, AtomicXchg, AtomicCas,
-    // Threads, sleep, hardware concurrency.
-    ThreadSpawn, ThreadJoin, SleepNs, CpuCount,
+    // Threads, sleep, hardware concurrency and clocks.
+    ThreadSpawn, ThreadJoin, SleepNs, CpuCount, ClockMs,
     // Opaque portable mutexes & condvars (heap-allocated handles, freed via *Free).
     MutexNew, MutexFree, MutexLock, MutexUnlock,
     CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
@@ -188,7 +188,7 @@ impl RuntimeFn {
             | Self::Exit | Self::PrintU | Self::PrintI | Self::PrintF | Self::AtomicLoad
             | Self::ThreadJoin | Self::SleepNs | Self::MutexFree | Self::MutexLock | Self::MutexUnlock
             | Self::CondFree | Self::CondSignal | Self::CondBroadcast | Self::TcpLocalPort | Self::TcpAccept
-            | Self::Popcnt | Self::Clz | Self::Ctz | Self::Bswap32 | Self::Bswap64 | Self::AsmU32 => 1,
+            | Self::ClockMs | Self::Popcnt | Self::Clz | Self::Ctz | Self::Bswap32 | Self::Bswap64 | Self::AsmU32 => 1,
             Self::TruncateFd | Self::FileSync | Self::Realloc | Self::FileExists | Self::RemoveFile | Self::Mkdir | Self::ChmodExec
             | Self::PrintStr | Self::EprintStr | Self::AtomicStore | Self::AtomicAdd | Self::AtomicSub
             | Self::AtomicXchg | Self::ThreadSpawn | Self::CondWait | Self::FdSetNonblock

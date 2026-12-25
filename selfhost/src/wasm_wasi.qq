@@ -40,7 +40,7 @@ pkg prepare(g *WGen):
    _need(g,W_ARGS_SIZE); _need(g,W_ARGS_GET); g.need_alloc=true
   elif rt==RT_GETENV:
    _need(g,W_ENV_SIZE); _need(g,W_ENV_GET); g.need_alloc=true
-  elif rt in RT_CLOCK_NS,RT_UNIX_MS: _need(g,W_CLOCK)
+  elif rt in RT_CLOCK_NS,RT_UNIX_MS,RT_CLOCK_MS: _need(g,W_CLOCK)
   elif rt==RT_SYS_RANDOM: _need(g,W_RANDOM)
   elif rt==RT_HASH_SEED { _need(g,W_RANDOM); g.has_trap=true }
   elif rt!=RT_EXIT:
@@ -130,11 +130,13 @@ _emit_trap(g *WGen, sec *Buf):
 
 _emit_clock(g *WGen, sec *Buf, rt uint):
  b=str.buf_with_cap(64); op(&b,0)
+ // WASI Preview 1 has no clock that guarantees inclusion of suspended time.
+ if rt==RT_CLOCK_MS { lget(&b,0); op(&b,IF); op(&b,VOID); i64c(&b,clock_rt.FAILURE); op(&b,RET); op(&b,END) }
  i32c(&b,if rt==RT_CLOCK_NS: 1 else: 0); i64c(&b,1); i32c(&b,16)
  call(&b,g.wasi.ids[W_CLOCK]); op(&b,IF); op(&b,I64)
- i64c(&b,if rt==RT_UNIX_MS: 0xffff_ffff_ffff_ffff else: 0)
+ i64c(&b,if rt==RT_CLOCK_MS: clock_rt.FAILURE elif rt==RT_UNIX_MS: 0xffff_ffff_ffff_ffff else: 0)
  op(&b,ELSE); i32c(&b,16); mem_op(&b,I64_LD,0,0)
- if rt==RT_UNIX_MS { i64c(&b,1000000); op(&b,I64_DIV_U) }
+ if rt!=RT_CLOCK_NS { i64c(&b,1000000); op(&b,I64_DIV_U) }
  op(&b,END); op(&b,END); put_body(sec,&b); b.close()
 
 _emit_random(g *WGen, sec *Buf):
@@ -187,7 +189,7 @@ pkg bodies(g *WGen, sec *Buf):
   if !_uses(g,rt): continue
   if rt in RT_ARGS_LEN,RT_ARG_PTR,RT_ARG_LEN,RT_GETENV: wasm_wasi_args.emit(g,sec,rt)
   elif rt==RT_EXIT: _emit_exit(g,sec)
-  elif rt in RT_CLOCK_NS,RT_UNIX_MS: _emit_clock(g,sec,rt)
+  elif rt in RT_CLOCK_NS,RT_UNIX_MS,RT_CLOCK_MS: _emit_clock(g,sec,rt)
   elif rt==RT_SYS_RANDOM: _emit_random(g,sec)
   elif rt==RT_HASH_SEED: _emit_hash_seed(g,sec)
   else: wasm_wasi_io.emit(g,sec,rt)

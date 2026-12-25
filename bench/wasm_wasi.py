@@ -238,6 +238,8 @@ main() uses io mem:
  before=clock_ns(); after=clock_ns()
  assert(after>=before)
  print_i(sys_unix_ms())
+ print_i(sys_clock_ms(false))
+ assert(sys_clock_ms(true)==(0x8000_0000_0000_0000 as int))
  data byte[34]
  data[0]=17; data[33]=29
  assert(sys_random(&data[1],32)==0)
@@ -245,8 +247,8 @@ main() uses io mem:
  assert(sys_random(&data[1],0)==0)
 ''', release)
     before = int(time.time() * 1000)
-    value = int(execute(wasmtime, clocks))
-    assert before <= value <= int(time.time() * 1000)
+    legacy, signed = map(int, execute(wasmtime, clocks).split())
+    assert before <= legacy <= signed <= int(time.time() * 1000)
 
     for stem, source, status, error in (
         ("status", "main() int: 257\n", 1, b""),

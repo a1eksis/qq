@@ -101,6 +101,7 @@ impl Checker<'_> {
                 return u;
             }
             Builtin::Rt(R::ThreadJoin) => (&[u], i, sm),
+            Builtin::Rt(R::ClockMs) => (&[bl], i, Effects::IO),
             Builtin::Rt(R::SleepNs) => (&[u], v, Effects::SYNC),
             Builtin::Rt(R::MutexLock | R::MutexUnlock | R::CondSignal | R::CondBroadcast) => (&[u], v, sm),
             Builtin::Rt(R::CpuCount) => (&[], u, Effects::IO),
@@ -147,6 +148,7 @@ impl Checker<'_> {
                 | R::ThreadSpawn | R::ThreadJoin | R::MutexLock | R::MutexUnlock | R::CondWait | R::CondSignal
                 | R::CondBroadcast) => Effects::SYNC.union(Effects::MEM),
             Builtin::Rt(R::MutexNew | R::MutexFree | R::CondNew | R::CondFree) => Effects::ALLOC.union(Effects::SYNC).union(Effects::MEM),
+            Builtin::Rt(R::ClockMs) => Effects::IO,
             Builtin::Rt(R::SleepNs) => Effects::SYNC,
             Builtin::Rt(R::PollFds) => Effects::NET.union(Effects::MEM),
             Builtin::Rt(R::TcpListen | R::TcpConnect | R::TcpLocalPort | R::TcpAccept | R::FdSetNonblock) => Effects::NET,

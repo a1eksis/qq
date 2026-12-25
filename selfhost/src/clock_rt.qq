@@ -1,0 +1,14 @@
+/// Shared bounds for signed clock readings. The first and last whole seconds
+/// only fit in part. A sign change after adding the fractional part means overflow.
+pkg const FAILURE = 0x8000_0000_0000_0000
+pkg const LAST_SEC = 0x7fff_ffff_ffff_ffff / 1000
+pkg const LINUX_BOOTTIME = 7
+
+pkg emit_c(g *cgen.CGen, legacy bool) uses alloc mem:
+ cgen.w(g, "#ifdef _WIN32\n#include <windows.h>\nstatic int64_t qq_clock_ms(uint64_t boot) {\n")
+ cgen.w(g, " if (boot) return (int64_t)GetTickCount64();\n FILETIME t;\n GetSystemTimeAsFileTime(&t);\n uint64_t ticks=((uint64_t)t.dwHighDateTime<<32)|t.dwLowDateTime;\n return (int64_t)(ticks/10000)-11644473600000LL;\n}\n")
+ cgen.w(g, "#else\nstatic int64_t qq_clock_ms(uint64_t boot) {\n clockid_t id=CLOCK_REALTIME;\n")
+ cgen.w(g, "#ifdef CLOCK_BOOTTIME\n if (boot) id=CLOCK_BOOTTIME;\n#elif defined(__APPLE__)\n if (boot) id=CLOCK_MONOTONIC;\n#else\n if (boot) return INT64_MIN;\n#endif\n")
+ cgen.w(g, " struct timespec t;\n if (clock_gettime(id,&t) || (uint64_t)t.tv_nsec>=1000000000) return INT64_MIN;\n int64_t s=t.tv_sec;\n")
+ cgen.w(g, " if (s<INT64_MIN/1000-1 || s>INT64_MAX/1000) return INT64_MIN;\n uint64_t ms=(uint64_t)s*1000+(uint64_t)t.tv_nsec/1000000;\n return (ms>>63)!=(s<0) ? INT64_MIN : (int64_t)ms;\n}\n#endif\n")
+ if legacy: cgen.w(g, "static int64_t qq_unix_ms(void){int64_t t=qq_clock_ms(0);return t<0?-1:t;}\n")

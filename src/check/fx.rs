@@ -473,6 +473,7 @@ impl Builtin {
             "crc32_u8" => Builtin::Rt(R::Crc32U8), "crc32_u32" => Builtin::Rt(R::Crc32U32), "crc32_u64" => Builtin::Rt(R::Crc32U64),
             "popcnt" => Builtin::Rt(R::Popcnt), "clz" => Builtin::Rt(R::Clz), "ctz" => Builtin::Rt(R::Ctz),
             "bswap32" => Builtin::Rt(R::Bswap32), "bswap64" => Builtin::Rt(R::Bswap64), "umulh" => Builtin::Rt(R::Umulh),
+            "sys_clock_ms" => Builtin::Rt(R::ClockMs),
             "sys_random" => Builtin::Rt(R::SysRandom), "sys_hash_seed" => Builtin::Rt(R::HashSeed), "asm_u32" => Builtin::AsmU32(0), "sha256_block" => Builtin::Rt(R::Sha256Block),
             "assert" => Builtin::Assert, "trap" => Builtin::Trap, "comptime_error" => Builtin::ComptimeError, "load" => Builtin::Load, "store" => Builtin::Store,
             "memzero" => Builtin::MemZero, "memcpy" => Builtin::MemCopy, "align_up" => Builtin::AlignUp,

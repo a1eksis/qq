@@ -26,7 +26,7 @@ CASES = [
     ), "E111", must_contain=("'store' expects 2 argument(s), got 1", "'trap' expects 0 argument(s), got 1")),
     _check("arity_runtime", (
         "free()", "realloc(b)", "args_len(0)", "remove_file()", "mkdir()", "chmod_exec()",
-        "clock_ns(1)", "sys_unix_ms(1)", "sys_path_kind()", "sys_read_dir()", "sys_rename()", "sys_rmdir()",
+        "clock_ns(1)", "sys_unix_ms(1)", "sys_clock_ms()", "sys_path_kind()", "sys_read_dir()", "sys_rename()", "sys_rmdir()",
         "sys_realpath()", "sys_getpid(1)", "atomic_load()", "atomic_store(p)", "atomic_add()",
         "atomic_sub()", "atomic_xchg()", "atomic_cas(p,u)", "thread_spawn(u)", "thread_join()",
         "sleep_ns()", "cpu_count(0)", "mutex_new(0)", "mutex_free()", "mutex_lock()",

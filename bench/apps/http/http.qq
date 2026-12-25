@@ -23,9 +23,10 @@ Worker.update(req const *http.Req) ?Totals uses alloc sync:
  r=(*table)[u.region+63].add(u.units)
  Totals{u.account u.region a+u.units r+u.units}
 
-Worker.service(c *http.Conn,body *str.Buf) bool uses alloc io net sync:
+Worker.service(c *http.Conn,body *str.Buf,ready uint) bool uses alloc io net sync:
  while c.is_open():
-  req=c.read_req(1024) !_: return false
+  req=c.read_req(1024,ready=ready) !_: return false
+  ready=0
   if totals=update(&req):
    body.clear()
    serde.to_json(&totals,body)
@@ -58,7 +59,8 @@ serve(w Worker) uses alloc io net sync:
   i=clients.len
   while i > 0:
    i--
-   if poll.revents(i+1)!=0&&!w.service(&clients[i],&body):
+   ready=poll.revents(i+1)
+   if ready!=0&&!w.service(&clients[i],&body,ready):
     _old=clients.swap_remove(i)
     changed=true
   if poll.revents(0)!=0:

@@ -1,0 +1,112 @@
+/// Shared bounded TLS record readers used by client and server handshakes.
+/// Stream ownership and application I/O remain in `std/tls_net`.
+
+import std/bytes: read_u16_be, read_u24_be
+import std/net; import std/str; import std/tls13; import std/tls_hs; import std/_tls_suite
+
+const ALERT_WARNING byte = 1; const ALERT_FATAL byte = 2
+const ALERT_CLOSE_NOTIFY byte = 0; const ALERT_USER_CANCELED byte = 90
+const _REC_PT_CAP = 16624; const _REC_WIRE_CAP = 16645
+const _KEY_UPDATE_LIMIT uint = 1<<24
+const _HS_NEW_SESSION_TICKET byte = 4; const _HS_KEY_UPDATE byte = 24
+
+// Reads one exact TLS record (5-byte header + payload <= `max_len`) under one absolute deadline.
+read_rec_buf(conn *net.TcpStream,max_len uint,out *str.Buf,dl uint) (byte,uint)!net|eof|badrec uses io alloc net:
+ hdr byte[5]; conn.read_exact_deadline(hdr[..],dl)?
+ ct=hdr[0]; rl=read_u16_be(hdr[..] as str,3)
+ if ct<tls13.CT_CHANGE_CIPHER||ct>tls13.CT_APP_DATA||rl==0||rl>max_len: fail badrec
+ out.clear(); out.reserve(5+rl); out.push(hdr[..] as str)
+ chunk byte[2048]; rem=rl
+ while rem>0:
+  take=if rem>2048: 2048 else: rem
+  conn.read_exact_deadline(chunk[..take],dl)?; out.push(chunk[..take] as str); rem-=take
+ (ct,rl)
+
+// Reads one complete plaintext TLS handshake message (`htype`) across one or more handshake records.
+read_plain_hs(conn *net.TcpStream,htype byte,out *str.Buf,dl uint)!net|eof|badrec|badtls uses io alloc net:
+ out.clear(); rec=str.buf_new(); skips=0; recs=0
+ while true:
+  ct,rl=read_rec_buf(conn,tls13.MAX_PLAINTEXT,&rec,dl)?
+  if ct==tls13.CT_ALERT:
+   if out.len>0||rec.len!=7: fail badrec
+   check_alert(rec[5],rec[6])?
+   skips+=1; if skips>16: fail badrec
+   continue
+  if ct!=tls13.CT_HANDSHAKE: fail badrec
+  if rec[1]!=0x03||rec[2]<0x01||rec[2]>0x04: fail badrec
+  recs+=1; if recs>32||rl>65540-out.len: fail badrec
+  out.push(rec.as_str()[5..])
+  if out.len>=4:
+   if (*out)[0]!=htype: fail badtls
+   need=4+read_u24_be(out.as_str(),1)
+   if need>65540: fail badrec
+   if out.len>need: fail badtls
+   if out.len==need: return
+
+push_enc(st *tls13.TrafficState,ctype byte,pt []byte,out *str.Buf)!badlen|seqovf uses alloc:
+ if pt.len>256: fail badlen
+ wire byte[278]; wn=tls13.encrypt_record(st,ctype,pt,wire[..])?
+ out.push(wire[..wn] as str)
+
+// Validates that a post-handshake `CT_HANDSHAKE` record contains only `NewSessionTicket` messages.
+is_only_nst(pt []byte) bool: tls_hs.is_only_nst(pt)
+check_alert(lvl,desc byte)!eof|badrec|badtls { if lvl!=ALERT_WARNING&&lvl!=ALERT_FATAL { fail badrec }; if lvl==ALERT_FATAL { fail badtls }; if desc==ALERT_CLOSE_NOTIFY { fail eof }; if desc!=ALERT_USER_CANCELED { fail badtls } }
+skip_hs_alert(ict byte,pn uint,pt []byte) bool!eof|badrec|badtls: if ict==tls13.CT_ALERT { if pn!=2 { fail badrec }; check_alert(pt[0],pt[1])?; true } else { false }
+
+_post_handshake(conn *net.TcpStream,rx,tx *tls13.TrafficState,pt []byte,pn,dl uint)!net|badrec|badlen|seqovf|badtls uses io alloc net:
+ if pn<4: fail badtls
+ off=0; updated=false
+ while off<pn:
+  if pn-off<4: fail badtls
+  kind=pt[off]; n=read_u24_be(pt[..pn] as str,off+1)
+  if n>pn-off-4: fail badtls
+  if kind==_HS_NEW_SESSION_TICKET: off+=4+n
+  elif kind==_HS_KEY_UPDATE:
+   if updated||n!=1||off+5!=pn||pt[off+4]>1: fail badtls
+   _tls_suite.update_traffic_state(rx)?
+   if pt[off+4]==1:
+    if tx.seq>=_KEY_UPDATE_LIMIT: fail badrec
+    reply byte[5]=[_HS_KEY_UPDATE,0,0,1,0]; wire byte[64]
+    wn=tls13.encrypt_record(tx,tls13.CT_HANDSHAKE,reply[..],wire[..])?
+    _=conn.write_str_deadline(wire[..wn] as str,dl)?
+    _tls_suite.update_traffic_state(tx)?
+   updated=true; off+=5
+  else: fail badtls
+ true
+
+/// Encrypts application records and rotates traffic keys before the conservative per-key cap.
+write_all_deadline(conn *net.TcpStream,tx *tls13.TrafficState,data str,dl uint)!net|badlen|seqovf uses io alloc net:
+ off=0; wire byte[_REC_WIRE_CAP]
+ while off<data.len:
+  if tx.seq>=_KEY_UPDATE_LIMIT-1:
+   ku byte[5]=[_HS_KEY_UPDATE,0,0,1,0]
+   kn=tls13.encrypt_record(tx,tls13.CT_HANDSHAKE,ku[..],wire[..])?
+   _=conn.write_str_deadline(wire[..kn] as str,dl)?
+   _tls_suite.update_traffic_state(tx)?
+  take=data.len-off; if take>tls13.MAX_PLAINTEXT: take=tls13.MAX_PLAINTEXT
+  wn=tls13.encrypt_record_str(tx,tls13.CT_APP_DATA,data[off..off+take],wire[..])?
+  _=conn.write_str_deadline(wire[..wn] as str,dl)?
+  off+=take
+
+// Reads & decrypts one application-data record under one absolute deadline (spanning header,
+// payload, and skipped `NewSessionTicket`/empty records, returning `0` on authenticated `close_notify`).
+read_rec_into(conn *net.TcpStream,rx,tx *tls13.TrafficState,peer_eof *bool,out *str.Buf,dl uint) uint!net|eof|badrec|badtag|badlen|seqovf|badtls uses io alloc net:
+ if *peer_eof: return 0
+ rec byte[_REC_WIRE_CAP]; pt byte[_REC_PT_CAP]; skips=0
+ while true:
+  conn.read_exact_deadline(rec[..5],dl)?
+  rl=read_u16_be(rec[..5] as str,3)
+  if rec[0]!=tls13.CT_APP_DATA||rec[1]!=0x03||rec[2]!=0x03||rl<1+tls13.TAG_BYTES||rl>tls13.MAX_CIPHERTEXT: fail badrec
+  conn.read_exact_deadline(rec[5..5+rl],dl)?
+  if rx.seq>=_KEY_UPDATE_LIMIT: fail badrec
+  ict,pn=tls13.decrypt_record(rx,rec[..5+rl],pt[..])?
+  if ict==tls13.CT_APP_DATA:
+   if pn>0 { out.push(pt[..pn] as str); return pn }
+  elif ict==tls13.CT_ALERT:
+   if pn!=2: fail badrec
+   check_alert(pt[0],pt[1]) !eof { *peer_eof=true; return 0 }
+  elif ict==tls13.CT_HANDSHAKE:
+   _post_handshake(conn,rx,tx,pt[..pn],pn,dl)?
+  else: fail badrec
+  skips+=1; if skips>16: fail badrec
+ 0

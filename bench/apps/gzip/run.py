@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
+import json
 import os
 import pathlib
 import random
-import statistics
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -20,7 +20,10 @@ import zlib
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 APP = pathlib.Path(__file__).with_name("main.qq")
 MIB = 1024 * 1024
-CHUNK = 1024 * 1024
+CHUNK = MIB
+
+sys.path.insert(0, str(ROOT / "bench"))
+from measure import round_orders
 
 
 def digest_file(path: pathlib.Path) -> str:
@@ -31,13 +34,47 @@ def digest_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def make_corpus(path: pathlib.Path, size_mib: int) -> None:
+def make_corpus(path: pathlib.Path, size_mib: int, profile: str = "mixed") -> None:
     if size_mib < 200:
         raise ValueError("corpus must be at least 200 MiB")
-    rng = random.Random(0x71712D677A6970)
+    if profile not in ("mixed", "history"):
+        raise ValueError("unknown corpus profile")
+    rng = random.Random(0x71712D677A6970 + (profile == "history"))
     total = size_mib * MIB
     section = total // 4
     tail = total - section * 4
+    if profile == "history":
+        with path.open("wb") as out:
+            json_line = b'{"time":"2026-12-24T12:34:56Z","level":"info","method":"POST","path":"/v1/items","status":200,"bytes":65535}\n'
+            for _ in range(section // len(json_line)):
+                out.write(json_line)
+            while out.tell() < section:
+                out.write(json_line[: section - out.tell()])
+            base = rng.randbytes(8192)
+            left = section
+            phase = 0
+            while left:
+                rotated = base[phase:] + base[:phase]
+                block = rotated * 2
+                n = min(2 * len(base), left)
+                out.write(block[:n])
+                left -= n
+                phase = (phase + 19) & (len(base) - 1)
+            left = section
+            while left:
+                n = min(CHUNK, left)
+                raw = bytearray(rng.randbytes(n))
+                for i, value in enumerate(raw):
+                    if value < 205:
+                        raw[i] = 65
+                out.write(raw)
+                left -= n
+            left = section + tail
+            while left:
+                n = min(CHUNK, left)
+                out.write(rng.randbytes(n))
+                left -= n
+        return
     log_line = b"2026-12-24T12:34:56Z INFO worker=qq-gzip route=/compress bytes=65535 status=200\n"
     with path.open("wb") as out:
         for _ in range(section // len(log_line)):
@@ -70,95 +107,187 @@ def make_corpus(path: pathlib.Path, size_mib: int) -> None:
             mixed_remaining -= n
 
 
-def run_timed(name: str, cmd: list[str], output: pathlib.Path, env: dict[str, str]) -> tuple[int, float]:
-    with output.open("wb") as f:
-        start = time.perf_counter()
-        done = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, check=False, env=env)
-        elapsed = time.perf_counter() - start
+def rss_timer() -> str | None:
+    # GNU Time forks a fresh child. Direct wait4 from Python can include the driver's heap.
+    for tool in ("gtime", "time"):
+        path = shutil.which(tool)
+        if path:
+            version = subprocess.run([path, "--version"], capture_output=True, text=True)
+            if "gnu time" in version.stdout.lower():
+                return path
+    return None
+
+
+def run_timed(name, cmd, output, to_stdout, timer, child_env):
+    output.unlink(missing_ok=True)
+    peak = output.with_suffix(".rss")
+    if timer:
+        peak.unlink(missing_ok=True)
+        cmd = [timer, "-o", str(peak), "-f", "%M", "--", *cmd]
+    start = time.perf_counter_ns()
+    if to_stdout:
+        with output.open("wb") as f:
+            done = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, env=child_env)
+    else:
+        done = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=child_env)
+    elapsed = (time.perf_counter_ns() - start) / 1e9
     if done.returncode:
         raise RuntimeError(f"{name} failed with {done.returncode}: {done.stderr.decode(errors='replace')}")
-    return output.stat().st_size, elapsed
+    kib = int(peak.read_text()) if timer else 0
+    return output.stat().st_size, elapsed, kib or None
 
 
 def verify(path: pathlib.Path, expected_sha: str, expected_size: int) -> None:
+    decoder = zlib.decompressobj(31)
     h = hashlib.sha256()
     total = 0
-    with gzip.open(path, "rb") as f:
-        for block in iter(lambda: f.read(4 * MIB), b""):
-            total += len(block)
-            h.update(block)
+    with path.open("rb") as f:
+        while block := f.read(CHUNK):
+            while block:
+                if decoder.eof:
+                    raise RuntimeError(f"trailing gzip data in {path.name}")
+                plain = decoder.decompress(block, min(CHUNK, expected_size - total + 1))
+                if decoder.unused_data:
+                    raise RuntimeError(f"trailing gzip data in {path.name}")
+                block = decoder.unconsumed_tail
+                total += len(plain)
+                if total > expected_size:
+                    raise RuntimeError(f"oversized decoded data in {path.name}")
+                h.update(plain)
+    if not decoder.eof:
+        raise RuntimeError(f"incomplete gzip data in {path.name}")
     if total != expected_size or h.hexdigest() != expected_sha:
         raise RuntimeError(f"decoded output mismatch for {path.name}: {total} bytes, sha256 {h.hexdigest()}")
 
 
-def python_compress() -> str:
-    return """import sys,zlib\ni,o=sys.argv[1:]\nc=zlib.compressobj(6,zlib.DEFLATED,31)\nwith open(i,'rb') as a,open(o,'wb') as b:\n while True:\n  q=a.read(65535)\n  if not q: break\n  b.write(c.compress(q))\n b.write(c.flush())\n"""
+def build_qq(qq, binary, child_env):
+    compiler_sha = digest_file(qq)
+    report = subprocess.run([qq, "safety", "--json", APP], env=child_env, capture_output=True, text=True)
+    if report.returncode:
+        raise RuntimeError(report.stderr or report.stdout)
+    safety = json.loads(report.stdout)
+    checks = ("root_unsafe_blocks", "root_uses_mem", "root_extern", "ownership_errors", "possible_leaks", "disproved")
+    if not safety["ok"] or any(safety[k] != 0 for k in checks):
+        raise RuntimeError("qq safety gate failed")
+    print(" ".join(f"{k}={safety[k]}" for k in (*checks, "reachable_trust_count", "reachable_extern_count")))
+    receipt = binary.with_suffix(".json")
+    build = subprocess.run([qq, "build", "--release", "--receipt", receipt, "-o", binary, APP],
+                           env=child_env, capture_output=True, text=True)
+    if build.returncode:
+        raise RuntimeError(f"qq build failed: {build.stderr or build.stdout}")
+    proof = json.loads(receipt.read_text())
+    if not proof["release"] or proof["artifact_sha256"] != digest_file(binary) or compiler_sha != digest_file(qq):
+        raise RuntimeError("qq compiler changed or the release binary differs from its receipt")
+    print(f"qq={qq} compiler={proof['compiler']} target={proof['target']} release=yes compiler_sha256={compiler_sha} "
+          f"source_sha256={proof['source_sha256']} artifact_sha256={proof['artifact_sha256']}")
+    return proof["artifact_sha256"]
+
+
+def python_compress(level: int) -> str:
+    return f"""import sys,zlib
+i,o=sys.argv[1:]
+c=zlib.compressobj({level},zlib.DEFLATED,31)
+with open(i,'rb') as a,open(o,'wb') as b:
+ while q:=a.read(65535):
+  b.write(c.compress(q))
+ b.write(c.flush())
+"""
+
+
+def compare(jobs, runs, timer, child_env, expected_sha, expected_size):
+    measured = {name: [] for name in jobs}
+    sizes = {}
+    peaks = {name: [] for name in jobs}
+    for number, order in enumerate(round_orders(jobs, runs, 0), 1):
+        for name in order:
+            cmd, output, to_stdout = jobs[name]
+            size, elapsed, kib = run_timed(name, cmd, output, to_stdout, timer, child_env)
+            verify(output, expected_sha, expected_size)
+            if sizes.setdefault(name, size) != size:
+                raise RuntimeError(f"{name} output size varied across runs")
+            measured[name].append(elapsed)
+            if kib:
+                peaks[name].append(kib)
+            print(f"round={number} {name} output_bytes={size} wall_s={elapsed:.6f} "
+                  f"peak_kib={kib or 'unavailable'} verified=yes", flush=True)
+    for name, times in measured.items():
+        size = sizes[name]
+        elapsed = statistics.median(times)
+        speed = expected_size / elapsed
+        print(f"median {name} output_bytes={size} ratio={size / expected_size:.9f} wall_s={elapsed:.6f} "
+              f"MB_s={speed / 1e6:.2f} MiB_s={speed / MIB:.2f} max_peak_kib={max(peaks[name], default='unavailable')} "
+              f"rss_samples={len(peaks[name])}/{runs} verified=all")
+        if name != "qq":
+            diff = sizes["qq"] - size
+            print(f"reference={name} qq_minus_reference_bytes={diff:+d} qq_relative_pct={100 * diff / size:+.6f} "
+                  f"qq_within_1pct={100 * abs(diff) <= size}")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--size-mib", type=int, default=200)
-    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--profile", choices=("mixed", "history"), default="mixed")
+    ap.add_argument("--input", type=pathlib.Path, help="use an existing file of at least 200 MiB instead of generating one")
+    ap.add_argument("--runs", type=int, default=9)
+    ap.add_argument("--level", type=int, choices=(1, 6, 9), default=6)
     ap.add_argument("--qq-bin", default=str(ROOT / "bin" / "qq"))
-    ap.add_argument("--target", choices=("native", "x86_64-linux"), default="native")
     ap.add_argument("--flate2-rust-bin")
     ap.add_argument("--flate2-zng-bin")
     ap.add_argument("--keep", action="store_true", help="keep generated corpus and outputs")
     args = ap.parse_args()
+    if args.input and (not args.input.is_file() or args.input.stat().st_size < 200 * MIB):
+        ap.error("--input must be a file of at least 200 MiB")
     if args.size_mib < 200:
         ap.error("--size-mib must be at least 200")
     if args.runs < 1:
         ap.error("--runs must be positive")
-    qq = pathlib.Path(args.qq_bin)
-    if not qq.exists():
+    qq = pathlib.Path(args.qq_bin).resolve()
+    if not qq.is_file():
         ap.error(f"qq compiler not found at {qq}")
+    gzip = shutil.which("gzip")
+    if not gzip:
+        ap.error("gzip not found")
     temp = pathlib.Path(tempfile.mkdtemp(prefix="qq-gzip-"))
-    corpus = temp / "mixed.bin"
+    corpus = args.input.resolve() if args.input else temp / "mixed.bin"
     binary = temp / "qq-gzip"
     try:
-        make_corpus(corpus, args.size_mib)
-        expected_sha = digest_file(corpus)
-        expected_size = corpus.stat().st_size
         child_env = {"PATH": os.environ.get("PATH", os.defpath), "QQ_STD": str(ROOT / "std")}
         if os.environ.get("CARGO_TARGET_DIR"):
             child_env["CARGO_TARGET_DIR"] = os.environ["CARGO_TARGET_DIR"]
-        build = subprocess.run([str(qq), "build", "--release", "-O3", "-t", args.target, "-o", str(binary), str(APP)], capture_output=True, text=True, env=child_env)
-        if build.returncode:
-            raise RuntimeError(f"qq build failed: {build.stderr or build.stdout}")
-        jobs = [
-            ("qq-gzip", [str(binary), str(corpus), str(temp / "qq.gz")], temp / "qq.gz"),
-            ("gzip -6", ["gzip", "-6", "-c", str(corpus)], temp / "gzip.gz"),
-            ("python-zlib-6", [sys.executable, "-c", python_compress(), str(corpus), str(temp / "python.gz")], temp / "python.gz"),
-        ]
+        binary_sha = build_qq(qq, binary, child_env)
+        level = str(args.level)
+        jobs = {
+            "qq": ([binary, corpus, temp / "qq.gz", level], temp / "qq.gz", False),
+            f"gzip -{level}": ([gzip, "-n", f"-{level}", "-c", corpus], temp / "gzip.gz", True),
+            f"python-zlib-{level}": ([sys.executable, "-c", python_compress(args.level), corpus, temp / "python.gz"], temp / "python.gz", False),
+        }
         for label, executable in (("flate2-rust-backend", args.flate2_rust_bin), ("flate2-zlib-ng", args.flate2_zng_bin)):
             if executable:
-                binary_path = pathlib.Path(executable)
-                if not binary_path.exists():
-                    ap.error(f"reference binary not found at {binary_path}")
+                binary_path = pathlib.Path(executable).resolve()
+                if not binary_path.is_file():
+                    raise RuntimeError(f"reference binary not found at {binary_path}")
                 output = temp / f"{label}.gz"
-                jobs.append((label, [str(binary_path), str(corpus), str(output)], output))
-        print(f"input_bytes={expected_size} input_sha256={expected_sha}")
-        backend = "C11+Clang" if args.target == "native" else "direct x86_64"
-        print(f"qq={qq} backend={backend} python_zlib={zlib.ZLIB_VERSION} gzip={subprocess.run(['gzip','--version'],capture_output=True,text=True,env=child_env).stdout.splitlines()[0]}")
-        measured = {name: [] for name, _, _ in jobs}
-        sizes = {name: set() for name, _, _ in jobs}
-        for round_no in range(args.runs):
-            offset = round_no % len(jobs)
-            order = jobs[offset:] + jobs[:offset]
-            for name, cmd, output in order:
-                size, elapsed = run_timed(name, cmd, output, child_env)
-                verify(output, expected_sha, expected_size)
-                measured[name].append(elapsed)
-                sizes[name].add(size)
-                print(f"round={round_no + 1} {name} output_bytes={size} wall_s={elapsed:.3f} verified=yes")
-        for name, times in measured.items():
-            if len(sizes[name]) != 1:
-                raise RuntimeError(f"{name} output size varied across runs: {sorted(sizes[name])}")
-            size = next(iter(sizes[name]))
-            elapsed = statistics.median(times)
-            mib_s = expected_size / MIB / elapsed
-            ratio = size / expected_size
-            print(f"median {name} output_bytes={size} ratio={ratio:.6f} wall_s={elapsed:.3f} MiB_s={mib_s:.2f} verified=all")
+                jobs[label] = ([binary_path, corpus, output, level], output, False)
+        timer = rss_timer()
+        print(f"rounds={args.runs} warmups=0 rss_timer={timer or 'unavailable'} "
+              f"affinity={sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else 'unknown'}")
+        version = subprocess.check_output([gzip, "--version"], text=True, env=child_env).splitlines()[0]
+        print(f"python_zlib={zlib.ZLIB_RUNTIME_VERSION} gzip={version} gzip_flags=-n,-{level},-c")
+        hashes = {name: digest_file(pathlib.Path(cmd[0])) for name, (cmd, _, _) in jobs.items()}
+        for name, sha in hashes.items():
+            print(f"encoder={name} executable_sha256={sha}")
+        if hashes["qq"] != binary_sha:
+            raise RuntimeError("qq executable changed after build")
+        if not args.input:
+            make_corpus(corpus, args.size_mib, args.profile)
+        expected_sha = digest_file(corpus)
+        expected_size = corpus.stat().st_size
+        profile = "file" if args.input else args.profile
+        print(f"input_bytes={expected_size} input_sha256={expected_sha} profile={profile} level={level}", flush=True)
+        compare(jobs, args.runs, timer, child_env, expected_sha, expected_size)
+        for name, (cmd, _, _) in jobs.items():
+            if hashes[name] != digest_file(pathlib.Path(cmd[0])):
+                raise RuntimeError(f"executable changed during benchmark: {name}")
         if args.keep:
             print(f"artifacts={temp}")
         else:

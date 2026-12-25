@@ -1,0 +1,219 @@
+/// RSA public-key verification for X.509 SHA-256 and TLS 1.3 RSA-PSS.
+/// Montgomery arithmetic uses 32-bit limbs and a fixed 4096-bit cap.
+/// No secret operation is performed because RSA verification inputs are public.
+
+import std/crypto; import std/encoding; import std/str; import std/_tls_der; import std/_tls_x509
+
+const _LIMBS = 128
+const _MASK32 uint = 0xffff_ffff
+const _BASE uint = 0x1_0000_0000
+const _RSA_OID = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+const _DI_SHA256 = "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+
+struct RsaKey:
+ n uint[128]
+ limbs,nbytes,bits,exp,n0inv uint
+
+_ge(a *uint[128],b *uint[128],n uint) bool:
+ i=n
+ while i>0:
+  i-=1
+  if (*a)[i]!=(*b)[i]: return (*a)[i]>(*b)[i]
+ true
+
+_sub(a *uint[128],b *uint[128],n uint):
+ borrow=0
+ for i..n:
+  sub=(*b)[i]+borrow; v=(*a)[i]
+  if v>=sub { (*a)[i]=v-sub; borrow=0 }
+  else { (*a)[i]=_BASE+v-sub; borrow=1 }
+
+_read_be(src str,out *uint[128],n uint):
+ for i..n: (*out)[i]=0
+ for i..src.len:
+  rev=src.len-1-i; limb=rev>>2; shift=(rev&3)<<3
+  if limb<n: (*out)[limb]|=(src[i] as uint)<<shift
+
+_write_be(src *uint[128],out []byte,n uint):
+ for i..n:
+  rev=n-1-i; limb=rev>>2; shift=(rev&3)<<3
+  if limb<128: out[i]=((*src)[limb]>>shift) as byte
+
+_inv32(a uint) uint:
+ x=1
+ for _..5:
+  ax=(a*x)&_MASK32
+  x=(x*(2+_BASE-ax))&_MASK32
+ (_BASE-x)&_MASK32
+
+_double_mod(a *uint[128],k *RsaKey):
+ carry=0
+ for i..k.limbs:
+  v=((*a)[i]<<1)|carry; (*a)[i]=v&_MASK32; carry=v>>32
+ if carry>0||_ge(a,&k.n,k.limbs): _sub(a,&k.n,k.limbs)
+
+_to_mont(a *uint[128],k *RsaKey):
+ for _..(32*k.limbs): _double_mod(a,k)
+
+_mont_mul(a *uint[128],b *uint[128],k *RsaKey) uint[128]:
+ t uint[129]; n=k.limbs
+ for i..n:
+  carry=0
+  for j..n:
+   z=(*a)[j]*(*b)[i]+t[j]+carry
+   t[j]=z&_MASK32; carry=z>>32
+  t[n]+=carry; m=(t[0]*k.n0inv)&_MASK32
+  z=t[0]+m*k.n[0]; carry=z>>32
+  for j in 1..n:
+   z=t[j]+m*k.n[j]+carry
+   t[j-1]=z&_MASK32; carry=z>>32
+  z=t[n]+carry; t[n-1]=z&_MASK32; t[n]=z>>32
+ out uint[128]
+ for i..n: out[i]=t[i]
+ if t[n]>0||_ge(&out,&k.n,n): _sub(&out,&k.n,n)
+ out
+
+_modpow(base *uint[128],key *RsaKey) uint[128]:
+ // The exponent is a public odd integer >= 3. Start at its leading one.
+ _to_mont(base,key); acc=*base; p=31
+ while p>0&&((key.exp>>p)&1)==0: p-=1
+ while p>0:
+  p-=1; prev=acc; copy=acc; acc=_mont_mul(&prev,&copy,key)
+  if ((key.exp>>p)&1)!=0 { prev=acc; acc=_mont_mul(&prev,base,key) }
+ ordinary uint[128]; ordinary[0]=1
+ _mont_mul(&acc,&ordinary,key)
+
+_public_key(spki str) ?RsaKey:
+ root=_tls_der.read_tlv(spki,0,spki.len)?
+ if root.tag!=0x30||root.end!=spki.len: return none
+ alg=_tls_der.read_tlv(spki,root.head,root.end)?
+ bits=_tls_der.read_tlv(spki,alg.end,root.end)?
+ if alg.tag!=0x30||bits.tag!=3||bits.head==bits.end||spki[bits.head]!=0||bits.end!=root.end: return none
+ oid=_tls_der.read_tlv(spki,alg.head,alg.end)?
+ if !_tls_der.valid_oid(spki,oid)||spki[oid.head..oid.end]!=_RSA_OID: return none
+ if oid.end<alg.end:
+  null=_tls_der.read_tlv(spki,oid.end,alg.end)?
+  if null.tag!=5||null.head!=null.end||null.end!=alg.end: return none
+ inner=spki[bits.head+1..bits.end]; seq=_tls_der.read_tlv(inner,0,inner.len)?
+ if seq.tag!=0x30||seq.end!=inner.len: return none
+ nt=_tls_der.read_tlv(inner,seq.head,seq.end)?; et=_tls_der.read_tlv(inner,nt.end,seq.end)?
+ if et.end!=seq.end: return none
+ e=_tls_der.positive_small(inner,et,0xffff_ffff)?
+ if e<3||e%2==0: return none
+ if nt.tag!=2||nt.head==nt.end: return none
+ start=nt.head
+ if (inner[start]&0x80)!=0: return none
+ if inner[start]==0:
+  if nt.end-start<2||(inner[start+1]&0x80)==0: return none
+  start++
+ nbytes=nt.end-start
+ if nbytes<256||nbytes>512: return none
+ limbs=(nbytes+3)>>2; k=RsaKey{limbs=limbs nbytes=nbytes exp=e}
+ _read_be(inner[start..nt.end],&k.n,limbs)
+ if (k.n[0]&1)==0: return none
+ top=inner[start] as uint; topbits=0
+ while top>0 { topbits+=1; top>>=1 }
+ k.bits=(nbytes-1)*8+topbits
+ if k.bits<2048||k.bits>4096: return none
+ k.n0inv=_inv32(k.n[0]); k
+
+_sig_value(sig str,key *RsaKey) ?uint[128]:
+ if sig.len!=key.nbytes: return none
+ x uint[128]; _read_be(sig,&x,key.limbs)
+ if _ge(&x,&key.n,key.limbs): return none
+ _modpow(&x,key)
+
+_em(sig str,key *RsaKey,out []byte) bool:
+ if out.len!=key.nbytes: return false
+ if x=_sig_value(sig,key):
+  _write_be(&x,out,key.nbytes); true
+ else: false
+
+/// Verifies an X.509 `sha256WithRSAEncryption` certificate signature.
+verify_sha256_pkcs1(tbs,signature,spki str) bool:
+ if key=_public_key(spki): _verify_pkcs1_key(tbs,signature,&key)
+ else: false
+
+_verify_pkcs1_key(tbs,signature str,key *RsaKey) bool:
+ em byte[512]; if !_em(signature,key,em[..key.nbytes]): return false
+ if key.nbytes<62||em[0]!=0||em[1]!=1: return false
+ p=2; while p<key.nbytes&&em[p]==0xff: p+=1
+ if p<10||p>=key.nbytes||em[p]!=0: return false
+ p+=1; if key.nbytes-p!=51: return false
+ digest=crypto.sha256_bytes(tbs)
+ em[p..p+19] as str==_DI_SHA256&&crypto.ct_eq_str(em[p+19..p+51] as str,digest[..] as str)
+
+_mgf1(seed str,out []byte):
+ off=0; ctr=0
+ while off<out.len:
+  input byte[36]; for i..seed.len: if i<32: input[i]=seed[i]
+  input[32]=(ctr>>24) as byte; input[33]=(ctr>>16) as byte; input[34]=(ctr>>8) as byte; input[35]=ctr as byte
+  digest byte[32]; crypto.sha256_into(input[..],digest[..])
+  n=out.len-off; if n>32: n=32
+  for i..n: out[off+i]=digest[i]
+  off+=n; ctr+=1
+
+/// Verifies TLS `rsa_pss_rsae_sha256` with a 32-byte salt.
+verify_pss_sha256(spki,msg,signature str) bool:
+ if key=_public_key(spki): _verify_pss_key(msg,signature,&key)
+ else: false
+
+_verify_pss_key(msg,signature str,key *RsaKey) bool:
+ em byte[512]; if !_em(signature,key,em[..key.nbytes]): return false
+ em_bits=key.bits-1; em_len=(em_bits+7)>>3
+ if em_len<66||em_len>key.nbytes: return false
+ off=key.nbytes-em_len; db_len=em_len-33
+ for i..off: if em[i]!=0: return false
+ if em[off+em_len-1]!=0xbc: return false
+ unused=(8*em_len)-em_bits
+ if unused>0&&(em[off]>>(8-unused))!=0: return false
+ h=em[off+db_len..off+db_len+32]; db=em[off..off+db_len]
+ mask byte[480]; if db_len>mask.len: return false
+ _mgf1(h as str,mask[..db_len])
+ if unused>0: mask[0]&=(0xff>>unused)
+ for i..db_len: mask[i]^=db[i]
+ delimiter=db_len-33
+ for i..delimiter: if mask[i]!=0: return false
+ if mask[delimiter]!=1: return false
+ mhash=crypto.sha256_bytes(msg)
+ hash_input byte[72]; for i..32: hash_input[8+i]=mhash[i]
+ for i..32: hash_input[40+i]=mask[delimiter+1+i]
+ want byte[32]; crypto.sha256_into(hash_input[..],want[..])
+ crypto.ct_eq_str(want[..] as str,h as str)
+
+test "RSA PKCS1 certificate signature verification":
+ hx=str.buf_new()
+ hx.push("308203843082026ca00302010202143f0de8bfcbbcf4ddea59e2c718035f1b070b32ee300d06092a864886f70d01010b050030173115301306035504030c0c6578616d706c652e74657374301e170d3236313232343136313233305a170d3336313232313136313233305a30173115301306035504030c0c6578616d706c652e7465737430820122300d06092a864886f70d01010105000382010f003082010a02820101009fb7b66b8a2d1ae31eda5c405d91f7fc303d4539754db0d9edeb23427c04603dfa710b3f737263b17895a6407d2ff5ca7f4e955ded08eb36ce84d534b83cd26f58907d0c6cb8e105f2232b14ca17fdb437aa08644ce78c94fe1a82d5d73e25c3b8c2494ecca4abd9b12a33d0c0e295eb096093f059cf637cddeceb96691abcc4897beaf909b2dabc46ff455eb057ec971af0185e40127a8a2e0fb89becba389fbe870fd6074aa198738b575d265a7287ae6d89b4f3d446642e6e995c0c295affe435560f44fa001e3305675a9e36d7059a203ea016307f7ede109859ea1806b2bd2e18a7f71ccac534aa0ee6ef4b251a68e1e2eb6ae0d9d167c746beaa3e9cab0203010001a381c73081c4300c0603551d130101ff04023000300e0603551d0f0101ff0404030205a030130603551d25040c300a06082b0601050507030130700603551d110469306782107777772e6578616d706c652e74657374820e2a2e6578616d706c652e7465737487047f000001871020010db800000000000000000000000181156f70657261746f72406578616d706c652e74657374861468747470733a2f2f6578616d706c652e74657374301d0603551d0e04160414290c36e102a66947e88eb165583676505157b3cf300d06092a864886f70d01010b05000382010100222e690ca60675c14cbe747eb56492f9757593a567b1e6488b1fefb1cae21754a42ae62f4f86ee2d41853e53b5f5579efc5b8100761b5408368b67f2d12e907f4dba8afe64ee3d8487c57927d31bf500cda0a1f316ab80eabea495b7314039adab29788d3ee8746fb5e95768f97219b5fd49eeb1eb8ce99de582fd7a955b2d0432d4dfe1a0df203466a29dd4163ee3c170e0c499f6ad68dfc1db282390c6cda4b55c78685aa676c1034348ecf7e12226007769bc729b8bf620b2754664a142eb96dbded26b3229ea37de920cde8560ae513c71e56fdac60645a722a182fa3457ce1ef90299203b209bbf431a1d1dd49a2821a5983f216c8154f31d9a3eda85ef")
+ der=encoding.hex_decode(hx.as_str())?
+ if cert=_tls_x509.parse_cert(der.as_str()):
+  assert(verify_sha256_pkcs1(cert.tbs,cert.signature,cert.spki))
+  assert(!verify_sha256_pkcs1(cert.tbs,"\x00" as str,cert.spki))
+  at=str.find(cert.spki,"\x02\x82\x01\x01\x00") else fail badcert
+  bad=str.buf_new(); bad.push(cert.spki); bad[at+4]=0x80
+  assert(_public_key(bad.as_str())==none)
+ else: fail badcert
+
+
+test "RSA-PSS SHA-256 32-byte salt matches cryptography reference":
+ spki=encoding.hex_decode("30820122300d06092a864886f70d01010105000382010f003082010a0282010100b3b792ec8725a4ee3b060bfe37854e91f784e604f9ec7bef39ca8e3416cf6ca39eaacef6425c64e5736e072226af52e061a4eb437b04625c0d275403e3c7f9238835215e7829d8bcbb04e36d92c4b0dc531b1faff4af3d5380d895509133bd110d44ec36efa3066380e66af55baaac7fb7a5c8d7207aa5058d30191cdfb23d857b856df8fa99f33cf8bfc1b399b0a3762e1fb5ce23c1164bc067bbc05d4a0845159ff8ef765deed97eadc333f4f367b64b349123d29571f5ea0f1bb0b1afac79c9a5f2798a4aec0afa88366d6dd155de34ad754990dd1f195af807f40e00eb9e9c442de3639f75d0de84015ef223a20c4e59a1b27e02437411b39e27b4912d0d0203010001")?
+ sig=encoding.hex_decode("3af7aba0163496d80ba3d5c7762a3e0781c2bbdf541eefe5cda67d60e8ef9a238610c871b1223dd0a0f69355757d2863af9d9af7618a33a2e7d1cd068e7a843c281c5137138dd892390146082f98e68d9c08a172a7f29126519e1d31f21d8fb11d43a31198fdeb5dd8c46a23edee5f5108e98752dcf2f39391a64fd54605eefe7fa5c78fff5b201ebef83b5f44099f3c850dee88dddaa68ee6d4b3da855fe6d5076ff51963334780e820e576c3b4f88a4193ee0305e9deb3f165d6bddb8fc9718e63168a5888b162bb957860c3e82c5e3be1f8d2d47380ffed5702bd56ae86ee7a9b3a63e5f319abd1a96a9726fba00a1c2f147da38a248a79ec2c4c1e620303")?
+ msg="TLS 1.3 CertificateVerify PSS fixture"
+ assert(verify_pss_sha256(spki.as_str(),msg,sig.as_str()))
+ assert(!verify_pss_sha256(spki.as_str(),"TLS 1.3 CertificateVerify PSS fixture!",sig.as_str()))
+ sig[7]^=1
+ assert(!verify_pss_sha256(spki.as_str(),msg,sig.as_str()))
+
+test "RSA-PSS public recovery matches OpenSSL for a second key":
+ spki=encoding.hex_decode("30820122300d06092a864886f70d01010105000382010f003082010a0282010100eba5b78939607e223535a5f9278c33f9cd45e4120e294e254fd3128e978fc86ff9de2460d5edc3a80c55c483bb0944fe796e74d60d5ffcccdf998c1b7d4d49feddc46ceec4c16d91b4594208202e5f82bde40a7679b7ea54e26b8a3d50b67bc6ae82803fc3709da5ab4fa35ff41568c3affb16dddae589adbf070e4d374a6ec2de84d83bc990bba92eea6724a005eb50d3f9a76226332f91d0210421969f7826cabfdbe41266e754447a4308ddfd2468f4fdccb33c0f63e6d3585599574deff16e1eaad4fdeaac676776682a386bddccef8dd2c6d256e2aa042a09038e8f33087ee703371ea08e9163817021b581a3b21f925dcfdc7d9d015e777fe2abbd49790203010001")?
+ sig=encoding.hex_decode("4b84e4f3fe3206f6e860e03a251a2ecc496d584fc43ae9429961f44717c9651d408057a7d0f81ed455b65aac6374730f99ad37d198e3bb341eb28690ebd3d1e50e871dfee6aa2f025f9015b551abad6ca95f0f686bd0977e93b70ba6902426cc7711dca9dd389f9d42d57237bc9e3dc3b21fd201bbeccc2262836e5bc0c7e22083725b5c019ec27f3cba9991f1b3b689bb439c16fdf0e2400a8b4849f440f21885eb5d7bddac73b06e9272fadc53b5cb1176822576b329db3bd8a057fb7a20bfd36e5a959c3104a0eb0864f702bcd61f78f297550d21d7bb47fce4502e172a2dd1c56a203e6ee3d3aff1a7b442491dc005e6e1d58da287599e7f73f588d7aee1")?
+ em byte[256]; key=_public_key(spki.as_str())?; assert(_em(sig.as_str(),&key,em[..]))
+ want=encoding.hex_decode("07b80d9309f4fccd9023803064f121c044ada9baea74a8de116f9cfcb284d6749dd796e72a48c02730c272c118c670891e9e9775756f6b0930b0fb0c55a433efd86e1cdd2ef6cb5d74419e2ffacafb779a6c410488f22f3fc57065c97f031716b2ada4f33299bb5efc297c590cf6abcc0c9181524203475b046af11df835b8ba7650f928c472bcec38cf467188adffa87d07a9747d931dfe27da6bb6169e3dc90ca7ec74495b8eefa629637da8411ef6cd2a523b6d48c4d943e34ca7d492177a57b9a26599486e7cd707e0ba97522db2cce05aa271e8fefc292e5ceb622260d60ff0bc7b24c54a72c6c00e44c8f613f11d9fafcf1cf3c90dbfb810489a5fffbc")?
+ assert(em[..] as str==want.as_str())
+
+test "RSA-PSS rejects nonzero prefix for 2049-bit modulus":
+ spki=encoding.hex_decode("30820122300d06092a864886f70d01010105000382010f003082010a0282010101931bd7852ad77d77089318505223585b5b9a8d5e4461452554255011987892faecc85c9438412f9aad519c74e012f382c3aa9d3c5a130f41cd3c866ef04957a47ec1b5a26473791c09a6bdcfc25752c7203a87bbb68a93e6102d63c33cb3df8b740e744cfc59f31ff766e0a5ec9822e570f3bc339761eafd9ec5fed6175a19590a993d84d06a344c029aa72eebbcd5175fc29dd05cd768d6597ba1b198d22f7758bdbff589544638d56586e2ac7858f35442da7fa926abafbbeb965ff0aba8c097ea8c6ed414264bfb07f132104134d89eb543ca17076fa2f804bab20cd9ba08f9f164083dae7ca0bcdf361d0e0412fb866d2b2501399b7b1cd93e810778aeb90203010001")?
+ valid=encoding.hex_decode("0098010f6826785d90c785de4cc03491ac9320cc7a2f29b2c98da6856b187ac5dc99d2f5a3b814147a5125e7301cfaf4c418bd73284f8118b5fdaae996ceb3f106a5438f9b4f96211cafbb9f4b2feaecf293dce6fc940c84fe40cb4748dce1e83673bed920a3ac165a7ac143a320d6a20d0498dc2237cb4333a5c44efef58ce232b666991ae0356e289f3250d369f0eb79068aaf77476ae271c7422071ddd91698a82907c391351b298eb38baeb33e51172129f4b42d2c2102a72456cfea95717e3331ebb0546a46cceaa6d212f08d834e270d5cfee78f96a2e3f10c47bcaf58821af26698705fae506a2603c9039fc85be3d202af09fbe102cd0faa577f3aa945")?
+ bad=encoding.hex_decode("002fb6d68b8945b513ca7412ec94674ebe0f0698554fd4e7d52095e4c21130c8474e7153993a35675731052af8a59d81c414a0aad85ab68d356f19ff6d1fcdc8c2c134620e370d6b8e77e8e2d348cc2d3dffa3378cb0fba1666ba86dbb388940694c8eefca8d4ea9c302f35946c93dc118c31326b810b668d65a50fdbe270110c7accfe1fbdb6facb8455d17cae2703df76f0d7b0303894f49c7177d2008301c1dbb67d71449aef226c21071c073d4c068e86b4d47650f9e12b2fddcbed844cc8a5fbb9e803f6bbb0610aaa154e17c4686a17c1409c951aafb01c2422b1069c399c10a2d8c1f202c96c723040c14f4b64721708a83724b199a12dcca2dd6d640e1")?
+ msg="2049-bit RSA-PSS skipped-prefix regression"
+ assert(verify_pss_sha256(spki.as_str(),msg,valid.as_str()))
+ assert(!verify_pss_sha256(spki.as_str(),msg,bad.as_str()))

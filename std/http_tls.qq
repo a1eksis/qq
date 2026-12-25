@@ -1,0 +1,87 @@
+/// Sequential HTTPS requests with native TLS 1.3 and a bounded set of idle connections.
+
+import std/http
+import std/http: TlsDialErr
+import std/net
+import std/str
+import std/tls_net
+import std/url
+import std/vec
+
+const _CAP = 4
+const _IDLE_NS = 30_000_000_000
+
+struct _Link:
+ host str.Buf
+ port, used uint
+ stream tls_net.TlsStream
+
+_Link.close() uses io alloc:
+ stream.close(); host.close()
+
+_Link.shutdown(deadline uint) uses io alloc net:
+ stream.shutdown_deadline(deadline); host.close()
+
+/// An HTTPS client owns up to four idle connections and one CA path. Use one client per trust policy.
+struct Client:
+ _pool vec.Vec<_Link>
+ _ca str.Buf
+ _closed bool
+
+/// Uses system roots by default. Pass a PEM bundle or an OpenSSL CA directory to override them.
+client(bundle_path str="") Client uses alloc:
+ Client{_pool=vec.with_cap<_Link>(_CAP) _ca=str.buf_from(bundle_path)}
+
+/// Closes every pooled connection. A closed client rejects further requests.
+Client.close() uses io alloc:
+ _closed=true
+ _pool.close()
+ _ca.close()
+
+/// Returns the number of retained connections. The next lookup checks their age and socket status.
+Client.idle() uint: _pool.len
+
+Client._remove(i uint) uses io alloc:
+ link=_pool.swap_remove(i)
+ link.close()
+
+Client._connect(host str,port,deadline uint) uint!TlsDialErr uses io net alloc:
+ now=clock_ns(); oldest=0; i=0
+ while i<_pool.len:
+  if now-_pool[i].used>=_IDLE_NS { _remove(i); continue }
+  if _pool[i].port==port&&str.eq_ignore_ascii(_pool[i].host.as_str(),host):
+   if _pool[i].stream.idle(): return i
+   _remove(i); continue
+  if _pool[i].used<_pool[oldest].used: oldest=i
+  i++
+ stream=tls_net.dial_webpki_deadline(host,port,_ca.as_str(),deadline)?
+ entry=_Link{host=str.buf_from(host) =port =stream}
+ if _pool.len==_CAP { _pool.set(oldest,entry); return oldest }
+ _pool.push(entry)
+ _pool.len-1
+
+/// Sends one request. The URL supplies the Host field and HTTPS origin. Redirects and retries are left to the caller.
+/// Reuses a connection for the same host and port for up to 30 idle seconds. The least recently used entry is evicted first.
+Client.request(method,address str,headers str="",body str="",max_body uint=4_194_304,
+ timeout_ms int=http.DEFAULT_TLS_REQUEST_TIMEOUT_MS) http.Resp!badurl|TlsDialErr uses io net alloc:
+ if _closed: fail closed
+ u,raw=url.parse_target(address)?
+ if u.scheme!="https": fail badurl
+ if method=="CONNECT": fail badhttp
+ deadline=net.deadline_after(timeout_ms)?
+ path=str.buf_new()
+ if raw.len==0: raw="/"
+ elif raw[0]=='?':
+  path.push("/"); path.push(raw); raw=path.as_str()
+ i=_connect(u.host,u.port,deadline)?
+ failed=true
+ defer: if failed: _remove(i)
+ remaining=net.deadline_remaining(deadline)
+ if remaining==0: fail net
+ resp=http.send_tls_timeout(&_pool[i].stream,method,u.host,u.port,raw,headers,body,max_body,remaining,false,none,true)?
+ failed=false
+ if resp.should_keep_alive()&&!_pool[i].stream.peer_eof: _pool[i].used=clock_ns()
+ else:
+  last=_pool.swap_remove(i)
+  last.shutdown(deadline)
+ resp

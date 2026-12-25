@@ -1,5 +1,6 @@
 import std/gzip
 import std/gzip_enc as enc
+import std/_gzip_dynamic as dynamic
 import std/str
 
 // Balanced bytes avoid the dynamic shortcut while the repeated block prevents stored fallback.
@@ -32,8 +33,8 @@ _profile_input(n uint) str.Buf uses alloc:
  raw
 
 test "dynamic Huffman level profiles pass the independent decoder":
- skew=str.buf_with_cap(8192); x=0x9e3779b97f4a7c15
- for _..8192:
+ skew=str.buf_with_cap(2048); x=0x9e3779b97f4a7c15
+ for _..2048:
   x^=x<<13; x^=x>>7; x^=x<<17
   skew.push_byte(if x%10<8: 65 else: (66+(x%63)) as byte)
  raw=skew.as_str()
@@ -46,10 +47,55 @@ test "dynamic one-shot and streaming gzip both accept multi-block inputs":
  d=enc.deflate_str_level(blocks.as_str(),6); assert((d[0]&6)==4)
  ud=gzip.inflate_str(d.as_str(),blocks.len)?; assert(ud.as_str()==blocks.as_str())
  g=enc.compress_str_level(blocks.as_str(),6); ug=gzip.decompress_str(g.as_str(),blocks.len)?; assert(ug.as_str()==blocks.as_str())
- raw=str.repeat("qq-gzip-multi-block-0123456789\n",9000)
+ raw=str.repeat("qq-gzip-multi-block-0123456789\n",2200)
  one=enc.compress_str(raw.as_str()); u1=gzip.decompress_str(one.as_str(),raw.len)?; assert(u1.as_str()==raw.as_str())
  e=enc.encoder(); dst=str.buf_new(); e.write(raw.as_str()[..65535],&dst); e.write(raw.as_str()[65535..],&dst); e.finish(&dst)
  stream=gzip.decompress_str(dst.as_str(),raw.len)?; assert(stream.as_str()==raw.as_str())
+
+_stream_history_ok(level uint) bool!badgzip|baddeflate|bomb|crc uses alloc:
+ use raw=str.buf_with_cap(66000)
+ for i..66000: raw.push_byte(((i+(i/16384)*19)&255) as byte)
+ data=raw.as_str()
+ e=enc.encoder(level); one=str.buf_new(); pos=0
+ while pos<data.len:
+  end=pos+65535; if end>data.len: end=data.len
+  e.write(data[pos..end],&one); pos=end
+ e.finish(&one); plain=gzip.decompress_str(one.as_str(),data.len)?
+ if plain.as_str()!=data: return false
+ members=str.buf_new(); pos=0
+ while pos<data.len:
+  end=pos+65535; if end>data.len: end=data.len
+  part=enc.compress_str_level(data[pos..end],level); members.push(part.as_str()); pos=end
+ one.len<members.len
+
+test "streaming gzip retains history at level 1": assert(_stream_history_ok(1)?)
+test "streaming gzip retains history at level 6": assert(_stream_history_ok(6)?)
+test "streaming gzip retains history at level 9": assert(_stream_history_ok(9)?)
+
+_stream_size(raw str) uint uses alloc:
+ e=enc.encoder(6); out=str.buf_new(); e.write(raw[..65535],&out); e.write(raw[65535..],&out); e.finish(&out)
+ out.len
+
+test "streaming dynamic block hashes matches across the history boundary":
+ prefix=str.buf_with_cap(65535); x=0x9e3779b97f4a7c15
+ for _..65533: { x^=x<<13; x^=x>>7; x^=x<<17; prefix.push_byte((x&255) as byte) }
+ use tail=str.repeat("AB",300)
+ hit=str.buf_new(); hit.push(prefix.as_str()); hit.push("AB"); hit.push(tail.as_str())
+ miss=str.buf_new(); miss.push(prefix.as_str()); miss.push("XY"); miss.push(tail.as_str())
+ assert(_stream_size(hit.as_str())<_stream_size(miss.as_str()))
+
+test "dynamic RFC 1951 chunks and concatenated RFC 1952 members decode":
+ raw=str.repeat("dynamic-member-boundary-0123456789\n",3500)
+ deflated=dynamic.deflate_level(raw.as_str(),6)
+ assert((deflated[0]&7)==4)
+ plain=gzip.inflate_str(deflated.as_str(),raw.len)?
+ assert(plain.as_str()==raw.as_str())
+ split=raw.len/2
+ first=enc.compress_str_level(raw.as_str()[..split],6)
+ second=enc.compress_str_level(raw.as_str()[split..],6)
+ both=str.buf_new(); both.push(first.as_str()); both.push(second.as_str())
+ joined=gzip.decompress_str(both.as_str(),raw.len)?
+ assert(joined.as_str()==raw.as_str())
 
 _assert_level_profiles(data str)!baddeflate|bomb:
  use a=enc.deflate_str_level(data,1); use b=enc.deflate_str_level(data,6); use c=enc.deflate_str_level(data,9)
@@ -68,8 +114,26 @@ _high_entropy(data str) bool:
   if freq[b]>peak: peak=freq[b]
  distinct>200&&peak*128<data.len
 
-test "level profiles affect high-entropy fallback input":
- use data=_profile_input(65535); assert(_high_entropy(data.as_str())); _assert_level_profiles(data.as_str())?
+test "level profiles avoid dynamic coding for seeded high-entropy input":
+ data=str.buf_with_cap(8192); x=0x9e3779b97f4a7c15
+ for i..8192:
+  x^=x<<13; x^=x>>7; x^=x<<17; data.push_byte(x as byte)
+ assert(_high_entropy(data.as_str()))
+ for level in [1,6,9]:
+  encoded=enc.deflate_str_level(data.as_str(),level)
+  assert((encoded[0]&6)!=4)
+  decoded=gzip.inflate_str(encoded.as_str(),data.len)?
+  assert(decoded.as_str()==data.as_str())
 
 test "level profiles affect inputs above the fixed chunk size":
  use data=_profile_input(131070); _assert_level_profiles(data.as_str())?
+
+test "lazy match emits only one current-position chain link":
+ raw="AAABZ!AAAABZ012345678901234567890123456789"
+ use compressed=dynamic.deflate_level(raw,6); use decoded=gzip.inflate_str(compressed.as_str(),raw.len)?
+ assert(decoded.as_str()==raw&&compressed.len<35)
+
+test "lazy lookahead includes the current position for a longer overlap":
+ use data=str.buf_new(); data.push("AAAB!"); use tail=str.repeat("A",65530); data.push(tail.as_str())
+ use compressed=enc.compress_str_level(data.as_str(),6); use decoded=gzip.decompress_str(compressed.as_str(),data.len)?
+ assert(decoded.as_str()==data.as_str()&&compressed.len<261)

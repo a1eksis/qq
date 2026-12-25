@@ -1,0 +1,72 @@
+/// PEM certificate boundaries and bounded OpenSSL CA directories.
+
+import std/encoding
+import std/fs
+import std/path
+import std/str
+
+pkg const BEGIN_CERT="-----BEGIN CERTIFICATE-----"
+pkg const END_CERT="-----END CERTIFICATE-----"
+pkg const MAX_BUNDLE_BYTES=33_554_432
+const _MAX_CERTS=1024
+const _MAX_PEM_BYTES=2_097_152
+
+pkg struct Certs: _data str, _pos,_seen uint
+pkg certs(data str) Certs: Certs{_data=data}
+
+_decode(body str) ?str.Buf uses alloc:
+ if body.len==0||body.len>_MAX_PEM_BYTES: return none
+ text=str.buf_with_cap(body.len)
+ for c in body: if !str.is_space(c): text.push_byte(c)
+ if text.len==0: return none
+ encoding.b64_decode(text.as_str()) !bad_base64: return none
+
+// A new start line discards an unfinished block. Never match a marker inside a comment.
+pkg Certs.next() ?str.Buf uses alloc:
+ if _data.len>MAX_BUNDLE_BYTES: return none
+ start=0
+ while _pos<_data.len:
+  i=_pos
+  while _pos<_data.len&&_data[_pos]!='\r'&&_data[_pos]!='\n': _pos++
+  line=str.trim(_data[i.._pos])
+  if _pos<_data.len: _pos++
+  if line==BEGIN_CERT:
+   if _seen>=_MAX_CERTS: return none
+   _seen++; start=_pos
+  elif line==END_CERT&&start!=0:
+   if cert=_decode(_data[start..i]): return cert
+   start=0
+ none
+
+// OpenSSL rehash names one certificate per HASH.N file. HASH.rN entries hold CRLs.
+_indexed(name str) bool:
+ if name.len<10||name.len>13||name[8]!='.'||name.len>10&&name[9]=='0': return false
+ for i..8: if !str.is_hex(name[i]): return false
+ for i in 9..name.len: if !str.is_digit(name[i]): return false
+ true
+
+_directory(dir str) str.Buf!open|limit uses io alloc:
+ entries=fs.list_dir(dir) !io: fail open
+ bundle=str.buf_new(); seen=0
+ for name,_ in entries.iter():
+  if !_indexed(name): continue
+  seen++; if seen>_MAX_CERTS: fail limit
+  file=path.join(dir,name)
+  // Follow the hash links, skipping non-regular targets and dangling links.
+  n=fs.size(file.as_str()) !io { continue }
+  if n>_MAX_PEM_BYTES: continue
+  pem=fs.read_limit(file.as_str(),_MAX_PEM_BYTES) !_ { continue }
+  s=str.trim(pem.as_str())
+  if !str.starts_with(s,BEGIN_CERT)||!str.ends_with(s,END_CERT): continue
+  if str.find(s[BEGIN_CERT.len..],BEGIN_CERT)!=none: continue
+  if bundle.len+s.len+1>MAX_BUNDLE_BYTES: fail limit
+  bundle.push_line(s)
+ if bundle.len==0: fail open
+ bundle
+
+pkg read(file str) str.Buf!open|read|limit uses io alloc:
+ meta=fs.stat(file) !io: fail open
+ kind=meta.mode&0o170000
+ if kind==0o040000: return _directory(file)?
+ if kind!=0o100000: fail open
+ fs.read_limit(file,MAX_BUNDLE_BYTES)?

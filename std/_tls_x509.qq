@@ -1,0 +1,499 @@
+/// Bounds-checked X.509 v3 DER parsing and RFC 9525 SAN hostname matching.
+
+import std/str; import std/time; import std/_tls_der; import std/_tls_name; import std/testing
+
+const _MAX_CERT_BYTES = 1_048_576
+/// Maximum number of certificates accepted in one parsed chain.
+const MAX_CHAIN_DEPTH = 16
+const _OID_BASIC = "\x55\x1d\x13"
+const _OID_KU = "\x55\x1d\x0f"
+const _OID_EKU = "\x55\x1d\x25"
+const _OID_SAN = "\x55\x1d\x11"
+const _OID_NAME_CONSTRAINTS = "\x55\x1d\x1e"
+const _OID_TLS_FEATURE = "\x2b\x06\x01\x05\x05\x07\x01\x18"
+const _OID_SERVER_AUTH = "\x2b\x06\x01\x05\x05\x07\x03\x01"
+
+_need_tlv(s str,pos,limit uint) _tls_der.Tlv!bad_der:
+ if t=_tls_der.read_tlv(s,pos,limit): return t
+ fail bad_der
+
+/// Parsed certificate fields remain borrowed views into the input DER string.
+struct Certificate:
+ der str
+ tbs str
+ signature_alg str
+ signature str
+ issuer str
+ subject str
+ spki str
+ not_before, not_after int
+ has_basic_constraints, basic_critical, is_ca bool
+ path_len int
+ has_key_usage, digital_signature, key_cert_sign bool
+ has_eku, server_auth bool
+ has_san, san_critical bool
+ san str
+
+_digits(s str,start,n uint) ?uint:
+ if start>s.len||n>s.len-start: return none
+ v=0
+ for i..n:
+  c=s[start+i]; if c<'0'||c>'9': return none
+  v=v*10+((c-'0') as uint)
+ v
+
+_parse_time(s str,t _tls_der.Tlv) ?int:
+ if t.tag!=23&&t.tag!=24: return none
+ v=s[t.head..t.end]
+ year uint; off uint
+ if t.tag==23:
+  if v.len!=13||v[12]!='Z': return none
+  yy=_digits(v,0,2)?; year=if yy>=50: 1900+yy else: 2000+yy; off=2
+ else:
+  if v.len!=15||v[14]!='Z': return none
+  year=_digits(v,0,4)?; off=4
+  if year<2050: return none
+ if year==0: return none
+ month=_digits(v,off,2)?; day=_digits(v,off+2,2)?
+ hour=_digits(v,off+4,2)?; minute=_digits(v,off+6,2)?; second=_digits(v,off+8,2)?
+ dt=time.DateTime{year=year as int month=month day=day hour=hour min=minute sec=second off_sec=0}
+ if !dt.is_valid(): return none
+ dt.to_unix_sec() !badtime: return none
+
+_algorithm(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0x30: return false
+ a=_need_tlv(s,t.head,t.end) !bad_der: return false
+ if !_tls_der.valid_oid(s,a): return false
+ p=a.end
+ if p<t.end:
+  q=_need_tlv(s,p,t.end) !bad_der: return false
+  p=q.end
+ p==t.end
+
+_name(s str,t _tls_der.Tlv,allow_empty bool) bool:
+ _tls_name.valid_name_parsed(s,t,allow_empty)
+
+_valid_dns(s str,wild bool) bool:
+ if s.len>0&&s[s.len-1]=='.': s=s[..s.len-1]
+ if s.len==0: return false
+ start=0
+ if wild&&s.len>2&&s[0]=='*'&&s[1]=='.': start=2
+ if start==0&&s[0]=='*'||start==2&&str.index_of_byte(s[2..],'.')==none: return false
+ if s.len<=start||s.len>253: return false
+ label=start; i=start
+ while i<=s.len:
+  if i==s.len||s[i]=='.':
+   n=i-label
+   if n==0||n>63||s[label]=='-'||s[i-1]=='-': return false
+   label=i+1
+  else:
+   c=s[i]
+   if !('a'<=c&&c<='z')&&!('A'<=c&&c<='Z')&&!('0'<=c&&c<='9')&&c!='-': return false
+  i++
+ true
+
+_implicit_bits(s str,t _tls_der.Tlv) bool:
+ if t.head==t.end: return false
+ unused=s[t.head]
+ if unused>7: return false
+ if t.end-t.head==1: return unused==0
+ unused==0||(s[t.end-1]&((1<<unused)-1))==0
+
+_general_name(s str,n _tls_der.Tlv) bool:
+ if n.tag==0x82:
+  v=s[n.head..n.end]
+  if !_valid_dns(v,true): return false
+  for c in v: if c>127: return false
+  return true
+ if n.tag==0x87: return n.end-n.head==4||n.end-n.head==16
+ if n.tag==0x81||n.tag==0x86:
+  if n.head==n.end: return false
+  for i in n.head..n.end: if s[i]<0x21||s[i]>0x7e: return false
+  return true
+ if n.tag==0xa0:
+  if o=_tls_der.read_tlv(s,n.head,n.end):
+   if !_tls_der.valid_oid(s,o): return false
+   if v=_tls_der.read_tlv(s,o.end,n.end):
+    if v.tag!=0xa0||v.end!=n.end: return false
+    if any=_tls_der.read_tlv(s,v.head,v.end): return any.end==v.end&&_tls_der.valid_tree(s,any)
+  false
+ if n.tag==0xa4:
+  if name=_tls_der.read_tlv(s,n.head,n.end): return name.tag==0x30&&name.end==n.end&&_name(s,name,true)
+  false
+ if n.tag==0xa3||n.tag==0xa5: return _tls_der.valid_tree(s,n)
+ if n.tag==0x88: return _tls_der.valid_oid_contents(s,n.head,n.end)
+ false
+
+_san(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0x30||t.head==t.end: return false
+ p=t.head; count=0
+ while p<t.end:
+  n=_need_tlv(s,p,t.end) !bad_der: return false
+  if !_general_name(s,n): return false
+  count++; if count>128: return false
+  p=n.end
+ count>0
+
+_basic(s str,t _tls_der.Tlv) ?(bool,int):
+ if t.tag!=0x30: return none
+ p=t.head; ca=false; path=-1
+ if p<t.end&&s[p]==1:
+  b=_tls_der.read_tlv(s,p,t.end)?
+  if b.end-b.head!=1||s[b.head]!=0xff: return none
+  ca=true; p=b.end
+ if p<t.end:
+  n=_tls_der.read_tlv(s,p,t.end)?; path=_tls_der.positive_small(s,n,0x7fff_ffff_ffff_ffff)? as int; p=n.end
+ if p!=t.end||path>=0&&!ca: return none
+ (ca,path)
+
+_key_usage(s str,t _tls_der.Tlv) ?(bool,bool):
+ if !_tls_der.valid_bits(s,t)||t.end-t.head<2||t.end-t.head>3: return none
+ data=t.end-t.head-1
+ unused=s[t.head]
+ first=s[t.head+1]
+ if (first&1)!=0&&(first&8)==0: return none
+ if data>1&&((s[t.head+2]&0x7f)!=0||(first&8)==0): return none
+ // A DER named bit list ends at its last set bit. KeyUsage must assert at least one bit.
+ if (s[t.end-1]&(1<<unused))==0: return none
+ digital=(first&0x80)!=0
+ cert=(first&0x04)!=0
+ (digital,cert)
+
+_eku(s str,t _tls_der.Tlv) ?bool:
+ if t.tag!=0x30||t.head==t.end: return none
+ p=t.head; server=false; count=0; seen str[32]
+ while p<t.end:
+  o=_tls_der.read_tlv(s,p,t.end)?
+  if !_tls_der.valid_oid(s,o)||count>=32: return none
+  raw=s[o.head..o.end]
+  for i..count: if seen[i]==raw: return none
+  seen[count]=raw; count++; if raw==_OID_SERVER_AUTH: server=true
+  p=o.end
+ server
+
+_extensions(s str,t _tls_der.Tlv,c *Certificate) bool:
+ if t.tag!=0xa3: return false
+ seq=_need_tlv(s,t.head,t.end) !bad_der: return false
+ if seq.tag!=0x30||seq.end!=t.end: return false
+ p=seq.head; count=0; seen str[64]
+ while p<seq.end:
+  e=_need_tlv(s,p,seq.end) !bad_der: return false
+  if e.tag!=0x30||count>=64: return false
+  o=_need_tlv(s,e.head,e.end) !bad_der: return false
+  if !_tls_der.valid_oid(s,o): return false
+  raw=s[o.head..o.end]
+  for i..count: if seen[i]==raw: return false
+  seen[count]=raw; count++
+  q=o.end; critical=false
+  if q<e.end&&s[q]==1:
+   b=_need_tlv(s,q,e.end) !bad_der: return false
+   if b.end-b.head!=1||s[b.head]!=0xff: return false
+   critical=true; q=b.end
+  val=_need_tlv(s,q,e.end) !bad_der: return false
+  if val.tag!=4||val.end!=e.end: return false
+  inner=s[val.head..val.end]
+  if raw==_OID_BASIC:
+   it=_need_tlv(inner,0,inner.len) !bad_der: return false
+   if it.end!=inner.len: return false
+   if x=_basic(inner,it):
+    c.has_basic_constraints=true; c.basic_critical=critical; c.is_ca=x.0; c.path_len=x.1
+   else: return false
+  elif raw==_OID_KU:
+   it=_need_tlv(inner,0,inner.len) !bad_der: return false
+   if it.end!=inner.len: return false
+   if x=_key_usage(inner,it):
+    c.has_key_usage=true; c.digital_signature=x.0; c.key_cert_sign=x.1
+   else: return false
+  elif raw==_OID_EKU:
+   it=_need_tlv(inner,0,inner.len) !bad_der: return false
+   if it.end!=inner.len: return false
+   if server=_eku(inner,it):
+    c.has_eku=true; c.server_auth=server
+   else: return false
+  elif raw==_OID_SAN:
+   san=_need_tlv(inner,0,inner.len) !bad_der: return false
+   if san.end!=inner.len||!_san(inner,san): return false
+   c.has_san=true; c.san_critical=critical; c.san=inner
+  elif raw==_OID_NAME_CONSTRAINTS||raw==_OID_TLS_FEATURE: return false
+  elif critical: return false
+  p=e.end
+ count>0
+
+/// Parses one complete DER-encoded X.509 v3 certificate or returns `none`.
+/// Unknown critical extensions, unsupported policy extensions, duplicate extensions and noncanonical DER are rejected.
+parse_cert(der str) ?Certificate:
+ if der.len==0||der.len>_MAX_CERT_BYTES: return none
+ root=_tls_der.read_tlv(der,0,der.len)?
+ if root.tag!=0x30||root.end!=der.len||!_tls_der.valid_tree(der,root): return none
+ t=_tls_der.read_tlv(der,root.head,root.end)?
+ if t.tag!=0x30: return none
+ outer_alg=_tls_der.read_tlv(der,t.end,root.end)?
+ if !_algorithm(der,outer_alg): return none
+ sig=_tls_der.read_tlv(der,outer_alg.end,root.end)?
+ if sig.tag!=3||sig.end!=root.end||sig.head+1>=sig.end||der[sig.head]!=0: return none
+ c=Certificate{der=der tbs=der[root.head..t.end] signature_alg=der[t.end..outer_alg.end] signature=der[sig.head+1..sig.end] path_len=-1 server_auth=true}
+ p=t.head; version=_tls_der.read_tlv(der,p,t.end)?
+ if version.tag!=0xa0: return none
+ v=_tls_der.read_tlv(der,version.head,version.end)?
+ if _tls_der.positive_small(der,v,2)?!=2||v.end!=version.end: return none
+ p=version.end; serial=_tls_der.read_tlv(der,p,t.end)?
+ if serial.tag!=2||serial.head==serial.end||serial.end-serial.head>21||(der[serial.head]&128)!=0: return none
+ if serial.end-serial.head==21&&der[serial.head]!=0: return none
+ nonzero=false; for i in serial.head..serial.end: if der[i]!=0: nonzero=true
+ if !nonzero: return none
+ p=serial.end; alg_start=p; alg=_tls_der.read_tlv(der,p,t.end)?
+ if !_algorithm(der,alg)||der[alg_start..alg.end]!=c.signature_alg: return none
+ p=alg.end; issuer_start=p; issuer=_tls_der.read_tlv(der,p,t.end)?
+ if !_name(der,issuer,false): return none
+ c.issuer=der[issuer_start..issuer.end]; p=issuer.end
+ validity=_tls_der.read_tlv(der,p,t.end)?
+ if validity.tag!=0x30: return none
+ nb=_tls_der.read_tlv(der,validity.head,validity.end)?; na=_tls_der.read_tlv(der,nb.end,validity.end)?
+ if na.end!=validity.end: return none
+ c.not_before=_parse_time(der,nb)?; c.not_after=_parse_time(der,na)?
+ if c.not_before>c.not_after: return none
+ p=validity.end; subject_start=p; subject=_tls_der.read_tlv(der,p,t.end)?
+ if !_name(der,subject,true): return none
+ c.subject=der[subject_start..subject.end]; p=subject.end
+ spki_start=p; spki=_tls_der.read_tlv(der,p,t.end)?
+ if spki.tag!=0x30: return none
+ a=_tls_der.read_tlv(der,spki.head,spki.end)?; bits=_tls_der.read_tlv(der,a.end,spki.end)?
+ if !_algorithm(der,a)||!_tls_der.valid_bits(der,bits)||bits.head+1>=bits.end||bits.end!=spki.end: return none
+ c.spki=der[spki_start..spki.end]; p=spki.end; opt_rank=0
+ while p<t.end:
+  x=_tls_der.read_tlv(der,p,t.end)?
+  rank=if x.tag==0x81: 1 elif x.tag==0x82: 2 elif x.tag==0xa3: 3 else: 0
+  if rank==0||rank<=opt_rank: return none
+  opt_rank=rank
+  if x.tag==0xa3:
+   if !_extensions(der,x,&c): return none
+  elif !_implicit_bits(der,x): return none
+  p=x.end
+ if p!=t.end: return none
+ if subject.end==subject.head&&!c.san_critical: return none
+ if c.key_cert_sign&&!c.is_ca: return none
+ if c.is_ca&&(!c.basic_critical||(c.has_key_usage&&!c.key_cert_sign)): return none
+ c
+
+/// Parses up to 16 leaf-first certificates independently. The caller still checks chain links.
+parse_chain(items []str,out []Certificate) bool:
+ if items.len==0||items.len>MAX_CHAIN_DEPTH||out.len!=items.len: return false
+ for i..items.len:
+  if c=parse_cert(items[i]): out[i]=c
+  else: return false
+ true
+
+/// Tests whether `now_sec` is inclusively inside the certificate validity interval.
+Certificate.valid_at(now_sec int) bool: now_sec>=not_before&&now_sec<=not_after
+
+_dns_match(pattern,host str) bool:
+ if pattern.len>0&&pattern[pattern.len-1]=='.': pattern=pattern[..pattern.len-1]
+ if !_valid_dns(host,false): return false
+ if pattern.len>2&&pattern[0]=='*'&&pattern[1]=='.':
+  suffix=pattern[1..]
+  if host.len<=suffix.len||!str.eq_ignore_ascii(host[host.len-suffix.len..],suffix): return false
+  prefix=host[..host.len-suffix.len]
+  return prefix.len>0&&str.index_of_byte(prefix,'.')==none&&str.index_of_byte(prefix,':')==none
+ str.eq_ignore_ascii(pattern,host)
+
+/// Matches a DNS host against DNS SAN entries. Wildcards cover exactly one leftmost label.
+Certificate.matches_dns(host str) bool:
+ if !has_san||host.len==0: return false
+ h=if host[host.len-1]=='.': host[..host.len-1] else: host
+ if !_valid_dns(h,false): return false
+ seq=_need_tlv(san,0,san.len) !bad_der: return false
+ p=seq.head
+ while p<seq.end:
+  n=_need_tlv(san,p,seq.end) !bad_der: return false
+  if n.tag==0x82&&_dns_match(san[n.head..n.end],h): return true
+  p=n.end
+ false
+
+_ipv4(host str,out *byte[16]) bool:
+ if host.len==0||host[host.len-1]=='.': return false
+ p=0; count=0
+ while p<host.len:
+  if count>=4: return false
+  start=p; value=0
+  while p<host.len&&host[p]!='.':
+   c=host[p]
+   if c<'0'||c>'9'||p-start>=3: return false
+   if p>start&&host[start]=='0': return false
+   value=value*10+((c-'0') as uint); if value>255: return false
+   p++
+  if p==start: return false
+  (*out)[count]=value as byte; count++
+  if p<host.len: p++
+ count==4
+
+_hex_group(host str,start,end uint) ?uint:
+ if start==end||end-start>4: return none
+ value=0
+ for i in start..end:
+  c=host[i]; d uint
+  if '0'<=c&&c<='9': d=(c-'0') as uint
+  elif 'a'<=c&&c<='f': d=(c-'a'+10) as uint
+  elif 'A'<=c&&c<='F': d=(c-'A'+10) as uint
+  else: return none
+  value=(value<<4)|d
+ value
+
+_ipv6_side(host str,start,end uint,out *byte[16],at *uint,allow_v4 bool) bool:
+ if start==end: return true
+ p=start
+ while p<end:
+  q=p; while q<end&&host[q]!=':': q++
+  dot=false; for i in p..q: if host[i]=='.': dot=true
+  if dot:
+   if !allow_v4||q!=end||*at>12: return false
+   ip byte[16]; if !_ipv4(host[p..q],&ip): return false
+   (*out)[*at]=ip[0]; (*out)[*at+1]=ip[1]; (*out)[*at+2]=ip[2]; (*out)[*at+3]=ip[3]; *at+=4
+  else:
+   if g=_hex_group(host,p,q):
+    if *at>14: return false
+    (*out)[*at]=(g>>8) as byte; (*out)[*at+1]=g as byte; *at+=2
+   else: return false
+  p=q+1
+ if end>start&&host[end-1]==':': return false
+ true
+
+_ipv6(host str,out *byte[16]) bool:
+ if host.len<2: return false
+ split=none; i=0
+ while i+1<host.len:
+  if host[i]==':'&&host[i+1]==':':
+   if split!=none: return false
+   split=i; i++
+  i++
+ left byte[16]; right byte[16]; ln=0; rn=0
+ if split==none:
+  if host[0]==':'||host[host.len-1]==':': return false
+  if !_ipv6_side(host,0,host.len,&left,&ln,true)||ln!=16: return false
+  for j..16: (*out)[j]=left[j]
+  return true
+ if s=split:
+  return _ipv6_parts(host,s,out)
+ false
+
+_ipv6_parts(host str,s uint,out *byte[16]) bool:
+ left byte[16]; right byte[16]; ln=0; rn=0
+ if s>0&&host[s-1]==':': return false
+ if s+2<host.len&&host[s+2]==':': return false
+ if !_ipv6_side(host,0,s,&left,&ln,false)||!_ipv6_side(host,s+2,host.len,&right,&rn,true): return false
+ if ln+rn>=16: return false
+ for j..ln: (*out)[j]=left[j]
+ for j..rn: (*out)[16-rn+j]=right[j]
+ true
+
+/// Matches a literal IPv4 or IPv6 host against an iPAddress SAN entry.
+is_ip_host(host str) bool:
+ ip byte[16]
+ if str.index_of_byte(host,':')!=none: return _ipv6(host,&ip)
+ _ipv4(host,&ip)
+
+Certificate.matches_ip(host str) bool:
+ if !has_san||host.len==0: return false
+ ip byte[16]; n uint
+ if str.index_of_byte(host,':')!=none { if !_ipv6(host,&ip): return false; n=16 }
+ else { if !_ipv4(host,&ip): return false; n=4 }
+ seq=_need_tlv(san,0,san.len) !bad_der: return false
+ p=seq.head
+ while p<seq.end:
+  x=_need_tlv(san,p,seq.end) !bad_der: return false
+  if x.tag==0x87&&x.end-x.head==n:
+   same=true; for i..n: if san[x.head+i]!=ip[i]: same=false
+   if same: return true
+  p=x.end
+ false
+
+/// Selects IP SAN matching for literal addresses and DNS SAN matching for names.
+Certificate.matches(host str) bool:
+ if str.index_of_byte(host,':')!=none: return matches_ip(host)
+ ip byte[16]
+ if _ipv4(host,&ip): return matches_ip(host)
+ matches_dns(host)
+
+import std/encoding
+const _TEST_CERT_HEX_0 = "308203843082026ca00302010202143f0de8bfcbbcf4ddea59e2c718035f1b070b32ee300d06092a864886f70d01010b050030173115301306035504030c0c6578616d706c652e74657374301e170d3236313232343136313233"
+const _TEST_CERT_HEX_1 = "305a170d3336313232313136313233305a30173115301306035504030c0c6578616d706c652e7465737430820122300d06092a864886f70d01010105000382010f003082010a02820101009fb7b66b8a2d1ae31eda5c405d91f7"
+const _TEST_CERT_HEX_2 = "fc303d4539754db0d9edeb23427c04603dfa710b3f737263b17895a6407d2ff5ca7f4e955ded08eb36ce84d534b83cd26f58907d0c6cb8e105f2232b14ca17fdb437aa08644ce78c94fe1a82d5d73e25c3b8c2494ecca4abd9b1"
+const _TEST_CERT_HEX_3 = "2a33d0c0e295eb096093f059cf637cddeceb96691abcc4897beaf909b2dabc46ff455eb057ec971af0185e40127a8a2e0fb89becba389fbe870fd6074aa198738b575d265a7287ae6d89b4f3d446642e6e995c0c295affe43556"
+const _TEST_CERT_HEX_4 = "0f44fa001e3305675a9e36d7059a203ea016307f7ede109859ea1806b2bd2e18a7f71ccac534aa0ee6ef4b251a68e1e2eb6ae0d9d167c746beaa3e9cab0203010001a381c73081c4300c0603551d130101ff04023000300e0603"
+const _TEST_CERT_HEX_5 = "551d0f0101ff0404030205a030130603551d25040c300a06082b0601050507030130700603551d110469306782107777772e6578616d706c652e74657374820e2a2e6578616d706c652e7465737487047f000001871020010db8"
+const _TEST_CERT_HEX_6 = "00000000000000000000000181156f70657261746f72406578616d706c652e74657374861468747470733a2f2f6578616d706c652e74657374301d0603551d0e04160414290c36e102a66947e88eb165583676505157b3cf300d"
+const _TEST_CERT_HEX_7 = "06092a864886f70d01010b05000382010100222e690ca60675c14cbe747eb56492f9757593a567b1e6488b1fefb1cae21754a42ae62f4f86ee2d41853e53b5f5579efc5b8100761b5408368b67f2d12e907f4dba8afe64ee3d84"
+const _TEST_CERT_HEX_8 = "87c57927d31bf500cda0a1f316ab80eabea495b7314039adab29788d3ee8746fb5e95768f97219b5fd49eeb1eb8ce99de582fd7a955b2d0432d4dfe1a0df203466a29dd4163ee3c170e0c499f6ad68dfc1db282390c6cda4b55c"
+const _TEST_CERT_HEX_9 = "78685aa676c1034348ecf7e12226007769bc729b8bf620b2754664a142eb96dbded26b3229ea37de920cde8560ae513c71e56fdac60645a722a182fa3457ce1ef90299203b209bbf431a1d1dd49a2821a5983f216c8154f31d9a"
+const _TEST_CERT_HEX_10 = "3eda85ef"
+const _TEST_EMPTY_SUBJECT = "308201063081b9a003020102021479647b0f6d0ac1db509202d20c2850f02ac007ac300506032b65703000301e170d3236313232343137303732335a170d3236313232363137303732335a3000302a300506032b65700321003fd761881dd77365c7bcce807bfd48806343ff793c41d6cbff939a7e1d9f7a3ea3453043300c0603551d130101ff0402300030140603551d11040d300b82096c6f63616c686f7374301d0603551d0e04160414935216b82a725b0204f91465a876bbd54390491d300506032b6570034100b289d30cd70247859736d6bab274ec9e2ea18d7121d56e7567309f08886c60be6568f3d4850461c3335fe886c7ed3399b4be13c0705bf71650908889ae0b6e06"
+const _TEST_MUST_STAPLE = "308203833082026ba0030201020214142a6f479b1e8be3b9688e610399005d31b355bf300d06092a864886f70d01010b050030233121301f06035504030c186d7573742d737461706c652e6578616d706c652e74657374301e170d3236313232353030303534335a170d3236313232383030303534335a30233121301f06035504030c186d7573742d737461706c652e6578616d706c652e7465737430820122300d06092a864886f70d01010105000382010f003082010a0282010100928cfcbd3f3af94f339a61bc9dfa2a8f14b633ad775428cbad85ba8db07da898aa32197808763ac78a860f9cbafa74b66ec6d9fd34c2e6046b052b48417b2cc0c52b61d9f4a1f2bf72cc8b47918ed069a818987143743a200bf842d25fdd8ad519435db6526f49305495fb60b650ef3624f8b6a2a762be10d8f2c33300d67ab1035fff5ff07d135a05ef4f525bfb66377feebbd425b17c2ab0e7525b8e2e7cc33ea320a0fcc14f8291e86b56447a016d9efca350f4a629fa5031ff955e1efab5445229925ad43a2ec6be19333cd31b942bcee74f46d882f500b25adf29f6a3c89a94ba6f0005f346d3128e2b79abd4bb44c91c7d8bc828c9ee0b626af86fc34b0203010001a381ae3081ab301d0603551d0e041604145f86653855aad8c3867714ae9a8cf80219809c66301f0603551d230418301680145f86653855aad8c3867714ae9a8cf80219809c66300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130230603551d11041c301a82186d7573742d737461706c652e6578616d706c652e74657374301106082b0601050507011804053003020105300d06092a864886f70d01010b050003820101000527491e25922b5b6201d4a9cb2ac8ef82129499f3a47af7b065223f3221ea7b02b28d293d7cbca793c97115859fe1fb72f88ef0aa61a35563783cce2b8243fd06e85fb81e3be23c191ca573465aba1ef99d83ad2006c38cba8a4280c0374b98ea314ec45acae81297528d9313eab80109dd0b69de2546dd5129b046f620734c4f908684a1450a3dc1db9bd0c55be9b6353a72401d5cf2be9ca24724b9cb8cec706b97b3f28e272c38509d238ecc544ad130cfae3beb3358406fca41bceb3da4acec40ff4c3fe71cf703b269a4e98162b12a5069280913ddd3cbbc9e1ff2ffc53faad235fdf64b6d989983524b3118daca66d8548d6c22dd146ccf8ac4a6eb9a"
+test "X.509 v3 parsing, SAN matching, and chain bounds":
+ hx=str.buf_new()
+ hx.push(_TEST_CERT_HEX_0)
+ hx.push(_TEST_CERT_HEX_1)
+ hx.push(_TEST_CERT_HEX_2)
+ hx.push(_TEST_CERT_HEX_3)
+ hx.push(_TEST_CERT_HEX_4)
+ hx.push(_TEST_CERT_HEX_5)
+ hx.push(_TEST_CERT_HEX_6)
+ hx.push(_TEST_CERT_HEX_7)
+ hx.push(_TEST_CERT_HEX_8)
+ hx.push(_TEST_CERT_HEX_9)
+ hx.push(_TEST_CERT_HEX_10)
+ der=encoding.hex_decode(hx.as_str())?
+ raw=der.as_str(); empty=encoding.hex_decode(_TEST_EMPTY_SUBJECT)?
+ ku="\x03\x02\x05\xa0"
+ for invalid in ["\x03\x02\x00\xa0","\x03\x02\x05\x00","\x03\x02\x02\xa4"]:
+  altered=str.replace_all(raw,ku,invalid)
+  testing.ok(parse_cert(altered.as_str())==none,"KeyUsage needs a minimal nonempty bit list and keyCertSign requires a CA")
+
+ testing.ok(parse_cert(empty.as_str())==none,"empty subject requires critical SAN")
+ root=_tls_der.read_tlv(raw,0,raw.len)?
+ testing.ok(_tls_der.valid_tree(raw,root),"complete certificate DER tree validates")
+ if cert=parse_cert(raw):
+  testing.ok(cert.tbs[0]==0x30&&cert.signature_alg[0]==0x30&&cert.signature.len==256&&cert.spki[0]==0x30,"certificate slices retain DER TLVs")
+  testing.ok(cert.has_basic_constraints&&!cert.is_ca&&cert.has_key_usage&&cert.digital_signature&&cert.has_eku&&cert.server_auth,"leaf constraints, key usage, and EKU parse")
+  testing.ok(cert.matches("www.example.test")&&cert.matches("API.EXAMPLE.TEST.")&&cert.matches("127.0.0.1")&&!cert.matches("127.0.0.1.")&&cert.matches("2001:db8::1")&&cert.matches("2001:0db8:0:0:0:0:0:1")&&is_ip_host("127.0.0.1")&&!is_ip_host("127.0.0.1.")&&is_ip_host("2001:db8::1")&&!is_ip_host("example.test")&&cert.matches("api.example.test")&&!cert.matches("a.b.example.test")&&!cert.matches("example.invalid")&&!_valid_dns("*.com",true)&&!_valid_dns("*.com.",true),"DNS, IP, and wildcard SAN matching")
+  testing.ok(!cert.matches("evilexample.test")&&!cert.matches(".example.test")&&!cert.matches("127.0.0.2")&&!cert.matches("010.0.0.1")&&!cert.matches("2001:db8::2"),"DNS suffix boundary and invalid IP literals")
+  testing.ok(cert.valid_at(cert.not_before)&&cert.valid_at(cert.not_after)&&!cert.valid_at(cert.not_before-1),"inclusive certificate validity bounds")
+  bad=str.buf_new(); bad.push(raw); bad.push("x")
+  testing.ok(parse_cert(raw[..raw.len-1])==none&&parse_cert(bad.as_str())==none,"truncated and trailing certificate bytes reject")
+  unknown_critical=str.replace_all(raw,"\x55\x1d\x13","\x55\x1d\x7f")
+  testing.ok(parse_cert(unknown_critical.as_str())==none,"unknown critical extension rejects")
+  unknown_optional=str.replace_all(raw,"\x55\x1d\x25","\x55\x1d\x7e")
+  if u=parse_cert(unknown_optional.as_str()): testing.ok(!u.has_eku,"unknown optional extension is skipped")
+  else: testing.ok(false,"unknown optional extension is skipped")
+  noncanon=str.replace_all(raw,"\x82\x03","\x83\x03")
+  testing.ok(parse_cert(noncanon.as_str())==none,"non-canonical length rejects")
+  chain str[2]=[raw,raw]; parsed Certificate[2]
+  testing.ok(parse_chain(chain[..],parsed[..])&&parsed[0].issuer==cert.issuer,"bounded chain parser preserves leaf-first entries")
+  deep=str.buf_new(); deep.push("\x05\x00")
+  for _..25 { outer=str.buf_new(); outer.push_byte(0x30); outer.push_byte(deep.len as byte); outer.push(deep.as_str()); deep=outer }
+  root=_tls_der.read_tlv(deep.as_str(),0,deep.len)?
+  testing.ok(!_tls_der.valid_tree(deep.as_str(),root),"DER nesting cap")
+  wide=str.buf_new(); wide.push_byte(0x30); wide.push_byte(0x82); wide.push_byte(0x20); wide.push_byte(0x00)
+  for _..4096 { wide.push("\x05\x00") }
+  root=_tls_der.read_tlv(wide.as_str(),0,wide.len)?
+  testing.ok(!_tls_der.valid_tree(wide.as_str(),root),"DER node cap")
+  many str[17]; parsed_many Certificate[17]
+  for i..17: many[i]=raw
+  testing.ok(!parse_chain(many[..],parsed_many[..]),"certificate chain cap")
+  testing.ok(!_general_name("\x81\x00",_tls_der.read_tlv("\x81\x00",0,2)?)&&!_general_name("\x86\x00",_tls_der.read_tlv("\x86\x00",0,2)?),"empty email and URI SAN names reject")
+ else: testing.ok(false,"OpenSSL-generated X.509 fixture parses")
+test "X.509 canonical time tags enforce the 2050 boundary":
+ utc=_tls_der.read_tlv("\x17\x0d491231235959Z",0,15)?
+ gen_2049=_tls_der.read_tlv("\x18\x0f20491231235959Z",0,17)?
+ gen_2050=_tls_der.read_tlv("\x18\x0f20500101000000Z",0,17)?
+ testing.ok(_parse_time("\x17\x0d491231235959Z",utc)!=none,"2049 UTCTime accepted")
+ testing.ok(_parse_time("\x18\x0f20491231235959Z",gen_2049)==none,"2049 GeneralizedTime rejected")
+ testing.ok(_parse_time("\x18\x0f20500101000000Z",gen_2050)!=none,"2050 GeneralizedTime accepted")
+
+test "numeric dotted DNS names remain eligible for DNS SAN matching":
+ cert=Certificate{has_san=true san="\x30\x11\x82\x0f123.456.789.012"}
+ testing.ok(!is_ip_host("123.456.789.012")&&cert.matches("123.456.789.012"),"invalid IPv4 notation follows the DNS SAN path")
+ root_dotted=Certificate{has_san=true san="\x30\x0b\x82\x09127.0.0.1"}
+ testing.ok(!is_ip_host("127.0.0.1.")&&root_dotted.matches("127.0.0.1."),"root-dotted numeric reg-name uses DNS SAN and SNI path")
+
+test "X.509 rejects TLS Feature Must-Staple without OCSP support":
+ der=encoding.hex_decode(_TEST_MUST_STAPLE)?
+ testing.ok(parse_cert(der.as_str())==none,"TLS Feature status_request rejects until stapled OCSP is validated")

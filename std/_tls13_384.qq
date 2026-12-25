@@ -1,0 +1,156 @@
+/// TLS 1.3 SHA-384 HKDF schedule used by `TLS_AES_256_GCM_SHA384`.
+/// Uses the same RFC 8446 transcript labels as the SHA-256 schedule.
+/// Pure safe `.qq`: zero `trust`, zero `uses mem`, zero heap allocations.
+
+import std/crypto; import std/sha512; import std/tls13
+
+const HASH_BYTES = 48
+const _ZERO48 byte[48] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+
+_hmac384(key,msg str,out []byte)!badlen:
+ if out.len!=HASH_BYTES: fail badlen
+ pad byte[128]; inner byte[48]
+ key_hash byte[48]; defer crypto.ct_zero_slice(key_hash[..])
+ defer crypto.ct_zero_slice(pad[..]); defer crypto.ct_zero_slice(inner[..])
+ if key.len>128:
+  kh=sha512.init384();kh.update_str(key);kh.finish384(key_hash[..])?
+  for i..HASH_BYTES: pad[i]=key_hash[i]
+ else:
+  for i..key.len: pad[i]=key[i]
+ for i..128: pad[i]^=0x36
+ st=sha512.init384(); st.update(pad[..]); st.update_str(msg); st.finish384(inner[..])?
+ for i..128: pad[i]^=0x6a
+ st.update(pad[..]); st.update(inner[..]); st.finish384(out)?
+
+/// HKDF-Extract using SHA-384.
+hkdf_extract(salt,ikm str,out []byte)!badlen:
+ if out.len!=HASH_BYTES: fail badlen
+ s=if salt.len==0: _ZERO48[..] as str else: salt
+ _hmac384(s,ikm,out)?
+
+/// TLS 1.3 HKDF-Expand-Label using SHA-384.
+hkdf_expand_label(secret,label,ctx str,out []byte)!badlen:
+ if out.len>12240||label.len==0||label.len>249||ctx.len>255: fail badlen
+ if out.len==0: return
+ info byte[514]; info[0]=(out.len>>8) as byte; info[1]=out.len as byte
+ info[2]=(6+label.len) as byte
+ for i..6: info[3+i]="tls13 "[i]
+ for i..label.len: info[9+i]=label[i]
+ pos=9+label.len; info[pos]=ctx.len as byte; pos+=1
+ for i..ctx.len: info[pos+i]=ctx[i]
+ pos+=ctx.len; mb byte[563]; t byte[48]; defer crypto.ct_zero_slice(mb[..]); defer crypto.ct_zero_slice(t[..])
+ tlen=0; off=0; ctr=1
+ while off<out.len:
+  m=0
+  if tlen>0 { for i..tlen: mb[i]=t[i]; m=tlen }
+  for i..pos: mb[m+i]=info[i]
+  m+=pos; mb[m]=ctr as byte; m+=1
+  _hmac384(secret,mb[..m] as str,t[..])?
+  take=out.len-off; if take>HASH_BYTES: take=HASH_BYTES
+  for i..take: out[off+i]=t[i]
+  off+=take; tlen=HASH_BYTES; ctr+=1
+
+/// Derives one SHA-384 traffic secret or other TLS 1.3 labelled secret.
+derive_secret(secret,label,transcript_hash str,out []byte)!badlen:
+ if transcript_hash.len!=HASH_BYTES||out.len!=HASH_BYTES: fail badlen
+ hkdf_expand_label(secret,label,transcript_hash,out)?
+
+/// SHA-384 TLS 1.3 Key Schedule state.
+struct KeySchedule:
+ early_secret,handshake_secret,master_secret byte[48]
+ client_hs_secret,server_hs_secret,client_app_secret,server_app_secret byte[48]
+
+/// Derives the SHA-384 handshake schedule through a mutable pointer.
+derive_handshake_into(ks *KeySchedule,shared_secret,transcript_hash str)!badlen:
+ if shared_secret.len==0||transcript_hash.len!=HASH_BYTES: fail badlen
+ empty byte[48];s=sha512.init384();s.finish384(empty[..])?
+ der byte[48];defer crypto.ct_zero_slice(der[..])
+ es=(*ks).early_secret
+ derive_secret(es[..] as str,"derived",empty[..] as str,der[..])?
+ hkdf_extract(der[..] as str,shared_secret,(*ks).handshake_secret[..])?
+ hs=(*ks).handshake_secret
+ derive_secret(hs[..] as str,"c hs traffic",transcript_hash,(*ks).client_hs_secret[..])?
+ derive_secret(hs[..] as str,"s hs traffic",transcript_hash,(*ks).server_hs_secret[..])?
+
+/// Derives SHA-384 application traffic secrets through a mutable pointer.
+derive_master_into(ks *KeySchedule,transcript_hash str)!badlen:
+ if transcript_hash.len!=HASH_BYTES: fail badlen
+ empty byte[48];s=sha512.init384();s.finish384(empty[..])?
+ der byte[48];defer crypto.ct_zero_slice(der[..])
+ hs=(*ks).handshake_secret
+ derive_secret(hs[..] as str,"derived",empty[..] as str,der[..])?
+ hkdf_extract(der[..] as str,_ZERO48[..] as str,(*ks).master_secret[..])?
+ ms=(*ks).master_secret
+ derive_secret(ms[..] as str,"c ap traffic",transcript_hash,(*ks).client_app_secret[..])?
+ derive_secret(ms[..] as str,"s ap traffic",transcript_hash,(*ks).server_app_secret[..])?
+
+/// Clears SHA-384 secrets through a mutable pointer.
+clear_into(ks *KeySchedule):
+ crypto.ct_zero_slice((*ks).early_secret[..]);crypto.ct_zero_slice((*ks).handshake_secret[..]);crypto.ct_zero_slice((*ks).master_secret[..])
+ crypto.ct_zero_slice((*ks).client_hs_secret[..]);crypto.ct_zero_slice((*ks).server_hs_secret[..])
+ crypto.ct_zero_slice((*ks).client_app_secret[..]);crypto.ct_zero_slice((*ks).server_app_secret[..])
+/// Wipes all SHA-384 handshake and application traffic secrets.
+KeySchedule.clear(): clear_into(self)
+KeySchedule.close(): clear()
+
+/// Initializes an empty-PSK SHA-384 TLS 1.3 schedule.
+key_schedule_init(psk str) KeySchedule!badlen:
+ ks=KeySchedule{}; ikm=if psk.len==0: _ZERO48[..] as str else: psk
+ hkdf_extract("",ikm,ks.early_secret[..])?; ks
+
+/// Derives the handshake secret and both handshake traffic secrets.
+KeySchedule.derive_handshake(shared_secret,transcript_hash str)!badlen:
+ derive_handshake_into(self,shared_secret,transcript_hash)?
+
+/// Derives the master secret and both application traffic secrets.
+KeySchedule.derive_master(transcript_hash str)!badlen:
+ derive_master_into(self,transcript_hash)?
+
+/// Verifies TLS 1.3 Finished data with SHA-384.
+finished_verify(base_secret,transcript_hash str,out []byte)!badlen:
+ if base_secret.len!=HASH_BYTES||transcript_hash.len!=HASH_BYTES||out.len!=HASH_BYTES: fail badlen
+ fk byte[48]; defer crypto.ct_zero_slice(fk[..]); hkdf_expand_label(base_secret,"finished","",fk[..])?
+ _hmac384(fk[..] as str,transcript_hash,out)?
+
+/// Derives AES-256-GCM traffic key and IV from a 48-byte traffic secret.
+traffic_state(secret str) tls13.TrafficState!badlen:
+ if secret.len!=HASH_BYTES: fail badlen
+ key byte[32]; iv byte[12]; defer crypto.ct_zero_slice(key[..]); defer crypto.ct_zero_slice(iv[..])
+ hkdf_expand_label(secret,"key","",key[..])?; hkdf_expand_label(secret,"iv","",iv[..])?
+ st=tls13.traffic_state_raw(key[..],iv[..],tls13.CS_AES_256_GCM_SHA384)?
+ st.replace_keys(secret,key[..],iv[..])?
+ st
+
+/// Advances a SHA-384 traffic secret and resets its record sequence for TLS KeyUpdate.
+update_traffic_state(st *tls13.TrafficState)!badlen uses alloc:
+ if (*st).cipher!=tls13.CS_AES_256_GCM_SHA384||(*st).key_len!=32||(*st).secret_len!=HASH_BYTES: fail badlen
+ next byte[48]; key byte[32]; iv byte[12]
+ defer crypto.ct_zero_slice(next[..]); defer crypto.ct_zero_slice(key[..]); defer crypto.ct_zero_slice(iv[..])
+ hkdf_expand_label((*st).secret[..48] as str,"traffic upd","",next[..])?
+ hkdf_expand_label(next[..] as str,"key","",key[..])?; hkdf_expand_label(next[..] as str,"iv","",iv[..])?
+ updated=*st;updated.replace_keys(next[..] as str,key[..],iv[..])?;*st=updated
+
+test "TLS 1.3 SHA-384 HKDF labels match independent HMAC vectors":
+ salt byte[48]; ikm byte[22]; prk byte[48]
+ for i..48: salt[i]=0x0b
+ for i..22: ikm[i]=i as byte
+ hkdf_extract(salt[..] as str,ikm[..] as str,prk[..])?
+ assert(prk[..] as str=="\x3f\xfd\xb0\xd3\xfc\x77\x23\x49\xca\x38\x66\x08\xbb\xed\xd8\x21\xa8\x23\xba\xf6\xfa\xca\xfa\x3e\x7c\x0c\x2f\x6d\xd0\xd1\x86\x8a\x9d\x3d\x4f\xd5\x4d\xe9\x26\x35\x2b\xaa\x80\x35\xd1\x5c\xe4\xed")
+ out byte[32]; hkdf_expand_label(prk[..] as str,"key","",out[..])?
+ assert(out[..] as str=="\xcd\x4f\x68\x8b\xd4\x71\xcc\x79\x9c\x9b\x39\x5f\x8b\x85\xdb\xe5\xdd\x7f\x17\x8d\x16\x0d\x24\x66\xae\xfc\xb3\x58\xe0\xa7\x92\x34")
+ long_salt byte[129];for i..129: long_salt[i]=i as byte
+ long_prk byte[48];hkdf_extract(long_salt[..] as str,"long-salt-check",long_prk[..])?
+ assert(long_prk[..] as str=="\xe2\x6f\x4a\xb6\x47\x54\x70\x0f\x54\x68\x5e\x2d\xe1\x07\xc4\xbf\x5e\x47\x05\x90\x2f\xe4\xfa\x1c\xc4\xf6\xc1\xc1\x8a\x9c\xde\x84\x85\x54\xd4\x16\xdc\x4c\x64\xd8\x15\x54\xb8\x77\xe8\x43\xd1\x54")
+
+test "TLS SHA-384 handshake key schedule matches independent reference":
+ shared byte[32];tr byte[48]
+ for i..32: shared[i]=i as byte
+ for i..48: tr[i]=i as byte
+ ks=key_schedule_init("")?;ks.derive_handshake(shared[..] as str,tr[..] as str)?
+ testing.ok(ks.early_secret[..] as str=="\x7e\xe8\x20\x6f\x55\x70\x02\x3e\x6d\xc7\x51\x9e\xb1\x07\x3b\xc4\xe7\x91\xad\x37\xb5\xc3\x82\xaa\x10\xba\x18\xe2\x35\x7e\x71\x69\x71\xf9\x36\x2f\x2c\x2f\xe2\xa7\x6b\xfd\x78\xdf\xec\x4e\xa9\xb5","TLS SHA-384 empty-PSK secret")
+ testing.ok(ks.handshake_secret[..] as str=="\x03\xe6\x7b\x87\x97\xb8\x86\x8b\x32\xc7\x37\xad\x09\xd2\x45\x42\x66\xb4\x7b\x82\x8f\xe8\x39\x99\x48\x45\x01\xc1\xd0\xf1\x2b\xfe\xfd\xec\xf2\x34\x1a\xb0\x55\xc5\x0f\x8f\x81\xa4\xd9\x16\x10\xdd","TLS SHA-384 handshake secret")
+ testing.ok(ks.client_hs_secret[..] as str=="\x83\xea\x3c\xd6\xa8\xa3\x30\x5e\xfb\x28\xf7\xca\x36\x35\x82\x79\x4b\xbe\xfe\xec\xe9\x14\xe1\x4b\xa2\xb2\x5f\xf9\x07\x51\x55\x6f\x0b\x10\xd3\x37\x04\xd9\x56\x13\x78\x14\x3d\xaf\x0d\x5d\x1e\x37","TLS SHA-384 client handshake secret")
+ testing.ok(ks.server_hs_secret[..] as str=="\x98\x75\x52\xe4\x5d\x7e\xbf\xa9\x0c\x4c\x5b\xcf\x07\x83\xe4\x21\x94\xc3\x3e\x71\xe9\xb7\x3d\xbc\xda\x4a\x41\xe1\x86\xdd\xfe\x93\x2c\x16\x33\xf0\xa3\xdf\x02\x1e\x3a\x67\x0b\x3b\x15\xf2\x10\x8d","TLS SHA-384 server handshake secret")
+ st=traffic_state(ks.server_hs_secret[..] as str)?
+ testing.ok(st.key[..] as str=="\x63\x3a\xa4\x3f\x48\x25\xc5\xe5\x6a\x31\x8d\x6b\xa7\x71\xdd\xcc\x48\x49\x7b\xbd\x6c\xfe\x8a\x92\xb1\x2d\x0b\x26\xb0\xce\x2d\x60","TLS AES-256-GCM handshake key")
+ testing.ok(st.iv[..] as str=="\xa6\xcd\x60\x87\xfe\x3b\xbb\x54\x46\x4d\x14\xc5","TLS AES-256-GCM handshake IV")

@@ -9,13 +9,25 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 APP = pathlib.Path(__file__).with_name("main.qq")
 
 
-def run(binary: pathlib.Path, source: pathlib.Path, output: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(binary), str(source), str(output)], capture_output=True, text=True, env=env)
+def run(binary: pathlib.Path, source: pathlib.Path, output: pathlib.Path, env: dict[str, str], level: str | None = None) -> subprocess.CompletedProcess[str]:
+    command = [str(binary), str(source), str(output)]
+    if level is not None:
+        command.append(level)
+    return subprocess.run(command, capture_output=True, text=True, env=env)
+
+
+def decode_single_member(data: bytes) -> bytes:
+    decoder = zlib.decompressobj(31)
+    decoded = decoder.decompress(data) + decoder.flush()
+    if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise AssertionError("qq-gzip output was not exactly one complete member")
+    return decoded
 
 
 def main() -> int:
@@ -35,7 +47,7 @@ def main() -> int:
         if build.returncode:
             raise RuntimeError(build.stderr or build.stdout)
         source = root / "input.bin"
-        original = b"qq-gzip alias protection regression\n" * 32
+        original = b"qq-gzip alias protection regression\n" * 5000
         source.write_bytes(original)
         for label, alias in (("same path", source), ("hard link", root / "hard-link.bin"), ("symlink", root / "symbolic-link.bin")):
             if label == "hard link":
@@ -50,10 +62,17 @@ def main() -> int:
                 raise AssertionError(f"{label} alias was not rejected safely: {result.stderr}")
             if alias != source:
                 alias.unlink()
-        output = root / "output.gz"
-        result = run(binary, source, output, child_env)
-        if result.returncode or gzip.decompress(output.read_bytes()) != original:
-            raise AssertionError(f"distinct output path failed: {result.stderr}")
+        for level in ("1", "6", "9"):
+            output = root / f"output-{level}.gz"
+            result = run(binary, source, output, child_env, level)
+            encoded = output.read_bytes()
+            if result.returncode or decode_single_member(encoded) != original:
+                raise AssertionError(f"level {level} output failed: {result.stderr}")
+            if (encoded[10] & 0x06) != 0x04:
+                raise AssertionError(f"level {level} did not start with a dynamic DEFLATE block")
+        bad = run(binary, source, root / "bad-level.gz", child_env, "2")
+        if bad.returncode == 0:
+            raise AssertionError("unsupported compression level was accepted")
     print("qq-gzip same-path, hard-link, symlink, and distinct-output checks PASS")
     return 0
 

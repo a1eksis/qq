@@ -1,15 +1,15 @@
-/// RFC 8446 TLS 1.3 key schedule (SHA-256), ChaCha20-Poly1305 encrypted record layer,
-/// and 1-RTT handshake engine for `X25519MLKEM768` (`0x11ec`, `draft-ietf-tls-ecdhe-mlkem`)
-/// and `X25519` (`0x001d`) with `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`).
+/// RFC 8446 TLS 1.3 SHA-256 key schedule and AES-128-GCM/ChaCha20-Poly1305 record layer.
+/// The TLS client also uses this module with `TLS_AES_256_GCM_SHA384` for shared record I/O.
 /// Pure safe `.qq`: zero `trust`, zero `uses mem`, verified bit-exact against RFC 8448 §3.
 
 import std/bytes: push_u16_be, push_u24_be, read_u16_be, read_u24_be
-import std/aead; import std/crypto; import std/rand; import std/str; import std/tls; import std/tls_hs; import std/x25519
+import std/aead; import std/crypto; import std/rand; import std/sha512; import std/str; import std/tls; import std/tls_hs; import std/_tls_record; import std/x25519
 
 const CT_CHANGE_CIPHER byte = 0x14; const CT_ALERT byte = 0x15
 const CT_HANDSHAKE byte = 0x16; const CT_APP_DATA byte = 0x17
 const HS_CLIENT_HELLO byte = 0x01; const HS_SERVER_HELLO byte = 0x02
 const HS_ENC_EXTENSIONS byte = 0x08; const HS_FINISHED byte = 0x14
+const CS_AES_128_GCM_SHA256 half = 0x1301; const CS_AES_256_GCM_SHA384 half = 0x1302
 const CS_CHACHA20_POLY1305_SHA256 half = 0x1303
 const GROUP_X25519 half = 0x001d; const GROUP_X25519_MLKEM768 half = 0x11ec
 const HASH_BYTES = 32; const KEY_BYTES = 32; const IV_BYTES = 12; const TAG_BYTES = 16
@@ -27,10 +27,16 @@ _hex_to_bytes(hx str,out []byte):
 struct Transcript: buf str.Buf
 /// Starts an empty handshake transcript.
 transcript_new() Transcript: Transcript{buf=str.buf_new()}
+/// Releases the transcript's owned buffer (also invoked automatically by M3b).
+Transcript.close() uses alloc: buf.close()
 /// Appends a copy of the handshake message bytes to the transcript.
 Transcript.update(msg str) uses alloc: buf.push(msg)
 /// Writes the transcript's SHA-256 digest into an exactly 32-byte buffer.
 Transcript.hash(out []byte)!badlen uses alloc { if out.len!=HASH_BYTES { fail badlen }; hx=crypto.sha256_hex_buf(buf.as_str()); _hex_to_bytes(hx.as_str(),out) }
+/// Writes the transcript SHA-384 digest into a 48-byte buffer.
+Transcript.hash384(out []byte)!badlen:
+ if out.len!=48: fail badlen
+ h=sha512.init384(); h.update_str(buf.as_str()); h.finish384(out)?
 /// RFC 5869 §2.2 HKDF-Extract(salt, IKM) -> 32-byte PRK (empty `salt` uses 32 zero bytes).
 hkdf_extract(salt,ikm str,out []byte)!badlen uses alloc { if out.len!=HASH_BYTES { fail badlen }; prk=crypto.hmac_sha256_str(salt,ikm); if prk.len<HASH_BYTES { fail badlen }; for i..HASH_BYTES: out[i]=prk[i] }
 
@@ -69,32 +75,38 @@ finished_key(base_secret str,fk []byte)!badlen uses alloc { if fk.len!=HASH_BYTE
 /// RFC 8446 §4.4.4 `verify_data = HMAC(finished_key, Transcript-Hash)`.
 finished_verify(base_secret,tr_hash str,out []byte)!badlen uses alloc:
  if tr_hash.len!=HASH_BYTES||out.len!=HASH_BYTES: fail badlen
- fk byte[32]; finished_key(base_secret,fk[..])?; vd=crypto.hmac_sha256_str(fk[..] as str,tr_hash)
- for i..32 { fk[i]=0 }; if vd.len<HASH_BYTES { fail badlen }; for i..HASH_BYTES: out[i]=vd[i]
+ fk byte[32]; defer crypto.ct_zero_slice(fk[..]); finished_key(base_secret,fk[..])?; vd=crypto.hmac_sha256_str(fk[..] as str,tr_hash)
+ if vd.len<HASH_BYTES { fail badlen }; for i..HASH_BYTES: out[i]=vd[i]
 /// RFC 8446 §7.1 SHA-256 TLS 1.3 Key Schedule state.
 struct KeySchedule:
  early_secret, handshake_secret, master_secret byte[32]
  client_hs_secret, server_hs_secret, client_app_secret, server_app_secret byte[32]
+/// Wipes all handshake and application traffic secrets.
+KeySchedule.clear():
+ crypto.ct_zero_slice(early_secret[..]); crypto.ct_zero_slice(handshake_secret[..]); crypto.ct_zero_slice(master_secret[..])
+ crypto.ct_zero_slice(client_hs_secret[..]); crypto.ct_zero_slice(server_hs_secret[..])
+ crypto.ct_zero_slice(client_app_secret[..]); crypto.ct_zero_slice(server_app_secret[..])
+KeySchedule.close(): clear()
 /// Initializes the TLS 1.3 Key Schedule (`psk` empty uses 32 zero bytes per RFC 8446 §7.1).
 key_schedule_init(psk str) KeySchedule!badlen uses alloc { ks=KeySchedule{}; ikm=if psk.len==0: _ZERO32[..] as str else: psk; hkdf_extract("",ikm,ks.early_secret[..])?; ks }
 
 /// Advances `KeySchedule` from `early_secret` to `handshake_secret` and handshake traffic secrets.
 KeySchedule.derive_handshake(shared_secret,tr_ch_sh str)!badlen uses alloc:
  if shared_secret.len==0||tr_ch_sh.len!=HASH_BYTES: fail badlen
- es=early_secret; der byte[32]
+ es=early_secret; der byte[32]; defer crypto.ct_zero_slice(der[..])
  derive_secret(es[..] as str,"derived",_EMPTY_HASH[..] as str,der[..])?
  hkdf_extract(der[..] as str,shared_secret,handshake_secret[..])?
- for i..32 { der[i]=0 }; hs=handshake_secret
+ hs=handshake_secret
  derive_secret(hs[..] as str,"c hs traffic",tr_ch_sh,client_hs_secret[..])?
  derive_secret(hs[..] as str,"s hs traffic",tr_ch_sh,server_hs_secret[..])?
 
 /// Advances `KeySchedule` from `handshake_secret` to `master_secret` and application traffic secrets.
 KeySchedule.derive_master(tr_sf str)!badlen uses alloc:
  if tr_sf.len!=HASH_BYTES: fail badlen
- hs=handshake_secret; der byte[32]
+ hs=handshake_secret; der byte[32]; defer crypto.ct_zero_slice(der[..])
  derive_secret(hs[..] as str,"derived",_EMPTY_HASH[..] as str,der[..])?
  hkdf_extract(der[..] as str,_ZERO32[..] as str,master_secret[..])?
- for i..32 { der[i]=0 }; ms=master_secret
+ ms=master_secret
  derive_secret(ms[..] as str,"c ap traffic",tr_sf,client_app_secret[..])?
  derive_secret(ms[..] as str,"s ap traffic",tr_sf,server_app_secret[..])?
 /// Derives the exporter secret from the transcript hash through the server Finished.
@@ -102,13 +114,60 @@ KeySchedule.exporter_master(tr_sf str,out []byte)!badlen uses alloc { ms=master_
 /// Derives the resumption secret from the transcript hash through the client Finished.
 KeySchedule.resumption_master(tr_cf str,out []byte)!badlen uses alloc { ms=master_secret; derive_secret(ms[..] as str,"res master",tr_cf,out)? }
 
-/// RFC 8446 §5.2/§5.3 per-direction ChaCha20-Poly1305 encrypted record state (`seq` overflows at `2^64-1`).
-struct TrafficState: key byte[32], iv byte[12], seq uint
+/// Per-direction TLS 1.3 encrypted record state.
+struct TrafficState: key byte[32], iv byte[12], secret byte[48], seq uint, cipher half, key_len uint, secret_len uint
+/// Wipes record keys, IV, and traffic secret.
+TrafficState.clear():
+ crypto.ct_zero_slice(key[..]); crypto.ct_zero_slice(iv[..]); crypto.ct_zero_slice(secret[..])
+ seq=0; cipher=0; key_len=0; secret_len=0
+/// Copies a traffic state without exposing record internals to other modules.
+TrafficState.clone() TrafficState:
+ TrafficState{key=key iv=iv secret=secret seq=seq cipher=cipher key_len=key_len secret_len=secret_len}
 
-/// Derives a 32-byte ChaCha20-Poly1305 key and 12-byte IV from a 32-byte traffic secret.
-traffic_state(secret str) TrafficState!badlen uses alloc:
- k byte[32]; iv byte[12]; derive_traffic_keys(secret,k[..],iv[..])?
- TrafficState{key=k iv=iv seq=0}
+/// Derives a ChaCha20-Poly1305 traffic key and IV from a 32-byte traffic secret.
+traffic_state(secret str) TrafficState!badlen uses alloc: traffic_state_suite(secret,CS_CHACHA20_POLY1305_SHA256)?
+
+/// Derives keys for a TLS 1.3 SHA-256 suite, AES-128-GCM or ChaCha20-Poly1305.
+traffic_state_suite(secret str,cipher half) TrafficState!badlen uses alloc:
+ if secret.len!=HASH_BYTES: fail badlen
+ key_len=if cipher==CS_AES_128_GCM_SHA256: 16 elif cipher==CS_CHACHA20_POLY1305_SHA256: 32 else: fail badlen
+ k byte[32]; iv byte[12]; defer crypto.ct_zero_slice(k[..]); defer crypto.ct_zero_slice(iv[..])
+ derive_traffic_keys(secret,k[..key_len],iv[..])?
+ st=traffic_state_raw(k[..key_len],iv[..],cipher)?
+ for i..secret.len: st.secret[i]=secret[i]
+ st.secret_len=secret.len
+ st
+
+/// Builds a record state from keys derived by another TLS 1.3 hash schedule.
+traffic_state_raw(key,iv []byte,cipher half) TrafficState!badlen:
+ if iv.len!=12: fail badlen
+ if cipher==CS_AES_128_GCM_SHA256: if key.len!=16: fail badlen
+ elif cipher==CS_AES_256_GCM_SHA384||cipher==CS_CHACHA20_POLY1305_SHA256: if key.len!=32: fail badlen
+ else: fail badlen
+ k byte[32]; v byte[12]
+ for i..key.len: k[i]=key[i]
+ for i..12: v[i]=iv[i]
+ TrafficState{key=k iv=v seq=0 cipher=cipher key_len=key.len}
+
+/// Replaces traffic material after a SHA-384 schedule update.
+TrafficState.replace_keys(new_secret str,new_key,new_iv []byte)!badlen:
+ if new_iv.len!=12||new_secret.len!=48||new_key.len!=32||cipher!=CS_AES_256_GCM_SHA384: fail badlen
+ for i..48: secret[i]=new_secret[i]
+ for i..32: key[i]=new_key[i]
+ for i..12: iv[i]=new_iv[i]
+ secret_len=48; seq=0
+
+/// Advances a SHA-256 traffic secret and resets its record sequence for TLS KeyUpdate.
+update_traffic_state_sha256(st *TrafficState)!badlen uses alloc:
+ if st.secret_len!=32||!(st.cipher==CS_AES_128_GCM_SHA256&&st.key_len==16||st.cipher==CS_CHACHA20_POLY1305_SHA256&&st.key_len==32): fail badlen
+ next byte[32]; key byte[32]; iv byte[12]
+ defer crypto.ct_zero_slice(next[..]); defer crypto.ct_zero_slice(key[..]); defer crypto.ct_zero_slice(iv[..])
+ hkdf_expand_label((*st).secret[..32] as str,"traffic upd","",next[..])?
+ derive_traffic_keys(next[..] as str,key[..st.key_len],iv[..])?
+ for i..32: (*st).secret[i]=next[i]
+ for i..st.key_len: (*st).key[i]=key[i]
+ for i..12: (*st).iv[i]=iv[i]
+ (*st).seq=0
 
 _record_nonce(iv *byte[12],seq uint,out *byte[12]):
  for i..4: (*out)[i]=(*iv)[i]
@@ -117,70 +176,16 @@ _record_nonce(iv *byte[12],seq uint,out *byte[12]):
  (*out)[8]=(*iv)[8]^((seq>>24) as byte); (*out)[9]=(*iv)[9]^((seq>>16) as byte)
  (*out)[10]=(*iv)[10]^((seq>>8) as byte); (*out)[11]=(*iv)[11]^(seq as byte)
 
-/// RFC 8446 §5.2/§5.4 ChaCha20-Poly1305 record encryption with optional `pad_zeros` (`0..255`).
-/// Zero heap allocations. Uses zero-copy 4x-SIMD L1-fused `aead.seal_parts`.
-_encrypt_rec_str(st *TrafficState,ctype byte,plaintext str,pad_zeros uint,out_record []byte) uint!badlen|seqovf:
- if st.seq==_MAX_SEQ: fail seqovf
- if ctype<CT_ALERT||ctype>CT_APP_DATA||plaintext.len>MAX_PLAINTEXT||pad_zeros>255||((ctype==CT_HANDSHAKE||ctype==CT_ALERT)&&plaintext.len==0): fail badlen
- inner_len=plaintext.len+1+pad_zeros; enc_len=inner_len+TAG_BYTES; total=REC_HDR_BYTES+enc_len
- if enc_len>MAX_CIPHERTEXT||out_record.len<total: fail badlen
- hdr byte[5]=[CT_APP_DATA,0x03,0x03,(enc_len>>8)&255,enc_len&255]
- for i..5: out_record[i]=hdr[i]
- nonce byte[12]; _record_nonce(&st.iv,st.seq,&nonce)
- tail byte[256]; tail[0]=ctype; tag byte[16]
- aead.seal_parts(st.key[..] as str,nonce[..] as str,hdr[..] as str,plaintext,tail[..1+pad_zeros] as str,out_record[5..5+inner_len],tag[..])?
- ot=out_record[5+inner_len..total]; if ot.len<TAG_BYTES: fail badlen
- for i..TAG_BYTES: ot[i]=tag[i]
- st.seq+=1; total
-/// Writes a record with up to 255 padding bytes and returns the total bytes written.
-encrypt_record_padded(st *TrafficState,ctype byte,plaintext []byte,pad_zeros uint,out_record []byte) uint!badlen|seqovf: _encrypt_rec_str(st,ctype,plaintext as str,pad_zeros,out_record)?
-
-/// RFC 8446 §5.2 ChaCha20-Poly1305 TLS 1.3 record encryption (`out_record.len >= plaintext.len + 22`).
-encrypt_record(st *TrafficState,ctype byte,plaintext []byte,out_record []byte) uint!badlen|seqovf: _encrypt_rec_str(st,ctype,plaintext as str,0,out_record)?
-/// Encrypts a borrowed string into `out_record`, returning the number of bytes written.
-encrypt_record_str(st *TrafficState,ctype byte,plaintext str,out_record []byte) uint!badlen|seqovf: _encrypt_rec_str(st,ctype,plaintext,0,out_record)?
-
-/// RFC 8446 §5.2–§5.4 ChaCha20-Poly1305 TLS 1.3 record decryption (read-only `record str`, zero alloc).
-/// Validates 5B header `0x17 0x03 0x03`, checks tag before decrypting, strips trailing `0x00` padding,
-/// rejects all-zero inner plaintext as `badrec`, and increments `st.seq` ONLY on valid decrypt.
-decrypt_record_str(st *TrafficState,record str,out_pt []byte) (byte,uint)!badlen|badrec|badtag|seqovf:
- if st.seq==_MAX_SEQ: fail seqovf
- if record.len<REC_OVERHEAD||record[0]!=CT_APP_DATA||record[1]!=0x03||record[2]!=0x03: fail badrec
- enc_len=read_u16_be(record,3)
- if enc_len<1+TAG_BYTES||enc_len>MAX_CIPHERTEXT||REC_HDR_BYTES+enc_len!=record.len: fail badrec
- inner_len=enc_len-TAG_BYTES; nonce byte[12]; _record_nonce(&st.iv,st.seq,&nonce)
- aad=record[..5]; ct=record[5..5+inner_len]; tag=record[5+inner_len..]
- if out_pt.len>=inner_len:
-  aead.open_str(st.key[..] as str,nonce[..] as str,aad,ct,tag,out_pt[..inner_len])?
-  end=inner_len; while end>0&&out_pt[end-1]==0: end-=1
-  if end==0: fail badrec
-  ctype=out_pt[end-1]; pt_len=end-1; out_pt[pt_len]=0
-  if ctype<CT_ALERT||ctype>CT_APP_DATA||pt_len>MAX_PLAINTEXT||(pt_len==0&&(ctype==CT_HANDSHAKE||ctype==CT_ALERT)) { for i..pt_len { out_pt[i]=0 }; fail badrec }
-  st.seq+=1; return (ctype,pt_len)
- ok=true; aead.verify_tag_str(st.key[..] as str,nonce[..] as str,aad,ct,tag) catch { badlen: fail badlen badtag: ok=false }
- if !ok { for i..out_pt.len { out_pt[i]=0 }; fail badtag }
- pre=out_pt.len&(~63)
- if pre>0: aead.chacha20_xor_str(st.key[..] as str,nonce[..] as str,1,ct[..pre],out_pt[..pre])?
- found=false; last_idx=0; last_val byte=0; off=pre; tmp byte[64]
- while off<inner_len:
-  take=inner_len-off; if take>64: take=64
-  aead.chacha20_xor_str(st.key[..] as str,nonce[..] as str,1+((off>>6) as word),ct[off..off+take],tmp[..take])?
-  for j..take:
-   idx=off+j; v=tmp[j]
-   if idx<out_pt.len: out_pt[idx]=v
-   if v!=0 { if idx>out_pt.len { for k..out_pt.len { out_pt[k]=0 }; for k..64 { tmp[k]=0 }; fail badlen }; found=true; last_idx=idx; last_val=v }
-  off+=take
- for k..64: tmp[k]=0
- if !found:
-  end=pre; while end>0&&out_pt[end-1]==0: end-=1
-  if end==0: fail badrec
-  last_idx=end-1; last_val=out_pt[last_idx]
- if last_val<CT_ALERT||last_val>CT_APP_DATA||last_idx>MAX_PLAINTEXT||(last_idx==0&&(last_val==CT_HANDSHAKE||last_val==CT_ALERT)) { for k..out_pt.len { out_pt[k]=0 }; fail badrec }
- if last_idx<out_pt.len: out_pt[last_idx]=0
- st.seq+=1; (last_val,last_idx)
-
-/// RFC 8446 §5.2–§5.4 ChaCha20-Poly1305 TLS 1.3 record decryption (`[]byte` overload).
-decrypt_record(st *TrafficState,record []byte,out_pt []byte) (byte,uint)!badlen|badrec|badtag|seqovf: decrypt_record_str(st,record as str,out_pt)?
+/// Encrypts one TLS 1.3 record with optional zero padding.
+encrypt_record_padded(st *TrafficState,ctype byte,plain []byte,pad uint,wire []byte) uint!badlen|seqovf: _tls_record.encrypt_record_padded(&st.key,&st.iv,&st.seq,st.cipher,st.key_len,ctype,plain,pad,wire)?
+/// Encrypts one TLS 1.3 record.
+encrypt_record(st *TrafficState,ctype byte,plain []byte,wire []byte) uint!badlen|seqovf: _tls_record.encrypt_record(&st.key,&st.iv,&st.seq,st.cipher,st.key_len,ctype,plain,wire)?
+/// Encrypts a borrowed string into one TLS 1.3 record.
+encrypt_record_str(st *TrafficState,ctype byte,plain str,wire []byte) uint!badlen|seqovf: _tls_record.encrypt_record_str(&st.key,&st.iv,&st.seq,st.cipher,st.key_len,ctype,plain,wire)?
+/// Authenticates and decrypts a TLS 1.3 record, returning content type and plaintext length.
+decrypt_record_str(st *TrafficState,record str,out []byte) (byte,uint)!badlen|badrec|badtag|seqovf: _tls_record.decrypt_record_str(&st.key,&st.iv,&st.seq,st.cipher,st.key_len,record,out)?
+/// Decrypts one TLS 1.3 record from a byte slice.
+decrypt_record(st *TrafficState,record []byte,out []byte) (byte,uint)!badlen|badrec|badtag|seqovf: _tls_record.decrypt_record(&st.key,&st.iv,&st.seq,st.cipher,st.key_len,record,out)?
 
 /// Extracts `(session_id, key_exchange)` for `want_group` from a `ClientHello` handshake message.
 ch_extract(ch_hs str,want_group half) ?(str,str): tls_hs.ch_extract(ch_hs,want_group)
@@ -213,6 +218,7 @@ client_new(sni str,group half) ClientHand: ClientHand{=sni group tr=transcript_n
 ClientHand.start() str.Buf!badtls|badstate|badlen|rand uses alloc io:
  if state!=0: fail badstate
  state=STATE_FAILED
+ started=false; defer { if !started: crypto.ct_zero_slice(dk[..]) }
  if group!=GROUP_X25519_MLKEM768&&group!=GROUP_X25519: fail badtls
  rnd byte[32]; rand.fill_random(rnd[..])?; rand.fill_random(sid[..])?; sid_len=32
  cfg=tls.default_config(sni)
@@ -224,7 +230,7 @@ ClientHand.start() str.Buf!badtls|badstate|badlen|rand uses alloc io:
  else { x25519.x25519_keygen(dk[..32],ks_buf[..32])?; ks_len=x25519.KEY_BYTES }
  wire=tls.encode_client_hello(&cfg,rnd[..],sid[..],ks_buf[..ks_len])?
  if wire.len<9: fail badtls
- tr.update(wire.as_str()[5..]); state=1; wire
+ tr.update(wire.as_str()[5..]); state=1; started=true; wire
 
 /// Validates RFC 8446 §4.3.1 `EncryptedExtensions` framing, rejecting duplicate extensions and unoffered ALPN.
 ee_ok(msg str) bool:
@@ -250,6 +256,7 @@ kx_decaps(group half,dk []byte,server_ks str,ss []byte) uint!badtls:
 ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|seqovf|badstate uses alloc:
  if state!=1: fail badstate
  state=STATE_FAILED
+ defer crypto.ct_zero_slice(dk[..])
  pos uint=0; sh_hs_buf=str.buf_new()
  while pos<server_flight.len&&server_flight[pos]==CT_HANDSHAKE:
   if server_flight.len-pos<5: fail badrec
@@ -265,10 +272,10 @@ ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|
  if sh.is_hrr||sh.version!=tls.VER_12||sh.selected_ver!=tls.VER_13||sh.cipher!=CS_CHACHA20_POLY1305_SHA256||sh.key_share_group!=group: fail badtls
  echo_sid,server_ks=sh_extract(sh_hs,group) else badtls
  if echo_sid.len!=(sid_len as uint)||!crypto.ct_eq_str(echo_sid,sid[..sid_len as uint] as str): fail badtls
- ss byte[64]; ss_len=kx_decaps(group,dk[..],server_ks,ss[..])?
+ ss byte[64]; defer crypto.ct_zero_slice(ss[..])
+ ss_len=kx_decaps(group,dk[..],server_ks,ss[..])?; crypto.ct_zero_slice(dk[..])
  tr.update(sh_hs); tr_ch_sh byte[32]; tr.hash(tr_ch_sh[..])?
- ks=key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
- for i..64: ss[i]=0
+ ks.close(); ks=key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
  hs_r=traffic_state(ks.server_hs_secret[..] as str)?; hs_w=traffic_state(ks.client_hs_secret[..] as str)?
  if pos+6<=server_flight.len&&server_flight[pos]==CT_CHANGE_CIPHER&&server_flight[pos+1]==0x03&&(server_flight[pos+2]==0x03||server_flight[pos+2]==0x01)&&read_u16_be(server_flight,pos+3)==1&&server_flight[pos+5]==1: pos+=6
  got_ee=false; got_sf=false; hs_buf=str.buf_new(); pt byte[16624]
@@ -328,7 +335,7 @@ ServerHand.accept(client_hello str) str.Buf!badtls|badrec|badlen|seqovf|badstate
  if sh_rec.len<5: fail badlen
  tr.update(ch_hs); tr.update(sh_rec.as_str()[5..])
  tr_ch_sh byte[32]; tr.hash(tr_ch_sh[..])?
- ks=key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
+ ks.close(); ks=key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
  for i..64: ss[i]=0
  hs_w=traffic_state(ks.server_hs_secret[..] as str)?; hs_r=traffic_state(ks.client_hs_secret[..] as str)?
  ee_hs byte[6]=[HS_ENC_EXTENSIONS,0,0,2,0,0]; tr.update(ee_hs[..] as str)
@@ -479,3 +486,14 @@ test "tls13 X25519MLKEM768 and X25519 full handshakes, 16KiB app data, and tampe
  rej_fin=false; s2b.finish(f_rec[..f_n] as str) catch { badfin: rej_fin=true _: {} }
  bad_sh=encode_server_hello("short","",29,"1234"); assert(rej_tag&&rej_retry&&s2.state==STATE_FAILED&&rej_fin&&s2b.state==STATE_FAILED&&bad_sh.len==0)
  c3=client_new("st.io",GROUP_X25519); got_bs=false; _=c3.finish("") catch { badstate: { got_bs=true; str.buf_new() } _: str.buf_new() }; assert(got_bs)
+
+test "TLS AES-128-GCM record matches OpenSSL EVP":
+ key byte[16]; iv byte[12]; tx=traffic_state_raw(key[..],iv[..],CS_AES_128_GCM_SHA256)?
+ rx=traffic_state_raw(key[..],iv[..],CS_AES_128_GCM_SHA256)?
+ wire byte[64]; n=encrypt_record_str(&tx,CT_APP_DATA,"abc",wire[..])?
+ assert(n==25&&_hex_eq(wire[..n],"170303001462eab9d99b3d4bc420b4841d1badd15d8c3c2cd2"))
+ out byte[3]; ct,pn=decrypt_record(&rx,wire[..n],out[..])?
+ assert(ct==CT_APP_DATA&&pn==3&&out[..] as str=="abc"&&tx.seq==1&&rx.seq==1)
+ bad=false; wire[8]^=1
+ _,_=decrypt_record(&rx,wire[..n],out[..]) catch { badtag: { bad=true; (0,0) } _: (0,0) }
+ assert(bad&&rx.seq==1)

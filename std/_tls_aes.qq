@@ -1,0 +1,189 @@
+/// AES-GCM record primitive for TLS 1.3 AES-128-GCM and AES-256-GCM suites.
+/// The AES S-box and GHASH use fixed-iteration arithmetic with no secret-indexed tables.
+/// Pure safe `.qq`: zero `trust`, zero `uses mem`, zero heap allocations.
+
+import std/crypto
+
+const TAG_BYTES = 16
+const _U64_MAX uint = 0xffff_ffff_ffff_ffff
+const _CTR_MAX_BYTES uint = 0xffff_fffe_0
+
+_xtime(x uint) uint:
+ top=(x>>7)&1; mask=_U64_MAX*top
+ ((x<<1)&255)^(0x1b&mask)
+
+_gf256_mul(x,y uint) uint:
+ z=0; a=x; b=y
+ for _..8:
+  z^=a&(_U64_MAX*(b&1)); a=_xtime(a); b>>=1
+ z&255
+
+_sbox(x uint) uint:
+ x2=_gf256_mul(x,x); x4=_gf256_mul(x2,x2); x8=_gf256_mul(x4,x4)
+ x16=_gf256_mul(x8,x8); x32=_gf256_mul(x16,x16); x64=_gf256_mul(x32,x32)
+ x128=_gf256_mul(x64,x64)
+ inv=_gf256_mul(_gf256_mul(_gf256_mul(_gf256_mul(_gf256_mul(_gf256_mul(x128,x64),x32),x16),x8),x4),x2)
+ r1=((inv<<1)|(inv>>7))&255; r2=((inv<<2)|(inv>>6))&255
+ r3=((inv<<3)|(inv>>5))&255; r4=((inv<<4)|(inv>>4))&255
+ inv^r1^r2^r3^r4^0x63
+
+_expand_key(key str,round_keys []byte) (uint,uint)!badlen:
+ if key.len!=16&&key.len!=32: fail badlen
+ nk=key.len/4; nr=nk+6; total=(nr+1)*16
+ if round_keys.len<total: fail badlen
+ for i..key.len: round_keys[i]=key[i]
+ rc=1; words=total/4
+ for wi in nk..words:
+  t byte[4]; base=4*(wi-1)
+  for j..4: t[j]=round_keys[base+j]
+  if wi%nk==0:
+   q=t[0]; t[0]=(_sbox(t[1])^rc) as byte; t[1]=_sbox(t[2]) as byte
+   t[2]=_sbox(t[3]) as byte; t[3]=_sbox(q) as byte; rc=_xtime(rc)
+  elif nk>6&&wi%nk==4:
+   for j..4: t[j]=_sbox(t[j]) as byte
+  prev=4*(wi-nk); dst=4*wi
+  for j..4: round_keys[dst+j]=round_keys[prev+j]^t[j]
+ (nr,total)
+
+_add_round(st *byte[16],rk []byte,off uint):
+ for i..16: (*st)[i]^=rk[off+i]
+
+_sub_bytes(st *byte[16]):
+ for i..16: (*st)[i]=_sbox((*st)[i] as uint) as byte
+
+_shift_rows(st *byte[16]):
+ t byte[16]; defer crypto.ct_zero_slice(t[..])
+ for r..4:
+  for c..4: t[4*c+r]=(*st)[4*((c+r)&3)+r]
+ for i..16: (*st)[i]=t[i]
+
+_mix_columns(st *byte[16]):
+ for c..4:
+  o=4*c; a=(*st)[o] as uint; b=(*st)[o+1] as uint
+  d=(*st)[o+2] as uint; e=(*st)[o+3] as uint
+  x=a^b^d^e
+  (*st)[o]=(a^x^_xtime(a^b)) as byte
+  (*st)[o+1]=(b^x^_xtime(b^d)) as byte
+  (*st)[o+2]=(d^x^_xtime(d^e)) as byte
+  (*st)[o+3]=(e^x^_xtime(e^a)) as byte
+
+_aes_block(round_keys []byte,nr uint,src []byte,out []byte)!badlen:
+ if src.len<16||out.len<16||round_keys.len<(nr+1)*16: fail badlen
+ st byte[16]; defer crypto.ct_zero_slice(st[..])
+ for i..16: st[i]=src[i]
+ _add_round(&st,round_keys,0)
+ for r in 1..nr:
+  _sub_bytes(&st); _shift_rows(&st); _mix_columns(&st); _add_round(&st,round_keys,16*r)
+ _sub_bytes(&st); _shift_rows(&st); _add_round(&st,round_keys,16*nr)
+ for i..16: out[i]=st[i]
+
+_get_hi(b []byte) uint:
+ ((b[0] as uint)<<56)|((b[1] as uint)<<48)|((b[2] as uint)<<40)|((b[3] as uint)<<32)|((b[4] as uint)<<24)|((b[5] as uint)<<16)|((b[6] as uint)<<8)|(b[7] as uint)
+
+_get_lo(b []byte) uint:
+ ((b[8] as uint)<<56)|((b[9] as uint)<<48)|((b[10] as uint)<<40)|((b[11] as uint)<<32)|((b[12] as uint)<<24)|((b[13] as uint)<<16)|((b[14] as uint)<<8)|(b[15] as uint)
+
+_put64be(out []byte,o,v uint):
+ out[o]=(v>>56) as byte; out[o+1]=(v>>48) as byte; out[o+2]=(v>>40) as byte; out[o+3]=(v>>32) as byte
+ out[o+4]=(v>>24) as byte; out[o+5]=(v>>16) as byte; out[o+6]=(v>>8) as byte; out[o+7]=v as byte
+
+_mul128(xh,xl,hh,hl uint) (uint,uint):
+ zh=0; zl=0; vh=hh; vl=hl
+ for i..128:
+  bit=if i<64: (xh>>(63-i))&1 else: (xl>>(127-i))&1
+  mask=_U64_MAX*bit; zh^=vh&mask; zl^=vl&mask
+  lsb=vl&1; vl=(vl>>1)|(vh<<63); vh=(vh>>1)^(0xe100_0000_0000_0000*lsb)
+ (zh,zl)
+
+struct _Hash: yhi,ylo,hhi,hlo uint
+
+_hash_block(st *_Hash,b []byte):
+ hi,lo=_mul128(st.yhi^_get_hi(b),st.ylo^_get_lo(b),st.hhi,st.hlo)
+ st.yhi=hi; st.ylo=lo
+
+_hash_data(st *_Hash,data str):
+ off=0
+ while off<data.len:
+  n=data.len-off; if n>16: n=16
+  b byte[16]; for i..n: b[i]=data[off+i]
+  _hash_block(st,b[..]); off+=n
+
+_inc32(block *byte[16]):
+ i=16
+ while i>12:
+  i-=1; v=(*block)[i] as uint; (*block)[i]=(v+1) as byte
+  if v<255: return
+
+_gcm_tag(round_keys []byte,nr uint,nonce str,aad,ciphertext str,out []byte)!badlen:
+ if nonce.len!=12||out.len<16||aad.len>0x1fff_ffff_ffff_ffff||ciphertext.len>0x1fff_ffff_ffff_ffff: fail badlen
+ zero byte[16]; h byte[16]; defer crypto.ct_zero_slice(h[..])
+ _aes_block(round_keys,nr,zero[..],h[..])?
+ st=_Hash{hhi=_get_hi(h[..]) hlo=_get_lo(h[..])}
+ defer crypto.ct_zero_val(&st)
+ _hash_data(&st,aad); _hash_data(&st,ciphertext)
+ lens byte[16]; _put64be(lens[..],0,aad.len*8); _put64be(lens[..],8,ciphertext.len*8); _hash_block(&st,lens[..])
+ j0 byte[16]
+ for i..12: j0[i]=nonce[i]
+ j0[15]=1
+ mask byte[16]; defer crypto.ct_zero_slice(mask[..])
+ _aes_block(round_keys,nr,j0[..],mask[..])?
+ _put64be(out,0,st.yhi^_get_hi(mask[..])); _put64be(out,8,st.ylo^_get_lo(mask[..]))
+
+_ctr(round_keys []byte,nr uint,nonce str,src str,dst []byte)!badlen:
+ if nonce.len!=12||dst.len!=src.len||src.len>_CTR_MAX_BYTES: fail badlen
+ counter byte[16]
+ for i..12: counter[i]=nonce[i]
+ counter[15]=1
+ off=0
+ while off<src.len:
+  _inc32(&counter); stream byte[16]
+  _aes_block(round_keys,nr,counter[..],stream[..])?
+  n=src.len-off; if n>16: n=16
+  for i..n: dst[off+i]=src[off+i]^stream[i]
+  crypto.ct_zero_slice(stream[..])
+  off+=n
+
+/// AES-GCM encryption with a 12-byte nonce and detached 16-byte tag.
+/// `out` must have the same length as `plaintext` and `tag` must hold 16 bytes.
+seal(key,nonce,aad,plaintext str,out,tag []byte)!badlen:
+ if out.len!=plaintext.len||tag.len!=TAG_BYTES||plaintext.len>_CTR_MAX_BYTES: fail badlen
+ rk byte[240]; defer crypto.ct_zero_slice(rk[..]); nr,_=_expand_key(key,rk[..])?
+ _ctr(rk[..],nr,nonce,plaintext,out)?
+ _gcm_tag(rk[..],nr,nonce,aad,out as str,tag)?
+
+/// AES-GCM authentication and decryption with a detached 16-byte tag.
+/// The output is left untouched when authentication fails.
+open(key,nonce,aad,ciphertext,tag str,out []byte)!badlen|badtag:
+ if tag.len!=TAG_BYTES||out.len!=ciphertext.len||ciphertext.len>_CTR_MAX_BYTES: fail badlen
+ rk byte[240]; defer crypto.ct_zero_slice(rk[..]); nr,_=_expand_key(key,rk[..])?
+ want byte[TAG_BYTES]; _gcm_tag(rk[..],nr,nonce,aad,ciphertext,want[..])?
+ if !crypto.ct_eq_str(tag,want[..] as str): fail badtag
+ _ctr(rk[..],nr,nonce,ciphertext,out)?
+
+test "AES-GCM NIST AES-128 and AES-256 vectors":
+ k128 byte[16]; k256 byte[32]; nonce byte[12]; plain byte[16]; out byte[16]; tag byte[16]
+ seal(k128[..] as str,nonce[..] as str,"",plain[..] as str,out[..],tag[..])?
+ assert(out[..] as str=="\x03\x88\xda\xce\x60\xb6\xa3\x92\xf3\x28\xc2\xb9\x71\xb2\xfe\x78")
+ assert(tag[..] as str=="\xab\x6e\x47\xd4\x2c\xec\x13\xbd\xf5\x3a\x67\xb2\x12\x57\xbd\xdf")
+ clear byte[16]; tag2 byte[16]
+ seal(k256[..] as str,nonce[..] as str,"",clear[..] as str,out[..],tag2[..])?
+ assert(out[..] as str=="\xce\xa7\x40\x3d\x4d\x60\x6b\x6e\x07\x4e\xc5\xd3\xba\xf3\x9d\x18")
+ assert(tag2[..] as str=="\xd0\xd1\xc8\xa7\x99\x99\x6b\xf0\x26\x5b\x98\xb5\xd4\x8a\xb9\x19")
+
+test "AES-GCM NIST partial block and associated data vector":
+ key="\xfe\xff\xe9\x92\x86\x65\x73\x1c\x6d\x6a\x8f\x94\x67\x30\x83\x08"
+ nonce="\xca\xfe\xba\xbe\xfa\xce\xdb\xad\xde\xca\xf8\x88"
+ aad="\xfe\xed\xfa\xce\xde\xad\xbe\xef\xfe\xed\xfa\xce\xde\xad\xbe\xef\xab\xad\xda\xd2"
+ plain="\xd9\x31\x32\x25\xf8\x84\x06\xe5\xa5\x59\x09\xc5\xaf\xf5\x26\x9a\x86\xa7\xa9\x53\x15\x34\xf7\xda\x2e\x4c\x30\x3d\x8a\x31\x8a\x72\x1c\x3c\x0c\x95\x95\x68\x09\x53\x2f\xcf\x0e\x24\x49\xa6\xb5\x25\xb1\x6a\xed\xf5\xaa\x0d\xe6\x57\xba\x63\x7b\x39"
+ expected="\x42\x83\x1e\xc2\x21\x77\x74\x24\x4b\x72\x21\xb7\x84\xd0\xd4\x9c\xe3\xaa\x21\x2f\x2c\x02\xa4\xe0\x35\xc1\x7e\x23\x29\xac\xa1\x2e\x21\xd5\x14\xb2\x54\x66\x93\x1c\x7d\x8f\x6a\x5a\xac\x84\xaa\x05\x1b\xa3\x0b\x39\x6a\x0a\xac\x97\x3d\x58\xe0\x91"
+ out byte[60]; tag byte[16]
+ seal(key,nonce,aad,plain,out[..],tag[..])?
+ assert(out[..] as str==expected&&tag[..] as str=="\x5b\xc9\x4f\xbc\x32\x21\xa5\xdb\x94\xfa\xe9\x5a\xe7\x12\x1a\x47")
+
+test "AES-GCM authenticates before writing plaintext":
+ k byte[16]; nonce byte[12]; ct byte[16]; tag byte[16]; pt byte[16]
+ seal(k[..] as str,nonce[..] as str,"aad","payload payload!",ct[..],tag[..])?
+ for i..16: pt[i]=0xa5
+ tag[0]^=1; bad=false
+ open(k[..] as str,nonce[..] as str,"aad",ct[..] as str,tag[..] as str,pt[..]) !badtag: bad=true
+ assert(bad&&pt[0]==0xa5&&pt[15]==0xa5)

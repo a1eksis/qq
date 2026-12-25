@@ -1,0 +1,163 @@
+/// TLS 1.3 cipher-suite hash and key schedule selection for the client.
+
+import std/crypto; import std/tls13; import std/_tls13_384
+
+const CS_AES_128_GCM_SHA256 half = 0x1301
+const CS_AES_256_GCM_SHA384 half = 0x1302
+const CS_CHACHA20_POLY1305_SHA256 half = 0x1303
+const HASH_SHA256 = 32
+const HASH_SHA384 = 48
+
+/// Keeps both key-schedule layouts and selects one from ServerHello's cipher suite.
+struct SuiteState:
+ cipher half
+ sha256 tls13.KeySchedule
+ sha384 _tls13_384.KeySchedule
+
+new(cipher half) SuiteState!badlen uses alloc:
+ if !(cipher in CS_AES_128_GCM_SHA256,CS_AES_256_GCM_SHA384,CS_CHACHA20_POLY1305_SHA256): fail badlen
+ if cipher==CS_AES_256_GCM_SHA384:
+  ks=_tls13_384.key_schedule_init("")?
+  return SuiteState{=cipher sha384=ks}
+ ks=tls13.key_schedule_init("")?
+ SuiteState{=cipher sha256=ks}
+
+/// Returns the transcript hash length selected by the cipher suite.
+SuiteState.hash_bytes() uint: if cipher==CS_AES_256_GCM_SHA384: HASH_SHA384 else: HASH_SHA256
+
+/// Hashes the current handshake transcript using the cipher suite's hash.
+SuiteState.hash_transcript(tr *tls13.Transcript,out []byte)!badlen uses alloc:
+ if out.len!=hash_bytes(): fail badlen
+ if cipher==CS_AES_256_GCM_SHA384: tr.hash384(out)?
+ else: tr.hash(out)?
+
+/// Derives handshake secrets from the transcript through ServerHello.
+SuiteState.derive_handshake(shared str,tr *tls13.Transcript)!badlen uses alloc:
+ th byte[HASH_SHA384]; n=hash_bytes(); hash_transcript(tr,th[..n])?
+ if cipher==CS_AES_256_GCM_SHA384:
+  _tls13_384.derive_handshake_into(&sha384,shared,th[..n] as str)?
+ else:
+  sha256.derive_handshake(shared,th[..n] as str)?
+ crypto.ct_zero_slice(th[..])
+
+/// Derives server and client handshake traffic states.
+SuiteState.handshake_traffic_states() (tls13.TrafficState,tls13.TrafficState)!badlen uses alloc:
+ r tls13.TrafficState; w tls13.TrafficState
+ if cipher==CS_AES_256_GCM_SHA384:
+  r=_tls13_384.traffic_state(sha384.server_hs_secret[..] as str)?
+  w=_tls13_384.traffic_state(sha384.client_hs_secret[..] as str)?
+ else:
+  r=tls13.traffic_state_suite(sha256.server_hs_secret[..] as str,cipher)?
+  w=tls13.traffic_state_suite(sha256.client_hs_secret[..] as str,cipher)?
+ (r,w)
+
+/// Verifies server Finished or writes client Finished using the suite's hash.
+SuiteState.finished(server bool,transcript_hash str,out []byte)!badlen uses alloc:
+ if cipher==CS_AES_256_GCM_SHA384:
+  secret=if server: sha384.server_hs_secret[..] as str else: sha384.client_hs_secret[..] as str
+  _tls13_384.finished_verify(secret,transcript_hash,out)?
+ else:
+  secret=if server: sha256.server_hs_secret[..] as str else: sha256.client_hs_secret[..] as str
+  tls13.finished_verify(secret,transcript_hash,out)?
+
+/// Advances the selected schedule through server Finished.
+SuiteState.derive_master(transcript_hash str)!badlen uses alloc:
+ if cipher==CS_AES_256_GCM_SHA384: _tls13_384.derive_master_into(&sha384,transcript_hash)?
+ else: sha256.derive_master(transcript_hash)?
+
+/// Derives server and client application traffic states.
+SuiteState.application_traffic_states() (tls13.TrafficState,tls13.TrafficState)!badlen uses alloc:
+ r tls13.TrafficState; w tls13.TrafficState
+ if cipher==CS_AES_256_GCM_SHA384:
+  r=_tls13_384.traffic_state(sha384.server_app_secret[..] as str)?
+  w=_tls13_384.traffic_state(sha384.client_app_secret[..] as str)?
+ else:
+  r=tls13.traffic_state_suite(sha256.server_app_secret[..] as str,cipher)?
+  w=tls13.traffic_state_suite(sha256.client_app_secret[..] as str,cipher)?
+ (r,w)
+
+/// Applies the suite-specific TLS 1.3 traffic-secret update and resets record numbering.
+update_traffic_state(st *tls13.TrafficState)!badlen uses alloc:
+ if (*st).cipher==CS_AES_256_GCM_SHA384: _tls13_384.update_traffic_state(st)?
+ else: tls13.update_traffic_state_sha256(st)?
+
+/// Clears both key schedules after traffic states have been extracted.
+SuiteState.clear() uses alloc:
+ sha256.clear();_tls13_384.clear_into(&sha384)
+SuiteState.close() uses alloc: clear()
+
+test "TLS 1.3 suite state selects SHA-256 and SHA-384 lengths":
+ a=new(CS_AES_128_GCM_SHA256)?; b=new(CS_AES_256_GCM_SHA384)?; c=new(CS_CHACHA20_POLY1305_SHA256)?
+ assert(a.hash_bytes()==32&&b.hash_bytes()==48&&c.hash_bytes()==32)
+ bad=false; _=new(0xffff) !badlen { bad=true; SuiteState{} }; assert(bad)
+ iv byte[12]; key16 byte[16]; key32 byte[32]
+ bad=false; _=tls13.traffic_state_raw(key16[..],iv[..],CS_AES_256_GCM_SHA384) !badlen { bad=true; tls13.TrafficState{} }; assert(bad)
+ bad=false; _=tls13.traffic_state_raw(key16[..],iv[..],CS_CHACHA20_POLY1305_SHA256) !badlen { bad=true; tls13.TrafficState{} }; assert(bad)
+ bad=false; _=tls13.traffic_state_raw(key32[..],iv[..],CS_AES_128_GCM_SHA256) !badlen { bad=true; tls13.TrafficState{} }; assert(bad)
+
+test "TLS AES-256-GCM records roundtrip and authenticate before advancing":
+ key byte[32];iv byte[12]
+ for i..32: key[i]=i as byte
+ for i..12: iv[i]=i as byte
+ tx=tls13.traffic_state_raw(key[..],iv[..],CS_AES_256_GCM_SHA384)?
+ rx=tls13.traffic_state_raw(key[..],iv[..],CS_AES_256_GCM_SHA384)?
+ wire byte[96];n=tls13.encrypt_record_str(&tx,tls13.CT_APP_DATA,"qq TLS AES-256-GCM independent vector",wire[..])?
+ expected="\x17\x03\x03\x00\x36\x36\x73\xf6\x4f\x89\xb6\xe2\x5a\xc8\x12\xba\xb9\x84\xdf\x55\x2a\xc0\x9b\xa7\x5d\x9e\x1f\x3a\x0c\x5d\x09\x81\xe0\x73\x1d\x20\xc4\x64\x73\xda\x93\xdd\xd6\xd7\x2a\x4b\xa3\x6f\x5d\xd4\xfb\x7c\x43\xa6\x58\xf7\xe1\x63\x37"
+ assert(wire[..n] as str==expected)
+ out byte[64];ctype,pn=tls13.decrypt_record(&rx,wire[..n],out[..])?
+ assert(ctype==tls13.CT_APP_DATA&&out[..pn] as str=="qq TLS AES-256-GCM independent vector"&&tx.seq==1&&rx.seq==1)
+ wire[8]^=1;bad=false
+ _,_=tls13.decrypt_record(&rx,wire[..n],out[..]) catch { badtag: { bad=true; (0,0) } _: (0,0) }
+ assert(bad&&rx.seq==1)
+
+test "TLS KeyUpdate derives suite-specific traffic keys":
+ s256 byte[32]; s384 byte[48]
+ for i..32: s256[i]=i as byte
+ for i..48: s384[i]=i as byte
+ a=tls13.traffic_state_suite(s256[..] as str,CS_AES_128_GCM_SHA256)?
+ b=_tls13_384.traffic_state(s384[..] as str)?
+ a.seq=123; b.seq=456
+ update_traffic_state(&a)?; update_traffic_state(&b)?
+ assert(a.seq==0&&a.secret[..32] as str=="\x2c\xec\xd0\xa1\x75\x06\xef\x5f\xa7\x3e\xdc\x06\x2d\x6e\x7b\x53\x97\xcf\x07\x4e\xc1\xb4\xd8\xf9\x9a\x12\x07\x72\x93\x2f\x0b\x45")
+ assert(a.key[..16] as str=="\x05\xcd\xc7\x25\x1f\xb9\xf9\x25\x88\x9f\x80\xeb\xc1\xfd\x38\x5f"&&a.iv[..] as str=="\x4e\xf6\x8f\xed\x17\xd3\x9b\x5f\x23\xbb\x4b\x30")
+ assert(b.seq==0&&b.secret[..48] as str=="\x40\x13\x31\xb6\x3e\x9d\x59\xf2\x02\xe8\xf0\x41\x04\x2d\x95\x16\xf4\xcd\x7f\xa2\xe2\xee\x14\x63\x1d\x3b\x49\xfc\x34\x0d\x7a\xf3\x7f\xc2\xc0\xc9\xf2\x52\xd8\x03\x6f\x81\xec\x5b\x85\xcb\xe5\xdb")
+ assert(b.key[..] as str=="\xeb\x35\x4f\x3b\x48\x92\x4e\xd7\x8d\xe3\x4d\xd8\xaa\x6a\x6a\x0a\x51\xd8\x57\xdd\xad\x14\x54\xd5\xcf\xa7\xb6\x9f\x60\x71\x29\x11"&&b.iv[..] as str=="\x84\x78\xff\xbe\x4f\x2e\x54\x50\x78\x97\x75\xb3")
+
+test "TLS AES-256 suite derives handshake keys from transcript":
+ shared byte[32];for i..32: shared[i]=i as byte
+ tr=tls13.transcript_new();tr.update("ClientHello");tr.update("ServerHello")
+ th byte[48];tr.hash384(th[..])?
+ assert(th[..] as str=="\x57\xb1\x4b\x5a\xcb\xa7\xcc\xe6\xc3\x9e\x10\x6a\x40\xd8\x2b\x48\x82\x86\x70\xa2\xa6\x16\xfa\x6f\x82\x1f\x5c\x58\x10\x36\x5b\xc9\xb3\x41\xc3\x6f\x61\x7d\x84\xff\x10\x01\x8a\xdb\xbe\x18\x43\x6c")
+ suite=new(CS_AES_256_GCM_SHA384)?;suite.derive_handshake(shared[..] as str,&tr)?
+ r,w=suite.handshake_traffic_states()?
+ assert(r.secret[..48] as str=="\xd7\x4a\x59\x35\x02\xb0\x0c\xb0\x8c\x38\x05\x7d\x78\x51\x1b\xf6\x9a\x15\xfb\x6b\xdc\x81\xbd\x7f\x41\x2f\x66\xc3\x98\x14\xa9\xfd\x25\x03\xa9\x69\x12\xdc\x54\x57\x51\xda\x1d\xd0\xff\xc0\xbf\xb7")
+ assert(w.secret[..48] as str=="\xa3\x6b\x24\x84\x5d\xa0\x69\x2f\x8f\x97\xbf\xf3\x7e\xba\xf2\xd3\x75\x0d\x98\xe5\x3a\xbb\x3a\x2a\x0e\x3d\x7f\xc4\x84\xd7\x91\x52\xaf\xc4\xef\x08\xa2\x0c\x5a\x79\x42\x84\x06\x68\x11\x6b\xe6\xf8")
+ assert(r.key[..] as str=="\x4f\x22\x7b\xbd\xa5\x32\x3a\x13\x53\x1f\xf7\x7b\xa0\xc8\xf4\x80\x41\x7b\xfa\xb4\x3d\x02\xb3\x6c\xad\xd9\x4b\xe4\x2d\x25\x90\x80")
+ assert(r.iv[..] as str=="\xca\x70\x18\x5e\x57\x6e\x06\x1e\x88\x97\xcd\xbc")
+ suite.clear();r.clear();w.clear()
+
+test "TLS AES-256 Finished and application keys match independent HMAC reference":
+ shared byte[32];for i..32: shared[i]=i as byte
+ tr=tls13.transcript_new();tr.update("\x01\x00\x00\x0bClientHello");tr.update("\x02\x00\x00\x0bServerHello")
+ suite=new(CS_AES_256_GCM_SHA384)?;suite.derive_handshake(shared[..] as str,&tr)?
+ tr.update("\x08\x00\x00\x02\x00\x00")
+ before byte[48];suite.hash_transcript(&tr,before[..])?
+ verify byte[48];suite.finished(true,before[..] as str,verify[..])?
+ assert(verify[..] as str=="\xfa\xb4\x04\x0c\x7e\x3d\x5b\x2a\xc9\xac\x13\xff\x68\x38\xa5\xaf\x7c\xb6\x98\x3b\xbb\xe6\x86\xc8\xef\x1e\x95\x8f\x6f\x00\x15\x91\xd9\xf8\x88\xae\x7e\xca\x73\x62\x2e\xb5\xe2\xb7\x5f\xd2\xac\x12")
+ sf=str.buf_new();sf.push("\x14\x00\x00\x30");sf.push(verify[..] as str);tr.update(sf.as_str())
+ after byte[48];suite.hash_transcript(&tr,after[..])?;suite.derive_master(after[..] as str)?
+ r,w=suite.application_traffic_states()?
+ assert(r.secret[..48] as str=="\x88\xac\x78\x19\xe3\xc7\x5e\x8b\x83\x23\x51\x5b\x9a\x3e\xa3\x65\x2b\x56\x5e\x2c\xc5\x38\xc6\xf4\xfb\xcf\x77\x59\x9d\xb8\xa0\xd0\x36\xab\x3c\xbf\x54\x5e\x28\x66\xea\xe4\x84\xee\x28\xad\x2a\x9f")
+ assert(w.secret[..48] as str=="\xe7\x1b\xd9\x3f\x86\xd4\x76\xba\x16\xbf\xdd\xab\x65\x0b\xbc\xd3\x8f\x56\xa5\x89\x6d\xaf\x1a\xde\x1a\xd3\x1d\x9c\x56\xaf\x9c\xb0\xdb\x51\xba\x61\xc9\x6a\x5f\x23\xd6\xda\xf6\x57\xd6\x94\xbc\xe4")
+ assert(r.key[..] as str=="\xfd\xc6\xf4\xd6\x31\xd2\xcd\x04\x33\xb2\xfb\xf0\x3d\xbb\xe6\x77\x2a\xbd\x63\x2d\x1e\x4d\x75\xe9\x36\xea\x7c\xac\x49\x9f\x3a\x03"&&w.key[..] as str=="\x5f\x31\x53\xfd\x60\x67\x48\xa6\x8e\x74\x2a\xf0\x1e\x23\x18\x2a\xb7\xa6\x04\x8e\xcf\x9b\x48\x94\x1a\x6a\xcb\x75\x69\xaf\x6b\x5b")
+ suite.clear();r.clear();w.clear()
+
+test "TLS traffic state rejects cipher and key-size mismatch":
+ key byte[32]; iv byte[12]; st=tls13.TrafficState{key=key iv=iv seq=0 cipher=CS_AES_128_GCM_SHA256 key_len=32}
+ wire byte[64]; bad=false
+ one byte[1]=[120]
+ _=tls13.encrypt_record(&st,tls13.CT_APP_DATA,one[..],wire[..]) !badlen: bad=true
+ assert(bad&&st.seq==0)
+ rec byte[22]; rec[0]=tls13.CT_APP_DATA; rec[1]=3; rec[2]=3; rec[3]=0; rec[4]=17; bad=false
+ _,_=tls13.decrypt_record_str(&st,rec[..] as str,wire[..]) catch { badlen: { bad=true; (0,0) } _: (0,0) }
+ assert(bad&&st.seq==0)

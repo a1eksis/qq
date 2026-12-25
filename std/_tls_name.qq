@@ -1,0 +1,214 @@
+/// X.501 distinguished-name comparison for X.509 path construction.
+
+import std/str; import std/_tls_der
+
+_ci_directory_oid(oid str) bool:
+ oid in "\x55\x04\x03","\x55\x04\x04","\x55\x04\x05","\x55\x04\x06","\x55\x04\x07","\x55\x04\x08","\x55\x04\x09","\x55\x04\x0a","\x55\x04\x0b","\x55\x04\x0c","\x55\x04\x0d","\x55\x04\x0f","\x55\x04\x11","\x55\x04\x29","\x55\x04\x2a","\x55\x04\x2b","\x55\x04\x2c","\x55\x04\x41","\x09\x92\x26\x89\x93\xf2\x2c\x64\x01\x01"
+
+_ci_ia5_oid(oid str) bool:
+ oid=="\x09\x92\x26\x89\x93\xf2\x2c\x64\x01\x19"||oid=="\x2a\x86\x48\x86\xf7\x0d\x01\x09\x01"
+
+_ia5_valid(s str,t _tls_der.Tlv,domain bool) bool:
+ if t.tag!=0x16||t.head==t.end||t.end-t.head>255: return false
+ if domain&&(t.end-t.head>63||s[t.head]=='-'||s[t.end-1]=='-'): return false
+ for i in t.head..t.end:
+  c=s[i]
+  if domain:
+   if !('a'<=c&&c<='z')&&!('A'<=c&&c<='Z')&&!('0'<=c&&c<='9')&&c!='-': return false
+  elif c<0x21||c>0x7e: return false
+ true
+
+_fold_ascii(out *str.Buf,c byte,seen,pending *bool):
+ if c==' ' { if *seen: *pending=true; return }
+ if *pending { (*out).push_byte(' '); *pending=false }
+ (*out).push_byte(if 'A'<=c&&c<='Z': c+32 else: c); *seen=true
+
+_normalized(s str,t _tls_der.Tlv,fold_spaces bool) ?str.Buf uses alloc:
+ out=str.buf_new();seen=false;pending=false
+ if t.tag in 0x0c,0x13,0x14,0x16:
+  if t.end-t.head>1024: return none
+  for i in t.head..t.end:
+   c=s[i]; if c>127: return none
+   if c<0x20||c==0x7f: return none
+   if c==' '&&!fold_spaces: out.push_byte(c)
+   else: _fold_ascii(&out,c,&seen,&pending)
+ elif t.tag==0x1e:
+  if (t.end-t.head)%2!=0||t.end-t.head>2048: return none
+  i=t.head
+  while i<t.end:
+   c=((s[i] as uint)<<8)|(s[i+1] as uint); if c>127: return none
+   if c<0x20||c==0x7f: return none
+   if c==32&&!fold_spaces: out.push_byte(c as byte)
+   else: _fold_ascii(&out,c as byte,&seen,&pending)
+   i+=2
+ elif t.tag==0x1c:
+  if (t.end-t.head)%4!=0||t.end-t.head>4096: return none
+  i=t.head
+  while i<t.end:
+   c=((s[i] as uint)<<24)|((s[i+1] as uint)<<16)|((s[i+2] as uint)<<8)|(s[i+3] as uint)
+   if c>127: return none
+   if c<0x20||c==0x7f: return none
+   if c==32&&!fold_spaces: out.push_byte(c as byte)
+   else: _fold_ascii(&out,c as byte,&seen,&pending)
+   i+=4
+ else: return none
+ out
+
+_attr_equal(a,b str,at,bt _tls_der.Tlv) bool uses alloc:
+ aa=_tls_der.read_tlv(a,at.head,at.end) else return false
+ ba=_tls_der.read_tlv(b,bt.head,bt.end) else return false
+ if aa.tag!=6||ba.tag!=6||a[aa.head..aa.end]!=b[ba.head..ba.end]: return false
+ av=_tls_der.read_tlv(a,aa.end,at.end) else return false
+ bv=_tls_der.read_tlv(b,ba.end,bt.end) else return false
+ if av.end!=at.end||bv.end!=bt.end: return false
+ oid=a[aa.head..aa.end]
+ directory=_ci_directory_oid(oid)
+ ia5=_ci_ia5_oid(oid)
+ if !directory&&!ia5: return a[aa.end..av.end]==b[ba.end..bv.end]
+ if _ci_ia5_oid(oid):
+  domain=oid=="\x09\x92\x26\x89\x93\xf2\x2c\x64\x01\x19"
+  if !_ia5_valid(a,av,domain)||!_ia5_valid(b,bv,domain): return false
+ if oid=="\x55\x04\x06"&&(av.end-av.head!=2||bv.end-bv.head!=2): return false
+ if oid=="\x55\x04\x05"&&(av.end-av.head==0||av.end-av.head>64||bv.end-bv.head==0||bv.end-bv.head>64): return false
+ allowed=false
+ if oid=="\x55\x04\x05"||oid=="\x55\x04\x06": allowed=av.tag==0x13&&bv.tag==0x13
+ elif ia5: allowed=av.tag==0x16&&bv.tag==0x16
+ else: allowed=(av.tag in 0x0c,0x13,0x14,0x1c,0x1e)&&(bv.tag in 0x0c,0x13,0x14,0x1c,0x1e)
+ if !allowed: return false
+ if a[aa.end..av.end]==b[ba.end..bv.end]: return true
+ x=_normalized(a,av,directory) else return false
+ y=_normalized(b,bv,directory) else return false
+ x.as_str()==y.as_str()
+
+_der_gt(a,b str) bool:
+ n=if a.len<b.len: a.len else: b.len
+ for i..n: if a[i]!=b[i]: return a[i]>b[i]
+ a.len>b.len
+
+_attr_valid(s str,at _tls_der.Tlv) bool:
+ if at.tag!=0x30: return false
+ oid=_tls_der.read_tlv(s,at.head,at.end) else return false
+ if !_tls_der.valid_oid(s,oid): return false
+ value=_tls_der.read_tlv(s,oid.end,at.end) else return false
+ if value.end!=at.end: return false
+ raw=s[oid.head..oid.end]
+ if _ci_directory_oid(raw):
+  n=value.end-value.head
+  if n==0: return false
+  if raw=="\x55\x04\x06": return value.tag==0x13&&n==2
+  if raw=="\x55\x04\x05": return value.tag==0x13&&n<=64
+  if !(value.tag in 0x0c,0x13,0x14,0x1c,0x1e): return false
+  if value.tag==0x14:
+   for i in value.head..value.end: if s[i]<0x20||s[i]==0x7f: return false
+  elif value.tag==0x1e:
+   i=value.head
+   while i<value.end:
+    c=((s[i] as uint)<<8)|(s[i+1] as uint)
+    if c<0x20||c==0x7f: return false
+    i+=2
+  elif value.tag==0x1c:
+   i=value.head
+   while i<value.end:
+    c=((s[i] as uint)<<24)|((s[i+1] as uint)<<16)|((s[i+2] as uint)<<8)|(s[i+3] as uint)
+    if c<0x20||c==0x7f: return false
+    i+=4
+  elif value.tag==0x0c:
+   for i in value.head..value.end: if s[i]<0x20||s[i]==0x7f: return false
+  true
+ if _ci_ia5_oid(raw):
+  domain=raw=="\x09\x92\x26\x89\x93\xf2\x2c\x64\x01\x19"
+  return _ia5_valid(s,value,domain)
+ true
+
+_valid_name(s str,t _tls_der.Tlv,allow_empty,deep bool) bool:
+ if t.tag!=0x30||(!allow_empty&&t.head==t.end)||deep&&!_tls_der.valid_tree(s,t): return false
+ p=t.head
+ while p<t.end:
+  r=_tls_der.read_tlv(s,p,t.end) else return false
+  if r.tag!=0x31||r.head==r.end: return false
+  q=r.head; previous=0; previous_end=0; has_previous=false
+  while q<r.end:
+   a=_tls_der.read_tlv(s,q,r.end) else return false
+   if !_attr_valid(s,a): return false
+   if has_previous&&_der_gt(s[previous..previous_end],s[q..a.end]): return false
+   previous=q; previous_end=a.end; has_previous=true; q=a.end
+  p=r.end
+ true
+
+/// Validates an X.501 Name and known attribute value syntaxes before matching.
+valid_name(s str,t _tls_der.Tlv,allow_empty bool) bool: _valid_name(s,t,allow_empty,true)
+/// Validates Name structure for certificates whose complete DER tree was already checked.
+valid_name_parsed(s str,t _tls_der.Tlv,allow_empty bool) bool: _valid_name(s,t,allow_empty,false)
+
+_rdn_equal(a,b str,at,bt _tls_der.Tlv) bool uses alloc:
+ if at.tag!=0x31||bt.tag!=0x31: return false
+ av _tls_der.Tlv[64];bv _tls_der.Tlv[64];na=0;nb=0;p=at.head
+ while p<at.end:
+  if na>=64: return false
+  t=_tls_der.read_tlv(a,p,at.end) else return false
+  if t.tag!=0x30: return false
+  av[na]=t;na++;p=t.end
+ p=bt.head
+ while p<bt.end:
+  if nb>=64: return false
+  t=_tls_der.read_tlv(b,p,bt.end) else return false
+  if t.tag!=0x30: return false
+  bv[nb]=t;nb++;p=t.end
+ if na!=nb: return false
+ used bool[64]
+ for i..na:
+  found=false
+  for j..nb:
+   if !used[j]&&_attr_equal(a,b,av[i],bv[j]) { used[j]=true;found=true;break }
+  if !found: return false
+ true
+
+_equal(a,b str,deep bool) bool uses alloc:
+ if !deep&&a==b: return true
+ ar=_tls_der.read_tlv(a,0,a.len) else return false
+ br=_tls_der.read_tlv(b,0,b.len) else return false
+ if ar.tag!=0x30||br.tag!=0x30||ar.end!=a.len||br.end!=b.len: return false
+ if deep&&!_valid_name(a,ar,true,true)||deep&&!_valid_name(b,br,true,true): return false
+ if a==b: return true
+ ap=ar.head;bp=br.head
+ while ap<ar.end&&bp<br.end:
+  x=_tls_der.read_tlv(a,ap,ar.end) else return false
+  y=_tls_der.read_tlv(b,bp,br.end) else return false
+  if !_rdn_equal(a,b,x,y): return false
+  ap=x.end;bp=y.end
+ ap==ar.end&&bp==br.end
+
+/// Compares complete DER Names using their X.501 attribute matching rules.
+equal(a,b str) bool uses alloc: _equal(a,b,true)
+/// Compares Name fields borrowed from certificates that passed complete DER validation.
+equal_parsed(a,b str) bool uses alloc: _equal(a,b,false)
+
+test "X.501 name matching accepts equivalent ASCII DirectoryString encodings":
+ ca_printable="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x13\x02CA"
+ ca_utf8="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x0c\x02ca"
+ assert(equal(ca_printable,ca_utf8))
+ printable="\x30\x0f\x31\x0d\x30\x0b\x06\x03\x55\x04\x03\x13\x04Test"
+ utf8="\x30\x11\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x0c\x06 test "
+ other="\x30\x10\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Other"
+ assert(equal(printable,utf8)&&equal(utf8,printable))
+ assert(!equal(printable,other))
+ ou="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x0b\x13\x02CA"
+ assert(!equal(ca_printable,ou))
+ multi="\x30\x19\x31\x17\x30\x09\x06\x03\x55\x04\x03\x13\x02CA\x30\x0a\x06\x03\x55\x04\x0b\x13\x03Org"
+ reordered="\x30\x1b\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x13\x02CA\x31\x0c\x30\x0a\x06\x03\x55\x04\x0b\x13\x03Org"
+ assert(!equal(multi,reordered))
+ duplicate="\x30\x16\x31\x14\x30\x08\x06\x03\x55\x04\x03\x13\x01x\x30\x08\x06\x03\x55\x04\x03\x13\x01x"
+ mixed="\x30\x16\x31\x14\x30\x08\x06\x03\x55\x04\x03\x13\x01x\x30\x08\x06\x03\x55\x04\x03\x13\x01y"
+ assert(equal(duplicate,duplicate))
+ assert(!equal(duplicate,mixed))
+ uid_printable="\x30\x14\x31\x12\x30\x10\x06\x0a\x09\x92\x26\x89\x93\xf2\x2c\x64\x01\x01\x13\x02CA"
+ uid_utf8="\x30\x14\x31\x12\x30\x10\x06\x0a\x09\x92\x26\x89\x93\xf2\x2c\x64\x01\x01\x0c\x02ca"
+ malformed_cn="\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x02\x01\x01"
+ ia5_cn="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x16\x02ca"
+ bad_order="\x30\x16\x31\x14\x30\x08\x06\x03\x55\x04\x0b\x0c\x01y\x30\x08\x06\x03\x55\x04\x03\x0c\x01x"
+ bad_control="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x0c\x02x\x00"
+ empty_cn="\x30\x0b\x31\x09\x30\x07\x06\x03\x55\x04\x03\x0c\x00"
+ assert(equal(uid_printable,uid_utf8))
+ assert(!equal(malformed_cn,malformed_cn)&&!equal(ca_printable,ia5_cn)&&!equal(bad_control,bad_control)&&!equal(empty_cn,empty_cn))
+ if bad=_tls_der.read_tlv(bad_order,0,bad_order.len): assert(!valid_name(bad_order,bad,true))
+ else: assert(false)

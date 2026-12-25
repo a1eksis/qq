@@ -42,7 +42,7 @@ Each public module in `std/` has an API stability tier. Passing an implementatio
 | `Evolving` | `bufio`, `cli`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `glob`, `kv`, `mock`, `net`, `time` | I/O limits, [filesystem traversal](bench/test_fs_traversal.py) and [recovery tests](bench/test_kv_recovery.py) |
 | `Evolving` | `aead`, `crypto`, `decimal`, `ed25519`, `pq`, `rand`, `sha3`, `sha512`, `uuid`, `x25519` | Test vectors, input bounds and error handling |
 | `Evolving` | `csv`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `html`, `html_scan`, `json`, `json_builder`, `json_ext`, `png`, `regex`, `regex_ext`, `regex_glob`, `serde`, `tar`, `template`, `template_compile`, `template_html`, `toml`, `toml_idx`, `toml_scalar`, `unicode`, `xml`, `xml_decl`, `xml_name`, `yaml`, `yaml_idx`, `zip` | Resource limits, malformed inputs and [bounded parser fuzzing](bench/fuzz_tier3_parsers.py) |
-| `Evolving` | `cookies`, `dns`, `dns_name`, `h2`, `h2_hdr`, `hpack`, `http`, `http_frame`, `http_host`, `http_wire`, `multipart`, `tls`, `tls13`, `tls_hs`, `tls_net`, `url`, `ws`, `ws_wire` | Framing, resource limits and [protocol fuzzing](bench/fuzz_wave2b_proto.py) |
+| `Evolving` | `cookies`, `dns`, `dns_name`, `h2`, `h2_hdr`, `hpack`, `http`, `http_frame`, `http_host`, `http_tls`, `http_wire`, `multipart`, `tls`, `tls13`, `tls_hs`, `tls_net`, `url`, `ws`, `ws_wire` | Framing, resource limits and [protocol fuzzing](bench/fuzz_wave2b_proto.py) |
 | `Evolving` | `log`, `math`, `math3d`, `math_f32`, `stats`, `testing` | Cross-backend tests and boundary values |
 | `Evolving` | `gfx`, `ui`, `web`, `webaudio`, `webaudio_abi`, `webgl`, `webgl_abi`, `webgl_const`, `window` | Headless rendering and [browser tests](bench/web_features.py) |
 | `Evolving` | `metal`, `window_macos` | Native resource lifetimes, window teardown and buffer growth limits |
@@ -51,7 +51,7 @@ Each public module in `std/` has an API stability tier. Passing an implementatio
 
 [`std/gzip_enc`](std/gzip_enc.qq) offers compression levels 1, 6 and 9. The default is 6. The encoder can change how it chooses between stored, fixed and dynamic Huffman blocks. Compare the decompressed bytes when checking a round trip.
 
-[`std/tls_net`](std/tls_net.qq) authenticates the server by pinning its raw 32-byte Ed25519 public key. Pass that key as `server_pk`. An empty string disables server authentication. A non-empty `sni` tells the server which name you requested. The client does not verify hostnames or validate X.509 certificate chains against the Web PKI. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
+[`std/tls_net`](std/tls_net.qq) supports both pinned raw 32-byte Ed25519 keys (`dial` / `accept`) and WebPKI X.509 RSA/ECDSA verification (`dial_webpki`, also used by [`std/http_tls`](std/http_tls.qq)). For `dial`, pass a 32-byte `server_pk` to pin the server key or an empty string to disable server authentication. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
 
 ## Exit-Code Contract (`Stable v0.7+`)
 

@@ -1,0 +1,109 @@
+/// TLS 1.3 protected records for ChaCha20-Poly1305 and AES-GCM cipher suites.
+/// Sequence numbers advance only after a valid encryption or authenticated decryption.
+/// Pure safe `.qq`: zero `trust`, zero `uses mem`.
+
+import std/aead; import std/bytes: read_u16_be; import std/_tls_aes
+
+const CT_ALERT byte = 0x15; const CT_HANDSHAKE byte = 0x16; const CT_APP_DATA byte = 0x17
+const CS_AES_128_GCM_SHA256 half = 0x1301; const CS_AES_256_GCM_SHA384 half = 0x1302
+const CS_CHACHA20_POLY1305_SHA256 half = 0x1303
+const MAX_PLAINTEXT = 16384; const MAX_CIPHERTEXT = 16640
+const _MAX_SEQ uint = 0xffff_ffff_ffff_ffff
+
+_key_len_ok(cipher half,key_len uint) bool:
+ if cipher==CS_AES_128_GCM_SHA256: return key_len==16
+ if cipher==CS_AES_256_GCM_SHA384||cipher==CS_CHACHA20_POLY1305_SHA256: return key_len==32
+ false
+
+_nonce(iv *byte[12],seq uint,out *byte[12]):
+ for i..4: (*out)[i]=(*iv)[i]
+ (*out)[4]=(*iv)[4]^((seq>>56) as byte); (*out)[5]=(*iv)[5]^((seq>>48) as byte)
+ (*out)[6]=(*iv)[6]^((seq>>40) as byte); (*out)[7]=(*iv)[7]^((seq>>32) as byte)
+ (*out)[8]=(*iv)[8]^((seq>>24) as byte); (*out)[9]=(*iv)[9]^((seq>>16) as byte)
+ (*out)[10]=(*iv)[10]^((seq>>8) as byte); (*out)[11]=(*iv)[11]^(seq as byte)
+
+_clear_out(out []byte):
+ for i..out.len: out[i]=0
+
+_encrypt(key *byte[32],iv *byte[12],seq *uint,cipher half,key_len uint,ctype byte,plain str,pad uint,wire []byte) uint!badlen|seqovf:
+ if *seq==_MAX_SEQ: fail seqovf
+ if !_key_len_ok(cipher,key_len): fail badlen
+ if ctype<CT_ALERT||ctype>CT_APP_DATA||plain.len>MAX_PLAINTEXT||pad>255||((ctype==CT_HANDSHAKE||ctype==CT_ALERT)&&plain.len==0): fail badlen
+ inner_len=plain.len+1+pad; enc_len=inner_len+16; total=5+enc_len
+ if enc_len>MAX_CIPHERTEXT||wire.len<total: fail badlen
+ hdr byte[5]=[0x17,0x03,0x03,(enc_len>>8)&255,enc_len&255]
+ for i..5: wire[i]=hdr[i]
+ nonce byte[12]; _nonce(iv,*seq,&nonce); tag byte[16]
+ if cipher==CS_AES_128_GCM_SHA256||cipher==CS_AES_256_GCM_SHA384:
+  inner byte[16640]
+  defer crypto.ct_zero_slice(inner[..])
+  for i..plain.len: inner[i]=plain[i]
+  inner[plain.len]=ctype
+  for i..pad: inner[plain.len+1+i]=0
+  _tls_aes.seal((*key)[..key_len] as str,nonce[..] as str,hdr[..] as str,inner[..inner_len] as str,wire[5..5+inner_len],tag[..])?
+ else:
+  tail byte[256]; tail[0]=ctype
+  aead.seal_parts((*key)[..] as str,nonce[..] as str,hdr[..] as str,plain,tail[..1+pad] as str,wire[5..5+inner_len],tag[..])?
+ ot=wire[5+inner_len..total]; for i..16: ot[i]=tag[i]
+ *seq+=1; total
+
+/// Encrypts one TLS 1.3 record with optional zero padding.
+encrypt_record_padded(key *byte[32],iv *byte[12],seq *uint,cipher half,key_len uint,ctype byte,plain []byte,pad uint,wire []byte) uint!badlen|seqovf: _encrypt(key,iv,seq,cipher,key_len,ctype,plain as str,pad,wire)?
+/// Encrypts one TLS 1.3 record.
+encrypt_record(key *byte[32],iv *byte[12],seq *uint,cipher half,key_len uint,ctype byte,plain []byte,wire []byte) uint!badlen|seqovf: _encrypt(key,iv,seq,cipher,key_len,ctype,plain as str,0,wire)?
+/// Encrypts one borrowed TLS 1.3 record.
+encrypt_record_str(key *byte[32],iv *byte[12],seq *uint,cipher half,key_len uint,ctype byte,plain str,wire []byte) uint!badlen|seqovf: _encrypt(key,iv,seq,cipher,key_len,ctype,plain,0,wire)?
+
+/// Authenticates and decrypts a TLS 1.3 record, returning content type and plaintext length.
+decrypt_record_str(key *byte[32],iv *byte[12],seq *uint,cipher half,key_len uint,record str,out []byte) (byte,uint)!badlen|badrec|badtag|seqovf:
+ if *seq==_MAX_SEQ: fail seqovf
+ if !_key_len_ok(cipher,key_len): fail badlen
+ if record.len<22||record[0]!=0x17||record[1]!=0x03||record[2]!=0x03: fail badrec
+ enc_len=read_u16_be(record,3)
+ if enc_len<17||enc_len>MAX_CIPHERTEXT||5+enc_len!=record.len: fail badrec
+ inner_len=enc_len-16; nonce byte[12]; _nonce(iv,*seq,&nonce)
+ aad=record[..5]; ct=record[5..5+inner_len]; tag=record[5+inner_len..]
+ if cipher==CS_AES_128_GCM_SHA256||cipher==CS_AES_256_GCM_SHA384:
+  plain byte[16640]
+  defer crypto.ct_zero_slice(plain[..])
+  _tls_aes.open((*key)[..key_len] as str,nonce[..] as str,aad,ct,tag,plain[..inner_len]) catch { badlen: fail badlen badtag: { _clear_out(out); fail badtag } }
+  end=inner_len; while end>0&&plain[end-1]==0: end-=1
+  if end==0 { _clear_out(out); fail badrec }
+  ctype=plain[end-1]; n=end-1
+  if ctype<CT_ALERT||ctype>CT_APP_DATA||n>MAX_PLAINTEXT||(n==0&&(ctype==CT_HANDSHAKE||ctype==CT_ALERT)) { _clear_out(out); fail badrec }
+  if n>out.len { _clear_out(out); fail badlen }
+  for i..n: out[i]=plain[i]
+  *seq+=1; return (ctype,n)
+ elif out.len>=inner_len:
+  aead.open_str((*key)[..] as str,nonce[..] as str,aad,ct,tag,out[..inner_len]) catch { badlen: fail badlen badtag: { _clear_out(out); fail badtag } }
+ end=inner_len
+ if out.len>=inner_len:
+  while end>0&&out[end-1]==0: end-=1
+  if end==0: { _clear_out(out); fail badrec }
+  ctype=out[end-1]; n=end-1; out[n]=0
+  if ctype<CT_ALERT||ctype>CT_APP_DATA||n>MAX_PLAINTEXT||(n==0&&(ctype==CT_HANDSHAKE||ctype==CT_ALERT)): { _clear_out(out); fail badrec }
+  *seq+=1; return (ctype,n)
+ ok=true
+ aead.verify_tag_str((*key)[..] as str,nonce[..] as str,aad,ct,tag) catch { badlen: fail badlen badtag: ok=false }
+ if !ok { _clear_out(out); fail badtag }
+ pre=out.len&(~63); if pre>0: aead.chacha20_xor_str((*key)[..] as str,nonce[..] as str,1,ct[..pre],out[..pre])?
+ found=false; last_idx=0; last_val byte=0; off=pre; tmp byte[64]
+ defer crypto.ct_zero_slice(tmp[..])
+ while off<inner_len:
+  take=inner_len-off; if take>64: take=64
+  aead.chacha20_xor_str((*key)[..] as str,nonce[..] as str,1+((off>>6) as word),ct[off..off+take],tmp[..take])?
+  for j..take:
+   idx=off+j; v=tmp[j]
+   if idx<out.len: out[idx]=v
+   if v!=0 { if idx>out.len { _clear_out(out); fail badlen }; found=true; last_idx=idx; last_val=v }
+  off+=take
+ if !found:
+  end=pre; while end>0&&out[end-1]==0: end-=1
+  if end==0: { _clear_out(out); fail badrec }
+  last_idx=end-1; last_val=out[last_idx]
+ if last_val<CT_ALERT||last_val>CT_APP_DATA||last_idx>MAX_PLAINTEXT||(last_idx==0&&(last_val==CT_HANDSHAKE||last_val==CT_ALERT)): { _clear_out(out); fail badrec }
+ if last_idx<out.len: out[last_idx]=0
+ *seq+=1; (last_val,last_idx)
+
+/// Decrypts one TLS 1.3 record from a byte slice.
+decrypt_record(key *byte[32],iv *byte[12],seq *uint,cipher half,key_len uint,record []byte,out []byte) (byte,uint)!badlen|badrec|badtag|seqovf: decrypt_record_str(key,iv,seq,cipher,key_len,record as str,out)?

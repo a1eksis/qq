@@ -1,19 +1,33 @@
-/// Compresses a file into concatenated gzip members with a bounded input buffer.
+/// Compresses a file into one gzip member with a bounded input buffer.
 /// Rejects canonical input aliases and publishes output atomically.
-/// Each member is at most 65,535 input bytes and uses the requested qq profile.
+/// A rolling 32 KiB history window is retained across dynamic blocks.
 
 import std/fs
 import std/gzip_enc as gzip
 import std/io
 import std/os
+import std/str
 import std/vec
 
 const _CHUNK = 65535
 
+_level_arg(arg str) uint:
+ if arg == "1": return 1
+ if arg == "6": return 6
+ if arg == "9": return 9
+ 0
+
 main() int uses io alloc:
- if os.argc()!=3:
-  io.eprintln("usage: qq-gzip INPUT OUTPUT")
+ argc=os.argc()
+ if argc!=3&&argc!=4:
+  io.eprintln("usage: qq-gzip INPUT OUTPUT [LEVEL 1|6|9]")
   return 2
+ level=6
+ if argc==4:
+  level=_level_arg(os.argv(3))
+  if level==0:
+   io.eprintln("qq-gzip: level must be 1, 6, or 9")
+   return 2
  src=fs.open(os.argv(1)) !open: { io.eprintln("qq-gzip: cannot open input"); return 1 }
  src_path=fs.real_path(os.argv(1)) !io: { src.close(); io.eprintln("qq-gzip: cannot resolve input path"); return 1 }
  same=false
@@ -22,17 +36,15 @@ main() int uses io alloc:
   same=src_path.as_str()==dst_path.as_str()
  if same: { src.close(); io.eprintln("qq-gzip: output aliases input"); return 1 }
  dst=fs.atomic_file(os.argv(2),0o644) !open|io: { src.close(); io.eprintln("qq-gzip: cannot create output"); return 1 }
- use buf=vec.zeros<byte>(_CHUNK); total=0
+ use buf=vec.zeros<byte>(_CHUNK); use enc=gzip.encoder(level); use out=str.buf_new()
  while true:
   n=src.read_into(buf.as_slice()) !read: { src.close(); dst.close(); io.eprintln("qq-gzip: read failed"); return 1 }
   if n==0: break
-  part=gzip.compress_level(buf.as_slice()[..n],6)
-  dst.write_all(part.as_str()) !write: { part.close(); src.close(); dst.close(); io.eprintln("qq-gzip: write failed"); return 1 }
-  part.close(); total+=n
- if total==0:
-  empty=gzip.compress_level(buf.as_slice()[..0],6)
-  dst.write_all(empty.as_str()) !write: { empty.close(); src.close(); dst.close(); io.eprintln("qq-gzip: write failed"); return 1 }
-  empty.close()
+  enc.write(buf.as_slice()[..n] as str,&out)
+  dst.write_all(out.as_str()) !write: { src.close(); dst.close(); io.eprintln("qq-gzip: write failed"); return 1 }
+  out.clear()
+ enc.finish(&out)
+ dst.write_all(out.as_str()) !write: { src.close(); dst.close(); io.eprintln("qq-gzip: write failed"); return 1 }
  dst.commit() !write|io: { src.close(); dst.close(); io.eprintln("qq-gzip: cannot publish output"); return 1 }
  src.close(); dst.close()
  0

@@ -12,7 +12,6 @@ const _HSIZE = 32768
 const _WSIZE = 32768
 const _WMASK = 32767
 const _CHUNK = 65535
-const _MAX_CHAIN = 6
 
 // RFC 1951 §3.2.6 literals: (width << 9) | reversed code.
 const _LIT_LUT half[256] = [
@@ -101,7 +100,7 @@ _match_len(s str,a,b,max_len uint) uint:
  k
 
 // Continues hash-chain search starting at `v0` (caller already checked head if `best_l > 3`).
-// `v0_cur4 = (v0 << 32) | cur4`; `cfg = (max_len << 48) | (steps << 32) | (best_l << 16) | init_d`.
+// `v0_cur4 = (v0 << 32) | cur4` and `cfg = (max_len << 48) | (steps << 32) | (best_l << 16) | init_d`.
 // Returns packed `(best_len << 16) | best_dist`, or 0 if no match beats `min_len`.
 _find_chain(s str,pos uint,prev []u32,v0_cur4,cfg uint) uint:
  n=s.len; max_len=cfg>>48; steps=(cfg>>32)&0xffff; best_l=(cfg>>16)&0xffff; best_d=cfg&0xffff
@@ -329,19 +328,12 @@ _deflate_fixed_into(src str,out *str.Buf,chain_limit uint) uses alloc:
  if bn>0: out.push_byte((bb&0xff) as byte)
 
 /// Appends the smaller fixed-Huffman or dynamic-Huffman encoding at level 1, 6, or 9.
+/// One-shot inputs above 65,535 bytes use the fixed-Huffman fast path.
 deflate_level_into(src str,out *str.Buf,level uint) uses alloc:
  chain=if level<=1: 4 elif level>=9: 128 else: 32
- use fixed=str.buf_new(); _deflate_fixed_into(src,&fixed,chain)
  n=src.len
- if n>_CHUNK: { out.push(fixed.as_str()); return }
- if n>=8192:
-  freq uint[256]; distinct=0; peak=0
-  for i..n:
-   b=src[i] as uint
-   if freq[b]==0: distinct++
-   freq[b]++
-   if freq[b]>peak: peak=freq[b]
-  if distinct>200&&peak*128<n: { out.push(fixed.as_str()); return }
+ if n>_CHUNK: { _deflate_fixed_into(src,out,chain); return }
+ use fixed=str.buf_new(); _deflate_fixed_into(src,&fixed,chain)
  use dyn=dynamic.deflate_level(src,level)
  out.push(if dyn.len>0&&dyn.len<fixed.len: dyn.as_str() else: fixed.as_str())
 
@@ -399,12 +391,13 @@ struct Encoder:
  _bits, _nbits uint
  _crc, _size word
  _started bool
+ _level uint
 
 /// Starts streaming gzip compression. With `use e=gzip_enc.encoder()`, call
 /// `e.write(chunk, &dst)` for each chunk and `e.finish(&dst)` once per member.
 /// To write compressed files, call `file.write_all(dst.as_str())?`
 /// then `dst.clear()` after each write and after finish.
-encoder() Encoder: Encoder{}
+encoder(level uint=6) Encoder: Encoder{_level=level}
 
 // Hold the last block until finish so only that block sets BFINAL.
 // After the first block, pending starts with the previous 32 KiB of history.
@@ -412,17 +405,10 @@ Encoder._block(dst *str.Buf,last bool) uses alloc:
  s=_pending.as_str(); start=if _started: _WSIZE else: 0; n=s.len-start
  if !_started: _header(dst)
  _crc=bytes.crc32(s[start..],_crc); _size+=n as word
- if last&&!_started: deflate_into(s,dst)
+ if last&&!_started: dynamic.deflate_level_into(s,dst,_level)
  else:
-  use head=vec.zeros<u32>(_HSIZE); use prev=vec.zeros<u32>(_WSIZE)
-  wbuf byte[4096]; pos=0
-  while pos+4<=start&&n>=258:
-   h=((bytes.read_u32_le(s,pos)*2654435761)>>(32-_HBITS))&(_HSIZE-1)
-   prev[pos]=head[h]; head[h]=(pos+1) as u32; pos+=43
-  dst.reserve(n+(n>>3)+32)
-  bb,bn=_encode_chunk(s,start,s.len,last as uint,head.as_slice(),prev.as_slice(),_HSIZE-1,_WSIZE-1,wbuf[..],dst,_bits,_nbits,_MAX_CHAIN)
+  bb,bn=dynamic.history_block_into(s,start,dst,last as uint,_bits,_nbits,_level)
   _bits=bb; _nbits=bn
-  if last&&bn>0: dst.push_byte(bb as byte)
  if last: _pending.clear()
  else:
   bytes.copy_within(_pending[..],0,_pending.len-_WSIZE,_WSIZE)

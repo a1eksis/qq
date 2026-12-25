@@ -352,18 +352,20 @@ test "http PQ HTTPS loopback (Content-Length, chunked, order, close_notify, badc
  seed byte[32]; pk byte[32]; ed25519.keygen(seed[..], pk[..])?; sd = seed[..] as str; pks = pk[..] as str
  cli1, srv1 = _pq_pair(&sv, port, sd, pks)?; http.write_resp_tls_timeout(&srv1, 200, "text/plain", "pq-ok", 5000)?
  ord_h = "X-First: 1\r\nHost: pq.local\r\nX-Second: 2\r\n"
- r1 = http.send_tls_timeout(&cli1, "POST", "pq.local", port, "/ord", ord_h, "hi", 1024, 5000, true, 2000)?
+ r1 = http.send_tls_timeout(&cli1, "POST", "pq.local", port, "/ord", ord_h, "hi", 1024, 5000, true, 2000, true)?
  rq1 = http.read_req_tls_timeout(&srv1, 1024, 2000, 5000)?; oc = _hdr_csv(&rq1)
  assert(r1.status == 200 && r1.body() == "pq-ok" && (r1.header("content-type") ?? "") == "text/plain")
  assert(rq1.method() == "POST" && rq1.path() == "/ord" && rq1.body() == "hi")
  assert(oc.as_str() == "X-First,Host,X-Second,Connection,Content-Length")
+ assert((rq1.header("connection") ?? "") == "keep-alive")
  cli1.shutdown(); srv1.shutdown()
  cli2, srv2 = _pq_pair(&sv, port, sd, pks)?
  http.write_resp_ex_tls(&srv2, 200, "Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n", "")?
  http.write_chunk_tls(&srv2, "pq-")?; http.write_chunk_tls(&srv2, "")?
  http.write_chunk_tls(&srv2, "chunked")?; http.write_chunk_end_tls(&srv2)?
- r2 = http.send_tls(&cli2, "GET", "pq.local", 443, "/ch", "", "", 1024)?; rq2 = http.read_req_tls(&srv2, 1024)?
+ r2 = http.send_tls(&cli2, "GET", "pq.local", 443, "/ch", "", "", 1024, false, true)?; rq2 = http.read_req_tls(&srv2, 1024)?
  assert(r2.status == 200 && r2.body() == "pq-chunked" && (rq2.header("host") ?? "") == "pq.local")
+ assert((rq2.header("connection") ?? "") == "keep-alive")
  cli2.shutdown(); srv2.shutdown()
  cli3, srv3 = _pq_pair(&sv, port, sd, pks)?; srv3.write_all("HTTP/1.1 200 OK\r\n\r\nby-eof")?; srv3.shutdown()
  r3 = http.send_tls(&cli3, "GET", "pq.local", port, "/eof", "", "", 1024)?

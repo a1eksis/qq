@@ -1,5 +1,5 @@
 /// Checked HTTP/1.1 lexical primitives and internal wire/HTTPS helpers. End offsets are exclusive.
-import std/bytes; import std/net; import std/os; import std/str
+import std/bytes; import std/http_frame; import std/net; import std/str; import std/tls_net; import std/url
 
 const _S20 = 0x2020_2020_2020_2020; const _S21 = 0x2121_2121_2121_2121; const _S01 = 0x0101_0101_0101_0101; const _S80 = 0x8080_8080_8080_8080
 // HTTP token characters, one bit per byte value.
@@ -154,52 +154,93 @@ pkg put_small_req(dst []byte, method, host str, port uint, path, authority str, 
   if port != def_port { dst[o] = ':'; o = put_u64(dst, o + 1, port) }
  put(dst, o, if keep: "\r\nConnection: keep-alive\r\n\r\n" else: "\r\nConnection: close\r\n\r\n")
 
-_version_part(s str,pos *uint) ?uint:
- i=*pos
- if i>=s.len||s[i]<'0'||s[i]>'9': return none
- v=0
- while i<s.len&&'0'<=s[i]<='9':
-  d=(s[i]-'0') as uint
-  if v>1844674407370955161||(v==1844674407370955161&&d>5): return none
-  v=v*10+d; i++
- *pos=i
- v
+_https_once(address str,max_body,dl uint) (str.Buf,uint,str.Buf)!io|fetch|limit uses net io alloc:
+ u,target=url.parse_target(address) !badurl { fail fetch }
+ if u.scheme!="https": fail fetch
+ path=url.normalize_path(u.path)
+ if q=str.index_of_byte(target,'?'): path.push(target[q..])
+ ts=tls_net.dial_webpki_deadline(u.host,u.port,"",dl) !_ { fail fetch }
+ defer ts.shutdown_deadline(dl)
+ req=http_frame.build_req("GET",u.host,u.port,path.as_str(),"","",false,443) !badhttp { fail fetch }
+ ts.write_all_deadline(req.as_str(),dl) !net { fail fetch } !badlen|seqovf|closed { fail fetch }
+ hdr_ms=if net.deadline_remaining(dl)>10000: 10000 else: net.deadline_remaining(dl)
+ hdr_dl=net.deadline_after(hdr_ms) !net { fail fetch }; if hdr_dl>dl: hdr_dl=dl
+ raw,hs,head=http_frame.read_tls(&ts,max_body,0,hdr_dl,dl) !limit { fail limit } !_ { fail fetch }
+ location=str.buf_new(); found=false
+ for h in hs:
+  name=raw.as_str()[h.name_off..h.name_off+h.name_len]
+  if str.eq_ignore_ascii(name,"location"):
+   if found: fail fetch
+   found=true; location.push(raw.as_str()[h.val_off..h.val_off+h.val_len])
+ hs.close()
+ if head.boff>raw.len: fail fetch
+ body=str.buf_from(raw.as_str()[head.boff..])
+ (body,head.status,location)
 
-_version_at_least_8_4(s str) bool:
- if !str.starts_with(s,"curl "): return false
- p=5
- major=_version_part(s,&p) else return false
- if p>=s.len||s[p]!='.': return false
- p++
- minor=_version_part(s,&p) else return false
- if p>=s.len||s[p]!='.': return false
- p++
- _patch=_version_part(s,&p) else return false
- if p<s.len&&!(s[p] in ' ','\t','\r','\n'):
-  // Accept vendor or prerelease suffixes like `-DEV`, `-ubuntu1`, `+dfsg`, or `.1`.
-  if !(s[p] in '-','+','_','.'): return false
-  p++
-  if p>=s.len||s[p] in ' ','\t','\r','\n': return false
-  while p<s.len&&!(s[p] in ' ','\t','\r','\n'):
-   if s[p]<0x21||s[p]>0x7e: return false
-   p++
- major>8||(major==8&&minor>=4)
+_uri_scheme_end(s str) ?uint:
+ if s.len==0||!('A'<=s[0]&&s[0]<='Z')&&!('a'<=s[0]&&s[0]<='z'): return none
+ i=1
+ while i<s.len:
+  c=s[i]
+  if c==':': return i
+  if !('A'<=c&&c<='Z')&&!('a'<=c&&c<='z')&&!('0'<=c&&c<='9')&&!(c in '+','-','.'): return none
+  i++
+ none
 
-pkg curl_at_least_8_4() bool!io uses io alloc:
- res=os.capture(["curl","-q","--version"],4096) !io { fail io } !_ { return false }
- if !res.ok()||res.stdout.len==0: return false
- _version_at_least_8_4(res.stdout.as_str())
+_resolve_https(base,location str) ?str.Buf uses alloc:
+ if location.len==0||location[0]=='#': return none
+ if scheme_end=_uri_scheme_end(location):
+  if !str.eq_ignore_ascii(location[..scheme_end],"https")||location.len<scheme_end+3||location[scheme_end+1..scheme_end+3]!="//": return none
+  parsed,_=url.parse_target(location) !badurl { return none }
+  if parsed.scheme=="https": return str.buf_from(location)
+  return none
+ burl=url.parse_target(base) !badurl { return none }
+ if burl.0.scheme!="https": return none
+ if str.starts_with(location,"//"):
+  next=str.buf_with_cap(location.len+6); next.push("https:"); next.push(location); return next
+ colon=str.index_of_byte(base,':') else return none
+ auth=colon+3; auth_end=auth
+ while auth_end<base.len&&!(base[auth_end] in '/','?','#'): auth_end++
+ out=str.buf_with_cap(base.len+location.len+8); out.push(base[..auth_end])
+ if location[0]=='/' { out.push(location); return out }
+ path=burl.0.path
+ if location[0]=='?':
+  if path.len==0: out.push("/") else: out.push(path)
+  out.push(location); return out
+ if path.len==0: out.push("/")
+ else:
+  slash=0; for j,c in path: if c=='/': slash=j
+  out.push(path[..slash+1])
+ out.push(location); out
 
+/// Fetches an HTTPS URL with native TLS 1.3 WebPKI validation and at most eight same-scheme redirects.
 pkg https_get(address str,max_body,timeout_s uint) str.Buf!io|fetch|limit uses net io alloc:
- if !curl_at_least_8_4()?: fail fetch
- cap=max_body; cap min=0x7fff_ffff_ffff_ffff; cap max=1; size=f"{cap}"; secs=f"{timeout_s}"
- cmd str[15]=["curl","-q","-fsSLg","--proto","=https","--proto-redir","=https",
-  "--max-redirs","8","--max-time",secs.as_str(),"--max-filesize",size.as_str(),
-  "--",address]
- res=os.capture(cmd[..],max_body) !limit { fail limit } !io { fail io } !exec { fail fetch }
- if res.code==63: fail limit
- res.code==0 else fetch
- res.take_stdout()
+ if timeout_s==0||timeout_s>86400: fail fetch
+ dl=net.deadline_after((timeout_s*1000) as int) !net { fail fetch }
+ current=str.buf_from(address)
+ for redirects..9:
+  body,status,location=_https_once(current.as_str(),max_body,dl)?
+  if 200<=status&&status<300 { location.close(); return body }
+  body.close()
+  if !(status in 301,302,303,307,308)||redirects==8: fail fetch
+  next=_resolve_https(current.as_str(),location.as_str()) else fail fetch
+  location.close(); current.close(); current=next
+ fail fetch
+
+test "HTTPS redirects preserve the scheme and resolve relative locations":
+ if root=_resolve_https("https://example.test/a/b?q=1","/next?x=2"):
+  assert(root.as_str()=="https://example.test/next?x=2")
+ else: assert(false)
+ if relative=_resolve_https("https://example.test/a/b?q=1","c"):
+  assert(relative.as_str()=="https://example.test/a/c")
+ else: assert(false)
+ if query=_resolve_https("https://example.test/a/b?q=1","?x=2"):
+  assert(query.as_str()=="https://example.test/a/b?x=2")
+ else: assert(false)
+ assert(_resolve_https("https://example.test/a","http://example.test/b")==none)
+ assert(_resolve_https("https://example.test/a","ftp://cdn.test/x")==none)
+ assert(_resolve_https("https://example.test/a","mailto:ops@example.test")==none)
+ assert(_resolve_https("https://example.test/a","https:relative")==none)
 
 test "wire bounds, numeric framing and line endings":
  assert((decimal("18446744073709551615") ?? 0)==0xffff_ffff_ffff_ffff)
@@ -220,17 +261,3 @@ test "wire token and field value alphabets":
   assert((token(s,0,1)!=none)==name)
   assert(clean(s,false)==val&&(value_end(s,0,1)!=none)==val)
   assert(clean(s,true)==(0x20<c<0x7f))
-
-test "curl guard requires unknown-length max-filesize support":
- assert(_version_at_least_8_4("curl 8.4.0 (x86_64) libcurl/8.4.0"))
- assert(_version_at_least_8_4("curl 9.0.0 libcurl/9.0.0"))
- assert(_version_at_least_8_4("curl 8.4.0-DEV libcurl/8.4.0-DEV"))
- assert(_version_at_least_8_4("curl 8.5.0-ubuntu1 (x86_64-pc-linux-gnu)"))
- assert(_version_at_least_8_4("curl 8.4.0+dfsg"))
- assert(_version_at_least_8_4("curl 8.4.0.1 libcurl/8.4.0.1"))
- assert(!_version_at_least_8_4("curl 8.3.99 libcurl/8.3.99"))
- assert(!_version_at_least_8_4("curl 8.3.99-DEV libcurl/8.3.99-DEV"))
- assert(!_version_at_least_8_4("curl 8.4 libcurl/8.4"))
- assert(!_version_at_least_8_4("curl 8.4.0x libcurl/8.4.0"))
- assert(!_version_at_least_8_4("curl 8.4.0- libcurl/8.4.0"))
- assert(!_version_at_least_8_4("not-curl 8.4.0"))

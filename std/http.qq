@@ -318,7 +318,7 @@ patch(host str, port uint, path, ct, body str, max_body uint) Resp!net|badhttp|l
 del(host str, port uint, path str, max_body uint) Resp!net|badhttp|limit uses alloc io net: request("DELETE", host, port, path, "", "", max_body)?
 
 /// Fetch an HTTP(S) URL into an owned buffer, up to max_body bytes.
-/// HTTP uses this module directly and returns only 2xx bodies. HTTPS uses curl 8.4+.
+/// HTTP and HTTPS use native clients and return only 2xx bodies.
 get_url(address str, max_body uint = 4194304, timeout_s uint = 15) str.Buf!badurl|fetch|limit|io uses net io alloc:
  u, target = url.parse_target(address)?; 0 < timeout_s <= 86400 else badurl
  if u.scheme == "https": return http_wire.https_get(address, max_body, timeout_s)?
@@ -414,17 +414,17 @@ _send_tls_raw_deadline(ts *tls_net.TlsStream, req_wire, method str,
  is_head = method == "HEAD"
  raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.response_kind(is_head, method == "CONNECT"), hdr_dl, tot_dl)?
  _response(raw, hs, h, is_head)
-/// Sends an HTTP/1.1 request over TLS with finite header (10 s), record-idle (30 s), and total (30 s) deadlines.
+/// Sends an HTTP/1.1 request over TLS with finite deadlines and optional keep-alive framing.
 send_tls(ts *tls_net.TlsStream, method, host str, port uint, path, hdrs, body str,
- max_body uint, raw_order bool = false) Resp!TlsHttpErr uses io alloc net:
- rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443)?
+ max_body uint, raw_order bool = false, keep_alive bool = false) Resp!TlsHttpErr uses io alloc net:
+ rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443, keep_alive)?
  _send_tls_raw_deadline(ts, rb.as_str(), method, max_body,
   net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?, net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)?
 /// Sends and reads one TLS HTTP exchange within total `timeout_ms` (and optional tighter `header_timeout_ms`).
 send_tls_timeout(ts *tls_net.TlsStream, method, host str, port uint, path, hdrs, body str,
  max_body uint, timeout_ms int, raw_order bool = false,
- header_timeout_ms ?int = none) Resp!TlsHttpErr uses io alloc net:
- rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443)?
+ header_timeout_ms ?int = none, keep_alive bool = false) Resp!TlsHttpErr uses io alloc net:
+ rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443, keep_alive)?
  tot = net.deadline_after(timeout_ms)?; hdr = if h = header_timeout_ms: net.deadline_after(h)? else: tot
  _send_tls_raw_deadline(ts, rb.as_str(), method, max_body, hdr, tot)?
 _request_pq_deadline(method, host str, port uint, path, hdrs, body, server_pk str,

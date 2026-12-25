@@ -1,0 +1,132 @@
+/// Small strict DER cursor used by the X.509 parser.
+
+import std/str
+
+/// One DER value. `head` is the first content byte and `end` is one past the value.
+struct Tlv: tag byte, head uint, end uint
+
+/// Reads one canonical low-tag-number DER value contained in `limit` bytes.
+read_tlv(s str, pos, limit uint) ?Tlv:
+ if pos>=limit||limit>s.len: return none
+ tag=s[pos]; if (tag&31)==31: return none
+ p=pos+1; if p>=limit: return none
+ first=s[p]; p++
+ n uint
+ if first<128: n=first as uint
+ else:
+  count=(first&127) as uint
+  if count==0||count>4||count>limit-p: return none
+  if s[p]==0: return none
+  n=0
+  for _..count:
+   if n>0x00ff_ffff: return none
+   n=(n<<8)|(s[p] as uint); p++
+  if n<128: return none
+ end=p+n
+ if end<p||end>limit: return none
+ Tlv{tag=tag head=p end=end}
+
+/// Checks a canonical positive DER INTEGER no larger than `max`.
+positive_small(s str,t Tlv,max uint) ?uint:
+ if t.tag!=2||t.head==t.end: return none
+ n=t.end-t.head; b=s[t.head]
+ if (b&128)!=0: return none
+ if n>1&&b==0&&(s[t.head+1]&128)==0: return none
+ if n>8: return none
+ v=0
+ for i..n:
+  if v>(max>>8): return none
+  v=(v<<8)|(s[t.head+i] as uint)
+ if v>max: return none
+ v
+
+/// Checks an OBJECT IDENTIFIER value for minimal, terminated base-128 arcs.
+valid_oid(s str,t Tlv) bool:
+ t.tag==6&&valid_oid_contents(s,t.head,t.end)
+
+/// Checks minimally encoded, terminated base-128 OID arcs in an implicit value.
+valid_oid_contents(s str,head,end uint) bool:
+ if head>=end||end>s.len: return false
+ i=head; arcs=0
+ while i<end:
+  first=s[i]; if first==0x80: return false
+  bytes=0
+  while true:
+   if i>=end: return false
+   b=s[i]; i++; bytes++
+   if (b&128)==0: break
+  arcs++
+ arcs>=1
+
+/// Checks a DER BIT STRING header and zero-valued unused tail bits.
+valid_bits(s str,t Tlv) bool:
+ if t.tag!=3||t.head==t.end: return false
+ unused=s[t.head]
+ if unused>7: return false
+ if t.end-t.head==1: return unused==0
+ unused==0||(s[t.end-1]&((1<<unused)-1))==0
+
+_tree(s str,t Tlv,depth uint,nodes *uint) bool:
+ if depth>24||*nodes>=4096: return false
+ (*nodes)++
+ if (t.tag>>6)==0:
+  kind=t.tag&31; constructed=(t.tag&32)!=0
+  if kind==0||kind==15: return false
+  if (kind==16||kind==17)&&!constructed: return false
+  if kind in 1,2,3,4,5,6,12,18,19,20,22,23,24,26,27,28,30&&constructed: return false
+ if (t.tag&0x20)!=0:
+  p=t.head; prev=""
+  while p<t.end:
+   if x=read_tlv(s,p,t.end):
+    raw=s[p..x.end]
+    if t.tag==0x31&&prev.len>0&&str.cmp(prev,raw)>0: return false
+    if !_tree(s,x,depth+1,nodes): return false
+    prev=raw; p=x.end
+   else: return false
+  return true
+ if t.tag==1: return t.end-t.head==1&&(s[t.head]==0||s[t.head]==0xff)
+ if t.tag==2||t.tag==0x0a:
+  if t.head==t.end: return false
+  if t.end-t.head==1: return true
+  return !((s[t.head]==0&&(s[t.head+1]&128)==0)||(s[t.head]==0xff&&(s[t.head+1]&128)!=0))
+ if t.tag==3: return valid_bits(s,t)
+ if t.tag==5: return t.head==t.end
+ if t.tag==6: return valid_oid(s,t)
+ if t.tag==0x0c: return str.is_utf8(s[t.head..t.end])
+ if t.tag==0x12:
+  for i in t.head..t.end: if s[i]!=' '&&(s[i]<'0'||s[i]>'9'): return false
+ if t.tag==0x13:
+  for i in t.head..t.end:
+   c=s[i]
+   if !('a'<=c&&c<='z')&&!('A'<=c&&c<='Z')&&!('0'<=c&&c<='9')&&!(c in ' ','\'','(',')','+',',','-','.','/',':','=','?'): return false
+ if t.tag==0x16:
+  for i in t.head..t.end: if s[i]>127: return false
+ if t.tag==0x1e:
+  if (t.end-t.head)%2!=0: return false
+  i=t.head
+  while i<t.end:
+   v=((s[i] as uint)<<8)|(s[i+1] as uint)
+   if v>=0xd800&&v<=0xdfff: return false
+   i+=2
+ if t.tag==0x1c:
+  if (t.end-t.head)%4!=0: return false
+  i=t.head
+  while i<t.end:
+   v=((s[i] as uint)<<24)|((s[i+1] as uint)<<16)|((s[i+2] as uint)<<8)|(s[i+3] as uint)
+   if v>0x10ffff||(v>=0xd800&&v<=0xdfff): return false
+   i+=4
+ true
+
+/// Recursively validates constructed DER with a 24-level and 4096-node cap.
+valid_tree(s str,t Tlv) bool:
+ nodes=0
+ _tree(s,t,0,&nodes)
+
+test "DER rejects noncanonical framing and primitive values":
+ for bad in ["\x30\x80\x00\x00","\x04\x81\x01x","\x1f\x01\x00","\x04\x82\x00\x80"]:
+  assert(read_tlv(bad,0,bad.len)==none)
+ for bad in ["\x01\x01\x01","\x02\x02\x00\x7f","\x06\x02\x80\x00","\x31\x06\x02\x01\x02\x02\x01\x01"]:
+  t=read_tlv(bad,0,bad.len)?
+  assert(!valid_tree(bad,t))
+ same="\x31\x06\x02\x01\x01\x02\x01\x01"; st=read_tlv(same,0,same.len)?
+ assert(valid_tree(same,st))

@@ -2,11 +2,14 @@
 /// RFC 8446 alert level validation, and Certificate entry extension TLV framing.
 
 import std/bytes: push_u16_be, push_u24_be, read_u16_be
+import std/aead
 import std/ed25519
 import std/net
 import std/rand
 import std/str
 import std/tls
+import std/_tls_record
+import std/_tls_suite
 import std/tls_net
 import std/tls13
 
@@ -268,17 +271,19 @@ test "tls_net validates alert level across plaintext handshake, encrypted handsh
  assert(_plain_alert_err(tls_net.ALERT_FATAL, tls_net.ALERT_USER_CANCELED)? == 2)
  assert(_plain_alert_err(tls_net.ALERT_WARNING, tls_net.ALERT_USER_CANCELED)? == 3)
  assert(_plain_alert_err(tls_net.ALERT_WARNING, tls_net.ALERT_CLOSE_NOTIFY)? == 3)
- assert(_plain_alert_err(tls_net.ALERT_FATAL, tls_net.ALERT_CLOSE_NOTIFY)? == 3)
+ assert(_plain_alert_err(tls_net.ALERT_FATAL, tls_net.ALERT_CLOSE_NOTIFY)? == 2)
  // Encrypted handshake alerts (via _skip_hs_alert).
  assert(_enc_hs_alert_err(0xff, tls_net.ALERT_USER_CANCELED)? == 1)
  assert(_enc_hs_alert_err(0x00, tls_net.ALERT_CLOSE_NOTIFY)? == 1)
  assert(_enc_hs_alert_err(tls_net.ALERT_FATAL, tls_net.ALERT_USER_CANCELED)? == 2)
+ assert(_enc_hs_alert_err(tls_net.ALERT_FATAL, tls_net.ALERT_CLOSE_NOTIFY)? == 2)
  assert(_enc_hs_alert_err(tls_net.ALERT_WARNING, tls_net.ALERT_USER_CANCELED)? == 3)
  assert(_enc_hs_alert_err(tls_net.ALERT_WARNING, tls_net.ALERT_CLOSE_NOTIFY)? == 3)
  // Encrypted application-data alerts (via _read_rec_into).
  assert(_app_alert_err(0xff, tls_net.ALERT_USER_CANCELED)? == 1)
  assert(_app_alert_err(0x00, tls_net.ALERT_CLOSE_NOTIFY)? == 1)
  assert(_app_alert_err(tls_net.ALERT_FATAL, tls_net.ALERT_USER_CANCELED)? == 2)
+ assert(_app_alert_err(tls_net.ALERT_FATAL, tls_net.ALERT_CLOSE_NOTIFY)? == 2)
  assert(_app_alert_err(tls_net.ALERT_WARNING, tls_net.ALERT_USER_CANCELED)? == 3)
  assert(_app_alert_err(tls_net.ALERT_WARNING, tls_net.ALERT_CLOSE_NOTIFY)? == 3)
 
@@ -313,3 +318,79 @@ test "tls_net and tls reject malformed or duplicate Certificate entry extension 
  frag_ok = _split_two(ok_ext.as_str(), 12)
  assert(tls.parse_cert_list(frag_ok.as_str(), true)? == 1)
  assert(_drive_cert_handshake(ok_ext.as_str(), seed[..], pk[..])? == 0)
+
+test "tls_net processes KeyUpdate and rotates both traffic directions":
+ ln=net.listen("127.0.0.1",0)?; port=ln.port()?
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..],pk[..])?
+ c=net.connect("127.0.0.1",port)?; s=ln.accept()?
+ ch=tls_net.client_start(&c,"key-update.local",tls13.GROUP_X25519)?
+ sh=tls_net.server_start(&s,seed[..] as str,pk[..] as str,tls13.GROUP_X25519)?
+ cli=tls_net.client_finish(c,&ch,pk[..] as str)?; srv=tls_net.server_finish(s,&sh)?
+ update byte[5]=[24,0,0,1,1]; wire byte[64]
+ n=tls13.encrypt_record(&srv.tx,tls13.CT_HANDSHAKE,update[..],wire[..])?
+ _=srv.conn.write_str(wire[..n] as str)?
+ _tls_suite.update_traffic_state(&srv.tx)?
+ srv.write_all("server traffic secret advanced")?
+ got=str.buf_new(); n=cli.read_record(&got)?
+ assert(n==30&&got.as_str()=="server traffic secret advanced"&&cli.tx.seq==0)
+ cli.write_all("client traffic secret advanced")?
+ got.clear(); n=srv.read_record(&got)?
+ assert(n==30&&got.as_str()=="client traffic secret advanced"&&srv.rx.seq==1)
+ srv.shutdown(); cli.shutdown(); ln.close()
+
+test "tls traffic state rejects wrong SHA-256 secret lengths without trapping":
+ short byte[31]; long byte[49]
+ short_rejected=false; long_rejected=false
+ _=tls13.traffic_state_suite(short[..] as str,tls13.CS_AES_128_GCM_SHA256) !badlen: short_rejected=true
+ _=tls13.traffic_state_suite(long[..] as str,tls13.CS_AES_128_GCM_SHA256) !badlen: long_rejected=true
+ assert(short_rejected&&long_rejected)
+
+test "ChaCha record bad tag clears caller plaintext buffer":
+ key byte[32]; iv byte[12]
+ for i..32: key[i]=(i+1) as byte
+ for i..12: iv[i]=(i*3+7) as byte
+ tx=0; wire byte[128]
+ msg="chacha bad tag"
+ n=_tls_record.encrypt_record_str(&key,&iv,&tx,_tls_record.CS_CHACHA20_POLY1305_SHA256,32,_tls_record.CT_APP_DATA,msg,wire[..])?
+ rx_ok=0; good_out byte[64]
+ ctype,good_len=_tls_record.decrypt_record_str(&key,&iv,&rx_ok,_tls_record.CS_CHACHA20_POLY1305_SHA256,32,wire[..n] as str,good_out[..])?
+ assert(ctype==_tls_record.CT_APP_DATA&&good_len==msg.len&&good_out[..good_len] as str==msg&&rx_ok==1)
+ wire[n-1]^=1; rx=0; out byte[64]
+ for i..64: out[i]=0xa5
+ rejected=false
+ _=_tls_record.decrypt_record_str(&key,&iv,&rx,_tls_record.CS_CHACHA20_POLY1305_SHA256,32,wire[..n] as str,out[..]) !badtag: rejected=true
+ assert(rejected&&rx==0)
+ for i..64: assert(out[i]==0)
+
+test "ChaCha authenticated bad record clears output for both buffer paths":
+ key byte[32]; iv byte[12]
+ for i..32: key[i]=(i+1) as byte
+ for i..12: iv[i]=(i*3+7) as byte
+ small_inner byte[1]=[1]; small_wire byte[64]
+ small_hdr byte[5]=[0x17,3,3,0,17]; for i..5: small_wire[i]=small_hdr[i]
+ small_tag byte[16]
+ aead.seal_str(key[..] as str,iv[..] as str,small_hdr[..] as str,small_inner[..] as str,small_wire[5..6],small_tag[..])?
+ for i..16: small_wire[6+i]=small_tag[i]
+ opened byte[1]; opened_ok=true
+ _=aead.open_str(key[..] as str,iv[..] as str,small_hdr[..] as str,small_wire[5..6] as str,small_tag[..] as str,opened[..]) !badlen: opened_ok=false !badtag: opened_ok=false
+ assert(opened_ok&&opened[0]==1)
+ small_len=22
+ small_out byte[64]; for i..64: small_out[i]=0xa5
+ small_seq=0; small_rejected=false
+ _=_tls_record.decrypt_record_str(&key,&iv,&small_seq,_tls_record.CS_CHACHA20_POLY1305_SHA256,32,small_wire[..small_len] as str,small_out[..]) !badrec: small_rejected=true
+ assert(small_rejected&&small_seq==0)
+ for i..64: assert(small_out[i]==0)
+ large_inner byte[100]
+ large_inner[20]=1
+ large_wire byte[128]
+ large_enc=116
+ large_hdr byte[5]=[0x17,3,3,(large_enc>>8) as byte,large_enc as byte]; for i..5: large_wire[i]=large_hdr[i]
+ large_tag byte[16]
+ aead.seal_str(key[..] as str,iv[..] as str,large_hdr[..] as str,large_inner[..] as str,large_wire[5..105],large_tag[..])?
+ for i..16: large_wire[105+i]=large_tag[i]
+ large_len=121
+ large_out byte[64]; for i..64: large_out[i]=0xa5
+ large_seq=0; large_rejected=false
+ _=_tls_record.decrypt_record_str(&key,&iv,&large_seq,_tls_record.CS_CHACHA20_POLY1305_SHA256,32,large_wire[..large_len] as str,large_out[..]) !badrec: large_rejected=true
+ assert(large_rejected&&large_seq==0)
+ for i..64: assert(large_out[i]==0)

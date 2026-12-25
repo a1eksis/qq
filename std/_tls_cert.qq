@@ -1,0 +1,67 @@
+/// Strict parser for TLS 1.3 initial-handshake Certificate messages.
+/// Parses bounded leaf-first X.509 entries and rejects duplicate or malformed extensions.
+
+import std/bytes: read_u16_be, read_u24_be
+import std/encoding
+import std/_tls_x509
+
+const MAX_CHAIN_DEPTH = 16
+const _MAX_CERT_EXTS = 64
+const _MAX_CERT_HS_BYTES = 1_048_576
+
+/// Parses a complete TLS 1.3 Certificate handshake into caller-owned certificate slots.
+parse_chain_message(msg str,out []_tls_x509.Certificate) ?uint:
+ if msg.len<8||msg.len>_MAX_CERT_HS_BYTES||msg[0]!=0x0b||read_u24_be(msg,1)!=msg.len-4: return none
+ if msg[4]!=0: return none
+ pos=5
+ if msg.len-pos<3: return none
+ list_len=read_u24_be(msg,pos); pos+=3
+ if list_len==0||list_len!=msg.len-pos: return none
+ list_end=pos+list_len; count=0
+ while pos<list_end:
+  if count>=MAX_CHAIN_DEPTH||count>=out.len||list_end-pos<5: return none
+  cert_len=read_u24_be(msg,pos); pos+=3
+  if cert_len==0||cert_len>list_end-pos-2: return none
+  der=msg[pos..pos+cert_len]; pos+=cert_len
+  if cert=_tls_x509.parse_cert(der): out[count]=cert
+  else: return none
+  ext_len=read_u16_be(msg,pos); pos+=2
+  if ext_len>list_end-pos: return none
+  ext_end=pos+ext_len; seen uint[64]; seen_len=0
+  while pos<ext_end:
+   if ext_end-pos<4||seen_len>=_MAX_CERT_EXTS: return none
+   eid=read_u16_be(msg,pos); elen=read_u16_be(msg,pos+2); pos+=4
+   if elen>ext_end-pos: return none
+   for i..seen_len: if seen[i]==eid: return none
+   seen[seen_len]=eid; seen_len+=1; pos+=elen
+  if pos!=ext_end: return none
+  count+=1
+ if pos!=list_end||count==0: return none
+ count
+
+test "X.509 accepts a 20-octet high-bit serial with DER sign padding":
+ der=encoding.hex_decode("3082032030820208a00302010202150080112233445566778899aabbccddeeff00112233300d06092a864886f70d01010b0500301f311d301b06035504030c1473657269616c2d626f756e646172792e74657374301e170d3236313232343138333234325a170d3236313232363138333234325a301f311d301b06035504030c1473657269616c2d626f756e646172792e7465737430820122300d06092a864886f70d01010105000382010f003082010a0282010100be0ff6e0917da5dd5622fa6ffc231711b208d126c747f836626cc02dcedbcc234d012ccd08c15f99cc8d5252f3f7cd9a4fe98ccb5d9f69a05b57ac9ff47c8b0de9be6592f6a37c3ef837581d55119d940385541e3e79062e10d1f9d17b4536f46e43d4a660b6a30043e2aaa84a830ac70bdbca5c117d914c62cdb75afbfaa5bd7471eaed514c872279313c9d1a6f639efe6fc1e3285cf206fb8a83411c992f5d0ec6d9c04ea84599a6fc3676cfd3ed4ab809593bc286a24ea2a456adc989dc169d1163f789d03789a31b6d630f458a80d9fe80597c61d117d9779ecd3b26b467fb5c3fb828fc745852bbfd8fb7ef136238a2ded4a12765ca8aa27ba48fbf2c510203010001a3533051301d0603551d0e04160414df2035dcc7a11c8e1707b889cf2c26c2a9fc7eef301f0603551d23041830168014df2035dcc7a11c8e1707b889cf2c26c2a9fc7eef300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101001ab9721ff0c82be9bb56e88a227c25aa36e01991c214bf39793d4a12fe02dc08602590d68b3694bdffc10c5a884c2cd7c31f078b65f063b4c64b7a8f30797d51f07d35fdb23316aee024a93943258f5217308fd4e8fc3b75b557817982bce20f42f16d03588425a90019a276609df7b941b56a2bb4f3541762ef0167ade2e0d86d451eaca1aee10c22639fc07ac7a0beecdc203301bc88d51c0f2dc5b53e31959f561ed1adc2298b380352da254944c091c8cee20544e25b2081f441ea541025afa2a1dabecc8b0fefba256a8a84d5b681c5583efdf14283d9aea2f0f2567d9001211650c5a08c283530d4677f5d6e1601bdb75be3f573856033aabfdee5b7e6")?
+ assert(_tls_x509.parse_cert(der.as_str())!=none)
+ // Changing the sign pad to a nonzero byte produces a 21-octet magnitude.
+ assert(der[13]==2&&der[14]==21&&der[15]==0)
+ der[15]=1; assert(_tls_x509.parse_cert(der.as_str())==none)
+
+test "TLS 1.3 Certificate framing and duplicate extension rejection":
+ der=encoding.hex_decode("308203843082026ca00302010202143f0de8bfcbbcf4ddea59e2c718035f1b070b32ee300d06092a864886f70d01010b050030173115301306035504030c0c6578616d706c652e74657374301e170d3236313232343136313233305a170d3336313232313136313233305a30173115301306035504030c0c6578616d706c652e7465737430820122300d06092a864886f70d01010105000382010f003082010a02820101009fb7b66b8a2d1ae31eda5c405d91f7fc303d4539754db0d9edeb23427c04603dfa710b3f737263b17895a6407d2ff5ca7f4e955ded08eb36ce84d534b83cd26f58907d0c6cb8e105f2232b14ca17fdb437aa08644ce78c94fe1a82d5d73e25c3b8c2494ecca4abd9b12a33d0c0e295eb096093f059cf637cddeceb96691abcc4897beaf909b2dabc46ff455eb057ec971af0185e40127a8a2e0fb89becba389fbe870fd6074aa198738b575d265a7287ae6d89b4f3d446642e6e995c0c295affe435560f44fa001e3305675a9e36d7059a203ea016307f7ede109859ea1806b2bd2e18a7f71ccac534aa0ee6ef4b251a68e1e2eb6ae0d9d167c746beaa3e9cab0203010001a381c73081c4300c0603551d130101ff04023000300e0603551d0f0101ff0404030205a030130603551d25040c300a06082b0601050507030130700603551d110469306782107777772e6578616d706c652e74657374820e2a2e6578616d706c652e7465737487047f000001871020010db800000000000000000000000181156f70657261746f72406578616d706c652e74657374861468747470733a2f2f6578616d706c652e74657374301d0603551d0e04160414290c36e102a66947e88eb165583676505157b3cf300d06092a864886f70d01010b05000382010100222e690ca60675c14cbe747eb56492f9757593a567b1e6488b1fefb1cae21754a42ae62f4f86ee2d41853e53b5f5579efc5b8100761b5408368b67f2d12e907f4dba8afe64ee3d8487c57927d31bf500cda0a1f316ab80eabea495b7314039adab29788d3ee8746fb5e95768f97219b5fd49eeb1eb8ce99de582fd7a955b2d0432d4dfe1a0df203466a29dd4163ee3c170e0c499f6ad68dfc1db282390c6cda4b55c78685aa676c1034348ecf7e12226007769bc729b8bf620b2754664a142eb96dbded26b3229ea37de920cde8560ae513c71e56fdac60645a722a182fa3457ce1ef90299203b209bbf431a1d1dd49a2821a5983f216c8154f31d9a3eda85ef")?
+ body_len=1+3+3+der.len+2
+ msg=str.buf_with_cap(4+body_len); msg.push_byte(0x0b)
+ msg.push_byte((body_len>>16) as byte); msg.push_byte((body_len>>8) as byte); msg.push_byte(body_len as byte)
+ msg.push_byte(0); list_len=3+der.len+2
+ msg.push_byte((list_len>>16) as byte); msg.push_byte((list_len>>8) as byte); msg.push_byte(list_len as byte)
+ msg.push_byte((der.len>>16) as byte); msg.push_byte((der.len>>8) as byte); msg.push_byte(der.len as byte)
+ msg.push(der.as_str()); msg.push_byte(0); msg.push_byte(0)
+ slots _tls_x509.Certificate[16]
+ n=parse_chain_message(msg.as_str(),slots[..]) ?? 0; assert(n==1)
+ one _tls_x509.Certificate[1]
+ assert(parse_chain_message(msg.as_str(),one[..])==1)
+ bad=str.buf_new(); bad.push(msg.as_str()); bad[bad.len-1]=1
+ bad_slots _tls_x509.Certificate[16]
+ assert(parse_chain_message(bad.as_str(),bad_slots[..])==none)
+ bad_context=str.buf_new(); bad_context.push(msg.as_str()); bad_context[4]=1
+ context_slots _tls_x509.Certificate[16]
+ assert(parse_chain_message(bad_context.as_str(),context_slots[..])==none)

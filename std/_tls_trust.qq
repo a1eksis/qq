@@ -1,0 +1,445 @@
+/// X.509 server-chain validation and PEM trust-bundle loading.
+/// Supports RSA SHA-256, RSA-PSS, ECDSA P-256 with SHA-256/SHA-384, and ECDSA P-384 with SHA-384.
+
+import std/encoding; import std/fs; import std/os; import std/path; import std/str; import std/vec; import std/testing; import std/_tls_der; import std/_tls_name; import std/_tls_ecdsa; import std/_tls_p384; import std/_tls_rsa; import std/_tls_x509
+
+import std/_tls_pem
+
+const _RSA_SHA256_ALG = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00"
+const _ECDSA_SHA256_ALG = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
+const _ECDSA_SHA384_ALG = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"
+const _OID_RSA_PSS = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a"
+const _OID_MGF1 = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08"
+const _OID_SHA256 = "\x60\x86\x48\x01\x65\x03\x04\x02\x01"
+
+_hash_alg_sha256(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0x30: return false
+ oid=_tls_der.read_tlv(s,t.head,t.end) else return false
+ if !_tls_der.valid_oid(s,oid)||s[oid.head..oid.end]!=_OID_SHA256: return false
+ if oid.end==t.end: return true
+ null=_tls_der.read_tlv(s,oid.end,t.end) else return false
+ null.tag==5&&null.head==null.end&&null.end==t.end
+
+_mgf1_sha256_alg(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0x30: return false
+ oid=_tls_der.read_tlv(s,t.head,t.end) else return false
+ if !_tls_der.valid_oid(s,oid)||s[oid.head..oid.end]!=_OID_MGF1: return false
+ hash=_tls_der.read_tlv(s,oid.end,t.end) else return false
+ hash.end==t.end&&_hash_alg_sha256(s,hash)
+
+_explicit_hash_sha256(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0xa0: return false
+ hash=_tls_der.read_tlv(s,t.head,t.end) else return false
+ hash.end==t.end&&_hash_alg_sha256(s,hash)
+
+_explicit_mgf1_sha256(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0xa1: return false
+ mgf=_tls_der.read_tlv(s,t.head,t.end) else return false
+ mgf.end==t.end&&_mgf1_sha256_alg(s,mgf)
+
+_explicit_salt32(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0xa2: return false
+ salt=_tls_der.read_tlv(s,t.head,t.end) else return false
+ salt.end==t.end&&_tls_der.positive_small(s,salt,32)==32
+
+_pss_sha256_params(s str,t _tls_der.Tlv) bool:
+ if t.tag!=0x30: return false
+ p=t.head; next=0xa0; hash=false; mgf=false; salt=false
+ while p<t.end:
+  field=_tls_der.read_tlv(s,p,t.end) else return false
+  if field.tag!=next: return false
+  if next==0xa0:
+   if !_explicit_hash_sha256(s,field): return false
+   hash=true; next=0xa1
+  elif next==0xa1:
+   if !_explicit_mgf1_sha256(s,field): return false
+   mgf=true; next=0xa2
+  elif next==0xa2:
+   if !_explicit_salt32(s,field): return false
+   salt=true; next=0xa3
+  else: return false
+  p=field.end
+ hash&&mgf&&salt
+
+_rsa_pss_sha256_alg(alg str) bool:
+ root=_tls_der.read_tlv(alg,0,alg.len) else return false
+ if root.tag!=0x30||root.end!=alg.len: return false
+ oid=_tls_der.read_tlv(alg,root.head,root.end) else return false
+ if !_tls_der.valid_oid(alg,oid)||alg[oid.head..oid.end]!=_OID_RSA_PSS: return false
+ params=_tls_der.read_tlv(alg,oid.end,root.end) else return false
+ params.end==root.end&&_pss_sha256_params(alg,params)
+
+_verify_signature(child,issuer _tls_x509.Certificate) bool:
+ if child.signature_alg==_RSA_SHA256_ALG:
+  return _tls_rsa.verify_sha256_pkcs1(child.tbs,child.signature,issuer.spki)
+ if _rsa_pss_sha256_alg(child.signature_alg):
+  return _tls_rsa.verify_pss_sha256(issuer.spki,child.tbs,child.signature)
+ if child.signature_alg==_ECDSA_SHA256_ALG:
+  return _tls_ecdsa.verify_certificate_signature(child.tbs,child.signature,issuer.spki)
+ if child.signature_alg==_ECDSA_SHA384_ALG:
+  return _tls_ecdsa.verify_certificate_signature_sha384(child.tbs,child.signature,issuer.spki)||_tls_p384.verify_certificate_signature_sha384(child.tbs,child.signature,issuer.spki)
+ false
+
+_ca_ok(c _tls_x509.Certificate,now int) bool:
+ c.valid_at(now)&&c.has_basic_constraints&&c.is_ca&&(!c.has_key_usage||c.key_cert_sign)&&(!c.has_eku||c.server_auth)
+
+_nonself_ca_below(chain []_tls_x509.Certificate,issuer_index uint) uint:
+ count=0
+ for i in 1..issuer_index:
+  if !_tls_name.equal_parsed(chain[i].subject,chain[i].issuer): count++
+ count
+
+_child_ok(child,issuer _tls_x509.Certificate,now int,ca_below uint) bool:
+ if !_ca_ok(issuer,now)||!_tls_name.equal_parsed(child.issuer,issuer.subject): return false
+ if issuer.path_len>=0&&(issuer.path_len as uint)<ca_below: return false
+ _verify_signature(child,issuer)
+
+_anchor_matches(chain []_tls_x509.Certificate,anchor _tls_x509.Certificate,now int) bool:
+ if chain.len==0||!_ca_ok(anchor,now): return false
+ top=chain[chain.len-1]
+ if top.der==anchor.der: return true
+ if anchor.path_len>=0&&(anchor.path_len as uint)<_nonself_ca_below(chain,chain.len): return false
+ _tls_name.equal_parsed(top.issuer,anchor.subject)&&_verify_signature(top,anchor)
+
+_leaf_ok(leaf _tls_x509.Certificate,host str,now int) bool:
+ leaf.valid_at(now)&&leaf.matches(host)&&leaf.server_auth&&!leaf.is_ca&&(!leaf.has_key_usage||leaf.digital_signature)
+
+/// Validates a leaf-first chain against a PEM bundle, host SAN, time, CA constraints, and signatures.
+/// Unknown certificate signature algorithms fail closed.
+verify_server_chain(chain []_tls_x509.Certificate,host str,now int,bundle str) bool uses alloc:
+ if chain.len==0||chain.len>_tls_x509.MAX_CHAIN_DEPTH||bundle.len==0||bundle.len>_tls_pem.MAX_BUNDLE_BYTES: return false
+ if !_leaf_ok(chain[0],host,now): return false
+ // Every prefix through the last verified issuer is a possible path to a local root.
+ valid=1
+ while valid<chain.len&&_child_ok(chain[valid-1],chain[valid],now,_nonself_ca_below(chain,valid)): valid++
+ certs=_tls_pem.certs(bundle)
+ while certs.next() as der:
+  if anchor=_tls_x509.parse_cert(der.as_str()):
+   // A transmitted root that matches the bundle needs no second signature check.
+   prefix=valid
+   while prefix>0:
+    if _anchor_matches(chain[..prefix],anchor,now): return true
+    prefix-=1
+ false
+
+/// Reads a PEM CA bundle or an OpenSSL hash directory with a 32 MiB aggregate cap.
+read_bundle(file str) str.Buf!open|read|limit uses io alloc: _tls_pem.read(file)?
+
+/// Reports whether native macOS SecTrust evaluation is available.
+macos_keychain_available() bool uses io: fs.is_file("/usr/bin/security")
+
+/// Validates a parsed leaf-first chain with macOS system policy and trust settings.
+verify_macos_chain(chain []_tls_x509.Certificate,host str,now int) bool uses io alloc:
+ if !macos_keychain_available()||chain.len==0||chain.len>_tls_x509.MAX_CHAIN_DEPTH||host.len==0||host.len>253: return false
+ if !_leaf_ok(chain[0],host,now): return false
+ td=fs.temp_dir_new("qq_tls_chain_") !io { return false }
+ defer: _=fs.remove_all(td.as_str())
+ args=vec.with_cap<str>(chain.len*2+10)
+ files=vec.with_cap<str.Buf>(chain.len)
+ args.push("/usr/bin/security"); args.push("verify-cert"); args.push("-q")
+ for i..chain.len:
+  name=str.buf_new(); name.push("cert-"); name.push_u64(i); name.push(".der")
+  file=path.join(td.as_str(),name.as_str())
+  fs.write_all(file.as_str(),chain[i].der) !open|write { return false }
+  files.push(file)
+ for i..files.len:
+  args.push("-c"); args.push(files[i].as_str())
+ args.push("-p"); args.push("ssl")
+ args.push("-n"); args.push(host)
+ args.push("-L"); args.push("-R"); args.push("offline")
+ os.exec(args.as_slice())==0
+
+_bundle_has_cert(bundle str) bool uses alloc:
+ certs=_tls_pem.certs(bundle)
+ while certs.next() as der:
+  if _tls_x509.parse_cert(der.as_str())!=none: return true
+ false
+
+/// Uses a system PEM bundle first. Only look up hashed roots when no bundle is installed.
+system_bundle() ?str.Buf uses io alloc:
+ for file in ["/etc/ssl/certs/ca-certificates.crt","/etc/pki/tls/certs/ca-bundle.crt","/etc/ssl/cert.pem","/etc/ssl/certs"]:
+  if fs.path_kind(file)==fs.PK_MISSING: continue
+  bundle=read_bundle(file) !_ { return none }
+  if _bundle_has_cert(bundle.as_str()): return bundle
+  return none
+ none
+
+_test_bundle(der str) str.Buf uses alloc:
+ pem=str.buf_new(); pem.push_line(_tls_pem.BEGIN_CERT)
+ encoding.b64_encode_into(der,&pem)
+ pem.push("\n"); pem.push(_tls_pem.END_CERT)
+ pem
+
+test "path length excludes self-issued intermediates and counts ordinary CAs":
+ leaf=_tls_x509.Certificate{}
+ name="\x30\x13\x31\x11\x30\x0f\x06\x03\x55\x04\x03\x13\x08rollover"
+ self_issued=_tls_x509.Certificate{subject=name issuer=name}
+ root=_tls_x509.Certificate{}
+ chain _tls_x509.Certificate[3]=[leaf,self_issued,root]
+ assert(_nonself_ca_below(chain[..],2)==0)
+ chain[1].subject="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x13\x02CA"
+ chain[1].issuer="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x0c\x02ca"
+ assert(_nonself_ca_below(chain[..],2)==0)
+ chain[1].issuer="CN=previous"
+ assert(_nonself_ca_below(chain[..],2)==1)
+
+test "CA EKU must permit server authentication":
+ ca=_tls_x509.Certificate{not_before=1 not_after=9 has_basic_constraints=true is_ca=true has_key_usage=true key_cert_sign=true has_eku=true server_auth=false}
+ assert(!_ca_ok(ca,5))
+ ca.server_auth=true
+ assert(_ca_ok(ca,5))
+
+test "RSA certificate chain, host constraints, and PEM trust anchor":
+ leaf_der=encoding.hex_decode("308203263082020ea0030201020203023456300d06092a864886f70d01010b0500301b3119301706035504030c10717120544c53205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a301b3119301706035504030c106170692e6578616d706c652e7465737430820122300d06092a864886f70d01010105000382010f003082010a0282010100abada63b1b66b6f3d97fa40848df8c667c810f2d80d3cbc18d1ae0e256b504d1b6c784dbe7254028eadf1917d6ec2a386b60012a18b2c443035590a1086d14a72f6d054843a956b64a4e07da52e074e673002038a602968b27a051febba666ab2cde30000a1fd858b08f152f2973b08631d0d6afa71b84baa33a94579fde95853c81621b1645672db8c98649e40f804814cf67a28d8e87de9aeada06335d58ab58d18a39a2e37784c842eaa34b3a21b6490d3d207be10859e03b5e2ef98f3d72fb89791b409c7e3441ad163cca339dba0d90ccfbfbe8f7a000d892be5936d85c6ec374e6630e04976452b8080ef4dc87973a5e47338daeccda6c7f3b2758943d0203010001a3733071300c0603551d130101ff04023000300e0603551d0f0101ff0404030205a030130603551d25040c300a06082b06010505070301301b0603551d110414301282106170692e6578616d706c652e74657374301f0603551d230418301680142de3dd60ad348e75aa79fd69f5fbda6015a0192e300d06092a864886f70d01010b050003820101005007e0f2fd7a05703c7ddcc243740b81ece1f722f2200638f1cb9afdce06300cd624811fba7864cc26fd251f6063ecf7385d2e0fd349e12c154a69ec64adf6707414bf9dd8c53911ecd5572cb6270a71cc25e9a2271f48c788bfa42a6786f21943b1cf131b361ed50b805d20177bd5ea1dcffa042c830efd14374623e937e8fbb5df17f7bcb7957ca305b701234a73f26cf40643e185e55486adbf6f522ac5c3dd3b0fe4c3f281a70f7d951642d44da742c2a27d14d93ed71a2717dcb977870f76d775ac0950a6eb2404a2180cb39897ea1ba80311f89b05949ff934feef345ab2efc0d60e26cef31c23acfed88ca2596061fbb162ea463782a4e9cd373a2c88")?
+ root_der=encoding.hex_decode("308202f8308201e0a0030201020203012345300d06092a864886f70d01010b0500301b3119301706035504030c10717120544c53205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a301b3119301706035504030c10717120544c53205465737420526f6f7430820122300d06092a864886f70d01010105000382010f003082010a0282010100d5a0901be78c1dac04ac791ca538c6dea5238eb26b3ddabfeedeeb6c18e25ad92845e17d99ac3e5706a37d6b32c63acb00554a8719b3bd7fd2a28a08cd5f8cb1c4060500086d334bd0a9519bb7a4eae6e162ad67d8bbdcca48ff063cbe3483dd33d938d248ef5d593f2dcc3370a7e550116b3fe8ef8ae3b5039422b5e4f6cb08d2378eb756950aa3958b0d33d2bb98349c8aa0f0975f8e7f7086fe883eda887f483dedfc27ad7409a512b764522afb658b6ec57004c485ff8ea9492655d3fec9c34fed5e70b583ec9880a7acdf6a9379dee9ea1e411df362e69ccb15fe28b71ed30a26cbf4a03c62552fa6c17a3d2bdf02a8775c9aa788fc18318269d175bb9d0203010001a345304330120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106301d0603551d0e041604142de3dd60ad348e75aa79fd69f5fbda6015a0192e300d06092a864886f70d01010b050003820101003c72e09ff8203ad1a1cd4a8b80f739b964b9fcc5975e17e64ed57a3d6fa62e9dd5fff7be2f3297bb165e9829d3eebc104aa20ec9ee490ff9108c6380efa5f1d9246562efeb4d440f8b80b0d7aca065e58de61ca9823ba94e48c9da55d6bdba6c7072427eb9296356308ac2f0e59bb382df4ca6c7f0da5d8b9536273dd34698eede7e53fb6d5fbb8f52a846c7945312361a59a548cff32cab9b5c9ed50d0fd12ac534d78dea0e8a5709015c4f1e77e658715b94a66aeff31e2edb5e22c7a3ce2e1b3868312387cba7f39653acbce0520d7f61c8306e52daf6dda1afb4cd085038a65b90b0b8ece60a8d682d530a3a057f28fb7c8a85c8c107718e300885bf948a")?
+ if leaf=_tls_x509.parse_cert(leaf_der.as_str()):
+  if root=_tls_x509.parse_cert(root_der.as_str()):
+   chain _tls_x509.Certificate[2]=[leaf,root]
+   pem=_test_bundle(root_der.as_str())
+   mixed=str.buf_new(); mixed.push(_tls_pem.BEGIN_CERT); mixed.push("\nnot base64!\n"); mixed.push_line(_tls_pem.END_CERT); mixed.push(pem.as_str())
+   testing.ok(_bundle_has_cert(mixed.as_str()),"invalid PEM block does not hide a later certificate")
+   testing.ok(leaf.valid_at(1_830_297_600)&&leaf.matches("api.example.test")&&leaf.server_auth,"leaf validity, SAN, and server EKU")
+   testing.ok(root.valid_at(1_830_297_600)&&root.is_ca&&root.key_cert_sign,"root validity, CA, and key usage")
+   testing.ok(verify_server_chain(chain[..],"api.example.test",1_830_297_600,pem.as_str()),"full PEM trust-chain validation")
+   extended _tls_x509.Certificate[3]=[leaf,root,leaf]
+   testing.ok(verify_server_chain(extended[..],"api.example.test",1_830_297_600,pem.as_str()),"trusted path may end before an extra certificate")
+   assert(!verify_server_chain(chain[..],"other.example.test",1_830_297_600,pem.as_str()))
+   assert(!verify_server_chain(chain[..],"api.example.test",1_830_297_600,""))
+  else: assert(false)
+ else: assert(false)
+
+
+test "RSA-PSS certificate signatures validate the supported SHA-256 profile":
+ leaf_hex=str.buf_new()
+ leaf_hex.push("308203b430820268a003020102021411960ae5ca7c48d275da67fe1bbcf3969a3c8a18304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d01")
+ leaf_hex.push("0108300d06096086480165030402010500a203020120301d311b301906035504030c127171206c6f63616c207465737420726f6f74301e170d3236313232343137313032305a170d3237303132333137")
+ leaf_hex.push("313032305a30143112301006035504030c096c6f63616c686f737430820122300d06092a864886f70d01010105000382010f003082010a0282010100eba5b78939607e223535a5f9278c33f9cd45e412")
+ leaf_hex.push("0e294e254fd3128e978fc86ff9de2460d5edc3a80c55c483bb0944fe796e74d60d5ffcccdf998c1b7d4d49feddc46ceec4c16d91b4594208202e5f82bde40a7679b7ea54e26b8a3d50b67bc6ae82803f")
+ leaf_hex.push("c3709da5ab4fa35ff41568c3affb16dddae589adbf070e4d374a6ec2de84d83bc990bba92eea6724a005eb50d3f9a76226332f91d0210421969f7826cabfdbe41266e754447a4308ddfd2468f4fdccb3")
+ leaf_hex.push("3c0f63e6d3585599574deff16e1eaad4fdeaac676776682a386bddccef8dd2c6d256e2aa042a09038e8f33087ee703371ea08e9163817021b581a3b21f925dcfdc7d9d015e777fe2abbd497902030100")
+ leaf_hex.push("01a3818c308189300c0603551d130101ff04023000300e0603551d0f0101ff0404030205a030130603551d25040c300a06082b0601050507030130140603551d11040d300b82096c6f63616c686f7374")
+ leaf_hex.push("301d0603551d0e04160414c3080e7d665aee1cf13e1aad7e692676179010a9301f0603551d2304183016801489081015ccf06124c4e18c7c9d40fde9e815441f304106092a864886f70d01010a3034a0")
+ leaf_hex.push("0f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302012003820101008e846a0e32ea6e9e1cd0203e3291dc64d567b7f2c844372b")
+ leaf_hex.push("43de193ad747d84d32336807faf680f594a8e090ca747305afe51ac78d2cb0774109c307f31ea7dec7a157fe7de9941b6bafec7bf78feee2fb5feedd1d5e6eeb3443b9b34874731867912f75ae62d21f")
+ leaf_hex.push("006fff19c9eae5cd1ca8f8a281478ee1dc8a9a5294cc7829eac4e0bb797fd7eebb572a3460dbf082f70b80698302f096aa3960d3b60fb2d5c158c36cb02594242dab9d9ce048ec2bbde81c0efc3ae4c0")
+ leaf_hex.push("e05bc26ab868a5f3027c639aa8dbf82079ae5cb7522323ab7ba0c3cf5dbcb4bf627dbc8ecf8ceca9b01164b575775e690eef6ec3c3f8d8826cb3abb99b10ed9fdd4ed73c0a2cc654")
+ root_hex=str.buf_new()
+ root_hex.push("3082032e30820216a003020102021412f1fba5113a3f6dd297da4ef275ad3902082163300d06092a864886f70d01010b0500301d311b301906035504030c127171206c6f63616c207465737420726f6f")
+ root_hex.push("74301e170d3236313232343137303132325a170d3237303132333137303132325a301d311b301906035504030c127171206c6f63616c207465737420726f6f7430820122300d06092a864886f70d0101")
+ root_hex.push("0105000382010f003082010a0282010100a7031e9b88ab16a964bf49626873943eea5541f4d04a94759af9902ef04c580f3f8a9846d9a8830277366f5a878eec5b9acaefe37766c26cd9dab8cd966599")
+ root_hex.push("8da35b36c51f4fb8e01d5ad32472c54341b0ec1c58439b0bf0d48a9bdadbc27502ff2adf98140f732d12efb9af9ec01149b04765dbbc15f27f127293a1bbba884cbbefa9a8683965b5a153f49b7695a1")
+ root_hex.push("fe707d9ef6ee69261441a60262a184332e0d2a6e48f19f257a101ae7a775ccaabe74738dc675c6d352cfe55cf5a2c3143056ff0341f266499093c7eb8631dc9aed5d218826557bfd689021de3a52b51a")
+ root_hex.push("f0608584855b7e6093c0e81c148d3a23140fbf2fc5671bcbfcf22e52519397ffd70203010001a3663064301d0603551d0e0416041489081015ccf06124c4e18c7c9d40fde9e815441f301f0603551d23")
+ root_hex.push("04183016801489081015ccf06124c4e18c7c9d40fde9e815441f30120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106300d06092a864886f70d01010b0500038201")
+ root_hex.push("0100862eddf8ec60cd9643024b295570fc6fe597c60abb5b87445ce4a2cfce9232de3129ef2e8a10773f3a957ada124a254f56002c826e0956127339548b402bcdf04a47b8c5225fd3df41bbd2ac2283")
+ root_hex.push("2f68601750a5ee552047ad9f0d48c4651d51d8361cd401e7e80cb66c1f285121103211025973f5e7152e6e37fb7f329d14b6145eb39e36bdcea9c9ab15b7a50842f82650cb980fbbc2dfb76cc25cf237")
+ root_hex.push("2874afc7299bdc64569984e3f19aa8a7852a34c11eb44a21358b4007d9d8d4773a4f5158986f67fbc835c0583284c8f4c3a63ae7f71551a4d7b61380cb567a7d023e25313da01b724f607b1e04581c02")
+ root_hex.push("53d61db596cf8d7056bc98ecb50deaf674f0")
+ leaf_der=encoding.hex_decode(leaf_hex.as_str())?
+ root_der=encoding.hex_decode(root_hex.as_str())?
+ if leaf=_tls_x509.parse_cert(leaf_der.as_str()):
+  if root=_tls_x509.parse_cert(root_der.as_str()):
+   testing.ok(_rsa_pss_sha256_alg(leaf.signature_alg),"PSS SHA-256 parameters are accepted")
+   testing.ok(_verify_signature(leaf,root),"OpenSSL PSS-signed leaf verifies with its RSA issuer")
+   chain _tls_x509.Certificate[2]=[leaf,root]
+   pem=_test_bundle(root_der.as_str())
+   testing.ok(verify_server_chain(chain[..],"localhost",1_798_200_000,pem.as_str()),"PSS certificate signature passes full chain validation")
+   bad_alg=str.buf_new(); bad_alg.push(leaf.signature_alg); bad_alg[bad_alg.len-1]=0x14
+   bad=leaf; bad.signature_alg=bad_alg.as_str()
+   assert(!_rsa_pss_sha256_alg(bad.signature_alg)&&!_verify_signature(bad,root))
+   bad_sig=str.buf_new(); bad_sig.push(leaf.signature); bad_sig[0]^=1
+   bad=leaf; bad.signature=bad_sig.as_str()
+   assert(!_verify_signature(bad,root))
+  else: assert(false)
+ else: assert(false)
+
+test "ECDSA-SHA256 certificate signature dispatch":
+ hx=str.buf_new()
+ hx.push("308201943082013ba003020102021436b9e1bce0c196efb2f188b391e5aa031c1f046c300a06082a8648ce3d0403023020311e301c06035504030c1565636473612d666978747572652e6578616d706c")
+ hx.push("65301e170d3236313232343137303534385a170d3336313232313137303534385a3020311e301c06035504030c1565636473612d666978747572652e6578616d706c653059301306072a8648ce3d0201")
+ hx.push("06082a8648ce3d030107034200049b4d3b3920c7d86b266bad4fb4fbf3e97bf51ba4c99c8a223619a6770fdba9e88c9826debe5d2be1d2e04e7669f2adb5c49265bb2057b37b3036471bf49a1e33a353")
+ hx.push("3051301d0603551d0e04160414f64f3d32c608215a0ec570a4ca82939a8a3f2232301f0603551d23041830168014f64f3d32c608215a0ec570a4ca82939a8a3f2232300f0603551d130101ff04053003")
+ hx.push("0101ff300a06082a8648ce3d0403020347003044022007828fddb3b712e61ea666f60a167e4547d1fc0c8ecf92c205fcf3e1a6e5ecd102204c56060464eec514ca0829fde99abd159ac280cf9b1d70b1")
+ hx.push("348c85a0f6d53e19")
+ der=encoding.hex_decode(hx.as_str())?
+ if cert=_tls_x509.parse_cert(der.as_str()):
+  testing.ok(_verify_signature(cert,cert),"ECDSA certificate signature verifies through chain dispatch")
+ else: assert(false)
+
+test "ECDSA P-256 certificate chain and PEM trust anchor":
+ leaf_hex=str.buf_new()
+ leaf_hex.push("308201ae30820154a00302010202020302300a06082a8648ce3d040302301d311b301906035504030c127171204543445341207465737420726f6f74301e170d3236313232343137343932335a170d32")
+ leaf_hex.push("37303132333137343932335a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004c65e137013bd4ba9fc6ec56fc0b30421691119")
+ leaf_hex.push("823f50c57a418c8c1b833f3dd9caeb7165ce662e9ba7773753da66f9e43285fc1bad1cfb0e31e2d75d825f6536a3818c308189300c0603551d130101ff04023000300e0603551d0f0101ff0404030207")
+ leaf_hex.push("8030130603551d25040c300a06082b0601050507030130140603551d11040d300b82096c6f63616c686f7374301d0603551d0e04160414f3901f72f0b34fdc42ef86045a1c2de67de010d9301f060355")
+ leaf_hex.push("1d2304183016801400beb434e7363901a482b3da94ce9b1233962d16300a06082a8648ce3d040302034800304502203c3f23ba66dc67d786e367755008055b2b48bfc879e02c71b8337dec2918dfb102")
+ leaf_hex.push("2100c04e95d62078164599f39aabe03ece508482950fc2f967610452f089c722c782")
+ root_hex=str.buf_new()
+ root_hex.push("308201a130820148a00302010202142be44a8f5a9221cd3821168d751cf69249cd9cb7300a06082a8648ce3d040302301d311b301906035504030c127171204543445341207465737420726f6f74301e")
+ root_hex.push("170d3236313232343137343932335a170d3237303232323137343932335a301d311b301906035504030c127171204543445341207465737420726f6f743059301306072a8648ce3d020106082a8648ce")
+ root_hex.push("3d030107034200044e5b8e08bcf430b13be13001bcfb8978139b33f6b1944e65a9d9797b62d7f35fbae803f667a04013fa8d4d73984931cea4c39f87810ead157b304cf3e43da1eba3663064301f0603")
+ root_hex.push("551d2304183016801400beb434e7363901a482b3da94ce9b1233962d1630120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106301d0603551d0e0416041400beb434")
+ root_hex.push("e7363901a482b3da94ce9b1233962d16300a06082a8648ce3d04030203470030440220091538cf3f181befd3337fd18880c54dc71aefa4dc8608bdb0aa88649afae23f022024856085311bbafa123f3b")
+ root_hex.push("778a0a09e59ea6a6b19cb665e60d52263c46ccefa5")
+ leaf_der=encoding.hex_decode(leaf_hex.as_str())?
+ root_der=encoding.hex_decode(root_hex.as_str())?
+ if leaf=_tls_x509.parse_cert(leaf_der.as_str()):
+  if root=_tls_x509.parse_cert(root_der.as_str()):
+   chain _tls_x509.Certificate[2]=[leaf,root]
+   pem=_test_bundle(root_der.as_str())
+   testing.ok(verify_server_chain(chain[..],"localhost",1_798_200_000,pem.as_str()),"OpenSSL ECDSA leaf passes full chain validation")
+  else: assert(false)
+ else: assert(false)
+
+test "ECDSA P-256 SHA-384 certificate path validates":
+ leaf_hex=str.buf_new()
+ leaf_hex.push("308201c73082016da003020102021440771363f7774d2e9f999a5fe70246dc4f525a5c300a06082a8648ce3d04030330243122302006035504030c19515120544c53204543445341333834205465737420526f6f74301e170d3236313232343230303735355a170d3237303132333230303735355a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d030107034200041ca6277a2786efe640c7861f0567acd45a5c850f7b777c423d6348623b7f46ad173b228d185b79475862f301f88232aa99210d15836c51bea0bb7fb8362d9aada3818c308189300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130140603551d11040d300b82096c6f63616c686f7374301d0603551d0e041604148f7a9c4e42f64be8c10576f846b51941a9bd6ca7301f0603551d23041830168014224e59963d11405f7f886077c39b9c2b3a3cddad300a06082a8648ce3d0403030348003045022100bb98ee6f06eb25be65863836b779ac022a1f5c87a98058e3c67c8156888e0a17022038835f7cd78a22d3475fbc7fc62d3fce96c5f7cd54900ec94661893f700333a4")
+ root_hex=str.buf_new()
+ root_hex.push("308201b030820156a0030201020214679183d357f32cd38f1e68dd27d6514ed456f6c0300a06082a8648ce3d04030330243122302006035504030c19515120544c53204543445341333834205465737420526f6f74301e170d3236313232343230303735355a170d3336313232313230303735355a30243122302006035504030c19515120544c53204543445341333834205465737420526f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004908824bb766d786ac143b1329a0af882eeee9f0ecfd30f3536be983df54b6544985281f81b6370194ae30de1452e403f00edcd4dfb40219f618328c3148360c7a3663064301f0603551d23041830168014224e59963d11405f7f886077c39b9c2b3a3cddad30120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020106301d0603551d0e04160414224e59963d11405f7f886077c39b9c2b3a3cddad300a06082a8648ce3d0403030348003045022003ffaed55432c2cdf1ff440c2c6aa9ce5be1a75be0f36b6cb3bb6078603ece5d022100f5c2e801576d2f720f15c84c1a2e173db53240396eba895ce54f04d7be75e81a")
+ leaf_der=encoding.hex_decode(leaf_hex.as_str())?; root_der=encoding.hex_decode(root_hex.as_str())?
+ if leaf=_tls_x509.parse_cert(leaf_der.as_str()):
+  if root=_tls_x509.parse_cert(root_der.as_str()):
+   testing.ok(leaf.signature_alg==_ECDSA_SHA384_ALG&&_verify_signature(leaf,root),"OpenSSL P-256 ECDSA-SHA384 certificate signature verifies")
+   chain _tls_x509.Certificate[2]=[leaf,root]
+   pem=_test_bundle(root_der.as_str())
+   testing.ok(verify_server_chain(chain[..],"localhost",leaf.not_before+1,pem.as_str()),"ECDSA-SHA384 path passes full chain validation")
+   bad_sig=str.buf_new(); bad_sig.push(leaf.signature); bad_sig[0]^=1
+   bad=leaf; bad.signature=bad_sig.as_str()
+   assert(!_verify_signature(bad,root))
+  else: assert(false)
+ else: assert(false)
+
+test "ECDSA example.com chain with P-384 issuers validates":
+ h0=str.buf_new()
+ h0.push("308203e83082038ea003020102021077288510df7e2b1d5b1ebc349a11db61300a06082a8648ce3d0403023051310b300906035504061302555331183016060355040a0c0f53534c20436f72706f7261")
+ h0.push("74696f6e3128302606035504030c1f436c6f7564666c61726520544c532049737375696e67204543432043412033301e170d3236313132343233343833345a170d3237303232323233353330385a3016")
+ h0.push("3114301206035504030c0b6578616d706c652e636f6d3059301306072a8648ce3d020106082a8648ce3d030107034200042b55c796a7bc4ff5f9eaa7ee97a70e607a3f6f394d374b4dd2263ac988ff1b")
+ h0.push("ff86f605fceae55bc3b0491efc9b19a82d641c2a1e23b6d41247a005f04e845df7a38202813082027d300c0603551d130101ff04023000301f0603551d230418301680148303fde7f6f54a4d1541f4ed")
+ h0.push("2216d3320a3eca66306c06082b060105050701010460305e303906082b06010505073002862d687474703a2f2f692e63662d692e73736c2e636f6d2f436c6f7564666c6172652d544c532d492d45332e")
+ h0.push("636572302106082b060105050730018615687474703a2f2f6f2e63662d692e73736c2e636f6d30250603551d11041e301c820b6578616d706c652e636f6d820d2a2e6578616d706c652e636f6d302306")
+ h0.push("03551d20041c301a3008060667810c010201300e060c2b0601040182a9300103010130130603551d25040c300a06082b0601050507030130530603551d1f044c304a3048a046a0448642687474703a2f")
+ h0.push("2f632e63662d692e73736c2e636f6d2f616538303165643163353562623537396437393230386230643737326163666238636333613230382e63726c300e0603551d0f0101ff040403020780300f0609")
+ h0.push("2b0601040182da4b2c0402050030820105060a2b06010401d6790204020481f60481f300f100760046a23967c60db64687c66f3df999947693a6a611208457d555e7e3d0a1d9b646000001a20fff3d81")
+ h0.push("00000403004730450221009a315c410943abd71a4b0c81685f9f9825a17e8d2be92363117cf49c40272e2902201f94d0a5bc2d76f292cef29764f4d6a64448bf3b1f15e38f80c2e1332311f5db007700")
+ h0.push("1c9f682ce9faf0456950f81b968a87dddb3210d84ce6c8b2e382524ac4cf599f000001a20fff3d980000040300483046022100d49df94a653cda1ae3bb2bc9d23dd804ff82fddfba4f78fb95da8ea88c")
+ h0.push("fd382f022100be6e4ff3dce92e4dd3ac01c647185135d21cab07f71a118b0dd8c02b5228718b300a06082a8648ce3d040302034800304502206866bd6fe16e3c7a544489e588d692250726f1a43960fb")
+ h0.push("4c76ddb245bb46e44a022100efb265cfb4e80777707cd25aac57efe8ca61fe22d01cc6a04a95d3311c79ebe5")
+ d0=encoding.hex_decode(h0.as_str())?
+ c0=_tls_x509.parse_cert(d0.as_str()) ?? _tls_x509.Certificate{}
+ h1=str.buf_new()
+ h1.push("308202e230820269a003020102021031eee88afb87cd9ef8336604743f9b27300a06082a8648ce3d040303304f310b300906035504061302555331183016060355040a0c0f53534c20436f72706f7261")
+ h1.push("74696f6e3126302406035504030c1d53534c2e636f6d20544c53205472616e73697420454343204341205232301e170d3235303532393139343934355a170d3335303532373139343934345a3051310b")
+ h1.push("300906035504061302555331183016060355040a0c0f53534c20436f72706f726174696f6e3128302606035504030c1f436c6f7564666c61726520544c532049737375696e6720454343204341203330")
+ h1.push("59301306072a8648ce3d020106082a8648ce3d03010703420004fd1d14148e23429326cf70d089d7b11e72ac3e5d595281df1cf5d625b9d67707850b8d12b12b3f40b91f7206e0ff40520a9349f8c971")
+ h1.push("b07eeee0a34551184474a38201233082011f30120603551d130101ff040830060101ff020100301f0603551d2304183016801432a2c7d8588bff7fc03cf2556933eccecc1fbc97304806082b06010505")
+ h1.push("070101043c303a303806082b06010505073002862c687474703a2f2f636572742e73736c2e636f6d2f53534c2e636f6d2d544c532d542d4543432d52322e63657230110603551d20040a300830060604")
+ h1.push("551d2000301d0603551d250416301406082b0601050507030206082b06010505070301303d0603551d1f043630343032a030a02e862c687474703a2f2f63726c732e73736c2e636f6d2f53534c2e636f")
+ h1.push("6d2d544c532d542d4543432d52322e63726c301d0603551d0e041604148303fde7f6f54a4d1541f4ed2216d3320a3eca66300e0603551d0f0101ff040403020186300a06082a8648ce3d040303036700")
+ h1.push("30640230645bf7604c0ae5dfaa71e8b54c5b37c72efd29143f8ff41a0e6338ab676692d88c2c40f1dbd2b41d64c6393608534e4e023028b00d4ef57e1b58551ba551ce7be4726ba0b5e08fe064a6406e")
+ h1.push("6dd1e76f6f9a3e9087ecb3fa40d43f5e6f4d8aa77103")
+ d1=encoding.hex_decode(h1.as_str())?
+ c1=_tls_x509.parse_cert(d1.as_str()) ?? _tls_x509.Certificate{}
+ h2=str.buf_new()
+ h2.push("30820334308202b9a0030201020210604d8af8d00ba8748b955853172c5f2e300a06082a8648ce3d040303304e310b300906035504061302555331183016060355040a0c0f53534c20436f72706f7261")
+ h2.push("74696f6e3125302306035504030c1c53534c2e636f6d20544c532045434320526f6f742043412032303232301e170d3232313032313137303232335a170d3337313031373137303232325a304f310b30")
+ h2.push("0906035504061302555331183016060355040a0c0f53534c20436f72706f726174696f6e3126302406035504030c1d53534c2e636f6d20544c53205472616e7369742045434320434120523230763010")
+ h2.push("06072a8648ce3d020106052b810400220362000464e77d9903535c911eeaf8d823ada1bf2ce26389ef2868f6edd7f0ecab68ae772be476971b50ebdb59282d6fb836b9ab8d97ca4c229eee89d9023ffd")
+ h2.push("7a733a908d2bcc2f3a3783da0db42d451b737209655f78213de78b663f47fd0929d6140fa38201593082015530120603551d130101ff040830060101ff020101301f0603551d23041830168014898f2f")
+ h2.push("a3e82ba014547bf356b8265f67380b9cd0304c06082b060105050701010440303e303c06082b060105050730028630687474703a2f2f636572742e73736c2e636f6d2f53534c636f6d2d544c532d526f")
+ h2.push("6f742d323032322d4543432e636572303f0603551d200438303630340604551d2000302c302a06082b06010505070201161e68747470733a2f2f7777772e73736c2e636f6d2f7265706f7369746f7279")
+ h2.push("301d0603551d250416301406082b0601050507030206082b0601050507030130410603551d1f043a30383036a034a0328630687474703a2f2f63726c732e73736c2e636f6d2f53534c636f6d2d544c53")
+ h2.push("2d526f6f742d323032322d4543432e63726c301d0603551d0e0416041432a2c7d8588bff7fc03cf2556933eccecc1fbc97300e0603551d0f0101ff040403020186300a06082a8648ce3d040303036900")
+ h2.push("3066023100b84a423e7b672db359d337d30246297def3eb6e16c4b029f78853eed35918f64b7bd6222c8cb380aa96fdb1346f687d0023100af5795cc45cba703295068241ce09fc6c11d69ef2acf0b40")
+ h2.push("d15967b22c09105a2e5896d6bd0f1957ef8405164b0508fd")
+ d2=encoding.hex_decode(h2.as_str())?
+ c2=_tls_x509.parse_cert(d2.as_str()) ?? _tls_x509.Certificate{}
+ h3=str.buf_new()
+ h3.push("3082043e30820326a0030201020210173dca60ea9f8e1026dafcd72810e48e300d06092a864886f70d01010b0500307b310b3009060355040613024742311b301906035504080c124772656174657220")
+ h3.push("4d616e636865737465723110300e06035504070c0753616c666f7264311a3018060355040a0c11436f6d6f646f204341204c696d697465643121301f06035504030c1841414120436572746966696361")
+ h3.push("7465205365727669636573301e170d3235303830313030303030305a170d3238313233313233353935395a304e310b300906035504061302555331183016060355040a0c0f53534c20436f72706f7261")
+ h3.push("74696f6e3125302306035504030c1c53534c2e636f6d20544c532045434320526f6f7420434120323032323076301006072a8648ce3d020106052b810400220362000445293573fac2b823ce147da8b1")
+ h3.push("4da05b36ee2a2c53c3600935b224662669c0b395d65d9240190ec6a51370f4ef1251285de7ccbdf93c85c1cf9490c92bce9242585967fd942710648c4f04b14d49e47b4f9bf5e708f80388f7a7c3924b")
+ h3.push("195481a382019730820193301f0603551d23041830168014a0110a233e96f107ece2af29ef82a57fd030a4b4301d0603551d0e04160414898f2fa3e82ba014547bf356b8265f67380b9cd0300e060355")
+ h3.push("1d0f0101ff04040302018630120603551d130101ff040830060101ff020102301d0603551d250416301406082b0601050507030106082b060105050703023081920603551d2004818a30818730070605")
+ h3.push("67810c01013008060667810c0102013008060667810c0102023008060667810c010203300e060c2b0601040182a93001030101300e060c2b0601040182a93001030102300e060c2b0601040182a93001")
+ h3.push("030103300e060c2b0601040182a93001030104300e060c2b0601040182a93001030105300e060c2b0601040182a9300103010630430603551d1f043c303a3038a036a0348632687474703a2f2f63726c")
+ h3.push("2e636f6d6f646f63612e636f6d2f414141436572746966696361746553657276696365732e63726c303406082b0601050507010104283026302406082b060105050730018618687474703a2f2f6f6373")
+ h3.push("702e636f6d6f646f63612e636f6d300d06092a864886f70d01010b0500038201010043e570fb4bee243cf0382886cbde46c32b2b9c605800575b6be8d04e45d8be42561ad203d717f252129ff2d66ea7")
+ h3.push("0511a643a8541fbd66fb11d79059f0e499ad1c3c521df6433e9b61a95edcf67cd22cc08650304964743c3ecc431314c58f5bd86b02bd26fccf55e02717cca194914424d58160e1b9aed607630176d37e")
+ h3.push("03cf33a17758fcf8559e8c743596ccc57742496736ca88d410edc0c1c1847132fdf88d70e80f3da27350d1229f197b3f5f3e946a34fc9b4807d41b5d5146eeaf7681dfe9f4cc9fd4eeedf90ca886bf99")
+ h3.push("a6346f3595d66b5a30532754fd7f15485a699b4d5cd9bf280d32d52e992b390de9658e1949022740b1373ee62081266a9116")
+ d3=encoding.hex_decode(h3.as_str())?
+ c3=_tls_x509.parse_cert(d3.as_str()) ?? _tls_x509.Certificate{}
+ testing.ok(c0.der.len>0&&c1.der.len>0&&c2.der.len>0&&c3.der.len>0,"captured example.com chain certificates parse")
+ chain _tls_x509.Certificate[4]=[c0,c1,c2,c3]
+ pem=_test_bundle(d3.as_str())
+ testing.ok(verify_server_chain(chain[..],"example.com",c0.not_before+1,pem.as_str()),"example.com chain validates through P-384 ECDSA intermediates")
+ bad=c1;bad_sig=str.buf_new();bad_sig.push(c1.signature);bad_sig[0]^=1;bad.signature=bad_sig.as_str();chain[1]=bad
+ assert(!verify_server_chain(chain[..],"example.com",c0.not_before+1,pem.as_str()))
+
+test "X.501 name equivalence validates an OpenSSL-signed chain":
+ leaf_hex=str.buf_new()
+ leaf_hex.push("3082034a30820232a00302010202143d4383f3d8393c75f3a7ab2fdf9ca25c46fa7d84300d06092a864886f70d01010b0500301b3119301706035504")
+ leaf_hex.push("031310515120544c53205465737420526f6f74301e170d3236313232343231323231355a170d3336313232313231323231355a301431123010060355")
+ leaf_hex.push("04030c096c6f63616c686f737430820122300d06092a864886f70d01010105000382010f003082010a0282010100c15f4408460850ed3cdd4e743b4c")
+ leaf_hex.push("9e68d4463bcfb191bcec634c3a94f493fb676733357477b35ce1252e9559647874b5e9e283069d93c520084dff6061b27e92b79ae3024973857bb52f")
+ leaf_hex.push("83e8e6388ba77a0472c38a8698a64f0fb37b6091672fe378d1befe606125495ecb2ea2aeca8091b55123cdb01ed98ab3c739f8ef247097f49bb98678")
+ leaf_hex.push("1bc065084c6c25d2822474ce8957e34377fa9fea38b40e644bfe530737873b17652052f91c92594f9f5a5159e14ddc741eb5d4506b6101e345ba62d9")
+ leaf_hex.push("4d10c3b68e7e4c77462d6eaed2a7c2ee251618ae639584ddbc8fc56df66739ba8eb3bd04cdb02da2b760bf5f5c48fa76e0491d79350842245edfe3f7")
+ leaf_hex.push("97f90203010001a3818c308189300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b060105")
+ leaf_hex.push("0507030130140603551d11040d300b82096c6f63616c686f7374301d0603551d0e04160414ca0534258f2d11c23ed374bc9407f17800d54b3e301f06")
+ leaf_hex.push("03551d23041830168014b140d451d7f7ea27a0db4485e755a9c436a0518d300d06092a864886f70d01010b050003820101000f57c6328ec1351d474d")
+ leaf_hex.push("a0160efec8832a54a0c93216f30607e9daa8e9b5858ab41209e94df353e9f9bd9932479ea4f1a4208a953412fadbe0f35dabfbb7612ae93009b62f70")
+ leaf_hex.push("abc28e107ebc35c9bded4fc5e3f0fad268eba1089a0d313ac9a801dfa29c8318a2b9a1fccc300f35cc6759eef6d4307a145854603581d51a49ee2196")
+ leaf_hex.push("f13028f72cbaa861b286de8c68f601b89f2cdd37ada8a4d75fa98d83f8b0f72a98d682f778971c802e7d9bf323508a696a5ee65616ca5814ef791818")
+ leaf_hex.push("f32150b6949a25a055897b610e8906f9c6fe00326450f8792aa1a268ee26aa008e11c7db819d6a319aacdf20660b8f9e8d8e5c76d7ef8f83fcb0ad86")
+ leaf_hex.push("ca5cb5fc95fb")
+ root_hex=str.buf_new()
+ root_hex.push("3082032a30820212a003020102021402b0851ea0847eb47c60f2e67cf0aadbecc443d5300d06092a864886f70d01010b0500301b3119301706035504")
+ root_hex.push("030c10515120544c53205465737420526f6f74301e170d3236313232343231323231345a170d3336313232313231323231345a301b31193017060355")
+ root_hex.push("04030c10515120544c53205465737420526f6f7430820122300d06092a864886f70d01010105000382010f003082010a0282010100ea9e047361184b")
+ root_hex.push("9e6cd92652310667948db2d5289acf67b21af69d2f7db10565666573aa180aa927f36b79c461b2012418d174cbf0eb61fd317a273e8fed582bb60952")
+ root_hex.push("9ad1292c5be8a20151df80989357367ac911d43a0fa1fc081535d2572c55c380df213c323cfc9bc7f3bed7d83b3d3158b4422d210eafcbde49736b84")
+ root_hex.push("504dc82c5dcbeb1f4af64bd0c6cb27ff6dde0ec7e9a67067025ff0c9a817580b8a336a1abaa1a0f7b36d4cee0508e0d42f5670fc80903faf09f77546")
+ root_hex.push("3c26d3654c569f4d9a024cd67af8f70859cc7712cd1a0d40d2b269659cdec09809a1d2bab5f6b56797dd35aff560793e230e6986f0a25ff645f32262")
+ root_hex.push("9b16ab6089928a56610203010001a3663064301f0603551d23041830168014b140d451d7f7ea27a0db4485e755a9c436a0518d30120603551d130101")
+ root_hex.push("ff040830060101ff020101300e0603551d0f0101ff040403020106301d0603551d0e04160414b140d451d7f7ea27a0db4485e755a9c436a0518d300d")
+ root_hex.push("06092a864886f70d01010b05000382010100273019d1f487aa5f75889f531b046eb8caf6857f6df078a39cd91b1de5f0c2871ac6d8c5cab11b4eea36")
+ root_hex.push("617cae1df2d613f82d162672b2e877c8ae61a3a4866c25d0e4a236712f1ac5555205b3c2ae30b8b435cf45bcb34d6905e655d65db7c59e2e12d79f68")
+ root_hex.push("afb18889fe08c4aff2edff7841d689d0d003032244ac17e489a601f118a4c44cbfb83cb9dec0dfd1fdc06ac6035277b34dc2eb8592a334a4296c9ce1")
+ root_hex.push("41e338c579bde5cc51b998fc87c3ebd81a2d966cdad19bed690f64da2071c38cc7ebccc53f087ab5ffe1fa250e023af48d9f8078430152250b458acf")
+ root_hex.push("f83f907331bfc58f9cb6fd17a1b5f3d0719108abf3776b5d11006a7ed9c108bb4072")
+ leaf_der=encoding.hex_decode(leaf_hex.as_str())?;root_der=encoding.hex_decode(root_hex.as_str())?
+ leaf=_tls_x509.parse_cert(leaf_der.as_str()) ?? _tls_x509.Certificate{}
+ root=_tls_x509.parse_cert(root_der.as_str()) ?? _tls_x509.Certificate{}
+ chain _tls_x509.Certificate[2]=[leaf,root]
+ pem=_test_bundle(root_der.as_str())
+ testing.ok(leaf.issuer!=root.subject&&_tls_name.equal(leaf.issuer,root.subject),"OpenSSL-signed issuer Name uses PrintableString for UTF8String CA subject")
+ testing.ok(verify_server_chain(chain[..],"localhost",leaf.not_before+1,pem.as_str()),"OpenSSL verifies the re-encoded issuer Name and RSA signature")
+
+test "PEM boundaries respect disabled entries and recover after an incomplete block":
+ sample="-----BEGIN CERTIFICATE-----\r\nAQID\r\n-----END CERTIFICATE-----"
+ // Markers inside a comment or a larger line never select a trust anchor.
+ src=str.buf_new()
+ src.push("# -----BEGIN CERTIFICATE-----\nAQIE\n-----END CERTIFICATE-----\n")
+ src.push(_tls_pem.BEGIN_CERT); src.push("\r\n"); src.push(sample)
+ iter=_tls_pem.certs(src.as_str())
+ if der=iter.next():
+  assert(der.as_str()=="\x01\x02\x03")
+ else: assert(false)
+ assert(iter.next()==none)
+
+test "CA directories ignore unindexed files, revocation lists and extra certificates":
+ dir=fs.temp_dir_new("qq_ca_")?
+ defer: _=fs.remove_all(dir.as_str())
+ pem="-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----"
+ for name in ["server.pem","badff00d.r0","badff00d.1.tmp","badgg00d.0","badff00d.00"]:
+  p=path.join(dir.as_str(),name)
+  fs.write_all(p.as_str(),pem)?
+ multi=path.join(dir.as_str(),"badff00d.1")
+ both=str.buf_from(pem); both.push("\n"); both.push(pem)
+ fs.write_all(multi.as_str(),both.as_str())?
+ valid=path.join(dir.as_str(),"badff00d.0")
+ fs.write_all(valid.as_str(),pem)?
+ loaded=read_bundle(dir.as_str())?
+ assert(loaded.len==pem.len+1&&loaded.as_str()[..pem.len]==pem)

@@ -3,16 +3,68 @@ import ast.*
 
 struct Scope: shared,direct,label bool
 
+struct Saved: uri,path,text str
+struct Bound: source,pos,state uint
+
 struct Query:
  path,name,physical str
  start uint
  win,structural,incomplete bool
  scope Scope
  visited map.StrMap
+ emitted map.U64Map
+ binding_idx map.U64Map
+ sources Vec<Saved>
+ bindings Vec<Bound>
  names pool.Pool
  out *Buf
 
-_emit(out *Buf,use search *lsp_def.Search,fi uint,text,uri str,index const *sigs.LineIdx,path str="",edits ?*refactor.Plan=none) uses alloc mem:
+Query._source(uri,path,text str) uint uses alloc mem:
+ for i..sources.len: if sources[i].uri==uri: return i
+ sources.push(Saved{uri=names.dup(uri) path=names.dup(path) text=names.dup(text)})
+ sources.len-1
+
+Query._bind(source,pos,state uint,instantiated bool) uses alloc mem:
+ if state==3: state=if instantiated: 4 else: 3
+ key=(source<<32)|pos
+ if slot=binding_idx.get(key):
+  i=(slot as uint)-1
+  old=bindings[i].state
+  if old==3:
+   if state!=3: bindings[i].state=state
+  elif state!=3&&old!=state: bindings[i].state=4
+ else:
+  bindings.push(Bound{source pos state})
+  binding_idx.set(key,bindings.len)
+
+Query._collect(search *lsp_def.Search,uri,path,text str,instantiated bool,edits ?*refactor.Plan) uses alloc mem:
+ if p=edits: if search.conflict: p.problem="one source token refers to multiple symbols"
+ if p=edits: if search.dependent: p.problem="generic members and argument labels require a coordinated rename"
+ if search.seen.len==0: return
+ source=_source(uri,path,text)
+ iter=search.seen.iter()
+ while iter.next() as row: _bind(source,row.0,row.1,instantiated)
+
+_flush(out *Buf,sources const *Vec<Saved>,bindings const *Vec<Bound>,path,name str,start uint,edits ?*refactor.Plan) uses alloc mem:
+ if p=edits: if p.problem.len>0: return
+ positions=vec.with_cap<Vec<uint>>(sources.len)
+ for i..sources.len: positions.push(vec.new<uint>())
+ for hit in bindings:
+  if hit.state in 3,4:
+   if p=edits: p.problem="a generic source token could not be resolved consistently"
+   return
+  if hit.state==1: positions[hit.source].push(hit.pos)
+ for si..sources.len:
+  sort.slice_u64(positions[si][..])
+  src_uri=sources[si].uri;src_path=sources[si].path;src_text=sources[si].text
+  index=sigs.build_lines(src_text)
+  for pos in positions[si]:
+   if src_path==path&&pos==start: continue
+   if p=edits: p.add(src_path,src_uri,src_text,pos,pos+name.len)
+   if out.len>1: out.push_byte(',')
+   lsp_workspace.push_location(out,src_uri,src_text,&index,pos,pos+name.len)
+
+_emit(out *Buf,use search *lsp_def.Search,fi uint,text,uri str,index const *sigs.LineIdx,path str,dedup *map.U64Map,edits ?*refactor.Plan=none) uses alloc mem:
  if p=edits: if conflict: p.problem="one source token refers to multiple symbols"
  if p=edits: if dependent: p.problem="generic members and argument labels require a coordinated rename"
  if fi==target.file&&uri.len==0&&!seen.has(target.start): positions.push(target.start)
@@ -23,6 +75,10 @@ _emit(out *Buf,use search *lsp_def.Search,fi uint,text,uri str,index const *sigs
    continue
   if (seen.get(pos) ??1)!=1: continue
   if uri.len>0&&fi==target.file&&pos==target.start: continue
+  h=str.hash(uri)
+  key=h^(pos+0x9e3779b97f4a7c15+(h<<6)+(h>>2))
+  if dedup.has(key): continue
+  dedup.set(key,1)
   if p=edits: p.add(path,uri,text,pos,pos+word.len)
   if out.len>1: out.push_byte(',')
   lsp_workspace.push_location(out,uri,text,index,pos,pos+word.len)
@@ -34,18 +90,46 @@ Query._graph(sm *tys.Sema,target uint,entries const *Vec<lsp_workspace.Document>
   issue=lsp_rename.role(ctx,target_loc,p.replacement.as_str())
   if issue.len>0 {p.problem=issue;return}
  queries=vec.with_cap<lsp_def.Search>(ctx.mods.len)
+ generic=vec.with_cap<byte>(ctx.mods.len)
+ instantiated=vec.with_cap<byte>(ctx.mods.len)
+ for mi..ctx.mods.len:
+  generic.push(0);instantiated.push(0)
+  m=ctx.mods[mi]
+  for i..m.decl_n:
+   d=ctx.decls[m.decl_s+i]
+   if d.kind==DK_FN:
+    f=ctx.fndecls[d.a]
+    if f.tp_n>0||f.rtp_n>0: generic[mi]=1
+ for f in sm.fns:
+  if f.is_mono&&f.module<instantiated.len: instantiated[f.module]=1
  for mi..ctx.mods.len:
   queries.push(lsp_def.Search{})
   m=ctx.mods[mi]
   if mi!=0&&(m.is_std||m.sdk_fallback): continue
   f=ctx.files[m.file]
   key=if mi==target: path else: f.path
-  if visited.has(key): continue
-  visited.set(names.dup(key),1)
-  if !str.contains(f.src,name): continue
+  has_instantiation=instantiated[mi]!=0
+  state=visited.get(key) ??0
+  if generic[mi]!=0:
+   if state==1||state==2&&!has_instantiation: continue
+   if has_instantiation: visited.set(names.dup(key),3)
+   elif !str.contains(f.src,name): {visited.set(names.dup(key),1);continue}
+   else: visited.set(names.dup(key),2)
+  else:
+   if state!=0: continue
+   visited.set(names.dup(key),1)
+   if !str.contains(f.src,name): continue
   queries[mi]=lsp_def.Search{word=name target=target_loc seen=map.u64_new() editing=edits!=none =structural}
  lsp_def.scan_all(sm,&queries)
  for mi..queries.len:
+  if queries[mi].word.len==0: continue
+  if generic[mi]!=0:
+   f=ctx.files[ctx.mods[mi].file]
+   uri=lsp_workspace.file_uri(ctx,mi,entries,win,if mi==0: current else: NO)
+   if uri.len==0: continue
+   source=lsp_workspace.source_name(&names,ctx,mi,entries)
+   _collect(&queries[mi],uri.as_str(),source,f.src,instantiated[mi]!=0,edits)
+   continue
   if p=edits: if queries[mi].conflict: p.problem="one source token refers to multiple symbols"
   if p=edits: if queries[mi].dependent: p.problem="generic members and argument labels require a coordinated rename"
   if queries[mi].positions.len==0: continue
@@ -54,7 +138,7 @@ Query._graph(sm *tys.Sema,target uint,entries const *Vec<lsp_workspace.Document>
   if uri.len==0: continue
   index=sigs.build_lines(f.src)
   source=if edits!=none: lsp_workspace.source_name(&names,ctx,mi,entries) else: ""
-  _emit(out,&queries[mi],mi,f.src,uri.as_str(),&index,source,edits)
+  _emit(out,&queries[mi],mi,f.src,uri.as_str(),&index,source,&emitted,edits)
 
 // A named argument can use either delimiter. A comment can separate the
 // name and delimiter, so keep uncertain matches for semantic validation.
@@ -137,6 +221,8 @@ Query.more(sm *tys.Sema,loc lsp_def.Location,entries const *Vec<lsp_workspace.Do
  if sm.ctx.mods[0].is_std: return
  if edits!=none||roots.len>0:
   scan=lsp_rename_graph.Scan{references=edits==none}
+  // A closed generic caller can instantiate a template without spelling the
+  // referenced declaration. Keep references within the bounded full scan.
   if edits==none&&scope.direct: scan.word=name
   paths=vec.new<Buf>()
   problem=""
@@ -174,12 +260,14 @@ render(use docs *lsp.Docs,loc lsp_def.Location,params str,local bool,out *Buf,ed
   name.push(f.src[loc.start..loc.end])
   q=lsp_def.Search{word=name.as_str() target=loc seen=map.u64_new() editing=edits!=none =structural}
   q.scan(&sm,0)
-  _emit(out,&q,0,sm.ctx.files[0].src,if local: "" else: entries[current].uri,&li,entries[current].path,edits)
+  emitted=map.u64_new()
+  _emit(out,&q,0,sm.ctx.files[0].src,if local: "" else: entries[current].uri,&li,entries[current].path,&emitted,edits)
  else:
-  q=Query{start=loc.start =win =scope =structural visited=map.str_new() names=pool.pool_new() =out}
+  q=Query{start=loc.start =win =scope =structural visited=map.str_new() emitted=map.u64_new() binding_idx=map.u64_new() sources=vec.new<Saved>() bindings=vec.new<Bound>() names=pool.pool_new() =out}
   target=lsp_workspace.source_name(&q.names,sm.ctx,loc.file,&entries)
   q.path=q.names.dup(target)
   q.name=q.names.dup(f.src[loc.start..loc.end])
   q.more(&sm,loc,&entries,current,edits,&roots)
+  _flush(out,&q.sources,&q.bindings,q.path,q.name,q.start,edits)
   if flag=issue: *flag=q.incomplete
  out.push_byte(']')

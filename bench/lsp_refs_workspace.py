@@ -99,6 +99,117 @@ def check_indirect_rename(qq, cache):
         assert plan.get("error", {}).get("code") == -32803, plan
 
 
+def check_closed_generic_references(qq, cache):
+    # A closed root can instantiate a generic template that carries references
+    # without spelling the referenced declaration in the root source.
+    for root_name in ("app.qq", "zapp.qq"):
+        files = {
+            "lib.qq": "const MAGIC uint=7\nenum Tag: One\nhelper() uint: 1\n",
+            "mid.qq": "import lib\nwrap<T>(x T) uint:\n _=lib.MAGIC\n _=lib.Tag.One\n lib.helper()\n",
+            root_name: "import mid\nmain() uint: mid.wrap(41)\n",
+        }
+        with _rename_workspace(qq, cache, files) as (root, client):
+            lib = (root / "lib.qq").as_uri()
+            assert not client.edit("Open", files["lib.qq"], 1, lib)
+            cases = ((0, 6, span(2, 7, 12)), (1, 5, span(3, 7, 10)), (2, 0, span(4, 5, 11)))
+            for line, col, expected_range in cases:
+                found = references(client, lib, line, col)
+                assert found == [{
+                    "uri": (root / "mid.qq").as_uri(),
+                    "range": expected_range,
+                }], (root_name, line, col, found)
+            sources = {lib: files["lib.qq"], (root / "mid.qq").as_uri(): files["mid.qq"]}
+            plan = _rename(client, files["lib.qq"], "helper", "assist", uri=lib)
+            assert not plan.get("error"), (root_name, plan)
+            changed = _apply_rename_plan(plan, sources, {lib: 1, (root / "mid.qq").as_uri(): None})
+            assert "assist() uint" in changed[lib]
+            assert "lib.assist()" in changed[(root / "mid.qq").as_uri()]
+
+
+def check_generic_member_ambiguity(qq, cache):
+    files = {
+        "lib.qq": "struct A: n uint\nA.value() uint: n\nstruct B: n uint\nB.value() uint: n+1\n",
+        "mid.qq": "import lib\nwrap<T>(x T) uint: x.value()\n",
+        "app.qq": "import mid\nimport lib\nmain() uint: mid.wrap(lib.A{1})\n",
+        "zapp.qq": "import mid\nimport lib\nmain() uint: mid.wrap(lib.B{1})\n",
+    }
+    with _rename_workspace(qq, cache, files) as (root, client):
+        lib = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", files["lib.qq"], 1, lib)
+        for line in (1, 3):
+            found = references(client, lib, line, 2)
+            assert found == [], (line, found)
+        plan = _rename(client, files["lib.qq"], "value() uint", "read", uri=lib)
+        assert plan.get("error", {}).get("code") == -32803, plan
+
+
+def check_generic_member_single_target(qq, cache):
+    member_line = "wrap<T>(x T) uint: x.value()"
+    files = {
+        "lib.qq": "struct A: n uint\nA.value() uint: n\n",
+        "mid.qq": f"import lib\n{member_line}\n",
+        "app.qq": "import mid\nimport lib\nmain() uint: mid.wrap(lib.A{1})\n",
+    }
+    with _rename_workspace(qq, cache, files) as (root, client):
+        lib = (root / "lib.qq").as_uri()
+        mid = (root / "mid.qq").as_uri()
+        assert not client.edit("Open", files["lib.qq"], 7, lib)
+        pos = member_line.index("value")
+        refs = references(client, lib, 1, 2)
+        assert refs == [{"uri": mid, "range": span(1, pos, pos + len("value"))}], refs
+
+
+def check_uninstantiated_generic_refs(qq, cache):
+    files = {
+        "lib.qq": "helper() uint: 1\npick(qty uint) uint: qty\n",
+        "mid.qq": "import lib\nwrap<T>(x T) uint:\n _=lib.helper()\n lib.pick(qty=1)\n",
+    }
+    with _rename_workspace(qq, cache, files) as (root, client):
+        lib = (root / "lib.qq").as_uri()
+        mid = (root / "mid.qq").as_uri()
+        assert not client.edit("Open", files["lib.qq"], 1, lib)
+        assert references(client, lib, 0, 1) == [{"uri": mid, "range": span(2, 7, 13)}]
+        assert references(client, lib, 1, 6) == [
+            {"uri": lib, "range": span(1, 21, 24)},
+            {"uri": mid, "range": span(3, 10, 13)},
+        ]
+        plan = _rename(client, files["lib.qq"], "helper() uint", "assist", uri=lib)
+        assert not plan.get("error"), plan
+        changed = _apply_rename_plan(plan, {lib: files["lib.qq"], mid: files["mid.qq"]}, {lib: 1, mid: None})
+        assert "lib.assist()" in changed[mid]
+        plan = _rename(client, files["lib.qq"], "qty", "amount", uri=lib)
+        assert plan.get("error", {}).get("code") == -32803, plan
+
+
+def check_generic_pattern_collision(qq, cache):
+    # A later caller can supply the enum. Its variant takes priority over the constant.
+    for tag in ("OLD", "FRESH"):
+        files = {
+            "lib.qq": "const OLD=1\n",
+            "mid.qq": f"import lib.*\nenum E: {tag}, Next\nf<T>(v E) uint: match v {{ OLD:1,_:2 }}\n",
+        }
+        with _rename_workspace(qq, cache, files) as (root, client):
+            lib = (root / "lib.qq").as_uri()
+            assert not client.edit("Open", files["lib.qq"], 1, lib)
+            plan = _rename(client, files["lib.qq"], "OLD=", "FRESH", uri=lib)
+            assert plan.get("error", {}).get("code") == -32803, plan
+
+
+def check_uninstantiated_generic_const_pattern(qq, cache):
+    files = {
+        "lib.qq": "const MAGIC uint=7\n",
+        "mid.qq": "import lib\nwrap<T>(x T) uint: match x { lib.MAGIC:1, _:0 }\n",
+        "app.qq": "import mid\nmain() uint: mid.wrap(7)\n",
+    }
+    with _rename_workspace(qq, cache, files) as (root, client):
+        lib = (root / "lib.qq").as_uri()
+        mid = (root / "mid.qq").as_uri()
+        assert not client.edit("Open", files["lib.qq"], 1, lib)
+        refs = references(client, lib, 0, 6)
+        start = files["mid.qq"].splitlines()[1].index("MAGIC")
+        assert refs == [{"uri": mid, "range": span(1, start, start + 5)}], refs
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -108,4 +219,10 @@ if __name__ == "__main__":
         check_references(args.qq.resolve(), cache)
         check_rename(args.qq.resolve(), cache)
         check_indirect_rename(args.qq.resolve(), cache)
+        check_closed_generic_references(args.qq.resolve(), cache)
+        check_generic_member_ambiguity(args.qq.resolve(), cache)
+        check_generic_member_single_target(args.qq.resolve(), cache)
+        check_uninstantiated_generic_refs(args.qq.resolve(), cache)
+        check_uninstantiated_generic_const_pattern(args.qq.resolve(), cache)
+        check_generic_pattern_collision(args.qq.resolve(), cache)
     print("LSP workspace references and rename checks passed")

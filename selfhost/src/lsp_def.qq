@@ -44,6 +44,25 @@ _named(sm *Sema,root uint,qual,nm str,pk uint) ?Location:
   if mi==NO && (pk in imports.PK_TYPE,imports.PK_GTYPE): mi=imports.resolve_prelude(sm,root,nm,pk)
  _decl(sm.ctx,root,mi,nm,pk)
 
+_enum_member_file(sm *Sema,qual,nm str,file uint) ?Location:
+ if qual.len==0||nm.len==0: return none
+ ctx=sm.ctx
+ for en in sm.enums:
+  if en.module>=ctx.mods.len||ctx.mods[en.module].file!=file: continue
+  if en.name!=qual&&en.orig_name!=qual: continue
+  for i..en.v_n:
+   v=sm.evars[en.v_s+i]
+   if v.name==nm: return _loc(ctx,file,v.name)
+ none
+
+_enum_member_at(sm *Sema,root,mi uint,qual,nm str) ?Location:
+ owner=_decl(sm.ctx,root,mi,qual,imports.PK_TYPE) else return none
+ _enum_member_file(sm,qual,nm,(owner ??Location{}).file)
+
+_enum_member(sm *Sema,root uint,qual,nm str) ?Location:
+ owner=_named(sm,root,"",qual,imports.PK_TYPE) else return none
+ _enum_member_file(sm,qual,nm,(owner ??Location{}).file)
+
 // Type parameters shadow ordinary names, including prelude types.
 _type_param(ctx const *Ctx,m Mod,nm str) ?Location:
  scope=sym.ref_scope(ctx)
@@ -155,9 +174,35 @@ _generic_at(ctx const *Ctx,fi,off uint) bool:
  false
 
 _label(sm *Sema,root,callee uint,name str) ?Location:
- if callee>=sm.einfo.len: return none
- ci=sm.einfo[callee]
  ctx=sm.ctx
+ if callee>=ctx.exprs.len: return none
+ if callee>=sm.einfo.len||sm.einfo[callee].rk==RK_NONE:
+  ex=ctx.exprs[callee]
+  loc ?Location=none
+  if ex.kind==EK_IDENT&&!lsp_complete.shadowed(sm,root,callee,ex.s):
+   loc=_named(sm,root,"",ex.s,imports.PK_CALLABLE)
+  elif ex.kind==EK_FIELD:
+   mi=lsp_complete.qualifier(sm,root,ex.a)
+   if mi!=NO: loc=_decl(ctx,root,mi,ex.s,imports.PK_CALLABLE)
+  if loc==none: return none
+  target=loc ??Location{}
+  src=ctx.files[target.file].src
+  ptr=(src.ptr as uint)+target.start
+  for d in ctx.decls:
+   if d.file!=target.file||d.name.ptr!=(ptr as *byte): continue
+   ps=NO;pn=0
+   if d.kind==DK_FN:
+    f=ctx.fndecls[d.a];ps=f.par_s;pn=f.par_n
+   elif d.kind==DK_EXTERN { ps=d.a;pn=d.b }
+   else: return none
+   for i..pn:
+    p=ctx.params[ps+i].name
+    if p!=name: continue
+    at=(p.ptr as uint)-(src.ptr as uint)
+    if at>src.len||p.len>src.len-at: return none
+    return Location{target.file at at+p.len NO}
+  return none
+ ci=sm.einfo[callee]
  if ci.rk==RK_EXTERN:
   x=sm.externs[ci.r1]
   if imports.hidden(ctx,root,x.module,x.name): return none
@@ -197,6 +242,11 @@ _generic_source(ctx const *Ctx,m Mod,e Expr) bool:
  f=ctx.fndecls[ctx.decls[di].a]
  f.tp_n>0||f.rtp_n>0
 
+// An enum scrutinee resolves a matching variant before a constant.
+_variant_name(ctx const *Ctx,name str) bool:
+ for v in ctx.variants: if v.name==name: return true
+ false
+
 Search._patterns(sm *Sema,mi,scrut,start,n uint):
  ctx=sm.ctx
  fi=ctx.mods[mi].file
@@ -217,15 +267,26 @@ Search._patterns(sm *Sema,mi,scrut,start,n uint):
     qual=src[pat.ival..pat.ival+dot]
     nm=src[pat.ival2..end]
    if !wants(nm)&&!(qual.len>0&&wants(qual)): continue
-   if ty==T_VOID||id>=sm.pinfo.len:
-    if wants(nm): unknown(ctx,fi,nm)
-    if qual.len>0&&wants(qual): unknown(ctx,fi,qual)
-    continue
-   pi=sm.pinfo[id]
-   if pi.is_const:
+   if id<sm.pinfo.len&&sm.pinfo[id].is_const:
     if wants(nm):
      if loc=_named(sm,mi,qual,nm,imports.PK_CONST): record(ctx,fi,nm,loc)
+     else: unknown(ctx,fi,nm)
+    if qual.len>0&&wants(qual): unknown(ctx,fi,qual)
     continue
+   // Generic scrutinee types can remain unknown in editor-only checks.
+   if ty==T_VOID||id>=sm.pinfo.len:
+    if qual.len>0&&wants(qual):
+     if loc=_named(sm,mi,"",qual,imports.PK_TYPE): record(ctx,fi,qual,loc)
+     else: unknown(ctx,fi,qual)
+    if wants(nm):
+     if loc=_enum_member(sm,mi,qual,nm): record(ctx,fi,nm,loc)
+     elif pat.dot||pat.b_n>0: unknown(ctx,fi,nm)
+     // Virtual files cannot check other callers. Defer ambiguous names to typed copies.
+     elif qual.len==0&&((editing&&ctx.editor_single_file)||_variant_name(ctx,nm)): unknown(ctx,fi,nm)
+     elif loc=_named(sm,mi,qual,nm,imports.PK_CONST): record(ctx,fi,nm,loc)
+     else: unknown(ctx,fi,nm)
+    continue
+   pi=sm.pinfo[id]
    if ty>=sm.tys.len||sm.tys[ty].kind!=K_ENUM: continue
    en=sm.enums[sm.tys[ty].a]
    name=if en.is_mono: en.orig_name else: en.name
@@ -277,7 +338,7 @@ Search._type_operand(sm *Sema,root,id uint,generic bool=false):
 Search._expression(sm *Sema,root,i uint):
  ctx=sm.ctx
  m=ctx.mods[root]
- e=&ctx.exprs[i]
+ e=ctx.exprs[i]
  if e.kind==EK_MATCH: _patterns(sm,root,e.a,e.b,e.c)
  if e.kind==EK_FIELD&&e.a<sm.einfo.len&&i<sm.einfo.len:
   if sm.einfo[i].rk==RK_ENUM_VAL||(sm.einfo[i].rk in RK_CONST,RK_CONST_STR)&&reflect.is_any_ty_prop(e.s):
@@ -285,11 +346,29 @@ Search._expression(sm *Sema,root,i uint):
  if e.kind in EK_IDENT,EK_FIELD,EK_DOTIDENT:
   if !wants(e.s): return
   if i>=sm.einfo.len||sm.einfo[i].rk==RK_NONE:
-   if e.kind==EK_FIELD&&sm.mod_map.len==0&&!pool.is_priv(e.s):
+   file=m.file;kind=e.kind
+   if kind==EK_FIELD&&!pool.is_priv(e.s):
     mod=lsp_complete.qualifier(sm,root,e.a)
-    if mod!=NO: if loc=_decl(ctx,root,mod,e.s,imports.PK_ANY):
-     record(ctx,m.file,e.s,loc); return
-   unknown(ctx,m.file,e.s)
+    if mod!=NO:
+     qual=if e.a<ctx.exprs.len: ctx.exprs[e.a].s else: ""
+     if loc=_enum_member_at(sm,root,mod,qual,e.s) { record(ctx,file,e.s,loc); return }
+     if loc=_decl(ctx,root,mod,e.s,imports.PK_ANY):
+      record(ctx,file,e.s,loc); return
+    if _generic_source(ctx,m,e)&&e.a<ctx.exprs.len:
+     qual=ctx.exprs[e.a].s
+     owner_mod=mod
+     if owner_mod==NO:
+      base=ctx.exprs[e.a]
+      if base.kind==EK_FIELD&&base.a<ctx.exprs.len: owner_mod=lsp_complete.qualifier(sm,root,base.a)
+     if owner_mod!=NO:
+      if loc=_enum_member_at(sm,root,owner_mod,qual,e.s) { record(ctx,file,e.s,loc); return }
+     if loc=_enum_member(sm,root,qual,e.s) { record(ctx,file,e.s,loc); return }
+     if wants(qual): if loc=_named(sm,root,"",qual,imports.PK_TYPE): record(ctx,file,qual,loc)
+   if kind==EK_IDENT&&_generic_source(ctx,m,e)&&!lsp_complete.shadowed(sm,root,i,e.s):
+    resolved=_named(sm,root,"",e.s,imports.PK_ANY)
+    if resolved!=none { record(ctx,file,e.s,resolved ??Location{}); return }
+    unknown(ctx,file,e.s);return
+   unknown(ctx,file,e.s)
    return
   if loc=_expr(sm,root,i): record(ctx,m.file,e.s,loc)
   else: unknown(ctx,m.file,e.s)
@@ -302,7 +381,7 @@ Search._expression(sm *Sema,root,i uint):
    a=ctx.cargs[e.d+j]
    if !a.has_name||a.is_def||!wants(a.name): continue
    if loc=_label(sm,root,e.a,a.name):
-    if editing&&loc.same(target)&&_generic_source(ctx,m,*e): dependent=true
+    if editing&&loc.same(target)&&_generic_source(ctx,m,e): dependent=true
     record(ctx,m.file,a.name,loc)
    else: unknown(ctx,m.file,a.name)
  elif e.kind==EK_STRUCT:

@@ -79,6 +79,25 @@ f2():
         min_count=2,
         selfhost_strict=True,
     ),
+    Case("type_qualifier_missing", "cap", "check", "err:E102",
+         """struct Row: key misp.Key
+read(x misp.Box<uint>, y api.Key): _=x
+""", extra_files=(("api.qq", "struct Box<T>: n T\n"),), min_count=3,
+         must_contain=("unknown type 'misp.Key'", "unknown type 'misp.Box'", "unknown type 'api.Key'"), selfhost_strict=True),
+    Case("array_bound_missing", "cap", "check", "err:E108",
+         """struct Packet: raw byte[SIZE]
+const Data byte[WIDTH]=[1]
+const WIDTH=UNKNOWN
+""", min_count=2, allow_extra=("E124",),
+         must_contain=("unknown array length constant 'SIZE'", "unknown array length constant 'WIDTH'",
+                       "cannot evaluate constant 'WIDTH' at compile time"), selfhost_strict=True),
+    Case("array_bound_ambiguous_constant", "cap", "check", "err:E118",
+         "import left.*\nimport right.*\nstruct Packet: raw byte[SIZE]\nconst Data byte[SIZE]=[1]\n",
+         extra_files=(("left.qq", "const SIZE=1\n"), ("right.qq", "const SIZE=2\n")), min_count=2,
+         must_contain=("qualify as 'left.SIZE' or 'right.SIZE'",), must_not_contain_re="unknown .*length", selfhost_strict=True),
+    Case("array_bound_inferred", "cap", "check", "err:E116",
+         "const Data byte[_]=[1]\nstruct Packet: raw byte[_]\n",
+         must_contain=(":2:16: error[E116]: inferred array length '_' is only allowed on const arrays",), selfhost_strict=True),
     Case(
         "h1_std_vec_spoof_err", "cap", "check", "err:E116",
         """import vec

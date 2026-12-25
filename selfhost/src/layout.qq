@@ -10,8 +10,11 @@ _int_len(sm *Sema,cv consts.CVal,site,size_site SourceLoc,rep bool) ?uint uses i
   return none
  if cv.untyped: cv.mag else: cv.val
 
+_missing_length(sm *Sema, name str, fi, ln, col uint) uses alloc mem io:
+ err_code(sm.ctx,"E108",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length constant '",name,"'"))
+
 // Both type declarations and typed constant arrays use the same bound rules.
-array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, decl bool=false) ?uint uses alloc mem io:
+array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool) ?uint uses alloc mem io:
  if te.c > 0:
   eid = te.c - 1; ex = sm.ctx.exprs[eid]; prev_e = sm.ctx.errs
   cv = consts.eval_const(sm, mi, eid, rep, NO, ss, sn)
@@ -39,7 +42,7 @@ array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, d
    src=imports.resolve_imported(sm,mi,name,imports.PK_ASSIGN,fi,ln,col,rep)
   if src==imports.IMP_AMBIG: return none
   if src==NO:
-   if rep: err_code(sm.ctx,"E108",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length constant '",name,"'"))
+   if rep: _missing_length(sm,name,fi,ln,col)
    return none
   kb byte[128]
   key=pool.key_mi_buf(kb,src,name,&sm.ctx.sp)
@@ -62,17 +65,17 @@ array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, d
      if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length constant '",pool.join3(&sm.ctx.sp,name,".",prop),"' must be an integer"))
      return none
     return _int_len(sm,consts.cval_from_info(ci),SourceLoc{fi ln col},SourceLoc{fi ln col},rep)
-   if rep: err_code(sm.ctx,"E108",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length constant '",pool.join3(&sm.ctx.sp,name,".",prop),"'"))
+   if rep: _missing_length(sm,pool.join3(&sm.ctx.sp,name,".",prop),fi,ln,col)
    return none
   if rep: err_code(sm.ctx,"E015",fi,ln,col,"expected T.size, T.align or NAME.len for array length")
   return none
  if name=="_":
   if rep: err_code(sm.ctx,"E116",fi,ln,col,"inferred array length '_' is only allowed on const arrays")
   return none
+ before=sm.ctx.errs
  id=imports.lookup_const(sm,mi,name,fi,ln,col,rep)
  if id==NO || !sm.consts[id].ready:
-  if rep && decl: err_code(sm.ctx,"E124",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown const array length '",name,"'"))
-  elif rep && id==NO: err(sm.ctx,fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length '",name,"'"))
+  if rep && sm.ctx.errs==before: _missing_length(sm,name,fi,ln,col)
   return none
  ci=sm.consts[id]
  if sm.is_int(ci.ty):

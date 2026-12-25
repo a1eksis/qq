@@ -37,6 +37,10 @@ impl Checker<'_> {
     ) -> Option<u64> {
         match len {
             ArrayLen::Lit(n) => Some(*n),
+            ArrayLen::Const(name) if name == "_" => {
+                if report { self.diags.error("E116", span, "inferred array length '_' is only allowed on const arrays"); }
+                None
+            }
             ArrayLen::Const(name) => match self.lookup_const_mod(mi, name, span, report).ok()? {
                 Some((owner, ty, raw)) if self.types.is_int(ty) =>
                     self.array_int_len(ty, raw, self.const_untyped[owner].get(name).copied(), span, span, report),

@@ -8,15 +8,17 @@
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
 
 struct InlSave:
+ here SourceLoc
  len, fn_id, self_off, self_reg, tco_pos, tco_acc, keep, tcur, depth, sp_n uint
  ty, off, reg uint[8]
  np, xreg byte[8]
 
 _is_cs_reg(w bool, r uint) bool: r == RBX || (r >= R12 && r <= R15) || (w && (r == RDI || r == RSI))
 
-_inl_push(g *XGen, fid, nloc, new_self, new_sreg, sv_tcur uint, b_off, b_reg *uint[4], b_xreg *byte[4]) InlSave uses alloc:
+_inl_push(g *XGen, ex const *Expr, fid, nloc, new_self, new_sreg, sv_tcur uint, b_off, b_reg *uint[4], b_xreg *byte[4]) InlSave uses alloc:
  sm = g.sm; f = sm.fns[fid]
  sv = InlSave{len=g.loc_ty.len fn_id=g.cur_fn self_off=g.self_off self_reg=g.self_reg tco_pos=g.tco_pos tco_acc=g.tco_acc_reg keep=if g.loc_ty.len < nloc: g.loc_ty.len else: nloc tcur=sv_tcur depth=g.inl_depth sp_n=g.sp_ptr.len}
+ if g.debug { sv.here = g.here; x64_bt.enter(g, ex) }
  g.sp_ptr.len = 0; g.sp_len.len = 0
  while g.loc_xreg.len < g.loc_ty.len: g.loc_xreg.push(0)
  for i..sv.keep { sv.ty[i] = g.loc_ty[i]; sv.off[i] = g.loc_off[i]; sv.reg[i] = g.loc_reg[i]; sv.np[i] = g.loc_nopin[i]; sv.xreg[i] = g.loc_xreg[i] }
@@ -29,6 +31,7 @@ _inl_pop(g *XGen, sv *InlSave):
  for i..sv.keep { g.loc_ty[i] = sv.ty[i]; g.loc_off[i] = sv.off[i]; g.loc_reg[i] = sv.reg[i]; g.loc_nopin[i] = sv.np[i]; g.loc_xreg[i] = sv.xreg[i] }
  g.loc_ty.len = sv.len; g.loc_off.len = sv.len; g.loc_reg.len = sv.len; g.loc_nopin.len = sv.len; g.loc_xreg.len = sv.len
  g.cur_fn = sv.fn_id; g.self_off = sv.self_off; g.self_reg = sv.self_reg; g.tco_pos = sv.tco_pos; g.tco_acc_reg = sv.tco_acc; g.inl_depth = sv.depth
+ if g.debug { g.inline_parent = g.sites[g.inline_parent - 1].parent; g.here = sv.here }
  g.sp_ptr.len = sv.sp_n; g.sp_len.len = sv.sp_n
  reset_tmp(g, sv.tcur)
 
@@ -292,7 +295,7 @@ try_inline_call(g *XGen, ex Expr, ei, ci ExprInfo, dst uint, fp_xd uint = NO) bo
  new_self = 0; new_sreg = 0; if is_m { _bind_inl_self(g, ex, ci, body_cf, &new_self, &new_sreg); if new_sreg != 0 && ug != 0xffff { ug |= 1 << new_sreg } }
  b_reg uint[4]; b_off uint[4]; b_xreg byte[4]; ux = x64_fp.used_xmask(g)
  _bind_inl_args(g, f, ex, ei, body_cf, is_scalar(sm, f.ret), ok_r89, &b_reg, &b_off, &b_xreg, &ux, &ug)
- sv = _inl_push(g, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
+ sv = _inl_push(g, &ex, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
  use rets = vec.with_cap<uint>(4)
  for k..(f.body_n - 1):
   sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
@@ -351,7 +354,7 @@ try_inline_void(g *XGen, ex Expr, ei, ci ExprInfo) bool uses alloc mem:
  if is_m: _bind_inl_self(g, ex, ci, true, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]; b_xreg byte[4]; ux = x64_fp.used_xmask(g); ug = 0xffff
  _bind_inl_args(g, f, ex, ei, true, false, false, &b_reg, &b_off, &b_xreg, &ux, &ug)
- sv = _inl_push(g, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
+ sv = _inl_push(g, &ex, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
  for k..f.body_n:
   sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
   if st.kind == SK_ASSIGN && si.is_new: _emit_inl_loc(g, si.var_id, st.c, si.var_ty, true, false, &ux, &ug)
@@ -371,7 +374,7 @@ try_inline_br_call(g *XGen, cond uint, on_true bool) bool uses alloc mem:
  if is_m: _bind_inl_self(g, ex, ci, body_cf, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]; b_xreg byte[4]; ux = x64_fp.used_xmask(g); ug = 0xffff
  _bind_inl_args(g, f, ex, ei, body_cf, true, false, &b_reg, &b_off, &b_xreg, &ux, &ug)
- sv = _inl_push(g, fid, f.par_n, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
+ sv = _inl_push(g, &ex, fid, f.par_n, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
  emit_br_list(g, be, on_true); _inl_pop(g, &sv); true
 
 /// True if `fid` is a small `?T` (scalar `T`) leaf function/method (e.g. `Ring.pop`).
@@ -413,7 +416,7 @@ try_inline_ropt(g *XGen, eid, dst uint, br_none bool) bool uses alloc mem:
  if is_m: _bind_inl_self(g, ex, ci, true, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]; b_xreg byte[4]; ux = x64_fp.used_xmask(g); ug = 0xffff
  _bind_inl_args(g, f, ex, ei, true, false, false, &b_reg, &b_off, &b_xreg, &ux, &ug)
- sv = _inl_push(g, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
+ sv = _inl_push(g, &ex, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
  b_none = g.brs.len
  for k..(f.body_n - 1):
   sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
@@ -460,7 +463,7 @@ try_inline_catch(g *XGen, ex Expr, ei ExprInfo) bool uses alloc mem:
  if is_m: _bind_inl_self(g, ce, ci, true, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]; b_xreg byte[4]; ux = x64_fp.used_xmask(g); ug = 0xffff
  _bind_inl_args(g, f, ce, cei, true, false, false, &b_reg, &b_off, &b_xreg, &ux, &ug)
- sv = _inl_push(g, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
+ sv = _inl_push(g, &ce, fid, f.nlocals, new_self, new_sreg, sv_tcur, &b_off, &b_reg, &b_xreg)
  b_fail = g.brs.len
  for k..f.body_n:
   sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]

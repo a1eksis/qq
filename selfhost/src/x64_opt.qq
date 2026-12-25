@@ -4,7 +4,6 @@
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*
 
 fits_i32(v uint) bool: v <= 0x7fffffff || v >= 0xffffffff80000000
-_norm_const(v uint, t Ty) uint: bk_util.norm_const(v, t)
 const_u64(sm *Sema, eid uint) bk_util.OptU: bk_util.const_u64(sm, eid)
 
 is_call_free(sm *Sema, id uint) bool:
@@ -307,6 +306,7 @@ parse_idx(g *XGen, eid uint) IdxSpec:
   if aex.kind == EK_IDENT && aei.rk == RK_LOCAL: return _fill_seq(g, 1, 0, g.loc_off[aei.r1], ex.b, sc, esz, false)
   return IdxSpec{}
  chk = !g.unchecked && !is_elid(g, eid)
+ if chk && g.debug: return IdxSpec{} // Keep both operands in the canonical index registers.
  if bty.kind == K_PTR && is_vb { br = pinned_read(g, ex.a); if br == 0: return IdxSpec{}; return _fill_seq(g, 2, br, 0, ex.b, sc, esz, chk) }
  aex = g.sm.ctx.exprs[ex.a]; aei = g.sm.einfo[ex.a]
  if aex.kind == EK_IDENT && aei.rk == RK_LOCAL:
@@ -375,7 +375,7 @@ try_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
   if st.b == AO_SET:
    c = const_u64(g.sm, st.c)
    if c.ok && !g.sm.is_float(tt) && sp.esz != 2 && (g.sm.einfo[st.c].ty == tt || g.sm.tys[tt].kind == K_INT):
-    nv = _norm_const(c.v, g.sm.tys[tt])
+    nv = bk_util.norm_const(c.v, g.sm.tys[tt])
     if sp.esz == 1 || fits_i32(nv):
      ir = sp.ir; if ir == RAX { emit_idx_reg(g, idx_e, R10); ir = R10 }
      emit_seq_chk(g, sp, ir); pb = ld_seq_ptr(g, sp)
@@ -407,7 +407,7 @@ try_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
  if st.b == AO_SET:
   c = const_u64(g.sm, st.c)
   if c.ok && !g.sm.is_float(tt) && sp.esz != 2 && (g.sm.einfo[st.c].ty == tt || g.sm.tys[tt].kind == K_INT):
-   nv = _norm_const(c.v, g.sm.tys[tt])
+   nv = bk_util.norm_const(c.v, g.sm.tys[tt])
    if sp.esz == 1 || fits_i32(nv):
     if sp.ir == NO { g.a.mov_ri64(RAX, nv); g.a.store(sp.br, sp.disp, RAX, sp.esz); return true }
     ir = sp.ir; if ir == RAX { emit_idx_reg(g, idx_e, R10); ir = R10 }
@@ -465,7 +465,7 @@ try_local_assign(g *XGen, st Stmt, tt uint) bool uses alloc mem:
  lid = ei.r1; r = if lid < g.loc_reg.len: g.loc_reg[lid] else: 0
  if st.b == AO_SET:
   if r != 0:
-   c = const_u64(g.sm, st.c); if c.ok && !g.sm.is_float(tt) { g.a.mov_ri64(r, _norm_const(c.v, g.sm.tys[tt])); return true }
+   c = const_u64(g.sm, st.c); if c.ok && !g.sm.is_float(tt) { g.a.mov_ri64(r, bk_util.norm_const(c.v, g.sm.tys[tt])); return true }
    if can_simple(g.sm, st.c, tt) { _= try_emit_simple(g, st.c, r); return true }
    rr = pinned_read(g, st.c); if rr != 0 && g.sm.einfo[st.c].ty == tt { g.a.mov_rr(r, rr); return true }
    if g.sm.einfo[st.c].ty == tt && drop_plan.expr_acts(g.sm, st.c).1 == 0 && !drop_plan.has_temp(g.sm, st.c) && (try_idx_load(g, st.c, r) || x64_opt3.try_emit_bin_to_reg(g, st.c, tt, r) || (g.sm.ctx.exprs[st.c].kind == EK_IF && x64_cmov.try_emit_cmov(g, g.sm.ctx.exprs[st.c].a, tt, r))): return true

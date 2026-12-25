@@ -8,7 +8,7 @@ emit_fn_body(g *XGen, fid uint) uses alloc mem:
  if g.con.has_req(fid, f.req_n, g.release, g.unchecked):
   for i..f.req_n:
    if !g.con.need_req(fid, i, g.release, g.unchecked): continue
-   m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[f.req_s + i], true); call_trap(g, 2); x64_opt.patch_brs(g, b0); reset_tmp(g, m)
+   _contract(g, g.sm.ctx.ids[f.req_s + i], 2)
  if f.ret != tys.T_VOID && f.body_n > 0:
   _emit_stmts(g, f.body_s, f.body_n - 1)
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]
@@ -16,6 +16,7 @@ emit_fn_body(g *XGen, fid uint) uses alloc mem:
   // A single tail statement has no earlier cleanup in this trust scope.
   while lst.kind == SK_TRUST && lst.b == 1:
    lsid = g.sm.ctx.ids[lst.a]; lst = g.sm.ctx.stmts[lsid]
+  if g.debug: g.here = SourceLoc{lst.file, lst.line, lst.col}
   if lst.kind == SK_EXPR { _emit_return(g, lst.a); return }
   if lst.kind == SK_IF || lst.kind == SK_MATCH || lst.kind == SK_TRUST:
    fast = is_scalar(g.sm, f.ret) && g.clean.len == 0 && !g.con.has_ens(fid, f.ens_n, g.release, g.unchecked)
@@ -34,13 +35,22 @@ emit_fn_body(g *XGen, fid uint) uses alloc mem:
  if f.body_n > 0:
   _emit_stmts(g, f.body_s, f.body_n - 1)
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]
-  if lst.kind == SK_EXPR && x64_tco.try_emit_tco(g, lst.a): return
+  if !g.debug && lst.kind == SK_EXPR && x64_tco.try_emit_tco(g, lst.a): return
   emit_stmt(g, lsid); if lst.kind != SK_RETURN && lst.kind != SK_FAIL { _emit_default_ret(g) }; return
  _emit_default_ret(g)
 
 _emit_ens(g *XGen):
  f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return
- for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[f.ens_s + i], true); call_trap(g, 3); x64_opt.patch_brs(g, b0); reset_tmp(g, m) }
+ for i..f.ens_n:
+  if g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): _contract(g, g.sm.ctx.ids[f.ens_s + i], 3)
+
+_contract(g *XGen, eid, code uint):
+ m = g.tcur
+ b0 = g.brs.len
+ x64_opt.emit_br_list(g, eid, true)
+ call_trap(g, code, eid)
+ x64_opt.patch_brs(g, b0)
+ reset_tmp(g, m)
 
 _finish_ret_slot(g *XGen, rs uint, skip_lid uint = NO):
  f = g.sm.fns[g.cur_fn]; _emit_ens(g); emit_cleanups(g, 0, skip_lid)
@@ -82,17 +92,26 @@ emit_cleanups(g *XGen, base uint, skip_lid uint = NO) uses alloc mem:
    for k..tail.len: g.clean.push(tail[k])
 
 _emit_stmts(g *XGen, s, n uint) uses alloc mem:
- i = 0; while i < n { w = x64_opt3.try_emit_store_combine(g, s, i, n); if w != 0 { i += w } else { emit_stmt(g, g.sm.ctx.ids[s + i]); i++ } }
+ i = 0
+ while i < n:
+  w = if g.debug: 0 else: x64_opt3.try_emit_store_combine(g, s, i, n)
+  if w != 0 { i += w; continue }
+  emit_stmt(g, g.sm.ctx.ids[s + i])
+  i++
 
 emit_block(g *XGen, s, n uint, bbase uint = NO) uses alloc mem:
+ prev = g.here
  base = if bbase != NO: bbase else: g.clean.len
  _emit_stmts(g, s, n); emit_cleanups(g, base); g.clean.len = base
+ if g.debug: g.here = prev
 
 emit_block_val(g *XGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
+ prev = g.here
  base = if bbase != NO: bbase else: g.clean.len; sk = NO
  if n > 0:
   _emit_stmts(g, s, n - 1)
   lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
+  if g.debug: g.here = SourceLoc{lst.file, lst.line, lst.col}
   if rty != tys.T_VOID && rslot != 0:
    if lst.kind == SK_EXPR:
     sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, lst.a); m = g.tcur
@@ -108,6 +127,8 @@ emit_block_val(g *XGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
  if rslot == VAL_RAX && g.clean.len > base { ts = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ts); emit_cleanups(g, base, sk); ld64_fp(g, RAX, ts) }
  else: emit_cleanups(g, base, sk)
  g.clean.len = base
+ // After a branch joins, attribute shared cleanup to the enclosing statement.
+ if g.debug: g.here = prev
 
 _emit_truthy(g *XGen, ct uint):
  if g.sm.is_opt(ct):
@@ -117,7 +138,7 @@ _emit_truthy(g *XGen, ct uint):
 
 _emit_return(g *XGen, eid uint):
  f = g.sm.fns[g.cur_fn]
- if eid != NO && x64_tco.try_emit_tco(g, eid): return
+ if !g.debug && eid != NO && x64_tco.try_emit_tco(g, eid): return
  if eid != NO && f.ret != tys.T_VOID:
   if is_scalar(g.sm, f.ret) && g.clean.len == 0 && !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked):
    x64_expr.emit_coerce(g, eid, f.ret, 0)
@@ -135,6 +156,7 @@ _emit_return(g *XGen, eid uint):
 
 emit_stmt(g *XGen, sid uint) uses alloc mem:
  m = g.tcur; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
+ if g.debug: g.here = SourceLoc{st.file, st.line, st.col}
  if k == SK_EXPR: x64_expr.emit_val(g, st.a, 0)
  elif k == SK_DECL:
   lo = g.loc_off[si.var_id]; sc = is_scalar(g.sm, si.var_ty)
@@ -280,9 +302,7 @@ _pop_loop(g *XGen) { lc = g.loops[g.loops.len - 1]; for i in lc.brk_s..g.brks.le
 
 _emit_invs(g *XGen, st Stmt):
  if g.release || st.f == 0: return
- for q..st.f:
-  m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[st.e + q], true)
-  call_trap(g, 6); x64_opt.patch_brs(g, b0); reset_tmp(g, m)
+ for q..st.f: _contract(g, g.sm.ctx.ids[st.e + q], 6)
 
 _emit_while(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
  top = g.a.pos(); mc = g.tcur; b0 = g.brs.len

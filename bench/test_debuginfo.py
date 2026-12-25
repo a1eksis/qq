@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification suite for interpreter trap backtraces, C11 #line / DWARF -g, and ELF64 .symtab."""
+"""Check interpreter and x86-64 trap backtraces, C11 #line, DWARF and ELF64 .symtab."""
 
 import argparse
 import hashlib
@@ -24,22 +24,36 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_interp_backtraces(qq: str, td: Path):
+def check_frames(stderr: str, path: str, inner_line: int, main_line: int):
+    frames = [s.strip() for s in stderr.splitlines() if s.strip().startswith("in ")]
+    sites = [("inner", inner_line), ("outer", 6), ("main", main_line)]
+    if inner_line == 3:
+        sites.insert(0, ("at", 12))
+    assert frames == [f"in {fn} ({path}:{n})" for fn, n in sites], stderr
+
+
+def test_trap_backtraces(qq: str, td: Path):
+    # Repeated checks of the same kind and calls to the same function need distinct source locations.
     p = td / "oob.qq"
     p.write_text(
-        "inner(xs const []uint, i uint) uint: xs[i]\n"
-        "outer(xs const []uint) uint: inner(xs, 99)\n"
+        "inner(xs const []uint, i uint) uint:\n"
+        " assert(i != 2)\n"
+        " if i == 3: return at(xs, i) + 1\n"
+        " xs[i]\n"
+        "outer(xs const []uint, i uint) uint:\n"
+        " inner(xs, i) + 1\n"
         "main() uses io:\n"
-        " a = [1, 2, 3]\n"
-        " print_u(outer(a))\n"
+        " a = [11, 22, 33]\n"
+        " n = args_len()\n"
+        " if n == 1: print_u(outer(a, 0xffff_ffff_ffff_ffff))\n"
+        " else: print_u(outer(a, n))\n"
+        "at(xs const []uint, i uint) uint: xs[i]\n"
     )
     r = run([qq, "run", "-t", "interp", str(p)])
     assert r.returncode == 1, r
-    lines = r.stderr.strip().splitlines()
-    assert lines[0].startswith("qq trap 5 (bounds) at ") and f"{p}:1" in lines[0], r.stderr
-    assert f"in inner ({p}:1)" in lines[1], r.stderr
-    assert f"in outer ({p}:2)" in lines[2], r.stderr
-    assert f"in main ({p}:5)" in lines[3], r.stderr
+    assert r.stderr.startswith(f"qq trap 5 (bounds) at {p}:4"), r.stderr
+    check_frames(r.stderr, str(p), 4, 10)
+    test_x64_traps(qq, p)
 
     rec = td / "rec.qq"
     rec.write_text(
@@ -52,6 +66,48 @@ def test_interp_backtraces(qq: str, td: Path):
     assert r2.returncode == 1, r2
     assert "qq trap 1 (assert)" in r2.stderr, r2.stderr
     assert "... (stack truncated)" in r2.stderr, r2.stderr
+    target = "x86_64-linux"
+    runner = direct_runner(target, ROOT)
+    if runner is not None:
+        exe = td / "rec"
+        c = run([qq, "build", "-t", target, "--release", "-g", "--verify-output", "-o", exe, rec])
+        assert c.returncode == 0, c.stderr
+        trace = run([*runner, exe])
+        assert trace.returncode == 1, trace
+        assert trace.stderr.count("  in boom (rec.qq:") == 64, trace.stderr
+        assert trace.stderr.endswith("  ... (stack truncated)\n"), trace.stderr
+
+
+def build_elf_pair(qq: str, p: Path, target: str):
+    td = p.parent
+    plain, g1, g2 = (td / (target + suffix) for suffix in ("_plain", "_g1", "_g2"))
+    cmd = [qq, "build", "-t", target]
+    for dest, flags in ((plain, []), (g1, ["-g"]), (g2, ["--debug", "--verify-output"])):
+        r = run([*cmd, *flags, "-o", str(dest), str(p)])
+        assert r.returncode == 0, r.stderr
+    assert sha256(g1) == sha256(g2), f"{target} -g and verified --debug builds differ"
+    return plain, g1
+
+
+def test_x64_traps(qq: str, p: Path):
+    target = "x86_64-linux"
+    plain, debug = build_elf_pair(qq, p, target)
+    assert p.parent.name.encode() not in debug.read_bytes(), "source directory leaked"
+    runner = direct_runner(target, ROOT)
+    if runner is None:
+        return
+    compact = run([*runner, str(plain)])
+    assert compact.returncode == 1 and compact.stderr == "qq trap 0x05\n", compact
+    for args, reason, inner_line, main_line, index in (
+        ([], "0x05 (bounds)", 4, 10, 2**64 - 1),
+        (["a"], "0x01 (assert)", 2, 11, None),
+        (["a", "b"], "0x05 (bounds)", 3, 11, 3),
+    ):
+        r = run([*runner, str(debug), *args])
+        assert r.returncode == 1 and r.stderr.startswith(f"qq trap {reason}"), r
+        if index is not None:
+            assert f"index {index} >= len 3" in r.stderr, r.stderr
+        check_frames(r.stderr, p.name, inner_line, main_line)
 
 
 def test_c11_and_native_debuginfo(qq: str, td: Path):
@@ -110,12 +166,7 @@ def test_elf_symtab(qq: str, td: Path, target: str):
         " x + 1\n"
         "main() uses io: print_u(foo(twin(40)))\n"
     )
-    plain, g1, g2 = (td / (target + suffix) for suffix in ("_plain", "_g1", "_g2"))
-    cmd = [qq, "build", "-t", target]
-    for dest, flags in ((plain, []), (g1, ["-g"]), (g2, ["--debug", "--verify-output"])):
-        r = run([*cmd, *flags, "-o", str(dest), str(p)])
-        assert r.returncode == 0, r.stderr
-    assert sha256(g1) == sha256(g2), f"{target} -g and verified --debug builds differ"
+    plain, g1 = build_elf_pair(qq, p, target)
     data = g1.read_bytes()
     assert b".symtab\0" not in plain.read_bytes() and b".symtab\0" in data and b".strtab\0" in data, target
     runner = direct_runner(target, ROOT)
@@ -144,8 +195,8 @@ def main():
     args = ap.parse_args()
     with tempfile.TemporaryDirectory(prefix="qq_dbg_") as d:
         td = Path(d)
-        test_interp_backtraces(args.qq, td)
-        print("PASS: interp trap backtraces (nested frames + truncation)")
+        test_trap_backtraces(args.qq, td)
+        print("PASS: trap backtraces (nested frames, bounds operands and truncation)")
         test_c11_and_native_debuginfo(args.qq, td)
         print("PASS: C11 #line + native -g DWARF (.debug_info, gdb, deterministic)")
         for target in ("x86_64-linux", "aarch64-linux", "riscv64-linux"):

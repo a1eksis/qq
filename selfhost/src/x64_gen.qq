@@ -16,6 +16,9 @@ struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
 
 struct XGen:
  sm *Sema
+ here ast.SourceLoc
+ sites Vec<x64_bt.Site>
+ inline_parent uint
  a Asm
  ro Buf
  ro_map map.StrMap
@@ -55,6 +58,7 @@ _err_out(msg str) X64Out: X64Out{ok=false err=msg data=str.buf_new()}
 
 _init_gen(sm *Sema, release, is_win, is_raw, unchecked bool, debug bool = false) XGen:
  g = XGen{
+  sites=vec.new<x64_bt.Site>()
   sm=sm a=asm_new() ro=str.buf_with_cap(4096) ro_map=map.str_new()
   glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.zeros<uint>(sm.fns.len) fn_end=vec.new<uint>()
   ca_off=vec.with_cap<uint>(sm.const_arrs.len) vtbl_off=vec.with_cap<uint>(sm.iimpls.len)
@@ -119,7 +123,8 @@ emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool, debug bool
  _emit_reach_fns(&g, entry, is_test)
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  main_pos = x64_entry.emit_main(&g, entry, is_test); main_end = g.a.pos()
- rt = emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap, g.need_hs, g.need_cap, g.need_crc_str, &g.ro)
+ fmt = if debug && g.has_trap: x64_bt.emit(&g) else: 0
+ rt = emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap && !debug, g.need_hs, g.need_cap, g.need_crc_str, &g.ro, fmt)
  if g.need_fs_at: rt.rt_pos[RT_FS_AT] = x64_fs_at.emit_linux(&g.a)
  if rt.err.len > 0 { em = rt.err; drop_val(&rt); drop_val(&g); return _err_out(em) }
  x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rt.rt_pos)
@@ -245,15 +250,29 @@ call_rt(g *XGen, rtid uint) uses alloc:
  p = g.a.call_rel32(if mem: rtid as byte else: 0)
  g.a.add_fix(FX_RT, p, rtid)
 
-call_trap(g *XGen, code uint) uses alloc:
+pkg call_fn(g *XGen, fid uint, nargs uint = ast.NO) uses alloc:
+ p = g.a.call_rel32()
+ if nargs != ast.NO: g.a.mark_call(nargs, g.is_win)
+ g.a.add_fix(FX_FN, p, fid)
+ if g.debug: x64_bt.note(g, p + 3)
+
+pkg call_indirect(g *XGen, reg uint) uses alloc:
+ g.a.call_r(reg)
+ if g.debug: x64_bt.note(g, g.a.pos() - 1)
+
+call_trap(g *XGen, code uint, eid uint = ast.NO) uses alloc:
  if g.is_raw { g.a.ud2(); return }
  g.has_trap = true
- p = g.a.call_rel32(); g.a.add_fix(FX_TRAP, p, code)
+ p = g.a.call_rel32()
+ if g.debug: x64_bt.note(g, p, code, 0, eid)
+ else: g.a.add_fix(FX_TRAP, p, code)
 
-trap_if(g *XGen, cc, code uint) uses alloc:
+trap_if(g *XGen, cc, code uint, detail uint = 0, eid uint = ast.NO, callee uint = ast.NO) uses alloc:
  if g.is_raw { g.a.jcc_rel8(cc ^ 1, 2); g.a.ud2(); return }
  g.has_trap = true
- p = g.a.jcc_trap(cc); g.a.add_fix(FX_TRAP, p, code)
+ p = g.a.jcc_trap(cc)
+ if g.debug: x64_bt.note(g, p, code, detail, eid, callee)
+ else: g.a.add_fix(FX_TRAP, p, code)
 
 // All aggregate destinations are already in R10. Never shuffle arguments through pinned locals.
 emit_copy(g *XGen, src, n uint, keep_args bool = false) uses alloc:
@@ -341,6 +360,8 @@ _begin_frame(g *XGen) uint:
  p = g.a.pos(); nres = if g.is_win: 10 else: 7
  if !g.is_win && !g.is_raw && g.tmax >= linux_abi.STACK_STEP && g.tmax < 2 * linux_abi.STACK_STEP: nres = 14
  for _i..nres: g.a.nop()
+ // Frame walking needs the original RBP even for large local offsets.
+ if g.debug: g.a.fn_raw_rbp = true
  p
 
 _patch_frame(g *XGen, p uint):
@@ -416,9 +437,10 @@ _emit_fn(g *XGen, fid uint):
   g.need_crc_str = true
   j = g.a.jmp_rel32(); g.a.add_fix(FX_RT, j, RT_COUNT + 1); return
  g.cur_fn = fid; g.tco_pos = ast.NO; g.tco_acc_reg = 0; g.inl_depth = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.ret_jmps.clear()
- if x64_tco.try_emit_shrinkwrap(g, fid): return
+ if g.debug: g.here = ast.SourceLoc{f.file, f.line, f.col}
+ elif x64_tco.try_emit_shrinkwrap(g, fid): return
  x64_reg.plan_fn(g, fid)
- tco_k = x64_tco.setup_tco_acc(g, fid)
+ tco_k = if g.debug: 0 else: x64_tco.setup_tco_acc(g, fid)
  save_sz = g.n_saved * 8
  g.tcur = save_sz; g.tmax = save_sz; g.tpin = save_sz; g.sret_off = 0; g.self_off = 0
  if g.n_xsaved > 0: g.xsave_off = alloc_tmp(g, g.n_xsaved * 16, 16)
@@ -434,7 +456,7 @@ _emit_fn(g *XGen, fid uint):
   elif !is_scalar(g.sm, pt) { any_agg = true; if g.sm.ty_size(pt) > 32: big_agg = true }
  nslots = (if has_sret: 1 else: 0) + (if f.recv != ast.NO: 1 else: 0) + f.par_n
  n_arg = if g.is_win: 4 else: 6; sbase = if g.is_win: 48 else: 16
- try_fl = g.is_lf && g.n_saved == 0 && g.n_xsaved == 0 && g.tmax == 0 && !any_agg && nslots <= n_arg
+ try_fl = !g.debug && g.is_lf && g.n_saved == 0 && g.n_xsaved == 0 && g.tmax == 0 && !any_agg && nslots <= n_arg
  sw = g.a.code.len; sf = g.a.fixes.len; sov = g.a.overflow; slp = g.a.last_patch
  for pass..2:
   g.frameless = try_fl && pass == 0

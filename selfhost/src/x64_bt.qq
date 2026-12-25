@@ -1,0 +1,265 @@
+/// Source locations for direct x86-64 Linux debug builds. The normal path
+/// needs no runtime stores, calls or per-thread bookkeeping.
+import x64_asm.*
+import x64_rt_linux.*
+import x64_gen: XGen
+
+INDEX = 1
+LO = 2
+HI = 3
+struct Site: fid, file, line, code, detail, parent uint
+
+/// Inline calls keep their source frame without materializing a stack frame.
+pkg enter(g *XGen, ex const *ast.Expr) uses alloc:
+ g.sites.push(Site{g.cur_fn, ex.file, ex.line, 0, 0, g.inline_parent})
+ g.inline_parent = g.sites.len
+
+/// Calls mark their last byte so the optimizer relocates the return PC with
+/// the call even when it deletes the instruction immediately after it.
+pkg note(g *XGen, off uint, code uint = 0, detail uint = 0, eid uint = ast.NO, callee uint = ast.NO) uses alloc:
+ loc = g.here
+ if eid != ast.NO:
+  ex = g.sm.ctx.exprs[eid]
+  loc = ast.SourceLoc{ex.file, ex.line, ex.col}
+ if detail != 0 && g.a.in_fn:
+  // Both halves of the failed comparison must survive load folding.
+  mask = (1 << RAX) | (1 << (if detail == LO: RCX else: R8))
+  g.a.ins[g.a.ins.len - 1].aux = mask as int
+ fid = g.cur_fn
+ parent = g.inline_parent
+ // The fast paths for Vec.get and Vec.set lower their leading assert
+ // directly. Record the method only after evaluating its arguments.
+ if callee != ast.NO:
+  g.sites.push(Site{fid, loc.file, loc.line, 0, 0, parent})
+  parent = g.sites.len
+  fid = callee
+  f = g.sm.fns[fid]
+  loc = ast.SourceLoc{f.file, f.line, f.col}
+  if f.body_n != 0:
+   st = g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s]]
+   loc = ast.SourceLoc{st.file, st.line, st.col}
+ g.a.add_fix(FX_SITE, off, g.sites.len)
+ g.sites.push(Site{fid, loc.file, loc.line, code, detail, parent})
+
+_text(ro *Buf, b const *Buf) uint uses alloc:
+ off = ro.len
+ a64_asm.put32(ro, b.len)
+ ro.push(b.as_str())
+ off
+
+_prefix(g *XGen, s Site, names *Vec<uint>, b *Buf) uint uses alloc:
+ sm = g.sm
+ cache = s.fid < sm.fns.len && sm.fns[s.fid].file == s.file
+ if cache && names[s.fid] != 0: return names[s.fid]
+ b.clear()
+ b.push("  in ")
+ if s.fid == ast.NO: b.push("<init>")
+ else: diff_trace.push_fn_name(sm, s.fid, b)
+ b.push(" (")
+ if s.file < sm.ctx.files.len:
+  if s.file < sm.ctx.mods.len && sm.ctx.mods[s.file].is_std: b.push("std/")
+  b.push(c_hdr.path_base(sm.ctx.files[s.file].path))
+ else: b.push("<unknown>")
+ b.push_byte(':')
+ off = _text(&g.ro, b)
+ if cache: names[s.fid] = off
+ off
+
+_header(s Site, b, ro *Buf) uint uses alloc:
+ b.clear()
+ b.push(f"qq trap 0x{s.code:02x} ({diff_trace.trap_name(s.code)})\n")
+ if s.detail == INDEX: b.push("  index ")
+ elif s.detail == LO: b.push("  lo ")
+ elif s.detail == HI: b.push("  hi ")
+ _text(ro, b)
+
+// Each record begins with a reason for traps only, then its innermost
+// frame and any inlined callers. Share names and reasons across sites.
+_record(g *XGen, site Site, names, headers *Vec<uint>, b, rec *Buf) uint uses alloc:
+ rec.clear()
+ s = site
+ if s.code != 0:
+  key = s.code * 4 + s.detail
+  if headers[key] == 0: headers[key] = _header(s, b, &g.ro)
+  rec.push_byte(s.detail as byte)
+  a64_asm.put32(rec, headers[key])
+ while true:
+  rec.push_byte(if s.parent != 0: 1 else: 0)
+  a64_asm.put32(rec, _prefix(g, s, names, b))
+  a64_asm.put32(rec, s.line)
+  if s.parent == 0: break
+  s = g.sites[s.parent - 1]
+ off = g.ro.len
+ g.ro.push(rec.as_str())
+ off
+
+// Write RSI[0..RDX] to stderr, including short writes and interruptions.
+_writer(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.mov_ri64(RDI, 2)
+ retry = a.pos()
+ sys(a, SYS_WRITE)
+ a.cmp_i(RAX, -4)
+ a.jcc_pos(CC_E, retry)
+ a.test_(RAX, RAX)
+ stop = a.jcc_rel32(CC_LE)
+ a.add(RSI, RAX)
+ a.sub(RDX, RAX)
+ a.jcc_pos(CC_NE, retry)
+ a.patch_here(stop)
+ a.ret_()
+ p
+
+_literal(a *Asm, ro *Buf, writer uint, s str) uses alloc:
+ lea_ro(a, RSI, ro.len)
+ ro.push(s)
+ a.mov_ri64(RDX, s.len)
+ a.call_pos(writer)
+
+_number(a *Asm, fmt, writer, reg uint) uses alloc:
+ a.mov_rr(RDI, reg)
+ a.lea(RSI, RSP, 32)
+ a.call_pos(fmt)
+ a.mov_rr(RSI, RAX)
+ a.call_pos(writer)
+
+_bounds(a *Asm, ro *Buf, fmt, writer uint) uses alloc:
+ a.test_(R15, R15)
+ skip = a.jcc_rel32(CC_E)
+ _number(a, fmt, writer, R12)
+ a.cmp_i(R15, INDEX)
+ slice = a.jcc_rel32(CC_NE)
+ _literal(a, ro, writer, " >= len ")
+ done = a.jmp_rel32()
+ a.patch_here(slice)
+ a.cmp_i(R15, LO)
+ hi = a.jcc_rel32(CC_NE)
+ _literal(a, ro, writer, " > hi ")
+ end = a.jmp_rel32()
+ a.patch_here(hi)
+ _literal(a, ro, writer, " > len ")
+ a.patch_here(done)
+ a.patch_here(end)
+ _number(a, fmt, writer, R13)
+ _literal(a, ro, writer, "\n")
+ a.patch_here(skip)
+
+// Both reason and frame records carry a byte of flags and a text offset.
+_write_text(a *Asm, writer uint) uses alloc:
+ a.load(RSI, R14, 1, 4)
+ lea_ro(a, R10, 0)
+ a.add(RSI, R10)
+ a.load(RDX, RSI, 0, 4)
+ a.add_i(RSI, 4)
+ a.call_pos(writer)
+
+_handler(a *Asm, ro *Buf, table, count, fmt, writer uint, bounds bool) uint uses alloc:
+ p = a.pos()
+ // A failed check reaches this code by CALL or Jcc. No return is possible.
+ a.and_i(RSP, -16)
+ a.sub_i(RSP, 32)
+ a.mov_rr(R14, RSI)
+ if bounds:
+  a.load(R15, R14, 0, 1)
+  a.mov_rr(R12, RAX)
+  a.mov_rr(R13, R8)
+  a.cmp_i(R15, LO)
+  a.cmovcc(CC_E, R12, RCX)
+  a.cmovcc(CC_E, R13, RAX)
+ _write_text(a, writer)
+ a.add_i(R14, 5)
+ if bounds: _bounds(a, ro, fmt, writer)
+ a.mov_rr(RBX, RBP)
+ a.mov_ri64(R15, interp_rt.BT_MAX)
+ frame = a.pos()
+ _write_text(a, writer)
+ a.load(R12, R14, 5, 4)
+ _number(a, fmt, writer, R12)
+ _literal(a, ro, writer, ")\n")
+ a.sub_i(R15, 1)
+ a.load(R12, R14, 0, 1)
+ a.add_i(R14, 9)
+ a.test_(R12, R12)
+ parent = a.jcc_rel32(CC_NE)
+
+ // Binary search the ordered (return PC, record offset) pairs. Only a
+ // return to a recorded qq call permits another frame read.
+ a.load(R8, RBX, 8, 8)
+ lea_ro(a, R9, table)
+ a.mov_ri64(R10, 0)
+ a.mov_ri64(R11, count)
+ search = a.pos()
+ a.cmp(R10, R11)
+ stop = a.jcc_rel32(CC_AE)
+ a.lea_idx(RAX, R10, R11, 0, 0)
+ a.shr_i(RAX, 1)
+ a.load_idx(RDX, R9, RAX, 3, 0, 4)
+ a.cmp(R8, RDX)
+ found = a.jcc_rel32(CC_E)
+ above = a.jcc_rel32(CC_A)
+ a.mov_rr(R11, RAX)
+ a.jmp_pos(search)
+ a.patch_here(above)
+ a.lea(R10, RAX, 1)
+ a.jmp_pos(search)
+ a.patch_here(found)
+ a.load(R11, RBX, 0, 8)
+ a.cmp(R11, RBX)
+ invalid = a.jcc_rel32(CC_BE)
+ a.test_i(R11, 15)
+ unaligned = a.jcc_rel32(CC_NE)
+ a.mov_rr(RBX, R11)
+ a.load_idx(R14, R9, RAX, 3, 4, 4)
+ lea_ro(a, R10, 0)
+ a.add(R14, R10)
+ a.patch_here(parent)
+ a.test_(R15, R15)
+ a.jcc_pos(CC_NE, frame)
+ _literal(a, ro, writer, "  ... (stack truncated)\n")
+ a.patch_here(stop)
+ a.patch_here(invalid)
+ a.patch_here(unaligned)
+ a.mov_ri64(RDI, 1)
+ sys(a, SYS_EXIT_GROUP)
+ a.ud2()
+ p
+
+/// The ELF text base is independent of section lengths. Only compiler-emitted
+/// checks have a known frame. Runtime failures keep their compact handler.
+pkg emit(g *XGen) uint uses alloc mem:
+ lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, 0, 0, 0)
+ use b = str.buf_new()
+ use rec = str.buf_new()
+ use callers = str.buf_new()
+ use names = vec.zeros<uint>(g.sm.fns.len)
+ use headers = vec.zeros<uint>(256 * 4)
+ bounds = false
+ n = g.a.fixes.len
+ last = 0
+ for i..n:
+  fx = g.a.fixes[i]
+  if fx.kind != FX_SITE: continue
+  s = g.sites[fx.a]
+  if s.detail != 0: bounds = true
+  if s.code != 0: continue
+  pc = lay.text_va + fx.off + 1
+  if pc <= last || pc > 0xffffffff: g.a.overflow = true
+  last = pc
+  a64_asm.put32(&callers, pc)
+  a64_asm.put32(&callers, _record(g, s, &names, &headers, &b, &rec))
+ table = g.ro.len
+ g.ro.push(callers.as_str())
+ fmt = emit_fmt_u64(&g.a, RDI, RSI)
+ writer = _writer(&g.a)
+ handler = _handler(&g.a, &g.ro, table, callers.len / 8, fmt, writer, bounds)
+ for i..n:
+  fx = g.a.fixes[i]
+  if fx.kind != FX_SITE: continue
+  s = g.sites[fx.a]
+  if s.code == 0: continue
+  off = _record(g, s, &names, &headers, &b, &rec)
+  g.a.patch_here(fx.off)
+  lea_ro(&g.a, RSI, off)
+  g.a.jmp_pos(handler)
+ if g.ro.len > 0xffffffff: g.a.overflow = true
+ fmt

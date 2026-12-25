@@ -12,7 +12,7 @@ pub(super) fn is_std_pod(m: ModMeta<'_>, mi: usize, name: &str) -> bool {
         (std_short_name(m, mi), name),
         (Some("http"), "Header") | (Some("url"), "Url") | (Some("regex"), "Match" | "Captures")
         | (Some("regex_ext"), "Op") | (Some("time"), "Instant" | "Dur" | "DateTime") | (Some("toml"), "Item" | "Kv")
-        | (Some("tar"), "Entry") | (Some("rand"), "Rng") | (Some("async"), "Step" | "Task")
+        | (Some("tar"), "Entry") | (Some("rand"), "Rng") | (Some("async"), "Step")
         | (Some("sync"), "Job") | (Some("h2"), "Setting" | "Prio") | (Some("hpack"), "Hdr")
         | (Some("tls"), "RawExt") | (Some("math3d"), "Vec3" | "Mat4")
         | (Some("webgl" | "webaudio"), "Options")

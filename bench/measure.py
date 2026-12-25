@@ -53,9 +53,16 @@ def bench(cmd, runs=5, warmup=2, cwd=ROOT, env=None, ok_codes=(0,), stable=True)
 
 
 def round_orders(commands, runs, warmup):
-    """Balance four or five programs by position and predecessor. Rotate other group sizes.
+    """Balance three to five programs by position and predecessor. Rotate other group sizes.
 
     >>> from itertools import permutations
+    >>> from collections import Counter
+    >>> rows = list(round_orders("ABC", 6, 2))[2:]
+    >>> set(rows) == set(permutations("ABC"))
+    True
+    >>> stream = rows[-1][-1:] + sum(rows, ())
+    >>> Counter(zip(stream, stream[1:])) == {p: 3 for p in permutations("ABC", 2)}
+    True
     >>> rows = list(round_orders("ABCD", 12, 1))
     >>> pairs = set(permutations("ABCD", 2))
     >>> {(x[-1], y[0]) for x, y in zip(rows, rows[1:])} == pairs
@@ -64,7 +71,6 @@ def round_orders(commands, runs, warmup):
     ...     block = rows[i:i+4]
     ...     assert all(set(col) == set("ABCD") for col in zip(*block))
     ...     assert {p for row in block for p in zip(row, row[1:])} == pairs
-    >>> from collections import Counter
     >>> rows = list(round_orders("ABCDE", 10, 1))[1:]
     >>> all(Counter(col) == Counter("ABCDE" * 2) for col in zip(*rows))
     True
@@ -79,20 +85,25 @@ def round_orders(commands, runs, warmup):
             row = first if i % 10 < 5 else reversed(first)
             yield tuple(order[(j + i) % 5] for j in row)
         return
-    if len(order) != 4:
+    if len(order) == 3:
+        # All six permutations, with each transition between rounds once.
+        a, b, c = order
+        rows = ((a, b, c), (a, c, b), (c, b, a), (b, a, c), (b, c, a), (c, a, b))
+    elif len(order) == 4:
+        # Three four-round blocks also balance transitions between rounds.
+        a, b, c, d = order
+        rows = (
+            (c, d, a, b), (d, b, c, a), (b, a, d, c), (a, c, b, d),
+            (a, c, d, b), (c, b, a, d), (b, d, c, a), (d, a, b, c),
+            (b, d, a, c), (d, c, b, a), (c, a, d, b), (a, b, c, d),
+        )
+    else:
         for _ in range(warmup + runs):
             yield order
             order = order[1:] + order[:1]
         return
 
-    # Three four-round blocks also balance transitions between rounds.
     # Count warmups backwards so measured rounds always start at row zero.
-    a, b, c, d = order
-    rows = (
-        (c, d, a, b), (d, b, c, a), (b, a, d, c), (a, c, b, d),
-        (a, c, d, b), (c, b, a, d), (b, d, c, a), (d, a, b, c),
-        (b, d, a, c), (d, c, b, a), (c, a, d, b), (a, b, c, d),
-    )
     for i in range(-warmup, runs):
         yield rows[i % len(rows)]
 

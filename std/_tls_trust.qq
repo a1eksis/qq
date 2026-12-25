@@ -13,63 +13,50 @@ const _ECDSA_SHA384_ALG = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"
 const _OID_RSA_PSS = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a"
 const _OID_MGF1 = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08"
 const _OID_SHA256 = "\x60\x86\x48\x01\x65\x03\x04\x02\x01"
+const _OID_SHA384 = "\x60\x86\x48\x01\x65\x03\x04\x02\x02"
+const _OID_SHA512 = "\x60\x86\x48\x01\x65\x03\x04\x02\x03"
 
-_hash_alg_sha256(s str,t _tls_der.Tlv) bool:
- if t.tag!=0x30: return false
- oid=_tls_der.read_tlv(s,t.head,t.end) else return false
- if !_tls_der.valid_oid(s,oid)||s[oid.head..oid.end]!=_OID_SHA256: return false
- if oid.end==t.end: return true
- null=_tls_der.read_tlv(s,oid.end,t.end) else return false
- null.tag==5&&null.head==null.end&&null.end==t.end
+// RFC 4055 hash identifiers permit absent or NULL parameters.
+_hash_size(s str,t _tls_der.Tlv) ?uint:
+ if t.tag!=0x30: return none
+ oid=_tls_der.read_tlv(s,t.head,t.end)?
+ if !_tls_der.valid_oid(s,oid): return none
+ if oid.end!=t.end:
+  null=_tls_der.read_tlv(s,oid.end,t.end)?
+  if null.tag!=5||null.head!=null.end||null.end!=t.end: return none
+ id=s[oid.head..oid.end]
+ if id==_OID_SHA256: return 32
+ if id==_OID_SHA384: return 48
+ if id==_OID_SHA512: return 64
+ none
 
-_mgf1_sha256_alg(s str,t _tls_der.Tlv) bool:
- if t.tag!=0x30: return false
- oid=_tls_der.read_tlv(s,t.head,t.end) else return false
- if !_tls_der.valid_oid(s,oid)||s[oid.head..oid.end]!=_OID_MGF1: return false
- hash=_tls_der.read_tlv(s,oid.end,t.end) else return false
- hash.end==t.end&&_hash_alg_sha256(s,hash)
+_explicit(s str,pos,end uint,tag byte) ?_tls_der.Tlv:
+ field=_tls_der.read_tlv(s,pos,end)?
+ if field.tag!=tag: return none
+ value=_tls_der.read_tlv(s,field.head,field.end)?
+ if value.end!=field.end: return none
+ value
 
-_explicit_hash_sha256(s str,t _tls_der.Tlv) bool:
- if t.tag!=0xa0: return false
- hash=_tls_der.read_tlv(s,t.head,t.end) else return false
- hash.end==t.end&&_hash_alg_sha256(s,hash)
-
-_explicit_mgf1_sha256(s str,t _tls_der.Tlv) bool:
- if t.tag!=0xa1: return false
- mgf=_tls_der.read_tlv(s,t.head,t.end) else return false
- mgf.end==t.end&&_mgf1_sha256_alg(s,mgf)
-
-_explicit_salt32(s str,t _tls_der.Tlv) bool:
- if t.tag!=0xa2: return false
- salt=_tls_der.read_tlv(s,t.head,t.end) else return false
- salt.end==t.end&&_tls_der.positive_small(s,salt,32)==32
-
-_pss_sha256_params(s str,t _tls_der.Tlv) bool:
- if t.tag!=0x30: return false
- p=t.head; next=0xa0; hash=false; mgf=false; salt=false
- while p<t.end:
-  field=_tls_der.read_tlv(s,p,t.end) else return false
-  if field.tag!=next: return false
-  if next==0xa0:
-   if !_explicit_hash_sha256(s,field): return false
-   hash=true; next=0xa1
-  elif next==0xa1:
-   if !_explicit_mgf1_sha256(s,field): return false
-   mgf=true; next=0xa2
-  elif next==0xa2:
-   if !_explicit_salt32(s,field): return false
-   salt=true; next=0xa3
-  else: return false
-  p=field.end
- hash&&mgf&&salt
-
-_rsa_pss_sha256_alg(alg str) bool:
- root=_tls_der.read_tlv(alg,0,alg.len) else return false
- if root.tag!=0x30||root.end!=alg.len: return false
- oid=_tls_der.read_tlv(alg,root.head,root.end) else return false
- if !_tls_der.valid_oid(alg,oid)||alg[oid.head..oid.end]!=_OID_RSA_PSS: return false
- params=_tls_der.read_tlv(alg,oid.end,root.end) else return false
- params.end==root.end&&_pss_sha256_params(alg,params)
+// RSASSA-PSS-params has three explicit fields in the TLS SHA-2 profile.
+// The default trailerField is omitted in DER.
+_pss_size(alg str) ?uint:
+ root=_tls_der.read_tlv(alg,0,alg.len)?
+ if root.tag!=0x30||root.end!=alg.len: return none
+ oid=_tls_der.read_tlv(alg,root.head,root.end)?
+ if !_tls_der.valid_oid(alg,oid)||alg[oid.head..oid.end]!=_OID_RSA_PSS: return none
+ params=_tls_der.read_tlv(alg,oid.end,root.end)?
+ if params.tag!=0x30||params.end!=root.end: return none
+ hash=_explicit(alg,params.head,params.end,0xa0)?
+ size=_hash_size(alg,hash)?
+ mgf=_explicit(alg,hash.end,params.end,0xa1)?
+ if mgf.tag!=0x30: return none
+ id=_tls_der.read_tlv(alg,mgf.head,mgf.end)?
+ if !_tls_der.valid_oid(alg,id)||alg[id.head..id.end]!=_OID_MGF1: return none
+ inner=_tls_der.read_tlv(alg,id.end,mgf.end)?
+ if inner.end!=mgf.end||_hash_size(alg,inner)?!=size: return none
+ salt=_explicit(alg,mgf.end,params.end,0xa2)?
+ if salt.end!=params.end||_tls_der.positive_small(alg,salt,size)?!=size: return none
+ size
 
 _verify_signature(child,issuer _tls_x509.Certificate) bool:
  if child.signature_alg==_RSA_SHA256_ALG:
@@ -78,8 +65,8 @@ _verify_signature(child,issuer _tls_x509.Certificate) bool:
   return _tls_rsa.verify_sha384_pkcs1(child.tbs,child.signature,issuer.spki)
  if child.signature_alg==_RSA_SHA512_ALG:
   return _tls_rsa.verify_sha512_pkcs1(child.tbs,child.signature,issuer.spki)
- if _rsa_pss_sha256_alg(child.signature_alg):
-  return _tls_rsa.verify_pss_sha256(issuer.spki,child.tbs,child.signature)
+ if size=_pss_size(child.signature_alg):
+  return _tls_rsa.verify_pss(issuer.spki,child.tbs,child.signature,size)
  if child.signature_alg==_ECDSA_SHA256_ALG:
   return _tls_ecdsa.verify_certificate_signature(child.tbs,child.signature,issuer.spki)
  if child.signature_alg==_ECDSA_SHA384_ALG:
@@ -245,14 +232,17 @@ test "RSA-PSS certificate signatures validate the supported SHA-256 profile":
  root_der=encoding.hex_decode(root_hex.as_str())?
  if leaf=_tls_x509.parse_cert(leaf_der.as_str()):
   if root=_tls_x509.parse_cert(root_der.as_str()):
-   testing.ok(_rsa_pss_sha256_alg(leaf.signature_alg),"PSS SHA-256 parameters are accepted")
+   testing.ok(_pss_size(leaf.signature_alg)==32,"PSS SHA-256 parameters are accepted")
    testing.ok(_verify_signature(leaf,root),"OpenSSL PSS-signed leaf verifies with its RSA issuer")
    chain _tls_x509.Certificate[2]=[leaf,root]
    pem=_test_bundle(root_der.as_str())
    testing.ok(verify_server_chain(chain[..],"localhost",1_798_200_000,pem.as_str()),"PSS certificate signature passes full chain validation")
    bad_alg=str.buf_new(); bad_alg.push(leaf.signature_alg); bad_alg[bad_alg.len-1]=0x14
    bad=leaf; bad.signature_alg=bad_alg.as_str()
-   assert(!_rsa_pss_sha256_alg(bad.signature_alg)&&!_verify_signature(bad,root))
+   assert(_pss_size(bad.signature_alg)==none&&!_verify_signature(bad,root))
+   // SHA-256 in the message hash with SHA-384 in MGF1 is outside the negotiated profile.
+   bad_alg[bad_alg.len-1]=32; bad_alg[bad_alg.len-8]=2
+   assert(_pss_size(bad_alg.as_str())==none)
    bad_sig=str.buf_new(); bad_sig.push(leaf.signature); bad_sig[0]^=1
    bad=leaf; bad.signature=bad_sig.as_str()
    assert(!_verify_signature(bad,root))

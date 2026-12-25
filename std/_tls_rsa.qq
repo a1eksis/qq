@@ -161,43 +161,60 @@ _pkcs1(spki,sig,prefix,digest str) bool:
  p=stop+1; end=p+prefix.len
  em[p..end] as str==prefix&&crypto.ct_eq_str(em[end..key.nbytes] as str,digest)
 
-_mgf1(seed str,out []byte):
+// The negotiated digest width fixes both MGF1 and the required salt length.
+_sha2(msg str,out []byte) bool:
+ if out.len==32:
+  h=crypto.sha256_init(); h.update_str(msg); h.finish_into(out)
+ elif out.len==48:
+  h=sha512.init384(); h.update_str(msg); h.finish384(out) !badlen: return false
+ elif out.len==64:
+  h=sha512.init(); h.update_str(msg); h.finish(out) !badlen: return false
+ else: return false
+ true
+
+_mgf1(seed str,out []byte) bool:
+ size=seed.len
+ if size!=32&&size!=48&&size!=64: return false
+ input byte[68]; digest byte[64]
+ for i..size: input[i]=seed[i]
  off=0; ctr=0
  while off<out.len:
-  input byte[36]; for i..seed.len: if i<32: input[i]=seed[i]
-  input[32]=(ctr>>24) as byte; input[33]=(ctr>>16) as byte; input[34]=(ctr>>8) as byte; input[35]=ctr as byte
-  digest byte[32]; crypto.sha256_into(input[..],digest[..])
-  n=out.len-off; if n>32: n=32
+  input[size]=(ctr>>24) as byte; input[size+1]=(ctr>>16) as byte
+  input[size+2]=(ctr>>8) as byte; input[size+3]=ctr as byte
+  if !_sha2(input[..size+4] as str,digest[..size]): return false
+  n=out.len-off; if n>size: n=size
   for i..n: out[off+i]=digest[i]
-  off+=n; ctr+=1
+  off+=n; ctr++
+ true
 
-/// Verifies TLS `rsa_pss_rsae_sha256` with a 32-byte salt.
-verify_pss_sha256(spki,msg,signature str) bool:
- if key=_public_key(spki): _verify_pss_key(msg,signature,&key)
- else: false
+/// Verifies TLS "rsa_pss_rsae_sha256" with a 32-byte salt.
+verify_pss_sha256(spki,msg,signature str) bool: verify_pss(spki,msg,signature,32)
 
-_verify_pss_key(msg,signature str,key *RsaKey) bool:
- em byte[512]; if !_em(signature,key,em[..key.nbytes]): return false
+/// Verifies RSA-PSS using the RFC 8446 SHA-2, MGF1 and matching salt profile.
+pkg verify_pss(spki,msg,signature str,size uint) bool:
+ if size!=32&&size!=48&&size!=64: return false
+ key=_public_key(spki) else return false
+ em byte[512]; if !_em(signature,&key,em[..key.nbytes]): return false
  em_bits=key.bits-1; em_len=(em_bits+7)>>3
- if em_len<66||em_len>key.nbytes: return false
- off=key.nbytes-em_len; db_len=em_len-33
+ if em_len<2*size+2||em_len>key.nbytes: return false
+ off=key.nbytes-em_len; db_len=em_len-size-1
  for i..off: if em[i]!=0: return false
- if em[off+em_len-1]!=0xbc: return false
+ if em[key.nbytes-1]!=0xbc: return false
  unused=(8*em_len)-em_bits
  if unused>0&&(em[off]>>(8-unused))!=0: return false
- h=em[off+db_len..off+db_len+32]; db=em[off..off+db_len]
+ h=em[off+db_len..key.nbytes-1]; db=em[off..off+db_len]
  mask byte[480]; if db_len>mask.len: return false
- _mgf1(h as str,mask[..db_len])
+ if !_mgf1(h as str,mask[..db_len]): return false
  if unused>0: mask[0]&=(0xff>>unused)
  for i..db_len: mask[i]^=db[i]
- delimiter=db_len-33
+ delimiter=db_len-size-1
  for i..delimiter: if mask[i]!=0: return false
  if mask[delimiter]!=1: return false
- mhash=crypto.sha256_bytes(msg)
- hash_input byte[72]; for i..32: hash_input[8+i]=mhash[i]
- for i..32: hash_input[40+i]=mask[delimiter+1+i]
- want byte[32]; crypto.sha256_into(hash_input[..],want[..])
- crypto.ct_eq_str(want[..] as str,h as str)
+ input byte[136]; want byte[64]
+ if !_sha2(msg,input[8..8+size]): return false
+ for i..size: input[8+size+i]=mask[delimiter+1+i]
+ if !_sha2(input[..8+2*size] as str,want[..size]): return false
+ crypto.ct_eq_str(want[..size] as str,h as str)
 
 test "RSA PKCS1 certificate signature verification":
  hx=str.buf_new()

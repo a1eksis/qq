@@ -45,8 +45,10 @@ import std/_tls_aes
 import std/_tls_ecdsa
 import std/_tls_p384
 import std/_tls_rsa
+import std/_tls_verify
 
 _signature(kind byte,spki,msg,sig str) bool:
+ if kind==8: return _tls_verify.verify_certificate_verify_spki(spki,sig,msg)
  if kind==1: return _tls_rsa.verify_pss_sha256(spki,msg,sig)
  if kind==2: return _tls_rsa.verify_sha256_pkcs1(msg,sig,spki)
  if kind==3: return _tls_ecdsa.verify_sha256(spki,msg,sig)
@@ -66,7 +68,8 @@ main() int uses io alloc:
    parts[i]=data[pos..pos+n]; pos+=n
   if kind!=0:
    if !_signature(kind,parts[0],parts[1],parts[2]): return 1
-   if _signature(kind,parts[0],parts[1],parts[3]): return 2
+   for i in 3..6:
+    if parts[i].len>0&&_signature(kind,parts[0],parts[1],parts[i]): return 2
    continue
   tag byte[16]; out byte[16640]; n=parts[3].len
   _tls_aes.seal(parts[0],parts[1],parts[2],parts[3],out[..n],tag[..])?
@@ -102,10 +105,27 @@ def vectors():
         wrong = sig[:-1] + bytes([sig[-1] ^ 1])
         return kind, (spki, msg, sig, wrong, b"", b"")
 
+    def certificate_verify(sk, scheme, digest, transcript):
+        spki = sk.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        payload = b" " * 64 + b"TLS 1.3, server CertificateVerify\0" + transcript
+
+        def frame(mgf, salt):
+            pad = padding.PSS(mgf=padding.MGF1(mgf), salt_length=salt)
+            sig = sk.sign(payload, pad, digest)
+            body = scheme.to_bytes(2, "big") + len(sig).to_bytes(2, "big") + sig
+            return b"\x0f" + len(body).to_bytes(3, "big") + body
+
+        n = digest.digest_size
+        wrong = hashes.SHA384() if n == 32 else hashes.SHA256()
+        return 8, (spki, transcript, frame(digest, n), frame(wrong, n), frame(digest, n - 1), frame(digest, n + 1))
+
     sha = hashes.SHA256()
     pss = padding.PSS(mgf=padding.MGF1(sha), salt_length=32)
     for exponent, bits in [(3, 2048), (65537, 2049), (65537, 3072), (65537, 4096)]:
         sk = rsa.generate_private_key(exponent, bits)
+        for scheme, digest in ((0x0804, sha), (0x0805, hashes.SHA384()), (0x0806, hashes.SHA512())):
+            for width in (32, 48):
+                yield certificate_verify(sk, scheme, digest, rand(width))
         yield signed(1, sk, rand(130), (pss, sha))
         yield signed(2, sk, rand(1024), (padding.PKCS1v15(), sha))
         yield signed(6, sk, rand(111), (padding.PKCS1v15(), hashes.SHA384()))
@@ -143,7 +163,7 @@ def keypair(name, curve=None):
 
 def sign(name, issuer, usage, digest, pss=False):
     Path("extensions").write_text(usage + "\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
-    opts = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:32"] if pss else []
+    opts = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest"] if pss else []
     signer = ["-CA", issuer + ".pem", "-CAkey", issuer + ".key", "-CAcreateserial"] if issuer else [
         "-signkey", name + ".key",
     ]
@@ -166,6 +186,10 @@ def certificates():
     for digest in ("sha384", "sha512"):
         keypair(digest, "prime256v1")
         sign(digest, "rsa", ee + "subjectAltName=IP:" + IP, digest)
+        name = "pss-" + digest
+        keypair(name)
+        sign(name, "rsa", ee + "subjectAltName=IP:" + IP, digest, pss=True)
+        openssl("verify", "-purpose", "sslserver", "-CAfile", "rsa.pem", "-verify_ip", IP, name + ".pem")
     # Include two P-384 issuer signatures and a P-256 leaf signature.
     keypair("upper", "secp384r1")
     sign("upper", "p384", ca, "sha384")
@@ -372,6 +396,8 @@ def main():
             os.chdir(here)
         pooled(build("pooled", POOLED), tmp)
         for suite, leaf, ca, host, result in [
+            (AES128, "pss-sha384", "rsa.pem", IP, "accept"),
+            (AES256, "pss-sha512", "rsa.pem", IP, "accept"),
             (AES128, "p384-leaf", "p384.pem", IP, "accept"),
             (AES256, "p384-leaf", "p384.pem", IP, "accept"),
             (AES128, "sha384", "rsa.pem", IP, "accept"),
@@ -389,6 +415,9 @@ def main():
             conf = tmp / "tls.cnf"
             conf.write_text("openssl_conf=app\n[app]\nssl_conf=ssl\n[ssl]\nsystem_default=policy\n"
                             f"[policy]\nCiphersuites={suite}\n")
+            if leaf.startswith("pss-"):
+                with conf.open("a") as policy:
+                    policy.write(f"SignatureAlgorithms=rsa_pss_rsae_{leaf[4:]}\n")
             subprocess.run([sys.executable, "-I", "-B", "-S", Path(__file__).resolve(), "--serve",
                             binary, suite, leaf, ca, host, result], cwd=tmp, timeout=25, check=True,
                            env={"PATH": os.defpath, "OPENSSL_CONF": str(conf)})

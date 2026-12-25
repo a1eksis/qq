@@ -1,10 +1,11 @@
-/// Cooperative async reactor (`net.Poller`, timers, cancellation, cross-thread `Waker`).
+/// Cooperative tasks with I/O readiness, timers, cancellation and cross-thread wakeups.
 
 import std/vec
 import std/cell
 import std/sync
 import std/net
 import std/rand
+import std/reactor
 
 READY=0; PENDING_IO=1; PENDING_TIMER=2; DONE=3
 const _UMAX=0xffff_ffff_ffff_ffff
@@ -25,11 +26,19 @@ wait_write(fd int) Step: Step{=fd state=PENDING_IO events=net.POLL_OUT}
 /// Request a poll after ns nanoseconds, saturating the deadline on overflow.
 wait_ns(ns uint) Step uses io { now=clock_ns(); Step{state=PENDING_TIMER fd=-1 wake_ns=(if ns>_UMAX-now: _UMAX else: now+ns)} }
 
-/// Authenticated loopback wakeup handle.
+/// Nonblocking wakeup handle. Wake requests can coalesce.
 struct Waker: rx,tx net.TcpStream
 
-/// Open an authenticated loopback socket pair. Return `!net` if setup fails.
+/// Open an eventfd on Linux or a pipe on kqueue hosts.
 waker() Waker!net uses io net:
+ r,w=reactor.pair()
+ if r== -3: return _loopback()?
+ r>=0 else net
+ // The runtime returned owned nonblocking descriptors. A shared eventfd has one owner.
+ trust { Waker{rx=net.TcpStream{fd=r open=true nonblock=true} tx=net.TcpStream{fd=if w==r:-1 else:w open=w!=r nonblock=true}} }
+
+// The interpreter and targets without pollable local wake handles use a socket pair.
+_loopback() Waker!net uses io net:
  nonce byte[16]
  rand.fill_random(nonce[..]) !rand: fail net
  ln=net.listen("127.0.0.1",0)?; port=ln.port()?
@@ -50,42 +59,86 @@ waker() Waker!net uses io net:
  fail net
 
 /// Borrow the receiving descriptor for `wait_read()` until this waker closes.
-Waker.fd() int: rx.fd
+Waker.fd() int: if rx.open: rx.fd else: -1
 
-/// Try to signal the reader. Return false for a closed descriptor and ignore write errors.
+/// Request a wakeup. A full nonblocking handle already has a pending wakeup.
 Waker.wake() bool uses io sync:
- if tx.fd<0: return false
- _=tx.write_some("w") !net: 0
+ if !rx.open: return false
+ buf byte[8]=[1,0,0,0,0,0,0,0]
+ writer=if tx.open: tx.fd else: rx.fd
+ _=trust { write_fd(writer as uint,buf.ptr,8) }
  true
 
-/// Read and discard queued signals until the socket stops returning data.
+/// Discard pending wakeups without blocking.
 Waker.drain() uses io sync:
- if rx.fd<0: return
+ if !rx.open: return
  buf byte[256]
  while true:
-  n=rx.read_into(buf[..]) !net: break
-  if n==0: break
+  n=trust { read_fd(rx.fd as uint,buf.ptr,buf.len) }
+  if !tx.open||n<=0: break
 
-/// Close both sockets of the wakeup pair.
-Waker.close() uses io { rx.close(); tx.close() }
+/// Close the writing end first, closing a shared eventfd only once.
+Waker.close() uses io { tx.close(); rx.close() }
 
 // One counter increment at runtime creation keeps cancellation handles local even after moving a runtime.
 mut _origins sync.Atomic=sync.atomic(1)
 
-// A slot keeps its index across growth. Only a waiting slot owns a task.
-// For a finished slot, link holds the next free index. For pending I/O it holds the poller index.
+// A waiting slot owns its task. The link is a heap index or a free list index.
+// Both heaps break ties by slot to preserve poll order across cancellations.
 struct _Slot<T>: step Step, link,gen uint, task cell.Cell<?T>
+
+_before<T>(slots *vec.Vec<_Slot<T>>,a,b uint) bool:
+ x=(*slots)[a].step.wake_ns; y=(*slots)[b].step.wake_ns
+ x<y||(x==y&&a<b)
+
+_place<T>(heap *vec.Vec<uint>,slots *vec.Vec<_Slot<T>>,i,id uint):
+ (*heap)[i]=id; (*slots)[id].link=i
+
+// Four children per level keep both insertion and arbitrary removal logarithmic.
+_rise<T>(heap *vec.Vec<uint>,slots *vec.Vec<_Slot<T>>,i,id uint):
+ at=i
+ while at>0:
+  parent=(at-1)>>2; p=(*heap)[parent]
+  if !_before(slots,id,p): break
+  _place(heap,slots,at,p); at=parent
+ _place(heap,slots,at,id)
+
+_push<T>(heap *vec.Vec<uint>,slots *vec.Vec<_Slot<T>>,id uint) uses alloc:
+ heap.push(id); _rise(heap,slots,heap.len-1,id)
+
+_remove<T>(heap *vec.Vec<uint>,slots *vec.Vec<_Slot<T>>,id uint):
+ at=(*slots)[id].link
+ last=heap.pop() else { assert(false); return }
+ if at==heap.len: return
+ if at!=0&&_before(slots,last,(*heap)[(at-1)>>2]):
+  _rise(heap,slots,at,last)
+  return
+ while true:
+  first=at*4+1
+  if first>=heap.len: break
+  best=first; j=first+1
+  while j<first+4&&j<heap.len:
+   if _before(slots,(*heap)[j],(*heap)[best]): best=j
+   j++
+  child=(*heap)[best]
+  if !_before(slots,child,last): break
+  _place(heap,slots,at,child); at=best
+ _place(heap,slots,at,last)
 
 /// Runtime for owned tasks with a `poll(turn async.Turn<T>) async.Step` method.
 /// Task fields must own their data. For example, use a `str.Buf` for text.
-struct Runtime<T>: _slots vec.Vec<_Slot<T>>, _poller net.Poller, _origin,_gen,_free,_active uint
+struct Runtime<T>:
+ _slots vec.Vec<_Slot<T>>
+ _poller reactor.Queue
+ _ready,_timers vec.Vec<uint>
+ _origin,_gen,_free,_active,_turn,_waiting uint
 /// Scheduling handle borrowed for one call to a task's `poll` method.
 struct Turn<T>: _rt *Runtime<T>, _id TaskId
 /// A task handle local to the runtime that scheduled it.
 struct TaskId: _origin,_slot,_gen uint
 
 /// Create an empty runtime. Use an enum for tasks with different kinds of state.
-runtime<T>() Runtime<T> uses alloc sync: Runtime<T>{_poller=net.poller() _origin=_origins.inc() _free=_UMAX}
+runtime<T>() Runtime<T> uses alloc sync: Runtime<T>{_poller=reactor.queue() _origin=_origins.inc() _free=_UMAX}
 
 /// Move a task into this runtime. A handle expires when its task stops.
 Runtime<T>.spawn(task T) TaskId uses alloc:
@@ -95,9 +148,18 @@ Runtime<T>.spawn(task T) TaskId uses alloc:
  if id==_slots.len: _slots.push(slot)
  else { _free=_slots[id].link; _slots.set(id,slot) }
  _active++
+ _enqueue(id)
  TaskId{=_origin _slot=id =_gen}
 
+Runtime<T>._enqueue(id uint) uses alloc:
+ _slots[id].step=Step{state=READY wake_ns=_turn}
+ _push(&_ready,&_slots,id)
+
 Runtime<T>._finish(id uint):
+ state=_slots[id].step.state
+ if state==READY: _remove(&_ready,&_slots,id)
+ elif state==PENDING_TIMER: _remove(&_timers,&_slots,id)
+ elif state==PENDING_IO { _poller.remove(id); _waiting-- }
  _slots[id].step=done()
  _slots[id].gen=0
  _slots[id].link=_free
@@ -122,61 +184,68 @@ Turn<T>.cancel(id TaskId): _rt.cancel(id)
 Runtime<T>.active_count() uint: _active
 
 // Poll an owned task outside its slot. The callback can grow the vector or replace this slot.
-// Return true if the task joined the I/O wait set.
-Runtime<T>._poll_one(id,gen uint,owned ?T) bool uses alloc io net sync:
- task=owned else { assert(false); return false }
+Runtime<T>._poll_one(id,gen uint,owned ?T) uses alloc io net sync:
+ task=owned else { assert(false); return }
  ns=task.poll(Turn<T>{_rt=self _id=TaskId{=_origin _slot=id _gen=gen}})
- if _slots[id].gen!=gen: return false
+ if _slots[id].gen!=gen: return
  if ns.state>=DONE||(ns.state==PENDING_IO&&!ns._valid_io()):
   _finish(id)
-  return false
- if ns.state==READY: _slots[id].step.state=READY
- else: _slots[id].step=ns
+  return
  _slots[id].task.set(task)
- ns.state==PENDING_IO
+ if ns.state==READY: _enqueue(id)
+ else:
+  _slots[id].step=ns
+  if ns.state==PENDING_IO { _poller.set(id,ns.fd,ns.events); _waiting++ }
+  else: _push(&_timers,&_slots,id)
 
-/// Poll each runnable task once per turn, checking I/O even if a peer keeps yielding `ready()`.
+Runtime<T>._wake()!net uses alloc io net sync:
+ timeout int=if _ready.len!=0:0 else:-1
+ delay=0
+ if _timers.len!=0&&timeout<0:
+  due=_slots[_timers[0]].step.wake_ns
+  now=clock_ns()
+  if due<=now: timeout=0
+  else:
+   delay=due-now; ms=((delay-1)/1_000_000)+1
+   timeout=(if ms>0x7fff_ffff:0x7fff_ffff else:ms) as int
+ n=_poller.wait(timeout,true)?
+ for i..n:
+  id=_poller.ready(i); _poller.remove(id); _waiting--
+  _enqueue(id)
+ if delay!=0&&!_poller.interrupted()&&_waiting==0&&n==0&&_timers.len!=0:
+  due=_slots[_timers[0]].step.wake_ns
+  now=clock_ns()
+  if due>now: sleep_ns(due-now)
+ if _timers.len!=0:
+  now=clock_ns()
+  while _timers.len!=0:
+   id=_timers[0]
+   if _slots[id].step.wake_ns>now: break
+   _remove(&_timers,&_slots,id)
+   _enqueue(id)
+
+/// Poll each runnable task once per turn, including I/O alongside a yielding task.
+/// A shutdown signal returns control with outstanding tasks still owned by the runtime.
 Runtime<T>.run()!net uses alloc io net sync:
  while _active>0:
-  through=_gen; now=0; ran=false; io_wait=false
-  for i.._slots.len:
-   gen=_slots[i].gen
-   if gen>through: continue
-   state=_slots[i].step.state
-   if state==PENDING_TIMER:
-    if now==0: now=clock_ns()
-    if now<_slots[i].step.wake_ns: continue
-   elif state!=READY:
-    if state==PENDING_IO: io_wait=true
-    continue
-   ran=true
-   owned=_slots[i].task.replace(none)
-   if _poll_one(i,gen,owned): io_wait=true
-  if ran&&!io_wait: continue
-  // Polling a task can reuse slots. Rebuild the wait set and poll with zero timeout if work remains.
-  _poller.clear(); timeout int=-1; min_wake=0; has_timer=false
-  for i.._slots.len:
-   s=_slots[i].step
-   if s.state==READY: timeout=0
-   elif s.state==PENDING_IO:
-    _slots[i].link=_poller.len(); _poller.add(s.fd,s.events)
-   elif s.state==PENDING_TIMER:
-    if !has_timer||s.wake_ns<min_wake { min_wake=s.wake_ns; has_timer=true }
-  if has_timer&&timeout<0:
-   now=clock_ns()
-   if min_wake<=now: timeout=0
-   else { ms=((min_wake-now-1)/1_000_000)+1; timeout=(if ms>0x7fff_ffff: 0x7fff_ffff else: ms) as int }
-  if _poller.len()>0:
-   _=_poller.wait(timeout)?
-   for i.._slots.len:
-    if _slots[i].step.state==PENDING_IO&&_poller.revents(_slots[i].link)!=0: _slots[i].step=ready()
-  elif timeout<0: break
-  elif timeout>0: sleep_ns(min_wake-now)
- assert(_active==0)
- _slots.clear(); _free=_UMAX
+  through=_turn; _turn++
+  while _ready.len!=0:
+   id=_ready[0]
+   if _slots[id].step.wake_ns!=through: break
+   _remove(&_ready,&_slots,id)
+   _slots[id].step=done()
+   gen=_slots[id].gen
+   owned=_slots[id].task.replace(none)
+   _poll_one(id,gen,owned)
+  if _active==0: break
+  _wake()?
+  if _poller.interrupted(): return
+ _poller.clear(); _slots.clear(); _free=_UMAX; _turn=0
 
 /// Drop all pending tasks and close the poller without polling again.
-Runtime<T>.close() uses alloc { _active=0; _free=_UMAX; _slots.close(); _poller.close() }
+Runtime<T>.close() uses alloc io:
+ _active=0; _free=_UMAX; _waiting=0; _turn=0
+ _ready.close(); _timers.close(); _slots.close(); _poller.close()
 
 test "closed wakeups and timer saturation":
  wc=Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}}

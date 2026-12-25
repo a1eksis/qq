@@ -93,20 +93,31 @@ mut Y=if true {r=R{1}; r} else {R{2}}
     yield Probe("uncapped", source, count, tuple(("E122", i, i, i) for i in range(1, count + 1)))
 
 
-def check(binary, entry, case):
-    result = subprocess.run([binary, "check", "--json", "--safety-cfg-cutover", entry],
+def run(binary, entry, mode):
+    result = subprocess.run([binary, "check", "--json", mode, entry],
                             cwd=entry.parent, env=dict(os.environ, QQ_STD=str(ROOT / "std")),
                             capture_output=True, text=True, timeout=45)
-    data = json.loads(result.stdout)
+    return result.returncode, json.loads(result.stdout)
+
+
+def check(binary, entry, case):
+    if case.name == "uncapped":
+        status, shadow = run(binary, entry, "--safety-cfg-shadow")
+        sample = shadow["safety_cfg_shadow"]
+        if (status != 1 or shadow["ok"] or shadow.get("errors") or sample["ok"]
+                or not sample["findings_truncated"] or sample["findings_count"] != 256
+                or [row["code"] for row in sample["findings"]] != ["E122"] * 256):
+            raise GateError(f"unexpected shadow sample or frontend errors {shadow.get('errors', [])[:2]}")
+    status, data = run(binary, entry, "--safety-cfg-cutover")
     report = data["safety_cfg_cutover"]
     if case.name == "summary_chain" and report.get("summaries_converged") is False:
         # A budget limit may reject this program, but must never certify it.
         errors = [(e["code"], e["msg"]) for e in data.get("errors", [])]
-        if (result.returncode != 1 or data["ok"] or report["complete"] or report["legacy_safety_runs"]
+        if (status != 1 or data["ok"] or report["complete"] or report["legacy_safety_runs"]
                 or errors != [("E122", "Safety CFG summaries did not converge")]):
             raise GateError(f"unexpected summary failure {report}")
         return report, errors
-    rows = check_report(data, result.returncode)
+    rows = check_report(data, status)
     if report["frontend_ok"] != case.frontend_ok:
         raise GateError(f"unexpected frontend status {rows[:2]}")
     for group, count in (("fns", case.functions), ("globals", case.globals)):

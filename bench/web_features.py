@@ -446,9 +446,12 @@ def main() -> None:
         td = Path(tmp)
         source = td / "probe.qq"
         source.write_text(SOURCE)
+        capture = td / "capture.qq"
+        capture.write_text('import std/os\nmain() int uses io alloc:\n _ = os.capture(["node", "--version"]) !exec { return 0 } !_ { return 1 }\n 2\n')
         exports = [arg for name in EXPORTS for arg in ("--export", name)]
         for release in (False, True):
             mode = ["--strict-borrows"] + (["--release"] if release else [])
+            subprocess.run([qq, "run", "-t", "web", *mode, capture], cwd=ROOT, env=env, check=True, timeout=60)
             plain, checked = td / "plain", td / "checked"
             for out, extra in ((plain, []), (checked, ["--verify-output", "--receipt", str(td / "receipt.json")])):
                 subprocess.run([qq, "build", "-t", "web", *mode, *exports, *extra, "-o", out, source], cwd=ROOT, env=env, check=True, timeout=60)

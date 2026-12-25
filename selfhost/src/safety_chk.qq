@@ -417,6 +417,17 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
  if st.b != AO_SET && st.b != AO_QQ && !allow_bool_bit:
   _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)
 
+pkg check_incdec(fc *chk.FnCtx, st Stmt):
+ before = fc.sm.ctx.errs
+ tt = cexpr.check_expr_m(fc, st.a, NO, cexpr.MODE_WRITE)
+ check_std_field_write(fc, st.a, if st.flag: AO_ADD else: AO_SUB)
+ if fc.sm.is_ptr(tt): fc.eff |= EFF_MEM
+ if fc.report && ccall.is_private_atomic_global_place(fc, st.a):
+  if fc.sm.ctx.silent || set_has_add(&fc.sm.seen_e114, st.a):
+   err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'")
+ elif fc.report && is_const_lval(fc, st.a): report_const_write(fc, st, fc.sm.einfo[st.a].rk)
+ _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)
+
 check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
  op = st.b
  is_pa = fc.sm.is_ptr(tt) && (op == AO_ADD || op == AO_SUB)

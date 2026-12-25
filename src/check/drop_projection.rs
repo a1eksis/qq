@@ -339,6 +339,8 @@ impl Checker<'_> {
         if sc.in_trust { return; }
         if self.temp_place_root(arena, target, sum, true).is_some() {
             self.emit_e123(sc, target, arena.get_expr(target).1, "cannot use 'with' on a temporary owner (bind it first)".into());
+        } else if !self.is_ty(target, |t| matches!(t, Ty::Ptr { .. })) && sum.is_move_expr(&self.types, &self.expr_ty, target) {
+            self.emit_e123(sc, target, arena.get_expr(target).1, "cannot use 'with' on an owning value (use 'with(&...)' to borrow it)".into());
         }
     }
 

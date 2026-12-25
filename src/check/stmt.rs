@@ -234,8 +234,10 @@ impl Checker<'_> {
                 let tt = self.check_expr(arena, ctx, *target, None);
                 self.check_std_assignment(arena, ctx, *target, if *inc { AssignOp::Add } else { AssignOp::Sub }, None);
                 if matches!(self.types.get(tt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
+                let atomic_err = ctx.report && self.is_private_atomic_global_place(arena, ctx, *target);
+                if atomic_err { self.emit_e114(*target, span, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'".into()); }
                 self.check_mutation(arena, ctx, *target, span);
-                if ctx.report && !self.is_const_lvalue(arena, ctx, *target) && !self.is_assignable_place(arena, *target) {
+                if ctx.report && !atomic_err && !self.is_const_lvalue(arena, ctx, *target) && !self.is_assignable_place(arena, *target) {
                     self.emit_e114(*target, arena.get_expr(*target).1, "cannot assign to non-place expression".into());
                 }
                 self.check_operands(ctx, &[tt], span, before, false);
@@ -293,9 +295,9 @@ impl Checker<'_> {
             Stmt::With(e) => {
                 let et = self.check_expr(arena, ctx, *e, None);
                 self.retire_local_fn(arena, ctx, *e);
-                if let Some((s, _)) = self.types.source_record(et) {
+                if let Some((s, is_ptr)) = self.types.source_record(et) {
                     let key = format!("__with_{}_{}", s.0, sid.0);
-                    ctx.define(&key, et);
+                    ctx.bind(&key, et, if is_ptr { BindingKind::Local } else { BindingKind::WithVal });
                     if ctx.report { self.stmt_with_key.insert(sid, (key.clone(), s)); }
                     ctx.withs.push((key, s));
                 } else if ctx.report && et != self.types.error {

@@ -77,7 +77,7 @@ mut G = 1
 f_glob() uses state: swap(&G, &G)
 f_with():
  s = S{a=1}
- with s
+ with &s
  swap(&a, &a)
 """,
         min_count=3,

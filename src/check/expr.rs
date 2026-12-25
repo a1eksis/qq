@@ -22,7 +22,7 @@ impl Checker<'_> {
             Expr::Ident(_) => matches!(self.expr_res.get(&id), Some(ExprRes::Global(gid)) if self.is_std_atomic_global(ctx.module, *gid)),
             Expr::Cast { inner, .. } if self.expr_ty[id.0 as usize] == self.expr_ty[inner.0 as usize]
                 || self.types.unwrap_opt(self.expr_ty[id.0 as usize]) == Some(self.expr_ty[inner.0 as usize]) => self.is_private_atomic_global_place(arena, ctx, *inner),
-            Expr::Try(inner) => self.is_private_atomic_global_place(arena, ctx, *inner),
+            Expr::Try(inner) | Expr::Field { base: inner, .. } | Expr::Index { base: inner, .. } => self.is_private_atomic_global_place(arena, ctx, *inner),
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
                 self.is_private_atomic_global_block(arena, ctx, then_body)
                     || elifs.iter().any(|(_, _, body)| self.is_private_atomic_global_block(arena, ctx, body))

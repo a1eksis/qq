@@ -386,13 +386,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   elif safety_chk.has_no_empty_std(fc.sm, fc.module, vt, 0): fc.eff |= EFF_MEM
   vid = closure.define_local(fc, st.s, vt, st.b, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = vt; return T_VOID
  if k == SK_ASSIGN { safety_chk.check_assign(fc, sid, st); return T_VOID }
- if k == SK_INCDEC:
-  before = ctx.errs
-  tt = cexpr.check_expr_m(fc, st.a, NO, cexpr.MODE_WRITE); safety_chk.check_std_field_write(fc, st.a, if st.flag: AO_ADD else: AO_SUB)
-  if fc.sm.is_ptr(tt): fc.eff |= EFF_MEM
-  if fc.report && is_const_lval(fc, st.a): safety_chk.report_const_write(fc, st, fc.sm.einfo[st.a].rk)
-  _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)
-  return T_VOID
+ if k == SK_INCDEC { safety_chk.check_incdec(fc, st); return T_VOID }
  if k == SK_GUARD: _=check_cond(fc, st.a)
  if k == SK_FAIL || (k == SK_GUARD && st.b == GK_FAIL) { err_payload.fail_value(fc,st); return T_VOID }
  if k == SK_RETURN || (k == SK_GUARD && st.b == GK_RETURN) { _check_ret(fc, sid, if k == SK_RETURN: st.a else: st.c); return T_VOID }
@@ -421,7 +415,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_WITH:
   closure.retire_place(fc,st.a)
   et = cexpr.check_expr(fc, st.a, NO); st_id = fc.sm.source_record(et)
-  if st_id != NO { lid = fc.define("__w", et); ip = fc.sm.is_ptr(et); fc.withs.push(WithVar{=lid sid=st_id is_ptr=ip depth=fc.depth}); fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = et; fc.sm.sinfo[sid].extra = st_id; fc.sm.sinfo[sid].flag = ip }
+  if st_id != NO { ip = fc.sm.is_ptr(et); lid = fc.define("__w", et, !ip); fc.withs.push(WithVar{=lid sid=st_id is_ptr=ip depth=fc.depth}); fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = et; fc.sm.sinfo[sid].extra = st_id; fc.sm.sinfo[sid].flag = ip }
   elif fc.report && et != T_ERR: suggest.typed(fc.sm, "E110", st.file, st.line, st.col, "'with' expects a struct or pointer to struct, got", et)
   return T_VOID
  if k == SK_UNPACK { tuple_chk.check_unpack(fc, sid, st); return T_VOID }

@@ -138,6 +138,9 @@ impl Checker<'_> {
         let had_state = ctx.used_effects.0 & Effects::STATE.0 != 0;
         let bt = self.check_expr(call.arena, ctx, base, None);
         if atomic_global && !had_state { ctx.used_effects = ctx.used_effects.diff(Effects::STATE); }
+        if !atomic_global && ctx.report && self.is_private_atomic_global_place(call.arena, ctx, base) {
+            self.diags.error("E114", call.span, "cannot take address of a private sync.Atomic global, call atomic methods directly");
+        }
         if let Ty::Iface(iid) = *self.types.get(bt)
             && let Some(midx) = self.types.ifaces[iid.0 as usize].method_index(name)
         {

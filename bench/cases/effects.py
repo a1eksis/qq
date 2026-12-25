@@ -211,6 +211,43 @@ escape_state() uses sync state:
         selfhost_strict=True,
     ),
     Case(
+        "private_atomic_global_field_projection_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        """import std/sync
+mut _counter sync.Atomic=sync.atomic(0)
+addr_field() uses sync state mem:
+ _=&_counter._v
+assign_field() uses sync state mem:
+ _counter._v=trust { _counter._v }
+method_field() uses sync state mem:
+ _=_counter._v.as_ptr()
+branch_method(ok bool) uses sync state mem:
+ _=(if ok: _counter else: _counter).load()
+""",
+        allow_extra=("E113", "E123"),
+        must_contain=(
+            "cannot take address of a private sync.Atomic global",
+            "cannot reassign a private sync.Atomic global directly",
+            "'_v' is private to module 'sync'",
+        ),
+        min_count=4,
+        selfhost_strict=True,
+    ),
+    Case(
+        "atomic_field_privacy_rejected",
+        "cap",
+        "check",
+        "err:E113",
+        """import std/sync
+f(a *sync.Atomic) uses mem:
+ _=a._v.as_ptr()
+""",
+        must_contain=("'_v' is private to module 'sync'",),
+        selfhost_strict=True,
+    ),
+    Case(
         "private_atomic_global_shadow_bindings_allowed",
         "cap",
         "check",

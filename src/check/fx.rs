@@ -100,9 +100,9 @@ pub(super) enum ImplicitField { SelfField(StructId, usize), WithField(usize, Str
 
 // Keep loop bindings read-only across captures without qualifying copied values.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingKind { Local, Loop { fits_int: bool }, Receiver, Closure(u32), FnValue(ExprId) }
+pub(super) enum BindingKind { Local, Loop { fits_int: bool }, Receiver, WithVal, Closure(u32), FnValue(ExprId) }
 impl BindingKind {
-    pub(super) fn immutable(self) -> bool { matches!(self, Self::Loop { .. } | Self::Receiver) }
+    pub(super) fn immutable(self) -> bool { matches!(self, Self::Loop { .. } | Self::Receiver | Self::WithVal) }
 }
 pub(super) type ScopeBinding = (Box<str>, TyId, BindingKind);
 

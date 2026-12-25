@@ -223,7 +223,7 @@ struct W: sl []uint
 id(p **uint) **uint: p
 f1() *uint:
  s = S{x=1}
- with s
+ with &s
  &x
 f2() *uint: S{x=42}.get()
 f3() W: W{sl=[1, 2, 3]}

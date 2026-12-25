@@ -129,7 +129,7 @@ go(s *P,d **uint):
  defer {{ defer {{ *d=&a }}; with {later}; _=a }}
  with {later}
 """, selfhost_strict=True)
-        for name, first, later, result in (("param", "s", "l", "pass"), ("local", "l", "s", "err:E122"))
+        for name, first, later, result in (("param", "s", "&l", "pass"), ("local", "&l", "s", "err:E122"))
     ],
     Case(
         "drop_eval_primitive", "temporal", "run", "pass",

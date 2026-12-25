@@ -317,8 +317,50 @@ main() uses panic:
 copy():
  x=Pair{Leaf{1} Leaf{2}}
  with x
- right=Leaf{3}
-""", min_count=2, must_contain=("cannot drop the old value automatically",), selfhost_strict=True,
+ _=right.n
+""", min_count=2, must_contain=("cannot drop the old value automatically", "cannot use 'with' on an owning value"), selfhost_strict=True,
+    ),
+    Case(
+        "with_value_readonly_and_owning_err", "temporal", "check", "err:E114",
+        """import std/str
+struct Plain: u uint
+Plain.set(v uint): u = v
+struct Wrap: b str.Buf, u uint
+bad_scalar():
+ w = Plain{u=1}
+ with(w)
+ u = 9
+bad_inc():
+ w = Plain{u=1}
+ with(w)
+ u++
+bad_owning() uses alloc:
+ w = Wrap{b=str.buf_from("abcdef") u=1}
+ with(w)
+ b.push("ghijkl0123456789abcdefgh")
+""", min_count=3, allow_extra=("E123",), must_contain=("cannot mutate through 'const' pointer or immutable target", "cannot call mutating method 'push' on 'const' receiver", "cannot use 'with' on an owning value"), selfhost_strict=True,
+    ),
+    Case(
+        "with_owning_value_rejected", "temporal", "check", "err:E123",
+        """import std/str
+struct Wrap: b str.Buf, u uint
+bad_read() uint uses alloc:
+ w = Wrap{b=str.buf_from("abc") u=1}
+ with(w)
+ u
+""", must_contain=("cannot use 'with' on an owning value",), selfhost_strict=True,
+    ),
+    Case(
+        "with_ptr_mut_propagates", "temporal", "run", "pass",
+        """import std/str
+struct Wrap: b str.Buf, u uint
+main() uses alloc panic:
+ w = Wrap{b=str.buf_from("abcdef") u=1}
+ with(&w)
+ u = 9
+ b.push("ghijkl0123456789abcdefgh")
+ assert(w.u == 9 && w.b.as_str() == "abcdefghijkl0123456789abcdefgh")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
 ]
 CASES.extend(_WITH_REPLACE)

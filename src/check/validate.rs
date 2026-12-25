@@ -200,7 +200,7 @@ impl Checker<'_> {
                 Stmt::Expr(id) => live = self.validation_expr(arena, *id, vc, tail),
                 Stmt::IncDec { target, .. } => { live = self.validation_expr(arena, *target, vc, None); self.const_check_write(arena, *target, &vc.facts.constants, &vc.policy); }
                 Stmt::With(id) => {
-                    let readonly = self.const_rooted(arena, *id, &vc.facts.constants, &vc.policy);
+                    let readonly = self.const_rooted(arena, *id, &vc.facts.constants, &vc.policy) || !self.is_ty(*id, |t| matches!(t, Ty::Ptr { .. }));
                     live = self.validation_expr(arena, *id, vc, Some(NO_TY));
                     if let Some((key, _)) = self.stmt_with_key.get(&sid) { vc.policy.with_const.insert(key.clone(), readonly); }
                 }

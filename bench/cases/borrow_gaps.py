@@ -417,7 +417,7 @@ f5(c bool) uses alloc { a = W{v=vec.new<uint>() n=0}; b = W{v=vec.new<uint>() n=
 f6(c bool) uses alloc { a = [vec.new<uint>()]; b = [vec.new<uint>()]; (if c: a else: b)[0].push(1) }
 f7(c bool) uses alloc { a = vec.new<uint>(); b = vec.new<uint>(); (if c: a else: b).close() }
 f8(c bool) uses alloc { a = vec.new<uint>(); b = vec.new<uint>(); drop_val(&(if c: a else: b)) }
-f9(c bool) uses alloc { a = W{v=vec.new<uint>() n=0}; b = W{v=vec.new<uint>() n=0}; with (if c: a else: b); v.push(1) }
+f9(c bool) uses alloc { a = W{v=vec.new<uint>() n=0}; b = W{v=vec.new<uint>() n=0}; with (if c: a else: b); _ = n }
 """, min_count=9, selfhost_strict=True),
 
     Case("temp_branch_push_fstr_use_after_err", "temporal", "check", "err:E123", """import std/str

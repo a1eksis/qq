@@ -29,7 +29,7 @@ fn source_findings(source: &str, erase_origin: bool) -> Vec<Diag> {
 fn projected_replacement_keeps_pointer_slots_and_pointees_distinct() {
     for body in [
         "h=Holder{t}; h.p=u; h.p.close(); _=t.n",
-        "h=Holder{t}; with h; p=u; h.p.close(); _=t.n",
+        "h=Holder{t}; with &h; p=u; h.p.close(); _=t.n",
         "h=Holder{t}; q=&h; with q; p=u; h.p.close(); _=t.n",
         "h=Holder{t}; q=&h; with q; p.n=4; _=t.n",
         "dst=Numbers{[1,2]}; src=Numbers{[3,4]}; q=&dst; q.data=src.data; src.close(); _=dst.data[0]",
@@ -40,7 +40,7 @@ fn projected_replacement_keeps_pointer_slots_and_pointees_distinct() {
     ] { assert!(findings(body, false).is_empty(), "{body}"); }
     for body in [
         "h=Holder{t}; h.p=u; h.p.close(); _=u.n",
-        "h=Holder{t}; with h; p=u; h.p.close(); _=u.n",
+        "h=Holder{t}; with &h; p=u; h.p.close(); _=u.n",
         "h=Holder{t}; q=&h; with q; p=u; h.p.close(); _=u.n",
         "h=Holder{t}; h.p.close(); h.p.close()",
         "n=Holder{t}; if b { other=&n }; other.p=u; n.p.close(); _=t.n",

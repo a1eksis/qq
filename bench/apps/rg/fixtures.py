@@ -26,7 +26,8 @@ RULES = {
 
 def included(path):
     # Independent of the glob implementations in the programs.
-    return not (path.startswith(("tools/", "drivers/net/wireless/")) or
+    return not (path in ("edge/even\\", "edge/odd\\ ") or
+                path.startswith(("tools/", "drivers/net/wireless/")) or
                 (path.endswith(".dts") and not path.startswith("arch/arm64/")))
 
 
@@ -177,6 +178,8 @@ def controls(folder):
         "arch/arm64/deep/keep.dts": b"spin_lock\n",
         "arch/arm/skip.dts": b"spin_lock\n",
     }
+    for name in ("even\\", "even\\ ", "odd\\", "odd\\ "):
+        sample["edge/" + name] = b"spin_lock\n"
     for i in range(32):
         sample[f"d{i}/edge"] = b"x" * (65520 + i) + b"spin_lock\nEXPORT_SYMBOL(_a1)\n"
     # Sharing file batches must preserve path bytes and the short final batch.
@@ -189,6 +192,8 @@ def controls(folder):
         dst.parent.mkdir(exist_ok=True, parents=True)
         dst.write_bytes(data)
     add_rules(folder)
+    # Two backslashes leave both spaces unescaped. A third quotes the first space.
+    (folder / "edge/.gitignore").write_bytes(rb"even\\  " + b"\n" + rb"odd\\\  " + b"\n")
     (folder / ".hidden").write_bytes(b"spin_lock")
     (folder / ".git" / "skip").write_bytes(b"spin_lock")
     (folder / "deep/.cache").mkdir()

@@ -55,9 +55,11 @@ pkg effect_errors(ctx const *Ctx) uint:
 pkg only_post_type_errors(ctx const *Ctx) bool:
  ctx.errs>0 && ctx.errs==ctx.diags.len && ownership_errors(ctx)+effect_errors(ctx)==ctx.errs
 
-_report(sm *Sema,files *Vec<str>,json bool,out *Buf,tests bool=false) bool uses alloc mem io:
+pkg snapshot(ctx const *Ctx,files *Vec<str>) (audit.Counts,audit.Counts) uses alloc mem io:
+ audit.count(ctx,files)
+
+_report(sm *Sema,files *Vec<str>,json bool,out *Buf,tests bool,a audit.Counts,rt audit.Counts) bool uses alloc mem io:
  ctx=sm.ctx
- a,rt=audit.count(ctx,files)
  owners=ownership_errors(ctx)
  checked=ctx.errs==0
  use roots=source_path.roots(&ctx.sp,files)
@@ -101,16 +103,11 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf,tests bool=false) bool uses 
   out.push_byte('\n')
  ok
 
-report(sm *Sema,json bool,out *Buf) bool uses alloc mem io:
- use sp=pool.pool_new()
- use files=vec.new<str>()
- n=os.argc()
- if n>2:
-  for i in 2..n:
-   a=os.argv(i)
-   if !str.starts_with(a,"-"): files.push(a)
- _=resolve_inputs(&sp,&files)
- _report(sm,&files,json,out)
+report(sm *Sema,json bool,out *Buf,files *Vec<str>) bool uses alloc mem io:
+ sm.ctx.swap_rewrites(true)
+ a,rt=snapshot(sm.ctx,files)
+ sm.ctx.swap_rewrites(false)
+ _report(sm,files,json,out,false,a,rt)
 
 /// Share argument parsing, input resolution and diagnostics for checked reports.
 run(st,n uint,estimate bool=false) int uses io alloc mem:
@@ -137,10 +134,11 @@ run(st,n uint,estimate bool=false) int uses io alloc mem:
  if msg.len>0||!load.load_files(&ctx,&files,tests):
   if json { autofix.check_json(&ctx,true,0,"","",&out); io.print(out.as_str()) }
   return if msg.len>0: 2 else: 1
+ pre_a,pre_rt=snapshot(&ctx,&files)
  sm=sema_new(&ctx)
  chk.check_into(&sm,!estimate,false,false,0)
  use costs=vec.new<safety_stack.Cost>()
- ok=if estimate: cost.report(&sm,&files,&costs,json,&out,query) else: _report(&sm,&files,json,&out,tests)
+ ok=if estimate: cost.report(&sm,&files,&costs,json,&out,query) else: _report(&sm,&files,json,&out,tests,pre_a,pre_rt)
  drop_val(&sm)
  io.print(out.as_str())
  if ok: 0 else: 1

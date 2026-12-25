@@ -288,22 +288,13 @@ try_agg_local_assign(g *XGen, st Stmt, tt uint) bool uses alloc mem:
 _store_str_loc(g *XGen, lid, rp, rl uint) uses alloc:
  off=g.loc_off[lid]; st64_fp(g,rp,off); st64_fp(g,rl,off-8)
 
-_is_reverse_unpack(sm *Sema, sid uint) bool:
- st = sm.ctx.stmts[sid]; rx = sm.ctx.exprs[st.c]; eid = NO
- if rx.kind == EK_IF: eid = sm.ctx.ifs[rx.a].cond
- elif rx.kind == EK_COALESCE: eid = rx.a
- if eid == NO: return false
- ex = sm.ctx.exprs[eid]; if ex.kind != EK_CALL || ex.ival != 2: return false
- ci = sm.einfo[ex.a]
- ci.rk == RK_FN && bk_util.str_fn(sm, ci.r1, 2) == "rsplit_once"
-
 pkg try_fast_unpack(g *XGen,sid uint) bool uses alloc mem:
  sm=g.sm
  p=bk_util.split_plan(sm,sid) else return false
- // This scanner returns the first match. Preserve rsplit_once's last-match semantics.
- if _is_reverse_unpack(sm, sid): return false
  load_str_pair(g,p.src,R10,R11)
- jm1,jm2=x64_vec.emit_find_byte_sse2(g,p.ch,NO)
+ jm1=0; jm2=0
+ if p.rev: jm1,jm2=x64_rev_scan.emit(g,p.ch)
+ else: jm1,jm2=x64_vec.emit_find_byte_sse2(g,p.ch,NO)
  if p.left!=NO: _store_str_loc(g,p.left,R10,RAX)
  if p.right!=NO:
   g.a.lea_idx(RCX,R10,RAX,0,1)

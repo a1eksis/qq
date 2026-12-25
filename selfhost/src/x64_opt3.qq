@@ -1,12 +1,13 @@
 /// Direct x86-64 Phase 3 IR-level & peephole-friendly codegen optimizations:
 /// 1) Alias-safe 4B/8B LE/BE `StoreCombine` (`try_emit_store_combine`)
 /// 2) Zero-spill `str`/`bytes`/`slice` pair extraction for `EK_SLICE` & same-view `EK_CAST` (`load_str_pair_fast`)
-/// 3) Inline SSE2 `std/str.index_of_byte` (`try_inline_idx_byte`)
+/// 3) Forward and reverse SSE2 byte search (`try_inline_idx_byte`)
 /// 4) Inline ASCII integer fast paths (1..3 branchless, 4..8 SWAR) for `parse_u64`/`parse_i64` (`try_inline_parse_int`)
 /// 5) Zero-spill scalar `EK_CATCH` fast path (`try_fast_catch`)
 /// 6) Fused SIB `EK_INDEX` / `EK_FIELD(EK_INDEX)` scalar loads (`try_emit_idx_load_off`)
 /// 7) 3-address `LEA` fusion (`try_lea_bin`, `try_emit_bin_to_reg`) & direct field `inc/dec` (`try_field_incdec`)
 
+import byte_search
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
 
 // --- 1. Alias-safe 4B/8B LE/BE consecutive byte-store combining ---
@@ -168,21 +169,21 @@ try_load_str_pair_fast(g *XGen, eid, rp, rl uint) bool uses alloc mem:
   g.a.mov_rr(rl, lt); return true
  false
 
-// --- 3. Inline SSE2 `std/str.index_of_byte(s, ch)` ---
+// --- 3. Forward and reverse SSE2 byte search ---
 try_inline_idx_byte(g *XGen, eid, dst uint, br_none bool) bool uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind != EK_CALL || ex.ival != 2 || ei.fallible || ei.rk == RK_PUSH_FSTR: return false
- if drop_plan.has_temp(sm, eid) || fstr.has_view(sm, ex) || (br_none && drop_plan.expr_acts(sm, eid).1 != 0): return false
- ci = sm.einfo[ex.a]; if ci.rk != RK_FN || bk_util.str_fn(sm, ci.r1, 2) != "index_of_byte": return false
+ rev = byte_search.reverse(sm, g.cur_fn, eid) else return false
+ if br_none && drop_plan.expr_acts(sm, eid).1 != 0: return false
  // The fast path evaluates the string first. Leave reordered arguments to the call emitter.
- if sm.arg_slot(ei.ord_s, ei.ord_n, 0) != 0: return false
- a0 = sm.ctx.cargs[ex.d].val; a1 = sm.ctx.cargs[ex.d + 1].val
- if sm.tys[sm.einfo[a0].ty].kind == K_ARRAY || drop_plan.has_temp(sm, a0) || drop_plan.has_temp(sm, a1): return false
+ a0 = sm.call_arg(eid, 0); a1 = sm.call_arg(eid, 1)
+ if sm.tys[sm.einfo[a0].ty].kind == K_ARRAY: return false
  c1 = const_u64(sm, a1)
  jm1 = 0; jm2 = 0
  if c1.ok:
   x64_sroa.load_str_pair(g, a0, R10, R11)
-  jm1, jm2 = x64_vec.emit_find_byte_sse2(g, c1.v & 0xff, NO)
+  if rev: jm1, jm2 = x64_rev_scan.emit(g, c1.v)
+  else: jm1, jm2 = x64_vec.emit_find_byte_sse2(g, c1.v & 0xff, NO)
+ elif rev: return false
  else:
   pr = pinned_read(g, a1)
   if pr != 0 && is_call_free(sm, a0) { x64_sroa.load_str_pair(g, a0, R10, R11); jm1, jm2 = x64_vec.emit_find_byte_sse2(g, 0, pr) }

@@ -1,5 +1,6 @@
 /// AArch64 byte search and one-byte split lowering.
-import a64_asm.*; import a64_gen.*; import ast.*; import tys.*
+import a64_asm.*; import a64_gen.*; import byte_search
+import ast.*; import tys.*
 
 _ONES=0x0101010101010101
 
@@ -251,14 +252,12 @@ pkg try_fast_unpack(g *AGen,sid uint,redirect uint=NO) bool:
  true
 
 pkg can_inline_idx_byte(sm *Sema,cur_fn,eid uint) bool:
- ex=sm.ctx.exprs[eid]
- if ex.kind!=EK_CALL || ex.ival!=2 || sm.einfo[eid].fallible: return false
- if drop_plan.has_temp(sm,eid) || drop_plan.expr_acts(sm,eid).1!=0: return false
- ci=sm.einfo[ex.a]
- if ci.rk!=RK_FN || ci.r1==cur_fn: return false
- if !(bk_util.str_fn(sm,ci.r1,2) in "index_of_byte","last_index_of_byte"): return false
+ byte_search.reverse(sm,cur_fn,eid)!=none && _can_load_search(sm,eid)
+
+_can_load_search(sm *Sema,eid uint) bool:
+ if drop_plan.expr_acts(sm,eid).1!=0: return false
  s=sm.call_arg(eid,0); ch=sm.call_arg(eid,1)
- if drop_plan.has_temp(sm,s) || drop_plan.has_temp(sm,ch) || !a64_reg.can_simple(sm,ch,T_U8): return false
+ if !a64_reg.can_simple(sm,ch,T_U8): return false
  sl=sm.ctx.exprs[s]
  if sl.kind==EK_SLICE:
   if sl.c!=NO || sl.b==NO || drop_plan.has_temp(sm,sl.a) || drop_plan.has_temp(sm,sl.b): return false
@@ -279,9 +278,9 @@ _advance(g *AGen,r uint):
 
 pkg try_inline_idx_byte(g *AGen,eid uint) bool:
  sm=g.sm
- if g.esp!=0 || !can_inline_idx_byte(sm,g.cur_fn,eid): return false
- ex=sm.ctx.exprs[eid]
- rev=sm.fns[sm.einfo[ex.a].r1].name=="last_index_of_byte"
+ if g.esp!=0: return false
+ rev=byte_search.reverse(sm,g.cur_fn,eid) else return false
+ if !_can_load_search(sm,eid): return false
  s=sm.call_arg(eid,0)
  sl=sm.ctx.exprs[s]
  base=if sl.kind==EK_SLICE: sl.a else: s
@@ -317,9 +316,9 @@ pkg can_inline_until(sm *Sema,cur_fn,eid uint) bool uses mem:
   iid=sm.ctx.exprs[st.a].a
  if iid==NO: return false
  d=sm.ctx.ifs[iid]
- if !d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1 || !can_inline_idx_byte(sm,ci.r1,d.cond): return false
- ce=sm.ctx.exprs[d.cond]
- if sm.fns[sm.einfo[ce.a].r1].name!="index_of_byte": return false
+ if !d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1: return false
+ rev=byte_search.reverse(sm,ci.r1,d.cond) else return false
+ if rev || !_can_load_search(sm,d.cond): return false
  sl=sm.ctx.exprs[sm.call_arg(d.cond,0)]
  if sl.kind!=EK_SLICE || !bk_util.is_local(sm,sl.a,0) || !bk_util.is_local(sm,sl.b,1) || !bk_util.is_local(sm,sm.call_arg(d.cond,1),2): return false
  yes=sm.ctx.stmts[sm.ctx.ids[d.th_s]]; no=sm.ctx.stmts[sm.ctx.ids[d.eb_s]]

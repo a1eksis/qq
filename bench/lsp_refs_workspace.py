@@ -151,15 +151,19 @@ def check_generic_member_ambiguity(qq, cache):
     files = {
         "lib.qq": "struct A: n uint\nA.value() uint: n\nstruct B: n uint\nB.value() uint: n+1\n",
         "mid.qq": "import lib\nwrap<T>(x T) uint: x.value()\n",
-        "app.qq": "import mid\nimport lib\nmain() uint: mid.wrap(lib.A{1})\n",
+        "clean.qq": "import lib\nfixed<T>(x T) uint: lib.A{1}.value()\n",
+        "app.qq": "import mid\nimport clean\nimport lib\nmain() uint: mid.wrap(lib.A{1}) + clean.fixed(1)\n",
         "zapp.qq": "import mid\nimport lib\nmain() uint: mid.wrap(lib.B{1})\n",
     }
     with _rename_workspace(qq, cache, files) as (root, client):
         lib = (root / "lib.qq").as_uri()
+        clean = (root / "clean.qq").as_uri()
         assert not client.edit("Open", files["lib.qq"], 1, lib)
-        for line in (1, 3):
-            found = references(client, lib, line, 2)
-            assert found == [], (line, found)
+        clean_col = files["clean.qq"].splitlines()[1].index("value")
+        assert references(client, lib, 1, 2) == [
+            {"uri": clean, "range": span(1, clean_col, clean_col + len("value"))}
+        ]
+        assert references(client, lib, 3, 2) == []
         plan = _rename(client, files["lib.qq"], "value() uint", "read", uri=lib)
         assert plan.get("error", {}).get("code") == -32803, plan
 

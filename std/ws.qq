@@ -73,9 +73,9 @@ Reassembler.push_owned(fr Frame) ?(byte, str.Buf)!WsErr uses alloc:
  push(&fr)?
 
 /// Computes RFC 6455 §1.3 `Sec-WebSocket-Accept = Base64(SHA1(client_key + GUID))`.
-/// Appends nothing if `client_key` is not a valid 16-byte Base64 WebSocket key.
+/// Appends nothing unless the key encodes 16 bytes as Base64 after trimming spaces and tabs.
 accept_key(client_key str, out *str.Buf) uses alloc:
- if ws_wire.valid_ws_key(client_key): ws_wire.append_accept(client_key, out)
+ if key = ws_wire.received_key(client_key): ws_wire.append_accept(key, out)
 
 /// Builds an RFC 6455 §4.1 HTTP/1.1 client WebSocket Upgrade request into `out`.
 /// An empty path or a query alone gets a leading slash. Invalid hosts, resources or keys append nothing.
@@ -91,21 +91,23 @@ client_handshake_req(host, path, key str, out *str.Buf) uses alloc:
  out.push("Sec-WebSocket-Version: 13\r\n\r\n")
 
 /// Builds an RFC 6455 §4.2.2 HTTP/1.1 101 Switching Protocols response into `out`.
-/// Appends nothing if `client_key` is not a valid 16-byte Base64 WebSocket key.
+/// Appends nothing unless the key encodes 16 bytes as Base64 after trimming spaces and tabs.
 server_handshake_resp(client_key str, out *str.Buf) uses alloc:
- if !ws_wire.valid_ws_key(client_key): return
+ key = ws_wire.received_key(client_key) else return
  out.reserve(140)
  out.push("HTTP/1.1 101 Switching Protocols\r\n")
  out.push("Upgrade: websocket\r\nConnection: Upgrade\r\n")
  out.push("Sec-WebSocket-Accept: ")
- ws_wire.append_accept(client_key, out)
+ ws_wire.append_accept(key, out)
  out.push("\r\n\r\n")
 
-/// Constant-time verification of a server `Sec-WebSocket-Accept` header value.
+/// Compares `Sec-WebSocket-Accept` in constant time after trimming surrounding spaces and tabs.
 verify_accept(client_key, server_accept str) bool uses alloc:
- if server_accept.len != 28 || !ws_wire.valid_ws_key(client_key): return false
+ if server_accept.len > 28: server_accept = ws_wire.field_value(server_accept)
+ if server_accept.len != 28: return false
+ key = ws_wire.received_key(client_key) else return false
  want = str.buf_with_cap(28)
- ws_wire.append_accept(client_key, &want)
+ ws_wire.append_accept(key, &want)
  crypto.ct_eq_str(want.as_str(), server_accept)
 
 /// Fast in-place RFC 6455 §5.3 XOR masking (8 bytes/iter via LE u64 words).
@@ -187,10 +189,10 @@ _valid_close_payload(payload const []byte) bool:
   if !_valid_close_code(bytes.read_u16_be(payload, 0)) || !str.is_utf8(payload[2..] as str): return false
  true
 
-/// Decodes one RFC 6455 frame from `data`, returning `(frame, bytes_consumed)`.
+/// Decodes one RFC 6455 frame without changing `data`. Returns `(frame, bytes_consumed)`.
 /// Rejects RSV bits, reserved opcodes, non-minimal/MSB lengths, bad control frames, `> max_len`,
 /// and role masking violations (`ROLE_SERVER` requires masked client frames, `ROLE_CLIENT` requires unmasked server frames).
-decode_frame(data []byte, max_len uint = 16_777_216, role byte = ROLE_ANY) (Frame, uint)!WsErr uses alloc:
+decode_frame(data const []byte, max_len uint = 16_777_216, role byte = ROLE_ANY) (Frame, uint)!WsErr uses alloc:
  if data.len < 2: fail incomplete
  b0 = data[0]; b1 = data[1]
  if (b0 & 0x70) != 0: fail badrsv
@@ -235,10 +237,10 @@ decode_frame(data []byte, max_len uint = 16_777_216, role byte = ROLE_ANY) (Fram
  (fr, pos + plen)
 
 /// Decodes a client->server frame, requiring `masked == true` per RFC 6455 §5.1.
-decode_client_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc: decode_frame(data, max_len, ROLE_SERVER)?
+decode_client_frame(data const []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc: decode_frame(data, max_len, ROLE_SERVER)?
 
 /// Decodes a server->client frame, requiring `masked == false` per RFC 6455 §5.1.
-decode_server_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc: decode_frame(data, max_len, ROLE_CLIENT)?
+decode_server_frame(data const []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc: decode_frame(data, max_len, ROLE_CLIENT)?
 
 /// Encodes an RFC 6455 §5.5.1 Close frame with a valid status code and UTF-8 reason, capped at 123B without splitting UTF-8.
 /// Appends nothing if the status code is invalid or `reason` is not valid UTF-8.
@@ -303,6 +305,11 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  assert(verify_accept(key, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
  assert(!verify_accept(key, "s3pPLMBiTxaQ9kYGzzhZRbK+xOp="))
  assert(!verify_accept(key, "short"))
+ // Accept HTTP field whitespace without stripping line breaks or interior bytes.
+ padded = " \tdGhlIHNhbXBsZSBub25jZQ==\t "
+ assert(verify_accept(padded, "\t s3pPLMBiTxaQ9kYGzzhZRbK+xOo= \t"))
+ assert(!verify_accept(key, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"))
+ assert(!verify_accept("dGhlIHNhbXBs ZSBub25jZQ==", acc.as_str()))
  req = str.buf_new()
  client_handshake_req("server.example.com", "/chat", key, &req)
  assert(str.starts_with(req.as_str(), "GET /chat HTTP/1.1\r\nHost: server.example.com\r\n"))
@@ -313,7 +320,7 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  client_handshake_req("[::1]:8080", "?room=a%23b?c", key, &query)
  assert(str.starts_with(slash, "prefixGET /?room=a%23b?c HTTP/1.1\r\n") && slash == query)
  resp = str.buf_new()
- server_handshake_resp(key, &resp)
+ server_handshake_resp(padded, &resp)
  assert(str.starts_with(resp.as_str(), "HTTP/1.1 101 Switching Protocols\r\n"))
  assert(str.contains(resp.as_str(), "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"))
  // 3. Framing roundtrips: 0B, 125B, 126B, 1000B, 65536B (masked & unmasked).
@@ -433,7 +440,7 @@ test "ws fragment UTF-8, Host/Key validation, and role masking":
  wm = str.buf_new(); encode_frame(true, OP_TEXT, "hi", true, m, &wm)
  wu = str.buf_new(); encode_frame(true, OP_TEXT, "hi", false, z, &wu)
  assert(_ws_err(wu[..], 1024, ROLE_SERVER) == 9 && _ws_err(wm[..], 1024, ROLE_CLIENT) == 9)
- fm, _ = decode_client_frame(wm[..])?; fu, _ = decode_server_frame(wu[..])?
+ fm, _ = decode_client_frame(wm.as_str())?; fu, _ = decode_server_frame(wu.as_str())?
  assert(fm.payload.as_str() == "hi" && fu.payload.as_str() == "hi")
  // #75: fragmented OP_TEXT + OP_CONT UTF-8 validation (split multi-byte ok, invalid rejected).
  rx = reassembler(1024); f1 = str.buf_new(); f2 = str.buf_new()

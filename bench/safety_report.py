@@ -218,7 +218,7 @@ test "private": trust {_=unused()}
     v_fns = {r["fn"] for r in d["reachable_trust_sites"]}
     assert {"vec.Vec._write_slot", "vec.Vec._take_slot", "vec.Vec._grow", "vec.Vec.close", "vec.oom"} <= v_fns, v_fns
     assert not ({"vec.new", "vec.Vec.push", "vec.Vec.pop", "vec.Vec.set", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
-    assert all(r["is_std"] and r["file"] in {"std/vec.qq", "std/sort.qq"} for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
     # A safe caller can sort through a callback without inheriting `mem` effects.
     d = report('import std/vec\nsort(v *vec.Vec<uint>):\n'
                ' v.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)\n'
@@ -229,7 +229,13 @@ test "private": trust {_=unused()}
     assert d["ok"] and d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
     sort_fns = {r["fn"] for r in d["reachable_trust_sites"]}
     assert {"vec.Vec.sort_by", "vec.Vec.sort_by_key"} <= sort_fns, sort_fns
-    assert all(r["is_std"] and r["file"] in {"std/vec.qq", "std/sort.qq"} for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    sites = d["reachable_trust_sites"]
+    assert all(r["is_std"] for r in sites), sites
+    assert {(r["file"], r["fn"]) for r in sites if r["file"] != "std/vec.qq"} == {
+        ("std/_sort_core.qq", "_sort_core.cmp_str"),
+        ("std/_bit_repr.qq", "_bit_repr.r_u32_le"),
+        ("std/_bit_repr.qq", "_bit_repr.r_u64_le"),
+    }, sites
     for header, call in (("Vec<T>.sort_by(", "cmp("), ("Vec<T>.sort_by_key", "key(")):
         body = (ROOT / "std/vec.qq").read_text().split(header, 1)[1].split("\n/// ", 1)[0]
         trusted = None

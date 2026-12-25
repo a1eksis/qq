@@ -1,64 +1,9 @@
 /// In-place radix and comparison sorts with no heap allocation, plus binary search.
 
-import std/sort_radix
-
-// Same-width integer and float scalars accept every bit pattern. Avoid widening signalling NaNs.
-_float_bitcast<T,U>(v T) U:
- if T.size!=U.size||!(T.is_float&&U.is_int||T.is_int&&U.is_float):
-  comptime_error("float bitcast requires a float and an integer of the same size")
- u U=0
- trust { memcpy(&u,&v,T.size) }
- u
-
-// Invert the magnitude bits of negative encodings to get signed integer order.
-// Applying the same operation twice restores the original bits.
-_flip<I>(x I) I:
- mask=(1<<(I.size*8-1))-1
- x^(((0-(x<0) as uint)&mask) as I)
-
-pkg float_key<T>(v T) int:
- if T.size==4: _flip(_float_bitcast<T,i32>(v)) as int
- else: _flip(_float_bitcast<T,int>(v))
-
-// Equal nonzero numbers have the same bits. Leave zero ties and NaNs to the full comparator.
-pkg float_run<T,K>(s const []T,key Fn(const *T) K) int:
- if s.len<2: return 1
- prev=key(&s[0]); desc=prev>key(&s[s.len-1])
- for i in 1..s.len:
-  x=key(&s[i])
-  if !(if desc: prev>x else: prev<x)&&!(prev==x&&x!=0): return 0
-  prev=x
- if desc: -1 else: 1
-
-pkg cmp_key<K>(a,b K) int:
- if K.kind=="str": cmp_str(a,b)
- elif K.is_int: if a<b: -1 elif a>b: 1 else: 0
- elif K.is_float:
-  if a<b: return -1 elif a>b: return 1
-  if a==b&&a!=0: return 0
-  x=float_key(a); y=float_key(b)
-  (x>y) as int-(x<y) as int
- elif K.kind=="bool": (a as int)-(b as int)
- else: comptime_error("Vec.sort_by_key requires a str, integer, float, or bool key type")
-
-_cmp_i32(a,b i32) int: (a>b) as int-(a<b) as int
-
-// The caller owns n live float slots on the heap. Reuse them for equal-width signed keys.
-pkg sort_float<T,I>(a *T,n uint) uses mem:
- if !T.is_float||!I.is_signed: comptime_error("sort_float requires a float and a signed key")
- keys=a as *I
- for i..n: keys[i]=_flip(_float_bitcast<T,I>(a[i]))
- if I.size==8: sort_i64(keys,n)
- else: sort_by(keys[..n],_cmp_i32)
- for i..n:
-  key=(a as *I)[i]
-  a[i]=_float_bitcast<I,T>(_flip(key))
+import std/_sort_core as sort_core; import std/sort_radix
 
 /// Sorts `n` unsigned 64-bit integers in ascending order in place.
-sort_u64(a *uint,n uint) uses mem:
- if n<=8 { sort_radix.sort_le8(a,0,n); return }
- if n>32&&sort_radix.sort_run(a,n): return
- sort_radix.sort_u64_unsorted(a,n)
+sort_u64(a *uint,n uint) uses mem: sort_radix.sort64(a,n)
 /// Returns true iff `a[0..n]` is sorted in non-decreasing order.
 is_sorted_u64(a const *uint,n uint) bool uses mem { for i in 1..n { if a[i-1]>a[i]: return false }; true }
 /// Check whether the first n signed integers are in nondecreasing order.
@@ -86,15 +31,12 @@ lower_bound_u64(a const *uint,n,key uint) uint uses mem:
 upper_bound_u64(a const *uint,n,key uint) uint uses mem: if key==0xffff_ffff_ffff_ffff: n else: lower_bound_u64(a,n,key+1)
 
 /// Sorts `n` signed 64-bit integers in ascending order in place.
-sort_i64(a *int,n uint) uses mem:
- if n<=8 { sort_radix.sort_le8(a,0,n); return }
- if n>32&&sort_radix.sort_run(a,n): return
- sort_radix.sort_u64_unsorted(a as *uint,n,true)
+sort_i64(a *int,n uint) uses mem: sort_radix.sort64(a,n)
 
 /// Safe slice wrapper over `sort_u64` (no `uses mem`).
-slice_u64(s []uint): if s.len>1: trust { sort_u64(s.ptr,s.len) }
+slice_u64(s []uint): sort_radix.slice64(s)
 /// Sort the signed integer slice in ascending order in place (no `uses mem`).
-slice_i64(s []int): if s.len>1: trust { sort_i64(s.ptr,s.len) }
+slice_i64(s []int): sort_radix.slice64(s)
 /// Checks nondecreasing order. Floats use IEEE 754 total order, including signed zeros and NaN payloads.
 is_sorted<T>(s const []T) bool:
  if T.is_float:
@@ -106,7 +48,7 @@ is_sorted<T>(s const []T) bool:
   for j in i..s.len:
    a=s[j-1]; b=s[j]
    if a<b||a==b&&a!=0: continue
-   if a>b||float_key(a)>float_key(b): return false
+   if a>b||sort_core.float_key(a)>sort_core.float_key(b): return false
  else: for i in 1..s.len { if s[i-1]>s[i]: return false }
  true
 
@@ -118,7 +60,7 @@ _needs_bits<T>(key,edge T) bool: key==0||key!=key||edge!=edge
 bsearch<T>(s const []T,key T) ?uint:
  if T.is_float:
   i=lower_bound(s,key)
-  if i<s.len&&float_key(s[i])==float_key(key): return i
+  if i<s.len&&sort_core.float_key(s[i])==sort_core.float_key(key): return i
   return none
  lo=0; hi=s.len
  while lo<hi { mid=lo+((hi-lo)>>1); v=s[mid]; if v==key: return mid elif v<key: lo=mid+1 else: hi=mid }
@@ -147,138 +89,21 @@ upper_bound<T>(s const []T,key T) uint:
  lo+((!(key<s[lo])) as uint)
 
 _float_bound<T>(s const []T,key T,upper bool) uint:
- k=float_key(key); lo=0; hi=s.len
+ k=sort_core.float_key(key); lo=0; hi=s.len
  while lo<hi:
-  mid=lo+((hi-lo)>>1); v=float_key(s[mid])
+  mid=lo+((hi-lo)>>1); v=sort_core.float_key(s[mid])
   if v<k||upper&&v==k: lo=mid+1 else: hi=mid
  lo
 
-_heap_by<T>(s []T,cmp fn(T,T) int):
- m=s.len; if m<=1: return
- i=m>>1; e=m
- while e>1&&e<=m:
-  if i>0: i--
-  else { e--; t=s[0]; s[0]=s[e]; s[e]=t }
-  r=i
-  while r<(e>>1):
-   c=r*2+1
-   if c+1<e&&cmp(s[c],s[c+1])<0: c++
-   if c<e&&r<e { if cmp(s[r],s[c])>=0: break; t=s[r]; s[r]=s[c]; s[c]=t; r=c }
-   else: break
 /// Stable insertion sort for short or nearly sorted samples. Floats use IEEE 754 total order. Worst case O(n²).
-insertion<T>(s []T):
- if T.is_float:
-  for i in 1..s.len:
-   v=s[i]; j=i
-   p=s[i-1]
-   if p<=v&&(v>0||p<0): continue
-   if p>v:
-    s[j]=p; j--
-    if j==0||s[j-1]<v { s[j]=v; continue }
-    // Shift four places at a time only when a long prefix can repay the extra comparison.
-    if s.len>=48:
-     while j>=4&&s[j-4]>v:
-      s[j]=s[j-1]; s[j-1]=s[j-2]; s[j-2]=s[j-3]; s[j-3]=s[j-4]
-      j-=4
-    while j>0&&s[j-1]>v { s[j]=s[j-1]; j-- }
-    if (v as bool) { s[j]=v; continue }
-   // Only NaNs and a possible tie between signed zeros need the bitwise scan.
-   k=float_key(v)
-   while j>0&&float_key(s[j-1])>k { s[j]=s[j-1]; j-- }
-   s[j]=v
-  return
- for i in 1..s.len:
-  v=s[i]; j=i
-  while j>0&&s[j-1]>v { s[j]=s[j-1]; j-- }
-  s[j]=v
-
-_insertion<T>(s []T,cmp fn(T,T) int,partial bool) bool:
- budget=s.len // Partial insertion needs an ordered first third and permits at most n shifts.
- for i in 1..s.len:
-  v=s[i]; if cmp(s[i-1],v)<=0: continue
-  if partial&&(i<s.len/3||i>budget): return false
-  s[i]=s[i-1]; j=i-1
-  while j>0&&cmp(s[j-1],v)>0 { s[j]=s[j-1]; j-- }
-  s[j]=v; if partial: budget-=i-j
- true
-
-_sort_by<T>(cur []T,lim0 uint,cmp fn(T,T) int,ol,or_ []byte):
- s=cur; lim=lim0
- if ol.len<32||or_.len<32: return
- while s.len>24:
-  n=s.len
-  if lim==0 { _heap_by(s,cmp); return }
-  lim--; mid=n/2; last=n-1
-  if mid>=s.len: return
-  if cmp(s[mid],s[0])<0 { t=s[0]; s[0]=s[mid]; s[mid]=t }
-  if cmp(s[last],s[0])<0 { t=s[0]; s[0]=s[last]; s[last]=t }
-  if cmp(s[last],s[mid])<0 { t=s[mid]; s[mid]=s[last]; s[last]=t }
-  piv=s[mid]; l=0; r=n; nl=0; nr=0; il=0; ir=0; sub=s
-  while sub.len>=64:
-   if nl==0 { for k..32 { ol[nl&31]=k as byte; nl+=(cmp(sub[k],piv)>=0) as uint }; il=0 }
-   if nr==0 { rb=sub[sub.len-32..]; if rb.len==32: for k..32 { or_[nr&31]=k as byte; nr+=(cmp(rb[k],piv)<=0) as uint }; ir=0 }
-   m=if nl<nr: nl else: nr
-   if m>0:
-    base=sub.len-32
-    for _..m:
-     a=(ol[il&31] as uint)&31; b=base+((or_[ir&31] as uint)&31)
-     if b<sub.len { t=sub[a]; sub[a]=sub[b]; sub[b]=t }
-     il++; ir++
-    nl-=m; nr-=m
-   if nl==0 { sub=sub[32..]; l+=32 }
-   if nr==0 { sub=sub[..sub.len-32]; r-=32 }
-  i=l; j=if r>0: r-1 else: 0
-  while i<s.len&&j<s.len:
-   while i<s.len&&cmp(s[i],piv)<0: i++
-   while j>0&&cmp(piv,s[j])<0: j--
-   if i>=j||i>=s.len: break
-   t=s[i]; s[i]=s[j]; s[j]=t; i++; j--
-  cut=if j+1>=n: n-1 else: j+1
-  if cut<n-cut { if cut>1: _sort_by(s[..cut],lim,cmp,ol,or_); s=s[cut..] }
-  else { if n-cut>1: _sort_by(s[cut..],lim,cmp,ol,or_); s=s[..cut] }
- _=_insertion(s,cmp,false)
-
+insertion<T>(s []T): sort_core.insertion(s)
 /// In-place worst-case O(n log n) generic introsort (branchless BlockQuicksort + insertion + heapsort).
-sort_by<T>(s []T,cmp fn(T,T) int):
- n=s.len; if n<=1||T.size==0: return
- if n<=24 { _=_insertion(s,cmp,false); return }
- if cmp(s[0],s[n-1])<=0:
-  if _insertion(s,cmp,true): return
- else:
-  i=1; while i<n&&cmp(s[i-1],s[i])>=0: i++
-  if i==n { for j..(n>>1) { k=n-1-j; t=s[j]; s[j]=s[k]; s[k]=t }; return }
- ol byte[32]; or_ byte[32]
- _sort_by(s,(64-clz(n))<<1,cmp,ol[..],or_[..])
-_u32_le(p const *byte,o uint) uint uses mem: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
-_u64_le(p const *byte,o uint) uint uses mem: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+sort_by<T>(s []T,cmp fn(T,T) int): sort_core.sort_by(s,cmp)
 /// Compares bytes lexicographically, returning -1, 0 or 1.
-cmp_str(a,b str) int:
- al=a.len; bl=b.len; n=if al<bl: al else: bl
- trust:
-  ap=a.ptr; bp=b.ptr
-  if ap!=bp:
-   if n>=8:
-    i=0; lim=n-8
-    while i<lim:
-     va=_u64_le(ap,i); vb=_u64_le(bp,i)
-     if va!=vb { sa=bswap64(va); sb=bswap64(vb); return if sa<sb: -1 else: 1 }
-     i+=8
-    va=_u64_le(ap,lim); vb=_u64_le(bp,lim)
-    if va!=vb { sa=bswap64(va); sb=bswap64(vb); return if sa<sb: -1 else: 1 }
-   elif n>=4:
-    va=_u32_le(ap,0); vb=_u32_le(bp,0)
-    if va!=vb { sa=bswap32(va as word); sb=bswap32(vb as word); return if sa<sb: -1 else: 1 }
-    if n>4:
-     va=_u32_le(ap,n-4); vb=_u32_le(bp,n-4)
-     if va!=vb { sa=bswap32(va as word); sb=bswap32(vb as word); return if sa<sb: -1 else: 1 }
-   elif n>0:
-    ca=ap[0]; cb=bp[0]; if ca!=cb: return if ca<cb: -1 else: 1
-    if n>=2 { ca=ap[1]; cb=bp[1]; if ca!=cb: return if ca<cb: -1 else: 1 }
-    if n==3 { ca=ap[2]; cb=bp[2]; if ca!=cb: return if ca<cb: -1 else: 1 }
- if al<bl: -1 elif al>bl: 1 else: 0
+cmp_str(a,b str) int: sort_core.cmp_str(a,b)
 
 /// In-place worst-case O(n log n) lexicographic string sort (8-byte SWAR compare).
-sort_str(s []str): sort_by(s,cmp_str)
+sort_str(s []str): sort_core.sort_by(s,sort_core.cmp_str)
 
 _cmp_desc(a,b int) int: if a>b: -1 elif a<b: 1 else: 0
 

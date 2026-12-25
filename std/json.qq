@@ -1,8 +1,8 @@
 /// Strict RFC 8259 streaming/cursor JSON parser, validator, zero-copy object/array
 /// helpers (`obj_get`, `obj_get_str`, `obj_iter`, `obj_each`, `arr_iter`, `arr_get`, `arr_len`), encoder helpers, and `pretty`.
-import std/bytes: r_u32_le, r_u64_le
+import std/_bit_repr: bitcast, r_u32_le, r_u64_le
 import std/str_int as dec; import std/str_scan as scan
-import std/unicode; import std/math; import std/str; import std/json_ext as jx; import std/json_builder as jb
+import std/unicode; import std/str; import std/json_ext as jx; import std/json_builder as jb
 const _MAX_DEPTH = 128; const _U64_MAX_DIV10 = 1844674407370955161
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff; const _I64_MIN_MAG = 0x8000_0000_0000_0000
 
@@ -400,7 +400,7 @@ push_kv_i64(b *str.Buf,first bool,k str,v int) uses alloc { _push_kv_key(b,first
 push_kv_bool(b *str.Buf,first bool,k str,v bool) uses alloc { _push_kv_key(b,first,k); b.push_bool(v) }
 /// Appends a finite float object member, inserting a comma unless `first` is true (`false` on NaN/Inf).
 push_kv_f64(b *str.Buf,first bool,k str,v f64) bool uses alloc:
- if ((math.f64_bits(v)>>52)&2047)==2047: return false
+ if ((bitcast<f64,uint>(v)>>52)&2047)==2047: return false
  _push_kv_key(b,first,k); push_f64(b,v)
 /// Creates a typed JSON object or array writer. Call `finish` to borrow the completed JSON.
 object(cap uint=128) jb.Obj uses alloc: jb.new(cap)
@@ -430,7 +430,7 @@ test "json valid docs, escapes, surrogates, and obj_get":
  v3=pf2.parse_f64() ?? 0.0; assert(v3>0.000999&&v3<0.001001)
  pfo=parser("1e999"); pfo2=parser("-1e999"); assert(pfo.parse_f64()==none&&pfo.pos==0&&pfo2.parse_f64()==none&&pfo2.pos==0)
  pfu=parser("1e-999999 0e999999"); assert((pfu.parse_f64() ?? 1.0)==0.0&&(pfu.parse_f64() ?? 1.0)==0.0)
- kb=str.buf_new(); kb.push_byte('{'); push_kv_str(&kb,true,"a","x\"y"); push_kv_u64(&kb,false,"u",7); push_kv_i64(&kb,false,"i",-3); push_kv_bool(&kb,false,"b",true); assert(push_kv_f64(&kb,false,"f",-1.25)); assert(!push_kv_f64(&kb,false,"bad",math.f64_from_bits(0x7ff8000000000000))); kb.push_byte('}')
+ kb=str.buf_new(); kb.push_byte('{'); push_kv_str(&kb,true,"a","x\"y"); push_kv_u64(&kb,false,"u",7); push_kv_i64(&kb,false,"i",-3); push_kv_bool(&kb,false,"b",true); assert(push_kv_f64(&kb,false,"f",-1.25)); assert(!push_kv_f64(&kb,false,"bad",bitcast<uint,f64>(0x7ff8000000000000))); kb.push_byte('}')
  assert(kb.as_str()=="{\"a\":\"x\\\"y\",\"u\":7,\"i\":-3,\"b\":true,\"f\":-1.25}"&&validate(kb.as_str()))
  oc=0; sum_v=0; got_s=""
  assert(obj_each("{\"id\":99,\"name\":\"qq\",\"nested\":[1,{\"x\":2}],\"a\\nb\":true}",|k,v| { oc++; if k=="id" { sum_v+=v.len } elif k=="name" { got_s=v }; true })&&oc==4&&sum_v==2&&got_s=="\"qq\"")

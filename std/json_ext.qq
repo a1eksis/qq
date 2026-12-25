@@ -1,7 +1,6 @@
 /// Decimal conversion shared by JSON and qq literals, plus JSON string handling and pretty-printing.
 
-import std/bytes: r_u32_le, r_u64_le
-import std/math
+import std/_bit_repr: bitcast, r_u32_le, r_u64_le
 import std/str
 import std/str_float: Mant, POW10, POW10_HI; import std/str_scan as scan
 
@@ -36,7 +35,7 @@ _decimal_slow(digits str,e int) f64:
  cmp=a.cmp(&b)
  if cmp>0||(cmp==0&&(sticky||(m&1)!=0)): m++
  biased=if e > -1022: (e+1022) as uint else: 0
- math.f64_from_bits((biased<<52)+m)
+ bitcast<uint,f64>((biased<<52)+m)
 
 _scaled(digits str,m uint,e int,truncated bool) f64:
  if e < -342: return 0.0
@@ -66,7 +65,7 @@ _scaled(digits str,m uint,e int,truncated bool) f64:
    if p!=0&&m%p==0: return ((m/p) as f64)/((1<<j) as f64)
   return _decimal_slow(digits,e)
  mant=(h>>shift)+((rem>=half) as uint)
- math.f64_from_bits(((biased as uint)<<52)+mant)
+ bitcast<uint,f64>(((biased as uint)<<52)+mant)
 
 /// Rounds a prevalidated JSON number or normalized decimal literal to nearest f64, ties to even.
 /// Returns `none` on overflow to infinity or trailing non-numeric characters.
@@ -340,7 +339,7 @@ pkg push_kv_str(b *str.Buf,first bool,k,v str) uses alloc:
 
 _f64_eq(s str,want uint) bool:
  v=parse_f64_str(s) else { return false }
- math.f64_bits(v)==want
+ bitcast<f64,uint>(v)==want
 
 _bad_rf64(s str) bool:
  pos=0
@@ -369,10 +368,10 @@ test "json_ext f64 exact boundaries, subnormals, and overflow":
   assert(_bad_rf64(bad))
  // write_f64 IEEE-754 edge cases: -0.0, subnormals, DBL_MAX, NaN/Inf rejection.
  wb=str.buf_new()
- assert(write_f64(&wb,math.f64_from_bits(0x8000_0000_0000_0000))&&wb.as_str()=="-0"); wb.clear()
- assert(write_f64(&wb,math.f64_from_bits(1))&&wb.as_str()=="5e-324"); wb.clear()
- assert(write_f64(&wb,math.f64_from_bits(0x7fef_ffff_ffff_ffff))&&_f64_eq(wb.as_str(),0x7fef_ffff_ffff_ffff)); wb.clear()
- assert(!write_f64(&wb,math.f64_from_bits(0x7ff0_0000_0000_0000))&&!write_f64(&wb,math.f64_from_bits(0x7ff8_0000_0000_0000)))
+ assert(write_f64(&wb,bitcast<uint,f64>(0x8000_0000_0000_0000))&&wb.as_str()=="-0"); wb.clear()
+ assert(write_f64(&wb,bitcast<uint,f64>(1))&&wb.as_str()=="5e-324"); wb.clear()
+ assert(write_f64(&wb,bitcast<uint,f64>(0x7fef_ffff_ffff_ffff))&&_f64_eq(wb.as_str(),0x7fef_ffff_ffff_ffff)); wb.clear()
+ assert(!write_f64(&wb,bitcast<uint,f64>(0x7ff0_0000_0000_0000))&&!write_f64(&wb,bitcast<uint,f64>(0x7ff8_0000_0000_0000)))
  // Midpoint at 1 + overlong mantissa with trailing nonzero beyond 768 digits + huge cancelling exponent.
  b=str.buf_new()
  b.push("1.00000000000000011102230246251565404236316680908203125")

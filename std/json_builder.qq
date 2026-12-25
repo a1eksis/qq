@@ -1,7 +1,6 @@
 /// Reusable JSON object and array writers with typed members and no per-item flag.
-import std/bytes: r_u64_le
+import std/_bit_repr: bitcast, r_u64_le
 import std/json_ext as jx
-import std/math
 import std/str
 import std/unicode
 
@@ -73,7 +72,7 @@ Obj.add_i64(k str,v int) uses alloc { if _key(k): buf.push_i64(v) }
 Obj.add_bool(k str,v bool) uses alloc { if _key(k): buf.push(if v: "true" else: "false") }
 /// Adds a finite floating-point member. Returns false for NaN and infinity.
 Obj.add_f64(k str,v f64) bool uses alloc:
- if ((math.f64_bits(v)>>52)&2047)==2047: return false
+ if ((bitcast<f64,uint>(v)>>52)&2047)==2047: return false
  if !_key(k): return false
  jx.write_f64(&buf,v)
 /// Adds a JSON null member.
@@ -118,7 +117,7 @@ Arr.add_i64(v int) uses alloc { if _sep(): buf.push_i64(v) }
 Arr.add_bool(v bool) uses alloc { if _sep(): buf.push(if v: "true" else: "false") }
 /// Appends a finite floating-point element. Returns false for NaN and infinity.
 Arr.add_f64(v f64) bool uses alloc:
- if ((math.f64_bits(v)>>52)&2047)==2047: return false
+ if ((bitcast<f64,uint>(v)>>52)&2047)==2047: return false
  if !_sep(): return false
  jx.write_f64(&buf,v)
 /// Appends a JSON null element.
@@ -150,7 +149,7 @@ test "json object writer composes and reuses storage":
  assert(o.add_f64("f",1.25)&&o.finish()=="{\"s\":\"a\\\"b\",\"u\":7,\"i\":-3,\"ok\":true,\"f\":1.25}")
  assert(o.finish()=="{\"s\":\"a\\\"b\",\"u\":7,\"i\":-3,\"ok\":true,\"f\":1.25}")
  o.reset(); o.add_null("n"); o.add_raw("a","[1,2]"); assert(o.finish()=="{\"n\":null,\"a\":[1,2]}"); o.close()
- z=new(0); assert(!z.add_f64("bad",math.f64_from_bits(0x7ff0_0000_0000_0000))&&z.finish()=="{}"); z.close()
+ z=new(0); assert(!z.add_f64("bad",bitcast<uint,f64>(0x7ff0_0000_0000_0000))&&z.finish()=="{}"); z.close()
  b=_make_json(); assert(b.as_str()=="{\"name\":\"qq\",\"missing\":null,\"items\":[1,2]}"); b.close()
  o2=new(32); o2.add_str("k","v"); p0=o2.buf.ptr as uint; b2=o2.into_buf()
  assert((b2.ptr as uint)==p0&&b2.as_str()=="{\"k\":\"v\"}"&&o2.buf.len==0)
@@ -162,7 +161,7 @@ test "json array writer composes and transfers storage":
  assert(a.add_f64(1.25)&&a.finish()=="[\"a\\\"b\",7,-3,true,1.25]")
  assert(a.finish()=="[\"a\\\"b\",7,-3,true,1.25]")
  a.reset(); a.add_null(); a.add_raw("{\"k\":1}"); assert(a.finish()=="[null,{\"k\":1}]"); a.close()
- z=array(0); assert(!z.add_f64(math.f64_from_bits(0x7ff0_0000_0000_0000))&&z.finish()=="[]"); z.close()
+ z=array(0); assert(!z.add_f64(bitcast<uint,f64>(0x7ff0_0000_0000_0000))&&z.finish()=="[]"); z.close()
  a2=array(32); a2.add_u64(1); a2.add_u64(2); p0=a2.buf.ptr as uint; b2=a2.into_buf()
  assert((b2.ptr as uint)==p0&&b2.as_str()=="[1,2]"&&a2.buf.len==0)
  a2.reset(); a2.add_bool(false); assert(a2.finish()=="[false]")

@@ -56,14 +56,14 @@ _sort8<T>(a *T,lo):
  a[lo]=a0; a[lo+1]=a1; a[lo+2]=a2; a[lo+3]=a3; a[lo+4]=a4; a[lo+5]=a5; a[lo+6]=a6; a[lo+7]=a7
 
 /// Branchless bidirectional merge of `src[s..s+n1]` and `src[s+n1..s+n]` into `dst[d..d+n]`.
-_bmerge_to(src const *uint,s,n1,n uint,dst *uint,d uint):
+_bmerge_to<K>(src const *K,s,n1,n uint,dst *uint,d uint):
  i=s; j=s+n1; il=s+n1-1; jl=s+n-1
  for t..n1:
   lv=src[i]; rv=src[j]; tl=(lv<=rv) as uint; dst[d+t]=if lv<=rv: lv else: rv; i+=tl; j+=1-tl
   lvb=src[il]; rvb=src[jl]; tr=(rvb>=lvb) as uint; dst[d+n-1-t]=if rvb>=lvb: rvb else: lvb; jl-=tr; il-=1-tr
  if (n&1)!=0: dst[d+n1]=if i==il: src[i] else: src[j]
 
-pkg sort_le8<T>(a *T,lo,n uint) uses mem:
+_sort_le8<T>(a *T,lo,n uint) uses mem:
  if n<=4:
   if n<=1: return
   if n==2 { _csort(a,lo,lo+1); return }
@@ -71,11 +71,11 @@ pkg sort_le8<T>(a *T,lo,n uint) uses mem:
   _sort4(a,lo); return
  if n==5: _sort5(a,lo) elif n==6: _sort6(a,lo) elif n==7: _sort7(a,lo) else: _sort8(a,lo)
 
-_merge_pair(a *uint,lo,n uint,dst *uint,d uint):
- m=n>>1; sort_le8(a,lo,m); sort_le8(a,lo+m,n-m); _bmerge_to(a,lo,m,n,dst,d)
+_merge_pair<K>(a *K,lo,n uint,dst *uint,d uint):
+ m=n>>1; _sort_le8(a,lo,m); _sort_le8(a,lo+m,n-m); _bmerge_to(a,lo,m,n,dst,d)
 
 // Alternate buffers at each level so each merge writes directly to its destination.
-_sort_to(a *uint,lo,n uint,dst *uint,d uint,tmp *uint):
+_sort_to<K>(a *K,lo,n uint,dst *uint,d uint,tmp *uint):
  if n<=16 { _merge_pair(a,lo,n,dst,d); return }
  m=n>>1
  if n<=32:
@@ -84,16 +84,23 @@ _sort_to(a *uint,lo,n uint,dst *uint,d uint,tmp *uint):
   _sort_to(a,lo,m,tmp,0,dst+d*8); _sort_to(a,lo+m,n-m,tmp,m,dst+d*8)
  _bmerge_to(tmp,0,m,n,dst,d)
 
-// Two half-sorts share the tail of buf. Above 32 keys this needs n+ceil(n/2) slots.
-_sort_small(a *uint,lo,n uint,buf *uint):
- if n<=8 { sort_le8(a,lo,n); return }
+// Both halves can reuse the same tail because the first result lives in dst.
+_halves<K>(a *K,lo,n uint,dst,tmp []uint):
+ m=n>>1
+ _sort_to(a,lo,m,dst.ptr,0,tmp.ptr); _sort_to(a,lo+m,n-m,dst.ptr,m,tmp.ptr)
+
+// Above 32 keys the scratch space needs n+ceil(n/2) slots.
+_sort_small<K>(a *K,lo,n uint,buf *uint):
+ if n<=8 { _sort_le8(a,lo,n); return }
  if n<=16 { _merge_pair(a,lo,n,buf,0); for t..n { a[lo+t]=buf[t] }; return }
- m=n>>1; tmp=buf+n*8
- _sort_to(a,lo,m,buf,0,tmp); _sort_to(a,lo+m,n-m,buf,m,tmp)
+ m=n>>1
+ scratch=buf[..if n<=32: n else: n+(n-m)]
+ dst=scratch[..n]; tmp=scratch[n..]
+ _halves(a,lo,n,dst,tmp)
  _bmerge_to(buf,0,m,n,a,lo)
 
 // The union of differing positions bounds both the prefix and suffix shared by all keys.
-_vary(a const *uint,n uint) uint:
+_vary<K>(a const *K,n uint) uint:
  base=a[0]; diff=0; i=0
  while i+4<=n:
   diff|=(a[i]^base)|(a[i+1]^base)|(a[i+2]^base)|(a[i+3]^base)
@@ -111,7 +118,7 @@ _hist<T>(a const *uint,n,sh,mask uint,counts *T,step uint=0):
 
 // Subtracting the mask walks its submasks in ascending order, wrapping after the last.
 // Bias rotates the bucket order. A nonzero sign restores omitted sign-extension bits.
-_expand(a *uint,n,bias,mask,size uint,counts *uint,sign uint=0):
+_expand<K>(a *K,n,bias,mask,size uint,counts *uint,sign uint=0):
  p=0; fixed=if sign==0: a[0]&~mask else: 0
  bits=bias&mask; flip=if bits==0: 0 else: size>>1
  for b..size:
@@ -128,7 +135,7 @@ _expand(a *uint,n,bias,mask,size uint,counts *uint,sign uint=0):
   bits=(bits-mask)&mask
 
 // Pad with fixed bits to gather three or six positions in order.
-_sparse(a *uint,n,mask,bias uint,tmp *uint):
+_sparse<K>(a *K,n,mask,bias uint,tmp *uint):
  lanes=if popcnt(mask)<=3: 3 else: 6
  while popcnt(mask)<lanes: mask|=mask+1
  m=mask; sh uint[6]
@@ -140,7 +147,7 @@ _sparse(a *uint,n,mask,bias uint,tmp *uint):
   tmp[b]++
  _expand(a,n,bias,mask,1<<lanes,tmp)
 
-_count(a *uint,n,sh,width,bias uint,tmp *uint,sign uint=0):
+_count<K>(a *K,n,sh,width,bias uint,tmp *uint,sign uint=0):
  size=1<<width; mask=size-1
  if width==1:
   ones=0; i=0; bit=1<<sh
@@ -159,7 +166,7 @@ _count(a *uint,n,sh,width,bias uint,tmp *uint,sign uint=0):
  _expand(a,n,bias,mask<<sh,size,tmp,sign)
 
 // Only adjacent bit changes can end a sign extension shared by every key.
-_signed_bits(a const *uint,n uint) uint:
+_signed_bits<K>(a const *K,n uint) uint:
  changes=0; i=0
  while i+4<=n:
   a0=a[i]; a1=a[i+1]; a2=a[i+2]; a3=a[i+3]
@@ -188,7 +195,7 @@ _finish<T>(a *uint,end const *T,size,flip,sh uint,tmp,sbuf *uint,by_length bool=
   p=eb
 
 // Scatter once, then merge small buckets directly back into the destination.
-_scatter(a *uint,n,top,bits,bias uint,tmp,sbuf *uint):
+_scatter<K>(a *K,n,top,bits,bias uint,tmp,sbuf *uint):
  size=1<<bits; mask=size-1; sh=top-bits; flip=(bias>>sh)&mask
  ends half[256]; ep=ends.ptr; pos=0; has_big=false
  _hist(a,n,sh,mask,ep)
@@ -214,11 +221,11 @@ _scatter(a *uint,n,top,bits,bias uint,tmp,sbuf *uint):
   if sz>8: _sort_to(tmp,p,sz,a,p,sbuf)
   else:
    for t..sz { a[p+t]=tmp[p+t] }
-   sort_le8(a,p,sz)
+   _sort_le8(a,p,sz)
   p=eb
 
 // In-place MSB partition. Only the ends must survive while sorting child buckets.
-_partition(a *uint,n,sh,size,bias uint,tmp,sbuf,ep *uint,by_length bool=false):
+_partition<K>(a *K,n,sh,size,bias uint,tmp,sbuf,ep *uint,by_length bool=false):
  mask=size-1; next=tmp; pending=tmp+size*8; stop=pending+size*8
  if by_length { for i..n { ep[_rank(a[i])]++ } }
  else: _hist(a,n,sh,mask,ep)
@@ -242,7 +249,7 @@ _partition(a *uint,n,sh,size,bias uint,tmp,sbuf,ep *uint,by_length bool=false):
   left=live
  _finish(a,ep,size,flip,sh,tmp,sbuf,by_length)
 
-_split(a *uint,n,top,bias uint,tmp,sbuf *uint,by_length bool):
+_split<K>(a *K,n,top,bias uint,tmp,sbuf *uint,by_length bool):
  ends uint[256]
  if by_length: _partition(a,n,57,128,bias,tmp,sbuf,ends.ptr,true)
  else:
@@ -250,14 +257,14 @@ _split(a *uint,n,top,bias uint,tmp,sbuf *uint,by_length bool):
   bits=if top>20&&n>=16384&&n<65536: 64-clz(n>>9) else: 8
   _partition(a,n,top-bits,1<<bits,bias,tmp,sbuf,ends.ptr)
 
-_split_large(a *uint,n,top,bias uint,tmp,sbuf *uint):
+_split_large<K>(a *K,n,top,bias uint,tmp,sbuf *uint):
  ends uint[1024]
  _partition(a,n,top-10,1024,bias,tmp,sbuf,ends.ptr)
 
 // At most two counters per key above 8 bits, so each histogram fits its workspace.
 _can_count(n,width uint) bool: width<=8||(width<=12&&n>(1<<(width-1)))
 
-_radix(a *uint,n uint,tmp,sbuf *uint,limit uint,bias uint=0):
+_radix<K>(a *K,n uint,tmp,sbuf *uint,limit uint,bias uint=0):
  if n<=_LEAF { if n>1: _short(a,n,bias,sbuf); return }
  // Skip the full scan when the sample already proves the top bit and rules out counting.
  sample=_vary(a,8)|(a[0]^a[n-1])|(a[0]^a[n>>1])
@@ -286,12 +293,12 @@ _radix(a *uint,n uint,tmp,sbuf *uint,limit uint,bias uint=0):
  elif limit==64&&n>=262144: _split_large(a,n,top,bias,tmp,sbuf)
  else: _split(a,n,top,bias,tmp,sbuf,false)
 
-_short(a *uint,n,bias uint,sbuf *uint):
+_short<K>(a *K,n,bias uint,sbuf *uint):
  if bias!=0: _flip_sign(a,n)
  _sort_small(a,0,n,sbuf)
  if bias!=0: _flip_sign(a,n)
 
-_sort_large(a *uint,n,bias uint,tmp *uint):
+_sort_large<K>(a *K,n,bias uint,tmp *uint):
  buf uint[256]; sbuf=buf.ptr
  // Try one three-way partition when either end suggests a dominant key.
  v=a[0]
@@ -311,7 +318,17 @@ _sort_large(a *uint,n,bias uint,tmp *uint):
 _with_scratch<T>(a *uint,n,bias uint):
  tmp T; _sort_large(a,n,bias,tmp.ptr)
 
-pkg sort_u64_unsorted(a *uint,n uint,signed bool=false) uses mem:
+pkg slice64<T>(s []T): if s.len>1: trust { sort64(s.ptr,s.len) }
+
+// Check runs in the original signed or unsigned order, then share the same unsigned kernels.
+// Keep the pointer type generic so vector users instantiate the kernels only when sorting.
+pkg sort64<T>(a *T,n uint) uses mem:
+ if !T.is_int||T.size!=8: comptime_error("sort64 requires 64-bit integers")
+ if n<=8 { _sort_le8(a,0,n); return }
+ if n>32&&_sort_run(a,n): return
+ _sort_u64_unsorted(a as *uint,n,T.is_signed)
+
+_sort_u64_unsorted<K>(a *K,n uint,signed bool) uses mem:
  bias=if signed: _SIGN else: 0
  if n<=32 { b uint[32]; _short(a,n,bias,b.ptr) }
  elif n<=_LEAF { buf uint[_LEAF+(_LEAF>>1)]; _short(a,n,bias,buf.ptr) }
@@ -337,7 +354,7 @@ _reverse<T>(a *T,n uint):
  l=0; r=n-1
  while l<r { t=a[l]; a[l]=a[r]; a[r]=t; l++; r-- }
 
-pkg sort_run<T>(a *T,n uint) bool uses mem:
+_sort_run<T>(a *T,n uint) bool uses mem:
  desc=a[0]>a[1]||(a[0]==a[1]&&a[0]>a[n-1])
  k=_prefix(a,n,desc)
  if k==n { if desc: _reverse(a,n); return true }
@@ -349,7 +366,7 @@ pkg sort_run<T>(a *T,n uint) bool uses mem:
  if !desc: _reverse(a,n)
  true
 
-_flip_sign(u *uint,n uint) uses mem:
+_flip_sign<K>(u *K,n uint) uses mem:
  i=0
  while i+4<=n { u[i]^=_SIGN; u[i+1]^=_SIGN; u[i+2]^=_SIGN; u[i+3]^=_SIGN; i+=4 }
  while i<n { u[i]^=_SIGN; i++ }

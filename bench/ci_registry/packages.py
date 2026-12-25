@@ -2,6 +2,7 @@ def suites(c):
     return [
         ("test_extern_ffi", c.both),
         ("test_extern_pod", [*c.both, "--sanitize"]),
+        ("test_pkg_audit", c.sh),
         ("test_pkg_audit_completeness", c.sh),
         ("test_pkg_effects", c.sh),
         ("test_pkg_link", c.sh),

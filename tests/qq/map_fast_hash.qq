@@ -1,0 +1,72 @@
+import std/map
+
+enum FastColor: Red,Green,Blue
+
+test "fast integer maps stay consistent across insertion and rehash":
+ u=map.u64_new_fast()
+ assert(!u.keyed)
+ for i..128: u.set(i*17+3,i*31+1)
+ assert((u.get(3)??0)==1&&(u.get(3+127*17)??0)==127*31+1)
+ u.reserve(512)
+ for i..128: assert((u.get(i*17+3)??0)==i*31+1)
+ assert(u.remove(3)&&!u.has(3))
+ g=map.new_fast<uint,uint>()
+ assert(!g.keyed)
+ for i..128: *g.entry(i*19+5)=i+7
+ g.set(999,1001)
+ g.reserve(512)
+ for i..128: assert((g.get(i*19+5)??0)==i+7)
+ assert((g.get(999)??0)==1001)
+ assert(g.remove(999)&&!g.has(999))
+ b=map.new_fast<bool,uint>();*b.entry(true)=7;b.set(false,11)
+ assert(!b.keyed&&(b.get(true)??0)==7&&(b.get(false)??0)==11)
+ e=map.new_fast<FastColor,uint>();e.set(FastColor.Green,13);*e.entry(FastColor.Blue)=17;e.reserve(256)
+ assert(!e.keyed&&(e.get(FastColor.Green)??0)==13&&(e.get(FastColor.Blue)??0)==17)
+
+test "fast maps reuse tombstones after a full same-tag collision group":
+ u=map.u64_new_fast()
+ u.set(51,1);u.set(145,2);u.set(335,3);u.set(557,4)
+ u.set(992,5);u.set(1094,6);u.set(1316,7);u.set(1410,8)
+ assert(u.cap==16&&u.ctrl[1]==0xbbbb_bbbb_bbbb_bbbb)
+ assert(u.remove(335))
+ u.set(1632,9)
+ assert(u.len==8&&u.cap==16&&u.ctrl[1]==0xbbbb_bbbb_bbbb_bbbb&&!u.has(335)&&(u.get(1632)??0)==9)
+ assert((u.get(51)??0)==1&&(u.get(145)??0)==2&&(u.get(557)??0)==4)
+ assert((u.get(992)??0)==5&&(u.get(1094)??0)==6&&(u.get(1316)??0)==7&&(u.get(1410)??0)==8)
+ m=map.new_fast<uint,uint>()
+ m.set(51,11);m.set(145,12);m.set(335,13);m.set(557,14)
+ m.set(992,15);m.set(1094,16);m.set(1316,17);m.set(1410,18)
+ assert(m.cap==16&&m.ctrl[1]==0xbbbb_bbbb_bbbb_bbbb)
+ assert(m.remove(335))
+ m.set(1632,19)
+ assert(m.len==8&&m.cap==16&&m.ctrl[1]==0xbbbb_bbbb_bbbb_bbbb&&!m.has(335)&&(m.get(1632)??0)==19)
+ assert((m.get(51)??0)==11&&(m.get(145)??0)==12&&(m.get(557)??0)==14)
+ assert((m.get(992)??0)==15&&(m.get(1094)??0)==16&&(m.get(1316)??0)==17&&(m.get(1410)??0)==18)
+ u2=map.u64_new_fast()
+ u2.set(5603,21);u2.set(12315,22);u2.set(15620,23);u2.set(17793,24)
+ u2.set(23401,25);u2.set(24508,26);u2.set(27938,27);u2.set(38343,28)
+ u2.reserve(292)
+ assert(u2.cap==512&&u2.ctrl[45]==0x8080_8080_8080_8080&&u2.remove(17793))
+ u2.set(48488,29)
+ assert(u2.cap==512&&u2.ctrl[45]==0x8080_8080_8080_8080&&!u2.has(17793)&&(u2.get(48488)??0)==29)
+ m2=map.new_fast<uint,uint>()
+ m2.set(5603,31);m2.set(12315,32);m2.set(15620,33);m2.set(17793,34)
+ m2.set(23401,35);m2.set(24508,36);m2.set(27938,37);m2.set(38343,38)
+ m2.reserve(292)
+ assert(m2.cap==512&&m2.ctrl[45]==0x8080_8080_8080_8080&&m2.remove(17793))
+ m2.set(48488,39)
+ assert(m2.cap==512&&m2.ctrl[45]==0x8080_8080_8080_8080&&!m2.has(17793)&&(m2.get(48488)??0)==39)
+
+test "keyed integer maps disperse keys colliding under public fast hashing":
+ u=map.u64_new(); m=map.new<uint,uint>()
+ assert(u.keyed&&m.keyed)
+ k0=0x0706_0504_0302_0100; k1=0x0f0e_0d0c_0b0a_0908
+ ku=map.u64_new_keyed(k0,k1); km=map.new_keyed<uint,uint>(k0,k1)
+ keys uint[8]=[5603,12315,15620,17793,23401,24508,27938,38343]
+ for i..8 { ku.set(keys[i],i); km.set(keys[i],i) }
+ ku.reserve(292); km.reserve(292)
+ assert(ku.cap==512&&km.cap==512)
+ ug=0; mg=0
+ for i..64 { if ku.ctrl[i]!=0: ug++; if km.ctrl[i]!=0: mg++ }
+ assert(ug>=3&&mg>=3)
+ for i..8: assert((ku.get(keys[i])??0)==i&&(km.get(keys[i])??0)==i)

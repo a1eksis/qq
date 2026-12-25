@@ -572,7 +572,7 @@ f2() uses io: _ = net.TcpStream{fd=2}
 m(r *http.Req): r.raw = str.Buf{}
 """,
         allow_extra=("E123",),
-        must_contain=("mem", "E123", "definitely live destination"),
+        must_contain=("mem", "E123", "cannot drop the old value automatically"),
         min_count=3,
         selfhost_strict=True,
     ),

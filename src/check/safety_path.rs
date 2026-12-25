@@ -111,6 +111,34 @@ impl Checker<'_> {
         }
     }
 
+    // Only direct parameters and fields can be reinitialised after an explicit drop.
+    // Taking the address of a packed field can itself require a new effect.
+    pub(super) fn replacement_error(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> String {
+        let place = match (arena.get_expr(id).0, self.expr_res.get(&id)) {
+            (Expr::Deref(p), _) => self.parameter_root(*p, sc, st).map(|v| (v, sc.name_of(v).to_owned())),
+            (Expr::Field { base, name }, Some(ExprRes::FieldAccess(s, _))) if !self.types.structs[s.0 as usize].packed =>
+                self.parameter_root(*base, sc, st).map(|v| (v, format!("&{}.{name}", sc.name_of(v)))),
+            (Expr::Ident(name), Some(ExprRes::SelfField(s, _))) if !self.types.structs[s.0 as usize].packed =>
+                sc.self_vid.map(|v| (v, format!("&{name}"))),
+            _ => None,
+        };
+        let reason = "cannot drop the old value automatically";
+        let target = self.extract_var_path(arena, id, sc)
+            .or_else(|| place.as_ref().map(|&(v, _)| (v, String::new())));
+        if let Some((v, path)) = target {
+            if st.is_path_deferred(v, &path) {
+                return format!("{reason} (cleanup is deferred, mutate in place)");
+            }
+            if st.is_path_closed(v, &path) {
+                return format!("{reason} (make cleanup consistent on every path before assigning)");
+            }
+        }
+        if let Some((_, arg)) = place {
+            return format!("{reason} (prepare the replacement, then call 'drop_val({arg})' before assigning)");
+        }
+        format!("{reason} (mutate in place or assign directly to the owner)")
+    }
+
     // A by-value `with` holds a copy. Only a pointer can designate an existing
     // owner. Resolve its storage now, before a shadow can change name lookup.
     pub(super) fn with_owner(&self, arena: &Arena, id: ExprId, sc: &mut SCtx) -> (Option<VarId>, bool) {
@@ -203,22 +231,27 @@ impl Checker<'_> {
 
     pub(super) fn check_closed_field(&mut self, arena: &Arena, id: ExprId, sc: &mut SCtx, st: &State) {
         if !st.closed_paths.is_empty() && let Some((v, path)) = self.extract_var_path(arena, id, sc)
-            && !path.is_empty() && st.is_path_closed(v, &path) {
+            && !path.is_empty() && !st.closed.contains(&v) && st.is_path_closed(v, &path) {
             self.emit_e123(sc, id, arena.get_expr(id).1, format!("use of closed field '{}{path}'", sc.name_of(v)));
         }
     }
 
-    pub(super) fn read_with_field(&mut self, arena: &Arena, id: ExprId, sc: &mut SCtx, st: &State, projected: bool) -> bool {
-        let Some(ExprRes::WithField(key, ..)) = self.expr_res.get(&id) else { return false };
-        let Some(w) = sc.with_roots.get(key) else { return false };
-        let esc = self.is_escape_expr_ty(id) && (w.is_local_esc || w.vid.is_some_and(|v| st.alias.contains(&v)));
-        if let Some(p) = &w.place {
-            let v = p.vid;
+    pub(super) fn read_bound_field(&mut self, arena: &Arena, id: ExprId, sc: &mut SCtx, st: &State, projected: bool, dest: Dest) -> bool {
+        let (root, esc, read) = match self.expr_res.get(&id) {
+            Some(ExprRes::SelfField(..)) => (sc.self_vid, false, dest != Dest::Place),
+            Some(ExprRes::WithField(key, ..)) => {
+                let Some(w) = sc.with_roots.get(key) else { return false };
+                let esc = self.is_escape_expr_ty(id) && (w.is_local_esc || w.vid.is_some_and(|v| st.alias.contains(&v)));
+                (w.place.as_ref().map(|p| p.vid), esc, true)
+            }
+            _ => return false,
+        };
+        if let Some(v) = root {
             let span = arena.get_expr(id).1;
             if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{}'", sc.name_of(v))); }
             else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{}'", sc.name_of(v))); }
             else if !projected { self.check_closed_field(arena, id, sc, st); }
-            if !st.intra.is_empty() { self.intra_check_read(arena, id, sc, st); }
+            if read && !st.intra.is_empty() { self.intra_check_read(arena, id, sc, st); }
         }
         esc
     }

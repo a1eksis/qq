@@ -54,8 +54,7 @@ impl Checker<'_> {
                     if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                     false
                 } else {
-                    let esc = self.read_with_field(arena, id, sc, st, projected);
-                    if !st.intra.is_empty() && dest != Dest::Place && matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) { self.intra_check_read(arena, id, sc, st); }
+                    let esc = self.read_bound_field(arena, id, sc, st, projected, dest);
                     if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                     esc
                 }
@@ -143,7 +142,7 @@ impl Checker<'_> {
                     if st.closed.contains(&v) { self.emit_e123(sc, *base, span, format!("use of closed/freed variable '{nm}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, *base, span, format!("use of moved owning value '{nm}'")); }
                     st.alias.contains(&v)
-                } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) || matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))) {
+                } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) || matches!(self.expr_res.get(base), Some(ExprRes::WithField(..) | ExprRes::SelfField(..))) {
                     self.read_expr(arena, *base, sum, sc, st, Dest::Read, true)
                 } else { self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum)) };
                 if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }

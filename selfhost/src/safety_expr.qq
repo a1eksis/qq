@@ -34,8 +34,8 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
  if ret_pos && !(k in EK_IF, EK_MATCH, EK_TRUST): safety_index.check_stored_ret(sc, id)
  if k == EK_IDENT:
   ei = &sm.einfo[id]; rk = ei.rk; ety = ei.ty; esc = false
-  if rk == RK_LOCAL:
-   v = ei.r1; fl byte = 0
+  if rk in RK_LOCAL,RK_SELF:
+   v = if rk == RK_SELF: sc.self_vid else: ei.r1; fl byte = 0
    if v < st.flags.len:
     fl = st.flags[v]
     if (fl & (FL_CLOSED | FL_MOVED)) != 0:
@@ -50,8 +50,8 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    esc = (fl & FL_ALIAS)!=0 || (ety<sm.ty_flags.len && (sm.ty_flags[ety]&64)!=0 && !(ret_pos && safety_projection.returns_array(sc,id)))
   elif rk == RK_SELF_FIELD || rk == RK_WITH_FIELD:
    r1 = ei.r1; etf = if ety < sm.ty_flags.len: sm.ty_flags[ety] else: 0
-   if rk == RK_WITH_FIELD: safety_path.read_with(sc, id, r1, st, projected)
-   elif st.intra_i.len > 0 && dest != drop_live.DEST_PLACE: safety_intra.check_read(sc, id, st)
+   slot = if rk == RK_WITH_FIELD: r1 else: NO
+   safety_path.read_bound_field(sc, id, slot, st, projected, rk == RK_WITH_FIELD || dest != drop_live.DEST_PLACE)
    if consume && sc.sum.is_move_ty(sm, ety) && !view_coerce.ret_owner_view(sc, id, ret_pos): safety.consume_place(sc, id, st)
    if rk == RK_WITH_FIELD && (etf & 1) != 0:
     if r1 < sc.with_has.len && sc.with_has[r1] != 0:

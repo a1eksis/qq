@@ -576,7 +576,7 @@ Box<T>.put(v T,ok bool) bool uses state:
  if ok { p.val=v; return true }
  false
 f(b Box<Leaf>) bool uses state: b.put(Leaf{1},true)
-""", must_contain=("definitely live destination",), selfhost_strict=True),
+""", must_contain=("cannot drop the old value automatically",), selfhost_strict=True),
     Case("m3b_assignment_disarm", "temporal", "run", "pass", _TRACE + """struct Cell<T>: val T
 struct Box<T>: p *Cell<T>
 Box<T>.put(v T,ok bool) bool uses state:

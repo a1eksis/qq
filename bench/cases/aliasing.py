@@ -437,7 +437,7 @@ close(r *Record) uses alloc: r.box.ids.push(wipe(r))
 swap(r *Record) uses alloc: r.box.ids.push(replace(r))
 resize(r *Record) uses alloc: r.box.ids.push(shrink(r))
 """, min_count=5, allow_extra=("E123",),
-        must_contain=("E123", "definitely live destination"), selfhost_strict=True,
+        must_contain=("E123", "cannot drop the old value automatically"), selfhost_strict=True,
     ),
     Case(
         "w124_escaped_argument", "temporal", "check", "err:E132",

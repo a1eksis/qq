@@ -318,7 +318,7 @@ copy():
  x=Pair{Leaf{1} Leaf{2}}
  with x
  right=Leaf{3}
-""", min_count=2, must_contain=("owning replacement requires a definitely live destination",), selfhost_strict=True,
+""", min_count=2, must_contain=("cannot drop the old value automatically",), selfhost_strict=True,
     ),
 ]
 CASES.extend(_WITH_REPLACE)

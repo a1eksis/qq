@@ -361,13 +361,28 @@ main() uses state alloc:
  check(12,2)
 """),
     _run('replacement_explicit', _OWN + """Hook.reset() uses state { item.close(); item=Leaf{2} }
+Hook.reset_again() uses state { drop_val(&self.item); self.item=Leaf{5} }
 put(p *Hook) uses state { p.item.close(); p.item=Leaf{3} }
+next(p *Hook) uses state:
+ v=Leaf{p.item.n+1}
+ drop_val(&p.item)
+ p.item=v
 main() uses state:
  if true:
-  h=Hook{Leaf{1}}; h.reset()
- check(192,3)
+  h=Hook{Leaf{1}}; h.reset(); h.reset_again()
+  assert(h.item.n==5)
+ check(1295,4)
+ if true:
+  h=Hook{Leaf{3}}; next(&h)
+ check(394,3)
 """),
+    _check('replacement_closed_receiver', _OWN + """Leaf.get() uint uses state { self.close(); self.n }
+Leaf.read() uint uses state { self.close(); n }
+Hook.read() uint uses state { self.close(); item.n }
+""", "err:E123", min_count=3, must_contain=("use of closed/freed variable 'self'",),
+           must_not_contain_re="use of closed field"),
     _run('replacement_restore', _OWN + """reset(p *Leaf) uint uses state { p.close(); *p=Leaf{2}; p.n }
+Leaf.reset() uses state { drop_val(self); *self=Leaf{4} }
 again(p *Leaf,c bool) uses state:
  if c: p.close() else: p.close()
  *p=Leaf{3}
@@ -377,12 +392,19 @@ main() uses state:
   assert(reset(&x)==2&&x.n==2)
   again(&x,true)
   assert(x.n==3)
- check(123,3)
+  x.reset()
+  assert(x.n==4)
+ check(1234,4)
  if true:
   use x=Leaf{1}
   again(&x,false)
  check(13,2)
 """),
+    _check('replacement_restore_receiver', _OWN + """Hook.put() uint uses state:
+ self.item.close()
+ self.item=Leaf{2}
+ self.item.n
+""", "pass"),
     _check('replacement_restore_vec', """import std/vec
 f(e *vec.Vec<uint>) uint uses alloc:
  e.close()
@@ -416,7 +438,7 @@ f(c bool) uint uses alloc:
  p.close()
  *p=Leaf{2}
  *p=Leaf{3}
-""", "err:E123", must_contain=("definitely live destination",)),
+""", "err:E123", must_contain=("cannot drop the old value automatically",)),
     _check('replacement_restore_rebound', _OWN + """put(p,q *Leaf) uses state:
  p=q
  p.close()
@@ -446,16 +468,34 @@ f(c bool) uint uses state:
 for suffix, body in (
     ("ptr", "put(p *Leaf) uses state: *p=Leaf{2}"),
     ("param", "put(p *Hook) uses state: p.item=Leaf{2}"),
+    ("sibling", "put(p *Pair) uses state { p.a.close(); p.b=Leaf{2} }"),
+    ("defer", "put(p *Leaf) uses state { defer p.close(); *p=Leaf{2} }"),
     ("slice", "put(p []Leaf) uses state: p[0]=Leaf{2}"),
     ("self", "Hook.put() uses state: item=Leaf{2}"),
     ("self_dot", "Hook.put() uses state: self.item=Leaf{2}"),
+    ("receiver", "Leaf.put() uses state: *self=Leaf{2}"),
+    ("self_maybe", "Hook.put(c bool) uses state { if c { self.item.close() }; self.item=Leaf{2} }"),
+    ("self_defer", "Hook.put() uses state { defer self.item.close(); self.item=Leaf{2} }"),
     ("packed", "packed struct P: a byte, item Leaf\nput(p P) uses state: p.item=Leaf{2}"),
     ("maybe", "Hook.put(c bool) uses state { if c { item.close() }; item=Leaf{2} }"),
     ("use_maybe", "put(c bool) uses state { use x=Hook{Leaf{1}}; if c { x.item.close() }; x.item=Leaf{2} }"),
     ("loop", "put(q *Leaf) uses state { x=Leaf{1}; p=&x; for i..2 { *p=Leaf{i}; p=q } }"),
 ):
+    hint = {
+        "ptr": "drop_val(p)",
+        "param": "drop_val(&p.item)",
+        "self": "drop_val(&item)",
+        "self_dot": "drop_val(&self.item)",
+        "receiver": "drop_val(self)",
+        "self_maybe": "every path",
+        "self_defer": "cleanup is deferred",
+        "maybe": "every path",
+        "use_maybe": "every path",
+        "sibling": "drop_val(&p.b)",
+        "defer": "cleanup is deferred",
+    }.get(suffix, "mutate in place")
     CASES.append(_check("replacement_unknown_" + suffix, _OWN + body + "\n", "err:E123",
-                        must_contain=("definitely live destination",)))
+                        must_contain=("cannot drop the old value automatically", hint)))
 
 CASES += [
     _run('replacement_first_write', _OWN + """mixed(c bool) uses state:
@@ -485,7 +525,7 @@ main() uses state:
  x Pair
  if c: x.a=Leaf{1}
  x.a=Leaf{2}
-""", "err:E123", must_contain=("definitely live destination",)),
+""", "err:E123", must_contain=("initialize it on every path",)),
     _check("replacement_active_view", "import std/vec\n" + _OWN + """put() uint uses alloc state:
  v=vec.new<Leaf>(); v.push(Leaf{1})
  p=&v[0]; v[0]=Leaf{2}

@@ -70,21 +70,25 @@ build(sc *SCtx, start, path_len uint, head str, slot uint = NO) str uses alloc:
   cur = ex.a
  p as str
 
-read_with(sc *SCtx, id, slot uint, st *State, projected bool) uses alloc mem io:
- if slot >= sc.with_has.len || sc.with_has[slot] == 0: return
- p = sc.with_roots[slot].place
- if !p.ok || p.vid >= st.flags.len: return
- flags = st.flags[p.vid]
+read_bound_field(sc *SCtx, id, slot uint, st *State, projected, read bool) uses alloc mem io:
+ v = sc.self_vid
+ if slot != NO:
+  if slot >= sc.with_has.len || sc.with_has[slot] == 0: return
+  p = sc.with_roots[slot].place
+  if !p.ok: return
+  v = p.vid
+ if v >= st.flags.len: return
+ flags = st.flags[v]
  if (flags & (FL_CLOSED | FL_MOVED)) != 0:
-  e = sc.sm.ctx.exprs[id]; name = lname(sc, p.vid)
+  e = sc.sm.ctx.exprs[id]; name = lname(sc, v)
   msg = if (flags & FL_CLOSED) != 0: f"use of closed/freed variable '{name}'" else: f"use of moved owning value '{name}'"
   emit_e123(sc, id, e.file, e.line, e.col, sc.sm.ctx.sp.take(&msg))
  elif !projected && st.cpaths.len > 0: check_closed_field(sc, id, st)
- if st.intra_i.len > 0: safety_intra.check_read(sc, id, st)
+ if read && st.intra_i.len > 0: safety_intra.check_read(sc, id, st)
 
 check_closed_field(sc *SCtx, id uint, st *State) uses alloc mem io:
  p = safety_borrow.extract_var_path(sc, id)
- if p.ok && p.path.len > 0 && state_is_path_closed(sc, st, p.vid, p.path):
+ if p.ok && p.path.len > 0 && p.vid < st.flags.len && (st.flags[p.vid] & FL_CLOSED) == 0 && state_is_path_closed(sc, st, p.vid, p.path):
   e = sc.sm.ctx.exprs[id]
   msg = f"use of closed field '{lname(sc, p.vid)}{p.path}'"
   emit_e123(sc, id, e.file, e.line, e.col, sc.sm.ctx.sp.take(&msg))

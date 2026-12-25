@@ -320,10 +320,10 @@ impl Checker<'_> {
         use super::implicit::{Binding, LIVE, Owner};
         let caller = sc.auto.caller?;
         let span = arena.get_stmt(sid).1;
-        let unknown = |checker: &mut Self, sc: &mut SCtx| {
-            if !sc.in_trust {
-                checker.emit_e123(sc, target, span, "owning replacement requires a definitely live destination (close first with '.close()' or 'drop_val(p)', or mutate in place)".into());
-            }
+        let unknown = |checker: &mut Self, sc: &mut SCtx, st: &State| {
+            if sc.in_trust { return None; }
+            let msg = checker.replacement_error(arena, target, sc, st);
+            checker.emit_e123(sc, target, span, msg);
             None
         };
         let named = self.named_with_base(target, sc);
@@ -332,9 +332,9 @@ impl Checker<'_> {
         let capture = matches!(self.expr_res.get(&target), Some(&ExprRes::SelfField(s, _))
             if self.types.owned_invoke(s) == Some(caller));
         let root = if capture {
-            let Some(v) = sc.self_vid else { return unknown(self, sc) };
+            let Some(v) = sc.self_vid else { return unknown(self, sc, st) };
             if st.is_path_closed(v, "") || st.is_path_deferred(v, "") || st.moved.contains(&v)
-                || st.freed.contains(&v) || st.invalidated.contains_key(&v) { return unknown(self, sc); }
+                || st.freed.contains(&v) || st.invalidated.contains_key(&v) { return unknown(self, sc, st); }
             Some(v)
         } else { self.projected_root(arena, target, sc) };
         // A use binding has no per-field flag. An exact prior close still proves the field empty.
@@ -345,7 +345,7 @@ impl Checker<'_> {
                     if matches!(arena.get_expr(*base).0, Expr::Ident(_)) && !matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))));
             if direct && !st.closed_paths.is_empty() && let Some((v, path)) = self.extract_var_path(arena, target, sc)
                 && !path.is_empty() && st.closed_paths.get(&(v, path)) == Some(&false) { return None; }
-            return unknown(self, sc);
+            return unknown(self, sc, st);
         };
         let parent = sc.auto.ids.get(&v).copied();
         if let Some(p) = parent {
@@ -364,13 +364,17 @@ impl Checker<'_> {
                     self.arm_owner(v, sid, sc, st);
                     return None;
                 }
-                if *full & mask != mask { return unknown(self, sc); }
+                if *full & mask != mask {
+                    if sc.in_trust { return None; }
+                    self.emit_e123(sc, target, span, "this slot may be uninitialized (initialize it on every path before replacing it)".into());
+                    return None;
+                }
             } else if let Some(name) = match arena.get_expr(target).0 {
                 Expr::Field { base, name } if matches!(self.expr_res.get(base), Some(ExprRes::Local(n)) if sc.lookup(n) == Some(v)) => Some(name),
                 Expr::Ident(name) if direct => Some(name),
                 _ => None,
             } {
-                return self.field_slot(p, name).map(|slot| (v, slot)).or_else(|| unknown(self, sc));
+                return self.field_slot(p, name).map(|slot| (v, slot)).or_else(|| unknown(self, sc, st));
             }
         }
         if self.types.layout(self.expr_ty[target.0 as usize]).size == 0 {
@@ -381,7 +385,7 @@ impl Checker<'_> {
             || (st.closed_paths.keys().any(|(root, _)| *root == v)
                 && !self.extract_var_path(arena, target, sc).is_some_and(|(root, p)|
                     root == v && !p.is_empty() && !st.is_path_closed(v, &p))) {
-            return unknown(self, sc);
+            return unknown(self, sc, st);
         }
         let plan = &mut self.drops.implicit;
         if let Some(&(idx, _)) = plan.writes.get(&Binding::Local(sid, 0)) { return Some((v, idx)); }

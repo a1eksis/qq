@@ -126,16 +126,21 @@ bind_addr(sc *SCtx, st *State, lid, eid uint) uses alloc mem:
  v=if sc.sum.is_owning_expr(sc.sm,e.a): _root(sc,e.a) else: safety_projection.descriptor_local(sc,e.a)
  if v!=NO: sc.dl.pointees.set(lid,v)
 
+// An explicit receiver is the method's first pointer parameter.
+_param(sc *SCtx,st *State,id uint) uint:
+ if sc.sm.einfo[id].rk==RK_SELF: return safety_field.direct_param(sc,st,sc.self_vid)
+ safety_field.param_root(sc,st,id)
+
 // Only a direct p.close() or drop_val(p) proves a whole parameter empty.
 note_param_close(sc *SCtx, st *State, id uint) uses alloc mem:
  if sc.dl.in_ambig: return
- v=safety_field.param_root(sc,st,id)
+ v=_param(sc,st,id)
  if v!=NO && (st.flags[v]&FL_CLOSED)!=0:
   pid=intern_cpath(sc,"")
   st.cpaths.push(CPath{vid=v pid=pid})
 
 restore_param(sc *SCtx, st *State, id uint) bool:
- v=safety_field.param_root(sc,st,id)
+ v=_param(sc,st,id)
  if v==NO || (st.flags[v]&(FL_CLOSED|FL_MOVED|FL_RD))!=FL_CLOSED: return false
  if (v<st.inv_own.len && st.inv_own[v].own!=NO) || state_is_path_deferred(sc,st,v,""): return false
  for i..st.cpaths.len:
@@ -144,10 +149,33 @@ restore_param(sc *SCtx, st *State, id uint) bool:
    state_revive_path(sc,st,v,""); return true
  false
 
-_unknown(sc *SCtx, sid, target uint) uses alloc mem io:
+// Only recommend a drop where the checker can track the exact replacement.
+// Taking the address of a packed field can itself require a new effect.
+_unknown(sc *SCtx, st *State, sid, target uint) uses alloc mem io:
  if sc.in_trust: return
- s=sc.sm.ctx.stmts[sid]
- emit_e123(sc,target,s.file,s.line,s.col,"owning replacement requires a definitely live destination (close first with '.close()' or 'drop_val(p)', or mutate in place)")
+ sm=sc.sm; ctx=sm.ctx; s=ctx.stmts[sid]; e=ctx.exprs[target]; info=sm.einfo[target]
+ v=NO
+ if e.kind==EK_DEREF || (e.kind==EK_FIELD && info.rk==RK_FIELD && !sm.structs[info.r1].is_packed):
+  v=_param(sc,st,e.a)
+ elif e.kind==EK_IDENT && info.rk==RK_SELF_FIELD && !sm.structs[info.r1].is_packed:
+  v=sc.self_vid
+ msg=str.buf_from("cannot drop the old value automatically (")
+ vp=safety_borrow.extract_var_path(sc,target)
+ root=if vp.ok: vp.vid else: v
+ if root!=NO && state_is_path_deferred(sc,st,root,vp.path):
+  msg.push("cleanup is deferred, mutate in place)")
+ elif root!=NO && state_is_path_closed(sc,st,root,vp.path):
+  msg.push("make cleanup consistent on every path before assigning)")
+ elif v==NO: msg.push("mutate in place or assign directly to the owner)")
+ else:
+  msg.push("prepare the replacement, then call 'drop_val(")
+  if e.kind==EK_DEREF: msg.push(lname(sc,v))
+  else:
+   msg.push("&")
+   if e.kind==EK_FIELD { msg.push(lname(sc,v)); msg.push(".") }
+   msg.push(e.s)
+  msg.push(")' before assigning)")
+ emit_e123(sc,target,s.file,s.line,s.col,ctx.sp.take(&msg))
 
 note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) uses alloc mem io:
  sm=sc.sm; ei=sm.einfo[target]; v=_root(sc,target)
@@ -167,34 +195,38 @@ note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) u
    vp=safety_borrow.extract_var_path(sc,target)
    if vp.ok && vp.path.len>0:
     for p in st.cpaths { if p.vid==vp.vid && !p.maybe && sc.cp_strs[p.pid]==vp.path: return }
-  return _unknown(sc,sid,target)
+  return _unknown(sc,st,sid,target)
  eligible=!captured && sc.dl.elig[v]!=0
  raw=eligible && sc.dl.loc_info[v].no_init
  if raw:
-  i=find_first(st,v); if i==NO: return _unknown(sc,sid,target)
+  i=find_first(st,v); if i==NO: return _unknown(sc,st,sid,target)
   mask=if named==v && ei.r2<64: 1<<ei.r2 else: member_mask(sm,target)
   if (st.first[i].seen&mask)==0:
    st.first[i].seen|=mask
    if mask!=NO || (sm.ctx.exprs[target].kind==EK_DEREF && ei.ty==sc.dl.loc_info[v].ty): st.first[i].full|=mask
    arm_first(sc,st,sid,v)
    return
-  if (st.first[i].full&mask)!=mask: return _unknown(sc,sid,target)
+  if (st.first[i].full&mask)!=mask:
+   if !sc.in_trust:
+    s=sm.ctx.stmts[sid]
+    emit_e123(sc,target,s.file,s.line,s.col,"this slot may be uninitialized (initialize it on every path before replacing it)")
+   return
  direct=eligible && !raw && (named==v || (ei.rk==RK_FIELD && ei.r3==0 && sm.einfo[sm.ctx.exprs[target].a].rk==RK_LOCAL))
  if !direct:
   if sm.ty_size(ei.ty)==0:
    s=sm.ctx.stmts[sid]
    emit_e123(sc,target,s.file,s.line,s.col,"cannot replace zero-sized owning storage through an address")
    return
-  if reinit: return _unknown(sc,sid,target)
+  if reinit: return _unknown(sc,st,sid,target)
   if captured:
-   if v<st.inv_own.len && st.inv_own[v].own!=NO: return _unknown(sc,sid,target)
+   if v<st.inv_own.len && st.inv_own[v].own!=NO: return _unknown(sc,st,sid,target)
    if (st.flags[v]&(FL_MOVED|FL_RAII))!=0 || state_is_path_closed(sc,st,v,"") || state_is_path_deferred(sc,st,v,""):
-    return _unknown(sc,sid,target)
-  elif (st.flags[v]&FL_RAII)==0 && (!eligible || (st.live[v]!=LV_LIVE && !pending_close(sc,st,v))): return _unknown(sc,sid,target)
+    return _unknown(sc,st,sid,target)
+  elif (st.flags[v]&FL_RAII)==0 && (!eligible || (st.live[v]!=LV_LIVE && !pending_close(sc,st,v))): return _unknown(sc,st,sid,target)
   for j..st.cpaths.len:
    if st.cpaths[j].vid!=v: continue
    vp=safety_borrow.extract_var_path(sc,target)
-   if !vp.ok || vp.vid!=v || vp.path.len==0 || state_is_path_closed(sc,st,v,vp.path): return _unknown(sc,sid,target)
+   if !vp.ok || vp.vid!=v || vp.path.len==0 || state_is_path_closed(sc,st,v,vp.path): return _unknown(sc,st,sid,target)
    break
  lv=if reinit: closed_bits(sc,st,v,rep_member(sm,target).name) else: LV_LIVE
  s=sm.ctx.stmts[sid]

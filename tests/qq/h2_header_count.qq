@@ -1,0 +1,24 @@
+import std/h2
+import std/hpack
+import std/net
+import std/str
+
+_response_fields(n uint) bool!net|badh2|limit uses io net alloc:
+ cfg=h2.default_config();cfg.clear_settings();cfg.add_setting(h2.SET_MAX_HDR_LIST,16384)
+ ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?
+ srv=ln.accept()?
+ h2.write_frame(&srv,h2.FT_SETTINGS,0,0,"")?
+ block=str.buf_with_cap(16+n*5)
+ hpack.enc_header(&block,":status","200",false)
+ for _..n: hpack.enc_header(&block,"x","y",false)
+ h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,block.as_str())?
+ rq=h2.request("GET","example.test","http","/")
+ _=cli.send_timeout(&cfg,&rq,0,3000)?
+ true
+
+test "HTTP/2 field count follows header-list size instead of a fixed cap":
+ assert(_response_fields(256)?)
+ rejected=false
+ _=_response_fields(513) !badh2: {rejected=true;false} !limit: {rejected=true;false}
+ assert(rejected)

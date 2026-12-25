@@ -356,13 +356,15 @@ impl Checker<'_> {
             self.check_chan_send(tt, span, sc);
             let vid = match sc.lookup(n) {
                 Some(v) => {
-                    if st.raii.contains(&v) || st.deferred.contains(&v) {
-                        self.emit_e123(sc, target, span, format!("cannot reassign '{n}' while managed by 'use'/'defer'"));
+                    if st.raii.contains(&v) || st.deferred.contains(&v) { self.emit_e123(sc, target, span, format!("cannot reassign '{n}' while managed by 'use'/'defer'")); }
+                    let owning = sum.is_owning_ty(&self.types, tt);
+                    if owning && (own.0.contains(&v) || own.1.contains(&v) || self.self_intra_rebind(arena, v, value, sum, sc, st)) {
+                        self.emit_e130(sc, target.0, span, "replacement value borrows from the record being updated".into(), None, None);
                     }
                     let range = self.replace_slice(arena, sc, st, v, tt, value);
                     self.drop_local(arena, sc, st, sum, v, Some(Binding::Local(sid, 0)));
                     self.invalidate_owner(sc, st, v, Some(v), target.0 | (1 << 30), span);
-                    if !sc.in_trust && sum.is_owning_ty(&self.types, tt) { self.invalidate_arena_owner(st, v, Some(v), Some(span)); }
+                    if !sc.in_trust && owning { self.invalidate_arena_owner(st, v, Some(v), Some(span)); }
                     if let Some(r) = range { sc.remember_split(st, v, sc.splits.depth_of(v), r); }
                     v
                 }

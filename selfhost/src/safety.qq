@@ -396,9 +396,15 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte) bool uses alloc mem io:
   sc.in_trust = prev; return r
  false
 
+pkg self_intra(sc *SCtx, vid, val uint, st *State) bool uses alloc:
+ if st.intra_e.len == 0 && st.intra_l.len == 0: return false
+ en = st.intra_e.len; ivn = st.intra_i.len; ln = st.intra_l.len
+ safety_intra.record_local(sc, NO, val, st)
+ hit = false; for i in ln..st.intra_l.len { if st.intra_l[i].own == vid { hit = true; break } }
+ st.intra_e.truncate(en); st.intra_i.truncate(ivn); st.intra_l.truncate(ln); hit
+pkg self_edge(st const *State, vid uint) bool { for e in st.borrows { if e.src == vid && e.own == vid: return true }; for e in st.arena { if e.src == vid && e.own == vid: return true }; false }
 // Implicit array views borrow their source just like an explicit a[..].
-array_view(sm *tys.Sema,src,dst uint) bool:
- src!=NO && sm.tys[src].kind==tys.K_ARRAY && dst!=NO && sm.is_slice_like(sm.unwrap_opts(dst))
+array_view(sm *tys.Sema,src,dst uint) bool: src!=NO && sm.tys[src].kind==tys.K_ARRAY && dst!=NO && sm.is_slice_like(sm.unwrap_opts(dst))
 _safety_assign(sc *SCtx, sid uint, st *State) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; s0 = &ctx.stmts[sid]; sa = s0.a; sb = s0.b; sc_ = s0.c; fi = s0.file; ln = s0.line; col = s0.col
  im=sc.idx_own.len; tek=ctx.exprs[sa].kind; vk=ctx.exprs[sc_].kind
@@ -422,21 +428,21 @@ _safety_assign(sc *SCtx, sid uint, st *State) uses alloc mem io:
  if is_disc: return
  if is_store: vesc = safety_projection.stored_escape(sc, sc_, tt, vesc, st)
  if is_set && is_loc:
-  vid = sm.einfo[sa].r1
+  vid = sm.einfo[sa].r1; own_rebind = !sm.sinfo[sid].is_new && sc.sum.is_owning_ty(sm, tt); intra_self = false
   if !sc.skip_send: check_chan_send(sc, tt, fi, ln, col)
   if sm.sinfo[sid].is_new { note_local(sc,vid); sc.splits.register(vid,sc.splits.depth); drop_field.bind_addr(sc,st,vid,sc_) }
   else:
-   if vid < st.flags.len && (st.flags[vid] & FL_RD) != 0:
-    emit_e123(sc, sa, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", ctx.exprs[sa].s, "' while managed by 'use'/'defer'") })
-   part=safety_split.replace_slice(sc,st,vid,tt,sc_)
-   drop_live.note_replace(sc, sid, 0, vid, st)
+   if vid < st.flags.len && (st.flags[vid] & FL_RD) != 0: emit_e123(sc, sa, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", ctx.exprs[sa].s, "' while managed by 'use'/'defer'") })
+   if own_rebind: intra_self = self_intra(sc, vid, sc_, st)
+   part=safety_split.replace_slice(sc,st,vid,tt,sc_); drop_live.note_replace(sc, sid, 0, vid, st)
    invalidate_owner(sc, st, vid, vid, sa | (1 << 30), fi, ln, col)
-   if !sc.in_trust && st.arena.len > 0 && sc.sum.is_owning_ty(sm, tt): invalidate_arena_owner(st, vid, fi, ln, col, vid)
+   if !sc.in_trust && st.arena.len > 0 && own_rebind: invalidate_arena_owner(st, vid, fi, ln, col, vid)
    if x=part: sc.splits.remember(st,vid,x)
   if sc.warn_leaks: track_owned_local(sc, vid, ctx.exprs[sa].s, tt, fi, ln, col)
   if !view && !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
    nf = st.flags[vid] & (~FL_FLOW); if vesc { nf = nf | FL_ALIAS }; st.flags[vid] = nf
   else { state_bind_expr(sc, st, vid, vesc, pa, sc_, view); bind_globals(sc, vid, sc_, st) }
+  if own_rebind && (intra_self || self_edge(st, vid)): emit_e130(sc, sa, fi, ln, col, "replacement value borrows from the record being updated", SourceLoc{})
   if moved.len>0: st.borrows.extend_slice(moved[..])
   safety_index.note_const_view(sc, vid, tt)
   if sm.sinfo[sid].is_new: drop_live.reg_elig(sc, st, vid, tt, fi, ln, col, false, false)

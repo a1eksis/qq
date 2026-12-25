@@ -280,6 +280,12 @@ impl Checker<'_> {
         inner_ty
     }
 
+    pub(super) fn self_intra_rebind(&self, arena: &Arena, v: super::safety_state::VarId, value: ExprId, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut super::safety_state::State) -> bool {
+        if st.intra.is_empty() { return false; }
+        self.intra_record_local(arena, u32::MAX, value, sum, sc, st);
+        st.intra.remove(&u32::MAX).is_some_and(|ib| ib.locals.iter().any(|l| l.own == v))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, shadow: bool, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State) {
         let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
@@ -314,17 +320,17 @@ impl Checker<'_> {
                 continue;
             }
             let f_esc = ft != NO_TY && super::safety_util::is_escape_ty(&self.types, ft, &mut Vec::new());
-            let vid = if !shadow && let Some(vid) = sc.lookup(nm) {
+            let (vid, is_rebind) = if !shadow && let Some(vid) = sc.lookup(nm) {
                 if st.raii.contains(&vid) || st.deferred.contains(&vid) {
                     self.emit_e123(sc, value, span, format!("cannot reassign '{nm}' while managed by 'use'/'defer'"));
                 }
                 self.drop_local(arena, sc, st, sum, vid, Some(key));
-                replaced.push((vid,ft));
-                vid
+                replaced.push((vid, ft));
+                (vid, true)
             } else {
                 let vid = sc.def_var(((1 << 31) | i as u32, sid.0), nm);
                 self.track_local(sc, st, sum, key, vid, ft, span, true);
-                vid
+                (vid, false)
             };
             if ft != NO_TY { self.check_chan_send(ft, span, sc); }
             let src = fields.map_or(value, |items| items[i].value);
@@ -332,6 +338,11 @@ impl Checker<'_> {
                 else if let Some(owners) = frozen.get_mut(i) { std::mem::take(owners) }
                 else if let Some(owners) = &shared { owners.clone() }
                 else { self.expr_owners(arena, src, sum, sc, st) };
+            if is_rebind && ft != NO_TY && sum.is_owning_ty(&self.types, ft)
+                && (owners.0.contains(&vid) || owners.1.contains(&vid) || self.self_intra_rebind(arena, vid, src, sum, sc, st))
+            {
+                self.emit_e130(sc, src.0, span, "replacement value borrows from the record being updated".into(), None, None);
+            }
             st.bind(vid, esc && f_esc, pa && f_esc, owners);
             if f_esc {
                 if rebind_literal {

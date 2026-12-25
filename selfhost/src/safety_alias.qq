@@ -473,22 +473,21 @@ unpack(sc *SCtx,sid uint,st *State) uses alloc mem io:
   if lid==NO:
    drop_live.note_unpack_ignore(sc,st,if literal: ctx.lfields[rhs.b+i].val else: val,sid,i,ft,fi,ln,col)
    continue
-  nm=ctx.strs[stmt.a+i]; fresh=sm.unpack_new(si,i)
+  nm=ctx.strs[stmt.a+i]; fresh=sm.unpack_new(si,i); own_rebind=!fresh && sc.sum.is_owning_ty(sm,ft)
   if !sc.skip_send: safety_borrow.check_chan_send(sc,ft,fi,ln,col)
-  if fresh:
-   safety.note_local(sc,lid)
-   if lid<st.flags.len: st.flags[lid]&=~FL_RD
-  elif lid<st.flags.len && (st.flags[lid]&FL_RD)!=0:
-   emit_e123(sc,val,fi,ln,col,trust { pool.join3(&ctx.sp,"cannot reassign '",nm,"' while managed by 'use'/'defer'") })
-  if !fresh: drop_live.note_replace(sc,sid,i,lid,st)
+  if fresh { safety.note_local(sc,lid); if lid<st.flags.len: st.flags[lid]&=~FL_RD }
+  else:
+   if lid<st.flags.len && (st.flags[lid]&FL_RD)!=0: emit_e123(sc,val,fi,ln,col,trust { pool.join3(&ctx.sp,"cannot reassign '",nm,"' while managed by 'use'/'defer'") })
+   drop_live.note_replace(sc,sid,i,lid,st)
   if sc.warn_leaks: safety_view.track_owned_local(sc,lid,nm,ft,fi,ln,col)
+  src=if literal: ctx.lfields[rhs.b+i].val else: val; intra_self=own_rebind && safety.self_intra(sc,lid,src,st)
   if !safety_util.is_escape_ty0(sm,ft): state_bind_expr(sc,st,lid,false,false,NO)
   else:
-   src=if literal: ctx.lfields[rhs.b+i].val else: val
    if frozen.len>0: state_bind_ref(st,lid,esc,pa,&frozen[i])
    elif literal: state_bind_expr(sc,st,lid,esc,pa,src)
    else { state_bind_ref(st,lid,esc,pa,&shared); safety_field_return.bind_edges(sc,st,lid,src,&shared) }
    safety_index.note_const_view(sc,lid,ft); bind_globals(sc,lid,src,st)
+  if own_rebind && (intra_self || safety.self_edge(st,lid)): emit_e130(sc,src,fi,ln,col,"replacement value borrows from the record being updated",SourceLoc{})
   if fresh: drop_live.reg_elig(sc,st,lid,ft,fi,ln,col,false,false)
  // A later binding can itself borrow the old destination.
  if rebind:

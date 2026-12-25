@@ -213,15 +213,17 @@ DynTable._set_max(m uint,pending bool) bool uses alloc:
  max_size=m; _evict(m,pending); true
 
 /// Copies a header into the table, clearing the table if the entry alone exceeds the limit.
-DynTable.add(name,val str) uses alloc: _add(name,val,false)
-DynTable._add(name,val str,pending bool) uses alloc:
- if name.len>_U64_MAX-32||val.len>_U64_MAX-32-name.len { _evict(0,pending); return }
- es=name.len+val.len+32
- if es>max_size { _evict(0,pending); return }
+DynTable.add(name,val str) uses alloc:
+ if _insert(name.len,val.len,false) { pool.push(name); pool.push(val) }
+
+// Reserve metadata first. The caller appends the field bytes on success.
+DynTable._insert(nl,vl uint,pending bool) bool uses alloc:
+ if nl>_U64_MAX-32||vl>_U64_MAX-32-nl { _evict(0,pending); return false }
+ es=nl+vl+32
+ if es>max_size { _evict(0,pending); return false }
  _evict(max_size-es,pending)
- no=pool.len; pool.push(name); vo=pool.len; pool.push(val)
- entries.push(Hdr{noff=no nlen=name.len voff=vo vlen=val.len})
- size+=es
+ entries.push(Hdr{pool.len nl pool.len+nl vl})
+ size+=es; true
 
 /// Returns offsets into the current pool, counting from 1 for the newest entry.
 DynTable.get(di uint) ?Hdr: entries[_index(di)?]
@@ -355,7 +357,8 @@ _dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Bu
     staged=DynTable{head=original.head size=original.size max_size=original.max_size hard_max=original.hard_max}
     staged.entries.extend_slice(original.entries[..]); staged.pool.push(original.pool.as_str())
     dt=&staged; copied=true
-   ps=out.as_str(); dt._add(ps[no..vo],ps[vo..out.len],!copied&&pos<data.len)
+   // The name and value already occupy one span in the decoded output.
+   if dt._insert(nl,h.vlen,!copied&&pos<data.len): dt.pool.push(out.as_str()[no..])
   hdrs.push(h); cnt++
  if copied { original.close(); *original=staged }
  true

@@ -200,3 +200,12 @@ test "Initial stream receive window applies before its SETTINGS ACK":
  get=h2.request("GET","one.test","http","/"); rejected=false
  _=cli.send(&cfg,&get,8) !badh2 { rejected=true; h2.H2Resp{} } !_: h2.H2Resp{}
  assert(rejected&&cli.dead)
+
+test "Repeated peer SETTINGS apply the final value in order":
+ cfg=h2.default_config(); dl=net.deadline_after(2000)?
+ settings="\x00\x06\x00\x00\x00\x00\x00\x06\x00\x00\x00\xad"
+ cli,srv=_capacity_pair(&cfg,settings,dl)?
+ big=h2.request("GET","one.test","http","/"); big.header("x","y")
+ rejected=false
+ _=cli.send_timeout(&cfg,&big,0,net.deadline_remaining(dl)) !limit { rejected=true; h2.H2Resp{} }
+ assert(rejected&&!cli.dead&&cli.next_sid==3)

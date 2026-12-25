@@ -47,12 +47,21 @@ _win_dos_root(p str,i uint) bool:
    if str.eq_ignore_ascii(d,"Device"):
     dev,ni3=_seg_next(p,i); i=ni3
     if dev.len==0: return true
-    if str.eq_ignore_ascii(dev,"LanmanRedirector")||str.eq_ignore_ascii(dev,"Mup"): return _at_root(p,i,2)
+    if str.eq_ignore_ascii(dev,"LanmanRedirector"):
+     connection,after_connection=_seg_next(p,i)
+     if _win_lanman_connection(connection): i=after_connection
+     return _at_root(p,i,2)
+    if str.eq_ignore_ascii(dev,"Mup"): return _at_root(p,i,2)
     return _at_root(p,i,0)
    if str.eq_ignore_ascii(d,"DosDevices")||str.eq_ignore_ascii(d,"GLOBAL??")||str.eq_ignore_ascii(d,"??"): continue
    return _at_root(p,i,0)
   return _at_root(p,i,0)
  true
+
+_win_lanman_connection(seg str) bool:
+ if seg.len<3||seg[0]!=';': return false
+ c=seg[1]|32
+ c>='a'&&c<='z'&&seg[2]==':'
 
 _win_ns_root(p str) bool:
  if p.len<2||!_sep(p[0],true)||!_sep(p[1],true): return false
@@ -340,6 +349,8 @@ test "recursive removal rejects extended UNC roots":
   "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\", "\\\\?\\GLOBALROOT\\DosDevices\\C:\\",
   "\\\\?\\GLOBALROOT\\GLOBAL??\\C:\\", "\\\\?\\GLOBALROOT\\??\\UNC\\server\\share",
   "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\server\\share",
+  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\;X:0000000000000000\\server\\share",
+  "//?/globalroot/device/lanmanredirector/;x:0000000000000000/server/share",
   "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\",
   "\\\\?\\GLOBALROOT\\DosDevices\\GLOBALROOT\\Device\\HarddiskVolume1"
  ]:
@@ -350,7 +361,8 @@ test "recursive removal rejects extended UNC roots":
   "\\\\?\\GLOBAL\\C:\\dir", "\\\\?\\GLOBAL\\UNC\\server\\share\\sub",
   "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\dir",
   "\\\\?\\GLOBALROOT\\DosDevices\\C:\\dir", "\\\\?\\GLOBALROOT\\GLOBAL??\\C:\\dir",
-  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\server\\share\\sub"
+  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\server\\share\\sub",
+  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\;X:0000000000000000\\server\\share\\sub"
  ]:
   assert((removal_target(child,true)??"")==child)
  assert((removal_target("//?/unc/server/share",false)??"")=="//?/unc/server/share")

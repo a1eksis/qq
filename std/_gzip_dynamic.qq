@@ -218,6 +218,8 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
   inv=size^0xffff; out.push_byte(inv as byte); out.push_byte((inv>>8) as byte)
   out.push(s[start..])
   return (bb,bn)
+ // Batch emitted payload bytes to avoid one buffer call per output byte.
+ wbuf byte[4096]; wp=0
  // At most 15+5+15+13 bits per match and seven pending bits fit in one uint.
  for raw_t in tokens[..used_tokens]:
   t=raw_t as uint; ls=t&511
@@ -228,7 +230,10 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
    ds=(t>>14)&31; bb|=dc[ds]<<bn; bn+=dl[ds] as uint
    bb|=(t>>19)<<bn
    if ds>=4: bn+=(ds>>1)-1
-  while bn>=8: { out.push_byte(bb as byte); bb>>=8; bn-=8 }
+  while bn>=8:
+   wbuf[wp]=bb as byte; wp++; bb>>=8; bn-=8
+   if wp==wbuf.len: { out.push(wbuf[..] as str); wp=0 }
+ if wp>0: out.push(wbuf[..wp] as str)
  _put(out,&bb,&bn,lc[256],ll[256] as uint)
  if bfinal!=0: _finish(out,bb,bn)
  (bb,bn)

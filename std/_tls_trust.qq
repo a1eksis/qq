@@ -309,7 +309,7 @@ test "ECDSA P-256 SHA-384 certificate path validates":
   else: assert(false)
  else: assert(false)
 
-test "ECDSA example.com chain with P-384 issuers validates":
+_example_chain(change_signature bool) bool!bad_hex uses alloc io panic:
  h0=str.buf_new()
  h0.push("308203e83082038ea003020102021077288510df7e2b1d5b1ebc349a11db61300a06082a8648ce3d0403023051310b300906035504061302555331183016060355040a0c0f53534c20436f72706f7261")
  h0.push("74696f6e3128302606035504030c1f436c6f7564666c61726520544c532049737375696e67204543432043412033301e170d3236313132343233343833345a170d3237303232323233353330385a3016")
@@ -373,9 +373,17 @@ test "ECDSA example.com chain with P-384 issuers validates":
  testing.ok(c0.der.len>0&&c1.der.len>0&&c2.der.len>0&&c3.der.len>0,"captured example.com chain certificates parse")
  chain _tls_x509.Certificate[4]=[c0,c1,c2,c3]
  pem=_test_bundle(d3.as_str())
- testing.ok(verify_server_chain(chain[..],"example.com",c0.not_before+1,pem.as_str()),"example.com chain validates through P-384 ECDSA intermediates")
- bad=c1;bad_sig=str.buf_new();bad_sig.push(c1.signature);bad_sig[0]^=1;bad.signature=bad_sig.as_str();chain[1]=bad
- assert(!verify_server_chain(chain[..],"example.com",c0.not_before+1,pem.as_str()))
+ sig=str.buf_from(c1.signature)
+ if change_signature:
+  sig[sig.len-1]^=1
+  chain[1].signature=sig.as_str()
+ verify_server_chain(chain[..],"example.com",c0.not_before+1,pem.as_str())
+
+test "ECDSA example.com chain with P-384 issuers validates":
+ assert(_example_chain(false)?)
+
+test "a changed P-384 issuer signature invalidates the example.com chain":
+ assert(!_example_chain(true)?)
 
 test "X.501 name equivalence validates an OpenSSL-signed chain":
  leaf_hex=str.buf_new()

@@ -1,0 +1,235 @@
+/// ECDSA verification for P-256 and P-384. All scalar inputs here are public.
+/// Field elements use little-endian 64-bit limbs and Montgomery products.
+
+import std/_tls_der
+
+const _OID_EC="\x2a\x86\x48\xce\x3d\x02\x01"
+
+struct U256: limb uint[4]
+struct U384: limb uint[6]
+
+pkg struct Mod<T>:
+ modulus,r2,one T
+ inv uint
+
+struct _Point<T>: x,y,z T
+
+pkg from_be<T>(s str) ?T:
+ out T
+ if s.len!=out.limb.len*8: return none
+ for i..s.len:
+  j=s.len-1-i; out.limb[j>>3]|=(s[i] as uint)<<((j&7)<<3)
+ out
+
+_ge<T>(a,b T) bool:
+ i=a.limb.len
+ while i>0:
+  i--
+  if a.limb[i]!=b.limb[i]: return a.limb[i]>b.limb[i]
+ true
+
+_zero<T>(a T) bool:
+ for v in a.limb: if v!=0: return false
+ true
+
+// Returns the low limbs and the carry or borrow.
+_sum<T>(a,b T) (T,uint):
+ out T; carry=0
+ for i..a.limb.len:
+  x=a.limb[i]; y=x+b.limb[i]; z=y+carry
+  out.limb[i]=z; carry=((y<x||z<y) as uint)
+ (out,carry)
+
+_diff<T>(a,b T) (T,uint):
+ out T; borrow=0
+ for i..a.limb.len:
+  x=a.limb[i]; y=x-b.limb[i]; z=y-borrow
+  out.limb[i]=z; borrow=((y>x||z>y) as uint)
+ (out,borrow)
+
+_add<T>(a,b T,c const *Mod<T>) T:
+ d,carry=_sum(a,b)
+ if carry>0||_ge(d,c.modulus): return _diff(d,c.modulus).0
+ d
+
+_sub<T>(a,b T,c const *Mod<T>) T:
+ d,borrow=_diff(a,b)
+ if borrow>0: return _sum(d,c.modulus).0
+ d
+
+// Coarsely integrated operand scanning. Each pass adds one product row,
+// cancels the low word with a multiple of the modulus and drops that word.
+_mul<T>(a,b T,c const *Mod<T>) T:
+ t T; top=0; n=t.limb.len
+ for i..n:
+  carry=0; y=b.limb[i]
+  for j..n:
+   x=a.limb[j]; p=x*y; d=p+t.limb[j]; v=d+carry
+   carry=umulh(x,y)+((d<p) as uint)+((v<d) as uint)
+   t.limb[j]=v
+  hi=carry+top; top=(hi<carry) as uint
+  m=t.limb[0]*c.inv
+  carry=umulh(m,c.modulus.limb[0])+((t.limb[0]!=0) as uint)
+  for j in 1..n:
+   x=c.modulus.limb[j]; p=x*m; d=p+t.limb[j]; v=d+carry
+   carry=umulh(x,m)+((d<p) as uint)+((v<d) as uint)
+   t.limb[j-1]=v
+  t.limb[n-1]=hi+carry; top+=((t.limb[n-1]<hi) as uint)
+ if top>0||_ge(t,c.modulus): return _diff(t,c.modulus).0
+ t
+
+_to_mont<T>(a T,c const *Mod<T>) T: _mul(a,c.r2,c)
+
+_from_mont<T>(a T,c const *Mod<T>) T:
+ one T; one.limb[0]=1
+ _mul(a,one,c)
+
+pkg modulus<T>(m,r2 str,inv uint) Mod<T>:
+ c=Mod<T>{modulus=from_be<T>(m) ??T{} r2=from_be<T>(r2) ??T{} =inv}
+ one T; one.limb[0]=1
+ c.one=_to_mont(one,&c)
+ c
+
+_bit<T>(x T,i uint) bool: ((x.limb[i>>6]>>(i&63))&1)!=0
+
+_inverse<T>(x T,c const *Mod<T>) T:
+ two T; two.limb[0]=2
+ exp=_diff(c.modulus,two).0
+ acc=c.one; i=x.limb.len*64
+ while i>0:
+  i--; acc=_mul(acc,acc,c)
+  if _bit(exp,i): acc=_mul(acc,x,c)
+ acc
+
+_twice<T>(a T,c const *Mod<T>) T: _add(a,a,c)
+_triple<T>(a T,c const *Mod<T>) T: _add(_twice(a,c),a,c)
+_quad<T>(a T,c const *Mod<T>) T: _twice(_twice(a,c),c)
+
+pkg valid_point<T>(x,y T,c const *Mod<T>,b str) bool:
+ if _ge(x,c.modulus)||_ge(y,c.modulus): return false
+ u=_to_mont(x,c); v=_to_mont(y,c)
+ rhs=_sub(_mul(_mul(u,u,c),u,c),_triple(u,c),c)
+ _add(rhs,_to_mont(from_be<T>(b) ??T{},c),c)==_mul(v,v,c)
+
+_double<T>(p _Point<T>,c const *Mod<T>) _Point<T>:
+ if _zero(p.z): return p
+ delta=_mul(p.z,p.z,c); gamma=_mul(p.y,p.y,c)
+ beta=_quad(_mul(p.x,gamma,c),c)
+ alpha=_triple(_mul(_sub(p.x,delta,c),_add(p.x,delta,c),c),c)
+ x=_sub(_mul(alpha,alpha,c),_twice(beta,c),c)
+ y=_sub(_mul(alpha,_sub(beta,x,c),c),_twice(_quad(_mul(gamma,gamma,c),c),c),c)
+ z=_twice(_mul(p.y,p.z,c),c)
+ _Point<T>{=x =y =z}
+
+_add_affine<T>(p _Point<T>,x,y T,c const *Mod<T>) _Point<T>:
+ if _zero(p.z): return _Point<T>{=x =y z=c.one}
+ z2=_mul(p.z,p.z,c)
+ h=_sub(_mul(x,z2,c),p.x,c)
+ r=_sub(_mul(y,_mul(p.z,z2,c),c),p.y,c)
+ if _zero(h):
+  if _zero(r): return _double(p,c)
+  return _Point<T>{}
+ hh=_mul(h,h,c); hhh=_mul(h,hh,c); v=_mul(p.x,hh,c)
+ x3=_sub(_sub(_mul(r,r,c),hhh,c),_twice(v,c),c)
+ y3=_sub(_mul(r,_sub(v,x3,c),c),_mul(p.y,hhh,c),c)
+ _Point<T>{x=x3 y=y3 z=_mul(p.z,h,c)}
+
+// Compare X/Z² modulo the group order without computing a field inverse.
+// Both curves have n < p < 2n, so just r and r+n can represent this x coordinate.
+_matches<T>(p _Point<T>,r,n T,c const *Mod<T>) bool:
+ if _zero(p.z): return false
+ z2=_mul(p.z,p.z,c)
+ if p.x==_mul(_to_mont(r,c),z2,c): return true
+ other,carry=_sum(r,n)
+ carry==0&&!_ge(other,c.modulus)&&p.x==_mul(_to_mont(other,c),z2,c)
+
+// Signed binary expansion of a public scalar k. After dropping the low bit,
+// subtracting the bits of k from the bits of 3k gives digits in {-1,0,1}.
+struct _Digits<T>: k,triple,neg T, top uint
+
+_digits<T>(k,y T,c const *Mod<T>) _Digits<T>:
+ d,lo=_sum(k,k); t,hi=_sum(d,k)
+ _Digits<T>{=k triple=t top=lo+hi neg=_sub(T{},y,c)}
+
+_accumulate<T>(p _Point<T>,i uint,d const *_Digits<T>,x,y T,c const *Mod<T>) _Point<T>:
+ width=x.limb.len*64
+ if i>=width:
+  if ((d.top>>(i-width))&1)==0: return p
+  return _add_affine(p,x,y,c)
+ negative=_bit(d.k,i)
+ if negative==_bit(d.triple,i): return p
+ _add_affine(p,x,if negative: d.neg else: y,c)
+
+pkg verify<T>(qx,qy,z,r,s T,field,order const *Mod<T>,b,gx,gy str) bool:
+ if _zero(r)||_zero(s)||_ge(r,order.modulus)||_ge(s,order.modulus): return false
+ if !valid_point(qx,qy,field,b): return false
+ if _ge(z,order.modulus): z=_diff(z,order.modulus).0
+ w=_inverse(_to_mont(s,order),order)
+ // Multiplying by a normal residue also converts the inverse out of Montgomery form.
+ u1=_mul(z,w,order); u2=_mul(r,w,order)
+ ax=_to_mont(from_be<T>(gx) ??T{},field); ay=_to_mont(from_be<T>(gy) ??T{},field)
+ px=_to_mont(qx,field); py=_to_mont(qy,field)
+ a=_digits(u1,ay,field); q=_digits(u2,py,field)
+ acc _Point<T>; i=r.limb.len*64+2
+ while i>1:
+  i--; acc=_double(acc,field)
+  acc=_accumulate(acc,i,&a,ax,ay,field)
+  acc=_accumulate(acc,i,&q,px,py,field)
+ _matches(acc,r,order.modulus,field)
+
+pkg scalar<T>(s str,order T) ?T:
+ width=order.limb.len*8
+ if s.len==0||s.len>width+1||(s[0]&0x80)!=0: return none
+ start=0
+ if s[0]==0:
+  if s.len==1||s[1]<0x80: return none
+  start=1
+ n=s.len-start
+ if n>width||width>48: return none
+ tmp byte[48]
+ for i..n: tmp[width-n+i]=s[start+i]
+ x=from_be<T>(tmp[..width] as str)?
+ if _zero(x)||_ge(x,order): return none
+ x
+
+pkg signature<T>(sig str,order T) ?(T,T):
+ seq=_tls_der.read_tlv(sig,0,sig.len)?
+ if seq.tag!=0x30||seq.end!=sig.len: return none
+ rt=_tls_der.read_tlv(sig,seq.head,seq.end)?
+ st=_tls_der.read_tlv(sig,rt.end,seq.end)?
+ if rt.tag!=2||st.tag!=2||st.end!=seq.end: return none
+ r=scalar(sig[rt.head..rt.end],order)?
+ s=scalar(sig[st.head..st.end],order)?
+ (r,s)
+
+pkg point<T>(spki,curve_oid str) ?(T,T):
+ root=_tls_der.read_tlv(spki,0,spki.len)?
+ if root.tag!=0x30||root.end!=spki.len: return none
+ alg=_tls_der.read_tlv(spki,root.head,root.end)?
+ bits=_tls_der.read_tlv(spki,alg.end,root.end)?
+ if alg.tag!=0x30||bits.tag!=3||bits.end!=root.end||bits.end-bits.head!=2+2*T.size: return none
+ if spki[bits.head]!=0||spki[bits.head+1]!=4: return none
+ oid=_tls_der.read_tlv(spki,alg.head,alg.end)?
+ curve=_tls_der.read_tlv(spki,oid.end,alg.end)?
+ if !_tls_der.valid_oid(spki,oid)||spki[oid.head..oid.end]!=_OID_EC: return none
+ if !_tls_der.valid_oid(spki,curve)||spki[curve.head..curve.end]!=curve_oid||curve.end!=alg.end: return none
+ middle=bits.head+2+T.size
+ x=from_be<T>(spki[bits.head+2..middle])?
+ y=from_be<T>(spki[middle..bits.end])?
+ (x,y)
+
+pkg check_field<T>(c const *Mod<T>,gx,gy,b,order str) bool:
+ five T; five.limb[0]=5
+ seven T; seven.limb[0]=7
+ thirtyfive T; thirtyfive.limb[0]=35
+ if _from_mont(_mul(_to_mont(five,c),_to_mont(seven,c),c),c)!=thirtyfive: return false
+ x=from_be<T>(gx) else return false
+ y=from_be<T>(gy) else return false
+ one T; one.limb[0]=1
+ if !valid_point(x,y,c,b)||valid_point(x,_diff(y,one).0,c,b): return false
+ // Exercise carry past the high limb and the second possible x coordinate.
+ last=_diff(c.modulus,one).0
+ if _mul(_to_mont(last,c),last,c)!=one||_add(last,last,c)!=_diff(last,one).0: return false
+ n=from_be<T>(order) else return false
+ p=_Point<T>{x=_to_mont(_sum(n,one).0,c) z=c.one}
+ _matches(p,one,n,c)&&!_matches(p,five,n,c)&&!_matches(p,last,n,c)

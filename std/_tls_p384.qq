@@ -1,10 +1,8 @@
-/// Public-data P-384 arithmetic and ECDSA-SHA384 certificate signature verification.
-/// Field and scalar operations use 32-bit-limb Montgomery multiplication.
+/// P-384 parameters for public ECDSA verification.
 
-import std/sha512; import std/_tls_der; import std/testing
+import std/_tls_ec as ec
+import std/sha512
 
-const _MASK=0xffff_ffff
-const _BASE=0x1_0000_0000
 const _P="\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff"
 const _P_R2="\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\xff\xff\xff\xfe\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\xff\xff\xff\xfe\x00\x00\x00\x01"
 const _N="\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xc7\x63\x4d\x81\xf4\x37\x2d\xdf\x58\x1a\x0d\xb2\x48\xb0\xa7\x7a\xec\xec\x19\x6a\xcc\xc5\x29\x73"
@@ -12,231 +10,34 @@ const _N_R2="\x0c\x84\xee\x01\x2b\x39\xbf\x21\x3f\xb0\x5b\x7a\x28\x26\x68\x95\xd
 const _B="\xb3\x31\x2f\xa7\xe2\x3e\xe7\xe4\x98\x8e\x05\x6b\xe3\xf8\x2d\x19\x18\x1d\x9c\x6e\xfe\x81\x41\x12\x03\x14\x08\x8f\x50\x13\x87\x5a\xc6\x56\x39\x8d\x8a\x2e\xd1\x9d\x2a\x85\xc8\xed\xd3\xec\x2a\xef"
 const _GX="\xaa\x87\xca\x22\xbe\x8b\x05\x37\x8e\xb1\xc7\x1e\xf3\x20\xad\x74\x6e\x1d\x3b\x62\x8b\xa7\x9b\x98\x59\xf7\x41\xe0\x82\x54\x2a\x38\x55\x02\xf2\x5d\xbf\x55\x29\x6c\x3a\x54\x5e\x38\x72\x76\x0a\xb7"
 const _GY="\x36\x17\xde\x4a\x96\x26\x2c\x6f\x5d\x9e\x98\xbf\x92\x92\xdc\x29\xf8\xf4\x1d\xbd\x28\x9a\x14\x7c\xe9\xda\x31\x13\xb5\xf0\xb8\xc0\x0a\x60\xb1\xce\x1d\x7e\x81\x9d\x7a\x43\x1d\x7c\x90\xea\x0e\x5f"
-const _OID_EC="\x2a\x86\x48\xce\x3d\x02\x01"
-const _OID_P384="\x2b\x81\x04\x00\x22"
+const _CURVE="\x2b\x81\x04\x00\x22"
 
-/// A canonical unsigned integer with the least-significant 32-bit limb first.
-struct U384: limb uint[12]
+_field() ec.Mod<ec.U384>: ec.modulus<ec.U384>(_P,_P_R2,0x1_0000_0001)
+_order() ec.Mod<ec.U384>: ec.modulus<ec.U384>(_N,_N_R2,0x6ed4_6089_e88f_dc45)
 
-struct _ModCtx:
- modulus U384
- r2 U384
- one_mont U384
- inv_exp U384
- n0inv uint
+from_be48(s str) ?ec.U384: ec.from_be<ec.U384>(s)
 
-struct _Point:
- x U384
- y U384
- z U384
+valid_point(x,y ec.U384) bool:
+ c=_field()
+ ec.valid_point(x,y,&c,_B)
 
-_from_be(s str) ?U384:
- if s.len!=48: return none
- out U384
- for i..48:
-  rev=47-i;li=rev>>2;shift=(rev&3)<<3
-  out.limb[li]|=(s[i] as uint)<<shift
- out
+_point(spki str) ?(ec.U384,ec.U384): ec.point<ec.U384>(spki,_CURVE)
+_signature(sig str) ?(ec.U384,ec.U384): ec.signature(sig,from_be48(_N)?)
 
-/// Parses exactly 48 big-endian bytes as an unsigned integer.
-from_be48(s str) ?U384: _from_be(s)
-
-_ge(a,b U384) bool:
- i=12
- while i>0:
-  i-=1
-  if a.limb[i]!=b.limb[i]: return a.limb[i]>b.limb[i]
- true
-
-_zero(a U384) bool:
- for i..12: if a.limb[i]!=0: return false
- true
-
-_sub_raw(a,b U384) U384:
- out U384;borrow=0
- for i..12:
-  sub=b.limb[i]+borrow
-  if a.limb[i]>=sub {out.limb[i]=a.limb[i]-sub;borrow=0}
-  else {out.limb[i]=_BASE+a.limb[i]-sub;borrow=1}
- out
-
-_mont(a,b U384,c *_ModCtx) U384:
- t uint[13]
- for i..12:
-  carry=0
-  for j..12:
-   z=a.limb[j]*b.limb[i]+t[j]+carry
-   t[j]=z&_MASK;carry=z>>32
-  t[12]+=carry
-  m=(t[0]*c.n0inv)&_MASK
-  z=t[0]+m*c.modulus.limb[0];carry=z>>32
-  for j in 1..12:
-   z=t[j]+m*c.modulus.limb[j]+carry
-   t[j-1]=z&_MASK;carry=z>>32
-  z=t[12]+carry;t[11]=z&_MASK;t[12]=z>>32
- out U384
- for i..12: out.limb[i]=t[i]
- if t[12]>0||_ge(out,c.modulus): out=_sub_raw(out,c.modulus)
- out
-
-_add_mod(a,b U384,c *_ModCtx) U384:
- out U384;carry=0
- for i..12:
-  z=a.limb[i]+b.limb[i]+carry
-  out.limb[i]=z&_MASK;carry=z>>32
- if carry>0||_ge(out,c.modulus): out=_sub_raw(out,c.modulus)
- out
-
-_sub_mod(a,b U384,c *_ModCtx) U384:
- out U384;borrow=0
- for i..12:
-  sub=b.limb[i]+borrow
-  if a.limb[i]>=sub {out.limb[i]=a.limb[i]-sub;borrow=0}
-  else {out.limb[i]=_BASE+a.limb[i]-sub;borrow=1}
- if borrow>0:
-  carry=0
-  for i..12:
-   z=out.limb[i]+c.modulus.limb[i]+carry
-   out.limb[i]=z&_MASK;carry=z>>32
- out
-
-_ctx(modulus,r2 str,n0inv uint) _ModCtx:
- m=_from_be(modulus) ??U384{}
- r=_from_be(r2) ??U384{}
- c=_ModCtx{modulus=m r2=r n0inv=n0inv}
- one U384;one.limb[0]=1
- c.one_mont=_mont(one,c.r2,&c)
- c.inv_exp=_sub_raw(c.modulus,U384{limb=[2,0,0,0,0,0,0,0,0,0,0,0]})
- c
-
-_p_ctx() _ModCtx: _ctx(_P,_P_R2,1)
-_n_ctx() _ModCtx: _ctx(_N,_N_R2,0xe88f_dc45)
-_to_mont(a U384,c *_ModCtx) U384: _mont(a,c.r2,c)
-_from_mont(a U384,c *_ModCtx) U384:
- one U384;one.limb[0]=1
- _mont(a,one,c)
-_bit(a U384,i uint) bool: ((a.limb[i>>5]>>(i&31))&1)!=0
-
-_pow_mont(base,exp U384,c *_ModCtx) U384:
- acc=c.one_mont;i=384
- while i>0:
-  i-=1;acc=_mont(acc,acc,c)
-  if _bit(exp,i): acc=_mont(acc,base,c)
- acc
-
-_fadd(a,b U384,c *_ModCtx) U384: _add_mod(a,b,c)
-_fsub(a,b U384,c *_ModCtx) U384: _sub_mod(a,b,c)
-_fmul(a,b U384,c *_ModCtx) U384: _mont(a,b,c)
-_f2(a U384,c *_ModCtx) U384: _fadd(a,a,c)
-_f3(a U384,c *_ModCtx) U384: _fadd(a,_f2(a,c),c)
-_f4(a U384,c *_ModCtx) U384: _f2(_f2(a,c),c)
-_f8(a U384,c *_ModCtx) U384: _f2(_f4(a,c),c)
-
-/// Checks that an affine point lies on secp384r1.
-valid_point(x,y U384) bool:
- c=_p_ctx()
- if _ge(x,c.modulus)||_ge(y,c.modulus): return false
- xm=_to_mont(x,&c);ym=_to_mont(y,&c)
- lhs=_fmul(ym,ym,&c);x2=_fmul(xm,xm,&c);x3=_fmul(x2,xm,&c)
- three U384;three.limb[0]=3
- three_x=_fmul(xm,_to_mont(three,&c),&c)
- b=_to_mont(_from_be(_B) ??U384{},&c)
- _fadd(_fsub(x3,three_x,&c),b,&c)==lhs
-
-_double(p _Point,c *_ModCtx) _Point:
- if _zero(p.z): return p
- delta=_fmul(p.z,p.z,c);gamma=_fmul(p.y,p.y,c)
- beta=_fmul(p.x,gamma,c)
- alpha=_fmul(_f3(_fsub(p.x,delta,c),c),_fadd(p.x,delta,c),c)
- x3=_fsub(_fmul(alpha,alpha,c),_f8(beta,c),c)
- z3=_fsub(_fsub(_fmul(_fadd(p.y,p.z,c),_fadd(p.y,p.z,c),c),gamma,c),delta,c)
- y3=_fsub(_fmul(alpha,_fsub(_f4(beta,c),x3,c),c),_f8(_fmul(gamma,gamma,c),c),c)
- _Point{x=x3 y=y3 z=z3}
-
-_add_affine(p _Point,x,y U384,c *_ModCtx) _Point:
- if _zero(p.z): return _Point{x=x y=y z=c.one_mont}
- z2=_fmul(p.z,p.z,c);u2=_fmul(x,z2,c)
- s2=_fmul(y,_fmul(p.z,z2,c),c)
- h=_fsub(u2,p.x,c);r=_fsub(s2,p.y,c)
- if _zero(h):
-  if _zero(r): return _double(p,c)
-  return _Point{}
- hh=_fmul(h,h,c);ii=_f4(hh,c);jj=_fmul(h,ii,c)
- rr=_f2(r,c);v=_fmul(p.x,ii,c)
- x3=_fsub(_fsub(_fmul(rr,rr,c),jj,c),_f2(v,c),c)
- y3=_fsub(_fmul(rr,_fsub(v,x3,c),c),_f2(_fmul(p.y,jj,c),c),c)
- z3=_fsub(_fsub(_fmul(_fadd(p.z,h,c),_fadd(p.z,h,c),c),z2,c),hh,c)
- _Point{x=x3 y=y3 z=z3}
-
-_parse_scalar(s str) ?U384:
- if s.len==0||s.len>49||(s[0]&0x80)!=0: return none
- start=0
- if s[0]==0:
-  if s.len==1||s[1]<0x80: return none
-  start=1
- n=s.len-start
- if n>48: return none
- tmp byte[48];pad=48-n
- for i..n: tmp[pad+i]=s[start+i]
- x=_from_be(tmp[..] as str)?;ctx=_n_ctx()
- if _zero(x)||_ge(x,ctx.modulus): return none
- x
-
-_point(spki str) ?(U384,U384):
- root=_tls_der.read_tlv(spki,0,spki.len)?
- if root.tag!=0x30||root.end!=spki.len: return none
- alg=_tls_der.read_tlv(spki,root.head,root.end)?
- bits=_tls_der.read_tlv(spki,alg.end,root.end)?
- if alg.tag!=0x30||bits.tag!=3||bits.end!=root.end||bits.end-bits.head!=98||spki[bits.head]!=0||spki[bits.head+1]!=4: return none
- oid=_tls_der.read_tlv(spki,alg.head,alg.end)?
- curve=_tls_der.read_tlv(spki,oid.end,alg.end)?
- if !_tls_der.valid_oid(spki,oid)||spki[oid.head..oid.end]!=_OID_EC: return none
- if !_tls_der.valid_oid(spki,curve)||spki[curve.head..curve.end]!=_OID_P384||curve.end!=alg.end: return none
- x=_from_be(spki[bits.head+2..bits.head+50])?
- y=_from_be(spki[bits.head+50..bits.head+98])?
- if !valid_point(x,y): return none
- (x,y)
-
-_signature(sig str) ?(U384,U384):
- seq=_tls_der.read_tlv(sig,0,sig.len)?
- if seq.tag!=0x30||seq.end!=sig.len: return none
- rt=_tls_der.read_tlv(sig,seq.head,seq.end)?
- st=_tls_der.read_tlv(sig,rt.end,seq.end)?
- if rt.tag!=2||st.tag!=2||st.end!=seq.end: return none
- r=_parse_scalar(sig[rt.head..rt.end])?
- s=_parse_scalar(sig[st.head..st.end])?
- (r,s)
+verify_digest(qx,qy,digest,r,s ec.U384) bool:
+ field=_field(); order=_order()
+ ec.verify(qx,qy,digest,r,s,&field,&order,_B,_GX,_GY)
 
 /// Verifies ECDSA-SHA384 using a secp384r1 SubjectPublicKeyInfo.
-verify_sha384(spki,message,signature str) bool:
- if point=_point(spki):
-  if rs=_signature(signature):
-   digest byte[48];h=sha512.init384();h.update_str(message);h.finish384(digest[..]) !badlen: return false
-   z=_from_be(digest[..] as str) ??U384{}
-   nc=_n_ctx();if _ge(z,nc.modulus): z=_sub_raw(z,nc.modulus)
-   zm=_to_mont(z,&nc);sm=_to_mont(rs.1,&nc)
-   w=_pow_mont(sm,nc.inv_exp,&nc)
-   u1=_from_mont(_mont(zm,w,&nc),&nc)
-   u2=_from_mont(_mont(_to_mont(rs.0,&nc),w,&nc),&nc)
-   pc=_p_ctx();gx=_to_mont(_from_be(_GX) ??U384{},&pc);gy=_to_mont(_from_be(_GY) ??U384{},&pc)
-   px=_to_mont(point.0,&pc);py=_to_mont(point.1,&pc);acc _Point
-   i=384
-   while i>0:
-    i-=1;acc=_double(acc,&pc)
-    if _bit(u1,i): acc=_add_affine(acc,gx,gy,&pc)
-    if _bit(u2,i): acc=_add_affine(acc,px,py,&pc)
-   if _zero(acc.z): return false
-   zi=_pow_mont(acc.z,pc.inv_exp,&pc)
-   x=_from_mont(_fmul(acc.x,_fmul(zi,zi,&pc),&pc),&pc)
-   if _ge(x,nc.modulus): x=_sub_raw(x,nc.modulus)
-   return x==rs.0
+verify_sha384(spki,message,sig str) bool:
+ if key=_point(spki):
+  if rs=_signature(sig):
+   digest byte[48]; h=sha512.init384(); h.update_str(message); h.finish384(digest[..]) !badlen: return false
+   if z=from_be48(digest[..] as str): return verify_digest(key.0,key.1,z,rs.0,rs.1)
  false
 
-/// Verifies a certificate TBS and DER ECDSA-SHA384 signature with its issuer SPKI.
-verify_certificate_signature_sha384(tbs,signature,issuer_spki str) bool: verify_sha384(issuer_spki,tbs,signature)
+verify_certificate_signature_sha384(tbs,sig,issuer_spki str) bool: verify_sha384(issuer_spki,tbs,sig)
 
 test "P-384 Montgomery arithmetic and curve generator":
- c=_p_ctx();five U384;five.limb[0]=5;seven U384;seven.limb[0]=7;thirtyfive U384;thirtyfive.limb[0]=35
- testing.ok(_from_mont(_mont(_to_mont(five,&c),_to_mont(seven,&c),&c),&c)==thirtyfive,"P-384 Montgomery product matches a small integer product")
- gx=_from_be(_GX)?;gy=_from_be(_GY)?
- testing.ok(valid_point(gx,gy),"P-384 base point is on curve")
+ c=_field()
+ assert(ec.check_field(&c,_GX,_GY,_B,_N))

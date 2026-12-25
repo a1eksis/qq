@@ -90,9 +90,14 @@ def _eval_check_once(qq_bin: str, case: Case, flags: tuple[str, ...], src: str, 
 
     if case.expected.startswith("warn:"):
         want = case.expected.split(":", 1)[1]
-        has = want in codes
-        if cp.returncode == 0 and has:
-            return RunResult(True, f"warn {want}", out)
+        # Count distinct sites in the fixture. Its imports can produce the same warning.
+        headers = re.findall(rf"^(.+):(\d+):(\d+): warning\[{want}\]:", out, re.MULTILINE)
+        source = Path(cwd, src).resolve()
+        sites = {(line, col) for path, line, col in headers if Path(cwd, path).resolve() == source}
+        if cp.returncode == 0:
+            if len(sites) < case.min_count:
+                return RunResult(False, f"{want}×{len(sites)}<{case.min_count}", out)
+            return RunResult(True, f"warn {want}" if case.min_count == 1 else f"warn {want}×{len(sites)}", out)
         tag = ",".join(codes) if codes else "none"
         return RunResult(False, f"FAIL({_fmt_rc(cp.returncode)},{tag})", out)
 
@@ -469,7 +474,9 @@ def run_owner_drop_regressions(stage0_bin: str, selfhost_bin: str) -> int:
     if missing:
         print(f"error: missing temporary-owner cases {sorted(missing)}", file=sys.stderr)
         return 2
-    cases = [replace(all_cases[name], profiles=(("interp", ("-t", "interp")),)) for name in wanted]
+    # Keep mandatory fixtures and include new view producers with their warning controls.
+    cases = [replace(case, profiles=(("interp", ("-t", "interp")),)) for case in available
+             if case.name in wanted or case.name.startswith("iteration_view_")]
     env = os.environ.copy()
     env["QQ_STD"] = os.path.abspath(env.get("QQ_STD", STD_DIR))
     Path(ROOT, "target").mkdir(exist_ok=True)
@@ -487,11 +494,13 @@ def run_owner_drop_regressions(stage0_bin: str, selfhost_bin: str) -> int:
             for tag, binary in (("stage0", stage0_bin), ("selfhost", selfhost_bin)):
                 result = run_case(binary, tag, case, td, env, False)
                 status = "PASS" if result.ok else f"FAIL {result.summary}"
-                print(f"{status} {case.name} {tag} runtime", flush=True)
+                print(f"{status} {case.name} {tag} {case.kind}", flush=True)
                 if not result.ok:
                     failed_cases.add(case.name)
-                    failures.append(f"{case.name} {tag} runtime: {result.detail or result.summary}")
+                    failures.append(f"{case.name} {tag} {case.kind}: {result.detail or result.summary}")
 
+            if case.kind == "check":
+                continue
             source_dir = temp_root / case.name
             source_dir.mkdir()
             source = source_dir / case.src_rel

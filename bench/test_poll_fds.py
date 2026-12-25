@@ -66,8 +66,8 @@ def main():
     if platform.system() != "Linux":
         print("SKIP poll allocation probe needs Linux linker wrapping")
         return
-    with tempfile.TemporaryDirectory() as tmp:
-        for compiler in (args.qqc, args.qq):
+    for compiler in (args.qqc, args.qq):
+        with tempfile.TemporaryDirectory() as tmp:
             check(compiler, Path(tmp))
 
 

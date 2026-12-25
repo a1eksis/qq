@@ -59,6 +59,28 @@ def run(driver, folder):
            7, 3, "implicit cleanup calling 'Receipt.close' requires io"))
 
 
+def check_effect_fix_payload(stage0, selfhost, folder):
+    source = 'say() uses io: puts("hi")\nplain(): _ = say\nmore() uses alloc: _ = say\nwide(\n x uint\n):\n _ = say\n'
+    path = folder / "main.qq"
+    path.write_text(source, encoding="utf-8")
+
+    def fixes(driver):
+        result = subprocess.run([driver, "check", "--json", "main.qq"], cwd=folder, text=True,
+                                env={"QQ_STD": str(ROOT / "std"), "QQ_NO_CACHE": "1"},
+                                capture_output=True, timeout=30)
+        row = json.loads(result.stdout)
+        errors = row.get("errors", [])
+        assert result.returncode == 1 and len(errors) == 3, (driver, row)
+        return [error["fix"] for error in errors]
+
+    stage0_fixes = fixes(stage0)
+    selfhost_fixes = fixes(selfhost)
+    assert stage0_fixes == selfhost_fixes, (stage0_fixes, selfhost_fixes)
+    assert [fix["new"] for fix in selfhost_fixes] == [" uses io", " io", " uses io"], selfhost_fixes
+    assert [fix["line"] for fix in selfhost_fixes] == [2, 3, 6], selfhost_fixes
+    assert all(fix["old"] == "" and fix["p"][0] == fix["p"][1] for fix in selfhost_fixes), selfhost_fixes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
@@ -67,7 +89,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qq-callback-effects-") as td:
         for driver in (args.qqc, args.qq):
             run(driver.resolve(), Path(td))
-    print("PASS callback effect limits and origins in both compilers")
+        check_effect_fix_payload(args.qqc.resolve(), args.qq.resolve(), Path(td))
+    print("PASS callback effect limits, origins and fix payloads in both compilers")
 
 
 if __name__ == "__main__":

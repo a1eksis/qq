@@ -183,6 +183,22 @@ _fix_str(sb *Buf, kind uint, arg str):
  sb.push(if (kind in FX_ADD_EFF,FX_MORE_EFF): "add_eff:" elif kind==FX_ADD_ERR: "add_err:" elif kind==FX_ADD_VIEW: "add_view:" elif kind==FX_REMOVE_COLON: "replace_colon:" elif kind==FX_REPLACE: "replace:" else: "add_try:")
  sigs.push_json_esc(sb, arg); sb.push_byte('"')
 
+_effect_fix_line(ctx const *Ctx,d Diag) uint:
+ if d.file>=ctx.files.len: return d.line
+ src=ctx.files[d.file].src; lim=if d.fix_at<src.len: d.fix_at else: src.len
+ line=1; pos=0
+ while pos<lim:
+  off=str.index_of_byte(src[pos..lim],'\n') else break
+  line++; pos+=off+1
+ line
+
+_effect_fix_json(ctx const *Ctx,d Diag,sb *Buf) uses alloc:
+ sb.push(",\"fix\":{\"line\":"); sb.push_u64(_effect_fix_line(ctx,d))
+ sb.push(",\"p\":["); sb.push_u64(d.fix_at); sb.push_byte(','); sb.push_u64(d.fix_at)
+ sb.push("],\"old\":\"\",\"new\":\"")
+ sigs.push_json_esc(sb,if d.fix_kind==FX_ADD_EFF: " uses " else: " ")
+ sigs.push_json_esc(sb,d.fix_arg); sb.push("\"}")
+
 _diagnostic(ctx const *Ctx,d Diag,sb *Buf,literal ?const *map.StrMap) uses alloc:
  fp = source_path.diagnostic(ctx,d.file,literal)
  cd = if d.code.len > 0: d.code else: "E100"
@@ -201,7 +217,9 @@ _diagnostic(ctx const *Ctx,d Diag,sb *Buf,literal ?const *map.StrMap) uses alloc
   sb.push(",\"reason\":"); sigs.push_jstr(sb,d.origin_reason); sb.push(",\"chain\":[")
   for ci..d.origin_cn { if ci>0: sb.push_byte(','); sigs.push_jstr(sb,ctx.strs[d.origin_cs+ci]) }
   sb.push("]}")
- if d.fix_kind != FX_NONE: _fix_str(sb, d.fix_kind, d.fix_arg)
+ if d.fix_kind != FX_NONE:
+  if d.code=="E105" && (d.fix_kind in FX_ADD_EFF,FX_MORE_EFF): _effect_fix_json(ctx,d,sb)
+  else: _fix_str(sb, d.fix_kind, d.fix_arg)
  elif d.suggest_end>0:
   sb.push(",\"suggest\":{\"p\":["); sb.push_u64(d.fix_at); sb.push_byte(','); sb.push_u64(d.suggest_end)
   sb.push("],\"s\":"); sigs.push_jstr(sb,d.fix_arg); sb.push_byte('}')

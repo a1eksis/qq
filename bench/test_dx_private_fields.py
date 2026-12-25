@@ -89,7 +89,8 @@ def main():
         folder = Path(td)
         (folder / "api.qq").write_text(API, encoding="utf-8")
 
-        def check(text, code=None, field=None, suggestion=None):
+        def check(text, code=(), field=None, suggestion=None):
+            expected = (code,) if isinstance(code, str) else code
             (folder / "probe.qq").write_text(text, encoding="utf-8")
             diagnostics = []
             for exe in (args.qqc.resolve(), args.qq.resolve()):
@@ -99,17 +100,17 @@ def main():
                 row = json.loads(result.stdout)
                 errors = row.get("errors", [])
                 assert result.returncode == int(bool(code)) and row["ok"] == (not code), (exe, text, row)
-                assert [e["code"] for e in errors] == ([code] if code else []), (exe, text, row)
+                assert tuple(e["code"] for e in errors) == expected, (exe, text, row)
                 if code == "E108":
                     assert errors[0].get("suggest", {}).get("s") == suggestion, (exe, text, row)
                 if field:
-                    error = errors[0]
-                    assert field in error["msg"] and error["file"] == "probe.qq", (exe, text, row)
-                    diagnostics.append((error["line"], error["col"], error["msg"]))
+                    assert all(field in e["msg"] and e["file"] == "probe.qq" for e in errors), (exe, text, row)
+                    diagnostics.append([(e["line"], e["col"], e["msg"]) for e in errors])
             if field:
                 assert diagnostics[0] == diagnostics[1], (text, diagnostics)
 
         check(VALID)
+        check("import api\nf(use x api.Row) api.Row: {=_value,_value}\n", ("E113", "E108", "E113"), "_value")
         check("import api as other\nread() uint: other._hidden()\n", "E113", "_hidden")
         check("import api: _hidden\nread() uint: 1\n", "E113", "_hidden")
         # A package-private member is visible in its package. The diagnostic must distinguish it from a private field.

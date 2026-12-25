@@ -145,6 +145,21 @@ main() int uses io alloc state:
  0
 '''
 STATEFUL_EXPECTED = b"sum=24 calls=4\n"
+FLOAT_FORWARD_SOURCE = r'''
+import std/io
+slow_f64(a f64, b f64) ?f64:
+ x1 = a + 1.0; x2 = x1 + b; x3 = x2 * 2.0; x4 = x3 - 1.0; x5 = x4 + a; x6 = x5 + b
+ if x6 < 0.0: return none
+ x6
+forward_f64(a f64, b f64) ?f64: slow_f64(a + 2.0, b)
+main() int uses io alloc:
+ total = 0.0
+ for i..5:
+  if v = forward_f64(i as f64 + 1.0, i as f64 + 10.0): total += v
+ io.println(f"fsum={total}")
+ 0
+'''
+FLOAT_FORWARD_EXPECTED = b"fsum=260\n"
 
 
 # An elif uses the array bound scratch register. The three-statement
@@ -267,6 +282,12 @@ def main() -> int:
         stateful_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(stateful)]).stdout
         if not transfers_to(stateful_assembly, "side"):
             raise AssertionError("stateful optional leaf call was removed from main")
+        float_fwd = build_verified(qq, out, "float_forward", FLOAT_FORWARD_SOURCE, FLOAT_FORWARD_EXPECTED, env)
+        float_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(float_fwd)]).stdout
+        if not transfers_to(float_assembly, "slow_f64"):
+            raise AssertionError("non-inlined float target slow_f64 missing from main")
+        if re.search(r"%xmm(?:[4-9]|1[0-5])\b", float_assembly):
+            raise AssertionError("forwarding wrapper pinned float args in caller-saved xmm4..xmm15 across call")
     return 0
 
 

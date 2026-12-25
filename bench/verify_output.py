@@ -1011,6 +1011,41 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
     )
     elf("pop_invalidates_index_bound", popped_index, "untracked indexed stack write")
 
+    # PUSH and CALL overwrite stack memory at/below RSP, so tracked spill bounds
+    # for those slots must be cleared before a later reload can trust them.
+    push_overwrites_slot = bytes.fromhex(
+        "53 48 83 ec 10 48 c7 04 24 03 00 00 00 48 83 c4 08 "
+        "57 48 8b 0c 24 58 c6 04 0c 01 48 83 c4 08 5b c3"
+    )
+    elf("push_invalidates_tracked_stack_slot", push_overwrites_slot, "untracked indexed stack write")
+    call_prefix = bytes.fromhex("53 48 83 ec 18 48 c7 04 24 03 00 00 00 48 83 c4 10")
+    call_suffix = bytes.fromhex("48 83 ec 10 48 8b 0c 24 c6 04 0c 01 48 83 c4 18 5b c3")
+    elf("call_invalidates_stack_slot_below_rsp",
+        call_prefix + b"\xe8" + struct.pack("<i", len(call_suffix)) + call_suffix + b"\xc3",
+        "untracked indexed stack write")
+
+    # RBP-modifying special opcodes must kill stale stack-slot aliases for RBP
+    # before a subsequent memory compare can narrow RBP via `_mem_cap`.
+    elf("bp_sp_kills_rbp_mem_alias", bytes.fromhex(
+        "55 48 83 ec 10 48 8b 2c 24 48 89 e5 48 83 3c 24 07 77 04 "
+        "c6 04 2c 01 48 83 c4 10 5d c3"), "untracked indexed stack write")
+    elf("adj_bp_kills_rbp_mem_alias", bytes.fromhex(
+        "55 48 83 ec 10 48 8b 2c 24 48 83 c5 40 48 83 3c 24 07 75 04 "
+        "c6 04 2c 01 48 83 c4 10 5d c3"), "untracked indexed stack write")
+    elf("leave_kills_rbp_mem_alias", bytes.fromhex(
+        "55 48 89 e5 48 83 ec 10 48 89 2c 24 c9 55 48 83 ec 10 "
+        "48 83 3c 24 07 77 04 c6 04 2c 01 48 83 c4 10 5d c3"), "untracked indexed stack write")
+    elf("lea_bp_kills_rbp_mem_alias", bytes.fromhex(
+        "55 48 89 e5 48 83 ec 10 48 89 2c 24 48 8d 6d 10 "
+        "48 83 3c 24 07 77 04 c6 04 2c 01 48 83 c4 10 5d c3"), "untracked indexed stack write")
+    # Valid equality branch on a stack slot still narrows the slot and reloads safely.
+    elf("cmp7_eq_branch_narrows_slot", bytes.fromhex(
+        "55 48 89 e5 48 83 ec 10 48 83 7d f8 07 75 09 "
+        "48 8b 4d f8 c6 44 0d f0 01 c9 c3"))
+    elf("cmp7_store_clears_slot_compare", bytes.fromhex(
+        "55 48 89 e5 48 83 ec 10 48 83 7d f8 07 48 89 7d f8 75 09 "
+        "48 8b 4d f8 c6 44 0d f0 01 c9 c3"), "untracked indexed stack write")
+
     # Pick one of several stack slots and store through a register copy.
     # The first 40 bytes are local. The saved RBX begins at offset 40.
     def alias_write(offsets):

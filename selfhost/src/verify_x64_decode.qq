@@ -291,7 +291,7 @@ pkg decode(p const *byte, off, end uint) XDec:
  if op == 0xc2:
   if cur + 2 > end: return XDec{ok=false}
   return XDec{ok=true len=cur + 2 - off kind=XK_RET imm=read_u16(p, cur) as int}
- if op == 0xc9: return XDec{ok=true len=cur - off kind=XK_LEAVE}
+ if op == 0xc9: return XDec{ok=true len=cur - off kind=XK_LEAVE wmask=1 << 5}
  if op == 0xcc: return XDec{ok=true len=cur - off kind=XK_UD2}
  if op == 0x6a:
   if cur + 1 > end: return XDec{ok=false}
@@ -336,16 +336,16 @@ pkg decode(p const *byte, off, end uint) XDec:
   if op == 0x29 && rex_w && m.md == 3 && m.rm == 4:
    return XDec{ok=true len=m.next - off kind=XK_SUB_SP_REG reg=m.reg}
   if op == 0x89 && rex_w && m.md == 3:
-   if m.reg == 4 && m.rm == 5: return XDec{ok=true len=m.next - off kind=XK_BP_SP}
+   if m.reg == 4 && m.rm == 5: return XDec{ok=true len=m.next - off kind=XK_BP_SP wmask=1 << 5}
    if m.reg == 5 && m.rm == 4: return XDec{ok=true len=m.next - off kind=XK_SP_BP}
   if op == 0x8b && rex_w && m.md == 3:
-   if m.reg == 5 && m.rm == 4: return XDec{ok=true len=m.next - off kind=XK_BP_SP}
+   if m.reg == 5 && m.rm == 4: return XDec{ok=true len=m.next - off kind=XK_BP_SP wmask=1 << 5}
    if m.reg == 4 && m.rm == 5: return XDec{ok=true len=m.next - off kind=XK_SP_BP}
   if op == 0x8d:
    if m.md == 3: return XDec{ok=false}
    if m.is_rip: return XDec{ok=true len=m.next - off kind=XK_LEA_RIP reg=m.reg wmask=1 << m.reg imm=m.disp}
    if rex_w && !m.has_sib && m.md != 3 && m.rm == 5:
-    if m.reg == 5: return XDec{ok=true len=m.next - off kind=XK_LEA_BP imm=m.disp}
+    if m.reg == 5: return XDec{ok=true len=m.next - off kind=XK_LEA_BP wmask=1 << 5 imm=m.disp}
     if m.reg == 4: return XDec{ok=true len=m.next - off kind=XK_LEA_SP imm=m.disp}
    return XDec{ok=true len=m.next - off kind=XK_OTHER wmask=1 << m.reg mem_base=m.base mem_index=m.index mem_scale=m.scale alias_kind=if m.has_index: 0 else: 2 alias_dst=m.reg alias_src=m.base val_kind=6 val_dst=m.reg val_src=m.base imm=m.disp}
   wm = 0
@@ -395,7 +395,7 @@ pkg decode(p const *byte, off, end uint) XDec:
    if ext == 0: return XDec{ok=true len=m.next + il - off kind=XK_ADD_SP imm=iv}
    if ext == 4: return XDec{ok=true len=m.next + il - off kind=XK_AND_SP imm=iv}
   if rex_w && m.md == 3 && m.rm == 5 && (ext == 0 || ext == 5):
-   return XDec{ok=true len=m.next + il - off kind=XK_ADJ_BP imm=if ext == 0: iv else: 0 - iv}
+   return XDec{ok=true len=m.next + il - off kind=XK_ADJ_BP wmask=1 << 5 imm=if ext == 0: iv else: 0 - iv}
   wm = if ext != 7 && m.md == 3: (1 << m.rm) else: 0
   store = m.md != 3 && ext != 7
   width = if op == 0x80: 1 elif rex_w: 8 elif p66: 2 else: 4
@@ -450,7 +450,7 @@ pkg decode(p const *byte, off, end uint) XDec:
    return XDec{
     ok=true len=m.next - off kind=XK_OTHER
     wmask=if m.md == 3: (1 << m.rm) else: 0
-    mem_base=m.base mem_width=if rex_w: 8 else: 4 mem_write=m.md != 3
+    mem_base=m.base mem_width=if rex_w: 8 elif p66: 2 else: 4 mem_write=m.md != 3
     mem_indexed=m.has_index mem_index=m.index mem_scale=m.scale
     val_kind=if m.md==3 && rex_w: 4 else: 0 val_dst=m.rm
     imm=if m.md==3 && rex_w: (if ext==0: 1 else: -1) else: m.disp

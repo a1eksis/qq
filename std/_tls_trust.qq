@@ -1,10 +1,13 @@
 /// X.509 server-chain validation and PEM trust-bundle loading.
-/// Supports RSA SHA-256/384/512, RSA-PSS, and ECDSA P-256/P-384 with SHA-256/SHA-384.
+/// Supports RSA SHA-256/384/512, RSA-PSS, Ed25519, and ECDSA P-256/P-384 with SHA-256/SHA-384.
 
 import std/encoding; import std/fs; import std/os; import std/path; import std/str; import std/vec; import std/testing; import std/_tls_der; import std/_tls_name; import std/_tls_ecdsa; import std/_tls_p384; import std/_tls_rsa; import std/_tls_x509
 
 import std/_tls_pem
+import std/_tls_verify
 
+// RFC 8410 requires absent algorithm parameters for Ed25519.
+const _ED25519_ALG = "\x30\x05\x06\x03\x2b\x65\x70"
 const _RSA_SHA256_ALG = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00"
 const _RSA_SHA384_ALG = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c\x05\x00"
 const _RSA_SHA512_ALG = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d\x05\x00"
@@ -58,7 +61,10 @@ _pss_size(alg str) ?uint:
  if salt.end!=params.end||_tls_der.positive_small(alg,salt,size)?!=size: return none
  size
 
-_verify_signature(child,issuer _tls_x509.Certificate) bool:
+_verify_signature(child,issuer _tls_x509.Certificate) bool uses alloc:
+ if child.signature_alg==_ED25519_ALG:
+  use tbs=str.buf_from(child.tbs)
+  return _tls_verify.verify_ed25519(issuer.spki,child.signature,tbs[..])
  if child.signature_alg==_RSA_SHA256_ALG:
   return _tls_rsa.verify_sha256_pkcs1(child.tbs,child.signature,issuer.spki)
  if child.signature_alg==_RSA_SHA384_ALG:
@@ -79,14 +85,14 @@ _ca_ok(c _tls_x509.Certificate,now int) bool:
 _step(cert _tls_x509.Certificate) uint:
  (cert.is_ca&&!_tls_name.equal_parsed(cert.subject,cert.issuer)) as uint
 
-_issued_by(child,issuer _tls_x509.Certificate,below uint) bool:
+_issued_by(child,issuer _tls_x509.Certificate,below uint) bool uses alloc:
  if issuer.path_len>=0&&(issuer.path_len as uint)<below: return false
  _tls_name.equal_parsed(child.issuer,issuer.subject)&&_verify_signature(child,issuer)
 
 // RFC 8446 section 4.4.2 permits extra or reordered certificates after the leaf.
 // Among valid paths to a certificate, the fewest non-self-issued CAs below it
 // gives every later issuer the most path length remaining. Visit each entry once.
-_reachable(chain []_tls_x509.Certificate,now int,below []uint):
+_reachable(chain []_tls_x509.Certificate,now int,below []uint) uses alloc:
  // A completed entry includes its own cost when tested against a local root.
  done bool[_tls_x509.MAX_CHAIN_DEPTH]
  below[0]=0

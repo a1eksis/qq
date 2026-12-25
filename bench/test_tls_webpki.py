@@ -170,9 +170,11 @@ def openssl(*args):
                    stderr=subprocess.PIPE, timeout=20)
 
 
-def keypair(name, curve=None):
+def keypair(name, curve=None, subject=None):
     spec = ["ec", "-pkeyopt", f"ec_paramgen_curve:{curve}"] if curve else ["rsa:2048"]
-    openssl("req", "-new", "-nodes", "-newkey", *spec, "-subj", f"/CN={name}",
+    if curve == "ed25519":
+        spec = ["ed25519"]
+    openssl("req", "-new", "-nodes", "-newkey", *spec, "-subj", f"/CN={subject or name}",
             "-keyout", name + ".key", "-out", name + ".csr")
 
 
@@ -184,7 +186,7 @@ def sign(name, issuer, usage, digest, pss=False, zero=False):
     signer = ["-CA", issuer + ".pem", "-CAkey", issuer + ".key", "-CAcreateserial"] if issuer else [
         "-signkey", name + ".key",
     ]
-    openssl("x509", "-req", "-in", name + ".csr", "-days", "2", "-" + digest,
+    openssl("x509", "-req", "-in", name + ".csr", "-days", "2", *(["-" + digest] if digest else []),
             *signer, *opts, "-extfile", "extensions", "-out", name + ".pem")
 
 
@@ -194,6 +196,13 @@ def certificates():
     for name, curve in (("rsa", None), ("p256", "prime256v1"), ("p384", "secp384r1")):
         keypair(name, curve)
         sign(name, None, ca, "sha256")
+    keypair("ed", "ed25519")
+    sign("ed", None, ca, None)
+    keypair("other-ed", "ed25519", "ed")
+    sign("other-ed", None, ca, None)
+    keypair("ed-leaf", "ed25519")
+    sign("ed-leaf", "ed", ee + "subjectAltName=IP:" + IP, None)
+    openssl("verify", "-purpose", "sslserver", "-CAfile", "ed.pem", "-verify_ip", IP, "ed-leaf.pem")
     # Older locally distributed trust anchors may have a zero serial. Peer leaves may not.
     keypair("legacy", "prime256v1")
     sign("legacy", None, ca, "sha256", zero=True)
@@ -443,6 +452,8 @@ def main():
             os.chdir(here)
         pooled(build("pooled", POOLED), tmp)
         for suite, leaf, ca, host, result in [
+            (AES256, "ed-leaf", "ed.pem", IP, "accept"),
+            (AES128, "ed-leaf", "other-ed.pem", IP, "reject"),
             (AES128, "scrambled", "p384.pem", IP, "accept"),
             (AES128, "scrambled", "p256.pem", IP, "reject"),
             (AES128, "limited", "p384.pem", IP, "reject"),

@@ -206,7 +206,7 @@ decode_frame(data const []byte, max_len uint = 16_777_216, role byte = ROLE_ANY)
  is_ctrl = opcode >= 8
  if is_ctrl && !fin: fail badctrl
  masked = (b1 & 0x80) != 0
- if (role == ROLE_SERVER && !masked) || (role == ROLE_CLIENT && masked): fail badmask
+ if role > ROLE_CLIENT || (role == ROLE_SERVER && !masked) || (role == ROLE_CLIENT && masked): fail badmask
  len7 = (b1 & 0x7f) as uint
  // These control lengths are invalid even before the mask or extended length arrives.
  if is_ctrl && (len7 > 125 || (opcode == OP_CLOSE && len7 == 1)): fail badctrl
@@ -447,7 +447,7 @@ test "ws fragment UTF-8, Host/Key validation, and role masking":
  m byte[4] = [1, 2, 3, 4]; z byte[4] = [0, 0, 0, 0]
  wm = str.buf_new(); encode_frame(true, OP_TEXT, "hi", true, m, &wm)
  wu = str.buf_new(); encode_frame(true, OP_TEXT, "hi", false, z, &wu)
- assert(_ws_err(wu[..], 1024, ROLE_SERVER) == 9 && _ws_err(wm[..], 1024, ROLE_CLIENT) == 9)
+ assert(_ws_err(wu[..], 1024, ROLE_SERVER) == 9 && _ws_err(wm[..], 1024, ROLE_CLIENT) == 9 && _ws_err(wu[..], 1024, 3) == 9 && _ws_err(wm[..], 1024, 255) == 9)
  fm, _ = decode_client_frame(wm.as_str())?; fu, _ = decode_server_frame(wu.as_str())?
  assert(fm.payload.as_str() == "hi" && fu.payload.as_str() == "hi")
  // #75: fragmented OP_TEXT + OP_CONT UTF-8 validation (split multi-byte ok, invalid rejected).

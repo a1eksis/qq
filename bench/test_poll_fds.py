@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeated C11 polls should reuse storage and clear stale events across sizes."""
+"""Check Linux C11 descriptor handling, poll storage reuse and event clearing."""
 
 import argparse
 import os
@@ -8,7 +8,7 @@ import platform
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from test_reactor import DESCRIPTORS, ROOT
 
 PROGRAM = """
 extern hold(on uint) uses mem
@@ -43,11 +43,16 @@ void *__wrap_malloc(size_t n) {
 
 
 def check(compiler, path):
+    compiler = compiler.resolve()
+    settings = dict(os.environ, QQ_STD=str(ROOT / "std"))
+    for case in DESCRIPTORS:
+        subprocess.run([compiler, "run", "--release", "-t", "native", ROOT / "tests/qq" / f"{case}.qq"],
+                       env=settings, check=True, timeout=60)
     src, out, watch, exe = (path / name for name in ("poll.qq", "poll.c", "watch.c", "poll"))
     src.write_text(PROGRAM)
     watch.write_text(OBSERVER)
-    subprocess.run([compiler.resolve(), "build", "-t", "c11", "--release", "-o", out, src],
-                   env=dict(os.environ, QQ_STD=str(ROOT / "std")), check=True, timeout=60)
+    subprocess.run([compiler, "build", "-t", "c11", "--release", "-o", out, src],
+                   env=settings, check=True, timeout=60)
     subprocess.run(["cc", "-std=c11", "-O2", "-pthread", out, watch, "-Wl,--wrap=malloc",
                     "-lm", "-o", exe], check=True, timeout=30)
     rd, wr = os.pipe()
@@ -55,7 +60,7 @@ def check(compiler, path):
         dest.write(b"x")
         dest.flush()
         subprocess.run([exe], stdin=source, check=True, timeout=10)
-    print("PASS", compiler, "poll_fds growth, reuse and stale events")
+    print("PASS", compiler, "descriptor handling, poll growth, reuse and stale events")
 
 
 def main():

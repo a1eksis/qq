@@ -95,4 +95,6 @@ The `ilo` spelling comes from the `ilo-lang/ilo` README. This calibration compar
 
 Across tasks, `qq build --release` median compile time was `112.8 ms` and median binary size was `16,440 B`.
 
+The `qq` CRC-32 task uses bundled `std/bytes.crc32`, Go and Python use their standard-library helpers, and Rust and C implement CRC-32 locally without third-party packages.
+
 qq source totaled `1,353` `o200k_base` tokens for code alone and `1,548` including tests.

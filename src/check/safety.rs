@@ -42,16 +42,24 @@ impl Checker<'_> {
         if start == 0 { self.validate_globals(arena, &facts); }
         let mut seen = Vec::new();
         for gi in 0..if start == 0 { self.globals.len() } else { 0 } {
-            let (gt, init, gspan, gmod) = {
-                let g = &self.globals[gi];
-                (g.ty, g.init, g.span, g.module)
-            };
-            let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod) || thread::is_cell_mod(self.mod_meta(), gmod));
+            let (gt, init, gspan, gmod) = { let g = &self.globals[gi]; (g.ty, g.init, g.span, g.module) };
+            seen.clear();
+            let esc_init = is_escape_ty(&self.types, gt, &mut seen);
+            let mut sc = new_sctx(esc_init, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod) || thread::is_cell_mod(self.mod_meta(), gmod));
             sc.cur_global = Some(gi);
             self.check_chan_send(gt, gspan, &mut sc);
             if let Some(ie) = init {
                 let mut st = State::default();
-                self.safety_expr(arena, ie, &sum, &mut sc, &mut st, Dest::Move);
+                self.check_temp_owner_view(arena, ie, gt, &sum, &mut sc);
+                let val_esc = self.safety_expr(arena, ie, &sum, &mut sc, &mut st, Dest::Move);
+                if esc_init && !st.diverged && !sc.in_trust {
+                    let esc = val_esc || self.owner_view_escapes(arena, ie, gt, &sum, &sc, &st)
+                        || (self.types.is_slice_like(self.types.unwrap_opts(gt)) && self.temp_array_slice(arena, ie, &sc))
+                        || (!st.intra.is_empty() && self.intra_expr_escapes(arena, ie, &sc, &st));
+                    if esc {
+                        self.emit_e122(&mut sc, arena.get_expr(ie).1, "cannot store reference to local or temporary storage in a global variable".into());
+                    }
+                }
             }
         }
         for bi in start..end {

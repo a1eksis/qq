@@ -1,6 +1,74 @@
 /// Borrow analysis, ownership and cleanup planning.
 
 import ast.*; import safety_borrow.*; import safety_state.*; import safety_store.*; import safety_view.*
+_bump_loc(n *uint, v uint) { if v != NO && v + 1 > *n: *n = v + 1 }
+
+_glob_nloc_if(sm *tys.Sema, id uint, n *uint):
+ ctx = sm.ctx; d = ctx.ifs[id]
+ _glob_nloc_e(sm, d.cond, n)
+ if d.has_bind: _bump_loc(n, sm.if_var[id])
+ _glob_nloc_b(sm, d.th_s, d.th_n, n)
+ for i..d.el_n:
+  eid = d.el_s + i; el = ctx.elifs[eid]
+  _glob_nloc_e(sm, el.cond, n)
+  if el.has_bind: _bump_loc(n, sm.elif_var[eid])
+  _glob_nloc_b(sm, el.b_s, el.b_n, n)
+ _glob_nloc_b(sm, d.eb_s, d.eb_n, n)
+
+_glob_nloc_match(sm *tys.Sema, scrut, a_s, a_n uint, n *uint):
+ ctx = sm.ctx; _glob_nloc_e(sm, scrut, n)
+ for i..a_n:
+  arm = ctx.arms[a_s + i]
+  for j..arm.p_n:
+   info = sm.pinfo[arm.p_s + j]
+   for k..info.b_n: _bump_loc(n, sm.pbinds[info.b_s + k].var_id)
+  _glob_nloc_b(sm, arm.b_s, arm.b_n, n)
+
+_glob_nloc_e(sm *tys.Sema, id uint, n *uint):
+ if id == NO: return
+ ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_IDENT { if sm.einfo[id].rk == tys.RK_LOCAL: _bump_loc(n, sm.einfo[id].r1) }
+ elif k == EK_IF: _glob_nloc_if(sm, ex.a, n)
+ elif k == EK_MATCH: _glob_nloc_match(sm, ex.a, ex.b, ex.c, n)
+ elif k == EK_TRUST: _glob_nloc_b(sm, ex.a, ex.b, n)
+ elif k == EK_CATCH:
+  _glob_nloc_e(sm, ex.a, n)
+  for i..ex.c:
+   ai = ex.b + i; arm = ctx.carms[ai]
+   if arm.bind.len > 0 && ai < sm.carm_var.len: _bump_loc(n, sm.carm_var[ai])
+   _glob_nloc_b(sm, arm.b_s, arm.b_n, n)
+ elif k == EK_CALL { _glob_nloc_e(sm, ex.a, n); for i..ex.ival: _glob_nloc_e(sm, ctx.cargs[ex.d + i].val, n) }
+ elif k in EK_ARRAY, EK_CHAINED: for i..ex.b: _glob_nloc_e(sm, ctx.ids[ex.a + i], n)
+ elif k == EK_FSTR: for i..ex.c: _glob_nloc_e(sm, ctx.ids[ex.a + i], n)
+ elif k == EK_IN { _glob_nloc_e(sm, ex.a, n); for i..ex.c: _glob_nloc_e(sm, ctx.ids[ex.b + i], n) }
+ elif k == EK_STRUCT: for i..ex.c: _glob_nloc_e(sm, ctx.lfields[ex.b + i].val, n)
+ elif k == EK_BINARY { _glob_nloc_e(sm, ex.b, n); _glob_nloc_e(sm, ex.c, n) }
+ elif k in EK_UNARY, EK_CAST: _glob_nloc_e(sm, ex.b, n)
+ elif k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_TRY: _glob_nloc_e(sm, ex.a, n)
+ elif k in EK_INDEX, EK_COALESCE { _glob_nloc_e(sm, ex.a, n); _glob_nloc_e(sm, ex.b, n) }
+ elif k == EK_SLICE { _glob_nloc_e(sm, ex.a, n); _glob_nloc_e(sm, ex.b, n); _glob_nloc_e(sm, ex.c, n) }
+
+_glob_nloc_b(sm *tys.Sema, s, n uint, out *uint):
+ ctx = sm.ctx
+ for i..n:
+  sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind; si = sm.sinfo[sid]
+  if k in SK_DECL, SK_USE { _bump_loc(out, si.var_id); _glob_nloc_e(sm, if k == SK_USE: st.a else: st.b, out) }
+  elif k == SK_UNPACK { if si.var_id != NO { for j..si.extra: _bump_loc(out, sm.tids[si.var_id + j]) }; _glob_nloc_e(sm, st.c, out) }
+  elif k == SK_ASSIGN { if si.is_new { _bump_loc(out, si.var_id) }; _glob_nloc_e(sm, st.a, out); _glob_nloc_e(sm, st.c, out) }
+  elif k == SK_WHILE { _glob_nloc_e(sm, st.a, out); if st.flag { _bump_loc(out, si.var_id) }; for j..st.f { _glob_nloc_e(sm, ctx.ids[st.e + j], out) }; _glob_nloc_b(sm, st.b, st.c, out) }
+  elif k in SK_FOR_RANGE, SK_FOR_ITER:
+   _glob_nloc_e(sm, st.a, out); _glob_nloc_e(sm, st.b, out); _bump_loc(out, si.var_id)
+   if k == SK_FOR_ITER && st.flag: _bump_loc(out, si.var2_id)
+   if k == SK_FOR_RANGE: _glob_nloc_e(sm, st.filter, out)
+   for j..st.f: _glob_nloc_e(sm, ctx.ids[st.e + j], out)
+   _glob_nloc_b(sm, st.c, st.d, out)
+  elif k == SK_IF: _glob_nloc_if(sm, st.a, out)
+  elif k == SK_MATCH: _glob_nloc_match(sm, st.a, st.b, st.c, out)
+  elif k in SK_DEFER, SK_TRUST: _glob_nloc_b(sm, st.a, st.b, out)
+  elif k == SK_WITH { _bump_loc(out, si.var_id); _glob_nloc_e(sm, st.a, out) }
+  elif k in SK_EXPR, SK_RETURN, SK_INCDEC: _glob_nloc_e(sm, st.a, out)
+  elif k == SK_GUARD { _glob_nloc_e(sm, st.a, out); if st.b == GK_RETURN: _glob_nloc_e(sm, st.c, out) }
+
 _run_safety(fc *chk.FnCtx, sum_addr, from, to uint, globals, verify, has_chan bool, recheck ?const *Vec<byte> = none) uses alloc mem io:
  sm=fc.sm; sm.legacy_safety_runs++; s=trust { sum_addr as *safety_sum.SafetySum }
  if from == 0:
@@ -15,9 +83,22 @@ _run_safety(fc *chk.FnCtx, sum_addr, from, to uint, globals, verify, has_chan bo
   g = sm.globals[gi]
   skip_g = verify || !has_chan || safety_util.is_sync_mod(sm.ctx, g.module) || lambda.is_par_mod(sm.ctx, g.module) || safety_flags.is_cell_mod(sm.ctx, g.module)
   if g.val != NO || !skip_g:
-   safety_defer.reset_sctx(&sc, 0, NO, NO, false, false, skip_g, fc.warn_leaks); sc.cur_glob = gi; sc.has_rd = false
+   gn = 0
+   if g.val != NO: _glob_nloc_e(sm, g.val, &gn)
+   esc_g = safety_util.is_escape_ty0(sm, g.ty)
+   safety_defer.reset_sctx(&sc, gn, NO, NO, esc_g, false, skip_g, fc.warn_leaks); sc.cur_glob = gi; sc.has_rd = false
+   sc.born.reset_zeros(gn); sc.const_views.reset_zeros(gn); sc.var_ty.reset_zeros(gn); sc.lseq = 0; sc.cloop = 0
+   drop_live.live_reset(&sc.dl, NO, gn)
    if !skip_g: check_chan_send(&sc, g.ty, g.file, g.line, g.col)
-   if g.val != NO { safety_defer.state_reset_n(&st, 0); _=safety_expr.safety_expr(&sc, g.val, &st, drop_live.DEST_MOVE) }
+   if g.val != NO:
+    safety_defer.state_reset_n(&st, gn)
+    view_coerce.check_temp_owner_view(&sc, g.val, g.ty)
+    val_esc = safety_expr.safety_expr(&sc, g.val, &st, drop_live.DEST_MOVE)
+    if esc_g && !st.diverged && !sc.in_trust:
+     esc = val_esc || view_coerce.owner_view_escapes(&sc, g.val, g.ty, &st)
+     if !esc && sm.is_slice_like(sm.unwrap_opts(g.ty)) && safety_projection.temp_array_slice(sm, g.val): esc = true
+     if !esc && st.intra_e.len > 0 && safety_intra.expr_escapes(&sc, g.val, &st): esc = true
+     if esc { ge = sm.ctx.exprs[g.val]; emit_e122(&sc, ge.file, ge.line, ge.col, "cannot store reference to local or temporary storage in a global variable") }
  for fi in from..to:
   if r=recheck { if (*r)[fi]==0: continue }
   safety_one(&sc,&st,has_chan,fi,verify,&vf)

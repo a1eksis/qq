@@ -62,31 +62,33 @@ Event.kf(k str,v f64) uses alloc:
 /// Discard the event and release its buffer without emitting it.
 Event.close() uses alloc: buf.close()
 
-iface Sink: write(data str) bool uses alloc io
+/// Take ownership of one complete line and close it unless retaining it.
+iface Sink: write(data str.Buf) bool uses alloc io sync
 
 /// File-descriptor sink for stderr or a caller-selected descriptor.
 struct FdSink: fd int
-FdSink.write(data str) bool uses io: io.write_all_fd(fd,data)
+FdSink.write(data str.Buf) bool uses alloc io:
+ ok=io.write_all_fd(fd,data.as_str())
+ data.close()
+ ok
 
 /// Return a sink targeting stderr.
 stderr_sink() FdSink: FdSink{fd=2}
 
-/// Write one JSON line to `sink` and release the buffer even if writing fails.
-Event.emit_to(sink Sink) bool uses alloc io:
+/// Pass one owned JSON line to `sink`, leaving the event empty even on failure.
+Event.emit_to(sink Sink) bool uses alloc io sync:
  if buf.len==0 { buf.close(); return false }
  buf.push("}\n")
- ok=sink.write(buf.as_str())
- buf.close()
- ok
+ sink.write(buf.take())
 
 /// Write one JSON line to fd and release the buffer even if the write fails.
-Event.emit_fd(fd int) uses alloc io:
+Event.emit_fd(fd int) uses alloc io sync:
  if fd<0 { buf.close(); return }
  sink=FdSink{=fd}
  _=emit_to(&sink)
 
 /// Write the event to stderr as one JSON line and release its buffer.
-Event.emit() uses alloc io:
+Event.emit() uses alloc io sync:
  sink=stderr_sink()
  _=emit_to(&sink)
 /// Log a debug message to stderr if DEBUG is enabled.
@@ -99,7 +101,10 @@ warn(msg str) uses alloc io sync { if enabled(WARN) { e=event("warn",msg); e.emi
 err(msg str) uses alloc io sync { if enabled(ERR) { e=event("err",msg); e.emit() } }
 
 struct _BufSink: out *str.Buf
-_BufSink.write(data str) bool uses alloc io { out.push(data); true }
+_BufSink.write(data str.Buf) bool uses alloc io { out.push(data.as_str()); data.close(); true }
+
+struct _SyncSink: writes sync.Atomic
+_SyncSink.write(data str.Buf) bool uses alloc sync { data.close(); writes.inc(); true }
 
 test "log NDJSON escaping, non-finite floats, and level filtering":
  e=event("info","a\x08b\x0cc\"d\\e\nf\rg\th\x01")
@@ -134,4 +139,9 @@ test "log NDJSON escaping, non-finite floats, and level filtering":
  out=str.buf_new(); sink=_BufSink{out=&out}; e5=event("info","custom sink")
  assert(e5.emit_to(&sink)&&str.ends_with(out.as_str(),"}\n"))
  assert(str.contains(out.as_str(),"\"msg\":\"custom sink\""))
+ writes=sync.atomic(0); shared=_SyncSink{writes=writes}
+ for _ in 0..3:
+  e6=event("info","sync sink")
+  assert(e6.emit_to(&shared))
+ assert(shared.writes.load()==3)
  set_level(99); assert(!enabled(ERR)&&level_name(99)=="off"); set_level(DEBUG)

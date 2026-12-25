@@ -160,16 +160,18 @@ Names._clear_range(pkt const []byte,off,end uint):
 pkg Names.mark_rdata(pkt const []byte,rtype,p,rdlen,limit uint) uses alloc:
  if p>=limit||p>=0x4000||rdlen>pkt.len-p: return
  rd_end=p+rdlen
- if rd_end>limit: return
+ if rd_end>limit&&rtype!=6: return
  if rtype in 2,5,12:
   end=_walk(pkt,p,rd_end,none,false) !bad_dns: return
   if end==rd_end: _commit_range(pkt,p,end)
  elif rtype==6:
+  // RFC 1035 §§3.3.13, 4.1.4. An RNAME lookup can use MNAME in the same SOA.
   q=_walk(pkt,p,rd_end,none,false) !bad_dns: return
+  if rd_end>limit&&q!=limit: return
   _commit_range(pkt,p,q)
   r=_walk(pkt,q,rd_end,none,false) !bad_dns { _clear_range(pkt,p,q); return }
-  if rd_end-r==20: _commit_range(pkt,q,r)
-  else: _clear_range(pkt,p,q)
+  if rd_end-r!=20: _clear_range(pkt,p,q)
+  elif rd_end<=limit: _commit_range(pkt,q,r)
  elif rtype==15&&rdlen>=3:
   end=_walk(pkt,p+2,rd_end,none,false) !bad_dns: return
   if end==rd_end: _commit_range(pkt,p+2,end)

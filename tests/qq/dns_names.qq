@@ -164,3 +164,19 @@ test "The DNS wire limit includes the root and counts escaped octets once":
  for suffix in ["x", ".x"]:
   dns.encode_name_into(f"{name}{suffix}", &out) !bad_name { assert(out == expected); continue }
   trap()
+
+test "An SOA mailbox can reuse the primary server name in the same record":
+ // MNAME begins at 33. Its example.org suffix at 36 ends in a pointer to the question.
+ for tail in [19, 20, 21]:
+  w = bytes.writer()
+  w.u16_be(1); w.u16_be(0x8400); w.u16_be(1); w.u16_be(1); w.u32_be(0)
+  w.str("\x03org\x00"); w.u16_be(dns.TYPE_SOA); w.u16_be(dns.CLASS_IN)
+  w.u16_be(0xc00c); w.u16_be(dns.TYPE_SOA); w.u16_be(dns.CLASS_IN); w.u32_be(120); w.u16_be(26 + tail)
+  w.str("\x02ns\x07example\xc0\x0c\x0ahostmaster\xc0\x24")
+  for _..tail: w.u8(0)
+  server = str.buf_new()
+  off = dns.decode_name(w.as_str(), 33, &server)?
+  assert(server == "ns.example.org" && off == 46)
+  mailbox = str.buf_from("mail/")
+  end = dns.decode_name(w.as_str(), off, &mailbox) !bad_dns { assert(tail != 20 && mailbox == "mail/"); continue }
+  assert(tail == 20 && end == 59 && mailbox == "mail/hostmaster.example.org")

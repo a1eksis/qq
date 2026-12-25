@@ -334,7 +334,8 @@ impl Checker<'_> {
             let base = match *te { Expr::Index { base, .. } => base, _ => target };
             self.reserve_address(arena, target, base, sum, sc, st);
         }
-        let pa = if op == AssignOp::Set { self.is_param_alias_expr(arena, value, sum, sc, st) } else { false };
+        let is_store = matches!(op, AssignOp::Set | AssignOp::QQ);
+        let pa = if is_store { self.is_param_alias_expr(arena, value, sum, sc, st) } else { false };
         let mut incoming = Vec::new();
         if !st.fields.is_empty() && op == AssignOp::Set && let Some(ExprRes::Local(name)) = self.expr_res.get(&target) {
             match sc.lookup(name) {
@@ -343,16 +344,14 @@ impl Checker<'_> {
             }
         }
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
-            else if matches!(op, AssignOp::Set | AssignOp::QQ) { self.view_dest(value, tt, sum) } else { Dest::Read };
-        if matches!(op, AssignOp::Set | AssignOp::QQ) && dest != Dest::Discard {
-            self.check_temp_owner_view(arena, value, tt, sum, sc);
-        }
+            else if is_store { self.view_dest(value, tt, sum) } else { Dest::Read };
+        if is_store && dest != Dest::Discard { self.check_temp_owner_view(arena, value, tt, sum, sc); }
         let mut val_esc = if op == AssignOp::QQ && dest != Dest::Discard { self.lazy_operands(arena, &[value], 0, sum, sc, st, dest) }
             else { self.safety_expr(arena, value, sum, sc, st, dest) };
-        let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
+        let own = if is_store { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         sc.index_roots.truncate(mark);
 
-        if matches!(op, AssignOp::Set | AssignOp::QQ) { val_esc = self.stored_escape(arena, value, tt, val_esc, sum, sc, st); }
+        if is_store { val_esc = self.stored_escape(arena, value, tt, val_esc, sum, sc, st); }
         if op == AssignOp::Set && let Expr::Ident(n) = te && self.is_local_expr(target) {
             self.check_chan_send(tt, span, sc);
             let vid = match sc.lookup(n) {
@@ -400,21 +399,25 @@ impl Checker<'_> {
         self.invalidate_target(arena, sum, sc, st, target, target.0 | (1 << 30), span);
         if !sc.in_trust && ((owning && !restored) || self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
-        if op == AssignOp::Set {
-            if self.is_escape_expr_ty(target) && self.escape_store_target(arena, target, sum, sc, st, false) == Some("global variable") {
-                self.check_global_view_escape(&own, arena.get_expr(value).1, sum, sc);
-            }
+        if is_store {
+            if self.is_escape_expr_ty(target) && self.escape_store_target(arena, target, sum, sc, st, false) == Some("global variable") { self.check_global_view_escape(&own, arena.get_expr(value).1, sum, sc); }
             let root = self.store_owners(arena, target, sum, sc, st, &own);
+            if op == AssignOp::QQ && let Expr::Ident(n) = te && self.is_local_expr(target) && let Some(v) = sc.lookup(n) {
+                if pa { st.param_alias.insert(v); }
+                self.note_const_view(v, tt, st);
+                let mut gs = FxSet::default();
+                if !self.globals.is_empty() { self.expr_globals(arena, value, sc, st, &mut gs); }
+                if !gs.is_empty() { st.glob_alias.entry(v).or_default().extend(gs); }
+                self.sync_glob_alias(v, st); self.intra_record_local(arena, v, value, sum, sc, st);
+            }
             if pa && let Some(v) = root { self.retain_vec_param(arena, target, v, value, sum, sc, st); }
-            self.write_pointer(arena, target, value, sum, sc, st);
-            self.intra_record_assign(arena, target, value, sum, sc, st);
+            if op == AssignOp::Set { self.write_pointer(arena, target, value, sum, sc, st); self.intra_record_assign(arena, target, value, sum, sc, st); }
+            else { self.intra_record_store(arena, target, value, false, false, sum, sc, st); }
         }
         if val_esc {
             if let Expr::Ident(n) = te && self.is_local_expr(target) && matches!(op, AssignOp::QQ | AssignOp::Add | AssignOp::Sub) {
                 if let Some(v) = sc.lookup(n) { st.alias.insert(v); }
-            } else {
-                self.taint_assign_escape(arena, target, value, sum, sc, st);
-            }
+            } else { self.taint_assign_escape(arena, target, value, sum, sc, st); }
         }
     }
 

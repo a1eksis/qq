@@ -409,19 +409,18 @@ _safety_assign(sc *SCtx, sid uint, st *State) uses alloc mem io:
  // Pure reads need no reservation. An owning name can move even without a call.
  if indirect!=NO && (vk>EK_IDENT || (vk==EK_IDENT && sc.sum.is_move_expr(sm,sc_))):
   reserve.address(sc,st,sa,if tek==EK_INDEX: ctx.exprs[sa].a else: sa)
- is_set = sb == AO_SET; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
+ is_set = sb == AO_SET; is_store = is_set || sb == AO_QQ; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
  sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
- rhs_e = is_set && is_loc && sc_esc; pa = if rhs_e: is_param_alias_expr(sc, st, sc_) else: false
- tt=sm.einfo[sa].ty; view=is_set && view_coerce.borrow_view(sm,sc_,tt)
- is_disc = is_set && tek == EK_IDENT && ctx.exprs[sa].s == "_"; dest = if is_disc: drop_live.DEST_DISC elif is_set || sb == AO_QQ: view_coerce.view_dest(sc,sc_,tt) else: drop_live.DEST_READ
+ rhs_e = is_set && is_loc && sc_esc; tt=sm.einfo[sa].ty; view=is_store && view_coerce.borrow_view(sm,sc_,tt)
+ pa = if is_store && (sc_esc || view): is_param_alias_expr(sc, st, sc_) else: false
+ is_disc = is_set && tek == EK_IDENT && ctx.exprs[sa].s == "_"; dest = if is_disc: drop_live.DEST_DISC elif is_store: view_coerce.view_dest(sc,sc_,tt) else: drop_live.DEST_READ
  use moved=vec.new<BEdge>()
  if rhs_e && !is_disc && st.borrows.len>0: safety_field.assign_views(sc,st,sc_,sa,sm.sinfo[sid].is_new,&moved)
- if is_set && !is_disc: safety_index.check_stored_value(sc, sc_, tt)
- elif sb == AO_QQ && !is_disc: view_coerce.check_temp_owner_view(sc, sc_, tt)
+ if is_store && !is_disc: safety_index.check_stored_value(sc, sc_, tt)
  vesc = if vk<=EK_NONE: false elif sb==AO_QQ && !is_disc: safety_expr.lazy_expr(sc,sc_,st,dest) else: safety_expr.safety_expr(sc,sc_,st,dest)
  sc.idx_own.len = im
  if is_disc: return
- if is_set || sb == AO_QQ: vesc = safety_projection.stored_escape(sc, sc_, tt, vesc, st)
+ if is_store: vesc = safety_projection.stored_escape(sc, sc_, tt, vesc, st)
  if is_set && is_loc:
   vid = sm.einfo[sa].r1
   if !sc.skip_send: check_chan_send(sc, tt, fi, ln, col)
@@ -442,7 +441,7 @@ _safety_assign(sc *SCtx, sid uint, st *State) uses alloc mem io:
   safety_index.note_const_view(sc, vid, tt)
   if sm.sinfo[sid].is_new: drop_live.reg_elig(sc, st, vid, tt, fi, ln, col, false, false)
   return
- need_own = is_set && (sc_esc || view)
+ need_own = is_store && (sc_esc || view)
  own = if need_own: expr_owners(sc, sc_, st,view) else: own_new()
  owning = is_set && sc.sum.is_owning_expr(sm,sa)
  restored = owning && tek==EK_DEREF && drop_field.restore_param(sc,st,ctx.exprs[sa].a)
@@ -458,8 +457,8 @@ _safety_assign(sc *SCtx, sid uint, st *State) uses alloc mem io:
  if owning && !restored: drop_field.note_replace(sc, st, sid, sa, skip_t, &own)
  invalidate_target(sc, st, sa, sa | (1 << 30), fi, ln, col); drop_live.note_arm(sc, true, sid, sa, st)
  if !sc.in_trust && (st.arena.len > 0 || st.intra_e.len > 0) && ((owning && !restored) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa, fi, ln, col)
- if is_set:
-  if st.cpaths.len > 0 || tek == EK_INDEX:
+ if is_store:
+  if is_set && (st.cpaths.len > 0 || tek == EK_INDEX):
    vp = extract_var_path(sc, sa); if vp.ok: state_revive_path(sc, st, vp.vid, vp.path)
   if need_own:
    if safety_util.is_escape_expr_ty(sm, sa) && escape_store_target(sc, st, sa, false) == "global variable":
@@ -470,8 +469,20 @@ _safety_assign(sc *SCtx, sid uint, st *State) uses alloc mem io:
     for v in aliases: state_add_owners(st,v,&own)
    if rt!=NO { state_add_owners(st, rt, &own); safety_ptr_view.retain_vec_param(sc,st,sa,rt,sc_) }
    safety_index.store_indirect_owners(sc, st, sa, rt, &own)
-  if tek in EK_FIELD,EK_DEREF,EK_INDEX: safety_pointer.write_pointer(sc,st,sa,sc_)
-  safety_intra.record_assign(sc, sa, sc_, st)
+  if sb == AO_QQ && is_loc:
+   v = sm.einfo[sa].r1
+   if v < st.flags.len:
+    if pa: st.flags[v] |= FL_PAL
+    safety_index.note_const_view(sc, v, tt)
+    if sm.globals.len > 0 && (sc_esc || view):
+     use gs = vec.new<uint>(); expr_globals(sc, sc_, st, &gs)
+     if gs.len > 0 { for g in gs { _=state_add_edge(&st.glob_alias, v, g) }; st.flags[v] |= FL_EDGED }
+    safety_glob.sync_glob_alias(v, st)
+    safety_intra.record_local(sc, v, sc_, st)
+  if is_set:
+   if tek in EK_FIELD,EK_DEREF,EK_INDEX: safety_pointer.write_pointer(sc,st,sa,sc_)
+   safety_intra.record_assign(sc, sa, sc_, st)
+  else: safety_intra.record_store(sc, sa, sc_, false, false, st)
  if vesc:
   if is_loc && (sb == AO_QQ || sb == AO_ADD || sb == AO_SUB):
    v = sm.einfo[sa].r1

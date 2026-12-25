@@ -1,0 +1,80 @@
+"""Check command names, aliases, help output and error exits for both compiler CLIs."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_help(qq, work, *, seed=False):
+    """Check successful help on stdout and usage errors on stderr."""
+    env = dict(os.environ, HOME=str(work), USERPROFILE=str(work),
+               QQ_CACHE=str(work / "cache"), QQ_STD=str(ROOT / "std"))
+
+    def run(*args, status=0):
+        result = subprocess.run([str(qq), *args], env=env, capture_output=True, timeout=15)
+        assert result.returncode == status, (args, result)
+        if status == 0:
+            assert result.stdout and not result.stderr, (args, result)
+        else:
+            assert result.stderr and not result.stdout, (args, result)
+        return result
+
+    top = run().stdout
+    assert top.startswith(b"qq ")
+    for args in [("-h",), ("--help",), ("help",)]:
+        assert run(*args).stdout == top
+    unknown = run("__unknown_command__", status=2)
+    assert b"unknown" in unknown.stderr and top in unknown.stderr
+    if seed:
+        return
+    commands = ("build run test t d check c sigs s explain sym find std impact refs context x "
+                "map m verify v ownership cost safety audit doc fmt view init serve lsp update get "
+                "add rm sync tidy list pkg-verify cache info vendor why version guide bench "
+                "doctor lint refactor").split()
+    advertised = {"help": "help"}
+    for row in top.decode().splitlines()[1:]:
+        for item in row.split(" | "):
+            # Multiple aliases can share a command, as in t=test and d=test.
+            spellings = item.split()[0].split("=")
+            assert len(spellings) <= 2 and all(spellings) and len(set(spellings)) == len(spellings), item
+            first, target = spellings[0], spellings[-1]
+            assert first not in advertised, ("duplicate command or alias", item)
+            assert advertised.get(target, target) == target, ("alias chain", item)
+            advertised[first] = advertised[target] = target
+    assert set(commands) <= advertised.keys(), set(commands) - advertised.keys()
+    pages = {cmd: run("help", cmd).stdout for cmd in advertised}
+    for cmd, canonical in advertised.items():
+        explicit = pages[cmd]
+        if canonical == "get":
+            canonical = "add"
+        assert pages[canonical] == explicit, (cmd, canonical)
+        usage = explicit.splitlines()[0].split()
+        assert (len(usage) >= 3 and usage[:2] == [b"usage:", b"qq"]
+                and canonical.encode() in usage[2].split(b"|")), (cmd, usage)
+        expected = run("version").stdout if cmd == "version" else explicit
+        for flag in ("-h", "--help"):
+            assert run(cmd, flag).stdout == expected, (cmd, flag)
+    assert run("__unknown_command__", "--", "--help", status=2).stderr == unknown.stderr
+    for args in [("help", "__unknown_command__"), ("__unknown_command__", "--help"), ("help", ""),
+                 ("check", "--unknown-flag"), ("sigs", "--unknown-flag"), ("build", "--target")]:
+        run(*args, status=2)
+
+
+def check_help_pair(qq, qqc, root):
+    for compiler, seed in ((qq, False), (qqc, True)):
+        if compiler is not None:
+            work = root / ("help_stage0" if seed else "help")
+            work.mkdir()
+            check_help(compiler.resolve(), work, seed=seed)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        check_help_pair(args.qq, args.qqc, Path(directory))

@@ -12,13 +12,15 @@ from pathlib import Path
 if __package__:
     from .cases.composition import _RECORD_STORE
     from .cli_resources_actions import check_cost, check_fmt, check_impact, check_init, check_refactor
-    from .cli_resources_pkg import check_hardening, check_help, check_local_pkg_identity, check_publication
+    from .cli_resources_pkg import check_hardening, check_local_pkg_identity, check_publication
     from .query_session import session
+    from .test_cli_help import check_help_pair
 else:
     from cases.composition import _RECORD_STORE
     from cli_resources_actions import check_cost, check_fmt, check_impact, check_init, check_refactor
-    from cli_resources_pkg import check_hardening, check_help, check_local_pkg_identity, check_publication
+    from cli_resources_pkg import check_hardening, check_local_pkg_identity, check_publication
     from query_session import session
+    from test_cli_help import check_help_pair
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = "selfhost/src/main.qq"
@@ -337,13 +339,7 @@ if __name__ == "__main__":
     qq = args.qq.resolve()
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        help_dir = root / "help"
-        help_dir.mkdir()
-        check_help(qq, help_dir)
-        if args.stage0:
-            seed_dir = root / "help_stage0"
-            seed_dir.mkdir()
-            check_help(args.stage0.resolve(), seed_dir, seed=True)
+        check_help_pair(qq, args.stage0, root)
         check_local_pkg_identity(qq, root / "local_pkg")
         alloc_dir = root / "alloc"
         alloc_dir.mkdir()

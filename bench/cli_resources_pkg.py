@@ -1,4 +1,4 @@
-"""Exercise local package paths, publication, help and resource limits."""
+"""Exercise local package paths, publication and resource limits."""
 import json
 import os
 import shutil
@@ -153,51 +153,6 @@ def check_hardening(cli, tmp, base_env):
         for fn in ("m.c", "m.h", "m.def"):
             assert (clib_out / fn).read_text() == "keep"
             assert not (clib_dir / fn).is_symlink() and (clib_dir / fn).is_file() and (clib_dir / fn).stat().st_size > 0
-
-
-def check_help(qq, work, *, seed=False):
-    """Check successful help on stdout and usage errors on stderr."""
-    env = dict(os.environ, HOME=str(work), USERPROFILE=str(work),
-               QQ_CACHE=str(work / "cache"), QQ_STD=str(ROOT / "std"))
-
-    def run(*args, status=0):
-        result = subprocess.run([str(qq), *args], env=env, capture_output=True, timeout=15)
-        assert result.returncode == status, (args, result)
-        if status == 0:
-            assert result.stdout and not result.stderr, (args, result)
-        else:
-            assert result.stderr and not result.stdout, (args, result)
-        return result
-
-    top = run().stdout
-    assert top.startswith(b"qq ")
-    for args in [("-h",), ("--help",), ("help",)]:
-        assert run(*args).stdout == top
-    unknown = run("__unknown_command__", status=2)
-    assert b"unknown" in unknown.stderr and top in unknown.stderr
-    if seed:
-        return
-    commands = ("build run test t d check c sigs s explain sym find std impact refs context x "
-                "map m verify v ownership cost safety audit doc fmt view init serve lsp update get "
-                "add rm sync tidy list pkg-verify cache info").split()
-    advertised = {"help": "help"}
-    for row in top.decode().splitlines()[1:]:
-        for item in row.split(" | "):
-            names = item.split()[0].split("=")
-            for name in names:
-                advertised[name] = names[-1]
-    assert set(commands) <= advertised.keys(), set(commands) - advertised.keys()
-    for cmd, canonical in advertised.items():
-        explicit = run("help", cmd).stdout
-        if cmd != canonical:
-            assert run("help", canonical).stdout == explicit, (cmd, canonical)
-        expected = run("version").stdout if cmd == "version" else explicit
-        for flag in ("-h", "--help"):
-            assert run(cmd, flag).stdout == expected, (cmd, flag)
-    assert run("__unknown_command__", "--", "--help", status=2).stderr == unknown.stderr
-    for args in [("help", "__unknown_command__"), ("__unknown_command__", "--help"), ("help", ""),
-                 ("check", "--unknown-flag"), ("sigs", "--unknown-flag"), ("build", "--target")]:
-        run(*args, status=2)
 
 
 def check_publication(run, work, env):

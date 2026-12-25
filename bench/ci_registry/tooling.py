@@ -4,6 +4,7 @@ def suites(c):
         ("lsp_refs_workspace", c.sh),
         ("lsp_session", c.sh),
         ("test_cli_bench", c.sh),
+        ("test_cli_help", c.both),
         ("test_cli_lint", c.sh),
         ("test_doc_html", c.sh),
         ("test_doctor", c.sh),

@@ -388,6 +388,7 @@ compress_str(s str) str.Buf uses alloc: compress_str_crc(s,bytes.crc32(s) as uin
 /// Incremental gzip compression into a single RFC 1952 member.
 struct Encoder:
  _pending str.Buf
+ _window vec.Vec<u32>
  _bits, _nbits uint
  _crc, _size word
  _started bool
@@ -402,15 +403,15 @@ encoder(level uint=6) Encoder: Encoder{_level=level}
 // Hold the last block until finish so only that block sets BFINAL.
 // After the first block, pending starts with the previous 32 KiB of history.
 Encoder._block(dst *str.Buf,last bool) uses alloc:
+ table=if _started: _window.take() else: dynamic.window(_pending.len)
  s=_pending.as_str(); start=if _started: _WSIZE else: 0; n=s.len-start
  if !_started: _header(dst)
  _crc=bytes.crc32(s[start..],_crc); _size+=n as word
- if last&&!_started: dynamic.deflate_level_into(s,dst,_level)
+ bb,bn=dynamic.history_block_into(s,start,dst,last as uint,_bits,_nbits,_level,table[..])
+ _bits=bb; _nbits=bn
+ if last { table.close(); _pending.clear() }
  else:
-  bb,bn=dynamic.history_block_into(s,start,dst,last as uint,_bits,_nbits,_level)
-  _bits=bb; _nbits=bn
- if last: _pending.clear()
- else:
+  _window.close(); _window=table
   bytes.copy_within(_pending[..],0,_pending.len-_WSIZE,_WSIZE)
   _pending.truncate(_WSIZE); _started=true
 
@@ -435,7 +436,7 @@ Encoder.finish(dst *str.Buf) uses alloc:
  _reset()
 
 /// Discards unfinished input and frees the staging buffer.
-Encoder.close() uses alloc { _pending.close(); _reset() }
+Encoder.close() uses alloc { _pending.close(); _window.close(); _reset() }
 
 test "deflate and gzip encoder basics":
  d0=deflate_str("")

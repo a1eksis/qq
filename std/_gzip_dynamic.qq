@@ -76,14 +76,30 @@ _best(s str,pos,lim,v,ml uint,head,prev const []u32,chain uint) (uint,uint):
   v=prev[(cand+shift)&_WMASK] as uint; chain--
  (ml,dist)
 
+// One allocation holds the hash heads, circular links and at most one token per byte.
+pkg window(n uint) vec.Vec<u32> uses alloc: vec.zeros<u32>(_HSIZE+_WSIZE+n)
+
+// A nonfinal block advances 65,535 bytes, or minus one modulo the ring size.
+// Move each link forward one slot and drop references before the retained window.
+_slide(table []u32,delta uint):
+ head=table[.._HSIZE]; prev=table[_HSIZE.._HSIZE+_WSIZE]
+ carry=prev[_WMASK] as uint
+ for i.._WSIZE:
+  v=head[i] as uint
+  head[i]=if v>delta: (v-delta) as u32 else: 0
+  v=prev[i] as uint
+  prev[i]=if carry>delta: (carry-delta) as u32 else: 0
+  carry=v
+
 // `tokens` stores literals directly and matches as high-bit | (length << 16) | distance.
-_block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) uses alloc:
+_block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,uint) uses alloc:
+ chain_limit=if level<=1: _CHAIN_FAST elif level>=9: _CHAIN_BEST else: _CHAIN_MID
  blk_start=out.len; saved_bb=bb; saved_bn=bn
  lf uint[286]; df uint[30]; ll byte[286]; dl byte[30]; lc uint[286]; dc uint[30]
- use heads=vec.zeros<u32>(_HSIZE); use links=vec.zeros<u32>(_WSIZE)
- head=heads.as_slice(); prev=links.as_slice()
- use tokens=vec.with_cap<u32>(s.len-start)
- pos=start; n=s.len; hist=if start>_WSIZE: start-_WSIZE else: 0
+ head=table[.._HSIZE]; prev=table[_HSIZE.._HSIZE+_WSIZE]
+ tokens=table[_HSIZE+_WSIZE..]; used_tokens=0
+ // Only the final two triples straddle the previous block boundary.
+ pos=start; n=s.len; hist=if start>0: start-2 else: 0
  while hist<start&&hist+3<=n:
   h=_hash(s,hist); prev[hist&_WMASK]=head[h]; head[h]=(hist+1) as u32; hist++
  lazy=chain_limit>=_CHAIN_MID
@@ -100,7 +116,7 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
    // Start each symbol at one and estimate bit widths from the current token counts.
    // Charge five bits for the distance symbol plus its actual extra bits.
    if lazy&&3<=ml<=4&&dist>4:
-    scale=clz(tokens.len+lf.len); cost=0
+    scale=clz(used_tokens+lf.len); cost=0
     for i..ml: cost+=clz(lf[s[pos+i] as uint]+1)-scale
     length_bits=clz(lf[254+ml]+1)-scale
     if cost<=length_bits+5+(_dist_code(dist)>>18): ml=0
@@ -119,14 +135,14 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
      if deep||chain_limit==_CHAIN_FAST: { pending=next_ml; pending_d=next_d }
      ml=0
   if ml>=3:
-   tokens.push((_MATCH|(ml<<16)|dist) as u32)
+   tokens[used_tokens]=(_MATCH|(ml<<16)|dist) as u32; used_tokens++
    c=_len_code(ml); lsym=c&511; ds=_dist_code(dist); dsym=ds&31
    lf[lsym]++; df[dsym]++; extra_bits+=(c>>14)+(ds>>18)
    end=pos+ml; p=pos+1
    while p<end&&n-p>=3: { h=_hash(s,p); prev[p&_WMASK]=head[h]; head[h]=(p+1) as u32; p++ }
    pos=end
   else:
-   b=s[pos] as uint; tokens.push(b as u32); lf[b]++
+   b=s[pos] as uint; tokens[used_tokens]=b as u32; used_tokens++; lf[b]++
    pos++
  lf[256]++
  has_dist=false
@@ -183,7 +199,7 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
   inv=size^0xffff; out.push_byte(inv as byte); out.push_byte((inv>>8) as byte)
   out.push(s[start..])
   return (bb,bn)
- for raw_t in tokens[..]:
+ for raw_t in tokens[..used_tokens]:
   t=raw_t as uint
   if (t&_MATCH)!=0:
    ml=(t>>16)&511; dist=t&0xffff; c=_len_code(ml); sym=c&511; eb=(c>>14)&255; extra=(c>>9)&31
@@ -198,13 +214,14 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
 
 /// Writes one dynamic-Huffman block and preserves the pending bit state.
 pkg block_into(s str,out *str.Buf,bfinal,bb,bn,level uint) (uint,uint) uses alloc:
- chain=if level<=1: _CHAIN_FAST elif level>=9: _CHAIN_BEST else: _CHAIN_MID
- _block(s,0,out,bfinal,bb,bn,chain)
+ use table=window(s.len)
+ _block(s,0,out,bfinal,bb,bn,level,table[..])
 
 /// Writes a dynamic block for new bytes after an in-window history prefix.
-pkg history_block_into(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint) (uint,uint) uses alloc:
- chain=if level<=1: _CHAIN_FAST elif level>=9: _CHAIN_BEST else: _CHAIN_MID
- _block(s,start,out,bfinal,bb,bn,chain)
+pkg history_block_into(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,uint) uses alloc:
+ bb,bn=_block(s,start,out,bfinal,bb,bn,level,table)
+ if bfinal==0: _slide(table,s.len-_WSIZE)
+ (bb,bn)
 
 /// Appends dynamic-Huffman blocks using the level 1, 6, or 9 chain profile.
 deflate_level_into(s str,out *str.Buf,level uint) uses alloc:

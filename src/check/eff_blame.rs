@@ -135,7 +135,8 @@ impl Checker<'_> {
                 let cal = &self.fns[ci];
                 if cal.effective_effects().0 & bit.0 != 0 && !self.drops.helpers.contains_key(&cal.id) {
                     let reason = format!("calling '{}' requires {eff_name}", self.fmt_callee_name(self.fns[fi].module, cal.id));
-                    return Some(EffectOrigin { span: self.fns[fi].span, reason, chain: self.build_chain(root, fi, &parent) });
+                    let span = if self.drops.helpers.contains_key(&self.fns[fi].id) { cal.span } else { self.fns[fi].span };
+                    return Some(EffectOrigin { span, reason, chain: self.build_chain(root, fi, &parent) });
                 }
             }
         }

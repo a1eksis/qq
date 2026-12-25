@@ -208,29 +208,36 @@ impl Checker<'_> {
         Some(self.types.closure(ep, er, ee))
     }
 
+    fn erased_bound(&mut self, arena: &Arena, span: Span, fid: FnId, allowed: Effects, label: &str) {
+        let f = &self.fns[fid.0 as usize];
+        let extra = f.effective_effects().diff(allowed);
+        let missing = Effects(extra.0 & Effects::ENFORCED.0);
+        if missing.is_empty() { return; }
+        let origin = self.blame_fn_effect(arena, fid.0 as usize, missing).or_else(|| {
+            let declared = Effects(f.declared_effects.0 & missing.0);
+            (!f.is_private && !declared.is_empty()).then(|| crate::span::EffectOrigin {
+                span: f.span, reason: format!("function signature requires {}", declared.format()), chain: Vec::new(),
+            })
+        });
+        self.diags.error("E105", span, format!("{label} performs undeclared effect(s): {}", missing.format()));
+        self.diags.items.last_mut().unwrap().origin = origin;
+    }
+
     // Implicit cleanup and borrowed callback edges can both add effects late.
-    pub(super) fn check_erased_effects(&mut self) {
+    pub(super) fn check_erased_effects(&mut self, arena: &Arena) {
         let mut fn_bounds: Vec<_> = self.erased.fn_bounds.iter().map(|(id, &b)| (id.0, b)).collect();
         fn_bounds.sort_by_key(|&(id, _)| id);
         for (_, (span, fid, allowed)) in fn_bounds {
-            let extra = self.fns[fid.0 as usize].effective_effects().diff(allowed);
-            let missing = Effects(extra.0 & Effects::ENFORCED.0);
-            if !missing.is_empty() {
-                self.diags.error("E105", span, format!("closure performs undeclared effect(s): {}", missing.format()));
-            }
+            self.erased_bound(arena, span, fid, allowed, "closure");
         }
-        for &(span, invoke, close, effects) in &self.erased.bounds {
+        for i in 0..self.erased.bounds.len() {
+            let (span, invoke, close, effects) = self.erased.bounds[i];
             if let Some(msg) = close.and_then(|id| self.invalid_close(id)) {
                 self.diags.error("E116", span, msg);
             }
-            let targets = [("invocation", Some(invoke), effects), ("cleanup", close, effects.union(Effects::ALLOC))];
-            for (phase, id, allowed) in targets {
-                let Some(id) = id else { continue };
-                let extra = self.fns[id.0 as usize].effective_effects().diff(allowed);
-                let missing = Effects(extra.0 & Effects::ENFORCED.0);
-                if !missing.is_empty() {
-                    self.diags.error("E105", span, format!("OwnedFn {phase} performs undeclared effect(s): {}", missing.format()));
-                }
+            self.erased_bound(arena, span, invoke, effects, "OwnedFn invocation");
+            if let Some(id) = close {
+                self.erased_bound(arena, span, id, effects.union(Effects::ALLOC), "OwnedFn cleanup");
             }
         }
     }

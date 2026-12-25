@@ -135,12 +135,20 @@ _matches(sm const *Sema, f FnInfo, sig Ty) bool:
  for i..sig.b: if sm.fparams[f.par_s+i].ty!=sm.tids[sig.a+i]: return false
  true
 
-_effects(sm *Sema, ex Expr, fid, allowed uint, phase str) uses alloc mem io:
+_effects(fc *chk.FnCtx, id, fid, allowed uint, label str) uses alloc mem io:
+ sm=fc.sm
  extra=safety_util.fn_eff(sm.fns[fid]) & EFF_ENF & ~allowed
  if extra==0: return
+ ex=sm.ctx.exprs[id]
  missing=safety_util.fmt_eff(&sm.ctx.sp,extra)
- msg=f"OwnedFn {phase} performs undeclared effect(s): {missing}"
- err_code(sm.ctx,"E105",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+ msg=f"{label} performs undeclared effect(s): {missing}"
+ orig=eff_blame.blame_fn_effect(fc,fid,extra)
+ f=&sm.fns[fid]
+ declared=f.decl_eff & extra
+ if orig.loc.line==0 && !f.is_priv && declared!=0:
+  orig.loc=SourceLoc{f.file,f.line,f.col}
+  orig.reason=pool.join2(&sm.ctx.sp,"function signature requires ",safety_util.fmt_eff(&sm.ctx.sp,declared))
+ err_fix_at(sm.ctx,"E105",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg),FX_NONE,0,"",origin=orig.loc,origin_reason=orig.reason,origin_cs=orig.cs,origin_cn=orig.cn)
 
 pkg retention_message(cleanup bool) str:
  if cleanup: "OwnedFn cleanup cannot store a reference to its environment in a global"
@@ -190,16 +198,12 @@ pkg fn_as_closure(fc *chk.FnCtx, id, fid, ein uint) uint uses alloc mem:
  ein
 
 // Both invocation and cleanup can acquire effects during late specialization.
-pkg check_bounds(sm *Sema) uses alloc mem io:
+pkg check_bounds(fc *chk.FnCtx) uses alloc mem io:
+ sm=fc.sm
  for i..sm.erased.fn_sites.len:
   site=sm.erased.fn_sites[i]
   if sm.einfo[site.id].rk!=RK_CLOSURE || sm.einfo[site.id].r1!=site.thunk: continue
-  extra=safety_util.fn_eff(sm.fns[site.target]) & EFF_ENF & ~site.allowed
-  if extra==0: continue
-  ex=sm.ctx.exprs[site.id]
-  missing=safety_util.fmt_eff(&sm.ctx.sp,extra)
-  msg=f"closure performs undeclared effect(s): {missing}"
-  err_code(sm.ctx,"E105",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+  _effects(fc,site.id,site.target,site.allowed,"closure")
  for i..sm.erased.sites.len:
   site=sm.erased.sites[i]
   ex=sm.ctx.exprs[site.id]; a=sm.erased.adapters[site.adapter]
@@ -212,8 +216,8 @@ pkg check_bounds(sm *Sema) uses alloc mem io:
    msg=f"move closure signature does not match '{sm.fmt_ty(a.dst)}'"
    err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
    continue
-  _effects(sm,ex,a.target,clos_eff(sig),"invocation")
+  _effects(fc,site.id,a.target,clos_eff(sig),"OwnedFn invocation")
   if a.cleanup==NO: continue
   msg=drop_plan.invalid_close(sm,a.cleanup)
   if msg.len!=0: err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
-  _effects(sm,ex,a.cleanup,clos_eff(sig)|EFF_ALLOC,"cleanup")
+  _effects(fc,site.id,a.cleanup,clos_eff(sig)|EFF_ALLOC,"OwnedFn cleanup")

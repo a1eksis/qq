@@ -169,7 +169,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
             c.validate_cutover(&mut arena, &modules, &mut ctx);
         } else if c.reported_cycles.is_empty() { c.complete_drops(&mut arena, &mut ctx); }
         c.report_effects(&arena, &mut ctx);
-        c.check_erased_effects();
+        c.check_erased_effects(&arena);
         c.check_freestanding();
         c.check_stack_limit(&arena);
     }

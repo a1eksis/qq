@@ -180,8 +180,14 @@ def check_report(data, returncode, require_solver_work=False):
 def check_expectation(case, diagnostics, returncode):
     """Apply the shared fixtures' code, count and message expectations to JSON."""
     expected = "pass" if case.kind == "run" else case.expected
-    text = "\n".join(f"{row['file']}:{row['line']}:{row['col']}: "
-                     f"{row['level']}[{row['code']}]: {row['msg']}" for row in diagnostics)
+    lines = []
+    for row in diagnostics:
+        lines.append(f"{row['file']}:{row['line']}:{row['col']}: {row['level']}[{row['code']}]: {row['msg']}")
+        if row["code"] == "E105" and (origin := row.get("origin")):
+            chain = origin.get("chain", ())
+            via = " (via " + " -> ".join(chain) + ")" if len(chain) > 1 else ""
+            lines.append(f"{origin['file']}:{origin['line']}:{origin['col']}: note: {origin['reason']}{via}")
+    text = "\n".join(lines)
     codes = Counter(row["code"] for row in diagnostics)
     if case.must_not_contain_re and re.search(case.must_not_contain_re, text):
         raise GateError("forbidden diagnostic text")

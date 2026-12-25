@@ -15,6 +15,9 @@ _response(cap word,ack bool,block str,split bool=false) bool!net|badh2|limit use
  cfg=h2.H2Config{}; cfg.add_setting(h2.SET_HDR_TBL,cap)
  cli,srv=_pair(&cfg)?
  dl=net.deadline_after(2000)?
+ pre byte[24]; srv.read_exact_deadline(pre[..],dl) !eof: return false
+ initial=h2.read_frame_deadline(&srv,16384,dl) !eof: return false
+ assert(initial.ftype==h2.FT_SETTINGS&&initial.payload.len==12&&initial.payload.as_str()[..2]=="\x00\x01")
  h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?
  if ack: h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl)?
  if split:
@@ -26,12 +29,12 @@ _response(cap word,ack bool,block str,split bool=false) bool!net|badh2|limit use
  assert(rs.status==200)
  true
 
-test "Before ACK the HPACK limit stays at 4096 for both smaller and larger settings":
+test "Before ACK preserves the default table and accepts advertised growth":
  b=str.buf_new()
  hpack.enc_indexed(&b,8); hpack.enc_lit_inc(&b,0,"x","1"); hpack.enc_indexed(&b,62)
  assert(_response(0,false,b.as_str())?)
- b.clear(); hpack.enc_int(&b,5,0x20,4097); hpack.enc_indexed(&b,8)
- assert(!_response(4097,false,b.as_str())?)
+ b.clear(); hpack.enc_int(&b,5,0x20,8192); hpack.enc_indexed(&b,8)
+ assert(_response(8192,false,b.as_str())?)
 
 test "After ACK the next field block must signal a required HPACK reduction":
  // A size update to 64 can span HEADERS and CONTINUATION.

@@ -1,0 +1,69 @@
+import std/crypto
+import std/encoding
+import std/str
+
+_expected_b64_hash(n uint) str:
+ match n {
+  0: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  1: "52f61f77554f03d22f4bb64f25a3cf4a8015e09545bef98861b6680d752f4a17"
+  2: "c7fc7bdc4ba8dbef1ac6f8933fa868d1cf48156c317e542b373071a3090118de"
+  3: "fbb7172d3cbc265b7e7b4d4a00c7945350373376d0559c74a7aadbd21389a6a1"
+  3073: "e2c28a48242da9f0515aab941028c752d25ca14b8a60f303295df85271424f15"
+  3074: "3c93a61ebd61f8054bc2737d16f57a1c303a2179c6b9f2c58dc831d4b8df7139"
+  6141: "dec9325f5157c3093866a55f80f893f84f77f500e7166b3bb5de588bab307c08"
+  6142: "f546e637fa5f6d2cfe0da99ce09b90f738f2cd56474df9cb707e310beb9632ec"
+  6143: "d82c60f55b35fc816d6e4aedc49a1a9fc485aced4801049bd064bc6c77eeb719"
+  6144: "9d21ca78e9370f5c064aef7d935f94403c9739cf85723cf47a458a3e5ab95e6b"
+  6145: "966aec3abec62281082db00cd61b0ae18d175732e1d80fe5106794910f9a724e"
+  6146: "c1f0cbd55090c4e66d09b2837b9a8624e1e3c7756b47e3826525cba47308b691"
+  12287: "a0fd8f3106b441bac3218792984467bffb6ace8fe285b7258d88a8cb3f7664df"
+  12288: "8c7b0c310553fb4eac7a1e871060ae1f665cae6ddd74f98ef0abde511f58947e"
+  12289: "781a95bec5c357b5d0b437cecc3d99f8a603924097ba4e6d9178155236c0a94c"
+  18432: "b92de187c97afec8c84958415d5c52a952c82eac476d7ce5b4f52a02b4294db7"
+  18433: "6a186617dc72a9ae9697c66928061a83814c25a2595c53fd437ae43086bd0ebc"
+  _: trap()
+ }
+
+_b64_for(raw str,mode encoding.Base64) str.Buf!bad_base64 uses alloc:
+ if mode==encoding.Base64.Standard: return encoding.b64_encode(raw)
+ if mode==encoding.Base64.Raw: return encoding.b64_raw_encode(raw)
+ if mode==encoding.Base64.Url: return encoding.b64url_encode(raw)
+ encoding.b64url_pad_encode(raw)
+
+_b64_unfor(encoded str,mode encoding.Base64) str.Buf!bad_base64 uses alloc:
+ if mode==encoding.Base64.Standard: return encoding.b64_decode(encoded)?
+ if mode==encoding.Base64.Raw: return encoding.b64_raw_decode(encoded)?
+ if mode==encoding.Base64.Url: return encoding.b64url_decode(encoded)?
+ encoding.b64url_pad_decode(encoded)?
+
+test "Base64 bulk blocks match independent output and round-trip all modes":
+ for n in [0,1,2,3,3073,3074,6141,6142,6143,6144,6145,6146,12287,12288,12289,18432,18433]:
+  raw_buf=str.buf_new()
+  for i..n: raw_buf.push_byte(((i*73+19)&255) as byte)
+  raw=raw_buf.as_str()
+  standard=encoding.b64_encode(raw)
+  assert(crypto.sha256_hex_buf(standard.as_str()).as_str()==_expected_b64_hash(n))
+  for mode in [encoding.Base64.Standard,encoding.Base64.Raw,encoding.Base64.Url,encoding.Base64.UrlPad]:
+   encoded=_b64_for(raw,mode)?
+   want=str.buf_from(standard.as_str())
+   if mode in encoding.Base64.Url,encoding.Base64.UrlPad:
+    plus=str.replace_all(want.as_str(),"+","-")
+    slash=str.replace_all(plus.as_str(),"/","_")
+    want=slash
+   if mode==encoding.Base64.Raw||mode==encoding.Base64.Url:
+    want=str.replace_all(want.as_str(),"=","")
+   assert(encoded.as_str()==want.as_str())
+   decoded=_b64_unfor(encoded.as_str(),mode)?
+   assert(decoded.as_str()==raw)
+   if mode in encoding.Base64.Standard,encoding.Base64.UrlPad:
+    assert(encoded.len==((n+2)/3)*4)
+   else:
+    rem=n%3
+    assert(encoded.len==(n/3)*4+(if rem==0: 0 elif rem==1: 2 else: 3))
+  if n==12289:
+   bad=encoding.b64_encode(raw)
+   bad[8193]='!'
+   dst=str.buf_from("keep")
+   rejected=false
+   encoding.b64_decode_into(bad.as_str(),&dst) !bad_base64 { rejected=true }
+   assert(rejected&&dst.as_str()=="keep")

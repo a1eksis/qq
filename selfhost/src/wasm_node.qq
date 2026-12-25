@@ -63,6 +63,16 @@ pkg bind_math(sb *Buf, link str) uses alloc:
  for name in str.split_by(_INT_MATH, ' '):
   if name == link: _math_field(sb, name)
 
+// Recheck the live value without hashing long values on every POSIX read.
+// On Windows share immutable values across aliases and leave name matching to Node.
+pkg push_getenv(sb *Buf, memory str = "mem") uses alloc:
+ sb.push("let envCache;\nfunction getenv(p,n,ol){\n")
+ sb.push(" const k=gs(p,n),v=!k.includes('\\0')&&Object.prototype.hasOwnProperty.call(process.env,k)?process.env[k]:undefined;\n")
+ sb.push(" if(typeof v!=='string')return retBytes(null,ol);\n")
+ sb.push(" const cache=envCache??=new Map(),key=process.platform==='win32'?v:k;let r=cache.get(key);\n")
+ sb.push(" if(!r||r.value!==v){const b=enc.encode(v);r={value:v,p:allocStr(b),n:BigInt(b.length)};cache.set(key,r);}\n")
+ sb.push(" if(ol)new DataView("); sb.push(memory); sb.push(".buffer).setBigUint64(ol>>>0,r.n,true);return r.p;\n}\n")
+
 pkg push_math_imports(sb *Buf) uses alloc:
  sb.push("const qqMath={")
  for name in str.split_by(_LIBM, ' '): _math_field(sb, name)
@@ -207,6 +217,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push(NODE_OUTPUT)
  sb.push("const allocStr=(b)=>{const p=inst.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
  sb.push("const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
+ push_getenv(&sb)
  push_math_imports(&sb)
  sb.push("inst=new WebAssembly.Instance(mod,{env:{\n")
  sb.push(" ...qqMath,\n")
@@ -239,7 +250,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push("  const r=cp.spawnSync(av[0],av.slice(1),{stdio:'inherit'});\n")
  sb.push("  return(r.error||r.status===null)?-1:(r.status|0);\n },\n")
  sb.push(" capture_proc(ptrs,lens,argc,maxB,outP){return captureProc(ptrs,lens,argc,maxB,outP);},\n")
- sb.push(" getenv(p,n,ol){const v=process.env[gs(p,n)];return retBytes(v===undefined?null:enc.encode(v),ol);},\n")
+ sb.push(" getenv,\n")
  sb.push(" clock_ns(){return process.hrtime.bigint()-t0;},\n")
  sb.push(UNIX_MS_IMPORT)
  sb.push(" sys_random(p,n){try{const s=sl(p,n);if(s.length)crypto.randomFillSync(s);return 0;}catch(_){return -1;}},\n")

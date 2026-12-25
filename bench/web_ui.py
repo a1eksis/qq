@@ -16,9 +16,16 @@ def check_output(qq: Path, release: bool) -> None:
     source = r"""import std/io
 import std/os
 import std/str
-main() uses io alloc:
+main() uses io alloc mem:
+ // The Node runners reuse guest storage across lookups of different names.
+ assert(os.env("toString")==none)
+ assert((os.env("constructor") ?? "")=="own")
+ plain=os.env("QQ_INPUT_TEXT") ?? ""
+ empty=os.env("QQ_INPUT_EMPTY") ?? "missing"
  assert((os.env("\xef\xbb\xbfQQ_INPUT_TEXT") ?? "") == "leading")
- assert((os.env("QQ_INPUT_TEXT") ?? "") == "plain")
+ assert(plain=="plain"&&empty=="")
+ assert(plain.ptr==(os.env("QQ_INPUT_TEXT") ?? "").ptr)
+ assert(empty.ptr==(os.env("QQ_INPUT_EMPTY") ?? "missing").ptr)
  b=str.repeat("a",131072)
  io.print(b.as_str())
  for i..b.len: b[i]='b'
@@ -34,7 +41,9 @@ finish()!overflow: fail overflow
         app.write_text(source, encoding="utf-8")
         for target in ("wasm32", "web"):
             cmd = [qq, "run", "-t", target, *(["--release"] if release else []), app]
-            env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_INPUT_TEXT="plain")
+            env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_INPUT_TEXT="plain", QQ_INPUT_EMPTY="")
+            env.pop("TOSTRING" if os.name == "nt" else "toString", None)
+            env["constructor"] = "own"
             env["\ufeffQQ_INPUT_TEXT"] = "leading"
             p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=30)
             assert p.returncode == 1 and p.stdout == b"a" * 131072 + b"\xff\0\n\n", (cmd, p.returncode, len(p.stdout))

@@ -1,0 +1,40 @@
+/// Layout shared by the zero-libc x86-64 and AArch64 Linux allocators.
+/// A small slot has a 16-byte header containing the class and the slab base.
+/// Large allocations keep their page-rounded mapping length in the first word.
+/// Each class retains its first slab. On the first refill after a successful
+/// release, retain another if their total would fit 256 payloads and 4 MiB.
+/// Retained slots carry a zero slab pointer and return to the hot list.
+/// PRIMARY identifies the only retained slab that may still be growing.
+/// RECLAIMED records the last release length since growing the retained set.
+/// Other slabs are linked into the bin while they have room to allocate.
+/// A slab's live count includes cached slots. Only the class lock changes it.
+/// A free slot holds its next pointer and, in a worker cache, its list depth.
+pkg const CLASSES = 13
+pkg const BINS = CLASSES * 64
+pkg const HOT = 8
+pkg const HEAD = 16
+pkg const PRIMARY = 24
+pkg const KEEP_BYTES = 32
+pkg const RECLAIMED = 40
+pkg const MAX_KEEP = 4 * 1024 * 1024
+pkg const KEEP_SHIFT = 8
+pkg const FREE = 0
+pkg const CUR = 8
+pkg const END = 16
+pkg const LIVE = 24
+pkg const NEXT = 32
+pkg const PREV_LINK = 40
+pkg const HEADER = 48
+
+// Each cache has an owner stack top followed by one list per class. The top
+// is only an address bound. We never read another thread's stack or TLS.
+// A collision or a stack crossing a hash boundary falls back to the class lock.
+pkg const CACHE_BYTES = 128
+pkg const CACHE_MASK = 255 * CACHE_BYTES
+pkg const CACHE_SHIFT = 21 - 7
+pkg const WORKER_STACK = linux_abi.THREAD_MAP - linux_abi.THREAD_GUARD - 64
+// Only retained slabs can supply more than four cached slots per class.
+// This caps the number of otherwise empty slabs pinned by a live worker.
+pkg const CACHE_DEPTH = 4
+pkg const PRIMARY_DEPTH = 128
+pkg const HEAP = BINS + 64 + CACHE_MASK + CACHE_BYTES

@@ -1,0 +1,73 @@
+/// Direct Linux heap checks for cross-thread ownership and slab reclamation.
+
+import std/sync
+
+// Consume a few entire slabs at each class boundary. Keep every third slot
+// live while freeing in reverse order, then check those slots before reuse.
+_batch(size,count uint) uses alloc mem panic:
+ slots=alloc(count*8) as *uint
+ for i..count:
+  p=alloc(size)
+  assert((p as uint)&15==0)
+  p[0]=i as byte
+  p[size-1]=(i+7) as byte
+  slots[i]=p as uint
+ for j..count:
+  i=count-1-j
+  if i%3!=0 { p=slots[i] as *byte; free(p) }
+ for i..count:
+  if i%3==0:
+   p=slots[i] as *byte
+   assert(p[0]==i as byte&&p[size-1]==(i+7) as byte)
+   free(p)
+ free(slots)
+
+struct _Job: slots uint[104]
+
+_size(i uint) uint: 16<<(i%13)
+
+_make(raw uint) uses alloc mem panic:
+ job=raw as *_Job
+ for i..104:
+  n=_size(i)
+  p=alloc(n)
+  p[0]=i as byte
+  p[n-1]=(i+31) as byte
+  job.slots[i]=p as uint
+
+_consume(raw uint) uses alloc mem panic:
+ job=raw as *_Job
+ for i..104:
+  n=_size(i)
+  p=job.slots[i] as *byte
+  q=realloc(p,n+1)
+  assert(q[0]==i as byte&&q[n-1]==(i+31) as byte)
+  r=realloc(q,16)
+  assert(r[0]==i as byte)
+  free(r)
+
+_nested(raw uint) uses alloc mem sync panic:
+ // A child returns live results. Its parent exits with cached slots.
+ t=sync.spawn(_make,raw) !thread: trap()
+ assert(t.join()==0)
+ _consume(raw)
+ _make(raw)
+ // Leave the largest cache populated while live results outlast this worker.
+ _batch(65536,8)
+
+main() uses alloc mem sync panic io:
+ for i..13: _batch(_size(i),4096>>i)
+ // Each batch fits the address limit independently. Retaining the peak for
+ // all three classes at once exceeds it.
+ _batch(16384,1024)
+ _batch(32768,512)
+ _batch(65536,256)
+ a=_Job{}
+ b=_Job{}
+ for _..64:
+  t=sync.spawn(_nested,(&a) as uint) !thread: trap()
+  u=sync.spawn(_nested,(&b) as uint) !thread: trap()
+  assert(t.join()==0&&u.join()==0)
+  _consume((&a) as uint)
+  _consume((&b) as uint)
+ puts("ok")

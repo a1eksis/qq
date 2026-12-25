@@ -1,22 +1,15 @@
 /// Zero-libc Linux AArch64 slab/freelist allocator with per-class ARMv8.0 LL/SC 3-state futex locks.
-///
-/// Layout (16B header immediately before every returned 16B-aligned user pointer `p`):
-/// - Small (`size <= 65536`): `cls in 0..13`, `usable = 16 << cls`, `slot = usable + 16`.
-///   `[p - 16]` holds `cls` (written once at slab carve time); `[p - 8]` holds freelist `next`.
-/// - Large (`size > 65536`): direct `mmap` with `[p - 16] = total_bytes` (4 KiB-aligned `>= 69632`).
-/// - `.bss` state at `heap_off` (64B-aligned): 13 cache-line-padded 64B bins
-///   `{lock u32, pad u32, freelist u64, bump_cur u64, bump_end u64}` + `mt_active u32` at `+832`.
-///   Single-threaded binaries (and multithreaded binaries before the first `clone`) run lock-free.
+/// Shared layouts and cache bounds are in linux_slab.qq.
 
+import linux_slab.*
 import a64_asm.*; import a64_rt: emit_glob_addr; import a64_linux: svc
 import linux_abi.*
 
 _TRAP_OOM = 0x12
 _FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
-_NUM_CLASSES = 13
-BINS_SZ = 832 // 13 * 64B cache-line-aligned bins
-MT_OFF_REL = 832
-HEAP_SZ = 896 // 13 bins + dedicated 64B cache line for `mt_active`
+BINS_SZ = BINS
+MT_OFF_REL = BINS
+HEAP_SZ = HEAP
 
 // ARMv8.0 LL/SC + spin-wait hint (zero LSE requirement).
 _yield(a *Asm) uses alloc: a.emit(0xd503203f)
@@ -60,58 +53,142 @@ emit_lock_slow(a *Asm) uint uses alloc:
  a.patch_cbz_here(j_ok, 12); a.ret()
  p
 
-/// `alloc(X0=size) -> X0`: 16B-aligned pointer (`0 -> 1`, `>= 2^63` or `mmap` failure -> `trap_pos`).
+// X13 addresses the worker's slot. X14 is the current stack pointer.
+_cache_addr(a *Asm, mt_off uint) uses alloc:
+ a.mov_sp(14, SP); a.lsr_imm(13, 14, CACHE_SHIFT)
+ a.log_imm(0x92000000, 13, 13, encode_logical_imm(CACHE_MASK))
+ emit_glob_addr(a, 15, mt_off + 64); a.add(13, 13, 15)
+
+pkg cache_enter(a *Asm, mt_off uint) uses alloc:
+ _cache_addr(a, mt_off)
+ retry = a.pos()
+ a.ldaxr(15, 13); busy = a.reserve()
+ a.stlxr(12, 14, 13); a.cbnz(12, (retry as int) - (a.pos() as int))
+ a.patch_cbnz_here(busy, 15); a.clrex()
+
+// The child has returned and SP is back at its stack top. Reserve the entry
+// with a non-stack tag while free() returns its slots to the shared bins.
+pkg cache_leave(a *Asm, mt_off, free_pos uint) uses alloc:
+ _cache_addr(a, mt_off)
+ a.ldar(15, 13); a.cmp(15, 14); miss = a.reserve()
+ a.movz(15, 1, 0); a.stlr(15, 13)
+ a.mov_reg(19, 13); a.movz(20, CLASSES, 0)
+ scan = a.pos()
+ a.ldr_reg_lsl3(0, 19, 20); empty = a.reserve()
+ a.ldr_uoff(1, 0, 8, 0); a.str_reg_lsl3(1, 19, 20)
+ a.bl_pos(free_pos); a.b((scan as int) - (a.pos() as int))
+ a.patch_cbz_here(empty, 0); a.subs_imm(20, 20, 1); a.b_cc(CC_NE, (scan as int) - (a.pos() as int))
+ a.stlr(31, 19); a.patch_cc_here(miss, CC_NE)
+
+// Validate SP using the published bound. Only the owner may touch its lists.
+_cache(a *Asm, heap_off uint, take bool) uses alloc:
+ _cache_addr(a, heap_off + MT_OFF_REL)
+ a.ldar(15, 13); a.sub(15, 15, 14); a.mov_imm64(11, WORKER_STACK)
+ a.cmp(15, 11); miss = a.reserve()
+ a.add_lsl(13, 13, if take: 9 else: 12, 3)
+ a.ldr_uoff(15, 13, 8, 8); empty = a.reserve()
+ if take:
+  a.ldr_uoff(14, 15, 8, 0); a.str_uoff(14, 13, 8, 8); a.mov_reg(0, 15); a.ret()
+  a.patch_cbz_here(empty, 15)
+ else:
+  a.ldr_uoff(14, 15, 8, 8); a.cmp_imm(14, CACHE_DEPTH); room = a.reserve()
+  a.ldur(11, 9, -8); overflow = a.reserve()
+  a.cmp_imm(14, PRIMARY_DEPTH); full = a.reserve()
+  a.patch_cc_here(room, CC_LO)
+  a.add_imm(14, 14, 1); push = a.reserve()
+  a.patch_cbz_here(empty, 15); a.movz(14, 1, 0); a.patch_b_here(push)
+  a.stp_off(15, 14, 9, 0); a.str_uoff(9, 13, 8, 8); a.ret()
+  a.patch_cbnz_here(overflow, 11); a.patch_cc_here(full, CC_HS)
+ a.patch_cc_here(miss, CC_HI)
+
+// X10 is the bin and X11 is the multithread flag. X9 carries the class or pointer.
+_bin(a *Asm, heap_off, lock_slow uint, take, has_threads bool) uses alloc:
+ if has_threads: _cache(a, heap_off, take)
+ emit_glob_addr(a, 10, heap_off); a.add_lsl(10, 10, if take: 9 else: 12, 6)
+ if !has_threads: return
+ emit_glob_addr(a, 11, heap_off + MT_OFF_REL); a.ldr_uoff(11, 11, 4, 0)
+ single = a.reserve()
+ a.movz(14, 1, 0)
+ cas_lp = a.pos()
+ _ldaxr32(a, 12, 10); slow = a.reserve()
+ _stlxr32(a, 13, 14, 10); a.cbnz(13, (cas_lp as int) - (a.pos() as int))
+ fast = a.reserve()
+ a.patch_cbnz_here(slow, 12)
+ a.stp_pre(FP, LR, SP, -16); a.bl_pos(lock_slow); a.ldp_post(FP, LR, SP, 16)
+ a.patch_cbz_here(single, 11); a.patch_b_here(fast)
+
+_unlock(a *Asm, has_threads bool) uses alloc:
+ if has_threads:
+  single = a.reserve()
+  u_lp = a.pos()
+  _ldaxr32(a, 12, 10); _stlxr32(a, 13, 31, 10); a.cbnz(13, (u_lp as int) - (a.pos() as int))
+  a.cmp_imm(12, 2); fast = a.reserve()
+  a.mov_reg(9, 0); _futex_sys(a, 10, _FUTEX_WAKE_PRIV, 1); a.mov_reg(0, 9)
+  a.patch_cbz_here(single, 11); a.patch_cc_here(fast, CC_NE)
+ a.ret()
+
+// Remove slab X14. PREV_LINK addresses the bin's head or the previous slab's link.
+_unlink(a *Asm, unlock uint=ast.NO) uses alloc:
+ a.ldp_off(2, 3, 14, NEXT)
+ if unlock != ast.NO:
+  // Save both links outside the mapping. Reuse the slab if munmap fails.
+  a.ldr_uoff(1, 14, 8, END); a.sub(1, 1, 14); a.mov_reg(0, 14)
+  svc(a, SYS_MUNMAP); ok = a.reserve()
+  a.str_uoff(31, 14, 8, LIVE); a.add_imm(15, 14, HEADER); a.stp_off(31, 15, 14, FREE)
+  a.b((unlock as int) - (a.pos() as int))
+  a.patch_cbz_here(ok, 0); a.str_uoff(1, 10, 8, RECLAIMED)
+ a.str_uoff(2, 3, 8, 0)
+ a.cbz(2, 2); a.str_uoff(3, 2, 8, PREV_LINK)
+
+/// Allocate a 16-byte aligned block, rounding zero up to one byte.
 emit_alloc(a *Asm, heap_off, trap_pos, lock_slow uint, has_threads bool) uint uses alloc:
  p = a.pos()
  a.movz(9, 1, 1); a.cmp(0, 9); j_large = a.reserve() // size > 65536
  a.movz(12, 16, 0); a.cmp(0, 12); a.csel(12, 0, 12, CC_HI)
- a.sub_imm(12, 12, 1); a.clz(12, 12); a.movz(9, 60, 0); a.sub(9, 9, 12) // X9 = cls (0..12)
- emit_glob_addr(a, 10, heap_off); a.add_lsl(10, 10, 9, 6) // X10 = &bins[cls]
- j_mt_lock = ast.NO
- if has_threads:
-  emit_glob_addr(a, 11, heap_off + MT_OFF_REL); a.ldr_uoff(11, 11, 4, 0)
-  j_mt_lock = a.reserve()
- acquired = a.pos()
- a.ldr_uoff(0, 10, 8, 8); j_bump = a.reserve()
- a.ldur(12, 0, -8); a.str_uoff(12, 10, 8, 8)
+ a.sub_imm(12, 12, 1); a.clz(12, 12); a.movz(9, 60, 0); a.sub(9, 9, 12)
+ _bin(a, heap_off, lock_slow, true, has_threads)
+ a.ldr_uoff(0, 10, 8, HOT); j_slab = a.reserve()
+ a.ldr_uoff(12, 0, 8, 0); a.str_uoff(12, 10, 8, HOT)
  unlock = a.pos()
- j_mt_unlock = ast.NO
- if has_threads: j_mt_unlock = a.reserve()
- a.ret()
- // Fast lazy bump carve from active slab chunk
- a.patch_cbz_here(j_bump, 0)
+ _unlock(a, has_threads)
+ a.patch_cbz_here(j_slab, 0)
  a.movz(12, 16, 0); a.lslv(12, 12, 9); a.add_imm(13, 12, 16)
- a.ldp_off(0, 14, 10, 16); a.add(15, 0, 13); a.cmp(15, 14); j_chunk = a.reserve()
- a.str_uoff(15, 10, 8, 16); a.str_uoff(9, 0, 8, 0); a.add_imm(0, 0, 16)
+ scan = a.pos()
+ a.ldr_uoff(14, 10, 8, HEAD); j_chunk = a.reserve()
+ a.ldr_uoff(0, 14, 8, FREE); j_bump = a.reserve()
+ a.ldr_uoff(15, 0, 8, 0); a.str_uoff(15, 14, 8, FREE)
+ found = a.pos()
+ a.ldr_uoff(15, 14, 8, LIVE); a.add_imm(15, 15, 1); a.str_uoff(15, 14, 8, LIVE)
  a.b((unlock as int) - (a.pos() as int))
- // Cold: mmap a new slab chunk (`chunk_sz = max(65536, usable << 3)`)
- a.patch_cc_here(j_chunk, CC_HI)
- a.lsl_imm(14, 12, 3); a.movz(15, 1, 1); a.cmp(14, 15); a.csel(14, 15, 14, CC_LO)
- a.movz(0, 0, 0); a.mov_reg(1, 14); a.movz(2, 3, 0)
+ a.patch_cbz_here(j_bump, 0)
+ a.ldp_off(0, 1, 14, CUR); a.add(15, 0, 13); a.cmp(15, 1); full = a.reserve()
+ carve = a.pos()
+ a.str_uoff(15, 14, 8, CUR)
+ a.ldr_uoff(15, 10, 8, PRIMARY); a.cmp(15, 14); a.csel(15, 31, 14, CC_EQ)
+ a.stp_off(9, 15, 0, 0); a.add_imm(0, 0, 16)
+ a.b((found as int) - (a.pos() as int))
+ a.patch_cc_here(full, CC_HI)
+ _unlink(a); a.str_uoff(31, 14, 8, PREV_LINK); a.b((scan as int) - (a.pos() as int))
+ // New zero-filled slab, sized for at least seven blocks.
+ a.patch_cbz_here(j_chunk, 14)
+ a.lsl_imm(1, 12, 3); a.movz(15, 1, 1); a.cmp(1, 15); a.csel(1, 15, 1, CC_LO)
+ a.movz(0, 0, 0); a.movz(2, 3, 0)
  a.movz(3, 0x22, 0); a.movn(4, 0, 0); a.movz(5, 0, 0)
  svc(a, SYS_MMAP)
  a.adds_imm(31, 0, 4095); j_oom0 = a.reserve()
- a.add(15, 0, 13); a.add(14, 0, 14)
- a.stp_off(15, 14, 10, 16); a.str_uoff(9, 0, 8, 0); a.add_imm(0, 0, 16)
- a.b((unlock as int) - (a.pos() as int))
- // Cold: multithreaded per-class lock/unlock
- if has_threads:
-  a.patch_cbnz_here(j_mt_lock, 11)
-  a.movz(14, 1, 0)
-  cas_lp = a.pos()
-  _ldaxr32(a, 12, 10); j_slow = a.reserve()
-  _stlxr32(a, 13, 14, 10); a.cbnz(13, (cas_lp as int) - (a.pos() as int))
-  a.b((acquired as int) - (a.pos() as int))
-  a.patch_cbnz_here(j_slow, 12)
-  a.stp_pre(FP, LR, SP, -16); a.bl_pos(lock_slow); a.ldp_post(FP, LR, SP, 16)
-  a.b((acquired as int) - (a.pos() as int))
-  a.patch_cbnz_here(j_mt_unlock, 11)
-  u_lp = a.pos()
-  _ldaxr32(a, 12, 10); _stlxr32(a, 13, 31, 10); a.cbnz(13, (u_lp as int) - (a.pos() as int))
-  a.cmp_imm(12, 2); j_wake = a.reserve()
-  a.ret()
-  a.patch_cc_here(j_wake, CC_EQ)
-  a.mov_reg(9, 0); _futex_sys(a, 10, _FUTEX_WAKE_PRIV, 1); a.mov_reg(0, 9); a.ret()
+ a.mov_reg(14, 0)
+ // Retain one new slab per repeated burst, within the class budget.
+ a.ldp_off(2, 3, 10, KEEP_BYTES); a.add(15, 2, 1); first = a.reserve()
+ once = a.reserve()
+ a.mov_imm64(2, MAX_KEEP); a.cmp(15, 2); cap = a.reserve()
+ a.lsl_imm(2, 12, KEEP_SHIFT); a.cmp(15, 2); enough = a.reserve()
+ a.patch_cbz_here(first, 2)
+ a.stp_off(14, 15, 10, PRIMARY); a.str_uoff(31, 10, 8, RECLAIMED)
+ a.patch_cbz_here(once, 3); a.patch_cc_here(cap, CC_HI); a.patch_cc_here(enough, CC_HI)
+ a.add(1, 1, 14); a.str_uoff(1, 14, 8, END)
+ a.add_imm(15, 10, HEAD); a.str_uoff(15, 14, 8, PREV_LINK); a.str_uoff(14, 10, 8, HEAD)
+ a.add_imm(0, 14, HEADER); a.add(15, 0, 13)
+ a.b((carve as int) - (a.pos() as int))
  // Large direct mmap (`size > 65536`) or OOM (`size >= 2^63`)
  a.patch_cc_here(j_large, CC_HI)
  a.cmp_imm(0, 0); j_hi = a.reserve()
@@ -126,39 +203,30 @@ emit_alloc(a *Asm, heap_off, trap_pos, lock_slow uint, has_threads bool) uint us
  a.movz(0, _TRAP_OOM, 0); a.b((trap_pos as int) - (a.pos() as int))
  p
 
-/// `free(X0=ptr)`: returns small blocks to per-class freelist, `munmap`s large blocks.
+/// Keep retained slabs hot and return other blocks to their own slab.
+/// Hold the class lock through reclamation and list updates.
 emit_free(a *Asm, heap_off, lock_slow uint, has_threads bool) uint uses alloc:
  p = a.pos()
  j_null = a.reserve()
- a.ldur(12, 0, -16); a.cmp_imm(12, _NUM_CLASSES); j_large = a.reserve()
- a.mov_reg(9, 0) // X9 = ptr (preserved across lock_slow)
- emit_glob_addr(a, 10, heap_off); a.add_lsl(10, 10, 12, 6)
- j_mt_lock = ast.NO
- if has_threads:
-  emit_glob_addr(a, 11, heap_off + MT_OFF_REL); a.ldr_uoff(11, 11, 4, 0)
-  j_mt_lock = a.reserve()
- acquired = a.pos()
- a.ldr_uoff(12, 10, 8, 8); a.stur(12, 9, -8); a.str_uoff(9, 10, 8, 8)
- j_mt_unlock = ast.NO
- if has_threads: j_mt_unlock = a.reserve()
+ a.ldur(12, 0, -16); a.cmp_imm(12, CLASSES); j_large = a.reserve()
+ a.mov_reg(9, 0)
+ _bin(a, heap_off, lock_slow, false, has_threads)
+ a.ldur(14, 9, -8); j_slab = a.reserve()
+ a.ldr_uoff(12, 10, 8, HOT); a.str_uoff(12, 9, 8, 0); a.str_uoff(9, 10, 8, HOT)
+ unlock = a.pos()
+ _unlock(a, has_threads)
  a.patch_cbz_here(j_null, 0); a.ret()
- if has_threads:
-  a.patch_cbnz_here(j_mt_lock, 11)
-  a.movz(14, 1, 0)
-  cas_lp = a.pos()
-  _ldaxr32(a, 12, 10); j_slow = a.reserve()
-  _stlxr32(a, 13, 14, 10); a.cbnz(13, (cas_lp as int) - (a.pos() as int))
-  a.b((acquired as int) - (a.pos() as int))
-  a.patch_cbnz_here(j_slow, 12)
-  a.stp_pre(FP, LR, SP, -16); a.bl_pos(lock_slow); a.ldp_post(FP, LR, SP, 16)
-  a.b((acquired as int) - (a.pos() as int))
-  a.patch_cbnz_here(j_mt_unlock, 11)
-  u_lp = a.pos()
-  _ldaxr32(a, 12, 10); _stlxr32(a, 13, 31, 10); a.cbnz(13, (u_lp as int) - (a.pos() as int))
-  a.cmp_imm(12, 2); j_wake = a.reserve()
-  a.ret()
-  a.patch_cc_here(j_wake, CC_EQ)
-  _futex_sys(a, 10, _FUTEX_WAKE_PRIV, 1); a.ret()
+ a.patch_cbnz_here(j_slab, 14)
+ a.ldr_uoff(12, 14, 8, LIVE); a.subs_imm(12, 12, 1); empty = a.reserve()
+ a.str_uoff(12, 14, 8, LIVE)
+ a.ldr_uoff(12, 14, 8, FREE); a.str_uoff(12, 9, 8, 0); a.str_uoff(9, 14, 8, FREE)
+ a.ldr_uoff(12, 14, 8, PREV_LINK); a.cbnz(12, (unlock as int) - (a.pos() as int))
+ a.ldr_uoff(12, 10, 8, HEAD); a.add_imm(13, 10, HEAD); a.stp_off(12, 13, 14, NEXT)
+ a.str_uoff(14, 10, 8, HEAD); a.cbz(12, (unlock as int) - (a.pos() as int))
+ a.add_imm(13, 14, NEXT); a.str_uoff(13, 12, 8, PREV_LINK)
+ a.b((unlock as int) - (a.pos() as int))
+ a.patch_cc_here(empty, CC_EQ)
+ _unlink(a, unlock); a.b((unlock as int) - (a.pos() as int))
  a.patch_cc_here(j_large, CC_HS)
  a.sub_imm(0, 0, 16); a.mov_reg(1, 12); svc(a, SYS_MUNMAP); a.ret()
  p
@@ -169,14 +237,14 @@ emit_realloc(a *Asm, alloc_pos, free_pos, mm_pos, trap_pos uint) uint uses alloc
  j_null = a.reserve()
  a.cbnz(1, 2); a.movz(1, 1, 0)
  a.cmp_imm(1, 0); j_hi = a.reserve()
- a.ldur(9, 0, -16); a.cmp_imm(9, _NUM_CLASSES); j_large = a.reserve()
+ a.ldur(9, 0, -16); a.cmp_imm(9, CLASSES); j_large = a.reserve()
  a.movz(10, 16, 0); a.lslv(10, 10, 9); a.cmp(1, 10); j_grow = a.reserve()
  a.ret()
  // Non-leaf path: small grow or large realloc
  a.patch_cc_here(j_grow, CC_HI); a.patch_cc_here(j_large, CC_HS)
  a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32)
  a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 9)
- a.cmp_imm(21, _NUM_CLASSES); j_do_large = a.reserve()
+ a.cmp_imm(21, CLASSES); j_do_large = a.reserve()
  // Small -> larger (small or large): alloc, copy `16 << old_cls`, free old
  a.mov_reg(0, 20); a.bl_pos(alloc_pos); a.mov_reg(22, 0)
  a.mov_reg(1, 19); a.movz(2, 16, 0); a.lslv(2, 2, 21); a.bl_pos(mm_pos)

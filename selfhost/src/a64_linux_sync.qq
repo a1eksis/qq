@@ -92,7 +92,7 @@ _emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
 
 /// `thread_spawn(fn_ptr, arg) -> handle`: maps a guarded 2 MiB stack with 64B TCB at top `{ctid u32, pad u32, base u64, len u64, fn u64, arg u64}`,
 /// calls ARM64 Linux `SYS_clone(flags, stack, ptid, tls=0, ctid)`, runs `fn_ptr(arg)` in child, and exits thread via `SYS_exit`.
-_emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
+_emit_th_spawn(a *Asm, mt_off, free_pos uint) uint uses alloc:
  p = a.pos()
  j_fn0 = a.reserve()
  a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32)
@@ -128,7 +128,9 @@ _emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
  // Child thread entry: SP = tcb (16B-aligned), [SP+24]=fn_ptr, [SP+32]=arg.
  a.patch_cbz_here(j_child, 0)
  a.movz(FP, 0, 0); a.movz(LR, 0, 0)
+ if free_pos != ast.NO: a64_linux_alloc.cache_enter(a, mt_off)
  a.ldp_off(16, 0, SP, 24); a.blr(16)
+ if free_pos != ast.NO: a64_linux_alloc.cache_leave(a, mt_off, free_pos)
  a.movz(0, 0, 0); svc(a, SYS_EXIT); a.brk(0)
  p
 
@@ -196,7 +198,7 @@ emit_sync(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos, mt_off uint) 
  if has_rt(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, mlock, munlock)
  if has_rt(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_cv_wake(a, 1)
  if has_rt(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_cv_wake(a, 0x7fffffff)
- if has_rt(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, mt_off)
+ if has_rt(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, mt_off, free_pos)
  if has_rt(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)
  if has_rt(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)

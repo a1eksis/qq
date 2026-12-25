@@ -4,7 +4,7 @@ from . import DIGEST_TARGETS
 def suites(c):
     return [
         ("crypto_oracle", [*c.both, "--targets", DIGEST_TARGETS]),
-        ("fuzz_tier3_parsers", [*c.sh, "--quick", "--fail-on-findings"]),
+        ("fuzz_tier3_parsers", [*c.sh, "--quick", "--fail-on-findings", "--jobs", "2"]),
         ("fuzz_wave2b_proto", [*c.sh, "--quick", "--fail-on-findings"]),
         ("test_cond_wait_timeout", c.both),
         ("test_dir_limits", c.sh),

@@ -35,6 +35,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import gzip as pygzip
 import hashlib
@@ -1809,6 +1810,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         description="Tier 3 stdlib parser/protocol ASan+UBSan+LSan+amplification fuzzer for qq."
     )
     ap.add_argument("--quick", action="store_true", help="Fast CI smoke run (15 rounds per module).")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="Modules to fuzz concurrently (default: 1).")
     ap.add_argument("--rounds", type=int, default=100, help="Mutation rounds per module (default: 100).")
     ap.add_argument("--seed", type=int, default=1, help="Deterministic RNG seed (default: 1).")
     ap.add_argument(
@@ -1848,15 +1851,24 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
+    if args.jobs < 1:
+        print("error: --jobs must be positive", file=sys.stderr)
+        return 2
     rounds = 15 if args.quick else max(0, args.rounds)
 
     if args.module == "all":
         selected = list(MODULES)
     else:
         selected = [m.strip() for m in args.module.split(",") if m.strip()]
+        if not selected:
+            print("error: select at least one module", file=sys.stderr)
+            return 2
         bad = [m for m in selected if m not in MODULES]
         if bad:
             print(f"error: unknown module(s): {', '.join(bad)}", file=sys.stderr)
+            return 2
+        if len(selected) != len(set(selected)):
+            print("error: duplicate module names", file=sys.stderr)
             return 2
 
     qq_bin = Path(args.qq).resolve()
@@ -1889,7 +1901,7 @@ def main(argv: Sequence[str]) -> int:
         total_findings = 0
         hard_failures = 0
 
-        for mod in selected:
+        def run_module(mod: str) -> Tuple[ModuleStats, float]:
             mt0 = time.monotonic()
             st = fuzz_module(
                 bin_path=bin_path,
@@ -1904,7 +1916,12 @@ def main(argv: Sequence[str]) -> int:
                 repros_dir=repros_dir,
                 env=run_env,
             )
-            mdt = time.monotonic() - mt0
+            return st, time.monotonic() - mt0
+
+        with ThreadPoolExecutor(max_workers=max(1, min(args.jobs, len(selected)))) as pool:
+            results = list(pool.map(run_module, selected))
+
+        for mod, (st, mdt) in zip(selected, results):
             all_stats.append(st)
             total_cases += st.cases_run
             total_findings += len(st.findings)

@@ -51,8 +51,16 @@ def run_one(job):
         return label, 1, str(error)
     output = result.stdout.strip()
     if result.returncode == 0:
-        if cmd[1] in ("d", "t") and not re.fullmatch(r"ok [0-9]+", output.rsplit("\n", 1)[-1]):
-            return label, 1, f"missing clean test summary\n{output}"
+        if cmd[1] in ("d", "t"):
+            summary = re.fullmatch(r"ok ([0-9]+)", output.rsplit("\n", 1)[-1])
+            if not summary:
+                return label, 1, f"missing clean test summary\n{output}"
+            sources = [ROOT / arg for arg in cmd[2:]
+                       if arg.endswith(".qq") and (ROOT / arg).is_file()]
+            expected = sum(len(re.findall(r'^test\s+"', path.read_text(encoding="utf-8"), re.MULTILINE))
+                           for path in sources)
+            if int(summary.group(1)) != expected:
+                return label, 1, f"expected {expected} inline tests, got {summary.group(1)}\n{output}"
         if label in ("wasm-abi", "web-bindings") and not output:
             return label, 1, "missing check output"
     return label, result.returncode, output

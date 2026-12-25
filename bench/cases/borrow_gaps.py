@@ -1016,6 +1016,70 @@ f_ptr() uses alloc sync panic:
  if bp = p: _ = bp.as_str()[0]
 """, min_count=2, selfhost_strict=True),
 
+    Case("sharedlock_with_ret_view_e134", "temporal", "check", "err:E134", """import std/par
+import std/str
+struct Wrap: s str
+f_str() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ _ = lk.with(|b| b.as_str())
+f_ptr() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ _ = lk.with(|b| b)
+f_wrap() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ _ = lk.with(|b| Wrap{s=b.as_str()})
+""", min_count=3, selfhost_strict=True),
+
+    Case("sharedlock_callback_escape_e130", "temporal", "check", "err:E130", """import std/par
+import std/str
+import std/vec
+f_clone() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ lk2 = lk.clone()
+ saved = "lit"
+ lk.mutate(|b| { saved = b.as_str() })
+ lk2.mutate(|b| { b.push("world") })
+ _ = saved[0]
+f_with() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ saved = "lit"
+ _ = lk.with(|b| { saved = b.as_str(); b.len })
+ _ = saved.len
+f_wait() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ saved = "lit"
+ lk.wait_while(|b| { saved = b.as_str(); false })
+ _ = saved.len
+f_vec() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ v = vec.new<str>()
+ lk.with_mut(|b| { v.push(b.as_str()); b.len })
+ _ = v.len
+f_var() uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ saved = "lit"
+ cb Fn(*str.Buf) uses alloc = |b| { saved = b.as_str() }
+ lk.mutate(cb)
+ _ = saved.len
+g_leak str = "lit"
+_leak_fn(b *str.Buf) uses alloc state: g_leak = b.as_str()
+f_fnval() uses alloc sync panic state:
+ lk = par.shared_lock(str.buf_from("hello"))
+ lk.mutate(_leak_fn)
+""", min_count=6, selfhost_strict=True),
+
+    Case("sharedlock_callback_safe_ok", "temporal", "check", "pass", """import std/par
+import std/str
+f() uint uses alloc sync panic:
+ lk = par.shared_lock(str.buf_from("hello"))
+ local = "world"
+ lk.mutate(|b| { b.push(local) })
+ n = lk.with_mut(|b| b.len)
+ m = lk.with(|b| b.len)
+ lk.wait_while(|b| b.len == 0)
+ n + m
+""", selfhost_strict=True),
+
     Case("val_recv_helper_self_forward_uaf_e130", "temporal", "check", "err:E130", """import std/str
 struct W: b str.Buf
 W.with_via_fn(f Fn(str)): helper(self, f)

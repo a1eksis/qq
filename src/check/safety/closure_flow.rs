@@ -14,6 +14,7 @@ pub(in super::super) struct ClosureCapFlow {
     pub arena_caps: u64,
     pub glob_src: u64,
     pub param_src: u64,
+    pub param_to_cap: bool,
 }
 
 use super::capture::{remember_capture_edges, remember_capture_intra, restore_capture_edges, restore_capture_intra};
@@ -22,6 +23,14 @@ use super::capture::{remember_capture_edges, remember_capture_intra, restore_cap
 pub(in super::super) fn cap_bit(ci: usize) -> u64 { 1u64 << ci.min(62) }
 
 impl Checker<'_> {
+    pub(in super::super) fn flow_closure_env_store(&self, arena: &Arena, callee: ExprId, cm_u: u64, env_in: u64, g: &mut u64, fl: &mut FlowCtx<'_>) {
+        if env_in == 0 { return; }
+        let mut d = cm_u;
+        while d != 0 { let i = d.trailing_zeros() as usize; d &= d - 1; fl.store[i] |= env_in; }
+        if fl.in_lambda { self.propagate_call_store_flow(arena, callee, (env_in, 0), fl); }
+        if self.is_global_flow(arena, callee, fl) { *g |= env_in; }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn compute_closure_cap_flows(
         &self, arena: &Arena, owning: &[bool], ret_b: &[u64], ret_a: &[u64], st_m: &[Box<[u64]>], st_ma: &[Box<[u64]>],
@@ -57,6 +66,11 @@ impl Checker<'_> {
                 ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: 0, close_p: 0, ret_close: 0, mut_p: 0, ar_m: 0, backing_m: 0,
             };
             self.stmts_flow(arena, body, &mut fl, true);
+            let pbit = 1u64 << 63;
+            let param_to_cap = cn >= 63 || fl.glob & pbit != 0
+                || fl.cap_write_b.iter().any(|&m| m & pbit != 0)
+                || fl.cap_write_a.iter().any(|&m| m & pbit != 0)
+                || (0..cn).any(|i| (fl.store[i.min(62)] | fl.store_a[i.min(62)]) & pbit != 0);
             out.insert(*fid, ClosureCapFlow {
                 cap_write_b: fl.cap_write_b.iter().map(|&m| m & pm).collect(),
                 cap_write_a: fl.cap_write_a.iter().map(|&m| m & pm).collect(),
@@ -68,6 +82,7 @@ impl Checker<'_> {
                 arena_caps: (fl.ar_m | fl.close | fl.ret_close) & pm,
                 glob_src: fl.glob & pm,
                 param_src: if cn < 63 { (fl.store[63] | fl.store_a[63]) & pm } else { 0 },
+                param_to_cap,
             });
         }
         out
@@ -393,5 +408,47 @@ impl Checker<'_> {
             if v & (SLICE_PARAM | ROW_TABLE) == 0 && !super::globals::is_global_owner(v) && !through.contains(&v) { through.push(v); }
         }
         true
+    }
+
+    pub(in super::super) fn check_shared_lock_callback(&mut self, id: ExprId, func: FnId, args: &[CallArg], span: Span, sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || args.is_empty() { return; }
+        let sig = &self.fns[func.0 as usize];
+        let Some(sid) = sig.recv else { return };
+        let base = sig.name.split('$').next().unwrap_or(&sig.name);
+        if !matches!(base, "with" | "with_mut" | "mutate" | "wait_while") { return; }
+        let Some((om, on, _)) = &self.types.structs[sid.0 as usize].generic_origin else { return };
+        if !is_par_mod(self.mod_meta(), *om) || on != "SharedLock" { return; }
+        let cb = args[0].value;
+        let thunk_escapes = |fid: FnId, is_fn: bool| {
+            let mask = if is_fn { !1 } else { !3 };
+            sum.fn_stores_global.get(fid.0 as usize).is_some_and(|&g| g & mask != 0)
+                || (!is_fn && sum.closure_cap_flows.get(&fid).is_some_and(|cf| cf.param_to_cap))
+        };
+        let escapes = match self.expr_res.get(&cb) {
+            Some(&ExprRes::Closure { thunk, .. }) => thunk_escapes(thunk, false),
+            Some(&ExprRes::FnVal(fid)) => thunk_escapes(fid, true),
+            _ => if let Ty::Closure { params, ret, .. } = self.types.get(self.expr_ty[cb.0 as usize]) {
+                self.expr_res.values().any(|r| match *r {
+                    ExprRes::Closure { thunk, .. } => {
+                        let s = &self.fns[thunk.0 as usize];
+                        !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret
+                            && s.params.len() == params.len() + 1
+                            && s.params[1..].iter().zip(params).all(|((_, pt, _), p)| pt == p)
+                            && thunk_escapes(thunk, false)
+                    }
+                    ExprRes::FnVal(fid) => {
+                        let s = &self.fns[fid.0 as usize];
+                        !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret
+                            && s.params.len() == params.len()
+                            && s.params.iter().zip(params).all(|((_, pt, _), p)| pt == p)
+                            && thunk_escapes(fid, true)
+                    }
+                    _ => false,
+                })
+            } else { false },
+        };
+        if escapes {
+            self.emit_e130(sc, id.0, span, "cannot escape reference borrowed from SharedLock callback".into(), None, None);
+        }
     }
 }

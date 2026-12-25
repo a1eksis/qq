@@ -291,6 +291,9 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     if emit_it && st.trust == 0 && !(shared && swap) && check_alias(c, cfg, st, facts, sum, op) {
         emit(out, diag(DIAG_ALIAS_MUT, cfg, if op.place != SC_NO { place_key(cfg, op.place) } else { 0 }, op.span, op.span, op.span));
     }
+    if emit_it && st.trust == 0 && super::send::shared_lock_callback_escapes(c, sum, op) {
+        emit(out, diag(DIAG_VIEW_MUT, cfg, if op.place != SC_NO { place_key(cfg, op.place) } else { 0 }, op.span, op.span, op.span));
+    }
     let mut cs = call_summary(c, sum, op.origin_expr);
     // Cell writes replace only _val. Shared addresses of the cell stay valid.
     if shared {

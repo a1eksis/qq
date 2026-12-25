@@ -33,6 +33,7 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
   if ei.rk==RK_SELF_FIELD: return field_mask(sum_self(), ei.r2)
   if ei.rk==RK_SELF && has_receiver(w): return sum_self()
   if (ei.rk==RK_LOCAL || ei.rk==RK_WITH_FIELD) && ei.r1<w.loc.len: return w.loc[ei.r1]
+  if ei.rk==RK_CAPTURE: return SumMask{b=2}
   return SumMask{}
  if k==EK_FIELD:
   val=_expr_masks(w, ex.a)
@@ -94,6 +95,18 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
  if k==EK_FSTR:
   for i..ex.c { pe=sm.ctx.ids[ex.a+i]; if pe!=NO: _=_expr_masks(w, pe) }
   return SumMask{}
+ if k==EK_LAMBDA && ei.rk==RK_CLOSURE:
+  w.has_calls=true
+  th=ei.r1; cs=ei.r3; cn=ei.r4; cap_m=SumMask{}; has_outer=false
+  for ci..cn:
+   cp=sm.caps[cs+ci]
+   cm=if cp.is_self: sum_self() elif cp.outer_cap!=NO: SumMask{b=2} elif cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
+   if cp.is_self || cp.outer_cap!=NO: has_outer=true
+   cap_m=sum_join(w,cap_m,cm)
+  if th<w.sum.fns.len && (w.sum.fns[th].glob_p & 2)!=0: mark_effect(w, cap_m, SLOT_GLOBAL)
+  if ((cap_m.b | cap_m.a) & (~3))!=0 && has_outer && th<w.sum.fns.len && (w.sum.fns[th].mut_p & 2)!=0:
+   add_store_edges(w, SumMask{b=2}, cap_m, NO, NO, NO, NO, false)
+  return cap_m
  SumMask{}
 
 _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
@@ -114,6 +127,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   return SumMask{}
  w.has_calls=true
  cs=call_summary(sm, w.sum, eid)
+ callee_m=if cei0.ty!=NO && cei0.ty<sm.tys.len && sm.tys[cei0.ty].kind==K_CLOSURE: _expr_masks(w, ex.a) else: SumMask{}
  w.cur.glob_mut|=cs.glob_mut
  efid=resolved_callee_fid(sm, eid)
  recv=SumMask{}; recv_glob=0; recv_base=NO
@@ -207,6 +221,10 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    out=sum_join(w, out, ret1)
   if effect.ret_a { origin=arena_mask(w,m); out=sum_join(w,out,origin) }
   if has_es { act_sl.push(slot); act_m.push(m); act_g.push(g); act_e.push(av) }
+  if (callee_m.b | callee_m.a)!=0 && effect.mut_p:
+   for fsi..w.sum.fnptr_stores.len:
+    fe=w.sum.fnptr_stores[fsi]
+    if fe.fid==cei0.ty && fe.dst_slot==0 && fe.src_slot==slot { add_store_edges(w, callee_m, m, NO, NO, NO, NO, false); break }
  if has_es:
   use edges=vec.new<ScfgStoreEdge>()
   if efid!=NO && efid<w.sum.store_n.len && w.sum.store_n[efid]>0:

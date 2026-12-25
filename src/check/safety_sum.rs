@@ -394,7 +394,7 @@ impl Checker<'_> {
                             self.flow_close_arg(arena, id, a.value, fl, false);
                         }
                     }
-                    if env_in != 0 { expand_store(&mut fl.store, cm_u, env_in); if self.is_global_flow(arena, *callee, fl) { g |= env_in; } }
+                    self.flow_closure_env_store(arena, *callee, cm_u, env_in, &mut g, fl);
                     if gm.is_some() { fl.mut_p |= all | cm_u; if !fl.in_arena_trust { fl.ar_m |= all | cm_u; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_send_expr_ty(id) { 0 } else if self.is_escape_expr_ty(id) { all | cm_u } else { all }, 0) } else { (0, 0) }
                 }
             },

@@ -79,6 +79,7 @@ impl Walk<'_> {
             Some(ExprRes::WithField(name, ..)) => self.named(name),
             Some(ExprRes::Local(_)) if self.receiver_ident(id) => SELF,
             Some(ExprRes::Local(name)) => self.named(name),
+            Some(ExprRes::Capture(..)) => Mask(2, 0, 0, 0, 0, NONE),
             _ => EMPTY,
         }
     }
@@ -224,6 +225,24 @@ impl Walk<'_> {
                     }
                 }
                 EMPTY
+            }
+            Expr::Lambda { .. } => {
+                let mut m = EMPTY;
+                if let Some(ExprRes::Closure { thunk, captures }) = self.c.expr_res.get(&id) {
+                    self.has_calls = true;
+                    let mut cap_m = EMPTY;
+                    for (cn, oci, is_s) in captures {
+                        let cm = if *is_s { SELF } else if oci.is_some() { Mask(2, 0, 0, 0, 0, NONE) } else { self.named(cn) };
+                        cap_m = join(cap_m, cm, &mut self.origins);
+                    }
+                    let ts = self.sum.fns[thunk.0 as usize];
+                    if ts.glob_p & 2 != 0 { self.mark(cap_m, GLOBAL); }
+                    if (cap_m.0 | cap_m.1) & !3 != 0 && captures.iter().any(|(_, oci, is_s)| oci.is_some() || *is_s) && ts.mut_p & 2 != 0 {
+                        self.add_edges(Mask(2, 0, 0, 0, 0, NONE), cap_m);
+                    }
+                    m = cap_m;
+                }
+                m
             }
             _ => EMPTY,
         }

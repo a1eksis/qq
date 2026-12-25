@@ -85,6 +85,7 @@ impl Walk<'_> {
             || implicit_receiver;
         let recv_global = match ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
         let cs = call_summary(self.c, self.sum, id.0);
+        let callee_m = if matches!(self.c.types.get(self.c.ty_of(callee)), Ty::Closure { .. }) { self.expr(callee) } else { EMPTY };
         self.cur.glob_mut |= cs.glob_mut;
         if closes_value(self.c, id.0) {
             let mut arg = None;
@@ -215,6 +216,14 @@ impl Walk<'_> {
             }
             if effect.ret_a { out = join(out, self.arena_mask(m), &mut self.origins); }
             if !edges.is_empty() { actuals.push((slot, m, global, a.expr)); }
+            if (callee_m.0 | callee_m.1) != 0 && cs.mut_p & super::super::ir::slot_bit(slot) != 0 {
+                // Calling a captured closure may store its argument into the closure's environment.
+                let ct = self.c.ty_of(callee);
+                let stores = self.sum.fnptr_stores.get(ct.0 as usize).map_or(&[][..], Vec::as_slice);
+                if stores.iter().any(|e| e.dst_slot == 0 && e.src_slot == slot as u32) {
+                    self.add_edges(callee_m, m);
+                }
+            }
         }
         if !edges.is_empty() {
             let slot = |wanted: u32, origins: &mut Origins| {

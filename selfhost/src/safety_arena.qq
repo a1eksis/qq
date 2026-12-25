@@ -317,6 +317,37 @@ taint_closure_escape(sc *SCtx, st *State, target, fi, ln, col uint) bool uses al
     emit_e122(sc, fi, ln, col, msg)
  true
 
+_thunk_escapes_param(sc *SCtx, fid uint, is_fn bool) bool:
+ mask = if is_fn: ~1 else: ~3
+ if fid < sc.sum.stores_global.len && (sc.sum.stores_global[fid] & mask) != 0: return true
+ !is_fn && fid < sc.sum.cap_flows.idx.len && sc.sum.cap_flows.idx[fid] != NO && sc.sum.cap_flows.meta[sc.sum.cap_flows.idx[fid]].param_to_cap
+
+check_shared_lock_callback(sc *SCtx, id, fid, ed, eival, fi, ln, col uint) uses alloc mem io:
+ if sc.in_trust || eival == 0 || fid >= sc.sm.fns.len: return
+ sm = sc.sm; f = sm.fns[fid]
+ if f.recv == NO || (f.recv & RECV_ENUM) != 0 || f.recv >= sm.structs.len: return
+ bn = f.name
+ if p = str.index_of_byte(bn, '$'): bn = bn[0..p]
+ if !(bn in "with","with_mut","mutate","wait_while"): return
+ si = sm.structs[f.recv]
+ if !si.is_mono || si.orig_name != "SharedLock" || !lambda.is_par_mod(sm.ctx, si.orig_mod): return
+ cb = sm.ctx.cargs[ed].val; cbei = sm.einfo[cb]; esc = false
+ if cbei.rk == RK_CLOSURE: esc = _thunk_escapes_param(sc, cbei.r1, false)
+ elif cbei.rk == RK_FNVAL: esc = _thunk_escapes_param(sc, cbei.r1, true)
+ elif cbei.ty != NO && cbei.ty < sm.tys.len && sm.tys[cbei.ty].kind == K_CLOSURE:
+  ct = sm.tys[cbei.ty]; rt = clos_ret(ct)
+  for ei..sm.einfo.len:
+   rk = sm.einfo[ei].rk
+   if rk != RK_CLOSURE && rk != RK_FNVAL: continue
+   is_fn = rk == RK_FNVAL; sh = if is_fn: 0 else: 1; th = sm.einfo[ei].r1
+   if th >= sm.fns.len: continue
+   tf = sm.fns[th]
+   if tf.fallible || tf.err_n > 0 || tf.recv != NO || tf.ret != rt || tf.par_n != ct.b + sh: continue
+   ok = true
+   for pi..ct.b { if sm.fparams[tf.par_s + sh + pi].ty != sm.tids[ct.a + pi] { ok = false; break } }
+   if ok && _thunk_escapes_param(sc, th, is_fn) { esc = true; break }
+ if esc: emit_e130(sc, id, fi, ln, col, "cannot escape reference borrowed from SharedLock callback", SourceLoc{})
+
 // A loop back edge excludes bindings first introduced inside that loop.
 _local(born ?const *Vec<uint>,level,v uint) bool:
  if b=born: return v<b.len && b[v]>=level

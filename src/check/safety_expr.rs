@@ -240,7 +240,10 @@ impl Checker<'_> {
         self.check_chan_send(self.expr_ty[id.0 as usize], span, sc);
         let ce = arena.get_expr(callee).0;
         let res = self.expr_res.get(&id).cloned();
-        if let Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) = res.as_ref() { self.check_par_call_send(*f, Some((id, args)), span, sc); }
+        if let Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) = res.as_ref() {
+            self.check_par_call_send(*f, Some((id, args)), span, sc);
+            self.check_shared_lock_callback(id, *f, args, span, sum, sc);
+        }
         match res.as_ref() {
             Some(ExprRes::MethodCall { recv, func }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>

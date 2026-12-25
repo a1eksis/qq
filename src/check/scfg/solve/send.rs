@@ -78,7 +78,7 @@ fn par_fn(c: &Checked, facts: &Facts, fid: FnId, call: Option<ExprId>) -> bool {
         }
         return matches!(name, "send" | "try_send") && args.is_some_and(|mut args| args.any(|a| !send_ty(c, c.ty_of(a.expr))));
     }
-    if module != Some("par") || !matches!(name, "go" | "go_void" | "spawn" | "pool_submit" | "pool_spawn" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot" | "with_mut") { return false; }
+    if module != Some("par") || !matches!(name, "go" | "go_void" | "spawn" | "pool_submit" | "pool_spawn" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot" | "with" | "with_mut") { return false; }
     let Some(subst) = subst else { return false };
     if subst.iter().any(|(param, ty)| {
         let shared = matches!(name, "shared" | "for_each" | "reduce") || (name == "map" && param == "T");
@@ -106,4 +106,48 @@ pub(super) fn diagnose(c: &Checked, facts: &Facts, op: ScfgOp) -> Option<u8> {
         },
         _ => match c.expr_res.get(&eid) { Some(ExprRes::FnVal(fid)) => par_fn(c, facts, *fid, None), _ => false },
     }.then_some(DIAG_NON_SEND)
+}
+
+fn thunk_escapes_param(sum: &Summary, fid: u32, is_fn: bool) -> bool {
+    let mask = if is_fn { !1 } else { !3 };
+    if sum.fns.get(fid as usize).is_some_and(|f| f.glob_p & mask != 0) { return true; }
+    if is_fn { return false; }
+    let stores = &sum.stores[..sum.indexed_stores];
+    let start = stores.partition_point(|e| e.fid < fid);
+    let end = stores.partition_point(|e| e.fid <= fid);
+    stores[start..end].iter().any(|e| e.dst_slot == 1 && e.src_slot >= 2)
+}
+
+pub(super) fn shared_lock_callback_escapes(c: &Checked, sum: &Summary, op: ScfgOp) -> bool {
+    let Some(fid) = super::super::summary::direct_call_id(c, op.origin_expr) else { return false };
+    let f = &c.fns[fid as usize];
+    let Some(sid) = f.recv else { return false };
+    let name = f.name.split('$').next().unwrap_or(&f.name);
+    if !matches!(name, "with" | "with_mut" | "mutate" | "wait_while") { return false; }
+    let Some((om, on, _)) = &c.types.structs[sid.0 as usize].generic_origin else { return false };
+    if safety_util::std_short_name(&c.program.modules, *om) != Some("par") || on != "SharedLock" { return false; }
+    let Some(arg) = super::super::args::actual_args(c, op.origin_expr).next() else { return false };
+    match c.expr_res.get(&arg.expr) {
+        Some(&ExprRes::Closure { thunk, .. }) => thunk_escapes_param(sum, thunk.0, false),
+        Some(&ExprRes::FnVal(fid)) => thunk_escapes_param(sum, fid.0, true),
+        _ => if let Ty::Closure { params, ret, .. } = c.types.get(c.ty_of(arg.expr)) {
+            c.expr_res.values().any(|r| match *r {
+                ExprRes::Closure { thunk, .. } => {
+                    let s = &c.fns[thunk.0 as usize];
+                    !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret
+                        && s.params.len() == params.len() + 1
+                        && s.params[1..].iter().zip(params).all(|((_, pt, _), p)| pt == p)
+                        && thunk_escapes_param(sum, thunk.0, false)
+                }
+                ExprRes::FnVal(fid) => {
+                    let s = &c.fns[fid.0 as usize];
+                    !s.fallible && s.errs.is_empty() && s.recv.is_none() && s.ret == *ret
+                        && s.params.len() == params.len()
+                        && s.params.iter().zip(params).all(|((_, pt, _), p)| pt == p)
+                        && thunk_escapes_param(sum, fid.0, true)
+                }
+                _ => false,
+            })
+        } else { false },
+    }
 }

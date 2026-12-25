@@ -440,11 +440,13 @@ impl Checker<'_> {
         fl.rb.observe(thunk.0 as usize);
         let cn = captures.len();
         let (mut cap_env, mut cap_dir, mut cap_glob) = (Vec::with_capacity(cn), Vec::with_capacity(cn), Vec::with_capacity(cn));
+        let mut cap_out = 0u64;
         for (cn_, oci, is_s) in captures {
             let (ev, dm, gl) = if let Some(ci) = *oci {
                 (fl.cap_env.get(ci).copied().unwrap_or((0, 0)), fl.cap_dir.get(ci).copied().unwrap_or(0), fl.cap_glob.get(ci).copied().unwrap_or(false))
             } else if *is_s { ((1, 0), 1, false) }
             else { (fl.env.get(cn_).copied().unwrap_or((0, 0)), fl.direct.get(cn_).copied().unwrap_or(0), fl.glob_locals.contains(cn_)) };
+            cap_out |= ev.0;
             cap_env.push(ev); cap_dir.push(dm); cap_glob.push(gl);
         }
         let mut sub = FlowCtx {
@@ -492,6 +494,6 @@ impl Checker<'_> {
                 }
             }
         }
-        (sub.ret, sub.ret_a)
+        (sub.ret | cap_out, sub.ret_a)
     }
 }

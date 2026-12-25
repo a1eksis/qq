@@ -1,5 +1,35 @@
 /// Closure capture provenance retained for standalone thunk safety checks.
-import ast.*; import safety_state.*; import safety_store.*; import safety_util.*; import tys.*
+import ast.*; import safety_state.*; import safety_store.*; import safety_sum.*; import safety_util.*; import tys.*
+
+compute_closure_cap_flows(sm *Sema, out *safety_sum.SafetySum, any_m *Vec<uint>) uses alloc:
+ nf = sm.fns.len; any_c = false
+ for fi..nf { if sm.fns[fi].cap_n > 0 { any_c = true; break } }
+ if !any_c: return
+ work = safety_sum.StoreScratch{}
+ out.cap_flows.idx.grow_fill(nf, NO)
+ for fi..nf:
+  f = &sm.fns[fi]; cn = f.cap_n
+  if cn == 0: continue
+  nl = f.nlocals; f_pn = f.par_n; f_bs = f.body_s; f_bn = f.body_n; pm = if cn < 63: ~(1 << 63) else: ~0
+  fl = safety_sum.FlowCtx{scratch=&work ret_ty=f.ret =sm sum=out any_m=any_m has_temps=sm.drops.pend_map.len!=0 in_lambda=true has_dir=true mut_slots=~0 all_params=if cn >= 63: ~0 else: (1 << cn) - 1}
+  fl.env_b.reset_zeros(nl); fl.env_a.reset_zeros(nl)
+  fl.direct.reset_zeros(nl); fl.read_stamp.reset_zeros(nl + cn)
+  fl.local_flags.reset_zeros(nl); fl.cap_wb.reset_zeros(cn); fl.cap_wa.reset_zeros(cn)
+  if cn < 63 { for pi in 1..f_pn { if pi < nl { fl.env_b[pi] = 1 << 63; fl.direct[pi] = 1 << 63 } } }
+  for ci..cn { b = cap_bit(ci); fl.cap_b.push(b); fl.cap_a.push(0); fl.cap_dir.push(b); fl.cap_glob.push(0) }
+  _=safety_sum.stmts_flow(&fl, f_bs, f_bn, true)
+  st = out.cap_flows.wb.len; pbit = 1 << 63; p2c = cn >= 63 || (fl.glob & pbit) != 0
+  for ci..cn:
+   slot = if ci < 62: ci else: 62
+   if ((fl.cap_wb[ci] | fl.cap_wa[ci] | (if slot < fl.store_n: fl.store[slot] else: 0) | (if slot < fl.store_an: fl.store_a[slot] else: 0)) & pbit) != 0: p2c = true
+   out.cap_flows.wb.push(fl.cap_wb[ci] & pm); out.cap_flows.wa.push(fl.cap_wa[ci] & pm)
+   out.cap_flows.ib.push((if slot < fl.store_n: fl.store[slot] else: 0) & pm)
+   out.cap_flows.ia.push((if slot < fl.store_an: fl.store_a[slot] else: 0) & pm)
+  ps = if cn < 63: ((if 63 < fl.store_n: fl.store[63] else: 0) | (if 63 < fl.store_an: fl.store_a[63] else: 0)) & pm else: 0
+  cm = fl.close | fl.ret_close; mc = (fl.mut_p | cm) & pm; ac = (fl.ar_m | cm) & pm
+  cf = CapFlow{start=st n=cn addr_caps=fl.addr_caps & pm mut_caps=mc rebind_caps=fl.cap_mut & pm arena_caps=ac glob_src=fl.glob & pm param_src=ps param_to_cap=p2c}
+  out.cap_flows.idx[fi] = out.cap_flows.meta.len; out.cap_flows.meta.push(cf)
+  drop_val(&fl)
 
 capture_pointer_mask(sm *Sema, sc *SCtx, pointers *Vec<Pointer>, borrows *Vec<BEdge>, owner uint, vids *Vec<uint>, cn uint) uint uses alloc:
  use work = vec.new<uint>(); use seen = vec.new<uint>(); work.push(owner)

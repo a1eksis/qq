@@ -356,8 +356,8 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
             let end = sum.stores.partition_point(|e| e.fid <= fid.0);
             let shift = shift as u32;
             for edge in &sum.stores[start..end] {
-                if shift != 0 && (edge.dst_slot <= shift || edge.src_slot <= shift) { continue; }
-                let dst_slot = edge.dst_slot - shift;
+                if shift != 0 && edge.src_slot <= shift { continue; }
+                let dst_slot = if edge.dst_slot <= shift { 0 } else { edge.dst_slot - shift };
                 let src_slot = edge.src_slot - shift;
                 if dst_slot as usize > params.len() || src_slot as usize > params.len() { continue; }
                 let edge = StoreEdge { fid: 0, dst_slot, src_slot, ..*edge };

@@ -475,10 +475,13 @@ read() uses state:
          _BORROWED + _CONSUME + """read() uses state:
  b=Leaf{9}
  if true { x=Shelf{draft(&b,1)} }
+take_both(left,right Draft) uses state: _=left.text.n+right.text.n
 take_arg() uses state:
- b=Leaf{9}
- take(draft(&b,2))
-""", must_contain=("borrowed owner 'b'",), min_count=2, selfhost_strict=True),
+ x=Leaf{1}
+ y=Leaf{2}
+ take_both(right=draft(&y,3),left=draft(&x,4))
+""", must_contain=("borrowed owner 'b'", "borrowed owner 'y'", "borrowed owner 'x'",
+                   "close only owned fields or take ownership"), min_count=3, selfhost_strict=True),
     Case("drop_borrow_aliased", "temporal", "check", "err:E123",
          _BORROWED + _CONSUME + """aliased() uses state:
  b=Leaf{9}

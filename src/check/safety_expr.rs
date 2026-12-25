@@ -413,8 +413,9 @@ impl Checker<'_> {
             if sum.closes_slot(func, pi + 1) && at != NO_TY {
                 if sum.is_owning_ty(&self.types, at) {
                     if sum.fn_closes_ptr[func.0 as usize] & (1 << (pi + 1).min(63)) != 0 {
-                        let own = self.expr_owners(arena, args[ai].value, sum, sc, st);
-                        self.check_live_borrow(sc, st, id, span, own.0.into_iter());
+                        let arg = args[ai].value;
+                        let own = self.expr_owners(arena, arg, sum, sc, st);
+                        self.check_live_borrow(sc, st, arg, arena.get_expr(arg).1, own.0.into_iter());
                     }
                 } else if contains_mut_ptr(&self.types, at, &mut Vec::new()) {
                     self.close_argument(arena, id, args[ai].value, func, pi+1, span, sum, sc, st);

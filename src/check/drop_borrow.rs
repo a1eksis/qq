@@ -51,7 +51,7 @@ impl Checker<'_> {
     // A borrowed field can have an independent lexical cleanup in this scope.
     pub(super) fn check_live_borrow(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut owners: impl Iterator<Item = VarId>) {
         if let Some(v) = owners.find(|v| st.live.get(v).is_some_and(|flags| flags & LIVE != 0)) {
-            self.emit_e123(sc, id, span, format!("cleanup may also close borrowed owner '{}'", sc.name_of(v)));
+            self.emit_e123(sc, id, span, format!("cleanup may also close borrowed owner '{}' (close only owned fields or take ownership)", sc.name_of(v)));
         }
     }
 

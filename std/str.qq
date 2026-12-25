@@ -309,7 +309,7 @@ Buf._push_octal(v,spec uint) uses alloc { n=spec&255; n max=(66-clz(v|1))/3; res
 Buf.push_uint_fmt(v,spec uint) uses alloc:
  kind=spec>>8; n=spec&255
  if kind==0 { _push_dec_pad(v,n); return }
- dig=if kind==2: "0123456789ABCDEF" else: "0123456789abcdef"
+ dig=if kind==2: str_hex.UPPER else: str_hex.LOWER
  step=if kind==3: 1 else: 4; mask=(1<<step)-1
  n max=if kind==3: 64-clz(v|1) else: (67-clz(v|1))>>2
  reserve(n); len+=n
@@ -319,14 +319,14 @@ Buf.push_int_fmt(v int,w uint) uses alloc:
  if v<0 { push_byte('-'); _push_dec_pad(0-(v as uint),if w>1: w-1 else: 0) }
  else { _push_dec_pad(v as uint,w) }
 /// Appends `n` bytes from `data` as `2 * n` lowercase hexadecimal ASCII characters.
-Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem: _append_hex(data,n,false)
-Buf._append_hex(data const *byte,n uint,upper bool) uses alloc mem:
+Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem: _append_hex(data,n,str_hex.LOWER)
+Buf._append_hex(data const *byte,n uint,digits str) uses alloc mem:
  if n==0: return
  if n>_I64_MAX_U: vec.oom()
  assert(len<=cap); if !_can_copy(data,n*2): data=_reserve_src(data,n,n*2)
- digits=if upper: "0123456789ABCDEF" else: "0123456789abcdef"
- str_hex.encode(data,n,ptr+len,digits); len+=n*2
-pkg Buf.append_hex(data const []byte,upper bool) uses alloc: if data.len>0: trust { _append_hex(data.ptr,data.len,upper) }
+ assert(digits.len>=16); out=ptr+len
+ for i..n { v=data[i]; out[i*2]=digits[v>>4]; out[i*2+1]=digits[v&15] }; len+=n*2
+pkg Buf.append_hex(data const []byte,upper bool) uses alloc: if data.len>0: trust { _append_hex(data.ptr,data.len,if upper: str_hex.UPPER else: str_hex.LOWER) }
 pkg Buf.decode_hex(s str) bool uses alloc:
  n=s.len>>1; if n==0||(s.len&1)!=0: return s.len==0
  assert(len<=cap)

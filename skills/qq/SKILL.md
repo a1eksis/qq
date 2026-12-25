@@ -13,7 +13,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 - `byte`, `half`, `word` and `uint` are unsigned. `int` is signed. `T[N]` is an array, `[]T` a writable slice and `const []T` a read-only slice. `str` is a read-only byte view. Byte literals include `'a'`, `'\\'` and `'\n'`.
 - Indent one space after `:` or use braces. Use `if ok { ... }`, `else return 0` and `if true { ... }` for a scope. Bare braces form a record literal. `while i<n:` and `for x in xs:` loop.
 - Define an enum with `enum E: a b(uint)` and handle it with `match`. Alternatives in `a|b` need identical bindings. `?T` is a value or `none`. Use `if x=opt:`, `opt ?? fallback` or `opt?` to propagate an optional result.
-- Declare errors with `type E=a|b` and return `R!E`. Use `fail tag` and `?` to propagate. `qq check` accepts typed payloads such as `read() uint!bad(uint): fail bad(3)` handled by `read() !bad(n): n`. Code generation does not support typed payloads yet. Use bare tags for build, run and test.
+- Declare errors with `type E=a|b` and return `R!E`. Use `fail tag` and `?` to propagate. E112 marks an unhandled fallible call. `qq check` accepts typed payloads such as `read() uint!bad(uint): fail bad(3)` handled by `read() !bad(n): n`. Code generation does not support typed payloads yet. Use bare tags for build, run and test.
 - An f-string such as `f"{x:08x}"` creates a `Buf` and needs `uses alloc` unless passed to a non-retaining call. A returned slice borrows from its input root. Use `qq ownership NAME --json FILE` and inspect `return_from`.
 
 ## Ownership and effects
@@ -27,7 +27,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 
 ## Find standard library APIs
 
-- `qq api std/json std/bytes` prints compact signatures and effects. `qq guide std json` shows common patterns. `qq std json` gives full module notes. `qq doc std/json.Parser.parse_str` shows one declaration. Search with `qq find "read line"`.
+- `qq api std/MOD` prints compact signatures and effects, for example `qq api std/json std/bytes`. `qq guide std json` shows common patterns. `qq std json` gives full module notes. `qq doc std/json.Parser.parse_str` shows one declaration. Search with `qq find "read line"`.
 - Use `qq explain E123` for a diagnostic rule. See [ai.txt](../../ai.txt) for more syntax and standard library notes.
 
 <!-- qq guide std -->
@@ -57,7 +57,7 @@ std/http  serve_listen(host str, port uint) Server!net uses net  Server.accept_c
 
 ## Curated examples
 
-The small examples show declarations, byte parsing, loops, enums, matches, scoped callbacks and owned closures.
+The small examples show declarations, JSON parsing, loops, enums, matches, scoped callbacks and owned closures.
 
 ```qq
 import std/json
@@ -113,7 +113,7 @@ test "each worker increments once":
 ## Verify a change
 
 - Run `qq check --warn-leaks --dead FILE`, `qq test -t interp --strict-borrows FILE` and `qq d FILE`.
-- Use `qq fmt --check FILE`. Add `--no-cache` for a fresh compile. Inspect `qq safety --json FILE` for unresolved obligations.
+- Use `qq fmt --check FILE` to validate formatting and `qq fmt -w FILE` to rewrite it. Add `--no-cache` for a fresh compile. Inspect `qq safety --json FILE` for unresolved obligations.
 - For packages, run `qq add SOURCE --dry-run --json`, grant only needed effects under `[allow-unsafe]` and verify with `qq pkg-verify --json`.
 
 Read [SPEC.md](../../SPEC.md) for language rules and [STABILITY.md](../../STABILITY.md) for module contracts.

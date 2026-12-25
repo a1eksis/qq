@@ -9,6 +9,7 @@ python3 -m doctest bench/measure.py bench/track.py
 python3 bench/query_session.py
 python3 bench/lsp_session.py
 python3 bench/cli_resources.py
+python3 bench/test_cli_lint.py
 python3 bench/find.py --qqc target/release/qqc
 python3 bench/safety_report.py --qqc target/release/qqc
 python3 bench/test_roots.py --wasm
@@ -94,6 +95,8 @@ The suite defaults to the checked-in cases and the `bin/qq` release compiler. Se
 | `suite.py` | Compile time, runtime, sizes and token counts for the default `qq build --release` and reference programs | Clang and Rust. Node.js enables WebAssembly timings with `--targets wasm32` and `js-tiktoken` enables `o200k_base` counts |
 | `suite_v3.py --only div_mix` | Runtime across languages. Omit `--only` for all cases | Clang, Rust and Go 1.22 or later |
 | `suite_swift.py` | Swift compile time, sizes and runtime | `swiftc` |
+
+The `qq-gzip` app also has a streaming `-t INPUT [MAX_BYTES]` mode. It checks concatenated members and their checksums without retaining the full decoded output. See [the gzip example](../examples/README.md#compress-a-multipart-upload).
 
 Set `QQ_BIN` to select the compiler in `suite.py`, `suite_v3.py` and `suite_all.py`. These runners default to `bin/qq` and `qq build --release`. Set `QQ_TIKTOKEN_PATH` to the package directory if `js-tiktoken` is outside `node_modules/`.
 

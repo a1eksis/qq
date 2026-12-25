@@ -21,14 +21,18 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq ownership NAME [--full] --json` and `ownership NAME [--full]` in `qq serve` | `Evolving` | `bench/query_session.py` |
 | `qq find --json` and `find TERMS...` in `qq serve` | `Evolving` | `bench/find.py`, `bench/cli_resources.py` |
 | `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
+| `qq lint [--fix] [--json]` diagnostics and whitespace repair | `Evolving` | `bench/test_cli_lint.py` |
 | `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
 | Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
 | Reproducible build guarantees | `Stable v0.7+` | `bench/repro_check.py --strict` |
-| `qq init`, `qq add`, `qq sync`, `qq list`, `qq info`, `qq pkg-verify` with `--json` | `Evolving` | `bench/cli_resources.py`, `bench/test_pkg_unsafe_policy.py` |
+| `qq init`, `qq add`, `qq sync`, `qq list`, `qq info` and `qq pkg-verify --json` | `Evolving` | `bench/cli_resources.py`, `bench/test_pkg_unsafe_policy.py` |
+| `[workspace]` and `[link]` manifest sections | `Evolving` | `bench/test_pkg_workspace.py`, `bench/test_pkg_link.py` |
+| `qq test --workspace` root and member test discovery | `Evolving` | `bench/test_pkg_workspace.py` |
 | `qq update --json`, `qq update --check --json` | `Evolving` | `bench/test_install.py` |
 | `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
 | `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/repro_check.py` |
+| `-g` / `--debug` output and trap frames | `Evolving` | `bench/test_debuginfo.py`, `bench/test_a64_traps.py`, `bench/test_c11_traps.py` |
 | `x86_64-windows` execution, `aarch64-raw`/`x86_64-raw`, SMT `.smt2` export format | `Experimental` | `bench/x64_runtime.py`, `bench/validate_bins.py` |
 
 ## Standard Library Module Status
@@ -39,19 +43,25 @@ Each public module in `std/` has an API stability tier. Passing an implementatio
 | --- | --- | --- |
 | `Stable v0.7+` | `bytes`, `cell`, `errors`, `io`, `iter`, `map`, `mem`, `os`, `path`, `str`, `str_float`, `str_hex`, `str_int`, `str_scan`, `vec` | Cross-backend strict-borrow tests and the core `std` checks |
 | `Evolving` | `async`, `box`, `channel`, `collections`, `context`, `map_hash`, `map_iter`, `owned_map`, `par`, `sort`, `sort_radix`, `sync`, `sync_pool` | Ownership checks and [threaded stress tests](bench/torture_tsan.py) |
-| `Evolving` | `bufio`, `cli`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `glob`, `kv`, `mock`, `net`, `signal`, `time` | I/O limits, [filesystem traversal](bench/test_fs_traversal.py) and [recovery tests](bench/test_kv_recovery.py) |
+| `Evolving` | `bufio`, `cli`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `glob`, `kv`, `mock`, `net`, `signal`, `time` | I/O limits, [signal handling](bench/test_signal.py), [filesystem traversal](bench/test_fs_traversal.py) and [recovery tests](bench/test_kv_recovery.py) |
 | `Evolving` | `aead`, `crypto`, `decimal`, `ed25519`, `pq`, `rand`, `sha3`, `sha512`, `uuid`, `x25519` | Test vectors, input bounds and error handling |
-| `Evolving` | `csv`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `html`, `html_scan`, `json`, `json_builder`, `json_ext`, `png`, `regex`, `regex_ext`, `regex_glob`, `serde`, `tar`, `template`, `template_compile`, `template_html`, `toml`, `toml_idx`, `toml_scalar`, `unicode`, `xml`, `xml_decl`, `xml_name`, `yaml`, `yaml_idx`, `zip` | Resource limits, malformed inputs and [bounded parser fuzzing](bench/fuzz_tier3_parsers.py) |
-| `Evolving` | `cookies`, `dns`, `dns_name`, `h2`, `h2_hdr`, `hpack`, `http`, `http_frame`, `http_host`, `http_tls`, `http_wire`, `multipart`, `tls`, `tls13`, `tls_hs`, `tls_net`, `url`, `ws`, `ws_wire` | Framing, resource limits and [protocol fuzzing](bench/fuzz_wave2b_proto.py) |
+| `Evolving` | `csv`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `html`, `html_scan`, `json`, `json_builder`, `json_ext`, `png`, `regex`, `regex_ext`, `regex_glob`, `serde`, `tar`, `template`, `template_compile`, `template_html`, `toml`, `toml_idx`, `toml_scalar`, `unicode`, `xml`, `xml_decl`, `xml_name`, `yaml`, `yaml_idx`, `zip` | Resource limits, malformed inputs, [streaming gzip checks](bench/apps/gzip/test_cli.py) and [bounded parser fuzzing](bench/fuzz_tier3_parsers.py) |
+| `Evolving` | `cookies`, `dns`, `dns_name`, `h2`, `h2_hdr`, `hpack`, `http`, `http_frame`, `http_host`, `http_tls`, `http_wire`, `multipart`, `tls`, `tls13`, `tls_hs`, `tls_net`, `url`, `ws`, `ws_wire` | Framing, resource limits, [TLS WebPKI validation](bench/test_tls_webpki.py) and [protocol fuzzing](bench/fuzz_wave2b_proto.py) |
 | `Evolving` | `log`, `math`, `math3d`, `math_f32`, `stats`, `testing` | Cross-backend tests and boundary values |
 | `Evolving` | `gfx`, `ui`, `web`, `webaudio`, `webaudio_abi`, `webgl`, `webgl_abi`, `webgl_const`, `window` | Headless rendering and [browser tests](bench/web_features.py) |
 | `Evolving` | `metal`, `window_macos` | Native resource lifetimes, window teardown and buffer growth limits |
 
 [`std/context`](std/context.qq) shares cancellation state across `Context.clone()` and worker threads. `with_cancel` adds a cancellation scope. A child observes cancellation of its parent. Cancelling the child leaves its parent and siblings alone. `wait_cancelled()` only waits for cancellation. Use `done()` or `err()` to include deadline expiry.
 
-[`std/gzip_enc`](std/gzip_enc.qq) offers compression levels 1, 6 and 9. The default is 6. The encoder can change how it chooses between stored, fixed and dynamic Huffman blocks. Compare the decompressed bytes when checking a round trip.
+[`std/signal`](std/signal.qq) supports `SIGINT`, `SIGTERM` and `SIGHUP` in POSIX C11, CGen and direct Linux executables. C11 and CGen map Windows console events to `SIGINT` or `SIGTERM`, though those events cannot wake a blocking `accept`. The interpreter accepts installation but does not report OS signals. C11 and CGen library outputs decline process-global handlers.
 
-[`std/tls_net`](std/tls_net.qq) supports both pinned raw 32-byte Ed25519 keys (`dial` / `accept`) and WebPKI X.509 RSA/ECDSA verification (`dial_webpki`, also used by [`std/http_tls`](std/http_tls.qq)). For `dial`, pass a 32-byte `server_pk` to pin the server key or an empty string to disable server authentication. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
+[`std/gzip_enc`](std/gzip_enc.qq) offers compression levels 1, 6 and 9. The default is 6. Its streaming path keeps a rolling 32 KiB history across dynamic blocks and can choose stored, fixed or dynamic Huffman blocks. Compare the decompressed bytes when checking a round trip.
+
+[`std/gzip`](std/gzip.qq) verifies concatenated gzip members as a stream and can enforce a decoded-byte limit without retaining the full decoded output. The `qq-gzip` example exposes this as `-t INPUT [MAX_BYTES]`.
+
+[`std/tls_net`](std/tls_net.qq) supports TLS 1.3 with either pinned raw Ed25519 server keys or WebPKI X.509 validation. WebPKI accepts RSA PKCS#1, RSA-PSS, ECDSA P-256/P-384 and Ed25519 certificate signatures. TLS `CertificateVerify` accepts RSA-PSS, ECDSA P-256/P-384 and Ed25519. WebPKI uses system trust, a PEM CA bundle or an OpenSSL hash directory. [`std/http_tls`](std/http_tls.qq) uses WebPKI validation for HTTPS. With a nonempty `server_pk`, raw-key `dial` verifies the pin without validating hostnames or certificate chains. An empty key disables server authentication. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
+
+`qq build -g` emits `#line` directives for C11 output, DWARF for native builds and ELF64 function symbols on `x86_64-linux`, `aarch64-linux` and `riscv64-linux`. Debug x86-64 traps include up to 64 function, file and line frames. `qq run -t interp` prints a trap stack trace.
 
 ## Exit-Code Contract (`Stable v0.7+`)
 

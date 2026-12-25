@@ -116,8 +116,11 @@ Use the streaming [encoder](../std/gzip_enc.qq) for chunks. If you already have 
 ```sh
 work=$(mktemp -d)
 qq run bench/apps/gzip/main.qq -- README.md "$work/readme.gz"
+qq run bench/apps/gzip/main.qq -- -t "$work/readme.gz" 1000000
 gzip -dc "$work/readme.gz" | cmp README.md -
 ```
+
+The `-t` mode checks gzip members as a stream, including their checksums, without keeping the full decoded output in memory. The optional byte limit rejects output that grows past the given size.
 
 ## Cancel a worker
 

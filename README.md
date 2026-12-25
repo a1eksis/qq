@@ -43,7 +43,7 @@ We counted production code with `o200k_base`, excluding tests and libraries. We 
 
 [Build flags and raw samples](https://qq-lang.com/benchmarks/#method) · [Run it yourself](bench/apps/README.md)
 
-Try [qq-data](bench/apps/data/) on two request streams, [qq-http](bench/apps/http/) over loopback, [qq-rg](bench/apps/rg/) on a Linux source tree or [qq-gzip](bench/apps/gzip/) on a 200 MiB file.
+The [qq-data benchmark](bench/apps/data/) streams seven million synthetic requests from CSV and NDJSON, then checks every output byte against a reference. Try it alongside [qq-http](bench/apps/http/) over loopback, [qq-rg](bench/apps/rg/) on a Linux source tree or [qq-gzip](bench/apps/gzip/) on a 200 MiB file.
 
 ## Try it
 
@@ -57,6 +57,8 @@ cargo run --bin qqc -- run -t interp bench/links/links.qq -- bench/links/fixture
 ```
 
 For a first edit, ask your agent to add a test for a link with no `href` and run it. `qq doc std/html.Tag.attr` explains how to tell a missing attribute from an empty one. For the whole module, run `qq doc --no-deps std/html`. The [cheatsheet](ai.txt) fits in one file.
+
+Run `qq lint` to check selected files or the project entry for leaks, unreachable functions and whitespace problems. `--fix` repairs whitespace and final newlines after a clean recheck.
 
 For something bigger, [find slow requests in a log](examples/latency/main.qq), [audit a site offline](examples/README.md#audit-a-site-offline) or [boot a RISC-V kernel](examples/kernel_rv32.qq).
 

@@ -361,12 +361,18 @@ partial_drop(sc *safety_state.SCtx, st *safety_state.State, vid uint, root str, 
   if safety_state.paths_overlap(root, p) && (p.len <= root.len || drops_path(sm, ty, p[root.len..])): return true
  false
 
-drops_no_views(sm *Sema, ty uint) bool uses alloc:
- if !structural(sm, ty): return false
- use ch = vec.new<uint>(); _push_children(sm, ty, &ch)
- for i..ch.len:
-  ct = ch[i]
-  if call_of(&sm.drops, ct) != NO && safety_util.is_escape_ty0(sm, ct): return false
+// The safety pass can precede helper generation. Follow structural drops
+// to the hooks they call, which can read their whole receiver.
+drops_no_views(fc *chk.FnCtx, ty uint) bool uses alloc mem io:
+ sm=fc.sm
+ if !structural(sm,ty) && (!has_close(fc,ty) || explicit_close(sm,ty)): return false
+ use work=vec.new<uint>(); _push_children(sm,ty,&work)
+ use visited=map.u64_new()
+ while true:
+  t=work.pop() else break
+  if !has_close(fc,t) || !safety_util.set_has_add(&visited,t): continue
+  if structural(sm,t) || !explicit_close(sm,t): _push_children(sm,t,&work)
+  elif safety_util.is_escape_ty0(sm,t): return false
  true
 
 already_closed(sc *safety_state.SCtx, cid, vid uint, path str, st *safety_state.State, kd str) bool uses alloc mem:

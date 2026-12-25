@@ -529,6 +529,25 @@ mix(view View,moved Leaf[2]) uint: view.items[0].n+moved[0].n
 run() uint:
  a=[Leaf{2},Leaf{5}]
  mix(View{a},a)"""),
+    # An implicit drop only visits the owning array. A custom hook can still read the view.
+    Case("slice_owner_sibling_cleanup", "temporal", "run", "pass", _TRACE + """struct Batch: owned Leaf[2], view const []Leaf
+take(a Leaf[2]) uses state: _=a[0].n
+run() uses state:
+ a=[Leaf{1},Leaf{2}]
+ r=Batch{owned=[Leaf{3},Leaf{4}] view=a}
+ take(a)
+ assert(trace==21 && r.owned[0].n==3)
+main() uses state:
+ run()
+ assert(trace==2143 && count==4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    *[_check("owner_nested_" + name, _OWNERS + """r=Wrap{Batch{owned=[Leaf{3},Leaf{4}] view=a}}
+ take(a)
+struct Wrap: part Batch
+""" + hook, expected) for name, hook, expected in (
+        ("cleanup", "", "pass"),
+        ("hook", "Batch.close() { _=view[0].n; drop_val(&owned) }", "err:E130"),
+    )],
     Case("slice_owner_cleanup", "temporal", "run", "pass",
          _TRACE + """read(a const []Leaf,n uint) uint: a[0].n+a[1].n+n
 bump(a []Leaf,n uint): a[0].n+=n

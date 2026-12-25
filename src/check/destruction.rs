@@ -425,13 +425,22 @@ impl Checker<'_> {
         })
     }
 
-    // An invalidated sibling view cannot be read by a scalar-only child hook.
+    // Follow structural drops to the hooks they call. A hook can read its
+    // entire receiver, but not a sibling view outside that receiver.
     pub(super) fn drops_no_views(&self, ty: TyId) -> bool {
         if !self.drops.structural(ty) { return false; }
+        let mut work = self.inline_children(ty);
+        let mut visited = FxSet::default();
         let mut seen = Vec::new();
-        self.inline_children(ty).into_iter().all(|t| {
-            self.drops.call(t).is_none() || !super::safety_util::is_escape_ty(&self.types, t, &mut seen)
-        })
+        while let Some(t) = work.pop() {
+            if self.drops.call(t).is_none() || !visited.insert(t) { continue; }
+            if self.drops.structural(t) {
+                work.extend(self.inline_children(t));
+            } else if super::safety_util::is_escape_ty(&self.types, t, &mut seen) {
+                return false;
+            }
+        }
+        true
     }
 
     fn already_closed(&self, id: ExprId, vid: VarId, path: &str, st: &State, kind: &str) -> bool {

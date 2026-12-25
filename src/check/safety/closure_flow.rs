@@ -214,6 +214,30 @@ impl Checker<'_> {
         restore_capture_intra(self.closure_capture_intra.get(&fid), &sc.cap_vids, &mut st.intra);
     }
 
+    fn collect_mut_targets(&self, v: VarId, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
+        let mut work = vec![v];
+        let mut seen = Vec::new();
+        let mut i = 0;
+        while i < work.len() {
+            let cur = work[i];
+            i += 1;
+            if cur != v { out.insert(cur); }
+            let vty = sc.var_ty(cur);
+            seen.clear();
+            if cur != v && vty != NO_TY && !super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), vty, &mut seen) {
+                continue;
+            }
+            if let Some(bs) = st.borrows.get(&cur) {
+                for &o in bs {
+                    if o != cur && !st.inherited.contains(&(cur, o)) && !work.contains(&o) { work.push(o); }
+                }
+            }
+            for &(src, _, owner, _) in &st.pointers {
+                if src == cur && owner != cur && !work.contains(&owner) { work.push(owner); }
+            }
+        }
+    }
+
     pub(in super::super) fn closure_mut_owners(&self, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> (FxSet<VarId>, FxSet<VarId>) {
         let mut out = (FxSet::default(), FxSet::default());
         let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&id) else { return out };
@@ -230,29 +254,11 @@ impl Checker<'_> {
             let ext = cty != NO_TY && super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), cty, &mut seen);
             if ind || reb {
                 out.0.insert(v);
-                if ind && ext && let Some(bs) = st.borrows.get(&v) {
-                    out.0.extend(bs.iter().copied().filter(|&o| !st.inherited.contains(&(v, o))));
-                }
-                // A mutable pointer capture can reach an owner through the
-                // pointer table without a corresponding view-borrow edge.
-                // Preserve that owner when the closure is called so a write
-                // through the capture invalidates outstanding views.
-                if ind && ext {
-                    for &(src, _, owner, _) in &st.pointers {
-                        if src == v && owner != v { out.0.insert(owner); }
-                    }
-                }
+                if ind && ext { self.collect_mut_targets(v, sc, st, &mut out.0); }
             }
             if ar {
                 out.1.insert(v);
-                if ind && ext && let Some(bs) = st.borrows.get(&v) {
-                    out.1.extend(bs.iter().copied().filter(|&o| !st.inherited.contains(&(v, o))));
-                }
-                if ind && ext {
-                    for &(src, _, owner, _) in &st.pointers {
-                        if src == v && owner != v { out.1.insert(owner); }
-                    }
-                }
+                if ind && ext { self.collect_mut_targets(v, sc, st, &mut out.1); }
                 if let Some(ab) = st.arena_borrows.get(&v) { out.1.extend(ab.iter().copied()); }
             }
         }
@@ -273,9 +279,11 @@ impl Checker<'_> {
             if ind {
                 let cty = fcaps.and_then(|c| c.get(ci)).map_or(NO_TY, |x| x.1);
                 seen.clear();
-                if cty != NO_TY && super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), cty, &mut seen)
-                    && (st.borrows.get(&v).is_some_and(|bs| bs.contains(&root) && !st.inherited.contains(&(v, root)))
-                        || st.pointers.iter().any(|&(src, _, owner, _)| src == v && owner == root)) { return true; }
+                if cty != NO_TY && super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), cty, &mut seen) {
+                    let mut tgts = FxSet::default();
+                    self.collect_mut_targets(v, sc, st, &mut tgts);
+                    if tgts.contains(&root) { return true; }
+                }
             }
         }
         false

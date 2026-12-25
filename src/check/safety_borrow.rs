@@ -232,10 +232,8 @@ impl Checker<'_> {
                     self.collect_owners(arena, a.value, sum, sc, st, out);
                     let ty = self.expr_ty[a.value.0 as usize];
                     let pi = self.call_arg_order.get(&id).and_then(|o| o.get(i).copied()).unwrap_or(i);
-                    if self.named_array_arg(a.value, *callee, res, pi)
-                        || ty != NO_TY && matches!(*self.types.get(ty), Ty::Ptr { inner, .. } if sum.is_owning_ty(&self.types, inner)) {
-                        self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0);
-                    }
+                    let ptr_own = ty != NO_TY && (matches!(*self.types.get(ty), Ty::Ptr { inner, .. } if sum.is_owning_ty(&self.types, inner)) || super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), ty, &mut Vec::new()));
+                    if self.named_array_arg(a.value, *callee, res, pi) || ptr_own { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0); }
                 },
                 Some(ExprRes::MethodCall { recv, func }) => self.collect_call_owners(arena, id, Some(*recv), *func, args, sum, sc, st, out),
                 Some(ExprRes::Fn(func)) => self.collect_call_owners(arena, id, None, *func, args, sum, sc, st, out),

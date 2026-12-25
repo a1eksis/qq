@@ -258,6 +258,10 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
    if cp.is_self { if sc.self_vid != NO { safety_util.push_u_uniq(&out.b, sc.self_vid) } }
    elif cp.outer_cap != NO { v = safety_arena.cap_vid(sc, cp.outer_cap); if v != NO: safety_util.push_u_uniq(&out.b, v) }
    elif cp.outer_lid != NO { safety_util.push_u_uniq(&out.b, cp.outer_lid); _ext_borrows(&st.borrows, cp.outer_lid, &out.b); _ext_borrows(&st.arena, cp.outer_lid, &out.a) }
+  use mb = vec.new<uint>(); use ma = vec.new<uint>()
+  lambda.closure_mut_owners(sc, id, st, &mb, &ma)
+  for o in mb: safety_util.push_u_uniq(&out.b, o)
+  for o in ma: safety_util.push_u_uniq(&out.a, o)
   return
  if k == EK_CALL:
   cei = sm.einfo[ex.a]; rk = cei.rk
@@ -269,7 +273,7 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
    for ai..ex.ival:
     av = ctx.cargs[ex.d + ai].val; t = sm.einfo[av].ty
     collect_owners(sc, av, st, out)
-    if safety_projection.named_array_arg(sm,id,ai,av) || (t != NO && sm.is_ptr(t) && sc.sum.is_owning_ty(sm, sm.tys[t].a)):
+    if safety_projection.named_array_arg(sm,id,ai,av) || (t != NO && ((sm.is_ptr(t) && sc.sum.is_owning_ty(sm, sm.tys[t].a)) || safety_arena.has_ext_mut_ptr0(sm, t))):
      collect_place_owners(sc, av, st, &out.b)
    return
   if rk == RK_METHOD { _collect_call_owners(sc, id, if cei.r2 == 1: NO else: ctx.exprs[ex.a].a, cei.r1, ex, st, out); return }
@@ -388,3 +392,15 @@ escape_store_target(sc *SCtx, st *State, id uint, allow_direct bool) str uses al
  ""
 
 check_temp_view(sc *SCtx, id uint) uses alloc mem io: safety_view.check_temp_view(sc, id)
+
+collect_mut_targets(sc *SCtx, v uint, st *State, out *Vec<uint>) uses alloc:
+ use work = vec.new<uint>(); work.push(v); i = 0
+ while i < work.len:
+  cur = work[i]; i++
+  if cur != v: safety_util.push_u_uniq(out, cur)
+  vt = if cur < sc.var_ty.len && sc.var_ty[cur] > 0: sc.var_ty[cur] - 1 else: NO
+  if cur != v && vt != NO && !safety_arena.has_ext_mut_ptr0(sc.sm, vt): continue
+  for e in st.borrows:
+   if e.src == cur && e.own != cur && !e.inherited: safety_util.push_u_uniq(&work, e.own)
+  for p in st.pointers:
+   if p.src == cur && p.own != cur: safety_util.push_u_uniq(&work, p.own)

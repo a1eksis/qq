@@ -18,6 +18,18 @@ const TEXT_CODECS = "const dec=new TextDecoder('utf-8',{ignoreBOM:true}),enc=new
 const NODE_OUTPUT = "const output=(stream,s,nl=0)=>{const b=Buffer.alloc(s.length+nl);b.set(s);if(nl)b[s.length]=10;stream.write(b);};\n"
 const NODE_PRINT = " print_str(p,n){output(process.stdout,sl(p,n),1);},\n eprint_str(p,n){output(process.stderr,sl(p,n),1);},\n"
 
+push_fmt_f64(sb *Buf) uses alloc:
+ sb.push("function fmtF64(v){\n")
+ sb.push(" if(Number.isNaN(v))return 'nan';if(!Number.isFinite(v))return v<0?'-inf':'inf';if(v===0)return Object.is(v,-0)?'-0':'0';\n")
+ sb.push(" const dv=new DataView(new ArrayBuffer(8));dv.setFloat64(0,v);const b=dv.getBigUint64(0),ex=Number((b>>52n)&2047n),fr=b&4503599627370495n;\n")
+ sb.push(" let n=ex===0?fr:fr+(1n<<52n),e=ex===0?-1074:ex-1075,d=1n;if(e>=0)n<<=BigInt(e);else d<<=BigInt(-e);\n")
+ sb.push(" const cmp=(q)=>{if(q>=0){const z=d*10n**BigInt(q);return n<z?-1:n>z?1:0;}const z=n*10n**BigInt(-q);return z<d?-1:z>d?1:0;};\n")
+ sb.push(" let q=Math.floor(Math.log10(Math.abs(v)));while(cmp(q)<0)q--;while(cmp(q+1)>=0)q++;\n")
+ sb.push(" const k=14-q;if(k>=0)n*=10n**BigInt(k);else d*=10n**BigInt(-k);let m=n/d,r=n%d,t=r*2n;\n")
+ sb.push(" if(t>d||(t===d&&(m&1n)!==0n))m++;if(m>=1000000000000000n){m/=10n;q++;}const ds=m.toString().replace(/0+$/,'');\n")
+ sb.push(" const sg=v<0?'-':'';if(q<-4||q>=15)return sg+ds[0]+(ds.length>1?'.'+ds.slice(1):'')+'e'+(q>=0?'+':'-')+String(Math.abs(q)).padStart(2,'0');\n")
+ sb.push(" if(q<0)return sg+'0.'+'0'.repeat(-q-1)+ds;const il=q+1;return sg+(il>=ds.length?ds+'0'.repeat(il-ds.length):ds.slice(0,il)+'.'+ds.slice(il));\n}\n")
+
 // Node and trace accept this fixed set. Web bundles emit just the reachable names.
 const _LIBM = "acos acosh asin asinh atan atanh atan2 cbrt ceil cos cosh exp expm1 floor hypot log log10 log1p log2 pow sin sinh sqrt tan tanh trunc fabs exp2 fmod round fmin fmax"
 const _INT_MATH = "abs labs llabs"
@@ -184,16 +196,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
   sb.push("const progArgs=[wasmPath,...process.argv.slice(2)];\n")
  sb.push(TEXT_CODECS)
  push_file_state(&sb)
- sb.push("function fmtF64(v){\n")
- sb.push(" if(Number.isNaN(v))return 'nan';\n")
- sb.push(" if(!Number.isFinite(v))return v<0?'-inf':'inf';\n")
- sb.push(" if(v===0)return Object.is(v,-0)?'-0':'0';\n")
- sb.push(" const s=v<0?'-':'',p=Math.abs(v).toExponential(14).split('e'),e=parseInt(p[1],10);\n")
- sb.push(" const tr=p[0].replace(/0+$/,'').replace(/\\.$/,'');\n")
- sb.push(" if(e<-4||e>=15)return s+tr+'e'+(e>=0?'+':'-')+String(Math.abs(e)).padStart(2,'0');\n")
- sb.push(" const d=tr.replace('.','');\n")
- sb.push(" if(e<0)return s+'0.'+'0'.repeat(-e-1)+d;\n")
- sb.push(" const il=e+1;return s+(il>=d.length?d+'0'.repeat(il-d.length):d.slice(0,il)+'.'+d.slice(il));\n}\n")
+ push_fmt_f64(&sb)
  sb.push("const sl=(p,n)=>{const l=n>>>0;return l===0?new Uint8Array(0):new Uint8Array(mem.buffer,p>>>0,l);};\n")
  sb.push("const gs=(p,n)=>dec.decode(sl(p,n));\n")
  sb.push(NODE_OUTPUT)

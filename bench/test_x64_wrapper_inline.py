@@ -128,6 +128,23 @@ main() int uses io alloc mem:
  0
 '''
 ADDRESS_EXPECTED = b"got=7 x=7\n"
+STATEFUL_SOURCE = r'''
+import std/io
+mut calls uint = 0
+side(x uint) ?uint uses state:
+ calls++
+ if (x & 1) == 0: return none
+ x + 10
+forward1(x uint) ?uint uses state: side(x)
+forward2(x uint) ?uint uses state: forward1(x)
+main() int uses io alloc state:
+ total = 0
+ for i..4:
+  if value = forward2(i): total += value
+ io.println(f"sum={total} calls={calls}")
+ 0
+'''
+STATEFUL_EXPECTED = b"sum=24 calls=4\n"
 
 
 def run(args: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -197,6 +214,10 @@ def main() -> int:
         for symbol in ("forward_opt2", "forward_opt"):
             if transfers_to(chain_assembly, symbol):
                 raise AssertionError(f"forwarding wrapper call to {symbol} remains in chain main")
+        stateful = build_verified(qq, out, "stateful", STATEFUL_SOURCE, STATEFUL_EXPECTED, env)
+        stateful_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(stateful)]).stdout
+        if not transfers_to(stateful_assembly, "side"):
+            raise AssertionError("stateful optional leaf call was removed from main")
     return 0
 
 

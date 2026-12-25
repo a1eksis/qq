@@ -2,16 +2,17 @@
 """Compare qq, Clang, Rust and Go on concurrent and single-threaded workloads."""
 import argparse
 import os
+import shutil
 import statistics
 import tempfile
 import time
 
 if __package__:
-    from .measure import ROOT, RUN_A64, bench_kernel, fmt_rss, peak_rss, require_tools, run
+    from .measure import ROOT, bench_kernel, fmt_rss, host, peak_rss, require_tools, run
 else:
-    from measure import ROOT, RUN_A64, bench_kernel, fmt_rss, peak_rss, require_tools, run
+    from measure import ROOT, bench_kernel, fmt_rss, host, peak_rss, require_tools, run
 
-QQ = os.environ.get("QQ_BIN", os.path.join(ROOT, "target", "release", "qq"))
+QQ = os.environ.get("QQ_BIN", os.path.join(ROOT, "bin", "qq"))
 
 PAR_MIX_QQ = """\
 _work(lo,hi,raw) uses mem sync:
@@ -459,9 +460,12 @@ def main():
     only = [s.strip() for s in args.only.split(",") if s.strip()]
     if any(name not in all_names for name in only):
         ap.error(f"--only expects names from {', '.join(all_names)}")
-    require_tools(QQ, "clang", "rustc", "go")
+    compiler = os.path.abspath(shutil.which(QQ) or QQ)
+    require_tools(compiler, "clang", "rustc", "go")
+    version = run([compiler, "--version"]).stdout.strip()
     gover = run(["go", "version"]).stdout.strip()
-    print(f"# qq Extended Benchmark (vs Go, Rust, Clang)\n- Go: `{gover}`\n")
+    print(f"# qq Extended Benchmark (vs Go, Rust, Clang)\n- Host: {host()}")
+    print(f"- `{version}` with `qq build --release` | `{gover}`\n")
     with tempfile.TemporaryDirectory(prefix="qq_v3b_") as tmp:
         # Go compile time & hello size & 5k LOC compile time
         gmod = os.path.join(tmp, "gomod")
@@ -519,25 +523,20 @@ def main():
         for name in selected:
             print(f"- `{name}`: {EXTRA[name]['desc']}")
         print()
-        print("| Benchmark | `qq native -O3` | `qq aarch64` | `clang -O3` | `rustc -O` | `go build` | Checksum |")
-        print("|---|---:|---:|---:|---:|---:|---:|")
+        print("| Benchmark | `qq` | `clang -O3` | `rustc -O` | `go build` | Checksum |")
+        print("|---|---:|---:|---:|---:|---:|")
         for name in selected:
             spec = EXTRA[name]
             pq, pr, pc, pg = (f"{tmp}/{name}.{e}" for e in ("qq", "rs", "c", "go"))
             open(pq, "w").write(spec["qq"]); open(pr, "w").write(spec["rs"])
             open(pc, "w").write(spec["c"]); open(pg, "w").write(spec["go"])
-            bn, ba, br, bc, bg = (f"{tmp}/{name}_{s}" for s in ("n", "a", "r", "c", "g"))
-            run([QQ, "build", "-t", "native", "-O3", "--release", "-o", bn, pq])
-            if RUN_A64:
-                run([QQ, "build", "-t", "aarch64", "--release", "-o", ba, pq])
+            bq, br, bc, bg = (f"{tmp}/{name}_{s}" for s in ("q", "r", "c", "g"))
+            run([compiler, "build", "--release", "-o", bq, pq])
             run(["clang", "-O3", "-pthread", pc, "-o", bc])
             run(["rustc", "-O", pr, "-o", br])
             run(["go", "build", "-o", bg, pg], cwd=gmod)
-            binaries = {"n": bn, "c": bc, "r": br, "g": bg}
-            if RUN_A64:
-                binaries["a"] = ba
-            res, chk = bench_kernel(name, binaries)
-            print(f"| `{name}` | {res['n']} | {res.get('a', '—')} | {res['c']} | {res['r']} | {res['g']} | `{chk}` |")
+            res, chk = bench_kernel(name, {"qq": bq, "c": bc, "r": br, "g": bg})
+            print(f"| `{name}` | {res['qq']} | {res['c']} | {res['r']} | {res['g']} | `{chk}` |")
         print()
 
 

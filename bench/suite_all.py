@@ -4,6 +4,7 @@ import argparse
 import gzip
 import io
 import os
+import shutil
 import statistics
 import subprocess
 import tarfile
@@ -11,10 +12,11 @@ import tempfile
 import time
 
 if __package__:
-    from .measure import BENCH_QQ, ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
+    from .measure import BENCH_QQ, ROOT, bench, fmt_rss, host, peak_rss, require_tools, run
 else:
-    from measure import BENCH_QQ, ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
+    from measure import BENCH_QQ, ROOT, bench, fmt_rss, host, peak_rss, require_tools, run
 
+QQ = os.environ.get("QQ_BIN", os.path.join(ROOT, "bin", "qq"))
 SELFHOST = os.path.join(ROOT, "selfhost", "src", "main.qq")
 HELLO_QQ = os.path.join(ROOT, "examples", "hello.qq")
 STD_DIR = os.path.join(ROOT, "std")
@@ -29,13 +31,6 @@ CROSS_TARGETS = [
 ]
 
 ALL_SECTIONS = ("cli", "cross", "pkg", "stdlib")
-
-
-def default_qq():
-    cand = os.path.join(ROOT, "bin", "qq")
-    if os.path.isfile(cand) and os.access(cand, os.X_OK):
-        return cand
-    return os.path.join(ROOT, "target", "release", "qq")
 
 
 def make_env(extra=None):
@@ -110,17 +105,11 @@ def run_cli(tmp, bins, runs, warmup):
         ("selfhost: `fmt --check`", lambda b, t: [b, "fmt", "--check", SELFHOST], (0, 1)),
         ("selfhost: `verify --brief`", lambda b, t: [b, "verify", "--brief", SELFHOST], (0, 1)),
         ("selfhost: `doc`", lambda b, t: [b, "doc", "-o", f"{tmp}/doc_{t}.md", SELFHOST], (0,)),
-        ("selfhost: `build -t aarch64`", lambda b, t: [b, "build", "-t", "aarch64", "-o", f"{tmp}/sh_{t}_a64", SELFHOST], (0,)),
-        ("selfhost: `build -t c11`", lambda b, t: [b, "build", "-t", "c11", "-o", f"{tmp}/sh_{t}.c", SELFHOST], (0,)),
-        ("selfhost: `build -t native -O3`", lambda b, t: [b, "build", "-t", "native", "-O3", "-o", f"{tmp}/sh_{t}_nat", SELFHOST], (0,)),
+        ("selfhost: `build --release`", lambda b, t: [b, "build", "--release", "-o", f"{tmp}/sh_{t}", SELFHOST], (0,)),
         (f"5k LOC ({loc5}): `check`", lambda b, t: [b, "check", s5], (0,)),
-        (f"5k LOC ({loc5}): `build -t aarch64`", lambda b, t: [b, "build", "-t", "aarch64", "-o", f"{tmp}/s5_{t}_a64", s5], (0,)),
-        (f"5k LOC ({loc5}): `build -t c11`", lambda b, t: [b, "build", "-t", "c11", "-o", f"{tmp}/s5_{t}.c", s5], (0,)),
-        (f"5k LOC ({loc5}): `build -t native -O3`", lambda b, t: [b, "build", "-t", "native", "-O3", "-o", f"{tmp}/s5_{t}_nat", s5], (0,)),
+        (f"5k LOC ({loc5}): `build --release`", lambda b, t: [b, "build", "--release", "-o", f"{tmp}/s5_{t}", s5], (0,)),
         (f"20k LOC ({loc20}): `check`", lambda b, t: [b, "check", s20], (0,)),
-        (f"20k LOC ({loc20}): `build -t aarch64`", lambda b, t: [b, "build", "-t", "aarch64", "-o", f"{tmp}/s20_{t}_a64", s20], (0,)),
-        (f"20k LOC ({loc20}): `build -t c11`", lambda b, t: [b, "build", "-t", "c11", "-o", f"{tmp}/s20_{t}.c", s20], (0,)),
-        (f"20k LOC ({loc20}): `build -t native -O3`", lambda b, t: [b, "build", "-t", "native", "-O3", "-o", f"{tmp}/s20_{t}_nat", s20], (0,)),
+        (f"20k LOC ({loc20}): `build --release`", lambda b, t: [b, "build", "--release", "-o", f"{tmp}/s20_{t}", s20], (0,)),
     ]
 
     hdr = "| Command | " + " | ".join(f"`{lbl}`" for lbl, _ in bins)
@@ -149,11 +138,11 @@ def run_cli(tmp, bins, runs, warmup):
     rss_notes = []
     for idx, (lbl, bpath) in enumerate(bins):
         try:
-            size = peak_rss([bpath, "build", "-t", "aarch64", "-o", f"{tmp}/rss_{idx}", SELFHOST], env=env)
+            size = peak_rss([bpath, "build", "--release", "-o", f"{tmp}/rss_{idx}", SELFHOST], env=env)
         except (OSError, subprocess.CalledProcessError):
             size = None
         if size is not None:
-            rss_notes.append(f"`{lbl}` selfhost `-t aarch64` RSS = {fmt_rss(size)}")
+            rss_notes.append(f"`{lbl}` selfhost `build --release` RSS = {fmt_rss(size)}")
     if rss_notes:
         print("\n- " + " | ".join(rss_notes))
     print()
@@ -171,7 +160,7 @@ def run_cross(tmp, bins, runs, warmup):
         f.write("main() int: 42\n")
     raw_bench = os.path.join(tmp, "raw_bench.qq")
     with open(raw_bench, "w") as f:
-        f.write("main(n uint) uint:\n a=0\n for i..n: a^=i*0x9e3779b97f4a7c15\n a\n")
+        f.write("main() uint:\n a=0\n for i..2000000: a^=i*0x9e3779b97f4a7c15\n a\n")
     progs = [("hello.qq", HELLO_QQ, raw_hello), (os.path.basename(BENCH_QQ), BENCH_QQ, raw_bench)]
     hdr = "| Program | Target | " + " | ".join(f"`{lbl}` ms | `{lbl}` B" for lbl, _ in bins) + " |"
     sep = "|---|---|" + "---:|---:|" * len(bins)
@@ -186,7 +175,7 @@ def run_cross(tmp, bins, runs, warmup):
                 cell, med, _ = safe_bench([bpath, "build", "-t", tgt, "-o", out, src], runs=runs, warmup=warmup, env=env)
                 sz = f"{os.path.getsize(out):,}" if (med is not None and os.path.isfile(out)) else "—"
                 cells.extend([cell, sz])
-            print(f"| `{pname}` | `{tgt}` | " + " | ".join(cells) + " |")
+            print(f"| `{os.path.basename(src)}` | `{tgt}` | " + " | ".join(cells) + " |")
     print()
 
 
@@ -770,14 +759,9 @@ def run_stdlib(tmp, bins, runs, warmup, subfilter=None):
                 raise SystemExit(f"unknown stdlib benchmark prefix {prefix!r}")
     env = make_env()
 
-    cols = []
-    for lbl, bpath in bins:
-        cols.append((f"{lbl} native -O3", bpath, ["-t", "native", "-O3", "--release"]))
-        if RUN_A64:
-            cols.append((f"{lbl} aarch64", bpath, ["-t", "aarch64", "--release"]))
-
-    hdr = "| Benchmark | " + " | ".join(f"`{cl}` ms | MiB/s" for cl, _, _ in cols) + " | Checksum |"
-    sep = "|---|" + "---:|---:|" * len(cols) + "---:|"
+    print("Built with `qq build --release`.\n")
+    hdr = "| Benchmark | " + " | ".join(f"`{lbl}` ms | MiB/s" for lbl, _ in bins) + " | Checksum |"
+    sep = "|---|" + "---:|---:|" * len(bins) + "---:|"
     print(hdr)
     print(sep)
 
@@ -785,17 +769,17 @@ def run_stdlib(tmp, bins, runs, warmup, subfilter=None):
         if subfilter and not any(name.lower().startswith(sf) for sf in subfilter):
             continue
         if not os.path.isfile(os.path.join(STD_DIR, req_std)):
-            na = " | ".join(["SKIP (missing)", "—"] * len(cols))
+            na = " | ".join(["SKIP (missing)", "—"] * len(bins))
             print(f"| `{name}` | {na} | — |")
             continue
         pq = os.path.join(tmp, f"std_{si}.qq")
         with open(pq, "w") as f:
             f.write(src)
         cells, chks = [], set()
-        for ci, (_, bpath, flags) in enumerate(cols):
+        for ci, (_, bpath) in enumerate(bins):
             bp = os.path.join(tmp, f"std_{si}_{ci}")
             try:
-                run([bpath, "build", *flags, "-o", bp, pq], env=env)
+                run([bpath, "build", "--release", "-o", bp, pq], env=env)
                 med, mn, chk, dyn_b = _bench_timed_bin(bp, extra, runs=runs, warmup=warmup)
                 if nbytes < 0 and dyn_b <= 0:
                     raise RuntimeError("missing workload byte count")
@@ -822,7 +806,7 @@ def run_stdlib(tmp, bins, runs, warmup, subfilter=None):
 
 def parse_sections(raw_list):
     if not raw_list:
-        return set(ALL_SECTIONS), None
+        return set(ALL_SECTIONS) - {"cross"}, None
     secs, std_sub = set(), []
     for item in raw_list:
         for tok in item.split(","):
@@ -845,16 +829,16 @@ def parse_sections(raw_list):
 
 def main():
     ap = argparse.ArgumentParser(description="Full qq compiler, cross-target, pkg, and stdlib benchmark suite.")
-    ap.add_argument("--qq", default=default_qq(), help="Primary qq compiler binary (default: ./bin/qq or ./target/release/qq)")
+    ap.add_argument("--qq", default=QQ, help="Compiler path (defaults to QQ_BIN or bin/qq)")
     ap.add_argument("--qq-a64", default=None, help="Optional second qq binary (e.g. ./bin/qq-a64 stage3_a64)")
-    ap.add_argument("--section", action="append", default=[], help="Comma-separated filter: cli,cross,pkg,stdlib[,stdlib:crypto]")
+    ap.add_argument("--section", action="append", default=[], help="Select cli,pkg,stdlib (default), stdlib:crypto, cross or all")
     ap.add_argument("--runs", type=int, default=5, help="Measured iterations per benchmark (default: 5)")
     ap.add_argument("--warmup", type=int, default=2, help="Warmup iterations per benchmark (default: 2)")
     args = ap.parse_args()
     if args.runs < 1 or args.warmup < 0:
         ap.error("--runs must be positive and --warmup must be nonnegative")
 
-    qq_bin = os.path.abspath(args.qq)
+    qq_bin = os.path.abspath(shutil.which(args.qq) or args.qq)
     bins = [("qq", qq_bin)]
     if args.qq_a64:
         bins.append(("qq-a64", os.path.abspath(args.qq_a64)))

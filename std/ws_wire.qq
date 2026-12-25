@@ -1,12 +1,8 @@
 /// Internal RFC 3174 SHA-1, Host/Key validation, and UTF-8 fragment helpers for `std/ws`.
 /// Zero `trust`, zero `uses mem`.
 
-import std/bytes
-import std/encoding
-import std/http_host
-import std/http_wire
-import std/str
-import std/url
+import std/bytes; import std/crypto; import std/encoding
+import std/http_host; import std/http_wire; import std/str; import std/url
 
 const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -91,6 +87,35 @@ pkg has_websocket_upgrade(s str) bool:
 pkg received_key(s str) ?str:
  if s.len > 24: s = field_value(s)
  if valid_ws_key(s): s else: none
+
+pkg verify_accept(client_key, server_accept str) bool uses alloc:
+ if server_accept.len > 28: server_accept = field_value(server_accept)
+ if server_accept.len != 28: return false
+ key = received_key(client_key) else return false
+ want = str.buf_with_cap(28); append_accept(key, &want)
+ crypto.ct_eq_str(want.as_str(), server_accept)
+
+verify_server_response(key, wire str) bool uses alloc:
+ if wire.len < 12 || wire[..12] != "HTTP/1.1 101": return false
+ bad = false; line = http_wire.crlf(wire, 0, wire.len, &bad) else return false
+ if line < 12 || (line > 12 && wire[12] != ' '): return false
+ i = line + 2; conn = false; up = false; accept = ""; accepts = 0
+ while i < wire.len:
+  if wire[i] == '\r':
+   if wire.len - i < 2 || wire[i + 1] != '\n': return false
+   return accepts == 1 && conn && up && verify_accept(key, accept)
+  end = http_wire.token(wire, i, wire.len) else return false
+  if end == wire.len || wire[end] != ':': return false
+  val = end + 1; while val < wire.len && (wire[val] == ' ' || wire[val] == '\t'): val++
+  vend = http_wire.value_end(wire, val, wire.len) else return false
+  name = wire[i..end]; field = wire[val..vend]
+  http_wire.clean(field, false) else return false
+  if str.eq_ignore_ascii(name, "connection"): conn = conn || has_connection_upgrade(field)
+  elif str.eq_ignore_ascii(name, "upgrade"): up = up || has_websocket_upgrade(field)
+  elif str.eq_ignore_ascii(name, "sec-websocket-accept"):
+   accepts++; accept = field
+  i = vend + 2
+ false
 
 pkg valid_resource(host, path str) bool:
  if !http_host.valid(host): return false

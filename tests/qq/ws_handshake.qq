@@ -1,4 +1,6 @@
+import std/str
 import std/ws
+import std/ws_wire
 
 test "server handshake requires status, Connection, Upgrade, and a matching accept":
  key = "dGhlIHNhbXBsZSBub25jZQ=="
@@ -10,3 +12,13 @@ test "server handshake requires status, Connection, Upgrade, and a matching acce
  assert(!ws.verify_server_handshake(key, 101, "Upgrade", "h2c", accept))
  assert(!ws.verify_server_handshake(key, 101, "Upgrade", "bad@, websocket", accept))
  assert(!ws.verify_server_handshake(key, 101, "Upgrade", "websocket", "invalid"))
+
+test "complete server response requires HTTP/1.1 and one accept field":
+ key = "dGhlIHNhbXBsZSBub25jZQ=="
+ accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+ good = str.buf_new(); good.push("HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: "); good.push(accept); good.push("\r\n\r\nframe")
+ assert(ws_wire.verify_server_response(key, good.as_str())); good.close()
+ old = str.buf_new(); old.push("HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: "); old.push(accept); old.push("\r\n\r\n")
+ assert(!ws_wire.verify_server_response(key, old.as_str())); old.close()
+ dup = str.buf_new(); dup.push("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: "); dup.push(accept); dup.push("\r\nSec-WebSocket-Accept: "); dup.push(accept); dup.push("\r\n\r\n")
+ assert(!ws_wire.verify_server_response(key, dup.as_str())); dup.close()

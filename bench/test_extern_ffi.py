@@ -58,6 +58,36 @@ UNRESOLVED = (
     ("nested_callback_error", "extern \"c_broken_callback\" f(cb fn(MissingType) uint) uint\n", ["E102"]),
     ("generic_arg_error", "struct Box<T>: id uint\nextern f(a Box<MissingType>, b ?uint) Box<MissingType>\nextern good(k uint) *byte\nextern bad() (uint,uint)\n", ["E102", "E102", "E116", "E116"]),
 )
+ABI_ROUNDTRIP = """\
+struct Packet: id i64, weight f64, salt i64
+extern "qqffi_packet" transform(p Packet) Packet uses io
+extern "qqffi_callback_packet" callback_packet(cb fn(Packet) Packet, p Packet) Packet uses io
+callback(p Packet) Packet: Packet{id=p.id+100, weight=p.weight*2, salt=p.salt-3}
+main() i32 uses io mem:
+ p = transform(Packet{id=4, weight=2.5, salt=8})
+ if p.id != 13: return 1
+ if p.weight != 4.5: return 2
+ if p.salt != 19: return 3
+ q = callback_packet(callback, Packet{id=5, weight=1.5, salt=7})
+ if q.id != 106: return 4
+ if q.weight != 4.0: return 5
+ if q.salt != 6: return 6
+ 0
+"""
+ABI_C = """\
+struct Packet qqffi_packet(struct Packet p) {
+ p.id += 9;
+ p.weight += 2.0;
+ p.salt += 11;
+ return p;
+}
+struct Packet qqffi_callback_packet(struct Packet (*callback)(struct Packet), struct Packet p) {
+ p.id += 1;
+ p.weight += 0.5;
+ p.salt += 2;
+ return callback(p);
+}
+"""
 
 
 def run(exe: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -89,6 +119,38 @@ def check_symbols(output: Path) -> None:
                 raise SystemExit(f"{obj.name} missing extern references: {sorted(missing)}")
 
 
+def check_abi_roundtrip(exe: Path, stage: str, directory: Path) -> list[str]:
+    source = directory / f"abi_roundtrip-{stage}.qq"
+    source.write_text(ABI_ROUNDTRIP, encoding="utf-8")
+    output = directory / f"abi_roundtrip-{stage}.c"
+    built = run(exe, ["build", "-t", "c11", "-o", str(output), str(source)])
+    if built.returncode != 0 or not output.exists():
+        raise SystemExit(f"{exe.name} failed to emit C ABI round-trip: rc={built.returncode}\n{built.stdout}{built.stderr}")
+    with output.open("a", encoding="utf-8") as generated:
+        generated.write(ABI_C)
+
+    host_tools = [tool for tool in ("gcc", "clang") if shutil.which(tool)]
+    targets = []
+    for compiler in host_tools:
+        binary = directory / f"abi_roundtrip-{stage}-{compiler}"
+        subprocess.run([compiler, "-std=c11", "-O2", str(output), "-o", binary], check=True, timeout=60)
+        result = subprocess.run([binary], capture_output=True, timeout=30)
+        if result.returncode != 0:
+            raise SystemExit(f"{exe.name} C ABI round-trip failed on {compiler}: rc={result.returncode}")
+        targets.append(compiler)
+
+    cross = shutil.which("aarch64-linux-gnu-gcc")
+    runner = shutil.which("qemu-aarch64")
+    if cross and runner:
+        binary = directory / f"abi_roundtrip-{stage}-aarch64"
+        subprocess.run([cross, "-std=c11", "-O2", "-static", str(output), "-o", binary], check=True, timeout=60)
+        result = subprocess.run([runner, str(binary)], capture_output=True, timeout=30)
+        if result.returncode != 0:
+            raise SystemExit(f"{exe.name} C ABI round-trip failed on AArch64: rc={result.returncode}")
+        targets.append("aarch64-linux")
+    return targets
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
@@ -102,6 +164,7 @@ def main() -> None:
         directory = Path(temp)
         paired_bad: dict[str, list[tuple[tuple[str, int, int, str], ...]]] = {}
         paired_unresolved: dict[str, list[tuple[tuple[str, int, int, str], ...]]] = {}
+        abi_targets = []
         for stage, exe in compilers:
             for name, source in GOOD:
                 path = directory / f"{name}.qq"
@@ -141,6 +204,7 @@ def main() -> None:
                 paired_unresolved.setdefault(name, []).append(tuple(
                     (e["code"], e["line"], e["col"], e["msg"]) for e in errors
                 ))
+            abi_targets.extend(f"{stage}/{target}" for target in check_abi_roundtrip(exe, stage, directory))
         if len(compilers) == 2:
             for name, results in paired_bad.items():
                 if results[0] != results[1]:
@@ -149,7 +213,8 @@ def main() -> None:
                 if results[0] != results[1]:
                     raise SystemExit(f"Stage0 and Selfhost diagnostics differ for {name}: {results}")
 
-        print(f"PASS extern FFI checks across {', '.join(name for name, _ in compilers)}, {len(GOOD)} safe, {len(BAD)} rejected, {len(UNRESOLVED)} no-cascade")
+        runtime = ", ".join(abi_targets) if abi_targets else "no C ABI runtime toolchain"
+        print(f"PASS extern FFI checks across {', '.join(name for name, _ in compilers)}, {len(GOOD)} safe, {len(BAD)} rejected, {len(UNRESOLVED)} no-cascade, ABI runtime {runtime}")
 
 
 if __name__ == "__main__":

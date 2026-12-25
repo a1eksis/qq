@@ -1,0 +1,50 @@
+import std/yaml
+
+test "a YAML 1.2 directive precedes an explicit document start":
+ d=yaml.parse("# schema\n%YAML\t1.2 # core\r\n\n# note\n---\nkey: [0o10, off]\n...\n# suffix\n...\n")?
+ assert(d.as_int(d.get_path("key.0") ??999)==8&&d.as_str(d.get_path("key.1") ??999)=="off")
+ inline=yaml.parse("%YAML 1.2\n--- [false, true]")?
+ assert(inline.as_bool(inline.get_path("1") ??999)==true)
+ for src in ["---\n# empty\n--- true","--- 1\n...\n...\nnext","--- 1\n...\n...\n--- 2","---\n%YAML 1.2"]:
+  _=yaml.parse(src) !bad_yaml: continue
+  trap()
+ for first in ["%YAML 1.2#note","%YAML 1.2 extra","%YAML 2.0","%YAML1.2"]:
+  src=f"{first}\n---"
+  _=yaml.parse(src.as_str()) !bad_yaml: continue
+  trap()
+ for rest in ["","key: 1","...","---x","  ---\nkey: 1","%YAML 1.2\n---"]:
+  src=f"%YAML 1.2\n{rest}"
+  _=yaml.parse(src.as_str()) !bad_yaml: continue
+  trap()
+
+test "a document marker does not indent the following scalar":
+ d=yaml.parse("%YAML 1.2\n--- >-\n  two\n  words\n")?
+ assert(d.as_str(d.root())=="two words")
+ plain=yaml.parse("--- first\nsecond")?
+ assert(plain.as_str(plain.root())=="first second")
+ anchored=yaml.parse("--- &root\nname: value")?
+ assert(anchored.as_str(anchored.get_path("name")??999)=="value")
+ for src in ["--- key: v","--- - item","--- &root key: v","--- |\ntext"]:
+  _=yaml.parse(src) !bad_yaml: continue
+  trap()
+
+test "bare CR starts a new indentation column in maps and sequences":
+ d=yaml.parse("# header\r---\rservices:\r  - name: one\r    port: 8\r  - name: two\rok: true\r...\r")?
+ assert(d.as_int(d.get_path("services.0.port") ??999)==8)
+ assert(d.as_str(d.get_path("services.1.name") ??999)=="two")
+ assert(d.as_bool(d.get_path("ok") ??999)==true)
+
+test "block scalars keep content after the indentation even on all-space lines":
+ d=yaml.parse("text: |\n  a\n     \n  b\nfold: >-\n  a\n  \tb\n  c\n")?
+ assert(d.as_str(d.get_path("text") ??999)=="a\n   \nb\n")
+ assert(d.as_str(d.get_path("fold") ??999)=="a\n\tb\nc")
+ for src in ["v: |\n \t\n  x","v: >2\n \t\n  x"]:
+  _=yaml.parse(src) !bad_yaml: continue
+  trap()
+
+test "clip and keep only preserve line breaks present in the source":
+ for src in ["v: |\n  x","v: >+\n  x","v: >\r\n  x"]:
+  d=yaml.parse(src)?
+  assert(d.as_str(d.get_path("v") ??999)=="x")
+ keep=yaml.parse("v: |+\n  x\n  ")?
+ assert(keep.as_str(keep.get_path("v") ??999)=="x\n")

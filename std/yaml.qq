@@ -98,7 +98,7 @@ _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
    e=d._entries[cur - 1];cv=_clone(d,e.val,depth+1)?
    d._append(id,e.koff,e.klen,cv);if n.kind==Kind.map {d._index_map(id,d._entries.len-1,e.koff,e.klen)?};cur=e.next
  id
-_P._col() uint {i=pos;while i > 0&&src[i - 1]!='\n': i--;pos - i}
+_P._col() uint {i=pos;while i>0&&!(src[i-1] in '\r','\n'): i--;pos - i}
 _P._hws() {while pos < src.len&&(src[pos]==' '||src[pos]=='\t'): pos++}
 _P._eol(i uint) bool: i>=src.len||src[i]=='\n'||src[i]=='\r'
 _P._ws_eol(i uint) bool: _eol(i)||src[i]==' '||src[i]=='\t'
@@ -120,7 +120,7 @@ _P._skip_blanks()!bad_yaml:
   if pos>=n: return
   if _eol(pos) {_eat_nl();continue}
   if s[pos]=='#' {while pos < n&&!_eol(pos): pos++;_eat_nl();continue}
-  if !ended&&sp==0&&n - pos>=3&&s[pos..pos+3]=="..."&&_ws_eol(pos+3):
+  if sp==0&&n - pos>=3&&s[pos..pos+3]=="..."&&_ws_eol(pos+3):
    pos+=3;_skip_eol()?;ended=true;continue
   return
 
@@ -173,26 +173,27 @@ _P._block_scalar(d *Doc,min_ind uint) uint!bad_yaml uses alloc:
   else: break
  _skip_eol()?
  cind=if exp > 0: (if min_ind > 0: min_ind - 1 else: 0)+exp else: 0;have=exp > 0
- max_bsp=0;tnl=0;prev_more=false;has_c=false;saved=d._pool.len
+ max_bsp=0;tnl=0;prev_more=false;has_c=false;last_break=false;saved=d._pool.len
  while pos < n:
   ls=pos;sp=0;while pos < n&&s[pos]==' ' {pos++;sp++}
-  if pos < n&&s[pos]=='\t'&&(!have||sp < cind):
-   t=pos;while t < n&&(s[t]==' '||s[t]=='\t'): t++
-   if t < n&&!_eol(t): fail bad_yaml
-   pos=t
-  if _eol(pos) {if !have&&sp > max_bsp: max_bsp=sp;_eat_nl();tnl++;continue}
-  if !have {if sp < min_ind {pos=ls;break};if sp < max_bsp: fail bad_yaml;cind=sp;have=true}
+  if pos<n&&s[pos]=='\t'&&(!have||sp<cind): fail bad_yaml
+  // Spaces beyond the block indentation are scalar content.
+  if _eol(pos)&&(!have||sp<=cind):
+   if !have&&sp>max_bsp: max_bsp=sp
+   if pos<n {_eat_nl();tnl++}
+   continue
+  if !have {if sp==0||sp<min_ind {pos=ls;break};if sp < max_bsp: fail bad_yaml;cind=sp;have=true}
   elif sp < cind {pos=ls;break}
   if sp==0&&_doc_marker(pos) {pos=ls;break}
   es=ls+cind;ee=pos;while ee < n&&!_eol(ee): ee++
-  more=sp > cind
+  more=sp>cind||s[es]=='\t'
   if !has_c {for _..tnl: d._pool.push_byte('\n')}
   elif !folded||prev_more||more {for _..(1+tnl): d._pool.push_byte('\n')}
   elif tnl==0 {d._pool.push_byte(' ')}
   else {for _..tnl: d._pool.push_byte('\n')}
-  d._pool.push(s[es..ee]);has_c=true;prev_more=more;tnl=0;pos=ee;_eat_nl()
- if chomp==0&&has_c {d._pool.push_byte('\n')}
- elif chomp==2 {if has_c: d._pool.push_byte('\n');for _..tnl: d._pool.push_byte('\n')}
+  d._pool.push(s[es..ee]);has_c=true;prev_more=more;tnl=0;last_break=ee<n;pos=ee;_eat_nl()
+ if chomp!=1&&last_break: d._pool.push_byte('\n')
+ if chomp==2: for _..tnl: d._pool.push_byte('\n')
  d._new_node(Kind.str_,saved,d._pool.len - saved)?
 
 _P._flow_ws():
@@ -370,7 +371,32 @@ _P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
  if _map_colon()!=none: return _block_map(d,col,depth,aidx)?
  _inline(d,col,depth,col,aidx)?
 
-/// YAML 1.2 config parser: parses a strict YAML 1.2 Core Schema document into an arena-backed `Doc`.
+_P._document(d *Doc) uint!bad_yaml uses alloc:
+ _skip_blanks()?
+ if ended||pos>=src.len: return d._new_node(Kind.null)?
+ directive=src[pos]=='%'
+ if directive:
+  if _col()!=0||!str.starts_with(src[pos..],"%YAML"): fail bad_yaml
+  pos+=5
+  if pos>=src.len||!(src[pos] in ' ','\t'): fail bad_yaml
+  _hws()
+  if !str.starts_with(src[pos..],"1.2")||!_ws_eol(pos+3): fail bad_yaml
+  pos+=3;_skip_eol()?;_skip_blanks()?
+ beside=!ended&&_col()==0&&str.starts_with(src[pos..],"---")&&_ws_eol(pos+3)
+ if beside {pos+=3;_hws()}
+ elif directive: fail bad_yaml
+ anchor ?uint=none
+ while pos<src.len&&!ended:
+  if _eol(pos)||src[pos]=='#' {_skip_eol()?;_skip_blanks()?;beside=false;continue}
+  if src[pos]=='%'||(_doc_marker(pos)&&_col()==0): fail bad_yaml
+  if src[pos]=='&' {anchor=_start_anchor(d,anchor)?;_hws();beside=true;continue}
+  if !beside: return _block(d,_col(),0,anchor)?
+  // A marker or anchor on this line does not set the indentation of the root scalar.
+  if _dash(pos)||_map_colon()!=none: fail bad_yaml
+  return _inline(d,0,0,0,anchor)?
+ d._new_node(Kind.null)?
+
+/// Parses one YAML 1.2 Core Schema document. A `%YAML 1.2` directive requires a `---` document start.
 /// Rejects tabs in indentation, bad dedent, duplicate keys, cyclic/bomb aliases, and depth > `max_depth`.
 parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml uses alloc:
  if src.len>_MAX_INPUT_BYTES: fail bad_yaml
@@ -378,11 +404,7 @@ parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml us
  sd=map.mix_seed(src)
  d=Doc{_nodes=vec.with_cap<_Node>(16) _entries=vec.with_cap<_Entry>(16) _pool=str.buf_with_cap(64) _lookup_seed=sd _lookup=map.u64_new()}
  p=_P{=src max_depth max_map_entries anchor_seed=sd anchors=vec.new<_Anchor>() anchor_heads=map.u64_new()}
- p._skip_blanks()?
- if !p.ended&&p.pos < src.len&&p._col()==0&&src.len - p.pos>=3&&src[p.pos..p.pos+3]=="---"&&p._ws_eol(p.pos+3):
-  p.pos+=3;p._hws()
-  if p._eol(p.pos)||src[p.pos]=='#' {p._skip_eol()?;p._skip_blanks()? }
- d._root=if p.pos>=src.len||p.ended: d._new_node(Kind.null)? else: p._block(&d,p._col(),0)?
+ d._root=p._document(&d)?
  d._source_len=src.len
  p._skip_blanks()?
  if p.pos < src.len: fail bad_yaml

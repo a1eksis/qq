@@ -1,0 +1,50 @@
+/// Recognize a single byte comparison feeding a 64-bit local counter.
+import ast.*; import tys.*
+
+pkg struct Count: lhs, item, value uint, ne bool
+
+_counter(sm *Sema, sid uint) uint:
+ st = sm.ctx.stmts[sid]
+ if drop_plan.stmt_acts(sm, sid).1 != 0: return NO
+ if st.kind == SK_INCDEC:
+  if !st.flag: return NO
+ elif st.kind != SK_ASSIGN || sm.sinfo[sid].is_new || st.b != AO_ADD: return NO
+ ei = sm.einfo[st.a]
+ if sm.ctx.exprs[st.a].kind != EK_IDENT || ei.rk != RK_LOCAL: return NO
+ if ei.ty in T_I64,T_U64: st.a else: NO
+
+pkg inc_lhs(sm *Sema, s, n uint) uint:
+ if n != 1: return NO
+ sid = sm.ctx.ids[s]; st = sm.ctx.stmts[sid]
+ if st.kind == SK_ASSIGN:
+  c = bk_util.const_u64(sm, st.c)
+  if !c.ok || c.v != 1: return NO
+ _counter(sm, sid)
+
+// The caller must prove that the counter is unaliased and that an indexed
+// load reads the right range. Element loops must test the bound item itself.
+pkg plan(sm *Sema, st Stmt, si StmtInfo) ?Count:
+ if st.d != 1 || (st.kind == SK_FOR_ITER && st.flag) || (st.kind == SK_FOR_RANGE && st.filter != NO): return none
+ sid = sm.ctx.ids[st.c]; bs = sm.ctx.stmts[sid]
+ if drop_plan.stmt_acts(sm, sid).1 != 0: return none
+ cond = NO; lhs = NO
+ if st.kind == SK_FOR_ITER && st.b != NO:
+  cond = st.b; lhs = inc_lhs(sm, st.c, st.d)
+ elif bs.kind == SK_IF:
+  d = sm.ctx.ifs[bs.a]
+  if d.has_bind || d.el_n != 0 || d.eb_n != 0: return none
+  cond = d.cond; lhs = inc_lhs(sm, d.th_s, d.th_n)
+ elif bs.kind == SK_ASSIGN:
+  rhs = sm.ctx.exprs[bs.c]
+  if rhs.kind != EK_CAST || sm.einfo[rhs.b].ty != T_BOOL || sm.tys[sm.einfo[bs.c].ty].kind != K_INT: return none
+  cond = rhs.b; lhs = _counter(sm, sid)
+ if lhs == NO || sm.einfo[lhs].r1 == si.var_id || drop_plan.expr_acts(sm, cond).1 != 0: return none
+ ce = sm.ctx.exprs[cond]
+ if ce.kind != EK_BINARY || !(ce.a in BO_EQ,BO_NE): return none
+ item = ce.b; c = bk_util.const_u64(sm, ce.c)
+ if !c.ok { item = ce.c; c = bk_util.const_u64(sm, ce.b) }
+ if !c.ok || (st.kind == SK_FOR_ITER && !bk_util.is_local(sm, item, si.var_id)): return none
+ if sm.einfo[item].ty == T_U8:
+  if c.v > 255: return none
+ elif sm.einfo[item].ty != T_I8 || (c.v as int) < -128 || (c.v as int) > 127: return none
+ Count{lhs=lhs item=item value=c.v & 255 ne=ce.a == BO_NE}

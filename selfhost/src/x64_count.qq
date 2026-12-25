@@ -1,0 +1,49 @@
+/// SSE2 byte counting for index and element loops.
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_vec.*
+
+pkg plan(g *XGen, st Stmt, si StmtInfo) ?byte_count.Count:
+ if g.cur_fn == NO || !x64_simd_enc.loc_unaliased(g, si.var_id): return none
+ c = byte_count.plan(g.sm, st, si) else return none
+ if x64_simd_enc.loc_unaliased(g, g.sm.einfo[c.lhs].r1): c else: none
+
+// R10 points to at least R11 bytes, with R11 >= 32. Leave the cursor
+// at the scalar tail and its byte length in R11. Clobber only RAX,
+// RCX, RDX and XMM0..3 in addition to the cursor and counter.
+pkg emit_prefix(g *XGen, c byte_count.Count) uses alloc:
+ a = &g.a
+ splat_u8_const(a, 3, c.value, RAX)
+ outer = a.pos()
+ // Two independent byte accumulators can combine at most 254 matches per lane.
+ a.mov_rr(RCX, R11); a.shr_i(RCX, 5); a.mov_ri64(RDX, 127)
+ a.cmp(RCX, RDX); a.cmovcc(CC_A, RCX, RDX)
+ a.mov_rr(RDX, RCX); a.shl_i(RDX, 5); a.sub(R11, RDX)
+ pxor(a, 1, 1); pxor(a, 2, 2)
+ inner = a.pos()
+ ld_dqu(a, 0, R10, 0); pcmpeqb(a, 0, 3); psubb(a, 1, 0)
+ ld_dqu(a, 0, R10, 16); pcmpeqb(a, 0, 3); psubb(a, 2, 0)
+ a.add_i(R10, 32); a.sub_i(RCX, 1); a.jcc_pos(CC_NE, inner)
+ x64_simd_enc.padd(a, 1, 2, 1)
+ pxor(a, 0, 0); psadbw(a, 2, 0); a.mov_rx(true, RAX, 2)
+ x64_fp.movhlps(a, 1, 2); a.mov_rx(true, RCX, 1); a.add(RAX, RCX)
+ if c.ne { a.sub(RDX, RAX); a.mov_rr(RAX, RDX) }
+ lid = g.sm.einfo[c.lhs].r1; cr = g.loc_reg[lid]
+ if cr != 0: a.add(cr, RAX)
+ else:
+  ld64_fp(g, RDX, g.loc_off[lid]); g.a.add(RDX, RAX); st64_fp(g, RDX, g.loc_off[lid])
+ g.a.cmp_i(R11, 32); g.a.jcc_pos(CC_AE, outer)
+
+pkg iter_prefix(g *XGen, st Stmt, si StmtInfo, sp, slot, ptr, idx uint) uses alloc:
+ if !g.release || !(si.var_ty in T_U8,T_I8): return
+ if !(g.sm.tys[g.sm.einfo[st.a].ty].kind in K_STR,K_BYTES,K_SLICE): return
+ c = plan(g, st, si) else return
+ if ptr != 0 { g.a.mov_rr(R10, ptr); g.a.mov_rr(R11, idx) }
+ elif sp != NO { ld_loc(g, R10, g.sp_ptr[sp], T_U64); ld_loc(g, R11, g.sp_len[sp], T_U64) }
+ else { ld64_fp(g, R10, slot); ld64_fp(g, R11, slot - 8) }
+ g.a.cmp_i(R11, 32); small = g.a.jcc_rel32(CC_B)
+ g.a.mov_rr(RDX, R10); g.a.add(RDX, R11); wrap = g.a.jcc_rel32(CC_B)
+ emit_prefix(g, c)
+ if ptr != 0 { g.a.mov_rr(ptr, R10); g.a.mov_rr(idx, R11) }
+ else:
+  if sp != NO: ld_loc(g, idx, g.sp_len[sp], T_U64) else: ld64_fp(g, idx, slot - 8)
+  g.a.sub(idx, R11)
+ g.a.patch_here(small); g.a.patch_here(wrap)

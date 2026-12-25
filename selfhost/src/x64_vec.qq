@@ -240,125 +240,44 @@ emit_find_byte_sse2(g *XGen, ch, dyn_r uint) (uint, uint) uses alloc:
  a.patch_here(j_hb)
  (jm1, jm2)
 
-// --- 5. Shared byte-sequence parser for SSE2 loop vectorizers ---
-struct ByteArrRef: ok bool, ckind byte, arr_lid, blid, bt, alen uint, need_chk bool
-
-_parse_byte_idx(g *XGen, eid, ilid uint) ByteArrRef:
- sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind != EK_INDEX || ex.flag || (ei.ty != T_U8 && ei.ty != T_I8): return ByteArrRef{}
- be = sm.ctx.exprs[ex.a]; bei = sm.einfo[ex.a]
- if be.kind != EK_IDENT || bei.rk != RK_LOCAL || bei.r1 == ilid: return ByteArrRef{}
- arr_lid = bei.r1; bt = bei.ty; bty = sm.tys[bt]; vbe = sm.vec_buf_elem(bt)
- ck byte = 0; alen = 0
- if bty.kind == K_PTR && vbe == NO: ck = 0
- elif bty.kind == K_SLICE || bty.kind == K_BYTES || bty.kind == K_STR: ck = 1
- elif bty.kind == K_ARRAY { ck = 2; alen = bty.b }
- elif vbe == T_U8 || vbe == T_I8: ck = if bty.kind == K_PTR: 4 else: 3
- else: return ByteArrRef{}
- blid = NO
- if !bk_util.is_local(sm, ex.b, ilid):
-  xe = sm.ctx.exprs[ex.b]; if xe.kind != EK_BINARY || xe.a != BO_ADD: return ByteArrRef{}
-  bx = if bk_util.is_local(sm, xe.c, ilid): xe.b elif bk_util.is_local(sm, xe.b, ilid): xe.c else: NO
-  if bx == NO || sm.ctx.exprs[bx].kind != EK_IDENT || sm.einfo[bx].rk != RK_LOCAL || sm.einfo[bx].ty != T_U64 || sm.einfo[bx].r1 == ilid: return ByteArrRef{}
-  blid = sm.einfo[bx].r1
- ByteArrRef{ok=true ckind=ck arr_lid=arr_lid blid=blid bt=bt alen=alen need_chk=!g.unchecked && ck != 0 && !is_elid(g, eid)}
-
-_ld_end(g *XGen, rd, bmode, bval uint) uses alloc { if bmode == 1: g.a.mov_ri64(rd, bval) elif bmode == 2: g.a.mov_rr(rd, bval) else: ld64_fp(g, rd, bval) }
-
-// Emits guard + pointer/chunk setup into stack slots `(slot=i_new, slot-8=rem_chunks, slot-16=n_vec)` and `R10=cur_ptr`.
-// Clobbers ONLY {RAX, RCX, RDX, R10, R11} (NEVER R8/R9).
-_emit_byte_vec_setup(g *XGen, ar ByteArrRef, ilid, bmode, bval, slot uint, sk *Vec<uint>) uses alloc:
- ld_loc(g, RAX, ilid, T_U64); _ld_end(g, RCX, bmode, bval)
- g.a.mov_rr(RDX, RCX); g.a.sub(RDX, RAX); sk.push(g.a.jcc_rel32(CC_B))
- g.a.cmp_i(RDX, 32); sk.push(g.a.jcc_rel32(CC_B))
- // Compute chunks = n >> 5, n_vec = chunks << 5, i_new = i_cur + n_vec.
- g.a.mov_rr(R10, RDX); g.a.shr_i(R10, 5); st64_fp(g, R10, slot - 8)
- g.a.shl_i(R10, 5); st64_fp(g, R10, slot - 16)
+// --- 5. Shared byte-range setup for count and classification. ---
+// Save the scalar resume index in slot. On success R10 is the first
+// byte and RCX is the byte count, including the scalar tail.
+_emit_byte_vec_setup(g *XGen, ar x64_simd_enc.SeqRef, ilid, bmode, bval, slot uint, sk *Vec<uint>) uses alloc:
+ ld_loc(g, RAX, ilid, T_U64); x64_simd_enc.ld_end(g, RDX, bmode, bval)
+ g.a.mov_rr(RCX, RDX); g.a.sub(RCX, RAX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.cmp_i(RCX, 32); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.mov_rr(R10, RCX); g.a.and_i(R10, -32)
  g.a.lea_idx(R11, RAX, R10, 0, 0); st64_fp(g, R11, slot)
- // Compute R10 = start_idx, R11 = end_idx (with overflow guard if blid != NO).
  if ar.blid != NO:
-  ld_loc(g, R10, ar.blid, T_U64); g.a.mov_rr(R11, R10); g.a.add(R11, RCX); sk.push(g.a.jcc_rel32(CC_B))
+  ld_loc(g, R10, ar.blid, T_U64)
+  g.a.add(RDX, R10); sk.push(g.a.jcc_rel32(CC_B))
   g.a.add(R10, RAX)
- else { g.a.mov_rr(R10, RAX); g.a.mov_rr(R11, RCX) }
- // Load base ptr into RAX and bounds-check R11 <= len if needed.
- if ar.ckind == 0: ld_loc(g, RAX, ar.arr_lid, ar.bt)
- elif ar.ckind == 1:
-  if x64_sroa.is_sp_param(g, ar.arr_lid):
-   ld_loc(g, RAX, g.sp_ptr[ar.arr_lid], T_U64)
-   if ar.need_chk { ld_loc(g, RCX, g.sp_len[ar.arr_lid], T_U64); g.a.cmp(R11, RCX); sk.push(g.a.jcc_rel32(CC_A)) }
-  else:
-   ld64_fp(g, RAX, g.loc_off[ar.arr_lid])
-   if ar.need_chk { ld64_fp(g, RCX, g.loc_off[ar.arr_lid] - 8); g.a.cmp(R11, RCX); sk.push(g.a.jcc_rel32(CC_A)) }
- elif ar.ckind == 2:
-  fp_addr(g, RAX, g.loc_off[ar.arr_lid])
-  if ar.need_chk { g.a.mov_ri64(RCX, ar.alen); g.a.cmp(R11, RCX); sk.push(g.a.jcc_rel32(CC_A)) }
- elif ar.ckind == 3:
-  ld64_fp(g, RAX, g.loc_off[ar.arr_lid])
-  if ar.need_chk { ld64_fp(g, RCX, g.loc_off[ar.arr_lid] - 8); g.a.cmp(R11, RCX); sk.push(g.a.jcc_rel32(CC_A)) }
- else:
-  ld_loc(g, RCX, ar.arr_lid, ar.bt); g.a.load(RAX, RCX, 0, 8)
-  if ar.need_chk { g.a.load(RCX, RCX, 8, 8); g.a.cmp(R11, RCX); sk.push(g.a.jcc_rel32(CC_A)) }
+ else: g.a.mov_rr(R10, RAX)
+ x64_simd_enc.emit_seq_base_chk(g, ar, ar.need_chk, sk)
  g.a.add(R10, RAX); sk.push(g.a.jcc_rel32(CC_B))
- g.a.mov_rr(RCX, R10); g.a.add(RCX, RDX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.mov_rr(R11, R10); g.a.add(R11, RCX); sk.push(g.a.jcc_rel32(CC_B))
 
-_inc_unaliased_loc(g *XGen, s, n uint) uint:
- if n != 1: return NO
- sid = g.sm.ctx.ids[s]; st = g.sm.ctx.stmts[sid]
- if drop_plan.stmt_acts(g.sm, sid).1 > 0: return NO
- if st.kind == SK_INCDEC && st.flag:
-  ex = g.sm.ctx.exprs[st.a]; ei = g.sm.einfo[st.a]
-  if ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 < g.loc_nopin.len && g.loc_nopin[ei.r1] == 0:
-   vt = g.sm.tys[ei.ty]; if vt.kind == K_INT && vt.a == 64: return ei.r1
- if st.kind == SK_ASSIGN && !g.sm.sinfo[sid].is_new && st.b == AO_ADD:
-  ex = g.sm.ctx.exprs[st.a]; ei = g.sm.einfo[st.a]; c = x64_opt.const_u64(g.sm, st.c)
-  if c.ok && c.v == 1 && ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 < g.loc_nopin.len && g.loc_nopin[ei.r1] == 0:
-   vt = g.sm.tys[ei.ty]; if vt.kind == K_INT && vt.a == 64: return ei.r1
- NO
-
-// --- 6. 32B/iter SSE2 byte-equality count (`for k in lo..hi: if arr[k] == C: cnt++`) ---
-// Uses ONLY {RAX, RCX, RDX, R10, R11} + {XMM0..XMM3} (zero XMM save/restore, zero R8/R9 clobber).
+// --- 6. Count a prefix after checking the indexed source and offset. ---
 try_sse2_count_byte(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses alloc mem:
- if st.d != 1: return false
- sm = g.sm; ilid = si.var_id
- if ilid >= g.loc_nopin.len || g.loc_nopin[ilid] != 0: return false
- bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
- if bs.kind != SK_IF: return false
- d = sm.ctx.ifs[bs.a]
- if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return false
- cnt_lid = _inc_unaliased_loc(g, d.th_s, d.th_n)
- if cnt_lid == NO || cnt_lid == ilid: return false
- ce = sm.ctx.exprs[d.cond]
- if ce.kind != EK_BINARY || (ce.a != BO_EQ && ce.a != BO_NE): return false
- is_ne = ce.a == BO_NE; ie = NO; cv = 0
- c1 = x64_opt.const_u64(sm, ce.c); c0 = x64_opt.const_u64(sm, ce.b)
- if c1.ok { ie = ce.b; cv = c1.v } elif c0.ok { ie = ce.c; cv = c0.v } else: return false
- ar = _parse_byte_idx(g, ie, ilid); if !ar.ok || cnt_lid == ar.arr_lid || cnt_lid == ar.blid: return false
- et = sm.einfo[ie].ty
- if (et == T_U8 && cv > 255) || (et == T_I8 && ((cv as int) < -128 || (cv as int) > 127)): return false
- m0 = g.tcur; slot = alloc_tmp(g, 32, 8)
+ c = x64_count.plan(g, st, si) else return false
+ ar = x64_simd_enc.parse_seq_idx(g, c.item, si.var_id)
+ counter = g.sm.einfo[c.lhs].r1
+ if !ar.ok || counter == ar.arr_lid || counter == ar.blid: return false
+ m0 = g.tcur; slot = alloc_tmp(g, 8, 8)
  use sk = vec.with_cap<uint>(8)
- _emit_byte_vec_setup(g, ar, ilid, bmode, bval, slot, &sk)
- g.a.mov_ri64(RAX, 0); st64_fp(g, RAX, slot - 24)
- splat_u8_const(&g.a, 3, cv & 0xff, RAX)
- lp_out = g.a.pos()
- ld64_fp(g, RCX, slot - 8); g.a.mov_ri64(R11, 127); g.a.cmp(RCX, R11); g.a.cmovcc(CC_A, RCX, R11)
- ld64_fp(g, R11, slot - 8); g.a.sub(R11, RCX); st64_fp(g, R11, slot - 8)
- pxor(&g.a, 2, 2)
- lp_in = g.a.pos()
- ld_dqu(&g.a, 0, R10, 0); ld_dqu(&g.a, 1, R10, 16)
- pcmpeqb(&g.a, 0, 3); pcmpeqb(&g.a, 1, 3); psubb(&g.a, 2, 0); psubb(&g.a, 2, 1)
- g.a.add_i(R10, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp_in)
- pxor(&g.a, 0, 0); psadbw(&g.a, 2, 0); g.a.mov_rx(true, RAX, 2)
- movhlps(&g.a, 1, 2); g.a.mov_rx(true, RDX, 1); g.a.add(RAX, RDX)
- ld64_fp(g, RDX, slot - 24); g.a.add(RDX, RAX); st64_fp(g, RDX, slot - 24)
- ld64_fp(g, R11, slot - 8); g.a.test_(R11, R11); g.a.jcc_pos(CC_NE, lp_out)
- ld64_fp(g, RAX, slot - 24)
- if is_ne { ld64_fp(g, RDX, slot - 16); g.a.sub(RDX, RAX); g.a.mov_rr(RAX, RDX) }
- cr = if cnt_lid < g.loc_reg.len: g.loc_reg[cnt_lid] else: 0
- if cr != 0: g.a.add(cr, RAX) else { ld64_fp(g, RDX, g.loc_off[cnt_lid]); g.a.add(RDX, RAX); st64_fp(g, RDX, g.loc_off[cnt_lid]) }
- ld64_fp(g, RAX, slot); st_loc(g, RAX, ilid, T_U64)
+ _emit_byte_vec_setup(g, ar, si.var_id, bmode, bval, slot, &sk)
+ g.a.mov_rr(R11, RCX)
+ x64_count.emit_prefix(g, c)
+ ld64_fp(g, RAX, slot); st_loc(g, RAX, si.var_id, T_U64)
  for qi..sk.len: g.a.patch_here(sk[qi])
  reset_tmp(g, m0); true
+
+_inc_unaliased_loc(g *XGen, s, n uint) uint:
+ lhs = byte_count.inc_lhs(g.sm, s, n)
+ if lhs == NO: return NO
+ lid = g.sm.einfo[lhs].r1
+ if x64_simd_enc.loc_unaliased(g, lid): lid else: NO
 
 // --- 7. 32B/iter SSE2 multi-range/literal byte classifier (`byte_scan` `if/elif` chains) ---
 _emit_arm_half(a *Asm, data_x, acc_x, lo, hi, x_lo, x_w uint) uses alloc:
@@ -379,7 +298,7 @@ try_sse2_classify_bytes(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool us
  rhs0 = if s0.kind == SK_ASSIGN && si0.is_new && s0.b == AO_SET: s0.c elif s0.kind == SK_DECL && s0.b != NO: s0.b else: NO
  if rhs0 == NO || si0.var_ty != T_U8 || si0.var_id == ilid || g.loc_nopin[si0.var_id] != 0: return false
  clid = si0.var_id
- ar = _parse_byte_idx(g, rhs0, ilid); if !ar.ok || sm.einfo[rhs0].ty != T_U8: return false
+ ar = x64_simd_enc.parse_seq_idx(g, rhs0, ilid); if !ar.ok || sm.einfo[rhs0].ty != T_U8: return false
  d = sm.ctx.ifs[s1.a]; if d.has_bind || d.eb_n != 0 || d.el_n > 3: return false
  na = 1 + d.el_n
  rlo uint[4]; rhi uint[4]; cnts uint[4]; xlo uint[4]; xw uint[4]
@@ -399,10 +318,11 @@ try_sse2_classify_bytes(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool us
    if rlo[k] != 0 { if nx >= 16 { return false }; xlo[k] = nx; nx++ } else { xlo[k] = 3 }
    if nx >= 16 { return false }; xw[k] = nx; nx++
  n_xsave = nx - 4
- m0 = g.tcur; slot = alloc_tmp(g, 56, 8); xsv = alloc_tmp(g, n_xsave * 16, 16)
+ m0 = g.tcur; slot = alloc_tmp(g, 48, 8); xsv = alloc_tmp(g, n_xsave * 16, 16)
  use sk = vec.with_cap<uint>(8)
  _emit_byte_vec_setup(g, ar, ilid, bmode, bval, slot, &sk)
- g.a.mov_ri64(RAX, 0); for k..na: st64_fp(g, RAX, slot - 24 - k * 8)
+ g.a.shr_i(RCX, 5); st64_fp(g, RCX, slot - 8)
+ g.a.mov_ri64(RAX, 0); for k..na: st64_fp(g, RAX, slot - 16 - k * 8)
  fp_addr(g, R11, xsv); for xi..n_xsave: st_ups(&g.a, R11, (xi * 16) as int, 4 + xi)
  pxor(&g.a, 3, 3)
  for k..na:
@@ -419,11 +339,11 @@ try_sse2_classify_bytes(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool us
  for k..na:
   ak = 4 + k; psadbw(&g.a, ak, 3); g.a.mov_rx(true, RAX, ak)
   movhlps(&g.a, 2, ak); g.a.mov_rx(true, RDX, 2); g.a.add(RAX, RDX)
-  ld64_fp(g, RDX, slot - 24 - k * 8); g.a.add(RDX, RAX); st64_fp(g, RDX, slot - 24 - k * 8)
+  ld64_fp(g, RDX, slot - 16 - k * 8); g.a.add(RDX, RAX); st64_fp(g, RDX, slot - 16 - k * 8)
  ld64_fp(g, R11, slot - 8); g.a.test_(R11, R11); g.a.jcc_pos(CC_NE, lp_out)
  fp_addr(g, R11, xsv); for xi..n_xsave: ld_ups(&g.a, 4 + xi, R11, (xi * 16) as int)
  for k..na:
-  ld64_fp(g, RAX, slot - 24 - k * 8); cr = if cnts[k] < g.loc_reg.len: g.loc_reg[cnts[k]] else: 0
+  ld64_fp(g, RAX, slot - 16 - k * 8); cr = if cnts[k] < g.loc_reg.len: g.loc_reg[cnts[k]] else: 0
   if cr != 0: g.a.add(cr, RAX) else { ld64_fp(g, RDX, g.loc_off[cnts[k]]); g.a.add(RDX, RAX); st64_fp(g, RDX, g.loc_off[cnts[k]]) }
  ld64_fp(g, RAX, slot); st_loc(g, RAX, ilid, T_U64)
  for qi..sk.len: g.a.patch_here(sk[qi])

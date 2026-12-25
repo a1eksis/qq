@@ -9,6 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from validate_bins import _objdump_cmd
+
 ROOT = Path(__file__).resolve().parents[1]
 
 SIMD_PROG = r'''
@@ -114,10 +116,32 @@ stack_arr_test() i32:
  for i..20: s += b[i]
  s
 
+// Cross the 127 x 32-byte reduction limit with all lanes matching.
+// The final byte is distinct so the scalar tail must start in the right place.
+count_bytes(a const []byte) uint:
+ n uint = 0xfffffffffffffff0
+ for b in a if b == 0: n++
+ x = a[..]
+ m int = -7
+ for b in x: m += (255 != b) as int
+ k = 0
+ for b in a:
+  if b == 255: k += 1
+ return n ^ ((m as uint) << 16) ^ (k << 32)
+
 main() int uses io alloc mem:
  // A. Sweep lengths 0..17 + 31, 32, 33, 65 for reductions, fill, copy, maps, AXPY
  lens uint[22] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,31,32,33,65]
  h = 0xcbf29ce484222325
+ data byte[8193]
+ data[8192] = 255
+ tails uint[11] = [0, 1, 31, 32, 33, 4063, 4064, 4065, 4096, 8191, 8192]
+ for n in tails: h = (h ^ count_bytes(data[8193-n..])) * 0x100000001b3
+ // The counter changes the next index. A fixed base would miss byte 64.
+ data[64] = 255
+ pos = 0
+ for i..64: pos += (data[pos+i] == 0) as uint
+ h = (h ^ pos) * 0x100000001b3
  for li..22:
   n = lens[li]
   use bu = vec.zeros<byte>(n)
@@ -252,6 +276,15 @@ main() int uses io alloc mem:
 '''
 
 OOB_PROGS = {
+    "oob_count_offset": r'''
+count(a const []byte, start, size uint) uint:
+ n = 0
+ for i..size: n += (a[start+i] != 1) as uint
+ n
+main() int:
+ a byte[70]
+ count(a[..], 7, 64) as int
+''',
     "oob_copy_dst": r'''
 import std/vec
 _copy(dst []i32, src const []i32, n uint) { for i..n: dst[i] = src[i] }
@@ -330,11 +363,18 @@ def main():
         assert ref_interp == ref_nat, f"interp vs native mismatch:\n{ref_interp}\nvs\n{ref_nat}"
 
         # 2. Direct x86_64-linux (dev + release) with --verify-output + bit-exact stdout parity
-        for label, flags in (("x86_64-linux-dev", []), ("x86_64-linux-rel", ["--release"])):
+        for label, flags in (
+            ("x86_64-linux-dev", []), ("x86_64-linux-rel", ["--release"]), ("x86_64-linux-dbg", ["--release", "-g"])
+        ):
             exe = td / label
             run_cmd([qq, "build", *flags, "-t", "x86_64-linux", "--verify-output", "-o", str(exe), str(prog)], env)
             out = run_cmd([str(exe)], env).stdout
             assert out == ref_interp, f"{label} mismatch:\n{out}\nvs\n{ref_interp}"
+            if "-g" in flags:
+                tool = _objdump_cmd()
+                option = "--disassemble-symbols" if Path(tool).name.startswith("llvm-objdump") else "--disassemble"
+                asm = run_cmd([tool, "-d", f"{option}=count_bytes", str(exe)], env).stdout
+                assert asm.count("psadbw") >= 3, "missing SSE2 byte reductions in count_bytes"
             print(f"  PASS {label:18s}: verified + bit-exact match")
 
         # 3. Direct x86_64-windows (dev + release) with --verify-output
@@ -343,7 +383,7 @@ def main():
             run_cmd([qq, "build", *flags, "-t", "x86_64-windows", "--verify-output", "-o", str(exe), str(prog)], env)
             print(f"  PASS {label:18s}: --verify-output passed")
 
-        # 4. Exact OOB trap 0x05 parity on all 4 OOB edge cases (dev + release + --verify-output)
+        # 4. Exact OOB trap 0x05 parity on all OOB edge cases (dev + release + --verify-output)
         for name, code in OOB_PROGS.items():
             op = td / f"{name}.qq"
             op.write_text(code)

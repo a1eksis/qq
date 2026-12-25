@@ -279,7 +279,7 @@ _nonblock(a *Asm) uint:
 _mask(a *Asm, dst, src, mask uint):
  a.log_imm(0x92000000, dst, src, encode_logical_imm(mask))
 
-// Pack 64-bit QQ slots into Linux pollfd records (i32, i16, i16).
+// Clamp signed QQ descriptors to pollfd's i32 range.
 // Keep small waits on the stack and leave results untouched on error.
 _poll(a *Asm, alloc_pos, free_pos, wait, signal_off uint) uint:
  p = _save(a, 128, 3)
@@ -291,7 +291,8 @@ _poll(a *Asm, alloc_pos, free_pos, wait, signal_off uint) uint:
  a.patch_cc_here(small, CC_LS); empty = a.reserve()
  a.mov_reg(9, 31)
  fill = a.pos()
- a.add_lsl(11, 24, 9, 3); a.ldr_reg_lsl3(10, 19, 9); a.str_uoff(10, 11, 4, 0)
+ a.add_lsl(11, 24, 9, 3); a.ldr_reg_lsl3(10, 19, 9); a.cmp_imm(10, 0); a.movn(12, 0, 0); a.csel(10, 12, 10, CC_LT)
+ a.mov_imm64(12, 0x7fffffff); a.cmp(10, 12); a.csel(10, 12, 10, CC_GT); a.str_uoff(10, 11, 4, 0)
  a.ldr_reg_lsl3(10, 20, 9); _mask(a, 10, 10, 3); _mask(a, 12, 10, 2)
  a.add(10, 10, 12); a.str_uoff(10, 11, 4, 4) // IN 1, OUT 4, revents 0
  a.add_imm(9, 9, 1); a.cmp(9, 22); a.b_cc(CC_LO, (fill as int) - (a.pos() as int))
@@ -308,7 +309,7 @@ _poll(a *Asm, alloc_pos, free_pos, wait, signal_off uint) uint:
  a.str_reg_lsl3(12, 21, 9)
  a.add_imm(9, 9, 1); a.cmp(9, 22); a.b_cc(CC_LO, (read as int) - (a.pos() as int))
  a.patch_tbnz_here(failed, 23, 63); a.patch_cbz_here(skip, 22)
- a.cmp_imm(22, 16); local = a.reserve()
+ a.cmp_imm(22, if signal_off != NO: 15 else: 16); local = a.reserve()
  a.mov_reg(0, 24); a.bl_pos(free_pos)
  a.patch_cc_here(local, CC_LS); a.mov_reg(0, 23); done = a.reserve()
  a.patch_cc_here(huge, CC_HI); a.movn(0, 0, 0)

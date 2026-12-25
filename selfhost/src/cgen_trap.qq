@@ -1,0 +1,96 @@
+/// Debug builds link a local record per active call. Each thread owns its chain.
+import cgen.*
+
+pkg enter(g *CGen, fid uint) uses alloc mem:
+ if !g.need_trap: return
+ file=g.sm.fns[fid].file; line=g.sm.fns[fid].line
+ use name=str.buf_new()
+ diff_trace.push_fn_name(g.sm,fid,&name)
+ emit_line_dir(g,file,line)
+ _enter(g,name.as_str(),file,line)
+
+pkg initializer(g *CGen,eid uint) uses alloc mem:
+ ex=g.sm.ctx.exprs[eid]
+ wb(g,'{')
+ _enter(g,"<init>",ex.file,ex.line)
+
+_enter(g *CGen,label str,file,line uint):
+ w(g,"qq_frame qq_here={qq_top,"); _label(g,label); wb(g,',')
+ if file<g.debug_paths.len:
+  path=g.debug_paths[file]
+  if file<g.sm.ctx.mods.len&&g.sm.ctx.mods[file].is_std: _label(g,path)
+  else: _label(g,c_hdr.path_base(path))
+ else: w_cstr(g,"<unknown>")
+ wb(g,','); wu(g,line); w(g,"};qq_top=&qq_here;\n")
+
+// Keep each reported frame on a single line even for unusual paths and test names.
+_label(g *CGen,label str):
+ for b in label:
+  if b<32||b==127:
+   use clean=str.buf_with_cap(label.len)
+   for c in label: clean.push_byte(if c<32||c==127: '?' else: c)
+   w_cstr(g,clean.as_str())
+   return
+ w_cstr(g,label)
+
+pkg leave(g *CGen) uses alloc mem:
+ if g.need_trap: w(g,"qq_top=qq_here.prev;\n")
+
+pkg note(g *CGen,line uint) uses alloc mem:
+ if g.need_trap&&line!=0&&g.cur_fn!=ast.NO:
+  w(g,"qq_here.line="); wu(g,line); wb(g,';')
+
+pkg mark(g *CGen,file,line uint) uses alloc mem:
+ emit_line_dir(g,file,line)
+ note(g,line)
+
+_report(g *CGen):
+ w(g,"#ifndef QQ_SHARED\n#define QQ_SHARED static\n#endif\n")
+ w(g,"typedef struct qq_frame {struct qq_frame *prev;const char *name,*file;unsigned line;} qq_frame;\n")
+ w(g,"QQ_SHARED _Thread_local qq_frame *qq_top;\n")
+ w(g,"QQ_COLD static _Noreturn void qq_report(uint32_t c,const char *what,uint64_t a,const char *cmp,uint64_t b){\n")
+ if g.trace: w(g,"qq_tr_ev(4u,qq_tr_fn,qq_tr_line,(uint64_t)c);qq_tr_close();")
+ w(g,"const char *reason=\"trap\"; switch(c){\n")
+ for code in [1,2,3,5,6,0x10,0x11,0x12,0x22,0x23]:
+  w(g,"case "); wu(g,code); w(g,":reason="); w_cstr(g,diff_trace.trap_name(code)); w(g,";break;\n")
+ w(g,"}fflush(stdout);fprintf(stderr,\"qq trap 0x%02x (%s)\\n\",(unsigned)c,reason);\n")
+ w(g,"if(what)fprintf(stderr,\"  %s %llu %s %llu\\n\",what,(unsigned long long)a,cmp,(unsigned long long)b);\n")
+ w(g,"const qq_frame *f=qq_top;for(unsigned n=0;f&&n<64;n++,f=f->prev)fprintf(stderr,\"  in %s (%s:%u)\\n\",f->name,f->file,f->line);\n")
+ w(g,"if(f)fputs(\"  ... (stack truncated)\\n\",stderr);exit(1);}\n")
+ w(g,"QQ_COLD static _Noreturn void qq_trap(uint32_t c){qq_report(c,NULL,0,NULL,0);}\n")
+
+pkg emit(g *CGen) uses alloc mem:
+ if !g.need_trap: return
+ if g.debug: _report(g)
+ else:
+  w(g,"QQ_COLD static _Noreturn void qq_trap(uint32_t c){")
+  if g.trace: w(g,"qq_tr_ev(4u,qq_tr_fn,qq_tr_line,(uint64_t)c);qq_tr_close();")
+  w(g,"fflush(stdout);fprintf(stderr,\"qq trap 0x%x\\n\",c);exit(1);}\n")
+ if g.need_idx:
+  w(g,"static inline uint64_t qq_idx(uint64_t i,uint64_t n){if(QQ_UNLIKELY(i>=n))")
+  w(g,if g.debug: "qq_report(5,\"index\",i,\">= len\",n)" else: "qq_trap(5)")
+  w(g,";return i;}\n")
+ if g.need_slice:
+  w(g,"static inline uint64_t qq_sl_len(uint64_t lo,uint64_t hi,uint64_t n){")
+  if g.debug:
+   w(g,"if(QQ_UNLIKELY(lo>hi))qq_report(5,\"lo\",lo,\"> hi\",hi);")
+   w(g,"if(QQ_UNLIKELY(hi>n))qq_report(5,\"hi\",hi,\"> len\",n);")
+  else: w(g,"if(QQ_UNLIKELY(lo>hi||hi>n))qq_trap(5);")
+  w(g,"return hi-lo;}\n")
+ if g.need_div:
+  for i..4: _division(g,i>=2,(i&1)!=0)
+
+// Keep the operator line with a deferred expression until its operands are ready.
+_division(g *CGen,sgn,rem bool):
+ ty=if sgn: "int64_t" else: "uint64_t"
+ w(g,"static inline "); w(g,ty); w(g,if sgn: " qq_s" else: " qq_u")
+ w(g,if rem: "rem(" else: "div(")
+ if g.debug: w(g,"unsigned line,")
+ w(g,ty); w(g," a,"); w(g,ty); w(g," b){if(QQ_UNLIKELY(!b))")
+ if g.debug: w(g,"{if(qq_top&&line)qq_top->line=line;qq_trap(0x10);}")
+ else: w(g,"qq_trap(0x10);")
+ w(g,"return ")
+ if sgn:
+  w(g,"QQ_UNLIKELY(a==INT64_MIN&&b==-1)?")
+  w(g,if rem: "0:" else: "INT64_MIN:")
+ w(g,if rem: "a%b;}\n" else: "a/b;}\n")

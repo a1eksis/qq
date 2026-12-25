@@ -27,8 +27,9 @@ emit_fn_body(g *CGen, fid uint) uses alloc mem:
  fs, fn_ = drop_plan.fn_flags(g.sm, fid)
  for fi..fn_ { w(g, "bool "); w_lv(g, fs + fi); w(g, "=false;\n") }
  for pi..f.par_n: push_imp(g, pi, true)
+ if g.debug: cgen_trap.enter(g, fid)
  if g.con.has_req(fid, f.req_n, g.release, g.unchecked):
-  for i..f.req_n { if !g.con.need_req(fid, i, g.release, g.unchecked): continue; rl = g.sm.ctx.exprs[g.sm.ctx.ids[f.req_s + i]].line; if g.debug { emit_line_dir(g, f.file, rl) }; if g.trace { diff_trace.c_emit_line(g, rl) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.req_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(2);\n") }
+  for i..f.req_n { if !g.con.need_req(fid, i, g.release, g.unchecked): continue; rl = g.sm.ctx.exprs[g.sm.ctx.ids[f.req_s + i]].line; if g.debug { cgen_trap.mark(g, f.file, rl) }; if g.trace { diff_trace.c_emit_line(g, rl) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.req_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(2);\n") }
  if f.ret != tys.T_VOID && f.body_n > 0:
   for i..f.body_n - 1: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]
@@ -36,10 +37,10 @@ emit_fn_body(g *CGen, fid uint) uses alloc mem:
    if g.trace: diff_trace.c_emit_line(g, lst.line)
    rk = if f.ret_lid != NO: 1 else: 2
    rid = if f.ret_lid != NO: f.ret_lid else: next_tmp(g)
-   if g.debug: emit_line_dir(g, f.file, lst.line)
+   if g.debug: cgen_trap.mark(g, f.file, lst.line)
    w(g, cty(g, f.ret)); wb(g, ' '); w_rvar(g, rk, rid); w(g, "={0};\n"); sk = ast.NO
    if lst.kind == SK_EXPR:
-    if g.debug: emit_line_dir(g, f.file, lst.line)
+    if g.debug: cgen_trap.mark(g, f.file, lst.line)
     sk = drop_plan.ret_skip_lid(g.sm, fid, lst.a); m = g.eb.len; emit_coerce(g, lst.a, f.ret)
     if g.eb.len > m { w_rvar(g, rk, rid); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
    elif lst.kind == SK_IF: emit_if_val(g, lst.a, rk, rid, f.ret)
@@ -49,12 +50,13 @@ emit_fn_body(g *CGen, fid uint) uses alloc mem:
   emit_stmt(g, lsid); emit_cleanups(g, 0); _emit_default_ret(g); return
  for i..f.body_n: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
  if g.con.has_ens(fid, f.ens_n, g.release, g.unchecked):
-  for i..f.ens_n { if !g.con.need_ens(fid, i, g.release, g.unchecked): continue; el = g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line; if g.debug { emit_line_dir(g, f.file, el) }; if g.trace { diff_trace.c_emit_line(g, el) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
+  for i..f.ens_n { if !g.con.need_ens(fid, i, g.release, g.unchecked): continue; el = g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line; if g.debug { cgen_trap.mark(g, f.file, el) }; if g.trace { diff_trace.c_emit_line(g, el) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
  emit_cleanups(g, 0); _emit_default_ret(g)
 
 _emit_default_ret(g *CGen):
  f = g.sm.fns[g.cur_fn]
  if g.trace: diff_trace.c_emit_ret_line(g, g.cur_fn, f.line)
+ if g.debug: cgen_trap.leave(g)
  if f.fallible { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){0};\n") }
  elif f.ret != tys.T_VOID { w(g, "return ("); w(g, cty(g, f.ret)); w(g, "){0};\n") }
 
@@ -64,9 +66,10 @@ _emit_ens_ret(g *CGen, rk, rid uint, declare_ret bool, skip_lid uint = ast.NO):
  if g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked):
   if declare_ret && f.ret_lid != NO && f.ret != tys.T_VOID:
    w(g, cty(g, f.ret)); wb(g, ' '); w_lv(g, f.ret_lid); wb(g, '='); w_rvar(g, rk, rid); w(g, ";\n")
-  for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; el = g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line; if g.debug { emit_line_dir(g, f.file, el) }; if g.trace { diff_trace.c_emit_line(g, el) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
+  for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; el = g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line; if g.debug { cgen_trap.mark(g, f.file, el) }; if g.trace { diff_trace.c_emit_line(g, el) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
  emit_cleanups(g, 0, skip_lid)
  if g.trace: diff_trace.c_emit_ret(g, g.cur_fn, rk, rid)
+ if g.debug: cgen_trap.leave(g)
  if f.fallible { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){"); w_rvar(g, rk, rid); w(g, ",0U};\n") }
  else { w(g, "return "); w_rvar(g, rk, rid); w(g, ";\n") }
  if g.trace: w(g, "}\n")
@@ -75,6 +78,7 @@ emit_fail_u(g *CGen, h uint) uses alloc mem:
  if g.trace: w(g, "{uint32_t qq_tl=qq_tr_line;\n")
  emit_cleanups(g, 0); f = g.sm.fns[g.cur_fn]
  if g.trace: diff_trace.c_emit_fail_u(g, g.cur_fn, h)
+ if g.debug: cgen_trap.leave(g)
  if f.ret == tys.T_VOID { w(g, "return (qqr_"); wu(g, tys.T_VOID); w(g, "){"); wu(g, h); w(g, "U};\n") }
  else { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){.e="); wu(g, h); w(g, "U};\n") }
  if g.trace: w(g, "}\n")
@@ -85,6 +89,7 @@ emit_fail_rt(g *CGen, rtid uint) uses alloc mem:
  if g.trace: w(g, "{uint32_t qq_tl=qq_tr_line;\n")
  emit_cleanups(g, 0); f = g.sm.fns[g.cur_fn]
  if g.trace: diff_trace.c_emit_fail_rt(g, g.cur_fn, rtid)
+ if g.debug: cgen_trap.leave(g)
  if f.ret == tys.T_VOID { w(g, "return (qqr_"); wu(g, tys.T_VOID); w(g, "){"); w_tm(g, rtid); w(g, ".e};\n") }
  else { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){.e="); w_tm(g, rtid); w(g, ".e};\n") }
  if g.trace: w(g, "}\n")
@@ -121,7 +126,7 @@ emit_block_val(g *CGen, s uint, n uint, rk, rid uint, rty uint, bbase uint = ast
  if n > 0:
   for i..n - 1: emit_stmt(g, g.sm.ctx.ids[s + i])
   lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
-  if g.debug && g.cur_fn != NO: emit_line_dir(g, g.sm.fns[g.cur_fn].file, lst.line)
+  if g.debug && g.cur_fn != NO: cgen_trap.mark(g, g.sm.fns[g.cur_fn].file, lst.line)
   if g.trace: diff_trace.c_emit_line(g, lst.line)
   if rty != tys.T_VOID && rk != 0:
    if lst.kind == SK_EXPR:
@@ -171,7 +176,7 @@ _emit_local(g *CGen, eid, lid, ty uint, implicit bool=true):
 
 emit_stmt(g *CGen, sid uint) uses alloc mem:
  st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
- if g.debug && g.cur_fn != NO: emit_line_dir(g, g.sm.fns[g.cur_fn].file, st.line)
+ if g.debug && g.cur_fn != NO: cgen_trap.mark(g, g.sm.fns[g.cur_fn].file, st.line)
  if g.trace: diff_trace.c_emit_line(g, st.line)
  if k == SK_EXPR { _emit_discard(g, st.a); return }
  if k == SK_DECL { _emit_local(g, st.b, si.var_id, si.var_ty); return }
@@ -244,6 +249,7 @@ emit_opt_none_ret(g *CGen) uses alloc mem:
  if g.trace: w(g, "{uint32_t qq_tl=qq_tr_line;\n")
  emit_cleanups(g, 0)
  if g.trace: diff_trace.c_emit_ret_cur(g, g.cur_fn)
+ if g.debug: cgen_trap.leave(g)
  w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){0};\n")
  if g.trace: w(g, "}\n")
 
@@ -257,9 +263,10 @@ _emit_return(g *CGen, eid uint):
   if eid != NO: _emit_discard(g, eid)
   if g.trace: w(g, "{uint32_t qq_tl=qq_tr_line;\n")
   if g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked):
-   for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; el = g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line; if g.debug { emit_line_dir(g, f.file, el) }; if g.trace { diff_trace.c_emit_line(g, el) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
+   for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; el = g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line; if g.debug { cgen_trap.mark(g, f.file, el) }; if g.trace { diff_trace.c_emit_line(g, el) }; m = g.eb.len; emit_expr(g, g.sm.ctx.ids[f.ens_s + i]); w(g, "if(!("); eb_flush(g, m); w(g, "))qq_trap(3);\n") }
   emit_cleanups(g, 0)
   if g.trace: diff_trace.c_emit_ret_cur(g, g.cur_fn)
+  if g.debug: cgen_trap.leave(g)
   if f.fallible { w(g, "return ("); w_retty(g, f.fallible, f.ret); w(g, "){0};\n") } else { w(g, "return;\n") }
   if g.trace: w(g, "}\n")
 
@@ -324,7 +331,7 @@ _emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
   g.eb.len = ml; emit_stmt_acts(g, sid); return
  bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
  mr = g.eb.len; emit_expr(g, st.c); nr = g.eb.len - mr
- eb_span_w(g, ml, nl); wb(g, '='); w_bin_spans(g, bop, tt, ml, nl, mr, nr); w(g, ";\n"); g.eb.len = ml; emit_stmt_acts(g, sid)
+ eb_span_w(g, ml, nl); wb(g, '='); w_bin_spans(g, bop, tt, ml, nl, mr, nr, st.line); w(g, ";\n"); g.eb.len = ml; emit_stmt_acts(g, sid)
 
 emit_if_val(g *CGen, id uint, rk, rid uint, rty uint) uses alloc mem:
  d = g.sm.ctx.ifs[id]; w(g, "{\n"); ct = g.sm.einfo[d.cond].ty; b0 = g.clean.len

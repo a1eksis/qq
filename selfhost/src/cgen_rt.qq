@@ -311,10 +311,10 @@ _w_u64_idx(g *CGen, ieid, m uint) uses alloc mem:
  if g.sm.is_signed(g.sm.einfo[ieid].ty): w(g, "(uint64_t)(int64_t)(") else: w(g, "(uint64_t)(")
  eb_flush(g, m); wb(g, ')')
 
-_snap_idx(g *CGen, etc str, pt, ln uint, is_sl bool, ieid uint, chk bool, zst bool) uses alloc mem:
+_snap_idx(g *CGen, etc str, pt, ln uint, is_sl bool, ieid, line uint, chk bool, zst bool) uses alloc mem:
  mi = g.eb.len; emit_expr(g, ieid); it = ast.NO
  if chk:
-  it = next_tmp(g)
+  it = next_tmp(g); if g.debug: cgen_trap.note(g, line)
   w(g, "uint64_t "); w_tm(g, it); w(g, "=qq_idx("); _w_u64_idx(g, ieid, mi); wb(g, ',')
   w_tm(g, ln); if is_sl: w(g, ".len")
   w(g, ");\n")
@@ -340,7 +340,7 @@ emit_index(g *CGen, eid uint, ex ast.Expr, keep bool) uses alloc mem:
    etc = cty(g, vbe); pt = next_tmp(g); ln = ast.NO
    w(g, etc); w(g, " *"); w_tm(g, pt); w(g, "=("); w_rvar(g, bkind, bid); w(g, sep); w(g, "ptr;")
    if chk { ln = next_tmp(g); w(g, "uint64_t "); w_tm(g, ln); w(g, "=("); w_rvar(g, bkind, bid); w(g, sep); w(g, "len;") }
-   wb(g, '\n'); _snap_idx(g, etc, pt, ln, false, ex.b, chk, zst); return
+   wb(g, '\n'); _snap_idx(g, etc, pt, ln, false, ex.b, ex.line, chk, zst); return
   ewb(g, '('); if bkind == 1 { ew_lv(g, bid) } else { ew_tm(g, bid) }; ew(g, sep); ew(g, "ptr["); emit_expr(g, ex.b); ewb(g, ']'); return
  if bty.kind == K_PTR:
   if zst { mb = g.eb.len; emit_expr(g, ex.a); pt = next_tmp(g); w(g, cty(g, bt)); wb(g, ' '); w_tm(g, pt); wb(g, '='); eb_flush(g, mb); w(g, ";\n"); mi = g.eb.len; emit_expr(g, ex.b); w(g, "(void)("); eb_flush(g, mi); w(g, ");\n"); ew(g, "(*"); ew_tm(g, pt); ewb(g, ')'); return }
@@ -349,6 +349,7 @@ emit_index(g *CGen, eid uint, ex ast.Expr, keep bool) uses alloc mem:
   ewb(g, '('); emit_base(g,ex.a,keep); ew(g, ").d[")
   if chk:
    mi = g.eb.len; emit_expr(g, ex.b); it = next_tmp(g)
+   if g.debug: cgen_trap.note(g,ex.line)
    w(g, "uint64_t "); w_tm(g, it); w(g, "=qq_idx("); _w_u64_idx(g, ex.b, mi); wb(g, ','); wu(g, bty.b); w(g, "ULL);\n"); ew_tm(g, it)
   else: emit_expr(g, ex.b)
   ewb(g, ']'); return
@@ -356,7 +357,7 @@ emit_index(g *CGen, eid uint, ex ast.Expr, keep bool) uses alloc mem:
   et = g.sm.elem_ty(bt); etc = cty(g, if et == ast.NO: T_U8 else: et)
   mb = g.eb.len; emit_expr(g, ex.a); btm = next_tmp(g)
   w(g, cty(g, bt)); wb(g, ' '); w_tm(g, btm); wb(g, '='); eb_flush(g, mb); w(g, ";\n")
-  _snap_idx(g, etc, btm, btm, true, ex.b, chk, zst); return
+  _snap_idx(g, etc, btm, btm, true, ex.b, ex.line, chk, zst); return
  ewb(g, '('); emit_expr(g, ex.a); ew(g, ").ptr["); emit_expr(g, ex.b); ewb(g, ']')
 
 emit_zst_idx(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
@@ -364,6 +365,7 @@ emit_zst_idx(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
  mb = g.eb.len; emit_expr(g, ex.a); btm = next_tmp(g)
  w(g, cty(g, bt)); wb(g, ' '); w_tm(g, btm); wb(g, '='); eb_flush(g, mb); w(g, ";\n")
  mi = g.eb.len; emit_expr(g, ex.b)
+ if chk&&g.debug: cgen_trap.note(g,ex.line)
  if chk { w(g, "(void)qq_idx("); _w_u64_idx(g, ex.b, mi); wb(g, ','); if vbe != ast.NO { w_tm(g, btm); w(g, if bty.kind == K_PTR: "->qqm_len" else: ".qqm_len") } elif bty.kind == K_ARRAY { wu(g, bty.b); w(g, "ULL") } else { w_tm(g, btm); w(g, ".len") }; w(g, ");\n") }
  else { w(g, "(void)("); eb_flush(g, mi); w(g, ");\n") }
  ew(g, "(("); ew(g, cty(g, ty)); ew(g, "){0})")
@@ -429,7 +431,7 @@ emit_slice(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
  et = g.sm.elem_ty(ty); if et == ast.NO: et = T_U8
  ltm = ast.NO
  if !g.unchecked && !is_elid(g, eid) && (is_seq_kind(bty.kind) || vbe != ast.NO):
-  ltm = next_tmp(g)
+  ltm = next_tmp(g); if g.debug: cgen_trap.note(g, ex.line)
   w(g, "uint64_t "); w_tm(g, ltm); w(g, "=qq_sl_len("); w_tm(g, stm); wb(g, ','); w_tm(g, etm); wb(g, ',')
   if bkind == 1: w_tm(g, ln)
   elif bkind == 2: w(g, "0ULL")

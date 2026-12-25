@@ -1,6 +1,7 @@
 /// Deterministic C11 code generator: preamble, types, runtime, globals, functions, main.
 
 import ast.*; import pool.*; import tys.*; import std/bytes; import cgen_fs_at
+import cgen_trap
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct CGen:
  sm *Sema
@@ -336,14 +337,7 @@ _emit_runtime(g *CGen, library bool):
  if g.trace: diff_trace.c_emit_rt(g)
  if g.callbacks.len != 0:
   w(g, "#define QQ_DISPATCH(target,fp,...) (((fp)!=(target))?(fp)(__VA_ARGS__):(target)(__VA_ARGS__))\n")
- if g.need_trap: w(g, if g.trace: "QQ_COLD static _Noreturn void qq_trap(uint32_t c){qq_tr_ev(4u,qq_tr_fn,qq_tr_line,(uint64_t)c);qq_tr_close();fflush(stdout);fprintf(stderr,\"qq trap 0x%x\\n\",c);exit(1);}\n" else: "QQ_COLD static _Noreturn void qq_trap(uint32_t c){fflush(stdout);fprintf(stderr,\"qq trap 0x%x\\n\",c);exit(1);}\n")
- if g.need_idx: w(g, "static inline uint64_t qq_idx(uint64_t i,uint64_t n){if(QQ_UNLIKELY(i>=n))qq_trap(5);return i;}\n")
- if g.need_slice: w(g, "static inline uint64_t qq_sl_len(uint64_t lo,uint64_t hi,uint64_t n){if(QQ_UNLIKELY(lo>hi||hi>n))qq_trap(5);return hi-lo;}\n")
- if g.need_div:
-  w(g, "static inline uint64_t qq_udiv(uint64_t a,uint64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return a/b;}\n")
-  w(g, "static inline uint64_t qq_urem(uint64_t a,uint64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return a%b;}\n")
-  w(g, "static inline int64_t qq_sdiv(int64_t a,int64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return QQ_UNLIKELY(a==INT64_MIN&&b==-1)?INT64_MIN:a/b;}\n")
-  w(g, "static inline int64_t qq_srem(int64_t a,int64_t b){if(QQ_UNLIKELY(!b))qq_trap(0x10);return QQ_UNLIKELY(a==INT64_MIN&&b==-1)?0:a%b;}\n")
+ cgen_trap.emit(g)
  w(g, "static inline int64_t qq_shrs(int64_t a,uint64_t b){uint32_t k=(uint32_t)(b&63);return a>=0?(a>>k):~((~a)>>k);}\n")
  w(g, "static inline int64_t qq_f2i(double d){if(d!=d)return 0;if(d>=0x1p63)return INT64_MAX;if(d<=-0x1p63)return INT64_MIN;return(int64_t)d;}\n")
  w(g, "static inline uint64_t qq_f2u(double d){if(d!=d||d<=0.0)return 0;if(d>=0x1p64)return UINT64_MAX;return(uint64_t)d;}\n")

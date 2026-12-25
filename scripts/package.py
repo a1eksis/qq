@@ -58,7 +58,9 @@ def main():
                 return match[0]
             return f"](https://github.com/qq-core/qq/blob/{args.tag}/{target}"
 
-        for doc in ("llms.txt", "SPEC.md"):
+        for doc in files:
+            if "/" in doc or not doc.endswith((".md", ".txt")):
+                continue
             text = re.sub(r"\]\(([\w./-]+)(?=[#)])", link, files[doc].read_text(encoding="utf-8"))
             files[doc] = Path(work) / doc
             files[doc].write_bytes(text.encode())

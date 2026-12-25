@@ -8,6 +8,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -121,6 +122,9 @@ esac
     # A healthy QQ_STD must not hide an incompatible library in the staged SDK.
     shutil.unpack_archive(archive, WORK)
     bundle = WORK / f"qq-{tag}-{target}"
+    for doc in (*bundle.glob("*.md"), *bundle.glob("*.txt")):
+        for rel in re.findall(r"\]\(([^#):\s]+)(?=[#)])", doc.read_text(encoding="utf-8")):
+            assert (bundle / rel).exists(), f"{doc.name} links outside the archive: {rel}"
     (bundle / "std/_sdk.qq").write_text('const _SDK_VERSION str = "0.0.0"\n')
     failed = run(["sh", str(bundle / "scripts/install.sh"), "--prefix", str(PREFIX), "--json"],
                  cwd=WORK, env=dict(env, QQ_STD=str(ROOT / "std")), expect_rc=1)

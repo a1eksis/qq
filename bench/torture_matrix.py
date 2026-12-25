@@ -1083,7 +1083,7 @@ main() uses io:
 
 
 # =============================================================================
-# Category 4: M3b Auto-Drop x !err x ?T x match/if/for/defer/early-ret (9)
+# Category 4: Auto-Drop x !err x ?T x match/if/for/defer/early-ret (9)
 # =============================================================================
 
 OWNER_PRELUDE = """import std/str

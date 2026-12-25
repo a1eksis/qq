@@ -50,14 +50,14 @@ Source counts include all submitted attempts through acceptance and the Rust Car
 | ID | Friction Pattern | Diagnostic | Status | Per-Site Workaround Cost (`o200k` / `cl100k`) | Retry Cost Impact |
 | --- | --- | --- | --- | ---: | --- |
 | `F01` | Disjoint mutable sub-slices of one array/buffer in a single call (`aead.seal(ss[0..32], ss[32..44], ...)`) | `E132` | `FIXED in v0.7.4` (constant-disjoint local-array/same-descriptor ranges, extended to shared local split points) | `+31` / `+31` tok | Eliminated for constant-bound disjoint slices |
-| `F02` | Fresh-owner scalar/optional field & `Vec`/`Buf` index projection (`_ = mk().n`, `mk().item != none`, `mk_vec()[i]`) | `E131` | `FIXED in v0.7.3` (M3b-4/5). Borrowed/owner projections remain `E131`. | `+3` / `+3` tok | Eliminated for fresh scalar/optional/index projections |
+| `F02` | Fresh-owner scalar/optional field & `Vec`/`Buf` index projection (`_ = mk().n`, `mk().item != none`, `mk_vec()[i]`) | `E131` | `FIXED in v0.7.3`. Borrowed/owner projections remain `E131`. | `+3` / `+3` tok | Eliminated for fresh scalar/optional/index projections |
 | `F03` | Top-level `str` constants (`DATA = "..."`) rejected as non-const | `E124` | `FIXED in v0.7.4` (`.rodata` `str` consts, `.len`, defaults, `match`) | `+4` / `+4` tok | Eliminated across all 6 backends (`-10` `o200k` tok in `bench/agent_cost`) |
 | `F04` | Optional equality `opt == none` / `none == opt` fails late in C11 emit | C11 emit | `FIXED in v0.7.3` (both orders + nested `?T` + owning temp drop) | `+2` / `+2` tok | Eliminated across all 6 backends |
 | `F05` | Narrowing casts on bounded integer results (`&`, `>>`, `%`) | `E116` | `FIXED in v0.7.4` | `+3` / `+3` tok | Eliminated for proven final masks, unsigned shifts & remainders |
 | `F06` | Inline `: a; b` and braced `: { ... }` | `E017` / `E100` | Optional colon on statement blocks where unambiguous | Unmeasured | Check the remaining repair cases |
 | `F07` | Splitting a module at the 500-line cap | Policy | Keep helpers inside the package where possible | Unmeasured | Check visibility and inferred effects after extraction |
 | `F08` | `qq safety --json` aggregates transitive `std/` `trust` into user `unsafe_blocks` | `qq safety` | `FIXED in v0.7.3` | `+80..250` tok/task if avoiding `std/` | Eliminated (`-718` `o200k` tok across 4 tasks via `root_unsafe_blocks`/`root_uses_mem`) |
-| `F09` | Explicit `use` boilerplate & rvalue/discard owner leaks (M3b-1/2/3) | `E131` / leak | `FIXED in v0.7.0–v0.7.2` | `+1` / `+1` tok (+ temp vars) | Eliminated (`-99.7%` explicit `use` in `std/`) |
+| `F09` | Explicit `use` boilerplate & rvalue/discard owner leaks | `E131` / leak | `FIXED in v0.7.0–v0.7.2` | `+1` / `+1` tok (+ temp vars) | Eliminated (`-99.7%` explicit `use` in `std/`) |
 | `F10` | Untyped integer constant narrowing (`MAX = 255` used as `byte`/`word`/`f64`) | `E116` | `FIXED in v0.6.6` | `+4` / `+4` tok | Eliminated (`-485` `o200k` tok in `std/` sweep) |
 | `F11` | Sibling-field borrows and invalidation locations | `E130` | Fixed for proven disjoint fields | `+7` / `+7` tok (clone workaround) | Inspect `binding` and `mutation` when available |
 | `F12` | Contextual contract keywords colliding with `req`/`ens`/`inv` identifiers | `E011` / `E012` | `FIXED in v0.6.4` | `+1` / `+1` tok | Eliminated across `std/http`, `std/h2`, `selfhost/` |
@@ -95,7 +95,7 @@ Source counts include all submitted attempts through acceptance and the Rust Car
 
 ### `F02` — Fresh-Owner Field & Index Projection (`E131`, `FIXED in v0.7.3` for fresh scalar/optional/index projections)
 
-- **Observed during:** M3b-3 discarded-owner rollout (`v0.7.2`) and `bench/safety_report.py` regression fixtures (`_ = Handle{1}.n`, `_ = make_buf().len`, `make().item != none`, `mk_vec()[i]`).
+- **Observed during:** Discarded-owner rollout (`v0.7.2`) and `bench/safety_report.py` regression fixtures (`_ = Handle{1}.n`, `_ = make_buf().len`, `make().item != none`, `mk_vec()[i]`).
 - **Resolution (`v0.7.3` + `v0.7.4`):** Fresh owning scalar/optional-scalar field projections, fresh `Vec`/`Buf` scalar index/`.len`/`.cap` reads, and fresh temporary record constructors now preserve the copied value and automatically destroy the temporary owner across all 6 backends, while borrowed/owner/unknown-factory projections retain conservative `E131` leak warnings.
 
 ### `F03` — Top-Level `str` Constants (`E124`, `FIXED in v0.7.4`)
@@ -135,7 +135,7 @@ In this checkout, the [range cases](../cases/constants.py) contrast `dx int=x-32
 - **Before (`v0.7.2`):** Calling safe pure-interface helpers like `str.parse_u64`, `str.contains`, `json.obj_get`, or `bytes.crc32` loaded `std/` internal `trust` blocks (`44`–`67`), raising `qq safety --json`'s `unsafe_blocks` above `0` even when user code had zero `trust` and zero `uses mem`. Avoiding `std/` to satisfy a strict `0`-unsafe gate added `+718` `o200k_base` tokens across `bench/agent_cost/tasks/{03_csv_sum,04_kv_json,05_crc32,06_cli_filter}`.
 - **Resolution:** Added backwards-compatible additive `root_unsafe_blocks` and `root_uses_mem` fields to `qq safety --json` (and `root_trust=` / `root_mem=` to text output, plus byte-identical `qq serve` support in `selfhost/src/safety_report.qq`, verified by `bench/safety_report.py`). Upgrading the 4 tasks to idiomatic `std/str`, `std/json`, and `std/bytes.crc32` reduced the 7-task `qq` total from `2,382` to `1,664` `o200k_base` tokens (`1,465` code-only, beating Go `1,785`, Rust `2,275`, and C `3,125`) with `root_unsafe_blocks: 0` and `root_uses_mem: 0` on all 7/7 tasks.
 
-### `F09` — Automatic Deterministic Destruction (M3a + M3b-1/2/3, `FIXED in v0.6.7–v0.7.2`)
+### `F09` — Automatic Deterministic Destruction (`FIXED in v0.6.7–v0.7.2`)
 
 - **Before (`v0.6.x`):** Every heap-owning local (`str.Buf`, `Vec<T>`, `StrMap`, `Arena`, custom `T.close()`) required explicit `use x = ...` or `defer x.close()`, pending rvalue temporaries (`send(make_buffer(), read_header()?)`) leaked on later operand early exits, and discarded fresh owners (`_ = mk()`) leaked with `E131`.
 - **Resolution:** Unified structural destruction (`v0.6.7`), automatic named/bind drops (`v0.7.0`, eliminating `99.7%` of explicit `use` across `std/` in `v0.7.1`), pending rvalue LIFO unwinds (`v0.7.1`), and immediate cleanup of discarded fresh owning expressions (`v0.7.2`) across all 6 backends.

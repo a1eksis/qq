@@ -490,7 +490,7 @@ f2(w const *Wrap) str: w.r.method()
 f3() uses alloc io { x = Box{b=str.buf_from("hi") tag="ok" n=0}; t = x.tag; x.n = 1; puts(t) }
 """, selfhost_strict=True),
 
-    # Gap 14 (F-016): Arena field self-reference invalidation across direct/method/container stores.
+    # Gap 14: Arena field self-reference invalidation across direct/method/container stores.
     Case("arena_field_self_ref_inval_err", "temporal", "check", "err:E130", """import std/mem
 import std/vec
 import std/map
@@ -537,7 +537,7 @@ main() uses alloc:
  assert(c.names.len == 1 && c.names[0] == "world")
 """, selfhost_strict=True),
 
-    # Gap 15 (F-005): Chained temporary-owner scalar/optional field projections drop root owner cleanly.
+    # Gap 15: Chained temporary-owner scalar/optional field projections drop root owner cleanly.
     Case("chained_temp_projection_ok", "temporal", "run", "pass", """import std/str
 mut closed_inner = 0
 mut closed_outer = 0
@@ -638,7 +638,7 @@ f(w Worker, p *Pair) byte uses alloc:
  p.view[0]
 """, selfhost_strict=True),
 
-    # T06 DX safety precision: reused container .clear() + Vec.get and loop pointer auto-deref.
+    # Safety precision: reused container .clear() + Vec.get and loop pointer auto-deref.
     Case("t06_reused_strset_and_clear_ok", "temporal", "run", "pass", """import std/collections
 import std/str
 import std/vec
@@ -1135,7 +1135,7 @@ main() uses alloc:
  _ = v[1].len
 """, selfhost_strict=True),
 
-    # F-098 negative soundness controls: cursor views cast to str or returned via helper
+    # Negative soundness controls: cursor views cast to str or returned via helper
     # still invalidate if the cursor's own backing buffer mutates or closes.
     Case("f098_cursor_cast_mut_buf_e130", "temporal", "check", "err:E130", """import std/str
 struct BufReader:

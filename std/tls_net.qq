@@ -4,7 +4,7 @@
 /// / `Finished` authentication, chunked `TLSCiphertext` streaming, and `close_notify` EOF.
 /// Convenience handshakes (10 s) and record I/O (30 s) enforce finite absolute deadlines.
 /// `*_timeout` / `*_deadline` variants expose caller-selected budgets capping peer idle stalls.
-/// Pure safe `.qq`: zero `trust`, zero `uses mem`, automatic M3b resource cleanup.
+/// Pure safe `.qq`: zero `trust`, zero `uses mem`, automatic resource cleanup.
 
 import std/bytes: read_u16_be, read_u24_be
 import std/crypto; import std/ed25519; import std/net; import std/rand
@@ -73,18 +73,18 @@ _verify_cert_verify(msg,pinned_pk,tr_hash str)!badcert:
  for i..32 { pkb[i]=pinned_pk[i] }; for i..64 { sigb[i]=msg[8+i] }
  if !ed25519.verify(pkb[..],inp[..98+tr_hash.len],sigb[..]): fail badcert
 
-/// Client-side in-flight TLS 1.3 handshake state (owned). M3b auto-destroys `tr`.
+/// Client-side in-flight TLS 1.3 handshake state (owned). Scope exit auto-destroys `tr`.
 struct ClientHandshake:
  group half; sid_len byte; sid byte[32]; dk byte[2432]; tr tls13.Transcript; leaf_spki str.Buf
 
 struct _ClientAuth: mode byte, pinned,host,bundle str, now int, system_store bool
 
-/// Server-side in-flight TLS 1.3 handshake state (owned). M3b auto-destroys `tr`.
+/// Server-side in-flight TLS 1.3 handshake state (owned). Scope exit auto-destroys `tr`.
 struct ServerHandshake:
  group half; tr tls13.Transcript; ks tls13.KeySchedule; hs_r, app_r, app_w tls13.TrafficState
 ServerHandshake.close() uses alloc { tr.close(); ks.clear(); hs_r.clear(); app_w.clear(); app_r.clear() }
 /// Authenticated TLS 1.3 stream over an owned `net.TcpStream`.
-/// Call `shutdown()` to send encrypted `close_notify`, or let M3b auto-call `close()`.
+/// Call `shutdown()` to send encrypted `close_notify`, or let scope exit auto-call `close()`.
 struct TlsStream:
  conn net.TcpStream; tx, rx tls13.TrafficState; rbuf str.Buf; roff uint
  group half; closed, peer_eof bool
@@ -133,7 +133,7 @@ TlsStream.read(buf []byte) uint!net|eof|badrec|badtag|badlen|seqovf|badtls|close
 /// Reads buffered plaintext within one record deadline.
 TlsStream.read_timeout(buf []byte,timeout_ms int) uint!net|eof|badrec|badtag|badlen|seqovf|badtls|closed uses io alloc net: read_deadline(buf,net.deadline_after(timeout_ms)?)?
 
-/// Closes the underlying TCP socket, wipes traffic keys, and releases read buffer (idempotent). M3b invokes it automatically.
+/// Closes the underlying TCP socket, wipes traffic keys, and releases read buffer (idempotent). Scope exit invokes it automatically.
 TlsStream.close() uses io alloc { tx.clear(); rx.clear(); conn.close(); rbuf.close(); roff=0; closed=true }
 
 /// Sends an encrypted TLS 1.3 `close_notify` before `deadline_ns`, then closes TCP.

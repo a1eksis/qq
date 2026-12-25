@@ -181,7 +181,7 @@ main() uses alloc:
          _HDR + "id(s str) str: s\nrun(fp fn(str) str) uint uses alloc { r = fp(str.buf_from(\"tmp\")); r.len }\nf() uint uses alloc: run(id)\n", selfhost_strict=True),
     Case("d1_fnptr_store_temp_buf_e122", "temporal", "check", "err:E122",
          _HDR + "put(p *str, s str): *p = s\nrun(fp fn(*str, str) void, p *str) uses alloc: fp(p, str.buf_from(\"tmp\"))\nf() uint uses alloc { saved = \"\"; run(put, &saved); saved.len }\n", selfhost_strict=True),
-    # F-032: Vec/Map into_iter draining owned elements while keeping borrowed-element soundness
+    # Vec/Map into_iter draining owned elements while keeping borrowed-element soundness
     Case(
         "f032_into_iter_drain_runtime", "temporal", "run", "pass",
         "import std/map\n" + _HDR + """struct Item: v str.Buf
@@ -212,7 +212,7 @@ main() uses alloc:
          "import std/map\n" + _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); m = map.new<uint, str>(); m.set(1, b.as_str()); for _, s in m.into_iter() { return s }; \"\" }\n", selfhost_strict=True),
     Case("f032_vec_str_into_iter_uaf_e130", "temporal", "check", "err:E130",
          _HDR + "first(v vec.Vec<str>) ?str uses alloc { it = v.into_iter(); it.next() }\n", selfhost_strict=True),
-    # F-035: fn -> Fn non-capturing closure coercion with full effect and safety parity
+    # fn -> Fn non-capturing closure coercion with full effect and safety parity
     Case(
         "f035_fn_to_closure_runtime", "temporal", "run", "pass",
         _HDR + """_cmp_buf(a, b const *str.Buf) int: str.cmp(*a, *b)
@@ -255,18 +255,18 @@ main() uses alloc:
          "_may(x uint) uint!bad { if x == 0: fail bad; x }\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_may)\n", selfhost_strict=True),
     Case("f035_fn_to_closure_default_arity_e116", "temporal", "check", "err:E116",
          "_add(a uint, b uint = 1) uint: a + b\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_add)\n", selfhost_strict=True),
-    # F-037: Map<K, V> rejects unsupported key types at the caller site with OwnedStrMap hint
+    # Map<K, V> rejects unsupported key types at the caller site with OwnedStrMap hint
     Case("f037_map_buf_key_e116", "temporal", "check", "err:E116",
          "import std/map\nimport std/str\nmain() uses alloc { m = map.new<Buf, uint>(); m.set(str.buf_from(\"a\"), 1) }\n",
          must_contain=("OwnedStrMap",), selfhost_strict=True),
     Case("f037_map_struct_key_e116", "temporal", "check", "err:E116",
          "import std/map\nstruct Pt: x, y uint\nmain() uses alloc { m = map.with_cap<Pt, uint>(4); _ = m }\n",
          must_contain=("not supported", "OwnedStrMap"), selfhost_strict=True),
-    # F-038: for-in on owning Vec element suggests .iter_ref() and .into_iter()
+    # for-in on owning Vec element suggests .iter_ref() and .into_iter()
     Case("f038_for_owning_vec_hint_e123", "temporal", "check", "err:E123",
          _HDR + "f() uses alloc { xs Vec<Buf> = [str.buf_from(\"a\")]; for x in xs { _ = x } }\n",
          must_contain=(".iter_ref()", ".into_iter()"), selfhost_strict=True),
-    # F-039: OwnedStrMap.into_iter / into_entries / clone and Map.get_or_put soundness & runtime
+    # OwnedStrMap.into_iter / into_entries / clone and Map.get_or_put soundness & runtime
     Case("f039_owned_map_str_into_iter_escape_e122", "temporal", "check", "err:E122",
          "import std/owned_map\n" + _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); m = owned_map.new<str>(); m.set(\"k\", b.as_str()); for _, s in m.into_iter() { return s }; \"\" }\n",
          selfhost_strict=True),
@@ -276,7 +276,7 @@ main() uses alloc:
     Case("f039_map_get_or_put_ptr_inval_e130", "temporal", "check", "err:E130",
          "import std/map\nf() uses alloc { m = map.new<uint, uint>(); p = m.get_or_put(1, 2); m.set(2, 3); *p = 9 }\n",
          selfhost_strict=True),
-    # F-059: read-only captured views stay valid across sort_by/closure calls, while mutating captures still emit E130/E132
+    # Read-only captured views stay valid across sort_by/closure calls, while mutating captures still emit E130/E132
     Case(
         "f059_sort_by_readonly_view_runtime", "temporal", "run", "pass",
         _HDR + """struct Row: off, len uint
@@ -341,7 +341,7 @@ f() int uses alloc:
  pool = str.buf_from("ba"); kp = pool.as_str()
  _apply(kp, || { pool.clear(); 1 })
 """, selfhost_strict=True),
-    # F-060: contextual E010/E016 parser hints + multi-tag inline !a|b { ... } block
+    # Contextual E010/E016 parser hints + multi-tag inline !a|b { ... } block
     Case("f060_match_colon_in_brace_e010", "cap", "check", "err:E010",
          "import std/vec\nf(xs *vec.Vec<int>):\n xs.sort_by(|a, b| {\n  match *a < *b:\n   true: -1\n   false: 1\n })\n",
          must_contain=("found ':'", "indented ':' blocks are not allowed inside '{ ... }'"), selfhost_strict=True),
@@ -375,7 +375,7 @@ main():
  assert(x == 42 && z == 7 && _pick(1 !a|b 9) == 2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
-    # F-058: non-escaping closure capturing locals in callbacks (e.g. json.obj_each)
+    # Non-escaping closure capturing locals in callbacks (e.g. json.obj_each)
     Case(
         "f058_obj_each_local_capture_runtime", "temporal", "run", "pass",
         """import std/json
@@ -511,7 +511,7 @@ f() uint uses alloc:
     Case("deref_local_rebind_ok", "temporal", "check", "pass",
          "_f() uint:\n x = 1; y = 2; q = &x; p = &(*q); q = &y; *p\n",
          selfhost_strict=True),
-    # F-022: LockGuard.as_mut() nested field and free-fn mutation
+    # LockGuard.as_mut() nested field and free-fn mutation
     Case("f022_lockguard_nested_and_freefn_runtime", "temporal", "run", "pass",
          """import std/par
 import std/owned_map
@@ -538,7 +538,7 @@ f() uint uses alloc sync:
  g.as_mut().b.push("!")
  s.len
 """, selfhost_strict=True),
-    # F-066: sorting mutable slices of borrowed views
+    # Sorting mutable slices of borrowed views
     Case("f066_sort_str_views_runtime", "temporal", "run", "pass",
          "import std/sort\n" + _HDR + """struct Box: vs vec.Vec<str>
 main() uses alloc:
@@ -573,7 +573,7 @@ main() uses alloc:
  a.push("!")
  views[0].len
 """, selfhost_strict=True),
-    # F-069: disjoint self fields across method receiver and sliced buffer view
+    # Disjoint self fields across method receiver and sliced buffer view
     Case("f069_disjoint_self_field_runtime", "temporal", "run", "pass",
          """import std/str
 struct EvalState: out str.Buf, base str.Buf
@@ -588,7 +588,7 @@ main() uses alloc:
 struct EvalState: out str.Buf, base str.Buf
 EvalState.append_self(off, n uint) uses alloc: out.push(out.as_str()[off..off + n])
 """, selfhost_strict=True),
-    # F-052: Box<T> ownership, const-match readonly payloads, view invalidation, Send boundary
+    # Box<T> ownership, const-match readonly payloads, view invalidation, Send boundary
     Case("f052_box_recursive_runtime", "temporal", "run", "pass",
          """import std/box
 struct BinOp: left Expr, right Expr
@@ -656,7 +656,7 @@ main() uses alloc sync panic:
          "import std/box\nstruct M: b box.Box<int>, p *int\nenum E: A(M), B\nf(e const *E) { match e { .A(m): { q = m.p; *q = 1 }, .B: return } }\n", selfhost_strict=True),
     Case("f052_const_enum_raw_ptr_e114", "temporal", "check", "err:E114",
          "enum E: Raw(*int), B\nf(e const *E) { match e { .Raw(p): _ = *p, .B: return } }\n", selfhost_strict=True),
-    # F-043: error tag binding `as e` in catch/! handlers + actionable E108 hint on `!e:`
+    # Error tag binding `as e` in catch/! handlers + actionable E108 hint on `!e:`
     Case("f043_catch_tag_bind_runtime", "temporal", "run", "pass",
          """import std/str
 boom(k uint) uint!bad_a|bad_b|bad_c:
@@ -687,7 +687,7 @@ main() uses alloc:
     Case("f043_catch_filter_hint_e108", "cap", "check", "err:E108",
          "import std/str\nboom() uint!bad_a|bad_b: fail bad_a\nmain() uses io alloc:\n _ = boom() !e:\n  puts(f\"failed with {e}\")\n  return\n",
          must_contain=("!_ as e:", "filters error tag 'e'"), selfhost_strict=True),
-    # T08 DX fixes: F-080 indented ':' in braced closures, F-082 'is none', +1 F-069 disjoint nested calls
+    # Indented ':' in braced closures, 'is none', and disjoint nested calls
     Case("f080_colon_indent_in_brace_closure_e010", "cap", "check", "err:E010",
          """import std/vec
 main() uses alloc:

@@ -62,7 +62,7 @@ verify() (
   fi
   probe=$(PATH="$1/bin${PATH+:$PATH}" command qq find 'parse decimal' --json)
   case "$probe" in *parse_f64*) ;; *) die "cannot find the installed standard library" ;; esac
-  "$1/bin/qq" check "$1/std/fs.qq" >&2 || die 'cannot check the installed standard library'
+  "$1/bin/qq" check --no-cache "$1/std/fs.qq" >&2 || die 'cannot check the installed standard library'
   printf '%s\n' "$version"
 )
 

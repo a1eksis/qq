@@ -426,7 +426,7 @@ probe(p *Doc,out *str) uses alloc:
 """)
         for origin, expected in (("x", "err:E122"), ("p", "pass"))
     ],
-    # F-048: compile-time generic type guards via comptime_error("msg")
+    # Compile-time generic type guards via comptime_error("msg")
     _run("comptime_error_dead_branch_pass", """import std/str
 copy_ok<T>(x T) T:
  if T.has_close: comptime_error("owning type rejected")

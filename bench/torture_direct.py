@@ -24,7 +24,7 @@ Categories:
                    tail-duplication, dominated BCE, and 2-insn struct-array address CSE.
   - loops        : C11 `-O2/-O3` LoopVectorize `while a && b && c:` with side effects &
                    closures, inclusive ranges (`..=`, `UINT64_MAX`, mutating bounds),
-                   filtered iterators with `else break` + M3b auto-drop + `?`, 3-stmt
+                   filtered iterators with `else break` + auto-drop + `?`, 3-stmt
                    iter-reduce inliner, 4x scalar unroll, NEON byte-count & byte-classify
                    (incl. 4128B 127-iter chunking), word-copy, dynamic `memcpy`, strided
                    byte-fill, and FP sum / AXPY contraction parity loops.
@@ -1019,7 +1019,7 @@ _test_while_and(seed uint) uint:
    q++
  (i * 1000 + j * 10 + hits) ^ log ^ sum ^ k_tot
 
-// 2. Inclusive ranges (`..=`, `UINT64_MAX`, mutating upper bound), filtered iter with `else break`, M3b auto-drop & `?`
+// 2. Inclusive ranges (`..=`, `UINT64_MAX`, mutating upper bound), filtered iter with `else break`, auto-drop & `?`
 _bump_hi(p *uint) uint:
  v = *p
  *p = v + 10

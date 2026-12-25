@@ -82,6 +82,8 @@ class Views {
     }
   }
   release(doc) {
+    // A language change emits close and open for the same live document.
+    if (!doc.isClosed) return
     const r = this.get(doc.uri)
     if (!r) return
     clearTimeout(r.timer)

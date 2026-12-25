@@ -1,5 +1,4 @@
 const assert = require('node:assert/strict')
-const { setTimeout: delay } = require('node:timers/promises')
 
 exports.checkReader = async function (bytes) {
   const { makeReader } = require('./reading/reader')
@@ -474,47 +473,7 @@ exports.checkRename = async function () {
 }
 
 exports.run = async function () {
-  const vscode = require('vscode')
   const wasm = require('node:path').join(__dirname, 'dist/reader/app.wasm')
   await exports.checkReader(await require('node:fs/promises').readFile(wasm))
-  const doc = await vscode.workspace.openTextDocument({
-    language: 'qq',
-    content: '/// Add one.\ninc(x uint) uint: x + 1\nmain(): puts("hello")\n'
-  })
-  await vscode.window.showTextDocument(doc)
-  await vscode.extensions.getExtension('a1eksis.qq').activate()
-  const diagnostics = () => vscode.languages.getDiagnostics(doc.uri)
-  for (let i = 0; i < 100 && !diagnostics().length; ++i) await delay(50)
-  assert.equal(diagnostics()[0]?.code, 'E105')
-  const command = (name, ...args) => vscode.commands.executeCommand(name, doc.uri, ...args)
-  const fixes = await command('vscode.executeCodeActionProvider', diagnostics()[0].range, 'quickfix')
-  const fix = fixes.find(f => f.edit)
-  assert.ok(fix && await vscode.workspace.applyEdit(fix.edit))
-  for (let i = 0; i < 100 && diagnostics().length; ++i) await delay(50)
-  assert.deepEqual(diagnostics(), [])
-  assert.match(doc.getText(), /main\(\) uses io/)
-  const hovers = await command('vscode.executeHoverProvider', new vscode.Position(1, 1))
-  assert.ok(hovers.some(h => h.contents.some(c => c.value?.includes('Add one.'))))
-  await vscode.commands.executeCommand('editor.action.formatDocument')
-  assert.match(doc.getText(), /uint: x\+1/)
-  await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
-  await exports.checkRename()
-
-  const uri = vscode.Uri.joinPath(vscode.Uri.file(__dirname), '../../examples/latency/main.qq')
-  const source = await vscode.workspace.openTextDocument(uri)
-  await vscode.window.showTextDocument(source)
-  const config = vscode.workspace.getConfiguration('qq')
-  const previous = config.inspect('readingStyle').globalValue
-  try {
-    await vscode.commands.executeCommand('qq.readAs', 1)
-    const view = vscode.window.activeTextEditor.document
-    assert.equal(view.uri.scheme, 'qq-read')
-    assert.ok(view.uri.path.endsWith('/main.qq.py'))
-    const at = view.positionAt(view.getText().indexOf('summarize('))
-    const hits = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', view.uri, at)
-    assert.ok(hits.some(hit => hit.uri.path.endsWith('/latency/report.qq')))
-    assert.ok(!source.isDirty)
-  } finally {
-    await config.update('readingStyle', previous, vscode.ConfigurationTarget.Global)
-  }
+  await require('./reading/editor.test')(exports.checkRename)
 }

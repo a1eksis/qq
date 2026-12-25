@@ -1,0 +1,132 @@
+/// Root-scoped diagnostics and checked whitespace edits.
+import ast.*; import cli_aux.*; import pool.*
+
+const USAGE="usage: qq lint [--fix] [--json] [files...]"
+
+_dead(sm *tys.Sema,roots const *map.StrMap) uses alloc mem:
+ ctx=sm.ctx
+ // A dependency's main does not make a library into a program.
+ use entries=vec.new<uint>()
+ if sm.main_fn!=NO:
+  for fid,f in sm.fns:
+   if f.name=="main" && f.recv==NO && !f.is_test && f.file<ctx.files.len && roots.has(ctx.files[f.file].path): entries.push(fid)
+ // A library can reference a private helper only through an exported template.
+ if entries.len==0:
+  use keys=pool_new()
+  lib=safety_templates.library(sm,&keys,roots)
+  entries.extend_slice(lib.fids[..])
+ entry=entries.pop() ?? NO
+ use live=reach.compute(sm,entry,false,&entries,include_tests=true)
+ for fid..sm.fns.len:
+  if sm.fns[fid].decl==0 || !reach.is_dead_user(sm,&live,fid): continue
+  f=sm.fns[fid]
+  if f.file>=ctx.files.len || !roots.has(ctx.files[f.file].path): continue
+  name=safety_util.fn_disp(sm,f)
+  msg=join3(&ctx.sp,"function '",name,"' is unreachable from entry points and tests")
+  ctx.warnings.push(Diag{code="L001" file=f.file line=f.line col=f.col =msg})
+
+_layout(ctx *Ctx,fi uint,fix bool,edits *Vec<load.Edit>) uint uses alloc mem io:
+ raw=ctx.files[fi].src
+ if raw.len==0: return 0
+ start=ctx.warnings.len
+ use lines=sigs.build_lines(raw)
+ use tokens=vec.new<tok.Tok>()
+ ti=0
+ for i..lines.nlines:
+  line=sigs.get_line(raw,&lines,i+1)
+  keep=str.trim_right(line).len
+  if keep==line.len: continue
+  at=lines.offs[i]+keep
+  // Raw strings and interpolations can span physical lines. Use source byte spans.
+  if tokens.len==0:
+   use ind=vec.new<uint>()
+   lex.Lexer{=ctx file=fi out=&tokens indents=&ind}.scan()
+  while ti<tokens.len && tokens[ti].start+tokens[ti].len<=at: ti++
+  if ti<tokens.len && tokens[ti].start<=at && (tokens[ti].kind in tok.TK_STR,tok.TK_FSTR): continue
+  ctx.warnings.push(Diag{code="L002" file=fi line=i+1 col=keep+1 msg="trailing whitespace" fix_at=at suggest_end=lines.offs[i]+line.len})
+ if raw[raw.len-1]!='\n':
+  crlf=lines.offs.len>1 && lines.offs[1]>=2 && raw[lines.offs[1]-2]=='\r'
+  col=raw.len-lines.offs[lines.nlines-1]+1
+  ctx.warnings.push(Diag{code="L003" file=fi line=lines.nlines =col msg="missing final newline" fix_at=raw.len suggest_end=raw.len fix_arg=if crlf: "\r\n" else: "\n"})
+ count=ctx.warnings.len-start
+ if fix && count>0:
+  out=str.buf_with_cap(raw.len+2)
+  pos=0
+  for i in start..ctx.warnings.len:
+   d=&ctx.warnings[i]
+   out.push(raw[pos..d.fix_at]); out.push(d.fix_arg); pos=d.suggest_end
+  out.push(raw[pos..])
+  edits.push(load.Edit{str.buf_from(ctx.files[fi].path) str.buf_from(raw) out})
+ count
+
+_check(ctx *Ctx,files *Vec<str>,edits *Vec<load.Edit>,fix bool) uint uses alloc mem io:
+ if !load.load_edits(ctx,files,edits[..]): return 0
+ use sp=pool_new()
+ use roots=source_path.roots(&sp,files)
+ sm=chk.check_ex(ctx,true,false,false,0)
+ n=0
+ for i..ctx.warnings.len:
+  d=ctx.warnings[i]
+  if d.file<ctx.files.len && roots.has(ctx.files[d.file].path) { ctx.warnings[n]=d; n++ }
+ ctx.warnings.truncate(n)
+ if ctx.errs==0: _dead(&sm,&roots)
+ drop_val(&sm)
+ if ctx.errs>0: return 0
+ count=0
+ for fi..ctx.files.len:
+  if roots.has(ctx.files[fi].path): count+=_layout(ctx,fi,fix,edits)
+ count
+
+_write_error(ctx *Ctx,path,msg str) uses alloc mem io:
+ for fi..ctx.files.len:
+  if ctx.files[fi].path==path { err_code(ctx,"E001",fi,1,1,msg); return }
+ err_code(ctx,"E001",NO,1,1,msg)
+
+_report(ctx *Ctx,as_json bool,fixed,changed uint,literal const *map.StrMap) int uses alloc mem io:
+ failed=ctx.errs>0 || ctx.warnings.len>0
+ if as_json:
+  use out=str.buf_new()
+  out.push(if failed: "{\"ok\":false" else: "{\"ok\":true")
+  autofix.diagnostics_json(ctx,ctx.errs>0,&out,literal=literal)
+  if fixed>0 { out.push(",\"fixed\":"); out.push_u64(fixed) }
+  out.push_byte('}'); io.println(out.as_str())
+ else: autofix.render_check(ctx,true,false,failed,fixed,changed,false,"","")
+ if failed: 1 else: 0
+
+run(st,n uint) int uses alloc mem io:
+ use files=vec.new<str>(); use given=vec.new<str>(); use sp=pool_new()
+ fix=false; as_json=false
+ for i in st..n:
+  a=os.argv(i)
+  if a=="--json": as_json=true
+  elif a=="--fix": fix=true
+  elif str.starts_with(a,"-"): return check_usage(st,n,join2(&sp,"qq lint: unknown flag ",a))
+  else { files.push(a); given.push(a) }
+ // A write must target a literal path. Shorthand SDK lookup is read-only.
+ if files.len==0 || !fix:
+  msg=resolve_inputs(&sp,&files)
+  if msg.len>0: return check_usage(st,n,msg)
+ if fix:
+  win=source_path.windows(&files)
+  for f in files:
+   path=source_path.input(&sp,f,win)
+   if path==f: continue
+   real=pkg_cache.canon(&sp,f)
+   if fs.path_kind(f)!=fs.PK_FILE || real.len==0 || real!=pkg_cache.canon(&sp,path):
+    return check_usage(st,n,join2(&sp,"qq lint: cannot resolve literal file ",f))
+ use edits=vec.new<load.Edit>()
+ fixed=0
+ while true:
+  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
+  ctx.quiet=true
+  count=_check(&ctx,&files,&edits,fix && fixed==0)
+  if ctx.errs==0 && edits.len>0:
+   if fixed==0 { fixed=count; continue }
+   if count>0: err_code(&ctx,"E001",NO,1,1,"lint fix did not converge")
+   else:
+    use res=autofix.publish_result(edits[..])
+    if res.failed<edits.len:
+     _write_error(&ctx,edits[res.failed].path.as_str(),"lint fix aborted: source changed or output failed")
+     for i in res.rollback_failed: _write_error(&ctx,edits[i].path.as_str(),"lint fix rollback failed")
+  use literal=source_path.literals(&sp,&ctx,&given,&files)
+  return _report(&ctx,as_json,if ctx.errs==0: fixed else: 0,edits.len,&literal)

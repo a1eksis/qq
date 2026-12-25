@@ -24,7 +24,8 @@ import std/tls_net
 main() int uses io alloc net:
  host=os.argv(1); port=str.parse_u64(os.argv(2))?
  reject=os.argv(4)=="reject"
- stream=tls_net.dial_webpki_timeout(host,port,os.argv(3),5000) !badcert { if reject: return 0; return 2 }
+ ip=if host=="localhost"||host=="127.0.0.1": "" else: "127.0.0.1"
+ stream=tls_net.dial_webpki_timeout(host,port,os.argv(3),5000,ip) !badcert { if reject: return 0; return 2 }
  if reject: return 3
  hdr="Authorization: Example local\r\nContent-Type: text/plain"
  post=http.send_tls_timeout(&stream,"POST",host,port,"/upload",hdr,"hello",64,5000,false,none,true)?
@@ -157,7 +158,7 @@ def certificates():
         keypair(name, curve)
         sign(name, None, ca, "sha256")
     keypair("rsa-leaf")
-    sign("rsa-leaf", "rsa", ee + "subjectAltName=DNS:localhost,IP:" + IP, "sha256", pss=True)
+    sign("rsa-leaf", "rsa", ee + "subjectAltName=DNS:localhost,DNS:service.example.test,IP:" + IP, "sha256", pss=True)
     keypair("ec-leaf", "prime256v1")
     sign("ec-leaf", "p256", ee + "subjectAltName=DNS:localhost", "sha256")
     keypair("p384-leaf", "secp384r1")
@@ -197,7 +198,8 @@ main() int uses io alloc net:
  for i..5:
   ep=os.argv(i+2)
   address=f"{ep}/upload"
-  use post=c.request("POST",address,"Authorization: Example local","hello",64,5000)?
+  ip=if i==2: "127.0.0.1" else: ""
+  use post=c.request("POST",address,"Authorization: Example local","hello",64,5000,ip)?
   if post.status!=201||post.body()!="created": return 3
   invalid=false
   _=c.request("POST",address,"Content-Length: 7","hello",64,5000) !badhttp: invalid=true
@@ -205,7 +207,8 @@ main() int uses io alloc net:
  for i..4:
   ep=os.argv(6-i)
   address=f"{ep}?x=1#local"
-  use get=c.request("GET",address,"X-Check: ok","",64,5000)?
+  ip=if i==2: "127.0.0.1" else: ""
+  use get=c.request("GET",address,"X-Check: ok","",64,5000,ip)?
   if get.status!=200||get.body()!="verified"||c.idle()!=3-i: return 5
  // The peer reads the entire POST but closes halfway through the response.
  first=os.argv(2)
@@ -225,15 +228,16 @@ def pooled(binary, tmp):
     context.load_cert_chain(tmp / "rsa-leaf.pem", tmp / "rsa-leaf.key")
     with ExitStack() as stack:
         listeners = []
-        for _ in range(4):
+        for _ in range(3):
             listener = stack.enter_context(socket.socket())
             listener.bind((IP, 0))
             listener.listen(2)
             listener.settimeout(7)
             listeners.append(listener)
-        # Two hosts on one port, plus three more ports on the same host.
+        # Two hosts on one port, two routes to localhost and two more ports on the same IP.
         listeners.insert(1, listeners[0])
-        hosts = [IP, "localhost", IP, IP, IP]
+        listeners.insert(1, listeners[0])
+        hosts = [IP, "localhost", "localhost", IP, IP]
         urls = [f"https://{h}:{s.getsockname()[1]}" for h, s in zip(hosts, listeners)]
 
         def accept(listener):
@@ -273,7 +277,7 @@ def pooled(binary, tmp):
     print("HTTPS origin isolation, eviction, reuse, response framing and no retry passed", flush=True)
 
 
-def one_exchange(peer, verb, route):
+def one_exchange(peer, verb, route, authority=None):
     status, answer = (b"201 Created", b"created") if verb == b"POST" else (b"200 OK", b"verified")
     with peer.makefile("rb") as src:
         if src.readline(512).split() != [verb, route, b"HTTP/1.1"]:
@@ -282,6 +286,8 @@ def one_exchange(peer, verb, route):
         while (line := src.readline(4096)) != b"\r\n":
             name, value = line.split(b":", 1)
             headers[name.lower()] = value.strip()
+        if authority and headers.get(b"host") != authority:
+            raise AssertionError("connection address replaced the HTTP Host field")
         if verb == b"POST":
             if headers.get(b"connection", b"").lower() != b"keep-alive":
                 raise AssertionError("missing keep-alive")
@@ -325,8 +331,9 @@ def serve(binary, suite, leaf, ca, host, expected):
                     with peer:
                         if expected == "reject" or peer.cipher()[0] != suite:
                             raise AssertionError(f"unexpected TLS handshake with {peer.cipher()[0]}")
-                        one_exchange(peer, b"POST", b"/upload")
-                        one_exchange(peer, b"GET", b"/status")
+                        authority = f"{host}:{port}".encode()
+                        one_exchange(peer, b"POST", b"/upload", authority)
+                        one_exchange(peer, b"GET", b"/status", authority)
             if names != [None if host == IP else host] or child.wait(timeout=8):
                 raise AssertionError(f"unexpected SNI {names!r} or client status {child.returncode}")
         finally:
@@ -371,6 +378,8 @@ def main():
             (CHACHA, "sha512", "rsa.pem", IP, "accept"),
             (AES128, "rsa-leaf", "rsa.pem", IP, "accept"),
             (AES256, "rsa-leaf", "indexed", IP, "accept"),
+            (AES128, "rsa-leaf", "rsa.pem", "service.example.test", "accept"),
+            (AES128, "rsa-leaf", "rsa.pem", "other.example.test", "reject"),
             (CHACHA, "ec-leaf", "p256.pem", "localhost", "accept"),
             (AES256, "chain", "p384.pem", IP, "accept"),
             (AES128, "rsa-leaf", "p256.pem", IP, "reject"),

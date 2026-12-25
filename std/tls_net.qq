@@ -334,16 +334,9 @@ _dial_group_deadline(host str,port uint,server_pk,sni str,group half,dl uint) Tl
  auth=_ClientAuth{=mode pinned=server_pk host="" bundle="" now=0 system_store=false}
  _client_finish_deadline(conn,&hs,auth,dl)?
 
-_dial_webpki_deadline(host str,port uint,bundle str,group half,dl uint) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
- rm=net.deadline_remaining(dl); rm>0 else net
- sni=if _tls_x509.is_ip_host(host): "" else: host
- conn=net.connect_timeout(host,port,rm)?; hs=_client_start_deadline(&conn,sni,group,dl)?
- now_ms=time.unix_ms() !badtime { fail badcert }
- auth=_ClientAuth{mode=_AUTH_WEBPKI pinned="" =host =bundle now=(now_ms/1000) as int system_store=false}
- _client_finish_deadline(conn,&hs,auth,dl)?
-
 /// Connects with WebPKI authentication under one absolute network deadline. macOS SecTrust may outlast it if the OS policy service stalls.
-pkg dial_webpki_deadline(host str,port uint,bundle_path str,deadline_ns uint) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
+pkg dial_webpki_deadline(host str,port uint,bundle_path str,deadline_ns uint,connect_ip str="") TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
+ if connect_ip.len>0&&!_tls_x509.is_ip_host(connect_ip): fail net
  bundle str.Buf; system_store=false
  if bundle_path.len>0:
   bundle=_tls_trust.read_bundle(bundle_path) !open { fail badcert } !read { fail badcert } !limit { fail badcert }
@@ -353,19 +346,21 @@ pkg dial_webpki_deadline(host str,port uint,bundle_path str,deadline_ns uint) Tl
   if loaded=_tls_trust.system_bundle(): bundle=loaded
   else: fail badcert
  rm=net.deadline_remaining(deadline_ns); rm>0 else fail net
- conn=net.connect_timeout(host,port,rm)?
+ conn=net.connect_timeout(if connect_ip.len>0: connect_ip else: host,port,rm)?
  hs=_client_start_deadline(&conn,if _tls_x509.is_ip_host(host): "" else: host,tls13.GROUP_X25519,deadline_ns)?
  now_ms=time.unix_ms() !badtime { fail badcert }
  auth=_ClientAuth{mode=_AUTH_WEBPKI pinned="" =host =bundle now=(now_ms/1000) as int =system_store}
  _client_finish_deadline(conn,&hs,auth,deadline_ns)?
 
 /// Connects with TLS 1.3 WebPKI validation using system trust, a PEM CA bundle or an OpenSSL hash directory.
-dial_webpki(host str,port uint,bundle_path str="") TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
- dial_webpki_deadline(host,port,bundle_path,net.deadline_after(DEFAULT_HANDSHAKE_TIMEOUT_MS)?)?
+/// Use `connect_ip` for a pre-resolved address. SNI and certificate checks always use `host`.
+dial_webpki(host str,port uint,bundle_path str="",connect_ip str="") TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
+ dial_webpki_deadline(host,port,bundle_path,net.deadline_after(DEFAULT_HANDSHAKE_TIMEOUT_MS)?,connect_ip)?
 
 /// Connects with TLS 1.3 WebPKI validation and a caller-selected total deadline.
-dial_webpki_timeout(host str,port uint,bundle_path str,timeout_ms int) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
- dial_webpki_deadline(host,port,bundle_path,net.deadline_after(timeout_ms)?)?
+/// The optional numeric `connect_ip` changes only the TCP destination.
+dial_webpki_timeout(host str,port uint,bundle_path str,timeout_ms int,connect_ip str="") TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc:
+ dial_webpki_deadline(host,port,bundle_path,net.deadline_after(timeout_ms)?,connect_ip)?
 /// Connects and completes TLS within the default 10-second total connect-and-handshake deadline.
 dial_group(host str,port uint,server_pk,sni str,group half) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand uses net io alloc: _dial_group_deadline(host,port,server_pk,sni,group,net.deadline_after(DEFAULT_HANDSHAKE_TIMEOUT_MS)?)?
 /// Connects and completes TLS within one total connect-and-handshake deadline.

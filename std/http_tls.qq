@@ -13,15 +13,15 @@ const _CAP = 4
 const _IDLE_NS = 30_000_000_000
 
 struct _Link:
- host str.Buf
+ host,ip str.Buf
  port, used uint
  stream tls_net.TlsStream
 
 _Link.close() uses io alloc:
- stream.close(); host.close()
+ stream.close(); host.close(); ip.close()
 
 _Link.shutdown(deadline uint) uses io alloc net:
- stream.shutdown_deadline(deadline); host.close()
+ stream.shutdown_deadline(deadline); host.close(); ip.close()
 
 /// An HTTPS client owns up to four idle connections and one CA path. Use one client per trust policy.
 struct Client:
@@ -46,26 +46,27 @@ Client._remove(i uint) uses io alloc:
  link=_pool.swap_remove(i)
  link.close()
 
-Client._connect(host str,port,deadline uint) uint!TlsDialErr uses io net alloc:
+Client._connect(host,connect_ip str,port,deadline uint) uint!TlsDialErr uses io net alloc:
  now=clock_ns(); oldest=0; i=0
  while i<_pool.len:
   if now-_pool[i].used>=_IDLE_NS { _remove(i); continue }
-  if _pool[i].port==port&&str.eq_ignore_ascii(_pool[i].host.as_str(),host):
+  if _pool[i].port==port&&_pool[i].ip.as_str()==connect_ip&&str.eq_ignore_ascii(_pool[i].host.as_str(),host):
    if _pool[i].stream.idle(): return i
    _remove(i); continue
   if _pool[i].used<_pool[oldest].used: oldest=i
   i++
- stream=tls_net.dial_webpki_deadline(host,port,_ca.as_str(),deadline)?
- entry=_Link{host=str.buf_from(host) =port =stream}
+ stream=tls_net.dial_webpki_deadline(host,port,_ca.as_str(),deadline,connect_ip)?
+ entry=_Link{host=str.buf_from(host) ip=str.buf_from(connect_ip) =port =stream}
  if _pool.len==_CAP { _pool.set(oldest,entry); return oldest }
  _pool.push(entry)
  _pool.len-1
 
 /// Sends one request. The URL supplies the Host field and HTTPS origin. Redirects and retries are left to the caller.
 /// One network deadline covers the exchange. Synchronous DNS and macOS trust evaluation can take longer.
-/// Reuses a connection for the same host and port for up to 30 idle seconds. The least recently used entry is evicted first.
+/// Set `connect_ip` to dial a numeric address while authenticating the host in `address`.
+/// Reuse requires the same host, port and optional IP for up to 30 idle seconds. The least recently used entry is evicted first.
 Client.request(method,address str,headers str="",body str="",max_body uint=4_194_304,
- timeout_ms int=http.DEFAULT_TLS_REQUEST_TIMEOUT_MS) http.Resp!badurl|TlsDialErr uses io net alloc:
+ timeout_ms int=http.DEFAULT_TLS_REQUEST_TIMEOUT_MS,connect_ip str="") http.Resp!badurl|TlsDialErr uses io net alloc:
  if _closed: fail closed
  deadline=net.deadline_after(timeout_ms)?
  u,raw=url.parse_target(address)?
@@ -77,7 +78,7 @@ Client.request(method,address str,headers str="",body str="",max_body uint=4_194
   path.push("/"); path.push(raw); raw=path.as_str()
  req=http_frame.build_req(method,u.host,u.port,raw,headers,body,false,443,true)?
  if net.deadline_remaining(deadline)==0: fail net
- i=_connect(u.host,u.port,deadline)?
+ i=_connect(u.host,connect_ip,u.port,deadline)?
  failed=true
  defer: if failed: _remove(i)
  resp=http.send_tls_raw_deadline(&_pool[i].stream,req.as_str(),method,max_body,deadline,deadline)?
@@ -92,4 +93,10 @@ test "invalid HTTPS fields are rejected before loading a CA or connecting":
  use c=client("/dev/null")
  invalid=false
  _=c.request("GET","https://127.0.0.1/","Host: another.test") !badhttp: invalid=true
+ assert(invalid&&c.idle()==0)
+
+test "a connection address must be numeric before CA loading":
+ use c=client("/dev/null")
+ invalid=false
+ _=c.request("GET","https://service.example.test/",connect_ip="localhost") !net: invalid=true
  assert(invalid&&c.idle()==0)

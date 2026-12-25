@@ -100,10 +100,12 @@ _is_pure_leaf(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool:
  if k == EK_TRUST && ex.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[ex.a]]; return st.kind == SK_EXPR && _is_pure_leaf(sm, st.a, depth + 1, lim, nodes, allow_if) }
  k == EK_IF && allow_if && _is_pure_if_id(sm, ex.a, sm.einfo[id].ty, lim, nodes)
 
-_args_inline_ok(sm *Sema, fid, ival uint) bool:
- f = sm.fns[fid]
- if ival != f.par_n || drop_plan.fn_has_drops(sm, fid): return false
- true
+_forward_call_leaf(sm *Sema, fid, id, lim uint) bool:
+ ex = sm.ctx.exprs[id]; if ex.kind != EK_CALL: return false
+ ci = sm.einfo[ex.a]; if ci.rk != RK_FN && ci.rk != RK_METHOD: return false
+ f = sm.fns[ci.r1]; if f.recv != NO || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret != sm.fns[fid].ret || f.ret != sm.einfo[id].ty || ex.ival != f.par_n: return false
+ nodes = 0; for i..ex.ival { av = sm.ctx.cargs[ex.d + i].val; if !_is_pure_leaf(sm, av, 1, lim, &nodes, false): return false }; true
+_args_inline_ok(sm *Sema, fid, ival uint) bool: ival == sm.fns[fid].par_n && !drop_plan.fn_has_drops(sm, fid)
 
 can_inline_fn(g *XGen, fid uint, is_m, allow_if bool) bool uses mem: can_inline_fn_at(g, fid, is_m, allow_if, g.loops.len > 0)
 
@@ -124,9 +126,9 @@ can_inline_fn_at(g *XGen, fid uint, is_m, allow_if, in_loop bool) bool uses mem:
   if be == NO:
    if !allow_if || !is_scalar(sm, f.ret): return false
    iid = _unwrap_tail_if(sm, sid0); nodes = 0; return iid != NO && _is_pure_if_id(sm, iid, f.ret, 22, &nodes)
-  bee = sm.ctx.exprs[be]; nodes = 0
+  bee = sm.ctx.exprs[be]; nodes = 0; lim = if bee.kind == EK_BINARY && bee.a == BO_OR: 72 elif !in_loop: 18 else: 28
   if bee.kind == EK_BINARY && bee.a == BO_OR && bk_util.or_load(sm, bee.b, bee.c, f.ret, &g.elid, g.unchecked).width != 0: return true
-  return _is_pure_leaf(sm, be, 0, if bee.kind == EK_BINARY && bee.a == BO_OR: 72 elif !in_loop: 18 else: 28, &nodes, allow_if)
+  return _is_pure_leaf(sm, be, 0, lim, &nodes, allow_if) || (g.release && _forward_call_leaf(sm, fid, be, lim))
  lim = if !in_loop: 20 elif f.body_n <= 2: 28 else: 48; nodes = 0; nl = f.par_n
  for k..(f.body_n - 1):
   sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]

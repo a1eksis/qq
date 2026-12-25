@@ -394,8 +394,9 @@ struct PoolState:
 pkg PoolState.wake_waiters() uses sync:
  if waiters.load()>0: wake_all()
 
+/// The thread ABI carries the live pool address in its raw integer argument.
 _pool_worker(raw uint) uses mem sync:
- p=raw as *PoolState
+ p=trust { raw as *PoolState }
  while p.jobs.recv() as j:
   j.f(j.arg)
   if p.pending.sub(1)==1: p.wake_waiters()
@@ -483,7 +484,7 @@ par_for(p *Pool,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
  if n>0: sync_pool.run(p.state,n,f,ctx)
 
 struct _DropProbe: count uint
-_DropProbe.close() uses mem: (count as *uint)[0]+=1
+_DropProbe.close() uses mem: trust { (count as *uint)[0]+=1 }
 test "sync Chan closes rejected and unread values once":
  n=0; p=(&n) as uint; q=chan<_DropProbe>(2)
  assert(q.send(_DropProbe{count=p})&&q.try_send(_DropProbe{count=p})&&n==0&&!q.try_send(_DropProbe{count=p})&&n==1)

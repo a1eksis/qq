@@ -162,9 +162,9 @@ Semaphore.guard() SemGuard uses sync { acquire(); SemGuard{sem=self} }
 /// Frees the semaphore's synchronization objects after all users have finished.
 Semaphore.close() uses alloc sync { cv.close(); mu.close() }
 
-struct WaitGroup: mu Mutex, cv Cond, count,waiters uint, ops Atomic
+struct WaitGroup: mu Mutex, cv Cond, count,waiters uint, ops,closing Atomic
 /// Creates a wait group with no outstanding work.
-waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond() ops=atomic(0)}
+waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond() ops=atomic(0) closing=atomic(0)}
 /// Adds `n` to the outstanding count and traps on overflow.
 WaitGroup.add(n uint) uses sync:
  if !_gate_enter(&ops): return
@@ -187,16 +187,17 @@ WaitGroup.wait() uses sync:
  _gate_leave_locked(&ops,&cv); mu.unlock()
 /// Waits for outstanding work and active callers to finish, then releases resources.
 WaitGroup.close() uses alloc sync:
- if !mu._live(): return
+ if closing.cas(0,1)!=0 { while closing.load()!=2: _=0; return }
+ if !mu._live() { closing.store(2); return }
  mu.lock()
  while count>0 { waiters++; while count>0: cv.wait(&mu); waiters-- }
  _gate_seal(&ops)
  while (ops.load()&(~_CLOSED_BIT))>0 { if count>0 { waiters++; while count>0: cv.wait(&mu); waiters-- } else: cv.wait(&mu) }
- mu.unlock(); cv.close(); mu.close()
+ mu.unlock(); cv.close(); mu.close(); closing.store(2)
 
-struct Barrier: mu Mutex, cv Cond, n,count,gen,waiters uint, ops Atomic
+struct Barrier: mu Mutex, cv Cond, n,count,gen,waiters uint, ops,closing Atomic
 /// Creates a reusable barrier for `n` participants. Zero counts as one.
-barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n) ops=atomic(0)}
+barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n) ops=atomic(0) closing=atomic(0)}
 /// Waits for all participants to arrive, then starts the next round.
 Barrier.wait() uses sync:
  if n<=1||!_gate_enter(&ops): return
@@ -208,11 +209,12 @@ Barrier.wait() uses sync:
  _gate_leave_locked(&ops,&cv); mu.unlock()
 /// Waits for active participants to leave before releasing the barrier's resources.
 Barrier.close() uses alloc sync:
- if !mu._live(): return
+ if closing.cas(0,1)!=0 { while closing.load()!=2: _=0; return }
+ if !mu._live() { closing.store(2); return }
  _gate_seal(&ops); mu.lock()
  if count>0 { count=0; gen++; cv.broadcast() }
  while (ops.load()&(~_CLOSED_BIT))>0: cv.wait(&mu)
- mu.unlock(); cv.close(); mu.close()
+ mu.unlock(); cv.close(); mu.close(); closing.store(2)
 
 struct Thread: h uint
 /// Low-level thread entry point with a raw integer argument. Prefer `par.go` or `par.go_void`.

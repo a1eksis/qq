@@ -1,0 +1,43 @@
+import std/sync
+
+struct _WaitClose: wg *sync.WaitGroup, ready *sync.Atomic, done *sync.Atomic
+_wait_close(raw uint) uses mem sync:
+ a=raw as *_WaitClose
+ _=a.ready.inc()
+ a.wg.close()
+ _=a.done.inc()
+
+struct _BarrierClose: bar *sync.Barrier, ready *sync.Atomic, done *sync.Atomic
+_barrier_close(raw uint) uses mem sync:
+ a=raw as *_BarrierClose
+ _=a.ready.inc()
+ a.bar.close()
+ _=a.done.inc()
+
+test "concurrent WaitGroup close has one teardown owner":
+ for _..64:
+  wg=sync.waitgroup(); ready=sync.atomic(0); done=sync.atomic(0)
+  a=_WaitClose{wg=&wg ready=&ready done=&done}
+  wg.mu.lock()
+  t0=sync.spawn(_wait_close,(&a) as uint)?
+  t1=sync.spawn(_wait_close,(&a) as uint)?
+  while ready.load()<2: _=0
+  for _..100_000: _=0
+  wg.mu.unlock()
+  _=t0.join(); _=t1.join()
+  assert(done.load()==2)
+  wg.close()
+
+test "concurrent Barrier close has one teardown owner":
+ for _..64:
+  bar=sync.barrier(1); ready=sync.atomic(0); done=sync.atomic(0)
+  a=_BarrierClose{bar=&bar ready=&ready done=&done}
+  bar.mu.lock()
+  t0=sync.spawn(_barrier_close,(&a) as uint)?
+  t1=sync.spawn(_barrier_close,(&a) as uint)?
+  while ready.load()<2: _=0
+  for _..100_000: _=0
+  bar.mu.unlock()
+  _=t0.join(); _=t1.join()
+  assert(done.load()==2)
+  bar.close()

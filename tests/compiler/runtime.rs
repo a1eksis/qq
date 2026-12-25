@@ -1,6 +1,32 @@
 use crate::common::{TempDir, compile_src, run_all_backends};
 use qq::backend::c11;
 use qq::interp;
+use std::process::Command;
+
+#[test]
+fn all_initialized_zero_sized_global_keeps_addressable_storage() {
+    let src = "\
+struct Z: pad byte[0]
+mut G Z = Z{}
+main() uint uses state:
+ p = &G
+ if (p as uint) != 0: 1 else: 0
+";
+    let dir = TempDir::new("global_zst");
+    dir.write("main.qq", src);
+    let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&dir.0)
+        .env("QQ_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"))
+        .args(["build", "-t", "c11", "-o", "main.c", "main.qq"])
+        .output().expect("run Stage 0 C11 build");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let c_src = std::fs::read_to_string(dir.0.join("main.c")).expect("read emitted C11");
+    assert!(c_src.contains("uint8_t qq_globals[16];"), "missing ZST backing storage");
+    let bin = dir.0.join("main");
+    c11::compile_c_to_bin(&c_src, &bin, "0").expect("compile emitted C11");
+    let run = Command::new(&bin).output().expect("run emitted C11");
+    assert_eq!(run.status.code(), Some(1), "{:?}", run);
+}
 
 #[test]
 fn test_driver_checks_exit_status() {

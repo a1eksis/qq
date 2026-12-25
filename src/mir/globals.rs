@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 impl MirProgram {
     pub(crate) fn compact_globals(&mut self, checked: &Checked, entry: FnId) {
-        if checked.globals.iter().all(|g| g.init.is_some()) { return; }
+        let all_init = checked.globals.iter().all(|g| g.init.is_some());
+        if all_init && self.globals_size != 0 { return; }
         // The initializer is a root. Its stores and every function it calls stay live.
         let live = reachable_fns(self, &[entry]);
         let mut offsets = HashMap::new();
@@ -19,6 +20,12 @@ impl MirProgram {
                     sites.push(off);
                 }
             }
+        }
+        // A reachable zero-sized global can sit at globals_size. Keep a base
+        // object for its address even when no global needs compaction.
+        if all_init {
+            if !sites.is_empty() { self.globals_size = 16; }
+            return;
         }
 
         // Global instructions name bases. Equal offsets can include zero-sized aliases.

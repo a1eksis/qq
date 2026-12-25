@@ -133,6 +133,47 @@ test "regex nullable-alternation priority matches leftmost-first semantics (#49)
  m8 = r1.find("ccc22") else trap(); assert(m8.start == 0 && m8.end == 3)
  m9 = r1.find("22") else trap(); assert(m9.start == 0 && m9.end == 0)
 
+test "regex paired-start masks agree with bitset search over short and long byte strings":
+ alphabet = "abcdeA\xff"
+ paired = regex.compile("ab|cd")?; assert(paired.tmask.len == 268)
+ optional = regex.compile("a?bc|de")?; assert(optional.tmask.len == 268)
+ folded = regex.compile("a(?i:b|c)")?; assert(folded.tmask.len == 268)
+ classes = regex.compile("[ab][cd]")?; assert(classes.tmask.len == 268)
+ triple = regex.compile("ab|cd|ef")?; assert(triple.tmask.len == 268)
+ class_hit=classes.find("aXxxxxxxxxxxxxxxxxbc") else trap(); assert(class_hit.start==18&&class_hit.end==20)
+ overlap=regex.compile("a?bc")?; assert(overlap.tmask.len==268)
+ overlap_hit=overlap.find("abXxxxxxxxxxxxxxxxxbc") else trap(); assert(overlap_hit.start==19&&overlap_hit.end==21)
+ fallback = regex.compile("a|bc")?; assert(fallback.tmask.len == 256)
+ empty = regex.compile("(|ab)")?; assert(empty.tmask.len == 256)
+ broad = regex.compile("a.*b")?; assert(broad.tmask.len == 256)
+ assert(optional.is_match("de")&&folded.is_match("aC")&&classes.is_match("ac"))
+ for pat in ["ab|cd", "ab|cd|ef", "a?bc|de", "a(?i:b|c)", "[ab][cd]", "a|bc", "(|ab)", "a.*b", "^ab", "\\bab", "\xffa|ab"]:
+  rx = regex.compile(pat)?
+  buf byte[3]
+  for width in 0..4:
+   total = 1
+   for _ in 0..width: total *= alphabet.len
+   for code in 0..total:
+    digits = code
+    for i in 0..width:
+     buf[i] = alphabet[digits % alphabet.len] as byte
+     digits /= alphabet.len
+    sample = buf[..width] as str
+    assert(rx.is_match(sample) == (rx.find(sample) != none))
+ assert(paired.is_match("xxxxxxxxaxaxaxaxaxaxcd")&&paired.find("xxxxxxxxaxaxaxaxaxaxcd")!=none)
+ assert(!paired.is_match("xxxxxxxxxxxxxxxxa")&&paired.find("xxxxxxxxxxxxxxxxa")==none)
+ assert(paired.is_match("xxxxxxxxxxxxxxxxaab")&&paired.find("xxxxxxxxxxxxxxxxaab")!=none)
+ offset=paired.find_from("xxxxxxxxxaxab",9) else trap(); assert(offset.start==11&&offset.end==13)
+ assert(paired.find_from("xxxxxxxxxxxxxxxxa",17)==none)
+ for pos in [7,8,15,16]:
+  lead=str.repeat("x",pos-2); tail=str.repeat("x",24)
+  miss=str.buf_from("aX"); miss.push(lead.as_str()); miss.push("aX"); miss.push(tail.as_str())
+  hit=str.buf_from("aX"); hit.push(lead.as_str()); hit.push("ab"); hit.push(tail.as_str())
+  assert(!paired.is_match(miss.as_str())&&paired.find(miss.as_str())==none)
+  found=paired.find(hit.as_str()) else trap(); assert(found.start==pos&&found.end==pos+2&&paired.is_match(hit.as_str()))
+ assert(folded.is_match("xxxxxxxxaxaxaxac")&&folded.find("xxxxxxxxaxaxaxac")!=none)
+ assert(triple.is_match("xxxxxxxxaxaxacaxef")&&triple.find("xxxxxxxxaxaxacaxef")!=none)
+
 test "html handles abrupt/--!> comments and raw-text elements without mutating Page (#52, #53)":
  for doc in ["<!--><a/>", "<!---><a/>", "<!--a--!><a/>", "<!--a---!><a/>", "<!----!><a/>", "<!----><a/>"]:
   pg = html.parse(doc); p = 0

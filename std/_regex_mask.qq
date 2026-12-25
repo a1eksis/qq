@@ -50,3 +50,25 @@ pkg build(tm []uint,os const []re.Op,cs const []uint,live uint,anchor *bool) uin
   for b..256: tm[b]|=wild
   tm[10]=nl
  live|wild
+
+// Builds compact second-byte masks when the first two bytes are mandatory.
+pkg pair_masks(tm const []uint,ep const []uint,fc const []byte,mbit uint,out []uint) bool:
+ if tm.len<256||ep.len<64||fc.len==0||fc.len>3||out.len<12||(ep[0]&mbit)!=0: return false
+ for i..12: out[i]=0
+ total=0
+ for i..fc.len:
+  hit=ep[0]&tm[fc[i] as uint]; next=0
+  while hit!=0:
+   q=ctz(hit)&63; next|=ep[(q+1)&63]; hit&=hit-1
+  if (next&mbit)!=0: return false
+  for b..256:
+   if (next&tm[b])!=0:
+    total++; if total>16: return false
+    out[i*4+(b>>6)]|=1<<(b&63)
+ total!=0
+
+pkg append_pair_masks(tm *vec.Vec<uint>,ep const []uint,fc const []byte,mbit uint) bool:
+ pair_mask uint[12]
+ if !pair_masks(tm.as_const_slice(),ep,fc,mbit,pair_mask[..]): return false
+ for i..12: tm.push(pair_mask[i])
+ true

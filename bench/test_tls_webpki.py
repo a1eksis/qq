@@ -48,6 +48,7 @@ import std/_tls_rsa
 import std/_tls_verify
 
 _signature(kind byte,spki,msg,sig str) bool:
+ if kind==9: return _tls_p384.verify_certificate_signature_sha256(msg,sig,spki)
  if kind==8: return _tls_verify.verify_certificate_verify_spki(spki,sig,msg)
  if kind==1: return _tls_rsa.verify_pss_sha256(spki,msg,sig)
  if kind==2: return _tls_rsa.verify_sha256_pkcs1(msg,sig,spki)
@@ -105,15 +106,17 @@ def vectors():
         wrong = sig[:-1] + bytes([sig[-1] ^ 1])
         return kind, (spki, msg, sig, wrong, b"", b"")
 
+    def framed(scheme, sig):
+        body = scheme.to_bytes(2, "big") + len(sig).to_bytes(2, "big") + sig
+        return b"\x0f" + len(body).to_bytes(3, "big") + body
+
     def certificate_verify(sk, scheme, digest, transcript):
         spki = sk.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         payload = b" " * 64 + b"TLS 1.3, server CertificateVerify\0" + transcript
 
         def frame(mgf, salt):
             pad = padding.PSS(mgf=padding.MGF1(mgf), salt_length=salt)
-            sig = sk.sign(payload, pad, digest)
-            body = scheme.to_bytes(2, "big") + len(sig).to_bytes(2, "big") + sig
-            return b"\x0f" + len(body).to_bytes(3, "big") + body
+            return framed(scheme, sk.sign(payload, pad, digest))
 
         n = digest.digest_size
         wrong = hashes.SHA384() if n == 32 else hashes.SHA256()
@@ -131,10 +134,22 @@ def vectors():
         yield signed(6, sk, rand(111), (padding.PKCS1v15(), hashes.SHA384()))
         yield signed(7, sk, rand(112), (padding.PKCS1v15(), hashes.SHA512()))
     for kind, curve, digest in [(3, ec.SECP256R1(), sha), (4, ec.SECP384R1(), hashes.SHA384()),
-                                (5, ec.SECP256R1(), hashes.SHA384())]:
+                                (5, ec.SECP256R1(), hashes.SHA384()), (9, ec.SECP384R1(), sha)]:
         sk = ec.generate_private_key(curve)
         for length in (0, 130, 146, 1024):
             yield signed(kind, sk, rand(length), (ec.ECDSA(digest),))
+        if kind in (3, 4):
+            # CertificateVerify binds each key to a curve and digest, unlike X.509.
+            scheme, other = (0x0403, 0x0503) if kind == 3 else (0x0503, 0x0403)
+            wrong = hashes.SHA384() if kind == 3 else sha
+            spki = sk.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            for width in (32, 48):
+                transcript = rand(width)
+                msg = b" " * 64 + b"TLS 1.3, server CertificateVerify\0" + transcript
+                sig = sk.sign(msg, ec.ECDSA(digest))
+                cross = sk.sign(msg, ec.ECDSA(wrong))
+                yield 8, (spki, transcript, framed(scheme, sig), framed(other, cross),
+                          framed(scheme, cross), framed(other, sig))
 
 
 def check_vectors(tmp, build):
@@ -190,6 +205,9 @@ def certificates():
     sign("rsa-leaf", "rsa", ee + "subjectAltName=DNS:localhost,DNS:service.example.test,IP:" + IP, "sha256", pss=True)
     keypair("ec-leaf", "prime256v1")
     sign("ec-leaf", "p256", ee + "subjectAltName=DNS:localhost", "sha256")
+    keypair("cross-curve", "prime256v1")
+    sign("cross-curve", "p384", ee + "subjectAltName=IP:" + IP, "sha256")
+    openssl("verify", "-purpose", "sslserver", "-CAfile", "p384.pem", "-verify_ip", IP, "cross-curve.pem")
     keypair("p384-leaf", "secp384r1")
     sign("p384-leaf", "p384", ee + "subjectAltName=IP:" + IP, "sha384")
     for digest in ("sha384", "sha512"):
@@ -409,6 +427,7 @@ def main():
             os.chdir(here)
         pooled(build("pooled", POOLED), tmp)
         for suite, leaf, ca, host, result in [
+            (AES256, "cross-curve", "p384.pem", IP, "accept"),
             (AES128, "current-leaf", "legacy.pem", IP, "accept"),
             (AES128, "zero-leaf", "legacy.pem", IP, "reject"),
             (AES128, "ec-leaf", "p256.pem", "localhost", "optional"),

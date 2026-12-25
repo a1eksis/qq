@@ -2,6 +2,7 @@
 
 import std/_tls_ec as ec
 import std/sha512
+import std/crypto
 
 const _P="\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff"
 const _P_R2="\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\xff\xff\xff\xfe\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\xff\xff\xff\xfe\x00\x00\x00\x01"
@@ -28,14 +29,23 @@ verify_digest(qx,qy,digest,r,s ec.U384) bool:
  field=_field(); order=_order()
  ec.verify(qx,qy,digest,r,s,&field,&order,_B,_GX,_GY)
 
-/// Verifies ECDSA-SHA384 using a secp384r1 SubjectPublicKeyInfo.
-verify_sha384(spki,message,sig str) bool:
- if key=_point(spki):
-  if rs=_signature(sig):
-   digest byte[48]; h=sha512.init384(); h.update_str(message); h.finish384(digest[..]) !badlen: return false
-   if z=from_be48(digest[..] as str): return verify_digest(key.0,key.1,z,rs.0,rs.1)
- false
+_verify(spki,message,sig str,sha384 bool) bool:
+ key=_point(spki) else return false
+ rs=_signature(sig) else return false
+ digest byte[48]
+ if sha384:
+  h=sha512.init384(); h.update_str(message); h.finish384(digest[..]) !badlen: return false
+ else:
+  // A shorter ECDSA digest represents the same unsigned integer with leading zeros.
+  h=crypto.sha256_init(); h.update_str(message); h.finish_into(digest[16..])
+ z=from_be48(digest[..] as str) else return false
+ verify_digest(key.0,key.1,z,rs.0,rs.1)
 
+/// TLS 1.3 pairs a P-384 CertificateVerify key with SHA-384.
+verify_sha384(spki,message,sig str) bool: _verify(spki,message,sig,true)
+
+/// An X.509 issuer can sign with either digest on P-384.
+verify_certificate_signature_sha256(tbs,sig,issuer_spki str) bool: _verify(issuer_spki,tbs,sig,false)
 verify_certificate_signature_sha384(tbs,sig,issuer_spki str) bool: verify_sha384(issuer_spki,tbs,sig)
 
 test "P-384 Montgomery arithmetic and curve generator":

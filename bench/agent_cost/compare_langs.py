@@ -113,6 +113,11 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def source_revision():
+    try: return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError): return None
+
+
 def split_qq_tests(src):
     """Separate benchmark fixtures from their top-level indented tests without reformatting."""
     out, tests = [], []
@@ -305,6 +310,7 @@ def run_suite(qq_bin, compile_runs, exec_runs, warmup):
         "platform": f"{platform.system()} {platform.machine()}",
         "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "qq": tool_version([str(qq_bin), "--version"]),
+        "qq_source_revision": source_revision(),
         "qq_sha256": file_sha256(qq_bin),
         "qq_build": "qq build --release",
         "clang": tool_version(["clang", "--version"]),
@@ -336,7 +342,7 @@ def render_markdown(report):
     tools = ", ".join(f"`{m[k]}`" for k in ("qq", "clang", "rustc", "go", "python3") if m[k])
     affinity = m.get("cpu_affinity")
     cpu_text = f" CPUs `{','.join(map(str, affinity))}`." if affinity else ""
-    lines.append(f"Measured on `{m['platform']}` with {tools}.{cpu_text} The qq compiler SHA-256 is `{m['qq_sha256']}`. Tokenizer `{m['tokenizer']}`. Each task uses {m['compile_runs']} compile samples and {m['exec_runs']} timed samples after a {m['warmup']}-run warm-up.")
+    lines.append(f"Measured on `{m['platform']}` with {tools}.{cpu_text} The qq source revision is `{m.get('qq_source_revision') or 'unavailable'}` and binary SHA-256 is `{m['qq_sha256']}`. Tokenizer `{m['tokenizer']}`. Each task uses {m['compile_runs']} compile samples and {m['exec_runs']} timed samples after a {m['warmup']}-run warm-up.")
     lines.append("")
     lines.append(f"Tables 1 and 2 count both full `.qq` files and code excluding top-level `test` blocks. The benchmark uses `{m['qq_build']}` and the default target and optimisation settings. On Linux x86-64 that selects `native` with Clang `-O3`. Each build writes a fresh binary. Compiler caches remain enabled where configured. The benchmark compares decoded stdout after trimming surrounding whitespace.")
     lines.append("")

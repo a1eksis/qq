@@ -15,7 +15,7 @@ timed_run = compare.timed_run
 
 
 def report(tokens=True, tools=()):
-    meta = dict(platform="Linux aarch64", qq="qq 1.2", qq_build="qq build --release", qq_sha256="abc123", clang=None, rustc=None, go=None, python3=None,
+    meta = dict(platform="Linux aarch64", qq="qq 1.2", qq_build="qq build --release", qq_source_revision="" + "a" * 40, qq_sha256="abc123", clang=None, rustc=None, go=None, python3=None,
                 tokenizer="js-tiktoken" if tokens else "unavailable", compile_runs=1, exec_runs=1, warmup=0)
     source = dict(chars=45, loc=3, o200k=13 if tokens else None, cl100k=14 if tokens else None)
     build = dict(source, compile_ms=9, run_ms=2, bin_bytes=256)
@@ -49,6 +49,8 @@ class ReportTests(unittest.TestCase):
 
     def test_default_release_build(self):
         def invoke(cmd, **kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 0, "a" * 40)
             if cmd[0] == "qq":
                 self.assertEqual(cmd[:3], ["qq", "build", "--release"])
                 self.assertEqual(len(cmd), 6)
@@ -61,7 +63,8 @@ class ReportTests(unittest.TestCase):
                 patch("shutil.which", return_value=None), patch("subprocess.run", side_effect=invoke) as runner:
             data = compare.run_suite("qq", compile_runs=1, exec_runs=1, warmup=0)
         self.assertTrue(data["tasks"])
-        self.assertEqual(runner.call_count, 2 * len(data["tasks"]))
+        self.assertEqual(data["meta"]["qq_source_revision"], "a" * 40)
+        self.assertEqual(runner.call_count, 2 * len(data["tasks"]) + 1)
         for task in data["tasks"]:
             self.assertEqual(list(task["langs"]), ["qq"])
 
@@ -84,7 +87,7 @@ class ReportTests(unittest.TestCase):
     def test_one_qq_build_configuration(self):
         text = render_markdown(report())
         self.assertEqual(text.count("`qq build --release`"), 5)
-        self.assertIn("The qq compiler SHA-256 is `abc123`", text)
+        self.assertIn("The qq source revision is `" + "a" * 40 + "` and binary SHA-256 is `abc123`", text)
         self.assertNotIn("qq aarch64", text)
         self.assertNotIn("qq native -O3", text)
         rows = text.splitlines()

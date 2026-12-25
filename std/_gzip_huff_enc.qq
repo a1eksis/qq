@@ -1,51 +1,41 @@
 /// Length-limited canonical Huffman codes for RFC 1951 encoding.
 
-import std/vec
+import std/sort
 
-const _NO = 65535
-const _MAX_NODES = 572
+const _SYM=511
 
-struct _Node:
- freq u32
- parent,sym half
-
-// Builds a canonical length-limited tree. Ties use symbol order for stable output.
+// The sorted leaves and the generated internal nodes form two ordered queues.
+// A key stores the frequency followed by the smallest symbol in the subtree.
 pkg build_codes(freq const []uint,lens []byte,max_bits uint) bool:
  if freq.len==0||freq.len>286||lens.len<freq.len||max_bits<1||max_bits>15: return false
- for i..freq.len: lens[i]=0
- use nodes=vec.with_cap<_Node>(_MAX_NODES); order uint[286]; counts uint[16]
- for i.._MAX_NODES: nodes.push(_Node{parent=_NO as half})
+ key uint[571]; parent half[571]; counts uint[16]
  leaves=0
  for s..freq.len:
+  lens[s]=0
   if freq[s]==0: continue
-  nodes[leaves].freq=freq[s] as u32; nodes[leaves].sym=s as half
-  j=leaves
-  while j>0:
-   p=order[j-1]
-   if freq[p]<freq[s]||(freq[p]==freq[s]&&p<s): break
-   order[j]=p; j--
-  order[j]=s; leaves++
- if leaves==0: return false
- if leaves==1: { lens[nodes[0].sym as uint]=1; return true }
- used=leaves; target=leaves*2-1
- while used<target:
-  a=_NO; b=_NO
-  for i..used:
-   if nodes[i].parent as uint!=_NO: continue
-   if a==_NO||nodes[i].freq<nodes[a].freq||(nodes[i].freq==nodes[a].freq&&nodes[i].sym<nodes[a].sym):
-    b=a; a=i
-   elif b==_NO||nodes[i].freq<nodes[b].freq||(nodes[i].freq==nodes[b].freq&&nodes[i].sym<nodes[b].sym):
-    b=i
-  if a==_NO||b==_NO: return false
-  nodes[a].parent=used as half; nodes[b].parent=used as half
-  nodes[used].freq=nodes[a].freq+nodes[b].freq
-  nodes[used].sym=if nodes[a].sym<nodes[b].sym: nodes[a].sym else: nodes[b].sym
-  used++
- limit=1<<max_bits; kraft=0
- for i..leaves:
-  depth=0; p=i
-  while nodes[p].parent as uint!=_NO: { depth++; p=nodes[p].parent as uint }
-  if depth>max_bits: depth=max_bits
+  if freq[s]>0xffffffff: return false
+  key[leaves]=(freq[s]<<9)|s; leaves++
+ if leaves==0||leaves>1<<max_bits: return false
+ if leaves==1: { lens[key[0]&_SYM]=1; return true }
+ sort.insertion(key[..leaves])
+ leaf=0; node=leaves; target=leaves*2-1
+ for used in leaves..target:
+  sum=0; sym=_SYM
+  for _..2:
+   i=0
+   if leaf<leaves&&(node==used||key[leaf]<key[node]) { i=leaf; leaf++ }
+   else { i=node; node++ }
+   parent[i]=used as half
+   sum+=key[i]&~_SYM; sym min=key[i]&_SYM
+  key[used]=sum|sym
+ // Each parent follows its children. Reuse the links for depths on the way back.
+ limit=1<<max_bits; kraft=0; i=target-1
+ while i>0:
+  i--
+  depth=(parent[parent[i] as uint] as uint)+1
+  parent[i]=depth as half
+  if i>=leaves: continue
+  depth min=max_bits
   counts[depth]++; kraft+=1<<(max_bits-depth)
  while kraft>limit:
   bits=max_bits-1
@@ -64,7 +54,7 @@ pkg build_codes(freq const []uint,lens []byte,max_bits uint) bool:
  while bits>0:
   for _..counts[bits]:
    if out_i>=leaves: return false
-   lens[order[out_i]]=bits as byte
+   lens[key[out_i]&_SYM]=bits as byte
    out_i++
   bits--
  out_i==leaves

@@ -1,6 +1,6 @@
 /// Read checks, slot propagation, return/escape checks, and temp-copy provenance for Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_alias.*
-import safety_flags; import safety_util; import std/vec
+import scfg_assign.*; import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -58,6 +58,20 @@ pkg carry_backing(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, src, dst 
   if d.target==src && key_root_only(d.place)==key_root_only(dst) && d.place!=dst && d.gen==0 && dep_physical(d) && (d.flags & 1)==0 && d.storage_place==0 && !_pointer_origin(sm,cfg,d.place,d.origin):
    st.deps[i].target=dst; st.deps[i].flags|=SC_FLAG_CARRIED
 
+// Only a single typed projection proves a local destination.
+pkg local_store(sm *Sema, cfg const *Scfg, old const *Vec<ScfgDep>, dst uint) bool:
+ if dst>=cfg.places.len: return false
+ p=cfg.places[dst]
+ if p.projection_n!=1 || !(p.root_kind in SC_ROOT_LOCAL,SC_ROOT_PARAM): return false
+ root=root_key(cfg,dst); pr=cfg.projections[p.projection_s]; oe=pr.origin_expr
+ if oe>=sm.ctx.exprs.len || !(sm.ctx.exprs[oe].kind in EK_DEREF,EK_FIELD): return false
+ base=sm.ctx.exprs[oe].a
+ if base>=sm.ctx.exprs.len || sm.ctx.exprs[base].kind!=EK_IDENT || base>=sm.einfo.len || sm.einfo[base].ty>=sm.tys.len || expr_place_key(sm,cfg.fn_id,base)!=root: return false
+ match sm.tys[sm.einfo[base].ty].kind:
+  K_PTR: local_address(old,root)!=NO
+  K_STRUCT: pr.kind==SC_PROJ_FIELD && (p.root_kind==SC_ROOT_LOCAL || p.root!=0)
+  _: false
+
 pkg check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if !emit || pid==NO || pid>=cfg.places.len || st.trust_depth>0: return
  k=place_key(cfg, pid); rk=root_key(cfg, pid)
@@ -66,6 +80,10 @@ pkg check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp Scfg
  mi=st.find_moved(k); if mi==NO && rk!=k: mi=st.find_moved(rk)
  if mi!=NO { emit_diag(out, SC_DIAG_MOVED as byte, cfg.fn_id, rk, sp, ScfgSpan{}, st.moved[mi].span); return }
  check_loans(cfg, st, k, sp, out)
+ p=cfg.places[pid]
+ if p.projection_n==1 && cfg.projections[p.projection_s].kind==SC_PROJ_DEREF:
+  slot=local_address(&st.deps,rk)
+  if slot!=NO: check_loans(cfg,st,slot,sp,out)
 
 pkg check_loans(cfg const *Scfg, st const *ScfgState, k uint, sp ScfgSpan, out *Vec<ScfgDiag>) uses alloc:
  rk=key_root_only(k); has_exact=false
@@ -83,7 +101,17 @@ pkg check_loans(cfg const *Scfg, st const *ScfgState, k uint, sp ScfgSpan, out *
     dkind=if key_root_kind(tk)==SC_ROOT_TEMP: SC_DIAG_ESCAPE as byte else: SC_DIAG_VIEW_CLOSED as byte
     emit_diag(out, dkind, cfg.fn_id, d.place, sp, d.origin, st.closed[tci].span); return
    tmi=st.find_moved(tk); if tmi==NO && trk!=tk: tmi=st.find_moved(trk)
-   if tmi!=NO { emit_diag(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, st.moved[tmi].span); return }
+   if tmi!=NO:
+    moved=st.moved[tmi].span
+    // A projection of the same rejected owner read is not a separate view.
+    direct=false
+    if st.current_op>=2 && st.current_op<=cfg.ops.len:
+     a=cfg.ops[st.current_op-2]; b=cfg.ops[st.current_op-1]
+     direct=a.kind==SC_COPY && a.block==b.block && b.kind==SC_COPY && a.dst==b.src && place_key(cfg,a.dst)==d.place && (place_key(cfg,a.src)==tk || place_key(cfg,a.place)==tk)
+    if direct && key_root_kind(d.place)==SC_ROOT_TEMP && same_site(d.origin,sp) && out.len>0:
+     prev=out[out.len-1]
+     if prev.kind==SC_DIAG_MOVED && prev.place==trk && same_site(prev.primary,sp) && same_site(prev.invalidation,moved): continue
+    emit_diag(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, moved); return
   if d.gen!=0:
    inv_sp=_invalidation_span(cfg, st, d, sp)
    emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
@@ -173,7 +201,7 @@ pkg transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, e
  collect_source_deps(&st.deps, sk, &sdeps)
  for i..sdeps.len:
   d=sdeps[i]
-  if _escapes(d,sk):
+  if _escapes(d,sk) || frame_array(sm,cfg,d):
    emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); return
   if _parameter_backing(sm,cfg.fn_id,d):
    emit_diag(out, SC_DIAG_VIEW_CLOSED as byte, cfg.fn_id, d.target, op.span, d.origin, op.span)
@@ -181,8 +209,9 @@ pkg transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, e
 pkg check_assign_escape(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  sk=place_key(cfg, op.src)
  if !emit || st.trust_depth>0 || sk==NO: return
- own=op.origin_expr<sm.einfo.len && _is_owning_expr(sm, op.origin_expr)
- if op.origin_expr<sm.einfo.len && !_is_view_expr(sm, op.origin_expr) && !own: return
+ view=op.kind==SC_ASSIGN && op.flags==SC_VIEW_STORE
+ own=!view && op.origin_expr<sm.einfo.len && _is_owning_expr(sm, op.origin_expr)
+ if !view && op.origin_expr<sm.einfo.len && !_is_view_expr(sm, op.origin_expr) && !own: return
  has_loc=false; loc_tgt=NO; loc_orig=op.span
  if key_is_local_or_temp(sk) && own && op.kind!=SC_MOVE:
   has_loc=true; loc_tgt=sk
@@ -190,10 +219,11 @@ pkg check_assign_escape(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgO
  collect_source_deps(&st.deps, sk, &sdeps)
  for i..sdeps.len:
   d=sdeps[i]
-  if _escapes(d,sk) { has_loc=true; loc_tgt=d.target; loc_orig=d.origin; break }
+  if _escapes(d,sk) || frame_array(sm,cfg,d) { has_loc=true; loc_tgt=d.target; loc_orig=d.origin; break }
  if !has_loc: return
  dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst)
  proj=op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0
+ if proj && local_store(sm,cfg,&st.deps,op.dst): return
  is_esc=key_root_kind(drk)==SC_ROOT_GLOBAL || (key_root_kind(drk)==SC_ROOT_PARAM && proj)
  if is_esc { emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, loc_tgt, op.span, loc_orig, op.span); return }
  if proj:
@@ -321,7 +351,11 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
    elif (method && owner && key_root_kind(sk)==SC_ROOT_TEMP) || (key_root_kind(sk)!=SC_ROOT_TEMP && !has_any_place_dep(st,dk)):
     _=st.add_dep(dk,sk,0,op.span,0)
    return
-  if pk0!=NO && pk0!=sk && has_any_place_dep(st, pk0) { st.copy_deps(dk, pk0); return }
+  // A rejected take can carry projected or whole-record loans.
+  take=op.flags==SC_TAKE_FIELD
+  if pk0!=NO && pk0!=sk && (take || has_any_place_dep(st,pk0)):
+   st.copy_deps(dk,pk0)
+   if !take || has_any_place_dep(st,dk): return
   fidx=oei.r2
   base_is_ptr=oex.a<sm.einfo.len && sm.einfo[oex.a].ty<sm.tys.len && sm.tys[sm.einfo[oex.a].ty].kind==K_PTR
   base_is_idx=oex.a<sm.ctx.exprs.len && sm.ctx.exprs[oex.a].kind==EK_INDEX
@@ -344,12 +378,12 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
     if backing && !checked { incoming=_incoming_parameter(sm,cfg,st,oex.a,base_pk); checked=true }
     if backing && incoming && _retained_target(sm,cfg,oex.a,op.origin_expr,d.target):
      d.place=dk; d.origin=op.span; tmp.push(d)
-    elif fk!=dk:
+    elif fk!=dk && !(take && fk==pk0):
      tmp.push(ScfgDep{place=dk target=fk gen=d.gen origin=op.span kind=0 flags=d.flags & 2})
    elif d.target!=dk:
     tmp.push(ScfgDep{place=dk target=d.target gen=d.gen origin=op.span kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail})
   st.clear_deps_of(dk)
-  if tmp.len==0 && pk0!=NO && _should_anchor_root(sm, op.origin_expr, pk0):
+  if !take && tmp.len==0 && pk0!=NO && _should_anchor_root(sm, op.origin_expr, pk0):
    _=st.add_dep(dk, pk0, 0, op.span, 0)
   elif tmp.len==0 && oei.ty<sm.tys.len && sm.tys[oei.ty].kind==K_PTR && _is_owning_expr(sm,oex.a):
    _anchor_owner(sm,cfg,st,oex.a,dk,sk,op.span)

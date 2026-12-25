@@ -1,0 +1,76 @@
+/// Rebase live loans at a closure literal onto the thunk's hidden parameters.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_capture; import std/vec
+
+struct _Seed: deps Vec<ScfgDep>, bindings Vec<ScfgBinding>
+_Seed.close() uses alloc { deps.close(); bindings.close() }
+pkg struct Inputs: rows Vec<_Seed>
+
+pkg inputs() Inputs uses alloc: Inputs{rows=vec.new<_Seed>()}
+pkg Inputs.close() uses alloc: rows.close()
+
+pkg Inputs.install(cfg *Scfg) uses alloc:
+ if cfg.fn_id<rows.len: cfg.inherited.extend_slice(rows[cfg.fn_id].bindings.as_slice())
+
+struct _Imported: source, identity uint
+
+// Keep unnamed owners shared by a pointer and a view distinct from the thunk's locals.
+_slot(index, count uint) uint:
+ if index<count: (SC_ROOT_PARAM<<56) | (SC_CAPTURE_BASE+index) else: (7<<56) | index
+
+_target(roots *Vec<uint>, count,key uint) uint uses alloc:
+ if key_root_kind(key)==SC_ROOT_GLOBAL: return key
+ root=key_root_only(key)
+ for i..roots.len { if (*roots)[i]==root: return _slot(i,count) | (key^root) }
+ roots.push(root)
+ _slot(roots.len-1,count) | (key^root)
+
+_import(cfg const *Scfg, seed *_Seed, roots *Vec<uint>, count, source uint, imported *Vec<_Imported>) uint uses alloc:
+ for entry in *imported { if entry.source==source: return entry.identity }
+ // A local identity refers to an operation index in the parent.
+ identity=(scfg_capture.INHERITED<<56) | seed.bindings.len
+ imported.push(_Imported{source identity})
+ i=0
+ while true:
+  cap=scfg_capture.binding(cfg,source,i)
+  if cap.origin_expr==NO || (i!=0 && seed.bindings[seed.bindings.len-1].origin_expr!=cap.origin_expr): break
+  cap.key=_target(roots,count,cap.key)
+  seed.bindings.push(cap); i++
+ identity
+
+pkg Inputs.collect(sm *Sema, cfg const *Scfg, st const *ScfgState, start uint) uses alloc:
+ if st.deps.len==0: return
+ first=cfg.ops[start]
+ if first.origin_expr>=sm.einfo.len: return
+ ei=sm.einfo[first.origin_expr]
+ if ei.rk!=RK_CLOSURE || ei.r1>=sm.fns.len || start+ei.r4>cfg.ops.len: return
+ count=ei.r4
+ use roots=vec.with_cap<uint>(count)
+ for i..count:
+  op=cfg.ops[start+i]
+  if op.kind!=SC_BORROW || op.subkind!=3 || op.origin_expr!=first.origin_expr: return
+  roots.push(root_key(cfg,op.place))
+ while rows.len<=ei.r1: rows.push(_Seed{deps=vec.new<ScfgDep>() bindings=vec.new<ScfgBinding>()})
+ use imported=vec.new<_Imported>()
+ head=0
+ while head<roots.len:
+  src=roots[head]; dst=_slot(head,count); head++
+  for d in st.deps:
+   if key_root_only(d.place)!=src: continue
+   // Reset operation and storage indices belong to the enclosing CFG.
+   place=dst | (d.place^src)
+   target=if scfg_capture.marker(d): _import(cfg,&rows[ei.r1],&roots,count,d.target,&imported) else: _target(&roots,count,d.target)
+   rows[ei.r1].deps.push(ScfgDep{=place =target origin=d.origin kind=d.kind flags=d.flags})
+
+pkg Inputs.seed(cfg const *Scfg, st *ScfgState) uses alloc:
+ if cfg.is_global || cfg.fn_id>=rows.len: return
+ deps=&rows[cfg.fn_id].deps
+ for d in *deps:
+  _=st.add_dep(d.place,d.target,0,d.origin,d.kind,d.flags)
+  // Read fields at the pointer's projected place with their original backing.
+  if (d.flags & 1)==0 || !dep_physical(d): continue
+  for child in *deps:
+   if child.place==d.target: continue
+   place=copy_dep_place(child.place,d.place,d.target)
+   if place==NO: continue
+   _=st.add_dep(place,child.target,0,child.origin,child.kind,child.flags | (d.flags & 2))
+ deps.clear()

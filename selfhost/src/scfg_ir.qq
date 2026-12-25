@@ -8,10 +8,14 @@ SC_EXIT=12
 // The final summary slot covers all remaining arguments.
 pkg slot_bit(slot uint) uint: if slot<63: 1<<slot else: 1<<63
 
+// SC_ASSIGN stores a borrowed view. Its aux field carries the destination type.
+SC_VIEW_STORE=1
 SC_COPY_ADDRESS=2
+// SC_COPY flags describe consumption at the typed projection.
+SC_TAKE_PLACE=1; SC_TAKE_FIELD=2; SC_RETURN_FIELD=3; SC_CONST_PAYLOAD=4; SC_ENUM_PAYLOAD=5; SC_BIND_INTERIOR=6; SC_BIND_PAYLOAD=7; SC_TAKE_GLOBAL=8; SC_TAKE_CAPTURE=10
 SC_RETURN=1; SC_BRANCH=2; SC_TRUST_ENTER=3; SC_TRUST_EXIT=4
 SC_UNINIT_WRITE=5; SC_UNINIT_TAKE=6
-SC_ROOT_LOCAL=1; SC_ROOT_PARAM=2; SC_ROOT_GLOBAL=3; SC_ROOT_TEMP=4; SC_ROOT_CONST=5
+SC_ROOT_LOCAL=1; SC_ROOT_PARAM=2; SC_ROOT_GLOBAL=3; SC_ROOT_TEMP=4; SC_ROOT_CONST=5; SC_CAPTURE_BASE=100000
 SC_PROJ_FIELD=1; SC_PROJ_INDEX=2; SC_PROJ_DEREF=3
 
 /// `end` is a byte offset when `has_end` is set. The AST currently omits it
@@ -26,7 +30,10 @@ struct ScfgOp:
  dst, src, place, aux, target, target2 uint
  flags byte
 struct ScfgBlock: id, op_count, terminator_op uint, closed bool
+// Rebased bindings of callbacks inherited from an enclosing function.
+pkg struct ScfgBinding: origin_expr uint, span ScfgSpan, key uint
 struct Scfg:
+ inherited Vec<ScfgBinding>
  fn_id, global_id, entry, block_n uint
  is_global bool
  ops Vec<ScfgOp>
@@ -39,7 +46,7 @@ struct Scfg:
  failed bool
 
 new() Scfg uses alloc:
- c=Scfg{ops=vec.new<ScfgOp>() blocks=vec.new<ScfgBlock>()
+ c=Scfg{inherited=vec.new<ScfgBinding>() ops=vec.new<ScfgOp>() blocks=vec.new<ScfgBlock>()
   places=vec.new<ScfgPlace>() projections=vec.new<ScfgProjection>()
   values=vec.new<uint>()
   expr_seen=vec.new<byte>() stmt_seen=vec.new<byte>()}
@@ -47,7 +54,7 @@ new() Scfg uses alloc:
  c.block_n=1; c.entry=0; c
 
 Scfg.close() uses alloc:
- ops.close(); blocks.close(); places.close(); projections.close()
+ inherited.close(); ops.close(); blocks.close(); places.close(); projections.close()
  values.close(); expr_seen.close(); stmt_seen.close()
 
 Scfg.new_block() uint uses alloc:

@@ -2,6 +2,7 @@
 use super::*;
 
 fn value_ty(c: &Checked, cfg: &Scfg, op: ScfgOp) -> Option<crate::types::TyId> {
+    if op.kind == SC_ASSIGN && op.flags == SC_VIEW_STORE { return Some(crate::types::TyId(op.aux)); }
     expr_ty(c, op.origin_expr).filter(|ty| *ty != c.types.error).or_else(|| {
         let p = cfg.places.get(op.dst as usize)?;
         let last = p.projection_len.checked_sub(1)?;
@@ -121,6 +122,135 @@ fn prefix_place_key(root: u64, ps: &[ScfgProjection]) -> u64 {
     })
 }
 
+// Fixed arrays passed by value live in this frame. Follow the typed borrow
+// through inline fields only. A copied slice field still belongs to the caller.
+pub(super) fn frame_array(c: &Checked, cfg: &Scfg, d: &Dep) -> bool {
+    if !d.lifetime() || root_kind(d.target) != SC_ROOT_PARAM { return false; }
+    let slot = (d.target & 0x00ff_ffff) as usize;
+    let Some(mut ty) = slot.checked_sub(1).and_then(|i| cfg.function(c)?.params.get(i)).map(|p| p.1) else { return false };
+    if !matches!(c.types.get(ty), Ty::Array { .. } | Ty::Struct(_)) { return false; }
+    let Some(op) = cfg.ops.iter().find(|op| op.kind == SC_BORROW && op.subkind == 0 && op.span == d.origin
+        && place_key(cfg, op.place) == d.target) else { return false };
+    let place = cfg.places[op.place as usize];
+    for pr in &cfg.projections[place.projection_start as usize..(place.projection_start + place.projection_len) as usize] {
+        ty = match (pr.kind, c.types.get(ty)) {
+            (SC_PROJ_FIELD, Ty::Struct(id)) => {
+                let Some(field) = c.types.structs[id.0 as usize].fields.get(pr.value as usize) else { return false };
+                field.ty
+            }
+            (SC_PROJ_INDEX, Ty::Array { inner, .. }) => *inner,
+            _ => return false,
+        };
+    }
+    matches!(c.types.get(ty), Ty::Array { .. })
+}
+
+// Keep address identity separate from loans carried by the stored value.
+pub(super) fn local_address(deps: &[Dep], key: u64) -> Option<u64> {
+    let mut edges = deps.iter().filter(|d| d.place == key && d.physical());
+    let d = edges.next()?;
+    (d.address && d.kind == 1 && d.generation == 0 && !d.conditional && d.storage.is_none()
+        && root_kind(d.target) == SC_ROOT_LOCAL && d.target & (1 << 52) == 0
+        && root_only(d.target) != root_only(key) && edges.next().is_none()).then_some(d.target)
+}
+
+// A projected argument can read or return the descriptor, without treating
+// the descriptor's backing as a second destination on the next store.
+pub(super) fn view_slot(c: &Checked, st: &State, key: u64, arg: ExprId) -> Option<u64> {
+    let Ty::Ptr { inner, .. } = *c.types.get(c.ty_of(arg)) else { return None };
+    if !matches!(c.types.get(c.types.unwrap_opts(inner)), Ty::Slice { .. } | Ty::Str | Ty::Bytes | Ty::Ptr { .. }) { return None; }
+    local_address(&st.deps, key)
+}
+
+pub(super) fn check_slots(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, out: &mut Vec<Diag>) {
+    for (i, arg) in super::super::args::actual_args(c, op.origin_expr).enumerate().take(op.target as usize) {
+        let Some(&pid) = cfg.values.get(op.aux as usize + i) else { break };
+        if let Some(slot) = view_slot(c, st, place_key(cfg, pid), arg.expr) {
+            check_loans(cfg, st, slot, op.span, out);
+        }
+    }
+}
+
+// The old contents of a local slot can refer to the caller without making
+// the slot itself external. Only a single typed projection proves the store.
+pub(super) fn local_store(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32) -> bool {
+    let Some(p) = cfg.places.get(dst as usize) else { return false };
+    if p.projection_len != 1 || !matches!(p.root_kind, SC_ROOT_LOCAL | SC_ROOT_PARAM) { return false; }
+    let root = root_key(cfg, dst);
+    let pr = cfg.projections[p.projection_start as usize];
+    let Some((Expr::Deref(base) | Expr::Field { base, .. }, _)) = c.program.arena.exprs.get(pr.origin_expr as usize) else { return false };
+    if !matches!(c.program.arena.get_expr(*base).0, Expr::Ident(_)) || alias::expr_key(c, cfg, *base, 0) != root { return false; }
+    match c.types.get(c.ty_of(*base)) {
+        Ty::Ptr { .. } => local_address(deps, root).is_some(),
+        Ty::Struct(_) => pr.kind == SC_PROJ_FIELD && (p.root_kind == SC_ROOT_LOCAL || p.root != 0),
+        _ => false,
+    }
+}
+
+// A load consumes the current pointer slots. Only the last set of keys is writable.
+fn scalar_selection(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32) -> Option<(Vec<u64>, usize, bool)> {
+    let p = cfg.places.get(dst as usize)?;
+    let mut keys = vec![root_key(cfg, dst)];
+    let (mut first, mut definite) = (0, true);
+    for pr in &cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize] {
+        if !matches!(pr.kind, SC_PROJ_DEREF | SC_PROJ_FIELD) { return None; }
+        let with = matches!(c.expr_res.get(&ExprId(pr.origin_expr)), Some(ExprRes::WithField(..)));
+        let pointer = matches!(c.program.arena.exprs.get(pr.origin_expr as usize),
+            Some((Expr::Field { base, .. }, _)) if matches!(c.types.get(c.ty_of(*base)), Ty::Ptr { .. }));
+        if with || pointer || pr.kind == SC_PROJ_DEREF {
+            let end = keys.len();
+            for j in first..end {
+                let key = keys[j];
+                let (mut count, mut conditional) = (0, false);
+                for d in deps.iter().filter(|d| d.place == key && d.physical()) {
+                    if (!d.address && (!with || d.kind == 1)) || d.storage.is_some() || d.kind > 2
+                        || d.generation != 0 || d.target & (1 << 52) != 0 { return None; }
+                    count += 1;
+                    conditional |= d.conditional;
+                    if !keys[end..].contains(&d.target) { keys.push(d.target); }
+                }
+                // A pointer parameter may have been rebound on just one branch.
+                if count == 0 || conditional && count == 1 {
+                    if !matches!(root_kind(key), SC_ROOT_PARAM | SC_ROOT_GLOBAL) { return None; }
+                    if !keys[end..].contains(&key) { keys.push(key); }
+                }
+                definite &= !conditional && count == 1;
+            }
+            first = end;
+        }
+        if pr.kind == SC_PROJ_FIELD {
+            for key in &mut keys[first..] {
+                *key = compose_field(*key, pr.value.into());
+                if *key & (1 << 52) != 0 { return None; }
+            }
+        }
+    }
+    Some((keys, first, definite))
+}
+
+// Scalar writes expire loans of the selected field while retaining the owner's lifetime.
+// The pointer slots loaded to reach it remain usable through the write.
+pub(super) fn scalar_fields(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp) -> bool {
+    if !st.deps.iter().any(|d| d.kind != 3 && field_tag(d.target) != 0) { return false; }
+    let Some((keys, first, definite)) = scalar_selection(c, cfg, &st.deps, op.dst) else { return false };
+    let (loaded, targets) = keys.split_at(first);
+    if targets.iter().any(|&key| field_tag(key) == 0) { return false; }
+    if !targets.iter().any(|&key| st.deps.iter().any(|d| d.kind != 3 && field_tag(d.target) != 0
+        && root_only(d.target) == root_only(key))) { return false; }
+    for &target in targets {
+        if first > 0 && definite && op.subkind <= 1 { st.clear_deps(target); }
+        let mut hit = false;
+        for d in &mut st.deps {
+            let wildcard = d.target & (1 << 52) != 0 && root_only(d.target) == root_only(target);
+            if d.kind == 3 || (!wildcard && d.target != target) || loaded.contains(&d.place) { continue; }
+            d.invalidate(st.current_op);
+            hit = true;
+        }
+        if hit { let _ = add_event(&mut st.inval, root_only(target), op.span); }
+    }
+    true
+}
+
 pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old: &[Dep], scalar: bool) {
     if old.is_empty() || op.src == SC_NO { return; }
     let Some(p) = cfg.places.get(op.dst as usize) else { return };
@@ -196,3 +326,51 @@ pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old:
 
 #[cfg(test)]
 mod tests;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pure_scalar_field_write(c: &Checked, cfg: &Scfg, op: ScfgOp) -> bool {
+    let Some(p) = cfg.places.get(op.dst as usize) else { return false };
+    if p.projection_len == 0 { return false; }
+    let Some(first) = cfg.projections.get(p.projection_start as usize) else { return false };
+    if first.kind != SC_PROJ_FIELD { return false; }
+    let Some(last) = p.projection_start.checked_add(p.projection_len - 1)
+        .and_then(|i| cfg.projections.get(i as usize)) else { return false };
+    last.origin_expr != SC_NO && c.expr_ty.get(&ExprId(last.origin_expr)).is_some_and(|t| is_scalar_ty(c, *t))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_assign_escape(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
+    let sk = place_key(cfg, op.src);
+    if !emit_it || st.trust != 0 || sk == u64::MAX { return; }
+    let view = op.kind == SC_ASSIGN && op.flags == SC_VIEW_STORE;
+    let own = !view && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|t| facts.owns(*t));
+    if !view && c.expr_ty.contains_key(&ExprId(op.origin_expr)) && !is_view_expr(c, op.origin_expr) && !own { return; }
+    let mut local = (local_temp(sk) && own && op.kind != SC_MOVE).then_some((sk, op.span));
+    if let Some(d) = st.source_deps(sk).find(|d| d.escapes(sk) || assign::frame_array(c, cfg, d)) { local = Some((d.target, d.origin)); }
+    let Some((target, origin)) = local else { return };
+    let dk = place_key(cfg, op.dst); let drk = root_key(cfg, op.dst);
+    let projected = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0);
+    if projected && assign::local_store(c, cfg, &st.deps, op.dst) { return; }
+    let escaped = root_kind(drk) == SC_ROOT_GLOBAL || (root_kind(drk) == SC_ROOT_PARAM && projected)
+        || (projected && st.deps.iter().any(|d| (d.place == drk || d.place == dk) && d.physical()
+            && (matches!(root_kind(d.target), SC_ROOT_PARAM | SC_ROOT_GLOBAL)
+                || st.deps.iter().any(|next| next.place == d.target && next.physical()
+                    && matches!(root_kind(next.target), SC_ROOT_PARAM | SC_ROOT_GLOBAL)))));
+    if escaped { emit(out, diag(DIAG_ESCAPE, cfg, target, op.span, origin, op.span)); }
+}
+
+// A move literal is the concrete record inside any subsequent OwnedFn conversion.
+// Its field reads precede this final assignment. Preserve prior lifetime failures.
+pub(super) fn check_capture(c: &Checked, cfg: &Scfg, eid: ExprId, span: ScfgSpan, out: &mut Vec<Diag>) {
+    let ty = c.ty_of(eid);
+    let Ty::Struct(sid) = *c.types.get(ty) else { return };
+    if c.types.owned_invoke(sid).is_none() || c.types.erased_signature(ty).is_some()
+        || crate::check::owned_safety::capture_value(&c.types, &c.program.modules, ty, &mut Vec::new()) { return; }
+    // Two distinct literals can occupy one line. A sibling moved by this literal
+    // is not a pre-existing read failure.
+    for d in out.iter().filter(|d| d.primary == span) {
+        if d.kind == DIAG_OWNED_CAPTURE || (d.invalidation != span
+            && matches!(d.kind, DIAG_CLOSED | DIAG_MOVED | DIAG_VIEW_CLOSED | DIAG_VIEW_MOVED | DIAG_VIEW_MUT)) { return; }
+    }
+    out.push(diag(DIAG_OWNED_CAPTURE, cfg, 0, span, span, span));
+}

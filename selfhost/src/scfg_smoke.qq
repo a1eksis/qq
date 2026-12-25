@@ -1,6 +1,6 @@
 /// Deterministic replay smoke gate and shadow Safety CFG solver runner.
-import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum_util.*; import scfg_sum.*
-import scfg_global; import sigs; import std/vec; import std/str; import std/os; import std/io
+import scfg_inputs; import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum_util.*; import scfg_sum.*
+import scfg_captured_close; import scfg_global; import sigs; import pool; import std/vec; import std/str; import std/os; import std/io
 
 struct ScfgShadowReport:
  ok, replay_ok, summaries_converged, state_saturated, findings_truncated bool
@@ -10,9 +10,38 @@ struct ScfgShadowReport:
  replay_digest uint
  group_digest, group_ops Vec<uint>
  diags Vec<ScfgDiag>
+ messages Vec<str>
 
 ScfgShadowReport.close() uses alloc:
- group_digest.close(); group_ops.close(); diags.close()
+ group_digest.close(); group_ops.close(); diags.close(); messages.close()
+
+// Resolve names from the typed place. A closure can capture several roots at one site.
+pkg owner_message(sm *Sema, cfg const *Scfg, d ScfgDiag) str uses alloc mem:
+ k=d.kind
+ if k in SC_DIAG_CAPTURE_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE: return scfg_captured_close.message(sm,cfg,d)
+ if !(k in SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED) || !(key_root_kind(d.place) in SC_ROOT_LOCAL,SC_ROOT_PARAM): return diag_msg(k)
+ // A close on a projection does not identify the entire receiver.
+ if k==SC_DIAG_CLOSED:
+  for o in cfg.ops:
+   if o.kind==SC_CLOSE && o.span==d.invalidation && (place_key(cfg,o.place)!=d.place || cfg.places[o.place].projection_n!=0): return diag_msg(k)
+ close=k in SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED
+ if close:
+  direct=false
+  for o in cfg.ops:
+   if o.kind==SC_CLOSE && o.span==d.primary && place_key(cfg,o.place)==d.place && cfg.places[o.place].projection_n==0 { direct=true; break }
+  if !direct: return diag_msg(k)
+ for op in cfg.ops:
+  if (!close && op.span!=d.primary) || op.origin_expr>=sm.einfo.len: continue
+  ei=sm.einfo[op.origin_expr]
+  if op.kind==SC_COPY && op.src==op.place && place_key(cfg,op.src)==d.place && ei.rk in RK_LOCAL,RK_SELF:
+   text=if k==SC_DIAG_CLOSED: "use of closed/freed variable" elif k==SC_DIAG_DBL_CLOSE: "double-close of already-closed" else: diag_msg(k)
+   name=sm.ctx.exprs[op.origin_expr].s
+   msg=f"{text} '{name}'"; return sm.ctx.sp.take(&msg)
+  if !close && op.kind==SC_BORROW && op.subkind==3 && place_key(cfg,op.place)==d.place && ei.rk==RK_CLOSURE && op.aux<ei.r4:
+   name=sm.caps[ei.r3+op.aux].name
+   text=if k==SC_DIAG_MOVED: "closure captures moved owning value '" else: "closure captures closed/freed variable '"
+   return pool.join3(&sm.ctx.sp,text,name,"'")
+ diag_msg(k)
 
 _digest(c const *Scfg) uint:
  h=2166136261
@@ -30,12 +59,14 @@ _is_replay_group(mn str) uint:
 /// and the monotone shadow Safety CFG solver across target functions.
 shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
  t0=os.now_ns()
- rep=ScfgShadowReport{ok=true replay_ok=true replay_digest=2166136261 group_digest=vec.zeros<uint>(4) group_ops=vec.zeros<uint>(4) diags=vec.new<ScfgDiag>()}
+ rep=ScfgShadowReport{ok=true replay_ok=true replay_digest=2166136261 group_digest=vec.zeros<uint>(4) group_ops=vec.zeros<uint>(4) diags=vec.new<ScfgDiag>() messages=vec.new<str>()}
  use sum=build_summaries(sm)
+ use inputs=scfg_inputs.inputs()
  rep.summaries_converged=sum.converged
  if !sum.converged: rep.ok=false
  erased_findings(sm,&sum,&rep.diags,257)
  if rep.diags.len>256 { rep.diags.truncate(256); rep.findings_truncated=true; rep.ok=false }
+ for i..rep.diags.len: rep.messages.push(diag_msg(rep.diags[i].kind))
  has_grp=vec.zeros<byte>(4)
  for fid in 0..sm.fns.len:
   f=sm.fns[fid]
@@ -73,7 +104,8 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
     replay_checked++
    }
    b.close()
-  sr=solve_cfg(sm, &a, &sum)
+  inputs.install(&a)
+  sr=solve_with_inputs(sm, &a, &sum, &inputs)
   rep.fns_solved++
   rep.iters_total+=sr.iterations
   if sr.converged: rep.fns_converged++
@@ -81,6 +113,7 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   if sr.widened { rep.fns_widened++; rep.ok=false }
   for i..sr.diags.len:
    if rep.diags.len==256 { rep.findings_truncated=true; rep.ok=false; break }
+   rep.messages.push(owner_message(sm,&a,sr.diags[i]))
    rep.diags.push(sr.diags[i])
   sr.close(); a.close()
  use sources=scfg_global.GlobalLines{}
@@ -168,7 +201,7 @@ format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses al
   sb.push(",\"primary\":"); _push_span_json(sb, ctx, cwd, d.primary)
   sb.push(",\"origin\":"); _push_span_json(sb, ctx, cwd, d.origin)
   sb.push(",\"invalidation\":"); _push_span_json(sb, ctx, cwd, d.invalidation)
-  sb.push(",\"msg\":"); sigs.push_jstr(sb, diag_msg(d.kind))
+  sb.push(",\"msg\":"); sigs.push_jstr(sb, if i<rep.messages.len: rep.messages[i] else: diag_msg(d.kind))
   sb.push_byte('}')
  sb.push("]}")
 

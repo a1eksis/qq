@@ -1,0 +1,51 @@
+/// Concrete closure values retain their capture bindings through local copies and joins.
+import ast.*; import tys.*; import scfg_sum_path.*; import scfg_sum_util.*; import scfg_slots.*; import std/vec
+
+pkg closure_mask(w *SumWalk, eid uint) SumMask uses alloc:
+ start=w.origins.len
+ w.origins.push(SlotSource{slot=eid})
+ SumMask{lambdas=SlotRange{=start end=start+1}}
+
+pkg bind_mask(w *SumWalk, vid uint, value SumMask) uses alloc:
+ if vid>=w.loc.len: return
+ prev=w.loc[vid]
+ // A straight-line rebind replaces the previous closure. Branches keep both choices.
+ if w.depth==1: prev.lambdas=SlotRange{}
+ next=sum_join(w,prev,value); w.loc[vid]=next
+
+// A capture is a hidden argument of the thunk. Translate it back to the
+// caller's slots only if the callback runs, including forwarded invocations.
+pkg invoke(w *SumWalk, lambdas SlotRange) SumMask uses alloc:
+ if lambdas.end==0: return SumMask{}
+ sm=w.sm; use queue=vec.new<uint>()
+ for i in lambdas.start..lambdas.end: queue.push(w.origins[i].slot)
+ direct=queue.len; head=0; result=SumMask{}
+ while head<queue.len:
+  ei=sm.einfo[queue[head]]; head++
+  if ei.rk!=RK_CLOSURE: continue
+  fid=ei.r1; cs=w.sum.fns[fid]; base=sm.fns[fid].par_n+1
+  w.cur.glob_mut|=cs.glob_mut
+  for i..ei.r4:
+   cp=sm.caps[ei.r3+i]
+   m=if cp.outer_cap!=NO: param_mask(w,sm.fns[w.fid].par_n+cp.outer_cap+1) elif cp.is_self: sum_self() elif cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
+   effect=slot_facts(w.sum,cs,base+i)
+   if effect.mut_p || effect.close_p:
+    mark_effect(w,m,SLOT_MUTATE)
+    if ((m.b | m.a) & 1)!=0: w.cur.mut_self_fmask|=1<<63
+    if ((m.b | m.a) & 2)!=0: w.cur.mut_p0_fmask|=1<<63
+   if effect.scalar_mut:
+    mark_effect(w,m,SLOT_SCALAR)
+    if ((m.b | m.a) & 1)!=0: w.cur.scalar_self_fmask|=1<<63
+   if effect.close_p: mark_effect(w,m,SLOT_CLOSE)
+   if effect.reset_p: mark_effect(w,m,SLOT_RESET)
+   if effect.glob_p: mark_effect(w,m,SLOT_GLOBAL)
+   if effect.invoke_p:
+    mark_effect(w,m,SLOT_INVOKE)
+    for j in m.lambdas.start..m.lambdas.end:
+     other=w.origins[j].slot; found=false
+     for id in queue { if id==other { found=true; break } }
+     if !found: queue.push(other)
+   if head<=direct:
+    if effect.ret_b: result=sum_join(w,result,m)
+    if effect.ret_a { a=arena_mask(w,m); result=sum_join(w,result,a) }
+ result

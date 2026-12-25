@@ -1,7 +1,7 @@
 /// Sole-checker `--safety-cfg-cutover` driver and v1 JSON evidence report.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_lower.*; import scfg_state.*; import scfg_solve.*; import scfg_sum.*
+import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_lower.*; import scfg_state.*; import scfg_solve.*; import scfg_sum.*
 import safety_flags; import safety_util; import drop_plan; import pool; import std/vec; import std/str
-import validate; import validate_facts; import validate_frame
+import validate; import validate_facts; import validate_frame; import scfg_smoke
 
 struct CutoverReport:
  legacy_safety_runs uint
@@ -69,16 +69,17 @@ _to_loc(ctx const *Ctx, sp ScfgSpan) ?SourceLoc:
  if sp.line==0 || sp.file>=ctx.files.len: return none
  SourceLoc{file=sp.file line=sp.line col=sp.col}
 
-_promote_diag(sm *Sema, d ScfgDiag, f FnInfo) uses alloc mem io:
+_promote_diag(sm *Sema, d ScfgDiag, f FnInfo, message str) uses alloc mem io:
  p=_to_loc(sm.ctx, d.primary) ?? SourceLoc{file=f.file line=f.line col=f.col}
  m=_to_loc(sm.ctx, d.invalidation)
  b=_to_loc(sm.ctx, d.origin)
- err_fix_at(sm.ctx, diag_code(d.kind), p.file, p.line, p.col, diag_msg(d.kind), FX_NONE, 0, "", mutation=m, binding=b)
+ err_fix_at(sm.ctx, diag_code(d.kind), p.file, p.line, p.col, message, FX_NONE, 0, "", mutation=m, binding=b)
 
 run(sm *Sema) CutoverReport uses alloc mem io:
  if sm.ctx.errs>0: return frontend_failed(sm.legacy_safety_runs)
  _init_ty_flags(sm)
  use sum=build_summaries(sm)
+ use inputs=scfg_inputs.inputs()
  rep=CutoverReport{
   legacy_safety_runs=sm.legacy_safety_runs
   frontend_ok=true
@@ -88,7 +89,7 @@ run(sm *Sema) CutoverReport uses alloc mem io:
  if sm.erased.sites.len!=0:
   use findings=vec.new<ScfgDiag>()
   erased_findings(sm,&sum,&findings,NO)
-  for d in findings: _promote_diag(sm,d,FnInfo{})
+  for d in findings: _promote_diag(sm,d,FnInfo{},diag_msg(d.kind))
  for fid..sm.fns.len:
   f=sm.fns[fid]
   if f.body_n==0 || f.erased_helper || drop_plan.is_helper(sm, fid): continue
@@ -99,13 +100,14 @@ run(sm *Sema) CutoverReport uses alloc mem io:
    msg=pool.join3(&sm.ctx.sp, "Safety CFG lowering failed for '", safety_util.fn_disp(sm, f), "'")
    err_code(sm.ctx, "E122", f.file, f.line, f.col, msg)
    cfg.close(); continue
-  sr=solve_cfg(sm, &cfg, &sum)
+  inputs.install(&cfg)
+  sr=solve_with_inputs(sm, &cfg, &sum, &inputs)
   rep.fns_checked++
   if !sr.converged:
    rep.fns_unconverged++
    msg=pool.join3(&sm.ctx.sp, "Safety CFG solver did not converge for '", safety_util.fn_disp(sm, f), "'")
    err_code(sm.ctx, "E122", f.file, f.line, f.col, msg)
-  for i..sr.diags.len: _promote_diag(sm, sr.diags[i], f)
+  for i..sr.diags.len: _promote_diag(sm, sr.diags[i], f, scfg_smoke.owner_message(sm,&cfg,sr.diags[i]))
   sr.close(); cfg.close()
  rep.complete=rep.legacy_safety_runs==0 && rep.fns_eligible==rep.fns_checked && rep.fns_failed==0 && rep.fns_unconverged==0 && !rep.findings_truncated
  rep

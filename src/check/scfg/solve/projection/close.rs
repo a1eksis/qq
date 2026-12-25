@@ -66,12 +66,13 @@ fn target_subject(c: &Checked, op: ScfgOp) -> Option<ExprId> {
 }
 
 pub(super) fn run(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
+    let subject = target_subject(c, op);
+    if captured_close::check(c, cfg, st, op.place, subject, op.span, emit_it, out) { return; }
     let owned = storage::close(c, cfg, st, op, emit_it, out);
     let tk = place_key(cfg, op.place); let trk = root_key(cfg, op.place);
     let Some(place) = cfg.places.get(op.place as usize) else { return };
     let projections = &cfg.projections[place.projection_start as usize..(place.projection_start + place.projection_len) as usize];
     let has_index = projections.iter().any(|p| p.kind == SC_PROJ_INDEX);
-    let subject = target_subject(c, op);
     let pointer_close = subject.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }));
     // Method resolution can type an explicit dereference receiver as the pointee.
     let pointer_alias = pointer_close || subject.is_some_and(|id| explicit_pointer_deref(c, id));

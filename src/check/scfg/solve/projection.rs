@@ -167,7 +167,11 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
         let deps: Vec<_> = st.deps.iter().copied().filter(|d| d.place == trk && d.physical()).collect();
         let found = !deps.is_empty();
         for d in deps {
-            let target = copy_dep_place(tk, d.target, trk).unwrap_or(d.target | (1 << 52));
+            // A stale backing loan has no usable field address. Keep its invalidation
+            // on the owner instead of inventing a longer path on each loop pass.
+            let target = if d.generation == 0 || d.address {
+                copy_dep_place(tk, d.target, trk)
+            } else { None }.unwrap_or(root_only(d.target) | (1 << 52));
             let _ = add_dep(st, Dep { place: dk, target, origin: op.span, kind: op.flags,
                 address: direct_address && d.address, ..d });
         }

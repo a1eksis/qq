@@ -1,9 +1,10 @@
 /// Shared lowering state, place helpers, and cleanup utilities for Safety CFG lowering.
 import ast.*; import tys.*; import scfg_ir.*; import sigs; import safety_flags
-import std/vec
+import std/vec; import drop_plan; import owned
 
 pkg struct DeferEntry: s, n, stmt uint
 pkg struct LoopEntry: brk, cont, defer_mark, local_mark uint
+struct Payload: local uint, kind byte
 pkg struct LocalEntry: place, ty, stmt uint, managed bool
 
 pkg struct LowerWalk:
@@ -17,6 +18,7 @@ pkg struct LowerWalk:
  loops Vec<LoopEntry>
  locals Vec<LocalEntry>
  generations Vec<uint>
+ borrowed_payloads Vec<Payload>
  temp_drops Vec<TempDrop>
  temp_base uint
  in_helper bool
@@ -25,10 +27,10 @@ pkg source_text(sm *Sema, file uint) str: if file<sm.ctx.files.len: sm.ctx.files
 
 pkg new_walk(sm *Sema, cfg *Scfg, ret_ty uint, source ScfgSpan, lines const *sigs.LineIdx, in_helper bool=false) LowerWalk uses alloc:
  LowerWalk{=sm =cfg =source =ret_ty =lines next_temp=sm.ctx.exprs.len
-  defers=vec.new<DeferEntry>() loops=vec.new<LoopEntry>() locals=vec.new<LocalEntry>() generations=vec.new<uint>() temp_drops=vec.new<TempDrop>() =in_helper}
+  defers=vec.new<DeferEntry>() loops=vec.new<LoopEntry>() locals=vec.new<LocalEntry>() borrowed_payloads=vec.new<Payload>() generations=vec.new<uint>() temp_drops=vec.new<TempDrop>() =in_helper}
 
 pkg LowerWalk.close() uses alloc:
- defers.close(); loops.close(); locals.close(); generations.close(); temp_drops.close()
+ defers.close(); loops.close(); locals.close(); borrowed_payloads.close(); generations.close(); temp_drops.close()
 
 pkg add_temp_drop(w *LowerWalk, eid, val uint) uses alloc:
  if val!=NO && eid<w.sm.einfo.len && is_owns_ty(w.sm,w.sm.einfo[eid].ty): w.temp_drops.push(TempDrop{eid val})
@@ -39,12 +41,49 @@ pkg flush_temp_drops(w *LowerWalk, file, line, col uint, keep uint=NO) uses allo
  while i>base { i--; p=w.temp_drops[i].place; if p!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
  w.temp_drops.truncate(base)
 
-pkg branch_value(w *LowerWalk, eid, source, val, dst uint) uses alloc:
+pkg callback_field(sm *Sema, id uint) bool:
+ id<sm.einfo.len && sm.einfo[id].rk==RK_METHOD && owned.is_invoke(sm,sm.einfo[id].r1)
+
+// Only a branch supplying a temporary callback owner consumes its selected arm.
+pkg computed_receiver(sm *Sema, id uint) bool:
+ while id<sm.ctx.exprs.len:
+  ex=sm.ctx.exprs[id]
+  if ex.kind==EK_CAST: id=ex.b
+  elif ex.kind==EK_TRY: id=ex.a
+  else: return (ex.kind in EK_IF,EK_MATCH,EK_TRUST,EK_CATCH,EK_COALESCE) && id<sm.einfo.len && is_owns_ty(sm,sm.einfo[id].ty)
+ false
+
+// Move a named value while the selected source is still in scope.
+pkg move_named(w *LowerWalk, source, val, dst uint) uint uses alloc:
+ place=source_place(w,source,val)
+ if place>=w.cfg.places.len || w.cfg.places[place].root_kind==SC_ROOT_TEMP: return NO
+ if dst==NO: dst=mk_temp(w)
+ expr_op(w,SC_MOVE,0,source,dst,place,NO,0,0,0,0)
+ dst
+
+// Test the destination once. Only the empty arm evaluates and stores the RHS.
+pkg coalesce_branch(w *LowerWalk, sid, dst uint) uint uses alloc:
+ done=new_block(w); store=new_block(w)
+ stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,dst,NO,0,done,store,0)
+ w.block=store; w.temp_base=w.temp_drops.len
+ done
+
+pkg coalesce_join(w *LowerWalk, sid, done, base, keep uint) uses alloc:
+ // Lvalue temporaries belong to both arms. RHS temporaries belong to the store.
+ if w.cfg.blocks[w.block].closed: w.temp_drops.truncate(w.temp_base)
+ else:
+  st=w.sm.ctx.stmts[sid]
+  flush_temp_drops(w,st.file,st.line,st.col,keep)
+  goto_blk(w,done,NO,st.file,st.line,st.col)
+ w.temp_base=base; w.block=done
+
+pkg branch_value(w *LowerWalk, eid, source, val, dst uint, take bool, returning bool=false) uses alloc:
  target=if eid<w.sm.einfo.len: w.sm.einfo[eid].ty else: w.ret_ty
  if view_target(w.sm,source,target):
   src=bind_temp(w,source,val)
   expr_op(w,SC_BORROW,0,source,dst,val,src,0,0,0,1)
   return
+ if take && is_move_ty(w.sm,target) && !(returning && w.sm.ctx.exprs[source].kind==EK_FIELD) && move_named(w,source,val,dst)!=NO: return
  if is_owns_ty(w.sm,target): remove_temp(&w.temp_drops,val)
  if eid!=NO: expr_op(w,SC_COPY,0,eid,dst,val,NO,0,0,0,0)
  else:
@@ -104,7 +143,7 @@ pkg lower_place(w *LowerWalk, eid uint) uint uses alloc:
   if ei.rk==RK_GLOBAL: return mk_root(w,SC_ROOT_GLOBAL,ei.r1,0)
   if ei.rk==RK_LOCAL: return mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,ei.r1),local_root_id(w.sm,w.cfg.fn_id,ei.r1),0)
   if ei.rk==RK_SELF: return mk_root(w,SC_ROOT_PARAM,0,0)
-  if ei.rk==RK_CAPTURE: return mk_root(w,SC_ROOT_PARAM,100000+ei.r1,0)
+  if ei.rk==RK_CAPTURE: return mk_root(w,SC_ROOT_PARAM,SC_CAPTURE_BASE+ei.r1,0)
   if ei.rk==RK_SELF_FIELD || ei.rk==RK_WITH_FIELD:
    root=if ei.rk==RK_SELF_FIELD: mk_root(w,SC_ROOT_PARAM,0,0) else: mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,ei.r1),local_root_id(w.sm,w.cfg.fn_id,ei.r1),0)
    return proj_place(w,root,SC_PROJ_FIELD,ei.r2,eid)
@@ -160,6 +199,10 @@ pkg address_place(w *LowerWalk, eid, fallback, depth uint) uint uses alloc:
  fallback
 
 pkg source_place(w *LowerWalk, eid, val uint) uint uses alloc:
+ // A rejected projection never transferred its owner.
+ if w.cfg.ops.len!=0:
+  o=w.cfg.ops[w.cfg.ops.len-1]
+  if o.kind==SC_COPY && o.origin_expr==eid && o.dst==val && (o.flags in SC_TAKE_PLACE,SC_TAKE_FIELD,SC_TAKE_GLOBAL,SC_TAKE_CAPTURE,SC_CONST_PAYLOAD,SC_ENUM_PAYLOAD): return val
  if eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind in EK_IDENT,EK_FIELD,EK_DEREF,EK_INDEX: bind_temp(w,eid,val) else: val
 
 pkg close_target(w *LowerWalk, eid, arg_s, cal uint) uint uses alloc:
@@ -171,29 +214,129 @@ pkg close_target(w *LowerWalk, eid, arg_s, cal uint) uint uses alloc:
   return source_place(w,ae,w.cfg.values[arg_s])
  cal
 
-pkg bind_match_arm(w *LowerWalk, ar MatchArm, scrut_eid, scr uint) uses alloc:
- owned_enum=scrut_eid<w.sm.einfo.len && w.sm.einfo[scrut_eid].ty<w.sm.tys.len && w.sm.tys[w.sm.einfo[scrut_eid].ty].kind==K_ENUM
- for j..ar.p_n:
-  if ar.p_s+j>=w.sm.pinfo.len: continue
-  pi=w.sm.pinfo[ar.p_s+j]
+// SC_COPY.place is an additional read. A fresh binding has no previous value to read.
+pkg binding_place(dst uint, moving bool) uint: if moving: dst else: NO
+
+_record_payload(w *LowerWalk, vid, ty uint, readonly bool) byte uses alloc:
+ usage=if readonly: SC_CONST_PAYLOAD else: SC_ENUM_PAYLOAD
+ w.borrowed_payloads.push(Payload{vid usage as byte})
+ if w.cfg.fn_id<w.sm.fns.len:
+  f=w.sm.fns[w.cfg.fn_id]
+  eff=if f.is_test: f.inf_eff else: f.decl_eff
+  if (eff&EFF_MEM)!=0: return SC_BIND_PAYLOAD
+ if safety_flags.has_interior_mut(w.sm,ty): SC_BIND_INTERIOR else: SC_BIND_PAYLOAD
+
+pkg struct MatchInput:
+ source, value, read uint
+ usage byte
+ temporary bool
+
+// Identity casts preserve the place that supplies a payload.
+pkg binding_base(w *LowerWalk, id, ty uint) uint uses alloc:
+ while id<w.sm.ctx.exprs.len && w.sm.ctx.exprs[id].kind==EK_CAST:
+  inner=w.sm.ctx.exprs[id].b
+  if inner>=w.sm.einfo.len || w.sm.einfo[inner].ty!=ty: break
+  w.cfg.cover_expr(EK_CAST); id=inner
+ id
+
+// A discriminant read is not a payload move.
+pkg match_base(w *LowerWalk, id, ty uint, owned bool) uint uses alloc:
+ if !owned: return NO
+ id=binding_base(w,id,ty)
+ if id<w.sm.ctx.exprs.len && w.sm.ctx.exprs[id].kind in EK_IDENT,EK_FIELD,EK_DEREF,EK_INDEX: id else: NO
+
+pkg match_input(w *LowerWalk, base, value uint, owned bool) MatchInput uses alloc mem:
+ if base!=NO && !w.cfg.failed:
+  source=source_place(w,base,value)
+  usage=projection_use(w,base,source,true,false)
+  if usage==0: return MatchInput{=source =value}
+  if w.cfg.ops.len>0:
+   read=w.cfg.ops.len-1; op=w.cfg.ops[read]
+   if op.kind==SC_COPY && op.origin_expr==base && op.dst==value: return MatchInput{=source =value =read =usage}
+  w.cfg.failed=true
+ temporary=owned && !w.cfg.failed && w.temp_drops.len>0 && w.temp_drops[w.temp_drops.len-1].place==value
+ if temporary: w.temp_drops.truncate(w.temp_drops.len-1)
+ MatchInput{source=value =value =temporary}
+
+pkg bind_match_arm(w *LowerWalk, ar MatchArm, scrut uint, input MatchInput) uses alloc:
+ sm=w.sm; source=input.source; scr=input.value
+ if ar.p_n==0 || ar.p_s>=sm.pinfo.len || scrut>=sm.einfo.len: return
+ // Alternative patterns share one binding layout and one set of locals.
+ pi=sm.pinfo[ar.p_s]
+ takes=false
+ if !sm.is_ptr(sm.einfo[scrut].ty):
   for bi..pi.b_n:
-   pb=w.sm.pbinds[pi.b_s+bi]
-   if pb.var_id==NO: continue
-   p=mk_root(w,SC_ROOT_LOCAL,pb.var_id,0)
-   if owned_enum && is_owns_ty(w.sm,pb.ty): w.locals.push(LocalEntry{place=p ty=pb.ty stmt=NO})
-   record_op(w,SC_COPY,0,NO,w.source.file,ar.line,ar.col,0,p,scr,p,0,0,0,0)
+   pb=sm.pbinds[pi.b_s+bi]
+   if pb.var_id!=NO && is_move_ty(sm,pb.ty) { takes=true; break }
+ if takes:
+  // Reject the transfer at the projected read. The enclosing owner stays in place.
+  if input.usage!=0: w.cfg.ops[input.read].flags=input.usage
+  elif source!=scr: record_op(w,SC_MOVE,0,NO,w.source.file,ar.line,ar.col,0,scr,source,scr,0,0,0,0)
+ for bi..pi.b_n:
+  pb=sm.pbinds[pi.b_s+bi]
+  if pb.var_id==NO || pb.ty==T_ERR: continue
+  moving=takes && is_move_ty(sm,pb.ty)
+  p=mk_root(w,SC_ROOT_LOCAL,pb.var_id,0)
+  kind=if moving: SC_MOVE else: SC_COPY
+  flags byte=0
+  if sm.is_ptr(sm.einfo[scrut].ty) && is_move_ty(sm,pb.ty):
+   readonly=sm.is_const_ptr(sm.einfo[scrut].ty)
+   flags=_record_payload(w,pb.var_id,pb.ty,readonly)
+  elif moving && is_owns_ty(sm,pb.ty): w.locals.push(LocalEntry{place=p ty=pb.ty stmt=NO})
+  record_op(w,kind as byte,0,NO,w.source.file,ar.line,ar.col,0,p,scr,binding_place(p,moving),0,0,0,flags)
+ if takes:
+  for j..ar.p_n:
+   pt=sm.ctx.pats[ar.p_s+j]; alt=sm.pinfo[ar.p_s+j]
+   for i..alt.b_n:
+    if i>=pt.b_n || sm.ctx.strs[pt.b_s+i]!="_" || !is_owns_ty(sm,sm.pbinds[alt.b_s+i].ty): continue
+    place=proj_place(w,scr,SC_PROJ_FIELD,i,scrut)
+    record_op(w,SC_DROP,2,NO,w.source.file,ar.line,ar.col,0,NO,NO,place,NO,0,0,0)
+ elif input.temporary:
+  record_op(w,SC_DROP,2,NO,w.source.file,ar.line,ar.col,0,NO,NO,scr,NO,0,0,0)
+
+pkg borrowed_payload(w *LowerWalk, place uint) byte:
+ if place>=w.cfg.places.len || w.cfg.places[place].root_kind!=SC_ROOT_LOCAL: return 0
+ id=w.cfg.places[place].root
+ for i..w.borrowed_payloads.len { if w.borrowed_payloads[i].local==id: return w.borrowed_payloads[i].kind }
+ 0
+
+// Only a by-value parameter can transfer its sole move field on return.
+pkg projection_use(w *LowerWalk, id, place uint, take, returning bool) byte uses alloc mem:
+ if !take || id>=w.sm.einfo.len: return 0
+ sm=w.sm; field=sm.einfo[id]; ex=sm.ctx.exprs[id]
+ if !is_move_ty(sm,field.ty): return 0
+ if field.rk==RK_GLOBAL: return SC_TAKE_GLOBAL
+ if field.rk==RK_CAPTURE: return SC_TAKE_CAPTURE
+ if field.rk==RK_LOCAL: return borrowed_payload(w,place)
+ if ex.kind in EK_INDEX,EK_DEREF: return SC_TAKE_PLACE
+ if field.rk in RK_SELF_FIELD,RK_WITH_FIELD: return SC_TAKE_FIELD
+ if field.rk!=RK_FIELD || ex.kind!=EK_FIELD: return 0
+ if !returning || place>=w.cfg.places.len || ex.a>=sm.einfo.len || field.r3!=0: return SC_TAKE_FIELD
+ p=w.cfg.places[place]; b=sm.einfo[ex.a]
+ if p.root_kind!=SC_ROOT_PARAM || p.root==0 || w.cfg.fn_id>=sm.fns.len || p.root>sm.fns[w.cfg.fn_id].par_n: return SC_TAKE_FIELD
+ if b.rk!=RK_LOCAL || b.ty>=sm.tys.len || sm.tys[b.ty].kind!=K_STRUCT: return SC_TAKE_FIELD
+ if drop_plan.explicit_close(sm,b.ty) || safety_flags.is_uninit_struct(sm,field.r1): return SC_TAKE_FIELD
+ s=sm.structs[field.r1]
+ for i..s.f_n:
+  if i!=field.r2 && is_move_ty(sm,sm.sfields[s.f_s+i].ty): return SC_TAKE_FIELD
+ SC_RETURN_FIELD
+
+pkg borrowed_optional(w *LowerWalk, id uint) bool:
+ if id>=w.sm.ctx.exprs.len: return false
+ ex=w.sm.ctx.exprs[id]
+ if !(ex.kind in EK_DEREF,EK_FIELD) || ex.a>=w.sm.einfo.len: return false
+ ty=w.sm.einfo[ex.a].ty
+ ty<w.sm.tys.len && w.sm.tys[ty].kind==K_PTR && w.sm.tys[ty].flag
 
 pkg bind_opt(w *LowerWalk, vid, ty, cond_eid, cond_val uint) uses alloc:
  if vid==NO: return
  p=mk_root(w,SC_ROOT_LOCAL,vid,0)
- const_b=false
- if cond_eid<w.sm.ctx.exprs.len:
-  ce=w.sm.ctx.exprs[cond_eid]
-  if (ce.kind==EK_DEREF || ce.kind==EK_FIELD) && ce.a<w.sm.einfo.len:
-   pt=w.sm.einfo[ce.a].ty
-   if pt<w.sm.tys.len && w.sm.tys[pt].kind==K_PTR && w.sm.tys[pt].flag: const_b=true
- if !const_b && is_owns_ty(w.sm,ty): w.locals.push(LocalEntry{place=p ty=ty stmt=NO})
- expr_op(w,SC_COPY,0,cond_eid,p,cond_val,p,0,0,0,0)
+ const_b=borrowed_optional(w,cond_eid)
+ flags byte=0
+ if const_b && is_move_ty(w.sm,ty): flags=_record_payload(w,vid,ty,true)
+ elif is_owns_ty(w.sm,ty): w.locals.push(LocalEntry{place=p ty=ty stmt=NO})
+ moving=cond_val<w.cfg.places.len && w.cfg.places[cond_val].root_kind!=SC_ROOT_TEMP
+ expr_op(w,if moving: SC_MOVE else: SC_COPY,0,cond_eid,p,cond_val,binding_place(p,moving),0,0,0,flags)
 
 pkg drop_locals(w *LowerWalk, mark uint, origin, file, line, col, skip_p uint, pop bool=true) uses alloc:
  i=w.locals.len

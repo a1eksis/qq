@@ -1,6 +1,33 @@
 //! Separate receiver backing lifetimes from field mutation epochs.
 use super::*;
 
+pub(super) fn receiver_keys(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp) -> Vec<u64> {
+    slot_keys(c, cfg, st, op.place, receiver(c, op))
+}
+
+pub(super) fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>) -> Vec<u64> {
+    let mut keys = vec![place_key(cfg, pid)];
+    if let Some(id) = expression {
+        let expression_key = alias::expr_key(c, cfg, id, 0);
+        if expression_key != u64::MAX && !keys.contains(&expression_key) { keys.push(expression_key); }
+    }
+    if !expression.is_some_and(|id| has_ptr_base(c, id.0)) { return keys; }
+    let mut index = 0;
+    while index < keys.len() {
+        let key = keys[index]; let root = root_only(key);
+        let exact = key != root && st.deps.iter().any(|d| d.place == key);
+        for d in &st.deps {
+            if !d.physical() || (d.place != key && (exact || root_only(d.place) != root)) { continue; }
+            let target = if d.place == key { d.target } else {
+                copy_dep_place(key, d.target, root).unwrap_or(d.target | (1 << 52))
+            };
+            if !keys.contains(&target) { keys.push(target); }
+        }
+        index += 1;
+    }
+    keys
+}
+
 pub(super) fn has_ptr_base(c: &Checked, mut eid: u32) -> bool {
     for _ in 0..16 {
         if eid == SC_NO { return false; }
@@ -42,8 +69,20 @@ pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, s
     let Some(expression) = receiver(c, op) else { return false; };
     let ty = match *c.types.get(c.ty_of(expression)) { Ty::Ptr { inner, .. } => inner, _ => c.ty_of(expression) };
     let Ty::Struct(sid) = c.types.get(ty) else { return false; };
-    if facts.owns(ty) { return false; }
     let fields = &c.types.structs[sid.0 as usize].fields;
+    if facts.owns(ty) {
+        // Keep the owner lifetime below and track changes to borrowed scalar fields separately.
+        if summary.ret_self_anchor != 0 {
+            for key in receiver_keys(c, cfg, st, op) {
+                for (i, field) in fields.iter().take(63).enumerate() {
+                    if summary.ret_self_anchor & (1 << i) == 0 || !is_scalar_ty(c, field.ty) { continue; }
+                    let target = compose_field(key, i as u64);
+                    let _ = add_dep(st, Dep { place: dst, target, origin: op.span, epoch: true, ..Dep::default() });
+                }
+            }
+        }
+        return false;
+    }
     let mut pending = Vec::new();
     for root in receiver_keys(c, cfg, st, op) {
         for i in 0..63 {

@@ -16,7 +16,19 @@ pub const SC_CHECK_SEND: u8 = 10;
 pub const SC_TRUST: u8 = 11;
 pub const SC_EXIT: u8 = 12;
 
+// SC_ASSIGN stores a borrowed view. Its aux field carries the destination type.
+pub const SC_VIEW_STORE: u8 = 1;
 pub const SC_COPY_ADDRESS: u8 = 2;
+// SC_COPY flags describe consumption at the typed projection, before any surrounding cleanup.
+pub const SC_TAKE_PLACE: u8 = 1;
+pub const SC_TAKE_FIELD: u8 = 2;
+pub const SC_RETURN_FIELD: u8 = 3;
+pub const SC_CONST_PAYLOAD: u8 = 4;
+pub const SC_ENUM_PAYLOAD: u8 = 5;
+pub const SC_BIND_INTERIOR: u8 = 6;
+pub const SC_BIND_PAYLOAD: u8 = 7;
+pub const SC_TAKE_GLOBAL: u8 = 8;
+pub const SC_TAKE_CAPTURE: u8 = 10;
 
 pub const SC_RETURN: u8 = 1;
 pub const SC_BRANCH: u8 = 2;
@@ -30,6 +42,7 @@ pub const SC_ROOT_PARAM: u8 = 2;
 pub const SC_ROOT_GLOBAL: u8 = 3;
 pub const SC_ROOT_TEMP: u8 = 4;
 pub const SC_ROOT_CONST: u8 = 5;
+pub const SC_CAPTURE_BASE: u64 = 100_000;
 pub const SC_PROJ_FIELD: u8 = 1;
 pub const SC_PROJ_INDEX: u8 = 2;
 pub const SC_PROJ_DEREF: u8 = 3;
@@ -95,8 +108,17 @@ pub struct ScfgBlock {
     pub closed: bool,
 }
 
+// Rebased bindings of callbacks inherited from an enclosing function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScfgBinding {
+    pub origin_expr: u32,
+    pub span: ScfgSpan,
+    pub key: u64,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Scfg {
+    pub inherited: Vec<ScfgBinding>,
     pub fn_id: u32,
     pub global_id: u32,
     pub is_global: bool,

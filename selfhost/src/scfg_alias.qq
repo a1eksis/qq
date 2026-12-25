@@ -1,7 +1,7 @@
 /// E132 call/literal/index/assign aliasing checks and self-borrow helpers for Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_split.*
 import safety_flags; import safety_util; import safety_arena; import reserve
-import std/vec
+import scfg_table; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -9,11 +9,11 @@ _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flag
 pkg is_byte_buf_copy(sm *Sema, eid uint) bool:
  if eid==NO || eid>=sm.einfo.len: return false
  sm.vec_buf_elem(sm.einfo[eid].ty)==T_U8
-
 pkg emit_diag(out *Vec<ScfgDiag>, kind byte, fn_id, place uint, primary, origin, inval ScfgSpan) uses alloc:
+ take=kind in SC_DIAG_PLACE_MOVE,SC_DIAG_FIELD_MOVE,SC_DIAG_GLOBAL_MOVE,SC_DIAG_CONST_PAYLOAD,SC_DIAG_ENUM_PAYLOAD,SC_DIAG_CAPTURE_CLOSE,SC_DIAG_OWNED_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE
  for i..out.len:
   d=out[i]
-  if d.kind==kind && d.primary.file==primary.file && d.primary.line==primary.line: return
+  if d.kind==kind && d.primary.file==primary.file && d.primary.line==primary.line && (!take || d.primary.col==primary.col): return
  out.push(ScfgDiag{=kind fn_id place primary origin invalidation=inval})
 
 pkg check_self_borrow(sm *Sema, cfg const *Scfg, st const *ScfgState, dst_key, src_key uint, dst_is_owner bool, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
@@ -411,14 +411,14 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
   is_non_own_str_fld=(sm.ctx.exprs[ae].kind==EK_FIELD && sm.tys[at].kind==K_STR && sm.ctx.exprs[ae].a<sm.einfo.len && !_is_owning_ty(sm, sm.einfo[sm.ctx.exprs[ae].a].ty)) || (sm.ctx.exprs[ae].kind==EK_INDEX && sm.tys[at].kind==K_STR && sm.ctx.exprs[ae].a<sm.einfo.len && sm.einfo[sm.ctx.exprs[ae].a].ty<sm.tys.len && sm.tys[sm.einfo[sm.ctx.exprs[ae].a].ty].kind==K_SLICE)
   ptr_fld=apk!=NO && sm.ctx.exprs[ae].kind==EK_FIELD && sm.tys[at].kind==K_PTR
   if ptr_fld: apk=NO
-  if !ptr_fld && !is_non_own_str_fld:
-   if apk!=NO:
-    keys.push(apk); grps.push(g); muts.push(_alias_flags(am, sm.ctx.exprs[ae].kind==EK_ADDROF)); eids.push(ae)
-   elif ak!=NO && key_root_kind(ak)!=SC_ROOT_TEMP:
-    keys.push(ak); grps.push(g); muts.push(_alias_flags(am, sm.ctx.exprs[ae].kind==EK_ADDROF)); eids.push(ae)
+  direct=if apk!=NO: apk elif ak!=NO && key_root_kind(ak)!=SC_ROOT_TEMP: ak else: NO
+  if !ptr_fld && !is_non_own_str_fld && direct!=NO { keys.push(direct); grps.push(g); muts.push(_alias_flags(am, sm.ctx.exprs[ae].kind==EK_ADDROF)); eids.push(ae) }
   scalar_slot_write=effect.scalar_mut && !effect.mut_p && !effect.close_p
   dep_m=if am && !scalar_slot_write: 1 as byte else: 0 as byte
   if a_is_ref || _is_view_ty(sm, at):
+   start=keys.len
+   scfg_table.reads(sm,cfg,st,ae,&keys)
+   for _ in start..keys.len { grps.push(g); muts.push(0); eids.push(ae) }
    ak_ro=if ak!=NO: key_root_only(ak) else: NO
    apk_ro=if apk!=NO: key_root_only(apk) else: NO
    for di..st.deps.len:

@@ -1,0 +1,59 @@
+/// An indexed descriptor reads its vector table only in the enclosing call.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import std/vec
+
+pkg slice_call(sm *Sema, eid uint) bool: vec_op(sm,resolved_callee_fid(sm,eid))==SC_VEC_SLICE
+
+_tail(sm *Sema, cfg const *Scfg, before, s,n uint, keys *Vec<uint>) uses alloc:
+ if n==0: return
+ last=sm.ctx.stmts[sm.ctx.ids[s+n-1]]
+ if last.kind==SK_EXPR: places(sm,cfg,before,last.a,keys)
+ elif last.kind==SK_IF: _branches(sm,cfg,before,last.a,keys)
+ elif last.kind==SK_MATCH: _arms(sm,cfg,before,last.b,last.c,keys)
+ elif last.kind==SK_TRUST: _tail(sm,cfg,before,last.a,last.b,keys)
+
+_branches(sm *Sema, cfg const *Scfg, before, id uint, keys *Vec<uint>) uses alloc:
+ d=sm.ctx.ifs[id]
+ _tail(sm,cfg,before,d.th_s,d.th_n,keys)
+ for i..d.el_n { el=sm.ctx.elifs[d.el_s+i]; _tail(sm,cfg,before,el.b_s,el.b_n,keys) }
+ _tail(sm,cfg,before,d.eb_s,d.eb_n,keys)
+
+_arms(sm *Sema, cfg const *Scfg, before, s,n uint, keys *Vec<uint>) uses alloc:
+ for i..n { arm=sm.ctx.arms[s+i]; _tail(sm,cfg,before,arm.b_s,arm.b_n,keys) }
+
+// Both liveness and alias checks need the evaluated slice in each arm.
+// Only the value contributes a descriptor. Skip conditions, slice bounds
+// and preceding statements, and stop at a named copy.
+pkg places(sm *Sema, cfg const *Scfg, before, eid uint, keys *Vec<uint>) uses alloc:
+ if eid>=sm.einfo.len || is_scalar_ty(sm,sm.einfo[eid].ty): return
+ ex=sm.ctx.exprs[eid]
+ if ex.kind==EK_INDEX && sm.ctx.exprs[ex.a].kind==EK_CALL:
+  if !slice_call(sm,ex.a): return
+  j=before
+  while j>0:
+   j--; o=cfg.ops[j]
+   if o.kind!=SC_CALL || o.origin_expr!=ex.a: continue
+   keys.push(o.dst)
+   return
+ elif ex.kind in EK_FIELD,EK_SLICE,EK_INDEX,EK_TRY: places(sm,cfg,before,ex.a,keys)
+ elif ex.kind==EK_CAST: places(sm,cfg,before,ex.b,keys)
+ elif ex.kind==EK_STRUCT:
+  for i..ex.c: places(sm,cfg,before,sm.ctx.lfields[ex.b+i].val,keys)
+ elif ex.kind==EK_ARRAY:
+  for i..ex.b: places(sm,cfg,before,sm.ctx.ids[ex.a+i],keys)
+ elif ex.kind==EK_IF: _branches(sm,cfg,before,ex.a,keys)
+ elif ex.kind==EK_MATCH: _arms(sm,cfg,before,ex.b,ex.c,keys)
+ elif ex.kind==EK_TRUST: _tail(sm,cfg,before,ex.a,ex.b,keys)
+ elif ex.kind==EK_CATCH:
+  for i..ex.c { arm=sm.ctx.carms[ex.b+i]; _tail(sm,cfg,before,arm.b_s,arm.b_n,keys) }
+  places(sm,cfg,before,ex.a,keys)
+ elif ex.kind==EK_COALESCE:
+  places(sm,cfg,before,ex.a,keys)
+  places(sm,cfg,before,ex.b,keys)
+
+pkg reads(sm *Sema, cfg const *Scfg, st const *ScfgState, eid uint, keys *Vec<uint>) uses alloc:
+ use slots=vec.new<uint>()
+ places(sm,cfg,st.current_op,eid,&slots)
+ for dst in slots:
+  table=place_key(cfg,dst)
+  for d in st.deps:
+   if d.place==table && d.kind==SC_DEP_TABLE && dep_physical(d): keys.push(d.target)

@@ -1,6 +1,6 @@
 //! Sole-checker `--safety-cfg-cutover` driver and v1 JSON evidence report.
 use super::ir::ScfgSpan;
-use super::solve::{Diag, diag_code, diag_msg, solve_cfg};
+use super::solve::{Diag, diag_code, diag_msg};
 use super::summary::build_summaries;
 use super::{Facts, lower_fn};
 use crate::check::Checked;
@@ -56,9 +56,9 @@ fn to_span(sm: &SourceMap, s: ScfgSpan) -> Option<Span> {
     Some(Span { file: FileId(s.file), start: s.start, end })
 }
 
-fn promote_diag(sm: &SourceMap, diags: &mut DiagBag, d: &Diag, fallback: Span) {
+fn promote_diag(sm: &SourceMap, diags: &mut DiagBag, d: &Diag, fallback: Span, message: Option<String>) {
     let primary = to_span(sm, d.primary).unwrap_or(fallback);
-    diags.error(diag_code(d.kind), primary, diag_msg(d.kind));
+    diags.error(diag_code(d.kind), primary, message.unwrap_or_else(|| diag_msg(d.kind).into()));
     if let Some(item) = diags.items.last_mut() {
         item.mutation = to_span(sm, d.invalidation);
         item.binding = to_span(sm, d.origin);
@@ -71,6 +71,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
     }
     let facts = Facts::new(c);
     let sums = build_summaries(c, sm, &facts);
+    let mut inputs = super::solve::Inputs::default();
     let mut rep = CutoverReport {
         legacy_safety_runs: c.legacy_safety_runs,
         frontend_ok: true,
@@ -79,7 +80,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         ..CutoverReport::default()
     };
     for d in super::summary::erased_findings(c, sm, &sums) {
-        promote_diag(sm, diags, &d, Span::default());
+        promote_diag(sm, diags, &d, Span::default(), None);
     }
     for (fid, _, _, _, body) in &c.fn_bodies {
         if body.is_empty() || c.erased_generated.contains(fid) || c.drops.helpers.contains_key(fid) {
@@ -87,20 +88,21 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         }
         let sig = &c.fns[fid.0 as usize];
         rep.fns_eligible += 1;
-        let cfg = lower_fn(c, sm, &facts, sig, body);
+        let mut cfg = lower_fn(c, sm, &facts, sig, body);
         if cfg.failed {
             rep.fns_failed += 1;
             diags.error("E122", sig.span, format!("Safety CFG lowering failed for '{}'", sig.display_name(&c.types)));
             continue;
         }
-        let solved = solve_cfg(c, &cfg, &sums, &facts);
+        inputs.install(&mut cfg);
+        let solved = super::solve::solve_with_inputs(c, &cfg, &sums, &facts, &mut inputs);
         rep.fns_checked += 1;
         if !solved.converged {
             rep.fns_unconverged += 1;
             diags.error("E122", sig.span, format!("Safety CFG solver did not converge for '{}'", sig.display_name(&c.types)));
         }
         for d in &solved.diags {
-            promote_diag(sm, diags, d, sig.span);
+            promote_diag(sm, diags, d, sig.span, super::solve::owner_message(c, &cfg, d));
         }
     }
     rep.complete = rep.legacy_safety_runs == 0

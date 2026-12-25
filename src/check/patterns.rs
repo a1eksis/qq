@@ -361,7 +361,7 @@ fn same_bindings(a: &Pattern, b: &Pattern, en: &EnumInfo) -> bool {
     named(a).count() == named(b).count() && named(a).all(|x| named(b).any(|y| x == y))
 }
 
-fn binding_layout<'a>(p: &'a Pattern, en: &'a EnumInfo) -> impl Iterator<Item = (&'a str, TyId)> {
+pub(super) fn binding_layout<'a>(p: &'a Pattern, en: &'a EnumInfo) -> impl Iterator<Item = (&'a str, TyId)> {
     let mut names: &[String] = &[];
     let mut fields: &[(String, TyId, u64)] = &[];
     if let Pattern::Variant { name, binds, .. } = p && let Some(vi) = en.variant_index(name) {

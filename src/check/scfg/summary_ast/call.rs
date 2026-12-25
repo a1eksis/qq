@@ -70,14 +70,17 @@ impl Walk<'_> {
         let c = self.c;
         let ce = c.program.arena.get_expr(callee).0;
         let indirect = matches!(c.types.get(c.ty_of(callee)), Ty::FnPtr { .. } | Ty::Closure { .. });
-        let invoked = if indirect { self.ident(callee) } else { EMPTY };
+        let invoked = if indirect { self.expr(callee) } else { EMPTY };
         if indirect { self.mark(invoked, super::INVOKE); }
         let inherited_invokes = call_invoke_args(c, self.sum, id.0).to_vec();
         let mut recv = EMPTY;
+        // Address and dereference expressions have a type but no name resolution.
         if let Expr::Field { base, .. } = ce
-            && !matches!(self.c.expr_res.get(base), None | Some(ExprRes::Fn(..) | ExprRes::FnVal(..)
-                | ExprRes::MethodCall { .. } | ExprRes::Builtin(..) | ExprRes::ExternFn(..)
-                | ExprRes::EnumVal(..) | ExprRes::Const(..) | ExprRes::ConstStr(..) | ExprRes::ConstArray(..)))
+            && ((matches!(c.program.arena.get_expr(*base).0, Expr::Deref(_) | Expr::AddrOf(_))
+                && c.ty_of(*base) != c.types.error)
+                || !matches!(c.expr_res.get(base), None | Some(ExprRes::Fn(..) | ExprRes::FnVal(..)
+                    | ExprRes::MethodCall { .. } | ExprRes::Builtin(..) | ExprRes::ExternFn(..)
+                    | ExprRes::EnumVal(..) | ExprRes::Const(..) | ExprRes::ConstStr(..) | ExprRes::ConstArray(..))))
         {
             recv = self.expr(*base);
         }
@@ -168,7 +171,7 @@ impl Walk<'_> {
             }
         }
         if cs.glob_p & 1 != 0 { self.mark(recv, GLOBAL); }
-        let mut out = EMPTY;
+        let mut out = self.nested(invoked.6);
         if cs.ret_b & 1 != 0 {
             let mut returned = recv;
             if recv.2 & (1 << 63) != 0 && cs.ret_self_fmask != 0 {
@@ -194,7 +197,7 @@ impl Walk<'_> {
             let effect = self.sum.slot_facts(cs, slot);
             let global = self.global_root(a.expr);
             if indirect { self.record_invoke_args(invoked, callee, slot as u32, m, a.expr); }
-            if effect.invoke_p { self.mark(m, super::INVOKE); }
+            if effect.invoke_p { self.mark(m, super::INVOKE); self.nested(m.6); }
             if effect.reset_p { self.mark(m, RESET); }
             if effect.mut_p {
                 self.mark(m, MUTATE);

@@ -1,7 +1,22 @@
 /// Forward monotone worklist dataflow solver for the 12-op Safety CFG IR.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
-import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*; import scfg_proj.*; import scfg_call.*
+import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_table; import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*; import scfg_proj.*; import scfg_call.*
 import safety_flags; import safety_util; import scfg_temp_receiver; import std/vec
+import owned; import owned_safety; import erased; import scfg_assign
+
+// Keep the pointer slot and the scalar pointee live for const optional bindings.
+_optional_loans(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dst uint) uses alloc:
+ if op.origin_expr>=sm.ctx.exprs.len: return
+ ex=sm.ctx.exprs[op.origin_expr]
+ if !(ex.kind in EK_DEREF,EK_FIELD) || ex.a>=sm.einfo.len || sm.einfo[ex.a].rk!=RK_LOCAL: return
+ src=expr_place_key(sm,cfg.fn_id,ex.a)
+ if src==NO: return
+ _=st.add_dep(dst,src,0,op.span,0)
+ if ex.kind!=EK_DEREF: return
+ n=st.deps.len
+ for i..n:
+  d=st.deps[i]
+  if d.place==src && dep_physical(d): _=st.add_dep(dst,d.target,0,op.span,0)
 
 /// Per-function solve result with bounded worklist iteration stats and shadow findings.
 struct ScfgSolveRes:
@@ -67,14 +82,33 @@ _address_bits(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, src uint) boo
  for i..st.deps.len { if st.deps[i].place==src: return true }
  false
 
+// Check the concrete record before erasure. Its field reads have already run.
+_check_capture(sm *Sema, cfg const *Scfg, op ScfgOp, out *Vec<ScfgDiag>) uses alloc:
+ if op.origin_expr>=sm.einfo.len: return
+ ty=sm.einfo[op.origin_expr].ty
+ if !owned.is_closure(sm,ty) || erased.signature(sm,ty)!=NO || owned_safety.owned_value(sm,ty): return
+ for i..out.len:
+  d=out[i]
+  if d.primary!=op.span: continue
+  if d.kind==SC_DIAG_OWNED_CAPTURE: return
+  if d.invalidation!=op.span && d.kind in SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT: return
+ // Distinct literals on one line each need a finding.
+ out.push(ScfgDiag{kind=SC_DIAG_OWNED_CAPTURE as byte fn_id=cfg.fn_id primary=op.span origin=op.span invalidation=op.span})
+
 _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi uint, emit bool, out *Vec<ScfgDiag>) uses alloc mem:
  op=cfg.ops[oi]; st.current_op=oi+1
+ if emit && (op.kind in SC_COPY,SC_CLOSE) && (op.flags in SC_CONST_PAYLOAD,SC_ENUM_PAYLOAD):
+  kind=if op.flags==SC_CONST_PAYLOAD: SC_DIAG_CONST_PAYLOAD else: SC_DIAG_ENUM_PAYLOAD
+  emit_diag(out,kind as byte,cfg.fn_id,place_key(cfg,op.src),op.span,op.span,op.span)
  match op.kind:
   SC_TRUST:
    if op.subkind==SC_TRUST_ENTER: st.trust_depth++
    elif op.subkind==SC_TRUST_EXIT && st.trust_depth>0: st.trust_depth--
   SC_ASSIGN:
    if op.src!=NO: check_read(sm, cfg, st, op.src, op.span, emit, out)
+   // Self-contained captures are required even inside trust.
+   if emit && op.src==NO && op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_STRUCT:
+    _check_capture(sm,cfg,op,out)
    if emit && st.trust_depth==0 && op.origin_expr<sm.ctx.exprs.len:
     if sm.ctx.exprs[op.origin_expr].kind in EK_STRUCT,EK_ARRAY && check_lit_alias_e132(sm, cfg, st, sum, op.origin_expr):
      emit_diag(out, SC_DIAG_ALIAS_MUT as byte, cfg.fn_id, 0, op.span, op.span, op.span)
@@ -84,15 +118,16 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
    dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst); sk=place_key(cfg, op.src)
    check_assign_escape(sm, cfg, st, op, emit, out)
    p_dst=cfg.places[op.dst]
-   dst_own=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_FIELD && _is_view_expr(sm, op.origin_expr)
+   dst_own=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_FIELD && (op.flags==SC_VIEW_STORE || _is_view_expr(sm, op.origin_expr))
    check_self_borrow(sm, cfg, st, dk, sk, dst_own, op.span, emit, out)
    if dk==NO: return
    if key_root_kind(drk)!=SC_ROOT_TEMP || p_dst.projection_n>0:
     is_fld=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_FIELD
     inv_key=if is_fld: dk else: drk
     sc=assign_scalar(sm, cfg, op)
+    selected=sc && p_dst.projection_n>0 && scfg_assign.scalar_fields(sm,cfg,st,op)
     addr_sc=false
-    if sc:
+    if sc && !selected:
      if dk==drk && st.is_addressed(drk): addr_sc=true
      else:
       for di..st.deps.len:
@@ -103,7 +138,7 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
      if p_dst.projection_n>0:
       for di..st.deps.len: aliases.push(st.deps[di])
      is_idx=assign_indexed(sm, cfg, st, op, &aliases)
-     if key_root_kind(drk)!=SC_ROOT_TEMP:
+     if key_root_kind(drk)!=SC_ROOT_TEMP && !(_single_deref(cfg,op.dst) && local_store(sm,cfg,&aliases,op.dst)):
       if !is_idx:
        if assign_pure_value(sm, cfg, op) && !_address_bits(sm,cfg,st,op,sk): st.clear_deps_of(dk)
        else: st.reborrow_deps(dk, sk)
@@ -112,7 +147,7 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
        has_d=false
        for di..st.deps.len { if st.deps[di].place==dk { has_d=true; break } }
        if !has_d: _=st.add_dep(dk, sk, 0, op.span, 0)
-     assign_transfer(sm, cfg, st, op, &aliases, sc)
+     if !selected: assign_transfer(sm, cfg, st, op, &aliases, sc)
      if key_root_kind(drk)!=SC_ROOT_TEMP:
       is_arr_w=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_INDEX
       if is_arr_w || addr_sc || (!sc && !_is_pure_scalar_field_write(sm, cfg, op)): st.invalidate_deps_on(inv_key, op.span)
@@ -139,7 +174,17 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
      emit_diag(out, SC_DIAG_ALIAS_MUT as byte, cfg.fn_id, place_key(cfg, op.src), op.span, op.span, op.span)
    dk=place_key(cfg, op.dst); sk=place_key(cfg, op.src); drk=root_key(cfg, op.dst)
    if dk==NO: return
-   is_vw=_is_view_expr(sm, op.origin_expr)
+   if op.flags==SC_RETURN_FIELD:
+    // Transfer the field and any whole-value loans without borrowing the moved parameter.
+    root=root_key(cfg,op.place)
+    st.copy_deps(dk,place_key(cfg,op.place))
+    n=st.deps.len
+    for i..n { d=st.deps[i]; if d.place==root: _=st.add_dep(dk,d.target,d.gen,d.origin,d.kind,d.flags,d.storage_place,d.storage_tail) }
+    st.mark_moved(root,op.span)
+    return
+   // A scalar handle still borrows the slot that supplied the payload.
+   payload=op.flags in SC_BIND_PAYLOAD,SC_BIND_INTERIOR
+   is_vw=payload || _is_view_expr(sm, op.origin_expr)
    bits=_address_bits(sm,cfg,st,op,sk)
    is_pure_sc=op.origin_expr<sm.einfo.len && _is_scalar_ty(sm, sm.einfo[op.origin_expr].ty)
    if key_root_kind(drk)!=SC_ROOT_TEMP:
@@ -147,11 +192,21 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
     if bits: st.reborrow_deps(dk, sk)
     elif op.origin_expr<sm.einfo.len && !is_vw: st.clear_deps_of(dk)
     else: st.reborrow_or_anchor(dk, sk, if key_root_kind(sk)!=SC_ROOT_TEMP: sk else: NO, op.span, 0)
+    if payload: _optional_loans(sm,cfg,st,op,dk)
     if !is_vw: st.invalidate_deps_on(dk, op.span)
     update_split_fact(sm, cfg, st, dk, sk, op.origin_expr)
    elif bits: st.copy_deps(dk,sk)
    elif is_pure_sc || (op.subkind==1 && !is_vw): st.clear_deps_of(dk)
    elif op.src!=NO: copy_temp_deps(sm, cfg, st, op, dk, sk, drk)
+   if emit && st.trust_depth==0 && op.flags==SC_BIND_INTERIOR:
+    emit_diag(out,SC_DIAG_BIND_INTERIOR,cfg.fn_id,sk,op.span,op.span,op.span)
+   elif emit && (op.flags in SC_TAKE_FIELD,SC_TAKE_PLACE,SC_TAKE_GLOBAL,SC_TAKE_CAPTURE):
+    kind=match op.flags:
+     SC_TAKE_CAPTURE: SC_DIAG_CAPTURE_MOVE
+     SC_TAKE_GLOBAL: SC_DIAG_GLOBAL_MOVE
+     SC_TAKE_FIELD: SC_DIAG_FIELD_MOVE
+     _: SC_DIAG_PLACE_MOVE
+    emit_diag(out,kind as byte,cfg.fn_id,sk,op.span,op.span,op.span)
   SC_MOVE:
    if op.src!=NO: check_read(sm, cfg, st, op.src, op.span, emit, out)
    check_assign_escape(sm, cfg, st, op, emit, out)
@@ -214,7 +269,12 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
      st.end_lifetime(k, op.span)
   SC_UNINIT:
    tk=place_key(cfg, op.place)
-   if tk!=NO && op.subkind==0: st.track_uninit(tk)
+   if tk!=NO && op.subkind==0:
+    // A new slot loses outgoing loans. Aliases still refer to its prior value.
+    if op.flags!=0:
+     if op.dst!=NO: st.clear_moved_closed(tk)
+     st.clear_deps_of(tk)
+    else: st.track_uninit(tk)
    elif tk!=NO && op.subkind==SC_UNINIT_WRITE:
     if op.aux<cfg.values.len && op.target>0: check_read(sm, cfg, st, cfg.values[op.aux], op.span, emit, out)
     st.mark_uninit_write(tk)
@@ -252,6 +312,8 @@ _mark_temp(cfg const *Scfg, blocks *Vec<uint>, base, pid, block uint):
 
 _local_temps(sm *Sema, cfg const *Scfg, base uint) Vec<uint> uses alloc:
  blocks=vec.zeros<uint>(cfg.places.len)
+ use tables=vec.new<uint>()
+ last_slice=0
  for i..cfg.ops.len:
   op=cfg.ops[i]; block=op.block+1
   // Enclosing calls can query pointer expressions through the alias checker.
@@ -264,6 +326,21 @@ _local_temps(sm *Sema, cfg const *Scfg, base uint) Vec<uint> uses alloc:
    for j..op.target:
     if j>=cfg.values.len-op.aux: break
     _mark_temp(cfg,&blocks,base,cfg.values[op.aux+j],block)
+  // A callee precedes its arguments. Retire their table reads at this call.
+  if op.kind==SC_CALL && cfg.blocks.len>1:
+   if op.target==0 && op.place!=NO && scfg_table.slice_call(sm,op.origin_expr): last_slice=op.dst
+   elif op.target!=0 && op.src<last_slice && op.origin_expr<sm.ctx.exprs.len:
+    ex=sm.ctx.exprs[op.origin_expr]
+    if ex.kind!=EK_CALL: continue
+    tables.clear()
+    for j..op.target:
+     if j>=ex.ival: break
+     scfg_table.places(sm,cfg,i,sm.ctx.cargs[ex.d+j].val,&tables)
+    for pid in tables:
+     if pid>=cfg.places.len: continue
+     p=cfg.places[pid]
+     if p.root_kind!=SC_ROOT_TEMP || p.root<base || p.root-base>=blocks.len: continue
+     if blocks[p.root-base]!=NO: blocks[p.root-base]=block
  blocks
 
 _local_temp(blocks const *Vec<uint>, base, block, key uint) bool:
@@ -292,6 +369,32 @@ _is_synth_helper(sm *Sema, fid uint) bool:
  fid<sm.fns.len && (sm.fns[fid].erased_helper || (sm.drops.h_fids.len>0 && sm.drops.h_map.has(fid)))
 
 solve_cfg(sm *Sema, cfg const *Scfg, sum const *ScfgSum) ScfgSolveRes uses alloc mem:
+ use inputs=scfg_inputs.inputs()
+ solve_with_inputs(sm,cfg,sum,&inputs)
+
+// Iterative depth-first traversal avoids recursive calls for deep branches.
+_postorder(cfg const *Scfg) Vec<uint> uses alloc:
+ n=cfg.blocks.len
+ order=vec.with_cap<uint>(n)
+ if n==1 { order.push(cfg.entry); return order }
+ use seen=vec.zeros<byte>(n)
+ use stack=vec.with_cap<uint>(n)
+ stack.push(cfg.entry)
+ while stack.len!=0:
+  i=stack.len-1; b=stack[i]; stack.truncate(i)
+  if b>=n { order.push(b-n); continue }
+  if seen[b]!=0: continue
+  seen[b]=1
+  stack.push(b+n)
+  term=cfg.blocks[b].terminator_op
+  if term>=cfg.ops.len: continue
+  op=cfg.ops[term]
+  if op.kind!=SC_EXIT || op.subkind!=SC_BRANCH: continue
+  if op.target<n: stack.push(op.target)
+  if op.target2<n && op.target2!=op.target: stack.push(op.target2)
+ order
+
+pkg solve_with_inputs(sm *Sema, cfg const *Scfg, sum const *ScfgSum, inputs *scfg_inputs.Inputs) ScfgSolveRes uses alloc mem:
  res=ScfgSolveRes{fn_id=cfg.fn_id blocks=cfg.blocks.len ops=cfg.ops.len diags=vec.new<ScfgDiag>()}
  if !sum.converged { res.widened=true; return res }
  if cfg.failed || cfg.blocks.len==0 { res.converged=true; return res }
@@ -302,17 +405,22 @@ solve_cfg(sm *Sema, cfg const *Scfg, sum const *ScfgSum) ScfgSolveRes uses alloc
  entries=vec.with_cap<ScfgState>(nb)
  for _..nb: entries.push(state_new())
  entries[cfg.entry].reached=true
- in_q=vec.zeros<byte>(nb); wl=vec.with_cap<uint>(nb*2)
- wl.push(cfg.entry); in_q[cfg.entry]=1
+ inputs.seed(cfg,&entries[cfg.entry])
+ in_q=vec.zeros<byte>(nb); wl=_postorder(cfg)
+ in_q[cfg.entry]=1; pending=1
  max_iters=if nb<8: 256 else: nb*32
  if max_iters>8192: max_iters=8192
- head=0; iters=0
- while head<wl.len && iters<max_iters:
-  b=wl[head]; head++; in_q[b]=0; iters++
+ // Visit pending blocks in reverse postorder. Forward paths meet before the next loop pass.
+ head=wl.len; iters=0
+ while pending!=0 && !res.saturated && iters<max_iters:
+  if head==0: head=wl.len
+  head--; b=wl[head]
+  if in_q[b]==0: continue
+  in_q[b]=0; pending--; iters++
   st=entries[b].clone()
   s0=idx.op_starts[b]; s1=idx.op_starts[b+1]
   for k in s0..s1: _transfer_op(sm, cfg, &st, sum, idx.op_ids[k], false, &res.diags)
-  if st.saturated: res.saturated=true
+  if st.saturated { res.saturated=true; st.close(); break }
   term=cfg.blocks[b].terminator_op
   if term!=~0 && term<cfg.ops.len:
    top=cfg.ops[term]
@@ -321,16 +429,15 @@ solve_cfg(sm *Sema, cfg const *Scfg, sum const *ScfgSum) ScfgSolveRes uses alloc
     if top.target<nb:
      changed=entries[top.target].join_from(&st)
      if entries[top.target].saturated: res.saturated=true
-     if changed && in_q[top.target]==0 { wl.push(top.target); in_q[top.target]=1 }
+     if changed && in_q[top.target]==0 { pending++; in_q[top.target]=1 }
     if top.target2<nb && top.target2!=top.target:
      changed=entries[top.target2].join_from(&st)
      if entries[top.target2].saturated: res.saturated=true
-     if changed && in_q[top.target2]==0 { wl.push(top.target2); in_q[top.target2]=1 }
+     if changed && in_q[top.target2]==0 { pending++; in_q[top.target2]=1 }
   st.close()
  res.iterations=iters
  for b..nb { if entries[b].saturated: res.saturated=true }
- res.widened=head<wl.len || res.saturated
- for b..nb { if entries[b].saturated: res.widened=true }
+ res.widened=pending!=0 || res.saturated
  res.converged=!res.widened
  if res.widened { entries.close(); in_q.close(); wl.close(); idx.close(); return res }
  if !skip_emit:
@@ -338,7 +445,10 @@ solve_cfg(sm *Sema, cfg const *Scfg, sum const *ScfgSum) ScfgSolveRes uses alloc
    if !entries[b].reached: continue
    st=entries[b].clone()
    s0=idx.op_starts[b]; s1=idx.op_starts[b+1]
-   for k in s0..s1: _transfer_op(sm, cfg, &st, sum, idx.op_ids[k], true, &res.diags)
+   for k in s0..s1:
+    i=idx.op_ids[k]; op=cfg.ops[i]
+    if op.kind==SC_BORROW && op.subkind==3 && op.aux==0: inputs.collect(sm,cfg,&st,i)
+    _transfer_op(sm, cfg, &st, sum, i, true, &res.diags)
    if st.saturated: res.saturated=true
    st.close()
  if res.saturated { res.diags.clear(); res.widened=true; res.converged=false }

@@ -164,9 +164,9 @@ mod tests {
         let facts = super::super::super::Facts::new(&c);
         let mut sum = Summary::default();
         let sig = c.fns.iter().find(|f| f.name == "f").unwrap();
-        let mask = Mask(2, 0, 0, 0, 0, NONE);
+        let mask = Mask(2, 0, 0, 0, 0, NONE, NONE);
         let mut walk = Walk { c: &c, sum: &mut sum, facts: &facts, sig, fid: sig.id.0,
-            origins: Origins::default(), locals: vec![("out".into(), mask, true)], cur: FnSummary::default(), has_calls: false };
+            origins: Origins::default(), locals: vec![("out".into(), mask, true)], cur: FnSummary::default(), has_calls: false, depth: 0 };
         let mut paths = Vec::new();
         for (stmt, _) in &c.program.arena.stmts {
             if let Stmt::Assign { target, .. } = stmt {

@@ -1,0 +1,57 @@
+//! Concrete closure values retain their capture bindings through local copies and joins.
+use super::*;
+
+impl Walk<'_> {
+    pub(super) fn closure_mask(&mut self, id: ExprId) -> Mask {
+        let mut m = EMPTY;
+        m.6 = self.origins.single(id.0, 0);
+        m
+    }
+
+    // A capture is a hidden argument of the thunk. Translate it back to the
+    // caller's slots only if the callback runs, including forwarded invocations.
+    pub(super) fn nested(&mut self, lambdas: Sources) -> Mask {
+        if lambdas == NONE { return EMPTY; }
+        let mut queue: Vec<_> = self.origins.get(lambdas).iter().map(|&(id, _)| id).collect();
+        let direct = queue.len();
+        let mut result = EMPTY;
+        let mut head = 0;
+        while head < queue.len() {
+            let id = ExprId(queue[head]);
+            head += 1;
+            let Some(ExprRes::Closure { thunk, captures }) = self.c.expr_res.get(&id) else { continue };
+            let summary = self.sum.fns[thunk.0 as usize];
+            let base = self.c.fns[thunk.0 as usize].params.len() + 1;
+            self.cur.glob_mut |= summary.glob_mut;
+            for (i, (name, outer, receiver)) in captures.iter().enumerate() {
+                let m = if let Some(j) = outer { self.param_mask(self.sig.params.len() + j + 1) }
+                    else if *receiver { SELF }
+                    else { self.named(name) };
+                let effect = self.sum.slot_facts(summary, base + i);
+                if effect.mut_p || effect.close_p {
+                    self.mark(m, MUTATE);
+                    if (m.0 | m.1) & 1 != 0 { self.cur.mut_self_fmask |= 1 << 63; }
+                    if (m.0 | m.1) & 2 != 0 { self.cur.mut_p0_fmask |= 1 << 63; }
+                }
+                if effect.scalar_mut {
+                    self.mark(m, SCALAR);
+                    if (m.0 | m.1) & 1 != 0 { self.cur.scalar_self_fmask |= 1 << 63; }
+                }
+                if effect.close_p { self.mark(m, CLOSE); }
+                if effect.reset_p { self.mark(m, RESET); }
+                if effect.glob_p { self.mark(m, GLOBAL); }
+                if effect.invoke_p {
+                    self.mark(m, INVOKE);
+                    for &(other, _) in self.origins.get(m.6) {
+                        if !queue.contains(&other) { queue.push(other); }
+                    }
+                }
+                if head <= direct {
+                    if effect.ret_b { result = join(result, m, &mut self.origins); }
+                    if effect.ret_a { result = join(result, self.arena_mask(m), &mut self.origins); }
+                }
+            }
+        }
+        result
+    }
+}

@@ -7,24 +7,18 @@ SC_DIAG_CLOSED=1; SC_DIAG_MOVED=2; SC_DIAG_VIEW_CLOSED=3; SC_DIAG_VIEW_MOVED=4
 SC_DIAG_VIEW_MUT=5; SC_DIAG_SELF_BORROW=6; SC_DIAG_SELF_ALIAS=7
 SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
 SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13; SC_DIAG_CELL_VIEW=14; SC_DIAG_TEMP_RECEIVER=15
-SC_DIAG_UNLOCKED_BORROW=16
-SC_DIAG_ERASED_INVOKE=18; SC_DIAG_ERASED_CLEANUP=19
-
-struct ScfgDiag:
- kind byte
- fn_id, place uint
- primary, origin, invalidation ScfgSpan
+SC_DIAG_UNLOCKED_BORROW=37
+SC_DIAG_PLACE_MOVE=16; SC_DIAG_FIELD_MOVE=17; SC_DIAG_ERASED_INVOKE=18; SC_DIAG_ERASED_CLEANUP=19; SC_DIAG_CONST_PAYLOAD=20; SC_DIAG_ENUM_PAYLOAD=21; SC_DIAG_ITER_MOVE=22; SC_DIAG_BIND_INTERIOR=23; SC_DIAG_GLOBAL_MOVE=31; SC_DIAG_RESERVED_CALL=35; SC_DIAG_OWNED_CAPTURE=36
+SC_DIAG_CAPTURE_CLOSE=38; SC_DIAG_OWNED_CLOSE=39; SC_DIAG_CAPTURE_ELEMENT=40; SC_DIAG_CAPTURE_MOVE=41
+struct ScfgDiag: kind byte, fn_id, place uint, primary, origin, invalidation ScfgSpan
 
 diag_code(kind byte) str:
  match kind:
-  SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE,SC_DIAG_TEMP_RECEIVER: "E123"
+  SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE,SC_DIAG_TEMP_RECEIVER,SC_DIAG_PLACE_MOVE,SC_DIAG_FIELD_MOVE,SC_DIAG_CONST_PAYLOAD,SC_DIAG_ENUM_PAYLOAD,SC_DIAG_ITER_MOVE,SC_DIAG_BIND_INTERIOR,SC_DIAG_GLOBAL_MOVE,SC_DIAG_CAPTURE_CLOSE,SC_DIAG_OWNED_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE: "E123"
   SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
-  SC_DIAG_ESCAPE,SC_DIAG_ERASED_INVOKE,SC_DIAG_ERASED_CLEANUP: "E122"
-  SC_DIAG_UNLOCKED_BORROW: "E122"
-  SC_DIAG_ALIAS_MUT: "E132"
+  SC_DIAG_ALIAS_MUT,SC_DIAG_RESERVED_CALL: "E132"
   SC_DIAG_NON_SEND,SC_DIAG_CELL_VIEW: "E134"
   _: "E122"
-
 diag_msg(kind byte) str:
  match kind:
   SC_DIAG_CLOSED: "use of closed/freed value"
@@ -36,13 +30,25 @@ diag_msg(kind byte) str:
   SC_DIAG_SELF_ALIAS: "self-borrowing view stored through alias into its owner"
   SC_DIAG_ESCAPE: "returned view escapes local or temporary storage"
   SC_DIAG_UNLOCKED_BORROW: "view escapes the SharedLock callback while its lock is released"
+  SC_DIAG_OWNED_CAPTURE: "owned closure cannot capture borrowed or arena-backed value"
   SC_DIAG_ERASED_INVOKE,SC_DIAG_ERASED_CLEANUP: erased.retention_message(kind==SC_DIAG_ERASED_CLEANUP)
+  SC_DIAG_CAPTURE_MOVE: "cannot move captured owning variable out of closure"
+  SC_DIAG_CAPTURE_CLOSE,SC_DIAG_CAPTURE_ELEMENT: "cannot close captured variable inside closure"
+  SC_DIAG_OWNED_CLOSE: "cannot close a captured owner inside an owned closure"
   SC_DIAG_DBL_CLOSE: "double close of owning value"
   SC_DIAG_CLOSE_MOVED: "close of moved owning value"
   SC_DIAG_UNINIT_TAKE: "take/drop of uninitialized mem.Uninit slot"
   SC_DIAG_NON_SEND: "non-Send value transferred across thread boundary"
+  SC_DIAG_RESERVED_CALL: "cannot move a value while its address is needed for a closure call"
   SC_DIAG_ALIAS_MUT: "cannot borrow value as mutable while also borrowed in the same call"
   SC_DIAG_CELL_VIEW: "interior-mutable cell requires a view-free element type"
+  SC_DIAG_PLACE_MOVE: "cannot move owning value out of indexed/dereferenced place. Borrow with '&' instead"
+  SC_DIAG_GLOBAL_MOVE: "cannot move a global owning value, borrow with '&' instead"
+  SC_DIAG_FIELD_MOVE: "cannot move owning field out of struct. Use '.take()' if available or borrow with '&'"
+  SC_DIAG_ITER_MOVE: "cannot move owning element out of iterator in 'for' (use '.iter_ref()' to borrow, '.into_iter()' to consume, or index with '&')"
+  SC_DIAG_BIND_INTERIOR: "cannot borrow interior-mutable payload by value through pointer"
+  SC_DIAG_CONST_PAYLOAD: "cannot move or mutate a borrowed owning payload"
+  SC_DIAG_ENUM_PAYLOAD: "cannot move or mutate an owning payload through an enum pointer"
   SC_DIAG_TEMP_RECEIVER: "bind the temporary receiver before calling a mutating method"
   _: "safety CFG violation"
 SC_DEP_TABLE=4; SC_DEP_EMBEDDED_TABLE=5; SC_FLAG_CARRIED=8
@@ -53,19 +59,15 @@ SC_DEP_TABLE=4; SC_DEP_EMBEDDED_TABLE=5; SC_FLAG_CARRIED=8
 struct ScfgDep:
  place, target, gen uint
  origin ScfgSpan
- kind byte
- flags byte
- storage_place uint
- storage_tail uint
+ kind, flags byte
+ storage_place, storage_tail uint
 
 pkg dep_physical(d ScfgDep) bool: (d.flags & 4)==0 && d.kind!=3
 pkg dep_closes_target(d ScfgDep) bool: dep_physical(d) && d.kind<SC_DEP_TABLE
 pkg dep_lifetime(d ScfgDep) bool: (d.flags & 4)==0
 
 /// Per-place invalidation/move/close provenance span.
-struct ScfgEvent:
- place uint
- span ScfgSpan
+struct ScfgEvent: place uint, span ScfgSpan
 
 /// Partial cleanup record for an indexed owning storage path stored in `ScfgState.pc_steps`.
 struct ScfgPartialClose:
@@ -74,9 +76,7 @@ struct ScfgPartialClose:
  span ScfgSpan
 
 /// Split-slice range bound (either constant offset or local/param scalar variable key).
-struct ScfgBound:
- val uint
- is_var bool
+struct ScfgBound: val uint, is_var bool
 
 /// Proven scalar-slice interval for a local variable `place` over `root[lo..hi]`.
 struct ScfgSplit:

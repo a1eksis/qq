@@ -1,7 +1,7 @@
 /// Borrow, close, and projected-assignment transfers for the Safety CFG solver.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*
-import safety_flags; import safety_util; import std/vec; import scfg_capture
+import scfg_captured_close; import safety_flags; import safety_util; import std/vec; import scfg_capture
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -151,8 +151,11 @@ pkg transfer_borrow(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum
    for j..st.deps.len { if st.deps[j].place==trk && dep_physical(st.deps[j]): pdeps.push(st.deps[j]) }
    if pdeps.len>0:
     for j..pdeps.len:
-     d=pdeps[j]; nt=copy_dep_place(tk, d.target, trk)
-     if nt==NO: nt=d.target | (1 << 52)
+     d=pdeps[j]
+     // A stale backing loan has no usable field address. Keep its invalidation
+     // on the owner instead of inventing a longer path on each loop pass.
+     nt=if d.gen==0 || (d.flags & 1)!=0: copy_dep_place(tk,d.target,trk) else: NO
+     if nt==NO: nt=key_root_only(d.target) | (1<<52)
      nfl=(if dir_addr && (d.flags & 1)!=0: 1 as byte else: 0 as byte) | (d.flags & 2)
      _=st.add_dep(dk, nt, d.gen, op.span, op.flags, nfl, d.storage_place, d.storage_tail)
    else: _=st.add_dep(dk, tk, 0, op.span, op.flags, addr_fl)
@@ -225,17 +228,14 @@ _close_alias_chain(sm *Sema, cfg const *Scfg, st *ScfgState, start, receiver, ro
    if !safety_util.has_u(&frontier,d.target): frontier.push(d.target)
 
 pkg transfer_close(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ subject=scfg_captured_close.subject(sm,op)
+ if scfg_captured_close.check(sm,cfg,st,op.place,subject,op.span,emit,out): return
  owned=storage_close(sm, cfg, st, op, emit, out)
  tk=place_key(cfg, op.place); trk=root_key(cfg, op.place)
  if op.place==NO || op.place>=cfg.places.len: return
  pl=cfg.places[op.place]; ps_s=pl.projection_s; ps_n=pl.projection_n
  has_idx=false
  for i in ps_s..ps_s+ps_n { if cfg.projections[i].kind==SC_PROJ_INDEX { has_idx=true; break } }
- subject=NO
- if op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_CALL:
-  cex=sm.ctx.exprs[op.origin_expr]; cee=sm.ctx.exprs[cex.a]
-  if cee.kind==EK_FIELD: subject=cee.a
-  elif cex.ival>0: subject=sm.ctx.cargs[cex.d].val
  ty=if subject<sm.einfo.len: sm.einfo[subject].ty else: NO
  ptr_close=ty<sm.tys.len && sm.tys[ty].kind==K_PTR
  pointer_alias=ptr_close || _explicit_pointer_deref(sm,subject)
@@ -305,6 +305,7 @@ pkg transfer_close(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit boo
     _mark_closed(cfg, st, d.target, op.span, false, out)
 
 _assign_value_ty(sm *Sema, cfg const *Scfg, op ScfgOp) uint:
+ if op.kind==SC_ASSIGN && op.flags==SC_VIEW_STORE: return op.aux
  if op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty!=NO && sm.einfo[op.origin_expr].ty!=T_ERR:
   return sm.einfo[op.origin_expr].ty
  if op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0:

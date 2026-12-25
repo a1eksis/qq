@@ -3,7 +3,7 @@ import ast.*; import tys.*; import scfg_ir.*; import scfg_lower_util.*; import s
 import sigs; import safety_flags; import safety_util; import drop_plan; import std/vec
 
 _init_value(w *LowerWalk, origin, dst, target_ty uint, move bool) uses alloc mem io:
- val=_expr(w,origin)
+ val=_expr(w,origin,move)
  if view_target(w.sm,origin,target_ty):
   src_p=bind_temp(w,origin,val); dst=next_generation(w,dst,src_p,false)
   expr_op(w,SC_BORROW,0,origin,dst,val,src_p,0,0,0,1)
@@ -19,11 +19,12 @@ _args(w *LowerWalk, eid uint) uint uses alloc mem io:
   ca=w.sm.ctx.cargs[ex.d+i]
   pi=if fid!=NO: param_index(w.sm,fid,ca,i) else: safety_util.arg_to_param(w.sm,eid,i)
   formal=call_param_ty(w.sm,eid,pi); slot=if pi!=NO: pi else: i
-  val=_expr(w,ca.val)
+  moving=formal!=NO && is_move_ty(w.sm,formal)
+  val=_expr(w,ca.val,moving)
   if formal!=NO && view_target(w.sm,ca.val,formal):
    dst=mk_temp(w); src=bind_temp(w,ca.val,val)
    expr_op(w,SC_BORROW,0,ca.val,dst,val,src,slot,0,0,1); val=dst
-  elif formal!=NO && is_move_ty(w.sm,formal):
+  elif moving:
    src=source_place(w,ca.val,val)
    if src<w.cfg.places.len && w.cfg.places[src].root_kind!=SC_ROOT_TEMP:
     dst=mk_temp(w); expr_op(w,SC_MOVE,0,ca.val,dst,src,NO,slot,0,0,0); val=dst
@@ -44,7 +45,8 @@ _call(w *LowerWalk, eid uint) uint uses alloc mem io:
   if is_tmp_r || is_m_call: recv_p=projected_owner(w,ce.a,recv_p,cal)
  if closes_value(w.sm, eid):
   target=if ce.kind==EK_FIELD: bind_temp(w,ce.a,cal) elif recv_p!=NO: recv_p else: close_target(w,eid,arg_s,cal)
-  expr_op(w,SC_CLOSE,0,eid,dst,target,target,NO,0,0,0)
+  usage=borrowed_payload(w,target)
+  expr_op(w,SC_CLOSE,0,eid,dst,target,target,NO,0,0,usage)
  elif nm in "write","take","take_live","drop_in_place","drop_live":
   recv=if ce.kind==EK_FIELD: ce.a else: NO
   if recv<w.sm.einfo.len && safety_flags.is_uninit_ty(w.sm,w.sm.einfo[recv].ty):
@@ -65,7 +67,7 @@ _call(w *LowerWalk, eid uint) uint uses alloc mem io:
  else: add_temp_drop(w,eid,dst)
  dst
 
-_tail_copy(w *LowerWalk, s, n, dst, eid uint) uses alloc mem io:
+_tail_copy(w *LowerWalk, s, n, dst, eid uint, take bool, returning bool=false) uses alloc mem io:
  if n==0: return
  if dst==NO { _stmts(w,s,n); return }
  dm=w.defers.len; lm=w.locals.len
@@ -73,36 +75,47 @@ _tail_copy(w *LowerWalk, s, n, dst, eid uint) uses alloc mem io:
  if !w.cfg.blocks[w.block].closed:
   last=w.sm.ctx.ids[s+n-1]; st=w.sm.ctx.stmts[last]
   if st.kind==SK_EXPR && st.a<w.sm.ctx.exprs.len:
-   v=_expr(w,st.a); branch_value(w,eid,st.a,v,dst)
-  else: _stmt(w,last,dst,eid)
+   v=_expr(w,st.a,take,returning); branch_value(w,eid,st.a,v,dst,take,returning)
+  else: _stmt(w,last,dst,eid,take,returning)
  _leave_scope(w,dm,lm)
 
-_catch_expr(w *LowerWalk, eid,res uint) uses alloc mem io:
- ex=w.sm.ctx.exprs[eid]; val=_expr(w,ex.a); join=new_block(w); probe_blk=w.block
+_catch_expr(w *LowerWalk, eid,res uint, take bool) uses alloc mem io:
+ ex=w.sm.ctx.exprs[eid]; val=_expr(w,ex.a,take); join=new_block(w); probe_blk=w.block
  for i..ex.c:
   ar=w.sm.ctx.carms[ex.b+i]; body=new_block(w); next=new_block(w)
   w.block=probe_blk; expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,val,NO,ar.tag_s,body,next,1)
-  w.block=body; _tail_copy(w,ar.b_s,ar.b_n,res,eid)
+  w.block=body; _tail_copy(w,ar.b_s,ar.b_n,res,eid,take)
   if !w.cfg.blocks[w.block].closed: expr_goto(w,join,eid)
   probe_blk=next
  // The success edge carries the original value. Handled errors already wrote their own tails.
- w.block=probe_blk; branch_value(w,eid,ex.a,val,res); expr_goto(w,join,eid)
+ w.block=probe_blk; branch_value(w,eid,ex.a,val,res,take); expr_goto(w,join,eid)
  w.block=join
 
-_expr(w *LowerWalk, eid uint) uint uses alloc mem io:
+// A cast or the first operand of ? and ?? is evaluated before dispatch.
+_operand(w *LowerWalk, eid uint, take bool, returning bool=false) uint uses alloc mem io:
+ val=_expr(w,eid,take,returning)
+ if take && eid<w.sm.einfo.len && is_move_ty(w.sm,w.sm.einfo[eid].ty) && !(returning && w.sm.ctx.exprs[eid].kind==EK_FIELD):
+  dst=move_named(w,eid,val,NO)
+  if dst!=NO: return dst
+ val
+
+_expr(w *LowerWalk, eid uint, take bool=false, returning bool=false, callback bool=false) uint uses alloc mem io:
  if eid==NO || eid>=w.sm.ctx.exprs.len || w.depth>=512 { w.cfg.failed=true; return NO }
  w.depth++; ex=w.sm.ctx.exprs[eid]; k=ex.kind; w.cfg.cover_expr(k)
+ if callback && computed_receiver(w.sm,eid): take=true
  dst=mk_temp(w); a=NO; b=NO
  match k:
   EK_INT,EK_FLOAT,EK_BOOL,EK_CHAR,EK_STR,EK_NONE,EK_DOTIDENT:
    expr_op(w,SC_ASSIGN,0,eid,dst,NO,NO,0,0,0,0)
   EK_IDENT:
-   src=lower_place(w,eid); expr_op(w,SC_COPY,0,eid,dst,src,src,0,0,0,0)
+   src=lower_place(w,eid); usage=projection_use(w,eid,src,take,returning)
+   expr_op(w,SC_COPY,0,eid,dst,src,src,0,0,0,usage)
    if eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_FNVAL: expr_op(w,SC_CHECK_SEND,1,eid,NO,NO,NO,eid,0,0,0)
   EK_UNARY,EK_DEREF,EK_FIELD,EK_GENERIC_REF:
-   a=_expr(w,if k==EK_UNARY: ex.b else: ex.a); pl=if k in EK_DEREF,EK_FIELD: lower_place(w,eid) else: NO
+   a=_expr(w,if k==EK_UNARY: ex.b else: ex.a,callback=k==EK_FIELD && (callback || callback_field(w.sm,eid))); pl=if k in EK_DEREF,EK_FIELD: lower_place(w,eid) else: NO
    is_sc=eid<w.sm.einfo.len && is_scalar_expr(w.sm,eid,w.sm.einfo[eid].ty)
-   expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,pl,0,0,0,0)
+   usage=projection_use(w,eid,pl,take,returning)
+   expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,pl,0,0,0,usage)
    if k in EK_FIELD,EK_GENERIC_REF && eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_FNVAL: expr_op(w,SC_CHECK_SEND,1,eid,NO,NO,NO,eid,0,0,0)
   EK_BINARY:
    if ex.a in BO_LAND,BO_LOR:
@@ -119,60 +132,61 @@ _expr(w *LowerWalk, eid uint) uint uses alloc mem io:
    a=_expr(w,ex.a); for i..ex.c: b=_expr(w,w.sm.ctx.ids[ex.b+i])
    expr_op(w,SC_ASSIGN,0,eid,dst,a,b,ex.b,ex.c,0,0)
   EK_CAST:
-   a=_expr(w,ex.b); is_view=false
+   is_view=false
    if eid<w.sm.einfo.len && ex.b<w.sm.einfo.len:
     is_view=view_target(w.sm,ex.b,w.sm.einfo[eid].ty)
-   place=if is_view: bind_temp(w,ex.b,a) else: NO
+   a=_operand(w,ex.b,take && !is_view,returning); place=if is_view: bind_temp(w,ex.b,a) else: NO
    expr_op(w,if is_view: SC_BORROW else: SC_ASSIGN,0,eid,dst,a,place,0,0,0,if is_view: 1 else: 0)
   EK_ADDROF:
    a=_expr(w,ex.a); ap=address_place(w,ex.a,a,0); expr_op(w,SC_BORROW,0,eid,dst,a,ap,0,0,0,1)
   EK_CALL: dst=_call(w,eid)
   EK_INDEX:
-   a=_expr(w,ex.a); b=_expr(w,ex.b)
+   a=_expr(w,ex.a,callback=callback); b=_expr(w,ex.b)
    is_sc=eid<w.sm.einfo.len && is_scalar_expr(w.sm,eid,w.sm.einfo[eid].ty)
-   expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,b,0,0,0,0)
+   usage=projection_use(w,eid,b,take,returning)
+   expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,b,0,0,0,usage)
   EK_SLICE:
    a=_expr(w,ex.a); if ex.b!=NO { _= _expr(w,ex.b) }; if ex.c!=NO { _= _expr(w,ex.c) }
    sp=bind_temp(w,ex.a,a); expr_op(w,SC_BORROW,0,eid,dst,a,sp,ex.b,ex.c,0,1)
   EK_STRUCT:
+   if w.block!=w.cfg.entry: expr_op(w,SC_UNINIT,0,eid,NO,NO,dst,0,0,0,1)
    for i..ex.c:
     lf=w.sm.ctx.lfields[ex.b+i]; ft=struct_field(w.sm,w.sm.einfo[eid].ty,lf,i)
     fidx=struct_field_idx(w.sm,w.sm.einfo[eid].ty,lf,i)
     fp=proj_place(w,dst,SC_PROJ_FIELD,fidx,eid); _init_value(w,lf.val,fp,ft,ft!=NO && is_move_ty(w.sm,ft))
-   if eid<w.sm.einfo.len && check_send_decl(w.sm,w.sm.einfo[eid].ty):
-    expr_op(w,SC_CHECK_SEND,2,eid,NO,dst,NO,w.sm.einfo[eid].ty,0,0,0)
+   if eid<w.sm.einfo.len && check_send_decl(w.sm,w.sm.einfo[eid].ty): expr_op(w,SC_CHECK_SEND,2,eid,NO,dst,NO,w.sm.einfo[eid].ty,0,0,0)
    expr_op(w,SC_ASSIGN,0,eid,dst,NO,NO,ex.b,ex.c,0,0)
   EK_ARRAY:
+   if w.block!=w.cfg.entry: expr_op(w,SC_UNINIT,0,eid,NO,NO,dst,0,0,0,1)
    elem=array_elem(w.sm,w.sm.einfo[eid].ty)
    for i..ex.b:
-    item=w.sm.ctx.ids[ex.a+i]; fp=proj_place(w,dst,SC_PROJ_FIELD,i,eid)
-    _init_value(w,item,fp,elem,elem!=NO && is_move_ty(w.sm,elem))
+    idx=w.sm.ctx.ids[ex.a+i]; fp=proj_place(w,dst,SC_PROJ_FIELD,i,eid); _init_value(w,idx,fp,elem,elem!=NO && is_move_ty(w.sm,elem))
    expr_op(w,SC_ASSIGN,0,eid,dst,NO,NO,ex.a,ex.b,0,0)
-  EK_IF: _if(w,ex.a,eid,dst,eid)
-  EK_MATCH: _match(w,ex.a,ex.b,ex.c,dst,eid)
+  EK_IF: _if(w,ex.a,eid,dst,eid,take,returning)
+  EK_MATCH: _match(w,ex.a,ex.b,ex.c,dst,eid,NO,take,returning)
   EK_TRY:
-   a=_expr(w,ex.a); yes=new_block(w); no=new_block(w); join=new_block(w)
+   a=_operand(w,ex.a,take); yes=new_block(w); no=new_block(w); join=new_block(w)
    expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,a,NO,0,yes,no,1)
    w.block=no; _cleanup(w,0,0,eid,ex.file,ex.line,ex.col,NO,false)
    expr_op(w,SC_EXIT,SC_RETURN,eid,NO,a,NO,0,NO,0,1)
-   w.block=yes; branch_value(w,eid,ex.a,a,dst); expr_goto(w,join,eid); w.block=join
-  EK_CATCH: _catch_expr(w,eid,dst)
+   w.block=yes; branch_value(w,eid,ex.a,a,dst,false); expr_goto(w,join,eid); w.block=join
+  EK_CATCH: _catch_expr(w,eid,dst,take)
   EK_COALESCE:
-   a=_expr(w,ex.a); yes=new_block(w); no=new_block(w); join=new_block(w)
+   a=_operand(w,ex.a,take); yes=new_block(w); no=new_block(w); join=new_block(w)
    expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,a,NO,0,yes,no,0)
-   w.block=yes; branch_value(w,eid,ex.a,a,dst); expr_goto(w,join,eid)
-   w.block=no; b=_expr(w,ex.b); branch_value(w,eid,ex.b,b,dst)
+   w.block=yes; branch_value(w,eid,ex.a,a,dst,false); expr_goto(w,join,eid)
+   w.block=no; b=_expr(w,ex.b,take); branch_value(w,eid,ex.b,b,dst,take)
    expr_goto(w,join,eid); w.block=join
   EK_TRUST:
    expr_op(w,SC_TRUST,SC_TRUST_ENTER,eid,NO,NO,NO,ex.a,ex.b,0,0)
-   _tail_copy(w,ex.a,ex.b,dst,eid)
+   _tail_copy(w,ex.a,ex.b,dst,eid,take,returning)
    if !w.cfg.blocks[w.block].closed: expr_op(w,SC_TRUST,SC_TRUST_EXIT,eid,NO,NO,NO,0,0,0,0)
   EK_LAMBDA:
    if eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_CLOSURE:
     cs=w.sm.einfo[eid].r3; cn=w.sm.einfo[eid].r4; par_n=param_count(w.sm,w.cfg.fn_id)
     for ci..cn:
      cp=w.sm.caps[cs+ci]
-     cp_p=if cp.is_self: mk_root(w,SC_ROOT_PARAM,0,0) elif cp.outer_cap!=NO: mk_root(w,SC_ROOT_PARAM,100000+cp.outer_cap,0) elif cp.outer_lid<par_n: mk_root(w,SC_ROOT_PARAM,cp.outer_lid+1,0) else: mk_root(w,SC_ROOT_LOCAL,cp.outer_lid,0)
+     cp_p=if cp.outer_cap!=NO: mk_root(w,SC_ROOT_PARAM,SC_CAPTURE_BASE+cp.outer_cap,0) elif cp.is_self: mk_root(w,SC_ROOT_PARAM,0,0) elif cp.outer_lid<par_n: mk_root(w,SC_ROOT_PARAM,cp.outer_lid+1,0) else: mk_root(w,SC_ROOT_LOCAL,cp.outer_lid,0)
      expr_op(w,SC_BORROW,3,eid,dst,cp_p,cp_p,ci,0,0,1)
    expr_op(w,SC_ASSIGN,0,eid,dst,NO,NO,ex.a,ex.b,0,0)
   EK_FSTR:
@@ -203,7 +217,8 @@ _cleanup(w *LowerWalk, dm, lm uint, origin, file, line, col uint, skip_p uint=NO
  drop_locals(w,lm,origin,file,line,col,skip_p,pop)
 
 _return(w *LowerWalk, sid, eid, mode uint) uses alloc mem io:
- st=w.sm.ctx.stmts[sid]; v=if eid==NO: NO else: _expr(w,eid)
+ target=if mode!=0 && eid<w.sm.einfo.len: w.sm.einfo[eid].ty else: w.ret_ty
+ st=w.sm.ctx.stmts[sid]; v=if eid==NO: NO else: _expr(w,eid,is_move_ty(w.sm,target),true)
  if eid!=NO && mode==0 && view_target(w.sm,eid,w.ret_ty):
   dst=mk_temp(w); src=bind_temp(w,eid,v); expr_op(w,SC_BORROW,0,eid,dst,v,src,0,0,0,1); v=dst
  skip_p=if eid!=NO && eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind==EK_IDENT && (mode!=0 || !view_target(w.sm,eid,w.ret_ty)): lower_place(w,eid) else: NO
@@ -212,41 +227,61 @@ _return(w *LowerWalk, sid, eid, mode uint) uses alloc mem io:
  stmt_op(w,SC_EXIT,SC_RETURN,sid,NO,v,NO,0,0,0,mode as byte)
  w.cfg.blocks[w.block].closed=true
 
+// A cast of a named condition still transfers only on the binding arm.
+_binding_value(w *LowerWalk, eid uint, bind bool) uint uses alloc mem io:
+ _expr(w,eid,bind && eid<w.sm.ctx.exprs.len && w.sm.ctx.exprs[eid].kind!=EK_CAST)
+
+// Resolve a named optional before a binding such as "if x=x" shadows it.
+_optional_value(w *LowerWalk, eid uint, bind bool) uint uses alloc mem io:
+ if !bind || eid>=w.sm.einfo.len: return _expr(w,eid)
+ ty=w.sm.einfo[eid].ty
+ moving=ty<w.sm.tys.len && w.sm.tys[ty].kind==K_OPT && is_move_ty(w.sm,ty)
+ src=if moving: binding_base(w,eid,ty) else: eid
+ val=_binding_value(w,src,!borrowed_optional(w,eid))
+ if moving && !w.cfg.failed && w.sm.einfo[src].rk==RK_LOCAL: lower_place(w,src) else: val
+
 // Statement and expression branches can both be the value of an enclosing block.
-_if(w *LowerWalk, id, origin, dst, eid uint) uses alloc mem io:
- d=w.sm.ctx.ifs[id]; cond=_expr(w,d.cond)
+_if(w *LowerWalk, id, origin, dst, eid uint, take bool, returning bool=false) uses alloc mem io:
+ d=w.sm.ctx.ifs[id]; cond=_optional_value(w,d.cond,d.has_bind)
  yes=new_block(w); no=new_block(w); join=new_block(w)
- expr_op(w,SC_EXIT,SC_BRANCH,origin,NO,cond,NO,0,yes,no,0)
+ expr_op(w,SC_EXIT,SC_BRANCH,if d.has_bind: d.cond else: origin,NO,cond,NO,0,yes,no,0)
  w.block=yes; dm=w.defers.len; lm=w.locals.len
  if d.has_bind && id<w.sm.if_var.len: bind_opt(w,w.sm.if_var[id],w.sm.if_ty[id],d.cond,cond)
- _tail_copy(w,d.th_s,d.th_n,dst,eid); _leave_scope(w,dm,lm)
+ _tail_copy(w,d.th_s,d.th_n,dst,eid,take,returning); _leave_scope(w,dm,lm,cond=d.cond)
  if !w.cfg.blocks[w.block].closed: expr_goto(w,join,origin)
  probe_blk=no
  for i..d.el_n:
   el=w.sm.ctx.elifs[d.el_s+i]; w.block=probe_blk
   nxt=if i+1<d.el_n || d.eb_n>0: new_block(w) else: join
-  ec=_expr(w,el.cond); body=new_block(w)
-  expr_op(w,SC_EXIT,SC_BRANCH,origin,NO,ec,NO,0,body,nxt,0)
+  ec=_optional_value(w,el.cond,el.has_bind); body=new_block(w)
+  expr_op(w,SC_EXIT,SC_BRANCH,if el.has_bind: el.cond else: origin,NO,ec,NO,0,body,nxt,0)
   w.block=body; dm=w.defers.len; lm=w.locals.len
   if el.has_bind && d.el_s+i<w.sm.elif_var.len: bind_opt(w,w.sm.elif_var[d.el_s+i],w.sm.elif_ty[d.el_s+i],el.cond,ec)
-  _tail_copy(w,el.b_s,el.b_n,dst,eid); _leave_scope(w,dm,lm)
+  _tail_copy(w,el.b_s,el.b_n,dst,eid,take,returning); _leave_scope(w,dm,lm,cond=el.cond)
   if !w.cfg.blocks[w.block].closed: expr_goto(w,join,origin)
   probe_blk=nxt
  if probe_blk!=join:
   w.block=probe_blk
-  if d.eb_n>0: _tail_copy(w,d.eb_s,d.eb_n,dst,eid)
+  if d.eb_n>0: _tail_copy(w,d.eb_s,d.eb_n,dst,eid,take,returning)
   if !w.cfg.blocks[w.block].closed: expr_goto(w,join,origin)
  w.block=join
 
-_match(w *LowerWalk, scrut,s,n,dst,eid uint, sid uint=NO) uses alloc mem io:
- scr=_expr(w,scrut); join=new_block(w); probe_blk=w.block
+_match(w *LowerWalk, scrut,s,n,dst,eid,sid uint, take bool, returning bool=false) uses alloc mem io:
+ ty=if scrut<w.sm.einfo.len: w.sm.einfo[scrut].ty else: NO
+ owned=ty<w.sm.tys.len && w.sm.tys[ty].kind==K_ENUM && is_move_ty(w.sm,ty)
+ base=match_base(w,scrut,ty,owned)
+ scr=if base==NO: _binding_value(w,scrut,true) else: _expr(w,base)
+ input=match_input(w,base,scr,owned && n>0); source=input.source
+ join=new_block(w); probe_blk=w.block
  for i..n:
-  ar=w.sm.ctx.arms[s+i]; body=new_block(w); nxt=if i+1<n: new_block(w) else: join
+  ar=w.sm.ctx.arms[s+i]; body=new_block(w)
+  nxt=if i+1<n: new_block(w) elif safety_util.match_is_exhaustive(w.sm,ty,s,n): body else: join
   w.block=probe_blk
-  if sid==NO: expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,scr,NO,ar.p_s,body,nxt,0)
-  else: stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,scr,NO,ar.p_s,body,nxt,0)
+  if sid==NO: expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,source,NO,ar.p_s,body,nxt,0)
+  else: stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,source,NO,ar.p_s,body,nxt,0)
   w.block=body; dm=w.defers.len; lm=w.locals.len
-  bind_match_arm(w,ar,scrut,scr); _tail_copy(w,ar.b_s,ar.b_n,dst,eid); _leave_scope(w,dm,lm)
+  bind_match_arm(w,ar,scrut,input)
+  _tail_copy(w,ar.b_s,ar.b_n,dst,eid,take,returning); _leave_scope(w,dm,lm,ar.line,ar.col)
   if !w.cfg.blocks[w.block].closed:
    if sid==NO: expr_goto(w,join,eid)
    else { st=w.sm.ctx.stmts[sid]; goto_blk(w,join,NO,st.file,st.line,st.col) }
@@ -257,24 +292,20 @@ _loop(w *LowerWalk, sid uint, cond_e, seed, range_hi, body_s, body_n, filter_e, 
  st=w.sm.ctx.stmts[sid]; head=new_block(w); body=new_block(w); done=new_block(w)
  stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,NO,NO,0,head,head,0)
  dm=w.defers.len; lm=w.locals.len; w.block=head; cond=NO
- if mode==0: cond=_expr(w,cond_e)
+ if mode==0: cond=_optional_value(w,cond_e,st.flag)
  else { cond=mk_temp(w); stmt_op(w,SC_CALL,if mode==1: 5 else: 4,sid,cond,seed,NO,range_hi,0,0,0) }
  stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,cond,NO,0,body,done,0)
  w.loops.push(LoopEntry{brk=done cont=head defer_mark=dm local_mark=lm})
  w.block=body
  if mode==0 && st.flag && sid<w.sm.sinfo.len:
   si=w.sm.sinfo[sid]
-  if si.var_id!=NO:
-   p=mk_root(w,SC_ROOT_LOCAL,si.var_id,0)
-   w.locals.push(LocalEntry{place=p ty=si.var_ty stmt=sid})
-   moving=is_move_ty(w.sm,si.var_ty)
-   stmt_op(w,if moving: SC_MOVE else: SC_COPY,0,sid,p,cond,p,0,0,0,0)
+  bind_opt(w,si.var_id,si.var_ty,cond_e,cond)
  elif mode==2 && sid<w.sm.sinfo.len:
   si=w.sm.sinfo[sid]
   if si.var_id!=NO:
    p=mk_root(w,SC_ROOT_LOCAL,si.var_id,0)
    w.locals.push(LocalEntry{place=p ty=si.var_ty stmt=sid})
-   stmt_op(w,SC_COPY,0,sid,p,cond,p,0,0,0,0)
+   stmt_op(w,SC_COPY,0,sid,p,cond,NO,0,0,0,0)
  if w.temp_drops.len>0: flush_temp_drops(w,st.file,st.line,st.col,cond)
  if filter_e!=NO:
   fv=_expr(w,filter_e); pass=new_block(w); skip=new_block(w)
@@ -304,20 +335,24 @@ _lvalue(w *LowerWalk, eid uint) uint uses alloc mem io:
  pl
 
 _assign(w *LowerWalk, sid uint, lhs, rhs uint, mode uint) uint uses alloc mem io:
- st=w.sm.ctx.stmts[sid]; dst=_lvalue(w,lhs); src=_expr(w,rhs)
+ dst=_lvalue(w,lhs); base=w.temp_base; done=NO
+ if mode==AO_QQ { done=coalesce_branch(w,sid,dst); mode=AO_SET }
  k=if mode==AO_SET && rhs<w.sm.einfo.len && is_move_ty(w.sm,w.sm.einfo[rhs].ty): SC_MOVE else: SC_ASSIGN
- keep=if k==SC_MOVE: src else: NO
- if lhs<w.sm.einfo.len && view_target(w.sm,rhs,w.sm.einfo[lhs].ty):
+ view=lhs<w.sm.einfo.len && view_target(w.sm,rhs,w.sm.einfo[lhs].ty)
+ src=_expr(w,rhs,k==SC_MOVE && !view); keep=if k==SC_MOVE: src else: NO
+ if view:
   source=bind_temp(w,rhs,src); dst=next_generation(w,dst,source,false)
-  stmt_op(w,SC_BORROW,mode,sid,dst,src,source,0,0,0,1); keep=NO
+  loan=mk_temp(w); expr_op(w,SC_BORROW,0,rhs,loan,src,source,0,0,0,1)
+  stmt_op(w,SC_ASSIGN,mode,sid,dst,loan,dst,w.sm.einfo[lhs].ty,0,0,SC_VIEW_STORE); keep=NO
  else:
   source=if k==SC_MOVE: source_place(w,rhs,src) else: src; dst=next_generation(w,dst,source,k==SC_MOVE)
-  stmt_op(w,k as byte,mode,sid,dst,source,dst,0,0,0,0)
+  stmt_op(w,k as byte,if k==SC_MOVE: 0 else: mode,sid,dst,source,dst,0,0,0,0)
   // A first assignment binds an inferred local for the lifetime of this scope.
   if k==SC_MOVE && sid<w.sm.sinfo.len && w.sm.sinfo[sid].is_new:
    w.locals.push(LocalEntry{place=dst ty=w.sm.einfo[rhs].ty stmt=sid})
  if lhs<w.sm.einfo.len && check_send_decl(w.sm,w.sm.einfo[lhs].ty):
   stmt_op(w,SC_CHECK_SEND,2,sid,NO,dst,NO,w.sm.einfo[lhs].ty,0,0,0)
+ if done!=NO { coalesce_join(w,sid,done,base,keep); return NO }
  keep
 
 _loop_jump(w *LowerWalk, sid uint, is_brk bool) uses alloc mem io:
@@ -328,7 +363,7 @@ _loop_jump(w *LowerWalk, sid uint, is_brk bool) uses alloc mem io:
  stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,NO,NO,0,tgt,tgt,0)
  w.cfg.blocks[w.block].closed=true
 
-_stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
+_stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO, take bool=false, returning bool=false) uses alloc mem io:
  if sid==NO || sid>=w.sm.ctx.stmts.len { w.cfg.failed=true; return }
  st=w.sm.ctx.stmts[sid]; k=st.kind; w.cfg.cover_stmt(k)
  if w.cfg.blocks[w.block].closed: return
@@ -339,7 +374,7 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
  match k:
   SK_EXPR: _= _expr(w,st.a)
   SK_DECL:
-   v=if st.b==NO: NO else: _expr(w,st.b)
+   moving=is_move_ty(w.sm,si.var_ty); v=if st.b==NO: NO else: _expr(w,st.b,moving)
    if si.var_id!=NO:
     p=mk_root(w,SC_ROOT_LOCAL,si.var_id,0); ty=si.var_ty
     if st.b!=NO || !is_owns_ty(w.sm,ty): w.locals.push(LocalEntry{place=p ty=ty stmt=sid})
@@ -348,10 +383,11 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
       source=bind_temp(w,st.b,v); p=next_generation(w,p,source,false)
       stmt_op(w,SC_BORROW,0,sid,p,v,source,0,0,0,1)
      else:
-      moving=is_move_ty(w.sm,ty); source=if moving: source_place(w,st.b,v) else: v; p=next_generation(w,p,source,moving)
+      source=if moving: source_place(w,st.b,v) else: v; p=next_generation(w,p,source,moving)
       if moving: keep_temp=v
-      stmt_op(w,if moving: SC_MOVE else: SC_COPY,0,sid,p,source,p,0,0,0,0)
+      stmt_op(w,if moving: SC_MOVE else: SC_COPY,0,sid,p,source,binding_place(p,moving),0,0,0,0)
     elif safety_flags.is_uninit_ty(w.sm,ty): stmt_op(w,SC_UNINIT,0,sid,p,NO,p,0,0,0,0)
+    elif is_owns_ty(w.sm,ty): stmt_op(w,SC_UNINIT,0,sid,p,NO,p,0,0,0,1)
     if check_send_decl(w.sm,ty): stmt_op(w,SC_CHECK_SEND,2,sid,NO,p,NO,ty,0,0,0)
   SK_ASSIGN: keep_temp=_assign(w,sid,st.a,st.c,st.b)
   SK_INCDEC:
@@ -366,14 +402,14 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
    else: _return(w,sid,st.c,1)
    w.block=pass
   SK_BREAK,SK_CONT: _loop_jump(w,sid,k==SK_BREAK)
-  SK_IF: _if(w,st.a,w.sm.ctx.ifs[st.a].cond,dst_out,eid)
+  SK_IF: _if(w,st.a,w.sm.ctx.ifs[st.a].cond,dst_out,eid,take,returning)
   SK_WHILE: _loop(w,sid,st.a,NO,NO,st.b,st.c,NO,0)
   SK_FOR_RANGE:
    lo=_expr(w,st.a); hi=_expr(w,st.b); _loop(w,sid,NO,lo,hi,st.c,st.d,st.filter,1)
   SK_FOR_ITER:
-   it=_expr(w,st.a); iter=mk_temp(w); stmt_op(w,SC_CALL,3,sid,iter,it,NO,0,0,0,0)
+   it=_expr(w,st.a); iter=mk_temp(w); stmt_op(w,SC_CALL,3,sid,iter,it,NO,0,0,0,if is_move_ty(w.sm,si.var_ty): 1 else: 0)
    _loop(w,sid,NO,iter,NO,st.c,st.d,st.b,2)
-  SK_MATCH: _match(w,st.a,st.b,st.c,dst_out,eid,sid)
+  SK_MATCH: _match(w,st.a,st.b,st.c,dst_out,eid,sid,take,returning)
   SK_DEFER: w.defers.push(DeferEntry{s=st.a n=st.b stmt=sid})
   SK_WITH:
    v=_expr(w,st.a); place=bind_temp(w,st.a,v)
@@ -381,7 +417,7 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
    if dst!=NO: w.locals.push(LocalEntry{place=dst ty=si.var_ty stmt=sid})
    stmt_op(w,SC_BORROW,2,sid,dst,v,place,0,0,0,0)
   SK_USE:
-   v=_expr(w,st.a)
+   v=_expr(w,st.a,true)
    if si.var_id!=NO:
     p=mk_root(w,SC_ROOT_LOCAL,si.var_id,0); w.locals.push(LocalEntry{place=p ty=si.var_ty stmt=sid managed=true})
     source=source_place(w,st.a,v); p=next_generation(w,p,source,true); keep_temp=v
@@ -389,10 +425,10 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO) uses alloc mem io:
     if check_send_decl(w.sm,si.var_ty): stmt_op(w,SC_CHECK_SEND,2,sid,NO,p,NO,si.var_ty,0,0,0)
   SK_TRUST:
    stmt_op(w,SC_TRUST,SC_TRUST_ENTER,sid,NO,NO,NO,st.a,st.b,0,0)
-   _tail_copy(w,st.a,st.b,dst_out,eid)
+   _tail_copy(w,st.a,st.b,dst_out,eid,take,returning)
    if !w.cfg.blocks[w.block].closed: stmt_op(w,SC_TRUST,SC_TRUST_EXIT,sid,NO,NO,NO,0,0,0,0)
   SK_UNPACK:
-   v=_expr(w,st.c); keep_temp=v
+   v=_expr(w,st.c,true); keep_temp=v
    vty=if st.c<w.sm.einfo.len: w.sm.einfo[st.c].ty else: NO
    owning=is_owns_ty(w.sm,vty)
    base=if owning: source_place(w,st.c,v) else: v
@@ -419,9 +455,12 @@ _stmts(w *LowerWalk, s, n uint) uses alloc mem io:
  for i..n { if w.cfg.blocks[w.block].closed: break; _stmt(w,w.sm.ctx.ids[s+i]) }
  _leave_scope(w,dm,lm)
 
-_leave_scope(w *LowerWalk, dm,lm uint) uses alloc mem io:
+_leave_scope(w *LowerWalk, dm,lm uint, line uint=0, col uint=0, cond uint=NO) uses alloc mem io:
  if !w.cfg.blocks[w.block].closed:
-  sp=w.source; _cleanup(w,dm,lm,NO,sp.file,sp.line,sp.col)
+  sp=w.source
+  if cond<w.sm.ctx.exprs.len { e=w.sm.ctx.exprs[cond]; sp.line=e.line; sp.col=e.col }
+  elif line!=0 { sp.line=line; sp.col=col }
+  _cleanup(w,dm,lm,NO,sp.file,sp.line,sp.col)
  else:
   if w.defers.len>dm: w.defers.truncate(dm)
   if w.locals.len>lm: w.locals.truncate(lm)
@@ -445,14 +484,14 @@ lower_fn(sm *Sema, fid uint) Scfg uses alloc mem io:
   if ls.kind==SK_EXPR && ls.a<sm.ctx.exprs.len:
    for i..f.body_n-1 { if cfg.blocks[w.block].closed: break; _stmt(&w,sm.ctx.ids[f.body_s+i]) }
    if !cfg.blocks[w.block].closed:
-    ret_v=_expr(&w,ls.a)
+    ret_v=_expr(&w,ls.a,is_move_ty(sm,f.ret),true)
     is_vw=view_target(w.sm,ls.a,f.ret)
     if is_vw { dst=mk_temp(&w); sp=bind_temp(&w,ls.a,ret_v); expr_op(&w,SC_BORROW,0,ls.a,dst,ret_v,sp,0,0,0,1); ret_v=dst }
     skip_p=if sm.ctx.exprs[ls.a].kind==EK_IDENT && !is_vw: lower_place(&w,ls.a) else: NO
     flush_temp_drops(&w,f.file,f.line,f.col,ret_v)
     _cleanup(&w,0,0,NO,f.file,f.line,f.col,skip_p)
   elif ls.kind in SK_IF,SK_MATCH,SK_TRUST:
-   ret_v=mk_temp(&w); _tail_copy(&w,f.body_s,f.body_n,ret_v,NO)
+   ret_v=mk_temp(&w); _tail_copy(&w,f.body_s,f.body_n,ret_v,NO,is_move_ty(sm,f.ret),true)
    if !cfg.blocks[w.block].closed: flush_temp_drops(&w,f.file,f.line,f.col,ret_v)
   else: _stmts(&w,f.body_s,f.body_n)
  else: _stmts(&w,f.body_s,f.body_n)

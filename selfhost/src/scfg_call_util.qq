@@ -76,9 +76,19 @@ pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, cs ScfgFnSum, op
  if re==NO || re>=sm.einfo.len: return false
  ty=sm.einfo[re].ty
  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: ty=sm.tys[ty].a
- if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT || _is_owning_ty(sm, ty): return false
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
  si=sm.structs[sm.tys[ty].a]
+ owning=_is_owning_ty(sm,ty)
+ if owning && cs.ret_self_anchor==0: return false
  use rks=vec.new<uint>(); receiver_keys(sm, cfg, st, op, &rks)
+ if owning:
+  // Keep the owner lifetime and track changes to borrowed scalar fields separately.
+  for key in rks:
+   for fi..63:
+    if fi>=si.f_n || (cs.ret_self_anchor & (1<<fi))==0: continue
+    ft=sm.sfields[si.f_s+fi].ty
+    if ft>=T_BOOL && ft<=T_F64: _=st.add_dep(dst,compose_field_key(key,fi),0,op.span,0,4)
+  return false
  use pend=vec.new<ScfgDep>()
  for ri..rks.len:
   root=rks[ri]

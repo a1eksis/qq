@@ -25,6 +25,8 @@ use global::lower_global;
 
 // Propagate ownership, Send and view facts once per program.
 const OWN: u8 = 8;
+// This bit stays on the declaring type even when ownership propagates to a container.
+const EXPLICIT_CLOSE: u8 = 4;
 // Cell and Uninit can require moves without an implicit destructor.
 const MOVE: u8 = 16;
 const SEND: u8 = 32;
@@ -67,7 +69,7 @@ impl Facts {
         for (i, ty) in types.tys.iter().enumerate() {
             let id = TyId(i as u32);
             let mut edge = |child: TyId, mask| parents[child.0 as usize].push((i, mask));
-            if super::layout::value_node(types, id, false).is_some_and(|n| closes[n]) { flags[i] |= OWN | MOVE; }
+            if super::layout::value_node(types, id, false).is_some_and(|n| closes[n]) { flags[i] |= OWN | MOVE | EXPLICIT_CLOSE; }
             if send_container_args(types, modules, id).is_some() { flags[i] |= SEND; }
             if matches!(ty, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. }) {
                 flags[i] |= ESCAPE;
@@ -139,6 +141,7 @@ struct Walker<'a> {
     locals: Vec<Local>,
     bindings: Vec<(&'a str, u32)>,
     generations: Vec<u32>,
+    borrowed_payloads: Vec<(u32, u8)>,
     temp_drops: Vec<(ExprId, u32)>,
     temp_base: usize,
 }
@@ -241,7 +244,7 @@ impl<'a> Walker<'a> {
             Expr::Ident(_) => match res {
                 Some(ExprRes::Global(g)) => self.root(SC_ROOT_GLOBAL, g.0),
                 Some(ExprRes::Local(name)) => self.local(name),
-                Some(ExprRes::Capture(i, _)) => self.root(SC_ROOT_PARAM, 100_000 + *i as u32),
+                Some(ExprRes::Capture(i, _)) => self.root(SC_ROOT_PARAM, SC_CAPTURE_BASE as u32 + *i as u32),
                 Some(ExprRes::SelfField(_, f)) => {
                     let base = self.root(SC_ROOT_PARAM, 0);
                     self.project(base, SC_PROJ_FIELD, *f as u32, id)
@@ -314,6 +317,11 @@ impl<'a> Walker<'a> {
         }
     }
     fn source_place(&mut self, id: ExprId, value: u32) -> u32 {
+        // A rejected projection never transferred its owner. Keep the value
+        // for subsequent operations without moving the original place.
+        if self.cfg.ops.last().is_some_and(|o| o.kind == SC_COPY && o.origin_expr == id.0
+            && o.dst == value && matches!(o.flags, SC_TAKE_PLACE | SC_TAKE_FIELD | SC_TAKE_GLOBAL | SC_TAKE_CAPTURE
+                | SC_CONST_PAYLOAD | SC_ENUM_PAYLOAD)) { return value; }
         match self.expr(id) {
             Expr::Ident(_) | Expr::Field { .. } | Expr::Deref(_) | Expr::Index { .. } => self.bind_temp(id, value),
             _ => value,
@@ -358,7 +366,7 @@ fn is_send_call(name: &str) -> bool {
 
 impl Walker<'_> {
     fn argument(&mut self, id: ExprId, pi: usize, ty: Option<TyId>) -> u32 {
-        let val = self.expr_value(id);
+        let val = self.input(id, ty.is_some_and(|t| self.facts.moves(t)));
         let Some(t) = ty else { return val };
         if self.view_target(id, t) {
             let dst = self.temp();
@@ -417,7 +425,7 @@ impl Walker<'_> {
                 Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))) {
             place = recv.map_or(cal, |base| self.projected_owner(base, place, cal));
         }
-        let call = match name {
+        let mut call = match name {
             _ if summary::closes_value(self.c, id.0) => {
                 let p = if let Some(base) = recv {
                     self.bind_temp(base, cal)
@@ -441,6 +449,7 @@ impl Walker<'_> {
                 op(SC_CALL).data(dst, cal, place).aux(start).targets(n, 0)
             }
         };
+        if call.kind == SC_CLOSE { call.flags = self.borrowed_payload(call.place); }
         self.expr_op(id, call);
         let ty = self.c.ty_of(id);
         if self.facts.send(ty) {
@@ -460,7 +469,7 @@ impl Walker<'_> {
 
     fn init_value(&mut self, id: ExprId, parent: u32, index: usize, value: ExprId, ty: Option<TyId>) {
         let dst = self.project(parent, SC_PROJ_FIELD, index as u32, id);
-        let val = self.expr_value(value);
+        let val = self.input(value, ty.is_some_and(|t| self.facts.moves(t)));
         let src = self.source_place(value, val);
         if ty.is_some_and(|t| self.view_target(value, t)) {
             let p = self.bind_temp(value, val);

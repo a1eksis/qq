@@ -1,0 +1,41 @@
+/// Check loans while evaluating the arguments of a single call.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
+import scfg_sum_util.*; import scfg_alias.*; import scfg_ops.*
+import std/vec
+
+// A closure's hidden arguments are absent from the syntactic alias check.
+// The invalidating operation must follow this argument's evaluation in this call.
+_sibling(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, pid uint, row ScfgDiag) bool:
+ key=place_key(cfg,pid)
+ if key_root_kind(key)!=SC_ROOT_TEMP || st.current_op==0 || st.current_op>cfg.ops.len: return false
+ for di..st.deps.len:
+  d=st.deps[di]
+  if d.place!=key || d.gen==0 || d.origin!=row.origin: continue
+  if !dep_lifetime(d) || d.gen<2: return false
+  index=d.gen-2
+  if index>=st.current_op-1: return false
+  step=cfg.ops[index]
+  if step.kind!=SC_CALL || step.span!=row.invalidation: return false
+  ce=call_callee_expr(sm,step.origin_expr)
+  if ce>=sm.einfo.len || sm.einfo[ce].ty>=sm.tys.len || sm.tys[sm.einfo[ce].ty].kind!=K_CLOSURE: return false
+  i=st.current_op-1
+  while i>0:
+   i--; dst=cfg.ops[i].dst
+   if dst==op.src: return false
+   if dst==pid: return i<index
+  return false
+ false
+
+pkg arguments(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, out *Vec<ScfgDiag>) uses alloc:
+ if st.trust_depth!=0 || op.target==0: return
+ use rows=vec.new<ScfgDiag>()
+ for i..op.target:
+  if op.aux+i>=cfg.values.len: break
+  pid=cfg.values[op.aux+i]
+  if i+1==op.target { check_read(sm,cfg,st,pid,op.span,true,out); break }
+  check_read(sm,cfg,st,pid,op.span,true,&rows)
+  for j..rows.len:
+   row=rows[j]
+   if row.kind==SC_DIAG_VIEW_MUT && _sibling(sm,cfg,st,op,pid,row): row.kind=SC_DIAG_ALIAS_MUT
+   emit_diag(out,row.kind,row.fn_id,row.place,row.primary,row.origin,row.invalidation)
+  rows.clear()

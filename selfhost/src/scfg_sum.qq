@@ -1,7 +1,7 @@
 /// Interprocedural safety summary fixpoint builder for the Safety CFG solver.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_sum_path.*
 import safety_flags; import safety_util; import safety_arena; import drop_plan
-import std/vec; import scfg_slots.*
+import std/vec; import scfg_slots.*; import scfg_nested
 
 _returned(w *SumWalk, m SumMask) uses alloc:
  for i in m.high.start..m.high.end:
@@ -23,14 +23,15 @@ _payload_masks(w *SumWalk, eid, expected uint) SumMask uses alloc:
   ut=w.sm.unwrap_opt(ty)
   if ut<w.sm.tys.len && (w.sm.tys[ut].kind in K_STR,K_BYTES,K_SLICE):
    m=anchor_receiver(w, eid, m, false)
- if is_view_ty(w.sm, ty) || is_owns_ty(w.sm, ty): m else: SumMask{}
+ if m.lambdas.end!=0 || is_view_ty(w.sm, ty) || is_owns_ty(w.sm, ty): m else: SumMask{}
 
 _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
  if eid==NO || eid>=w.sm.ctx.exprs.len || eid>=w.sm.einfo.len: return SumMask{}
  sm=w.sm; ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; k=ex.kind
  if k<=EK_NONE || k==EK_DOTIDENT: return SumMask{}
+ if k==EK_LAMBDA && ei.rk==RK_CLOSURE: return scfg_nested.closure_mask(w,eid)
  if k==EK_IDENT:
-  if ei.rk==RK_CAPTURE: return SumMask{b=slot_bit(sm.fns[w.fid].par_n+ei.r1+1)}
+  if ei.rk==RK_CAPTURE: return param_mask(w,sm.fns[w.fid].par_n+ei.r1+1)
   if ei.rk==RK_SELF_FIELD: return field_mask(sum_self(), ei.r2)
   if ei.rk==RK_SELF && has_receiver(w): return sum_self()
   if (ei.rk==RK_LOCAL || ei.rk==RK_WITH_FIELD) && ei.r1<w.loc.len: return w.loc[ei.r1]
@@ -138,8 +139,10 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
  efid=resolved_callee_fid(sm, eid)
  recv=SumMask{}; recv_glob=0; recv_base=NO
  if ce.kind==EK_FIELD && ce.a<sm.einfo.len:
+  // Address and dereference expressions have a type but no name resolution.
   rk=sm.einfo[ce.a].rk
-  if !(rk in RK_NONE,RK_FN,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR):
+  projected=(sm.ctx.exprs[ce.a].kind in EK_DEREF,EK_ADDROF) && sm.einfo[ce.a].ty<sm.tys.len
+  if projected || !(rk in RK_NONE,RK_FN,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR):
    recv=_expr_masks(w, ce.a); recv_glob=global_root_bit(sm, ce.a); recv_base=ce.a
  impl_recv=ce.kind==EK_IDENT && efid!=NO && efid<sm.fns.len && sm.fns[efid].recv!=NO
  if impl_recv: recv=sum_self()
@@ -183,7 +186,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    if ce.kind==EK_FIELD: mark_param0_mut(w, ce.a)
    else: w.cur.mut_p0_fmask|=1<<63
  if (cs.glob_p & 1)!=0: mark_effect(w, recv, SLOT_GLOBAL)
- out=SumMask{}
+ out=scfg_nested.invoke(w,invoked.lambdas)
  if (cs.ret_b & 1)!=0:
   ret0=recv
   if (recv.sf & (1<<63))!=0 && cs.ret_self_fmask!=0:
@@ -206,7 +209,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   effect=slot_facts(w.sum,cs,slot)
   g=global_root_bit(sm, av)
   if indirect: record_invoke_args(w,invoked,ce_id,slot,0,m,av,0)
-  if effect.invoke_p: mark_effect(w, m, SLOT_INVOKE)
+  if effect.invoke_p { mark_effect(w, m, SLOT_INVOKE); _=scfg_nested.invoke(w,m.lambdas) }
   if effect.reset_p: mark_effect(w, m, SLOT_RESET)
   if effect.mut_p:
    mark_effect(w, m, SLOT_MUTATE); w.cur.glob_mut|=g
@@ -292,7 +295,7 @@ _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
  r=_expr_masks(w, rhs); gbit=global_root_bit(sm, lhs)
  w.cur.glob_mut|=gbit
  if ei.rk==RK_LOCAL:
-  _bind_mask(w,ei.r1,r)
+  scfg_nested.bind_mask(w,ei.r1,r)
   return
  store_ty=is_view_ty(sm, sm.einfo[rhs].ty)
  if gbit!=0 && store_ty: mark_effect(w, r, SLOT_GLOBAL)
@@ -322,24 +325,21 @@ _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
   if (lu&1)!=0: mark_self_mut(w, lhs)
   if (lu&2)!=0: mark_param0_mut(w, lhs)
  if store_ty && ex.kind==EK_FIELD && ex.a<sm.einfo.len && sm.einfo[ex.a].rk==RK_LOCAL:
-  _bind_mask(w,sm.einfo[ex.a].r1,r)
+  scfg_nested.bind_mask(w,sm.einfo[ex.a].r1,r)
  if store_ty: add_store_edges(w, l, r, lhs, 0, rhs, 0, false)
-
-_bind_mask(w *SumWalk, vid uint, value SumMask) uses alloc:
- if vid<w.loc.len { prev=w.loc[vid]; next=sum_join(w,prev,value); w.loc[vid]=next }
 
 _if_masks(w *SumWalk, idx, ty uint) SumMask uses alloc:
  sm=w.sm; d=sm.ctx.ifs[idx]; m=_expr_masks(w, d.cond)
- if d.has_bind && idx<sm.if_var.len: _bind_mask(w, sm.if_var[idx], m)
+ if d.has_bind && idx<sm.if_var.len: scfg_nested.bind_mask(w, sm.if_var[idx], m)
  out=_stmts_scan(w, d.th_s, d.th_n, ty)
  for i..d.el_n:
   j=d.el_s+i; el=sm.ctx.elifs[j]; em=_expr_masks(w, el.cond)
-  if el.has_bind && j<sm.elif_var.len: _bind_mask(w, sm.elif_var[j], em)
+  if el.has_bind && j<sm.elif_var.len: scfg_nested.bind_mask(w, sm.elif_var[j], em)
   branch=_stmts_scan(w, el.b_s, el.b_n, ty); out=sum_join(w,out,branch)
  other=_stmts_scan(w, d.eb_s, d.eb_n, ty); sum_join(w,out,other)
 
 _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
- sm=w.sm; last=SumMask{}
+ sm=w.sm; last=SumMask{}; w.depth++
  for i..n:
   sid=sm.ctx.ids[s+i]; st=sm.ctx.stmts[sid]; k=st.kind
   is_t=res_ty!=NO && res_ty!=T_VOID && i+1==n
@@ -351,7 +351,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
    ve=if k==SK_DECL: st.b else: st.a
    if ve!=NO:
     si=sm.sinfo[sid]; m=_payload_masks(w, ve, si.var_ty)
-    _bind_mask(w, si.var_id, m)
+    scfg_nested.bind_mask(w, si.var_id, m)
   elif k==SK_ASSIGN: _record_assign_store(w, st.a, st.c)
   elif k==SK_INCDEC:
    ei0=sm.einfo[st.a]
@@ -372,7 +372,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
   elif k==SK_IF: last=_if_masks(w, st.a, if is_t: res_ty else: NO)
   elif k==SK_WHILE:
    m=_expr_masks(w, st.a)
-   if st.flag && sid<sm.sinfo.len: _bind_mask(w, sm.sinfo[sid].var_id, m)
+   if st.flag && sid<sm.sinfo.len: scfg_nested.bind_mask(w, sm.sinfo[sid].var_id, m)
    _=_stmts_scan(w, st.b, st.c, NO)
   elif k==SK_FOR_RANGE { _=_expr_masks(w, st.a); _=_expr_masks(w, st.b); _=_stmts_scan(w, st.c, st.d, NO) }
   elif k==SK_FOR_ITER { _=_expr_masks(w, st.a); _=_stmts_scan(w, st.c, st.d, NO) }
@@ -385,11 +385,12 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
    if is_t: last=m
   elif k==SK_WITH:
    m=_expr_masks(w, st.a); lid=sm.sinfo[sid].var_id
-   _bind_mask(w,lid,m)
+   scfg_nested.bind_mask(w,lid,m)
   elif k==SK_UNPACK:
    m=_expr_masks(w, st.c); ui=sm.sinfo[sid]
    if ui.var_id!=NO:
-    for j..ui.extra { lid=sm.tids[ui.var_id+j]; _bind_mask(w,lid,m) }
+    for j..ui.extra { lid=sm.tids[ui.var_id+j]; scfg_nested.bind_mask(w,lid,m) }
+ w.depth--
  last
 
 /// Build closed-world monotone interprocedural summaries for all functions and interfaces.

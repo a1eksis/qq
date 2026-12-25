@@ -379,7 +379,7 @@ main() int uses io alloc:
  puts(v)
  0
 """),
-    P113Case("closure_direct_capture_close_e130", "closures", ("E130",), """import std/str
+    P113Case("closure_direct_capture_close_e130", "closures", ("E123", "E130"), """import std/str
 main() int uses io alloc:
  b=str.buf_from("hello")
  v=b.as_str()

@@ -135,8 +135,12 @@ pub(in crate::check::scfg) struct Origins(Vec<(u32, u8)>);
 impl Origins {
     pub fn param(&mut self, slot: usize) -> Sources {
         if slot < 63 { return NONE; }
+        self.single(slot as u32, BORROW)
+    }
+
+    pub fn single(&mut self, id: u32, flags: u8) -> Sources {
         let start = self.0.len() as u32;
-        self.0.push((slot as u32, BORROW));
+        self.0.push((id, flags));
         Sources(start, start + 1)
     }
 

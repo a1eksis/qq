@@ -34,6 +34,7 @@ pub(crate) struct Report {
     pub fns_widened: u32,
     pub elapsed_ms: u64,
     pub findings: Vec<Diag>,
+    messages: super::super::fx::FxMap<usize, String>,
     pub file_names: Vec<String>,
 }
 
@@ -91,6 +92,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
     };
     let mut seen = [false; 4];
     let sums = build_summaries(c, sm, &facts);
+    let mut inputs = super::solve::Inputs::default();
     report.summaries_converged = sums.converged;
     report.ok &= sums.converged;
     let mut findings: Vec<_> = super::summary::erased_findings(c, sm, &sums).take(257).collect();
@@ -110,7 +112,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
             continue;
         }
         report.fns_total += 1;
-        let cfg = lower_fn(c, sm, &facts, sig, body);
+        let mut cfg = lower_fn(c, sm, &facts, sig, body);
         if cfg.failed {
             report.fns_failed += 1;
             report.ok = false;
@@ -134,7 +136,8 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         report.fns_lowered += 1;
         report.ops += cfg.ops.len() as u32;
         report.blocks += cfg.blocks.len() as u32;
-        let solved = solve_cfg(c, &cfg, &sums, &facts);
+        inputs.install(&mut cfg);
+        let solved = super::solve::solve_with_inputs(c, &cfg, &sums, &facts, &mut inputs);
         report.iterations += solved.iterations;
         report.fns_solved += 1;
         report.fns_converged += u32::from(solved.converged);
@@ -145,7 +148,10 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         if !c.erased_generated.contains(fid) && !c.drops.helpers.contains_key(fid) {
             let room = 256usize.saturating_sub(findings.len());
             let count = solved.diags.len();
-            findings.extend(solved.diags.into_iter().take(room));
+            for d in solved.diags.into_iter().take(room) {
+                if let Some(msg) = super::solve::owner_message(c, &cfg, &d) { report.messages.insert(findings.len(), msg); }
+                findings.push(d);
+            }
             if count > room {
                 report.findings_truncated = true;
                 report.ok = false;
@@ -241,7 +247,7 @@ impl Report {
             let _ = write!(out, ",\"line\":{},\"col\":{}}},\"invalidation\":{{\"file\":", d.origin.line, d.origin.col);
             push_json_string(&mut out, file(d.invalidation.file));
             let _ = write!(out, ",\"line\":{},\"col\":{}}},\"msg\":", d.invalidation.line, d.invalidation.col);
-            push_json_string(&mut out, diag_msg(d.kind));
+            push_json_string(&mut out, self.messages.get(&i).map_or_else(|| diag_msg(d.kind), String::as_str));
             out.push('}');
         }
         out.push_str("]}");

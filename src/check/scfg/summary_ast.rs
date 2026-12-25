@@ -7,6 +7,7 @@ use crate::types::{Ty, TyId};
 
 mod call;
 mod fields;
+mod nested;
 mod parameter;
 pub(super) mod store;
 #[cfg(test)]
@@ -20,12 +21,12 @@ pub(super) fn cell_write(c: &Checked, sig: &FnSig) -> Option<(bool, TyId)> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Mask(u64, u64, u64, u64, u64, Sources);
-const EMPTY: Mask = Mask(0, 0, 0, 0, 0, NONE);
-const SELF: Mask = Mask(1, 0, 1 << 63, 1 << 63, 0, NONE);
+struct Mask(u64, u64, u64, u64, u64, Sources, Sources);
+const EMPTY: Mask = Mask(0, 0, 0, 0, 0, NONE, NONE);
+const SELF: Mask = Mask(1, 0, 1 << 63, 1 << 63, 0, NONE, NONE);
 
 fn join(a: Mask, b: Mask, origins: &mut Origins) -> Mask {
-    Mask(a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3 | b.3, a.4 | b.4, origins.join(a.5, b.5))
+    Mask(a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3 | b.3, a.4 | b.4, origins.join(a.5, b.5), origins.join(a.6, b.6))
 }
 
 struct Walk<'a> {
@@ -38,11 +39,12 @@ struct Walk<'a> {
     locals: Vec<(String, Mask, bool)>,
     cur: FnSummary,
     has_calls: bool,
+    depth: usize,
 }
 
 impl Walk<'_> {
     fn param_mask(&mut self, slot: usize) -> Mask {
-        Mask(super::ir::slot_bit(slot), 0, 0, 0, if slot == 1 { 1 << 63 } else { 0 }, self.origins.param(slot))
+        Mask(super::ir::slot_bit(slot), 0, 0, 0, if slot == 1 { 1 << 63 } else { 0 }, self.origins.param(slot), NONE)
     }
 
     fn mark(&mut self, m: Mask, flags: u8) {
@@ -59,7 +61,7 @@ impl Walk<'_> {
     }
 
     fn arena_mask(&mut self, m: Mask) -> Mask {
-        Mask(0, m.0 | m.1, 0, 0, 0, self.origins.arena(m.5))
+        Mask(0, m.0 | m.1, 0, 0, 0, self.origins.arena(m.5), NONE)
     }
 
     fn named(&self, name: &str) -> Mask {
@@ -68,16 +70,18 @@ impl Walk<'_> {
 
     fn bind(&mut self, name: String, value: Mask) {
         if let Some((_, old, _)) = self.locals.iter_mut().rev().find(|(n, _, _)| *n == name) {
+            // A straight-line rebind replaces the previous closure. Branches keep both choices.
+            if self.depth == 1 { old.6 = NONE; }
             *old = join(*old, value, &mut self.origins);
         } else {
             self.locals.push((name, value, false));
         }
     }
 
-    fn ident(&self, id: ExprId) -> Mask {
+    fn ident(&mut self, id: ExprId) -> Mask {
         match self.c.expr_res.get(&id) {
             // Capture slots follow the thunk's environment and visible arguments.
-            Some(ExprRes::Capture(i, _)) => Mask(super::ir::slot_bit(self.sig.params.len() + i + 1), 0, 0, 0, 0, NONE),
+            Some(ExprRes::Capture(i, _)) => self.param_mask(self.sig.params.len() + i + 1),
             Some(ExprRes::SelfField(_, i)) => self.field_mask(SELF, *i),
             Some(ExprRes::WithField(name, ..)) => self.named(name),
             Some(ExprRes::Local(_)) if self.receiver_ident(id) => SELF,
@@ -140,6 +144,7 @@ impl Walk<'_> {
         let e = c.program.arena.get_expr(id).0;
         match *e {
             Expr::Ident(_) => self.ident(id),
+            Expr::Lambda { .. } if matches!(c.expr_res.get(&id), Some(ExprRes::Closure { .. })) => self.closure_mask(id),
             Expr::Field { base, .. } => {
                 let value = self.expr(base);
                 let mut value = match self.c.expr_res.get(&id) {
@@ -259,7 +264,7 @@ impl Walk<'_> {
             && self.c.types.is_slice_like(self.c.types.unwrap_opts(ty)) {
             m = self.anchor_receiver(id, m, false);
         }
-        if self.facts.escape(ty) || self.facts.owns(ty) { m } else { EMPTY }
+        if m.6 != NONE || self.facts.escape(ty) || self.facts.owns(ty) { m } else { EMPTY }
     }
 
     fn returned(&mut self, m: Mask) {
@@ -280,6 +285,7 @@ impl Walk<'_> {
     fn stmts(&mut self, body: &[StmtId], result: Option<TyId>) -> Mask {
         let c = self.c;
         let scope = self.locals.len();
+        self.depth += 1;
         let mut last = EMPTY;
         for (i, sid) in body.iter().copied().enumerate() {
             let st = c.program.arena.get_stmt(sid).0;
@@ -380,6 +386,7 @@ impl Walk<'_> {
                 }
             };
         }
+        self.depth -= 1;
         self.locals.truncate(scope);
         last
     }
@@ -401,6 +408,7 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         locals: Vec::new(),
         cur,
         has_calls: false,
+        depth: 0,
     };
     for (i, (name, _, _)) in sig.params.iter().enumerate() {
         let mask = w.param_mask(i + 1);

@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Check same-call descriptor table reads in both Safety CFG solvers."""
+import argparse
+from collections import Counter
+import os
+from pathlib import Path
+import tempfile
+
+from safety_cfg_parity import ROOT, compare, run
+from test_scfg_cutover_gate import check
+
+
+def cases():
+    prefix = """import std/vec
+f(s str) uses alloc:
+ v=vec.new<str>()
+ v.push("x")
+"""
+    descriptor = prefix.replace('"x"', 's')
+    yield "literal", prefix + " v.push(v.as_slice()[0])\n", "alias"
+    yield "descriptor", descriptor + " v.set(0,v.as_const_slice()[0])\n", "alias"
+    yield "pointer", prefix + " p=&v\n v.push(p.as_slice()[0])\n", "alias"
+    yield "subslice", prefix + " v.push(v.as_slice()[0][..1])\n", "alias"
+    yield "const_subslice", descriptor + " v.push(v.as_const_slice()[0][..1])\n", "alias"
+    yield "set_subslice", descriptor + " v.set(0,v.as_slice()[0][..1])\n", "alias"
+    yield "array", prefix + " v.push([v.as_slice()[0]][0])\n", "alias"
+    yield "branch", prefix + ' v.push(if s.len>0: v.as_slice()[0] else: "a")\n', "alias"
+    yield "other_arm", prefix + """ w=vec.new<str>()
+ w.push("y")
+ v.push(if s.len>0: w.as_slice()[0] else: v.as_const_slice()[0])
+""", "alias"
+    yield "match", prefix + " v.push(match s.len>0 {true: v.as_slice()[0]; false: s})\n", "alias"
+    yield "match_copy", prefix + ' v.push(match s.len>0 {true: { x=v.as_slice()[0]; x }; false: s})\n', "pass"
+    # Both arms join with the same two pointer targets. Only one arm reads a table.
+    for selected, other, kind in (("v", "w", "alias"), ("w", "v", "legacy_alias")):
+        yield "branch_pointer_" + selected, prefix + f""" w=vec.new<str>()
+ w.push("y")
+ p=&v
+ v.push(if s.len>0 {{ p=&{selected}; p.as_const_slice()[0] }} else {{ p=&{other}; s }})
+""", kind
+    yield "nested_branch", prefix + ' v.push(if s.len>0: (if s.len>1: v.as_slice()[0] else: "q") else: s)\n', "alias"
+    yield "trust_tail", prefix + ' v.push(trust { if s.len>0: v.as_slice()[0] else: s })\n', "alias"
+    fallible = prefix.replace("f(s str)", "recover(s str) str!empty { s.len>0 else empty; s }\nf(s str)")
+    yield "catch_tail", fallible + " v.push(recover(s) !empty: v.as_const_slice()[0])\n", "alias"
+    yield "catch_copy", fallible + " v.push(recover(s) !empty: { x=v.as_const_slice()[0]; x })\n", "pass"
+    yield "argument", """import std/vec
+append(s str,v *vec.Vec<str>) uses alloc: v.push(s)
+f() uses alloc:
+ v=vec.new<str>()
+ v.push("x")
+ append(v.as_const_slice()[0],&v)
+""", "alias"
+    row = """import std/vec
+struct Row: text str, n uint
+f(s str) uses alloc:
+ v=vec.new<Row>()
+ v.push(Row{"x",1})
+"""
+    yield "record", row + " v.push(v.as_slice()[0])\n", "alias"
+    yield "field", row + " v.push(Row{v.as_slice()[0].text,0})\n", "alias"
+    yield "field_subslice", row.replace('"x"', 's') + " v.push(Row{v.as_slice()[0].text[..1],0})\n", "alias"
+    yield "scalar_field", row + " v.push(Row{s,v.as_slice()[0].n})\n", "pass"
+    yield "condition", prefix + ' v.push(if v.as_slice()[0].len>0: s else: "a")\n', "pass"
+    yield "bound", prefix + " v.push(s[..v.as_slice()[0].len])\n", "pass"
+    yield "branch_copy", prefix + ' v.push(if s.len>0 { x=v.as_slice()[0]; x } else { "a" })\n', "pass"
+    # The legacy checker still reports E132 for the named copy. Its table read has finished.
+    yield "copied", prefix + " x=v.as_slice()[0]\n v.push(x[..1])\n", "legacy_alias"
+    yield "retained", prefix + """ x=v.as_slice()
+ v.push(v.as_slice()[0])
+ _=x.len
+""", "stale"
+    rebound = prefix + """ w=vec.new<str>()
+ w.push("y")
+ p=&v
+ p=&w
+"""
+    yield "rebound", rebound + " v.push(p.as_const_slice()[0])\n", "pass"
+    yield "rebound_subslice", rebound + " v.push(p.as_const_slice()[0][..1])\n", "pass"
+    yield "separate", prefix + " w=vec.new<str>()\n w.push(v.as_slice()[0])\n", "pass"
+    yield "read_only", """import std/vec
+read(a,b str): _=a.len+b.len
+f() uses alloc:
+ v=vec.new<str>()
+ v.push("x")
+ read(v.as_slice()[0],v.as_slice()[0])
+ v.push("y")
+""", "pass"
+    yield "scalar", """import std/vec
+f() uses alloc:
+ v=vec.new<uint>()
+ v.push(1)
+ v.push(v.as_slice()[0])
+""", "pass"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage0", type=Path, required=True)
+    parser.add_argument("--selfhost", type=Path, required=True)
+    args = parser.parse_args()
+    binaries = args.stage0.resolve(), args.selfhost.resolve()
+    if os.path.samefile(*binaries):
+        parser.error("Stage 0 and Selfhost must be distinct executables")
+    (ROOT / "target").mkdir(exist_ok=True)
+    total = failures = 0
+    with tempfile.TemporaryDirectory(prefix="scfg_index_", dir=ROOT / "target") as folder:
+        for name, source, kind in cases():
+            total += 1
+            path = Path(folder) / f"{name}.qq"
+            path.write_text(source)
+            last = len(source.splitlines())
+            expected = Counter()
+            if kind in ("alias", "stale"):
+                expected["E132", last - int(kind == "stale"), 2] += 1
+            if kind == "stale":
+                expected["E130", last, 4] += 1
+            try:
+                reports = [run(b, path.relative_to(ROOT), kind == "pass")[0] for b in binaries]
+                compare(*reports)
+                assert reports[0]["fns_solved"] and not reports[0]["fns_widened"], reports[0]
+                shadow = Counter((r["code"], r["primary"]["line"], r["primary"]["col"])
+                                 for r in reports[0]["findings"])
+                first, second = (check(b, path) for b in binaries)
+                assert first == second, "cutover diagnostics differ"
+                assert shadow == first[0] == expected, (shadow, first[0], expected)
+            except (AssertionError, ValueError) as error:
+                print("FAIL", name, error)
+                failures += 1
+    print(f"Vector table reads {total - failures}/{total} paired cases passed")
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -96,9 +96,12 @@ fn incoming_parameter(c: &Checked, cfg: &Scfg, st: &State, base: ExprId, key: u6
 fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, keys: (u64, u64), base: ExprId) {
     let (dst, src) = keys;
     let projected = place_key(cfg, op.place);
-    if projected != u64::MAX && projected != src && has_deps(st, projected) {
+    // A rejected take can carry projected or whole-record loans, but never
+    // creates a borrow of the field itself.
+    let take = op.flags == SC_TAKE_FIELD;
+    if projected != u64::MAX && projected != src && (take || has_deps(st, projected)) {
         st.copy_deps(dst, projected);
-        return;
+        if !take || has_deps(st, dst) { return; }
     }
     let index = match c.expr_res.get(&ExprId(op.origin_expr)) {
         Some(ExprRes::FieldAccess(_, i) | ExprRes::SelfField(_, i) | ExprRes::WithField(_, _, i)) => *i as u64,
@@ -123,7 +126,7 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
                 && *incoming.get_or_insert_with(|| incoming_parameter(c, cfg, st, base, base_key))
                 && retained_target(c, cfg, base, op.origin_expr, d.target) {
                 copy.push(Dep { place: dst, origin: op.span, ..*d });
-            } else if target != dst {
+            } else if target != dst && !(take && target == projected) {
                 copy.push(Dep { place: dst, target, generation: d.generation, reset_op: d.reset_op, conditional: d.conditional, origin: op.span, ..Dep::default() });
             }
         } else if d.target != dst {
@@ -131,7 +134,7 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
         }
     }
     st.clear_deps(dst);
-    if copy.is_empty() && projected != u64::MAX && anchor(c, facts, op.origin_expr, projected) {
+    if !take && copy.is_empty() && projected != u64::MAX && anchor(c, facts, op.origin_expr, projected) {
         add_anchor(st, dst, projected, op.span);
     } else {
         for d in copy { let _ = add_dep(st, Dep { place: dst, ..d }); }
@@ -173,17 +176,36 @@ pub(super) fn address_bits(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, src:
         && st.deps.iter().any(|d| d.place == src)
 }
 
+// A const optional binding borrows the pointer slot. A dereference also
+// borrows the pointee even when its scalar payload has no other dependencies.
+fn optional_loans(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, dst: u64) {
+    let Some((expr, _)) = c.program.arena.exprs.get(op.origin_expr as usize) else { return };
+    let (Expr::Deref(base) | Expr::Field { base, .. }) = *expr else { return };
+    if !matches!(c.expr_res.get(&base), Some(ExprRes::Local(_))) { return; }
+    let src = alias::expr_key(c, cfg, base, 0);
+    if src == u64::MAX { return; }
+    add_anchor(st, dst, src, op.span);
+    if !matches!(expr, Expr::Deref(_)) { return; }
+    for i in 0..st.deps.len() {
+        let d = st.deps[i];
+        if d.place == src && d.physical() { add_anchor(st, dst, d.target, op.span); }
+    }
+}
+
 pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp) {
     let dst = place_key(cfg, op.dst); let src = place_key(cfg, op.src);
     if dst == u64::MAX { return; }
     let ty = expr_ty(c, op.origin_expr);
-    let view = ty.is_some_and(|t| is_view_ty(c, t));
+    // A borrowed payload retains its slot even when its value contains only a scalar handle.
+    let payload = matches!(op.flags, SC_BIND_PAYLOAD | SC_BIND_INTERIOR);
+    let view = payload || ty.is_some_and(|t| is_view_ty(c, t));
     let bits = address_bits(c, cfg, st, op, src);
     if root_kind(dst) != SC_ROOT_TEMP {
         st.clear_moved_closed(dst);
         if bits { st.reborrow(dst, src); }
         else if ty.is_some() && !view { st.clear_deps(dst); }
         else { st.reborrow_or_anchor(dst, src, if root_kind(src) != SC_ROOT_TEMP { src } else { u64::MAX }, op.span, 0); }
+        if payload { optional_loans(c, cfg, st, op, dst); }
         if !view { st.inval(dst, op.span, false); }
         st.update_split(c, cfg, dst, src, op.origin_expr);
     } else if bits { st.copy_deps(dst, src); }

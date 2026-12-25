@@ -1,0 +1,21 @@
+/// A move closure's generated receiver stores its captures as fields.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import owned
+
+// Follow a pointer field selected by the generated method's receiver masks.
+pkg apply(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, fid uint, cs ScfgFnSum) uses alloc:
+ if !owned.is_invoke(sm,fid): return
+ si=sm.structs[sm.fns[fid].recv]; root=place_key(cfg,op.place)
+ for i..si.f_n:
+  ft=sm.sfields[si.f_s+i].ty
+  if ft>=sm.tys.len || sm.tys[ft].kind!=K_PTR: continue
+  mask=(1 << (if i<63: i else: 63)) | (1<<63)
+  write=(cs.mut_p & 1)!=0 && (cs.mut_self_fmask & mask)!=0
+  scalar=(cs.scalar_mut & 1)!=0 && (cs.scalar_self_fmask & mask)!=0
+  if !write && !scalar: continue
+  field=compose_field_key(root,i)
+  for j..st.deps.len:
+   d=st.deps[j]
+   if d.place!=field || !dep_physical(d): continue
+   if write: st.invalidate_deps_on_except(d.target,field,op.span,false)
+   else: st.inval_scalar_fields(d.target,op.span)

@@ -1,10 +1,21 @@
 /// Effects of a closure's hidden arguments at invocation.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_ops.*; import scfg_alias.*
-import safety_util; import std/vec
+import safety_util; import std/vec; import scfg_slots.*
 
 // This identity follows the closure through rebindings and joins. It has no storage lifetime.
 _CLOSURE=6
-pkg marker(d ScfgDep) bool: key_root_kind(d.target)==_CLOSURE
+INHERITED=8
+pkg marker(d ScfgDep) bool: key_root_kind(d.target) in _CLOSURE,INHERITED
+
+pkg binding(cfg const *Scfg, id, index uint) ScfgBinding:
+ start=id & 0x00ffffff
+ if key_root_kind(id)==INHERITED:
+  if start+index<cfg.inherited.len: return cfg.inherited[start+index]
+  return ScfgBinding{origin_expr=NO}
+ if start==0 || start-1+index>=cfg.ops.len: return ScfgBinding{origin_expr=NO}
+ op=cfg.ops[start-1+index]
+ if op.kind!=SC_BORROW || op.subkind!=3 || op.aux!=index: return ScfgBinding{origin_expr=NO}
+ ScfgBinding{origin_expr=op.origin_expr span=op.span key=place_key(cfg,op.place)}
 
 pkg bind(st *ScfgState, place uint, origin ScfgSpan) uses alloc:
  if st.current_op==0: return
@@ -44,12 +55,20 @@ _Call.forward(dst, source uint, arena bool) uses alloc:
   if dst!=NO:
    _=st.add_dep(dst,d.target,d.gen,d.origin,if arena: 3 as byte else: d.kind,d.flags & ~1,d.storage_place,d.storage_tail)
 
-_Call.effect(key, active, bit uint, cs ScfgFnSum, indirect bool) uses alloc:
+_Call.effect(key, active uint, eff ScfgSlotFacts, indirect bool) uses alloc:
  sp=op.span
- closes=(cs.close_p & bit)!=0
- reset=(cs.reset_p & bit)!=0
- if (cs.scalar_mut & bit)!=0: st.inval_scalar_fields(key,sp)
- if (cs.mut_p & bit)!=0 || closes || reset:
+ if eff.scalar_mut:
+  // Follow the addresses held at invocation, including joined and nested pointers.
+  use targets=vec.new<uint>(); targets.push(key); head=0
+  while head<targets.len:
+   target=targets[head]; head++
+   st.inval_scalar_fields(target,sp)
+   for d in st.deps:
+    if d.place!=target || (d.flags & 1)==0 || !dep_physical(d): continue
+    seen=false
+    for k in targets { if k==d.target { seen=true; break } }
+    if !seen: targets.push(d.target)
+ if eff.mut_p || eff.close_p || eff.reset_p:
   use keys=vec.new<uint>()
   keys.push(key)
   for d in st.deps:
@@ -67,10 +86,10 @@ _Call.effect(key, active, bit uint, cs ScfgFnSum, indirect bool) uses alloc:
        emit_diag(out,SC_DIAG_ALIAS_MUT as byte,cfg.fn_id,key,sp,sp,sp)
        break
    st.kill_splits_touching(target)
-   if closes { st.mark_closed(target,sp); st.end_lifetime(target,sp) }
-   else: st.invalidate_deps_on_except(target,key,sp,reset)
- if (cs.glob_p & bit)!=0: forward(NO,key,false)
- if !indirect && ((cs.ret_b | cs.ret_a) & bit)!=0: forward(place_key(cfg,op.dst),key,(cs.ret_b & bit)==0)
+   if eff.close_p { st.mark_closed(target,sp); st.end_lifetime(target,sp) }
+   else: st.invalidate_deps_on_except(target,key,sp,eff.reset_p)
+ if eff.glob_p: forward(NO,key,false)
+ if !indirect && (eff.ret_b || eff.ret_a): forward(place_key(cfg,op.dst),key,!eff.ret_b)
 
 _Call.slot(keys const *Vec<uint>, base, i uint, indirect bool, callback_args const *Vec<_InvokeArgVal>) uint:
  if i>=base: return if i-base<keys.len: keys[i-base] else: NO
@@ -93,10 +112,11 @@ _Call.argument_place(slot uint) uint:
 _Call.apply(active uint, indirect bool, callback_args const *Vec<_InvokeArgVal>) uses alloc:
  use ids=vec.new<uint>()
  for d in st.deps { if d.place==active && marker(d): ids.push(d.target) }
- for identity in ids:
-  start=(identity & 0x00ffffff)-1
-  if start>=cfg.ops.len: continue
-  first=cfg.ops[start]
+ // Only the outer call supplies visible arguments and receives the result.
+ direct=ids.len; head=0
+ while head<ids.len:
+  nested=head>=direct; identity=ids[head]; head++
+  first=binding(cfg,identity,0)
   if first.origin_expr>=sm.einfo.len: continue
   ei=sm.einfo[first.origin_expr]
   if ei.rk!=RK_CLOSURE || ei.r1>=sum.fns.len: continue
@@ -104,14 +124,21 @@ _Call.apply(active uint, indirect bool, callback_args const *Vec<_InvokeArgVal>)
   base=sm.fns[fid].par_n+1
   use keys=vec.new<uint>()
   for i..ei.r4:
-   if start+i>=cfg.ops.len: break
-   cap=cfg.ops[start+i]
-   if cap.kind!=SC_BORROW || cap.subkind!=3 || cap.origin_expr!=first.origin_expr: break
-   key=place_key(cfg,cap.place); keys.push(key)
-   effect(key,active,slot_bit(base+cap.aux),cs,indirect)
+   cap=binding(cfg,identity,i)
+   if cap.origin_expr!=first.origin_expr: break
+   keys.push(cap.key)
+   eff=slot_facts(sum,cs,base+i)
+   effect(cap.key,active,eff,indirect || nested)
+   if eff.invoke_p:
+    for d in st.deps:
+     if d.place!=cap.key || !marker(d): continue
+     seen=false
+     for id in ids { if id==d.target { seen=true; break } }
+     if !seen: ids.push(d.target)
   for i..sum.store_n[fid]:
    edge=sum.stores[sum.store_s[fid]+i]
    if edge.dst_slot<base && edge.src_slot<base: continue
+   if nested && (edge.dst_slot<base || edge.src_slot<base): continue
    d=slot(&keys,base,edge.dst_slot,indirect,callback_args); s=slot(&keys,base,edge.src_slot,indirect,callback_args)
    if d!=NO && s!=NO: forward(_project(d,edge.dst_path),_project(s,edge.src_path),edge.arena_src)
   // Only refresh the closure's own handles. A captured view may still be stale.
@@ -149,5 +176,15 @@ pkg invoke(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op Scfg
    args=vec.new<_InvokeArgVal>()
    args.push(_InvokeArgVal{slot=edge.callback_arg+1 place=_project(source,edge.source_path)})
    callback=_project(place_key(cfg,cfg.values[op.aux+i]),edge.callback_path)
+   // A caller-supplied closure can keep a view in its environment.
+   ae=sm.ctx.cargs[ex.d+i].val
+   if call.emit && edge.callback_arg!=0 && ae<sm.einfo.len && key_root_kind(expr_place_key(sm,cfg.fn_id,ae))==SC_ROOT_PARAM:
+    at=sm.einfo[ae].ty
+    if at<sm.tys.len && sm.tys[at].kind==K_CLOSURE:
+     t=sm.tys[at]
+     if edge.callback_arg<=t.b && is_view_ty(sm,sm.tids[t.a+edge.callback_arg-1]):
+      bound=false
+      for d in st.deps { if d.place==callback && marker(d) { bound=true; break } }
+      if !bound: call.forward(NO,source,false)
    call.apply(callback,true,&args)
   if !found: call.apply(place_key(cfg,cfg.values[op.aux+i]),true,&empty)

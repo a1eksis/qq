@@ -1,0 +1,112 @@
+/// Physical addresses and frame-backed assignments in the Safety CFG.
+import safety_util; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import std/vec
+
+pkg same_site(a,b ScfgSpan) bool: a.file==b.file && a.line==b.line && a.col==b.col
+
+// Keep address identity separate from loans carried by the stored value.
+pkg local_address(deps const *Vec<ScfgDep>, key uint) uint:
+ found=NO
+ for i..deps.len:
+  d=deps[i]
+  if d.place!=key || !dep_physical(d): continue
+  if found!=NO || (d.flags & 3)!=1 || d.kind!=1 || d.gen!=0 || d.storage_place!=0: return NO
+  if key_root_kind(d.target)!=SC_ROOT_LOCAL || (d.target & (1<<52))!=0 || key_root_only(d.target)==key_root_only(key): return NO
+  found=d.target
+ found
+
+pkg view_slot(sm *Sema, st const *ScfgState, key, arg uint) uint:
+ if arg>=sm.einfo.len: return NO
+ ty=sm.einfo[arg].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return NO
+ ty=sm.tys[ty].a
+ while ty<sm.tys.len && sm.tys[ty].kind==K_OPT: ty=sm.tys[ty].a
+ if ty>=sm.tys.len || !(sm.tys[ty].kind in K_SLICE,K_STR,K_BYTES,K_PTR): return NO
+ local_address(&st.deps,key)
+
+// A borrow of an inline array parameter points into the current frame.
+pkg frame_array(sm *Sema, cfg const *Scfg, d ScfgDep) bool:
+ if !dep_lifetime(d) || key_root_kind(d.target)!=SC_ROOT_PARAM || cfg.fn_id>=sm.fns.len: return false
+ slot=d.target & 0x00ffffff; f=sm.fns[cfg.fn_id]
+ if slot==0 || slot>f.par_n: return false
+ ty=sm.fparams[f.par_s+slot-1].ty
+ if ty>=sm.tys.len || !(sm.tys[ty].kind in K_ARRAY,K_STRUCT): return false
+ for i..cfg.ops.len:
+  op=cfg.ops[i]
+  if op.kind!=SC_BORROW || op.subkind!=0 || !same_site(op.span,d.origin) || place_key(cfg,op.place)!=d.target: continue
+  p=cfg.places[op.place]
+  for j..p.projection_n:
+   pr=cfg.projections[p.projection_s+j]
+   if ty>=sm.tys.len: return false
+   t=sm.tys[ty]
+   if pr.kind==SC_PROJ_FIELD && t.kind==K_STRUCT && t.a<sm.structs.len && pr.value<sm.structs[t.a].f_n:
+    ty=sm.sfields[sm.structs[t.a].f_s+pr.value].ty
+   elif pr.kind==SC_PROJ_INDEX && t.kind==K_ARRAY: ty=t.a
+   else: return false
+  return ty<sm.tys.len && sm.tys[ty].kind==K_ARRAY
+ false
+
+// A load consumes the current pointer slots. Only the last set of keys is writable.
+_scalar_selection(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, dst uint, keys *Vec<uint>, definite *bool) uint uses alloc:
+ p=cfg.places[dst]; first=0; *definite=true
+ keys.push(root_key(cfg,dst))
+ for i..p.projection_n:
+  pr=cfg.projections[p.projection_s+i]
+  if !(pr.kind in SC_PROJ_DEREF,SC_PROJ_FIELD): return NO
+  eid=pr.origin_expr; ptr=false
+  bound=eid<sm.einfo.len && sm.einfo[eid].rk==RK_WITH_FIELD
+  if eid<sm.ctx.exprs.len && sm.ctx.exprs[eid].kind==EK_FIELD:
+   base=sm.ctx.exprs[eid].a
+   ptr=base<sm.einfo.len && sm.einfo[base].ty<sm.tys.len && sm.tys[sm.einfo[base].ty].kind==K_PTR
+  if bound || ptr || pr.kind==SC_PROJ_DEREF:
+   end=keys.len
+   for j in first..end:
+    key=keys[j]; count=0; conditional=false
+    for k..deps.len:
+     d=deps[k]
+     if d.place!=key || !dep_physical(d): continue
+     if ((d.flags & 1)==0 && (!bound || d.kind==1)) || d.storage_place!=0 || d.kind>2 || d.gen!=0 || (d.target & (1<<52))!=0: return NO
+     count++
+     if (d.flags & 2)!=0: conditional=true
+     if !safety_util.has_u(keys,d.target,end): keys.push(d.target)
+    if count==0 || (conditional && count==1):
+     if !(key_root_kind(key) in SC_ROOT_PARAM,SC_ROOT_GLOBAL): return NO
+     if !safety_util.has_u(keys,key,end): keys.push(key)
+    if conditional || count!=1: *definite=false
+   first=end
+  if pr.kind==SC_PROJ_FIELD:
+   for j in first..keys.len:
+    keys[j]=compose_field_key(keys[j],pr.value)
+    if (keys[j] & (1<<52))!=0: return NO
+ first
+
+// A scalar store changes the selected field. Keep the enclosing owner and the pointer slots used to reach it live.
+pkg scalar_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp) bool uses alloc:
+ anchored=false
+ for d in st.deps:
+  if d.kind!=3 && key_field_tag(d.target)!=0 { anchored=true; break }
+ if !anchored: return false
+ use keys=vec.new<uint>()
+ definite=false
+ first=_scalar_selection(sm,cfg,&st.deps,op.dst,&keys,&definite)
+ if first==NO: return false
+ anchored=false
+ for j in first..keys.len:
+  if key_field_tag(keys[j])==0: return false
+  for d in st.deps:
+   if d.kind!=3 && key_field_tag(d.target)!=0 && key_root_only(d.target)==key_root_only(keys[j]) { anchored=true; break }
+ if !anchored: return false
+ for j in first..keys.len:
+  target=keys[j]
+  if first>0 && definite && (op.subkind==0 || op.subkind==AO_SET): st.clear_deps_of(target)
+  hit=false
+  for i..st.deps.len:
+   d=st.deps[i]
+   wildcard=(d.target & (1<<52))!=0 && key_root_only(d.target)==key_root_only(target)
+   if d.kind==3 || (!wildcard && d.target!=target): continue
+   loaded=false
+   for k..first { if keys[k]==d.place { loaded=true; break } }
+   if loaded: continue
+   if d.gen==0: st.deps[i].gen=st.current_op+1
+   hit=true
+  if hit: st.record_inval(key_root_only(target),op.span)
+ true

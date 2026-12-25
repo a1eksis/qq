@@ -1,6 +1,10 @@
 //! Call provenance, mutation and storage effects for the Safety CFG solver.
 use super::*;
 mod receiver;
+mod captured_owner;
+use receiver::{receiver_keys, slot_keys};
+mod reserved;
+mod loans;
 mod store;
 mod parameter;
 #[cfg(test)]
@@ -163,33 +167,6 @@ pub(super) fn receiver(c: &Checked, op: ScfgOp) -> Option<ExprId> {
     if let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 { Some(*base) } else { None }
 }
 
-fn receiver_keys(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp) -> Vec<u64> {
-    slot_keys(c, cfg, st, op.place, receiver(c, op))
-}
-
-fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>) -> Vec<u64> {
-    let mut keys = vec![place_key(cfg, pid)];
-    if let Some(id) = expression {
-        let expression_key = alias::expr_key(c, cfg, id, 0);
-        if expression_key != u64::MAX && !keys.contains(&expression_key) { keys.push(expression_key); }
-    }
-    if !expression.is_some_and(|id| receiver::has_ptr_base(c, id.0)) { return keys; }
-    let mut index = 0;
-    while index < keys.len() {
-        let key = keys[index]; let root = root_only(key);
-        let exact = key != root && st.deps.iter().any(|d| d.place == key);
-        for d in &st.deps {
-            if !d.physical() || (d.place != key && (exact || root_only(d.place) != root)) { continue; }
-            let target = if d.place == key { d.target } else {
-                copy_dep_place(key, d.target, root).unwrap_or(d.target | (1 << 52))
-            };
-            if !keys.contains(&target) { keys.push(target); }
-        }
-        index += 1;
-    }
-    keys
-}
-
 fn inline_storage(c: &Checked, ty: crate::types::TyId, depth: u8) -> bool {
     if depth >= 8 { return true; }
     let ty = match *c.types.get(ty) { Ty::Ptr { inner, .. } => inner, _ => ty };
@@ -269,29 +246,22 @@ fn swap_deps(cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, out: &mut Ve
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, sum: &Summary, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
     let dk = place_key(cfg, op.dst);
-    if op.subkind == 3 && op.src != SC_NO {
-        if dk != u64::MAX {
-            let view_element = c.vec_buf_elem(c.ty_of(ExprId(op.origin_expr)))
-                .is_some_and(|(_, _, elem)| is_view_ty(c, elem) && !facts.owns(elem));
-            if view_element { copy_backing(cfg, st, dk, op.src, 0); }
-            else { prop_slot(cfg, st, dk, op.src, op.span, 0, false, false); }
-        }
-        return;
-    }
-    if op.subkind == 4 && op.src != SC_NO {
-        check_read(cfg, st, op.src, op.span, emit_it, out);
-        if dk != u64::MAX { st.copy_deps(dk, place_key(cfg, op.src)); }
+    if matches!(op.subkind, 3 | 4) && op.src != SC_NO {
+        loans::iterator(c, cfg, st, facts, op, emit_it, out);
         return;
     }
     if emit_it && let Some((Expr::Call { callee, .. }, _)) = c.program.arena.exprs.get(op.origin_expr as usize)
         && matches!(c.types.get(c.ty_of(*callee)), Ty::Closure { .. } | Ty::FnPtr { .. }) {
         check_read(cfg, st, op.src, op.span, true, out);
     }
-    for i in 0..op.target {
-        if let Some(&p) = cfg.values.get(op.aux as usize + i as usize) { check_read(cfg, st, p, op.span, emit_it, out); }
-    }
-    check_read(cfg, st, op.place, op.span, emit_it, out);
+    if emit_it { loans::arguments(c, cfg, st, op, out); }
     let callee = direct_call_id(c, op.origin_expr);
+    if emit_it && st.trust == 0 && let Some(m) = reserved::conflict(c, cfg, st, op, callee) {
+        // Each call is replayed once. Keep separate reservations on the same line.
+        out.push(diag(DIAG_RESERVED_CALL, cfg, m.key, m.span, op.span, m.span));
+    } else {
+        check_read(cfg, st, op.place, op.span, emit_it, out);
+    }
     let cell = callee.and_then(|fid| super::super::summary_ast::cell_write(c, &c.fns[fid as usize]));
     let shared = cell.is_some_and(|(_, elem)| !facts.escape(elem));
     let swap = cell.is_some_and(|(swap, _)| swap);
@@ -320,6 +290,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     let recv = receiver(c, op);
     let args = actual_args(c, op.origin_expr);
     let arg_place = |i: usize| cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
+    if emit_it && st.trust == 0 { assign::check_slots(c, cfg, st, op, out); }
     let view_arg = |arg: super::super::args::ActualArg| is_view_expr(c, arg.expr.0)
         || super::super::args::parameter_ty(c, op.origin_expr, arg.param).is_some_and(|ty| is_view_ty(c, ty));
     // A reset can be a scalar write. Expire the previous allocations before installing a fresh return.
@@ -332,7 +303,8 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
         }
     }
     let inc_ar = cs.reset_p & 1 != 0;
-    let mut_recv = op.place != SC_NO && (cs.mut_p | cs.close_p) & 1 != 0;
+    let mut_recv = op.place != SC_NO && (cs.mut_p | cs.close_p) & 1 != 0
+        && !(cs.close_p & 1 != 0 && callee.is_some() && captured_close::check(c, cfg, st, op.place, recv, op.span, emit_it, out));
     let mut receiver_key_cache = None;
     if inc_ar && op.place != SC_NO {
         let keys = receiver_key_cache.get_or_insert_with(|| receiver_keys(c, cfg, st, op));
@@ -349,6 +321,9 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
         receiver::mutate_incoming_fields(c, cfg, st, op, inc_ar);
     }
     // Receiver writes expire earlier loans. The view returned by this call observes the new state.
+    if op.place != SC_NO && (cs.mut_p | cs.scalar_mut) & 1 != 0 && let Some(fid) = callee {
+        captured_owner::apply(c, cfg, st, op, fid, cs);
+    }
     if cs.scalar_mut & 1 != 0 && op.place != SC_NO {
         let keys = receiver_key_cache.get_or_insert_with(|| receiver_keys(c, cfg, st, op));
         for &key in keys.iter() {
@@ -434,6 +409,9 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                     else if !super::copy::copied_slot(c, cfg, st, op.origin_expr, arg_place(i), arg.expr) {
                         prop_slot(cfg, st, dk, arg_place(i), op.span, kind, facts.owns(c.ty_of(arg.expr)),
                             preserve_pointer_return(c, op.origin_expr));
+                        if kind == 0 && let Some(key) = assign::view_slot(c, st, place_key(cfg, arg_place(i)), arg.expr) {
+                            projection::copy_elements(st, dk, key, false);
+                        }
                     }
                 }
             }
@@ -467,6 +445,8 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
         for (i, arg) in args.enumerate().take(op.target as usize) {
             let pi = arg.param.unwrap_or(i);
             let slot = sum.slot_facts(cs, pi + 1);
+            if slot.close_p && callee.is_some() && matches!(c.types.get(c.ty_of(arg.expr)), Ty::Ptr { .. } | Ty::Iface(_))
+                && captured_close::check(c, cfg, st, arg_place(i), Some(arg.expr), op.span, emit_it, out) { continue; }
             if slot.close_p || (slot.mut_p && !arena_ty(c, c.ty_of(arg.expr))) {
                 if pi == 0 && !slot.close_p && cs.mut_p0_fmask != 0
                     && cs.mut_p0_fmask & (1 << 63) == 0 && direct_call_id(c, op.origin_expr).is_some()

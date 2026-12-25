@@ -1,0 +1,58 @@
+/// Explicit closes of closure bindings, including aliases and helper calls.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
+import scfg_alias; import owned; import std/vec; import pool
+
+pkg subject(sm *Sema, op ScfgOp) uint:
+ if op.origin_expr>=sm.ctx.exprs.len: return NO
+ ex=sm.ctx.exprs[op.origin_expr]
+ if ex.kind!=EK_CALL: return NO
+ ce=sm.ctx.exprs[ex.a]
+ if ce.kind==EK_FIELD: return ce.a
+ if ex.ival>0: return sm.ctx.cargs[ex.d].val
+ NO
+
+_binding(sm *Sema, cfg const *Scfg, id uint) uint:
+ param=(SC_ROOT_PARAM as uint)<<56
+ cur=id
+ while cur<sm.einfo.len:
+  ei=sm.einfo[cur]
+  if ei.rk==RK_CAPTURE: return param | (SC_CAPTURE_BASE+ei.r1)
+  if ei.rk==RK_SELF_FIELD && !cfg.is_global && owned.is_invoke(sm,cfg.fn_id): return param
+  ex=sm.ctx.exprs[cur]
+  if ex.kind in EK_FIELD,EK_INDEX,EK_DEREF,EK_ADDROF: cur=ex.a
+  elif ex.kind==EK_CAST: cur=ex.b
+  else: break
+ NO
+
+pkg message(sm *Sema, cfg const *Scfg, d ScfgDiag) str uses alloc mem:
+ i=d.place & 0x00ffffff
+ n="self"
+ if i>=SC_CAPTURE_BASE && cfg.fn_id<sm.fns.len && i-SC_CAPTURE_BASE<sm.fns[cfg.fn_id].cap_n:
+  n=sm.caps[sm.fns[cfg.fn_id].cap_s+i-SC_CAPTURE_BASE].name
+ if d.kind==SC_DIAG_CAPTURE_MOVE: return pool.join3(&sm.ctx.sp,"cannot move captured owning variable '",n,"' out of closure")
+ if d.kind==SC_DIAG_CAPTURE_ELEMENT: return pool.join3(&sm.ctx.sp,"cannot manually close element borrowed from '",n,"'")
+ pool.join3(&sm.ctx.sp,"cannot close captured variable '",n,"' inside closure")
+
+pkg check(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, id uint, span ScfgSpan, emit bool, out *Vec<ScfgDiag>) bool uses alloc:
+ if id==NO || cfg.is_global || cfg.fn_id>=sm.fns.len: return false
+ receiver=(SC_ROOT_PARAM as uint)<<56
+ key=_binding(sm,cfg,id); element=false
+ if key==NO:
+  // Closing a local record need not close the owners its fields borrow.
+  if id>=sm.einfo.len: return false
+  place=place_key(cfg,pid); ty=sm.einfo[id].ty
+  if ty>=sm.tys.len || !(sm.tys[ty].kind in K_PTR,K_IFACE):
+   ex=sm.ctx.exprs[id]
+   if !(ex.kind in EK_DEREF,EK_FIELD) || ex.a>=sm.einfo.len || !sm.is_ptr(sm.einfo[ex.a].ty): return false
+   place=key_root_only(place)
+  for d in st.deps:
+   if d.place!=place || !dep_closes_target(d) || key_root_kind(d.target)!=SC_ROOT_PARAM: continue
+   root=key_root_only(d.target); i=root & 0x00ffffff
+   if root==receiver:
+    if !owned.is_invoke(sm,cfg.fn_id): continue
+   elif i<SC_CAPTURE_BASE || i-SC_CAPTURE_BASE>=sm.fns[cfg.fn_id].cap_n: continue
+   key=root; element=st.trust_depth==0 && key_root_kind(place)!=SC_ROOT_TEMP && key!=d.target; break
+ if key==NO: return false
+ kind=if element: SC_DIAG_CAPTURE_ELEMENT elif key==receiver: SC_DIAG_OWNED_CLOSE else: SC_DIAG_CAPTURE_CLOSE
+ if emit: scfg_alias.emit_diag(out,kind as byte,cfg.fn_id,key,span,ScfgSpan{},ScfgSpan{})
+ true

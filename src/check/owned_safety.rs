@@ -4,6 +4,7 @@ use super::fx::NO_TY;
 use super::lambda::send_container_args;
 use super::safety_state::{Dest, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
+use super::safety_util::ModMeta;
 use super::*;
 
 impl Checker<'_> {
@@ -22,7 +23,6 @@ impl Checker<'_> {
     // A view stays ineligible even if its backing owner is another capture.
     pub(super) fn check_owned_fields(&mut self, arena: &Arena, fields: &[LitField],
                                     sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
-        let mut seen = Vec::new();
         for field in fields {
             let id = field.value;
             let (expr, span) = arena.get_expr(id);
@@ -39,8 +39,7 @@ impl Checker<'_> {
                 return false;
             }
             let ty = self.expr_ty[id.0 as usize];
-            seen.clear();
-            if self.ty_has_ar_expr(&sum.has_ar, id) || !self.capture_value(ty, &mut seen)
+            if self.ty_has_ar_expr(&sum.has_ar, id) || !self.owned_value(ty)
                 || st.alias.contains(&v) || st.param_alias.contains(&v) || st.retained.contains(&v)
                 || st.borrows.get(&v).is_some_and(|s| !s.is_empty())
                 || st.arena_borrows.get(&v).is_some_and(|s| !s.is_empty())
@@ -65,30 +64,10 @@ impl Checker<'_> {
         true
     }
 
-    // SDK buffers and ref-counted handles own their storage. Check their payloads
-    // here and thread affinity separately at the transfer boundary.
-    fn capture_value(&self, ty: TyId, seen: &mut Vec<TyId>) -> bool {
-        if ty == NO_TY { return false; }
-        if seen.contains(&ty) { return true; }
-        seen.push(ty);
-        match *self.types.get(ty) {
-            Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::FnPtr { .. } => true,
-            Ty::Array { inner, .. } | Ty::Opt(inner) => self.capture_value(inner, seen),
-            Ty::Struct(s) => {
-                if self.types.structs[s.0 as usize].erased_signature.is_some() { return true; }
-                if super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), s) { return false; }
-                if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
-                    return self.capture_value(elem, seen);
-                }
-                if let Some(("Shared" | "SharedLock" | "OneShot", [elem])) = send_container_args(&self.types, self.mod_meta(), ty) {
-                    return self.capture_value(*elem, seen);
-                }
-                self.types.structs[s.0 as usize].fields.iter().all(|f| self.capture_value(f.ty, seen))
-            }
-            Ty::Enum(e) => self.types.enums[e.0 as usize].variants.iter()
-                .all(|v| v.fields.iter().all(|f| self.capture_value(f.1, seen))),
-            _ => false,
-        }
+    // The caller transfers a complete value. No reference to the caller
+    // or the environment may survive behind an erased dispatch boundary.
+    pub(super) fn owned_value(&self, ty: TyId) -> bool {
+        self.numeric_element(ty, false) || capture_value(&self.types, self.mod_meta(), ty, &mut Vec::new())
     }
 
     // close_vid already resolves direct closes, forwarded arguments and aliases.
@@ -98,5 +77,31 @@ impl Checker<'_> {
         }
         self.emit_e123(sc, id, span, "cannot close a captured owner inside an owned closure".into());
         true
+    }
+}
+
+// SDK buffers and ref-counted handles own their storage. Check their payloads
+// here and thread affinity separately at the transfer boundary.
+pub(super) fn capture_value(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+    if ty == NO_TY { return false; }
+    if seen.contains(&ty) { return true; }
+    seen.push(ty);
+    match *types.get(ty) {
+        Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::FnPtr { .. } => true,
+        Ty::Array { inner, .. } | Ty::Opt(inner) => capture_value(types, m, inner, seen),
+        Ty::Struct(s) => {
+            if types.structs[s.0 as usize].erased_signature.is_some() { return true; }
+            if super::safety::thread::is_uninit_struct(types, m, s) { return false; }
+            if let Some((_, _, elem)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
+                return capture_value(types, m, elem, seen);
+            }
+            if let Some(("Shared" | "SharedLock" | "OneShot", [elem])) = send_container_args(types, m, ty) {
+                return capture_value(types, m, *elem, seen);
+            }
+            types.structs[s.0 as usize].fields.iter().all(|f| capture_value(types, m, f.ty, seen))
+        }
+        Ty::Enum(e) => types.enums[e.0 as usize].variants.iter()
+            .all(|v| v.fields.iter().all(|f| capture_value(types, m, f.1, seen))),
+        _ => false,
     }
 }

@@ -7,7 +7,7 @@ impl<'a> Walker<'a> {
         Self {
             c, sm, facts, sig, source_span, ret, cfg, block: 0, depth: 0,
             next_temp: c.program.arena.exprs.len() as u32,
-            defers: Vec::new(), loops: Vec::new(), locals: Vec::new(), bindings: Vec::new(),
+            borrowed_payloads: Vec::new(), defers: Vec::new(), loops: Vec::new(), locals: Vec::new(), bindings: Vec::new(),
             generations: vec![0; sig.map_or(0, |f| f.params.len())], temp_drops: Vec::new(), temp_base: 0,
         }
     }

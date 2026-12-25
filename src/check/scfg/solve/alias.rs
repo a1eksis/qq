@@ -1,5 +1,6 @@
 use super::*;
 use super::super::args::actual_args;
+pub(super) mod table;
 mod write;
 
 #[derive(Clone, Copy)]
@@ -454,6 +455,7 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         }
         let scalar_slot_write = slot.scalar_mut && !slot.mut_p && !slot.close_p;
         let dep_mut = mutable && !scalar_slot_write;
+        table::reads(c, cfg, st, arg.expr, group, &mut vals);
         if (ref_ty(c, ty) || is_view_ty(c, ty)) && key != u64::MAX {
             for d in st.deps.iter().filter(|d| (dep_matches(d.place, place_key(cfg, pid)) || dep_matches(d.place, direct)) && d.physical()) {
                 let dep_mut = dep_mut && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));

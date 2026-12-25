@@ -1,11 +1,20 @@
 //! Effects of a closure's hidden arguments at invocation.
 use super::*;
-use super::super::{args::actual_args, summary::{call_invoke_args, FnSummary, StoreEdge}};
+use super::super::{args::actual_args, summary::{call_invoke_args, FnSummary, SlotFacts, StoreEdge}};
 
 // The closure value carries the identity of its first capture operation through
 // copies, rebindings and joins. The identity itself has no storage lifetime.
 const CLOSURE: u8 = 6;
-pub(super) fn marker(d: &Dep) -> bool { root_kind(d.target) == CLOSURE }
+pub(super) const INHERITED: u8 = 8;
+pub(super) fn marker(d: &Dep) -> bool { matches!(root_kind(d.target), CLOSURE | INHERITED) }
+
+pub(super) fn binding(cfg: &Scfg, id: u64, index: usize) -> Option<ScfgBinding> {
+    let start = (id & 0x00ff_ffff) as usize;
+    if root_kind(id) == INHERITED { return cfg.inherited.get(start + index).copied(); }
+    let op = cfg.ops.get(start.checked_sub(1)? + index)?;
+    if op.kind != SC_BORROW || op.subkind != 3 || op.aux as usize != index { return None; }
+    Some(ScfgBinding { origin_expr: op.origin_expr, span: op.span, key: place_key(cfg, op.place) })
+}
 
 pub(super) fn bind(st: &mut State, place: u64, origin: ScfgSpan) {
     if st.current_op == 0 { return; }
@@ -49,12 +58,24 @@ impl Call<'_> {
         }
     }
 
-    fn effect(&mut self, key: u64, active: u64, bit: u64, cs: FnSummary, indirect: bool) {
+    fn effect(&mut self, key: u64, active: u64, effect: SlotFacts, indirect: bool) {
         let span = self.op.span;
-        let closes = cs.close_p & bit != 0;
-        let reset = cs.reset_p & bit != 0;
-        if cs.scalar_mut & bit != 0 { self.st.inval_scalar_fields(key, span); }
-        if cs.mut_p & bit != 0 || closes || reset {
+        if effect.scalar_mut {
+            // Follow the addresses held at invocation, including joined and nested pointers.
+            let mut keys = vec![key];
+            let mut i = 0;
+            while i < keys.len() {
+                let target = keys[i];
+                i += 1;
+                self.st.inval_scalar_fields(target, span);
+                for d in &self.st.deps {
+                    if d.place == target && d.address && d.physical() && !keys.contains(&d.target) {
+                        keys.push(d.target);
+                    }
+                }
+            }
+        }
+        if effect.mut_p || effect.close_p || effect.reset_p {
             let mut keys = vec![key];
             for d in &self.st.deps {
                 if d.place == key && d.physical() && d.address { keys.push(d.target); }
@@ -70,41 +91,53 @@ impl Call<'_> {
                     }
                 }
                 self.st.kill_splits(target);
-                if closes {
+                if effect.close_p {
                     let _ = add_event(&mut self.st.closed, target, span);
                     self.st.end_lifetime(target, span);
                 } else {
-                    self.st.inval_except(target, key, span, reset);
+                    self.st.inval_except(target, key, span, effect.reset_p);
                 }
             }
         }
-        if cs.glob_p & bit != 0 { self.forward(u64::MAX, key, false); }
-        if !indirect && (cs.ret_b | cs.ret_a) & bit != 0 {
-            self.forward(place_key(self.cfg, self.op.dst), key, cs.ret_b & bit == 0);
+        if effect.glob_p { self.forward(u64::MAX, key, false); }
+        if !indirect && (effect.ret_b || effect.ret_a) {
+            self.forward(place_key(self.cfg, self.op.dst), key, !effect.ret_b);
         }
     }
 
     fn apply(&mut self, active: u64, indirect: bool, callback_args: &[(u32, u64)]) {
         let cfg = self.cfg;
-        let ids: Vec<_> = self.st.deps.iter().filter(|d| d.place == active && marker(d)).map(|d| d.target).collect();
-        for identity in ids {
-            let start = (identity & 0x00ff_ffff) as usize - 1;
-            let Some(first) = cfg.ops.get(start) else { continue };
+        let mut ids: Vec<_> = self.st.deps.iter().filter(|d| d.place == active && marker(d)).map(|d| d.target).collect();
+        // A captured callback can invoke another captured callback. Its visible
+        // arguments and result belong to the inner call, but its writes reach us.
+        let direct = ids.len();
+        let mut head = 0;
+        while head < ids.len() {
+            let nested = head >= direct;
+            let identity = ids[head];
+            head += 1;
+            let Some(first) = binding(cfg, identity, 0) else { continue };
             let Some(ExprRes::Closure { thunk, captures }) = self.c.expr_res.get(&ExprId(first.origin_expr)) else { continue };
             let fid = thunk.0 as usize;
             let Some(&cs) = self.sum.fns.get(fid) else { continue };
             let base = self.c.fns[fid].params.len() + 1;
             let mut keys = Vec::new();
-            for op in cfg.ops[start..].iter().take(captures.len()) {
-                if op.kind != SC_BORROW || op.subkind != 3 || op.origin_expr != first.origin_expr { break; }
-                let key = place_key(cfg, op.place);
-                keys.push(key);
-                self.effect(key, active, slot_bit(base + op.aux as usize), cs, indirect);
+            for i in 0..captures.len() {
+                let Some(cap) = binding(cfg, identity, i) else { break };
+                if cap.origin_expr != first.origin_expr { break; }
+                keys.push(cap.key);
+                let effect = self.sum.slot_facts(cs, base + i);
+                self.effect(cap.key, active, effect, indirect || nested);
+                if effect.invoke_p {
+                    for d in &self.st.deps {
+                        if d.place == cap.key && marker(d) && !ids.contains(&d.target) { ids.push(d.target); }
+                    }
+                }
             }
             let stores = &self.sum.stores;
             let start = stores.partition_point(|e| e.fid < thunk.0);
             for &edge in stores[start..].iter().take_while(|e| e.fid == thunk.0) {
-                self.store(&keys, base, edge, indirect, callback_args);
+                self.store(&keys, base, edge, indirect || nested, if nested { &[] } else { callback_args });
             }
             // The mutating closure still holds its own live receiver. A captured
             // view of the same owner remains stale on subsequent invocations.
@@ -165,6 +198,15 @@ pub(super) fn invoke(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
                 let Some(source) = call.argument_place(edge.source_slot) else { continue };
                 let source = project(source, edge.source_path);
                 let callback = project(place_key(cfg, p), edge.callback_path);
+                // A caller-supplied closure can keep a view in its environment.
+                // A local source cannot be represented by a parameter summary.
+                if emit && edge.callback_arg != 0
+                    && root_kind(alias::expr_key(c, cfg, arg.expr, 0)) == SC_ROOT_PARAM
+                    && let Ty::Closure { params, .. } = c.types.get(c.ty_of(arg.expr))
+                    && params.get(edge.callback_arg as usize - 1).is_some_and(|&ty| is_view_ty(c, ty))
+                    && !call.st.deps.iter().any(|d| d.place == callback && marker(d)) {
+                    call.forward(u64::MAX, source, false);
+                }
                 call.apply(callback, true, &[(edge.callback_arg + 1, source)]);
             }
         }

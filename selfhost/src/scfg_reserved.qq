@@ -1,0 +1,59 @@
+/// An owned callback borrows its receiver address until all actuals have been evaluated.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
+import owned; import scfg_alias; import scfg_call_util
+import std/vec
+
+// An index or dereference can lower to a temporary. Follow the original
+// receiver projections, stopping before pointers inside the selected owner.
+_owners(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, keys *Vec<uint>) uses alloc:
+ id=scfg_call_util.call_receiver_expr(sm,op)
+ use steps=vec.new<uint>()
+ while id<sm.ctx.exprs.len && id<sm.einfo.len:
+  ex=sm.ctx.exprs[id]
+  if ex.kind==EK_FIELD && sm.einfo[id].rk==RK_FIELD: steps.push(sm.einfo[id].r2)
+  elif !(ex.kind in EK_DEREF,EK_INDEX): break
+  if ex.a>=sm.einfo.len: return
+  ty=sm.einfo[ex.a].ty
+  if ty<sm.tys.len && (sm.tys[ty].kind in K_PTR,K_SLICE): steps.push(NO)
+  id=ex.a
+ key=scfg_alias.expr_place_key(sm,cfg.fn_id,id)
+ if key==NO:
+  // A returned pointer or a branch keeps the selected aliases in its result.
+  j=st.current_op-1
+  while j>0:
+   j--; def=cfg.ops[j]
+   if def.origin_expr==id && def.dst!=NO { key=place_key(cfg,def.dst); break }
+  if key==NO: return
+ keys.push(key)
+ first=0; i=steps.len
+ while i>0:
+  i--; step=steps[i]; end=keys.len
+  if step!=NO:
+   for j in first..end: keys[j]=compose_field_key(keys[j],step)
+  else:
+   for di..st.deps.len:
+    d=st.deps[di]
+    if !dep_physical(d): continue
+    hit=false
+    for j in first..end { if keys[j]==d.place { hit=true; break } }
+    if !hit: continue
+    for j in end..keys.len { if keys[j]==d.target { hit=false; break } }
+    if hit: keys.push(d.target)
+   first=end
+
+pkg conflict(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, fid uint) uint uses alloc:
+ if op.target==0 || st.moved.len==0 || !owned.is_invoke(sm,fid): return NO
+ use keys=vec.new<uint>()
+ _owners(sm,cfg,st,op,&keys)
+ // The synthetic method load defines op.src before evaluating arguments.
+ // Match only moves that reach this call, including moves from a conditional arm.
+ i=st.current_op-1
+ while i>0:
+  i--; step=cfg.ops[i]
+  if step.dst==op.src: break
+  if step.kind!=SC_MOVE: continue
+  moved=place_key(cfg,step.src)
+  mi=st.find_moved(moved)
+  if mi==NO || st.moved[mi].span!=step.span: continue
+  for k in keys { if moved==k || moved==key_root_only(k): return mi }
+ NO

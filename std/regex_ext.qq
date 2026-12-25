@@ -292,15 +292,19 @@ first_bytes(os []Op,cs []uint,starts uint,out []byte) uint:
 /// Sets bit 8 (`0x100`) if the entire regex is an exact literal (`<= 32` bytes).
 extract_pfx(ops *vec.Vec<Op>,out []byte) uint:
  sl=ops.as_slice(); n=sl.len; maxp=if out.len<32: out.len else: 32
- pc=0; steps=0; plen=0
+ pc=0; steps=0; plen=0; exact=true
  while pc<n&&steps<64:
   steps++; o=sl[pc]
   if o.kind==OP_SAVE: pc++
+  // Assertions consume no bytes but still need the matcher to check their context.
+  elif o.kind in OP_BOL,OP_EOL,OP_WB,OP_NWB:
+   if plen!=0: break
+   exact=false; pc++
   elif o.kind==OP_JMP: pc=o.a
   elif o.kind==OP_CHAR&&o.b==0:
    if plen>=maxp: return plen
    out[plen]=o.a as byte; plen++; pc++
-  elif o.kind==OP_MATCH: return if plen>0: plen|0x100 else: 0
+  elif o.kind==OP_MATCH: return if exact&&plen>0: plen|0x100 else: plen
   else: break
  plen
 
@@ -365,7 +369,7 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
     if bol_only&&sp>0: break
     if bol_ml&&sp>0&&s[sp-1]!='\n':
      if off=str.index_of_byte(s[sp..slen],'\n') { sp+=off+1 } else: break
-    elif pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
+    elif !bol_only&&pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
     elif is_rng&&fc.len==2 { sp=scan_range(s,sp,fc[0],fc[1]); if sp==slen: break }
     elif fc.len>0 { sp=scan_fc(s,sp,fc); if sp==slen: break }
    if sp>limit: break
@@ -434,7 +438,7 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
     if bol_only&&sp>0: break
     if bol_ml&&sp>0&&s[sp-1]!='\n':
      if off=str.index_of_byte(s[sp..slen],'\n') { sp+=off+1 } else: break
-    elif pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
+    elif !bol_only&&pfx.len>0 { sp+=str.find(s[sp..slen],pfx) else break }
     elif is_rng&&fc.len==2 { sp=scan_range(s,sp,fc[0],fc[1]); if sp==slen: break }
     elif fc.len>0 { sp=scan_fc(s,sp,fc); if sp==slen: break }
    if sp>limit: break

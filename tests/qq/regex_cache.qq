@@ -126,3 +126,28 @@ test "first-byte scans cover a partial last word without restarting before the o
   assert(re.scan_range(s.as_str(),2,'a','b')==s.len)
   s.push_byte('b')
   assert(re.scan_range(s.as_str(),2,'a','b')==e+1)
+
+test "required literals cross zero-width assertions without bypassing them":
+ for pat in ["^cat","\\Acat","(?m)^cat","\\bcat","\\Bcat","c\\Bat","c\\bat","c$at","c^at"]:
+  r=regex.compile(pat)?
+  if pat=="c\\Bat"||pat=="c\\bat"||pat=="c$at"||pat=="c^at": assert((r.pfx[..r.pfx_len] as str)=="c") else: assert((r.pfx[..r.pfx_len] as str)=="cat")
+  assert(!r.pfx_exact)
+  for s in ["cat","xcat cat","x\ncat","xcat","catcat"]:
+   sl uint[2]
+   hit=re.pike_run(&r.ops,&r.classes,s,0,2,sl[..])
+   assert(r.is_match(s)==hit)
+   if m=r.find(s): assert(hit&&m.start==sl[0]&&m.end==sl[1])
+   else: assert(!hit)
+
+test "assertion prefixes preserve captures and offset searches":
+ r=regex.compile("^(cat)\\b")?
+ assert(r.pfx_len==3&&(r.pfx[..3] as str)=="cat"&&!r.pfx_exact)
+ c=r.captures("cat dog") else trap()
+ assert((c.get(0,"cat dog") ?? "")=="cat"&&(c.get(1,"cat dog") ?? "")=="cat")
+ rm=regex.compile("(?m)^(cat)\\b")?
+ assert(rm.pfx_len==3&&(rm.pfx[..3] as str)=="cat"&&!rm.pfx_exact)
+ cm=rm.captures("no\ncat dog") else trap()
+ assert((cm.get(0,"no\ncat dog") ?? "")=="cat"&&(cm.get(1,"no\ncat dog") ?? "")=="cat")
+ rb=regex.compile("\\b(cat)\\b")?
+ m=rb.find_from("xxcat cat",2) else trap()
+ assert(m.start==6&&m.end==9)

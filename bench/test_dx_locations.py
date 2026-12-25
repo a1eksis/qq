@@ -38,6 +38,22 @@ test "late read-only element":
  a byte[2]=[120,121]
  check(a,"end","z")
 """
+AMBIGUOUS_CLOSE = (
+    """struct Leaf: n uint
+Leaf.close(): n=0
+struct Hook: item Leaf
+Hook.reset(c bool):
+ if c: self.item.close()
+main() { h=Hook{Leaf{1}}; h.reset(true); h.item.close() }
+""",
+    """struct Leaf: n uint
+Leaf.close(): n=0
+struct Hook: item Leaf
+Hook.reset(c bool):
+ while c { self.item.close(); return }
+main() { h=Hook{Leaf{1}}; h.reset(true); h.item.close() }
+""",
+)
 
 
 def check(tool, folder):
@@ -89,6 +105,12 @@ h() { _=3
     src.write_text(K + "f(b bytes): _=[b,K,missing]\n")
     errors = run("check")["errors"]
     assert sorted((e["code"], e["col"]) for e in errors) == [("E108", 20), ("E114", 18)], errors
+    for marked in AMBIGUOUS_CLOSE:
+        src.write_text(marked, encoding="utf-8")
+        rows = run("check")["errors"]
+        assert [(e["code"], e["line"], e["col"]) for e in rows] == [
+            ("E123", 6, 27), ("E123", 6, 42)
+        ], (tool, marked, rows)
     src.write_text(VALID, encoding="utf-8")
     assert run("test", "-t", "interp", status=0)["passed"] == 1
 

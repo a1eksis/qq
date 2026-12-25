@@ -98,11 +98,6 @@ def main() -> int:
         jobs["http_framing"] = [qq, "test", "--diff", "--json", "--release", "-t",
                                 "x86_64-linux", "tests/qq/http_framing.qq"]
         jobs["TMPDIR alias"] = [qq, "test", "--json", "-t", "wasm32", "--release", "tests/qq/fs_module.qq"]
-        fs_exec_stage0 = tmp / "fs_exec_stage0.json"
-        jobs["test_fs_exec_modes_stage0"] = [
-            sys.executable, "bench/test_fs_exec_modes.py", "--qq", qqc, "--stage0",
-            "--targets", "native,interp", "--json-out", str(fs_exec_stage0),
-        ]
         registry.discover(jobs)
 
         def run(item):
@@ -113,7 +108,9 @@ def main() -> int:
             if expired or rc:
                 status = "timeout" if expired else f"exit {rc}"
                 raise ValueError(f"{status}\n{out}{err}")
-            if name == "fuzz_soundness":
+            if name in registry.variants:
+                registry.variants[name].check()
+            elif name == "fuzz_soundness":
                 check_soundness(registry.report)
             elif name == "safety_cfg_parity":
                 result = json.loads(out)
@@ -151,23 +148,6 @@ def main() -> int:
                 reported = set(lines[0].partition(":")[2].strip().split(", ")) if len(lines) == 1 else set()
                 if not required <= reported:
                     raise ValueError(f"incomplete setgid target coverage: {out}")
-            elif name == "test_fs_exec_modes_stage0":
-                report = json.loads(fs_exec_stage0.read_text(encoding="utf-8"))
-                targets = ["native", "interp"]
-                rows = report.get("results") if isinstance(report, dict) else None
-                complete = (isinstance(rows, list) and len(rows) == len(targets)
-                            and all(isinstance(row, dict) for row in rows))
-                if complete:
-                    complete = (report.get("expect") == "fixed"
-                                and [row.get("target") for row in rows] == targets
-                                and all(isinstance(row.get("cases"), list)
-                                        and len(row["cases"]) == 27
-                                        and all(isinstance(case, dict)
-                                                and case.get("fixed_pass") is True
-                                                for case in row["cases"])
-                                        for row in rows))
-                if not complete:
-                    raise ValueError(f"incomplete Stage 0 fs exec target coverage: {report}")
             skips = "".join("\n" + line for line in (out + "\n" + err).splitlines() if line.startswith("SKIP "))
             # Archive and SQLite probes can skip a subtest and still print PASS.
             if name in ("test_stage0_link_args", "test_pkg_link", "test_sqlite_binding"):
@@ -241,15 +221,15 @@ def main() -> int:
         failures = 0
         with ThreadPoolExecutor(6) as pool:
             # Start long single-process compilations first. Keep nested worker pools small.
-            heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz",
-                           "fuzz_soundness",
+            heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz", "fuzz_soundness",
                            "test_roots", "test_stdin_link", "lsp_refs_workspace",
                            "verify_marks", "fuzz_wave2b_proto", "test_process_capture",
-                           "test_fs_traversal", "test_fs_exec_modes", "test_fs_exec_modes_stage0",
-                           "test_kv_recovery", "crypto_oracle",
+                           "test_fs_traversal", "test_fs_exec_modes", "test_kv_recovery", "crypto_oracle",
                            "test_pkg_audit_completeness", "test_scfg_projection_loans", "test_lsp_incremental",
                            "safety_matrix_owner_drops")
             priority = {name: i for i, name in enumerate(heavy_first)}
+            priority.update({name: priority[v.script] for name, v in registry.variants.items()
+                             if v.script in priority})
             missing = priority.keys() - jobs.keys() - {"verify_marks"}
             if missing:
                 raise ValueError(f"missing priority suites: {sorted(missing)}")

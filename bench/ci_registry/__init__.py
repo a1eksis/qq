@@ -1,12 +1,20 @@
-"""Each module supplies a list of (bench script stem, arguments) pairs via suites(c)."""
+"""Each suites(c) returns (job name, arguments) pairs. Use Variant to run a script twice."""
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 import sys
+from typing import NamedTuple
 
 DIGEST_TARGETS = "interp-sh,interp-s0,c11,native,x86_64-linux,aarch64-linux,riscv64-linux,wasm32"
 
 # Catch missing or truncated domains after the migration. Adding suites needs no central edit.
-_MIN_SUITES = {"backends": 12, "packages": 16, "safety": 7, "scfg": 27, "stdlib": 13, "tooling": 13}
+_MIN_SUITES = {"backends": 12, "fs_exec": 1, "packages": 16, "safety": 7, "scfg": 27, "stdlib": 13, "tooling": 13}
+
+
+class Variant(NamedTuple):
+    script: str
+    args: tuple[str, ...]
+    check: Callable[[], None]
 
 
 class Registry:
@@ -16,6 +24,7 @@ class Registry:
         self.both = (*self.sh, "--qqc", qqc)
         self.pair = ("--stage0", qqc, "--selfhost", qq)
         self.report = tmp / "soundness.json"
+        self.variants: dict[str, Variant] = {}
 
     def discover(self, jobs: dict[str, list[str]]) -> None:
         directory = Path(__file__).parent
@@ -40,9 +49,18 @@ class Registry:
                     raise ValueError(f"{path.name}: invalid suite name {name!r}")
                 if name in jobs or name in ("verify_marks", "examples", "STABILITY"):
                     raise ValueError(f"{path.name}: duplicate suite {name}")
+                stem = name
+                if isinstance(opts, Variant):
+                    if not isinstance(opts.script, str) or not opts.script.isidentifier() or not callable(opts.check):
+                        raise ValueError(f"{path.name}: invalid variant for {name}")
+                    self.variants[name] = opts
+                    stem, opts = opts.script, opts.args
                 if not isinstance(opts, (list, tuple)) or not all(isinstance(x, str) for x in opts):
                     raise ValueError(f"{path.name}: invalid arguments for {name}")
-                script = f"bench/{name}.py"
-                if not (directory.parent / f"{name}.py").is_file():
+                script = f"bench/{stem}.py"
+                if not (directory.parent / f"{stem}.py").is_file():
                     raise ValueError(f"{path.name}: missing {script}")
                 jobs[name] = [sys.executable, script, *opts]
+        for name, variant in self.variants.items():
+            if variant.script not in jobs or variant.script in self.variants:
+                raise ValueError(f"{name}: missing base suite {variant.script}")

@@ -167,6 +167,15 @@ from_unix_ms_i64(ms int) DateTime:
  dt.nsec=(rem as uint)*1_000_000
  dt
 
+/// Converts signed Unix nanoseconds to UTC, including dates before 1970.
+/// The division rounds down so subsecond fields stay nonnegative.
+from_unix_ns_i64(ns int) DateTime:
+ s=ns/1_000_000_000; rem=ns-s*1_000_000_000
+ if rem<0 { s--; rem+=1_000_000_000 }
+ dt=from_unix_sec(s)
+ dt.nsec=rem as uint
+ dt
+
 /// Converts a validated `DateTime` to signed Unix epoch seconds with exact `i64` overflow checking.
 DateTime.to_unix_sec() int!badtime:
  is_valid() else badtime
@@ -206,6 +215,17 @@ DateTime.to_unix_ms_i64() int!badtime:
   s>=(_I64_MIN-ms)/1000 else badtime
  else: s<=(_I64_MAX-ms)/1000 else badtime
  s*1000+ms
+
+/// Returns exact signed Unix nanoseconds or `badtime` when the instant is outside `i64`.
+DateTime.to_unix_ns_i64() int!badtime:
+ s=to_unix_sec()?; ns=nsec as int
+ s>=-9_223_372_037&&s<=9_223_372_036 else badtime
+ if s< -9_223_372_036:
+  ns>=145_224_192 else badtime
+  (s+1)*1_000_000_000-(1_000_000_000-ns)
+ else:
+  s<=(_I64_MAX-ns)/1_000_000_000 else badtime
+  s*1_000_000_000+ns
 
 /// Parses a strict RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`).
 /// Rejects invalid calendar dates (incl. non-leap Feb 29), leap second 60, and offsets > `±23:59`.

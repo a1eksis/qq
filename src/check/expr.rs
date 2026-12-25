@@ -371,12 +371,18 @@ impl Checker<'_> {
     // Binding immutability and packed layout follow inline storage. Deep const
     // still applies after crossing a pointer or a view into separate storage.
     pub(super) fn place_qualifiers(&self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) -> (bool, bool) {
-        let root = id;
+        let mut root = id;
         let (mut inline, mut packed) = (true, false);
         let read_only = loop {
             // A slice's .ptr is read-only. Its pointee follows the pointer type.
             if ctx.read_only.contains(&id) && (id == root || !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. }))) { break true; }
             let base = match arena.get_expr(id).0 {
+                Expr::Cast { inner, .. } if self.expr_ty[id.0 as usize] != NO_TY
+                    && self.expr_ty[id.0 as usize] == self.expr_ty[inner.0 as usize] => {
+                    if id == root { root = *inner; }
+                    id = *inner;
+                    continue;
+                }
                 Expr::Ident(n) => {
                     if let Some(b) = ctx.binding(n) { break inline && b.2.immutable(); }
                     match self.lookup_implicit_field(ctx, n) {
@@ -411,6 +417,30 @@ impl Checker<'_> {
             id = base;
         };
         (read_only, packed)
+    }
+
+    pub(super) fn is_assignable_place(&self, arena: &Arena, id: ExprId) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY || ty == self.types.error { return true; }
+        match arena.get_expr(id).0 {
+            Expr::Ident(_) => matches!(
+                self.expr_res.get(&id),
+                Some(ExprRes::Local(_) | ExprRes::Capture(..) | ExprRes::Global(_) | ExprRes::SelfField(..) | ExprRes::WithField(..))
+            ),
+            Expr::Deref(_) => true,
+            Expr::Field { base, .. } => match self.expr_res.get(&id) {
+                Some(ExprRes::Global(_)) => true,
+                Some(ExprRes::FieldAccess(..)) => self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) || self.is_assignable_place(arena, *base),
+                _ => false,
+            },
+            Expr::Index { base, checked: false, .. } => {
+                let bt = self.expr_ty[base.0 as usize];
+                bt == NO_TY || bt == self.types.error
+                    || matches!(self.types.get(bt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes | Ty::Str)
+                    || self.is_assignable_place(arena, *base)
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn is_const_lvalue(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {

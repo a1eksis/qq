@@ -121,7 +121,7 @@ f3() ?uint uses alloc { use w = vec.new<?vec.Vec<uint>>(); w.push(vec.new<uint>(
 f4() ?uint uses alloc { o ?Pair = Pair{a=1 v=vec.new<uint>()}; o?.a = 2; 1 }
 f5() ?uint uses alloc { o ?vec.Vec<uint> = vec.new<uint>(); o?.close(); 1 }
 f6() ?uint uses alloc { o ?Pair = Pair{a=1 v=vec.new<uint>()}; o?.v.close(); 1 }
-""", min_count=7, selfhost_strict=True),
+""", min_count=7, allow_extra=("E114",), must_contain=("cannot assign to non-place expression",), selfhost_strict=True),
 
     Case("opt_try_move_and_fresh_ok", "temporal", "run", "pass", """import std/vec
 mk_opt() ?vec.Vec<uint> uses alloc { v = vec.new<uint>(); v.push(7); v }

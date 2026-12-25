@@ -188,7 +188,6 @@ main() uses mem state:
         for label, code in (
             ("discard_projection", 'struct View: x Leaf, text str\nmake() View: View{Leaf{2},"v"}\nf() uses state: _=make().text'),
             ("projection_owner", "struct Pair: x,y Leaf\nf() void uses state: Pair{Leaf{1},Leaf{2}}.x"),
-            ("projection_set", "make() Leaf: Leaf{2}\nf(): make().n=3"),
             ("projection_global", "make() Leaf: Leaf{2}\nmut n=make().n"),
         )
     ],
@@ -198,4 +197,9 @@ main() uses mem state:
              check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True)
         for label, body in (("literal", "_=Leaf{1}"), ("call", "make(); record(1)"), ("scalar", "_=make().n"))
     ],
+    Case("m3b_projection_set", "temporal", "check", "err:E114",
+         _TRACE + "make() Leaf: Leaf{2}\nf(): make().n=3\n",
+         check_flags=("--warn-leaks",), allow_extra=("E131",),
+         must_contain=("cannot assign to non-place expression", "warning[E131]"),
+         selfhost_strict=True),
 ]

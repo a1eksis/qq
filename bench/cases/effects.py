@@ -45,6 +45,11 @@ mut _g sync.Atomic=sync.atomic(0)
 addr_local(a sync.Atomic,ok bool) uses sync state mem:
  p=&(if ok: (a as sync.Atomic) else: a)
  _=p
+assign_local(_g sync.Atomic) uses sync state:
+ _g=sync.atomic(1)
+"""
+_PRIVATE_ATOMIC_BIND_SHADOW_NON_PLACE = """import std/sync
+mut _g sync.Atomic=sync.atomic(0)
 assign_local(a sync.Atomic,ok bool) uses sync state:
  (if ok: (a as sync.Atomic) else: a)=sync.atomic(1)
 """
@@ -212,6 +217,17 @@ escape_state() uses sync state:
         "pass",
         _PRIVATE_ATOMIC_BIND_SHADOW,
         check_flags=("--safety-cfg-shadow",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_shadow_non_place_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        _PRIVATE_ATOMIC_BIND_SHADOW_NON_PLACE,
+        check_flags=("--safety-cfg-shadow",),
+        must_contain=("cannot assign to non-place expression",),
+        must_not_contain_re=r"cannot reassign a private sync\.Atomic global",
         selfhost_strict=True,
     ),
     Case(

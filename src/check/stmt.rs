@@ -226,6 +226,9 @@ impl Checker<'_> {
                 self.check_std_assignment(arena, ctx, *target, if *inc { AssignOp::Add } else { AssignOp::Sub }, None);
                 if matches!(self.types.get(tt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
                 self.check_mutation(arena, ctx, *target, span);
+                if ctx.report && !self.is_const_lvalue(arena, ctx, *target) && !self.is_assignable_place(arena, *target) {
+                    self.emit_e114(*target, arena.get_expr(*target).1, "cannot assign to non-place expression".into());
+                }
                 self.check_operands(ctx, &[tt], span, before, false);
             }
             Stmt::Return(val) => self.check_return_val(arena, ctx, *val, span),
@@ -319,6 +322,9 @@ impl Checker<'_> {
         let before = self.diags.items.len();
         let existing_ty = if let (Expr::Ident(name), _) = arena.get_expr(target) {
             if name == "_" {
+                if op != AssignOp::Set && ctx.report {
+                    self.emit_e114(target, arena.get_expr(target).1, "cannot assign to non-place expression".into());
+                }
                 self.check_expr_inner(arena, ctx, value, None, MODE_DISCARD);
                 return;
             }
@@ -363,13 +369,19 @@ impl Checker<'_> {
             }
         } else { Some(self.check_expr(arena, ctx, target, None)) };
         let Some(tt) = existing_ty else { return };
-        if ctx.report && !matches!(arena.get_expr(target).0, Expr::Ident(_)) && self.is_private_atomic_global_place(arena, ctx, target) {
-            self.diags.error("E114", span, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'");
+        let atomic_err = ctx.report && !matches!(arena.get_expr(target).0, Expr::Ident(_)) && self.is_private_atomic_global_place(arena, ctx, target);
+        if atomic_err {
+            self.emit_e114(target, span, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'".into());
         }
         self.expr_ty[target.0 as usize] = tt;
         self.check_std_assignment(arena, ctx, target, op, Some(value));
         self.check_ptr_assign(ctx, tt, op, span);
         self.check_mutation(arena, ctx, target, span);
+        if ctx.report && !atomic_err && !matches!(arena.get_expr(target).0, Expr::Ident(_))
+            && !self.is_const_lvalue(arena, ctx, target) && !self.is_assignable_place(arena, target)
+        {
+            self.emit_e114(target, arena.get_expr(target).1, "cannot assign to non-place expression".into());
+        }
         if op == AssignOp::QQ && ctx.report && tt != self.types.error && !self.types.is_opt(tt) {
             self.diags.error("E116", span, "coalescing assignment '??=' requires an optional target");
         }

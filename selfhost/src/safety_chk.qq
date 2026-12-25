@@ -237,11 +237,33 @@ report_const_write(fc *chk.FnCtx, st Stmt, rk uint) uses alloc mem io:
   msg=pool.join3(&ctx.sp,pre,ctx.exprs[st.a].s,"'")
  err_code(ctx,"E114",st.file,st.line,st.col,msg)
 
+report_non_place(fc *chk.FnCtx, target uint) uses alloc mem io:
+ ctx = fc.sm.ctx
+ if !ctx.silent && !set_has_add(&fc.sm.seen_e114, target): return
+ ex = ctx.exprs[target]
+ err_code(ctx, "E114", ex.file, ex.line, ex.col, "cannot assign to non-place expression")
+
+is_assignable_place(fc *chk.FnCtx, id uint) bool:
+ sm = fc.sm; ty = sm.einfo[id].ty
+ if ty == NO || ty == T_ERR: return true
+ ex = sm.ctx.exprs[id]; k = ex.kind; rk = sm.einfo[id].rk
+ if k == EK_IDENT: return rk in RK_LOCAL, RK_CAPTURE, RK_GLOBAL, RK_SELF_FIELD, RK_WITH_FIELD
+ if k == EK_DEREF: return true
+ if k == EK_FIELD:
+  if rk == RK_GLOBAL: return true
+  if rk == RK_FIELD: return sm.is_ptr(sm.einfo[ex.a].ty) || is_assignable_place(fc, ex.a)
+  return false
+ if k == EK_INDEX && !ex.flag:
+  bt = sm.einfo[ex.a].ty
+  return bt == NO || bt == T_ERR || (sm.tys[bt].kind in K_PTR, K_SLICE, K_BYTES, K_STR) || is_assignable_place(fc, ex.a)
+ false
+
 _std_write(fc *chk.FnCtx,sid,target,op,rhs uint) uses alloc:
  fc.eff |= EFF_MEM
  suggest.note_len(fc,sid,target,op,rhs)
 
-check_std_field_write(fc *chk.FnCtx, target uint, op uint=0, rhs uint=NO) uses alloc:
+check_std_field_write(fc *chk.FnCtx, target uint, op uint=0, rhs uint=NO) uses alloc mem io:
+ if op != 0 && rhs == NO && fc.report && !is_const_lval(fc, target) && !is_assignable_place(fc, target): report_non_place(fc, target)
  sm = fc.sm; ex = sm.ctx.exprs[target]; k = ex.kind
  if k == EK_FIELD:
   sid = sm.struct_of(sm.einfo[ex.a].ty)
@@ -326,7 +348,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
  te = fc.sm.ctx.exprs[st.a]
  tt = NO
  if te.kind == EK_IDENT:
-  if te.s == "_" { _=cexpr.check_expr_m(fc, st.c, NO, 4); return }
+  if te.s == "_" { if st.b != AO_SET && fc.report { report_non_place(fc, st.a) }; _=cexpr.check_expr_m(fc, st.c, NO, 4); return }
   idx = fc.lookup(te.s)
   ci = if idx == NO && fc.cap_n > 0: closure.lookup_capture(fc, te.s) else: NO
   if idx != NO:
@@ -383,10 +405,12 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
   tt = cexpr.check_expr(fc, st.a, NO)
   check_std_field_write(fc, st.a, st.b, st.c)
  check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
- if fc.report && te.kind != EK_IDENT && ccall.is_private_atomic_global_place(fc, st.a):
-  err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'")
- if fc.report && te.kind != EK_IDENT && is_const_lval(fc, st.a):
-  report_const_write(fc, st, fc.sm.einfo[st.a].rk)
+ if fc.report && te.kind != EK_IDENT:
+  if ccall.is_private_atomic_global_place(fc, st.a):
+   if fc.sm.ctx.silent || set_has_add(&fc.sm.seen_e114, st.a):
+    err_code(fc.sm.ctx, "E114", st.file, st.line, st.col, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'")
+  elif is_const_lval(fc, st.a): report_const_write(fc, st, fc.sm.einfo[st.a].rk)
+  elif !is_assignable_place(fc, st.a): report_non_place(fc, st.a)
  if st.b == AO_QQ && fc.report && tt != NO && tt != T_ERR && !fc.sm.is_opt(tt): err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "coalescing assignment '??=' requires an optional target")
  check_assign_rhs(fc, tt, &st)
  if st.b != AO_SET && st.b != AO_QQ:

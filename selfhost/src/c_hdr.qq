@@ -56,6 +56,8 @@ _c_stdint_macro(s str) bool:
  if s in "INTPTR_MIN","INTPTR_MAX","UINTPTR_MAX","INTMAX_MIN","INTMAX_MAX","UINTMAX_MAX","PTRDIFF_MIN","PTRDIFF_MAX","SIZE_MAX","SIG_ATOMIC_MIN","SIG_ATOMIC_MAX","WCHAR_MIN","WCHAR_MAX","WINT_MIN","WINT_MAX": return true
  s in "INT8_C","UINT8_C","INT16_C","UINT16_C","INT32_C","UINT32_C","INT64_C","UINT64_C","INTMAX_C","UINTMAX_C"
 
+pkg c_header_field_ok(s str) bool: !bad_name(s) || _c_stdint_macro(s)
+
 _is_c_reserved(s str) bool:
  if _c_stdint_macro(s): return true
  if s.len >= 2 && s[0] == '_' && (s[1] == '_' || (s[1] >= 'A' && s[1] <= 'Z')): return true
@@ -71,6 +73,21 @@ pkg reserved_ty(s str) bool:
 
 _c_param(sp *Pool, s str, idx uint) str uses alloc mem:
  if s.len == 0 || bad_name(s) || str.starts_with(s, "__qq") || str.starts_with(s, "qqp_"): join_u(sp, "qqp_", idx) else: s
+
+_push_c_field_name(sm const *Sema, sid, fi uint, b *str.Buf) uses alloc:
+ si = sm.structs[sid]
+ name = sm.sfields[si.f_s + fi].name
+ if !bad_name(name) && !str.starts_with(name, "__qq") && !str.starts_with(name, "qqf_") && !str.starts_with(name, "_qq_pad"):
+  b.push(name); return
+ start = b.len
+ b.push("qqf_"); b.push_u64(fi)
+ while true:
+  candidate = b.as_str()[start..]
+  used = false
+  for i..si.f_n:
+   if sm.sfields[si.f_s + i].name == candidate { used = true; break }
+  if !used: return
+  b.push_byte('_')
 
 _assign_sname(c *_PlanCtx, sid uint) str uses alloc mem:
  if c.s_names[sid].len > 0: return c.s_names[sid]
@@ -239,6 +256,7 @@ _push_decl(p const *AbiPlan, sm const *Sema, tid uint, nm str, b *str.Buf) uses 
   cur = sm.tys[cur].a
 
 _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
+ use field_nm = str.buf_with_cap(32)
  if p.need_packed:
   b.push("#ifndef QQ_ABI_PACKED\n#if defined(__GNUC__) || defined(__clang__)\n#define QQ_ABI_PACKED __attribute__((packed))\n#else\n#define QQ_ABI_PACKED\n#endif\n#endif\n\n")
  if p.need_alignas:
@@ -276,9 +294,12 @@ _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
    if f.off > align_u(cur, fal):
     b.push("    uint8_t _qq_pad"); b.push_u64(fi); b.push_byte('['); b.push_u64(f.off - cur); b.push("];\n")
     cur = f.off
+   field_nm.clear(); _push_c_field_name(sm, sid, fi, &field_nm)
+   if field_nm.as_str() != f.name:
+    b.push("    /* qq field "); b.push(f.name); b.push(" */\n")
    b.push("    ")
    if !any && !si.is_packed && sal > fal { b.push("QQ_ABI_ALIGNAS("); b.push_u64(sal); b.push(") ") }
-   _push_decl(p, sm, f.ty, f.name, b); b.push(";\n")
+   _push_decl(p, sm, f.ty, field_nm.as_str(), b); b.push(";\n")
    cur = f.off + fsz; any = true
   if align_u(cur, sal) < si.size:
    b.push("    uint8_t _qq_pad_end["); b.push_u64(si.size - cur); b.push("];\n")
@@ -327,6 +348,7 @@ emit_def(sm *Sema, p const *AbiPlan, lib_name str) str uses alloc mem:
  sm.ctx.sp.dup(b.as_str())
 
 _emit_static_asserts(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
+ use field_nm = str.buf_with_cap(32)
  if p.need_str:
   b.push("_Static_assert(sizeof(qq_str)==sizeof(qqt_str)&&_Alignof(qq_str)==_Alignof(qqt_str),\"qq_str ABI mismatch\");\n")
  for i..p.sids.len:
@@ -335,7 +357,8 @@ _emit_static_asserts(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
   b.push(")&&_Alignof("); b.push(nm); b.push(")==_Alignof(qqs_"); b.push_u64(sid); b.push("),\"qq struct ABI mismatch\");\n")
   for fi..si.f_n:
    fnm = sm.sfields[si.f_s + fi].name
-   b.push("_Static_assert(offsetof("); b.push(nm); b.push(", "); b.push(fnm)
+   field_nm.clear(); _push_c_field_name(sm, sid, fi, &field_nm)
+   b.push("_Static_assert(offsetof("); b.push(nm); b.push(", "); b.push(field_nm.as_str())
    b.push(")==offsetof(qqs_"); b.push_u64(sid); b.push(", qqm_"); b.push(fnm); b.push("),\"qq field ABI mismatch\");\n")
 
 _emit_wrapper_fn(p const *AbiPlan, sm *Sema, fid uint, b *str.Buf) uses alloc mem:

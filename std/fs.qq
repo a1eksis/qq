@@ -18,6 +18,8 @@ SEEK_END = 2 as int
 
 /// Owned streaming file handle. Scope exit closes it unless ownership moves.
 struct File: fd int, open, _can_pread, _can_pwrite bool
+/// Owned directory handle. Child operations accept one component and do not follow links.
+struct Dir: _fd int, _open bool
 /// Read-only owned copy of file bytes. This type does not hold an OS mapping.
 struct MmapRo: _bytes str.Buf
 /// Returns the byte length of the copied contents.
@@ -83,6 +85,52 @@ _open_mode(path str,flags,mode uint) File!open uses io:
  fd>=0 else open
  // Reopening a Windows handle can grant more access. Never issue positional writes on append handles.
  File{=fd open=true _can_pread=(flags in 0,2,5) _can_pwrite=(flags in 1,2,4,5)}
+_dir_name_ok(name str) bool:
+ if name.len==0||name.len>255||name in ".","..": return false
+ for i..name.len: if name[i]=='/'||name[i]=='\\'||name[i]==0: return false
+ true
+/// Reports whether pinned directory operations are supported by this runtime.
+dir_ops_supported() bool uses io: fs_at.supported()
+/// Opens a directory path without following symlinks in any component.
+open_dir(path str) Dir!io uses io:
+ fs_ops.ok_path(path)&&fs_at.supported() else io
+ fd=fs_at.open_dir(path)?
+ Dir{_fd=fd _open=true}
+/// Opens a child directory without following a symlink or accepting path syntax.
+Dir.open_dir(name str) Dir!io uses io:
+ _open&&_fd>=0&&_dir_name_ok(name) else io
+ child=fs_at.open_dir_at(_fd,name)
+ child>=0 else io
+ Dir{_fd=child _open=true}
+/// Returns a child kind, including `PK_MISSING` when the component does not exist.
+Dir.kind(name str) int!io uses io:
+ _open&&_fd>=0&&_dir_name_ok(name) else io
+ k=fs_at.kind_at(_fd,name)
+ k>=PK_MISSING else io
+ k
+/// Opens an existing regular child file without following a symlink.
+Dir.open_read(name str) File!open uses io:
+ _open&&_fd>=0&&_dir_name_ok(name) else open
+ fd=fs_at.open_file_at(_fd,name)
+ fd>=0 else open
+ File{=fd open=true _can_pread=true _can_pwrite=false}
+/// Exclusively creates a private child file and returns its owned handle.
+Dir.create_exclusive(name str) File!open uses io:
+ _open&&_fd>=0&&_dir_name_ok(name) else open
+ fd=fs_at.create_at(_fd,name,0o600)
+ fd>=0 else open
+ File{=fd open=true _can_pread=false _can_pwrite=true}
+/// Creates one child directory with private permissions.
+Dir.mkdir(name str)!io uses io:
+ _open&&_fd>=0&&_dir_name_ok(name)&&fs_at.mkdir_at(_fd,name)==0 else io
+/// Removes a child file or final symlink. Directories are rejected.
+Dir.unlink(name str)!io uses io:
+ _open&&_fd>=0&&_dir_name_ok(name)&&fs_at.unlink_at(_fd,name)==0 else io
+/// Closes the pinned directory handle if it is open.
+Dir.close() uses io:
+ if _open&&_fd>=0:
+  fd=_fd; _fd=-1; _open=false
+  _=close_fd(fd as uint)
 /// Opens an existing file for reading.
 open(path str) File!open uses io: _open_mode(path,0,0)?
 /// Opens an existing file for reading and writing without truncating it.

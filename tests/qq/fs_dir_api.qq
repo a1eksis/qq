@@ -1,0 +1,113 @@
+import std/fs
+import std/os
+import std/str
+
+struct _ZeroDirHolder: dir fs.Dir
+
+test "fs.Dir pins child handles across parent rename":
+ if !fs.dir_ops_supported(): return
+ tmp=fs.temp_dir_new("qq_fs_dir_api_")?
+ root=tmp.as_str()
+ defer { fs.remove_all(root) !io: assert(false) }
+ base=fs.open_dir(root)?
+ base.mkdir("child")?
+ child=base.open_dir("child")?
+ out=child.create_exclusive("payload")?
+ out.write_all("pinned")?
+ out.close_checked()?
+ duplicate=false
+ _=child.create_exclusive("payload") !open { duplicate=true }
+ assert(duplicate)
+ old=f"{root}/child"
+ moved=f"{root}/moved"
+ fs.rename(old.as_str(),moved.as_str())?
+ assert(base.kind("child")?==fs.PK_MISSING&&base.kind("moved")?==fs.PK_DIR)
+ assert(child.kind("payload")?==fs.PK_FILE)
+ inp=child.open_read("payload")?
+ data=inp.read_buf()?
+ assert(data.as_str()=="pinned")
+ data.close()
+ inp.close_checked()?
+ child.close()
+ base.close()
+
+test "fs.Dir rejects path syntax in child operations":
+ if !fs.dir_ops_supported(): return
+ tmp=fs.temp_dir_new("qq_fs_dir_names_")?
+ root=tmp.as_str()
+ defer { fs.remove_all(root) !io: assert(false) }
+ base=fs.open_dir(root)?
+ bad=false
+ _=base.open_dir(".") !io { bad=true }
+ assert(bad)
+ bad=false
+ _=base.open_dir("..") !io { bad=true }
+ assert(bad)
+ bad=false
+ base.mkdir("nested/name") !io { bad=true }
+ assert(bad)
+ bad=false
+ base.mkdir("nested\\name") !io { bad=true }
+ assert(bad)
+ bad=false
+ _=base.kind("bad\x00name") !io { bad=true }
+ assert(bad)
+ bad=false
+ _=base.kind("") !io { bad=true }
+ assert(bad)
+ name=str.buf_new()
+ for _..127: name.push("é")
+ name.push("a")
+ assert(name.len==255&&base.kind(name.as_str())?==fs.PK_MISSING)
+ name.push("b")
+ bad=false
+ _=base.kind(name.as_str()) !io { bad=true }
+ assert(name.len==256&&bad)
+ name.close()
+ bad=false
+ _=base.kind("missing") !io { bad=true }
+ assert(!bad&&base.kind("missing")?==fs.PK_MISSING)
+
+test "fs.Dir refuses symlink children":
+ if !fs.dir_ops_supported(): return
+ tmp=fs.temp_dir_new("qq_fs_dir_links_")?
+ root=tmp.as_str()
+ defer { fs.remove_all(root) !io: assert(false) }
+ target=f"{root}/target"
+ link=f"{root}/link"
+ fs.write_all(target.as_str(),"target")?
+ if os.exec(["ln","-s","target",link.as_str()])!=0: return
+ base=fs.open_dir(root)?
+ assert(base.kind("link")?==fs.PK_LINK)
+ bad=false
+ _=base.open_read("link") !open { bad=true }
+ assert(bad)
+ bad=false
+ _=base.open_dir("link") !io { bad=true }
+ assert(bad)
+ base.close()
+
+test "zero-initialized fs.Dir values stay closed":
+ holder=_ZeroDirHolder{}
+ bad=false
+ _=holder.dir.kind("x") !io { bad=true }
+ assert(bad)
+ bad=false
+ _=holder.dir.open_dir("x") !io { bad=true }
+ assert(bad)
+ bad=false
+ _=holder.dir.open_read("x") !open { bad=true }
+ assert(bad)
+ bad=false
+ _=holder.dir.create_exclusive("x") !open { bad=true }
+ assert(bad)
+ bad=false
+ holder.dir.mkdir("x") !io { bad=true }
+ assert(bad)
+ bad=false
+ holder.dir.unlink("x") !io { bad=true }
+ assert(bad)
+ dirs fs.Dir[1]
+ bad=false
+ _=dirs[0].kind("x") !io { bad=true }
+ assert(bad)

@@ -1,73 +1,69 @@
 /// Both C11 generators embed the same x86 fold. Vector loads use memcpy for unaligned input.
 import cgen.*
 
-// Whole batches need no scalar tail. Favor the vector path there to keep Clang
-// from inlining the fallback into fixed-size callers.
+// Keep two scalar words and one byte eligible for literal specialization.
+// Favor whole batches so Clang keeps the scalar fallback out of fixed-size callers.
+// Four explicit 16-byte steps let both C compilers retain all lanes in registers.
+// The last load overlaps the preceding lane and ends exactly at the input boundary.
+// The shuffle masks split the state. Fold its low len bytes and append the suffix to the rest.
+// For up to eight new bytes, the low half of `a` is zero. Avoid a branch for variable lengths.
 pkg emit_body(g *CGen) uses alloc mem:
  w(g, r"
-    typedef long long qq_pair __attribute__((vector_size(16)));
-    typedef unsigned qq_quad __attribute__((vector_size(16)));
-    const qq_pair k12 = {0x154442bd4LL, 0x1c6e41596LL}, k34 = {0x1751997d0LL, 0x0ccaa009eLL};
-    const qq_pair k5 = {0x163cd6124LL, 0}, m32 = {0xffffffffLL, 0}, mup = {0x1f7011641LL, 0x1db710641LL};
-#define QQ_CRC_BATCH 64ULL
+  typedef long long pair __attribute__((vector_size(16)));
+  typedef unsigned quad __attribute__((vector_size(16)));
+  typedef char octets __attribute__((vector_size(16)));
+  typedef signed char mask __attribute__((vector_size(16)));
+  const pair k12={0x154442bd4,0x1c6e41596}, k34={0x1751997d0,0x0ccaa009e};
+  const pair k5={0x163cd6124,0}, m32={0xffffffff,0}, mup={0x1f7011641,0x1db710641};
 #define QQ_CRC_MUL __builtin_ia32_pclmulqdq128
-#define QQ_CRC_FOLD(x,k) (QQ_CRC_MUL(x,k,0x00) ^ QQ_CRC_MUL(x,k,0x11))
-    qq_pair x0, x1, x2, x3;
-    memcpy(&x0, p, 16);
-    x0 ^= (qq_pair){~crc, 0};
-    memcpy(&x1, p + 16, 16);
-    memcpy(&x2, p + 32, 16);
-    memcpy(&x3, p + 48, 16);
-    p += QQ_CRC_BATCH;
-    len -= QQ_CRC_BATCH;
-    while (len >= QQ_CRC_BATCH) {
-        qq_pair a;
-        memcpy(&a, p, 16);
-        x0 = QQ_CRC_FOLD(x0, k12) ^ a;
-        memcpy(&a, p + 16, 16);
-        x1 = QQ_CRC_FOLD(x1, k12) ^ a;
-        memcpy(&a, p + 32, 16);
-        x2 = QQ_CRC_FOLD(x2, k12) ^ a;
-        memcpy(&a, p + 48, 16);
-        x3 = QQ_CRC_FOLD(x3, k12) ^ a;
-        p += QQ_CRC_BATCH;
-        len -= QQ_CRC_BATCH;
+#define QQ_CRC_FOLD(x,k) (QQ_CRC_MUL(x,k,0) ^ QQ_CRC_MUL(x,k,0x11))
+  pair v;
+  memcpy(&v,p,16);
+  v ^= (pair){~crc,0};
+  if (len >= 64) {
+    pair x,y,z;
+    memcpy(&x,p+16,16); memcpy(&y,p+32,16); memcpy(&z,p+48,16);
+    p += 64; len -= 64;
+    while (len >= 64) {
+#define QQ_CRC_STEP(v,off) do { pair a; memcpy(&a,p+(off),16); (v)=QQ_CRC_FOLD(v,k12)^a; } while (0)
+      QQ_CRC_STEP(v,0);
+      QQ_CRC_STEP(x,16);
+      QQ_CRC_STEP(y,32);
+      QQ_CRC_STEP(z,48);
+#undef QQ_CRC_STEP
+      p += 64; len -= 64;
     }
-    x1 ^= QQ_CRC_FOLD(x0, k34);
-    x2 ^= QQ_CRC_FOLD(x1, k34);
-    qq_pair v = QQ_CRC_FOLD(x2, k34) ^ x3;
-    while (len >= 16) {
-        qq_pair a;
-        memcpy(&a, p, 16);
-        v = QQ_CRC_FOLD(v, k34) ^ a;
-        p += 16;
-        len -= 16;
-    }
-    v = QQ_CRC_MUL(v, k34, 0x10) ^ (qq_pair){v[1], 0};
-    qq_quad w = (qq_quad)v;
-    v = QQ_CRC_MUL(v & m32, k5, 0) ^ (qq_pair)(qq_quad){w[1], w[2], w[3], 0};
-    qq_pair t = QQ_CRC_MUL(v & m32, mup, 0);
-    t = QQ_CRC_MUL(t & m32, mup, 0x10);
-    uint32_t c = ((qq_quad)(v ^ t))[1];
+    x ^= QQ_CRC_FOLD(v,k34);
+    y ^= QQ_CRC_FOLD(x,k34);
+    v = QQ_CRC_FOLD(y,k34) ^ z;
+  } else {
+    p += 16; len -= 16;
+  }
+  while (len >= 16) {
+    pair a;
+    memcpy(&a,p,16);
+    v = QQ_CRC_FOLD(v,k34) ^ a;
+    p += 16; len -= 16;
+  }
+  if (len) {
+    const mask seq={-16,-15,-14,-13,-12,-11,-10,-9,-8,-7,-6,-5,-4,-3,-2,-1};
+    octets left=(octets)(seq+(signed char)len), last;
+    memcpy(&last,p+len-16,16);
+    pair a=(pair)__builtin_ia32_pshufb128((octets)v,left);
+    octets b=__builtin_ia32_pshufb128((octets)v,left^(char)-128);
+    octets mix=__builtin_ia32_pblendvb128(last,b,left);
+    v=QQ_CRC_MUL(a,k34,0x11) ^ (pair)mix;
+    if (!__builtin_constant_p(len) || len>8) v ^= QQ_CRC_MUL(a,k34,0);
+  }
+  v = QQ_CRC_MUL(v,k34,0x10) ^ (pair){v[1],0};
+  quad w = (quad)v;
+  v = QQ_CRC_MUL(v&m32,k5,0) ^ (pair)(quad){w[1],w[2],w[3],0};
+  pair t = QQ_CRC_MUL(v&m32,mup,0);
+  t = QQ_CRC_MUL(t&m32,mup,0x10);
 #undef QQ_CRC_FOLD
 #undef QQ_CRC_MUL
-    if (len >= 8) {
-        uint64_t b;
-        memcpy(&b, p, 8);
-        c = qq_crc32_u64(c, b);
-        p += 8;
-        len -= 8;
-    }
-    if (len >= 4) {
-        uint32_t b;
-        memcpy(&b, p, 4);
-        c = qq_crc32_u32(c, b);
-        p += 4;
-        len -= 4;
-    }
-    while (len--) c = qq_crc32_u8(c, *p++);
-    return c ^ 0xffffffffU;
+  return ((quad)(v^t))[1] ^ 0xffffffffU;
 }
-#define _qq_pclmul_for(n) ((n) >= QQ_CRC_BATCH && (__builtin_constant_p(n) && (n) % QQ_CRC_BATCH == 0 ? __builtin_expect(_qq_pclmul_ok(), 1) : _qq_pclmul_ok()))
+#define _qq_pclmul_for(n) ((n)>17 && (__builtin_constant_p(n) && (n)%64==0 ? __builtin_expect(_qq_pclmul_ok(),1) : _qq_pclmul_ok()))
 #endif
 ")

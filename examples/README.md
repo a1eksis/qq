@@ -88,6 +88,10 @@ The checks use small inputs. The [full benchmark](../bench/apps/data/README.md) 
 
 [qq-http](../bench/apps/http/http.qq) handles `POST /usage`, updates two counters and returns JSON. The [smoke run](../bench/apps/http/README.md#run) checks the account and region totals after concurrent requests.
 
+## Use SQLite from qq
+
+The [SQLite example](sqlite/README.md) shows a transactional binding for the system library. It needs a C compiler, `pkg-config` and SQLite development files. Its manifest uses `pkg-config` in `[link]` and demonstrates a local path dependency with an explicit capability policy.
+
 ## Search a source tree
 
 [qq-rg](../bench/apps/rg/search.qq) splits a directory walk across workers and counts matching lines per file. Its [checks](../bench/apps/rg/README.md#run) run literal and regex searches with one and four workers. They use the same tools as qq-data and skip the Linux source download.

@@ -157,9 +157,8 @@ def make_env(home: str, tmp: str, tz: str, lc: str, user: str, sde: int) -> dict
     }
 
 
-def setup_proj(d: str) -> None:
-    os.makedirs(os.path.join(d, "dep"), exist_ok=True)
-    for rel, txt in (
+def setup_proj(d: str, *, with_dep: bool = False) -> None:
+    files = [
         ("hello.qq", HELLO_SRC),
         ("bare.qq", BARE_SRC),
         ("sub.qq", SUB_SRC),
@@ -170,10 +169,18 @@ def setup_proj(d: str) -> None:
         ("suite.qq", 'test "filtered": assert(false)\ntest "cli": puts("test output")\n'),
         ("skip.qq", 'extern getpid() i32 uses io\ntest "foreign": _=getpid()\n'),
         ("fix.qq", 'main(): puts("preview")\n'),
-        ("dep/lib.qq", DEP_SRC),
-        ("dep/qq.toml", 'name = "dep"\nversion = "0.1.0"\n'),
-        ("qq.toml", 'name = "proj"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "dep" }\n'),
-    ):
+        ("qq.toml", 'name = "proj"\nversion = "0.1.0"\n'),
+    ]
+    if with_dep:
+        os.makedirs(os.path.join(d, "dep"), exist_ok=True)
+        files[-1] = ("qq.toml", 'name = "proj"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "dep" }\n')
+        files.extend((
+            ("dep/lib.qq", DEP_SRC),
+            ("dep/qq.toml", 'name = "dep"\nversion = "0.1.0"\n'),
+        ))
+    else:
+        os.makedirs(d, exist_ok=True)
+    for rel, txt in files:
         with open(os.path.join(d, rel), "w", encoding="utf-8") as fh:
             fh.write(txt)
 
@@ -290,10 +297,13 @@ def main(argv: list[str]) -> int:
     try:
         da = os.path.join(tmp, "dir_a", "proj")
         db = os.path.join(tmp, "dir_b", "other_name")
+        sync_a = os.path.join(tmp, "sync_a", "proj")
+        sync_b = os.path.join(tmp, "sync_b", "other_name")
         oa = os.path.join(tmp, "out_a")
         ob = os.path.join(tmp, "out_b")
         os.makedirs(oa); os.makedirs(ob)
         setup_proj(da); setup_proj(db)
+        setup_proj(sync_a, with_dep=True); setup_proj(sync_b, with_dep=True)
         ea = make_env(f"{tmp}/home_a", f"{tmp}/tmp_a", "UTC", "C", "alice", 1700000000)
         eb = make_env(f"{tmp}/home_b", f"{tmp}/tmp_b", "Asia/Tokyo", "en_US.UTF-8", "bob", 1800000000)
 
@@ -572,8 +582,8 @@ def main(argv: list[str]) -> int:
             else:
                 add_skip("tool:verify-smt", f"missing {VERIFY_EX}")
 
-            resolvers.append(submit_files("tool:sync-lock", [qq, "sync"], f"{da}/qq.lock",
-                                          [qq, "sync"], f"{db}/qq.lock", da, db, ea, eb))
+            resolvers.append(submit_files("tool:sync-lock", [qq, "sync"], f"{sync_a}/qq.lock",
+                                          [qq, "sync"], f"{sync_b}/qq.lock", sync_a, sync_b, ea, eb))
 
             # 8. strings leak checks on bin/qq and direct-backend binary
             f_str_qq = pool.submit(check_strings_leak, qq, "qq")

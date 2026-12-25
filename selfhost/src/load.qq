@@ -215,10 +215,10 @@ _pkg_get(ps *PkgState, name str, check_unlocked,root_lookup bool, dc ?*DirCache=
  if sc.len==0 { ps.err=join2(&ps.pp,"canonicalize:",sd); return NO }
  ps.resolved[li].src_dir=sd; ps.resolved[li].src_canon=sc
  li
-_accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label str, dcan str, stem str) AccRes uses io alloc mem:
+_accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label str, dcan str, stem str, pi uint=NO) AccRes uses io alloc mem:
  k = fs.path_kind(cand)
  if k == fs.PK_MISSING:
-  if single_root.len>0 || !sc.opened.accept(cand): return AccRes{st=_ST_NONE}
+  if (single_root.len>0 && !sc.opened.live(sc.ps,pi)) || !sc.opened.accept(cand): return AccRes{st=_ST_NONE}
  elif k != fs.PK_FILE:
   if k == fs.PK_LINK: sc.reject("qqc: symlinked module rejected: ", cand)
   else: sc.reject("qqc: module is not a regular file: ", cand)
@@ -242,12 +242,12 @@ _probe(sp *Pool, cfg ScopeCfg, sc *Scope, base str, rel str, single_root str, la
  else:
   pstem = if str.ends_with(rel, ".qq"): rel[..rel.len - 3] else: rel
   dv = _dc_has_qq(sc.dc, base, pstem)
-  if dv == 0 && (!sc.opened.active || in_std || pi!=NO): return _res_none()
+  if dv == 0 && (!sc.opened.active || in_std || (pi!=NO && !sc.opened.live(sc.ps,pi))): return _res_none()
   cand = _join_qq(sp, base, pstem)
   if dv >= 2: dcan = sc.dc.canons[dv - 2]
   elif dv==0 && !sc.opened.accept(cand): return _res_none()
  if sc.seen.has(cand): return ImpRes{st=_ST_OK item=QMod{canon=cand pkg_idx=NO}}
- ar = _accept_file(sp, cand, single_root, cfg, sc, label, dcan, pstem)
+ ar = _accept_file(sp, cand, single_root, cfg, sc, label, dcan, pstem,pi)
  if ar.st == _ST_ERR: return _res_err()
  if ar.st == _ST_NONE: return _res_none()
  ImpRes{st=_ST_OK item=QMod{=forced in_std path=cand canon=ar.canon pkg_root=pr pkg_canon=pc pkg_idx=pi}}
@@ -276,7 +276,7 @@ _resolve_pkg_imp(sp *Pool, cfg ScopeCfg, sc *Scope, pkg_name str, rest str, chec
   sc.reject("qqc: package integrity error for '", label, join2(sp, "': ", sc.ps.err))
   return _res_err()
  if pli == NO: return _res_none()
- pi = sc.ps.resolved[pli]; psd = sp.dup(pi.src_dir); psc = sp.dup(pi.src_canon)
+ pi=sc.ps.resolved[pli]; psc=sp.dup(pi.src_canon); psd=if sc.opened.live(sc.ps,pli): psc else: sp.dup(pi.src_dir)
  if rest.len == 0:
   fnm = sp.dup(pkg_name)
   r0 = _probe(sp, cfg, sc, psd, "lib", psc, label, fnm, psd, psc, pli, false)
@@ -391,7 +391,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
  tail=query_cache.Tail{copy=pool_new()}
  cfg = ScopeCfg{dirs=&dirs roots=&user_roots =win}
- opened=load_overlay.new_index(); opened.load(docs,peers!=none)
+ opened=load_overlay.new_index(); opened.load(docs,peers!=none,win)
  sc = Scope{dc=&dc ps=&ps seen=&seen_p opened=&opened}
  q = vec.new<QMod>(); bindings=vec.new<Binding>(); ok=true
  for f in *files:
@@ -421,7 +421,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    mnm=base; suffix=count
    while seen_n.has(mnm) { mnm=join_u(&lsp,join2(&lsp,base,"_"),suffix); suffix++ }
   seen_n.set(mnm, 1)
-  slot=if docs.len>0 && (count==0 || (!cur.in_std && cur.pkg_idx==NO)): opened.names.get(logical) ?? NO else: NO
+  slot=if docs.len>0 && (count==0 || (!cur.in_std && (cur.pkg_idx==NO || opened.live(&ps,cur.pkg_idx)))): opened.names.get(logical) ?? NO else: NO
   src=load_overlay.read(np,edits,docs,slot,budget) !limit { ok=load_error(ctx,join2(&lsp,"qqc: editor analysis limit exceeded: ",np)); break; "" } !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
   mid=count; count++
   trusted=path_within(canon,tstd_c) && (slot==NO || (mid==0 && load_overlay.matches_disk(canon,src)))

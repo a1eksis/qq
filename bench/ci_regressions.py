@@ -90,6 +90,7 @@ def main() -> int:
             "test_pkg_verify_security": sh,
             "test_pkg_audit_completeness": sh,
             "test_lsp_incremental": sh,
+            "lsp_session": sh,
             "test_roots": [*sh, "--stage0", qqc],
             "test_stdin_link": sh,
             "lsp_refs_workspace": sh,
@@ -108,6 +109,8 @@ def main() -> int:
             "test_dir_limits": sh,
             "test_audit_tcb": sh,
             "test_safety_cfg_cutover": [],
+            "test_array_slice_escape": pair,
+            "test_global_init_safety": pair,
             "test_sys_stdlib": sh,
             "test_pkg_manifest": sh,
         }

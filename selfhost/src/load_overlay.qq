@@ -25,10 +25,18 @@ Index.close() uses alloc { names.close(); missed.close(); paths.close() }
 
 new_index() Index: Index{names=map.str_new() paths=pool_new()}
 
-Index.load(docs const []Source,watch bool) uses alloc mem:
+Index.load(docs const []Source,watch bool,win bool=false) uses alloc mem io:
  if docs.len==0 && !watch: return
  active=true; self.watch=watch
- for i..docs.len: names.set(paths.dup(docs[i].path),i)
+ for i..docs.len:
+  p=docs[i].path
+  names.set(paths.dup(p),i)
+  cp=phys_path(&paths,p,win)
+  if cp.len>0 && cp!=p: names.set(cp,i)
+
+// Only a resolved local path can opt a package into open document reads.
+Index.live(ps const *load.PkgState,pi uint) bool:
+ active&&pi!=ast.NO&&ps.resolved[pi].via!=ast.NO
 
 // Record each failed local probe, even if the next directory or SDK wins.
 // Keep the path copies independent of the loader's mutable scratch pool.
@@ -50,6 +58,13 @@ missing_path(sp *Pool, path str, win bool) str uses alloc mem io:
  dir=pkg_cache.canon(sp,source_path.parent(path,win))
  if dir.len==0 || !fs.is_dir(dir): return ""
  pkg_cache.join_raw(sp,dir,path_base(path))
+
+// Resolve symlinked ancestor directories without following a direct file symlink.
+pkg phys_path(sp *Pool,path str,win bool) str uses alloc mem io:
+ k=fs.path_kind(path)
+ if k==fs.PK_FILE: return pkg_cache.canon(sp,path)
+ if k==fs.PK_MISSING: return missing_path(sp,path,win)
+ ""
 
 // An open SDK root keeps its ordinary compiler identity only while its bytes match disk.
 matches_disk(path,src str) bool uses io:

@@ -489,28 +489,63 @@ def _check_visibility(c, root, uri):
 
 
 def _check_locked(c, root, qq, env):
-    # Two paths with identical contents share one cache entry.
+    # Equal hashes share a snapshot, but their live definitions belong to separate files.
     src = "value() uint: 1\n"
-    for name in ("first", "second"):
-        (root / name).mkdir()
-        (root / name / "lib.qq").write_text(src)
-    (root / "qq.toml").write_text('name="client"\n[deps]\na={path="first"}\nb={path="second"}\n')
+    first, second = (root / name / "lib.qq" for name in ("first", "second"))
+    for lib in (first, second):
+        lib.parent.mkdir()
+        lib.write_text(src)
+    manifest = root / "qq.toml"
+    base = 'name="client"\n[deps]\nb={path="second"}\n'
+    live = base + 'a={path="first"}\n'
+    manifest.write_text(live)
     subprocess.run([qq, "sync"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL, timeout=10)
     cached, = Path(env["QQ_CACHE"]).glob("sha256/*/lib.qq")
-    uri, lib = (root / "main.qq").as_uri(), (root / "first/lib.qq").as_uri()
-    text = "import a\nmain(): _=a.value()\n"
+    uri = (root / "main.qq").as_uri()
+    text = "import a\nimport b\nmain(): _=a.value()+b.value()\n"
     assert not c.edit("Open", text, 1, uri)
-    assert not c.edit("Open", src, 1, lib)
-    assert c.definition(1, 12, uri)["uri"] == lib
-    refs = c.at("references", 0, 1, lib)
-    assert refs == [{"uri": uri, "range": span(1, 12, 17)}], refs
-    assert not c.edit("Change", src.replace("1", "2"), 2, lib)
-    assert c.definition(1, 12, uri)["uri"] == cached.as_uri()
-    assert not c.at("references", 0, 1, lib)
-    assert not c.edit("Close", uri=lib)
-    assert not c.edit("Change", "import b\n" + text, 2, uri)
-    assert c.definition(2, 12, uri)["uri"] == cached.as_uri()
-    assert not c.edit("Close", uri=uri)
+    for lib in (first, second):
+        assert not c.edit("Open", src, 1, lib.as_uri())
+
+    def check(target, line):
+        for col, path, row in ((12, target, line), (22, second, 0)):
+            hit = c.definition(2, col, uri)
+            assert hit == {"uri": path.as_uri(), "range": span(row, 0, 5)}, hit
+            if path != cached:
+                refs = c.at("references", row, 1, path.as_uri())
+                assert refs == [{"uri": uri, "range": span(2, col, col + 5)}], refs
+
+    check(first, 0)
+    changed = "\ncount() uint: 2\n"
+    assert not c.edit("Change", changed, 2, first.as_uri())
+    updated = text.replace("a.value", "a.count")
+    errors = c.edit("Change", updated, 2, uri)
+    assert not errors, errors
+    check(first, 1)
+
+    # Removing just a from the manifest leaves its prior lock entry intact.
+    manifest.write_text(base)
+    assert not c.edit("Change", text, 3, uri)
+    check(cached, 0)
+    assert not c.at("references", 1, 1, first.as_uri())
+    manifest.write_text(live)
+    assert not c.edit("Change", updated, 4, uri)
+    check(first, 1)
+    # A new module exists only in the editor. The locked snapshot has no such module.
+    helper = first.with_name("helper.qq")
+    assert not c.edit("Open", changed, 1, helper.as_uri())
+    fresh = "import a/helper\nmain(): _=helper.count()\n"
+    errors = c.edit("Change", fresh, 5, uri)
+    assert not errors, errors
+    hit = c.definition(1, 17, uri)
+    assert hit == {"uri": helper.as_uri(), "range": span(1, 0, 5)}, hit
+    manifest.write_text(base)
+    errors = c.edit("Change", fresh + "\n", 6, uri)
+    assert errors and errors[0]["code"] == "E108" and "a/helper" in errors[0]["message"], errors
+    assert not c.definition(1, 17, uri)
+    assert first.read_text() == cached.read_text() == src and not helper.exists()
+    for doc in (uri, first.as_uri(), second.as_uri(), helper.as_uri()):
+        assert not c.edit("Close", uri=doc)
 
 
 def check_imports(c, qq, env):
@@ -562,6 +597,11 @@ def check_imports(c, qq, env):
         _check_transitive(c, root, uri)
         _check_sdk_roots(c, root)
         _check_locked(c, root, qq, env)
+        alias = root / "symlink_alias"
+        alias_target = root / "symlink_real"
+        alias_target.mkdir()
+        alias.symlink_to(alias_target, target_is_directory=True)
+        _check_locked(c, alias, qq, env)
 
 
 def check_analysis_limits(c):

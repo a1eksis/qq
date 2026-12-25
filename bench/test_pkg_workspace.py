@@ -383,6 +383,57 @@ def check(qq: Path, root: Path) -> None:
         tests = json.loads(missing.stdout)
         assert tests["total"] == tests["failed"] == 1 and tests["cases"][0]["name"] == "<affected>", tests
 
+    # A member name can also be a receiver type in an imported package.
+    with tempfile.TemporaryDirectory(prefix="qq-workspace-receiver-name-", dir=root) as tmp:
+        case = Path(tmp).resolve()
+        (case / "qq.toml").write_text('[workspace]\nmembers=["Widget","unit"]\n')
+        app = case / "Widget"
+        unit = case / "unit"
+        (app / "src").mkdir(parents=True)
+        (unit / "src").mkdir(parents=True)
+        (app / "qq.toml").write_text('name="Widget"\n[deps]\nunit={path="../unit"}\n')
+        (unit / "qq.toml").write_text('name="unit"\n')
+        (unit / "src/lib.qq").write_text(
+            'struct Widget: value int\nWidget.open() int: 1\n'
+            'test "method": assert(Widget{value=1}.open()==1)\n'
+        )
+        (app / "src/main.qq").write_text(
+            'import unit as u\ntest "client":\n x=u.Widget{value=1}\n assert(x.open()==1)\n'
+        )
+        run("sync", "--json", cwd=case)
+        for selector in ("Widget.open", "unit.Widget.open"):
+            tests = json.loads(run(*workspace_test, "--affected", selector, cwd=case).stdout)
+            assert tests["total"] == tests["passed"] == 2, tests
+            assert sorted(row["name"] for row in tests["cases"]) == ["client", "method"], tests
+
+    with tempfile.TemporaryDirectory(prefix="qq-workspace-ambiguous-receiver-", dir=root) as tmp:
+        case = Path(tmp).resolve()
+        (case / "qq.toml").write_text('[workspace]\nmembers=["Widget","unit"]\n')
+        app, unit = case / "Widget", case / "unit"
+        (app / "src").mkdir(parents=True)
+        (unit / "src").mkdir(parents=True)
+        (app / "qq.toml").write_text('name="Widget"\n[deps]\nunit={path="../unit"}\n')
+        (unit / "qq.toml").write_text('name="unit"\n')
+        (app / "src/main.qq").write_text(
+            'import unit as u\nopen() int: 2\n'
+            'test "package": assert(open()==2)\n'
+            'test "client": assert(u.Widget{value=1}.open()==1)\n'
+        )
+        (unit / "src/lib.qq").write_text(
+            'struct Widget: value int\nWidget.open() int: 1\n'
+            'test "method": assert(Widget{value=1}.open()==1)\n'
+        )
+        run("sync", "--json", cwd=case)
+        ambiguous = subprocess.run(
+            [str(qq), *workspace_test, "--affected", "Widget.open"],
+            cwd=case, env=env, text=True, capture_output=True, timeout=60,
+        )
+        assert ambiguous.returncode == 1 and "ambiguous function" in ambiguous.stderr, ambiguous
+        for selector, wanted in (("main.open", ["package"]), ("unit.Widget.open", ["client", "method"])):
+            tests = json.loads(run(*workspace_test, "--affected", selector, cwd=case).stdout)
+            assert tests["total"] == tests["passed"] == len(wanted), tests
+            assert sorted(row["name"] for row in tests["cases"]) == wanted, tests
+
     with tempfile.TemporaryDirectory(prefix="qq-workspace-missing-lock-", dir=root) as tmp:
         case = Path(tmp)
         member = case / "apps" / "app"

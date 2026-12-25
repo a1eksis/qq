@@ -47,19 +47,26 @@ _win_dos_root(p str,i uint) bool:
    if str.eq_ignore_ascii(d,"Device"):
     dev,ni3=_seg_next(p,i); i=ni3
     if dev.len==0: return true
-    if str.eq_ignore_ascii(dev,"LanmanRedirector"):
-     connection,after_connection=_seg_next(p,i)
-     if _win_lanman_connection(connection): i=after_connection
-     return _at_root(p,i,2)
-    if str.eq_ignore_ascii(dev,"Mup"): return _at_root(p,i,2)
+    if str.eq_ignore_ascii(dev,"LanmanRedirector"): return _win_lanman_root(p,i)
+    if str.eq_ignore_ascii(dev,"Mup"):
+     redirector,after_redirector=_seg_next(p,i)
+     if str.eq_ignore_ascii(redirector,";LanmanRedirector"): i=after_redirector
+     return _win_lanman_root(p,i)
     return _at_root(p,i,0)
    if str.eq_ignore_ascii(d,"DosDevices")||str.eq_ignore_ascii(d,"GLOBAL??")||str.eq_ignore_ascii(d,"??"): continue
    return _at_root(p,i,0)
   return _at_root(p,i,0)
  true
 
+_win_lanman_root(p str,i uint) bool:
+ connection,after_connection=_seg_next(p,i)
+ if _win_lanman_connection(connection): i=after_connection
+ _at_root(p,i,2)
+
 _win_lanman_connection(seg str) bool:
- if seg.len<3||seg[0]!=';': return false
+ if seg.len<2||seg[0]!=';': return false
+ if seg[1]==':': return true
+ if seg.len<3: return false
  c=seg[1]|32
  c>='a'&&c<='z'&&seg[2]==':'
 
@@ -367,3 +374,21 @@ test "recursive removal rejects extended UNC roots":
   assert((removal_target(child,true)??"")==child)
  assert((removal_target("//?/unc/server/share",false)??"")=="//?/unc/server/share")
  assert((removal_target("...",false)??"")=="...")
+
+test "GLOBALROOT redirector-qualified share roots are rejected":
+ for p in [
+  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\;:0000000000000000\\server\\share",
+  "\\\\?\\GLOBALROOT\\Device\\Mup\\;LanmanRedirector\\server\\share",
+  "\\\\?\\GLOBALROOT\\Device\\Mup\\;LanmanRedirector\\;X:0000000000000000\\server\\share",
+  "//?/globalroot/device/mup/;lanmanredirector/;:0000000000000000/server/share"
+ ]:
+  assert(removal_target(p,true)==none)
+
+test "GLOBALROOT redirector-qualified share descendants remain removable":
+ for p in [
+  "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\;:0000000000000000\\server\\share\\child",
+  "\\\\?\\GLOBALROOT\\Device\\Mup\\;LanmanRedirector\\server\\share\\child",
+  "\\\\?\\GLOBALROOT\\Device\\Mup\\;LanmanRedirector\\;X:0000000000000000\\server\\share\\child",
+  "//?/globalroot/device/mup/;lanmanredirector/;:0000000000000000/server/share/child"
+ ]:
+  assert((removal_target(p,true)??"")==p)

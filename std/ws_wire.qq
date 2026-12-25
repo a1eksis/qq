@@ -61,27 +61,35 @@ pkg field_value(s str) str:
  while hi > lo && (s[hi - 1] in ' ', '\t'): hi--
  s[lo..hi]
 
-pkg has_connection_upgrade(s str) bool:
+pkg connection_upgrade(s str) ?bool:
  items = str.split_by(s, ','); found = false
  while items.next() as item:
   item = field_value(item)
   if item.len == 0: continue
-  end = http_wire.token(item, 0, item.len) else return false
-  if end != item.len: return false
+  end = http_wire.token(item, 0, item.len) else return none
+  if end != item.len: return none
   if str.eq_ignore_ascii(item, "upgrade"): found = true
  found
 
-pkg has_websocket_upgrade(s str) bool:
+pkg has_connection_upgrade(s str) bool:
+ found = connection_upgrade(s) else return false
+ found
+
+pkg websocket_upgrade(s str) ?bool:
  items = str.split_by(s, ','); found = false
  while items.next() as item:
   item = field_value(item)
   if item.len == 0: continue
-  end = http_wire.token(item, 0, item.len) else return false
+  end = http_wire.token(item, 0, item.len) else return none
   if end < item.len:
-   if item[end] != '/': return false
-   tail = http_wire.token(item, end + 1, item.len) else return false
-   if tail != item.len: return false
+   if item[end] != '/': return none
+   tail = http_wire.token(item, end + 1, item.len) else return none
+   if tail != item.len: return none
   if str.eq_ignore_ascii(item, "websocket"): found = true
+ found
+
+pkg has_websocket_upgrade(s str) bool:
+ found = websocket_upgrade(s) else return false
  found
 
 pkg received_key(s str) ?str:
@@ -112,8 +120,12 @@ verify_server_response(key, wire str) bool uses alloc:
   vend = http_wire.value_end(wire, val, wire.len) else return false
   name = wire[i..end]; field = wire[val..vend]
   http_wire.clean(field, false) else return false
-  if str.eq_ignore_ascii(name, "connection"): conn = conn || has_connection_upgrade(field)
-  elif str.eq_ignore_ascii(name, "upgrade"): up = up || has_websocket_upgrade(field)
+  if str.eq_ignore_ascii(name, "connection"):
+   has = connection_upgrade(field) else return false
+   conn = conn || has
+  elif str.eq_ignore_ascii(name, "upgrade"):
+   has = websocket_upgrade(field) else return false
+   up = up || has
   elif str.eq_ignore_ascii(name, "sec-websocket-accept"):
    accepts++; accept = field
   i = vend + 2

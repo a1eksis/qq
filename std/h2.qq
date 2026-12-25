@@ -136,7 +136,6 @@ read_frame_deadline(c *net.TcpStream,max_frame,deadline_ns uint) Frame!net|eof|b
  pb=str.repeat("\x00",plen)
  if plen>0: c.read_exact_deadline(pb[..],deadline_ns)?
  Frame{=ftype flags sid payload=pb}
-
 /// HTTP/2 response owning header storage and response body.
 struct H2Resp: status uint, hdr_buf str.Buf, hdrs vec.Vec<hpack.Hdr>, body str.Buf
 /// Borrows the first matching header value, ignoring case in the name.
@@ -252,6 +251,7 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
   f=_next_frame(&nf,dl)?
   if sid==1&&nf==1&&(f.ftype!=FT_SETTINGS||(f.flags&FL_ACK)!=0): fail badh2
   if (in_hdr&&(f.ftype!=FT_CONT||f.sid!=sid))||(!in_hdr&&f.ftype==FT_CONT): fail badh2
+  if f.ftype==FT_HEADERS&&200<=resp.status<300&&r.method=="CONNECT": fail badh2
   if f.ftype==FT_DATA:
    f.sid==sid&&got_hdr&&!got_end else badh2
    // Charge padding too. The initial window may shrink when SETTINGS is acknowledged.

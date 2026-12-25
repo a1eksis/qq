@@ -69,3 +69,21 @@ test "The next request signals the smallest pending HPACK reduction once":
    for _..3:
     ack=h2.read_frame_deadline(&srv,16384,dl)?
     assert(ack.ftype==h2.FT_SETTINGS&&ack.flags==h2.FL_ACK&&ack.payload.len==0)
+
+test "Successful CONNECT opens a tunnel and excludes trailers":
+ for status in ["201","403","200","299"]:
+  cfg=h2.default_config()
+  cli,srv=_pair(&cfg)?
+  dl=net.deadline_after(2000)?
+  h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?
+  block=str.buf_new()
+  hpack.enc_header(&block,":status",status,false)
+  h2.write_frame_deadline(&srv,h2.FT_HEADERS,0,1,"",dl)?
+  h2.write_frame_deadline(&srv,h2.FT_CONT,h2.FL_END_HEADERS,1,block.as_str(),dl)?
+  if status=="201":
+   h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_END_STREAM,1,"hi",dl)?
+  else:
+   h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_STREAM|h2.FL_END_HEADERS,1,"\x00\x01x\x01v",dl)?
+  rq=h2.request("CONNECT","one.test:443","","")
+  rs=cli.send_timeout(&cfg,&rq,2,2000) !badh2 { assert(status=="200"||status=="299"); continue }
+  assert((rs.status==201&&rs.body=="hi")||rs.status==403)

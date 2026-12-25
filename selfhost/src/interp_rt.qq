@@ -69,16 +69,26 @@ mem_r(vm *Vm, addr, n uint) *byte uses mem:
  vm.mem.ptr + (addr - MEM_BASE)
 
 mem_r_init(vm *Vm, addr, n uint, aprov uint = 0) *byte uses alloc mem:
+ if vm.flow != FL_NONE: return 0 as *byte
+ if n == 0: return vm.mem.ptr
+ if vm.mt == 0 && vm.borrows == 0 && addr >= vm.sp && addr < vm.stack_top && n <= vm.stack_top - addr:
+  interp_mem.check_init(vm, addr, n)
+  p = vm.mem.ptr + (addr - MEM_BASE)
+  return if vm.flow == FL_NONE: p else: (0 as *byte)
  p = mem_r(vm, addr, n)
- if vm.flow == FL_NONE && n > 0: interp_mem.check_init(vm, addr, n)
+ if vm.flow == FL_NONE: interp_mem.check_init(vm, addr, n)
  if vm.flow == FL_NONE && vm.mt != 0 && n > 0: interp_mt.on_read(vm, addr, n)
  if vm.flow == FL_NONE && vm.borrows != 0 && n > 0: interp_borrows.on_read(vm, addr, n, aprov)
  if vm.flow != FL_NONE: return 0 as *byte
  p
 
 mem_w(vm *Vm, addr, n uint, aprov uint = 0) *byte uses alloc mem:
+ if vm.flow != FL_NONE: return 0 as *byte
+ if n == 0: return vm.mem.ptr
+ if vm.mt == 0 && vm.borrows == 0 && addr >= vm.sp && addr < vm.stack_top && n <= vm.stack_top - addr:
+  return vm.mem.ptr + (addr - MEM_BASE)
  p = mem_r(vm, addr, n)
- if vm.flow != FL_NONE || n == 0: return p
+ if vm.flow != FL_NONE: return p
  if vm.borrows != 0 { interp_borrows.on_write(vm, addr, n, aprov); if vm.flow != FL_NONE: return 0 as *byte }
  if vm.ro_end > vm.ro_start && addr < vm.ro_end && addr + n > vm.ro_start { trap(vm, TRAP_MEM); return 0 as *byte }
  if vm.mt != 0 { interp_mt.on_write(vm, addr, n); if vm.flow != FL_NONE: return 0 as *byte }

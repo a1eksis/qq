@@ -86,6 +86,14 @@ def main() -> int:
             "test_process_capture": sh,
             "test_fmt_source": both,
             "test_warn_leaks": both,
+            "test_sqlite_binding": [*sh, "--seed", qqc],
+            "test_stage0_link_args": both,
+            "test_pkg_workspace": sh,
+            "test_pkg_link": sh,
+            "test_pkg_live_path": both,
+            "test_pkg_mvs": both,
+            "test_pkg_scope": both,
+            "test_pkg_vendor": both,
             "test_pkg_security": sh,
             "test_pkg_verify_security": sh,
             "test_pkg_audit_completeness": sh,
@@ -154,7 +162,11 @@ def main() -> int:
                 reported = set(lines[0].partition(":")[2].strip().split(", ")) if len(lines) == 1 else set()
                 if not required <= reported:
                     raise ValueError(f"incomplete setgid target coverage: {out}")
-            skips = "".join("\n" + line for line in out.splitlines() if line.startswith("SKIP "))
+            skips = "".join("\n" + line for line in (out + "\n" + err).splitlines() if line.startswith("SKIP "))
+            # Archive and SQLite probes can skip a subtest and still print PASS.
+            if name in ("test_stage0_link_args", "test_pkg_link", "test_sqlite_binding"):
+                if skips or not any(line.startswith("PASS ") for line in out.splitlines()):
+                    raise ValueError(f"incomplete native link coverage: {out}{err}")
             return f"{time.monotonic() - t0:.2f}s{skips}"
 
         def verify_marks():

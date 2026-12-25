@@ -9,6 +9,7 @@ def suites(c):
         ("test_doc_html", c.sh),
         ("test_doctor", c.sh),
         ("test_dx_queries", c.sh),
+        ("test_dx_sdk", c.both),
         ("test_d_trace", c.sh),
         ("test_fmt_source", c.both),
         ("test_move_closure", c.both),

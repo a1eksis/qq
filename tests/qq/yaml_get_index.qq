@@ -28,3 +28,26 @@ test "yaml map index keeps sibling and cloned keys distinct":
  assert((d.as_str(d.get_path("items.1.same") ??99999) ??"")=="other")
  assert((d.as_str(d.get(d.root(),"same") ??99999) ??"")=="root")
  assert(d.get(d.get_path("empty") ??99999,"")==none)
+
+test "YAML map index keeps decoded keys across alias expansion and growth":
+ src=str.buf_from("source: &a {\"\\u0061\": 1, same: answer, '': 0}\nitems: [")
+ for _..96: src.push("*a,")
+ src.push("]\n")
+ d=yaml.parse(src.as_str())?
+ for _,id in d.entries(d.get_path("items") ??99999):
+  assert(d.as_int(d.get(id,"a") ??99999)==1)
+  assert(d.as_int(d.get(id,"") ??99999)==0)
+  assert(d.as_str(d.get(id,"same") ??99999)=="answer")
+ src.push("\"\\u0073ource\": repeated\n")
+ bad=false
+ _=yaml.parse(src.as_str()) !bad_yaml: bad=true
+ assert(bad)
+
+test "YAML map keys and values keep escapes and comments at every byte offset":
+ for lane..8:
+  pad=str.repeat("x",8+lane)
+  src=f"\"{pad}\\t雪\": {pad}#part # comment\n'{pad}''雪': \"{pad}\\t雪\\\r\n    next\"\nc: '{pad}''雪 \r\n  tail'"
+  d=yaml.parse(src.as_str())?
+  assert((d.as_str(d.get(d.root(),f"{pad}\t雪") ??999) ?? "")==f"{pad}#part")
+  assert((d.as_str(d.get(d.root(),f"{pad}'雪") ??999) ?? "")==f"{pad}\t雪next")
+  assert((d.as_str(d.get(d.root(),"c") ??999) ?? "")==f"{pad}'雪 tail")

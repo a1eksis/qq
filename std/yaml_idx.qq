@@ -7,7 +7,9 @@ import std/str
 import std/str_scan
 import std/unicode
 
-pkg map_hash(seed,id uint,key str) uint: map.siphash13(seed,seed^((id+1)*0xbf58_476d_1ce4_e5b9)^0x646f_7261_6e64_6f6d,key)|1
+pkg map_slot(seed,id uint,key str,n uint) uint:
+ salt=seed^((id+1)*0xbf58_476d_1ce4_e5b9)^0x646f_7261_6e64_6f6d
+ map.siphash13(seed,salt,key)&(n-1)
 
 // Counts source characters in an already validated, single-line UTF-8 key spelling.
 pkg implicit_key_fits(s str) bool:
@@ -97,6 +99,29 @@ _eat_nl(s str, pos *uint):
 _hws(s str, pos *uint):
  while *pos < s.len && (s[*pos] == ' ' || s[*pos] == '\t'): *pos += 1
 
+pkg ws_eol(s str,i uint) bool: _eol(s,i)||s[i]==' '||s[i]=='\t'
+
+pkg map_colon(s str,pos uint) ?uint:
+ n=s.len;i=pos;if i>=n: return none
+ if s[i]=='"'||s[i]=='\'':
+  q=s[i];i++
+  while i < n:
+   if s[i]==q {if q=='\''&&i+1 < n&&s[i+1]=='\'' {i+=2;continue};i++;break}
+   if q=='"'&&s[i]=='\\' {i++}
+   if _eol(s,i): return none
+   i++
+  while i < n&&(s[i]==' '||s[i]=='\t'): i++
+  return if i < n&&s[i]==':'&&ws_eol(s,i+1): i else: none
+ if s[i] in '[','{','|','>','&','*','#': return none
+ plain_colon(s,i)
+pkg plain_colon(s str,i uint) ?uint:
+ k=i
+ while k < s.len&&!_eol(s,k):
+  if s[k]==':'&&ws_eol(s,k+1): return k
+  if s[k]=='#'&&k > i&&(s[k - 1]==' '||s[k - 1]=='\t'): break
+  k++
+ none
+
 pkg flow_plain_key_end(s str,pos uint) uint:
  st=pos
  while pos<s.len:
@@ -133,10 +158,42 @@ pkg flow_quote_colon(s str,pos uint) ?uint:
  if pos<s.len&&s[pos]==':': return pos
  none
 
+// For '#' and single quotes, XOR maps the delimiter to space and leaves controls below it.
+_run_end(s str,i uint,q byte) uint:
+ shift=((q^0x20) as uint)*0x0101_0101_0101_0101
+ while i<s.len:
+  if s.len-i>=8:
+   w=str_scan.u64_at(s[i..i+8],0)
+   m=if q=='"': jx.str_marks(w) else: ((w^shift)-0x2121_2121_2121_2121)&~w&0x8080_8080_8080_8080
+   if m==0 { i+=8; continue }
+   i+=ctz(m)>>3
+  c=s[i]
+  if c==q||c=='\n'||c=='\r'||(q=='"'&&c=='\\'): break
+  i++
+ i
+
+// Advance to a line ending or a separated # and report whether a comment follows.
+pkg scan_plain(s str,pos *uint) bool:
+ start=*pos
+ while true:
+  i=_run_end(s,*pos,'#')
+  *pos=i
+  if i>=s.len||s[i]!='#': return false
+  if i>start&&(s[i-1]==' '||s[i-1]=='\t'): return true
+  *pos=i+1
+ false
+
+_quoted_run(s str,pos *uint,pool *Buf,q byte) uses alloc:
+ start=*pos
+ *pos=_run_end(s,start,q)
+ if *pos>start: pool.push(s[start..*pos])
+
 /// Decodes a YAML 1.2 double-quoted scalar into `pool`, returning `(off, len)`.
 pkg parse_dq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
  n = s.len; *pos += 1; saved = pool.len; lim = saved
  while *pos < n:
+  _quoted_run(s, pos, pool, '"')
+  if *pos == n: fail bad_yaml
   c = s[*pos]
   if c == '"' { *pos += 1; return (saved, pool.len - saved) }
   if c == '\\':
@@ -169,13 +226,14 @@ pkg parse_dq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
    while *pos < n { _hws(s, pos); if *pos < n && _eol(s, *pos) { _eat_nl(s, pos); nl++ } else: break }
    if nl == 0: pool.push_byte(' ') else: for _..nl: pool.push_byte('\n')
    lim = pool.len
-  else { pool.push_byte(c); *pos += 1 }
  fail bad_yaml
 
 /// Decodes a YAML 1.2 single-quoted scalar into `pool`, folding blank lines per YAML 1.2.
 pkg parse_sq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
  n = s.len; *pos += 1; saved = pool.len; lim = saved
  while *pos < n:
+  _quoted_run(s, pos, pool, '\'')
+  if *pos == n: fail bad_yaml
   c = s[*pos]
   if c == '\'':
    if *pos + 1 < n && s[*pos + 1] == '\'' { pool.push_byte('\''); *pos += 2; lim = pool.len }
@@ -185,7 +243,6 @@ pkg parse_sq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
    while *pos < n { _hws(s, pos); if *pos < n && _eol(s, *pos) { _eat_nl(s, pos); nl++ } else: break }
    if nl == 0: pool.push_byte(' ') else: for _..nl: pool.push_byte('\n')
    lim = pool.len
-  else { pool.push_byte(c); *pos += 1 }
  fail bad_yaml
 
 /// Serializes a string scalar for YAML 1.2, quoting and escaping control characters as needed.
@@ -223,10 +280,12 @@ pkg write_key<F>(out *Buf,s str,max_bytes uint)!limit uses alloc:
  st=out.len;write_str<F>(out,s,max_bytes)?
  if !implicit_key_fits(out.as_str()[st..]): fail limit
 
+pkg numeric_start(c byte) bool: '0' <= c <= '9' || c in '+', '-', '.'
+
 _needs_quote(s str) bool:
  if s.len == 0 || s[0] == ' ' || s[s.len - 1] == ' ' || s == "..." || str.starts_with(s, "... "): return true
  if s in "~", "null", "Null", "NULL", "true", "True", "TRUE", "false", "False", "FALSE": return true
- if ('0' <= s[0] <= '9' || s[0] in '+', '-', '.') && (parse_int(s, 10, true) != none || parse_f64(s) != none): return true
+ if numeric_start(s[0]) && (parse_int(s, 10, true) != none || parse_f64(s) != none): return true
  if s.len >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o'): return true
  if s[0] in '-', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '?', ':': return true
  for i, c in s:

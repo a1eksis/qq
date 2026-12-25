@@ -29,9 +29,12 @@ def check(qq, qqc, work):
     (work / "main.qq").write_text("import std/one/item as a\nimport std/two/item as b\n"
                                   "main() uses io:\n a.emit()\n b.emit()\n", encoding="utf-8")
 
-    def run(tool, *args, code=1, stdin="", literal=False):
+    def run(tool, *args, code=1, stdin="", literal=False, plain=False):
         r = subprocess.run([tool, *args], cwd=work, input=stdin, capture_output=True, text=True,
                            env=dict(QQ_STD=str(sdk), QQ_NO_CACHE="1"), timeout=15)
+        if plain:
+            assert r.returncode == code and not r.stdout, r
+            return r.stderr
         assert r.returncode == code and not r.stderr, r
         assert literal or str(work) not in r.stdout, r
         return json.loads(r.stdout)
@@ -44,6 +47,10 @@ def check(qq, qqc, work):
 
     (sdk / "stale.qq").write_bytes(b"read():\n x=1\n p=&x\n x=3\n _=*p\n")
     (work / "caller.qq").write_bytes(b"import std/stale\nmain(): stale.read()\n")
+    # Method hints retain the defining SDK directory through a sibling import.
+    (sdk / "one/thing.qq").write_bytes(b"struct T: n uint\nget() T: T{3}\n")
+    (sdk / "one/wrapper.qq").write_bytes(b"import thing\nvalue() thing.T: thing.get()\n")
+    (work / "missing.qq").write_bytes(b"import std/one/wrapper\nf(): _=wrapper.value().missing()\n")
     # The packed origin can lie beyond a long chain of inline fields.
     packed = next(c.code for c in CASES if c.name == "packed_inline_address")
     (sdk / "deep.qq").write_text(packed, encoding="utf-8")
@@ -51,6 +58,10 @@ def check(qq, qqc, work):
                 if "&" in s and not s.startswith("aligned(")]
     tools = (qq, qqc) if qqc else (qq,)
     for tool in tools:
+        row, = run(tool, "check", "--json", "missing.qq")["errors"]
+        assert (row["file"], row["line"], row["col"], row["code"]) == ("missing.qq", 2, 24, "E109"), row
+        assert row["msg"] == "type 'T' has no method 'missing' (see 'qq std one/thing')", row
+        assert f"missing.qq:2:24: error[E109]: {row['msg']}" in run(tool, "check", "missing.qq", plain=True)
         deep = run(tool, "check", "--json", "std/deep")
         locations(deep, ["std/deep.qq"] * len(expected))
         assert [(e["origin"]["line"], e["origin"]["col"]) for e in deep["errors"]] == expected, deep

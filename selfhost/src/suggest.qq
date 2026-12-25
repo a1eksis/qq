@@ -72,6 +72,43 @@ _near(a,b str) bool:
 
 struct Choice: want, hit str, ambiguous bool
 
+_needs_guide(c Choice) bool: (c.hit.len==0 || c.ambiguous) && !pool.is_priv(c.want)
+
+// Import aliases and loader suffixes can differ from the SDK path.
+pkg std_name(ctx *Ctx,mi uint) str:
+ if !safety_util.is_std_mod(ctx,mi): return ""
+ file=ctx.mods[mi].file
+ if file>=ctx.files.len: return ""
+ path=ctx.files[file].sdk_name
+ if !str.starts_with(path,"std/"): return ""
+ nm=str.strip_suffix(path[4..],".qq")
+ for part in str.split(nm,"/"):
+  if part.len==0 || pool.is_priv(part) || !str.is_alpha(part[0]): return ""
+  for b in part: if !str.is_alnum(b): return ""
+ nm
+
+// Close the quoted name, adding the public API command when available.
+pkg std_suffix(ctx *Ctx,nm str) str uses alloc mem:
+ if nm.len==0: return "'"
+ pool.join3(&ctx.sp,"' (see 'qq std ",nm,"')")
+
+// A new qualifier can load a local peer before a transitive SDK import.
+_str_prefix(fc *chk.FnCtx,name str) str uses alloc mem io:
+ sm=fc.sm; ctx=sm.ctx; m=ctx.mods[fc.module]
+ mi=NO
+ for i..m.imp_n:
+  target=ctx.imports[m.imp_s+i].target
+  if std_name(ctx,target)=="str" { mi=target; break }
+ if mi==NO: return ""
+ kb byte[128]
+ id=sm.fn_map.get(pool.key_mi_buf(kb,mi,name,&ctx.sp)) else return ""
+ f=&sm.fns[id]
+ if f.is_priv || f.par_n==0 || sm.fparams[f.par_s].ty!=T_STR: return ""
+ for i..m.imp_n+1:
+  prefix=if i<m.imp_n: ctx.imports[m.imp_s+i].alias else: "str"
+  if prefix.len>0 && sm.lookup_mod(fc.module,prefix)==mi && fc.lookup(prefix)==NO && !cexpr.shadows_type(fc,prefix): return prefix
+ ""
+
 _add(c Choice,s str) Choice:
  if c.ambiguous||s==c.hit||!_near(c.want,s): return c
  Choice{c.want s c.hit.len>0}
@@ -171,7 +208,9 @@ name(fc *chk.FnCtx,ex Expr,mi uint,call bool) uses io mem alloc:
    else: f"undefined identifier '{ex.s}' (catch arm '!{ex.s}:' filters error tag '{ex.s}', use '!_ as {ex.s}:' to bind the error tag name as 'str')"
    err_code(fc.sm.ctx,"E108",ex.file,ex.line,ex.col,fc.sm.ctx.sp.take(&msg))
    return
- _report(fc.sm.ctx,ex,c,"E108",if call: "undefined function '" elif mi==NO: "undefined identifier '" else: "undefined symbol '")
+ ctx=fc.sm.ctx
+ end=if mi!=NO && _needs_guide(c): std_suffix(ctx,std_name(ctx,mi)) else: "'"
+ _report(ctx,ex,c,"E108",if call: "undefined function '" elif mi==NO: "undefined identifier '" else: "undefined symbol '",end)
 
 typed(sm *Sema, code str, fi, ln, col uint, prefix str, ty uint, suffix str="") uses alloc mem io:
  if sm.ctx.silent { err_code(sm.ctx, code, fi, ln, col, ""); return }
@@ -222,9 +261,21 @@ member(fc *chk.FnCtx,ex Expr,bt uint,call bool) uses io mem alloc:
    c=_decls(c,fc,en.module,if en.is_mono: en.orig_name else: en.name,true)
  kind=if call: "method" else: "field or method"
  use prefix=f"type '{owned.diagnostic_type(sm,bt)}' has no {kind} '"
+ end="'"
  if call&&ex.s=="at"&&(sm.tys[bt].kind in K_SLICE,K_BYTES):
-  _report(sm.ctx,ex,c,"E109",prefix.as_str(),"' (check 'i < xs.len' before borrowing '&xs[i]' or iterate with 'iter.refs(xs)')")
- else: _report(sm.ctx,ex,c,"E109",prefix.as_str())
+  end="' (check 'i < xs.len' before borrowing '&xs[i]' or iterate with 'iter.refs(xs)')"
+ elif call && _needs_guide(c):
+  if bt==T_STR && ex.s!="len" && ex.s!="ptr":
+   alias=_str_prefix(fc,ex.s)
+   if alias.len>0:
+    hint=f"' (call '{alias}.{ex.s}' with the string first)"
+    end=sm.ctx.sp.take(&hint)
+   else: end=std_suffix(sm.ctx,"str")
+  elif sid!=NO:
+   s=&sm.structs[sid]
+   base=if s.is_mono: s.orig_name else: s.name
+   if s.module!=NO && !imports.hidden(sm.ctx,fc.module,s.module,base): end=std_suffix(sm.ctx,std_name(sm.ctx,s.module))
+ _report(sm.ctx,ex,c,"E109",prefix.as_str(),end)
 
 variant(fc *chk.FnCtx,ex Expr,eid uint) uses io mem alloc:
  c=Choice{want=ex.s}; sm=fc.sm

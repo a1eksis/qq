@@ -23,6 +23,10 @@ struct Choice<'a> {
 impl<'a> Choice<'a> {
     fn new(want: &'a str) -> Self { Self { want, ..Self::default() } }
 
+    fn needs_guide(&self) -> bool {
+        (self.hit.is_none() || self.ambiguous) && !self.want.starts_with('_')
+    }
+
     fn add(&mut self, s: &str) {
         if self.ambiguous || self.hit.as_deref() == Some(s) || !near(self.want, s) { return; }
         if self.hit.is_some() { self.ambiguous = true; }
@@ -61,6 +65,35 @@ impl<'a> Choice<'a> {
 }
 
 impl Checker<'_> {
+    // Import aliases and loader suffixes can differ from the SDK path.
+    pub(super) fn std_name(&self, mi: usize) -> Option<&str> {
+        let m = self.modules.get(mi)?;
+        if !m.is_std { return None; }
+        let src = self.sm.files.get(m.file.0 as usize)?;
+        let path = match src.sdk_name.as_deref() {
+            Some(label) => label.strip_prefix("std/")?,
+            None => src.path.as_ref()?.file_name()?.to_str()?,
+        };
+        let name = path.strip_suffix(".qq")?;
+        name.split('/').all(|s| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(name)
+    }
+
+    pub(super) fn std_hint(module: Option<&str>, msg: &mut String) {
+        if let Some(name) = module { msg.push_str(&format!(" (see 'qq std {name}')")); }
+    }
+
+    // A new qualifier can load a local peer before a transitive SDK import.
+    fn str_prefix(&self, ctx: &FnCtx, name: &str) -> Option<&str> {
+        let imports = &self.modules[ctx.module].imports;
+        let mi = imports.iter().filter_map(|imp| imp.target).find(|&m| self.std_name(m) == Some("str"))?;
+        let f = &self.fns[self.fn_map[mi].get(name)?.0 as usize];
+        if f.is_private || f.params.first()?.1 != self.types.str_ { return None; }
+        imports.iter().filter_map(|imp| imp.alias.as_deref()).chain(["str"]).find(|&prefix| {
+            prefix != "self" && self.lookup_module(ctx.module, prefix) == Some(mi) && !self.is_value_ident(ctx, prefix)
+        })
+    }
+
     // A binding in a bare block parses as a named field. Explain it before any unresolved uses.
     pub(super) fn scope_error(&mut self, span: Span, fields: &[LitField]) -> bool {
         if !fields.iter().any(|f| f.name.is_some()) { return false; }
@@ -176,7 +209,9 @@ impl Checker<'_> {
             }
         }
         let kind = if call { "function" } else if module.is_some() { "symbol" } else { "identifier" };
-        choice.report(self, "E108", span, format!("undefined {kind} '{name}'"));
+        let mut msg = format!("undefined {kind} '{name}'");
+        if let Some(mi) = module && choice.needs_guide() { Self::std_hint(self.std_name(mi), &mut msg); }
+        choice.report(self, "E108", span, msg);
     }
 
     pub(super) fn check_map_key(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> bool {
@@ -234,7 +269,8 @@ impl Checker<'_> {
 
     pub(super) fn suggest_member(&mut self, ctx: &FnCtx, span: Span, ty: TyId, name: &str, call: bool) {
         let mut choice = Choice::new(name);
-        if let Some((sid, _)) = self.types.source_record(ty) {
+        let record = self.types.source_record(ty);
+        if let Some((sid, _)) = record {
             choice.fields(self, ctx, sid, call);
         } else if !call && (self.types.is_slice_like(ty) || matches!(self.types.get(ty), Ty::Array { .. })) {
             choice.add("len"); choice.add("ptr");
@@ -247,6 +283,16 @@ impl Checker<'_> {
         let mut msg = format!("type '{}' has no {kind} '{name}'", self.diagnostic_type(ty));
         if call && name == "at" && matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes) {
             msg.push_str(" (check 'i < xs.len' before borrowing '&xs[i]' or iterate with 'iter.refs(xs)')");
+        } else if call && choice.needs_guide() {
+            if ty == self.types.str_ && !matches!(name, "len" | "ptr") {
+                if let Some(prefix) = self.str_prefix(ctx, name) {
+                    msg.push_str(&format!(" (call '{prefix}.{name}' with the string first)"));
+                } else { Self::std_hint(Some("str"), &mut msg); }
+            } else if let Some((sid, _)) = record {
+                let info = &self.types.structs[sid.0 as usize];
+                let base = info.generic_origin.as_ref().map_or(&info.name, |(_, n, _)| n);
+                if !self.hidden(ctx.module, info.module, base) { Self::std_hint(self.std_name(info.module), &mut msg); }
+            }
         }
         choice.report(self, "E109", span, msg);
     }

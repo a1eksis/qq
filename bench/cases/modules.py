@@ -75,6 +75,45 @@ main():
     ],
     Case("peer_explicit", "cap", "check", "err:E108", "import a\nget(a str) uint: a.len\n",
          extra_files=(("a.qq", "bad() uint: loaded_peer\n"),), must_contain=("loaded_peer",), selfhost_strict=True),
+    # Use the public SDK name even when both fs and std_fs are already taken.
+    Case("std_hint_collision", "cap", "check", "err:E108", """import user/fs as local
+import user/std_fs as other
+import std/fs as disk
+import std/fs: read_file
+f(): _=disk.read_file("ok")
+g(): _=disk.read_al("ok")
+""", extra_files=(("user/fs.qq", "f(): _=1\n"), ("user/std_fs.qq", "g(): _=2\n")),
+         must_contain=("module 'fs' has no symbol 'read_file' (see 'qq std fs')",
+                       "undefined function 'read_file' (see 'qq std fs')", "'read_al' (try 'read_all')"),
+         must_not_contain_re="std_fs_", selfhost_strict=True),
+    Case("std_hint_record", "cap", "check", "err:E109", """import std/vec as list
+f(v *list.Vec<uint>) uses alloc: v.append(1)
+g(v *list.Vec<uint>) uses alloc: v.psuh(1)
+""", must_contain=("'append' (see 'qq std vec')", "'psuh' (try 'push')"), selfhost_strict=True),
+    Case("std_hint_selective", "cap", "check", "err:E108", """import std/fs: read_file
+import std/str: _ascii_case
+f(): _=1
+""", allow_extra=("E113",), must_contain=("no symbol 'read_file' (see 'qq std fs')", "cannot import private symbol '_ascii_case' from 'str'"),
+         must_not_contain_re="qq std str", selfhost_strict=True),
+    Case("std_hint_local", "cap", "check", "err:E108", """import std/fs: read_file
+f(): _=fs.read_file("ok")
+g(v *fs.Vec<uint>): v.append(1)
+""", extra_files=(("std/fs.qq", "packed struct Vec<T>: data T\n"),), allow_extra=("E109",),
+         must_contain=("no symbol 'read_file'", "undefined function 'read_file'", "no method 'append'"),
+         must_not_contain_re="qq std", selfhost_strict=True),
+    Case("std_hint_str_lazy", "cap", "check", "err:E109", 'f(s str) bool: s.starts_with("x")\n',
+         must_contain=("'starts_with' (see 'qq std str')",), selfhost_strict=True),
+    # A new str.trim call would load the local peer before fs reaches the SDK.
+    Case("std_hint_str_transitive", "cap", "check", "err:E109", "import std/fs\nf(s str): _=s.trim()\n",
+         extra_files=(("str.qq", "trim(n uint) uint: n\n"),),
+         must_contain=("'trim' (see 'qq std str')",), selfhost_strict=True),
+    Case("std_hint_str_visible", "cap", "check", "err:E109", """import std/str as self
+import "std/./str.qq" as text
+f(s str) bool: s.starts_with("x")
+g(s str) bool: s.is_digit()
+h(s str,text uint,str uint): _=s.trim()
+""", must_contain=("'starts_with' (call 'text.starts_with' with the string first)",
+                   "'is_digit' (see 'qq std str')", "'trim' (see 'qq std str')"), selfhost_strict=True),
     # A package boundary is independent of a file's module name or local alias.
     *[
         Case("pkg_" + label, "cap", "check", verdict, src + "\n",

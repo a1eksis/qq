@@ -88,7 +88,10 @@ impl Checker<'_> {
                     } else if !self.mod_has_any_symbol(tmi, name)
                         && !modules[tmi].decls.iter().any(|d| matches!(d, Decl::Const { name: n, .. } if n == name))
                     {
-                        self.diags.error("E108", *sp, format!("module '{mname}' has no symbol '{name}'"));
+                        let sdk = self.std_name(tmi);
+                        let mut msg = format!("module '{}' has no symbol '{name}'", sdk.unwrap_or(mname));
+                        Self::std_hint(sdk, &mut msg);
+                        self.diags.error("E108", *sp, msg);
                     }
                 }
             }

@@ -190,8 +190,10 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
         if literal { roots_left -= 1; }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let is_std = owner.is_none() && std_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
-        let in_sdk = owner.is_none() && search.sdk.as_ref().is_some_and(|sd| canon.starts_with(sd));
-        let sdk_name = if json && in_sdk && let Some(sub) = search.sdk.as_ref().and_then(|d| canon.strip_prefix(d).ok()) {
+        let sdk_path = search.sdk.as_ref().filter(|_| owner.is_none()).and_then(|sd| canon.strip_prefix(sd).ok());
+        let in_sdk = sdk_path.is_some();
+        // API hints need the canonical SDK path. Flat SDK files already have it as their filename.
+        let sdk_name = if let Some(sub) = sdk_path && (json || is_std && path.file_name() != Some(sub.as_os_str())) {
             let mut name = String::from("std");
             for part in sub { name.push('/'); name.push_str(&part.to_string_lossy()); }
             Some(name)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -150,7 +151,7 @@ def fixture() -> str:
     lines.extend((" large byte[257]", " for i..257: large[i]='b'"))
     for at in LARGE_MARKERS:
         lines.append(f" large[{at}]='\\n'")
-    lines.extend((" tail_only byte[257]", " for i..257: tail_only[i]='c'", " tail_only[7]='\\n'", " no_hit byte[257]", " for i..257: no_hit[i]='d'"))
+    lines.extend((" tail_only byte[257]", " for i..257: tail_only[i]='c'", " tail_only[7]='\\n'", " no_hit byte[257]", " for i..257: no_hit[i]='d'", " head_only byte[15]", " for i..15: head_only[i]='g'", " head_only[0]='\\n'"))
     for lo, hi, found in large_rows:
         present = "true" if found is not None else "false"
         want = found if found is not None else 0
@@ -177,6 +178,9 @@ def fixture() -> str:
     lines.extend(
         (
             " if !check_dynamic(data[..8] as str,'a',6): return 1",
+            " for i..8:",
+            "  tail_len=8+i",
+            "  if !check_dynamic(data[..tail_len] as str,'\\n',7)||!check_dynamic(head_only[..tail_len] as str,'\\n',0)||check_dynamic(no_hit[..tail_len] as str,0,0): return 1",
             " sum+=7",
             " if !check_constant_a(data[..65] as str,62): return 1",
             " sum+=63",
@@ -244,6 +248,10 @@ def build_and_check(
         raise AssertionError(f"{label} output mismatch: got {actual!r}, expected {expected!r}")
     assembly = run(["objdump", "-d", "--disassemble=check_branch", str(exe)], env).stdout
     packed = "pcmpeqb" in assembly
+    tail_vector = re.search(
+        r"\bmovq\s+%r\w+,%xmm\d+[^\n]*\n[^\n]*pcmpeqb[^\n]*\n[^\n]*pmovmskb\b",
+        assembly,
+    )
     called_helper = "last_index_of_byte" in assembly
     split_assembly = run(["objdump", "-d", "--disassemble=check_split_unpack", str(exe)], env).stdout
     split_packed = "pcmpeqb" in split_assembly
@@ -263,6 +271,8 @@ def build_and_check(
             raise AssertionError(f"{label} did not inline a last-match reverse unpack")
     if not split_packed or split_called:
         raise AssertionError(f"{label} did not preserve the inline forward split path")
+    if tail_vector is None:
+        raise AssertionError(f"{label} did not emit the exact-width SSE2 short reverse tail")
     print(f"PASS {label}: --verify-output, Python oracle, and forward/reverse code shape")
 
 

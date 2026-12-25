@@ -3,18 +3,85 @@ import ast.*; import cli_aux.*; import doc.*; import pool.*; import sigs.*
 
 is_query(a str) bool:
  if !str.starts_with(a,"std/")||str.ends_with(a,".qq"): return false
- i=4
- while i<a.len:
-  if a[i]=='.': return i>4&&i+1<a.len
-  i++
- false
+ modpath,symbol=str.split_once(a,".") else return false
+ modpath.len>4&&symbol.len>0
+
+_symbol_name(sp *Pool,raw str) str uses alloc mem:
+ use stack=vec.new<byte>(); use starts=vec.new<uint>(); use marks=vec.new<byte>()
+ out=Buf{};segment=0;generic=false;after_close=false;return_type=false
+ for i in 0..raw.len:
+  b=raw[i]
+  if return_type:
+   if str.is_space(b): continue
+   if b in ',',')',']','>': return ""
+   if !(str.is_alpha(b)||b=='_'||b>=0x80||b in '*','[','?','('): return ""
+   return_type=false
+  if after_close:
+   if str.is_space(b): continue
+   if str.is_alnum(b)||b=='_'||b>=0x80||b=='<': return ""
+   after_close=false
+  if stack.len>0:
+   if b=='<':
+    j=i
+    while j>0&&str.is_space(raw[j-1]): j--
+    if j==0: return ""
+    last=raw[j-1]
+    if !(str.is_alnum(last)||last=='_'||last>=0x80): return ""
+    first=j-1
+    while first>0&&(str.is_alnum(raw[first-1])||raw[first-1]=='_'||raw[first-1]>=0x80): first--
+    lead=raw[first]
+    if !(str.is_alpha(lead)||lead=='_'||lead>=0x80): return ""
+    stack.push(b);starts.push(i+1);marks.push(0)
+   elif b=='('||b=='[':
+    stack.push(b);starts.push(if b=='(': i+1 else: NO);marks.push(0)
+   elif b=='>'&&i>0&&raw[i-1]=='-': {return_type=true;continue}
+   elif b in ')',']','>':
+    if stack.len==0: return ""
+    top=stack[stack.len-1]
+    expected=if b==')': '(' elif b==']': '[' else: '<'
+    if top!=expected: return ""
+    _=stack.pop();start=starts.pop() else return ""; mark=marks.pop() else return ""
+    if b=='>':
+     content=false
+     for c in raw[start..i]: if !str.is_space(c): {content=true;break}
+     if !content&&mark==0: return ""
+    if b=='>': after_close=true
+   elif b==','&&stack[stack.len-1]=='<':
+    start=starts[starts.len-1];content=false
+    for c in raw[start..i]: if !str.is_space(c): {content=true;break}
+    if !content: return ""
+    starts[starts.len-1]=i+1
+    marks[marks.len-1]=1
+   elif b==','&&stack[stack.len-1]=='(':
+    start=starts[starts.len-1];content=false
+    for c in raw[start..i]: if !str.is_space(c): {content=true;break}
+    if !content: return ""
+    starts[starts.len-1]=i+1
+    marks[marks.len-1]=1
+   continue
+  if b=='<':
+   if segment==0||generic: return ""
+   stack.push(b);starts.push(i+1);marks.push(0);generic=true
+  elif b=='>': return ""
+  elif b=='.':
+   if segment==0: return ""
+   out.push_byte(b);segment=0;generic=false
+  elif generic: return ""
+  else: {out.push_byte(b);segment++}
+ if stack.len!=0||segment==0||return_type: return ""
+ sp.dup(out.as_str())
 
 run_query(a str) int uses io alloc mem:
- dot=4
- while dot<a.len&&a[dot]!='.': dot++
- if dot>=a.len: return 2
- modpath=a[..dot]; symbol=a[dot+1..]
- use sp=pool_new(); use files=vec.new<str>()
+ use sp=pool_new()
+ modpath,symbol=str.split_once(a,".") else return 2
+ symbol=_symbol_name(&sp,symbol)
+ if symbol.len==0:
+  io.eprintln(f"qq doc: public symbol not found: {a}")
+  return 2
+ recv=""
+ if pair=str.split_once(symbol,"."):
+  if pair.0.len>0 { recv=pair.0; symbol=pair.1 }
+ use files=vec.new<str>()
  files.push(modpath)
  if !resolve_cli_files(&sp,&files): return 2
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
@@ -22,51 +89,46 @@ run_query(a str) int uses io alloc mem:
  sm=chk.check(&ctx)
  if ctx.errs>0: return 1
  modname=str.path_stem(modpath)
- found=false; selected_mi=NO; selected_di=NO; selected_fid=NO
- notes=str.buf_new(); has_notes=false
+ selected_mi=NO; selected_di=NO
  for mi..sm.ctx.mods.len:
   m=sm.ctx.mods[mi]
   if !m.is_std||m.name!=modname: continue
-  for di..m.decl_n:
-   dl=sm.ctx.decls[m.decl_s+di]
-   if dl.kind!=DK_FN: continue
-   fd=sm.ctx.fndecls[dl.a]
-   same=fd.name==symbol
-   if fd.recv.len>0:
-    dot=0
-    while dot<symbol.len&&symbol[dot]!='.': dot++
-    same=dot<symbol.len&&symbol[..dot]==fd.recv&&symbol[dot+1..]==fd.name
-   if !same||!doc.pub_fn(sm.ctx,m,fd): continue
-   if found { io.eprintln(f"qq doc: ambiguous symbol '{a}'"); return 2 }
-   found=true; selected_mi=mi; selected_di=m.decl_s+di
-   for fi..sm.fns.len:
-    cand=sm.fns[fi]
-    if cand.module==mi&&cand.decl==(dl.a+1) { selected_fid=fi; break }
-   if m.file<sm.ctx.files.len:
-    src=sm.ctx.files[m.file].src; li=build_lines(src)
-    has_notes=doc.emit_doc_above(src,&li,fd.line,fd.col,&notes)
-   break
-  if found: break
- if !found:
+  for di in m.decl_s..m.decl_s+m.decl_n:
+   dl=sm.ctx.decls[di]
+   if dl.name!=symbol||dl.kind==DK_TEST: continue
+   if dl.kind==DK_FN:
+    fd=sm.ctx.fndecls[dl.a]
+    if fd.recv!=recv||!doc.pub_fn(sm.ctx,m,fd): continue
+   elif recv.len>0||!doc.pub_decl(dl): continue
+   if selected_di!=NO { io.eprintln(f"qq doc: ambiguous symbol '{a}'"); return 2 }
+   selected_mi=mi; selected_di=di
+ if selected_di==NO:
   io.eprintln(f"qq doc: public symbol not found: {a}")
   return 2
- dl=sm.ctx.decls[selected_di]; fd=sm.ctx.fndecls[dl.a]
- sig=str.buf_new(); out=str.buf_new()
- doc.fmt_ast_fn_to(sm.ctx,fd,&sig,true)
- if selected_fid!=NO:
-  chosen=sm.fns[selected_fid]; effects=str.buf_new(); errs=str.buf_new()
-  sigs.push_eff(&effects,chosen.decl_eff|chosen.inf_eff,' ')
-  for ei..chosen.err_n { if ei>0: errs.push(", "); errs.push(sm.strs[chosen.err_s+ei]) }
-  out.push(f"Signature: {sig.as_str()}\n")
-  if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
-  if errs.len>0: out.push(f"Error triggers: {errs.as_str()}\n")
- else:
-  out.push(f"Signature: {sig.as_str()}\n")
- if has_notes:
-  out.push("Documentation: "); out.push(notes.as_str())
- out.push_byte('\n')
- io.print(out.as_str())
+ _render(&sm,selected_mi,selected_di)
  0
+
+_render(sm *tys.Sema,mi,di uint) uses io alloc mem:
+ dl=sm.ctx.decls[di]
+ sig=Buf{}; out=Buf{}; effects=Buf{}; errs=Buf{}
+ if dl.kind==DK_FN:
+  doc.fmt_ast_fn_to(sm.ctx,sm.ctx.fndecls[dl.a],&sig,true)
+  for f in sm.fns:
+   if f.module!=mi||f.decl!=dl.a+1: continue
+   sigs.push_eff(&effects,f.decl_eff|f.inf_eff,' ')
+   for ei..f.err_n { if ei>0: errs.push(", "); errs.push(sm.strs[f.err_s+ei]) }
+   break
+ elif dl.kind==DK_STRUCT: _=sigs.fmt_ast_struct(sm.ctx,dl,true,true,&sig)
+ elif dl.kind in DK_CONST,DK_GLOBAL: _=sigs.fmt_decl_sig_to(sm,mi,dl,true,true,&sig)
+ else: _=doc.fmt_ast_decl_to(sm.ctx,dl,true,&sig)
+ out.push(f"Signature: {sig.as_str()}\n")
+ if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
+ if errs.len>0: out.push(f"Error triggers: {errs.as_str()}\n")
+ if dl.file<sm.ctx.files.len:
+  src=sm.ctx.files[dl.file].src; li=build_lines(src); notes=Buf{}
+  if doc.emit_doc_above(src,&li,dl.line,dl.col,&notes):
+   out.push("Documentation: "); out.push(notes.as_str())
+ io.println(out.as_str())
 
 run(st,n uint) int uses io alloc mem:
  if n==st+1&&is_query(os.argv(st)): return run_query(os.argv(st))

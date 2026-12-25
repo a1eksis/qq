@@ -23,6 +23,53 @@ def run(qq: Path, std: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def check_declarations(qq: Path, sdk: Path) -> None:
+    # Public declarations may refer to private values or sit beside private notes.
+    (sdk / "doc_case.qq").write_text("""/// A public pair.
+struct Pair<T>: first T, _reserved uint, second T
+Pair<T>.get() T: first
+Pair<T>.read() T: first
+Pair<T>._secret() uint: _reserved
+pkg Pair<T>.internal() uint: _reserved
+read() uint: 1
+enum State: Ready, Busy
+iface Readable: get() uint
+type Trouble = short | bad
+mut counter uint = 0
+extern "value_u" value() uint uses io
+pkg struct Internal: n uint
+struct _Hidden: n uint
+_Hidden.read() uint: n
+/// Private notes.
+const _offset = 3; const OFFSET = _offset + 2
+test "test_only": assert(OFFSET==5)
+""")
+    public = {
+        "Pair": "struct Pair<T> {first, second T}\nDocumentation: A public pair.",
+        "Pair.get": "Pair<T>.get() T",
+        "Pair.read": "Pair<T>.read() T",
+        "read": "read() uint",
+        "State": "enum State: Ready Busy",
+        "Readable": "iface Readable: get() uint",
+        "Trouble": "type Trouble=short|bad",
+        "counter": "mut counter uint",
+        "value": 'extern "value_u" value() uint uses io',
+        "OFFSET": "const OFFSET=5",
+    }
+    for name, expected in public.items():
+        result = run(qq, sdk, "doc", "std/doc_case." + name)
+        assert result.returncode == 0 and result.stdout.strip() == "Signature: " + expected, result
+    documented = run(qq, sdk, "doc", "std/doc_case.Pair")
+    assert documented.stdout == "Signature: struct Pair<T> {first, second T}\nDocumentation: A public pair.\n\n", documented
+    method = run(qq, sdk, "doc", "std/doc_case.Pair.get")
+    assert method.stdout == "Signature: Pair<T>.get() T\n\n", method
+    for name in ("Internal", "_Hidden", "_Hidden.read", "_offset", "get", "test_only",
+                 "Pair._secret", "Pair.internal", "Pair<T>air", "<T>Pair", "Pair<>",
+                 "Pair<T><U>", "Pair<T>.g<U>et"):
+        result = run(qq, sdk, "doc", "std/doc_case." + name)
+        assert result.returncode == 2 and not result.stdout and "public symbol not found" in result.stderr, result
+
+
 def check(qq: Path, std: Path) -> None:
     doc = run(qq, std, "doc", "std/fs.write_atomic")
     assert doc.returncode == 0, (doc.stdout, doc.stderr)
@@ -31,6 +78,39 @@ def check(qq: Path, std: Path) -> None:
     assert "Error triggers: io, open, write" in doc.stdout
     assert "Documentation: " in doc.stdout
     assert len(doc.stdout) < 2000
+
+    for shown, canonical in (
+        ("std/vec.new<T>", "std/vec.new"),
+        ("std/vec.Vec<T>.pop", "std/vec.Vec.pop"),
+        ("std/map.Map<K,V>.get", "std/map.Map.get"),
+        ("std/map.Map<str,vec.Vec<uint>>.get", "std/map.Map.get"),
+        ("std/map.Map<str,Vec2<uint>>.get", "std/map.Map.get"),
+        ("std/map.Map<(str,uint),vec.Vec<uint>>.get", "std/map.Map.get"),
+        ("std/vec.Vec<[]uint>.pop", "std/vec.Vec.pop"),
+        ("std/map.Map<str,OwnedFn() uint>.get", "std/map.Map.get"),
+        ("std/map.Map<str,OwnedFn() -> uint>.get", "std/map.Map.get"),
+        ("std/map.Map<str,OwnedFn() -> []uint>.get", "std/map.Map.get"),
+        ("std/map.Map<(str,uint,),vec.Vec<uint,>,>.get", "std/map.Map.get"),
+    ):
+        result = run(qq, std, "doc", shown)
+        expected = run(qq, std, "doc", canonical)
+        assert result.returncode == 0 and result.stdout == expected.stdout, result
+    for name in ("std/vec.new<T", "std/vec.Vec<T>>.pop", "std/vec.Vec<T><U>.pop",
+                 "std/vec.Vec<T>air.pop", "std/vec.<T>Vec.pop", "std/vec.Vec<>.pop",
+                 "std/vec.Vec<T>.p<U>op", "std/map.Map<str,vec.Vec<>>.get",
+                 "std/map.Map<str,vec.Vec<uint><bool>>.get",
+                 "std/map.Map<str,vec.Vec<uint>tail>.get",
+                 "std/vec.Vec<<uint>>.pop", "std/map.Map<str,<uint>>.get",
+                 "std/map.Map<str,vec.<uint>>.get", "std/map.Map<,str>.get",
+                 "std/map.Map<str,,vec.Vec<uint>>.get",
+                 "std/map.Map<(str,vec.Vec<uint,,>),uint>.get",
+                 "std/map.Map<(str,map.Map<str,,uint>),uint>.get",
+                 "std/map.Map<(str,,uint),uint>.get", "std/map.Map<str,7<uint>>.get",
+                 "std/map.Map<str,OwnedFn() ->>.get",
+                 "std/map.Map<(str,uint>.get", "std/map.Map<str,uint[4>.get",
+                 "std/map.Map<([str)],uint>.get"):
+        result = run(qq, std, "doc", name)
+        assert result.returncode == 2 and not result.stdout and "public symbol not found" in result.stderr, result
 
     method = run(qq, std, "doc", "std/html.Tag.attr")
     assert method.returncode == 0, (method.stdout, method.stderr)
@@ -54,6 +134,7 @@ def check(qq: Path, std: Path) -> None:
 
     with tempfile.TemporaryDirectory(prefix="qq-introspection-") as raw:
         root = Path(raw)
+        check_declarations(qq, root)
         grouped = root / "grouped.qq"
         grouped.write_text(
             'extern "c_make" make() (OwnedFn() uint, uint)\n'

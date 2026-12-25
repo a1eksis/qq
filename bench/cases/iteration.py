@@ -90,7 +90,14 @@ Text.trusted() str:
 Text.deep(ok bool) str:
  v=data.as_str()
  if ok:
-  if ok: return v
+  if ok:
+   if ok: return v
+ "z"
+Text.deep_trust(ok bool) str:
+ v=data.as_str()
+ trust:
+  if ok:
+   if ok: return v
  "z"
 make_text() Text uses alloc: Text{str.repeat("abc",64)}
 main() uses alloc state:
@@ -102,6 +109,9 @@ main() uses alloc state:
  assert(total==18816 && trace==1)
  trace=0; total=0
  for ch in make_text().deep(true): { assert(trace==0); total+=ch }
+ assert(total==18816 && trace==1)
+ trace=0; total=0
+ for ch in make_text().deep_trust(true): { assert(trace==0); total+=ch }
  assert(total==18816 && trace==1)
 """
 

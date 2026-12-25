@@ -2,6 +2,7 @@ def suites(c):
     return [
         ("diff_fuzz", [*c.sh, "--stage0", c.qqc, "--batches", "4", "--jobs", "1", "--all-qemu"]),
         ("test_a64_traps", c.sh),
+        ("test_a64_index_fold", c.sh),
         ("test_a64_wrapper_inline", c.sh),
         ("test_c11_byte_load", c.sh),
         ("test_c11_reach", c.both),

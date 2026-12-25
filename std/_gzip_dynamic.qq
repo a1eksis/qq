@@ -12,6 +12,7 @@ const _CHUNK=65535
 const _CHAIN_FAST=4
 const _CHAIN_MID=32
 const _CHAIN_BEST=128
+const _LOOK_MID=8
 const _MATCH=0x8000_0000
 const _ORDER byte[19]=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
 
@@ -40,11 +41,11 @@ _put(out *str.Buf,bb_p,bn_p *uint,v,n uint) uses alloc:
 
 _finish(out *str.Buf,bb,bn uint) uses alloc: if bn>0: out.push_byte(bb as byte)
 
-// At level 9 prefer the chain ending on the first distinct byte after a run.
+// Start a full search at the first distinct byte after a run when available.
 // First retain a short nearby match in case no older run extends as far.
 _best(s str,pos,lim,v,ml uint,head,prev const []u32,chain uint) (uint,uint):
  dist=0; shift=0
- if chain==_CHAIN_BEST&&s[pos]==s[pos+1]&&s[pos]==s[pos+2]:
+ if chain>_CHAIN_FAST&&s[pos]==s[pos+1]&&s[pos]==s[pos+2]:
   run=3
   while run<lim&&s[pos+run]==s[pos]: run++
   if run>ml&&pos>0&&s[pos-1]==s[pos] { ml=run; dist=1 }
@@ -65,6 +66,10 @@ _best(s str,pos,lim,v,ml uint,head,prev const []u32,chain uint) (uint,uint):
   if pos-cand>_WSIZE: break
   if (ml==0||bytes.read_u32_le(s,cand+ml-3)==bytes.read_u32_le(s,pos+ml-3))&&s[cand]==s[pos]&&s[cand+1]==s[pos+1]&&s[cand+2]==s[pos+2]:
    k=3
+   while lim-k>=8:
+    d=bytes.read_u64_le(s,cand+k)^bytes.read_u64_le(s,pos+k)
+    if d!=0: { k+=ctz(d)>>3; break }
+    k+=8
    while k<lim&&s[cand+k]==s[pos+k]: k++
    if k>ml: { ml=k; dist=pos-cand }
    if k==lim: break
@@ -81,7 +86,7 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
  pos=start; n=s.len; hist=if start>_WSIZE: start-_WSIZE else: 0
  while hist<start&&hist+3<=n:
   h=_hash(s,hist); prev[hist&_WMASK]=head[h]; head[h]=(hist+1) as u32; hist++
- best=chain_limit==_CHAIN_BEST
+ lazy=chain_limit>=_CHAIN_MID
  pending=0; pending_d=0; extra_bits=0
  while pos<n:
   ml=pending; dist=pending_d; pending=0; pending_d=0
@@ -92,20 +97,26 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
     budget=chain_limit
     while v>0&&pos+1-v<=_WSIZE&&budget>0&&s[v-1]!=s[pos]: { v=prev[(v-1)&_WMASK] as uint; budget-- }
     if v>0&&pos+1-v<=_WSIZE&&budget>0: ml,dist=_best(s,pos,lim,v,0,head,prev,budget)
-   // Three bytes rarely repay a long distance code.
-   if best&&ml==3&&dist>4096: ml=0
+   // Start each symbol at one and estimate bit widths from the current token counts.
+   // Charge five bits for the distance symbol plus its actual extra bits.
+   if lazy&&3<=ml<=4&&dist>4:
+    scale=clz(tokens.len+lf.len); cost=0
+    for i..ml: cost+=clz(lf[s[pos+i] as uint]+1)-scale
+    length_bits=clz(lf[254+ml]+1)-scale
+    if cost<=length_bits+5+(_dist_code(dist)>>18): ml=0
    prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32
-  deep=best&&(ml<8||ml<32&&n-pos>9&&bytes.read_u64_le(s,pos+1)==(s[pos+1] as uint)*0x0101010101010101)
+  deep=lazy&&(ml<8||ml<32&&n-pos>9&&bytes.read_u64_le(s,pos+1)==(s[pos+1] as uint)*0x0101010101010101)
   extra=if deep: 0 else: 1
   if ml>=3&&ml<32&&n-pos>ml+1+extra:
    v=head[_hash(s,pos+1)] as uint
    if v>0&&pos+2-v<=_WSIZE:
-    look_chain=if deep: chain_limit else: _CHAIN_FAST
+    look_chain=if !deep: _CHAIN_FAST elif chain_limit==_CHAIN_MID: _LOOK_MID else: chain_limit
     lim=if n-pos>259: 258 else: n-pos-1
     next_ml,next_d=_best(s,pos+1,lim,v,ml+extra,head,prev,look_chain)
-    if next_d!=0:
-     // Reuse full searches. Short lookahead may still miss a longer match.
-     if look_chain==chain_limit: { pending=next_ml; pending_d=next_d }
+    // A single extra byte rarely pays for both a literal and a much greater distance.
+    if next_d!=0&&(next_ml>ml+1||next_d<=dist*4):
+     // Reuse a winning deep search. Only a short probe needs another pass.
+     if deep||chain_limit==_CHAIN_FAST: { pending=next_ml; pending_d=next_d }
      ml=0
   if ml>=3:
    tokens.push((_MATCH|(ml<<16)|dist) as u32)
@@ -237,11 +248,11 @@ test "RFC 1951 maps lengths 257 and 258 to symbols 284 and 285":
  assert((code258&511)==285&&((code258>>9)&31)==0&&((code258>>14)&255)==0)
 
 test "full-window suffix lookup finds runs hidden by repeated prefixes":
- use seq=str.buf_new()
- for i..64:
-  for _..(3+i%9): seq.push_byte('A')
-  seq.push_byte(i as byte)
- use raw=str.buf_from(seq.as_str()); use pad=str.repeat("A",32768-seq.len)
- raw.push(pad.as_str()); raw.push(seq.as_str())
- use mid=deflate_level(raw.as_str(),6); use best=deflate_level(raw.as_str(),9)
- assert(best.len<mid.len)
+ use pad=str.repeat("A",_WSIZE-6); use raw=str.buf_from("AAABCD")
+ raw.push(pad.as_str()); raw.push("AAABCD")
+ s=raw.as_str(); use head=vec.zeros<u32>(_HSIZE); use prev=vec.zeros<u32>(_WSIZE)
+ for i.._WSIZE:
+  h=_hash(s,i); prev[i]=head[h]; head[h]=(i+1) as u32
+ for chain in [_CHAIN_MID,_CHAIN_BEST]:
+  ml,dist=_best(s,_WSIZE,6,head[_hash(s,_WSIZE)] as uint,0,head[..],prev[..],chain)
+  assert(ml==6&&dist==_WSIZE)

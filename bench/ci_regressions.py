@@ -132,6 +132,7 @@ def main() -> int:
             "test_scfg_drop_effects": pair,
             "test_scfg_closure_inputs": pair,
             "test_scfg_closure_owners": pair,
+            "test_scfg_closure_call_capture": pair,
             "test_scfg_invocation_loans": pair,
             "test_scfg_scalar_anchors": pair,
             "test_scfg_vector_index": pair,

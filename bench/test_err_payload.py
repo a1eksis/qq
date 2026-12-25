@@ -137,10 +137,10 @@ def check(*compilers):
             for compiler in compilers:
                 run(compiler, "check", case)
                 p = subprocess.run([compiler, "run", "-t", "interp", case], text=True, capture_output=True, timeout=20)
-                assert p.returncode == 1 and "F-052 Phase 2" in (p.stdout + p.stderr), (compiler, src, p.returncode, p.stdout, p.stderr)
+                assert p.returncode == 1 and "typed error payloads are not yet supported in codegen/run" in (p.stdout + p.stderr), (compiler, src, p.returncode, p.stdout, p.stderr)
                 if 'test "' in src:
                     t = subprocess.run([compiler, "test", "-t", "interp", case], text=True, capture_output=True, timeout=20)
-                    assert t.returncode == 1 and "F-052 Phase 2" in (t.stdout + t.stderr), (compiler, src, t.returncode, t.stdout, t.stderr)
+                    assert t.returncode == 1 and "typed error payloads are not yet supported in codegen/run" in (t.stdout + t.stderr), (compiler, src, t.returncode, t.stdout, t.stderr)
         for code, line, src in INVALID:
             case.write_text(src + "\n")
             previous = None

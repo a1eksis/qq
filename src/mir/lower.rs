@@ -225,7 +225,7 @@ pub fn lower_opts(checked: &Checked, release: bool, unchecked: bool) -> MirProgr
 }
 
 pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Result<MirProgram, String> {
-    if checked.has_err_payloads() { return Err("typed error payloads are not yet supported in codegen/run (F-052 Phase 2)".into()); }
+    if checked.has_err_payloads() { return Err("typed error payloads are not yet supported in codegen/run".into()); }
     let mut vt_offsets = Vec::with_capacity(checked.vtables.len());
     let mut globals_size = checked.globals_size;
     if u64::from(globals_size) > i32::MAX as u64 { return Err("globals exceed 2 GiB".into()); }

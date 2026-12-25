@@ -4,6 +4,7 @@ import std/json_ext as jx
 import std/map
 import std/math
 import std/str
+import std/str_scan
 import std/unicode
 
 pkg map_hash(seed,id uint,key str) uint: map.siphash13(seed,seed^((id+1)*0xbf58_476d_1ce4_e5b9)^0x646f_7261_6e64_6f6d,key)|1
@@ -62,15 +63,27 @@ pkg parse_f64(s str) ?f64:
 /// Validates UTF-8 and YAML 1.2 printable character set (rejects raw NUL/C0/DEL/C1 except NEL, and U+FFFE/U+FFFF).
 pkg check_yaml_chars(s str) bool:
  i = 0; n = s.len
+ // XOR 0x15 maps LF to 31. Clearing bit 2 before XOR 0x16 does the same for tab and CR.
+ // All other controls stay below 31. Adding 97 sets the high bit for 31 and up.
+ // No sum carries between ASCII bytes. Adding one catches DEL. Recheck any suspect word.
+ while n - i >= 8:
+  w = str_scan.u64_at(s[i..i+8], 0)
+  lf = (w ^ 0x1515_1515_1515_1515) + 0x6161_6161_6161_6161
+  tab_cr = ((w & 0xfbfb_fbfb_fbfb_fbfb) ^ 0x1616_1616_1616_1616) + 0x6161_6161_6161_6161
+  if ((w | (w + 0x0101_0101_0101_0101) | ~(lf | tab_cr)) & 0x8080_8080_8080_8080) != 0: break
+  i += 8
  while i < n:
   c = s[i]
-  if c < 0x80:
-   if (c < 0x20 && !(c in '\t', '\n', '\r')) || c == 0x7f: return false
-   i++
-  else:
+  if c >= 0x80:
    cp = unicode.next(s, &i) !badutf8: return false
    v = cp ?? 0
-   if (0x80 <= v <= 0x9f && v != 0x85) || v == 0xfffe || v == 0xffff: return false
+   if v < 0xfffe:
+    if v < 0xa0 && v != 0x85: return false
+   elif v <= 0xffff: return false
+  else:
+   if c == 0x7f: return false
+   if c < 0x20 && !(c in '\t', '\n', '\r'): return false
+   i++
  true
 
 /// Trims trailing raw spaces and tabs from `pool` down to `lim`.

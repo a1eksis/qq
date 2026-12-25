@@ -6,7 +6,9 @@ import argparse
 from collections import Counter
 import json
 import os
+import platform
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -23,8 +25,24 @@ EXPECTED = Counter({
     ("std/crypto.qq", "ct_eq, ct_zero, hex, and RFC 4648 base64/base64url"): 1,
     ("std/crypto.qq", "safe ct_zero_slice and ct_zero_val wipe secrets without mem effect"): 1,
 })
-CRYPTO_EXPECTED = Counter({case: count for case, count in EXPECTED.items()
-                           if case[0] == "std/crypto.qq"})
+INTERPRETER_EXPECTED = Counter({case: count for case, count in EXPECTED.items()
+                                if case[0] in ("std/gzip_enc.qq", "std/crypto.qq")})
+
+
+def aarch64_linux_runnable(system: str, machine: str, binfmt_dir: Path,
+                           qemu_available: bool = False) -> bool:
+    if system.lower() != "linux":
+        return False
+    if machine.lower() in ("aarch64", "arm64"):
+        return True
+    if qemu_available:
+        return True
+    try:
+        enabled = (binfmt_dir / "status").read_text(encoding="utf-8").strip() == "enabled"
+        handler = (binfmt_dir / "qemu-aarch64").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    return enabled and bool(handler) and handler[0].strip() == "enabled"
 
 
 def check(compiler: Path, target: str, strict: bool, sources=SOURCES, expected=EXPECTED) -> None:
@@ -70,13 +88,21 @@ def main() -> int:
     runs = ((args.qqc, "native", False, "Stage 0 native C11"),
             (args.qq, "interp", True, "Selfhost strict interpreter"),
             (args.qq, "x86_64-linux", False, "Selfhost x86_64-linux"),
-            (args.qq, "aarch64-linux", False, "Selfhost AArch64 Linux"),
             (args.qq, "wasm32", False, "Selfhost wasm32"))
+    if aarch64_linux_runnable(platform.system(), platform.machine(),
+                              Path("/proc/sys/fs/binfmt_misc"),
+                              shutil.which("qemu-aarch64") is not None):
+        runs = (*runs[:1],
+                (args.qq, "aarch64-linux", False, "Selfhost AArch64 Linux"),
+                *runs[1:])
+    else:
+        print("SKIP Selfhost AArch64 Linux inline tests without a native host or qemu binfmt handler",
+              flush=True)
     for compiler, target, strict, label in runs:
         check(compiler, target, strict)
         print(f"PASS {label} {sum(EXPECTED.values())} cases", flush=True)
-    check(args.qqc, "interp", False, ("std/crypto.qq",), CRYPTO_EXPECTED)
-    print(f"PASS Stage 0 interpreter {sum(CRYPTO_EXPECTED.values())} crypto cases", flush=True)
+    check(args.qqc, "interp", False, ("std/gzip_enc.qq", "std/crypto.qq"), INTERPRETER_EXPECTED)
+    print(f"PASS Stage 0 interpreter {sum(INTERPRETER_EXPECTED.values())} gzip and crypto cases", flush=True)
     return 0
 
 

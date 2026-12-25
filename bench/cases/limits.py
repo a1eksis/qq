@@ -447,6 +447,18 @@ make(): Item{7}
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "inference_tuple_arity", "cap", "check", "err:E116",
+        "first<T>(x (T,uint)) T:\n a,_=x\n a\nmain():\n _=first((1 as byte,2,3))\n",
+        must_contain=("expected '(uint, uint)', got '(byte, uint, uint)'",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "inference_tuple_short_arity", "cap", "check", "err:E116",
+        "first<T>(x (T,uint,uint)) T:\n a,_,_=x\n a\nmain():\n _=first((1 as byte,2))\n",
+        must_contain=("expected '(uint, uint, uint)', got '(byte, uint)'",),
+        selfhost_strict=True,
+    ),
+    Case(
         "inference_callback", "cap", "run", "pass",
         """struct Item: n uint
 main():

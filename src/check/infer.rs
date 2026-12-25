@@ -476,7 +476,9 @@ impl Checker<'_> {
                 for (p, &a) in pp.iter().zip(ap) { self.match_type_expr(tparams, p, a, out); }
                 if let Some(r) = pr { self.match_type_expr(tparams, r, *ar, out); }
             }
-            (TypeExpr::Tuple(pe), Ty::Struct(sid)) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") =>
+            (TypeExpr::Tuple(pe), Ty::Struct(sid))
+                if self.types.structs[sid.0 as usize].name.starts_with("__tup$")
+                    && pe.len() == self.types.structs[sid.0 as usize].fields.len() =>
                 for (p, f) in pe.iter().zip(&self.types.structs[sid.0 as usize].fields) { self.match_type_expr(tparams, p, f.ty, out); },
             _ => {}
         }

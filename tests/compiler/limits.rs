@@ -342,6 +342,23 @@ read<T>(x *T): x.n
 }
 
 #[test]
+fn tuple_type_inference_requires_matching_arity() {
+    for (source, mismatch) in [
+        (
+            "first<T>(x (T,uint)) T:\n a,_=x\n a\nmain():\n _=first((1 as byte,2,3))\n",
+            "type mismatch: expected '(uint, uint)', got '(byte, uint, uint)'",
+        ),
+        (
+            "first<T>(x (T,uint,uint)) T:\n a,_,_=x\n a\nmain():\n _=first((1 as byte,2))\n",
+            "type mismatch: expected '(uint, uint, uint)', got '(byte, uint)'",
+        ),
+    ] {
+        let msg = check_src_json(source, CheckOpts::default());
+        assert!(msg.contains(mismatch), "{msg}");
+    }
+}
+
+#[test]
 fn globals_wait_for_inferred_initializers() {
     let source = "\
 mut g=make()

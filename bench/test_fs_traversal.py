@@ -122,6 +122,58 @@ main() int uses io alloc:
 '''
 
 
+def unknown_types(compiler, work, settings):
+    # Some filesystems report DT_UNKNOWN for every dirent, including symlinks.
+    work.mkdir()
+    (work / "entries/sub").mkdir(parents=True)
+    (work / "entries/file").touch()
+    (work / "entries/link").symlink_to("sub")
+    os.mkfifo(work / "entries/pipe")
+    (work / "kinds.qq").write_text("""import std/fs
+
+main() int uses alloc io:
+ entries=fs.list_dir("entries") !io: return 1
+ entries.sort_names()
+ if entries.len()!=4: return 2
+ for i,k in [fs.PK_FILE,fs.PK_LINK,fs.PK_OTHER,fs.PK_DIR]:
+  if entries.kind(i)!=k: return 3
+ 0
+""")
+    (work / "unknown.c").write_text("""#define _GNU_SOURCE
+#include <dirent.h>
+struct dirent *__real_readdir(DIR *);
+struct dirent *__wrap_readdir(DIR *d) {
+    struct dirent *e = __real_readdir(d);
+    if (e) e->d_type = DT_UNKNOWN;
+    return e;
+}
+""")
+    run([compiler, "build", "--release", "-t", "c11", "-o", "kinds.c", "kinds.qq"], work, settings)
+    run(["cc", "-O1", "kinds.c", "unknown.c", "-Wl,--wrap=readdir", "-o", "kinds"], work, settings)
+    run([work / "kinds"], work, settings)
+
+
+def stream_budget(qq, work, settings):
+    # Joined paths exceed 16 MiB in a single directory with a short packed listing.
+    root = work / "wide"
+    root.mkdir(parents=True)
+    for i in range(4800):
+        (root / str(i)).touch()
+    (work / "stream.qq").write_text("""import std/fs
+
+main() int uses alloc io:
+ root=arg(1)
+ _=fs.walk_dir(root) !io {
+  count=0
+  fs.walk_each(root,1,|e| { count+=(e.kind==fs.PK_FILE) as uint; true }) !io: return 1
+  return if count==4800: 0 else: 2
+ }
+ 3
+""")
+    run([qq, "build", "--release", "-t", "native", "-o", "stream", "stream.qq"], work, settings)
+    run([work / "stream", "./" * 1800 + "wide"], work, settings)
+
+
 def windows_aliases(qq, tmp, settings):
     source = tmp / "alias.qq"
     source.write_text(WINDOWS)
@@ -296,6 +348,11 @@ def main():
             if platform.machine() == "x86_64":
                 run([qq, "build", "--release", "-t", "aarch64", "--verify-output",
                      "-o", tmp / (title + "-mac"), source], tmp, settings)
+        stream_budget(qq, tmp / "stream", settings)
+        if platform.system() == "Linux":
+            unknown_types(qq, tmp / "unknown", settings)
+            if args.qqc:
+                unknown_types(args.qqc.resolve(), tmp / "seed-unknown", settings)
         windows_aliases(qq, tmp, settings)
         if platform.system() == "Darwin":
             # Verify signed macOS root aliases (/tmp, /var -> /private/*) still pin every nested component.

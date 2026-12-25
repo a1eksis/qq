@@ -1,4 +1,4 @@
-/// Bounded, lexicographic traversal shared by fs.walk_dir and glob.walk.
+/// Bounded, lexicographic traversal shared by fs.walk_dir, fs.walk_each and glob.walk.
 import std/fs
 import std/fs_at
 import std/fs_ops as ops
@@ -8,15 +8,19 @@ import std/vec
 const _MAX_ENTRIES=1_000_000
 const _MAX_BYTES=16_777_216
 
-// Charge the full joined path and record overhead before adding names to the stack.
+pkg const COMPLETE=0
+pkg const FILTER=1
+pkg const STREAM=2
+
+// Collectors charge full joined paths, streaming visitors only keep pending names.
 // Pending siblings share an open parent, so the handle count scales with depth.
-pkg walk_each_impl(root str,limit uint,complete bool,visit Fn(str,str,byte) void uses alloc)!io uses io alloc:
+pkg walk_each_impl(root str,limit,mode uint,visit Fn(str,str,byte) bool uses alloc io)!io uses io alloc:
  r=ops.trim_slash(root)
  at=fs_at.supported()
  if !at&&!fs.is_dir(r): fail io
  rootfd=if at: fs_at.open_dir(r)? else: -1
  defer fs_at.close(rootfd)
- if limit==0&&!complete: return
+ if limit==0&&mode!=COMPLETE: return
  r.len<_MAX_BYTES else io
  stk=str.buf_new(); cur=str.buf_new(); ops.push_join(&cur,r,"")
  base=cur.len
@@ -30,9 +34,10 @@ pkg walk_each_impl(root str,limit uint,complete bool,visit Fn(str,str,byte) void
   if dep>0:
    while dirs.len>dep: fs_at.close(dirs.pop() ?? -1)
    cur.truncate(prefixes[dep-1]); cur.push(stk.as_str()[off..]); stk.truncate(off)
-   cs=cur.as_str(); visit(cs,cs[base..],kind)
-  // An explicit glob depth filters entries. A complete walk must check the last directory.
-  if kind!=fs.PK_DIR as byte||(!complete&&dep>=limit): continue
+   cs=cur.as_str()
+   if !visit(cs,cs[base..],kind): return
+  // A complete walk must check the last directory even at the depth limit.
+  if kind!=fs.PK_DIR as byte||(mode!=COMPLETE&&dep>=limit): continue
   fd=rootfd
   if at&&dep>0:
    fd=fs_at.open_dir_at(dirs[dep-1],cur.as_str()[prefixes[dep-1]..])
@@ -41,6 +46,9 @@ pkg walk_each_impl(root str,limit uint,complete bool,visit Fn(str,str,byte) void
   d=if at: fs.list_dir_fd(fd)? else: fs.list_dir(if dep==0: r else: cur.as_str())?
   i=d.len()
   if i==0: continue
+  if mode==STREAM:
+   entries=_MAX_ENTRIES-todo.len
+   left=_MAX_BYTES-stk.len
   dep<limit&&i<=entries else io
   entries-=i
   if dep>0: cur.push_byte('/')
@@ -49,11 +57,13 @@ pkg walk_each_impl(root str,limit uint,complete bool,visit Fn(str,str,byte) void
   while i>0:
    i--
    name=d.name(i); size=cur.len+name.len+2
+   if mode==STREAM:
+    size<=_MAX_BYTES else io
+    size=name.len
    size<=left else io
    left-=size
    k=d.kind(i) as byte
-   if k==fs.PK_OTHER:
-    if at: k=fs_at.kind_at(fd,name) as byte
-    else:
-     old=cur.len; cur.push(name); k=sys_path_kind(cur.as_str()) as byte; cur.truncate(old)
+   if !at&&k==fs.PK_OTHER:
+    old=cur.len; cur.push(name); found=sys_path_kind(cur.as_str()); cur.truncate(old)
+    if found>0: k=found as byte
    todo.push((stk.len,dep+1,k)); stk.push(name)

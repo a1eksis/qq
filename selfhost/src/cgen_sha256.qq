@@ -1,0 +1,55 @@
+/// Share the SHA-NI block body with Stage 0. Use unsigned lanes for wrapping sums.
+import cgen.*
+
+pkg emit_body(g *CGen) uses alloc mem:
+ w(g, r"
+    typedef unsigned qq_u32x4 __attribute__((vector_size(16)));
+    typedef int qq_i32x4 __attribute__((vector_size(16)));
+    typedef char qq_bytes16 __attribute__((vector_size(16)));
+#if defined(__clang__) || __GNUC__ >= 12
+#define QQ_SHA_PICK(a,b,i,j,k,l) __builtin_shufflevector(a,b,i,j,k,l)
+#else
+#define QQ_SHA_PICK(a,b,i,j,k,l) __builtin_shuffle(a,b,(qq_u32x4){i,j,k,l})
+#endif
+    qq_u32x4 abcd, efgh, msg;
+    memcpy(&abcd, sp, 16);
+    memcpy(&efgh, (const uint8_t*)sp + 16, 16);
+    qq_u32x4 s0 = QQ_SHA_PICK(efgh, abcd, 1,0,5,4);
+    qq_u32x4 s1 = QQ_SHA_PICK(efgh, abcd, 3,2,7,6);
+    const qq_u32x4 a0 = s0, a1 = s1;
+    const qq_bytes16 shuf = {3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12};
+    qq_bytes16 block;
+    memcpy(&block, (const uint8_t*)bp + 0, 16);
+    qq_u32x4 m0 = (qq_u32x4)__builtin_ia32_pshufb128(block, shuf);
+    memcpy(&block, (const uint8_t*)bp + 16, 16);
+    qq_u32x4 m1 = (qq_u32x4)__builtin_ia32_pshufb128(block, shuf);
+    memcpy(&block, (const uint8_t*)bp + 32, 16);
+    qq_u32x4 m2 = (qq_u32x4)__builtin_ia32_pshufb128(block, shuf);
+    memcpy(&block, (const uint8_t*)bp + 48, 16);
+    qq_u32x4 m3 = (qq_u32x4)__builtin_ia32_pshufb128(block, shuf);
+#define Q_SN(M0,M1,M2,M3,K,U) do { \
+    memcpy(&msg, _qq_sk + (K), 16); \
+    msg += M0; \
+    s1 = (qq_u32x4)__builtin_ia32_sha256rnds2((qq_i32x4)s1, (qq_i32x4)s0, (qq_i32x4)msg); \
+    if (U) M0 = (qq_u32x4)__builtin_ia32_sha256msg1((qq_i32x4)M0, (qq_i32x4)M1); \
+    msg = QQ_SHA_PICK(msg, msg, 2,3,0,0); \
+    s0 = (qq_u32x4)__builtin_ia32_sha256rnds2((qq_i32x4)s0, (qq_i32x4)s1, (qq_i32x4)msg); \
+    if (U) { \
+        M0 += QQ_SHA_PICK(M2, M3, 1,2,3,4); \
+        M0 = (qq_u32x4)__builtin_ia32_sha256msg2((qq_i32x4)M0, (qq_i32x4)M3); \
+    } \
+} while (0)
+    Q_SN(m0,m1,m2,m3, 0,1); Q_SN(m1,m2,m3,m0, 4,1); Q_SN(m2,m3,m0,m1, 8,1); Q_SN(m3,m0,m1,m2,12,1);
+    Q_SN(m0,m1,m2,m3,16,1); Q_SN(m1,m2,m3,m0,20,1); Q_SN(m2,m3,m0,m1,24,1); Q_SN(m3,m0,m1,m2,28,1);
+    Q_SN(m0,m1,m2,m3,32,1); Q_SN(m1,m2,m3,m0,36,1); Q_SN(m2,m3,m0,m1,40,1); Q_SN(m3,m0,m1,m2,44,1);
+    Q_SN(m0,m1,m2,m3,48,0); Q_SN(m1,m2,m3,m0,52,0); Q_SN(m2,m3,m0,m1,56,0); Q_SN(m3,m0,m1,m2,60,0);
+#undef Q_SN
+    s0 += a0;
+    s1 += a1;
+    abcd = QQ_SHA_PICK(s0, s1, 3,2,7,6);
+    efgh = QQ_SHA_PICK(s0, s1, 1,0,5,4);
+#undef QQ_SHA_PICK
+    memcpy(sp, &abcd, 16);
+    memcpy((uint8_t*)sp + 16, &efgh, 16);
+}
+")

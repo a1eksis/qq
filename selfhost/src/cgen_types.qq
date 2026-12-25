@@ -1,0 +1,165 @@
+/// Emit referenced C types and their transitive dependencies in stable declaration order.
+import ast.*; import cgen.*; import tys.*
+
+struct Names: types, records, enums Vec<bool>
+
+Names.close() uses alloc:
+ types.close()
+ records.close()
+ enums.close()
+
+Names.mark(sm const *Sema, id uint):
+ if id >= types.len || types[id]: return
+ types[id] = true
+ t = sm.tys[id]
+ if t.kind in K_PTR, K_SLICE, K_ARRAY, K_OPT: mark(sm, t.a)
+ elif t.kind == K_FNPTR:
+  mark(sm, t.c)
+  for i..t.b: mark(sm, sm.tids[t.a + i])
+ elif t.kind == K_STRUCT:
+  records[t.a] = true
+  st = sm.structs[t.a]
+  for i..st.f_n: mark(sm, sm.sfields[st.f_s + i].ty)
+ elif t.kind == K_ENUM:
+  enums[t.a] = true
+  en = sm.enums[t.a]
+  for i..en.v_n:
+   v = sm.evars[en.v_s + i]
+   for j..v.f_n: mark(sm, sm.vfields[v.f_s + j].ty)
+
+pkg emit(g *CGen, live const *Vec<bool>, library bool) uses alloc mem:
+ sm = g.sm
+ // External wrappers can mention records outside the generated function bodies.
+ all = library || g.abi.len != 0
+ use names = Names{types=vec.filled<bool>(sm.tys.len, all) records=vec.filled<bool>(sm.structs.len, all) enums=vec.filled<bool>(sm.enums.len, all)}
+ if !all:
+  for tid..g.ctys.len: if g.ctys[tid].len != 0: names.mark(sm, tid)
+  for fid..sm.fns.len: if (*live)[fid] && sm.fns[fid].fallible: names.mark(sm, sm.fns[fid].ret)
+ if sm.ifaces.len > 0: w(g, "typedef void (*qqi_slot)(void);\ntypedef struct { void *d; const qqi_slot *v; } qqi_fat;\n")
+ // Slice qualifiers share a C tag per element type. Clear these marks as definitions are emitted.
+ tvis = vec.zeros<byte>(sm.tys.len)
+ has_cl = false
+ for tid..sm.tys.len { if sm.tys[tid].kind == K_CLOSURE { has_cl = true; break } }
+ if has_cl: w(g, "typedef struct { uint64_t code; uint8_t *env; } qqt_clos;\n")
+ for sid..sm.structs.len: if names.records[sid] { w(g, "typedef struct qqs_"); wu(g, sid); w(g, " qqs_"); wu(g, sid); w(g, ";\n") }
+ for eid..sm.enums.len:
+  if names.enums[eid] && sm.enums[eid].is_tagged { w(g, "typedef union qqe_"); wu(g, eid); w(g, " qqe_"); wu(g, eid); w(g, ";\n") }
+ for tid..sm.tys.len:
+  if !names.types[tid]: continue
+  t = sm.tys[tid]
+  if t.kind == K_SLICE && t.a != T_U8 && tvis[t.a] == 0:
+   tvis[t.a] = 1
+   w(g, "typedef struct qqsl_"); wu(g, t.a); w(g, " qqsl_"); wu(g, t.a); w(g, ";\n")
+  elif t.kind == K_ARRAY { w(g, "typedef struct qqa_"); wu(g, tid); w(g, " qqa_"); wu(g, tid); w(g, ";\n") }
+  elif t.kind == K_OPT { w(g, "typedef struct qqo_"); wu(g, tid); w(g, " qqo_"); wu(g, tid); w(g, ";\n") }
+ cgen_extern.declare(g)
+ for tid..sm.tys.len:
+  if !names.types[tid]: continue
+  t = sm.tys[tid]
+  if t.kind == K_FNPTR:
+   w(g, "typedef "); w(g, cgen_extern.ty(g, t.c)); w(g, " (*qqfn_"); wu(g, tid); w(g, ")(")
+   if t.b == 0: w(g, "void")
+   else:
+    for i..t.b { if i > 0: w(g, ", "); w(g, cgen_extern.ty(g, sm.tids[t.a + i])) }
+   w(g, ");\n")
+ for tid..sm.tys.len:
+  if !names.types[tid]: continue
+  t = sm.tys[tid]
+  if t.kind == K_SLICE && tvis[t.a] != 0:
+   tvis[t.a] = 0
+   w(g, "struct qqsl_"); wu(g, t.a); w(g, " { "); w(g, cty(g, t.a)); w(g, " *ptr; uint64_t len; };\n")
+ svis = vec.zeros<byte>(sm.structs.len)
+ evis = vec.zeros<byte>(sm.enums.len)
+ for sid..sm.structs.len: if names.records[sid]: _dfs_struct(g, sid, &svis, &evis, &tvis)
+ for eid..sm.enums.len: if names.enums[eid]: _dfs_enum(g, eid, &svis, &evis, &tvis)
+ for tid..sm.tys.len: if names.types[tid]: _dfs_ty(g, tid, &svis, &evis, &tvis)
+ svis.close(); evis.close(); tvis.close()
+ w(g, "typedef struct { uint32_t e; } qqr_"); wu(g, T_VOID); w(g, ";\n")
+ rvis = vec.zeros<byte>(sm.tys.len)
+ for fi..sm.fns.len:
+  f = sm.fns[fi]
+  if (*live)[fi] && f.fallible && f.ret != T_VOID && f.ret != T_ERR && rvis[f.ret] == 0:
+   rvis[f.ret] = 1
+   w(g, "typedef struct { "); w(g, cty(g, f.ret)); w(g, " v; uint32_t e; } qqr_"); wu(g, f.ret); w(g, ";\n")
+ rvis.close()
+
+_dfs_ty(g *CGen, tid uint, svis, evis, tvis *Vec<byte>):
+ if tid >= g.sm.tys.len: return
+ t = g.sm.tys[tid]
+ if t.kind == K_STRUCT { _dfs_struct(g, t.a, svis, evis, tvis); return }
+ if t.kind == K_ENUM { _dfs_enum(g, t.a, svis, evis, tvis); return }
+ if (t.kind != K_ARRAY && t.kind != K_OPT) || tvis[tid] != 0: return
+ tvis[tid] = 1
+ _dfs_ty(g, t.a, svis, evis, tvis)
+ if t.kind == K_ARRAY:
+  w(g, "struct qqa_"); wu(g, tid); w(g, " { ")
+  // Inference can intern unused arrays before their element types resolve.
+  if t.a in T_VOID,T_ERR: w(g, "uint8_t _e;")
+  else { w(g, cty(g, t.a)); w(g, " d["); wu(g, if t.b == 0: 1 else: t.b); w(g, "];") }
+  w(g, " };\n")
+ else:
+  isz = g.sm.ty_size(t.a); osz = g.sm.ty_size(tid); oal = g.sm.ty_align(tid)
+  w(g, "struct qqo_"); wu(g, tid); w(g, " { _Alignas("); wu(g, oal); w(g, ") ")
+  if t.a != T_VOID && isz > 0 { w(g, cty(g, t.a)); w(g, " v; uint8_t ok;") }
+  else { w(g, "uint8_t ok;") }
+  pad = if osz > isz + 1: osz - isz - 1 else: 0
+  if pad > 0 { w(g, " uint8_t _p["); wu(g, pad); w(g, "];") }
+  w(g, " };\n")
+ tvis[tid] = 2
+
+_dfs_struct(g *CGen, sid uint, svis, evis, tvis *Vec<byte>):
+ if svis[sid] != 0: return
+ svis[sid] = 1
+ si = g.sm.structs[sid]
+ for i..si.f_n: _dfs_ty(g, g.sm.sfields[si.f_s + i].ty, svis, evis, tvis)
+ w(g, if si.is_packed: "struct QQ_PACKED qqs_" else: "struct qqs_")
+ wu(g, sid); w(g, " { ")
+ if si.size == 0:
+  if !si.is_packed && si.align > 1 { w(g, "_Alignas("); wu(g, si.align); w(g, ") ") }
+  w(g, "uint8_t _e;")
+ else:
+  cur = 0; any = false; sal = if si.is_packed || si.align < 1: 1 else: si.align
+  for i..si.f_n:
+   f = g.sm.sfields[si.f_s + i]; fsz = g.sm.ty_size(f.ty)
+   if fsz == 0: continue
+   fal = if si.is_packed: 1 else: g.sm.ty_align(f.ty)
+   if fal < 1: fal = 1
+   if f.off > pool.align_u(cur, fal) { w(g, "uint8_t _p"); wu(g, i); wb(g, '['); wu(g, f.off - cur); w(g, "]; "); cur = f.off }
+   if !any && !si.is_packed && sal > fal { w(g, "_Alignas("); wu(g, sal); w(g, ") ") }
+   w(g, cty(g, f.ty)); w(g, " qqm_"); w(g, f.name); w(g, "; ")
+   cur = f.off + fsz; any = true
+  if !any:
+   if !si.is_packed && sal > 1 { w(g, "_Alignas("); wu(g, sal); w(g, ") ") }
+   w(g, "uint8_t _pe["); wu(g, si.size); w(g, "];")
+  elif pool.align_u(cur, sal) < si.size { w(g, "uint8_t _pe["); wu(g, si.size - cur); w(g, "]; ") }
+ w(g, "};\n")
+ cgen_extern.define(g,sid)
+ svis[sid] = 2
+
+_dfs_enum(g *CGen, eid uint, svis, evis, tvis *Vec<byte>):
+ ei = g.sm.enums[eid]
+ if !ei.is_tagged || evis[eid] != 0: return
+ evis[eid] = 1
+ for i..ei.v_n:
+  v = g.sm.evars[ei.v_s + i]
+  for j..v.f_n: _dfs_ty(g, g.sm.vfields[v.f_s + j].ty, svis, evis, tvis)
+ tsz = ei.tag_size(); tct = cty(g, ei.tag_ty())
+ al = if ei.align < tsz: tsz else: ei.align
+ w(g, "union qqe_"); wu(g, eid); w(g, " { ")
+ if al > 1 { w(g, "_Alignas("); wu(g, al); w(g, ") ") }
+ w(g, "uint8_t _raw["); wu(g, ei.size); w(g, "]; struct { "); w(g, tct); w(g, " tag; }; ")
+ for i..ei.v_n:
+  v = g.sm.evars[ei.v_s + i]
+  has_nz = false
+  for j..v.f_n { if g.sm.ty_size(g.sm.vfields[v.f_s + j].ty) > 0 { has_nz = true; break } }
+  if !has_nz: continue
+  w(g, "struct { "); w(g, tct); w(g, " _t; "); cur = tsz
+  for j..v.f_n:
+   vf = g.sm.vfields[v.f_s + j]; fsz = g.sm.ty_size(vf.ty)
+   if fsz == 0: continue
+   fal = g.sm.ty_align(vf.ty); if fal < 1: fal = 1
+   if vf.off > pool.align_u(cur, fal) { w(g, "uint8_t _p"); wu(g, j); wb(g, '['); wu(g, vf.off - cur); w(g, "]; "); cur = vf.off }
+   w(g, cty(g, vf.ty)); w(g, " f"); wu(g, j); w(g, "; "); cur = vf.off + fsz
+  w(g, "} v"); wu(g, i); w(g, "; ")
+ w(g, "};\n")
+ evis[eid] = 2

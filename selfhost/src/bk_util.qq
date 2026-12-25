@@ -116,24 +116,24 @@ const_u64(sm *Sema, eid uint) OptU:
  OptU{}
 
 idx_const_ok(sm *Sema, ieid, len uint) bool:
- if ieid >= sm.ctx.exprs.len || ieid >= sm.einfo.len: return false
+ if ieid >= sm.ctx.exprs.len || ieid >= sm.einfo.len || sm.einfo[ieid].ty >= sm.tys.len: return false
  ix = sm.ctx.exprs[ieid]
  if ix.kind != EK_INT || ix.ival >= len: return false
  t = sm.tys[sm.einfo[ieid].ty]
  if t.kind != K_INT || t.a == 0: return false
  if t.flag: ix.ival < (1 << (t.a - 1)) elif t.a < 64: ix.ival < (1 << t.a) else: true
 
+pkg seq_check(sm *Sema, kind, base, idx uint) bool:
+ if base >= sm.einfo.len: return false
+ bt = sm.einfo[base].ty; if bt >= sm.tys.len: return false
+ t = sm.tys[bt]
+ sm.vec_buf_elem(bt) != NO || (is_seq_kind(t.kind) && !(kind == EK_INDEX && t.kind == K_ARRAY && idx_const_ok(sm, idx, t.b)))
+
 /// True when sequence bounds in the program may benefit from verifier elision.
 has_seq_idx(sm *Sema) bool uses mem:
  for i..sm.ctx.exprs.len:
   ex = &sm.ctx.exprs[i]
-  exk = ex.kind; exb = ex.b; exa = ex.a
-  if ((exk == EK_INDEX && !ex.flag) || (exk == EK_SLICE && (exb != NO || ex.c != NO))) && exa < sm.einfo.len:
-   bt = sm.einfo[exa].ty
-   if bt < sm.tys.len:
-    bty = sm.tys[bt]
-    if sm.vec_buf_elem(bt) != NO: return true
-    if is_seq_kind(bty.kind) && !(exk == EK_INDEX && bty.kind == K_ARRAY && exb < sm.einfo.len && sm.einfo[exb].ty < sm.tys.len && idx_const_ok(sm, exb, bty.b)): return true
+  if ((ex.kind == EK_INDEX && !ex.flag) || (ex.kind == EK_SLICE && (ex.b != NO || ex.c != NO))) && seq_check(sm, ex.kind, ex.a, ex.b): return true
  false
 
 // Two large counts can sum to the width by wrapping.

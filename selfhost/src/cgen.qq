@@ -6,10 +6,11 @@ struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_l
 struct CGen:
  sm *Sema
  out, eb Buf
- tmp, cur_fn, bi, bi_hi uint
+ tmp, cur_fn uint
  jumps cloop.Targets; frame cframe.Storage
- addressed Vec<bool>
+ usage reach.Usage
  release, unchecked, trace, debug, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, need_capture, need_crc32_str bool
+ need_eq, need_shrs, need_f2i, need_f2u bool
  clean Vec<Cleanup>
  ctys, debug_paths Vec<str>
  callbacks Vec<uint>
@@ -81,66 +82,31 @@ can_inline_c(g *CGen, eid uint) bool:
   return sm.vec_buf_elem(bt) == NO && (tk == K_PTR || (tk == K_ARRAY && !cgen_rt.idx_needs_chk(g, eid, ex))) && can_inline_c(g, ex.a) && can_inline_c(g, ex.b)
  false
 
-has(g *CGen, bid uint) bool: if bid < 64: (g.bi & (1 << bid)) != 0 elif bid < 128: (g.bi_hi & (1 << (bid - 64))) != 0 else: false
+has(g *CGen, bid uint) bool: g.usage.builtins[bid]
 
-_scan_used(g *CGen, is_test bool):
- sm = g.sm; bm = 0; bh = 0; n_ei = sm.einfo.len
- g.addressed.reset_zeros(sm.fns.len)
- trust:
-  ep = sm.einfo.ptr
-  for i..n_ei:
-   if ep[i].rk == RK_BUILTIN:
-    r1 = ep[i].r1
-    if r1 > 0:
-     if r1 < 64: bm |= 1 << r1
-     elif r1 < 128: bh |= 1 << (r1 - 64)
-   elif (ep[i].rk in RK_FNVAL, RK_CLOSURE) && ep[i].r1 < g.addressed.len: g.addressed[ep[i].r1] = true
- g.bi = bm; g.bi_hi = bh
- nd = false; hc = false; ni = false; ns = false
- unchk = g.unchecked
- n_ex = sm.ctx.exprs.len
- for i..n_ex:
-  k = trust { sm.ctx.exprs.ptr[i].kind }
-  if !nd && k == EK_BINARY:
-   ea = trust { sm.ctx.exprs.ptr[i].a }
-   if ea == BO_DIV || ea == BO_REM: nd = true
-  elif !hc && k == EK_CATCH: hc = true
-  elif !hc && k == EK_TRY:
-   arg = trust { sm.ctx.exprs.ptr[i].a }
-   // Global initializers trap on any propagated error, including declared tags.
-   if arg < n_ei && sm.einfo[arg].fallible && (sm.einfo[arg].err_n == 0 || sm.globals.len > 0): hc = true
-  elif !unchk && !ni && k == EK_INDEX && !(trust { sm.ctx.exprs.ptr[i].flag }):
-   ea = trust { sm.ctx.exprs.ptr[i].a }
-   if ea < n_ei:
-    bt = trust { sm.einfo.ptr[ea].ty }
-    if bt < sm.tys.len:
-     bty = sm.tys[bt]; exb = trust { sm.ctx.exprs.ptr[i].b }
-     if sm.vec_buf_elem(bt) != NO || (is_seq_kind(bty.kind) && !(bty.kind == K_ARRAY && cgen_rt.idx_const_ok(sm, exb, bty.b))): ni = true
-  elif !unchk && !ns && k == EK_SLICE:
-   ea = trust { sm.ctx.exprs.ptr[i].a }
-   if ea < n_ei:
-    bt = trust { sm.einfo.ptr[ea].ty }
-    if bt < sm.tys.len && (is_seq_kind(sm.tys[bt].kind) || sm.vec_buf_elem(bt) != NO): ns = true
-  if nd && hc && (unchk || (ni && ns)): break
- hf = is_test; hcon = false
- if !nd || !g.release:
-  trust:
-   sp = sm.ctx.stmts.ptr
-   for i..sm.ctx.stmts.len:
-    k = sp[i].kind
-    if !nd && k == SK_ASSIGN && (sp[i].b == AO_DIV || sp[i].b == AO_REM): nd = true
-    elif !g.release && !hcon && (k == SK_WHILE || k == SK_FOR_RANGE || k == SK_FOR_ITER) && sp[i].f > 0: hcon = true
-    if nd && (g.release || hcon): break
- if !hf || (!(g.release && g.unchecked) && !hcon):
-  trust:
-   fp = sm.fns.ptr
-   for i..sm.fns.len:
-    if fp[i].fallible: hf = true
-    if fp[i].req_n > 0 || fp[i].ens_n > 0: hcon = true
-    if hf && ((g.release && g.unchecked) || hcon): break
+pkg division(g *CGen, signed bool, op uint) str:
+ g.need_div = true
+ if signed: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
+
+pkg string_eq(g *CGen, delayed bool) uses alloc mem:
+ g.need_eq = true
+ if delayed: ew(g, "qq_str_eq(") else: w(g, "qq_str_eq(")
+
+pkg shift_right(g *CGen, delayed bool) uses alloc mem:
+ g.need_shrs = true
+ if delayed: ew(g, ")qq_shrs((int64_t)(") else: w(g, ")qq_shrs((int64_t)(")
+
+pkg from_float(g *CGen, signed bool) uses alloc mem:
+ if signed { g.need_f2i = true; ew(g, "qq_f2i((double)(") }
+ else { g.need_f2u = true; ew(g, "qq_f2u((double)(") }
+
+_runtime_needs(g *CGen, is_test bool):
+ u = &g.usage
+ hc = u.catches; hf = is_test || u.fallible
+ hcon = u.contract || (!g.release && u.invariant)
  nc = g.need_capture || has(g, BI_PATH_STAT) || has(g, BI_OPEN_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_RUN_PROC) || has(g, BI_GETENV) || has(g, BI_PATH_KIND) || has(g, BI_READ_DIR) || has(g, BI_RENAME) || has(g, BI_REMOVE_DIR) || has(g, BI_REALPATH) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
- nt = nd || ni || ns || hc || (!(g.release && g.unchecked) && hcon) || nc || has(g, BI_ALLOC) || has(g, BI_REALLOC) || has(g, BI_ASSERT) || has(g, BI_TRAP) || has(g, BI_MU_NEW) || has(g, BI_CV_NEW) || has(g, BI_CV_WAIT_TIMEOUT) || has(g, BI_HASH_SEED)
- g.need_div = nd; g.need_idx = ni; g.need_slice = ns; g.need_cstr = nc; g.need_trap = nt || g.trace
+ nt = g.need_div || g.need_idx || g.need_slice || hc || (!(g.release && g.unchecked) && hcon) || nc || has(g, BI_ALLOC) || has(g, BI_REALLOC) || has(g, BI_ASSERT) || has(g, BI_TRAP) || has(g, BI_MU_NEW) || has(g, BI_CV_NEW) || has(g, BI_CV_WAIT_TIMEOUT) || has(g, BI_HASH_SEED)
+ g.need_cstr = nc; g.need_trap = nt || g.trace
  g.need_stdio = nt || hf || g.trace || has(g, BI_PUTS) || has(g, BI_EPUTS)
 
 emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trace bool = false, debug bool = false) str uses alloc mem:
@@ -151,22 +117,42 @@ pkg emit_with_abi(sm *Sema, abi Vec<str>, entry uint, release, is_test, unchecke
  if cap < 8192: cap = 8192
  ctys = vec.filled<str>(sm.tys.len, "")
  callbacks = vec.new<uint>()
- r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none)
- g = CGen{sm=sm =abi out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug need_capture=cgen_proc.has_capture_proc(sm, &r) need_crc32_str=cgen_isa.has_crc32_str(sm, &r) clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
- if debug: g.debug_paths = cgen_rt.debug_paths(sm.ctx)
- _scan_used(&g, is_test)
- if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
- elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
- cgen_rt.emit_preamble(&g, is_test, library != none)
- if declarations = library: w(&g, declarations)
- cgen_rt.emit_types(&g)
- _emit_runtime(&g, library != none); cgen_extern.signatures(&g)
+ usage = reach.Usage{addressed=vec.zeros<bool>(sm.fns.len)}
+ r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none, usage=&usage)
+ g = CGen{=sm =abi =usage out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO
+  =release =unchecked =trace =debug need_capture=cgen_proc.has_capture_proc(sm, &r)
+  clean=vec.new<Cleanup>() =ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new()
+  const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ // The hardware fold uses all three scalar operations to finish the tail.
+ if has(&g, BI_CRC32_U8) && has(&g, BI_CRC32_U32) && has(&g, BI_CRC32_U64):
+  g.need_crc32_str = cgen_isa.has_crc32_str(sm, &r)
+ if debug:
+  // Debug frames precede the operations that can trap.
+  g.debug_paths = cgen_rt.debug_paths(sm.ctx)
+  g.need_div = g.usage.divide; g.need_idx = !unchecked && g.usage.index; g.need_slice = !unchecked && g.usage.slice
+  _runtime_needs(&g, is_test)
+ if !g.unchecked && (g.usage.index || g.usage.slice || g.usage.contract): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
+ elif !g.unchecked && g.usage.divide: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
+ // Lowering fills the type-name cache and records the checks left after proof and folding.
+ cgen_extern.signatures(&g)
  _emit_globals(&g, &r); _emit_fn_decls(&g, &r)
  cgen_extern.thunks(&g, &r)
  _emit_iimpls(&g, &r); _emit_fn_defs(&g, &r)
  cframe.emit_init(&g, &r)
  if library == none: cframe.emit_main(&g, entry, is_test)
- sm.ctx.sp.adopt_buf(&g.out)
+ body = g.out.take()
+ g.out = g.eb.take()
+ g.out.clear()
+ if !debug: _runtime_needs(&g, is_test)
+ cgen_rt.emit_preamble(&g, is_test, library != none)
+ if declarations = library: w(&g, declarations)
+ cgen_types.emit(&g, &r.fn_live, library != none)
+ _emit_runtime(&g, library != none)
+ n = g.out.len; size = body.len
+ body.reserve(n); body.len += n
+ bytes.copy_within(body[..], n, 0, size)
+ _ = bytes.copy_slice(body[..n], g.out[..])
+ sm.ctx.sp.adopt_buf(&body)
 
 _bf_grow(b *Buf, need uint) uses alloc mem:
  nc = if b.cap == 0: 64 else: b.cap * 2; while nc < need: nc *= 2
@@ -338,12 +324,12 @@ _emit_runtime(g *CGen, library bool):
  if g.callbacks.len != 0:
   w(g, "#define QQ_DISPATCH(target,fp,...) (((fp)!=(target))?(fp)(__VA_ARGS__):(target)(__VA_ARGS__))\n")
  cgen_trap.emit(g)
- w(g, "static inline int64_t qq_shrs(int64_t a,uint64_t b){uint32_t k=(uint32_t)(b&63);return a>=0?(a>>k):~((~a)>>k);}\n")
- w(g, "static inline int64_t qq_f2i(double d){if(d!=d)return 0;if(d>=0x1p63)return INT64_MAX;if(d<=-0x1p63)return INT64_MIN;return(int64_t)d;}\n")
- w(g, "static inline uint64_t qq_f2u(double d){if(d!=d||d<=0.0)return 0;if(d>=0x1p64)return UINT64_MAX;return(uint64_t)d;}\n")
+ if g.need_shrs: w(g, "static inline int64_t qq_shrs(int64_t a,uint64_t b){uint32_t k=(uint32_t)(b&63);return a>=0?(a>>k):~((~a)>>k);}\n")
+ if g.need_f2i: w(g, "static inline int64_t qq_f2i(double d){if(d!=d)return 0;if(d>=0x1p63)return INT64_MAX;if(d<=-0x1p63)return INT64_MIN;return(int64_t)d;}\n")
+ if g.need_f2u: w(g, "static inline uint64_t qq_f2u(double d){if(d!=d||d<=0.0)return 0;if(d>=0x1p64)return UINT64_MAX;return(uint64_t)d;}\n")
  if has(g, BI_PRINT_F): w(g, "static inline void qq_rt_print_f(double v){if(v!=v)printf(\"nan\\n\");else printf(\"%.15g\\n\",v);}\n")
- w(g, "static inline uint64_t qq_align_up(uint64_t x,uint64_t a){return a<=1?x:(x+(a-1))&~(a-1);}\n")
- w(g, "static inline bool qq_str_eq(qqt_str a,qqt_str b){uint64_t n=a.len;if(n!=b.len)return false;if(!n||a.ptr==b.ptr)return true;const uint8_t*x=a.ptr,*y=b.ptr;uint64_t i=0;if(n>=8){uint64_t u,v;memcpy(&u,x,8);memcpy(&v,y,8);if(u!=v)return false;memcpy(&u,x+n-8,8);memcpy(&v,y+n-8,8);if(u!=v)return false;i=8;while(n-i>8){memcpy(&u,x+i,8);memcpy(&v,y+i,8);if(u!=v)return false;i+=8;}return true;}if(n>=4){uint32_t u,v;memcpy(&u,x,4);memcpy(&v,y,4);if(u!=v)return false;memcpy(&u,x+n-4,4);memcpy(&v,y+n-4,4);return u==v;}if(n>=2){uint16_t u,v;memcpy(&u,x,2);memcpy(&v,y,2);if(u!=v)return false;memcpy(&u,x+n-2,2);memcpy(&v,y+n-2,2);return u==v;}return x[0]==y[0];}\n")
+ if has(g, BI_ALIGN_UP): w(g, "static inline uint64_t qq_align_up(uint64_t x,uint64_t a){return a<=1?x:(x+(a-1))&~(a-1);}\n")
+ if g.need_eq: w(g, "static inline bool qq_str_eq(qqt_str a,qqt_str b){uint64_t n=a.len;if(n!=b.len)return false;if(!n||a.ptr==b.ptr)return true;const uint8_t*x=a.ptr,*y=b.ptr;uint64_t i=0;if(n>=8){uint64_t u,v;memcpy(&u,x,8);memcpy(&v,y,8);if(u!=v)return false;memcpy(&u,x+n-8,8);memcpy(&v,y+n-8,8);if(u!=v)return false;i=8;while(n-i>8){memcpy(&u,x+i,8);memcpy(&v,y+i,8);if(u!=v)return false;i+=8;}return true;}if(n>=4){uint32_t u,v;memcpy(&u,x,4);memcpy(&v,y,4);if(u!=v)return false;memcpy(&u,x+n-4,4);memcpy(&v,y+n-4,4);return u==v;}if(n>=2){uint16_t u,v;memcpy(&u,x,2);memcpy(&v,y,2);if(u!=v)return false;memcpy(&u,x+n-2,2);memcpy(&v,y+n-2,2);return u==v;}return x[0]==y[0];}\n")
  if has(g, BI_ALLOC): w(g, "static inline QQ_MALLOC uint8_t *qq_alloc(uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *p=(uint8_t*)malloc((size_t)(n?n:1));if(QQ_UNLIKELY(!p))qq_trap(0x12);return p;}\n")
  if has(g, BI_REALLOC): w(g, "static inline uint8_t *qq_realloc(uint8_t *p,uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *q=(uint8_t*)realloc(p,(size_t)(n?n:1));if(QQ_UNLIKELY(!q))qq_trap(0x12);return q;}\n")
  if g.need_cstr: w(g, "static char *qq_cstr(qqt_str s){if(QQ_UNLIKELY(s.len==UINT64_MAX))qq_trap(0x12);char *r=(char*)malloc((size_t)s.len+1);if(QQ_UNLIKELY(!r))qq_trap(0x12);if(s.len)memcpy(r,s.ptr,(size_t)s.len);r[s.len]=0;return r;}\n")
@@ -419,7 +405,7 @@ _inline_wrapper(g *CGen, f FnInfo) bool:
 
 _emit_fn_sig(g *CGen, fid uint):
  f = g.sm.fns[fid]
- w(g, if g.addressed[fid]: c_link.SINGLE_FN elif _inline_wrapper(g,f): "static inline " else: "static "); w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
+ w(g, if g.usage.addressed[fid]: c_link.SINGLE_FN elif _inline_wrapper(g,f): "static inline " else: "static "); w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
  any = false
  if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); if fid < g.const_self.len && g.const_self[fid]: w(g, "const "); w(g, rts); w(g, " *qqv_self"); any = true }
  for i..f.par_n { if any: w(g, ", "); w(g, cty(g, g.sm.fparams[f.par_s + i].ty)); wb(g, ' '); w_lv(g, i); any = true }

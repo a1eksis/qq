@@ -339,10 +339,10 @@ fn emit_crc32_helper(s: &mut String, u: &Used) {
     use std::fmt::Write;
     let (u8_, u32_, u64_) = (u.has(Crc32U8), u.has(Crc32U32), u.has(Crc32U64));
     let rows = if u64_ { 8 } else if u32_ { 4 } else { 1 };
-    s.push_str("#if defined(__ARM_FEATURE_CRC32)\n");
-    if u8_ { s.push_str("static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return (uint64_t)__builtin_arm_crc32b((uint32_t)c,(uint8_t)b);}\n"); }
-    if u32_ { s.push_str("static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32w((uint32_t)c,(uint32_t)v);}\n"); }
-    if u64_ { s.push_str("static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32d((uint32_t)c,v);}\n"); }
+    s.push_str("#if defined(__ARM_FEATURE_CRC32)\n#include <arm_acle.h>\n");
+    if u8_ { s.push_str("static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return (uint64_t)__crc32b((uint32_t)c,(uint8_t)b);}\n"); }
+    if u32_ { s.push_str("static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return (uint64_t)__crc32w((uint32_t)c,(uint32_t)v);}\n"); }
+    if u64_ { s.push_str("static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return (uint64_t)__crc32d((uint32_t)c,v);}\n"); }
     let _ = writeln!(s, "#else\nstatic const uint32_t _qq_ct[{rows}][256]={{");
     let mut t0 = [0u32; 256];
     for (i, slot) in t0.iter_mut().enumerate() {
@@ -445,22 +445,11 @@ fn emit_sha256_helper(s: &mut String) {
          if(a>=7){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(1),\"c\"(0));\
          if((c&0x00080200U)==0x00080200U){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(7),\"c\"(0));if(b&0x20000000U)ok=2;}}\
          __atomic_store_n(&_qq_shani_st,ok,__ATOMIC_RELAXED);return ok;}\n\
-         __attribute__((target(\"sha,sse4.1,ssse3\"))) static void _qq_sha256_ni(void *sp,const void *bp){\
-         const __m128i shuf=_mm_set_epi64x(0x0c0d0e0f08090a0bULL,0x0405060700010203ULL);\
-         __m128i t0=_mm_loadu_si128((const __m128i*)sp),t1=_mm_loadu_si128((const __m128i*)((const uint8_t*)sp+16));\
-         __m128i tmp=_mm_shuffle_epi32(t0,0xB1),s1=_mm_shuffle_epi32(t1,0x1B),s0=_mm_alignr_epi8(tmp,s1,8);s1=_mm_blend_epi16(s1,tmp,0xF0);\
-         __m128i a0=s0,a1=s1;const uint8_t *b=(const uint8_t*)bp;\
-         __m128i m0=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b),shuf),m1=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+16)),shuf),\
-         m2=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+32)),shuf),m3=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+48)),shuf),msg;\n\
-         #define Q_SN(M0,M1,M2,M3,K,U) do{msg=_mm_add_epi32(M0,_mm_loadu_si128((const __m128i*)(_qq_sk+(K))));s1=_mm_sha256rnds2_epu32(s1,s0,msg);if(U){tmp=_mm_alignr_epi8(M3,M2,4);M0=_mm_sha256msg1_epu32(M0,M1);}msg=_mm_shuffle_epi32(msg,0x0E);s0=_mm_sha256rnds2_epu32(s0,s1,msg);if(U){M0=_mm_add_epi32(M0,tmp);M0=_mm_sha256msg2_epu32(M0,M3);}}while(0)\n\
-         Q_SN(m0,m1,m2,m3,0,1);Q_SN(m1,m2,m3,m0,4,1);Q_SN(m2,m3,m0,m1,8,1);Q_SN(m3,m0,m1,m2,12,1);\
-         Q_SN(m0,m1,m2,m3,16,1);Q_SN(m1,m2,m3,m0,20,1);Q_SN(m2,m3,m0,m1,24,1);Q_SN(m3,m0,m1,m2,28,1);\
-         Q_SN(m0,m1,m2,m3,32,1);Q_SN(m1,m2,m3,m0,36,1);Q_SN(m2,m3,m0,m1,40,1);Q_SN(m3,m0,m1,m2,44,1);\
-         Q_SN(m0,m1,m2,m3,48,0);Q_SN(m1,m2,m3,m0,52,0);Q_SN(m2,m3,m0,m1,56,0);Q_SN(m3,m0,m1,m2,60,0);\n\
-         #undef Q_SN\n\
-         s0=_mm_add_epi32(s0,a0);s1=_mm_add_epi32(s1,a1);tmp=_mm_shuffle_epi32(s0,0x1B);s1=_mm_shuffle_epi32(s1,0xB1);\
-         _mm_storeu_si128((__m128i*)sp,_mm_blend_epi16(tmp,s1,0xF0));_mm_storeu_si128((__m128i*)((uint8_t*)sp+16),_mm_alignr_epi8(s1,tmp,8));}\n\
-         static inline void qq_sha256_block(uint64_t sp,uint64_t bp){int s=__atomic_load_n(&_qq_shani_st,__ATOMIC_RELAXED);if(QQ_UNLIKELY(!s))s=_qq_shani_probe();if(QQ_UNLIKELY(s!=2))_qq_sha256_sw((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);else _qq_sha256_ni((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);}\n\
+         __attribute__((target(\"sha,sse4.1,ssse3\"))) static void _qq_sha256_ni(void *sp,const void *bp){",
+    );
+    s.push_str(super::embedded_runtime(include_str!("../../../selfhost/src/cgen_sha256.qq")));
+    s.push_str(
+        "static inline void qq_sha256_block(uint64_t sp,uint64_t bp){int s=__atomic_load_n(&_qq_shani_st,__ATOMIC_RELAXED);if(QQ_UNLIKELY(!s))s=_qq_shani_probe();if(QQ_UNLIKELY(s!=2))_qq_sha256_sw((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);else _qq_sha256_ni((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);}\n\
          #else\n\
          static inline void qq_sha256_block(uint64_t sp,uint64_t bp){_qq_sha256_sw((void*)(uintptr_t)sp,(const void*)(uintptr_t)bp);}\n\
          #endif\n\

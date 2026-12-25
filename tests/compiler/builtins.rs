@@ -233,13 +233,13 @@ main() uint uses mem:
     let entry = prog.main_fn.expect("main");
     run_all_backends("sha256_block", &prog, 0, None);
 
-    // C11 emits <arm_neon.h> / <immintrin.h> guarded by target ISA (and NOT when unused).
+    // Keep x86 dispatch headerless. Only the ARM SHA-2 path needs NEON declarations.
     let c_src = c11::emit_c(&prog, Some(entry), true);
     assert!(c_src.contains("#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>"));
-    assert!(c_src.contains("#include <immintrin.h>"));
+    assert!(c_src.contains("__builtin_ia32_sha256rnds2") && !c_src.contains("immintrin.h"));
     let (_, _, plain) = compile_src("main() uint: 7\n").unwrap();
     let plain_c = c11::emit_c(&plain, plain.main_fn, true);
-    assert!(!plain_c.contains("arm_neon.h") && !plain_c.contains("immintrin.h"));
+    assert!(!plain_c.contains("arm_neon.h") && !plain_c.contains("__builtin_ia32_sha256"));
 
     // Also verify C11 scalar fallback explicitly on both ARM64 and x86-64.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -311,7 +311,8 @@ main() uint:
     run_all_backends("bytes_crc32_pclmul", &prog, 0, None);
 
     let c_src = c11::emit_c(&prog, Some(entry), true);
-    assert!(c_src.contains("QQ_X64_PCLMUL") && c_src.contains("_qq_crc32_pclmul") && c_src.contains("#include <immintrin.h>"));
+    assert!(c_src.contains("QQ_X64_PCLMUL") && c_src.contains("_qq_crc32_pclmul"));
+    assert!(!c_src.contains("#include <immintrin.h>"), "CRC alone must not pull in every x86 extension");
 
     #[cfg(target_arch = "x86_64")]
     {

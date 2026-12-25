@@ -24,6 +24,12 @@ use crate::types::FnId;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+// Stage 0 and Selfhost share the C bodies, including the runtime guards.
+fn embedded_runtime(source: &str) -> &str {
+    let (_, raw) = source.split_once("r\"").expect("C11 preamble");
+    raw.trim_end().strip_suffix("\")").expect("C11 terminator")
+}
+
 #[derive(Default)]
 pub(crate) struct Used {
     pub(crate) rt: BTreeSet<RuntimeFn>,
@@ -188,7 +194,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     ]) || (driver != Driver::Library && u.has(PollFds));
     let posix = [
         (u.has_capture || u.any(&[OpenFd, ReadDir, FsAt, ChmodExec, FdSetNonblock, TcpListen, TcpAccept, TcpConnect]), "#include <fcntl.h>\n"),
-        (u.has_capture || u.any(&[ReadDir, FsAt, WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, ChmodExec, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
+        (u.has_capture || u.any(&[ReadDir, FsAt, WriteFd, ReadFd, TruncateFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, ChmodExec, GetPid, CpuCount, TcpListen, TcpAccept, TcpConnect]), "#include <unistd.h>\n"),
         ((driver != Driver::Library && u.has(WriteFd)) || u.any(&[FsAt, Mkdir, ChmodExec, PathKind, FileSize, Stat]), "#include <sys/stat.h>\n"),
         (u.any(&[PreadFd, PwriteFd]), "#include <limits.h>\n"),
         (u.any(&[FileSync, TruncateFd]), "#ifdef _WIN32\n#include <io.h>\n#endif\n"),
@@ -204,15 +210,15 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         (u.has(TcpConnect), "#include <netdb.h>\n"),
         (u.has_capture || u.any(&[TcpConnect, PollFds]), "#include <poll.h>\n"),
         (u.has(WriteFd) && !u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#if !defined(__APPLE__) && !defined(_WIN32)\n#include <sys/socket.h>\n#endif\n"),
-        (u.any(&[SysRandom, HashSeed]), "#ifndef _WIN32\n#include <sys/random.h>\n#endif\n"),
-        (u.has(Sha256Block), "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n"),
-        (u.has_crc32_str, "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n"),
-        (u.has(Sha256Block) || u.has_crc32_str, "#if defined(QQ_X64_SHANI) || defined(QQ_X64_PCLMUL)\n#include <immintrin.h>\n#endif\n"),
+        (u.any(&[SysRandom, HashSeed]), "#if defined(__APPLE__)\n#include <sys/random.h>\n#elif !defined(_WIN32)\n#include <unistd.h>\n#endif\n"),
         (signals, "#include <signal.h>\n#include <stdatomic.h>\n"),
     ];
     let need_posix = posix.iter().any(|&(c, _)| c);
+    if need_posix || u.has_crc32_str || u.has(Sha256Block) {
+        s.push_str("#if !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)\n#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _GNU_SOURCE\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    }
     if need_posix {
-        s.push_str("#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _GNU_SOURCE\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n");
+        s.push_str("#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n");
         for (cond, hdr) in posix {
             if cond { s.push_str(hdr); }
         }
@@ -247,6 +253,12 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         s.push_str("#else\n#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n#endif\n");
     }
 
+    if u.has(Sha256Block) {
+        s.push_str("#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n");
+    }
+    if u.has_crc32_str {
+        s.push_str("#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n");
+    }
     if u.has_capture || u.has(RunProc) {
         // Split builds share the preamble. Only the first unit contains main.
         s.push_str("#include <signal.h>\n#ifdef SIGPIPE\nstatic inline void qq_pipe(int sig) { (void)sig; }\n#endif\n");

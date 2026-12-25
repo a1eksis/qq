@@ -1,6 +1,6 @@
 /// On-demand C11 ISA helpers: CRC-32 (ARM64 HW / x86-64 PCLMULQDQ / slicing-by-8), bitops, `umulh`, `sys_random`, SHA-256.
 
-import ast.*; import cgen.*; import tys.*
+import ast.*; import cgen.*; import cgen_crc32; import cgen_sha256; import tys.*
 
 is_std_bytes_crc32_str(sm const *Sema, f const *FnInfo) bool:
  if f.name != "_crc32_str" || f.recv != NO || f.par_n != 2 || f.fallible || f.ret != T_U64 || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len: return false
@@ -13,7 +13,7 @@ has_crc32_str(sm const *Sema, r const *reach.Reach) bool:
  false
 
 emit_crc32_pclmul_guard(g *CGen) uses alloc mem:
- w(g, "#ifdef QQ_X64_PCLMUL\nif(qqv_1.len>=64ULL){int _cs=__atomic_load_n(&_qq_pclmul_st,__ATOMIC_RELAXED);if(QQ_UNLIKELY(!_cs))_cs=_qq_pclmul_probe();if(_cs==2)return _qq_crc32_pclmul((uint32_t)qqv_0,qqv_1.ptr,qqv_1.len);}\n#endif\n")
+ w(g, "#ifdef QQ_X64_PCLMUL\nif(qqv_1.len>=64ULL&&_qq_pclmul_ok())return _qq_crc32_pclmul((uint32_t)qqv_0,qqv_1.ptr,qqv_1.len);\n#endif\n")
 
 emit_isa_helpers(g *CGen) uses alloc mem:
  if has(g, BI_CRC32_U8) || has(g, BI_CRC32_U32) || has(g, BI_CRC32_U64): _emit_crc32(g)
@@ -44,10 +44,10 @@ _emit_hash_seed(g *CGen) uses alloc mem:
 _emit_crc32(g *CGen) uses alloc mem:
  u8 = has(g, BI_CRC32_U8); u32 = has(g, BI_CRC32_U32); u64 = has(g, BI_CRC32_U64)
  rows = if u64: 8 elif u32: 4 else: 1
- w(g, "#if defined(__ARM_FEATURE_CRC32)\n")
- if u8: w(g, "static inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return __builtin_arm_crc32b(c,b);}\n")
- if u32: w(g, "static inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){return __builtin_arm_crc32w(c,v);}\n")
- if u64: w(g, "static inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){return __builtin_arm_crc32d(c,v);}\n")
+ w(g, "#if defined(__ARM_FEATURE_CRC32)\n#include <arm_acle.h>\n")
+ if u8: w(g, "static inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return __crc32b(c,b);}\n")
+ if u32: w(g, "static inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){return __crc32w(c,v);}\n")
+ if u64: w(g, "static inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){return __crc32d(c,v);}\n")
  w(g, "#else\nstatic const uint32_t _qq_ct["); wu(g, rows); w(g, "][256]={\n")
  t0 word[256]; prev word[256]
  for i..256:
@@ -70,29 +70,11 @@ _emit_crc32(g *CGen) uses alloc mem:
  w(g, "#endif\n")
 
 _emit_crc32_pclmul(g *CGen) uses alloc mem:
- w(g, "#ifdef QQ_X64_PCLMUL\nstatic int _qq_pclmul_st=0;\n")
+ w(g, "#ifdef QQ_X64_PCLMUL\n#if defined(__PCLMUL__) && defined(__SSE4_1__)\n#define _qq_pclmul_ok() 1\n#else\nstatic int _qq_pclmul_st=0;\n")
  w(g, "QQ_COLD static int _qq_pclmul_probe(void){uint32_t a,b,c,d;int ok=1;__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(0),\"c\"(0));if(a>=1){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(1),\"c\"(0));if((c&0x00080002U)==0x00080002U)ok=2;}__atomic_store_n(&_qq_pclmul_st,ok,__ATOMIC_RELAXED);return ok;}\n")
+ w(g, "static inline int _qq_pclmul_ok(void){int s=__atomic_load_n(&_qq_pclmul_st,__ATOMIC_RELAXED);if(QQ_UNLIKELY(!s))s=_qq_pclmul_probe();return s==2;}\n#endif\n")
  w(g, "__attribute__((target(\"pclmul,sse4.1\"))) static uint64_t _qq_crc32_pclmul(uint32_t crc,const uint8_t *p,uint64_t len){")
- w(g, "const __m128i k12=_mm_set_epi64x(0x1c6e41596LL,0x154442bd4LL),k34=_mm_set_epi64x(0x0ccaa009eLL,0x1751997d0LL),k5=_mm_set_epi64x(0,0x163cd6124LL),m32=_mm_set_epi64x(0,0xffffffffLL),mup=_mm_set_epi64x(0x1db710641LL,0x1f7011641LL);")
- w(g, "__m128i x0=_mm_xor_si128(_mm_loadu_si128((const __m128i*)p),_mm_cvtsi32_si128((int)~crc)),x1=_mm_loadu_si128((const __m128i*)(p+16)),x2=_mm_loadu_si128((const __m128i*)(p+32)),x3=_mm_loadu_si128((const __m128i*)(p+48));")
- w(g, "p+=64;len-=64;while(len>=64){")
- w(g, "x0=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0,k12,0x00),_mm_clmulepi64_si128(x0,k12,0x11)),_mm_loadu_si128((const __m128i*)p));")
- w(g, "x1=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1,k12,0x00),_mm_clmulepi64_si128(x1,k12,0x11)),_mm_loadu_si128((const __m128i*)(p+16)));")
- w(g, "x2=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x2,k12,0x00),_mm_clmulepi64_si128(x2,k12,0x11)),_mm_loadu_si128((const __m128i*)(p+32)));")
- w(g, "x3=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x3,k12,0x00),_mm_clmulepi64_si128(x3,k12,0x11)),_mm_loadu_si128((const __m128i*)(p+48)));")
- w(g, "p+=64;len-=64;}")
- w(g, "x1=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0,k34,0x00),_mm_clmulepi64_si128(x0,k34,0x11)),x1);")
- w(g, "x2=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1,k34,0x00),_mm_clmulepi64_si128(x1,k34,0x11)),x2);")
- w(g, "x0=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x2,k34,0x00),_mm_clmulepi64_si128(x2,k34,0x11)),x3);")
- w(g, "while(len>=16){x0=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0,k34,0x00),_mm_clmulepi64_si128(x0,k34,0x11)),_mm_loadu_si128((const __m128i*)p));p+=16;len-=16;}")
- w(g, "x0=_mm_xor_si128(_mm_clmulepi64_si128(x0,k34,0x10),_mm_srli_si128(x0,8));")
- w(g, "x0=_mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x0,m32),k5,0x00),_mm_srli_si128(x0,4));")
- w(g, "__m128i t=_mm_clmulepi64_si128(_mm_and_si128(x0,m32),mup,0x00);t=_mm_clmulepi64_si128(_mm_and_si128(t,m32),mup,0x10);")
- w(g, "uint32_t c=(uint32_t)_mm_extract_epi32(_mm_xor_si128(x0,t),1);")
- w(g, "if(len>=8){uint64_t v;memcpy(&v,p,8);c=qq_crc32_u64(c,v);p+=8;len-=8;}")
- w(g, "if(len>=4){uint32_t v;memcpy(&v,p,4);c=qq_crc32_u32(c,v);p+=4;len-=4;}")
- w(g, "while(len--){c=qq_crc32_u8(c,*p++);}")
- w(g, "return (uint64_t)(c^0xffffffffU);}\n#endif\n")
+ cgen_crc32.emit_body(g)
 
 _emit_sha256(g *CGen) uses alloc mem:
  w(g, "static const uint32_t _qq_sk[64]={")
@@ -124,17 +106,6 @@ _emit_sha256(g *CGen) uses alloc mem:
  w(g, "static int _qq_shani_st=0;\n")
  w(g, "QQ_COLD static int _qq_shani_probe(void){uint32_t a,b,c,d;int ok=1;__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(0),\"c\"(0));if(a>=7){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(1),\"c\"(0));if((c&0x00080200U)==0x00080200U){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(7),\"c\"(0));if(b&0x20000000U)ok=2;}}__atomic_store_n(&_qq_shani_st,ok,__ATOMIC_RELAXED);return ok;}\n")
  w(g, "__attribute__((target(\"sha,sse4.1,ssse3\"))) static void _qq_sha256_ni(void *sp,const void *bp){")
- w(g, "const __m128i shuf=_mm_set_epi64x(0x0c0d0e0f08090a0bULL,0x0405060700010203ULL);")
- w(g, "__m128i t0=_mm_loadu_si128((const __m128i*)sp),t1=_mm_loadu_si128((const __m128i*)((const uint8_t*)sp+16));")
- w(g, "__m128i tmp=_mm_shuffle_epi32(t0,0xB1),s1=_mm_shuffle_epi32(t1,0x1B),s0=_mm_alignr_epi8(tmp,s1,8);s1=_mm_blend_epi16(s1,tmp,0xF0);")
- w(g, "__m128i a0=s0,a1=s1;const uint8_t *b=(const uint8_t*)bp;")
- w(g, "__m128i m0=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b),shuf),m1=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+16)),shuf),m2=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+32)),shuf),m3=_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(b+48)),shuf),msg;\n")
- w(g, "#define Q_SN(M0,M1,M2,M3,K,U) do{msg=_mm_add_epi32(M0,_mm_loadu_si128((const __m128i*)(_qq_sk+(K))));s1=_mm_sha256rnds2_epu32(s1,s0,msg);if(U){tmp=_mm_alignr_epi8(M3,M2,4);M0=_mm_sha256msg1_epu32(M0,M1);}msg=_mm_shuffle_epi32(msg,0x0E);s0=_mm_sha256rnds2_epu32(s0,s1,msg);if(U){M0=_mm_add_epi32(M0,tmp);M0=_mm_sha256msg2_epu32(M0,M3);}}while(0)\n")
- w(g, "Q_SN(m0,m1,m2,m3,0,1);Q_SN(m1,m2,m3,m0,4,1);Q_SN(m2,m3,m0,m1,8,1);Q_SN(m3,m0,m1,m2,12,1);")
- w(g, "Q_SN(m0,m1,m2,m3,16,1);Q_SN(m1,m2,m3,m0,20,1);Q_SN(m2,m3,m0,m1,24,1);Q_SN(m3,m0,m1,m2,28,1);")
- w(g, "Q_SN(m0,m1,m2,m3,32,1);Q_SN(m1,m2,m3,m0,36,1);Q_SN(m2,m3,m0,m1,40,1);Q_SN(m3,m0,m1,m2,44,1);")
- w(g, "Q_SN(m0,m1,m2,m3,48,0);Q_SN(m1,m2,m3,m0,52,0);Q_SN(m2,m3,m0,m1,56,0);Q_SN(m3,m0,m1,m2,60,0);\n#undef Q_SN\n")
- w(g, "s0=_mm_add_epi32(s0,a0);s1=_mm_add_epi32(s1,a1);tmp=_mm_shuffle_epi32(s0,0x1B);s1=_mm_shuffle_epi32(s1,0xB1);")
- w(g, "_mm_storeu_si128((__m128i*)sp,_mm_blend_epi16(tmp,s1,0xF0));_mm_storeu_si128((__m128i*)((uint8_t*)sp+16),_mm_alignr_epi8(s1,tmp,8));}\n")
+ cgen_sha256.emit_body(g)
  w(g, "static inline void qq_sha256_block(void *sp,const void *bp){int s=__atomic_load_n(&_qq_shani_st,__ATOMIC_RELAXED);if(QQ_UNLIKELY(!s))s=_qq_shani_probe();if(QQ_UNLIKELY(s!=2))_qq_sha256_sw(sp,bp);else _qq_sha256_ni(sp,bp);}\n")
  w(g, "#else\nstatic inline void qq_sha256_block(void *sp,const void *bp){_qq_sha256_sw(sp,bp);}\n#endif\n#endif\n")

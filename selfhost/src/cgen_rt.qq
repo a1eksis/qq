@@ -3,22 +3,25 @@
 import ast.*; import cgen.*; import cgen_signal; import cval.*; import tys.*
 emit_preamble(g *CGen, is_test, library bool) uses alloc mem:
  n_ndb = has(g, BI_TCP_CONN)
- n_signal = !library && cgen_signal.has_install(g)
- n_poll = g.need_capture || has(g, BI_POLL) || n_ndb
+ n_signal = !library && has(g, BI_SIGNAL_INSTALL)
+ n_wake = n_signal && has(g, BI_TCP_ACCEPT)
+ n_poll = g.need_capture || has(g, BI_POLL) || n_ndb || n_wake
  n_fcntl = g.need_capture || n_ndb || has(g, BI_OPEN_FD) || has(g, BI_CHMOD_EXEC) || has(g, BI_FD_NB) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_ACCEPT) || has(g, BI_FS_AT)
  n_pos = has(g, BI_FILE_SYNC) || has(g, BI_TRUNCATE_FD) || has(g, BI_PREAD_FD) || has(g, BI_PWRITE_FD)
- n_uni = g.need_capture || n_pos || has(g, BI_FS_AT) || has(g, BI_SEEK_FD) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_CLOSE_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_REMOVE_DIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_GETPID) || has(g, BI_CPU_COUNT) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
+ n_uni = g.need_capture || n_pos || has(g, BI_FS_AT) || has(g, BI_SEEK_FD) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_CLOSE_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_REMOVE_DIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_GETPID) || has(g, BI_CPU_COUNT) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN)
  n_stat = (!library && has(g, BI_WRITE_FD)) || has(g, BI_FS_AT) || has(g, BI_FILE_STAT) || has(g, BI_PATH_STAT) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_PATH_KIND) || has(g, BI_FILE_SIZE)
  n_dir = has(g, BI_READ_DIR)
  n_sock = has(g, BI_TCP_LISTEN) || has(g, BI_TCP_PORT) || has(g, BI_TCP_ACCEPT) || has(g, BI_TCP_CONN)
  n_err = g.need_capture || n_dir || n_pos || has(g, BI_FS_AT) || n_ndb || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_WRITE_FD) || has(g, BI_READ_FD) || has(g, BI_TCP_ACCEPT) || has(g, BI_RUN_PROC) || has(g, BI_POLL) || has(g, BI_SLEEP_NS) || has(g, BI_CV_WAIT_TIMEOUT)
  n_sp = has(g, BI_RUN_PROC)
  n_time = n_poll || has(g, BI_CLOCK_NS) || has(g, BI_UNIX_MS) || has(g, BI_CLOCK_MS) || has(g, BI_SLEEP_NS) || has(g, BI_CV_NEW) || has(g, BI_CV_WAIT_TIMEOUT)
- n_pth = (!library && has(g, BI_POLL)) || has(g, BI_TH_SPAWN) || has(g, BI_TH_JOIN) || has(g, BI_MU_NEW) || has(g, BI_MU_FREE) || has(g, BI_MU_LOCK) || has(g, BI_MU_UNLOCK) || has(g, BI_CV_NEW) || has(g, BI_CV_FREE) || has(g, BI_CV_WAIT) || has(g, BI_CV_WAIT_TIMEOUT) || has(g, BI_CV_SIG) || has(g, BI_CV_BCAST)
+ n_pth = n_wake || (!library && has(g, BI_POLL)) || has(g, BI_TH_SPAWN) || has(g, BI_TH_JOIN) || has(g, BI_MU_NEW) || has(g, BI_MU_FREE) || has(g, BI_MU_LOCK) || has(g, BI_MU_UNLOCK) || has(g, BI_CV_NEW) || has(g, BI_CV_FREE) || has(g, BI_CV_WAIT) || has(g, BI_CV_WAIT_TIMEOUT) || has(g, BI_CV_SIG) || has(g, BI_CV_BCAST)
  n_spstd = has(g, BI_RENAME) || has(g, BI_REALPATH)
  n_rand = has(g, BI_SYS_RANDOM) || has(g, BI_HASH_SEED); n_sha = has(g, BI_SHA256_BLOCK); n_crc = g.need_crc32_str
- if n_fcntl || n_uni || n_stat || n_dir || n_err || n_sp || g.need_capture || n_time || n_pth || n_sock || n_poll || n_spstd || n_rand || n_sha || n_crc || n_signal:
-  w(g, "#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _GNU_SOURCE\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n")
+ posix = n_fcntl || n_uni || n_stat || n_dir || n_err || n_sp || g.need_capture || n_time || n_pth || n_sock || n_poll || n_spstd || n_rand || n_signal
+ if posix || n_crc || n_sha:
+  w(g, "#if !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)\n#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _GNU_SOURCE\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n#endif\n")
+ if posix:
   w(g, "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n")
   if n_fcntl || n_dir: w(g, "#include <fcntl.h>\n")
   if n_uni || n_dir: w(g, "#include <unistd.h>\n")
@@ -36,10 +39,7 @@ emit_preamble(g *CGen, is_test, library bool) uses alloc mem:
   if n_poll: w(g, "#ifndef _WIN32\n#include <poll.h>\n#endif\n")
   if n_signal: w(g, "#include <stdatomic.h>\n#include <signal.h>\n")
   if has(g, BI_WRITE_FD) && !n_sock: w(g, "#if !defined(__APPLE__) && !defined(_WIN32)\n#include <sys/socket.h>\n#endif\n")
-  if n_rand: w(g, "#ifndef _WIN32\n#include <sys/random.h>\n#endif\n")
-  if n_sha: w(g, "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n")
-  if n_crc: w(g, "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n")
-  if n_sha || n_crc: w(g, "#if defined(QQ_X64_SHANI) || defined(QQ_X64_PCLMUL)\n#include <immintrin.h>\n#endif\n")
+  if n_rand: w(g, "#if defined(__APPLE__)\n#include <sys/random.h>\n#elif !defined(_WIN32)\n#include <unistd.h>\n#endif\n")
  else:
   w(g, "#if defined(__GNUC__) || defined(__clang__)\n")
   if g.need_stdio: w(g, "#include <stdio.h>\n")
@@ -58,6 +58,8 @@ emit_preamble(g *CGen, is_test, library bool) uses alloc mem:
   if is_test: w(g, "extern int atoi(const char *);\n")
   if !g.need_stdio && (has(g, BI_PRINT_U) || has(g, BI_PRINT_I) || has(g, BI_PRINT_F)): w(g, "extern int printf(const char *, ...);\n")
   w(g, "#else\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n#endif\n")
+ if n_sha: w(g, "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n")
+ if n_crc: w(g, "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n")
  if g.need_capture || (n_sp && !library): w(g, "#include <signal.h>\n")
  elif !library && (g.need_stdio || has(g, BI_WRITE_FD) || has(g, BI_PRINT_U) || has(g, BI_PRINT_I) || has(g, BI_PRINT_F)):
   w(g, "#if (__STDC_HOSTED__ || defined(_POSIX_VERSION)) && !defined(_WIN32)\n#include <signal.h>\n#endif\n")
@@ -76,136 +78,8 @@ pkg emit_write_fd(g *CGen, library bool) uses alloc mem:
  if !library: w(g, "h->sock=-1;}\n")
  w(g, "#endif\ndo{r=write((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);return(int64_t)r;}\n")
 
-emit_types(g *CGen) uses alloc mem:
- sm = g.sm
- if sm.ifaces.len > 0: w(g, "typedef void (*qqi_slot)(void);\ntypedef struct { void *d; const qqi_slot *v; } qqi_fat;\n")
- // Slice qualifiers share a C tag per element type. Clear these marks as definitions are emitted.
- tvis = vec.zeros<byte>(sm.tys.len)
- has_cl = false
- for tid..sm.tys.len { if sm.tys[tid].kind == K_CLOSURE { has_cl = true; break } }
- if has_cl: w(g, "typedef struct { uint64_t code; uint8_t *env; } qqt_clos;\n")
- for sid..sm.structs.len { w(g, "typedef struct qqs_"); wu(g, sid); w(g, " qqs_"); wu(g, sid); w(g, ";\n") }
- for eid..sm.enums.len:
-  if sm.enums[eid].is_tagged { w(g, "typedef union qqe_"); wu(g, eid); w(g, " qqe_"); wu(g, eid); w(g, ";\n") }
- for tid..sm.tys.len:
-  t = sm.tys[tid]
-  if t.kind == K_SLICE && t.a != T_U8 && tvis[t.a] == 0:
-   tvis[t.a] = 1
-   w(g, "typedef struct qqsl_"); wu(g, t.a); w(g, " qqsl_"); wu(g, t.a); w(g, ";\n")
-  elif t.kind == K_ARRAY { w(g, "typedef struct qqa_"); wu(g, tid); w(g, " qqa_"); wu(g, tid); w(g, ";\n") }
-  elif t.kind == K_OPT { w(g, "typedef struct qqo_"); wu(g, tid); w(g, " qqo_"); wu(g, tid); w(g, ";\n") }
- cgen_extern.declare(g)
- for tid..sm.tys.len:
-  t = sm.tys[tid]
-  if t.kind == K_FNPTR:
-   w(g, "typedef "); w(g, cgen_extern.ty(g, t.c)); w(g, " (*qqfn_"); wu(g, tid); w(g, ")(")
-   if t.b == 0: w(g, "void")
-   else:
-    for i..t.b { if i > 0: w(g, ", "); w(g, cgen_extern.ty(g, sm.tids[t.a + i])) }
-   w(g, ");\n")
- for tid..sm.tys.len:
-  t = sm.tys[tid]
-  if t.kind == K_SLICE && tvis[t.a] != 0:
-   tvis[t.a] = 0
-   w(g, "struct qqsl_"); wu(g, t.a); w(g, " { "); w(g, cty(g, t.a)); w(g, " *ptr; uint64_t len; };\n")
- svis = vec.zeros<byte>(sm.structs.len)
- evis = vec.zeros<byte>(sm.enums.len)
- for sid..sm.structs.len: _dfs_struct(g, sid, &svis, &evis, &tvis)
- for eid..sm.enums.len: _dfs_enum(g, eid, &svis, &evis, &tvis)
- for tid..sm.tys.len: _dfs_ty(g, tid, &svis, &evis, &tvis)
- svis.close(); evis.close(); tvis.close()
- w(g, "typedef struct { uint32_t e; } qqr_"); wu(g, T_VOID); w(g, ";\n")
- rvis = vec.zeros<byte>(sm.tys.len)
- for fi..sm.fns.len:
-  f = sm.fns[fi]
-  if f.fallible && f.ret != T_VOID && f.ret != T_ERR && rvis[f.ret] == 0:
-   rvis[f.ret] = 1
-   w(g, "typedef struct { "); w(g, cty(g, f.ret)); w(g, " v; uint32_t e; } qqr_"); wu(g, f.ret); w(g, ";\n")
- rvis.close()
-
-_dfs_ty(g *CGen, tid uint, svis, evis, tvis *Vec<byte>):
- if tid >= g.sm.tys.len: return
- t = g.sm.tys[tid]
- if t.kind == K_STRUCT { _dfs_struct(g, t.a, svis, evis, tvis); return }
- if t.kind == K_ENUM { _dfs_enum(g, t.a, svis, evis, tvis); return }
- if (t.kind != K_ARRAY && t.kind != K_OPT) || tvis[tid] != 0: return
- tvis[tid] = 1
- _dfs_ty(g, t.a, svis, evis, tvis)
- if t.kind == K_ARRAY:
-  w(g, "struct qqa_"); wu(g, tid); w(g, " { ")
-  // Inference can intern unused arrays before their element types resolve.
-  if t.a in T_VOID,T_ERR: w(g, "uint8_t _e;")
-  else { w(g, cty(g, t.a)); w(g, " d["); wu(g, if t.b == 0: 1 else: t.b); w(g, "];") }
-  w(g, " };\n")
- else:
-  isz = g.sm.ty_size(t.a); osz = g.sm.ty_size(tid); oal = g.sm.ty_align(tid)
-  w(g, "struct qqo_"); wu(g, tid); w(g, " { _Alignas("); wu(g, oal); w(g, ") ")
-  if t.a != T_VOID && isz > 0 { w(g, cty(g, t.a)); w(g, " v; uint8_t ok;") }
-  else { w(g, "uint8_t ok;") }
-  pad = if osz > isz + 1: osz - isz - 1 else: 0
-  if pad > 0 { w(g, " uint8_t _p["); wu(g, pad); w(g, "];") }
-  w(g, " };\n")
- tvis[tid] = 2
-
-_dfs_struct(g *CGen, sid uint, svis, evis, tvis *Vec<byte>):
- if svis[sid] != 0: return
- svis[sid] = 1
- si = g.sm.structs[sid]
- for i..si.f_n: _dfs_ty(g, g.sm.sfields[si.f_s + i].ty, svis, evis, tvis)
- w(g, if si.is_packed: "struct QQ_PACKED qqs_" else: "struct qqs_")
- wu(g, sid); w(g, " { ")
- if si.size == 0:
-  if !si.is_packed && si.align > 1 { w(g, "_Alignas("); wu(g, si.align); w(g, ") ") }
-  w(g, "uint8_t _e;")
- else:
-  cur = 0; any = false; sal = if si.is_packed || si.align < 1: 1 else: si.align
-  for i..si.f_n:
-   f = g.sm.sfields[si.f_s + i]; fsz = g.sm.ty_size(f.ty)
-   if fsz == 0: continue
-   fal = if si.is_packed: 1 else: g.sm.ty_align(f.ty)
-   if fal < 1: fal = 1
-   if f.off > pool.align_u(cur, fal) { w(g, "uint8_t _p"); wu(g, i); wb(g, '['); wu(g, f.off - cur); w(g, "]; "); cur = f.off }
-   if !any && !si.is_packed && sal > fal { w(g, "_Alignas("); wu(g, sal); w(g, ") ") }
-   w(g, cty(g, f.ty)); w(g, " qqm_"); w(g, f.name); w(g, "; ")
-   cur = f.off + fsz; any = true
-  if !any:
-   if !si.is_packed && sal > 1 { w(g, "_Alignas("); wu(g, sal); w(g, ") ") }
-   w(g, "uint8_t _pe["); wu(g, si.size); w(g, "];")
-  elif pool.align_u(cur, sal) < si.size { w(g, "uint8_t _pe["); wu(g, si.size - cur); w(g, "]; ") }
- w(g, "};\n")
- cgen_extern.define(g,sid)
- svis[sid] = 2
-
-_dfs_enum(g *CGen, eid uint, svis, evis, tvis *Vec<byte>):
- ei = g.sm.enums[eid]
- if !ei.is_tagged || evis[eid] != 0: return
- evis[eid] = 1
- for i..ei.v_n:
-  v = g.sm.evars[ei.v_s + i]
-  for j..v.f_n: _dfs_ty(g, g.sm.vfields[v.f_s + j].ty, svis, evis, tvis)
- tsz = ei.tag_size(); tct = cty(g, ei.tag_ty())
- al = if ei.align < tsz: tsz else: ei.align
- w(g, "union qqe_"); wu(g, eid); w(g, " { ")
- if al > 1 { w(g, "_Alignas("); wu(g, al); w(g, ") ") }
- w(g, "uint8_t _raw["); wu(g, ei.size); w(g, "]; struct { "); w(g, tct); w(g, " tag; }; ")
- for i..ei.v_n:
-  v = g.sm.evars[ei.v_s + i]
-  has_nz = false
-  for j..v.f_n { if g.sm.ty_size(g.sm.vfields[v.f_s + j].ty) > 0 { has_nz = true; break } }
-  if !has_nz: continue
-  w(g, "struct { "); w(g, tct); w(g, " _t; "); cur = tsz
-  for j..v.f_n:
-   vf = g.sm.vfields[v.f_s + j]; fsz = g.sm.ty_size(vf.ty)
-   if fsz == 0: continue
-   fal = g.sm.ty_align(vf.ty); if fal < 1: fal = 1
-   if vf.off > pool.align_u(cur, fal) { w(g, "uint8_t _p"); wu(g, j); wb(g, '['); wu(g, vf.off - cur); w(g, "]; "); cur = vf.off }
-   w(g, cty(g, vf.ty)); w(g, " f"); wu(g, j); w(g, "; "); cur = vf.off + fsz
-  w(g, "} v"); wu(g, i); w(g, "; ")
- w(g, "};\n")
- evis[eid] = 2
-
 emit_sync_net(g *CGen, library bool) uses alloc mem:
- sig = !library && cgen_signal.has_install(g)
+ sig = !library && has(g, BI_SIGNAL_INSTALL)
  at = has(g, BI_AT_LOAD) || has(g, BI_AT_STORE) || has(g, BI_AT_ADD) || has(g, BI_AT_SUB) || has(g, BI_AT_XCHG) || has(g, BI_AT_CAS)
  mu = has(g, BI_MU_NEW) || has(g, BI_MU_FREE) || has(g, BI_MU_LOCK) || has(g, BI_MU_UNLOCK) || has(g, BI_CV_WAIT) || has(g, BI_CV_WAIT_TIMEOUT)
  if at || mu || has(g, BI_HASH_SEED): w(g, "#ifndef QQ_SHARED\n#define QQ_SHARED static\n#endif\n")
@@ -289,24 +163,20 @@ emit_sync_net(g *CGen, library bool) uses alloc mem:
  if has(g, BI_FD_NB): w(g, "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic int64_t qq_set_nb(uint64_t fd,uint64_t nb){if(fd>INT32_MAX)return -1;\n#ifdef __APPLE__\n int on=nb!=0; if(ioctl((int)fd,FIONBIO,&on)==0)return 0;\n#endif\nint fl=fcntl((int)fd,F_GETFL,0);if(fl<0)return -1;return fcntl((int)fd,F_SETFL,nb?(fl|O_NONBLOCK):(fl&~O_NONBLOCK))<0?-1:0;}\n")
  if has(g, BI_POLL): { w(g, "#ifndef _WIN32\n"); cgen_poll.emit(g, library, sig); w(g, "#else\nstatic int64_t qq_poll(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e){(void)a;(void)b;(void)c;(void)d;(void)e;return -1;}\n#endif\n") }
 
-idx_const_ok(sm *Sema, ieid, len uint) bool: ieid < sm.einfo.len && sm.einfo[ieid].ty < sm.tys.len && bk_util.idx_const_ok(sm, ieid, len)
-
 emit_const_arrs(g *CGen, r *reach.Reach) uses alloc mem:
  sm = g.sm
  for i..sm.const_arrs.len:
   if !r.ca_live[i]: continue
   ca = sm.const_arrs[i]
   w(g, "static const union { uint8_t b["); wu(g, if ca.byte_n == 0: 1 else: ca.byte_n)
-  w(g, "]; qqa_"); wu(g, ca.ty); w(g, " a; } qqc_"); wu(g, i); w(g, " = { .b = {")
+  w(g, "]; "); w(g, cty(g, ca.ty)); w(g, " a; } qqc_"); wu(g, i); w(g, " = { .b = {")
   if ca.byte_n == 0: wb(g, '0')
   else:
    for j..ca.byte_n { if j > 0: wb(g, ','); wu(g, sm.const_bytes[ca.byte_s + j] as uint) }
   w(g, "} };\n")
 
 idx_needs_chk(g *CGen, eid uint, ex ast.Expr) bool:
- if g.unchecked || is_elid(g, eid): return false
- bt = g.sm.einfo[ex.a].ty; if g.sm.vec_buf_elem(bt) != ast.NO: return true
- bty = g.sm.tys[bt]; is_seq_kind(bty.kind) && !(bty.kind == K_ARRAY && idx_const_ok(g.sm, ex.b, bty.b))
+ !g.unchecked && !is_elid(g, eid) && bk_util.seq_check(g.sm, ex.kind, ex.a, ex.b)
 
 _w_u64_idx(g *CGen, ieid, m uint) uses alloc mem:
  if g.sm.is_signed(g.sm.einfo[ieid].ty): w(g, "(uint64_t)(int64_t)(") else: w(g, "(uint64_t)(")
@@ -316,6 +186,7 @@ _snap_idx(g *CGen, etc str, pt, ln uint, is_sl bool, ieid, line uint, chk bool, 
  mi = g.eb.len; emit_expr(g, ieid); it = ast.NO
  if chk:
   it = next_tmp(g); if g.debug: cgen_trap.note(g, line)
+  g.need_idx = true
   w(g, "uint64_t "); w_tm(g, it); w(g, "=qq_idx("); _w_u64_idx(g, ieid, mi); wb(g, ',')
   w_tm(g, ln); if is_sl: w(g, ".len")
   w(g, ");\n")
@@ -351,6 +222,7 @@ emit_index(g *CGen, eid uint, ex ast.Expr, keep bool) uses alloc mem:
   if chk:
    mi = g.eb.len; emit_expr(g, ex.b); it = next_tmp(g)
    if g.debug: cgen_trap.note(g,ex.line)
+   g.need_idx = true
    w(g, "uint64_t "); w_tm(g, it); w(g, "=qq_idx("); _w_u64_idx(g, ex.b, mi); wb(g, ','); wu(g, bty.b); w(g, "ULL);\n"); ew_tm(g, it)
   else: emit_expr(g, ex.b)
   ewb(g, ']'); return
@@ -367,7 +239,7 @@ emit_zst_idx(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
  w(g, cty(g, bt)); wb(g, ' '); w_tm(g, btm); wb(g, '='); eb_flush(g, mb); w(g, ";\n")
  mi = g.eb.len; emit_expr(g, ex.b)
  if chk&&g.debug: cgen_trap.note(g,ex.line)
- if chk { w(g, "(void)qq_idx("); _w_u64_idx(g, ex.b, mi); wb(g, ','); if vbe != ast.NO { w_tm(g, btm); w(g, if bty.kind == K_PTR: "->qqm_len" else: ".qqm_len") } elif bty.kind == K_ARRAY { wu(g, bty.b); w(g, "ULL") } else { w_tm(g, btm); w(g, ".len") }; w(g, ");\n") }
+ if chk { g.need_idx = true; w(g, "(void)qq_idx("); _w_u64_idx(g, ex.b, mi); wb(g, ','); if vbe != ast.NO { w_tm(g, btm); w(g, if bty.kind == K_PTR: "->qqm_len" else: ".qqm_len") } elif bty.kind == K_ARRAY { wu(g, bty.b); w(g, "ULL") } else { w_tm(g, btm); w(g, ".len") }; w(g, ");\n") }
  else { w(g, "(void)("); eb_flush(g, mi); w(g, ");\n") }
  ew(g, "(("); ew(g, cty(g, ty)); ew(g, "){0})")
 
@@ -433,6 +305,7 @@ emit_slice(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
  ltm = ast.NO
  if !g.unchecked && !is_elid(g, eid) && (is_seq_kind(bty.kind) || vbe != ast.NO):
   ltm = next_tmp(g); if g.debug: cgen_trap.note(g, ex.line)
+  g.need_slice = true
   w(g, "uint64_t "); w_tm(g, ltm); w(g, "=qq_sl_len("); w_tm(g, stm); wb(g, ','); w_tm(g, etm); wb(g, ',')
   if bkind == 1: w_tm(g, ln)
   elif bkind == 2: w(g, "0ULL")

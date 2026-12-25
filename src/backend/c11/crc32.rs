@@ -30,46 +30,17 @@ pub(crate) fn has_std_bytes_crc32_str(prog: &MirProgram, live: &[bool]) -> bool 
 pub(crate) fn emit_pclmul_helper(s: &mut String) {
     s.push_str(
         "#ifdef QQ_X64_PCLMUL\n\
+         #if defined(__PCLMUL__) && defined(__SSE4_1__)\n#define _qq_pclmul_ok() 1\n#else\n\
          static int _qq_pclmul_st=0;\n\
          QQ_COLD static int _qq_pclmul_probe(void){uint32_t a,b,c,d;int ok=1;\
          __asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(0),\"c\"(0));\
          if(a>=1){__asm__(\"cpuid\":\"=a\"(a),\"=b\"(b),\"=c\"(c),\"=d\"(d):\"a\"(1),\"c\"(0));\
          if((c&0x00080002U)==0x00080002U)ok=2;}\
          __atomic_store_n(&_qq_pclmul_st,ok,__ATOMIC_RELAXED);return ok;}\n\
-         __attribute__((target(\"pclmul,sse4.1\"))) static uint64_t _qq_crc32_pclmul(uint32_t crc,const uint8_t *p,uint64_t len){\
-         const __m128i k12=_mm_set_epi64x(0x1c6e41596LL,0x154442bd4LL),\
-         k34=_mm_set_epi64x(0x0ccaa009eLL,0x1751997d0LL),\
-         k5=_mm_set_epi64x(0,0x163cd6124LL),\
-         m32=_mm_set_epi64x(0,0xffffffffLL),\
-         mup=_mm_set_epi64x(0x1db710641LL,0x1f7011641LL);\
-         __m128i x0=_mm_xor_si128(_mm_loadu_si128((const __m128i*)p),_mm_cvtsi32_si128((int)~crc));\
-         __m128i x1=_mm_loadu_si128((const __m128i*)(p+16));\
-         __m128i x2=_mm_loadu_si128((const __m128i*)(p+32));\
-         __m128i x3=_mm_loadu_si128((const __m128i*)(p+48));\
-         p+=64;len-=64;\
-         while(len>=64){\
-         x0=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0,k12,0x00),_mm_clmulepi64_si128(x0,k12,0x11)),_mm_loadu_si128((const __m128i*)p));\
-         x1=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1,k12,0x00),_mm_clmulepi64_si128(x1,k12,0x11)),_mm_loadu_si128((const __m128i*)(p+16)));\
-         x2=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x2,k12,0x00),_mm_clmulepi64_si128(x2,k12,0x11)),_mm_loadu_si128((const __m128i*)(p+32)));\
-         x3=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x3,k12,0x00),_mm_clmulepi64_si128(x3,k12,0x11)),_mm_loadu_si128((const __m128i*)(p+48)));\
-         p+=64;len-=64;}\
-         x1=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0,k34,0x00),_mm_clmulepi64_si128(x0,k34,0x11)),x1);\
-         x2=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1,k34,0x00),_mm_clmulepi64_si128(x1,k34,0x11)),x2);\
-         x0=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x2,k34,0x00),_mm_clmulepi64_si128(x2,k34,0x11)),x3);\
-         while(len>=16){\
-         x0=_mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0,k34,0x00),_mm_clmulepi64_si128(x0,k34,0x11)),_mm_loadu_si128((const __m128i*)p));\
-         p+=16;len-=16;}\
-         x0=_mm_xor_si128(_mm_clmulepi64_si128(x0,k34,0x10),_mm_srli_si128(x0,8));\
-         x0=_mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x0,m32),k5,0x00),_mm_srli_si128(x0,4));\
-         __m128i t=_mm_clmulepi64_si128(_mm_and_si128(x0,m32),mup,0x00);\
-         t=_mm_clmulepi64_si128(_mm_and_si128(t,m32),mup,0x10);\
-         uint64_t c=(uint64_t)(uint32_t)_mm_extract_epi32(_mm_xor_si128(x0,t),1);\
-         if(len>=8){uint64_t v;memcpy(&v,p,8);c=qq_crc32_u64(c,v);p+=8;len-=8;}\
-         if(len>=4){uint32_t v;memcpy(&v,p,4);c=qq_crc32_u32(c,(uint64_t)v);p+=4;len-=4;}\
-         while(len--){c=qq_crc32_u8(c,(uint64_t)*p++);}\
-         return (c^0xffffffffULL)&0xffffffffULL;}\n\
-         #endif\n",
+         static inline int _qq_pclmul_ok(void){int s=__atomic_load_n(&_qq_pclmul_st,__ATOMIC_RELAXED);if(QQ_UNLIKELY(!s))s=_qq_pclmul_probe();return s==2;}\n#endif\n\
+         __attribute__((target(\"pclmul,sse4.1\"))) static uint64_t _qq_crc32_pclmul(uint32_t crc,const uint8_t *p,uint64_t len){",
     );
+    s.push_str(super::embedded_runtime(include_str!("../../../selfhost/src/cgen_crc32.qq")));
 }
 
 pub(crate) fn emit_pclmul_guard(s: &mut String, crc_reg: Local, str_reg: Local, str_is_ptr: bool) {
@@ -77,7 +48,7 @@ pub(crate) fn emit_pclmul_guard(s: &mut String, crc_reg: Local, str_reg: Local, 
     let _ = writeln!(
         s,
         "#ifdef QQ_X64_PCLMUL\n\
-         {{ uint64_t _cl; memcpy(&_cl,{sp}+8,8); if(_cl>=64ULL){{ int _cs=__atomic_load_n(&_qq_pclmul_st,__ATOMIC_RELAXED); if(QQ_UNLIKELY(!_cs))_cs=_qq_pclmul_probe(); if(_cs==2){{ const uint8_t *_cp; memcpy(&_cp,{sp},8); return _qq_crc32_pclmul((uint32_t)r{},_cp,_cl); }} }} }}\n\
+         {{ uint64_t _cl; memcpy(&_cl,{sp}+8,8); if(_cl>=64ULL && _qq_pclmul_ok()){{ const uint8_t *_cp; memcpy(&_cp,{sp},8); return _qq_crc32_pclmul((uint32_t)r{},_cp,_cl); }} }}\n\
          #endif",
         crc_reg.0
     );

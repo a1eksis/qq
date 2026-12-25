@@ -11,8 +11,21 @@ Reach.close() uses alloc:
  glob_live.close()
  ca_live.close()
 
+// Optional link information for backends that select runtime helpers before emission.
+struct Usage:
+ builtins bool[BI_COUNT]
+ addressed Vec<bool>
+ divide, index, slice, catches, contract, invariant, fallible bool
+
 // Impact assigns globals IDs after the functions. Tree shaking follows their initializers directly.
-struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect, scoped bool, limit uint, callbacks,refs ?*Vec<uint>
+struct Walk:
+ sm *Sema
+ fn_live, glob_live, ca_live *Vec<bool>
+ wl *Vec<uint>
+ for_impact, watch_calls, indirect, scoped bool
+ limit uint
+ callbacks, refs ?*Vec<uint>
+ usage ?*Usage
 
 // A single reachable function value is a dispatch hint. Foreign pointers still need a fallback.
 pkg candidate(callbacks const *Vec<uint>, ty uint) uint:
@@ -70,6 +83,9 @@ _walk_ss(w *Walk, s, n uint):
  sm = w.sm; ctx = sm.ctx
  for i..n:
   sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind
+  if u = w.usage:
+   if k == SK_ASSIGN && (st.b in AO_DIV, AO_REM): u.divide = true
+   if (k in SK_WHILE, SK_FOR_RANGE, SK_FOR_ITER) && st.f > 0: u.invariant = true
   if k in SK_EXPR, SK_INCDEC, SK_WITH: _walk_e(w, st.a)
   elif k == SK_USE { _walk_e(w, st.a); if sid < sm.sinfo.len && sm.sinfo[sid].extra != NO: _mark_fn(w, sm.sinfo[sid].extra) }
   elif k == SK_DECL { if st.b != NO: _walk_e(w, st.b) }
@@ -93,10 +109,14 @@ _walk_e(w *Walk, id uint):
  if id == NO || id >= ctx.exprs.len: return
  if id < sm.einfo.len:
   ei = sm.einfo[id]; rk = ei.rk
-  if rk in RK_FN, RK_METHOD, RK_FNVAL, RK_CLOSURE:
+  if rk == RK_BUILTIN:
+   if u = w.usage: u.builtins[ei.r1] = true
+   if ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
+  elif rk in RK_FN, RK_METHOD, RK_FNVAL, RK_CLOSURE:
+   if rk in RK_FNVAL, RK_CLOSURE:
+    if u = w.usage: if ei.r1 < u.addressed.len: u.addressed[ei.r1] = true
    _mark_fn(w, ei.r1)
    if refs=w.refs: if ei.r1<refs.len && (*refs)[ei.r1]==NO: (*refs)[ei.r1]=id
-  elif rk == RK_BUILTIN && ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
   elif rk == RK_GLOBAL: _mark_glob(w, ei.r1)
   elif rk == RK_CONST_ARR: if ei.r1 < w.ca_live.len: w.ca_live[ei.r1] = true
   if (rk in RK_FNVAL, RK_EXTERN) && ei.ty < sm.tys.len && sm.tys[ei.ty].kind == K_FNPTR:
@@ -110,6 +130,15 @@ _walk_e(w *Walk, id uint):
    ii = sm.iimpls[ei.iface_impl]
    for k..ii.fids_n: _mark_fn(w, sm.tids[ii.fids_s + k])
  ex = ctx.exprs[id]; k = ex.kind
+ if u = w.usage:
+  if k == EK_BINARY && (ex.a in BO_DIV, BO_REM): u.divide = true
+  elif k == EK_CATCH: u.catches = true
+  elif k == EK_TRY && ex.a < sm.einfo.len:
+   arg = &sm.einfo[ex.a]
+   // A global initializer traps even on a declared error.
+   if arg.fallible && (arg.err_n == 0 || sm.globals.len > 0): u.catches = true
+  elif k == EK_INDEX && !ex.flag && !u.index: u.index = bk_util.seq_check(sm, ex.kind, ex.a, ex.b)
+  elif k == EK_SLICE && !u.slice: u.slice = bk_util.seq_check(sm, ex.kind, ex.a, ex.b)
  if k in EK_UNARY, EK_CAST: _walk_e(w, ex.b)
  elif k == EK_BINARY { _walk_e(w, ex.b); _walk_e(w, ex.c) }
  elif k in EK_INDEX, EK_COALESCE { _walk_e(w, ex.a); _walk_e(w, ex.b) }
@@ -143,10 +172,10 @@ startup(sm const *Sema,gi uint) bool:
  id=sm.globals[gi].val
  id!=NO && has_call(sm.ctx,id)
 
-_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>, include_tests bool,refs ?*Vec<uint>) uses alloc:
+_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>, include_tests bool,refs ?*Vec<uint>, usage ?*Usage) uses alloc:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
  use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
- w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks =refs}
+ w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks =refs =usage}
  if is_test { for fid..nf { if sm.fns[fid].is_test: _mark_fn(&w, fid) } }
  elif entry != NO: _mark_fn(&w, entry)
  else:
@@ -171,6 +200,9 @@ _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?cons
 /// Visit the checked dependencies of a single function.
 walk_fn(w *Walk, fid uint) uses alloc:
  sm = w.sm; ctx = sm.ctx; f = sm.fns[fid]
+ if u = w.usage:
+  if f.fallible: u.fallible = true
+  if f.req_n > 0 || f.ens_n > 0: u.contract = true
  for i..f.req_n: _walk_e(w, ctx.ids[f.req_s + i])
  for i..f.ens_n: _walk_e(w, ctx.ids[f.ens_s + i])
  _walk_ss(w, f.body_s, f.body_n)
@@ -186,12 +218,12 @@ pkg calls_before(sm *Sema, fid, limit uint) bool uses alloc:
  w.limit != 0
 
 /// Computes reachable functions and globals via deterministic BFS (zero string allocs).
-compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false, refs ?*Vec<uint> = none) Reach uses alloc mem:
+compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false, refs ?*Vec<uint> = none, usage ?*Usage = none) Reach uses alloc mem:
  nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
  fl = vec.zeros<bool>(nf)
  gl = vec.zeros<bool>(ng)
  cl = vec.zeros<bool>(nc)
- _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks, include_tests,refs)
+ _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks, include_tests, refs, usage)
  Reach{fn_live=fl glob_live=gl ca_live=cl}
 
 pkg is_dead_user(sm *Sema, r *Reach, fid uint) bool:

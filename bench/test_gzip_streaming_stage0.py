@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run deep gzip streaming fixtures through the Stage 0 native backend."""
+"""Run deep gzip streaming fixtures through Stage 0 and Selfhost x86_64."""
 from __future__ import annotations
 
 import argparse
@@ -33,10 +33,13 @@ EXPECTED = Counter({
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     args = parser.parse_args()
     check(args.qqc, "native", False, SOURCES, EXPECTED)
-    print(f"PASS Stage 0 native C11 {sum(EXPECTED.values())} gzip streaming cases", flush=True)
+    check(args.qq, "x86_64-linux", False, SOURCES, EXPECTED)
+    count = sum(EXPECTED.values())
+    print(f"PASS Stage 0 native C11 and Selfhost x86_64 {count} gzip streaming cases", flush=True)
     return 0
 
 

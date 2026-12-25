@@ -90,9 +90,25 @@ pkg materialize_views(sm *Sema) uses alloc mem:
   info=sm.einfo[id]; inner=sm.add_typed_expr(ex,info)
   sm.ctx.exprs[id]=Expr{kind=EK_CAST a=NO b=inner file=ex.file line=ex.line col=ex.col}
   sm.einfo[id]=ExprInfo{ty=info.ty iface_impl=NO}
- view_coerce.lower_cmp_views(sm)
+ // View lowering can append comparisons. Keep them after the original sites.
+ use sites = vec.new<uint>()
+ start = sm.ctx.exprs.len
+ _cmp_sites(sm, &sites, 0)
+ view_coerce.lower_cmp_views(sm, &sites)
  _wrapper_stores(sm)
- agg_eq.materialize(sm)
+ _cmp_sites(sm, &sites, start)
+ agg_eq.materialize(sm, &sites)
+
+// Both passes need the same checked comparisons, in expression order.
+_cmp_sites(sm const *Sema, sites *Vec<uint>, start uint) uses alloc:
+ for eid in start..sm.ctx.exprs.len:
+  e = &sm.ctx.exprs[eid]
+  if e.kind != EK_IN && (e.kind != EK_BINARY || !(e.a in BO_EQ, BO_NE)): continue
+  if eid >= sm.einfo.len || sm.einfo[eid].ty != T_BOOL: continue
+  if e.kind == EK_BINARY:
+   if e.b >= sm.einfo.len || e.c >= sm.einfo.len: continue
+   if sm.einfo[e.b].ty <= T_BYTES && sm.einfo[e.c].ty <= T_BYTES: continue
+  sites.push(eid)
 
 // A layout-identical field can use the same direct store for a setter or a whole wrapper replacement.
 _wrapper_stores(sm *Sema) uses alloc mem:

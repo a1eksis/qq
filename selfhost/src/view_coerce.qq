@@ -361,20 +361,17 @@ _find_pend_fid(sm *Sema, owner uint) uint:
 /// Lower `str.Buf == str`, `str == str.Buf`, `str.Buf == str.Buf`, and `str.Buf in [...]`
 /// by wrapping `Buf` operands in typed `EK_CAST` to `T_STR`, and scoping any temporary `EK_IN`
 /// byte owners into per-item `if true: { use tmp = it; ... }` short-circuit blocks.
-pkg lower_cmp_views(sm *Sema) uses alloc mem:
- n_before = sm.ctx.exprs.len
- for eid..n_before:
+pkg lower_cmp_views(sm *Sema, sites const *Vec<uint>) uses alloc mem:
+ for eid in *sites:
   e = sm.ctx.exprs[eid]
-  if e.kind == EK_BINARY && (e.a == BO_EQ || e.a == BO_NE):
-   if eid >= sm.einfo.len || sm.einfo[eid].ty != T_BOOL: continue
-   if e.b >= sm.einfo.len || e.c >= sm.einfo.len: continue
+  if e.kind == EK_BINARY:
    lt = sm.einfo[e.b].ty; rt = sm.einfo[e.c].ty
    if is_str_cmp(sm, lt, rt) && (is_str_buf_ty(sm, lt) || is_str_buf_ty(sm, rt)):
     lb = _cast_str(sm, e.b); rb = _cast_str(sm, e.c)
     sm.ctx.exprs[eid].b = lb
     sm.ctx.exprs[eid].c = rb
   elif e.kind == EK_IN:
-   if eid >= sm.einfo.len || sm.einfo[eid].ty != T_BOOL || e.a >= sm.einfo.len: continue
+   if e.a >= sm.einfo.len: continue
    if !is_byte_cmp_ty(sm, sm.einfo[e.a].ty): continue
    v_own, v_cf = _in_temp_owner(sm, e.a)
    fid = if v_cf != NO: _find_pend_fid(sm, v_own) else: NO

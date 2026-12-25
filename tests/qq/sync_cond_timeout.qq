@@ -1,0 +1,59 @@
+import std/sync
+import std/time
+
+struct _TimedCond: mu sync.Mutex,cv sync.Cond,predicate bool,ready,wakes,result,after_wake sync.Atomic
+_TimedCond.close() uses alloc sync {cv.close();mu.close()}
+
+_wait_predicate(raw uint) uses mem sync:
+ c=raw as *_TimedCond
+ c.mu.lock()
+ c.ready.store(1)
+ while !c.predicate:
+  if !c.cv.wait_timeout(&c.mu,1000):
+   c.result.store(2)
+   c.mu.unlock()
+   return
+  c.after_wake.store(1)
+  _=c.wakes.inc()
+  time.sleep_ms(200)
+  c.after_wake.store(0)
+ c.result.store(1)
+ c.mu.unlock()
+
+wait_zero_sync_only(cv *sync.Cond,mu *sync.Mutex) bool uses sync:
+ cv.wait_timeout(mu,0)
+
+test "condition timeout returns false for zero and finite waits":
+ mu=sync.mutex()
+ cv=sync.cond()
+ mu.lock()
+ assert(!cv.wait_timeout(&mu,0))
+ assert(!wait_zero_sync_only(&cv,&mu))
+ start=time.now()
+ timed_out=false
+ tries=0
+ while !timed_out&&tries<50:
+  if !cv.wait_timeout(&mu,20): timed_out=true
+  tries+=1
+ elapsed=time.now().since(start).as_ms()
+ assert(timed_out&&elapsed>=18)
+ mu.unlock()
+ cv.close()
+ mu.close()
+
+test "condition signal wakes a predicate loop and reacquires the mutex":
+ c=_TimedCond{mu=sync.mutex() cv=sync.cond() predicate=false ready=sync.atomic(0) wakes=sync.atomic(0) result=sync.atomic(0) after_wake=sync.atomic(0)}
+ worker=sync.spawn(_wait_predicate,(&c) as uint) !thread: trap()
+ while c.ready.load()==0: time.sleep_ms(1)
+ c.mu.lock()
+ c.cv.signal()
+ c.mu.unlock()
+ while c.wakes.load()==0&&c.result.load()==0: time.sleep_ms(1)
+ c.mu.lock()
+ assert(c.result.load()==0&&c.after_wake.load()==0)
+ c.predicate=true
+ c.cv.signal()
+ c.mu.unlock()
+ _=worker.join()
+ assert(c.wakes.load()>=2&&c.result.load()==1)
+ c.close()

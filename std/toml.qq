@@ -143,9 +143,11 @@ _read_str(s str,p *uint,pool *str.Buf,mode uint,ln ?*uint=none) ?_Span uses allo
 
 const _IMPLICIT=0; const _DOTTED=4
 struct _Key: parent,off,len,kind,joined uint
-struct _Keys: ids map.U64Map, parts vec.Vec<_Key>, small _Key[8], sn, k0, k1 uint
+struct _Keys: ids map.U64Map, parts vec.Vec<_Key>, small _Key[8], sn, hint, k0, k1 uint
 
-_keys(seed uint) _Keys: _Keys{ids=map.u64_new() parts=vec.new<_Key>() k0=seed^0x736f_6d65_7073_6575 k1=(seed*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d}
+// The integer map stores only keyed SipHashes. The first eight names need neither hashing nor allocation.
+_keys(hint uint=0) _Keys: _Keys{ids=map.u64_new_fast() parts=vec.new<_Key>() =hint}
+_Keys._hash(parent uint,key str) uint: map.siphash13(k0,k1^parent,key)
 _Keys._ref(idx uint) *_Key: if parts.len>0: &parts[idx] else: &small[idx]
 
 // Returns 0 on conflict, 1 to reuse existing ID, 2 to allocate fresh array-table element.
@@ -158,18 +160,21 @@ _merge_key(k *_Key,kind uint) uint:
 
 _Keys._add(ps str,off,parent,kind uint) ?uint uses alloc:
  seg=ps[off..]
- if parts.len==0&&sn<8:
+ if parts.len==0&&sn<small.len:
   j=sn
   while j>0:
-   j--; if j>=8: break
+   j--
    k=&small[j]
    if k.parent!=parent||k.len!=seg.len||ps[k.off..k.off+k.len]!=seg: continue
    r=_merge_key(k,kind); if r==0: return none elif r==1: return j+1 else: break
-  if sn<8 { small[sn]=_Key{=parent off len=seg.len =kind}; sn++; return sn }
+  small[sn]=_Key{=parent off len=seg.len =kind}
+  sn++
+  return sn
  if parts.len==0:
-  parts.reserve(16); lim=if sn<8: sn else: 8
-  for j..lim:
-   k=small[j]; parts.push(k); ks=ps[k.off..k.off+k.len]; kh=map.siphash13(k0,k1,ks)^k.parent
+  k0=sys_hash_seed(); k1=sys_hash_seed()
+  if hint>=16 { ids.reserve(hint); parts.reserve(hint) } else: parts.reserve(16)
+  for j..sn:
+   k=small[j]; parts.push(k); ks=ps[k.off..k.off+k.len]; kh=_hash(k.parent,ks)
    while true:
     eid=ids.get(kh) else break
     if eid==0||eid>parts.len: return none
@@ -177,7 +182,7 @@ _Keys._add(ps str,off,parent,kind uint) ?uint uses alloc:
     if ek.parent==k.parent&&ek.len==k.len&&ps[ek.off..ek.off+ek.len]==ks: break
     kh++
    ids.set(kh,j+1)
- h=map.siphash13(k0,k1,seg)^parent
+ h=_hash(parent,seg)
  while true:
   id=ids.get(h) else break
   if id==0||id>parts.len: return none
@@ -238,7 +243,7 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
  if depth>=64: return false
  cur=*p; n=s.len; if cur>=n: return false
  mode=if _=fields: _BORROW else: _SKIP
- saved=pool.len; *p=cur+1; keys=_keys(map.mix_seed(s)^cur)
+ saved=pool.len; *p=cur+1; keys=_keys()
  while true:
   cur=*p; while cur<n&&(s[cur]==' '||s[cur]=='\t'): cur++
   if cur>=n: return false
@@ -270,7 +275,7 @@ _parse_into<L>(src str,items *vec.Vec<Item>,pool *str.Buf,max_items uint)!badtom
  pos=0; ln=1; line_start=0; cur_so=0; cur_sl=0; section=0; sn=src.len
  joined=str.buf_new(); plim=if sn<=0x1fff_ffff_ffff_f000: sn*4+4096 else: sn
  kest=sn>>5; kest min=4096; kest min=max_items
- keys=_keys(map.mix_seed(src)); if kest>=16 { keys.ids.reserve(kest); keys.parts.reserve(kest) }
+ keys=_keys(kest)
  while true:
   before=ln
   if !_skip_ws_nl(src,&pos,&ln,&line_start): fail badtoml

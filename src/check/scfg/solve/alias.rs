@@ -19,18 +19,13 @@ fn place_for_expr(cfg: &Scfg, eid: ExprId) -> u32 {
     }).unwrap_or(SC_NO)
 }
 
-fn tagged_key(base: u64, tag: u64) -> u64 {
-    if base == u64::MAX { return base; }
-    (base & !(0x0fff_ffffu64 << 24)) | ((tag & 0x0fff_ffff) << 24)
-}
-
-fn local_key(c: &Checked, cfg: &Scfg, eid: ExprId, name: &str, tag: u64) -> u64 {
+fn local_key(c: &Checked, cfg: &Scfg, eid: ExprId, name: &str) -> u64 {
     let root = root_key(cfg, place_for_expr(cfg, eid));
-    if root != u64::MAX { return tagged_key(root, tag); }
-    if name == "self" { return tagged_key((SC_ROOT_PARAM as u64) << 56, tag); }
+    if root != u64::MAX { return root; }
+    if name == "self" { return (SC_ROOT_PARAM as u64) << 56; }
     if let Some(sig) = cfg.function(c)
         && let Some(i) = sig.params.iter().position(|p| p.0 == name) {
-        return tagged_key((SC_ROOT_PARAM as u64) << 56 | (i as u64 + 1), tag);
+        return (SC_ROOT_PARAM as u64) << 56 | (i as u64 + 1);
     }
     u64::MAX
 }
@@ -58,31 +53,28 @@ pub(super) fn storage_pointer(c: &Checked, eid: ExprId, base: ExprId, name: &str
 /// Build a canonical key from the resolved root and field path.
 pub(super) fn expr_key(c: &Checked, cfg: &Scfg, eid: ExprId, _depth: u8) -> u64 {
     let mut cur = eid;
-    let mut fields = Vec::new();
-    for _ in 0..16 {
+    let mut fields = [0; 16];
+    let mut n = 0;
+    for _ in 0..fields.len() {
         let expr = c.program.arena.get_expr(cur).0;
         match expr {
             Expr::AddrOf(inner) | Expr::Deref(inner) | Expr::Try(inner) => cur = *inner,
             Expr::Cast { inner, .. } => cur = *inner,
-            Expr::Slice { base, .. } | Expr::Index { base, .. } => { fields.clear(); cur = *base; }
+            Expr::Slice { base, .. } | Expr::Index { base, .. } => { n = 0; cur = *base; }
             Expr::Field { base, name } => {
-                if storage_pointer(c, cur, *base, name) { fields.clear(); cur = *base; continue; }
+                if storage_pointer(c, cur, *base, name) { n = 0; cur = *base; continue; }
                 let Some(index) = field_index(c, cfg, cur) else { return u64::MAX };
-                fields.push(index); cur = *base;
+                fields[n] = index; n += 1; cur = *base;
             }
             Expr::Ident(_) => {
                 let root = match c.expr_res.get(&cur) {
                     Some(ExprRes::Global(g)) => (SC_ROOT_GLOBAL as u64) << 56 | g.0 as u64,
-                    Some(ExprRes::Local(name)) => local_key(c, cfg, cur, name, 0),
-                    Some(ExprRes::SelfField(_, index)) => { fields.push(*index as u64); (SC_ROOT_PARAM as u64) << 56 }
-                    Some(ExprRes::WithField(name, _, index)) => { fields.push(*index as u64); local_key(c, cfg, cur, name, 0) }
+                    Some(ExprRes::Local(name)) => local_key(c, cfg, cur, name),
+                    Some(ExprRes::SelfField(_, index)) => { fields[n] = *index as u64; n += 1; (SC_ROOT_PARAM as u64) << 56 }
+                    Some(ExprRes::WithField(name, _, index)) => { fields[n] = *index as u64; n += 1; local_key(c, cfg, cur, name) }
                     _ => return u64::MAX,
                 };
-                let (tag, conservative) = fields.iter().rev().fold((0u64, false), |(tag, uncertain), index| {
-                    let next = tag * 31 + index + 1;
-                    (next & 0x0fff_ffff, uncertain || *index >= 31 || next > 0x0fff_ffff)
-                });
-                return tagged_key(root, tag) | (u64::from(conservative) << 52);
+                return fields[..n].iter().rev().fold(root, |key, &index| compose_field(key, index));
             }
             _ => return u64::MAX,
         }

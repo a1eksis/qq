@@ -14,7 +14,7 @@ pub(super) fn overlap(a: u64, b: u64) -> bool {
     if a == b { return true; }
     if root_only(a) != root_only(b) { return false; }
     let (fa, fb) = (field_tag(a), field_tag(b));
-    // Field digits are 1..31. Wider digits and wrapped paths carry bit 52.
+    // Field digits are 1..31. Wider digits and saturated paths carry bit 52.
     let prefix = |parent, mut child| {
         while child > parent { child = (child - 1) / 31; }
         child == parent
@@ -28,34 +28,34 @@ pub(super) fn place_key(cfg: &Scfg, pid: u32) -> u64 {
     if p.projection_len == 0 { return base; }
     let start = p.projection_start as usize;
     let end = start.saturating_add(p.projection_len as usize).min(cfg.projections.len());
-    let mut tag = 0u64;
-    let mut deref = false;
+    let mut key = base;
     for pr in &cfg.projections[start..end] {
         match pr.kind {
-            SC_PROJ_FIELD => {
-                let next = tag * 31 + pr.value as u64 + 1;
-                deref |= pr.value >= 31 || next > 0x0fff_ffff;
-                tag = next & 0x0fff_ffff;
-            }
+            SC_PROJ_FIELD => key = compose_field(key, u64::from(pr.value)),
             SC_PROJ_INDEX => break,
-            SC_PROJ_DEREF => deref = true,
+            SC_PROJ_DEREF => key |= 1 << 52,
             _ => {}
         }
     }
-    base | (tag << 24) | if deref { 1 << 52 } else { 0 }
+    key
 }
 pub(super) fn root_key(cfg: &Scfg, pid: u32) -> u64 {
     cfg.places.get(pid as usize).map_or(u64::MAX, |p| ((p.root_kind as u64) << 56) | (p.root as u64 & 0x00ff_ffff))
 }
 pub(super) fn local_temp(k: u64) -> bool { matches!(root_kind(k), SC_ROOT_LOCAL | SC_ROOT_TEMP) }
+const SATURATED_PATH: u64 = 0x1fff_ffff << 24;
 pub(super) fn compose_field(base: u64, field: u64) -> u64 {
     if base == u64::MAX { return base; }
     let next = field_tag(base).saturating_mul(31).saturating_add(field).saturating_add(1);
-    let conservative = next > 0x0fff_ffff || field >= 31;
-    root_only(base) | ((next & 0x0fff_ffff) << 24) | (base & (1 << 52)) | (u64::from(conservative) << 52)
+    // Further projections of an overflowed path must reach the same fixed point.
+    if next > 0x0fff_ffff { return root_only(base) | SATURATED_PATH; }
+    root_only(base) | (next << 24) | (base & (1 << 52)) | (u64::from(field >= 31) << 52)
 }
 pub(super) fn copy_dep_place(place: u64, dst: u64, src: u64) -> Option<u64> {
-    if place == src { return Some(dst); }
+    if place == src {
+        // Saturated paths may stand for different suffixes, even when their keys agree.
+        return Some(if place != u64::MAX && place & SATURATED_PATH == SATURATED_PATH { dst | (1 << 52) } else { dst });
+    }
     if root_only(place) != root_only(src) { return None; }
     let (source, target, projected) = (field_tag(src), field_tag(dst), field_tag(place));
     if source == 0 && target == 0 {
@@ -198,6 +198,8 @@ mod tests {
         for _ in 0..7 { wrapped = compose_field(wrapped, 30); }
         assert_ne!(wrapped & (1 << 52), 0);
         assert!(overlap(wrapped, b));
+        assert_eq!(compose_field(wrapped, 0), wrapped);
+        assert_eq!(compose_field(wrapped, 31), wrapped);
         let dst = root + 1;
         assert_eq!(copy_dep_place(deep, dst, a), Some(compose_field(compose_field(dst, 3), 5)));
         assert_eq!(copy_dep_place(deep, dst | (1 << 52), root), Some((deep & !0xff00_0000_00ff_ffff) | dst | (1 << 52)));

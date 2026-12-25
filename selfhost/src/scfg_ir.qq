@@ -120,16 +120,12 @@ pkg place_key(c const *Scfg, pid uint) uint:
  p=c.places[pid]
  base=((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
  if p.projection_n==0: return base
- tag=0; deref=0
  for i in p.projection_s..p.projection_s+p.projection_n:
   pr=c.projections[i]
-  if pr.kind==SC_PROJ_FIELD:
-   nxt=(tag * 31) + pr.value + 1
-   if pr.value>=31 || nxt>0x0fffffff: deref=1 << 52
-   tag=nxt & 0x0fffffff
-  elif pr.kind==SC_PROJ_DEREF: deref=1 << 52
+  if pr.kind==SC_PROJ_FIELD: base=compose_field_key(base,pr.value)
+  elif pr.kind==SC_PROJ_DEREF: base|=1 << 52
   elif pr.kind==SC_PROJ_INDEX: break
- base | (tag << 24) | deref
+ base
 
 /// Root slot key stripping all field/index/deref projections.
 pkg root_key(c const *Scfg, pid uint) uint:
@@ -158,17 +154,23 @@ pkg keys_overlap(a, b uint) bool:
  if fa==0 || fb==0: return true
  ((a >> 52) & 1)!=0 || ((b >> 52) & 1)!=0 || fa==fb || _tag_is_prefix(fa, fb) || _tag_is_prefix(fb, fa)
 
+const _SATURATED_PATH=0x1fffffff << 24
+
 /// Compose a projected place key by appending `fidx` onto `base` (`p = &n.a` then `p.p` -> `n.a.p`).
 pkg compose_field_key(base, fidx uint) uint:
  if base==NO: return NO
  tag=key_field_tag(base)
  next=(tag * 31) + fidx + 1
- ov=if fidx>=31 || next>0x0fffffff: 1 << 52 else: 0
- key_root_only(base) | ((next & 0x0fffffff) << 24) | (base & (1 << 52)) | ov
+ // Further projections of an overflowed path must reach the same fixed point.
+ if next>0x0fffffff: return key_root_only(base) | _SATURATED_PATH
+ ov=if fidx>=31: 1 << 52 else: 0
+ key_root_only(base) | (next << 24) | (base & (1 << 52)) | ov
 
 /// Map a dependency place `place` from `src` (whole root or nested field) onto `dst`.
 pkg copy_dep_place(place, dst, src uint) uint:
- if place==src: return dst
+ if place==src:
+  // Saturated paths can stand for different suffixes.
+  return if place!=NO && (place & _SATURATED_PATH)==_SATURATED_PATH: dst | (1 << 52) else: dst
  sro=key_root_only(src); dro=key_root_only(dst)
  if key_root_only(place)!=sro: return NO
  st0=key_field_tag(src); dt0=key_field_tag(dst)

@@ -15,13 +15,13 @@ import sys
 import tempfile
 import time
 
+from ci_registry import DIGEST_TARGETS, Registry
 from safety_cfg_issue41 import CASES as ISSUE41_CASES
 from torture_output import run_cmd
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNERSHIP = ("tests/qq/owned_fn.qq", "tests/qq/packed_index.qq",
              "tests/qq/container_swap_before_drop.qq", "tests/qq/threading.qq")
-DIGEST_TARGETS = "interp-sh,interp-s0,c11,native,x86_64-linux,aarch64-linux,riscv64-linux,wasm32"
 
 
 def check_inventory() -> str:
@@ -65,7 +65,7 @@ def main() -> int:
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="qq_regressions_") as td:
         tmp = Path(td)
-        report = tmp / "soundness.json"
+        registry = Registry(qq, qqc, tmp)
         sanitized = tmp / "ownership.json"
         expected = Counter((path, name) for path in OWNERSHIP
                            for name in re.findall(r'^test\s+"([^"]+)"', (ROOT / path).read_text(), re.MULTILINE))
@@ -74,107 +74,12 @@ def main() -> int:
         alias = tmp / "alias"
         (tmp / "real").mkdir()
         alias.symlink_to("real", target_is_directory=True)
-        sh = ["--qq", qq]
-        both = [*sh, "--qqc", qqc]
-        pair = ["--stage0", qqc, "--selfhost", qq]
-        # Start long single-process compilations first. Keep nested worker pools small.
-        suites = {
-            "test_sigpipe": [*both, "--targets", "native,x86_64-linux,aarch64-linux,riscv64-linux"],
-            "test_reactor": [*sh, "--targets", "x86_64-linux", "aarch64-linux", "riscv64-linux"],
-            "test_signal_cgen": ["--selfhost", qq],
-            "test_rv64_traps": [*sh, "--proof-dir", str(tmp / "rv64_traps")],
-            "test_a64_traps": sh,
-            "test_x64_traps": sh,
-            "test_x64_last_byte": sh,
-            "test_c11_traps": ["--qq", qqc, "--selfhost", qq],
-            "test_debuginfo": sh,
-            "test_tls_webpki": [*sh, "--target", "x86_64-linux"],
-            "test_doctor": sh,
-            "test_cli_bench": sh,
-            "test_doc_html": sh,
-            "find": both,
-            "test_pkg_effects": sh,
-            "fuzz_tier3_parsers": [*sh, "--quick", "--fail-on-findings"],
-            # Includes safety_cfg_issue41 cases and diagnostic spans.
-            "safety_cfg_parity": [*pair, "--parallel"],
-            "fuzz_wave2b_proto": [*sh, "--quick", "--fail-on-findings"],
-            "fuzz_soundness": [*both, "--quick", "--jobs", "2", "--no-minimize", "--json-out", str(report)],
-            "test_process_capture": sh,
-            "test_fmt_source": both,
-            "test_warn_leaks": both,
-            "test_sqlite_binding": [*sh, "--seed", qqc],
-            "test_stage0_link_args": both,
-            "test_pkg_workspace": sh,
-            "test_pkg_link": sh,
-            "test_pkg_live_path": both,
-            "test_pkg_mvs": both,
-            "test_pkg_scope": both,
-            "test_pkg_vendor": both,
-            "test_pkg_security": sh,
-            "test_pkg_verify_security": sh,
-            "test_pkg_audit_completeness": sh,
-            "test_lsp_incremental": sh,
-            "lsp_session": sh,
-            "test_roots": [*sh, "--stage0", qqc],
-            "test_stdin_link": sh,
-            "lsp_refs_workspace": sh,
-            "test_extern_ffi": both,
-            "test_extern_pod": [*both, "--sanitize"],
-            "test_cli_lint": sh,
-            "test_scfg_const": pair,
-            "test_scfg_cutover_checks": ["--qq", qqc, "--selfhost", qq],
-            "test_scfg_captures": pair,
-            "test_scfg_captured_close": pair,
-            "test_introspection": sh,
-            "test_pkg_unsafe_policy": both,
-            "test_return_cleanup": both,
-            "test_dx_queries": sh,
-            "test_fs_at_setgid": [*sh, "--qqc", qqc],
-            "diff_fuzz": [*sh, "--stage0", qqc, "--batches", "4", "--jobs", "1", "--all-qemu"],
-            "test_kv_recovery": sh,
-            "test_fs_traversal": both,
-            "test_fs_exec_modes": [*sh, "--targets", "native,x86_64-linux,interp,wasm32,aarch64-linux,riscv64-linux"],
-            "crypto_oracle": [*both, "--targets", DIGEST_TARGETS],
-            "test_scfg_p1_13": [*pair, "--strict"],
-            "test_scfg_move": pair,
-            "test_scfg_projection_loans": pair,
-            "test_scfg_callback_invocation": pair,
-            "test_scfg_close_projection": pair,
-            "test_scfg_library_open_world": pair,
-            "test_scfg_open_world": pair,
-            "test_scfg_receiver_transitive": pair,
-            "test_scfg_drop_effects": pair,
-            "test_scfg_closure_inputs": pair,
-            "test_scfg_closure_owners": pair,
-            "test_scfg_closure_call_capture": pair,
-            "test_scfg_invocation_loans": pair,
-            "test_scfg_scalar_anchors": pair,
-            "test_scfg_slots": pair,
-            "test_scfg_vector_index": pair,
-            "test_scfg_callback_closes": pair,
-            "test_scfg_return_globals": pair,
-            "test_scfg_cutover_globals": pair,
-            "test_scfg_realloc": pair,
-            "test_scfg_transitive": pair,
-            "test_x64_simd": sh,
-            "test_x64_find": ["--stage0", qqc, "--candidate-compiler", qq],
-            "test_dir_limits": sh,
-            "test_audit_tcb": sh,
-            "test_safety_cfg_cutover": [],
-            "test_array_slice_escape": pair,
-            "test_global_init_safety": pair,
-            "test_x64_wrapper_inline": sh,
-            "test_sys_stdlib": sh,
-            "test_pkg_manifest": sh,
-            "test_c11_sync": both,
-            "test_self_rebind_safety": ["--stage0", qqc, "--selfhost", qq],
-        }
-        jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}
+        jobs = {}
         jobs["ownership_diff"] = [qq, "test", "--diff", "--json", "--release", "-t",
                                    "x86_64-linux", *OWNERSHIP]
         jobs["ownership_interp"] = [qq, "test", "--json", "--release", "-t", "interp", *OWNERSHIP]
         jobs["ownership_sanitizers"] = [
-            sys.executable, "bench/torture_sanitizers.py", *both, "--suite", "examples",
+            sys.executable, "bench/torture_sanitizers.py", *registry.both, "--suite", "examples",
             "--examples-filter", ",".join(OWNERSHIP), "--no-batch", "-j", "2",
             "--json-out", str(sanitized),
         ]
@@ -183,11 +88,12 @@ def main() -> int:
             "--qq", qqc, "--selfhost", qq,
         ]
         for part in ("parser_lexer", "sema_mono_const", "agent_cli"):
-            jobs[part] = [sys.executable, "bench/torture_frontend.py", *pair, "--suite", part]
-        jobs["guide"] = [sys.executable, "scripts/sync_guide.py", *sh]
+            jobs[part] = [sys.executable, "bench/torture_frontend.py", *registry.pair, "--suite", part]
+        jobs["guide"] = [sys.executable, "scripts/sync_guide.py", *registry.sh]
         jobs["http_framing"] = [qq, "test", "--diff", "--json", "--release", "-t",
                                 "x86_64-linux", "tests/qq/http_framing.qq"]
         jobs["TMPDIR alias"] = [qq, "test", "--json", "-t", "wasm32", "--release", "tests/qq/fs_module.qq"]
+        registry.discover(jobs)
 
         def run(item):
             name, cmd = item
@@ -198,7 +104,7 @@ def main() -> int:
                 status = "timeout" if expired else f"exit {rc}"
                 raise ValueError(f"{status}\n{out}{err}")
             if name == "fuzz_soundness":
-                check_soundness(report)
+                check_soundness(registry.report)
             elif name == "safety_cfg_parity":
                 result = json.loads(out)
                 missing = ISSUE41_CASES.keys() - set(result["cases"])
@@ -307,6 +213,7 @@ def main() -> int:
 
         failures = 0
         with ThreadPoolExecutor(6) as pool:
+            # Start long single-process compilations first. Keep nested worker pools small.
             heavy_first = ("fuzz_tier3_parsers", "safety_cfg_parity", "diff_fuzz", "fuzz_soundness",
                            "test_roots", "test_stdin_link", "lsp_refs_workspace",
                            "verify_marks", "fuzz_wave2b_proto", "test_process_capture",
@@ -314,6 +221,9 @@ def main() -> int:
                            "test_pkg_audit_completeness", "test_scfg_projection_loans", "test_lsp_incremental",
                            "safety_matrix_owner_drops")
             priority = {name: i for i, name in enumerate(heavy_first)}
+            missing = priority.keys() - jobs.keys() - {"verify_marks"}
+            if missing:
+                raise ValueError(f"missing priority suites: {sorted(missing)}")
             ordered = sorted([*jobs.items(), ("verify_marks", None)],
                              key=lambda item: (item[0] not in priority,
                                                priority.get(item[0], 0), item[0]))

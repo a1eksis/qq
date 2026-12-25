@@ -1,0 +1,10 @@
+def suites(c):
+    return [
+        ("fuzz_soundness", [*c.both, "--quick", "--jobs", "2", "--no-minimize", "--json-out", str(c.report)]),
+        ("test_array_slice_escape", c.pair),
+        ("test_audit_tcb", c.sh),
+        ("test_global_init_safety", c.pair),
+        ("test_return_cleanup", c.both),
+        ("test_self_rebind_safety", c.pair),
+        ("test_warn_leaks", c.both),
+    ]

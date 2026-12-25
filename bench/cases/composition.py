@@ -299,7 +299,8 @@ main() uses state:
          _LATE_GLOBAL.replace(' uses io: puts("done")', ': _=n'), selfhost_strict=True),
     _run("late_iface", _LATE_IFACE),
     Case("compose_late_iface_missing", "cap", "check", "err:E116",
-         _LATE_IFACE.replace("RatePer.weight", "RatePer.other"), must_contain=("weight",), selfhost_strict=True),
+         _LATE_IFACE.replace("RatePer.weight", "RatePer.other"),
+         must_contain=(":9:15: error[E116]: type 'RatePer' does not implement interface 'Rate': missing method 'weight'",), selfhost_strict=True),
     Case("compose_late_error", "cap", "check", "err:E104", """struct Box<T>: n T
 gate<T>(x T) uint!bad { x!=0 else other; 2 }
 Box<T>.close(): _=gate(n) !bad: 0

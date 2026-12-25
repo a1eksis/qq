@@ -167,8 +167,28 @@ impl Checker<'_> {
         self.erased.bounds.iter().any(|b| b.2.is_some())
     }
 
+    pub(super) fn fn_value(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, exp_in: Option<TyId>, span: Span) -> TyId {
+        if let Some(cty) = self.fn_as_closure(ctx, id, fid, exp_in, span) { return cty; }
+        self.apply_call(ctx, fid, super::effects::EdgeKind::Call);
+        if ctx.report {
+            let sig = &self.fns[fid.0 as usize];
+            if sig.fallible || !sig.errs.is_empty() {
+                let name = sig.name.split_once('$').map_or(sig.name.as_str(), |(base, _)| base);
+                let target = match exp_in {
+                    Some(t) if matches!(self.types.get(t), Ty::Closure { .. } | Ty::FnPtr { .. }) || self.types.erased_signature(t).is_some() =>
+                        format!("'{}'", self.types.display(t)),
+                    _ => "function pointer".into(),
+                };
+                self.diags.error("E116", span, format!("cannot convert fallible function '{name}' to {target} (handle errors in a wrapper)"));
+                return self.types.error;
+            }
+            self.expr_res.insert(id, ExprRes::FnVal(fid));
+        }
+        self.fn_ptr_ty(fid)
+    }
+
     // Coerce a top-level function value `fn(...)` to a non-capturing `Fn(...)` closure.
-    pub(super) fn fn_as_closure(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, exp_in: Option<TyId>, span: Span) -> Option<TyId> {
+    fn fn_as_closure(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, exp_in: Option<TyId>, span: Span) -> Option<TyId> {
         let to = exp_in?;
         let Ty::Closure { params: ep, ret: er, effects: ee } = self.types.get(to).clone() else { return None };
         self.record_caller(ctx, fid);

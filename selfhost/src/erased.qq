@@ -165,8 +165,25 @@ pkg check_escape(sm *Sema, sum *safety_sum.SafetySum, from uint) uses alloc mem 
    if target==NO || !sum.stores_to_global(target,0): continue
    err_code(sm.ctx,"E122",ex.file,ex.line,ex.col,retention_message(phase!=0))
 
+pkg fn_value(fc *chk.FnCtx, id, fid, ein uint) uint uses alloc mem io:
+ ct=_fn_as_closure(fc,id,fid,ein)
+ if ct!=NO: return ct
+ sm=fc.sm
+ fc.record_call(fid); safety_util.apply_effects(fc,fid,false)
+ if fc.report && (sm.fns[fid].fallible || sm.fns[fid].err_n>0):
+  ex=sm.ctx.exprs[id]; f=sm.fns[fid]
+  name=if f.is_mono && f.decl!=0: sm.ctx.fndecls[(f.decl as uint)-1].name else: f.name
+  typed=ein<sm.tys.len && ((sm.tys[ein].kind in K_CLOSURE,K_FNPTR) || signature(sm,ein)!=NO)
+  target=if typed: sm.fmt_ty(ein) else: "function pointer"
+  quote=if typed: "'" else: ""
+  msg=f"cannot convert fallible function '{name}' to {quote}{target}{quote} (handle errors in a wrapper)"
+  err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+  return T_ERR
+ sm.einfo[id].rk=RK_FNVAL; sm.einfo[id].r1=fid
+ infer.fn_ptr_ty(fc,fid)
+
 // Coerce a top-level function value `fn(...)` to a non-capturing `Fn(...)` closure.
-pkg fn_as_closure(fc *chk.FnCtx, id, fid, ein uint) uint uses alloc mem:
+_fn_as_closure(fc *chk.FnCtx, id, fid, ein uint) uint uses alloc mem:
  sm=fc.sm
  if ein==NO || ein>=sm.tys.len || sm.tys[ein].kind!=K_CLOSURE: return NO
  fc.record_caller(fid)

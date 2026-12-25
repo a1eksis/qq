@@ -333,10 +333,13 @@ check_resolved_expr(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint) uint uses alloc mem
        return tin
      sm.einfo[eid].iface_impl=ii
   return tin
- if fc.report && ft.kind == K_STRUCT:
-  err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", owned.diagnostic_type(sm,fr), "' to interface (pass pointer)") })
- elif fc.report:
-  err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", sm.fmt_ty(fr), "' to interface") })
+ if fc.report:
+  actual=owned.diagnostic_type(sm,fr)
+  msg=if ft.kind!=K_STRUCT: f"type mismatch: expected '{sm.fmt_ty(to)}', got '{actual}'"
+  elif eid<sm.ctx.exprs.len && sm.ctx.exprs[eid].kind==EK_IDENT:
+   f"cannot coerce '{actual}' to interface '{sm.fmt_ty(tin)}' (pass '&{sm.ctx.exprs[eid].s}' for a '*{actual}')"
+  else: f"cannot coerce '{actual}' to interface '{sm.fmt_ty(tin)}' (pass a pointer, as in '&value')"
+  err_code(sm.ctx,"E116",fi,ln,col,sm.ctx.sp.take(&msg))
  tin
 
 _iface_error(ctx *Ctx, fi, ln, col uint, name, reason str, code str="E116") uint:
@@ -344,25 +347,38 @@ _iface_error(ctx *Ctx, fi, ln, col uint, name, reason str, code str="E116") uint
  err_code(ctx, code, fi, ln, col, ctx.sp.take(&msg))
  NO
 
+_bad_impl(sm *Sema, sid, fi, ln, col uint, name str, reason Buf) uint uses alloc mem io:
+ receiver=sm.mk_struct(sid)
+ msg=f"method '{owned.diagnostic_type(sm,receiver)}.{name}' {reason.as_str()}"
+ err_code(sm.ctx,"E116",fi,ln,col,sm.ctx.sp.take(&msg))
+ NO
+
 _satisfies_iface(sm *Sema, sid uint, iid uint, fi uint, ln uint, col uint) uint:
  k = (iid << 32) | sid
  if idx = sm.iimpl_map.get(k): return idx
- inf = sm.ifaces[iid]; snm = sm.structs[sid].name
+ inf = sm.ifaces[iid]
  use fids = vec.with_cap<uint>(inf.im_n)
  for j..inf.im_n:
   im = sm.imethods[inf.im_s + j]; kb byte[128]
   fid = trust { sm.method_map.get(pool.key_mi_buf(kb, sid, im.name, &sm.ctx.sp)) } ?? NO
   if fid == NO:
-   msg = f"{snm} missing interface method {im.name}"
+   receiver=sm.mk_struct(sid)
+   msg=f"type '{owned.diagnostic_type(sm,receiver)}' does not implement interface '{inf.name}': missing method '{im.name}'"
    err_code(sm.ctx, "E116", fi, ln, col, sm.ctx.sp.take(&msg))
    return NO
   fn_ = sm.fns[fid]
-  if fn_.fallible || fn_.err_n > 0: return _iface_error(sm.ctx, fi, ln, col, im.name, "cannot be fallible")
-  if fn_.par_n != im.par_n: return _iface_error(sm.ctx, fi, ln, col, im.name, "param count mismatch")
+  if fn_.fallible || fn_.err_n > 0:
+   return _bad_impl(sm,sid,fi,ln,col,im.name,f"cannot be fallible to implement '{inf.name}'")
+  if fn_.par_n != im.par_n:
+   return _bad_impl(sm,sid,fi,ln,col,im.name,f"has {fn_.par_n} param(s), '{inf.name}' expects {im.par_n}")
   for pi..im.par_n:
-   if sm.fparams[fn_.par_s + pi].ty != sm.fparams[im.par_s + pi].ty:
-    return _iface_error(sm.ctx, fi, ln, col, im.name, "param type mismatch")
-  if fn_.ret != im.ret: return _iface_error(sm.ctx, fi, ln, col, im.name, "return type mismatch")
+   actual=sm.fparams[fn_.par_s+pi].ty; expected=sm.fparams[im.par_s+pi].ty
+   if actual!=expected:
+    reason=f"parameter {pi+1} has type '{sm.fmt_ty(actual)}', '{inf.name}' expects '{sm.fmt_ty(expected)}'"
+    return _bad_impl(sm,sid,fi,ln,col,im.name,reason)
+  if fn_.ret != im.ret:
+   reason=f"returns '{sm.fmt_ty(fn_.ret)}', '{inf.name}' expects '{sm.fmt_ty(im.ret)}'"
+   return _bad_impl(sm,sid,fi,ln,col,im.name,reason)
   fids.push(fid)
  sm.intern_iface_impl(iid, sid, &fids)
 

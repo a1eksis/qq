@@ -257,7 +257,35 @@ main() uses alloc:
     Case("f035_fn_to_owned_fn_e116", "temporal", "check", "err:E116",
          "_inc(x uint) uint: x + 1\ntake(f OwnedFn(uint) uint) uint uses alloc: f(2)\nf() uint uses alloc: take(_inc)\n", selfhost_strict=True),
     Case("f035_fn_to_closure_fallible_e116", "temporal", "check", "err:E116",
-         "_may(x uint) uint!bad { if x == 0: fail bad; x }\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_may)\n", selfhost_strict=True),
+         "_may(x uint) uint!bad { if x == 0: fail bad; x }\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_may)\n",
+         must_contain=(":3:15: error[E116]: cannot convert fallible function '_may' to 'Fn(uint) uint' (handle errors in a wrapper)",),
+         must_not_contain_re=r"(?s)error\[E116\].*error\[E116\]", selfhost_strict=True),
+    Case("callback_conversion_context", "temporal", "check", "err:E116",
+         """_may<T>(x T) T!bad { if x==0: fail bad; x }
+run(f Fn(uint) uint) uint: f(1)
+ptr(f fn(uint) uint) uint: f(1)
+own(f OwnedFn(uint) uint) uint uses alloc: f(1)
+bad(ok bool) uses alloc:
+ _=run(_may<uint>)
+ _=ptr(_may<uint>)
+ _=own(_may<uint>)
+ f Fn(uint) uint=if ok { _may<uint> } else: |x| x
+ _=f(1)
+""", min_count=4, must_contain=("function '_may' to 'Fn(uint) uint'", "function '_may' to 'fn(uint) uint'",
+                                     "function '_may' to 'OwnedFn(uint) uint'"),
+         must_not_contain_re=r"type mismatch|\$u64", selfhost_strict=True),
+    Case("interface_method_context", "temporal", "check", "err:E116",
+         """iface Rate: weight(x uint) uint
+struct Box<T>: n T
+Box<T>.weight(x T) uint: 1
+apply(r Rate) uint: r.weight(1)
+bad():
+ b=Box<str>{"hi"}
+ _=apply(&b)
+ item=Box<uint>{3}
+ _=apply(item)
+""", min_count=2, must_contain=("method 'Box<str>.weight' parameter 1 has type 'str', 'Rate' expects 'uint'",
+                                     "cannot coerce 'Box<uint>' to interface 'Rate' (pass '&item' for a '*Box<uint>')"), selfhost_strict=True),
     Case("f035_fn_to_closure_default_arity_e116", "temporal", "check", "err:E116",
          "_add(a uint, b uint = 1) uint: a + b\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_add)\n", selfhost_strict=True),
     # Map<K, V> rejects unsupported key types at the caller site with OwnedStrMap hint

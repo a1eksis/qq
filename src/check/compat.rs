@@ -3,30 +3,31 @@ use super::fx::FnCtx;
 use super::*;
 
 impl Checker<'_> {
-    fn satisfies_iface(&mut self, arena: &Arena, sid: StructId, iid: IfaceId) -> Result<u32, String> {
+    fn satisfies_iface(&mut self, arena: &Arena, sid: StructId, iid: IfaceId, receiver: TyId) -> Result<u32, String> {
         if let Some(&idx) = self.vtable_map.get(&(iid, sid)) { return Ok(idx); }
         self.ensure_iface_methods(arena, sid, iid, self.struct_spans[sid.0 as usize]);
-        let (sname, iname) = (&self.types.structs[sid.0 as usize].name, &self.types.ifaces[iid.0 as usize].name);
+        let sname = || self.diagnostic_type(receiver);
+        let iname = &self.types.ifaces[iid.0 as usize].name;
         let methods = &self.types.ifaces[iid.0 as usize].methods;
         let mut fns = Vec::with_capacity(methods.len());
         for m in methods {
             let Some(&fid) = self.method_map[sid.0 as usize].get(&m.name) else {
-                return Err(format!("type '{sname}' does not implement interface '{iname}': missing method '{}'", m.name));
+                return Err(format!("type '{}' does not implement interface '{iname}': missing method '{}'", sname(), m.name));
             };
             let sig = &self.fns[fid.0 as usize];
             if sig.fallible || !sig.errs.is_empty() {
-                return Err(format!("method '{sname}.{}' cannot be fallible to implement '{iname}'", m.name));
+                return Err(format!("method '{}.{}' cannot be fallible to implement '{iname}'", sname(), m.name));
             }
             if sig.params.len() != m.params.len() {
-                return Err(format!("method '{sname}.{}' has {} param(s), '{iname}' expects {}", m.name, sig.params.len(), m.params.len()));
+                return Err(format!("method '{}.{}' has {} param(s), '{iname}' expects {}", sname(), m.name, sig.params.len(), m.params.len()));
             }
             for (pi, ((_, pt, _), (_, mt))) in sig.params.iter().zip(&m.params).enumerate() {
                 if pt != mt {
-                    return Err(format!("method '{sname}.{}' param {} has type '{}', '{iname}' expects '{}'", m.name, pi + 1, self.types.display(*pt), self.types.display(*mt)));
+                    return Err(format!("method '{}.{}' parameter {} has type '{}', '{iname}' expects '{}'", sname(), m.name, pi + 1, self.types.display(*pt), self.types.display(*mt)));
                 }
             }
             if sig.ret != m.ret {
-                return Err(format!("method '{sname}.{}' returns '{}', '{iname}' expects '{}'", m.name, self.types.display(sig.ret), self.types.display(m.ret)));
+                return Err(format!("method '{}.{}' returns '{}', '{iname}' expects '{}'", sname(), m.name, self.types.display(sig.ret), self.types.display(m.ret)));
             }
             fns.push(fid);
         }
@@ -63,7 +64,7 @@ impl Checker<'_> {
                 if is_const {
                     self.diags.error("E116", span, "cannot box const pointer into interface");
                 } else {
-                    match self.satisfies_iface(arena, sid, iid) {
+                    match self.satisfies_iface(arena, sid, iid, inner) {
                         Ok(vt) => {
                             // The vtable is shared, but visibility depends on the site that boxes the pointer.
                             for &fid in &self.vtables[vt as usize].2 {
@@ -82,7 +83,11 @@ impl Checker<'_> {
             }
             if matches!(self.types.get(from), Ty::Struct(_)) {
                 let d = self.diagnostic_type(from);
-                self.diags.error("E116", span, format!("cannot coerce '{d}' to interface '{}' (pass '*{d}')", self.types.display(to_in)));
+                let hint = match arena.exprs.get(eid.0 as usize) {
+                    Some((Expr::Ident(name), _)) => format!("pass '&{name}' for a '*{d}'"),
+                    _ => "pass a pointer, as in '&value'".into(),
+                };
+                self.diags.error("E116", span, format!("cannot coerce '{d}' to interface '{}' ({hint})", self.types.display(to_in)));
                 return;
             }
         }

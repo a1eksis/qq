@@ -446,7 +446,7 @@ impl Checker<'_> {
                 (fl.cap_env.get(ci).copied().unwrap_or((0, 0)), fl.cap_dir.get(ci).copied().unwrap_or(0), fl.cap_glob.get(ci).copied().unwrap_or(false))
             } else if *is_s { ((1, 0), 1, false) }
             else { (fl.env.get(cn_).copied().unwrap_or((0, 0)), fl.direct.get(cn_).copied().unwrap_or(0), fl.glob_locals.contains(cn_)) };
-            cap_out |= ev.0;
+            if fl.in_lambda { cap_out |= ev.0; }
             cap_env.push(ev); cap_dir.push(dm); cap_glob.push(gl);
         }
         let mut sub = FlowCtx {

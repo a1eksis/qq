@@ -1061,11 +1061,11 @@ f_var() uses alloc sync panic:
  cb Fn(*str.Buf) uses alloc = |b| { saved = b.as_str() }
  lk.mutate(cb)
  _ = saved.len
-g_leak str = "lit"
-_leak_fn(b *str.Buf) uses alloc state: g_leak = b.as_str()
-f_fnval() uses alloc sync panic state:
+f_nested() uses alloc sync panic:
  lk = par.shared_lock(str.buf_from("hello"))
- lk.mutate(_leak_fn)
+ saved = "lit"
+ lk.mutate(|b| { inner = |s str| { saved = s }; inner(b.as_str()) })
+ _ = saved.len
 """, min_count=6, selfhost_strict=True),
 
     Case("sharedlock_callback_safe_ok", "temporal", "check", "pass", """import std/par

@@ -434,6 +434,14 @@ main() int uses io mem net:
     assert status == 0 and not plan, (target, status, plan)
 
 
+def _protect_guard(uc: Uc, allocs: dict[int, int], base: int, size: int, prot: int) -> int:
+    # The thread runtime protects the bottom of a fresh stack mapping.
+    if prot != 0 or not size or size % 4096 or size >= allocs.get(base, 0):
+        raise RuntimeError(f"unexpected mprotect({base:#x}, {size}, {prot})")
+    uc.mem_protect(base, size, prot)
+    return 0
+
+
 def _map_linux64(
     mu: Uc, binary: Path, machine: str, argv: list[bytes], env: tuple[bytes, ...], auxv: tuple[int, ...] = (),
 ) -> tuple[int, int, Callable[[int, int], None]]:
@@ -552,6 +560,8 @@ def run_elf_arm64(
             uc.emu_stop()
         elif nr == 222:  # mmap(addr, len, prot, flags, fd, off)
             uc.reg_write(a64c.UC_ARM64_REG_X0, alloc_region(x1))
+        elif nr == 226:  # mprotect(addr, len, PROT_NONE)
+            uc.reg_write(a64c.UC_ARM64_REG_X0, _protect_guard(uc, allocs, x0, x1, x2))
         elif nr == 215:  # munmap(addr, len)
             allocs.pop(x0, None)
             uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
@@ -1363,6 +1373,8 @@ def run_elf_rv64(
             uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
         elif nr == 222:  # mmap
             uc.reg_write(rvc.UC_RISCV_REG_A0, alloc_region(a1))
+        elif nr == 226:  # mprotect(addr, len, PROT_NONE)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, _protect_guard(uc, allocs, a0, a1, a2))
         elif nr == 215:  # munmap
             allocs.pop(a0, None)
             uc.reg_write(rvc.UC_RISCV_REG_A0, 0)

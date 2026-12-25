@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -123,7 +124,15 @@ func (r *row) json(line []byte) bool {
 	*r = row{LatencyMS: missing, Bytes: missing, Note: "\x00"}
 	const flags = json.ZeroCopy | json.DisallowUnknownFields | json.DontMatchCaseInsensitiveStructFields
 	rest, err := json.Parse(line, r, flags)
-	return err == nil && len(rest) == 0
+	if err != nil || len(rest) != 0 {
+		return false
+	}
+	// Six required fields leave no room for a duplicate unless there are
+	// extra colons. Check those and Unicode escapes with a strict decoder.
+	if bytes.Count(line, []byte(":")) > 6 || bytes.Contains(line, []byte("\\u")) {
+		return jsontext.Value(line).IsValid()
+	}
+	return true
 }
 
 // Bound the prefix before multiplying. CSV permits any number of leading zeroes.

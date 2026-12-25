@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use csv_core::{ReadRecordResult, Reader};
-use memchr::{memchr, memchr_iter};
+use memchr::{memchr, memchr_iter, memchr2};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -93,8 +93,8 @@ impl Row<'_> {
 
 // csv-core recovers malformed quotes. Check their boundaries before accepting a row.
 fn quoted_fields(mut s: &[u8]) -> bool {
-    while let Some(i) = memchr(b'"', s) {
-        if i != 0 && s[i - 1] != b',' {
+    while let Some(i) = memchr2(b'"', b'\r', s) {
+        if s[i] == b'\r' || (i != 0 && s[i - 1] != b',') {
             return false;
         }
         s = &s[i + 1..];
@@ -163,9 +163,14 @@ fn lines(path: &str, mut header: bool, mut visit: impl FnMut(&[u8])) -> Result<(
     let mut input = File::open(path)?;
     let mut chunk = [0; 64 * 1024];
     let mut pending = Vec::with_capacity(MAX_LINE + 3);
-    let mut emit = |line: &[u8]| -> Result<()> {
+    let mut emit = |line: &[u8], eof: bool| -> Result<()> {
         let body = &line[..line.len() - 1];
-        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        // Only a physical LF can end a CRLF pair.
+        let body = if eof {
+            body
+        } else {
+            body.strip_suffix(b"\r").unwrap_or(body)
+        };
         if header {
             if body != HEADER {
                 return Err("bad CSV header".into());
@@ -188,11 +193,11 @@ fn lines(path: &str, mut header: bool, mut visit: impl FnMut(&[u8])) -> Result<(
         for end in memchr_iter(b'\n', &chunk[..n]) {
             let part = &chunk[start..=end];
             if pending.is_empty() {
-                emit(part)?;
+                emit(part, false)?;
             } else {
                 let take = part.len().min(MAX_LINE + 3 - pending.len());
                 pending.extend_from_slice(&part[..take]);
-                emit(&pending)?;
+                emit(&pending, false)?;
                 pending.clear();
             }
             start = end + 1;
@@ -203,7 +208,7 @@ fn lines(path: &str, mut header: bool, mut visit: impl FnMut(&[u8])) -> Result<(
     }
     if !pending.is_empty() {
         pending.push(b'\n');
-        emit(&pending)?;
+        emit(&pending, true)?;
     }
     if header {
         return Err("missing CSV header".into());

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from build import HERE, ROOT, build, build_qq, digest, snapshot
+from apps.flagship import order
 import checks
 import fixtures
 
@@ -65,15 +66,6 @@ def host(cpus, work):
     volume = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE,FSTYPE", "-T", work], text=True)
     return dict(cpus=cpus, model=model, governor=governor, volume=volume.strip(), kernel=platform.release(), machine=platform.machine(),
                 siblings=siblings, pagesize=os.sysconf("SC_PAGE_SIZE"))
-
-
-def order(programs, index):
-    # A Williams square balances positions and immediate predecessors. For
-    # odd sizes, append the reversed square.
-    n = len(programs)
-    offsets = [j // 2 if j % 2 == 0 else n - 1 - j // 2 for j in range(n)]
-    row = [programs[(index + offset) % n] for offset in offsets]
-    return row[::-1] if n % 2 and index // n % 2 else row
 
 
 def sample(work, name, mode, query, cache, cpus, expected, file_count):

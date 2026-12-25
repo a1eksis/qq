@@ -94,10 +94,13 @@ Report.csv_line(p const *Policy,src str,region,scratch *str.Buf) bool uses alloc
  note=last else return false
  note.end_row&&str.is_utf8(note.val)&&add(p,service,local,status,latency,size,note.val)
 
+// ObjIter has already validated this string. Only escapes need decoding.
 decode(raw str,out *str.Buf) bool uses alloc:
  if raw.len < 2||raw[0]!='"': return false
+ text=raw[1..raw.len-1]
  out.clear()
- json.unescape_str(raw[1..raw.len-1],out) !_: return false
+ if str.index_of_byte(text,'\\')==none: out.push(text)
+ else: json.unescape_str(text,out) !_: return false
  true
 
 Report.json_line(p const *Policy,src str,region,note *str.Buf) bool uses alloc:
@@ -108,28 +111,39 @@ Report.json_line(p const *Policy,src str,region,note *str.Buf) bool uses alloc:
  size=0
  seen=0
  count=0
+ name=str.buf_new()
  while it.next() as kv:
   k,v=kv
   count++
-  if k=="service":
-   service=str.parse_u64_strict(v) !_: return false
-   seen|=1
-  elif k=="region":
-   if !decode(v,region): return false
-   seen|=2
-  elif k=="status":
-   status=str.parse_u64_strict(v) !_: return false
-   seen|=4
-  elif k=="latency_ms":
-   latency=str.parse_u64_strict(v) !_: return false
-   seen|=8
-  elif k=="bytes":
-   size=str.parse_u64_strict(v) !_: return false
-   seen|=16
-  elif k=="note":
-   if !decode(v,note): return false
-   seen|=32
-  else: return false
+  // Match a raw name first. Decode at most once, even for a literal backslash.
+  decoded=false
+  while true:
+   if k=="service":
+    service=str.parse_u64_strict(v) !_: return false
+    seen|=1
+   elif k=="region":
+    if !decode(v,region): return false
+    seen|=2
+   elif k=="status":
+    status=str.parse_u64_strict(v) !_: return false
+    seen|=4
+   elif k=="latency_ms":
+    latency=str.parse_u64_strict(v) !_: return false
+    seen|=8
+   elif k=="bytes":
+    size=str.parse_u64_strict(v) !_: return false
+    seen|=16
+   elif k=="note":
+    if !decode(v,note): return false
+    seen|=32
+   else:
+    if decoded: return false
+    name.clear()
+    json.unescape_str(kv.0,&name) !_: return false
+    k=name.as_str()
+    decoded=true
+    continue
+   break
  if !it.ok()||count!=6||seen!=63: return false
  if region.len==0||region.len > 32||!printable(region.as_str()): return false
  add(p,service,region.as_str()==p.region,status,latency,size,note.as_str())

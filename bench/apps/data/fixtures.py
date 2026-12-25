@@ -29,13 +29,20 @@ def escape(text):
 KEYS = set(COLUMNS)
 FIELD = r'(?:[^,"\r\n]*|"(?:""|[^"])*")'
 RECORD = re.compile(f"{FIELD}(?:,{FIELD}){{5}}")
-CONTROL = re.compile(r"[\x00-\x1f]")
+INVALID_TEXT = re.compile(r"[\x00-\x1f\ud800-\udfff]")
 
 
 def unsigned(s):
     if not s.isascii() or not s.isdigit():
         raise ValueError
     return int(s.lstrip("0") or "0")
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
 
 
 def records(stream):
@@ -48,7 +55,7 @@ def records(stream):
 def read_rows(folder):
     with (folder / INPUTS[1]).open("rb") as stream:
         lines = records(stream)
-        if next(lines) != HEADER.encode():
+        if next(lines, None) != HEADER.encode():
             raise ValueError("bad CSV header")
         for raw in lines:
             try:
@@ -69,11 +76,11 @@ def read_rows(folder):
             try:
                 if len(raw) > 8192:
                     raise ValueError
-                row = json.loads(raw.decode(), parse_int=unsigned)
+                row = json.loads(raw.decode(), parse_int=unsigned, object_pairs_hook=unique)
                 if type(row) is not dict or row.keys() != KEYS:
                     raise ValueError
                 yield [row[key] for key in COLUMNS]
-            except ValueError:
+            except (ValueError, RecursionError):
                 yield None
 
 
@@ -84,9 +91,8 @@ def valid(fields):
     return (all(type(n) is int for n in (service, status, latency, size))
             and 1 <= service <= 10**9 and 100 <= status <= 599
             and 0 <= latency <= 86400000 and 0 <= size <= 10**9
-            and type(region) is str and 1 <= len(region.encode()) <= 32
-            and type(note) is str and len(note.encode()) <= 256
-            and not CONTROL.search(region) and not CONTROL.search(note))
+            and type(region) is str and not INVALID_TEXT.search(region) and 1 <= len(region.encode()) <= 32
+            and type(note) is str and not INVALID_TEXT.search(note) and len(note.encode()) <= 256)
 
 
 def reference(folder):
@@ -181,11 +187,27 @@ def controls(root):
         with (folder / name).open("ab") as stream:
             stream.write(b"\r\n".join(rows))
     yield folder, reference(folder)
+    # Reject duplicate names after unescaping. Leave literal backslashes intact.
+    folder = root / "escapes"
+    small(folder, POLICY, [], [
+        line[:-1] + ',"bytes":3}', line[:-1] + r',"n\u006fte":"duplicate"}',
+        line.replace("note", r"n\u006fte"), line.replace("a,", r"\ud83d"),
+        line.replace("a,", r"\udc00"), line.replace("a,", r"\ud83dX\ude00"),
+        compact(dict(first, service=5, note="\\ud83d:\ufffd")),
+        compact(dict(first, service=6, note="😀")).replace("😀", r"\uD83D\uDE00"),
+    ])
+    yield folder, reference(folder)
+    folder = root / "bare-cr"
+    small(folder, POLICY, [], [])
+    with (folder / INPUTS[1]).open("ab") as stream:
+        stream.write(b"\r" + csv_ok + b"\n" + csv_ok + b"\r")
+    yield folder, reference(folder)
     folder = root / "bad-comment"
     small(folder, POLICY, [], [])
     (folder / INPUTS[0]).write_bytes(b"# \xff\n" + POLICY.encode())
     yield folder, None
-    bad = {"negative-zero": POLICY.replace("750", "-0"), "separator": POLICY.replace("750", "7_50"),
+    bad = {"comment-control": "# \x01\n" + POLICY, "comment-cr": "# a\rb\n" + POLICY,
+           "negative-zero": POLICY.replace("750", "-0"), "separator": POLICY.replace("750", "7_50"),
            "basic-string": POLICY.replace("'eu'", '"eu"'), "inline": POLICY.replace("500", "500 # threshold"),
            "nonliteral-flag": POLICY.replace("true", "'true'"), "quoted": POLICY.replace("500", "'500'"),
            "range": POLICY.replace("500", "600"),

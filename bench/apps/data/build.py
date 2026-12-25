@@ -1,4 +1,4 @@
-"""Build the six Linux programs in a fresh work directory, outside the source tree."""
+"""Build the seven Linux programs in a fresh work directory, outside the source tree."""
 import os
 import shutil
 import subprocess
@@ -9,7 +9,7 @@ from urllib.request import urlopen
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
-from apps.flagship import QQ_PROGRAMS, build_qq, compile_one, digest, source_sizes
+from apps.flagship import QQ_PROGRAMS, build_qq, compile_one, digest, source_sizes, source_snapshot
 from measure import require_tools, run
 
 QQ = "data.qq"
@@ -18,11 +18,13 @@ SOURCES = {
     "c": ["data.c"],
     "rust": ["rust/data.rs"],
     "go": ["go/data.go"],
+    "zig": ["data.zig"],
     "blood": ["blood/input.blood", "blood/main.blood", "blood/output.blood", "blood/policy.blood"],
 }
 MANIFESTS = ["rust/Cargo.toml", "rust/Cargo.lock", "go/go.mod", "go/go.sum", "blood/package.blood"]
-DRIVER = ["../flagship.py", "run.py", "build.py", "fixtures.py", "sample.c"]
-PROGRAMS = (*QQ_PROGRAMS, "c", "rust", "go", "blood")
+DRIVER = ["../flagship.py", "../../measure.py", "../../agent_cost/compare_langs.py",
+          "run.py", "build.py", "fixtures.py", "sample.c"]
+PROGRAMS = (*QQ_PROGRAMS, "c", "rust", "go", "zig", "blood")
 C_DEPS = {
     "yyjson": ("ibireme/yyjson/0.12.0/src",
                "ac2e9bbb2e2d9149d90878d40506a1d624fa0b33c979a11b61075c54782c6d6a",
@@ -37,8 +39,7 @@ C_DEPS = {
 
 
 def snapshot():
-    files = DRIVER + MANIFESTS + [p for names in SOURCES.values() for p in names]
-    return {f: digest(HERE / f) for f in files}
+    return source_snapshot(HERE, DRIVER, MANIFESTS, SOURCES)
 
 
 def dependencies(work, local):
@@ -64,19 +65,24 @@ def qq_build(work, qq):
 
 
 def build(work, qq, local):
-    require_tools(qq, "clang", "ld.lld", "cargo", "rustc", "go", "blood", "node", "strip")
+    require_tools(qq, "clang", "ld.lld", "cargo", "rustc", "go", "zig", "blood", "node", "strip", "taskset")
     hashes = snapshot()
-    for file in MANIFESTS + [f for key in ("rust", "go", "blood") for f in SOURCES[key]]:
+    compiler_hash = digest(qq)
+    copies = MANIFESTS + [f for key in ("rust", "go", "blood") for f in SOURCES[key]]
+    for file in copies:
         target = work / file
         target.parent.mkdir(exist_ok=True)
         shutil.copyfile(HERE / file, target)
     os.environ.update(GOCACHE=str(work / "gocache"), GOWORK="off", BLOOD_JOBS="2",
-                      CARGO_INCREMENTAL="0", RUSTC_WRAPPER="", GOMAXPROCS="2")
+                      CARGO_INCREMENTAL="0", RUSTC_WRAPPER="", GOMAXPROCS="2",
+                      ZIG_LOCAL_CACHE_DIR=str(work / "zig-local"), ZIG_GLOBAL_CACHE_DIR=str(work / "zig-global"))
     dependencies(work, local)
-    tools = {"qq": qq, "clang": "clang", "rustc": "rustc", "cargo": "cargo", "go": "go",
+    tools = {"qq": qq, "clang": "clang", "rustc": "rustc", "cargo": "cargo", "go": "go", "zig": "zig",
              "blood": "blood", "strip": "strip", "lld": "ld.lld"}
-    versions = {k: run([tool, "version" if k == "go" else "--version"], cwd=work).stdout.splitlines()[0]
-                for k, tool in tools.items()}
+    versions = {}
+    for name, tool in tools.items():
+        flag = "version" if name in ("go", "zig") else "--version"
+        versions[name] = run([tool, flag], cwd=work / "go" if name == "go" else work).stdout.splitlines()[0]
     programs, proof, safety = qq_build(work, qq)
     deps = work / "cdeps"
     c = ["clang", "-std=c17", "-D_POSIX_C_SOURCE=200809L", "-DcROUNDS=1", "-DdROUNDS=3",
@@ -88,14 +94,18 @@ def build(work, qq, local):
     go = ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-p", "2",
           "-o", work / "go/data", "data.go"]
     programs["go"] = compile_one(work, "go", go, work / "go", work / "go/data")
+    zig = ["zig", "build-exe", "-O", "fast", "-lc", HERE / "data.zig", f"-femit-bin={work / 'zig-data'}"]
+    programs["zig"] = compile_one(work, "zig", zig, work, work / "zig-data")
     blood = ["blood", "--db", work / "blood-db", "build", "--release", "--opt", "3"]
     programs["blood"] = compile_one(work, "blood", blood, work / "blood")
     run(["clang", "-std=c17", "-O2", "-static", "-s", HERE / "sample.c", "-o", work / "sample"])
     os.environ["GOMAXPROCS"] = "1"
     sizes = source_sizes(qq, HERE, SOURCES, ["fixtures.py"])
-    if snapshot() != hashes or any(digest(work / f) != hashes[f] for f in MANIFESTS):
-        raise ValueError("Sources or manifests changed while building")
+    if tuple(programs) != PROGRAMS:
+        raise ValueError("Incomplete build")
+    if digest(qq) != compiler_hash or snapshot() != hashes or any(digest(work / f) != hashes[f] for f in copies):
+        raise ValueError("Compiler, sources or manifests changed while building")
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
-    return dict(base_revision=head.stdout.strip(), tools=versions, python=sys.version, qq_sha256=digest(qq),
+    return dict(base_revision=head.stdout.strip(), tools=versions, python=sys.version, qq_sha256=compiler_hash,
                 sources=hashes, sizes=sizes, programs=programs, receipt=proof, safety=safety,
                 launcher_sha256=digest(work / "sample"), build_cpus=sorted(os.sched_getaffinity(0)))

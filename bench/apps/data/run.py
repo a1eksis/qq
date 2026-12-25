@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the qq pilot, prepare six clean builds, then measure byte-checked, interleaved runs."""
+"""Check qq-data, prepare seven clean builds, then measure byte-checked, interleaved runs."""
 import argparse
 import json
 import os
@@ -12,9 +12,12 @@ from pathlib import Path
 
 import fixtures
 from build import PROGRAMS, ROOT, build, digest, qq_build, snapshot
+from apps.flagship import order
 
 MIN_BYTES = 500 * 1024**2
 MAX_RSS_KIB = 64 * 1024
+BLOCK = 2 * len(PROGRAMS)
+LABELS = {"qq-direct": "qq (direct)", "qq-native": "qq (C11 + Clang)"}
 
 
 def command(work, program, folder):
@@ -71,13 +74,6 @@ def prepare(args, qq):
     print(f"{info['stream_bytes']:,} stream bytes, expected SHA-256 {info['inputs']['expected.out']['sha256']}")
 
 
-def orders(rounds):
-    # Each block is a Williams design. Every program appears once in every
-    # position and follows every other program once within a round.
-    for i in range(rounds):
-        yield [PROGRAMS[(k + i) % 6] for k in (0, 1, 5, 2, 4, 3)]
-
-
 def sample(work, cpu, name, expected):
     cmd = ["taskset", "-c", str(cpu), work / "sample", *command(work, name, work)]
     p = subprocess.run(cmd, capture_output=True, timeout=130)
@@ -90,6 +86,14 @@ def sample(work, cpu, name, expected):
 
 
 def verify(work, info):
+    if set(info["programs"]) != set(PROGRAMS):
+        raise ValueError("Incomplete program set")
+    if info["stream_bytes"] != sum(info["inputs"][f]["bytes"] for f in fixtures.INPUTS[1:]):
+        raise ValueError("Incorrect stream size")
+    direct = info["programs"]["qq-direct"]
+    receipt = json.loads((work / "receipt.json").read_text())
+    if receipt != info["receipt"] or not receipt["backend_verified"] or receipt["artifact_sha256"] != direct["sha256"]:
+        raise ValueError("Direct receipt does not match the measured executable")
     if snapshot() != info["sources"] or inputs(work) != info["inputs"]:
         raise ValueError("Source, input or reference changed since prepare")
     if digest(work / "sample") != info["launcher_sha256"]:
@@ -103,7 +107,9 @@ def host(cpu):
     cpuinfo = Path("/proc/cpuinfo").read_text().splitlines()
     model = next(s.split(":", 1)[1].strip() for s in cpuinfo if s.startswith("model name"))
     topo = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+    governor = topo.parent / "cpufreq/scaling_governor"
     return dict(model=model, kernel=platform.release(), arch=platform.machine(), cpu=cpu,
+                governor=governor.read_text().strip() if governor.is_file() else None,
                 siblings=(topo / "thread_siblings_list").read_text().strip(), gomaxprocs=1)
 
 
@@ -111,8 +117,8 @@ def measure(args):
     work = args.directory.resolve()
     if args.cpu not in os.sched_getaffinity(0):
         raise ValueError("Choose a CPU in the allowed affinity mask")
-    if args.rounds < 12 or args.rounds % 6:
-        raise ValueError("Use at least two complete six-round blocks")
+    if args.rounds < BLOCK or args.rounds % BLOCK:
+        raise ValueError(f"Use complete blocks of {BLOCK} rounds")
     path = args.json or work / "results.json"
     if path.exists():
         raise ValueError(f"Refusing to overwrite {path}")
@@ -120,15 +126,18 @@ def measure(args):
     verify(work, info)
     expected = (work / "expected.out").read_bytes()
     info["host"] = host(args.cpu)
+    info["labels"] = LABELS
     info["started_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     info["warmup"] = [sample(work, args.cpu, name, expected) for name in PROGRAMS]
     rounds = []
-    for i, order in enumerate(orders(args.rounds)):
-        rounds.append([sample(work, args.cpu, name, expected) for name in order])
+    for i in range(args.rounds):
+        rounds.append([sample(work, args.cpu, name, expected) for name in order(PROGRAMS, i)])
         print(f"Completed round {i + 1}/{args.rounds}", flush=True)
     verify(work, info)
     info["rounds"] = rounds
     full = info["stream_bytes"] >= MIN_BYTES
+    if full and any(s["peak_kib"] is None for s in info["warmup"]):
+        raise ValueError("Missing warmup RSS")
     result = {}
     for name in PROGRAMS:
         observations = [s for row in rounds for s in row if s["program"] == name]
@@ -138,6 +147,7 @@ def measure(args):
         if full and None in peaks:
             raise ValueError(f"{name} missing peak RSS")
         result[name] = dict(median_ms=median, q1_ms=q1, q3_ms=q3, iqr_ms=q3-q1,
+                            mib_s=info["stream_bytes"] * 1000 / (1024**2 * median),
                             peak_kib=max(peaks) if None not in peaks else None)
     info["summary"] = result
     info["full_size"] = full
@@ -145,11 +155,12 @@ def measure(args):
         json.dump(info, out, indent=2)
         out.write("\n")
     print("Full workload" if full else "Small smoke run below 500 MiB")
-    print("program    median_ms    IQR_ms   peak_KiB      bytes  build_s  prod_o200k")
+    print("program           median_ms    IQR_ms     MiB/s   peak_KiB      bytes  build_s  prod_o200k")
     for name, row in result.items():
         exe = info["programs"][name]
         tokens = info["sizes"][exe["source"]]["prod_o200k"]
-        print(f"{name:10} {row['median_ms']:9.2f} {row['iqr_ms']:9.2f} {row['peak_kib'] or 'n/a':>10}"
+        print(f"{LABELS.get(name, name):17} {row['median_ms']:9.2f} {row['iqr_ms']:9.2f}"
+              f" {row['mib_s']:9.2f} {row['peak_kib'] or 'n/a':>10}"
               f" {exe['bytes']:10} {exe['compile_ns']/1e9:8.3f} {tokens:11}")
     print("Each program has test_o200k = 0 for language-specific tests.")
     print(f"Shared fixture and oracle use {info['sizes']['shared_fixture_o200k']} o200k_base tokens")
@@ -172,7 +183,7 @@ def main():
     timing = sub.add_parser("measure", help="run and verify an existing preparation")
     timing.add_argument("directory", type=Path)
     timing.add_argument("--cpu", type=int, required=True)
-    timing.add_argument("--rounds", type=int, default=12)
+    timing.add_argument("--rounds", type=int, default=BLOCK, help=f"Positive multiple of {BLOCK}")
     timing.add_argument("--json", type=Path, help="new output path, defaults to DIRECTORY/results.json")
     args = p.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":

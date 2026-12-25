@@ -55,9 +55,33 @@ priv fn csv_record(d: [u8]) -> Event fails { Invalid, std.Malformed } {
     Event { service, r#region, status, latency_ms, bytes, note }
 }
 
+// std.json replaces lone UTF-16 surrogates with U+FFFD. Check the
+// pairing in the source and leave the other escape rules to the decoder.
+priv fn paired(d: [u8]) -> bool {
+    let at: u64 = 0
+    let high = false
+    while at < d.len() {
+        let i = d.find_byte(at, d.len(), '\\')
+        if i == d.len() { break }
+        if high && i != at { return false }
+        at = i + 2
+        if d.len() - i < 6 || d[i + 1] != 'u' || (d[i + 2] != 'd' && d[i + 2] != 'D') {
+            if high { return false }
+            continue
+        }
+        let c = d[i + 3]
+        let low = (c >= 'c' && c <= 'f') || (c >= 'C' && c <= 'F')
+        if high != low { return false }
+        high = c == '8' || c == '9' || c == 'A' || c == 'B' || c == 'a' || c == 'b'
+        at = i + 6
+    }
+    !high
+}
+
 priv fn process(mut report: Report, cfg: Policy, line: [u8], csv: bool) {
     report.rows += 1
     try {
+        if !csv && !paired(line) { fail Invalid {} }
         let event = if csv { csv_record(line)? } else { std.json.decode_bytes<Event>(line)? }
         add(mut report, cfg, move event)
     } catch {

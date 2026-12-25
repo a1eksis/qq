@@ -18,6 +18,25 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def source_snapshot(here, driver, manifests, sources):
+    files = driver + manifests + [f for paths in sources.values() for f in paths]
+    hashes = {f: digest(here / f) for f in files}
+    std = hashlib.sha256()
+    for f in sorted((ROOT / "std").glob("*.qq")):
+        std.update(f.name.encode() + b"\0" + bytes.fromhex(digest(f)))
+    hashes["std/*.qq"] = std.hexdigest()
+    return hashes
+
+
+def order(programs, index):
+    # A Williams square balances positions and immediate predecessors. For
+    # odd sizes, append the reversed square.
+    n = len(programs)
+    offsets = [j // 2 if j % 2 == 0 else n - 1 - j // 2 for j in range(n)]
+    row = [programs[(index + offset) % n] for offset in offsets]
+    return row[::-1] if n % 2 and index // n % 2 else row
+
+
 def source_sizes(qq, here, files, shared_tests):
     sources = {p: (here / p).read_text(encoding="utf8") for names in files.values() for p in names}
     if any(len(source.splitlines()) > 500 for source in sources.values()):

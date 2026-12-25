@@ -1,5 +1,4 @@
 """Build equivalent search programs and record the inputs and executables."""
-import hashlib
 import os
 import shutil
 import subprocess
@@ -10,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
-from apps.flagship import build_qq, compile_one, digest, source_sizes
+from apps.flagship import build_qq, compile_one, digest, source_sizes, source_snapshot
 from measure import require_tools, run
 from checks import BYTE
 
@@ -25,13 +24,7 @@ DRIVER = ["build.py", "run.py", "sample.c", "../flagship.py", "../../measure.py"
 
 
 def snapshot():
-    files = DRIVER + MANIFESTS + [f for paths in SOURCES.values() for f in paths]
-    hashes = {f: digest(HERE / f) for f in files}
-    std = hashlib.sha256()
-    for f in sorted((ROOT / "std").glob("*.qq")):
-        std.update(f.name.encode() + b"\0" + bytes.fromhex(digest(f)))
-    hashes["std/*.qq"] = std.hexdigest()
-    return hashes
+    return source_snapshot(HERE, DRIVER, MANIFESTS, SOURCES)
 
 
 def compile_zig(work, header, lib):

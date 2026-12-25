@@ -7,6 +7,7 @@ def suites(c):
         ("test_closure_indirection", c.pair),
         ("test_global_init_safety", c.pair),
         ("test_lvalue_const_assign", c.pair),
+        ("test_method_ptr_getter", c.pair),
         ("test_ptr_minmax_assign", c.pair),
         ("test_return_cleanup", c.both),
         ("test_self_rebind_safety", c.pair),

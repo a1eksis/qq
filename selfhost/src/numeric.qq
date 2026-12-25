@@ -385,7 +385,9 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
 _valid_operand(sm *Sema, ty uint, logical bool) bool:
  if ty == NO: return true
  if ty == T_VOID: return false
- if sm.tys[ty].kind == K_FNPTR: return logical
+ k = sm.tys[ty].kind
+ if k == K_BOOL || k == K_FNPTR: return logical
+ if k == K_ENUM && !logical: return false
  bk_util.is_scalar(sm, ty)
 
 pkg invalid_operands(fc *FnCtx, before, fi, ln, col, a uint, b uint=NO, logical bool=false) bool uses io alloc mem:
@@ -421,8 +423,9 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  ft=check_expr_m(fc,first,aexp,peer)
  goal=if sr==INT_EXPR && right && !fc.sm.is_float(ft) && !fc.sm.is_opt(ft): NO elif ic && ft!=T_U64 && ft!=T_I64: _cmp_goal(fc,second,ft,false) else: ft
  st=check_expr_m(fc,second,goal,consts.MODE_CMP)
+ bit=op in BO_AND,BO_OR,BO_XOR
  shift=op in BO_SHL,BO_SHR
- if ft==st && T_BOOL<=ft<=T_I64 && !(shift && ft==T_BOOL): return if ic: T_BOOL else: ft
+ if ft==st && (if ic || bit: T_BOOL<=ft<=T_I64 else: T_U8<=ft<=T_I64): return if ic: T_BOOL else: ft
  lt=if right: st else: ft
  rt=if right: ft else: st
  if ic && (fc.sm.is_opt(lt) || fc.sm.is_opt(rt)):
@@ -447,8 +450,10 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  if fc.report && ((BO_OR<=op<=BO_SHR)||op==BO_REM) && (fc.sm.is_float(lt)||fc.sm.is_float(rt)):
   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"invalid binary operator on float")
  if ic { safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report); return T_BOOL }
+ if shift:
+  if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt): return T_ERR
+  return integer_rhs(fc.sm,lt,rt,ex.file,ex.line,ex.col,fc.report && fc.sm.ctx.errs==before)
  if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt, rt): return T_ERR
- if shift: return integer_rhs(fc.sm,lt,rt,ex.file,ex.line,ex.col,fc.report && fc.sm.ctx.errs==before)
  if fc.sm.can_widen(lt,rt): rt else: lt
 
 _operand(sm *Sema,id uint,v consts.CVal,ty uint,rep bool) ?uint uses alloc mem io:

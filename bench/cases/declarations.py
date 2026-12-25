@@ -522,10 +522,10 @@ main() uses alloc panic:
  assert(f"{f(1) catch lo|mask:x}"=="b")
  a=false; b=true
  assert(pick(1 !a|b {3})==2)
- assert(f"{lo+!a|mask:x}"=="b")
+ assert(f"{lo+(uint)!a|mask:x}"=="b")
  assert(f"{lo+(uint)!a|mask:x}"=="b")
  assert(f"{f(1) !a|b|c:
-  lo+!a|mask:x}"=="b")
+  lo+(uint)!a|mask:x}"=="b")
  a=true
  n=0
  if !a|b: n++

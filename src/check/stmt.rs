@@ -395,7 +395,8 @@ impl Checker<'_> {
             self.closure_assignment(arena, ctx, Some(target), value, vt, rhs_exp);
             self.check_compat_expr(arena, ctx, value, vt, rhs_exp, span);
         }
-        if !matches!(op, AssignOp::Set | AssignOp::QQ) { self.check_operands(ctx, &[tt], span, before, false); }
+        let allow_bool_bit = tt == self.types.bool_ && matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Xor);
+        if !matches!(op, AssignOp::Set | AssignOp::QQ) && !allow_bool_bit { self.check_operands(ctx, &[tt], span, before, false); }
     }
 
     fn check_return_val(&mut self, arena: &Arena, ctx: &mut FnCtx, val: Option<ExprId>, span: Span) {

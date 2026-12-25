@@ -264,7 +264,8 @@ impl Checker<'_> {
         if !ctx.report || self.diags.items.len() != before || operands.contains(&self.types.error) { return true; }
         let valid = |&t: &TyId| match self.types.get(t) {
             Ty::Void => false,
-            Ty::FnPtr { .. } => logical,
+            Ty::Bool | Ty::FnPtr { .. } => logical,
+            Ty::Enum(_) if !logical => false,
             _ => self.types.is_scalar(t),
         };
         if operands.iter().all(valid) { return true; }
@@ -343,10 +344,13 @@ impl Checker<'_> {
         if is_cmp {
             self.check_cmp_signs(ctx, lt, rt, span);
             self.types.bool_
-        } else if !self.check_operands(ctx, &[lt, rt], span, before, false) { self.types.error }
-        else if matches!(op, BinOp::Shl | BinOp::Shr) {
+        } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if !self.check_operands(ctx, &[lt], span, before, false) { return self.types.error; }
             self.integer_rhs(lt, rt, span, ctx.report && self.diags.items.len() == before, "shift count")
-        } else if self.types.can_widen(lt, rt) { rt } else { lt }
+        } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && lt == self.types.bool_ && rt == self.types.bool_ {
+            self.types.bool_
+        } else if !self.check_operands(ctx, &[lt, rt], span, before, false) { self.types.error }
+        else if self.types.can_widen(lt, rt) { rt } else { lt }
     }
 
     // Match the arithmetic precision of the checked expression at every node.
@@ -383,6 +387,42 @@ impl Checker<'_> {
             }
         };
         Some((self.cast_const(ConstVal::Float(v), ty), ty, None, is_uf))
+    }
+
+    pub(super) fn check_const_unary(&mut self, op: UnOp, ty: TyId, span: Span, report: bool) -> bool {
+        let msg = match op {
+            UnOp::Not if ty != self.types.str_ => return true,
+            UnOp::Not => "logical operators require scalar operands",
+            UnOp::Neg if self.types.is_int(ty) || self.types.is_float(ty) => return true,
+            UnOp::BitNot if self.types.is_int(ty) => return true,
+            UnOp::BitNot if self.types.is_float(ty) => "invalid bitwise operator on float",
+            UnOp::Neg | UnOp::BitNot => "arithmetic and bitwise operators require numeric operands",
+        };
+        if report { self.diags.error("E116", span, msg); }
+        false
+    }
+
+    pub(super) fn check_const_bin(&mut self, op: BinOp, lt: TyId, rt: TyId, span: Span, report: bool) -> bool {
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr) { return true; }
+        if op.is_cmp() {
+            if lt == rt || (self.types.is_int(lt) && self.types.is_int(rt)) { return true; }
+            if report { self.diags.error("E116", span, "comparison requires compatible scalar values"); }
+            return false;
+        }
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if !self.types.is_int(lt) {
+                if report { self.diags.error("E116", span, "arithmetic and bitwise operators require numeric operands"); }
+                return false;
+            }
+            if !self.types.is_int(rt) { self.integer_rhs(lt, rt, span, report, "shift count"); return false; }
+            return true;
+        }
+        if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && lt == self.types.bool_ && rt == self.types.bool_ {
+            return true;
+        }
+        if self.types.is_int(lt) && self.types.is_int(rt) { return true; }
+        if report { self.diags.error("E116", span, "arithmetic and bitwise operators require numeric operands"); }
+        false
     }
 
     pub(super) fn eval_const_bin(&self, op: BinOp, lv: ConstVal, rv: ConstVal, ty: TyId) -> Option<(ConstVal, TyId)> {

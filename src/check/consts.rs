@@ -269,6 +269,7 @@ impl Checker<'_> {
             }
             Expr::Unary { op, inner } => {
                 let (cv, ty, ex, uf) = self.eval_const_as(arena, mi, *inner, report, float, subst)?;
+                if !self.check_const_unary(*op, ty, span, report) { return None; }
                 if let (Some(t), UnOp::Neg, Some(e)) = (float, op, ex) && e.fits_float(t == self.types.f32_) {
                     return Some((ConstVal::Float(-(e.to_i128() as f64)), t, None, false));
                 }
@@ -286,7 +287,7 @@ impl Checker<'_> {
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
-                let hint = if op.is_cmp() { None } else { float };
+                let hint = if op.is_cmp() || matches!(op, BinOp::LogAnd | BinOp::LogOr) { None } else { float };
                 let left @ (lv, lt, le, _) = self.eval_const_as(arena, mi, *lhs, report, hint, subst)?;
                 let right @ (rv, rt, re, _) = self.eval_const_as(arena, mi, *rhs, report, hint, subst)?;
                 if matches!(lv, ConstVal::Str(_)) || matches!(rv, ConstVal::Str(_)) {
@@ -298,8 +299,9 @@ impl Checker<'_> {
                 if self.types.is_float(lt) || self.types.is_float(rt) || (hint.is_some() && le.is_some() && re.is_some()) {
                     return self.fold_float(arena, (*lhs, left), (*rhs, right), *op, hint, report);
                 }
+                if !self.check_const_bin(*op, lt, rt, span, report) { return None; }
                 if let (Some(a), Some(b)) = (le, re) { return self.eval_exact_bin(*op, a, b, lt, rt, span, report); }
-                let ty = if matches!(op, BinOp::Shl | BinOp::Shr) { self.integer_rhs(lt, rt, span, report, "shift count") }
+                let ty = if matches!(op, BinOp::Shl | BinOp::Shr) { lt }
                     else if le.is_some() { rt } else if re.is_some() { lt } else { self.unify_ty(lt, rt) };
                 self.eval_const_bin(*op, lv, rv, ty).map(|(v, t)| (v, t, None, false))
             }

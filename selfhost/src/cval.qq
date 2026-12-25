@@ -100,7 +100,7 @@ _unsigned_cty(bits uint) str: if bits <= 32: "uint32_t" else: "uint64_t"
 _uwidth_cty(bits uint) str: if bits == 8: "uint8_t" elif bits == 16: "uint16_t" elif bits == 32: "uint32_t" else: "uint64_t"
 _mask_bits(v, bits uint) uint: if bits == 8: v & 0xff elif bits == 16: v & 0xffff elif bits == 32: v & 0xffffffff else: v
 _bin_sym(op uint) str:
- match op { BO_ADD: "+", BO_SUB: "-", BO_MUL: "*", BO_DIV: "/", BO_AND: "&", BO_OR: "|", BO_XOR: "^", BO_EQ: "==", BO_NE: "!=", BO_LT: "<", BO_LE: "<=", BO_GT: ">", BO_GE: ">=", _: "+" }
+ match op { BO_ADD: "+", BO_SUB: "-", BO_MUL: "*", BO_DIV: "/", BO_REM: "%", BO_AND: "&", BO_OR: "|", BO_XOR: "^", BO_EQ: "==", BO_NE: "!=", BO_LT: "<", BO_LE: "<=", BO_GT: ">", BO_GE: ">=", _: "+" }
 
 _ew_int(g *CGen, ty, v uint) uses alloc mem:
  if ty == T_U64 { ewu(g, v); ew(g, "ULL"); return }
@@ -125,9 +125,9 @@ w_bin_spans(g *CGen, op, ty, ml, nl, mr, nr uint,line uint=0) uses alloc mem:
   uc = _unsigned_cty(t.a); sym = if op == BO_ADD: "+" elif op == BO_SUB: "-" else: "*"
   w(g, "(("); w(g, tc); w(g, ")(("); w(g, uc); w(g, ")("); eb_span_w(g, ml, nl); w(g, ")"); w(g, sym)
   w(g, "("); w(g, uc); w(g, ")("); eb_span_w(g, mr, nr); w(g, ")))"); return
- if t.kind == K_INT && (op == BO_DIV || op == BO_REM):
-  ic = if t.flag: "int64_t" else: "uint64_t"
-  fn_ = if t.flag: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
+ if t.kind != K_FLOAT && (op == BO_DIV || op == BO_REM):
+  sg = t.kind == K_INT && t.flag; ic = if sg: "int64_t" else: "uint64_t"
+  fn_ = if sg: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
   w(g, "(("); w(g, tc); w(g, ")"); w(g, fn_); wb(g,'('); if g.debug { wu(g,line); wb(g,',') }; wb(g,'('); w(g, ic); w(g, ")("); eb_span_w(g, ml, nl)
   w(g, "),("); w(g, ic); w(g, ")("); eb_span_w(g, mr, nr); w(g, ")))"); return
  if op == BO_SHL || op == BO_SHR:
@@ -350,8 +350,8 @@ _emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
   uc = _unsigned_cty(t.a)
   ew(g, "(("); ew(g, cty(g, op_ty)); ew(g, ")(("); ew(g, uc); ew(g, ")("); _emit_lhs(g, ltm, eb); ewb(g, ')'); ew(g, sym)
   ewb(g, '('); ew(g, uc); ew(g, ")("); emit_expr(g, ec); ew(g, ")))"); return
- if t.kind == K_INT && (op == BO_DIV || op == BO_REM):
-  if !t.flag:
+ if t.kind != K_FLOAT && (op == BO_DIV || op == BO_REM):
+  if t.kind == K_INT && !t.flag:
    k = const_u64(g.sm, ec, t.a)
    if k != 0:
     wt = _unsigned_cty(t.a)
@@ -362,11 +362,11 @@ _emit_bin_bare(g *CGen, eid, op, eb, ec, ty uint, wrap bool):
      else { ewb(g, '&'); ewu(g, k - 1); ew(g, sfx) }
     else { ew(g, if op == BO_DIV: "/" else: "%"); ewu(g, k); ew(g, sfx) }
     return
-  ic = if t.flag: "int64_t" else: "uint64_t"
-  if is_elid(g, eid):
+  sg = t.kind == K_INT && t.flag; ic = if sg: "int64_t" else: "uint64_t"
+  if t.kind == K_INT && is_elid(g, eid):
    ew(g, "(("); ew(g, cty(g, op_ty)); ew(g, ")((("); ew(g, ic); ew(g, ")("); _emit_lhs(g, ltm, eb)
    ew(g, if op == BO_DIV: "))/((" else: "))%(("); ew(g, ic); ew(g, ")("); emit_expr(g, ec); ew(g, "))))"); return
-  fn_ = if t.flag: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
+  fn_ = if sg: (if op == BO_DIV: "qq_sdiv" else: "qq_srem") else: (if op == BO_DIV: "qq_udiv" else: "qq_urem")
   ew(g, "(("); ew(g, cty(g, op_ty)); ewb(g, ')'); ew(g, fn_); ewb(g,'('); if g.debug { ewu(g,g.sm.ctx.exprs[eid].line); ewb(g,',') }; ewb(g,'('); ew(g, ic); ew(g, ")("); _emit_lhs(g, ltm, eb)
   ew(g, "),("); ew(g, ic); ew(g, ")("); emit_expr(g, ec); ew(g, ")))"); return
  if op == BO_SHL || op == BO_SHR:

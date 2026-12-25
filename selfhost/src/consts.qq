@@ -171,6 +171,31 @@ _cast_const(sm *Sema, cv CVal, ty uint) CVal:
    txt = join_su(&sm.ctx.sp, if neg: "-" else: "", if neg: 0 - cv.val else: cv.val, ".0")
  CVal{ok=true ty=ty val=v ftxt=txt is_fl=sm.is_float(ty)}
 
+_check_const_unary(sm *Sema, op, ty uint, ex Expr, rep bool) bool uses alloc mem io:
+ if op == UO_NOT:
+  if ty != T_STR: return true
+  if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "logical operators require scalar operands")
+  return false
+ if op == UO_NEG && (sm.is_int(ty) || sm.is_float(ty)): return true
+ if op == UO_BNOT && sm.is_int(ty): return true
+ if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, if op == UO_BNOT && sm.is_float(ty): "invalid bitwise operator on float" else: "arithmetic and bitwise operators require numeric operands")
+ false
+
+_check_const_bin(sm *Sema, op, lt, rt uint, ex Expr, rep bool) bool uses alloc mem io:
+ if op == BO_LAND || op == BO_LOR: return true
+ if is_cmp(op):
+  if lt == rt || (sm.is_int(lt) && sm.is_int(rt)): return true
+  if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "comparison requires compatible scalar values")
+  return false
+ if op in BO_SHL, BO_SHR:
+  if !sm.is_int(lt) { if rep { err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "arithmetic and bitwise operators require numeric operands") }; return false }
+  if !sm.is_int(rt) { _ = numeric.integer_rhs(sm, lt, rt, ex.file, ex.line, ex.col, rep); return false }
+  return true
+ if (op in BO_AND, BO_OR, BO_XOR) && lt == T_BOOL && rt == T_BOOL: return true
+ if sm.is_int(lt) && sm.is_int(rt): return true
+ if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "arithmetic and bitwise operators require numeric operands")
+ false
+
 eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO,ss uint=0,sn uint=0) CVal uses alloc mem io:
  ex = sm.ctx.exprs[eid]
  k = ex.kind
@@ -200,7 +225,7 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO,ss uint=0,sn uint=0) CVal
   return _cbad()
  if k == EK_UNARY:
   iv = eval_const(sm,mi,ex.b,rep,want,ss,sn)
-  if !iv.ok || iv.ty == T_STR: return _cbad()
+  if !iv.ok || !_check_const_unary(sm, ex.a, iv.ty, ex, rep): return _cbad()
   if ex.a == UO_NEG:
    if (want==T_F32 || want==T_F64) && iv.untyped && !iv.is_fl && !iv.ovf && numeric.fits_float(iv.mag,want):
     return CVal{ok=true ty=want val=numeric.float_bits(sm,iv.mag,!iv.is_neg,want) is_fl=true}
@@ -227,7 +252,7 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO,ss uint=0,sn uint=0) CVal
   return _cast_const(sm, iv, tt)
  if k == EK_BINARY:
   op=ex.a
-  goal=if !is_cmp(op) && (want==T_F32 || want==T_F64): want else: NO
+  goal=if !is_cmp(op) && op != BO_LAND && op != BO_LOR && (want==T_F32 || want==T_F64): want else: NO
   lv=eval_const(sm,mi,ex.b,rep,goal,ss,sn)
   rv=eval_const(sm,mi,ex.c,rep,goal,ss,sn)
   if !lv.ok || !rv.ok: return _cbad()
@@ -236,13 +261,17 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO,ss uint=0,sn uint=0) CVal
    return _cbad()
   if lv.is_fl || rv.is_fl || (goal!=NO && lv.untyped && rv.untyped):
    return numeric.fold(sm,ex,lv,rv,goal,rep)
-  if op == BO_LAND || op == BO_LOR: return _cbad()
+  if !_check_const_bin(sm, op, lv.ty, rv.ty, ex, rep): return _cbad()
+  if op == BO_LAND || op == BO_LOR:
+   az = if lv.untyped: lv.mag != 0 || lv.ovf else: lv.val != 0
+   bz = if rv.untyped: rv.mag != 0 || rv.ovf else: rv.val != 0
+   return CVal{ok=true ty=T_BOOL val=if (if op == BO_LAND: az && bz else: az || bz): 1 else: 0}
   if lv.untyped && rv.untyped: return _eval_exact_bin(sm, op, lv, rv, ex, rep)
   if (op == BO_DIV || op == BO_REM) && rv.val == 0: return _cbad()
   ty=lv.ty
-  if op in BO_SHL,BO_SHR: ty=numeric.integer_rhs(sm,lv.ty,rv.ty,ex.file,ex.line,ex.col,rep)
-  elif lv.untyped: ty=rv.ty
-  elif !rv.untyped: ty=sm.unify(lv.ty,rv.ty)
+  if !(op in BO_SHL,BO_SHR):
+   if lv.untyped: ty=rv.ty
+   elif !rv.untyped: ty=sm.unify(lv.ty,rv.ty)
   res = eval_int_op(sm, op, lv.val, rv.val, ty)
   return CVal{ok=true ty=if is_cmp(op): T_BOOL else: ty val=res ftxt="" is_fl=false}
  _cbad()
@@ -301,9 +330,10 @@ _step_const_array(sm *Sema, mi uint, dl Decl, mk str, rep bool) bool uses alloc 
  for i..want:
   el_id = ctx.ids[vex.a + i]; elex = ctx.exprs[el_id]
   if !rep && (elex.kind == EK_INT || elex.kind == EK_FLOAT || elex.kind == EK_BOOL || elex.kind == EK_CHAR): continue
+  ep = ctx.errs
   cv = eval_const(sm, mi, el_id, rep, et)
   if !cv.ok:
-   if rep: err_code(ctx, "E124", elex.file, elex.line, elex.col, "const array element must be a compile-time constant")
+   if rep && ctx.errs == ep: err_code(ctx, "E124", elex.file, elex.line, elex.col, "const array element must be a compile-time constant")
    ok = false; break
   if !rep: continue
   if !_check_const_target(sm, "", cv, et, elex.file, elex.line, elex.col) { ok = false; break }

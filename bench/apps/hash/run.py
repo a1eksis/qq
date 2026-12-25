@@ -9,11 +9,11 @@ import random
 import shlex
 import shutil
 import statistics
-import struct
 import subprocess
 import sys
 import tempfile
 import time
+import hash_report
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +24,7 @@ TREATMENTS = tuple((name, mode) for name in BIN_NAMES for mode in MODES)
 BLOCK = len(TREATMENTS)
 SCHEDULE = f"Williams-{BLOCK}"
 VARIANTS = ("small", "large", "edge")
+tree_fingerprint = hash_report.tree_fingerprint
 
 
 def digest(path):
@@ -35,57 +36,27 @@ def digest(path):
 
 def source_snapshot():
     names = ("hash.qq", "hash.c", "hash.go", "rust/hash.rs", "rust/Cargo.toml", "rust/Cargo.lock", "hash.zig", "hash.blood",
-             "package.blood", "fixtures.py", "run.py", "timer.c", "README.md")
+             "package.blood", "fixtures.py", "run.py", "hash_report.py", "timer.c", "README.md")
     paths = [HERE / name for name in names] + sorted((REPO / "std").rglob("*.qq"))
     return {str(path.relative_to(REPO)): digest(path) for path in paths}
 
 
-def tree_fingerprint(root):
-    h = hashlib.sha256()
-    entries = sorted(root.rglob("*"), key=lambda path: os.fsencode(path.relative_to(root)))
-    for path in entries:
-        name = os.fsencode(path.relative_to(root))
-        h.update(struct.pack("<I", len(name)))
-        h.update(name)
-        if path.is_symlink():
-            target = os.fsencode(os.readlink(path))
-            h.update(b"L" + struct.pack("<I", len(target)) + target)
-        elif path.is_dir():
-            h.update(b"D")
-        elif path.is_file():
-            h.update(b"F" + struct.pack("<Q", path.stat().st_size))
-            h.update(bytes.fromhex(digest(path)))
-        else:
-            h.update(b"O")
-    return h.hexdigest()
-
-
 def source_tokens(qq):
-    try:
-        import tiktoken
-        if not hasattr(tiktoken, "get_encoding"):
-            raise ImportError("module does not expose the tiktoken API")
-    except ImportError:
-        sys.modules.pop("tiktoken", None)
-        roots = [Path(os.environ.get("QQ_TIKTOKEN_PATH", ""))]
-        loaded = False
-        for root in roots:
-            if not root.is_dir():
-                continue
-            if not (root / "tiktoken").is_dir() and root.name == "tiktoken":
+    for directory in (None, os.environ.get("QQ_TIKTOKEN_PATH")):
+        if directory:
+            root = Path(directory)
+            if root.name == "tiktoken" and not (root / "tiktoken").is_dir():
                 root = root.parent
-            if str(root) not in sys.path:
-                sys.path.insert(0, str(root))
-            try:
-                import tiktoken
-                if hasattr(tiktoken, "get_encoding"):
-                    loaded = True
-                    break
-            except ImportError:
-                pass
-            sys.modules.pop("tiktoken", None)
-        if not loaded:
-            raise RuntimeError("install tiktoken or set QQ_TIKTOKEN_PATH for o200k_base counts")
+            sys.path.insert(0, str(root))
+        try:
+            import tiktoken
+            if hasattr(tiktoken, "get_encoding"):
+                break
+        except ImportError:
+            pass
+        sys.modules.pop("tiktoken", None)
+    else:
+        raise RuntimeError("install tiktoken or set QQ_TIKTOKEN_PATH for o200k_base counts")
     encoding = tiktoken.get_encoding("o200k_base")
     files = {"qq": (HERE / "hash.qq",),
              "c": (HERE / "hash.c",), "go": (HERE / "hash.go",),
@@ -261,16 +232,13 @@ def prepare(args):
     info = {"base": subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip(),
             "sources": source_snapshot(), "binaries": metadata, "fixtures": {},
             "test_o200k": 0, "host": host_info(),
+            "host_cpus": sorted(os.sched_getaffinity(0)),
             "qq_compiler": {"name": args.qq.name,
                             "sha256": digest(args.qq.resolve()),
                             "version": execute([args.qq.resolve(), "--version"]).strip()},
             "timer_sha256": digest(work / "timer")}
-    tokens = source_tokens(args.qq.resolve())
-    info["prod_o200k"] = tokens["prod_o200k"]
-    info["qq_pretty_prod_o200k"] = tokens["qq_pretty_prod_o200k"]
-    info["tokenizer_version"] = tokens["tokenizer_version"]
-    safety_env = os.environ.copy()
-    safety_env["QQ_STD"] = str(REPO / "std")
+    info.update(source_tokens(args.qq.resolve()))
+    safety_env = dict(os.environ, QQ_STD=str(REPO / "std"))
     safety_cmd = [args.qq.resolve(), "safety", "--json", HERE / "hash.qq"]
     safety = json.loads(execute(safety_cmd, env=safety_env))
     safety_keys = ("root_unsafe_blocks", "root_uses_mem", "root_extern", "ownership_errors", "possible_leaks")
@@ -305,39 +273,71 @@ def schedule(rounds, seed):
     return rows[:rounds]
 
 
+def verified_binaries(work, info):
+    if source_snapshot() != info["sources"] or digest(work / "timer") != info["timer_sha256"]:
+        raise ValueError("source or timer changed after prepare")
+    if set(info["binaries"]) != set(BIN_NAMES):
+        raise ValueError("prepared binary set mismatch")
+    for name in BIN_NAMES:
+        path = work / "bin" / name
+        details = info["binaries"][name]
+        if digest(path) != details["sha256"]:
+            raise ValueError(f"binary changed after prepare: {name}")
+        if runtime_libraries(path) != details["runtime_libraries"]:
+            raise ValueError(f"runtime libraries changed after prepare: {name}")
+    return {name: details["sha256"] for name, details in info["binaries"].items()}
+
+
+def verified_reference(work, info, variant):
+    fixture = info["fixtures"][variant]
+    if tree_fingerprint(work / "tree" / variant) != fixture["tree_sha256"]:
+        raise ValueError(f"input tree changed after prepare: {variant}")
+    expected = (work / "reference" / f"{variant}.manifest").read_bytes()
+    if hashlib.sha256(expected).hexdigest() != fixture["manifest_sha256"]:
+        raise ValueError(f"reference manifest changed after prepare: {variant}")
+    return expected
+
+
+def prepared_state(work):
+    raw = (work / "prepared.json").read_bytes()
+    info = json.loads(raw)
+    host_cpus = info.get("host_cpus")
+    if (not isinstance(host_cpus, list) or not host_cpus or
+            any(type(cpu) is not int or cpu < 0 for cpu in host_cpus) or
+            host_cpus != sorted(set(host_cpus)) or not isinstance(info.get("host"), dict)):
+        raise ValueError("prepared host metadata is invalid")
+    return info, {"prepared_sha256": hashlib.sha256(raw).hexdigest(), "sources": info["sources"],
+                  "base": info["base"], "qq_compiler": info["qq_compiler"],
+                  "binary_sha256": verified_binaries(work, info)}
+
+
+def schedule_seed(variant, workers, rounds):
+    return int(hashlib.sha256(f"qq-hash:{variant}:{workers}:{rounds}".encode()).hexdigest()[:16], 16)
+
+
 def measure(args):
     work = args.work.resolve()
-    info = json.loads((work / "prepared.json").read_text())
-    if source_snapshot() != info["sources"]:
-        raise ValueError("application, standard library, reference or harness source changed after prepare")
-    if digest(work / "timer") != info["timer_sha256"]:
-        raise ValueError("wait4 timer changed after prepare")
     if (not 1 <= args.workers <= 64 or len(args.cpus) != args.workers or
             len(set(args.cpus)) != len(args.cpus) or not set(args.cpus) <= os.sched_getaffinity(0)):
         raise ValueError("requested CPUs are unavailable")
     os.sched_setaffinity(0, args.cpus)
+    effective_cpus = sorted(os.sched_getaffinity(0))
     if args.rounds < BLOCK or args.rounds % BLOCK:
         raise ValueError(f"rounds must be a positive multiple of {BLOCK} for balanced position coverage")
     variant = args.variant
     root = work / "tree" / variant
-    if tree_fingerprint(root) != info["fixtures"][variant]["tree_sha256"]:
-        raise ValueError(f"input tree changed after prepare: {variant}")
-    expected_path = work / "reference" / f"{variant}.manifest"
-    if digest(expected_path) != info["fixtures"][variant]["manifest_sha256"]:
-        raise ValueError(f"reference manifest changed after prepare: {variant}")
-    expected = expected_path.read_bytes()
-    binary_hashes = {name: digest(work / "bin" / name) for name in BIN_NAMES}
-    for name, sha in binary_hashes.items():
-        if sha != info["binaries"][name]["sha256"]:
-            raise ValueError(f"binary changed after prepare: {name}")
-        if runtime_libraries(work / "bin" / name) != info["binaries"][name]["runtime_libraries"]:
-            raise ValueError(f"runtime libraries changed after prepare: {name}")
-    seed = int(hashlib.sha256(f"qq-hash:{variant}:{args.workers}:{args.rounds}".encode()).hexdigest()[:16], 16)
-    report = {"variant": variant, "workers": args.workers, "cpus": sorted(args.cpus), "rounds": args.rounds,
-              "schedule": SCHEDULE, "seed": seed, "reference_sha256": digest(expected_path),
-              "binary_sha256": binary_hashes, "base": info["base"],
-              "qq_compiler": info["qq_compiler"], "host": host_info(),
-              "prepared_sha256": digest(work / "prepared.json"), "sources": info["sources"],
+    info, state = prepared_state(work)
+    if (effective_cpus != sorted(args.cpus) or
+            not set(effective_cpus) <= set(info.get("host_cpus", []))):
+        raise ValueError("effective CPUs disagree with prepared host")
+    measurement_host = host_info()
+    if measurement_host != info["host"]:
+        raise ValueError("measurement host differs from prepared host")
+    expected = verified_reference(work, info, variant)
+    seed = schedule_seed(variant, args.workers, args.rounds)
+    report = {**state, "variant": variant, "workers": args.workers, "cpus": effective_cpus,
+              "rounds": args.rounds, "schedule": SCHEDULE, "seed": seed, "host": measurement_host,
+              "reference_sha256": info["fixtures"][variant]["manifest_sha256"],
               "input_bytes": info["fixtures"][variant]["input_bytes"], "samples": []}
     rows = schedule(args.rounds, seed)
     with tempfile.TemporaryDirectory(dir=work) as td:
@@ -360,10 +360,12 @@ def measure(args):
                           "rss_kib": rss, "minor_faults": faults}
                 report["samples"].append(sample)
     validate_sample_coverage(report)
-    result = work / "results" / f"{variant}-w{args.workers}.json"
-    result.parent.mkdir(exist_ok=True)
-    result.write_text(json.dumps(report, indent=2) + "\n")
-    print(result)
+    if digest(work / "prepared.json") != state["prepared_sha256"]:
+        raise ValueError("prepared metadata changed during measurement")
+    verified_binaries(work, info)
+    verified_reference(work, info, variant)
+    result_name = hash_report.write_report(work, report)
+    print(work / "results" / result_name)
     print_summary(report)
 
 
@@ -391,12 +393,12 @@ def validate_sample_coverage(data):
     if (not isinstance(cpus, list) or len(cpus) != workers or
             any(type(cpu) is not int or cpu < 0 for cpu in cpus) or cpus != sorted(set(cpus))):
         raise ValueError("invalid CPU metadata")
-    seed = int(hashlib.sha256(f"qq-hash:{data['variant']}:{workers}:{rounds}".encode()).hexdigest()[:16], 16)
+    if len(samples) != rounds * BLOCK:
+        raise ValueError("result has the wrong sample count")
+    seed = schedule_seed(data["variant"], workers, rounds)
     if data.get("schedule") != SCHEDULE or data.get("seed") != seed:
         raise ValueError("schedule metadata mismatch")
     rows = schedule(rounds, seed)
-    if len(samples) != rounds * BLOCK:
-        raise ValueError("result has the wrong sample count")
     seen_slots = set()
     by_round = {round_no: set() for round_no in range(rounds)}
     treatment_positions = {(name, mode): [0] * BLOCK for name, mode in TREATMENTS}
@@ -431,40 +433,37 @@ def validate_sample_coverage(data):
 
 def report(args):
     work = args.work.resolve()
-    prepared = json.loads((work / "prepared.json").read_text())
-    if source_snapshot() != prepared["sources"] or digest(work / "timer") != prepared["timer_sha256"]:
-        raise ValueError("source or timer changed after prepare")
-    for name, details in prepared["binaries"].items():
-        if digest(work / "bin" / name) != details["sha256"]:
-            raise ValueError(f"binary changed after prepare: {name}")
-        if runtime_libraries(work / "bin" / name) != details["runtime_libraries"]:
-            raise ValueError(f"runtime libraries changed after prepare: {name}")
-    for path in sorted((work / "results").glob("*.json")):
-        data = json.loads(path.read_text())
+    prepared, state = prepared_state(work)
+    checked = set()
+    results = []
+    records = hash_report.read_reports(work)
+    for name, data in records:
         variant = data.get("variant")
         if variant not in VARIANTS:
-            raise ValueError(f"invalid result variant in {path.name}")
-        if path.stem != f"{variant}-w{data.get('workers')}":
-            raise ValueError(f"result filename mismatch in {path.name}")
-        if data.get("prepared_sha256") != digest(work / "prepared.json"):
-            raise ValueError(f"prepared metadata mismatch in {path.name}")
-        if data.get("base") != prepared["base"] or data.get("qq_compiler") != prepared["qq_compiler"]:
-            raise ValueError(f"compiler or revision mismatch in {path.name}")
-        if data.get("sources") != prepared["sources"]:
-            raise ValueError(f"source digest mismatch in {path.name}")
-        expected_binaries = {name: details["sha256"]
-                             for name, details in prepared["binaries"].items()}
-        if data.get("binary_sha256") != expected_binaries:
-            raise ValueError(f"binary digest mismatch in {path.name}")
-        expected_ref = digest(work / "reference" / f"{variant}.manifest")
-        if (expected_ref != prepared["fixtures"][variant]["manifest_sha256"] or
-                data.get("reference_sha256") != expected_ref):
-            raise ValueError(f"reference digest mismatch in {path.name}")
-        if data.get("input_bytes") != prepared["fixtures"][variant]["input_bytes"]:
-            raise ValueError(f"input size mismatch in {path.name}")
+            raise ValueError(f"invalid result variant in {name}")
+        if Path(name).stem != f"{variant}-w{data.get('workers')}":
+            raise ValueError(f"result filename mismatch in {name}")
+        for key, value in state.items():
+            if data.get(key) != value:
+                raise ValueError(f"{key} mismatch in {name}")
+        fixture = prepared["fixtures"][variant]
+        if (data.get("reference_sha256") != fixture["manifest_sha256"] or
+                data.get("input_bytes") != fixture["input_bytes"]):
+            raise ValueError(f"fixture metadata mismatch in {name}")
+        if data.get("host") != prepared.get("host"):
+            raise ValueError(f"host metadata mismatch in {name}")
+        host_cpus = prepared.get("host_cpus")
+        if (not isinstance(host_cpus, list) or
+                not set(data["cpus"]) <= set(host_cpus)):
+            raise ValueError(f"CPU metadata mismatch in {name}")
         validate_sample_coverage(data)
+        if variant not in checked:
+            verified_reference(work, prepared, variant)
+            checked.add(variant)
+        results.append((name, data))
+    for path, data in results:
         host = data["host"]
-        print(f"{path.stem} ref={data['reference_sha256']} rounds={data['rounds']} cpus={data['cpus']} "
+        print(f"{Path(path).stem} ref={data['reference_sha256']} rounds={data['rounds']} cpus={data['cpus']} "
               f"host={host['cpu_model']} {host['system']}")
         print_summary(data)
     print(f"prepared_host={prepared['host']['cpu_model']} {prepared['host']['system']}")

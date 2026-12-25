@@ -159,7 +159,7 @@ Conn.write_raw(data str, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS) uint!net us
 /// Releases the read buffer and closes the underlying TCP stream.
 Conn.close() uses io alloc { keep_alive = false; rbuf.close(); stream.close() }
 
-/// Reads one request and preserves pipelined bytes. An idle timeout returns `timeout` and a clean peer close returns `eof`. Pass the latest level-triggered poll result for this fd as `ready` once. Only POLL_IN, POLL_HUP and POLL_ERR skip the idle wait.
+/// Reads one request and preserves pipelined bytes. An idle timeout returns `timeout` and leaves the connection open. A clean peer close returns `eof`. Pass the latest level-triggered poll result for this fd as `ready` once. Only POLL_IN, POLL_HUP and POLL_ERR skip the idle wait.
 /// Malformed query escapes return `badhttp` and end reuse by default. Use `raw_query=true` to check escapes in the handler and send a 400. Paths, Host and `%00` stay strict.
 Conn.read_req(max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS,
  read_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, raw_query bool = false, ready uint = 0) Req!net|badhttp|limit|eof|timeout uses alloc io net:
@@ -169,9 +169,9 @@ Conn.read_req(max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS,
  if rbuf.len == 0 && ready == 0:
   idle_dl = net.deadline_after(idle_timeout_ms)?
   rm = net.deadline_remaining(idle_dl)
-  if rm == 0: { keep_alive = false; fail timeout }
+  if rm == 0: fail timeout
   ready = stream.poll_events(net.POLL_IN, rm)?
-  if ready == 0: { keep_alive = false; fail timeout }
+  if ready == 0: fail timeout
  dl = net.deadline_after(read_timeout_ms)?
  raw, hs, h, _ = http_frame.read_tcp(&stream, &rbuf, max_body, http_frame.REQUEST, dl, ready, raw_query) !eof {
   keep_alive = false; fail eof

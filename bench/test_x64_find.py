@@ -14,37 +14,30 @@ STAGE0 = ROOT / "target" / "release" / "qqc"
 NEEDLE = "b123456789abcdef"
 
 
-def fixture() -> tuple[str, int]:
-    lines = ["import std/str", "", "main() int:", f' needle="{NEEDLE}"']
-    code = 1
+def fixture() -> tuple[str, list[str]]:
+    cases = []
     for length in range(97):
-        lines.append(f' if str.find("{"a" * length}",needle)!=none: return {code}')
-        code += 1
+        cases.append("a" * length)
         if length >= len(NEEDLE):
-            start = length - len(NEEDLE)
-            hay = "a" * start + NEEDLE
-            lines.append(f' if (str.find("{hay}",needle)??999)!={start}: return {code}')
-            code += 1
+            cases.append("a" * (length - len(NEEDLE)) + NEEDLE)
     for pos in range(81):
-        hay = "a" * pos + NEEDLE + "a" * (80 - pos)
-        lines.append(f' if (str.find("{hay}",needle)??999)!={pos}: return {code}')
-        code += 1
-    first = "a" * 31 + NEEDLE + "a" * 16 + NEEDLE
-    lines.append(f' if (str.find("{first}",needle)??999)!=31: return {code}')
-    code += 1
-    false_pair = "b" + "x" + "a" * 14 + "f"
-    false_then_match = false_pair + "a" * 23 + NEEDLE + "a" * 8
-    lines.append(
-        f' if (str.find("{false_then_match}",needle)??999)!=40: return {code}'
-    )
-    code += 1
-    vector_false_then_match = "a" * 26 + false_pair + "a" * 9 + NEEDLE + "a" * 8
-    lines.append(
-        f' if (str.find("{vector_false_then_match}",needle)??999)!=52: return {code}'
-    )
-    code += 1
-    lines.append(" 0")
-    return "\n".join(lines) + "\n", code
+        cases.append("a" * pos + NEEDLE + "a" * (80 - pos))
+    cases.append("a" * 31 + NEEDLE + "a" * 16 + NEEDLE)
+    # Match the first and last byte exactly, then force the next probe to change.
+    false_pair = NEEDLE[0] + "x" * (len(NEEDLE) - 2) + NEEDLE[-1]
+    for pos in (0, 8, 23, 24, 26, 39, 40):
+        cases.append("a" * pos + false_pair + "a" * 24 + NEEDLE + "a" * 8)
+    lines = [
+        "import std/io",
+        "import std/str",
+        "probe(hay str) uses io alloc:",
+        f' if str.find(hay,"{NEEDLE}") as i: io.println(f"{{i}}")',
+        ' else: io.println("-1")',
+        "main() uses io alloc:",
+    ]
+    lines.extend(f' probe("{hay}")' for hay in cases)
+    expected = [str(hay.encode().find(NEEDLE.encode())) for hay in cases]
+    return "\n".join(lines) + "\n", expected
 
 
 def run(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -57,14 +50,15 @@ def run(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]
     return result
 
 
-def build_and_check(compiler: Path, label: str, source: Path, expected: str,
-                    env: dict[str, str], td: Path) -> str:
-    exe = td / label
-    run([str(compiler), "build", "--release", "-g", "-t", "x86_64-linux",
-         "--verify-output", "-o", str(exe), str(source)], env)
-    actual = run([str(exe)], env).stdout
-    if actual != expected:
-        raise AssertionError(f"{label} output mismatch: got {actual!r}, expected {expected!r}")
+def build_and_check(compiler: Path, exe: Path, source: Path, expected: list[str],
+                    env: dict[str, str], *flags: str) -> str:
+    run([str(compiler), "build", "--release", *flags, "-o", str(exe), str(source)], env)
+    actual = run([str(exe)], env).stdout.splitlines()
+    if len(actual) != len(expected):
+        raise AssertionError(f"{exe.name}: got {len(actual)} results, expected {len(expected)}")
+    for case, (got, want) in enumerate(zip(actual, expected), 1):
+        if got != want:
+            raise AssertionError(f"{exe.name} case {case}: got {got}, expected {want}")
     return str(exe)
 
 
@@ -83,9 +77,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="qq-x64-find-") as temp:
         td = Path(temp)
         source = td / "find_boundaries.qq"
-        fixture_text, expected_sum = fixture()
+        fixture_text, expected = fixture()
         source.write_text(fixture_text, encoding="utf-8")
-        expected = ""
         if args.candidate_compiler is None:
             candidate = td / "qq-candidate"
             run([str(stage0), "build", "--release", "-t", "x86_64-linux",
@@ -95,17 +88,12 @@ def main() -> None:
             if not candidate.is_file():
                 raise SystemExit(f"Candidate compiler not found: {candidate}")
 
-        baseline_exe = build_and_check(stage0, "stage0-fixture", source, expected, env, td)
-        candidate_exe = build_and_check(candidate, "candidate-fixture", source, expected, env, td)
-        baseline_asm = run(["objdump", "-d", "--disassemble=str.find", baseline_exe], env).stdout
+        # Direct targets and --verify-output delegate to the installed selfhost.
+        # Use Stage 0's C11 backend to exercise a separate implementation.
+        build_and_check(stage0, td / "stage0-fixture", source, expected, env)
+        candidate_exe = build_and_check(candidate, td / "candidate-fixture", source, expected, env,
+                                        "-g", "-t", "x86_64-linux", "--verify-output")
         candidate_asm = run(["objdump", "-d", "--disassemble=str.find", candidate_exe], env).stdout
-        baseline_pairs = len(re.findall(r"\bpand\s+%", baseline_asm))
-        candidate_pairs = len(re.findall(r"\bpand\s+%", candidate_asm))
-        wide_checks = len(re.findall(r"\bcmp\s+\$0x20,%rdx", candidate_asm))
-        if baseline_pairs != 1 or re.search(r"\bcmp\s+\$0x20,%rdx", baseline_asm):
-            raise AssertionError("Stage 0 baseline did not retain the 16-candidate filter")
-        if candidate_pairs != 2 or wide_checks < 1:
-            raise AssertionError("candidate did not emit the two-vector 32-candidate filter")
         pair_matches = list(re.finditer(r"\bpand\s+%xmm\d+,%xmm\d+", candidate_asm))
         if len(pair_matches) != 2:
             raise AssertionError("candidate did not retain exactly two vector pair reductions")
@@ -131,7 +119,7 @@ def main() -> None:
             raise AssertionError("candidate does not subtract and retest 32 remaining candidates")
         if not loop_back or int(loop_back.group(2), 16) >= int(loop_back.group(1), 16):
             raise AssertionError("candidate does not branch back over both vector probes")
-        print(f"PASS Stage 0 and candidate: --verify-output, {expected_sum} boundary, false-probe, and ordering cases")
+        print(f"PASS Stage 0 C11 and verified x86-64: {len(expected)} boundary, false-probe, and ordering cases")
         print("PASS str.find code shape: two 16-byte probes, 32-byte decrement, and backward loop")
 
 

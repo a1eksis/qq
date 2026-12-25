@@ -39,9 +39,10 @@ _clear_sret_tmp(g *RGen, off, ty uint) uses alloc:
  if !g.a.rv64: return
  n = pool.align_u(g.sm.ty_size(ty), 8)
  if n <= inline_bytes(g): emit_zero_fp(g, off, n)
+ elif n <= 64 { fp_addr(g, T3, off); o = 0; while o < n { g.a.sd(ZERO, T3, o as int); o += 8 } }
 
 _eval_arg_slot(g *RGen, av, pt uint) uint:
- if pt != NO && !is_scalar(g.sm, pt) { at = alloc_tmp_ty(g, pt); rv64_expr.emit_coerce(g, av, pt, at); return SLOT_ADDR | at }
+ if pt != NO && !is_scalar(g.sm, pt) { at = alloc_tmp_ty(g, pt); if g.a.rv64 && (g.sm.ty_size(pt) & 7) != 0 { _clear_sret_tmp(g, at, pt) }; rv64_expr.emit_coerce(g, av, pt, at); return SLOT_ADDR | at }
  aex = g.sm.ctx.exprs[av]
  if aex.kind == EK_ADDROF && drop_plan.expr_acts(g.sm, av).1 == 0:
   ls = _local_addr_slot(g, aex.a)
@@ -209,13 +210,13 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
   ss = _ev_slot(g, ex, 0, T_STR); d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
   if ex.ival == 2 { _ev(g, ex, 1, T_I64); g.a.mv(A2, A0) } else: g.a.li(A2, -1 as uint)
   ld_w_fp(g, T0, ss); ld_fat_pair(&g.a, A0, A1, T0)
-  call_rt(g, RT_READ_DIR); fp_addr(g, T0, d); st_fat_pair(&g.a, T0, A0, A1); g.a.snez(T1, A0); g.a.sb(T1, T0, 16); g.a.mv(A0, T0); return
+  call_rt(g, RT_READ_DIR); fp_addr(g, T0, d); st_fat_pair(&g.a, T0, A0, A1); g.a.snez(T1, A0); g.a.sd(T1, T0, 16); g.a.mv(A0, T0); return
  if bid in BI_ARG,BI_GETENV,BI_REALPATH:
   d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
   if bid == BI_ARG: _rt1(g, ex, T_U64, RT_ARG)
   else: _rt_str(g, ex, if bid == BI_GETENV: RT_GETENV else: RT_REALPATH)
   fp_addr(g, T0, d); st_fat_pair(&g.a, T0, A0, A1)
-  if bid != BI_ARG { g.a.snez(T1, A0); g.a.sb(T1, T0, 16) }
+  if bid != BI_ARG { g.a.snez(T1, A0); g.a.sd(T1, T0, 16) }
   g.a.mv(A0, T0); return
  if bid == BI_PUTS || bid == BI_EPUTS { _rt_str(g, ex, if bid == BI_PUTS: RT_PUTS else: RT_EPUTS); return }
  if bid in BI_FILE_EXISTS,BI_REMOVE_FILE,BI_MKDIR,BI_CHMOD_EXEC,BI_PATH_KIND,BI_REMOVE_DIR:
@@ -325,7 +326,7 @@ emit_index_drop(g *RGen, cb uint, fallible bool=false) uses alloc mem:
 
 emit_rep_assign(g *RGen, ra drop_plan.RepAct, rhs, tt uint) uses alloc mem:
  ts = alloc_tmp_ty(g, tt); rv64_expr.emit_coerce(g, rhs, tt, if is_scalar(g.sm, tt): 0 else: ts)
- if is_scalar(g.sm, tt): st_fp_sc(g, A0, ts, tt)
+ if is_scalar(g.sm, tt): st_w_fp(g, A0, ts)
  emit_rep_drop(g, ra)
  if is_scalar(g.sm, tt) { ld_fp_sc(g, A0, ts, tt); st_fp_sc(g, A0, g.loc_off[ra.lid] - ra.off, tt) }
  else: emit_copy_fp(g, g.loc_off[ra.lid] - ra.off, ts, g.sm.ty_size(tt))

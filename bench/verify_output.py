@@ -470,6 +470,83 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
                        addi(10, 0, 0), jal(1, 20), sd(0, 10, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067, 0x00008067]
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(stack_arg_saved),
               td, "stack_arg_escapes_saved_ptr", "untracked store may overwrite RV64 saved register")
+    # 10. Hole 3: unbounded (k=2) pointer stored at sp+8 escapes across call with non-stack a0..a7.
+    def ori(rd, rs1, imm):
+        return ((imm & 0xFFF) << 20) | (rs1 << 15) | (6 << 12) | (rd << 7) | 0x13
+    def add_r(rd, rs1, rs2):
+        return (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
+    sp8_escape = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 0), ori(5, 5, 24), sd(5, 2, 8),
+                  addi(10, 0, 0), jal(1, 20), sd(0, 10, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(sp8_escape),
+              td, "stack_arg_sp8_unbounded_escape", "untracked store may overwrite RV64 saved register")
+    # 11. Hole 4: AMO through k=0 register after addr_uncertain must be rejected.
+    amo_k0_uncertain = [addi(2, 2, -16), sd(1, 2, 8), addi(10, 2, 8), jal(1, 20),
+                        (1 << 27) | (0 << 20) | (10 << 15) | (3 << 12) | (0 << 7) | 0x2F,
+                        ld(1, 2, 8), addi(2, 2, 16), 0x00008067, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(amo_k0_uncertain),
+              td, "amo_k0_after_uncertain_call", "untracked AMO may overwrite RV64 saved register")
+    # 12. Hole 5: struct base a0 below a field holding a k=2 pointer must poison the call.
+    below_mk2_escape = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 0), ori(5, 5, 24), sd(5, 2, 16),
+                        addi(10, 2, 8), jal(1, 20), sd(0, 10, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(below_mk2_escape),
+              td, "struct_field_below_unbounded_escape", "untracked store may overwrite RV64 saved register")
+    # 13. Hole 6: bounded (k=3) stores in leaf functions must still stay within [sp, 0).
+    leaf_k3_above = [addi(2, 2, -32), beq(10, 0, 12), addi(5, 2, 0), jal(0, 8),
+                     addi(5, 2, 16), sd(0, 5, 16), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(leaf_k3_above),
+              td, "leaf_bounded_store_above_frame", "RV64 store outside allocated stack frame")
+    leaf_k3_below = [addi(2, 2, -32), beq(10, 0, 12), addi(5, 2, 16), jal(0, 8),
+                     addi(5, 2, 0), sd(0, 5, -8), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(leaf_k3_below),
+              td, "leaf_bounded_store_below_sp", "RV64 store outside allocated stack frame")
+    # 14. Hole 7: positive sp via addi sp, sp, +16 must be rejected.
+    pos_sp_ecall = [addi(2, 2, 16), 0x00000073, addi(2, 2, -16), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(pos_sp_ecall),
+              td, "positive_sp_before_syscall", "misaligned RV64 stack pointer")
+    # 15. Hole 8a: caller-saved t6_imm_ok must not survive across a call.
+    t6_imm_call = [addi(2, 2, -32), sd(1, 2, 24), addi(31, 0, 32), jal(1, 16),
+                   ld(1, 2, 24), add_r(2, 2, 31), 0x00008067, addi(31, 0, 999), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(t6_imm_call),
+              td, "t6_imm_clobbered_across_call", "untracked RV64 stack pointer modification")
+    # 16. Hole 8b: add t6, sp, t6 must not be skipped outside wide-frame prologue.
+    unguarded_add_t6 = [addi(2, 2, -32), sd(1, 2, 24), addi(31, 2, 8), add_r(31, 2, 31),
+                        ld(1, 2, 24), addi(2, 31, 24), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(unguarded_add_t6),
+              td, "unguarded_add_t6_sp_skip", "untracked RV64 stack pointer modification")
+    unguarded_add_t6_ra = [addi(2, 2, -32), sd(1, 2, 24), addi(31, 2, 24), add_r(31, 2, 31),
+                           sd(0, 31, -8), ld(1, 2, 24), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(unguarded_add_t6_ra),
+              td, "unguarded_add_t6_saved_launder", "untracked store may overwrite RV64 saved register")
+    # 17. Non-ra call link registers (e.g. jal sp / jal t0 / jalr sp) must be rejected.
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf([jal(2, 8), 0x00008067, 0x00008067]),
+              td, "jal_sp_clobbers_sp", "unsupported RV64 call link register")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf([jal(5, 8), 0x00008067, addi(2, 2, -8), 0x00028067]),
+              td, "jal_t0_skips_callee_verify", "unsupported RV64 call link register")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf([addi(5, 0, 0), (5 << 15) | (2 << 7) | 0x67, 0x00008067]),
+              td, "jalr_sp_clobbers_sp", "unsupported RV64 indirect-call link register")
+    # 18. Narrow loads from pointer slots and FP register moves must not launder saved-slot provenance.
+    split_lwu = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 24), sd(5, 2, 0),
+                 (2 << 15) | (6 << 12) | (6 << 7) | 0x03, (4 << 20) | (2 << 15) | (6 << 12) | (7 << 7) | 0x03,
+                 (32 << 20) | (7 << 15) | (1 << 12) | (7 << 7) | 0x13,
+                 (7 << 20) | (6 << 15) | (6 << 12) | (6 << 7) | 0x33,
+                 sd(0, 6, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(split_lwu),
+              td, "split_lwu_launders_saved_ptr", "untracked store may overwrite RV64 saved register")
+    fmv_d_x = (0x79 << 25) | (5 << 15) | 0x53
+    fmv_x_d = (0x71 << 25) | (6 << 7) | 0x53
+    fp_launder = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 24), fmv_d_x, fmv_x_d,
+                  sd(0, 6, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(fp_launder),
+              td, "fp_fmv_launders_saved_ptr", "untracked store may overwrite RV64 saved register")
+    fld_launder = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 24), sd(5, 2, 0),
+                   (2 << 15) | (3 << 12) | 0x07, fmv_x_d,
+                   sd(0, 6, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(fld_launder),
+              td, "fld_fmv_launders_saved_ptr", "untracked store may overwrite RV64 saved register")
+    # 19. Wide prologue pc+1 must not be a separate function entry.
+    wide_pc1_fn = [beq(10, 0, 8), jal(1, 12), 0x00001FB7, 0x41F10133, 0x01F10FB3, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(wide_pc1_fn),
+              td, "wide_prologue_pc1_is_fn", "invalid wide RV64 frame prologue")
 
     # Catch a 24-byte frame and a missing s0 restore.
     frame_idx = next(i for i, w in enumerate(words)
@@ -504,12 +581,19 @@ def check_rv64_sret_and_std(qq, env, td):
         " acc = *p\n"
         " for i..4: acc += i\n"
         " acc\n"
+        "struct S80: x uint[10]\n"
+        "_iter_s80(i, j, v uint) uint:\n"
+        " a S80[2]; s = 0\n"
+        " for e in a[..]: s += e.x[j]\n"
+        " a[i].x[j] = v + s; a[i].x[j]\n"
         "_f(s str, c bool) str:\n"
         " a uint = 1; b uint = 2; p = &a\n"
         " if c: p = &b\n"
         " _ = _read(p)\n"
         " s\n"
         "main() int uses io alloc:\n"
+        " n = os.argc() & 1\n"
+        " if _iter_s80(n, n, 1) != 1: return 9\n"
         " _ = _f(\"abcdef\", true)\n"
         " _ = _f(\"abcdef\", false)\n"
         " if os.argc() > 999999 { _ = os.exec([\"true\"]) !_ { return 6 }; _ = os.exec_stderr([\"true\"]) !_ { return 7 } }\n"

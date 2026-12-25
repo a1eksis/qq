@@ -41,8 +41,8 @@ _emit_fn_body(g *RGen, fid uint) uses alloc mem:
     if tail.kind == SK_EXPR && _try_opt_ret(g, tail.a): return
    rs = if f.ret_lid != NO && g.con.has_ens(fid, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
    sk = if lst.kind == SK_EXPR: drop_plan.ret_skip_lid(g.sm, fid, lst.a) else: NO
-   emit_zero_fp(g, rs, g.sm.ty_size(f.ret))
-   if lst.kind == SK_EXPR { rv64_expr.emit_coerce(g, lst.a, f.ret, if is_scalar(g.sm, f.ret): 0 else: rs); if is_scalar(g.sm, f.ret): st_fp_sc(g, A0, rs, f.ret) }
+   emit_zero_fp(g, rs, if is_scalar(g.sm, f.ret): 8 else: g.sm.ty_size(f.ret))
+   if lst.kind == SK_EXPR { rv64_expr.emit_coerce(g, lst.a, f.ret, if is_scalar(g.sm, f.ret): 0 else: rs); if is_scalar(g.sm, f.ret): st_w_fp(g, A0, rs) }
    elif lst.kind == SK_IF: emit_if_val(g, lst.a, rs, f.ret)
    elif lst.kind == SK_TRUST: emit_block_val(g, lst.a, lst.b, rs, f.ret)
    else: emit_match_val(g, lst.a, lst.b, lst.c, rs, f.ret)
@@ -131,7 +131,7 @@ _emit_block_val(g *RGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
    if lst.kind == SK_EXPR:
     sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, lst.a); m = g.tcur
     rv64_expr.emit_coerce(g, lst.a, rty, if is_scalar(g.sm, rty): 0 else: rslot)
-    if is_scalar(g.sm, rty) && rslot != VAL_A0: st_fp_sc(g, A0, rslot, rty)
+    if is_scalar(g.sm, rty) && rslot != VAL_A0: st_w_fp(g, A0, rslot)
     reset_tmp(g, m)
    elif lst.kind == SK_IF: emit_if_val(g, lst.a, rslot, rty)
    elif lst.kind == SK_MATCH: emit_match_val(g, lst.a, lst.b, lst.c, rslot, rty)
@@ -166,7 +166,7 @@ _emit_return(g *RGen, eid uint):
   rs = if f.ret_lid != NO && g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
   sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, eid)
   rv64_expr.emit_coerce(g, eid, f.ret, if is_scalar(g.sm, f.ret): 0 else: rs)
-  if is_scalar(g.sm, f.ret): st_fp_sc(g, A0, rs, f.ret)
+  if is_scalar(g.sm, f.ret): st_w_fp(g, A0, rs)
   _finish_ret_slot(g, rs, sk)
  else { if eid != NO { rv64_expr.emit_val(g, eid, 0) }; _emit_default_ret(g) }
 
@@ -268,7 +268,7 @@ _emit_assign(g *RGen, sid uint, st Stmt, si StmtInfo):
   j_ok = g.a.b_fwd(BR_NE, A0, ZERO)
   if is_scalar(g.sm, inn) { rv64_expr.emit_coerce(g, st.c, inn, 0); ld_w_fp(g, T0, aslot); st_sc_addr(g, A0, T0, inn) }
   else { ts = alloc_tmp_ty(g, inn); rv64_expr.emit_coerce(g, st.c, inn, ts); ld_w_fp(g, T0, aslot); fp_addr(g, T1, ts); emit_copy(g, T0, T1, isz) }
-  ld_w_fp(g, T0, aslot); g.a.li(A0, 1); g.a.store_sz(A0, T0, isz as int, 1); g.a.patch_j_here(j_ok); return
+  ld_w_fp(g, T0, aslot); g.a.li(A0, 1); g.a.store_sz(A0, T0, isz as int, if (isz & 7) == 0: 8 else: 1); g.a.patch_j_here(j_ok); return
  if st.b == AO_MAX || st.b == AO_MIN:
   rv64_expr.emit_coerce(g, st.c, tt, 0); ld_w_fp(g, T1, aslot); ld_sc_addr(g, T0, T1, tt)
   if g.sm.is_float(tt):
@@ -435,8 +435,8 @@ emit_if_val(g *RGen, id, rslot, rty uint) uses alloc mem:
 emit_match_val(g *RGen, scrut, a_s, a_n, rslot, rty uint) uses alloc mem:
  sty,is_pe = match_value(g,scrut)
  sc = is_scalar(g.sm, sty); sslot = alloc_tmp_ty(g, sty)
- if is_pe { rv64_expr.emit_val(g, scrut, 0); if sc { ld_sc_addr(g, A0, A0, sty); st_fp_sc(g, A0, sslot, sty) } else { fp_addr(g, T0, sslot); emit_copy(g, T0, A0, g.sm.ty_size(sty)) } }
- else { rv64_expr.emit_val(g, scrut, if sc: 0 else: sslot); if sc: st_fp_sc(g, A0, sslot, sty) }
+ if is_pe { rv64_expr.emit_val(g, scrut, 0); if sc { ld_sc_addr(g, A0, A0, sty); st_w_fp(g, A0, sslot) } else { fp_addr(g, T0, sslot); emit_copy(g, T0, A0, g.sm.ty_size(sty)) } }
+ else { rv64_expr.emit_val(g, scrut, if sc: 0 else: sslot); if sc: st_w_fp(g, A0, sslot) }
  tagged = g.sm.tys[sty].kind == K_ENUM && g.sm.enums[g.sm.tys[sty].a].is_tagged
  ends = vec.new<uint>(); last_miss = a_n == 0
  for i..a_n:

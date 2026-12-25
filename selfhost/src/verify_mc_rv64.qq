@@ -154,15 +154,16 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
     if op == 0x6f:
      rd = (w >> 7) & 31
      if rd != 0:
-      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at call", off + pc * 4)
+      if rd != 1: return _fail("unsupported RV64 call link register", off + pc * 4)
+      if st.sp > 0 || (st.sp & 15) != 0: return _fail("misaligned RV64 stack at call", off + pc * 4)
       rv_write(&st, rd)
       rv_call_escape(&st)
       rv_call(&st)
       if rd == 1 { st.ra_ok = true; st.ra_pc = pc + 1 }
-      st.t6_ok = false; pc++; st.pc = pc; continue
+      pc++; st.pc = pc; continue
      t = ((pc * 4) as int) + _jimm(w); tu = (t as uint) / 4
      if tu != entry && rv_bget(is_nr, tu):
-      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at trap", off + pc * 4)
+      if st.sp > 0 || (st.sp & 15) != 0: return _fail("misaligned RV64 stack at trap", off + pc * 4)
       break
      if tu != entry && rv_bget(is_fn, tu):
       ok, msg = rv_check_ret(&st)
@@ -178,17 +179,18 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      has_target, direct_target = _rv_jalr_target(p, off, pc, va)
      if has_target && (direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0): return _fail("RV64 direct JALR target out of bounds", off + pc * 4)
      if rd != 0:
-      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at indirect call", off + pc * 4)
+      if rd != 1: return _fail("unsupported RV64 indirect-call link register", off + pc * 4)
+      if st.sp > 0 || (st.sp & 15) != 0: return _fail("misaligned RV64 stack at indirect call", off + pc * 4)
       rv_write(&st, rd)
       rv_call_escape(&st)
       rv_call(&st)
       if rd == 1 { st.ra_ok = true; st.ra_pc = pc + 1 }
-      st.t6_ok = false; pc++; st.pc = pc; continue
+      pc++; st.pc = pc; continue
      if has_target:
       if direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0: return _fail("RV64 direct JALR target out of bounds", off + pc * 4)
       tu = ((direct_target as uint) - va) / 4
       if tu != entry && rv_bget(is_nr, tu):
-       if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at trap", off + pc * 4)
+       if st.sp > 0 || (st.sp & 15) != 0: return _fail("misaligned RV64 stack at trap", off + pc * 4)
        break
       if rv_bget(is_fn, tu):
        ok, msg = rv_check_ret(&st)
@@ -199,14 +201,15 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      if !ok: return _fail("unrestored RV64 frame at indirect tail call", off + pc * 4)
      break
     if op == 0x73 && w == 0x00100073: break
-    if op == 0x73 && w == 0x00000073 && (st.sp & 15) != 0: return _fail("misaligned RV64 stack at syscall", off + pc * 4)
+    if op == 0x73 && w == 0x00000073 && (st.sp > 0 || (st.sp & 15) != 0): return _fail("misaligned RV64 stack at syscall", off + pc * 4)
     if op == 0x13 && ((w >> 12) & 7) == 0:
      rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; imm = rv_sext(w >> 20, 12)
      k, lo, hi = rv_reg_info(&st, rs1)
      if rd == 2:
       if k != 1: return _fail("untracked RV64 stack pointer modification", off + pc * 4)
-      st.sp = lo + imm
-      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack pointer", off + pc * 4)
+      valid, nsp = rv_add_off(lo, imm)
+      if !valid || nsp > 0 || (nsp & 15) != 0: return _fail("misaligned RV64 stack pointer", off + pc * 4)
+      st.sp = nsp
      else:
       rv_write(&st, rd)
       if k == 1:
@@ -219,7 +222,7 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       else: rv_set_reg(&st, rd, 0, 0, 0)
      pc++; st.pc = pc; continue
     if w == 0x41f10133: // sub sp, sp, t6
-     if pc == 0 || pc + 1 >= n || _u32(p, off + (pc + 1) * 4) != 0x01f10fb3:
+     if pc == 0 || pc + 1 >= n || _u32(p, off + (pc + 1) * 4) != 0x01f10fb3 || rv_bget(is_fn, pc + 1):
       return _fail("invalid wide RV64 frame prologue", off + pc * 4)
      // A page multiple needs only LUI. The peephole removes ADDIW t6, t6, 0.
      up = _u32(p, off + (pc - 1) * 4); low int = 0
@@ -229,8 +232,8 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      if (up & 0xfff) != 0xfb7: return _fail("invalid wide RV64 frame prologue", off + pc * 4)
      frame = rv_sext(up & 0xfffff000, 32) + low
      if !st.t6_imm_ok || st.t6_imm != frame || frame <= 2032 || (frame & 15) != 0: return _fail("invalid wide RV64 frame size", off + pc * 4)
-     st.sp -= frame; rv_set_reg(&st, 31, 1, st.sp + frame, st.sp + frame)
-     pc++; st.pc = pc; continue
+     st.sp -= frame; rv_set_reg(&st, 31, 1, st.sp + frame, st.sp + frame); st.t6_imm_ok = false
+     pc += 2; st.pc = pc; continue
     if op == 0x33 && (w & 0xfe00707f) == 0x00000033 && ((w >> 7) & 31) == 2 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31:
      if !st.t6_imm_ok: return _fail("untracked RV64 stack pointer modification", off + pc * 4)
      frame = st.t6_imm
@@ -258,8 +261,6 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
        rv_write(&st, rd)
        if ok1 && ok2: rv_set_reg(&st, rd, 3, nlo, nhi) else: rv_set_reg(&st, rd, 2, 0, 0)
        pc++; st.pc = pc; continue
-    if op == 0x33 && (w & 0xfe00707f) == 0x00000033 && ((w >> 7) & 31) == 31 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31 && st.t6_ok:
-     pc++; st.pc = pc; continue
     if op == 0x2f:
      f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; amo = (w >> 27) & 31
      width = (if f3 == 2: 4 else: 8) as int
@@ -270,8 +271,10 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      elif k == 3:
       ok, end = rv_add_off(hi, width)
       if amo != 2 && (!ok || lo < st.sp || end > 0): return _fail("RV64 AMO outside allocated stack frame", off + pc * 4)
-      if amo != 2 && st.sv != 0 && st.addr_uncertain:
+      if amo != 2 && st.sv != 0 && (st.addr_uncertain || rv_overlaps_saved(&st, lo, hi, width)):
        return _fail("untracked AMO may overwrite RV64 saved register", off + pc * 4)
+     elif amo != 2 && st.sv != 0 && (st.addr_uncertain || k == 2):
+      return _fail("untracked AMO may overwrite RV64 saved register", off + pc * 4)
     if op == 0x23 || op == 0x27:
      f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
      imm = rv_sext(((w >> 25) << 5) | ((w >> 7) & 31), 12)
@@ -288,13 +291,15 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
        rv_mem_store(&st, addr, width, vk, vlo, vhi)
       else: rv_mem_store(&st, addr, width, 2, 0, 0)
      elif k == 3:
-      ok1, slo = rv_add_off(lo, imm); ok2, shi = rv_add_off(hi, imm)
-      if st.sv != 0 && (st.addr_uncertain || !ok1 || !ok2 || rv_overlaps_saved(&st, slo, shi, width)):
+      ok1, slo = rv_add_off(lo, imm); ok2, shi = rv_add_off(hi, imm); ok3, send = rv_add_off(shi, width)
+      if !ok1 || !ok2 || !ok3 || slo < st.sp || send > 0:
+       return _fail("RV64 store outside allocated stack frame", off + pc * 4)
+      if st.sv != 0 && (st.addr_uncertain || rv_overlaps_saved(&st, slo, shi, width)):
        return _fail("untracked store may overwrite RV64 saved register", off + pc * 4)
-      if op == 0x23 && ok1 && ok2:
+      if op == 0x23:
        vk, vlo, vhi = rv_reg_info(&st, rs2)
        rv_mem_store_bound(&st, slo, shi, width, vk, vlo, vhi)
-      elif op == 0x27 && ok1 && ok2: rv_mem_store_bound(&st, slo, shi, width, 2, 0, 0)
+      elif op == 0x27: rv_mem_store_bound(&st, slo, shi, width, 2, 0, 0)
      elif st.sv != 0 && (st.addr_uncertain || k == 2):
       return _fail("untracked store may overwrite RV64 saved register", off + pc * 4)
      pc++; st.pc = pc; continue
@@ -315,16 +320,28 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       elif (st.sv & (1 << idx)) == 0: st.dirty |= 1 << idx
      if rd != 0:
       if f3 == 3 && mem_k != 0: rv_set_reg(&st, rd, mem_k, mem_lo, mem_hi)
+      elif mem_k != 0: rv_set_reg(&st, rd, 2, 0, 0)
       else: rv_set_reg(&st, rd, 0, 0, 0)
+     pc++; st.pc = pc; continue
+    if op == 0x07:
+     f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; imm = rv_sext(w >> 20, 12); width = (1 << f3) as int
+     k, lo, hi = rv_reg_info(&st, rs1)
+     if k == 2 { st.fp_ptr_maybe = true }
+     elif k == 1 { mk, _, _ = rv_mem_load(&st, lo + imm, width); if mk != 0: st.fp_ptr_maybe = true }
+     elif k == 3 { ok1, slo = rv_add_off(lo, imm); ok2, shi = rv_add_off(hi, imm); if !ok1 || !ok2 { st.fp_ptr_maybe = true } else { mk, _, _ = rv_mem_load_bound(&st, slo, shi, width); if mk != 0: st.fp_ptr_maybe = true } }
+     pc++; st.pc = pc; continue
+    if op == 0x53 && ((w >> 25) in 0x68, 0x69, 0x78, 0x79):
+     k1, _, _ = rv_reg_info(&st, (w >> 15) & 31)
+     if k1 != 0: st.fp_ptr_maybe = true
      pc++; st.pc = pc; continue
     rd = rv_rd(w)
     if rd < 32:
      if rd == 2: return _fail("untracked RV64 stack pointer write", off + pc * 4)
-     rv_write(&st, rd)
      op1 = (w >> 15) & 31; op2 = (w >> 20) & 31; f3 = (w >> 12) & 7
      k1, l1, h1 = rv_reg_info(&st, op1); k2, l2, h2 = rv_reg_info(&st, op2)
      m1 = k1 == 2 || (k1 != 0 && rv_overlaps_saved(&st, l1, h1, 1))
      m2 = k2 == 2 || (k2 != 0 && rv_overlaps_saved(&st, l2, h2, 1))
+     rv_write(&st, rd)
      src_maybe = false
      if op == 0x13:
       imm12 = rv_sext(w >> 20, 12)
@@ -338,6 +355,8 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       else: src_maybe = k1 != 0 || k2 != 0
      elif op in 0x3b,0x2f:
       src_maybe = k1 != 0 || k2 != 0
+     elif op == 0x53 && ((w >> 25) in 0x60, 0x61, 0x70, 0x71):
+      src_maybe = st.fp_ptr_maybe
      if src_maybe: rv_set_reg(&st, rd, 2, 0, 0)
      else: rv_set_reg(&st, rd, 0, 0, 0)
     pc++; st.pc = pc

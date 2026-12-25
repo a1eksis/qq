@@ -18,6 +18,7 @@ pkg struct RvState:
  addr_lo int[32]
  addr_hi int[32]
  addr_uncertain bool
+ fp_ptr_maybe bool
  mem_n uint
  mem_addr int[64]
  mem_lo int[64]
@@ -112,7 +113,7 @@ pkg rv_join_kind(sp, floor int, k1 byte, l1, h1 int, k2 byte, l2, h2 int) (byte,
  hi = if h1 > h2: h1 else: h2
  if lo < RV_MIN_LO || hi >= 0: return (2, 0, 0)
  if k1 == 3 && k2 == 3:
-  if lo < l1: lo = RV_MIN_LO
+  if lo < l1: lo = if lo >= sp: sp else: RV_MIN_LO
   if hi > h1:
    ceil = floor - 8
    if floor < 0 && hi <= ceil && h1 < ceil: hi = ceil
@@ -184,7 +185,7 @@ pkg rv_amo_step(st *RvState, w uint):
     if lo < old + 8 && old < hi + width: st.mem_kind[i] = 2
    if st.ovf_kind != 0 && lo < st.ovf_ahi + 8 && st.ovf_alo < hi + width:
     st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0
- elif k == 2 && st.sv != 0 && amo != 2: st.sv |= 0x80000000
+ elif amo != 2 && st.sv != 0 && (k == 2 || st.addr_uncertain): st.sv |= 0x80000000
 
 pkg rv_mem_load(st *RvState, addr, width int) (byte, int, int):
  for i..st.mem_n:
@@ -236,6 +237,9 @@ pkg rv_call(st *RvState):
  st.addr_valid &= ~0xf003fce2
  st.addr_bound &= ~0xf003fce2
  st.addr_maybe &= ~0xf003fce2
+ st.t6_ok = false
+ st.t6_imm_ok = false
+ st.fp_ptr_maybe = false
 
 /// Models call argument escape without poisoning unrelated caller pointers when no saved-slot pointer escapes.
 pkg rv_call_escape(st *RvState):
@@ -249,32 +253,27 @@ pkg rv_call_escape(st *RvState):
   else:
    if esc_k == 0 { esc_k = 3; esc_lo = lo; esc_hi = hi }
    else { if lo < esc_lo: esc_lo = lo; if hi > esc_hi: esc_hi = hi }
- // Outgoing stack arguments sit above SP: any saved-overlapping slot or unbounded slot at SP can escape.
+ // Outgoing stack arguments sit above SP: any saved-overlapping slot or unbounded slot in SP..SP+256 can escape.
  if st.ovf_kind != 0 && st.ovf_kind != 2 && rv_overlaps_saved(st, st.ovf_lo, st.ovf_hi, 1): saved_esc = true
  for i..st.mem_n:
   if st.mem_kind[i] != 2 && rv_overlaps_saved(st, st.mem_lo[i], st.mem_hi[i], 1): saved_esc = true
  if st.ovf_kind == 2 && st.ovf_alo <= st.sp + 256 && st.ovf_ahi >= st.sp: saved_esc = true
  for i..st.mem_n:
-  if st.mem_kind[i] == 2 && st.mem_addr[i] == st.sp: saved_esc = true
+  if st.mem_kind[i] == 2 && st.mem_addr[i] >= st.sp && st.mem_addr[i] <= st.sp + 256: saved_esc = true
+ if st.fp_ptr_maybe: saved_esc = true
  if any_stack:
   if st.ovf_kind != 0:
-   ovf_hit = false; ovf_below = false
+   ovf_reach = false
    for r in 10..18:
     k, lo, hi = rv_reg_info(st, r)
-    if k != 0:
-     if lo <= st.ovf_ahi + 7 && st.ovf_alo <= hi: ovf_hit = true
-     if lo <= st.ovf_ahi: ovf_below = true
-   if ovf_hit && (st.ovf_kind == 2 || rv_overlaps_saved(st, st.ovf_lo, st.ovf_hi, 1)): saved_esc = true
-   elif ovf_below && st.ovf_kind != 2 && rv_overlaps_saved(st, st.ovf_lo, st.ovf_hi, 1): saved_esc = true
+    if k != 0 && lo <= st.ovf_ahi + 7 { ovf_reach = true; break }
+   if ovf_reach && (st.ovf_kind == 2 || rv_overlaps_saved(st, st.ovf_lo, st.ovf_hi, 1)): saved_esc = true
   for i..st.mem_n:
-   maddr = st.mem_addr[i]; mk = st.mem_kind[i]; hit = false; below = false
+   maddr = st.mem_addr[i]; mk = st.mem_kind[i]; reach = false
    for r in 10..18:
     k, lo, hi = rv_reg_info(st, r)
-    if k != 0:
-     if lo <= maddr && maddr <= hi: hit = true
-     if lo <= maddr: below = true
-   if hit && (mk == 2 || rv_overlaps_saved(st, st.mem_lo[i], st.mem_hi[i], 1)): saved_esc = true
-   elif below && mk != 2 && rv_overlaps_saved(st, st.mem_lo[i], st.mem_hi[i], 1): saved_esc = true
+    if k != 0 && lo <= maddr { reach = true; break }
+   if reach && (mk == 2 || rv_overlaps_saved(st, st.mem_lo[i], st.mem_hi[i], 1)): saved_esc = true
  if saved_esc:
   st.addr_uncertain = true
   for i..st.mem_n: st.mem_kind[i] = 2
@@ -369,6 +368,9 @@ pkg rv_join_state(prev, st *RvState) (int, str):
  joined_uncertain = prev.addr_uncertain || st.addr_uncertain
  if joined_uncertain != prev.addr_uncertain: alias_changed = true
  st.addr_uncertain = joined_uncertain
+ joined_fp = prev.fp_ptr_maybe || st.fp_ptr_maybe
+ if joined_fp != prev.fp_ptr_maybe: alias_changed = true
+ st.fp_ptr_maybe = joined_fp
  for r in 1..32:
   if r == 2: continue
   pk, pl, ph = rv_reg_info(prev, r)

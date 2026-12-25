@@ -319,6 +319,9 @@ def _avail_cpus() -> int:
 def _is_batchable_check(case: Case) -> bool:
     if case.kind != "check" or case.extra_files or case.clear_qq_std or case.check_flags or case.must_not_contain_re:
         return False
+    # JSON supplies E100 when a diagnostic has no code. Check the text that users see.
+    if case.expected == "err:E100":
+        return False
     # Parse/lex errors abort before semantic checking of sibling files, and deep nesting stress
     # cases can trigger slow cross-module passes if paired with globals, so keep both solo.
     if case.expected.startswith("err:E0") or case.name.startswith("depth_") or case.code.count("{") > 40:

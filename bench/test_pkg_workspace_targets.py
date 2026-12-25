@@ -10,7 +10,7 @@ import tempfile
 from direct_host import direct_runner
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = ("x86_64-linux", "aarch64-linux")
+TARGETS = ("x86_64-linux", "aarch64-linux", "riscv64-linux")
 
 
 def run(compiler: Path, args: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:

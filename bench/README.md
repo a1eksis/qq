@@ -65,7 +65,7 @@ For each tokenizer, `total` counts source tokens in `attempts`, including failur
 
 ## Shared tasks
 
-On Apple Silicon macOS, run `python3 bench/agent_cost/compare_langs.py --json` to compare the checked-in programs with the available toolchains. Omit `--json` for Markdown. Token counts require Node.js and `js-tiktoken` as above. The [historical v0.7.4 report](agent_cost/RESULTS.md) includes an `ilo` source-only comparison. Test the renderer offline with `python3 bench/agent_cost/test_compare_langs.py`.
+Run `python3 bench/agent_cost/compare_langs.py --json` to compare the checked-in programs with the available toolchains. Omit `--json` for Markdown. Token counts require Node.js and `js-tiktoken` as above. The checked-in report includes an `ilo` source-only comparison. Test the renderer offline with `python3 bench/agent_cost/test_compare_langs.py`.
 
 ### Replay a JSON Lines task
 

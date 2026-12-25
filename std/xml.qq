@@ -56,20 +56,20 @@ _skip_ws(s str,i uint) uint:
  while i < s.len&&_is_xml_ws(s[i]): i++
  i
 
-_check_xml_chars(s str) bool:
- i=0
- while i<s.len:
-  // The first high bit marks a non-ASCII byte or a byte below space.
+_check_xml_chars(s str,amp_at ?*uint=none) bool:
+ if p=amp_at: *p=s.len
+ i=0;while i<s.len:
   while s.len-i>=8:
-   w=ss.u64_at(s,i)
-   m=(w|(w-0x2020_2020_2020_2020))&0x8080_8080_8080_8080
-   if m!=0 { i+=ctz(m)>>3; break }
+   w=ss.u64_at(s,i);m=(w|(w-0x2020_2020_2020_2020))&0x8080_8080_8080_8080
+   if p=amp_at {a=mh.swar_eq(w,0x2626_2626_2626_2626);if a!=0&&(m==0||ctz(a)<ctz(m)) {*p=i+(ctz(a)>>3);return true}}
+   if m!=0 {i+=ctz(m)>>3;break}
    i+=8
   if i==s.len: return true
   c=s[i]
-  if c<0x80 { if !_is_xml_byte(c): return false; i++; continue }
-  cp=unicode.next(s,&i) !badutf8: return false
-  if !xn.is_xml_char(cp ?? 0): return false
+  if p=amp_at {if c=='&' {*p=i;return true}}
+  if c<0x80 {if !_is_xml_byte(c):return false;i++;continue}
+  cp=unicode.next(s,&i) !badutf8:return false
+  if !xn.is_xml_char(cp ?? 0):return false
  true
 
 // Attribute scanning stops at its quote, validates references, and rejects '<'.
@@ -247,8 +247,7 @@ _skip_doctype(s str,i uint) uint!bad_xml:
  fail bad_xml
 
 /// Scans and returns the next zero-copy XML token, or `TokKind.eof` at end of input.
-/// Enforces XML 1.0 well-formedness: single root element, tag-matching stack, strict
-/// Unicode names, valid document phases, and bounded nesting depth.
+/// Validates root, tags, XML characters, phases and nesting. DTD grammar and entities stay opaque.
 Scanner.next() Tok!bad_xml:
  if !validated:
   _validate_tags(src,max_depth)?
@@ -343,9 +342,11 @@ unescape_into(s str,out *Buf)!bad_xml uses alloc:
  saved=out.len
  i=0;n=s.len
  while i < n:
-  off=str.index_of_byte(s[i..],'&') else {out.push(s[i..]);return}
-  if off > 0: out.push(s[i..i+off])
-  amp=i+off
+  amp_off=0
+  if !_check_xml_chars(s[i..],&amp_off) {out.truncate(saved);fail bad_xml}
+  if amp_off==n-i {out.push(s[i..]);return}
+  if amp_off>0: out.push(s[i..i+amp_off])
+  amp=i+amp_off
   end,cp=xn.reference(s,amp+1) !bad_xml {out.truncate(saved);fail bad_xml}
   if cp!=0:
    unicode.push(out,cp) !_: {out.truncate(saved);fail bad_xml}
@@ -408,8 +409,8 @@ test "xml streaming scanner, attributes, CDATA, comments, PI, and DOCTYPE skip":
  t2=sc.next()?;assert(t2.kind==TokKind.start&&t2.name=="ns:root")
  it=t2.attr_iter()
  a0=it.next()? else {assert(false);return}
- a1=it.next()? else {assert(false);return}
  assert(a0.name=="id"&&a0.val=="1")
+ a1=it.next()? else {assert(false);return}
  assert(a1.name=="xml:lang"&&a1.val=="en")
  assert(it.next()? ==none)
  t3=sc.next()?;assert(t3.kind==TokKind.text&&t3.raw=="Hi &amp; ")

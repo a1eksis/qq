@@ -21,7 +21,7 @@ test "XML decimal and hexadecimal references allow leading zeros":
 
 test "long XML references retain scalar validation and output rollback":
  for radix in ["","x"]:
-  invalid=if radix=="": ["0","55296","1114112","18446744073709551615","65x"] else: ["0","D800","110000","FFFFFFFFFFFFFFFF","41G"]
+  invalid=if radix=="": ["0","55296","1114112","18446744073709551615","18446744073709551681","65x"] else: ["0","D800","110000","FFFFFFFFFFFFFFFF","10000000000000041","41G"]
   for zeros in [0,17,4096]:
    for digits in invalid:
     source=str.buf_from("ok&amp;"); ref=_reference(radix,digits,zeros); source.push(ref.as_str())
@@ -33,4 +33,17 @@ test "long XML references retain scalar validation and output rollback":
  source.push(";")
  out=str.buf_from("prefix"); failed=false
  xml.unescape_into(source.as_str(),&out) !bad_xml: failed=true
+ assert(failed&&out.as_str()=="prefix")
+
+test "XML text unescape rejects literal invalid XML characters transactionally":
+ for bad in ["\x01","x\x00y","\xef\xbf\xbe","\xef\xbf\xbf","\xff","ok&amp;\x01","ok&#65;\xff"]:
+  out=str.buf_from("prefix");failed=false
+  xml.unescape_into(bad,&out) !bad_xml: failed=true
+  assert(failed&&out.as_str()=="prefix")
+ valid=xml.unescape("x\t\n\r&lt;&amp;")?
+ assert(valid.as_str()=="x\t\n\r<&")
+ mixed=xml.unescape("01234567&amp;abcdefgh")?
+ assert(mixed.as_str()=="01234567&abcdefgh")
+ bad="abcde\x01&amp;";out=str.buf_from("prefix");failed=false
+ xml.unescape_into(bad,&out) !bad_xml: failed=true
  assert(failed&&out.as_str()=="prefix")

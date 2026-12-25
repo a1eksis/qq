@@ -7,9 +7,9 @@ Binary files containing a NUL byte are skipped. Files larger than 16 MiB are ski
 ## Build and run
 
 ```sh
-qq test -t native examples/flexgrep/main.qq
+qq test examples/flexgrep/main.qq
 mkdir -p target
-qq build -t native --release -o target/flexgrep examples/flexgrep/main.qq
+qq build --release -o target/flexgrep examples/flexgrep/main.qq
 ./target/flexgrep needle examples
 ./target/flexgrep --regex '^main\(' examples/latency
 ./target/flexgrep -i --count --max-bytes 65536 needle examples/flexgrep std/str.qq

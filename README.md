@@ -32,13 +32,12 @@ We [timed three programs](https://qq-lang.com/benchmarks/) on synthetic inputs. 
 
 | Program | Requests (ms) | Stacks (ms) | Terrain (ms) | Tokens in all three |
 | --- | ---: | ---: | ---: | ---: |
-| qq (direct) | 67.00 | 25.38 | 5.21 | 891 |
-| qq (C11+Clang) | 47.74 | 21.33 | 4.51 | 891 |
-| Rust | 82.78 | 23.55 | 5.30 | 1,187 |
-| Go | 106.14 | 21.42 | 5.14 | 1,310 |
-| Python | 454.60 | 118.41 | 74.04 | 844 |
+| qq | 48.36 | 21.41 | 4.63 | 891 |
+| Rust | 83.28 | 23.80 | 5.44 | 1,187 |
+| Go | 107.56 | 22.67 | 5.25 | 1,310 |
+| Python | 464.67 | 118.63 | 77.38 | 844 |
 
-Times are medians of ten runs after one warmup on an Intel Core i9-14900K (Linux x86-64, CPU 0). They include startup, file I/O and exit. We built the same files twice with qq at [`9da3824`](https://github.com/qq-core/qq/tree/9da38249233e183b77141ebd93b66194e8e56e65). The direct backend emits machine code without LLVM. The other passes C11 to Clang 18.1.3. For the request report, qq sorts latencies with a radix hybrid and Rust uses `sort_unstable`.
+We built qq at [`ada6cc2`](https://github.com/qq-core/qq/tree/ada6cc2813fabaad52d144b0e7e31e05d229b117) and ran `qq build --release`. Times are medians of 12 runs after one warmup on an Intel Core i9-14900K (Linux x86-64, CPU 0). They include startup, file I/O and exit. For the request report, qq sorts latencies with a radix hybrid and Rust uses `sort_unstable`.
 
 We counted production code with `o200k_base`, excluding tests and libraries. We used `qq fmt --pretty` for qq and the checked-in formatting for the others.
 
@@ -57,7 +56,7 @@ cargo run --bin qqc -- test -t interp bench/links/links.qq
 cargo run --bin qqc -- run -t interp bench/links/links.qq -- bench/links/fixture.html
 ```
 
-For a first edit, ask your agent to add a test for a link with no `href` and run it. With a [source build](CONTRIBUTING.md#build-and-test), run `qq doc std/html.Tag.attr` to see what the method returns. For the whole module, run `qq doc --no-deps std/html`. The [cheatsheet](ai.txt) fits in one file.
+For a first edit, ask your agent to add a test for a link with no `href` and run it. `qq doc std/html.Tag.attr` explains how to tell a missing attribute from an empty one. For the whole module, run `qq doc --no-deps std/html`. The [cheatsheet](ai.txt) fits in one file.
 
 For something bigger, [find slow requests in a log](examples/latency/main.qq), [audit a site offline](examples/README.md#audit-a-site-offline) or [boot a RISC-V kernel](examples/kernel_rv32.qq).
 

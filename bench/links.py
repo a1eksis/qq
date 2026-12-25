@@ -10,9 +10,9 @@ import time
 from pathlib import Path
 
 if __package__:
-    from .measure import ROOT, RUN_A64, bench_group, fmt_rss, host, peak_rss, require_tools, round_orders, run
+    from .measure import ROOT, bench_group, fmt_rss, host, peak_rss, require_tools, round_orders, run
 else:
-    from measure import ROOT, RUN_A64, bench_group, fmt_rss, host, peak_rss, require_tools, round_orders, run
+    from measure import ROOT, bench_group, fmt_rss, host, peak_rss, require_tools, round_orders, run
 
 SRC = Path(ROOT) / "bench" / "links"
 PAGE = SRC / "fixture.html"
@@ -21,18 +21,17 @@ REQUESTS = 50
 
 
 def build(tmp):
-    qq = os.environ.get("QQ_BIN", os.path.join(ROOT, "bin/qq" if RUN_A64 else "target/release/qqc"))
+    qq = os.environ.get("QQ_BIN", os.path.join(ROOT, "bin/qq"))
     require_tools(qq, "go", "rustc")
-    target = "aarch64" if RUN_A64 else "native"
-    run([qq, "build", "-t", target, "--release", "-O3", SRC / "links.qq", "-o", tmp / "qq"],
+    run([qq, "build", "--release", SRC / "links.qq", "-o", tmp / "qq"],
         env=dict(os.environ, QQ_STD=os.path.join(ROOT, "std")))
     run(["rustc", "--edition=2021", "-O", SRC / "links.rs", "-o", tmp / "rust"])
     run(["go", "build", "-o", tmp / "go", SRC / "links.go"])
     print(host())
-    print(f"{run([qq, '--version']).stdout.strip()} ({target}), "
+    print(f"{run([qq, '--version']).stdout.strip()}, "
           f"{run(['rustc', '-V']).stdout.split(' (')[0]}, "
           f"{run(['go', 'version']).stdout.split()[2]}, Python {sys.version.split()[0]}")
-    return {"QQ": [tmp / "qq"], "Rust": [tmp / "rust"], "Go": [tmp / "go"],
+    return {"qq": [tmp / "qq"], "Rust": [tmp / "rust"], "Go": [tmp / "go"],
             "Python": [sys.executable, SRC / "links.py"]}
 
 
@@ -91,7 +90,7 @@ def measure(apps, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=int, default=7)
+    parser.add_argument("--runs", type=int, default=12, help="measured runs after one warmup (default 12)")
     parser.add_argument("--live", action="store_true", help="also check one shared example.com download")
     args = parser.parse_args()
     if args.runs < 1:

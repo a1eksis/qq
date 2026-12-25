@@ -76,7 +76,7 @@ The sample reports one error and five warnings. The pricing page links to `/lega
 
 [qq-data](../bench/apps/data/data.qq) reads a TOML policy, streams CSV and NDJSON, counts malformed records and groups matching requests by service. It writes JSON followed by an HTML table.
 
-On Linux x86-64 with Python 3.11+, Clang and GNU strip, check the same program with qq (direct) and qq (C11+Clang). The qq-data and qq-rg checks use `bin/qq` by default. Append `--qq /path/to/qq` if you built it elsewhere.
+On Linux x86-64 with Python 3.11+, Clang and GNU strip, check the release build against a reference output. The qq-data and qq-rg checks use `bin/qq` by default. Append `--qq /path/to/qq` if you built it elsewhere.
 
 ```sh
 python3 -B bench/apps/data/run.py check
@@ -105,9 +105,9 @@ qq run examples/upload.qq
 qq test examples/upload.qq
 ```
 
-The streaming [encoder](../std/gzip_enc.qq) takes no level. If you already have the whole string, use `gzip_enc.compress_str_level(s,level)` with 1, 6 or 9. `compress_str(s)` uses level 6. For inputs up to 65,535 bytes the encoder can choose a dynamic Huffman block when it saves space. Larger inputs use fixed Huffman or stored blocks.
+Use the streaming [encoder](../std/gzip_enc.qq) for chunks. If you already have the whole string, use `gzip_enc.compress_str_level(s,level)` with 1, 6 or 9. `compress_str(s)` uses level 6. For inputs up to 65,535 bytes the encoder can choose a dynamic Huffman block when it saves space. Larger inputs use fixed Huffman or stored blocks.
 
-[qq-gzip](../bench/apps/gzip/main.qq) compresses a file one read at a time. Each read produces a gzip member with up to 65,535 input bytes. Check the result with `gzip` and `cmp`.
+[qq-gzip](../bench/apps/gzip/main.qq) compresses a file one read at a time. Check the result with `gzip` and `cmp`.
 
 ```sh
 work=$(mktemp -d)

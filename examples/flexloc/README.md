@@ -15,7 +15,7 @@ flexloc counts lines of code, comments and blank lines. It uses the qq standard 
 ```sh
 qq test examples/flexloc/*.qq
 mkdir -p target
-qq build -t native --release -o target/flexloc examples/flexloc/main.qq
+qq build --release -o target/flexloc examples/flexloc/main.qq
 ./target/flexloc .
 ./target/flexloc --files --types qq,rust --sort lines .
 ./target/flexloc --json .

@@ -75,26 +75,26 @@ Two source histories for this task are recorded in [the original pilot file](age
 ## Performance
 
 ```sh
-python3 bench/suite_all.py --section cross --runs 1 --warmup 0
 python3 bench/suite_all.py --section stdlib:str.find --runs 5 --warmup 2
+python3 bench/suite_all.py --section cross --runs 1 --warmup 0
 ```
 
-Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OTHER_PATH` to compare compiler builds. Package tests use a temporary local registry. Standard library timings come from `clock_ns` inside each program. CLI and build timings include process startup. Peak RSS is reported per invocation where available on macOS and Linux.
+The suite defaults to the checked-in cases and the `bin/qq` release compiler. Set `QQ_BIN` or pass `--qq PATH` to select another compiler. Package tests use a temporary local registry. Standard library timings come from `clock_ns` inside each program. CLI and build timings include process startup. Peak RSS is reported per invocation where available on macOS and Linux.
 
 | Script | Measures | Additional tools |
 | --- | --- | --- |
-| [apps/run.py](apps/) | Request percentiles, stack profiles, terrain routing and HTML extraction. `--target both` runs qq (direct) and qq (C11+Clang) alongside Rust, Go and Python | [Supported hosts](apps/README.md), Clang, Rust 2024, Go 1.24+ and optional Node.js with `js-tiktoken` |
-| [qq-data](apps/data/) | Stream CSV and NDJSON, apply a TOML policy and produce JSON and HTML. `python3 -B bench/apps/data/run.py check` checks both qq builds against reference outputs | Linux x86-64, Python 3.11+, Clang and GNU strip. See [the runner](apps/data/README.md) for the full comparison |
+| [apps/run.py](apps/) | Request percentiles, stack profiles, terrain routing and HTML extraction. The runner uses `qq build --release` alongside Rust, Go and Python | [Supported hosts](apps/README.md), Clang, Rust 2024, Go 1.24+ and optional Node.js with `js-tiktoken` |
+| [qq-data](apps/data/) | Stream CSV and NDJSON, apply a TOML policy and produce JSON and HTML. `python3 -B bench/apps/data/run.py check` checks the output against the reference | Linux x86-64, Python 3.11+, Clang and GNU strip. See [the runner](apps/data/README.md) for the full comparison |
 | [qq-http](apps/http/) | POST JSON over loopback and check account and region totals under load | See the [smoke run requirements](apps/http/README.md#run) for Linux x86-64 |
-| [qq-rg](apps/rg/) | Search a directory tree in parallel and compare per-file line counts with a Python reference | [Check both qq builds](apps/rg/README.md#run) on Linux x86-64 with Python 3.11+, Clang and GNU strip |
-| [qq-gzip](apps/gzip/) | Compress a 200 MiB file, then check each decoded result against the input | [One qq backend per run](apps/README.md#separate-runners), GNU gzip and Python with zlib |
+| [qq-rg](apps/rg/) | Search a directory tree in parallel and compare per-file line counts with a Python reference | [Run the checks](apps/rg/README.md#run) on Linux x86-64 with Python 3.11+, Clang and GNU strip |
+| [qq-gzip](apps/gzip/) | Compress a 200 MiB file, then check each decoded result against the input | [Run the comparison](apps/README.md#separate-runners), GNU gzip and Python with zlib |
 | [links.py](links.py) | HTML extraction, loopback HTTP, startup and peak memory in qq, Rust, Go and Python | Rust, Go and optional curl. See [the examples](links/) |
 | [links/latency.qq](links/README.md#check-individual-gets) | Per-request loopback HTTP latency and failures, with exact body checks | qq |
-| `suite.py --qq bin/qq` | Compile time, runtime, sizes and token counts | Clang and Rust. Node.js enables WebAssembly timings and `js-tiktoken` enables `o200k_base` counts |
+| `suite.py` | Compile time, runtime, sizes and token counts for the default `qq build --release` and reference programs | Clang and Rust. Node.js enables WebAssembly timings with `--targets wasm32` and `js-tiktoken` enables `o200k_base` counts |
 | `suite_v3.py --only div_mix` | Runtime across languages. Omit `--only` for all cases | Clang, Rust and Go 1.22 or later |
 | `suite_swift.py` | Swift compile time, sizes and runtime | `swiftc` |
 
-Set `QQ_BIN` to select the compiler in `suite.py` and `suite_v3.py`. Their default Rust entry points delegate AArch64 and WebAssembly builds to `bin/qq`. Set `QQ_TIKTOKEN_PATH` to the package directory if `js-tiktoken` is outside `node_modules/`.
+Set `QQ_BIN` to select the compiler in `suite.py`, `suite_v3.py` and `suite_all.py`. These runners default to `bin/qq` and `qq build --release`. Set `QQ_TIKTOKEN_PATH` to the package directory if `js-tiktoken` is outside `node_modules/`.
 
 With four programs, each block of four measured rounds puts each program in every position once. Within those rounds, each program follows every other program once. Other group sizes rotate the first program each round. Timings include startup, input generation, the calculation, checksums and exit. Sorting checks every adjacent pair and weights each value by its one-based position. Matrix multiplication weights each cell by `1 + i % 251` in row order and scales by 65,536 to retain the exact fractional bits. A plain sum cannot distinguish the product from its transpose. The reference values in [measure.py](measure.py) also apply to the Go and Swift runs.
 

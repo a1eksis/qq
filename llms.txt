@@ -23,13 +23,15 @@ Save as `frame.qq`. Read a big-endian length, borrow the payload or return `shor
 payload(packet str) str!short:
  r=bytes.reader(packet)
  n=r.u16_be()?
- r.take(n)?
+ r.take_str(n)?
 
 test "read a length-prefixed payload":
  assert(payload("\x00\x02ok")?=="ok")
 ```
 
-Run `qq t -t interp frame.qq` and `qq ownership payload --json frame.qq`. Expect one passing test and `"return_from":["packet"]`. Add a truncated-input test. [Full example](examples/frames.qq). Indent blocks after `:` by one space. Use `qq guide std bytes crypto` to see what ships with your SDK. A [source build](CONTRIBUTING.md#build-and-test) adds `bytes.Reader.take_str`, `bytes.push_u64_le` and `crypto.sha256_bytes` without `uses mem`. See [ai.txt](ai.txt) for module constructors, braced error handlers and `defer` cleanup.
+Run `qq t -t interp frame.qq` and `qq ownership payload --json frame.qq`. Expect one passing test and `"return_from":["packet"]`. Add a truncated-input test. [Full example](examples/frames.qq). Indent blocks after `:` by one space.
+
+Run `qq doc std/bytes.Reader.take_str` to see what happens when the cursor advances. Use `qq guide std bytes crypto` for related helpers. Append an integer with `bytes.push_u64_le` or get a 32-byte digest with `crypto.sha256_bytes`. Neither needs `uses mem`. See [ai.txt](ai.txt) for module constructors, braced error handlers and `defer` cleanup.
 
 ## Collections
 
@@ -37,16 +39,18 @@ Run `qq t -t interp frame.qq` and `qq ownership payload --json frame.qq`. Expect
 
 ## Compare
 
-[Compare HTML extraction](https://qq-lang.com/benchmarks/#links) on 8,192 links and 16,384 form controls. [Run it locally](bench/links/README.md#results) with qq (direct), qq (C11+Clang), Rust, Go and Python. The direct backend emits machine code without LLVM. The runner checks decoded JSON. Timings include startup, file input, output and exit.
+[Check HTML extraction](https://qq-lang.com/benchmarks/#links) on 8,192 links and 16,384 form controls. The [runner](bench/links/README.md#results) uses `qq build --release` and checks decoded JSON in qq, Rust, Go and Python. Timings include startup, file input, output and exit.
 
 Try one real task with the same acceptance tests in both languages. Count setup, retries, tool output and repairs. `io.read_stdin` is chunked, `io.read_line` is byte-at-a-time, and `bufio.reader_stdin` or `reader_file` reuses a buffer. `json.obj_iter` pulls raw pairs. Check `it.ok()` after exhaustion. `obj_each` lends callback-only views. `csv.Reader.next_row` reuses `Row`, and parser cursor writes infer `mem`.
 
 ## What changed in v0.8.17
 
-- Transitive `Arena` view provenance flows through `Vec` and Arena-backed parsers, and `Cell<T>`/`SyncCell<T>` reject view-containing types (`E134`). `WaitGroup`, `Pool`, `Barrier` and `Chan` drain admitted operations before freeing storage.
-- `os.capture` limits stdout and stderr separately. The HTTPS helper applies the same limit to curl. Default maps and sets seed their hashers from OS randomness via `sys_hash_seed()`.
-- `std/box` adds `Box<T>`. Pattern matching accepts `const *Enum`, error handlers can bind tags with `as e`, and f-strings accept escaped quotes inside expressions. `qq view` (`--style py|js|go`, `--diff`, `--flow`) and `qq map --mermaid` inspect code and dependencies.
-- Untrusted input bounds now guard `csv`, `toml`, `fs.read_lines`, `template`, `json.pretty`, `yaml.to_yaml`, `kv` WAL recovery and `read_dir`. [Release notes](https://github.com/qq-core/qq/releases/tag/v0.8.17)
+- Fields starting with `_` are private to the file that declares them. Access from another file gives `E113`, even in the same package.
+- `??` binds more tightly than comparisons. `value ?? 0 == 1` means `(value ?? 0) == 1`.
+- `qq pkg-verify --json` checks the manifest, lockfile, cached sources and effects. Projects with dependencies need a lockfile. Grant `trust`, `mem` or `extern` per dependency in the root manifest’s `[allow-unsafe]` table.
+- `context.with_cancel(parent)` owns its cancellation flag. Drop the old token argument, declare `uses alloc sync` and pass `ctx.clone()` to each worker.
+
+[Release notes](https://github.com/qq-core/qq/releases/tag/v0.8.17)
 
 ## Work in qq
 

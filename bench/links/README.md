@@ -2,23 +2,23 @@
 
 ## Results
 
-The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) reads a generated file with 8,192 links and 16,384 form controls. The [runner](../apps/README.md) compares five programs on the same input. **qq (direct)** emits machine code without LLVM. **qq (C11+Clang)** builds the same source through Clang. The other three programs use Rust, Go and Python.
+The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) reads a generated file with 8,192 links and 16,384 form controls. The [runner](../apps/README.md) checks the same input in qq, Rust, Go and Python. It builds the qq program with `qq build --release`.
 
 Run this from the repository root on Linux (x86-64 or ARM64) or macOS (Apple Silicon) with the self-hosted compiler in `bin/qq`, Clang, Rust 2024, Go 1.24+ and Python 3.9+.
 
 ```sh
-QQ_BIN="$PWD/bin/qq" python3 -B bench/apps/run.py --target both --only links --runs 10 --json
+QQ_BIN="$PWD/bin/qq" python3 -B bench/apps/run.py --only links --runs 12 --json
 ```
 
 The runner checks decoded JSON against the reference during warmup. It then checks each program’s output byte for byte against its own verified output. Each measured run includes process startup, file input, extraction, JSON output and exit. It excludes compilation and output checks. Source counts cover whole application files, including HTTP code.
 
 ## Small page and loopback HTTP
 
-The separate [sample runner](../links.py) uses one qq backend per host. It defaults to `bin/qq` with the direct AArch64 backend on Apple Silicon macOS and `target/release/qqc` with C11 and Clang on other Unix hosts. Set `QQ_BIN` to change the compiler. The backend stays the same.
+The [sample runner](../links.py) uses `bin/qq build --release`. Set `QQ_BIN` to use a different compiler.
 
 ```sh
 python3 bench/links.py
-python3 bench/links.py --runs 7 --live
+python3 bench/links.py --runs 12 --live
 ```
 
 The qq app uses the borrowed tag and attribute views in `std/html`, a reusable buffer for decoded text, and `http.get_url` for HTTPS input. The loopback measurement uses `std/http` directly. All four programs use curl for public HTTPS fetches.

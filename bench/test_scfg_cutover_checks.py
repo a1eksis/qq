@@ -122,7 +122,7 @@ def cases():
         ("mem", " uses mem", "pos=1", "pass"),
     ):
         result.append(check_case("with_std_effect_" + label,
-                                 f"import std/json\nf(s str){effect}:\n p=json.parser(s)\n with p\n {body}",
+                                 f"import std/json\nf(s str){effect}:\n p=json.parser(s)\n with &p\n {body}",
                                  expected))
 
     for label, qualifier, expected in (("readonly", "const *int", "pass"), ("mutable", "*int", "err:E114")):

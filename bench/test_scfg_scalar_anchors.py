@@ -127,7 +127,7 @@ f(c bool) uint:
         ("replaced", "replace(&h,&b)", "h.p", "b"),
         ("choice", "if c: h.p=&b", "h.p", "ab"),
         ("projected", "i=&h", "(*i).p", "a"),
-        ("bound", "with h", "p", "a"),
+        ("bound", "with &h", "p", "a"),
         ("chain", "i=&h.p", "*i", "a"),
     ):
         base = head + f" {setup}\n v=&*{ref}\n"
@@ -155,7 +155,7 @@ f() uint:
     yield "fresh_store", base + read, None
     yield "fresh_invalidation", base + " y=[7,8]\n" + read, "y[:]"
     yield "implicit", OWNER + "Owner.run() uint:\n v=self.view()\n n++\n *v\n", "v="
-    yield "bound", start + " with o\n n++\n *v\n", "v="
+    yield "bound", start + " with &o\n n++\n *v\n", "v="
     # Reading a pointer used for the write is valid. Other field loans still observe the change.
     base = start + " w=o.peek()\n p=&o.n\n"
     yield "slot", base + " *p+=1\n *v\n", "v="

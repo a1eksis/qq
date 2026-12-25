@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from pkg_test_cases import require_cases
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -42,12 +44,16 @@ def check(qq: Path, qqc: Path, root: Path):
             (path / "src/main.qq").write_text(prefix + body)
             for tool in (qq, qqc):
                 for files in entries:
+                    if test and value is not None:
+                        result = run(tool, path, command, "--json", "-t", "interp", *files)
+                        require_cases(result, files, "active package")
+                        continue
                     p = run(tool, path, command, "-t", "interp", *files)
                     output = p.stdout + p.stderr
                     if value is None:
                         ok = p.returncode == 1 and "E108" in output and name in output
                     else:
-                        ok = p.returncode == (0 if test else value)
+                        ok = p.returncode == value
                     if not ok:
                         mode = "import" if prefix else "peer"
                         entry = "file" if files else "default"

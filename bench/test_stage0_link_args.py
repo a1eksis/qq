@@ -9,6 +9,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+from pkg_test_cases import require_cases
+
+LINK_CASE = "native test driver receives ordered link flags"
+
 
 def run(qqc: Path, args: list[str], cwd: Path, env: dict[str, str], code: int = 0):
     p = subprocess.run([str(qqc), *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=60)
@@ -144,7 +148,8 @@ def manifests(qq, qqc, root, source, tests, lib_dir, env):
         assert marker.read_text() == "qqprobe\n"
         marker.unlink()
         doc.write_text(grant.replace("[deps]", "[dev-deps]"))
-        run(tool, ["test", "-t", "native", str(case)], root, env)
+        result = run(tool, ["test", "--json", "-t", "native", str(case)], root, env)
+        require_cases(result, [case], LINK_CASE)
         assert marker.read_text() == "qqprobe\n"
         marker.unlink()
         doc.write_text(grant)
@@ -247,13 +252,16 @@ def check(qqc: Path, qq: Path) -> None:
         tests = root / "link_test.qq"
         tests.write_text(
             'extern "qq_ffi_probe" probe() i32 uses io mem\n'
-            'test "native test driver receives ordered link flags": assert(probe()==7)\n'
+            f'test "{LINK_CASE}": assert(probe()==7)\n'
         )
-        run(qqc, ["test", "-t", "native", "-L", str(lib_dir), "-l", "qqprobe", str(tests)], root, runtime_env)
+        link = ["-L", str(lib_dir), "-l", "qqprobe"]
+        result = run(qqc, ["test", "--json", "-t", "native", *link, str(tests)], root, runtime_env)
+        require_cases(result, [tests], LINK_CASE)
         diff_tests = root / "diff_test.qq"
         diff_tests.write_text('test "interpreter diff permits the native link pass": assert(true)\n')
         for tool in qq, qqc:
-            run(tool, ["test", "--diff", "-t", "interp", "-L", str(lib_dir), "-l", "qqprobe", str(diff_tests)], root, runtime_env)
+            result = run(tool, ["test", "--json", "--diff", "-t", "interp", *link, str(diff_tests)], root, runtime_env)
+            require_cases(result, [diff_tests], "interpreter diff permits the native link pass")
             run(tool, ["run", "-t", "interp", "-L", str(lib_dir), "-l", "qqprobe", str(source)], root, env, 2)
 
         # Bad link metadata fails one root. The next still needs the CLI flags.

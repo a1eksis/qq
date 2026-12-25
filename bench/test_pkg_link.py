@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from pkg_test_cases import require_cases
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -145,7 +147,8 @@ def check(qq: Path) -> None:
                     ' assert(version_ok())\n'
                 )
                 files.append(str(source))
-            run(qq, ["test", "-t", "native", *files], root, env=env)
+            result = run(qq, ["test", "--json", "-t", "native", *files], root, env=env)
+            require_cases(result, files, "native test root receives link metadata")
     else:
         print("SKIP transitive SQLite link requires pkg-config sqlite3")
 

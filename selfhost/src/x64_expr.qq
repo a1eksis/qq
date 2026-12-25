@@ -218,6 +218,14 @@ emit_val(g *XGen, eid, dst uint) uses alloc mem:
  else: _emit_val(g, eid, d)
  if g.sm.einfo[eid].array_slot == bk_util.ARRAY_FRAME: pin_tmp(g)
  if act != drop_plan.TEMP_NO_SKIP: drop_temp.x64_push_pending(g, eid, d, act)
+
+/// Tests a scalar value already in RAX for language truthiness.
+pkg emit_truth_test(g *XGen, ty uint) uses alloc:
+ if g.sm.is_float(ty):
+  if g.sm.tys[ty].a == 32 { g.a.mov_rr32(RAX, RAX); g.a.and_i(RAX, 0x7fffffff) }
+  else { g.a.mov_ri64(RCX, 0x7fffffffffffffff); g.a.and_(RAX, RCX) }
+ g.a.test_(RAX, RAX)
+
 _emit_val(g *XGen, eid, dst uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; k = ex.kind
  if ei.rk == tys.RK_CONST { g.a.mov_ri64(RAX, ei.r1); norm_reg(g, RAX, ei.ty); return }
@@ -255,7 +263,7 @@ _emit_val(g *XGen, eid, dst uint) uses alloc mem:
  if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); if k == EK_IDENT { emit_expr_acts(g, eid) }; return }
  if k == EK_UNARY:
   emit_val(g, ex.b, 0); it = g.sm.einfo[ex.b].ty
-  if ex.a == UO_NOT { g.a.test_(RAX, RAX); g.a.setcc(CC_E, RAX); g.a.movzx8(RAX, RAX) }
+  if ex.a == UO_NOT { emit_truth_test(g, it); g.a.setcc(CC_E, RAX); g.a.movzx8(RAX, RAX) }
   elif ex.a == UO_BNOT { g.a.not_(RAX); norm_reg(g, RAX, it) }
   elif g.sm.is_float(it):
    if g.sm.tys[it].a == 32 { g.a.mov_rr32(RAX, RAX); g.a.mov_ri64(RCX, 0x80000000) }
@@ -401,10 +409,15 @@ emit_bin_op(g *XGen, op, ty uint) uses alloc:
 _emit_bin(g *XGen, ex Expr, ty uint):
  op = ex.a
  if op == BO_LAND || op == BO_LOR:
-  emit_val(g, ex.b, 0)
-  g.a.test_(RAX, RAX)
-  j_sc = g.a.jcc_rel32(if op == BO_LAND: CC_E else: CC_NE)
-  emit_val(g, ex.c, 0); g.a.patch_here(j_sc); norm_reg(g, RAX, ty); return
+  b0 = g.brs.len
+  x64_opt.emit_br_list(g, ex.b, op == BO_LOR)
+  x64_opt.emit_br_list(g, ex.c, op == BO_LOR)
+  g.a.mov_ri64(RAX, if op == BO_LAND: 1 else: 0)
+  j_end = g.a.jmp_rel32()
+  x64_opt.patch_brs(g, b0)
+  g.a.mov_ri64(RAX, if op == BO_LAND: 0 else: 1)
+  g.a.patch_here(j_end)
+  return
  lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
  if is_cmp(op) && g.sm.is_opt(lt):
   x64_opt.emit_tag(g, numeric.opt_arg(g.sm, ex.b, ex.c), lt)

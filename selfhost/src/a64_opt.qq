@@ -249,6 +249,13 @@ emit_br_if(g *AGen, cond uint, on_true bool) BrFix uses alloc mem:
    il = small_imm(g.sm, ex.b)
    if il <= 0xfff { fop = if ex.a == BO_LT: BO_GT elif ex.a == BO_LE: BO_GE elif ex.a == BO_GT: BO_LT elif ex.a == BO_GE: BO_LE else: ex.a; rr = lhs_reg(g, ex.c); if il == 0 && (fop == BO_EQ || fop == BO_NE || (!sg && (fop == BO_GT || fop == BO_LE))) { return BrFix{idx=g.a.reserve() cc=if (fop == BO_EQ || fop == BO_LE) == on_true: 16 else: 17 reg=rr} }; fcc = int_cc(fop, sg); if !on_true { fcc ^= 1 }; g.a.cmp_imm(rr, il); return BrFix{idx=g.a.reserve() cc=fcc reg=0} }
    emit_cmp_regs(g, ex, ct); return BrFix{idx=g.a.reserve() cc=cc reg=0}
+ if g.sm.is_float(ei.ty):
+  dbl = g.sm.tys[ei.ty].a == 64
+  pr = pinned_of(g, cond)
+  if pr == 0: a64_expr.emit_val(g, cond, 0)
+  g.a.fmov_to(dbl, 0, if pr == 0: 0 else: pr)
+  g.a.emit(if dbl: 0x1e602008 else: 0x1e202008)
+  return BrFix{idx=g.a.reserve() cc=if on_true: a64_asm.CC_NE else: a64_asm.CC_EQ reg=0}
  pr = pinned_of(g, cond)
  if pr != 0 && !g.sm.is_opt(ei.ty): return BrFix{idx=g.a.reserve() cc=if on_true: 17 else: 16 reg=pr}
  if a64_inl.try_inline_ropt(g, cond) || a64_call.emit_reg_opt_call(g, cond): return BrFix{idx=g.a.reserve() cc=if on_true: 17 else: 16 reg=1}

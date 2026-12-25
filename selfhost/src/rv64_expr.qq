@@ -75,12 +75,17 @@ emit_cast_scalar(g *RGen, fr, to uint) uses alloc:
   j_nan = g.a.b_fwd(BR_EQ, T0, ZERO)
   if b.flag: fcvt_l(&g.a, dbl, A0, FT0) else: fcvt_lu(&g.a, dbl, A0, FT0)
   j_dn = g.a.j_fwd(); g.a.patch_j_here(j_nan); g.a.li(A0, 0); g.a.patch_j_here(j_dn); norm_reg(g, A0, to); return
- if a.kind == K_FLOAT && b.kind == K_BOOL { g.a.slli(A0, A0, if a.a == 64: 1 else: 33); g.a.snez(A0, A0); return }
+ if a.kind == K_FLOAT && b.kind == K_BOOL { emit_truth(g, fr); return }
  if b.kind == K_FLOAT && (a.kind in K_INT,K_BOOL,K_ENUM):
   dbl = b.a == 64
   if a.flag: fcvt_from_l(&g.a, dbl, FT0, A0) else: fcvt_from_lu(&g.a, dbl, FT0, A0)
   fmv_to_gpr(&g.a, dbl, A0, FT0); return
  norm_reg(g, A0, to)
+
+/// Converts a scalar in A0 to its canonical truth value.
+pkg emit_truth(g *RGen, ty uint) uses alloc:
+ if g.sm.is_float(ty): g.a.slli(A0, A0, if g.sm.tys[ty].a == 64: 1 else: 33)
+ g.a.snez(A0, A0)
 
 _emit_float_lit(g *RGen, s str, ty uint):
  f = consts.parse_f64(s); g.a.li(A0, load(&f as *uint))
@@ -148,7 +153,7 @@ _emit_val(g *RGen, eid, dst uint):
  if k == EK_IDENT || k == EK_DEREF { _load_lval(g, eid, ei.ty, dst); if k == EK_IDENT { emit_expr_acts(g, eid) }; return }
  if k == EK_UNARY:
   emit_val(g, ex.b, 0); it = g.sm.einfo[ex.b].ty
-  if ex.a == UO_NOT: g.a.seqz(A0, A0)
+  if ex.a == UO_NOT { emit_truth(g, it); g.a.xori(A0, A0, 1) }
   elif ex.a == UO_BNOT { g.a.not_(A0, A0); norm_reg(g, A0, it) }
   elif g.sm.is_float(it) { g.a.li(T0, if g.sm.tys[it].a == 32: 0x80000000 else: 0x8000000000000000); g.a.xor_(A0, A0, T0) }
   else { g.a.neg(A0, A0); norm_reg(g, A0, it) }
@@ -275,7 +280,14 @@ emit_bin_op(g *RGen, op, ty uint) uses alloc:
 
 _emit_bin(g *RGen, ex Expr, ty uint):
  op = ex.a
- if op == BO_LAND || op == BO_LOR { emit_val(g, ex.b, 0); j_sc = g.a.b_fwd(if op == BO_LAND: BR_EQ else: BR_NE, A0, ZERO); emit_val(g, ex.c, 0); g.a.patch_j_here(j_sc); norm_reg(g, A0, ty); return }
+ if op == BO_LAND || op == BO_LOR:
+  use brs = vec.new<uint>()
+  rv64_opt.emit_br_list(g, ex.b, op == BO_LOR, &brs)
+  rv64_opt.emit_br_list(g, ex.c, op == BO_LOR, &brs)
+  g.a.li(A0, if op == BO_LAND: 1 else: 0); j_end = g.a.j_fwd()
+  for j in brs: g.a.patch_j_here(j)
+  g.a.li(A0, if op == BO_LAND: 0 else: 1); g.a.patch_j_here(j_end)
+  return
  lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
  if is_cmp(op) && g.sm.is_opt(lt) { emit_val(g, numeric.opt_arg(g.sm, ex.b, ex.c), 0); g.a.load_sz(A0, A0, g.sm.ty_size(g.sm.unwrap_opt(lt)) as int, 1, false); if op == BO_EQ { g.a.seqz(A0, A0) }; return }
  if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):

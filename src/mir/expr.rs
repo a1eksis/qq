@@ -177,6 +177,11 @@ impl Lowerer<'_> {
                     UnOp::Neg if ty == c.types.f64_ => self.un(MUnOp::FNeg64, s),
                     UnOp::Neg => { let n = self.un(MUnOp::Neg, s); self.normalize_scalar(n, ty) }
                     UnOp::BitNot => { let n = self.un(MUnOp::BitNot, s); self.normalize_scalar(n, ty) }
+                    UnOp::Not if c.types.is_float(c.ty_of(*inner)) => {
+                        let it = c.ty_of(*inner);
+                        let z = self.const_float(0.0, it);
+                        self.emit_cmp(BinOp::Eq, Val::Scalar(s), it, Val::Scalar(z), it)
+                    }
                     UnOp::Not => { let z = self.const_u64(0); self.bin(MBinOp::Eq, s, z) }
                 };
                 Val::Scalar(r)

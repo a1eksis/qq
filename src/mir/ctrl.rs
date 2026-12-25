@@ -365,6 +365,10 @@ impl Lowerer<'_> {
             return (has, self.read_addr(addr, inner), inner);
         }
         let s = v.as_scalar();
-        (s, Val::Scalar(s), ct)
+        let cond = if self.c.types.is_float(ct) {
+            let zero = self.const_float(0.0, ct);
+            self.emit_cmp(BinOp::Ne, Val::Scalar(s), ct, Val::Scalar(zero), ct)
+        } else { s };
+        (cond, Val::Scalar(s), ct)
     }
 }

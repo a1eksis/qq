@@ -235,12 +235,10 @@ _skip_doctype(s str,i uint) uint!bad_xml:
    body=s[i+4..i+4+end]
    if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-')||!_check_xml_chars(body): fail bad_xml
    i+=4+end+3
-  elif c=='[':
-   if bracket>=16: fail bad_xml
-   bracket++;i++
-  elif c==']':
-   if bracket==0: fail bad_xml
-   bracket--;i++
+  elif c=='<'&&i+1<n&&s[i+1]=='?':
+   bracket>0 else bad_xml;pi=i;i=xd.pi_end(s,i)?;if !_check_xml_chars(s[pi..i]): fail bad_xml
+  elif c=='[' { if bracket>=16: fail bad_xml; bracket++;i++ }
+  elif c==']' { if bracket==0: fail bad_xml; bracket--;i++ }
   elif c=='>'&&bracket==0:
    return i+1
   else: i++
@@ -407,6 +405,7 @@ test "xml streaming scanner, attributes, CDATA, comments, PI, and DOCTYPE skip":
  t0=sc.next()?;assert(t0.kind==TokKind.pi&&t0.name=="xml"&&t0.attrs=="version=\"1.0\"")
  t1=sc.next()?;assert(t1.kind==TokKind.comment&&t1.raw==" hi ")
  t2=sc.next()?;assert(t2.kind==TokKind.start&&t2.name=="ns:root")
+ root_name=str.buf_from(t2.name)
  it=t2.attr_iter()
  a0=it.next()? else {assert(false);return}
  assert(a0.name=="id"&&a0.val=="1")
@@ -416,7 +415,7 @@ test "xml streaming scanner, attributes, CDATA, comments, PI, and DOCTYPE skip":
  t3=sc.next()?;assert(t3.kind==TokKind.text&&t3.raw=="Hi &amp; ")
  t4=sc.next()?;assert(t4.kind==TokKind.cdata&&t4.raw=="<raw>")
  t5=sc.next()?;assert(t5.kind==TokKind.empty&&t5.name=="br")
- t6=sc.next()?;assert(t6.kind==TokKind.end&&t6.name==t2.name)
+ t6=sc.next()?;assert(t6.kind==TokKind.end&&t6.name==root_name.as_str())
  t7=sc.next()?;assert(t7.kind==TokKind.eof)
 
 test "xml entity decode, Unicode numeric/hex refs, and escape roundtrip":
@@ -467,8 +466,9 @@ test "xml strict error handling and anti-DoS enforcement":
  sc_e=scanner(wrap.as_str())
  assert(sc_e.next()?.kind==TokKind.start)
  etxt=sc_e.next()?; assert(etxt.kind==TokKind.text)
+ raw_txt=str.buf_from(etxt.raw)
  assert(sc_e.next()?.kind==TokKind.end&&sc_e.next()?.kind==TokKind.eof)
- eu=unescape(etxt.raw)?; assert(eu.as_str()=="<a&\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\t\n\r>")
+ eu=unescape(raw_txt.as_str())?; assert(eu.as_str()=="<a&\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\t\n\r>")
  bad_attr_chars=false; ai=attrs("x=\"\xef\xbf\xbe\""); _=ai.next() !bad_xml: bad_attr_chars=true
  assert(bad_attr_chars)
  // Billion Laughs DOCTYPE entity is NOT expanded: `&lol;` fails unknown entity on unescape!

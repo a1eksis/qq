@@ -292,7 +292,9 @@ def run_pkg(tmp, bins, runs, warmup):
 # ---------------------------------------------------------------------------
 
 def _stdlib_sources(gz_path, tar_path):
-    """Return list of (name, bytes_per_iter, qq_source, extra_args, required_std_file)."""
+    """Each case ends with the exact output fields expected after elapsed nanoseconds."""
+    # Values come from independent digest, encoding and input-reference calculations.
+    # The parallel checksum uses modulo-2**64 addition, independent of worker splits.
     specs = []
 
     specs.append(("crypto.sha256 (16 MiB)", 16 * 1024 * 1024, """\
@@ -312,7 +314,7 @@ main() uses io alloc mem:
  chk = (dig[0] as uint) | ((dig[1] as uint) << 8) | ((dig[2] as uint) << 16) | ((dig[3] as uint) << 24)
  print_u(dt); print_u(chk)
  free(buf)
-""", [], "crypto.qq"))
+""", [], "crypto.qq", 0xA6036FC0))
 
     specs.append(("crypto.hmac_sha256 (100k)", 100_000 * 64, """\
 import std/crypto
@@ -329,7 +331,7 @@ main() uses io mem:
   chk += tag[0] as uint
  dt = clock_ns() - t0
  print_u(dt); print_u(chk)
-""", [], "crypto.qq"))
+""", [], "crypto.qq", 13_058_128))
 
     specs.append(("crypto.b64_encode (8 MiB)", 8 * 1024 * 1024, """\
 import std/crypto
@@ -346,7 +348,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(out.len ^ (out.ptr[0] as uint) ^ (out.ptr[out.len - 1] as uint))
  out.close(); free(buf)
-""", [], "crypto.qq"))
+""", [], "crypto.qq", 11_184_812 ^ ord("E") ^ ord("=")))
 
     specs.append(("crypto.b64_decode (8 MiB)", 8 * 1024 * 1024, """\
 import std/crypto
@@ -366,7 +368,7 @@ main() uses io alloc mem:
  chk = (if ok: 1 else: 0) ^ dec.len ^ (dec.ptr[n - 1] as uint)
  print_u(dt); print_u(chk)
  dec.close(); enc.close(); free(buf)
-""", [], "crypto.qq"))
+""", [], "crypto.qq", (1 << 23) ^ 1 ^ 242))
 
     specs.append(("crypto.hex_encode (8 MiB)", 8 * 1024 * 1024, """\
 import std/crypto
@@ -381,7 +383,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u((out[0] as uint) | ((out[n * 2 - 1] as uint) << 8) | (n << 16))
  free(out); free(buf)
-""", [], "crypto.qq"))
+""", [], "crypto.qq", (1 << 39) | ord("e") << 8 | ord("0")))
 
     specs.append(("crypto.hex_decode (8 MiB)", 8 * 1024 * 1024, """\
 import std/crypto
@@ -402,8 +404,9 @@ main() uses io alloc mem:
  chk = (if ok: 1 else: 0) ^ dec.len ^ (dec.ptr[n - 1] as uint)
  print_u(dt); print_u(chk)
  dec.close(); free(hx); free(buf)
-""", [], "crypto.qq"))
+""", [], "crypto.qq", (1 << 23) ^ 1 ^ 238))
 
+    json_bytes = 4_110_687
     json_builder = """\
 _build_json(n uint) str.Buf uses alloc mem:
  b = str.buf_with_cap(n * 76 + 64)
@@ -429,7 +432,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(if ok: s.len else: 0); print_u(s.len)
  b.close()
-""", [], "json.qq"))
+""", [], "json.qq", json_bytes, json_bytes))
 
     specs.append(("json.obj_get (~4 MiB)", -1, f"""\
 import std/json
@@ -444,7 +447,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(v.len * 1000 + (if v.len > 0: v[0] as uint else: 0)); print_u(s.len)
  b.close()
-""", [], "json.qq"))
+""", [], "json.qq", 6_000 + ord("4"), json_bytes))
 
     specs.append(("gzip.crc32 (16 MiB)", 16 * 1024 * 1024, """\
 import std/gzip
@@ -457,7 +460,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(c)
  free(buf)
-""", [], "gzip.qq"))
+""", [], "gzip.qq", 0xF8CFBB5F))
 
     specs.append(("gzip.decompress (4 MiB)", 4 * 1024 * 1024, """\
 import std/gzip
@@ -470,7 +473,7 @@ main() uses io alloc mem panic:
  dt = clock_ns() - t0
  print_u(dt); print_u(out.len ^ (out.ptr[0] as uint) ^ (out.ptr[out.len - 1] as uint))
  out.close()
-""", [gz_path], "gzip.qq"))
+""", [gz_path], "gzip.qq", (1 << 22) ^ ord("q") ^ ord("i")))
 
     specs.append(("tar.parse (1000 entries)", 0, """\
 import std/tar
@@ -482,7 +485,7 @@ main() uses io alloc mem panic:
  dt = clock_ns() - t0
  print_u(dt); print_u(ents.len())
  ents.close()
-""", [tar_path], "tar.qq"))
+""", [tar_path], "tar.qq", 1000))
 
     specs.append(("str.is_utf8 (16 MiB)", 16 * 1024 * 1024, """\
 import std/str
@@ -496,7 +499,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(if ok: n else: 0)
  free(buf)
-""", [], "str.qq"))
+""", [], "str.qq", 1 << 24))
 
     specs.append(("str.find (16 MiB)", 16 * 1024 * 1024, """\
 import std/str
@@ -512,7 +515,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(pos)
  free(buf)
-""", [], "str.qq"))
+""", [], "str.qq", (1 << 24) - 16))
 
     specs.append(("str.parse_u64 (1M)", 1_000_000 * 16, """\
 import std/str
@@ -534,13 +537,13 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(sum)
  free(tab)
-""", [], "str.qq"))
+""", [], "str.qq", 4_384_490_723_833_691_579))
 
-    for kind, fill in (
-        ("random", "x = x * 6364136223846793005 + 1442695040888963407; a[i] = x"),
-        ("sorted", "a[i] = i"),
-        ("reverse", "a[i] = n - i"),
-        ("equal", "a[i] = 424242"),
+    for kind, fill, fingerprint in (
+        ("random", "x = x * 6364136223846793005 + 1442695040888963407; a[i] = x", 9_224_889_313_135_777_590),
+        ("sorted", "a[i] = i", 1_000_000 ^ 1_999_999),
+        ("reverse", "a[i] = n - i", 1 ^ 1_000_001 ^ 2_000_000),
+        ("equal", "a[i] = 424242", 424242),
     ):
         specs.append((f"sort.sort_u64 {kind} (2M)", 2_000_000 * 8, f"""\
 import std/sort
@@ -572,7 +575,7 @@ main() uses io alloc mem:
  valid=if ordered&&before_sum==after_sum&&before_sq==after_sq: 1 else: 0
  print_u(dt); print_u(valid); print_u(a[0] ^ a[n >> 1] ^ a[n - 1]); print_u(n * 8)
  free(a as *byte)
-""", [], "sort.qq"))
+""", [], "sort.qq", 1, fingerprint, 16_000_000))
 
     specs.append(("sort.sort_u64 dispatch boundaries", sum((192, 193, 2048, 2049, 262143, 262144)) * 8, """\
 import std/sort
@@ -604,7 +607,7 @@ main() uses io alloc mem:
   fingerprint^=a[0]^a[n>>1]^a[n-1]
  print_u(elapsed); print_u(valid); print_u(fingerprint); print_u(4230152)
  free(a as *byte)
-""", [], "sort.qq"))
+""", [], "sort.qq", 1, 59_059_925_550_831_623, 4_230_152))
 
     specs.append(("map.U64Map (500k+500k)", 0, """\
 import std/map
@@ -619,7 +622,7 @@ main() uses io alloc mem:
   sum += m.get((i + 125000) * 0x9e3779b97f4a7c15 + 1) ?? 0
  dt = clock_ns() - t0
  print_u(dt); print_u(sum)
-""", [], "map.qq"))
+""", [], "map.qq", 568_497_743_389_876))
 
     specs.append(("map.StrMap (200k+200k)", 0, """\
 import std/map
@@ -644,7 +647,7 @@ main() uses io alloc mem:
  dt = clock_ns() - t0
  print_u(dt); print_u(sum)
  free(arena)
-""", [], "map.qq"))
+""", [], "map.qq", 18_780_742_536))
 
     specs.append(("sync.Atomic.add (10M)", 0, """\
 import std/sync
@@ -656,17 +659,18 @@ main() uses io mem sync:
   _=a.add(1)
  dt = clock_ns() - t0
  print_u(dt); print_u(a.load())
-""", [], "sync.qq"))
+""", [], "sync.qq", 10_000_000))
 
     specs.append(("sync.par_for (64M)", 0, """\
 import std/sync
 _work(lo uint, hi uint, raw uint):
  out = raw as *sync.Atomic
- acc = 0xcbf29ce484222325
+ acc = 0
  for i in lo..hi:
-  acc ^= i * 0x9e3779b97f4a7c15
-  acc *= 0x100000001b3
-  acc ^= acc >> 33
+  x = i + 0x9e3779b97f4a7c15
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+  x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+  acc += x ^ (x >> 31)
  _=out.add(acc)
 main() uses io alloc mem sync panic:
  n = 64000000 + (args_len() >> 20)
@@ -678,7 +682,7 @@ main() uses io alloc mem sync panic:
  sync.par_for(&p, n, _work, (&acc) as uint)
  dt = clock_ns() - t0
  print_u(dt); print_u(acc.load())
-""", [], "sync.qq"))
+""", [], "sync.qq", 8_042_562_869_302_166_871))
 
     specs.append(("sync.Chan (200k msgs)", 0, """\
 import std/sync
@@ -703,7 +707,7 @@ main() uses io alloc mem sync panic:
  _=th.join()
  dt = clock_ns() - t0
  print_u(dt); print_u(sum)
-""", [], "sync.qq"))
+""", [], "sync.qq", 200_000 * 199_999 // 2))
 
     return specs
 
@@ -726,24 +730,23 @@ def _make_archive_fixtures(tmp):
     return gz_path, tar_path
 
 
-def _bench_timed_bin(bpath, extra_args, runs, warmup):
+def _bench_timed_bin(bpath, extra_args, runs, warmup, expected):
     cmd = [bpath, *extra_args]
     ts = []
     previous = None
     for i in range(warmup + runs):
-        output = run(cmd).stdout
-        if output.endswith("\n"):
-            output = output[:-1]
-        lines = output.splitlines()
-        if len(lines) not in (2, 3, 4) or not all(x.isdecimal() for x in lines) or int(lines[0]) == 0:
+        lines = run(cmd).stdout.removesuffix("\n").split("\n")
+        if (len(lines) != 1 + len(expected)
+                or not all(x.isascii() and x.isdecimal() for x in lines)
+                or int(lines[0]) == 0):
             raise RuntimeError(f"bad output: {lines}")
+        if lines[1:] != list(map(str, expected)):
+            raise AssertionError(f"{bpath}: expected {expected}, got {lines[1:]}")
         if previous is not None and previous != lines[1:]:
             raise AssertionError(f"Inconsistent checksum or byte count for {bpath}")
         previous = lines[1:]
         if i >= warmup:
             ts.append(int(lines[0]) / 1e6)
-    if len(lines) == 4 and lines[1] != "1":
-        raise AssertionError(f"sorted order check failed for {bpath}")
     chk = lines[2] if len(lines) == 4 else lines[1]
     nbytes = int(lines[3]) if len(lines) == 4 else int(lines[2]) if len(lines) == 3 else 0
     return statistics.median(ts), min(ts), chk, nbytes
@@ -765,7 +768,7 @@ def run_stdlib(tmp, bins, runs, warmup, subfilter=None):
     print(hdr)
     print(sep)
 
-    for si, (name, nbytes, src, extra, req_std) in enumerate(specs):
+    for si, (name, nbytes, src, extra, req_std, *expected) in enumerate(specs):
         if subfilter and not any(name.lower().startswith(sf) for sf in subfilter):
             continue
         if not os.path.isfile(os.path.join(STD_DIR, req_std)):
@@ -780,16 +783,15 @@ def run_stdlib(tmp, bins, runs, warmup, subfilter=None):
             bp = os.path.join(tmp, f"std_{si}_{ci}")
             try:
                 run([bpath, "build", "--release", "-o", bp, pq], env=env)
-                med, mn, chk, dyn_b = _bench_timed_bin(bp, extra, runs=runs, warmup=warmup)
-                if nbytes < 0 and dyn_b <= 0:
-                    raise RuntimeError("missing workload byte count")
-                nb = dyn_b if nbytes < 0 else nbytes
-                chks.add((chk, nb))
-                cells.extend([fmt_ms(med, mn), fmt_mbs(nb, med)])
             except (RuntimeError, OSError) as e:
                 msg = str(e).splitlines()[0]
                 tag = "N/A" if is_unsupported(msg) else f"ERR ({msg[:36]})"
                 cells.extend([tag, "—"])
+                continue
+            med, mn, chk, dyn_b = _bench_timed_bin(bp, extra, runs, warmup, expected)
+            nb = dyn_b if nbytes < 0 else nbytes
+            chks.add((chk, nb))
+            cells.extend([fmt_ms(med, mn), fmt_mbs(nb, med)])
         if len(chks) == 0:
             chk_s = "—"
         elif len(chks) == 1:

@@ -5,7 +5,6 @@ import argparse
 import os
 import select
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 import sys
@@ -169,7 +168,7 @@ def certificates():
     with Path("chain.pem").open("ab") as peer:
         peer.write(intermediates)
     Path("indexed").mkdir()
-    shutil.copy("rsa.pem", "indexed/root.pem")
+    Path("indexed/root.pem").write_bytes(b"# Local CA\n" + Path("rsa.pem").read_bytes() + b"# End of CA file\n")
     openssl("rehash", "indexed")
     openssl("verify", "-purpose", "sslserver", "-CApath", "indexed", "-verify_ip", IP, "rsa-leaf.pem")
     openssl("verify", "-purpose", "sslserver", "-CAfile", "p256.pem", "-verify_hostname", "localhost", "ec-leaf.pem")

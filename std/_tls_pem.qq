@@ -22,9 +22,9 @@ _decode(body str) ?str.Buf uses alloc:
  encoding.b64_decode(text.as_str()) !bad_base64: return none
 
 // A new start line discards an unfinished block. Never match a marker inside a comment.
-pkg Certs.next() ?str.Buf uses alloc:
+Certs._block() ?str:
  if _data.len>MAX_BUNDLE_BYTES: return none
- start=0
+ start=_data.len
  while _pos<_data.len:
   i=_pos
   while _pos<_data.len&&_data[_pos]!='\r'&&_data[_pos]!='\n': _pos++
@@ -32,10 +32,14 @@ pkg Certs.next() ?str.Buf uses alloc:
   if _pos<_data.len: _pos++
   if line==BEGIN_CERT:
    if _seen>=_MAX_CERTS: return none
-   _seen++; start=_pos
-  elif line==END_CERT&&start!=0:
-   if cert=_decode(_data[start..i]): return cert
-   start=0
+   _seen++; start=i
+  elif line==END_CERT&&start<i:
+   return str.trim(_data[start.._pos])
+ none
+
+pkg Certs.next() ?str.Buf uses alloc:
+ while block=_block():
+  if cert=_decode(block[BEGIN_CERT.len..block.len-END_CERT.len]): return cert
  none
 
 // OpenSSL rehash names one certificate per HASH.N file. HASH.rN entries hold CRLs.
@@ -56,9 +60,11 @@ _directory(dir str) str.Buf!open|limit uses io alloc:
   n=fs.size(file.as_str()) !io { continue }
   if n>_MAX_PEM_BYTES: continue
   pem=fs.read_limit(file.as_str(),_MAX_PEM_BYTES) !_ { continue }
-  s=str.trim(pem.as_str())
-  if !str.starts_with(s,BEGIN_CERT)||!str.ends_with(s,END_CERT): continue
-  if str.find(s[BEGIN_CERT.len..],BEGIN_CERT)!=none: continue
+  // A hash link can include a local description before or after its single PEM block.
+  blocks=certs(pem.as_str())
+  s=blocks._block() else continue
+  rest=blocks
+  if rest._block()!=none||rest._seen!=1: continue
   if bundle.len+s.len+1>MAX_BUNDLE_BYTES: fail limit
   bundle.push_line(s)
  if bundle.len==0: fail open

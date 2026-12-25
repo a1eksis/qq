@@ -1,6 +1,7 @@
 def suites(c):
     return [
         ("fuzz_soundness", [*c.both, "--quick", "--jobs", "2", "--no-minimize", "--json-out", str(c.report)]),
+        ("safety_report", c.sh),
         ("test_array_slice_escape", c.pair),
         ("test_audit_tcb", c.sh),
         ("test_bool_enum_arith", c.pair),

@@ -129,6 +129,14 @@ def check_hints_symbols(qq, root):
         symbols = c.call("workspace/symbol", {"query": "look"})
         assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
         assert {s["location"]["uri"] for s in symbols} == {uri, (root / "closed.qq").as_uri()}, symbols
+        oversized = root / "oversized.qq"
+        oversized.write_text("//" + "x" * (1024 * 1024), encoding="utf-8")
+        limited = c.request_raw("workspace/symbol", {"query": "look"})
+        assert limited.get("error", {}).get("code") == -32803, limited
+        assert "limit" in limited["error"]["message"], limited
+        oversized.unlink()
+        symbols = c.call("workspace/symbol", {"query": "look"})
+        assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
         unsaved_path = root / "new_unsaved.qq"
         unsaved_uri = unsaved_path.as_uri()
         assert not unsaved_path.exists()

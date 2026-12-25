@@ -1,12 +1,13 @@
 /// Bounded workspace source discovery for workspace/symbol.
 import ast.*; import lsp_workspace.*
 
-pkg search(ctx const *Ctx,entries *Vec<Document>,roots const *Vec<Buf>,win bool,query str) Buf uses alloc mem io:
+pkg search(ctx const *Ctx,entries *Vec<Document>,roots const *Vec<Buf>,win bool,query str,problem *str) Buf uses alloc mem io:
  out=Buf{};out.push_byte('[')
  scan=lsp_rename_graph.Scan{references=true}
  paths=vec.new<Buf>()
- problem=""
- if !scan.files(ctx,entries,roots,win,&paths,&problem):
+ scan_problem=""
+ if !scan.files(ctx,entries,roots,win,&paths,&scan_problem):
+  *problem=scan_problem
   paths.close()
   out.clear();out.push("[]");return out
  scope=vec.new<Buf>()
@@ -29,11 +30,14 @@ pkg search(ctx const *Ctx,entries *Vec<Document>,roots const *Vec<Buf>,win bool,
    if paths[pi].as_str()==d.path: {found=true;break}
   if found: continue
   if paths.len>=load_overlay.EDITOR_MAX_MODULES*16:
+   *problem="workspace discovery exceeds the editor analysis limit"
    paths.close();scope.close();out.clear();out.push("[]");return out
   if d.text.len>load_overlay.EDITOR_MAX_FILE_BYTES||d.text.len>load_overlay.EDITOR_MAX_TOTAL_BYTES-scan.scanned:
+   *problem="workspace source is unreadable or exceeds the editor analysis limit"
    paths.close();scope.close();out.clear();out.push("[]");return out
   scan.scanned+=d.text.len
   if d.text.len>load_overlay.EDITOR_MAX_TOTAL_BYTES-scan.selected:
+   *problem="workspace source is unreadable or exceeds the editor analysis limit"
    paths.close();scope.close();out.clear();out.push("[]");return out
   scan.selected+=d.text.len
   paths.push(str.buf_from(d.path))
@@ -52,7 +56,10 @@ pkg search(ctx const *Ctx,entries *Vec<Document>,roots const *Vec<Buf>,win bool,
     is_open=true
     break
   if !is_open:
-   source=pkg_cache.read_src(path.as_str()) !_ { continue }
+   source=pkg_cache.read_src(path.as_str()) !_ {
+    *problem="workspace source is unreadable or exceeds the editor analysis limit"
+    paths.close();scope.close();out.clear();out.push("[]");return out
+   }
   local=ctx_new()
   local.quiet=true
   file_src=source

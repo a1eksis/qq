@@ -1,5 +1,6 @@
 /// Dynamic-Huffman RFC 1951 block encoder.
 
+import std/bytes
 import std/str
 import std/vec
 import std/_gzip_huff_enc as ht
@@ -13,25 +14,20 @@ const _CHAIN_MID=32
 const _CHAIN_BEST=128
 const _MATCH=0x8000_0000
 const _ORDER byte[19]=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
-const _LBASE half[29]=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
-const _LEXT byte[29]=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
-const _DBASE half[30]=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
-const _DEXT byte[30]=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
 
+// RFC 1951 §3.2.5 assigns four length codes and two distance codes per nonzero extra-bit width.
 _len_code(n uint) uint:
  if n==258: return 285
- for i..29:
-  eb=_LEXT[i] as uint; base=_LBASE[i] as uint
-  if n<base: return 0
-  if n-base<=(1<<eb)-1: return (257+i)|((n-base)<<9)|(eb<<14)
- 0
+ if n<=10: return 257+n-3
+ x=n-3; eb=61-clz(x)
+ sym=257+4*(eb+1)+((x>>eb)&3)
+ sym|((x&((1<<eb)-1))<<9)|(eb<<14)
 
 _dist_code(n uint) uint:
- for i..30:
-  eb=_DEXT[i] as uint; base=_DBASE[i] as uint
-  if n>=base&&n-base<=(1<<eb)-1: return i|((n-base)<<5)|(eb<<18)
-  if n<base: return 0
- 0
+ if n<=4: return n-1
+ x=n-1; eb=62-clz(x)
+ sym=2*(eb+1)+((x>>eb)&1)
+ sym|((x&((1<<eb)-1))<<5)|(eb<<18)
 
 _hash(s str,p uint) uint:
  x=(s[p] as uint)*0x1e35a7bd^(s[p+1] as uint)*0x9e3779b1^(s[p+2] as uint)*0x85ebca6b
@@ -44,57 +40,82 @@ _put(out *str.Buf,bb_p,bn_p *uint,v,n uint) uses alloc:
 
 _finish(out *str.Buf,bb,bn uint) uses alloc: if bn>0: out.push_byte(bb as byte)
 
+// At level 9 prefer the chain ending on the first distinct byte after a run.
+// First retain a short nearby match in case no older run extends as far.
+_best(s str,pos,lim,v,ml uint,head,prev const []u32,chain uint) (uint,uint):
+ dist=0; shift=0
+ if chain==_CHAIN_BEST&&s[pos]==s[pos+1]&&s[pos]==s[pos+2]:
+  run=3
+  while run<lim&&s[pos+run]==s[pos]: run++
+  if run>ml&&pos>0&&s[pos-1]==s[pos] { ml=run; dist=1 }
+  elif run>ml&&run<lim:
+   for _.._CHAIN_FAST:
+    if v==0||pos+1-v>_WSIZE: break
+    chain--; cand=v-1; k=0
+    while k<run&&s[cand+k]==s[pos]: k++
+    if k>ml&&k>=3: { ml=k; dist=pos-cand }
+    if ml==run: break
+    v=prev[cand&_WMASK] as uint
+  if ml==lim: return (ml,dist)
+  if run<lim:
+   shift=run-2
+   v=head[_hash(s,pos+shift)] as uint
+ while v>shift&&chain>0:
+  cand=v-1-shift
+  if pos-cand>_WSIZE: break
+  if (ml==0||bytes.read_u32_le(s,cand+ml-3)==bytes.read_u32_le(s,pos+ml-3))&&s[cand]==s[pos]&&s[cand+1]==s[pos+1]&&s[cand+2]==s[pos+2]:
+   k=3
+   while k<lim&&s[cand+k]==s[pos+k]: k++
+   if k>ml: { ml=k; dist=pos-cand }
+   if k==lim: break
+  v=prev[(cand+shift)&_WMASK] as uint; chain--
+ (ml,dist)
+
 // `tokens` stores literals directly and matches as high-bit | (length << 16) | distance.
 _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) uses alloc:
  blk_start=out.len; saved_bb=bb; saved_bn=bn
  lf uint[286]; df uint[30]; ll byte[286]; dl byte[30]; lc uint[286]; dc uint[30]
- use head=vec.zeros<u32>(_HSIZE); use prev=vec.zeros<u32>(_WSIZE)
+ use heads=vec.zeros<u32>(_HSIZE); use links=vec.zeros<u32>(_WSIZE)
+ head=heads.as_slice(); prev=links.as_slice()
  use tokens=vec.with_cap<u32>(s.len-start)
  pos=start; n=s.len; hist=if start>_WSIZE: start-_WSIZE else: 0
  while hist<start&&hist+3<=n:
   h=_hash(s,hist); prev[hist&_WMASK]=head[h]; head[h]=(hist+1) as u32; hist++
+ best=chain_limit==_CHAIN_BEST
+ pending=0; pending_d=0; extra_bits=0
  while pos<n:
-  ml=0; dist=0; h=0; v=0; inserted=false
+  ml=pending; dist=pending_d; pending=0; pending_d=0
   if n-pos>=3:
    h=_hash(s,pos); v=head[h] as uint
-   steps=0; lim=if n-pos>258: 258 else: n-pos
-   while v>0&&steps<chain_limit:
-    cand=v-1
-    if pos-cand>_WSIZE: break
-    if s[cand]==s[pos]&&s[cand+1]==s[pos+1]&&s[cand+2]==s[pos+2]:
-     k=3
-     while k<lim&&s[cand+k]==s[pos+k]: k++
-     if k>ml: { ml=k; dist=pos-cand }
-     if k==lim: break
-    v=prev[cand&_WMASK] as uint; steps++
+   if ml==0&&v>0&&pos+1-v<=_WSIZE:
+    lim=if n-pos>258: 258 else: n-pos
+    budget=chain_limit
+    while v>0&&pos+1-v<=_WSIZE&&budget>0&&s[v-1]!=s[pos]: { v=prev[(v-1)&_WMASK] as uint; budget-- }
+    if v>0&&pos+1-v<=_WSIZE&&budget>0: ml,dist=_best(s,pos,lim,v,0,head,prev,budget)
+   // Three bytes rarely repay a long distance code.
+   if best&&ml==3&&dist>4096: ml=0
+   prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32
+  deep=best&&(ml<8||ml<32&&n-pos>9&&bytes.read_u64_le(s,pos+1)==(s[pos+1] as uint)*0x0101010101010101)
+  extra=if deep: 0 else: 1
+  if ml>=3&&ml<32&&n-pos>ml+1+extra:
+   v=head[_hash(s,pos+1)] as uint
+   if v>0&&pos+2-v<=_WSIZE:
+    look_chain=if deep: chain_limit else: _CHAIN_FAST
+    lim=if n-pos>259: 258 else: n-pos-1
+    next_ml,next_d=_best(s,pos+1,lim,v,ml+extra,head,prev,look_chain)
+    if next_d!=0:
+     // Reuse full searches. Short lookahead may still miss a longer match.
+     if look_chain==chain_limit: { pending=next_ml; pending_d=next_d }
+     ml=0
   if ml>=3:
-   if ml<32&&n-pos>4:
-    prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32; inserted=true
-    next_pos=pos+1; next_hash=_hash(s,next_pos); next_v=head[next_hash] as uint
-    next_steps=0; next_lim=if n-next_pos>258: 258 else: n-next_pos; next_best=0
-    look_chain=if chain_limit>4: 4 else: chain_limit
-    while next_v>0&&next_steps<look_chain:
-     cand=next_v-1
-     if next_pos-cand>_WSIZE: break
-     if s[cand]==s[next_pos]&&s[cand+1]==s[next_pos+1]&&s[cand+2]==s[next_pos+2]:
-      k=3
-      while k<next_lim&&s[cand+k]==s[next_pos+k]: k++
-      if k>next_best: next_best=k
-      if k==next_lim: break
-     next_v=prev[cand&_WMASK] as uint; next_steps++
-    if next_best>ml+1:
-     b=s[pos] as uint; tokens.push(b as u32); lf[b]++
-     pos++; continue
    tokens.push((_MATCH|(ml<<16)|dist) as u32)
    c=_len_code(ml); lsym=c&511; ds=_dist_code(dist); dsym=ds&31
-   lf[lsym]++; df[dsym]++
-   if !inserted: { prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32 }
+   lf[lsym]++; df[dsym]++; extra_bits+=(c>>14)+(ds>>18)
    end=pos+ml; p=pos+1
    while p<end&&n-p>=3: { h=_hash(s,p); prev[p&_WMASK]=head[h]; head[h]=(p+1) as u32; p++ }
    pos=end
   else:
    b=s[pos] as uint; tokens.push(b as u32); lf[b]++
-   if n-pos>=3: { prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32 }
    pos++
  lf[256]++
  has_dist=false
@@ -136,17 +157,11 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
   sym=r&255; eb=(r>>16)&255; extra=(r>>8)&255
   _put(out,&bb,&bn,cc[sym],cl[sym] as uint)
   if eb>0: _put(out,&bb,&bn,extra,eb)
- for raw_t in tokens[..]:
-  t=raw_t as uint
-  if (t&_MATCH)!=0:
-   ml=(t>>16)&511; dist=t&0xffff; c=_len_code(ml); sym=c&511; eb=(c>>14)&255; extra=(c>>9)&31
-   _put(out,&bb,&bn,lc[sym],ll[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
-   d=_dist_code(dist); sym=d&31; eb=(d>>18)&255; extra=(d>>5)&8191
-   _put(out,&bb,&bn,dc[sym],dl[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
-  else:
-   sym=t as uint; _put(out,&bb,&bn,lc[sym],ll[sym] as uint)
- _put(out,&bb,&bn,lc[256],ll[256] as uint)
- dyn_bits=(out.len-blk_start)*8+bn-saved_bn
+ // Count the payload before writing it. A literal-only block has a dummy distance tree.
+ dyn_bits=(out.len-blk_start)*8+bn-saved_bn+extra_bits
+ for i..hlit: dyn_bits+=lf[i]*(ll[i] as uint)
+ if has_dist:
+  for i..hdist: dyn_bits+=df[i]*(dl[i] as uint)
  align=(8-((saved_bn+3)&7))&7
  stored_bits=3+align+32+(n-start)*8
  if dyn_bits>=stored_bits:
@@ -157,6 +172,16 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,chain_limit uint) (uint,uint) 
   inv=size^0xffff; out.push_byte(inv as byte); out.push_byte((inv>>8) as byte)
   out.push(s[start..])
   return (bb,bn)
+ for raw_t in tokens[..]:
+  t=raw_t as uint
+  if (t&_MATCH)!=0:
+   ml=(t>>16)&511; dist=t&0xffff; c=_len_code(ml); sym=c&511; eb=(c>>14)&255; extra=(c>>9)&31
+   _put(out,&bb,&bn,lc[sym],ll[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
+   d=_dist_code(dist); sym=d&31; eb=(d>>18)&255; extra=(d>>5)&8191
+   _put(out,&bb,&bn,dc[sym],dl[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
+  else:
+   sym=t as uint; _put(out,&bb,&bn,lc[sym],ll[sym] as uint)
+ _put(out,&bb,&bn,lc[256],ll[256] as uint)
  if bfinal!=0: _finish(out,bb,bn)
  (bb,bn)
 
@@ -211,4 +236,12 @@ test "RFC 1951 maps lengths 257 and 258 to symbols 284 and 285":
  assert((code257&511)==284&&((code257>>9)&31)==30&&((code257>>14)&255)==5)
  assert((code258&511)==285&&((code258>>9)&31)==0&&((code258>>14)&255)==0)
 
-// Encoder output is checked against std/gzip's independent RFC 1951 decoder in scratch proofs.
+test "full-window suffix lookup finds runs hidden by repeated prefixes":
+ use seq=str.buf_new()
+ for i..64:
+  for _..(3+i%9): seq.push_byte('A')
+  seq.push_byte(i as byte)
+ use raw=str.buf_from(seq.as_str()); use pad=str.repeat("A",32768-seq.len)
+ raw.push(pad.as_str()); raw.push(seq.as_str())
+ use mid=deflate_level(raw.as_str(),6); use best=deflate_level(raw.as_str(),9)
+ assert(best.len<mid.len)

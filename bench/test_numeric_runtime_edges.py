@@ -60,13 +60,29 @@ def output(command):
     return result.stdout
 
 
-def compare(command, tag, expected):
-    got = output(command)
+def assert_bytes(tag, got, expected):
     if got == expected:
         return
     pairs = zip_longest(expected.splitlines(True), got.splitlines(True))
     diff = [(i, a, b) for i, (a, b) in enumerate(pairs, 1) if a != b]
     raise AssertionError(f"{tag}: {len(diff)} mismatched lines: {diff[:8]}")
+
+
+def compare(command, tag, expected):
+    assert_bytes(tag, output(command), expected)
+
+
+def python_g15_reference():
+    mask = (1 << 64) - 1
+    seed = 0x7a5b2231d9
+    lines = []
+    for _ in range(1000):
+        seed = (seed ^ (seed << 13)) & mask
+        seed = (seed ^ (seed >> 7)) & mask
+        seed = (seed ^ (seed << 17)) & mask
+        value = struct.unpack("<d", struct.pack("<Q", seed))[0]
+        lines.append(format(value, ".15g"))
+    return ("\n".join(lines) + "\n").encode("ascii")
 
 
 def check_source(stage0, selfhost, source, expected, directory):
@@ -98,6 +114,7 @@ def main():
     compare([stage0, "run", "-t", "interp", SOURCE], "Stage 0 interp", EXPECTED)
     reference = output([stage0, "run", "-t", "interp", FUZZ_SOURCE])
     assert reference.count(b"\n") == 1000
+    assert_bytes("Stage 0 interp Python .15g oracle", reference, python_g15_reference())
     with tempfile.TemporaryDirectory(prefix="qq-numeric-edges-") as temp:
         check_source(stage0, selfhost, SOURCE, EXPECTED, Path(temp) / "edges")
         check_source(stage0, selfhost, FUZZ_SOURCE, reference, Path(temp) / "patterns")

@@ -1,4 +1,6 @@
-/// Allocation-free fixed formatting of IEEE-754 binary64 values.
+/// Allocation-free decimal formatting and shared binary64 conversion helpers.
+
+import std/str; import std/str_int
 
 const _SCALE uint[_]=[1,10,100,1000,10000,100000,1000000,10000000,100000000,1000000000]
 
@@ -50,7 +52,7 @@ _large(out []byte,m,shift uint) uint:
 /// Nonfinite values return the static strings "NaN", "inf" or "-inf".
 fixed(v f64,places uint,out []byte) str req places<=9&&out.len>=320:
  b=bits(v); sign=b>>63; exp=(b>>52)&2047; m=b&0x000f_ffff_ffff_ffff
- if exp==2047: return if m!=0: "NaN" elif sign!=0: "-inf" else: "inf"
+ if exp==2047: return special(b)
  if exp!=0: m|=1<<52
  whole=m; frac=0
  if exp<1075: whole,frac=_split(m,1075-exp,places)
@@ -61,42 +63,190 @@ fixed(v f64,places uint,out []byte) str req places<=9&&out.len>=320:
  if sign!=0 { i--; out[i]='-' }
  out[i..] as str
 
-const _PAIRS="00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+// Every binary64 rounding midpoint has at most 768 significant decimal digits
+// (at most 54 bits times 5^1075). 84 words hold 768 digits plus shift space.
+pkg struct Mant: w word[84], n uint
 
-/// Format a float in decimal or scientific notation into `out` (requires `out.len >= 64`).
-/// The compact default keeps at most six fractional digits and is not a full-precision round-trip format. Use `fixed` for an explicit 0..9 decimal-place choice. No full-precision `fmt_f64` mode is exposed.
+pkg Mant.mul_add(k,c uint):
+ lim=if n<84: n else: 84
+ for i..lim:
+  c+=(w[i] as uint)*k
+  w[i]=c as word; c>>=32
+ if c!=0&&lim<84 { w[lim]=c as word; n=lim+1 }
+
+pkg Mant.shift(k uint):
+ while k>=32 { mul_add(1<<32,0); k-=32 }
+ if k!=0: mul_add(1<<k,0)
+
+pkg Mant.pow5(k uint):
+ while k>=13 { mul_add(1220703125,0); k-=13 }
+ for _..k: mul_add(5,0)
+
+pkg Mant.bits() uint: if n==0||n>84: 0 else: n*32+32-clz(w[n-1] as uint)
+pkg Mant.cmp(b const *Mant) int:
+ if n!=b.n: return (n-b.n) as int
+ lim=if n<=84: n else: 84
+ for k..lim:
+  i=lim-1-k
+  if i<84&&w[i]!=b.w[i]: return ((w[i] as uint)-(b.w[i] as uint)) as int
+ 0
+
+pkg Mant.sub(b const *Mant):
+ lim=if n<=84: n else: 84
+ blim=if b.n<=84: b.n else: 84
+ borrow=0
+ for i..lim:
+  v=(w[i] as uint)-borrow
+  if i<blim: v-=b.w[i] as uint
+  w[i]=v as word; borrow=v>>63
+ n=lim
+ while n>0&&w[n-1]==0: n--
+
+pkg const POW10 f64[23] = [
+ 1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,
+ 1e12,1e13,1e14,1e15,1e16,1e17,1e18,1e19,1e20,1e21,1e22
+]
+
+// floor(10^q * 2^(63-floor(log2(10^q)))) for q=-342,-323,...,304.
+pkg const POW10_HI uint[35] = [
+ 0xeef453d6923bd65a,0x818995ce7aa0e1b2,0x8c71dcd9ba0b4925,0x9845418c345644d6,0xa5178fff668ae0b6,
+ 0xb2fe3f0b8599ef07,0xc21094364dfb5636,0xd267caa862a12d66,0xe41f3d6a7377eeca,0xf7549530e188c128,
+ 0x8613fd0145877585,0x915e2486ef32cd60,0x9d9ba7832936edc0,0xaae103b5fcd2a881,0xb94470938fa89bce,
+ 0xc8de047564d20a8b,0xd9c7dced53c72255,0xec1e4a7db69561a5,0x8000000000000000,0x8ac7230489e80000,
+ 0x96769950b50d88f4,0xa321f2d7226895c7,0xb0de65388cc8ada8,0xbfc2ef456ae276e8,0xcfe87f7cef46ff16,
+ 0xe16a1dc9d8545e94,0xf46518c2ef5b8cd1,0x847c9b5d7c2e09b7,0x8fa475791a569d10,0x9bbcc7a142b17ccb,
+ 0xa8d9d1535ce3b396,0xb7118682dbb66a77,0xc67bb4597ce2ce48,0xd732290fbacaf133,0xe950df20247c83fd
+]
+
+// Exact floor(log10(2^e)) throughout the binary64 exponent range.
+_log10_pow2(e int) int: (e*78913)>>18
+
+// Track the value and its half-ulp margin as exact ratios over a common denominator.
+_shortest_slow(m uint,e int) (uint,int):
+ a=Mant{}; b=Mant{}; h=Mant{}
+ a.mul_add(1,m>>31); a.mul_add(1<<32,(m<<1)&0xffff_ffff)
+ b.mul_add(1,1); h.mul_add(1,1)
+ power=e+63-(clz(m) as int)
+ q=_log10_pow2(power)+1
+ if q<0 { a.pow5((-q) as uint); h.pow5((-q) as uint) } else: b.pow5(q as uint)
+ s=e-1-q
+ if s<0: b.shift((-s) as uint)
+ else { a.shift(s as uint); h.shift(s as uint) }
+ if a.cmp(&b)<0 { a.mul_add(10,0); h.mul_add(10,0); q-- }
+ // At a power of two above the smallest normal the lower margin is half as wide.
+ narrow=m==1<<52&&e > -1074
+ even=(m&1)==0; digits=0
+ while true:
+  while a.cmp(&b)>=0 { a.sub(&b); digits++ }
+  l=a.cmp(&h); diff Mant
+  if narrow&&l<=0 { diff=a; diff.mul_add(2,0); l=diff.cmp(&h) }
+  diff=b; diff.sub(&a)
+  r=diff.cmp(&h)
+  low=l<0||even&&l==0; high=r<0||even&&r==0
+  if low||high:
+   cmp=a.cmp(&diff)
+   if high&&(!low||cmp>0||cmp==0&&(digits&1)!=0): digits++
+   return (digits,q)
+  digits*=10; q--; a.mul_add(10,0); h.mul_add(10,0)
+
+// With q=floor(log10(2^e)), one ulp spans [1,10) units. Only one multiple of
+// ten can round back, so finding it also finds every shorter spelling.
+_coefficient(m uint,e,q int) uint:
+ k=(342-q) as uint; r=k%19
+ f=(POW10[r] as int) as uint; y=clz(f)
+ // Only the writer needs the next normalized power, 10^323.
+ c=if k>=19*POW10_HI.len: 0xfcf62c1dee382c42 else: POW10_HI[k/19]
+ scale=umulh(c,f<<y)
+ x=clz(m<<2); power=((-q-(r as int))*217706)>>16
+ shift=(((x+y) as int)-e-power-63) as uint
+ d=if m==1<<52&&e > -1074: 1 else: 2
+ lo=umulh(((m<<2)-d)<<x,scale)
+ hi=umulh(((m<<2)+2)<<x,scale)
+ // Products underestimate by <3 units. Return 0 for an uncertain boundary.
+ n=(((lo-1)>>shift)/10+1)*10
+ if n>((hi+2)>>shift):
+  h=umulh((m<<2)<<x,scale)
+  half=1<<(shift-1); rem=h&((half<<1)-1)
+  if half-rem<3: return 0
+  n=(h>>shift)+((rem>=half) as uint)
+ if n>((lo+2)>>shift)&&n<=((hi-1)>>shift): n else: 0
+
+// Write m * 10^q. Compact mode chooses the shorter of fixed and unnormalised
+// exponential notation. Display mode normalises scientific notation to one leading digit.
+_emit(out []byte,i,m uint,q int,compact bool) uint:
+ if m>=10&&m%10==0:
+  while m%1000==0 { m/=1000; q+=3 }
+  while m%10==0 { m/=10; q++ }
+ n=str.digits10(m); point=q+(n as int)
+ e int=0
+ if compact:
+  // Positive q costs q zeros or an e and its digits. Below one, compare
+  // leading fractional zeros with exponent digits. Ties stay fixed.
+  if q>=3||point<0&&-point>(str.digits10((-q) as uint) as int) { e=q; point=n as int }
+ elif point<=-4||point>15 { e=point-1; point=1 }
+ if point<=0:
+  out[i]='0'; out[i+1]='.'; i+=2
+  for _..((-point) as uint) { out[i]='0'; i++ }
+  i+=n; _=str_int.fmt_u64(m,out[..i])
+ elif point<(n as int):
+  // Leave one byte at the front and slide the integer digits left for the point.
+  _=str_int.fmt_u64(m,out[..i+n+1])
+  for j..(point as uint): out[i+j]=out[i+j+1]
+  out[i+(point as uint)]='.'; i+=n+1
+ else:
+  i+=n; _=str_int.fmt_u64(m,out[..i])
+  for _ in n..(point as uint) { out[i]='0'; i++ }
+ if e!=0:
+  out[i]='e'; i++
+  if e<0 { out[i]='-'; i++; e=-e }
+  elif !compact { out[i]='+'; i++ }
+  k=e as uint
+  if k<10 { out[i]='0'+(k as byte); return i+1 }
+  if k>=100 { out[i]='0'+((k/100) as byte); i++; k%=100 }
+  out[i]=str_int.PAIRS[k*2]; out[i+1]=str_int.PAIRS[k*2+1]; i+=2
+ i
+
+// Sign, 17 significant digits, point, e and signed exponent. Fixed output is shorter.
+pkg const F64_CAP=24
+
+pkg format(v f64,b uint,out []byte,compact bool) uint:
+ exp=(b>>52)&2047; i=b>>63
+ if i!=0 { out[0]='-'; v=-v }
+ m=b&0x000f_ffff_ffff_ffff
+ if exp>0: m|=1<<52
+ if m==0 { out[i]='0'; return i+1 }
+ e=((if exp==0: 1 else: exp) as int)-1075
+ if -52<=e<=0:
+  t=(-e) as uint
+  if (m&((1<<t)-1))==0:
+   n=m>>t
+   plain=if compact: n%10!=0 else: n<1_000_000_000_000_000
+   if plain:
+    i+=str.digits10(n); _=str_int.fmt_u64(n,out[..i]); return i
+   return _emit(out,i,n,0,compact)
+ // Below 1e9, multiples of 1e-6 are farther apart than one ulp.
+ if v<1e9:
+  scaled=(v*1e6+0.5) as int
+  if (scaled as f64)/1e6==v: return _emit(out,i,scaled as uint,-6,compact)
+ q=_log10_pow2(e)
+ n=_coefficient(m,e,q)
+ if n==0: n,q=_shortest_slow(m,e)
+ _emit(out,i,n,q,compact)
+
+pkg special(b uint) str: if b&0x000f_ffff_ffff_ffff!=0: "NaN" elif b>>63!=0: "-inf" else: "inf"
+
+/// Formats a float without allocation. Finite values round-trip, including negative zero.
+/// Uses scientific notation below 0.0001 or from 1e15 in magnitude. Zero stays decimal.
 fmt_f64(v f64,out []byte) str req out.len>=64:
- b=bits(v); neg=(b>>63)!=0; exp=(b>>52)&0x7ff; frac=b&0x000fffffffffffff
- if exp==0x7ff: return if frac!=0: "NaN" elif neg: "-inf" else: "inf"
- p=0
- if neg { out[p]='-'; p++; v=-v }
- if v==0.0 { out[p]='0'; return out[..p+1] as str }
- e int=0; sci=v<0.0001||v>=1000000000000000.0
- if sci:
-  while v>=1e16 { v/=1e16; e+=16 }
-  while v>=10.0 { v/=10.0; e+=1 }
-  while v<1e-16 { v*=1e16; e-=16 }
-  while v<1.0 { v*=10.0; e-=1 }
- iv=v as uint; f6=((v-(iv as f64))*1000000.0+0.5) as uint
- if f6>=1000000 { iv++; f6=0; if sci&&iv>=10 { iv=1; e+=1 } }
- tmp byte[24]; ds=_digits(tmp,iv,1)
- for k in ds..24 { out[p]=tmp[k]; p++ }
- if f6>0:
-  a=f6/10000*2; b2=f6/100%100*2; c=f6%100*2
-  d byte[7]=['.',_PAIRS[a],_PAIRS[a+1],_PAIRS[b2],_PAIRS[b2+1],_PAIRS[c],_PAIRS[c+1]]
-  n=7; while d[n-1]=='0': n--
-  for j..n { out[p]=d[j]; p++ }
- if sci:
-  out[p]='e'; p++
-  if e>=0 { out[p]='+'; p++ } else { out[p]='-'; p++; e=-e }
-  es=_digits(tmp,e as uint,1)
-  for k in es..24 { out[p]=tmp[k]; p++ }
- out[..p] as str
+ b=bits(v)
+ if (b>>52)&2047==2047: return special(b)
+ n=format(v,b,out,false)
+ out[..n] as str
 
 test "fixed writes to the tail of caller storage":
  out byte[320]; out[315]='!'
  s=fixed(0.125,2,out)
  assert(s=="0.12"&&out[315]=='!'&&out[316..] as str==s)
  assert(fixed(-0.5,2,out)=="-0.50"&&fixed(-0.999,2,out)=="-1.00"&&fixed(-0.0,2,out)=="-0.00")
- assert(fmt_f64(0.0,out)=="0"&&fmt_f64(-0.0,out)=="-0"&&fmt_f64(5e-324,out)=="4.940656e-324")
- assert(fmt_f64(1.7976931348623157e308,out)=="1.797693e+308")
+ assert(fmt_f64(0.0,out)=="0"&&fmt_f64(-0.0,out)=="-0"&&fmt_f64(5e-324,out)=="5e-324")
+ assert(fmt_f64(-1.7976931348623157e308,out)=="-1.7976931348623157e+308")

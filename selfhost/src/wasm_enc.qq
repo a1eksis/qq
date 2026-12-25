@@ -382,13 +382,30 @@ _emit_uleb_dec(b *Buf, s, v, sh, bt uint) uses alloc:
  lget(b, sh); i64c(b, 7); op(b, I64_ADD); lset(b, sh)
  lget(b, bt); i64c(b, 128); op(b, I64_AND); op(b, I64_EQZ); op(b, I32_EQZ); br_if(b, 0); op(b, END)
 
-/// Unpacks `cnt` ULEB128 `(ro_off, len)` string descriptors from `pack_addr` to `base_addr`.
-emit_unpack_sdesc(b *Buf, pack_addr, base_addr, cnt, s, d, v, sh, bt uint) uses alloc:
+// Most strings follow the previous NUL. Odd entries reset the byte position
+// when other data intervenes or an earlier string is reused. Even entries give lengths.
+pack_sdesc(ro *Buf, ptrs, lens const []uint) uses alloc:
+ next = RODATA_BASE + 1
+ for i..ptrs.len:
+  if ptrs[i] != next: uleb(ro, ((ptrs[i] - RODATA_BASE) << 1) | 1)
+  uleb(ro, lens[i] << 1)
+  next = ptrs[i] + lens[i] + 1
+
+// Return the number of scratch i64 locals used before global initialization.
+emit_unpack_sdesc(b *Buf, pack_addr, base_addr, cnt, s uint) uint uses alloc:
+ d = s + 1; v = s + 2; sh = s + 3; bt = s + 4; ptr = s + 5
  i64c(b, pack_addr); lset(b, s); i64c(b, base_addr); lset(b, d)
+ i64c(b, RODATA_BASE + 1); lset(b, ptr)
  op(b, LOOP); op(b, VOID)
  _emit_uleb_dec(b, s, v, sh, bt)
- lget(b, d); op(b, I32_WRAP); lget(b, v); i64c(b, RODATA_BASE); op(b, I64_ADD); mem_op(b, I64_ST, 0, 0)
- _emit_uleb_dec(b, s, v, sh, bt)
+ lget(b, v); op(b, I32_WRAP); i32c(b, 1); op(b, I32_AND)
+ lget(b, v); i64c(b, 1); op(b, I64_SHR_U); lset(b, v)
+ op(b, IF); op(b, VOID)
+ lget(b, v); i64c(b, RODATA_BASE); op(b, I64_ADD); lset(b, ptr); br(b, 1)
+ op(b, END)
+ lget(b, d); op(b, I32_WRAP); lget(b, ptr); mem_op(b, I64_ST, 0, 0)
  lget(b, d); op(b, I32_WRAP); lget(b, v); mem_op(b, I64_ST, 0, 8)
+ lget(b, ptr); lget(b, v); op(b, I64_ADD); i64c(b, 1); op(b, I64_ADD); lset(b, ptr)
  lget(b, d); i64c(b, 16); op(b, I64_ADD); ltee(b, d)
  i64c(b, base_addr + cnt * 16); op(b, I64_LT_U); br_if(b, 0); op(b, END)
+ ptr - s + 1

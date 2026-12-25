@@ -1,5 +1,5 @@
 /// Stage a complete didChange batch before replacing the checked snapshot.
-import ast.*
+import ast.*; import std/bytes; import std/sort
 
 pkg position(r,key str) ?uint:
  pos=json.obj_get(r,key) else return none
@@ -16,6 +16,11 @@ pkg normalize(raw,original *Buf) uses alloc:
   if raw[i]!='\r' || (i+1<raw.len && raw[i+1]=='\n'): continue
   if original.len==0: original.push_buf(raw)
   raw[i]='\n'
+
+_has_lone_cr(s str) bool:
+ for i in 0..s.len:
+  if s[i]=='\r' && (i+1>=s.len || s[i+1]!='\n'): return true
+ false
 
 _offset(text str,li const *sigs.LineIdx,point uint) ?uint:
  row=point>>32
@@ -34,36 +39,75 @@ _span(text,r,change str,li const *sigs.LineIdx) ?(uint,uint):
   return none
  (lo,hi)
 
+// Keep one scratch index for the intermediate versions in a batch. A CR and
+// LF on opposite sides of either boundary can form a single line ending.
+_reindex(li *sigs.LineIdx,lo,hi uint,inserted,out str) uses alloc:
+ keep=sort.upper_bound(li.offs[..],lo)
+ after=sort.upper_bound(li.offs[..],hi)
+ has_break=false
+ for c in inserted: if c=='\n': has_break=true
+ // A same-line edit has no line starts to insert or remove. Shift the suffix
+ // in place and keep the common fast path independent of document size.
+ if !has_break && after==keep:
+  delta=(inserted.len as int)-((hi-lo) as int)
+  if delta>=0:
+   shift=delta as uint
+   for i in keep..li.offs.len: li.offs[i]+=shift
+  else:
+   shift=(0-delta) as uint
+   for i in keep..li.offs.len: li.offs[i]-=shift
+  li.nlines=if out.len==0: 0 elif out[out.len-1]=='\n': li.offs.len-1 else: li.offs.len
+  return
+ // Cross-line edits are uncommon and a rebuild keeps every CRLF boundary exact.
+ sigs.build_lines_into(out,li)
+
 pkg changes(arr str,d *lsp_workspace.Document,active const *sigs.LineIdx,current bool,out *Buf) bool uses alloc:
  it=json.arr_iter(arr)
  first=true
- scratch=sigs.LineIdx{}
+ work=sigs.LineIdx{offs=vec.from(active.offs[..]) nlines=active.nlines}
+ if !current: sigs.build_lines_into(d.text,&work)
  saved=Buf{}
  tail=Buf{}
+ had_lone_cr=if d.original.len>0: _has_lone_cr(d.original.as_str()) else: false
+ lone_cr=had_lone_cr
  while it.next() as change:
   raw=json.obj_get(change,"text") else return false
   parser=json.parser(raw)
   if r=json.obj_get(change,"range"):
-   // Only the first event can reuse the editor's current line index.
-   if !first: normalize(out,&saved)
+   if !first && lone_cr:
+    normalize(out,&saved)
+    // A prior edit may have joined CRLF and left an extra line start.
+    // Rebuild even when normalization found no lone CR to save.
+    sigs.build_lines_into(out.as_str(),&work)
+    lone_cr=false
    src=if first: d.text else: out.as_str()
-   li=lsp_workspace.lines_for(src,first&&current,active,&scratch)
-   lo,hi=_span(src,r,change,li) else return false
+   lo,hi=_span(src,r,change,&work) else return false
    if first || saved.len>0:
-    base=if !first: saved.as_str() elif d.original.len>0: d.original.as_str() else: d.text
+    base=if first: (if d.original.len>0: d.original.as_str() else: d.text) else: saved.as_str()
     out.clear()
     out.push(base[..lo])
+    repl_start=out.len
     if !parser.parse_str(out) || out.len+base.len-hi>lsp_wire.MAX_BODY: return false
+    repl_end=out.len
     out.push(base[hi..])
+    _reindex(&work,lo,hi,out.as_str()[repl_start..repl_end],out.as_str())
+    lone_cr=(first && had_lone_cr) || saved.len>0 || _has_lone_cr(out.as_str()[repl_start..repl_end])
     saved.clear()
    else:
     tail.clear()
     tail.push(out.as_str()[hi..])
     out.truncate(lo)
+    repl_start=out.len
     if !parser.parse_str(out) || out.len+tail.len>lsp_wire.MAX_BODY: return false
+    repl_end=out.len
     out.push_buf(&tail)
+    _reindex(&work,lo,hi,out.as_str()[repl_start..repl_end],out.as_str())
+    lone_cr=_has_lone_cr(out.as_str()[repl_start..repl_end])
   else:
+   if json.obj_get(change,"rangeLength")!=none: return false
    out.clear()
    if !parser.parse_str(out): return false
+   lone_cr=_has_lone_cr(out.as_str())
+   sigs.build_lines_into(out.as_str(),&work)
   first=false
  !first && it.ok()

@@ -57,7 +57,7 @@ def check_edits(c, root):
     for bad in (replace(0, 2, 1, ""), replace(0, 100, 100, ""), replace(4, 0, 0, ""),
                 replace(0, -1, 2, ""), replace(0, 0, 1.5, ""), replace(2**31, 0, 0, ""),
                 {**replace(0, 0, 1, ""), "rangeLength": 0}, {"text": "", "range": None},
-                {"text": 123}, {}, {**replace(0, 1, 2, "x"), "range": {"start": {}}}):
+                {"text": "partial", "rangeLength": 2}, {"text": 123}, {}, {**replace(0, 1, 2, "x"), "range": {"start": {}}}):
         change(c, uri, 4, replace(0, 0, 3, "oops"), bad, expect=False)
     change(c, uri, 4, {"text": src}, replace(1, at + 1, at + 2, "x"), expect=False)
     assert "get() uint" in c.hover(1, call, uri)
@@ -69,6 +69,14 @@ def check_edits(c, root):
     assert "added() bool" in c.hover(3, 0, uri)
     assert not change(c, uri, 6, replace(0, 0, 0, "// a\r"), replace(1, 0, 0, "\n"))
     assert "get() uint" in c.hover(1, 0, uri)
+    # Deleting between CR and LF joins them before the next ranged edit.
+    cr_uri = (root / "cr_join.qq").as_uri()
+    cr_src = "a() uint: 1\rx\nb() uint: 2\n"
+    c.edit("Open", cr_src, 7, cr_uri)
+    cr_diags = change(c, cr_uri, 8, replace(1, 0, 1, ""), replace(1, 0, 0, "c"))
+    assert not cr_diags, cr_diags
+    assert "cb() uint" in c.hover(1, 0, cr_uri)
+    assert not c.edit("Close", uri=cr_uri)
     assert not c.edit("Close", uri=uri)
 
 

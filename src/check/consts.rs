@@ -283,6 +283,7 @@ impl Checker<'_> {
                     (UnOp::Neg, ConstVal::Float(f), _) => Some((self.cast_const(ConstVal::Float(-f), ty), ty, None, uf)),
                     (UnOp::BitNot, ConstVal::Int(v), _) => Some((self.cast_const(ConstVal::Int(!v), ty), ty, None, false)),
                     (UnOp::Not, ConstVal::Int(v), _) => Some((ConstVal::Int(i128::from(v == 0)), self.types.bool_, None, false)),
+                    (UnOp::Not, ConstVal::Float(v), _) => Some((ConstVal::Int(i128::from(v == 0.0)), self.types.bool_, None, false)),
                     _ => None,
                 }
             }

@@ -49,6 +49,17 @@ def _array_lengths():
 
 
 CASES = [
+    Case("const_not_float", "arith", "run", "pass", """const P=!0.0
+const N=!-0.0
+const ONE=!1.0
+const P32 f32=0.0
+const N32 f32=-0.0
+const NOT_P32=!P32
+const NOT_N32=!N32
+const NOT_ONE32=!(1.0 as f32)
+main():
+ assert(P && N && !ONE && NOT_P32 && NOT_N32 && !NOT_ONE32)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("duplicate_names", "const N=1\nconst N=missing\nconst A byte[_]=[1]\nconst A byte[2]=[2]",
            "err:E118", min_count=2, must_not_contain_re=r"\bE(?:108|116)\b"),
     Case("const_method_namespace", "arith", "run", "pass", """struct Rec: n uint

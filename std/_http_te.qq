@@ -1,0 +1,88 @@
+/// Validates an HTTP transfer-coding list without importing the framing module.
+_ws(s str, i uint) uint:
+    while i < s.len && (s[i] == ' ' || s[i] == '\t'): i++
+    i
+
+_token(s str, i uint) ?uint:
+    start = i
+    while i < s.len:
+        c = s[i]
+        if !(('0' <= c && c <= '9') || ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') || c in '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~'): break
+        i++
+    if i == start: none else: i
+
+_quoted(s str, i uint) ?uint:
+    i++
+    while i < s.len:
+        c = s[i]
+        if c == '"': return i + 1
+        if c == '\\':
+            i++
+            if i == s.len: return none
+            c = s[i]
+            if !(c == '\t' || c == ' ' || (0x21 <= c <= 0x7e) || c >= 0x80): return none
+        elif !(c == '\t' || c == ' ' || c == '!' || (0x23 <= c <= 0x5b) || (0x5d <= c <= 0x7e) || c >= 0x80): return none
+        i++
+    none
+
+_eq_ci(s str, lo, hi uint, word str) bool:
+    if hi - lo != word.len: return false
+    i = 0
+    while i < word.len:
+        c = s[lo + i]
+        if 'A' <= c <= 'Z': c += 32
+        if c != word[i]: return false
+        i++
+    true
+
+_reserved(s str, lo, hi uint) bool:
+    _eq_ci(s, lo, hi, "chunked") || _eq_ci(s, lo, hi, "compress") || _eq_ci(s, lo, hi, "deflate") || _eq_ci(s, lo, hi, "gzip") || _eq_ci(s, lo, hi, "x-compress") || _eq_ci(s, lo, hi, "x-gzip")
+
+/// Checks transfer-coding syntax, parameter values, and the final chunked position.
+pkg valid(s str) bool:
+    i = 0; count = 0; chunked = false; need_item = true
+    while true:
+        i = _ws(s, i)
+        if i == s.len: return count > 0 && !need_item
+        if !need_item: return false
+        lo = i
+        i = _token(s, i) else return false
+        is_chunked = _eq_ci(s, lo, i, "chunked")
+        reserved = _reserved(s, lo, i)
+        while true:
+            i = _ws(s, i)
+            if i == s.len || s[i] != ';': break
+            if reserved: return false
+            i = _token(s, _ws(s, i + 1)) else return false
+            i = _ws(s, i)
+            if i == s.len || s[i] != '=': return false
+            i = _ws(s, i + 1)
+            if i == s.len: return false
+            if s[i] == '"': i = _quoted(s, i) else return false
+            else: i = _token(s, i) else return false
+        count++
+        if is_chunked: chunked = true
+        need_item = false
+        i = _ws(s, i)
+        if i == s.len: return true
+        if s[i] != ',' || chunked: return false
+        i++; need_item = true
+
+test "transfer coding list grammar":
+    assert(valid("gzip, chunked"))
+    assert(valid("custom; mode=fast, gzip"))
+    assert(valid("custom; mode=\"a,b\", chunked"))
+    assert(valid("x-compress, x-gzip"))
+    assert(!valid("chunked, gzip"))
+    assert(!valid("chunked,"))
+    assert(!valid("chunked; level=1"))
+    assert(!valid("chunked ; level=1"))
+    assert(!valid("compress; level=1"))
+    assert(!valid("deflate; level=1"))
+    assert(!valid("gzip; level=1, chunked"))
+    assert(!valid("gzip ; level=1, chunked"))
+    assert(!valid("x-compress; level=1"))
+    assert(!valid("x-compress ; level=1"))
+    assert(!valid("x-gzip; level=1"))
+    assert(!valid("x-gzip \t; level=1"))
+    assert(valid("custom \t; mode=fast, chunked"))

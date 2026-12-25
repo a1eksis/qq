@@ -1,0 +1,29 @@
+import std/http
+import std/str
+
+_resp_bad(src str, is_head bool = false) bool uses alloc:
+    _ = http.parse_resp_buf(str.buf_from(src), 0, is_head) !badhttp: return true !limit: return true
+    false
+
+test "HEAD and 304 validate transfer coding without content":
+    head = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), 0, true)?
+    cached = http.parse_resp_buf(str.buf_from("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), 0)?
+    assert(head.status == 200 && head.body() == "")
+    assert(cached.status == 304 && cached.body() == "")
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip;=x, chunked\r\n\r\n", true))
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip; level=1, chunked\r\n\r\n", true))
+    assert(_resp_bad("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"))
+    assert(_resp_bad("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked,\r\n\r\n"))
+    assert(_resp_bad("HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip\r\n\r\n"))
+    assert(_resp_bad("HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\n\r\n"))
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"))
+
+test "HEAD accepts extension and legacy transfer coding names":
+    ext = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nTransfer-Encoding: custom; mode=fast, gzip\r\n\r\n"), 0, true)?
+    old = http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nTransfer-Encoding: x-compress, x-gzip\r\n\r\n"), 0, true)?
+    assert(ext.body() == "" && old.body() == "")
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: custom; mode=\"a,b\r\n\r\n", true))
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: x-gzip; level=1\r\n\r\n", true))
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: x-compress; level=1\r\n\r\n", true))
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: x-gzip \t; level=1\r\n\r\n", true))
+    assert(_resp_bad("HTTP/1.1 200 OK\r\nTransfer-Encoding: x-compress ; level=1\r\n\r\n", true))

@@ -24,7 +24,7 @@ main() uses io alloc:
 
 This prints `read the docs -> /docs`. The URL borrows the original HTML. One buffer collects the text across nested tags. The compiler checks ownership, borrows and effects. No garbage collector or lifetime annotations.
 
-The [full program](bench/links/links.qq) reads a file or an HTTPS URL and writes links and form fields as JSON. qq uses `std/http` for HTTPS input. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves.
+The [full program](bench/links/links.qq) reads a file or an HTTPS URL and writes links and form fields as JSON. qq uses `std/http` for HTTPS input. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves. The benchmark compares parsed JSON because implementations can serialize it differently.
 
 ## How fast is qq?
 
@@ -32,12 +32,12 @@ We [timed three programs](https://qq-lang.com/benchmarks/) on synthetic inputs. 
 
 | Program | Requests (ms) | Stacks (ms) | Terrain (ms) | Tokens in all three |
 | --- | ---: | ---: | ---: | ---: |
-| qq | 48.36 | 21.41 | 4.63 | 891 |
-| Rust | 83.28 | 23.80 | 5.44 | 1,187 |
-| Go | 107.56 | 22.67 | 5.25 | 1,310 |
-| Python | 464.67 | 118.63 | 77.38 | 844 |
+| qq | 55.82 | 27.66 | 5.59 | 891 |
+| Rust | 96.18 | 29.93 | 6.36 | 1,187 |
+| Go | 124.25 | 28.20 | 6.05 | 1,310 |
+| Python | 547.61 | 147.44 | 83.82 | 844 |
 
-We built qq at [`ada6cc2`](https://github.com/qq-core/qq/tree/ada6cc2813fabaad52d144b0e7e31e05d229b117) and ran `qq build --release`. On Linux the default `native` target uses Clang `-O3` with runtime checks enabled. Times are medians of 12 runs after one warmup on an Intel Core i9-14900K (Linux x86-64, CPU 0). They include startup, file I/O and exit. For the request report, qq sorts latencies with a radix hybrid and Rust uses `sort_unstable`.
+We built qq at [`7edf94e`](https://github.com/qq-core/qq/tree/7edf94e51828426922f9b30fe16fcd9cbfa070f1) and ran `qq build --release`. On Linux the default `native` target uses Clang `-O3` with runtime checks enabled. Times are medians of 12 runs after one warmup on an Intel Core i9-14900K (Linux x86-64, CPU 13). They include startup, file I/O and exit. For the request report, qq sorts latencies with a radix hybrid and Rust uses `sort_unstable`.
 
 We counted production code with `o200k_base`, excluding tests and libraries. We used `qq fmt --pretty` for qq and the checked-in formatting for the others.
 

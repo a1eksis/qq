@@ -2,26 +2,29 @@
 
 import std/str
 
+pkg write_some_fd(fd uint,data str) uint!write uses io:
+ if data.len==0: return 0
+ n=trust { write_fd(fd,data.ptr,data.len) }
+ n>0&&(n as uint)<=data.len else write
+ n as uint
+
 _write_all(fd uint,s str) bool uses io:
  off=0
  while off<s.len:
-  rem=s[off..]
-  r=trust { write_fd(fd,rem.ptr,rem.len) }
-  if r<=0||(r as uint)>s.len-off: return false
-  off+=r as uint
+  n=write_some_fd(fd,s[off..]) !write: return false
+  off+=n
  true
 
 /// Writes all bytes of `s` to `fd`, looping on short writes (`false` on invalid `fd` or error).
 write_all_fd(fd int,s str) bool uses io: if fd<0: false else: _write_all(fd as uint,s)
 
 /// Writes up to `data.len` bytes to stdout (fd 1), returning bytes written or failing `write`.
-write_stdout_bytes(data const []byte) uint!write uses io:
- if data.len == 0: return 0
- r = trust { write_fd(1, data.ptr, data.len) }
- r > 0 && (r as uint) <= data.len else write
- r as uint
+write_stdout_bytes(data const []byte) uint!write uses io: write_some_fd(1,data as str)?
 
-/// Writes `s` to stdout without a trailing newline (loops on short writes).
+/// Writes all of `s` to stdout, retrying short writes. On `write`, a prefix may have been written.
+write_stdout(s str)!write uses io: _write_all(1,s) else write
+
+/// Prints `s` without a trailing newline. Use `write_stdout` to check for errors.
 print(s str) uses io: _=_write_all(1,s)
 
 /// Writes `s` + `\n` to stdout and flushes stdout (no block-buffering stall on pipes).

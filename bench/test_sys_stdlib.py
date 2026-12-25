@@ -16,6 +16,7 @@ DEFAULT_QQ = ROOT / "bin" / "qq"
 
 E2E_PROG = """\
 import std/fs
+import std/io
 import std/os
 import std/str
 
@@ -228,7 +229,7 @@ main() int uses io alloc:
   dash = false
   _ = os.capture(["-c"]) !exec { dash = true; os.Output{} } !_ { return 34 }
   if !dash: return 35
- puts("SYS_STDLIB_OK")
+ io.write_stdout("SYS_STDLIB_OK\\n") !write: return 152
  0
 """
 
@@ -277,6 +278,35 @@ int __wrap_close(int fd) {
     run(["cc", "-O1", "close.c", "late.c", "-Wl,--wrap=close", "-o", "late"], tmp, settings)
     run([tmp / "late"], tmp, settings)
     assert (tmp / "output").read_bytes() == b"abc"
+
+
+def check_stdout_errors(qq: Path, tmp: Path, settings: dict) -> None:
+    # Limit writes to two bytes, then fail after a prefix and finally return zero.
+    (tmp / "stdout.qq").write_text("""import std/io
+
+main() int uses io:
+ io.write_stdout("") !write: return 1
+ io.write_stdout("abcde") !write: return 2
+ io.write_stdout("fghi") !write:
+  io.write_stdout("j") !write: return 0
+  return 3
+ 4
+""")
+    (tmp / "short.c").write_text("""#include <errno.h>
+#include <unistd.h>
+ssize_t __real_write(int, const void *, size_t);
+ssize_t __wrap_write(int fd, const void *p, size_t n) {
+    static unsigned count;
+    if (fd != 1) return __real_write(fd, p, n);
+    ++count;
+    if (count == 5) { errno = EIO; return -1; }
+    if (count > 5) return 0;
+    return __real_write(fd, p, n < 2 ? n : 2);
+}
+""")
+    run([qq, "build", "--release", "-t", "c11", "-o", "stdout.c", "stdout.qq"], tmp, settings)
+    run(["cc", "-O1", "stdout.c", "short.c", "-Wl,--wrap=write", "-o", "short"], tmp, settings)
+    assert run([tmp / "short"], tmp, settings).stdout == b"abcdefg"
 
 
 def main() -> None:
@@ -340,6 +370,7 @@ def main() -> None:
         sys_os, mach = platform.system(), platform.machine()
         if sys_os == "Linux":
             check_close_errors(qq, tmp, env)
+            check_stdout_errors(qq, tmp, env)
         direct_tgt = None
         if sys_os == "Linux" and mach == "x86_64":
             direct_tgt = "x86_64-linux"

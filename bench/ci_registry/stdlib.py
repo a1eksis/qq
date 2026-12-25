@@ -6,6 +6,7 @@ def suites(c):
         ("crypto_oracle", [*c.both, "--targets", DIGEST_TARGETS]),
         ("fuzz_tier3_parsers", [*c.sh, "--quick", "--fail-on-findings"]),
         ("fuzz_wave2b_proto", [*c.sh, "--quick", "--fail-on-findings"]),
+        ("test_cond_wait_timeout", c.both),
         ("test_dir_limits", c.sh),
         ("test_fs_at_setgid", c.both),
         ("test_fs_exec_modes", [*c.sh, "--targets", "native,x86_64-linux,interp,wasm32,aarch64-linux,riscv64-linux"]),

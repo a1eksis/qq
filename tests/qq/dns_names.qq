@@ -59,6 +59,13 @@ _reject_opt(m *dns.Message) bool uses alloc:
  dns.encode_message_into(m, &out) !bad_name: return out == "prefix"
  false
 
+_bad_known_rdata(kind uint, rdata str) bool uses alloc:
+ w = bytes.writer()
+ w.u16_be(kind); w.u16_be(0x8180); w.u16_be(0); w.u16_be(1); w.u16_be(0); w.u16_be(0)
+ w.u8(0); w.u16_be(kind); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(rdata.len); w.str(rdata)
+ _ = dns.decode(w.as_str()) !bad_dns: return true
+ false
+
 test "An encoder cannot emit a misplaced, repeated or non-root EDNS OPT record":
  for i..4:
   m = dns.Message{}
@@ -163,6 +170,11 @@ test "DNS rejects malformed A and AAAA RDATA lengths":
    rejected = false
    _ = dns.decode(w.as_str()) !bad_dns { rejected = true }
    assert(rejected)
+
+test "DNS message decoder validates CNAME RDATA": assert(_bad_known_rdata(dns.TYPE_CNAME, "\x03abc"))
+test "DNS message decoder validates MX RDATA": assert(_bad_known_rdata(dns.TYPE_MX, "\x00\x0a\x03abc"))
+test "DNS message decoder validates SRV RDATA": assert(_bad_known_rdata(dns.TYPE_SRV, "\x00\x05\x00\x0a\x01\xbb"))
+test "DNS message decoder validates TXT RDATA": assert(_bad_known_rdata(dns.TYPE_TXT, "\x03x"))
 
 test "The DNS wire limit includes the root and counts escaped octets once":
  label = str.repeat("\\255", 63)

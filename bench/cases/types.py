@@ -2,6 +2,37 @@ from . import Case, ALL_RT_INTERP_PROFILES
 
 CASES = [
     Case(
+        "unpack_binding_context", "cap", "check", "err:E116",
+        """pair() (uint,bool): (5,false)
+wide() { x,y,z=pair(); _=x; _=y; _=z }
+short() { x,y=("ok",false,1); _=x.len; _=y }
+scalar() { x,y=5; _=x; _=y }
+rebind() { x="word"; y=9; x,y=pair() }
+maybe() ?(uint,bool): pair()
+optional() { x,y=maybe(); _=x; _=y }
+no_result() { x,y=scalar(); _=x; _=y }
+""",
+        min_count=7, must_contain=("tuple has 2 values but 3 bindings. Remove extra bindings",
+                                   "tuple has 3 values but 2 bindings. Use '_' for each unused value",
+                                   "cannot unpack non-tuple type 'uint'. Use a single binding",
+                                   "type mismatch unpacking 'x': expected 'str', got 'uint'",
+                                   "type mismatch unpacking 'y': expected 'uint', got 'bool'",
+                                   "cannot unpack non-tuple type '?(uint, bool)'. Unwrap the tuple first with 'if' or '??'",
+                                   "cannot unpack non-tuple type 'void'. Remove the bindings or return a tuple"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "unpack_error_recovery", "cap", "check", "err:E108",
+        """reuse() { a="ok"; a,b=(missing,5); _=a.len; _=b }
+fresh() { a,b=(unknown,5); _=a.len; _=b }
+source() { a,b=absent(); _=a; _=b }
+struct Row: n uint
+Row.reuse() { self,b=(missing,5); _=self.n; _=b }
+""",
+        min_count=4, must_contain=("undefined identifier 'missing'", "undefined identifier 'unknown'", "undefined function 'absent'"),
+        must_not_contain_re=r"undefined identifier '[ab]'", selfhost_strict=True,
+    ),
+    Case(
         "c11_ptr_ops_err", "cap", "check", "err:E116",
         """f(p *uint) uses mem:
  _ = p & 1

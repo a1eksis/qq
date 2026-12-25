@@ -197,16 +197,17 @@ impl Checker<'_> {
         self.types.intern(Ty::Struct(sid))
     }
 
+    fn tuple_sid(&self, ty: TyId) -> Option<StructId> {
+        let Ty::Struct(sid) = *self.types.get(ty) else { return None };
+        self.types.structs[sid.0 as usize].name.starts_with("__tup$").then_some(sid)
+    }
+
     pub(super) fn check_tuple_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, fields: &[LitField], expected: Option<TyId>, span: Span) -> TyId {
-        let exp_elems: Option<Vec<TyId>> = self.unwrap_exp(expected).and_then(|et| match *self.types.get(et) {
-            Ty::Struct(sid) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") && self.types.structs[sid.0 as usize].fields.len() == fields.len() => {
-                Some(self.types.structs[sid.0 as usize].fields.iter().map(|f| f.ty).collect())
-            }
-            _ => None,
-        });
+        let tuple = self.unwrap_exp(expected).and_then(|ty| self.tuple_sid(ty))
+            .filter(|sid| self.types.structs[sid.0 as usize].fields.len() == fields.len());
         let mut tys = Vec::with_capacity(fields.len());
         for (i, lf) in fields.iter().enumerate() {
-            let exp_i = exp_elems.as_ref().and_then(|v| v.get(i).copied());
+            let exp_i = tuple.map(|sid| self.types.structs[sid.0 as usize].fields[i].ty);
             let vt = self.check_expr(arena, ctx, lf.value, exp_i);
             let fty = if let Some(et) = exp_i {
                 self.check_compat_expr(arena, ctx, lf.value, vt, et, arena.get_expr(lf.value).1);
@@ -219,37 +220,40 @@ impl Checker<'_> {
 
     pub(super) fn check_unpack(&mut self, arena: &Arena, ctx: &mut FnCtx, names: &[String], value: ExprId, shadow: bool, span: Span) {
         let vt = self.check_expr(arena, ctx, value, None);
-        let elems: Vec<TyId> = match *self.types.get(vt) {
-            Ty::Struct(sid) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") => {
-                self.types.structs[sid.0 as usize].fields.iter().map(|f| f.ty).collect()
-            }
-            _ => {
-                if ctx.report && vt != self.types.error {
-                    self.diags.error("E116", span, format!("cannot unpack non-tuple type '{}'", self.types.display(vt)));
-                }
-                vec![self.types.error; names.len()]
-            }
-        };
-        if ctx.report && elems.len() != names.len() && vt != self.types.error {
-            self.diags.error("E116", span, format!("tuple unpack expects {} binding(s), got {}", elems.len(), names.len()));
+        let fields = self.tuple_sid(vt).map_or(&[][..], |sid| self.types.structs[sid.0 as usize].fields.as_slice());
+        let (values, bindings) = (fields.len(), names.len());
+        if ctx.report && values != bindings && vt != self.types.error {
+            let msg = if values == 0 {
+                let hint = match *self.types.get(vt) {
+                    Ty::Void => "Remove the bindings or return a tuple",
+                    Ty::Opt(inner) if self.tuple_sid(inner).is_some() => "Unwrap the tuple first with 'if' or '??'",
+                    _ => "Use a single binding",
+                };
+                format!("cannot unpack non-tuple type '{}'. {hint}", self.diagnostic_type(vt))
+            } else {
+                let hint = if values > bindings { "Use '_' for each unused value" } else { "Remove extra bindings" };
+                format!("tuple has {values} values but {bindings} bindings. {hint}")
+            };
+            self.diags.error("E116", span, msg);
         }
         for (i, nm) in names.iter().enumerate() {
             if nm == "_" { continue; }
-            let ft = elems.get(i).copied().unwrap_or(self.types.error);
+            let ft = fields.get(i).map_or(self.types.error, |f| f.ty);
             let binding = if shadow { None } else { ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0.as_ref() == nm)) };
             if let Some(&(_, prev, kind)) = binding {
+                if values != bindings { continue; }
                 if ctx.report { self.fn_values.retire(kind); }
-                if ctx.report && kind.immutable() && ft != self.types.error && elems.len() == names.len() {
+                if ctx.report && kind.immutable() && ft != self.types.error {
                     self.diags.error("E116", span, format!("cannot assign to immutable binding '{nm}'"));
                 }
                 if kind == BindingKind::Receiver { continue; }
                 if ctx.report && prev != self.types.error && ft != self.types.error && !self.types.can_widen(ft, prev) {
-                    if !kind.immutable() && elems.len() == names.len() && self.is_owner_view(ft, prev) {
+                    if !kind.immutable() && self.is_owner_view(ft, prev) {
                         self.diags.error("E116", span, format!("cannot unpack an owner into view '{nm}' (bind the owner first)"));
                     } else {
-                        self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.types.display(prev), self.types.display(ft)));
+                        self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.diagnostic_type(prev), self.diagnostic_type(ft)));
                     }
-                } else if ctx.report && !kind.immutable() && elems.len() == names.len()
+                } else if ctx.report && !kind.immutable()
                     && matches!(self.types.get(ft), Ty::Array { .. }) && self.types.is_slice_like(self.types.unwrap_opts(prev))
                 {
                     self.diags.error("E116", span, format!("cannot unpack an array into view '{nm}' (bind the array first)"));

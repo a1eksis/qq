@@ -42,7 +42,7 @@ pkg check_tuple_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint uses alloc mem i
   lf = sm.ctx.lfields[ex.b + i]
   ef = if sid == NO: NO else: sm.sfields[sm.structs[sid].f_s + i].ty
   vt = cexpr.check_expr(fc, lf.val, ef)
-  if sid == NO: es.push(if vt == T_ERR: T_U64 else: vt)
+  if sid == NO: es.push(vt)
   else: _=ccall.check_iface_box(fc, lf.val, vt, ef, ex.file, lf.line, lf.col)
  st = ein
  if sid == NO: st = intern_tuple(sm, es)
@@ -52,18 +52,39 @@ pkg check_tuple_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint uses alloc mem i
  sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = ex.c
  st
 
+_receiver(fc *FnCtx, nm str, shadow bool) bool:
+ if shadow || nm != "self": return false
+ if fc.recv != NO: return true
+ ci = if fc.cap_n > 0: closure.lookup_capture(fc, nm) else: NO
+ ci != NO && fc.sm.caps[fc.cap_s + ci].is_self
+
+// Keep usable names in scope after a bad unpack. A failed assignment cannot change an existing binding.
+_recover_unpack(fc *FnCtx, st Stmt, vt, rec uint) uses alloc mem io:
+ sm = fc.sm
+ values = if rec == NO: 0 else: sm.structs[rec].f_n
+ if fc.report && vt != NO && vt != T_ERR:
+  hint = if vt == T_VOID: "Remove the bindings or return a tuple"
+  elif sm.is_opt(vt) && _tuple_sid(sm, sm.unwrap_opt(vt)) != NO: "Unwrap the tuple first with 'if' or '??'"
+  elif rec == NO: "Use a single binding"
+  elif values > st.b: "Use '_' for each unused value"
+  else: "Remove extra bindings"
+  msg = if rec == NO: f"cannot unpack non-tuple type '{owned.diagnostic_type(sm, vt)}'. {hint}"
+  else: f"tuple has {values} values but {st.b} bindings. {hint}"
+  err_code(sm.ctx, "E116", st.file, st.line, st.col, sm.ctx.sp.take(&msg))
+ for i..st.b:
+  nm = sm.ctx.strs[st.a + i]
+  if nm == "_" || (!st.flag && fc.lookup(nm) != NO) || _receiver(fc, nm, st.flag): continue
+  ft = if i < values: sm.sfields[sm.structs[rec].f_s + i].ty else: T_ERR
+  _=fc.define(nm, ft)
+
 pkg check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
  sm = fc.sm; vt = cexpr.check_expr(fc, st.c, NO)
  sm.sinfo[sid].var_ty = vt; sm.sinfo[sid].var_id = NO; sm.sinfo[sid].extra = 0; sm.sinfo[sid].var2_id = 0; sm.sinfo[sid].is_new = false
- if vt == T_ERR || vt == NO: return
  rec = _tuple_sid(sm, vt)
- if rec == NO:
-  if fc.report { msg = trust { pool.join3(&sm.ctx.sp, "cannot unpack non-tuple value of type '", sm.fmt_ty(vt), "'") }; err_code(sm.ctx, "E116", st.file, st.line, st.col, msg) }
+ if rec == NO || sm.structs[rec].f_n != st.b:
+  _recover_unpack(fc, st, vt, rec)
   return
  si = sm.structs[rec]
- if si.f_n != st.b:
-  if fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, "tuple unpack arity mismatch")
-  return
  ls = sm.tids.len; nmask = 0
  ts = ls + st.b + ((st.b - 1) >> 6)
  sm.tids.grow_zeros(ts)
@@ -72,16 +93,15 @@ pkg check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
   if nm != "_":
    ft = sm.sfields[si.f_s + i].ty
    idx = if st.flag: NO else: fc.lookup(nm)
-   ci = if !st.flag && idx == NO && nm == "self" && fc.cap_n > 0: closure.lookup_capture(fc, nm) else: NO
    if idx != NO:
     sv = closure.written_or_aliased(fc,idx)
-    if sv.is_const && fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, pool.join3(&sm.ctx.sp, "cannot assign to immutable binding '", nm, "'"))
+    if sv.is_const && ft != T_ERR && fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, pool.join3(&sm.ctx.sp, "cannot assign to immutable binding '", nm, "'"))
     if fc.report && ft != T_ERR && sv.ty != T_ERR && !sm.can_widen(ft, sv.ty):
-     if view_coerce.is_owner_view(sm, ft, sv.ty):
+     if !sv.is_const && view_coerce.is_owner_view(sm, ft, sv.ty):
       err_code(sm.ctx, "E116", st.file, st.line, st.col, pool.join3(&sm.ctx.sp, "cannot unpack an owner into view '", nm, "' (bind the owner first)"))
      else:
-      msg = trust { p1 = pool.join3(&sm.ctx.sp, "type mismatch: expected '", sm.fmt_ty(sv.ty), "', got '"); pool.join3(&sm.ctx.sp, p1, sm.fmt_ty(ft), "'") }
-      err_code(sm.ctx, "E116", st.file, st.line, st.col, msg)
+      msg = f"type mismatch unpacking '{nm}': expected '{owned.diagnostic_type(sm, sv.ty)}', got '{owned.diagnostic_type(sm, ft)}'"
+      err_code(sm.ctx, "E116", st.file, st.line, st.col, sm.ctx.sp.take(&msg))
     elif fc.report && !sv.is_const && safety.array_view(sm,ft,sv.ty):
      err_code(sm.ctx, "E116", st.file, st.line, st.col, pool.join3(&sm.ctx.sp, "cannot unpack an array into view '", nm, "' (bind the array first)"))
     lid = sv.lid
@@ -89,8 +109,8 @@ pkg check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
      if sm.tids.len == ts:
       for j..st.b: sm.tids.push(sm.sfields[si.f_s + j].ty)
      sm.tids[ts + i] = sv.ty
-   elif !st.flag && ((fc.recv != NO && nm == "self") || (ci != NO && sm.caps[fc.cap_s + ci].is_self)):
-    if fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, "cannot assign to immutable binding 'self'")
+   elif _receiver(fc, nm, st.flag):
+    if fc.report && ft != T_ERR: err_code(sm.ctx, "E116", st.file, st.line, st.col, "cannot assign to immutable binding 'self'")
    else:
     lid = fc.define(nm, ft)
     sm.sinfo[sid].is_new = true

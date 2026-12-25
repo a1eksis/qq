@@ -307,7 +307,7 @@ CASES = (
     ),
     Case(
         "global_coalesce_set",
-        "mut G []int = []\n"
+        "mut G ?[]int = none\n"
         "maybe() ?[]int: none\n"
         "bad(x int) uses state:\n"
         "    G = maybe() ?? [x, x + 1, x + 2]\n"
@@ -326,7 +326,7 @@ CASES = (
     ),
     Case(
         "global_catch_set",
-        "mut G []int = []\n"
+        "mut G ?[]int = none\n"
         "maybe() []int!e: fail e\n"
         "bad(x int) uses state:\n"
         "    G = maybe() catch [x, x + 1, x + 2]\n"

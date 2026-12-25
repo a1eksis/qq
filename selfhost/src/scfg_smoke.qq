@@ -2,6 +2,8 @@
 import scfg_inputs; import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum_util.*; import scfg_sum.*; import scfg_sum_close.*
 import scfg_close_effects; import scfg_captured_close; import scfg_global; import sigs; import pool; import std/vec; import std/str; import std/os; import std/io
 
+SHADOW_FINDING_LIMIT = 1024
+
 struct ScfgShadowReport:
  ok, replay_ok, summaries_converged, state_saturated, findings_truncated bool
  fns_total, fns_lowered, fns_failed, fns_solved, fns_converged, fns_widened uint
@@ -80,8 +82,8 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
  use inputs=scfg_inputs.inputs()
  rep.summaries_converged=sum.converged
  if !sum.converged: rep.ok=false
- erased_findings(sm,&sum,&rep.diags,257)
- if rep.diags.len>256 { rep.diags.truncate(256); rep.findings_truncated=true; rep.ok=false }
+ erased_findings(sm,&sum,&rep.diags,SHADOW_FINDING_LIMIT+1)
+ if rep.diags.len>SHADOW_FINDING_LIMIT { rep.diags.truncate(SHADOW_FINDING_LIMIT); rep.findings_truncated=true; rep.ok=false }
  for i..rep.diags.len: rep.messages.push(diag_msg(rep.diags[i].kind))
  has_grp=vec.zeros<byte>(4)
  for fid in 0..sm.fns.len:
@@ -128,7 +130,7 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   if sr.saturated: rep.state_saturated=true
   if sr.widened { rep.fns_widened++; rep.ok=false }
   for i..sr.diags.len:
-   if rep.diags.len==256 { rep.findings_truncated=true; rep.ok=false; break }
+   if rep.diags.len==SHADOW_FINDING_LIMIT { rep.findings_truncated=true; rep.ok=false; break }
    rep.messages.push(owner_message(sm,&a,sr.diags[i]))
    rep.diags.push(sr.diags[i])
   sr.close(); a.close()
@@ -151,7 +153,7 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   if sr.saturated: rep.state_saturated=true
   if sr.widened { rep.globals_widened++; rep.ok=false }
   for i..sr.diags.len:
-   if rep.diags.len==256 { rep.findings_truncated=true; rep.ok=false; break }
+   if rep.diags.len==SHADOW_FINDING_LIMIT { rep.findings_truncated=true; rep.ok=false; break }
    rep.diags.push(sr.diags[i])
   sr.close(); a.close()
  if full_selfhost && (replay_checked==0 || seen[0]==0 || seen[1]==0 || seen[2]==0 || seen[3]==0):

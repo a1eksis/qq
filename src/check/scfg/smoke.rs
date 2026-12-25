@@ -6,6 +6,8 @@ use crate::span::SourceMap;
 use std::path::Path;
 use std::time::Instant;
 
+const SHADOW_FINDING_LIMIT: usize = 1024;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Report {
     pub ok: bool,
@@ -96,9 +98,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
     let mut inputs = super::solve::Inputs::default();
     report.summaries_converged = sums.converged;
     report.ok &= sums.converged;
-    let mut findings: Vec<_> = super::summary::erased_findings(c, sm, &sums).take(257).collect();
-    if findings.len() > 256 {
-        findings.truncate(256);
+    let mut findings: Vec<_> = super::summary::erased_findings(c, sm, &sums).take(SHADOW_FINDING_LIMIT + 1).collect();
+    if findings.len() > SHADOW_FINDING_LIMIT {
+        findings.truncate(SHADOW_FINDING_LIMIT);
         report.findings_truncated = true;
         report.ok = false;
     }
@@ -147,7 +149,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         report.ok &= solved.converged;
         // Replay synthetic helpers for coverage. Only user bodies emit function diagnostics.
         if !c.erased_generated.contains(fid) && !c.drops.helpers.contains_key(fid) {
-            let room = 256usize.saturating_sub(findings.len());
+            let room = SHADOW_FINDING_LIMIT.saturating_sub(findings.len());
             let count = solved.diags.len();
             for d in solved.diags.into_iter().take(room) {
                 if let Some(msg) = super::solve::owner_message(c, &cfg, &d) { report.messages.insert(findings.len(), msg); }
@@ -194,7 +196,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         report.globals_widened += u32::from(solved.widened);
         report.state_saturated |= solved.saturated;
         report.ok &= solved.converged;
-        let room = 256usize.saturating_sub(findings.len());
+        let room = SHADOW_FINDING_LIMIT.saturating_sub(findings.len());
         let count = solved.diags.len();
         findings.extend(solved.diags.into_iter().take(room));
         if count > room {

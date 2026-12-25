@@ -87,8 +87,8 @@ mut Y=if true {r=R{1}; r} else {R{2}}
     calls.append("mut G=if true {x=2; f0(&x); x} else {0}")
     yield Probe("summary_chain", "\n".join(calls) + "\n", 1, functions=n)
 
-    # The shadow report samples at most 256 findings. Cutover must emit every one.
-    count = 257
+    # The shadow report samples at most 1024 findings. Cutover must emit every one.
+    count = 1025
     source = "".join(f"mut G{i} ?*uint=if true {{x=1; &x}} else {{none}}\n" for i in range(count))
     yield Probe("uncapped", source, count, tuple(("E122", i, i, i) for i in range(1, count + 1)))
 
@@ -106,8 +106,8 @@ def check(binary, entry, case):
         sample = shadow["safety_cfg_shadow"]
         legacy_codes = [row["code"] for row in shadow.get("errors", [])]
         if (status != 1 or shadow["ok"] or legacy_codes != ["E122"] * case.globals or sample["ok"]
-                or not sample["findings_truncated"] or sample["findings_count"] != 256
-                or [row["code"] for row in sample["findings"]] != ["E122"] * 256):
+                or not sample["findings_truncated"] or sample["findings_count"] != 1024
+                or [row["code"] for row in sample["findings"]] != ["E122"] * 1024):
             raise GateError(f"unexpected shadow sample or frontend errors {shadow.get('errors', [])[:2]}")
     status, data = run(binary, entry, "--safety-cfg-cutover")
     report = data["safety_cfg_cutover"]

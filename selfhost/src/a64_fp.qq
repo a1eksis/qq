@@ -417,6 +417,9 @@ _iter_cf_s(sm *Sema, fid, s, n uint) bool uses mem:
   return false
  true
 
+pkg iter_call_free(g *AGen, st Stmt) bool uses mem:
+ _iter_cf_e(g.sm, g.cur_fn, st.b) && _iter_cf_s(g.sm, g.cur_fn, st.c, st.d)
+
 /// Emits a zero-spill register-kept `for x in slice/vec/str/array` loop (post-increment `ldr [pr], #esz`).
 try_fast_for_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
  if (!g.release && st.f > 0) || g.esp + 2 > g.esp_lim || !is_scalar(g.sm, si.var_ty): return false
@@ -425,7 +428,7 @@ try_fast_for_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
  ir = if st.flag: g.loc_reg[si.var2_id] else: 0
  if st.flag && ir == 0: return false
  sm = g.sm
- if (st.b != NO && !_iter_cf_e(sm, g.cur_fn, st.b)) || !_iter_cf_s(sm, g.cur_fn, st.c, st.d): return false
+ if !iter_call_free(g, st): return false
  pr = 9 + g.esp; er = 10 + g.esp
  it_ty = sm.einfo[st.a].ty; ity = sm.tys[it_ty]; ax = sm.ctx.exprs[st.a]; loaded = false
  if ax.kind == EK_SLICE && ax.c != NO:
@@ -463,13 +466,8 @@ try_fast_for_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
  else:
   done = a64_reduce.try_iter(g, st, si)
   if esz == 1: g.a.add(er, pr, er) elif esz == 2: g.a.add_lsl(er, pr, er, 1) elif esz == 4: g.a.add_lsl(er, pr, er, 2) else: g.a.add_lsl(er, pr, er, 3)
- vr = g.loc_reg[si.var_id]; dst = if vr != 0: vr else: 0
- s = if esz == 8: 3 elif esz == 4: 2 elif esz == 2: 1 else: 0
  g.esp += 2; g.a.align16(); body = g.a.pos()
- if st.flag: g.a.ldr_reg(dst, pr, ir, esz) else: g.a.emit((s << 30) | 0x38400400 | (esz << 12) | (pr << 5) | dst)
- if sm.is_signed(si.var_ty) { if esz == 1: g.a.sxtb(dst, dst) elif esz == 2: g.a.sxth(dst, dst) elif esz == 4: g.a.sxtw(dst, dst) }
- elif sm.tys[si.var_ty].kind == K_BOOL { g.a.cmp_imm(dst, 0); g.a.cset(dst, a64_asm.CC_NE) }
- if vr == 0: st_fp_scalar(g, 0, g.loc_off[si.var_id], si.var_ty)
+ a64_loop.load_scalar_item(g, si, pr, ir, esz, !st.flag)
  a64_loop.emit_body(g, st, st.b, false)
  g.esp -= 2
  if st.flag { g.a.add_imm(ir, ir, 1); g.a.cmp(ir, er); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int)) }

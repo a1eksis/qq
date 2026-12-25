@@ -101,9 +101,12 @@ _small_unroll_body(sm *tys.Sema, s, n uint, cnt *uint) bool:
    for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if !_small_unroll_body(sm, el.b_s, el.b_n, cnt): return false }
  true
 
+_small_literal(st Stmt, ax Expr) bool:
+ ax.kind == EK_ARRAY && 1 <= ax.b <= 4 && !st.flag && st.b == NO && st.d <= 12
+
 _try_unroll_lit_arr(g *AGen, st Stmt, si tys.StmtInfo) bool uses alloc mem:
  sm = g.sm; ax = sm.ctx.exprs[st.a]; k = ax.b
- if ax.kind != EK_ARRAY || k == 0 || k > 4 || st.flag || st.b != NO || (!g.release && st.f > 0) || st.d > 12: return false
+ if !_small_literal(st, ax) || (!g.release && st.f > 0): return false
  it_ty = sm.einfo[st.a].ty; ity = sm.tys[it_ty]; vty = si.var_ty
  if ity.kind != tys.K_ARRAY || k != ity.b || !is_scalar(sm, vty): return false
  if drop_plan.has_temp(sm, st.a) || drop_plan.expr_acts(sm, st.a).1 != 0: return false
@@ -141,6 +144,28 @@ _try_unroll_lit_arr(g *AGen, st Stmt, si tys.StmtInfo) bool uses alloc mem:
   emit_block(g, st.c, st.d); patch_cont(g)
  pop_loop(g); reset_tmp(g, m); true
 
+pkg plan_iter(g *AGen, st Stmt, si tys.StmtInfo, start, end, w uint, split, snapshot bool) uses alloc mem:
+ if !is_sc(g, si.var_ty):
+  a64_sroa.plan_iter(g, si.var_id, start, end, w, st.flag, snapshot)
+  return
+ // Unrolled loops need no cursor. Call-free scalar bodies already use scratch registers.
+ if (split && st.flag) || _small_literal(st, g.sm.ctx.exprs[st.a]): return
+ if !(ty_size_c(g, si.var_ty) in 1,2,4,8) || a64_fp.iter_call_free(g, st): return
+ a64_sroa.plan_iter(g, si.var_id, start, end, if split: 1 else: 2, st.flag, !split)
+
+pkg load_scalar_item(g *AGen, si tys.StmtInfo, base, index, sz uint, walk bool) uses alloc:
+ vr = g.loc_reg[si.var_id]
+ if walk: g.a.emit((a64_asm.ctz64(sz) << 30) | 0x38400400 | (sz << 12) | (base << 5) | vr)
+ else: g.a.ldr_reg(vr, base, index, sz)
+ if g.sm.is_signed(si.var_ty):
+  if sz == 1: g.a.sxtb(vr, vr)
+  elif sz == 2: g.a.sxth(vr, vr)
+  elif sz == 4: g.a.sxtw(vr, vr)
+ elif g.sm.tys[si.var_ty].kind == tys.K_BOOL:
+  g.a.cmp_imm(vr, 0)
+  g.a.cset(vr, a64_asm.CC_NE)
+ if vr == 0: st_fp_scalar(g, 0, g.loc_off[si.var_id], si.var_ty)
+
 _iter_ptr(g *AGen, ity tys.Ty, lid, slot, rd uint):
  if ity.kind == tys.K_ARRAY: fp_addr(g, rd, slot)
  elif lid != NO: ld_loc(g, rd, g.sp_ptr[lid], tys.T_U64)
@@ -167,7 +192,10 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  scalar = is_sc(g, si.var_ty)
  ir = if ilid != NO: g.loc_reg[ilid] else: 0
  // Without a visible index, the length register doubles as a countdown.
- if !st.flag && plan.pair != NO { ir = lr; lr = 0 }
+ if !st.flag && plan.pair != NO:
+  // A single spare register can hold the index.
+  if scalar && lr == 0 { ir = pr; pr = 0 }
+  else { ir = lr; lr = 0 }
  ioff = if ir != 0: 0 elif ilid != NO: g.loc_off[ilid] else: alloc_tmp(g, 8)
  esz = g.sm.ty_size(si.var_ty); has_inv = !g.release && st.f > 0
  walk = pr != 0 && ir != 0
@@ -188,20 +216,18 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   fold = a64_map_fields.reduce(g,st,si,pr,if countdown: ir else: initial,sp_lid)
  if g.release { g.a.align16() }; body = g.a.pos()
  idx_r = if ir != 0: ir else { ld64_fp(g, 0, ioff); 0 }
- if pr == 0: _iter_ptr(g, ity, sp_lid, islot, 1)
- if scalar && (esz == 1 || esz == 2 || esz == 4 || esz == 8):
-  vr = g.loc_reg[si.var_id]; dst = if vr != 0: vr else: 0; g.a.ldr_reg(dst, 1, idx_r, esz)
-  if g.sm.is_signed(si.var_ty) { if esz == 1: g.a.sxtb(dst, dst) elif esz == 2: g.a.sxth(dst, dst) elif esz == 4: g.a.sxtw(dst, dst) }
-  elif g.sm.tys[si.var_ty].kind == tys.K_BOOL { g.a.cmp_imm(dst, 0); g.a.cset(dst, a64_asm.CC_NE) }
-  if vr == 0: st_fp_scalar(g, 0, g.loc_off[si.var_id], si.var_ty)
+ // Only a private cursor can advance. A split source may be read again after the loop.
+ base = if pr != 0: pr elif scalar && sp_lid != NO: g.loc_reg[g.sp_ptr[sp_lid]] else: 0
+ if base == 0 { base = 1; _iter_ptr(g, ity, sp_lid, islot, base) }
+ if scalar && (esz in 1,2,4,8): load_scalar_item(g, si, base, idx_r, esz, walk)
  else:
   addr = if walk: pr else: 0
-  if !walk: a64_chk.emit_scale_add(&g.a, 0, if pr != 0: pr else: 1, idx_r, 16, esz)
-  if scalar { ld_scalar(g, 0, 0, si.var_ty); st_loc(g, 0, si.var_id, si.var_ty) }
+  if !walk: a64_chk.emit_scale_add(&g.a, 0, base, idx_r, 16, esz)
+  if scalar { ld_scalar(g, 0, addr, si.var_ty); st_loc(g, 0, si.var_id, si.var_ty) }
   elif is_sp_param(g, si.var_id): a64_opt3.load_sp_param(g, si.var_id, addr)
   elif is_sroa_loc(g, si.var_id): a64_sroa.emit_fields(g, si.var_id, addr)
   else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[si.var_id], addr, esz)
- if walk: g.a.add_sub_const(pr, pr, esz, 16, false)
+  if walk: g.a.add_sub_const(pr, pr, esz, 16, false)
  emit_body(g, st, st.b, has_inv)
  if countdown:
   g.a.sub_imm(ir, ir, 1)

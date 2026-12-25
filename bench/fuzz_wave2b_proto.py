@@ -1073,14 +1073,14 @@ def build_http_url_deterministic() -> List[Case]:
     add_req(
         "abs_form_host_mismatch",
         b"GET http://victim.example/admin HTTP/1.1\r\nHost: attacker.example\r\n\r\n",
-        "RFC_CHECK_ABS_HOST",
+        "OK_HOST=victim.example",
         "authority_confusion",
-        note="RFC 9112 section 3.2.2: absolute-form target authority differs from Host header",
+        note="RFC 9112 §3.2.2 requires the absolute-form target authority for routing",
     )
     add_req(
         "connect_host_mismatch",
         b"CONNECT victim.example:443 HTTP/1.1\r\nHost: attacker.example:80\r\n\r\n",
-        "RFC_CHECK_CONNECT_HOST",
+        "BAD",
         "authority_confusion",
         note="RFC 9110 section 9.3.6: CONNECT authority-form differs from Host header",
     )
@@ -2033,12 +2033,11 @@ def evaluate_http_url(cases: Sequence[Case], results: Dict[int, Tuple[int, str]]
                     c.note or "Outbound client accepted request rejected by own server parser",
                     raw_res, "BAD or srv=OK", _preview(c.payload),
                 ))
-        elif c.expect in ("RFC_CHECK_ABS_HOST", "RFC_CHECK_CONNECT_HOST"):
-            if st == "OK":
+        elif c.expect.startswith("OK_HOST="):
+            if st != "OK" or kv.get("host") != c.expect.split("=", 1)[1]:
                 findings.append(Finding(
                     "http_url", c.category, c.tag, c.op,
-                    c.note,
-                    raw_res, "BAD (host/target authority consistency)", _preview(c.payload),
+                    c.note, raw_res, c.expect, _preview(c.payload),
                 ))
         elif c.expect.startswith("PROBE_"):
             notes.append(f"[PROBE {c.tag}] ({c.category}): {raw_res}")

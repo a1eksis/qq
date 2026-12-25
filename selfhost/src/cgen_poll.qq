@@ -38,25 +38,26 @@ QQ_SHARED struct pollfd *qq_poll_reserve(size_t n, void **temporary) {
 
 pkg emit(g *cgen.CGen, library, signal bool) uses alloc mem:
  _storage(g, library)
+ cgen.w(g, "static int qq_poll_fd(uint64_t fd){return(fd>>63)?-1:(fd>INT32_MAX?INT32_MAX:(int)fd); }\n")
  if signal:
   cgen.w(g, r"static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){
  if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd)-1)return -1;
  int sf=qq_signal_wait_fd();uint64_t z=n+(sf>=0);if(z>~(size_t)0/sizeof(struct pollfd))return -1;
  void *tmp=NULL;struct pollfd small[32],*pf=z<=32?small:qq_poll_reserve((size_t)z,&tmp);if(!pf)return -1;
- for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}
+ for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=qq_poll_fd(fd);pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}
  if(sf>=0){pf[n].fd=sf;pf[n].events=POLLIN;pf[n].revents=0;}
  int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)z,t,0);int sw=sf>=0&&pf[n].revents!=0;
- if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}
+ if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=((rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0));memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}
  if(tmp){free(tmp);}
- return(int64_t)(rc>=0?rc-sw:rc);
+ if(rc>=0){rc-=sw;}return(int64_t)rc;
 }
 ")
  else: cgen.w(g, r"static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){
  if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;
  void *tmp=NULL;struct pollfd small[32],*pf=n<=32?small:qq_poll_reserve((size_t)n,&tmp);if(!pf)return -1;
- for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}
+ for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=qq_poll_fd(fd);pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}
  int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)n,t,0);
- if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=(rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0);memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}
+ if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=((rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0));memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}
  if(tmp)free(tmp);return(int64_t)rc;
 }
 ")

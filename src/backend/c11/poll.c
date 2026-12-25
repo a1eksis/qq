@@ -1,3 +1,8 @@
+static int qq_poll_fd(uint64_t fd) {
+    if (fd >> 63) return -1;
+    return fd > INT32_MAX ? INT32_MAX : (int)fd;
+}
+
 #ifdef QQ_SECONDARY
 extern struct pollfd *qq_poll_reserve(size_t, void **);
 #else

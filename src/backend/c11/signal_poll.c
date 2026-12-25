@@ -7,7 +7,7 @@ static uint64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t 
  if(!pf)return UINT64_MAX;
  for(uint64_t i=0;i<n;i++){
   uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);
-  pf[i].fd=(int)fd;pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;
+  pf[i].fd=qq_poll_fd(fd);pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;
  }
  if(sf>=0){pf[n].fd=sf;pf[n].events=POLLIN;pf[n].revents=0;}
  int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);

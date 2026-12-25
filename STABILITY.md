@@ -65,6 +65,8 @@ Each public module in `std/` has an API stability tier. These tiers describe API
 
 [`std/log`](std/log.qq) stores its global minimum level in `sync.Atomic`. `set_level` and `get_level` use `sync` without `state`. Structured events can transfer an owned `str.Buf` to a caller-provided `Sink`. The built-in helpers write one NDJSON line to stderr.
 
+[`std/crypto`](std/crypto.qq) provides `hmac_sha256_into` and the streaming `HmacSha256` state. The one-shot function and `finish_into` method write a 32-byte tag into caller-provided storage without heap allocation. `fork` copies the state for independent suffixes. The [qq-hash benchmark](bench/apps/hash/) uses the streaming state to append an HMAC tag to its manifest.
+
 [`std/gzip_enc`](std/gzip_enc.qq) offers levels 1, 6 and 9, with 6 as the default. One-shot encoding compares fixed and dynamic Huffman output through 65,535 input bytes, then uses the fixed-Huffman path for larger inputs. Streaming uses `encoder(level uint=6)`, emits dynamic-Huffman blocks with a stored-block fallback, and keeps 32 KiB of history plus up to 65,535 pending bytes. Compare decompressed bytes when checking a round trip.
 
 [`std/gzip`](std/gzip.qq) verifies concatenated gzip members as a stream and can enforce a decoded-byte limit without retaining the full decoded output. The `qq-gzip` example exposes this as `-t INPUT|- [MAX_BYTES]`.

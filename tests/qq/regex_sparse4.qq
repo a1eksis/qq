@@ -1,0 +1,33 @@
+import std/regex
+import std/str
+
+test "regex sparse-four first-byte scans preserve fallback cases":
+ r=regex.compile("[aeio]")?
+ long=str.repeat("x",4096)
+ assert(r.has_bm&&r.fc_cnt==0&&!r.is_match(long.as_str())&&r.find(long.as_str())==none)
+ three=regex.compile("[aei]")?
+ assert(three.fc_cnt==3&&!three.is_match(long.as_str())&&three.find(long.as_str())==none)
+ b=str.buf_new(); b.push(long); b.push("o")
+ hit=r.find(b.as_str()) else trap()
+ short=r.find("xxo") else trap()
+ assert(hit.start==4096&&hit.end==4097&&r.is_match(b.as_str())&&short.start==2)
+ many=regex.compile("[aeiou]")?; b5=str.buf_new(); b5.push(long); b5.push("u")
+ hit5=many.find(b5.as_str()) else trap()
+ assert(many.has_bm&&many.fc_cnt==0&&hit5.start==4096&&hit5.end==4097)
+ raw=regex.compile("[\x81\x91\xa1\xb1]")?
+ high=str.repeat("\x82",4096); high.push("\x81")
+ hit_hi=raw.find(high.as_str()) else trap()
+ assert(hit_hi.start==4096&&hit_hi.end==4097&&raw.is_match(high.as_str()))
+
+test "regex sparse-four scan covers every word lane and the four-byte fallback":
+ r=regex.compile("[aeio]")?
+ assert(r.has_bm&&r.fc_cnt==0)
+ for candidate in ["a","e","i","o"]:
+  for lane..8:
+   b=str.repeat("x",4096+lane); b.push(candidate)
+   m=r.find(b.as_str()) else trap()
+   assert(m.start==4096+lane&&m.end==4097+lane&&r.is_match(b.as_str()))
+ range=regex.compile("[a-d]")?
+ long=str.repeat("x",8192); long.push("d")
+ m=range.find(long.as_str()) else trap()
+ assert(range.has_bm&&range.fc_cnt==4&&m.start==8192&&range.is_match(long.as_str()))

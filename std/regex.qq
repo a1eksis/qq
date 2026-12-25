@@ -8,7 +8,7 @@ import std/regex_ext as re
 import std/_regex_mask as masks
 
 const _MAX_PAT = 1024; const _MAX_DEPTH = 32; const _MAX_QUANT = 256; const _MAX_OPS = 4096
-const _FL_I = 1; const _FL_S = 2; const _FL_M = 4
+const _FL_I = 1; const _FL_S = 2; const _FL_M = 4; const _FC4_MIN = 4096
 const NO_GROUP = re.NO_CAP
 
 /// Compiled NFA bytecode with optional 64-bit bitmask tables. Call `close()` when finished. Zero-value `Regex{}` is valid and matches nothing.
@@ -227,19 +227,14 @@ _bm_is_match(r *Regex,s str) bool:
   return rg.with_prefix(s[off..],prefix,r.tmask.as_const_slice(),r.eps.as_const_slice(),r.match_bit)
  tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64: return false
  fcc=r.fc_cnt; f0=r.fc[0]; f1=r.fc[1]; f2=r.fc[2]; slen=s.len; mbit=r.match_bit; s0=ep[0]
+ f4 byte[4]; has4=!r.has_anchor&&(s0&mbit)==0&&fcc==0&&slen>=_FC4_MIN&&rg.first4(tm,s0,f4[..])
  if !r.has_anchor:
   if (s0&mbit)!=0: return true
   pos=0; live=s0; prev=0; last=0; older=0; saved=0
   while pos<slen:
-   hit=0
-   if fcc!=0:
-    if fcc==1 { off=str.index_of_byte(s[pos..],f0) else return false; pos+=off }
-    elif fcc==4: pos=rg.scan_range(s,pos,f0,f1)
-    elif fcc==2: pos=rg.scan_b2(s,pos,f0,f1)
-    elif fcc==3: pos=rg.scan_b3(s,pos,f0,f1,f2)
-    if pos>=slen: return false
-    hit=s0&tm[s[pos] as uint]; pos++
-   else: while pos<slen { hit=s0&tm[s[pos] as uint]; pos++; if hit!=0: break }
+   pos=if has4: rg.scan_b4(s,pos,f4[0],f4[1],f4[2],f4[3]) else: rg.skip_fc(fcc,f0,f1,f2,tm,s,pos,s0)
+   if pos>=slen: return false
+   hit=s0&tm[s[pos] as uint]; pos++
    if hit==0: return false
    init=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { init|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
    if (init&mbit)!=0: return true
@@ -311,13 +306,11 @@ _bm_find(r *Regex,s str,start_pos uint,dc ?*re.DeadCache=none) ?Match uses alloc
  s0=ep[0]; mbit=r.match_bit
  if r.has_anchor||(s0&mbit)!=0: return _bm_find_full(r,s,start_pos,dc)
  fcc=r.fc_cnt; f0=r.fc[0]; f1=r.fc[1]; f2=r.fc[2]; slen=s.len; pos=start_pos
+ f4 byte[4]; has4=pl<2&&fcc==0&&pos<=slen&&slen-pos>=_FC4_MIN&&rg.first4(tm,s0,f4[..])
  while pos<slen:
   if pl>=2: pos+=str.find(s[pos..],pf)?
-  elif fcc==4: pos=re.scan_range(s,pos,f0,f1)
-  elif fcc==1: pos=re.scan_b1(s,pos,f0)
-  elif fcc==2: pos=re.scan_b2(s,pos,f0,f1)
-  elif fcc==3: pos=re.scan_b3(s,pos,f0,f1,f2)
-  else { while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++ }
+  elif has4: pos=rg.scan_b4(s,pos,f4[0],f4[1],f4[2],f4[3])
+  else: pos=rg.skip_fc(fcc,f0,f1,f2,tm,s,pos,s0)
   if pos>=slen: return none
   st0=pos; cur=s0; found=false; be=pos; has_alt=false; alt=0
   while pos<slen:

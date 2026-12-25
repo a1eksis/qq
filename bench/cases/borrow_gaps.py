@@ -1357,6 +1357,43 @@ main() uses alloc:
  _ = bad() !short: return
 """, selfhost_strict=True),
 
+    Case("temporary_owner_widening_cast_identity_chain_e123", "temporal", "check", "err:E123", """import std/str
+import std/vec
+mut _b str.Buf = str.Buf{}
+direct() uses state:
+ p=&(_b as ?str.Buf)
+ _=p
+identity() uses state:
+ p=&((_b as ?str.Buf) as ?str.Buf)
+ _=p
+widen_after_identity() uses state:
+ p=&(((_b as str.Buf) as ?str.Buf) as ?str.Buf)
+ _=p
+nested_widen() uses alloc mem state:
+ p=&(_b as ? ?str.Buf)
+ _=p
+nested_optional_source() uses alloc mem state:
+ p=&((_b as ?str.Buf) as ? ?str.Buf)
+ _=p
+consume(p *?str.Buf):
+ _=p
+source() ?str.Buf uses alloc:
+ return str.Buf{}
+try_widen() ?str.Buf uses alloc mem:
+ consume(&(source()? as ?str.Buf))
+ return str.Buf{}
+vector_widen() uses alloc mem:
+ v=vec.new<uint>()
+ p=&(v as ?vec.Vec<uint>)
+ _=p
+""", must_contain=("cannot take address of a temporary owner",), min_count=7, selfhost_strict=True),
+
+    Case("temporary_scalar_widening_cast_address_allowed", "temporal", "check", "pass", """mut _i int=1
+scalar_addr() uses state:
+ p=&(_i as ?int)
+ _=p
+""", selfhost_strict=True),
+
     Case("f100_tuple_swap_field_borrows_e130", "temporal", "check", "err:E130", """import std/str
 struct PairBuf:
  a str.Buf

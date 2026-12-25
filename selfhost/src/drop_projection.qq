@@ -113,7 +113,6 @@ _fresh_storage_fn(sc *SCtx, fid uint, seen *Vec<uint>) bool uses alloc:
     if !_fresh_storage_fn(sc, e.callee, seen) { _ = seen.pop(); return false }
     found = true
  _ = seen.pop(); found
-
 _fresh_tail(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
  if n==0: return false
  if safety_util.block_exits(sc.sm,s,n-1): return true
@@ -124,20 +123,17 @@ _fresh_tail(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
  if st.kind==SK_MATCH: return _fresh_match(sc,st.b,st.c,storage,length)
  if st.kind==SK_TRUST: return _fresh_tail(sc,st.a,st.b,storage,length)
  false
-
 _fresh_if(sc *SCtx, id uint, storage, length bool) bool uses alloc mem:
  d=sc.sm.ctx.ifs[id]
  if !_fresh_tail(sc,d.th_s,d.th_n,storage,length): return false
  for i..d.el_n { e=sc.sm.ctx.elifs[d.el_s+i]; if !_fresh_tail(sc,e.b_s,e.b_n,storage,length): return false }
  _fresh_tail(sc,d.eb_s,d.eb_n,storage,length)
-
 _fresh_match(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
  for i..n { a=sc.sm.ctx.arms[s+i]; if !_fresh_tail(sc,a.b_s,a.b_n,storage,length): return false }
  true
 
 _fresh_std_owner(sm *Sema, fi uint) bool uses alloc:
  safety_flags.std_owned_transfer(sm,fi,false)
-
 // Check the payload of (value as ?T)? for freshness, keeping cleanup on the unwrap.
 _lifted_source(sm *Sema, base uint) uint:
  value=sm.einfo[base].ty
@@ -238,14 +234,19 @@ _temp_place_root(sc *SCtx, id uint, follow_vec bool) uint:
   elif ex.kind == EK_INDEX && sm.einfo[ex.a].ty != NO && (sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY || (follow_vec && sm.vec_buf_elem(sm.einfo[ex.a].ty) != NO)): cur = ex.a
   else: return NO
  NO
-
 _temp_planned(sc *SCtx, owner uint) bool:
  sc.dl.pend_seen.has(owner) || (sc.sm.ctx.exprs[owner].kind == EK_FSTR && sc.sm.einfo[owner].r3 != 0)
 
 _is_branch_expr(k uint) bool: k in EK_IF,EK_MATCH,EK_CATCH,EK_COALESCE,EK_TRUST
-
 pkg check_addrof_temp(sc *SCtx, id, inner uint) uses alloc mem io:
  if sc.in_trust || sc.dl.allowed_addr == id: return
+ cast = _peel_src(sc.sm, inner); ce = sc.sm.ctx.exprs[cast]
+ if ce.kind == EK_CAST:
+  target_ty = sc.sm.einfo[cast].ty; source_ty = sc.sm.einfo[ce.b].ty; wrapped_ty = target_ty
+  while sc.sm.is_opt(wrapped_ty):
+   wrapped_ty = sc.sm.unwrap_opt(wrapped_ty)
+   if wrapped_ty == source_ty && source_ty != NO && sc.sum.is_owning_ty(sc.sm, source_ty):
+    ex = sc.sm.ctx.exprs[id]; emit_e123(sc, id, ex.file, ex.line, ex.col, "cannot take address of a temporary owner (bind it first)"); return
  owner = _temp_place_root(sc, inner, false)
  if owner != NO && !_temp_planned(sc, owner):
   ex = sc.sm.ctx.exprs[id]

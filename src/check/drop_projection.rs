@@ -1,4 +1,5 @@
 //! Cleanup after reading or borrowing a freshly constructed owner.
+mod addrof;
 mod forward;
 
 use super::{collect::Checker, fx::NO_TY, implicit::Temp, safety_state::{Dest, SCtx, State}, safety_sum::SafetySummaries, *};
@@ -298,13 +299,6 @@ impl Checker<'_> {
     fn temp_planned(&self, owner: ExprId) -> bool {
         self.drops.implicit.temps.contains_key(&owner)
             || matches!(self.expr_res.get(&owner), Some(ExprRes::FStr { mode, .. }) if *mode != FStrMode::Owned)
-    }
-
-    pub(super) fn check_addrof_temp(&mut self, arena: &Arena, id: ExprId, inner: ExprId, sum: &SafetySummaries, sc: &mut SCtx) {
-        if sc.in_trust || sc.auto.allowed_addr == Some(id) { return; }
-        if let Some(owner) = self.temp_place_root(arena, inner, sum, false) && !self.temp_planned(owner) {
-            self.emit_e123(sc, id, arena.get_expr(id).1, "cannot take address of a temporary owner (bind it first)".into());
-        }
     }
 
     fn fresh_close_value(&self, arena: &Arena, place: ExprId, sum: &SafetySummaries) -> bool {

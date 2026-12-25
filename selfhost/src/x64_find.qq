@@ -62,18 +62,23 @@ _repeat_word(g *XGen, xd, lid uint) uses alloc:
 
 // Only run after an eight-byte miss. Reload the probe that a false candidate may have changed.
 pkg skip(g *XGen, p Plan, body uint) uses alloc:
- // Both loads cover exactly the candidates of two complete scalar iterations.
- ld_loc(g, RDX, p.lim, T_U64); g.a.sub(RDX, p.idx_reg); g.a.sub_i(RDX, 16); short = g.a.jcc_rel32(CC_B)
+ // Check two adjacent vectors before returning to the scalar loop.
+ ld_loc(g, RDX, p.lim, T_U64); g.a.sub(RDX, p.idx_reg); g.a.cmp_i(RDX, 32); short = g.a.jcc_rel32(CC_B)
  ld_loc(g, R11, p.span, T_U64); g.a.add(R11, p.ptr_reg)
  _repeat_word(g, 2, p.p0); _repeat_word(g, 3, p.p1)
  loop = g.a.pos()
  x64_fp.ld_dqu_idx(&g.a, 0, p.ptr_reg, p.idx_reg); x64_fp.ld_dqu_idx(&g.a, 1, R11, p.idx_reg)
  pcmpeqb(&g.a, 0, 2); pcmpeqb(&g.a, 1, 3); pand(&g.a, 0, 1); pmovmskb(&g.a, RAX, 0)
  g.a.test_(RAX, RAX); hit = g.a.jcc_rel32(CC_NE)
- g.a.add_i(p.idx_reg, 16); g.a.sub_i(RDX, 16); g.a.jcc_pos(CC_AE, loop)
- // RDX holds lim-i-16 on both short paths. One scalar word fits if lim-i >= 8.
- g.a.patch_here(short); g.a.cmp_i(RDX, 0 - 8); g.brs.push(g.a.jcc_rel32(CC_B)); g.a.jmp_pos(body)
- g.a.patch_here(hit)
+ g.a.add_i(p.idx_reg, 16)
+ x64_fp.ld_dqu_idx(&g.a, 0, p.ptr_reg, p.idx_reg); x64_fp.ld_dqu_idx(&g.a, 1, R11, p.idx_reg)
+ pcmpeqb(&g.a, 0, 2); pcmpeqb(&g.a, 1, 3); pand(&g.a, 0, 1); pmovmskb(&g.a, RAX, 0)
+ g.a.test_(RAX, RAX); hit2 = g.a.jcc_rel32(CC_NE)
+ g.a.add_i(p.idx_reg, 16); g.a.sub_i(RDX, 32); g.a.cmp_i(RDX, 32); g.a.jcc_pos(CC_AE, loop)
+ g.a.patch_here(short)
+ // A short tail still needs eight candidates before the scalar word load.
+ g.a.cmp_i(RDX, 8); g.brs.push(g.a.jcc_rel32(CC_B)); g.a.jmp_pos(body)
+ g.a.patch_here(hit); g.a.patch_here(hit2)
  // Recheck the first nonempty half in the original loop, preserving leftmost matches.
  g.a.test32_i(RAX, 255); g.a.jcc_pos(CC_NE, body)
  g.a.add_i(p.idx_reg, 8); g.a.jmp_pos(body)

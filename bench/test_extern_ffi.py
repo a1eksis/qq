@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -15,7 +16,7 @@ GOOD = (
     ("callback", "extern \"c_callback\" f(cb fn(uint) uint) fn(uint) uint\n"),
     ("pod", "struct Point: x f64, y f64, tag byte[4]\nstruct Node: value uint, next *Node\nenum Kind: A, B\nextern \"c_pod\" f(p *Node, points []Point, k Kind) uint\n"),
     ("private_pod", "struct _Private: value uint\nextern \"c_private\" f(x _Private) uint\n"),
-    ("link_chars", "extern \"foo_1.$@bar\" f() uint\n"),
+    ("link_chars", 'extern "foo_1.bar" f() i32 uses io\nextern "_foo$2" g() i32 uses io\n'),
     ("implicit_link", "extern implicit_sym() uint\n"),
 )
 BAD = (
@@ -38,6 +39,12 @@ BAD = (
     ("owned_fn_return", "extern \"c_owned_fn_return\" f() OwnedFn(uint) uint\n"),
     ("multiple_unsafe_positions", "import std/vec\nextern \"c_multi\" f(a ?uint, b vec.Vec<uint>) ?uint\n"),
     ("empty_link_name", "extern \"\" f() uint\n"),
+    ("numeric_prefix", 'extern "123abc" f() uint\n'),
+    ("immediate_prefix", 'extern "$foo" f() uint\n'),
+    ("local_label", 'extern ".Lfoo" f() uint\n'),
+    ("bare_at", 'extern "@" f() uint\n'),
+    ("version_suffix", 'extern "foo@GLIBC_2.2.5" f() uint\n'),
+    ("internal_at", 'extern "foo_1.$@bar" f() uint\n'),
     ("asm_inject_link_name", "extern \"printf\\n.globl bad\\n#\" f() uint\n"),
     ("space_link_name", "extern \"bad name\" f() uint\n"),
     ("semicolon_link_name", "extern \"a;b\" f() uint\n"),
@@ -73,7 +80,9 @@ def main() -> None:
         for _, exe in compilers:
             for name, source in GOOD:
                 path = directory / f"{name}.qq"
-                path.write_text(source + "main(): _=0\n", encoding="utf-8")
+                # An unused declaration never reaches the assembler.
+                entry = "main() i32 uses io mem: f()+g()" if name == "link_chars" else "main(): _=0"
+                path.write_text(source + entry + "\n", encoding="utf-8")
                 result = run(exe, ["check", "--json", str(path)])
                 report = json.loads(result.stdout)
                 if result.returncode != 0 or not report.get("ok"):
@@ -82,6 +91,11 @@ def main() -> None:
                 built = run(exe, ["build", "-t", "c11", "-o", str(output), str(path)])
                 if built.returncode != 0 or not output.exists():
                     raise SystemExit(f"{exe.name} failed to emit safe extern {name}: rc={built.returncode}\n{built.stdout}{built.stderr}")
+                if name == "link_chars":
+                    for cc in ("gcc", "clang"):
+                        if shutil.which(cc):
+                            subprocess.run([cc, "-std=c11", "-O2", "-c", output, "-o", output.with_suffix(".o")],
+                                           check=True, timeout=30)
 
             for name, source in BAD:
                 path = directory / f"{name}.qq"

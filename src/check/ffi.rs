@@ -152,10 +152,9 @@ impl Abi {
 }
 
 fn valid_link_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'@'))
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
 }
 
 impl Checker<'_> {
@@ -187,7 +186,7 @@ impl Checker<'_> {
                     self.diags.error(
                         "E116",
                         ex.span,
-                        "extern link name must be non-empty and use only ASCII letters, digits, or _ . $ @",
+                        "extern link name must start with an ASCII letter or _ and contain only ASCII letters, digits, _ . $",
                     );
                 }
                 for (param, &(_, ty)) in params.iter().zip(&ex.params) {

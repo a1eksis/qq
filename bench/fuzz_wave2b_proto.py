@@ -2159,9 +2159,9 @@ def main() -> int:
     args = ap.parse_args()
 
     rounds = 40 if args.quick else max(1, args.rounds)
-    qq_bin = Path(args.qq)
-    if not qq_bin.exists():
-        qq_bin = Path("/root/qq/bin/qq")
+    qq_bin = Path(args.qq).expanduser().resolve()
+    if not qq_bin.is_file() or not os.access(qq_bin, os.X_OK):
+        ap.error(f"qq compiler binary not found or not executable: {qq_bin}")
     std_dir = Path(args.std)
 
     t0 = time.monotonic()

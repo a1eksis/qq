@@ -59,7 +59,6 @@ import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QQ = ROOT / "bin" / "qq"
-FALLBACK_QQ = Path("/root/qq/bin/qq")
 DEFAULT_STD = ROOT / "std"
 CLANG_BIN = shutil.which("clang") or "/usr/bin/clang"
 
@@ -1871,9 +1870,10 @@ def main(argv: Sequence[str]) -> int:
             print("error: duplicate module names", file=sys.stderr)
             return 2
 
-    qq_bin = Path(args.qq).resolve()
-    if not qq_bin.is_file() and args.qq == str(DEFAULT_QQ) and FALLBACK_QQ.is_file():
-        qq_bin = FALLBACK_QQ
+    qq_bin = Path(args.qq).expanduser().resolve()
+    if not qq_bin.is_file() or not os.access(qq_bin, os.X_OK):
+        print(f"error: qq compiler binary not found or not executable: {qq_bin}", file=sys.stderr)
+        return 2
     std_dir = Path(args.std).resolve()
     repros_dir = Path(args.repros_dir).resolve() if args.repros_dir else None
 

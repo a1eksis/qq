@@ -218,6 +218,17 @@ def main() -> int:
                 raise ValueError("\n".join(errors))
             return f"{len(paths)} files in {time.monotonic() - t0:.2f}s"
 
+        def fuzz_binary_selection():
+            missing = tmp / "missing-qq"
+            runners = ("fuzz_tier3_parsers.py", "fuzz_wave2b_proto.py")
+            for script in runners:
+                cmd = [sys.executable, str(ROOT / "bench" / script),
+                       "--qq", str(missing), "--quick"]
+                rc, out, err, expired = run_cmd(cmd, 15, ROOT, settings)
+                if expired or rc != 2 or str(missing) not in err:
+                    raise ValueError(f"{script} did not reject missing --qq path\n{out}{err}")
+            return f"{len(runners)} runners reject missing --qq paths"
+
         failures = 0
         with ThreadPoolExecutor(6) as pool:
             # Start long single-process compilations first. Keep nested worker pools small.
@@ -243,6 +254,7 @@ def main() -> int:
             }
             pending["examples"] = pool.submit(examples)
             pending["STABILITY"] = pool.submit(check_inventory)
+            pending["fuzz_binary_selection"] = pool.submit(fuzz_binary_selection)
             for name, future in pending.items():
                 try:
                     print(f"PASS {name} {future.result()}", flush=True)

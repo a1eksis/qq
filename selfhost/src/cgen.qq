@@ -118,7 +118,8 @@ pkg emit_with_abi(sm *Sema, abi Vec<str>, entry uint, release, is_test, unchecke
  if cap < 8192: cap = 8192
  ctys = vec.filled<str>(sm.tys.len, "")
  callbacks = vec.new<uint>()
- usage = reach.Usage{addressed=vec.zeros<bool>(sm.fns.len)}
+ use costs = if release && !debug && !trace: vec.filled<reach.InlineCost>(sm.fns.len, reach.InlineCost{}) else: vec.new<reach.InlineCost>()
+ usage = reach.Usage{costs=costs[..] addressed=vec.zeros<bool>(sm.fns.len)}
  r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none, usage=&usage)
  g = CGen{=sm =abi =usage out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO crc_operand=NO
   =release =unchecked =trace =debug need_capture=cgen_proc.has_capture_proc(sm, &r)
@@ -415,7 +416,15 @@ _emit_fn_sig(g *CGen, fid uint):
  wb(g, ')')
 
 _emit_fn_decls(g *CGen, r *reach.Reach):
- for i..g.sm.fns.len { if r.fn_live[i] { _emit_fn_sig(g, i); w(g, ";\n") } }
+ for i..g.sm.fns.len:
+  if !r.fn_live[i]: continue
+  // Clang repeatedly optimizes the expanded body at each sole call site.
+  // Keep large inner functions separate and leave the outer call free to specialize.
+  if g.usage.costs.len != 0 && !g.usage.addressed[i]:
+   c = g.usage.costs[i]
+   if c.stmts >= 96 && c.caller != 0 && !g.usage.addressed[c.caller - 1] && g.usage.costs[c.caller - 1].caller != 0:
+    w(g, "#ifdef __clang__\n__attribute__((noinline))\n#endif\n")
+  _emit_fn_sig(g, i); w(g, ";\n")
 
 _emit_iimpls(g *CGen, r *reach.Reach):
  sm = g.sm

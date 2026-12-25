@@ -11,8 +11,12 @@ Reach.close() uses alloc:
  glob_live.close()
  ca_live.close()
 
+// The caller is one-based. Zero covers roots and functions with multiple uses.
+struct InlineCost: caller, stmts uint
+
 // Optional link information for backends that select runtime helpers before emission.
 struct Usage:
+ costs []InlineCost
  builtins bool[BI_COUNT]
  addressed Vec<bool>
  divide, index, slice, catches, contract, invariant, fallible bool
@@ -23,7 +27,7 @@ struct Walk:
  fn_live, glob_live, ca_live *Vec<bool>
  wl *Vec<uint>
  for_impact, watch_calls, indirect, scoped bool
- limit uint
+ limit, current uint
  callbacks, refs ?*Vec<uint>
  usage ?*Usage
 
@@ -38,7 +42,9 @@ _is_std(ctx const *Ctx,mi uint) bool: mi<ctx.mods.len && ctx.mods[mi].is_std
 _mark_fn(w *Walk, fid uint):
  if fid >= w.fn_live.len:
   if w.limit != 0 && fid >= w.limit && fid < w.sm.fns.len: w.limit = 0
- elif !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
+ else:
+  if u = w.usage: if fid < u.costs.len: u.costs[fid].caller = if w.fn_live[fid]: 0 else: w.current
+  if !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
 
 _mark_glob(w *Walk, gi uint):
  if w.for_impact { _mark_fn(w, w.sm.fns.len + gi); return }
@@ -46,7 +52,10 @@ _mark_glob(w *Walk, gi uint):
   w.glob_live[gi] = true
   walk_global(w, gi)
 
-walk_global(w *Walk, gi uint) uses alloc: _walk_e(w, w.sm.globals[gi].val)
+walk_global(w *Walk, gi uint) uses alloc:
+ saved = w.current; w.current = 0
+ _walk_e(w, w.sm.globals[gi].val)
+ w.current = saved
 
 /// Conservatively true if `id` may execute a call or branch with side effects.
 pkg has_call(ctx const *Ctx, id uint) bool:
@@ -81,6 +90,7 @@ _walk_match(w *Walk, scrut, a_s, a_n uint):
 
 _walk_ss(w *Walk, s, n uint):
  sm = w.sm; ctx = sm.ctx
+ if w.current != 0: if u = w.usage: u.costs[w.current - 1].stmts += n
  for i..n:
   sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind
   if u = w.usage:
@@ -201,6 +211,7 @@ _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?cons
 walk_fn(w *Walk, fid uint) uses alloc:
  sm = w.sm; ctx = sm.ctx; f = sm.fns[fid]
  if u = w.usage:
+  if u.costs.len != 0: w.current = fid + 1
   if f.fallible: u.fallible = true
   if f.req_n > 0 || f.ens_n > 0: u.contract = true
  for i..f.req_n: _walk_e(w, ctx.ids[f.req_s + i])

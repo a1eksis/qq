@@ -386,6 +386,42 @@ _raw_zext32_reg(cp const *byte, x const *XInsn, r uint) bool uses mem:
  np, _, sw = _raw_sib(cp, mp, e, rx, 0, 0)
  np == e && sw == (1 << r)
 
+// A narrow XOR or OR cannot affect the high bits read by a right shift.
+// Include the carry bit in the proof. Look back only in the same block.
+_low_bits(ip const *XInsn, tgt const *byte, i, src, shift uint) bool uses mem:
+ j = i
+ while j > 0 && i-j <= 6 && tgt[j] == 0:
+  j--
+  p = ip[j]
+  if p.kind == XI_DEAD: continue
+  if !(p.kind in XI_LOAD,XI_MOVZX8,XI_MOV32,XI_MOV_RR,XI_MOV_RI,XI_ALU_RI,XI_ALU_RR,XI_UNARY): return false
+  if (p.r1 as uint) != src: continue
+  if p.kind == XI_LOAD: return (p.sz in 1,2,4) && (p.sz as uint)*8 < shift
+  if p.kind == XI_MOVZX8: return shift > 8
+  if p.kind == XI_MOV32: return (p.sz == 0 && shift > 32) || (p.sz == 4 && shift > 16)
+  if p.kind != XI_ALU_RI || (p.sz as uint) != ALU_AND || p.aux < 0 || p.aux > 0x7fffffff: return false
+  return ((p.aux as uint) >> (shift-1)) == 0
+ false
+
+// Copy before applying the low bits so the shift can run independently.
+_split_shift(cp const *byte, ip *XInsn, m, i, n uint, tgt const *byte) bool uses mem:
+ x = ip[i]; y = ip[n]
+ if !((x.sz as uint) in ALU_XOR,ALU_OR) || y.r2 != x.r1: return false
+ if x.r1 == x.r2 || y.r1 == x.r1 || y.r1 == x.r2: return false
+ k = _nx_blk(ip, m, n, tgt)
+ if k == m: return false
+ z = ip[k]
+ if z.kind != XI_UNARY || z.mod != 0 || z.len != 4 || (z.r1 != x.r1 && z.r1 != y.r1): return false
+ off = z.off as uint
+ if (cp[off] & 0xfe) != 0x48 || cp[off+1] != 0xc1 || (cp[off+2] & 0xe8) != 0xe8: return false
+ shift = cp[off+3] as uint
+ if shift <= 1 || shift >= 64 || !_low_bits(ip, tgt, i, x.r2 as uint, shift): return false
+ if z.r1 == x.r1: x.r1 = y.r1
+ y.off = ip[i].off; x.off = ip[n].off
+ x.mod = 1; y.mod = 1
+ ip[i] = y; ip[n] = x
+ true
+
 peep_ext(cp *byte, ip *XInsn, m, tu uint, lout const *uint) bool uses mem:
  is_tgt = tu as const *byte; chg = false
  for i..m:
@@ -395,6 +431,7 @@ peep_ext(cp *byte, ip *XInsn, m, tu uint, lout const *uint) bool uses mem:
   yk = ip[n].kind
   if !(yk == XI_MOV_RR || yk == XI_MOVZX8 || yk == XI_TEST || yk == XI_MOV32): continue
   x = ip[i]; y = ip[n]
+  if k == XI_ALU_RR && yk == XI_MOV_RR && _split_shift(cp, ip, m, i, n, is_tgt) { chg = true; continue }
   if yk == XI_MOV32:
    if y.sz == 0 && y.r1 == y.r2:
     yr = y.r1 as uint

@@ -262,8 +262,14 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=9)
     ap.add_argument("--level", type=int, choices=(1, 6, 9), default=6)
     ap.add_argument("--qq-bin", default=str(ROOT / "bin" / "qq"))
-    ap.add_argument("--flate2-rust-bin")
-    ap.add_argument("--flate2-zng-bin")
+    references = {
+        "flate2-rust": "flate2-rust-backend",
+        "flate2-zng": "flate2-zlib-ng",
+        "klauspost": "klauspost-compress",
+        "zig": "zig-flate",
+    }
+    for flag, label in references.items():
+        ap.add_argument(f"--{flag}-bin", help=f"{label} gzip encoder accepting INPUT OUTPUT LEVEL")
     ap.add_argument("--keep", action="store_true", help="keep generated corpus and outputs")
     args = ap.parse_args()
     if args.input and (not args.input.is_file() or args.input.stat().st_size < 200 * MIB):
@@ -292,7 +298,8 @@ def main() -> int:
             f"gzip -{level}": ([gzip, "-n", f"-{level}", "-c", corpus], temp / "gzip.gz", True),
             f"python-zlib-{level}": ([sys.executable, "-c", python_compress(args.level), corpus, temp / "python.gz"], temp / "python.gz", False),
         }
-        for label, executable in (("flate2-rust-backend", args.flate2_rust_bin), ("flate2-zlib-ng", args.flate2_zng_bin)):
+        for flag, label in references.items():
+            executable = getattr(args, flag.replace("-", "_") + "_bin")
             if executable:
                 binary_path = pathlib.Path(executable).resolve()
                 if not binary_path.is_file():

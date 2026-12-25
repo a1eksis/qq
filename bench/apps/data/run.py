@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check qq-data, prepare seven clean builds, then measure byte-checked, interleaved runs."""
+"""Check qq-data, prepare six clean builds, then measure byte-checked, interleaved runs."""
 import argparse
 import json
 import os
@@ -12,12 +12,12 @@ from pathlib import Path
 
 import fixtures
 from build import PROGRAMS, ROOT, build, digest, qq_build, snapshot
-from apps.flagship import order
+from apps.flagship import order, verify_receipts
 
 MIN_BYTES = 500 * 1024**2
 MAX_RSS_KIB = 64 * 1024
 BLOCK = 2 * len(PROGRAMS)
-LABELS = {"qq-direct": "qq (direct)", "qq-native": "qq (C11 + Clang)"}
+LABELS = {"qq": "qq", "c": "C17", "rust": "Rust", "go": "Go", "zig": "Zig", "blood": "Blood"}
 
 
 def command(work, program, folder):
@@ -90,10 +90,7 @@ def verify(work, info):
         raise ValueError("Incomplete program set")
     if info["stream_bytes"] != sum(info["inputs"][f]["bytes"] for f in fixtures.INPUTS[1:]):
         raise ValueError("Incorrect stream size")
-    direct = info["programs"]["qq-direct"]
-    receipt = json.loads((work / "receipt.json").read_text())
-    if receipt != info["receipt"] or not receipt["backend_verified"] or receipt["artifact_sha256"] != direct["sha256"]:
-        raise ValueError("Direct receipt does not match the measured executable")
+    verify_receipts(work, info)
     if snapshot() != info["sources"] or inputs(work) != info["inputs"]:
         raise ValueError("Source, input or reference changed since prepare")
     if digest(work / "sample") != info["launcher_sha256"]:
@@ -159,7 +156,7 @@ def measure(args):
     for name, row in result.items():
         exe = info["programs"][name]
         tokens = info["sizes"][exe["source"]]["prod_o200k"]
-        print(f"{LABELS.get(name, name):17} {row['median_ms']:9.2f} {row['iqr_ms']:9.2f}"
+        print(f"{LABELS[name]:17} {row['median_ms']:9.2f} {row['iqr_ms']:9.2f}"
               f" {row['mib_s']:9.2f} {row['peak_kib'] or 'n/a':>10}"
               f" {exe['bytes']:10} {exe['compile_ns']/1e9:8.3f} {tokens:11}")
     print("Each program has test_o200k = 0 for language-specific tests.")
@@ -171,7 +168,7 @@ def measure(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
-    smoke = sub.add_parser("check", help="run both qq backends against shared controls")
+    smoke = sub.add_parser("check", help="build qq in release mode and run the shared controls")
     prep = sub.add_parser("prepare", help="build all programs and generate a reference result")
     for parser in (smoke, prep):
         parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -183,7 +180,7 @@ def main():
     timing = sub.add_parser("measure", help="run and verify an existing preparation")
     timing.add_argument("directory", type=Path)
     timing.add_argument("--cpu", type=int, required=True)
-    timing.add_argument("--rounds", type=int, default=BLOCK, help=f"Positive multiple of {BLOCK}")
+    timing.add_argument("--rounds", type=int, default=BLOCK, help=f"positive multiple of {BLOCK} (default {BLOCK})")
     timing.add_argument("--json", type=Path, help="new output path, defaults to DIRECTORY/results.json")
     args = p.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":

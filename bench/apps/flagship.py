@@ -1,7 +1,8 @@
-"""Shared build, source accounting and direct executable checks for the flagship apps."""
+"""Shared build, source accounting and executable checks for the flagship apps."""
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -10,7 +11,7 @@ from agent_cost.compare_langs import tokenize_batch
 from measure import run
 
 ROOT = Path(__file__).resolve().parents[2]
-QQ_PROGRAMS = ("qq-direct", "qq-native")
+QQ_PROGRAMS = ("qq",)
 
 
 def digest(path):
@@ -69,34 +70,47 @@ def compile_one(work, name, args, cwd, artifact=None):
         shutil.copyfile(artifact, exe)
         exe.chmod(0o755)
     original = digest(exe)
-    if name != "qq-direct":
-        run(["strip", "--strip-all", exe])
+    run(["strip", "--strip-all", exe])
     return dict(argv=list(map(str, args)), cwd=str(cwd), compile_ns=elapsed,
                 built_sha256=original, sha256=digest(exe), bytes=exe.stat().st_size,
-                source="qq" if name.startswith("qq-") else name)
+                source=name)
+
+
+def receipt(work, program, version):
+    proof = json.loads((work / "receipt.json").read_bytes())
+    exe, stripped = work / "release", work / "stripped"
+    original = digest(exe)
+    if (type(proof["schema"]) is not int or proof["schema"] != 1
+            or "qq " + proof["compiler"] != version or proof["target"] != "native"
+            or proof["release"] is not True or proof["backend_verified"] is not False
+            or not re.fullmatch("[0-9a-f]{64}", proof["source_sha256"])
+            or proof["artifact_bytes"] != exe.stat().st_size or proof["artifact_sha256"] != original
+            or program["built_sha256"] != original or program["bytes"] != stripped.stat().st_size
+            or program["sha256"] != digest(stripped)):
+        raise ValueError("qq build did not match its receipt")
+    return proof
+
+
+def verify_receipts(work, info):
+    if receipt(work, info["programs"]["qq"], info["tools"]["qq"]) != info["receipt"]:
+        raise ValueError("Build receipt changed since prepare")
 
 
 def build_qq(work, qq, source):
     os.environ["QQ_STD"] = str(ROOT / "std")
     os.environ["TMPDIR"] = str(work)
     (work / "bin").mkdir()
-    programs = {}
-    for name, target in zip(QQ_PROGRAMS, ["x86_64-linux", "native"]):
-        args = [qq, "build", "-t", target, "-O3", "--release", source]
-        programs[name] = compile_one(work, name, args, ROOT)
+    args = [qq, "build", "--release", source]
+    program = compile_one(work, "qq", args, ROOT)
     run([qq, "check", "--dead", "--warn-leaks", source], cwd=ROOT)
     run([qq, "fmt", "--check", source], cwd=ROOT)
     safety = json.loads(run([qq, "safety", "--json", source], cwd=ROOT).stdout)
     zero = ["root_unsafe_blocks", "root_uses_mem", "root_extern", "extern", "reachable_extern_count",
             "ownership_errors", "possible_leaks", "disproved"]
-    if not safety["ok"] or any(safety[key] for key in zero):
+    if safety["ok"] is not True or any(type(safety[k]) is not int or safety[k] != 0 for k in zero):
         raise ValueError("qq safety gate failed")
-    # Verify a second build outside compile timing and compare the actual measured bytes.
-    receipt = work / "receipt.json"
-    run([qq, "build", "-t", "x86_64-linux", "-O3", "--release", "--verify-output",
-         "--receipt", receipt, "-o", work / "verified", source], cwd=ROOT)
-    proof = json.loads(receipt.read_text())
-    if (not proof["backend_verified"] or proof["artifact_sha256"] != programs["qq-direct"]["sha256"]
-            or digest(work / "verified") != proof["artifact_sha256"]):
-        raise ValueError("Direct build did not match the verified executable")
-    return programs, proof, {k: v for k, v in safety.items() if isinstance(v, int)}
+    # Rebuild with a receipt outside the timer and compare before and after stripping.
+    run([*args, "--receipt", work / "receipt.json", "-o", work / "release"], cwd=ROOT)
+    run(["strip", "--strip-all", "-o", work / "stripped", work / "release"])
+    proof = receipt(work, program, run([qq, "--version"], cwd=ROOT).stdout.strip())
+    return {"qq": program}, proof, {k: v for k, v in safety.items() if isinstance(v, int)}

@@ -1,4 +1,4 @@
-"""Build the seven Linux programs in a fresh work directory, outside the source tree."""
+"""Build the six Linux programs in a fresh work directory, outside the source tree."""
 import os
 import shutil
 import subprocess

@@ -11,12 +11,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from build import HERE, ROOT, build, build_qq, digest, snapshot
-from apps.flagship import order
+from apps.flagship import order, verify_receipts
 import checks
 import fixtures
 
 TIERS = {"byte": checks.BYTE, "repo": checks.REPO}
 CACHES = ("warm", "cold")
+# Seven rotations and their reversals also balance the two repository programs.
+BLOCK = 2 * len(checks.BYTE)
 
 
 def executables(work, info):
@@ -39,6 +41,9 @@ def prepare(args):
 
 
 def verify(work, info):
+    if set(info["programs"]) != set(checks.BYTE):
+        raise ValueError("Incomplete program set")
+    verify_receipts(work, info)
     if snapshot() != info["sources"] or digest(work / "sample") != info["launcher_sha256"]:
         raise ValueError("Source or timing launcher changed")
     if digest(Path(info["pcre2"]["path"])) != info["pcre2"]["sha256"]:
@@ -135,11 +140,11 @@ def measure(args):
         raise ValueError("Choose 1 to 64 distinct CPUs in the process affinity mask")
     # Keep the output reader in the same CPU budget as the timed process.
     os.sched_setaffinity(0, cpus)
-    if args.blocks < 2 or args.batch <= 0:
-        raise ValueError("Use at least two blocks and a positive batch size")
+    if args.blocks < 1 or args.batch <= 0:
+        raise ValueError("Use positive block and batch counts")
     prepared = work / "prepared.json"
     info = json.loads(prepared.read_text())
-    rounds = {k: args.blocks * len(v) * (2 if len(v) % 2 else 1) for k, v in TIERS.items()}
+    rounds = dict.fromkeys(TIERS, args.blocks * BLOCK)
     cohort = dict(host=host(cpus, work), prepared_sha256=digest(prepared), rounds=rounds)
     verify(work, info)
     os.environ.update(GOMAXPROCS=str(len(cpus)), BLOOD_THREADS=str(len(cpus)))
@@ -172,7 +177,9 @@ def report(args):
     if not first.is_file():
         raise ValueError("Run the byte literal warm case before reporting")
     cohort = json.loads(first.read_text().splitlines()[0])["cohort"]
-    if cohort["prepared_sha256"] != digest(prepared) or min(cohort["rounds"].values()) < 9:
+    rounds = cohort["rounds"]["byte"]
+    if (cohort["prepared_sha256"] != digest(prepared) or rounds < BLOCK or rounds % BLOCK
+            or cohort["rounds"] != dict.fromkeys(TIERS, rounds)):
         raise ValueError("Incompatible measurements")
     results = []
     for mode, programs in TIERS.items():
@@ -215,7 +222,7 @@ def main():
             p.add_argument("--tier", choices=TIERS)
             p.add_argument("--query", choices=fixtures.QUERIES)
             p.add_argument("--cache", choices=CACHES)
-            p.add_argument("--blocks", type=int, default=2, help="Eight byte rounds or six repo rounds per block")
+            p.add_argument("--blocks", type=int, default=1, help=f"{BLOCK} rounds per tier in each block")
             p.add_argument("--batch", type=int, default=1000, help="Maximum new rounds per selected case")
     args = parser.parse_args()
     if args.action == "check":

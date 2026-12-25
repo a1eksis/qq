@@ -4,7 +4,7 @@ Each program walks a directory tree in parallel, opens the files, searches their
 
 ## Run
 
-Start in the repository root on Linux x86-64. With the self-hosted compiler, Python 3.11+, Clang and GNU strip, this builds both qq backends and runs the shared controls.
+Start in the repository root on Linux x86-64 with the self-hosted compiler, Python 3.11+, Clang and GNU strip. The runner builds the search program with `qq build --release` and runs the shared controls.
 
 ```sh
 python3 -B bench/apps/rg/run.py check
@@ -29,8 +29,8 @@ The tree contains C, C++, Rust, assembly, Python, Go, device tree and reStructur
 
 | Tier | Files | Bytes | Programs |
 | --- | ---: | ---: | --- |
-| Byte | 70,551 | 1,404,213,583 | qq direct, qq C11 + Clang, C, Rust, Go, Zig, Blood and ripgrep with `--no-ignore --no-unicode` |
-| Repository | 62,251 | 1,310,700,888 | Both qq builds with `repo` and standard ripgrep with Unicode and local ignore files enabled |
+| Byte | 70,551 | 1,404,213,583 | qq, C, Rust, Go, Zig, Blood and ripgrep with `--no-ignore --no-unicode` |
+| Repository | 62,251 | 1,310,700,888 | qq with `repo` and standard ripgrep with Unicode and local ignore files enabled |
 
 The repository tier excludes `tools/`, `drivers/net/wireless/` and `*.dts` outside `arch/arm64/`. The Python oracle applies these path conditions directly. The qq program reads nested `.gitignore` files and applies ordered glob, directory, root-relative and negation rules. This covers the fixture's rules. It doesn't implement all of Git's ignore semantics. Ripgrep ignores parent and global rules so local machine settings can't change the input.
 
@@ -48,7 +48,7 @@ From the search root, pass `WORKERS fixed PATTERN` or `WORKERS regex PATTERN` to
 
 Skip dotfiles, hidden directories and symbolic links. Count lines containing at least one match. LF ends a line, CR stays in the line, and an unterminated final line counts. Write `./path`, NUL, the positive decimal count and LF for each matching file. Paths can contain line breaks. The driver rejects duplicates and compares sorted records outside the timed region. Each application returns success on an empty result. The runner handles ripgrep's exit code 1 for that case.
 
-All seven local builds exclude an entire file if any block contains a NUL. The controls include a NUL after a matching line and a full block. Ripgrep can report matches before discovering a late NUL, so its controls use an early NUL. The timed trees contain only text.
+All six local programs exclude an entire file if any block contains a NUL. The controls include a NUL after a matching line and a full block. Ripgrep can report matches before discovering a late NUL, so its controls use an early NUL. The timed trees contain only text.
 
 A repeated group on a long line checks that the C and Zig programs retry with the PCRE2 interpreter when they exhaust its JIT stack. Other checks cover block splits, optional prefixes, blank lines, raw bytes, nested ignore rules, links, wide directories and malformed arguments.
 
@@ -56,12 +56,12 @@ qq uses `fs.list_dir`, worker-local stacks with stealing and a bounded wakeup ch
 
 ## Measurements
 
-Each block rotates a Williams design through all eight byte programs. For the three repository programs, each block includes the reverse order as well. The default two blocks give 16 byte rounds and 12 repository rounds per query and cache state. Every program occupies each position equally often and follows each other program equally often within rounds.
+The default block has 14 rounds per query and cache state in each tier. The byte tier uses seven rotations of a Williams design and their reversals. In the repository tier, qq and ripgrep take turns going first. Each program occupies every position equally often and follows each other program equally often within rounds. Use `--blocks 2` for 28 rounds.
 
 The static launcher visits the private corpus before every sample. For cold runs it requests `POSIX_FADV_DONTNEED` for each file. For warm runs it reads any file with missing pages. It calls `mincore` as it prepares each file. The aggregate across those observations must have at most 1% resident for cold runs and at least 99% for warm runs. Directory metadata stays warm. Storage-controller caches and the machine-wide page cache aren't flushed.
 
 A monotonic clock measures fork through process exit. `wait4` supplies per-process peak RSS, involuntary context switches and input blocks. Zero RSS readings are unavailable. The report shows the maximum observed RSS and the number of usable readings. Times use the median and the difference between the inclusive 75th and 25th percentiles.
 
-`prepared.json` records compiler versions, flags, source and executable digests, build times, sizes, token counts, safety counts and the direct verification receipt. The measured direct executable must match a second verified build byte for byte. Build times exclude dependency downloads and stripping. Executable sizes exclude shared libraries such as PCRE2. Zig includes header translation, Blood runs a package check first, and upstream ripgrep is the installed executable. The two qq rows share one source. Tests live in the shared fixture and control files. `runs/` holds individual samples and `summary.json` holds the comparisons. The runner verifies sources, binaries, file paths, contents and expected outputs before and after measurement. The digest includes empty directories.
+`prepared.json` records compiler versions, flags, source and executable digests, build times, sizes, token counts, safety counts and the qq build receipt. The runner rebuilds the qq program with a receipt outside the timer and compares the executable hashes before and after stripping. Build times exclude dependency downloads and stripping. Executable sizes exclude shared libraries such as PCRE2. Zig includes header translation, Blood runs a package check first, and upstream ripgrep is the installed executable. Tests live in the shared fixture and control files. `runs/` holds individual samples and `summary.json` holds the comparisons. The runner verifies sources, binaries, file paths, contents and expected outputs before and after measurement. The digest includes empty directories.
 
 The runner counts each application source in `prod_o200k`, including comments. It counts the formatted qq source again in `qq_pretty_prod_o200k`. Each program has zero language-specific `test_o200k` tokens because all use the same external controls. The `shared_fixture_o200k` count covers the shared fixtures, reference and checks. Manifests, libraries and the timing driver are excluded.

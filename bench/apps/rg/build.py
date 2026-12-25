@@ -48,6 +48,7 @@ def build(work, qq, header):
     header = header.resolve(strict=True)
     lib = Path(run(["clang", "-print-file-name=libpcre2-8.so.0"]).stdout.strip()).resolve(strict=True)
     hashes = snapshot()
+    compiler_hash = digest(qq)
     copies = MANIFESTS + [f for k in ("rust", "blood") for f in SOURCES[k]]
     for file in copies:
         out = work / file
@@ -83,12 +84,12 @@ def build(work, qq, header):
                           bytes=installed.stat().st_size)
     run(["clang", "-std=c17", "-O2", "-static", "-s", HERE / "sample.c", "-o", work / "sample"])
     sizes = source_sizes(qq, HERE, SOURCES, TESTS)
-    if snapshot() != hashes or any(digest(work / f) != hashes[f] for f in copies):
-        raise ValueError("A source file changed during the build")
+    if digest(qq) != compiler_hash or snapshot() != hashes or any(digest(work / f) != hashes[f] for f in copies):
+        raise ValueError("Compiler or sources changed during the build")
     if tuple(programs) != BYTE:
         raise ValueError("Incomplete build")
     return dict(base_revision=run(["git", "rev-parse", "HEAD"]).stdout.strip(), python=sys.version,
-                tools=versions, sources=hashes, qq_sha256=digest(qq), sizes=sizes, programs=programs,
+                tools=versions, sources=hashes, qq_sha256=compiler_hash, sizes=sizes, programs=programs,
                 receipt=receipt, safety=safety, build_cpus=sorted(os.sched_getaffinity(0)),
                 header_sha256=digest(header), pcre2=dict(path=str(lib), sha256=digest(lib)),
                 launcher_sha256=digest(work / "sample"))

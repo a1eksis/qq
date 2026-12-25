@@ -1,11 +1,11 @@
-"""CLI and differential checks shared by all seven builds and upstream ripgrep."""
+"""CLI and differential checks shared by six local builds and upstream ripgrep."""
 import os
 import subprocess
 
 import fixtures
 
-BYTE = ("qq-direct", "qq-native", "c", "rust", "go", "zig", "blood", "rg")
-REPO = ("qq-direct", "qq-native", "rg")
+BYTE = ("qq", "c", "rust", "go", "zig", "blood", "rg")
+REPO = ("qq", "rg")
 PATTERNS = {
     **fixtures.QUERIES,
     "metacharacters": ("fixed", "literal.*"),
@@ -49,7 +49,7 @@ def compare(out, expected, label):
 
 def check(folder, programs):
     sample = fixtures.controls(folder)
-    # Upstream rg can print results before seeing a late NUL. The seven apps
+    # Upstream rg can print results before seeing a late NUL. The local apps
     # withhold a file's count until they know that all its blocks are text.
     late = folder / "wide/late"
     checks = {}

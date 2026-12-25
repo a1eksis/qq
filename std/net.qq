@@ -1,6 +1,6 @@
-/// Portable TCP networking and `poll`-based event multiplexing. Connected and accepted streams enable TCP_NODELAY automatically.
+/// Portable TCP networking and event multiplexing. Connected and accepted streams enable TCP_NODELAY automatically.
 
-import std/vec
+import std/reactor
 
 /// Poll event bitmasks for `TcpStream.poll_events` and `Poller.add`.
 POLL_IN=1; POLL_OUT=2; POLL_ERR=4; POLL_HUP=8
@@ -215,32 +215,33 @@ TcpListener.poll_read(timeout_ms int) bool uses net:
 TcpListener.close() uses io:
  if open&&fd>=0 { _=close_fd(fd as uint); fd=-1; open=false }
 
-/// Reusable `poll`-based event multiplexer.
-struct Poller:
- fds vec.Vec<int>
- ev vec.Vec<uint>
- rev vec.Vec<uint>
+/// Reuses kernel readiness registrations on Linux and kqueue hosts.
+/// Keep descriptors open until they are removed. Other targets use poll.
+struct Poller: _q reactor.Queue
 
 /// Creates an empty set of descriptors to poll together.
-poller() Poller uses alloc: Poller{}
-/// Counts registered descriptors, including duplicates.
-Poller.len() uint: fds.len
+poller() Poller uses alloc: Poller{_q=reactor.queue()}
+/// Counts registered slots, including duplicates.
+Poller.len() uint: _q.len()
 /// Drops all registrations and results while retaining capacity.
-Poller.clear() { fds.clear(); ev.clear(); rev.clear() }
-/// Appends a descriptor and event mask in `revents` index order.
-Poller.add(fd int,events uint) uses alloc { fds.push(fd); ev.push(events); rev.push(0) }
-
-/// Returns the ready count or zero on timeout, waiting indefinitely for a negative timeout.
-Poller.wait(timeout_ms int) uint!net uses net:
- if fds.len==0: return 0
- r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,fds.len,_clamp_ms(timeout_ms)) }
- r>=0 else net
- r as uint
-
-/// Returns the event mask for slot `i`, or zero for an unknown slot.
-Poller.revents(i uint) uint: if i<rev.len: rev[i] else: 0
-/// Frees poll storage and leaves the registered descriptors open.
-Poller.close() uses alloc { fds.close(); ev.close(); rev.close() }
+Poller.clear(): _q.clear()
+/// Appends a descriptor and event mask in revents index order.
+Poller.add(fd int,events uint) uses alloc: _q.set(_q.len(),fd,events)
+/// Replace a slot without renumbering its peers. A negative descriptor disables it.
+Poller.set(i uint,fd int,events uint) bool uses alloc:
+ if i>=_q.len(): return false
+ _q.set(i,fd,events)
+ true
+/// Returns the number of ready slots. A negative timeout waits indefinitely.
+Poller.wait(timeout_ms int) uint!net uses alloc net io: _q.wait(_clamp_ms(timeout_ms),false)?
+/// Returns the event mask for slot i, or zero for an unknown slot.
+Poller.revents(i uint) uint: _q.revents(i)
+/// Return the slot of the kth ready event from the last wait, or none.
+Poller.ready_at(k uint) ?uint: if k<_q.count(): _q.ready(k) else: none
+/// Report whether a termination request woke the last wait.
+Poller.interrupted() bool: _q.interrupted()
+/// Releases the poller without closing the registered descriptors.
+Poller.close() uses alloc io: _q.close()
 
 _bad_listen(h str,p uint) bool uses io net { _l=listen(h,p) !net { return true }; false }
 _bad_conn(h str,p uint) bool uses io net { _c=connect(h,p) !net { return true }; false }

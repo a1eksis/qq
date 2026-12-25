@@ -114,6 +114,7 @@ impl Checker<'_> {
             Builtin::Rt(R::TcpListen | R::TcpConnect) => (&[s, u], i, Effects::NET),
             Builtin::Rt(R::TcpLocalPort | R::TcpAccept) => (&[i], i, Effects::NET),
             Builtin::Rt(R::FdSetNonblock) => (&[i, bl], i, Effects::NET),
+            Builtin::Rt(R::Reactor) => { let pu = self.types.ptr(false, u); return self.finish_rt_call(ctx, name, &[u, i, pu, u, i], i, nm, call); }
             Builtin::Rt(R::PollFds) => { let (pi, pu) = (self.types.ptr(false, i), self.types.ptr(false, u)); return self.finish_rt_call(ctx, name, &[pi, pu, pu, u, i], i, nm, call); }
             Builtin::Rt(R::Crc32U8) => (&[w, u8t], w, Effects::EMPTY),
             Builtin::Rt(R::Crc32U32) => (&[w, w], w, Effects::EMPTY),
@@ -152,7 +153,7 @@ impl Checker<'_> {
             Builtin::Rt(R::MutexNew | R::MutexFree | R::CondNew | R::CondFree) => Effects::ALLOC.union(Effects::SYNC).union(Effects::MEM),
             Builtin::Rt(R::ClockMs) => Effects::IO,
             Builtin::Rt(R::SleepNs) => Effects::SYNC,
-            Builtin::Rt(R::PollFds) => Effects::NET.union(Effects::MEM),
+            Builtin::Rt(R::PollFds | R::Reactor) => Effects::NET.union(Effects::MEM),
             Builtin::Rt(R::TcpListen | R::TcpConnect | R::TcpLocalPort | R::TcpAccept | R::FdSetNonblock) => Effects::NET,
             Builtin::AsmU32(_) => Effects::MMIO,
             Builtin::Trap => Effects::PANIC,

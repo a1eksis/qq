@@ -9,6 +9,7 @@ mod ptr_params;
 mod rt;
 mod rt_proc;
 mod signal;
+mod reactor;
 
 pub(crate) use link::{TempBin, compile_temp, reserve_temp};
 pub use link::compile_c_to_bin;

@@ -85,7 +85,7 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
         TcpAccept => "qq_tcp_accept",
         TcpConnect => "qq_tcp_conn",
         FdSetNonblock => "qq_set_nb",
-        PollFds => "qq_poll",
+        PollFds => "qq_poll", Reactor => "qq_reactor",
         PathKind => "qq_path_kind",
         ReadDir => "qq_read_dir",
         FsAt => "qq_fs_at",
@@ -224,9 +224,9 @@ bad:
         let _ = writeln!(s, "static uint64_t qq_{name}_fd(uint64_t fd, uint64_t p, uint64_t n, uint64_t off) {{ if (off > INT64_MAX || n > (uint64_t)SSIZE_MAX) return UINT64_MAX; if (!n) return 0; ssize_t r; do {{ r = {name}((int)fd, ({qual}void*)(uintptr_t)p, (size_t)n, (off_t)off); }} while (r < 0 && errno == EINTR); return (uint64_t)(int64_t)r; }}");
     }
     emit_sync_net_helpers(s, u, library);
+    if u.has(Reactor) { super::reactor::emit(s); }
     emit_isa_helpers(s, u);
 }
-
 fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
     use RuntimeFn::*;
     // Portable C11 serializes ordinary qq words without casting them to atomic objects.

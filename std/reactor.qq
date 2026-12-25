@@ -1,0 +1,213 @@
+/// Persistent I/O registrations used by net.Poller. One kernel watch per descriptor.
+import std/vec
+import std/map
+
+const _OPEN=0
+const _SET=1
+const _DEL=2
+const _WAIT=3
+const _PAIR=4
+const _SIGNAL=5
+const _BATCH=64
+const _IN=1
+const _OUT=2
+const _FAIL=12
+
+// All links are one-based. A registration joins the list for its descriptor.
+// Keep the two reference counts so removing one duplicate takes constant time.
+struct _Link: prev,next,group uint
+struct _Group:
+ fd int
+ first,reads,writes,next,tag uint
+ dirty,armed bool
+
+pkg struct Queue:
+ _fds vec.Vec<int>
+ _masks,_results,_ready vec.Vec<uint>
+ _links vec.Vec<_Link>
+ _groups vec.Vec<_Group>
+ _index map.U64Map
+ _pending,_free,_count,_serial uint
+ _handle,_signal_fd int
+ _reset,_fallback,_signal,_interrupted bool
+
+pkg queue() Queue: Queue{_index=map.u64_new_fast() _signal_fd=-1}
+
+pkg Queue.len() uint: _fds.len
+pkg Queue.revents(i uint) uint: if i<_fds.len: _results[i] else: 0
+pkg Queue.ready(i uint) uint: _ready[i]
+pkg Queue.count() uint: _count
+pkg Queue.interrupted() bool: _interrupted
+
+Queue._change(g uint):
+ if _groups[g].dirty: return
+ _groups[g].dirty=true
+ _groups[g].next=_pending
+ _pending=g+1
+
+Queue._lookup(fd int) uint uses alloc:
+ if _index.get(fd as uint) as g: return g
+ id=_groups.len
+ if _free!=0:
+  id=_free-1; _free=_groups[id].next
+  _groups[id]=_Group{=fd}
+ else: _groups.push(_Group{=fd})
+ _index.set(fd as uint,id)
+ id
+
+pkg Queue.remove(i uint):
+ if i>=_fds.len||_fds[i]<0: return
+ link=_links[i]; g=link.group
+ if link.prev==0: _groups[g].first=link.next
+ else: _links[link.prev-1].next=link.next
+ if link.next!=0: _links[link.next-1].prev=link.prev
+ if (_masks[i]&_IN)!=0: _groups[g].reads--
+ if (_masks[i]&_OUT)!=0: _groups[g].writes--
+ _fds[i]=-1; _masks[i]=0; _results[i]=0
+ _change(g)
+
+pkg Queue.set(i uint,fd int,events uint) uses alloc:
+ while _fds.len<=i:
+  _fds.push(-1); _masks.push(0); _results.push(0); _ready.push(0); _links.push(_Link{})
+ remove(i)
+ if fd<0: return
+ g=_lookup(fd); h=_groups[g].first
+ _fds[i]=fd; _masks[i]=events; _links[i]=_Link{next=h group=g}
+ if h!=0: _links[h-1].prev=i+1
+ _groups[g].first=i+1
+ if (events&_IN)!=0: _groups[g].reads++
+ if (events&_OUT)!=0: _groups[g].writes++
+ // poll also supports zero masks and reports errors on non-pollable handles.
+ if (events&3)==0||fd>0x7fff_ffff: _fallback=true
+ _change(g)
+
+pkg Queue.clear():
+ _fds.clear(); _masks.clear(); _results.clear(); _ready.clear()
+ _links.clear(); _groups.clear(); _index.clear()
+ _pending=0; _free=0; _count=0; _serial=0; _signal_fd=-1; _interrupted=false; _reset=true; _fallback=false
+
+Queue._release() uses io:
+ if _handle>0: _=close_fd((_handle-1) as uint)
+ _handle=0; _signal=false
+
+pkg Queue.close() uses io alloc:
+ _release()
+ _fds.close(); _masks.close(); _results.close(); _ready.close()
+ _links.close(); _groups.close(); _index.close()
+ _pending=0; _free=0; _count=0; _serial=0; _interrupted=false; _reset=false; _fallback=false
+
+// A duplicated descriptor can keep a kernel watch alive after close. If it fires,
+// drop the old queue and register only current descriptors on the next wait.
+Queue._repair() uses io:
+ _release(); _serial=0
+ for g.._groups.len:
+  if _groups[g].first!=0: _change(g)
+
+// If a kernel rejects a descriptor, keep poll semantics for the entire set.
+Queue._sync() uses net io:
+ if _reset { _release(); _reset=false }
+ if _serial+_groups.len>0x0fff_ffff: _repair()
+ scratch uint[1]
+ if _signal_fd<0:
+  fd=trust { sys_reactor(_SIGNAL,-1,scratch.ptr,0,0) }
+  if fd>=0: _signal_fd=fd
+ if _handle==0&&!_fallback:
+  fd=trust { sys_reactor(_OPEN,-1,scratch.ptr,0,0) }
+  if fd<0: _fallback=true
+  else: _handle=fd+1
+ q=_handle-1
+ if _signal_fd>=0&&_handle>0&&!_signal:
+  _signal=trust { sys_reactor(_SET,q,scratch.ptr,_IN,_signal_fd) }==0
+  if !_signal: _fallback=true
+ while _pending!=0:
+  g=_pending-1; item=_groups[g]
+  _pending=item.next; _groups[g].dirty=false
+  if item.first==0:
+   if item.armed&&!_fallback:
+    r=trust { sys_reactor(_DEL,q,scratch.ptr,0,item.fd) }
+    if r<0: _fallback=true
+   _=_index.remove(item.fd as uint)
+   _groups[g].armed=false; _groups[g].next=_free; _free=g+1
+  elif !_fallback:
+   bits=(if item.reads>0:_IN else:0)|(if item.writes>0:_OUT else:0)
+   // Reserve tag zero for shutdown. A recycled group gets a fresh serial.
+   _serial++
+   tag=(_serial<<32)|(g+1); _groups[g].tag=tag
+   r=trust { sys_reactor(_SET,q,scratch.ptr,(tag<<4)|bits,item.fd) }
+   if r<0: _fallback=true
+   else: _groups[g].armed=true
+ if _fallback: _release()
+
+Queue._record(i,mask uint):
+ if _results[i]==0:
+  _ready[_count]=i
+  _count++
+ _results[i]|=mask
+
+// Return 0 for a stale tag, 1 for a replay and 2 for additional readiness.
+Queue._dispatch(word uint) uint:
+ tag=word>>4
+ if tag==0 { _interrupted=true; return 1 }
+ id=tag&0xffff_ffff
+ if id==0||id>_groups.len: return 0
+ group=_groups[id-1]
+ if !group.armed||group.tag!=tag: return 0
+ p=group.first; status=1
+ while p!=0:
+  i=p-1; mask=word&(_masks[i]|_FAIL)&15
+  if (mask&~_results[i])!=0 { _record(i,mask); status=2 }
+  p=_links[i].next
+ status
+
+Queue._poll(ms int) uint!net uses net:
+ users=_fds.len
+ if _signal_fd>=0 { _fds.push(_signal_fd); _masks.push(_IN); _results.push(0) }
+ r=trust { poll_fds(_fds.ptr,_masks.ptr,_results.ptr,_fds.len,ms) }
+ if r<0:
+  if _fds.len>users { _=_fds.pop(); _=_masks.pop(); _=_results.pop() }
+  fail net
+ if _signal_fd>=0:
+  if _results[users]!=0: _interrupted=true
+  _=_fds.pop(); _=_masks.pop(); _=_results.pop()
+ if r>0:
+  for i..users:
+   if _results[i]!=0 { _ready[_count]=i; _count++ }
+ _count
+
+pkg Queue.wait(timeout int,batch bool) uint!net uses net io:
+ for i.._count: _results[_ready[i]]=0
+ _count=0; _interrupted=false
+ _sync()
+ if _fds.len==0&&_signal_fd<0: return 0
+ if _fallback: return _poll(timeout)?
+ buf uint[_BATCH*2]
+ ms=timeout
+ start=if ms>0: clock_ns() else: 0
+ while true:
+  n=trust { sys_reactor(_WAIT,_handle-1,buf.ptr,_BATCH,ms) }
+  if n== -2:
+   if ms>0:
+    took=(clock_ns()-start)/1_000_000
+    if took>=timeout as uint: break
+    ms=timeout-(took as int)
+   continue
+  n>=0&&n as uint<=_BATCH else net
+  progress=false
+  for j..n as uint:
+   status=_dispatch(buf[j])
+   if status==2: progress=true
+   elif status==0:
+    _repair(); _count=0
+    if ms>0:
+     took=(clock_ns()-start)/1_000_000
+     ms=if took>=timeout as uint:0 else:timeout-(took as int)
+    return _poll(ms)?
+  if batch||n as uint<_BATCH||!progress: break
+  ms=0
+ _count
+
+pkg pair() (int,int) uses net:
+ buf uint[1]
+ r=trust { sys_reactor(_PAIR,-1,buf.ptr,0,0) }
+ if r<0: return (r,-1)
+ (r,buf[0] as int)

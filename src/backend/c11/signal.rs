@@ -27,7 +27,7 @@ pub(super) fn emit_runtime_helpers(s: &mut String, u: &Used, library: bool) {
     if u.has(TcpAccept) {
         s.push_str("#define QQ_SIGNAL_ACCEPT 1\n");
     }
-    if u.any(&[TcpAccept, PollFds]) {
+    if u.any(&[TcpAccept, PollFds, Reactor]) {
         s.push_str("#define QQ_SIGNAL_WAKE 1\n");
     }
     s.push_str(include_str!("signal_runtime.c"));

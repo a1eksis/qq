@@ -101,7 +101,7 @@ pkg emit(g *CGen, library bool) uses alloc mem:
  if !install:
   if take: cgen.w(g, "static uint64_t qq_signal_take(void){return 0;}\n")
   return
- if has(g, BI_TCP_ACCEPT) || has(g, BI_POLL): cgen.w(g, "#define QQ_SIGNAL_WAKE 1\n")
+ if has(g, BI_TCP_ACCEPT) || has(g, BI_POLL) || has(g, BI_REACTOR): cgen.w(g, "#define QQ_SIGNAL_WAKE 1\n")
  if has(g, BI_TCP_ACCEPT): cgen.w(g, "#define QQ_SIGNAL_ACCEPT 1\n")
  if take: cgen.w(g, "#define QQ_SIGNAL_TAKE 1\n")
  cgen.w(g, r"#include <stdatomic.h>
@@ -185,6 +185,12 @@ static int qq_signal_wake_pipe(void) {
  do{n=write(encoded-1,&b,1);}while(n<0&&errno==EINTR);
  return n==1||(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK));
 }
+static void qq_signal_reset_pipe(void) {
+ int r=atomic_exchange_explicit(&qq_signal_rfd,0,memory_order_seq_cst);
+ int w=atomic_exchange_explicit(&qq_signal_wfd,0,memory_order_seq_cst);
+ if(r)close(r-1);
+ if(w)close(w-1);
+}
 #ifdef QQ_SIGNAL_WAKE
 static inline int qq_signal_wait_fd(void) {
  return atomic_load_explicit(&qq_signal_state,memory_order_acquire)>=2
@@ -222,10 +228,12 @@ partial_failed:
   int restore_failed=0;
   if(installed>=2&&sigaction(SIGTERM,&old_term,NULL)!=0)restore_failed=1;
   if(installed>=1&&sigaction(SIGINT,&old_int,NULL)!=0)restore_failed=1;
+  if(!restore_failed)qq_signal_reset_pipe();
   atomic_store_explicit(&qq_signal_state,restore_failed?3:0,memory_order_release);
  }
  return 0;
 first_failed:
+ qq_signal_reset_pipe();
 failed:
  atomic_store_explicit(&qq_signal_state,0,memory_order_release);
  return 0;

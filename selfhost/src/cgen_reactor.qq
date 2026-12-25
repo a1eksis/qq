@@ -1,0 +1,138 @@
+/// The C11 bootstrap compiler embeds the same runtime from this raw string.
+import cgen.*
+
+pkg emit(g *CGen) uses alloc mem:
+ w(g,r"#if defined(__NetBSD__) && !defined(_NETBSD_SOURCE)
+#define _NETBSD_SOURCE 1
+#endif
+#include <stdint.h>
+#ifndef UINT64_MAX
+#define UINT64_MAX ((uint64_t)~(uint64_t)0)
+#endif
+#if defined(__linux__)
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#define QQ_EPOLL 1
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+#include <sys/types.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#define QQ_KQUEUE 1
+#endif
+#if defined(QQ_EPOLL) || defined(QQ_KQUEUE)
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+static void qq_event_out(uint64_t ptr,int i,uint64_t value) {
+    memcpy((unsigned char*)(uintptr_t)ptr+8*i,&value,8);
+}
+#endif
+#ifdef QQ_KQUEUE
+static int qq_event_flags(int fd) {
+    int flags=fcntl(fd,F_GETFL);
+    return flags>=0 && !fcntl(fd,F_SETFL,flags|O_NONBLOCK) && !fcntl(fd,F_SETFD,FD_CLOEXEC);
+}
+static int qq_event_set(int q,int fd,int filter,int on,uintptr_t tag) {
+    struct kevent e;
+#ifdef __NetBSD__
+    EV_SET(&e,fd,filter,on?EV_ADD:EV_DELETE,0,0,tag);
+#else
+    EV_SET(&e,fd,filter,on?EV_ADD:EV_DELETE,0,0,(void*)tag);
+#endif
+    int n;
+    do { n=kevent(q,&e,1,NULL,0,NULL); } while(n<0 && errno==EINTR);
+    return n>=0 || (!on && (errno==ENOENT || errno==EBADF));
+}
+#endif
+static uint64_t qq_reactor(uint64_t op,uint64_t queue,uint64_t out,uint64_t value,uint64_t arg) {
+#ifdef QQ_SIGNAL_WAKE
+#ifndef _WIN32
+    if(op==5) return (uint64_t)(int64_t)qq_signal_wait_fd();
+#else
+    if(op==5) return UINT64_MAX;
+#endif
+#endif
+#if defined(QQ_EPOLL) || defined(QQ_KQUEUE)
+    if((op==1 || op==2 || op==3) && queue>0x7fffffff) return UINT64_MAX;
+    if((op==1 || op==2) && arg>0x7fffffff) return UINT64_MAX;
+    int q=(int)queue, fd=(int)arg;
+    if((op==3 || op==4) && !out) return UINT64_MAX;
+    if(op==3 && (value==0 || value>64 || arg!=UINT64_MAX && arg>2147483647ULL)) return UINT64_MAX;
+    if(op==0) {
+#ifdef QQ_EPOLL
+        return (uint64_t)(int64_t)epoll_create1(EPOLL_CLOEXEC);
+#else
+        q=kqueue();
+        if(q<0) return UINT64_MAX;
+        if(fcntl(q,F_SETFD,FD_CLOEXEC)<0) { close(q); return UINT64_MAX; }
+        return (uint64_t)q;
+#endif
+    }
+    if(op==4) {
+#ifdef QQ_EPOLL
+        int w=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+        if(w<0) return UINT64_MAX;
+        qq_event_out(out,0,(uint64_t)w);
+        return (uint64_t)w;
+#else
+        int p[2];
+        if(pipe(p)<0) return UINT64_MAX;
+        if(!qq_event_flags(p[0]) || !qq_event_flags(p[1])) {
+            close(p[0]); close(p[1]); return UINT64_MAX;
+        }
+        qq_event_out(out,0,(uint64_t)p[1]);
+        return (uint64_t)p[0];
+#endif
+    }
+    if(op==1 || op==2) {
+#ifdef QQ_EPOLL
+        if(op==2) {
+            if(!epoll_ctl(q,EPOLL_CTL_DEL,fd,NULL) || errno==ENOENT || errno==EBADF) return 0;
+            return UINT64_MAX;
+        }
+        struct epoll_event e={0};
+        e.events=(value&1?EPOLLIN:0)|(value&2?EPOLLOUT:0);
+        e.data.u64=value&~(uint64_t)15;
+        if(!epoll_ctl(q,EPOLL_CTL_ADD,fd,&e)) return 0;
+        if(errno==EEXIST && !epoll_ctl(q,EPOLL_CTL_MOD,fd,&e)) return 0;
+#else
+        uintptr_t tag=(uintptr_t)(value&~(uint64_t)15);
+        if(qq_event_set(q,fd,EVFILT_READ,op==1 && (value&1),tag) &&
+           qq_event_set(q,fd,EVFILT_WRITE,op==1 && (value&2),tag)) return 0;
+#endif
+        return UINT64_MAX;
+    }
+    if(op==3) {
+#ifdef QQ_EPOLL
+        struct epoll_event events[64];
+        int n=epoll_wait(q,events,(int)value,fd);
+#else
+        struct kevent events[64];
+        struct timespec timeout={0};
+        if(fd>=0) { timeout.tv_sec=fd/1000; timeout.tv_nsec=(fd%1000)*1000000L; }
+        int n=kevent(q,NULL,0,events,(int)value,fd<0?NULL:&timeout);
+#endif
+        if(n<0) return errno==EINTR?UINT64_MAX-1:UINT64_MAX;
+        for(int i=0;i<n;++i) {
+#ifdef QQ_EPOLL
+            uint32_t flags=events[i].events;
+            uint64_t key=events[i].data.u64;
+            unsigned mask=(flags&EPOLLIN?1:0)|(flags&EPOLLOUT?2:0)|
+                          (flags&EPOLLERR?4:0)|(flags&EPOLLHUP?8:0);
+#else
+            struct kevent *e=&events[i];
+            uint64_t key=(uint64_t)(uintptr_t)e->udata;
+            unsigned mask=(e->filter==EVFILT_READ?1:2)|(e->flags&EV_ERROR?4:0)|(e->flags&EV_EOF?8:0);
+#endif
+            qq_event_out(out,i,key|mask);
+        }
+        return (uint64_t)n;
+    }
+#else
+    if(op==4) return UINT64_MAX-2;
+    (void)queue; (void)out; (void)value; (void)arg;
+#endif
+    return UINT64_MAX;
+}
+")

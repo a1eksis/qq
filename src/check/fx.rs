@@ -470,6 +470,7 @@ impl Builtin {
             "cond_wait" => Builtin::Rt(R::CondWait), "cond_signal" => Builtin::Rt(R::CondSignal), "cond_broadcast" => Builtin::Rt(R::CondBroadcast),
             "tcp_listen" => Builtin::Rt(R::TcpListen), "tcp_local_port" => Builtin::Rt(R::TcpLocalPort),
             "tcp_accept" => Builtin::Rt(R::TcpAccept), "tcp_connect" => Builtin::Rt(R::TcpConnect),
+            "sys_reactor" => Builtin::Rt(R::Reactor),
             "fd_set_nonblock" => Builtin::Rt(R::FdSetNonblock), "poll_fds" => Builtin::Rt(R::PollFds),
             "crc32_u8" => Builtin::Rt(R::Crc32U8), "crc32_u32" => Builtin::Rt(R::Crc32U32), "crc32_u64" => Builtin::Rt(R::Crc32U64),
             "popcnt" => Builtin::Rt(R::Popcnt), "clz" => Builtin::Rt(R::Clz), "ctz" => Builtin::Rt(R::Ctz),

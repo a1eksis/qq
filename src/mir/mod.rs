@@ -159,7 +159,7 @@ pub enum RuntimeFn {
     MutexNew, MutexFree, MutexLock, MutexUnlock,
     CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
     // Networking (TCP IPv4/host + non-blocking + poll; read/write/close reuse ReadFd/WriteFd/CloseFd).
-    TcpListen, TcpLocalPort, TcpAccept, TcpConnect, FdSetNonblock, PollFds,
+    TcpListen, TcpLocalPort, TcpAccept, TcpConnect, FdSetNonblock, PollFds, Reactor,
     // Portable filesystem & process helpers.
     PathKind, ReadDir, FsAt, Rename, RemoveDir, RealPath, GetPid,
     // Portable ISA / bit-manipulation / OS CSPRNG / raw instruction builtins.
@@ -181,7 +181,7 @@ impl RuntimeFn {
     }
 
     pub fn is_net(self) -> bool {
-        matches!(self, Self::TcpListen | Self::TcpLocalPort | Self::TcpAccept | Self::TcpConnect | Self::FdSetNonblock | Self::PollFds)
+        matches!(self, Self::TcpListen | Self::TcpLocalPort | Self::TcpAccept | Self::TcpConnect | Self::FdSetNonblock | Self::PollFds | Self::Reactor)
     }
 
     pub fn uses_threads_or_net(self) -> bool {
@@ -203,7 +203,7 @@ impl RuntimeFn {
             Self::SeekFd | Self::WriteFd | Self::ReadFd | Self::RunProc | Self::Getenv | Self::AtomicCas
             | Self::TcpListen | Self::RealPath => 3,
             Self::Stat | Self::PreadFd | Self::PwriteFd | Self::OpenFd | Self::ReadDir | Self::Rename => 4,
-            Self::TcpConnect | Self::PollFds => 5,
+            Self::TcpConnect | Self::PollFds | Self::Reactor => 5,
             Self::FsAt => 6,
         }
     }

@@ -1,5 +1,5 @@
 /// Forward monotone worklist dataflow solver for the 12-op Safety CFG IR.
-import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_capture; import scfg_drop_mut; import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_table; import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*; import scfg_proj.*; import scfg_call.*
 import safety_flags; import safety_util; import scfg_temp_receiver; import std/vec
 import owned; import owned_safety; import erased; import scfg_assign
@@ -116,6 +116,9 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
      emit_diag(out, SC_DIAG_ALIAS_MUT as byte, cfg.fn_id, place_key(cfg, op.dst), op.span, op.span, op.span)
    if op.dst==NO || op.dst>=cfg.places.len: return
    dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst); sk=place_key(cfg, op.src)
+   if op.src==NO && sm.globals.len!=0 && op.origin_expr<sm.einfo.len:
+    ei=sm.einfo[op.origin_expr]
+    if ei.rk==RK_CLOSURE && ei.r4==0: scfg_capture.bind(st,dk,op.span)
    check_assign_escape(sm, cfg, st, op, emit, out)
    p_dst=cfg.places[op.dst]
    dst_own=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_FIELD && (op.flags==SC_VIEW_STORE || _is_view_expr(sm, op.origin_expr))
@@ -214,11 +217,13 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
    sk=place_key(cfg, op.src); srk=root_key(cfg, op.src)
    dst_own=op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0 && cfg.projections[cfg.places[op.dst].projection_s].kind==SC_PROJ_FIELD
    check_self_borrow(sm, cfg, st, dk, sk, dst_own, op.span, emit, out)
+   scfg_drop_mut.apply(sm,cfg,st,sum,op,emit,out)
    is_sc_mv=op.subkind==1 && _unpack_scalar(sm, op)
    if dk!=NO:
     if key_root_kind(drk)!=SC_ROOT_TEMP:
      st.clear_moved_closed(dk)
      if dk==drk || _single_deref(cfg, op.dst): st.clear_moved_closed(drk)
+     if dk!=drk: scfg_assign.replace_owner(sm,cfg,st,op)
      st.invalidate_deps_on(dk, op.span)
      if is_sc_mv: st.clear_deps_of(dk)
      else: st.reborrow_deps(dk, sk)
@@ -228,9 +233,11 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
      if dk!=drk:
       n_d=st.deps.len
       for j..n_d { d=st.deps[j]; if d.place==sk: _=st.add_dep(drk, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
+   if dk==drk && op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_NONE: st.vacate(dk)
    if srk!=NO && srk!=drk && key_root_kind(srk)!=SC_ROOT_TEMP:
     if dk!=NO && dk==drk && key_root_kind(drk)==SC_ROOT_LOCAL && sk==srk: st.reparent_field_deps(srk, drk)
     if st.trust_depth!=0 && sk==srk && dk!=drk && key_root_kind(drk)==SC_ROOT_TEMP: carry_backing(sm,cfg,st,op,sk,dk)
+    if sk==srk: st.vacate(sk)
     st.mark_moved(sk, op.span)
     if (sk==srk && (key_root_kind(drk)==SC_ROOT_TEMP || _is_owning_expr(sm, op.origin_expr))) || (op.subkind==1 && op.dst==NO):
      st.invalidate_deps_on(sk, op.span)
@@ -247,8 +254,11 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
    if emit && st.trust_depth==0 && scfg_temp_receiver.unplanned(sm,sum,op):
     emit_diag(out, SC_DIAG_TEMP_RECEIVER as byte, cfg.fn_id, place_key(cfg,op.place), op.span, op.span, op.span)
    transfer_call(sm, cfg, st, sum, op, emit, out)
-  SC_CLOSE: transfer_close(sm, cfg, st, op, emit, out)
+  SC_CLOSE:
+   mask=scfg_drop_mut.explicit(sm,cfg,st,sum,op)
+   transfer_close(sm,cfg,st,mask,op,emit,out)
   SC_DROP:
+   scfg_drop_mut.apply(sm,cfg,st,sum,op,emit,out)
    if op.place!=NO:
     k=if op.subkind==2: place_key(cfg, op.place) else: root_key(cfg, op.place)
     if k!=NO && (op.subkind==2 || (op.subkind==0 && key_root_kind(k)!=SC_ROOT_TEMP)):
@@ -265,14 +275,18 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
        d=st.deps[i]
        if dep_lifetime(d) && key_root_only(d.target)==k && key_root_kind(d.place)!=SC_ROOT_TEMP:
         emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, k, op.span, d.origin, op.span); break
-     st.mark_closed(k, op.span)
-     st.end_lifetime(k, op.span)
+     // A slot vacant on every incoming path has no value to drop.
+     if op.subkind!=0 || !st.is_vacant(k):
+      st.mark_closed(k, op.span)
+      st.end_lifetime(k, op.span)
   SC_UNINIT:
    tk=place_key(cfg, op.place)
    if tk!=NO && op.subkind==0:
     // A new slot loses outgoing loans. Aliases still refer to its prior value.
     if op.flags!=0:
-     if op.dst!=NO: st.clear_moved_closed(tk)
+     if op.dst!=NO:
+      st.clear_moved_closed(tk)
+      st.vacate(tk)
      st.clear_deps_of(tk)
     else: st.track_uninit(tk)
    elif tk!=NO && op.subkind==SC_UNINIT_WRITE:
@@ -312,15 +326,24 @@ _mark_temp(cfg const *Scfg, blocks *Vec<uint>, base, pid, block uint):
 
 _local_temps(sm *Sema, cfg const *Scfg, base uint) Vec<uint> uses alloc:
  blocks=vec.zeros<uint>(cfg.places.len)
- use tables=vec.new<uint>()
+ use scratch=vec.new<uint>()
  last_slice=0
  for i..cfg.ops.len:
   op=cfg.ops[i]; block=op.block+1
-  // Enclosing calls can query pointer expressions through the alias checker.
+  // Alias checks read named pointer slots directly. Computed pointers
+  // may still be queried through the result of an enclosing expression.
   ptr=op.dst!=NO && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty<sm.tys.len && sm.tys[sm.einfo[op.origin_expr].ty].kind==K_PTR
+  if ptr && op.kind==SC_COPY && op.src==op.place && op.src<cfg.places.len && op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_IDENT:
+   src=cfg.places[op.src]
+   if src.projection_n==0 && (src.root_kind in SC_ROOT_LOCAL,SC_ROOT_PARAM,SC_ROOT_GLOBAL): ptr=false
   _mark_temp(cfg,&blocks,base,op.dst,if ptr: NO else: block)
   _mark_temp(cfg,&blocks,base,op.src,block)
   _mark_temp(cfg,&blocks,base,op.place,block)
+  if op.kind==SC_BORROW && cfg.blocks.len>1 && op.origin_expr<sm.ctx.exprs.len:
+   ex=sm.ctx.exprs[op.origin_expr]
+   if ex.kind==EK_ADDROF:
+    scratch.clear()
+    _mark_temp(cfg,&blocks,base,indexed_source(sm,cfg,i,ex.a,&scratch),block)
   if op.kind==SC_CALL && op.subkind==5: _mark_temp(cfg,&blocks,base,op.aux,block)
   if op.kind in SC_CALL,SC_UNINIT && op.aux<cfg.values.len:
    for j..op.target:
@@ -332,11 +355,11 @@ _local_temps(sm *Sema, cfg const *Scfg, base uint) Vec<uint> uses alloc:
    elif op.target!=0 && op.src<last_slice && op.origin_expr<sm.ctx.exprs.len:
     ex=sm.ctx.exprs[op.origin_expr]
     if ex.kind!=EK_CALL: continue
-    tables.clear()
+    scratch.clear()
     for j..op.target:
      if j>=ex.ival: break
-     scfg_table.places(sm,cfg,i,sm.ctx.cargs[ex.d+j].val,&tables)
-    for pid in tables:
+     scfg_table.places(sm,cfg,i,sm.ctx.cargs[ex.d+j].val,&scratch)
+    for pid in scratch:
      if pid>=cfg.places.len: continue
      p=cfg.places[pid]
      if p.root_kind!=SC_ROOT_TEMP || p.root<base || p.root-base>=blocks.len: continue

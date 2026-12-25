@@ -35,6 +35,7 @@ const ESCAPE: u8 = 64;
 pub(super) struct Facts {
     pub(super) const_validation: bool,
     flags: Vec<u8>,
+    cleanup: solve::drop_mut::Cleanup,
     non_owning_receivers: Vec<bool>,
     receiver_closures: super::fx::FxSet<super::FnId>,
 }
@@ -106,7 +107,7 @@ impl Facts {
             ExprRes::Closure { thunk, captures } if captures.iter().any(|c| c.2) => Some(*thunk),
             _ => None,
         }).collect();
-        Self { flags, receiver_closures, non_owning_receivers, const_validation: false }
+        Self { flags, cleanup: solve::drop_mut::Cleanup::new(c), receiver_closures, non_owning_receivers, const_validation: false }
     }
 
     fn non_owning_receiver(&self, sid: crate::types::StructId) -> bool { self.non_owning_receivers[sid.0 as usize] }
@@ -351,11 +352,14 @@ impl<'a> Walker<'a> {
         if let Some(i) = self.temp_drops.iter().rposition(|&(_, p)| p == val) { self.temp_drops.swap_remove(i); }
     }
     fn flush(&mut self, span: Span, keep: u32) {
-        for i in (self.temp_base..self.temp_drops.len()).rev() {
-            let (_, p) = self.temp_drops[i];
-            if p != keep { self.point(None, span, op(SC_DROP).sub(2).data(SC_NO, SC_NO, p).aux(SC_NO)); }
-        }
+        self.pending_drops(span, keep);
         self.temp_drops.truncate(self.temp_base);
+    }
+    fn pending_drops(&mut self, span: Span, keep: u32) {
+        for i in (self.temp_base..self.temp_drops.len()).rev() {
+            let (expr, p) = self.temp_drops[i];
+            if p != keep { self.point(None, span, op(SC_DROP).sub(2).data(SC_NO, SC_NO, p).aux(expr.0).targets(self.c.ty_of(expr).0, 0)); }
+        }
     }
 }
 

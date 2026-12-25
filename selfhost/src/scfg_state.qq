@@ -9,12 +9,12 @@ SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
 SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13; SC_DIAG_CELL_VIEW=14; SC_DIAG_TEMP_RECEIVER=15
 SC_DIAG_UNLOCKED_BORROW=37
 SC_DIAG_PLACE_MOVE=16; SC_DIAG_FIELD_MOVE=17; SC_DIAG_ERASED_INVOKE=18; SC_DIAG_ERASED_CLEANUP=19; SC_DIAG_CONST_PAYLOAD=20; SC_DIAG_ENUM_PAYLOAD=21; SC_DIAG_ITER_MOVE=22; SC_DIAG_BIND_INTERIOR=23; SC_DIAG_GLOBAL_MOVE=31; SC_DIAG_RESERVED_CALL=35; SC_DIAG_OWNED_CAPTURE=36
-SC_DIAG_CAPTURE_CLOSE=38; SC_DIAG_OWNED_CLOSE=39; SC_DIAG_CAPTURE_ELEMENT=40; SC_DIAG_CAPTURE_MOVE=41
+SC_DIAG_CAPTURE_CLOSE=38; SC_DIAG_OWNED_CLOSE=39; SC_DIAG_CAPTURE_ELEMENT=40; SC_DIAG_CAPTURE_MOVE=41; SC_DIAG_BORROW_CLEANUP=42
 struct ScfgDiag: kind byte, fn_id, place uint, primary, origin, invalidation ScfgSpan
 
 diag_code(kind byte) str:
  match kind:
-  SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE,SC_DIAG_TEMP_RECEIVER,SC_DIAG_PLACE_MOVE,SC_DIAG_FIELD_MOVE,SC_DIAG_CONST_PAYLOAD,SC_DIAG_ENUM_PAYLOAD,SC_DIAG_ITER_MOVE,SC_DIAG_BIND_INTERIOR,SC_DIAG_GLOBAL_MOVE,SC_DIAG_CAPTURE_CLOSE,SC_DIAG_OWNED_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE: "E123"
+  SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE,SC_DIAG_TEMP_RECEIVER,SC_DIAG_PLACE_MOVE,SC_DIAG_FIELD_MOVE,SC_DIAG_CONST_PAYLOAD,SC_DIAG_ENUM_PAYLOAD,SC_DIAG_ITER_MOVE,SC_DIAG_BIND_INTERIOR,SC_DIAG_GLOBAL_MOVE,SC_DIAG_CAPTURE_CLOSE,SC_DIAG_OWNED_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE,SC_DIAG_BORROW_CLEANUP: "E123"
   SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
   SC_DIAG_ALIAS_MUT,SC_DIAG_RESERVED_CALL: "E132"
   SC_DIAG_NON_SEND,SC_DIAG_CELL_VIEW: "E134"
@@ -33,6 +33,7 @@ diag_msg(kind byte) str:
   SC_DIAG_OWNED_CAPTURE: "owned closure cannot capture borrowed or arena-backed value"
   SC_DIAG_ERASED_INVOKE,SC_DIAG_ERASED_CLEANUP: erased.retention_message(kind==SC_DIAG_ERASED_CLEANUP)
   SC_DIAG_CAPTURE_MOVE: "cannot move captured owning variable out of closure"
+  SC_DIAG_BORROW_CLEANUP: "cleanup may also close borrowed owner"
   SC_DIAG_CAPTURE_CLOSE,SC_DIAG_CAPTURE_ELEMENT: "cannot close captured variable inside closure"
   SC_DIAG_OWNED_CLOSE: "cannot close a captured owner inside an owned closure"
   SC_DIAG_DBL_CLOSE: "double close of owning value"
@@ -75,23 +76,13 @@ struct ScfgPartialClose:
  path_s, path_n uint
  span ScfgSpan
 
-/// Split-slice range bound (either constant offset or local/param scalar variable key).
-struct ScfgBound: val uint, is_var bool
-
-/// Proven scalar-slice interval for a local variable `place` over `root[lo..hi]`.
-struct ScfgSplit:
- place, root uint
- lo, hi ScfgBound
-
-/// Proven disjoint pair of local slice variables `(a, b)` with `a < b`.
-struct ScfgSplitPair:
- a, b uint
-
 struct ScfgState:
  reached, saturated bool
  trust_depth, current_op uint
  moved Vec<ScfgEvent>
  closed Vec<ScfgEvent>
+ // Replacement skips cleanup only when every incoming path lacks an owner.
+ vacant Vec<uint>
  uninit_tracked Vec<uint>
  uninit_init Vec<uint>
  deps Vec<ScfgDep>
@@ -103,10 +94,10 @@ struct ScfgState:
  pc_steps Vec<uint>
 
 state_new() ScfgState uses alloc:
- ScfgState{moved=vec.new<ScfgEvent>() closed=vec.new<ScfgEvent>() uninit_tracked=vec.new<uint>() uninit_init=vec.new<uint>() deps=vec.new<ScfgDep>() inval_spans=vec.new<ScfgEvent>() splits=vec.new<ScfgSplit>() split_pairs=vec.new<ScfgSplitPair>() addressed=vec.new<uint>() partial_closed=vec.new<ScfgPartialClose>() pc_steps=vec.new<uint>()}
+ ScfgState{moved=vec.new<ScfgEvent>() closed=vec.new<ScfgEvent>() vacant=vec.new<uint>() uninit_tracked=vec.new<uint>() uninit_init=vec.new<uint>() deps=vec.new<ScfgDep>() inval_spans=vec.new<ScfgEvent>() splits=vec.new<ScfgSplit>() split_pairs=vec.new<ScfgSplitPair>() addressed=vec.new<uint>() partial_closed=vec.new<ScfgPartialClose>() pc_steps=vec.new<uint>()}
 
 ScfgState.close() uses alloc:
- moved.close(); closed.close(); uninit_tracked.close(); uninit_init.close(); deps.close(); inval_spans.close()
+ moved.close(); closed.close(); vacant.close(); uninit_tracked.close(); uninit_init.close(); deps.close(); inval_spans.close()
  splits.close(); split_pairs.close(); addressed.close(); partial_closed.close(); pc_steps.close()
 
 ScfgState.clone() ScfgState uses alloc:
@@ -115,6 +106,7 @@ ScfgState.clone() ScfgState uses alloc:
 ScfgState._copy_from(src const *ScfgState) uses alloc:
  reached=src.reached; trust_depth=src.trust_depth; saturated=src.saturated
  for i..src.moved.len { moved.push(src.moved[i]) }; for i..src.closed.len { closed.push(src.closed[i]) }
+ for k in src.vacant { vacant.push(k) }
  for i..src.uninit_tracked.len { uninit_tracked.push(src.uninit_tracked[i]) }; for i..src.uninit_init.len { uninit_init.push(src.uninit_init[i]) }
  for i..src.deps.len { deps.push(src.deps[i]) }; for i..src.inval_spans.len { inval_spans.push(src.inval_spans[i]) }
  for i..src.splits.len { splits.push(src.splits[i]) }; for i..src.split_pairs.len { split_pairs.push(src.split_pairs[i]) }
@@ -144,17 +136,40 @@ ScfgState.find_closed(key uint) uint: _find_event(&closed, key)
 ScfgState.find_inval(key uint) uint: _find_event(&inval_spans, key)
 ScfgState.mark_moved(key uint, sp ScfgSpan) uses alloc { _=_add_event(&moved, key, sp) }
 ScfgState.mark_closed(key uint, sp ScfgSpan) uses alloc { _=_add_event(&closed, key, sp) }
-ScfgState.clear_moved_closed(key uint) { _remove_event(&moved, key); _remove_event(&closed, key) }
+ScfgState.is_vacant(key uint) bool: _find_uint(&vacant,key)!=NO
+ScfgState.vacate(key uint) uses alloc { if key!=NO && !is_vacant(key): vacant.push(key) }
+ScfgState.clear_moved_closed(key uint):
+ _remove_event(&moved, key); _remove_event(&closed, key)
+ _remove_uint(&vacant,key)
 ScfgState.record_inval(key uint, sp ScfgSpan) uses alloc { if key!=NO && _find_event(&inval_spans, key)==NO: inval_spans.push(ScfgEvent{place=key span=sp}) }
 ScfgState.track_uninit(key uint) uses alloc { if key!=NO && _find_uint(&uninit_tracked, key)==NO: uninit_tracked.push(key) }
 ScfgState.is_uninit_tracked(key uint) bool: _find_uint(&uninit_tracked, key)!=NO
 ScfgState.is_uninit_ready(key uint) bool: _find_uint(&uninit_init, key)!=NO
 ScfgState.mark_uninit_write(key uint) uses alloc { if key==NO: return; track_uninit(key); if _find_uint(&uninit_init, key)==NO: uninit_init.push(key) }
-ScfgState.mark_uninit_take(key uint):
- i=0
- while i<uninit_init.len:
-  if uninit_init[i]==key { last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last) }
+ScfgState.mark_uninit_take(key uint): _remove_uint(&uninit_init,key)
+
+_remove_uint(xs *Vec<uint>, key uint):
+ i=_find_uint(xs,key)
+ if i!=NO: _=xs.swap_remove(i)
+
+_intersect(xs *Vec<uint>, ys const *Vec<uint>) bool:
+ original=xs.len; i=0
+ while i<xs.len:
+  if _find_uint(ys,xs[i])==NO: _=xs.swap_remove(i)
   else: i++
+ original!=xs.len
+
+/// Collect `source_deps(deps, key)` matching Stage 0 semantics (exact, fallback to root, or whole root).
+pkg collect_source_deps(deps const *Vec<ScfgDep>, key uint, out *Vec<ScfgDep>) uses alloc:
+ out.clear()
+ if key==NO: return
+ root=key_root_only(key); exact=false
+ if key!=root:
+  for i..deps.len { if deps[i].place==key { exact=true; break } }
+ for i..deps.len:
+  d=deps[i]
+  if d.place==key || (!exact && d.place==root) || (key==root && key_root_only(d.place)==root):
+   out.push(d)
 
 /// Clear all dependencies anchored on `place` and any strict descendant fields (`place.*`).
 ScfgState.clear_deps_of(place uint):
@@ -349,13 +364,6 @@ ScfgState.add_split_pair(a, b uint) uses alloc:
  lo=if a<b: a else: b; hi=if a<b: b else: a
  if !has_split_pair(lo, hi): split_pairs.push(ScfgSplitPair{a=lo b=hi})
 
-_bound_eq(a, b ScfgBound) bool: a.is_var==b.is_var && a.val==b.val
-_bound_le(a, b ScfgBound) bool:
- if a.is_var || b.is_var: a.is_var && b.is_var && a.val==b.val
- else: a.val<=b.val
-_sp_disjoint(a, b ScfgSplit) bool:
- a.root!=NO && a.root==b.root && (_bound_eq(a.lo, a.hi) || _bound_eq(b.lo, b.hi) || _bound_le(a.hi, b.lo) || _bound_le(b.hi, a.lo))
-
 ScfgState.set_split(place uint, sp ScfgSplit) uses alloc:
  if place==NO || sp.root==NO || is_addressed(place) || is_addressed(sp.root): return
  if (sp.lo.is_var && is_addressed(sp.lo.val)) || (sp.hi.is_var && is_addressed(sp.hi.val)): return
@@ -365,7 +373,7 @@ ScfgState.set_split(place uint, sp ScfgSplit) uses alloc:
  elif splits.len<64: splits.push(sp)
  for i..splits.len:
   other=splits[i]
-  if other.place!=place && _sp_disjoint(sp, other): add_split_pair(place, other.place)
+  if other.place!=place && split_disjoint(sp, other): add_split_pair(place, other.place)
 
 ScfgState.kill_splits_touching(key uint):
  if key==NO: return
@@ -382,17 +390,6 @@ ScfgState.kill_splits_touching(key uint):
   if p.a==rk || p.b==rk:
    last=split_pairs.len-1; split_pairs[j]=split_pairs[last]; split_pairs.truncate(last)
   else: j++
-
-_hull_split(a, b ScfgSplit) ?ScfgSplit:
- if a.root!=b.root: return none
- lo=ScfgBound{val=0 is_var=false}
- if a.lo.is_var==b.lo.is_var && a.lo.val==b.lo.val: lo=a.lo
- elif !a.lo.is_var && !b.lo.is_var: lo=ScfgBound{val=if a.lo.val<b.lo.val: a.lo.val else: b.lo.val is_var=false}
- hi=ScfgBound{val=0xffff_ffff_ffff_ffff is_var=false}
- if a.hi.is_var==b.hi.is_var && a.hi.val==b.hi.val: hi=a.hi
- elif !a.hi.is_var && !b.hi.is_var: hi=ScfgBound{val=if a.hi.val>b.hi.val: a.hi.val else: b.hi.val is_var=false}
- if !lo.is_var && lo.val==0 && !hi.is_var && hi.val==0xffff_ffff_ffff_ffff: return none
- ScfgSplit{place=a.place root=a.root lo=lo hi=hi}
 
 _pc_equal(a const *ScfgState, ai uint, b const *ScfgState, bi uint) bool:
  pa=a.partial_closed[ai]; pb=b.partial_closed[bi]
@@ -411,12 +408,8 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
  for i..other.uninit_tracked.len:
   k=other.uninit_tracked[i]
   if _find_uint(&uninit_tracked, k)==NO { uninit_tracked.push(k); chg=true }
- i=0
- while i<uninit_init.len:
-  k=uninit_init[i]
-  if _find_uint(&other.uninit_init, k)==NO:
-   last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last); chg=true
-  else: i++
+ if _intersect(&uninit_init,&other.uninit_init): chg=true
+ if _intersect(&vacant,&other.vacant): chg=true
  if _join_deps(other): chg=true
  for i..other.inval_spans.len { if _add_event(&inval_spans, other.inval_spans[i].place, other.inval_spans[i].span): chg=true }
  for i..other.addressed.len:
@@ -440,7 +433,7 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
   else:
    os=other.splits[oi]
    if os.root!=s.root || os.lo.is_var!=s.lo.is_var || os.lo.val!=s.lo.val || os.hi.is_var!=s.hi.is_var || os.hi.val!=s.hi.val:
-    if h=_hull_split(s, os) { splits[si]=h; chg=true; si++ }
+    if h=split_hull(s, os) { splits[si]=h; chg=true; si++ }
     else { last=splits.len-1; splits[si]=splits[last]; splits.truncate(last); chg=true }
    else: si++
  pi=0

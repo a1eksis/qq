@@ -36,10 +36,23 @@ pkg add_temp_drop(w *LowerWalk, eid, val uint) uses alloc:
  if val!=NO && eid<w.sm.einfo.len && is_owns_ty(w.sm,w.sm.einfo[eid].ty): w.temp_drops.push(TempDrop{eid val})
 
 pkg flush_temp_drops(w *LowerWalk, file, line, col uint, keep uint=NO) uses alloc:
+ pending_drops(w,file,line,col,keep)
+ w.temp_drops.truncate(w.temp_base)
+
+// A failed sibling skips its own result. Completed operands still need cleanup.
+pkg pending_drops(w *LowerWalk, file, line, col, keep uint) uses alloc:
  base=w.temp_base
  i=w.temp_drops.len
- while i>base { i--; p=w.temp_drops[i].place; if p!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
- w.temp_drops.truncate(base)
+ while i>base:
+  i--; d=w.temp_drops[i]
+  if d.place!=keep: record_op(w,SC_DROP,2,NO,file,line,col,0,NO,NO,d.place,d.expr,w.sm.einfo[d.expr].ty,0,0)
+
+pkg discard_field(w *LowerWalk, sid, base, ty, index, eid uint) uses alloc:
+ if ty==NO || index>=w.sm.structs[ty].f_n: return
+ ft=w.sm.sfields[w.sm.structs[ty].f_s+index].ty
+ if is_owns_ty(w.sm,ft):
+  p=proj_place(w,base,SC_PROJ_FIELD,index,eid)
+  stmt_op(w,SC_DROP,2,sid,NO,NO,p,eid,ft,0,0)
 
 pkg callback_field(sm *Sema, id uint) bool:
  id<sm.einfo.len && sm.einfo[id].rk==RK_METHOD && owned.is_invoke(sm,sm.einfo[id].r1)
@@ -345,5 +358,5 @@ pkg drop_locals(w *LowerWalk, mark uint, origin, file, line, col, skip_p uint, p
   if skip_p!=NO && skip_p<w.cfg.places.len && v.place<w.cfg.places.len:
    sp=w.cfg.places[skip_p]; vp=w.cfg.places[v.place]
    if sp.root_kind==vp.root_kind && sp.root==vp.root: continue
-  if is_owns_ty(w.sm,v.ty): record_op(w,SC_DROP,0,origin,file,line,col,0,NO,NO,v.place,v.stmt,0,0,if v.managed: 1 else: 0)
+  if is_owns_ty(w.sm,v.ty): record_op(w,SC_DROP,0,origin,file,line,col,0,NO,NO,v.place,v.stmt,v.ty,0,if v.managed: 1 else: 0)
  if pop: w.locals.truncate(mark)

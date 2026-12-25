@@ -188,6 +188,14 @@ impl<'a> Walker<'a> {
         self.bindings.truncate(mark.bindings);
     }
 
+    // Completed operands are live before a fallible sibling, including a
+    // temporary call receiver. The failed operand never produced an owner.
+    pub(super) fn failed_operand(&mut self, block: u32, id: ExprId, failed: u32) {
+        self.block = block;
+        self.pending_drops(self.span(id), failed);
+        self.cleanup(Mark::default(), Some(id), self.span(id), SC_NO, true);
+    }
+
     // Early exits emit cleanup for this edge. Sibling paths still see the lexical scope.
     pub(in crate::check::scfg) fn cleanup(&mut self, mark: Mark, origin: Option<ExprId>, span: Span, skip: u32, restore: bool) {
         let mut saved = Vec::new();
@@ -205,7 +213,7 @@ impl<'a> Walker<'a> {
             let moved = self.cfg.places.get(skip as usize).zip(self.cfg.places.get(v.place as usize))
                 .is_some_and(|(a, b)| a.root_kind == b.root_kind && a.root == b.root);
             if !moved && self.facts.owns(v.ty) {
-                self.point(origin, span, op(SC_DROP).data(SC_NO, SC_NO, v.place).aux(v.stmt.0).flag(v.managed));
+                self.point(origin, span, op(SC_DROP).data(SC_NO, SC_NO, v.place).aux(v.stmt.0).targets(v.ty.0, 0).flag(v.managed));
             }
         }
     }
@@ -341,7 +349,14 @@ impl<'a> Walker<'a> {
         };
         let base = if owning { self.source_place(value, keep) } else { keep };
         for (i, name) in names.iter().enumerate() {
-            if name == "_" || !shadow && name == "self" && self.receiver_binding() { continue; }
+            if name == "_" {
+                if let Some(ft) = fields.and_then(|fs| fs.get(i)).map(|f| f.ty) && self.facts.owns(ft) {
+                    let place = self.project(base, SC_PROJ_FIELD, i as u32, value);
+                    self.stmt_op(id, op(SC_DROP).sub(2).data(SC_NO, SC_NO, place).aux(value.0).targets(ft.0, 0));
+                }
+                continue;
+            }
+            if !shadow && name == "self" && self.receiver_binding() { continue; }
             let before = self.bindings.len();
             let p = if shadow { self.bind(name) } else { self.local(name) };
             let fresh = self.bindings.len() != before;

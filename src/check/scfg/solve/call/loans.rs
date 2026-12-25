@@ -1,7 +1,7 @@
 //! Loans live during argument evaluation and across loop back edges.
 use super::*;
 
-// A closure's hidden arguments are absent from the syntactic alias check.
+// A sibling can mutate a hidden closure argument or a global borrowed earlier in the call.
 // The invalidating operation must follow this argument's evaluation in this call.
 fn sibling(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, pid: u32, row: &Diag) -> bool {
     let key = place_key(cfg, pid);
@@ -14,7 +14,7 @@ fn sibling(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, pid: u32, row: &Diag
     let Some(step) = ops.get(index) else { return false };
     if step.kind != SC_CALL || step.span != row.invalidation { return false; }
     let Some((Expr::Call { callee, .. }, _)) = c.program.arena.exprs.get(step.origin_expr as usize) else { return false };
-    if !matches!(c.types.get(c.ty_of(*callee)), Ty::Closure { .. }) { return false; }
+    if root_kind(d.target) != SC_ROOT_GLOBAL && !matches!(c.types.get(c.ty_of(*callee)), Ty::Closure { .. }) { return false; }
     ops.iter().rposition(|o| o.dst == op.src || o.dst == pid)
         .is_some_and(|i| i < index && ops[i].dst == pid)
 }

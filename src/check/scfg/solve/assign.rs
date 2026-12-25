@@ -154,6 +154,21 @@ pub(super) fn local_address(deps: &[Dep], key: u64) -> Option<u64> {
         && root_only(d.target) != root_only(key) && edges.next().is_none()).then_some(d.target)
 }
 
+// An address such as &(*p).field refers to the selected field, even if p points at a local pointer slot.
+pub(super) fn borrow_field(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, dst: u64) -> bool {
+    let Some(p) = cfg.places.get(op.place as usize) else { return false };
+    if p.projection_len < 2 || cfg.projections[(p.projection_start + p.projection_len - 1) as usize].kind != SC_PROJ_FIELD { return false; }
+    let Some((keys, first, _)) = selection(c, cfg, &st.deps, op.place, false, false) else { return false };
+    let (loaded, targets) = keys.split_at(first);
+    if loaded.is_empty() || st.deps.iter().any(|d| !d.physical() && loaded.contains(&d.place)) { return false; }
+    st.clear_deps(dst);
+    for &target in targets {
+        let _ = add_dep(st, Dep { place: dst, target, origin: op.span, kind: op.flags,
+            address: true, conditional: targets.len() > 1, ..Dep::default() });
+    }
+    true
+}
+
 // A projected argument can read or return the descriptor, without treating
 // the descriptor's backing as a second destination on the next store.
 pub(super) fn view_slot(c: &Checked, st: &State, key: u64, arg: ExprId) -> Option<u64> {
@@ -187,12 +202,36 @@ pub(super) fn local_store(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32) -> bo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_self(st: &State, cfg: &Scfg, dst: u64, src: u64, owner: bool, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
+    if !emit_it || !owner || dst == u64::MAX || src == u64::MAX || st.trust != 0 || root_kind(dst) == SC_ROOT_TEMP { return; }
+    let dr = root_only(dst);
+    for d in &st.deps {
+        if d.place != src || !d.physical() { continue; }
+        if overlap(d.target, dst) { emit(out, diag(DIAG_SELF_BORROW, cfg, dr, span, d.origin, span)); return; }
+        if st.deps.iter().any(|a| a.place == dst && a.physical() && matches!(a.kind, 1 | 2) && overlap(a.target, d.target)) { emit(out, diag(DIAG_SELF_ALIAS, cfg, dr, span, d.origin, span)); return; }
+    }
+}
+// A definite replacement through an alias reopens the selected field as well.
+pub(super) fn replace_owner(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp) {
+    let Some((keys, first, true)) = selection(c, cfg, &st.deps, op.dst, false, false) else { return };
+    if first == 0 || keys.len() != first + 1 { return; }
+    let target = keys[first];
+    if target == place_key(cfg, op.dst) { return; }
+    st.clear_moved_closed(target);
+    st.inval_except(target, keys[first - 1], op.span, false);
+    st.reborrow(target, place_key(cfg, op.src));
+    st.kill_splits(target);
+}
+
 // A load consumes the current pointer slots. Only the last set of keys is writable.
-fn scalar_selection(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32) -> Option<(Vec<u64>, usize, bool)> {
+pub(super) fn selection(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32, closing: bool, indirect: bool) -> Option<(Vec<u64>, usize, bool)> {
     let p = cfg.places.get(dst as usize)?;
     let mut keys = vec![root_key(cfg, dst)];
     let (mut first, mut definite) = (0, true);
-    for pr in &cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize] {
+    let projections = &cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize];
+    let load = ScfgProjection { kind: SC_PROJ_DEREF, value: 0, origin_expr: SC_NO };
+    for pr in projections.iter().chain(indirect.then_some(&load)) {
         if !matches!(pr.kind, SC_PROJ_DEREF | SC_PROJ_FIELD) { return None; }
         let with = matches!(c.expr_res.get(&ExprId(pr.origin_expr)), Some(ExprRes::WithField(..)));
         let pointer = matches!(c.program.arena.exprs.get(pr.origin_expr as usize),
@@ -203,8 +242,9 @@ fn scalar_selection(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32) -> Option<(
                 let key = keys[j];
                 let (mut count, mut conditional) = (0, false);
                 for d in deps.iter().filter(|d| d.place == key && d.physical()) {
-                    if (!d.address && (!with || d.kind == 1)) || d.storage.is_some() || d.kind > 2
-                        || d.generation != 0 || d.target & (1 << 52) != 0 { return None; }
+                    // Closing a returned pointer needs its possible owners. Only a store needs proof of an exact address.
+                    if d.storage.is_some() || d.kind > 2 || d.target & (1 << 52) != 0 { return None; }
+                    if !closing && (d.generation != 0 || !d.address && (!with || d.kind == 1)) { return None; }
                     count += 1;
                     conditional |= d.conditional;
                     if !keys[end..].contains(&d.target) { keys.push(d.target); }
@@ -232,7 +272,7 @@ fn scalar_selection(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32) -> Option<(
 // The pointer slots loaded to reach it remain usable through the write.
 pub(super) fn scalar_fields(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp) -> bool {
     if !st.deps.iter().any(|d| d.kind != 3 && field_tag(d.target) != 0) { return false; }
-    let Some((keys, first, definite)) = scalar_selection(c, cfg, &st.deps, op.dst) else { return false };
+    let Some((keys, first, definite)) = selection(c, cfg, &st.deps, op.dst, false, false) else { return false };
     let (loaded, targets) = keys.split_at(first);
     if targets.iter().any(|&key| field_tag(key) == 0) { return false; }
     if !targets.iter().any(|&key| st.deps.iter().any(|d| d.kind != 3 && field_tag(d.target) != 0

@@ -2,6 +2,7 @@
 mod inputs;
 pub(crate) use inputs::Inputs;
 mod solve_run;
+pub(super) mod drop_mut;
 mod captured_close;
 use captured_close::{DIAG_CAPTURE_CLOSE, DIAG_OWNED_CLOSE, DIAG_CAPTURE_ELEMENT, DIAG_CAPTURE_MOVE};
 mod helpers;
@@ -59,6 +60,8 @@ struct State {
     current_op: u32,
     moved: Vec<Event>,
     closed: Vec<Event>,
+    // Replacement skips cleanup only when every incoming path lacks an owner.
+    vacant: Vec<u64>,
     uninit_tracked: Vec<u64>,
     uninit_init: Vec<u64>,
     deps: Vec<Dep>,
@@ -93,6 +96,7 @@ pub(crate) const DIAG_GLOBAL_MOVE: u8 = 31;
 pub(crate) const DIAG_RESERVED_CALL: u8 = 35;
 pub(crate) const DIAG_OWNED_CAPTURE: u8 = 36;
 pub(crate) const DIAG_UNLOCKED_BORROW: u8 = 37;
+pub(crate) const DIAG_BORROW_CLEANUP: u8 = 42;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Diag {
     pub kind: u8,
@@ -132,7 +136,7 @@ impl State {
     fn source_deps(&self, key: u64) -> impl Iterator<Item = &Dep> {
         source_deps(&self.deps, key)
     }
-    fn clear_moved_closed(&mut self, key: u64) { swap_retain(&mut self.moved, |e| e.key != key); swap_retain(&mut self.closed, |e| e.key != key); }
+    fn clear_moved_closed(&mut self, key: u64) { swap_retain(&mut self.vacant, |k| *k != key); swap_retain(&mut self.moved, |e| e.key != key); swap_retain(&mut self.closed, |e| e.key != key); }
     fn inval(&mut self, target: u64, span: ScfgSpan, arena: bool) {
         self.inval_except(target, u64::MAX, span, arena);
     }
@@ -255,17 +259,7 @@ fn check_loans(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, out: &mut Vec<D
             emit(out, diag(DIAG_VIEW_MOVED, cfg, d.place, span, d.origin, moved));
             return;
         }
-        if d.generation != 0 { let inv = invalidation_span(cfg, st, *d, span); emit(out, diag(DIAG_VIEW_MUT, cfg, d.place, span, d.origin, inv)); return; }
-    }
-}
-#[allow(clippy::too_many_arguments)]
-fn check_self(st: &State, cfg: &Scfg, dst: u64, src: u64, owner: bool, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
-    if !emit_it || !owner || dst == u64::MAX || src == u64::MAX || st.trust != 0 || root_kind(dst) == SC_ROOT_TEMP { return; }
-    let dr = root_only(dst);
-    for d in &st.deps {
-        if d.place != src || !d.physical() { continue; }
-        if overlap(d.target, dst) { emit(out, diag(DIAG_SELF_BORROW, cfg, dr, span, d.origin, span)); return; }
-        if st.deps.iter().any(|a| a.place == dst && a.physical() && matches!(a.kind, 1 | 2) && overlap(a.target, d.target)) { emit(out, diag(DIAG_SELF_ALIAS, cfg, dr, span, d.origin, span)); return; }
+        if d.generation != 0 { let inv = invalidation_span(cfg, st, *d, span); emit(out, drop_mut::view(cfg, *d, span, inv)); return; }
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -298,11 +292,14 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             }
             if op.dst == SC_NO { return; }
             let dk = place_key(cfg, op.dst); let drk = root_key(cfg, op.dst); let sk = place_key(cfg, op.src);
+            if op.src == SC_NO && !c.globals.is_empty()
+                && let Some(ExprRes::Closure { captures, .. }) = c.expr_res.get(&ExprId(op.origin_expr))
+                && captures.is_empty() { capture::bind(st, dk, op.span); }
             assign::check_assign_escape(c, cfg, st, facts, op, emit_it, out);
             let dst_owner = cfg.places.get(op.dst as usize).is_some_and(|p| {
                 p.projection_len > 0 && cfg.projections.get(p.projection_start as usize).is_some_and(|p| p.kind == SC_PROJ_FIELD)
             }) && (op.flags == SC_VIEW_STORE || is_view_expr(c, op.origin_expr));
-            check_self(st, cfg, dk, sk, dst_owner, op.span, emit_it, out);
+            assign::check_self(st, cfg, dk, sk, dst_owner, op.span, emit_it, out);
             if dk == u64::MAX { return; }
             let projected = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0);
             if root_kind(drk) != SC_ROOT_TEMP || projected {
@@ -386,12 +383,14 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             let dst_owner = cfg.places.get(op.dst as usize).is_some_and(|p| {
                 p.projection_len > 0 && cfg.projections.get(p.projection_start as usize).is_some_and(|p| p.kind == SC_PROJ_FIELD)
             });
-            check_self(st, cfg, dk, sk, dst_owner, op.span, emit_it, out);
+            assign::check_self(st, cfg, dk, sk, dst_owner, op.span, emit_it, out);
+            drop_mut::apply(c, cfg, st, sum, facts, op, emit_it.then_some(out));
             let scalar_move = op.subkind == 1 && unpack_ty(c, op).is_some_and(|t| !is_view_ty(c, t) && !facts.owns(t));
             if dk != u64::MAX {
                 if root_kind(drk) != SC_ROOT_TEMP {
                     st.clear_moved_closed(dk);
                     if dk == drk || single_deref(cfg, op.dst) { st.clear_moved_closed(drk); }
+                    if dk != drk { assign::replace_owner(c, cfg, st, op); }
                     // Replacement expires old contents before installing carried fields.
                     st.inval(dk, op.span, false);
                     if scalar_move { st.clear_deps(dk); } else { st.reborrow(dk, sk); }
@@ -404,11 +403,14 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     }
                 }
             }
+            if dk == drk && op.origin_expr != SC_NO
+                && matches!(c.program.arena.get_expr(ExprId(op.origin_expr)).0, Expr::None) { st.vacate(dk); }
             if srk != u64::MAX && srk != drk && root_kind(srk) != SC_ROOT_TEMP {
                 if dk != u64::MAX && dk == drk && root_kind(drk) == SC_ROOT_LOCAL && sk == srk { st.reparent(srk, drk); }
                 if st.trust != 0 && sk == srk && dk != drk && root_kind(drk) == SC_ROOT_TEMP {
                     projection::carry_backing(c, cfg, st, op, sk, dk);
                 }
+                if sk == srk { st.vacate(sk); }
                 let _ = add_event(&mut st.moved, sk, op.span);
                 if (sk == srk && (root_kind(drk) == SC_ROOT_TEMP || (op.origin_expr != SC_NO && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|t| facts.owns(*t)))))
                     || (op.subkind == 1 && op.dst == SC_NO) {
@@ -430,14 +432,20 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             }
             transfer_call(c, cfg, st, facts, sum, op, emit_it, out);
         }
-        SC_CLOSE => projection::close(c, cfg, st, facts, op, emit_it, out),
-        SC_DROP => projection::drop_value(cfg, st, op, emit_it, out),
+        SC_CLOSE => {
+            let mask = drop_mut::explicit(c, cfg, st, sum, op);
+            projection::close(c, cfg, st, facts, mask, op, emit_it, out);
+        }
+        SC_DROP => {
+            drop_mut::apply(c, cfg, st, sum, facts, op, emit_it.then_some(out));
+            projection::drop_value(cfg, st, op, emit_it, out);
+        }
         SC_UNINIT => {
             let key = place_key(cfg, op.place);
             if key != u64::MAX && op.subkind == 0 {
                 // A new slot loses outgoing loans. Aliases still refer to its prior value.
                 if op.flags != 0 {
-                    if op.dst != SC_NO { st.clear_moved_closed(key); }
+                    if op.dst != SC_NO { st.clear_moved_closed(key); st.vacate(key); }
                     st.clear_deps(key);
                 }
                 else if !has(&st.uninit_tracked, key) { st.uninit_tracked.push(key); }

@@ -14,12 +14,56 @@ pkg binding(cfg const *Scfg, id, index uint) ScfgBinding:
   return ScfgBinding{origin_expr=NO}
  if start==0 || start-1+index>=cfg.ops.len: return ScfgBinding{origin_expr=NO}
  op=cfg.ops[start-1+index]
+ if op.kind==SC_ASSIGN && index==0: return ScfgBinding{origin_expr=op.origin_expr span=op.span key=NO}
  if op.kind!=SC_BORROW || op.subkind!=3 || op.aux!=index: return ScfgBinding{origin_expr=NO}
  ScfgBinding{origin_expr=op.origin_expr span=op.span key=place_key(cfg,op.place)}
 
 pkg bind(st *ScfgState, place uint, origin ScfgSpan) uses alloc:
  if st.current_op==0: return
  _=st.add_dep(place,(_CLOSURE<<56) | st.current_op,0,origin,0,4)
+
+// An empty environment can still write globals. Missing identities remain open.
+_globals(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, active uint) uint uses alloc:
+ use pending=vec.new<uint>(); pending.push(active)
+ mask=0; i=0
+ while i<pending.len:
+  key=pending[i]; i++; found=false
+  for d in st.deps:
+   if d.place!=key || !marker(d): continue
+   first=binding(cfg,d.target,0)
+   if first.origin_expr>=sm.einfo.len: return ~0
+   ei=sm.einfo[first.origin_expr]
+   if ei.rk!=RK_CLOSURE || ei.r1>=sum.fns.len: return ~0
+   found=true; cs=sum.fns[ei.r1]; mask|=cs.glob_mut
+   if mask==~0: return mask
+   base=sm.fns[ei.r1].par_n+1
+   for j..ei.r4:
+    if !slot_facts(sum,cs,base+j).invoke_p: continue
+    cap=binding(cfg,d.target,j)
+    if cap.origin_expr!=first.origin_expr: return ~0
+    seen=false
+    for p in pending { if p==cap.key { seen=true; break } }
+    if !seen: pending.push(cap.key)
+  if !found: return ~0
+ mask
+
+pkg specialize(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, op ScfgOp, cs *ScfgFnSum) uses alloc:
+ if sm.globals.len==0 || (cs.glob_mut==0 && cs.invoke_p==0) || op.origin_expr>=sm.ctx.exprs.len: return
+ ex=sm.ctx.exprs[op.origin_expr]
+ if ex.kind!=EK_CALL || ex.a>=sm.einfo.len: return
+ ty=sm.einfo[ex.a].ty
+ if ty<sm.tys.len && sm.tys[ty].kind==K_CLOSURE: cs.glob_mut=_globals(sm,cfg,st,sum,place_key(cfg,op.src))
+ if cs.invoke_p==0 || cs.glob_mut==~0: return
+ for i..op.target:
+  if i>=ex.ival: break
+  pi=safety_util.arg_to_param(sm,op.origin_expr,i)
+  if !slot_facts(sum,*cs,pi+1).invoke_p: continue
+  ae=sm.ctx.cargs[ex.d+i].val
+  if ae>=sm.einfo.len: continue
+  at=sm.einfo[ae].ty
+  if at>=sm.tys.len || sm.tys[at].kind!=K_CLOSURE: continue
+  if op.aux+i>=cfg.values.len { cs.glob_mut=~0; return }
+  cs.glob_mut|=_globals(sm,cfg,st,sum,place_key(cfg,cfg.values[op.aux+i]))
 
 _project(key, path uint) uint:
  if path==NO: return key

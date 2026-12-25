@@ -1,6 +1,6 @@
 /// Read checks, slot propagation, return/escape checks, and temp-copy provenance for Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_alias.*
-import scfg_assign.*; import safety_flags; import safety_util; import std/vec
+import scfg_drop_mut; import scfg_assign.*; import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -16,18 +16,6 @@ pkg has_any_place_dep(st const *ScfgState, pk uint) bool:
   p=st.deps[i].place
   if p==pk || (is_whole && key_root_only(p)==ro): return true
  false
-
-/// Collect `source_deps(deps, key)` matching Stage 0 semantics (exact, fallback to root, or whole root).
-pkg collect_source_deps(deps const *Vec<ScfgDep>, key uint, out *Vec<ScfgDep>) uses alloc:
- out.clear()
- if key==NO: return
- root=key_root_only(key); exact=false
- if key!=root:
-  for i..deps.len { if deps[i].place==key { exact=true; break } }
- for i..deps.len:
-  d=deps[i]
-  if d.place==key || (!exact && d.place==root) || (key==root && key_root_only(d.place)==root):
-   out.push(d)
 
 _invalidation_span(cfg const *Scfg, st const *ScfgState, d ScfgDep, fallback ScfgSpan) ScfgSpan:
  if d.gen>=2 && d.gen-2<cfg.ops.len: return cfg.ops[d.gen-2].span
@@ -114,7 +102,7 @@ pkg check_loans(cfg const *Scfg, st const *ScfgState, k uint, sp ScfgSpan, out *
     emit_diag(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, moved); return
   if d.gen!=0:
    inv_sp=_invalidation_span(cfg, st, d, sp)
-   emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
+   scfg_drop_mut.view(cfg,d,sp,inv_sp,out); return
 
 /// A store through a slice also changes the backing table and other handles to it.
 pkg table_targets(old const *Vec<ScfgDep>, key uint, through_slice bool, tables *Vec<uint>) uses alloc:
@@ -176,7 +164,7 @@ pkg check_descendant_read(cfg const *Scfg, st const *ScfgState, key uint, sp Scf
   d=sdeps[i]
   if d.gen!=0 && d.place!=key && key_root_only(d.place)==key && !_return_drop(cfg,st,d):
    inv_sp=_invalidation_span(cfg, st, d, sp)
-   emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp); return
+   scfg_drop_mut.view(cfg,d,sp,inv_sp,out); return
 
 _escapes(d ScfgDep, source uint) bool:
  dep_lifetime(d) && key_is_local_or_temp(d.target) && !((d.flags & SC_FLAG_CARRIED)!=0 && key_root_only(d.target)==source)
@@ -379,6 +367,8 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
     if backing && incoming && _retained_target(sm,cfg,oex.a,op.origin_expr,d.target):
      d.place=dk; d.origin=op.span; tmp.push(d)
     elif fk!=dk && !(take && fk==pk0):
+     // Stale backing loans with an uncertain path already overlap the whole owner.
+     if d.gen!=0 && (d.flags & 1)==0 && (fk & (1<<52))!=0: fk=key_root_only(fk) | (1<<52)
      tmp.push(ScfgDep{place=dk target=fk gen=d.gen origin=op.span kind=0 flags=d.flags & 2})
    elif d.target!=dk:
     tmp.push(ScfgDep{place=dk target=d.target gen=d.gen origin=op.span kind=d.kind flags=d.flags storage_place=d.storage_place storage_tail=d.storage_tail})

@@ -15,8 +15,47 @@ else:
     from safety_cfg_cutover import ROOT, check_expectation, invoke, signature
 
 
+def cleanup_loans(shared):
+    for name in ("discard_global_drop", "temporary_global_drop", "replacement_global_drop",
+                 "field_global_drop", "unpack_global_drop", "scalar_projection",
+                 "pending_global_drop", "index_exit_drop", "parameter_drop",
+                 "borrowed_receiver_cleanup", "borrowed_index_cleanup"):
+        yield shared["owned_fn_" + name]
+
+    prefix = """mut g=0
+mut h=0
+struct M: x uint
+M.close() uses state: g+=1
+call(f Fn() uses state) uses state: f()
+forward(f Fn() uses state) uses state: call(f)
+change() uses state: _=M{1}.x
+"""
+    for name, before, action, expected in (
+        ("empty_slot", "m M", "m=M{2}", "pass"),
+        ("live_slot", "m=M{1}", "m=M{2}", "err:E130"),
+        ("self_move", "m=M{1}", "m=m", "pass"),
+        ("closed_slot", "m=M{1}; m.close()", "m=M{2}", "pass"),
+        ("moved_slot", "m=M{1}; x=m", "m=M{2}", "pass"),
+        ("maybe_closed", "m=M{1}; if b: m.close()", "m=M{2}", "err:E130"),
+        ("maybe_moved", "m=M{1}; if b: x=m", "m=M{2}", "err:E130"),
+        ("callee_temp", "", "change()", "err:E130"),
+        ("renewed", "", "change(); p=&g", "pass"),
+        ("other_global", "", "forward(|| { h+=1 })", "pass"),
+        ("same_global", "", "forward(|| { g+=1 })", "err:E130"),
+        ("reader", "", "forward(|| { _=g })", "pass"),
+    ):
+        body = "".join(" " + line + "\n" for line in (before, "p=&g", action, "_=*p") if line)
+        yield Case("cleanup_" + name, "temporal", "check", expected, prefix + "run(b bool) uses state:\n" + body)
+
+    base = shared["owned_fn_borrowed_receiver_cleanup"].code
+    yield Case("cleanup_read", "temporal", "check", "pass", base.replace("p.close()", "_=p.n"))
+    inline = base.replace("p *Owner", "p *Owner, other Owner").replace("p=&o", "p=&o, other=Owner{2}")
+    yield Case("cleanup_inline", "temporal", "check", "pass", inline.replace("p.close()", "other.close()"))
+
+
 def fixtures():
     shared = {c.name: c for c in build_cases()}
+    yield from cleanup_loans(shared)
     for name in ("closure_helper_effects", "closure_cleanup_effects", "owned_fn_invoke_inferred_cleanup",
                  "f035_fn_to_closure_drop_eff_e105", "compose_late_global", "m3b_no_effect",
                  "m3b_missing_effect", "m3b_missing_param_effect", "transfer_optional_read",
@@ -114,7 +153,9 @@ def compare(binary, case, source):
     rows, marker, status = invoke(binary, case, source, ROOT, ROOT, case.check_flags, 30, True)
     check_expectation(case, rows, status)
     expected, actual = signature(ordinary, source.parent), signature(rows, source.parent)
-    if marker["frontend_ok"] != data["ok"] or actual != expected:
+    # Ownership errors are emitted by the solver after a successful frontend.
+    frontend_ok = data["ok"] or case.expected in ("err:E123", "err:E130")
+    if marker["frontend_ok"] != frontend_ok or actual != expected:
         raise AssertionError((case.name, binary, expected - actual, actual - expected))
     # Stage 0 emits a source edit and Selfhost a symbolic fix. Each must match its ordinary report.
     for row in rows:

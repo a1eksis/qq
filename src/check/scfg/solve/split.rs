@@ -33,6 +33,12 @@ impl State {
         swap_retain(&mut self.splits, |s| s.place != rk && s.root != rk && !(s.lo.variable && s.lo.val == rk) && !(s.hi.variable && s.hi.val == rk));
         swap_retain(&mut self.split_pairs, |&(a, b)| a != rk && b != rk);
     }
+    pub(super) fn kill_global_splits(&mut self, mask: u64) {
+        let hit = |k| drop_mut::matches(mask, k);
+        swap_retain(&mut self.splits, |s| !hit(s.place) && !hit(s.root)
+            && !(s.lo.variable && hit(s.lo.val)) && !(s.hi.variable && hit(s.hi.val)));
+        swap_retain(&mut self.split_pairs, |&(a, b)| !hit(a) && !hit(b));
+    }
     fn addressed_split(&self, s: Split) -> bool {
         self.is_addressed(s.place) || self.is_addressed(s.root) || (s.lo.variable && self.is_addressed(s.lo.val)) || (s.hi.variable && self.is_addressed(s.hi.val))
     }

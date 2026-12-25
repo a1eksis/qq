@@ -14,18 +14,47 @@ pub(super) fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expressio
     if !expression.is_some_and(|id| has_ptr_base(c, id.0)) { return keys; }
     let mut index = 0;
     while index < keys.len() {
-        let key = keys[index]; let root = root_only(key);
-        let exact = key != root && st.deps.iter().any(|d| d.place == key);
-        for d in &st.deps {
-            if !d.physical() || (d.place != key && (exact || root_only(d.place) != root)) { continue; }
-            let target = if d.place == key { d.target } else {
-                copy_dep_place(key, d.target, root).unwrap_or(d.target | (1 << 52))
-            };
-            if !keys.contains(&target) { keys.push(target); }
-        }
+        let key = keys[index];
         index += 1;
+        let base = slot_base(&st.deps, key);
+        for &d in &st.deps {
+            if let Some(target) = slot_target(key, d, base) && !keys.contains(&target) {
+                keys.push(target);
+            }
+        }
     }
     keys
+}
+
+// A projected receiver may start at a pointer field. Use the closest
+// selector and project only the suffix below it.
+pub(super) fn slot_base(deps: &[Dep], key: u64) -> Option<u64> {
+    let root = root_only(key);
+    if key == root || key & (1 << 52) != 0 { return None; }
+    let mut base = None;
+    for &d in deps {
+        if d.place == key { return Some(key); }
+        if d.place == root || d.place & (1 << 52) != 0 || !d.physical() { continue; }
+        if field_tag(d.place) < field_tag(key) && overlap(key, d.place) && Some(d.place) > base {
+            base = Some(d.place);
+        }
+    }
+    base
+}
+
+pub(super) fn slot_target(key: u64, d: Dep, base: Option<u64>) -> Option<u64> {
+    if !d.physical() { return None; }
+    if d.place == key { return Some(d.target); }
+    let root = root_only(key);
+    if base.is_some_and(|k| d.place != k) || root_only(d.place) != root { return None; }
+    if key == root { return Some(d.target); }
+    if key & (1 << 52) == 0 && (d.place == root || Some(d.place) == base) && (d.address || d.generation == 0)
+        && let Some(target) = copy_dep_place(key, d.target, d.place)
+        && target & (1 << 52) == 0 {
+        return Some(target);
+    }
+    // Collapse ambiguous paths to one wildcard per owner across cycles.
+    Some(root_only(d.target) | (1 << 52))
 }
 
 pub(super) fn has_ptr_base(c: &Checked, mut eid: u32) -> bool {

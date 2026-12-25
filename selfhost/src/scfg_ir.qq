@@ -18,6 +18,36 @@ SC_UNINIT_WRITE=5; SC_UNINIT_TAKE=6
 SC_ROOT_LOCAL=1; SC_ROOT_PARAM=2; SC_ROOT_GLOBAL=3; SC_ROOT_TEMP=4; SC_ROOT_CONST=5; SC_CAPTURE_BASE=100000
 SC_PROJ_FIELD=1; SC_PROJ_INDEX=2; SC_PROJ_DEREF=3
 
+/// Split-slice range bound (either constant offset or local/param scalar variable key).
+struct ScfgBound: val uint, is_var bool
+
+/// Proven scalar-slice interval for a local variable `place` over `root[lo..hi]`.
+struct ScfgSplit:
+ place, root uint
+ lo, hi ScfgBound
+
+/// Proven disjoint pair of local slice variables `(a, b)` with `a < b`.
+struct ScfgSplitPair:
+ a, b uint
+
+_bound_eq(a, b ScfgBound) bool: a.is_var==b.is_var && a.val==b.val
+_bound_le(a, b ScfgBound) bool:
+ if a.is_var || b.is_var: a.is_var && b.is_var && a.val==b.val
+ else: a.val<=b.val
+pkg split_disjoint(a, b ScfgSplit) bool:
+ a.root!=NO && a.root==b.root && (_bound_eq(a.lo, a.hi) || _bound_eq(b.lo, b.hi) || _bound_le(a.hi, b.lo) || _bound_le(b.hi, a.lo))
+
+pkg split_hull(a, b ScfgSplit) ?ScfgSplit:
+ if a.root!=b.root: return none
+ lo=ScfgBound{val=0 is_var=false}
+ if _bound_eq(a.lo,b.lo): lo=a.lo
+ elif !a.lo.is_var && !b.lo.is_var: lo=ScfgBound{val=if a.lo.val<b.lo.val: a.lo.val else: b.lo.val is_var=false}
+ hi=ScfgBound{val=0xffff_ffff_ffff_ffff is_var=false}
+ if _bound_eq(a.hi,b.hi): hi=a.hi
+ elif !a.hi.is_var && !b.hi.is_var: hi=ScfgBound{val=if a.hi.val>b.hi.val: a.hi.val else: b.hi.val is_var=false}
+ if !lo.is_var && lo.val==0 && !hi.is_var && hi.val==0xffff_ffff_ffff_ffff: return none
+ ScfgSplit{place=a.place root=a.root lo=lo hi=hi}
+
 /// `end` is a byte offset when `has_end` is set. The AST currently omits it
 /// for most expressions, so the lowerer preserves the known start and flag.
 struct ScfgSpan: file, line, col, start, end uint, has_end bool

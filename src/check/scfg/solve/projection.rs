@@ -2,8 +2,9 @@
 use super::*;
 #[path = "projection/close.rs"]
 mod close_transfer;
-pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
-    close_transfer::run(c, cfg, st, facts, op, emit_it, out)
+#[allow(clippy::too_many_arguments)]
+pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, mask: u64, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
+    close_transfer::run(c, cfg, st, facts, mask, op, emit_it, out)
 }
 
 fn pointer_field(c: &Checked, mut id: ExprId) -> bool {
@@ -41,12 +42,18 @@ fn indexed_pointer_prefix(c: &Checked, mut id: ExprId) -> Option<(ExprId, Vec<Op
     None
 }
 
+// The address operation reads the evaluated pointer, including across an index branch.
+pub(super) fn indexed_source(c: &Checked, cfg: &Scfg, at: usize, inner: ExprId) -> Option<(u32, Vec<Option<u64>>)> {
+    let (prefix, suffix) = indexed_pointer_prefix(c, inner)?;
+    let value = cfg.ops.get(..at)?.iter().rev().find(|candidate| candidate.origin_expr == prefix.0
+        && candidate.dst != SC_NO && matches!(candidate.kind, SC_ASSIGN | SC_COPY | SC_MOVE | SC_BORROW | SC_CALL))?;
+    Some((value.dst, suffix))
+}
+
 fn indexed_address(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, inner: ExprId, dst: u64) -> bool {
-    let Some((prefix, suffix)) = indexed_pointer_prefix(c, inner) else { return false };
-    let Some(at) = cfg.ops.iter().position(|candidate| *candidate == op) else { return false };
-    let Some(value) = cfg.ops[..at].iter().rev().find(|candidate| candidate.origin_expr == prefix.0
-        && candidate.dst != SC_NO && matches!(candidate.kind, SC_ASSIGN | SC_COPY | SC_MOVE | SC_BORROW | SC_CALL)) else { return false };
-    let deps: Vec<_> = st.source_deps(place_key(cfg, value.dst)).copied().collect();
+    let Some(at) = st.current_op.checked_sub(1) else { return false };
+    let Some((source, suffix)) = indexed_source(c, cfg, at as usize, inner) else { return false };
+    let deps: Vec<_> = st.source_deps(place_key(cfg, source)).copied().collect();
     if !deps.iter().any(|d| d.physical()) { return false; }
     st.clear_deps(dst);
     for d in deps {
@@ -147,7 +154,7 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
         },
         _ => false,
     };
-    let direct_address = matches!(expression, Some(Expr::AddrOf(_)))
+    let mut direct_address = matches!(expression, Some(Expr::AddrOf(_)))
         && cfg.places.get(op.place as usize).is_some_and(|p| {
             cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize]
                 .iter().all(|p| p.kind == SC_PROJ_FIELD)
@@ -155,6 +162,8 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
     let borrowed_field = matches!(expression, Some(Expr::Slice { base, .. }) if pointer_field(c, *base));
     if let Some(Expr::AddrOf(inner)) = expression
         && indexed_address(c, cfg, st, op, *inner, dk) { }
+    else if (!direct_address || pointer_projection) && matches!(expression, Some(Expr::AddrOf(_)))
+        && assign::borrow_field(c, cfg, st, op, dk) { direct_address = true; }
     else if with_pointer {
         st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, 2);
     } else if borrowed_field { st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, op.flags); }
@@ -233,6 +242,8 @@ pub(super) fn drop_value(cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, 
                 .or_else(|| st.partial_closed.iter().find(|e| e.owner == k).map(|e| e.span)) {
             emit(out, diag(DIAG_DBL_CLOSE, cfg, k, op.span, ScfgSpan::default(), span));
         }
+        // A slot never initialized on any incoming path has no value to drop.
+        if op.subkind == 0 && has(&st.vacant, k) { return; }
         if op.subkind == 2 && emit_it && st.trust == 0 && let Some(d) = st.deps.iter().find(|d|
             d.lifetime() && root_only(d.target) == k && root_kind(d.place) != SC_ROOT_TEMP) {
             emit(out, diag(DIAG_ESCAPE, cfg, k, op.span, d.origin, op.span));
@@ -305,7 +316,7 @@ mod tests {
         for index in 0..2 {
             let _ = add_dep(&mut st, Dep { place: compose_field(root, index), target: root + index + 1, ..Dep::default() });
         }
-        close(&c, &cfg, &mut st, &Facts::new(&c), op(SC_CLOSE).data(SC_NO, SC_NO, indexed), false, &mut vec![]);
+        close(&c, &cfg, &mut st, &Facts::new(&c), 0, op(SC_CLOSE).data(SC_NO, SC_NO, indexed), false, &mut vec![]);
         assert!(event(&st.closed, root + 1).is_some());
         assert!(event(&st.closed, root + 2).is_some());
     }

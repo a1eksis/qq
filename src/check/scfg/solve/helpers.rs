@@ -165,7 +165,7 @@ pub(super) fn check_descendant_read(cfg: &Scfg, st: &State, key: u64, span: Scfg
     // check_read already classified the value itself, including any owner close.
     if let Some(d) = st.source_deps(key).find(|d| d.generation != 0 && d.place != key && root_only(d.place) == key && !return_drop(cfg, st, **d)) {
         let invalidation = invalidation_span(cfg, st, *d, span);
-        emit(out, diag(DIAG_VIEW_MUT, cfg, d.place, span, d.origin, invalidation));
+        emit(out, drop_mut::view(cfg, *d, span, invalidation));
     }
 }
 

@@ -57,6 +57,7 @@ impl State {
         for e in &other.closed { let _ = add_event(&mut self.closed, e.key, e.span); }
         for e in &other.inval { let _ = add_event(&mut self.inval, e.key, e.span); }
         for k in &other.uninit_tracked { if !has(&self.uninit_tracked, *k) { self.uninit_tracked.push(*k); } }
+        swap_retain(&mut self.vacant, |k| has(&other.vacant, *k));
         swap_retain(&mut self.uninit_init, |k| has(&other.uninit_init, *k));
         // A dependency present on one incoming path cannot prove a definite target.
         dependencies(self, &other.deps);

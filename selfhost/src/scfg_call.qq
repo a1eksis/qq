@@ -2,7 +2,7 @@
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_call_loans
 import scfg_alias.*; import scfg_ops.*; import scfg_call_util.*
-import scfg_capture_owner; import scfg_reserved; import scfg_captured_close; import scfg_assign.*; import safety_flags; import safety_util; import std/vec; import scfg_capture
+import scfg_drop_mut; import scfg_capture_owner; import scfg_reserved; import scfg_captured_close; import scfg_assign.*; import safety_flags; import safety_util; import std/vec; import scfg_capture
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -94,26 +94,20 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
   if do_close { st.mark_closed(pk, sp); st.end_lifetime(pk, sp) }
   elif do_mut && !direct_ptr: st.invalidate_deps_on(pk, sp, inc_ar)
  if !is_ptr && !owner_slice && !do_close: return
- has_exact=false
- if pk!=rk:
-  for j..st.deps.len { if st.deps[j].place==pk { has_exact=true; break } }
- n=st.deps.len
  use frontier=vec.new<uint>(); frontier.push(pk); if rk!=pk: frontier.push(rk)
- fi=0
- while fi<frontier.len && fi<=n:
-  current=frontier[fi]; fi++; cr=key_root_only(current); exact_cur=current!=cr && has_exact
-  if current!=pk && current!=rk:
-   exact_cur=false
-   for j..n { if st.deps[j].place==current { exact_cur=true; break } }
-  for j..n:
-   d=st.deps[j]; same=d.place==current; descendant=!exact_cur && key_root_only(d.place)==cr
-   if (!same && !descendant) || d.target==current || d.target==pk || d.target==rk || !dep_physical(d) || (!is_ptr && !owner_slice && d.kind==0): continue
-   tgt=if same || current==cr: d.target else: copy_dep_place(current,d.target,cr)
-   if tgt==NO: tgt=d.target | (1 << 52)
+ initial=frontier.len; fi=0
+ while fi<frontier.len:
+  if do_close && direct_ptr && fi>=initial: break
+  current=frontier[fi]; fi++
+  base=slot_base(&st.deps,current)
+  for j..st.deps.len:
+   d=st.deps[j]
+   if d.target==current || d.target==pk || d.target==rk || (!is_ptr && !owner_slice && d.kind==0): continue
+   tgt=slot_target(current,d,base)
+   if tgt==NO || safety_util.has_u(&frontier,tgt): continue
+   frontier.push(tgt)
    if do_close { st.mark_closed(tgt, sp); st.end_lifetime(tgt, sp) }
    elif do_mut: st.invalidate_deps_on_except(tgt, exc, sp, inc_ar)
-   if do_close && direct_ptr: continue
-   if !safety_util.has_u(&frontier,tgt): frontier.push(tgt)
 
 _slot_lookup(sm *Sema, cfg const *Scfg, op ScfgOp, wanted uint, out_expr *uint) uint:
  *out_expr=NO
@@ -177,12 +171,12 @@ _apply_store_edge(sm *Sema, cfg const *Scfg, st *ScfgState, edge ScfgStoreEdge, 
    use tables=vec.new<uint>(); table_targets(&old, dk, true, &tables)
    for j in 1..tables.len: content_propagate(&cont, st, tables[j], op.span)
    break
- use snap=vec.with_cap<ScfgDep>(st.deps.len)
- for i..st.deps.len: snap.push(st.deps[i])
+ // Read destination aliases from the state before the store.
  ptr_dst=dst_e!=NO && dst_e<sm.einfo.len && sm.einfo[dst_e].ty<sm.tys.len && sm.tys[sm.einfo[dst_e].ty].kind==K_PTR
- for i..snap.len:
-  d=snap[i]
-  if d.place==dk && d.target!=dk && dep_physical(d) && (d.kind==1 || d.kind==2 || (ptr_dst && d.kind==0)):
+ // Stale payloads can still select fields of the same owner.
+ for d in old:
+  if d.place!=dk || d.target==dk || !dep_physical(d): continue
+  if d.kind==1 || d.kind==2 || (ptr_dst && d.kind==0 && (d.gen==0 || (d.flags & 1)!=0 || key_root_only(d.target)==key_root_only(dk))):
    content_propagate(&cont, st, d.target, op.span)
 
 _swap_cell_deps(cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
@@ -302,11 +296,13 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
  elem=if name in "set","replace","swap": safety_flags.cell_method_elem(sm, efid, "Cell", name) else: NO
  shared=elem!=NO && !_is_view_ty(sm, elem)
  swap=elem!=NO && name=="swap"
- if emit && st.trust_depth==0 && !(shared && swap) && check_call_alias_e132(sm, cfg, st, sum, op):
+ cs=call_summary(sm, sum, eid)
+ scfg_capture.specialize(sm,cfg,st,sum,op,&cs)
+ if emit && st.trust_depth==0 && !(shared && swap) && check_call_alias_e132(sm, cfg, st, sum, op, cs):
   emit_diag(out, SC_DIAG_ALIAS_MUT as byte, cfg.fn_id, if op.place!=NO: place_key(cfg, op.place) else: 0, op.span, op.span, op.span)
  if emit && st.trust_depth==0 && _shared_lock_callback_escapes(sm, sum, efid, eid):
   emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, if op.place!=NO: place_key(cfg, op.place) else: 0, op.span, op.span, op.span)
- cs=call_summary(sm, sum, eid)
+ scfg_drop_mut.writes(st,cs.glob_mut)
  owns_ret=_is_owning_expr(sm, eid); vw_ret=_is_view_expr(sm, eid)
  cb_state=shared_lock_callback_arg_state(sm,sum,eid)
  returns_from_lock=cb_state==2 || (cb_state==0 && (cs.ret_b & 1)!=0)
@@ -391,8 +387,13 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
     elif !owns_ret && d_k!=3 && receiver_returned(sm, cfg, st, cs, op, dk): _=0
     elif owned_val_ret || (owns_ret && allow_t) || (ext_vw && recv_e!=NO && _non_owning_record(sm, recv_e)):
      _copy_backing(cfg, st, dk, op.place, d_k)
-    else: prop_slot_to_dst(cfg, st, dk, op.place, op.span, d_k, allow_t,
-     _preserve_pointer_return(sm,eid))
+    else:
+     prop_slot_to_dst(cfg,st,dk,op.place,op.span,d_k,allow_t,_preserve_pointer_return(sm,eid))
+     // The receiver can own a guard or allocation while also carrying unrelated loans.
+     if allow_t && !owns_ret && d_k==0:
+      owner=place_key(cfg,op.place); anchored=false
+      for d in st.deps { if d.place==dk && d.target==owner && dep_lifetime(d) { anchored=true; break } }
+      if !anchored: _=st.add_dep(dk,owner,0,op.span,3 as byte)
    if has_call:
     ex0=sm.ctx.exprs[eid]
     for i..arg_n:
@@ -422,8 +423,6 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
   ptr_ret=_preserve_pointer_return(sm,eid)
   if !ptr_ret:
    for di..st.deps.len { if st.deps[di].place==dk: st.deps[di].flags&=~1 }
- if cs.glob_mut!=0:
-  for gi..63 { if (cs.glob_mut & (1<<gi))!=0: st.kill_splits_touching(((SC_ROOT_GLOBAL as uint)<<56) | gi) }
  // 3. Self-borrow, global escape, and argument mutations
  if has_call:
   ex=sm.ctx.exprs[eid]

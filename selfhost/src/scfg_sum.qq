@@ -1,7 +1,7 @@
 /// Interprocedural safety summary fixpoint builder for the Safety CFG solver.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_sum_path.*
 import safety_flags; import safety_util; import safety_arena; import drop_plan
-import std/vec; import scfg_slots.*; import scfg_nested
+import scfg_drop_mut; import std/vec; import scfg_slots.*; import scfg_nested
 
 _returned(w *SumWalk, m SumMask) uses alloc:
  for i in m.high.start..m.high.end:
@@ -116,8 +116,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
  cei0=sm.einfo[ex.a]
  indirect=cei0.ty<sm.tys.len && (sm.tys[cei0.ty].kind in K_FNPTR,K_CLOSURE)
  invoked=if indirect: _expr_masks(w,ce_id) else: SumMask{}
- if indirect && ce.kind==EK_IDENT:
-  mark_effect(w, invoked, SLOT_INVOKE)
+ if indirect: mark_effect(w, invoked, SLOT_INVOKE)
  inherited_n=call_invoke_n(sm,w.sum,eid)
  if cei0.rk==RK_BUILTIN && (cei0.r1==BI_STORE || cei0.r1==BI_MEMCPY) && ex.ival>=2:
   a0=sm.ctx.cargs[ex.d].val; a1=sm.ctx.cargs[ex.d+1].val
@@ -135,7 +134,8 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
  w.has_calls=true
  cs=call_summary(sm, w.sum, eid)
  callee_m=if cei0.ty!=NO && cei0.ty<sm.tys.len && sm.tys[cei0.ty].kind==K_CLOSURE: _expr_masks(w, ex.a) else: SumMask{}
- w.cur.glob_mut|=cs.glob_mut
+ // Closure parameters contribute writes at their binding sites. Literal thunks are handled below.
+ if !indirect || sm.tys[cei0.ty].kind!=K_CLOSURE || ((invoked.b | invoked.a)==0 && invoked.lambdas.end==0): w.cur.glob_mut|=cs.glob_mut
  efid=resolved_callee_fid(sm, eid)
  recv=SumMask{}; recv_glob=0; recv_base=NO
  if ce.kind==EK_FIELD && ce.a<sm.einfo.len:
@@ -157,9 +157,11 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   if ce.kind==EK_FIELD { mark_effect(w, recv, SLOT_MUTATE); if (ru&1)!=0: mark_self_mut(w, ce.a) }
   w.cur.glob_mut|=recv_glob
   tm=if recv_param: recv elif arg0_e!=NO && is_direct_param(w, arg0_e): arg0_m else: SumMask{}
+  scfg_drop_mut.close_borrow(w,if arg0_e!=NO: arg0_m else: recv,if arg0_e!=NO: arg0_e else: recv_base,if arg0_e==NO: cs.close_borrow else: 0)
   mark_effect(w, tm, SLOT_CLOSE | SLOT_MUTATE)
   return SumMask{}
  rm=recv.b | recv.a
+ if (rm & 1)!=0 && (recv.sf & (1<<63))!=0: w.cur.close_borrow|=cs.close_borrow
  if (cs.reset_p & 1)!=0: mark_effect(w, recv, SLOT_RESET)
  if (cs.mut_p & 1)!=0:
   mark_effect(w, recv, SLOT_MUTATE); w.cur.glob_mut|=recv_glob
@@ -221,6 +223,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    mark_effect(w, m, SLOT_SCALAR); w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_scalar(w, av)
   if effect.close_p:
+   scfg_drop_mut.close_borrow(w,m,av)
    if is_direct_param(w, av): mark_effect(w, m, SLOT_CLOSE)
    mark_effect(w, m, SLOT_MUTATE); w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_mut(w, av)
@@ -440,24 +443,16 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
   for j..s0.f_n:
    if is_owns_ty(sm, sm.sfields[s0.f_s+j].ty) { non_own_recv[sid]=0; break }
  use has_calls=vec.zeros<byte>(nf)
- round_limit=nf*2+8
- if round_limit<16: round_limit=16
- if round_limit>512: round_limit=512
+ round_limit=if nf<4: 16 elif nf>252: 512 else: nf*2+8
  for round..round_limit:
-  changes=sum.slots.changes; chg=false
+  changes=sum.slots.changes; chg=scfg_drop_mut.pending(sm,&sum)
   rev=(round & 1)!=0
   for idx..nf:
    fid=if rev: nf-1-idx else: idx
    f=sm.fns[fid]
-   // Cutover has cleanup plans before their generated bodies exist. Each child receives
-   // storage inside its parent in receiver slot zero.
    hi=drop_plan.helper_idx(sm,fid)
    if hi!=NO:
-    cleanup=ScfgFnSum{}
-    for j..sm.drops.h_cn[hi]:
-     child=sum.fns[sm.drops.h_cp[sm.drops.h_cs[hi]+j]]
-     cleanup.glob_p|=child.glob_p & 1
-     cleanup.glob_mut|=child.glob_mut
+    cleanup=scfg_drop_mut.structural(sm,&sum,hi)
     if merge_fn_sum(&sum.fns[fid],cleanup): chg=true
     continue
    if f.body_n==0: continue
@@ -467,10 +462,11 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
    for pi..nloc:
     if pi<f.par_n { m=param_mask(&w,pi+1); w.loc.push(m) }
     else: w.loc.push(SumMask{})
+   scfg_drop_mut.effects(&w)
    tm=_stmts_scan(&w, f.body_s, f.body_n, f.ret)
+   if is_close_fn(f): scfg_drop_mut.finish_close(&w,f)
    if w.has_calls: has_calls[fid]=1
    if f.ret!=T_VOID && (is_view_ty(sm, f.ret) || is_owns_ty(sm, f.ret)): _returned(&w, tm)
-   if is_close_fn(f) { w.cur.close_p|=1; w.cur.mut_p|=1; w.cur.mut_self_fmask|=1<<63 }
    // Allow Cell content changes through a shared receiver in const validation.
    // The loan solver still needs to see these writes.
    if const_validation && (f.name in "set","replace","swap") && safety_flags.is_cell_method(sm,fid,f.name):

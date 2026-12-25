@@ -37,6 +37,19 @@ def cases():
         ("pair(v[..], f(9))", "s=v[..]; _=f(9); pair(s, 1)"),
     ], "err:E130"), ((7, 24), (7, 4), (7, 13))
 
+    global_case = """mut count uint=0
+mut other uint=0
+write() uint uses state { count+=1; 0 }
+sum(a *uint,b uint) uint: *a+b
+main() uint uses state:
+"""
+    for name, body, expected, sites in (
+        ("sibling", "sum(&count,write())", "err:E132", ((6, 2), (6, 6), (6, 13))),
+        ("separate", "sum(&other,write())", "pass", None),
+        ("prior", "p=&count; _=write(); sum(p,0)", "err:E130", ((6, 27), (6, 2), (6, 14))),
+    ):
+        yield replace(nested, name=f"global_{name}", code=global_case + " " + body + "\n", expected=expected), sites
+
     loop = fixtures["w65_clos_mut_iter_inval_e130_err"]
     yield loop, ((6, 2), (6, 2), (7, 3))
     yield variant(loop, "iter_deref", [

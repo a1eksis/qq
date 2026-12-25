@@ -4,6 +4,13 @@ use super::super::summary::{call_invoke_args, call_store_edges, call_summary, cl
 use super::super::args::actual_args;
 
 impl Walk<'_> {
+    // A receiver may own inline fields yet close a distinct borrowed owner through a pointer.
+    fn close_borrow(&mut self, m: Mask, id: ExprId) {
+        if m.0 & 1 == 0 { return; }
+        let base = match *self.c.program.arena.get_expr(id).0 { Expr::Deref(base) => base, _ => id };
+        if matches!(self.c.types.get(self.c.ty_of(base)), Ty::Ptr { .. }) { self.cur.close_borrow |= m.2; }
+    }
+
     fn scalar_storage(&self, mut id: ExprId) -> bool {
         for _ in 0..16 {
             match self.c.program.arena.get_expr(id).0 {
@@ -94,7 +101,12 @@ impl Walk<'_> {
         let recv_expr = match ce { Expr::Field { base, .. } => Some(*base), _ => None };
         let cs = call_summary(self.c, self.sum, id.0);
         let callee_m = if matches!(self.c.types.get(self.c.ty_of(callee)), Ty::Closure { .. }) { self.expr(callee) } else { EMPTY };
-        self.cur.glob_mut |= cs.glob_mut;
+        // An invoked closure parameter contributes writes at its binding site.
+        // Literal thunks supply their own writes through nested().
+        if !matches!(c.types.get(c.ty_of(callee)), Ty::Closure { .. })
+            || (invoked.0 | invoked.1 == 0 && invoked.6 == super::NONE) {
+            self.cur.glob_mut |= cs.glob_mut;
+        }
         if closes_value(self.c, id.0) {
             let mut arg = None;
             let mut argument = EMPTY;
@@ -113,6 +125,11 @@ impl Walk<'_> {
             let m = if recv_param { recv } else {
                 arg.filter(|a| self.direct_param(a.expr)).map_or(EMPTY, |_| argument)
             };
+            if let Some(a) = arg { self.close_borrow(argument, a.expr); }
+            else if let Some(id) = recv_expr {
+                self.close_borrow(recv, id);
+                if recv.0 & 1 != 0 && cs.close_borrow != 0 { self.cur.close_borrow |= recv.2; }
+            }
             self.mark(m, CLOSE | MUTATE);
             return EMPTY;
         }
@@ -135,6 +152,7 @@ impl Walk<'_> {
             return EMPTY;
         }
         let rm = recv.0 | recv.1;
+        if rm & 1 != 0 && recv.2 & (1 << 63) != 0 { self.cur.close_borrow |= cs.close_borrow; }
         if cs.reset_p & 1 != 0 { self.mark(recv, RESET); }
         if cs.mut_p & 1 != 0 {
             self.mark(recv, MUTATE);
@@ -213,6 +231,7 @@ impl Walk<'_> {
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_scalar(a.expr); }
             }
             if effect.close_p {
+                self.close_borrow(m, a.expr);
                 if self.direct_param(a.expr) { self.mark(m, CLOSE); }
                 self.mark(m, MUTATE);
                 self.cur.glob_mut |= global;

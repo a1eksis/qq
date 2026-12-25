@@ -14,6 +14,21 @@ pkg local_address(deps const *Vec<ScfgDep>, key uint) uint:
   found=d.target
  found
 
+// An address such as &(*p).field refers to the selected field, even if p points at a local pointer slot.
+pkg borrow_field(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dst uint) bool uses alloc:
+ p=cfg.places[op.place]
+ if p.projection_n<2 || cfg.projections[p.projection_s+p.projection_n-1].kind!=SC_PROJ_FIELD: return false
+ use keys=vec.new<uint>(); definite=false
+ first=selection(sm,cfg,&st.deps,op.place,&keys,&definite)
+ if first==NO || first==0: return false
+ for d in st.deps:
+  if !dep_physical(d):
+   for i..first { if keys[i]==d.place: return false }
+ flags=if keys.len-first>1: 3 as byte else: 1 as byte
+ st.clear_deps_of(dst)
+ for i in first..keys.len: _=st.add_dep(dst,keys[i],0,op.span,op.flags,flags)
+ true
+
 pkg view_slot(sm *Sema, st const *ScfgState, key, arg uint) uint:
  if arg>=sm.einfo.len: return NO
  ty=sm.einfo[arg].ty
@@ -45,12 +60,25 @@ pkg frame_array(sm *Sema, cfg const *Scfg, d ScfgDep) bool:
   return ty<sm.tys.len && sm.tys[ty].kind==K_ARRAY
  false
 
+// A definite replacement through an alias reopens the selected field as well.
+pkg replace_owner(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp) uses alloc:
+ use keys=vec.new<uint>()
+ definite=false
+ first=selection(sm,cfg,&st.deps,op.dst,&keys,&definite)
+ if first==NO || first==0 || !definite || keys.len!=first+1: return
+ target=keys[first]
+ if target==place_key(cfg,op.dst): return
+ st.clear_moved_closed(target)
+ st.invalidate_deps_on_except(target,keys[first-1],op.span,false)
+ st.reborrow_deps(target,place_key(cfg,op.src))
+ st.kill_splits_touching(target)
+
 // A load consumes the current pointer slots. Only the last set of keys is writable.
-_scalar_selection(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, dst uint, keys *Vec<uint>, definite *bool) uint uses alloc:
+pkg selection(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, dst uint, keys *Vec<uint>, definite *bool, closing bool=false, indirect bool=false) uint uses alloc:
  p=cfg.places[dst]; first=0; *definite=true
  keys.push(root_key(cfg,dst))
- for i..p.projection_n:
-  pr=cfg.projections[p.projection_s+i]
+ for i..p.projection_n+(if indirect: 1 else: 0):
+  pr=if i==p.projection_n: ScfgProjection{kind=SC_PROJ_DEREF origin_expr=NO} else: cfg.projections[p.projection_s+i]
   if !(pr.kind in SC_PROJ_DEREF,SC_PROJ_FIELD): return NO
   eid=pr.origin_expr; ptr=false
   bound=eid<sm.einfo.len && sm.einfo[eid].rk==RK_WITH_FIELD
@@ -64,7 +92,9 @@ _scalar_selection(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, dst uint,
     for k..deps.len:
      d=deps[k]
      if d.place!=key || !dep_physical(d): continue
-     if ((d.flags & 1)==0 && (!bound || d.kind==1)) || d.storage_place!=0 || d.kind>2 || d.gen!=0 || (d.target & (1<<52))!=0: return NO
+     // Closing a returned pointer needs its possible owners. Only a store needs proof of an exact address.
+     if d.storage_place!=0 || d.kind>2 || (d.target & (1<<52))!=0: return NO
+     if !closing && (d.gen!=0 || ((d.flags & 1)==0 && (!bound || d.kind==1))): return NO
      count++
      if (d.flags & 2)!=0: conditional=true
      if !safety_util.has_u(keys,d.target,end): keys.push(d.target)
@@ -87,7 +117,7 @@ pkg scalar_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp) bool uses
  if !anchored: return false
  use keys=vec.new<uint>()
  definite=false
- first=_scalar_selection(sm,cfg,&st.deps,op.dst,&keys,&definite)
+ first=selection(sm,cfg,&st.deps,op.dst,&keys,&definite)
  if first==NO: return false
  anchored=false
  for j in first..keys.len:
@@ -110,3 +140,16 @@ pkg scalar_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp) bool uses
    hit=true
   if hit: st.record_inval(key_root_only(target),op.span)
  true
+
+// Walk only the pointer loads in the receiver. Data borrowed by the selected
+// record stays alive unless its own close method also closes that field.
+pkg close_targets(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, subject uint, keys *Vec<uint>, definite *bool) uint uses alloc:
+ if subject>=sm.einfo.len: return NO
+ ty=sm.einfo[subject].ty
+ ptr=ty<sm.tys.len && sm.tys[ty].kind==K_PTR
+ if ptr: ty=sm.tys[ty].a
+ if ty>=sm.tys.len || !(sm.tys[ty].kind in K_STRUCT,K_ENUM): return NO
+ // drop_val(&owner) already names the owner in the lowered place.
+ ce=sm.ctx.exprs[op.origin_expr].a
+ addressed=sm.ctx.exprs[ce].kind!=EK_FIELD && sm.ctx.exprs[subject].kind==EK_ADDROF
+ selection(sm,cfg,&st.deps,op.place,keys,definite,true,ptr && !addressed)

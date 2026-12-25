@@ -35,7 +35,7 @@ pub(super) fn boxed_iface_target(c: &Checked, eid: u32) -> Option<FnId> {
 fn widened_top() -> FnSummary {
     FnSummary {
         ret_b: u64::MAX, ret_a: u64::MAX, mut_p: u64::MAX, scalar_mut: u64::MAX,
-        close_p: u64::MAX, reset_p: u64::MAX, invoke_p: u64::MAX, glob_p: u64::MAX, glob_mut: u64::MAX,
+        close_borrow: u64::MAX, close_p: u64::MAX, reset_p: u64::MAX, invoke_p: u64::MAX, glob_p: u64::MAX, glob_mut: u64::MAX,
         mut_self_fmask: u64::MAX, mut_p0_fmask: u64::MAX, ret_p0_fmask: u64::MAX,
         scalar_self_fmask: u64::MAX, ret_self_fmask: u64::MAX, ret_self_anchor: u64::MAX,
         ret_all: true, glob_all: true, ..FnSummary::default()

@@ -47,32 +47,27 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
         else if mutates && !direct_ptr { st.inval(pk, span, arena); }
     }
     if !pointer && !owner_slice && !closes { return; }
-    let deps_len = st.deps.len();
     let mut frontier = vec![pk];
     if rk != pk { frontier.push(rk); }
+    let initial = frontier.len();
     let mut index = 0;
-    while index < frontier.len() && index <= deps_len {
+    while index < frontier.len() {
+        if closes && direct_ptr && index >= initial { break; }
         let current = frontier[index]; index += 1;
-        let current_root = root_only(current);
-        let exact_current = current != current_root && st.deps.iter().take(deps_len).any(|d| d.place == current);
-        for dep_index in 0..deps_len {
-            let d = st.deps[dep_index];
-            let same = d.place == current;
-            let descendant = !exact_current && root_only(d.place) == current_root;
-            if (!same && !descendant) || d.target == current || d.target == pk || d.target == rk
-                || !d.physical() || (!pointer && !owner_slice && d.kind == 0) { continue; }
-            let tgt = if same || current == current_root {
-                d.target
-            } else {
-                copy_dep_place(current, d.target, current_root).unwrap_or(d.target | (1 << 52))
-            };
+        let base = receiver::slot_base(&st.deps, current);
+        for j in 0..st.deps.len() {
+            let d = st.deps[j];
+            if d.target == current || d.target == pk || d.target == rk
+                || (!pointer && !owner_slice && d.kind == 0) { continue; }
+            let Some(tgt) = receiver::slot_target(current, d, base) else { continue };
+            if frontier.contains(&tgt) { continue; }
+            frontier.push(tgt);
             if closes { let _ = add_event(&mut st.closed, tgt, span); st.end_lifetime(tgt, span); }
             else if mutates { st.inval_except(tgt, except, span, arena); }
-            if closes && direct_ptr { continue; }
-            if !frontier.contains(&tgt) { frontier.push(tgt); }
         }
     }
 }
+
 fn slot(c: &Checked, cfg: &Scfg, op: ScfgOp, wanted: u32) -> (u32, Option<ExprId>) {
     if wanted == 0 { return (op.place, receiver(c, op)); }
     for (i, arg) in actual_args(c, op.origin_expr).enumerate().take(op.target as usize) {
@@ -153,10 +148,13 @@ fn store_edge(c: &Checked, cfg: &Scfg, st: &mut State, edge: super::super::summa
             content.propagate(st, target, op.span);
         }
     }
-    let deps = st.deps.clone();
+    // Read destination aliases from the state before the store.
     let ptr_dst = dst_expr.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }));
-    for d in deps {
-        if d.place == dk && d.target != dk && d.physical() && (matches!(d.kind, 1 | 2) || (ptr_dst && d.kind == 0)) {
+    // Stale payloads can still select fields of the same owner.
+    for d in old {
+        if d.place != dk || d.target == dk || !d.physical() { continue; }
+        if matches!(d.kind, 1 | 2) || (ptr_dst && d.kind == 0
+            && (d.generation == 0 || d.address || root_only(d.target) == root_only(dk))) {
             content.propagate(st, d.target, op.span);
         }
     }
@@ -265,13 +263,15 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     let cell = callee.and_then(|fid| super::super::summary_ast::cell_write(c, &c.fns[fid as usize]));
     let shared = cell.is_some_and(|(_, elem)| !facts.escape(elem));
     let swap = cell.is_some_and(|(swap, _)| swap);
-    if emit_it && st.trust == 0 && !(shared && swap) && check_alias(c, cfg, st, facts, sum, op) {
+    let mut cs = call_summary(c, sum, op.origin_expr);
+    capture::specialize(c, cfg, st, sum, op, &mut cs);
+    if emit_it && st.trust == 0 && !(shared && swap) && check_alias(c, cfg, st, facts, sum, op, cs) {
         emit(out, diag(DIAG_ALIAS_MUT, cfg, if op.place != SC_NO { place_key(cfg, op.place) } else { 0 }, op.span, op.span, op.span));
     }
     if emit_it && st.trust == 0 && super::send::shared_lock_callback_escapes(c, sum, op) {
         emit(out, diag(DIAG_VIEW_MUT, cfg, if op.place != SC_NO { place_key(cfg, op.place) } else { 0 }, op.span, op.span, op.span));
     }
-    let mut cs = call_summary(c, sum, op.origin_expr);
+    drop_mut::writes(st, cs.glob_mut);
     let returns_from_lock = super::super::summary::shared_lock_callback_returns_arg(c, sum, op.origin_expr)
         .unwrap_or(cs.ret_b & 1 != 0);
     if emit_it && super::super::summary::shared_lock_scoped_call(c, op.origin_expr)
@@ -375,7 +375,14 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                 } else if !owns_return && kind != 3 && receiver::returned(c, cfg, st, facts, cs, op, dk) { }
                 else if owned_value_return || (owns_return && allow_temp)
                     || (external_view && recv.is_some_and(|id| non_owning_record(c, facts, id))) { copy_backing(cfg, st, dk, op.place, kind); }
-                else { prop_slot(cfg, st, dk, op.place, op.span, kind, allow_temp, preserve_pointer_return(c, op.origin_expr)); }
+                else {
+                    prop_slot(cfg, st, dk, op.place, op.span, kind, allow_temp, preserve_pointer_return(c, op.origin_expr));
+                    // The receiver can own a guard or allocation while also carrying unrelated loans.
+                    let owner = place_key(cfg, op.place);
+                    if allow_temp && !owns_return && kind == 0 && !st.deps.iter().any(|d| d.place == dk && d.target == owner && d.lifetime()) {
+                        let _ = add_dep(st, Dep { place: dk, target: owner, origin: op.span, kind: 3, ..Dep::default() });
+                    }
+                }
             }
             for (i, arg) in args.clone().enumerate().take(op.target as usize) {
                 let pi = arg.param.unwrap_or(i);
@@ -421,11 +428,10 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             for d in &mut st.deps { if d.place == dk { d.address = false; } }
         }
     }
-    for gi in 0..63 { if cs.glob_mut & (1 << gi) != 0 { st.kill_splits((SC_ROOT_GLOBAL as u64) << 56 | gi); } }
     if mut_recv && recv.is_some_and(|id| facts.owns(c.ty_of(id))) {
         for (i, arg) in args.clone().enumerate().take(op.target as usize) {
             if view_arg(arg) && !recv.is_some_and(|id| byte_buffer_method(c, id)) {
-                check_self(st, cfg, place_key(cfg, op.place), place_key(cfg, arg_place(i)), true, op.span, emit_it, out);
+                assign::check_self(st, cfg, place_key(cfg, op.place), place_key(cfg, arg_place(i)), true, op.span, emit_it, out);
             }
         }
     }

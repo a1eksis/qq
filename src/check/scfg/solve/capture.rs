@@ -12,6 +12,9 @@ pub(super) fn binding(cfg: &Scfg, id: u64, index: usize) -> Option<ScfgBinding> 
     let start = (id & 0x00ff_ffff) as usize;
     if root_kind(id) == INHERITED { return cfg.inherited.get(start + index).copied(); }
     let op = cfg.ops.get(start.checked_sub(1)? + index)?;
+    if op.kind == SC_ASSIGN && index == 0 {
+        return Some(ScfgBinding { origin_expr: op.origin_expr, span: op.span, key: u64::MAX });
+    }
     if op.kind != SC_BORROW || op.subkind != 3 || op.aux as usize != index { return None; }
     Some(ScfgBinding { origin_expr: op.origin_expr, span: op.span, key: place_key(cfg, op.place) })
 }
@@ -20,6 +23,50 @@ pub(super) fn bind(st: &mut State, place: u64, origin: ScfgSpan) {
     if st.current_op == 0 { return; }
     let target = ((CLOSURE as u64) << 56) | st.current_op as u64;
     let _ = add_dep(st, Dep { place, target, origin, epoch: true, ..Dep::default() });
+}
+
+// Callback bodies can write globals even when their environments are empty.
+// A missing identity still represents an open callback.
+fn globals(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, active: u64) -> u64 {
+    let mut pending = vec![active];
+    let mut mask = 0;
+    let mut i = 0;
+    while i < pending.len() {
+        let key = pending[i];
+        i += 1;
+        let mut found = false;
+        for d in st.deps.iter().filter(|d| d.place == key && marker(d)) {
+            let Some(first) = binding(cfg, d.target, 0) else { return u64::MAX };
+            let Some(ExprRes::Closure { thunk, captures }) = c.expr_res.get(&ExprId(first.origin_expr)) else { return u64::MAX };
+            found = true;
+            let cs = sum.fns[thunk.0 as usize];
+            mask |= cs.glob_mut;
+            if mask == u64::MAX { return mask; }
+            let base = c.fns[thunk.0 as usize].params.len() + 1;
+            for j in 0..captures.len() {
+                if !sum.slot_facts(cs, base + j).invoke_p { continue; }
+                let Some(cap) = binding(cfg, d.target, j) else { return u64::MAX };
+                if !pending.contains(&cap.key) { pending.push(cap.key); }
+            }
+        }
+        if !found { return u64::MAX; }
+    }
+    mask
+}
+
+pub(super) fn specialize(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, op: ScfgOp, cs: &mut FnSummary) {
+    if c.globals.is_empty() || (cs.glob_mut == 0 && cs.invoke_p == 0) { return; }
+    let Some((Expr::Call { callee, .. }, _)) = c.program.arena.exprs.get(op.origin_expr as usize) else { return };
+    if matches!(c.types.get(c.ty_of(*callee)), Ty::Closure { .. }) {
+        cs.glob_mut = globals(c, cfg, st, sum, place_key(cfg, op.src));
+    }
+    if cs.invoke_p == 0 || cs.glob_mut == u64::MAX { return; }
+    for (i, a) in actual_args(c, op.origin_expr).enumerate().take(op.target as usize) {
+        if !sum.slot_facts(*cs, a.param.unwrap_or(i) + 1).invoke_p
+            || !matches!(c.types.get(c.ty_of(a.expr)), Ty::Closure { .. }) { continue; }
+        let Some(&p) = cfg.values.get(op.aux as usize + i) else { cs.glob_mut = u64::MAX; return };
+        cs.glob_mut |= globals(c, cfg, st, sum, place_key(cfg, p));
+    }
 }
 
 fn project(key: u64, path: u32) -> u64 {

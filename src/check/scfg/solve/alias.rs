@@ -386,13 +386,12 @@ pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst:
     lhs.iter().any(|a| muts.iter().any(|b| overlap(*a, *b)))
 }
 
-pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, sum: &Summary, op: ScfgOp) -> bool {
+pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, sum: &Summary, op: ScfgOp, cs: super::super::summary::FnSummary) -> bool {
     if op.origin_expr == SC_NO { return false; }
     let eid = ExprId(op.origin_expr);
     let Expr::Call { callee, args, .. } = c.program.arena.get_expr(eid).0 else { return false };
     let resolved = super::super::summary::resolved_call(c, op.origin_expr);
     if matches!(resolved, Some(ExprRes::Builtin(Builtin::Assert | Builtin::Trap | Builtin::ComptimeError | Builtin::Load | Builtin::Cast(_) | Builtin::Rt(crate::mir::RuntimeFn::Exit)))) { return false; }
-    let cs = call_summary(c, sum, op.origin_expr);
     let implicit_self = op.place == SC_NO && implicit_receiver(c, *callee);
     let total = op.target as usize + usize::from(op.place != SC_NO || implicit_self) + usize::from(cs.glob_mut != 0);
     if total < 2 { return false; }

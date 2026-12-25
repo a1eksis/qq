@@ -57,7 +57,8 @@ fn cfg_digest(cfg: &Scfg) -> u64 {
             op.span.file as u64,
             op.span.line as u64,
             op.span.col as u64,
-            op.target as u64,
+            // Cleanup type indices are private to each compiler.
+            if op.kind == super::ir::SC_MOVE || (op.kind == super::ir::SC_DROP && op.subkind != 1) { 0 } else { op.target as u64 },
             op.target2 as u64,
         ] {
             h = (h ^ value).wrapping_mul(16_777_619);

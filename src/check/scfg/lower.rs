@@ -139,8 +139,7 @@ impl<'a> Walker<'a> {
                 let join = self.cfg.new_block();
                 self.expr_op(id, jump(yes, no).data(SC_NO, a, SC_NO).flag(matches!(e, Expr::Try(_))));
                 if matches!(e, Expr::Try(_)) {
-                    self.block = no;
-                    self.cleanup(Mark::default(), Some(id), self.span(id), SC_NO, true);
+                    self.failed_operand(no, id, a);
                     self.expr_op(id, op(SC_EXIT).sub(SC_RETURN).data(SC_NO, a, SC_NO).targets(SC_NO, 0).flag(true));
                 }
                 self.block = yes;
@@ -278,6 +277,8 @@ impl<'a> Walker<'a> {
             store.flags = SC_VIEW_STORE;
             store.aux = ty.0;
         }
+        let discard = matches!(self.expr(lhs), Expr::Ident(name) if name == "_");
+        if moved && join.is_none() && (discard || !fresh) { store.target = if !discard && self.facts.owns(ty) { ty } else { self.c.ty_of(rhs) }.0; }
         self.stmt_op(sid, store);
         self.check_send(sid, d, ty);
         let keep = if moved { val } else { SC_NO };
@@ -290,9 +291,8 @@ impl<'a> Walker<'a> {
         let moved = managed || self.facts.moves(ty);
         let val = value.map_or(SC_NO, |e| self.input(e, moved));
         let mut p = self.bind(name);
-        if value.is_some() || !self.facts.owns(ty) {
-            self.locals.push(Local { place: p, ty, stmt: sid, managed });
-        }
+        // A declaration without an initializer can acquire an owner later.
+        self.locals.push(Local { place: p, ty, stmt: sid, managed });
         let mut keep = SC_NO;
         if let Some(v) = value {
             if !managed && self.view_target(v, ty) {

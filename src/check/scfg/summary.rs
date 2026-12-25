@@ -47,6 +47,7 @@ pub(crate) struct FnSummary {
     pub reset_p: u64,
     pub glob_p: u64,
     pub glob_mut: u64,
+    pub close_borrow: u64,
     pub mut_self_fmask: u64,
     pub mut_p0_fmask: u64,
     pub ret_p0_fmask: u64,
@@ -108,6 +109,7 @@ fn merge(dst: &mut FnSummary, src: FnSummary) -> bool {
     dst.reset_p |= src.reset_p;
     dst.glob_p |= src.glob_p;
     dst.glob_mut |= src.glob_mut;
+    dst.close_borrow |= src.close_borrow;
     dst.mut_self_fmask |= src.mut_self_fmask;
     dst.mut_p0_fmask |= src.mut_p0_fmask;
     dst.ret_p0_fmask |= src.ret_p0_fmask;

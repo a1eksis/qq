@@ -1,0 +1,178 @@
+/// Writes to globals and closes through borrowed fields during cleanup.
+import safety_util; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_sum_path.*; import drop_plan; import scfg_alias.*; import std/vec
+
+// The plan deduplicates calls. Recover field positions from the parent type.
+pkg structural(sm *Sema, sum const *ScfgSum, hi uint) ScfgFnSum:
+ out=ScfgFnSum{}
+ t=sm.tys[sm.drops.h_tys[hi]]
+ if t.kind==K_STRUCT:
+  info=sm.structs[t.a]
+  for i..info.f_n:
+   fid=drop_plan.call_of(&sm.drops,sm.sfields[info.f_s+i].ty)
+   if fid==NO: continue
+   child=sum.fns[fid]
+   out.glob_p|=child.glob_p & 1
+   out.glob_mut|=child.glob_mut
+   if child.close_borrow!=0: out.close_borrow|=slot_bit(i)
+ else:
+  for j..sm.drops.h_cn[hi]:
+   child=sum.fns[sm.drops.h_cp[sm.drops.h_cs[hi]+j]]
+   out.glob_p|=child.glob_p & 1
+   out.glob_mut|=child.glob_mut
+   if child.close_borrow!=0: out.close_borrow|=1<<63
+ out
+
+pkg effects(w *SumWalk) uses alloc:
+ sm=w.sm
+ if sm.globals.len==0 || !drop_plan.fn_has_drops(sm,w.fid): return
+ start,n=drop_plan.fn_locs(sm,w.fid)
+ for i..n:
+  ld=sm.drops.loc_drops[start+i]
+  if (ld.kind==drop_plan.DROP_NONE && !ld.has_rep) || ld.cfid>=w.sum.fns.len: continue
+  w.has_calls=true
+  w.cur.glob_mut|=w.sum.fns[ld.cfid].glob_mut
+
+// Temporaries are stored in function order outside the local drop table.
+_add(sum *ScfgSum, fid, method uint) bool:
+ if fid>=sum.fns.len || method>=sum.fns.len: return false
+ mask=sum.fns[method].glob_mut
+ if (mask & ~sum.fns[fid].glob_mut)==0: return false
+ sum.fns[fid].glob_mut|=mask
+ true
+
+pkg pending(sm *Sema, sum *ScfgSum) bool:
+ if sm.globals.len==0: return false
+ changed=false
+ for i..sm.drops.pend_drops.len:
+  p=sm.drops.pend_drops[i]
+  if _add(sum,p.fid,drop_plan.call_of(&sm.drops,p.ty)): changed=true
+ for u in sm.drops.unp_drops { if _add(sum,u.fid,u.cfid): changed=true }
+ for r in sm.drops.rep_acts { if _add(sum,r.fid,r.cfid): changed=true }
+ changed
+
+_matches(mask, key uint) bool:
+ key_root_kind(key)==SC_ROOT_GLOBAL && (mask & slot_bit(key & 0x00ffffff))!=0
+
+// A global can be the base, a bound or one side of a disjoint pair.
+_kill_splits(st *ScfgState, mask uint):
+ i=0
+ while i<st.splits.len:
+  s=st.splits[i]
+  if _matches(mask,s.place) || _matches(mask,s.root) || (s.lo.is_var && _matches(mask,s.lo.val)) || (s.hi.is_var && _matches(mask,s.hi.val)):
+   last=st.splits.len-1; st.splits[i]=st.splits[last]; st.splits.truncate(last)
+  else: i++
+ i=0
+ while i<st.split_pairs.len:
+  p=st.split_pairs[i]
+  if _matches(mask,p.a) || _matches(mask,p.b):
+   last=st.split_pairs.len-1; st.split_pairs[i]=st.split_pairs[last]; st.split_pairs.truncate(last)
+  else: i++
+
+// Each loan retains its first invalidating operation, including across joins.
+pkg writes(st *ScfgState, mask uint):
+ if mask==0: return
+ if st.splits.len!=0 || st.split_pairs.len!=0: _kill_splits(st,mask)
+ for i..st.deps.len:
+  if st.deps[i].gen==0 && st.deps[i].kind!=3 && _matches(mask,st.deps[i].target):
+   st.deps[i].gen=st.current_op+1
+
+pkg finish_close(w *SumWalk, f FnInfo) uses alloc mem:
+ w.cur.close_p|=1; w.cur.mut_p|=1; w.cur.mut_self_fmask|=1<<63
+ // The boxed pointer owns its storage. Only the payload can close a borrowed field.
+ sm=w.sm
+ if f.recv>=sm.structs.len: return
+ s=sm.structs[f.recv]
+ if !s.is_mono || s.orig_n!=1 || s.orig_name!="Box" || s.orig_mod!=f.module || safety_util.std_short_name(sm.ctx,s.orig_mod)!="box": return
+ child=drop_plan.known_close_fn(sm,sm.tids[s.orig_s])
+ w.has_calls=true
+ w.cur.close_borrow=if child<w.sum.fns.len && w.sum.fns[child].close_borrow!=0: 1 else: 0
+
+pkg close_borrow(w *SumWalk, m SumMask, id uint, nested uint=0):
+ if (m.b & 1)==0 || id>=w.sm.ctx.exprs.len: return
+ e=w.sm.ctx.exprs[id]
+ base=if e.kind==EK_DEREF: e.a else: id
+ if base>=w.sm.einfo.len: return
+ ty=w.sm.einfo[base].ty
+ if nested!=0 || (ty<w.sm.tys.len && w.sm.tys[ty].kind==K_PTR): w.cur.close_borrow|=m.sf
+
+// Only a field closed by the method transfers a close to its pointee.
+pkg targets(cfg const *Scfg, st const *ScfgState, key, fields uint, extra *Vec<uint>) uint uses alloc:
+ use deps=vec.new<ScfgDep>()
+ conflict=NO
+ while fields!=0:
+  field=ctz(fields); fields&=fields-1
+  place=if field==63: key else: compose_field_key(key,field)
+  collect_source_deps(&st.deps,place,&deps)
+  for d in deps:
+   if !dep_closes_target(d) || d.storage_place!=0 || safety_util.has_u(extra,d.target): continue
+   owner=key_root_only(d.target)
+   if owner==key_root_only(key): continue
+   live=false
+   if st.trust_depth==0 && key_root_kind(owner)==SC_ROOT_LOCAL && !st.is_vacant(owner):
+    for o in cfg.ops:
+     if o.kind==SC_DROP && o.subkind==0 && root_key(cfg,o.place)==owner { live=true; break }
+   if live:
+    // This owner still has an independent cleanup. Reject the close at its source.
+    if conflict==NO: conflict=owner
+   else: extra.push(d.target)
+ conflict
+
+pkg explicit(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp) uint uses alloc mem:
+ cs=call_summary(sm,sum,op.origin_expr)
+ writes(st,cs.glob_mut)
+ key=place_key(cfg,op.place)
+ if key==key_root_only(key) && key_root_kind(key)==SC_ROOT_LOCAL: st.vacate(key)
+ cs.close_borrow
+
+pkg apply(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc mem:
+ if sm.globals.len==0 && (!emit || st.deps.len==0): return
+ key=place_key(cfg,op.place)
+ if op.target==0 || op.target==NO || (op.kind==SC_DROP && op.subkind==1): return
+ if st.is_vacant(key) || (op.kind==SC_MOVE && key==place_key(cfg,op.src)): return
+ ty=op.target
+ while ty<sm.tys.len:
+  t=sm.tys[ty]
+  if t.kind!=K_OPT && !(t.kind==K_ARRAY && t.b>0): break
+  ty=t.a
+ fid=drop_plan.known_close_fn(sm,ty)
+ if fid>=sum.fns.len: return
+ cs=sum.fns[fid]
+ if emit && st.trust_depth==0 && cs.close_borrow!=0:
+  discard=op.kind==SC_MOVE && key_root_kind(root_key(cfg,op.dst))==SC_ROOT_TEMP
+  use extra=vec.new<uint>()
+  owner=targets(cfg,st,if discard: place_key(cfg,op.src) else: key,cs.close_borrow,&extra)
+  if owner!=NO:
+   site=_cleanup_site(cfg,op)
+   if op.kind==SC_DROP && op.subkind==0:
+    for o in cfg.ops:
+     if (o.kind in SC_UNINIT,SC_MOVE) && place_key(cfg,o.dst)==key { site=o.span; break }
+   emit_diag(out,SC_DIAG_BORROW_CLEANUP as byte,cfg.fn_id,owner,site,ScfgSpan{},ScfgSpan{})
+ writes(st,cs.glob_mut)
+
+// A pending temporary can be flushed by a later operand or statement.
+_cleanup_site(cfg const *Scfg, op ScfgOp) ScfgSpan:
+ if op.kind==SC_DROP && op.subkind==2:
+  for o in cfg.ops:
+   if o.origin_expr==op.aux && o.dst==op.place: return o.span
+ if op.kind==SC_MOVE && op.subkind==0:
+  key=place_key(cfg,op.dst)
+  if key_root_kind(key)==SC_ROOT_TEMP:
+   for o in cfg.ops:
+    if o.origin_expr==op.origin_expr && o.dst==op.src: return o.span
+  elif key_root_kind(key)==SC_ROOT_LOCAL && key_root_only(key)==key:
+   for o in cfg.ops:
+    if o.kind==SC_MOVE && place_key(cfg,o.dst)==key: return o.span
+ op.span
+
+pkg view(cfg const *Scfg, d ScfgDep, sp, inv ScfgSpan, out *Vec<ScfgDiag>) uses alloc:
+ key=d.place; at=d.origin; mutation=inv
+ if key_root_kind(d.target)==SC_ROOT_GLOBAL:
+  key=key_root_only(d.target)
+  for b in cfg.ops:
+   if b.kind!=SC_BORROW || b.span!=at: continue
+   for o in cfg.ops:
+    if o.kind==SC_ASSIGN && o.src==b.dst && key_root_kind(root_key(cfg,o.dst))==SC_ROOT_LOCAL { at=o.span; break }
+   break
+  if d.gen>=2 && d.gen-2<cfg.ops.len: mutation=_cleanup_site(cfg,cfg.ops[d.gen-2])
+ emit_diag(out,SC_DIAG_VIEW_MUT as byte,cfg.fn_id,key,sp,at,mutation)

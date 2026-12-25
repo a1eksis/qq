@@ -127,6 +127,10 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
                 && retained_target(c, cfg, base, op.origin_expr, d.target) {
                 copy.push(Dep { place: dst, origin: op.span, ..*d });
             } else if target != dst && !(take && target == projected) {
+                // Stale backing loans with an uncertain path already overlap the whole owner.
+                let target = if d.generation != 0 && !d.address && target & (1 << 52) != 0 {
+                    root_only(target) | (1 << 52)
+                } else { target };
                 copy.push(Dep { place: dst, target, generation: d.generation, reset_op: d.reset_op, conditional: d.conditional, origin: op.span, ..Dep::default() });
             }
         } else if d.target != dst {

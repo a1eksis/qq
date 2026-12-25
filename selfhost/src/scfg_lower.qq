@@ -167,7 +167,7 @@ _expr(w *LowerWalk, eid uint, take bool=false, returning bool=false, callback bo
   EK_TRY:
    a=_operand(w,ex.a,take); yes=new_block(w); no=new_block(w); join=new_block(w)
    expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,a,NO,0,yes,no,1)
-   w.block=no; _cleanup(w,0,0,eid,ex.file,ex.line,ex.col,NO,false)
+   w.block=no; pending_drops(w,ex.file,ex.line,ex.col,a); _cleanup(w,0,0,eid,ex.file,ex.line,ex.col,NO,false)
    expr_op(w,SC_EXIT,SC_RETURN,eid,NO,a,NO,0,NO,0,1)
    w.block=yes; branch_value(w,eid,ex.a,a,dst,false); expr_goto(w,join,eid); w.block=join
   EK_CATCH: _catch_expr(w,eid,dst,take)
@@ -346,9 +346,9 @@ _assign(w *LowerWalk, sid uint, lhs, rhs uint, mode uint) uint uses alloc mem io
   stmt_op(w,SC_ASSIGN,mode,sid,dst,loan,dst,w.sm.einfo[lhs].ty,0,0,SC_VIEW_STORE); keep=NO
  else:
   source=if k==SC_MOVE: source_place(w,rhs,src) else: src; dst=next_generation(w,dst,source,k==SC_MOVE)
-  stmt_op(w,k as byte,if k==SC_MOVE: 0 else: mode,sid,dst,source,dst,0,0,0,0)
-  // A first assignment binds an inferred local for the lifetime of this scope.
-  if k==SC_MOVE && sid<w.sm.sinfo.len && w.sm.sinfo[sid].is_new:
+  fresh=sid<w.sm.sinfo.len && w.sm.sinfo[sid].is_new; drop_ty=if k==SC_MOVE && done==NO && (!fresh || w.sm.ctx.exprs[lhs].s=="_"): (if w.sm.ctx.exprs[lhs].s!="_" && is_owns_ty(w.sm,w.sm.einfo[lhs].ty): w.sm.einfo[lhs].ty else: w.sm.einfo[rhs].ty) else: 0
+  stmt_op(w,k as byte,if k==SC_MOVE: 0 else: mode,sid,dst,source,dst,0,drop_ty,0,0)
+  if k==SC_MOVE && fresh:
    w.locals.push(LocalEntry{place=dst ty=w.sm.einfo[rhs].ty stmt=sid})
  if lhs<w.sm.einfo.len && check_send_decl(w.sm,w.sm.einfo[lhs].ty):
   stmt_op(w,SC_CHECK_SEND,2,sid,NO,dst,NO,w.sm.einfo[lhs].ty,0,0,0)
@@ -377,7 +377,7 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO, take bool=false, ret
    moving=is_move_ty(w.sm,si.var_ty); v=if st.b==NO: NO else: _expr(w,st.b,moving)
    if si.var_id!=NO:
     p=mk_root(w,SC_ROOT_LOCAL,si.var_id,0); ty=si.var_ty
-    if st.b!=NO || !is_owns_ty(w.sm,ty): w.locals.push(LocalEntry{place=p ty=ty stmt=sid})
+    w.locals.push(LocalEntry{place=p ty=ty stmt=sid})
     if v!=NO:
      if view_target(w.sm,st.b,ty):
       source=bind_temp(w,st.b,v); p=next_generation(w,p,source,false)
@@ -435,7 +435,7 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO, take bool=false, ret
    tsid=if vty<w.sm.tys.len && w.sm.tys[vty].kind==K_STRUCT: w.sm.tys[vty].a else: NO
    for i..si.extra:
     lid=if si.var_id!=NO && si.var_id+i<w.sm.tids.len: w.sm.tids[si.var_id+i] else: NO
-    if lid==NO: continue
+    if lid==NO { discard_field(w,sid,base,tsid,i,st.c); continue }
     p=mk_root(w,local_root_kind(w.sm,w.cfg.fn_id,lid),local_root_id(w.sm,w.cfg.fn_id,lid),0)
     is_new=if i<64: (si.var2_id & (1<<i))!=0 else: (w.sm.tids[si.var_id+si.extra+(i>>6)-1] & (1<<(i & 63)))!=0
     if is_new && tsid!=NO && i<w.sm.structs[tsid].f_n:

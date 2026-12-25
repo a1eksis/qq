@@ -26,9 +26,9 @@ fn call_alias_follows_aggregate_descendants_at_both_hops() {
     let mut operation = op(SC_CALL).targets(2, 0);
     operation.origin_expr = eid.0; operation.aux = 0;
     let facts = Facts::new(&c);
-    assert!(check_alias(&c, &cfg, &st, &facts, &Summary::default(), operation));
+    assert!(check_alias(&c, &cfg, &st, &facts, &Summary::default(), operation, Default::default()));
     st.deps[1].place = compose_field(root + 3, 0);
-    assert!(!check_alias(&c, &cfg, &st, &facts, &Summary::default(), operation));
+    assert!(!check_alias(&c, &cfg, &st, &facts, &Summary::default(), operation, Default::default()));
 }
 
 #[test]
@@ -77,11 +77,11 @@ fn dynamic_split_accepts_scalar_field_leaves_and_rejects_view_fields() {
 fn copied_string_slots_keep_backing_alias_dependencies() {
     with_call("copy(x []str,y str): x[0]=y\nf(s []str): copy(s,s[0])\n", |c, cfg, facts, sum, op| {
         let mut st = State::default();
-        assert!(!check_alias(c, cfg, &st, facts, sum, op));
+        assert!(!check_alias(c, cfg, &st, facts, sum, op, call_summary(c, sum, op.origin_expr)));
         let first = actual_args(c, op.origin_expr).next().unwrap().expr;
         let source = cfg.values[op.aux as usize + 1];
         let _ = add_dep(&mut st, Dep { place: place_key(cfg, source), target: expr_key(c, cfg, first, 0), ..Dep::default() });
-        assert!(check_alias(c, cfg, &st, facts, sum, op));
+        assert!(check_alias(c, cfg, &st, facts, sum, op, call_summary(c, sum, op.origin_expr)));
     });
 }
 

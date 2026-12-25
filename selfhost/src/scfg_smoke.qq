@@ -18,6 +18,17 @@ ScfgShadowReport.close() uses alloc:
 // Resolve names from the typed place. A closure can capture several roots at one site.
 pkg owner_message(sm *Sema, cfg const *Scfg, d ScfgDiag) str uses alloc mem:
  k=d.kind
+ if k==SC_DIAG_BORROW_CLEANUP:
+  for op in cfg.ops:
+   if op.kind==SC_COPY && op.src==op.place && place_key(cfg,op.src)==d.place && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].rk==RK_LOCAL:
+    return pool.join3(&sm.ctx.sp,"cleanup may also close borrowed owner '",sm.ctx.exprs[op.origin_expr].s,"'")
+ if k==SC_DIAG_VIEW_MUT && key_root_kind(d.place)==SC_ROOT_GLOBAL && (d.place & 0x00ffffff)<sm.globals.len:
+  glob=sm.globals[d.place & 0x00ffffff].name
+  for op in cfg.ops:
+   if op.span==d.primary && op.kind==SC_COPY && op.src==op.place && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].rk in RK_LOCAL,RK_SELF:
+    name=sm.ctx.exprs[op.origin_expr].s
+    msg=f"use of '{name}' invalidated by mutation of '{glob}'"; return sm.ctx.sp.take(&msg)
+  return pool.join3(&sm.ctx.sp,"use of view invalidated by mutation of '",glob,"'")
  if k in SC_DIAG_CAPTURE_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE: return scfg_captured_close.message(sm,cfg,d)
  if !(k in SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED) || !(key_root_kind(d.place) in SC_ROOT_LOCAL,SC_ROOT_PARAM): return diag_msg(k)
  // A close on a projection does not identify the entire receiver.
@@ -49,7 +60,9 @@ _digest(c const *Scfg) uint:
   o=c.ops[i]; h=(h^o.kind)*16777619; h=(h^o.subkind)*16777619
   h=(h^o.span.file)*16777619
   h=(h^o.span.line)*16777619; h=(h^o.span.col)*16777619
-  h=(h^o.target)*16777619; h=(h^o.target2)*16777619
+  // Cleanup type indices are private to each compiler.
+  target=if o.kind==SC_MOVE || (o.kind==SC_DROP && o.subkind!=1): 0 else: o.target
+  h=(h^target)*16777619; h=(h^o.target2)*16777619
  h
 
 _is_replay_group(mn str) uint:

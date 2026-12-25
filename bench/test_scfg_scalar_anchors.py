@@ -50,6 +50,44 @@ f(o Outer) uint:
         for field in ("a.n", "a.spare", "b.n"):
             source = head + f" {setup}\n v=&p.n\n o.{field}++\n *v\n"
             yield f"{name}_{field}", source, "v=&p.n" if field == "a.n" else None
+    # A receiver below a pointer field uses the remaining suffix of that field path.
+    head = """struct Cell: n,spare uint
+Cell.view() *uint: &n
+Cell.bump(): n++
+struct Inner: a,b Cell
+struct Outer: x,y Inner
+struct Box: p,q *Inner
+f(o Outer) uint:
+ box=Box{&o.x,&o.y}
+"""
+    for name, setup, key in (("field", "", "box.p.a"), ("alias", " z=&box\n", "z.p.a")):
+        for field in ("x.a.n", "x.a.spare", "x.b.n", "y.a.n"):
+            base = head + setup
+            origin = "v=" if field == "x.a.n" else None
+            yield f"{name}_view_{field}", base + f" v={key}.view()\n o.{field}++\n *v\n", origin
+            yield f"{name}_call_{field}", base + f" v=&o.{field}\n {key}.bump()\n *v\n", origin
+    # The pointer for an indexed borrow is evaluated before the conditional index.
+    for name, setup in (("value", "f(c Cell,b bool) uint:\n p=&c"),
+                        ("local", "f(b bool) uint:\n c=Cell{}\n p=&c"),
+                        ("param", "f(c *Cell,b bool) uint:\n p=c")):
+        base = f"struct Cell: left,right uint[2]\n{setup}\n"
+        for field in ("left", "right"):
+            source = base + f" v=&p.left[if b: 0 else: 1]\n c.{field}=[3,4]\n *v\n"
+            yield f"index_{name}_{field}", source, "v=" if field == "left" else None
+    # Installing a pair of views cannot make one payload a destination for the other.
+    head = """struct Pair: left []uint,right []uint
+struct Holder: p Pair[1]
+save(x *Holder,y Pair): x.p[0]=y
+relay(x *Holder,y Pair): save(x,y)
+f() uint:
+ a=[1,2]
+ b=[3,4]
+ x Holder
+"""
+    for helper in ("save", "relay"):
+        base = head + f" {helper}(&x,Pair{{a[:],b[:]}})\n b=[5,6]\n"
+        yield helper + "_source", base + " a[0]\n", None
+        yield helper + "_destination", base + " x.p[0].right[0]\n", "b[:]"
     yield "implicit", OWNER + "Owner.run() uint:\n v=self.view()\n n++\n *v\n", "v="
     yield "bound", start + " with o\n n++\n *v\n", "v="
     # Reading a pointer used for the write is valid. Other field loans still observe the change.

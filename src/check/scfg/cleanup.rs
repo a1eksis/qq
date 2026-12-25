@@ -4,20 +4,23 @@ use super::*;
 
 pub(super) fn summary(c: &Checked, sums: &summary::Summary, ty: TyId) -> summary::FnSummary {
     let mut out = summary::FnSummary::default();
-    let mut child = |ty| {
+    let mut child = |ty, field| {
         if let Some(fid) = c.drops.call(ty) {
             let child = sums.fns[fid.0 as usize];
             out.glob_mut |= child.glob_mut;
             out.glob_p |= child.glob_p & 1;
+            if child.close_borrow != 0 { out.close_borrow |= super::ir::slot_bit(field); }
         }
     };
     // Each child cleanup receives storage inside this value in receiver slot zero.
     match *c.types.get(ty) {
-        Ty::Struct(id) => for field in &c.types.structs[id.0 as usize].fields { child(field.ty); },
-        Ty::Enum(id) => for variant in &c.types.enums[id.0 as usize].variants {
-            for (_, ty, _) in &variant.fields { child(*ty); }
+        Ty::Struct(id) => for (i, field) in c.types.structs[id.0 as usize].fields.iter().enumerate() {
+            child(field.ty, i);
         },
-        Ty::Opt(inner) | Ty::Array { inner, len: 1.. } => child(inner),
+        Ty::Enum(id) => for variant in &c.types.enums[id.0 as usize].variants {
+            for (_, ty, _) in &variant.fields { child(*ty, 63); }
+        },
+        Ty::Opt(inner) | Ty::Array { inner, len: 1.. } => child(inner, 63),
         _ => {}
     }
     out

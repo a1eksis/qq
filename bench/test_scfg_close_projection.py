@@ -7,6 +7,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from cases import build_cases
+from safety_cfg_parity import CASES as SHADOW_CASES
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = '''import std/str
 f_direct() uint uses alloc:
@@ -45,6 +48,55 @@ f_three() uint uses alloc:
 EXPECTED_LINES = (6, 12, 18, 25, 33)
 
 
+def cases():
+    yield "levels", SOURCE, tuple(("E130", n) for n in EXPECTED_LINES)
+    # Closing a descriptor does not close the data borrowed by its elements.
+    yield "live_copy", SHADOW_CASES["borrowed_copy_live"][0], ()
+    yield "closed_table", SHADOW_CASES["borrowed_table_closed"][0], (("E130", 9),)
+    base = """struct Ref: p *uint
+Ref.close(): _=p
+pass(p *Ref) *Ref: p
+f(n uint):
+ h=Ref{&n}
+"""
+    for name, action in (
+        ("direct", "h.close()"),
+        ("explicit", "q=&h; (*q).close()"),
+        ("chain", "q=&h; r=&q; (**r).close()"),
+        ("helper", "q=pass(&h); q.close()"),
+    ):
+        yield name, base + f" {action}\n _=n\n", ()
+    yield "receiver", base + " q=&h; (*q).close()\n _=h.p\n", (("E123", 7),)
+    # The selected owner loses its view. The sibling remains usable.
+    pair = """struct Owner: n uint
+Owner.close(): n=0
+Owner.view() *uint: &n
+struct Pair: x,y *Owner
+f():
+ a=Owner{1}
+ b=Owner{2}
+ v=a.view()
+ w=b.view()
+ h=Pair{&a,&b}
+ p=&h
+ q=&p
+ (**q).x.close()
+ _=*w
+ _=*v
+"""
+    yield "projected", pair, (("E130", 15),)
+    close_field = pair.replace("f():", "Pair.close(): x.close()\nf():")
+    yield "borrowed_owner", close_field.replace("(**q).x.close()", "p.close()"), (("E123", 14),)
+    fixtures = {c.name: c.code for c in build_cases()}
+    for case, expected in (
+        ("with_cleanup_replace", ()),
+        ("drop_box_nested_reader", ()),
+        ("drop_box_nested_close", (("E123", 8),)),
+        ("mutability_shared_lock_released", (("E130", 6),)),
+    ):
+        yield case, fixtures[case], expected
+
+
 def check(binary: Path, source_path: Path) -> tuple[tuple[str, int], ...]:
     result = subprocess.run(
         [str(binary), "check", "--json", "--safety-cfg-cutover", str(source_path.relative_to(ROOT))],
@@ -78,14 +130,16 @@ def main() -> int:
     binaries = args.stage0.resolve(), args.selfhost.resolve()
     if os.path.samefile(*binaries):
         parser.error("Stage 0 and Selfhost must be distinct executables")
-    expected = tuple(sorted(("E130", line) for line in EXPECTED_LINES))
     (ROOT / "target").mkdir(exist_ok=True)
+    total = 0
     with tempfile.TemporaryDirectory(prefix="scfg_close_", dir=ROOT / "target") as directory:
-        source_path = Path(directory) / "close_projection.qq"
-        source_path.write_text(SOURCE)
-        reports = tuple(check(binary, source_path) for binary in binaries)
-        assert reports == (expected, expected), (reports, expected)
-    print(f"Pointer close projections {len(expected)}/{len(expected)} paired cases passed")
+        for name, source, expected in cases():
+            source_path = Path(directory) / f"{name}.qq"
+            source_path.write_text(source)
+            reports = tuple(check(binary, source_path) for binary in binaries)
+            assert reports == (expected, expected), (name, reports, expected)
+            total += len(EXPECTED_LINES) if name == "levels" else 1
+    print(f"Pointer close projections {total}/{total} paired cases passed")
     return 0
 
 

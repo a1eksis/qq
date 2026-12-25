@@ -35,6 +35,15 @@ class Target {
   const calls = [];
   const state = {mem, exports: {__qq_tbl: new Map([[0, (...args) => calls.push(args)]])}};
   const {env} = createWebImports(doc, state);
+  // Output callbacks can grow memory and detach the view used for the write.
+  const text = 'hé🟢';
+  const bytes = new TextEncoder().encode(text);
+  const writes = [];
+  state.out = s => { writes.push([1, s]); mem.grow(1); };
+  state.err = s => { writes.push([2, s]); mem.grow(1); };
+  new Uint8Array(mem.buffer).set(bytes, 32);
+  for (const fd of [1, 2]) assert.equal(env.write_fd(fd, 32, bytes.length), bytes.length);
+  assert.deepEqual(writes, [[1, text], [2, text]]);
   const id = env.web_body();
   env.web_on_keydown(id, 0);
   env.web_on_keyup(id, 0);

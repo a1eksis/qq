@@ -1,0 +1,122 @@
+import std/math
+
+struct Mant: w word[84], n uint
+
+Mant.mul_add(k,c uint):
+ lim=if n<84: n else: 84
+ for i..lim:
+  c+=(w[i] as uint)*k
+  w[i]=c as word; c>>=32
+ if c!=0&&lim<84 { w[lim]=c as word; n=lim+1 }
+
+Mant.shift(k uint):
+ while k>=32 { mul_add(1<<32,0); k-=32 }
+ if k!=0: mul_add(1<<k,0)
+
+Mant.pow5(k uint):
+ while k>=13 { mul_add(1220703125,0); k-=13 }
+ for _..k: mul_add(5,0)
+
+Mant.cmp(b const *Mant) int:
+ if n!=b.n: return (n-b.n) as int
+ for k..n:
+  i=n-1-k
+  if w[i]!=b.w[i]: return ((w[i] as uint)-(b.w[i] as uint)) as int
+ 0
+
+Mant.sub(b const *Mant):
+ borrow=0
+ for i..n:
+  v=(w[i] as uint)-borrow
+  if i<b.n: v-=b.w[i] as uint
+  w[i]=v as word; borrow=v>>63
+ while n>0&&w[n-1]==0: n--
+
+_digits10(v uint) uint:
+ n=1
+ while v>=10 { v/=10; n++ }
+ n
+
+_write_digits(out []byte,i,m,width uint) uint:
+ place=1
+ for _..(width-1): place*=10
+ for j..width:
+  out[i+j]='0'+((m/place) as byte); m%=place
+  if j+1<width: place/=10
+ i+width
+
+_log10_pow2(e int) int: (e*78913)>>18
+
+_emit(out []byte,i,m uint,q int) uint:
+ if m>=10&&m%10==0:
+  while m%1000==0 { m/=1000; q+=3 }
+  while m%10==0 { m/=10; q++ }
+ n=_digits10(m); point=q+(n as int); e int=0
+ if point<=-4||point>15 { e=point-1; point=1 }
+ if point<=0:
+  out[i]='0'; out[i+1]='.'; i+=2
+  for _..((-point) as uint) { out[i]='0'; i++ }
+  i=_write_digits(out,i,m,n)
+ elif point<(n as int):
+  _=_write_digits(out,i+1,m,n)
+  for j..(point as uint): out[i+j]=out[i+j+1]
+  out[i+(point as uint)]='.'; i+=n+1
+ else:
+  i=_write_digits(out,i,m,n)
+  for _ in n..(point as uint) { out[i]='0'; i++ }
+ if e!=0:
+  out[i]='e'; i++
+  if e<0 { out[i]='-'; i++; e=-e }
+  else { out[i]='+'; i++ }
+  k=e as uint
+  if k<10 { out[i]='0'+(k as byte); return i+1 }
+  if k>=100 { out[i]='0'+((k/100) as byte); i++; k%=100 }
+  out[i]='0'+((k/10) as byte); out[i+1]='0'+((k%10) as byte); i+=2
+ i
+
+_format_g15(b uint,out []byte) uint:
+ sign=b>>63; exp=(b>>52)&2047; m=b&0x000f_ffff_ffff_ffff
+ if exp==2047:
+  if m!=0 { out[0]='n'; out[1]='a'; out[2]='n'; return 3 }
+  if sign!=0 { out[0]='-'; out[1]='i'; out[2]='n'; out[3]='f'; return 4 }
+  out[0]='i'; out[1]='n'; out[2]='f'; return 3
+ if exp==0&&m==0:
+  if sign!=0 { out[0]='-'; out[1]='0'; return 2 }
+  out[0]='0'; return 1
+ if sign!=0: out[0]='-'
+ e int=if exp==0: -1074 else: (exp as int)-1075
+ if exp!=0: m|=1<<52
+ a=Mant{}; den=Mant{}
+ a.mul_add(1,m>>31); a.mul_add(1<<32,(m<<1)&0xffff_ffff); den.mul_add(1,1)
+ power=e+63-(clz(m) as int); q=_log10_pow2(power)+1
+ if q<0: a.pow5((-q) as uint) else: den.pow5(q as uint)
+ s=e-1-q
+ if s<0: den.shift((-s) as uint) else: a.shift(s as uint)
+ ten=den; ten.mul_add(10,0)
+ while a.cmp(&ten)>=0 { den=ten; q++; ten=den; ten.mul_add(10,0) }
+ while a.cmp(&den)<0 { a.mul_add(10,0); q-- }
+ n=0
+ for i..15:
+  d=0
+  while a.cmp(&den)>=0 { a.sub(&den); d++ }
+  n=n*10+d
+  if i<14: a.mul_add(10,0)
+ twice=a; twice.mul_add(2,0); cmp=twice.cmp(&den)
+ if cmp>0||cmp==0&&(n&1)!=0: n++
+ if n==1_000_000_000_000_000 { n/=10; q++ }
+ len=_emit(out,if sign!=0: 1 else: 0,n,q-14)
+ if q<-4&&q>-10 { out[len]=out[len-1]; out[len-1]='0'; len++ }
+ len
+
+pkg fmt_g15(v f64,out []byte) str req out.len>=64:
+ n=_format_g15(math.f64_bits(v),out)
+ out[..n] as str
+
+test "interpreter print_f rounds exact binary values":
+ out byte[64]
+ assert(fmt_g15(math.f64_from_bits(0x89f1c5c329c4fdae),out)=="-9.03051485703683e-261")
+ assert(fmt_g15(math.f64_from_bits(0x03dc853ebed5e759),out)=="4.57278888028978e-290")
+ assert(fmt_g15(math.f64_from_bits(0x4f1fad09d9f93004),out)=="1.39916316802304e+73")
+ assert(fmt_g15(math.f64_from_bits(0x7f2215003616f58e),out)=="2.48000711351373e+304")
+ assert(fmt_g15(math.f64_from_bits(0xe8f9e702150d1052),out)=="-4.84057293520582e+197")
+ assert(fmt_g15(math.f64_from_bits(0x7f7a4abaab001212),out)=="1.15392547842839e+306")

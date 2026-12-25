@@ -21,7 +21,9 @@ async function checkDrag(page) {
     const api = await import('./qq_web.js?manual=1');
     const e = document.createElement('canvas'), events = [];
     e.width = 200; e.height = 100;
-    e.style.cssText = 'position:fixed;left:0;top:0;width:100px;height:50px';
+    // The content still occupies (0,0) to (100,50), even when the document retargets a drag.
+    e.style.cssText = 'position:fixed;left:-20px;top:-5px;width:70px;height:120px;box-sizing:border-box;' +
+      'padding:8px;border:2px solid;transform-origin:0 0;transform:scale(2,.5)';
     // The document sees a retargeted move on the host. Forward each move once.
     const host = document.body.appendChild(document.createElement('div'));
     host.attachShadow({mode:'closed'}).append(e);
@@ -75,7 +77,7 @@ try {
     const canvas = document.createElement('canvas');
     canvas.width = 200; canvas.height = 100;
     document.body.append(canvas);
-    canvas.getBoundingClientRect = () => ({left:10, top:20, width:100, height:50});
+    canvas.style.cssText = 'position:fixed;left:10px;top:20px;width:100px;height:50px';
     const records = [];
     const fakeWorker = {postMessage: value => records.push(value)};
     const stopForward = api.forward_pointer(fakeWorker, canvas);

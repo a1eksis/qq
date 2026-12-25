@@ -13,7 +13,7 @@ const _CHAIN_FAST=4
 const _CHAIN_MID=32
 const _CHAIN_BEST=128
 const _LOOK_MID=8
-const _MATCH=0x8000_0000
+const _LOOK_SUFFIX=16
 const _ORDER byte[19]=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
 
 // RFC 1951 §3.2.5 assigns four length codes and two distance codes per nonzero extra-bit width.
@@ -61,18 +61,28 @@ _best(s str,pos,lim,v,ml uint,head,prev const []u32,chain uint) (uint,uint):
   if run<lim:
    shift=run-2
    v=head[_hash(s,pos+shift)] as uint
+ elif chain==_CHAIN_BEST&&ml>=8:
+  // A longer lookahead must match the triple ending at pos+ml.
+  shift=ml-2
+  v=head[_hash(s,pos+shift)] as uint
+  chain=_LOOK_SUFFIX
+ end=if ml==0: 0 else: bytes.read_u32_le(s,pos+ml-3)
+ prefix=(s[pos] as uint)|((s[pos+1] as uint)<<8)|((s[pos+2] as uint)<<16)
  while v>shift&&chain>0:
   cand=v-1-shift
   if pos-cand>_WSIZE: break
-  if (ml==0||bytes.read_u32_le(s,cand+ml-3)==bytes.read_u32_le(s,pos+ml-3))&&s[cand]==s[pos]&&s[cand+1]==s[pos+1]&&s[cand+2]==s[pos+2]:
+  // cand precedes pos, so its prefix has a fourth byte available.
+  if (ml==0||bytes.read_u32_le(s,cand+ml-3)==end)&&(bytes.read_u32_le(s,cand)&0xffffff)==prefix:
    k=3
    while lim-k>=8:
     d=bytes.read_u64_le(s,cand+k)^bytes.read_u64_le(s,pos+k)
     if d!=0: { k+=ctz(d)>>3; break }
     k+=8
    while k<lim&&s[cand+k]==s[pos+k]: k++
-   if k>ml: { ml=k; dist=pos-cand }
-   if k==lim: break
+   if k>ml:
+    ml=k; dist=pos-cand
+    if k==lim: break
+    end=bytes.read_u32_le(s,pos+ml-3)
   v=prev[(cand+shift)&_WMASK] as uint; chain--
  (ml,dist)
 
@@ -91,7 +101,8 @@ _slide(table []u32,delta uint):
   prev[i]=if carry>delta: (carry-delta) as u32 else: 0
   carry=v
 
-// `tokens` stores literals directly and matches as high-bit | (length << 16) | distance.
+// Tokens pack the literal or length code in nine bits, five extra length bits,
+// the distance code in five bits and up to thirteen extra distance bits.
 _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,uint) uses alloc:
  chain_limit=if level<=1: _CHAIN_FAST elif level>=9: _CHAIN_BEST else: _CHAIN_MID
  blk_start=out.len; saved_bb=bb; saved_bn=bn
@@ -122,6 +133,8 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
     if cost<=length_bits+5+(_dist_code(dist)>>18): ml=0
    prev[pos&_WMASK]=head[h]; head[h]=(pos+1) as u32
   deep=lazy&&(ml<8||ml<32&&n-pos>9&&bytes.read_u64_le(s,pos+1)==(s[pos+1] as uint)*0x0101010101010101)
+  // A smoothed frequency above 1/32 puts the leading literal within five bits.
+  if !deep&&chain_limit==_CHAIN_BEST&&ml<32&&lf[s[pos] as uint]>=(used_tokens+lf.len)>>5: deep=true
   extra=if deep: 0 else: 1
   if ml>=3&&ml<32&&n-pos>ml+1+extra:
    v=head[_hash(s,pos+1)] as uint
@@ -135,8 +148,8 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
      if deep||chain_limit==_CHAIN_FAST: { pending=next_ml; pending_d=next_d }
      ml=0
   if ml>=3:
-   tokens[used_tokens]=(_MATCH|(ml<<16)|dist) as u32; used_tokens++
    c=_len_code(ml); lsym=c&511; ds=_dist_code(dist); dsym=ds&31
+   tokens[used_tokens]=((c&0x3fff)|((ds&0x3ffff)<<14)) as u32; used_tokens++
    lf[lsym]++; df[dsym]++; extra_bits+=(c>>14)+(ds>>18)
    end=pos+ml; p=pos+1
    while p<end&&n-p>=3: { h=_hash(s,p); prev[p&_WMASK]=head[h]; head[h]=(p+1) as u32; p++ }
@@ -199,15 +212,17 @@ _block(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,table []u32) (uint,
   inv=size^0xffff; out.push_byte(inv as byte); out.push_byte((inv>>8) as byte)
   out.push(s[start..])
   return (bb,bn)
+ // At most 15+5+15+13 bits per match and seven pending bits fit in one uint.
  for raw_t in tokens[..used_tokens]:
-  t=raw_t as uint
-  if (t&_MATCH)!=0:
-   ml=(t>>16)&511; dist=t&0xffff; c=_len_code(ml); sym=c&511; eb=(c>>14)&255; extra=(c>>9)&31
-   _put(out,&bb,&bn,lc[sym],ll[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
-   d=_dist_code(dist); sym=d&31; eb=(d>>18)&255; extra=(d>>5)&8191
-   _put(out,&bb,&bn,dc[sym],dl[sym] as uint); if eb>0: _put(out,&bb,&bn,extra,eb)
-  else:
-   sym=t as uint; _put(out,&bb,&bn,lc[sym],ll[sym] as uint)
+  t=raw_t as uint; ls=t&511
+  bb|=lc[ls]<<bn; bn+=ll[ls] as uint
+  if ls>256:
+   bb|=((t>>9)&31)<<bn
+   if 265<=ls<285: bn+=(ls-261)>>2
+   ds=(t>>14)&31; bb|=dc[ds]<<bn; bn+=dl[ds] as uint
+   bb|=(t>>19)<<bn
+   if ds>=4: bn+=(ds>>1)-1
+  while bn>=8: { out.push_byte(bb as byte); bb>>=8; bn-=8 }
  _put(out,&bb,&bn,lc[256],ll[256] as uint)
  if bfinal!=0: _finish(out,bb,bn)
  (bb,bn)

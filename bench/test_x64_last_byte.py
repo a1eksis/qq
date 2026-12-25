@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-STAGE0 = ROOT / "target" / "release" / "qqc"
+DEFAULT_QQ = ROOT / "bin" / "qq"
 SLICES = (
     (0, 0),
     (0, 1),
@@ -211,7 +213,16 @@ def run(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]
     return result
 
 
-def build_and_check(compiler: Path, label: str, source: Path, expected: str, env: dict[str, str], td: Path) -> None:
+def build_and_check(
+    compiler: Path,
+    label: str,
+    source: Path,
+    expected: str,
+    env: dict[str, str],
+    td: Path,
+    *,
+    expect_inline: bool = True,
+) -> None:
     exe = td / label
     run(
         [
@@ -240,16 +251,16 @@ def build_and_check(compiler: Path, label: str, source: Path, expected: str, env
     reverse_assembly = run(["objdump", "-d", "--disassemble=check_rsplit_unpack", str(exe)], env).stdout
     reverse_called = "str.rsplit_once" in reverse_assembly
     reverse_packed = "pcmpeqb" in reverse_assembly
-    if label == "stage0-fixture":
+    if not expect_inline:
         if not called_helper or packed:
-            raise AssertionError("Stage 0 baseline did not retain the scalar last-byte helper")
+            raise AssertionError("baseline did not retain the scalar last-byte helper")
         if not reverse_called or reverse_packed:
-            raise AssertionError("Stage 0 baseline did not retain generic last-match splitting")
+            raise AssertionError("baseline did not retain generic last-match splitting")
     else:
         if called_helper or not packed:
-            raise AssertionError("candidate did not inline the reverse-byte search")
+            raise AssertionError(f"{label} did not inline the reverse-byte search")
         if reverse_called or not reverse_packed:
-            raise AssertionError("candidate did not inline a last-match reverse unpack")
+            raise AssertionError(f"{label} did not inline a last-match reverse unpack")
     if not split_packed or split_called:
         raise AssertionError(f"{label} did not preserve the inline forward split path")
     print(f"PASS {label}: --verify-output, Python oracle, and forward/reverse code shape")
@@ -257,12 +268,18 @@ def build_and_check(compiler: Path, label: str, source: Path, expected: str, env
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--stage0", type=Path, default=STAGE0)
-    parser.add_argument("--candidate-compiler", type=Path)
+    parser.add_argument("--qq", type=Path, default=DEFAULT_QQ)
+    parser.add_argument("--old-qq", type=Path)
     args = parser.parse_args()
-    stage0 = args.stage0.resolve()
-    if not stage0.is_file():
-        raise SystemExit(f"Stage 0 compiler not found: {stage0}")
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "amd64"):
+        print("SKIP x86-64 Linux only")
+        return
+    if shutil.which("objdump") is None:
+        print("SKIP objdump not found")
+        return
+    compiler = args.qq.resolve()
+    if not compiler.is_file():
+        raise SystemExit(f"Compiler not found: {compiler}")
     expected_sum, *_ = oracle()
     expected = f"{expected_sum}\n"
     env = os.environ.copy()
@@ -272,28 +289,12 @@ def main() -> None:
         td = Path(temp)
         source = td / "last_byte_boundary.qq"
         source.write_text(fixture())
-        if args.candidate_compiler is None:
-            candidate = td / "qq-candidate"
-            run(
-                [
-                    str(stage0),
-                    "build",
-                    "--release",
-                    "-t",
-                    "x86_64-linux",
-                    "--verify-output",
-                    "-o",
-                    str(candidate),
-                    str(ROOT / "selfhost/src/main.qq"),
-                ],
-                env,
-            )
-        else:
-            candidate = args.candidate_compiler.resolve()
-            if not candidate.is_file():
-                raise SystemExit(f"Candidate compiler not found: {candidate}")
-        build_and_check(stage0, "stage0-fixture", source, expected, env, td)
-        build_and_check(candidate, "candidate-fixture", source, expected, env, td)
+        if args.old_qq is not None:
+            old_qq = args.old_qq.resolve()
+            if not old_qq.is_file():
+                raise SystemExit(f"Baseline compiler not found: {old_qq}")
+            build_and_check(old_qq, "baseline-fixture", source, expected, env, td, expect_inline=False)
+        build_and_check(compiler, "candidate-fixture", source, expected, env, td, expect_inline=True)
 
 
 if __name__ == "__main__":

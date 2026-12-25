@@ -43,6 +43,24 @@ test "No Content excludes even a zero length field, Reset Content allows it":
   hpack.enc_header(&b,":status",status,false); hpack.enc_header(&b,"content-length","0",false)
   assert(_accepts(b.as_str(),128)?==(status=="205"))
 
+_trailer_response(method,status str) bool!net|badh2 uses io net alloc:
+ cfg=h2.default_config(); ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?; srv=ln.accept()?
+ h2.write_frame(&srv,h2.FT_SETTINGS,0,0,"")?
+ first=str.buf_new(); hpack.enc_header(&first,":status",status,false)
+ h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,1,first.as_str())?
+ trailer=str.buf_new(); hpack.enc_header(&trailer,"repr-digest","sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",false)
+ h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,trailer.as_str())?
+ rq=h2.request(method,"example.test","http","/")
+ _=cli.send_timeout(&cfg,&rq,0,2000) !badh2 { return false } !limit { return false }
+ true
+
+test "HTTP/2 204 and 304 reject trailers while other responses accept them":
+ assert(!_trailer_response("GET","204")?)
+ assert(!_trailer_response("GET","304")?)
+ assert(_trailer_response("HEAD","200")?)
+ assert(_trailer_response("GET","200")?)
+
 _peer(preface,ack bool,window word,payload str) bool!net|badh2|limit uses io net alloc:
  cfg=h2.default_config(); cfg.clear_settings(); cfg.add_setting(h2.SET_INIT_WIN,window)
  ln=net.listen("127.0.0.1",0)?

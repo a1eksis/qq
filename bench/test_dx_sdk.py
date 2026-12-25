@@ -57,6 +57,12 @@ def check(qq, qqc, work):
     expected = [(i, s.index("&") + 1) for i, s in enumerate(packed.splitlines(), 1)
                 if "&" in s and not s.startswith("aligned(")]
     tools = (qq, qqc) if qqc else (qq,)
+    if os.name == "posix":
+        # Adding .qq would exceed the component limit, but the literal SDK file fits.
+        leaf = "x" * 255
+        (sdk / leaf).write_bytes(b"literal() int: 42\n")
+        for tool in tools:
+            assert run(tool, "check", "--json", "std/" + leaf, code=0)["ok"]
     for tool in tools:
         row, = run(tool, "check", "--json", "missing.qq")["errors"]
         assert (row["file"], row["line"], row["col"], row["code"]) == ("missing.qq", 2, 24, "E109"), row

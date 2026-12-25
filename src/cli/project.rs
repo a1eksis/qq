@@ -157,17 +157,16 @@ pub fn is_safe_rel_import(s: &str) -> bool {
     let mut segs = 0usize;
     for seg in s.split('/') {
         segs += 1;
-        if seg.is_empty() || segs > 64 || seg == "." || seg == ".." { return false; }
+        if seg.is_empty() || seg.len() > 255 || segs > 64 || seg == "." || seg == ".." { return false; }
         if seg.bytes().any(|b| b <= 0x1f || b == 0x7f || matches!(b, b'\\' | b':')) { return false; }
         if seg.ends_with('.') || seg.ends_with(' ') || is_win_dev_seg(seg) { return false; }
     }
     true
 }
 
-pub fn safe_join_file(base: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
-    if !is_safe_rel_import(rel) {
-        return Err(format!("unsafe import path '{rel}'"));
-    }
+pub(super) fn sdk_query_file(base: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
+    // Appending .qq can make a valid SDK filename too long. Still try the literal name.
+    if !is_safe_rel_import(rel) { return Ok(None); }
     let p = base.join(rel);
     if !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
         return Ok(None);
@@ -453,6 +452,10 @@ mod path_tests {
         }
         assert!(is_safe_rel_import(&vec!["a"; 64].join("/")));
         assert!(!is_safe_rel_import(&vec!["a"; 65].join("/")));
+        for part in ["a".repeat(255), "界".repeat(85)] {
+            assert!(is_safe_rel_import(&format!("src/{part}/file.qq")));
+            assert!(!is_safe_rel_import(&format!("src/{part}x/file.qq")));
+        }
         for ok in [
             "src", "src/main.qq", "a/b.qq", "a/..b", "app#1/start.qq", "code#1=app",
             "CONSOLE", "NULL", "AUXILIARY", "PRINTER", "COM0", "COM10", "LPT0", "LPT10",

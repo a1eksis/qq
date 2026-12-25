@@ -1,7 +1,7 @@
 use crate::ast::{Arena, Decl, ImportItems, Module, Program};
 use crate::check::{self, CheckOpts, Checked};
 use crate::cli::pkg_lock::{Packages, Source};
-use crate::cli::project::{Manifest, find_std_dir, is_safe_rel_import, safe_join_file, safe_join_file_cached};
+use crate::cli::project::{Manifest, find_std_dir, is_safe_rel_import, safe_join_file_cached, sdk_query_file};
 use crate::interp::RunResult;
 use crate::lexer;
 use crate::mir::{self, MirProgram};
@@ -83,9 +83,9 @@ pub(super) fn query_inputs(mut files: Vec<PathBuf>, fix: bool) -> Result<(Vec<Pa
             sdk = find_std_dir(mf.as_ref());
         }
         let Some(dir) = &sdk else { break };
-        if !sub.ends_with(".qq") && let Some(p) = safe_join_file(dir, &format!("{sub}.qq"))? {
+        if !sub.ends_with(".qq") && let Some(p) = sdk_query_file(dir, &format!("{sub}.qq"))? {
             *path = p;
-        } else if let Some(p) = safe_join_file(dir, sub)? {
+        } else if let Some(p) = sdk_query_file(dir, sub)? {
             *path = p;
         }
     }

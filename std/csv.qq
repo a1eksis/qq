@@ -225,8 +225,10 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
   return none
  st=pos; i=st; first=src[i]
  if first==d||first=='\n' { pos=i+1; trailing=first==d; return Field{val="" end_row=!trailing} }
- if first>'"'&&n-i>=2&&(src[i+1]==d||src[i+1]=='\n'):
-  pos=i+2; trailing=src[i+1]==d; return Field{val=src[i..i+1] end_row=!trailing}
+ if first>'"'&&n-i>=2:
+  b=src[i+1]
+  if b==d||b=='\n' { pos=i+2; trailing=b==d; return Field{val=src[i..i+1] end_row=!trailing} }
+  if b>'"'&&n-i>=3&&src[i+2]==d { pos=i+3; trailing=true; return Field{val=src[i..i+2] end_row=false} }
  if first=='"':
   cell,more=_read_quoted(scratch) !badquote { pos=n; trailing=false; fail badquote }
   trailing=more
@@ -235,9 +237,10 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
  while i<n:
   c byte
   if n-i>=8:
-   // Skip only to the first delimiter, quote, CR, LF or NUL. Later hits may be spurious.
    x=str_scan.u64_at(src,i)
-   m=(_hit(x^pat)|_hit(x^(_ONES*'"'))|_hit(x^(_ONES*'\r'))|_hit(x^(_ONES*'\n'))|_hit(x))&(_ONES<<7)
+   // NUL, quote, CR and LF share the high-bit test. The delimiter can be any byte.
+   a=(x-_ONES)|_breaks(x)
+   m=(_hit(x^pat)|(a&~x))&(_ONES<<7)
    if m==0 { i+=8; continue }
    lane=ctz(m)>>3; i+=lane; c=(x>>(lane<<3)) as byte
   else: c=src[i]
@@ -283,7 +286,9 @@ _parse_table<C>(src str,delim byte,max_rows uint,cols C) Table!badquote|limit us
   row_starts.push(cells.len)
  Table{=src pool cells row_starts}
 
-const _ONES=0x0101_0101_0101_0101
+const _ONES uint=0x0101_0101_0101_0101
+const _QUOTE=_ONES*'"'; const _CR=_ONES*'\r'; const _LF=_ONES*'\n'
+_breaks(x uint) uint: ((x^_QUOTE)-_ONES)|((x^_CR)-_ONES)|((x^_LF)-_ONES)
 // Subtraction may also flag the next byte. The first hit is exact in little endian.
 _hit(x uint) uint: (x-_ONES)&(~x)
 

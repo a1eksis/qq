@@ -18,7 +18,8 @@ def server(qq, root, **params):
     with stdio_process([qq, "lsp"], cwd=root, env=settings) as proc:
         c = Client(proc)
         caps = c.call("initialize", params)["capabilities"]
-        assert caps["textDocumentSync"] == 2 and caps["positionEncoding"] == "utf-16", caps
+        sync = caps["textDocumentSync"]
+        assert sync == {"openClose": True, "change": 2} and caps["positionEncoding"] == "utf-16", caps
         c.send("initialized", {})
         yield c
         assert c.call("shutdown", None) is None
@@ -128,6 +129,14 @@ def check_hints_symbols(qq, root):
         symbols = c.call("workspace/symbol", {"query": "look"})
         assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
         assert {s["location"]["uri"] for s in symbols} == {uri, (root / "closed.qq").as_uri()}, symbols
+        unsaved_path = root / "new_unsaved.qq"
+        unsaved_uri = unsaved_path.as_uri()
+        assert not unsaved_path.exists()
+        assert not c.edit("Open", "fresh_symbol() uint: 7\n", 4, unsaved_uri)
+        unsaved_symbols = c.call("workspace/symbol", {"query": "fresh_symbol"})
+        assert [s["name"] for s in unsaved_symbols] == ["fresh_symbol"], unsaved_symbols
+        assert unsaved_symbols[0]["location"]["uri"] == unsaved_uri
+        assert not c.edit("Close", uri=unsaved_uri)
         coverage_uri = (root / "coverage.qq").as_uri()
         coverage = (
             "_bool(n uint) bool!bad:\n if n==0: fail bad\n true\n"
@@ -187,6 +196,14 @@ def check_hints_symbols(qq, root):
     with server(qq, root, rootUri=root.as_uri()) as c:
         symbols = c.call("workspace/symbol", {"query": "look"})
         assert {s["name"] for s in symbols} == {"lookup", "lookup_more"}, symbols
+    rootless_path = root / "rootless_unsaved.qq"
+    with server(qq, root) as c:
+        rootless_uri = rootless_path.as_uri()
+        assert not rootless_path.exists()
+        assert not c.edit("Open", "rootless_symbol() uint: 9\n", 1, rootless_uri)
+        rootless_symbols = c.call("workspace/symbol", {"query": "rootless_symbol"})
+        assert [s["name"] for s in rootless_symbols] == ["rootless_symbol"], rootless_symbols
+        assert not c.edit("Close", uri=rootless_uri)
 
 
 def run(qq):

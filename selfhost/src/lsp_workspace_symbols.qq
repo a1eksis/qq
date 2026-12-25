@@ -9,6 +9,34 @@ pkg search(ctx const *Ctx,entries *Vec<Document>,roots const *Vec<Buf>,win bool,
  if !scan.files(ctx,entries,roots,win,&paths,&problem):
   paths.close()
   out.clear();out.push("[]");return out
+ scope=vec.new<Buf>()
+ if roots.len>0:
+  for ri..roots.len: scope.push(str.buf_from(roots[ri].as_str()))
+ elif ctx.files.len>0:
+  sp=pool.pool_new()
+  dir=source_path.parent(ctx.files[0].path,win)
+  mf=load.discover_manifest(&sp,dir,win)
+  if mf.err.len==0: scope.push(str.buf_from(if mf.found: mf.src_dir else: dir))
+ for ei..entries.len:
+  d=&entries[ei]
+  if d.path.len==0||!str.ends_with(d.path,".qq"): continue
+  inside=false
+  for ri..scope.len:
+   if pkg_cache.path_within(d.path,scope[ri].as_str()): {inside=true;break}
+  if !inside: continue
+  found=false
+  for pi..paths.len:
+   if paths[pi].as_str()==d.path: {found=true;break}
+  if found: continue
+  if paths.len>=load_overlay.EDITOR_MAX_MODULES*16:
+   paths.close();scope.close();out.clear();out.push("[]");return out
+  if d.text.len>load_overlay.EDITOR_MAX_FILE_BYTES||d.text.len>load_overlay.EDITOR_MAX_TOTAL_BYTES-scan.scanned:
+   paths.close();scope.close();out.clear();out.push("[]");return out
+  scan.scanned+=d.text.len
+  if d.text.len>load_overlay.EDITOR_MAX_TOTAL_BYTES-scan.selected:
+   paths.close();scope.close();out.clear();out.push("[]");return out
+  scan.selected+=d.text.len
+  paths.push(str.buf_from(d.path))
  count=0
  for pi..paths.len:
   path=&paths[pi]
@@ -50,6 +78,7 @@ pkg search(ctx const *Ctx,entries *Vec<Document>,roots const *Vec<Buf>,win bool,
    local.close()
    pkg_cache.free_str(source)
  paths.close()
+ scope.close()
  if out.len>2: out.push_byte(']')
  else { out.clear(); out.push("[]") }
  out

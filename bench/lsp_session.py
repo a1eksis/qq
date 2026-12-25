@@ -878,7 +878,8 @@ def run(qq, version, client=None, quickfix=False, n=0):
         init = c.call("initialize", {"capabilities": client or {}})
         assert init["serverInfo"]["version"] == version, init["serverInfo"]
         caps = init["capabilities"]
-        assert caps["textDocumentSync"] == 2 and caps.get("positionEncoding", "utf-16") == "utf-16"
+        assert caps["textDocumentSync"] == {"openClose": True, "change": 2}
+        assert caps.get("positionEncoding", "utf-16") == "utf-16"
         c.send("initialized", {})
         text = (client or {}).get("textDocument", {})
         check_borrow(c, text.get("publishDiagnostics", {}).get("relatedInformation", False))

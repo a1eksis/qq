@@ -70,50 +70,7 @@ jobs:
         run: ./selfhost/bootstrap.sh --install
 
       - name: Differential self-host tests (qq d)
-        shell: bash
-        run: |
-          set -euo pipefail
-          QQ_STD=std python3 - <<'PY'
-          from concurrent.futures import ThreadPoolExecutor
-          import glob, os, subprocess, sys
-
-          files = ["examples/dylib_math.qq", "examples/ledger.qq"]
-          if os.path.isfile("examples/frames.qq"):
-              files.append("examples/frames.qq")
-          files += sorted(glob.glob("tests/qq/*.qq")) + sorted(glob.glob("selfhost/tests/*.qq"))
-          # Schedule compiler-importing selfhost tests and largest files first (LPT).
-          files.sort(key=lambda p: (0 if p.startswith("selfhost/") else 1, -os.path.getsize(p), p))
-
-          focus = ["tests/qq/features.qq", "tests/qq/closures.qq", "tests/qq/aggregate_fields.qq"]
-          jobs = [(f, ["./bin/qq", "d", f]) for f in files] + [
-              ("aarch64-focus", ["./bin/qq", "d", "-t", "aarch64", "--release", *focus]),
-              ("wasm32-focus", ["./bin/qq", "t", "-t", "wasm32", "--release", *focus]),
-              ("wasm-par-dev", ["./bin/qq", "run", "-t", "wasm32", "tests/wasm_par_start.qq"]),
-              ("wasm-par-rel", ["./bin/qq", "run", "-t", "wasm32", "--release", "tests/wasm_par_start.qq"]),
-              ("wasm-abi", [sys.executable, "bench/wasm_abi.py", "--web", "--target", "aarch64"]),
-              ("web-bindings", [sys.executable, "bench/web_features.py", "--node-only"]),
-          ]
-
-          def run_one(item):
-              label, cmd = item
-              r = subprocess.run(cmd, capture_output=True, text=True)
-              return label, r.returncode, r.stdout.strip(), r.stderr.strip()
-
-          workers = max(1, min(os.cpu_count() or 3, 6))
-          with ThreadPoolExecutor(max_workers=workers) as ex:
-              results = list(ex.map(run_one, jobs))
-
-          failed = 0
-          for label, rc, out, err in results:
-              if rc != 0:
-                  failed += 1
-                  print(f"FAIL {label} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
-              elif out:
-                  print(f"  {label}: {out}")
-          if failed:
-              sys.exit(1)
-          print(f"OK: {len(results)} parallel qq d / focus jobs passed ({workers} workers)")
-          PY
+        run: python3 -B bench/ci_differential.py --target aarch64
 
       - name: Repro, C-ABI, ownership, installer, LSP/query, sqrt & safety oracles (parallel)
         shell: bash
@@ -422,6 +379,9 @@ jobs:
 
       - name: Security, Soundness & SCFG Regression Gate
         run: python3 bench/ci_regressions.py
+
+      - name: Differential self-host tests (qq d)
+        run: python3 -B bench/ci_differential.py --target x86_64-linux
 
       - name: High-level cross-backend interaction gate
         run: QQ_STD=std python3 bench/torture_highlevel.py --qq ./bin/qq --qqc ./target/release/qqc -j 2

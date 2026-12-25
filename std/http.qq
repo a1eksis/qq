@@ -408,7 +408,7 @@ Server.close() uses io: ln.close()
 
 // --- Zero-trust Post-Quantum HTTPS (HTTP/1.1 over `std/tls_net.TlsStream`) ---
 
-_send_tls_raw_deadline(ts *tls_net.TlsStream, req_wire, method str,
+pkg send_tls_raw_deadline(ts *tls_net.TlsStream, req_wire, method str,
  max_body, hdr_dl, tot_dl uint) Resp!TlsHttpErr uses io alloc net:
  ts.write_all_deadline(req_wire, tot_dl)?
  is_head = method == "HEAD"
@@ -418,21 +418,21 @@ _send_tls_raw_deadline(ts *tls_net.TlsStream, req_wire, method str,
 send_tls(ts *tls_net.TlsStream, method, host str, port uint, path, hdrs, body str,
  max_body uint, raw_order bool = false, keep_alive bool = false) Resp!TlsHttpErr uses io alloc net:
  rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443, keep_alive)?
- _send_tls_raw_deadline(ts, rb.as_str(), method, max_body,
+ send_tls_raw_deadline(ts, rb.as_str(), method, max_body,
   net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?, net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)?
 /// Sends and reads one TLS HTTP exchange within total `timeout_ms` (and optional tighter `header_timeout_ms`).
 send_tls_timeout(ts *tls_net.TlsStream, method, host str, port uint, path, hdrs, body str,
  max_body uint, timeout_ms int, raw_order bool = false,
  header_timeout_ms ?int = none, keep_alive bool = false) Resp!TlsHttpErr uses io alloc net:
- rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443, keep_alive)?
  tot = net.deadline_after(timeout_ms)?; hdr = if h = header_timeout_ms: net.deadline_after(h)? else: tot
- _send_tls_raw_deadline(ts, rb.as_str(), method, max_body, hdr, tot)?
+ rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443, keep_alive)?
+ send_tls_raw_deadline(ts, rb.as_str(), method, max_body, hdr, tot)?
 _request_pq_deadline(method, host str, port uint, path, hdrs, body, server_pk str,
  max_body uint, sni str, raw_order bool, hdr_dl, tot_dl uint) Resp!TlsDialErr uses net io alloc:
  rb = http_frame.build_req(method, host, port, path, hdrs, body, raw_order, 443)?
  rm = net.deadline_remaining(tot_dl); if rm == 0: fail net
  ts = tls_net.dial_pq_timeout(host, port, server_pk, if sni.len > 0: sni else: host, rm)?
- r = _send_tls_raw_deadline(&ts, rb.as_str(), method, max_body, hdr_dl, tot_dl)?
+ r = send_tls_raw_deadline(&ts, rb.as_str(), method, max_body, hdr_dl, tot_dl)?
  ts.shutdown_deadline(tot_dl); r
 /// Post-quantum `X25519MLKEM768` + `Ed25519` + `ChaCha20-Poly1305` HTTPS request over TCP.
 request_pq(method, host str, port uint, path, hdrs, body, server_pk str,

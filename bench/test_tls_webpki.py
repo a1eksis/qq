@@ -188,7 +188,9 @@ main() int uses io alloc net:
   address=f"{ep}/upload"
   use post=c.request("POST",address,"Authorization: Example local","hello",64,5000)?
   if post.status!=201||post.body()!="created": return 3
-  if c.idle()!=(if i<4: i+1 else: 4): return 4
+  invalid=false
+  _=c.request("POST",address,"Content-Length: 7","hello",64,5000) !badhttp: invalid=true
+  if !invalid||c.idle()!=(if i<4: i+1 else: 4): return 4
  for i..4:
   ep=os.argv(6-i)
   address=f"{ep}?x=1#local"

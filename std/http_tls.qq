@@ -1,6 +1,7 @@
 /// Sequential HTTPS requests with native TLS 1.3 and a bounded set of idle connections.
 
 import std/http
+import std/http_frame
 import std/http: TlsDialErr
 import std/net
 import std/str
@@ -61,27 +62,34 @@ Client._connect(host str,port,deadline uint) uint!TlsDialErr uses io net alloc:
  _pool.len-1
 
 /// Sends one request. The URL supplies the Host field and HTTPS origin. Redirects and retries are left to the caller.
+/// One network deadline covers the exchange. Synchronous DNS and macOS trust evaluation can take longer.
 /// Reuses a connection for the same host and port for up to 30 idle seconds. The least recently used entry is evicted first.
 Client.request(method,address str,headers str="",body str="",max_body uint=4_194_304,
  timeout_ms int=http.DEFAULT_TLS_REQUEST_TIMEOUT_MS) http.Resp!badurl|TlsDialErr uses io net alloc:
  if _closed: fail closed
+ deadline=net.deadline_after(timeout_ms)?
  u,raw=url.parse_target(address)?
  if u.scheme!="https": fail badurl
  if method=="CONNECT": fail badhttp
- deadline=net.deadline_after(timeout_ms)?
  path=str.buf_new()
  if raw.len==0: raw="/"
  elif raw[0]=='?':
   path.push("/"); path.push(raw); raw=path.as_str()
+ req=http_frame.build_req(method,u.host,u.port,raw,headers,body,false,443,true)?
+ if net.deadline_remaining(deadline)==0: fail net
  i=_connect(u.host,u.port,deadline)?
  failed=true
  defer: if failed: _remove(i)
- remaining=net.deadline_remaining(deadline)
- if remaining==0: fail net
- resp=http.send_tls_timeout(&_pool[i].stream,method,u.host,u.port,raw,headers,body,max_body,remaining,false,none,true)?
+ resp=http.send_tls_raw_deadline(&_pool[i].stream,req.as_str(),method,max_body,deadline,deadline)?
  failed=false
  if resp.should_keep_alive()&&!_pool[i].stream.peer_eof: _pool[i].used=clock_ns()
  else:
   last=_pool.swap_remove(i)
   last.shutdown(deadline)
  resp
+
+test "invalid HTTPS fields are rejected before loading a CA or connecting":
+ use c=client("/dev/null")
+ invalid=false
+ _=c.request("GET","https://127.0.0.1/","Host: another.test") !badhttp: invalid=true
+ assert(invalid&&c.idle()==0)

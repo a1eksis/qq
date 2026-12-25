@@ -503,6 +503,36 @@ def _map_linux64(
     return e_entry, sp, map_range
 
 
+def _boot_ns() -> int:
+    # Linux CLOCK_MONOTONIC stops during suspend. Darwin's includes it.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    if sys.platform == "darwin":
+        return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    if sys.platform == "win32":
+        import ctypes
+        ticks = ctypes.windll.kernel32.GetTickCount64
+        ticks.restype = ctypes.c_uint64
+        return ticks() * 1_000_000
+    raise OSError(22, "boot time unavailable")
+
+
+def _clock_gettime(uc: Uc, clock: int, tp: int) -> int:
+    try:
+        if clock == 0:
+            ns = time.time_ns()
+        elif clock == 1:
+            ns = time.monotonic_ns()
+        elif clock == 7:
+            ns = _boot_ns()
+        else:
+            return -22  # EINVAL
+    except OSError as exc:
+        return -(exc.errno or 22)
+    uc.mem_write(tp, struct.pack("<qq", *divmod(ns, 1_000_000_000)))
+    return 0
+
+
 def run_elf_arm64(
     binary: Path, hwcap: int = 0, argv: list[bytes] | None = None, *,
     env: tuple[bytes, ...] = (), fd_step: Callable | None = None,
@@ -589,9 +619,7 @@ def run_elf_arm64(
         elif nr == 101:  # nanosleep
             uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
         elif nr == 113:  # clock_gettime(clk_id, tp)
-            ns = time.time_ns() if x0 == 0 else time.monotonic_ns()
-            uc.mem_write(x1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
-            uc.reg_write(a64c.UC_ARM64_REG_X0, 0)
+            uc.reg_write(a64c.UC_ARM64_REG_X0, _clock_gettime(uc, x0, x1))
         elif nr == 123:  # sched_getaffinity(pid, cpusetsize, mask)
             assert x0 == 0 and x2 % 8 == 0
             if affinity is None or len(affinity) > x1:
@@ -923,6 +951,8 @@ def run_pe64(binary: Path) -> tuple[int, bytes, bytes]:
         elif fn == "QueryPerformanceCounter":
             uc.mem_write(a0, struct.pack("<Q", time.monotonic_ns()))
             set_ret(uc, 1)
+        elif fn == "GetTickCount64":
+            set_ret(uc, _boot_ns() // 1_000_000)
         elif fn == "GetSystemTimeAsFileTime":
             uc.mem_write(a0, struct.pack("<Q", time.time_ns() // 100 + 116_444_736_000_000_000))
         elif fn == "BCryptGenRandom":
@@ -1386,9 +1416,7 @@ def run_elf_rv64(
             allocs.pop(a0, None)
             uc.reg_write(rvc.UC_RISCV_REG_A0, new_addr)
         elif nr == 113:  # clock_gettime
-            ns = time.time_ns() if a0 == 0 else time.monotonic_ns()
-            uc.mem_write(a1, struct.pack("<QQ", ns // 1_000_000_000, ns % 1_000_000_000))
-            uc.reg_write(rvc.UC_RISCV_REG_A0, 0)
+            uc.reg_write(rvc.UC_RISCV_REG_A0, _clock_gettime(uc, a0, a1))
         elif nr == 123:  # sched_getaffinity
             assert a0 == 0 and a2 % 8 == 0
             if affinity is None or len(affinity) > a1:

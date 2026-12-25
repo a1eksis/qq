@@ -452,7 +452,7 @@ fn write_rt(c: &mut Ctx<'_>, out: &mut String, func: RuntimeFn, args: &[Local]) 
         }
         PrintU => { out.push_str("printf(\"%llu\\n\",(unsigned long long)"); c.write_val(out, LK::Int, a(0)); out.push(')'); }
         PrintI => { out.push_str("printf(\"%lld\\n\",(long long)(int64_t)"); c.write_val(out, LK::Int, a(0)); out.push(')'); }
-        PrintF => { out.push_str("printf(\"%.15g\\n\","); c.write_val(out, LK::F64, a(0)); out.push(')'); }
+        PrintF => { out.push_str("qq_rt_print_f("); c.write_val(out, LK::F64, a(0)); out.push(')'); }
         _ => {
             out.push_str(super::rt::rt_helper_name(func)); out.push('('); write_int_args(c, out, args); out.push(')');
         }

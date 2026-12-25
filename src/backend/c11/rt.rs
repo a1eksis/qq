@@ -214,6 +214,7 @@ bad:
         (u.has(UnixMs), "static int64_t qq_unix_ms(void){int64_t t=qq_clock_ms(0);return t<0?-1:t;}\n"),
         (u.has(Exit), exit_code),
         (u.any(&[PrintStr, EprintStr]), "static inline void qq_fputs(uint64_t p, uint64_t n, FILE *f) { if (n) fwrite((const void*)(uintptr_t)p, 1, (size_t)n, f); fputc('\\n', f); fflush(f); }\n"),
+        (u.has(PrintF), "static inline void qq_rt_print_f(double v) { if (v != v) printf(\"nan\\n\"); else printf(\"%.15g\\n\", v); }\n"),
     ];
     for (cond, code) in table {
         if cond { s.push_str(code); }

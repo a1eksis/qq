@@ -180,7 +180,7 @@ def check_help(qq, work, *, seed=False):
     commands = ("build run test t d check c sigs s explain sym find std impact refs context x "
                 "map m verify v ownership cost safety audit doc fmt view init serve lsp update get "
                 "add rm sync tidy list pkg-verify cache info").split()
-    advertised = {}
+    advertised = {"help": "help"}
     for row in top.decode().splitlines()[1:]:
         for item in row.split(" | "):
             names = item.split()[0].split("=")
@@ -194,7 +194,6 @@ def check_help(qq, work, *, seed=False):
         expected = run("version").stdout if cmd == "version" else explicit
         for flag in ("-h", "--help"):
             assert run(cmd, flag).stdout == expected, (cmd, flag)
-    run("help", "help")
     assert run("__unknown_command__", "--", "--help", status=2).stderr == unknown.stderr
     for args in [("help", "__unknown_command__"), ("__unknown_command__", "--help"), ("help", ""),
                  ("check", "--unknown-flag"), ("sigs", "--unknown-flag"), ("build", "--target")]:

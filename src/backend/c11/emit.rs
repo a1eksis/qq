@@ -442,7 +442,7 @@ fn write_rt(c: &mut Ctx<'_>, out: &mut String, func: RuntimeFn, args: &[Local]) 
             c.write_val(out, LK::Int, a(1)); out.push(')');
         }
         Free => { out.push_str("free("); c.write_val(out, LK::Ptr, a(0)); out.push(')'); }
-        CloseFd => { out.push_str("(uint64_t)(int64_t)close((int)"); c.write_val(out, LK::Int, a(0)); out.push(')'); }
+        CloseFd => { out.push_str("qq_close_fd("); c.write_val(out, LK::Int, a(0)); out.push(')'); }
         ArgsLen => out.push_str("(uint64_t)qq_argc"),
         ClockNs => out.push_str("qq_clock_ns()"),
         PrintStr | EprintStr => {

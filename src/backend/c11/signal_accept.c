@@ -1,4 +1,5 @@
 static uint64_t qq_tcp_accept(uint64_t fd) {
+ if(fd>INT32_MAX)return UINT64_MAX;
 #ifdef _WIN32
  int c;do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);
  if(c>=0){qq_nosigpipe(c);}

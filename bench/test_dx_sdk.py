@@ -124,6 +124,15 @@ def check(qq, qqc, work):
         explicit = run(tool, "check", "--json", "shadow.qq", local, literal=True)
         locations(explicit, sorted([str(local), "std/local.qq"]))
 
+    # A nested SDK file with the same leaf must never provide the lazy prelude.
+    (sdk / "str.qq").write_bytes(b"struct Buf: root uint\n")
+    (sdk / "one/str.qq").write_bytes(b"struct Buf: child uint\n")
+    for a, b in (("str", "one/str"), ("one/str", "str")):
+        (work / "prelude.qq").write_text(
+            f"import std/{a} as first\nimport std/{b} as second\nf(x *Buf) uint: x.root\n", encoding="utf-8")
+        for tool in tools:
+            assert run(tool, "check", "--json", "prelude.qq", code=0)["ok"]
+
     # A custom SDK may live under the manifest entry directory. Only an
     # explicit entry may receive fixes there, even in non-JSON mode.
     manifest = work / "qq.toml"

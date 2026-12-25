@@ -37,11 +37,10 @@ impl Checker<'_> {
     pub(super) fn register_modules(&mut self, modules: &mut [Module]) {
         for (mi, m) in modules.iter().enumerate() {
             self.mod_names.insert(m.name.clone(), mi);
-            if m.is_std && matches!(m.name.as_str(), "str" | "std_str") {
-                self.mod_names.insert("std/str".into(), mi);
-            }
-            if m.is_std && matches!(m.name.as_str(), "vec" | "std_vec") {
-                self.mod_names.insert("std/vec".into(), mi);
+            match self.std_source(m) {
+                Some("str") => { self.mod_names.insert("std/str".into(), mi); }
+                Some("vec") => { self.mod_names.insert("std/vec".into(), mi); }
+                _ => {}
             }
         }
         for (mi, m) in modules.iter_mut().enumerate() {
@@ -187,12 +186,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn resolve_prelude_mod(&self, mi: usize, name: &str, pred: fn(&Self, usize, &str) -> bool) -> Option<usize> {
-        let (std_alt, short) = match name {
-            "Vec" => ("std_vec", "vec"),
-            "Buf" => ("std_str", "str"),
+        let key = match name {
+            "Vec" => "std/vec",
+            "Buf" => "std/str",
             _ => return None,
         };
-        let &tmi = self.mod_names.get(std_alt).or_else(|| self.mod_names.get(short))?;
+        let &tmi = self.mod_names.get(key)?;
         (tmi != mi && self.modules[tmi].is_std && pred(self, tmi, name) && !self.hidden(mi, tmi, name)).then_some(tmi)
     }
 

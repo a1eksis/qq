@@ -114,6 +114,29 @@ g(s str) bool: s.is_digit()
 h(s str,text uint,str uint): _=s.trim()
 """, must_contain=("'starts_with' (call 'text.starts_with' with the string first)",
                    "'is_digit' (see 'qq std str')", "'trim' (see 'qq std str')"), selfhost_strict=True),
+    # User modules can occupy both short names before the SDK is loaded.
+    Case("sdk_collision_aliases", "cap", "run", "pass", """import user/str as a
+import user/std_str as b
+import user/vec as c
+import user/std_vec as d
+import std/str as text
+import std/vec as list
+check(v const *Vec<uint>,s const *Buf):
+ assert(v[0]==10 && s[0]=='1')
+main() uses alloc:
+ use v=list.new<uint>()
+ v.push(a.num()+b.num()+c.num()+d.num())
+ for n in v:
+  use s=f"{n}"
+  assert(text.trim(s.as_str())=="10")
+  check(&v,&s)
+""", extra_files=tuple((f"user/{name}.qq", f"num() uint: {i}\n")
+                       for i, name in enumerate(("str", "std_str", "vec", "std_vec"), 1)),
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("sdk_collision_prelude", "cap", "check", "pass",
+         "import user/std_str as a\nimport user/std_vec as b\nf(x *Buf,y *Vec<uint>) uint: a.size(x)+b.size(y)\n",
+         extra_files=(("user/std_str.qq", "size(x *Buf) uint: x.len\n"),
+                      ("user/std_vec.qq", "size(x *Vec<uint>) uint: x.len\n")), selfhost_strict=True),
     # A package boundary is independent of a file's module name or local alias.
     *[
         Case("pkg_" + label, "cap", "check", verdict, src + "\n",

@@ -415,12 +415,13 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
   logical = if win: source_path.logical(&lsp,np,true) else: np
   cdir = source_path.parent(logical,win)
   mnm = if cur.forced.len > 0: cur.forced else: str.path_stem(logical)
+  suffix=count
   if seen_n.has(mnm):
    prefix=if cur.in_std: "std" else: path_base(cdir)
    valid=prefix.len>0&&str.is_alpha(prefix[0])
    for b in prefix: if !str.is_alnum(b) { valid=false; break }
    base=join3(&lsp,if valid: prefix else: "mod","_",mnm)
-   mnm=base; suffix=count
+   mnm=base
    while seen_n.has(mnm) { mnm=join_u(&lsp,join2(&lsp,base,"_"),suffix); suffix++ }
   seen_n.set(mnm, 1)
   slot=if docs.len>0 && (count==0 || (!cur.in_std && (cur.pkg_idx==NO || opened.live(&ps,cur.pkg_idx)))): opened.names.get(logical) ?? NO else: NO
@@ -430,7 +431,10 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
   fallback=cur.in_std && tstd.len==0
   replay=mid<plan.edges.len
   sdk=source_path.sdk_name(&lsp,&cur,sdir_c,trusted || fallback)
-  if replay && (ctx.files[mid].sdk_name!=sdk || !plan.matches(ctx,mid,np,mnm,src,trusted,fallback)):
+  // Later modules still see the numbered name reserved above. Only lookup uses the prelude key.
+  sdk_suffix=if suffix!=mid && trusted && (sdk in "std/str.qq","std/vec.qq"): suffix-1 else: 0
+  if sdk_suffix!=0: mnm=sdk[..sdk.len-3]
+  if replay && (ctx.files[mid].sdk_name!=sdk || ctx.files[mid].sdk_suffix!=sdk_suffix || !plan.matches(ctx,mid,np,mnm,src,trusted,fallback)):
    // The queue only refers to roots and the verified prefix. Parse this read in place.
    tail.save(plan,ctx,mid)
    plan.rewind(ctx,mid,tail.end!=0); replay=false
@@ -440,7 +444,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
   else:
    if !str.is_utf8(src) { free_str(src); ok=load_error(ctx,join2(&lsp,"qqc: invalid UTF-8 source: ",np)); break }
    np_c = ctx.sp.dup(np); mnm_c = ctx.sp.dup(mnm)
-   file=File{=src path=np_c}
+   file=File{=src path=np_c =sdk_suffix}
    if sdk.len>0: file.sdk_name=ctx.sp.dup(sdk)
    if mid<tail.end:
     old=ctx.files[mid].src

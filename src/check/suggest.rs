@@ -66,15 +66,21 @@ impl<'a> Choice<'a> {
 
 impl Checker<'_> {
     // Import aliases and loader suffixes can differ from the SDK path.
-    pub(super) fn std_name(&self, mi: usize) -> Option<&str> {
-        let m = self.modules.get(mi)?;
+    pub(super) fn std_source<'m>(&'m self, m: &'m Module) -> Option<&'m str> {
         if !m.is_std { return None; }
         let src = self.sm.files.get(m.file.0 as usize)?;
-        let path = match src.sdk_name.as_deref() {
-            Some(label) => label.strip_prefix("std/")?,
-            None => src.path.as_ref()?.file_name()?.to_str()?,
+        let path = if let Some(label) = &src.sdk_name {
+            label.strip_prefix("std/")?
+        } else if let Some(path) = &src.path {
+            path.file_name()?.to_str()?
+        } else {
+            return Some(m.name.strip_prefix("std_").unwrap_or(&m.name));
         };
-        let name = path.strip_suffix(".qq")?;
+        path.strip_suffix(".qq")
+    }
+
+    pub(super) fn std_name(&self, mi: usize) -> Option<&str> {
+        let name = self.std_source(self.modules.get(mi)?)?;
         name.split('/').all(|s| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(name)
     }

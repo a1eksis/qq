@@ -198,6 +198,11 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
             for part in sub { name.push('/'); name.push_str(&part.to_string_lossy()); }
             Some(name)
         } else { None };
+        let prelude = match sdk_path.and_then(Path::to_str) {
+            Some("str.qq") => Some("std/str"),
+            Some("vec.qq") => Some("std/vec"),
+            _ => None,
+        };
         let mi = *seen_paths.entry(canon).or_insert(modules.len());
         if let Some((source, slot)) = from {
             modules[source].imports[slot].target = Some(mi);
@@ -207,6 +212,7 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
             continue;
         }
         let mut mod_name = owner.as_ref().filter(|_| entry).cloned().unwrap_or_else(|| mod_name_of(&path));
+        let mut suffix = mi;
         if seen_names.contains(&mod_name) {
             let parent = path.parent().and_then(Path::file_name).and_then(|s| s.to_str());
             let prefix = if is_std { "std" } else {
@@ -215,13 +221,14 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
             };
             let base = format!("{prefix}_{mod_name}");
             mod_name.clone_from(&base);
-            let mut suffix = mi;
             while seen_names.contains(&mod_name) {
                 mod_name = format!("{base}_{suffix}");
                 suffix += 1;
             }
         }
+        // Reserve the numbered name before using the prelude key for semantic lookup.
         seen_names.insert(mod_name.clone());
+        if suffix != mi && is_std && let Some(key) = prelude { mod_name = key.into(); }
 
         // Use the exact source bytes that participated in the package hash.
         let src = if let Some(name) = &owner {
@@ -240,9 +247,9 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
         let fid = sm.add(label, Some(path.clone()), src);
         sm.files[fid.0 as usize].in_sdk = in_sdk;
         if in_sdk && trusted_dir.is_none() {
-            let missing = match mod_name.as_str() {
-                "vec" | "std_vec" => Some("unknown generic type 'Vec'"),
-                "str" | "std_str" => Some("unknown type 'Buf'"),
+            let missing = match prelude {
+                Some("std/vec") => Some("unknown generic type 'Vec'"),
+                Some("std/str") => Some("unknown type 'Buf'"),
                 _ => None,
             };
             fallback.push((fid, missing));
@@ -277,8 +284,8 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
 
         let refs = super::peer_refs::collect(&arena, &m);
         if let Some(ref sd) = std_dir {
-            for (sym, mname, file) in [("Vec", "vec", "vec.qq"), ("Buf", "str", "str.qq")] {
-                if refs.contains(sym) && m.name != mname && !mod_shadows_prelude(&m, sym)
+            for (sym, file) in [("Vec", "vec.qq"), ("Buf", "str.qq")] {
+                if refs.contains(sym) && !mod_shadows_prelude(&m, sym)
                     && let Ok(Some(p)) = safe_join_file_cached(sd, file, &mut search.canons)
                 { queue.push_back((Source::local(p), None)); }
             }

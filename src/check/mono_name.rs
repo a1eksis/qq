@@ -145,8 +145,9 @@ pub(super) fn has_compact_fn_name_collision(
     name: &str,
 ) -> bool {
     is_compact_name(name)
-        && fns.iter().any(|f| f.module == module && f.recv == recv
-            && f.recv_enum == recv_enum && f.name == name)
+        && fns.iter().any(|f| {
+            f.module == module && f.recv == recv && f.recv_enum == recv_enum && f.name == name
+        })
 }
 
 fn compact_prefix(base: &str) -> String {
@@ -215,7 +216,10 @@ fn hash_ty(types: &TypeArena, modules: &[Module], ty: TyId, h: &mut Hasher) {
         }
         Ty::Struct(sid) => {
             let s = &types.structs[sid.0 as usize];
-            if s.name.starts_with("__tup$") {
+            if let Some(sig) = s.erased_signature {
+                h.update(&[17]);
+                hash_ty(types, modules, sig, h);
+            } else if s.name.starts_with("__tup$") {
                 h.update(&[16]);
                 h.update_u64(s.fields.len() as u64);
                 for f in &s.fields {

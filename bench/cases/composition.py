@@ -7,6 +7,7 @@ from .destruction import _TRACE
 from .mono_names import (
     _compact_enum_method_case,
     _compact_fn_collision,
+    _compact_ownedfn_collision,
     _compact_method_collision,
 )
 
@@ -263,6 +264,8 @@ bad(raw uint):
     Case("compose_compact_name_collision", "cap", "check", "err:E020", _compact_name_collision(),
          must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
     Case("compose_compact_fn_collision", "cap", "check", "err:E020", _compact_fn_collision(),
+         must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
+    Case("compose_compact_ownedfn_collision", "cap", "check", "err:E020", _compact_ownedfn_collision(),
          must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
     Case("compose_compact_method_collision", "cap", "check", "err:E020", _compact_method_collision(),
          must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),

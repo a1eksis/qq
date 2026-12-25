@@ -183,6 +183,13 @@ main() uses alloc io:
  bad_dt.fmt_rfc3339(&buf)
  if buf.len == 0: out.push("time_fmt_imin_off_empty;")
 
+ // Clamping a valid leap day to a non-leap maximum year must keep RFC 3339 valid.
+ buf.clear()
+ time.DateTime{year=10000 month=2 day=29}.fmt_rfc3339(&buf)
+ clipped_ok = true
+ clipped = time.parse_rfc3339(buf.as_str()) !_: { clipped_ok = false; time.DateTime{} }
+ if !clipped_ok || buf.as_str() != "9999-02-28T00:00:00Z" || clipped.day != 28: out.push("time_fmt_year_clamp;")
+
  if out.len > 0:
   use m = str.buf_new(); m.push("BUG:"); m.push(out.as_str()); puts(m.as_str())
  else:

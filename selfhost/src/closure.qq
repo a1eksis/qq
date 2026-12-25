@@ -435,11 +435,15 @@ resolve_bounds(fc *FnCtx) uses alloc mem io:
 // One diagnostic per source closure and effect set, even across instantiations.
 report_effects(fc *chk.FnCtx, fid uint) uses alloc mem io:
  ctx=fc.sm.ctx; fp=&fc.sm.fns[fid]
- miss=fp.inf_eff & (fp.closure_forbid as uint)
+ forbidden=fp.closure_forbid as uint
+ miss=fp.inf_eff & forbidden
  if miss==0: return
  fi=fp.file; ln=fp.line; col=fp.col
- msg = pool.join2(&ctx.sp, "closure performs undeclared effect(s): ", safety_util.fmt_eff(&ctx.sp, miss))
+ prefix=pool.join3(&ctx.sp,"closure performs undeclared effect(s): ",safety_util.fmt_eff(&ctx.sp,miss)," (callback permits ")
  for d in ctx.diags:
-  if d.file == fi && d.line == ln && d.col == col && d.msg == msg: return
+  if d.file == fi && d.line == ln && d.col == col && str.starts_with(d.msg,prefix): return
+ allowed=EFF_ENF & ~forbidden
+ limit=if allowed==0: "no enforced effects" else: pool.join2(&ctx.sp,"only ",safety_util.fmt_eff(&ctx.sp,allowed))
+ msg=pool.join3(&ctx.sp,prefix,limit,")")
  orig = eff_blame.blame_fn_effect(fc, fid, miss)
  err_fix_at(ctx, "E105", fi, ln, col, msg, FX_NONE, 0, "", origin=orig.loc, origin_reason=orig.reason, origin_cs=orig.cs, origin_cn=orig.cn)

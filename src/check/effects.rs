@@ -211,13 +211,14 @@ impl Checker<'_> {
             if forbidden.is_empty() { continue; }
             let f = &self.fns[id.0 as usize];
             let miss = Effects(f.inferred_effects.0 & forbidden.0);
-            if !miss.is_empty() { invalid.push((f.span, miss, id)); }
+            if !miss.is_empty() { invalid.push((f.span, miss, id, Effects::ENFORCED.diff(forbidden))); }
         }
-        invalid.sort_unstable_by_key(|(span, miss, id)| (span.file, span.start, miss.0, id.0));
+        invalid.sort_unstable_by_key(|(span, miss, id, _)| (span.file, span.start, miss.0, id.0));
         invalid.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-        for (span, miss, id) in invalid {
+        for (span, miss, id, allowed) in invalid {
+            let limit = if allowed.is_empty() { "no enforced effects".into() } else { format!("only {}", allowed.format()) };
             let origin = self.blame_fn_effect(arena, id.0 as usize, miss);
-            self.diags.error("E105", span, format!("closure performs undeclared effect(s): {}", miss.format()));
+            self.diags.error("E105", span, format!("closure performs undeclared effect(s): {} (callback permits {limit})", miss.format()));
             self.diags.items.last_mut().unwrap().origin = origin;
         }
         for (fid, ..) in &self.fn_bodies {

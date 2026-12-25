@@ -1,0 +1,188 @@
+// Regression tests for x64 SSE2 DAG multi-clamp histogram bounds propagation.
+// Covers overlapping, reversed, widening, narrowing, shifted, negative-to-positive,
+// and deep constant clamp chains across full vector lanes and scalar tail lanes.
+
+_clamp_hi10_lo50_lo0(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v > 10: v = 10
+  if v < 50: v = 50
+  if v < 0: v = 0
+  dst[i] = v
+  hist[v as uint]++
+
+_clamp_reversed_narrow(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v > 255: v = 255
+  if v < 0: v = 0
+  if v > 10: v = 10
+  dst[i] = v
+  hist[v as uint]++
+
+_clamp_neg_then_pos(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v > -5: v = -5
+  if v < 3: v = 3
+  dst[i] = v
+  hist[v as uint]++
+
+_clamp_neg_then_pos_hi(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v < -10: v = -10
+  if v > -2: v = -2
+  if v < 4: v = 4
+  if v > 7: v = 7
+  dst[i] = v
+  hist[v as uint]++
+
+_clamp_shift_hi10_lo50_lo0(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v > 10: v = 10
+  if v < 50: v = 50
+  if v < 0: v = 0
+  dst[i] = v
+  hist[(v >> 1) as uint]++
+
+_clamp_shift_normal(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v < 0: v = 0
+  if v > 31: v = 31
+  dst[i] = v
+  hist[(v >> 2) as uint]++
+
+_clamp_deep_six(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v < -100: v = -100
+  if v > 200: v = 200
+  if v > 12: v = 12
+  if v < 20: v = 20
+  if v > 15: v = 15
+  if v < 0: v = 0
+  dst[i] = v
+  hist[v as uint]++
+
+_clamp_dyn_then_const(src []i32, dst []i32, hist []uint, dyn i32):
+ for i..src.len:
+  v = src[i]
+  if v < dyn: v = dyn
+  if v < 0: v = 0
+  if v > 7: v = 7
+  dst[i] = v
+  hist[v as uint]++
+
+_clamp_i32_min_bound(src []i32, dst []i32, hist []uint):
+ for i..src.len:
+  v = src[i]
+  if v > -2147483648: v = -2147483648
+  if v < 2: v = 2
+  if v > 5: v = 5
+  dst[i] = v
+  hist[v as uint]++
+
+test "widening multi-clamp min(10) max(50) max(0) writes exact index 50":
+ src i32[19] = [-1000, -1, 0, 5, 10, 11, 49, 50, 51, 100, -50, 7, 10, 60, 200, -9, 3, 50, 999]
+ dst i32[19]
+ hist uint[64]
+ _clamp_hi10_lo50_lo0(src[..], dst[..], hist[..])
+ for i..src.len: assert(dst[i] == 50)
+ assert(hist[50] == 19)
+ for j..hist.len:
+  if j != 50: assert(hist[j] == 0)
+
+test "reversed narrowing clamp min(255) max(0) min(10) keeps exact [0, 10]":
+ src i32[18] = [-50, -1, 0, 1, 2, 5, 9, 10, 11, 100, 255, 256, 1000, -2, 3, 10, 4, 0]
+ dst i32[18]
+ hist uint[11]
+ _clamp_reversed_narrow(src[..], dst[..], hist[..])
+ exp_hist uint[11]
+ for i..src.len:
+  ev = src[i]
+  if ev > 255: ev = 255
+  if ev < 0: ev = 0
+  if ev > 10: ev = 10
+  assert(dst[i] == ev)
+  exp_hist[ev as uint]++
+ for j..11: assert(hist[j] == exp_hist[j])
+
+test "negative upper clamp followed by positive lower clamp resolves to exact positive point":
+ src i32[17] = [-100, -5, -4, 0, 3, 10, 100, -1, 2, 4, 8, -20, 0, 1, 2, 3, 99]
+ dst i32[17]
+ hist uint[8]
+ _clamp_neg_then_pos(src[..], dst[..], hist[..])
+ for i..src.len: assert(dst[i] == 3)
+ assert(hist[3] == 17)
+ for j..hist.len:
+  if j != 3: assert(hist[j] == 0)
+
+test "four-step negative to positive clamp chain writes exact index 4":
+ src i32[17] = [-50, -10, -5, -2, 0, 3, 4, 5, 7, 100, -1, 2, 6, 8, 9, -99, 4]
+ dst i32[17]
+ hist uint[8]
+ _clamp_neg_then_pos_hi(src[..], dst[..], hist[..])
+ for i..src.len: assert(dst[i] == 4)
+ assert(hist[4] == 17)
+ for j..hist.len:
+  if j != 4: assert(hist[j] == 0)
+
+test "shifted histogram with widening and normal clamps matches scalar":
+ src i32[19] = [-100, -1, 0, 4, 8, 12, 16, 20, 24, 28, 31, 32, 50, 100, -7, 3, 15, 29, 40]
+ dst1 i32[19]
+ hist1 uint[26]
+ _clamp_shift_hi10_lo50_lo0(src[..], dst1[..], hist1[..])
+ for i..src.len: assert(dst1[i] == 50)
+ assert(hist1[25] == 19)
+ for j..hist1.len:
+  if j != 25: assert(hist1[j] == 0)
+
+ dst2 i32[19]
+ hist2 uint[8]
+ _clamp_shift_normal(src[..], dst2[..], hist2[..])
+ exp2 uint[8]
+ for i..src.len:
+  ev = src[i]
+  if ev < 0: ev = 0
+  if ev > 31: ev = 31
+  assert(dst2[i] == ev)
+  exp2[(ev >> 2) as uint]++
+ for j..8: assert(hist2[j] == exp2[j])
+
+test "six-step clamp chain beyond four nodes computes exact point 15":
+ src i32[19] = [-500, -100, -1, 0, 11, 12, 15, 19, 20, 21, 199, 200, 500, 7, 8, 9, 10, 14, 16]
+ dst i32[19]
+ hist uint[16]
+ _clamp_deep_six(src[..], dst[..], hist[..])
+ for i..src.len: assert(dst[i] == 15)
+ assert(hist[15] == 19)
+ for j..hist.len:
+  if j != 15: assert(hist[j] == 0)
+
+test "dynamic inner clamp followed by constant suffix clamps safely into [0, 7]":
+ src i32[17] = [-10, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -5, 2, 7, 100]
+ dst i32[17]
+ hist uint[8]
+ _clamp_dyn_then_const(src[..], dst[..], hist[..], 4)
+ exp uint[8]
+ for i..src.len:
+  ev = src[i]
+  if ev < 4: ev = 4
+  if ev < 0: ev = 0
+  if ev > 7: ev = 7
+  assert(dst[i] == ev)
+  exp[ev as uint]++
+ for j..8: assert(hist[j] == exp[j])
+
+test "i32 minimum constant bound followed by positive clamp resolves to 2":
+ src i32[17] = [-2147483648, -1, 0, 1, 2, 3, 5, 2147483647, -100, 4, 6, 7, 8, 9, 10, 11, 12]
+ dst i32[17]
+ hist uint[6]
+ _clamp_i32_min_bound(src[..], dst[..], hist[..])
+ for i..src.len: assert(dst[i] == 2)
+ assert(hist[2] == 17)
+ for j..hist.len:
+  if j != 2: assert(hist[j] == 0)

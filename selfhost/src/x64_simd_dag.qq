@@ -199,17 +199,22 @@ _dag_try_hist_inc(g *XGen, d *_Dag, sid, ilid uint) bool:
 
 // Extracts static non-negative clamp bounds `[lo, hi]` from `_OP_ICLAMP` chain ending at `nid`.
 _dag_iclamp_bounds(g *XGen, d *_Dag, nid uint) (bool, int, int):
- has_lo = false; has_hi = false; lo = 0 as int; hi = 0 as int; cur = nid
- for _step..4:
+ subs byte[12]
+ vals int[12]
+ cnt = 0 as uint; cur = nid
+ for _step..12:
   if cur >= d.n_nodes: break
   nd = d.nodes[cur]
   if nd.op != _OP_ICLAMP: break
   c = x64_opt.const_u64(g.sm, d.sp_eid[nd.b - 0x100])
   if !c.ok: break
-  kv = (c.v as i32) as int
-  if nd.sub == 1 && !has_lo { has_lo = true; lo = kv }
-  elif nd.sub == 0 && !has_hi { has_hi = true; hi = kv }
-  cur = nd.a
+  subs[cnt] = nd.sub; vals[cnt] = (c.v as i32) as int; cnt++; cur = nd.a
+ has_lo = false; has_hi = false
+ lo = (0 - 2147483648) as int; hi = 2147483647 as int
+ while cnt > 0:
+  cnt--; kv = vals[cnt]
+  if subs[cnt] == 1 { has_lo = true; if kv > lo { lo = kv }; if kv > hi { hi = kv } }
+  else { has_hi = true; if kv < hi { hi = kv }; if kv < lo { lo = kv } }
  (has_lo && has_hi && lo >= 0 && hi >= lo, lo, hi)
 
 pkg try_dag_vec(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses alloc mem:

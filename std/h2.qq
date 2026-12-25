@@ -261,7 +261,7 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
    got_end=(f.flags&FL_END_STREAM)!=0
   elif f.ftype in FT_HEADERS,FT_CONT:
    if f.ftype==FT_HEADERS&&got_hdr&&resp.status in 204,304: fail badh2
-   _proc_hdr(sid,max_hl,&f,&hblk,&in_hdr,&hdr_es,&got_end,&got_hdr,&has_cl,&cl_val,&interim,&cont_n,&resp)?
+   _proc_hdr(sid,max_hl,r.method,&f,&hblk,&in_hdr,&hdr_es,&got_end,&got_hdr,&has_cl,&cl_val,&interim,&cont_n,&resp)?
   else:
    _control(sid,&conn_win,&stream_win,&f,&goaway,dl)?
    if f.ftype==FT_GOAWAY { goaway_last=goaway as word; got_goaway=true; if (sid as uint)>goaway: fail badh2 }
@@ -315,7 +315,7 @@ H2Conn._control(sid word,conn_win,stream_win *int,f *Frame,goaway *uint,dl uint)
   last=read_u32_be(ps,0)&_MAX_WIN; last<=*goaway else badh2
   *goaway=last
  elif f.ftype==FT_RST { ps.len==4&&f.sid<next_sid&&(f.sid&1)!=0 else badh2 }
-H2Conn._proc_hdr(sid word,max_hl uint,f *Frame,hblk *str.Buf,in_hdr,hdr_es,got_end,got_hdr,has_cl *bool,cl_val,interim,cont_n *uint,resp *H2Resp)!badh2|limit uses alloc:
+H2Conn._proc_hdr(sid word,max_hl uint,method str,f *Frame,hblk *str.Buf,in_hdr,hdr_es,got_end,got_hdr,has_cl *bool,cl_val,interim,cont_n *uint,resp *H2Resp)!badh2|limit uses alloc:
  ps=f.payload.as_str()
  if f.ftype==FT_HEADERS:
   f.sid==sid&&!*got_end&&(!*got_hdr||(f.flags&FL_END_STREAM)!=0) else badh2
@@ -328,7 +328,7 @@ H2Conn._proc_hdr(sid word,max_hl uint,f *Frame,hblk *str.Buf,in_hdr,hdr_es,got_e
  *in_hdr=(f.flags&FL_END_HEADERS)==0
  if *in_hdr { hblk.push(ps); return }
  if hblk.len>0 { hblk.push(ps); ps=hblk.as_str() }
- if !h2_hdr.finish_hdrs(&dt,max_hl,ps,*hdr_es,got_hdr,got_end,interim,has_cl,cl_val,&resp.status,&resp.hdr_buf,&resp.hdrs):
+ if !h2_hdr.finish_hdrs(&dt,max_hl,ps,*hdr_es,method,got_hdr,got_end,interim,has_cl,cl_val,&resp.status,&resp.hdr_buf,&resp.hdrs):
   // Keep the previous error tag when a large block still fails after decoding.
   if ps.len>max_hl: fail limit
   fail badh2

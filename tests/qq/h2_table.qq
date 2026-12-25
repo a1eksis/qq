@@ -87,3 +87,13 @@ test "Successful CONNECT opens a tunnel and excludes trailers":
   rq=h2.request("CONNECT","one.test:443","","")
   rs=cli.send_timeout(&cfg,&rq,2,2000) !badh2 { assert(status=="200"||status=="299"); continue }
   assert((rs.status==201&&rs.body=="hi")||rs.status==403)
+
+test "Reject Content-Length on successful CONNECT responses":
+ cfg=h2.default_config(); cli,srv=_pair(&cfg)?; dl=net.deadline_after(2000)?
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?
+ block=str.buf_new(); hpack.enc_header(&block,":status","200",false); hpack.enc_header(&block,"content-length","1",false)
+ h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,1,block.as_str(),dl)?
+ h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_END_STREAM,1,"x",dl)?
+ rq=h2.request("CONNECT","one.test:443","","")
+ rejected=false; _=cli.send_timeout(&cfg,&rq,2,2000) !badh2 { rejected=true; h2.H2Resp{} }
+ assert(rejected&&cli.dead&&!cli.c.nonblock)

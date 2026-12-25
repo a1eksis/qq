@@ -1,9 +1,10 @@
 /// Cooperative async reactor (`net.Poller`, timers, cancellation, cross-thread `Waker`).
 
 import std/vec
+import std/cell
+import std/sync
 import std/net
 import std/rand
-import std/sync
 
 READY=0; PENDING_IO=1; PENDING_TIMER=2; DONE=3
 const _UMAX=0xffff_ffff_ffff_ffff
@@ -68,124 +69,116 @@ Waker.drain() uses io sync:
 /// Close both sockets of the wakeup pair.
 Waker.close() uses io { rx.close(); tx.close() }
 
-struct Task: poll fn(uint) Step, arg uint, step Step, pslot,gen uint
-struct Runtime: tasks vec.Vec<Task>, poller net.Poller
+// One counter increment at runtime creation keeps cancellation handles local even after moving a runtime.
+mut _origins sync.Atomic=sync.atomic(1)
 
-/// Create an empty cooperative runtime with its own I/O poller.
-runtime() Runtime uses alloc: Runtime{poller=net.poller()}
+// A slot keeps its index across growth. Only a waiting slot owns a task.
+// For a finished slot, link holds the next free index. For pending I/O it holds the poller index.
+struct _Slot<T>: step Step, link,gen uint, task cell.Cell<?T>
 
-/// Schedule `poll(arg)` and return its task ID. Finished task IDs can be reused.
-Runtime.spawn(poll fn(uint) Step,arg uint) uint uses alloc:
- for i..tasks.len:
-  t=tasks[i]
-  if t.step.state==DONE { tasks[i]=Task{=poll arg step=ready() gen=t.gen+1}; return i }
- id=tasks.len; tasks.push(Task{=poll arg step=ready()}); id
+/// Runtime for owned tasks with a `poll(turn async.Turn<T>) async.Step` method.
+/// Task fields must own their data. For example, use a `str.Buf` for text.
+struct Runtime<T>: _slots vec.Vec<_Slot<T>>, _poller net.Poller, _origin,_gen,_free,_active uint
+/// Scheduling handle borrowed for one call to a task's `poll` method.
+struct Turn<T>: _rt *Runtime<T>, _id TaskId
+/// A task handle local to the runtime that scheduled it.
+struct TaskId: _origin,_slot,_gen uint
 
-/// Stop polling the task currently at tid. Ignore finished or out-of-range IDs.
-Runtime.cancel(tid uint) { if tid<tasks.len&&tasks[tid].step.state!=DONE: tasks[tid].step=done() }
+/// Create an empty runtime. Use an enum for tasks with different kinds of state.
+runtime<T>() Runtime<T> uses alloc sync: Runtime<T>{_poller=net.poller() _origin=_origins.inc() _free=_UMAX}
+
+/// Move a task into this runtime. A handle expires when its task stops.
+Runtime<T>.spawn(task T) TaskId uses alloc:
+ id=if _free==_UMAX: _slots.len else: _free
+ _gen++; assert(_gen!=0)
+ slot=_Slot<T>{step=ready() gen=_gen task=cell.new<?T>(task)}
+ if id==_slots.len: _slots.push(slot)
+ else { _free=_slots[id].link; _slots.set(id,slot) }
+ _active++
+ TaskId{=_origin _slot=id =_gen}
+
+Runtime<T>._finish(id uint):
+ _slots[id].step=done()
+ _slots[id].gen=0
+ _slots[id].link=_free
+ _free=id
+ _active--
+
+/// Drop a waiting task now or a running task when its poll returns. Ignore expired and foreign handles.
+Runtime<T>.cancel(task TaskId):
+ id=task._slot
+ if task._origin!=_origin||id>=_slots.len||_slots[id].gen!=task._gen: return
+ _finish(id)
+ _slots[id].task.set(none)
+
+/// Return the ID of the task being polled.
+Turn<T>.id() TaskId: _id
+/// Schedule a task for the next turn, even if a canceled task left an empty slot.
+Turn<T>.spawn(task T) TaskId uses alloc: _rt.spawn(task)
+/// Cancel a task, including the current one.
+Turn<T>.cancel(id TaskId): _rt.cancel(id)
 
 /// Count runnable tasks and tasks waiting for I/O or a timer.
-Runtime.active_count() uint { n=0; for t in tasks { if t.step.state!=DONE: n++ }; n }
+Runtime<T>.active_count() uint: _active
 
-/// Polls each runnable task once per turn, checking I/O even if a peer keeps yielding ready().
-Runtime.run()!net uses alloc io net sync:
- while true:
-  now=0; ran=false; io_wait=false
-  for i..tasks.len:
-   t=tasks[i]
-   if t.step.state==PENDING_TIMER:
+// Poll an owned task outside its slot. The callback can grow the vector or replace this slot.
+// Return true if the task joined the I/O wait set.
+Runtime<T>._poll_one(id,gen uint,owned ?T) bool uses alloc io net sync:
+ task=owned else { assert(false); return false }
+ ns=task.poll(Turn<T>{_rt=self _id=TaskId{=_origin _slot=id _gen=gen}})
+ if _slots[id].gen!=gen: return false
+ if ns.state>=DONE||(ns.state==PENDING_IO&&!ns._valid_io()):
+  _finish(id)
+  return false
+ if ns.state==READY: _slots[id].step.state=READY
+ else: _slots[id].step=ns
+ _slots[id].task.set(task)
+ ns.state==PENDING_IO
+
+/// Poll each runnable task once per turn, checking I/O even if a peer keeps yielding `ready()`.
+Runtime<T>.run()!net uses alloc io net sync:
+ while _active>0:
+  through=_gen; now=0; ran=false; io_wait=false
+  for i.._slots.len:
+   gen=_slots[i].gen
+   if gen>through: continue
+   state=_slots[i].step.state
+   if state==PENDING_TIMER:
     if now==0: now=clock_ns()
-    if now<t.step.wake_ns: continue
-   elif t.step.state!=READY:
-    if t.step.state==PENDING_IO: io_wait=true
-    elif t.step.state!=DONE: tasks[i].step=done()
+    if now<_slots[i].step.wake_ns: continue
+   elif state!=READY:
+    if state==PENDING_IO: io_wait=true
     continue
    ran=true
-   ns=t.poll(t.arg)
-   if tasks[i].gen!=t.gen||tasks[i].step.state==DONE: continue
-   if ns.state==PENDING_IO: io_wait=true
-   tasks[i].step=if ns.state>DONE||(ns.state==PENDING_IO&&!ns._valid_io()): done() else: ns
+   owned=_slots[i].task.replace(none)
+   if _poll_one(i,gen,owned): io_wait=true
   if ran&&!io_wait: continue
-  // Callbacks can reuse slots. Rebuild the wait set and poll with zero timeout if work remains.
-  poller.clear(); timeout int=-1; min_wake=0; has_timer=false
-  for i..tasks.len:
-   s=tasks[i].step
+  // Polling a task can reuse slots. Rebuild the wait set and poll with zero timeout if work remains.
+  _poller.clear(); timeout int=-1; min_wake=0; has_timer=false
+  for i.._slots.len:
+   s=_slots[i].step
    if s.state==READY: timeout=0
    elif s.state==PENDING_IO:
-    if !s._valid_io() { tasks[i].step=done(); continue }
-    tasks[i].pslot=poller.len(); poller.add(s.fd,s.events)
+    _slots[i].link=_poller.len(); _poller.add(s.fd,s.events)
    elif s.state==PENDING_TIMER:
     if !has_timer||s.wake_ns<min_wake { min_wake=s.wake_ns; has_timer=true }
   if has_timer&&timeout<0:
    now=clock_ns()
    if min_wake<=now: timeout=0
    else { ms=((min_wake-now-1)/1_000_000)+1; timeout=(if ms>0x7fff_ffff: 0x7fff_ffff else: ms) as int }
-  if poller.len()>0:
-   _=poller.wait(timeout)?
-   for i..tasks.len:
-    t=tasks[i]
-    if t.step.state==PENDING_IO&&poller.revents(t.pslot)!=0: tasks[i].step=ready()
+  if _poller.len()>0:
+   _=_poller.wait(timeout)?
+   for i.._slots.len:
+    if _slots[i].step.state==PENDING_IO&&_poller.revents(_slots[i].link)!=0: _slots[i].step=ready()
   elif timeout<0: break
   elif timeout>0: sleep_ns(min_wake-now)
+ assert(_active==0)
+ _slots.clear(); _free=_UMAX
 
-/// Discard the task list and close the poller without running pending tasks.
-Runtime.close() uses alloc { tasks.close(); poller.close() }
+/// Drop all pending tasks and close the poller without polling again.
+Runtime<T>.close() uses alloc { _active=0; _free=_UMAX; _slots.close(); _poller.close() }
 
-struct WakeCtx: w *Waker, flag *sync.Atomic, hits uint
-_wake_poll(raw uint) Step uses io mem sync { c=raw as *WakeCtx; if c.flag.load()!=0 { c.w.drain(); c.hits++; return done() }; wait_read(c.w.fd()) }
-_wake_bg(raw uint) uses io mem sync { c=raw as *WakeCtx; sleep_ns(2_000_000); c.flag.store(1); _=c.w.wake() }
-
-test "async Waker cross-thread wakeup and cancel":
- w=waker()?; flag=sync.atomic(0); ctx=WakeCtx{w=&w flag=&flag}; rt=runtime()
- _=rt.spawn(_wake_poll,(&ctx) as uint)
- th=sync.spawn(_wake_bg,(&ctx) as uint)?
- rt.run()?; _=th.join()
- assert(ctx.hits==1&&flag.load()==1)
-
-struct MultiCtx: w *Waker, sent,seen sync.Atomic, target uint
-_multi_poll(raw uint) Step uses io mem sync { c=raw as *MultiCtx; c.w.drain(); s=c.sent.load(); c.seen.store(s); if s>=c.target: done() else: wait_read(c.w.fd()) }
-_multi_bg(raw uint) uses io mem sync { c=raw as *MultiCtx; for i..c.target { _=c.sent.inc(); _=c.w.wake(); while c.seen.load()<=i: _=0 } }
-
-struct CancelCtx: rt *Runtime, tid,hits uint
-_self_cancel_poll(raw uint) Step uses mem { c=raw as *CancelCtx; c.hits++; c.rt.cancel(c.tid); ready() }
-_bad_fd_poll(raw uint) Step uses mem { p=raw as *uint; n=*p; *p=n+1; if n==0: wait_read(-1) else: Step{state=PENDING_IO fd=0 events=net.POLL_ERR} }
-_timer_poll(raw uint) Step uses io mem { p=raw as *uint; n=*p; *p=n+1; if n==0: wait_ns(0) elif n==1: wait_ns(1_000_000) else: done() }
-
-test "async multi-wake drain, self-cancel, cancel-after-DONE, invalid-fd":
- w=waker()?; mc=MultiCtx{w=&w sent=sync.atomic(0) seen=sync.atomic(0) target=200}; rt=runtime()
- _=rt.spawn(_multi_poll,(&mc) as uint); th=sync.spawn(_multi_bg,(&mc) as uint)?
- rt.run()?; _=th.join(); assert(mc.sent.load()==200&&mc.seen.load()==200)
- cc=CancelCtx{rt=&rt}; cc.tid=rt.spawn(_self_cancel_poll,(&cc) as uint)
- bad_hits=0; bad_tid=rt.spawn(_bad_fd_poll,(&bad_hits) as uint); _=rt.spawn(_bad_fd_poll,(&bad_hits) as uint)
- rt.run()?; assert(cc.hits==1&&bad_hits==2&&rt.active_count()==0)
- rt.cancel(cc.tid); rt.cancel(bad_tid); rt.cancel(999); assert(rt.active_count()==0)
- rt.run()?
- thits=0; t0=rt.spawn(_timer_poll,(&thits) as uint); assert(t0==0)
- rt.run()?; assert(thits==3&&rt.active_count()==0)
- sat=wait_ns(_UMAX); assert(sat.state==PENDING_TIMER&&sat.wake_ns==_UMAX)
+test "closed wakeups and timer saturation":
  wc=Waker{rx=net.TcpStream{fd=-1} tx=net.TcpStream{fd=-1}}
  assert(!wc.wake()); wc.drain()
-
-struct _Fair: fd int, ticks,seen uint, waiting bool
-
-_yield(raw uint) Step uses mem:
- c=raw as *_Fair; c.ticks++
- if c.ticks<8: ready() else: done()
-
-_on_read(raw uint) Step uses mem:
- c=raw as *_Fair
- if !c.waiting { c.waiting=true; return wait_read(c.fd) }
- c.seen=c.ticks
- done()
-
-test "async polls readable sockets alongside runnable tasks":
- w=waker()?
- ok=w.wake()
- assert(ok&&w.rx.poll_read(1000))
- rt=runtime()
- for first..2:
-  c=_Fair{fd=w.fd()}; p=(&c) as uint
-  if first==0 { _=rt.spawn(_on_read,p); _=rt.spawn(_yield,p) }
-  else { _=rt.spawn(_yield,p); _=rt.spawn(_on_read,p) }
-  rt.run()?
-  assert(c.seen==first+1&&c.ticks==8&&rt.active_count()==0)
+ sat=wait_ns(_UMAX); assert(sat.state==PENDING_TIMER&&sat.wake_ns==_UMAX)

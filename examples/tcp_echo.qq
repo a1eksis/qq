@@ -2,6 +2,7 @@
 
 import std/net
 import std/par
+import std/sync
 import std/async
 
 const _MSG = "ping-qq"
@@ -26,22 +27,18 @@ test "tcp loopback echo":
  assert(echo[..] as str == _MSG)
  assert(server.join())
 
-struct AsyncCnt:
- step uint
- sum uint
+struct AsyncCnt: step uint, sum par.Shared<sync.Atomic>
 
-_tick(raw uint) async.Step uses mem:
- c = raw as *AsyncCnt
- c.sum += c.step
- c.step++
- if c.step <= 5: async.ready() else: async.done()
+AsyncCnt.poll(_ async.Turn<AsyncCnt>) async.Step uses sync:
+ _ = sum.as_ref().add(step)
+ step++
+ if step <= 5: async.ready() else: async.done()
 
 test "async cooperative runtime":
- rt = async.runtime()
- c1 = AsyncCnt{step=1}
- c2 = AsyncCnt{step=1}
- // The runtime polls both counters on this thread before they go out of scope.
- rt.spawn(_tick, (&c1) as uint)
- rt.spawn(_tick, (&c2) as uint)
+ rt = async.runtime<AsyncCnt>()
+ a = par.shared(sync.atomic(0))
+ b = par.shared(sync.atomic(0))
+ rt.spawn(AsyncCnt{step=1 sum=a.clone()})
+ rt.spawn(AsyncCnt{step=1 sum=b.clone()})
  rt.run()?
- assert(c1.sum == 15 && c2.sum == 15)
+ assert(a.as_ref().load() == 15 && b.as_ref().load() == 15)

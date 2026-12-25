@@ -1,0 +1,119 @@
+import std/async.*
+import std/net
+import std/par
+import std/sync
+
+struct _Signals: w Waker, sent,seen,target uint
+struct _Wait: events par.SharedLock<_Signals>
+
+_Wait.poll(_ Turn<_Wait>) Step uses io sync:
+ guard=events.lock(); s=guard.as_mut()
+ s.w.drain(); s.seen=s.sent
+ next=if s.seen>=s.target: done() else: wait_read(s.w.fd())
+ guard.close(); events.wake_all()
+ next
+
+_wake_bg(events par.SharedLock<_Signals>) uses alloc io sync:
+ target=events.with(|s| s.target)
+ if target==1: sleep_ns(2_000_000)
+ for i..target:
+  guard=events.lock(); s=guard.as_mut()
+  s.sent=i+1; _=s.w.wake()
+  guard.close()
+  events.wait_while(|p| p.seen<=i)
+
+test "async Waker signals across threads and drains repeated wakeups":
+ for n in [1,200]:
+  events=par.shared_lock(_Signals{w=waker()? target=n})
+  rt=runtime<_Wait>()
+  _=rt.spawn(_Wait{events=events.clone()})
+  th=par.go_void(_wake_bg,events.clone())?
+  rt.run() !net:
+   guard=events.lock(); guard.as_mut().seen=n; guard.close(); events.wake_all()
+   fail net
+  _=th.join()
+  assert(events.strong_count()==1&&events.with(|s| s.sent==n&&s.seen==n))
+
+struct _Probe: hits par.Shared<sync.Atomic>, mode uint
+
+_Probe.poll(turn Turn<_Probe>) Step uses io alloc sync:
+ n=hits.as_ref().inc()
+ if mode==0 { turn.cancel(turn.id()); return ready() }
+ if mode==1: return if n==0: wait_read(-1) else: Step{state=PENDING_IO fd=0 events=net.POLL_ERR}
+ if mode==2: return if n==0: wait_ns(0) elif n==1: wait_ns(1_000_000) else: done()
+ if mode==3:
+  peer=turn.spawn(_Probe{hits=hits.clone() mode=4})
+  turn.cancel(turn.id()); turn.cancel(peer)
+  for _..33: _=turn.spawn(_Probe{hits=hits.clone() mode=4})
+  turn.cancel(peer)
+  assert(hits.strong_count()==35)
+ done()
+
+test "async self-cancel, invalid descriptors and timers drop their state":
+ hits=par.shared(sync.atomic(0)); bad=par.shared(sync.atomic(0)); rt=runtime<_Probe>()
+ first=rt.spawn(_Probe{hits=hits.clone()})
+ id=rt.spawn(_Probe{hits=bad.clone() mode=1}); _=rt.spawn(_Probe{hits=bad.clone() mode=1})
+ rt.run()?
+ assert(hits.as_ref().load()==1&&bad.as_ref().load()==2&&rt.active_count()==0)
+ rt.cancel(first); rt.cancel(id); rt.run()?
+ assert(hits.strong_count()==1&&bad.strong_count()==1)
+ hits.as_ref().store(0)
+ _=rt.spawn(_Probe{hits=hits.clone() mode=2})
+ rt.cancel(first)
+ rt.run()?
+ assert(hits.as_ref().load()==3&&hits.strong_count()==1)
+
+test "async replacement survives a stale poll result and growth, then drops exactly once":
+ hits=par.shared(sync.atomic(0)); rt=runtime<_Probe>()
+ _=rt.spawn(_Probe{hits=hits.clone() mode=3})
+ rt.run()?
+ assert(hits.as_ref().load()==34&&hits.strong_count()==1&&rt.active_count()==0)
+ id=rt.spawn(_Probe{hits=hits.clone()})
+ _=rt.spawn(_Probe{hits=hits.clone()})
+ rt.cancel(id)
+ assert(hits.strong_count()==2&&rt.active_count()==1)
+ rt.close()
+ assert(hits.strong_count()==1&&hits.as_ref().load()==34)
+
+struct _Fair: ticks,seen uint
+struct _Actor: tally par.SharedLock<_Fair>, fd int, waiting bool
+
+_Actor.poll(_ Turn<_Actor>) Step uses sync:
+ if fd>=0&&!waiting { waiting=true; return wait_read(fd) }
+ g=tally.lock(); c=g.get()
+ if fd<0 { c.ticks++; g.set(c); return if c.ticks<8: ready() else: done() }
+ c.seen=c.ticks; g.set(c)
+ done()
+
+test "async polls readable sockets alongside runnable tasks":
+ w=waker()?
+ ok=w.wake()
+ assert(ok&&w.rx.poll_read(1000))
+ rt=runtime<_Actor>()
+ for first..2:
+  tally=par.shared_lock(_Fair{})
+  for i..2: _=rt.spawn(_Actor{tally=tally.clone() fd=if first==i: w.fd() else: -1})
+  rt.run()?
+  c=tally.get()
+  assert(c.seen==first+1&&c.ticks==8&&rt.active_count()==0)
+
+struct _Order: log par.Shared<sync.Atomic>, label uint
+
+_Order.poll(turn Turn<_Order>) Step uses alloc sync:
+ a=log.as_ref()
+ a.store(a.load()*10+label)
+ if label==1: _=turn.spawn(_Order{log=log.clone() label=3})
+ done()
+
+test "a foreign handle cannot cancel a task and a reused slot waits for the next turn":
+ log=par.shared(sync.atomic(0))
+ other=runtime<_Order>()
+ foreign=other.spawn(_Order{log=log.clone() label=9})
+ other.cancel(foreign)
+ rt=runtime<_Order>()
+ _=rt.spawn(_Order{log=log.clone() label=1})
+ hole=rt.spawn(_Order{log=log.clone() label=9})
+ _=rt.spawn(_Order{log=log.clone() label=2})
+ rt.cancel(foreign); rt.cancel(hole)
+ rt.run()?
+ assert(log.as_ref().load()==123&&log.strong_count()==1)

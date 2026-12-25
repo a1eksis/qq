@@ -235,11 +235,12 @@ def check(qqc: Path, qq: Path) -> None:
         run(qqc, ["run", "-t", "native", f"-L{lib_dir}", "-lqqprobe", str(source)], root, runtime_env)
 
         large_source = root / "large.qq"
+        payload = "A" * 600_000
         large_source.write_text(
             'extern "qq_ffi_probe" probe() i32 uses io mem\n'
             'main() int uses io mem:\n'
             ' if probe()!=7: return 1\n'
-            f' io.print("{"A" * 600_000}")\n'
+            f' io.print("{payload}")\n'
             ' 0\n'
         )
         emitted_c = root / "large.c"
@@ -248,6 +249,8 @@ def check(qqc: Path, qq: Path) -> None:
         split_output = root / "split-linked-app"
         run(qqc, ["build", "-t", "native", "-L", str(lib_dir), "-l", "qqprobe",
                   "-o", str(split_output), str(large_source)], root, env)
+        printed = run(split_output, [], root, runtime_env).stdout
+        assert printed == payload, f"split native output mismatch ({len(printed)} bytes)"
 
         tests = root / "link_test.qq"
         tests.write_text(

@@ -92,6 +92,18 @@ class ReportTests(unittest.TestCase):
             if row.startswith("|") and rows[index + 1].startswith("| ---"):
                 self.assertEqual(row.count("|"), rows[index + 1].count("|"), row)
 
+    def test_task_scope_caveats(self):
+        data = report()
+        data["meta"]["platform"] = "Linux x86_64"
+        text = render_markdown(data)
+        self.assertIn("`04_kv_json` task uses `std/json`", text)
+        self.assertIn("task-specific scanners in Rust and C", text)
+        self.assertIn("`05_crc32` task uses bundled `std/bytes.crc32`", text)
+        self.assertIn("CPUID-gated PCLMULQDQ/SSE4.1", text)
+        self.assertIn("Rust and C update a 256-entry table one byte at a time", text)
+        self.assertIn("Go and Python use their standard-library CRC-32 helpers", text)
+        self.assertNotIn("PCLMULQDQ", render_markdown(report()))
+
     def test_slower_qq(self):
         text = render_markdown(report(tools=[("c", "clang"), ("go", "go"), ("rust", "rustc"), ("python", "python3")]))
         self.assertIn("| **Median** | **9.0** | **3.0** | **3.0**", text)

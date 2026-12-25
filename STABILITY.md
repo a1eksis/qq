@@ -38,7 +38,7 @@ Each public module in `std/` has an API stability tier. Passing an implementatio
 | Tier | Modules | Verification baseline |
 | --- | --- | --- |
 | `Stable v0.7+` | `bytes`, `cell`, `errors`, `io`, `iter`, `map`, `mem`, `os`, `path`, `str`, `str_float`, `str_hex`, `str_int`, `str_scan`, `vec` | Cross-backend strict-borrow tests and the core `std` checks |
-| `Evolving` | `async`, `box`, `collections`, `context`, `map_hash`, `map_iter`, `owned_map`, `par`, `sort`, `sort_radix`, `sync`, `sync_pool` | Ownership checks and [threaded stress tests](bench/torture_tsan.py) |
+| `Evolving` | `async`, `box`, `channel`, `collections`, `context`, `map_hash`, `map_iter`, `owned_map`, `par`, `sort`, `sort_radix`, `sync`, `sync_pool` | Ownership checks and [threaded stress tests](bench/torture_tsan.py) |
 | `Evolving` | `bufio`, `cli`, `fs`, `fs_at`, `fs_ops`, `fs_walk`, `glob`, `kv`, `mock`, `net`, `time` | I/O limits, [filesystem traversal](bench/test_fs_traversal.py) and [recovery tests](bench/test_kv_recovery.py) |
 | `Evolving` | `aead`, `crypto`, `decimal`, `ed25519`, `pq`, `rand`, `sha3`, `sha512`, `uuid`, `x25519` | Test vectors, input bounds and error handling |
 | `Evolving` | `csv`, `encoding`, `gzip`, `gzip_enc`, `gzip_tables`, `html`, `html_scan`, `json`, `json_builder`, `json_ext`, `png`, `regex`, `regex_ext`, `regex_glob`, `serde`, `tar`, `template`, `template_compile`, `template_html`, `toml`, `toml_idx`, `toml_scalar`, `unicode`, `xml`, `xml_decl`, `xml_name`, `yaml`, `yaml_idx`, `zip` | Resource limits, malformed inputs and [bounded parser fuzzing](bench/fuzz_tier3_parsers.py) |

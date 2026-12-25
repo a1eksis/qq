@@ -18,7 +18,8 @@ SOURCE = ROOT / "tests/qq/numeric_runtime_edges.qq"
 FUZZ_SOURCE = ROOT / "tests/qq/print_f_g15_edges.qq"
 EXPECTED = (
     b"nan\nnan\nnan\nnan\nnan\ninf\n-inf\n0\n-0\n1.23456789012346\n4.94065645841247e-324\n1e+308\n"
-    b"-134230117523190\n134230117523192\n8.51030949818698e-262\n0.0001\n1e+15\n1.79769313486232e+308\n"
+    b"-134230117523190\n134230117523192\n8.51030949818698e-262\n0.0001\n1e+15\n"
+    b"999999999999999\n1e+15\n-1e+15\n1.79769313486232e+308\n"
 )
 
 

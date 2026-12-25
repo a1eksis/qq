@@ -434,7 +434,8 @@ _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint, stmt bool) uint:
    safety_chk.check_field_privacy(fc,sid,fi,ex.file,lf.line,lf.col)
   elif fc.report: suggest.literal_field(fc, st, &ex, i)
   ft = if fi != NO: fc.sm.sfields[si.f_s + fi].ty else: T_ERR
-  ccall.check_initializer(fc, lf.val, ft, ex.file, lf.line, lf.col)
+  value=fc.sm.ctx.exprs[lf.val]
+  ccall.check_initializer(fc,lf.val,ft,value.file,value.line,value.col)
  fc.sm.einfo[id].ord_s = os; fc.sm.einfo[id].ord_n = n
  st
 
@@ -448,16 +449,21 @@ _check_arr_lit(fc *FnCtx, ex Expr, ein uint) uint:
  best = if ee == NO && ex.b > 1: numeric.best_array_elem(fc, ex.a, ex.b) else: 0
  ft = check_expr(fc, fc.sm.ctx.ids[ex.a + best], ee)
  ety = if ee != NO: ee else: ft
- if ee != NO: _=ccall.check_iface_box(fc, fc.sm.ctx.ids[ex.a + best], ft, ee, ex.file, ex.line, ex.col)
  for i..ex.b:
   if i == best: continue
   el = fc.sm.ctx.ids[ex.a + i]
   exp = if ee == NO: numeric.peer_exp(fc, el, ety) else: ety
   t = check_expr_m(fc, el, exp, if ee==NO: MODE_PEER else: 0)
-  if ee == NO && fc.sm.can_widen(ety, t): ety = t
-  else: _=ccall.check_iface_box(fc, el, t, ety, ex.file, ex.line, ex.col)
- if ety==T_VOID && fc.report: _=infer.value_error(fc,fc.sm.ctx.ids[ex.a])
- safety_chk.check_arr_const(fc, ex.a, ex.b, ety)
+  if ee == NO && t != T_ERR && fc.sm.can_widen(ety, t): ety = t
+ if ety==T_VOID && fc.report:
+  if fc.in_fp { fc.need_rep=true; return fc.sm.mk_array(ety,ex.b) }
+  for i..ex.b: if fc.sm.einfo[fc.sm.ctx.ids[ex.a+i]].ty==T_VOID: return infer.value_error(fc,fc.sm.ctx.ids[ex.a+i])
+ // Check each element once, after later elements have widened the view.
+ view=fc.sm.is_slice_like(fc.sm.unwrap_opts(ety))
+ for i..ex.b:
+  el=fc.sm.ctx.ids[ex.a+i]; t=fc.sm.einfo[el].ty
+  if t==ety && !view: continue
+  v=fc.sm.ctx.exprs[el]; _=ccall.check_iface_box(fc,el,t,ety,v.file,v.line,v.col)
  fc.sm.mk_array(ety, ex.b)
 
 _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:

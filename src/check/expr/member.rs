@@ -156,33 +156,26 @@ impl Checker<'_> {
             Ty::Bytes | Ty::Str => Some(self.types.u8_),
             _ => None,
         });
-        let Some(&first) = elems.first() else { return self.types.array(elem_exp.unwrap_or(self.types.u64_), 0); };
+        if elems.is_empty() { return self.types.array(elem_exp.unwrap_or(self.types.u64_), 0); }
         let best = if elem_exp.is_none() && elems.len() > 1 { self.best_array_elem(arena, ctx, elems) } else { 0 };
         let ft = self.check_expr(arena, ctx, elems[best], elem_exp);
         let mut et = elem_exp.unwrap_or(ft);
-        if let Some(exp) = elem_exp { self.check_compat_expr(arena, ctx, elems[best], ft, exp, arena.get_expr(elems[best]).1); }
         for (i, &el) in elems.iter().enumerate() {
             if i == best { continue; }
             let (mode, exp) = if elem_exp.is_none() { (MODE_PEER, self.peer_exp(arena, ctx, el, et)) } else { (MODE_VAL, Some(et)) };
             let t = self.check_expr_inner(arena, ctx, el, exp, mode);
-            if elem_exp.is_none() && self.types.can_widen(et, t) { et = t; }
-            else { self.check_compat_expr(arena, ctx, el, t, et, arena.get_expr(el).1); }
+            if elem_exp.is_none() && t != self.types.error && self.types.can_widen(et, t) { et = t; }
         }
-        if ctx.report && et == self.types.void { return self.value_error(ctx, arena.get_expr(first).1); }
-        let et_in = self.types.unwrap_opts(et);
-        if ctx.report && self.types.is_slice_like(et_in) {
-            for &el in elems {
-                if self.packed_arr_exprs.contains(&el) {
-                    self.diags.error("E116", arena.get_expr(el).1, "cannot slice unaligned packed struct field");
-                }
-            }
+        if ctx.report && et == self.types.void {
+            let bad = elems.iter().copied().find(|e| self.expr_ty[e.0 as usize] == et).unwrap_or(elems[best]);
+            return self.value_error(ctx, arena.get_expr(bad).1);
         }
-        if ctx.report && !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(et_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
-            for &el in elems {
-                if self.const_arr_exprs.contains(&el) {
-                    self.diags.error("E114", arena.get_expr(el).1, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
-                }
-            }
+        // Later elements can widen a mutable view to a read-only one. Check
+        // every conversion once, against the final element type.
+        let view = self.types.is_slice_like(self.types.unwrap_opts(et));
+        for &el in elems {
+            let ty = self.expr_ty[el.0 as usize];
+            if ty != et || view { self.check_compat_expr(arena, ctx, el, ty, et, arena.get_expr(el).1); }
         }
         self.types.array(et, elems.len() as u64)
     }

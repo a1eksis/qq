@@ -47,6 +47,7 @@ struct Vm:
  // The backing vector owns fixed storage. Only [stack_low, hp) is initialized on the host.
  stack_low uint
  stdout, stderr Buf
+ pend_mask, expr_mask, stmt_mask uint
 
 is_scalar(sm *Sema, ty uint) bool: ty <= T_F64 || bk_util.is_scalar(sm, ty)
 has_sret(sm *Sema, ty uint) bool: bk_util.has_sret(sm, ty)
@@ -226,6 +227,9 @@ vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
   lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() fn_tco_ok=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>() frames=vec.with_cap<Frame>(16)
   stdout=str.buf_new() stderr=str.buf_new()
  }
+ vm.pend_mask = interp_ops.action_mask(&sm.drops.pend_map)
+ vm.expr_mask = interp_ops.action_mask(&sm.drops.expr_act_map)
+ vm.stmt_mask = interp_ops.action_mask(&sm.drops.stmt_act_map)
  goff = 0; lim = MEM_END - GLOB_BASE
  for gi..sm.globals.len:
   gt = sm.globals[gi].ty; al = sm.ty_align(gt); a = if al < 1: 1 else: al; sz = sm.ty_size(gt)
@@ -445,11 +449,11 @@ _bi_sha256(vm *Vm, a0, a1, p0, p1 uint) uses alloc mem:
 
 set_drop_flag(vm *Vm, fl uint, val byte) uses alloc mem { if fl != NO && vm.flow == FL_NONE: wr_u8(vm, loc_addr(vm, fl), val as uint) }
 apply_expr_acts(vm *Vm, eid uint) uses alloc mem:
- if vm.cur_fn == NO || vm.flow != FL_NONE: return
+ if (vm.expr_mask & (1 << (eid & 63))) == 0 || vm.cur_fn == NO || vm.flow != FL_NONE: return
  s, n = drop_plan.expr_acts(vm.sm, eid)
  for i..n { a = vm.sm.drops.flag_acts[s + i]; set_drop_flag(vm, a.flag_lid, a.val) }
 apply_stmt_acts(vm *Vm, sid uint) uses alloc mem:
- if vm.cur_fn == NO || vm.flow != FL_NONE: return
+ if (vm.stmt_mask & (1 << (sid & 63))) == 0 || vm.cur_fn == NO || vm.flow != FL_NONE: return
  s, n = drop_plan.stmt_acts(vm.sm, sid)
  for i..n { a = vm.sm.drops.flag_acts[s + i]; set_drop_flag(vm, a.flag_lid, a.val) }
 push_imp(vm *Vm, lid uint, init_live bool) uses alloc mem:

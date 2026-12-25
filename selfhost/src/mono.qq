@@ -132,7 +132,7 @@ resolve_ty(sm *Sema, mi, te_id, ss, sn, fi, ln, col uint, rep bool) uint uses al
  if k == TE_ARRAY:
   it = resolve_ty(sm, mi, te.a, ss, sn, fi, ln, col, rep)
   n = if te.flag: layout.array_len(sm,mi,&te,ss,sn,fi,ln,col,rep) ?? 0 else: te.b
-  if it != T_ERR && (safety_util.check_size_cap(sm, n, fi, ln, col, rep) || safety_util.check_size_cap(sm, safety_util.sat_mul_sz(sm.ty_size(it), n), fi, ln, col, rep)): n = 0
+  if it != T_ERR && safety_util.array_too_large(sm, n, sm.ty_size(it), fi, ln, col, rep): n = 0
   return sm.mk_array(it, n)
  if k in TE_FNPTR, TE_CLOSURE, TE_TUPLE:
   ps = vec.with_cap<uint>(te.b)
@@ -205,6 +205,15 @@ _inst_type(sm *Sema, tmi uint, nm str, args const []uint, is_enum bool, fi, ln, 
  sm.mono_depth--
  id
 
+_aggregate_too_large(sm *Sema,size,decl uint,rep bool) bool uses alloc mem io:
+ if size<=safety_util.MAX_TY_BYTES: return false
+ if rep:
+  d=sm.ctx.decls[decl]
+  kind=if d.kind==DK_ENUM: "enum" else: "struct"
+  msg=f"{kind} '{d.name}' exceeds maximum size of 1 GiB"
+  err_code(sm.ctx,"E117",d.file,d.line,d.col,sm.ctx.sp.take(&msg))
+ true
+
 layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
  cur = sm.structs[sid]
  off = 0
@@ -228,7 +237,7 @@ layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint,
   off = safety_util.sat_add_sz(off, fsz)
   if fal > mal: mal = fal
  nsz = align_u(off, mal)
- if safety_util.check_size_cap(sm, nsz, fi, if fn_ > 0: sm.ctx.fields[fs_].line else: 1, 1, rep): nsz = 0
+ if _aggregate_too_large(sm, nsz, cur.decl_idx, rep): nsz = 0
  chg = !same || cur.size != nsz || cur.align != mal
  if chg:
   nfs = sm.sfields.len
@@ -262,7 +271,7 @@ layout_enum(sm *Sema, eid uint, mi uint, vs uint, vn uint, ss uint, sn uint, fi 
    off = safety_util.sat_add_sz(off, sm.ty_size(ft))
   if v.f_n > 0 && off > max_end: max_end = off
  nsz = if tagged: align_u(max_end, al) else: 4
- if safety_util.check_size_cap(sm, nsz, fi, if vn > 0: sm.ctx.variants[vs].line else: 1, 1, rep): nsz = 4
+ if _aggregate_too_large(sm, nsz, sm.enums[eid].decl_idx, rep): nsz = 4
  cur = sm.enums[eid]
  chg = cur.size != nsz || cur.align != al || cur.is_tagged != tagged || cur.v_n != vn
  // A larger variant can mask changes to another payload's field offsets

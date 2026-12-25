@@ -80,7 +80,7 @@ impl Checker<'_> {
         }
         for (field, initialized) in si.fields.iter().zip(init) {
             if !initialized && has_nonnull_default(&self.types, self.mod_meta(), field.ty, &mut Vec::new()) {
-                self.diags.error("E133", span, format!("struct literal '{}' omits non-null field '{}'", si.name, field.name));
+                self.diags.error("E133", span, format!("struct literal '{}' omits non-null field '{}'", self.types.display(ty), field.name));
             }
         }
     }

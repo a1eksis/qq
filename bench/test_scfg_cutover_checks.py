@@ -51,7 +51,8 @@ def cases():
         "mutability_iface_close_const", "mutability_iface_close_mut",
         "mutability_iface_arg_mut", "f052_const_enum_raw_ptr_e114",
         "state_const_write_still_e114", "state_global_init_rejected",
-        "e105_origin_nested_std_recv_method",
+        "e105_origin_nested_std_recv_method", "f052_box_no_empty_e105",
+        "c10_arr_over_1gib_err", "a3_c5_generic_pair_1gib_err", "a4_11_gen_fn_1gib_err",
     }
     found = [case for case in build_cases() if case.name in names]
     missing = names - {case.name for case in found}
@@ -65,6 +66,10 @@ def cases():
     ):
         result.append(check_case("nonnull_local_" + label, "f()" + effect + ":\n" + body))
     result.extend([
+        check_case("nonnull_generic_literal", "struct Link<T>: next *T\nf() Link<uint>: Link<uint>{}", "err:E133",
+                   detail=("struct literal 'Link<uint>' omits non-null field 'next'",)),
+        check_case("enum_size_limit", "enum Choice<T>:\n Empty\n Data(T)\nf(x Choice<byte[1073741824]>): _=x",
+                   "err:E117", detail=("enum 'Choice' exceeds maximum size of 1 GiB",)),
         check_case("nonnull_global_optional", "mut G ?*uint"),
         check_case("nonnull_global_resource", "import std/sync\nmut G sync.Mutex", "err:E105",
                    detail=("uninitialized global 'G' contains resource handle",)),

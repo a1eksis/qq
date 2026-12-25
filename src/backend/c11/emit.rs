@@ -25,7 +25,7 @@ pub(crate) fn emit_sig(s: &mut String, prog: &MirProgram, f: &MirFn, f_ptr_param
     s.push(')');
 }
 
-pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: &[Vec<bool>], callbacks: &[bool]) {
+pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: &[Vec<bool>], callbacks: &[bool], symbols: Option<&crate::mir::Symbols>) {
     let fpp = &ptr_params[f.id.0 as usize];
     if super::rt_proc::is_capture_proc(f) {
         emit_sig(s, prog, f, fpp);
@@ -71,19 +71,17 @@ pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: 
         }
         if !first { s.push_str(";\n"); }
     }
-    let mut ctx = Ctx { info: &info, callbacks, exprs: vec![None; f.locals as usize] };
+    if let Some(names) = symbols { super::trap::enter(s, names, f.id); }
+    let mut ctx = Ctx { info: &info, callbacks, symbols, exprs: vec![None; f.locals as usize] };
     for (bi, bb) in f.blocks.iter().enumerate() {
         if info.label_used[bi] {
-            s.push_str("bb");
-            push_u64(s, u64::from(bb.id.0));
-            s.push_str(":\n");
+            s.push_str("bb"); push_u64(s, u64::from(bb.id.0)); s.push_str(":\n");
         }
-        for inst in &bb.insts {
-            emit_inst(s, &mut ctx, prog, ptr_params, inst);
-        }
+        for inst in &bb.insts { emit_inst(s, &mut ctx, prog, ptr_params, inst); }
         emit_term(s, &mut ctx, f, bi, &bb.term);
     }
     if !matches!(f.blocks.last().map(|b| &b.term), Some(Term::Return { .. } | Term::Unreachable | Term::Jump(_))) {
+        if symbols.is_some() { s.push_str(super::trap::LEAVE); }
         if f.fallible { s.push_str(" return (qq_res){0,0};\n"); }
         else if f.returns_val { s.push_str(" return 0;\n"); }
     }
@@ -94,6 +92,7 @@ pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: 
 struct Ctx<'a> {
     info: &'a FnInfo,
     callbacks: &'a [bool],
+    symbols: Option<&'a crate::mir::Symbols>,
     exprs: Vec<Option<(LK, String)>>,
 }
 
@@ -149,10 +148,7 @@ impl Ctx<'_> {
     }
 }
 
-fn push_reg(s: &mut String, l: Local) {
-    s.push('r');
-    push_u64(s, u64::from(l.0));
-}
+fn push_reg(s: &mut String, l: Local) { s.push('r'); push_u64(s, u64::from(l.0)); }
 
 fn write_const(out: &mut String, want: LK, v: u64) {
     match want {
@@ -265,6 +261,9 @@ fn emit_inst(s: &mut String, ctx: &mut Ctx<'_>, prog: &MirProgram, ptr_params: &
             let rk = if matches!(func, RuntimeFn::Alloc | RuntimeFn::Realloc) { LK::Ptr } else { LK::Int };
             ctx.emit_call(s, *dst, func.returns_val().then_some(rk), true, |c, out| write_rt(c, out, *func, args));
         }
+        Inst::Site { file, line, bounds } => if let Some(names) = ctx.symbols {
+            super::trap::mark(s, names, *file, *line, *bounds, |s, l| ctx.write_val(s, LK::Int, l));
+        },
         Inst::Trap { code } => { s.push_str(" qq_trap("); push_u64(s, u64::from(*code)); s.push_str(");\n"); }
     }
 }
@@ -480,6 +479,7 @@ fn emit_term(s: &mut String, ctx: &mut Ctx<'_>, f: &MirFn, bi: usize, term: &Ter
             s.push('\n');
         }
         Term::Return { val, err } => {
+            if ctx.symbols.is_some() { s.push_str(super::trap::LEAVE); }
             if f.fallible {
                 s.push_str(" return (qq_res){");
                 if let Some(v) = val { ctx.write_val(s, LK::Int, *v); } else { s.push('0'); }

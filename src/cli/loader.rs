@@ -386,6 +386,7 @@ pub struct CompileOpts<'a> {
     pub release: bool,
     pub unchecked: bool,
     pub opt: bool,
+    pub debug: bool,
     pub warn_leaks: bool,
     pub freestanding: bool,
     pub stack_limit: Option<u64>,
@@ -399,7 +400,7 @@ pub fn compile_mir(files: &[PathBuf], co: CompileOpts<'_>, mut timings: Option<&
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
             let tl = Instant::now();
             let thread = co.test_filter.and_then(|filter| super::test_hooks::install(&mut checked, &sm, filter));
-            let mut mir = match mir::try_lower_opts(&checked, co.release, co.unchecked) {
+            let mut mir = match mir::try_lower_traced(&checked, co.release, co.unchecked, co.debug.then_some(&sm)) {
                 Ok(m) => m,
                 Err(e) => { eprintln!("qqc: {e}"); return Err(1); }
             };

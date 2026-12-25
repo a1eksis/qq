@@ -1,6 +1,7 @@
 mod analyze;
 mod crc32;
 mod emit;
+mod trap;
 mod extern_abi;
 mod fs_at;
 mod link;
@@ -128,7 +129,8 @@ fn emit_unit(prog: &MirProgram, live: &[bool], report_mode: bool, driver: Driver
     let mut s = String::with_capacity(live.iter().filter(|&&b| b).count() * 256 + 2048);
     if report_mode { s.push_str("#ifdef _WIN32\n#include <fcntl.h>\n#include <io.h>\n#endif\n"); }
     emit_preamble(&mut s, prog, &used, report_mode, driver);
-    emit_body(&mut s, prog, live, &ptr_params, &used.callbacks);
+    let symbols = prog.symbols.as_ref().filter(|_| used.has_trap && !report_mode);
+    emit_body(&mut s, prog, live, &ptr_params, &used.callbacks, symbols);
     (s, used)
 }
 
@@ -268,6 +270,8 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
 
     let trap_code = if report_mode {
         "QQ_COLD static _Noreturn void qq_trap(uint32_t c) { fflush(stdout); fprintf(stderr, \"\\x1eQQ_TRAP %u\\n\", c); exit(128 + (int)(c & 63)); }\n"
+    } else if prog.symbols.is_some() {
+        trap::RUNTIME
     } else {
         "QQ_COLD static _Noreturn void qq_trap(uint32_t c) { fflush(stdout); fprintf(stderr, \"qq trap 0x%x\\n\", c); exit(1); }\n"
     };
@@ -295,7 +299,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     extern_abi::emit(s, prog, u);
 }
 
-fn emit_body(s: &mut String, prog: &MirProgram, live: &[bool], ptr_params: &[Vec<bool>], callbacks: &[bool]) {
+fn emit_body(s: &mut String, prog: &MirProgram, live: &[bool], ptr_params: &[Vec<bool>], callbacks: &[bool], symbols: Option<&crate::mir::Symbols>) {
     for (i, f) in prog.fns.iter().enumerate() {
         if live[i] {
             emit::emit_sig(s, prog, f, &ptr_params[i]);
@@ -305,7 +309,7 @@ fn emit_body(s: &mut String, prog: &MirProgram, live: &[bool], ptr_params: &[Vec
     extern_abi::emit_thunks(s, prog, live, callbacks);
     for (i, f) in prog.fns.iter().enumerate() {
         if live[i] {
-            emit::emit_fn(s, prog, f, ptr_params, callbacks);
+            emit::emit_fn(s, prog, f, ptr_params, callbacks, symbols);
         }
     }
 }
@@ -355,6 +359,11 @@ fn emit_rodata(s: &mut String, data: &[u8]) {
         s.push_str("{0};\n");
         return;
     }
+    emit_c_bytes(s, data);
+    s.push_str(";\n");
+}
+
+fn emit_c_bytes(s: &mut String, data: &[u8]) {
     s.push('"');
     let mut col = 0usize;
     for &b in data {
@@ -380,7 +389,7 @@ fn emit_rodata(s: &mut String, data: &[u8]) {
             }
         }
     }
-    s.push_str("\";\n");
+    s.push('"');
 }
 
 pub(crate) fn u64_params(n: u32) -> String {

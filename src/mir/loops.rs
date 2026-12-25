@@ -11,7 +11,7 @@ impl Lowerer<'_> {
             let (ok_bb, fail_bb) = (self.new_block(), self.new_block());
             self.lower_cond_branch(inv, ok_bb, fail_bb);
             self.switch_to(fail_bb);
-            self.emit(Inst::Trap { code: TRAP_INV });
+            self.at(self.c.program.arena.get_expr(inv).1, |l| l.emit(Inst::Trap { code: TRAP_INV }));
             self.terminate(Term::Unreachable);
             self.switch_to(ok_bb);
         }

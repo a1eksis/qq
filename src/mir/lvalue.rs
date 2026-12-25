@@ -52,7 +52,7 @@ impl Lowerer<'_> {
                 let bv = if matches!(c.types.get(bt), Ty::Ptr { .. }) { Val::Scalar(bp) } else { Val::Addr(bp) };
                 let (ptr, len) = self.slice_parts(bv, bt);
                 let Some(iv) = self.lower_scalar_ok(*idx) else { return self.const_u64(0) };
-                self.emit_bounds_check(bt, iv, len);
+                self.at(c.program.arena.get_expr(id).1, |l| l.emit_bounds_check(bt, iv, len));
                 self.elem_addr(ptr, iv, esz)
             }
             _ => match self.lower_expr_ok(id) {

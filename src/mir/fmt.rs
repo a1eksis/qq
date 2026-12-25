@@ -96,6 +96,7 @@ fn fmt_inst(i: &Inst) -> String {
             let lhs = dst.map_or(String::new(), |d| format!("r{} = ", d.0));
             format!("{lhs}rt.{func:?}({})", fmt_args(args))
         }
+        Inst::Site { file, line, .. } => format!("site {}:{line}", file.0),
         Inst::Trap { code } => match *code {
             TRAP_ASSERT => "trap assert".into(),
             TRAP_REQ => "trap req".into(),

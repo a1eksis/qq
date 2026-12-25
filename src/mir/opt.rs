@@ -57,7 +57,9 @@ pub fn optimize(prog: &mut MirProgram) {
 }
 
 pub(crate) fn optimize_live(prog: &mut MirProgram, live: Option<&[bool]>) {
-    if prog.fns.len() > 1 {
+    // Each debug frame must retain its original caller, including recursive calls.
+    let preserve_frames = prog.symbols.is_some();
+    if !preserve_frames && prog.fns.len() > 1 {
         inline_all(prog, live);
     }
     let (mut env, mut ls) = (BlockEnv::default(), LoopScratch::default());
@@ -70,7 +72,7 @@ pub(crate) fn optimize_live(prog: &mut MirProgram, live: Option<&[bool]>) {
             let c4 = cfg_simplify(f, &mut ls);
             if !(c1 || c3 || c4) { break; }
         }
-        if tail_rec_elim(f, &mut uses) {
+        if !preserve_frames && tail_rec_elim(f, &mut uses) {
             let c1 = fold_fn(f, &mut env, &mut defs, &mut scratch);
             let _ = dce_and_coalesce(f, &mut uses, &mut ls, c1);
             let _ = cfg_simplify(f, &mut ls);

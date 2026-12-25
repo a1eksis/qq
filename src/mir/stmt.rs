@@ -26,7 +26,9 @@ impl Lowerer<'_> {
         self.lower_stmts(body);
         if !self.terminated {
             let arena = &self.c.program.arena;
-            match arena.get_stmt(last).0 {
+            let (stmt, span) = arena.get_stmt(last);
+            self.span = span;
+            match stmt {
                 Stmt::Expr(e) => match dest {
                     TailDest::None => self.lower_expr_discard(*e),
                     // A void expression in a value position must diverge, even
@@ -68,7 +70,9 @@ impl Lowerer<'_> {
             return;
         }
         let c = self.c;
-        match c.program.arena.get_stmt(sid).0 {
+        let (stmt, span) = c.program.arena.get_stmt(sid);
+        self.span = span;
+        match stmt {
             Stmt::Expr(e) => self.lower_expr_discard(*e),
             Stmt::DeclVar { name, value, .. } => {
                 let ty = c.stmt_var_ty.get(&sid).copied()

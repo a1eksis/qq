@@ -1,7 +1,7 @@
 use crate::ast::{Expr, ExprId, GuardAction, Stmt, StmtId};
 use crate::check::{Checked, FnSig};
 use crate::mir::{BasicBlock, BlockId, Inst, Local, MirFn, MirProgram, TRAP_REQ, Term, fn_is_fallible, fn_uses_sret};
-use crate::span::Span;
+use crate::span::{SourceMap, Span};
 use crate::types::{Effects, ErrSet, FnId, MAX_TYPE_BYTES, StructId, Ty, TyId, TypeArena, align_up};
 use std::collections::{HashMap, HashSet};
 
@@ -98,6 +98,8 @@ impl RodataPool {
 }
 
 pub(super) struct Lowerer<'a> {
+    pub(super) sources: Option<&'a SourceMap>,
+    pub(super) span: Span,
     pub(super) c: &'a Checked,
     pub(super) sig: &'a FnSig,
     pub(super) module: usize,
@@ -130,6 +132,7 @@ pub(super) struct Lowerer<'a> {
 }
 
 struct LowerCtx<'a> {
+    sources: Option<&'a SourceMap>,
     c: &'a Checked,
     vt_offsets: &'a [u32],
     ca_offsets: &'a [u32],
@@ -140,6 +143,7 @@ struct LowerCtx<'a> {
 impl<'a> Lowerer<'a> {
     fn new(ctx: &LowerCtx<'a>, sig: &'a FnSig, ens: &'a [ExprId], rodata: &'a mut RodataPool, addr_taken: HashSet<String>) -> Self {
         Self {
+            sources: ctx.sources, span: sig.span,
             c: ctx.c, sig, module: sig.module, ens, vt_offsets: ctx.vt_offsets, ca_offsets: ctx.ca_offsets, rodata, release: ctx.release, unchecked: ctx.unchecked,
             locals: 0, frame_size: 0, frame_overflow: false,
             blocks: vec![BasicBlock { id: BlockId(0), insts: Vec::new(), term: Term::Unreachable }],
@@ -225,6 +229,10 @@ pub fn lower_opts(checked: &Checked, release: bool, unchecked: bool) -> MirProgr
 }
 
 pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Result<MirProgram, String> {
+    try_lower_traced(checked, release, unchecked, None)
+}
+
+pub(crate) fn try_lower_traced(checked: &Checked, release: bool, unchecked: bool, sources: Option<&SourceMap>) -> Result<MirProgram, String> {
     if checked.has_err_payloads() { return Err("typed error payloads are not yet supported in codegen/run".into()); }
     let mut vt_offsets = Vec::with_capacity(checked.vtables.len());
     let mut globals_size = checked.globals_size;
@@ -243,7 +251,7 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
     }
     let mut rodata = RodataPool::default();
     let ca_offsets: Vec<u32> = checked.const_arrays.iter().map(|ca| rodata.intern_aligned(&ca.bytes, ca.align)).collect();
-    let ctx = LowerCtx { c: checked, vt_offsets: &vt_offsets, ca_offsets: &ca_offsets, release, unchecked };
+    let ctx = LowerCtx { sources, c: checked, vt_offsets: &vt_offsets, ca_offsets: &ca_offsets, release, unchecked };
     let mut fns = Vec::with_capacity(checked.fns.len() + 1);
     let mut main_fn = None;
     let mut tests = Vec::new();
@@ -281,6 +289,7 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
         rodata.bytes.push(0);
     }
     Ok(MirProgram {
+        symbols: sources.map(|sm| super::Symbols::new(checked, sm)),
         fns,
         externs,
         extern_records,
@@ -375,7 +384,7 @@ fn lower_fn(ctx: &LowerCtx<'_>, sig: &FnSig, reqs: &[ExprId], ens: &[ExprId], bo
             if l.terminated {
                 break;
             }
-            l.emit_trap_if_zero(cond, TRAP_REQ);
+            l.at(checked.program.arena.get_expr(r).1, |l| l.emit_trap_if_zero(cond, TRAP_REQ));
         }
     }
 

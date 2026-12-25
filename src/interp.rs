@@ -356,6 +356,7 @@ impl<'a> Vm<'a> {
                     regs[d.0 as usize] = rv;
                 }
             }
+            Inst::Site { .. } => {}
             Inst::Trap { code } => return self.trap(*code),
         }
         Some(StepAct::Next)

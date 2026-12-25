@@ -26,8 +26,14 @@ fn is_tracked_trap(code: u32) -> bool {
     matches!(code, TRAP_REQ | TRAP_ENS | TRAP_ASSERT | TRAP_BOUNDS | TRAP_DIV0 | TRAP_INV)
 }
 #[inline] fn is_elim_code(code: u32) -> bool { matches!(code, TRAP_BOUNDS | TRAP_DIV0 | TRAP_ASSERT | TRAP_ENS | TRAP_INV) }
+fn sole_trap(insts: &[Inst]) -> Option<u32> {
+    match insts {
+        [Inst::Trap { code }] | [Inst::Site { .. }, Inst::Trap { code }] => Some(*code),
+        _ => None,
+    }
+}
 fn fn_has_elim_branch(f: &MirFn) -> bool {
-    let code_of = |t: BlockId| match f.blocks.get(t.0 as usize)?.insts.as_slice() { [Inst::Trap { code }] => Some(*code), _ => None };
+    let code_of = |t: BlockId| sole_trap(&f.blocks.get(t.0 as usize)?.insts);
     let tracked = |c: Option<u32>| c.is_some_and(is_tracked_trap);
     f.blocks.iter().any(|bb| match bb.term {
         Term::Branch { then_bb, else_bb, .. } if then_bb != else_bb => {
@@ -47,7 +53,7 @@ fn build_cfg(f: &MirFn) -> Cfg {
     let has_trap: Vec<bool> = f.blocks.iter().map(|bb| bb.insts.iter().any(|i| matches!(i, Inst::Trap { .. }))).collect();
     let (mut trap_code, mut is_sink) = (vec![None; n], vec![false; n]);
     for (i, bb) in f.blocks.iter().enumerate() {
-        if let [Inst::Trap { code }] = bb.insts.as_slice() { is_sink[i] = true; if is_tracked_trap(*code) { trap_code[i] = Some(*code); } }
+        if let Some(code) = sole_trap(&bb.insts) { is_sink[i] = true; if is_tracked_trap(code) { trap_code[i] = Some(code); } }
     }
     let (mut rpo, mut rpo_pos) = (Vec::with_capacity(n), vec![u32::MAX; n]);
     let (mut is_hdr, mut pass_through, mut pred_cnt, mut from_pt) = (vec![false; n], vec![false; n], vec![0u16; n], vec![false; n]);
@@ -158,7 +164,7 @@ impl StackInfo {
         };
         for bb in &f.blocks {
             for inst in &bb.insts { match inst {
-                Inst::Copy(..) | Inst::Const(..) | Inst::StackAddr(..) | Inst::GlobalAddr(..) | Inst::GlobalDataAddr(..) | Inst::FnAddr(..) | Inst::Trap { .. } => {}
+                Inst::Copy(..) | Inst::Const(..) | Inst::StackAddr(..) | Inst::GlobalAddr(..) | Inst::GlobalDataAddr(..) | Inst::FnAddr(..) | Inst::Site { .. } | Inst::Trap { .. } => {}
                 Inst::Bin { op: MBinOp::Add, dst, a, b } if matches!(tag[dst.0 as usize], PtrTag::Exact(..)) => {
                     if matches!(tag[a.0 as usize], PtrTag::Exact(..)) && matches!(tag[b.0 as usize], PtrTag::Exact(..)) { mark(*a, &mut aliased); mark(*b, &mut aliased); }
                 }

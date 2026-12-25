@@ -206,8 +206,8 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq refactor rename <file> <byte-offset> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq refactor extract <file> <start> <end> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--verify-output] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [-L dir] [-l lib] [files...]\n  \
-           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [-L dir] [-l lib] [files...] [-- args...]\n  \
+           qq build [-g|--debug] [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--verify-output] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [-L dir] [-l lib] [files...]\n  \
+           qq run [-g|--debug] [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [-L dir] [-l lib] [files...] [-- args...]\n  \
            qq test [--no-cache] [--workspace] [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--trace] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--json|--jsonl] [--fail-only] [-k|--filter substr] [-L dir] [-l lib] [files...]\n  \
            qq test --affected Name [...] (via bin/qq)\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info|vendor|why [...]\n  \
@@ -222,6 +222,7 @@ struct BuildFlags {
     opt: String,
     opt_explicit: bool,
     mir_opt: bool,
+    debug: bool,
     release: bool,
     unchecked: bool,
     warn_leaks: bool,
@@ -249,7 +250,7 @@ fn parse_target(args: &[String], i: &mut usize, cmd: &str) -> Result<Target, Str
 
 fn parse_build_flags(args: &[String], allow_out: bool, cmd: &str) -> Result<BuildFlags, String> {
     let mut f = BuildFlags {
-        target: Target::Native, opt: "2".into(), opt_explicit: false, mir_opt: true,
+        target: Target::Native, opt: "2".into(), opt_explicit: false, mir_opt: true, debug: false,
         release: false, unchecked: false, warn_leaks: false, freestanding: false, stack_limit: None,
         timings: false, json: false, out: None, link_args: Vec::new(), files: Vec::new(), prog_args: Vec::new(),
     };
@@ -271,14 +272,13 @@ fn parse_build_flags(args: &[String], allow_out: bool, cmd: &str) -> Result<Buil
             }
             "--release" => {
                 f.release = true;
-                if !f.opt_explicit {
-                    f.opt = "3".into();
-                }
+                if !f.opt_explicit { f.opt = "3".into(); }
             }
             "--unchecked" => f.unchecked = true,
             "--warn-leaks" => f.warn_leaks = true,
             "--freestanding" => f.freestanding = true,
             "--stack-limit" => f.stack_limit = Some(parse_stack_limit(args, &mut i, cmd)?),
+            "-g" | "--debug" => f.debug = true,
             "--no-opt" => f.mir_opt = false,
             "--timings" => f.timings = true,
             "--json" if cmd == "build" => f.json = true,
@@ -305,6 +305,7 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
     let co = CompileOpts {
         executable: true, test_filter: None, release: f.release, unchecked: f.unchecked, opt: f.mir_opt,
         warn_leaks: f.warn_leaks, freestanding: f.freestanding, stack_limit: f.stack_limit,
+        debug: f.debug && f.target != Target::Interp,
     };
     let (_, mir) = compile_mir(&files, co, (want_tm && (f.timings || f.json)).then_some(&mut tm))?;
     let entry = mir.main_fn.ok_or_else(|| { eprintln!("qqc {cmd}: no `main()` function found"); 1 })?;

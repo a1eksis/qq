@@ -1,7 +1,7 @@
 use crate::ast::{BinOp, CatchArm, Expr, ExprId, UnOp};
 use crate::check::ExprRes;
 use crate::mir::lower::{Lowerer, TailDest, Val, VarLoc};
-use crate::mir::{Inst, Local, MBinOp, MUnOp, TRAP_BOUNDS, Term};
+use crate::mir::{Inst, Local, MBinOp, MUnOp, Term};
 use crate::types::{Layout, StructId, Ty, TyId, hash_err_tag};
 
 impl Lowerer<'_> {
@@ -26,9 +26,13 @@ impl Lowerer<'_> {
 
     fn lower_expr_inner(&mut self, id: ExprId, catch_err: bool, discard: bool) -> (Val, Option<Local>) {
         if self.terminated { return (Val::Void, None); }
+        let (e, span) = self.c.program.arena.get_expr(id);
+        self.at(span, |l| l.lower_expr_at(id, e, catch_err, discard))
+    }
+
+    fn lower_expr_at(&mut self, id: ExprId, e: &Expr, catch_err: bool, discard: bool) -> (Val, Option<Local>) {
         let c = self.c;
         let ty = c.ty_of(id);
-        let e = c.program.arena.get_expr(id).0;
         let base = self.cleanups.len();
         let (mut val, err) = if let Expr::Call { callee, args, .. } = e {
             self.lower_call(id, *callee, args, ty, catch_err || discard)
@@ -310,12 +314,10 @@ impl Lowerer<'_> {
         let lo = match start { Some(s) => Some(self.lower_scalar_ok(s)?), None => None };
         let hi = match end { Some(e) => self.lower_scalar_ok(e)?, None => len };
         if !self.unchecked && let Some(i) = lo {
-            let inverted = self.bin(MBinOp::GtU, i, hi);
-            self.emit_trap_if(inverted, TRAP_BOUNDS, true);
+            self.emit_bounds(super::Bound::Lo, i, hi);
         }
         if !self.unchecked && end.is_some() && self.is_bounded_index(bt) {
-            let past_end = self.bin(MBinOp::GtU, hi, len);
-            self.emit_trap_if(past_end, TRAP_BOUNDS, true);
+            self.emit_bounds(super::Bound::Hi, hi, len);
         }
         let Some(i) = lo else { return Some(Val::Addr(self.make_slice(ptr, hi))); };
         let esz = self.c.types.layout(self.index_elem_ty(bt)).size;

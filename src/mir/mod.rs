@@ -15,10 +15,15 @@ mod lvalue;
 mod opt;
 mod opt_loop;
 mod stmt;
+mod trap;
+
+pub use trap::Bound;
+pub(crate) use trap::Symbols;
 
 pub use extern_abi::{Callbacks, ExternRecord, ExternSig};
 pub use fmt::sanitize_name;
 pub use lower::{lower, lower_opts, try_lower_opts};
+pub(crate) use lower::try_lower_traced;
 pub use opt::{eval_bin, eval_un, optimize};
 pub(crate) use opt::optimize_live;
 
@@ -276,6 +281,12 @@ pub enum Inst {
         func: RuntimeFn,
         args: Vec<Local>,
     },
+    /// Caller location or failing check, emitted only for debug builds.
+    Site {
+        file: crate::span::FileId,
+        line: usize,
+        bounds: Option<(Bound, [Local; 2])>,
+    },
     Trap {
         code: u32,
     },
@@ -351,6 +362,7 @@ pub struct ExternFn {
 
 #[derive(Debug, Clone)]
 pub struct MirProgram {
+    pub(crate) symbols: Option<Symbols>,
     pub fns: Vec<MirFn>,
     pub externs: Vec<ExternFn>,
     pub extern_records: Vec<ExternRecord>,
@@ -397,6 +409,7 @@ macro_rules! def_mir_visitors {
                 Inst::MemCopy { dst, src, len } => { f($($deref)? dst); f($($deref)? src); f($($deref)? len); }
                 Inst::Call { args, .. } | Inst::ExternCall { args, .. } | Inst::Runtime { args, .. } => for a in args.$iter() { f($($deref)? a); },
                 Inst::CallIndirect { callee, args, .. } => { f($($deref)? callee); for a in args.$iter() { f($($deref)? a); } }
+                Inst::Site { bounds, .. } => if let Some((_, pair)) = bounds { for v in pair.$iter() { f($($deref)? v); } },
                 Inst::Const(..) | Inst::GlobalAddr(..) | Inst::GlobalDataAddr(..) | Inst::StackAddr(..) | Inst::FnAddr(..) | Inst::Trap { .. } => {}
             }
         }
@@ -406,7 +419,7 @@ macro_rules! def_mir_visitors {
                 | Inst::StackAddr(d, _) | Inst::FnAddr(d, _) | Inst::Bin { dst: d, .. } | Inst::Un { dst: d, .. } | Inst::Load { dst: d, .. } => f($($deref)? d),
                 Inst::Call { dst, err, .. } => { if let Some(d) = dst { f($($deref)? d); } if let Some(e) = err { f($($deref)? e); } }
                 Inst::CallIndirect { dst, .. } | Inst::ExternCall { dst, .. } | Inst::Runtime { dst, .. } => if let Some(d) = dst { f($($deref)? d); },
-                Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemZero { .. } | Inst::Trap { .. } => {}
+                Inst::Site { .. } | Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemZero { .. } | Inst::Trap { .. } => {}
             }
         }
         pub fn $term_fn(term: $term_ty, mut f: impl FnMut($arg_ty)) {

@@ -2,7 +2,7 @@ use crate::ast::{CallArg, Expr, ExprId};
 use crate::check::{Builtin, ExprRes};
 use crate::mir::fstr::PushFStrSpec;
 use crate::mir::lower::{Lowerer, Val};
-use crate::mir::{CallSig, Inst, Local, MBinOp, MUnOp, RuntimeFn, TRAP_ASSERT, TRAP_BOUNDS, TRAP_USER, Term, fn_is_fallible};
+use crate::mir::{CallSig, Inst, Local, MBinOp, MUnOp, RuntimeFn, TRAP_ASSERT, TRAP_USER, Term, fn_is_fallible};
 use crate::types::{EnumId, ExternId, FnId, IfaceId, Ty, TyId};
 
 fn call_result(sret: Option<Local>, dst: Option<Local>) -> Val {
@@ -491,6 +491,6 @@ impl Lowerer<'_> {
     pub(super) fn is_bounded_index(&self, ty: TyId) -> bool { self.c.types.is_slice_like(ty) || matches!(self.c.types.get(ty), Ty::Array { .. }) || self.c.vec_buf_elem(ty).is_some() }
 
     pub(super) fn emit_bounds_check(&mut self, bt: TyId, iv: Local, len: Local) {
-        if !self.unchecked && self.is_bounded_index(bt) { let oob = self.bin(MBinOp::GeU, iv, len); self.emit_trap_if(oob, TRAP_BOUNDS, true); }
+        if !self.unchecked && self.is_bounded_index(bt) { self.emit_bounds(super::Bound::Index, iv, len); }
     }
 }

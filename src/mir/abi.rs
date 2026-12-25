@@ -19,7 +19,6 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn switch_to(&mut self, bb: BlockId) { self.cur = bb; self.terminated = false; }
-    pub(super) fn emit(&mut self, inst: Inst) { if !self.terminated { self.blocks[self.cur.0 as usize].insts.push(inst); } }
     pub(super) fn terminate(&mut self, term: Term) { if !self.terminated { self.blocks[self.cur.0 as usize].term = term; self.terminated = true; } }
     pub(super) fn jump(&mut self, bb: BlockId) { self.terminate(Term::Jump(bb)); }
     pub(super) fn branch(&mut self, cond: Local, then_bb: BlockId, else_bb: BlockId) { self.terminate(Term::Branch { cond, then_bb, else_bb }); }
@@ -358,17 +357,6 @@ impl Lowerer<'_> {
         }
     }
 
-    pub(super) fn emit_trap_if(&mut self, cond: Local, code: u32, on_true: bool) {
-        let (ok_bb, fail_bb) = (self.new_block(), self.new_block());
-        if on_true { self.branch(cond, fail_bb, ok_bb); } else { self.branch(cond, ok_bb, fail_bb); }
-        self.switch_to(fail_bb);
-        self.emit(Inst::Trap { code });
-        self.terminate(Term::Unreachable);
-        self.switch_to(ok_bb);
-    }
-
-    pub(super) fn emit_trap_if_zero(&mut self, cond: Local, code: u32) { self.emit_trap_if(cond, code, false); }
-
     pub(super) fn register_defer(&mut self, sid: StmtId) {
         // Later declarations can shadow these bindings. Keep their locations, not a copy of their values.
         self.cleanups.push(Cleanup::Defer(sid, self.scopes.len()));
@@ -462,7 +450,7 @@ impl Lowerer<'_> {
             for &e in ens {
                 let cond = self.lower_cond(e);
                 if self.terminated { break; }
-                self.emit_trap_if_zero(cond, TRAP_ENS);
+                self.at(self.c.program.arena.get_expr(e).1, |l| l.emit_trap_if_zero(cond, TRAP_ENS));
             }
             self.scopes.pop();
         }

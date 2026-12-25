@@ -204,18 +204,21 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features, worke
   sb.push(" const errLn=(s)=>{if(state.err)state.err(s);else console.error(s);};\n")
   sb.push(" const outRaw=(b)=>outLn(dec.decode(b)),errRaw=(b)=>errLn(dec.decode(b));\n")
  sb.push(" const allocStr=(b)=>{const p=state.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(state.mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
- sb.push(" const sendText=(ci,invoke,v)=>{\n")
- sb.push("   const b=enc.encode(v),p=allocStr(b);try{\n")
- sb.push("    if(invoke===undefined)callCb(ci,BigInt(p),BigInt(b.length));else callCb(invoke,BigInt(ci),BigInt(p),BigInt(b.length));\n")
- sb.push("   }finally{state.exports.qq_free(p);}\n };\n")
- if wasm_web_features.has(features, "web_on_text"):
+ on_text = wasm_web_features.has(features, "web_on_text")
+ if on_text || (features.webaudio && str.contains(features.calls.as_str(), "auListen")):
+  sb.push(" const sendText=(ci,invoke,v)=>{\n")
+  sb.push("   const b=enc.encode(v),p=allocStr(b);try{\n")
+  sb.push("    if(invoke===undefined)callCb(ci,BigInt(p),BigInt(b.length));else callCb(invoke,BigInt(ci),BigInt(p),BigInt(b.length));\n")
+  sb.push("   }finally{state.exports.qq_free(p);}\n };\n")
+ if on_text:
   sb.push(" const onInput=(id,cb,invoke)=>{const e=getEl(id);e?.addEventListener('input',ev=>sendText(cb>>>0,invoke,String(ev?.target?.value??e.value??'')));};\n")
  sb.push(" const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(state.mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(state.mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
  if features.webgl: wasm_webgl.helpers(sb, features.calls.as_str())
  if features.webaudio: wasm_webaudio.helpers(sb, features.calls.as_str())
- if is_node: wasm_node.push_getenv(sb, "state.mem")
- sb.push(" const argCache=new Map(),argBytesCache=new Map();\n")
- sb.push(" const argBytes=k=>{let b=argBytesCache.get(k);if(!b){b=enc.encode(state.args[k]);argBytesCache.set(k,b);}return b;};\n")
+ if is_node:
+  wasm_node.push_getenv(sb, "state.mem")
+  sb.push(" const argCache=new Map(),argBytesCache=new Map();\n")
+  sb.push(" const argBytes=k=>{let b=argBytesCache.get(k);if(!b){b=enc.encode(state.args[k]);argBytesCache.set(k,b);}return b;};\n")
  if features.gpu:
   sb.push(" const gpuCvs=new Map();\n")
   sb.push(" const dropGpuCanvas=(id,c)=>{if(gpuCvs.get(id)===c)gpuCvs.delete(id);try{c.ctx.unconfigure();}catch(_){}destroyGpuBuffer(c.uBuf);destroyGpuBuffer(c.iBuf);try{c.surface.width=0;c.surface.height=0;}catch(_){}};\n")
@@ -300,7 +303,7 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features, worke
    sb.push("  web_clear(id){const key=id>>>0,e=getEl(key);if(e){dropSurface(key,e);if(e.replaceChildren)e.replaceChildren();else e.textContent='';}},\n")
   else: sb.push("  web_clear(id){const e=getEl(id);if(e){if(e.replaceChildren)e.replaceChildren();else e.textContent='';}},\n")
  if wasm_web_features.has(features, "web_on_click"): sb.push("  web_on_click(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('click',()=>callCb(ci));},\n")
- if wasm_web_features.has(features, "web_on_text"): sb.push("  web_on_text:onInput,\n")
+ if on_text: sb.push("  web_on_text:onInput,\n")
  if features.keyboard:
   for name in ["web_on_keydown","web_on_keyup"]:
    if wasm_web_features.has(features,name):

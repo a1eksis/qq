@@ -129,6 +129,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "process": ("n = webaudio.Node{}; _ = n.on_audio_process(|src,dst,t| {})", "webaudio_node_on_audio_process("),
         "pointer": ("web.on_pointer(web.El{}, |kind,x,y| {})", "const onPointer="),
         "pointer_multi": ("web.on_pointer_multi(web.El{}, |k,id,x,y,p,tx,ty| {})", "const onPointerMulti="),
+        "text": ("web.on_text(web.El{}, |s| {})", "web_on_text:"),
         "keydown": ("web.on_keydown(web.El{}, |k| {})", "web_on_keydown("),
         "keyup": ("web.on_keyup(web.El{}, |k| {})", "web_on_keyup("),
         "held": ("_ = web.key_held(16)", "web_key_held("),
@@ -147,17 +148,15 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         assert ("const ptrPos=" in runtime) == (feature in ("pointer", "pointer_multi")), feature
         assert ("const auPort=" in runtime) == (feature == "global_message")
         assert ("const auListen=" in runtime) == (feature in ("global_message", "node_message"))
+        assert ("const sendText=" in runtime) == (feature in ("text", "global_message", "node_message"))
+        assert "argCache" not in runtime and "argBytes" not in runtime
         assert "const glRelease=" not in runtime
         # Process callbacks release temporary handles. PCM also cleans up after a failed copy.
         assert ("const auProcess=" in runtime) == (feature == "process")
         assert ("const auRelease=" in runtime) == (feature in ("process", "pcm"))
         assert "webgl_create_buffer(" not in runtime and "webaudio_context_render(" not in runtime
     print("each optional browser host emitted only when reached")
-    source = root / "core.qq"
-    source.write_text("import std/web\nmain() uses io: _ = web.gpu_ready(web.El{})\n")
-    output = root / "core"
-    subprocess.run([qq, "build", "-t", "web", "--release", "-o", output, source], cwd=ROOT, env=env, check=True, timeout=60)
-    runtime = (output / "qq_web.js").read_text()
+    runtime = (root / "gpu" / "qq_web.js").read_text()
     for marker in ("web_body(", "web_set_attr(", "web_on_text:", "web_fill_text(", "web_log(", "web_now_ms("):
         assert marker not in runtime, marker
     print("unused core browser helpers omitted")

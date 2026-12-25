@@ -238,11 +238,12 @@ impl Checker<'_> {
             .or_else(|| {
                 let &ExprRes::MethodCall { recv, func } = self.expr_res.get(&val)? else { return None };
                 let i = func.0 as usize;
-                let vt = self.expr_ty[val.0 as usize];
+                let (vt, rt) = (self.expr_ty[val.0 as usize], self.expr_ty[recv.0 as usize]);
                 let inner = (vt != NO_TY).then(|| self.types.unwrap_opt(vt).unwrap_or(vt))?;
                 let ok = super::thread::is_writable_ptr(&self.types, self.mod_meta(), self.types.get(inner))
                     || matches!(self.types.get(inner), Ty::Slice { .. });
-                (ok && sum.fn_ret_borrows[i] == 1 && sum.fn_ret_arena[i] == 0)
+                let inline = rt != NO_TY && !super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), rt, &mut Vec::new());
+                (ok && inline && sum.fn_ret_borrows[i] == 1 && sum.fn_ret_arena[i] == 0)
                     .then(|| self.place_root(arena, recv, sc, true))?
             })
             .filter(|r| owners.contains(r));

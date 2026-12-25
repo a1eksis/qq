@@ -1,0 +1,88 @@
+/// Probe the tools used by individual qq features without loading a project.
+USAGE="usage: qq doctor [--json]"
+
+struct _Tool: name,feature str
+
+// Keep only the version token. Banners can include paths and terminal codes.
+_version(name,raw str) str:
+ lines=str.lines(raw)
+ line=lines.next() else return ""
+ prefix=match name:
+  "clang": "clang version "
+  "git": "git version "
+  "wasmtime": "wasmtime "
+  _: "curl "
+ start=str.find(line,prefix) else return ""
+ // Distributions and Apple put a vendor name before clang.
+ if start>0&&(name!="clang"||!str.is_space(line[start-1])): return ""
+ s=line[start+prefix.len..]
+ n=0
+ while n<s.len&&!str.is_space(s[n]):
+  if n>=64||!(str.is_alnum(s[n])||s[n] in '.', '-', '+'): return ""
+  n++
+ v=s[..n]
+ parts=str.split_by(v,'.')
+ for i..2: _=parts.next_u64() !_: return ""
+ last=parts.next() else return ""
+ if last.len==0||!str.is_digit(last[0]): return ""
+ v
+
+_capture(exe str,curl bool) os.Output!io|exec|limit uses io alloc:
+ // Disable curl configuration so a version check cannot start a transfer.
+ if curl: return os.capture([exe,"-q","--version"],4096)?
+ os.capture([exe,"--version"],4096)?
+
+_probe(sp *pool.Pool,name str,win bool,version *Buf) str uses io alloc mem:
+ version.clear()
+ exe=if win: source_path.resolve_win_tool(sp,name) else: name
+ result=_capture(exe,name=="curl") !exec { return "unavailable" } !_ { return "failed" }
+ if !result.ok(): return "failed"
+ banner=result.stdout.as_str()
+ version.push(_version(name,banner))
+ if version.len==0: return "invalid_version"
+ if name=="curl":
+  if !pkg_fetch.curl_ver_ok(banner): return "unsupported_version"
+  lines=str.lines(banner)
+  while lines.next() as line:
+   if !str.starts_with(line,"Protocols:"): continue
+   i="Protocols:".len
+   while i<line.len:
+    while i<line.len&&str.is_space(line[i]): i++
+    start=i
+    while i<line.len&&!str.is_space(line[i]): i++
+    if line[start..i]=="https": return "ok"
+   return "missing_https"
+ "ok"
+
+run(st,n uint) int uses io alloc mem:
+ as_json=n>st&&os.argv(st)=="--json"
+ if n>st&&(!as_json||n!=st+1): return cli_aux.check_usage(st,n,USAGE)
+ tools=[
+  _Tool{"clang" "qq build -t native"}
+  _Tool{"git" "Git dependencies and qq view --diff"}
+  _Tool{"wasmtime" "running wasm32-wasi programs"}
+  _Tool{"curl" "HTTPS package downloads (curl 8.4+)"}
+ ]
+ use sp=pool.pool_new()
+ win=source_path.on_windows()
+ ok=true
+ use out=str.buf_new()
+ use version=str.buf_with_cap(64)
+ if as_json: out.push("{\"tools\":{")
+ for i,t in tools:
+  status=_probe(&sp,t.name,win,&version)
+  if status!="ok": ok=false
+  if as_json:
+   if i>0: out.push_byte(',')
+   out.push(f"\"{t.name}\":{{\"status\":\"{status}\",\"version\":")
+   json.push_str(&out,version)
+   out.push(",\"feature\":")
+   json.push_str(&out,t.feature)
+   out.push_byte('}')
+  else:
+   out.push(f"{t.name} {status}")
+   if version.len>0: out.push(f" {version.as_str()}")
+   out.push(f"  {t.feature}\n")
+ if as_json: out.push(f"}},\"ok\":{ok}}}\n")
+ io.print(out.as_str())
+ if ok: 0 else: 1

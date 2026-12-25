@@ -1,0 +1,122 @@
+/// Time complete processes with the monotonic clock. Build source inputs once.
+const USAGE="usage: qq bench [--warmup N] [--runs N] [--json] ([-t TARGET] FILE.qq [-- args...] | -- COMMAND [args...])"
+
+struct Config: warmup,runs uint, as_json bool, target str
+
+Config._error(phase,message str,iteration uint=0,code int=0) int uses io alloc:
+ out=Buf{}
+ if as_json:
+  out.push("{\"ok\":false,\"phase\":");json.push_str(&out,phase)
+  out.push(",\"err\":");json.push_str(&out,message)
+  if iteration>0: out.push(f",\"iteration\":{iteration}")
+  if code!=0: out.push(f",\"exit_code\":{code}")
+  out.push_byte('}')
+  io.println(out.as_str())
+ elif phase=="usage":
+  if message!=USAGE { io.eprint("qq bench: ");io.eprintln(message) }
+  io.eprintln(USAGE)
+ else:
+  out.push("qq bench: ");out.push(phase)
+  if iteration>0: out.push(f" {iteration}")
+  out.push(": ");out.push(message)
+  if code!=0: out.push(f" ({code})")
+  io.eprintln(out.as_str())
+ if phase=="usage": 2 else: 1
+
+Config._launch(argv const []str,phase str,iteration uint,elapsed *uint) int uses io alloc:
+ start=os.now_ns()
+ result=os.capture(argv) !limit {return _error(phase,"output exceeded 16 MiB per stream",iteration)} !exec {return _error(phase,"cannot run process",iteration)} !io {return _error(phase,"cannot capture output",iteration)}
+ end=os.now_ns()
+ if !result.ok():
+  if result.stderr.len>0: io.eprint(result.stderr.as_str())
+  return _error(phase,"process failed",iteration,result.code)
+ if start==0||end<=start||end>0x7fff_ffff_ffff_ffff: return _error(phase,"monotonic clock unavailable",iteration)
+ *elapsed=end-start
+ 0
+
+Config._report(samples []uint) uses io alloc:
+ // Emit the original run order before sorting in place.
+ out=Buf{}
+ if as_json:
+  out.push("{\"ok\":true,\"target\":")
+  if target.len>0 { json.push_str(&out,target);out.push(",\"release\":true") }
+  else: out.push("null")
+  out.push(f",\"warmup\":{warmup},\"runs\":{runs},\"samples_ns\":[")
+  for i,v in samples:
+   if i!=0: out.push_byte(',')
+   out.push_u64(v)
+  out.push_byte(']')
+ sort.slice_u64(samples)
+ // Nearest-rank p95 and the midpoint rounded down to whole nanoseconds.
+ lo=samples[(runs-1)/2]
+ median=lo+(samples[runs/2]-lo)/2
+ p95=samples[(runs*95-1)/100]
+ first=samples[0];last=samples[runs-1]
+ if as_json:
+  out.push(f",\"min_ns\":{first},\"median_ns\":{median},\"p95_ns\":{p95},\"max_ns\":{last}}}")
+ else:
+  if target.len>0: out.push(f"{target} --release ")
+  out.push(f"warmup={warmup} runs={runs} median={median}ns p95={p95}ns min={first}ns max={last}ns")
+ io.println(out.as_str())
+
+Config._measure(cmd str,first,n uint) int uses io alloc:
+ args=vec.with_cap<str>(n-first+1)
+ args.push(cmd)
+ for j in first..n: args.push(os.argv(j))
+ argv=args.as_slice()
+ samples=vec.zeros<uint>(runs)
+ ns=0
+ for i..warmup:
+  if _launch(argv,"warmup",i+1,&ns)!=0: return 1
+ for i..runs:
+  if _launch(argv,"run",i+1,&ns)!=0: return 1
+  samples[i]=ns
+ _report(samples[..])
+ 0
+
+Config._build(file str,first,n uint) int uses io alloc mem:
+ sp=pool.pool_new()
+ exe=source_path.resolve_exe(&sp,os.argv(0))
+ win=source_path.on_windows()
+ if exe.len==0:
+  exe=if win: source_path.resolve_win_tool(&sp,os.argv(0)) else: os.argv(0)
+ if exe.len==0: return _error("build","cannot locate qq")
+ dir=fs.temp_dir_new("qq_bench_") !_: return _error("build","cannot create temporary directory")
+ defer _=fs.remove_all(dir)
+ bin=pkg_cache.join_raw(&sp,dir.as_str(),if win: "bench.exe" else: "bench")
+ ns=0
+ if _launch([exe,"build","--release","-t",target,"-o",bin,file],"build",0,&ns)!=0: return 1
+ _measure(bin,first,n)
+
+run(st,n uint) int uses io alloc mem:
+ cfg=Config{warmup=1 runs=9}
+ stop=n
+ for i in st..n:
+  a=os.argv(i)
+  if a=="--" {stop=i;break}
+  if a=="--json": cfg.as_json=true
+ i=st;file="";seen_warmup=false;seen_runs=false;seen_json=false
+ while i<stop:
+  a=os.argv(i);i++
+  if a=="--json"&&!seen_json: seen_json=true
+  elif (a in "--warmup","--runs")&&i<stop:
+   count=str.parse_u64_strict(os.argv(i)) !_: return cfg._error("usage","expected an unsigned decimal count")
+   i++
+   if a=="--runs":
+    if seen_runs||count==0||count>10000: return cfg._error("usage","expected one --runs value from 1 to 10000")
+    seen_runs=true;cfg.runs=count
+   else:
+    if seen_warmup||count>10000: return cfg._error("usage","expected one --warmup value from 0 to 10000")
+    seen_warmup=true;cfg.warmup=count
+  elif a=="-t"&&i<stop&&cfg.target.len==0:
+   cfg.target=os.argv(i);i++
+   if !(cfg.target in "native","x86_64-linux","aarch64-linux","aarch64","x86_64-windows","riscv64-linux"):
+    return cfg._error("usage","expected an executable target")
+  elif file.len==0&&!str.starts_with(a,"-")&&str.ends_with(a,".qq"): file=a
+  else: return cfg._error("usage",USAGE)
+ first=if stop<n: stop+1 else: n
+ if file.len==0:
+  if cfg.target.len>0||first==n||os.argv(first).len==0||str.starts_with(os.argv(first),"-"): return cfg._error("usage",USAGE)
+  return cfg._measure(os.argv(first),first+1,n)
+ if cfg.target.len==0: cfg.target="native"
+ cfg._build(file,first,n)

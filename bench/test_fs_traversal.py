@@ -255,7 +255,7 @@ def durable_errors(compiler, tmp, settings):
     (tmp / "sync.qq").write_text("""import std/fs
 
 main() int uses io alloc:
- fs.write_atomic("out/data","after",true) !io { return 1 } !write { return 2 } !open: return 3
+ fs.write_atomic("out/data","after",arg(1)=="durable") !io { return 1 } !write { return 2 } !open: return 3
  0
 """)
     (tmp / "sync.c").write_text("""#include <errno.h>
@@ -264,36 +264,44 @@ main() int uses io alloc:
 #include <unistd.h>
 int __wrap_fsync(int fd) {
     static int step, fail_at;
-    struct stat st, parent;
+    static struct stat stage;
+    struct stat st, parent, dst;
     if (!step) fail_at = getchar() - '0';
     ++step;
-    if (fstat(fd, &st) || step > 3) _exit(10);
-    if (step == 2) {
-        if (!S_ISREG(st.st_mode)) _exit(11);
+    if (fstat(fd, &st) || step > 2) _exit(10);
+    if (step == 1) {
+        if (!S_ISREG(st.st_mode) || stat("out/data", &dst) ||
+            (st.st_dev == dst.st_dev && st.st_ino == dst.st_ino)) _exit(11);
+        stage = st;
         if (!fail_at && (rename("out", "moved") || mkdir("out", 0700))) _exit(12);
     } else {
-        const char *name = !fail_at && step == 3 ? "moved" : "out";
-        if (!S_ISDIR(st.st_mode) || stat(name, &parent) ||
+        if (!S_ISDIR(st.st_mode) || stat(fail_at ? "out" : "moved", &parent) ||
             st.st_dev != parent.st_dev || st.st_ino != parent.st_ino) _exit(13);
+        if (stat(fail_at ? "out/data" : "moved/data", &dst) ||
+            stage.st_dev != dst.st_dev || stage.st_ino != dst.st_ino) _exit(14);
     }
+    if (write(1, step == 1 ? "F" : "D", 1) != 1) _exit(15);
     if (step == fail_at) { errno = EIO; return -1; }
     return 0;
 }
 """)
     run([compiler, "build", "--release", "-t", "c11", "-o", "program.c", "sync.qq"], tmp, settings)
     run(["cc", "-O1", "program.c", "sync.c", "-Wl,--wrap=fsync", "-o", "sync"], tmp, settings)
-    for step, expected in ((1, 1), (2, 2), (3, 1), (0, 0)):
-        work = tmp / f"case-{step}"
+    # Each observed fsync emits F for the staged file or D for the published directory.
+    for mode, step, expected, calls in (("durable", 1, 2, b"F"), ("durable", 2, 1, b"FD"),
+                                        ("durable", 0, 0, b"FD"), ("no-fsync", 0, 0, b"")):
+        work = tmp / f"{mode}-{step}"
         out = work / "out"
         out.mkdir(parents=True)
         (out / "data").write_bytes(b"before")
-        result = subprocess.run([tmp / "sync"], input=str(step).encode(), cwd=work, env=settings, timeout=10)
-        assert result.returncode == expected, (step, result.returncode)
-        if step == 0:
+        result = subprocess.run([tmp / "sync", mode], input=str(step).encode(), cwd=work,
+                                env=settings, stdout=subprocess.PIPE, timeout=10)
+        assert (result.returncode, result.stdout) == (expected, calls), (mode, step, result.returncode, result.stdout)
+        if mode == "durable" and step == 0:
             assert not list(out.iterdir())
             out = work / "moved"
         assert list(out.iterdir()) == [out / "data"]
-        assert (out / "data").read_bytes() == (b"before" if step in (1, 2) else b"after")
+        assert (out / "data").read_bytes() == (b"before" if step == 1 else b"after")
 
 
 def main():

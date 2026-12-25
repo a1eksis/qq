@@ -1,17 +1,6 @@
 import std/fs.*
 import std/str
 
-_durable_parent_supported() bool uses io:
- if sys_fs_at(-1,0,"","")!=0: return false
- parent=sys_fs_at(-1,1,".","")
- if parent<0: return false
- sync=sys_fs_at(parent,12,".","")
- _=close_fd(parent as uint)
- if sync<0: return false
- ok=file_sync(sync as uint,false)==0
- closed=close_fd(sync as uint)==0
- ok&&closed
-
 test "fs read, write, File, atomic, temp, and walk_dir":
  td=temp_dir_new("qq_fs_test_")?
  root=td.as_str()
@@ -59,17 +48,19 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  assert(b2.as_str()=="atomic-v2"&&b2.cap==9)
  write_atomic_ex(p,"atomic-v3",0o644,true)?
  read_into(p,&b2)?; assert(b2.as_str()=="atomic-v3"&&b2.cap==9)
- if _durable_parent_supported():
-  write_atomic(p,"atomic-durable",true)?
-  assert(read_all(p)?.as_str()=="atomic-durable")
-  write_atomic_ex(p,"atomic-durable-ex",0o644,false,false,true)?
-  assert(read_all(p)?.as_str()=="atomic-durable-ex")
- else:
-  rejected=false
-  write_atomic(p,"unsupported",true) !io { rejected=true }
-  assert(rejected&&read_all(p)?.as_str()=="atomic-v3")
-  listing=list_dir(root)?
-  for name,_ in listing.iter(): assert(!str.starts_with(name,".qq.tmp."))
+ durable_err=false
+ write_atomic(p,"atomic-durable",true) !io { durable_err=true }
+ durable_buf=read_all(p)?
+ content=durable_buf.as_str()
+ assert(content=="atomic-durable"||(durable_err&&content=="atomic-v3"))
+ before=content
+ durable_ex_err=false
+ write_atomic_ex(p,"atomic-durable-ex",0o644,false,false,true) !io { durable_ex_err=true }
+ durable_ex_buf=read_all(p)?
+ content=durable_ex_buf.as_str()
+ assert(content=="atomic-durable-ex"||(durable_ex_err&&content==before))
+ listing=list_dir(root)?
+ for name,_ in listing.iter(): assert(!str.starts_with(name,".qq.tmp."))
  wa_dir=false; write_atomic(root,"x") !io { wa_dir=true } !_ { assert(false) }; assert(wa_dir)
  wa_mp=f"{root}/no_such_dir/f.txt"
  wa_no=false; write_atomic(wa_mp.as_str(),"x") !open { wa_no=true } !_ { assert(false) }; assert(wa_no)

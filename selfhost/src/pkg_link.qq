@@ -118,6 +118,20 @@ _scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") boo
 
 // Query each module once per link. Replay its flags at every declaration
 // so relative search paths and repeated static archives keep their meaning.
+_pkg_flags(sp *Pool,name str,err *str) str uses io alloc:
+ output=os.capture(["pkg-config","--libs",name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { return _pkgconf_flags(sp,name,err) }
+ if !output.ok():
+  output.close(); *err=join2(sp,"link_pkg_config_failed:",name); return ""
+ buf=output.take_stdout(); flags=sp.take(&buf); output.close()
+ flags
+
+_pkgconf_flags(sp *Pool,name str,err *str) str uses io alloc:
+ output=os.capture(["pkgconf","--libs",name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { *err=join2(sp,"link_pkg_config_unavailable:",name); return "" }
+ if !output.ok():
+  output.close(); *err=join2(sp,"link_pkg_config_failed:",name); return ""
+ buf=output.take_stdout(); flags=sp.take(&buf); output.close()
+ flags
+
 _resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, err *str) bool uses io alloc mem:
  seen=map.str_new(); outputs=vec.new<str>()
  for i..specs.len:
@@ -128,8 +142,8 @@ _resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, err *
   for lib in spec.libs: libs.push(sp.dup(lib))
   for name in spec.pkg_config:
    flags=if idx=seen.get(name): outputs[idx] else:
-    output=os.exec_output(["pkg-config","--libs",name],65536) !limit { *err="link_pkg_config_limit"; return false } !io { *err="link_pkg_config_io"; return false } !exec { *err=join2(sp,"link_pkg_config_failed:",name); return false }
-    s=sp.take(&output)
+    s=_pkg_flags(sp,name,err)
+    if (*err).len>0: return false
     seen.set(name,outputs.len); outputs.push(s)
     s
    if !_scan_flags(sp,flags,dirs,libs,err,dir): return false

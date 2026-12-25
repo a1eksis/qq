@@ -99,14 +99,32 @@ fn parse(text: &str) -> Result<Option<Spec>, String> {
     Ok(found.then_some(spec))
 }
 
-fn query(name: &str) -> Result<String, String> {
-    let mut child = Command::new("pkg-config")
+enum QueryError {
+    Unavailable,
+    Failed,
+    Io,
+    Limit,
+}
+
+impl QueryError {
+    fn diagnostic(self, name: &str) -> String {
+        match self {
+            Self::Unavailable => format!("link_pkg_config_unavailable:{name}"),
+            Self::Failed => format!("link_pkg_config_failed:{name}"),
+            Self::Io => "link_pkg_config_io".into(),
+            Self::Limit => "link_pkg_config_limit".into(),
+        }
+    }
+}
+
+fn query_tool(tool: &str, name: &str) -> Result<String, QueryError> {
+    let mut child = Command::new(tool)
         .args(["--libs", name])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "link_pkg_config_io")?;
+        .map_err(|_| QueryError::Unavailable)?;
     let mut bytes = Vec::new();
     let read = child
         .stdout
@@ -118,15 +136,23 @@ fn query(name: &str) -> Result<String, String> {
     if read.is_err() || overflow {
         let _ = child.kill();
     }
-    let status = child.wait().map_err(|_| "link_pkg_config_io")?;
-    read.map_err(|_| "link_pkg_config_io")?;
+    let status = child.wait().map_err(|_| QueryError::Io)?;
+    read.map_err(|_| QueryError::Io)?;
     if overflow {
-        return Err("link_pkg_config_limit".into());
+        return Err(QueryError::Limit);
     }
     if !status.success() {
-        return Err(format!("link_pkg_config_failed:{name}"));
+        return Err(QueryError::Failed);
     }
-    String::from_utf8(bytes).map_err(|_| "link_pkg_config_io".into())
+    String::from_utf8(bytes).map_err(|_| QueryError::Io)
+}
+
+fn query(name: &str) -> Result<String, String> {
+    let result = match query_tool("pkg-config", name) {
+        Err(QueryError::Unavailable) => query_tool("pkgconf", name),
+        result => result,
+    };
+    result.map_err(|error| error.diagnostic(name))
 }
 
 // Decode quoted arguments without evaluating shell syntax.

@@ -320,6 +320,16 @@ def check(qqc: Path, qq: Path) -> None:
         static_archives(qq, qqc, cc, root, env)
 
 
+        ffi_source = root / "ffi_lib.qq"
+        ffi_source.write_text("add(value int) int: value\n")
+        for tool in (qq,):
+            for separator in ("\n", "\r"):
+                output = root / f"bad{separator}EXPORTS{separator}Injected.c"
+                run(tool, ["build", "-t", "dll", "--emit-def", "-o", str(output), str(ffi_source)], root, env)
+                definition = output.with_suffix(".def").read_text(encoding="utf-8")
+                assert definition == "EXPORTS\n    add\n", (tool, repr(separator), repr(definition))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qqc", type=Path, required=True)

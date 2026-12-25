@@ -251,8 +251,8 @@ main() uses alloc io:
  // Roundtrip with commas, quotes, newlines, CR, empty, and >64B long field
  use long_f = str.repeat("abc,\\"def\\"\\n", 8)
  use wbuf = str.buf_new()
- csv.write_row(&wbuf, ["plain", "a,b", "c\\"d", "e\\nf", "g\\rh", "", long_f.as_str()])
- csv.write_row(&wbuf, [""])
+ csv.write_row(&wbuf, ["plain", "a,b", "c\\"d", "e\\nf", "g\\rh", "", long_f.as_str()]) !badquote { out.push("csv_write_error;") }
+ csv.write_row(&wbuf, [""]) !badquote { out.push("csv_write_error;") }
  use rt = csv.parse_all(wbuf.as_str()) !_: { out.push("csv_rt_fail;"); csv.Table{} }
  if rt.rows() != 2 || rt.row_len(0) != 7 || rt.get(0, 2) != "c\\"d" || rt.get(0, 3) != "e\\nf" || rt.get(0, 4) != "g\\rh" || rt.get(0, 6) != long_f.as_str() || rt.row_len(1) != 1 || rt.get(1, 0) != "":
   out.push("csv_rt_mismatch;")

@@ -55,3 +55,37 @@ test "csv field completion keeps mixed row reads aligned after short and quoted 
   elif val=="s\"t": assert(row.len()==1&&row.get(0)=="q")
   else: assert(row.len()==1&&row.get(0)=="")
  assert(reader.next_field(&scratch)?==none&&!reader.next_row(&row)?)
+
+test "csv streams strict integers from borrowed fields":
+ scratch=str.buf_new()
+ r=csv.reader("\"7\",-9223372036854775808\r\n18446744073709551615,9223372036854775807,-0\n")
+ a=r.next_i64(&scratch)? else trap()
+ b=r.next_i64(&scratch)? else trap()
+ c=r.next_u64(&scratch)? else trap()
+ d=r.next_i64(&scratch)? else trap()
+ e=r.next_i64(&scratch)? else trap()
+ assert(a==7&&b==(-0x8000_0000_0000_0000 as int))
+ assert(c==0xffff_ffff_ffff_ffff&&d==0x7fff_ffff_ffff_ffff as int&&e==0&&scratch.cap==0)
+ assert(r.next_u64(&scratch)?==none)
+
+ bad=csv.reader("1,word,2")
+ assert(bad.next_u64(&scratch)?==1)
+ failed=false
+ _=bad.next_u64(&scratch) !badint { failed=true; 0 }
+ assert(failed&&bad.next_u64(&scratch)?==2)
+ for s in ["+1", "1_0", " 1", "18446744073709551616"]:
+  invalid=csv.reader(s); failed=false
+  _=invalid.next_u64(&scratch) !badint { failed=true; 0 }
+  assert(failed)
+ for s in ["+1", "-", "1_0", " 1", "9223372036854775808", "-9223372036854775809"]:
+  invalid=csv.reader(s); failed=false
+  _=invalid.next_i64(&scratch) !badint { failed=true; 0 }
+  assert(failed)
+ for s in ["\"\"", ","]:
+  invalid=csv.reader(s); failed=false
+  _=invalid.next_u64(&scratch) !badint { failed=true; 0 }
+  assert(failed)
+ eof=csv.reader(""); assert(eof.next_u64(&scratch)?==none)
+ malformed=csv.reader("\"unfinished"); quote_error=false; numeric_error=false
+ _=malformed.next_i64(&scratch) !badquote { quote_error=true; 0 } !badint { numeric_error=true; 0 }
+ assert(quote_error&&!numeric_error)

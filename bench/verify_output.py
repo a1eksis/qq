@@ -601,7 +601,7 @@ def check_rv64_trap_noreturn(qq, env, td):
         "import std/csv\n"
         "main() int uses io alloc panic:\n"
         " out = Buf{}\n"
-        " csv.write_row(&out, [\"a\", \"b,c\", \"123\"], ',')\n"
+        " csv.write_row(&out, [\"a\", \"b,c\", \"123\"], ',') !badquote { trap() }\n"
         " t = csv.parse_all(out, ',') !_ { trap() }\n"
         " assert(t.rows() == 1 && t.row_len(0) == 3 && t.get(0, 1) == \"b,c\")\n"
         " io.println(\"ok\")\n"

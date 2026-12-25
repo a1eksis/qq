@@ -253,6 +253,18 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
  pos=n; trailing=false
  Field{val=src[st..i] end_row=true}
 
+/// Reads the next field as strict unsigned decimal, or returns `badint` for an empty, invalid or overflowing value.
+/// The field is consumed before a numeric error is reported. Plain fields remain borrowed and do not grow `scratch`.
+Reader.next_u64(scratch *str.Buf) ?uint!badquote|badint uses alloc:
+ field=next_field(scratch)? else return none
+ str.parse_u64_strict(field.val)?
+
+/// Reads the next field as strict signed decimal, or returns `badint` for an empty, invalid or overflowing value.
+/// The field is consumed before a numeric error is reported. Plain fields remain borrowed and do not grow `scratch`.
+Reader.next_i64(scratch *str.Buf) ?int!badquote|badint uses alloc:
+ field=next_field(scratch)? else return none
+ str.parse_i64_strict(field.val)?
+
 /// Streams each row of `src` to `f`, reusing one `Row` and growing its buffers only as needed.
 each_row(src str,f Fn(const *Row) void,delim byte = ',')!badquote uses alloc:
  r=reader(src,delim); row=row_new()
@@ -292,8 +304,7 @@ _breaks(x uint) uint: ((x^_QUOTE)-_ONES)|((x^_CR)-_ONES)|((x^_LF)-_ONES)
 // Subtraction may also flag the next byte. The first hit is exact in little endian.
 _hit(x uint) uint: (x-_ONES)&(~x)
 
-/// Appends one RFC 4180 field to `out`. Quotes the field if `val` contains `delim`, `"`, `\n`, or `\r`.
-write_field(out *str.Buf,val str,delim byte = ',') uses alloc:
+_write_field(out *str.Buf,val str,delim byte) uses alloc:
  q=0
  if val.len<8:
   needs=false
@@ -322,12 +333,18 @@ write_field(out *str.Buf,val str,delim byte = ',') uses alloc:
  if i<val.len: out.push(val[i..])
  out.push_byte('"')
 
+/// Appends one RFC 4180 field, rejecting NUL, quote, CR or LF as the delimiter.
+write_field(out *str.Buf,val str,delim byte = ',')!badquote uses alloc:
+ !_bad_delim(delim) else badquote
+ _write_field(out,val,delim)
+
 /// Appends a row plus `\n`, quoting a lone empty field to distinguish it from a blank row.
-write_row(out *str.Buf,cols const []str,delim byte = ',') uses alloc:
+write_row(out *str.Buf,cols const []str,delim byte = ',')!badquote uses alloc:
+ !_bad_delim(delim) else badquote
  if cols.len==1&&cols[0].len==0 { out.push("\"\"\n"); return }
  for i,col in cols:
   if i>0: out.push_byte(delim)
-  write_field(out,col,delim)
+  _write_field(out,col,delim)
  out.push_byte('\n')
 
 enum _Fields: start,empty,more
@@ -349,7 +366,7 @@ Writer._start() *str.Buf uses alloc:
 Writer.field(val str) uses alloc:
  // Only a lone empty field needs quotes. Wait until the row ends to decide.
  if _fields==_Fields.start&&val.len==0 { _fields=_Fields.empty; return }
- write_field(_start(),val,_delim)
+ _write_field(_start(),val,_delim)
 
 Writer._integer(mag uint,neg bool) uses alloc:
  if str.is_digit(_delim)||(_delim=='-'&&neg):
@@ -452,8 +469,8 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
  out=str.buf_new()
  first=["plain","has,comma","has\"quote","line1\nline2","cr\rval",""]
  second=["","\"\"","ok"]
- write_row(&out,first)
- write_row(&out,second)
+ write_row(&out,first)?
+ write_row(&out,second)?
  assert(out.as_str()=="plain,\"has,comma\",\"has\"\"quote\",\"line1\nline2\",\"cr\rval\",\n,\"\"\"\"\"\",ok\n")
  rt=parse_all(out.as_str())?
  assert(rt.rows()==2&&rt.row_len(0)==6&&rt.row_len(1)==3)
@@ -461,7 +478,7 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
  for i,cell in second: assert(rt.get(1,i)==cell)
  custom=["a,b","c;d","e\"f"]
  tout=str.buf_new()
- write_row(&tout,custom,';')
+ write_row(&tout,custom,';')?
  assert(tout.as_str()=="a,b;\"c;d\";\"e\"\"f\"\n")
  trt=parse_all(tout.as_str(),';')?
  for i,cell in custom: assert(trt.get(0,i)==cell)
@@ -473,28 +490,10 @@ test "csv row after a field consumes the final empty column":
  assert(r.next_row(&row)?&&row.len()==1&&row.get(0)=="")
  assert(!r.next_row(&row)?&&r.next_field(&sc)?==none)
 
-test "csv writer appends and doubles adjacent quotes across blocks":
- out=str.buf_with_cap(3); out.push("id;")
- write_row(&out,["1234567\"\"abcdefgh","é1234\"#","x;y"],';')
- assert(out.as_str()=="id;\"1234567\"\"\"\"abcdefgh\";\"é1234\"\"#\";\"x;y\"\n")
-
 test "csv writer distinguishes one empty field from a blank record":
  out=str.buf_new()
- write_row(&out,[""])
- write_row(&out,["",""],';')
+ write_row(&out,[""])?
+ write_row(&out,["",""],';')?
  assert(out.as_str()=="\"\"\n;\n")
  t=parse_all(out.as_str(),';')?
  assert(t.rows()==2&&t.row_len(0)==1&&t.get(0,0)==""&&t.row_len(1)==2)
-
-test "csv streaming writer matches write_row even when the delimiter occurs in a number":
- for delim in [',','\t','7','-','e','.']:
-  out=str.buf_from("header\n"); expected=str.buf_from("header\n")
-  w=writer(&out,delim)?
-  for s in ["","plain","a,\"b\"\nc","x\ty"]:
-   w.field(s); w.field_u64(7); w.field_i64(-2); w.field_bool(true); w.field_f64(1.5); w.end()
-   write_row(&expected,[s,"7","-2","true","1.5"],delim)
-  w.field_i64(0x8000_0000_0000_0000 as int); w.field_u64(0xffff_ffff_ffff_ffff); w.end()
-  write_row(&expected,["-9223372036854775808","18446744073709551615"],delim)
-  w.field(""); w.end(); w.end(); w.field(""); w.field(""); w.end()
-  write_row(&expected,[""],delim); expected.push_byte('\n'); write_row(&expected,["",""],delim)
-  assert(out==expected)

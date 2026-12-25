@@ -1,0 +1,28 @@
+import std/csv
+import std/str
+
+test "csv streaming writer matches write_row even when the delimiter occurs in a number":
+ for delim in [',','\t','7','-','e','.']:
+  out=str.buf_from("header\n"); expected=str.buf_from("header\n")
+  w=csv.writer(&out,delim)?
+  for s in ["","plain","a,\"b\"\nc","x\ty"]:
+   w.field(s); w.field_u64(7); w.field_i64(-2); w.field_bool(true); w.field_f64(1.5); w.end()
+   csv.write_row(&expected,[s,"7","-2","true","1.5"],delim)?
+  w.field_i64(0x8000_0000_0000_0000 as int); w.field_u64(0xffff_ffff_ffff_ffff); w.end()
+  csv.write_row(&expected,["-9223372036854775808","18446744073709551615"],delim)?
+  w.field(""); w.end(); w.end(); w.field(""); w.field(""); w.end()
+  csv.write_row(&expected,[""],delim)?; expected.push_byte('\n'); csv.write_row(&expected,["",""],delim)?
+  assert(out==expected)
+
+test "csv convenience writers reject invalid delimiters without appending":
+ for d in ['"','\r','\n',0]:
+  out=str.buf_from("prefix"); field_failed=false; row_failed=false
+  _=csv.write_field(&out,"x",d) !badquote { field_failed=true }
+  _=csv.write_row(&out,["a","b"],d) !badquote { row_failed=true }
+  assert(field_failed&&row_failed&&out.as_str()=="prefix")
+ out=str.buf_new(); csv.write_field(&out,"a,b")?; assert(out.as_str()=="\"a,b\"")
+
+test "csv writer appends and doubles adjacent quotes across blocks":
+ out=str.buf_with_cap(3); out.push("id;")
+ csv.write_row(&out,["1234567\"\"abcdefgh","é1234\"#","x;y"],';')?
+ assert(out.as_str()=="id;\"1234567\"\"\"\"abcdefgh\";\"é1234\"\"#\";\"x;y\"\n")

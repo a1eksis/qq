@@ -1,0 +1,20 @@
+import std/net
+
+test "reactor groups duplicate descriptors and updates one slot":
+ ln=net.listen("127.0.0.1",0)?; port=ln.port()?
+ client=net.connect("127.0.0.1",port)?; server=ln.accept()?
+ p=net.poller()
+ p.add(server.fd,net.POLL_IN); p.add(server.fd,net.POLL_OUT)
+ assert(p.wait(1000)?==1)
+ assert(p.revents(0)==0&&(p.revents(1)&net.POLL_OUT)!=0)
+ _=client.write_str("x")?
+ assert(p.wait(1000)?==2)
+ assert((p.revents(0)&net.POLL_IN)!=0&&(p.revents(1)&net.POLL_OUT)!=0)
+ b byte[1]; assert(server.read_into(b[..])?==1&&b[0]=='x')
+ assert(p.set(1,-1,0))
+ _=client.write_str("y")?
+ assert(p.wait(1000)?==1&&(p.revents(0)&net.POLL_IN)!=0&&p.revents(1)==0)
+ p.clear(); p.add(server.fd,net.POLL_IN)
+ _=client.write_str("z")?
+ assert(p.wait(1000)?==1&&(p.revents(0)&net.POLL_IN)!=0)
+ p.close(); server.close(); client.close(); ln.close()

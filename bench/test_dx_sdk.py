@@ -184,11 +184,49 @@ def check(qq, qqc, work):
                 locations(same(query, "c"), [name])
 
 
+def check_modules(qq, qqc, work):
+    # Both a path dependency inside the SDK and a local std/ directory belong to the project.
+    sdk = work / "sdk"
+    dep = sdk / "plugins/units"
+    project = work / "project"
+    dep.mkdir(parents=True)
+    (project / "user/std").mkdir(parents=True)
+    (project / "qq.toml").write_bytes(b'name="sample"\n[deps]\nunits={path="../sdk/plugins/units"}\n')
+    (dep / "qq.toml").write_bytes(b'name="units"\n')
+    (dep / "lib.qq").write_bytes(b"struct Buf: peer uint\n")
+    (project / "user/std/local.qq").write_bytes(b"get() uint: 41\n")
+    (sdk / "mathlib.qq").write_bytes(b"inc(n uint) uint: n+1\n")
+    (project / "app.qq").write_bytes(b"import units as pack\nimport user/std/local\nimport std/mathlib\n"
+                                      b"value() uint:\n b=pack.Buf{local.get()}\n mathlib.inc(b.peer)\n")
+
+    def query(tool, *args, text=False):
+        r = subprocess.run([tool, *args], cwd=project, capture_output=True, text=True, timeout=15,
+                           env=dict(QQ_STD=str(sdk), QQ_NO_CACHE="1", QQ_CACHE=str(work / "cache")))
+        assert r.returncode == 0 and not r.stderr, r
+        return r.stdout if text else json.loads(r.stdout)
+
+    assert query(qq, "sync", "--json")["ok"]
+    for tool in filter(None, (qq, qqc)):
+        assert query(tool, "check", "--json", "app.qq")["ok"]
+        for flags, path, names in (([], "app.qq", ["app", "units", "local", "mathlib"]),
+                                   (["--no-std"], "app.qq", ["app", "units", "local"]),
+                                   (["--no-std", "--no-deps"], "user/std/local.qq", ["local"]),
+                                   (["--no-std", "--no-deps"], "../sdk/mathlib.qq", [])):
+            for layout in ([], ["--layout"]):
+                rows = query(tool, "sigs", "--json", *flags, *layout, path)["modules"]
+                assert [m["name"] for m in rows] == names, rows
+    assert [m["m"] for m in query(qq, "map", "--json", "--no-std", "app.qq")["mods"]] == ["app", "units", "local"]
+    doc = query(qq, "doc", "--no-std", "app.qq", text=True)
+    assert "# units" in doc and "# local" in doc and "# mathlib" not in doc, doc
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.qq.resolve(), args.qqc and args.qqc.resolve(), Path(tmp).resolve())
+        tools = args.qq.resolve(), args.qqc and args.qqc.resolve()
+        check(*tools, Path(tmp).resolve())
+        check_modules(*tools, Path(tmp).resolve() / "modules")
     print("SDK diagnostic and repair paths passed")

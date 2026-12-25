@@ -187,7 +187,7 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq update [--check | --version X.Y.Z] [--json] (via bin/qq)\n  \
            qq explain E### [--json] (via bin/qq)\n  \
            qq check [--no-cache] [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--dead] [--warn-leaks] [--freestanding] [--library] [--safety-cfg-shadow|--safety-cfg-cutover] [--stack-limit <bytes>] [--timings] [files...]\n  \
-           qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
+           qq sigs [--pub] [--json] [--no-deps] [--no-std] [--layout] [--lines] [files...]\n  \
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \
            qq impact <Name> [--tests] [--count] [--json] [files...]\n  \

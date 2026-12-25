@@ -84,7 +84,16 @@ push_eff_json(sb *Buf, eff uint) uses alloc:
 
 push_eff(sb *Buf, eff uint, sep byte) uses alloc: _push_eff_ex(sb, eff, sep, false)
 is_std_path(p str) bool: str.starts_with(p, "std/") || str.contains(p, "/std/")
-is_std_mod(ctx *Ctx, m Mod) bool: m.is_std || (m.file < ctx.files.len && is_std_path(ctx.files[m.file].path))
+is_std_mod(m Mod) bool: m.is_std || m.sdk_fallback
+
+// The parse-only path skips the loader. All its files are explicit roots.
+pkg mark_sdk_roots(ctx *Ctx,sp *Pool) uses io alloc mem:
+ sd=cli_aux.find_cli_std_dir(sp)
+ if sd.len==0: return
+ root=pkg_cache.canon(sp,sd)
+ for i..ctx.mods.len:
+  path=ctx.files[ctx.mods[i].file].path
+  ctx.mods[i].sdk_fallback=pkg_cache.path_within(pkg_cache.canon(sp,path),root)
 
 _dir_end(p str) uint:
  i = p.len
@@ -96,7 +105,7 @@ shared_dir_prefix(ctx *Ctx, opts SigsOpts) str:
  pref = ""; cnt = 0
  for mi..opts.limit(ctx.mods.len):
   m = ctx.mods[mi]
-  if opts.no_std && is_std_mod(ctx, m): continue
+  if opts.no_std && is_std_mod(m): continue
   if m.file >= ctx.files.len: return ""
   p = ctx.files[m.file].path
   if cnt == 0: pref = p[.._dir_end(p)]
@@ -136,7 +145,7 @@ format_sigs_opts(sm *Sema, opts SigsOpts) Buf uses alloc mem:
  pref = shared_dir_prefix(sm.ctx, opts)
  if pref.len > 0 { sb.push("# dir: "); sb.push(pref[..pref.len - 1]); sb.push_byte('\n') }
  for mi..opts.limit(sm.ctx.mods.len):
-  if opts.no_std && is_std_mod(sm.ctx, sm.ctx.mods[mi]): continue
+  if opts.no_std && is_std_mod(sm.ctx.mods[mi]): continue
   m = sm.ctx.mods[mi]; push_mod_hdr_p(sm.ctx, m, opts.lines, pref, &sb)
   for di..m.decl_n:
    dl = sm.ctx.decls[m.decl_s + di]

@@ -197,13 +197,14 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
 }
 
 pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
-    let (mut json, mut no_deps) = (false, false);
+    let (mut json, mut no_deps, mut no_std) = (false, false, false);
     let mut opts = crate::check::SigsOpts::default();
     let mut files = Vec::new();
     for a in args {
         match a.as_str() {
             "--json" => json = true,
             "--no-deps" => no_deps = true,
+            "--no-std" => no_std = true,
             "--pub" => opts.only_pub = true,
             "--layout" => opts.layout = true,
             "--lines" => opts.lines = true,
@@ -222,11 +223,16 @@ pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
     };
     match load_and_check_timed(&files, CheckOpts::default(), None, &[], json, false) {
         Ok((sm, checked, _)) => {
-            if no_deps {
-                let wants: HashSet<_> = files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
+            if no_deps || no_std {
+                let wants = no_deps.then(|| files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect::<HashSet<_>>());
                 opts.only_modules = Some(checked.program.modules.iter().enumerate().filter_map(|(i, m)| {
-                    let mp = sm.get(m.file).path.as_ref().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-                    mp.is_some_and(|p| wants.contains(&p)).then_some(i)
+                    let file = sm.get(m.file);
+                    if no_std && file.in_sdk { return None; }
+                    if let Some(wants) = &wants {
+                        let path = file.path.as_ref()?;
+                        if !wants.contains(&fs::canonicalize(path).unwrap_or_else(|_| path.clone())) { return None; }
+                    }
+                    Some(i)
                 }).collect());
             }
             stdout.print(format_args!("{}", if json { checked.format_sigs_json_opts(&opts) } else { checked.format_sigs_opts(&opts, Some(&sm)) }));

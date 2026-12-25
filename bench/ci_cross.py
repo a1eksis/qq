@@ -97,7 +97,8 @@ _cond_waiter(raw uint) uses mem sync:
  c = raw as *CondCtx
  c.mu.lock()
  _ = c.ready.inc()
- while c.phase < 1: c.cv.wait(&c.mu)
+ while c.phase < 1:
+  if !c.cv.wait_timeout(&c.mu, 10_000) { c.mu.unlock(); return }
  _ = c.woken.inc()
  c.mu.unlock()
 

@@ -118,8 +118,9 @@ _emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos, sig_o
  if has_rt(used, RT_TCP_PORT): pos[RT_TCP_PORT] = rv64_net.port(a)
  if has_rt(used, RT_TCP_ACCEPT):
   gate_acquire = NO; gate_release = NO; if sig_off != NO: { gate_acquire = rv64_net.gate_acquire(a, sig_off); gate_release = a.pos(); rv64_net.gate_release(a, sig_off) }
-  if sig_off == NO { pos[RT_TCP_ACCEPT] = a.pos(); _save_s(a, 32, 1); rv64_net.accept(a, sig_off, wait, gate_acquire, gate_release); _rest_s(a, 32, 1) }
-  else { pos[RT_TCP_ACCEPT] = a.pos(); _save_s(a, 48, 2); rv64_net.accept(a, sig_off, wait, gate_acquire, gate_release); _rest_s(a, 48, 2) }
+  pos[RT_TCP_ACCEPT] = a.pos(); a.srli(T0, A0, 31); a.bcc(BR_EQ, T0, ZERO, 3); a.li(A0, -1 as uint); a.ret()
+  if sig_off == NO { _save_s(a, 32, 1); rv64_net.accept(a, sig_off, wait, gate_acquire, gate_release); _rest_s(a, 32, 1) }
+  else { _save_s(a, 48, 2); rv64_net.accept(a, sig_off, wait, gate_acquire, gate_release); _rest_s(a, 48, 2) }
  if has_rt(used, RT_FD_NB):
   pos[RT_FD_NB] = a.pos(); rv64_net.nonblock(a); _norm_err(a); a.ret()
  if has_rt(used, RT_POLL):
@@ -166,8 +167,7 @@ pkg retry(a *Asm, nr uint) uses alloc:
  a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, lp)
 
 _emit_sys_leaf(a *Asm, nr uint) uint:
- p = a.pos()
- if nr == SYS_FTRUNCATE { a.srli(T0, A0, 31); a.bcc(BR_EQ, T0, ZERO, 3); a.li(A0, -1 as uint); a.ret() }
+ p = a.pos(); a.srli(T0, A0, 31); a.bcc(BR_EQ, T0, ZERO, 3); a.li(A0, -1 as uint); a.ret()
  if nr == SYS_LSEEK { a.li(T0, 2); a.bcc(BR_GEU, T0, A2, 3); a.li(A0, -1 as uint); a.ret() }
  if nr in SYS_READ,SYS_WRITE,SYS_PREAD64,SYS_PWRITE64,SYS_FSYNC,SYS_FDATASYNC,SYS_FTRUNCATE: retry(a, nr)
  else: syscall(a, nr)
@@ -356,16 +356,17 @@ _emit_stat(a *Asm, cstr_pos, free_pos uint) uint:
  a.mv(A1, A0); a.li(A0, _AT_FDCWD as uint); a.mv(A2, SP); a.li(A3, 0)
  syscall(a, SYS_NEWFSTATAT); a.mv(S3, A0)
  a.mv(A0, S2); a.call_pos(free_pos); a.mv(A0, S3); checked = a.j_fwd()
- a.patch_j_here(fd); a.mv(A1, SP); syscall(a, SYS_FSTAT)
+ a.patch_j_here(fd); a.srli(T0, A0, 31); fd_bad = a.b_fwd(BR_NE, T0, ZERO); a.mv(A1, SP); syscall(a, SYS_FSTAT)
  a.patch_j_here(checked); err = a.b_fwd(BR_NE, A0, ZERO)
  a.ld(T0, SP, STAT_SIZE_OFF as int); bad = a.b_fwd(BR_LT, T0, ZERO); a.sd(T0, S1, 0)
  a.ld(T0, SP, STAT_MTIME_OFF as int); a.sd(T0, S1, 8)
  lwu(a, T0, SP, STAT_MODE_OFF as int); a.sd(T0, S1, 16); done = a.j_fwd()
- a.patch_j_here(err); a.patch_j_here(bad); a.li(A0, -1 as uint)
+ a.patch_j_here(fd_bad); a.patch_j_here(err); a.patch_j_here(bad); a.li(A0, -1 as uint)
  a.patch_j_here(done); _rest_s(a, STAT_SZ + 32, 3); p
 
 _emit_file_size(a *Asm) uint:
- p = a.pos(); a.addi(SP, SP, -(STAT_SZ as int)); a.mv(A1, SP); syscall(a, SYS_FSTAT)
+ p = a.pos(); a.srli(T0, A0, 31); a.bcc(BR_EQ, T0, ZERO, 3); a.li(A0, -1 as uint); a.ret()
+ a.addi(SP, SP, -(STAT_SZ as int)); a.mv(A1, SP); syscall(a, SYS_FSTAT)
  a.li(T0, -4095 as uint); j_err = a.b_fwd(BR_GEU, A0, T0)
  lwu(a, T1, SP, STAT_MODE_OFF as int); a.li(T2, 0xf000); a.and_(T1, T1, T2); a.li(T2, 0x8000); j_nr = a.b_fwd(BR_NE, T1, T2)
  a.ld(A0, SP, STAT_SIZE_OFF as int); j_dn = a.j_fwd()

@@ -127,7 +127,7 @@ norm_sys(a *Asm, null_err bool) uses alloc:
 _leaf_sys(a *Asm, n uint) uint:
  p = a.pos()
  if n in _SYS_PREAD64, _SYS_PWRITE64: a.mov_rr(R10, RCX)
- if n == _SYS_FTRUNCATE { a.cmp_i(RDI, 0x7fffffff); ok = a.jcc_rel32(CC_BE); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(ok) }
+ if n != _SYS_GETPID { a.cmp_i(RDI, 0x7fffffff); ok = a.jcc_rel32(CC_BE); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(ok) }
  if n == _SYS_LSEEK { a.cmp_i(RDX, 2); ok = a.jcc_rel32(CC_BE); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(ok) }
  retry = a.pos(); sys(a, n)
  if n in _SYS_READ,SYS_WRITE,_SYS_PREAD64,_SYS_PWRITE64,_SYS_FSYNC,_SYS_FDATASYNC,_SYS_FTRUNCATE { a.cmp_i(RAX, -4); a.jcc_pos(CC_E, retry) }
@@ -282,19 +282,19 @@ _emit_stat(a *Asm, cstr_pos, free_pos uint) uint:
  a.mov_ri64(RDI, _AT_FDCWD); a.mov_rr(RSI, RAX); a.mov_rr(RDX, RSP); a.xor32(R10, R10)
  sys(a, _SYS_NEWFSTATAT); a.mov_rr(R14, RAX)
  a.mov_rr(RDI, R13); a.call_pos(free_pos); a.mov_rr(RAX, R14); checked = a.jmp_rel32()
- a.patch_here(fd); a.mov_rr(RSI, RSP); sys(a, _SYS_FSTAT)
+ a.patch_here(fd); a.cmp_i(RDI, 0x7fffffff); fd_bad = a.jcc_rel32(CC_A); a.mov_rr(RSI, RSP); sys(a, _SYS_FSTAT)
  a.patch_here(checked); a.test_(RAX, RAX); err = a.jcc_rel32(CC_NE)
  a.load(RDX, RSP, 48, 8); a.test_(RDX, RDX); bad = a.jcc_rel32(CC_S)
  a.store(R12, 0, RDX, 8)
  a.load(RDX, RSP, 88, 8); a.store(R12, 8, RDX, 8)
  a.load(RDX, RSP, 24, 4); a.store(R12, 16, RDX, 8)
  done = a.jmp_rel32()
- a.patch_here(err); a.patch_here(bad); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(fd_bad); a.patch_here(err); a.patch_here(bad); a.mov_ri64(RAX, U64_MAX)
  a.patch_here(done); epilog(a, 3, R12, R13, R14)
  p
 
 _emit_file_size(a *Asm) uint:
- p = a.pos()
+ p = a.pos(); a.cmp_i(RDI, 0x7fffffff); ok = a.jcc_rel32(CC_BE); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(ok)
  a.sub_i(RSP, 144); a.mov_rr(RSI, RSP); sys(a, _SYS_FSTAT)
  a.cmp_i(RAX, -4095); je = a.jcc_rel32(CC_AE)
  a.load(RAX, RSP, 24, 4); a.and_i(RAX, 0xf000); a.cmp_i(RAX, 0x8000); jnr = a.jcc_rel32(CC_NE)

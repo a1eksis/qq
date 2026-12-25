@@ -57,6 +57,12 @@ main() uses mmio:
  outer()
 """
 
+POST = """finish(n uint) uses io ens n>1:
+ defer puts("cleanup")
+ puts("body")
+main() uses io: finish(args_len())
+"""
+
 INIT = """init(n uint) uint req n>0: n
 mut x uint=init(0)
 main() uses io state: print_u(x)
@@ -89,7 +95,7 @@ def suite(qq, old, root, runner):
         expect(runner, build(old, wide, root / "before", "-g"), 1, "qq trap 0x05\n")
 
     for name, source in (("wide", WIDE), ("cleanup", CLEANUP), ("worker", WORKER),
-                         ("frame", FRAME), ("init", INIT)):
+                         ("frame", FRAME), ("post", POST), ("init", INIT)):
         src = root / f"{name}.qq"
         if src != wide:
             src.write_text(source, encoding="utf-8")
@@ -121,6 +127,9 @@ def suite(qq, old, root, runner):
             elif name == "frame":
                 expect(runner, exe, 1, "qq trap 0x01 (assert)\n  in outer (frame.qq:4)\n"
                        "  ... (stack truncated)\n")
+            elif name == "post":
+                expect(runner, exe, 1, "qq trap 0x03 (ens)\n  in finish (post.qq:1)\n  in main (post.qq:4)\n", "body\n")
+                expect(runner, exe, 2, "", "body\ncleanup\n")
             else:
                 expect(runner, exe, 1, "qq trap 0x02 (req)\n  in init (init.qq:1)\n  in <init> (init.qq:2)\n")
     print(f"PASS {TARGET} debug traps with {' '.join(runner) or 'native execution'}")

@@ -6,6 +6,8 @@ import std/str_int: EIGHT_ZEROS, nondigits, swar8
 import std/bytes: read_u64_le
 
 const _U64_MAX = 0xffff_ffff_ffff_ffff
+const _I64_MIN = 0x8000_0000_0000_0000 as int
+const _I64_MAX = 0x7fff_ffff_ffff_ffff as int
 const _I64_MIN_DAYS = -106_751_991_167_301
 const _I64_MAX_DAYS = 106_751_991_167_300
 const _MDAYS byte[13] = [0,31,28,31,30,31,30,31,31,30,31,30,31]
@@ -140,6 +142,15 @@ from_unix_ms(ms uint) DateTime:
  dt.nsec=(ms-s*1000)*1_000_000
  dt
 
+/// Converts signed Unix milliseconds to UTC, including dates before 1970.
+/// For example, `-1` is 1969-12-31T23:59:59.999Z.
+from_unix_ms_i64(ms int) DateTime:
+ s=ms/1000; rem=ms-s*1000
+ if rem<0 { s--; rem+=1000 }
+ dt=from_unix_sec(s)
+ dt.nsec=(rem as uint)*1_000_000
+ dt
+
 /// Converts a validated `DateTime` to signed Unix epoch seconds with exact `i64` overflow checking.
 DateTime.to_unix_sec() int!badtime:
  is_valid() else badtime
@@ -166,6 +177,19 @@ DateTime.to_unix_ms() uint!badtime:
  ms=nsec/1_000_000
  s>=0&&(s as uint)<=(_U64_MAX-ms)/1000 else badtime
  (s as uint)*1000+ms
+
+/// Returns signed Unix milliseconds, rounding down even before 1970.
+/// Fails `badtime` for an invalid date or a result outside the signed 64-bit range.
+DateTime.to_unix_ms_i64() int!badtime:
+ s=to_unix_sec()?
+ ms=(nsec/1_000_000) as int
+ // At the lower endpoint s*1000 alone falls below i64::MIN.
+ // Move one second to the fractional term before checking either operation.
+ if s<0:
+  s++; ms-=1000
+  s>=(_I64_MIN-ms)/1000 else badtime
+ else: s<=(_I64_MAX-ms)/1000 else badtime
+ s*1000+ms
 
 /// Parses a strict RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`).
 /// Rejects invalid calendar dates (incl. non-leap Feb 29), leap second 60, and offsets > `±23:59`.
@@ -370,6 +394,22 @@ test "Unix milliseconds round-trip with offsets, fractions and checked limits":
  high.nsec++
  for bad in [DateTime{},from_unix_sec(-1),high]:
   _=bad.to_unix_ms() !badtime: continue
+  assert(false)
+
+test "signed Unix milliseconds floor negative fractions and check both endpoints":
+ for ms in [_I64_MIN,-1001,-1000,-1,0,1,_I64_MAX]:
+  dt=from_unix_ms_i64(ms)
+  assert(dt.off_sec==0&&dt.to_unix_ms_i64()?==ms)
+ before=parse_rfc3339("1970-01-01T00:59:59.999999999+01:00")?
+ after=parse_rfc3339("1969-12-31T23:00:00.000999999-01:00")?
+ assert(before.to_unix_ms_i64()?==-1&&after.to_unix_ms_i64()?==0)
+ lo=from_unix_ms_i64(_I64_MIN); hi=from_unix_ms_i64(_I64_MAX)
+ assert(lo.nsec==192_000_000&&hi.nsec==807_000_000)
+ hi.nsec+=999_999
+ assert(hi.to_unix_ms_i64()?==_I64_MAX)
+ lo.nsec--; hi.nsec++
+ for bad in [lo,hi,DateTime{}]:
+  _=bad.to_unix_ms_i64() !badtime: continue
   assert(false)
 
 test "every day from March of year -1 through leap day of year zero":

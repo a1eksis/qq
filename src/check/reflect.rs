@@ -19,7 +19,7 @@ impl PropSite {
 
 pub(crate) fn is_any_type_prop(prop: &str) -> bool {
     matches!(prop, "name" | "kind" | "field_count" | "variant_count" | "is_plain_enum" | "is_signed" | "is_pointer" |
-        "is_int" | "is_float" | "size" | "align" | "has_close")
+        "is_int" | "is_float" | "size" | "align" | "has_close" | "type_id")
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +270,7 @@ impl Checker<'_> {
         if !matches!(site, PropSite::Reflected) && let Ty::Enum(eid) = *self.types.get(ty)
             && self.types.enums[eid.0 as usize].variant_index(prop).is_some() { return None; }
         Some(match prop {
+            "type_id" => (self.types.u64_, ConstVal::Int(i128::from(ty.0))),
             "size" => (self.types.u64_, ConstVal::Int(self.types.layout(ty).size as i128)),
             "align" => (self.types.u64_, ConstVal::Int(self.types.layout(ty).align as i128)),
             "has_close" if !matches!(site, PropSite::Const) => (self.types.bool_, ConstVal::Int(i128::from(self.has_close(ty)))),

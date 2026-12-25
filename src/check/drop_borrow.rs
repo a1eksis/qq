@@ -1,5 +1,5 @@
 //! Check borrowed views and cleanup targets before a close can invalidate them.
-use super::{collect::Checker, implicit::LIVE, safety_state::{SCtx, State, VarId}, safety_sum::SafetySummaries, *};
+use super::{collect::Checker, implicit::LIVE, safety_state::{Invalidation, SCtx, State, VarId}, safety_sum::SafetySummaries, *};
 
 impl Checker<'_> {
     // Dropping inline buffers and resetting borrowed fields never reads a stale view.
@@ -26,7 +26,7 @@ impl Checker<'_> {
             self.check_live_borrow(sc, st, id, span, owners.iter().copied().filter(|o| *o != vid));
         }
         if whole { self.drop_retained(st, vid, ty, sum, ((id.0 as usize) < arena.exprs.len()).then_some(span)); }
-        if let Some(&(owner, mutation)) = st.invalidated.get(&vid) {
+        if let Some(&Invalidation { own: owner, reported, mutation }) = st.invalidated.get(&vid) {
             if whole && self.drops_no_views(ty) { return; }
             if super::safety_util::is_send_ty(&self.types, self.mod_meta(), ty, &mut Vec::new()) { return; }
             // Freeing a Vec of views does not dereference the views.
@@ -38,8 +38,9 @@ impl Checker<'_> {
                 if matches!(si.name.as_str(), "RwReadGuard" | "SemGuard") && super::safety_util::is_sync_mod(self.mod_meta(), si.module)
                     && !st.closed.contains(&owner) && !st.moved.contains(&owner) { return; }
             }
-            let msg = Self::invalidation_msg(sc.name_of(owner), Some(format_args!("cleanup of '{}'", sc.name_of(vid))));
-            if matches!(self.types.get(ty), Ty::Ptr { .. }) && (st.closed.contains(&owner) || st.moved.contains(&owner)) {
+            let closed = matches!(self.types.get(ty), Ty::Ptr { .. }) && (st.closed.contains(&owner) || st.moved.contains(&owner));
+            let msg = Self::invalidation_msg(sc.name_of(if closed { owner } else { reported }), Some(format_args!("cleanup of '{}'", sc.name_of(vid))));
+            if closed {
                 self.emit_e123(sc, id, span, msg);
             } else {
                 self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, vid)));

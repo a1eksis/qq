@@ -113,8 +113,8 @@ impl Checker<'_> {
                 self.take_local_address(sc, st, v, ty);
                 if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures closed/freed variable '{cn}'")); }
                 else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures moved owning value '{cn}'")); }
-                else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
-                    let msg = Self::invalidation_msg(sc.name_of(own), Some(format_args!("use of '{cn}'")));
+                else if let Some(&Invalidation { reported, mutation, .. }) = st.invalidated.get(&v) {
+                    let msg = self.stale_use_msg(sc, reported, cn);
                     self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, v)));
                 }
             }

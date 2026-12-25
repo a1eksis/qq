@@ -1,5 +1,5 @@
 //! Resolve close paths at the binding site so a later shadow cannot retarget a `with`.
-use super::{collect::Checker, fx::NO_TY, safety_state::*, *};
+use super::{collect::Checker, fx::NO_TY, safety_alias::Writer, safety_state::*, *};
 
 #[derive(Clone)]
 pub(super) struct BoundPlace {
@@ -51,6 +51,28 @@ impl Checker<'_> {
             _ => return None,
         };
         (site.end > site.start).then_some(site)
+    }
+
+    pub(super) fn is_lock_guard(&self, ty: TyId) -> bool {
+        if ty == NO_TY { return false; }
+        let Ty::Struct(sid) = *self.types.get(ty) else { return false };
+        self.types.structs[sid.0 as usize].generic_origin.as_ref()
+            .is_some_and(|(m, n, _)| n == "LockGuard" && super::lambda::is_par_mod(self.mod_meta(), *m))
+    }
+
+    // A guard write reaches both the guard and its lock. Only a view through
+    // this guard should name it. Direct lock borrows keep the lock as writer.
+    pub(super) fn view_guard(&self, sc: &SCtx, st: &State, writer: Option<Writer>, view: VarId, owner: VarId) -> Option<VarId> {
+        let Writer::Local(v, guard) = writer? else { return None };
+        let g = guard.unwrap_or(v);
+        if !self.is_lock_guard(sc.var_ty(g)) || !st.borrows.get(&view)?.contains(&g) { return None; }
+        (g == owner || st.borrows.get(&g).is_some_and(|roots| roots.contains(&owner))).then_some(g)
+    }
+
+    pub(super) fn stale_use_msg(&self, sc: &SCtx, reported: VarId, name: &str) -> String {
+        let mut msg = Self::invalidation_msg(sc.name_of(reported), Some(format_args!("use of '{name}'")));
+        if self.is_lock_guard(sc.var_ty(reported)) { msg.push_str(" (finish using the view before writing through or closing the guard)"); }
+        msg
     }
 
     pub(super) fn local_root_vid(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<VarId> {

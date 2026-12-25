@@ -4,8 +4,11 @@ from .parallel_sync import CASES as SYNC_CASES, _BOUND, _CELL, _check
 
 
 def _stale_guard(name, source, view="p"):
+    required = (f"use of '{view}' invalidated by mutation",)
+    if name in ("sibling", "push_sibling", "push_view"):
+        required += ("mutation of 'g'", "finish using the view")
     return _check("guard_" + name, source, "err:E130",
-                  must_contain=(f"use of '{view}' invalidated by mutation",),
+                  must_contain=required,
                   must_not_contain_re=r"cleanup of '[gh]' invalidated")
 
 
@@ -299,6 +302,13 @@ append(sl *par.SharedLock<vec.Vec<uint>>) uses alloc sync panic:
     # A write preserves guard cleanup and invalidates sibling views.
     _check("guard_two_reads", _GUARD + "other=g.as_mut()\n *p+*other"),
     _stale_guard("sibling", _GUARD + "other=g.as_mut()\n *p=99\n *other", "other"),
+    _check("guard_branch_origin", """read(s par.SharedLock<uint>,flag bool) uint uses alloc sync panic:
+ g=s.lock()
+ p=g.as_mut()
+ if flag: *g.as_mut()=41
+ else: s.set(82)
+ *p""", "err:E130", must_contain=("use of 'p' invalidated by mutation of 'g'",
+                                    "cleanup of 'g' invalidated by mutation of 's'")),
     _stale_guard("set", _GUARD + "g.set(99)\n *p"),
     _stale_guard("end", _GUARD + "g.close()\n *p"),
     _stale_guard("replaced", _LOCKS + "*p=7\n g=b.lock()\n _=*p"),

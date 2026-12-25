@@ -36,8 +36,8 @@ impl Checker<'_> {
                 if self.is_local_expr(id) && let Some(v) = sc.lookup(n) {
                     if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{n}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{n}'")); }
-                    else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
-                        let msg = Self::invalidation_msg(sc.name_of(own), Some(format_args!("use of '{n}'")));
+                    else if let Some(&Invalidation { reported, mutation, .. }) = st.invalidated.get(&v) {
+                        let msg = self.stale_use_msg(sc, reported, n);
                         self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, v)));
                     }
                     if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
@@ -46,8 +46,8 @@ impl Checker<'_> {
                     if let Some(&v) = sc.cap_vids.get(*ci) {
                         if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{n}'")); }
                         else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{n}'")); }
-                        else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
-                            let msg = Self::invalidation_msg(sc.name_of(own), Some(format_args!("use of '{n}'")));
+                        else if let Some(&Invalidation { reported, mutation, .. }) = st.invalidated.get(&v) {
+                            let msg = self.stale_use_msg(sc, reported, n);
                             self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, v)));
                         }
                     }

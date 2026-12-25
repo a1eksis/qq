@@ -1,7 +1,7 @@
 //! Projection information for a borrow directly into a local's inline Buf or numeric Vec.
 use super::fx::NO_TY;
 use super::collect::Checker;
-use super::safety_state::{OwnerPair, SCtx, State, Storage, VarId};
+use super::safety_state::{Invalidation, OwnerPair, SCtx, State, Storage, VarId};
 use super::safety::cursor;
 use super::safety_sum::SafetySummaries;
 use super::*;
@@ -51,8 +51,9 @@ impl State {
             if let Some(&root) = roots.iter().find(|&&r| r < 64 && active & (1 << r) != 0) {
                 let o = owner.unwrap_or(root);
                 // Allow a concrete write to supply the first reliable location.
-                let prev = self.invalidated.entry(src).or_insert((o, site));
-                if prev.0 != o || prev.1.is_none() { *prev = (o, site); }
+                let next = Invalidation { own: o, reported: o, mutation: site };
+                let prev = self.invalidated.entry(src).or_insert(next);
+                if prev.own != o || prev.mutation.is_none() { *prev = next; }
             }
         }
     }
@@ -436,7 +437,7 @@ impl Checker<'_> {
             if st.retained.contains(&vid) && let Some(saved) = st.borrows.get(&vid) {
                 for (&src, roots) in &st.borrows {
                     if src != vid && !roots.is_disjoint(saved) {
-                        super::safety_state::record_invalidation(&mut st.invalidated, src, vid, site);
+                        super::safety_state::record_invalidation(&mut st.invalidated, src, vid, site, None);
                     }
                 }
             }

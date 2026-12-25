@@ -95,6 +95,30 @@ _block(sc *SCtx,start,n uint):
 
 build(sc *SCtx,f FnInfo): _block(sc,f.body_s,f.body_n)
 
+pkg is_lock_guard(sm *Sema,ty uint) bool:
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[ty].a]
+ si.is_mono && si.orig_name=="LockGuard" && lambda.is_par_mod(sm.ctx,si.orig_mod)
+
+_guard(sc *SCtx,g uint) bool:
+ g<sc.var_ty.len && sc.var_ty[g]!=0 && is_lock_guard(sc.sm,sc.var_ty[g]-1)
+
+// Only name a guard if the view borrows it and the write came through it.
+// A direct borrow of the lock has no such edge.
+pkg view_writer(sc *SCtx,st *State,e BEdge,g uint) uint:
+ if g==e.own || !_guard(sc,g): return e.own
+ through=false; root=false
+ for b in st.borrows:
+  if b.src==e.src && b.own==g: through=true
+  if b.src==g && b.own==e.own: root=true
+  if through && root: return g
+ e.own
+
+pkg stale_use_msg(sc *SCtx,reported uint,name str) str uses alloc mem:
+ msg=invalidation_msg(sc,reported,name)
+ if !_guard(sc,reported): return msg
+ pool.join2(&sc.sm.ctx.sp,msg," (finish using the view before writing through or closing the guard)")
+
 invalidation_msg(sc *SCtx, reported uint, name str="", cleanup bool=false, path str="") str uses alloc mem:
  owner = lname(sc,reported)
  sp = &sc.sm.ctx.sp

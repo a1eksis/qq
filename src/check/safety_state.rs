@@ -22,12 +22,16 @@ type IndexRoot = (VarId, Option<usize>); // None reserves the entire owner.
 type WriteArg<'a> = (TyId, &'a Arena, &'a SafetySummaries);
 pub(super) type OwnerPair = (FxSet<VarId>, FxSet<VarId>);
 
-// Preserve the first write for a given owner, including an unknown site.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Invalidation { pub own: VarId, pub reported: VarId, pub mutation: Option<Span> }
+
+// Keep the first site for each writer without changing the owner used by flow checks.
 pub(super) fn record_invalidation(
-    map: &mut FxMap<VarId, (VarId, Option<Span>)>, src: VarId, owner: VarId, site: Option<Span>,
+    map: &mut FxMap<VarId, Invalidation>, src: VarId, own: VarId, mutation: Option<Span>, guard: Option<VarId>,
 ) {
-    let prev = map.entry(src).or_insert((owner, site));
-    if prev.0 != owner { *prev = (owner, site); }
+    let next = Invalidation { own, reported: guard.unwrap_or(own), mutation };
+    let prev = map.entry(src).or_insert(next);
+    if prev.reported == next.reported { prev.own = own; } else { *prev = next; }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,7 +52,7 @@ pub(super) struct State {
     pub pointers: Vec<(VarId, usize, VarId, super::safety_pointer::Origin)>,
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>, pub glob_alias: FxMap<VarId, FxSet<u32>>,
-    pub const_views: FxSet<VarId>, pub invalidated: FxMap<VarId, (VarId, Option<Span>)>, pub split_facts: SplitState, pub intra: FxMap<VarId, super::safety::intra::IntraBorrow>,
+    pub const_views: FxSet<VarId>, pub invalidated: FxMap<VarId, Invalidation>, pub split_facts: SplitState, pub intra: FxMap<VarId, super::safety::intra::IntraBorrow>,
 }
 
 impl State {
@@ -281,12 +285,13 @@ impl Checker<'_> {
                 if self.separate_slices(sc, st, w, s, key, ctx, &mut chain) { continue; }
             }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && super::safety_field::disjoint(f, g) { if owner < 64 && super::safety_field::param_vec(g) { st.param_views |= 1 << owner; } continue; }
-            record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span));
+            let guard = self.view_guard(sc, st, writer, s, owner);
+            record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span), guard);
         }
     }
 
     pub(super) fn invalidate_arena_owner(&self, st: &mut State, owner: VarId, skip: Option<VarId>, site: Option<Span>) {
-        for (&s, owners) in &st.arena_borrows { if s != owner && skip != Some(s) && owners.contains(&owner) { record_invalidation(&mut st.invalidated, s, owner, site); } }
+        for (&s, owners) in &st.arena_borrows { if s != owner && skip != Some(s) && owners.contains(&owner) { record_invalidation(&mut st.invalidated, s, owner, site, None); } }
     }
 
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.

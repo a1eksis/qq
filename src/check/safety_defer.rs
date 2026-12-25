@@ -107,11 +107,7 @@ impl Checker<'_> {
     pub(super) fn guard_receiver(&self, sc: &SCtx, call: ExprId) -> Option<VarId> {
         let ExprRes::MethodCall { recv, func } = self.expr_res.get(&call)? else { return None };
         let ExprRes::Local(n) = self.expr_res.get(recv)? else { return None };
-        let ty = self.expr_ty[recv.0 as usize];
-        if ty == NO_TY { return None; }
-        let Ty::Struct(sid) = *self.types.get(ty) else { return None };
-        let (m, name, _) = self.types.structs[sid.0 as usize].generic_origin.as_ref()?;
-        if name != "LockGuard" || !super::lambda::is_par_mod(self.mod_meta(), *m) || self.fns[func.0 as usize].name != "as_mut" { return None; }
+        if self.fns[func.0 as usize].name != "as_mut" || !self.is_lock_guard(self.expr_ty[recv.0 as usize]) { return None; }
         sc.lookup(n)
     }
 
@@ -255,7 +251,7 @@ impl Checker<'_> {
             // A view already packed with its moved owner can coexist with an
             // unrelated defer. Only invalidations caused by this cleanup count.
             if !st.invalidated.is_empty() {
-                prior.extend(vids.iter().filter_map(|v| st.invalidated.get(v).map(|&(owner, _)| (*v, owner))));
+                prior.extend(vids.iter().filter_map(|v| st.invalidated.get(v).map(|inv| (*v, inv.own))));
             }
             if !own.0.is_empty() { st.borrows.insert(sent, own.0.clone()); }
             if !own.1.is_empty() { st.arena_borrows.insert(sent, own.1.clone()); }
@@ -273,14 +269,14 @@ impl Checker<'_> {
             if let Some(&v) = vids.iter().find(|v| st.closed.contains(v)) {
                 let nm = sc.name_of(v).to_string();
                 self.emit_e123(sc, ExprId(eid.0 | (1 << 28)), *span, format!("returned value '{nm}' is closed by 'defer'/'use' before returning"));
-            } else if let Some((own, mutation)) = sent_inv.or_else(|| {
-                vids.iter().find_map(|v| st.invalidated.get(v).filter(|(owner, _)| prior.get(v) != Some(owner)).copied())
+            } else if let Some(Invalidation { own, reported, mutation }) = sent_inv.or_else(|| {
+                vids.iter().find_map(|v| st.invalidated.get(v).filter(|inv| prior.get(v) != Some(&inv.own)).copied())
             })
                 && !sc.seen_e122.contains(&(span.file.0, span.start)) {
-                let msg = Self::invalidation_msg(sc.name_of(own), None);
+                let msg = Self::invalidation_msg(sc.name_of(reported), None);
                 let view = match vids.as_slice() {
                     [v] if matches!(arena.get_expr(*eid).0, Expr::Ident(_) | Expr::Field { .. })
-                        && st.invalidated.get(v).is_some_and(|p| p.0 == own)
+                        && st.invalidated.get(v).is_some_and(|p| p.own == own)
                         && self.local_root_vid(arena, *eid, sc) == Some(*v) => Some((arena, *v)),
                     _ => None,
                 };
@@ -422,9 +418,9 @@ impl Checker<'_> {
             let whole = matches!(self.expr_res.get(&target), Some(ExprRes::Local(_)));
             // A field reached through an invalidated pointer has stale storage even
             // when its own type contains no references.
-            if !whole && let Some(&(owner, mutation)) = st.invalidated.get(&vid)
+            if !whole && let Some(&Invalidation { reported, mutation, .. }) = st.invalidated.get(&vid)
                 && self.local_root_vid(arena, target, sc).is_none() {
-                let msg = Self::invalidation_msg(sc.name_of(owner), Some(format_args!("cleanup of '{nm}{path}'")));
+                let msg = Self::invalidation_msg(sc.name_of(reported), Some(format_args!("cleanup of '{nm}{path}'")));
                 self.emit_e130(sc, call_id.0, span, msg, mutation, Some((arena, vid)));
                 return;
             }
@@ -445,7 +441,7 @@ impl Checker<'_> {
                 if let Some((o, ty)) = owner {
                     self.check_cleanup_borrow(arena, sc, st, o, ty, call_id, span, sum, true);
                     self.close_vid(call_id, o, "", span, sc, st, kind, key, Some(vid));
-                    record_invalidation(&mut st.invalidated, vid, o, Some(span));
+                    record_invalidation(&mut st.invalidated, vid, o, Some(span), None);
                     return;
                 }
                 if let Some(bs) = st.borrows.get(&vid).cloned() && !bs.is_empty() {
@@ -454,7 +450,7 @@ impl Checker<'_> {
                         if self.reject_container_ptr_close(call_id, tt, o, &paths, span, sum, sc, kind) { return; }
                         if paths.len() > 1 && self.check_close_roots(sc, st, call_id, span, paths.iter().map(|_| o)) { return; }
                         for p in paths { self.close_vid(call_id, o, &p, span, sc, st, kind, key, Some(vid)); }
-                        if o != vid { record_invalidation(&mut st.invalidated, vid, o, Some(span)); }
+                        if o != vid { record_invalidation(&mut st.invalidated, vid, o, Some(span), None); }
                     }
                     return;
                 }

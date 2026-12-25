@@ -15,6 +15,7 @@ CASES = {
     *(f"cloexec_{k}" for k in ("open", "open_rw", "create", "append", "exclusive", "closed")),
     "oracle_clean", "oracle_inherited",
 }
+PATH_CASES = {"path_exact_limit", "path_overlong_stops"}
 
 
 def suites(c):
@@ -34,11 +35,12 @@ def suites(c):
                     or row.get("strict") is not False or row.get("emulated") is not False):
                 raise ValueError(f"unexpected Stage 0 fs exec configuration for {target}")
             cases = row.get("cases")
-            if (not isinstance(cases, list) or len(cases) != len(CASES)
+            expected_cases = CASES | (PATH_CASES if target == "native" else set())
+            if (not isinstance(cases, list) or len(cases) != len(expected_cases)
                     or any(not isinstance(r, dict) or not isinstance(r.get("case"), str)
                            or r.get("fixed_pass") is not True or r.get("timed_out") is not False
                            or r.get("stderr") != "" for r in cases)
-                    or {r["case"] for r in cases} != CASES):
+                    or {r["case"] for r in cases} != expected_cases):
                 raise ValueError(f"incomplete Stage 0 fs exec cases for {target}")
 
     return [("test_fs_exec_modes_stage0", Variant("test_fs_exec_modes", args, check))]

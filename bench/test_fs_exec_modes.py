@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check executable-mode preservation, final symlink denial and File inheritance."""
+"""Check executable modes, PATH limits, symlink denial and File inheritance."""
 from __future__ import annotations
 
 import argparse
@@ -29,6 +29,7 @@ _opened(path,kind str) fs.File!open uses io:
 main() int uses io alloc:
  if os.argc()<3: return 90
  kind=os.argv(1); path=os.argv(2)
+ if kind=="exec_path": return os.exec(["qq_probe"])
  if kind=="make_exec":
   fs.make_exec(path) !io { io.println("denied"); return 4 }
   io.println("accepted")
@@ -64,6 +65,7 @@ raise SystemExit(41 if matches else 0)
 TARGETS = ("native", "x86_64-linux", "interp", "wasm32", "aarch64-linux", "riscv64-linux")
 EMULATORS = {"x86_64-linux": "qemu-x86_64", "aarch64-linux": "qemu-aarch64",
              "riscv64-linux": "qemu-riscv64"}
+PATH_EXEC_TARGETS = {"native", "x86_64-linux", "aarch64-linux", "riscv64-linux"}
 
 
 def host_direct() -> str | None:
@@ -205,8 +207,48 @@ def oracle_controls(work: Path, settings: dict, child: Path) -> list[dict]:
     return results
 
 
+def exec_path_cases(prefix: list, work: Path, settings: dict) -> list[dict]:
+    component = work / "path_exact"
+    component.mkdir()
+    while 4086 - len(str(component)) > 255:
+        component = component / ("x" * 200)
+        component.mkdir()
+    remaining = 4086 - len(str(component)) - 1
+    component = component / ("z" * remaining)
+    component.mkdir()
+    if len(str(component)) != 4086:
+        raise RuntimeError(f"bad exact PATH component length {len(str(component))}")
+    fallback = work / "path_fallback"
+    fallback.mkdir()
+    for directory, status in ((component, 41), (fallback, 42)):
+        executable = directory / "qq_probe"
+        executable.write_text(f"#!/bin/sh\nexit {status}\n", encoding="utf-8")
+        executable.chmod(0o755)
+    exact_bytes = len(str(component)) + 1 + len("qq_probe") + 1
+    if exact_bytes != 4096:
+        raise RuntimeError(f"bad exact executable path length {exact_bytes}")
+    if prefix and str(prefix[0]).startswith("qemu-"):
+        emulator = shutil.which(str(prefix[0]))
+        if emulator is None:
+            raise RuntimeError("missing emulator " + str(prefix[0]))
+        prefix = [emulator, *prefix[1:]]
+    results = []
+    for name, first, old_status, fixed_status in (
+            ("path_exact_limit", str(component), 41, 41),
+            ("path_overlong_stops", "x" * 4087, 42, 255)):
+        environment = dict(settings, PATH=first + os.pathsep + str(fallback))
+        run = command([*prefix, "exec_path", "unused"], work, environment)
+        results.append(observed(name, run, run["code"] == fixed_status,
+                                run["code"] == old_status,
+                                first_component_bytes=len(first),
+                                candidate_nul_bytes=len(first) + 10,
+                                expected_fixed_status=fixed_status,
+                                expected_baseline_status=old_status))
+    return results
+
+
 def run_cases(prefix: list, work: Path, settings: dict, child: Path,
-              old_inherited: bool) -> list[dict]:
+              old_inherited: bool, backend: str) -> list[dict]:
     results = []
     for mode in (0o600, 0o640, 0o644, 0o660, 0o666, 0o700, 0o755, 0o400, 0o200, 0, 0o611):
         path = work / f"mode_{mode:o}"
@@ -240,7 +282,10 @@ def run_cases(prefix: list, work: Path, settings: dict, child: Path,
                              str(parent / "file"), directory / "file", 0o700))
     for kind in ("open", "open_rw", "create", "append", "exclusive", "closed"):
         results.append(file_case(prefix, work, settings, child, kind, old_inherited))
-    return results + oracle_controls(work, settings, child)
+    results.extend(oracle_controls(work, settings, child))
+    if backend in PATH_EXEC_TARGETS:
+        results.extend(exec_path_cases(prefix, work, settings))
+    return results
 
 
 def runner(qq: Path, target: str, work: Path, settings: dict, source: Path,
@@ -292,7 +337,7 @@ def main() -> int:
             prefix = runner(qq, target, work, settings, source, args.stage0)
             with tempfile.TemporaryDirectory(prefix=target + "_", dir=work) as fixture_dir:
                 inherited = target != "wasm32" and not (args.stage0 and target == "interp")
-                results = run_cases(prefix, Path(fixture_dir), settings, child, inherited)
+                results = run_cases(prefix, Path(fixture_dir), settings, child, inherited, target)
             entries.append(dict(target=target, strict=target == "interp" and not args.stage0,
                                 emulated=target in EMULATORS and target != host_direct(), cases=results))
             fixed = sum(r["fixed_pass"] for r in results)

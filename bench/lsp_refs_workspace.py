@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise workspace discovery through real LSP requests with closed and unsaved callers."""
 import argparse
+import re
 import tempfile
 from pathlib import Path
 
@@ -78,6 +79,26 @@ def check_rename(qq, cache):
         assert not client.edit("Open", private, 7, h)
         plan = _rename(client, private, "qty", "amount", uri=h)
         assert _apply_rename_plan(plan, {h: private}, {h: 7}) == {h: private.replace("qty", "amount")}
+
+
+def check_uninstantiated_enum_refs(qq, cache):
+    # Neither generic has a caller to supply type information.
+    files = {
+        "lib.qq": "enum Tag: One,Two\n",
+        "mid.qq": "import lib\nwrap<T>(x T) lib.Tag: lib.Tag.One\n",
+        "other.qq": "import lib.*\nwrap<T>(x T) uint: match Tag.One { Tag.One:1, Tag.Two:2 }\n",
+    }
+    with _rename_workspace(qq, cache, files) as (root, client):
+        lib = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", files["lib.qq"], 1, lib)
+        for symbol in ("Tag", "One", "Two"):
+            expected = [
+                {"uri": (root / name).as_uri(), "range": span(1, m.start(), m.end())}
+                for name in ("mid.qq", "other.qq")
+                for m in re.finditer(rf"\b{symbol}\b", files[name].splitlines()[1])
+            ]
+            refs = references(client, lib, 0, files["lib.qq"].index(symbol))
+            assert sorted(refs, key=lambda r: (r["uri"], r["range"]["start"]["character"])) == expected, (symbol, refs)
 
 
 def check_indirect_rename(qq, cache):
@@ -216,6 +237,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="qq-workspace-") as temp:
         cache = Path(temp) / "cache"
+        check_uninstantiated_enum_refs(args.qq.resolve(), cache)
         check_references(args.qq.resolve(), cache)
         check_rename(args.qq.resolve(), cache)
         check_indirect_rename(args.qq.resolve(), cache)

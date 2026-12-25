@@ -15,8 +15,10 @@ _emit_call(g *CGen, eid uint, ex ast.Expr):
   eb_m = g.eb.len; ab = _eval_ord(g, ex, ei, xe.par_s, true)
   tm = ast.NO
   if xe.ret != T_VOID { tm = next_tmp(g); w(g, cgen.cty(g, xe.ret)); wb(g, ' '); w_tm(g, tm); wb(g, '=') }
+  copy = cgen_extern.convert(g,xe.ret,false)
   w(g, "qqx_"); wu(g, ci.r1); wb(g, '(')
-  _w_ord(g, ei, xe.par_n, ab, ex.ival, false)
+  _w_ord(g, ei, xe.par_n, ab, ex.ival, false, xe.par_s)
+  if copy: wb(g,')')
   w(g, ");\n")
   g.aoff.len = ab; g.alen.len = ab; g.eb.len = eb_m
   if tm != ast.NO: ew_tm(g, tm)
@@ -49,6 +51,7 @@ _emit_call(g *CGen, eid uint, ex ast.Expr):
  ab = _eval_ord(g, ex, ei, cty_.a, true)
  rtm = ast.NO
  if rt != T_VOID { rtm = next_tmp(g); w(g, cgen.cty(g, rt)); wb(g, ' '); w_tm(g, rtm); wb(g, '=') }
+ copy = !is_cl && cgen_extern.convert(g,rt,false)
  if is_cl:
   w(g, "(("); w(g, cgen.cty(g, rt)); w(g, "(*)(uint8_t*")
   for i..cty_.b { wb(g, ','); w(g, cgen.cty(g, g.sm.tids[cty_.a + i])) }
@@ -56,11 +59,12 @@ _emit_call(g *CGen, eid uint, ex ast.Expr):
   for i..ex.ival { wb(g, ','); eb_span_w(g, g.aoff[ab + i], g.alen[ab + i]) }
  else:
   if target != ast.NO:
-   w(g, "QQ_DISPATCH(qqf_"); wu(g, target); wb(g, ','); w_tm(g, ctm); wb(g, ',')
+   w(g, "QQ_DISPATCH("); w(g, cgen_extern.addr(g,target)); wu(g, target); wb(g, ','); w_tm(g, ctm); wb(g, ',')
   else:
    wb(g, '('); if ctm != ast.NO: w_tm(g, ctm) else: eb_span_w(g, eb_m, cv_n)
    w(g, ")(")
-  for i..ex.ival { if i > 0: wb(g, ','); eb_span_w(g, g.aoff[ab + i], g.alen[ab + i]) }
+  for i..ex.ival { if i > 0: wb(g,','); cgen_extern.argument(g,g.sm.tids[cty_.a+i],ab+i) }
+ if copy: wb(g,')')
  w(g, ");\n")
  g.aoff.len = ab; g.alen.len = ab; g.eb.len = eb_m
  if rtm != ast.NO: ew_tm(g, rtm)
@@ -100,12 +104,14 @@ _eval_ord(g *CGen, ex ast.Expr, ei ExprInfo, par_s uint, flat bool, last uint=as
   g.aoff.push(m); g.alen.push(g.eb.len - m)
  ab
 
-_w_ord(g *CGen, ei ExprInfo, par_n, ab, n_ev uint, any0 bool):
+_w_ord(g *CGen, ei ExprInfo, par_n, ab, n_ev uint, any0 bool, ext uint = ast.NO):
  any = any0
  for pi..par_n:
   if any: wb(g, ',')
   ai = if pi < ei.ord_n: g.sm.tids[ei.ord_s + pi] else: ast.NO
-  if ai < n_ev: eb_span_w(g, g.aoff[ab + ai], g.alen[ab + ai]) else: wb(g, '0')
+  if ai >= n_ev: wb(g, '0')
+  elif ext != ast.NO: cgen_extern.argument(g,g.sm.tids[ext+pi],ab+ai)
+  else: eb_span_w(g, g.aoff[ab + ai], g.alen[ab + ai])
   any = true
 
 _iface_params(g *CGen, im ImInfo, names bool):

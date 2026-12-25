@@ -9,14 +9,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = """
-struct Pair: x,y f64
 packed struct Wire: tag byte, n word, buf byte[3]
+struct Pair: x,y f64
 struct Triplet: v f32[3]
-struct Parcel: flag byte, p Pair, t half[3], last uint
+struct Parcel: flag byte, p Pair, t half[3][2], last uint
 extern "pod_scalar" scalar(a uint,b i32,c f64) bool
+extern "pod_wire" wire(x Wire) Wire
 extern "pod_weigh" weigh(a Pair,k uint,b Pair) uint
 extern "pod_flip" flip(a Pair) Pair
-extern "pod_wire" wire(x Wire) Wire
 extern "pod_wrap" wrap(a Pair,n uint,b Pair,t half) Parcel
 extern "pod_sum" sum(a Parcel,n uint,b Parcel) uint
 extern "pod_rotate" rotate(t Triplet) Triplet
@@ -62,7 +62,7 @@ main() int uses mem:
  w=wire(Wire{tag=3 n=0x12345678 buf=[1,2,3]})
  if w.tag!=4 || w.n!=0x12345679 || w.buf[2]!=8: return 14
  p=wrap(a,81,b,500)
- if p.flag!=7 || p.p.x!=5.5 || p.p.y!=1.25 || p.t[2]!=502 || p.last!=81: return 15
+ if p.flag!=7 || p.p.x!=5.5 || p.p.y!=1.25 || p.t[1][2]!=505 || p.last!=81: return 15
  q=wrap(b,27,a,400)
  if sum(p,77,q)!=1085 || p.last!=81: return 16
  xs word[3]=[9,12,15]
@@ -79,10 +79,10 @@ main() int uses mem:
 NATIVE = """
 #include <stdint.h>
 #include <stdbool.h>
-typedef struct {double x,y;} Pair;
-typedef struct {float v[3];} Triplet;
-typedef struct __attribute__((packed)){uint8_t tag; uint32_t n; uint8_t buf[3];} Wire;
-typedef struct {uint8_t flag; Pair p; uint16_t t[3]; uint64_t last;} Parcel;
+typedef struct Pair {double x,y;} Pair;
+typedef struct Triplet {float v[3];} Triplet;
+typedef struct __attribute__((packed)) Wire {uint8_t tag; uint32_t n; uint8_t buf[3];} Wire;
+typedef struct Parcel {uint8_t flag; Pair p; uint16_t t[2][3]; uint64_t last;} Parcel;
 typedef struct {const uint8_t *ptr; uint64_t len;} Text;
 typedef struct {const uint32_t *ptr; uint64_t len;} Words;
 bool pod_scalar(uint64_t a,int32_t b,double c){return a==7 && b==-11 && c==1.5;}
@@ -92,10 +92,10 @@ uint64_t pod_weigh(Pair a,uint64_t k,Pair b){
 Pair pod_flip(Pair a){return (Pair){a.y,a.x};}
 Wire pod_wire(Wire x){x.tag++; x.n++; x.buf[2]+=5; return x;}
 Parcel pod_wrap(Pair a,uint64_t n,Pair b,uint16_t t) {
-    return (Parcel){7,{a.x+b.x,a.y+b.y},{t,t+1,t+2},n};
+    return (Parcel){7,{a.x+b.x,a.y+b.y},{{t,t+1,t+2},{t+3,t+4,t+5}},n};
 }
 uint64_t pod_sum(Parcel a,uint64_t n,Parcel b){
-    return a.last+n+b.last+a.t[0]+b.t[0];
+    return a.last+n+b.last+a.t[0][0]+b.t[0][0];
 }
 Text pod_text(Text s,Words v){
     if(s.len!=5 || v.len!=3 || v.ptr[1]!=12 || s.ptr[0]!='h') return (Text){0};
@@ -106,7 +106,7 @@ Words pod_tail(Words v){
     if(v.len!=3) return (Words){0};
     return (Words){v.ptr+1,v.len-1};
 }
-typedef struct {Pair p; uint64_t tag; Pair (*op)(Pair);} Packet;
+typedef struct Packet {Pair p; uint64_t tag; Pair (*op)(Pair);} Packet;
 typedef Pair (*Map)(Pair,double);
 typedef Packet (*Step)(Packet,uint64_t);
 static Pair add(Pair p,double k){return (Pair){p.x+k,p.y+k};}
@@ -126,26 +126,47 @@ Step cb_packet(Step f){
 }
 """
 
+# Clang checks tags on indirect calls. Check the members too, including
+# array dimensions which must survive lowering without private wrappers.
+CHECKED = """
+#include "call.c"
+_Static_assert(_Generic(((struct Pair*)0)->x, double:1, default:0), "Pair.x");
+_Static_assert(_Generic(&((struct Triplet*)0)->v, float (*)[3]:1, default:0), "Triplet.v");
+_Static_assert(_Generic(&((struct Wire*)0)->buf, uint8_t (*)[3]:1, default:0), "Wire.buf");
+_Static_assert(_Generic(&((struct Parcel*)0)->t, uint16_t (*)[2][3]:1, default:0), "Parcel.t");
+_Static_assert(_Generic(((struct Packet*)0)->p, struct Pair:1, default:0), "Packet.p");
+_Static_assert(_Generic(((struct Packet*)0)->op, struct Pair (*)(struct Pair):1, default:0), "Packet.op");
+"""
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     p.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     p.add_argument("--cc", default="clang")
+    p.add_argument("--sanitize", action="store_true", help="run ASan and UBSan (Clang checks indirect calls)")
     args = p.parse_args()
+    san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else []
+    run_env = os.environ.copy()
+    if args.sanitize:
+        run_env.update(ASAN_OPTIONS="abort_on_error=1", UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
         source, oracle = tmp / "call.qq", tmp / "oracle.c"
         output, exe = tmp / "call.c", tmp / "test.exe"
+        checked = tmp / "checked.c"
+        checked.write_text(CHECKED)
         source.write_text(PROGRAM)
         oracle.write_text(NATIVE)
         for compiler in (args.qq, args.qqc):
             for flags in ([], ["--release"]):
+                output.unlink(missing_ok=True)
+                exe.unlink(missing_ok=True)
                 subprocess.run([compiler.resolve(), "build", "-t", "c11", *flags, "-o", output, source],
                                env=dict(os.environ, QQ_STD=str(ROOT / "std")), check=True, timeout=60)
-                subprocess.run([args.cc, "-std=c11", "-O2", "-fstrict-aliasing", "-pedantic-errors", output, oracle,
-                                "-lm", "-o", exe], check=True, timeout=30)
-                rc = subprocess.run([exe], timeout=10).returncode
+                subprocess.run([args.cc, "-std=c11", "-O2", "-fstrict-aliasing", "-pedantic-errors", *san,
+                                checked, oracle, "-lm", "-o", exe], check=True, timeout=60)
+                rc = subprocess.run([exe], env=run_env, timeout=30).returncode
                 if rc:
                     raise SystemExit(f"{compiler.name} {flags} {args.cc} extern ABI check returned {rc}")
             print("PASS", compiler.name, args.cc, "C11 extern arguments and results in debug and release")

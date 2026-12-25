@@ -12,6 +12,7 @@ struct CGen:
  clean Vec<Cleanup>
  ctys, debug_paths Vec<str>
  callbacks Vec<uint>
+ abi Vec<str>
  elid, const_self Vec<bool>; con verify_contract.ConElid
  aoff, alen, clos_lids Vec<uint>
 
@@ -141,23 +142,29 @@ _scan_used(g *CGen, is_test bool):
  g.need_div = nd; g.need_idx = ni; g.need_slice = ns; g.need_cstr = nc; g.need_trap = nt || g.trace
  g.need_stdio = nt || hf || g.trace || has(g, BI_PUTS) || has(g, BI_EPUTS)
 
-emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trace bool = false, debug bool = false, library bool = false) str uses alloc mem:
+emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trace bool = false, debug bool = false) str uses alloc mem:
+ emit_with_abi(sm, cgen_extern.records(sm), entry, release, is_test, unchecked, trace, debug)
+
+pkg emit_with_abi(sm *Sema, abi Vec<str>, entry uint, release, is_test, unchecked bool, trace bool = false, debug bool = false, library ?str = none) str uses alloc mem:
  cap = sm.ctx.stmts.len * 104
  if cap < 8192: cap = 8192
  ctys = vec.filled<str>(sm.tys.len, "")
  callbacks = vec.new<uint>()
  r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none)
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug need_capture=cgen_proc.has_capture_proc(sm, &r) need_crc32_str=cgen_isa.has_crc32_str(sm, &r) clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ g = CGen{sm=sm =abi out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug need_capture=cgen_proc.has_capture_proc(sm, &r) need_crc32_str=cgen_isa.has_crc32_str(sm, &r) clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  if debug: g.debug_paths = cgen_rt.debug_paths(sm.ctx)
  _scan_used(&g, is_test)
  if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
  elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
- cgen_rt.emit_preamble(&g, is_test, library); cgen_rt.emit_types(&g)
- _emit_runtime(&g, library); _emit_externs(&g)
+ cgen_rt.emit_preamble(&g, is_test, library != none)
+ if declarations = library: w(&g, declarations)
+ cgen_rt.emit_types(&g)
+ _emit_runtime(&g, library != none); cgen_extern.signatures(&g)
  _emit_globals(&g, &r); _emit_fn_decls(&g, &r)
+ cgen_extern.thunks(&g, &r)
  _emit_iimpls(&g, &r); _emit_fn_defs(&g, &r)
  cframe.emit_init(&g, &r)
- if !library: cframe.emit_main(&g, entry, is_test)
+ if library == none: cframe.emit_main(&g, entry, is_test)
  sm.ctx.sp.adopt_buf(&g.out)
 
 _bf_grow(b *Buf, need uint) uses alloc mem:
@@ -398,15 +405,6 @@ _emit_runtime(g *CGen, library bool):
  if has(g, BI_EPUTS): w(g, "static inline void qq_eputs(qqt_str s){if(s.len)fwrite(s.ptr,1,(size_t)s.len,stderr);fputc('\\n',stderr);fflush(stderr);}\n")
  cgen_rt.emit_sync_net(g, library)
  cgen_isa.emit_isa_helpers(g)
-
-_emit_externs(g *CGen):
- for i..g.sm.externs.len:
-  xe = g.sm.externs[i]
-  w(g, "extern "); w(g, cty(g, xe.ret)); w(g, " qqx_"); wu(g, i); wb(g, '(')
-  if xe.par_n == 0: w(g, "void")
-  else:
-   for j..xe.par_n { if j > 0: w(g, ", "); w(g, cty(g, g.sm.tids[xe.par_s + j])) }
-  w(g, ") QQ_SYM("); w_cstr(g, xe.link); w(g, ");\n")
 
 _emit_globals(g *CGen, r *reach.Reach):
  cgen_rt.emit_const_arrs(g, r)

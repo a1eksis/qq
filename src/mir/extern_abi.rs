@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct ExternRecord {
-    pub fields: Vec<(ExternTy, Vec<u64>)>,
+    pub name: Option<String>,
+    pub fields: Vec<(String, ExternTy, Vec<u64>)>,
     pub packed: bool,
     pub layout: Layout,
 }
@@ -87,7 +88,7 @@ impl Records {
         if let Some(ty) = self.known(types, root) { return Ok(ty); }
         let mut stack = vec![(root, Vec::new())];
         while let Some((id, mut fields)) = stack.pop() {
-            let packed = match *types.get(id) {
+            let (name, packed) = match *types.get(id) {
                 Ty::Struct(sid) => {
                     let s = &types.structs[sid.0 as usize];
                     if let Some(f) = s.fields.get(fields.len()) {
@@ -98,7 +99,7 @@ impl Records {
                             elem = inner;
                         }
                         if let Some(ty) = self.known(types, elem) {
-                            fields.push((ty, dims));
+                            fields.push((f.name.clone(), ty, dims));
                             stack.push((id, fields));
                         } else {
                             stack.push((id, fields));
@@ -106,18 +107,18 @@ impl Records {
                         }
                         continue;
                     }
-                    s.packed
+                    (Some(s.name.clone()), s.packed)
                 }
                 Ty::Str | Ty::Bytes | Ty::Slice { .. } => {
                     let is_const = matches!(types.get(id), Ty::Str | Ty::Slice { is_const: true, .. });
-                    fields.push((Ptr { is_const }, vec![]));
-                    fields.push((Int { bits: 64, signed: false }, vec![]));
-                    false
+                    fields.push(("ptr".into(), Ptr { is_const }, vec![]));
+                    fields.push(("len".into(), Int { bits: 64, signed: false }, vec![]));
+                    (None, false)
                 }
                 _ => return Err("unsupported type in C extern signature".into()),
             };
             let n = self.defs.len();
-            self.defs.push(ExternRecord { fields, packed, layout: types.layout(id) });
+            self.defs.push(ExternRecord { name, fields, packed, layout: types.layout(id) });
             self.ids.insert(id, n);
         }
         Ok(Record(self.ids[&root]))

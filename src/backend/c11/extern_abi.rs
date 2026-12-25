@@ -1,6 +1,7 @@
 //! Let the C compiler classify aggregate arguments and results for the host ABI.
 use super::{Used, analyze::LK};
 use crate::mir::{ExternSig, ExternTy, MirProgram};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 pub(super) fn extern_repr(ty: ExternTy) -> (&'static str, LK) {
@@ -36,6 +37,41 @@ pub(super) fn active<'a>(prog: &'a MirProgram, used: &'a Used) -> impl Iterator<
     prog.callbacks.sigs.iter().enumerate().filter(|&(n, _)| used.callbacks[n])
 }
 
+// C11 requires compatible tags and matching member names across translation units.
+// Keep a private spelling for records without a unique, usable C name.
+fn c_name(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.starts_with("qq") && !name.starts_with("QQ_")
+        && !matches!(name,
+            "auto" | "bool" | "break" | "case" | "char" | "const" | "continue" | "default" | "do"
+            | "double" | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline"
+            | "int" | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+            | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void" | "volatile" | "while")
+}
+
+fn record_tags(prog: &MirProgram) -> Vec<Option<&str>> {
+    let mut tags = vec![None; prog.extern_records.len()];
+    let mut seen = HashMap::new();
+    for (i, r) in prog.extern_records.iter().enumerate() {
+        let Some(name) = r.name.as_deref() else { continue };
+        // Count all extern records, so reachability cannot change a shared tag.
+        if let Some(prev) = seen.insert(name, i) {
+            tags[prev] = None;
+        } else if name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            && c_name(name) && r.fields.iter().all(|(f, _, _)| c_name(f))
+        {
+            tags[i] = Some(name);
+        }
+    }
+    tags
+}
+
+fn write_tag(s: &mut String, i: usize, name: Option<&str>) {
+    if let Some(tag) = name { s.push_str(tag); }
+    else { let _ = write!(s, "qq_rec{i}"); }
+}
+
 fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
     let mut live = vec![false; prog.extern_records.len()];
     for &i in &used.externs {
@@ -51,13 +87,29 @@ fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
     }
     for (i, record) in prog.extern_records.iter().enumerate().rev() {
         if live[i] {
-            for (ty, _) in &record.fields {
+            for (_, ty, _) in &record.fields {
                 if let ExternTy::Record(n) = ty { live[*n] = true; }
             }
         }
     }
+    let tags = record_tags(prog);
+    let mut names = BTreeSet::new();
+    for (i, record) in prog.extern_records.iter().enumerate() {
+        if live[i] && let Some(tag) = tags[i] {
+            names.insert(tag);
+            names.extend(record.fields.iter().map(|(name, _, _)| name.as_str()));
+        }
+    }
+    // Shield declarations from header macros. C forbids even #undef defined.
+    names.remove("defined");
+    for name in &names {
+        let _ = writeln!(s, "#pragma push_macro(\"{name}\")\n#undef {name}");
+    }
     for (i, &needed) in live.iter().enumerate() {
-        if needed { let _ = writeln!(s, "typedef struct qq_rec{i} qq_rec{i};"); }
+        if !needed { continue; }
+        s.push_str("typedef struct ");
+        write_tag(s, i, tags[i]);
+        let _ = writeln!(s, " qq_rec{i};");
     }
     for (i, sig) in active(prog, used) {
         s.push_str("typedef ");
@@ -70,15 +122,20 @@ fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
         if !live[i] { continue; }
         s.push_str("struct ");
         if record.packed { s.push_str("__attribute__((packed)) "); }
-        let _ = write!(s, "qq_rec{i}{{");
-        for (k, (ty, dims)) in record.fields.iter().enumerate() {
+        write_tag(s, i, tags[i]);
+        s.push('{');
+        for (k, (name, ty, dims)) in record.fields.iter().enumerate() {
             c_type(s, *ty);
-            let _ = write!(s, " f{k}");
+            if tags[i].is_some() { let _ = write!(s, " {name}"); }
+            else { let _ = write!(s, " f{k}"); }
             for n in dims { let _ = write!(s, "[{n}]"); }
             s.push(';');
         }
         s.push_str("};\n");
         let _ = writeln!(s, "_Static_assert(sizeof(qq_rec{i})=={} && _Alignof(qq_rec{i})=={},\"extern record layout\");", record.layout.size, record.layout.align);
+    }
+    for name in names {
+        let _ = writeln!(s, "#pragma pop_macro(\"{name}\")");
     }
 }
 
@@ -188,7 +245,7 @@ pub(super) fn emit_thunks(s: &mut String, prog: &MirProgram, live: &[bool], call
 
 pub(super) fn emit(s: &mut String, prog: &MirProgram, used: &Used) {
     if used.externs.is_empty() { return; }
-    // Private identifiers avoid collisions with libc declarations and macros.
+    // Private function identifiers avoid collisions with libc declarations and macros.
     s.push_str("#ifdef __APPLE__\n#define QQ_SYM(s) __asm__(\"_\" s)\n#else\n#define QQ_SYM(s) __asm__(s)\n#endif\n");
     emit_types(s, prog, used);
     for (n, sig) in active(prog, used) {

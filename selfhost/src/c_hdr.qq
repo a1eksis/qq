@@ -39,10 +39,14 @@ replace_ext(sp *Pool, p, ext str, win bool=false) str uses alloc mem:
 
 default_hdr_out(sp *Pool, lib_out str, win bool) str uses alloc mem: replace_ext(sp, lib_out, ".h",win)
 
-_is_c_kw(s str) bool:
+pkg c11_keyword(s str) bool:
  if s in "auto","break","case","char","const","continue","default","do","double","else","enum","extern","float","for","goto","if","inline","int","long","register","restrict","return","short","signed","sizeof","static","struct","switch","typedef","union","unsigned","void","volatile","while": return true
  if s in "_Alignas","_Alignof","_Atomic","_Bool","_Complex","_Generic","_Imaginary","_Noreturn","_Static_assert","_Thread_local": return true
- if s in "alignas","alignof","and","and_eq","asm","bitand","bitor","bool","catch","char8_t","char16_t","char32_t","class","compl","concept","const_cast","consteval","constexpr","constinit","co_await","co_return","co_yield","decltype","delete","dynamic_cast","explicit","export","false","friend","mutable","namespace","new","noexcept","not","not_eq","nullptr","operator","or","or_eq","private","protected","public","reinterpret_cast","requires","static_assert","static_cast","template","this","thread_local","throw","true","try","typeid","typename","using","virtual","wchar_t","xor","xor_eq": return true
+ s == "bool"
+
+_is_c_kw(s str) bool:
+ if c11_keyword(s): return true
+ if s in "alignas","alignof","and","and_eq","asm","bitand","bitor","catch","char8_t","char16_t","char32_t","class","compl","concept","const_cast","consteval","constexpr","constinit","co_await","co_return","co_yield","decltype","delete","dynamic_cast","explicit","export","false","friend","mutable","namespace","new","noexcept","not","not_eq","nullptr","operator","or","or_eq","private","protected","public","reinterpret_cast","requires","static_assert","static_cast","template","this","thread_local","throw","true","try","typeid","typename","using","virtual","wchar_t","xor","xor_eq": return true
  false
 
 _is_c_reserved(s str) bool:
@@ -389,14 +393,17 @@ emit_shared_c(sm *Sema, p const *AbiPlan, release, unchecked bool) str uses allo
  use saved = vec.with_cap<bool>(nf)
  for fi..nf { saved.push(sm.fns[fi].is_test); sm.fns[fi].is_test = false }
  for i..p.fids.len: sm.fns[p.fids[i]].is_test = true
- raw = cgen.emit_c_ex(sm, NO, release, true, unchecked, library=true)
+ abi = cgen_extern.records(sm, &p.s_names)
+ decls = str.buf_new()
+ _emit_abi_types(p, sm, &decls)
+ declarations = sm.ctx.sp.adopt_buf(&decls)
+ raw = cgen.emit_with_abi(sm, abi, NO, release, true, unchecked, library=declarations)
  for fi..nf: sm.fns[fi].is_test = saved[fi]
  use b = str.buf_with_cap(raw.len + 4096)
  _push_win_compat(raw, &b)
  b.push("\n/* --- qq C-ABI library exports --- */\n")
  b.push("#if defined(_WIN32) && !defined(QQ_STATIC)\n#define QQ_EXPORT __declspec(dllexport)\n#elif defined(__GNUC__) || defined(__clang__)\n#define QQ_EXPORT __attribute__((visibility(\"default\")))\n#else\n#define QQ_EXPORT\n#endif\n")
  b.push("#ifndef offsetof\n#define offsetof(t, m) __builtin_offsetof(t, m)\n#endif\n\n")
- _emit_abi_types(p, sm, &b)
  _emit_static_asserts(p, sm, &b)
  b.push("\nstatic int __qq_dylib_inited = 0;\n")
  b.push("#if defined(_WIN32) && !defined(QQ_STATIC)\n")

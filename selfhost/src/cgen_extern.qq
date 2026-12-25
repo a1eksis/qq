@@ -1,0 +1,175 @@
+/// C11 compares record tags, field names and types across translation units.
+/// Keep qq's private array wrappers and field names out of the C interface.
+import ast.*; import cgen.*; import tys.*
+
+_name(s str) bool:
+ if s.len == 0 || !str.is_alpha(s[0]) || s[0]=='_' || str.starts_with(s,"qq") || str.starts_with(s,"QQ_"): return false
+ if c_hdr.c11_keyword(s): return false
+ for c in s { if !str.is_alnum(c): return false }
+ true
+
+_mark(sm *Sema, id uint, marked *Vec<bool>, work *Vec<uint>):
+ t = sm.tys[id]
+ while t.kind == K_ARRAY: t = sm.tys[t.a]
+ if t.kind == K_STRUCT && !marked[t.a] { marked[t.a] = true; work.push(t.a) }
+
+_sig(sm *Sema, ret, start, count uint, marked *Vec<bool>, work *Vec<uint>):
+ _mark(sm, ret, marked, work)
+ for i..count: _mark(sm, sm.tids[start+i], marked, work)
+
+/// Include callbacks nested in pointers and in other records. Only a record
+/// that itself crosses by value needs a second representation.
+pkg records(sm *Sema, exports ?const *Vec<str> = none) Vec<str> uses alloc mem:
+ if sm.externs.len == 0 || sm.structs.len == 0: return vec.new<str>()
+ use types = ffi_ty.types(sm, false)
+ use marked = vec.zeros<bool>(sm.structs.len)
+ use work = vec.new<uint>()
+ for xi..sm.externs.len:
+  x = sm.externs[xi]
+  _sig(sm, x.ret, x.par_s, x.par_n, &marked, &work)
+  _ = types.ok(sm, x.ret, true)
+  for i..x.par_n: _ = types.ok(sm, sm.tids[x.par_s+i], false)
+ for id..types.seen.len:
+  if types.seen[id] == 0: continue
+  t = sm.tys[id]
+  if t.kind == K_FNPTR: _sig(sm, t.c, t.a, t.b, &marked, &work)
+ if work.len == 0: return vec.new<str>()
+ use names = map.str_new()
+ i = 0
+ while i < work.len:
+  sid = work[i]; i++
+  s = sm.structs[sid]
+  names.set(s.name, if names.has(s.name): NO else: sid)
+  for j..s.f_n: _mark(sm, sm.sfields[s.f_s+j].ty, &marked, &work)
+ aliases = vec.filled<str>(sm.structs.len, "")
+ // A library already declares all exported C types, including pointers
+ // and qualified slices. Reuse those definitions when tags coincide.
+ if p = exports:
+  for sid..p.len:
+   nm = (*p)[sid]
+   if nm.len == 0: continue
+   if marked[sid] && nm == sm.structs[sid].name: aliases[sid] = sm.structs[sid].name
+   names.set(nm, NO)
+ for sid in work:
+  s = sm.structs[sid]
+  if (names.get(s.name) ?? NO) != sid || !_name(s.name) || s.name[0] < 'A' || s.name[0] > 'Z': continue
+  ok = true
+  for j..s.f_n { if !_name(sm.sfields[s.f_s+j].name) { ok=false; break } }
+  if ok: aliases[sid] = pool.join_u(&sm.ctx.sp, "qqt_ext_", sid)
+ aliases
+
+_record(g *CGen, ty uint) bool:
+ if g.abi.len == 0 || ty >= g.sm.tys.len: return false
+ t = g.sm.tys[ty]
+ t.kind == K_STRUCT && g.abi[t.a].len != 0
+
+pkg ty(g *CGen, id uint) str uses alloc mem:
+ if _record(g,id): g.abi[g.sm.tys[id].a] else: cty(g,id)
+
+// C headers can define object-like macros with the same spelling as a
+// member. Only these declarations need the original identifier tokens.
+_macro(g *CGen, name str, save bool):
+ if name == "defined": return
+ w(g, if save: "#pragma push_macro(\"" else: "#pragma pop_macro(\"")
+ w(g, name); w(g, "\")\n")
+ if save { w(g, "#undef "); w(g, name); wb(g, '\n') }
+
+pkg declare(g *CGen) uses alloc mem:
+ for sid..g.abi.len:
+  if g.abi[sid].len == 0: continue
+  nm = g.sm.structs[sid].name
+  if nm == g.abi[sid]: continue
+  _macro(g, nm, true)
+  w(g, "typedef struct "); w(g, nm); wb(g,' '); w(g, g.abi[sid]); w(g, ";\n")
+  _macro(g, nm, false)
+
+_copy(g *CGen, sid uint, into_c bool):
+ c = g.abi[sid]; q = pool.join_u(&g.sm.ctx.sp, "qqs_", sid)
+ w(g, "static inline "); w(g, if into_c: c else: q)
+ w(g, if into_c: " qqf_out_" else: " qqf_in_"); wu(g,sid); wb(g,'(')
+ w(g, if into_c: q else: c); w(g, " v){"); w(g, if into_c: c else: q)
+ w(g, " r;memcpy(&r,&v,sizeof(r));return r;}\n")
+
+_define_tag(g *CGen, sid uint) uses alloc mem:
+ s = g.sm.structs[sid]; name = g.abi[sid]
+ _macro(g,s.name,true)
+ for i..s.f_n: _macro(g,g.sm.sfields[s.f_s+i].name,true)
+ w(g, if s.is_packed: "struct QQ_PACKED " else: "struct ")
+ w(g, s.name); w(g, " {")
+ for i..s.f_n:
+  f = g.sm.sfields[s.f_s+i]; id = f.ty
+  while g.sm.tys[id].kind == K_ARRAY: id = g.sm.tys[id].a
+  w(g, ty(g,id)); wb(g,' '); w(g,f.name)
+  id = f.ty
+  while g.sm.tys[id].kind == K_ARRAY:
+   t = g.sm.tys[id]; wb(g,'['); wu(g,t.b); wb(g,']'); id = t.a
+  wb(g,';')
+ w(g,"};\n_Static_assert(sizeof("); w(g,name); w(g,")=="); wu(g,s.size)
+ w(g," && _Alignof("); w(g,name); w(g,")=="); wu(g,s.align)
+ for i..s.f_n:
+  f = g.sm.sfields[s.f_s+i]
+  w(g," && __builtin_offsetof("); w(g,name); wb(g,','); w(g,f.name); w(g,")=="); wu(g,f.off)
+ w(g,",\"extern record layout\");\n")
+ for i..s.f_n: _macro(g,g.sm.sfields[s.f_s+s.f_n-1-i].name,false)
+ _macro(g,s.name,false)
+
+pkg define(g *CGen, sid uint) uses alloc mem:
+ if sid >= g.abi.len || g.abi[sid].len == 0: return
+ if g.abi[sid] != g.sm.structs[sid].name: _define_tag(g,sid)
+ _copy(g,sid,true); _copy(g,sid,false)
+
+pkg convert(g *CGen, tid uint, into_c bool) bool uses alloc mem:
+ if !_record(g,tid): return false
+ w(g, if into_c: "qqf_out_" else: "qqf_in_")
+ wu(g,g.sm.tys[tid].a); wb(g,'('); true
+
+pkg argument(g *CGen, tid, index uint) uses alloc mem:
+ copy = convert(g,tid,true)
+ eb_span_w(g, g.aoff[index], g.alen[index])
+ if copy: wb(g,')')
+
+pkg addr(g *CGen, fid uint) str:
+ if g.abi.len != 0:
+  f = g.sm.fns[fid]
+  if _record(g,f.ret): return "qqf_cb_"
+  for i..f.par_n { if _record(g,g.sm.fparams[f.par_s+i].ty): return "qqf_cb_" }
+ "qqf_"
+
+// A callback has one address across all split objects, including when the
+// ordinary function is small enough for the C splitter to inline.
+pkg thunks(g *CGen, r *reach.Reach) uses alloc mem:
+ if g.abi.len == 0: return
+ use done = vec.zeros<bool>(g.sm.fns.len)
+ for id..g.sm.einfo.len:
+  ei = g.sm.einfo[id]
+  if ei.rk != RK_FNVAL: continue
+  fid = ei.r1
+  if fid >= done.len || done[fid] || !r.fn_live[fid] || addr(g,fid) == "qqf_": continue
+  done[fid] = true
+  f = g.sm.fns[fid]
+  w(g,"#ifndef QQ_SHARED\nstatic\n#endif\n")
+  w(g,ty(g,f.ret)); w(g," qqf_cb_"); wu(g,fid); wb(g,'(')
+  if f.par_n == 0: w(g,"void")
+  for i..f.par_n:
+   if i != 0: wb(g,',')
+   w(g,ty(g,g.sm.fparams[f.par_s+i].ty)); w(g," a"); wu(g,i)
+  w(g,")\n#ifdef QQ_SECONDARY\n;\n#else\n{")
+  if f.ret != T_VOID: w(g,"return ")
+  ret = convert(g,f.ret,true)
+  w(g,"qqf_"); wu(g,fid); wb(g,'(')
+  for i..f.par_n:
+   if i != 0: wb(g,',')
+   copy = convert(g,g.sm.fparams[f.par_s+i].ty,false)
+   wb(g,'a'); wu(g,i)
+   if copy: wb(g,')')
+  if ret: wb(g,')')
+  w(g,");}\n#endif\n")
+
+pkg signatures(g *CGen) uses alloc mem:
+ for i..g.sm.externs.len:
+  xe = g.sm.externs[i]
+  w(g, "extern "); w(g, ty(g, xe.ret)); w(g, " qqx_"); wu(g, i); wb(g, '(')
+  if xe.par_n == 0: w(g, "void")
+  else:
+   for j..xe.par_n { if j > 0: w(g, ", "); w(g, ty(g, g.sm.tids[xe.par_s + j])) }
+  w(g, ") QQ_SYM("); w_cstr(g, xe.link); w(g, ");\n")

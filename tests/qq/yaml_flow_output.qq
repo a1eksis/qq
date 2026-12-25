@@ -29,8 +29,8 @@ test "YAML flow retry preserves output prefix and byte ceiling":
  assert(rejected&&out.len<=32&&out.as_str()[..7]=="prefix:")
 
 test "YAML ordinary flow and multiline values keep their supported forms":
- d=yaml.parse("{\"a\n b\": v, c\n : w}")?
- assert(d.as_str(d.get(d.root(),"a b") ??999)=="v")
+ d=yaml.parse("{a: \"x\n b\", c: w}")?
+ assert(d.as_str(d.get(d.root(),"a") ??999)=="x b")
  assert(d.as_str(d.get(d.root(),"c") ??999)=="w")
  out=d.to_yaml()?;again=yaml.parse(out.as_str())?
  assert(again.len(again.root())==2&&out[0]!='{')
@@ -50,6 +50,120 @@ test "YAML flow plain keys keep colons without a following separator":
  empty=d.get(d.root(),"empty") else trap()
  tail=d.get(d.root(),"tail") else trap()
  assert(d.kind(empty)==yaml.Kind.null&&d.kind(tail)==yaml.Kind.null)
+
+test "YAML flow-key comments do not expose mapping colons":
+ d=yaml.parse("{a # note: b\n}")?
+ assert(d.len(d.root())==1)
+ a=d.get(d.root(),"a") else trap()
+ assert(d.kind(a)==yaml.Kind.null)
+ d=yaml.parse("{a#b: c}")?
+ a=d.get(d.root(),"a#b") else trap()
+ assert((d.as_str(a) ??"")=="c")
+
+test "YAML flow sequences accept bounded implicit plain-key pairs":
+ d=yaml.parse("[a: b, a:, a: [x], http://foo: bar, a:b, a:: x]")?
+ assert(d.len(d.root())==6)
+ for i in [0,1,2,3]: assert(d.kind(d.at(d.root(),i) ??999)==yaml.Kind.map)
+ p=d.at(d.root(),0) ??999
+ assert((d.as_str(d.get(p,"a") ??999) ??"")=="b")
+ p=d.at(d.root(),1) ??999
+ assert(d.kind(d.get(p,"a") ??999)==yaml.Kind.null)
+ p=d.at(d.root(),2) ??999
+ xs=d.get(p,"a") else trap()
+ assert(d.len(xs)==1&&(d.as_str(d.at(xs,0) ??999) ??"")=="x")
+ p=d.at(d.root(),3) ??999
+ assert((d.as_str(d.get(p,"http://foo") ??999) ??"")=="bar")
+ assert((d.as_str(d.at(d.root(),4) ??999) ??"")=="a:b")
+ p=d.at(d.root(),5) ??999
+ assert((d.as_str(d.get(p,"a:") ??999) ??"")=="x")
+ d=yaml.parse("[\"\": value]")?
+ pair=d.at(d.root(),0) ??999
+ assert(d.len(pair)==1&&(d.as_str(d.get(pair,"") ??999) ??"")=="value")
+ for invalid in ["[: value]","[ : value]","[:x]","[a\tb: v]","{a\tb: v}"]:
+  rejected=false;_=yaml.parse(invalid) !bad_yaml {rejected=true}
+  assert(rejected)
+ for invalid in ["[:: x]","{:: x}"]:
+  rejected=false;_=yaml.parse(invalid) !bad_yaml {rejected=true}
+  assert(rejected)
+ rejected=false;_=yaml.parse("[a: [nested]]",64,0) !bad_yaml {rejected=true}
+ assert(rejected)
+ for invalid in ["{&a","{&a x"]:
+  rejected=false;_=yaml.parse(invalid) !bad_yaml {rejected=true}
+  assert(rejected)
+ many=str.buf_new();many.push("[")
+ for _..128: many.push("&a ")
+ many.push("value]");rejected=false;_=yaml.parse(many.as_str()) !bad_yaml {rejected=true}
+ assert(rejected)
+
+test "YAML flow sequence pair lookahead respects quoted keys and values":
+ src=str.buf_new();src.push("[\"a: b\", 'a: b', \"a")
+ src.push_byte('\\');src.push_byte('"')
+ src.push(": b\", 'it''s: x', 'it''s': value, \"a\":b, \"tail")
+ src.push_byte('\\');src.push_byte('\\');src.push("\": escaped]")
+ src.truncate(src.len-1);src.push(", \"line");src.push_byte('\\');src.push_byte('\n');src.push(": value\"]")
+ d=yaml.parse(src.as_str())?
+ assert(d.len(d.root())==8)
+ assert(d.as_str(d.at(d.root(),0) ??999)=="a: b")
+ assert(d.as_str(d.at(d.root(),1) ??999)=="a: b")
+ assert(d.as_str(d.at(d.root(),2) ??999)=="a\": b")
+ assert(d.as_str(d.at(d.root(),3) ??999)=="it's: x")
+ p=d.at(d.root(),4) ??999
+ assert((d.as_str(d.get(p,"it's") ??999) ??"")=="value")
+ p=d.at(d.root(),5) ??999
+ assert((d.as_str(d.get(p,"a") ??999) ??"")=="b")
+ p=d.at(d.root(),6) ??999
+ assert((d.as_str(d.get(p,"tail\\") ??999) ??"")=="escaped")
+ assert(d.as_str(d.at(d.root(),7) ??999)=="line: value")
+ rejected=false;_=yaml.parse("[\"a\" # note\n: b]") !bad_yaml {rejected=true}
+ assert(rejected)
+ rejected=false;_=yaml.parse("[\"a\"\n: b]") !bad_yaml {rejected=true}
+ assert(rejected)
+ rejected=false;_=yaml.parse("[\"a\nb\": c]") !bad_yaml {rejected=true}
+ assert(rejected)
+ src=str.buf_new();src.push("[\"a");src.push_byte('\\');src.push_byte('\n');src.push("b\": c]")
+ rejected=false;_=yaml.parse(src.as_str()) !bad_yaml {rejected=true}
+ assert(rejected)
+ for invalid in ["{\"a\nb\": c}","{\"a\" # note\n: b}","{c\n : w}"]:
+  rejected=false;_=yaml.parse(invalid) !bad_yaml {rejected=true}
+  assert(rejected)
+ d=yaml.parse("[&text\n value, *text]")?
+ assert((d.as_str(d.at(d.root(),0) ??999) ??"")=="value")
+ assert((d.as_str(d.at(d.root(),1) ??999) ??"")=="value")
+ for invalid in ["[&x\na: b]","[&key name, &x\n *key: value]"]:
+  rejected=false;_=yaml.parse(invalid) !bad_yaml {rejected=true}
+  assert(rejected)
+ d=yaml.parse("[&text \"a: b\", *text]")?
+ assert((d.as_str(d.at(d.root(),0) ??999) ??"")=="a: b")
+ assert((d.as_str(d.at(d.root(),1) ??999) ??"")=="a: b")
+ d=yaml.parse("[&entry \"a\": b, *entry]")?
+ pair=d.at(d.root(),0) ??999
+ assert(d.kind(pair)==yaml.Kind.map&&(d.as_str(d.get(pair,"a") ??999) ??"")=="b")
+ assert((d.as_str(d.at(d.root(),1) ??999) ??"")=="a")
+ d=yaml.parse("[&entry a: *entry]")?
+ pair=d.at(d.root(),0) ??999
+ assert((d.as_str(d.get(pair,"a") ??999) ??"")=="a")
+ d=yaml.parse("[&outer [&entry a: *entry, *entry], *outer]")?
+ for i in [0,1]:
+  inner=d.at(d.root(),i) ??999
+  assert(d.kind(inner)==yaml.Kind.seq&&d.len(inner)==2)
+  pair=d.at(inner,0) ??999
+  assert((d.as_str(d.get(pair,"a") ??999) ??"")=="a")
+  assert((d.as_str(d.at(inner,1) ??999) ??"")=="a")
+ d=yaml.parse("{&entry a: b, x: *entry}")?
+ assert((d.as_str(d.get(d.root(),"x") ??999) ??"")=="a")
+ d=yaml.parse("{&entry \"a\": *entry}")?
+ assert((d.as_str(d.get(d.root(),"a") ??999) ??"")=="a")
+ d=yaml.parse("[&key name, *key: val]")?
+ pair=d.at(d.root(),1) ??999
+ assert((d.as_str(d.get(pair,"name") ??999) ??"")=="val")
+ d=yaml.parse("{seed: &key name, *key: other}")?
+ assert((d.as_str(d.get(d.root(),"seed") ??999) ??"")=="name")
+ assert((d.as_str(d.get(d.root(),"name") ??999) ??"")=="other")
+ d=yaml.parse("[&key name, *key:val]")?
+ pair=d.at(d.root(),1) ??999
+ assert((d.as_str(d.get(pair,"name") ??999) ??"")=="val")
+ d=yaml.parse("{seed: &key name, *key:other}")?
+ assert((d.as_str(d.get(d.root(),"name") ??999) ??"")=="other")
 
 test "YAML late nested key retries the complete root sequence":
  key=str.repeat("k",1025)

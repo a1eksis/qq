@@ -1,0 +1,189 @@
+/// Bounded channels with separate sending and receiving handles and a blocking receive selector.
+
+import std/par
+import std/sync
+import std/vec
+
+// Each side has one reference count shared by its clones. The two sides keep
+// the queue alive independently, including during shutdown and the final drain.
+struct _End<T>: queue par.Shared<sync.Chan<T>>, ready ?par.Shared<sync.Chan<byte>>
+
+/// A sending handle. Dropping the last sender ends the stream.
+struct Sender<T>: _end par.Shared<_End<T>>
+
+/// A receiving handle. Dropping the last receiver stops all sends.
+struct Receiver<T>: _end par.Shared<_End<T>>
+
+_pair<T>(capacity uint, ready ?par.Shared<sync.Chan<byte>>) (Sender<T>,Receiver<T>) uses alloc sync:
+ q=par.shared(sync.chan<T>(capacity))
+ tx=Sender<T>{_end=par.shared(_End<T>{queue=q.clone() =ready})}
+ rx=Receiver<T>{_end=par.shared(_End<T>{queue=q})}
+ (tx,rx)
+
+/// Create a bounded FIFO. A capacity of zero gives one slot, as in `sync.chan`.
+bounded<T>(capacity uint) (Sender<T>,Receiver<T>) uses alloc sync: _pair<T>(capacity,none)
+
+/// Keep the sending side open with another handle to this queue.
+Sender<T>.clone() Sender<T> uses sync: Sender<T>{_end=_end.clone()}
+
+/// Keep the receiving side open. Receivers compete for each value.
+Receiver<T>.clone() Receiver<T> uses sync: Receiver<T>{_end=_end.clone()}
+
+_notify<T>(e const *_End<T>) uses sync:
+ if ready=e.ready: _signal(ready.as_ref())
+_signal(q const *sync.Chan<byte>) uses sync:
+ // An outstanding token already guarantees a rescan after this publication.
+ if q.len_approx()==0: _=q.try_send(1)
+
+Sender<T>._send(value T, block bool) bool uses sync:
+ e=_end.as_ref()
+ q=e.queue.as_ref()
+ ok=if block: q.send(value) else: q.try_send(value)
+ if ok: _notify(_end.as_ref())
+ ok
+
+/// Wait for space and move `value` into the queue. If all receivers leave first, drop it and return false.
+Sender<T>.send(value T) bool uses sync: _send(value,true)
+
+/// Send without waiting for space. A full or closed queue drops `value` and returns false.
+Sender<T>.try_send(value T) bool uses sync: _send(value,false)
+
+/// Return true once the last receiver has closed.
+Sender<T>.is_closed() bool uses sync: _end.as_ref().queue.as_ref().is_closed()
+
+/// Wait for a value. Return none once the last sender has closed and the queue is empty.
+Receiver<T>.recv() ?T uses sync:
+ e=_end.as_ref()
+ e.queue.as_ref().recv()
+
+/// Take a value without waiting, or return none when no value is ready.
+Receiver<T>.try_recv() ?T uses sync:
+ e=_end.as_ref()
+ e.queue.as_ref().try_recv()
+
+/// Return true once the last sender has closed. Queued values can still be received.
+Receiver<T>.is_closed() bool uses sync: _end.as_ref().queue.as_ref().is_closed()
+
+/// Release a sender. The last one wakes receivers so they can finish draining the queue.
+Sender<T>.close() uses alloc sync:
+ if e=_end.take_last():
+  e.queue.as_ref().shutdown()
+  _notify(&e)
+
+/// Release a receiver. The last one wakes blocked senders and drops any unread owners.
+Receiver<T>.close() uses alloc sync:
+ if e=_end.take_last():
+  q=e.queue.as_ref()
+  q.shutdown()
+  // A sender may have claimed a slot just before shutdown and still be publishing it.
+  if T.has_close:
+   while q.recv() as _item {}
+
+/// One received value and the zero-based position of its channel in the selector.
+struct Selected<T>: index uint, value T
+
+/// A selector owns the receiving side of every channel created by `add`.
+struct Selector<T>: _inputs vec.Vec<Receiver<T>>, _next uint, _ready par.Shared<sync.Chan<byte>>
+
+/// Create an empty group of channels for round-robin selection.
+selector<T>() Selector<T> uses alloc sync: Selector<T>{_ready=par.shared(sync.chan<byte>(1))}
+
+/// Append a channel and return its sending handle. The selector keeps its only receiver.
+Selector<T>.add(capacity uint) Sender<T> uses alloc sync:
+ tx,rx=_pair<T>(capacity,_ready.clone())
+ _inputs.push(rx)
+ tx
+
+Selector<T>._scan(live *bool) ?Selected<T> uses sync:
+ for _.._inputs.len:
+  i=if _next==_inputs.len: 0 else: _next
+  _next=i+1
+  // Check shutdown first. A final send between these reads must still be observed.
+  if !*live&&!_inputs[i].is_closed(): *live=true
+  if value=_inputs[i].try_recv(): return Selected<T>{index=i =value}
+ none
+
+/// Try each input once, starting after the last value returned. Return none if none is ready.
+Selector<T>.try_recv() ?Selected<T> uses sync:
+ live=true // Nonblocking receive does not need a shutdown check.
+ _scan(&live)
+
+/// Wait for the next ready input in round-robin order. Return none if every input is closed and drained or the group has no inputs.
+Selector<T>.recv() ?Selected<T> uses sync:
+ while true:
+  live=false
+  if item=_scan(&live): return item
+  if !live: return none
+  // One pending signal covers every send and shutdown before the next scan.
+  // A signal between scanning and waiting stays queued.
+  _=_ready.as_ref().recv()
+ none
+
+/// Close the group's receivers and wake blocked senders.
+Selector<T>.close() uses alloc sync { _inputs.close(); _ready.close() }
+
+test "the last sender leaves queued owners for the receiver and a failed send drops immediately":
+ value=par.shared(sync.atomic(0))
+ tx,rx=bounded<par.Shared<sync.Atomic>>(0)
+ keep=tx.clone()
+ assert(tx.send(value.clone())&&!tx.try_send(value.clone()))
+ assert(value.strong_count()==2)
+ tx.close()
+ assert(!rx.is_closed())
+ keep.close()
+ assert(rx.is_closed())
+ first=rx.recv() else trap()
+ first.close()
+ if extra=rx.try_recv(): trap()
+ if extra=rx.recv(): trap()
+ assert(value.strong_count()==1)
+
+struct _Pending: tx Sender<par.Shared<sync.Atomic>>, value par.Shared<sync.Atomic>
+
+_blocked(job _Pending) bool uses alloc sync: job.tx.send(job.value.clone())
+
+test "last receiver wakes a full sender and releases unread owners":
+ value=par.shared(sync.atomic(0))
+ tx,rx=bounded<par.Shared<sync.Atomic>>(1)
+ last=rx.clone()
+ rx.close()
+ assert(!tx.is_closed()&&tx.try_send(value.clone()))
+ th=par.go(_blocked,_Pending{tx=tx.clone() value=value.clone()})?
+ while last._end.as_ref().queue.as_ref().wait_full.load()==0: _=0
+ last.close()
+ assert(!th.join()&&tx.is_closed())
+ assert(!tx.send(value.clone())&&!tx.try_send(value.clone()))
+ assert(value.strong_count()==1)
+
+test "selector rotates across ready queues and drains after all senders leave":
+ set=selector<uint>()
+ if item=set.recv(): trap()
+ a=set.add(3); b=set.add(3)
+ if item=set.try_recv(): trap()
+ for i..3: assert(a.send(i)&&b.try_send(i+10))
+ a.close(); b.close()
+ for i..6:
+  item=(if i%2==0: set.try_recv() else: set.recv()) else trap()
+  assert(item.index==i%2&&item.value==i/2+10*(i%2))
+ if item=set.recv(): trap()
+
+struct _Handshake: tx Sender<uint>, ack Receiver<uint>
+
+_wait_for_selector(tx const *Sender<uint>) uses sync:
+ if ready=tx._end.as_ref().ready:
+  while ready.as_ref().wait_empty.load()==0: _=0
+
+_wake_twice(job _Handshake) uses alloc sync:
+ _wait_for_selector(&job.tx)
+ assert(job.tx.send(42))
+ assert(job.ack.recv()==42)
+ _wait_for_selector(&job.tx)
+
+test "blocked selector wakes on a value and again when the last sender closes":
+ set=selector<uint>()
+ reply,ack=bounded<uint>(1)
+ th=par.go_void(_wake_twice,_Handshake{tx=set.add(1) =ack})?
+ item=set.recv() else trap()
+ assert(item.index==0&&reply.send(item.value))
+ if extra=set.recv(): trap()
+ _=th.join()

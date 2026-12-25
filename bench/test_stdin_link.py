@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for F-050 (-L/-l linker flags) and F-051 (safe zero-trust std/io stdin)."""
+"""End-to-end tests for -L/-l linker flags and safe zero-trust std/io stdin."""
 from __future__ import annotations
 
 import argparse
@@ -342,7 +342,7 @@ def main() -> None:
         test_linker_flags(qq, env, tmp)
         test_safe_stdin(qq, env, tmp)
 
-    print("PASS: test_stdin_link (F-050 -L/-l + F-051 safe stdin)")
+    print("PASS: test_stdin_link (linker flags and safe stdin)")
 
 
 if __name__ == "__main__":

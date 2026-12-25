@@ -120,7 +120,7 @@ def check(qq, qqc, wd):
         assert err["code"] == "E010" and "nested handler" not in err["msg"], err
         src.write_text(nested.replace("!a|b { log", "!a|b: { log"))
         assert run(*preview, exe=exe)["ok"]
-        # The T12 void handler needs one actionable nested-brace diagnostic.
+        # The void handler needs one actionable nested-brace diagnostic.
         nested = (
             "import std/net\n"
             "_noop() !net uses net:\n fail net\n"

@@ -416,7 +416,7 @@ forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
         _, notes = run("check", exe=exe, code=1)
         assert notes.count(b"note:") == 4 and b"main.qq:12:2: note: protected length access" in notes, notes
         assert b"main.qq:23:4: note: unsafe cast requires mem" in notes, notes
-    # F-057: E105 causal provenance (chain + leaf trigger) and best-effort cost/ownership on E105.
+    # E105 causal provenance (chain and leaf trigger) and best-effort cost/ownership.
     main.write_text('import std/json\n_advance(s str) uint:\n p=json.parser(s)\n p.pos=1\n p.pos\nmain() int:\n n=_advance("{}")\n if n==1: 0 else: 1\n')
     for exe in filter(None, (qq, seed)):
         err, = run("check", "--json", exe=exe, code=1)["errors"]
@@ -434,7 +434,7 @@ forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
     assert own_e105["ok"] and own_e105["effect_errors"] == 1 and "mem" in own_e105["inferred_effects"], own_e105
     with session(qq, cwd, main.name) as query:
         assert same(query, "c", "cost", "cost --fn _advance", "ownership main --full") == own_e105
-    # T07/r01: nested std struct field method call points directly to the offending receiver method.
+    # Nested std struct field method call points directly to the offending receiver method.
     main.write_text('import std/http\nmain() uses io alloc net:\n srv=http.serve_listen("127.0.0.1",0) !_: return\n _=srv.ln.set_nonblock(true) !_: return\n srv.close()\n')
     for exe in filter(None, (qq, seed)):
         err, = run("check", "--json", exe=exe, code=1)["errors"]

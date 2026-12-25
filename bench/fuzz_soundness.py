@@ -2542,7 +2542,7 @@ def gen_targeted_combinator(seed: int) -> Tuple[str, str]:
         body.append(" acc")
         return "comb_value_recv_hof_export", helper + "\n".join(body) + "\n"
 
-    # Family 25: LockGuard, SharedLock, Locked, Shared clone/guard escapes, and F-069 disjoint nested-field calls
+    # Family 25: LockGuard, SharedLock, Locked, Shared clone/guard escapes, and disjoint nested-field calls
     mode = rng.randint(0, 5)
     helper = (
         f"struct FzTbl_{s}: pool str.Buf, cells Vec<uint>, c cell.Cell<uint>\n"

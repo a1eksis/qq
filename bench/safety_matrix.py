@@ -434,7 +434,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--strict", "--expect-selfhost-strict", dest="strict", action="store_true",
                     help="Require E122-E135 (strict safety) to pass on selfhost")
     ap.add_argument("--owner-drop-regressions", action="store_true",
-                    help="Run the F-134/F-135 temporary-owner runtime, shadow, and LSan gate")
+                    help="Run the temporary-owner runtime, shadow, and LSan gate")
     ap.add_argument("--category", choices=("spatial", "arith", "cap", "temporal"), default=None)
     ap.add_argument("-k", "--filter", action="append", help="Match any of these case name substrings (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=min(8, _avail_cpus()))

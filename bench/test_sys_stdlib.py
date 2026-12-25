@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end cross-target tests for F-051 systems stdlib helpers in std/os and std/fs."""
+"""End-to-end cross-target tests for systems stdlib helpers in std/os and std/fs."""
 from __future__ import annotations
 
 import argparse
@@ -443,7 +443,7 @@ def main() -> None:
         # 6. Interpreter with --strict-borrows.
         check_run([str(qq), "run", "-t", "interp", "--strict-borrows", str(prog)], "interp")
 
-    print("PASS: test_sys_stdlib (F-051 std/os capture & std/fs helpers)")
+    print("PASS: test_sys_stdlib (system stdlib helpers)")
 
 
 if __name__ == "__main__":

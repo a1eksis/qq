@@ -1,6 +1,6 @@
-/// Regression tests for F-098 / F-100 / F-106 (cursor view survival across casts,
-/// read-only helpers, self calls, struct/tuple returns, bytes.Reader, and fs.DirList)
-/// and F-099 (std/bytes push_u*_le/be + take_str, std/crypto zero-mem SHA-256).
+/// Regression tests for cursor view survival across casts, read-only helpers, self calls,
+/// struct/tuple returns, bytes.Reader, fs.DirList, and std/bytes push/take helpers
+/// plus zero-mem SHA-256.
 import std/bytes
 import std/cli
 import std/crypto
@@ -54,7 +54,7 @@ _parse_user_alias(raw str) (str, word)!short:
  n = r.u32_le()?
  (hdr, n)
 
-test "F-098 bytes.Reader take cast as str and take_str survive scalar advances":
+test "bytes.Reader take cast as str and take_str survive scalar advances":
  out = str.buf_new()
  out.push("HDR1")
  bytes.push_u64_le(&out, 42)
@@ -68,7 +68,7 @@ test "F-098 bytes.Reader take cast as str and take_str survive scalar advances":
  v = r.u64_le() !short: { assert(false); return }
  assert(pstr == "HDR1" && v == 42 && r.remaining() == 0)
 
-test "F-098 user StrReader with if/fail and scalar constructor casts survives advances":
+test "user StrReader with if/fail and scalar constructor casts survives advances":
  raw = "ABCD\x05\x00\x00\x00"
  hdr, n = _parse_user_reader(raw) !short: { assert(false); return }
  assert(hdr == "ABCD" && n == 5)
@@ -79,7 +79,7 @@ test "F-098 user StrReader with if/fail and scalar constructor casts survives ad
  _ = _parse_user_reader("AB") !short { bad = true }
  assert(bad)
 
-test "F-099 bytes push_u*_le/be and zero-mem crypto sha256_bytes/sha256_into/finish_bytes":
+test "bytes push_u*_le/be and zero-mem crypto sha256_bytes/sha256_into/finish_bytes":
  b = str.buf_new()
  bytes.push_u16_le(&b, 0x1234)
  bytes.push_u32_le(&b, 0x89abcdef)
@@ -175,7 +175,7 @@ BufCursor.next_rec() ?PairRec!short:
  c = take_str(2)?
  PairRec{a=a b=c}
 
-test "F-100 bytes.Reader.take_str consecutive calls and loop-scoped reader":
+test "bytes.Reader.take_str consecutive calls and loop-scoped reader":
  r = bytes.reader("ABCD\x00\x05EF")
  a = r.take_str(2) !short: { assert(false); return }
  b = r.take_str(2) !short: { assert(false); return }
@@ -190,7 +190,7 @@ test "F-100 bytes.Reader.take_str consecutive calls and loop-scoped reader":
   out.push(s)
  assert(out.len == 2 && out[0] == "WX" && out[1] == "WX")
 
-test "F-100 user cursor readonly helper, as str cast, self calls, and struct/tuple returns":
+test "user cursor readonly helper, as str cast, self calls, and struct/tuple returns":
  c1 = ByteCursor{src="ABCDEFGH" pos=0}
  a = c1.take(2) !short: { assert(false); return }
  b = c1.take_str(2) !short: { assert(false); return }
@@ -224,14 +224,14 @@ test "F-100 user cursor readonly helper, as str cast, self calls, and struct/tup
   else: assert(false)
  else: assert(false)
 
-test "F-106 fs.DirList for-loop view collection survives iterator advance":
+test "fs.DirList for-loop view collection survives iterator advance":
  walked = fs.list_dir(".") !io: { assert(false); return }
  rels = vec.new<str>()
  for name, _ in walked:
   rels.push(name)
  assert(rels.len > 0)
 
-test "F-106 cli.Values keeps repeated options through iterator advance":
+test "cli.Values keeps repeated options through iterator advance":
  a = cli.parse(["--overlay=a", "--overlay", "", "--other", "--overlay=b"], 0, "overlay")
  paths = vec.new<str>()
  for path in a.values("overlay"): paths.push(path)

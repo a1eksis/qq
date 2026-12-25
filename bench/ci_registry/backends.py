@@ -11,6 +11,7 @@ def suites(c):
         ("test_signal", ["--qqc", c.qqc, "--selfhost-qq", c.qq]),
         ("test_signal_cgen", ["--selfhost", c.qq]),
         ("test_signal_linux", c.sh),
+        ("test_numeric_runtime_edges", c.pair),
         ("test_x64_find", ["--stage0", c.qqc, "--candidate-compiler", c.qq]),
         ("test_x64_last_byte", c.sh),
         ("test_x64_simd", c.sh),

@@ -1,0 +1,18 @@
+import std/yaml
+
+test "YAML block indicators cannot start an inline plain scalar":
+ for src in ["key: - a\n     - b\n",": -",":name: -\titem","'k': &items - one","&items - one","- &items - one","k: ? key","k: : value"]:
+  _=yaml.parse(src) !bad_yaml: continue
+  trap()
+
+test "YAML accepts plain scalar prefixes and folds a dash on a continuation line":
+ d=yaml.parse("delta: -7\ngain: &g -1.5\nflag: -v\nquery: ?ok\nport: :80\nnote: first\n  - second\n")?
+ assert(d.as_int(d.get_path("delta") ??999)==-7&&d.as_f64(d.get_path("gain") ??999)==-1.5)
+ assert(d.as_str(d.get_path("flag") ??999)=="-v"&&d.as_str(d.get_path("query") ??999)=="?ok")
+ assert(d.as_str(d.get_path("port") ??999)==":80"&&d.as_str(d.get_path("note") ??999)=="first - second")
+
+test "YAML compact sequences nest after a dash under an anchored mapping value":
+ d=yaml.parse("rows: &items\n- - 7\n  - '- item'\ncopy: *items\n")?
+ row=d.get_path("rows.0") ??999
+ assert(d.kind(row)==yaml.Kind.seq&&d.len(row)==2)
+ assert(d.as_int(d.at(row,0) ??999)==7&&d.as_str(d.get_path("copy.0.1") ??999)=="- item")

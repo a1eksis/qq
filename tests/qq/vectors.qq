@@ -222,3 +222,57 @@ test "a field read through with preserves the push destination":
  src=_Source{saved=vec.with_cap<byte>(4) ch='X'}
  _append_field(&dst,&src)
  assert(src.saved.len==0&&dst.len==1&&dst[0]=='X')
+
+struct _Wrap16: s str
+_Wrap16.score(a uint, b uint, c uint) uint: (s[0] as uint) * 1000 + s.len * 100 + a + b + c
+
+struct _Pair16: a uint, b uint
+_Pair16.mix(x _Pair16, y _Pair16) uint: a * 1000000 + b * 10000 + x.a * 100 + x.b + y.a + y.b
+
+_bump_tmp(x uint) uint:
+ a = x + 1
+ b = a * 2
+ a + b
+
+_use_opt_u(x ?uint, y uint, z uint) uint:
+ v = x ?? 999
+ v * 1000 + y + z
+
+_use_opt_p(p ?const *_Pair16, q ?const *_Pair16, r uint) uint:
+ a = if pp = p: pp.a * 100 + pp.b else: 777
+ b = if qq = q: qq.a * 100 + qq.b else: 888
+ a * 10000 + b + r
+
+test "Vec.get, pop and at preserve temporary return slots across later temps":
+ vw = vec.with_cap<_Wrap16>(4)
+ vw.push(_Wrap16{s="hello_world_123456"})
+ vw.push(_Wrap16{s="alpha_beta"})
+ idx = 1
+ assert(vw.get(0).score(_bump_tmp(1), _bump_tmp(2), _bump_tmp(3)) == 105827)
+ assert(vw.get(idx).score(_bump_tmp(2), _bump_tmp(3), _bump_tmp(4)) == 98036)
+ vp = vec.with_cap<_Pair16>(4)
+ wp = vec.with_cap<_Pair16>(4)
+ vp.push(_Pair16{a=11 b=22})
+ vp.push(_Pair16{a=33 b=44})
+ wp.push(_Pair16{a=55 b=66})
+ wp.push(_Pair16{a=77 b=88})
+ assert(vp.get(0).mix(wp.get(0), wp.get(1)) == 11225731)
+ assert(vp.get(idx).mix(wp.get(idx), wp.get(0)) == 33447909)
+ vu = vec.with_cap<uint>(4)
+ vu.push(42)
+ vu.push(13)
+ pu0 = &vu.pop()
+ pu1 = &vu.pop()
+ pu2 = &vu.pop()
+ assert(_use_opt_u(*pu0, _bump_tmp(1), _bump_tmp(2)) == 13015)
+ assert(_use_opt_u(*pu1, _bump_tmp(3), _bump_tmp(4)) == 42027)
+ assert(_use_opt_u(*pu2, _bump_tmp(5), _bump_tmp(6)) == 999039)
+ pa0 = &vp.at(0)
+ pa1 = &vp.at(99)
+ k0 = 1
+ k1 = 99
+ pa2 = &wp.at(k0)
+ pa3 = &wp.at(k1)
+ assert(_use_opt_p(*pa0, wp.at(0), _bump_tmp(1)) == 11225572)
+ assert(_use_opt_p(*pa1, *pa2, _bump_tmp(2)) == 7777797)
+ assert(_use_opt_p(*pa2, *pa3, _bump_tmp(3)) == 77880900)

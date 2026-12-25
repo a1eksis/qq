@@ -113,7 +113,8 @@ _eval_vec_recv_idx(g *XGen, ex Expr, ci ExprInfo, a0 uint) (uint, uint, bool, ui
  (br, ir, false, 0)
 
 _emit_vec_get(g *XGen, ex Expr, ci ExprInfo, vm VecMatch, dst uint) uses alloc mem:
- sm = g.sm; a0 = sm.ctx.cargs[ex.d].val; m0 = g.tcur
+ sm = g.sm; a0 = sm.ctx.cargs[ex.d].val
+ d = if is_scalar(sm, vm.et): 0 elif dst != 0: dst else: alloc_tmp_ty(g, vm.et); m0 = g.tcur
  br, ir, is_c, cv = _eval_vec_recv_idx(g, ex, ci, a0)
  if is_c:
   g.a.load(R11, br, 8, 8); g.a.cmp_i(R11, cv as int); trap_if(g, CC_BE, 1)
@@ -123,7 +124,6 @@ _emit_vec_get(g *XGen, ex Expr, ci ExprInfo, vm VecMatch, dst uint) uses alloc m
    if off <= 0x7fffffff { if sm.is_signed(vm.et): g.a.load_s(RAX, R11, off as int, vm.esz) else: g.a.load(RAX, R11, off as int, vm.esz) }
    else { add_const(g, R11, R11, off); ld_scalar(g, RAX, R11, vm.et) }
   else:
-   d = if dst != 0: dst else: alloc_tmp_ty(g, vm.et)
    add_const(g, RAX, R11, off); fp_addr(g, R10, d); emit_copy(g, RAX, 16); fp_addr(g, RAX, d)
  else:
   g.a.load(R11, br, 8, 8); g.a.cmp(ir, R11); trap_if(g, CC_AE, 1)
@@ -132,7 +132,6 @@ _emit_vec_get(g *XGen, ex Expr, ci ExprInfo, vm VecMatch, dst uint) uses alloc m
    sc = ctz64(vm.esz)
    if sm.is_signed(vm.et): g.a.load_s_idx(RAX, R11, ir, sc, 0, vm.esz) else: g.a.load_idx(RAX, R11, ir, sc, 0, vm.esz)
   else:
-   d = if dst != 0: dst else: alloc_tmp_ty(g, vm.et)
    g.a.mov_rr(RAX, ir); g.a.shl_i(RAX, 4); g.a.add(RAX, R11)
    fp_addr(g, R10, d); emit_copy(g, RAX, 16); fp_addr(g, RAX, d)
  reset_tmp(g, m0)
@@ -241,7 +240,7 @@ _emit_buf_as_str(g *XGen, ex Expr, ci ExprInfo, dst uint) uses alloc mem:
  g.a.patch_here(j_empty); ro=intern_ro(g,""); x64_rt_linux.lea_ro(&g.a,RAX,ro); g.a.mov_ri64(RCX,0); fp_addr(g,R10,d)
  g.a.store(R10,0,RAX,8); g.a.store(R10,8,RCX,8); g.a.patch_here(j_done); fp_addr(g,RAX,d)
 _emit_vec_pop(g *XGen, ex Expr, ei, ci ExprInfo, vm VecMatch, dst uint, br_none bool) uses alloc mem:
- m0 = g.tcur
+ r_dst = if br_none: 0 elif dst != 0: dst else: alloc_tmp_ty(g, ei.ty); m0 = g.tcur
  br, _ = _eval_vec_recv(g, ex, ci, true, false)
  g.a.load(RCX, br, 8, 8); g.a.test_(RCX, RCX)
  j_none = g.a.jcc_rel32(CC_E)
@@ -250,7 +249,6 @@ _emit_vec_pop(g *XGen, ex Expr, ei, ci ExprInfo, vm VecMatch, dst uint, br_none 
  sc = ctz64(vm.esz)
  if g.sm.is_signed(vm.et): g.a.load_s_idx(RAX, R11, RCX, sc, 0, vm.esz) else: g.a.load_idx(RAX, R11, RCX, sc, 0, vm.esz)
  if br_none { g.brs.push(j_none); reset_tmp(g, m0); return }
- r_dst = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty)
  st_fp_scalar(g, RAX, r_dst, vm.et)
  g.a.mov_ri64(RCX, 1); st_fp_scalar(g, RCX, r_dst - vm.esz, if (vm.esz & 7) == 0: T_U64 else: T_U8)
  j_dn = g.a.jmp_rel32()
@@ -258,7 +256,8 @@ _emit_vec_pop(g *XGen, ex Expr, ei, ci ExprInfo, vm VecMatch, dst uint, br_none 
  g.a.patch_here(j_dn); fp_addr(g, RAX, r_dst); reset_tmp(g, m0)
 
 _emit_vec_at(g *XGen, ex Expr, ei, ci ExprInfo, vm VecMatch, dst uint, br_none bool) uses alloc mem:
- sm = g.sm; a0 = sm.ctx.cargs[ex.d].val; m0 = g.tcur
+ sm = g.sm; a0 = sm.ctx.cargs[ex.d].val
+ r_dst = if br_none: 0 elif dst != 0: dst else: alloc_tmp_ty(g, ei.ty); m0 = g.tcur
  br, ir, is_c, cv = _eval_vec_recv_idx(g, ex, ci, a0)
  j_none = 0
  if is_c:
@@ -275,7 +274,6 @@ _emit_vec_at(g *XGen, ex Expr, ei, ci ExprInfo, vm VecMatch, dst uint, br_none b
   elif fits_i32(vm.esz) { g.a.imul_i(RAX, ir, vm.esz as int); g.a.add(RAX, R11) }
   else { g.a.mov_rr(RAX, ir); g.a.mov_ri64(RCX, vm.esz); g.a.imul(RAX, RCX); g.a.add(RAX, R11) }
  if br_none { g.brs.push(j_none); reset_tmp(g, m0); return }
- r_dst = if dst != 0: dst else: alloc_tmp_ty(g, ei.ty)
  st64_fp(g, RAX, r_dst); g.a.mov_ri64(RCX, 1); st64_fp(g, RCX, r_dst - 8)
  j_dn = g.a.jmp_rel32()
  g.a.patch_here(j_none); emit_zero_fp(g, r_dst, 16)

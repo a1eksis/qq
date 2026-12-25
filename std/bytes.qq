@@ -234,26 +234,27 @@ reverse(a bytes):
   write_u64_le(a,lo,w1); write_u64_le(a,hi-7,w0); lo+=8; hi-=8
  while lo<hi { t=a[lo]; a[lo]=a[hi]; a[hi]=t; lo++; hi-- }
 
+// For d in 0..15 the halves store raw CRCs of a zero-filled lane seeded with d<<24 and d<<28.
+// One more zero byte is equivalent to shifting that initial byte down eight bits.
 const _CRC_M1K u32[32] = [
- 0xf891f16f,0x2a52e49f,0x54a5c93e,0xa94b927c,0x89e622b9,0xc8bd4333,0x4a0b8027,0x9417004e,
- 0xf35f06dd,0x3dcf0bfb,0x7b9e17f6,0xf73c2fec,0x35095999,0x6a12b332,0xd4256664,0x733bca89,
- 0xe6779512,0x179e2c65,0x2f3c58ca,0x5e78b194,0xbcf16328,0xa293c011,0x9e568663,0xe7dc0a87,
- 0x14c9134f,0x2992269e,0x53244d3c,0xa6489a78,0x97e032b1,0xf4b16323,0x3213c007,0x6427800e
+ 0x00000000,0x14c9134f,0x2992269e,0x3d5b35d1,0x53244d3c,0x47ed5e73,0x7ab66ba2,0x6e7f78ed,
+ 0xa6489a78,0xb2818937,0x8fdabce6,0x9b13afa9,0xf56cd744,0xe1a5c40b,0xdcfef1da,0xc837e295,
+ 0x00000000,0x97e032b1,0xf4b16323,0x63515192,0x3213c007,0xa5f3f2b6,0xc6a2a324,0x51429195,
+ 0x6427800e,0xf3c7b2bf,0x9096e32d,0x0776d19c,0x56344009,0xc1d472b8,0xa285232a,0x3565119b
 ]
 
 const _CRC_M256 u32[32] = [
- 0xce3371cb,0x4717e5d7,0x8e2fcbae,0xc72e911d,0x552c247b,0xaa5848f6,0x8fc197ad,0xc4f2291b,
- 0x52955477,0xa52aa8ee,0x9124579d,0xf939a97b,0x290254b7,0x5204a96e,0xa40952dc,0x9363a3f9,
- 0xfdb641b3,0x201d8527,0x403b0a4e,0x8076149c,0xdb9d2f79,0x6c4b58b3,0xd896b166,0x6a5c648d,
- 0xd4b8c91a,0x72009475,0xe40128ea,0x13735795,0x26e6af2a,0x4dcd5e54,0x9b9abca8,0xec447f11
+ 0x00000000,0xd4b8c91a,0x72009475,0xa6b85d6f,0xe40128ea,0x30b9e1f0,0x9601bc9f,0x42b97585,
+ 0x13735795,0xc7cb9e8f,0x6173c3e0,0xb5cb0afa,0xf7727f7f,0x23cab665,0x8572eb0a,0x51ca2210,
+ 0x00000000,0x26e6af2a,0x4dcd5e54,0x6b2bf17e,0x9b9abca8,0xbd7c1382,0xd657e2fc,0xf0b14dd6,
+ 0xec447f11,0xcaa2d03b,0xa1892145,0x876f8e6f,0x77dec3b9,0x51386c93,0x3a139ded,0x1cf532c7
 ]
 
 _crc_sh(v u32,m const *u32[32]) u32:
  r u32=0; x=v as uint
- for b..16:
-  lo=(x&1)*((*m)[b*2] as uint)
-  hi=((x>>1)&1)*((*m)[b*2+1] as uint)
-  r^=(lo^hi) as u32; x>>=2
+ for _..4:
+  r=crc32_u8(r,0)^(*m)[x&15]^(*m)[16+((x>>4)&15)]
+  x>>=8
  r
 
 _crc32_4w(s str,c u32,lane uint,m const *u32[32]) u32:
@@ -261,24 +262,12 @@ _crc32_4w(s str,c u32,lane uint,m const *u32[32]) u32:
  s0=s[..lane]; s1=s[lane..lane*2]; s2=s[lane*2..lane*3]; s3=s[lane*3..lane*4]
  if s0.len<lane||s1.len<lane||s2.len<lane||s3.len<lane: return c
  c0=c; c1 u32=0; c2 u32=0; c3 u32=0; j=0
- while j<=lane&&lane-j>=32:
+ while lane>=8&&j<=lane-8:
   c0=crc32_u64(c0,(s0[j] as uint)|((s0[j+1] as uint)<<8)|((s0[j+2] as uint)<<16)|((s0[j+3] as uint)<<24)|((s0[j+4] as uint)<<32)|((s0[j+5] as uint)<<40)|((s0[j+6] as uint)<<48)|((s0[j+7] as uint)<<56))
   c1=crc32_u64(c1,(s1[j] as uint)|((s1[j+1] as uint)<<8)|((s1[j+2] as uint)<<16)|((s1[j+3] as uint)<<24)|((s1[j+4] as uint)<<32)|((s1[j+5] as uint)<<40)|((s1[j+6] as uint)<<48)|((s1[j+7] as uint)<<56))
   c2=crc32_u64(c2,(s2[j] as uint)|((s2[j+1] as uint)<<8)|((s2[j+2] as uint)<<16)|((s2[j+3] as uint)<<24)|((s2[j+4] as uint)<<32)|((s2[j+5] as uint)<<40)|((s2[j+6] as uint)<<48)|((s2[j+7] as uint)<<56))
   c3=crc32_u64(c3,(s3[j] as uint)|((s3[j+1] as uint)<<8)|((s3[j+2] as uint)<<16)|((s3[j+3] as uint)<<24)|((s3[j+4] as uint)<<32)|((s3[j+5] as uint)<<40)|((s3[j+6] as uint)<<48)|((s3[j+7] as uint)<<56))
-  c0=crc32_u64(c0,(s0[j+8] as uint)|((s0[j+9] as uint)<<8)|((s0[j+10] as uint)<<16)|((s0[j+11] as uint)<<24)|((s0[j+12] as uint)<<32)|((s0[j+13] as uint)<<40)|((s0[j+14] as uint)<<48)|((s0[j+15] as uint)<<56))
-  c1=crc32_u64(c1,(s1[j+8] as uint)|((s1[j+9] as uint)<<8)|((s1[j+10] as uint)<<16)|((s1[j+11] as uint)<<24)|((s1[j+12] as uint)<<32)|((s1[j+13] as uint)<<40)|((s1[j+14] as uint)<<48)|((s1[j+15] as uint)<<56))
-  c2=crc32_u64(c2,(s2[j+8] as uint)|((s2[j+9] as uint)<<8)|((s2[j+10] as uint)<<16)|((s2[j+11] as uint)<<24)|((s2[j+12] as uint)<<32)|((s2[j+13] as uint)<<40)|((s2[j+14] as uint)<<48)|((s2[j+15] as uint)<<56))
-  c3=crc32_u64(c3,(s3[j+8] as uint)|((s3[j+9] as uint)<<8)|((s3[j+10] as uint)<<16)|((s3[j+11] as uint)<<24)|((s3[j+12] as uint)<<32)|((s3[j+13] as uint)<<40)|((s3[j+14] as uint)<<48)|((s3[j+15] as uint)<<56))
-  c0=crc32_u64(c0,(s0[j+16] as uint)|((s0[j+17] as uint)<<8)|((s0[j+18] as uint)<<16)|((s0[j+19] as uint)<<24)|((s0[j+20] as uint)<<32)|((s0[j+21] as uint)<<40)|((s0[j+22] as uint)<<48)|((s0[j+23] as uint)<<56))
-  c1=crc32_u64(c1,(s1[j+16] as uint)|((s1[j+17] as uint)<<8)|((s1[j+18] as uint)<<16)|((s1[j+19] as uint)<<24)|((s1[j+20] as uint)<<32)|((s1[j+21] as uint)<<40)|((s1[j+22] as uint)<<48)|((s1[j+23] as uint)<<56))
-  c2=crc32_u64(c2,(s2[j+16] as uint)|((s2[j+17] as uint)<<8)|((s2[j+18] as uint)<<16)|((s2[j+19] as uint)<<24)|((s2[j+20] as uint)<<32)|((s2[j+21] as uint)<<40)|((s2[j+22] as uint)<<48)|((s2[j+23] as uint)<<56))
-  c3=crc32_u64(c3,(s3[j+16] as uint)|((s3[j+17] as uint)<<8)|((s3[j+18] as uint)<<16)|((s3[j+19] as uint)<<24)|((s3[j+20] as uint)<<32)|((s3[j+21] as uint)<<40)|((s3[j+22] as uint)<<48)|((s3[j+23] as uint)<<56))
-  c0=crc32_u64(c0,(s0[j+24] as uint)|((s0[j+25] as uint)<<8)|((s0[j+26] as uint)<<16)|((s0[j+27] as uint)<<24)|((s0[j+28] as uint)<<32)|((s0[j+29] as uint)<<40)|((s0[j+30] as uint)<<48)|((s0[j+31] as uint)<<56))
-  c1=crc32_u64(c1,(s1[j+24] as uint)|((s1[j+25] as uint)<<8)|((s1[j+26] as uint)<<16)|((s1[j+27] as uint)<<24)|((s1[j+28] as uint)<<32)|((s1[j+29] as uint)<<40)|((s1[j+30] as uint)<<48)|((s1[j+31] as uint)<<56))
-  c2=crc32_u64(c2,(s2[j+24] as uint)|((s2[j+25] as uint)<<8)|((s2[j+26] as uint)<<16)|((s2[j+27] as uint)<<24)|((s2[j+28] as uint)<<32)|((s2[j+29] as uint)<<40)|((s2[j+30] as uint)<<48)|((s2[j+31] as uint)<<56))
-  c3=crc32_u64(c3,(s3[j+24] as uint)|((s3[j+25] as uint)<<8)|((s3[j+26] as uint)<<16)|((s3[j+27] as uint)<<24)|((s3[j+28] as uint)<<32)|((s3[j+29] as uint)<<40)|((s3[j+30] as uint)<<48)|((s3[j+31] as uint)<<56))
-  j+=32
+  j+=8
  _crc_sh(_crc_sh(_crc_sh(c0,m)^c1,m)^c2,m)^c3
 
 _crc32_str(crc uint,s str) uint:
@@ -288,12 +277,6 @@ _crc32_str(crc uint,s str) uint:
  i=0
  while i<=n&&n-i>=4096 { c=_crc32_4w(s[i..i+4096],c,1024,&_CRC_M1K); i+=4096 }
  while i<=n&&n-i>=1024 { c=_crc32_4w(s[i..i+1024],c,256,&_CRC_M256); i+=1024 }
- while i<=n&&n-i>=32:
-  c=crc32_u64(c,(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56))
-  c=crc32_u64(c,(s[i+8] as uint)|((s[i+9] as uint)<<8)|((s[i+10] as uint)<<16)|((s[i+11] as uint)<<24)|((s[i+12] as uint)<<32)|((s[i+13] as uint)<<40)|((s[i+14] as uint)<<48)|((s[i+15] as uint)<<56))
-  c=crc32_u64(c,(s[i+16] as uint)|((s[i+17] as uint)<<8)|((s[i+18] as uint)<<16)|((s[i+19] as uint)<<24)|((s[i+20] as uint)<<32)|((s[i+21] as uint)<<40)|((s[i+22] as uint)<<48)|((s[i+23] as uint)<<56))
-  c=crc32_u64(c,(s[i+24] as uint)|((s[i+25] as uint)<<8)|((s[i+26] as uint)<<16)|((s[i+27] as uint)<<24)|((s[i+28] as uint)<<32)|((s[i+29] as uint)<<40)|((s[i+30] as uint)<<48)|((s[i+31] as uint)<<56))
-  i+=32
  while i<=n&&n-i>=8:
   c=crc32_u64(c,(s[i] as uint)|((s[i+1] as uint)<<8)|((s[i+2] as uint)<<16)|((s[i+3] as uint)<<24)|((s[i+4] as uint)<<32)|((s[i+5] as uint)<<40)|((s[i+6] as uint)<<48)|((s[i+7] as uint)<<56))
   i+=8

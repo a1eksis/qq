@@ -81,10 +81,13 @@ def main() -> int:
         suites = {
             "test_sigpipe": [*both, "--targets", "native,x86_64-linux,aarch64-linux,riscv64-linux"],
             "test_reactor": [*sh, "--targets", "x86_64-linux", "aarch64-linux", "riscv64-linux"],
+            "test_signal_cgen": ["--selfhost", qq],
             "test_rv64_traps": [*sh, "--proof-dir", str(tmp / "rv64_traps")],
+            "test_a64_traps": sh,
             "test_x64_traps": sh,
             "test_x64_last_byte": sh,
             "test_c11_traps": ["--qq", qqc, "--selfhost", qq],
+            "test_debuginfo": sh,
             "test_tls_webpki": [*sh, "--target", "x86_64-linux"],
             "test_doctor": sh,
             "test_cli_bench": sh,
@@ -118,6 +121,10 @@ def main() -> int:
             "test_extern_ffi": both,
             "test_extern_pod": [*both, "--sanitize"],
             "test_cli_lint": sh,
+            "test_scfg_const": pair,
+            "test_scfg_cutover_checks": ["--qq", qqc, "--selfhost", qq],
+            "test_scfg_captures": pair,
+            "test_scfg_captured_close": pair,
             "test_introspection": sh,
             "test_pkg_unsafe_policy": both,
             "test_return_cleanup": both,
@@ -150,6 +157,7 @@ def main() -> int:
             "test_scfg_realloc": pair,
             "test_scfg_transitive": pair,
             "test_x64_simd": sh,
+            "test_x64_find": ["--stage0", qqc, "--candidate-compiler", qq],
             "test_dir_limits": sh,
             "test_audit_tcb": sh,
             "test_safety_cfg_cutover": [],
@@ -158,6 +166,8 @@ def main() -> int:
             "test_x64_wrapper_inline": sh,
             "test_sys_stdlib": sh,
             "test_pkg_manifest": sh,
+            "test_c11_sync": both,
+            "test_self_rebind_safety": ["--stage0", qqc, "--selfhost", qq],
         }
         jobs = {name: [sys.executable, f"bench/{name}.py", *opts] for name, opts in suites.items()}
         jobs["ownership_diff"] = [qq, "test", "--diff", "--json", "--release", "-t",
@@ -175,6 +185,8 @@ def main() -> int:
         for part in ("parser_lexer", "sema_mono_const", "agent_cli"):
             jobs[part] = [sys.executable, "bench/torture_frontend.py", *pair, "--suite", part]
         jobs["guide"] = [sys.executable, "scripts/sync_guide.py", *sh]
+        jobs["http_framing"] = [qq, "test", "--diff", "--json", "--release", "-t",
+                                "x86_64-linux", "tests/qq/http_framing.qq"]
         jobs["TMPDIR alias"] = [qq, "test", "--json", "-t", "wasm32", "--release", "tests/qq/fs_module.qq"]
 
         def run(item):

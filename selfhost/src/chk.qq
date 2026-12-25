@@ -26,7 +26,7 @@ struct FnCtx:
  scopes Vec<ScopeVar>
  depth uint
  withs Vec<WithVar>
- next_lid, inf_ret, empty_return, probe_fid uint
+ next_lid, glob_lid, last_glob, inf_ret, empty_return, probe_fid uint
  has_inf, has_callbacks, value_return, flow_failed, indirect_close, global_close bool; inf_ret_af byte
  raised Vec<str>; raised_types Vec<err_payload.Raised>
  eff, decl_eff, type_eff, loop_d uint
@@ -269,7 +269,7 @@ _infer_bodies(fc *FnCtx, saw_diag *Vec<byte>, from uint=0, base ?*Baseline=none)
 _new_fctx(sm *Sema) FnCtx uses alloc mem:
  nf = sm.fns.len; cap_m = if nf > 64: nf * 3 + sm.ctx.cargs.len / 8 else: 0
  if cap_m > nf * 6: cap_m = nf * 6
- FnCtx{=sm fn_id=NO recv=NO scopes=vec.with_cap<ScopeVar>(32) inf_ret=T_VOID ret_lid=NO
+ FnCtx{=sm fn_id=NO recv=NO scopes=vec.with_cap<ScopeVar>(32) last_glob=NO inf_ret=T_VOID ret_lid=NO
   cg_head=vec.with_cap<uint>(nf) eff_head=vec.with_cap<uint>(nf)
   cg_edges=vec.with_cap<CgEdge>(cap_m) eff_edges=vec.with_cap<EffEdge>(cap_m)
   edge_seen=map.u64_with_cap(cap_m)}
@@ -293,8 +293,9 @@ check_loop(fc *FnCtx, st Stmt, bs, bn uint) bool uses alloc mem io:
 _check_global(fc *FnCtx, gi uint, rep bool) uint:
  sm = fc.sm; g = sm.globals[gi]
  if sm.einfo.len < sm.ctx.exprs.len || sm.sinfo.len < sm.ctx.stmts.len: sm.sync_tables()
- fc._reset(NO, g.module, NO, 0, 0, rep)
- t = cexpr.check_expr(fc, g.val, if g.ty_inf: NO else: g.ty)
+ if gi <= fc.last_glob { fc.glob_lid = 0 }; fc.last_glob = gi
+ fc._reset(NO, g.module, NO, 0, 0, rep); fc.next_lid = fc.glob_lid
+ t = cexpr.check_expr(fc, g.val, if g.ty_inf: NO else: g.ty); fc.glob_lid = fc.next_lid
  if !g.ty_inf: _=ccall.check_iface_box(fc, g.val, t, g.ty, g.file, g.line, g.col)
  elif rep && infer.contains_void(sm,t): _=infer.value_error(fc,g.val)
  if rep && (fc.eff & EFF_ENF) != 0: eff_blame.emit_glob_miss(fc, gi, fc.eff & EFF_ENF)

@@ -99,13 +99,21 @@ callback(f fn(uint) uint) bool: f==0
  elif (a or b):
   return false
  return not b
-""", min_count=3, must_contain=("use '&&' for 'and', '||' for 'or' and '!' for 'not'",),
+inline(x,y bool) bool: x and y or not x
+explicit(x bool) bool: return not x
+group(x,y bool) bool: x or (y)
+range_ok(x bool,req uint) bool: x and req<5 or req>=9
+""", min_count=7, must_contain=("use '&&' for 'and', '||' for 'or' and '!' for 'not'",),
          must_not_contain_re=r"\b(?:expected|unexpected)\b", selfhost_strict=True),
     Case("operands_values", "arith", "run", "pass", """enum State: off on
 struct S: x,y uint
 step(n uint) uint: n+1
 pick(and,or,not bool) bool: if not: and else: or
+keep(not bool) bool: not and(x bool) bool req x
+: x
+base() bool: true or bool=false
 main():
+ assert(keep(and(true)) && base() && !or)
  and, or, not = (true,false,true)
  assert(pick(and or not))
  x=1; y=1; p=&x; q const *uint=p

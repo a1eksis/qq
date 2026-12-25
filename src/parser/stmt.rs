@@ -29,7 +29,9 @@ impl Parser<'_> {
     pub(super) fn parse_body(&mut self, opts: FrameOpts, next: impl FnMut(&mut Self) -> Option<StmtId>) -> Vec<StmtId> {
         if !self.enter_nest() { return Vec::new(); }
         if self.at_brace_block(false) { self.remove_block_colon(); }
+        let inline = opts.fn_body && self.at(&TokKind::Colon) && self.peek(1).kind != TokKind::Newline;
         let body = self.with_flags(false, false, |p| p.parse_framed(opts, next));
+        if inline && !self.at_stmt_end() { self.recover_bool_tail(true); }
         self.depth -= 1;
         body
     }

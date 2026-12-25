@@ -182,9 +182,33 @@ impl Parser<'_> {
         }
     }
 
+    // Another declaration can follow an inline function on the same line.
+    // Preserve its header, including type arguments closed by '>=' or '>>='.
+    fn may_start_decl(&self) -> bool {
+        use TokKind::*;
+        let (mut depth, mut params, mut generic) = (0, false, false);
+        for (i, t) in self.tokens.iter().enumerate().skip(self.pos) {
+            match &t.kind {
+                LParen => { depth += 1; params = true; }
+                LBrack | QLBrack => depth += 1,
+                RParen | RBrack if depth > 0 => depth -= 1,
+                _ if depth > 0 => {}
+                Newline | Dedent | Semi | Eof => break,
+                Eq | Colon | LBrace | Match => return true,
+                Lt if !t.ws_before => generic |= self.peek(i + 1 - self.pos).kind == LParen || self.starts_type_at(i + 1),
+                GtEq | ShrEq if generic => return true,
+                Ident(s) if params && (s == "req" || s == "ens") => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     // Only after a required delimiter or statement boundary failed. In comma-free
     // argument lists and braced blocks these names can be separate expressions.
-    pub(super) fn recover_bool_words(&mut self) -> bool {
+    pub(super) fn recover_bool_words(&mut self) -> bool { self.recover_bool_tail(false) }
+
+    pub(super) fn recover_bool_tail(&mut self, inline_fn: bool) -> bool {
         let mut reported = false;
         while !self.pending_eq() && self.pos > 0 && self.pos < self.tokens.len() {
             let prev = &self.tokens[self.pos - 1];
@@ -194,8 +218,10 @@ impl Parser<'_> {
                 | TokKind::True | TokKind::False | TokKind::Bang | TokKind::Star
                 | TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_) | TokKind::Str(_)) { break; }
             if !reported {
+                if inline_fn && self.may_start_decl() { return false; }
                 let sp = if infix { self.cur().span } else { prev.span };
                 self.diags.error("E010", sp, "use '&&' for 'and', '||' for 'or' and '!' for 'not'");
+                if inline_fn { self.recover_line(); return true; }
                 reported = true;
             }
             if infix { self.bump(); }

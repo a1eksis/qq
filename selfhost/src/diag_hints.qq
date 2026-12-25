@@ -99,9 +99,26 @@ check_stmt_trailing_habit(p *Parser) uses alloc mem io:
   p.bump()
   err_code(p.ctx, "E010", p.file, t.line, t.col, "unexpected '!': propagate errors with '?' or handle with '!tag: ...'")
 
+// Another declaration can follow an inline function on the same line.
+// Preserve its header, including type arguments closed by '>=' or '>>='.
+_may_start_decl(p *Parser) bool:
+ depth=0; params=false; generic=false
+ for i in p.pos..p.toks.len:
+  k=p.toks[i].kind
+  if k==TK_LPAREN { depth++; params=true }
+  elif k in TK_LBRACK,TK_QLBRACK: depth++
+  elif depth>0:
+   if k in TK_RPAREN,TK_RBRACK: depth--
+  elif k in TK_NL,TK_DEDENT,TK_SEMI,TK_EOF: break
+  elif k in TK_EQ,TK_COLON,TK_LBRACE,TK_MATCH: return true
+  elif k==TK_LT && !p.toks[i].ws && (p.peek_kind(i+1-p.pos)==TK_LPAREN || p.starts_ty_at(i+1)): generic=true
+  elif generic && (k in TK_GTEQ,TK_SHREQ): return true
+  elif params && k==TK_IDENT && (p.toks[i].text in "req","ens"): return true
+ false
+
 // Check only failed delimiters and statement boundaries. Comma-free
 // arguments and braced blocks can use these names as separate expressions.
-recover_bool_words(p *Parser) bool uses alloc mem io:
+recover_bool_words(p *Parser, inline_fn bool=false) bool uses alloc mem io:
  reported = false
  while !p.pending_eq && p.pos > 0 && p.pos < p.toks.len:
   prev = p.toks[p.pos - 1]; t = p.cur()
@@ -111,7 +128,10 @@ recover_bool_words(p *Parser) bool uses alloc mem io:
   if !(k in TK_IDENT, TK_LPAREN, TK_TRUE, TK_FALSE, TK_BANG, TK_STAR, TK_INT, TK_FLOAT, TK_CHAR, TK_STR): break
   if !reported:
    op = if infix: t else: prev
-   err_code(p.ctx, "E010", p.file, op.line, op.col, "use '&&' for 'and', '||' for 'or' and '!' for 'not'")
+   line=op.line; col=op.col
+   if inline_fn && _may_start_decl(p): return false
+   err_code(p.ctx, "E010", p.file, line, col, "use '&&' for 'and', '||' for 'or' and '!' for 'not'")
+   if inline_fn { p.recover_line(); return true }
    reported = true
   if infix: p.pos++
   before = p.pos

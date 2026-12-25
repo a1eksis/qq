@@ -155,7 +155,7 @@ _mask_payload(buf []byte, mask byte[4], start uint):
 encode_frame(fin bool, opcode byte, payload const []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
  plen = payload.len
  if !_valid_opcode(opcode) || (opcode >= 8 && (!fin || plen > 125)): return
- if opcode == OP_CLOSE && !_valid_close_payload(payload): return
+ if opcode == OP_CLOSE && !_valid_close_payload(payload, masked): return
  if opcode == OP_TEXT && !ws_wire.valid_text(payload as str, 0, fin): return
  b0 = opcode | ((fin as byte) << 7)
  if out.cap - out.len < plen + 14:
@@ -184,13 +184,13 @@ encode_server_frame(fin bool, opcode byte, payload const []byte, out *str.Buf) u
 _valid_opcode(op byte) bool:
  op <= 2 || (op >= 8 && op <= 10)
 
-_valid_close_code(code uint) bool:
- (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+_valid_close_code(code uint, client bool = true) bool:
+ (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1009) || (client && code == 1010) || (code >= 1011 && code <= 1014) || (code >= 3000 && code <= 4999)
 
-_valid_close_payload(payload const []byte) bool:
+_valid_close_payload(payload const []byte, client bool = true) bool:
  if payload.len == 1: return false
  if payload.len >= 2:
-  if !_valid_close_code(bytes.read_u16_be(payload, 0)) || !str.is_utf8(payload[2..] as str): return false
+  if !_valid_close_code(bytes.read_u16_be(payload, 0), client) || !str.is_utf8(payload[2..] as str): return false
  true
 
 /// Decodes one RFC 6455 frame without changing `data`. Returns `(frame, bytes_consumed)`.
@@ -237,7 +237,7 @@ decode_frame(data const []byte, max_len uint = 16_777_216, role byte = ROLE_ANY)
  if plen > 0:
   fr.payload.push(data[pos..pos + plen] as str)
   if masked: mask_bytes(fr.payload[..], fr.mask)
- if opcode == OP_CLOSE && !_valid_close_payload(fr.payload[..]): fail badctrl
+ if opcode == OP_CLOSE && !_valid_close_payload(fr.payload[..], role != ROLE_CLIENT): fail badctrl
  if opcode == OP_TEXT && fin && !str.is_utf8(fr.payload.as_str()): fail badtext
  (fr, pos + plen)
 
@@ -250,7 +250,7 @@ decode_server_frame(data const []byte, max_len uint = 16_777_216) (Frame, uint)!
 /// Encodes an RFC 6455 §5.5.1 Close frame with a valid status code and UTF-8 reason, capped at 123B without splitting UTF-8.
 /// Appends nothing if the status code is invalid or `reason` is not valid UTF-8.
 build_close(code half, reason str, masked bool, mask byte[4], out *str.Buf) uses alloc:
- if !_valid_close_code(code as uint) || !str.is_utf8(reason): return
+ if !_valid_close_code(code as uint, masked) || !str.is_utf8(reason): return
  rlen = if reason.len > 123: 123 else: reason.len
  if rlen < reason.len:
   while rlen > 0 && rlen < reason.len && (reason[rlen] & 0xc0) == 0x80: rlen--

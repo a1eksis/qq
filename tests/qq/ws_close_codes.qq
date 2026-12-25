@@ -1,0 +1,29 @@
+import std/ws
+import std/str
+
+const _1010 byte[2] = [3, 242]
+
+_server_accepts_1010() bool uses alloc:
+ wire byte[4] = [0x88, 2, 3, 242]
+ _ = ws.decode_server_frame(wire[..]) !badctrl: return false !_: return true
+ true
+
+_client_accepts_1010() bool uses alloc:
+ wire byte[8] = [0x88, 0x82, 0, 0, 0, 0, 3, 242]
+ fr, used = ws.decode_client_frame(wire[..]) !_: return false
+ fr.payload.as_str() == "\x03\xf2" && used == 8
+
+test "RFC 6455 close status 1010 is client-only":
+ z byte[4] = [0, 0, 0, 0]
+ server = str.buf_from("keep")
+ ws.encode_server_frame(true, ws.OP_CLOSE, _1010[..], &server)
+ assert(server.as_str() == "keep")
+ built_server = str.buf_new()
+ ws.build_close(1010, "", false, z, &built_server)
+ assert(built_server.len == 0)
+ assert(!_server_accepts_1010())
+ client = str.buf_new()
+ ws.build_close(1010, "", true, z, &client)
+ fr, used = ws.decode_client_frame(client[..])?
+ assert(used == client.len && fr.payload.as_str() == "\x03\xf2")
+ assert(_client_accepts_1010())

@@ -191,7 +191,14 @@ main(): _=generic(true,1)
 unwrap<T>(x ?T): return x?
 bad(): return get()?
 main() { _=unwrap<uint>(get()); _=get()? }
-""", min_count=3, selfhost_strict=True),
+""", min_count=3, must_contain=("function returns 'uint'", "function returns 'void'", "(opt ?? fallback)"), selfhost_strict=True),
+    Case("result_opt_try_outside_fn_err", "temporal", "check", "err:E116",
+         """get() ?bool: none
+mut G=get()?
+extern read() bool req get()?
+""", min_count=2, must_contain=("'?' on '?bool' needs an enclosing function that can return 'none'", "(opt ?? fallback)"), selfhost_strict=True),
+    Case("result_opt_try_unknown_type_err", "temporal", "check", "err:E102",
+         "missing(x ?uint) Foo: x?\n", must_contain=("unknown type 'Foo'",), must_not_contain_re="E116|<err>", selfhost_strict=True),
     Case("result_inferred_opt_try_ok", "temporal", "run", "pass",
          """main(): assert(f(none)? == none && (f(3)? ?? 0)==7)
 f(x ?uint) { _=x?; _=read(true)?; return lift(7) }

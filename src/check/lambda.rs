@@ -271,8 +271,15 @@ impl Checker<'_> {
         let ok = is_test || ctx.fn_id.is_some_and(|fid| matches!(self.types.get(self.fns[fid.0 as usize].ret), Ty::Opt(_)));
         if !ok {
             if ctx.report {
-                let rdisp = ctx.fn_id.map_or_else(|| "void".into(), |fid| self.types.display(self.fns[fid.0 as usize].ret));
-                self.diags.error("E116", span, format!("cannot use '?' on optional type in function returning '{rdisp}'"));
+                let opt = self.types.display(it);
+                let msg = if let Some(fid) = ctx.fn_id {
+                    let ret = self.fns[fid.0 as usize].ret;
+                    if ret == self.types.error && self.diags.has_errors() { return inner_ty; }
+                    format!("'?' on '{opt}' can return 'none', but this function returns '{}'. Use '(opt ?? fallback)'", self.types.display(ret))
+                } else {
+                    format!("'?' on '{opt}' needs an enclosing function that can return 'none'. Use '(opt ?? fallback)'")
+                };
+                self.diags.error("E116", span, msg);
             }
             return inner_ty;
         }

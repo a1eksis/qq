@@ -305,9 +305,9 @@ f() uint: apply(|x| { _ = bad()?; x }, 1)
     Case(
         "w08_opt_try_non_opt_ret_e116_err", "cap", "check", "err:E116",
         """get(x uint) ?uint: if x > 0: x else: none
-bad(x uint) uint: get(x)? + 1
+bad(x uint) bool: get(x)? > 1
 """,
-        selfhost_strict=True,
+        must_contain=("'?' on '?uint' can return 'none'", "function returns 'bool'", "(opt ?? fallback)"), selfhost_strict=True,
     ),
     Case(
         "w13_enum_method_const_recv_e114_err", "cap", "check", "err:E114",

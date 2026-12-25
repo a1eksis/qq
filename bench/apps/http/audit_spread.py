@@ -84,7 +84,9 @@ def expected_bytes(tasks, hits, requests):
 
 
 def replay_csv(path, row, tasks):
-    raw = gzip.decompress(path.read_bytes())
+    compressed = path.read_bytes()
+    require(sha256(compressed).hexdigest() == row["raw_sha256"], (path, "gzip hash"))
+    raw = gzip.decompress(compressed)
     require(sha256(raw).hexdigest() == row["csv_sha256"], (path, "CSV hash"))
     lines = list(csv.reader(raw.decode("ascii").splitlines()))
     require(len(lines) == row["requests"] + 1 and lines[0] == HEADER, (path, "CSV shape"))
@@ -121,13 +123,33 @@ def replay_csv(path, row, tasks):
             (path, "span"))
     require(row["max_dial_ms"] == max(dials) * 1000, (path, "dial"))
     require(row["first_wave_ms"] == (last_first - start) * 1000, (path, "wave"))
-    require(row["after_first_wave"] == sum(t >= last_first for t in starts), (path, "wave count"))
+    after = sum(t >= last_first for t in starts)
+    require(row["after_first_wave"] == after, (path, "wave count"))
+    require(row["startup_fraction"] == 1 - after / len(starts), (path, "startup fraction"))
     require(row["after_last_dial"] == sum(t >= last_dial for t in starts), (path, "dial count"))
     require(row["avg_inflight"] == math.fsum(durations) / span, (path, "in flight"))
     durations.sort()
     expected_quantiles = {key: durations[rank * row["requests"] // 10000] * 1e6
                           for key, rank in PERCENTILES.items()}
     require(row["latency_us"] == expected_quantiles, (path, "quantiles"))
+
+
+def verify_qq_receipts(build, manifest):
+    tools = manifest["tools"]
+    if "qq" not in tools:
+        return
+    for name in ("direct", "native"):
+        receipt_path = build / (name + ".json")
+        arm = manifest["arms"][name]
+        require(digest(receipt_path) == arm["receipt_sha256"], (name, "receipt hash"))
+        receipt = read(receipt_path)
+        require(receipt["source_sha256"] == tools["qq"]["source_sha256"], (name, "source hash"))
+        require(receipt["artifact_sha256"] == digest(build / (name + ".unstripped")), (name, "artifact hash"))
+        require(receipt["release"] is True, (name, "release"))
+        if name == "direct":
+            require(receipt["target"].endswith("-linux") and receipt["backend_verified"], (name, "direct target"))
+        else:
+            require(receipt["target"] == "native", (name, "C11 target"))
 
 
 def main():
@@ -147,6 +169,7 @@ def main():
     require(complete["controls"] == digest(out / "controls.json"), "control seal")
     require(complete["samples"] == digest(out / "samples.ndjson"), "sample seal")
     require(manifest["build_cpus"] == [28, 29], "build CPUs")
+    verify_qq_receipts(build, manifest)
     require(settings["hardware"]["server_cpus"] == [28, 29], "server CPUs")
     require(settings["hardware"]["load_cpus"] == [30, 31], "load CPUs")
     oha = Path(shutil.which(args.oha) or args.oha).absolute()

@@ -31,7 +31,7 @@ struct FnCtx:
  raised Vec<str>; raised_types Vec<err_payload.Raised>
  eff, decl_eff, type_eff, loop_d uint
  sole_write bool; catch_tag str
- report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, in_probe, warn_leaks bool
+ report, in_fp, old_sil, need_rep, loop_break, in_defer, in_ens, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, in_probe, warn_leaks bool
  ret_lid, tail_mode uint // Peer inference and an enclosing handler follow the block result.
  cg_head, eff_head Vec<uint>
  cg_edges Vec<CgEdge>
@@ -70,7 +70,7 @@ FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  scopes.len = 0; depth = 0; withs.len = 0
  next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_af = 0; value_return = false; discard_tail = false; tail_mode = 0
  raised.len = 0; raised_types.len = 0; eff = 0; type_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
- in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false; catch_tag = ""
+ in_defer = false; in_ens = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false; catch_tag = ""
 
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
 check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint, safety_cfg_cutover bool=false) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit,safety_cfg_cutover=safety_cfg_cutover); sm }
@@ -282,8 +282,15 @@ _check_externs(fc *FnCtx, rep bool):
   fc._reset(NO, ex.module, NO, 0, 0, rep)
   for j..ex.par_n: _=fc.define(sm.ctx.params[ex.ast_par_s + j].name, sm.tids[ex.par_s + j])
   for j..ex.req_n: _=check_cond(fc, sm.ctx.ids[ex.req_s + j])
-  if ex.ens_n > 0 && ex.ret != T_VOID: _=fc.define("ret", ex.ret)
-  for j..ex.ens_n: _=check_cond(fc, sm.ctx.ids[ex.ens_s + j])
+  _check_ens(fc,ex.ens_s,ex.ens_n,ex.ret)
+
+_check_ens(fc *FnCtx,start,n,ret uint) uses alloc mem io:
+ if n==0: return
+ if ret!=T_VOID: fc.ret_lid=fc.define("ret",ret)
+ fc.in_ens=true
+ for i..n: _=check_cond(fc,fc.sm.ctx.ids[start+i])
+ fc.in_ens=false
+
 // Record breaks while checking the body, including guards and expressions.
 check_loop(fc *FnCtx, st Stmt, bs, bn uint) bool uses alloc mem io:
  for ii..st.f: _=check_cond(fc, fc.sm.ctx.ids[st.e + ii])
@@ -330,9 +337,7 @@ pkg check_fn(fc *FnCtx, fid uint) bool:
   if tail != T_VOID && tail != T_ERR: merge_inf_ret(fc, tail, f.body_s, f.body_n, f.file, f.line, f.col)
   if fc.has_inf && fc.inf_ret != T_ERR && fc.inf_ret != sm.fns[fid].ret { sm.fns[fid].ret = fc.inf_ret; chg = true }
  safety_chk.check_fn_tail(fc, fid, tail, before)
- fr = sm.fns[fid].ret
- if f.ens_n > 0 && fr != T_VOID: fc.ret_lid = fc.define("ret", fr)
- for i..f.ens_n: _=check_cond(fc, sm.ctx.ids[f.ens_s + i])
+ _check_ens(fc,f.ens_s,f.ens_n,sm.fns[fid].ret)
  sm.fns[fid].inf_eff = fc.eff | fc.type_eff; sm.fns[fid].type_eff = fc.type_eff & (~(fc.eff|f.decl_eff))
  if err_payload.finish(fc,fid): chg=true
  if fc.has_trust && !sm.fns.ptr[fid].has_trust: sm.fns.ptr[fid].has_trust = true
@@ -428,6 +433,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
 
 _check_ret(fc *FnCtx, sid, eid uint):
  st = fc.sm.ctx.stmts[sid]
+ if tuple_chk.post_return(fc,SourceLoc{st.file st.line st.col},"'return' cannot exit an 'ens' postcondition. Use a boolean expression"): return
  if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "'return' is not allowed inside a 'defer' block")
  if fc.fn_id == NO: return
  f = fc.sm.fns[fc.fn_id]

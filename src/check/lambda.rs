@@ -262,6 +262,7 @@ impl Checker<'_> {
 
     pub(super) fn check_opt_try(&mut self, ctx: &mut FnCtx, id: ExprId, it: TyId, span: Span) -> TyId {
         let Ty::Opt(inner_ty) = *self.types.get(it) else { return it };
+        if self.post_return(ctx, span, "optional '?' would return 'none' inside 'ens'. Use '??' for a local fallback") { return inner_ty; }
         let is_test = ctx.fn_id.is_some_and(|fid| self.fns[fid.0 as usize].is_test);
         let ok = is_test || ctx.fn_id.is_some_and(|fid| matches!(self.types.get(self.fns[fid.0 as usize].ret), Ty::Opt(_)));
         if !ok {

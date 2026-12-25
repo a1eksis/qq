@@ -126,6 +126,7 @@ pub(super) struct FnCtx {
     pub inferred_ret_pa: bool,
     pub loop_depth: u32,
     pub in_defer: bool,
+    pub in_ens: bool,
     pub in_trust: bool,
     pub has_arena_trust: bool,
     pub declares_mem: bool,
@@ -149,6 +150,7 @@ impl FnCtx {
         (self.fn_id, self.module, self.recv, self.recv_enum, self.report) = (fn_id, module, recv, None, report);
         self.value_return = false;
         self.empty_return = None;
+        self.in_ens = false;
         self.catch_tag = None;
         self.discard_tail = false;
         self.tail_mode = MODE_VAL;

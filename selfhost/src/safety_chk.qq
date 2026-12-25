@@ -415,17 +415,20 @@ check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
   if fc.sm.tys[vt].kind==K_CLOSURE: closure.check_use(fc,st.c,vt,rexp,st.a)
   _=ccall.check_iface_box(fc,st.c,vt,rexp,st.file,st.line,st.col)
 
-emit_e112(sm *Sema, id uint, caught bool) uses alloc mem io:
- ex=sm.ctx.exprs[id]
+emit_e112(fc *chk.FnCtx, id uint, caught bool) uses alloc mem io:
+ sm=fc.sm; ex=sm.ctx.exprs[id]
  info=sm.einfo[id]
+ reason=if caught: "Adding '?' would bypass the outer handler"
+ elif fc.in_defer: "A 'defer' block cannot propagate errors"
+ else: ""
  msg="unhandled fallible expression (use '?' or 'catch')"
  if info.err_n>0:
   tags=str.join(sm.strs[info.err_s..info.err_s+info.err_n],"|")
-  tail=if caught: "'. Use 'catch' here. Adding '?' would bypass the outer handler"
-  else: "': propagate with '?' or handle with 'catch'"
+  tail=if reason.len!=0: "'" else: "': propagate with '?' or handle with 'catch'"
   msg=pool.join3(&sm.ctx.sp,"unhandled error(s) '",tags.as_str(),tail)
- elif caught: msg="unhandled error. Use 'catch' here. Adding '?' would bypass the outer handler"
- if caught:
+ elif reason.len!=0: msg="unhandled error"
+ if reason.len!=0:
+  msg=pool.join3(&sm.ctx.sp,msg,". Use 'catch' here. ",reason)
   err_code(sm.ctx,"E112",ex.file,ex.line,ex.col,msg)
   return
  end=ex.end as uint

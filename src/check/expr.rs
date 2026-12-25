@@ -264,7 +264,7 @@ impl Checker<'_> {
             self.discard_errors(arena, ctx, &errs, None, span);
         }
         if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize] && let Some(errs) = self.expr_err.get(&id)
-        { super::sigs::emit_e112(self.sm, self.diags, e, span, errs, mode & MODE_CAUGHT != 0); }
+        { super::sigs::emit_e112(self.sm, self.diags, e, span, errs, ctx, mode & MODE_CAUGHT != 0); }
         ty
     }
 

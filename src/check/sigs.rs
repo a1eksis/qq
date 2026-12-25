@@ -335,11 +335,14 @@ pub(super) fn emit_insert(sm: &SourceMap, diags: &mut DiagBag, code: &'static st
     } else { diags.error(code, span, msg); }
 }
 
-pub(super) fn emit_e112(sm: &SourceMap, diags: &mut DiagBag, expr: &Expr, span: Span, errs: &ErrSet, caught: bool) {
+pub(super) fn emit_e112(sm: &SourceMap, diags: &mut DiagBag, expr: &Expr, span: Span, errs: &ErrSet, ctx: &fx::FnCtx, caught: bool) {
     let tags: Vec<&str> = errs.iter().map(String::as_str).collect();
-    if caught {
+    let reason = if caught { "Adding '?' would bypass the outer handler" }
+        else if ctx.in_defer { "A 'defer' block cannot propagate errors" }
+        else { "" };
+    if !reason.is_empty() {
         let what = if tags.is_empty() { "error".into() } else { format!("error(s) '{}'", tags.join("|")) };
-        diags.error("E112", span, format!("unhandled {what}. Use 'catch' here. Adding '?' would bypass the outer handler"));
+        diags.error("E112", span, format!("unhandled {what}. Use 'catch' here. {reason}"));
         return;
     }
     let msg = if errs.is_empty() {

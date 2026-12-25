@@ -105,11 +105,7 @@ impl Checker<'_> {
             self.diags.error("E116", sig_span, format!("function '{name}' must return a value on all paths"));
         }
 
-        if !ens.is_empty() {
-            let final_ret = self.fns[fi].ret;
-            if final_ret != self.types.void { ctx.define("ret", final_ret); }
-            for &e in &ens { self.check_cond(arena, ctx, e, None, None); }
-        }
+        self.check_ens(arena, ctx, &ens, ret);
 
         (self.fn_bodies[bi].2, self.fn_bodies[bi].3, self.fn_bodies[bi].4) = (reqs, ens, body);
         self.mono_depth = prev_mono;
@@ -167,7 +163,7 @@ impl Checker<'_> {
             && let Some(errs) = self.expr_err.get(&id)
         {
             let (e, span) = arena.get_expr(id);
-            super::sigs::emit_e112(self.sm, self.diags, e, span, errs, false);
+            super::sigs::emit_e112(self.sm, self.diags, e, span, errs, ctx, false);
         }
         let msg = match bind {
             None if t != self.types.bool_ => format!("condition must have type 'bool', got '{}'", self.types.display(t)),
@@ -385,6 +381,7 @@ impl Checker<'_> {
     }
 
     fn check_return_val(&mut self, arena: &Arena, ctx: &mut FnCtx, val: Option<ExprId>, span: Span) {
+        if self.post_return(ctx, span, "'return' cannot exit an 'ens' postcondition. Use a boolean expression") { return; }
         ctx.value_return |= val.is_some();
         if ctx.in_defer && ctx.report { self.diags.error("E116", span, "'return' is not allowed inside a 'defer' block"); }
         let Some(fid) = ctx.fn_id else { return };
@@ -414,6 +411,21 @@ impl Checker<'_> {
         }
     }
 
+    fn check_ens(&mut self, arena: &Arena, ctx: &mut FnCtx, ens: &[ExprId], ret: TyId) {
+        if ens.is_empty() { return; }
+        if ret != self.types.void { ctx.define("ret", ret); }
+        ctx.in_ens = true;
+        for &e in ens { self.check_cond(arena, ctx, e, None, None); }
+        ctx.in_ens = false;
+    }
+
+    // Successful returns evaluate postconditions. Error exits skip them.
+    pub(super) fn post_return(&mut self, ctx: &FnCtx, span: Span, message: &str) -> bool {
+        if !ctx.in_ens || ctx.in_defer { return false; }
+        if ctx.report { self.diags.error("E116", span, message); }
+        true
+    }
+
     pub(super) fn check_extern_contracts(&mut self, arena: &mut Arena, ctx: &mut FnCtx, report: bool) {
         for ei in 0..self.externs.len() {
             if self.externs[ei].reqs.is_empty() && self.externs[ei].ens.is_empty() { continue; }
@@ -422,8 +434,7 @@ impl Checker<'_> {
             ctx.reset(None, mi, None, report);
             for (pn, pt) in &self.externs[ei].params { ctx.define(pn, *pt); }
             for &r in &reqs { self.check_cond(arena, ctx, r, None, None); }
-            if !ens.is_empty() && ret != self.types.void { ctx.define("ret", ret); }
-            for &e in &ens { self.check_cond(arena, ctx, e, None, None); }
+            self.check_ens(arena, ctx, &ens, ret);
             (self.externs[ei].reqs, self.externs[ei].ens) = (reqs, ens);
             self.flush_pending_mono(arena);
         }

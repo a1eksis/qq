@@ -19,16 +19,14 @@ struct Asm:
  fixups Vec<Fixup>
  no_retarget uint
  overflow bool
+ bt a64_trap.Debug
 
 asm_with_cap(wcap uint) Asm uses alloc:
  wc = if wcap < 4096: 4096 else: wcap
- fc = wc >> 3
- if fc < 512: fc = 512
- Asm{words=vec.with_cap<word>(wc) fixups=vec.with_cap<Fixup>(fc) no_retarget=0 overflow=false}
+ Asm{words=vec.with_cap<word>(wc) fixups=vec.with_cap<Fixup>(wc >> 3) no_retarget=0 overflow=false}
 
 Asm.close() uses alloc:
- words.close()
- fixups.close()
+ words.close(); fixups.close(); bt.sites.close(); bt.pending.close()
 
 Asm.emit(w uint) uses alloc:
  if words.len == words.cap: words.reserve(1)
@@ -43,6 +41,7 @@ Asm.reserve_pair() uint uses alloc:
  trust { n = words.len; words.ptr[n] = 0xd503201f; words.ptr[n + 1] = 0xd503201f; words.len = n + 2; n }
 Asm.add_fix(k, idx, a, b uint, tail bool) uses alloc:
  fixups.push(Fixup{kind=k idx=idx a=a b=b tail=tail})
+ if bt.active && !tail && k == FX_FN: a64_trap.note(&bt, &fixups, idx)
  no_retarget = words.len
 
 // --- Immediates & moves ---
@@ -331,7 +330,7 @@ Asm.b_cc(cc uint, imm int) uses alloc { chk19(imm); emit(encode_b_cond(cc, imm) 
 Asm.cbz(rt uint, imm int) uses alloc { chk19(imm); emit(encode_cbz(rt, imm) as uint) }
 Asm.cbnz(rt uint, imm int) uses alloc { chk19(imm); emit(encode_cbnz(rt, imm) as uint) }
 Asm.tbz(rt, bit uint, imm int) uses alloc { chk14(imm); emit(encode_tbz(rt, bit, imm, false) as uint) }
-Asm.blr(rn uint) uses alloc: emit(0xd63f0000 | (rn << 5))
+Asm.blr(rn uint) uses alloc { emit(0xd63f0000 | (rn << 5)); if bt.active: a64_trap.note(&bt, &fixups, words.len - 1) }
 Asm.br(rn uint) uses alloc: emit(0xd61f0000 | (rn << 5))
 Asm.ret() uses alloc: emit(0xd65f03c0)
 Asm.brk(imm16 uint) uses alloc: emit(0xd4200000 | ((imm16 & 0xffff) << 5))

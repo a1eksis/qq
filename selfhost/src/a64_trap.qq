@@ -1,0 +1,216 @@
+/// Linux AArch64 debug traps track call instructions and retain source frames for inline calls.
+import a64_asm.*; import a64_gen: AGen
+import a64_linux: svc
+import a64_rt: emit_ro_addr
+import linux_abi: SYS_WRITE, SYS_EXIT_GROUP
+import ast: NO
+
+SITE = 9
+INDEX = 1
+LO = 2
+HI = 3
+struct Location: fid, file, line, parent uint
+struct Check: where Location, kind, left, right uint
+
+pkg struct Debug:
+ active, bounds bool
+ here Location
+ sites Vec<Location>
+ pending Vec<Check>
+
+pkg begin(g *AGen, fid uint):
+ g.a.bt.active = true
+ if fid == NO: g.a.bt.here = Location{fid=NO}
+ else:
+  f = g.sm.fns[fid]
+  g.a.bt.here = Location{fid, f.file, f.line, 0}
+
+pkg enter(g *AGen, eid uint) Location:
+ prev = g.a.bt.here
+ ex = g.sm.ctx.exprs[eid]
+ g.a.bt.here.file = ex.file; g.a.bt.here.line = ex.line
+ prev
+
+pkg statement(g *AGen, st ast.Stmt):
+ g.a.bt.here.file = st.file; g.a.bt.here.line = st.line
+
+pkg inline_push(g *AGen, fid uint) uses alloc:
+ g.a.bt.sites.push(g.a.bt.here)
+ f = g.sm.fns[fid]
+ g.a.bt.here = Location{fid, f.file, f.line, g.a.bt.sites.len}
+
+pkg note(bt *Debug, fixes *Vec<Fixup>, pc uint, code uint = 0, detail uint = 0) uses alloc:
+ fixes.push(Fixup{SITE, pc, bt.sites.len, code * 4 + detail, false})
+ bt.sites.push(bt.here)
+
+pkg trap(g *AGen, code uint, detail uint = 0) uses alloc:
+ g.has_trap = true
+ i = g.a.reserve()
+ g.a.add_fix(FX_TRAP, i, 0, 0, false)
+ note(&g.a.bt, &g.a.fixups, i, code, detail)
+
+// Rollbacks of speculative code truncate trap_brs. Match its length before appending.
+pkg queue(g *AGen, kind, left, right uint) uses alloc:
+ g.a.bt.pending.truncate(g.trap_brs.len)
+ g.a.bt.pending.push(Check{g.a.bt.here, kind, left, right})
+
+// Operands 0..31 denote registers. Larger values encode a 12-bit immediate plus 32.
+_operand(a *Asm, v uint) uint uses alloc:
+ if v < 32: return v
+ a.movz(LR, v - 32, 0); LR
+
+pkg flush(g *AGen) uses alloc mem:
+ prev = g.a.bt.here
+ for i..g.trap_brs.len:
+  w = g.trap_brs[i]
+  a64_opt.patch_br_to(&g.a, a64_opt.BrFix{idx=w >> 16 cc=(w >> 5) & 31 reg=w & 31}, g.a.pos())
+  q = g.a.bt.pending[i]
+  if q.kind != 0:
+   g.a.bt.bounds = true
+   left = _operand(&g.a, q.left); right = _operand(&g.a, q.right)
+   g.a.stp_pre(left, right, SP, -16); g.a.ldp_post(6, 7, SP, 16)
+  g.a.bt.here = q.where
+  trap(g, (w >> 10) & 63, q.kind)
+ g.a.bt.here = prev
+ g.trap_brs.clear(); g.a.bt.pending.clear()
+
+pkg finish(g *AGen, start, fid uint) uses alloc mem:
+ flush(g)
+ // An argument area beyond X0..X7 separates this frame from the caller.
+ stride = pool.align_u(g.tmax, 16)
+ if fid != NO:
+  f = g.sm.fns[fid]
+  slots = f.par_n + (if f.recv != NO: 1 else: 0) + (if a64_gen.fn_has_sret(g.sm, f.ret, f.fallible): 1 else: 0)
+  if slots > 8: stride += pool.align_u((slots - 8) * 8, 16)
+ for i in start..g.a.fixups.len:
+  if g.a.fixups[i].kind == SITE: g.a.fixups[i].b |= stride << 8
+ g.a.bt.active = false
+
+_align(ro *Buf) uses alloc:
+ while (ro.len & 3) != 0: ro.push_byte(0)
+
+_text(ro *Buf, text str) uses alloc:
+ put32(ro, text.len); ro.push(text); _align(ro)
+
+_header(ro *Buf, key uint) uint uses alloc:
+ off = ro.len; code = key >> 2; kind = key & 3
+ tail = if kind == INDEX: "  index " elif kind == LO: "  lo " elif kind == HI: "  hi " else: ""
+ _text(ro, f"qq trap 0x{code:02x} ({diff_trace.trap_name(code)})\n{tail}")
+ off
+
+_frames(g *AGen, id uint, b *Buf) uint uses alloc:
+ off = g.ro.len
+ i = id
+ while true:
+  loc = g.a.bt.sites[i]
+  b.clear(); b.push("  in ")
+  if loc.fid == NO: b.push("<init>")
+  else: diff_trace.push_fn_name(g.sm, loc.fid, b)
+  b.push(" (")
+  if loc.file < g.sm.ctx.files.len:
+   if loc.file < g.sm.ctx.mods.len && g.sm.ctx.mods[loc.file].is_std: b.push("std/")
+   b.push(c_hdr.path_base(g.sm.ctx.files[loc.file].path))
+  else: b.push("<unknown>")
+  for j..b.len:
+   if b[j] < 32 || b[j] == 127: b[j] = '?'
+  b.push_byte(':'); b.push_u64(loc.line); b.push(")\n")
+  _text(&g.ro, b.as_str())
+  if loc.parent == 0: break
+  i = loc.parent - 1
+ put32(&g.ro, 0); off
+
+_writer(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.movz(0, 2, 0); svc(a, SYS_WRITE)
+ a.adds_imm(31, 0, 4); a.b_cc(CC_EQ, (p as int) - (a.pos() as int))
+ a.cmp_imm(0, 0); stop = a.reserve()
+ a.add(1, 1, 0); a.sub(2, 2, 0); a.cbnz(2, (p as int) - (a.pos() as int))
+ a.patch_cc_here(stop, CC_LE); a.ret(); p
+
+// Binary search a table of four-word records by the byte offset of the call.
+_lookup(a *Asm, n uint) uint uses alloc:
+ p = a.pos(); a.movz(9, 0, 0); a.mov_imm64(10, n)
+ lp = a.pos(); a.cmp(9, 10); miss = a.reserve()
+ a.add(11, 9, 10); a.lsr_imm(11, 11, 1)
+ a.add_lsl(12, 21, 11, 4); a.ldr_uoff(13, 12, 4, 0)
+ a.cmp(0, 13); hit = a.reserve(); left = a.reserve()
+ a.add_imm(9, 11, 1); a.b((lp as int) - (a.pos() as int))
+ a.patch_cc_here(left, CC_LO); a.mov_reg(10, 11); a.b((lp as int) - (a.pos() as int))
+ a.patch_cc_here(hit, CC_EQ); a.mov_reg(0, 12); a.ret()
+ a.patch_cc_here(miss, CC_HS); a.movz(0, 0, 0); a.ret()
+ p
+
+_literal(a *Asm, ro *Buf, text str, wr uint) uses alloc:
+ emit_ro_addr(a, 1, ro.len); ro.push(text)
+ a.movz(2, text.len, 0); a.bl_pos(wr)
+
+_number(a *Asm, reg, fmt, wr uint) uses alloc:
+ a.mov_reg(0, reg); a.add_imm(1, SP, 32); a.bl_pos(fmt)
+ a.mov_reg(2, 1); a.mov_reg(1, 0); a.bl_pos(wr)
+
+_bounds(a *Asm, ro *Buf, fmt, wr uint) uses alloc:
+ a.ldr_uoff(9, 23, 4, 12); a.and_imm(28, 9, 1, 0, 1)
+ skip = a.reserve()
+ _number(a, 25, fmt, wr)
+ a.cmp_imm(28, INDEX); slice = a.reserve()
+ _literal(a, ro, " >= len ", wr); done = a.reserve()
+ a.patch_cc_here(slice, CC_NE); a.cmp_imm(28, LO); hi = a.reserve()
+ _literal(a, ro, " > hi ", wr); end = a.reserve()
+ a.patch_cc_here(hi, CC_NE); _literal(a, ro, " > len ", wr)
+ a.patch_b_here(done); a.patch_b_here(end)
+ _number(a, 26, fmt, wr); _literal(a, ro, "\n", wr)
+ a.patch_cbz_here(skip, 28)
+
+_handler(a *Asm, ro *Buf, table, fmt, wr, lookup uint) uint uses alloc:
+ // X19 walks checked frame pointers. X20 and X21 hold read-only bases.
+ // X22 adjusts a saved return address to its call, X23 holds the record.
+ p = a.pos(); a.mov_sp(19, SP); a.sub_imm(SP, SP, 32)
+ if a.bt.bounds { a.mov_reg(25, 6); a.mov_reg(26, 7) }
+ emit_ro_addr(a, 20, 0); emit_ro_addr(a, 21, table)
+ a.mov_imm64(22, elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_A64, 0, 0, 0).text_va + 4)
+ a.sub(0, LR, 22); a.bl_pos(lookup)
+ missing = a.reserve(); a.mov_reg(23, 0)
+ a.ldr_uoff(9, 23, 4, 4); a.add(1, 20, 9)
+ a.ldr_uoff(2, 1, 4, 0); a.add_imm(1, 1, 4); a.bl_pos(wr)
+ if a.bt.bounds: _bounds(a, ro, fmt, wr)
+ a.movz(24, interp_rt.BT_MAX, 0)
+ frame = a.pos(); a.ldr_uoff(9, 23, 4, 8); a.add(27, 20, 9)
+ part = a.pos(); a.ldr_uoff(2, 27, 4, 0); next = a.reserve(); limit = a.reserve()
+ a.sub_imm(24, 24, 1); a.add_imm(1, 27, 4)
+ a.add_imm(9, 2, 3); a.lsr_imm(9, 9, 2); a.add_lsl(27, 1, 9, 2)
+ a.bl_pos(wr); a.b((part as int) - (a.pos() as int))
+ a.patch_cbz_here(next, 2)
+ // The entry point and cloned worker trampoline have no call-site record.
+ // Validate both the return PC and the exact frame stride before following X29.
+ a.cmp(19, FP); invalid = a.reserve()
+ a.ldr_uoff(0, 19, 8, 8); a.sub(0, 0, 22); a.bl_pos(lookup)
+ root = a.reserve()
+ a.ldr_uoff(9, 23, 4, 12); a.lsr_imm(9, 9, 4)
+ a.ldr_uoff(FP, 19, 8, 0); a.add_lsl(19, 19, 9, 4)
+ a.cmp(19, FP); a.mov_reg(23, 0)
+ a.b_cc(CC_EQ, (frame as int) - (a.pos() as int))
+ a.patch_cc_here(invalid, CC_NE); a.patch_cbz_here(limit, 24)
+ _literal(a, ro, "  ... (stack truncated)\n", wr)
+ a.patch_cbz_here(root, 0); a.patch_cbz_here(missing, 0)
+ a.movz(0, 1, 0); svc(a, SYS_EXIT_GROUP); a.brk(0)
+ p
+
+pkg emit_runtime(g *AGen, fmt uint) uint uses alloc:
+ use b = str.buf_new()
+ use records = str.buf_new()
+ headers uint[256]
+ _align(&g.ro); last = 0
+ for i..g.a.fixups.len:
+  fx = g.a.fixups[i]
+  if fx.kind != SITE: continue
+  pc = fx.idx * 4
+  if pc <= last || pc > 0xffffffff: g.a.overflow = true
+  last = pc
+  key = fx.b & 255
+  if key != 0 && headers[key] == 0: headers[key] = _header(&g.ro, key)
+  put32(&records, pc); put32(&records, headers[key])
+  put32(&records, _frames(g, fx.a, &b))
+  put32(&records, (fx.b >> 8) | (key & 3))
+ table = g.ro.len; g.ro.push(records.as_str())
+ wr = _writer(&g.a); lookup = _lookup(&g.a, records.len / 16)
+ _handler(&g.a, &g.ro, table, fmt, wr, lookup)

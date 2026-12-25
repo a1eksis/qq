@@ -7,6 +7,12 @@ is_addr(g *AGen, eid uint) bool uses mem:
  !(ei.rk == RK_CONST_STR || (ei.rk == RK_CAPTURE && ei.r2 != 0) || (ei.rk == RK_LOCAL && is_sp_param(g, ei.r1))) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !ex.flag) || k == EK_DEREF)
 
 emit_addr(g *AGen, eid uint) uses alloc mem:
+ if !g.a.bt.active { _addr(g, eid); return }
+ prev = a64_trap.enter(g, eid)
+ _addr(g, eid)
+ g.a.bt.here = prev
+
+_addr(g *AGen, eid uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
  if ex.kind == EK_CAST && drop_temp.peel_addr_cast(g.sm, eid, ex.b) { emit_addr(g, ex.b); return }
  if ei.rk == RK_LOCAL { if is_ptr_param(g, ei.r1) { ld_loc(g, 0, g.sp_ptr[ei.r1], T_U64) } else { fp_addr(g, 0, g.loc_off[ei.r1]) }; return }
@@ -110,7 +116,11 @@ _load_lval(g *AGen, eid, ty, dst uint):
 emit_val(g *AGen, eid, dst uint) uses alloc mem:
  act = drop_plan.temp_action(g.sm, eid)
  d = if (act & drop_plan.TEMP_INDEX) != 0: alloc_tmp_ty(g, g.sm.einfo[eid].ty) else: dst
- _emit_val(g, eid, d)
+ if g.a.bt.active:
+  prev = a64_trap.enter(g, eid)
+  _emit_val(g, eid, d)
+  g.a.bt.here = prev
+ else: _emit_val(g, eid, d)
  if g.sm.einfo[eid].array_slot == bk_util.ARRAY_FRAME: pin_tmp(g)
  if act != drop_plan.TEMP_NO_SKIP: drop_temp.a64_push_pending(g, eid, d, act)
 _emit_val(g *AGen, eid, dst uint) uses alloc mem:

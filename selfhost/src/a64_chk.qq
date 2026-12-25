@@ -18,12 +18,14 @@ idx_needs_chk(g *AGen, eid uint, ex Expr) bool uses mem:
  !(bty.kind == tys.K_ARRAY && ex.b < g.sm.einfo.len && g.sm.einfo[ex.b].ty < g.sm.tys.len && bk_util.idx_const_ok(g.sm, ex.b, bty.b))
 
 /// Queues a cold branch at word `wi` (`cc < 16`: `b.cc`, `16`: `cbz`, `17`: `cbnz`) to a shared per-fn trap stub.
-push_trap_br(g *AGen, wi, code, cc, reg uint) uses alloc:
+push_trap_br(g *AGen, wi, code, cc, reg uint, detail uint = 0, left uint = 0, right uint = 0) uses alloc:
+ if g.a.bt.active: a64_trap.queue(g, detail, left, right)
  g.trap_brs.push((wi << 16) | ((code & 63) << 10) | ((cc & 31) << 5) | (reg & 31))
 
 /// Emits shared per-function cold trap stubs (1 per distinct trap code) and patches all queued `trap_brs`.
 flush_trap_stubs(g *AGen) uses alloc mem:
  if g.trap_brs.len == 0: return
+ if g.a.bt.active { a64_trap.flush(g); return }
  done = 0
  for i..g.trap_brs.len:
   code = (g.trap_brs[i] >> 10) & 63
@@ -40,18 +42,25 @@ flush_trap_stubs(g *AGen) uses alloc mem:
 
 /// Emits a fused condition test branching NOT-TAKEN to a shared cold trap stub when `cond` is false.
 emit_assert_one(g *AGen, cond, code uint) uses alloc mem:
+ prev = g.a.bt.here
+ if g.a.bt.active && code != 1: _= a64_trap.enter(g, cond)
  b0 = g.brs.len; a64_opt2.emit_br_list(g, cond, false)
  for i in b0..g.brs.len { w = g.brs[i]; push_trap_br(g, w >> 10, code, (w >> 5) & 31, w & 31) }
  g.brs.len = b0
+ if g.a.bt.active: g.a.bt.here = prev
 
 /// Emits a reserved branch word and queues it to jump to the shared per-fn cold trap stub for `code`.
 emit_trap_br(g *AGen, code, cc, reg uint) uses alloc { wi = g.a.reserve(); push_trap_br(g, wi, code, cc, reg) }
-emit_bounds_reg(g *AGen, ir, lr uint) uses alloc { g.a.cmp(ir, lr); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HS, 0) }
+_check(g *AGen, cc, kind, left, right uint) uses alloc:
+ wi = g.a.reserve()
+ push_trap_br(g, wi, TRAP_BOUNDS, cc, 0, kind, left, right)
+
+emit_bounds_reg(g *AGen, ir, lr uint) uses alloc { g.a.cmp(ir, lr); _check(g, a64_asm.CC_HS, a64_trap.INDEX, ir, lr) }
 
 emit_bounds_imm(g *AGen, ir, len uint) uses alloc:
  if len <= 0xfff: g.a.cmp_imm(ir, len)
  else { g.a.mov_imm64(16, len); g.a.cmp(ir, 16) }
- emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HS, 0)
+ _check(g, a64_asm.CC_HS, a64_trap.INDEX, ir, if len <= 0xfff: 32 + len else: 16)
 
 _emit_seq_hdr(g *AGen, ex_a, br, lr uint, chk bool) uses alloc mem:
  sm = g.sm; ea = sm.ctx.exprs[ex_a]; aei = sm.einfo[ex_a]; bt = aei.ty; bty = sm.tys[bt]
@@ -111,7 +120,7 @@ _emit_idx_base(g *AGen, ex_a, br, lr uint, is_raw_ptr, is_arr, chk, bp_keep bool
  else: _emit_seq_hdr(g, ex_a, br, lr, chk)
 
 _emit_idx_chk_imm(g *AGen, lr, c, alen uint, is_arr, is_raw_ptr bool) uses alloc:
- if !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LS, 0) }
+ if !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); _check(g, a64_asm.CC_LS, a64_trap.INDEX, 32 + c, lr) }
  elif is_arr { g.a.movz(0, c, 0); emit_bounds_imm(g, 0, alen) }
 
 /// Emit the element address in X0. Optional indexing returns the pending out-of-bounds
@@ -279,11 +288,13 @@ _emit(g *AGen, v _View, esz ?uint, addr uint) (uint,uint) uses alloc mem:
 
 /// Return the registers for a local subview. With no element size, emit only the checks.
 pkg local_slice_pair(g *AGen, eid uint, ex Expr, esz ?uint) ?(uint,uint) uses alloc mem:
+ if g.a.bt.active && ex.kind == EK_SLICE: return none
  plan = _plan(g, eid, ex, g.esp) else return none
  _emit(g, plan, esz, 14)
 
 // Evaluate both views in source order. X9 and X10 become the vector cursors.
 pkg windows(g *AGen, eid, elem, axis uint) ?uint uses alloc mem:
+ if g.a.bt.active: return none
  sm = g.sm; call = sm.ctx.exprs[eid]; ci = sm.einfo[eid]
  a = sm.ctx.cargs[call.d].val; b = sm.ctx.cargs[call.d+1].val
  x = sm.ctx.exprs[a]; y = sm.ctx.exprs[b]
@@ -329,8 +340,8 @@ emit_slice(g *AGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
   if ex.c == NO: ld64_fp(g, 0, ls) else: emit_coerce(g, ex.c, tys.T_U64, 0)
   if ss != 0: ld64_fp(g, 1, ss)
   if !g.unchecked && !is_elid(g, eid) && (bk_util.is_seq_kind(bty.kind) || is_vb):
-   if ex.b != NO { g.a.cmp(1, 0); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
-   if ex.c != NO { ld64_fp(g, 14, ls); g.a.cmp(0, 14); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
+   if ex.b != NO { g.a.cmp(1, 0); _check(g, a64_asm.CC_HI, a64_trap.LO, 1, 0) }
+   if ex.c != NO { ld64_fp(g, 14, ls); g.a.cmp(0, 14); _check(g, a64_asm.CC_HI, a64_trap.HI, 0, 14) }
   ld64_fp(g, 17, ps)
   if ex.b == NO: g.a.mov_reg(15, 0) else { g.a.sub(15, 0, 1); emit_scale_add(&g.a, 17, 17, 1, 14, esz) }
  store_slice(g, d, dst, 17, 15)

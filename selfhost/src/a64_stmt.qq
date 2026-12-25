@@ -35,6 +35,7 @@ emit_fn_tail(g *AGen, fid, bs0, bn0 uint) uses alloc mem:
    lsid = g.sm.ctx.ids[bs + bn - 1]; lst = g.sm.ctx.stmts[lsid]
    if !(lst.kind in SK_TRUST,SK_EXPR,SK_IF,SK_MATCH) { _emit_stmts(g, bs, bn); emit_default_ret(g); return }
    _emit_stmts(g, bs, bn - 1, 1)
+   if g.a.bt.active: a64_trap.statement(g, lst)
    if lst.kind == SK_TRUST && lst.b > 0 { bs = lst.a; bn = lst.b; continue }
    if lst.kind == SK_EXPR || lst.kind == SK_IF || lst.kind == SK_MATCH || lst.kind == SK_TRUST:
     if lst.kind == SK_EXPR && _emit_fast_ret(g, lst.a): return
@@ -110,7 +111,7 @@ _emit_stmts(g *AGen, s, n uint, tail_ex uint = 0, allow_uf bool = true):
  i = 0; no_dr = g.cur_fn == NO || !drop_plan.fn_has_drops(g.sm, g.cur_fn)
  while i < n && !g.bail_fp:
   if g.crc_stubs.len >= 2 { a64_crc.maybe_flush_crc(g) }; id0 = g.sm.ctx.ids[s + i]; adv = 0; k0 = g.sm.ctx.stmts[id0].kind
-  if i + 1 < n:
+  if !g.a.bt.active && i + 1 < n:
    if k0 == SK_EXPR && g.clean.len == 0 && g.cur_fn != NO && g.sm.fns[g.cur_fn].ret == tys.T_VOID:
     st1 = g.sm.ctx.stmts[g.sm.ctx.ids[s + i + 1]]
     if st1.kind == SK_RETURN && st1.a == NO && !drop_plan.has_temp(g.sm, g.sm.ctx.stmts[id0].a) && a64_tco.try_emit_sib_tail(g, g.sm.ctx.stmts[id0].a) { i += 2; continue }
@@ -131,6 +132,7 @@ emit_block_val(g *AGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
  base = if bbase != NO: bbase else: g.clean.len; sk = NO
  if n > 0:
   _emit_stmts(g, s, n - 1, 1); lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
+  if g.a.bt.active: a64_trap.statement(g, lst)
   if rty != tys.T_VOID && rslot != 0:
    if lst.kind == SK_EXPR { sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, lst.a); m = g.tcur; _emit_store_to(g, lst.a, rty, rslot); reset_tmp(g, m) }
    elif lst.kind == SK_IF: emit_if_val(g, lst.a, rslot, rty)
@@ -147,7 +149,7 @@ _emit_truthy(g *AGen, ct uint) { if g.sm.is_opt(ct) { g.a.add_sub_const(14, 0, g
 _emit_store_to(g *AGen, eid, rty, slot uint) { if slot == NO { emit_coerce(g, eid, rty, 0); return }; emit_coerce(g, eid, rty, if is_scalar(g.sm, rty): 0 else: slot); if is_scalar(g.sm, rty) { st_fp_scalar(g, 0, slot, rty) } }
 
 _emit_fast_ret(g *AGen, eid uint) bool:
- if a64_peep.try_ret_opt(g, eid) || a64_opt4.try_ret_agg(g, eid) || a64_opt5.try_ret_opt_local(g, eid): return true
+ if !g.a.bt.active && (a64_peep.try_ret_opt(g, eid) || a64_opt4.try_ret_agg(g, eid) || a64_opt5.try_ret_opt_local(g, eid)): return true
  f = g.sm.fns[g.cur_fn]
  if !(is_scalar(g.sm, f.ret) && !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked) && g.clean.len == 0): return false
  if (g.tco_pos != NO || g.sm.ctx.exprs[eid].kind == EK_CALL || g.sm.ctx.exprs[eid].kind == EK_TRY) && a64_tco.try_emit_tco(g, eid): return true
@@ -198,6 +200,7 @@ _init_scalar(g *AGen, si tys.StmtInfo, eid uint):
 
 emit_stmt(g *AGen, sid uint) uses alloc mem:
  m = g.tcur; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
+ if g.a.bt.active: a64_trap.statement(g, st)
  if k == SK_EXPR { if !a64_move.try_emit(g, st.a): emit_val(g, st.a, 0) }
  elif k == SK_DECL:
   lo = g.loc_off[si.var_id]
@@ -287,7 +290,7 @@ _emit_assign(g *AGen, sid uint, st Stmt, si tys.StmtInfo):
   if a64_opt.try_pinned_ao(g, pr, st.b, st.c, tt): return
   emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mov_reg(1, 0); g.a.mov_reg(0, pr)
   bop = ao_to_bo(st.b); if bop == 0 { bop = BO_ADD }; emit_bin_op(g, bop, tt); st_loc(g, 0, lid, tt); return
- if _no_rhs_acts(g.sm, g.cur_fn, st.c) && (a64_opt3.try_self_assign(g, st, tt) || a64_opt.try_assign_opt(g, st, tt) || a64_peep.try_spill_assign(g, st, tt) || a64_opt4.try_field_assign(g, st, tt) || a64_opt4.try_fast_agg_assign(g, st, tt) || a64_opt13.try_direct_copy(g, st, tt)): return
+ if !g.a.bt.active && _no_rhs_acts(g.sm, g.cur_fn, st.c) && (a64_opt3.try_self_assign(g, st, tt) || a64_opt.try_assign_opt(g, st, tt) || a64_peep.try_spill_assign(g, st, tt) || a64_opt4.try_field_assign(g, st, tt) || a64_opt4.try_fast_agg_assign(g, st, tt) || a64_opt13.try_direct_copy(g, st, tt)): return
  p0 = g.a.pos(); emit_addr(g, st.a)
  if is_scalar(g.sm, tt):
   if st.b == AO_SET:

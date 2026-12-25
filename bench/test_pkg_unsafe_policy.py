@@ -114,6 +114,35 @@ def independent(p):
         assert 'calc = ["mem", "extern"]' in error["msg"], error
 
 
+def mmio(p):
+    p.package("leaf", "pulse() uses mmio: asm_u32(0xd503201f)\n")
+    p.package("calc", "import leaf\nrun() uses mmio: leaf.pulse()\n", '[deps]\nleaf="1.0.0"\n')
+    (p.src / "main.qq").write_text("import calc\nmain() uses mmio: calc.run()\n")
+    base = 'name="client"\n[deps]\ncalc="1.0.0"\n'
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["all"]\nleaf=["all"]\n')
+    p.run("sync")
+    p.doc.write_text(base)
+    deny = ("mmio", "allow-unsafe")
+    p.run("sync", fail=deny)
+    p.run("pkg-verify", fail=deny)
+    p.both(*deny)
+    p.doc.write_text(base + '[allow-unsafe]\nleaf=["mmio"]\n')
+    p.both("calc", *deny)
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["mem"]\nleaf=["mem"]\n')
+    p.both(*deny)
+    for tool in p.qq, p.seed:
+        error = p.run("check", tool=tool, fail=deny)["errors"][0]["msg"]
+        assert 'calc = ["mem", "mmio"]' in error, error
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["mmio"]\n')
+    p.both("leaf", *deny)
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["mmio"]\nleaf=["mmio"]\n')
+    p.run("sync")
+    p.run("pkg-verify")
+    p.both()
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["all"]\nleaf=["all"]\n')
+    p.both()
+
+
 def snapshots(p):
     dep = p.package("calc", 'value() uint: "trust { extern }".len\n')
     extra = dep / "src/extra.qq"
@@ -440,7 +469,7 @@ def main():
     ap.add_argument("--qq", type=Path, default=ROOT/"bin/qq")
     ap.add_argument("--qqc", type=Path, default=ROOT/"target/release/qqc")
     args = ap.parse_args()
-    for group in policy, member_policy, independent, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
+    for group in policy, member_policy, independent, mmio, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
         with tempfile.TemporaryDirectory() as d:
             group(Project(Path(d), args.qq.resolve(), args.qqc.resolve()))
         print(group.__name__, "PASS")

@@ -1,15 +1,16 @@
-/// Default-deny external-dependency policy for `trust`, `mem`, and `extern`.
+/// Default-deny external-dependency policy for `trust`, `mem`, `extern`, and `mmio`.
 ///
 /// External packages loaded via `[deps]` / `qq.lock` cannot use `trust`, `trust arena`,
-/// `uses mem` (or raw-memory operations), or `extern` FFI unless explicitly allowlisted
-/// under `[allow-unsafe]` in the root project's `qq.toml`.
+/// `uses mem` (or raw-memory operations), `uses mmio` / `asm_u32`, or `extern` FFI
+/// unless explicitly allowlisted under `[allow-unsafe]` in the root project's `qq.toml`.
 
 import ast.*; import pkg_manifest.*; import pool.*; import tys.*
 
 CAP_TRUST = 1
 CAP_MEM = 2
 CAP_EXTERN = 4
-CAP_ALL = 7
+CAP_MMIO = 8
+CAP_ALL = 15
 
 struct AllowRule:
  name str
@@ -38,12 +39,13 @@ pkg Policy.track(sp *Pool,deps const *Vec<Dep>,start uint,file str="qq.toml",mem
 
 // Remember the first project missing each grant, so a suggested edit
 // points at the right manifest and keeps that project's other permissions.
-struct _Permit: caps,seen,trust_at,mem_at,extern_at uint
+struct _Permit: caps,seen,trust_at,mem_at,extern_at,mmio_at uint
 _Permit.include(project,allow uint):
  missing=(if seen==0: CAP_ALL else: caps)&(~allow)
  if (missing&CAP_TRUST)!=0: trust_at=project
  if (missing&CAP_MEM)!=0: mem_at=project
  if (missing&CAP_EXTERN)!=0: extern_at=project
+ if (missing&CAP_MMIO)!=0: mmio_at=project
  caps=if seen==0: allow else: caps&allow
  seen=project
 
@@ -77,6 +79,7 @@ cap_bit(name str) uint:
  if name == "trust": CAP_TRUST
  elif name == "mem": CAP_MEM
  elif name == "extern": CAP_EXTERN
+ elif name == "mmio": CAP_MMIO
  elif name == "all": CAP_ALL
  else: 0
 
@@ -84,6 +87,7 @@ cap_name(bit uint) str:
  if bit == CAP_TRUST: "trust"
  elif bit == CAP_MEM: "mem"
  elif bit == CAP_EXTERN: "extern"
+ elif bit == CAP_MMIO: "mmio"
  else: "unknown"
 
 // std/toml has already checked duplicate keys and table boundaries.
@@ -173,20 +177,28 @@ struct _Sdk: sp Pool, names map.StrMap, members Vec<map.StrMap>, root str, resol
 _new_sdk() _Sdk: _Sdk{sp=pool_new() names=map.str_new() members=vec.new<map.StrMap>()}
 _Sdk.close() uses alloc { members.close(); names.close(); sp.close() }
 
-_ABSENT=0; _SHADOW=1; _USES_MEM=2
+_ABSENT=0; _SHADOW=0x10000
+
+_effects(ctx const *Ctx,s,n uint) uint:
+ mask=0
+ for i..n:
+  effect=ctx.strs[s+i]
+  if effect=="mem": mask|=EFF_MEM
+  elif effect=="mmio": mask|=EFF_MMIO
+ mask
 
 _record(sdk *_Sdk,ctx const *Ctx,md Mod) uint uses alloc:
  tab=map.str_new()
  for i..md.decl_n:
   d=ctx.decls[md.decl_s+i]
-  raw=false
+  raw=0
   if d.kind==DK_FN:
    f=ctx.fndecls[d.a]
    if f.recv.len>0: continue
-   raw=_mem(ctx,f.eff_s,f.eff_n)
-  elif d.kind==DK_EXTERN: raw=true
+   raw=_effects(ctx,f.eff_s,f.eff_n)
+  elif d.kind==DK_EXTERN: raw=EFF_MEM|_effects(ctx,d.c,d.d)
   else: continue
-  tab.set(sdk.sp.dup(d.name),if raw: _USES_MEM else: _SHADOW)
+  tab.set(sdk.sp.dup(d.name),if raw!=0: raw else: _SHADOW)
  idx=sdk.members.len
  sdk.members.push(tab)
  idx
@@ -224,21 +236,22 @@ _matches(ctx const *Ctx,im Import,owner,nm str) bool:
  for j..im.item_n: if ctx.imp_items[im.item_s+j].name==nm: return true
  false
 
-_call_mem(sdk *_Sdk,ctx const *Ctx,md Mod,ce Expr,externs const *map.StrMap) bool uses alloc mem io:
+_call_effect(sdk *_Sdk,ctx const *Ctx,md Mod,ce Expr,externs const *map.StrMap,effect uint) bool uses alloc mem io:
  owner=""; nm=ce.s
  if ce.kind==EK_FIELD:
   base=ctx.exprs[ce.a]
   if base.kind!=EK_IDENT: return false
   owner=base.s
  elif ce.kind!=EK_IDENT: return false
- if owner.len==0 && externs.has(nm): return true
- mem_call=owner.len==0 && (pkg_audit.builtin_effects(builtin_id(nm)) & EFF_MEM)!=0
+ if owner.len==0:
+  if ext=externs.get(nm): return (ext&effect)!=0
+ mem_call=owner.len==0 && (pkg_audit.builtin_effects(builtin_id(nm)) & effect)!=0
  for i..md.imp_n:
   im=ctx.imports[md.imp_s+i]
   if !_matches(ctx,im,owner,nm): continue
   kind=_member(sdk,ctx,im,nm)
   if kind==_SHADOW || (kind==_ABSENT && (owner.len>0 || im.kind!=IK_ALL)): return false
-  if kind==_USES_MEM: mem_call=true
+  if (kind&effect)!=0: mem_call=true
  mem_call
 
 // Before checking, each parser arena is contiguous in file order. Inspect
@@ -267,19 +280,23 @@ _mem(ctx const *Ctx,s,n uint) bool:
 _scan(sdk *_Sdk,ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc mem io:
  externs=map.str_new()
  need_mem=(allow & CAP_MEM)==0
+ need_mmio=(allow & CAP_MMIO)==0
  for i..md.decl_n:
   d=ctx.decls[md.decl_s+i]
   if d.kind==DK_EXTERN:
-   if need_mem: externs.set(d.name,1)
+   externs.set(d.name,(if need_mem: EFF_MEM else: 0)|_effects(ctx,d.c,d.d))
    if (allow & CAP_EXTERN)==0: return Finding{cap=CAP_EXTERN =file line=d.line col=d.col sym=d.name}
    if need_mem && _mem(ctx,d.c,d.d): return Finding{cap=CAP_MEM =file line=d.line col=d.col sym=d.name}
-  elif need_mem && d.kind==DK_FN:
+   if need_mmio && (_effects(ctx,d.c,d.d)&EFF_MMIO)!=0: return Finding{cap=CAP_MMIO =file line=d.line col=d.col sym=d.name}
+  elif d.kind==DK_FN:
    f=ctx.fndecls[d.a]
-   if _mem(ctx,f.eff_s,f.eff_n): return Finding{cap=CAP_MEM =file line=f.line col=f.col sym=f.name recv=f.recv}
-  elif need_mem && d.kind==DK_IFACE:
+   if need_mem && _mem(ctx,f.eff_s,f.eff_n): return Finding{cap=CAP_MEM =file line=f.line col=f.col sym=f.name recv=f.recv}
+   if need_mmio && (_effects(ctx,f.eff_s,f.eff_n)&EFF_MMIO)!=0: return Finding{cap=CAP_MMIO =file line=f.line col=f.col sym=f.name recv=f.recv}
+  elif d.kind==DK_IFACE:
    for j..d.b:
     it=ctx.imethods[d.a+j]
-    if _mem(ctx,it.eff_s,it.eff_n): return Finding{cap=CAP_MEM =file line=it.line col=it.col sym=it.name recv=d.name}
+    if need_mem && _mem(ctx,it.eff_s,it.eff_n): return Finding{cap=CAP_MEM =file line=it.line col=it.col sym=it.name recv=d.name}
+    if need_mmio && (_effects(ctx,it.eff_s,it.eff_n)&EFF_MMIO)!=0: return Finding{cap=CAP_MMIO =file line=it.line col=it.col sym=it.name recv=d.name}
  if (allow & CAP_TRUST)==0:
   for i in _start(&ctx.stmts,md.file)..ctx.stmts.len:
    st=ctx.stmts[i]
@@ -291,15 +308,18 @@ _scan(sdk *_Sdk,ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc me
  for i in first..end:
   ex=ctx.exprs[i]
   if ex.kind==EK_TRUST && (allow & CAP_TRUST)==0: return _owner(ctx,md,CAP_TRUST,file,ex.line,ex.col)
-  if !need_mem: continue
-  if ex.kind==EK_DEREF: return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
+  if !need_mem && !need_mmio: continue
+  if need_mem && ex.kind==EK_DEREF: return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
   if !(ex.kind in EK_INDEX,EK_SLICE,EK_CALL): continue
   if sites.len==0: sites=peer_refs.bindings(ctx,md,first,end-first)
   b=sites[i-first]
   if ex.kind==EK_CALL:
-   if b!=peer_refs.FREE || !_call_mem(sdk,ctx,md,ctx.exprs[ex.a],&externs): continue
-  elif b!=peer_refs.RAW_PTR: continue
-  return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
+   if b!=peer_refs.FREE: continue
+   ce=ctx.exprs[ex.a]
+   if need_mem && _call_effect(sdk,ctx,md,ce,&externs,EFF_MEM): return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
+   if need_mmio && _call_effect(sdk,ctx,md,ce,&externs,EFF_MMIO): return _owner(ctx,md,CAP_MMIO,file,ex.line,ex.col)
+  elif need_mem && b==peer_refs.RAW_PTR:
+   return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
  Finding{}
 
 _fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding, file str="qq.toml") str uses alloc:
@@ -311,7 +331,7 @@ _fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding, file str="qq.toml"
  if f.file.len > 0 { sb.push(" ("); sb.push(f.file); sb.push_byte(':'); sb.push_u64(f.line); sb.push_byte(')') }
  sb.push(". Add under [allow-unsafe] in "); sb.push(file); sb.push(": "); sb.push(pkg_name); sb.push(" = [")
  first=true
- for bit in [CAP_TRUST,CAP_MEM,CAP_EXTERN]:
+ for bit in [CAP_TRUST,CAP_MEM,CAP_EXTERN,CAP_MMIO]:
   if ((allow|f.cap)&bit)==0: continue
   if !first: sb.push(", ")
   json.push_str(&sb,cap_name(bit))
@@ -334,7 +354,7 @@ _check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, policy const *Pol
  if ctx.errs>0 { *err=join2(sp,"parse_err:",path_base(fp)); return false }
  hit=_scan(sdk,&ctx,ctx.mods[mid],_rel_in_pkg(pkg_dir,fp),allow)
  if hit.cap==0: return true
- at=if hit.cap==CAP_TRUST: permit.trust_at elif hit.cap==CAP_MEM: permit.mem_at else: permit.extern_at
+ at=if hit.cap==CAP_TRUST: permit.trust_at elif hit.cap==CAP_MEM: permit.mem_at elif hit.cap==CAP_EXTERN: permit.extern_at else: permit.mmio_at
  if at>0:
   app=&policy.projects[at-1]
   *err=_fmt_violation(sp,pkg_name,app.grants.get(pkg_name) ?? 0,hit,app.manifest)
@@ -393,7 +413,7 @@ check_sema(sm *Sema) uses alloc mem io:
   if f.module>=ctx.mods.len: continue
   for i in first[f.module]..first[f.module+1]:
    g=&ctx.grants[i]
-   cap=if (f.has_trust||f.has_arena_trust) && (g.caps&CAP_TRUST)==0: CAP_TRUST elif (f.inf_eff&EFF_MEM)!=0 && (g.caps&CAP_MEM)==0: CAP_MEM else: 0
+   cap=if (f.has_trust||f.has_arena_trust) && (g.caps&CAP_TRUST)==0: CAP_TRUST elif (f.inf_eff&EFF_MEM)!=0 && (g.caps&CAP_MEM)==0: CAP_MEM elif (f.inf_eff&EFF_MMIO)!=0 && (g.caps&CAP_MMIO)==0: CAP_MMIO else: 0
    if cap==0: continue
    hit=Finding{=cap file=path_base(ctx.files[f.file].path) line=f.line col=f.col sym=safety_util.fn_disp(sm,f)}
    use sp=pool_new(); msg=_fmt_violation(&sp,g.name.as_str(),g.caps,hit)

@@ -1,11 +1,12 @@
-//! Permissions granted by the application, evaluated independently for each mounted name.
-use super::peer_refs::{ModuleVisit, field_sources, record_name};
+//! Per-package grants for trust, raw memory, extern FFI, and MMIO.
 use super::pkg_lock::Packages;
 use super::project::Manifest;
-use crate::ast::{Arena, Decl, Expr, ExprId, FieldDecl, FnDecl, ImportDecl, ImportItems, Module, Program, Stmt, StmtId, TypeExpr, visit::Visit};
+use crate::ast::{Arena, Decl, Expr, ExprId, ImportDecl, ImportItems, Module, Program, Stmt};
 use crate::check::{Builtin, Checked};
 use crate::span::{DiagBag, FileId, SourceMap, Span};
 use crate::types::Effects;
+
+mod scan;
 use crate::{lexer, parser};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
@@ -14,8 +15,11 @@ use std::path::{Path, PathBuf};
 const TRUST: u8 = 1;
 const MEM: u8 = 2;
 const EXTERN: u8 = 4;
-const ALL: u8 = TRUST | MEM | EXTERN;
-const NAMES: [(u8, &str); 3] = [(TRUST, "trust"), (MEM, "mem"), (EXTERN, "extern")];
+const MMIO: u8 = 8;
+const ALL: u8 = TRUST | MEM | EXTERN | MMIO;
+const NAMES: [(u8, &str); 4] = [
+    (TRUST, "trust"), (MEM, "mem"), (EXTERN, "extern"), (MMIO, "mmio"),
+];
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct UnsafePolicy(BTreeMap<String, u8>);
@@ -78,20 +82,28 @@ impl Rule {
         if self.allow == ALL { return None; }
         let needs = |cap| self.allow & cap == 0;
         let mem = |eff: &[String]| needs(MEM) && eff.iter().any(|name| name == "mem");
+        let mmio = |eff: &[String]| needs(MMIO) && eff.iter().any(|name| name == "mmio");
         for decl in &module.decls {
             let (bit, span, symbol) = match decl {
                 Decl::ExternFn { name, span, .. } if needs(EXTERN) => (EXTERN, *span, name.clone()),
                 Decl::ExternFn { name, effects, span, .. } if mem(effects) => (MEM, *span, name.clone()),
+                Decl::ExternFn { name, effects, span, .. } if mmio(effects) => (MMIO, *span, name.clone()),
                 Decl::Fn(f) if mem(&f.effects) => (MEM, f.span, symbol_at(module, f.span)),
+                Decl::Fn(f) if mmio(&f.effects) => (MMIO, f.span, symbol_at(module, f.span)),
                 Decl::Iface { name, methods, .. } => {
-                    let Some(m) = methods.iter().find(|m| mem(&m.effects)) else { continue };
-                    (MEM, m.span, format!("{name}.{}", m.name))
+                    if let Some(m) = methods.iter().find(|m| mem(&m.effects)) {
+                        (MEM, m.span, format!("{name}.{}", m.name))
+                    } else if let Some(m) = methods.iter().find(|m| mmio(&m.effects)) {
+                        (MMIO, m.span, format!("{name}.{}", m.name))
+                    } else {
+                        continue;
+                    }
                 }
                 _ => continue,
             };
             return Some(Violation { bit, span, symbol });
         }
-        if !needs(TRUST) && !needs(MEM) { return None; }
+        if !needs(TRUST) && !needs(MEM) && !needs(MMIO) { return None; }
         if needs(TRUST) {
             for (_, stmt, span) in nodes(&arena.stmts, module.file) {
                 if matches!(stmt, Stmt::Trust { .. }) {
@@ -100,15 +112,17 @@ impl Rule {
             }
         }
         let mut scope = Scope::new(arena, module);
-        if needs(MEM) { scope.collect(); }
+        if needs(MEM) || needs(MMIO) { scope.collect(); }
         for (index, expr, span) in nodes(&arena.exprs, module.file) {
             let binding = || scope.sites.get(&ExprId(index as u32)).copied().unwrap_or(Binding::Free);
             let bit = match expr {
                 Expr::Trust { .. } if needs(TRUST) => TRUST,
                 Expr::Deref(_) if needs(MEM) => MEM,
-                Expr::Index { .. } | Expr::Slice { .. } if binding() == Binding::Raw => MEM,
+                Expr::Index { .. } | Expr::Slice { .. } if needs(MEM) && binding() == Binding::Raw => MEM,
                 Expr::Call { callee, .. } if needs(MEM)
-                    && call_mem(module, arena, arena.get_expr(*callee).0, binding(), sdk) => MEM,
+                    && call_effect(module, arena, arena.get_expr(*callee).0, binding(), MEM, sdk) => MEM,
+                Expr::Call { callee, .. } if needs(MMIO)
+                    && call_effect(module, arena, arena.get_expr(*callee).0, binding(), MMIO, sdk) => MMIO,
                 _ => continue,
             };
             return Some(Violation { bit, span, symbol: symbol_at(module, span) });
@@ -142,22 +156,30 @@ fn nodes<T>(arena: &[(T, Span)], file: FileId) -> impl Iterator<Item = (usize, &
 struct Sdk<'a> {
     modules: &'a [Module],
     root: OnceCell<Option<PathBuf>>,
-    parsed: HashMap<String, Option<HashMap<String, bool>>>,
+    parsed: HashMap<String, Option<HashMap<String, u8>>>,
 }
 
 impl Sdk<'_> {
-    fn effects(module: &Module) -> HashMap<String, bool> {
+    fn effects(module: &Module) -> HashMap<String, u8> {
         module.decls.iter().filter_map(|d| {
-            let (name, effects) = match d {
-                Decl::Fn(f) if f.recv.is_none() => (&f.name, &f.effects),
-                Decl::ExternFn { name, .. } => return Some((name.clone(), true)),
+            let (name, effects, external) = match d {
+                Decl::Fn(f) if f.recv.is_none() => (&f.name, &f.effects, false),
+                Decl::ExternFn { name, effects, .. } => (name, effects, true),
                 _ => return None,
             };
-            Some((name.clone(), effects.iter().any(|e| e == "mem")))
+            let mut mask = if external { MEM } else { 0 };
+            for effect in effects {
+                mask |= match effect.as_str() {
+                    "mem" => MEM,
+                    "mmio" => MMIO,
+                    _ => 0,
+                };
+            }
+            Some((name.clone(), mask))
         }).collect()
     }
 
-    fn read(&self, stem: &str) -> Option<HashMap<String, bool>> {
+    fn read(&self, stem: &str) -> Option<HashMap<String, u8>> {
         let root = self.root.get_or_init(super::project::find_trusted_std_dir).as_ref()?;
         let src = super::pkg_lock::metadata(&root.join(format!("{stem}.qq"))).ok()??;
         let mut arena = Arena::default();
@@ -169,11 +191,11 @@ impl Sdk<'_> {
 
     // None means the import does not export this name. An unresolved import
     // can shadow a builtin, so leave that decision to the type checker.
-    fn member(&mut self, imp: &ImportDecl, name: &str) -> Option<bool> {
-        let Some(stem) = imp.path.strip_prefix("std/") else { return Some(false) };
+    fn member(&mut self, imp: &ImportDecl, name: &str) -> Option<u8> {
+        let Some(stem) = imp.path.strip_prefix("std/") else { return Some(0) };
         let stem = stem.strip_suffix(".qq").unwrap_or(stem);
-        if !super::pkg_lock::valid_name(stem) { return Some(false); }
-        if let Some(index) = imp.target && self.modules.get(index).is_none_or(|m| !m.is_std) { return Some(false); }
+        if !super::pkg_lock::valid_name(stem) { return Some(0); }
+        if let Some(index) = imp.target && self.modules.get(index).is_none_or(|m| !m.is_std) { return Some(0); }
         if !self.parsed.contains_key(stem) {
             let members = match imp.target {
                 Some(index) => Some(Self::effects(&self.modules[index])),
@@ -181,7 +203,7 @@ impl Sdk<'_> {
             };
             self.parsed.insert(stem.to_owned(), members);
         }
-        let Some(members) = &self.parsed[stem] else { return Some(false) };
+        let Some(members) = &self.parsed[stem] else { return Some(0) };
         members.get(name).copied()
     }
 }
@@ -197,10 +219,20 @@ fn callee_name<'a>(arena: &'a Arena, callee: &'a Expr) -> Option<(Option<&'a str
     }
 }
 
-fn call_mem(module: &Module, arena: &Arena, callee: &Expr, binding: Binding, sdk: &mut Sdk) -> bool {
+fn call_effect(
+    module: &Module,
+    arena: &Arena,
+    callee: &Expr,
+    binding: Binding,
+    effect: u8,
+    sdk: &mut Sdk,
+) -> bool {
     let Some((owner, name)) = callee_name(arena, callee) else { return false };
-    if binding != Binding::Free { return owner.is_none() && binding == Binding::External; }
-    let mut raw = owner.is_none() && Builtin::named_effects(name).0 & Effects::MEM.0 != 0;
+    if binding != Binding::Free {
+        return effect == MEM && owner.is_none() && binding == Binding::External;
+    }
+    let builtin_effect = match effect { MEM => Effects::MEM.0, MMIO => Effects::MMIO.0, _ => 0 };
+    let mut raw = owner.is_none() && Builtin::named_effects(name).0 & builtin_effect != 0;
     for imp in &module.imports {
         let matches = if let Some(prefix) = owner {
             let stem = imp.path.rsplit('/').next().unwrap_or_default();
@@ -214,8 +246,9 @@ fn call_mem(module: &Module, arena: &Arena, callee: &Expr, binding: Binding, sdk
         };
         if !matches { continue; }
         match sdk.member(imp, name) {
-            Some(true) => raw = true,
-            Some(false) => return false,
+            Some(mask) if mask & effect != 0 => raw = true,
+            Some(0) => return false,
+            Some(_) => return false,
             None if owner.is_some() || !matches!(imp.items, ImportItems::All) => return false,
             None => {}
         }
@@ -223,184 +256,7 @@ fn call_mem(module: &Module, arena: &Arena, callee: &Expr, binding: Binding, sdk
     raw
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Binding { Free, Bound, Raw, External }
-
-// Resolve only explicit syntax. The checker decides inferred types, implicit
-// fields and overloaded indexing through generic or container pointers.
-struct Scope<'a> {
-    arena: &'a Arena,
-    decls: &'a Module,
-    module: HashMap<&'a str, (Binding, Option<&'a str>)>,
-    names: Vec<&'a str>,
-    kinds: Vec<(Binding, Option<&'a str>)>,
-    opened: Vec<&'a [FieldDecl]>,
-    function: Option<&'a FnDecl>,
-    fields: HashMap<&'a str, &'a [FieldDecl]>,
-    methods: HashMap<&'a str, Vec<&'a str>>,
-    lambda: Option<usize>,
-    sites: HashMap<ExprId, Binding>,
-}
-
-impl<'a> Scope<'a> {
-    fn new(arena: &'a Arena, decls: &'a Module) -> Self {
-        Self { arena, decls, module: HashMap::new(), names: Vec::new(), kinds: Vec::new(), opened: Vec::new(),
-               function: None, fields: HashMap::new(), methods: HashMap::new(), lambda: None, sites: HashMap::new() }
-    }
-
-    fn collect(&mut self) {
-        let module = self.decls;
-        for decl in &module.decls {
-            let (name, kind, record) = match decl {
-                Decl::Fn(f) => {
-                    if let Some(recv) = &f.recv {
-                        self.methods.entry(recv).or_default().push(&f.name);
-                        continue;
-                    }
-                    (&f.name, Binding::Bound, None)
-                }
-                Decl::Struct { name, fields, .. } => {
-                    self.fields.insert(name, fields);
-                    continue;
-                }
-                Decl::ExternFn { name, .. } => (name, Binding::External, None),
-                Decl::Global { name, ty, value, .. } => {
-                    let ty = ty.as_ref().or_else(|| value.and_then(|e| self.literal_type(e)));
-                    (name, self.typed(ty), ty.and_then(record_name))
-                }
-                Decl::Const { name, ty, value, .. } => {
-                    let ty = ty.as_ref().or_else(|| self.literal_type(*value));
-                    (name, self.typed(ty), ty.and_then(record_name))
-                }
-                _ => continue,
-            };
-            self.module.insert(name, (kind, record));
-        }
-        self.declarations(module);
-    }
-
-    fn typed(&self, ty: Option<&TypeExpr>) -> Binding {
-        let Some(TypeExpr::Ptr { inner, .. }) = ty else { return Binding::Bound };
-        match inner.as_ref() {
-            TypeExpr::Named(n) | TypeExpr::Qual(_, n) if n == "Buf" => Binding::Bound,
-            TypeExpr::Generic { name, .. } if name == "Vec" => Binding::Bound,
-            TypeExpr::Named(n) if self.function.is_some_and(|f| f.type_params.contains(n) || self.decls.receiver_params(f).contains(n)) => Binding::Bound,
-            _ => Binding::Raw,
-        }
-    }
-
-    fn lookup(&self, name: &str) -> Binding {
-        if let Some(i) = self.names.iter().rposition(|n| *n == name) { return self.kinds[i].0; }
-        for fields in self.opened.iter().rev() {
-            if let Some(field) = fields.iter().find(|f| f.name == name) { return self.typed(Some(&field.ty)); }
-        }
-        if self.lambda.is_none() && let Some(f) = self.function {
-            for source in field_sources(f).rev() {
-                let Some(fields) = source.and_then(|n| self.fields.get(n)) else { return Binding::Bound };
-                if let Some(field) = fields.iter().find(|field| field.name == name) { return self.typed(Some(&field.ty)); }
-            }
-            if let Some(recv) = f.recv.as_deref() {
-                if let Some(field) = self.fields.get(recv).and_then(|fs| fs.iter().find(|field| field.name == name)) {
-                    return self.typed(Some(&field.ty));
-                }
-                if self.methods.get(recv).is_some_and(|ms| ms.contains(&name)) { return Binding::Bound; }
-            }
-        }
-        self.module.get(name).map_or(Binding::Free, |(kind, _)| *kind)
-    }
-}
-
-impl<'a> ModuleVisit<'a> for Scope<'a> {
-    fn function(&mut self, f: &'a FnDecl) {
-        self.function = Some(f);
-    }
-
-    fn end_decl(&mut self) {
-        self.function = None;
-    }
-}
-
-impl<'a> Visit<'a> for Scope<'a> {
-    fn arena(&self) -> &'a Arena { self.arena }
-    fn locals(&mut self) -> &mut Vec<&'a str> { &mut self.names }
-
-    fn bind_typed(&mut self, name: &'a str, ty: Option<&'a TypeExpr>) {
-        if name == "_" { return; }
-        // Visit restores the name stack on scope exit. Discard stale types before reusing a slot.
-        self.kinds.truncate(self.names.len());
-        self.kinds.push((self.typed(ty), ty.and_then(record_name)));
-        self.names.push(name);
-    }
-
-    fn assign(&mut self, name: &'a str) { self.assign_typed(name, None); }
-
-    fn assign_typed(&mut self, name: &'a str, ty: Option<&'a TypeExpr>) {
-        if matches!(self.lookup(name), Binding::Free | Binding::External) { self.bind_typed(name, ty); }
-    }
-
-    fn block(&mut self, body: &[StmtId]) {
-        let mark = self.opened.len();
-        self.walk_block(body);
-        self.opened.truncate(mark);
-    }
-
-    fn open_fields(&mut self, id: ExprId) {
-        let id = match self.arena.get_expr(id).0 { Expr::AddrOf(e) => *e, _ => id };
-        let record = match self.arena.get_expr(id).0 {
-            Expr::Ident(n) if n == "self" => self.function.and_then(|f| f.recv.as_deref()),
-            Expr::Ident(n) => match self.names.iter().rposition(|s| *s == n) {
-                Some(i) => self.kinds[i].1,
-                None => self.module.get(n.as_str()).and_then(|(_, record)| *record),
-            },
-            _ => self.literal_type(id).and_then(record_name),
-        };
-        if let Some(fields) = record.and_then(|n| self.fields.get(n)) { self.opened.push(fields); }
-    }
-
-    fn unpack(&mut self, name: &'a str) {
-        // Tuple assignment updates this function's locals and shadows outer bindings.
-        if !self.names[self.lambda.unwrap_or(0)..].contains(&name) { self.bind(name); }
-    }
-
-    fn expr(&mut self, id: ExprId) {
-        let expr = self.arena.get_expr(id).0;
-        if matches!(expr, Expr::Lambda { .. }) {
-            let outer = self.lambda.replace(self.names.len());
-            let fields = std::mem::take(&mut self.opened);
-            self.children(expr);
-            self.opened = fields;
-            self.lambda = outer;
-            return;
-        }
-        let kind = match expr {
-            Expr::Call { callee, .. } => callee_name(self.arena, self.arena.get_expr(*callee).0)
-                .map_or(Binding::Free, |(owner, name)| self.lookup(owner.unwrap_or(name))),
-            Expr::Index { base, .. } | Expr::Slice { base, .. } => match self.arena.get_expr(*base).0 {
-                Expr::Ident(n) => self.lookup(n),
-                Expr::Cast { ty, .. } => self.typed(Some(ty)),
-                _ => Binding::Free,
-            },
-            _ => Binding::Free,
-        };
-        if kind != Binding::Free { self.sites.insert(id, kind); }
-        self.children(expr);
-    }
-}
-
-fn symbol_at(module: &Module, at: Span) -> String {
-    for d in &module.decls {
-        let (span, name, recv) = match d {
-            Decl::Fn(f) => (f.span, &f.name, f.recv.as_deref()),
-            Decl::Global { name, span, .. } | Decl::Const { name, span, .. }
-            | Decl::Test { name, span, .. } | Decl::ExternFn { name, span, .. } => (*span, name, None),
-            _ => continue,
-        };
-        if span.start <= at.start && at.start < span.end {
-            return recv.map_or_else(|| name.clone(), |r| format!("{r}.{name}"));
-        }
-    }
-    module.name.clone()
-}
+use scan::{Binding, Scope, symbol_at};
 
 #[derive(Default)]
 pub(super) struct Owners(BTreeMap<usize, Vec<Rule>>);
@@ -482,6 +338,8 @@ impl Owners {
                     TRUST
                 } else if f.inferred_effects.0 & Effects::MEM.0 != 0 && r.allow & MEM == 0 {
                     MEM
+                } else if f.inferred_effects.0 & Effects::MMIO.0 != 0 && r.allow & MMIO == 0 {
+                    MMIO
                 } else {
                     continue;
                 };

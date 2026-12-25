@@ -45,6 +45,10 @@ _BYTES = """check(b bytes) uint uses alloc:
 
 
 CASES = [
+    # A compound assignment reads its target. The RHS still gets its own lookup.
+    Case("mutability_unbound_compound", "cap", "check", "err:E106", "f(): n+=n\n",
+         allow_extra=("E108",), selfhost_strict=True,
+         must_contain=("cannot compound-assign undeclared 'n'", "undefined identifier 'n'")),
     _check("get_read", _CHECK + "_=p.get().read()"),
     _check("copy", _CHECK + "p.copy().inc()"),
     *[

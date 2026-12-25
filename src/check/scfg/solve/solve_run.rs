@@ -207,5 +207,56 @@ pub(crate) fn solve_with_inputs(c: &Checked, cfg: &Scfg, sum: &Summary, facts: &
     res
 }
 
-pub(crate) fn diag_code(kind: u8) -> &'static str { match kind { DIAG_CONDITIONAL_CLOSE | 1 | 2 | 9 | 10 | 11 | DIAG_TEMP_RECEIVER | DIAG_PLACE_MOVE | DIAG_FIELD_MOVE | DIAG_CONST_PAYLOAD | DIAG_ENUM_PAYLOAD | DIAG_ITER_MOVE | DIAG_BIND_INTERIOR | DIAG_GLOBAL_MOVE | DIAG_CAPTURE_CLOSE | DIAG_OWNED_CLOSE | DIAG_CAPTURE_ELEMENT | DIAG_CAPTURE_MOVE | DIAG_BORROW_CLEANUP => "E123", DIAG_CLEANUP_MUT | 3..=7 => "E130", 8 | DIAG_OWNED_CAPTURE | DIAG_UNLOCKED_BORROW | DIAG_ERASED_INVOKE | DIAG_ERASED_CLEANUP => "E122", DIAG_ALIAS_MUT | DIAG_RESERVED_CALL => "E132", DIAG_NON_SEND | DIAG_CELL_VIEW => "E134", _ => "E122" } }
-pub(crate) fn diag_msg(kind: u8) -> &'static str { match kind { DIAG_CONDITIONAL_CLOSE => "helper may leave an owner only conditionally closed", DIAG_CLEANUP_MUT => "cleanup invalidated by owner mutation", DIAG_BORROW_CLEANUP => "cleanup may also close borrowed owner", 1 => "use of closed/freed value", 2 => "use of moved owning value", 3 => "use of view after owner was closed", 4 => "use of view after owner was moved", 5 => "use of view invalidated by owner mutation", 6 => "self-borrowing view stored into its own owner", 7 => "self-borrowing view stored through alias into its owner", 8 => "returned view escapes local or temporary storage", DIAG_UNLOCKED_BORROW => "view escapes the SharedLock callback while its lock is released", DIAG_OWNED_CAPTURE => "owned closure cannot capture borrowed or arena-backed value", DIAG_ERASED_INVOKE | DIAG_ERASED_CLEANUP => retention_message(kind == DIAG_ERASED_CLEANUP), DIAG_CAPTURE_MOVE => "cannot move captured owning variable out of closure", DIAG_CAPTURE_ELEMENT => "cannot manually close element borrowed from a captured owner", DIAG_CAPTURE_CLOSE => "cannot close captured variable inside closure", DIAG_OWNED_CLOSE => "cannot close a captured owner inside an owned closure", 9 => "double close of owning value", 10 => "close of moved owning value", 11 => "take/drop of uninitialized mem.Uninit slot", DIAG_NON_SEND => "non-Send value transferred across thread boundary", DIAG_CELL_VIEW => "interior-mutable cell requires a view-free element type", DIAG_PLACE_MOVE => "cannot move owning value out of indexed/dereferenced place. Borrow with '&' instead", DIAG_GLOBAL_MOVE => "cannot move a global owning value, borrow with '&' instead", DIAG_FIELD_MOVE => "cannot move owning field out of struct. Use '.take()' if available or borrow with '&'", DIAG_ITER_MOVE => "cannot move owning element out of iterator in 'for' (use '.iter_ref()' to borrow, '.into_iter()' to consume, or index with '&')", DIAG_BIND_INTERIOR => "cannot borrow interior-mutable payload by value through pointer", DIAG_CONST_PAYLOAD => "cannot move or mutate a borrowed owning payload", DIAG_ENUM_PAYLOAD => "cannot move or mutate an owning payload through an enum pointer", DIAG_TEMP_RECEIVER => "bind the temporary receiver before calling a mutating method", DIAG_RESERVED_CALL => "cannot move a value while its address is needed for a closure call", DIAG_ALIAS_MUT => "cannot borrow value as mutable while also borrowed in the same call", _ => "safety CFG violation" } }
+pub(crate) fn diag_code(kind: u8) -> &'static str {
+    match kind {
+        DIAG_CONDITIONAL_CLOSE | 1 | 2 | 9 | 10 | 11 | DIAG_TEMP_RECEIVER | DIAG_PLACE_MOVE
+        | DIAG_FIELD_MOVE | DIAG_CONST_PAYLOAD | DIAG_ENUM_PAYLOAD | DIAG_ITER_MOVE
+        | DIAG_BIND_INTERIOR | DIAG_GLOBAL_MOVE | DIAG_CAPTURE_CLOSE | DIAG_OWNED_CLOSE
+        | DIAG_CAPTURE_ELEMENT | DIAG_CAPTURE_MOVE | DIAG_BORROW_CLEANUP => "E123",
+        DIAG_CLEANUP_MUT | 3..=7 => "E130",
+        8 | DIAG_OWNED_CAPTURE | DIAG_UNLOCKED_BORROW | DIAG_ERASED_INVOKE
+        | DIAG_ERASED_CLEANUP => "E122",
+        DIAG_ALIAS_MUT | DIAG_RESERVED_CALL => "E132",
+        DIAG_NON_SEND | DIAG_CELL_VIEW => "E134",
+        _ => "E122",
+    }
+}
+
+pub(crate) fn diag_msg(kind: u8) -> &'static str {
+    match kind {
+        DIAG_CONDITIONAL_CLOSE => "helper may leave an owner only conditionally closed",
+        DIAG_CLEANUP_MUT => "cleanup invalidated by owner mutation",
+        DIAG_BORROW_CLEANUP => "cleanup may also close borrowed owner",
+        1 => "use of closed/freed value",
+        2 => "use of moved owning value",
+        3 => "use of view after owner was closed",
+        4 => "use of view after owner was moved",
+        5 => "use of view invalidated by owner mutation",
+        6 => "self-borrowing view stored into its own owner",
+        7 => "self-borrowing view stored through alias into its owner",
+        8 => "returned view escapes local or temporary storage",
+        DIAG_UNLOCKED_BORROW => "view escapes the SharedLock callback while its lock is released",
+        DIAG_OWNED_CAPTURE => "owned closure cannot capture borrowed or arena-backed value",
+        DIAG_ERASED_INVOKE | DIAG_ERASED_CLEANUP => retention_message(kind == DIAG_ERASED_CLEANUP),
+        DIAG_CAPTURE_MOVE => "cannot move captured owning variable out of closure",
+        DIAG_CAPTURE_ELEMENT => "cannot manually close element borrowed from a captured owner",
+        DIAG_CAPTURE_CLOSE => "cannot close captured variable inside closure",
+        DIAG_OWNED_CLOSE => "cannot close a captured owner inside an owned closure",
+        9 => "double close of owning value",
+        10 => "close of moved owning value",
+        11 => "take/drop of uninitialized mem.Uninit slot",
+        DIAG_NON_SEND => "non-Send value transferred across thread boundary",
+        DIAG_CELL_VIEW => "interior-mutable cell requires a view-free element type",
+        DIAG_PLACE_MOVE => "cannot move owning value out of indexed/dereferenced place. Borrow with '&' instead",
+        DIAG_GLOBAL_MOVE => "cannot move a global owning value, borrow with '&' instead",
+        DIAG_FIELD_MOVE => "cannot move owning field out of struct. Use '.take()' if available or borrow with '&'",
+        DIAG_ITER_MOVE => "cannot move owning element out of iterator in 'for' (use '.iter_ref()' to borrow, '.into_iter()' to consume, or index with '&')",
+        DIAG_BIND_INTERIOR => "cannot borrow interior-mutable payload by value through pointer",
+        DIAG_CONST_PAYLOAD => "cannot move or mutate a borrowed owning payload",
+        DIAG_ENUM_PAYLOAD => "cannot move or mutate an owning payload through an enum pointer",
+        DIAG_TEMP_RECEIVER => "bind the temporary receiver before calling a mutating method",
+        DIAG_RESERVED_CALL => "cannot move a value while its address is needed for a closure call",
+        DIAG_ALIAS_MUT => "cannot borrow value as mutable while also borrowed in the same call",
+        _ => "safety CFG violation",
+    }
+}

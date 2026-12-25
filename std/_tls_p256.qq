@@ -14,21 +14,54 @@ const _CURVE="\x2a\x86\x48\xce\x3d\x03\x01\x07"
 _field() ec.Mod<ec.U256>: ec.modulus<ec.U256>(_P,_P_R2,1)
 _order() ec.Mod<ec.U256>: ec.modulus<ec.U256>(_N,_N_R2,0xccd1_c8aa_ee00_bc4f)
 
-from_be32(s str) ?ec.U256: ec.from_be<ec.U256>(s)
+/// The original public representation has eight 32-bit words, least significant first.
+struct U256: limb uint[8]
 
-valid_point(x,y ec.U256) bool:
+_unpack(x ec.U256) U256:
+ out U256
+ for i..4:
+  out.limb[2*i]=x.limb[i]&0xffffffff
+  out.limb[2*i+1]=x.limb[i]>>32
+ out
+
+_pack(x U256) ?ec.U256: ec.from_words(x.limb[..])
+
+/// Parses exactly 32 big-endian bytes.
+from_be32(s str) ?U256: _unpack(ec.from_be<ec.U256>(s)?)
+
+/// Parses a strict positive DER INTEGER below the curve order.
+parse_scalar(s str) ?U256: _unpack(ec.scalar(s,ec.from_be<ec.U256>(_N)?)?)
+
+/// Checks that the supplied point lies on secp256r1.
+valid_point(x,y U256) bool:
+ a=_pack(x) else return false
+ b=_pack(y) else return false
  c=_field()
- ec.valid_point(x,y,&c,_B)
+ ec.valid_point(a,b,&c,_B)
 
 pkg point(spki str) ?(ec.U256,ec.U256): ec.point<ec.U256>(spki,_CURVE)
-pkg signature(sig str) ?(ec.U256,ec.U256): ec.signature(sig,from_be32(_N)?)
+pkg signature(sig str) ?(ec.U256,ec.U256): ec.signature(sig,ec.from_be<ec.U256>(_N)?)
 
-verify_digest(qx,qy,digest,r,s ec.U256) bool:
+pkg verify(qx,qy,digest,r,s ec.U256) bool:
  field=_field(); order=_order()
  ec.verify(qx,qy,digest,r,s,&field,&order,_B,_GX,_GY)
 
-parse_scalar(s str) ?ec.U256: ec.scalar(s,from_be32(_N)?)
+/// Verifies an ECDSA signature over a 256-bit digest.
+verify_digest(qx,qy,digest,r,s U256) bool:
+ x=_pack(qx) else return false
+ y=_pack(qy) else return false
+ d=_pack(digest) else return false
+ a=_pack(r) else return false
+ b=_pack(s) else return false
+ verify(x,y,d,a,b)
 
 test "P-256 Montgomery arithmetic and curve generator":
  c=_field()
  assert(ec.check_field(&c,_GX,_GY,_B,_N))
+
+test "P-256 public words round trip and reject out-of-range limbs":
+ x=from_be32(_GX)?; y=from_be32(_GY)?
+ assert(x.limb.len==8&&x.limb[0]==0xd898c296&&x.limb[7]==0x6b17d1f2)
+ assert(valid_point(x,y))
+ x.limb[5]|=1<<32
+ assert(!valid_point(x,y))

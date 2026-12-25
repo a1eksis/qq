@@ -49,7 +49,10 @@ _signature(kind byte,spki,msg,sig str) bool:
  if kind==1: return _tls_rsa.verify_pss_sha256(spki,msg,sig)
  if kind==2: return _tls_rsa.verify_sha256_pkcs1(msg,sig,spki)
  if kind==3: return _tls_ecdsa.verify_sha256(spki,msg,sig)
- kind==4&&_tls_p384.verify_sha384(spki,msg,sig)
+ if kind==4: return _tls_p384.verify_sha384(spki,msg,sig)
+ if kind==5: return _tls_ecdsa.verify_sha384(spki,msg,sig)
+ if kind==6: return _tls_rsa.verify_sha384_pkcs1(msg,sig,spki)
+ kind==7&&_tls_rsa.verify_sha512_pkcs1(msg,sig,spki)
 
 main() int uses io alloc:
  use file=fs.read_limit(os.argv(1),1048576)?
@@ -104,7 +107,10 @@ def vectors():
         sk = rsa.generate_private_key(exponent, bits)
         yield signed(1, sk, rand(130), (pss, sha))
         yield signed(2, sk, rand(1024), (padding.PKCS1v15(), sha))
-    for kind, curve, digest in [(3, ec.SECP256R1(), sha), (4, ec.SECP384R1(), hashes.SHA384())]:
+        yield signed(6, sk, rand(111), (padding.PKCS1v15(), hashes.SHA384()))
+        yield signed(7, sk, rand(112), (padding.PKCS1v15(), hashes.SHA512()))
+    for kind, curve, digest in [(3, ec.SECP256R1(), sha), (4, ec.SECP384R1(), hashes.SHA384()),
+                                (5, ec.SECP256R1(), hashes.SHA384())]:
         sk = ec.generate_private_key(curve)
         for length in (0, 130, 146, 1024):
             yield signed(kind, sk, rand(length), (ec.ECDSA(digest),))
@@ -154,6 +160,11 @@ def certificates():
     sign("rsa-leaf", "rsa", ee + "subjectAltName=DNS:localhost,IP:" + IP, "sha256", pss=True)
     keypair("ec-leaf", "prime256v1")
     sign("ec-leaf", "p256", ee + "subjectAltName=DNS:localhost", "sha256")
+    keypair("p384-leaf", "secp384r1")
+    sign("p384-leaf", "p384", ee + "subjectAltName=IP:" + IP, "sha384")
+    for digest in ("sha384", "sha512"):
+        keypair(digest, "prime256v1")
+        sign(digest, "rsa", ee + "subjectAltName=IP:" + IP, digest)
     # Include two P-384 issuer signatures and a P-256 leaf signature.
     keypair("upper", "secp384r1")
     sign("upper", "p384", ca, "sha384")
@@ -354,6 +365,10 @@ def main():
             os.chdir(here)
         pooled(build("pooled", POOLED), tmp)
         for suite, leaf, ca, host, result in [
+            (AES128, "p384-leaf", "p384.pem", IP, "accept"),
+            (AES256, "p384-leaf", "p384.pem", IP, "accept"),
+            (AES128, "sha384", "rsa.pem", IP, "accept"),
+            (CHACHA, "sha512", "rsa.pem", IP, "accept"),
             (AES128, "rsa-leaf", "rsa.pem", IP, "accept"),
             (AES256, "rsa-leaf", "indexed", IP, "accept"),
             (CHACHA, "ec-leaf", "p256.pem", "localhost", "accept"),

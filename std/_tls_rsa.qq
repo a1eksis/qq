@@ -1,7 +1,8 @@
-/// RSA public-key verification for X.509 SHA-256 and TLS 1.3 RSA-PSS.
+/// RSA public-key verification for X.509 SHA-2 and TLS 1.3 RSA-PSS.
 /// Montgomery arithmetic uses 32-bit limbs and a fixed 4096-bit cap.
 /// No secret operation is performed because RSA verification inputs are public.
 
+import std/sha512
 import std/crypto; import std/encoding; import std/str; import std/_tls_der; import std/_tls_x509
 
 const _LIMBS = 128
@@ -9,6 +10,9 @@ const _MASK32 uint = 0xffff_ffff
 const _BASE uint = 0x1_0000_0000
 const _RSA_OID = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
 const _DI_SHA256 = "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+
+const _DI_SHA384 = "\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30"
+const _DI_SHA512 = "\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40"
 
 struct RsaKey:
  n uint[128]
@@ -131,17 +135,31 @@ _em(sig str,key *RsaKey,out []byte) bool:
 
 /// Verifies an X.509 `sha256WithRSAEncryption` certificate signature.
 verify_sha256_pkcs1(tbs,signature,spki str) bool:
- if key=_public_key(spki): _verify_pkcs1_key(tbs,signature,&key)
- else: false
-
-_verify_pkcs1_key(tbs,signature str,key *RsaKey) bool:
- em byte[512]; if !_em(signature,key,em[..key.nbytes]): return false
- if key.nbytes<62||em[0]!=0||em[1]!=1: return false
- p=2; while p<key.nbytes&&em[p]==0xff: p+=1
- if p<10||p>=key.nbytes||em[p]!=0: return false
- p+=1; if key.nbytes-p!=51: return false
  digest=crypto.sha256_bytes(tbs)
- em[p..p+19] as str==_DI_SHA256&&crypto.ct_eq_str(em[p+19..p+51] as str,digest[..] as str)
+ _pkcs1(spki,signature,_DI_SHA256,digest[..] as str)
+
+/// Verifies an X.509 `sha384WithRSAEncryption` certificate signature.
+verify_sha384_pkcs1(tbs,signature,spki str) bool:
+ digest byte[48]; h=sha512.init384(); h.update_str(tbs)
+ h.finish384(digest[..]) !badlen: return false
+ _pkcs1(spki,signature,_DI_SHA384,digest[..] as str)
+
+/// Verifies an X.509 `sha512WithRSAEncryption` certificate signature.
+verify_sha512_pkcs1(tbs,signature,spki str) bool:
+ digest byte[64]; h=sha512.init(); h.update_str(tbs)
+ h.finish(digest[..]) !badlen: return false
+ _pkcs1(spki,signature,_DI_SHA512,digest[..] as str)
+
+_pkcs1(spki,sig,prefix,digest str) bool:
+ key=_public_key(spki) else return false
+ em byte[512]; if !_em(sig,&key,em[..key.nbytes]): return false
+ if key.nbytes<11+prefix.len+digest.len||em[0]!=0||em[1]!=1: return false
+ // RFC 8017 §9.2. The selected algorithm fixes the entire DigestInfo and padding length.
+ stop=key.nbytes-prefix.len-digest.len-1
+ for i in 2..stop: if em[i]!=0xff: return false
+ if em[stop]!=0: return false
+ p=stop+1; end=p+prefix.len
+ em[p..end] as str==prefix&&crypto.ct_eq_str(em[end..key.nbytes] as str,digest)
 
 _mgf1(seed str,out []byte):
  off=0; ctr=0

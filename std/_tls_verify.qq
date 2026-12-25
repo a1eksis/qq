@@ -1,15 +1,12 @@
-/// TLS 1.3 server CertificateVerify verification for RSA-PSS, ECDSA P-256, and Ed25519.
+/// TLS 1.3 server CertificateVerify verification for RSA-PSS, ECDSA P-256/P-384, and Ed25519.
 /// Signature inputs follow RFC 8446 §4.4.3 exactly.
 
-import std/bytes: read_u16_be, read_u24_be
+import std/_tls_cv as cv
+import std/_tls_p384
 import std/encoding; import std/str
 import std/ed25519; import std/_tls_der; import std/_tls_ecdsa; import std/_tls_rsa; import std/_tls_x509
 
-const SIG_RSA_PSS_RSAE_SHA256 half = 0x0804
-const SIG_ECDSA_SECP256R1_SHA256 half = 0x0403
-const SIG_ED25519 half = 0x0807
 const _ED25519_OID = "\x2b\x65\x70"
-const _CV_CONTEXT = "TLS 1.3, server CertificateVerify"
 
 _ed25519_key(spki str) ?str:
  root=_tls_der.read_tlv(spki,0,spki.len)?
@@ -21,22 +18,13 @@ _ed25519_key(spki str) ?str:
  if !_tls_der.valid_oid(spki,oid)||spki[oid.head..oid.end]!=_ED25519_OID||oid.end!=alg.end: return none
  spki[bits.head+1..bits.end]
 
-_verify_ed25519(spki,msg,transcript_hash str) bool:
- if pk=_ed25519_key(spki): return _verify_ed25519_key(pk,msg,transcript_hash)
- false
-
-_verify_ed25519_key(pk,msg,transcript_hash str) bool:
- if msg.len<8||msg[0]!=0x0f||read_u24_be(msg,1)!=msg.len-4||read_u16_be(msg,4)!=SIG_ED25519: return false
- sig_len=read_u16_be(msg,6)
- if sig_len!=ed25519.SIG_BYTES||8+sig_len!=msg.len||transcript_hash.len!=32&&transcript_hash.len!=48: return false
- input byte[146]; for i..64: input[i]=0x20
- for i.._CV_CONTEXT.len: input[64+i]=_CV_CONTEXT[i]
- input[64+_CV_CONTEXT.len]=0
- for i..transcript_hash.len: input[98+i]=transcript_hash[i]
+_verify_ed25519(spki,sig str,input []byte) bool:
+ if sig.len!=ed25519.SIG_BYTES: return false
+ pk=_ed25519_key(spki) else return false
  pkb byte[32]; sigb byte[64]
  for i..32: pkb[i]=pk[i]
- for i..64: sigb[i]=msg[8+i]
- ed25519.verify(pkb[..],input[..98+transcript_hash.len],sigb[..])
+ for i..64: sigb[i]=sig[i]
+ ed25519.verify(pkb[..],input,sigb[..])
 
 /// Verifies TLS 1.3 `CertificateVerify` with the leaf certificate's supported public key.
 verify_certificate_verify(cert _tls_x509.Certificate,msg,transcript_hash str) bool:
@@ -44,21 +32,14 @@ verify_certificate_verify(cert _tls_x509.Certificate,msg,transcript_hash str) bo
 
 /// Verifies TLS 1.3 `CertificateVerify` using a previously validated leaf SPKI.
 verify_certificate_verify_spki(spki,msg,transcript_hash str) bool:
- if msg.len<8||msg[0]!=0x0f||read_u24_be(msg,1)!=msg.len-4: return false
- sig_len=read_u16_be(msg,6)
- if 8+sig_len!=msg.len: return false
- scheme=read_u16_be(msg,4)
- if scheme==SIG_RSA_PSS_RSAE_SHA256:
-  if transcript_hash.len!=32&&transcript_hash.len!=48: return false
-  input byte[146]; for i..64: input[i]=0x20
-  for i.._CV_CONTEXT.len: input[64+i]=_CV_CONTEXT[i]
-  input[64+_CV_CONTEXT.len]=0
-  for i..transcript_hash.len: input[98+i]=transcript_hash[i]
-  return _tls_rsa.verify_pss_sha256(spki,input[..98+transcript_hash.len] as str,msg[8..])
- if scheme==SIG_ED25519: return _verify_ed25519(spki,msg,transcript_hash)
- if scheme==SIG_ECDSA_SECP256R1_SHA256: return _tls_ecdsa.verify_certificate_verify(spki,msg,transcript_hash)
+ input byte[146]
+ scheme=cv.prepare(msg,transcript_hash,input[..]) else return false
+ data=input[..98+transcript_hash.len]; sig=msg[8..]
+ if scheme==cv.RSA_PSS: return _tls_rsa.verify_pss_sha256(spki,data as str,sig)
+ if scheme==cv.ED25519: return _verify_ed25519(spki,sig,data)
+ if scheme==cv.P256: return _tls_ecdsa.verify_sha256(spki,data as str,sig)
+ if scheme==cv.P384: return _tls_p384.verify_sha384(spki,data as str,sig)
  false
-
 
 test "TLS 1.3 RSA-PSS CertificateVerify matches OpenSSL":
  spki=encoding.hex_decode("30820122300d06092a864886f70d01010105000382010f003082010a0282010100b5c51ef04bc0f712806f43f25d76f597eff38899374347d24a9f57683bb1a440fab3db964e76ade417cda0b186b0614291c7d4282324a7b03a5850c7ad4732da94183ef70427291e897d3d7ded4eb6da52c9201b396dd530615a770c0a5b28a6540ddc25eb728b24b0e696ed2ad6bfe7c1b795ca57d53535d01283b1042bf41c3d23be23bf442f2911b297917a77b5f09fe6053ba9208ddcadcffad4f4e1ac3562f78a8bd3419a3a6a2c2a50be87361fb860554d9ec41f63bababd0c458dd5773b1114ab12ae38bb463dd459c5b2565e809b22a375bb8a06c0f7f60dc42fc1a9cdabcbea6484644de64cb3392fb422506798644ac19a984252a0af078dac5c610203010001")?
@@ -84,7 +65,7 @@ test "RSA-PSS CertificateVerify hashes a SHA-384 suite transcript":
  spki_bytes=encoding.hex_decode(spki.as_str())?
  sig_bytes=encoding.hex_decode(sig.as_str())?
  input byte[146]; for i..64: input[i]=0x20
- for i.._CV_CONTEXT.len: input[64+i]=_CV_CONTEXT[i]
+ for i..cv.CONTEXT.len: input[64+i]=cv.CONTEXT[i]
  input[97]=0; for i..48: input[98+i]=transcript[i]
  testing.ok(_tls_rsa.verify_pss_sha256(spki_bytes.as_str(),input[..] as str,sig_bytes.as_str()),"RSA-PSS accepts the OpenSSL raw CertificateVerify input")
  msg=str.buf_new(); msg.push("\x0f\x00\x01\x04\x08\x04\x01\x00"); msg.push(sig_bytes.as_str())

@@ -205,13 +205,19 @@ next() uint uses state:
  N+=1
  N
 other() byte uses state: next()
+optional(y int) ?byte: y
+choice(flag bool,n int) byte:
+ if flag: n
+ else: 0
 """,
-        min_count=5, selfhost_strict=True,
+        min_count=7, selfhost_strict=True,
         must_contain=("check 'n <= 255' before 'n as byte'",
                       "check 'x >= 0 && x <= 255' before 'x as byte'",
                       "check 'k >= 0' before 'k as uint'",
                       "check 'i >= -128 && i <= 127' before 'i as i8'",
-                      "check the result is at most 255 before 'as byte'"),
+                      "check the result is at most 255 before 'as byte'",
+                      "expected '?byte', got 'int' (check 'y >= 0 && y <= 255' before 'y as byte')",
+                      "check the result is between 0 and 255 before 'as byte'"),
     ),
     Case("fstr_missing_constructor", "cap", "check", "err:E108",
          'import std/str\nf(n uint) str.Buf uses alloc: f"{n:d}"\n',

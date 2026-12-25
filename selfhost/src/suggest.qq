@@ -347,14 +347,21 @@ pkg mutable_arg_error(sm *Sema,id,fid,index,fr uint) bool uses alloc mem io:
  true
 
 pkg type_mismatch(sm *Sema,id,fr,to uint) Buf uses alloc mem io:
- want=owned.diagnostic_type(sm,to)
- msg=f"type mismatch: expected '{want}', got '{owned.diagnostic_type(sm,fr)}'"
- if !sm.is_int(fr) || !sm.is_int(to): return msg
- hi=numeric.integer_max(sm.tys[to]); upper=numeric.integer_max(sm.tys[fr])>hi
- lower=sm.is_signed(fr)
- lo=if sm.is_signed(to) && lower: -1-(hi as int) else: 0 as int
+ msg=f"type mismatch: expected '{owned.diagnostic_type(sm,to)}', got '{owned.diagnostic_type(sm,fr)}'"
+ // Cast to the payload. A plain value can widen to its optional type.
+ dst=sm.unwrap_opts(to)
  // Only name a local. Repeating a call or field access may read a different value.
- if id<sm.einfo.len && sm.einfo[id].ty==fr && sm.einfo[id].rk==RK_LOCAL:
+ local=id<sm.einfo.len && sm.einfo[id].ty==fr && sm.einfo[id].rk==RK_LOCAL
+ if fr==T_F64 && dst==T_F32:
+  use cast=if local: f"{sm.ctx.exprs[id].s} as f32" else: f"as f32"
+  msg.push(f" (check range and precision before '{cast.as_str()}')")
+  return msg
+ if !sm.is_int(fr) || !sm.is_int(dst): return msg
+ want=sm.fmt_ty(dst)
+ hi=numeric.integer_max(sm.tys[dst]); upper=numeric.integer_max(sm.tys[fr])>hi
+ lower=sm.is_signed(fr)
+ lo=if sm.is_signed(dst) && lower: -1-(hi as int) else: 0 as int
+ if local:
   x=sm.ctx.exprs[id].s
   use guard=if !lower: f"{x} <= {hi}" elif !upper: f"{x} >= 0" else: f"{x} >= {lo} && {x} <= {hi}"
   msg.push(f" (check '{guard.as_str()}' before '{x} as {want}')")

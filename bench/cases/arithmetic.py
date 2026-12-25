@@ -585,7 +585,11 @@ r5(y f64):
  g = HALF
  z f32 = g
  _ = x + z
-""", min_count=9, selfhost_strict=True),
+r6(v f64) ?f32: v
+""", min_count=10, selfhost_strict=True,
+         must_contain=("check range and precision before 'y as f32'",
+                       "check range and precision before 'as f32'",
+                       "expected '?f32', got 'f64' (check range and precision before 'v as f32')")),
     Case("float_minmax", "arith", "run", "pass", """import std/math
 
 struct Range: lo f32, hi f64

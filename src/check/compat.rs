@@ -94,19 +94,25 @@ impl Checker<'_> {
         if self.is_owned_closure(to) && self.is_owned_closure(from) && self.types.erased_signature(to).is_none() && self.types.erased_signature(from).is_none() {
             self.diags.error("E116", span, "type mismatch: each 'move' closure expression has a distinct type");
         } else {
-            self.diags.error("E116", span, self.type_mismatch(eid, from, to));
+            self.diags.error("E116", span, self.type_mismatch(Some(eid), from, to));
         }
     }
 
-    fn type_mismatch(&self, eid: ExprId, from: TyId, to: TyId) -> String {
-        let want = self.diagnostic_type(to);
-        let mut msg = format!("type mismatch: expected '{want}', got '{}'", self.diagnostic_type(from));
-        if let (Some(src), Some(max)) = (self.integer_max(from), self.integer_max(to)) {
+    pub(super) fn type_mismatch(&self, eid: Option<ExprId>, from: TyId, to: TyId) -> String {
+        let mut msg = format!("type mismatch: expected '{}', got '{}'", self.diagnostic_type(to), self.diagnostic_type(from));
+        // Cast to the payload. A plain value can widen to its optional type.
+        let to = self.types.unwrap_opts(to);
+        // Only name a local. Repeating a call or field access may read a different value.
+        let local = eid.filter(|id| self.expr_ty.get(id.0 as usize) == Some(&from)).and_then(|id| self.expr_res.get(&id));
+        if from == self.types.f64_ && to == self.types.f32_ {
+            let cast = if let Some(ExprRes::Local(x)) = local { format!("{x} as f32") } else { "as f32".into() };
+            msg.push_str(&format!(" (check range and precision before '{cast}')"));
+        } else if let (Some(src), Some(max)) = (self.integer_max(from), self.integer_max(to)) {
+            let want = self.types.display(to);
             let lower = self.types.is_signed(from);
             let upper = src > max;
             let min = if self.types.is_signed(to) && lower { -1 - max as i64 } else { 0 };
-            // Only name a local. Repeating a call or field access may read a different value.
-            if self.expr_ty.get(eid.0 as usize) == Some(&from) && let Some(ExprRes::Local(x)) = self.expr_res.get(&eid) {
+            if let Some(ExprRes::Local(x)) = local {
                 let guard = if !lower { format!("{x} <= {max}") }
                     else if !upper { format!("{x} >= 0") }
                     else { format!("{x} >= {min} && {x} <= {max}") };

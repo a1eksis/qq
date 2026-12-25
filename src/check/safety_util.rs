@@ -340,7 +340,7 @@ impl Checker<'_> {
         if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 {
             self.check_resolved_expr(arena, ctx, *e, from, to, arena.get_stmt(s).1);
         } else if !self.types.can_widen(from, to) && !self.is_owner_view(from, to) {
-            self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'", self.types.display(to), self.types.display(from)));
+            self.diags.error("E116", span, self.type_mismatch(None, from, to));
         }
     }
 

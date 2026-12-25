@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 
 from query_session import same, session
+from seed_fixture import seed_copy
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -156,7 +157,7 @@ def check(qq, qqc, wd):
             if qqc and cmd[0] == "sigs":
                 yield cmd, partial(run, *cmd, exe=qqc)
 
-    forward = qqc or qq
+    forward = seed_copy(wd, qqc, forward_to=qq) if qqc else qq
     check_contracts(run, qqc, qq)
     check_words(forward, wd)  # Forwarded serve and fresh find must agree.
     # Reverse creation order, plus private names, private receivers and test bodies.

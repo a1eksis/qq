@@ -17,6 +17,7 @@ import time
 
 from ci_registry import DIGEST_TARGETS, Registry
 from safety_cfg_issue41 import CASES as ISSUE41_CASES
+from seed_fixture import seed_copy
 from torture_output import run_cmd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,10 @@ def main() -> int:
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="qq_regressions_") as td:
         tmp = Path(td)
+        qqc = str(seed_copy(tmp, Path(qqc)))
+        rc, _, err, expired = run_cmd([qqc, "find", "--help"], 10, ROOT, settings)
+        if expired or rc != 2 or "implemented in pure qq" not in err:
+            raise ValueError(f"expected an isolated Stage 0 compiler: {err}")
         registry = Registry(qq, qqc, tmp)
         sanitized = tmp / "ownership.json"
         expected = Counter((path, name) for path in OWNERSHIP

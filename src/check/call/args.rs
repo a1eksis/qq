@@ -181,7 +181,7 @@ impl Checker<'_> {
         if let Some(a0) = call.args.first() {
             let sp = call.arena.get_expr(a0.value).1;
             let at = self.check_expr(call.arena, ctx, a0.value, Some(self.types.str_));
-            self.check_compat_expr(call.arena, ctx, a0.value, at, self.types.str_, sp);
+            self.check_builtin_arg(ctx, call, "comptime_error", 0, at, self.types.str_);
             for a in call.args.iter().skip(1) { self.check_expr(call.arena, ctx, a.value, None); }
             if ctx.report && self.diags.items.len() == prev_d {
                 let subst = (!ctx.type_subst.is_empty()).then_some(&ctx.type_subst);

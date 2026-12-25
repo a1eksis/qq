@@ -4,12 +4,16 @@ import ast.*; import cexpr.*; import tys.*
 _arity(fc *chk.FnCtx, ex *Expr, want uint):
  if fc.report && ex.ival != want: coll.arg_count(fc.sm.ctx,*ex,fc.sm.ctx.exprs[ex.a].s,want)
 
-_arg(fc *chk.FnCtx,id,exp uint,view bool=false) uint:
+_compat(fc *chk.FnCtx,ex *Expr,i,id,fr,to uint):
+ a=fc.sm.ctx.exprs[id]
+ _=ccall.check_iface_box(fc,id,fr,to,a.file,a.line,a.col,fc.sm.ctx.exprs[ex.a].s,i)
+
+_arg(fc *chk.FnCtx,ex *Expr,i,exp uint,view bool=false) uint:
+ id=fc.sm.ctx.cargs[ex.d+i].val
  t=check_expr(fc,id,exp)
  if exp!=NO && t!=exp:
-  if view && exp != NO && fstr.is_format_view_ty(fc.sm, exp) && fstr.borrow_arg(fc,id,exp): return exp
-  a=fc.sm.ctx.exprs[id]
-  _=ccall.check_iface_box(fc,id,t,exp,a.file,a.line,a.col)
+  if view && fstr.is_format_view_ty(fc.sm,exp) && fstr.borrow_arg(fc,id,exp): return exp
+  _compat(fc,ex,i,id,t,exp)
  t
 
 _fixed(fc *chk.FnCtx,ex *Expr,ret uint,a uint=NO,b uint=NO,c uint=NO,d uint=NO,view bool=true) uint:
@@ -17,7 +21,7 @@ _fixed(fc *chk.FnCtx,ex *Expr,ret uint,a uint=NO,b uint=NO,c uint=NO,d uint=NO,v
  _arity(fc,ex,n)
  for i..ex.ival:
   expected=if i==0: a elif i==1: b elif i==2: c elif i==3: d else: NO
-  _=_arg(fc,fc.sm.ctx.cargs[ex.d+i].val,expected,view)
+  _=_arg(fc,ex,i,expected,view)
  ret
 
 _mem(fc *chk.FnCtx,ex *Expr,bid uint) uint:
@@ -31,7 +35,9 @@ _mem(fc *chk.FnCtx,ex *Expr,bid uint) uint:
    t=check_expr(fc,id,NO); a=ctx.exprs[id]
    if t==T_ERR: continue
    if !sm.is_ptr(t):
-    if fc.report: err_code(ctx,"E116",a.file,a.line,a.col,pool.join3(&ctx.sp,"'",name,"' expects a pointer"))
+    if fc.report:
+     msg=f"'{name}' expects a pointer, got '{owned.diagnostic_type(sm,t)}'"
+     err_code(ctx,"E116",a.file,a.line,a.col,ctx.sp.take(&msg))
    elif bid!=BI_LOAD && sm.is_const_ptr(t) && fc.report:
     err_code(ctx,"E114",a.file,a.line,a.col,pool.join3(&ctx.sp,"'",name,"' cannot write through 'const' pointer"))
    else: inner=sm.tys[t].a
@@ -42,13 +48,14 @@ _mem(fc *chk.FnCtx,ex *Expr,bid uint) uint:
     if fc.report && view_coerce.is_owner_view(sm,vt,inner):
      msg=f"'store' requires an exact '{sm.fmt_ty(inner)}' value, not an implicit view of '{sm.fmt_ty(vt)}'"
      err_code(ctx,"E116",a.file,a.line,a.col,ctx.sp.take(&msg))
-    else: _=ccall.check_iface_box(fc,id,vt,inner,a.file,a.line,a.col)
+    else: _compat(fc,ex,i,id,vt,inner)
   elif bid==BI_MEMCPY && i==1:
    st=check_expr(fc,id,NO)
    if fc.report && st!=T_ERR && !sm.is_ptr(st):
     a=ctx.exprs[id]
-    err_code(ctx,"E116",a.file,a.line,a.col,"memcpy source expects a pointer")
-  elif i<n: _=_arg(fc,id,T_U64)
+    msg=f"memcpy source expects a pointer, got '{owned.diagnostic_type(sm,st)}'"
+    err_code(ctx,"E116",a.file,a.line,a.col,ctx.sp.take(&msg))
+  elif i<n: _=_arg(fc,ex,i,T_U64)
   else: _=check_expr(fc,id,T_U64)
  if bid!=BI_LOAD: T_VOID elif inner!=NO: inner else: T_U64
 
@@ -57,7 +64,7 @@ _heap(fc *chk.FnCtx,ex *Expr,resize bool) uint:
  _arity(fc,ex,if resize: 2 else: 1)
  for i..ex.ival:
   id=ctx.cargs[ex.d+i].val
-  if i!=0 { _=_arg(fc,id,if resize && i==1: T_U64 else: NO); continue }
+  if i!=0 { _=_arg(fc,ex,i,if resize && i==1: T_U64 else: NO); continue }
   t=check_expr(fc,id,NO)
   if !fc.report || t==T_ERR: continue
   name=ctx.exprs[ex.a].s; a=ctx.exprs[id]
@@ -80,7 +87,7 @@ _fd(fc *chk.FnCtx,ex *Expr,bid uint) uint:
     a=ctx.exprs[id]; name=ctx.exprs[ex.a].s
     msg=f"'{name}' expects 'int' or 'uint' fd, got '{sm.fmt_ty(t)}'"
     err_code(ctx,"E116",a.file,a.line,a.col,ctx.sp.take(&msg))
-  else: _=_arg(fc,id,if i==1: buf elif i==2 && buf!=NO: T_U64 else: NO)
+  else: _=_arg(fc,ex,i,if i==1: buf elif i==2 && buf!=NO: T_U64 else: NO)
  T_I64
 
 _spawn(fc *chk.FnCtx,ex *Expr) uint:
@@ -88,7 +95,7 @@ _spawn(fc *chk.FnCtx,ex *Expr) uint:
  _arity(fc,ex,2)
  for i..ex.ival:
   id=ctx.cargs[ex.d+i].val
-  if i!=0 { _=_arg(fc,id,if i==1: T_U64 else: NO); continue }
+  if i!=0 { _=_arg(fc,ex,i,if i==1: T_U64 else: NO); continue }
   t=check_expr(fc,id,NO)
   if !fc.report || t==T_ERR || t==T_U64: continue
   ft=sm.tys[t]
@@ -188,7 +195,7 @@ check(fc *chk.FnCtx,id uint,ex *Expr,bid,cty uint) uint uses alloc mem io:
   pu=sm.mk_ptr(false,T_U64); pi=sm.mk_ptr(false,T_I64)
   for i..ex.ival:
    t=if i==0: (if bid==BI_POLL: pi else: T_U64) elif i==1&&bid==BI_REACTOR: T_I64 elif i<=2: pu elif i==3: T_U64 elif i==4: T_I64 else: NO
-   _=_arg(fc,ctx.cargs[ex.d+i].val,t)
+   _=_arg(fc,ex,i,t)
   return T_I64
  if bid in BI_CRC32_U8,BI_CRC32_U32,BI_CRC32_U64:
   t=if bid==BI_CRC32_U8: T_U8 elif bid==BI_CRC32_U32: T_U32 else: T_U64
@@ -205,7 +212,7 @@ check(fc *chk.FnCtx,id uint,ex *Expr,bid,cty uint) uint uses alloc mem io:
   if ex.ival > 0:
    av = fc.sm.ctx.cargs[ex.d].val; aex = fc.sm.ctx.exprs[av]
    t0 = check_expr(fc, av, T_STR)
-   if t0 != T_STR: _=ccall.check_iface_box(fc, av, t0, T_STR, aex.file, aex.line, aex.col)
+   if t0 != T_STR: _compat(fc,ex,0,av,t0,T_STR)
    for i in 1..ex.ival: _=check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, NO)
    if fc.report && fc.sm.ctx.errs == prev_e:
     cv = consts.eval_const(fc.sm, fc.module, av, false, T_STR, fc.sub_s, fc.sub_n)
@@ -236,10 +243,11 @@ check(fc *chk.FnCtx,id uint,ex *Expr,bid,cty uint) uint uses alloc mem io:
    if fc.report && t0 != T_ERR:
     tt0 = fc.sm.tys[t0]
     if tt0.kind == K_PTR && tt0.flag: err_code(fc.sm.ctx, "E114", e0.file, e0.line, e0.col, "'sha256_block' cannot write through 'const' pointer")
-    elif tt0.kind != K_PTR || tt0.a != T_U32: err_code(fc.sm.ctx, "E116", e0.file, e0.line, e0.col, "'sha256_block' expects '*word' as argument 1")
+    elif tt0.kind!=K_PTR || tt0.a!=T_U32:
+     suggest.typed(sm,"E116",e0.file,e0.line,e0.col,"'sha256_block' expects '*word' as argument 1, got",t0)
   if ex.ival > 1:
-   a1 = fc.sm.ctx.cargs[ex.d + 1].val; e1 = fc.sm.ctx.exprs[a1]; t1 = check_expr(fc, a1, cpb)
-   _=ccall.check_iface_box(fc, a1, t1, cpb, e1.file, e1.line, e1.col)
+   a1=fc.sm.ctx.cargs[ex.d+1].val; t1=check_expr(fc,a1,cpb)
+   _compat(fc,ex,1,a1,t1,cpb)
   for i in 2..ex.ival: _=check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, NO)
   return T_VOID
  T_ERR

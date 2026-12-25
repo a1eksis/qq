@@ -229,7 +229,7 @@ impl Checker<'_> {
             } else if ctx.report && !ctx.in_trust && !ctx.declares_mem && ctx.inferred_ret_ca && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
                 self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             } else if prev != self.types.void && vt != self.types.void && !self.types.can_widen(vt, prev) && !self.types.can_widen(prev, vt) && ctx.report {
-                if let Some(e) = eid { self.check_resolved_expr(arena, ctx, e, vt, prev, span); }
+                if let Some(e) = eid { self.check_resolved_expr(arena, ctx, e, (vt, prev), span, None); }
                 else { self.diags.error("E116", span, format!("incompatible return types '{}' and '{}'", self.types.display(prev), self.types.display(vt))); }
             }
             ctx.inferred_ret = Some(u);
@@ -338,9 +338,9 @@ impl Checker<'_> {
             return;
         }
         if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 {
-            self.check_resolved_expr(arena, ctx, *e, from, to, arena.get_stmt(s).1);
+            self.check_resolved_expr(arena, ctx, *e, (from, to), arena.get_stmt(s).1, None);
         } else if !self.types.can_widen(from, to) && !self.is_owner_view(from, to) {
-            self.diags.error("E116", span, self.type_mismatch(None, from, to));
+            self.diags.error("E116", span, self.type_mismatch(None, from, to, None));
         }
     }
 

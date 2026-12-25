@@ -43,13 +43,26 @@ CASES = [
         "arg(false)", "atomic_store(p,true)", 'popcnt("x")', "sleep_ns(true)",
         'tcp_connect("x",1,i)', 'tcp_connect("x",1,false,true)',
         'tcp_connect("x",false)', "fd_set_nonblock(i,1)", "thread_spawn(false,u)",
-    ), "E116"),
+    ), "E116", must_contain=("argument 1 of 'puts' expects 'str', got 'uint'",
+                            "argument 4 of 'tcp_connect' expects 'int', got 'bool'")),
+    Case("builtin_call_origin", "cap", "check", "err:E116",
+         """shadow(puts fn(uint)): puts(false)
+nested(n uint) uint: align_up(n,align_up(false,n))
+extra() uses io: print_u(false,missing)
+""", min_count=3, allow_extra=("E111", "E108"), selfhost_strict=True,
+         must_contain=("type mismatch: expected 'uint', got 'bool'",
+                       "argument 1 of 'align_up' expects 'uint', got 'bool'",
+                       "argument 1 of 'print_u' expects 'uint', got 'bool'",
+                       "undefined identifier 'missing'"),
+         must_not_contain_re=r"argument 1 of 'puts'|argument 2 of 'align_up'"),
     _check("pointers", (
         "load(u)", "store(u,u)", "store(p,false)", "memzero(u,1)", "memzero(b,true)",
         "memcpy(b,u,1)", "memcpy(b,cb,false)", "atomic_load(u)", "free(u)",
         "realloc(b,false)", "close_fd(false)", "read_fd(i,u,1)", "write_fd(i,cb,false)",
         "run_proc(u,p,1)", "drop_val(u)",
-    ), "E116", must_contain=("memcpy source expects a pointer", "'load' expects a pointer")),
+    ), "E116", must_contain=("memcpy source expects a pointer, got 'uint'", "'load' expects a pointer, got 'uint'",
+                            "argument 2 of 'store' expects 'uint', got 'bool'",
+                            "argument 3 of 'write_fd' expects 'uint', got 'bool'")),
     _check("readonly", (
         "store(cp,u)", "memzero(cb,0)", "memcpy(cb,b,0)", "free(cb)", "realloc(cb,1)",
     ), "E114"),

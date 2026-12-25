@@ -38,13 +38,22 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_compat_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
+        self.check_compat_at(arena, ctx, eid, (from, to), span, None);
+    }
+
+    pub(super) fn check_builtin_arg(&mut self, ctx: &FnCtx, call: &super::call::CallSite<'_>, name: &str, index: usize, from: TyId, to: TyId) {
+        let id = call.args[index].value;
+        self.check_compat_at(call.arena, ctx, id, (from, to), call.arena.get_expr(id).1, Some((name, index)));
+    }
+
+    fn check_compat_at(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, (from, to): (TyId, TyId), span: Span, arg: Option<(&str, usize)>) {
         if ctx.report && from == self.types.u64_ && from != to && self.types.unwrap_opts(to) == self.types.i64_
             && self.fits_index(arena, ctx, eid) { return; }
-        self.check_resolved_expr(arena, ctx, eid, from, to, span);
+        self.check_resolved_expr(arena, ctx, eid, (from, to), span, arg);
     }
 
     // Delayed checks on block tails must not resolve names in a different scope.
-    pub(super) fn check_resolved_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
+    pub(super) fn check_resolved_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, (from, to): (TyId, TyId), span: Span, arg: Option<(&str, usize)>) {
         let to_in = self.types.unwrap_opts(to);
         if !ctx.report {
             if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(arena, sid, iid, span); }
@@ -94,12 +103,16 @@ impl Checker<'_> {
         if self.is_owned_closure(to) && self.is_owned_closure(from) && self.types.erased_signature(to).is_none() && self.types.erased_signature(from).is_none() {
             self.diags.error("E116", span, "type mismatch: each 'move' closure expression has a distinct type");
         } else {
-            self.diags.error("E116", span, self.type_mismatch(Some(eid), from, to));
+            self.diags.error("E116", span, self.type_mismatch(Some(eid), from, to, arg));
         }
     }
 
-    pub(super) fn type_mismatch(&self, eid: Option<ExprId>, from: TyId, to: TyId) -> String {
-        let mut msg = format!("type mismatch: expected '{}', got '{}'", self.diagnostic_type(to), self.diagnostic_type(from));
+    pub(super) fn type_mismatch(&self, eid: Option<ExprId>, from: TyId, to: TyId, arg: Option<(&str, usize)>) -> String {
+        let (want, got) = (self.diagnostic_type(to), self.diagnostic_type(from));
+        let mut msg = match arg {
+            Some((name, i)) => format!("argument {} of '{name}' expects '{want}', got '{got}'", i + 1),
+            None => format!("type mismatch: expected '{want}', got '{got}'"),
+        };
         // Cast to the payload. A plain value can widen to its optional type.
         let to = self.types.unwrap_opts(to);
         // Only name a local. Repeating a call or field access may read a different value.

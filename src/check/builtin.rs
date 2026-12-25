@@ -10,7 +10,7 @@ impl Checker<'_> {
             let exp = want.get(i).copied();
             let at = self.check_expr(call.arena, ctx, a.value, exp);
             if at != self.types.str_ && exp == Some(self.types.str_) && self.borrow_format(call.arena, ctx, a.value, at, self.types.str_) { continue; }
-            if let Some(et) = exp { self.check_compat_expr(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+            if let Some(et) = exp { self.check_builtin_arg(ctx, call, label, i, at, et); }
         }
     }
 
@@ -97,7 +97,7 @@ impl Checker<'_> {
                     let sp = call.arena.get_expr(a.value).1;
                     if k == 0 && ctx.report && t != u && !self.types.can_widen(t, fty) {
                         self.diags.error("E116", sp, format!("thread_spawn expects 'fn(uint)' or 'uint', got '{}'", self.types.display(t)));
-                    } else if k == 1 { self.check_compat_expr(call.arena, ctx, a.value, t, u, sp); }
+                    } else if k == 1 { self.check_builtin_arg(ctx, call, name, k, t, u); }
                 }
                 return u;
             }

@@ -352,7 +352,7 @@ impl Checker<'_> {
                         self.diags.error("E114", sp, format!("'{name}' cannot write through 'const' pointer"));
                     }
                     Ty::Ptr { inner, .. } => dst_inner = Some(inner),
-                    _ if ctx.report && at != self.types.error => self.diags.error("E116", sp, format!("'{name}' expects a pointer")),
+                    _ if ctx.report && at != self.types.error => self.diags.error("E116", sp, format!("'{name}' expects a pointer, got '{}'", self.diagnostic_type(at))),
                     _ => {}
                 }
             } else if b == Builtin::Store && i == 1 {
@@ -361,17 +361,17 @@ impl Checker<'_> {
                     if ctx.report && self.is_owner_view(vt, et) {
                         self.diags.error("E116", sp, format!("'store' requires an exact '{}' value, not an implicit view of '{}'", self.types.display(et), self.types.display(vt)));
                     } else {
-                        self.check_compat_expr(call.arena, ctx, a.value, vt, et, sp);
+                        self.check_builtin_arg(ctx, call, name, i, vt, et);
                     }
                 }
             } else if b == Builtin::MemCopy && i == 1 {
                 let st = self.check_expr(call.arena, ctx, a.value, None);
                 if ctx.report && st != self.types.error && !matches!(self.types.get(st), Ty::Ptr { .. }) {
-                    self.diags.error("E116", sp, "memcpy source expects a pointer");
+                    self.diags.error("E116", sp, format!("memcpy source expects a pointer, got '{}'", self.diagnostic_type(st)));
                 }
             } else {
                 let lt = self.check_expr(call.arena, ctx, a.value, Some(self.types.u64_));
-                if i < want { self.check_compat_expr(call.arena, ctx, a.value, lt, self.types.u64_, sp); }
+                if i < want { self.check_builtin_arg(ctx, call, name, i, lt, self.types.u64_); }
             }
         }
         if b == Builtin::Load { dst_inner.unwrap_or(self.types.u64_) } else { self.types.void }
@@ -390,7 +390,7 @@ impl Checker<'_> {
                     Ty::Ptr { is_const: false, inner } if inner == self.types.u32_ => {}
                     _ => self.diags.error("E116", sp, format!("'sha256_block' expects '*word' as argument 1, got '{}'", self.types.display(at))),
                 }
-            } else if i == 1 { self.check_compat_expr(call.arena, ctx, a.value, at, cpb, sp); }
+            } else if i == 1 { self.check_builtin_arg(ctx, call, "sha256_block", i, at, cpb); }
         }
         self.types.void
     }
@@ -411,7 +411,7 @@ impl Checker<'_> {
         }
         for (k, a) in call.args.iter().enumerate().skip(1) {
             let t = self.check_expr(call.arena, ctx, a.value, (is_realloc && k == 1).then_some(u));
-            if is_realloc && k == 1 { self.check_compat_expr(call.arena, ctx, a.value, t, u, call.arena.get_expr(a.value).1); }
+            if is_realloc && k == 1 { self.check_builtin_arg(ctx, call, name, k, t, u); }
         }
         if is_realloc { self.types.ptr(false, u8t) } else { self.types.void }
     }
@@ -430,7 +430,7 @@ impl Checker<'_> {
         for (k, a) in call.args.iter().enumerate().skip(1) {
             let exp = rest.get(k - 1).copied();
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_compat_expr(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+            if let Some(et) = exp { self.check_builtin_arg(ctx, call, name, k, at, et); }
         }
         i
     }

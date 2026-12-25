@@ -1,0 +1,62 @@
+import std/str
+import std/xml
+
+fn _bad(s str) bool:
+ sc=xml.scanner(s)
+ while true:
+  tok=sc.next() !bad_xml: return true
+  if tok.kind==xml.TokKind.eof: return false
+
+test "XML references stay valid across eight-byte scan boundaries":
+ for ref in ["&amp;", "&#65;", "&#x1f600;"]:
+  for n..17:
+   text=str.buf_from("<a>")
+   attr=str.buf_from("<a x=\"")
+   for _..n:
+    text.push_byte('x'); attr.push_byte('x')
+   text.push(ref); text.push("</a>")
+   attr.push(ref); attr.push("\"/>")
+   assert(!_bad(text.as_str())&&!_bad(attr.as_str()))
+
+test "XML rejects malformed references at every short text boundary":
+ for n..17:
+  text=str.buf_from("<a>")
+  for _..n: text.push_byte('x')
+  text.push("&amp</a>")
+  assert(_bad(text.as_str()))
+
+test "XML text rejects the forbidden CDATA terminator at scan boundaries":
+ for n..17:
+  text=str.buf_from("<a>")
+  for _..n: text.push_byte('x')
+  text.push("]]></a>")
+  assert(_bad(text.as_str()))
+
+test "XML text distinguishes literal and referenced brackets":
+ for s in ["<a>]]&amp;></a>", "<a>]]&gt;</a>", "<a>]]x></a>"]:
+  assert(!_bad(s))
+
+test "XML attribute scanning rejects less-than at scan boundaries":
+ for n..17:
+  attr=str.buf_from("<a x=\"")
+  for _..n: attr.push_byte('x')
+  attr.push("<b\"/>")
+  assert(_bad(attr.as_str()))
+
+test "XML references reject malformed numeric and named spellings":
+ for ref in ["&", "&;", "&#;", "&#x;", "&#xZZ;", "&#X41;", "&#0;", "&#55296;", "&#1114112;", "&foo bar;"]:
+  text=str.buf_from("<a>"); text.push(ref); text.push("</a>")
+  attr=str.buf_from("<a x=\""); attr.push(ref); attr.push("\"/>")
+  assert(_bad(text.as_str())&&_bad(attr.as_str()))
+
+test "XML reference scanning preserves ordinary XML character checks":
+ assert(_bad("<a x=\"left<right\"/>"))
+ assert(_bad("<a>left\x01right</a>"))
+ assert(!_bad("<a>&amp;&ampx;&foo:bar;&#65;&#x1f600;</a>"))
+
+test "XML unescape still resolves only the predefined named references":
+ known=xml.unescape("&amp;")?
+ assert(known.as_str()=="&")
+ failed=false
+ _=xml.unescape("&foo;") !bad_xml: failed=true
+ assert(failed)

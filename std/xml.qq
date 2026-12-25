@@ -3,6 +3,7 @@
 /// Performs zero DTD entity expansion (100% immune to Billion Laughs / XXE).
 
 import std/map
+import std/map_hash as mh
 import std/str_scan as ss
 import std/str
 import std/unicode
@@ -49,9 +50,6 @@ _is_xml_ws(c byte) bool: c==' '||c=='\t'||c=='\n'||c=='\r'
 
 _is_xml_byte(c byte) bool: c>=0x20||c=='\t'||c=='\n'||c=='\r'
 
-_is_xml_char(cp uint) bool:
- cp==0x9||cp==0xa||cp==0xd||(0x20 <=cp <=0xd7ff)||(0xe000 <=cp <=0xfffd)||(0x10000 <=cp <=0x10ffff)
-
 _scan_name(s str,start uint) uint: xn.scan_name(s,start)
 
 _skip_ws(s str,i uint) uint:
@@ -71,8 +69,28 @@ _check_xml_chars(s str) bool:
   c=s[i]
   if c<0x80 { if !_is_xml_byte(c): return false; i++; continue }
   cp=unicode.next(s,&i) !badutf8: return false
-  if !_is_xml_char(cp ?? 0): return false
+  if !xn.is_xml_char(cp ?? 0): return false
  true
+
+// Attribute scanning stops at its quote, validates references, and rejects '<'.
+_attr_content_end(s str,i uint,q byte) uint!bad_xml:
+ pat=q as uint*mh.SWAR_ONES
+ while s.len-i>=8:
+  w=ss.u64_at(s,i)
+  hits=mh.swar_eq(w,pat)|mh.swar_eq(w,0x2626_2626_2626_2626)|mh.swar_eq(w,0x3c3c_3c3c_3c3c_3c3c)
+  if hits!=0 { i+=ctz(hits)>>3; break }
+  i+=8
+ while i<s.len&&s[i]!=q:
+  if s[i]=='<': fail bad_xml
+  if s[i]=='&': i,_=xn.reference(s,i+1)?
+  else: i++
+ i
+
+_validate_entity_refs(s str)!bad_xml:
+ i=0
+ while i<s.len:
+  off=str.index_of_byte(s[i..],'&') else return
+  i+=off;i,_=xn.reference(s,i+1)?
 
 _attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
  i=_skip_ws(s,*pos)
@@ -85,10 +103,7 @@ _attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
  i=_skip_ws(s,i+1)
  if i>=s.len||!(s[i] in '"','\''): fail bad_xml
  q=s[i];i++;vs=i
- while i < s.len&&s[i]!=q:
-  c=s[i]
-  if c=='<'||!_is_xml_byte(c): fail bad_xml
-  i++
+ i=_attr_content_end(s,i,q)?
  if i>=s.len: fail bad_xml
  ve=i;i++
  if i < s.len&&!_is_xml_ws(s[i]): fail bad_xml
@@ -163,7 +178,11 @@ _validate_tags(s str,max_depth uint)!bad_xml:
  ts uint[128]; te uint[128]
  n=s.len; i=0; d=0
  while i < n:
-  if s[i]!='<' { off=str.index_of_byte(s[i..],'<') else break; i+=off }
+  if s[i]!='<' {
+   off=str.index_of_byte(s[i..],'<') ?? (n-i)
+   _validate_entity_refs(s[i..i+off])?
+   i+=off;if i==n: break
+  }
   if i+1>=n: fail bad_xml
   c1=s[i+1]
   if c1=='?':
@@ -248,7 +267,7 @@ Scanner.next() Tok!bad_xml:
    pos+=str.index_of_byte(s[pos..],'<') ?? (n-pos)
    raw=s[start..pos]
    if str.contains(raw,"]]>"): fail bad_xml
-   return Tok{kind=TokKind.text =raw}
+   return Tok{kind=TokKind.text raw=raw}
   start=pos
   if pos+1>=n: fail bad_xml
   c1=s[pos+1]
@@ -317,24 +336,6 @@ Scanner.next() Tok!bad_xml:
   return Tok{=kind name=s[ns..ne] raw=s[start..pos] attrs=raw_attrs}
  Tok{kind=TokKind.eof}
 
-_decode_char_ref(body str) uint!bad_xml:
- if body.len==0: fail bad_xml
- hex=body[0]=='x'
- i=if hex: 1 else: 0
- if i>=body.len: fail bad_xml
- cp=0
- while i < body.len:
-  c=body[i]
-  d=if str.is_digit(c): (c - '0') as uint
-  elif hex&&'a' <=c <='f': (c - 'a'+10) as uint
-  elif hex&&'A' <=c <='F': (c - 'A'+10) as uint
-  else: fail bad_xml
-  cp=cp * (if hex: 16 else: 10)+d
-  if cp > 0x10ffff: fail bad_xml
-  i++
- if !_is_xml_char(cp): fail bad_xml
- cp
-
 /// XML entity decode into `out`: decodes `&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`
 /// and numeric/hex character references (`&#123;`, `&#x1F600;`).
 /// Rejects unknown entities, surrogates, NUL (`&#0;`), and illegal XML 1.0 control chars.
@@ -345,13 +346,11 @@ unescape_into(s str,out *Buf)!bad_xml uses alloc:
   off=str.index_of_byte(s[i..],'&') else {out.push(s[i..]);return}
   if off > 0: out.push(s[i..i+off])
   amp=i+off
-  semi=str.index_of_byte(s[amp+1..],';') else {out.truncate(saved);fail bad_xml}
-  if semi==0 {out.truncate(saved);fail bad_xml}
-  ent=s[amp+1..amp+1+semi]
-  if ent[0]=='#':
-   cp=_decode_char_ref(ent[1..]) !bad_xml {out.truncate(saved);fail bad_xml}
+  end,cp=xn.reference(s,amp+1) !bad_xml {out.truncate(saved);fail bad_xml}
+  if cp!=0:
    unicode.push(out,cp) !_: {out.truncate(saved);fail bad_xml}
   else:
+   ent=s[amp+1..end-1]
    b=match ent:
     "lt": '<'
     "gt": '>'
@@ -360,7 +359,7 @@ unescape_into(s str,out *Buf)!bad_xml uses alloc:
     "apos": '\''
     _: {out.truncate(saved);fail bad_xml}
    out.push_byte(b)
-  i=amp+1+semi+1
+  i=end
 
 /// XML entity decode: decodes XML 1.0 entities and character references into a fresh `Buf`.
 unescape(s str) Buf!bad_xml uses alloc:
@@ -389,7 +388,7 @@ escape_into(s str,out *Buf) uses alloc:
    cp=unicode.next(s,&nxt) !badutf8:
     if i > run: out.push(s[run..i])
     out.push("\xef\xbf\xbd"); i++; run=i; continue
-   if !_is_xml_char(cp ?? 0):
+   if !xn.is_xml_char(cp ?? 0):
     if i > run: out.push(s[run..i])
     out.push("\xef\xbf\xbd"); run=nxt
    i=nxt

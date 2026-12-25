@@ -1,4 +1,4 @@
-/// XML 1.0 Fifth Edition NameStartChar and NameChar (productions 4 and 4a).
+/// XML 1.0 Fifth Edition characters, names and references.
 import std/unicode
 
 _start(cp uint) bool:
@@ -20,3 +20,30 @@ pkg scan_name(s str,start uint) uint:
   if !_start(cp)&&(i==start||!_extra(cp)): break
   i=nxt
  i
+
+pkg is_xml_char(cp uint) bool:
+ cp==0x9||cp==0xa||cp==0xd||(0x20 <=cp <=0xd7ff)||(0xe000 <=cp <=0xfffd)||(0x10000 <=cp <=0x10ffff)
+
+// Scan after '&'. Return the byte after ';' and the scalar, or zero for a name.
+// Names stay unresolved until the caller explicitly asks to unescape them.
+pkg reference(s str,i uint) (uint,uint)!bad_xml:
+ if i>=s.len: fail bad_xml
+ if s[i]!='#':
+  if s[i]=='a'&&s.len-i>=4&&s[i..i+4]=="amp;": return (i+4,0)
+  end=scan_name(s,i)
+  if end==i||end==s.len||s[end]!=';': fail bad_xml
+  return (end+1,0)
+ i++
+ hex=i<s.len&&s[i]=='x'
+ if hex: i++
+ start=i; cp=0
+ while i<s.len&&s[i]!=';':
+  c=s[i]
+  d=if '0'<=c<='9': (c-'0') as uint
+  elif hex&&'a'<=(c|32)<='f': ((c|32)-'a'+10) as uint
+  else: fail bad_xml
+  cp=cp*(if hex: 16 else: 10)+d
+  if cp>0x10ffff: fail bad_xml
+  i++
+ if i==start||i==s.len||!is_xml_char(cp): fail bad_xml
+ (i+1,cp)

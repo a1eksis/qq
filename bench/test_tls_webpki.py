@@ -221,18 +221,34 @@ def certificates():
     keypair("upper", "secp384r1")
     sign("upper", "p384", ca, "sha384")
     keypair("lower", "prime256v1")
-    sign("lower", "upper", ca, "sha384")
+    issuing = ca.replace("CA:TRUE", "CA:TRUE,pathlen:0")
+    sign("lower", "upper", issuing, "sha384")
     keypair("chain", "prime256v1")
     sign("chain", "lower", ee + "subjectAltName=IP:" + IP, "sha256")
-    intermediates = Path("lower.pem").read_bytes() + Path("upper.pem").read_bytes()
-    Path("issuers.pem").write_bytes(intermediates)
-    openssl("verify", "-purpose", "sslserver", "-CAfile", "p384.pem", "-untrusted", "issuers.pem",
-            "-verify_ip", IP, "chain.pem")
-    with Path("chain.pem").open("ab") as peer:
-        peer.write(intermediates)
+    # A second certificate for upper has insufficient path length to issue lower.
+    Path("short.csr").symlink_to("upper.csr")
+    sign("short", "p384", issuing, "sha384")
+    leaf = Path("chain.pem").read_bytes()
+    for name, order in [("chain", ("lower", "upper")), ("scrambled", ("upper", "p256", "lower")),
+                        ("limited", ("short", "p256", "lower"))]:
+        extra = b"".join(Path(part + ".pem").read_bytes() for part in order)
+        Path("issuers.pem").write_bytes(extra)
+        Path(name + ".pem").write_bytes(leaf + extra)
+        if name != "chain":
+            Path(name + ".key").symlink_to("chain.key")
+        try:
+            openssl("verify", "-purpose", "sslserver", "-CAfile", "p384.pem", "-untrusted", "issuers.pem",
+                    "-verify_ip", IP, name + ".pem")
+        except subprocess.CalledProcessError as err:
+            if name != "limited" or b"error 25" not in err.stderr:
+                raise
+        else:
+            if name == "limited":
+                raise AssertionError("OpenSSL should reject an excessive intermediate path length")
     Path("indexed").mkdir()
     Path("indexed/root.pem").write_bytes(b"# Local CA\n" + Path("rsa.pem").read_bytes() + b"# End of CA file\n")
     openssl("rehash", "indexed")
+    Path("roots").symlink_to("indexed", target_is_directory=True)
     openssl("verify", "-purpose", "sslserver", "-CApath", "indexed", "-verify_ip", IP, "rsa-leaf.pem")
     openssl("verify", "-purpose", "sslserver", "-CAfile", "p256.pem", "-verify_hostname", "localhost", "ec-leaf.pem")
 
@@ -427,6 +443,10 @@ def main():
             os.chdir(here)
         pooled(build("pooled", POOLED), tmp)
         for suite, leaf, ca, host, result in [
+            (AES128, "scrambled", "p384.pem", IP, "accept"),
+            (AES128, "scrambled", "p256.pem", IP, "reject"),
+            (AES128, "limited", "p384.pem", IP, "reject"),
+            (AES256, "rsa-leaf", "roots", IP, "accept"),
             (AES256, "cross-curve", "p384.pem", IP, "accept"),
             (AES128, "current-leaf", "legacy.pem", IP, "accept"),
             (AES128, "zero-leaf", "legacy.pem", IP, "reject"),

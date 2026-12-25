@@ -76,23 +76,32 @@ _verify_signature(child,issuer _tls_x509.Certificate) bool:
 _ca_ok(c _tls_x509.Certificate,now int) bool:
  c.valid_at(now)&&c.has_basic_constraints&&c.is_ca&&(!c.has_key_usage||c.key_cert_sign)&&(!c.has_eku||c.server_auth)
 
-_nonself_ca_below(chain []_tls_x509.Certificate,issuer_index uint) uint:
- count=0
- for i in 1..issuer_index:
-  if !_tls_name.equal_parsed(chain[i].subject,chain[i].issuer): count++
- count
+_step(cert _tls_x509.Certificate) uint:
+ (cert.is_ca&&!_tls_name.equal_parsed(cert.subject,cert.issuer)) as uint
 
-_child_ok(child,issuer _tls_x509.Certificate,now int,ca_below uint) bool:
- if !_ca_ok(issuer,now)||!_tls_name.equal_parsed(child.issuer,issuer.subject): return false
- if issuer.path_len>=0&&(issuer.path_len as uint)<ca_below: return false
- _verify_signature(child,issuer)
+_issued_by(child,issuer _tls_x509.Certificate,below uint) bool:
+ if issuer.path_len>=0&&(issuer.path_len as uint)<below: return false
+ _tls_name.equal_parsed(child.issuer,issuer.subject)&&_verify_signature(child,issuer)
 
-_anchor_matches(chain []_tls_x509.Certificate,anchor _tls_x509.Certificate,now int) bool:
- if chain.len==0||!_ca_ok(anchor,now): return false
- top=chain[chain.len-1]
- if top.der==anchor.der: return true
- if anchor.path_len>=0&&(anchor.path_len as uint)<_nonself_ca_below(chain,chain.len): return false
- _tls_name.equal_parsed(top.issuer,anchor.subject)&&_verify_signature(top,anchor)
+// RFC 8446 section 4.4.2 permits extra or reordered certificates after the leaf.
+// Among valid paths to a certificate, the fewest non-self-issued CAs below it
+// gives every later issuer the most path length remaining. Visit each entry once.
+_reachable(chain []_tls_x509.Certificate,now int,below []uint):
+ // A completed entry includes its own cost when tested against a local root.
+ done bool[_tls_x509.MAX_CHAIN_DEPTH]
+ below[0]=0
+ for i in 1..chain.len: below[i]=chain.len
+ for _..chain.len:
+  best=chain.len; child=0
+  for i..chain.len:
+   if !done[i]&&below[i]<best: { best=below[i]; child=i }
+  if best==chain.len: break
+  done[child]=true
+  count=best+_step(chain[child])
+  below[child]=count
+  for i in 1..chain.len:
+   if done[i]||count>=below[i]: continue
+   if _ca_ok(chain[i],now)&&_issued_by(chain[child],chain[i],count): below[i]=count
 
 _leaf_ok(leaf _tls_x509.Certificate,host str,now int) bool:
  leaf.valid_at(now)&&leaf.matches(host)&&leaf.server_auth&&!leaf.is_ca&&(!leaf.has_key_usage||leaf.digital_signature)
@@ -102,17 +111,17 @@ _leaf_ok(leaf _tls_x509.Certificate,host str,now int) bool:
 verify_server_chain(chain []_tls_x509.Certificate,host str,now int,bundle str) bool uses alloc:
  if chain.len==0||chain.len>_tls_x509.MAX_CHAIN_DEPTH||bundle.len==0||bundle.len>_tls_pem.MAX_BUNDLE_BYTES: return false
  if !_leaf_ok(chain[0],host,now): return false
- // Every prefix through the last verified issuer is a possible path to a local root.
- valid=1
- while valid<chain.len&&_child_ok(chain[valid-1],chain[valid],now,_nonself_ca_below(chain,valid)): valid++
+ below uint[_tls_x509.MAX_CHAIN_DEPTH]
+ _reachable(chain,now,below[..])
  certs=_tls_pem.certs(bundle)
  while certs.next() as der:
-  if anchor=_tls_x509.parse_anchor(der.as_str()):
-   // A transmitted root that matches the bundle needs no second signature check.
-   prefix=valid
-   while prefix>0:
-    if _anchor_matches(chain[..prefix],anchor,now): return true
-    prefix-=1
+  anchor=_tls_x509.parse_anchor(der.as_str()) else continue
+  if !_ca_ok(anchor,now): continue
+  // A transmitted anchor is already linked to the leaf. Avoid checking its child twice.
+  for i in 1..chain.len:
+   if below[i]<chain.len&&chain[i].der==anchor.der: return true
+  for i..chain.len:
+   if below[i]<chain.len&&_issued_by(chain[i],anchor,below[i]): return true
  false
 
 /// Reads a PEM CA bundle or an OpenSSL hash directory with a 32 MiB aggregate cap.
@@ -164,17 +173,16 @@ _test_bundle(der str) str.Buf uses alloc:
  pem
 
 test "path length excludes self-issued intermediates and counts ordinary CAs":
- leaf=_tls_x509.Certificate{}
  name="\x30\x13\x31\x11\x30\x0f\x06\x03\x55\x04\x03\x13\x08rollover"
- self_issued=_tls_x509.Certificate{subject=name issuer=name}
- root=_tls_x509.Certificate{}
- chain _tls_x509.Certificate[3]=[leaf,self_issued,root]
- assert(_nonself_ca_below(chain[..],2)==0)
- chain[1].subject="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x13\x02CA"
- chain[1].issuer="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x0c\x02ca"
- assert(_nonself_ca_below(chain[..],2)==0)
- chain[1].issuer="CN=previous"
- assert(_nonself_ca_below(chain[..],2)==1)
+ cert=_tls_x509.Certificate{subject=name issuer=name is_ca=true}
+ assert(_step(cert)==0)
+ cert.subject="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x13\x02CA"
+ cert.issuer="\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x0c\x02ca"
+ assert(_step(cert)==0)
+ cert.issuer=name
+ assert(_step(cert)==1)
+ cert.is_ca=false
+ assert(_step(cert)==0)
 
 test "CA EKU must permit server authentication":
  ca=_tls_x509.Certificate{not_before=1 not_after=9 has_basic_constraints=true is_ca=true has_key_usage=true key_cert_sign=true has_eku=true server_auth=false}

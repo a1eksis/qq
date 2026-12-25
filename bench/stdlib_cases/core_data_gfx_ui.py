@@ -350,7 +350,7 @@ mut g_fz_cnt uint = 0
 fz_cb(s []byte) uses state:
  g_fz_cnt += s.len + 1
 
-main() uses alloc io mem state:
+main() uses alloc io mem state sync:
  use out = str.buf_new()
  // 1) std/cli adversarial edge cases
  av str[11] = ["qq", "-o", "--", "--u=18446744073709551616", "--i=-9223372036854775809", "-5", "-=bad", "--=bad", "-k=1", "-k=2", "--"]

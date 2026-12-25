@@ -19,16 +19,17 @@ pkg dig2(s str,o,lo,hi uint) bool:
  v=_pair(s,o)
  v<100&&lo<=v<=hi
 
-// RFC 3339 §5.7 permits a leap second only at UTC month end. Check the
-// position, leaving the historical announcement schedule to the caller.
-_leap_minute(zone str,minute,day,last uint) bool:
+// RFC 3339 §5.7 places leap seconds at June or December month end in UTC.
+// Offsets move that instant into the adjacent local month when necessary.
+_leap_minute(zone str,minute,day,last,month uint) bool:
  offset=0
  if zone.len==6:
   offset=_pair(zone,1)*60+_pair(zone,4)
-  if zone[0]=='+'&&offset>0: return day==1&&minute+1==offset
- day==last&&minute+offset==1439
+  if zone[0]=='+'&&offset>0:
+   return day==1&&month in 1,7&&minute+1==offset
+ day==last&&month in 6,12&&minute+offset==1439
 
-_time_kind(t str,day,last uint) toml.ValKind:
+_time_kind(t str,day,last,month uint) toml.ValKind:
  if t.len<8||t[2]!=':'||t[5]!=':': return .none_
  h=_pair(t,0); m=_pair(t,3); sec=_pair(t,6)
  if h>23||m>59||sec>60: return .none_
@@ -40,7 +41,7 @@ _time_kind(t str,day,last uint) toml.ValKind:
  if zone[0] in 'Z','z':
   if zone.len!=1: return .none_
  elif zone.len!=6||!(zone[0] in '+','-')||_pair(zone,1)>23||zone[3]!=':'||_pair(zone,4)>59: return .none_
- if sec==60&&!_leap_minute(zone,h*60+m,day,last): return .none_
+ if sec==60&&!_leap_minute(zone,h*60+m,day,last,month): return .none_
  .offset_datetime
 
 _days_in_month(y, m uint) uint:
@@ -66,8 +67,8 @@ _bare_slow(v str) toml.ValKind:
   if mo==0||mo>12: return .none_
   last=_days_in_month(y,mo); day=_pair(v,8)
   if day==0||day>last: return .none_
-  return if n==10: .date elif v[10] in 'T','t',' ': _time_kind(v[11..],day,last) else: .none_
- if n>=8&&v[2]==':': return _time_kind(v,0,0)
+  return if n==10: .date elif v[10] in 'T','t',' ': _time_kind(v[11..],day,last,mo) else: .none_
+ if n>=8&&v[2]==':': return _time_kind(v,0,0,0)
  neg=v[0]=='-'; r=v[(if v[0]=='+'||neg: 1 else: 0)..]
  if r.len==0: return .none_
  if r=="inf"||r=="nan": return .float_

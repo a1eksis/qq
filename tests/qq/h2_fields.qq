@@ -5,13 +5,16 @@ import std/str
 import std/vec
 
 // Supply complete peer frames on loopback so even the old receiver never waits on a silent socket.
-_accepts(block str, bound word, settings str = "") bool!net|badh2 uses io net alloc:
+_accepts(block str, bound word, settings str = "", split uint = 0) bool!net|badh2 uses io net alloc:
  cfg=h2.default_config(); cfg.clear_settings(); cfg.add_setting(h2.SET_MAX_HDR_LIST,bound)
  ln=net.listen("127.0.0.1",0)?
  cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?
  srv=ln.accept()?
  h2.write_frame(&srv,h2.FT_SETTINGS,0,0,settings)?
- h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,block)?
+ if split>0:
+  h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_STREAM,1,block[..split])?
+  h2.write_frame(&srv,h2.FT_CONT,h2.FL_END_HEADERS,1,block[split..])?
+ else: h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,block)?
  rq=h2.request("GET","example.test","http","/")
  _=cli.send_timeout(&cfg,&rq,0,3000) !badh2: return false !limit: return false
  true
@@ -21,6 +24,14 @@ test "H2 field section size counts 32 bytes per field after HPACK decoding":
  b=str.buf_new()
  hpack.enc_indexed(&b,8); hpack.enc_lit_noidx(&b,0,"x","1")
  assert(_accepts(b.as_str(),76)? && !_accepts(b.as_str(),75)?)
+
+test "HTTP/2 counts decoded fields even when HPACK Huffman coding expands the value":
+ // 160 tildes at 13 bits each. The decoded section costs 42 + 33 + 160 octets.
+ b=str.buf_from("\x88\x00\x01x")
+ value=str.repeat("~",160)
+ hpack.enc_int(&b,7,0x80,260); hpack.enc_huf(&b,value.as_str())
+ for cut in [0,6,235]:
+  assert(_accepts(b.as_str(),235,split=cut)? && !_accepts(b.as_str(),234,split=cut)?)
 
 test "H2 accepts a peer disabling push and rejects a server enabling it":
  assert(_accepts("\x88",128,"\x00\x02\x00\x00\x00\x00")?)

@@ -179,9 +179,6 @@ _valid_req(r *H2Req) bool: h2_hdr.valid_req(r.method,r.authority,r.scheme,r.path
 /// Validates RFC 9113 §8.3.1 & §8.5 decoded HTTP/2 request header block (pseudo-header order, uniqueness, authority/path rules, and regular fields).
 validate_req_headers(pool str,hdrs *vec.Vec<hpack.Hdr>) bool: h2_hdr.validate_req_headers(pool,hdrs)
 
-_finish_hdrs(dt *hpack.DynTable,max_hdr_list uint,hblk str,hdr_es bool,got_hdr *bool,got_end *bool,interim *uint,has_cl *bool,cl_val *uint,resp *H2Resp) bool uses alloc:
- h2_hdr.finish_hdrs(dt,max_hdr_list,hblk,hdr_es,got_hdr,got_end,interim,has_cl,cl_val,&resp.status,&resp.hdr_buf,&resp.hdrs)
-
 // Send connection and stream credit in one write. A closed stream needs no further credit.
 _send_winupd(c *net.TcpStream,sid word,inc uint,final bool,dl uint)!net uses io net:
  wb byte[26]; _frame_header(wb[..],4,FT_WINUPD,0,0); write_u32_be(wb[..],9,inc)
@@ -322,17 +319,20 @@ H2Conn._proc_hdr(sid word,max_hl uint,f *Frame,hblk *str.Buf,in_hdr,hdr_es,got_e
  ps=f.payload.as_str()
  if f.ftype==FT_HEADERS:
   f.sid==sid&&!*got_end&&(!*got_hdr||(f.flags&FL_END_STREAM)!=0) else badh2
-  sp=_strip_pad(ps,f.flags) else badh2
-  if (f.flags&FL_PRIORITY)!=0 { sp.len>=5&&(read_u32_be(sp,0)&_MAX_WIN)!=(sid as uint) else badh2; sp=sp[5..] }
-  sp.len<=max_hl else limit
-  *hdr_es=(f.flags&FL_END_STREAM)!=0; *in_hdr=(f.flags&FL_END_HEADERS)==0; *cont_n=0
-  if *in_hdr { hblk.clear(); hblk.push(sp) }
-  else: _finish_hdrs(&dt,max_hl,sp,*hdr_es,got_hdr,got_end,interim,has_cl,cl_val,resp) else badh2
- else:
-  *cont_n<_MAX_CONT else limit; *cont_n=*cont_n+1
-  ps.len<=max_hl-hblk.len else limit
-  hblk.push(ps); *in_hdr=(f.flags&FL_END_HEADERS)==0
-  if !*in_hdr { _finish_hdrs(&dt,max_hl,hblk.as_str(),*hdr_es,got_hdr,got_end,interim,has_cl,cl_val,resp) else badh2; hblk.clear() }
+  ps=_strip_pad(ps,f.flags) else badh2
+  if (f.flags&FL_PRIORITY)!=0 { ps.len>=5&&(read_u32_be(ps,0)&_MAX_WIN)!=(sid as uint) else badh2; ps=ps[5..] }
+  *hdr_es=(f.flags&FL_END_STREAM)!=0; *cont_n=0
+ else { *cont_n<_MAX_CONT else limit; *cont_n=*cont_n+1 }
+ // HPACK uses at most 30 bits per byte. Four times the decoded budget also covers length prefixes and table updates.
+ ps.len+hblk.len<=4*max_hl else limit
+ *in_hdr=(f.flags&FL_END_HEADERS)==0
+ if *in_hdr { hblk.push(ps); return }
+ if hblk.len>0 { hblk.push(ps); ps=hblk.as_str() }
+ if !h2_hdr.finish_hdrs(&dt,max_hl,ps,*hdr_es,got_hdr,got_end,interim,has_cl,cl_val,&resp.status,&resp.hdr_buf,&resp.hdrs):
+  // Keep the previous error tag when a large block still fails after decoding.
+  if ps.len>max_hl: fail limit
+  fail badh2
+ hblk.clear()
 /// Releases the HPACK table and closes the TCP stream.
 H2Conn.close() uses alloc io { dt.close(); c.close() }
 

@@ -2,7 +2,7 @@
 /// 1) 1..6 stmt pure leaf functions & methods (`tot`, `_swar_*`, `_wymix*`, `_u64_le`, `is_*`, `rgba`, etc.)
 /// 2) 1..6 stmt void leaf helpers (`_csort`, `DrawList.clear`, `w_u32_le`, etc.)
 /// 3) 1-expr `bool` leaf predicate branch fusion (`try_inline_br_call`)
-/// 4) Small `?T` scalar-optional leaf inlining (`Ring.pop()` in `if x = f():`, `while x = f():`, `f() ?? d`, calls)
+/// 4) Small `?T` scalar leaves and forwarding wrappers in `if x = f():`, `while x = f():`, `f() ?? d`, calls
 /// 5) Small fallible void leaf inlining directly inside `catch` (`Ring.push(v) catch { full: ... }`)
 
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
@@ -34,7 +34,6 @@ _inl_pop(g *XGen, sv *InlSave):
  if g.debug { g.inline_parent = g.sites[g.inline_parent - 1].parent; g.here = sv.here }
  g.sp_ptr.len = sv.sp_n; g.sp_len.len = sv.sp_n
  reset_tmp(g, sv.tcur)
-
 _unwrap_body_expr(sm *Sema, sid uint) uint:
  st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
  be = if st.kind == SK_EXPR: st.a elif st.kind == SK_RETURN && st.a != NO: st.a else: NO
@@ -42,11 +41,9 @@ _unwrap_body_expr(sm *Sema, sid uint) uint:
   ex = sm.ctx.exprs[be]
   if ex.kind == EK_TRUST && ex.b == 1 { st2 = sm.ctx.stmts[sm.ctx.ids[ex.a]]; be = if st2.kind == SK_EXPR: st2.a elif st2.kind == SK_RETURN && st2.a != NO: st2.a else: NO }
  be
-
 _unwrap_tail_if(sm *Sema, sid uint) uint:
  st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
  if st.kind == SK_IF: st.a else: NO
-
 _is_pure_if_id(sm *Sema, if_id, rty, lim uint, nodes *uint) bool:
  d = sm.ctx.ifs[if_id]
  if d.has_bind || d.el_n > 1 || d.th_n != 1 || d.eb_n != 1 || !is_scalar(sm, rty): return false
@@ -57,7 +54,6 @@ _is_pure_if_id(sm *Sema, if_id, rty, lim uint, nodes *uint) bool:
   els = sm.ctx.stmts[sm.ctx.ids[el.b_s]]
   if els.kind != SK_EXPR || !_is_pure_leaf(sm, el.cond, 0, lim, nodes, false) || !_is_pure_leaf(sm, els.a, 0, lim, nodes, false): return false
  _is_pure_leaf(sm, d.cond, 0, lim, nodes, false) && _is_pure_leaf(sm, ts.a, 0, lim, nodes, false) && _is_pure_leaf(sm, es.a, 0, lim, nodes, false)
-
 _addr_needs_slot(sm *Sema, id uint) bool:
  cur = id
  for _s..32:
@@ -67,7 +63,6 @@ _addr_needs_slot(sm *Sema, id uint) bool:
   if ex.kind == EK_INDEX && !ex.flag && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY { cur = ex.a; continue }
   return ei.rk == RK_LOCAL || ei.rk == RK_SELF || (ei.rk == RK_WITH_FIELD && ei.r3 == 0)
  true
-
 _is_pure_leaf(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool:
  if id == NO || depth > 14 || *nodes >= lim: return false
  if drop_plan.expr_acts(sm, id).1 > 0 || drop_plan.has_temp(sm, id): return false
@@ -99,16 +94,13 @@ _is_pure_leaf(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool:
   return false
  if k == EK_TRUST && ex.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[ex.a]]; return st.kind == SK_EXPR && _is_pure_leaf(sm, st.a, depth + 1, lim, nodes, allow_if) }
  k == EK_IF && allow_if && _is_pure_if_id(sm, ex.a, sm.einfo[id].ty, lim, nodes)
-
 _forward_call_leaf(sm *Sema, fid, id, lim uint) bool:
  ex = sm.ctx.exprs[id]; if ex.kind != EK_CALL: return false
  ci = sm.einfo[ex.a]; if ci.rk != RK_FN && ci.rk != RK_METHOD: return false
  f = sm.fns[ci.r1]; if f.recv != NO || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret != sm.fns[fid].ret || f.ret != sm.einfo[id].ty || ex.ival != f.par_n: return false
  nodes = 0; for i..ex.ival { av = sm.ctx.cargs[ex.d + i].val; if !_is_pure_leaf(sm, av, 1, lim, &nodes, false): return false }; true
 _args_inline_ok(sm *Sema, fid, ival uint) bool: ival == sm.fns[fid].par_n && !drop_plan.fn_has_drops(sm, fid)
-
 can_inline_fn(g *XGen, fid uint, is_m, allow_if bool) bool uses mem: can_inline_fn_at(g, fid, is_m, allow_if, g.loops.len > 0)
-
 can_inline_fn_at(g *XGen, fid uint, is_m, allow_if, in_loop bool) bool uses mem:
  if fid == g.cur_fn || g.inl_depth >= 2: return false
  sm = g.sm; f = sm.fns[fid]
@@ -147,7 +139,6 @@ can_inline_fn_at(g *XGen, fid uint, is_m, allow_if, in_loop bool) bool uses mem:
  if be != NO: return _is_pure_leaf(sm, be, 0, lim, &nodes, allow_if)
  if !allow_if || !is_scalar(sm, f.ret): return false
  iid = _unwrap_tail_if(sm, lsid); iid != NO && _is_pure_if_id(sm, iid, f.ret, lim, &nodes)
-
 _bind_inl_self(g *XGen, ex Expr, ci ExprInfo, body_cf bool, new_self *uint, new_sreg *uint) uses alloc mem:
  sm = g.sm; all_cf = true
  for aj..ex.ival:
@@ -164,7 +155,6 @@ _bind_inl_self(g *XGen, ex Expr, ci ExprInfo, body_cf bool, new_self *uint, new_
   if bp != 0 && all_cf && (body_cf || _is_cs_reg(g.is_win, bp)) { *new_sreg = bp; return }
   x64_expr.emit_val(g, base, 0); *new_self = alloc_tmp(g, 8, 8); st64_fp(g, RAX, *new_self)
  else { x64_expr.emit_addr(g, base); *new_self = alloc_tmp(g, 8, 8); st64_fp(g, RAX, *new_self) }
-
 _alloc_inl_greg(g *XGen, ug *uint, ok_r89 bool) uint:
  if *ug == 0xffff: return 0
  if !g.is_win:
@@ -401,7 +391,9 @@ can_inline_ropt(g *XGen, fid uint, is_m bool) bool uses mem:
   elif !_is_mut_s(sm, sid, f.par_n, &nl, &nodes): return false
  if nl != f.nlocals: return false
  be = _unwrap_body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1])
- be != NO && sm.einfo[be].ty == inn && _is_pure_leaf(sm, be, 0, 36, &nodes, false) && is_call_free(sm, be)
+ if be == NO: return false
+ if sm.einfo[be].ty == inn: return _is_pure_leaf(sm, be, 0, 36, &nodes, false) && is_call_free(sm, be)
+ f.body_n == 1 && f.nlocals == f.par_n && g.release && _forward_call_leaf(sm, fid, be, 36)
 
 /// Inlines a small `?T` leaf call. If `br_none` is true, pushes `none` branches onto `g.brs` and leaves `T` in `RAX`.
 /// If `br_none` is false, writes the `?T` struct into `dst` (or new temp) and leaves its address in `RAX`.
@@ -426,10 +418,19 @@ try_inline_ropt(g *XGen, eid, dst uint, br_none bool) bool uses alloc mem:
   elif st.kind == SK_ASSIGN && si.is_new: _emit_inl_loc(g, si.var_id, st.c, si.var_ty, true, false, &ux, &ug)
   else: x64_stmt.emit_stmt(g, sid)
  inn = sm.unwrap_opt(f.ret)
- x64_expr.emit_coerce(g, _unwrap_body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1]), inn, 0)
+ tail = _unwrap_body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1])
+ tail_opt = false
+ if br_none && sm.einfo[tail].ty == f.ret && _forward_call_leaf(sm, fid, tail, 36) {
+  if !try_inline_ropt(g, tail, 0, true) {
+   x64_expr.emit_val(g, tail, 0); g.a.mov_rr(R10, RAX); isz = sm.ty_size(inn)
+   g.a.load(R11, R10, isz as int, 1); g.a.test_(R11, R11); g.brs.push(g.a.jcc_rel32(CC_E))
+   g.a.load(RAX, R10, 0, isz); norm_reg(g, RAX, inn)
+  }
+ } elif !br_none && sm.einfo[tail].ty == f.ret && _forward_call_leaf(sm, fid, tail, 36) { x64_expr.emit_coerce(g, tail, f.ret, r_dst); tail_opt = true }
+ else: x64_expr.emit_coerce(g, tail, inn, 0)
  if !br_none:
   isz = sm.ty_size(inn)
-  st_fp_scalar(g, RAX, r_dst, inn); g.a.mov_ri64(RCX, 1); st_fp_scalar(g, RCX, r_dst - isz, if (isz & 7) == 0: T_U64 else: T_U8)
+  if !tail_opt { st_fp_scalar(g, RAX, r_dst, inn); g.a.mov_ri64(RCX, 1); st_fp_scalar(g, RCX, r_dst - isz, if (isz & 7) == 0: T_U64 else: T_U8) }
   if g.brs.len > b_none { j_dn = g.a.jmp_rel32(); patch_brs(g, b_none); emit_zero_fp(g, r_dst, sm.ty_size(ei.ty)); g.a.patch_here(j_dn) }
   fp_addr(g, RAX, r_dst)
  _inl_pop(g, &sv); if !br_none: emit_expr_acts(g, eid)

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,6 +18,10 @@ mut calls uint = 0
 
 leaf(x uint) uint: x * 3 + 7
 forward(x uint) uint: leaf(x)
+maybe(x uint) ?uint:
+ if (x & 3) == 0: return none
+ x * 5 + 1
+forward_opt(x uint) ?uint: maybe(x)
 touch(v bool) bool uses state:
  calls++
  v
@@ -31,9 +36,87 @@ main() int uses io alloc state:
  c = true || forward_bool(true)
  d = false || forward_bool(true)
  io.println(f"sum={total} calls={calls} bools={a}{b}{c}{d}")
+ opt_total = 0; opt_hits = 0
+ for i..200000:
+  if v = forward_opt(i):
+   opt_total += v; opt_hits++
+ io.println(f"optional={opt_total} hits={opt_hits}")
  0
 '''
-EXPECTED = b"sum=60001100000 calls=2 bools=falsefalsetruetrue\n"
+EXPECTED = b"sum=60001100000 calls=2 bools=falsefalsetruetrue\noptional=75000150000 hits=150000\n"
+OPTIONAL_VALUE_SOURCE = r'''
+import std/io
+maybe(x uint) ?uint:
+ if (x & 3) == 0: return none
+ x * 5 + 1
+forward_opt(x uint) ?uint: maybe(x)
+main() int uses io alloc:
+ total = 0
+ for i..1000:
+  value = forward_opt(i)
+  total += value ?? 0
+ io.println(f"assigned={total}")
+ 0
+'''
+OPTIONAL_VALUE_EXPECTED = b"assigned=1875750\n"
+FALLBACK_SOURCE = r'''
+import std/io
+import std/str
+forward_find(hay, needle str) ?uint: str.find(hay, needle)
+main() int uses io alloc:
+ hay = "prefix-target-end"; total = 0; found = 0; missing = 0
+ for i..10000:
+  if v = forward_find(hay, "target"):
+   total += v; found++
+  if forward_find(hay, "absent") == none: missing++
+ io.println(f"found={total}/{found} missing={missing}")
+ 0
+'''
+FALLBACK_EXPECTED = b"found=70000/10000 missing=10000\n"
+SIGNED_FALLBACK_SOURCE = r'''
+import std/io
+slow(x int) ?int:
+ a = x + 1; b = a + 1; c = b + 1; d = c + 1; e = d + 1; f = e + 1
+ if x < 0: return x
+ none
+forward_signed(x int) ?int: slow(x)
+main() int uses io alloc:
+ total int = 0; hits = 0
+ for i..4:
+  x = (i as int) - 2
+  if v = forward_signed(x):
+   total += v; hits++
+ io.println(f"signed={total} hits={hits}")
+ 0
+'''
+SIGNED_FALLBACK_EXPECTED = b"signed=-3 hits=2\n"
+CHAIN_SOURCE = r'''
+import std/io
+maybe(x uint) ?uint:
+ if (x & 3) == 0: return none
+ x * 5 + 1
+forward_opt(x uint) ?uint: maybe(x)
+forward_opt2(x uint) ?uint: forward_opt(x)
+main() int uses io alloc:
+ total = 0; hits = 0
+ for i..1000:
+  if v = forward_opt2(i):
+   total += v; hits++
+ io.println(f"chain={total} hits={hits}")
+ 0
+'''
+CHAIN_EXPECTED = b"chain=1875750 hits=750\n"
+SHAPE_SOURCE = r'''
+maybe(x uint) ?uint:
+ if (x & 3) == 0: return none
+ x * 5 + 1
+forward_opt(x uint) ?uint: maybe(x)
+main() int uses alloc:
+ total = 0
+ for i..1000:
+  if v = forward_opt(i): total += v
+ if total == 1875750: 0 else: 1
+'''
 ADDRESS_SOURCE = r'''
 import std/io
 get(p *uint) uint uses mem: *p
@@ -54,6 +137,36 @@ def run(args: list[str], *, env: dict[str, str] | None = None) -> subprocess.Com
     return result
 
 
+def build_verified(qq: Path, out: Path, name: str, source: str, expected: bytes,
+                   env: dict[str, str]) -> Path:
+    src, exe, receipt = out / f"{name}.qq", out / name, out / f"{name}_receipt.json"
+    src.write_text(source)
+    run([str(qq), "build", "--release", "-g", "-O3", "--verify-output", "-t", "x86_64-linux",
+         "--receipt", str(receipt), "-o", str(exe), str(src)], env=env)
+    output = subprocess.check_output([exe], env=env)
+    if output != expected:
+        raise AssertionError((name, output, expected))
+    proof = json.loads(receipt.read_text())
+    if not proof["backend_verified"]:
+        raise AssertionError(f"{name} direct output was not verified")
+    print(f"PASS {name} verified={proof['verified_functions']} functions/{proof['verified_instructions']} instructions")
+    return exe
+
+
+def transfers_to(assembly: str, symbol: str) -> bool:
+    target = re.escape(symbol)
+    return re.search(rf"\b(?:call|jmp)(?:q)?\b[^\n]*<{target}(?:\+[^>]*)?>", assembly) is not None
+
+
+def has_non_address_memory_operand(assembly: str) -> bool:
+    for line in assembly.splitlines():
+        if re.search(r"\blea\w*\b", line):
+            continue
+        if re.search(r"\([^)]*%[a-z0-9]+\)", line):
+            return True
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -66,29 +179,24 @@ def main() -> int:
     env["QQ_STD"] = str(ROOT / "std")
     with tempfile.TemporaryDirectory(prefix="qq_x64_forward_") as temp:
         out = Path(temp)
-        src, exe, receipt = out / "forward.qq", out / "forward", out / "receipt.json"
-        src.write_text(SOURCE)
-        run([str(qq), "build", "--release", "-g", "-O3", "--verify-output", "-t", "x86_64-linux",
-             "--receipt", str(receipt), "-o", str(exe), str(src)], env=env)
-        output = subprocess.check_output([exe], env=env)
-        if output != EXPECTED:
-            raise AssertionError((output, EXPECTED))
-        proof = json.loads(receipt.read_text())
-        if not proof["backend_verified"]:
-            raise AssertionError("direct output was not verified")
+        exe = build_verified(qq, out, "forward", SOURCE, EXPECTED, env)
         assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(exe)]).stdout
-        if "call" in assembly and "<forward>" in assembly:
-            raise AssertionError("forwarding wrapper call remains in main")
-        print(f"PASS verified={proof['verified_functions']} functions/{proof['verified_instructions']} instructions")
-        addr_src, addr_exe, addr_receipt = out / "address.qq", out / "address", out / "address_receipt.json"
-        addr_src.write_text(ADDRESS_SOURCE)
-        run([str(qq), "build", "--release", "-g", "-O3", "--verify-output", "-t", "x86_64-linux",
-             "--receipt", str(addr_receipt), "-o", str(addr_exe), str(addr_src)], env=env)
-        addr_output = subprocess.check_output([addr_exe], env=env)
-        if addr_output != ADDRESS_EXPECTED:
-            raise AssertionError((addr_output, ADDRESS_EXPECTED))
-        if not json.loads(addr_receipt.read_text())["backend_verified"]:
-            raise AssertionError("address-taking wrapper output was not verified")
+        for symbol in ("forward", "forward_opt", "maybe"):
+            if transfers_to(assembly, symbol):
+                raise AssertionError(f"forwarding leaf call to {symbol} remains in main")
+        shape = build_verified(qq, out, "shape", SHAPE_SOURCE, b"", env)
+        shape_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(shape)]).stdout
+        if has_non_address_memory_operand(shape_assembly):
+            raise AssertionError("optional forwarding result still uses a stack temporary")
+        build_verified(qq, out, "address", ADDRESS_SOURCE, ADDRESS_EXPECTED, env)
+        build_verified(qq, out, "optional_value", OPTIONAL_VALUE_SOURCE, OPTIONAL_VALUE_EXPECTED, env)
+        build_verified(qq, out, "fallback", FALLBACK_SOURCE, FALLBACK_EXPECTED, env)
+        build_verified(qq, out, "signed_fallback", SIGNED_FALLBACK_SOURCE, SIGNED_FALLBACK_EXPECTED, env)
+        chain = build_verified(qq, out, "chain", CHAIN_SOURCE, CHAIN_EXPECTED, env)
+        chain_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(chain)]).stdout
+        for symbol in ("forward_opt2", "forward_opt"):
+            if transfers_to(chain_assembly, symbol):
+                raise AssertionError(f"forwarding wrapper call to {symbol} remains in chain main")
     return 0
 
 

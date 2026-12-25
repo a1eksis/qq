@@ -1,0 +1,34 @@
+/// Fold complete byte lanes only where every individual load is allowed.
+import cgen.*; import tys.*
+
+pkg emit(g *CGen, eid, lhs, rhs, ty uint) bool uses alloc mem:
+ m = bk_util.or_load(g.sm, lhs, rhs, ty, &g.elid, g.unchecked)
+ if m.width == 0: return false
+ wide = m.width == 8
+ crc = wide && !m.big && eid == g.crc_operand
+ if crc { g.load_crc = true; g.load32 = true }
+ elif wide: g.load64 = true
+ else: g.load32 = true
+ widen = !wide && g.sm.tys[ty].a == 64
+ if widen: ew(g, "((uint64_t)")
+ if m.big:
+  g.usage.builtins[if wide: BI_BSWAP64 else: BI_BSWAP32] = true
+  ew(g, if wide: "qq_bswap64(" else: "qq_bswap32(")
+ ew(g, if crc: "qq_crc_le64(&(" elif wide: "qq_le64(&(" else: "qq_le32(&(")
+ cval.emit_lval(g, m.first.ieid)
+ ew(g, "))")
+ if m.big: ewb(g, ')')
+ if widen: ewb(g, ')')
+ true
+
+pkg helpers(g *CGen) uses alloc mem:
+ for i..2:
+  if !(if i == 0: g.load32 else: g.load64): continue
+  t = if i == 0: "uint32_t" else: "uint64_t"
+  w(g, "static inline "); w(g, t); w(g, if i == 0: " qq_le32" else: " qq_le64")
+  w(g, "(const uint8_t *p){"); w(g, t); w(g, " v;\n")
+  w(g, "#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__)\n")
+  w(g, "memcpy(&v,p,sizeof v);\n#else\nv=0;for(unsigned i=0;i<sizeof v;++i)v|=(")
+  w(g, t); w(g, ")p[i]<<(8*i);\n#endif\nreturn v;}\n")
+ // Slicing-by-eight consumes the upper four bytes independently. Keep those lanes visible to the C optimizer.
+ if g.load_crc: w(g, "static inline uint64_t qq_crc_le64(const uint8_t *p){return qq_le32(p)|((uint64_t)p[4]<<32)|((uint64_t)p[5]<<40)|((uint64_t)p[6]<<48)|((uint64_t)p[7]<<56);}\n")

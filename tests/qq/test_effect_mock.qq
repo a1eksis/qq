@@ -152,6 +152,18 @@ test "MemFs persistent and one-shot fault injection":
  retry = m.read("/cfg.toml")?
  testing.eq_s(retry.as_str(), "ok=true", "fail_once clears on second attempt")
 
+test "MockClock crosses the epoch during suspend without advancing monotonic time":
+ c=mock.clock(-2,500_000)
+ start=c.now()
+ c.suspend(time.from_us(1500))
+ assert(c.unix_ms_i64()?==-1&&(c.unix_ms() !badtime: 7)==7)
+ assert(c.since_boot()?.as_ns()==2_000_000&&c.elapsed_since(start).is_zero())
+ c.advance_ns(500_000)
+ assert(c.unix_ms_i64()?==0&&c.unix_ms()?==0)
+ c.fail_unix_ms(true)
+ c.advance_ms(1)
+ assert((c.unix_ms_i64() !badtime: 7)==7&&c.since_boot()?.as_ms()==3)
+
 test "MockClock freeze, sub-ms carry, wall jumps, badtime, and zero-wait sleep":
  c = mock.clock(1_700_000_000_000, 10_000)
  t0 = c.now()

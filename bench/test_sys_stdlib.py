@@ -251,6 +251,37 @@ def run(cmd, cwd, env, expect=0):
     return p
 
 
+def check_clocks(qq: Path, tmp: Path, settings: dict) -> None:
+    # A valid -1 ms must stay distinct from both a failed clock read and the old unsigned API.
+    (tmp / "clock.qq").write_text("""import std/time
+main()!badtime uses io:
+ assert(time.unix_ms_i64()?==-1)
+ assert((time.unix_ms() !badtime: 7)==7)
+ assert(time.unix_ms_i64()?==-9223372036854775807)
+ assert(time.unix_ms_i64()?==9223372036854775807)
+ for _..4: assert((time.unix_ms_i64() !badtime: 7)==7)
+ assert(time.since_boot()?.as_ns()==1234000000)
+ assert((time.since_boot() !badtime: time.from_ns(7)).as_ns()==7)
+""")
+    (tmp / "clock_stub.c").write_text("""#define _GNU_SOURCE
+#include <time.h>
+int __wrap_clock_gettime(clockid_t id, struct timespec *out) {
+    static const struct timespec wall[] = {
+        {-1,999999999}, {-1,999999999}, {-9223372036854776LL,193000000},
+        {9223372036854775LL,807999999}, {-9223372036854776LL,191999999},
+        {9223372036854775LL,808000000}, {0,1000000000}
+    };
+    static unsigned w, b;
+    if (id==CLOCK_REALTIME && w<sizeof wall/sizeof *wall) { *out=wall[w++]; return 0; }
+    if (id==CLOCK_BOOTTIME && b++==0) { *out=(struct timespec){1,234999999}; return 0; }
+    return -1;
+}
+""")
+    run([qq, "build", "--release", "-t", "c11", "-o", "clock.c", "clock.qq"], tmp, settings)
+    run(["cc", "-O1", "clock.c", "clock_stub.c", "-Wl,--wrap=clock_gettime", "-o", "clock"], tmp, settings)
+    run([tmp / "clock"], tmp, settings)
+
+
 def check_close_errors(qq: Path, tmp: Path, settings: dict) -> None:
     # A successful write can report an error at close after the descriptor is released.
     (tmp / "close.qq").write_text("""import std/fs
@@ -343,6 +374,8 @@ def main() -> None:
             mode_file.write_bytes(b"nested")
             mode_file.chmod(0o640)
 
+        if platform.system() == "Linux":
+            check_clocks(qq, tmp, env)
         run([qq, "check", "--dead", "--warn-leaks", prog], tmp, env)
 
         # User code must remain zero-trust and zero-uses-mem.

@@ -88,6 +88,10 @@ live_clock() LiveClock: LiveClock{}
 LiveClock.now() time.Instant uses io: time.now()
 /// Reads host wall time in milliseconds since the Unix epoch.
 LiveClock.unix_ms() uint!badtime uses io: time.unix_ms()?
+/// Reads signed Unix milliseconds, including times before 1970.
+LiveClock.unix_ms_i64() int!badtime uses io: time.unix_ms_i64()?
+/// Reads time since boot, including system suspend.
+LiveClock.since_boot() time.Dur!badtime uses io: time.since_boot()?
 /// Sleeps on the host thread for `d`.
 LiveClock.sleep(d time.Dur) uses sync: time.sleep(d)
 
@@ -383,9 +387,10 @@ _advance_wall(a int, delta uint) int:
  rank = math.checked_add_u64((a as uint)^sign,delta) else return 0x7fff_ffff_ffff_ffff
  (rank^sign) as int
 
-/// A frozen clock with separate monotonic and wall time and a log of virtual sleeps.
+/// A frozen clock with separate monotonic, boot and wall time and a log of virtual sleeps.
 struct MockClock:
  _mono time.Instant
+ _boot time.Dur
  _unix_ms int
  _wall_sub_ns uint
  _slept time.Dur
@@ -393,9 +398,9 @@ struct MockClock:
  _auto_advance bool
  _fail_wall bool
 
-/// Starts a clock at `unix_ms` wall milliseconds and `mono_ns` monotonic nanoseconds.
+/// Starts wall time at `unix_ms` milliseconds and both elapsed clocks at `mono_ns` nanoseconds.
 clock(unix_ms int = 0, mono_ns uint = 0) MockClock:
- MockClock{_mono=time.Instant{ns=mono_ns} _unix_ms=unix_ms _auto_advance=true}
+ MockClock{_mono=time.Instant{ns=mono_ns} _boot=time.from_ns(mono_ns) _unix_ms=unix_ms _auto_advance=true}
 
 /// Releases the recorded sleep log buffer.
 MockClock.close() uses alloc: _sleep_log.close()
@@ -411,28 +416,42 @@ MockClock.unix_ms() uint!badtime uses io:
  if _fail_wall || _unix_ms < 0: fail badtime
  _unix_ms as uint
 
+/// Returns signed Unix milliseconds unless faulted or set to the reserved minimum.
+MockClock.unix_ms_i64() int!badtime uses io:
+ !_fail_wall&&_unix_ms!=(0x8000_0000_0000_0000 as int) else badtime
+ _unix_ms
+
+/// Returns time since boot, including suspend, rounded down to whole milliseconds.
+MockClock.since_boot() time.Dur!badtime uses io: time.from_ms(_boot.as_ms())
+
 /// Sets wall-clock Unix milliseconds directly without altering monotonic time (supports backward jumps).
 MockClock.set_unix_ms(ms int) { _unix_ms = ms; _wall_sub_ns = 0 }
 
-/// Toggles deterministic `badtime` failure on `unix_ms()`.
+/// Toggles deterministic `badtime` failure on both wall clocks.
 MockClock.fail_unix_ms(should_fail bool): _fail_wall = should_fail
 
 /// Configures whether `sleep` auto-advances virtual time (default `true`).
 MockClock.set_auto_advance(enabled bool): _auto_advance = enabled
 
-/// Advances both clocks, carrying fractional milliseconds into the next wall-clock tick.
-MockClock.advance_ns(ns uint):
- _mono = _mono.add(time.from_ns(ns))
+/// Advances all clocks, carrying fractional milliseconds into the next wall-clock tick.
+MockClock.advance_ns(ns uint): advance(time.from_ns(ns))
+
+/// Advances boot and wall time while the monotonic clock stays paused.
+MockClock.suspend(d time.Dur):
+ _boot = _boot.add(d)
+ ns = d.as_ns()
  sub = _wall_sub_ns + ns%1_000_000
  _wall_sub_ns = sub%1_000_000
  _unix_ms = _advance_wall(_unix_ms,ns/1_000_000 + sub/1_000_000)
 
-/// Advances both clocks by `d`.
-MockClock.advance(d time.Dur): advance_ns(d.as_ns())
+/// Advances all clocks by `d`.
+MockClock.advance(d time.Dur) { _mono = _mono.add(d); suspend(d) }
 
-/// Advances both clocks by whole milliseconds. Each clock saturates independently.
+/// Advances all clocks by whole milliseconds. Each clock saturates independently.
 MockClock.advance_ms(ms uint):
- _mono = _mono.add(time.from_ms(ms))
+ d = time.from_ms(ms)
+ _mono = _mono.add(d)
+ _boot = _boot.add(d)
  _unix_ms = _advance_wall(_unix_ms,ms)
 
 /// Records a virtual sleep of `d` and advances virtual time without blocking the OS thread.

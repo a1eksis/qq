@@ -787,6 +787,21 @@ main() uint uses io:
  sum
 """,
         ),
+        # A byte covers every slot of a 256-element array and one past a 255-element array.
+        (
+            "iteration_element_bounds",
+            0x05,
+            True,
+            """main() uint:
+ src byte[3] = [1, 0, 255]
+ full uint[256]
+ short uint[255]
+ for value in src:
+  full[value]++
+  short[value]++
+ full[255]
+""",
+        ),
     ]
     for name, want_code, check_wasm, src in runtime_trap_probes:
         _assert_trap_3_backends(qq, td, name, src, want_code, check_wasm=check_wasm)
@@ -812,12 +827,13 @@ main() uint uses io:
         r = _run([qq, "run", "--release", "-t", target, str(range_break)], td)
         assert r.returncode == 30, ("range_break_unproved_inv", target, r.returncode, r.stdout, r.stderr)
 
-    # Failed loop assumptions must also leave complete, consistent verification summaries.
+    # Keep the counts for proved and retained loop checks consistent.
     loop_reports = {
         "nested_unproved_inv_div_zero": (3, 0, 0, "div"),
         "range_continue_unproved_inv_oob": (2, 0, 0, "bounds"),
         "range_break_unproved_inv": (2, 0, 0, "bounds"),
         "range_call_mutates_inv_divisor": (2, 0, 0, "div"),
+        "iteration_element_bounds": (1, 2, 2, "bounds"),
     }
     for name, (unknown, proved, elidable, kind) in loop_reports.items():
         p = td / f"adv_{name}.qq"

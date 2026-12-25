@@ -102,9 +102,9 @@ _forward_call_leaf(sm *Sema, fid, id, lim uint) bool:
 _args_inline_ok(sm *Sema, fid, ival uint) bool: ival == sm.fns[fid].par_n && !drop_plan.fn_has_drops(sm, fid)
 can_inline_fn(g *XGen, fid uint, is_m, allow_if bool) bool uses mem: can_inline_fn_at(g, fid, is_m, allow_if, g.loops.len > 0)
 can_inline_fn_at(g *XGen, fid uint, is_m, allow_if, in_loop bool) bool uses mem:
- if fid == g.cur_fn || g.inl_depth >= 2: return false
+ if fid == g.cur_fn: return false
  sm = g.sm; f = sm.fns[fid]
- if f.body_n < 1 || f.body_n > 6 || (!in_loop && f.body_n > 2) || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.ret_lid != NO: return false
+ if f.body_n < 1 || f.body_n > 6 || (!in_loop && f.body_n > 2) || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.ret_lid != NO || (g.inl_depth >= 2 && (f.body_n != 1 || !is_scalar(sm, f.ret) || sm.is_float(f.ret))): return false
  if !g.is_raw && (bk_util.is_run_proc_stderr(g.sm, &f) || cgen_proc.is_capture_proc(g.sm, &f) || test_hooks.is_thread(&f) || cgen_isa.is_std_bytes_crc32_str(g.sm, &f)): return false
  if g.con.has_any(fid, f.req_n, f.ens_n, g.release, g.unchecked): return false
  if f.ret == T_VOID || (!is_scalar(sm, f.ret) && (f.body_n != 1 || sm.ty_size(f.ret) > 16)) || (is_m && f.recv == NO): return false
@@ -116,9 +116,10 @@ can_inline_fn_at(g *XGen, fid uint, is_m, allow_if, in_loop bool) bool uses mem:
   if f.nlocals > f.par_n: return false
   sid0 = sm.ctx.ids[f.body_s]; be = _unwrap_body_expr(sm, sid0)
   if be == NO:
-   if !allow_if || !is_scalar(sm, f.ret): return false
+   if !allow_if || !is_scalar(sm, f.ret) || g.inl_depth >= 2: return false
    iid = _unwrap_tail_if(sm, sid0); nodes = 0; return iid != NO && _is_pure_if_id(sm, iid, f.ret, 22, &nodes)
   bee = sm.ctx.exprs[be]; nodes = 0; lim = if bee.kind == EK_BINARY && bee.a == BO_OR: 72 elif !in_loop: 18 else: 28
+  if g.inl_depth >= 2 && !is_call_free(sm, be): return false
   if bee.kind == EK_BINARY && bee.a == BO_OR && bk_util.or_load(sm, bee.b, bee.c, f.ret, &g.elid, g.unchecked).width != 0: return true
   return _is_pure_leaf(sm, be, 0, lim, &nodes, allow_if) || (g.release && _forward_call_leaf(sm, fid, be, lim))
  lim = if !in_loop: 20 elif f.body_n <= 2: 28 else: 48; nodes = 0; nl = f.par_n

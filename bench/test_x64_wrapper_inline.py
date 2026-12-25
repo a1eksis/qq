@@ -18,6 +18,7 @@ mut calls uint = 0
 
 leaf(x uint) uint: x * 3 + 7
 forward(x uint) uint: leaf(x)
+forward2(x uint) uint: forward(x)
 maybe(x uint) ?uint:
  if (x & 3) == 0: return none
  x * 5 + 1
@@ -30,7 +31,7 @@ forward_bool(v bool) bool uses state:
 
 main() int uses io alloc state:
  total = 0
- for i..200000: total += forward(i)
+ for i..200000: total += forward2(i)
  a = false && forward_bool(true)
  b = true && forward_bool(false)
  c = true || forward_bool(true)
@@ -145,6 +146,21 @@ main() int uses io alloc state:
  0
 '''
 STATEFUL_EXPECTED = b"sum=24 calls=4\n"
+CALL_FREE_GUARD_SOURCE = r'''
+import std/io
+mut calls uint = 0
+touch(v bool) bool uses state:
+ calls++
+ v
+stateful_leaf(v bool) bool uses state: touch(v)
+stateful_mid1(v bool) bool uses state: stateful_leaf(v)
+stateful_mid2(v bool) bool uses state: stateful_mid1(v)
+main() int uses io alloc state:
+ result = stateful_mid2(true)
+ io.println(f"calls={calls} result={result}")
+ 0
+'''
+CALL_FREE_GUARD_EXPECTED = b"calls=1 result=true\n"
 FLOAT_FORWARD_SOURCE = r'''
 import std/io
 slow_f64(a f64, b f64) ?f64:
@@ -261,7 +277,7 @@ def main() -> int:
         out = Path(temp)
         exe = build_verified(qq, out, "forward", SOURCE, EXPECTED, env)
         assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(exe)]).stdout
-        for symbol in ("forward", "forward_opt", "maybe"):
+        for symbol in ("forward2", "forward", "leaf", "forward_opt", "maybe"):
             if transfers_to(assembly, symbol):
                 raise AssertionError(f"forwarding leaf call to {symbol} remains in main")
         shape = build_verified(qq, out, "shape", SHAPE_SOURCE, b"", env)
@@ -278,10 +294,17 @@ def main() -> int:
         for symbol in ("forward_opt2", "forward_opt"):
             if transfers_to(chain_assembly, symbol):
                 raise AssertionError(f"forwarding wrapper call to {symbol} remains in chain main")
+        if not transfers_to(chain_assembly, "maybe"):
+            raise AssertionError("non-leaf optional function was inlined at depth 2")
         stateful = build_verified(qq, out, "stateful", STATEFUL_SOURCE, STATEFUL_EXPECTED, env)
         stateful_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(stateful)]).stdout
         if not transfers_to(stateful_assembly, "side"):
             raise AssertionError("stateful optional leaf call was removed from main")
+        call_free_guard = build_verified(qq, out, "call_free_guard", CALL_FREE_GUARD_SOURCE,
+                                         CALL_FREE_GUARD_EXPECTED, env)
+        call_free_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(call_free_guard)]).stdout
+        if not transfers_to(call_free_assembly, "stateful_leaf"):
+            raise AssertionError("effectful depth-2 forwarding call was removed from main")
         float_fwd = build_verified(qq, out, "float_forward", FLOAT_FORWARD_SOURCE, FLOAT_FORWARD_EXPECTED, env)
         float_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(float_fwd)]).stdout
         if not transfers_to(float_assembly, "slow_f64"):

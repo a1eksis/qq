@@ -88,7 +88,7 @@ def check(tool, base, seed, home):
     sentinel = work / "host-sentinel"
     sentinel.write_bytes(b"unchanged")
     original = sentinel.stat()
-    settings = dict(HOME=str(home), PATH=os.defpath, TMPDIR=str(temp), QQ_STD=str(ROOT / "std"),
+    settings = dict(HOME=str(home), PATH=os.environ.get("PATH", os.defpath), TMPDIR=str(temp), QQ_STD=str(ROOT / "std"),
                     QQ_NO_CACHE="1", QQ_CACHE=str(home / "pkg"))
 
     def run(*args, code=0, binary=tool):

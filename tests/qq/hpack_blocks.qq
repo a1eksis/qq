@@ -56,3 +56,32 @@ test "All byte values survive every HPACK Huffman bit offset":
   hs.clear()
   hpack.decode_block(wire.as_str(), 1, &out, &hs)?
   assert(hs.len == 1 && hpack.hdr_val(out.as_str(), hs[0]) == src)
+
+test "HPACK replacement staging does not retain evicted table storage":
+ dt = hpack.dyn_table(4096)
+ fill = str.repeat("v", 479)
+ for _..8: dt.add("x", fill.as_str())
+ before = dt.pool.cap
+ assert(dt.size == 4096 && before == 3840)
+ out = str.buf_new(); hs = vec.new<hpack.Hdr>()
+ hpack.decode_block_dyn(&dt, "\x20\x3f\xe1\x1f\x40\x01a\x01b\xbe", 2, &out, &hs)?
+ assert(dt.size == 34 && dt.max_size == 4096 && dt.pool.len == 2)
+ assert(dt.pool.cap < before && out == "abab" && hs.len == 2)
+
+ dt = hpack.dyn_table(4096)
+ fill = str.repeat("v", 223)
+ for _..16: dt.add("x", fill.as_str())
+ assert(dt.size == 4096 && dt.pool.cap == 3584)
+ large = str.repeat("Q", 2064); block = str.buf_new()
+ hpack.enc_lit_inc(&block, 77, "", large.as_str()); hpack.enc_indexed(&block, 62)
+ out.clear(); hs.clear()
+ bad_block = str.buf_from(block.as_str()); bad_block.push_byte(0x80)
+ failed = false
+ hpack.decode_block_dyn(&dt, bad_block.as_str(), 2, &out, &hs) !badhpack: failed = true
+ assert(failed && dt.size == 4096 && dt.pool.len == 3584 && dt.entries.len == 16)
+ assert(dt.head == 0 && out.len == 0 && hs.len == 0)
+ hpack.decode_block_dyn(&dt, block.as_str(), 2, &out, &hs)?
+ assert(dt.size == 3889 && dt.pool.len == 3633 && dt.pool.cap < 4096)
+ assert(hs.len == 2 && hpack.hdr_name(out.as_str(), hs[0]) == "x")
+ assert(hpack.hdr_val(out.as_str(), hs[0]) == large.as_str())
+ assert(hpack.hdr_name(out.as_str(), hs[1]) == "x" && hpack.hdr_val(out.as_str(), hs[1]) == large.as_str())

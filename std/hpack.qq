@@ -214,16 +214,16 @@ DynTable._set_max(m uint,pending bool) bool uses alloc:
 
 /// Copies a header into the table, clearing the table if the entry alone exceeds the limit.
 DynTable.add(name,val str) uses alloc:
- if _insert(name.len,val.len,false) { pool.push(name); pool.push(val) }
+ if _make_room(name.len,val.len,false) { _insert(name.len,val.len); pool.push(name); pool.push(val) }
 
-// Reserve metadata first. The caller appends the field bytes on success.
-DynTable._insert(nl,vl uint,pending bool) bool uses alloc:
- if nl>_U64_MAX-32||vl>_U64_MAX-32-nl { _evict(0,pending); return false }
- es=nl+vl+32
- if es>max_size { _evict(0,pending); return false }
- _evict(max_size-es,pending)
+DynTable._make_room(nl,vl uint,pending bool) bool uses alloc:
+ if max_size<32||nl>max_size-32||vl>max_size-32-nl { _evict(0,pending); return false }
+ _evict(max_size-32-nl-vl,pending); true
+
+// Reserve metadata first. The caller appends the field bytes.
+DynTable._insert(nl,vl uint) uses alloc:
  entries.push(Hdr{pool.len nl pool.len+nl vl})
- size+=es; true
+ size+=nl+vl+32
 
 /// Returns offsets into the current pool, counting from 1 for the newest entry.
 DynTable.get(di uint) ?Hdr: entries[_index(di)?]
@@ -351,14 +351,16 @@ _dec_block_inner(original *DynTable,data str,max_hdrs,max_bytes uint,out *str.Bu
   vo=no+nl
   if !_dec_str(data,&pos,out,rem-nl): return false
   h=Hdr{no nl vo out.len-vo}
-  if inc:
-   // Stage only if an unfinished block would relocate the old storage.
+  if inc&&dt._make_room(nl,h.vlen,!copied&&pos<data.len):
    if !copied&&pos<data.len&&(dt.entries.len==dt.entries.cap||out.len-no>dt.pool.cap-dt.pool.len):
-    staged=DynTable{head=original.head size=original.size max_size=original.max_size hard_max=original.hard_max}
-    staged.entries.extend_slice(original.entries[..]); staged.pool.push(original.pool.as_str())
+    staged=DynTable{size=original.size max_size=original.max_size hard_max=original.hard_max}
+    if original.size>0:
+     cut=original.entries[original.head].noff
+     staged.entries.extend_slice(original.entries[original.head..]); staged.pool.push(original.pool.as_str()[cut..])
+     for i..staged.entries.len { e=staged.entries[i]; e.noff-=cut; e.voff-=cut; staged.entries.set(i,e) }
     dt=&staged; copied=true
    // The name and value already occupy one span in the decoded output.
-   if dt._insert(nl,h.vlen,!copied&&pos<data.len): dt.pool.push(out.as_str()[no..])
+   dt._insert(nl,h.vlen); dt.pool.push(out.as_str()[no..])
   hdrs.push(h); cnt++
  if copied { original.close(); *original=staged }
  true

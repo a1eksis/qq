@@ -94,6 +94,50 @@ impl Checker<'_> {
         le || re
     }
 
+    pub(in super::super) fn global_escape(&mut self, sc: &mut SCtx, span: Span, arg: Span, ai: usize, kind: &str, ptr_reports: std::ops::Range<usize>) {
+        let msg = format!("{kind} may store a local reference in a global (pass a value or borrow global data)");
+        let origin = crate::span::EffectOrigin {
+            span: arg, reason: format!("argument {} borrows local data", ai + 1), chain: Vec::new(),
+        };
+        // A free call can also store through a parameter. Prefer the known
+        // global escape without reordering the state updates or reporting twice.
+        if let Some(d) = self.diags.items[ptr_reports].iter_mut().find(|d| d.code == "E122" && d.span == span && d.origin.is_none()) {
+            d.msg = msg;
+            d.origin = Some(origin);
+        } else { self.emit_e122_origin(sc, span, msg, Some(origin)); }
+    }
+
+    // The result can depend on several bindings. Report a declaration only
+    // when the borrow and arena analyses agree on a single source.
+    pub(in super::super) fn return_escape(&mut self, arena: &Arena, id: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
+        let ret = sc.auto.caller.map_or(NO_TY, |f| self.fns[f.0 as usize].ret);
+        let (owners, arenas) = self.binding_owners(arena, id, ret, sum, sc, st);
+        let mut roots = owners.union(&arenas);
+        let source = roots.next().filter(|_| roots.next().is_none()).and_then(|&v| {
+            let name = sc.name_of(v);
+            if name.contains('$') || name == "?" { return None; }
+            Some((sc.var_ty(v), crate::span::EffectOrigin {
+                span: self.view_site(arena, sc, v)?, reason: format!("local '{name}' declared here"), chain: Vec::new(),
+            }))
+        });
+        let ty = source.as_ref().map_or(NO_TY, |(t, _)| *t);
+        let result = if ret == NO_TY { NO_TY } else { self.types.unwrap_opts(ret) };
+        let view = result != NO_TY && self.types.is_slice_like(result);
+        let hint = if view && ty != NO_TY && matches!(self.types.get(ty), Ty::Array { .. }) {
+            "return the array by value and slice it in the caller"
+        } else if result == self.types.str_ {
+            "return str.Buf and take the view in the caller"
+        } else if view && ty != NO_TY && self.vec_buf_elem(ty).is_some_and(|(_, ptr, _)| !ptr) {
+            "return the buffer and take the view in the caller"
+        } else if result != NO_TY && matches!(self.types.get(result), Ty::Closure { .. }) {
+            "use a 'move' closure with OwnedFn or keep it local"
+        } else if result != NO_TY && matches!(self.types.get(result), Ty::Ptr { .. }) {
+            "return the value itself or borrow from a parameter"
+        } else { "return owned data or borrow from a parameter" };
+        let msg = format!("returned value refers to local or temporary storage ({hint})");
+        self.emit_e122_origin(sc, span, msg, source.map(|(_, origin)| origin));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn safety_catch(&mut self, arena: &Arena, id: ExprId, inner: ExprId, arms: &[CatchArm], propagate: bool, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         let ety = self.expr_ty[id.0 as usize];
@@ -118,7 +162,7 @@ impl Checker<'_> {
         }
         sc.arm_view_ty = prev;
         if ret_pos && !st.diverged && sc.esc_ret && ie {
-            self.emit_e122(sc, span, "cannot return a reference or view of local or temporary storage (dangling pointer)".into());
+            self.return_escape(arena, inner, span, sum, sc, st);
         }
         ie || ae
     }

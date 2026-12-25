@@ -1047,6 +1047,7 @@ bad(s Sink) uses state:
  x = 1
  h(s, &x)
 """,
+        must_contain=("call may store a local reference in a global", "pass a value or borrow global data"),
         selfhost_strict=True,
     ),
     Case(

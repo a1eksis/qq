@@ -110,7 +110,7 @@ f() ?uint uses alloc: read(f"v={{1}}")
  x = 1 as int
  return &x
 """,
-        selfhost_strict=True,
+        must_contain=("return the value itself",), selfhost_strict=True,
     ),
     Case(
         "t02_ret_local_arr_slice", "temporal", "check", "err:E122",
@@ -118,7 +118,7 @@ f() ?uint uses alloc: read(f"v={{1}}")
  a byte[4]
  return a[0..2]
 """,
-        selfhost_strict=True,
+        must_contain=("return the array by value",), selfhost_strict=True,
     ),
     Case(
         "t03_store_local_out_param", "temporal", "check", "err:E122",
@@ -264,6 +264,7 @@ f2(g fn(*uint)):
  h2(g, &x)
 """,
         min_count=2,
+        must_contain=("call may store a local reference in a global", "pass a value or borrow global data"),
         selfhost_strict=True,
     ),
     Case(
@@ -340,7 +341,7 @@ E.bad() *uint:
  x = 42
  |y| x + y
 """,
-        selfhost_strict=True,
+        must_contain=("use a 'move' closure with OwnedFn",), selfhost_strict=True,
     ),
     Case(
         "w27_clos_escape_local_var_e122_err", "temporal", "check", "err:E122",
@@ -376,7 +377,7 @@ f() []uint uses alloc:
  v.push(1)
  v[0..1]
 """,
-        selfhost_strict=True,
+        must_contain=("return the buffer",), selfhost_strict=True,
     ),
     Case(
         "w46_buf_slice_return_local_e122_err", "temporal", "check", "err:E122",

@@ -53,6 +53,10 @@ impl Checker<'_> {
 
     // Only stored views outlive the expression. Synchronous calls may borrow a pending owner.
     pub(super) fn check_temporary_view(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx) {
+        self.check_projection_view(arena, id, sum, sc, super::view_coerce::TEMP_VIEW);
+    }
+
+    pub(super) fn check_projection_view(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, msg: &'static str) {
         let ty = self.expr_ty[id.0 as usize];
         if sc.in_trust || sc.fn_has_mem || ty == NO_TY
             || !matches!(self.types.get(self.types.unwrap_opts(ty)), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes)
@@ -65,27 +69,27 @@ impl Checker<'_> {
             view = projection_source(arena, *base);
         }
         if view != start && self.temporary_owner(arena, view, sum).is_some() {
-            self.emit_e122(sc, arena.get_expr(id).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+            self.emit_e122(sc, arena.get_expr(id).1, msg.into());
             return;
         }
         let base = match arena.get_expr(view).0 {
             Expr::IfExpr { .. } | Expr::MatchExpr { .. } => {
                 self.projection_values(arena, &Stmt::Expr(view), &mut |this, tail| {
-                    this.check_temporary_view(arena, tail, sum, sc);
+                    this.check_projection_view(arena, tail, sum, sc, msg);
                 });
                 return;
             }
             Expr::Coalesce { lhs, rhs } => {
-                self.check_temporary_view(arena, *lhs, sum, sc);
-                self.check_temporary_view(arena, *rhs, sum, sc);
+                self.check_projection_view(arena, *lhs, sum, sc, msg);
+                self.check_projection_view(arena, *rhs, sum, sc, msg);
                 return;
             }
             Expr::Catch { inner, arms, .. } => {
-                self.check_temporary_view(arena, *inner, sum, sc);
+                self.check_projection_view(arena, *inner, sum, sc, msg);
                 for a in arms {
                     if let Some((&last, prefix)) = a.body.split_last() && !self.stmts_diverge(arena, prefix) {
                         self.projection_values(arena, arena.get_stmt(last).0, &mut |this, tail| {
-                            this.check_temporary_view(arena, tail, sum, sc);
+                            this.check_projection_view(arena, tail, sum, sc, msg);
                         });
                     }
                 }
@@ -107,7 +111,7 @@ impl Checker<'_> {
             _ => return,
         };
         if self.temporary_owner(arena, base, sum).is_some() {
-            self.emit_e122(sc, arena.get_expr(id).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+            self.emit_e122(sc, arena.get_expr(id).1, msg.into());
         }
     }
 

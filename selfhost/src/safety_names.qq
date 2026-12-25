@@ -135,3 +135,37 @@ invalidation_msg(sc *SCtx, reported uint, name str="", cleanup bool=false, path 
  if subject.len == 0:
   return pool.join3(sp,"value is invalidated by 'defer'/'use' cleanup of '",owner,"'")
  pool.join3(sp,subject," invalidated by mutation of '",pool.join2(sp,owner,"'"))
+
+pkg global_escape(sc *SCtx,id,av,ai uint,kind str) uses alloc mem io:
+ ctx=sc.sm.ctx; e=ctx.exprs[id]; a=ctx.exprs[av]; sp=&ctx.sp
+ msg=pool.join2(sp,kind," may store a local reference in a global (pass a value or borrow global data)")
+ reason=pool.join3(sp,"argument ",pool.fmt_u(sp,ai+1)," borrows local data")
+ emit_e122(sc,e.file,e.line,e.col,msg,SourceLoc{a.file a.line a.col},reason)
+
+// Only name a declaration if the returned view has a single source.
+pkg return_escape(sc *SCtx,st *State,id uint) uses alloc mem io:
+ sm=sc.sm; e=sm.ctx.exprs[id]
+ ret=if sc.fid==NO: NO else: sm.fns[sc.fid].ret
+ src=if e.kind==EK_CATCH: e.a else: id
+ own=safety_borrow.expr_owners(sc,src,st,view_coerce.borrow_view(sm,src,ret))
+ for v in own.a: safety_util.push_u_uniq(&own.b,v)
+ site=SourceLoc{}; reason=""; ty=NO
+ if own.b.len==1:
+  v=own.b[0]
+  if v<sc.nloc:
+   name=lname(sc,v)
+   if v<sc.lid_name.len && sc.lid_name[v].binding.line!=0 && name!="?" && !str.contains(name,"$"):
+    site=sc.lid_name[v].binding
+    reason=pool.join3(&sm.ctx.sp,"local '",name,"' declared here")
+    if v<sc.var_ty.len && sc.var_ty[v]!=0: ty=sc.var_ty[v]-1
+ result=if ret==NO: NO else: sm.unwrap_opts(ret)
+ view=result!=NO && sm.is_slice_like(result)
+ hint=
+  if view && ty!=NO && sm.tys[ty].kind==K_ARRAY: "return the array by value and slice it in the caller"
+  elif result==T_STR: "return str.Buf and take the view in the caller"
+  elif view && ty!=NO && !sm.is_ptr(ty) && sm.vec_buf_elem(ty)!=NO: "return the buffer and take the view in the caller"
+  elif result!=NO && sm.tys[result].kind==K_CLOSURE: "use a 'move' closure with OwnedFn or keep it local"
+  elif result!=NO && sm.is_ptr(result): "return the value itself or borrow from a parameter"
+  else: "return owned data or borrow from a parameter"
+ msg=pool.join3(&sm.ctx.sp,"returned value refers to local or temporary storage (",hint,")")
+ emit_e122(sc,e.file,e.line,e.col,msg,site,reason)

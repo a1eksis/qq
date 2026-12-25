@@ -79,13 +79,13 @@ ret_view_escapes(sc *SCtx, id uint, st *State) bool uses alloc:
  (sc.sm.is_slice_like(sc.sm.unwrap_opts(rt)) && safety_projection.temp_array_slice(sc.sm, id)) || owner_view_escapes(sc, id, rt, st)
 
 /// Reject keeping a coerced view of a temporary `Buf`/`Vec` owner (E122).
-check_temp_owner_view(sc *SCtx, id, dst uint) uses alloc mem io:
+check_temp_owner_view(sc *SCtx, id, dst uint, msg str=safety_view.TEMP_VIEW) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || id == NO: return
  if owner_view(sc.sm, id, dst) && safety_view.temporary_owner(sc, id) != NO:
   e = sc.sm.ctx.exprs[id]
-  emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
+  emit_e122(sc, e.file, e.line, e.col, msg)
   return
- safety_borrow.check_temp_view(sc, id)
+ safety_view.check_temp_view(sc, id, msg)
 
 // Only standard view getters preserve the storage across a slice.
 pkg slice_source(sm *Sema,id uint) uint:
@@ -159,7 +159,7 @@ check_call_temp_owner_view(sc *SCtx, fid, slot, arg, pt uint) uses alloc mem io:
  writable = writable_slice(sc.sm, src, arg, pt)
  if (writable || owner_view(sc.sm, src, pt)) && safety_view.temporary_owner(sc, src) != NO && fstr.may_keep_view(sc, fid, slot, writable):
   e = sc.sm.ctx.exprs[arg]
-  emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
+  emit_e122(sc, e.file, e.line, e.col, safety_view.TEMP_VIEW)
 
 /// True iff an indirect call (`iface`, `fnptr`, or `closure`) may retain a view passed at `slot`.
 indirect_may_keep_view(sc *SCtx, call, idx, slot, limit, gm uint) bool uses alloc:
@@ -177,7 +177,7 @@ check_indirect_temp_owner_view(sc *SCtx, call, arg, pi, idx, limit, gm uint) use
  src = slice_source(sc.sm, arg)
  if (owner_view(sc.sm, src, pt) || writable_slice(sc.sm, src, arg, pt)) && safety_view.temporary_owner(sc, src) != NO && indirect_may_keep_view(sc, call, idx, pi + 1, limit, gm):
   e = sc.sm.ctx.exprs[arg]
-  emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
+  emit_e122(sc, e.file, e.line, e.col, safety_view.TEMP_VIEW)
 
 /// True iff builtin `bid` accepts a borrowed `str` view at argument index `pi`.
 is_str_builtin_arg(bid, pi uint) bool:

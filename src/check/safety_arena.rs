@@ -394,7 +394,7 @@ impl Checker<'_> {
             .map_or((u64::MAX, u64::MAX, &[u64::MAX; 64][..]), |e| (e.closes, e.global, e.stores.as_slice()));
         let r_esc = self.local_root_vid(arena, recv, sc).is_some_and(|v| st.alias.contains(&v));
         if (recv_esc || r_esc) && gm & 1 != 0 {
-            self.emit_e122(sc, span, "cannot call interface method storing receiver reference to local stack variable in a global".into());
+            self.emit_e122(sc, span, "interface method may store a reference to the local receiver in a global (use a global receiver or copy the data)".into());
         }
         if cm & 1 != 0 { self.close_target(arena, id, recv, span, sum, sc, st, "close"); }
         else { self.invalidate_target(arena, sum, sc, st, recv, key, span); self.invalidate_target_arena(arena, sum, sc, st, recv, span); }
@@ -413,7 +413,7 @@ impl Checker<'_> {
             if (any_esc || (recv_esc || r_esc) && (pi >= 63 || stores.get(pi + 1).is_some_and(|r| r & 1 != 0)))
                 && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
             if arg_escs[ai] && (pi >= 63 || gm & (1u64 << (pi + 1)) != 0) {
-                self.emit_e122(sc, span, "cannot pass reference to local stack variable into interface method storing it in a global".into());
+                self.global_escape(sc, span, arena.get_expr(a.value).1, ai, "interface method", 0..0);
             }
         }
         self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(iface, method), None, key, span);
@@ -440,7 +440,7 @@ impl Checker<'_> {
             if any_esc && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
             let esc_arg = arg_escs[ai] && (self.is_escape_expr_ty(a.value) || self.named_array_arg(a.value, callee, None, ai));
             if esc_arg && (ai >= 63 || gm & (1u64 << (ai + 1)) != 0) {
-                self.emit_e122(sc, span, "cannot pass reference to local stack variable into function pointer call (may store in a global)".into());
+                self.global_escape(sc, span, arena.get_expr(a.value).1, ai, "function pointer call", 0..0);
             }
             if is_clos && (ai >= 63 || env_row & (1u64 << (ai + 1)) != 0) {
                 if esc_arg { self.taint_escape_arg(arena, callee, span, sum, sc, st); }

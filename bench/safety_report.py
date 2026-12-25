@@ -439,6 +439,40 @@ forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
     for exe in filter(None, (qq, seed)):
         err, = run("check", "--json", exe=exe, code=1)["errors"]
         assert err["code"] == "E105" and err["origin"] == {"file": "main.qq", "line": 4, "col": 4, "reason": "calling 'set_nonblock' on field 'ln' of protected std struct 'http.Server' requires mem", "chain": ["main"]}, err
+    # Follow aliases to the local whose storage escapes. A join has no unique declaration.
+    d = report("""alias() str uses alloc:
+ b=str.buf_from("hi")
+ s=b.as_str()
+ t=s
+ t
+choose(flag bool) str uses alloc:
+ a=str.buf_from("x")
+ b=str.buf_from("y")
+ s=if flag: a.as_str() else: b.as_str()
+ s
+""", 1)
+    for exe in filter(None, (qq, seed)):
+        first, other = run("check", "--json", exe=exe, code=1)["errors"]
+        assert first["code"] == other["code"] == "E122" and "return str.Buf" in first["msg"], first
+        assert first["origin"] == d["errors"][0]["origin"] == {
+            "file": "main.qq", "line": 2, "col": 2, "reason": "local 'b' declared here", "chain": []}, first
+        assert "origin" not in other, other
+        _, notes = run("check", exe=exe, code=1)
+        assert notes.count(b"note:") == 1 and b"main.qq:2:2: note: local 'b' declared here" in notes, notes
+        compact, _ = run("check", "--compact", exe=exe, code=1)
+        assert compact.count(b"(origin at ") == 1 and b"(origin at 2:2)" in compact, compact
+    # Named arguments still use source order when a call can store through a parameter and in a global.
+    d = report("""iface Sink: put(p *uint) uses state
+save(s Sink,p *uint) uses state: s.put(p)
+bad(s Sink) uses state:
+ x=1
+ save(p=&x,s=s)
+""", 1)
+    for exe in filter(None, (qq, seed)):
+        err, = run("check", "--json", exe=exe, code=1)["errors"]
+        assert err["code"] == "E122" and "in a global" in err["msg"], err
+        assert err["origin"] == d["errors"][0]["origin"] == {
+            "file": "main.qq", "line": 5, "col": 9, "reason": "argument 1 borrows local data", "chain": []}, err
     d = report('f() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n', 1)
     assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E130", d
     assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 4, "col": 2}

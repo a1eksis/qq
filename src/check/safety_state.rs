@@ -234,7 +234,13 @@ impl SCtx {
 impl Checker<'_> {
 
     pub(super) fn emit_e122(&mut self, sc: &mut SCtx, span: Span, msg: String) {
-        if sc.seen_e122.insert((span.file.0, span.start)) { self.diags.error("E122", span, msg); }
+        self.emit_e122_origin(sc, span, msg, None);
+    }
+
+    pub(super) fn emit_e122_origin(&mut self, sc: &mut SCtx, span: Span, msg: String, origin: Option<crate::span::EffectOrigin>) {
+        if !sc.seen_e122.insert((span.file.0, span.start)) { return; }
+        self.diags.error("E122", span, msg);
+        self.diags.items.last_mut().unwrap().origin = origin;
     }
 
     pub(super) fn emit_e123(&mut self, sc: &mut SCtx, id: ExprId, span: Span, msg: String) {

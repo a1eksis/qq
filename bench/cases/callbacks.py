@@ -176,7 +176,7 @@ def _result_pair(name, source):
         stale = owner == "b" or name in ("rebound", "unknown")
         required = (f"use of 'view' invalidated by mutation of '{owner}'",) if stale else ()
         if name == "unknown":
-            required += ("E122", "function pointer call (may store in a global)")
+            required += ("E122", "function pointer call may store a local reference in a global")
         yield Case(f"ownership_callback_result_{name}_mutate_{owner}", "temporal", "check",
                    "err:E130" if stale else "pass", source.replace("@", owner),
                    must_contain=required, allow_extra=("E122",) if name == "unknown" else (),

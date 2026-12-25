@@ -2,6 +2,8 @@
 
 use super::{collect::Checker, fx::NO_TY, safety_state::*, safety_sum::SafetySummaries, *};
 
+pub(super) const TEMP_VIEW: &str = "cannot keep a view of a temporary owner (bind the owner first)";
+
 impl Checker<'_> {
     /// True iff `ty` is `std/str.Buf`, `*str.Buf`, or `const *str.Buf`.
     pub(crate) fn is_str_buf_ty(&self, ty: TyId) -> bool {
@@ -173,14 +175,18 @@ impl Checker<'_> {
 
     /// Reject keeping a coerced view of a temporary `Buf`/`Vec` owner (E122).
     pub(super) fn check_temp_owner_view(&mut self, arena: &Arena, id: ExprId, dst: TyId, sum: &SafetySummaries, sc: &mut SCtx) {
+        self.check_temp_view(arena, id, dst, sum, sc, TEMP_VIEW);
+    }
+
+    pub(super) fn check_temp_view(&mut self, arena: &Arena, id: ExprId, dst: TyId, sum: &SafetySummaries, sc: &mut SCtx, msg: &'static str) {
         if sc.in_trust || sc.fn_has_mem {
             return;
         }
         if self.owner_view(id, dst) && self.temporary_owner(arena, id, sum).is_some() {
-            self.emit_e122(sc, arena.get_expr(id).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+            self.emit_e122(sc, arena.get_expr(id).1, msg.into());
             return;
         }
-        self.check_temporary_view(arena, id, sum, sc);
+        self.check_projection_view(arena, id, sum, sc, msg);
     }
 
     // A scalar field of an indexed record still reads the slice backing.
@@ -238,7 +244,7 @@ impl Checker<'_> {
         if (writable || self.owner_view(source, pt)) && self.temporary_owner(arena, source, sum).is_some()
             && self.may_keep_call_view(sum, func, slot, writable)
         {
-            self.emit_e122(sc, arena.get_expr(arg).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+            self.emit_e122(sc, arena.get_expr(arg).1, TEMP_VIEW.into());
         }
     }
 
@@ -264,7 +270,7 @@ impl Checker<'_> {
             && self.temporary_owner(arena, source, sum).is_some()
             && self.indirect_may_keep_view(call, pi + 1, limit, gm, stores)
         {
-            self.emit_e122(sc, arena.get_expr(arg).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+            self.emit_e122(sc, arena.get_expr(arg).1, TEMP_VIEW.into());
         }
     }
 

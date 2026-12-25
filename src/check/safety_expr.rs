@@ -3,7 +3,7 @@ use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
 use super::*;
-const DANGLING_RETURN: &str = "cannot return a reference or view of local or temporary storage (dangling pointer)";
+
 impl Checker<'_> {
     pub(super) fn invalidation_msg(owner: &str, subject: Option<std::fmt::Arguments<'_>>) -> String {
         if owner.starts_with("__source$") {
@@ -29,7 +29,8 @@ impl Checker<'_> {
         if let Some(r) = self.safety_block_expr(arena, id, sum, sc, st, dest) { return r; }
         if ret_pos {
             let rt = sc.auto.caller.map(|f| self.fns[f.0 as usize].ret);
-            self.check_temp_owner_view(arena, id, rt.unwrap_or(NO_TY), sum, sc);
+            self.check_temp_view(arena, id, rt.unwrap_or(NO_TY), sum, sc,
+                "cannot return a view of a temporary owner (return the owner and take the view in the caller)");
         }
         let esc = match e {
             Expr::Ident(n) => {
@@ -213,7 +214,7 @@ impl Checker<'_> {
             _ => false,
         };
         if ret_pos && !st.diverged && sc.esc_ret && (esc || self.ret_view_escapes(arena, id, sum, sc, st) || (!st.intra.is_empty() && self.intra_expr_escapes(arena, id, sc, st))) {
-            self.emit_e122(sc, span, DANGLING_RETURN.into());
+            self.return_escape(arena, id, span, sum, sc, st);
         }
         esc
     }
@@ -347,7 +348,7 @@ impl Checker<'_> {
                 let recv_is_local = recv_esc || (!by_val && (recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true)))))
                     || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v));
                 if recv_is_local && sum.stores_to_global(*func, 0) && !self.erased.generated.contains(func) {
-                    self.emit_e122(sc, span, "cannot call method storing receiver reference to local stack variable in a global".into());
+                    self.emit_e122(sc, span, "method may store a reference to the local receiver in a global (use a global receiver or copy the data)".into());
                 }
                 if sum.closes_slot(*func, 0) { self.close_argument(arena, id, *recv, *func, 0, span, sum, sc, st); }
                 else if sum.mutates_receiver(*func) {
@@ -396,7 +397,9 @@ impl Checker<'_> {
         self.invalidate_mut_ptr_args(arena, id, func, args, ord, span, sum, sc, st, key);
         self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(func), None, key, span);
         if args.len() > 1 && recv.is_none() { self.apply_setter(arena, id, func, sum, sc, st); }
+        let before = self.diags.items.len();
         if recv.is_none() && arg_owns.len() > 1 { self.taint_mut_ptr_args(arena, id, func, None, args, ord, arg_escs, arg_owns, span, sum, sc, st); }
+        let ptr_reports = before..self.diags.items.len();
         if let Some(r) = rebind {
             st.bind(r.target, arg_escs[r.source], r.param, arg_owns[r.source].clone());
             self.bind_checked_value(arena, r.target, args[r.source].value, sum, sc, st);
@@ -424,7 +427,7 @@ impl Checker<'_> {
             if pi >= 63 && self.wide_forward(arena, id, args[ai].value, &arg_owns[ai], sum, sc) {
                 ret_esc |= ae;
             } else if sum.stores_to_global(func, pi + 1) {
-                if ae { self.emit_e122(sc, span, "cannot pass reference to local stack variable into function storing it in a global".into()); }
+                if ae { self.global_escape(sc, span, arena.get_expr(args[ai].value).1, ai, "call", ptr_reports.clone()); }
                 else if !self.globals.is_empty() {
                     let own = arg_owns.get(ai).cloned().unwrap_or_else(|| self.expr_owners(arena, args[ai].value, sum, sc, st));
                     self.check_global_view_escape(&own, span, sum, sc);

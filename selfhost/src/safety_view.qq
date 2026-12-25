@@ -150,34 +150,36 @@ pkg temporary_owner(sc *SCtx, eid uint) uint:
    id = _projection_root(sc.sm.ctx, ex.a)
   else: return NO
 
-_view_tail(sc *SCtx, s, n uint) uses alloc mem io:
+pkg const TEMP_VIEW = "cannot keep a view of a temporary owner (bind the owner first)"
+
+_view_tail(sc *SCtx, s, n uint, msg str) uses alloc mem io:
  if n == 0 || safety_util.block_exits(sc.sm, s, n - 1): return
  ctx = sc.sm.ctx; st = ctx.stmts[ctx.ids[s + n - 1]]
- if st.kind == SK_EXPR: check_temp_view(sc, st.a)
- elif st.kind == SK_IF: _view_if(sc, st.a)
- elif st.kind == SK_MATCH: _view_match(sc, st.b, st.c)
+ if st.kind == SK_EXPR: check_temp_view(sc, st.a, msg)
+ elif st.kind == SK_IF: _view_if(sc, st.a, msg)
+ elif st.kind == SK_MATCH: _view_match(sc, st.b, st.c, msg)
 
-_view_if(sc *SCtx, id uint) uses alloc mem io:
+_view_if(sc *SCtx, id uint, msg str) uses alloc mem io:
  ctx = sc.sm.ctx; d = ctx.ifs[id]
- _view_tail(sc, d.th_s, d.th_n)
- for i..d.el_n { el = ctx.elifs[d.el_s + i]; _view_tail(sc, el.b_s, el.b_n) }
- _view_tail(sc, d.eb_s, d.eb_n)
+ _view_tail(sc, d.th_s, d.th_n, msg)
+ for i..d.el_n { el = ctx.elifs[d.el_s + i]; _view_tail(sc, el.b_s, el.b_n, msg) }
+ _view_tail(sc, d.eb_s, d.eb_n, msg)
 
-_view_match(sc *SCtx, s, n uint) uses alloc mem io:
- for i..n { ar = sc.sm.ctx.arms[s + i]; _view_tail(sc, ar.b_s, ar.b_n) }
+_view_match(sc *SCtx, s, n uint, msg str) uses alloc mem io:
+ for i..n { ar = sc.sm.ctx.arms[s + i]; _view_tail(sc, ar.b_s, ar.b_n, msg) }
 
 // Only a stored view outlives the statement. Reading through it immediately is fine.
-pkg check_temp_view(sc *SCtx, id uint) uses alloc mem io:
+pkg check_temp_view(sc *SCtx, id uint, msg str=TEMP_VIEW) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || id == NO: return
  sm = sc.sm; ty = sm.unwrap_opts(sm.einfo[id].ty)
  if ty == NO || !(sm.is_ptr(ty) || sm.is_slice_like(ty)): return
  ctx = sm.ctx; start = _projection_root(ctx, id, false); view = _projection_root(ctx, id, true)
- if view != start && temporary_owner(sc, view) != NO { e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)"); return }
+ if view != start && temporary_owner(sc, view) != NO { e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, msg); return }
  ex = ctx.exprs[view]; base = NO
- if ex.kind == EK_IF { _view_if(sc, ex.a); return }
- if ex.kind == EK_MATCH { _view_match(sc, ex.b, ex.c); return }
- if ex.kind == EK_COALESCE { check_temp_view(sc, ex.a); check_temp_view(sc, ex.b); return }
- if ex.kind == EK_CATCH { check_temp_view(sc, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _view_tail(sc, ca.b_s, ca.b_n) }; return }
+ if ex.kind == EK_IF { _view_if(sc, ex.a, msg); return }
+ if ex.kind == EK_MATCH { _view_match(sc, ex.b, ex.c, msg); return }
+ if ex.kind == EK_COALESCE { check_temp_view(sc, ex.a, msg); check_temp_view(sc, ex.b, msg); return }
+ if ex.kind == EK_CATCH { check_temp_view(sc, ex.a, msg); for i..ex.c { ca = ctx.carms[ex.b + i]; _view_tail(sc, ca.b_s, ca.b_n, msg) }; return }
  if ex.kind == EK_CALL:
   ce = sm.einfo[ex.a]
   if ce.rk != RK_METHOD || ce.r2 != 0: return
@@ -191,7 +193,7 @@ pkg check_temp_view(sc *SCtx, id uint) uses alloc mem io:
  else: return
  if temporary_owner(sc, base) != NO:
   e = ctx.exprs[id]
-  emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
+  emit_e122(sc, e.file, e.line, e.col, msg)
 
 pkg warn_projection(sc *SCtx, eid uint) uses alloc mem io:
  if !sc.warn_leaks || eid == NO || sc.dl.pend_seen.has(eid): return

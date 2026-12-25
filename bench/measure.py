@@ -14,6 +14,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -147,6 +148,53 @@ def peak_rss(cmd, cwd=ROOT, env=None):
     """Return peak RSS in bytes for this invocation, independent of previous children."""
     if sys.platform not in ("darwin", "linux") or not hasattr(os, "wait4"):
         return None
+    if sys.platform == "linux":
+        time_bin = shutil.which("time")
+        if time_bin:
+            try:
+                version = subprocess.run(
+                    [time_bin, "--version"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError:
+                version = None
+            if version and "gnu time" in version.stdout.lower():
+                path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", prefix="qq-rss-", suffix=".txt", delete=False
+                    ) as output:
+                        path = output.name
+                    measured = subprocess.run(
+                        [
+                            time_bin,
+                            "-f",
+                            "%M",
+                            "-o",
+                            path,
+                            "--",
+                            *(str(part) for part in cmd),
+                        ],
+                        cwd=cwd,
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    if measured.returncode:
+                        raise subprocess.CalledProcessError(measured.returncode, cmd)
+                    with open(path, encoding="ascii") as output:
+                        value = output.read().strip()
+                    if not value.isdigit():
+                        raise RuntimeError(f"GNU time returned invalid RSS: {value!r}")
+                    return int(value) * 1024 or None
+                finally:
+                    if path:
+                        try:
+                            os.unlink(path)
+                        except FileNotFoundError:
+                            pass
     # Only RSS is needed here. Leave stderr visible and avoid pipes while waiting.
     with subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.DEVNULL) as child:
         _, status, usage = os.wait4(child.pid, 0)

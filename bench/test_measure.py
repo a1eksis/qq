@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Check that kernel checksums reject whitespace-corrupted output."""
 
-import tempfile
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 
-from measure import bench_kernel
+from measure import bench_kernel, peak_rss
 
 
 def main() -> None:
@@ -24,7 +27,20 @@ def main() -> None:
         good.write_text("#!/usr/bin/env python3\nprint('9505040092296301030')\n")
         good.chmod(0o755)
         bench_kernel("mix_work", {"good": str(good)}, runs=1)
-    print("PASS exact benchmark checksum validation")
+    time_bin = shutil.which("time")
+    if sys.platform == "linux" and time_bin:
+        version = subprocess.run(
+            [time_bin, "--version"], capture_output=True, text=True, check=False
+        )
+        if "gnu time" in version.stdout.lower():
+            size = 64 * 1024 * 1024
+            held = bytearray(size)
+            for offset in range(0, size, 4096):
+                held[offset] = 1
+            child_rss = peak_rss(["/bin/true"])
+            if child_rss is None or child_rss >= size // 2:
+                raise RuntimeError(f"parent RSS contaminated child measurement: {child_rss}")
+    print("PASS checksum and parent-independent RSS validation")
 
 
 if __name__ == "__main__":

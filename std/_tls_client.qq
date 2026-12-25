@@ -3,6 +3,7 @@
 import std/str; import std/tls; import std/tls13
 
 import std/_tls_cv as cv
+import std/crypto; import std/net; import std/_tls_cert; import std/_tls_suite
 
 /// Builds the bounded TLS 1.3 ClientHello profile used by the native client.
 client_hello_config(sni str,group half) tls.TlsConfig uses alloc:
@@ -20,6 +21,22 @@ client_hello_config(sni str,group half) tls.TlsConfig uses alloc:
  cert_sigs byte[18]=[0,16,8,4,8,5,8,6,4,3,5,3,4,1,5,1,6,1]
  cfg.add_raw_ext(50,cert_sigs[..] as str)
  cfg
+
+// Application secrets use the transcript through server Finished. When a server
+// requests a client certificate, client Finished also covers our empty list.
+pkg finish(conn *net.TcpStream,suite *_tls_suite.SuiteState,tx *tls13.TrafficState,
+ tr *tls13.Transcript,hash []byte,requested bool,dl uint)!net|badlen|seqovf uses io alloc net:
+ if requested:
+  wire byte[32]; n=tls13.encrypt_record_str(tx,tls13.CT_HANDSHAKE,_tls_cert.EMPTY_CERT,wire[..])?
+  _=conn.write_str_deadline(wire[..n] as str,dl)?
+  tr.update(_tls_cert.EMPTY_CERT); suite.hash_transcript(tr,hash)?
+ hash_len=hash.len
+ cf_vd byte[48]; defer crypto.ct_zero_slice(cf_vd[..]); suite.finished(false,hash as str,cf_vd[..hash_len])?
+ cf_hs byte[52]; defer crypto.ct_zero_slice(cf_hs[..]); cf_hs[0]=tls13.HS_FINISHED; cf_hs[3]=hash_len as byte
+ for i..hash_len: cf_hs[4+i]=cf_vd[i]
+ tr.update(cf_hs[..4+hash_len] as str)
+ cf_rec byte[74]; cn=tls13.encrypt_record(tx,tls13.CT_HANDSHAKE,cf_hs[..4+hash_len],cf_rec[..])?
+ _=conn.write_str_deadline(cf_rec[..cn] as str,dl)?
 
 test "ClientHello separates certificate and CertificateVerify signature schemes":
  cfg=client_hello_config("localhost.",tls13.GROUP_X25519)

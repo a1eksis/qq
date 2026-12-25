@@ -53,26 +53,42 @@ is_only_nst(pt []byte) bool: tls_hs.is_only_nst(pt)
 check_alert(lvl,desc byte)!eof|badrec|badtls { if lvl!=ALERT_WARNING&&lvl!=ALERT_FATAL { fail badrec }; if lvl==ALERT_FATAL { fail badtls }; if desc==ALERT_CLOSE_NOTIFY { fail eof }; if desc!=ALERT_USER_CANCELED { fail badtls } }
 skip_hs_alert(ict byte,pn uint,pt []byte) bool!eof|badrec|badtls: if ict==tls13.CT_ALERT { if pn!=2 { fail badrec }; check_alert(pt[0],pt[1])?; true } else { false }
 
-_post_handshake(conn *net.TcpStream,rx,tx *tls13.TrafficState,pt []byte,pn,dl uint)!net|badrec|badlen|seqovf|badtls uses io alloc net:
- if pn<4: fail badtls
- off=0; updated=false
- while off<pn:
-  if pn-off<4: fail badtls
-  kind=pt[off]; n=read_u24_be(pt[..pn] as str,off+1)
-  if n>pn-off-4: fail badtls
-  if kind==_HS_NEW_SESSION_TICKET: off+=4+n
-  elif kind==_HS_KEY_UPDATE:
-   if updated||n!=1||off+5!=pn||pt[off+4]>1: fail badtls
-   _tls_suite.update_traffic_state(rx)?
-   if pt[off+4]==1:
-    if tx.seq>=_KEY_UPDATE_LIMIT: fail badrec
-    reply byte[5]=[_HS_KEY_UPDATE,0,0,1,0]; wire byte[64]
-    wn=tls13.encrypt_record(tx,tls13.CT_HANDSHAKE,reply[..],wire[..])?
-    _=conn.write_str_deadline(wire[..wn] as str,dl)?
-    _tls_suite.update_traffic_state(tx)?
-   updated=true; off+=5
-  else: fail badtls
- true
+// RFC 8446 §5.1 permits fragments and coalescing, but no other record type
+// may interrupt a handshake message. Discard ticket bodies as they arrive.
+struct _Post: header byte[4], used,left uint
+
+// A complete KeyUpdate returns its request byte only at the end of a record.
+_Post.read(ctype byte,data str) ?byte!badtls:
+ if ctype!=tls13.CT_HANDSHAKE:
+  if used!=0: fail badtls
+  return none
+ if data.len==0: fail badtls
+ pos=0
+ while pos<data.len:
+  if used<4:
+   while used<4&&pos<data.len: { header[used]=data[pos]; used++; pos++ }
+   if header[0]!=_HS_NEW_SESSION_TICKET&&header[0]!=_HS_KEY_UPDATE: fail badtls
+   if used<4: return none
+   left=read_u24_be(header[..] as str,1)
+  if header[0]==_HS_KEY_UPDATE:
+   if left!=1: fail badtls
+   if pos==data.len: return none
+   if pos+1!=data.len||data[pos]>1: fail badtls
+   used=0; left=0
+   return data[pos]
+  take=left; take min=data.len-pos
+  pos+=take; left-=take
+  if left==0: used=0
+ none
+
+_key_update(conn *net.TcpStream,rx,tx *tls13.TrafficState,request byte,dl uint)!net|badrec|badlen|seqovf uses io alloc net:
+ if request==1&&tx.seq>=_KEY_UPDATE_LIMIT: fail badrec
+ _tls_suite.update_traffic_state(rx)?
+ if request==1:
+  reply byte[5]=[_HS_KEY_UPDATE,0,0,1,0]; wire byte[64]
+  wn=tls13.encrypt_record(tx,tls13.CT_HANDSHAKE,reply[..],wire[..])?
+  _=conn.write_str_deadline(wire[..wn] as str,dl)?
+  _tls_suite.update_traffic_state(tx)?
 
 /// Encrypts application records and rotates traffic keys before the conservative per-key cap.
 write_all_deadline(conn *net.TcpStream,tx *tls13.TrafficState,data str,dl uint)!net|badlen|seqovf uses io alloc net:
@@ -92,7 +108,7 @@ write_all_deadline(conn *net.TcpStream,tx *tls13.TrafficState,data str,dl uint)!
 // payload, and skipped `NewSessionTicket`/empty records, returning `0` on authenticated `close_notify`).
 read_rec_into(conn *net.TcpStream,rx,tx *tls13.TrafficState,peer_eof *bool,out *str.Buf,dl uint) uint!net|eof|badrec|badtag|badlen|seqovf|badtls uses io alloc net:
  if *peer_eof: return 0
- rec byte[_REC_WIRE_CAP]; pt byte[_REC_PT_CAP]; skips=0
+ rec byte[_REC_WIRE_CAP]; pt byte[_REC_PT_CAP]; skips=0; post _Post
  while true:
   conn.read_exact_deadline(rec[..5],dl)?
   rl=read_u16_be(rec[..5] as str,3)
@@ -100,13 +116,38 @@ read_rec_into(conn *net.TcpStream,rx,tx *tls13.TrafficState,peer_eof *bool,out *
   conn.read_exact_deadline(rec[5..5+rl],dl)?
   if rx.seq>=_KEY_UPDATE_LIMIT: fail badrec
   ict,pn=tls13.decrypt_record(rx,rec[..5+rl],pt[..])?
+  update=post.read(ict,pt[..pn] as str)?
   if ict==tls13.CT_APP_DATA:
    if pn>0 { out.push(pt[..pn] as str); return pn }
   elif ict==tls13.CT_ALERT:
    if pn!=2: fail badrec
    check_alert(pt[0],pt[1]) !eof { *peer_eof=true; return 0 }
-  elif ict==tls13.CT_HANDSHAKE:
-   _post_handshake(conn,rx,tx,pt[..pn],pn,dl)?
-  else: fail badrec
+  elif ict!=tls13.CT_HANDSHAKE: fail badrec
   skips+=1; if skips>16: fail badrec
+  if request=update: _key_update(conn,rx,tx,request,dl)?
  0
+
+test "TLS post-handshake messages can split inside either header or body":
+ hs=tls13.CT_HANDSHAKE
+ // One NewSessionTicket followed by a KeyUpdate requesting a reply.
+ msg="\x04\x00\x00\x0e\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01X\x00\x00\x18\x00\x00\x01\x01"
+ for cut in 1..msg.len:
+  p _Post
+  assert(p.read(hs,msg[..cut])?==none)
+  assert(p.read(hs,msg[cut..])?==1)
+  assert(p.read(tls13.CT_APP_DATA,"ok")?==none)
+  assert(p.read(hs,"\x18\x00\x00\x01\x00")?==0)
+
+test "TLS fragments cannot cross other records or change keys mid-record":
+ hs=tls13.CT_HANDSHAKE
+ for first in ["\x04","\x04\x00\x00\x0e\x00","\x18\x00\x00\x01"]:
+  for kind in [tls13.CT_APP_DATA,tls13.CT_ALERT]:
+   p _Post; bad=false
+   assert(p.read(hs,first)?==none)
+   _=p.read(kind,"\x01\x00") !badtls: bad=true
+   assert(bad)
+ for tail in ["","\x00\x00","\x01\x02","\x01\x00\x04"]:
+  p _Post; bad=false
+  assert(p.read(hs,"\x18\x00\x00")?==none)
+  _=p.read(hs,tail) !badtls: bad=true
+  assert(bad)

@@ -183,7 +183,7 @@ _client_finish_deadline(conn net.TcpStream,hs *ClientHandshake,auth _ClientAuth,
  hs.tr.update(sh_hs); suite=_tls_suite.new(sh.cipher)?; defer suite.clear()
  suite.derive_handshake(ss[..ss_len] as str,&hs.tr)?
  hs_r,hs_w=suite.handshake_traffic_states()?; defer { hs_r.clear(); hs_w.clear() }
- rec=str.buf_new(); stage byte=0; got_ccs=false; hs_buf=str.buf_new(); pt byte[_REC_PT_CAP]; recs=0
+ rec=str.buf_new(); stage byte=0; requested=false; got_ccs=false; hs_buf=str.buf_new(); pt byte[_REC_PT_CAP]; recs=0
  while stage<4:
   recs+=1; if recs>32 { fail badrec }
   rct,rlen=_tls_stream.read_rec_buf(&conn,tls13.MAX_CIPHERTEXT,&rec,dl)?
@@ -200,6 +200,9 @@ _client_finish_deadline(conn net.TcpStream,hs *ClientHandshake,auth _ClientAuth,
    if stage==0:
     if !tls13.ee_ok(msg): fail badtls
     hs.tr.update(msg); stage=if authenticated: 1 else: 3
+   elif stage==1&&mt==_tls_cert.REQUEST:
+    if requested||auth.mode!=_AUTH_WEBPKI||!_tls_cert.request_ok(msg): fail badtls
+    requested=true; hs.tr.update(msg)
    elif stage==1:
     if mt!=HS_CERTIFICATE: fail badcert
     if auth.mode==_AUTH_PIN:
@@ -233,12 +236,7 @@ _client_finish_deadline(conn net.TcpStream,hs *ClientHandshake,auth _ClientAuth,
  hash_len=suite.hash_bytes(); tr_sf byte[48]; suite.hash_transcript(&hs.tr,tr_sf[..hash_len])?
  suite.derive_master(tr_sf[..hash_len] as str)?
  app_r,app_w=suite.application_traffic_states()?; defer { app_r.clear(); app_w.clear() }
- cf_vd byte[48]; defer crypto.ct_zero_slice(cf_vd[..]); suite.finished(false,tr_sf[..hash_len] as str,cf_vd[..hash_len])?
- cf_hs byte[52]; defer crypto.ct_zero_slice(cf_hs[..]); cf_hs[0]=tls13.HS_FINISHED; cf_hs[3]=hash_len as byte
- for i..hash_len: cf_hs[4+i]=cf_vd[i]
- hs.tr.update(cf_hs[..4+hash_len] as str)
- cf_rec byte[74]; cn=tls13.encrypt_record(&hs_w,tls13.CT_HANDSHAKE,cf_hs[..4+hash_len],cf_rec[..])?
- _=conn.write_str_deadline(cf_rec[..cn] as str,dl)?
+ _tls_client.finish(&conn,&suite,&hs_w,&hs.tr,tr_sf[..hash_len],requested,dl)?
  TlsStream{=conn tx=app_w.clone() rx=app_r.clone() rbuf=str.buf_new() roff=0 group=hs.group closed=false peer_eof=false}
 /// Completes the client handshake under the default 10-second handshake-phase deadline.
 client_finish(conn net.TcpStream,hs *ClientHandshake,server_pk str) TlsStream!net|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf uses io alloc net:

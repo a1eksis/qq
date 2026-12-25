@@ -334,6 +334,8 @@ def serve(binary, suite, leaf, ca, host, expected):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(leaf + ".pem", leaf + ".key")
+    if expected == "optional":
+        context.verify_mode = ssl.CERT_OPTIONAL
     names = []
     context.sni_callback = lambda peer, name, ctx: names.append(name)
     with socket.socket() as listener:
@@ -355,6 +357,8 @@ def serve(binary, suite, leaf, ca, host, expected):
                     with peer:
                         if expected == "reject" or peer.cipher()[0] != suite:
                             raise AssertionError(f"unexpected TLS handshake with {peer.cipher()[0]}")
+                        if expected == "optional" and peer.getpeercert(binary_form=True) is not None:
+                            raise AssertionError("the client should send an empty certificate list")
                         authority = f"{host}:{port}".encode()
                         one_exchange(peer, b"POST", b"/upload", authority)
                         one_exchange(peer, b"GET", b"/status", authority)
@@ -396,6 +400,8 @@ def main():
             os.chdir(here)
         pooled(build("pooled", POOLED), tmp)
         for suite, leaf, ca, host, result in [
+            (AES128, "ec-leaf", "p256.pem", "localhost", "optional"),
+            (AES256, "rsa-leaf", "rsa.pem", IP, "optional"),
             (AES128, "pss-sha384", "rsa.pem", IP, "accept"),
             (AES256, "pss-sha512", "rsa.pem", IP, "accept"),
             (AES128, "p384-leaf", "p384.pem", IP, "accept"),

@@ -1,6 +1,6 @@
 /// Deterministic replay smoke gate and shadow Safety CFG solver runner.
 import scfg_inputs; import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum_util.*; import scfg_sum.*; import scfg_sum_close.*
-import scfg_close_effects; import scfg_captured_close; import scfg_global; import sigs; import pool; import std/vec; import std/str; import std/os; import std/io
+import scfg_close_effects; import scfg_captured_close; import scfg_global; import sigs; import pool; import source_path; import std/vec; import std/str; import std/os; import std/io
 
 SHADOW_FINDING_LIMIT = 1024
 
@@ -73,9 +73,8 @@ _digest(c const *Scfg) uint:
 _is_replay_group(mn str) uint:
  if mn=="prs": 0 elif mn=="load": 1 elif mn=="lsp": 2 elif mn=="mem" || mn=="arena": 3 else: NO
 
-/// Run both deterministic replay verification (on compiler/arena modules when present, else all fns)
-/// and the monotone shadow Safety CFG solver across target functions.
-shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
+/// Replay the four compiler groups on Selfhost, otherwise include explicit roots and user modules.
+shadow_run(sm *Sema, roots const *Vec<str>) ScfgShadowReport uses alloc mem io:
  t0=os.now_ns()
  rep=ScfgShadowReport{ok=true replay_ok=true replay_digest=2166136261 group_digest=vec.zeros<uint>(4) group_ops=vec.zeros<uint>(4) diags=vec.new<ScfgDiag>() messages=vec.new<str>()}
  use sum=build_summaries(sm)
@@ -92,6 +91,7 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   g=_is_replay_group(sm.ctx.mods[f.module].name)
   if g!=NO: has_grp[g]=1
  full_selfhost=has_grp[0]!=0 && has_grp[1]!=0 && has_grp[2]!=0 && has_grp[3]!=0
+ use wanted=source_path.roots(&sm.ctx.sp,roots)
  seen=vec.zeros<byte>(4); replay_checked=0
  for fid in 0..sm.fns.len:
   f=sm.fns[fid]
@@ -99,7 +99,7 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   m=sm.ctx.mods[f.module]
   grp=_is_replay_group(m.name)
   if full_selfhost && grp==NO: continue
-  if !full_selfhost && m.is_std: continue
+  if !full_selfhost && m.is_std && (m.file>=sm.ctx.files.len || !wanted.has(sm.ctx.files[m.file].path)): continue
   rep.fns_total++
   a=lower_fn(sm, fid)
   if a.failed:
@@ -156,9 +156,9 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
    if rep.diags.len==SHADOW_FINDING_LIMIT { rep.findings_truncated=true; rep.ok=false; break }
    rep.diags.push(sr.diags[i])
   sr.close(); a.close()
- if full_selfhost && (replay_checked==0 || seen[0]==0 || seen[1]==0 || seen[2]==0 || seen[3]==0):
+ if full_selfhost && (seen[0]==0 || seen[1]==0 || seen[2]==0 || seen[3]==0):
   rep.replay_ok=false; rep.ok=false
- elif !full_selfhost && rep.fns_total>0 && replay_checked==0:
+ elif replay_checked==0 && (rep.fns_total!=0 || rep.globals_solved==0):
   rep.replay_ok=false; rep.ok=false
  has_grp.close(); seen.close()
  rep.elapsed_ns=os.now_ns()-t0
@@ -223,8 +223,8 @@ format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses al
   sb.push_byte('}')
  sb.push("]}")
 
-shadow_emit(sm *Sema, as_json bool, sb *Buf) bool uses alloc mem io:
- use sr=shadow_run(sm)
+shadow_emit(sm *Sema, as_json bool, sb *Buf, roots const *Vec<str>) bool uses alloc mem io:
+ use sr=shadow_run(sm,roots)
  if as_json: format_shadow_json(sm.ctx, &sr, sb)
  elif sr.ok: io.eprintln("Safety CFG shadow passed")
  else: io.eprintln("Safety CFG shadow failed")

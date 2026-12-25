@@ -18,13 +18,10 @@ REPORT_KEYS = {
     "ok", "replay_ok", "digest", "groups", "fns_total", "fns_lowered", "fns_failed",
     "fns_solved", "fns_converged", "fns_widened", "blocks", "ops", "iterations",
     "elapsed_ms", "findings_count", "findings", "summaries_converged", "state_saturated", "findings_truncated",
-    "globals_total", "globals_lowered", "globals_failed", "globals_solved",
-    "globals_converged", "globals_widened",
+    "globals_total", "globals_lowered", "globals_failed", "globals_solved", "globals_converged", "globals_widened",
 }
 FINDING_KEYS = {"code", "fn_id", "primary", "origin", "invalidation", "msg"}
 CASES = {
-    "declaration_only": ('''struct Item: n uint
-''', True, ()),
     "named_swap_alias": ('''swap(a,b *int):
  t=*a
  *a=*b

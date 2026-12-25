@@ -112,7 +112,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         }
         let mut shadow_report = None;
         if safety_shadow && let Some(c) = checked.as_ref() {
-            let report = crate::check::scfg::smoke::run(c, &sm);
+            let report = crate::check::scfg::smoke::run(c, &sm, &files);
             if report.ok {
                 eprintln!("Safety CFG shadow passed");
             } else {

@@ -3,7 +3,7 @@ use super::solve::{diag_code, diag_msg, solve_cfg, Diag};
 use super::summary::build_summaries;
 use crate::check::Checked;
 use crate::span::SourceMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const SHADOW_FINDING_LIMIT: usize = 1024;
@@ -69,7 +69,7 @@ fn cfg_digest(cfg: &Scfg) -> u64 {
     h
 }
 
-pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
+pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
     let started = Instant::now();
     let facts = Facts::new(c);
     let mut has_group = [false; 4];
@@ -79,6 +79,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         }
     }
     let full = has_group.into_iter().all(|seen| seen);
+    let roots: super::super::fx::FxSet<_> = roots.iter().collect();
     let names = ["prs", "load", "lsp", "arena"];
     let cwd = std::env::current_dir().ok();
     let mut report = Report {
@@ -111,7 +112,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         let sig = &c.fns[fid.0 as usize];
         let module = &c.program.modules[sig.module];
         let grp = group(&module.name);
-        if (full && grp.is_none()) || (!full && module.is_std) {
+        if (full && grp.is_none())
+            || (!full && module.is_std && !sm.get(module.file).path.as_ref().is_some_and(|p| roots.contains(p)))
+        {
             continue;
         }
         report.fns_total += 1;
@@ -204,8 +207,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
             report.ok = false;
         }
     }
+    // An initializer can be the only body in a module.
     if (full && seen.into_iter().any(|group| !group))
-        || (!full && report.fns_total > 0 && report.fns_lowered == 0)
+        || (report.fns_lowered == 0 && (report.fns_total != 0 || report.globals_solved == 0))
     {
         report.ok = false;
         report.replay_ok = false;

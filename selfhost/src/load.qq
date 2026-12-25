@@ -330,12 +330,14 @@ _resolve_ref(sp *Pool, cfg ScopeCfg, sdir, sdir_c str, sc *Scope, cur QMod, cdir
  _res_none()
 
 // A cached plan must remember missing peers as files can appear later.
-_check_fields(cfg ScopeCfg, sc *Scope, ra *query_cache.RefAcc, m Mod, first peer_refs.Start) uses alloc mem io:
+_check_fields(cfg ScopeCfg, sc *Scope, ra *query_cache.RefAcc, m Mod, first peer_refs.Start, sdk_slot uint) uses alloc mem io:
  active=false
  no_lock = ra.fm && !_pkg_has_lock(sc.ps) && sc.ps.err.len==0
  for i..ra.out.len:
   r=ra.out[i]
   if (ra.rmap.get(r) ?? 0)<=ra.gen+1: continue
+  // An SDK module in the SDK root searches just that directory.
+  if sdk_slot>=2 && !sc.dc.maps[sdk_slot-2].has(r): continue
   if no_lock:
    found=false
    for dir in *cfg.dirs { if _dc_has_qq(sc.dc,dir,r)>0 { found=true; break } }
@@ -467,7 +469,9 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    refs.clear()
    ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=(mid+1)<<32 fm=fast_miss&&!plan.keep&&!opened.active}
    query_cache.collect(&ra,m,pe,first.stmts,first.pats)
-   if ctx.errs==0: _check_fields(cfg,&sc,&ra,m,first)
+   if ctx.errs==0:
+    sdk_slot=if !plan.keep && !opened.active && cur.in_std && cdir==sdir: sc.dc.idx.get(sdir) ?? 0 else: 0
+    _check_fields(cfg,&sc,&ra,m,first,sdk_slot)
   if !replay && plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
   rs = if replay { e=plan.edges[mid]; plan.names[e.first..e.first+e.n] } else: refs.as_slice()
   for r in rs:

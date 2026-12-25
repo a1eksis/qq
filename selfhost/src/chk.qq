@@ -1,7 +1,7 @@
 /// Semantic checker driver, lexical scope context, and statement checking.
 
 import ast.*; import safety_util.*; import tys.*
-struct ScopeVar: name str, ty, lid, depth uint, is_const, fits_int bool, origin, fn_init word
+struct ScopeVar: name str, ty, lid, depth, prev uint, is_const, fits_int bool, origin, fn_init word
 struct WithVar: lid, sid, depth uint, is_ptr bool
 struct CgEdge: caller, next uint
 struct EffEdge: callee, next uint, in_trust, by_type, literal_only bool
@@ -25,6 +25,7 @@ struct FnCtx:
  fn_id, module, recv, sub_s, sub_n, cap_s, cap_n, ms0, me0, infer_from uint
  scopes Vec<ScopeVar>
  depth uint
+ names scope_index.Index
  withs Vec<WithVar>
  next_lid, glob_lid, last_glob, inf_ret, empty_return, probe_fid uint
  has_inf, has_callbacks, value_return, flow_failed, indirect_close, global_close bool; inf_ret_af byte
@@ -42,17 +43,15 @@ struct FnCtx:
 
 FnCtx.push_scope(): depth++
 FnCtx.pop_scope():
- while scopes.len > 0 && scopes[scopes.len - 1].depth == depth: scopes.truncate(scopes.len - 1)
+ names.pop(&scopes, depth)
  while withs.len > 0 && withs[withs.len - 1].depth == depth: withs.truncate(withs.len - 1)
  if depth > 0: depth--
 FnCtx.define(name str, ty uint, is_const bool=false, fits_int bool=false) uint uses alloc:
- lid=next_lid; next_lid++; scopes.push(ScopeVar{=name ty lid depth is_const fits_int}); lid
-FnCtx.lookup(nm str) uint:
- i = scopes.len; nlen = nm.len; b0 = if nlen > 0: nm[0] else: 0; b1 = if nlen > 1: nm[1] else: 0
- while i > 0:
-  i--; sv = &scopes[i]; sn = sv.name
-  if sn.len == nlen && (nlen == 0 || (sn[0] == b0 && (nlen == 1 || (sn[1] == b1 && (nlen == 2 || sn == nm))))): return i
- NO
+ lid = next_lid
+ next_lid++
+ names.push(&scopes, ScopeVar{=name ty lid depth is_const fits_int})
+ lid
+FnCtx.lookup(nm str) uint: names.lookup(&scopes, nm)
 FnCtx.add_err(tg str) uses alloc:
  if tg.len == 0: return
  for i..raised.len { if raised[i] == tg { return } }
@@ -68,6 +67,7 @@ FnCtx.record_call(callee uint,by_type bool=false,site uint=NO) uses alloc:
 FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
+ names.clear()
  next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_af = 0; value_return = false; discard_tail = false; tail_mode = 0
  raised.len = 0; raised_types.len = 0; eff = 0; type_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
  in_defer = false; in_ens = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false; catch_tag = ""

@@ -43,14 +43,14 @@ emit_fn_body(g *XGen, fid uint) uses alloc mem:
    if f.fallible: g.a.mov_ri64(RDX, 0)
    emit_epilog(g); return
   emit_stmt(g, lsid)
-  if lst.kind != SK_RETURN && lst.kind != SK_FAIL: _emit_default_ret(g)
+  if lst.kind != SK_RETURN && lst.kind != SK_FAIL: emit_default_ret(g)
   return
  if f.body_n > 0:
   _emit_stmts(g, f.body_s, f.body_n - 1)
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]
   if !g.debug && lst.kind == SK_EXPR && x64_tco.try_emit_tco(g, lst.a): return
-  emit_stmt(g, lsid); if lst.kind != SK_RETURN && lst.kind != SK_FAIL { _emit_default_ret(g) }; return
- _emit_default_ret(g)
+  emit_stmt(g, lsid); if lst.kind != SK_RETURN && lst.kind != SK_FAIL { emit_default_ret(g) }; return
+ emit_default_ret(g)
 
 _emit_ens(g *XGen):
  f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return
@@ -71,14 +71,14 @@ _finish_ret_slot(g *XGen, rs uint, skip_lid uint = NO):
  else { ld_sret(g, R10); fp_addr(g, R11, rs); emit_copy(g, R11, g.sm.ty_size(f.ret)); ld_sret(g, RAX) }
  if f.fallible { g.a.mov_ri64(RDX, 0) }; emit_epilog(g)
 
-_emit_default_ret(g *XGen):
- f = g.sm.fns[g.cur_fn]; _emit_ens(g); emit_cleanups(g, 0)
+emit_default_ret(g *XGen) uses alloc mem:
+ f = g.sm.fns[g.cur_fn]
+ if f.ret != tys.T_VOID && f.ret_lid != NO && g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked) { rs = g.loc_off[f.ret_lid]; emit_zero_fp(g, rs, g.sm.ty_size(f.ret)); _finish_ret_slot(g, rs); return }
+ _emit_ens(g); emit_cleanups(g, 0)
  if f.ret != tys.T_VOID:
   if is_scalar(g.sm, f.ret) { if g.tco_acc_reg != 0 { g.a.mov_rr(RAX, g.tco_acc_reg); norm_reg(g, RAX, f.ret) } else: g.a.mov_ri64(RAX, 0) }
   else { ld_sret(g, R10); emit_zero(g, g.sm.ty_size(f.ret)); ld_sret(g, RAX) }
  if f.fallible { g.a.mov_ri64(RDX, 0) }; emit_epilog(g)
-
-emit_default_ret(g *XGen) uses alloc mem: _emit_default_ret(g)
 
 emit_fail_rdx(g *XGen) uses alloc mem:
  if g.clean.len == 0 { g.a.mov_rr32(RDX, RDX); emit_epilog(g); return }
@@ -165,7 +165,7 @@ _emit_return(g *XGen, eid uint):
   _finish_ret_slot(g, rs, sk)
  else:
   if eid != NO: x64_expr.emit_val(g, eid, 0)
-  _emit_default_ret(g)
+  emit_default_ret(g)
 
 emit_stmt(g *XGen, sid uint) uses alloc mem:
  m = g.tcur; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind

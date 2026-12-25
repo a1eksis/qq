@@ -50,6 +50,29 @@ main() uses panic:
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "optional_postcondition_slot", "temporal", "run", "pass",
+        """struct Pair: a,b uint
+fill(p *?Pair) bool:
+ if *p==none: *p=Pair{a=7 b=8}
+ true
+wrap(x ?uint) ?Pair ens fill(&ret):
+ n=x?
+ Pair{a=n b=n+1}
+main() uses panic:
+ assert((wrap(3) ?? Pair{})==Pair{a=3 b=4})
+ assert((wrap(none) ?? Pair{})==Pair{a=7 b=8})
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "optional_postcondition_exit", "temporal", "run", "trap:0x03",
+        """wrap(x ?uint, n uint) ?uint ens n>0:
+ if x?==1: n++
+ n=1
+ x
+main(): _=wrap(none,0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "checked_index_raw_pointer", "spatial", "check", "err:E116",
         "read(p *byte, i uint) ?byte uses mem: p?[i]\n",
         must_contain=("checked indexing requires a length",), selfhost_strict=True,

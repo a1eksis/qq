@@ -36,16 +36,20 @@ _ret_slot(g *WGen, f tys.FnInfo) uint { if f.ret_lid != NO: (if wasm_reg.is_prom
 _zero_slot(g *WGen, rs, ty uint) { if (rs & wasm_reg.WLOC_TAG) != 0 { i64c(&g.b, 0); w_lset(g, rs & wasm_reg.WLOC_MASK) } else: emit_zero_fp(g, rs, g.sm.ty_size(ty)) }
 _emit_ens(g *WGen) { f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return; for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; if g.trace { wasm_trace.emit_line(g, g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line) }; m = g.tcur; mw = g.wcur; wasm_cond.emit_cond_i32(g, g.sm.ctx.ids[f.ens_s + i], true); begin_if(g, VOID); call_trap(g, 3); end_blk(g); reset_tmp(g, m); g.wcur = mw } }
 
-_finish_ret_slot(g *WGen, rs uint, skip_lid uint = NO):
- f = g.sm.fns[g.cur_fn]; sl = if g.trace: wasm_trace.emit_save_line(g) else: NO; _emit_ens(g); emit_cleanups(g, 0, skip_lid)
- if (rs & wasm_reg.WLOC_TAG) != 0 { w_lget(g, rs & wasm_reg.WLOC_MASK); wasm_tco.emit_tco_ret_add(g, f.ret); if g.trace: wasm_trace.emit_ret_i64(g, g.cur_fn, 0, sl) }
- elif is_scalar(g.sm, f.ret) { lget(&g.b, g.fp_loc); ld_scalar_at(g, f.ret, rs); wasm_tco.emit_tco_ret_add(g, f.ret); if g.trace: wasm_trace.emit_ret_i64(g, g.cur_fn, 0, sl) }
- else { lget(&g.b, g.sret_loc); emit_wrap(g); fp_addr_i32(g, rs); emit_copy_n(g, g.sm.ty_size(f.ret)); if g.trace: wasm_trace.emit_ret_sret(g, g.cur_fn, 0, sl) }
+_finish_ret_slot(g *WGen, rs uint, skip_lid uint = NO, rline uint = 0):
+ f = g.sm.fns[g.cur_fn]; sl = if g.trace && rline == 0: wasm_trace.emit_save_line(g) else: NO; _emit_ens(g); emit_cleanups(g, 0, skip_lid)
+ if (rs & wasm_reg.WLOC_TAG) != 0 { w_lget(g, rs & wasm_reg.WLOC_MASK); wasm_tco.emit_tco_ret_add(g, f.ret); if g.trace: wasm_trace.emit_ret_i64(g, g.cur_fn, rline, sl) }
+ elif is_scalar(g.sm, f.ret) { lget(&g.b, g.fp_loc); ld_scalar_at(g, f.ret, rs); wasm_tco.emit_tco_ret_add(g, f.ret); if g.trace: wasm_trace.emit_ret_i64(g, g.cur_fn, rline, sl) }
+ else { lget(&g.b, g.sret_loc); emit_wrap(g); fp_addr_i32(g, rs); emit_copy_n(g, g.sm.ty_size(f.ret)); if g.trace: wasm_trace.emit_ret_sret(g, g.cur_fn, rline, sl) }
  if f.fallible { i32c(&g.b, 0); gset(&g.b, GLOB_ERR) }
  emit_epilog_ret(g)
 
 _emit_default_ret(g *WGen, rline uint = 0):
- f = g.sm.fns[g.cur_fn]; sl = if g.trace && rline == 0: wasm_trace.emit_save_line(g) else: NO; _emit_ens(g); emit_cleanups(g, 0)
+ f = g.sm.fns[g.cur_fn]
+ if f.ret != tys.T_VOID && f.ret_lid != NO && g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked):
+  rs = _ret_slot(g, f); _zero_slot(g, rs, f.ret)
+  _finish_ret_slot(g, rs, rline=rline); return
+ sl = if g.trace && rline == 0: wasm_trace.emit_save_line(g) else: NO; _emit_ens(g); emit_cleanups(g, 0)
  if f.ret != tys.T_VOID:
   if is_scalar(g.sm, f.ret) { if g.tco_kind == 2 { w_lget(g, g.tco_acc); norm_i64(g, f.ret) } else { i64c(&g.b, 0) }; if g.trace { wasm_trace.emit_ret_i64(g, g.cur_fn, rline, sl) } }
   elif g.sm.ty_size(f.ret) > 0 { lget(&g.b, g.sret_loc); wasm_enc.op(&g.b, I32_WRAP); emit_zero_n(g, g.sm.ty_size(f.ret)); if g.trace { wasm_trace.emit_ret_sret(g, g.cur_fn, rline, sl) } }

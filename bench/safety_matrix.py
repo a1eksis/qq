@@ -655,9 +655,10 @@ def main(argv: list[str]) -> int:
     passed = failed = xfailed = 0
     cat_stats: dict[str, list[int]] = {}
     fail_notes: list[str] = []
+    missing = RunResult(False, "missing result")
     for c in cases:
-        r0 = s0_res.get(c.name)
-        r1 = sh_res.get(c.name)
+        r0 = s0_res.get(c.name, missing if run_s0 else None)
+        r1 = sh_res.get(c.name, missing if run_sh else None)
         c0 = r0.summary if r0 else "—"
         if r1 is None:
             c1 = "—"

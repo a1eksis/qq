@@ -1137,7 +1137,7 @@ main() uses alloc:
 
     # Negative soundness controls: cursor views cast to str or returned via helper
     # still invalidate if the cursor's own backing buffer mutates or closes.
-    Case("f098_cursor_cast_mut_buf_e130", "temporal", "check", "err:E130", """import std/str
+    Case("cursor_cast_buffer_mutation_e130", "temporal", "check", "err:E130", """import std/str
 struct BufReader:
  src str.Buf
  pos uint
@@ -1155,7 +1155,7 @@ main() uses alloc:
  _ = p.len
 """, selfhost_strict=True),
 
-    Case("f098_cursor_cast_rebind_src_e130", "temporal", "check", "err:E130", """import std/bytes
+    Case("reader_cast_then_source_rebind_e130", "temporal", "check", "err:E130", """import std/bytes
 import std/str
 main() uses alloc:
  b = str.buf_from("ABCD12345678")
@@ -1166,7 +1166,7 @@ main() uses alloc:
  _ = p.len
 """, selfhost_strict=True),
 
-    Case("f098_cursor_nested_helper_mut_e130", "temporal", "check", "err:E130", """import std/str
+    Case("reader_helper_mutates_source_e130", "temporal", "check", "err:E130", """import std/str
 struct BadReader:
  src str.Buf
  pos uint
@@ -1184,7 +1184,7 @@ main() uses alloc:
  _ = p.len
 """, selfhost_strict=True),
 
-    Case("f098_str_reader_local_buf_return_e122", "temporal", "check", "err:E122", """import std/str
+    Case("str_reader_local_buffer_escape_e122", "temporal", "check", "err:E122", """import std/str
 struct StrReader:
  src str
  pos uint
@@ -1201,9 +1201,8 @@ main() uses alloc:
  _ = bad() !short: return
 """, selfhost_strict=True),
 
-    # F-100 / F-106 negative soundness controls: loop-scoped bytes.Reader, fs.DirList
-    # iteration, transitive cursor helpers, struct return_field, and tuple swap still catch UAF.
-    Case("f100_bytes_reader_loop_mut_buf_e130", "temporal", "check", "err:E130", """import std/bytes
+    # Cursor and directory-list views still reject mutation, escape, and reassignment.
+    Case("bytes_reader_loop_source_mutation_e130", "temporal", "check", "err:E130", """import std/bytes
 import std/str
 import std/vec
 main() uses alloc:
@@ -1217,7 +1216,7 @@ main() uses alloc:
  _ = out[0].len
 """, selfhost_strict=True),
 
-    Case("f100_bytes_reader_loop_local_buf_e130", "temporal", "check", "err:E130", """import std/bytes
+    Case("bytes_reader_loop_local_buffer_escape_e130", "temporal", "check", "err:E130", """import std/bytes
 import std/str
 import std/vec
 main() uses alloc:
@@ -1230,7 +1229,7 @@ main() uses alloc:
  _ = out[0].len
 """, selfhost_strict=True),
 
-    Case("f100_bytes_reader_take_str_escape_e122", "temporal", "check", "err:E122", """import std/bytes
+    Case("bytes_reader_local_buffer_escape_e122", "temporal", "check", "err:E122", """import std/bytes
 import std/str
 bad() str!short uses alloc:
  raw = str.buf_from("ABCD")
@@ -1240,7 +1239,7 @@ main() uses alloc:
  _ = bad() !short: return
 """, selfhost_strict=True),
 
-    Case("f106_dirlist_for_iter_sort_e130", "temporal", "check", "err:E130", """import std/fs
+    Case("dirlist_sort_invalidates_iteration_view_e130", "temporal", "check", "err:E130", """import std/fs
 import std/vec
 main() uses io alloc:
  walked = fs.list_dir(".") !io: return
@@ -1251,7 +1250,7 @@ main() uses io alloc:
  _ = rels[0].len
 """, selfhost_strict=True),
 
-    Case("f106_dirlist_for_iter_escape_e122", "temporal", "check", "err:E122", """import std/fs
+    Case("dirlist_iteration_result_escape_e122", "temporal", "check", "err:E122", """import std/fs
 import std/vec
 bad() Vec<str>!io uses io alloc:
  walked = fs.list_dir(".")?
@@ -1263,7 +1262,7 @@ main() uses io alloc:
  _ = bad() !io: return
 """, selfhost_strict=True),
 
-    Case("f100_cursor_helper_mut_src_e130", "temporal", "check", "err:E130", """struct EvilCursor:
+    Case("cursor_helper_mutates_source_e130", "temporal", "check", "err:E130", """struct EvilCursor:
  src const []byte
  pos uint
 EvilCursor.sneaky() uint:
@@ -1281,7 +1280,7 @@ main():
  _ = a.len
 """, selfhost_strict=True),
 
-    Case("f100_cursor_self_rec_then_mut_buf_e130", "temporal", "check", "err:E130", """import std/str
+    Case("cursor_return_then_source_mutation_e130", "temporal", "check", "err:E130", """import std/str
 struct BufCursor:
  b str.Buf
  pos uint
@@ -1307,7 +1306,7 @@ main() uses alloc:
  cur.bad_self() !short: return
 """, selfhost_strict=True),
 
-    Case("f100_cursor_struct_ret_mixed_fields_e130", "temporal", "check", "err:E130", """import std/str
+    Case("cursor_struct_mixed_source_fields_e130", "temporal", "check", "err:E130", """import std/str
 struct TwoBuf:
  b1 str.Buf
  b2 str.Buf
@@ -1333,7 +1332,7 @@ main() uses alloc:
  if x = r1: _ = x.b.len
 """, selfhost_strict=True),
 
-    Case("f100_cursor_struct_ret_local_buf_escape_e122", "temporal", "check", "err:E122", """import std/str
+    Case("cursor_struct_local_buffer_escape_e122", "temporal", "check", "err:E122", """import std/str
 struct BufCursor:
  b str.Buf
  pos uint
@@ -1357,7 +1356,7 @@ main() uses alloc:
  _ = bad() !short: return
 """, selfhost_strict=True),
 
-    Case("temporary_owner_widening_cast_identity_chain_e123", "temporal", "check", "err:E123", """import std/str
+    Case("owner_temporary_optional_cast_address_e123", "temporal", "check", "err:E123", """import std/str
 import std/vec
 mut _b str.Buf = str.Buf{}
 direct() uses state:
@@ -1388,13 +1387,13 @@ vector_widen() uses alloc mem:
  _=p
 """, must_contain=("cannot take address of a temporary owner",), min_count=7, selfhost_strict=True),
 
-    Case("temporary_scalar_widening_cast_address_allowed", "temporal", "check", "pass", """mut _i int=1
+    Case("scalar_temporary_optional_cast_address_allowed", "temporal", "check", "pass", """mut _i int=1
 scalar_addr() uses state:
  p=&(_i as ?int)
  _=p
 """, selfhost_strict=True),
 
-    Case("f100_tuple_swap_field_borrows_e130", "temporal", "check", "err:E130", """import std/str
+    Case("tuple_swap_invalidates_field_borrow_e130", "temporal", "check", "err:E130", """import std/str
 struct PairBuf:
  a str.Buf
  b str.Buf

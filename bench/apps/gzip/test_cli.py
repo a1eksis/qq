@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check qq-gzip preserves input files when output paths alias them."""
+"""Check alias handling, streaming compression and multi-member verification."""
 
 from __future__ import annotations
 
@@ -70,10 +70,34 @@ def main() -> int:
                 raise AssertionError(f"level {level} output failed: {result.stderr}")
             if (encoded[10] & 0x06) != 0x04:
                 raise AssertionError(f"level {level} did not start with a dynamic DEFLATE block")
+        joined = root / "joined.gz"
+        first = (root / "output-6.gz").read_bytes()
+        last = gzip.compress(original, mtime=0)
+        joined.write_bytes(first + gzip.compress(b"", mtime=0) + last)
+        total = 2 * len(original)
+
+        def test_members(status, *args, data=None):
+            source = joined if data is None else "-"
+            done = subprocess.run([binary, "-t", source, *args], input=data, capture_output=True, env=child_env)
+            if done.returncode != status or done.stdout or bool(done.stderr) != bool(status):
+                raise AssertionError(f"expected status {status} and diagnostics only on failure, got {done}")
+
+        test_members(0)
+        test_members(0, str(total))
+        test_members(1, str(total - 1))
+        test_members(0, str(total), data=joined.read_bytes())
+        test_members(1, str(total - 1), data=joined.read_bytes())
+        test_members(2, "18446744073709551616")
+        damaged = bytearray(joined.read_bytes())
+        damaged[-8] ^= 1
+        joined.write_bytes(damaged)
+        test_members(1)
+        if joined.read_bytes() != damaged:
+            raise AssertionError("verification changed its input")
         bad = run(binary, source, root / "bad-level.gz", child_env, "2")
         if bad.returncode == 0:
             raise AssertionError("unsupported compression level was accepted")
-    print("qq-gzip same-path, hard-link, symlink, and distinct-output checks PASS")
+    print("qq-gzip alias, compression and streaming verification checks PASS")
     return 0
 
 

@@ -1,9 +1,12 @@
 /// Compresses a file into one gzip member with a bounded input buffer.
+/// Tests concatenated gzip members without retaining their decoded contents.
 /// Rejects canonical input aliases and publishes output atomically.
 /// A rolling 32 KiB history window is retained across dynamic blocks.
 
+import std/bufio
 import std/fs
-import std/gzip_enc as gzip
+import std/gzip
+import std/gzip_enc
 import std/io
 import std/os
 import std/str
@@ -17,11 +20,30 @@ _level_arg(arg str) uint:
  if arg == "9": return 9
  0
 
+_verify_input(name str) bufio.Reader!open uses io alloc:
+ if name=="-": return bufio.reader_stdin()
+ bufio.reader_file(fs.open(name)?)
+
+_verify(argc uint) int uses io alloc:
+ limit=0xffff_ffff_ffff_ffff
+ if argc==4:
+  limit=str.parse_u64_strict(os.argv(3)) !badint: { io.eprintln("qq-gzip: invalid byte limit"); return 2 }
+ use input=_verify_input(os.argv(2)) !open: { io.eprintln("qq-gzip: cannot open input"); return 1 }
+ _=gzip.verify(&input,limit) !bomb {
+  io.eprintln("qq-gzip: decoded byte limit exceeded"); return 1
+ } !read {
+  io.eprintln("qq-gzip: read failed"); return 1
+ } !crc|badgzip {
+  io.eprintln("qq-gzip: invalid gzip stream or checksum"); return 1
+ }
+ 0
+
 main() int uses io alloc:
  argc=os.argc()
  if argc!=3&&argc!=4:
-  io.eprintln("usage: qq-gzip INPUT OUTPUT [LEVEL 1|6|9]")
+  io.eprintln("usage: qq-gzip INPUT OUTPUT [LEVEL 1|6|9]\n       qq-gzip -t INPUT|- [MAX_BYTES]")
   return 2
+ if os.argv(1)=="-t": return _verify(argc)
  level=6
  if argc==4:
   level=_level_arg(os.argv(3))
@@ -36,7 +58,7 @@ main() int uses io alloc:
   same=src_path.as_str()==dst_path.as_str()
  if same: { src.close(); io.eprintln("qq-gzip: output aliases input"); return 1 }
  dst=fs.atomic_file(os.argv(2),0o644) !open|io: { src.close(); io.eprintln("qq-gzip: cannot create output"); return 1 }
- use buf=vec.zeros<byte>(_CHUNK); use enc=gzip.encoder(level); use out=str.buf_new()
+ use buf=vec.zeros<byte>(_CHUNK); use enc=gzip_enc.encoder(level); use out=str.buf_new()
  while true:
   n=src.read_into(buf.as_slice()) !read: { src.close(); dst.close(); io.eprintln("qq-gzip: read failed"); return 1 }
   if n==0: break

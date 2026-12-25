@@ -2,13 +2,14 @@
 /// Pure-qq IEEE 802.3 CRC-32 (hardware `crc32_u64/u32/u8`) and RFCs 1951 and 1952.
 
 import std/bytes: crc32, crc32_bytes, fill, read_u16_le, read_u32_le, read_u64_le
+import std/_gzip_verify as frame
 import std/gzip_enc as enc
 import std/gzip_tables as huff
 import std/mem
 import std/str
 import std/vec
 
-const _OK = 0; const _EBAD = 1; const _EBOMB = 2; const _ECRC = 3; const _MORE = 4
+const _OK=frame.OK; const _EBAD=frame.BAD; const _EBOMB=frame.BOMB; const _ECRC=frame.CRC; const _MORE=frame.MORE
 
 /// Returns the IEEE CRC-32 of the input bytes.
 crc32(data const []byte) uint: crc32_bytes(data) as uint
@@ -16,7 +17,6 @@ crc32(data const []byte) uint: crc32_bytes(data) as uint
 crc32_update(crc uint,data const []byte) uint: crc32_bytes(data,crc as word) as uint
 /// Computes the IEEE CRC-32 of the string's bytes.
 crc32_str(s str) uint: crc32(s) as uint
-
 
 struct BR: s str, pos, buf, bits uint
 
@@ -101,7 +101,7 @@ _build_fixed(lit,dst *HT):
  rev uint[16]=[0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15]
  for i..256:
   r=(rev[i&15]<<4)|rev[i>>4]
-  e=if r<48: huff.lit_entry(7,256+(r>>1)) elif r<192: huff.lit_entry(8,r-48) elif r<200: huff.lit_entry(8,r+88) else: huff.lit_entry(9,(r<<1)-256)
+  e=if r<48: huff.lit_entry(7,256+(r>>1)) elif r<192: huff.LIT|((r-48)<<8)|8 elif r<200: huff.lit_entry(8,r+88) else: huff.LIT|((r-128)<<9)|9
   l[i]=e as u32; l[i+256]=(if r<200: e else: e+256) as u32
  // Only five bits select a fixed distance. Replicate the 32 entries across the table.
  for i..32: d[i]=huff.dist_entry(5,(rev[i&15]<<1)|(i>>4)) as u32
@@ -157,7 +157,7 @@ _append_match(out *str.Buf,dist,n uint) uses alloc req dist>0&&dist<=out.len:
    out.len+=k
 
 // One literal can precede a match of up to 258 bytes. Rounded copies need 32 bytes of slack.
-const _ROOM = 1+258; const _SLACK = 32; const _RESERVE = _ROOM+_SLACK
+const _ROOM = frame.ROOM; const _SLACK = frame.SLACK; const _RESERVE = _ROOM+_SLACK
 
 _inflate_fast<T>(br *BR,ob []byte,olen_p *uint,out_start uint,lfast const []T,dst const *HT) uint:
  src=br.s; bend=src.len; obn=ob.len; dfast const []u32=dst.fast
@@ -213,7 +213,7 @@ _inflate_fast<T>(br *BR,ob []byte,olen_p *uint,out_start uint,lfast const []T,ds
   if bn<huff.PAIR_BITS: break
  *olen_p=olen; br.buf=bb; br.bits=bn; br.pos=bp; status
 
-_inflate_huff(br *BR,out *str.Buf,out_start,max_out uint,lit,dst const *HT,wide bool) uint uses alloc:
+_inflate_huff(br *BR,out *str.Buf,out_start,max_out uint,lit,dst const *HT,wide,stream,eof bool) uint uses alloc:
  lfast const []u32=lit.fast; dfast const []u32=dst.fast
  if lfast.len<huff.FSIZE||dfast.len<huff.DSIZE: return _EBAD
  table=vec.new<uint>()
@@ -231,6 +231,8 @@ _inflate_huff(br *BR,out *str.Buf,out_start,max_out uint,lit,dst const *HT,wide 
    }
    if rc!=_MORE: return rc
    olen=out.len
+  // Suspend only between symbols. A length and distance together use at most 48 bits.
+  if stream&&(olen>=frame.DRAIN||(!eof&&bend-br.pos<8)): return _MORE
   if br.bits<20: br._refill()
   bits=br.buf; e=lfast[bits&huff.FMASK] as uint
   if e==0: e=_huff_long(bits,lit,false)
@@ -252,49 +254,71 @@ _inflate_huff(br *BR,out *str.Buf,out_start,max_out uint,lit,dst const *HT,wide 
   _append_match(out,dist,mlen)
  _EBAD
 
-struct _BlockState: fixed bool, small_blocks uint
+// Zero requests a block header. One and two resume a Huffman block, three resumes stored bytes.
+pkg struct Blocks:
+ fixed,wide,last bool
+ small_blocks,kind,stored,block_len,buf,bits uint
 
-_inflate_into(s str,pos_p *uint,out *str.Buf,max_out uint,lit,dst *HT,state *_BlockState) uint uses alloc:
- br=BR{=s pos=*pos_p}; out_start=out.len
- bfinal=0; sn=s.len
- while bfinal==0:
+pkg inflate_chunk(s str,pos_p *uint,out *str.Buf,max_out uint,lit,dst *HT,state *Blocks,stream bool=false,eof bool=true) uint uses alloc:
+ br=BR{=s pos=*pos_p buf=state.buf bits=state.bits}; out_start=if stream: 0 else: out.len
+ sn=s.len
+ if stream: max_out min=frame.OUT_CAP
+ while true:
+  if state.kind==0:
+   // 3 block bits, 14 tree counts, 19 code lengths and at most 316 entries of 14 bits.
+   if stream&&(out.len>=frame.DRAIN||(!eof&&sn-br.pos<(3+14+19*3+316*14+7)/8)): break
+   if !br._fill(3): return _EBAD
+   state.last=(br.buf&1)!=0; btype=(br.buf>>1)&3; br.buf>>=3; br.bits-=3
+   if btype==3: return _EBAD
+   if btype==0:
+    br._rewind_bytes(); if br.pos>sn||sn-br.pos<4: return _EBAD
+    state.stored=read_u16_le(s,br.pos); nlen=read_u16_le(s,br.pos+2); br.pos+=4
+    if (state.stored^0xffff)!=nlen: return _EBAD
+    state.kind=3
+   elif btype==1&&br._fill(7)&&(br.buf&127)==0:
+    br.buf>>=7; br.bits-=7
+    if state.last: break
+    continue
+   else:
+    state.kind=btype; state.wide=state.small_blocks<2&&sn-br.pos>=8192
+    if btype==2:
+     state.fixed=false
+     if !_build_dyn(&br,lit,dst,&state.wide): return _EBAD
+    elif !state.fixed { _build_fixed(lit,dst); state.fixed=true }
   start=out.len
-  if !br._fill(3): return _EBAD
-  bfinal=br.buf&1; btype=(br.buf>>1)&3; br.buf>>=3; br.bits-=3
-  if btype==0:
-   br._rewind_bytes(); if br.pos>sn||sn-br.pos<4: return _EBAD
-   slen=read_u16_le(s,br.pos); nlen=read_u16_le(s,br.pos+2); br.pos+=4
-   if (slen^0xffff)!=nlen||slen>sn-br.pos: return _EBAD
-   if out.len>max_out||slen>max_out-out.len: return _EBOMB
-   if slen>0 { out.push(s[br.pos..br.pos+slen]); br.pos+=slen }
-  elif btype==1||btype==2:
-   // Seven zero bits are the fixed end-of-block code.
-   if btype==1&&br._fill(7)&&(br.buf&127)==0 { br.buf>>=7; br.bits-=7; continue }
-   // Short inputs and runs of short blocks rarely repay the 32 KiB table.
-   wide=state.small_blocks<2&&sn-br.pos>=8192
-   if btype==2:
-    state.fixed=false
-    if !_build_dyn(&br,lit,dst,&wide): return _EBAD
-   elif !state.fixed { _build_fixed(lit,dst); state.fixed=true }
-   rc=_inflate_huff(&br,out,out_start,max_out,lit,dst,wide)
+  if state.kind==3:
+   n=state.stored; if eof&&n>sn-br.pos: return _EBAD
+   n min=sn-br.pos; if stream: n min=frame.OUT_CAP-out.len
+   if out.len>max_out||n>max_out-out.len: return _EBOMB
+   if n>0 { out.push(s[br.pos..br.pos+n]); br.pos+=n; state.stored-=n; state.block_len+=n }
+   if state.stored>0: break
+  else:
+   rc=_inflate_huff(&br,out,out_start,max_out,lit,dst,state.wide,stream,eof)
+   state.block_len+=out.len-start
+   if rc==_MORE: break
    if rc!=_OK: return rc
-  else: return _EBAD
-  // Empty stored flush markers tell us nothing about the next data block.
-  // Empty dynamic blocks still rebuild Huffman tables, so count them toward small_blocks.
-  if out.len>start||btype==2: state.small_blocks=if out.len-start<32768: state.small_blocks+1 else: 0
- br._rewind_bytes(); *pos_p=br.pos; _OK
+  // Empty dynamic blocks still rebuild the tables. Empty flush markers do not.
+  if state.block_len>0||state.kind==2: state.small_blocks=if state.block_len<32768: state.small_blocks+1 else: 0
+  state.kind=0; state.block_len=0
+  if state.last: break
+ if state.last&&state.kind==0:
+  br._rewind_bytes(); *pos_p=br.pos
+  state.buf=0; state.bits=0; state.last=false; return _OK
+ // Leave whole lookahead bytes in the source, retaining only the partial byte.
+ state.bits=br.bits&7; state.buf=br.buf&((1<<state.bits)-1); *pos_p=br.pos-(br.bits>>3)
+ _MORE
 
-// Limit the initial reservation even when the trailer advertises a large output.
-_output(n,hint uint) str.Buf uses alloc:
- cap=if n>16384: 65536 else: n*4; cap min=hint
- str.buf_with_cap(if cap>0: cap+_SLACK else: 0)
-
-// The decoder checks the absolute output length. Saturate an overflowing relative limit.
-_end_limit(start,n uint) uint { end=start+n; if end<start: 0xffff_ffff_ffff_ffff else: end }
+_decode_into(s str,out *str.Buf,max_out uint,raw bool) uint uses alloc:
+ lf u32[huff.FSIZE]; lc uint[16]; ls half[288]; df u32[huff.DSIZE]; dc uint[16]; ds half[32]
+ lit=HT{fast=lf[..] cnt=lc[..] sym=ls[..]}; dst=HT{fast=df[..] cnt=dc[..] sym=ds[..]}
+ if !raw: return frame.decode(s,out,max_out,&lit,&dst)
+ state Blocks; p=0
+ rc=inflate_chunk(s,&p,out,max_out,&lit,&dst,&state)
+ if rc==_OK&&p!=s.len: _EBAD else: rc
 
 /// Appends one raw DEFLATE stream to a separate buffer. Exceeding `max_out` new bytes fails with `bomb`. Any error restores the original contents.
 inflate_into(data const []byte,out *str.Buf,max_out uint)!baddeflate|bomb uses alloc:
- start=out.len; rc=_decode_into(data,out,_end_limit(start,max_out),true)
+ start=out.len; rc=_decode_into(data,out,frame.end_limit(start,max_out),true)
  if rc!=_OK:
   out.truncate(start)
   if rc==_EBOMB: fail bomb
@@ -302,46 +326,24 @@ inflate_into(data const []byte,out *str.Buf,max_out uint)!baddeflate|bomb uses a
 
 /// Inflates a raw RFC 1951 DEFLATE stream, failing with `bomb` if output exceeds `max_out`.
 inflate_str(s str,max_out uint) str.Buf!baddeflate|bomb uses alloc:
- out=_output(s.len,max_out)
+ out=frame.output(s.len,max_out)
  inflate_into(s,&out,max_out)?
  out
 
 /// Inflates raw DEFLATE bytes into a new buffer, returning `bomb` above `max_out` bytes.
 inflate(data const []byte,max_out uint) str.Buf!baddeflate|bomb uses alloc: inflate_str(data,max_out)?
 
-_skip_z(s str,pos_p *uint) bool { i=*pos_p; n=s.len; while i<n&&s[i]!=0 { i++ }; if i>=n: return false; *pos_p=i+1; true }
-
-_decode_into(s str,out *str.Buf,max_out uint,raw bool) uint uses alloc:
- // Reuse fixed tables across members. Each inflate starts a new output window.
+/// Verifies concatenated gzip members through EOF with bounded memory.
+/// Pass a reader such as `fs.File` with `read(bytes) uint!read` returning zero at EOF. Returns member count and total decoded bytes.
+/// Exceeding the combined decoded size `max_out` fails with `bomb`.
+verify<R>(reader *R,max_out uint) (uint,uint)!read|badgzip|bomb|crc uses io alloc:
  lf u32[huff.FSIZE]; lc uint[16]; ls half[288]; df u32[huff.DSIZE]; dc uint[16]; ds half[32]
  lit=HT{fast=lf[..] cnt=lc[..] sym=ls[..]}; dst=HT{fast=df[..] cnt=dc[..] sym=ds[..]}
- pos=0; n=s.len; state _BlockState
- if raw:
-  rc=_inflate_into(s,&pos,out,max_out,&lit,&dst,&state)
-  if rc==_OK&&pos!=n: return _EBAD
-  return rc
- if n<18: return _EBAD
- while pos<n:
-  if n-pos<18: return _EBAD
-  hdr_start=pos
-  if s[pos]!=0x1f||s[pos+1]!=0x8b||s[pos+2]!=8: return _EBAD
-  flg=s[pos+3] as uint; if (flg&0xe0)!=0: return _EBAD
-  pos+=10
-  if (flg&0x04)!=0 { if n-pos<2: return _EBAD; xlen=read_u16_le(s,pos); pos+=2; if xlen>n-pos: return _EBAD; pos+=xlen }
-  if (flg&0x08)!=0&&!_skip_z(s,&pos): return _EBAD
-  if (flg&0x10)!=0&&!_skip_z(s,&pos): return _EBAD
-  if (flg&0x02)!=0 { if pos>n||n-pos<2: return _EBAD; if ((crc32(s[hdr_start..pos]) as uint)&0xffff)!=read_u16_le(s,pos): return _ECRC; pos+=2 }
-  out_start=out.len; rc=_inflate_into(s,&pos,out,max_out,&lit,&dst,&state)
-  if rc!=_OK: return rc
-  if pos>n||n-pos<8: return _EBAD
-  want_crc=read_u32_le(s,pos); want_sz=read_u32_le(s,pos+4); pos+=8; mlen=out.len-out_start
-  if crc32(out.as_str()[out_start..])!=want_crc: return _ECRC
-  if (mlen&0xffffffff)!=want_sz: return _EBAD
- _OK
+ frame.verify(reader,max_out,&lit,&dst)?
 
 /// Appends all gzip members to a separate buffer. `max_out` limits the total bytes added. Any error restores the original contents.
 decompress_into(data const []byte,out *str.Buf,max_out uint)!badgzip|bomb|crc uses alloc:
- start=out.len; rc=_decode_into(data,out,_end_limit(start,max_out),false)
+ start=out.len; rc=_decode_into(data,out,frame.end_limit(start,max_out),false)
  if rc!=_OK:
   out.truncate(start)
   if rc==_EBOMB: fail bomb
@@ -354,7 +356,7 @@ decompress_str(s str,max_out uint) str.Buf!badgzip|bomb|crc uses alloc:
  n=s.len
  hint=if n>=18&&s[0]==0x1f&&s[1]==0x8b&&s[2]==8: read_u32_le(s,n-4) else: 0
  if hint>max_out: hint=max_out
- out=_output(n,hint)
+ out=frame.output(n,hint)
  decompress_into(s,&out,max_out)?
  out
 
@@ -490,9 +492,9 @@ test "empty dynamic blocks count toward small_blocks to cap pair-table churn":
  dyn3 byte[36]=[12,192,129,8,0,0,0,0,32,127,235,15,3,112,32,2,0,0,0,0,200,223,250,211,0,28,136,0,0,0,0,0,242,183,254,0]
  lf u32[huff.FSIZE]; lc uint[16]; ls half[288]; df u32[huff.DSIZE]; dc uint[16]; ds half[32]
  lit=HT{fast=lf[..] cnt=lc[..] sym=ls[..]}; dst=HT{fast=df[..] cnt=dc[..] sym=ds[..]}
- out=str.buf_new(); pos=0; st _BlockState
- assert(_inflate_into(dyn3[..] as str,&pos,&out,1024,&lit,&dst,&st)==_OK&&out.len==0&&pos==36&&st.small_blocks==3)
+ out=str.buf_new(); pos=0; st Blocks
+ assert(inflate_chunk(dyn3[..] as str,&pos,&out,1024,&lit,&dst,&st)==_OK&&out.len==0&&pos==36&&st.small_blocks==3)
  // Empty stored/fixed flush markers do not trip small_blocks.
  flush byte[7]=[0,0,0,255,255,3,0]
- pos=0; st2 _BlockState
- assert(_inflate_into(flush[..] as str,&pos,&out,1024,&lit,&dst,&st2)==_OK&&out.len==0&&pos==7&&st2.small_blocks==0)
+ pos=0; st2 Blocks
+ assert(inflate_chunk(flush[..] as str,&pos,&out,1024,&lit,&dst,&st2)==_OK&&out.len==0&&pos==7&&st2.small_blocks==0)

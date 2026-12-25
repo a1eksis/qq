@@ -1,0 +1,78 @@
+/// RFC 1951 block boundaries, RFC 1952 member framing and cumulative output limits.
+
+import std/bufio
+import std/bytes
+import std/gzip
+import std/str
+
+struct _Source: data str, limit,pos uint, broken bool
+
+_Source.read(dst bytes) uint!read uses io:
+ if broken&&pos==data.len: fail read
+ n=limit; n min=dst.len
+ got=bytes.copy_slice(dst[..n],data[pos..]); pos+=got; got
+
+_verify(s str,max_out uint) uint uses io alloc:
+ r=_Source{data=s limit=521}
+ _=gzip.verify(&r,max_out) !badgzip: return 1 !bomb: return 2 !crc: return 3 !read: return 4
+ 0
+
+test "gzip verifier enforces a single budget across members and resets match history":
+ a=gzip.compress_str("a"); empty=gzip.compress_str(""); b=gzip.compress_str("two")
+ both=str.buf_from(a); both.push(empty); both.push(b)
+ r=_Source{data=both.as_str() limit=1}
+ n,size=gzip.verify(&r,4)?
+ assert(n==3&&size==4&&_verify(both,3)==2)
+ r.pos=0; r.broken=true; err=false
+ _=gzip.verify(&r,4) !read: err=true
+ assert(err)
+ assert(_verify("",0)==1&&_verify(empty,0)==0&&_verify(both[..both.len-1],4)==1)
+ both[both.len-8]^=1; assert(_verify(both,4)==3)
+ both[both.len-8]^=1; both[both.len-4]^=1; assert(_verify(both,4)==1)
+ both[both.len-4]^=1; both.push_byte(0); assert(_verify(both,4)==1)
+ // A second member consisting of a distance-one copy would yield "aaa" if it could use the first.
+ a.push("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x43\x00\x00\x2d\x73\x07\xf0\x03\x00\x00\x00")
+ assert(_verify(a,4)==1)
+
+test "gzip verifier checks optional fields and a split header checksum":
+ // The header CRC starts at byte 131071, the last byte in the fourth 32 KiB input buffer.
+ header=str.buf_from("\x1f\x8b\x08\x1f\x00\x00\x00\x00\x00\xff\xff\xff")
+ extra=str.repeat("x",65535); header.push(extra)
+ name=str.repeat("n",32768); header.push(name); header.push_byte(0)
+ comment=str.repeat("c",32754); header.push(comment); header.push_byte(0)
+ assert(header.len==131071)
+ bytes.push_u16_le(&header,gzip.crc32_str(header.as_str())&65535)
+ body=gzip.compress_str("payload"); header.push(body.as_str()[10..])
+ assert(_verify(header,7)==0)
+ plain=gzip.decompress_str(header,7)?; assert(plain=="payload")
+ header[32767]^=1; assert(_verify(header,7)==3)
+ header[32767]^=1; header[131071]^=1; assert(_verify(header,7)==3)
+ assert(_verify(header[..120000],7)==1)
+
+test "gzip verifier retains all 32768 history bytes across stored and fixed blocks":
+ // One non-final stored block followed by a fixed 258-byte match at distance 32768.
+ s=str.buf_from("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x00\xff\xff\x00\x00")
+ prefix=str.repeat("a",32767); history=str.repeat("bcde",8192)
+ s.push(prefix); s.push(history); s.push("\x1b\xbd\xff\x1f\x00")
+ sum=gzip.crc32_update(gzip.crc32_str(prefix),history[..])
+ bytes.push_u32_le(&s,gzip.crc32_update(sum,history[..258])); bytes.push_u32_le(&s,65793)
+ s[16]^=1; assert(_verify(s,65793)==3); s[16]^=1
+ use r=bufio.reader_str(s)
+ n,size=gzip.verify(&r,65793)?
+ assert(n==1&&size==65793&&_verify(s,65792)==2)
+
+test "gzip verifier resumes inside one dynamic block through multiple output flushes":
+ // zlib level 6 encoding of 196608 copies of 'A'. The compressed body contains a run of zero bytes.
+ s=str.buf_from("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xed\xc1\x31\x01\x00\x00\x00\xc2\xa0\x6c\xeb\x5f\xca\xd3\x12\x40\x01")
+ zeros=str.repeat("\x00",189); s.push(zeros); s.push("\xc0\x0d\xdb\xf8\x12\xb5\x00\x00\x03\x00")
+ pair=str.buf_from(s); pair.push(s)
+ r=_Source{data=pair.as_str() limit=13}
+ n,size=gzip.verify(&r,393216)?
+ assert(n==2&&size==393216&&_verify(pair,393215)==2)
+
+test "gzip verifier preserves partial literal bits at input refill and then aligns a stored block":
+ // A non-final fixed block coding 65536 literals 'A' at a three-bit offset, then stored "xyz".
+ s=str.buf_from("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x72")
+ literals=str.repeat("\x74",65535); s.push(literals)
+ s.push("\x04\x04\x03\x00\xfc\xffxyz\x0d\x4c\x3c\x3b\x03\x00\x01\x00")
+ assert(_verify(s,65539)==0&&_verify(s[..32768],65539)==1)

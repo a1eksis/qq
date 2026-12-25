@@ -1,0 +1,121 @@
+/// Shared RFC 1952 framing and bounded stream verification for `std/gzip`.
+
+import std/bytes: crc32, read_u16_le, read_u32_le
+import std/gzip
+import std/mem
+import std/str
+import std/vec
+
+pkg const OK=0; pkg const BAD=1; pkg const BOMB=2; pkg const CRC=3; pkg const MORE=4
+const _HISTORY=32768
+pkg const OUT_CAP=2*_HISTORY
+pkg const ROOM=1+258; pkg const SLACK=32; pkg const DRAIN=OUT_CAP-ROOM
+
+struct _Header: started bool, flags,left uint, sum word
+
+// FEXTRA, FNAME and FCOMMENT may each span refills. Retain only the checksum and field progress.
+_Header._fields(s str,p *uint) bool:
+ if (flags&4)!=0:
+  if s.len-*p<2: return false
+  left=read_u16_le(s,*p); *p+=2; flags^=4
+ if left>0:
+  n=left; n min=s.len-*p; *p+=n; left-=n
+  if left>0: return false
+ for bit in [8,16]:
+  if (flags&bit)==0: continue
+  if n=str.index_of_byte(s[*p..],0) { *p+=n+1; flags^=bit }
+  else { *p=s.len; return false }
+ true
+
+_Header.read(s str,p *uint) uint:
+ start=*p
+ if !started:
+  if s.len-start<10: return MORE
+  flags=s[start+3] as uint
+  if s[start]!=31||s[start+1]!=139||s[start+2]!=8||(flags&0xe0)!=0: return BAD
+  started=true; *p+=10
+  if flags<2: return OK
+ done=_fields(s,p)
+ if (flags&2)!=0: sum=crc32(s[start..*p],sum)
+ if !done: return MORE
+ if (flags&2)!=0:
+  if s.len-*p<2: return MORE
+  if ((sum as uint)&0xffff)!=read_u16_le(s,*p): return CRC
+  *p+=2
+ OK
+
+_trailer(s str,p *uint,sum word,size uint) uint:
+ if *p>s.len||s.len-*p<8: return BAD
+ if read_u32_le(s,*p)!=sum: return CRC
+ if read_u32_le(s,*p+4)!=(size&0xffffffff): return BAD
+ *p+=8; OK
+
+// Limit the initial reservation even when the trailer advertises a large output.
+pkg output(n,hint uint) str.Buf uses alloc:
+ cap=if n>16384: 65536 else: n*4; cap min=hint
+ str.buf_with_cap(if cap>0: cap+SLACK else: 0)
+
+// The decoder checks the absolute output length. Saturate an overflowing relative limit.
+pkg end_limit(start,n uint) uint { end=start+n; if end<start: 0xffff_ffff_ffff_ffff else: end }
+
+// Reuse fixed tables across members. Each inflate starts a new output window.
+pkg decode(s str,out *str.Buf,max_out uint,lit,dst *gzip.HT) uint uses alloc:
+ state gzip.Blocks; p=0
+ if s.len==0: return BAD
+ while p<s.len:
+  if s.len-p<18: return BAD
+  h _Header
+  rc=h.read(s,&p); if rc!=OK: return rc
+  start=out.len
+  rc=gzip.inflate_chunk(s,&p,out,max_out,lit,dst,&state); if rc!=OK: return rc
+  rc=_trailer(s,&p,crc32(out.as_str()[start..]),out.len-start); if rc!=OK: return rc
+ OK
+
+struct _Input: pos,end uint, eof bool
+
+_Input.refill<R>(src *R,data []byte)!read|badgzip uses io:
+ if eof||end-pos==data.len: fail badgzip
+ if pos>0:
+  mem.copy_within(data,0,pos,end-pos)
+  end-=pos; pos=0
+ while end<data.len:
+  n=src.read(data[end..])?
+  if n>data.len-end: fail read
+  if n==0 { eof=true; break }
+  end+=n
+
+pkg verify<R>(src *R,max_out uint,lit,dst *gzip.HT) (uint,uint)!read|badgzip|bomb|crc uses io alloc:
+ use buf=vec.zeros<byte>(_HISTORY); use out=str.buf_with_cap(OUT_CAP+SLACK)
+ input _Input
+ state gzip.Blocks
+ members=0; total=0
+ while true:
+  if input.pos==input.end&&!input.eof: input.refill(src,buf[..])?
+  if input.pos==input.end: break
+  h _Header
+  while true:
+   rc=h.read(buf[..input.end] as str,&input.pos)
+   if rc==OK: break
+   if rc==CRC: fail crc
+   if rc!=MORE: fail badgzip
+   input.refill(src,buf[..])?
+  start=total; sum word=0
+  while true:
+   rc=gzip.inflate_chunk(buf[..input.end] as str,&input.pos,&out,max_out-total,lit,dst,&state,true,input.eof)
+   if rc==OK: break
+   if rc==BOMB: fail bomb
+   if rc!=MORE: fail badgzip
+   // Count discarded bytes exactly once. Keep a full window for overlapping matches.
+   if out.len>=DRAIN:
+    drop=out.len-_HISTORY
+    sum=crc32(out.as_str()[..drop],sum); total+=drop
+    mem.copy_within(out[..],0,drop,_HISTORY); out.truncate(_HISTORY)
+   else: input.refill(src,buf[..])?
+  sum=crc32(out.as_str(),sum); total+=out.len; out.clear()
+  if input.end-input.pos<8: input.refill(src,buf[..])?
+  rc=_trailer(buf[..input.end] as str,&input.pos,sum,total-start)
+  if rc==CRC: fail crc
+  if rc!=OK: fail badgzip
+  members++
+ if members==0: fail badgzip
+ (members,total)

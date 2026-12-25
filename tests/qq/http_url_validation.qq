@@ -154,7 +154,7 @@ test "CONNECT ignores response length fields only on success":
  response = f"HTTP/1.1 200 OK\r\n{heads}{tail}"
  assert(_parse_resp_err(response.as_str(), 99) == 1)
 
-test "RFC 9112/9110 absolute-form and CONNECT targets must agree with Host":
+test "RFC 9112/9110 absolute-form and CONNECT target validation":
  // Matching absolute-form (case-insensitive, canonical default port, unreserved percent-encoding).
  for ok_req in [
   "GET http://victim.example/admin HTTP/1.1\r\nHost: victim.example\r\n\r\n",
@@ -165,13 +165,33 @@ test "RFC 9112/9110 absolute-form and CONNECT targets must agree with Host":
   "CONNECT victim.example:443 HTTP/1.1\r\nHost: victim.example\r\n\r\n",
  ]:
   assert(_parse_req_err(ok_req, 64) == 0)
- // Conflicting absolute-form or CONNECT Host rejected.
+ // CONNECT still requires Host to identify the tunnel target.
  for bad_req in [
-  "GET http://victim.example/admin HTTP/1.1\r\nHost: attacker.example\r\n\r\n",
-  "GET http://victim.example:8080/a HTTP/1.1\r\nHost: victim.example:80\r\n\r\n",
-  "GET https://victim.example/a HTTP/1.1\r\nHost: victim.example:80\r\n\r\n",
   "CONNECT victim.example:443 HTTP/1.1\r\nHost: attacker.example:80\r\n\r\n",
   "CONNECT victim.example:8443 HTTP/1.1\r\nHost: victim.example\r\n\r\n",
   "CONNECT victim.example:443 HTTP/1.1\r\nHost: victim.example:8443\r\n\r\n",
  ]:
   assert(_parse_req_err(bad_req, 64) == 1)
+
+test "HTTP absolute-form authority takes precedence and preserves raw Host":
+ absolute = http.parse_req_buf(str.buf_from("GET http://victim.example:8080/admin HTTP/1.1\r\nHost: attacker.example\r\n\r\n"), 0)?
+ assert(absolute.header("hOsT") == "victim.example:8080" && absolute.raw_header("HOST") == "attacker.example")
+ assert(absolute.authority() == "victim.example:8080")
+ encoded = http.parse_req_buf(str.buf_from("GET http://%76ictim.example:00000080/admin HTTP/1.1\r\nHost: attacker.example\r\n\r\n"), 0)?
+ assert(encoded.authority() == "%76ictim.example:00000080")
+ origin = http.parse_req_buf(str.buf_from("GET /admin HTTP/1.1\r\nHost: origin.example\r\n\r\n"), 0)?
+ assert(origin.authority() == "origin.example" && origin.header("Host") == "origin.example" && origin.raw_header("Host") == "origin.example")
+ options = http.parse_req_buf(str.buf_from("OPTIONS * HTTP/1.1\r\nHost: options.example\r\n\r\n"), 0)?
+ assert(options.authority() == "options.example" && options.header("Host") == "options.example" && options.raw_header("Host") == "options.example")
+ connect = http.parse_req_buf(str.buf_from("CONNECT tunnel.example:443 HTTP/1.1\r\nHost: TUNNEL.EXAMPLE:443\r\n\r\n"), 0)?
+ assert(connect.authority() == "tunnel.example:443" && connect.header("Host") == "tunnel.example:443" && connect.raw_header("Host") == "TUNNEL.EXAMPLE:443")
+ legacy = http.parse_req_buf(str.buf_from("GET http://legacy.example/resource HTTP/1.0\r\n\r\n"), 0)?
+ assert(legacy.header("Host") == "legacy.example" && legacy.raw_header("Host") == none)
+ legacy_origin = http.parse_req_buf(str.buf_from("GET /resource HTTP/1.0\r\n\r\n"), 0)?
+ assert(legacy_origin.authority() == none && legacy_origin.header("Host") == none && legacy_origin.raw_header("Host") == none)
+ for bad_req in [
+  "GET http://victim.example/ HTTP/1.1\r\nHost: not a valid authority\r\n\r\n",
+  "GET http://victim.example/ HTTP/1.1\r\n\r\n",
+  "GET http://victim.example/ HTTP/1.1\r\nHost: victim.example\r\nHost: attacker.example\r\n\r\n",
+ ]:
+  assert(_parse_req_err(bad_req, 0) == 1)

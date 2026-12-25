@@ -20,7 +20,7 @@ type TlsWriteErr = net|badhttp|badlen|seqovf|closed
 struct Header: name_off, name_len, val_off, val_len, next uint
 /// Parsed HTTP/1.1 response owning `raw` and `headers`.
 struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, is_head, is_tunnel bool, hdr_buckets uint[64], hdr_seed uint
-/// Parsed HTTP/1.1 request owning `raw` and `headers`.
+/// Parsed HTTP/1.1 request with wire-format `raw` bytes and `headers` spans. Route using `header("Host")` or `authority()`.
 struct Req: method_len, path_off, path_len uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint, hdr_buckets uint[64], hdr_seed uint
 /// Owned HTTP/1.1 TCP listening socket wrapper.
 struct Server: ln net.TcpListener
@@ -85,17 +85,18 @@ Resp.close() uses alloc { raw.close(); headers.close(); for i..64: hdr_buckets[i
 Req.method() str: _body(&raw, 0, method_len)
 /// Borrows the request target, including any query string.
 Req.path() str: _body(&raw, path_off, path_len)
+/// Borrows effective authority from absolute-form or CONNECT target, else from Host.
+Req.authority() ?str: http_host.request_authority(method(), path(), raw_header("Host"))
 /// Borrows the request body with any chunk framing removed.
 Req.body() str: _body(&raw, body_off, body_len)
-/// Borrows the first request header value matching `name`, ignoring case.
-Req.header(name str) ?str: _find_hdr(&raw, &headers, hdr_buckets[..], hdr_seed, name)
+/// Borrows the first wire header value matching `name`, ignoring case.
+Req.raw_header(name str) ?str: _find_hdr(&raw, &headers, hdr_buckets[..], hdr_seed, name)
+/// Borrows effective `Host` for routing, otherwise the first wire value matching `name`.
+Req.header(name str) ?str: if str.eq_ignore_ascii(name, "Host"): authority() else: raw_header(name)
 /// Reports whether this request allows keeping the connection alive under RFC 9112 §9.3.
 Req.should_keep_alive() bool: http_host.eval_keep_alive(&raw, &headers, true)
-/// Releases request storage, invalidating method, path, header and body views.
-Req.close() uses alloc:
- raw.close(); headers.close()
- for i..64: hdr_buckets[i] = 0
- hdr_seed = 0; method_len = 0; path_off = 0; path_len = 0; body_off = 0; body_len = 0
+/// Releases request storage and invalidates method, path, authority, header and body views.
+Req.close() uses alloc { raw.close(); headers.close(); for i..64: hdr_buckets[i] = 0; hdr_seed = 0; method_len = 0; path_off = 0; path_len = 0; body_off = 0; body_len = 0 }
 
 /// Reports whether a parsed request asks to keep the TCP connection open (RFC 9112 §9.3).
 /// HTTP/1.1 defaults to keep-alive unless `Connection: close` is present. HTTP/1.0 defaults to close.
@@ -106,8 +107,7 @@ _response(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head, is_head bool = fal
  Resp{status = h.status, body_off = h.boff, body_len = raw.len - h.boff, hdr_buckets=buckets, hdr_seed=seed, =raw, headers = hs, =is_head, is_tunnel = h.tunnel}
 _request(raw str.Buf, hs vec.Vec<Header>, h http_frame.Head) Req uses alloc:
  seed=if hs.len>64: map.mix_seed("http.header") else: 0; buckets uint[64]; if hs.len>64: _index_headers(&raw,&hs,buckets[..],seed)
- Req{method_len = h.sp1, path_off = h.sp1 + 1, path_len = h.sp2 - h.sp1 - 1,
-  body_off = h.boff, body_len = raw.len - h.boff, hdr_buckets=buckets, hdr_seed=seed, =raw, headers = hs}
+ Req{method_len=h.sp1,path_off=h.sp1+1,path_len=h.sp2-h.sp1-1,body_off=h.boff,body_len=raw.len-h.boff,hdr_buckets=buckets,hdr_seed=seed,=raw,headers=hs}
 /// Parses an HTTP/1.1 response. Takes ownership of `raw` and closes it on error.
 /// Set `is_head` for HEAD or `is_connect` for CONNECT. Retrieve coalesced tunnel bytes with `upgrade_bytes`.
 parse_resp_buf(raw str.Buf, max_body uint, is_head bool = false, is_connect bool = false) Resp!badhttp|limit uses alloc:

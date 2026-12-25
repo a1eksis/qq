@@ -488,13 +488,13 @@ test "The request handler can answer a bad query and read the next pipelined req
  last = cli.read_resp(2, false, 2000)?
  assert(first.status == 400 && first.should_keep_alive() && last.status == 200 && last.body() == "ok")
 
-test "Raw queries still enforce the path, Host, fragment and %00 rules":
+test "Raw query mode keeps target checks and absolute-form authority precedence":
  ln = net.listen("127.0.0.1", 0)?
- for target in ["/%ZZ?q=%", "/?q=%00", "/?q=%#f", "http://other/?q=%"]:
-  cli = net.connect_timeout("127.0.0.1", ln.port()?, 2000)?
-  srv = http.conn_new(ln.accept()?)
-  wire = f"GET {target} HTTP/1.1\r\nHost: test\r\n\r\n"
-  _ = cli.write_str_timeout(wire.as_str(), 2000)?
-  bad = false
-  _ = http.read_req_keepalive(&srv, 0, 2000, 2000, true) !badhttp { bad = true; http.Req{} }
-  assert(bad && !srv.is_open())
+ for target in ["/%ZZ?q=%", "/?q=%00", "/?q=%#f"]:
+  cli = net.connect_timeout("127.0.0.1", ln.port()?, 2000)?; srv = http.conn_new(ln.accept()?)
+  wire = f"GET {target} HTTP/1.1\r\nHost: test\r\n\r\n"; _ = cli.write_str_timeout(wire.as_str(), 2000)?
+  bad = false; _ = http.read_req_keepalive(&srv, 0, 2000, 2000, true) !badhttp { bad = true; http.Req{} }; assert(bad && !srv.is_open())
+ cli = net.connect_timeout("127.0.0.1", ln.port()?, 2000)?; srv = http.conn_new(ln.accept()?)
+ _ = cli.write_str_timeout("GET http://other/?q=% HTTP/1.1\r\nHost: test\r\n\r\n", 2000)?
+ req = http.read_req_keepalive(&srv, 0, 2000, 2000, true)?
+ assert(req.path() == "http://other/?q=%" && req.authority() == "other" && req.header("Host") == "other" && req.raw_header("Host") == "test"); req.close(); srv.close(); cli.close()

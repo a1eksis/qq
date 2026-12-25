@@ -34,9 +34,39 @@ def digest_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def make_ndjson(path: pathlib.Path, minimum: int) -> None:
+    """Emit deterministic, variable records. Keep the last row complete."""
+    rng = random.Random(0x71716A736F6E)
+    routes = ["/v2/jobs", "/v1/docs", "/v1/search", "/v1/sessions", "/v2/metrics",
+              "/v2/events", "/v1/rates", "/v3/comments", "/v1/users", "/v1/cards"]
+    statuses = [200] * 10 + [201, 204, 302, 400, 404, 408, 429, 500, 503]
+    regions = ["us-east", "us-west", "eu-central", "au-south", "ap-northeast"]
+    verbs = ["GET", "GET", "GET", "POST", "PATCH", "DELETE"]
+    size = rows = 0
+    with path.open("wb") as out:
+        while size < minimum:
+            timestamp = 1704067200000 + rows * 5 + rng.randrange(5)
+            region = rng.choice(regions)
+            method = rng.choice(verbs)
+            route = rng.choice(routes)
+            item = rng.randrange(1, 100000)
+            status = rng.choice(statuses)
+            elapsed = rng.randrange(5, 1800)
+            sent = rng.randrange(1, 32768)
+            request = rng.getrandbits(64)
+            cached = "true" if method == "GET" and rng.getrandbits(1) else "false"
+            row = (f'{{"ts_ms":{timestamp},"region":"{region}","method":"{method}","path":"{route}/{item}",'
+                   f'"status":{status},"latency_ms":{elapsed},"bytes":{sent},"id":"{request:016x}","cached":{cached}}}\n')
+            size += out.write(row.encode("ascii"))
+            rows += 1
+
+
 def make_corpus(path: pathlib.Path, size_mib: int, profile: str = "mixed") -> None:
     if size_mib < 200:
         raise ValueError("corpus must be at least 200 MiB")
+    if profile == "ndjson":
+        make_ndjson(path, size_mib * MIB)
+        return
     if profile not in ("mixed", "history"):
         raise ValueError("unknown corpus profile")
     rng = random.Random(0x71712D677A6970 + (profile == "history"))
@@ -226,7 +256,8 @@ def compare(jobs, runs, timer, child_env, expected_sha, expected_size):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--size-mib", type=int, default=200)
-    ap.add_argument("--profile", choices=("mixed", "history"), default="mixed")
+    ap.add_argument("--profile", choices=("mixed", "history", "ndjson"), default="mixed",
+                    help="ndjson rounds the requested size up to a complete record")
     ap.add_argument("--input", type=pathlib.Path, help="use an existing file of at least 200 MiB instead of generating one")
     ap.add_argument("--runs", type=int, default=9)
     ap.add_argument("--level", type=int, choices=(1, 6, 9), default=6)

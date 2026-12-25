@@ -107,6 +107,10 @@ Context.err()!canceled|deadline uses alloc io sync:
  !is_expired() else deadline
 
 _wait_context(c Context) uses alloc sync: c.wait_cancelled()
+struct _WaitContextArg: ctx Context, ready par.Shared<sync.Atomic>
+_wait_context_ready(a _WaitContextArg) uses alloc sync:
+ _=a.ready.as_ref().inc()
+ a.ctx.wait_cancelled()
 _cancel_context(c Context) uses alloc sync: c.cancel()
 _shared_context_read(c par.Shared<Context>) uses alloc sync:
  local=c.as_ref().clone()
@@ -124,6 +128,17 @@ test "shared cancellation wakes a worker":
   par.go_void(_cancel_context, ctx.clone())?
   waiter.join()
   assert(ctx.is_canceled()&&ctx.done())
+
+test "shared cancellation wakes all waiters":
+ n=16; ctx=with_cancel(none); ready=par.shared(sync.atomic(0)); scope=par.scope()
+ for _ in 0..n: scope.go(_wait_context_ready,_WaitContextArg{ctx=ctx.clone(),ready=ready.clone()})?
+ i=0
+ while ready.as_ref().load()<n&&i<1000:
+  sleep_ns(1_000_000)
+  i+=1
+ assert(ready.as_ref().load()==n)
+ ctx.cancel(); scope.wait()
+ assert(ctx.is_canceled())
 
 test "ancestor cancellation wakes a child waiter":
  parent=with_cancel(none)

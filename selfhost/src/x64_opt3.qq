@@ -440,10 +440,26 @@ try_emit_bin_to_reg(g *XGen, eid, tt, rd uint) bool uses alloc:
    return true
  false
 
-/// Emits direct `load; add/sub 1; store` for `SK_INCDEC` on `RK_SELF_FIELD`, `RK_WITH_FIELD`, `RK_FIELD(local)`.
+// Keep a zero-extended index visible to the binary verifier. The full range
+// must fit the array even if a narrower bound holds on this particular path.
+_array_incdec(g *XGen, st Stmt, ex Expr) bool uses alloc:
+ sm = g.sm
+ it = sm.einfo[ex.b].ty
+ if !(it in T_U8,T_U16): return false
+ arr = sm.tys[sm.einfo[ex.a].ty]
+ if arr.kind != K_ARRAY || arr.b < (1 << sm.tys[it].a): return false
+ sp = parse_idx(g, st.a)
+ if !sp.ok || sp.ir == NO || sp.ir == RAX: return false
+ norm_reg(g, sp.ir, it)
+ op = if st.flag: ALU_ADD else: ALU_SUB
+ x64_rmw.emit_rmw_imm(&g.a, op, sp.br, sp.ir, sp.sc, true, sp.disp, 1, sp.esz)
+ true
+
+/// Increment or decrement a field or an element of a local array.
 try_field_incdec(g *XGen, st Stmt, tt uint) bool uses alloc:
  sm = g.sm; sz = sm.ty_size(tt); if sz == 0 || !is_scalar(sm, tt): return false
  ex = sm.ctx.exprs[st.a]; ei = sm.einfo[st.a]; sg = sm.is_signed(tt)
+ if ex.kind == EK_INDEX && sm.tys[tt].kind == K_INT: return _array_incdec(g, st, ex)
  br = 0; off = 0
  if ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD:
   off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off; if off > 0x7fffffff: return false

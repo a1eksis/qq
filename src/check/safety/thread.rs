@@ -208,6 +208,10 @@ impl Checker<'_> {
                         self.emit_e123(sc, call_id, span, "cannot manually close element of borrowed slice".into());
                         return true;
                     }
+                    if self.vec_buf_elem(self.expr_ty[base.0 as usize]).is_some() {
+                        self.emit_e123(sc, call_id, span, "cannot manually close element of container".into());
+                        return true;
+                    }
                     if !matches!(arena.get_expr(idx).0, Expr::Int(_)) {
                         self.emit_e123(sc, call_id, span, "cannot manually close dynamically indexed owning element".into());
                         return true;
@@ -244,11 +248,20 @@ impl Checker<'_> {
         let Ty::Ptr { inner, .. } = *self.types.get(tt) else { return false };
         if !sum.is_owning_ty(&self.types, inner) { return false; }
         let mismatch = if !all_vars {
+            let mut oty = sc.var_ty(owner);
+            if oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
             sc.auto.ids.get(&owner).is_some_and(|&id| self.drops.implicit.owners[id].ty != inner)
+                || (oty != NO_TY && oty != inner && (self.vec_buf_elem(oty).is_some() || matches!(self.types.get(oty), Ty::Slice { .. })))
+        } else if super::globals::is_global_owner(owner) {
+            owner == super::globals::GLOBAL_ANY
+                || self.globals.get((owner & !super::globals::GLOBAL_OWNER) as usize)
+                    .is_some_and(|g| sum.is_owning_ty(&self.types, g.ty) && g.ty != inner)
+        } else if owner & SLICE_PARAM != 0 {
+            true
         } else {
             let mut oty = sc.var_ty(owner);
             if oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
-            if oty != NO_TY { sum.is_owning_ty(&self.types, oty) && oty != inner }
+            if oty != NO_TY { (sum.is_owning_ty(&self.types, oty) || matches!(self.types.get(oty), Ty::Slice { .. })) && oty != inner }
             else if sc.self_vid == Some(owner) {
                 sc.auto.caller.and_then(|f| self.fns[f.0 as usize].recv)
                     .is_some_and(|sid| !matches!(*self.types.get(inner), Ty::Struct(isid) if isid == sid))
@@ -263,12 +276,20 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn reject_borrowed_elem_close(&mut self, call_id: ExprId, tt: TyId, root: &Option<(VarId, String)>, st: &State, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str) -> bool {
-        let Some((rv, p)) = root else { return false };
-        if !p.is_empty() { return false; }
+        let Some((rv, _)) = root else { return false };
         let Some(bs) = st.borrows.get(rv) else { return false };
         for &o in bs {
-            if o != *rv && !(st.raii.contains(&o) && self.vec_buf_elem(sc.var_ty(o)).is_some())
-                && self.reject_container_elem_close(call_id, tt, o, span, sum, sc, kind, true) { return true; }
+            if o != *rv {
+                if super::globals::is_global_owner(o)
+                    && !sc.in_trust && !sc.fn_has_mem && kind == "close"
+                    && let Ty::Ptr { inner, .. } = *self.types.get(tt)
+                    && sum.is_owning_ty(&self.types, inner)
+                {
+                    self.emit_e123(sc, call_id, span, format!("cannot manually close element borrowed from '{}'", sc.name_of(o)));
+                    return true;
+                }
+                if self.reject_container_elem_close(call_id, tt, o, span, sum, sc, kind, true) { return true; }
+            }
         }
         false
     }

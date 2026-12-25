@@ -26,7 +26,7 @@ fn dependencies(st: &mut State, other: &[Dep]) {
         return;
     }
     let mut positions = FxMap::<Key, (usize, bool)>::default();
-    positions.reserve((original + other.len()).min(256));
+    positions.reserve((original + other.len()).min(MAX_DEPENDENCIES));
     // Reparenting can leave repeated identities. add_dep updates the first occurrence.
     for (i, d) in st.deps.iter().enumerate() { positions.entry(key(d)).or_insert((i, false)); }
     for d in other { if let Some(entry) = positions.get_mut(&key(d)) { entry.1 = true; } }
@@ -39,10 +39,10 @@ fn dependencies(st: &mut State, other: &[Dep]) {
         let position = positions.get(&k).map(|entry| entry.0);
         let dep = Dep { conditional: d.conditional || position.is_none_or(|i| i >= original), ..*d };
         if let Some(i) = position { merge_dep(&mut st.deps[i], dep); }
-        else if st.deps.len() < 256 {
+        else if st.deps.len() < MAX_DEPENDENCIES {
             positions.insert(k, (st.deps.len(), false));
             st.deps.push(dep);
-        }
+        } else { st.saturated = true; }
     }
 }
 
@@ -51,6 +51,7 @@ impl State {
         if !other.reached { return false; }
         if !self.reached { *self = other.clone(); return true; }
         let old = self.clone();
+        self.saturated |= other.saturated;
         self.trust = self.trust.min(other.trust);
         for e in &other.moved { let _ = add_event(&mut self.moved, e.key, e.span); }
         for e in &other.closed { let _ = add_event(&mut self.closed, e.key, e.span); }
@@ -76,6 +77,34 @@ mod tests {
             let conditional = d.conditional || !old.iter().any(|e| key(d) == key(e));
             let _ = add_dep(st, Dep { conditional, ..*d });
         }
+    }
+
+    #[test]
+    fn dependency_saturation_is_sticky_across_branch_joins() {
+        for count in [255, 256, 257, 511, 512, 513] {
+            let mut incoming = State { reached: true, ..State::default() };
+            for i in 0..count {
+                assert_eq!(add_dep(&mut incoming, Dep {
+                    place: i as u64 + 1,
+                    target: i as u64 + 1024,
+                    ..Dep::default()
+                }), i < MAX_DEPENDENCIES);
+            }
+            assert_eq!(incoming.deps.len(), count.min(MAX_DEPENDENCIES));
+            assert_eq!(incoming.saturated, count > MAX_DEPENDENCIES);
+            let mut joined = State { reached: true, ..State::default() };
+            assert!(joined.join(&incoming));
+            assert_eq!(joined.saturated, incoming.saturated, "{count}");
+        }
+        let mut left = State { reached: true, ..State::default() };
+        let mut right = State { reached: true, ..State::default() };
+        for i in 0..(MAX_DEPENDENCIES / 2 + 1) {
+            let i = i as u64;
+            let _ = add_dep(&mut left, Dep { place: i + 1, target: i + 2048, ..Dep::default() });
+            let _ = add_dep(&mut right, Dep { place: i + 513, target: i + 4096, ..Dep::default() });
+        }
+        assert!(left.join(&right));
+        assert!(left.saturated, "joined {} dependencies at cap {}", left.deps.len(), MAX_DEPENDENCIES);
     }
 
     #[test]

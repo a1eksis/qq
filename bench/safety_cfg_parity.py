@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPORT_KEYS = {
     "ok", "replay_ok", "digest", "groups", "fns_total", "fns_lowered", "fns_failed",
     "fns_solved", "fns_converged", "fns_widened", "blocks", "ops", "iterations",
-    "elapsed_ms", "findings_count", "findings",
+    "elapsed_ms", "findings_count", "findings", "summaries_converged", "state_saturated", "findings_truncated",
     "globals_total", "globals_lowered", "globals_failed", "globals_solved",
     "globals_converged", "globals_widened",
 }
@@ -325,6 +325,7 @@ RECOVERY_CASES = (
 def validate(report):
     assert set(report) == REPORT_KEYS, ("report keys", sorted(report))
     assert report["ok"] and report["replay_ok"], report
+    assert report["summaries_converged"] and not report["state_saturated"] and not report["findings_truncated"], report
     assert report["fns_failed"] == 0, report
     assert report["globals_failed"] == 0, report
     assert report["globals_total"] == report["globals_lowered"] == report["globals_solved"], report

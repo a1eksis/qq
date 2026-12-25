@@ -15,8 +15,11 @@ def matrix_cases():
         case = fixtures[name]
         ok = case.expected == "pass"
         codes = () if ok else (case.expected.removeprefix("err:"),) * case.min_count
-        if name in ("cell_view_free_err", "arena_cell_nested_view_join_e134"):
-            # The stored value is also read after its owner changes.
+        if name == "cell_view_free_err":
+            # Both pointer and captured-closure reads retain the stored view.
+            codes += ("E130", "E130")
+        elif name == "arena_cell_nested_view_join_e134":
+            # The stored value is read after its owner changes.
             codes += ("E130",)
         out[name] = (case.code, ok, codes)
     return out

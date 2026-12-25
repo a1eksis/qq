@@ -154,7 +154,7 @@ fn unknown_extern_and_open_iface_summaries_enforce_tier1_bounds() {
         "extern \"c_peek\" c_peek(p const *str.Buf) uint uses mem\n",
         "extern \"c_view\" c_view(p const *str.Buf) str uses mem\n",
         "extern \"c_cell\" c_cell(p const *cell.Cell<uint>) uses mem\n",
-        "iface OpenRead:\n peek(p const *str.Buf) uint\n",
+        "iface OpenRead:\n peek(p const *str.Buf) uint\n peek_view(p const *str.Buf) str\n",
         "use_ext(b *str.Buf, cc const *cell.Cell<uint>, r OpenRead) uint uses mem {\n",
         " c_mut(b); _=c_peek(b); v=c_view(b); c_cell(cc); r.peek(b) + v.len\n",
         "}\n",
@@ -175,6 +175,8 @@ fn unknown_extern_and_open_iface_summaries_enforce_tier1_bounds() {
     assert_eq!(iface_sum.mut_p & 2, 0);
     assert_ne!(iface_sum.mut_p & 1, 0);
     assert_eq!(iface_sum.glob_p, 0);
+    assert_eq!(iface_sum.ret_b, 0);
+    assert_ne!(unknown_iface_summary(&c, iid, 1).ret_b & 2, 0);
     assert!(!sum.iface_has[iid][0]);
 }
 
@@ -197,4 +199,170 @@ fn multi_target_fnptr_joins_store_edges() {
     let cfg = super::super::lower_fn(&c, &sm, &facts, f, body);
     let diags = super::super::solve::solve_cfg(&c, &cfg, &sum, &facts).diags;
     assert!(diags.iter().any(|d| d.kind == super::super::solve::DIAG_VIEW_MUT), "{diags:?}");
+}
+
+#[test]
+fn summary_fixed_point_propagates_mutation_past_six_calls() {
+    let mut source = String::from("import std/str\n");
+    for i in 0..9 {
+        source.push_str(&format!("hop{i}(p *str.Buf) uses alloc {{ hop{}(p) }}\n", i + 1));
+    }
+    source.push_str("hop9(p *str.Buf) uses alloc { p.push(\"x\") }\n");
+    let (c, sm) = checked(&source);
+    let sum = build_summaries(&c, &sm, &super::super::Facts::new(&c));
+    let entry = c.fns.iter().find(|f| f.module == 0 && f.name == "hop0").unwrap();
+    assert!(sum.converged);
+    assert_ne!(sum.fns[entry.id.0 as usize].mut_p & 2, 0);
+}
+
+#[test]
+fn library_mode_keeps_interface_dispatch_open_with_main() {
+    let (mut c, sm) = checked(concat!(
+        "import std/str\n",
+        "iface Worker: touch(p *str.Buf) uint\n",
+        "struct Reader: n uint\n",
+        "Reader.touch(p *str.Buf) uint: p.len + n\n",
+        "check(w Worker, p *str.Buf) uint:\n v=p.as_str()\n _=w.touch(p)\n v.len\n",
+        "main() int: 0\n",
+    ));
+    let facts = super::super::Facts::new(&c);
+    let closed = build_summaries(&c, &sm, &facts);
+    assert!(!closed.open_world);
+    assert_eq!(closed.iface[0][0].mut_p & 2, 0);
+
+    c.library_mode = true;
+    let open = build_summaries(&c, &sm, &facts);
+    assert!(open.open_world);
+    assert_ne!(open.iface[0][0].mut_p & 2, 0);
+}
+
+#[test]
+fn library_mode_keeps_boxed_interface_receivers_concrete() {
+    let (mut c, sm) = checked(concat!(
+        "import std/str\n",
+        "iface Worker: touch(p *str.Buf) uint\n",
+        "struct Reader: n uint\n",
+        "Reader.touch(p *str.Buf) uint: p.len + n\n",
+        "check_boxed(p *str.Buf) uint:\n reader=Reader{1}\n v=p.as_str()\n _=(&reader as Worker).touch(p)\n v.len\n",
+        "main() int: 0\n",
+    ));
+    c.library_mode = true;
+    let sum = build_summaries(&c, &sm, &super::super::Facts::new(&c));
+    let call = c.expr_res.iter().find_map(|(eid, res)| {
+        matches!(res, ExprRes::IfaceCall { .. }).then_some(eid.0)
+    }).expect("boxed interface method call");
+    let target = boxed_iface_target(&c, call).expect("concrete boxed receiver target");
+    let actual = call_summary(&c, &sum, call);
+    assert_eq!(actual, sum.fns[target.0 as usize]);
+    assert_eq!(actual.mut_p & 2, 0);
+}
+
+#[test]
+fn fnptr_parameters_are_marked_invoked() {
+    let (c, sm) = checked("invoke(p *byte, f fn(*byte)): f(p)\n");
+    let sum = build_summaries(&c, &sm, &super::super::Facts::new(&c));
+    let invoke = c.fns.iter().find(|f| f.name == "invoke").unwrap();
+    assert!(matches!(c.types.get(invoke.params[1].1), Ty::FnPtr { .. }));
+    assert_ne!(sum.fns[invoke.id.0 as usize].invoke_p & (1 << 2), 0);
+}
+
+#[test]
+fn callback_invocation_arguments_compose_through_wrappers() {
+    let (c, sm) = checked(concat!(
+        "_run_cb(p *byte, f Fn(*byte)): f(p)\n",
+        "_wrap(p *byte, f Fn(*byte)): _run_cb(p,f)\n",
+    ));
+    let sum = build_summaries(&c, &sm, &super::super::Facts::new(&c));
+    let wrap = c.fns.iter().find(|f| f.name == "_wrap").unwrap();
+    assert_eq!(sum.invoke_args[wrap.id.0 as usize], [InvokeArg {
+        callback_slot: 2, callback_path: 0, callback_arg: 1, source_slot: 1, source_path: 0,
+    }]);
+}
+
+#[test]
+fn callback_capture_store_keeps_the_wrapped_argument_origin() {
+    let (c, sm) = checked(concat!(
+        "_run_cb(p *byte, f Fn(*byte)): f(p)\n",
+        "_make_ptr(out **byte):\n arr byte[64]\n _run_cb(&arr[0], |q| { *out = q })\n",
+    ));
+    let facts = super::super::Facts::new(&c);
+    let sum = build_summaries(&c, &sm, &facts);
+    let make = c.fns.iter().find(|f| f.name == "_make_ptr").unwrap();
+    let body = &c.fn_bodies.iter().find(|(fid, ..)| *fid == make.id).unwrap().4;
+    let cfg = super::super::lower_fn(&c, &sm, &facts, make, body);
+    let result = super::super::solve::solve_cfg(&c, &cfg, &sum, &facts);
+    assert!(result.diags.iter().any(|d| d.kind == super::super::solve::DIAG_ESCAPE),
+        "invoke={:?} stores={:?} diagnostics={:?}", sum.invoke_args, sum.stores, result.diags);
+}
+
+#[test]
+fn shared_lock_callback_capture_is_invalidated_when_closed() {
+    let (c, sm) = checked(concat!(
+        "import std/par\n",
+        "main() uses alloc sync:\n",
+        " sl=par.shared_lock(77 as uint)\n",
+        " dummy uint=0\n escaped *uint=&dummy\n",
+        " sl.mutate(|p| { escaped=p })\n",
+        " sl.close()\n *escaped=99\n",
+    ));
+    let facts = super::super::Facts::new(&c);
+    let sum = build_summaries(&c, &sm, &facts);
+    let mut methods = Vec::new();
+    for f in &c.fns {
+        if f.name.contains("mutate") {
+            methods.push((f.name.as_str(), f.id.0, sum.invoke_args[f.id.0 as usize].clone()));
+        }
+    }
+    let main = c.fns.iter().find(|f| f.module == 0 && f.name == "main").unwrap();
+    let body = &c.fn_bodies.iter().find(|(fid, ..)| *fid == main.id).unwrap().4;
+    let cfg = super::super::lower_fn(&c, &sm, &facts, main, body);
+    let result = super::super::solve::solve_cfg(&c, &cfg, &sum, &facts);
+    assert!(result.diags.iter().any(|d| d.kind == super::super::solve::DIAG_VIEW_CLOSED),
+        "methods={methods:?} invokes={:?} stores={:?} findings={:?}", sum.invoke_args, sum.stores, result.diags);
+}
+
+#[test]
+fn shared_lock_with_view_return_has_receiver_borrow_summary() {
+    let (c, sm) = checked(concat!(
+        "import std/par\nimport std/str\n",
+        "main() uses alloc sync:\n",
+        " b=str.buf_from(\"x\")\n sl=par.shared_lock(b)\n",
+        " view=sl.with(|p| p.as_str())\n _=view.len\n",
+    ));
+    let facts = super::super::Facts::new(&c);
+    let sum = build_summaries(&c, &sm, &facts);
+    let mut rows = Vec::new();
+    for f in &c.fns {
+        if f.name.contains("with") {
+            let recv = f.recv.map(|sid| (&c.types.structs[sid.0 as usize].name, c.program.modules[c.types.structs[sid.0 as usize].module].name.as_str()));
+            rows.push((f.name.as_str(), recv, f.ret, sum.fns[f.id.0 as usize]));
+        }
+    }
+    assert!(rows.iter().any(|(name, recv, ret, summary)| name.starts_with("with$")
+        && recv.is_some_and(|(name, module)| name.starts_with("SharedLock$") && module == "par")
+        && facts.escape(*ret) && summary.ret_b & 1 != 0), "{rows:?}");
+}
+
+#[test]
+fn summary_budget_widens_and_solver_emits_nothing() {
+    let (c, sm) = checked(concat!(
+        "import std/str\n",
+        "f() uint uses alloc { b=str.buf_from(\"x\"); v=b.as_str(); b.push(\"y\"); v.len }\n",
+    ));
+    let facts = super::super::Facts::new(&c);
+    let sum = build_summaries_impl::<true>(&c, &facts, 0);
+    assert!(!sum.converged);
+    assert!(sum.fns.iter().all(|s| s.ret_b == u64::MAX && s.ret_a == u64::MAX
+        && s.mut_p == u64::MAX && s.scalar_mut == u64::MAX && s.close_p == u64::MAX
+        && s.reset_p == u64::MAX && s.glob_p == u64::MAX && s.glob_mut == u64::MAX
+        && s.mut_self_fmask == u64::MAX && s.mut_p0_fmask == u64::MAX
+        && s.ret_p0_fmask == u64::MAX && s.scalar_self_fmask == u64::MAX
+        && s.ret_self_fmask == u64::MAX && s.ret_self_anchor == u64::MAX
+        && s.ret_all && s.glob_all));
+    let sig = c.fns.iter().find(|f| f.module == 0 && f.name == "f").unwrap();
+    let body = &c.fn_bodies.iter().find(|(fid, ..)| *fid == sig.id).unwrap().4;
+    let cfg = super::super::lower_fn(&c, &sm, &facts, sig, body);
+    let result = super::super::solve::solve_cfg(&c, &cfg, &sum, &facts);
+    assert!(result.widened && !result.converged);
+    assert!(result.diags.is_empty());
 }

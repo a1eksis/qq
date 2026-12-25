@@ -50,8 +50,49 @@ f() uint uses alloc:
 """)
 
 
+def _overflow_fnptr_stores():
+    # Store-edge joins must keep every high destination and source slot distinct.
+    for pads in (62, 255):
+        names = ",".join(f"a{i}" for i in range(pads))
+        params = f"{names} uint, d *Slot, x,y str"
+        types = f"{'uint,' * pads}*Slot,str,str"
+        args = f"{'0,' * pads}&s,b.as_str(),\"keep\""
+        yield P113Case(f"overflow_fnptr_store_{pads}", "overflow", ("E130",), f"""import std/str
+struct Slot: text str
+ignore_view({params}): _=x.len
+store_view({params}): d.text=x
+f(flag bool) uint uses alloc:
+ s=Slot{{"init"}}
+ b=str.buf_from("owner")
+ cb fn({types})=ignore_view
+ if flag: cb=store_view
+ cb({args})
+ b.push("grow")
+ s.text.len
+""")
+
+
+def _closure_forward_cases():
+    pad_params = ",".join(f"a{i} uint" for i in range(62))
+    pad_types = ",".join("uint" for _ in range(62))
+    args = ",".join([*("0" for _ in range(62)), "cb"])
+    yield P113Case("closure_fnptr_high_slot_invoke_e130", "closures", ("E130",), f"""import std/str
+invoke(outer_cb Fn({pad_types}, Fn() uint uses alloc) uint uses alloc, cb Fn() uint uses alloc) uint uses alloc: outer_cb({args})
+f() uint uses alloc:
+ b=str.buf_from("owner")
+ v=b.as_str()
+ guard=0
+ outer=|{pad_params}, cb Fn() uint uses alloc| {{ _=guard; cb() }}
+ hit=|| {{ b.push("realloc_1234567890_abcdefghijklmnopqrstuvwxyz"); b.len }}
+ _=invoke(outer,hit)
+ v.len
+""")
+
+
 CASES: tuple[P113Case, ...] = (
     *_overflow_stores(),
+    *_overflow_fnptr_stores(),
+    *_closure_forward_cases(),
     # 1. Closed-world iface multi-impl join
     P113Case(
         name="iface_closed_read_disjoint_ok",
@@ -329,6 +370,48 @@ f() uint uses alloc mem:
  gate(|| b.len, trust { b.close(); 0 })
 """,
     ),
+    P113Case("closure_direct_capture_mut_e130", "closures", ("E130",), """import std/str
+main() int uses io alloc:
+ b=str.buf_from("hello")
+ v=b.as_str()
+ cb=|| { b.push(" world_realloc_1234567890_aaaaaaaaaaaaaaaaaaaaaa") }
+ cb()
+ puts(v)
+ 0
+"""),
+    P113Case("closure_direct_capture_close_e130", "closures", ("E130",), """import std/str
+main() int uses io alloc:
+ b=str.buf_from("hello")
+ v=b.as_str()
+ cb=|| { b.close() }
+ cb()
+ puts(v)
+ 0
+"""),
+    P113Case("closure_high_slot_invoke_precision", "closures", ("E130",), f"""import std/str
+apply({','.join(f'a{i}' for i in range(62))} uint, hit Fn() uint uses alloc, miss Fn() uint uses alloc) uint uses alloc: hit()
+f() uint uses alloc:
+ a=str.buf_from("first")
+ va=a.as_str()
+ b=str.buf_from("second")
+ vb=b.as_str()
+ hit=|| {{ a.push(" world_realloc_1234567890_aaaaaaaaaaaaaaaaaaaaaa"); a.len }}
+ miss=|| {{ b.push(" world_realloc_1234567890_aaaaaaaaaaaaaaaaaaaaaa"); b.len }}
+ _=apply({"0," * 62}hit,miss)
+ va.len
+ vb.len
+"""),
+    P113Case("closure_callback_summary_invoke_e130", "closures", ("E130",), """import std/str
+invoke(outer_cb Fn(Fn() uint uses alloc) uint uses alloc, cb Fn() uint uses alloc) uint uses alloc: outer_cb(cb)
+f() uint uses alloc:
+ b=str.buf_from("owner")
+ v=b.as_str()
+ guard=0
+ outer=|cb Fn() uint uses alloc| { _=guard; cb() }
+ hit=|| { b.push("realloc_1234567890_abcdefghijklmnopqrstuvwxyz"); b.len }
+ _=invoke(outer,hit)
+ v.len
+"""),
     # 6. Closure parameters, projected stores, and conservative environment aliases
     P113Case("closure_forward_const_read_ok", "closures", (), """import std/str
 apply(cb Fn(const *str.Buf) uint, p const *str.Buf) uint: cb(p)
@@ -337,7 +420,7 @@ f(p const *str.Buf, cb Fn(const *str.Buf) uint) uint:
  _ = apply(cb, p)
  v.len
 """),
-    P113Case("closure_const_capture_alias_e130", "closures", ("E130",), """import std/str
+    P113Case("closure_const_capture_alias_e132_e130", "closures", ("E130", "E132"), """import std/str
 f() uint uses alloc:
  b = str.buf_from("owner")
  v = b.as_str()

@@ -180,6 +180,7 @@ pub struct CheckOpts {
     pub freestanding: bool,
     pub stack_limit: Option<u64>,
     pub safety_cfg_cutover: bool,
+    pub library_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +240,7 @@ impl FnSig {
 pub type FnBody = (FnId, usize, Vec<ExprId>, Vec<ExprId>, Vec<StmtId>);
 
 pub struct Checked {
+    pub(crate) library_mode: bool,
     pub program: Program,
     pub types: TypeArena,
     pub fns: Vec<FnSig>,

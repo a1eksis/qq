@@ -37,7 +37,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         2
     };
     let (mut json, mut jsonl, mut compact, mut dead) = (false, false, false, false);
-    let (mut fix, mut show_t, mut warn_leaks, mut freestanding, mut safety_shadow, mut safety_cutover) = (false, false, false, false, false, false);
+    let (mut fix, mut show_t, mut warn_leaks, mut freestanding, mut safety_shadow, mut safety_cutover, mut library_mode) = (false, false, false, false, false, false, false);
     let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
     let mut batch = fix::Batch::default();
     let mut no_cache = false;
@@ -54,6 +54,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             "--freestanding" => freestanding = true,
             "--safety-cfg-shadow" => safety_shadow = true,
             "--safety-cfg-cutover" => safety_cutover = true,
+            "--library" => library_mode = true,
             "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
                 Ok(n) => stack_limit = Some(n),
                 Err(e) => return usage(&e),
@@ -80,7 +81,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let mut given = (json || jsonl).then(|| files.iter().cloned().collect::<HashSet<_>>());
     let (files, manifest_src) = match loader::query_inputs(files, fix) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
     if manifest_src.is_some() && let Some(paths) = &mut given { paths.extend(files.iter().cloned()); }
-    let opts = CheckOpts { warn_leaks, freestanding, stack_limit, safety_cfg_cutover: safety_cutover };
+    let opts = CheckOpts { warn_leaks, freestanding, stack_limit, safety_cfg_cutover: safety_cutover, library_mode };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
     let reuse = !fix && !show_t && !safety_shadow && !safety_cutover && !dead && !cache::disabled(no_cache);

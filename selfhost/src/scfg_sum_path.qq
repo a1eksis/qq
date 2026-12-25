@@ -35,6 +35,7 @@ pkg mark_effect(w *SumWalk, m SumMask, flags uint) uses alloc:
  if (flags & SLOT_CLOSE)!=0: w.cur.close_p|=bits
  if (flags & SLOT_RESET)!=0: w.cur.reset_p|=bits
  if (flags & SLOT_GLOBAL)!=0: w.cur.glob_p|=bits
+ if (flags & SLOT_INVOKE)!=0: w.cur.invoke_p|=bits
  for i in m.high.start..m.high.end:
   w.sum.slots.record(&w.cur.wide,w.origins[i].slot,flags)
 
@@ -54,7 +55,7 @@ pkg is_direct_param(w *SumWalk, eid uint) bool:
  ex=w.sm.ctx.exprs[eid]; ei=w.sm.einfo[eid]
  if ex.kind==EK_ADDROF: return is_direct_param(w, ex.a)
  if ex.kind==EK_IDENT:
-  return ei.rk==RK_SELF || (ei.rk==RK_LOCAL && ei.r1<w.sm.fns[w.fid].par_n)
+  return (ei.rk in RK_SELF,RK_CAPTURE) || (ei.rk==RK_LOCAL && ei.r1<w.sm.fns[w.fid].par_n)
  false
 
 pkg global_root_bit(sm *Sema, eid uint) uint:
@@ -170,6 +171,7 @@ pkg store_path(w *SumWalk, eid, slot uint) uint:
    if ei.rk==RK_SELF_FIELD && slot==0 && has_receiver(w):
     if ei.r2>=31 || len>=6: return NO
     fields[len]=ei.r2; len++; ok_r=true
+   elif ei.rk==RK_CAPTURE && w.sm.fns[w.fid].par_n+ei.r1+1==slot: ok_r=true
    elif ei.rk==RK_SELF && slot==0 && has_receiver(w): ok_r=true
    elif ei.rk==RK_LOCAL && slot>0 && slot-1<w.sm.fns[w.fid].par_n && ei.r1==slot-1: ok_r=true
    if !ok_r: return NO
@@ -181,6 +183,24 @@ pkg store_path(w *SumWalk, eid, slot uint) uint:
    return tag
   return NO
  NO
+
+pkg record_invoke_args(w *SumWalk, callback SumMask, callback_expr, callback_arg, callback_suffix uint,
+                       source SumMask, source_expr, source_suffix uint) uses alloc:
+ callbacks=slot_iter(callback.b,callback.a,callback.high)
+ while cb=callbacks.next(&w.origins):
+  cb_prefix=if callback_expr!=NO: store_path(w,callback_expr,cb.slot) elif cb.slot==0: 0 else: NO
+  cb_path=compose_path(cb_prefix,callback_suffix)
+  sources=slot_iter(source.b,source.a,source.high)
+  while src=sources.next(&w.origins):
+   src_path=if source_expr!=NO: _source_path(w,source_expr,src.slot,source_suffix) elif src.slot==0: source_suffix else: NO
+   edge=ScfgInvokeArg{callback_slot=cb.slot callback_path=cb_path callback_arg=callback_arg source_slot=src.slot source_path=src_path}
+   found=false
+   for old in w.sum.invoke_args[w.fid]:
+    if old.callback_slot==edge.callback_slot && old.callback_path==edge.callback_path && old.callback_arg==edge.callback_arg && old.source_slot==edge.source_slot && old.source_path==edge.source_path:
+     found=true; break
+   if !found:
+    w.sum.invoke_args[w.fid].push(edge)
+    w.changed=true
 
 _inline_param0_path(w *SumWalk, eid uint) bool:
  sm=w.sm; cur=eid

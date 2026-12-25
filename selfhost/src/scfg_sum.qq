@@ -30,6 +30,7 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
  sm=w.sm; ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; k=ex.kind
  if k<=EK_NONE || k==EK_DOTIDENT: return SumMask{}
  if k==EK_IDENT:
+  if ei.rk==RK_CAPTURE: return SumMask{b=slot_bit(sm.fns[w.fid].par_n+ei.r1+1)}
   if ei.rk==RK_SELF_FIELD: return field_mask(sum_self(), ei.r2)
   if ei.rk==RK_SELF && has_receiver(w): return sum_self()
   if (ei.rk==RK_LOCAL || ei.rk==RK_WITH_FIELD) && ei.r1<w.loc.len: return w.loc[ei.r1]
@@ -112,6 +113,11 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
 _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
  sm=w.sm; ex=sm.ctx.exprs[eid]; ce_id=call_callee_expr(sm, eid); ce=sm.ctx.exprs[ce_id]
  cei0=sm.einfo[ex.a]
+ indirect=cei0.ty<sm.tys.len && (sm.tys[cei0.ty].kind in K_FNPTR,K_CLOSURE)
+ invoked=if indirect: _expr_masks(w,ce_id) else: SumMask{}
+ if indirect && ce.kind==EK_IDENT:
+  mark_effect(w, invoked, SLOT_INVOKE)
+ inherited_n=call_invoke_n(sm,w.sum,eid)
  if cei0.rk==RK_BUILTIN && (cei0.r1==BI_STORE || cei0.r1==BI_MEMCPY) && ex.ival>=2:
   a0=sm.ctx.cargs[ex.d].val; a1=sm.ctx.cargs[ex.d+1].val
   dm=_expr_masks(w, a0); sm0=_expr_masks(w, a1)
@@ -190,7 +196,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   out=sum_join(w, out, ret0)
  if (cs.ret_a & 1)!=0 { origin=arena_mask(w,recv); out=sum_join(w,out,origin) }
  is_fp_call=efid==NO && cei0.rk!=RK_IFACE_CALL && cei0.ty!=NO && cei0.ty<sm.tys.len && (sm.tys[cei0.ty].kind in K_FNPTR,K_CLOSURE)
- has_es=(efid!=NO && efid<w.sum.store_n.len && w.sum.store_n[efid]>0) || (cei0.rk==RK_IFACE_CALL && cei0.r1<sm.ifaces.len) || is_fp_call
+ has_es=(efid!=NO && efid<w.sum.store_n.len && w.sum.store_n[efid]>0) || (cei0.rk==RK_IFACE_CALL && cei0.r1<sm.ifaces.len) || is_fp_call || inherited_n>0
  use act_sl=vec.new<uint>(); use act_m=vec.new<SumMask>(); use act_g=vec.new<uint>(); use act_e=vec.new<uint>()
  for i..ex.ival:
   av=sm.ctx.cargs[ex.d+i].val
@@ -199,6 +205,8 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   m=_payload_masks(w, av, exp_ty); au=m.b | m.a
   effect=slot_facts(w.sum,cs,slot)
   g=global_root_bit(sm, av)
+  if indirect: record_invoke_args(w,invoked,ce_id,slot,0,m,av,0)
+  if effect.invoke_p: mark_effect(w, m, SLOT_INVOKE)
   if effect.reset_p: mark_effect(w, m, SLOT_RESET)
   if effect.mut_p:
    mark_effect(w, m, SLOT_MUTATE); w.cur.glob_mut|=g
@@ -225,6 +233,15 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    for fsi..w.sum.fnptr_stores.len:
     fe=w.sum.fnptr_stores[fsi]
     if fe.fid==cei0.ty && fe.dst_slot==0 && fe.src_slot==slot { add_store_edges(w, callee_m, m, NO, NO, NO, NO, false); break }
+ for ri..inherited_n:
+  edge=call_invoke_arg(sm,w.sum,eid,ri)
+  cb=SumMask{}; cbe=NO; src=SumMask{}; srce=NO
+  if edge.callback_slot==0 { cb=recv; cbe=recv_base }
+  if edge.source_slot==0 { src=recv; srce=recv_base }
+  for ai..act_sl.len:
+   if act_sl[ai]==edge.callback_slot { cb=act_m[ai]; cbe=act_e[ai] }
+   if act_sl[ai]==edge.source_slot { src=act_m[ai]; srce=act_e[ai] }
+  record_invoke_args(w,cb,cbe,edge.callback_arg,edge.callback_path,src,srce,edge.source_path)
  if has_es:
   use edges=vec.new<ScfgStoreEdge>()
   if efid!=NO && efid<w.sum.store_n.len && w.sum.store_n[efid]>0:
@@ -378,7 +395,9 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
 /// Build closed-world monotone interprocedural summaries for all functions and interfaces.
 build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
  nf=sm.fns.len; nim=sm.imethods.len
- sum=ScfgSum{slots=SlotTable{rows=vec.new<Vec<byte>>()} fns=vec.with_cap<ScfgFnSum>(nf) extern_sums=vec.with_cap<ScfgFnSum>(sm.externs.len) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>() fnptr_stores=vec.new<ScfgStoreEdge>()}
+ closed_entry=sm.main_fn<sm.fns.len && sm.fns[sm.main_fn].module==0
+ sum=ScfgSum{slots=SlotTable{rows=vec.new<Vec<byte>>()} fns=vec.with_cap<ScfgFnSum>(nf) extern_sums=vec.with_cap<ScfgFnSum>(sm.externs.len) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() invoke_args=vec.new<Vec<ScfgInvokeArg>>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>() fnptr_stores=vec.new<ScfgStoreEdge>() open_world=sm.library_mode || !closed_entry}
+ for _..nf: sum.invoke_args.push(vec.new<ScfgInvokeArg>())
  for fid..nf:
   f=sm.fns[fid]
   is_ar=f.has_arena_trust || (f.recv!=NO && f.recv<sm.structs.len && ((sm.structs[f.recv].name=="Pool" && sm.structs[f.recv].module<sm.ctx.mods.len && sm.ctx.mods[sm.structs[f.recv].module].name=="pool") || (sm.structs[f.recv].name=="Arena" && safety_util.std_short_name(sm.ctx, sm.structs[f.recv].module)=="mem")))
@@ -420,7 +439,10 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
   for j..s0.f_n:
    if is_owns_ty(sm, sm.sfields[s0.f_s+j].ty) { non_own_recv[sid]=0; break }
  use has_calls=vec.zeros<byte>(nf)
- for round..64:
+ round_limit=nf*2+8
+ if round_limit<16: round_limit=16
+ if round_limit>512: round_limit=512
+ for round..round_limit:
   changes=sum.slots.changes; chg=false
   rev=(round & 1)!=0
   for idx..nf:
@@ -471,6 +493,13 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
      if join_store(&sum.iface_stores, se): chg=true
   if update_fnptr_sums(sm, &sum, &targets): chg=true
   if !chg && changes==sum.slots.changes { sum.converged=true; break }
+ if !sum.converged:
+  for i..sum.fns.len: sum.fns[i]=scfg_top_sum()
+  for i..sum.iface_sums.len: sum.iface_sums[i]=scfg_top_sum()
+  for i..sum.fnptr_sums.len: sum.fnptr_sums[i]=scfg_top_sum()
+  sum.stores.clear(); sum.iface_stores.clear(); sum.fnptr_stores.clear(); sum.intra_edges.clear()
+  sum.invoke_args.clear()
+  rebuild_store_index(&sum, nf)
  sum
 
 // A conversion can be the only use of an environment. Check both concrete methods.

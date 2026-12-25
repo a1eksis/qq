@@ -66,6 +66,7 @@ pub(super) fn copy_dep_place(place: u64, dst: u64, src: u64) -> Option<u64> {
     let (mut tag, mut len) = (projected, 0);
     let mut suffix = [0; 6];
     while tag > source {
+        if len == suffix.len() { return Some(dst | (1 << 52)); }
         suffix[len] = (tag - 1) % 31;
         tag = (tag - 1) / 31;
         len += 1;

@@ -1,5 +1,5 @@
 //! Wide signatures use exact slot indices. Bit 63 in the inline masks is only a presence flag.
-use super::{Checked, FnSummary, Summary, TyId, is_const_read_only_param, unknown_extern_summary, unknown_iface_summary};
+use super::{Checked, FnSummary, Summary, Ty, TyId, is_const_read_only_param, unknown_extern_summary, unknown_iface_summary};
 use crate::check::{safety_arena::has_ext_mut_ptr, safety_util::is_escape_ty};
 
 pub(in crate::check::scfg) const BORROW: u8 = 1;
@@ -9,6 +9,7 @@ pub(in crate::check::scfg) const SCALAR: u8 = 8;
 pub(in crate::check::scfg) const CLOSE: u8 = 16;
 pub(in crate::check::scfg) const RESET: u8 = 32;
 pub(in crate::check::scfg) const GLOBAL: u8 = 64;
+pub(in crate::check::scfg) const INVOKE: u8 = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SlotFacts {
@@ -19,6 +20,7 @@ pub(crate) struct SlotFacts {
     pub close_p: bool,
     pub reset_p: bool,
     pub glob_p: bool,
+    pub invoke_p: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,12 +36,13 @@ pub(super) fn extern_flags(c: &Checked, ty: TyId, ret_view: bool) -> u8 {
         flags |= GLOBAL;
         if ret_view { flags |= BORROW; }
     }
+    if matches!(c.types.get(ty), Ty::FnPtr { .. } | Ty::Closure { .. }) { flags |= INVOKE; }
     flags
 }
 
 impl SlotTable {
     pub(super) fn open(&mut self, c: &Checked, out: &mut FnSummary, params: impl Iterator<Item = TyId>) {
-        let flags = BORROW | if out.glob_p != 0 { GLOBAL } else { 0 };
+        let flags = BORROW | INVOKE | if out.glob_p != 0 { GLOBAL } else { 0 };
         for (i, ty) in params.enumerate().skip(62) {
             let write = if is_const_read_only_param(c, ty) { 0 } else { MUTATE };
             self.record(out, i as u32 + 1, flags | write);
@@ -87,7 +90,7 @@ impl Summary {
         }
         for (iid, iface) in c.types.ifaces.iter().enumerate() {
             for (mid, method) in iface.methods.iter().enumerate() {
-                if self.iface_has[iid][mid] { continue; }
+                if self.iface_has[iid][mid] && !self.open_world { continue; }
                 let mut out = unknown_iface_summary(c, iid, mid);
                 if method.params.len() >= 64 {
                     self.slots.open(c, &mut out, method.params.iter().map(|p| p.1));
@@ -106,6 +109,7 @@ impl Summary {
                 ret_b: flags & BORROW != 0, ret_a: flags & ARENA != 0,
                 mut_p: flags & MUTATE != 0, scalar_mut: flags & SCALAR != 0,
                 close_p: flags & CLOSE != 0, reset_p: flags & RESET != 0, glob_p: flags & GLOBAL != 0,
+                invoke_p: flags & INVOKE != 0,
             };
         }
         // Open calls and enum constructors may conservatively cover every slot.
@@ -114,6 +118,7 @@ impl Summary {
             ret_b: cs.ret_b & bit != 0, ret_a: cs.ret_a & bit != 0,
             mut_p: cs.mut_p & bit != 0, scalar_mut: cs.scalar_mut & bit != 0,
             close_p: cs.close_p & bit != 0, reset_p: cs.reset_p & bit != 0, glob_p: cs.glob_p & bit != 0,
+            invoke_p: cs.invoke_p & bit != 0,
         }
     }
 }

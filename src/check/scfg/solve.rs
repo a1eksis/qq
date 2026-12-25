@@ -6,6 +6,7 @@ mod call;
 mod split;
 mod send;
 mod projection;
+mod capture;
 mod assign;
 mod copy;
 mod storage;
@@ -30,6 +31,7 @@ struct Event { key: u64, span: ScfgSpan }
 struct Dep { place: u64, target: u64, generation: u8, reset_op: u32, origin: ScfgSpan, kind: u8, address: bool, conditional: bool, epoch: bool, carried: bool, storage: Option<storage::StorageRef> }
 // A slice of descriptors borrows the table and the backing of its elements separately.
 const TABLE: u8 = 4;
+const MAX_DEPENDENCIES: usize = 4_096;
 const EMBEDDED_TABLE: u8 = 5;
 impl Dep {
     fn class(self) -> u8 { if self.kind >= 3 { self.kind } else { 0 } }
@@ -48,6 +50,7 @@ impl Dep {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
     reached: bool,
+    saturated: bool,
     trust: u32,
     current_op: u32,
     moved: Vec<Event>,
@@ -76,6 +79,7 @@ pub(crate) const DIAG_NON_SEND: u8 = 12;
 pub(crate) const DIAG_ALIAS_MUT: u8 = 13;
 pub(crate) const DIAG_CELL_VIEW: u8 = 14;
 pub(crate) const DIAG_TEMP_RECEIVER: u8 = 15;
+pub(crate) const DIAG_UNLOCKED_BORROW: u8 = 16;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Diag {
     pub kind: u8,
@@ -90,6 +94,7 @@ pub(crate) struct SolveRes {
     pub iterations: u32,
     pub converged: bool,
     pub widened: bool,
+    pub saturated: bool,
     pub diags: Vec<Diag>,
 }
 fn swap_retain<T>(xs: &mut Vec<T>, keep: impl Fn(&T) -> bool) {
@@ -107,7 +112,7 @@ fn add_dep(st: &mut State, dep: Dep) -> bool {
     if let Some(old) = st.deps.iter_mut().find(|d| d.place == dep.place && d.target == dep.target && d.storage == dep.storage && d.epoch == dep.epoch && d.class() == dep.class()) {
         return join::merge_dep(old, dep);
     }
-    if st.deps.len() >= 256 { return false; }
+    if st.deps.len() >= MAX_DEPENDENCIES { st.saturated = true; return false; }
     st.deps.push(dep); true
 }
 impl State {

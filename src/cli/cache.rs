@@ -120,7 +120,7 @@ pub(super) fn check_key(input: &Inputs, roots: &[PathBuf], opts: CheckOpts) -> O
     let mut h = Hasher::new();
     h.update_lp(b"qqc-check-v2");
     image(&mut h)?;
-    h.update(&[opts.warn_leaks as u8, opts.freestanding as u8, opts.stack_limit.is_some() as u8]);
+    h.update(&[opts.warn_leaks as u8, opts.freestanding as u8, opts.stack_limit.is_some() as u8, opts.library_mode as u8]);
     h.update_u64(opts.stack_limit.unwrap_or_default());
     h.update_u64(roots.len() as u64);
     for path in roots { h.update_lp(path.as_os_str().as_encoded_bytes()); }

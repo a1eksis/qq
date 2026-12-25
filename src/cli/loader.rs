@@ -393,7 +393,7 @@ pub struct CompileOpts<'a> {
 }
 
 pub fn compile_mir(files: &[PathBuf], co: CompileOpts<'_>, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
-    let opts = CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit, safety_cfg_cutover: false };
+    let opts = CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit, safety_cfg_cutover: false, library_mode: false };
     let input = load_inputs_for(files, None, timings.as_deref_mut(), &[], false, co.test_filter.is_some());
     match input.and_then(|input| check_inputs(input, opts, timings.as_deref_mut(), false)) {
         Ok((sm, mut checked, diags)) => {

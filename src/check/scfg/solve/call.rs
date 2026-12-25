@@ -43,23 +43,29 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
         else if mutates && !direct_ptr { st.inval(pk, span, arena); }
     }
     if !pointer && !owner_slice && !closes { return; }
-    let exact = pk != rk && st.deps.iter().any(|d| d.place == pk);
-    // Effects change generations and events, leaving alias selectors intact.
     let deps_len = st.deps.len();
-    for i in 0..deps_len {
-        let d = st.deps[i];
-        if d.place != pk && (exact || d.place != rk) { continue; }
-        if d.target == pk || d.target == rk || !d.physical() || (!pointer && !owner_slice && d.kind == 0) { continue; }
-        let tgt = if d.place == pk { d.target } else { copy_dep_place(pk, d.target, rk).unwrap_or(d.target | (1 << 52)) };
-        if closes { let _ = add_event(&mut st.closed, tgt, span); st.end_lifetime(tgt, span); }
-        else if mutates { st.inval_except(tgt, except, span, arena); }
-        if closes && direct_ptr { continue; }
-        for j in 0..deps_len {
-            let d2 = st.deps[j];
-            if d2.place != d.target || d2.target == d.target || !d2.physical() { continue; }
-            let tgt2 = if d.place == pk { d2.target } else { copy_dep_place(pk, d2.target, rk).unwrap_or(d2.target | (1 << 52)) };
-            if closes { let _ = add_event(&mut st.closed, tgt2, span); st.end_lifetime(tgt2, span); }
-            else if mutates { st.inval_except(tgt2, except, span, arena); }
+    let mut frontier = vec![pk];
+    if rk != pk { frontier.push(rk); }
+    let mut index = 0;
+    while index < frontier.len() && index <= deps_len {
+        let current = frontier[index]; index += 1;
+        let current_root = root_only(current);
+        let exact_current = current != current_root && st.deps.iter().take(deps_len).any(|d| d.place == current);
+        for dep_index in 0..deps_len {
+            let d = st.deps[dep_index];
+            let same = d.place == current;
+            let descendant = !exact_current && root_only(d.place) == current_root;
+            if (!same && !descendant) || d.target == current || d.target == pk || d.target == rk
+                || !d.physical() || (!pointer && !owner_slice && d.kind == 0) { continue; }
+            let tgt = if same || current == current_root {
+                d.target
+            } else {
+                copy_dep_place(current, d.target, current_root).unwrap_or(d.target | (1 << 52))
+            };
+            if closes { let _ = add_event(&mut st.closed, tgt, span); st.end_lifetime(tgt, span); }
+            else if mutates { st.inval_except(tgt, except, span, arena); }
+            if closes && direct_ptr { continue; }
+            if !frontier.contains(&tgt) { frontier.push(tgt); }
         }
     }
 }
@@ -163,22 +169,23 @@ fn receiver_keys(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp) -> Vec<u64> {
 
 fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>) -> Vec<u64> {
     let mut keys = vec![place_key(cfg, pid)];
+    if let Some(id) = expression {
+        let expression_key = alias::expr_key(c, cfg, id, 0);
+        if expression_key != u64::MAX && !keys.contains(&expression_key) { keys.push(expression_key); }
+    }
     if !expression.is_some_and(|id| receiver::has_ptr_base(c, id.0)) { return keys; }
-    let mut start = 0;
-    for _ in 0..2 {
-        let end = keys.len();
-        for i in start..end {
-            let key = keys[i]; let root = root_only(key);
-            let exact = key != root && st.deps.iter().any(|d| d.place == key);
-            for d in &st.deps {
-                if !d.physical() || (d.place != key && (exact || d.place != root)) { continue; }
-                let target = if d.place == key { d.target } else {
-                    copy_dep_place(key, d.target, root).unwrap_or(d.target | (1 << 52))
-                };
-                if !keys.contains(&target) { keys.push(target); }
-            }
+    let mut index = 0;
+    while index < keys.len() {
+        let key = keys[index]; let root = root_only(key);
+        let exact = key != root && st.deps.iter().any(|d| d.place == key);
+        for d in &st.deps {
+            if !d.physical() || (d.place != key && (exact || root_only(d.place) != root)) { continue; }
+            let target = if d.place == key { d.target } else {
+                copy_dep_place(key, d.target, root).unwrap_or(d.target | (1 << 52))
+            };
+            if !keys.contains(&target) { keys.push(target); }
         }
-        start = end;
+        index += 1;
     }
     keys
 }
@@ -295,6 +302,12 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
         emit(out, diag(DIAG_VIEW_MUT, cfg, if op.place != SC_NO { place_key(cfg, op.place) } else { 0 }, op.span, op.span, op.span));
     }
     let mut cs = call_summary(c, sum, op.origin_expr);
+    let returns_from_lock = super::super::summary::shared_lock_callback_returns_arg(c, sum, op.origin_expr)
+        .unwrap_or(cs.ret_b & 1 != 0);
+    if emit_it && super::super::summary::shared_lock_scoped_call(c, op.origin_expr)
+        && returns_from_lock && expr_ty(c, op.origin_expr).is_some_and(|ty| facts.escape(ty)) {
+        emit(out, diag(DIAG_UNLOCKED_BORROW, cfg, dk, op.span, op.span, op.span));
+    }
     // Cell writes replace only _val. Shared addresses of the cell stay valid.
     if shared {
         cs.mut_self_fmask = 1;
@@ -471,7 +484,6 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             for &key in keys.iter() {
                 for edge in edges {
                     let dst = compose_field(key, edge.dst_fidx as u64);
-                    // An edge records a possible source and cannot prove a definite overwrite.
                     let _ = add_dep(st, Dep { place: dst, target: compose_field(key, edge.src_fidx as u64), origin: op.span, kind: edge.kind, ..Dep::default() });
                 }
             }
@@ -484,6 +496,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             store_edge(c, cfg, st, edge, op, emit_it, out);
         }
     }
+    capture::invoke(c, cfg, st, sum, op, cs, emit_it, out);
 }
 
 #[cfg(test)]

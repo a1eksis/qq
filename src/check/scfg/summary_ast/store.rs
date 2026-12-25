@@ -48,6 +48,7 @@ impl Walk<'_> {
                             if *field >= 31 || len == fields.len() { return SC_NO; }
                             fields[len] = *field as u32; len += 1; true
                         }
+                        Some(ExprRes::Capture(i, _)) => self.sig.params.len() + i + 1 == slot as usize,
                         Some(ExprRes::Local(name)) if slot == 0 => self.receiver_ident(id) && name == "self",
                         Some(ExprRes::Local(name)) => self.sig.params.get(slot as usize - 1).is_some_and(|p| p.0 == *name)
                             && self.locals.iter().rev().find(|(n, ..)| n == name).is_some_and(|(_, _, param)| *param),
@@ -63,7 +64,7 @@ impl Walk<'_> {
         SC_NO
     }
 
-    fn source_path(&self, id: ExprId, slot: u32, suffix: u32) -> u32 {
+    pub(super) fn source_path(&self, id: ExprId, slot: u32, suffix: u32) -> u32 {
         let mut cur = id;
         for _ in 0..16 {
             match self.c.program.arena.get_expr(cur).0 {

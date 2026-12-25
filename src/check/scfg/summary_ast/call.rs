@@ -1,6 +1,6 @@
 //! Propagate call summaries through receiver and argument slots.
 use super::*;
-use super::super::summary::{call_store_edges, call_summary, closes_value, direct_call_id, resolved_call};
+use super::super::summary::{call_invoke_args, call_store_edges, call_summary, closes_value, direct_call_id, resolved_call, InvokeArg};
 use super::super::args::actual_args;
 
 impl Walk<'_> {
@@ -69,6 +69,10 @@ impl Walk<'_> {
         self.has_calls = true;
         let c = self.c;
         let ce = c.program.arena.get_expr(callee).0;
+        let indirect = matches!(c.types.get(c.ty_of(callee)), Ty::FnPtr { .. } | Ty::Closure { .. });
+        let invoked = if indirect { self.ident(callee) } else { EMPTY };
+        if indirect { self.mark(invoked, super::INVOKE); }
+        let inherited_invokes = call_invoke_args(c, self.sum, id.0).to_vec();
         let mut recv = EMPTY;
         if let Expr::Field { base, .. } = ce
             && !matches!(self.c.expr_res.get(base), None | Some(ExprRes::Fn(..) | ExprRes::FnVal(..)
@@ -84,6 +88,7 @@ impl Walk<'_> {
         let recv_param = matches!(ce, Expr::Field { base, .. } if self.direct_param(*base))
             || implicit_receiver;
         let recv_global = match ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
+        let recv_expr = match ce { Expr::Field { base, .. } => Some(*base), _ => None };
         let cs = call_summary(self.c, self.sum, id.0);
         let callee_m = if matches!(self.c.types.get(self.c.ty_of(callee)), Ty::Closure { .. }) { self.expr(callee) } else { EMPTY };
         self.cur.glob_mut |= cs.glob_mut;
@@ -179,7 +184,8 @@ impl Walk<'_> {
         }
         if cs.ret_a & 1 != 0 { out = join(out, self.arena_mask(recv), &mut self.origins); }
         let edges = call_store_edges(self.c, self.sum, id.0).to_vec();
-        let mut actuals = Vec::with_capacity(if !edges.is_empty() { actual_args(self.c, id.0).len() } else { 0 });
+        let track_actuals = !edges.is_empty() || !inherited_invokes.is_empty();
+        let mut actuals = Vec::with_capacity(if track_actuals { actual_args(self.c, id.0).len() } else { 0 });
         for (i, a) in actual_args(self.c, id.0).enumerate() {
             let expected = super::super::args::parameter_ty(self.c, id.0, a.param);
             let m = self.payload(a.expr, expected);
@@ -187,6 +193,8 @@ impl Walk<'_> {
             let slot = pi + 1;
             let effect = self.sum.slot_facts(cs, slot);
             let global = self.global_root(a.expr);
+            if indirect { self.record_invoke_args(invoked, callee, slot as u32, m, a.expr); }
+            if effect.invoke_p { self.mark(m, super::INVOKE); }
             if effect.reset_p { self.mark(m, RESET); }
             if effect.mut_p {
                 self.mark(m, MUTATE);
@@ -215,8 +223,8 @@ impl Walk<'_> {
                 out = join(out, returned, &mut self.origins);
             }
             if effect.ret_a { out = join(out, self.arena_mask(m), &mut self.origins); }
-            if !edges.is_empty() { actuals.push((slot, m, global, a.expr)); }
-            if (callee_m.0 | callee_m.1) != 0 && cs.mut_p & super::super::ir::slot_bit(slot) != 0 {
+            if track_actuals { actuals.push((slot, m, global, a.expr)); }
+            if (callee_m.0 | callee_m.1) != 0 && effect.mut_p {
                 // Calling a captured closure may store its argument into the closure's environment.
                 let ct = self.c.ty_of(callee);
                 let stores = self.sum.fnptr_stores.get(ct.0 as usize).map_or(&[][..], Vec::as_slice);
@@ -225,9 +233,33 @@ impl Walk<'_> {
                 }
             }
         }
+        for edge in inherited_invokes {
+            let (callback, callback_expr) = if edge.callback_slot == 0 { (recv, recv_expr) }
+                else { actuals.iter().find(|(slot, ..)| *slot == edge.callback_slot as usize)
+                    .map_or((EMPTY, None), |(_, value, _, expr)| (*value, Some(*expr))) };
+            let (source, source_expr) = if edge.source_slot == 0 { (recv, recv_expr) }
+                else { actuals.iter().find(|(slot, ..)| *slot == edge.source_slot as usize)
+                    .map_or((EMPTY, None), |(_, value, _, expr)| (*value, Some(*expr))) };
+            let callback_slots: Vec<_> = self.origins.slots(callback.0, callback.1, callback.5).map(|(slot, _)| slot).collect();
+            let source_slots: Vec<_> = self.origins.slots(source.0, source.1, source.5).map(|(slot, _)| slot).collect();
+            for callback_slot in callback_slots {
+                for &source_slot in &source_slots {
+                    let callback_prefix = callback_expr.map_or(0, |expr| self.store_path(expr, callback_slot));
+                    let invoke = InvokeArg {
+                        callback_slot,
+                        callback_path: super::store::compose_path(callback_prefix, edge.callback_path),
+                        callback_arg: edge.callback_arg,
+                        source_slot,
+                        source_path: source_expr.map_or(0, |expr| self.source_path(expr, source_slot, edge.source_path)),
+                    };
+                    let row = &mut self.sum.invoke_args[self.fid as usize];
+                    if !row.contains(&invoke) { row.push(invoke); row.sort_unstable(); }
+                }
+            }
+        }
         if !edges.is_empty() {
             let slot = |wanted: u32, origins: &mut Origins| {
-                if wanted == 0 { return (recv, recv_global, match ce { Expr::Field { base, .. } => Some(*base), _ => None }) }
+                if wanted == 0 { return (recv, recv_global, recv_expr) }
                 actuals.iter().filter(|(slot, ..)| *slot == wanted as usize)
                     .fold((EMPTY, 0, None), |(m, g, _), (_, value, global, expr)| (join(m, *value, origins), g | *global, Some(*expr)))
             };
@@ -240,5 +272,24 @@ impl Walk<'_> {
             }
         }
         out
+    }
+
+    fn record_invoke_args(&mut self, callback: Mask, callback_expr: ExprId, callback_arg: u32,
+                          source: Mask, source_expr: ExprId) {
+        let callback_slots: Vec<_> = self.origins.slots(callback.0, callback.1, callback.5).map(|(slot, _)| slot).collect();
+        let source_slots: Vec<_> = self.origins.slots(source.0, source.1, source.5).map(|(slot, _)| slot).collect();
+        for callback_slot in callback_slots {
+            for &source_slot in &source_slots {
+                let invoke = InvokeArg {
+                    callback_slot,
+                    callback_path: self.store_path(callback_expr, callback_slot),
+                    callback_arg,
+                    source_slot,
+                    source_path: self.source_path(source_expr, source_slot, 0),
+                };
+                let row = &mut self.sum.invoke_args[self.fid as usize];
+                if !row.contains(&invoke) { row.push(invoke); row.sort_unstable(); }
+            }
+        }
     }
 }

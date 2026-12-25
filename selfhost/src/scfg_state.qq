@@ -7,6 +7,7 @@ SC_DIAG_CLOSED=1; SC_DIAG_MOVED=2; SC_DIAG_VIEW_CLOSED=3; SC_DIAG_VIEW_MOVED=4
 SC_DIAG_VIEW_MUT=5; SC_DIAG_SELF_BORROW=6; SC_DIAG_SELF_ALIAS=7
 SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
 SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13; SC_DIAG_CELL_VIEW=14; SC_DIAG_TEMP_RECEIVER=15
+SC_DIAG_UNLOCKED_BORROW=16
 SC_DIAG_ERASED_INVOKE=18; SC_DIAG_ERASED_CLEANUP=19
 
 struct ScfgDiag:
@@ -19,6 +20,7 @@ diag_code(kind byte) str:
   SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE,SC_DIAG_TEMP_RECEIVER: "E123"
   SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
   SC_DIAG_ESCAPE,SC_DIAG_ERASED_INVOKE,SC_DIAG_ERASED_CLEANUP: "E122"
+  SC_DIAG_UNLOCKED_BORROW: "E122"
   SC_DIAG_ALIAS_MUT: "E132"
   SC_DIAG_NON_SEND,SC_DIAG_CELL_VIEW: "E134"
   _: "E122"
@@ -33,6 +35,7 @@ diag_msg(kind byte) str:
   SC_DIAG_SELF_BORROW: "self-borrowing view stored into its own owner"
   SC_DIAG_SELF_ALIAS: "self-borrowing view stored through alias into its owner"
   SC_DIAG_ESCAPE: "returned view escapes local or temporary storage"
+  SC_DIAG_UNLOCKED_BORROW: "view escapes the SharedLock callback while its lock is released"
   SC_DIAG_ERASED_INVOKE,SC_DIAG_ERASED_CLEANUP: erased.retention_message(kind==SC_DIAG_ERASED_CLEANUP)
   SC_DIAG_DBL_CLOSE: "double close of owning value"
   SC_DIAG_CLOSE_MOVED: "close of moved owning value"
@@ -85,7 +88,7 @@ struct ScfgSplitPair:
  a, b uint
 
 struct ScfgState:
- reached bool
+ reached, saturated bool
  trust_depth, current_op uint
  moved Vec<ScfgEvent>
  closed Vec<ScfgEvent>
@@ -107,58 +110,16 @@ ScfgState.close() uses alloc:
  splits.close(); split_pairs.close(); addressed.close(); partial_closed.close(); pc_steps.close()
 
 ScfgState.clone() ScfgState uses alloc:
- out=state_new(); out.reached=reached; out.trust_depth=trust_depth
- for i..moved.len { out.moved.push(moved[i]) }; for i..closed.len { out.closed.push(closed[i]) }
- for i..uninit_tracked.len { out.uninit_tracked.push(uninit_tracked[i]) }; for i..uninit_init.len { out.uninit_init.push(uninit_init[i]) }
- for i..deps.len { out.deps.push(deps[i]) }; for i..inval_spans.len { out.inval_spans.push(inval_spans[i]) }
- for i..splits.len { out.splits.push(splits[i]) }; for i..split_pairs.len { out.split_pairs.push(split_pairs[i]) }
- for i..addressed.len { out.addressed.push(addressed[i]) }; for i..partial_closed.len { out.partial_closed.push(partial_closed[i]) }
- for i..pc_steps.len { out.pc_steps.push(pc_steps[i]) }
- out
+ out=state_new(); out._copy_from(self); out
 
-/// Canonical place key ignoring generation so two references to the same root slot compare equal.
-place_key(c const *Scfg, pid uint) uint:
- if pid==NO || pid>=c.places.len: return NO
- p=c.places[pid]
- base=((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
- if p.projection_n==0: return base
- tag=0; deref=0
- for i in p.projection_s..p.projection_s+p.projection_n:
-  pr=c.projections[i]
-  if pr.kind==SC_PROJ_FIELD:
-   nxt=(tag * 31) + pr.value + 1
-   if pr.value>=31 || nxt>0x0fffffff: deref=1 << 52
-   tag=nxt & 0x0fffffff
-  elif pr.kind==SC_PROJ_DEREF: deref=1 << 52
-  elif pr.kind==SC_PROJ_INDEX: break
- base | (tag << 24) | deref
-
-/// Root slot key stripping all field/index/deref projections.
-root_key(c const *Scfg, pid uint) uint:
- if pid==NO || pid>=c.places.len: return NO
- p=c.places[pid]
- ((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
-
-key_root_kind(k uint) byte: ((k >> 56) & 0xff) as byte
-key_root_only(k uint) uint: k & 0xff00000000ffffff
-key_field_tag(k uint) uint: (k >> 24) & 0x0fffffff
-key_is_local_or_temp(k uint) bool: key_root_kind(k) in SC_ROOT_LOCAL,SC_ROOT_TEMP
-
-_tag_is_prefix(anc, desc uint) bool:
- if anc==0: return true
- cur=desc
- while cur>anc: cur=(cur - 1) / 31
- cur==anc
-
-/// Two place keys overlap iff they share the same root and either is whole-root (`field == 0`),
-/// is deref-tagged (`(k >> 52) & 1 != 0`), or one field path is a prefix of the other.
-keys_overlap(a, b uint) bool:
- if a==NO || b==NO: return false
- if a==b: return true
- if key_root_only(a)!=key_root_only(b): return false
- fa=key_field_tag(a); fb=key_field_tag(b)
- if fa==0 || fb==0: return true
- ((a >> 52) & 1)!=0 || ((b >> 52) & 1)!=0 || fa==fb || _tag_is_prefix(fa, fb) || _tag_is_prefix(fb, fa)
+ScfgState._copy_from(src const *ScfgState) uses alloc:
+ reached=src.reached; trust_depth=src.trust_depth; saturated=src.saturated
+ for i..src.moved.len { moved.push(src.moved[i]) }; for i..src.closed.len { closed.push(src.closed[i]) }
+ for i..src.uninit_tracked.len { uninit_tracked.push(src.uninit_tracked[i]) }; for i..src.uninit_init.len { uninit_init.push(src.uninit_init[i]) }
+ for i..src.deps.len { deps.push(src.deps[i]) }; for i..src.inval_spans.len { inval_spans.push(src.inval_spans[i]) }
+ for i..src.splits.len { splits.push(src.splits[i]) }; for i..src.split_pairs.len { split_pairs.push(src.split_pairs[i]) }
+ for i..src.addressed.len { addressed.push(src.addressed[i]) }; for i..src.partial_closed.len { partial_closed.push(src.partial_closed[i]) }
+ for i..src.pc_steps.len { pc_steps.push(src.pc_steps[i]) }
 
 _find_event(xs const *Vec<ScfgEvent>, key uint) uint:
  for i..xs.len { if xs[i].place==key: return i }
@@ -207,34 +168,6 @@ ScfgState.clear_deps_of(place uint):
   if drop:
    last=deps.len-1; deps[i]=deps[last]; deps.truncate(last)
   else: i++
-
-/// Compose a projected place key by appending `fidx` onto `base` (`p = &n.a` then `p.p` -> `n.a.p`).
-pkg compose_field_key(base, fidx uint) uint:
- if base==NO: return NO
- tag=key_field_tag(base)
- next=(tag * 31) + fidx + 1
- ov=if fidx>=31 || next>0x0fffffff: 1 << 52 else: 0
- key_root_only(base) | ((next & 0x0fffffff) << 24) | (base & (1 << 52)) | ov
-
-/// Map a dependency place `place` from `src` (whole root or nested field) onto `dst`.
-pkg copy_dep_place(place, dst, src uint) uint:
- if place==src: return dst
- sro=key_root_only(src); dro=key_root_only(dst)
- if key_root_only(place)!=sro: return NO
- st0=key_field_tag(src); dt0=key_field_tag(dst)
- if st0==0 && dt0==0:
-  return dro | (place & 0x00ffffff00000000) | (place & 0x00000000ff000000) | (dst & (1 << 52))
- if ((place | src) & (1 << 52))!=0: return dst | (1 << 52)
- pt=key_field_tag(place)
- sfx uint[8]; slen=0
- while pt>st0 && slen<8:
-  sfx[slen]=(pt - 1) % 31
-  pt=(pt - 1) / 31
-  slen++
- if pt!=st0: return NO
- cur=dst; k=slen
- while k>0 { k--; cur=compose_field_key(cur, sfx[k]) }
- cur
 
 /// Direct address deps (`flags & 1 != 0`) survive strictly nested field mutations (`target` deeper than `d.target`).
 pkg dep_invalidated(d ScfgDep, target uint) bool:
@@ -305,20 +238,62 @@ _dep_class(k byte) byte: if k>=3: k else: 0
 _dep_same_id(a, b ScfgDep) bool:
  a.place==b.place && a.target==b.target && a.storage_place==b.storage_place && a.storage_tail==b.storage_tail && (a.flags & 4)==(b.flags & 4) && _dep_class(a.kind)==_dep_class(b.kind)
 
+ScfgState._merge_dep(i, gen uint, flags byte) bool:
+ chg=false; d=deps[i]
+ if gen!=0 && d.gen==0 { deps[i].gen=gen; chg=true }
+ lost=(d.flags & (1|SC_FLAG_CARRIED)) & (~flags)
+ if lost!=0 { deps[i].flags&=~lost; chg=true }
+ if (d.flags & 2)==0 && (flags & 2)!=0 { deps[i].flags|=2; chg=true }
+ chg
+
+ScfgState._push_dep(d ScfgDep) bool uses alloc:
+ if deps.len>=4096 { saturated=true; return false }
+ deps.push(d); true
+
 ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte, flags byte = 0, st_pl uint = 0, st_tail uint = 0) bool uses alloc:
  if place==NO || target==NO || place==target: return false
- for i..deps.len:
-  d=deps[i]
-  if d.place==place && d.target==target && d.storage_place==st_pl && d.storage_tail==st_tail && (d.flags & 4)==(flags & 4) && _dep_class(d.kind)==_dep_class(kind):
-   chg=false
-   if gen!=0 && d.gen==0 { deps[i].gen=gen; chg=true }
-   lost=(d.flags & (1|SC_FLAG_CARRIED)) & (~flags)
-   if lost!=0 { deps[i].flags&=~lost; chg=true }
-   if (d.flags & 2)==0 && (flags & 2)!=0 { deps[i].flags|=2; chg=true }
-   return chg
- if deps.len>=256: return false
- deps.push(ScfgDep{=place target gen origin kind flags storage_place=st_pl storage_tail=st_tail})
- true
+ d=ScfgDep{=place target gen origin kind flags storage_place=st_pl storage_tail=st_tail}
+ for i..deps.len { if _dep_same_id(deps[i],d): return _merge_dep(i,gen,flags) }
+ _push_dep(d)
+
+/// Use the first matching dependency after reparenting, including repeated identities.
+ScfgState._slot(slots const *Vec<uint>, d ScfgDep) uint:
+ h=d.place ^ (d.target<<5) ^ (d.target>>23) ^ (d.place>>24) ^ (d.storage_place<<2)
+ i=h & (slots.len-1)
+ while slots[i]!=0 && !_dep_same_id(deps[(slots[i]>>1)-1],d): i=(i+1)&(slots.len-1)
+ i
+
+ScfgState._join_deps(other const *ScfgState) bool uses alloc:
+ chg=false; n=deps.len
+ if n+other.deps.len<64:
+  for i..n:
+   found=false
+   for j..other.deps.len { if _dep_same_id(deps[i],other.deps[j]) { found=true; break } }
+   if !found && (deps[i].flags&2)==0 { deps[i].flags|=2; chg=true }
+  for i..other.deps.len:
+   d=other.deps[i]; found=false
+   for j..n { if _dep_same_id(deps[j],d) { found=true; break } }
+   if !found: d.flags|=2
+   if add_dep(d.place,d.target,d.gen,d.origin,d.kind,d.flags,d.storage_place,d.storage_tail): chg=true
+  return chg
+ // Slots hold the first index plus one and a low bit for incoming membership.
+ cap=128; while cap<2*(n+other.deps.len): cap*=2
+ use slots=vec.zeros<uint>(cap)
+ for i..n:
+  j=_slot(&slots,deps[i]); if slots[j]==0: slots[j]=(i+1)<<1
+ for i..other.deps.len:
+  d=other.deps[i]; j=_slot(&slots,d)
+  if slots[j]!=0: slots[j]|=1
+  if d.place==NO || d.target==NO || d.place==d.target: continue
+  if slots[j]==0:
+   d.flags|=2
+   if _push_dep(d) { slots[j]=deps.len<<1; chg=true }
+  else:
+   k=(slots[j]>>1)-1; if k>=n: d.flags|=2
+   if _merge_dep(k,d.gen,d.flags): chg=true
+ for i..n:
+  if (deps[i].flags&2)==0 && (slots[_slot(&slots,deps[i])]&1)==0 { deps[i].flags|=2; chg=true }
+ chg
 
 pkg ScfgState.collect_copied(dst, src uint, strip_self bool, out *Vec<ScfgDep>) uses alloc:
  for i..deps.len:
@@ -428,21 +403,8 @@ _pc_equal(a const *ScfgState, ai uint, b const *ScfgState, bi uint) bool:
 /// Monotone join of `other` into `self`. Returns true iff `self` changed.
 ScfgState.join_from(other const *ScfgState) bool uses alloc:
  if !other.reached: return false
- if !reached:
-  reached=true; trust_depth=other.trust_depth
-  for i..other.moved.len: moved.push(other.moved[i])
-  for i..other.closed.len: closed.push(other.closed[i])
-  for i..other.uninit_tracked.len: uninit_tracked.push(other.uninit_tracked[i])
-  for i..other.uninit_init.len: uninit_init.push(other.uninit_init[i])
-  for i..other.deps.len: deps.push(other.deps[i])
-  for i..other.inval_spans.len: inval_spans.push(other.inval_spans[i])
-  for i..other.splits.len: splits.push(other.splits[i])
-  for i..other.split_pairs.len: split_pairs.push(other.split_pairs[i])
-  for i..other.addressed.len: addressed.push(other.addressed[i])
-  for i..other.partial_closed.len: partial_closed.push(other.partial_closed[i])
-  for i..other.pc_steps.len: pc_steps.push(other.pc_steps[i])
-  return true
- chg=false
+ if !reached { _copy_from(other); return true }
+ chg=false; was_saturated=saturated; saturated|=other.saturated
  if other.trust_depth<trust_depth { trust_depth=other.trust_depth; chg=true }
  for i..other.moved.len { if _add_event(&moved, other.moved[i].place, other.moved[i].span): chg=true }
  for i..other.closed.len { if _add_event(&closed, other.closed[i].place, other.closed[i].span): chg=true }
@@ -455,17 +417,7 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
   if _find_uint(&other.uninit_init, k)==NO:
    last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last); chg=true
   else: i++
- orig_n=deps.len
- for di..orig_n:
-  has_o=false
-  for j..other.deps.len { if _dep_same_id(deps[di], other.deps[j]) { has_o=true; break } }
-  if !has_o && (deps[di].flags & 2)==0 { deps[di].flags|=2; chg=true }
- for oi..other.deps.len:
-  d=other.deps[oi]; fl=d.flags
-  has_s=false
-  for j..orig_n { if _dep_same_id(deps[j], d) { has_s=true; break } }
-  if !has_s: fl|=2
-  if add_dep(d.place, d.target, d.gen, d.origin, d.kind, fl, d.storage_place, d.storage_tail): chg=true
+ if _join_deps(other): chg=true
  for i..other.inval_spans.len { if _add_event(&inval_spans, other.inval_spans[i].place, other.inval_spans[i].span): chg=true }
  for i..other.addressed.len:
   k=other.addressed[i]
@@ -497,4 +449,4 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
   if is_addressed(p.a) || is_addressed(p.b) || !other.has_split_pair(p.a, p.b):
    last=split_pairs.len-1; split_pairs[pi]=split_pairs[last]; split_pairs.truncate(last); chg=true
   else: pi++
- chg
+ chg || was_saturated!=saturated

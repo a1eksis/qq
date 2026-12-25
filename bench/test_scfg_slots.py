@@ -49,7 +49,9 @@ right({params}) str: z
 {setup} pair=Callbacks{{left,right}}
  copy=pair
  v=copy.pick({args}){read}"""
-        yield "iface_" + owner, returned, f"""iface Select: pick({params}) str
+        # With no root main, an external implementation can return any view argument.
+        iface_returned = ["E130"] if owner == "y" else returned
+        yield "iface_" + owner, iface_returned, f"""iface Select: pick({params}) str
 struct L: n uint
 struct R: n uint
 L.pick({params}) str: x

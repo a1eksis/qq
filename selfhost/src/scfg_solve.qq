@@ -6,7 +6,7 @@ import safety_flags; import safety_util; import scfg_temp_receiver; import std/v
 /// Per-function solve result with bounded worklist iteration stats and shadow findings.
 struct ScfgSolveRes:
  fn_id, blocks, ops, iterations uint
- converged, widened bool
+ converged, widened, saturated bool
  diags Vec<ScfgDiag>
 
 ScfgSolveRes.close() uses alloc: diags.close()
@@ -242,41 +242,105 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
    elif op.subkind==SC_BRANCH && op.src!=NO: check_read(sm, cfg, st, op.src, op.span, emit, out)
   _: _=0
 
+// Lowering numbers generated values consecutively above the AST expression IDs.
+_mark_temp(cfg const *Scfg, blocks *Vec<uint>, base, pid, block uint):
+ if pid>=cfg.places.len: return
+ p=cfg.places[pid]
+ if p.root_kind!=SC_ROOT_TEMP || p.root<base || p.root-base>=blocks.len: return
+ i=p.root-base
+ blocks[i]=if blocks[i]!=0 && blocks[i]!=block: NO else: block
+
+_local_temps(sm *Sema, cfg const *Scfg, base uint) Vec<uint> uses alloc:
+ blocks=vec.zeros<uint>(cfg.places.len)
+ for i..cfg.ops.len:
+  op=cfg.ops[i]; block=op.block+1
+  // Enclosing calls can query pointer expressions through the alias checker.
+  ptr=op.dst!=NO && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty<sm.tys.len && sm.tys[sm.einfo[op.origin_expr].ty].kind==K_PTR
+  _mark_temp(cfg,&blocks,base,op.dst,if ptr: NO else: block)
+  _mark_temp(cfg,&blocks,base,op.src,block)
+  _mark_temp(cfg,&blocks,base,op.place,block)
+  if op.kind==SC_CALL && op.subkind==5: _mark_temp(cfg,&blocks,base,op.aux,block)
+  if op.kind in SC_CALL,SC_UNINIT && op.aux<cfg.values.len:
+   for j..op.target:
+    if j>=cfg.values.len-op.aux: break
+    _mark_temp(cfg,&blocks,base,cfg.values[op.aux+j],block)
+ blocks
+
+_local_temp(blocks const *Vec<uint>, base, block, key uint) bool:
+ r=key & 0x00ffffff
+ key_root_kind(key)==SC_ROOT_TEMP && r>=base && r-base<blocks.len && blocks[r-base]==block+1
+
+// Keep references to storage and all dependencies that another block can use.
+_release_temps(cfg const *Scfg, st *ScfgState, blocks const *Vec<uint>, base, block uint) uses alloc:
+ use keep=vec.new<uint>()
+ for i..st.deps.len:
+  d=st.deps[i]
+  if _local_temp(blocks,base,block,d.target): keep.push(key_root_only(d.target))
+  if d.storage_place!=0: keep.push(root_key(cfg,d.storage_place-1))
+ n=0
+ for i..st.deps.len:
+  d=st.deps[i]
+  if _local_temp(blocks,base,block,d.place):
+   live=false
+   for j..keep.len { if keep[j]==key_root_only(d.place) { live=true; break } }
+   if !live: continue
+  if i!=n: st.deps[n]=d
+  n++
+ st.deps.truncate(n)
+
 _is_synth_helper(sm *Sema, fid uint) bool:
  fid<sm.fns.len && (sm.fns[fid].erased_helper || (sm.drops.h_fids.len>0 && sm.drops.h_map.has(fid)))
 
 solve_cfg(sm *Sema, cfg const *Scfg, sum const *ScfgSum) ScfgSolveRes uses alloc mem:
  res=ScfgSolveRes{fn_id=cfg.fn_id blocks=cfg.blocks.len ops=cfg.ops.len diags=vec.new<ScfgDiag>()}
+ if !sum.converged { res.widened=true; return res }
  if cfg.failed || cfg.blocks.len==0 { res.converged=true; return res }
  skip_emit=_is_synth_helper(sm, cfg.fn_id)
  nb=cfg.blocks.len; idx=_index_blocks(cfg)
+ base=sm.ctx.exprs.len
+ use temps=_local_temps(sm,cfg,base)
  entries=vec.with_cap<ScfgState>(nb)
  for _..nb: entries.push(state_new())
  entries[cfg.entry].reached=true
  in_q=vec.zeros<byte>(nb); wl=vec.with_cap<uint>(nb*2)
  wl.push(cfg.entry); in_q[cfg.entry]=1
- max_iters=if nb<16: 256 else: nb*16
- if max_iters>4096: max_iters=4096
+ max_iters=if nb<8: 256 else: nb*32
+ if max_iters>8192: max_iters=8192
  head=0; iters=0
  while head<wl.len && iters<max_iters:
   b=wl[head]; head++; in_q[b]=0; iters++
   st=entries[b].clone()
   s0=idx.op_starts[b]; s1=idx.op_starts[b+1]
   for k in s0..s1: _transfer_op(sm, cfg, &st, sum, idx.op_ids[k], false, &res.diags)
+  if st.saturated: res.saturated=true
   term=cfg.blocks[b].terminator_op
   if term!=~0 && term<cfg.ops.len:
    top=cfg.ops[term]
    if top.kind==SC_EXIT && top.subkind==SC_BRANCH:
-    if top.target<nb && entries[top.target].join_from(&st) && in_q[top.target]==0 { wl.push(top.target); in_q[top.target]=1 }
-    if top.target2<nb && top.target2!=top.target && entries[top.target2].join_from(&st) && in_q[top.target2]==0 { wl.push(top.target2); in_q[top.target2]=1 }
+    _release_temps(cfg,&st,&temps,base,b)
+    if top.target<nb:
+     changed=entries[top.target].join_from(&st)
+     if entries[top.target].saturated: res.saturated=true
+     if changed && in_q[top.target]==0 { wl.push(top.target); in_q[top.target]=1 }
+    if top.target2<nb && top.target2!=top.target:
+     changed=entries[top.target2].join_from(&st)
+     if entries[top.target2].saturated: res.saturated=true
+     if changed && in_q[top.target2]==0 { wl.push(top.target2); in_q[top.target2]=1 }
   st.close()
- res.iterations=iters; res.converged=head>=wl.len; res.widened=!res.converged
+ res.iterations=iters
+ for b..nb { if entries[b].saturated: res.saturated=true }
+ res.widened=head<wl.len || res.saturated
+ for b..nb { if entries[b].saturated: res.widened=true }
+ res.converged=!res.widened
+ if res.widened { entries.close(); in_q.close(); wl.close(); idx.close(); return res }
  if !skip_emit:
   for b..nb:
    if !entries[b].reached: continue
    st=entries[b].clone()
    s0=idx.op_starts[b]; s1=idx.op_starts[b+1]
    for k in s0..s1: _transfer_op(sm, cfg, &st, sum, idx.op_ids[k], true, &res.diags)
+   if st.saturated: res.saturated=true
    st.close()
+ if res.saturated { res.diags.clear(); res.widened=true; res.converged=false }
  entries.close(); in_q.close(); wl.close(); idx.close()
  res

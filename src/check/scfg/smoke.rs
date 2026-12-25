@@ -10,6 +10,9 @@ use std::time::Instant;
 pub(crate) struct Report {
     pub ok: bool,
     pub replay_ok: bool,
+    pub summaries_converged: bool,
+    pub state_saturated: bool,
+    pub findings_truncated: bool,
     pub digest: u64,
     pub fns_total: u32,
     pub globals_total: u32,
@@ -88,7 +91,14 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
     };
     let mut seen = [false; 4];
     let sums = build_summaries(c, sm, &facts);
-    let mut findings: Vec<_> = super::summary::erased_findings(c, sm, &sums).take(256).collect();
+    report.summaries_converged = sums.converged;
+    report.ok &= sums.converged;
+    let mut findings: Vec<_> = super::summary::erased_findings(c, sm, &sums).take(257).collect();
+    if findings.len() > 256 {
+        findings.truncate(256);
+        report.findings_truncated = true;
+        report.ok = false;
+    }
     for (fid, _, _, _, body) in &c.fn_bodies {
         if body.is_empty() && !c.drops.helpers.contains_key(fid) {
             continue;
@@ -129,9 +139,17 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         report.fns_solved += 1;
         report.fns_converged += u32::from(solved.converged);
         report.fns_widened += u32::from(solved.widened);
+        report.state_saturated |= solved.saturated;
+        report.ok &= solved.converged;
         // Replay synthetic helpers for coverage. Only user bodies emit function diagnostics.
         if !c.erased_generated.contains(fid) && !c.drops.helpers.contains_key(fid) {
-            findings.extend(solved.diags.into_iter().take(256 - findings.len()));
+            let room = 256usize.saturating_sub(findings.len());
+            let count = solved.diags.len();
+            findings.extend(solved.diags.into_iter().take(room));
+            if count > room {
+                report.findings_truncated = true;
+                report.ok = false;
+            }
         }
         if let Some(g) = grp
             && same
@@ -167,7 +185,15 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         report.globals_solved += 1;
         report.globals_converged += u32::from(solved.converged);
         report.globals_widened += u32::from(solved.widened);
-        for d in solved.diags { if findings.len() < 256 { findings.push(d); } }
+        report.state_saturated |= solved.saturated;
+        report.ok &= solved.converged;
+        let room = 256usize.saturating_sub(findings.len());
+        let count = solved.diags.len();
+        findings.extend(solved.diags.into_iter().take(room));
+        if count > room {
+            report.findings_truncated = true;
+            report.ok = false;
+        }
     }
     if (full && seen.into_iter().any(|group| !group))
         || (!full && report.fns_total > 0 && report.fns_lowered == 0)
@@ -187,6 +213,8 @@ impl Report {
         out.push_str(if self.ok { "true" } else { "false" });
         out.push_str(",\"replay_ok\":");
         out.push_str(if self.replay_ok { "true" } else { "false" });
+        let _ = write!(out, ",\"summaries_converged\":{},\"state_saturated\":{},\"findings_truncated\":{}",
+            self.summaries_converged, self.state_saturated, self.findings_truncated);
         let _ = write!(out, ",\"digest\":\"{:x}\"", self.digest);
         out.push_str(",\"groups\":[");
         for i in 0..self.group_digest.len() {

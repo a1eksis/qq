@@ -66,6 +66,79 @@ Scfg.record(op ScfgOp) uses alloc:
 Scfg.add_place(p ScfgPlace) uint uses alloc:
  id=places.len; places.push(p); id
 
+/// Canonical place key ignoring generation so two references to the same root slot compare equal.
+pkg place_key(c const *Scfg, pid uint) uint:
+ if pid==NO || pid>=c.places.len: return NO
+ p=c.places[pid]
+ base=((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
+ if p.projection_n==0: return base
+ tag=0; deref=0
+ for i in p.projection_s..p.projection_s+p.projection_n:
+  pr=c.projections[i]
+  if pr.kind==SC_PROJ_FIELD:
+   nxt=(tag * 31) + pr.value + 1
+   if pr.value>=31 || nxt>0x0fffffff: deref=1 << 52
+   tag=nxt & 0x0fffffff
+  elif pr.kind==SC_PROJ_DEREF: deref=1 << 52
+  elif pr.kind==SC_PROJ_INDEX: break
+ base | (tag << 24) | deref
+
+/// Root slot key stripping all field/index/deref projections.
+pkg root_key(c const *Scfg, pid uint) uint:
+ if pid==NO || pid>=c.places.len: return NO
+ p=c.places[pid]
+ ((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
+
+pkg key_root_kind(k uint) byte: ((k >> 56) & 0xff) as byte
+pkg key_root_only(k uint) uint: k & 0xff00000000ffffff
+pkg key_field_tag(k uint) uint: (k >> 24) & 0x0fffffff
+pkg key_is_local_or_temp(k uint) bool: key_root_kind(k) in SC_ROOT_LOCAL,SC_ROOT_TEMP
+
+_tag_is_prefix(anc, desc uint) bool:
+ if anc==0: return true
+ cur=desc
+ while cur>anc: cur=(cur - 1) / 31
+ cur==anc
+
+/// Two place keys overlap iff they share the same root and either is whole-root (`field == 0`),
+/// is deref-tagged (`(k >> 52) & 1 != 0`), or one field path is a prefix of the other.
+pkg keys_overlap(a, b uint) bool:
+ if a==NO || b==NO: return false
+ if a==b: return true
+ if key_root_only(a)!=key_root_only(b): return false
+ fa=key_field_tag(a); fb=key_field_tag(b)
+ if fa==0 || fb==0: return true
+ ((a >> 52) & 1)!=0 || ((b >> 52) & 1)!=0 || fa==fb || _tag_is_prefix(fa, fb) || _tag_is_prefix(fb, fa)
+
+/// Compose a projected place key by appending `fidx` onto `base` (`p = &n.a` then `p.p` -> `n.a.p`).
+pkg compose_field_key(base, fidx uint) uint:
+ if base==NO: return NO
+ tag=key_field_tag(base)
+ next=(tag * 31) + fidx + 1
+ ov=if fidx>=31 || next>0x0fffffff: 1 << 52 else: 0
+ key_root_only(base) | ((next & 0x0fffffff) << 24) | (base & (1 << 52)) | ov
+
+/// Map a dependency place `place` from `src` (whole root or nested field) onto `dst`.
+pkg copy_dep_place(place, dst, src uint) uint:
+ if place==src: return dst
+ sro=key_root_only(src); dro=key_root_only(dst)
+ if key_root_only(place)!=sro: return NO
+ st0=key_field_tag(src); dt0=key_field_tag(dst)
+ if st0==0 && dt0==0:
+  return dro | (place & 0x00ffffff00000000) | (place & 0x00000000ff000000) | (dst & (1 << 52))
+ if ((place | src) & (1 << 52))!=0: return dst | (1 << 52)
+ pt=key_field_tag(place)
+ sfx uint[8]; slen=0
+ while pt>st0:
+  if slen==8: return dst | (1 << 52)
+  sfx[slen]=(pt - 1) % 31
+  pt=(pt - 1) / 31
+  slen++
+ if pt!=st0: return NO
+ cur=dst; k=slen
+ while k>0 { k--; cur=compose_field_key(cur, sfx[k]) }
+ cur
+
 Scfg.cover_expr(kind uint) uses alloc:
  while expr_seen.len<=kind: expr_seen.push(0)
  expr_seen[kind]=1

@@ -1,5 +1,5 @@
 //! AST provenance walk used to complete interprocedural Safety CFG summaries.
-use super::summary::{CLOSE, FnSummary, GLOBAL, MUTATE, NONE, Origins, RESET, SCALAR, Sources, Summary};
+use super::summary::{CLOSE, FnSummary, GLOBAL, INVOKE, MUTATE, NONE, Origins, RESET, SCALAR, Sources, Summary};
 use crate::check::stmt::IfParts;
 use crate::ast::{Expr, ExprId, FPart, GuardAction, Stmt, StmtId};
 use crate::check::{Builtin, Checked, ExprRes, FnSig};
@@ -49,6 +49,7 @@ impl Walk<'_> {
         let bits = m.0 | m.1;
         if flags & MUTATE != 0 { self.cur.mut_p |= bits; }
         if flags & SCALAR != 0 { self.cur.scalar_mut |= bits; }
+        if flags & INVOKE != 0 { self.cur.invoke_p |= bits; }
         if flags & CLOSE != 0 { self.cur.close_p |= bits; }
         if flags & RESET != 0 { self.cur.reset_p |= bits; }
         if flags & GLOBAL != 0 { self.cur.glob_p |= bits; }
@@ -75,6 +76,8 @@ impl Walk<'_> {
 
     fn ident(&self, id: ExprId) -> Mask {
         match self.c.expr_res.get(&id) {
+            // Capture slots follow the thunk's environment and visible arguments.
+            Some(ExprRes::Capture(i, _)) => Mask(super::ir::slot_bit(self.sig.params.len() + i + 1), 0, 0, 0, 0, NONE),
             Some(ExprRes::SelfField(_, i)) => self.field_mask(SELF, *i),
             Some(ExprRes::WithField(name, ..)) => self.named(name),
             Some(ExprRes::Local(_)) if self.receiver_ident(id) => SELF,
@@ -88,6 +91,7 @@ impl Walk<'_> {
         match self.c.program.arena.get_expr(id).0 {
             Expr::AddrOf(inner) => self.direct_param(*inner),
             _ => match self.c.expr_res.get(&id) {
+                Some(ExprRes::Capture(..)) => true,
                 Some(ExprRes::Local(name)) => self.receiver_ident(id) || self.locals.iter().rev().find(|(n, _, _)| n == name).is_some_and(|(_, _, param)| *param),
                 _ => false,
             },

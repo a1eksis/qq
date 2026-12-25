@@ -1,7 +1,7 @@
 /// Call-op transfer rules (provenance, mutations, self-borrows, global/out-param escapes) for Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_alias.*; import scfg_ops.*; import scfg_call_util.*
-import safety_flags; import safety_util; import std/vec
+import safety_flags; import safety_util; import std/vec; import scfg_capture
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -97,22 +97,22 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
  if pk!=rk:
   for j..st.deps.len { if st.deps[j].place==pk { has_exact=true; break } }
  n=st.deps.len
- for j..n:
-  d=st.deps[j]
-  if d.place!=pk && (has_exact || d.place!=rk): continue
-  if d.target==pk || d.target==rk || !dep_physical(d) || (!is_ptr && !owner_slice && d.kind==0): continue
-  tgt=if d.place==pk: d.target else: copy_dep_place(pk, d.target, rk)
-  if tgt==NO: tgt=d.target | (1 << 52)
-  if do_close { st.mark_closed(tgt, sp); st.end_lifetime(tgt, sp) }
-  elif do_mut: st.invalidate_deps_on_except(tgt, exc, sp, inc_ar)
-  if do_close && direct_ptr: continue
-  for k..n:
-   d2=st.deps[k]
-   if d2.place!=d.target || d2.target==d.target || !dep_physical(d2): continue
-   tgt2=if d.place==pk: d2.target else: copy_dep_place(pk, d2.target, rk)
-   if tgt2==NO: tgt2=d2.target | (1 << 52)
-   if do_close { st.mark_closed(tgt2, sp); st.end_lifetime(tgt2, sp) }
-   elif do_mut: st.invalidate_deps_on_except(tgt2, exc, sp, inc_ar)
+ use frontier=vec.new<uint>(); frontier.push(pk); if rk!=pk: frontier.push(rk)
+ fi=0
+ while fi<frontier.len && fi<=n:
+  current=frontier[fi]; fi++; cr=key_root_only(current); exact_cur=current!=cr && has_exact
+  if current!=pk && current!=rk:
+   exact_cur=false
+   for j..n { if st.deps[j].place==current { exact_cur=true; break } }
+  for j..n:
+   d=st.deps[j]; same=d.place==current; descendant=!exact_cur && key_root_only(d.place)==cr
+   if (!same && !descendant) || d.target==current || d.target==pk || d.target==rk || !dep_physical(d) || (!is_ptr && !owner_slice && d.kind==0): continue
+   tgt=if same || current==cr: d.target else: copy_dep_place(current,d.target,cr)
+   if tgt==NO: tgt=d.target | (1 << 52)
+   if do_close { st.mark_closed(tgt, sp); st.end_lifetime(tgt, sp) }
+   elif do_mut: st.invalidate_deps_on_except(tgt, exc, sp, inc_ar)
+   if do_close && direct_ptr: continue
+   if !safety_util.has_u(&frontier,tgt): frontier.push(tgt)
 
 _slot_lookup(sm *Sema, cfg const *Scfg, op ScfgOp, wanted uint, out_expr *uint) uint:
  *out_expr=NO
@@ -287,6 +287,10 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
   emit_diag(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, if op.place!=NO: place_key(cfg, op.place) else: 0, op.span, op.span, op.span)
  cs=call_summary(sm, sum, eid)
  owns_ret=_is_owning_expr(sm, eid); vw_ret=_is_view_expr(sm, eid)
+ cb_state=shared_lock_callback_arg_state(sm,sum,eid)
+ returns_from_lock=cb_state==2 || (cb_state==0 && (cs.ret_b & 1)!=0)
+ if emit && shared_lock_scoped_call(sm,eid) && returns_from_lock && vw_ret:
+  emit_diag(out,SC_DIAG_UNLOCKED_BORROW as byte,cfg.fn_id,dk,op.span,op.span,op.span)
  owned_val_ret=owns_ret && !vw_ret
  recv_e=call_receiver_expr(sm, op)
  // Cell writes change _val without replacing shared cell addresses.
@@ -421,23 +425,26 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
      else: _apply_slot_effect(sm, cfg, st, cfg.values[arg_s+i], ae0, op.span, sf.mut_p, sf.close_p, false)
     if sf.mut_p || sf.scalar_mut || sf.close_p: st.kill_splits_touching(place_key(cfg, cfg.values[arg_s+i]))
  // 4. Intra-struct self-field bindings, Cell.swap, and retained store edges
- if op.place!=NO && efid!=NO:
+ dispatch_fid=if efid!=NO: efid else: boxed_iface_target(sm,eid)
+ if op.place!=NO && dispatch_fid<sum.fns.len:
   has_ie=false
-  for iei..sum.intra_edges.len { if sum.intra_edges[iei].fid==efid { has_ie=true; break } }
+  for iei..sum.intra_edges.len { if sum.intra_edges[iei].fid==dispatch_fid { has_ie=true; break } }
   if has_ie:
    if !has_rkeys { receiver_keys(sm, cfg, st, op, &rkeys); has_rkeys=true }
    for ri..rkeys.len:
     rk0=rkeys[ri]
     for iei..sum.intra_edges.len:
      ie=sum.intra_edges[iei]
-     if ie.fid!=efid: continue
+     if ie.fid!=dispatch_fid: continue
      _=st.add_dep(compose_field_key(rk0, ie.dst_fidx), compose_field_key(rk0, ie.src_fidx), 0, op.span, ie.kind)
  if swap && op.place!=NO && arg_n>0 && arg_s<cfg.values.len:
   if !shared: _swap_cell_deps(cfg, st, op, emit, out)
  elif has_call:
-  cei_st=sm.einfo[sm.ctx.exprs[eid].a]
-  if efid!=NO && efid<sum.store_n.len && sum.store_n[efid]>0:
-   ss=sum.store_s[efid]; sn=sum.store_n[efid]
+  cei_id=call_callee_expr(sm,eid)
+  cei_st=if cei_id<sm.einfo.len: sm.einfo[cei_id] else: ExprInfo{}
+  dispatch_fid=if efid!=NO: efid else: boxed_iface_target(sm,eid)
+  if dispatch_fid<sum.store_n.len && sum.store_n[dispatch_fid]>0:
+   ss=sum.store_s[dispatch_fid]; sn=sum.store_n[dispatch_fid]
    for si in ss..ss+sn: _apply_store_edge(sm, cfg, st, sum.stores[si], op, emit, out)
   elif cei_st.rk==RK_IFACE_CALL && cei_st.r1<sm.ifaces.len:
    idx=sm.ifaces[cei_st.r1].im_s + cei_st.r2
@@ -446,3 +453,4 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
   elif cei_st.ty!=NO && cei_st.ty<sm.tys.len && (sm.tys[cei_st.ty].kind in K_FNPTR,K_CLOSURE):
    for si..sum.fnptr_stores.len:
     if sum.fnptr_stores[si].fid==cei_st.ty: _apply_store_edge(sm, cfg, st, sum.fnptr_stores[si], op, emit, out)
+ scfg_capture.invoke(sm,cfg,st,sum,op,cs,emit,out)

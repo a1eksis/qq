@@ -17,6 +17,8 @@ pkg receiver_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, out
 pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, out *Vec<uint>) uses alloc:
  out.clear()
  out.push(place_key(cfg, pid))
+ expr_key=if expr!=NO: expr_place_key(sm, cfg.fn_id, expr) else: NO
+ if expr_key!=NO && !safety_util.has_u(out, expr_key): out.push(expr_key)
  cur=expr; is_ptr=false
  for _..16:
   if cur==NO || cur>=sm.ctx.exprs.len: break
@@ -26,20 +28,18 @@ pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, ou
   elif ex.kind==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_WITH_FIELD { is_ptr=true; break }
   else: break
  if !is_ptr: return
- start=0
- for _..2:
-  end=out.len
-  for i in start..end:
-   k=out[i]; ro=key_root_only(k); exact=false
-   if k!=ro:
-    for di..st.deps.len { if st.deps[di].place==k { exact=true; break } }
-   for di..st.deps.len:
-    d=st.deps[di]
-    if !dep_physical(d) || (d.place!=k && (exact || d.place!=ro)): continue
-    tgt=if d.place==k: d.target else: copy_dep_place(k, d.target, ro)
-    if tgt==NO: tgt=d.target | (1 << 52)
-    if !safety_util.has_u(out, tgt): out.push(tgt)
-  start=end
+ i=0
+ while i<out.len:
+  k=out[i]; ro=key_root_only(k); exact=false
+  if k!=ro:
+   for di..st.deps.len { if st.deps[di].place==k { exact=true; break } }
+  for di..st.deps.len:
+   d=st.deps[di]
+   if !dep_physical(d) || (d.place!=k && (exact || key_root_only(d.place)!=ro)): continue
+   tgt=if d.place==k: d.target else: copy_dep_place(k, d.target, ro)
+   if tgt==NO: tgt=d.target | (1 << 52)
+   if !safety_util.has_u(out, tgt): out.push(tgt)
+  i++
 
 pkg mutate_incoming_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, arena bool) uses alloc:
  re=call_receiver_expr(sm, op)
@@ -54,7 +54,7 @@ pkg mutate_incoming_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, 
  ek=expr_place_key(sm, cfg.fn_id, re)
  exc=if ek!=NO: ek else: place_key(cfg, op.place)
  use rks=vec.new<uint>(); receiver_keys(sm, cfg, st, op, &rks)
- nf=sm.structs[sid].f_n; lim=if nf<31: nf else: 31
+ nf=sm.structs[sid].f_n; lim=nf
  for ri..rks.len:
   k=rks[ri]
   if key_root_kind(k)!=SC_ROOT_PARAM: continue
@@ -64,7 +64,7 @@ pkg mutate_incoming_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, 
   has_sel=false
   for di..st.deps.len:
    d=st.deps[di]
-   if dep_physical(d) && (d.place==k || (!exact && d.place==ro)) { has_sel=true; break }
+   if dep_physical(d) && (d.place==k || (!exact && key_root_only(d.place)==ro)) { has_sel=true; break }
   if has_sel: continue
   for fi..lim:
    fk=compose_field_key(k, fi)

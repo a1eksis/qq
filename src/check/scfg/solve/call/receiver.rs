@@ -30,7 +30,7 @@ pub(super) fn mutate_incoming_fields(c: &Checked, cfg: &Scfg, st: &mut State, op
         // Existing selectors describe the current pointer after a replacement.
         if st.deps.iter().any(|d| d.physical() && (d.place == key || (!exact && d.place == root))) { continue; }
         // Exact field keys preserve ancestor address loans. Wider loans overlap these fields.
-        for i in 0..c.types.structs[sid.0 as usize].fields.len().min(31) {
+        for i in 0..c.types.structs[sid.0 as usize].fields.len() {
             let field = compose_field(key, i as u64);
             if field & (1 << 52) == 0 { st.inval_except(field, except, op.span, arena); }
         }

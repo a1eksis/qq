@@ -1,5 +1,10 @@
 //! Pointer and aggregate projection transfers for the shadow solver.
 use super::*;
+#[path = "projection/close.rs"]
+mod close_transfer;
+pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
+    close_transfer::run(c, cfg, st, facts, op, emit_it, out)
+}
 
 fn pointer_field(c: &Checked, mut id: ExprId) -> bool {
     for _ in 0..64 {
@@ -169,8 +174,9 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
         if !found { let _ = add_dep(st, Dep { place: dk, target: tk, origin: op.span, kind: op.flags, address: direct_address, ..Dep::default() }); }
     } else if op.subkind == 3 || matches!(expression, Some(Expr::Lambda { .. })) {
         if op.subkind == 3 {
+            if op.aux == 0 && matches!(expression, Some(Expr::Lambda { .. })) { capture::bind(st, dk, op.span); }
             let copy = st.copied_deps(dk, tk, true);
-            for dep in copy { let _ = add_dep(st, dep); }
+            for dep in copy { if !capture::marker(&dep) { let _ = add_dep(st, dep); } }
             for d in &mut st.deps { if d.place == dk && d.target == tk { d.generation = 0; d.reset_op = 0; } }
         }
         let _ = add_dep(st, Dep { place: dk, target: tk, origin: op.span, kind: op.flags, address: direct_address, ..Dep::default() });
@@ -228,93 +234,6 @@ pub(super) fn drop_value(cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, 
             emit(out, diag(DIAG_ESCAPE, cfg, k, op.span, d.origin, op.span));
         }
         let _ = add_event(&mut st.closed, k, op.span); st.end_lifetime(k, op.span);
-    }
-}
-
-fn mark_closed(cfg: &Scfg, st: &mut State, key: u64, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
-    if emit_it && st.trust == 0 && let Some(previous) = event(&st.closed, key).map(|i| st.closed[i].span)
-        .or_else(|| storage::closed_target(st, key)) {
-        emit(out, diag(DIAG_DBL_CLOSE, cfg, key, span, ScfgSpan::default(), previous));
-    }
-    let _ = add_event(&mut st.closed, key, span);
-    st.end_lifetime(key, span);
-}
-
-pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
-    let owned = storage::close(c, cfg, st, op, emit_it, out);
-    let tk = place_key(cfg, op.place); let trk = root_key(cfg, op.place);
-    let Some(place) = cfg.places.get(op.place as usize) else { return };
-    let projections = &cfg.projections[place.projection_start as usize..(place.projection_start + place.projection_len) as usize];
-    let has_index = projections.iter().any(|p| p.kind == SC_PROJ_INDEX);
-    if tk != u64::MAX && root_kind(trk) != SC_ROOT_TEMP && !has_index {
-        if emit_it && st.trust == 0 {
-            let ci = event(&st.closed, tk).or_else(|| (trk != tk).then(|| event(&st.closed, trk)).flatten());
-            let previous = ci.map(|i| st.closed[i].span).or_else(|| storage::closed_target(st, tk));
-            if let Some(previous) = previous { emit(out, diag(DIAG_DBL_CLOSE, cfg, trk, op.span, ScfgSpan::default(), previous)); }
-            else if let Some(i) = event(&st.moved, tk).or_else(|| (trk != tk).then(|| event(&st.moved, trk)).flatten()) {
-                emit(out, diag(DIAG_CLOSE_MOVED, cfg, trk, op.span, ScfgSpan::default(), st.moved[i].span));
-            } else if tk == trk && let Some(e) = st.closed.iter().find(|e| root_only(e.key) == trk && field_tag(e.key) != 0) {
-                emit(out, diag(DIAG_DBL_CLOSE, cfg, trk, op.span, ScfgSpan::default(), e.span));
-            }
-        }
-        let _ = add_event(&mut st.closed, tk, op.span); st.end_lifetime(tk, op.span);
-        let subject = call::receiver(c, op).or_else(|| super::super::args::actual_args(c, op.origin_expr).next().map(|a| a.expr));
-        let pointer_close = subject.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. }));
-        // A vector owns its descriptor table. Dropping it leaves borrowed element data live.
-        let borrowed = subject.and_then(|id| c.vec_buf_elem(c.ty_of(id)))
-            .is_some_and(|(_, _, elem)| facts.escape(elem) && !facts.owns(elem));
-        if borrowed && !pointer_close { return; }
-        let deps = st.deps.clone();
-        let exact = tk != trk && deps.iter().any(|d| d.place == tk && d.closes_target());
-        if !owned && !exact && projections.last().is_some_and(|p| p.kind == SC_PROJ_FIELD) {
-            for d in &deps {
-                if d.place != trk || d.target == trk || !d.closes_target() || d.storage.is_some() { continue; }
-                let field = copy_dep_place(tk, d.target, trk).unwrap_or(d.target | (1 << 52));
-                mark_closed(cfg, st, field, op.span, emit_it, out);
-                for child in &deps {
-                    if child.place == field && child.target != field && child.closes_target() {
-                        mark_closed(cfg, st, child.target, op.span, false, out);
-                    }
-                }
-            }
-        }
-        if !owned && (tk == trk || pointer_close) {
-            for d in &deps {
-                if d.place != tk || d.target == tk || d.target == trk || !d.closes_target() || d.storage.is_some() { continue; }
-                mark_closed(cfg, st, d.target, op.span, emit_it, out);
-                if borrowed { continue; }
-                for child in &deps {
-                    if child.place == d.target && child.target != d.target && child.closes_target() {
-                        mark_closed(cfg, st, child.target, op.span, false, out);
-                    }
-                }
-            }
-        }
-    } else if tk != u64::MAX && root_kind(trk) == SC_ROOT_TEMP && !has_index && !owned {
-        let subject = call::receiver(c, op).or_else(|| super::super::args::actual_args(c, op.origin_expr).next().map(|a| a.expr));
-        if subject.is_some_and(|id| matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. })) {
-            let deps = st.deps.clone();
-            for d in &deps {
-                if d.place != tk || d.target == tk || d.target == trk || !d.closes_target() || d.storage.is_some() { continue; }
-                mark_closed(cfg, st, d.target, op.span, emit_it, out);
-                for child in &deps {
-                    if child.place == d.target && child.target != d.target && child.closes_target() {
-                        mark_closed(cfg, st, child.target, op.span, false, out);
-                    }
-                }
-            }
-        }
-    } else if tk != u64::MAX && has_index && !owned {
-        let index = projections.iter().filter(|p| p.kind == SC_PROJ_INDEX).filter_map(|p| {
-            match c.program.arena.exprs.get(p.value as usize) { Some((Expr::Int(n), _)) => Some(*n), _ => None }
-        }).next_back();
-        let field = index.map(|i| compose_field(trk, i));
-        let deps = st.deps.clone();
-        for d in deps {
-            if (field.map_or_else(|| root_only(d.place) == trk, |field| d.place == field)) && d.target != trk && d.closes_target() {
-                mark_closed(cfg, st, d.target, op.span, false, out);
-            }
-        }
     }
 }
 

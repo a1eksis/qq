@@ -3,7 +3,7 @@ import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_s
 import scfg_global; import sigs; import std/vec; import std/str; import std/os; import std/io
 
 struct ScfgShadowReport:
- ok, replay_ok bool
+ ok, replay_ok, summaries_converged, state_saturated, findings_truncated bool
  fns_total, fns_lowered, fns_failed, fns_solved, fns_converged, fns_widened uint
  globals_total, globals_lowered, globals_failed, globals_solved, globals_converged, globals_widened uint
  blocks_total, ops_total, iters_total, elapsed_ns uint
@@ -32,7 +32,10 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
  t0=os.now_ns()
  rep=ScfgShadowReport{ok=true replay_ok=true replay_digest=2166136261 group_digest=vec.zeros<uint>(4) group_ops=vec.zeros<uint>(4) diags=vec.new<ScfgDiag>()}
  use sum=build_summaries(sm)
- erased_findings(sm,&sum,&rep.diags,256)
+ rep.summaries_converged=sum.converged
+ if !sum.converged: rep.ok=false
+ erased_findings(sm,&sum,&rep.diags,257)
+ if rep.diags.len>256 { rep.diags.truncate(256); rep.findings_truncated=true; rep.ok=false }
  has_grp=vec.zeros<byte>(4)
  for fid in 0..sm.fns.len:
   f=sm.fns[fid]
@@ -74,9 +77,11 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   rep.fns_solved++
   rep.iters_total+=sr.iterations
   if sr.converged: rep.fns_converged++
-  if sr.widened: rep.fns_widened++
+  if sr.saturated: rep.state_saturated=true
+  if sr.widened { rep.fns_widened++; rep.ok=false }
   for i..sr.diags.len:
-   if rep.diags.len<256: rep.diags.push(sr.diags[i])
+   if rep.diags.len==256 { rep.findings_truncated=true; rep.ok=false; break }
+   rep.diags.push(sr.diags[i])
   sr.close(); a.close()
  use sources=scfg_global.GlobalLines{}
  for gi..sm.globals.len:
@@ -94,9 +99,11 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   sr=solve_cfg(sm,&a,&sum)
   rep.globals_solved++; rep.iters_total+=sr.iterations
   if sr.converged: rep.globals_converged++
-  if sr.widened: rep.globals_widened++
+  if sr.saturated: rep.state_saturated=true
+  if sr.widened { rep.globals_widened++; rep.ok=false }
   for i..sr.diags.len:
-   if rep.diags.len<256: rep.diags.push(sr.diags[i])
+   if rep.diags.len==256 { rep.findings_truncated=true; rep.ok=false; break }
+   rep.diags.push(sr.diags[i])
   sr.close(); a.close()
  if full_selfhost && (replay_checked==0 || seen[0]==0 || seen[1]==0 || seen[2]==0 || seen[3]==0):
   rep.replay_ok=false; rep.ok=false
@@ -124,7 +131,10 @@ format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses al
  cwd=cwd_b.as_str()
  sb.push("{\"ok\":"); sb.push(if rep.ok: "true" else: "false")
  sb.push(",\"replay_ok\":"); sb.push(if rep.replay_ok: "true" else: "false")
+ sb.push(",\"summaries_converged\":"); sb.push(if rep.summaries_converged: "true" else: "false")
  sb.push(",\"digest\":\""); sb.push_hex(rep.replay_digest); sb.push_byte('"')
+ sb.push(",\"state_saturated\":"); sb.push(if rep.state_saturated: "true" else: "false")
+ sb.push(",\"findings_truncated\":"); sb.push(if rep.findings_truncated: "true" else: "false")
  sb.push(",\"groups\":[")
  for i..4:
   if i>0: sb.push_byte(',')

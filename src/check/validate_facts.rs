@@ -41,6 +41,7 @@ pub(super) fn from_scfg(tys_len: usize, facts: &Facts, sum: &Summary) -> Validat
 impl Checker<'_> {
     pub(super) fn validate_cutover(&mut self, arena: &mut Arena, modules: &[Module]) {
         let mut checked = Checked {
+            library_mode: self.library_mode,
             types: std::mem::take(&mut self.types),
             fns: std::mem::take(&mut self.fns),
             fn_bodies: std::mem::take(&mut self.fn_bodies),

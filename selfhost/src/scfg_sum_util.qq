@@ -10,7 +10,7 @@ struct ScfgFnSum:
  ret_b uint
  ret_a uint
  mut_p uint
- scalar_mut uint
+ scalar_mut, invoke_p uint
  close_p, reset_p uint
  glob_p uint
  glob_mut uint
@@ -30,6 +30,10 @@ struct ScfgStoreEdge:
  dst_path, src_path uint
  borrow_src, arena_src bool
 
+pkg struct ScfgInvokeArg:
+ callback_slot, callback_path, callback_arg uint
+ source_slot, source_path uint
+
 /// Intra-struct self-field binding recorded for methods (`S.bind(): view = b.as_str()`).
 struct ScfgIntraEdge:
  fid, dst_fidx, src_fidx uint
@@ -42,6 +46,7 @@ struct ScfgSum:
  iface_has Vec<byte>
  iface_stores Vec<ScfgStoreEdge>
  stores Vec<ScfgStoreEdge>
+ invoke_args Vec<Vec<ScfgInvokeArg>>
  store_s Vec<uint>
  store_n Vec<uint>
  intra_edges Vec<ScfgIntraEdge>
@@ -49,16 +54,21 @@ struct ScfgSum:
  fnptr_sums Vec<ScfgFnSum>
  fnptr_stores Vec<ScfgStoreEdge>
  converged bool
+ open_world bool
 
 ScfgSum.close() uses alloc:
  slots.close(); fns.close(); extern_sums.close(); iface_sums.close(); iface_has.close(); iface_stores.close(); stores.close()
+ invoke_args.close()
  store_s.close(); store_n.close(); intra_edges.close(); fnptr_tys.close(); fnptr_sums.close(); fnptr_stores.close()
 
 pkg slot_facts(sum const *ScfgSum, cs ScfgFnSum, slot uint) ScfgSlotFacts:
  if slot>=63 && cs.wide!=0: return sum.slots.facts(cs.wide, slot)
  // Open calls and enum constructors may conservatively cover every slot.
  bit=slot_bit(slot)
- ScfgSlotFacts{ret_b=(cs.ret_b & bit)!=0 ret_a=(cs.ret_a & bit)!=0 mut_p=(cs.mut_p & bit)!=0 scalar_mut=(cs.scalar_mut & bit)!=0 close_p=(cs.close_p & bit)!=0 reset_p=(cs.reset_p & bit)!=0 glob_p=(cs.glob_p & bit)!=0}
+ ScfgSlotFacts{ret_b=(cs.ret_b & bit)!=0 ret_a=(cs.ret_a & bit)!=0 mut_p=(cs.mut_p & bit)!=0 scalar_mut=(cs.scalar_mut & bit)!=0 close_p=(cs.close_p & bit)!=0 reset_p=(cs.reset_p & bit)!=0 glob_p=(cs.glob_p & bit)!=0 invoke_p=(cs.invoke_p & bit)!=0}
+
+pkg scfg_top_sum() ScfgFnSum:
+ ScfgFnSum{ret_b=~0 ret_a=~0 mut_p=~0 scalar_mut=~0 invoke_p=~0 close_p=~0 reset_p=~0 glob_p=~0 glob_mut=~0 mut_self_fmask=~0 mut_p0_fmask=~0 ret_p0_fmask=~0 scalar_self_fmask=~0 ret_self_fmask=~0 ret_self_anchor=~0 ret_all=true glob_all=true}
 
 pkg struct PathBuf:
  fields uint[6]
@@ -128,6 +138,7 @@ pkg merge_fn_sum(dst *ScfgFnSum, src ScfgFnSum) bool:
  na=dst.ret_a | src.ret_a; if na!=dst.ret_a { dst.ret_a=na; chg=true }
  nm=dst.mut_p | src.mut_p; if nm!=dst.mut_p { dst.mut_p=nm; chg=true }
  ns=dst.scalar_mut | src.scalar_mut; if ns!=dst.scalar_mut { dst.scalar_mut=ns; chg=true }
+ ni=dst.invoke_p | src.invoke_p; if ni!=dst.invoke_p { dst.invoke_p=ni; chg=true }
  nc=dst.close_p | src.close_p; if nc!=dst.close_p { dst.close_p=nc; chg=true }
  nr=dst.reset_p | src.reset_p; if nr!=dst.reset_p { dst.reset_p=nr; chg=true }
  ng=dst.glob_p | src.glob_p; if ng!=dst.glob_p { dst.glob_p=ng; chg=true }
@@ -144,16 +155,35 @@ pkg merge_fn_sum(dst *ScfgFnSum, src ScfgFnSum) bool:
 
 fnptr_summary(sm *Sema, sum const *ScfgSum, ty uint) ScfgFnSum:
  if ty==NO || ty>=sm.tys.len || !(sm.tys[ty].kind in K_FNPTR,K_CLOSURE):
-  return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+  return scfg_top_sum()
  for i..sum.fnptr_tys.len:
   if sum.fnptr_tys[i]==ty: return sum.fnptr_sums[i]
- ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+ scfg_top_sum()
 
 iface_summary(sm *Sema, sum const *ScfgSum, iid, midx uint) ScfgFnSum:
- if iid>=sm.ifaces.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+ if iid>=sm.ifaces.len: return scfg_top_sum()
  idx=sm.ifaces[iid].im_s + midx
- if idx>=sum.iface_sums.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+ if idx>=sum.iface_sums.len: return scfg_top_sum()
  sum.iface_sums[idx]
+
+pkg boxed_iface_target(sm *Sema, call_eid uint) uint:
+ if call_eid==NO || call_eid>=sm.ctx.exprs.len: return NO
+ ex=sm.ctx.exprs[call_eid]
+ ce_id=call_callee_expr(sm,call_eid)
+ if ex.kind!=EK_CALL || ce_id==NO || ce_id>=sm.einfo.len: return NO
+ cei=sm.einfo[ce_id]
+ if cei.rk!=RK_IFACE_CALL || cei.r1>=sm.ifaces.len: return NO
+ recv=sm.ctx.exprs[ce_id].a
+ for _..4:
+  if recv>=sm.einfo.len: return NO
+  impl=sm.einfo[recv].iface_impl
+  if impl<sm.iimpls.len:
+   im=sm.iimpls[impl]
+   if im.iid==cei.r1 && cei.r2<im.fids_n: return sm.tids[im.fids_s+cei.r2]
+  rex=sm.ctx.exprs[recv]
+  if rex.kind!=EK_CAST: return NO
+  recv=rex.b
+ NO
 
 /// Unwrap `EK_GENERIC_REF` on a call's callee expression so `x.m<T>()` exposes `EK_FIELD`.
 pkg call_callee_expr(sm *Sema, call_eid uint) uint:
@@ -205,6 +235,34 @@ pkg closes_value(sm *Sema, call_eid uint) bool:
  efid=resolved_callee_fid(sm, call_eid)
  efid!=NO && efid<sm.fns.len && is_close_fn(sm.fns[efid])
 
+pkg shared_lock_scoped_call(sm *Sema, call_eid uint) bool:
+ fid=resolved_callee_fid(sm,call_eid)
+ if fid==NO || fid>=sm.fns.len: return false
+ f=sm.fns[fid]
+ if f.name!="with" && f.name!="with_mut" && !str.starts_with(f.name,"with$") && !str.starts_with(f.name,"with_mut$"): return false
+ if f.recv>=sm.structs.len: return false
+ s0=sm.structs[f.recv]
+ (s0.name=="SharedLock" || str.starts_with(s0.name,"SharedLock$")) && safety_util.std_short_name(sm.ctx,s0.module)=="par"
+
+// 0 means unknown, 1 means this callback does not return its first argument,
+// and 2 means the returned value can come from that argument.
+pkg shared_lock_callback_arg_state(sm *Sema, sum const *ScfgSum, call_eid uint) uint:
+ if call_eid>=sm.ctx.exprs.len: return 0
+ ex=sm.ctx.exprs[call_eid]
+ if ex.kind!=EK_CALL: return 0
+ for i..ex.ival:
+  if safety_util.arg_to_param(sm,call_eid,i)!=0 || ex.d+i>=sm.ctx.cargs.len: continue
+  ae=sm.ctx.cargs[ex.d+i].val
+  if ae>=sm.einfo.len: return 0
+  ei=sm.einfo[ae]
+  if !(ei.rk in RK_CLOSURE,RK_FNVAL,RK_FN): return 0
+  fid=ei.r1
+  if fid>=sum.fns.len: return 0
+  input_bit=if ei.rk==RK_CLOSURE: 4 else: 2
+  if (sum.fns[fid].ret_b & input_bit)!=0: return 2
+  return 1
+ 0
+
 /// Resolve formal parameter type for call argument index `pi` (direct, iface, extern, fnptr, closure).
 pkg call_param_ty(sm *Sema, call_eid, pi uint) uint:
  if call_eid==NO || call_eid>=sm.ctx.exprs.len || pi==NO: return NO
@@ -225,14 +283,36 @@ pkg call_param_ty(sm *Sema, call_eid, pi uint) uint:
   if (t.kind in K_FNPTR,K_CLOSURE) && pi<t.b: return sm.tids[t.a+pi]
  NO
 
+pkg call_invoke_n(sm *Sema, sum const *ScfgSum, call_eid uint) uint:
+ fid=resolved_callee_fid(sm,call_eid)
+ if fid==NO && call_eid<sm.ctx.exprs.len && call_eid<sm.einfo.len:
+  ce=call_callee_expr(sm,call_eid)
+  if ce<sm.einfo.len && sm.einfo[ce].rk==RK_IFACE_CALL:
+   fid=boxed_iface_target(sm,call_eid)
+ if fid<sum.invoke_args.len: return sum.invoke_args[fid].len
+ 0
+
+pkg call_invoke_arg(sm *Sema, sum const *ScfgSum, call_eid, i uint) ScfgInvokeArg:
+ fid=resolved_callee_fid(sm,call_eid)
+ if fid==NO && call_eid<sm.ctx.exprs.len && call_eid<sm.einfo.len:
+  ce=call_callee_expr(sm,call_eid)
+  if ce<sm.einfo.len && sm.einfo[ce].rk==RK_IFACE_CALL:
+   fid=boxed_iface_target(sm,call_eid)
+ if fid<sum.invoke_args.len && i<sum.invoke_args[fid].len: return sum.invoke_args[fid][i]
+ ScfgInvokeArg{}
+
 call_summary(sm *Sema, sum const *ScfgSum, call_eid uint) ScfgFnSum:
  if call_eid==NO || call_eid>=sm.ctx.exprs.len: return ScfgFnSum{}
  ex=sm.ctx.exprs[call_eid]
- if ex.kind!=EK_CALL || ex.a>=sm.einfo.len: return ScfgFnSum{}
+ ce_id=call_callee_expr(sm,call_eid)
+ if ex.kind!=EK_CALL || ce_id==NO || ce_id>=sm.einfo.len: return ScfgFnSum{}
  efid=resolved_callee_fid(sm, call_eid)
  if efid!=NO && efid<sum.fns.len: return sum.fns[efid]
- cei=sm.einfo[ex.a]
- if cei.rk==RK_IFACE_CALL: return iface_summary(sm, sum, cei.r1, cei.r2)
+ cei=sm.einfo[ce_id]
+ if cei.rk==RK_IFACE_CALL:
+  known=boxed_iface_target(sm,call_eid)
+  if known<sum.fns.len: return sum.fns[known]
+  return iface_summary(sm, sum, cei.r1, cei.r2)
  if cei.rk==RK_BUILTIN:
   bid=cei.r1
   if bid==BI_FREE: return ScfgFnSum{mut_p=2}
@@ -280,7 +360,7 @@ _is_const_read_only_param(sm *Sema, pt uint) bool:
 
 _open_params(sm *Sema, slots *SlotTable, out *ScfgFnSum, first,n uint, is_iface bool) uses alloc:
  if n>=63: out.mut_p&=~(1<<63)
- flags=SLOT_BORROW | (if out.glob_p!=0: SLOT_GLOBAL else: 0)
+ flags=SLOT_BORROW | SLOT_INVOKE | (if out.glob_p!=0: SLOT_GLOBAL else: 0)
  for i..n:
   ty=if is_iface: sm.fparams[first+i].ty else: sm.tids[first+i]
   readonly=_is_const_read_only_param(sm,ty)
@@ -290,28 +370,29 @@ _open_params(sm *Sema, slots *SlotTable, out *ScfgFnSum, first,n uint, is_iface 
   if !readonly: out.mut_p|=1<<63
   if n>=64: slots.record(&out.wide,i+1,flags | (if readonly: 0 else: SLOT_MUTATE))
 
-_unknown_fnptr_summary(sm *Sema, slots *SlotTable, t Ty, found, captured bool) ScfgFnSum uses alloc:
+_unknown_fnptr_summary(sm *Sema, slots *SlotTable, t Ty, found, captured bool, wide uint) ScfgFnSum uses alloc:
  ovf=t.b>=63
  cl=t.kind==K_CLOSURE
  gm=if cl && sm.globals.len>0: ~0 else: 0
  gp=if cl && found: gm else: ~0
- out=ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gm ret_all=ovf glob_all=ovf && gp!=0}
+ out=ScfgFnSum{ret_b=~0 mut_p=~0 invoke_p=~0 glob_p=gp glob_mut=gm ret_all=ovf glob_all=ovf && gp!=0 wide=wide}
  // Captures or external state may alias even a read-only argument.
  if cl && (captured || (clos_eff(t) & (EFF_MEM | EFF_STATE))!=0): return out
  _open_params(sm,slots,&out,t.a,t.b,false)
  out
 
 _unknown_iface_summary(sm *Sema, slots *SlotTable, idx uint) ScfgFnSum uses alloc:
- if idx>=sm.imethods.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+ if idx>=sm.imethods.len: return scfg_top_sum()
  m=sm.imethods[idx]
  gp=if (m.eff & (EFF_MEM | EFF_STATE))!=0: ~0 else: 0
  ovf=m.par_n>=63
- out=ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gp ret_all=ovf glob_all=ovf && gp!=0}
+ ret_b=if is_view_ty(sm, m.ret): ~0 else: 0
+ out=ScfgFnSum{ret_b=ret_b mut_p=~0 invoke_p=~0 glob_p=gp glob_mut=gp ret_all=ovf glob_all=ovf && gp!=0}
  _open_params(sm,slots,&out,m.par_s,m.par_n,true)
  out
 
 _unknown_extern_summary(sm *Sema, slots *SlotTable, xid uint) ScfgFnSum uses alloc:
- if xid>=sm.externs.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
+ if xid>=sm.externs.len: return scfg_top_sum()
  exf=sm.externs[xid]
  out=ScfgFnSum{glob_mut=~0}
  ret_view=is_view_ty(sm, exf.ret)
@@ -323,6 +404,8 @@ _unknown_extern_summary(sm *Sema, slots *SlotTable, xid uint) ScfgFnSum uses all
   if is_view_ty(sm, pt) || ext_mut:
    if ret_view { out.ret_b|=bit; flags|=SLOT_BORROW }
    out.glob_p|=bit; flags|=SLOT_GLOBAL
+  if pt<sm.tys.len && (sm.tys[pt].kind in K_FNPTR,K_CLOSURE):
+   out.invoke_p|=bit; flags|=SLOT_INVOKE
   if i>=62 && exf.par_n>=64: slots.record(&out.wide,i+1,flags)
  out
 
@@ -331,7 +414,7 @@ pkg init_open_summaries(sm *Sema, sum *ScfgSum) uses alloc:
   out=_unknown_extern_summary(sm,&sum.slots,xid)
   sum.extern_sums.push(out)
  for idx..sm.imethods.len:
-  if sum.iface_has[idx]==0:
+  if sum.iface_has[idx]==0 || sum.open_world:
    out=_unknown_iface_summary(sm,&sum.slots,idx)
    sum.iface_sums[idx]=out
 
@@ -358,7 +441,7 @@ _join_fnptr_stores(sum *ScfgSum, ty, fid, shift, arity uint) bool uses alloc:
 pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, targets const *safety_arena.FnPtrCache) bool uses alloc:
  chg=false
  for i..sum.fnptr_tys.len:
-  ty=sum.fnptr_tys[i]; t=sm.tys[ty]; out=ScfgFnSum{}; found=false; captured=false
+  ty=sum.fnptr_tys[i]; t=sm.tys[ty]; out=ScfgFnSum{wide=sum.fnptr_sums[i].wide}; found=false; captured=false
   cl=t.kind==K_CLOSURE
   shift=if cl: 1 else: 0
   rt=if cl: clos_ret(t) else: t.c
@@ -373,14 +456,27 @@ pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, targets const *safety_arena.FnPtrC
    if !ok_p: continue
    found=true
    if f.cap_n>0: captured=true
+   if cl:
+    for pi..t.b:
+     if slot_facts(sum,sum.fns[fid],pi+shift+1).invoke_p:
+      if pi+1>=63: sum.slots.record(&out.wide,pi+1,SLOT_INVOKE)
+      else: out.invoke_p|=slot_bit(pi+1)
    if !cl:
     sum.slots.merge(&sum.fnptr_sums[i].wide, sum.fns[fid].wide)
     _=merge_fn_sum(&out, sum.fns[fid])
    if sum.store_n[fid]>0 && _join_fnptr_stores(sum, ty, fid, shift, t.b): chg=true
   // A matching thunk contributes stores but does not close an open callback.
   if cl || !found:
-   if sum.fnptr_sums[i].ret_b==~0: continue
-   out=_unknown_fnptr_summary(sm,&sum.slots,t,found,captured)
-   sum.fnptr_sums[i].wide=out.wide
+   invoked=ScfgFnSum{invoke_p=out.invoke_p wide=out.wide}
+   if sum.fnptr_sums[i].ret_b==~0:
+    old_invoke=sum.fnptr_sums[i].invoke_p; old_changes=sum.slots.changes
+    sum.fnptr_sums[i].invoke_p|=invoked.invoke_p
+    sum.slots.merge(&sum.fnptr_sums[i].wide,invoked.wide)
+    if old_invoke!=sum.fnptr_sums[i].invoke_p || old_changes!=sum.slots.changes: chg=true
+    continue
+   out=_unknown_fnptr_summary(sm,&sum.slots,t,found,captured,invoked.wide)
+   out.invoke_p|=invoked.invoke_p
+   sum.slots.merge(&out.wide,invoked.wide)
+   sum.slots.merge(&sum.fnptr_sums[i].wide,out.wide)
   if merge_fn_sum(&sum.fnptr_sums[i], out): chg=true
  chg

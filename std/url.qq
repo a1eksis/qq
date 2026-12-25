@@ -176,11 +176,6 @@ parse_target(s str) (Url,str)!badurl:
  query=if qi<end: target[qi+1..] else: ""
  (Url{=scheme host path query port},target)
 
-_slash_piece(path str,i,end uint) uint:
- if i<end&&path[i]=='/': return 1
- if end-i>=3&&path[i]=='%'&&path[i+1]=='2'&&(path[i+2]=='f'||path[i+2]=='F'): return 3
- 0
-
 _dot_piece(path str,i,end uint) uint:
  if i<end&&path[i]=='.': return 1
  if end-i>=3&&path[i]=='%'&&path[i+1]=='2'&&(path[i+2]=='e'||path[i+2]=='E'): return 3
@@ -195,18 +190,18 @@ _dot_kind(path str,lo,hi uint) uint:
  if w>0&&i+w==hi: return 2
  0
 
-/// Resolves literal and percent-encoded dot segments and slash separators in URL paths.
+/// Resolves literal and percent-encoded dot segments while preserving encoded slashes.
 normalize_path(path str) str.Buf uses alloc:
  n=path.len
  if n==0: return str.buf_from("/")
  // Only a leading dot, a slash followed by a dot or a percent escape can change the result.
  if path[0]!='.'&&str.index_of_byte(path,'%')==none&&!str.contains(path,"/."): return str.buf_from(path)
- i=_slash_piece(path,0,n)
+ i=if path[0]=='/': 1 else: 0
  absolute=i>0
  out=str.buf_with_cap(n)
  while true:
   j=i
-  while j<n&&path[j]!='/'&&!(path[j]=='%'&&_slash_piece(path,j,n)>0): j++
+  while j<n&&path[j]!='/': j++
   dots=if j==i||j-i>6||(path[i]!='.'&&path[i]!='%'): 0 else: _dot_kind(path,i,j)
   if dots==2: out.truncate(str.last_index_of_byte(out.as_str(),'/')??0)
   // Final dot segments still contribute a trailing slash.
@@ -214,7 +209,7 @@ normalize_path(path str) str.Buf uses alloc:
    if absolute||out.len>0: out.push_byte('/')
    if dots==0: out.push(path[i..j])
   if j==n: break
-  i=j+(if path[j]=='/': 1 else: 3)
+  i=j+1
  out
 
 const _HEX = "0123456789ABCDEF"
@@ -437,7 +432,7 @@ test "url adversarial RFC 3986 hardening and path normalization":
  for bad_h in ["http://a%00b/", "http://a%0db/", "http://a%0Db/", "http://a%0ab/", "http://a%0Ab/", "http://a%7fb/", "http://a%7Fb/", "http://a%2fb/", "http://a%2Fb/", "http://a%1fb/"]:
   assert(_bad_url(bad_h))
  u_ok = parse("http://a%41b.example/")?; assert(u_ok.host == "a%41b.example")
- // RFC 3986 §5.2.4 path normalization (blocks .. traversal above root, preserves relative paths, resolves %2e/%2f) (#10)
+ // RFC 3986 §5.2.4 path normalization preserves encoded slash octets and resolves dot segments.
  n1=normalize_path("/a/b/c/./../../g"); n2=normalize_path("/../../etc/passwd"); n3=normalize_path("/a/b/..")
  n4=normalize_path("/a/b/."); n5=normalize_path(""); n6=normalize_path("mid/content=5/../6")
  n7=normalize_path("/a/%2e/b"); n8=normalize_path("/a/.%2E/b"); n9=normalize_path("/a/%2e./b")
@@ -447,8 +442,9 @@ test "url adversarial RFC 3986 hardening and path normalization":
  n17=normalize_path("/a/b%2F%2e%2e%2Fc"); n18=normalize_path("a/b/..")
  assert(n1.as_str()=="/a/g"&&n2.as_str()=="/etc/passwd"&&n3.as_str()=="/a/"&&n4.as_str()=="/a/b/"&&n5.as_str()=="/"&&n6.as_str()=="mid/6")
  assert(n7.as_str()=="/a/b"&&n8.as_str()=="/b"&&n9.as_str()=="/b"&&n10.as_str()=="/b"&&n11.as_str()=="/a/%2e.x/b"&&n12.as_str()=="/a/b")
- assert(n13.as_str()=="secret"&&n14.as_str()=="secret"&&n15.as_str()=="/secret"&&n16.as_str()=="secret")
- assert(n17.as_str()=="/a/c"&&n18.as_str()=="a/")
+ assert(n13.as_str()=="secret"&&n14.as_str()=="secret")
+ assert(n15.as_str()=="/a/%2e%2e%2fsecret"&&n16.as_str()=="a/%2e%2e%2f%2e%2e%2fsecret")
+ assert(n17.as_str()=="/a/b%2F%2e%2e%2Fc"&&n18.as_str()=="a/")
 
 test "RFC 3986 path, query and fragment boundaries":
  for prefix in ["http://h/123456","http://h/?","http://h/#"]:

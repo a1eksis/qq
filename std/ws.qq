@@ -204,6 +204,8 @@ decode_frame(data const []byte, max_len uint = 16_777_216, role byte = ROLE_ANY)
  masked = (b1 & 0x80) != 0
  if (role == ROLE_SERVER && !masked) || (role == ROLE_CLIENT && masked): fail badmask
  len7 = (b1 & 0x7f) as uint
+ // These control lengths are invalid even before the mask or extended length arrives.
+ if is_ctrl && (len7 > 125 || (opcode == OP_CLOSE && len7 == 1)): fail badctrl
  pos uint = 2
  plen = len7
  if len7 == 126:
@@ -216,7 +218,6 @@ decode_frame(data const []byte, max_len uint = 16_777_216, role byte = ROLE_ANY)
   plen = bytes.read_u64_be(data, pos)
   pos += 8
   if (plen >> 63) != 0 || plen < 65536: fail badlen
- if is_ctrl && plen > 125: fail badctrl
  if plen > max_len: fail toolarge
  m0 byte = 0; m1 byte = 0; m2 byte = 0; m3 byte = 0
  if masked:
@@ -377,9 +378,12 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  for cop in [8, 9, 10]:
   fc0 byte[2] = [cop as byte, 0]
   assert(_ws_err(fc0[..]) == 6)
- // Control frame payload > 125.
- big_ping byte[130]; big_ping[0] = 0x89; big_ping[1] = 126; big_ping[2] = 0; big_ping[3] = 126
- assert(_ws_err(big_ping[..]) == 6)
+  fc0[0] |= 0x80
+  fc0[1] = 125
+  assert(_ws_err(fc0[..]) == 1)
+  for n in [126, 127, 254, 255]:
+   fc0[1] = n as byte
+   assert(_ws_err(fc0[..]) == 6)
  // Non-minimal 16-bit (<126) & 64-bit (<65536) encodings + MSB set on 64-bit length.
  nm16 byte[4] = [0x82, 126, 0, 125]
  nm64 byte[10] = [0x82, 127, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
@@ -393,7 +397,7 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  cbad byte[6] = [0x88, 0x04, 0x03, 0xed, 0x41, 0x42]
  cbadu byte[6] = [0x88, 0x04, 0x03, 0xe8, 0xff, 0xfe]
  bad_text byte[4] = [0x81, 0x02, 0xc3, 0x28]
- assert(_ws_err(c1b[..]) == 6 && _ws_err(cbad[..]) == 6 && _ws_err(cbadu[..]) == 6 && _ws_err(bad_text[..]) == 8)
+ assert(_ws_err(c1b[..2]) == 6 && _ws_err(c1b[..]) == 6 && _ws_err(cbad[..]) == 6 && _ws_err(cbadu[..]) == 6 && _ws_err(bad_text[..]) == 8)
  inj = str.buf_new(); client_handshake_req("a.com\r\nX: 1", "/ws", key, &inj); assert(inj.len == 0)
  bad_req = str.buf_new(); client_handshake_req("server.example.com", "/chat", "short", &bad_req); assert(bad_req.len == 0)
  u_r = str.repeat("é", 70); ub = str.buf_new(); build_close(1000, u_r.as_str(), false, z, &ub)

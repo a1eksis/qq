@@ -44,6 +44,8 @@ struct Vm:
  frames Vec<Frame>
  trap_bt Frame[64]
  trap_bt_n uint
+ // The backing vector owns fixed storage. Only [stack_low, hp) is initialized on the host.
+ stack_low uint
  stdout, stderr Buf
 
 is_scalar(sm *Sema, ty uint) bool: ty <= T_F64 || bk_util.is_scalar(sm, ty)
@@ -178,16 +180,17 @@ sp_alloc(vm *Vm, sz, al uint) uint uses alloc mem:
  if s > vm.sp || vm.sp - s < vm.stack_lim { trap(vm, TRAP_STACK); return vm.stack_lim }
  ns = (vm.sp - s) & (0 - a)
  if ns < vm.stack_lim { trap(vm, TRAP_STACK); return vm.stack_lim }
+ if ns < vm.stack_low:
+  memzero(vm.mem.ptr + (ns - MEM_BASE), vm.stack_low - ns)
+  vm.stack_low = ns
  osp = vm.sp; vm.sp = ns; interp_mem.clear_stack_init(vm, ns, osp); ns
 
-vm_bump(vm *Vm, sz, al uint) uint uses alloc:
+vm_bump(vm *Vm, sz, al uint) uint uses alloc mem:
  a = if al < 1: 1 else: al
  if a - 1 > MEM_END || vm.hp > MEM_END - (a - 1) { trap(vm, TRAP_OOM); return 0 }
  base = pool.align_u(vm.hp, a)
  if sz > MEM_END - base { trap(vm, TRAP_OOM); return 0 }
- vm.hp = base + sz
- vm.mem.grow_zeros(vm.hp - MEM_BASE)
- vm.init_bm.grow_zeros(((vm.hp - MEM_BASE) + 7) >> 3)
+ interp_mem.grow_storage(vm, base + sz)
  base
 
 intern_ro(vm *Vm, s str) uint uses alloc mem:
@@ -203,20 +206,26 @@ intern_ro(vm *Vm, s str) uint uses alloc mem:
  memcpy(dp, s.ptr, s.len); dp[s.len] = 0; interp_mem.mark_init(vm, p, need, true)
  vm.ro_map.set(s, p); if vm.borrows != 0 { vm.last_prov = interp_borrows.ro_intern(vm, p, need) }; p
 
+// Only indirect calls and worker entry points need the set of address-taken functions.
+pkg Vm.index_fn_values() uses alloc:
+ addr_taken.grow_zeros(sm.fns.len)
+ for i..sm.einfo.len:
+  ei = &sm.einfo[i]
+  if (ei.rk in RK_FNVAL,RK_CLOSURE) && ei.r1 < addr_taken.len: addr_taken[ei.r1] = 1
+
 vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
  // Reserve stable storage once. Only initialize memory up to the guest's high-water mark.
  vm = Vm{
-  sm=sm mem=vec.with_cap<byte>(MEM_SIZE) sp=STACK_TOP fp=STACK_TOP stack_lim=STACK_LIM stack_top=STACK_TOP hp=GLOB_BASE heap_start=MEM_END ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE call_depth=0 last_ci=NO quar_head=0
+  sm=sm mem=vec.with_cap<byte>(MEM_SIZE) stack_low=STACK_TOP sp=STACK_TOP fp=STACK_TOP stack_lim=STACK_LIM stack_top=STACK_TOP hp=GLOB_BASE heap_start=MEM_END ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE call_depth=0 last_ci=NO quar_head=0
   tid=0 sched_seed=0 mt=0 allow_os=allow_os used_mt=false
   steps=0 max_steps=STEP_LIMIT flow=FL_NONE code=0 err_tag=0 ret_val=0 cur_fn=NO lay_s=0 self_slot=0 ret_skip_lid=NO
   glob_off=vec.with_cap<uint>(sm.globals.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len) argv_p=vec.with_cap<uint>(argv.len) argv_n=vec.with_cap<uint>(argv.len) quar=vec.new<uint>()
   chunks=vec.new<Chunk>() heap_live=vec.new<byte>() init_bm=vec.new<byte>() sock_nb=vec.new<byte>() syncs=vec.new<interp_dpor.SyncObj>()
   ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
   fn_lay_s=vec.filled<uint>(sm.fns.len, NO) fn_lay_sz=vec.zeros<uint>(sm.fns.len)
-  lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.zeros<byte>(sm.fns.len) fn_tco_ok=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>() frames=vec.with_cap<Frame>(16)
+  lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() fn_tco_ok=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>() frames=vec.with_cap<Frame>(16)
   stdout=str.buf_new() stderr=str.buf_new()
  }
- for ei..sm.einfo.len { if (sm.einfo[ei].rk == RK_FNVAL || sm.einfo[ei].rk == RK_CLOSURE) && sm.einfo[ei].r1 < vm.addr_taken.len { vm.addr_taken[sm.einfo[ei].r1] = 1 } }
  goff = 0; lim = MEM_END - GLOB_BASE
  for gi..sm.globals.len:
   gt = sm.globals[gi].ty; al = sm.ty_align(gt); a = if al < 1: 1 else: al; sz = sm.ty_size(gt)
@@ -225,7 +234,7 @@ vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
   if sz > lim - goff { trap(&vm, TRAP_OOM); return vm }
   goff += sz
  if goff > lim - 15 { trap(&vm, TRAP_OOM); return vm }
- vm.hp = pool.align_u(GLOB_BASE + goff, 16); vm.ro_start = vm.hp
+ vm.ro_start = pool.align_u(GLOB_BASE + goff, 16); interp_mem.grow_storage(&vm, vm.ro_start)
  for ci..sm.const_arrs.len:
   ca = sm.const_arrs[ci]
   gp = vm_bump(&vm, if ca.byte_n == 0: 1 else: ca.byte_n, ca.align)
@@ -244,9 +253,7 @@ vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
  pad = if rem > RO_PAD + 65536: RO_PAD elif rem > 32: rem >> 2 else: 0
  re = pool.align_u(vm.ro_hp + pad, 16)
  vm.ro_end = if re <= MEM_END: re else: vm.ro_hp
- vm.hp = vm.ro_end; vm.heap_start = vm.ro_end
- vm.mem.grow_zeros(vm.hp - MEM_BASE)
- vm.init_bm.grow_zeros(((vm.hp - MEM_BASE) + 7) >> 3)
+ interp_mem.grow_storage(&vm, vm.ro_end); vm.heap_start = vm.ro_end
  if vm.flow == FL_NONE: interp_mem.mark_init(&vm, GLOB_BASE, vm.ro_hp - GLOB_BASE, true)
  vm
 

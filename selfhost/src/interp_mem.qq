@@ -2,6 +2,15 @@
 
 import ast.*; import interp_rt.*; import tys.*; import std/bytes
 
+// Grow upward from the end of the main stack. Padding must be safe to copy
+// even when the guest's initialization bitmap forbids reading its value.
+pkg grow_storage(vm *Vm, end uint) uses alloc mem:
+ if end == vm.hp: return
+ assert(vm.hp < end && end <= MEM_END)
+ memzero(vm.mem.ptr + (vm.hp - MEM_BASE), end - vm.hp)
+ vm.hp = end
+ vm.init_bm.grow_zeros(((end - MEM_BASE) + 7) >> 3)
+
 _find_chunk_le(vm *Vm, addr uint) uint:
  n = vm.chunks.len
  if n == 0 || addr < vm.chunks[0].off: return NO
@@ -254,6 +263,13 @@ _poison(vm *Vm, addr, n uint, p *byte) uses alloc mem:
  _fill_poison(p, n)
  if vm.borrows != 0: interp_borrows.shadow_clear(vm, addr, n)
 
+_read_tag(vm *Vm, addr, size uint) uint uses mem:
+ check_init(vm, addr, size)
+ if vm.flow != FL_NONE: return 0
+ data = vm.mem.ptr[vm.stack_low - MEM_BASE..vm.hp - MEM_BASE]
+ o = addr - vm.stack_low
+ if size == 1: data[o] as uint elif size == 2: bytes.read_u16_le(data, o) else: bytes.read_u32_le(data, o)
+
 _walk_init(vm *Vm, base, root uint, checking bool) uses alloc mem:
  sm = vm.sm
  if root >= sm.tys.len || vm.flow != FL_NONE: return
@@ -294,16 +310,13 @@ _walk_init(vm *Vm, base, root uint, checking bool) uses alloc mem:
   elif t.kind == K_OPT:
    if !checking: continue
    tag = addr + sm.ty_size(t.a)
-   check_init(vm, tag, 1)
-   if vm.flow == FL_NONE && vm.mem[tag - MEM_BASE] != 0: vm.init_work.push(InitPart{=addr ty=t.a})
+   if _read_tag(vm, tag, 1) != 0: vm.init_work.push(InitPart{=addr ty=t.a})
   elif t.kind == K_ENUM && sm.enums[t.a].is_tagged:
    // Zero initialization selects the first variant. On a read the tag can be unaligned.
    en = sm.enums[t.a]; tag = 0; tsz = en.tag_size()
    if checking:
-    check_init(vm, addr, tsz)
+    tag = _read_tag(vm, addr, tsz)
     if vm.flow != FL_NONE: break
-    o = addr - MEM_BASE
-    tag = if tsz == 1: vm.mem[o] as uint elif tsz == 2: bytes.read_u16_le(vm.mem[..], o) else: bytes.read_u32_le(vm.mem[..], o)
    if tag >= en.v_n: continue
    v = sm.evars[en.v_s + tag]
    for i..v.f_n:

@@ -25,6 +25,14 @@ width(a ?byte,b uint) bool: b==a
 sign(a ?int,b uint) bool: a==b
 depth(a ? ?uint,b uint) bool: a==b
 """),
+    Case("operands_repair_hints", "arith", "check", "err:E116", """import std/str
+join(a str.Buf,b str) uses alloc: _=a+b
+order(x ?uint) bool: x<1
+add(x ?uint) uint: x+1
+logical(x ?bool) bool: x&&true
+absent(x ?uint) bool: x<none
+""", min_count=5, must_contain=('f"{a}{b}"', "str.Buf", "(opt ?? fallback)", "== none"),
+         must_not_contain_re="require (numeric|scalar) operands", selfhost_strict=True),
     _reject("records", "cannot compare aggregates", 3, """struct S: x,y uint
 mixed() bool: S{1,2}==1
 chain(a,b,c S) bool: a<b<c

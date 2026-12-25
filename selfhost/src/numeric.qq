@@ -281,29 +281,32 @@ _float_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
   err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"both operands must be floating point")
 
 // Only binary equality and membership lower byte views to content comparisons.
-_cmp_pair(fc *FnCtx,a,b uint,e Expr,equality bool,direct bool=false) uses alloc mem io:
- if !fc.report || a==T_ERR || b==T_ERR: return
+// Return true to report an unsupported byte chain once at its first operand.
+_cmp_pair(fc *FnCtx,a,b uint,e Expr,equality bool,direct bool=false) bool uses alloc mem io:
+ if !fc.report || a==T_ERR || b==T_ERR: return false
  sm=fc.sm
  // Integer signs are checked on each adjacent pair. Aggregate addresses are never values to compare.
- if sm.is_int(a) && sm.is_int(b): return
+ if sm.is_int(a) && sm.is_int(b): return false
  both_ptr = sm.is_ptr(a) && sm.is_ptr(b)
  ab = !both_ptr && view_coerce.is_str_buf_ty(sm,a); bb = !both_ptr && view_coerce.is_str_buf_ty(sm,b)
  av=sm.is_slice_like(a) || ab; bv=sm.is_slice_like(b) || bb
  msg =
   if !av && !bv:
-   if sm.is_float(a) || sm.is_float(b): return _float_pair(fc,a,b,e)
+   if sm.is_float(a) || sm.is_float(b) { _float_pair(fc,a,b,e); return false }
    if !bk_util.is_scalar(sm,a) || !bk_util.is_scalar(sm,b):
-    if direct && equality && a==b && agg_eq.supports(sm,a): return
+    if direct && equality && a==b && agg_eq.supports(sm,a): return false
     "cannot compare aggregates, compare fields or elements or match variants"
    elif a==T_VOID || b==T_VOID || !(sm.can_widen(a,b) || sm.can_widen(b,a)):
     "comparison requires compatible scalar values"
-   else: return
+   else: return false
   elif (!ab && av && !sm.is_str_like(a)) || (!bb && bv && !sm.is_str_like(b)):
    "cannot compare non-byte slices, compare lengths and elements explicitly"
   elif !av || !bv: "byte comparison requires 'str', 'bytes', '[]byte' or 'str.Buf' on both sides"
-  elif !equality: "byte views support binary '==', '!=' and 'in', use '&&' for separate comparisons"
-  else: return
+  elif !equality && !direct: return true
+  elif !equality: "to order byte views, compare 'str.cmp(a, b)' with 0"
+  else: return false
  err_code(sm.ctx,"E116",e.file,e.line,e.col,msg)
+ false
 
 // Payload comparisons are lowered to typed helpers. The remaining tests compare with none.
 opt_arg(sm *Sema,a,b uint) uint: if sm.ctx.exprs[a].kind==EK_NONE: b else: a
@@ -359,6 +362,7 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
  // An untyped head in 0..=INT64_MAX works with signed and unsigned list items.
  both=member && (keep || best<=NEG) && fc.sm.is_int(t) && _dual_sign(fc.sm,e.a)
  prev=NO
+ byte_chain=false
  for i..n:
   id=if !member: ctx.ids[e.a+i] elif i==0: e.a else: ctx.ids[e.b+i-1]
   v=
@@ -376,10 +380,13 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
   if !both: safety_util.check_mixed_cmp(fc.sm,left,v,x.file,x.line,x.col,true)
   if id==skip: continue
   optional=optional || fc.sm.is_opt(v)
-  if !optional: _cmp_pair(fc,t,v,x,member)
- if fc.report && optional:
+  if !optional && _cmp_pair(fc,t,v,x,member): byte_chain=true
+ if fc.report && (optional || byte_chain):
   x=ctx.exprs[if member: e.a else: ctx.ids[e.a]]
-  err_code(ctx,"E116",x.file,x.line,x.col,"use separate '==' or '!=' comparisons for optionals")
+  msg =
+   if optional: "use separate '==' or '!=' comparisons for optionals"
+   else: "split chained byte comparisons with '&&'. Use 'str.cmp(a, b)' for ordering"
+  err_code(ctx,"E116",x.file,x.line,x.col,msg)
  T_BOOL
 
 _valid_operand(sm *Sema, ty uint, logical bool) bool:
@@ -390,11 +397,16 @@ _valid_operand(sm *Sema, ty uint, logical bool) bool:
  if k == K_ENUM && !logical: return false
  bk_util.is_scalar(sm, ty)
 
-pkg invalid_operands(fc *FnCtx, before, fi, ln, col, a uint, b uint=NO, logical bool=false) bool uses io alloc mem:
+pkg invalid_operands(fc *FnCtx, before, fi, ln, col, a uint, b uint=NO, logical bool=false, add bool=false) bool uses io alloc mem:
  if !fc.report || fc.sm.ctx.errs != before: return false
  if a == T_ERR || b == T_ERR: return false
  if _valid_operand(fc.sm, a, logical) && _valid_operand(fc.sm, b, logical): return false
- msg = if logical: "logical operators require scalar operands" else: "arithmetic and bitwise operators require numeric operands"
+ msg =
+  if (a!=NO && fc.sm.is_opt(a)) || (b!=NO && fc.sm.is_opt(b)): agg_eq.UNWRAP_OPTIONAL
+  elif add && view_coerce.is_byte_cmp_ty(fc.sm, a) && view_coerce.is_byte_cmp_ty(fc.sm, b):
+   "'+' can't join byte views. Use 'f\"{a}{b}\"' for a str.Buf (uses alloc)"
+  elif logical: "logical operators require scalar operands"
+  else: "arithmetic and bitwise operators require numeric operands"
  err_code(fc.sm.ctx, "E116", fi, ln, col, msg)
  true
 
@@ -445,7 +457,7 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
    elif op in BO_ADD,BO_SUB: msg="pointer offset requires an integer"
    err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
   return T_ERR
- if ic: _cmp_pair(fc,lt,rt,ex,op==BO_EQ||op==BO_NE,true)
+ if ic: _=_cmp_pair(fc,lt,rt,ex,op==BO_EQ||op==BO_NE,true)
  else: _float_pair(fc,lt,rt,ex)
  if fc.report && ((BO_OR<=op<=BO_SHR)||op==BO_REM) && (fc.sm.is_float(lt)||fc.sm.is_float(rt)):
   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"invalid binary operator on float")
@@ -453,7 +465,7 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  if shift:
   if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt): return T_ERR
   return integer_rhs(fc.sm,lt,rt,ex.file,ex.line,ex.col,fc.report && fc.sm.ctx.errs==before)
- if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt, rt): return T_ERR
+ if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt, rt, add=op==BO_ADD): return T_ERR
  if fc.sm.can_widen(lt,rt): rt else: lt
 
 _operand(sm *Sema,id uint,v consts.CVal,ty uint,rep bool) ?uint uses alloc mem io:

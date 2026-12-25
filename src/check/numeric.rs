@@ -6,6 +6,8 @@ use super::consts::{EvalRes, ExactInt, MODE_CMP};
 use super::fx::*;
 use super::*;
 
+const UNWRAP_OPTIONAL: &str = "unwrap the optional with 'if x = opt:' or use '(opt ?? fallback)'";
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Rank { Positive, Negative, IntExpr, Float, Fixed }
 
@@ -190,6 +192,7 @@ impl Checker<'_> {
         let both = member && (keep.is_some() || rank <= Rank::Negative) && self.types.is_int(ty)
             && self.comparison_int(arena, ctx, head).is_some_and(|n| !n.neg && n.fits(64, true));
         let mut previous = None;
+        let mut byte_chain = false;
         for id in ids {
             let vt = if id == skip { ty } else if id == best { peer }
                 else if both && self.rank(arena, ctx, id) <= Rank::Negative { self.check_expr(arena, ctx, id, None) }
@@ -204,37 +207,41 @@ impl Checker<'_> {
                 if let Some(p) = previous { self.check_cmp_signs(ctx, p, vt, span); }
                 previous = Some(vt);
             } else if !both { self.check_cmp_signs(ctx, ty, vt, span); }
-            if id == skip { continue; }
-            if !optional { self.check_cmp_pair(ctx, ty, vt, span, member, None); }
+            if id != skip && !optional { byte_chain |= self.check_cmp_pair(ctx, ty, vt, span, member, false); }
         }
-        if ctx.report && optional {
-            self.diags.error("E116", arena.get_expr(head).1, "use separate '==' or '!=' comparisons for optionals");
+        if ctx.report && (optional || byte_chain) {
+            let msg = if optional { "use separate '==' or '!=' comparisons for optionals" }
+                else { "split chained byte comparisons with '&&'. Use 'str.cmp(a, b)' for ordering" };
+            self.diags.error("E116", arena.get_expr(head).1, msg);
         }
         self.types.bool_
     }
 
     // Only binary equality and membership lower byte views to content comparisons.
-    fn check_cmp_pair(&mut self, ctx: &FnCtx, a: TyId, b: TyId, span: Span, equality: bool, pair: Option<(&Arena, ExprId, ExprId)>) {
-        if !ctx.report || a == self.types.error || b == self.types.error { return; }
+    // Return true to report an unsupported byte chain once at its first operand.
+    fn check_cmp_pair(&mut self, ctx: &FnCtx, a: TyId, b: TyId, span: Span, equality: bool, direct: bool) -> bool {
+        if !ctx.report || a == self.types.error || b == self.types.error { return false; }
         let both_ptr = matches!(self.types.get(a), Ty::Ptr { .. }) && matches!(self.types.get(b), Ty::Ptr { .. });
         let (ab, bb) = if both_ptr { (false, false) } else { (self.is_str_buf_ty(a), self.is_str_buf_ty(b)) };
         let (av, bv) = (self.types.is_slice_like(a) || ab, self.types.is_slice_like(b) || bb);
         let msg = if !av && !bv {
             // Integer signs are checked on each adjacent pair. Aggregate addresses are never values to compare.
-            if self.types.is_int(a) && self.types.is_int(b) { return; }
-            if self.types.is_float(a) || self.types.is_float(b) { return self.check_float_pair(ctx, a, b, span); }
+            if self.types.is_int(a) && self.types.is_int(b) { return false; }
+            if self.types.is_float(a) || self.types.is_float(b) { self.check_float_pair(ctx, a, b, span); return false; }
             if !self.types.is_scalar(a) || !self.types.is_scalar(b) {
-                if equality && pair.is_some() && a == b && self.supports_agg_eq(a) { return; }
+                if equality && direct && a == b && self.supports_agg_eq(a) { return false; }
                 "cannot compare aggregates, compare fields or elements or match variants"
             } else if a == self.types.void || b == self.types.void || !(self.types.can_widen(a, b) || self.types.can_widen(b, a)) {
                 "comparison requires compatible scalar values"
-            } else { return }
+            } else { return false }
         } else if (!ab && av && self.types.elem_ty(a) != Some(self.types.u8_)) || (!bb && bv && self.types.elem_ty(b) != Some(self.types.u8_)) {
             "cannot compare non-byte slices, compare lengths and elements explicitly"
         } else if !av || !bv { "byte comparison requires 'str', 'bytes', '[]byte' or 'str.Buf' on both sides" }
-        else if !equality { "byte views support binary '==', '!=' and 'in', use '&&' for separate comparisons" }
-        else { return };
+        else if !equality && !direct { return true; }
+        else if !equality { "to order byte views, compare 'str.cmp(a, b)' with 0" }
+        else { return false };
         self.diags.error("E116", span, msg);
+        false
     }
 
     // Shifts and pointer offsets keep the left type regardless of the count's width.
@@ -261,6 +268,10 @@ impl Checker<'_> {
 
     // Let more specific operand, pointer, float or mutation errors win.
     pub(super) fn check_operands(&mut self, ctx: &FnCtx, operands: &[TyId], span: Span, before: usize, logical: bool) -> bool {
+        self.check_operand_types(ctx, operands, span, before, logical, false)
+    }
+
+    fn check_operand_types(&mut self, ctx: &FnCtx, operands: &[TyId], span: Span, before: usize, logical: bool, add: bool) -> bool {
         if !ctx.report || self.diags.items.len() != before || operands.contains(&self.types.error) { return true; }
         let valid = |&t: &TyId| match self.types.get(t) {
             Ty::Void => false,
@@ -269,7 +280,10 @@ impl Checker<'_> {
             _ => self.types.is_scalar(t),
         };
         if operands.iter().all(valid) { return true; }
-        let msg = if logical { "logical operators require scalar operands" }
+        let msg = if operands.iter().any(|&ty| self.types.is_opt(ty)) { UNWRAP_OPTIONAL }
+            else if add && operands.iter().all(|&ty| self.is_byte_cmp_ty(ty)) {
+                "'+' can't join byte views. Use 'f\"{a}{b}\"' for a str.Buf (uses alloc)"
+            } else if logical { "logical operators require scalar operands" }
             else { "arithmetic and bitwise operators require numeric operands" };
         self.diags.error("E116", span, msg);
         false
@@ -310,7 +324,8 @@ impl Checker<'_> {
                 let compatible = if literal { lt == rt } else { self.supports_opt_eq(lt, rt) };
                 if equality && compatible { return self.types.bool_; }
                 let msg = if literal && lt != rt { "'none' requires an optional operand" }
-                    else if !equality { "optionals support only '==' and '!='" }
+                    else if literal { "test presence with '== none' or '!= none'" }
+                    else if !equality { UNWRAP_OPTIONAL }
                     else { "optional equality requires the same comparable type or its exact payload, use '== none' or '!= none' for presence" };
                 self.diags.error("E116", span, msg);
             }
@@ -335,7 +350,7 @@ impl Checker<'_> {
             }
             return self.types.error;
         }
-        if is_cmp { self.check_cmp_pair(ctx, lt, rt, span, matches!(op, BinOp::Eq | BinOp::Ne), Some((arena, lhs, rhs))); }
+        if is_cmp { self.check_cmp_pair(ctx, lt, rt, span, matches!(op, BinOp::Eq | BinOp::Ne), true); }
         else { self.check_float_pair(ctx, lt, rt, span); }
         if ctx.report && matches!(op, BinOp::Rem | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr)
             && (self.types.is_float(lt) || self.types.is_float(rt)) {
@@ -349,7 +364,7 @@ impl Checker<'_> {
             self.integer_rhs(lt, rt, span, ctx.report && self.diags.items.len() == before, "shift count")
         } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && lt == self.types.bool_ && rt == self.types.bool_ {
             self.types.bool_
-        } else if !self.check_operands(ctx, &[lt, rt], span, before, false) { self.types.error }
+        } else if !self.check_operand_types(ctx, &[lt, rt], span, before, false, op == BinOp::Add) { self.types.error }
         else if self.types.can_widen(lt, rt) { rt } else { lt }
     }
 

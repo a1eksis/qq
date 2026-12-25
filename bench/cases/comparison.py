@@ -50,9 +50,12 @@ e(s str) bool: s=="x"==1
     _reject("slices", """compare(a []uint,b const []uint) bool: a==b
 member(a []uint,b []uint) bool: a in b
 """, 2, "compare lengths and elements"),
-    _reject("ordering", """less(s str) bool: s<"z"
-chain(s str) bool: "a"==s=="a"
-""", 2, "binary '=='"),
+    Case("compare_ordering", "arith", "check", "err:E116", """less(s str) bool: s<"z"
+after(a bytes,b const []byte) bool: a>=b
+""", min_count=2, must_contain=("str.cmp(a, b)",), must_not_contain_re="&&", selfhost_strict=True),
+    Case("compare_byte_chain", "arith", "check", "err:E116", """chain(s str) bool: "a"==s=="a"
+""", must_contain=("split chained byte comparisons with '&&'",),
+         must_not_contain_re=r"(?s)error\[E116\].*error\[E116\]", selfhost_strict=True),
     Case("compare_membership", "arith", "run", "pass", """const ONE=1
 const NEG=-1
 ok(i int,u uint,b byte) bool:

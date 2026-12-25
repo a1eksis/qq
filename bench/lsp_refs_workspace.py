@@ -53,6 +53,30 @@ def check_references(qq, cache):
         assert [ref["uri"] for ref in references(client, h)] == [(root / "closed.qq").as_uri()]
 
 
+def check_prefix_budget_matrix(qq, cache):
+    pairs = (
+        ("lookup", "lookup_count"),
+        ("fetch", "fetch_all"),
+        ("entry", "entries"),
+        ("value", "value_count"),
+        ("measure", "measurement"),
+        ("query", "query_name"),
+    )
+    for name, longer in pairs:
+        helper = f"{name}() uint: 2\n"
+        caller = f"import helper\nf() uint: helper.{name}()\n"
+        files = {"helper.qq": helper, "closed.qq": caller}
+        with _rename_workspace(qq, cache, files) as (root, client):
+            uri = (root / "helper.qq").as_uri()
+            closed = (root / "closed.qq").as_uri()
+            assert not client.edit("Open", helper, 1, uri)
+            for n in range(9):
+                (root / f"other{n}.qq").write_text(f"{longer}() uint: 1\n//" + "x" * 950_000)
+            start = caller.splitlines()[1].index(name)
+            refs = references(client, uri, 0, 0)
+            assert refs == [{"uri": closed, "range": span(1, start, start + len(name))}], (name, refs)
+
+
 def check_rename(qq, cache):
     helper = "lookup(qty uint) uint: qty+1\n"
     caller = "import helper\nf() uint: helper.lookup(qty=2)\n"
@@ -206,6 +230,55 @@ def check_uninstantiated_generic_refs(qq, cache):
         assert plan.get("error", {}).get("code") == -32803, plan
 
 
+def check_uninstantiated_generic_receiver_field(qq, cache):
+    # Generic receiver fields lack checked bindings before instantiation.
+    lib = "const Count uint=1\n"
+    mid = "import lib.*\nstruct Box<T>: Count uint,item T\nBox<T>.read() uint: Count\n"
+    with _rename_workspace(qq, cache, {"lib.qq": lib, "mid.qq": mid}) as (root, client):
+        lib_uri = (root / "lib.qq").as_uri()
+        mid_uri = (root / "mid.qq").as_uri()
+        assert not client.edit("Open", lib, 1, lib_uri)
+        assert not client.edit("Open", mid, 1, mid_uri)
+        assert references(client, lib_uri, 0, lib.index("Count")) == [], "receiver field must not reference the imported constant"
+        field_col = mid.splitlines()[1].index("Count")
+        method_line = mid.splitlines()[2]
+        assert references(client, mid_uri, 1, field_col) == [
+            {"uri": mid_uri, "range": span(2, method_line.index("Count"), method_line.index("Count") + 5)}
+        ]
+        plan = _rename(client, lib, "Count", "Total", uri=lib_uri)
+        assert not plan.get("error"), plan
+        changed = _apply_rename_plan(plan, {lib_uri: lib, mid_uri: mid}, {lib_uri: 1, mid_uri: 1})
+        assert changed[lib_uri] == "const Total uint=1\n"
+        assert changed[mid_uri] == mid
+
+
+def check_generic_reference_matrix(qq, cache):
+    helper = "helper() uint: 1\n"
+    files = {"lib.qq": helper}
+    for i in range(60):
+        files[f"mod{i:02}.qq"] = f"import lib\nwrap{i}<T>(x T) uint:\n _=lib.helper()\n"
+    with _rename_workspace(qq, cache, files) as (root, client):
+        lib = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", helper, 1, lib)
+        expected = []
+        sources = {lib: helper}
+        versions = {lib: 1}
+        for i in range(60):
+            name = f"mod{i:02}.qq"
+            uri = (root / name).as_uri()
+            source = files[name]
+            start = source.splitlines()[2].index("helper")
+            expected.append({"uri": uri, "range": span(2, start, start + 6)})
+            sources[uri] = source
+            versions[uri] = None
+        refs = references(client, lib, 0, 1)
+        assert refs == expected, (len(refs), refs[:4])
+        plan = _rename(client, helper, "helper() uint", "assist", uri=lib)
+        changed = _apply_rename_plan(plan, sources, versions)
+        assert changed[lib] == "assist() uint: 1\n"
+        assert all("lib.assist()" in changed[item["uri"]] for item in expected)
+
+
 def check_generic_pattern_collision(qq, cache):
     # A later caller can supply the enum. Its variant takes priority over the constant.
     for tag in ("OLD", "FRESH"):
@@ -235,6 +308,73 @@ def check_uninstantiated_generic_const_pattern(qq, cache):
         assert refs == [{"uri": mid, "range": span(1, start, start + 5)}], refs
 
 
+def check_generic_scope(qq, cache):
+    # The method and free function have separate type-parameter bindings.
+    lib = ("struct T: p,q uint\nstruct Box<T>: item T\nBox<T>.z() uint: T.size\n"
+           "t() Box<uint>: Box<uint>{1}\nwidth<T>(x T) uint: T.align\n")
+    files = {"lib.qq": lib, "app.qq": "import lib\nmain() uint: lib.t().z()+lib.width(1)\n"}
+    with _rename_workspace(qq, cache, files) as (root, client):
+        uri = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", lib, 7, uri)
+        refs = references(client, uri, 0, 7)
+        assert refs == [], refs
+        refs = references(client, uri, 2, 4)
+        assert refs == [{"uri": uri, "range": span(2, 17, 18)}], refs
+        assert client.definition(2, 17, uri) == {"uri": uri, "range": span(2, 4, 5)}
+        assert references(client, uri, 4, 6) == [
+            {"uri": uri, "range": span(4, pos, pos + 1)} for pos in (11, 20)
+        ]
+        plan = _rename(client, lib, "T>.z", "Element", uri=uri)
+        changed = _apply_rename_plan(plan, {uri: lib}, {uri: 7})
+        assert changed[uri] == lib.replace("Box<T>.z() uint: T.size", "Box<Element>.z() uint: Element.size")
+
+    lib = "const T byte=7\nconst Element uint=7\na<T>(x T) uint: T.size\nb<T>(x T) uint: T.align\n"
+    files = {"lib.qq": lib, "app.qq": "import lib\nmain() uint: lib.a(1)+lib.b(1)\n"}
+    with _rename_workspace(qq, cache, files) as (root, client):
+        uri = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", lib, 1, uri)
+        assert references(client, uri, 2, 2) == [{"uri": uri, "range": span(2, 7, 8)}]
+        plan = _rename(client, lib, "T>", "X", uri=uri)
+        changed = _apply_rename_plan(plan, {uri: lib}, {uri: 1})
+        assert changed[uri] == lib.replace("a<T>(x T)", "a<X>(x X)")
+
+    lib = "const Element uint=7\nstruct Box<T>: T byte,item T\nBox<T>.z() uint: T.size\nt() Box<uint>: Box<uint>{7,1}\n"
+    files = {"lib.qq": lib, "app.qq": "import lib\nmain() uint: lib.t().z()\n"}
+    with _rename_workspace(qq, cache, files) as (root, client):
+        uri = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", lib, 1, uri)
+        plan = _rename(client, lib, "T>.z", "Element", uri=uri)
+        assert plan.get("error", {}).get("code") == -32803, plan
+
+    lib = "left<T>(x T) uint: T.size\nright<T>(x T) uint: T.align\n"
+    files = {"lib.qq": lib, "app.qq": "import lib\nmain() uint: lib.left(1)+lib.right(1)\n"}
+    with _rename_workspace(qq, cache, files) as (root, client):
+        uri = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", lib, 1, uri)
+        assert references(client, uri, 0, 5) == [
+            {"uri": uri, "range": span(0, 10, 11)},
+            {"uri": uri, "range": span(0, 19, 20)},
+        ]
+        assert references(client, uri, 1, 6) == [
+            {"uri": uri, "range": span(1, 11, 12)},
+            {"uri": uri, "range": span(1, 20, 21)},
+        ]
+
+
+def check_enum_qualifiers(qq, cache):
+    lib = "enum Tag: One, Two\n"
+    mid = ("import lib.*\nstruct S: One uint\nstruct A: Tag S\n"
+           "param<T>(Tag T) uint: Tag.One\nfield<T>(a T) uint: a.Tag.One\n"
+           "literal<T>(x T) Tag: Tag.One\n")
+    with _rename_workspace(qq, cache, {"lib.qq": lib, "mid.qq": mid}) as (root, client):
+        uri = (root / "lib.qq").as_uri()
+        assert not client.edit("Open", lib, 1, uri)
+        pos = mid.splitlines()[-1].index("One")
+        assert references(client, uri, 0, lib.index("One")) == [
+            {"uri": (root / "mid.qq").as_uri(), "range": span(5, pos, pos + 3)}
+        ]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -243,12 +383,17 @@ if __name__ == "__main__":
         cache = Path(temp) / "cache"
         check_uninstantiated_enum_refs(args.qq.resolve(), cache)
         check_references(args.qq.resolve(), cache)
+        check_prefix_budget_matrix(args.qq.resolve(), cache)
         check_rename(args.qq.resolve(), cache)
         check_indirect_rename(args.qq.resolve(), cache)
         check_closed_generic_references(args.qq.resolve(), cache)
         check_generic_member_ambiguity(args.qq.resolve(), cache)
         check_generic_member_single_target(args.qq.resolve(), cache)
         check_uninstantiated_generic_refs(args.qq.resolve(), cache)
+        check_uninstantiated_generic_receiver_field(args.qq.resolve(), cache)
+        check_generic_reference_matrix(args.qq.resolve(), cache)
         check_uninstantiated_generic_const_pattern(args.qq.resolve(), cache)
+        check_generic_scope(args.qq.resolve(), cache)
+        check_enum_qualifiers(args.qq.resolve(), cache)
         check_generic_pattern_collision(args.qq.resolve(), cache)
     print("LSP workspace references and rename checks passed")

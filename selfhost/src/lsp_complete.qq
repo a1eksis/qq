@@ -7,7 +7,7 @@ struct Cursor:
  root,key uint
  prefix,probe str
  shadow,exact bool
- binding uint
+ binding,binding_kind uint
  out *Buf
  lines const *sigs.LineIdx
  seen map.StrMap
@@ -17,7 +17,8 @@ Cursor._begin_item(name str,kind uint) bool uses alloc mem:
  if probe.len>0:
   if name==probe && !shadow:
    shadow=true
-   if exact: binding=suggest.name_start(sm.ctx,Expr{file=sm.ctx.mods[root].file s=name}) ?? NO
+   binding_kind=kind
+   binding=suggest.name_start(sm.ctx,Expr{file=sm.ctx.mods[root].file s=name}) ?? NO
   return false
  if !str.starts_with(name,prefix) || seen.has(name): return false
  seen.set(name,1)
@@ -255,7 +256,19 @@ Cursor._locals(m Mod) bool uses alloc mem:
   for j..f.ens_n: if !found: found=_expr(ctx.ids[f.ens_s+j],0)
   if !found: continue
   for j..f.par_n: _add(ctx.params[f.par_s+j].name,6)
-  for j..f.tp_n: _add(ctx.strs[f.tp_s+j],25)
+  if f.recv.len>0:
+   // Generic receiver templates do not have an SInfo until monomorphized.
+   // Read the source declaration so its fields still shadow module values.
+   for si..m.decl_n:
+    sd=ctx.decls[m.decl_s+si]
+    if sd.kind!=DK_STRUCT||sd.name!=f.recv: continue
+    for j..sd.d: _add(ctx.fields[sd.c+j].name,5)
+  for j..f.tp_n:
+   if binding_kind==5&&probe==ctx.strs[f.tp_s+j]: binding=NO
+   _add(ctx.strs[f.tp_s+j],25)
+  for j..f.rtp_n:
+   if binding_kind==5&&probe==ctx.strs[f.rtp_s+j]: binding=NO
+   _add(ctx.strs[f.rtp_s+j],25)
   if f.recv.len>0: _add("self",6)
   return true
  false
@@ -270,15 +283,20 @@ local_start(sm *Sema,root,key uint,name str="") ?uint uses alloc mem:
  if !c._locals(m) || c.binding==NO: return none
  c.binding
 
-// Hover may fall back to a module declaration only with a known local scope.
-// An unresolved assignment could be a new binding even before checking.
-shadowed(sm *Sema,root,key uint,name str) bool uses alloc mem:
- if root>=sm.ctx.mods.len || key>=sm.ctx.exprs.len || name.len==0: return true
+// An unchecked generic body can still identify a type parameter. Earlier
+// value bindings, including possible new assignments, shadow the parameter.
+pkg lexical(sm *Sema,root,key uint,name str) (bool,uint,uint) uses alloc mem:
+ if root>=sm.ctx.mods.len || key>=sm.ctx.exprs.len || name.len==0: return (true,NO,0)
  m=sm.ctx.mods[root]
- if sm.ctx.exprs[key].file!=m.file: return true
+ if sm.ctx.exprs[key].file!=m.file: return (true,NO,0)
  sink=str.buf_new()
- c=Cursor{=sm root key probe=name out=&sink seen=map.str_new()}
- !c._locals(m) || c.shadow
+ c=Cursor{=sm root key probe=name binding=NO out=&sink seen=map.str_new()}
+ if !c._locals(m): return (true,NO,0)
+ (c.shadow,c.binding,c.binding_kind)
+
+shadowed(sm *Sema,root,key uint,name str) bool uses alloc mem:
+ shadow,_,_=lexical(sm,root,key,name)
+ shadow
 
 // A parse error may leave loaded modules available before registration.
 _loaded(sm const *Sema,name str) uint:

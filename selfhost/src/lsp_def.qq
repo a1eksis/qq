@@ -27,6 +27,7 @@ _decl(ctx const *Ctx,root,mi uint,nm str,pk uint) ?Location:
   if d.name!=nm || d.kind==DK_TEST: continue
   if d.kind==DK_FN && ctx.fndecls[d.a].recv.len>0: continue
   if pk==imports.PK_CALLABLE&&!(d.kind in DK_FN,DK_EXTERN): continue
+  if pk==imports.PK_VALUE&&!(d.kind in DK_FN,DK_EXTERN,DK_CONST,DK_GLOBAL): continue
   if pk==imports.PK_CONST && d.kind!=DK_CONST: continue
   if (pk in imports.PK_TYPE,imports.PK_GTYPE) && !(d.kind in DK_STRUCT,DK_ENUM,DK_IFACE): continue
   if found!=NO: return none
@@ -34,8 +35,7 @@ _decl(ctx const *Ctx,root,mi uint,nm str,pk uint) ?Location:
  if found==NO: return none
  _loc(ctx,m.file,ctx.decls[found].name)
 
-// The checker folds constants to values. Recover the declaring module using
-// its own lookup order, with ambiguity reporting disabled for editor requests.
+// Recover folded constants with the checker's lookup order.
 _named(sm *Sema,root uint,qual,nm str,pk uint) ?Location:
  mi=root
  if qual.len>0: mi=sm.lookup_mod(root,qual)
@@ -63,10 +63,9 @@ _enum_member(sm *Sema,root uint,qual,nm str) ?Location:
  owner=_named(sm,root,"",qual,imports.PK_TYPE) else return none
  _enum_member_file(sm,qual,nm,(owner ??Location{}).file)
 
-// Type parameters shadow ordinary names, including prelude types.
-_type_param(ctx const *Ctx,m Mod,nm str) ?Location:
+_type_param(ctx const *Ctx,m Mod,nm str,at uint=NO) ?Location:
  scope=sym.ref_scope(ctx)
- ln,col=scope.name_pos(Expr{file=m.file s=nm})
+ ln,col=if at<ctx.exprs.len: scope.name_pos(ctx.exprs[at]) else: scope.name_pos(Expr{file=m.file s=nm})
  di=_enclosing(ctx,m,ln,col)
  if di==NO: return none
  d=ctx.decls[di]
@@ -119,8 +118,7 @@ _expr(sm *Sema,root,key uint) ?Location:
    return _named(sm,root,ctx.exprs[ex.a].s,ex.s,imports.PK_CONST)
  none
 
-// A point lookup and a references request resolve the same source names.
-// Count a generic token once, and omit it if its instantiations disagree.
+// Point lookup and references share checked bindings.
 struct Search:
  word str
  target,hit Location
@@ -210,8 +208,7 @@ _label(sm *Sema,root,callee uint,name str) ?Location:
    p=ctx.params[x.ast_par_s+i].name
    if p==name: return _loc(ctx,ctx.mods[x.module].file,p)
   return none
- // Open documents keep the original callee. A checked dependency can
- // already have its invoke method. Both retain the source parameter names.
+ // Open and checked dependencies retain source parameter names.
  fid=NO
  if ci.rk in RK_FN,RK_FNVAL,RK_METHOD: fid=ci.r1
  elif ci.ty<sm.tys.len && sm.tys[ci.ty].kind==K_STRUCT: fid=owned.invoke(sm,sm.tys[ci.ty].a)
@@ -242,7 +239,6 @@ _generic_source(ctx const *Ctx,m Mod,e Expr) bool:
  f=ctx.fndecls[ctx.decls[di].a]
  f.tp_n>0||f.rtp_n>0
 
-// An enum scrutinee resolves a matching variant before a constant.
 _variant_name(ctx const *Ctx,name str) bool:
  for v in ctx.variants: if v.name==name: return true
  false
@@ -315,14 +311,13 @@ Search._statement(sm *Sema,root,i uint):
     record(ctx,fi,nm,Location{fi at at+nm.len NO})
    else: unknown(ctx,fi,nm)
 
-Search._type_name(sm *Sema,root uint,name str):
+Search._type_name(sm *Sema,root uint,name str,at uint=NO):
  ctx=sm.ctx; m=ctx.mods[root]
- if tp=_type_param(ctx,m,name): record(ctx,m.file,name,tp)
+ if tp=_type_param(ctx,m,name,at): record(ctx,m.file,name,tp)
  elif scalar_by_name(name)==NO:
   if loc=_named(sm,root,"",name,imports.PK_TYPE): record(ctx,m.file,name,loc)
   else: unknown(ctx,m.file,name)
 
-// A type operand stays untyped. A value tuple can also have a constant .size.
 Search._type_operand(sm *Sema,root,id uint,generic bool=false):
  if id>=sm.einfo.len||sm.einfo[id].rk!=RK_NONE||sm.einfo[id].ty!=T_VOID: return
  ctx=sm.ctx; e=ctx.exprs[id]
@@ -330,7 +325,11 @@ Search._type_operand(sm *Sema,root,id uint,generic bool=false):
  elif e.kind==EK_STRUCT&&e.flag:
   for j..e.c: _type_operand(sm,root,ctx.lfields[e.b+j].val)
  elif wants(e.s):
-  if e.kind==EK_IDENT&&!generic { _type_name(sm,root,e.s); return }
+  if e.kind==EK_IDENT&&!generic:
+   if _generic_source(ctx,ctx.mods[root],e):
+    _,_,kind=lsp_complete.lexical(sm,root,id,e.s)
+    if kind in 5,6||kind==25&&reflect.has_non_fn_val(sm,root,e.s,true): return
+   _type_name(sm,root,e.s,id); return
   if e.kind!=EK_IDENT&&!(e.kind==EK_FIELD&&ctx.exprs[e.a].kind==EK_IDENT): return
   qual=if e.kind==EK_FIELD: ctx.exprs[e.a].s else: ""
   if loc=_named(sm,root,qual,e.s,if generic: imports.PK_GTYPE else: imports.PK_TYPE): record(ctx,ctx.mods[root].file,e.s,loc)
@@ -341,34 +340,19 @@ Search._expression(sm *Sema,root,i uint):
  e=ctx.exprs[i]
  if e.kind==EK_MATCH: _patterns(sm,root,e.a,e.b,e.c)
  if e.kind==EK_FIELD&&e.a<sm.einfo.len&&i<sm.einfo.len:
-  if sm.einfo[i].rk==RK_ENUM_VAL||(sm.einfo[i].rk in RK_CONST,RK_CONST_STR)&&reflect.is_any_ty_prop(e.s):
-   _type_operand(sm,root,e.a)
+  if sm.einfo[i].rk==RK_ENUM_VAL||((sm.einfo[i].rk in RK_CONST,RK_CONST_STR)||_generic_source(ctx,m,e))&&reflect.is_any_ty_prop(e.s): _type_operand(sm,root,e.a)
+ if e.kind==EK_FIELD&&e.a<ctx.exprs.len&&_generic_source(ctx,m,e):
+  base=ctx.exprs[e.a]
+  if base.kind==EK_IDENT&&wants(base.s):
+   shadow,_,kind=lsp_complete.lexical(sm,root,e.a,base.s)
+   if !shadow&&kind!=5&&kind!=6&&!reflect.has_non_fn_val(sm,root,base.s,true)&&_enum_member(sm,root,base.s,e.s)!=none:
+    if owner=_named(sm,root,"",base.s,imports.PK_TYPE): record(ctx,m.file,base.s,owner)
  if e.kind in EK_IDENT,EK_FIELD,EK_DOTIDENT:
   if !wants(e.s): return
   if i>=sm.einfo.len||sm.einfo[i].rk==RK_NONE:
-   file=m.file;kind=e.kind
-   if kind==EK_FIELD&&!pool.is_priv(e.s):
-    mod=lsp_complete.qualifier(sm,root,e.a)
-    if mod!=NO:
-     qual=if e.a<ctx.exprs.len: ctx.exprs[e.a].s else: ""
-     if loc=_enum_member_at(sm,root,mod,qual,e.s) { record(ctx,file,e.s,loc); return }
-     if loc=_decl(ctx,root,mod,e.s,imports.PK_ANY):
-      record(ctx,file,e.s,loc); return
-    if _generic_source(ctx,m,e)&&e.a<ctx.exprs.len:
-     qual=ctx.exprs[e.a].s
-     owner_mod=mod
-     if owner_mod==NO:
-      base=ctx.exprs[e.a]
-      if base.kind==EK_FIELD&&base.a<ctx.exprs.len: owner_mod=lsp_complete.qualifier(sm,root,base.a)
-     if owner_mod!=NO:
-      if loc=_enum_member_at(sm,root,owner_mod,qual,e.s) { record(ctx,file,e.s,loc); return }
-     if loc=_enum_member(sm,root,qual,e.s) { record(ctx,file,e.s,loc); return }
-     if wants(qual): if loc=_named(sm,root,"",qual,imports.PK_TYPE): record(ctx,file,qual,loc)
-   if kind==EK_IDENT&&_generic_source(ctx,m,e)&&!lsp_complete.shadowed(sm,root,i,e.s):
-    resolved=_named(sm,root,"",e.s,imports.PK_ANY)
-    if resolved!=none { record(ctx,file,e.s,resolved ??Location{}); return }
-    unknown(ctx,file,e.s);return
-   unknown(ctx,file,e.s)
+   if at=suggest.name_start(ctx,e): if seen.has(at): return
+   if loc=_untyped(sm,root,i): record(ctx,m.file,e.s,loc)
+   else: unknown(ctx,m.file,e.s)
    return
   if loc=_expr(sm,root,i): record(ctx,m.file,e.s,loc)
   else: unknown(ctx,m.file,e.s)
@@ -389,8 +373,7 @@ Search._expression(sm *Sema,root,i uint):
    f=ctx.lfields[e.b+j]
    if !f.has_name||!wants(f.name): continue
    if f.val>=ctx.exprs.len: continue
-   // A shorthand token names both a field and its value. Renaming just one
-   // binding must preserve the other even when the new field also exists.
+   // Shorthand fields can bind both a field and a value.
    if ctx.exprs[f.val].s.ptr==f.name.ptr:
     if field=_field(sm,root,i,f.name):
      if value=_expr(sm,root,f.val):
@@ -402,6 +385,28 @@ Search._expression(sm *Sema,root,i uint):
    if loc=_field(sm,root,i,f.name): record(ctx,m.file,f.name,loc)
    else: unknown(ctx,m.file,f.name)
 
+_untyped(sm *Sema,root,i uint) ?Location:
+ ctx=sm.ctx
+ m=ctx.mods[root]
+ e=ctx.exprs[i]
+ if e.kind==EK_IDENT:
+  if _generic_source(ctx,m,e):
+   shadow,start,kind=lsp_complete.lexical(sm,root,i,e.s)
+   if shadow&&kind==5&&start!=NO: return Location{m.file start start+e.s.len NO}
+   if shadow&&kind in 5,6: return none
+  return _named(sm,root,"",e.s,imports.PK_VALUE)
+ if e.kind!=EK_FIELD||e.a>=ctx.exprs.len||pool.is_priv(e.s): return none
+ mod=lsp_complete.qualifier(sm,root,e.a)
+ if mod!=NO: return _decl(ctx,root,mod,e.s,imports.PK_ANY)
+ if !_generic_source(ctx,m,e): return none
+ base=ctx.exprs[e.a]
+ if base.kind==EK_IDENT:
+  _,_,kind=lsp_complete.lexical(sm,root,e.a,base.s)
+  if kind!=5&&kind!=6&&!reflect.has_non_fn_val(sm,root,base.s,true): return _enum_member(sm,root,base.s,e.s)
+ if base.kind==EK_FIELD:
+  if owner=lsp_complete.qualifier(sm,root,base.a): return _enum_member_at(sm,root,owner,base.s,e.s)
+ none
+
 Search.scan(sm *Sema,root uint) uses alloc mem io:
  ctx=sm.ctx
  fi=ctx.mods[root].file
@@ -412,7 +417,6 @@ Search.scan(sm *Sema,root uint) uses alloc mem io:
   if ctx.stmts[i].file==fi: _statement(sm,root,i)
  _names(sm,root)
 
-// The loader assigns file and module IDs together. Visit shared AST tables once per graph.
 scan_all(sm *Sema,queries *Vec<Search>) uses alloc mem io:
  ctx=sm.ctx
  for i..ctx.exprs.len:

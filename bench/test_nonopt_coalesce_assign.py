@@ -232,10 +232,14 @@ def run_check(compiler: Path, std_dir: Path, path: Path) -> tuple[int, list[str]
     return res.returncode, codes, msgs
 
 
-def verify_positive_runtime(compiler: Path, std_dir: Path, src: Path, work: Path, tag: str) -> None:
+def verify_positive_runtime(compiler: Path, std_dir: Path, src: Path, work: Path, *, selfhost: bool) -> None:
+    # Strict borrowing and direct targets would delegate back to Selfhost in Stage 0.
+    tag = "sh" if selfhost else "s0"
+    flags = ["--strict-borrows"] if selfhost else []
+    target = "x86_64-linux" if selfhost else "native"
     env = dict(os.environ, QQ_STD=str(std_dir), QQ_NO_CACHE="1")
     interp_res = subprocess.run(
-        [str(compiler), "run", "-t", "interp", "--strict-borrows", str(src)],
+        [str(compiler), "run", "-t", "interp", *flags, str(src)],
         env=env,
         capture_output=True,
         text=True,
@@ -243,22 +247,22 @@ def verify_positive_runtime(compiler: Path, std_dir: Path, src: Path, work: Path
     )
     assert interp_res.returncode == 0, (tag, "interp", interp_res.returncode, interp_res.stdout, interp_res.stderr)
 
-    x64_exe = work / f"positive_{tag}.x64"
+    binary = work / f"positive_{tag}"
     subprocess.run(
-        [str(compiler), "build", "-t", "x86_64-linux", "--release", str(src), "-o", str(x64_exe)],
+        [str(compiler), "build", "-t", target, "--release", str(src), "-o", str(binary)],
         env=env,
         check=True,
         capture_output=True,
         text=True,
         timeout=30,
     )
-    x64_res = subprocess.run(
-        [str(x64_exe)],
+    result = subprocess.run(
+        [str(binary)],
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert x64_res.returncode == 0, (tag, "x86_64-linux", x64_res.returncode, x64_res.stdout, x64_res.stderr)
+    assert result.returncode == 0, (tag, target, result.returncode, result.stdout, result.stderr)
 
     clang = shutil.which("clang")
     if not clang:
@@ -313,6 +317,8 @@ def main() -> None:
 
     stage0 = args.stage0.resolve()
     selfhost = args.selfhost.resolve()
+    if stage0.samefile(selfhost):
+        parser.error("Stage 0 and Selfhost must be distinct executables")
     std_dir = args.std.resolve()
     old_checked = 0
 
@@ -356,8 +362,8 @@ def main() -> None:
             print(f"PASS {case.name}")
 
         assert positive_path is not None
-        verify_positive_runtime(stage0, std_dir, positive_path, work, "s0")
-        verify_positive_runtime(selfhost, std_dir, positive_path, work, "sh")
+        verify_positive_runtime(stage0, std_dir, positive_path, work, selfhost=False)
+        verify_positive_runtime(selfhost, std_dir, positive_path, work, selfhost=True)
         print("PASS optional_targets_runtime")
 
     print(json.dumps({"ok": True, "cases": len(CASES), "old_repros_verified": old_checked}))

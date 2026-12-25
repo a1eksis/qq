@@ -308,12 +308,24 @@ _resolve_idx(g *AGen, eid, btmp, itmp uint) IdxRef:
   if pinned_read(g, ieb) != 0 { if pinned_read(g, iec) != 0: ikind = 3 elif small_imm(sm, iec) <= 0xfff: ikind = 4 }
   elif pinned_read(g, iec) != 0 && small_imm(sm, ieb) <= 0xfff: ikind = 5
  if ikind == 0: return IdxRef{}
+ base_add = 0
+ fold_id = NO; fold_c = 0x1000
+ if ikind == 4 { fold_id = sm.ctx.exprs[eb].b; fold_c = small_imm(sm, sm.ctx.exprs[eb].c) }
+ elif ikind == 5 { fold_id = sm.ctx.exprs[eb].c; fold_c = small_imm(sm, sm.ctx.exprs[eb].b) }
+ if fold_id != NO && bk == tys.K_ARRAY:
+  esz = sm.ty_size(sm.einfo[eid].ty); base_off = g.loc_off[sm.einfo[ea].r1]
+  if fold_c <= 0xfff && esz != 0 && fold_c <= 0xffffffffffffffff / esz:
+   extra = fold_c * esz
+   if base_off <= 0xffffffffffffffff - extra:
+    base_new = base_off + extra
+    if base_new <= 0xfff || ((base_new & 0xfff) == 0 && (base_new >> 12) <= 0xfff):
+     base_add = extra; ir = pinned_read(g, fold_id); ikind = 1
  br = btmp
  if bk == tys.K_PTR:
   bp = pinned_read(g, ea)
   if bp != 0: br = bp else: _= try_emit_simple(g, ea, btmp)
   if is_vb { g.a.ldr_uoff(btmp, br, 8, 0); br = btmp }
- elif bk == tys.K_ARRAY: fp_addr(g, btmp, g.loc_off[sm.einfo[ea].r1])
+ elif bk == tys.K_ARRAY: fp_addr(g, btmp, g.loc_off[sm.einfo[ea].r1] + base_add)
  elif is_sp_param(g, sm.einfo[ea].r1) { pr = g.loc_reg[g.sp_ptr[sm.einfo[ea].r1]]; if pr != 0: br = pr else: ld64_fp(g, btmp, g.loc_off[g.sp_ptr[sm.einfo[ea].r1]]) }
  elif is_ptr_param(g, sm.einfo[ea].r1) { ld_loc(g, btmp, g.sp_ptr[sm.einfo[ea].r1], tys.T_U64); g.a.ldr_uoff(btmp, btmp, 8, 0) }
  else: ld64_fp(g, btmp, g.loc_off[sm.einfo[ea].r1])

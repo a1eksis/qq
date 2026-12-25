@@ -346,15 +346,28 @@ _collect_callees(wsp *Pool, ctx const *Ctx, found const *Vec<sym.DeclId>, out *V
    if !seen.has(sb.as_str()) { s=wsp.dup(sb.as_str()); seen.set(s,1); out.push(s) }
  sort_strs(out)
 
+// Parse-only signatures skip the SDK loader. Preserve shorthand on diagnostics.
+pkg label_input(ctx *Ctx,fi,i uint,given const *Vec<str>,path str) uses alloc:
+ if i>=given.len||given[i]==path: return
+ name=given[i]
+ label=if str.ends_with(path,".qq")&&!str.ends_with(name,".qq"): join2(&ctx.sp,name,".qq") else: ctx.sp.dup(name)
+ ctx.files[fi].sdk_name=label
+
 load_cli(fsp *Pool, files *Vec<str>, ctx *Ctx, json,ast_only bool=false) int uses io alloc mem:
  ctx.quiet=json
+ use given=vec.new<str>()
+ if json: for p in *files: given.push(fsp.dup(p))
  msg = resolve_inputs(fsp, files)
  if msg.len > 0:
   if json: _ = load.load_error(ctx, msg)
   else: io.eprintln(msg)
   return check_failed(ctx,2)
- ok=if ast_only: parse_files_only(ctx,files) else: load.load_files(ctx,files)
- if ok: 0 else: check_failed(ctx)
+ ok=if ast_only: parse_files_only(ctx,files,&given) else: load.load_files(ctx,files)
+ if ok: return 0
+ if json:
+  use literal=source_path.literals(fsp,ctx,&given,files)
+  autofix.render_check(ctx,false,true,true,0,0,false,"","",literal=&literal)
+ 1
 
 /// Parse symbol queries and share project loading and diagnostics.
 cmd_refs(st, n uint, cmd str) int uses io alloc mem:

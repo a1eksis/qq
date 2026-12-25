@@ -1,6 +1,6 @@
 /// Zero-libc static `aarch64-linux` (`svc #0`) runtime thunks, `_start`, and ELF64/raw linkers.
 
-import a64_asm.*; import a64_rt.*; import ast.*; import a64_fs_at; import a64_linux_signal
+import a64_asm.*; import a64_rt.*; import ast.*; import a64_fs_at; import a64_linux_signal; import a64_linux_reactor
 import std/bytes
 import linux_abi.*
 
@@ -21,7 +21,7 @@ _link_err(msg str) LinkOut: LinkOut{ok=false err=msg buf=str.buf_new()}
 const _UNSUPPORTED = "aarch64-linux does not support requested runtime operation"
 
 /// Emits used zero-libc Linux AArch64 runtime thunks; returns `ok=false` on unsupported ops.
-emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at, need_signal bool, ro *Buf) LinuxRtOut uses alloc mem:
+emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at, need_signal, need_reactor bool, ro *Buf) LinuxRtOut uses alloc mem:
  if (used & 1) != 0: return _rt_err(_UNSUPPORTED)
  argc_off = linux_abi.argc_offset(glob_sz, need_cap || has_rt(used, RT_RUN_PROC))
  need_hs = has_rt(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
@@ -92,6 +92,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if need_cap: rpos[RT_COUNT] = a64_linux_cap.emit_capture(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, rpos[RT_REALLOC], free_pos, mm_pos)
  if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL) || (need_signal && has_rt(used, RT_TCP_ACCEPT)):
   rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ if need_reactor: rpos[RT_REACTOR] = a64_linux_reactor.emit(a,signal_off)
  if need_signal { install_pos, take_pos = a64_linux_signal.emit(a, signal_off); rpos[RT_SIGNAL_INSTALL] = install_pos; rpos[RT_SIGNAL_TAKE] = take_pos }
  a64_linux_net.emit(a, used, &rpos, alloc_pos, free_pos, signal_off)
  if has_rt(used, RT_UNIX_MS):

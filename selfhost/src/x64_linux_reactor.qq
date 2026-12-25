@@ -1,0 +1,84 @@
+/// Linux x86-64 epoll and eventfd operations.
+import x64_asm.*
+import x64_rt_linux: sys, norm_sys, lea_glob, U64_MAX
+import linux_abi: O_CLOEXEC, O_NONBLOCK, SIG_STATE_INSTALL, SIG_STATE_READ_FD
+
+_EPOLL_WAIT = 232; _EPOLL_CTL = 233; _EVENTFD2 = 290; _EPOLL_CREATE1 = 291
+
+// epoll_event is packed on x86-64. Read the u64 key at byte 4 and
+// compact 12-byte records into 8-byte results from the front.
+_wait(a *Asm) uses alloc:
+ a.lea(RAX, RCX, -1); a.cmp_i(RAX, 63); count = a.jcc_rel32(CC_A)
+ a.lea(RAX, R8, 1); a.mov_ri64(R9, 0x80000000); a.cmp(RAX, R9); timeout = a.jcc_rel32(CC_A)
+ a.test_(RDX, RDX); missing = a.jcc_rel32(CC_E)
+ a.mov_rr(RDI, RSI); a.mov_rr(RSI, RDX); a.mov_rr(RDX, RCX); a.mov_rr(R10, R8)
+ sys(a, _EPOLL_WAIT)
+ a.test_(RAX, RAX); failed = a.jcc_rel32(CC_S); empty = a.jcc_rel32(CC_E)
+ a.mov_rr(RCX, RAX); a.mov_rr(RDI, RSI)
+ loop = a.pos()
+ a.load(RDX, RSI, 0, 4); a.load(R8, RSI, 4, 8)
+ // IN stays in bit 0. OUT, ERR and HUP shift down by one bit.
+ a.mov_rr(R9, RDX); a.and_i(RDX, 1); a.and_i(R9, 28); a.shr_i(R9, 1)
+ a.or_(R8, RDX); a.or_(R8, R9); a.store(RDI, 0, R8, 8)
+ a.add_i(RSI, 12); a.add_i(RDI, 8); a.sub_i(RCX, 1); a.jcc_pos(CC_NE, loop)
+ a.patch_here(empty); a.ret_()
+ a.patch_here(failed); a.cmp_i(RAX, -4); other = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RAX, U64_MAX - 1); a.ret_()
+ a.patch_here(count); a.patch_here(timeout); a.patch_here(missing); a.patch_here(other)
+ a.mov_ri64(RAX, U64_MAX); a.ret_()
+
+_set(a *Asm) uses alloc:
+ a.sub_i(RSP, 16)
+ a.mov_rr(R9, RCX); a.and_i(R9, 3); a.mov_rr(RAX, R9); a.and_i(RAX, 2); a.add(R9, RAX)
+ a.and_i(RCX, -16); a.store(RSP, 0, R9, 4); a.store(RSP, 4, RCX, 8)
+ a.mov_rr(RDI, RSI); a.mov_ri64(RSI, 1); a.mov_rr(RDX, R8); a.mov_rr(R10, RSP)
+ sys(a, _EPOLL_CTL); a.cmp_i(RAX, -17); done = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RSI, 3); sys(a, _EPOLL_CTL)
+ a.patch_here(done); a.add_i(RSP, 16); norm_sys(a, false); a.ret_()
+
+_del(a *Asm) uses alloc:
+ a.mov_rr(RDI, RSI); a.mov_ri64(RSI, 2); a.mov_rr(RDX, R8); a.xor32(R10, R10)
+ sys(a, _EPOLL_CTL)
+ a.cmp_i(RAX, -2); gone = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, -9); closed = a.jcc_rel32(CC_E)
+ norm_sys(a, false); a.ret_()
+ a.patch_here(gone); a.patch_here(closed); a.xor32(RAX, RAX); a.ret_()
+
+// RDI=operation, RSI=queue, RDX=output, RCX=key and interests or count,
+// R8=target descriptor or signed timeout in milliseconds.
+pkg emit(a *Asm, signal_off uint) uint uses alloc:
+ p = a.pos()
+ a.cmp_i(RDI, 1); set_check = a.jcc_rel32(CC_E)
+ a.cmp_i(RDI, 2); del_check = a.jcc_rel32(CC_E)
+ a.cmp_i(RDI, 3); wait_check = a.jcc_rel32(CC_E)
+ dispatch = a.jmp_rel32()
+ a.patch_here(wait_check)
+ a.mov_ri64(R9, 0x7fffffff); a.cmp(RSI, R9); bad_queue = a.jcc_rel32(CC_A)
+ dispatch_wait = a.jmp_rel32()
+ a.patch_here(set_check); a.patch_here(del_check)
+ a.mov_ri64(R9, 0x7fffffff); a.cmp(RSI, R9); bad_queue_ctl = a.jcc_rel32(CC_A)
+ a.cmp(R8, R9); bad_fd = a.jcc_rel32(CC_A)
+ a.patch_here(dispatch); a.patch_here(dispatch_wait)
+ a.cmp_i(RDI, 3); skip_wait = a.jcc_rel32(CC_NE)
+ _wait(a)
+ a.patch_here(skip_wait); a.cmp_i(RDI, 1); skip_set = a.jcc_rel32(CC_NE)
+ _set(a)
+ a.patch_here(skip_set); a.cmp_i(RDI, 2); skip_del = a.jcc_rel32(CC_NE)
+ _del(a)
+ a.patch_here(skip_del); a.test_(RDI, RDI); skip_new = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RDI, O_CLOEXEC); sys(a, _EPOLL_CREATE1); norm_sys(a, false); a.ret_()
+ a.patch_here(skip_new); a.cmp_i(RDI, 4); skip_wake = a.jcc_rel32(CC_NE)
+ a.test_(RDX, RDX); missing = a.jcc_rel32(CC_E)
+ a.xor32(RDI, RDI); a.mov_ri64(RSI, O_CLOEXEC | O_NONBLOCK); sys(a, _EVENTFD2)
+ a.test_(RAX, RAX); failed = a.jcc_rel32(CC_S)
+ a.store(RDX, 0, RAX, 8); a.ret_()
+ a.patch_here(skip_wake)
+ if signal_off != ast.NO:
+  a.cmp_i(RDI, 5); unknown = a.jcc_rel32(CC_NE)
+  lea_glob(a, R10, signal_off); a.load(RAX, R10, SIG_STATE_INSTALL, 8)
+  a.cmp_i(RAX, 2); inactive = a.jcc_rel32(CC_B)
+  a.load(RAX, R10, SIG_STATE_READ_FD, 8); a.ret_()
+  a.patch_here(unknown); a.patch_here(inactive)
+ a.patch_here(missing); a.patch_here(failed); a.patch_here(bad_queue); a.patch_here(bad_queue_ctl); a.patch_here(bad_fd)
+ a.mov_ri64(RAX, U64_MAX); a.ret_()
+ p

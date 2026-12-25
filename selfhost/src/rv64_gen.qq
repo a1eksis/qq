@@ -1,6 +1,6 @@
 /// Direct AST-to-RISC-V 64-bit (`RV64IMAFD`) backend driver (`riscv64-linux` ELF64 and `riscv64-raw`).
 
-import tys.*; import ast.*; import rv_common.*; import rv64_asm.*; import rv64_rt.*
+import tys.*; import ast.*; import rv_common.*; import rv64_asm.*; import rv64_rt.*; import rv64_reactor
 
 // LUI drops the low 12 bits, so T3 stops the walk at the last full page.
 // Keep SP fixed and the usual wide-frame sequence contiguous for verification.
@@ -45,6 +45,7 @@ emit_linux_elf_ex(sm *Sema, entry uint, release, is_test, unchecked, debug bool)
  init_end = g.a.pos(); start_pos = _emit_start(&g, entry, is_test, argc_off); start_end = g.a.pos()
  rt = emit_linux_runtime(&g.a, g.glob_sz, argc_off, hs_off, g.rt_used, g.need_fs_at, g.need_signal, g.has_trap, &g.ro)
  if !rt.ok { em = rt.err; return err_out(em) }
+ if g.need_reactor: rt.rt_pos[RT_REACTOR] = rv64_reactor.emit(&g.a,sig_off)
  err = ""
  out = if debug:
   use sp = pool.pool_new()
@@ -62,7 +63,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) RvOut uses alloc mem:
  init_fix = emit_raw_entry(&g.a, entry, sret_sz)
  _emit_reach_fns(&g, entry, false)
  if g.err.len > 0 { em = g.err; return err_out(em) }
- if g.need_signal: return err_out("riscv64-raw does not support OS runtime op")
+ if g.need_signal || g.need_reactor: return err_out("riscv64-raw does not support OS runtime op")
  patch_auipc_jalr(&g.a, init_fix, init_fix * 4, g.init_pos * 4, false)
  err = ""
  out = link_raw(&g, &err)

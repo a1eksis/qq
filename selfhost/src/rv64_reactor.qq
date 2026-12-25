@@ -1,0 +1,86 @@
+/// Linux RV64 epoll and eventfd operations.
+import rv_common.*
+import rv64_asm: fence
+import rv64_rt: syscall
+import linux_abi.*
+
+_result(a *Asm) uses alloc:
+ a.bcc(BR_GE, A0, ZERO, 2); a.li(A0, -1 as uint); a.ret()
+
+// epoll_event has a 32-bit mask, padding and a 64-bit key. Compact
+// 16-byte records into 8-byte results from the front.
+_wait(a *Asm) uses alloc:
+ a.addi(T0, A3, -1); a.li(T1, 64); count = a.b_fwd(BR_GEU, T0, T1)
+ a.addi(T0, A4, 1); a.li(T1, 0x80000000); timeout = a.b_fwd(BR_LTU, T1, T0)
+ missing = a.b_fwd(BR_EQ, A2, ZERO)
+ a.mv(A0, A1); a.mv(A1, A2); a.mv(A2, A3); a.mv(A3, A4)
+ a.li(A4, 0); a.li(A5, 8); syscall(a, SYS_EPOLL_PWAIT)
+ failed = a.b_fwd(BR_LT, A0, ZERO); empty = a.b_fwd(BR_EQ, A0, ZERO)
+ a.mv(A2, A0); a.mv(T0, A1)
+ loop = a.pos()
+ a.lbu(T1, A1, 0); a.ld(T2, A1, 8)
+ // IN stays in bit 0. OUT, ERR and HUP shift down by one bit.
+ a.andi(T3, T1, 1); a.andi(T1, T1, 28); a.srli(T1, T1, 1)
+ a.or_(T2, T2, T3); a.or_(T2, T2, T1); a.sd(T2, T0, 0)
+ a.addi(A1, A1, 16); a.addi(T0, T0, 8); a.addi(A2, A2, -1)
+ a.b_pos(BR_NE, A2, ZERO, loop)
+ a.patch_j_here(empty); a.ret()
+ a.patch_j_here(failed); a.li(T0, -4 as uint); other = a.b_fwd(BR_NE, A0, T0)
+ a.li(A0, -2 as uint); a.ret()
+ a.patch_j_here(count); a.patch_j_here(timeout); a.patch_j_here(missing); a.patch_j_here(other)
+ a.li(A0, -1 as uint); a.ret()
+
+_set(a *Asm) uses alloc:
+ a.andi(T0, A3, 3); a.andi(T1, A3, 2); a.add(T0, T0, T1)
+ a.andi(T1, A3, -16); a.addi(SP, SP, -16); a.sd(T0, SP, 0); a.sd(T1, SP, 8)
+ a.mv(T2, A1); a.mv(A0, A1); a.li(A1, 1); a.mv(A2, A4); a.mv(A3, SP)
+ syscall(a, SYS_EPOLL_CTL); a.li(T0, -17 as uint); done = a.b_fwd(BR_NE, A0, T0)
+ a.mv(A0, T2); a.li(A1, 3); syscall(a, SYS_EPOLL_CTL)
+ a.patch_j_here(done); a.addi(SP, SP, 16); _result(a)
+
+_del(a *Asm) uses alloc:
+ a.mv(A0, A1); a.li(A1, 2); a.mv(A2, A4); a.li(A3, 0)
+ syscall(a, SYS_EPOLL_CTL)
+ a.li(T0, -2 as uint); gone = a.b_fwd(BR_EQ, A0, T0)
+ a.li(T0, -9 as uint); closed = a.b_fwd(BR_EQ, A0, T0)
+ _result(a)
+ a.patch_j_here(gone); a.patch_j_here(closed); a.li(A0, 0); a.ret()
+
+// A0=operation, A1=queue, A2=output, A3=key and interests or count,
+// A4=target descriptor or signed timeout in milliseconds.
+pkg emit(a *Asm, signal_off uint) uint uses alloc:
+ p = a.pos()
+ a.li(T0, 1); set_check = a.b_fwd(BR_EQ, A0, T0)
+ a.li(T0, 2); del_check = a.b_fwd(BR_EQ, A0, T0)
+ a.li(T0, 3); wait_check = a.b_fwd(BR_EQ, A0, T0)
+ dispatch = a.j_fwd()
+ a.patch_j_here(wait_check)
+ a.li(T1, 0x7fffffff); bad_queue = a.b_fwd(BR_LTU, T1, A1)
+ dispatch_wait = a.j_fwd()
+ a.patch_j_here(set_check); a.patch_j_here(del_check)
+ a.li(T1, 0x7fffffff); bad_queue_ctl = a.b_fwd(BR_LTU, T1, A1)
+ bad_fd = a.b_fwd(BR_LTU, T1, A4)
+ a.patch_j_here(dispatch); a.patch_j_here(dispatch_wait)
+ a.li(T0, 3); skip_wait = a.b_fwd(BR_NE, A0, T0)
+ _wait(a)
+ a.patch_j_here(skip_wait); a.li(T0, 1); skip_set = a.b_fwd(BR_NE, A0, T0)
+ _set(a)
+ a.patch_j_here(skip_set); a.li(T0, 2); skip_del = a.b_fwd(BR_NE, A0, T0)
+ _del(a)
+ a.patch_j_here(skip_del); skip_new = a.b_fwd(BR_NE, A0, ZERO)
+ a.li(A0, O_CLOEXEC); syscall(a, SYS_EPOLL_CREATE1); _result(a)
+ a.patch_j_here(skip_new); a.li(T0, 4); skip_wake = a.b_fwd(BR_NE, A0, T0)
+ missing = a.b_fwd(BR_EQ, A2, ZERO)
+ a.li(A0, 0); a.li(A1, O_CLOEXEC | O_NONBLOCK); syscall(a, SYS_EVENTFD2)
+ failed = a.b_fwd(BR_LT, A0, ZERO)
+ a.sd(A0, A2, 0); a.ret()
+ a.patch_j_here(skip_wake)
+ if signal_off != ast.NO:
+  a.li(T0, 5); unknown = a.b_fwd(BR_NE, A0, T0)
+  emit_glob_addr(a, T0, signal_off); a.ld(T1, T0, SIG_STATE_INSTALL); fence(a)
+  a.li(T2, 2); inactive = a.b_fwd(BR_LTU, T1, T2)
+  a.ld(A0, T0, SIG_STATE_READ_FD); a.ret()
+  a.patch_j_here(unknown); a.patch_j_here(inactive)
+ a.patch_j_here(missing); a.patch_j_here(failed); a.patch_j_here(bad_queue); a.patch_j_here(bad_queue_ctl); a.patch_j_here(bad_fd)
+ a.li(A0, -1 as uint); a.ret()
+ p

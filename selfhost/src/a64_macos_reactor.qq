@@ -1,0 +1,125 @@
+/// Darwin arm64 kqueue and nonblocking pipe operations.
+import a64_asm.*
+import a64_rt: call_imp, cmp_eintr
+
+// SP+0 is the variadic argument to fcntl. SP+16 holds a change, timespec or pipe pair.
+// A wait reserves its 64 event records below this fixed frame.
+_return(a *Asm) uint uses alloc:
+ p=a.pos()
+ a.sub_imm(SP,FP,80)
+ a.ldp_off(19,20,SP,48); a.ldp_off(21,22,SP,64)
+ a.ldp_off(FP,LR,SP,80); a.add_imm(SP,SP,96); a.ret()
+ p
+
+_cloexec(a *Asm,imps *Vec<str>,fd uint) uses alloc:
+ a.movz(9,1,0); a.str_uoff(9,SP,8,0)
+ a.mov_reg(0,fd); a.movz(1,2,0); call_imp(a,imps,"_fcntl")
+ a.cmp32(0,31)
+
+_open(a *Asm,imps *Vec<str>,done,reject uint) uint uses alloc:
+ p=a.pos()
+ call_imp(a,imps,"_kqueue"); a.sxtw(19,0); a.cmp_imm(19,0)
+ a.b_cc(CC_LT,(reject as int)-(a.pos() as int))
+ _cloexec(a,imps,19)
+ bad=a.reserve()
+ a.mov_reg(0,19); a.b((done as int)-(a.pos() as int))
+ a.patch_cc_here(bad,CC_LT)
+ a.mov_reg(0,19); call_imp(a,imps,"_close")
+ a.b((reject as int)-(a.pos() as int))
+ p
+
+_flags(a *Asm,imps *Vec<str>,fd,rollback uint) uses alloc:
+ a.mov_reg(0,fd); a.movz(1,3,0); call_imp(a,imps,"_fcntl") // F_GETFL
+ a.cmp32(0,31); a.b_cc(CC_LT,(rollback as int)-(a.pos() as int))
+ a.mov32(0,0); a.movz(9,4,0); a.orr(9,0,9); a.str_uoff(9,SP,8,0) // O_NONBLOCK
+ a.mov_reg(0,fd); a.movz(1,4,0); call_imp(a,imps,"_fcntl") // F_SETFL
+ a.cmp32(0,31); a.b_cc(CC_NE,(rollback as int)-(a.pos() as int))
+ _cloexec(a,imps,fd)
+ a.b_cc(CC_NE,(rollback as int)-(a.pos() as int))
+
+_pair(a *Asm,imps *Vec<str>,done,reject uint) uint uses alloc:
+ rollback=a.pos()
+ for fd in 20..22 { a.mov_reg(0,fd); call_imp(a,imps,"_close") }
+ a.b((reject as int)-(a.pos() as int))
+ p=a.pos()
+ a.cbz(2,(reject as int)-(a.pos() as int)); a.mov_reg(19,2)
+ a.add_imm(0,SP,16); call_imp(a,imps,"_pipe")
+ a.cmp32(0,31); a.b_cc(CC_LT,(reject as int)-(a.pos() as int))
+ a.ldr_uoff(20,SP,4,16); a.ldr_uoff(21,SP,4,20)
+ for fd in 20..22: _flags(a,imps,fd,rollback)
+ a.str_uoff(21,19,8,0); a.mov_reg(0,20)
+ a.b((done as int)-(a.pos() as int))
+ p
+
+// Darwin kevent is 32 bytes. Keep ident and udata at full pointer width.
+// X21 selects EVFILT_READ (-1), then EVFILT_WRITE (-2). EV_ADD stays level triggered.
+_change(a *Asm,imps *Vec<str>,done,reject uint) uses alloc:
+ a.lsr_imm(9,4,31); a.cbnz(9,(reject as int)-(a.pos() as int))
+ a.mov_reg(19,1); a.cmp_imm(0,1); a.csel(20,3,31,CC_EQ)
+ a.log_imm(0x92000000,9,3,encode_logical_imm(0xfffffffffffffff0))
+ a.stp_off(4,31,SP,16); a.stp_off(31,9,SP,32)
+ a.movz(21,1,0)
+ loop=a.pos()
+ a.sub(9,31,21); a.str_uoff(9,SP,2,24)
+ a.and_(22,20,21); a.cmp_imm(22,0)
+ a.cset(9,CC_EQ); a.add_imm(9,9,1); a.str_uoff(9,SP,2,26) // EV_ADD=1, EV_DELETE=2
+ retry=a.pos()
+ a.mov_reg(0,19); a.add_imm(1,SP,16); a.movz(2,1,0)
+ a.movz(3,0,0); a.movz(4,0,0); a.movz(5,0,0)
+ call_imp(a,imps,"_kevent")
+ a.cmp32(0,31); ok=a.reserve()
+ cmp_eintr(a,imps); a.b_cc(CC_EQ,(retry as int)-(a.pos() as int))
+ // Only a delete may ignore ENOENT or EBADF.
+ a.cbnz(22,(reject as int)-(a.pos() as int))
+ a.cmp_imm(0,2); missing=a.reserve()
+ a.cmp_imm(0,9); a.b_cc(CC_NE,(reject as int)-(a.pos() as int))
+ a.patch_cc_here(missing,CC_EQ); a.patch_cc_here(ok,CC_GE)
+ a.add_imm(21,21,1); a.cmp_imm(21,2); a.b_cc(CC_LS,(loop as int)-(a.pos() as int))
+ a.movz(0,0,0); a.b((done as int)-(a.pos() as int))
+
+_wait(a *Asm,imps *Vec<str>,done,reject uint) uint uses alloc:
+ p=a.pos()
+ a.cbz(2,(reject as int)-(a.pos() as int))
+ a.sub_imm(9,3,1); a.cmp_imm(9,63); a.b_cc(CC_HI,(reject as int)-(a.pos() as int))
+ a.add_imm(9,4,1); a.movz(10,0x8000,1); a.cmp(9,10)
+ a.b_cc(CC_HI,(reject as int)-(a.pos() as int))
+ a.mov_reg(19,2); a.mov_reg(20,3)
+ a.movz(5,0,0); infinite=a.reserve()
+ a.movz(10,1000,0); a.udiv(11,4,10); a.msub(12,11,10,4)
+ a.mov_imm64(10,1000000); a.mul(12,12,10)
+ a.stp_off(11,12,SP,16); a.add_imm(5,SP,16)
+ a.patch_cbz_here(infinite,9)
+ a.sub_imm(SP,SP,2048); a.mov_reg(0,1); a.movz(1,0,0); a.movz(2,0,0)
+ a.mov_sp(3,SP); a.mov_reg(4,20); call_imp(a,imps,"_kevent")
+ a.sxtw(0,0); a.cmp_imm(0,0); a.b_cc(CC_EQ,(done as int)-(a.pos() as int))
+ positive=a.reserve()
+ cmp_eintr(a,imps); a.b_cc(CC_NE,(reject as int)-(a.pos() as int))
+ a.movn(0,1,0); a.b((done as int)-(a.pos() as int))
+ a.patch_cc_here(positive,CC_GT)
+ a.cmp(0,20); a.b_cc(CC_HI,(reject as int)-(a.pos() as int))
+ a.mov_sp(9,SP); a.mov_reg(14,0); a.movz(15,0xffff,0)
+ loop=a.pos()
+ a.ldr_uoff(10,9,2,8); a.cmp(10,15); a.cset(11,CC_NE); a.add_imm(11,11,1)
+ // EV_ERROR and EV_EOF occupy the top two bits of flags.
+ a.ldr_uoff(12,9,2,10); a.lsr_imm(12,12,14); a.lsl_imm(12,12,2)
+ a.ldr_uoff(10,9,8,24); a.orr(11,11,12); a.orr(11,11,10)
+ a.str_uoff(11,19,8,0); a.add_imm(19,19,8); a.add_imm(9,9,32)
+ a.subs_imm(14,14,1); a.b_cc(CC_NE,(loop as int)-(a.pos() as int))
+ a.b((done as int)-(a.pos() as int))
+ p
+
+pkg emit(a *Asm,imps *Vec<str>) uint uses alloc:
+ done=_return(a); reject=a.pos()
+ a.movn(0,0,0); a.b((done as int)-(a.pos() as int))
+ open=_open(a,imps,done,reject); pair=_pair(a,imps,done,reject)
+ wait=_wait(a,imps,done,reject)
+ p=a.pos()
+ a.stp_pre(FP,LR,SP,-16); a.mov_sp(FP,SP); a.sub_imm(SP,SP,80)
+ a.stp_off(19,20,SP,48); a.stp_off(21,22,SP,64)
+ a.cbz(0,(open as int)-(a.pos() as int)); a.cmp_imm(0,4)
+ a.b_cc(CC_EQ,(pair as int)-(a.pos() as int))
+ a.lsr_imm(9,1,31); a.cbnz(9,(reject as int)-(a.pos() as int))
+ a.cmp_imm(0,3); a.b_cc(CC_HI,(reject as int)-(a.pos() as int))
+ a.b_cc(CC_EQ,(wait as int)-(a.pos() as int))
+ _change(a,imps,done,reject)
+ p

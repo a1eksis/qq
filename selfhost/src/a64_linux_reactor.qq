@@ -1,0 +1,89 @@
+/// Linux AArch64 epoll and eventfd operations.
+import a64_asm.*
+import a64_rt: emit_glob_addr
+import a64_linux: svc, norm_err
+import linux_abi.*
+
+_mask(a *Asm, dst, src, bits uint) uses alloc:
+ a.log_imm(0x92000000, dst, src, encode_logical_imm(bits))
+
+// epoll_event has a 32-bit mask, padding and a 64-bit key. Compact
+// 16-byte records into 8-byte results from the front.
+_wait(a *Asm) uses alloc:
+ a.sub_imm(9, 3, 1); a.cmp_imm(9, 63); count = a.reserve()
+ a.add_imm(9, 4, 1); a.movz(10, 0x8000, 1); a.cmp(9, 10); timeout = a.reserve()
+ missing = a.reserve()
+ a.mov_reg(0, 1); a.mov_reg(1, 2); a.mov_reg(2, 3); a.mov_reg(3, 4)
+ a.movz(4, 0, 0); a.movz(5, 8, 0); svc(a, SYS_EPOLL_PWAIT)
+ a.cmp_imm(0, 0); failed = a.reserve(); empty = a.reserve()
+ a.mov_reg(2, 0); a.mov_reg(9, 1)
+ loop = a.pos()
+ a.ldp_off(10, 11, 1, 0)
+ // IN stays in bit 0. OUT, ERR and HUP shift down by one bit.
+ _mask(a, 12, 10, 1); _mask(a, 10, 10, 28); a.lsr_imm(10, 10, 1)
+ a.orr(11, 11, 12); a.orr(11, 11, 10); a.str_uoff(11, 9, 8, 0)
+ a.add_imm(1, 1, 16); a.add_imm(9, 9, 8); a.subs_imm(2, 2, 1)
+ a.b_cc(CC_NE, (loop as int) - (a.pos() as int))
+ a.patch_cc_here(empty, CC_EQ); a.ret()
+ a.patch_cc_here(failed, CC_MI); a.adds_imm(31, 0, 4); other = a.reserve()
+ a.movn(0, 1, 0); a.ret()
+ a.patch_cc_here(count, CC_HI); a.patch_cc_here(timeout, CC_HI)
+ a.patch_cbz_here(missing, 2); a.patch_cc_here(other, CC_NE)
+ a.movn(0, 0, 0); a.ret()
+
+_set(a *Asm) uses alloc:
+ _mask(a, 9, 3, 3); _mask(a, 10, 3, 2); a.add(9, 9, 10)
+ _mask(a, 10, 3, 0xfffffffffffffff0); a.stp_pre(9, 10, SP, -16)
+ a.mov_reg(11, 1); a.mov_reg(0, 1); a.movz(1, 1, 0); a.mov_reg(2, 4); a.mov_sp(3, SP)
+ svc(a, SYS_EPOLL_CTL); a.adds_imm(31, 0, 17); done = a.reserve()
+ a.mov_reg(0, 11); a.movz(1, 3, 0); svc(a, SYS_EPOLL_CTL)
+ a.patch_cc_here(done, CC_NE); a.add_imm(SP, SP, 16); norm_err(a); a.ret()
+
+_del(a *Asm) uses alloc:
+ a.mov_reg(0, 1); a.movz(1, 2, 0); a.mov_reg(2, 4); a.movz(3, 0, 0)
+ svc(a, SYS_EPOLL_CTL)
+ a.adds_imm(31, 0, 2); gone = a.reserve()
+ a.adds_imm(31, 0, 9); closed = a.reserve()
+ norm_err(a); a.ret()
+ a.patch_cc_here(gone, CC_EQ); a.patch_cc_here(closed, CC_EQ)
+ a.movz(0, 0, 0); a.ret()
+
+// X0=operation, X1=queue, X2=output, X3=key and interests or count,
+// X4=target descriptor or signed timeout in milliseconds.
+pkg emit(a *Asm, signal_off uint) uint uses alloc:
+ p = a.pos()
+ a.cmp_imm(0, 1); set_check = a.reserve()
+ a.cmp_imm(0, 2); del_check = a.reserve()
+ a.cmp_imm(0, 3); wait_check = a.reserve()
+ dispatch = a.reserve()
+ a.patch_cc_here(wait_check, CC_EQ)
+ a.mov_imm64(9, 0x7fffffff); a.cmp(1, 9); bad_queue = a.reserve()
+ dispatch_wait = a.reserve()
+ a.patch_cc_here(set_check, CC_EQ); a.patch_cc_here(del_check, CC_EQ)
+ a.mov_imm64(9, 0x7fffffff); a.cmp(1, 9); bad_queue_ctl = a.reserve()
+ a.cmp(4, 9); bad_fd = a.reserve()
+ a.patch_b_here(dispatch); a.patch_b_here(dispatch_wait)
+ a.cmp_imm(0, 3); skip_wait = a.reserve()
+ _wait(a)
+ a.patch_cc_here(skip_wait, CC_NE); a.cmp_imm(0, 1); skip_set = a.reserve()
+ _set(a)
+ a.patch_cc_here(skip_set, CC_NE); a.cmp_imm(0, 2); skip_del = a.reserve()
+ _del(a)
+ a.patch_cc_here(skip_del, CC_NE); skip_new = a.reserve()
+ a.mov_imm64(0, O_CLOEXEC); svc(a, SYS_EPOLL_CREATE1); norm_err(a); a.ret()
+ a.patch_cbnz_here(skip_new, 0); a.cmp_imm(0, 4); skip_wake = a.reserve()
+ missing = a.reserve()
+ a.movz(0, 0, 0); a.mov_imm64(1, O_CLOEXEC | O_NONBLOCK); svc(a, SYS_EVENTFD2)
+ a.cmp_imm(0, 0); failed = a.reserve()
+ a.str_uoff(0, 2, 8, 0); a.ret()
+ a.patch_cc_here(skip_wake, CC_NE)
+ if signal_off != ast.NO:
+  a.cmp_imm(0, 5); unknown = a.reserve()
+  emit_glob_addr(a, 9, signal_off + SIG_STATE_INSTALL); a.ldar(10, 9)
+  a.cmp_imm(10, 2); inactive = a.reserve()
+  a.ldr_uoff(0, 9, 8, SIG_STATE_READ_FD - SIG_STATE_INSTALL); a.ret()
+  a.patch_cc_here(unknown, CC_NE); a.patch_cc_here(inactive, CC_LO)
+ a.patch_cbz_here(missing, 2); a.patch_cc_here(failed, CC_MI)
+ a.patch_cc_here(bad_queue, CC_HI); a.patch_cc_here(bad_queue_ctl, CC_HI); a.patch_cc_here(bad_fd, CC_HI)
+ a.movn(0, 0, 0); a.ret()
+ p

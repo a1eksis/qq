@@ -17,7 +17,10 @@ fn local(cfg: &Scfg, id: u32, params: usize) -> Option<usize> {
 
 fn site(o: ScfgOp) -> Span { Span { file: FileId(o.span.file), start: o.span.start, end: o.span.end } }
 
-pub(in crate::check) fn collect(c: &Checked, sm: &SourceMap, facts: &Facts, start: usize, fallible: &[bool], errors: &FxMap<ExprId, ErrSet>) -> Vec<Owner> {
+// Parameter positions must survive filtering and reordering of live owners.
+pub(in crate::check) type Cleanup = (Owner, Option<usize>);
+
+pub(in crate::check) fn collect(c: &Checked, sm: &SourceMap, facts: &Facts, start: usize, fallible: &[bool], errors: &FxMap<ExprId, ErrSet>) -> Vec<Cleanup> {
     if !facts.flags.iter().any(|flags| flags & OWN != 0) { return Vec::new(); }
     let mut match_stmts = FxMap::default();
     for (stmt, span) in &c.program.arena.stmts {
@@ -243,7 +246,7 @@ impl Operands {
     }
 }
 
-fn collect_fn(paths: &Paths<'_>, cfg: &Scfg, facts: &Facts, f: &FnSig, out: &mut Vec<Owner>) {
+fn collect_fn(paths: &Paths<'_>, cfg: &Scfg, facts: &Facts, f: &FnSig, out: &mut Vec<Cleanup>) {
     let c = paths.c;
     let n = f.params.len();
     let slot = |id| local(cfg, id, n);
@@ -339,10 +342,10 @@ fn collect_fn(paths: &Paths<'_>, cfg: &Scfg, facts: &Facts, f: &FnSig, out: &mut
                     Event::Cleanup(id, root) => {
                         if root.map_or(base != 0, |_| live & mask(root) == 0) { continue; }
                         let index = seen.entry(id).or_insert_with(|| {
-                            out.push(Owner::new(f.id, c.program.arena.get_expr(id).1, c.ty_of(id)));
+                            out.push((Owner::new(f.id, c.program.arena.get_expr(id).1, c.ty_of(id)), None));
                             out.len() - 1
                         });
-                        out[*index].trusted &= trust != 0;
+                        out[*index].0.trusted &= trust != 0;
                         continue;
                     }
                 };
@@ -390,7 +393,7 @@ fn collect_fn(paths: &Paths<'_>, cfg: &Scfg, facts: &Facts, f: &FnSig, out: &mut
             let i = base + pending.trailing_zeros() as usize;
             let mut owner = owners[i].unwrap();
             if exits & (1 << (i - base)) != 0 { owner.trusted &= scope[i]; }
-            out.push(owner);
+            out.push((owner, (i < n).then_some(i)));
             pending &= pending - 1;
         }
     }

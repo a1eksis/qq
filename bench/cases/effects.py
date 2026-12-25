@@ -378,8 +378,17 @@ Leaf.close() uses io: puts("closed")
 struct Box: item Leaf
 main(): _make()
 _make(): b=Box{Leaf{1}}
+wipe(b *Box): drop_val(b)
+keep(n uint, x Box, y Box) Box { _=n; x }
+struct Raw: n uint
+Raw.close() uses mem: n+=1
+masked(p Raw): trust { use x=Raw{2} }
+visible(): trust { use x=Box{Leaf{1}} }
 """,
-        must_contain=("function 'main'", "io"), selfhost_strict=True,
+        min_count=5, must_contain=("function 'main'", ":5:10: note: implicit cleanup of 'Box' requires io (via main -> _make)",
+                                   ":6:15: note: cleanup of 'Box' requires io", ":7:21: note: implicit cleanup of 'Box' requires io",
+                                   ":10:8: note: implicit cleanup calling 'Raw.close' requires mem", ":11:20: note: cleanup of 'Box' requires io"),
+        selfhost_strict=True,
     ),
     Case(
         "m11_trust_masks_mem_not_io", "cap", "check", "err:E105",
@@ -438,14 +447,19 @@ f3():
         "c9_fnval_pure_err", "cap", "check", "err:E105",
         """say() uses io: puts("hi")
 f(): _ = say
+g(): b=|| puts("hi")
 """,
-        must_contain=("io",),
+        min_count=2, must_contain=(":2:10: note: taking 'say' as a function pointer requires io",
+                                   ":3:11: note: calling builtin 'puts' requires io (via g -> closure)"),
         selfhost_strict=True,
     ),
     Case(
         "c9_glob_init_eff_err", "cap", "check", "err:E105",
         """mut G = alloc(8)
+mut lit = if true: _io() else: 0
+_io() uint { puts("hit"); 1 }
 """,
+        min_count=2, must_contain=(":1:9: note: calling builtin 'alloc' requires mem", ":3:14: note: calling builtin 'puts' requires io"),
         selfhost_strict=True,
     ),
     Case("global_try_optional", "cap", "check", "err:E116", "read() ?uint: 7\nmut G=read()?\n", selfhost_strict=True),
@@ -741,7 +755,8 @@ main() uses io:
  relay(move || { print_u(7) })
  local(move || { 1 })
 """,
-        must_contain=("function 'local' performs undeclared effect(s): io",),
+        must_contain=("function 'local' performs undeclared effect(s): io",
+                      ":4:35: note: calling builtin 'print_u' requires io (via local -> bridge -> both -> closure)"),
         must_not_contain_re=r"(?s)error\[E105\].*error\[E105\]", selfhost_strict=True,
     ),
     Case(
@@ -807,10 +822,10 @@ guarded(p *sync.Pool,f fn(Hook)) uses alloc sync: trust { _=par.pool_submit(p,f,
         "w102_drop_effect_overlap", "cap", "check", "err:E105",
         """struct Hook: n uint
 Hook.close() uses io: print_u(n)
-wrong<T>(x *T) { print_u(9); drop_val(x) }
+wrong<T>(x *T) { drop_val(x); print_u(9) }
 g(x *Hook) uses io: wrong(x)
 """,
-        must_contain=("wrong", "io"), selfhost_strict=True,
+        must_contain=("function 'wrong'", ":3:31: note: calling builtin 'print_u' requires io"), selfhost_strict=True,
     ),
     Case(
         "w102_drop_effect_follows_call", "cap", "check", "err:E105",
@@ -820,7 +835,7 @@ bad(x *Hook): relay(x)
 relay<T>(x *T): discard(x)
 discard<T>(x *T): drop_val(x)
 """,
-        must_contain=("function 'bad'", "io"), selfhost_strict=True,
+        must_contain=("function 'bad'", ":3:15: note: calling 'relay' requires io"), selfhost_strict=True,
     ),
     Case(
         "w102_chan_drop_effect", "cap", "check", "err:E105",
@@ -833,7 +848,9 @@ clear(v *vec.Vec<Hook>): v.clear()
 auto() uses alloc: v=vec.new<Hook>()
 guarded(v *vec.Vec<Hook>): trust { v.clear() }
 """,
-        must_contain=("function 'bad'", "function 'clear'", "function 'auto'", "mem"),
+        must_contain=("function 'bad'", "function 'clear'", "function 'auto'",
+                      ":6:26: note: calling 'vec.Vec.clear' requires mem",
+                      ":7:20: note: implicit cleanup calling 'vec.Vec.close' requires mem"),
         must_not_contain_re="function 'guarded'", selfhost_strict=True,
     ),
     Case(

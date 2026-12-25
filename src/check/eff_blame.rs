@@ -5,6 +5,7 @@ use super::fx::*;
 use super::safety_util::std_short_name;
 use super::*;
 use crate::span::EffectOrigin;
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 const BIT_ORDER: [Effects; 8] = [
@@ -25,6 +26,8 @@ struct BlameScan<'a, 'b> {
     bit: Effects,
     recv_mem: Option<ExprId>,
     eff_name: &'static str,
+    plain: bool,
+    first_call: Option<&'a Cell<Option<(Span, FnId)>>>,
 }
 
 impl Checker<'_> {
@@ -32,7 +35,7 @@ impl Checker<'_> {
         let f = &self.fns[fi];
         if f.is_test { return format!("test \"{}\"", f.name); }
         if f.recv.is_some_and(|s| self.types.owned_invoke(s).is_some())
-            || self.fn_captures.contains_key(&f.id) || f.name.starts_with("__clos_")
+            || self.fn_captures.contains_key(&f.id) || f.name.starts_with("__clos_") || f.name.starts_with("__lam_")
         {
             return "closure".into();
         }
@@ -78,21 +81,17 @@ impl Checker<'_> {
             .map(|fi| self.clean_fn_label(fi)).collect()
     }
 
+    fn plain_effect(&self, fi: usize, bit: Effects) -> bool {
+        self.fn_type_subst.contains_key(&FnId(fi as u32)) && self.type_only.get(&fi).is_none_or(|m| m.0 & bit.0 == 0)
+    }
+
     fn can_follow_edge(&self, caller_fi: usize, ci: usize, trusted: bool, kind: EdgeKind, bit: Effects) -> bool {
         if trusted && bit == Effects::MEM { return false; }
         let cal = &self.fns[ci];
         if cal.effective_effects().0 & bit.0 == 0 { return false; }
         let caller = FnId(caller_fi as u32);
-        let plain = self.fn_type_subst.contains_key(&caller)
-            && self.type_only.get(&caller_fi).is_none_or(|m| m.0 & bit.0 == 0);
-        if plain && (kind == EdgeKind::TypeDependent || self.forwarded_effects(Some(caller), ci).0 & bit.0 != 0) { return false; }
+        if self.plain_effect(caller_fi, bit) && (kind == EdgeKind::TypeDependent || self.forwarded_effects(Some(caller), ci).0 & bit.0 != 0) { return false; }
         cal.is_private || self.drops.helpers.contains_key(&cal.id) || (cal.is_mono && cal.declared_effects.0 & bit.0 == 0)
-    }
-
-    fn is_public_eff_callee(&self, fid: FnId, bit: Effects) -> bool {
-        let f = &self.fns[fid.0 as usize];
-        !f.is_private && !self.drops.helpers.contains_key(&fid)
-            && (f.declared_effects.0 & bit.0 != 0 || (!f.is_mono && f.inferred_effects.0 & bit.0 != 0))
     }
 
     pub(super) fn blame_fn_effect_with_len(&self, arena: &Arena, root: usize, missing: Effects, len_site: Option<Span>) -> Option<EffectOrigin> {
@@ -146,13 +145,12 @@ impl Checker<'_> {
     pub(super) fn blame_global_effect(&self, arena: &Arena, from_mod: usize, init: ExprId, eff: Effects) -> Option<EffectOrigin> {
         let bit = first_missing_bit(eff);
         let eff_name = bit.names().first().copied().unwrap_or("mem");
-        let scan = BlameScan { ck: self, arena, from_mod, bit, recv_mem: None, eff_name };
+        let first_call = Cell::default();
+        let scan = BlameScan { ck: self, arena, from_mod, bit, recv_mem: None, eff_name, plain: false, first_call: Some(&first_call) };
         if let Some((span, reason)) = scan.expr(init, false) {
             return Some(EffectOrigin { span, reason, chain: Vec::new() });
         }
-        let mut callee = None;
-        scan.first_eff_callee(init, false, &mut callee);
-        let (span, fid) = callee?;
+        let (span, fid) = first_call.get()?;
         if let Some(mut orig) = self.blame_fn_effect(arena, fid.0 as usize, bit) {
             if orig.chain.is_empty() { orig.chain.push(self.clean_fn_label(fid.0 as usize)); }
             return Some(orig);
@@ -161,7 +159,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn blame_std_recv_in_expr(&self, arena: &Arena, from_mod: usize, init: ExprId, recv: ExprId) -> Option<EffectOrigin> {
-        let scan = BlameScan { ck: self, arena, from_mod, bit: Effects::MEM, recv_mem: Some(recv), eff_name: "mem" };
+        let scan = BlameScan { ck: self, arena, from_mod, bit: Effects::MEM, recv_mem: Some(recv), eff_name: "mem", plain: false, first_call: None };
         scan.expr(init, false).map(|(span, reason)| EffectOrigin { span, reason, chain: Vec::new() })
     }
 
@@ -171,19 +169,24 @@ impl Checker<'_> {
             .or_else(|| self.fn_bodies.iter().find(|b| b.0.0 as usize == fi))?;
         let from_mod = self.fns[fi].module;
         let eff_name = bit.names().first().copied().unwrap_or("mem");
-        let scan = BlameScan { ck: self, arena, from_mod, bit, recv_mem: self.std_recv_mem_sites.get(&fi).copied(), eff_name };
+        let scan = BlameScan { ck: self, arena, from_mod, bit, eff_name, recv_mem: self.std_recv_mem_sites.get(&fi).copied(),
+            plain: self.plain_effect(fi, bit), first_call: None };
         for &r in &body.2 { if let Some(hit) = scan.expr(r, false) { return Some(hit); } }
         if let Some(hit) = scan.stmts(&body.4, false) { return Some(hit); }
         for &e in &body.3 { if let Some(hit) = scan.expr(e, false) { return Some(hit); } }
-        let caller = FnId(fi as u32);
-        for o in &self.drops.implicit.owners {
-            if o.caller == caller && (!o.trusted || bit != Effects::MEM)
-                && let Some(cf) = o.method && self.is_public_eff_callee(cf, bit)
-            {
-                return Some((o.span, format!("implicit cleanup calling '{}' requires {eff_name}", self.fmt_callee_name(from_mod, cf))));
-            }
-        }
-        None
+        if scan.plain { return None; }
+        let (sig, drops) = (&self.fns[fi], &self.drops.implicit);
+        drops.owners.iter().enumerate().find_map(|(i, o)| {
+            if o.caller != sig.id { return None; }
+            let (mut span, reason) = scan.cleanup(o.method?, o.trusted, o.span, "implicit cleanup")?;
+            if span == sig.span
+                && let Some(pi) = (0..sig.params.len()).find(|&pi| drops.by_site.get(&implicit::Binding::Param(sig.id, pi)) == Some(&i))
+                && let Some(p) = self.modules[from_mod].decls.iter().find_map(|d| match d {
+                    Decl::Fn(fd) if fd.span == sig.span => fd.params.get(pi),
+                    _ => None,
+                }) { span = p.span; }
+            Some((span, reason))
+        })
     }
 
     fn std_ptr_field_needs_mem(&self, from_mod: usize, sid: StructId, fty: TyId) -> bool {
@@ -196,6 +199,18 @@ impl Checker<'_> {
 }
 
 impl BlameScan<'_, '_> {
+    fn cleanup(&self, cf: FnId, in_trust: bool, span: Span, kind: &str) -> Option<(Span, String)> {
+        if in_trust && self.bit == Effects::MEM { return None; }
+        if self.ck.fns[cf.0 as usize].effective_effects().0 & self.bit.0 == 0 { return None; }
+        // A structural helper is shared across owners. Its span is just the first use.
+        let reason = if let Some(&ty) = self.ck.drops.helpers.get(&cf) {
+            format!("{kind} of '{}' requires {}", self.ck.types.display(ty), self.eff_name)
+        } else {
+            format!("{kind} calling '{}' requires {}", self.ck.fmt_callee_name(self.from_mod, cf), self.eff_name)
+        };
+        Some((span, reason))
+    }
+
     fn foreign_std_field(&self, mut target: ExprId) -> Option<(StructId, String, Span)> {
         for _ in 0..32 {
             let (e, sp) = self.arena.get_expr(target);
@@ -233,11 +248,8 @@ impl BlameScan<'_, '_> {
                 self.ck.ty_has_no_empty(self.from_mod, vt, &mut Vec::new())
                     .then(|| (span, format!("uninitialized protected std type '{}' requires mem", self.ck.types.display(vt))))
             }
-            Stmt::UseBind { value, .. } => self.expr(*value, in_trust).or_else(|| {
-                let cf = *self.ck.stmt_close.get(&sid)?;
-                ((!in_trust || self.bit != Effects::MEM) && self.ck.is_public_eff_callee(cf, self.bit))
-                    .then(|| (span, format!("cleanup calling '{}' requires {}", self.ck.fmt_callee_name(self.from_mod, cf), self.eff_name)))
-            }),
+            Stmt::UseBind { value, .. } => self.expr(*value, in_trust)
+                .or_else(|| self.cleanup(*self.ck.stmt_close.get(&sid)?, in_trust, span, "cleanup")),
             Stmt::Assign { target, op, value } => self.check_lval_mem(*target, matches!(op, AssignOp::Add | AssignOp::Sub), span, in_trust)
                 .or_else(|| self.expr(*target, in_trust))
                 .or_else(|| self.expr(*value, in_trust)),
@@ -281,6 +293,11 @@ impl BlameScan<'_, '_> {
         let (e, span) = self.arena.get_expr(id);
         if self.bit == Effects::ALLOC && self.ck.erased.sites.contains(&id) {
             return Some((span, "boxing 'OwnedFn' closure requires alloc".into()));
+        }
+        if !matches!(e, Expr::Lambda { .. }) && let Some(&ExprRes::FnVal(fid)) = self.ck.expr_res.get(&id)
+            && self.ck.fns[fid.0 as usize].effective_effects().0 & self.bit.0 != 0
+        {
+            return Some((span, format!("taking '{}' as a function pointer requires {}", self.ck.fmt_callee_name(self.from_mod, fid), self.eff_name)));
         }
         match e {
             Expr::Trust { body, .. } => if self.bit == Effects::MEM { None } else { self.stmts(body, true) },
@@ -415,6 +432,9 @@ impl BlameScan<'_, '_> {
                 Some(&ExprRes::ExternFn(eid)) if (self.ck.externs[eid.0 as usize].effects.0 | Effects::MEM.0) & self.bit.0 != 0 => {
                     return Some((span, format!("calling extern '{}' requires {}", self.ck.externs[eid.0 as usize].name, self.eff_name)));
                 }
+                Some(&ExprRes::Builtin(Builtin::DropVal(Some(cf)))) if !self.plain => {
+                    if let Some(hit) = self.cleanup(cf, in_trust, span, "cleanup") { return Some(hit); }
+                }
                 Some(&ExprRes::Builtin(Builtin::Cast(t))) if self.bit == Effects::MEM => {
                     if let Some(a0) = args.first() && self.ck.cast_needs_mem_flag(self.ck.expr_ty[a0.value.0 as usize], t, self.ck.const_arr_exprs.contains(&a0.value)) {
                         return Some((span, "unsafe cast requires mem".into()));
@@ -428,7 +448,12 @@ impl BlameScan<'_, '_> {
                     if self.bit == Effects::MEM && let Some(vty) = self.ck.map_entry_val(fid) && self.ck.ty_has_no_empty(self.from_mod, vty, &mut Vec::new()) {
                         return Some((span, "calling 'Map.entry' with protected std value type requires mem".into()));
                     }
-                    if self.ck.is_public_eff_callee(fid, self.bit) {
+                    let fi = fid.0 as usize;
+                    let f = &self.ck.fns[fi];
+                    if let Some(first) = self.first_call && first.get().is_none() && f.effective_effects().0 & self.bit.0 != 0 { first.set(Some((span, fid))); }
+                    // An invoked callback has its own source body. Follow it to the actual operation.
+                    let forwarded = !self.plain && self.ck.forwarded_effects(None, fi).0 & self.bit.0 != 0;
+                    if !f.is_private && (forwarded || f.declared_effects.0 & self.bit.0 != 0 || (!f.is_mono && f.inferred_effects.0 & self.bit.0 != 0)) {
                         return Some((span, format!("calling '{}' requires {}", self.ck.fmt_callee_name(self.from_mod, fid), self.eff_name)));
                     }
                 }
@@ -469,29 +494,6 @@ impl BlameScan<'_, '_> {
                     Some(&ExprRes::SelfField(sid, _) | &ExprRes::WithField(_, sid, _)) if self.ck.types.structs[sid.0 as usize].packed),
                 _ => return false,
             }
-        }
-    }
-
-    fn first_eff_callee(&self, id: ExprId, in_trust: bool, out: &mut Option<(Span, FnId)>) {
-        if out.is_some() { return; }
-        let (e, span) = self.arena.get_expr(id);
-        match e {
-            Expr::Trust { body, .. } if self.bit != Effects::MEM => {
-                for &sid in body { if let Stmt::Expr(e) = self.arena.get_stmt(sid).0 { self.first_eff_callee(*e, true, out); } }
-            }
-            Expr::Call { callee, args, .. } => {
-                if (!in_trust || self.bit != Effects::MEM)
-                    && let Some(&ExprRes::Fn(fid) | &ExprRes::MethodCall { func: fid, .. }) = self.ck.expr_res.get(&id).or_else(|| self.ck.expr_res.get(callee))
-                    && self.ck.fns[fid.0 as usize].effective_effects().0 & self.bit.0 != 0
-                { *out = Some((span, fid)); return; }
-                self.first_eff_callee(*callee, in_trust, out);
-                for a in args { self.first_eff_callee(a.value, in_trust, out); }
-            }
-            Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Deref(inner) | Expr::AddrOf(inner) | Expr::Try(inner) | Expr::Field { base: inner, .. } => self.first_eff_callee(*inner, in_trust, out),
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } => { self.first_eff_callee(*lhs, in_trust, out); self.first_eff_callee(*rhs, in_trust, out); }
-            Expr::StructLit { fields, .. } => for f in fields { self.first_eff_callee(f.value, in_trust, out); },
-            Expr::ArrayLit(es) => for &el in es { self.first_eff_callee(el, in_trust, out); },
-            _ => {}
         }
     }
 }

@@ -2,8 +2,8 @@
 import ast.*; import safety_util.*; import tys.*
 
 struct Origin: loc SourceLoc, reason str, cs, cn uint
-struct _Hit: ok bool, loc SourceLoc, reason str
-struct _Scan: sm *Sema, from_mod, bit, recv_mem uint, eff_name str
+struct _Hit: ok bool, loc SourceLoc, reason str, callee ?uint
+struct _Scan: sm *Sema, from_mod, bit, recv_mem uint, eff_name str, plain, follow_calls bool
 
 _first_bit(missing uint) uint:
  bits uint[8] = [EFF_MEM, EFF_ALLOC, EFF_IO, EFF_NET, EFF_MMIO, EFF_PANIC, EFF_SYNC, EFF_STATE]
@@ -22,7 +22,7 @@ _strip_mono(s str) str:
 _clean_fn_label(sm *Sema, fi uint) str uses alloc mem:
  f = &sm.fns[fi]
  if f.is_test: return pool.join3(&sm.ctx.sp, "test \"", f.name, "\"")
- if (f.recv != NO && owned.invoke(sm, f.recv) != NO) || f.cap_n > 0 || str.starts_with(f.name, "__clos_"): return "closure"
+ if (f.recv != NO && owned.invoke(sm, f.recv) != NO) || f.cap_n > 0 || str.starts_with(f.name, "__clos_") || str.starts_with(f.name, "__lam_"): return "closure"
  nm = _strip_mono(if f.is_mono && f.decl != 0: sm.ctx.fndecls[(f.decl as uint) - 1].name else: f.name)
  if f.recv == NO: return nm
  if f.recv >= RECV_ENUM:
@@ -45,10 +45,7 @@ _fmt_std_struct(sm *Sema, sid uint) str uses alloc mem:
  if mn.len == 0: mn = sm.ctx.mods[smod].name
  pool.join3(&sm.ctx.sp, mn, ".", if is_m: onm else: _strip_mono(nm))
 
-_is_pub_eff_callee(sm *Sema, fid, bit uint) bool:
- if fid >= sm.fns.len || drop_plan.is_helper(sm, fid): return false
- f = &sm.fns[fid]
- !f.is_priv && ((f.decl_eff & bit) != 0 || (!f.is_mono && (f.inf_eff & bit) != 0))
+_plain_effect(f FnInfo, bit uint) bool: f.is_mono && f.sub_n > 0 && (f.type_eff & bit) == 0
 
 _push_chain(sm *Sema, root, leaf uint, parent *map.U64Map) (uint, uint) uses alloc mem:
  use nodes = vec.new<uint>(); cur = leaf
@@ -66,8 +63,7 @@ _can_follow(sm *Sema, caller_fi uint, ed chk.EffEdge, bit uint) bool uses alloc:
  if ed.in_trust && bit == EFF_MEM: return false
  cal = sm.fns[ed.callee]
  if (fn_eff(cal) & bit) == 0: return false
- f = sm.fns[caller_fi]; plain = f.is_mono && f.sub_n > 0 && (f.type_eff & bit) == 0
- if plain && (ed.by_type || (owned.forwarded_effects(sm, caller_fi, ed.callee) & bit) != 0): return false
+ if _plain_effect(sm.fns[caller_fi], bit) && (ed.by_type || (owned.forwarded_effects(sm, caller_fi, ed.callee) & bit) != 0): return false
  cal.is_priv || drop_plan.is_helper(sm, ed.callee) || (cal.is_mono && (cal.decl_eff & bit) == 0)
 
 _rev_edges(fc *chk.FnCtx, fi uint, out *Vec<chk.EffEdge>) uses alloc:
@@ -166,11 +162,7 @@ _scan_stmt(sc _Scan, sid uint, in_trust bool) _Hit uses alloc mem:
   return _Hit{}
  if k == SK_USE:
   h = _scan_expr(sc, st.a, in_trust); if h.ok: return h
-  cf = sm.sinfo[sid].extra
-  if (!in_trust || sc.bit != EFF_MEM) && cf != NO && _is_pub_eff_callee(sm, cf, sc.bit):
-   msg = f"cleanup calling '{_fmt_callee(sm, sc.from_mod, cf)}' requires {sc.eff_name}"
-   return _Hit{true, loc, ctx.sp.take(&msg)}
-  return _Hit{}
+  return _drop_hit(sc, sm.sinfo[sid].extra, in_trust, loc, "cleanup")
  if k == SK_ASSIGN:
   h = _lval_mem(sc, st.a, st.b == AO_ADD || st.b == AO_SUB, loc, in_trust); if h.ok: return h
   h = _scan_expr(sc, st.a, in_trust); if h.ok: return h
@@ -212,7 +204,10 @@ _scan_call(sc _Scan, id uint, ex Expr, in_trust bool) _Hit uses alloc mem:
    xe = sm.externs[cei.r1]
    if ((xe.eff | EFF_MEM) & sc.bit) != 0 { msg = f"calling extern '{xe.name}' requires {sc.eff_name}"; return _Hit{true, loc, ctx.sp.take(&msg)} }
   elif rk == RK_BUILTIN:
-   if cei.r1 == BI_CAST && sc.bit == EFF_MEM && ex.ival > 0:
+   if cei.r1 == BI_DROP_VAL && !sc.plain:
+    h = _drop_hit(sc, cei.r2, in_trust, loc, "cleanup")
+    if h.ok: return h
+   elif cei.r1 == BI_CAST && sc.bit == EFF_MEM && ex.ival > 0:
     if (sm.einfo[ctx.cargs[ex.d].val].mem_ops & MEM_CAST) != 0: return _Hit{true, loc, "unsafe cast requires mem"}
    elif (pkg_audit.builtin_effects(cei.r1) & sc.bit) != 0:
     ce = ctx.exprs[ex.a]; bn = if ce.kind == EK_IDENT: ce.s else: "builtin"
@@ -223,7 +218,11 @@ _scan_call(sc _Scan, id uint, ex Expr, in_trust bool) _Hit uses alloc mem:
    if sc.bit == EFF_MEM:
     ev = safety_flags.map_entry_val(sm, fid)
     if ev != NO && safety_chk.has_no_empty_std(sm, sc.from_mod, ev, 0): return _Hit{true, loc, "calling 'Map.entry' with protected std value type requires mem"}
-   if _is_pub_eff_callee(sm, fid, sc.bit):
+   f = &sm.fns[fid]
+   if sc.follow_calls && (fn_eff(*f) & sc.bit) != 0: return _Hit{true, loc, "", fid}
+   // An invoked callback has its own source body. Follow it to the actual operation.
+   forwarded = !sc.plain && (owned.forwarded_effects(sm, NO, fid) & sc.bit) != 0
+   if !f.is_priv && (forwarded || (f.decl_eff & sc.bit) != 0 || (!f.is_mono && (f.inf_eff & sc.bit) != 0)):
     msg = f"calling '{_fmt_callee(sm, sc.from_mod, fid)}' requires {sc.eff_name}"
     return _Hit{true, loc, ctx.sp.take(&msg)}
   elif rk == RK_IFACE_CALL:
@@ -244,6 +243,9 @@ _scan_expr(sc _Scan, id uint, in_trust bool) _Hit uses alloc mem:
  if sc.bit == EFF_ALLOC && sm.erased.by_site.has(id): return _Hit{true, loc, "boxing 'OwnedFn' closure requires alloc"}
  if k == EK_TRUST: return if sc.bit == EFF_MEM: _Hit{} else: _scan_stmts(sc, ex.a, ex.b, true)
  if k == EK_LAMBDA: return _Hit{}
+ if ei.rk == RK_FNVAL && (fn_eff(sm.fns[ei.r1]) & sc.bit) != 0:
+  msg = f"taking '{_fmt_callee(sm, sc.from_mod, ei.r1)}' as a function pointer requires {sc.eff_name}"
+  return _Hit{true, loc, ctx.sp.take(&msg)}
  if k == EK_IDENT:
   if sc.bit == EFF_STATE && ei.rk == RK_GLOBAL { msg = f"accessing mutable global '{sm.globals[ei.r1].name}' requires state"; return _Hit{true, loc, ctx.sp.take(&msg)} }
   if sc.bit == EFF_MEM && !in_trust && ei.rk == RK_WITH_FIELD:
@@ -315,38 +317,50 @@ _scan_expr(sc _Scan, id uint, in_trust bool) _Hit uses alloc mem:
  if k == EK_CATCH { h = _scan_expr(sc, ex.a, in_trust); if h.ok: return h; for i..ex.c { ca = ctx.carms[ex.b + i]; h = _scan_stmts(sc, ca.b_s, ca.b_n, in_trust); if h.ok: return h }; return _Hit{} }
  _Hit{}
 
-_drop_hit(sm *Sema, from_mod, cf, bit uint, in_trust bool, loc SourceLoc, eff_name str) _Hit uses alloc mem:
- if cf == NO || (in_trust && bit == EFF_MEM) || !_is_pub_eff_callee(sm, cf, bit): return _Hit{}
- msg = f"implicit cleanup calling '{_fmt_callee(sm, from_mod, cf)}' requires {eff_name}"
+_drop_hit(sc _Scan, cf uint, in_trust bool, loc SourceLoc, kind str="implicit cleanup") _Hit uses alloc mem:
+ sm = sc.sm
+ if cf >= sm.fns.len || (in_trust && sc.bit == EFF_MEM) || (fn_eff(sm.fns[cf]) & sc.bit) == 0: return _Hit{}
+ // A structural helper is shared across owners. Its location is just the first use.
+ ty = drop_plan.helper_ty(sm, cf)
+ msg = if ty != NO: f"{kind} of '{sm.fmt_ty(ty)}' requires {sc.eff_name}"
+ else: f"{kind} calling '{_fmt_callee(sm, sc.from_mod, cf)}' requires {sc.eff_name}"
  _Hit{true, loc, sm.ctx.sp.take(&msg)}
 
-_drop_trigger(sm *Sema, fi, from_mod, bit uint, eff_name str) _Hit uses alloc mem:
- if !drop_plan.fn_has_drops(sm, fi): return _Hit{}
+_drop_trigger(sc _Scan, fi uint) _Hit uses alloc mem:
+ sm = sc.sm
+ if sc.plain || !drop_plan.fn_has_drops(sm, fi): return _Hit{}
  ls = sm.drops.fn_loc_s[fi]
  for lid..sm.drops.fn_loc_n[fi]:
   ld = sm.drops.loc_drops[ls + lid]
-  h = _drop_hit(sm, from_mod, ld.cfid, bit, ld.in_trust, SourceLoc{ld.fi, ld.ln, ld.col}, eff_name); if h.ok: return h
+  h = _drop_hit(sc, ld.cfid, ld.in_trust, SourceLoc{ld.fi, ld.ln, ld.col})
+  if h.ok:
+   if ld.is_param && sm.fns[fi].decl != 0:
+    fd = sm.ctx.fndecls[(sm.fns[fi].decl as uint) - 1]
+    if lid < fd.par_n:
+     p = sm.ctx.params[fd.par_s + lid]
+     h.loc = SourceLoc{fd.file, p.line, p.col}
+   return h
  for ui..sm.drops.unp_drops.len:
   ud = sm.drops.unp_drops[ui]
-  if ud.fid == fi { h = _drop_hit(sm, from_mod, ud.cfid, bit, ud.in_trust, SourceLoc{ud.fi, ud.ln, ud.col}, eff_name); if h.ok: return h }
+  if ud.fid == fi { h = _drop_hit(sc, ud.cfid, ud.in_trust, SourceLoc{ud.fi, ud.ln, ud.col}); if h.ok: return h }
  for pi..sm.drops.pend_drops.len:
   pd = sm.drops.pend_drops[pi]
-  if pd.fid == fi { if raw = sm.drops.pend_map.get(pd.eid) { h = _drop_hit(sm, from_mod, raw & 0x0fffffff, bit, pd.in_trust, SourceLoc{pd.fi, pd.ln, pd.col}, eff_name); if h.ok: return h } }
+  if pd.fid == fi { if raw = sm.drops.pend_map.get(pd.eid) { h = _drop_hit(sc, raw & 0x0fffffff, pd.in_trust, SourceLoc{pd.fi, pd.ln, pd.col}); if h.ok: return h } }
  for ri..sm.drops.rep_acts.len:
   ra = sm.drops.rep_acts[ri]
   if ra.fid == fi:
    loc = if ra.target != NO { e = sm.ctx.exprs[ra.target]; SourceLoc{e.file, e.line, e.col} } else: SourceLoc{sm.fns[fi].file, sm.fns[fi].line, sm.fns[fi].col}
-   h = _drop_hit(sm, from_mod, ra.cfid, bit, ra.in_trust, loc, eff_name); if h.ok: return h
+   h = _drop_hit(sc, ra.cfid, ra.in_trust, loc); if h.ok: return h
  _Hit{}
 
 _direct_trigger(sm *Sema, fi, bit uint) _Hit uses alloc mem:
  if drop_plan.is_helper(sm, fi): return _Hit{}
  f = sm.fns[fi]; rm = sm.std_recv_mem.get(fi) ?? NO
- sc = _Scan{=sm from_mod=f.module =bit recv_mem=rm eff_name=_bit_name(bit)}
+ sc = _Scan{=sm from_mod=f.module =bit recv_mem=rm eff_name=_bit_name(bit) plain=_plain_effect(f, bit)}
  for i..f.req_n { h = _scan_expr(sc, sm.ctx.ids[f.req_s + i], false); if h.ok: return h }
  h = _scan_stmts(sc, f.body_s, f.body_n, false); if h.ok: return h
  for i..f.ens_n { h = _scan_expr(sc, sm.ctx.ids[f.ens_s + i], false); if h.ok: return h }
- _drop_trigger(sm, fi, f.module, bit, sc.eff_name)
+ _drop_trigger(sc, fi)
 
 blame_fn_effect(fc *chk.FnCtx, root, missing uint) Origin uses alloc mem:
  sm = fc.sm; bit = _first_bit(missing)
@@ -402,28 +416,6 @@ emit_fn_miss(fc *chk.FnCtx, fid, miss uint, hint str, site SourceLoc) uses alloc
  fd = &sm.ctx.fndecls[(f.decl as uint) - 1]; fk = if fd.eff_at == fd.err_at: FX_ADD_EFF else: FX_MORE_EFF
  err_fix_at(sm.ctx, "E105", f.file, f.line, f.col, msg, fk, fd.eff_at as uint, ms, origin=orig.loc, origin_reason=orig.reason, origin_cs=orig.cs, origin_cn=orig.cn)
 
-_first_eff_callee(sm *Sema, id, bit uint, in_trust bool) (uint, SourceLoc):
- if id == NO || id >= sm.ctx.exprs.len: return (NO, SourceLoc{})
- ex = sm.ctx.exprs[id]; k = ex.kind
- if k == EK_TRUST:
-  if bit == EFF_MEM: return (NO, SourceLoc{})
-  for i..ex.b { st = sm.ctx.stmts[sm.ctx.ids[ex.a + i]]; if st.kind == SK_EXPR { fid, loc = _first_eff_callee(sm, st.a, bit, true); if fid != NO: return (fid, loc) } }
-  return (NO, SourceLoc{})
- if k == EK_CALL:
-  if !in_trust || bit != EFF_MEM:
-   cei = sm.einfo[ex.a]
-   if (cei.rk in RK_FN, RK_METHOD) && (fn_eff(sm.fns[cei.r1]) & bit) != 0: return (cei.r1, SourceLoc{ex.file, ex.line, ex.col})
-  fid, loc = _first_eff_callee(sm, ex.a, bit, in_trust); if fid != NO: return (fid, loc)
-  for i..ex.ival { fid, loc = _first_eff_callee(sm, sm.ctx.cargs[ex.d + i].val, bit, in_trust); if fid != NO: return (fid, loc) }
-  return (NO, SourceLoc{})
- if k in EK_UNARY, EK_CAST: return _first_eff_callee(sm, ex.b, bit, in_trust)
- if k in EK_DEREF, EK_ADDROF, EK_TRY, EK_FIELD: return _first_eff_callee(sm, ex.a, bit, in_trust)
- if k == EK_BINARY { fid, loc = _first_eff_callee(sm, ex.b, bit, in_trust); if fid != NO: return (fid, loc); return _first_eff_callee(sm, ex.c, bit, in_trust) }
- if k in EK_INDEX, EK_COALESCE { fid, loc = _first_eff_callee(sm, ex.a, bit, in_trust); if fid != NO: return (fid, loc); return _first_eff_callee(sm, ex.b, bit, in_trust) }
- if k == EK_STRUCT { for i..ex.c { fid, loc = _first_eff_callee(sm, sm.ctx.lfields[ex.b + i].val, bit, in_trust); if fid != NO: return (fid, loc) }; return (NO, SourceLoc{}) }
- if k == EK_ARRAY { for i..ex.b { fid, loc = _first_eff_callee(sm, sm.ctx.ids[ex.a + i], bit, in_trust); if fid != NO: return (fid, loc) }; return (NO, SourceLoc{}) }
- (NO, SourceLoc{})
-
 emit_glob_miss(fc *chk.FnCtx, gi, eff uint) uses alloc mem io:
  sm = fc.sm; g = sm.globals[gi]
  msg = pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g.name, "' initializer performs disallowed effect(s): "), fmt_eff(&sm.ctx.sp, eff))
@@ -445,10 +437,13 @@ resolve_glob_origins(fc *chk.FnCtx) uses alloc mem io:
    h = _scan_expr(sc, gval, false)
    if h.ok: orig = Origin{h.loc, h.reason, 0, 0}
    else:
-    fid, loc = _first_eff_callee(sm, gval, bit, false)
-    if fid != NO:
+    sc.follow_calls = true
+    h = _scan_expr(sc, gval, false)
+    if fid = h.callee:
      orig = blame_fn_effect(fc, fid, bit)
-     if orig.loc.line == 0 { msg2 = f"calling '{_fmt_callee(sm, gmod, fid)}' requires {eff_name}"; orig = Origin{loc, sm.ctx.sp.take(&msg2), 0, 0} }
+     if orig.loc.line == 0:
+      msg2 = f"calling '{_fmt_callee(sm, gmod, fid)}' requires {eff_name}"
+      orig = Origin{h.loc, sm.ctx.sp.take(&msg2), 0, 0}
   sm.ctx.diags[di].origin = orig.loc; sm.ctx.diags[di].origin_reason = orig.reason
   sm.ctx.diags[di].origin_cs = orig.cs; sm.ctx.diags[di].origin_cn = orig.cn
   if !sm.ctx.quiet: print_diag(sm.ctx, sm.ctx.diags[di])

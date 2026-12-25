@@ -39,7 +39,7 @@ pub(super) fn from_scfg(tys_len: usize, facts: &Facts, sum: &Summary) -> Validat
 }
 
 enum CutoverInputs {
-    Resolve(Vec<implicit::Owner>),
+    Resolve(Vec<scfg::drop_effects::Cleanup>),
     Ready(ValidationFacts),
 }
 
@@ -114,9 +114,11 @@ impl Checker<'_> {
                 CutoverInputs::Ready(facts) => break facts,
                 CutoverInputs::Resolve(owners) => owners,
             };
-            for mut owner in owners {
+            for (mut owner, param) in owners {
                 owner.method = self.lookup_close_fn(arena, owner.ty, owner.span, true);
-                self.drops.implicit.owners.push(owner);
+                let plan = &mut self.drops.implicit;
+                if let Some(i) = param { plan.by_site.insert(implicit::Binding::Param(owner.caller, i), plan.owners.len()); }
+                plan.owners.push(owner);
             }
             if self.fn_bodies.len() > end {
                 if !self.infer_close_suffix(arena, ctx, end) { return; }

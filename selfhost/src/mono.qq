@@ -1,6 +1,6 @@
 /// Type resolution, struct/enum layout, and generic monomorphization.
 
-import ast.*; import pool.*; import tys.*
+import ast.*; import mono_name; import pool.*; import tys.*
 MAX_MONO_DEPTH = 64
 MAX_MONO_TOTAL = 8192
 
@@ -37,19 +37,8 @@ _mono_ok(sm const *Sema, args const []uint) bool:
  for arg in args { if !_ty_mono_ok(sm, arg, 0, &budget): return false }
  true
 
-try_mangle(sm *Sema, base str, args const []uint, fi, ln, col uint, rep bool) str uses alloc mem io:
- n = base.len
- for i..args.len { if n > 4096 { break }; n += 1 + str.digits10(args[i]) }
- if n > 4096 { emit_mono_limit(sm, fi, ln, col, rep, "generic specialization name exceeds 4096 bytes"); return "" }
- out = sm.ctx.sp.alloc_bytes(n)[..n]
- if base.len > 0: memcpy(out.ptr, base.ptr, base.len)
- // fmt_u64 writes into the tail, so fill the suffix from right to left.
- i = args.len
- while i > 0:
-  i--
-  n -= str.fmt_u64(args[i], out[..n]).len + 1
-  out[n] = '$'
- out as str
+try_mangle(sm *Sema, base str, args const []uint, fi, ln, col uint, rep bool) str uses alloc mem:
+ mono_name.try_mangle(sm, base, args)
 
 subst_lookup(sm *Sema, ss uint, sn uint, nm str) uint:
  for i..sn:
@@ -185,6 +174,11 @@ _inst_type(sm *Sema, tmi uint, nm str, args const []uint, is_enum bool, fi, ln, 
  if !is_enum && !diag_hints.check_map_key(sm, tmi, nm, args, fi, ln, col, rep): return NO
  mnm = try_mangle(sm, nm, args, fi, ln, col, rep)
  if mnm.len == 0: return NO
+ if mono_name.is_compact_name(mnm):
+  k = key_mi(&sm.ctx.sp, tmi, mnm)
+  if sm.struct_map.has(k) || sm.enum_map.has(k) || sm.iface_map.has(k):
+   emit_mono_limit(sm, fi, ln, col, rep, "generic specialization name fingerprint collision")
+   return NO
  os = sm.tids.len; sm.tids.extend_slice(args)
  ss = push_subst(sm, dl.a, args)
  sm.mono_depth++

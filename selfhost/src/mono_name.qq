@@ -1,0 +1,155 @@
+/// Generic specialization names and stable compact identities.
+import ast.*; import pool.*; import tys.*
+
+_push(out *str.Buf,s str):
+ if out.len>4096: return
+ if s.len<=4096-out.len: out.push(s)
+ else: for _ in 0..4097-out.len: out.push_byte('_')
+
+_push_name(out *str.Buf,s str):
+ if out.len>4096: return
+ for b in s:
+  if ('0'<=b<='9')||('A'<=b<='Z')||('a'<=b<='z'): out.push_byte(b)
+  else: out.push_byte('_')
+  if out.len>4096: return
+
+_mangle_ty(sm const *Sema,id uint,out *str.Buf):
+ if out.len>4096: return
+ if id<=T_BYTES:
+  _push(out,match id { T_ERR:"err",T_VOID:"void",T_BOOL:"bool",T_U8:"u8",T_U16:"u16",T_U32:"u32",T_U64:"u64",T_I8:"i8",T_I16:"i16",T_I32:"i32",T_I64:"i64",T_F32:"f32",T_F64:"f64",T_STR:"str",_:"bytes" })
+  return
+ t=sm.tys[id]
+ if t.kind==K_INT { out.push(if t.flag:"i" else:"u"); out.push_u64(t.a); return }
+ if t.kind==K_FLOAT { out.push("f"); out.push_u64(t.a); return }
+ if t.kind==K_PTR||t.kind==K_SLICE:
+  _push(out,if t.kind==K_PTR: (if t.flag:"cptr_" else:"ptr_") else: (if t.flag:"cslice_" else:"slice_"))
+  _mangle_ty(sm,t.a,out); return
+ if t.kind==K_OPT { out.push("opt_"); _mangle_ty(sm,t.a,out); return }
+ if t.kind==K_ARRAY { out.push("arr_"); out.push_u64(t.b); out.push_byte('_'); _mangle_ty(sm,t.a,out); return }
+ if t.kind==K_STRUCT { _push_name(out,sm.structs[t.a].name); return }
+ if t.kind==K_ENUM { _push_name(out,sm.enums[t.a].name); return }
+ if t.kind==K_IFACE { _push_name(out,sm.ifaces[t.a].name); return }
+ if t.kind==K_FNPTR:
+  out.push("fn")
+  for i..t.b { out.push_byte('_'); _mangle_ty(sm,sm.tids[t.a+i],out) }
+  out.push_byte('_'); _mangle_ty(sm,t.c,out); return
+ if t.kind==K_CLOSURE:
+  out.push("cl"); out.push_u64(clos_eff(t)); out.push_byte('_')
+  for i..t.b { _mangle_ty(sm,sm.tids[t.a+i],out); out.push_byte('_') }
+  _mangle_ty(sm,clos_ret(t),out)
+
+_hash_num(h *crypto.Sha256,v uint):
+ b byte[8]
+ for i..8: b[i]=((v>>(i*8))&255) as byte
+ h.update_bytes(b[..])
+
+_hash_str(h *crypto.Sha256,s str):
+ _hash_num(h,s.len)
+ if s.len>0: h.update_str(s)
+
+_hash_tag(h *crypto.Sha256,v byte):
+ b byte[1]=[v]
+ h.update_bytes(b[..])
+
+_hash_module(sm const *Sema,h *crypto.Sha256,mi uint):
+ _hash_str(h,if mi<sm.ctx.mods.len: sm.ctx.mods[mi].name else: "")
+
+_hash_ty(sm const *Sema,id uint,h *crypto.Sha256):
+ if id==T_ERR { _hash_tag(h,0); return }
+ if id==T_VOID { _hash_tag(h,1); return }
+ if id==T_BOOL { _hash_tag(h,2); return }
+ if id==T_STR { _hash_tag(h,5); return }
+ if id==T_BYTES { _hash_tag(h,6); return }
+ t=sm.tys[id]
+ if t.kind==K_INT { _hash_tag(h,3); _hash_num(h,t.a); _hash_tag(h,t.flag as byte); return }
+ if t.kind==K_FLOAT { _hash_tag(h,4); _hash_num(h,t.a); return }
+ if t.kind==K_PTR||t.kind==K_SLICE:
+  _hash_tag(h,if t.kind==K_PTR: 7 else: 8)
+  _hash_tag(h,t.flag as byte)
+  _hash_ty(sm,t.a,h)
+  return
+ if t.kind==K_ARRAY { _hash_tag(h,9); _hash_num(h,t.b); _hash_ty(sm,t.a,h); return }
+ if t.kind==K_OPT { _hash_tag(h,10); _hash_ty(sm,t.a,h); return }
+ if t.kind==K_STRUCT:
+  si=sm.structs[t.a]
+  if str.starts_with(si.name,"__tup$"):
+   _hash_tag(h,16)
+   _hash_num(h,si.f_n)
+   for i..si.f_n: _hash_ty(sm,sm.sfields[si.f_s+i].ty,h)
+  else:
+   _hash_tag(h,11)
+   _hash_tag(h,si.is_mono as byte)
+   _hash_module(sm,h,if si.is_mono: si.orig_mod else: si.module)
+   _hash_str(h,if si.is_mono: si.orig_name else: si.name)
+   _hash_num(h,if si.is_mono: si.orig_n else: 0)
+   if si.is_mono { for i..si.orig_n: _hash_ty(sm,sm.tids[si.orig_s+i],h) }
+  return
+ if t.kind==K_ENUM:
+  ei=sm.enums[t.a]
+  _hash_tag(h,12)
+  _hash_tag(h,ei.is_mono as byte)
+  _hash_module(sm,h,if ei.is_mono: ei.orig_mod else: ei.module)
+  _hash_str(h,if ei.is_mono: ei.orig_name else: ei.name)
+  _hash_num(h,if ei.is_mono: ei.orig_n else: 0)
+  if ei.is_mono { for i..ei.orig_n: _hash_ty(sm,sm.tids[ei.orig_s+i],h) }
+  return
+ if t.kind==K_IFACE:
+  ii=sm.ifaces[t.a]
+  _hash_tag(h,13)
+  _hash_module(sm,h,ii.module)
+  _hash_str(h,ii.name)
+  return
+ if t.kind==K_FNPTR:
+  _hash_tag(h,14)
+  _hash_num(h,t.b)
+  for i..t.b: _hash_ty(sm,sm.tids[t.a+i],h)
+  _hash_ty(sm,t.c,h)
+  return
+ if t.kind==K_CLOSURE:
+  _hash_tag(h,15)
+  _hash_num(h,clos_eff(t))
+  _hash_num(h,t.b)
+  for i..t.b: _hash_ty(sm,sm.tids[t.a+i],h)
+  _hash_ty(sm,clos_ret(t),h)
+
+compact(sm const *Sema,base str,args const []uint) str uses alloc mem:
+ h=crypto.sha256_init()
+ h.update_str("qq-mono-name-v1")
+ _hash_str(&h,base)
+ _hash_num(&h,args.len)
+ for arg in args: _hash_ty(sm,arg,&h)
+ dig=h.finish_bytes()
+ out=str.buf_with_cap(70)
+ out.push(_compact_prefix(sm,base)); out.push("$h")
+ hex="0123456789abcdef"
+ for b in dig { out.push_byte(hex[(b>>4) as uint]); out.push_byte(hex[(b&15) as uint]) }
+ sm.ctx.sp.take(&out)
+
+_compact_prefix(sm const *Sema,base str) str uses alloc mem:
+ out=str.buf_with_cap(12)
+ for b in base:
+  if out.len>=12: break
+  if ('0'<=b<='9')||('A'<=b<='Z')||('a'<=b<='z')||b=='_': out.push_byte(b)
+  elif out.len==0: out.push_byte('q')
+  else: out.push_byte('_')
+ if out.len==0: out.push_byte('q')
+ sm.ctx.sp.take(&out)
+
+is_compact_name(name str) bool:
+ if name.len<67||name.len>78: return false
+ i=name.len-66
+ if name[i..i+2]!="$h": return false
+ for b in name[i+2..]:
+  if !((('0'<=b<='9')||('a'<=b<='f'))): return false
+ true
+
+try_mangle(sm const *Sema,base str,args const []uint) str uses alloc mem:
+ if base.len>4096: return compact(sm,base,args)
+ out=str.buf_with_cap(if base.len<4080: base.len+16 else: 4096)
+ out.push(base)
+ for arg in args:
+  if out.len>4096: break
+  out.push_byte('$')
+  _mangle_ty(sm,arg,&out)
+ if out.len>4096: { out.close(); return compact(sm,base,args) }
+ sm.ctx.sp.take(&out)

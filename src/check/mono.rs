@@ -1,7 +1,6 @@
 use super::collect::*;
 use super::fx::*;
 use super::*;
-use crate::mir::sanitize_name;
 
 fn mentions(ty: &TypeExpr, name: &str) -> bool {
     let has = |t| mentions(t, name);
@@ -216,6 +215,14 @@ impl Checker<'_> {
         if let Some(&sid) = self.mono_structs.get(&key) { return Some(sid); }
         if !self.check_mono_limit(&args, span, report) { return None; }
         let mangled = self.try_mangle(name, &args, span, report)?;
+        if super::mono_name::is_compact_name(&mangled)
+            && (self.struct_map[tmpl_mod].contains_key(&mangled)
+                || self.enum_map[tmpl_mod].contains_key(&mangled)
+                || self.iface_map[tmpl_mod].contains_key(&mangled))
+        {
+            self.mono_error(span, report, "generic specialization name fingerprint collision");
+            return None;
+        }
         let sid = self.push_struct_shell(tmpl_mod, mangled, tmpl.packed, Some(key.clone()), tmpl.span);
         self.mono_structs.insert(key, sid);
         self.mono_depth += 1;
@@ -233,6 +240,14 @@ impl Checker<'_> {
         if let Some(&eid) = self.mono_enums.get(&key) { return Some(eid); }
         if !self.check_mono_limit(&args, span, report) { return None; }
         let mangled = self.try_mangle(name, &args, span, report)?;
+        if super::mono_name::is_compact_name(&mangled)
+            && (self.struct_map[tmpl_mod].contains_key(&mangled)
+                || self.enum_map[tmpl_mod].contains_key(&mangled)
+                || self.iface_map[tmpl_mod].contains_key(&mangled))
+        {
+            self.mono_error(span, report, "generic specialization name fingerprint collision");
+            return None;
+        }
         let eid = self.push_enum_shell(tmpl_mod, mangled, &tmpl.variants, tmpl.span);
         self.types.enums[eid.0 as usize].generic_origin = Some(key.clone());
         self.mono_enums.insert(key, eid);
@@ -318,29 +333,8 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn try_mangle(&mut self, base: &str, args: &[TyId], span: Span, report: bool) -> Option<String> {
-        let mut out = base.to_string();
-        for &a in args { if out.len() > 4096 { break; } out.push('$'); self.mangle_ty(a, &mut out); }
-        if out.len() > 4096 { self.mono_error(span, report, "generic specialization name exceeds 4096 bytes"); None } else { Some(out) }
-    }
-
-    fn mangle_ty(&self, ty: TyId, out: &mut String) {
-        if out.len() > 4096 { return; }
-        match self.types.get(ty) {
-            Ty::Error => out.push_str("err"), Ty::Void => out.push_str("void"), Ty::Bool => out.push_str("bool"),
-            Ty::Str => out.push_str("str"), Ty::Bytes => out.push_str("bytes"),
-            Ty::Int { bits, signed } => out.push_str(&format!("{}{bits}", if *signed { 'i' } else { 'u' })),
-            Ty::Float { bits } => out.push_str(&format!("f{bits}")),
-            Ty::Ptr { is_const, inner } => { out.push_str(if *is_const { "cptr_" } else { "ptr_" }); self.mangle_ty(*inner, out); }
-            Ty::Slice { is_const, inner } => { out.push_str(if *is_const { "cslice_" } else { "slice_" }); self.mangle_ty(*inner, out); }
-            Ty::Opt(inner) => { out.push_str("opt_"); self.mangle_ty(*inner, out); }
-            Ty::Array { inner, len } => { out.push_str(&format!("arr_{len}_")); self.mangle_ty(*inner, out); }
-            Ty::Struct(sid) => out.push_str(&sanitize_name(&self.types.structs[sid.0 as usize].name)),
-            Ty::Enum(eid) => out.push_str(&sanitize_name(&self.types.enums[eid.0 as usize].name)),
-            Ty::Iface(iid) => out.push_str(&sanitize_name(&self.types.ifaces[iid.0 as usize].name)),
-            Ty::FnPtr { params, ret } => { out.push_str("fn"); for &p in params { out.push('_'); self.mangle_ty(p, out); } out.push('_'); self.mangle_ty(*ret, out); }
-            Ty::Closure { params, ret, effects } => { out.push_str(&format!("cl{}_", effects.0)); for &p in params { self.mangle_ty(p, out); out.push('_'); } self.mangle_ty(*ret, out); }
-        }
+    pub(super) fn try_mangle(&self, base: &str, args: &[TyId], _span: Span, _report: bool) -> Option<String> {
+        Some(super::mono_name::try_mangle(&self.types, self.modules, base, args))
     }
 
     pub(super) fn check_dup_decl_members(&mut self, d: &Decl) {

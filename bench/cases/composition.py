@@ -1,5 +1,7 @@
 """Ordinary programs combining generics, dispatch, callbacks and error paths."""
 
+import hashlib
+
 from . import ALL_RT_INTERP_PROFILES, Case
 from .destruction import _TRACE
 
@@ -38,6 +40,54 @@ def _late_owners(n):
 def _specialization(n):
     name = "G" * n
     return f"struct {name}<T>: value T\ntake(v {name}<byte>): _=v\n"
+
+
+def _long_generic_enum(n):
+    name = "E" * n
+    return f"enum {name}<T>: Empty, Item(T)\ntake(v {name}<byte>): _=v\n"
+
+
+def _long_type_argument(n):
+    name = "A" * n
+    return (f"struct {name}: value byte\nidentity<T>(x T) T: x\n"
+            f"main():\n v={name}{{value=1}}\n _=identity<{name}>(v)\n")
+
+
+def _long_generic_function(n):
+    name = "F" * n
+    return f"{name}<T>(x T) T: x\nmain(): _={name}<uint>(1)\n"
+
+
+def _long_generic_method(n):
+    name = "M" * n
+    return (f"struct Receiver: value uint\nReceiver.{name}<T>(x T) T: x\n"
+            f"main():\n r=Receiver{{value=0}}\n _=r.{name}<uint>(73)\n")
+
+
+def _long_nested_generic(n):
+    name = "F" * n
+    return ("struct Leaf: value byte\nstruct Wrap<T>: value T\n"
+            f"{name}<T>(x T) T: x\nmain():\n w=Wrap<Leaf>{{Leaf{{value=1}}}}\n"
+            f" _={name}<Wrap<Leaf>>(w)\n _={name}<(uint,str)>((1,\"x\"))\n")
+
+
+def _compact_name_collision():
+    prefix = "G" * 12
+    long_name = prefix + "x" * (4200 - len(prefix))
+    digest = hashlib.sha256(
+        b"qq-mono-name-v1"
+        + len(long_name).to_bytes(8, "little")
+        + long_name.encode()
+        + (1).to_bytes(8, "little")
+        + bytes((3,))
+        + (64).to_bytes(8, "little")
+        + bytes((0,))
+    ).hexdigest()
+    arg_name = f"h{digest}"
+    return (f"struct {long_name}<T>: value T\nstruct {prefix}<T>: value T\n"
+            f"enum {arg_name}: Empty\nuse_long(v {long_name}<uint>): _=v\n"
+            f"make<T>(x T): _={prefix}<T>{{value=x}}\n"
+            f"main(): make({arg_name}.Empty)\n")
 
 
 def _late_returns(n, result=""):
@@ -199,8 +249,14 @@ bad(raw uint):
     _run("late_returns", _late_returns(24)),
     Case("compose_late_depth", "cap", "check", "err:E020", _late_returns(64, " T"), selfhost_strict=True),
     Case("compose_long_name", "cap", "check", "pass", _specialization(4093), selfhost_strict=True),
-    Case("compose_name_limit", "cap", "check", "err:E020", _specialization(4096),
-         must_contain=("specialization name exceeds 4096 bytes",), selfhost_strict=True),
+    Case("compose_name_compact", "cap", "check", "pass", _specialization(4096), selfhost_strict=True),
+    Case("compose_long_generic_enum", "cap", "check", "pass", _long_generic_enum(4200), selfhost_strict=True),
+    Case("compose_long_type_arg", "cap", "check", "pass", _long_type_argument(4200), selfhost_strict=True),
+    Case("compose_long_generic_fn", "cap", "check", "pass", _long_generic_function(4200), selfhost_strict=True),
+    Case("compose_long_generic_method", "cap", "check", "pass", _long_generic_method(4200), selfhost_strict=True),
+    Case("compose_long_nested_generic", "cap", "check", "pass", _long_nested_generic(4200), selfhost_strict=True),
+    Case("compose_compact_name_collision", "cap", "check", "err:E020", _compact_name_collision(),
+         must_contain=("generic specialization name fingerprint collision",), selfhost_strict=True),
     _run("late_callback", """mut result=0
 struct Item: x uint
 struct Receipt<T>: val T

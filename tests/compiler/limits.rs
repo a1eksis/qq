@@ -167,6 +167,29 @@ fn polymorphic_recursion() {
 }
 
 #[test]
+fn generic_specialization_names_use_compact_fingerprints() {
+    let long = "A".repeat(4200);
+    let arg = format!(
+        "struct {long}: value byte\nidentity<T>(x T) T: x\nmain():\n v={long}{{value=1}}\n _=identity<{long}>(v)\n"
+    );
+    assert!(check_src_json(&arg, CheckOpts::default()).is_empty());
+
+    let base = format!("struct {long}<T>: value T\ntake(v {long}<byte>): _=v\n");
+    assert!(check_src_json(&base, CheckOpts::default()).is_empty());
+    let enum_base = format!("enum {long}<T>: Empty, Item(T)\ntake(v {long}<byte>): _=v\n");
+    assert!(check_src_json(&enum_base, CheckOpts::default()).is_empty());
+
+    let fn_name = "F".repeat(4200);
+    let long_fn = format!("{fn_name}<T>(x T) T: x\nmain(): _={fn_name}<uint>(1)\n");
+    assert!(check_src_json(&long_fn, CheckOpts::default()).is_empty());
+
+    let nested = format!(
+        "struct Leaf: value byte\nstruct Wrap<T>: value T\n{fn_name}<T>(x T) T: x\nmain():\n w=Wrap<Leaf>{{Leaf{{value=1}}}}\n _={fn_name}<Wrap<Leaf>>(w)\n _={fn_name}<(uint,str)>((1,\"x\"))\n"
+    );
+    assert!(check_src_json(&nested, CheckOpts::default()).is_empty());
+}
+
+#[test]
 fn loop_effects_and_pattern_stack() {
     // stmts_trust_kind scans loop cond/invs
     let (sm, chk, _) = compile_src("f() uint:\n i = 0\n while trust { i < 2 }:\n  i++\n i\n").unwrap();

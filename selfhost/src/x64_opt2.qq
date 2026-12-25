@@ -40,30 +40,44 @@ expr_uses_r89(sm *Sema, id uint) bool:
  if k == EK_TRUST:
   for i..ex.b { st = sm.ctx.stmts[sm.ctx.ids[ex.a + i]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true }
   return false
- if k == EK_IF:
-  d = sm.ctx.ifs[ex.a]
-  if expr_uses_r89(sm, d.cond): return true
-  for i..d.th_n { st = sm.ctx.stmts[sm.ctx.ids[d.th_s + i]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true }
-  for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if expr_uses_r89(sm, el.cond): return true; for j..el.b_n { st = sm.ctx.stmts[sm.ctx.ids[el.b_s + j]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true } }
-  for i..d.eb_n { st = sm.ctx.stmts[sm.ctx.ids[d.eb_s + i]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true }
-  return false
+ if k == EK_IF: return !_leaf_if_safe(sm, ex.a, true)
+ true
+
+// Check the same paths for real calls and for scratch use. Either can
+// invalidate the caller's live values even when only an elif arm needs it.
+_leaf_expr_safe(sm *Sema, id uint, r89 bool) bool:
+ if id == NO: return false
+ if r89: !expr_uses_r89(sm, id) else: is_call_free(sm, id)
+
+_leaf_arm_safe(sm *Sema, s, n uint, r89 bool) bool:
+ for i..n:
+  st = sm.ctx.stmts[sm.ctx.ids[s+i]]
+  if !(st.kind in SK_EXPR,SK_RETURN) || !_leaf_expr_safe(sm, st.a, r89): return false
+ true
+
+_leaf_if_safe(sm *Sema, id uint, r89 bool) bool:
+ d = sm.ctx.ifs[id]
+ if d.has_bind || !_leaf_expr_safe(sm, d.cond, r89) || !_leaf_arm_safe(sm, d.th_s, d.th_n, r89): return false
+ for i..d.el_n:
+  el = sm.ctx.elifs[d.el_s+i]
+  if el.has_bind || !_leaf_expr_safe(sm, el.cond, r89) || !_leaf_arm_safe(sm, el.b_s, el.b_n, r89): return false
+ _leaf_arm_safe(sm, d.eb_s, d.eb_n, r89)
+
+_leaf_body_safe(sm *Sema, f FnInfo, r89 bool) bool:
+ for k..f.body_n:
+  st = sm.ctx.stmts[sm.ctx.ids[f.body_s + k]]
+  if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+  if st.kind == SK_IF:
+   if !_leaf_if_safe(sm, st.a, r89): return false
+  else:
+   id = if st.kind in SK_EXPR,SK_RETURN: st.a elif st.kind == SK_ASSIGN: st.c elif st.kind == SK_DECL: st.b else: NO
+   if !_leaf_expr_safe(sm, id, r89): return false
  true
 
 fn_uses_r89(sm *Sema, fid uint) bool:
  f = sm.fns[fid]
  for pi..f.par_n { if !is_scalar(sm, sm.fparams[f.par_s + pi].ty): return true }
- for k..f.body_n:
-  st = sm.ctx.stmts[sm.ctx.ids[f.body_s + k]]
-  if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
-  if st.kind == SK_EXPR || (st.kind == SK_RETURN && st.a != NO) { if expr_uses_r89(sm, st.a): return true }
-  elif st.kind == SK_ASSIGN { if expr_uses_r89(sm, st.c): return true }
-  elif st.kind == SK_DECL && st.b != NO { if expr_uses_r89(sm, st.b): return true }
-  elif st.kind == SK_IF:
-   d = sm.ctx.ifs[st.a]; if expr_uses_r89(sm, d.cond): return true
-   for j..d.th_n { ts = sm.ctx.stmts[sm.ctx.ids[d.th_s + j]]; e = if ts.kind == SK_EXPR || ts.kind == SK_RETURN: ts.a else: NO; if e != NO && expr_uses_r89(sm, e): return true }
-   for j..d.eb_n { es = sm.ctx.stmts[sm.ctx.ids[d.eb_s + j]]; e = if es.kind == SK_EXPR || es.kind == SK_RETURN: es.a else: NO; if e != NO && expr_uses_r89(sm, e): return true }
-  else: return true
- false
+ !_leaf_body_safe(sm, f, true)
 
 _scan_hc_e(g *XGen, id uint):
  if id == NO: return
@@ -85,17 +99,7 @@ is_inlined_leaf_call(g *XGen, eid, depth uint) (bool, bool) uses mem:
  if ex.ival != f.par_n || f.fallible || !is_scalar(sm, f.ret) || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0 || fstr.has_view(sm, ex): return (false, false)
  is_m = ci.rk == RK_METHOD
  if !x64_inl.can_inline_fn_at(g, fid, is_m, true, depth > 0): return (false, false)
- for k..f.body_n:
-  st = sm.ctx.stmts[sm.ctx.ids[f.body_s + k]]
-  if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
-  if st.kind == SK_EXPR || (st.kind == SK_RETURN && st.a != NO) { if !is_call_free(sm, st.a): return (false, false) }
-  elif st.kind == SK_ASSIGN { if !is_call_free(sm, st.c): return (false, false) }
-  elif st.kind == SK_DECL && st.b != NO { if !is_call_free(sm, st.b): return (false, false) }
-  elif st.kind == SK_IF:
-   d = sm.ctx.ifs[st.a]; if !is_call_free(sm, d.cond): return (false, false)
-   for j..d.th_n { ts = sm.ctx.stmts[sm.ctx.ids[d.th_s + j]]; e = if ts.kind == SK_EXPR || ts.kind == SK_RETURN: ts.a else: NO; if e == NO || !is_call_free(sm, e): return (false, false) }
-   for j..d.eb_n { es = sm.ctx.stmts[sm.ctx.ids[d.eb_s + j]]; e = if es.kind == SK_EXPR || es.kind == SK_RETURN: es.a else: NO; if e == NO || !is_call_free(sm, e): return (false, false) }
-  else: return (false, false)
+ if !_leaf_body_safe(sm, f, false): return (false, false)
  if depth > 0:
   for k..f.body_n:
    st = sm.ctx.stmts[sm.ctx.ids[f.body_s + k]]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]

@@ -4,20 +4,7 @@
 
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*
 
-// Only set the tags added by widening. An optional field carries its own tag.
-emit_unpack(g *XGen, lid, src, fr uint) uses alloc:
- to = g.loc_ty[lid]
- while to != fr && g.sm.is_opt(to):
-  to = g.sm.unwrap_opt(to); isz = g.sm.ty_size(to)
-  g.a.mov_ri64(RAX, 1)
-  st_fp_scalar(g, RAX, g.loc_off[lid] - isz, if (isz & 7) == 0: T_U64 else: T_U8)
- if is_scalar(g.sm, fr):
-  ld_fp_scalar(g, RAX, src, fr)
-  x64_expr.emit_cast_scalar(g, fr, to)
-  st_loc(g, RAX, lid, to)
- else: emit_copy_fp(g, g.loc_off[lid], src, g.sm.ty_size(fr))
-
-struct Scan: pt, self_s, self_e, self_wt uint, track, in_defer, has_cl, self_nopin, has_nc, uses_r89, has_frame_temp bool
+struct Scan: pt, loops, self_s, self_e, self_wt uint, track, in_defer, has_cl, self_nopin, has_nc, uses_r89, has_frame_temp bool
 
 _scan_new(g *XGen, cap uint, track bool) Scan { if track { g.sc_s.clear(); g.sc_e.clear(); g.sc_cpts.clear(); g.sc_r89.clear(); for _i..cap { g.sc_s.push(NO); g.sc_e.push(0) } }; Scan{pt=0 self_s=NO self_e=0 self_wt=0 track=track in_defer=false has_cl=false self_nopin=false has_nc=false uses_r89=false} }
 _w_of(depth uint) uint { d = if depth > 6: 6 else: depth; 1 << (d * 3) }
@@ -118,7 +105,7 @@ _scan_e(g *XGen, sc *Scan, id, depth uint):
   if crk == RK_BUILTIN && cr1 == BI_UMULH && depth > 0 && eiv == 2:
    for ui..2 { uc = x64_opt.const_u64(sm, sm.ctx.cargs[ed + ui].val); if uc.ok: x64_opt2.rec_hc(g, uc.v) }
   if !(crk == RK_BUILTIN && _is_leaf_bi(cr1)):
-   inl_ok, inl_r89 = x64_opt2.is_inlined_leaf_call(g, id, depth)
+   inl_ok, inl_r89 = x64_opt2.is_inlined_leaf_call(g, id, sc.loops)
    if !inl_ok { _call_pt(g, sc) } elif inl_r89 { _r89_pt(g, sc) }
   _scan_e(g, sc, ea, depth)
   for i..eiv: _scan_e(g, sc, sm.ctx.cargs[ed + i].val, depth)
@@ -149,6 +136,14 @@ _scan_e(g *XGen, sc *Scan, id, depth uint):
   _r89_pt(g, sc)
   _scan_e(g, sc, ea, depth)
   for i..ec { ai = eb + i; ca = sm.ctx.carms[ai]; if ca.bind.len > 0 && ai < sm.carm_var.len { _rec(g, sc, sm.carm_var[ai], T_STR, w) }; _scan_stmts(g, sc, ca.b_s, ca.b_n, depth) }
+
+// Conditions and filters are hot but run before _push_loop. Only the body
+// can rely on the inliner's larger loop budget when marking real calls.
+_scan_loop(g *XGen, sc *Scan, st Stmt, s, n, depth uint):
+ if !g.release { for i..st.f: _scan_e(g, sc, g.sm.ctx.ids[st.e + i], depth) }
+ sc.loops++
+ _scan_stmts(g, sc, s, n, depth)
+ sc.loops--
 
 _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
  sm = g.sm; w = _w_of(depth); wi = _w_of(depth + 1)
@@ -185,8 +180,7 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
    sc.pt++; lp_s = sc.pt; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
    _scan_e(g, sc, sa, depth + 1)
    if st.flag: _rec(g, sc, si.var_id, si.var_ty, wi)
-   if !g.release { for q..st.f: _scan_e(g, sc, sm.ctx.ids[st.e + q], depth + 1) }
-   _scan_stmts(g, sc, sb, sc_, depth + 1)
+   _scan_loop(g, sc, st, sb, sc_, depth + 1)
    sc.pt++; _ext_loop(g, sc, lp_s, sc.pt)
   elif k == SK_FOR_RANGE:
    st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
@@ -199,8 +193,7 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
    else: _scan_e(g, sc, sb, depth)
    sc.pt++
    if st.filter != NO: _scan_e(g, sc, st.filter, depth + 1)
-   if !g.release { for q..st.f: _scan_e(g, sc, sm.ctx.ids[st.e + q], depth + 1) }
-   _scan_stmts(g, sc, sc_, sd, depth + 1)
+   _scan_loop(g, sc, st, sc_, sd, depth + 1)
    sc.pt++; _touch(g, sc, si.var_id, 0); _ext_loop(g, sc, lp_s, sc.pt)
   elif k == SK_FOR_ITER:
    _r89_pt(g, sc); st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
@@ -208,19 +201,26 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
    if sp_it == NO: _scan_e(g, sc, sa, depth)
    sc.pt++; lp_s = sc.pt
    if sp_it != NO { _touch(g, sc, g.sp_ptr[sp_it], wi); _touch(g, sc, g.sp_len[sp_it], wi) }
-   // Element -> implicit index -> slice parameter. Virtual IDs start after the real locals.
+   // Real locals outrank the hidden index and optional pointer.
    idx = if st.flag: si.var2_id else: NO
-   if !st.flag && sp_it != NO && g.release && !sc.in_defer:
-    idx = g.loc_ty.len; g.iter_idx.grow_fill(idx + 1, NO)
-    g.iter_idx[si.var_id] = idx; g.iter_idx[idx] = sp_it
-   if idx != NO: _rec(g, sc, idx, T_U64, if st.flag: wi * 2 else: 2)
+   cursor = NO
+   if !st.flag && sc.track && g.release && !sc.in_defer:
+    idx = g.loc_ty.len
+    g.iter_idx.grow_fill(idx + 1, NO)
+    g.iter_idx[si.var_id] = idx
+    // With two registers, walk the captured slice and count down to zero.
+    if sp_it == NO && sm.tys[sm.einfo[sa].ty].kind != K_ARRAY && sm.ty_size(si.var_ty) <= 0x7fff_ffff:
+     cursor = idx + 1
+     g.iter_idx[idx] = cursor
+   _rec(g, sc, idx, T_U64, if st.flag: wi * 2 else: 2)
+   _rec(g, sc, cursor, T_U64, 2)
    _rec(g, sc, si.var_id, si.var_ty, wi)
    sc.pt++
    if sb != NO: _scan_e(g, sc, sb, depth + 1)
-   if !g.release { for q..st.f: _scan_e(g, sc, sm.ctx.ids[st.e + q], depth + 1) }
-   _scan_stmts(g, sc, sc_, sd, depth + 1)
+   _scan_loop(g, sc, st, sc_, sd, depth + 1)
    sc.pt++
-   if idx != NO: _touch(g, sc, idx, 0)
+   _touch(g, sc, idx, 0)
+   _touch(g, sc, cursor, 0)
    if sp_it != NO { _touch(g, sc, g.sp_ptr[sp_it], 0); _touch(g, sc, g.sp_len[sp_it], 0) }
    _touch(g, sc, si.var_id, 0); _ext_loop(g, sc, lp_s, sc.pt)
   elif k == SK_MATCH: _scan_match(g, sc, sa, sb, sc_, depth)
@@ -265,8 +265,6 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
  pinned = 0; used_all = 0
  for ci..g.loc_off.len:
   best = g.loc_off[ci]
-  if best >= f.nlocals && best < g.iter_idx.len && g.iter_idx[best] != NO:
-   p = g.iter_idx[best]; if !x64_sroa.is_sp_param(g, p) || (g.loc_reg[g.sp_ptr[p]] == 0 && g.loc_reg[g.sp_len[p]] == 0): continue
   bs, be, used = reg_alloc.conflicts(g, sc, best, pinned)
   no_call = is_lf || (!sc.has_cl && !reg_alloc.crosses(&g.sc_cpts, bs, be)); pref = NO; got = 0
   if no_call:
@@ -319,8 +317,9 @@ plan_fn(g *XGen, fid uint) uses alloc mem:
   if g.loc_nopin[i] == 0 && (!is_scalar(g.sm, ty) || g.sm.ty_size(ty) == 0 || g.sm.ty_size(ty) > 8): g.loc_nopin[i] = 3
  _color_fn(g, &f, &sc, !is_scalar(g.sm, f.ret) && f.ret != T_VOID)
  x64_sroa.finalize_sroa_post(g, f.par_n)
- // Spilled indices reuse the loop temporary.
- for i in f.nlocals..g.iter_idx.len { if g.iter_idx[i] != NO: g.loc_nopin[i] = 2 }
+ // A spilled index uses the loop temporary. Spilled pointers need no slot.
+ for i..g.iter_idx.len:
+  if g.iter_idx[i] != NO: g.loc_nopin[g.iter_idx[i]] = 2
 
 // --- Fast operand queries (no-op casts, pinned regs, simple scalar emission into `rd` using only `rd`/`R10`) ---
 is_noop_cast(sm *Sema, fr, to uint) bool:

@@ -147,6 +147,54 @@ main() int uses io alloc state:
 STATEFUL_EXPECTED = b"sum=24 calls=4\n"
 
 
+# An elif uses the array bound scratch register. The three-statement
+# predicate can inline inside a loop body but needs a call in its header.
+LOOP_SOURCE = r'''
+const A byte[1]=[1]
+classify(a byte) uint:
+ if a==1: 2
+ elif A[a]==1: 3
+ else: 4
+
+class_sum() uint:
+ s="\x00\x00\x00\x00"
+ n=0
+ for v in s:
+  n+=classify(v)
+ n
+
+keep(a,b uint) bool:
+ c=a+b
+ d=c*2
+ d==206
+
+match_last() uint:
+ s="abcdef"
+ for v in s if keep(v,1): return 1
+ 0
+
+select_range() uint:
+ n=0
+ for i..6 if keep(i,100): n+=i
+ n
+
+run_while() uint:
+ i=102
+ while keep(i,1):
+  if i!=102: break
+  i++
+ i
+
+main() int uses io:
+ print_u(class_sum())
+ print_u(match_last())
+ print_u(select_range())
+ print_u(run_while())
+ 0
+'''
+LOOP_EXPECTED = b"12\n1\n3\n103\n"
+
+
 def run(args: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(args, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
@@ -205,6 +253,7 @@ def main() -> int:
         shape_assembly = run(["objdump", "-d", "-C", "--disassemble=main", str(shape)]).stdout
         if has_non_address_memory_operand(shape_assembly):
             raise AssertionError("optional forwarding result still uses a stack temporary")
+        build_verified(qq, out, "loop_headers", LOOP_SOURCE, LOOP_EXPECTED, env)
         build_verified(qq, out, "address", ADDRESS_SOURCE, ADDRESS_EXPECTED, env)
         build_verified(qq, out, "optional_value", OPTIONAL_VALUE_SOURCE, OPTIONAL_VALUE_EXPECTED, env)
         build_verified(qq, out, "fallback", FALLBACK_SOURCE, FALLBACK_EXPECTED, env)

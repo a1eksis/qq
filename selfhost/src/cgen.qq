@@ -1,6 +1,6 @@
 /// Deterministic C11 code generator: preamble, types, runtime, globals, functions, main.
 
-import ast.*; import pool.*; import tys.*; import std/bytes; import cgen_fs_at; import cgen_float
+import ast.*; import pool.*; import tys.*; import std/bytes; import cgen_fs_at
 import cgen_trap
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct CGen:
@@ -158,7 +158,6 @@ pkg emit_with_abi(sm *Sema, abi Vec<str>, entry uint, release, is_test, unchecke
  if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
  elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
  cgen_rt.emit_preamble(&g, is_test, library != none)
- cgen_float.emit_print_f(&g)
  if declarations = library: w(&g, declarations)
  cgen_rt.emit_types(&g)
  _emit_runtime(&g, library != none); cgen_extern.signatures(&g)
@@ -342,6 +341,7 @@ _emit_runtime(g *CGen, library bool):
  w(g, "static inline int64_t qq_shrs(int64_t a,uint64_t b){uint32_t k=(uint32_t)(b&63);return a>=0?(a>>k):~((~a)>>k);}\n")
  w(g, "static inline int64_t qq_f2i(double d){if(d!=d)return 0;if(d>=0x1p63)return INT64_MAX;if(d<=-0x1p63)return INT64_MIN;return(int64_t)d;}\n")
  w(g, "static inline uint64_t qq_f2u(double d){if(d!=d||d<=0.0)return 0;if(d>=0x1p64)return UINT64_MAX;return(uint64_t)d;}\n")
+ if has(g, BI_PRINT_F): w(g, "static inline void qq_rt_print_f(double v){if(v!=v)printf(\"nan\\n\");else printf(\"%.15g\\n\",v);}\n")
  w(g, "static inline uint64_t qq_align_up(uint64_t x,uint64_t a){return a<=1?x:(x+(a-1))&~(a-1);}\n")
  w(g, "static inline bool qq_str_eq(qqt_str a,qqt_str b){uint64_t n=a.len;if(n!=b.len)return false;if(!n||a.ptr==b.ptr)return true;const uint8_t*x=a.ptr,*y=b.ptr;uint64_t i=0;if(n>=8){uint64_t u,v;memcpy(&u,x,8);memcpy(&v,y,8);if(u!=v)return false;memcpy(&u,x+n-8,8);memcpy(&v,y+n-8,8);if(u!=v)return false;i=8;while(n-i>8){memcpy(&u,x+i,8);memcpy(&v,y+i,8);if(u!=v)return false;i+=8;}return true;}if(n>=4){uint32_t u,v;memcpy(&u,x,4);memcpy(&v,y,4);if(u!=v)return false;memcpy(&u,x+n-4,4);memcpy(&v,y+n-4,4);return u==v;}if(n>=2){uint16_t u,v;memcpy(&u,x,2);memcpy(&v,y,2);if(u!=v)return false;memcpy(&u,x+n-2,2);memcpy(&v,y+n-2,2);return u==v;}return x[0]==y[0];}\n")
  if has(g, BI_ALLOC): w(g, "static inline QQ_MALLOC uint8_t *qq_alloc(uint64_t n){if(QQ_UNLIKELY(n>((uint64_t)((size_t)-1)>>1)))qq_trap(0x12);uint8_t *p=(uint8_t*)malloc((size_t)(n?n:1));if(QQ_UNLIKELY(!p))qq_trap(0x12);return p;}\n")

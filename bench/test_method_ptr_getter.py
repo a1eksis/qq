@@ -24,7 +24,7 @@ class Case:
 
 CASES = (
     Case(
-        "generic_box_ptr_getter_uaf",
+        "generic_box_ptr_getter_stale",
         """import std/str
 import std/io
 
@@ -47,7 +47,7 @@ main() uses alloc io:
         old_passed=True,
     ),
     Case(
-        "concrete_box_buf_getter_uaf",
+        "concrete_box_buf_getter_stale",
         """import std/str
 import std/io
 
@@ -69,7 +69,7 @@ main() uses alloc io:
         old_passed=True,
     ),
     Case(
-        "optional_ptr_getter_uaf",
+        "optional_ptr_getter_stale",
         """import std/str
 import std/io
 
@@ -92,7 +92,7 @@ main() uses alloc io:
         old_passed=True,
     ),
     Case(
-        "double_ptr_getter_uaf",
+        "double_ptr_getter_stale",
         """import std/str
 import std/io
 
@@ -114,7 +114,7 @@ main() uses alloc io:
         ("E130",),
     ),
     Case(
-        "vec_u64_ptr_getter_uaf",
+        "vec_u64_ptr_getter_stale",
         """import std/vec
 import std/io
 
@@ -137,7 +137,7 @@ main() uses alloc io:
         old_passed=True,
     ),
     Case(
-        "chained_ptr_getter_uaf",
+        "chained_ptr_getter_stale",
         """import std/str
 import std/io
 
@@ -163,7 +163,7 @@ main() uses alloc io:
         old_passed=True,
     ),
     Case(
-        "std_box_ptr_getter_uaf",
+        "std_box_ptr_getter_stale",
         """import std/str
 import std/box
 import std/io
@@ -251,7 +251,7 @@ main() uses alloc io:
         old_passed=True,
     ),
     Case(
-        "enum_ptr_getter_uaf",
+        "enum_ptr_getter_stale",
         """import std/str
 import std/io
 

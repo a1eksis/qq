@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from query_session import session
+
 
 def run(qq: Path, std: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, QQ_STD=str(std))
@@ -156,6 +158,22 @@ def check(qq: Path, std: Path) -> None:
         )
         assert all(name in report for name in parts), report
         assert report["unresolved_obligations"] == sum(report[name] for name in parts)
+        source.write_text("""make(a uint) (OwnedFn(uint) uint) uses alloc:
+ move |x uint| { trust { a+x } }
+main() int uses alloc:
+ f=make(1)
+ _=f(2)
+ 0
+""")
+        safety = run(qq, std, "safety", "--json", str(source))
+        assert safety.returncode == 0, (safety.stdout, safety.stderr)
+        report = json.loads(safety.stdout)
+        cli_counts = (report["unsafe_blocks"], report["root_unsafe_blocks"], report["reachable_trust_count"])
+        with session(qq, root, source.name, std=std) as query:
+            assert query("c")["ok"]
+            live = query("safety")
+        live_counts = (live["unsafe_blocks"], live["root_unsafe_blocks"], live["reachable_trust_count"])
+        assert cli_counts == live_counts == (1, 1, 1), (report, live)
 
 
 def main() -> None:

@@ -219,15 +219,16 @@ _read_sdk(sdk *_Sdk,stem str) uint uses alloc mem io:
  _record(sdk,&ctx,ctx.mods[mid])
 
 _member(sdk *_Sdk,ctx const *Ctx,im Import,nm str) uint uses alloc mem io:
- if !str.starts_with(im.path,"std/"): return _SHADOW
+ unresolved=if im.kind==IK_ALL: _ABSENT else: _SHADOW
+ if !str.starts_with(im.path,"std/"): return unresolved
  stem=im.path[4..]
  if str.ends_with(stem,".qq"): stem=stem[..stem.len-3]
- if !is_valid_pkg_name(stem) || (im.target<ctx.mods.len && !ctx.mods[im.target].is_std): return _SHADOW
+ if !is_valid_pkg_name(stem) || (im.target<ctx.mods.len && !ctx.mods[im.target].is_std): return unresolved
  idx=sdk.names.get(stem) ?? sdk.members.len
  if idx==sdk.members.len:
   idx=if im.target<ctx.mods.len: _record(sdk,ctx,ctx.mods[im.target]) else: _read_sdk(sdk,stem)
   sdk.names.set(sdk.sp.dup(stem),idx)
- if idx==NO: return _SHADOW
+ if idx==NO: return unresolved
  sdk.members[idx].get(nm) ?? _ABSENT
 
 _matches(ctx const *Ctx,im Import,owner,nm str) bool:
@@ -250,8 +251,10 @@ _call_effect(sdk *_Sdk,ctx const *Ctx,md Mod,ce Expr,externs const *map.StrMap,e
   im=ctx.imports[md.imp_s+i]
   if !_matches(ctx,im,owner,nm): continue
   kind=_member(sdk,ctx,im,nm)
-  if kind==_SHADOW || (kind==_ABSENT && (owner.len>0 || im.kind!=IK_ALL)): return false
-  if (kind&effect)!=0: mem_call=true
+  if kind==_ABSENT:
+   if owner.len>0 || im.kind!=IK_ALL: return false
+  elif (kind&effect)!=0: mem_call=true
+  else: return false
  mem_call
 
 // Before checking, each parser arena is contiguous in file order. Inspect

@@ -189,13 +189,15 @@ impl Sdk<'_> {
         (!diags.has_errors()).then(|| Self::effects(&module))
     }
 
-    // None means the import does not export this name. An unresolved import
-    // can shadow a builtin, so leave that decision to the type checker.
+    // None means the import does not export this name. An unresolved wildcard
+    // import must not silence a builtin effect. Explicit or qualified imports
+    // leave that decision to the type checker.
     fn member(&mut self, imp: &ImportDecl, name: &str) -> Option<u8> {
-        let Some(stem) = imp.path.strip_prefix("std/") else { return Some(0) };
+        let unresolved = (!matches!(imp.items, ImportItems::All)).then_some(0);
+        let Some(stem) = imp.path.strip_prefix("std/") else { return unresolved };
         let stem = stem.strip_suffix(".qq").unwrap_or(stem);
-        if !super::pkg_lock::valid_name(stem) { return Some(0); }
-        if let Some(index) = imp.target && self.modules.get(index).is_none_or(|m| !m.is_std) { return Some(0); }
+        if !super::pkg_lock::valid_name(stem) { return unresolved; }
+        if let Some(index) = imp.target && self.modules.get(index).is_none_or(|m| !m.is_std) { return unresolved; }
         if !self.parsed.contains_key(stem) {
             let members = match imp.target {
                 Some(index) => Some(Self::effects(&self.modules[index])),
@@ -203,7 +205,7 @@ impl Sdk<'_> {
             };
             self.parsed.insert(stem.to_owned(), members);
         }
-        let Some(members) = &self.parsed[stem] else { return Some(0) };
+        let Some(members) = &self.parsed[stem] else { return unresolved };
         members.get(name).copied()
     }
 }

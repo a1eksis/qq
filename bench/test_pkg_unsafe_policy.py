@@ -464,12 +464,61 @@ def member_policy(p):
     p.run("sync", "--locked")
 
 
+def wildcard_import_builtin_policy(p):
+    # Wildcard non-std imports must not silence builtin effects, while explicit
+    # named imports and std exports with other effects keep their resolved behavior.
+    dep = p.package("calc", "import helper.*\nvalue() uint: 7\n_pulse<T>(x T): asm_u32(0xd503201f)\n")
+    (dep / "src/helper.qq").write_text("")
+    (p.src / "main.qq").write_text("import calc\nmain() uint: calc.value()\n")
+    base = 'name="client"\n[deps]\ncalc={path="../registry/dist/calc"}\n'
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["all"]\n')
+    p.run("sync")
+    p.doc.write_text(base)
+    deny_mmio = ("calc", "mmio", "_pulse", "[allow-unsafe]")
+    p.run("sync", "--locked", fail=deny_mmio)
+    p.run("pkg-verify", fail=deny_mmio)
+    p.both(*deny_mmio)
+    p.pin.unlink()
+    (dep / "src/lib.qq").write_text("import helper.*\nvalue() uint: 7\n_read<T>(p *uint, x T) uint: load(p)\n")
+    p.doc.write_text(base + '[allow-unsafe]\ncalc=["all"]\n')
+    p.run("sync")
+    p.doc.write_text(base)
+    deny_mem = ("calc", "mem", "_read", "[allow-unsafe]")
+    p.run("sync", "--locked", fail=deny_mem)
+    p.run("pkg-verify", fail=deny_mem)
+    p.both(*deny_mem)
+    p.pin.unlink()
+    (dep / "src/helper.qq").write_text("load(x uint) uint: x\n")
+    (dep / "src/lib.qq").write_text("import helper: load\nvalue() uint: load(7)\n")
+    p.run("sync")
+    p.run("pkg-verify")
+    p.both()
+    # A std export that shadows a builtin name with a different effect keeps parity.
+    p.pin.unlink()
+    custom_std = p.base / "custom_std"
+    custom_std.mkdir()
+    (custom_std / "custom.qq").write_text("asm_u32(x word) uses mem:\n p=x as *byte\n _=load(p)\n")
+    prev_std = p.config["QQ_STD"]
+    p.config["QQ_STD"] = str(custom_std)
+    try:
+        (dep / "src/lib.qq").write_text("import std/custom.*\nvalue() uint uses mem:\n asm_u32(1)\n 7\n")
+        (p.src / "main.qq").write_text("import calc\nmain() uint uses mem: calc.value()\n")
+        p.doc.write_text(base + '[allow-unsafe]\ncalc=["all"]\n')
+        p.run("sync")
+        p.doc.write_text(base + '[allow-unsafe]\ncalc=["mem"]\n')
+        p.run("sync", "--locked")
+        p.run("pkg-verify")
+        p.both()
+    finally:
+        p.config["QQ_STD"] = prev_std
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qq", type=Path, default=ROOT/"bin/qq")
     ap.add_argument("--qqc", type=Path, default=ROOT/"target/release/qqc")
     args = ap.parse_args()
-    for group in policy, member_policy, independent, mmio, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
+    for group in policy, member_policy, independent, mmio, wildcard_import_builtin_policy, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
         with tempfile.TemporaryDirectory() as d:
             group(Project(Path(d), args.qq.resolve(), args.qqc.resolve()))
         print(group.__name__, "PASS")

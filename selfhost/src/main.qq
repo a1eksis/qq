@@ -307,16 +307,19 @@ _cmd_compile(cmd str,st,n uint) int:
  js_p=""
  rc=_compile(&paths,&fl,cmd,art,&js_p)
  if rc!=0: return rc
- use av=vec.with_cap<str>(fl.pargs.len+2)
+ use av=vec.with_cap<str>(fl.pargs.len+3)
+ runner=if wasm: "" else: source_path.linux_cross_runner(&paths,fl.target,_mac_host(),_win_host())
  if wasm { av.push("node"); av.push(js_p) }
+ elif runner.len>0 { av.push(runner); av.push(art) }
  else: av.push(art)
  for i..fl.pargs.len: av.push(fl.pargs[i])
  rc=os.exec(av.as_slice())
  if js_p.len>0: _=remove_file(js_p)
  rc
 
-_exec_test_idx(wasm,redirect bool,bin,js_p,idx_s str) int:
+_exec_test_idx(wasm,redirect bool,runner,bin,js_p,idx_s str) int:
  if wasm { av str[3] = ["node", js_p, idx_s]; return interp_rt.exec_child(av,redirect) }
+ if runner.len>0 { av str[3] = [runner, bin, idx_s]; return interp_rt.exec_child(av,redirect) }
  av str[2] = [bin, idx_s]; interp_rt.exec_child(av,redirect)
 
 _push_jcase(jb *Buf, cnt *uint, fpath,tname str,ok,skipped bool):
@@ -345,6 +348,7 @@ _cmd_test(st,n uint,cmd str) int:
   if !roots_ok: return 2
  wasm = _is_wasm(fl.target) || _is_web(fl.target)
  use_interp = fl.target == "interp"
+ runner = if wasm || use_interp: "" else: source_path.linux_cross_runner(&paths,fl.target,_mac_host(),_win_host())
  reuse = !fl.trace && !check_cache.disabled(fl.no_cache)
  diff_tgt = if fl.trace: "" elif fl.target == "native": (if _mac_host(): "aarch64" else: "") else: "native"
  link_target=if fl.diff&&diff_tgt=="native": "native" else: fl.target
@@ -431,9 +435,9 @@ _cmd_test(st,n uint,cmd str) int:
    elif use_interp:
     if res=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows,&fail_d): ok=res
     else { skipped=true; ok=true }
-   else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==0
+   else: ok=_exec_test_idx(wasm,fl.as_json,runner,bin,js_p,idx_s)==0
    if !fl.trace && ok && fl.diff:
-    if diff_tgt.len>0: ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==0
+    if diff_tgt.len>0: ok=_exec_test_idx(false,fl.as_json,"",dbin,"",idx_s)==0
     if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release,fl.interleave,fl.strict_borrows,&fail_d) ?? true
    if !ok { failed++; skipped=false }
    elif skipped: skips++

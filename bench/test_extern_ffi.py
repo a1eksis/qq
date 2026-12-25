@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +65,30 @@ def run(exe: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedPr
     return subprocess.run([str(exe), *args], cwd=ROOT, env=env, text=True, capture_output=True, timeout=timeout)
 
 
+def check(exe: Path, path: Path, ok: bool):
+    result = run(exe, ["check", "--json", str(path)])
+    report = json.loads(result.stdout)
+    errors = report.get("errors", [])
+    if result.returncode != (0 if ok else 1) or report.get("ok") is not ok or (ok and errors):
+        raise SystemExit(f"{exe.name} {path.name} expected ok={ok}, got rc={result.returncode}: {report}")
+    return errors
+
+
+def check_symbols(output: Path) -> None:
+    for cc in ("gcc", "clang"):
+        if not shutil.which(cc):
+            continue
+        obj = output.with_suffix(f".{cc}.o")
+        subprocess.run([cc, "-std=c11", "-O2", "-c", output, "-o", obj], check=True, timeout=30)
+        if sys.platform == "linux":
+            # Building an object also succeeds if the emitter drops the calls.
+            symbols = subprocess.check_output(["nm", "-u", obj], text=True, timeout=30)
+            refs = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
+            missing = {"foo_1.bar", "_foo$2"} - refs
+            if missing:
+                raise SystemExit(f"{obj.name} missing extern references: {sorted(missing)}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
@@ -77,50 +102,44 @@ def main() -> None:
         directory = Path(temp)
         paired_bad: dict[str, list[tuple[tuple[str, int, int, str], ...]]] = {}
         paired_unresolved: dict[str, list[tuple[tuple[str, int, int, str], ...]]] = {}
-        for _, exe in compilers:
+        for stage, exe in compilers:
             for name, source in GOOD:
                 path = directory / f"{name}.qq"
                 # An unused declaration never reaches the assembler.
                 entry = "main() i32 uses io mem: f()+g()" if name == "link_chars" else "main(): _=0"
                 path.write_text(source + entry + "\n", encoding="utf-8")
-                result = run(exe, ["check", "--json", str(path)])
-                report = json.loads(result.stdout)
-                if result.returncode != 0 or not report.get("ok"):
-                    raise SystemExit(f"{exe.name} rejected safe extern {name}\n{result.stdout}{result.stderr}")
-                output = directory / f"{name}-{exe.name}.c"
+                check(exe, path, True)
+                output = directory / f"{name}-{stage}.c"
                 built = run(exe, ["build", "-t", "c11", "-o", str(output), str(path)])
                 if built.returncode != 0 or not output.exists():
                     raise SystemExit(f"{exe.name} failed to emit safe extern {name}: rc={built.returncode}\n{built.stdout}{built.stderr}")
                 if name == "link_chars":
-                    for cc in ("gcc", "clang"):
-                        if shutil.which(cc):
-                            subprocess.run([cc, "-std=c11", "-O2", "-c", output, "-o", output.with_suffix(".o")],
-                                           check=True, timeout=30)
+                    check_symbols(output)
 
             for name, source in BAD:
                 path = directory / f"{name}.qq"
                 path.write_text(source + "main(): _=0\n", encoding="utf-8")
-                report = json.loads(run(exe, ["check", "--json", str(path)]).stdout)
-                codes = [e["code"] for e in report.get("errors", [])]
+                errors = check(exe, path, False)
+                codes = [e["code"] for e in errors]
                 expected = 3 if name == "multiple_unsafe_positions" else 1
                 if codes != ["E116"] * expected:
                     raise SystemExit(f"{exe.name} {name} expected {expected} E116 diagnostics, got {codes}")
                 paired_bad.setdefault(name, []).append(tuple(
-                    (e["code"], e["line"], e["col"], e["msg"]) for e in report["errors"]
+                    (e["code"], e["line"], e["col"], e["msg"]) for e in errors
                 ))
-                output = directory / f"{name}-{exe.name}.c"
+                output = directory / f"{name}-{stage}.c"
                 built = run(exe, ["build", "-t", "c11", "-o", str(output), str(path)])
                 if built.returncode != 1 or output.exists() or "E116" not in built.stdout + built.stderr:
                     raise SystemExit(f"{exe.name} emitted C for unsafe extern {name}: rc={built.returncode}")
             for name, source, want in UNRESOLVED:
                 path = directory / f"{name}.qq"
                 path.write_text(source + "main(): _=0\n", encoding="utf-8")
-                report = json.loads(run(exe, ["check", "--json", str(path)]).stdout)
-                codes = [e["code"] for e in report.get("errors", [])]
+                errors = check(exe, path, False)
+                codes = [e["code"] for e in errors]
                 if codes != want:
                     raise SystemExit(f"{exe.name} {name} expected {want}, got {codes}")
                 paired_unresolved.setdefault(name, []).append(tuple(
-                    (e["code"], e["line"], e["col"], e["msg"]) for e in report["errors"]
+                    (e["code"], e["line"], e["col"], e["msg"]) for e in errors
                 ))
         if len(compilers) == 2:
             for name, results in paired_bad.items():

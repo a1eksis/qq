@@ -273,6 +273,21 @@ try_fast_catch(g *XGen, ex Expr, ei ExprInfo) bool uses alloc mem:
  x64_stmt.emit_block_val(g, ca.b_s, ca.b_n, VAL_RAX, rty)
  g.a.patch_here(j_ok); true
 
+// A store consumes only the low bits. Keep narrowing in the store itself
+// unless an intermediate cast has already discarded some of those bits.
+pkg store_source(g *XGen, eid, tt uint) uint:
+ sm = g.sm
+ if sm.einfo[eid].ty != tt: return 0
+ cur = eid
+ if sm.tys[tt].kind == K_INT:
+  while sm.ctx.exprs[cur].kind == EK_CAST:
+   if drop_plan.expr_acts(sm, cur).1 != 0 || drop_plan.has_temp(sm, cur): return 0
+   inner = sm.ctx.exprs[cur].b
+   src = sm.tys[sm.einfo[inner].ty]
+   if src.kind != K_INT || src.a < sm.tys[tt].a: break
+   cur = inner
+ pinned_read(g, cur)
+
 // --- 6. Fused SIB `EK_INDEX` / `EK_FIELD(EK_INDEX)` scalar loads ---
 /// Emits `[base(idx_eid) + idx * esz + field_off]` directly into `rd` using `load_idx` (kills `lea_idx`/`add`).
 try_emit_idx_load_off(g *XGen, idx_eid, off, ty, rd uint) bool uses alloc mem:

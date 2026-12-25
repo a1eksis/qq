@@ -116,6 +116,13 @@ stack_arr_test() i32:
  for i..20: s += b[i]
  s
 
+narrow_u8_get(a const []byte, i, j byte) byte: a[i + j]
+narrow_i8_get(a const []byte, i, j i8) byte: a[i + j]
+narrow_u8_store(p *byte, i, j byte, x byte) byte uses mem:
+ p[i + j] = x
+ p[i + j] += 3
+ p[i + j]
+
 // Cross the 127 x 32-byte reduction limit with all lanes matching.
 // The final byte is distinct so the scalar tail must start in the right place.
 count_bytes(a const []byte) uint:
@@ -133,6 +140,17 @@ main() int uses io alloc mem:
  // A. Sweep lengths 0..17 + 31, 32, 33, 65 for reductions, fill, copy, maps, AXPY
  lens uint[22] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,31,32,33,65]
  h = 0xcbf29ce484222325
+ index_data byte[512]
+ index_data[0] = 17
+ index_data[56] = 111
+ index_data[255] = 72
+ index_data[256] = 93
+ assert(narrow_u8_get(index_data[..], 255, 1) == 17)
+ assert(narrow_u8_get(index_data[..], 254, 1) == 72)
+ assert(narrow_i8_get(index_data[..], -100, -100) == 111)
+ nv = narrow_u8_store(&index_data[0], 255, 1, 40)
+ assert(nv == 43 && index_data[0] == 43 && index_data[256] == 93)
+ h = (h ^ (nv as uint)) * 0x100000001b3
  data byte[8193]
  data[8192] = 255
  tails uint[11] = [0, 1, 31, 32, 33, 4063, 4064, 4065, 4096, 8191, 8192]

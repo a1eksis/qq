@@ -166,6 +166,12 @@ def main() -> None:
     _pure(old, new, 'import std/context\nimport std/time\ntest "pure":\n bg = context.background()\n dl = context.with_deadline(&bg, time.Instant{ns=9})\n _ = dl.deadline()\n')
     _pure(old, new, 'import std/time\ntest "pure":\n a = time.Instant{ns=1}\n b = time.Instant{ns=5}\n _ = b.since(a)\n')
 
+    # Local functions take precedence over builtins and wildcard imports.
+    _pure(None, new, 'cpu_count() uint: 7\ntest "local": assert(cpu_count()==7)\n')
+    local_time = "import std/time.*\nunix_ms() uint: 7\n"
+    _pure(None, new, local_time + 'test "local": assert(unix_ms()==7)\n')
+    _denied(None, new, local_time + 'test "host": _=time.unix_ms()?\n', "io")
+
     print("PASS package audit completeness across stdlib modules, constructors, types and methods")
 
 

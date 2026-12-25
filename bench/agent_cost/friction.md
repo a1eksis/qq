@@ -63,25 +63,25 @@ Source counts include all submitted attempts through acceptance and the Rust Car
 | `F12` | Contextual contract keywords colliding with `req`/`ens`/`inv` identifiers | `E011` / `E012` | `FIXED in v0.6.4` | `+1` / `+1` tok | Eliminated across `std/http`, `std/h2`, `selfhost/` |
 | `F13` | Nested generic `>>` / `>>=` lexing as shift operators | `E011` | `FIXED in v0.6.6` | `+1` / `+1` tok | Eliminated (`Box<Pair<uint, int>>` works bare) |
 | `F14` | Exhaustive `bool` match, `else trap()`/`else { ... }`, and OR-pattern binds | `E107` / `E018` | `FIXED in v0.6.5–v0.7.1` | `+4` / `+4` tok | Eliminated (dead `_:` arms no longer needed) |
-| `F-094` | Nested empty braced error handler (`!tag {}`) inside an outer handler block | `E108` / `E116` -> `E010` | `FIXED in 104d0a7` (after `711dff2`) | Unmeasured | Single actionable `E010` guiding to `!tag: { ... }` |
-| `F-098` | Cursor view borrows lost across `as str` casts and user-defined cursor helpers | `E130` | `FIXED in 84a20ad` | Manual `(off, len)` slicing | Eliminated for `bytes.Reader.take() as str`, `take_str()` and user cursors |
-| `F-099` | Missing zero-`mem` LE buffer packers, `Reader.take_str`, zero-`mem` raw SHA-256 and slice `.at(i)` hint | `E105` / `E109` | `FIXED in 84a20ad` (hint in `0c10f12`, SHA-NI in `5e51491`) | Manual LE loops & raw-pointer `mem` | Eliminated via `bytes.push_u*_le`, `take_str`, `crypto.sha256_bytes`/`sha256_into`/`finish_bytes` and `E109` hint |
+| Nested error handler blocks | Empty `!tag {}` handler inside an outer handler block | `E108` / `E116` -> `E010` | Fixed in `104d0a7` after `711dff2` | Unmeasured | Single actionable `E010` guiding to `!tag: { ... }` |
+| Cursor views across casts | Cursor view borrows lost across `as str` casts and user-defined cursor helpers | `E130` | Fixed in `84a20ad` | Manual `(off, len)` slicing | Eliminated for `bytes.Reader.take() as str`, `take_str()` and user cursors |
+| Binary and hashing helpers | Missing zero-`mem` LE buffer packers, `Reader.take_str`, zero-`mem` raw SHA-256 and slice `.at(i)` hint | `E105` / `E109` | Fixed in `84a20ad` (hint in `0c10f12`, SHA-NI in `5e51491`) | Manual LE loops & raw-pointer `mem` | Eliminated via `bytes.push_u*_le`, `take_str`, `crypto.sha256_bytes`/`sha256_into`/`finish_bytes` and `E109` hint |
 
 ## Recently Resolved Findings (`post-v0.8.17`)
 
-### `F-094` - Nested Empty Braced Error Handler Diagnostics (`E010`, `FIXED in 104d0a7`)
+### Nested Empty Braced Error Handler Diagnostics (`E010`)
 
-- **Observed during:** Blind trial `T12` (`eventgate`), where writing `_ = _noop() !net {}` inside an outer `!limit { ... }` block misparsed `net {}` as a struct literal (`E108` + `E116`).
+- Writing `_ = _noop() !net {}` inside an outer `!limit { ... }` block misparsed `net {}` as a struct literal (`E108` + `E116`).
 - **Resolution (`711dff2`, `104d0a7`):** Both parsers now emit a single `E010` pointing at the nested empty braced handler outside call arguments and telling callers to write `!tag: { ... }`, verified in `bench/explain.py`.
 
-### `F-098` - Cursor View Survival Across Casts and User Cursors (`E130`, `FIXED in 84a20ad`)
+### Cursor View Survival Across Casts and User Cursors (`E130`)
 
-- **Observed during:** Blind trial `T13` (`snapdiff`), where `pstr = r.take(4)? as str` followed by `r.u64_le()?` and user-written `StrReader.take_str()` cursors triggered false `E130` invalidations.
+- `pstr = r.take(4)? as str` followed by `r.u64_le()?` and user-written `StrReader.take_str()` cursors triggered false `E130` invalidations.
 - **Resolution (`84a20ad`):** Both safety checkers now preserve cursor view provenance across `as str` casts and scalar-only user cursor helpers, and `std/bytes.Reader.take_str(n)` returns a `str` directly. Verified in `tests/qq/cursor_borrow_dx.qq` and `bench/cases/borrow_gaps.py`.
 
-### `F-099` - Zero-`mem` Binary/SHA-256 Helpers and Slice `.at(i)` Guidance (`E105` / `E109`, `FIXED in 84a20ad`)
+### Zero-`mem` Binary/SHA-256 Helpers and Slice `.at(i)` Guidance (`E105` / `E109`)
 
-- **Observed during:** Blind trial `T13` (`snapdiff`), where agents burned turns hand-rolling LE encoders, discovering raw `crypto.sha256` required `uses mem`, and hitting bare `E109` on `const []Buf` `.at(i)`.
+- Agents spent time hand-rolling LE encoders, discovering raw `crypto.sha256` required `uses mem`, and hitting bare `E109` on `const []Buf` `.at(i)`.
 - **Resolution (`0c10f12`, `84a20ad`, `5e51491`):** Added `bytes.push_u{16,32,64}_le` and `push_u64_be` on `*str.Buf`, `bytes.Reader.take_str`, zero-`mem` `crypto.sha256_bytes`, `crypto.sha256_into` and `Sha256.finish_bytes`, an actionable `E109` slice `.at(i)` hint (`&xs[i]` / `iter.refs`), and CPUID-guarded x86-64 SHA-NI across C11 and direct x86-64 backends. Verified in `tests/qq/cursor_borrow_dx.qq`.
 
 ## Recently Resolved & Open Friction Patterns (`v0.7.3 – v0.7.4`)

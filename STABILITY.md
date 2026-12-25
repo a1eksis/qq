@@ -18,11 +18,12 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | CLI presets (`c`, `t`, `d`, `s`, `m`, `x`, `v`) | `Stable v0.7+` | `bench/repro_check.py` |
 | `qq c --json` / `qqc check --json` & `--fix --dry-run --json` edit contract | `Stable v0.7+` | `bench/fix_edits.py`, `bench/repro_check.py` |
 | `qq safety --json`, `qq cost --json`, `qq impact --json` | `Stable v0.7+` | `bench/safety_report.py`, `bench/query_session.py` |
+| `qq safety --tests --json` and the optional `native_link` field | `Evolving` | `bench/test_pkg_link.py` |
 | `qq ownership NAME [--full] --json` and `ownership NAME [--full]` in `qq serve` | `Evolving` | `bench/query_session.py` |
 | `qq find --json` and `find TERMS...` in `qq serve` | `Evolving` | `bench/find.py`, `bench/cli_resources.py` |
 | `qq sigs --json`, `qq map --json`, `qq verify --json`, `qq test --json` | `Stable v0.7+` | `bench/query_session.py`, `bench/repro_check.py` |
 | `qq bench --json` timing fields and `"p95_method":"nearest_rank"` | `Evolving` | `bench/test_cli_bench.py` |
-| `qq lint [--fix] [--json]` diagnostics and whitespace repair | `Evolving` | `bench/test_cli_lint.py` |
+| `qq lint [--fix] [--json]` warnings `L001` to `L003` and whitespace repair | `Evolving` | `bench/test_cli_lint.py` |
 | `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
 | Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
@@ -62,7 +63,7 @@ Each public module in `std/` has an API stability tier. Passing an implementatio
 
 [`std/tls_net`](std/tls_net.qq) supports TLS 1.3 with either pinned raw Ed25519 server keys or WebPKI X.509 validation. WebPKI accepts RSA PKCS#1, RSA-PSS, ECDSA P-256/P-384 and Ed25519 certificate signatures. TLS `CertificateVerify` accepts RSA-PSS, ECDSA P-256/P-384 and Ed25519. WebPKI uses system trust, a PEM CA bundle or an OpenSSL hash directory. [`std/http_tls`](std/http_tls.qq) uses WebPKI validation for HTTPS. With a nonempty `server_pk`, raw-key `dial` verifies the pin without validating hostnames or certificate chains. An empty key disables server authentication. The hybrid `X25519MLKEM768` exchange uses the [`std/pq`](std/pq.qq) module.
 
-`qq build -g` emits `#line` directives for C11 output, DWARF for native builds and ELF64 function symbols on `x86_64-linux`, `aarch64-linux` and `riscv64-linux`. Debug x86-64 traps include up to 64 function, file and line frames. `qq run -t interp` prints a trap stack trace.
+`qq build -g` emits `#line` directives for C11 output, DWARF for native builds and ELF64 function symbols on `x86_64-linux`, `aarch64-linux` and `riscv64-linux`. Debug traps on the three direct Linux targets include up to 64 function, file and line frames. `qq run -t interp` prints a trap stack trace.
 
 ## Exit-Code Contract (`Stable v0.7+`)
 
@@ -99,6 +100,7 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
 ### `qq safety --json` (`Stable v0.7+`)
 
 - Load and parse errors return `{"ok":false,"errors":[Diag]}` without counters. After parsing, one object covers the requested modules and their dependencies. It has the form `{"ok": bool, "unsafe_blocks": uint, "trust_arena": uint, "uses_mem": uint, "uses_mmio": uint, "uses_state": uint, "root_unsafe_blocks": uint, "root_uses_mem": uint, "root_uses_mmio": uint, "root_uses_state": uint, "root_extern": uint, "extern": uint, "axioms": uint, "ownership_errors": uint, "possible_leaks": uint, "unchecked_operations": uint|null, "unresolved_obligations": uint|null, "reachable_trust_count": uint|null, "reachable_extern_count": uint|null}` plus optional `"errors": [Diag]` and `"warnings": [Diag]`.
+- `--tests` includes development dependencies and follows calls from tests in the requested files. The files must belong to one project. When link declarations are present, the response can include `"native_link": [{"package": str, "libs": [str], "pkg_config": [str], "search": [str]}]`.
 - `unsafe_blocks` counts `trust` and `trust arena` blocks. `uses_mem`, `uses_mmio` and `uses_state` count functions and methods that explicitly declare each effect. `extern` counts external function declarations. The corresponding `root_` fields count declarations and blocks in the requested files, including unused ones. They exclude imports.
 - `root_unresolved_obligations`, `std_unresolved_obligations` and `dependency_unresolved_obligations` split `unresolved_obligations` by source. The compiler counts SDK code under `std`, other requested files under `root` and remaining imports under `dependency`. Each count is an unsigned integer when checking succeeds. Their sum equals `unresolved_obligations`.
 - When checking succeeds (`unchecked_operations` is non-null), the object also includes `"mem_calls": uint`, `"raw_pointer_ops": uint`, `"mem_casts": uint`, `"global_accesses": uint`, `"proved": uint`, `"disproved": uint`, `"assumed": uint`, `"reachable_trust_count": uint`, `"reachable_extern_count": uint`, `"reachable_trust_sites": [ReachTrustSite]`, and `"reachable_externs": [ReachExtern]`, satisfying `unchecked_operations == mem_calls + raw_pointer_ops + mem_casts` (`mem_calls` includes calls with `mmio` and `global_accesses` is separate), `reachable_trust_count == len(reachable_trust_sites)`, and `reachable_extern_count == len(reachable_externs)`.
@@ -143,8 +145,14 @@ The audit counts source declarations and calls, including unused code. `"uses_mm
 ### `qq find TERMS... --json` (`Evolving`)
 
 - Returns up to five public standard library declarations as an array of `{"mod": str, "name": str, "line": uint, "sig": str}`. Fallible functions can also include `"errs": [str]` with error tags or `["*"]` for an unspecified set. Line numbers start at one. Method names include their receiver. An empty array means no match.
+- Explicit batches, such as a comma-separated list or two or more arguments containing spaces, return one `{"query": str, "hits": [Hit]}` object per distinct query after deduplication. A batch reduced to one unique query returns the usual flat array. Bare words are combined as one AND query. If that search has no hits, qq returns per-argument objects only when at least two distinct arguments match.
 - Terms separated by whitespace must all match. Matching uses ASCII case-insensitive word prefixes in module names, declaration names, signatures and attached documentation. Exact names rank highest, with matching case first. Module prefixes get more weight when the documentation also names that module. After literal hits, `buffer`, `string`, `vector`, `source`, `output` and `destination` can also match `Buf`, `str`, `Vec`, `src`, `out` and `dst` (or `out`) respectively as complete names or signature words. Ties follow module and source order. Search uses parsed declarations and does not infer effects or prove claims in comments.
 - A module read or parse failure gives `{"ok": false, "err": str, "query": str}` and exit status 1. Empty queries and unknown flags give E001 and exit status 2.
+
+### `qq lint [--fix] [--json]` (`Evolving`)
+
+- `L001` reports unreachable functions. `L002` reports trailing whitespace and `L003` reports a missing final newline. JSON diagnostics use the `warnings` array. Lint warnings return exit status 1 without entries in `errors`.
+- `--fix` repairs trailing whitespace and final newlines after a clean recheck. It does not repair unreachable functions.
 
 ### `qq sigs --json` / `qq s --json` (`Stable v0.7+`)
 

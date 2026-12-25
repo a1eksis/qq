@@ -24,7 +24,7 @@ main() uses io alloc:
 
 This prints `read the docs -> /docs`. The URL borrows the original HTML. One buffer collects the text across nested tags. The compiler checks ownership, borrows and effects. No garbage collector or lifetime annotations.
 
-The [full program](bench/links/links.qq) reads a file or an HTTPS URL and writes links and form fields as JSON. HTTPS needs curl 8.4 or later. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves.
+The [full program](bench/links/links.qq) reads a file or an HTTPS URL and writes links and form fields as JSON. qq uses `std/http` for HTTPS input. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves.
 
 ## How fast is qq?
 
@@ -37,13 +37,13 @@ We [timed three programs](https://qq-lang.com/benchmarks/) on synthetic inputs. 
 | Go | 107.56 | 22.67 | 5.25 | 1,310 |
 | Python | 464.67 | 118.63 | 77.38 | 844 |
 
-We built qq at [`ada6cc2`](https://github.com/qq-core/qq/tree/ada6cc2813fabaad52d144b0e7e31e05d229b117) and ran `qq build --release`. Times are medians of 12 runs after one warmup on an Intel Core i9-14900K (Linux x86-64, CPU 0). They include startup, file I/O and exit. For the request report, qq sorts latencies with a radix hybrid and Rust uses `sort_unstable`.
+We built qq at [`ada6cc2`](https://github.com/qq-core/qq/tree/ada6cc2813fabaad52d144b0e7e31e05d229b117) and ran `qq build --release`. On Linux the default `native` target uses Clang `-O3` with runtime checks enabled. Times are medians of 12 runs after one warmup on an Intel Core i9-14900K (Linux x86-64, CPU 0). They include startup, file I/O and exit. For the request report, qq sorts latencies with a radix hybrid and Rust uses `sort_unstable`.
 
 We counted production code with `o200k_base`, excluding tests and libraries. We used `qq fmt --pretty` for qq and the checked-in formatting for the others.
 
 [Build flags and raw samples](https://qq-lang.com/benchmarks/#method) · [Run it yourself](bench/apps/README.md)
 
-The [qq-data benchmark](bench/apps/data/) streams seven million synthetic requests from CSV and NDJSON, then checks every output byte against a reference. Try it alongside [qq-http](bench/apps/http/) over loopback, [qq-rg](bench/apps/rg/) on a Linux source tree or [qq-gzip](bench/apps/gzip/) on a 200 MiB file.
+The [qq-data benchmark](bench/apps/data/) streams seven million synthetic requests from CSV and NDJSON, then checks every output byte against a reference. Try it alongside [qq-http](bench/apps/http/) over loopback, [qq-rg](bench/apps/rg/) on a Linux source tree, [qq-gzip](bench/apps/gzip/) on a 200 MiB file or [qq-hash](bench/apps/hash/) across 1 GiB of file data.
 
 ## Try it
 

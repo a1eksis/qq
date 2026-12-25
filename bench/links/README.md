@@ -21,7 +21,7 @@ python3 bench/links.py
 python3 bench/links.py --runs 12 --live
 ```
 
-The qq app uses the borrowed tag and attribute views in `std/html`, a reusable buffer for decoded text, and `http.get_url` for HTTPS input. The loopback measurement uses `std/http` directly. All four programs use curl for public HTTPS fetches.
+The qq app uses the borrowed tag and attribute views in `std/html`, a reusable buffer for decoded text, and `http.get_url` for HTTPS input. It uses the TLS 1.3 WebPKI client in `std/http`. The loopback measurement uses `std/http` directly. Rust, Go and Python use curl for public HTTPS fetches.
 
 Python uses `html.parser`. Go scans tags and uses `encoding/json` and `net/http`. The Rust file includes its own tag scanner, JSON escaping and loopback HTTP over TCP because it uses no external crates.
 
@@ -44,7 +44,7 @@ go run bench/links/links.go --loopback bench/links/fixture.html
 python3 bench/links/links.py --loopback bench/links/fixture.html
 ```
 
-Each app accepts `[--loopback] [FILE|HTTPS_URL [COUNT]]`. With no arguments it downloads `https://example.com/`. HTTPS uses curl with a 15-second timeout and a 4 MiB limit. A count repeats the work on the same input, writes elapsed nanoseconds to stderr and prints the last JSON result to stdout. Each app fetches a remote source only once.
+Each app accepts `[--loopback] [FILE|HTTPS_URL [COUNT]]`. With no arguments it downloads `https://example.com/`. The three reference programs use curl with a 15-second timeout and a 4 MiB limit. A count repeats the work on the same input, writes elapsed nanoseconds to stderr and prints the last JSON result to stdout. Each app fetches a remote source only once.
 
 - `links` includes every `a` or `area` with an `href`, in source order. Each entry has the original URL in `href`, the remaining attributes in `attrs` and the trimmed link text in `text`. Relative URLs and duplicates are preserved.
 - `fields` includes `input`, `select`, `textarea` and `button` elements with their tag, attributes and trimmed text. An input's value is in `attrs.value`. A select's text includes all its options. Boolean attributes have an empty string value.

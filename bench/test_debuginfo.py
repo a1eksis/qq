@@ -53,6 +53,18 @@ def test_trap_backtraces(qq: str, td: Path):
     assert r.returncode == 1, r
     assert r.stderr.startswith(f"qq trap 5 (bounds) at {p}:4"), r.stderr
     check_frames(r.stderr, str(p), 4, 10)
+    for target in ("aarch64-linux", "riscv64-linux"):
+        runner = direct_runner(target, ROOT)
+        if runner is None:
+            continue
+        exe = td / f"trap_{target}"
+        c = run([qq, "build", "-t", target, "--release", "-g", "--verify-output", "-o", str(exe), str(p)])
+        assert c.returncode == 0, c.stderr
+        trace = run([*runner, str(exe)])
+        assert trace.returncode == 1, trace
+        assert trace.stderr.startswith("qq trap 0x05 (bounds)\n"), trace.stderr
+        assert "index 18446744073709551615 >= len 3\n" in trace.stderr, trace.stderr
+        check_frames(trace.stderr, p.name, 4, 10)
     test_x64_traps(qq, p)
 
     rec = td / "rec.qq"
@@ -66,6 +78,17 @@ def test_trap_backtraces(qq: str, td: Path):
     assert r2.returncode == 1, r2
     assert "qq trap 1 (assert)" in r2.stderr, r2.stderr
     assert "... (stack truncated)" in r2.stderr, r2.stderr
+    for target in ("aarch64-linux", "riscv64-linux"):
+        runner = direct_runner(target, ROOT)
+        if runner is None:
+            continue
+        exe = td / f"rec_{target}"
+        c = run([qq, "build", "-t", target, "--release", "-g", "--verify-output", "-o", exe, rec])
+        assert c.returncode == 0, c.stderr
+        trace = run([*runner, str(exe)])
+        assert trace.returncode == 1, trace
+        assert trace.stderr.count("  in boom (rec.qq:") == 64, trace.stderr
+        assert trace.stderr.endswith("  ... (stack truncated)\n"), trace.stderr
     target = "x86_64-linux"
     runner = direct_runner(target, ROOT)
     if runner is not None:

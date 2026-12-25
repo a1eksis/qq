@@ -1,10 +1,10 @@
 # qq-hash
 
-This workload walks a directory tree, streams each regular file through SHA-256 and IEEE CRC-32, sorts the relative paths and writes an authenticated binary manifest. It compares 20,000 small files and eight 128 MiB files. The large case reads 1 GiB without buffering whole file contents. Each implementation retains file-path metadata and the output manifest in memory.
+This workload walks a directory tree, streams each regular file through SHA-256 and IEEE CRC-32, sorts the relative paths and writes a binary manifest with an HMAC-SHA-256 tag. It compares 20,000 small files and eight 128 MiB files. The large case reads 1 GiB without buffering whole file contents. Each implementation retains file-path metadata and the output manifest in memory.
 
 Each executable accepts `ROOT OUT WORKERS MODE`. `MODE` is either `--no-fsync` or `--durable`. Both modes use the same executable for each language and produce byte-identical manifests. A symlink supplied as `OUT` is atomically replaced as a directory entry, leaving its referent unchanged. A symlink supplied as `ROOT` is rejected, including when the path has trailing slashes. A directory root can have trailing slashes. `OUT` must name a file. A trailing slash, a final `.` or `..`, or a missing or non-directory parent makes publication fail. Durable mode flushes the staged file before its atomic rename, then flushes the containing directory. The measurement includes process startup, traversal, reads, hashing, output and exit.
 
-The manifest starts with `QHASH001` and a little-endian file count. Each sorted record contains the relative path, file size, SHA-256 digest and CRC-32. A final HMAC-SHA-256 authenticates the preceding bytes with the public benchmark key. `fixtures.py` computes an independent streaming reference and checks every output byte.
+The manifest starts with `QHASH001` and a little-endian file count. Each sorted record contains the relative path, file size, SHA-256 digest and CRC-32. A final HMAC-SHA-256 tag uses the public benchmark key. `fixtures.py` computes an independent streaming reference and checks every output byte.
 
 qq uses `std/crypto` and `std/bytes`. Go, Zig and Blood use their standard libraries. C calls OpenSSL 3 for SHA-256 and HMAC and uses zlib for CRC-32. Rust forbids unsafe application code and uses `sha2`, `hmac`, `crc32fast`, Rayon and `rustix`. Its dependencies are locked in the benchmark's own Cargo workspace. These implementation differences are recorded with the build commands and tool versions.
 

@@ -367,6 +367,9 @@ impl Checker<'_> {
         self.check_std_assignment(arena, ctx, target, op, Some(value));
         self.check_ptr_assign(ctx, tt, op, span);
         self.check_mutation(arena, ctx, target, span);
+        if op == AssignOp::QQ && ctx.report && tt != self.types.error && !self.types.is_opt(tt) {
+            self.diags.error("E116", span, "coalescing assignment '??=' requires an optional target");
+        }
         let is_ptr_addsub = matches!(self.types.get(tt), Ty::Ptr { .. }) && matches!(op, AssignOp::Add | AssignOp::Sub);
         let rhs_exp = if is_ptr_addsub { self.types.u64_ } else if op == AssignOp::QQ { self.types.unwrap_opt(tt).unwrap_or(tt) } else { tt };
         let vt = self.check_expr(arena, ctx, value, Some(rhs_exp));

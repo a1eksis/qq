@@ -107,7 +107,13 @@ try_unroll4(g *AGen, st Stmt, ilid, ir, eimm, er, eslot uint) uses alloc mem:
  else:
   if eimm <= 0xfff: g.a.movz(10, eimm - 4, 0) elif er != 0: g.a.sub_imm(10, er, 4) else { ld64_fp(g, 10, eslot); g.a.sub_imm(10, 10, 4) }
   g.a.align16(); top4 = g.a.pos()
-  for lane..4 { g.loc_reg[acc_lid] = if lane == 0: ar else: 10 + lane; a64_stmt.emit_block(g, st.c, st.d); g.a.add_imm(ir, ir, 1) }
+  iv_used = false
+  for i..st.d { if _u4_uses(sm, sm.ctx.stmts[sm.ctx.ids[st.c + i]].c, ilid): iv_used = true }
+  for lane..4:
+   g.loc_reg[acc_lid] = if lane == 0: ar else: 10 + lane
+   a64_stmt.emit_block(g, st.c, st.d)
+   if iv_used: g.a.add_imm(ir, ir, 1)
+  if !iv_used: g.a.add_imm(ir, ir, 4)
   g.loc_reg[acc_lid] = ar; g.a.cmp(ir, 10); g.a.b_cc(CC_LS, (top4 as int) - (g.a.pos() as int))
  g.esp = old_esp; op = if acc_ao == AO_ADD: 0x8b000000 elif acc_ao == AO_XOR: 0xca000000 elif acc_ao == AO_OR: 0xaa000000 else: 0x8a000000
  g.a.rrr(op, ar, ar, 11); g.a.rrr(op, 12, 12, 13); g.a.rrr(op, ar, ar, 12); g.a.patch_cc_here(j_s1, CC_HS); g.a.patch_cc_here(j_s2, CC_LO)

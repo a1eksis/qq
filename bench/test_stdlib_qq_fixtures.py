@@ -21,14 +21,20 @@ EXPECTED = Counter({
     (FILES[0], "keyed integer maps disperse keys colliding under public fast hashing"): 1,
     (FILES[1], "SOA RNAME can point to MNAME in a questionless one-record response"): 1,
 })
+HTTP_FILE = "tests/qq/http_head_transfer_encoding.qq"
+HTTP_EXPECTED = Counter({
+    (HTTP_FILE, "HEAD and 304 validate transfer coding without content"): 1,
+    (HTTP_FILE, "HEAD accepts extension and legacy transfer coding names"): 1,
+})
 
 
-def check(compiler: Path, target: str, strict: bool) -> None:
+def check(compiler: Path, target: str, strict: bool, files: tuple[str, ...],
+          expected: Counter) -> None:
     command = [str(compiler.resolve()), "test", "--json", "--release", "--warn-leaks",
                "-t", target]
     if strict:
         command.append("--strict-borrows")
-    command.extend(FILES)
+    command.extend(files)
     env = dict(os.environ, QQ_STD=str(ROOT / "std"), PYTHONOPTIMIZE="0")
     try:
         result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,
@@ -43,8 +49,8 @@ def check(compiler: Path, target: str, strict: bool) -> None:
         raise ValueError(f"{compiler.name} {target} emitted invalid JSON\n{result.stdout}") from error
     cases = report.get("cases", [])
     actual = Counter((case.get("file"), case.get("name")) for case in cases)
-    if (actual != EXPECTED or report.get("total") != EXPECTED.total()
-            or report.get("passed") != EXPECTED.total() or report.get("failed") != 0
+    if (actual != expected or report.get("total") != expected.total()
+            or report.get("passed") != expected.total() or report.get("failed") != 0
             or any(case.get("ok") is not True or case.get("skipped") for case in cases)):
         raise ValueError(f"{compiler.name} {target} incomplete fixture report: {report}")
 
@@ -54,11 +60,15 @@ def main() -> int:
     parser.add_argument("--qq", type=Path, default=ROOT / "bin" / "qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target" / "release" / "qqc")
     args = parser.parse_args()
-    runs = ((args.qqc, "interp", False), (args.qqc, "native", False),
-            (args.qq, "interp", True), (args.qq, "x86_64-linux", False))
-    for compiler, target, strict in runs:
-        check(compiler, target, strict)
-        print(f"PASS {compiler.name} {target} {EXPECTED.total()} fixtures", flush=True)
+    base = (FILES, EXPECTED)
+    with_http = (FILES + (HTTP_FILE,), EXPECTED + HTTP_EXPECTED)
+    runs = ((args.qqc, "interp", False, *base),
+            (args.qqc, "native", False, *with_http),
+            (args.qq, "interp", True, *base),
+            (args.qq, "x86_64-linux", False, *with_http))
+    for compiler, target, strict, files, expected in runs:
+        check(compiler, target, strict, files, expected)
+        print(f"PASS {compiler.name} {target} {expected.total()} fixtures", flush=True)
     return 0
 
 

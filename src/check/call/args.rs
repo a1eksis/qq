@@ -205,17 +205,40 @@ impl Checker<'_> {
     pub(in crate::check) fn check_asm_u32_call(&mut self, ctx: &mut FnCtx, call: &CallSite<'_>) -> TyId {
         ctx.used_effects = ctx.used_effects.union(Effects::MMIO);
         self.check_arity(ctx, "asm_u32", 1, call.args.len(), call.span);
+        let prev_d = self.diags.items.len();
         if let Some(a0) = call.args.first() {
-            let (sp, prev_d) = (call.arena.get_expr(a0.value).1, self.diags.items.len());
-            let at = self.check_expr(call.arena, ctx, a0.value, Some(self.types.u32_));
-            self.check_compat_expr(call.arena, ctx, a0.value, at, self.types.u32_, sp);
+            let sp = call.arena.get_expr(a0.value).1;
+            let at = self.check_expr(call.arena, ctx, a0.value, None);
+            for a in call.args.iter().skip(1) { self.check_expr(call.arena, ctx, a.value, None); }
             let mut word = 0u32;
-            match (!self.expr_uses_local_or_implicit(call.arena, ctx, a0.value)).then(|| self.eval_const(call.arena, ctx.module, a0.value, false)).flatten() {
-                Some((ConstVal::Int(v), _, ex, _)) if ex.map_or((0..=u32::MAX as i128).contains(&v), |e| e.fits(32, false)) => word = v as u32,
-                Some((ConstVal::Int(v), _, _, _)) if ctx.report && self.diags.items.len() == prev_d => self.diags.error("E116", sp, format!("asm_u32 instruction {v} out of range for 'word'")),
-                Some((ConstVal::Int(_), _, _, _)) => {}
-                _ if ctx.report => self.diags.error("E124", sp, "asm_u32 argument must be a compile-time constant 'word'"),
-                _ => {}
+            if ctx.report && self.diags.items.len() == prev_d {
+                let subst = (!ctx.type_subst.is_empty()).then_some(&ctx.type_subst);
+                let is_const = !self.expr_uses_local_or_implicit(call.arena, ctx, a0.value);
+                let cv = if is_const {
+                    if let Some(subst) = subst {
+                        self.eval_const_as(call.arena, ctx.module, a0.value, false, Some(self.types.u32_), Some(subst))
+                    } else {
+                        self.eval_const(call.arena, ctx.module, a0.value, false)
+                    }
+                } else { None };
+                match cv {
+                    Some((ConstVal::Int(v), ty, exact, _)) if self.types.is_int(ty) => {
+                        let fits = exact.map_or((0..=u32::MAX as i128).contains(&v), |e| e.fits(32, false));
+                        if !fits {
+                            self.diags.error("E116", sp, "asm_u32 instruction is outside 0..4294967295 for 'word'");
+                        } else if exact.is_some() {
+                            word = v as u32;
+                        } else {
+                            let before = self.diags.items.len();
+                            self.check_builtin_arg(ctx, call, "asm_u32", 0, at, self.types.u32_);
+                            if self.diags.items.len() == before { word = v as u32; }
+                        }
+                    }
+                    Some(_) if at != self.types.error => self.check_builtin_arg(ctx, call, "asm_u32", 0, at, self.types.u32_),
+                    None if self.types.is_int(at) => self.diags.error("E124", sp, "asm_u32 argument must be a compile-time constant 'word'"),
+                    None if at != self.types.error => self.check_builtin_arg(ctx, call, "asm_u32", 0, at, self.types.u32_),
+                    _ => {}
+                }
             }
             if ctx.report { self.expr_res.insert(call.id, ExprRes::Builtin(Builtin::AsmU32(word))); }
         }
@@ -224,14 +247,22 @@ impl Checker<'_> {
 
     fn expr_uses_local_or_implicit(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
         match arena.get_expr(id).0 {
-            Expr::Ident(n) => ctx.lookup(n).is_some() || self.lookup_implicit_field(ctx, n).is_some(),
+            Expr::Ident(n) => ctx.lookup(n).is_some() || ctx.lookup_capture(n).is_some() || self.lookup_implicit_field(ctx, n).is_some(),
             Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Try(inner)
             | Expr::AddrOf(inner) | Expr::Deref(inner) => self.expr_uses_local_or_implicit(arena, ctx, *inner),
             Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => {
                 self.expr_uses_local_or_implicit(arena, ctx, *lhs) || self.expr_uses_local_or_implicit(arena, ctx, *rhs)
             }
             Expr::Field { base, .. } => self.expr_uses_local_or_implicit(arena, ctx, *base),
-            Expr::Call { args, .. } => args.iter().any(|a| self.expr_uses_local_or_implicit(arena, ctx, a.value)),
+            Expr::Call { callee, args, .. } => {
+                let foldable = if let Expr::Ident(name) = arena.get_expr(*callee).0
+                    && !self.expr_res.contains_key(callee)
+                {
+                    matches!(self.resolve_builtin(name),
+                        Some(Builtin::SizeOf | Builtin::AlignOf | Builtin::Rt(crate::mir::RuntimeFn::Umulh)))
+                } else { false };
+                !foldable || args.iter().any(|a| self.expr_uses_local_or_implicit(arena, ctx, a.value))
+            }
             _ => false,
         }
     }

@@ -55,6 +55,42 @@ extra() uses io: print_u(false,missing)
                        "argument 1 of 'print_u' expects 'uint', got 'bool'",
                        "undefined identifier 'missing'"),
          must_not_contain_re=r"argument 1 of 'puts'|argument 2 of 'align_up'"),
+    Case("builtin_asm_u32_constant_types", "cap", "check", "pass",
+         """const N=17
+const B byte=8
+const W word=0xd503201f
+f() uses mmio:
+ asm_u32(N)
+ asm_u32(B)
+ asm_u32(W)
+g<T>() uses mmio: asm_u32(sizeof(T) as word)
+h<T>() uses mmio: asm_u32(T.size as word)
+i() uses mmio:
+ g<byte>()
+ h<uint>()
+""", selfhost_strict=True),
+    Case("builtin_asm_u32_narrowing_constant", "cap", "check", "err:E116",
+         """const SMALL uint=17
+const BIG uint=4294967296
+f() uses mmio:
+ asm_u32(SMALL)
+ asm_u32(BIG)
+""", min_count=2, selfhost_strict=True,
+         must_contain=("expects 'word', got 'uint'", "outside 0..4294967295")),
+    Case("builtin_asm_u32_dynamic_integer", "cap", "check", "err:E124",
+         """f(n uint) uses mmio:
+ asm_u32(n)
+ asm_u32(n+1)
+""", min_count=2, selfhost_strict=True,
+         must_not_contain_re=r"type mismatch: expected 'word'|expects 'word', got 'uint'"),
+    Case("builtin_asm_u32_const_scope", "cap", "check", "err:E124",
+         """umulh(x,y uint) uint: x+y
+const K word=17
+f(K word) uses mmio:
+ g=|| { asm_u32(K) }
+ g()
+h() uses mmio: asm_u32(umulh(1,2) as word)
+""", min_count=2, selfhost_strict=True),
     _check("pointers", (
         "load(u)", "store(u,u)", "store(p,false)", "memzero(u,1)", "memzero(b,true)",
         "memcpy(b,u,1)", "memcpy(b,cb,false)", "atomic_load(u)", "free(u)",

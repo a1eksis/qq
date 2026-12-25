@@ -108,11 +108,17 @@ _is_const_scope(fc *chk.FnCtx, eid uint) bool:
  ex = fc.sm.ctx.exprs[eid]; k = ex.kind
  if k == EK_IDENT:
   rk = fc.sm.einfo[eid].rk
-  if rk == RK_LOCAL || rk == RK_SELF || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_GLOBAL: return false
+  if rk == RK_LOCAL || rk == RK_CAPTURE || rk == RK_SELF || rk == RK_SELF_FIELD || rk == RK_WITH_FIELD || rk == RK_GLOBAL: return false
   return fc.lookup(ex.s) == NO && find_with_field(fc, ex.s) == NO && (fc.recv == NO || fc.recv >= RECV_ENUM || fc.sm.field_idx(fc.recv, ex.s) == NO)
  if k == EK_UNARY || k == EK_CAST: return _is_const_scope(fc, ex.b)
  if k == EK_BINARY: return _is_const_scope(fc, ex.b) && _is_const_scope(fc, ex.c)
  if k == EK_FIELD: return _is_const_scope(fc, ex.a)
+ if k == EK_CALL:
+  ci = fc.sm.einfo[ex.a]
+  if ci.rk != RK_BUILTIN || (ci.r1 != BI_SIZEOF && ci.r1 != BI_ALIGNOF && ci.r1 != BI_UMULH): return false
+  for i..ex.ival:
+   if !_is_const_scope(fc, fc.sm.ctx.cargs[ex.d + i].val): return false
+  return true
  true
 
 check(fc *chk.FnCtx,id uint,ex *Expr,bid,cty uint) uint uses alloc mem io:
@@ -227,13 +233,21 @@ check(fc *chk.FnCtx,id uint,ex *Expr,bid,cty uint) uint uses alloc mem io:
   _arity(fc, ex, 1)
   if ex.ival > 0:
    av = fc.sm.ctx.cargs[ex.d].val; aex = fc.sm.ctx.exprs[av]
-   prev_e = fc.sm.ctx.errs; _=check_expr(fc, av, T_U32)
-   cv = consts.eval_const(fc.sm, fc.module, av, false)
-   if _is_const_scope(fc, av) && cv.ok && !cv.is_fl && fc.sm.is_int(cv.ty):
-    if (if cv.untyped: consts.exact_fits(cv.mag, cv.is_neg, cv.ovf, 32, false) else: cv.val <= 0xffffffff) { fc.sm.einfo[ex.a].r2 = cv.val; fc.sm.einfo[id].r2 = cv.val }
-    elif fc.report && fc.sm.ctx.errs == prev_e: err_code(fc.sm.ctx, "E116", aex.file, aex.line, aex.col, "asm_u32 instruction out of range for 'word'")
-   elif fc.report && fc.sm.ctx.errs == prev_e:
-    err_code(fc.sm.ctx, "E124", aex.file, aex.line, aex.col, "asm_u32 argument must be a compile-time constant 'word'")
+   prev_e = fc.sm.ctx.errs; t = check_expr(fc, av, NO)
+   for i in 1..ex.ival: _=check_expr(fc, fc.sm.ctx.cargs[ex.d + i].val, NO)
+   if fc.report && fc.sm.ctx.errs == prev_e:
+    is_const = _is_const_scope(fc, av)
+    cv = if is_const: consts.eval_const(fc.sm, fc.module, av, false, T_U32, fc.sub_s, fc.sub_n) else: consts.CVal{}
+    if cv.ok && !cv.is_fl && fc.sm.is_int(cv.ty):
+     fits = if cv.untyped: consts.exact_fits(cv.mag, cv.is_neg, cv.ovf, 32, false) else: cv.val >= 0 && cv.val <= 0xffffffff
+     if !fits: err_code(fc.sm.ctx, "E116", aex.file, aex.line, aex.col, "asm_u32 instruction is outside 0..4294967295 for 'word'")
+     elif cv.untyped { fc.sm.einfo[ex.a].r2 = cv.val; fc.sm.einfo[id].r2 = cv.val }
+     else:
+      _compat(fc,ex,0,av,t,T_U32)
+      if fc.sm.ctx.errs == prev_e { fc.sm.einfo[ex.a].r2 = cv.val; fc.sm.einfo[id].r2 = cv.val }
+    elif fc.sm.is_int(t):
+     err_code(fc.sm.ctx, "E124", aex.file, aex.line, aex.col, "asm_u32 argument must be a compile-time constant 'word'")
+    elif t != T_ERR: _compat(fc,ex,0,av,t,T_U32)
   return T_VOID
  if bid == BI_SHA256_BLOCK:
   _arity(fc, ex, 2)

@@ -1,6 +1,10 @@
 //! Check borrowed views and cleanup targets before a close can invalidate them.
 use super::{collect::Checker, implicit::LIVE, safety_state::{Invalidation, SCtx, State, VarId}, safety_sum::SafetySummaries, *};
 
+pub(super) fn borrowed_cleanup_msg(name: &str) -> String {
+    format!("cleanup may also close borrowed owner '{name}' (close only owned fields or take ownership)")
+}
+
 impl Checker<'_> {
     // Dropping inline buffers and resetting borrowed fields never reads a stale view.
     fn shallow_close(&self, arena: &Arena, sid: StructId, sum: &SafetySummaries) -> bool {
@@ -51,7 +55,7 @@ impl Checker<'_> {
     // A borrowed field can have an independent lexical cleanup in this scope.
     pub(super) fn check_live_borrow(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut owners: impl Iterator<Item = VarId>) {
         if let Some(v) = owners.find(|v| st.live.get(v).is_some_and(|flags| flags & LIVE != 0)) {
-            self.emit_e123(sc, id, span, format!("cleanup may also close borrowed owner '{}' (close only owned fields or take ownership)", sc.name_of(v)));
+            self.emit_e123(sc, id, span, borrowed_cleanup_msg(sc.name_of(v)));
         }
     }
 

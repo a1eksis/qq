@@ -11,7 +11,7 @@ pub(crate) fn owner_message(c: &Checked, cfg: &Scfg, d: &Diag) -> Option<String>
         for o in &cfg.ops {
             if o.kind == SC_COPY && o.src == o.place && place_key(cfg, o.src) == d.place
                 && let Some(ExprRes::Local(name)) = c.expr_res.get(&ExprId(o.origin_expr)) {
-                return Some(format!("cleanup may also close borrowed owner '{name}'"));
+                return Some(crate::check::drop_borrow::borrowed_cleanup_msg(name));
             }
         }
     }

@@ -15,6 +15,53 @@ CASES = [
     )
 ]
 
+_PRIVATE_ATOMIC_WRAPPED = """import std/sync
+mut _g sync.Atomic=sync.atomic(0)
+addr_cast() uses sync state:
+ _=&(_g as sync.Atomic)
+addr_branch(ok bool) uses sync state:
+ _=&(if ok: _g else: _g)
+assign_cast() uses sync state:
+ (_g as sync.Atomic)=sync.atomic(1)
+assign_branch(ok bool) uses sync state:
+ (if ok: _g else: _g)=sync.atomic(2)
+"""
+_PRIVATE_ATOMIC_WIDENED = """import std/sync
+mut _g sync.Atomic=sync.atomic(0)
+addr_widen() uses sync state:
+ p=&(_g as ?sync.Atomic)
+assign_widen() uses sync state:
+ (_g as ?sync.Atomic)=sync.atomic(1)
+"""
+_PRIVATE_ATOMIC_COALESCE = """import std/sync
+mut _g sync.Atomic=sync.atomic(0)
+addr_coalesce() uses sync state:
+ _=&((_g as ?sync.Atomic) ?? _g)
+assign_coalesce() uses sync state:
+ ((_g as ?sync.Atomic) ?? _g)=sync.atomic(3)
+"""
+_PRIVATE_ATOMIC_BIND_SHADOW = """import std/sync
+mut _g sync.Atomic=sync.atomic(0)
+addr_local(a sync.Atomic,ok bool) uses sync state mem:
+ p=&(if ok: (a as sync.Atomic) else: a)
+ _=p
+assign_local(a sync.Atomic,ok bool) uses sync state:
+ (if ok: (a as sync.Atomic) else: a)=sync.atomic(1)
+"""
+_PRIVATE_ATOMIC_COND_BIND = """import std/sync
+mut _g sync.Atomic=sync.atomic(0)
+addr_cond(x ?sync.Atomic) uses sync state mem:
+ p=&(if _g=x: _g else: x ?? sync.atomic(1))
+ _=p
+"""
+_PRIVATE_ATOMIC_MATCH_BIND = """import std/sync
+enum E: A(sync.Atomic), B(sync.Atomic)
+mut _counter sync.Atomic=sync.atomic(0)
+match_bind(e E) uses sync state mem:
+ p=&(match e { A(_counter): _counter, B(_other): _other })
+ _=p
+"""
+
 CASES += [
     Case(
         "private_atomic_global_methods_use_sync",
@@ -89,6 +136,100 @@ escape_state() uses sync state:
         allow_extra=("E105",),
         must_contain=("cannot take address of a private sync.Atomic global",),
         min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_wrapped_places_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        _PRIVATE_ATOMIC_WRAPPED,
+        must_contain=(
+            "cannot take address of a private sync.Atomic global",
+            "cannot reassign a private sync.Atomic global directly",
+        ),
+        min_count=4,
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_wrapped_places_shadow_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        _PRIVATE_ATOMIC_WRAPPED,
+        check_flags=("--safety-cfg-shadow",),
+        must_contain=(
+            "cannot take address of a private sync.Atomic global",
+            "cannot reassign a private sync.Atomic global directly",
+        ),
+        min_count=4,
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_widened_cast_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        _PRIVATE_ATOMIC_WIDENED,
+        must_contain=(
+            "cannot take address of a private sync.Atomic global",
+            "cannot reassign a private sync.Atomic global directly",
+        ),
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_widened_cast_shadow_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        _PRIVATE_ATOMIC_WIDENED,
+        check_flags=("--safety-cfg-shadow",),
+        must_contain=(
+            "cannot take address of a private sync.Atomic global",
+            "cannot reassign a private sync.Atomic global directly",
+        ),
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_coalesce_rejected",
+        "cap",
+        "check",
+        "err:E114",
+        _PRIVATE_ATOMIC_COALESCE,
+        must_contain=(
+            "cannot take address of a private sync.Atomic global",
+            "cannot reassign a private sync.Atomic global directly",
+        ),
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_shadow_bindings_allowed",
+        "cap",
+        "check",
+        "pass",
+        _PRIVATE_ATOMIC_BIND_SHADOW,
+        check_flags=("--safety-cfg-shadow",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_condition_binding_allowed",
+        "cap",
+        "check",
+        "pass",
+        _PRIVATE_ATOMIC_COND_BIND,
+        check_flags=("--safety-cfg-shadow",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "private_atomic_global_match_bindings_allowed",
+        "cap",
+        "check",
+        "pass",
+        _PRIVATE_ATOMIC_MATCH_BIND,
+        check_flags=("--safety-cfg-shadow",),
         selfhost_strict=True,
     ),
     Case(

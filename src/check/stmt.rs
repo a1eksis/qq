@@ -363,6 +363,9 @@ impl Checker<'_> {
             }
         } else { Some(self.check_expr(arena, ctx, target, None)) };
         let Some(tt) = existing_ty else { return };
+        if ctx.report && !matches!(arena.get_expr(target).0, Expr::Ident(_)) && self.is_private_atomic_global_place(arena, ctx, target) {
+            self.diags.error("E114", span, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'");
+        }
         self.expr_ty[target.0 as usize] = tt;
         self.check_std_assignment(arena, ctx, target, op, Some(value));
         self.check_ptr_assign(ctx, tt, op, span);

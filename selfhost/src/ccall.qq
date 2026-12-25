@@ -436,3 +436,47 @@ private_atomic_global_call(sm const *Sema, from_mod, callee uint) bool:
  if ce.kind != EK_FIELD || !_atomic_method(ce.s): return false
  bei = sm.einfo[ce.a]
  bei.rk == RK_GLOBAL && is_std_atomic_global(sm, from_mod, bei.r1)
+
+is_private_atomic_global_place(fc *chk.FnCtx, id uint) bool uses alloc mem:
+ ex=fc.sm.ctx.exprs[id]
+ if ex.kind==EK_IDENT: return fc.sm.einfo[id].rk==RK_GLOBAL && is_std_atomic_global(fc.sm,fc.module,fc.sm.einfo[id].r1)
+ if ex.kind==EK_CAST && (fc.sm.einfo[id].ty==fc.sm.einfo[ex.b].ty || fc.sm.unwrap_opt(fc.sm.einfo[id].ty)==fc.sm.einfo[ex.b].ty): return is_private_atomic_global_place(fc,ex.b)
+ if ex.kind==EK_TRY: return is_private_atomic_global_place(fc,ex.a)
+ if ex.kind==EK_IF:
+  d=fc.sm.ctx.ifs[ex.a]
+  if _is_private_atomic_global_block(fc,d.th_s,d.th_n) || _is_private_atomic_global_block(fc,d.eb_s,d.eb_n): return true
+  for i..d.el_n:
+   e=fc.sm.ctx.elifs[d.el_s+i]
+   if _is_private_atomic_global_block(fc,e.b_s,e.b_n): return true
+  return false
+ if ex.kind==EK_MATCH:
+  for i..ex.c:
+   a=fc.sm.ctx.arms[ex.b+i]
+   if _is_private_atomic_global_block(fc,a.b_s,a.b_n): return true
+  return false
+ if ex.kind==EK_TRUST: return _is_private_atomic_global_block(fc,ex.a,ex.b)
+ if ex.kind==EK_COALESCE: return is_private_atomic_global_place(fc,ex.a) || is_private_atomic_global_place(fc,ex.b)
+ if ex.kind==EK_CATCH:
+  if is_private_atomic_global_place(fc,ex.a): return true
+  for i..ex.c:
+   a=fc.sm.ctx.carms[ex.b+i]
+   if _is_private_atomic_global_block(fc,a.b_s,a.b_n): return true
+ false
+
+_is_private_atomic_global_block(fc *chk.FnCtx,s,n uint) bool uses alloc mem:
+ if n==0: return false
+ st=fc.sm.ctx.stmts[fc.sm.ctx.ids[s+n-1]]
+ if st.kind in SK_EXPR,SK_RETURN && st.a!=NO: return is_private_atomic_global_place(fc,st.a)
+ if st.kind==SK_GUARD && st.b==GK_RETURN && st.c!=NO: return is_private_atomic_global_place(fc,st.c)
+ if st.kind==SK_IF:
+  d=fc.sm.ctx.ifs[st.a]
+  if _is_private_atomic_global_block(fc,d.th_s,d.th_n) || _is_private_atomic_global_block(fc,d.eb_s,d.eb_n): return true
+  for i..d.el_n:
+   e=fc.sm.ctx.elifs[d.el_s+i]
+   if _is_private_atomic_global_block(fc,e.b_s,e.b_n): return true
+ if st.kind==SK_MATCH:
+  for i..st.c:
+   a=fc.sm.ctx.arms[st.b+i]
+   if _is_private_atomic_global_block(fc,a.b_s,a.b_n): return true
+ if st.kind in SK_TRUST,SK_DEFER: return _is_private_atomic_global_block(fc,st.a,st.b)
+ false

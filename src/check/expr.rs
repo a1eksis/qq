@@ -13,6 +13,47 @@ impl Checker<'_> {
         self.check_expr_inner(arena, ctx, id, expected, MODE_VAL)
     }
 
+    // A private sync.Atomic global must never be turned into an ordinary
+    // lvalue or pointer through a transparent expression wrapper.  Resolve
+    // the small set of wrappers that preserve the place identity here so
+    // AddrOf and assignment checks share the same root rule.
+    pub(super) fn is_private_atomic_global_place(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        match arena.get_expr(id).0 {
+            Expr::Ident(_) => matches!(self.expr_res.get(&id), Some(ExprRes::Global(gid)) if self.is_std_atomic_global(ctx.module, *gid)),
+            Expr::Cast { inner, .. } if self.expr_ty[id.0 as usize] == self.expr_ty[inner.0 as usize]
+                || self.types.unwrap_opt(self.expr_ty[id.0 as usize]) == Some(self.expr_ty[inner.0 as usize]) => self.is_private_atomic_global_place(arena, ctx, *inner),
+            Expr::Try(inner) => self.is_private_atomic_global_place(arena, ctx, *inner),
+            Expr::IfExpr { then_body, elifs, else_body, .. } => {
+                self.is_private_atomic_global_block(arena, ctx, then_body)
+                    || elifs.iter().any(|(_, _, body)| self.is_private_atomic_global_block(arena, ctx, body))
+                    || self.is_private_atomic_global_block(arena, ctx, else_body)
+            }
+            Expr::MatchExpr { arms, .. } => arms.iter().any(|arm| self.is_private_atomic_global_block(arena, ctx, &arm.body)),
+            Expr::Trust { body, .. } => self.is_private_atomic_global_block(arena, ctx, body),
+            Expr::Catch { inner, arms, .. } => self.is_private_atomic_global_place(arena, ctx, *inner)
+                || arms.iter().any(|arm| self.is_private_atomic_global_block(arena, ctx, &arm.body)),
+            Expr::Coalesce { lhs, rhs } => self.is_private_atomic_global_place(arena, ctx, *lhs)
+                || self.is_private_atomic_global_place(arena, ctx, *rhs),
+            _ => false,
+        }
+    }
+
+    fn is_private_atomic_global_block(&self, arena: &Arena, ctx: &FnCtx, body: &[StmtId]) -> bool {
+        let Some(&sid) = body.last() else { return false };
+        match arena.get_stmt(sid).0 {
+            Stmt::Expr(value) | Stmt::Return(Some(value)) => self.is_private_atomic_global_place(arena, ctx, *value),
+            Stmt::Guard { action: GuardAction::Return(Some(value)), .. } => self.is_private_atomic_global_place(arena, ctx, *value),
+            Stmt::If { then_body, elifs, else_body, .. } => {
+                self.is_private_atomic_global_block(arena, ctx, then_body)
+                    || elifs.iter().any(|(_, _, branch)| self.is_private_atomic_global_block(arena, ctx, branch))
+                    || self.is_private_atomic_global_block(arena, ctx, else_body)
+            }
+            Stmt::Match { arms, .. } => arms.iter().any(|arm| self.is_private_atomic_global_block(arena, ctx, &arm.body)),
+            Stmt::Trust { body, .. } | Stmt::Defer(body) => self.is_private_atomic_global_block(arena, ctx, body),
+            _ => false,
+        }
+    }
+
     pub(super) fn check_expr_inner(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, expected: Option<TyId>, mode: u8) -> TyId {
         let (e, span) = arena.get_expr(id);
         let as_callee = mode & MODE_CALLEE != 0;
@@ -226,7 +267,7 @@ impl Checker<'_> {
             Expr::AddrOf(inner) => {
                 let it = self.check_expr(arena, ctx, *inner, None);
                 self.retire_local_fn(arena, ctx, *inner);
-                if ctx.report && matches!(self.expr_res.get(inner), Some(&ExprRes::Global(gid)) if self.is_std_atomic_global(ctx.module, gid)) {
+                if ctx.report && self.is_private_atomic_global_place(arena, ctx, *inner) {
                     self.diags.error("E114", span, "cannot take address of a private sync.Atomic global, call atomic methods directly");
                 }
                 let (is_c, packed) = self.place_qualifiers(arena, ctx, *inner);

@@ -101,10 +101,13 @@ RUNNABLE_MAIN_EXAMPLES = [
     "examples/logging.qq",
     "examples/serde_demo.qq",
     "examples/ui_demo.qq",
-    "examples/metal_ui.qq",
     "examples/window_ui.qq",
     "examples/multi/main.qq",
 ]
+
+# The demo needs a Metal device. Its inline test also checks the CPU renderer on other hosts.
+if sys.platform == "darwin":
+    RUNNABLE_MAIN_EXAMPLES.append("examples/metal_ui.qq")
 
 # Examples excluded from host C11 inline-test runs (bare-metal or browser WASM only)
 EXCLUDED_TEST_EXAMPLES = {

@@ -145,8 +145,12 @@ def main():
     p.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     p.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     p.add_argument("--cc", default="clang")
+    p.add_argument("--runner", help="optional target executable runner")
+    p.add_argument("--runner-arg", action="append", default=[], help="argument passed to the runner")
     p.add_argument("--sanitize", action="store_true", help="run ASan and UBSan (Clang checks indirect calls)")
     args = p.parse_args()
+    if args.runner_arg and not args.runner:
+        p.error("--runner-arg requires --runner")
     san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else []
     run_env = os.environ.copy()
     if args.sanitize:
@@ -168,10 +172,14 @@ def main():
                                env=dict(os.environ, QQ_STD=str(ROOT / "std")), check=True, timeout=60)
                 subprocess.run([args.cc, "-std=c11", "-O2", "-fstrict-aliasing", "-pedantic-errors", *san,
                                 checked, oracle, "-lm", "-o", exe], check=True, timeout=60)
-                rc = subprocess.run([exe], env=run_env, timeout=30).returncode
+                command = ([args.runner, *args.runner_arg, str(exe)]
+                           if args.runner else [str(exe)])
+                rc = subprocess.run(command, env=run_env, timeout=30).returncode
                 if rc:
                     raise SystemExit(f"{compiler.name} {flags} {args.cc} extern ABI check returned {rc}")
-            print("PASS", compiler.name, args.cc, "C11 extern arguments and results in debug and release")
+            runner = args.runner or "native"
+            print("PASS", compiler.name, args.cc, runner,
+                  "C11 extern arguments and results in debug and release")
 
 
 if __name__ == "__main__":

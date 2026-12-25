@@ -188,6 +188,31 @@ _emit_cv_wait(a *Asm, mu_lock_pos, mu_unlock_pos uint) uint uses alloc:
  epilog(a, 3, RBX, R12, R13)
  p
 
+/// Timed generation-counter wait. The timeout is relative milliseconds and false means ETIMEDOUT.
+_emit_cv_wait_timeout(a *Asm, mu_lock_pos, mu_unlock_pos, trap_pos uint) uint uses alloc:
+ p = prolog(a, 3, RBX, R12, R13, 32)
+ a.test_(RDI, RDI); j_n0 = a.jcc_rel32(CC_E)
+ a.test_(RSI, RSI); j_n1 = a.jcc_rel32(CC_E)
+ a.mov_rr(R12, RDI); a.mov_rr(R13, RSI); a.store(RSP, 0, RDX, 8)
+ a.load(RBX, R12, 0, 4)
+ a.load(RAX, RSP, 0, 8); a.mov_ri64(RCX, 1000); a.xor32(RDX, RDX); a.div(RCX); a.store(RSP, 8, RAX, 8)
+ a.mov_rr(RAX, RDX); a.mov_ri64(RCX, 1000000); a.mul(RCX); a.store(RSP, 16, RAX, 8)
+ a.mov_rr(RDI, R13); a.call_pos(mu_unlock_pos)
+ a.mov_rr(RDI, R12); a.mov_ri64(RSI, _FUTEX_WAIT_PRIV); a.mov_rr(RDX, RBX); a.lea(R10, RSP, 8)
+ a.mov_ri64(R8, 0); a.mov_ri64(R9, 0); sys(a, _SYS_FUTEX); a.store(RSP, 24, RAX, 8)
+ a.mov_rr(RDI, R13); a.call_pos(mu_lock_pos)
+ a.load(RAX, RSP, 24, 8); a.mov_ri64(RCX, 0 - 110); a.cmp(RAX, RCX); j_timeout = a.jcc_rel32(CC_E)
+ a.mov_ri64(RCX, 0 - 11); a.cmp(RAX, RCX); j_wake0 = a.jcc_rel32(CC_E)
+ a.mov_ri64(RCX, 0 - 4); a.cmp(RAX, RCX); j_wake1 = a.jcc_rel32(CC_E)
+ a.test_(RAX, RAX); j_ok = a.jcc_rel32(CC_GE); a.jmp_pos(trap_pos)
+ a.patch_here(j_wake0); a.patch_here(j_wake1)
+ a.patch_here(j_ok); a.mov_ri64(RAX, 1); j_done = a.jmp_rel32()
+ a.patch_here(j_timeout)
+ a.patch_here(j_n0); a.patch_here(j_n1); a.mov_ri64(RAX, 0)
+ a.patch_here(j_done)
+ epilog(a, 3, RBX, R12, R13)
+ p
+
 /// Condvar wake (`cnt = 1` for signal, `0x7fffffff` for broadcast).
 _emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
  p = a.pos()
@@ -250,18 +275,19 @@ _emit_th_join(a *Asm) uint uses alloc:
  a.patch_here(j_null); a.mov_ri64(RAX, U64_MAX); a.ret_()
  p
 
-emit_sync_linux(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos, mt_off uint) uses alloc:
+emit_sync_linux(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos, mt_off uint, need_cv_wait_timeout bool, trap_pos uint) uses alloc:
  need_new = rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
  new_pos = if need_new: _emit_sync_new(a, alloc_pos) else: 0
  if rt_bit(used, RT_MU_NEW): rpos[RT_MU_NEW] = new_pos
  if rt_bit(used, RT_CV_NEW): rpos[RT_CV_NEW] = new_pos
  if rt_bit(used, RT_MU_FREE): rpos[RT_MU_FREE] = free_pos
  if rt_bit(used, RT_CV_FREE): rpos[RT_CV_FREE] = free_pos
- mlock = if rt_bit(used, RT_MU_LOCK) || rt_bit(used, RT_CV_WAIT): _emit_mu_lock(a) else: 0
- munlock = if rt_bit(used, RT_MU_UNLOCK) || rt_bit(used, RT_CV_WAIT): _emit_mu_unlock(a) else: 0
+ mlock = if rt_bit(used, RT_MU_LOCK) || rt_bit(used, RT_CV_WAIT) || need_cv_wait_timeout: _emit_mu_lock(a) else: 0
+ munlock = if rt_bit(used, RT_MU_UNLOCK) || rt_bit(used, RT_CV_WAIT) || need_cv_wait_timeout: _emit_mu_unlock(a) else: 0
  if rt_bit(used, RT_MU_LOCK): rpos[RT_MU_LOCK] = mlock
  if rt_bit(used, RT_MU_UNLOCK): rpos[RT_MU_UNLOCK] = munlock
  if rt_bit(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, mlock, munlock)
+ if need_cv_wait_timeout: rpos[RT_CV_WAIT_TIMEOUT] = _emit_cv_wait_timeout(a, mlock, munlock, trap_pos)
  if rt_bit(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_cv_wake(a, 1)
  if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_cv_wake(a, 0x7fffffff)
  if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, mt_off, free_pos)

@@ -13,7 +13,7 @@ struct AGen:
  ro Buf; ro_map map.StrMap
  glob_off, fn_pos, fn_end, ca_off Vec<uint>
  glob_sz, init_pos, init_end, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
- has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, need_cap, need_fs_at, need_signal, need_reactor, is_raw, shared_ep, is_linux bool
+ has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, need_cap, need_fs_at, need_signal, need_reactor, need_cv_wait_timeout, is_raw, shared_ep, is_linux bool
  iter_locals Vec<IterLocals>
  callbacks Vec<uint>; loop_calls uint; callback ?Callback
  hc_v, hc_r uint[4]
@@ -113,7 +113,7 @@ emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf us
  if g.has_err || g.a.overflow { drop_val(&g); return str.buf_new() }
  imps = vec.new<str>()
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
- rt = a64_rt.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, g.need_cap, g.need_fs_at, g.need_signal, &imps, &g.ro); if g.need_reactor: rt.rt_pos[a64_rt.RT_REACTOR]=a64_macos_reactor.emit(&g.a,&imps)
+ rt = a64_rt.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, g.need_cap, g.need_fs_at, g.need_signal, g.need_cv_wait_timeout, &imps, &g.ro); if g.need_reactor: rt.rt_pos[a64_rt.RT_REACTOR]=a64_macos_reactor.emit(&g.a,&imps)
  main_pos = a64_entry.emit_main(&g, entry, is_test, rt.argc_off, rt.fmt_pos, rt.init_hwc_pos, &imps)
  // 5. Intern used externs & sort imports deterministically
  for fi..g.a.fixups.len:
@@ -159,7 +159,7 @@ emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked, debug b
  g = _emit_body(sm, entry, release, is_test, false, unchecked, true, debug)
  if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
- lrt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap && !debug, need_fmt || g.a.bt.bounds, g.need_cap, g.need_fs_at, g.need_signal, g.need_reactor, &g.ro)
+ lrt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap && !debug, need_fmt || g.a.bt.bounds, g.need_cap, g.need_fs_at, g.need_signal, g.need_reactor, g.need_cv_wait_timeout, &g.ro)
  if !lrt.ok { em = lrt.err; drop_val(&lrt); drop_val(&g); return LinkOut{ok=false err=em buf=str.buf_new()} }
  if debug && g.has_trap: lrt.rt.trap_pos = a64_trap.emit_runtime(&g, lrt.rt.fmt_pos)
  imps = vec.new<str>(); main_pos = a64_entry.emit_main(&g, entry, is_test, lrt.rt.argc_off, lrt.rt.fmt_pos, NO, &imps); imps.close()
@@ -176,7 +176,7 @@ emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked, debug b
 emit_raw_ex(sm *tys.Sema, entry uint, release, unchecked bool) LinkOut uses alloc mem:
  g = _emit_body(sm, entry, release, false, true, unchecked, false)
  if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
- if g.need_signal || g.need_reactor { drop_val(&g); return LinkOut{ok=false err="aarch64-raw does not support OS runtime op" buf=str.buf_new()} }; out = link_raw(&g.a, &g.fn_pos, &g.ro, g.glob_sz); drop_val(&g); out
+ if g.need_signal || g.need_reactor || g.need_cv_wait_timeout { drop_val(&g); return LinkOut{ok=false err="aarch64-raw does not support OS runtime op" buf=str.buf_new()} }; out = link_raw(&g.a, &g.fn_pos, &g.ro, g.glob_sz); drop_val(&g); out
 
 _ext_sym(sm *tys.Sema, xid uint) str:
  lnk = sm.externs[xid].link
@@ -297,7 +297,7 @@ norm_reg(g *AGen, rt, ty uint) uses alloc:
  if t.kind == tys.K_BOOL || (t.kind == tys.K_INT && t.a < 64): mov_norm(g, rt, rt, ty)
 
 call_rt(g *AGen, rtid uint) uses alloc:
- if rtid == a64_rt.RT_FS_AT: g.need_fs_at = true elif rtid == a64_rt.RT_REACTOR: g.need_reactor = true elif rtid in a64_rt.RT_SIGNAL_INSTALL,a64_rt.RT_SIGNAL_TAKE: g.need_signal = true else: g.rt_used |= (1 << rtid)
+ if rtid == a64_rt.RT_FS_AT: g.need_fs_at = true elif rtid == a64_rt.RT_REACTOR: g.need_reactor = true elif rtid == a64_rt.RT_CV_WAIT_TIMEOUT: g.need_cv_wait_timeout = true elif rtid in a64_rt.RT_SIGNAL_INSTALL,a64_rt.RT_SIGNAL_TAKE: g.need_signal = true else: g.rt_used |= (1 << rtid)
  i = g.a.reserve(); g.a.add_fix(FX_RT, i, rtid, 0, false)
 
 call_trap(g *AGen, code uint) uses alloc { if g.a.bt.active { a64_trap.trap(g, code); return }; g.has_trap = true; g.a.movz(X0, code, 0); i = g.a.reserve(); g.a.add_fix(FX_TRAP, i, 0, 0, false) }

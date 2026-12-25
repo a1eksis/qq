@@ -21,7 +21,7 @@ _link_err(msg str) LinkOut: LinkOut{ok=false err=msg buf=str.buf_new()}
 const _UNSUPPORTED = "aarch64-linux does not support requested runtime operation"
 
 /// Emits used zero-libc Linux AArch64 runtime thunks; returns `ok=false` on unsupported ops.
-emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at, need_signal, need_reactor bool, ro *Buf) LinuxRtOut uses alloc mem:
+emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at, need_signal, need_reactor, need_cv_wait_timeout bool, ro *Buf) LinuxRtOut uses alloc mem:
  if (used & 1) != 0: return _rt_err(_UNSUPPORTED)
  argc_off = linux_abi.argc_offset(glob_sz, need_cap || has_rt(used, RT_RUN_PROC))
  need_hs = has_rt(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
@@ -42,7 +42,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  has_threads = has_rt(used, RT_TH_SPAWN)
  heap_off = if need_heap: align_up(heap_base, 64) else: 0
  mt_off = if need_heap && has_threads: heap_off + a64_linux_alloc.MT_OFF_REL else: NO
- need_trap = has_trap || need_alloc || need_hs
+ need_trap = has_trap || need_alloc || need_hs || need_cv_wait_timeout
  need_fmt = need_fmt_extra || has_rt(used, RT_REALPATH) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: NO
  trap_pos = if need_trap: _emit_trap(a) else: NO
@@ -115,7 +115,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if need_hs: rpos[RT_HASH_SEED] = a64_linux_sync.emit_hash_seed_linux(a, hs_off, trap_pos)
  if has_rt(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
  if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
- a64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos, mt_off)
+ a64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos, mt_off, trap_pos, need_cv_wait_timeout)
  for id in 1..RT_COUNT:
   if has_rt(used, id) && rpos[id] == NO: return _rt_err(_UNSUPPORTED)
  data_sz = if need_heap: heap_off + (if has_threads: a64_linux_alloc.HEAP_SZ else: a64_linux_alloc.BINS_SZ) else: heap_base

@@ -86,7 +86,7 @@ _emit_stat(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
  p
 
 /// Emits used v0.3 sync/thread/net thunks and direct import forwards into `rpos`/`rimp`.
-emit_ext(a *Asm, used uint, need_fs_at bool, cstr_pos, trap_pos uint, imps *Vec<str>, rpos *Vec<uint>, rimp *Vec<uint>) uses alloc mem:
+emit_ext(a *Asm, used uint, need_fs_at, need_cv_wait_timeout bool, cstr_pos, trap_pos uint, imps *Vec<str>, rpos *Vec<uint>, rimp *Vec<uint>) uses alloc mem:
  if _has(used, RT_TRUNCATE): rpos[RT_TRUNCATE] = emit_fd(a, imps, "_ftruncate")
  if need_fs_at: rpos[RT_FS_AT] = a64_fs_at.emit_mac(a, imps)
  if _has(used, RT_FILE_SYNC): rpos[RT_FILE_SYNC] = emit_fd(a, imps, "_fsync")
@@ -123,6 +123,7 @@ emit_ext(a *Asm, used uint, need_fs_at bool, cstr_pos, trap_pos uint, imps *Vec<
  if _has(used, RT_CV_NEW): rpos[RT_CV_NEW] = _emit_sync_new(a, imps, trap_pos, "_pthread_cond_init")
  if _has(used, RT_CV_FREE): rpos[RT_CV_FREE] = _emit_sync_free(a, imps, "_pthread_cond_destroy")
  if _has(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_sync_op(a, imps, "_pthread_cond_wait", true)
+ if need_cv_wait_timeout: rpos[RT_CV_WAIT_TIMEOUT] = _emit_cv_wait_timeout(a, imps, trap_pos)
  if _has(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_sync_op(a, imps, "_pthread_cond_signal", false)
  if _has(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_sync_op(a, imps, "_pthread_cond_broadcast", false)
  if _has(used, RT_TCP_LISTEN): rpos[RT_TCP_LISTEN] = _emit_tcp_listen(a, imps, cstr_pos)
@@ -205,6 +206,23 @@ _emit_sync_op(a *Asm, imps *Vec<str>, sym str, two bool) uint:
  a.patch_cbz_here(j0, 0)
  if two: a.patch_cbz_here(j1, 1)
  _rest1(a, 16, 0)
+ p
+
+_emit_cv_wait_timeout(a *Asm, imps *Vec<str>, trap_pos uint) uint:
+ p = _save3(a, 64, 0)
+ a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 2)
+ j_n0 = a.reserve(); j_n1 = a.reserve()
+ a.mov_imm64(9, 1000); a.udiv(10, 21, 9); a.msub(11, 10, 9, 21)
+ a.mov_imm64(9, 0x7fffffff); a.cmp(10, 9); a.csel(10, 9, 10, CC_HI)
+ a.str_uoff(10, SP, 8, 48); a.mov_imm64(9, 1000000); a.mul(11, 11, 9); a.str_uoff(11, SP, 8, 56)
+ a.mov_reg(0, 19); a.mov_reg(1, 20); a.add_imm(2, SP, 48); call_imp(a, imps, "_pthread_cond_timedwait_relative_np")
+ a.sxtw(0, 0); a.cmp_imm(0, 0); j_ok = a.reserve(); a.cmp_imm(0, 60); j_timeout = a.reserve()
+ a.movz(0, 0x12, 0); a.bl_pos(trap_pos); a.brk(0)
+ a.patch_cc_here(j_ok, CC_EQ); a.movz(0, 1, 0); j_ok_done = a.reserve()
+ a.patch_cc_here(j_timeout, CC_EQ); a.movz(0, 0, 0); j_timeout_done = a.reserve()
+ a.patch_cbz_here(j_n0, 19); a.patch_cbz_here(j_n1, 20); a.movz(0, 0, 0); j_null_done = a.reserve()
+ a.patch_b_here(j_ok_done); a.patch_b_here(j_timeout_done); a.patch_b_here(j_null_done)
+ _rest3(a, 64, 0)
  p
 
 _emit_tcp_accept(a *Asm, imps *Vec<str>) uint:

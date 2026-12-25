@@ -117,7 +117,7 @@ fn scan_used(prog: &MirProgram, live: &[bool]) -> Used {
     u.has_capture = rt_proc::has_capture_proc(prog, live);
     u.has_crc32_str = crc32::has_std_bytes_crc32_str(prog, live);
     u.floats |= u.has(RuntimeFn::PrintF) || extern_abi::active(prog, &u).any(|(_, sig)| uses_float(&sig.params, sig.ret));
-    u.has_trap |= u.any(&[RuntimeFn::Alloc, RuntimeFn::Realloc, RuntimeFn::RunProc, RuntimeFn::MutexNew, RuntimeFn::CondNew, RuntimeFn::HashSeed]) || u.need_cstr();
+    u.has_trap |= u.any(&[RuntimeFn::Alloc, RuntimeFn::Realloc, RuntimeFn::RunProc, RuntimeFn::MutexNew, RuntimeFn::CondNew, RuntimeFn::CondWaitTimeout, RuntimeFn::HashSeed]) || u.need_cstr();
     u
 }
 
@@ -184,7 +184,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     let signals = driver != Driver::Library && u.has(SignalInstall);
     let need_pthread = u.any(&[
         ThreadSpawn, ThreadJoin, MutexNew, MutexFree, MutexLock, MutexUnlock,
-        CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
+        CondNew, CondFree, CondWait, CondWaitTimeout, CondSignal, CondBroadcast,
     ]) || (driver != Driver::Library && u.has(PollFds));
     let posix = [
         (u.has_capture || u.any(&[OpenFd, ReadDir, FsAt, ChmodExec, FdSetNonblock, TcpListen, TcpAccept, TcpConnect]), "#include <fcntl.h>\n"),
@@ -195,10 +195,10 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         (u.has(FsAt), "#ifdef _WIN32\n#include <io.h>\n#include <windows.h>\n#endif\n"),
         (u.has(ReadDir), "#include <dirent.h>\n"),
         (u.any(&[Rename, RealPath]), ""),
-        (u.has_capture || u.any(&[FsAt, ReadDir, Mkdir, ChmodExec, WriteFd, ReadFd, TruncateFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
+        (u.has_capture || u.any(&[FsAt, ReadDir, Mkdir, ChmodExec, WriteFd, ReadFd, TruncateFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs, CondWaitTimeout]), "#include <errno.h>\n"),
         (u.has(RunProc), "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n"),
         (u.has_capture && !u.has(RunProc), "#include <sys/wait.h>\n"),
-        (u.any(&[ClockNs, UnixMs, ClockMs, SleepNs, TcpConnect, PollFds]), "#include <time.h>\n"),
+        (u.any(&[ClockNs, UnixMs, ClockMs, SleepNs, TcpConnect, PollFds, CondNew, CondWaitTimeout]), "#include <time.h>\n"),
         (need_pthread, "#include <pthread.h>\n"),
         (u.any(&[TcpListen, TcpLocalPort, TcpAccept, TcpConnect]), "#include <sys/socket.h>\n#include <netinet/in.h>\n#include <netinet/tcp.h>\n#include <arpa/inet.h>\n"),
         (u.has(TcpConnect), "#include <netdb.h>\n"),

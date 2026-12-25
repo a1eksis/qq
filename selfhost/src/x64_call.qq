@@ -370,14 +370,14 @@ _emit_isa_bi(g *XGen, ex ast.Expr, bid, cty uint) bool:
   if bid == BI_AT_STORE || bid == BI_AT_XCHG: g.a.xchg_m(R10, RAX) else { if bid == BI_AT_SUB: g.a.neg(RAX); g.a.lock_xadd(R10, RAX) }
   return true
  if bid == BI_AT_CAS { ps = _ev_slot(g, ex, 0, ast.NO); es = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64); g.a.mov_rr(RCX, RAX); ld64_fp(g, RAX, es); ld64_fp(g, R10, ps); g.a.lock_cmpxchg(R10, RCX); return true }
- if bid >= BI_TH_SPAWN && bid <= BI_CV_BCAST:
+ if bid in BI_TH_SPAWN,BI_TH_JOIN,BI_SLEEP_NS,BI_MU_NEW,BI_MU_FREE,BI_MU_LOCK,BI_MU_UNLOCK,BI_CV_NEW,BI_CV_FREE,BI_CV_WAIT,BI_CV_WAIT_TIMEOUT,BI_CV_SIG,BI_CV_BCAST:
   if g.is_raw:
    if bid == BI_MU_NEW || bid == BI_CV_NEW { g.a.mov_ri64(RAX, 1); return true }
    for i..ex.ival { _ev(g, ex, i, if i == 0 && bid == BI_TH_SPAWN: ast.NO else: T_U64) }
-   if bid == BI_TH_SPAWN: g.a.mov_ri64(RAX, 0) elif bid == BI_TH_JOIN || bid == BI_CV_WAIT: call_trap(g, 0x1f)
+   if bid == BI_TH_SPAWN: g.a.mov_ri64(RAX, 0) elif bid == BI_TH_JOIN || bid == BI_CV_WAIT: call_trap(g, 0x1f) elif bid == BI_CV_WAIT_TIMEOUT: set_err(g,bk_util.unsupported_builtin(g.sm.ctx,"x86_64-raw",ex.a,bid))
    return true
   if bid == BI_MU_NEW || bid == BI_CV_NEW { call_rt(g, if bid == BI_MU_NEW: RT_MU_NEW else: RT_CV_NEW); g.a.mark_call(0, g.is_win); return true }
-  if bid == BI_TH_SPAWN || bid == BI_CV_WAIT { s = _ev_slot(g, ex, 0, if bid == BI_TH_SPAWN: ast.NO else: T_U64); _ev(g, ex, 1, T_U64); g.a.mov_rr(x64_rt_linux.arg_reg(g.is_win, 1), RAX); ld64_fp(g, x64_rt_linux.arg_reg(g.is_win, 0), s); call_rt(g, if bid == BI_TH_SPAWN: RT_TH_SPAWN else: RT_CV_WAIT); g.a.mark_call(2, g.is_win); return true }
+  if bid == BI_TH_SPAWN || bid == BI_CV_WAIT || bid == BI_CV_WAIT_TIMEOUT { s = _ev_slot(g, ex, 0, if bid == BI_TH_SPAWN: ast.NO else: T_U64); if bid == BI_CV_WAIT_TIMEOUT { m = _ev_slot(g, ex, 1, T_U64); _ev(g, ex, 2, T_U64); g.a.mov_rr(x64_rt_linux.arg_reg(g.is_win, 2), RAX); ld64_fp(g, x64_rt_linux.arg_reg(g.is_win, 1), m) } else { _ev(g, ex, 1, T_U64); g.a.mov_rr(x64_rt_linux.arg_reg(g.is_win, 1), RAX) }; ld64_fp(g, x64_rt_linux.arg_reg(g.is_win, 0), s); call_rt(g, if bid == BI_TH_SPAWN: RT_TH_SPAWN elif bid == BI_CV_WAIT_TIMEOUT: RT_CV_WAIT_TIMEOUT else: RT_CV_WAIT); g.a.mark_call(if bid == BI_CV_WAIT_TIMEOUT: 3 else: 2, g.is_win); return true }
   rt = if bid == BI_TH_JOIN: RT_TH_JOIN elif bid == BI_MU_FREE: RT_MU_FREE elif bid == BI_MU_LOCK: RT_MU_LOCK elif bid == BI_MU_UNLOCK: RT_MU_UNLOCK elif bid == BI_CV_FREE: RT_CV_FREE elif bid == BI_CV_SIG: RT_CV_SIG else: RT_CV_BCAST
   _rt1(g, ex, T_U64, rt); return true
  if bid == BI_DROP_VAL:

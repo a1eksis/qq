@@ -49,7 +49,7 @@ _emit_chkstk(a *Asm) uint:
 _emit_signal_stub(a *Asm) uint:
  p = a.pos(); a.mov_ri64(RAX, 0); a.ret_(); p
 
-emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_cap, need_fs_at, need_crc_str bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
+emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_cap, need_fs_at, need_crc_str bool, imps, bc, ws *Vec<str>, ro *Buf, need_cv_wait_timeout bool = false) RtOut uses alloc mem:
  rpos = vec.filled<uint>(RT_COUNT + 2, ast.NO)
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
  need_meta = need_fs_at || rt_bit(used, RT_STAT) || rt_bit(used, RT_REALPATH)
@@ -71,7 +71,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  for id in RT_TCP_LISTEN..(RT_POLL + 1):
   if rt_bit(used, id) { _= intern_imp(ws, "WSACleanup"); break }
  if need_hs: rpos[RT_HASH_SEED] = x64_rt_sys.emit_hash_seed_win(a, bc, hs_off)
- trap_pos = if has_trap || need_alloc || need_hs: x64_trap.windows(a,ro,imps,ws,need_alloc) else: 0
+ trap_pos = if has_trap || need_alloc || need_hs || need_cv_wait_timeout: x64_trap.windows(a,ro,imps,ws,need_alloc || need_cv_wait_timeout) else: 0
  chkstk_pos = if need_chkstk: _emit_chkstk(a) else: 0
  alloc_pos = if need_alloc: _emit_alloc(a, imps, trap_pos) else: 0
  free_pos = if need_free: _emit_free(a, imps) else: 0
@@ -141,6 +141,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk, need_hs, need_ca
  if rt_bit(used, RT_MU_LOCK): rpos[RT_MU_LOCK] = _emit_k32_ptr1(a, imps, "AcquireSRWLockExclusive")
  if rt_bit(used, RT_MU_UNLOCK): rpos[RT_MU_UNLOCK] = _emit_k32_ptr1(a, imps, "ReleaseSRWLockExclusive")
  if rt_bit(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, imps)
+ if need_cv_wait_timeout: rpos[RT_CV_WAIT_TIMEOUT] = _emit_cv_wait_timeout(a, imps, trap_pos)
  if rt_bit(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_k32_ptr1(a, imps, "WakeConditionVariable")
  if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_k32_ptr1(a, imps, "WakeAllConditionVariable")
  if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, imps, free_pos)
@@ -422,6 +423,27 @@ _emit_cv_wait(a *Asm, imps *Vec<str>) uint:
  k32(a, imps, "SleepConditionVariableSRW")
  epilog(a, 0, 0, 0, 0)
  a.patch_here(j_n0); a.patch_here(j_n1); a.ret_()
+ p
+
+/// `cond_wait_timeout(cv, mu, ms)` using Win32's relative millisecond wait.
+_emit_cv_wait_timeout(a *Asm, imps *Vec<str>, trap_pos uint) uint:
+ p = a.pos()
+ a.test_(RCX, RCX); j_n0 = a.jcc_rel32(CC_E)
+ a.test_(RDX, RDX); j_n1 = a.jcc_rel32(CC_E)
+ _= prolog(a, 3, RBX, RSI, RDI, 32)
+ a.mov_rr(RBX, R8); a.mov_rr(RSI, RCX); a.mov_rr(RDI, RDX)
+ lp = a.pos(); a.mov_rr(RCX, RSI); a.mov_rr(RDX, RDI); a.mov_rr(R8, RBX); _clamp(a, R8, RAX, 0xfffffffe)
+ a.xor32(R9, R9); k32(a, imps, "SleepConditionVariableSRW")
+ a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); j_ok = a.jcc_rel32(CC_NE)
+ k32(a, imps, "GetLastError"); a.mov_rr32(RAX, RAX); a.cmp_i(RAX, 1460); j_fail = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RCX, 0xfffffffe); a.cmp(RBX, RCX); j_more = a.jcc_rel32(CC_A)
+ a.xor32(RAX, RAX); j_done = a.jmp_rel32()
+ a.patch_here(j_more); a.sub(RBX, RCX); a.jmp_pos(lp)
+ a.patch_here(j_fail)
+ a.jmp_pos(trap_pos)
+ a.patch_here(j_ok); a.mov_ri64(RAX, 1); a.patch_here(j_done)
+ epilog(a, 3, RBX, RSI, RDI)
+ a.patch_here(j_n0); a.patch_here(j_n1); a.xor32(RAX, RAX); a.ret_()
  p
 
 /// `thread_spawn(fn_ptr, arg) -> HANDLE`: heap-packs `{fn_ptr, arg}`, launches Win32 `CreateThread`

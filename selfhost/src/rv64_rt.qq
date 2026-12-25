@@ -27,7 +27,7 @@ _rest_s(a *Asm, sz, ns uint):
  a.ld(RA, SP, (sz - 8) as int); a.addi(SP, SP, sz as int); a.ret()
 
 /// Emits used zero-libc Linux RISC-V 64 runtime thunks.
-emit_linux_runtime(a *Asm, glob_sz, argc_off, hs_off, used uint, need_fs_at, need_signal, has_trap bool, ro *Buf) RtOut uses alloc mem:
+emit_linux_runtime(a *Asm, glob_sz, argc_off, hs_off, used uint, need_fs_at, need_signal, has_trap, need_cv_wait_timeout bool, ro *Buf) RtOut uses alloc mem:
  // Each forward branch stays within one fixed-size runtime routine.
  saved_short = a.short_br; a.short_br = true
  rpos = vec.filled<uint>(RT_COUNT, NO)
@@ -41,7 +41,7 @@ emit_linux_runtime(a *Asm, glob_sz, argc_off, hs_off, used uint, need_fs_at, nee
  need_fmt = has_rt(used, RT_REALPATH) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = rv64_bt.emit_fmt_u64(a, need_fmt || a.bt.bounds)
  if need_hs: rpos[RT_HASH_SEED] = rv64_linux_sync.emit_hash_seed_linux(a, hs_off)
- oom_pos = if has_trap || need_alloc || need_hs: _emit_traps(a, ro, need_alloc) else: NO
+ oom_pos = if has_trap || need_alloc || need_hs || need_cv_wait_timeout: _emit_traps(a, ro, need_alloc, need_cv_wait_timeout) else: NO
  mm_pos = if need_mm: rv64_sha2.emit_memmove(a) else: NO
  alloc_pos = if need_alloc: _emit_alloc(a, oom_pos) else: NO
  free_pos = if need_free: _emit_free(a) else: NO
@@ -96,7 +96,7 @@ emit_linux_runtime(a *Asm, glob_sz, argc_off, hs_off, used uint, need_fs_at, nee
  if has_rt(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
  if has_rt(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = rv64_sha2.emit_sha256_block(a, ro)
  if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = rv64_sha2.emit_crc32_rv64(a, ro)
- rv64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
+ rv64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos, oom_pos, need_cv_wait_timeout)
  a.short_br = saved_short
  RtOut{ok=true err="" rt_pos=rpos}
 
@@ -141,7 +141,7 @@ _trap_stub(a *Asm, ro *Buf, handler, code uint) uint:
  emit_ro_addr(a, A1, off); a.li(A2, ro.len - off)
  a.j_pos(handler); p
 
-_emit_traps(a *Asm, ro *Buf, allocates bool) uint:
+_emit_traps(a *Asm, ro *Buf, allocates, timed_wait bool) uint:
  handler = a.pos()
  a.li(A0, 2); syscall(a, SYS_WRITE)
  a.bcc(BR_NE, A0, A2, 5)
@@ -151,7 +151,7 @@ _emit_traps(a *Asm, ro *Buf, allocates bool) uint:
  a.b_pos(BR_GEU, A0, A2, done); a.b_pos(BR_EQ, A0, ZERO, done)
  a.add(A1, A1, A0); a.sub(A2, A2, A0); a.j_pos(handler)
  target uint[256]
- if allocates: target[_TRAP_OOM] = _trap_stub(a, ro, handler, _TRAP_OOM)
+ if allocates || timed_wait: target[_TRAP_OOM] = _trap_stub(a, ro, handler, _TRAP_OOM)
  // Keep the code in fx.a through folding and record its final target in fx.b.
  n = a.fixups.len
  for i..n:
@@ -159,7 +159,7 @@ _emit_traps(a *Asm, ro *Buf, allocates bool) uint:
   if fx.kind != FX_TRAP || fx.b != 0: continue
   if target[fx.a] == 0: target[fx.a] = _trap_stub(a, ro, handler, fx.a)
   a.fixups[i].b = target[fx.a]
- target[_TRAP_OOM]
+ if allocates: target[_TRAP_OOM] else: target[0x12]
 
 pkg retry(a *Asm, nr uint) uses alloc:
  a.mv(T1, A0); lp = a.pos(); a.mv(A0, T1); syscall(a, nr)

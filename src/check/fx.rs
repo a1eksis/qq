@@ -467,7 +467,7 @@ impl Builtin {
             "mutex_new" => Builtin::Rt(R::MutexNew), "mutex_free" => Builtin::Rt(R::MutexFree),
             "mutex_lock" => Builtin::Rt(R::MutexLock), "mutex_unlock" => Builtin::Rt(R::MutexUnlock),
             "cond_new" => Builtin::Rt(R::CondNew), "cond_free" => Builtin::Rt(R::CondFree),
-            "cond_wait" => Builtin::Rt(R::CondWait), "cond_signal" => Builtin::Rt(R::CondSignal), "cond_broadcast" => Builtin::Rt(R::CondBroadcast),
+            "cond_wait" => Builtin::Rt(R::CondWait), "cond_wait_timeout" => Builtin::Rt(R::CondWaitTimeout), "cond_signal" => Builtin::Rt(R::CondSignal), "cond_broadcast" => Builtin::Rt(R::CondBroadcast),
             "tcp_listen" => Builtin::Rt(R::TcpListen), "tcp_local_port" => Builtin::Rt(R::TcpLocalPort),
             "tcp_accept" => Builtin::Rt(R::TcpAccept), "tcp_connect" => Builtin::Rt(R::TcpConnect),
             "sys_reactor" => Builtin::Rt(R::Reactor),

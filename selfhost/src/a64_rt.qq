@@ -12,7 +12,7 @@ RT_MU_NEW = 37; RT_MU_FREE = 38; RT_MU_LOCK = 39; RT_MU_UNLOCK = 40
 RT_CV_NEW = 41; RT_CV_FREE = 42; RT_CV_WAIT = 43; RT_CV_SIG = 44; RT_CV_BCAST = 45
 RT_TCP_LISTEN = 46; RT_TCP_PORT = 47; RT_TCP_ACCEPT = 48; RT_TCP_CONN = 49; RT_FD_NB = 50; RT_POLL = 51
 RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_UNIX_MS = 56
-RT_FILE_SYNC = 57; RT_SEEK = 58; RT_PREAD = 59; RT_PWRITE = 60; RT_STAT = 61; RT_TRUNCATE = 62; RT_HASH_SEED = 63; RT_FS_AT = 64; RT_SIGNAL_INSTALL = 65; RT_SIGNAL_TAKE = 66; RT_REACTOR = 67; RT_COUNT = 68
+RT_FILE_SYNC = 57; RT_SEEK = 58; RT_PREAD = 59; RT_PWRITE = 60; RT_STAT = 61; RT_TRUNCATE = 62; RT_HASH_SEED = 63; RT_FS_AT = 64; RT_SIGNAL_INSTALL = 65; RT_SIGNAL_TAKE = 66; RT_REACTOR = 67; RT_CV_WAIT_TIMEOUT = 68; RT_COUNT = 69
 struct RtOut:
  argc_off, data_sz, fmt_pos, trap_pos, init_hwc_pos uint
  rt_pos Vec<uint>
@@ -78,13 +78,13 @@ emit_clock_ms_result(a *Asm, off int) uses alloc:
  a.patch_cc_here(failed, CC_NE); a.patch_cc_here(invalid, CC_HI); a.patch_cc_here(ns, CC_HS)
  a.mov_imm64(0, clock_rt.FAILURE); a.patch_tbz_here(ok, 1, 63)
 
-emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at, need_signal bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
+emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at, need_signal, need_cv_wait_timeout bool, imps *Vec<str>, ro *Buf) RtOut uses alloc mem:
  argc_off = align_up(glob_sz, 16)
  rpos = vec.filled<uint>(RT_COUNT + 1, ast.NO)
  rimp = vec.filled<uint>(RT_COUNT + 1, ast.NO)
  need_cstr = need_cap || _bit(used, RT_STAT) || _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
  need_hs = _bit(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
- need_trap = has_trap || need_cstr || need_hs || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
+ need_trap = has_trap || need_cv_wait_timeout || need_cstr || need_hs || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
  need_fmt = need_fmt_extra || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: 0
  trap_pos = if need_trap: _emit_trap(a, imps) else: 0
@@ -153,7 +153,7 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need
  if need_sha: rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
  if need_crc: rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
  init_hwc_pos = if hwc_off != ast.NO && (need_crc || need_sha): a64_crc.emit_init_hwcaps_macos(a, hwc_off, need_crc, need_sha, imps, ro) else: ast.NO
- if (used >> RT_TH_SPAWN) != 0 || need_fs_at: a64_rt_ext.emit_ext(a, used, need_fs_at, cstr_pos, trap_pos, imps, &rpos, &rimp)
+ if (used >> RT_TH_SPAWN) != 0 || need_fs_at || need_cv_wait_timeout: a64_rt_ext.emit_ext(a, used, need_fs_at, need_cv_wait_timeout, cstr_pos, trap_pos, imps, &rpos, &rimp)
  if need_hs { rpos[RT_HASH_SEED] = a64_linux_sync.emit_hash_seed_macos(a, imps, hs_off, trap_pos) }; if need_signal { rpos[RT_SIGNAL_INSTALL] = a.pos(); a.movz(0, 0, 0); a.ret(); rpos[RT_SIGNAL_TAKE] = a.pos(); a.movz(0, 0, 0); a.ret() }
  RtOut{argc_off=argc_off data_sz=if need_hs: hs_off + 32 else: argc_off + 16 fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=init_hwc_pos rt_pos=rpos rt_imp=rimp}
 

@@ -157,7 +157,7 @@ pub enum RuntimeFn {
     ThreadSpawn, ThreadJoin, SleepNs, CpuCount, ClockMs,
     // Opaque portable mutexes & condvars (heap-allocated handles, freed via *Free).
     MutexNew, MutexFree, MutexLock, MutexUnlock,
-    CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
+    CondNew, CondFree, CondWait, CondWaitTimeout, CondSignal, CondBroadcast,
     // Networking (TCP IPv4/host + non-blocking + poll; read/write/close reuse ReadFd/WriteFd/CloseFd).
     TcpListen, TcpLocalPort, TcpAccept, TcpConnect, FdSetNonblock, PollFds, Reactor,
     // Portable filesystem & process helpers.
@@ -185,7 +185,7 @@ impl RuntimeFn {
     }
 
     pub fn uses_threads_or_net(self) -> bool {
-        matches!(self, Self::ThreadSpawn | Self::ThreadJoin | Self::CondWait) || self.is_net()
+        matches!(self, Self::ThreadSpawn | Self::ThreadJoin | Self::CondWait | Self::CondWaitTimeout) || self.is_net()
     }
 
     pub fn arity(self) -> usize {
@@ -200,6 +200,7 @@ impl RuntimeFn {
             | Self::PrintStr | Self::EprintStr | Self::AtomicStore | Self::AtomicAdd | Self::AtomicSub
             | Self::AtomicXchg | Self::ThreadSpawn | Self::CondWait | Self::FdSetNonblock
             | Self::PathKind | Self::RemoveDir | Self::Crc32U8 | Self::Crc32U32 | Self::Crc32U64 | Self::Umulh | Self::SysRandom | Self::Sha256Block => 2,
+            Self::CondWaitTimeout => 3,
             Self::SeekFd | Self::WriteFd | Self::ReadFd | Self::RunProc | Self::Getenv | Self::AtomicCas
             | Self::TcpListen | Self::RealPath => 3,
             Self::Stat | Self::PreadFd | Self::PwriteFd | Self::OpenFd | Self::ReadDir | Self::Rename => 4,

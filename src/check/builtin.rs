@@ -109,6 +109,7 @@ impl Checker<'_> {
             Builtin::Rt(R::MutexNew | R::CondNew) => (&[], u, asm),
             Builtin::Rt(R::MutexFree | R::CondFree) => (&[u], v, asm),
             Builtin::Rt(R::CondWait) => (&[u, u], v, sm),
+            Builtin::Rt(R::CondWaitTimeout) => (&[u, u, u], bl, sm),
             Builtin::Rt(R::TcpConnect) if call.args.len() >= 4 => (&[s, u, bl, i], i, Effects::NET),
             Builtin::Rt(R::TcpConnect) if call.args.len() == 3 => (&[s, u, bl], i, Effects::NET),
             Builtin::Rt(R::TcpListen | R::TcpConnect) => (&[s, u], i, Effects::NET),
@@ -149,7 +150,7 @@ impl Checker<'_> {
             Builtin::Rt(R::SignalInstall | R::SignalTake) => Effects::IO.union(Effects::SYNC),
             Builtin::Rt(R::AtomicLoad | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas
                 | R::ThreadSpawn | R::ThreadJoin | R::MutexLock | R::MutexUnlock | R::CondWait | R::CondSignal
-                | R::CondBroadcast) => Effects::SYNC.union(Effects::MEM),
+                | R::CondBroadcast | R::CondWaitTimeout) => Effects::SYNC.union(Effects::MEM),
             Builtin::Rt(R::MutexNew | R::MutexFree | R::CondNew | R::CondFree) => Effects::ALLOC.union(Effects::SYNC).union(Effects::MEM),
             Builtin::Rt(R::ClockMs) => Effects::IO,
             Builtin::Rt(R::SleepNs) => Effects::SYNC,

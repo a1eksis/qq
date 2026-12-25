@@ -152,7 +152,7 @@ emit_start(a *Asm, main_pos, argc_off, used uint, need_cap, has_trap bool) uint 
  a.mov_rr(RDI, RAX); sys(a, SYS_EXIT_GROUP); a.ud2()
  p
 
-emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_str bool, ro *Buf, shared_fmt uint = 0) RtOut uses alloc mem:
+emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_str bool, ro *Buf, shared_fmt uint = 0, need_cv_wait_timeout bool = false) RtOut uses alloc mem:
  rpos = vec.filled<uint>(RT_COUNT + 2, ast.NO)
  argc_off = linux_abi.argc_offset(glob_sz, need_cap || rt_bit(used, RT_RUN_PROC))
  hs_off = if need_hs: pool.align_u(argc_off + 16, 8) else: 0
@@ -172,7 +172,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_s
  mt_off = if need_heap && has_threads: heap_off + x64_linux_alloc.MT_OFF_REL else: ast.NO
  need_fmt = rt_bit(used, RT_REALPATH) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PRINT_U) || rt_bit(used, RT_PRINT_I)
  if need_hs: rpos[RT_HASH_SEED] = x64_rt_sys.emit_hash_seed_linux(a, hs_off)
- trap_pos = if has_trap || need_alloc || need_hs: _emit_trap(a,ro,need_alloc) else: 0
+ trap_pos = if has_trap || need_alloc || need_hs || need_cv_wait_timeout: _emit_trap(a,ro,need_alloc || need_cv_wait_timeout) else: 0
  lock_slow = if need_heap && has_threads: x64_linux_alloc.emit_lock_slow(a) else: 0
  alloc_pos = if need_alloc: x64_linux_alloc.emit_alloc(a, heap_off, trap_pos, lock_slow, has_threads) else: 0
  free_pos = if need_free: x64_linux_alloc.emit_free(a, heap_off, lock_slow, has_threads) else: 0
@@ -221,7 +221,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_s
  if rt_bit(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, fmt_pos, false)
  if rt_bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, fmt_pos, true)
  if rt_bit(used, RT_PRINT_F): rpos[RT_PRINT_F] = x64_rt_sys.emit_print_f_linux(a)
- x64_rt_sys.emit_sync_linux(a, used, &rpos, alloc_pos, free_pos, mt_off)
+ x64_rt_sys.emit_sync_linux(a, used, &rpos, alloc_pos, free_pos, mt_off, need_cv_wait_timeout, trap_pos)
  if rt_bit(used, RT_ARGS_LEN) { p = a.pos(); lea_glob(a, RAX, argc_off); a.load(RAX, RAX, 0, 8); a.ret_(); rpos[RT_ARGS_LEN] = p }
  if rt_bit(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
  if rt_bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)

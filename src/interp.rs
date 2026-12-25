@@ -463,7 +463,7 @@ impl<'a> Vm<'a> {
             FdSetNonblock => { self.require_os()?; Some(self.rt_fd_set_nonblock(arg(0) as i64, arg(1))) }
             Reactor => { self.require_os()?; Some(u64::MAX - 2) }
             PollFds => { self.require_os()?; self.rt_poll_fds(arg(0), arg(1), arg(2), arg(3), arg(4)) }
-            AsmU32 | ThreadSpawn | ThreadJoin | CondWait => self.trap(0x1f),
+            AsmU32 | ThreadSpawn | ThreadJoin | CondWait | CondWaitTimeout => self.trap(0x1f),
         }
     }
 

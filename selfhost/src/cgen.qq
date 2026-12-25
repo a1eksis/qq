@@ -6,8 +6,8 @@ struct CGen:
  sm *Sema
  out, eb Buf
  tmp, cur_fn, bi, bi_hi uint
- jumps cloop.Targets
- frame cframe.Storage
+ jumps cloop.Targets; frame cframe.Storage
+ addressed Vec<bool>
  release, unchecked, trace, debug, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr, need_capture, need_crc32_str bool
  clean Vec<Cleanup>
  ctys, debug_paths Vec<str>
@@ -83,9 +83,8 @@ can_inline_c(g *CGen, eid uint) bool:
 has(g *CGen, bid uint) bool: if bid < 64: (g.bi & (1 << bid)) != 0 elif bid < 128: (g.bi_hi & (1 << (bid - 64))) != 0 else: false
 
 _scan_used(g *CGen, is_test bool):
- sm = g.sm
- bm = 0; bh = 0
- n_ei = sm.einfo.len
+ sm = g.sm; bm = 0; bh = 0; n_ei = sm.einfo.len
+ g.addressed.reset_zeros(sm.fns.len)
  trust:
   ep = sm.einfo.ptr
   for i..n_ei:
@@ -94,6 +93,7 @@ _scan_used(g *CGen, is_test bool):
     if r1 > 0:
      if r1 < 64: bm |= 1 << r1
      elif r1 < 128: bh |= 1 << (r1 - 64)
+   elif (ep[i].rk in RK_FNVAL, RK_CLOSURE) && ep[i].r1 < g.addressed.len: g.addressed[ep[i].r1] = true
  g.bi = bm; g.bi_hi = bh
  nd = false; hc = false; ni = false; ns = false
  unchk = g.unchecked
@@ -423,7 +423,7 @@ _inline_wrapper(g *CGen, f FnInfo) bool:
 
 _emit_fn_sig(g *CGen, fid uint):
  f = g.sm.fns[fid]
- w(g, "static "); if _inline_wrapper(g,f) { w(g,"inline ") }; w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
+ w(g, if g.addressed[fid]: c_link.SINGLE_FN elif _inline_wrapper(g,f): "static inline " else: "static "); w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
  any = false
  if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); if fid < g.const_self.len && g.const_self[fid]: w(g, "const "); w(g, rts); w(g, " *qqv_self"); any = true }
  for i..f.par_n { if any: w(g, ", "); w(g, cty(g, g.sm.fparams[f.par_s + i].ty)); wb(g, ' '); w_lv(g, i); any = true }

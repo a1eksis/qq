@@ -6,7 +6,9 @@ use crate::mir::{ExternTy, Inst, Local, MBinOp, MUnOp, MirFn, MirProgram, Runtim
 pub(crate) fn emit_sig(s: &mut String, prog: &MirProgram, f: &MirFn, f_ptr_params: &[bool]) {
     let small = (f.blocks.len() <= 3 && f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= 32)
         || super::rt::std_sqrt_kind(prog, f) != 0;
-    let qual = if small && f.name != MirFn::TEST_THREAD && !is_self_recursive(f) { "static inline " } else { "static " };
+    // The splitter copies static inline functions into every translation unit.
+    let shared = prog.addr_taken_fns.binary_search_by_key(&f.id.0, |id| id.0).is_ok();
+    let qual = if small && f.name != MirFn::TEST_THREAD && !shared && !is_self_recursive(f) { "static inline " } else { "static " };
     let ret = if f.fallible { "qq_res qq_f" } else if f.returns_val { "uint64_t qq_f" } else { "void qq_f" };
     s.push_str(qual); s.push_str(ret);
     push_u64(s, u64::from(f.id.0));

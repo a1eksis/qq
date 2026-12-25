@@ -52,3 +52,58 @@ pub(super) fn widen_summaries(sum: &mut Summary) {
     for row in &mut sum.fnptr_stores { row.clear(); }
     for row in &mut sum.invoke_args { row.clear(); }
 }
+
+pub(super) fn is_const_read_only_param(c: &Checked, ty: TyId) -> bool {
+    let (Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner }) = *c.types.get(ty) else { return false };
+    let external_mut = |t| crate::check::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, t, &mut Vec::new());
+    // Keep embedded Cells and external mutable handles conservative.
+    !external_mut(ty) && !external_mut(inner)
+}
+
+pub(super) fn clear_const_mut_params(c: &Checked, params: &[TyId], out: &mut FnSummary) {
+    for (i, &ty) in params.iter().take(62).enumerate() {
+        if is_const_read_only_param(c, ty) { out.mut_p &= !(1 << (i + 1)); }
+    }
+    if params.len() >= 63 && params[62..].iter().all(|&ty| is_const_read_only_param(c, ty)) {
+        out.mut_p &= !(1 << 63);
+    }
+}
+
+pub(super) fn unknown_fnptr_summary(c: &Checked, params: &[TyId]) -> FnSummary {
+    let overflow = params.len() >= 63;
+    let mut out = FnSummary { glob_mut: 0, ret_all: overflow, glob_all: overflow, ..top() };
+    clear_const_mut_params(c, params, &mut out);
+    out
+}
+
+pub(super) fn unknown_iface_summary(c: &Checked, iid: usize, mid: usize) -> FnSummary {
+    let method = c.types.ifaces.get(iid).and_then(|i| i.methods.get(mid));
+    let effect = method.map_or(Effects::STATE.0, |m| m.effects.0);
+    let gp = if effect & (Effects::MEM.0 | Effects::STATE.0) != 0 { u64::MAX } else { 0 };
+    let params: Vec<TyId> = method.map_or_else(Vec::new, |m| m.params.iter().map(|p| p.1).collect());
+    let ret_b = method.is_none_or(|m| safety_util::is_escape_ty(&c.types, m.ret, &mut Vec::new()));
+    let overflow = params.len() >= 63;
+    let mut out = FnSummary {
+        ret_b: if ret_b { u64::MAX } else { 0 }, mut_p: u64::MAX, invoke_p: u64::MAX, glob_p: gp, glob_mut: gp,
+        ret_all: overflow, glob_all: overflow && gp != 0, ..FnSummary::default()
+    };
+    clear_const_mut_params(c, &params, &mut out);
+    out
+}
+
+pub(super) fn unknown_extern_summary(c: &Checked, xid: crate::types::ExternId) -> FnSummary {
+    let Some(ex) = c.externs.get(xid.0 as usize) else { return top() };
+    let mut out = FnSummary { glob_mut: u64::MAX, ..FnSummary::default() };
+    let ret_view = safety_util::is_escape_ty(&c.types, ex.ret, &mut Vec::new());
+    for (i, &(_, ty)) in ex.params.iter().enumerate() {
+        let bit = crate::check::scfg::ir::slot_bit(i + 1);
+        let flags = extern_flags(c, ty, ret_view);
+        if matches!(c.types.get(ty), Ty::FnPtr { .. } | Ty::Closure { .. }) {
+            out.invoke_p |= bit;
+        }
+        if flags & MUTATE != 0 { out.mut_p |= bit; }
+        if flags & BORROW != 0 { out.ret_b |= bit; }
+        if flags & GLOBAL != 0 { out.glob_p |= bit; }
+    }
+    out
+}

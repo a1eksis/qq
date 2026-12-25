@@ -345,6 +345,16 @@ pub fn vec_buf_elem_with<'a>(
     is_std: impl FnOnce(usize) -> bool,
 ) -> Option<(StructId, bool, TyId)> {
     let (sid, is_ptr) = types.struct_id_of(id)?;
+    let elem = vec_buf_record(types, sid, mod_name, is_std)?;
+    Some((sid, is_ptr, elem))
+}
+
+fn vec_buf_record<'a>(
+    types: &TypeArena,
+    sid: StructId,
+    mod_name: impl FnOnce(usize) -> &'a str,
+    is_std: impl FnOnce(usize) -> bool,
+) -> Option<TyId> {
     let si = &types.structs[sid.0 as usize];
     if si.fields.len() < 2 || si.fields[0].name != "ptr" || si.fields[1].name != "len" || !is_std(si.module) {
         return None;
@@ -355,10 +365,10 @@ pub fn vec_buf_elem_with<'a>(
         && orig == "Vec"
         && args.len() == 1
     {
-        return Some((sid, is_ptr, args[0]));
+        return Some(args[0]);
     }
     if matches!(mn, "str" | "std_str" | "std/str") && si.name == "Buf" {
-        return Some((sid, is_ptr, types.u8_));
+        return Some(types.u8_);
     }
     None
 }

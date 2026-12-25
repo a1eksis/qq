@@ -19,7 +19,7 @@ struct ScfgFnSum:
  ret_p0_fmask uint
  scalar_self_fmask uint
  ret_self_fmask uint
- ret_self_anchor uint
+ ret_self_anchor, cleanup_reads, must_close uint
  wide uint
  is_arena bool
  ret_all bool
@@ -29,6 +29,10 @@ struct ScfgStoreEdge:
  fid, dst_slot, src_slot uint
  dst_path, src_path uint
  borrow_src, arena_src bool
+
+pkg struct ScfgReturnGlobal: target, ty uint
+
+pkg struct ScfgClosePath: slot, path, callback, arg uint
 
 pkg struct ScfgInvokeArg:
  callback_slot, callback_path, callback_arg uint
@@ -46,7 +50,9 @@ struct ScfgSum:
  iface_has Vec<byte>
  iface_stores Vec<ScfgStoreEdge>
  stores Vec<ScfgStoreEdge>
+ return_globals Vec<Vec<ScfgReturnGlobal>>
  invoke_args Vec<Vec<ScfgInvokeArg>>
+ close_paths Vec<Vec<ScfgClosePath>>
  store_s Vec<uint>
  store_n Vec<uint>
  intra_edges Vec<ScfgIntraEdge>
@@ -57,9 +63,12 @@ struct ScfgSum:
  open_world bool
 
 ScfgSum.close() uses alloc:
- slots.close(); fns.close(); extern_sums.close(); iface_sums.close(); iface_has.close(); iface_stores.close(); stores.close()
- invoke_args.close()
+ slots.close(); fns.close(); extern_sums.close(); iface_sums.close(); iface_has.close(); iface_stores.close(); stores.close(); return_globals.close()
+ invoke_args.close(); close_paths.close()
  store_s.close(); store_n.close(); intra_edges.close(); fnptr_tys.close(); fnptr_sums.close(); fnptr_stores.close()
+
+pkg slot_must_close(sum const *ScfgSum, fid,slot uint) bool:
+ if slot<63: (sum.fns[fid].must_close & (1<<slot))!=0 else: sum.slots.must_close(sum.fns[fid].wide, slot)
 
 pkg slot_facts(sum const *ScfgSum, cs ScfgFnSum, slot uint) ScfgSlotFacts:
  if slot>=63 && cs.wide!=0: return sum.slots.facts(cs.wide, slot)
@@ -150,6 +159,8 @@ pkg merge_fn_sum(dst *ScfgFnSum, src ScfgFnSum) bool:
  sf=dst.scalar_self_fmask | src.scalar_self_fmask; if sf!=dst.scalar_self_fmask { dst.scalar_self_fmask=sf; chg=true }
  rsf=dst.ret_self_fmask | src.ret_self_fmask; if rsf!=dst.ret_self_fmask { dst.ret_self_fmask=rsf; chg=true }
  rsa=dst.ret_self_anchor | src.ret_self_anchor; if rsa!=dst.ret_self_anchor { dst.ret_self_anchor=rsa; chg=true }
+ cr=dst.cleanup_reads | src.cleanup_reads; if cr!=dst.cleanup_reads { dst.cleanup_reads=cr; chg=true }
+ mc=dst.must_close | src.must_close; if mc!=dst.must_close { dst.must_close=mc; chg=true }
  if src.ret_all && !dst.ret_all { dst.ret_all=true; chg=true }
  if src.glob_all && !dst.glob_all { dst.glob_all=true; chg=true }
  chg
@@ -324,6 +335,10 @@ call_summary(sm *Sema, sum const *ScfgSum, call_eid uint) ScfgFnSum:
    return ScfgFnSum{mut_p=2}
   if writes_arg1(bid): return ScfgFnSum{mut_p=4}
   if bid==BI_POLL||bid==BI_REACTOR: return ScfgFnSum{mut_p=8}
+  // A view-free value copied out of a slot is independent of the slot.
+  if bid==BI_LOAD && call_eid<sm.einfo.len:
+   ty=sm.einfo[call_eid].ty
+   if ty!=T_ERR && ty<sm.ty_flags.len && !is_view_ty(sm,ty): return ScfgFnSum{}
   if bid==BI_LOAD || bid==BI_CAST: return ScfgFnSum{ret_b=2}
   return ScfgFnSum{}
  if cei.rk==RK_ENUM_VAL: return ScfgFnSum{ret_b=~0}

@@ -1,11 +1,8 @@
-/// Borrow, close, and projected-assignment transfers for the Safety CFG solver.
+/// Borrow and projected-assignment transfers for the Safety CFG solver.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*
-import scfg_drop_mut; import scfg_assign; import scfg_captured_close; import safety_flags; import safety_util; import std/vec; import scfg_capture
+import scfg_assign; import std/vec; import scfg_capture
 
-_is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
-_is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
-_is_scalar_ty(sm *Sema, ty uint) bool: ty!=NO && ty>=T_BOOL && ty<=T_F64
 _is_slice_or_str_expr(sm *Sema, eid uint) bool:
  eid!=NO && eid<sm.einfo.len && sm.einfo[eid].ty!=NO && sm.einfo[eid].ty<sm.tys.len && (sm.tys[sm.einfo[eid].ty].kind in K_STR,K_BYTES,K_SLICE)
 
@@ -99,7 +96,7 @@ _view_table(sm *Sema, eid uint) bool:
  ty=sm.einfo[base].ty; t=sm.tys[ty]
  if t.kind==K_PTR: return false
  elem=if t.kind==K_ARRAY: t.a else: sm.vec_buf_elem(ty)
- _is_view_ty(sm, elem)
+ is_view_ty(sm, elem)
 
 pkg transfer_borrow(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if op.place!=NO: check_read(sm, cfg, st, op.place, op.span, emit, out)
@@ -135,7 +132,14 @@ pkg transfer_borrow(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum
   pp=cfg.places[op.place]; dir_addr=true
   for pai in pp.projection_s..pp.projection_s+pp.projection_n:
    if cfg.projections[pai].kind!=SC_PROJ_FIELD { dir_addr=false; break }
- brw_fld=has_ex && sm.ctx.exprs[op.origin_expr].kind==EK_SLICE && _pointer_field(sm, sm.ctx.exprs[op.origin_expr].a)
+ // Slice the evaluated backing pointer, including the owner dependency of a Vec or Buf.
+ brw_fld=false
+ if has_ex && sm.ctx.exprs[op.origin_expr].kind==EK_SLICE:
+  base=sm.ctx.exprs[op.origin_expr].a
+  brw_fld=_pointer_field(sm,base)
+  if !brw_fld && base<sm.einfo.len && sm.einfo[base].rk==RK_FIELD:
+   e=sm.ctx.exprs[base]
+   brw_fld=storage_pointer(sm,e.s,e.a,RK_FIELD,sm.einfo[base].r2)
  addr_fl=if dir_addr: 1 as byte else: 0 as byte
  did_idx=has_ex && sm.ctx.exprs[op.origin_expr].kind==EK_ADDROF && _indexed_address(sm, cfg, st, op, sm.ctx.exprs[op.origin_expr].a, dk)
  if !did_idx:
@@ -180,146 +184,6 @@ pkg transfer_borrow(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum
  storage_bind(st, dk, &st_refs)
  if key_root_kind(drk)!=SC_ROOT_TEMP: update_split_fact(sm, cfg, st, dk, tk, op.origin_expr)
 
-_mark_closed(cfg const *Scfg, st *ScfgState, key uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
- if emit && st.trust_depth==0:
-  ci=st.find_closed(key); prev=ScfgSpan{}; has_p=false
-  if ci!=NO { prev=st.closed[ci].span; has_p=true }
-  else: has_p=storage_closed_target(st, key, &prev)
-  if has_p && prev!=sp: emit_diag(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, key, sp, ScfgSpan{}, prev)
- st.mark_closed(key, sp); st.end_lifetime(key, sp)
-
-_pointer_depth(sm *Sema, ty uint) uint:
- depth=0
- while ty<sm.tys.len && sm.tys[ty].kind==K_PTR:
-  ty=sm.tys[ty].a; depth++
- depth
-
-_explicit_pointer_deref(sm *Sema, subject uint) bool:
- if subject>=sm.ctx.exprs.len || sm.ctx.exprs[subject].kind!=EK_DEREF: return false
- base=subject; steps=0
- while base<sm.ctx.exprs.len && sm.ctx.exprs[base].kind==EK_DEREF:
-  base=sm.ctx.exprs[base].a; steps++
- _pointer_depth(sm,if base<sm.einfo.len: sm.einfo[base].ty else: NO)!=0
-
-struct CloseAliasSource: key uint
-
-_close_alias_source(sm *Sema, cfg const *Scfg, op ScfgOp, subject uint) CloseAliasSource:
- base=subject; steps=0
- while base<sm.ctx.exprs.len && sm.ctx.exprs[base].kind==EK_DEREF:
-  base=sm.ctx.exprs[base].a; steps++
- key=expr_place_key(sm,cfg.fn_id,base)
- if key==NO: key=if steps>0: root_key(cfg,op.place) else: place_key(cfg,op.place)
- CloseAliasSource{=key}
-
-_close_alias_chain(sm *Sema, cfg const *Scfg, st *ScfgState, start, receiver, root, subject uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
- use frontier=vec.new<uint>()
- for seed in [start,receiver,subject]:
-  if seed!=NO && !safety_util.has_u(&frontier,seed): frontier.push(seed)
- if root!=NO && key_root_only(start)!=key_root_only(root) && !safety_util.has_u(&frontier,root): frontier.push(root)
- fi=0
- while fi<frontier.len:
-  current=frontier[fi]; fi++; cr=key_root_only(current); exact=false
-  if current!=cr:
-   for di..st.deps.len { if st.deps[di].place==current && dep_closes_target(st.deps[di]): exact=true; break }
-  for di..st.deps.len:
-   d=st.deps[di]; same=d.place==current; descendant=!exact && key_root_only(d.place)==cr
-   if (!same && !descendant) || !dep_closes_target(d) || d.storage_place!=0 || d.target==d.place || d.target==root: continue
-   _mark_closed(cfg,st,d.target,sp,emit,out)
-   if !safety_util.has_u(&frontier,d.target): frontier.push(d.target)
-
-pkg transfer_close(sm *Sema, cfg const *Scfg, st *ScfgState, mask uint, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
- subject=scfg_captured_close.subject(sm,op)
- if scfg_captured_close.check(sm,cfg,st,op.place,subject,op.span,emit,out): return
- owned=storage_close(sm, cfg, st, op, emit, out)
- tk=place_key(cfg, op.place); trk=root_key(cfg, op.place)
- if op.place==NO || op.place>=cfg.places.len: return
- pl=cfg.places[op.place]; ps_s=pl.projection_s; ps_n=pl.projection_n
- has_idx=false
- for i in ps_s..ps_s+ps_n { if cfg.projections[i].kind==SC_PROJ_INDEX { has_idx=true; break } }
- ty=if subject<sm.einfo.len: sm.einfo[subject].ty else: NO
- ptr_close=ty<sm.tys.len && sm.tys[ty].kind==K_PTR
- pointer_alias=ptr_close || _explicit_pointer_deref(sm,subject)
- // A vector owns its descriptor table. Dropping it leaves borrowed element data live.
- elem=if ty<sm.tys.len: sm.vec_buf_elem(ty) else: NO
- borrowed=_is_view_ty(sm, elem) && !_is_owning_ty(sm, elem)
- prior_closes=st.closed.len
- use keys=vec.new<uint>()
- definite=false
- first=if owned || has_idx: NO else: scfg_assign.close_targets(sm,cfg,st,op,subject,&keys,&definite)
- if first!=NO:
-  use extra=vec.new<uint>()
-  for i in first..keys.len:
-   key=keys[i]
-   if key!=tk && key_root_kind(key)!=SC_ROOT_TEMP:
-    _mark_closed(cfg,st,key,op.span,emit,out)
-    if definite && key==key_root_only(key) && key_root_kind(key)==SC_ROOT_LOCAL: st.vacate(key)
-   if mask!=0:
-    owner=scfg_drop_mut.targets(cfg,st,key,mask,&extra)
-    if emit && owner!=NO: emit_diag(out,SC_DIAG_BORROW_CLEANUP as byte,cfg.fn_id,owner,op.span,ScfgSpan{},ScfgSpan{})
-  for k in extra: _mark_closed(cfg,st,k,op.span,emit,out)
-  if key_root_kind(trk)==SC_ROOT_TEMP: return
- if tk!=NO && key_root_kind(trk)!=SC_ROOT_TEMP && !has_idx:
-  if emit && st.trust_depth==0:
-   ci=st.find_closed(tk); if ci==NO && trk!=tk: ci=st.find_closed(trk)
-   prev=ScfgSpan{}; has_p=false
-   if ci!=NO { prev=st.closed[ci].span; has_p=true }
-   else: has_p=storage_closed_target(st, tk, &prev)
-   if has_p && prev!=op.span: emit_diag(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, trk, op.span, ScfgSpan{}, prev)
-   else:
-    mi=st.find_moved(tk); if mi==NO && trk!=tk: mi=st.find_moved(trk)
-    if mi!=NO: emit_diag(out, SC_DIAG_CLOSE_MOVED as byte, cfg.fn_id, trk, op.span, ScfgSpan{}, st.moved[mi].span)
-    elif tk==trk:
-     for ci0..prior_closes:
-      if key_root_only(st.closed[ci0].place)==trk && key_field_tag(st.closed[ci0].place)!=0:
-       emit_diag(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, trk, op.span, ScfgSpan{}, st.closed[ci0].span); break
-  st.mark_closed(tk, op.span); st.end_lifetime(tk, op.span)
-  if first!=NO || (borrowed && !pointer_alias): return
-  use old_d=vec.with_cap<ScfgDep>(st.deps.len)
-  for di..st.deps.len: old_d.push(st.deps[di])
-  exact=false
-  if tk!=trk:
-   for di..old_d.len { if old_d[di].place==tk && dep_closes_target(old_d[di]) { exact=true; break } }
-  if !owned && pointer_alias:
-   src=_close_alias_source(sm,cfg,op,subject)
-   sk=expr_place_key(sm,cfg.fn_id,subject)
-   _close_alias_chain(sm,cfg,st,src.key,tk,trk,sk,op.span,emit,out)
-  elif !owned && !exact && ps_n>0 && cfg.projections[ps_s+ps_n-1].kind==SC_PROJ_FIELD:
-   for di..old_d.len:
-    d=old_d[di]
-    if d.place!=trk || d.target==trk || !dep_closes_target(d) || d.storage_place!=0: continue
-    fk=copy_dep_place(tk, d.target, trk)
-    if fk==NO: fk=d.target | (1 << 52)
-    _mark_closed(cfg, st, fk, op.span, emit, out)
-    for ci..old_d.len:
-     c=old_d[ci]
-     if c.place==fk && c.target!=fk && dep_closes_target(c): _mark_closed(cfg, st, c.target, op.span, false, out)
-  if !owned && !pointer_alias && tk==trk:
-   for di..old_d.len:
-    d=old_d[di]
-    if d.place!=tk || d.target==tk || d.target==trk || !dep_closes_target(d) || d.storage_place!=0: continue
-    _mark_closed(cfg, st, d.target, op.span, emit, out)
-    if borrowed: continue
-    for ci..old_d.len:
-     c=old_d[ci]
-     if c.place==d.target && c.target!=d.target && dep_closes_target(c): _mark_closed(cfg, st, c.target, op.span, false, out)
- elif tk!=NO && key_root_kind(trk)==SC_ROOT_TEMP && !has_idx && !owned && pointer_alias:
-  src=_close_alias_source(sm,cfg,op,subject)
-  sk=expr_place_key(sm,cfg.fn_id,subject)
-  _close_alias_chain(sm,cfg,st,src.key,tk,trk,sk,op.span,emit,out)
- elif tk!=NO && has_idx && !owned:
-  cidx=NO
-  for pi in ps_s..ps_s+ps_n:
-   if cfg.projections[pi].kind==SC_PROJ_INDEX:
-    ie=cfg.projections[pi].value
-    if ie<sm.ctx.exprs.len && sm.ctx.exprs[ie].kind==EK_INT: cidx=sm.ctx.exprs[ie].ival
-  fk_i=if cidx!=NO: compose_field_key(trk, cidx) else: NO
-  use old_d2=vec.with_cap<ScfgDep>(st.deps.len)
-  for di..st.deps.len: old_d2.push(st.deps[di])
-  for di..old_d2.len:
-   d=old_d2[di]
-   if ((fk_i!=NO && d.place==fk_i) || (fk_i==NO && key_root_only(d.place)==trk)) && d.target!=trk && dep_closes_target(d):
-    _mark_closed(cfg, st, d.target, op.span, false, out)
-
 _assign_value_ty(sm *Sema, cfg const *Scfg, op ScfgOp) uint:
  if op.kind==SC_ASSIGN && op.flags==SC_VIEW_STORE: return op.aux
  if op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty!=NO && sm.einfo[op.origin_expr].ty!=T_ERR:
@@ -329,10 +193,10 @@ _assign_value_ty(sm *Sema, cfg const *Scfg, op ScfgOp) uint:
   if orig<sm.einfo.len: return sm.einfo[orig].ty
  NO
 
-pkg assign_scalar(sm *Sema, cfg const *Scfg, op ScfgOp) bool: _is_scalar_ty(sm, _assign_value_ty(sm, cfg, op))
+pkg assign_scalar(sm *Sema, cfg const *Scfg, op ScfgOp) bool: is_scalar_ty(sm, _assign_value_ty(sm, cfg, op))
 pkg assign_pure_value(sm *Sema, cfg const *Scfg, op ScfgOp) bool:
  ty=_assign_value_ty(sm, cfg, op)
- ty!=NO && !_is_view_ty(sm, ty) && !_is_owning_ty(sm, ty)
+ ty!=NO && !is_view_ty(sm, ty) && !is_owns_ty(sm, ty)
 
 _scalar_parameter(sm *Sema, cfg const *Scfg, old const *Vec<ScfgDep>, key uint) bool:
  if key_root_kind(key)!=SC_ROOT_PARAM || key!=key_root_only(key): return false
@@ -340,7 +204,7 @@ _scalar_parameter(sm *Sema, cfg const *Scfg, old const *Vec<ScfgDep>, key uint) 
  if slot==0 || cfg.fn_id>=sm.fns.len || slot-1>=sm.fns[cfg.fn_id].par_n: return false
  ty=sm.fparams[sm.fns[cfg.fn_id].par_s+slot-1].ty
  if ty<sm.tys.len && sm.tys[ty].kind==K_SLICE: ty=sm.tys[ty].a
- if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR || !_is_scalar_ty(sm, sm.tys[ty].a): return false
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR || !is_scalar_ty(sm, sm.tys[ty].a): return false
  for i..old.len { if dep_physical(old[i]) && key_root_only(old[i].place)==key: return false }
  for i..cfg.ops.len:
   o=cfg.ops[i]
@@ -390,7 +254,7 @@ pkg assign_indexed(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old cons
  ty=sm.einfo[base].ty; t=sm.tys[ty]
  if t.kind==K_PTR: return false
  elem=if t.kind in K_ARRAY,K_SLICE: t.a else: sm.vec_buf_elem(ty)
- if !_is_view_ty(sm, elem): return false
+ if !is_view_ty(sm, elem): return false
  key=place_key(cfg, op.dst); use tables=vec.new<uint>(); table_targets(old, key, t.kind==K_SLICE, &tables)
  use deps=vec.new<ScfgDep>(); collect_source_deps(old, place_key(cfg, op.src), &deps)
  for i..deps.len:
@@ -475,7 +339,7 @@ pkg assign_transfer(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, old con
   if !dup { tgts.push(tgt); tex.push(ex_b) }
  definite=tgts.len==1 && tex[0]!=0
  ty=_assign_value_ty(sm, cfg, op)
- is_vw=ty==NO || _is_view_ty(sm, ty)
+ is_vw=ty==NO || is_view_ty(sm, ty)
  is_dir=ty!=NO && ty<sm.tys.len && (sm.tys[ty].kind in K_STR,K_BYTES,K_SLICE,K_PTR)
  src_k=place_key(cfg, op.src)
  for ti..tgts.len:

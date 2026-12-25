@@ -1,6 +1,6 @@
 /// Deterministic replay smoke gate and shadow Safety CFG solver runner.
 import scfg_inputs; import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*; import scfg_sum_util.*; import scfg_sum.*
-import scfg_captured_close; import scfg_global; import sigs; import pool; import std/vec; import std/str; import std/os; import std/io
+import scfg_close_effects; import scfg_captured_close; import scfg_global; import sigs; import pool; import std/vec; import std/str; import std/os; import std/io
 
 struct ScfgShadowReport:
  ok, replay_ok, summaries_converged, state_saturated, findings_truncated bool
@@ -29,6 +29,9 @@ pkg owner_message(sm *Sema, cfg const *Scfg, d ScfgDiag) str uses alloc mem:
     name=sm.ctx.exprs[op.origin_expr].s
     msg=f"use of '{name}' invalidated by mutation of '{glob}'"; return sm.ctx.sp.take(&msg)
   return pool.join3(&sm.ctx.sp,"use of view invalidated by mutation of '",glob,"'")
+ if k in SC_DIAG_CONDITIONAL_CLOSE,SC_DIAG_CLEANUP_MUT: return scfg_close_effects.message(sm,cfg,d)
+ if k==SC_DIAG_DBL_CLOSE:
+  for o in cfg.ops { if o.kind==SC_CALL && o.span==d.primary: return scfg_close_effects.message(sm,cfg,d) }
  if k in SC_DIAG_CAPTURE_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE: return scfg_captured_close.message(sm,cfg,d)
  if !(k in SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED) || !(key_root_kind(d.place) in SC_ROOT_LOCAL,SC_ROOT_PARAM): return diag_msg(k)
  // A close on a projection does not identify the entire receiver.

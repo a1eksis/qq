@@ -1,6 +1,6 @@
 /// Call-op transfer rules (provenance, mutations, self-borrows, global/out-param escapes) for Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
-import scfg_call_loans
+import scfg_close_effects; import scfg_call_loans
 import scfg_alias.*; import scfg_ops.*; import scfg_call_util.*
 import scfg_drop_mut; import scfg_capture_owner; import scfg_reserved; import scfg_captured_close; import scfg_assign.*; import safety_flags; import safety_util; import std/vec; import scfg_capture
 
@@ -447,6 +447,11 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
       d=st.deps[di]
       if d.place==ak && dep_lifetime(d) && key_is_local_or_temp(d.target):
        emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); break
+  if efid<sum.close_paths.len:
+   for edge in sum.close_paths[efid]:
+    if edge.path==0 && slot_must_close(sum,efid,edge.slot): continue
+    ae=NO; pid=_slot_lookup(sm,cfg,op,edge.slot,&ae)
+    scfg_close_effects.apply(sm,cfg,st,sum,op,edge,pid,ae,emit,out)
   if ((cs.mut_p | cs.scalar_mut | cs.close_p) & ~1)!=0:
    for i..arg_n:
     if arg_s+i>=cfg.values.len || i>=ex.ival: break

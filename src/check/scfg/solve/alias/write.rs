@@ -1,6 +1,33 @@
 //! Storage affected while evaluating an operand of a call or literal.
 use super::*;
 
+// Only Vec and Buf have a checked storage pointer whose copies stay tied to the owner.
+// Their direct realloc replaces the backing without moving the receiver's pointer slot.
+pub(super) fn direct_reallocation(c: &Checked, cfg: &Scfg, dst: &ScfgPlace, rhs: ExprId) -> bool {
+    if dst.projection_len != 1 || dst.root_kind != SC_ROOT_PARAM || dst.root != 0 { return false; }
+    let Some(field) = cfg.projections.get(dst.projection_start as usize) else { return false };
+    if field.kind != SC_PROJ_FIELD || field.value != 0 { return false; }
+    let Some(ExprRes::SelfField(owner, 0)) = c.expr_res.get(&ExprId(field.origin_expr)) else { return false };
+    let a = &c.program.arena;
+    let Expr::Trust { body, .. } = a.get_expr(rhs).0 else { return false };
+    let [stmt] = body.as_slice() else { return false };
+    let crate::ast::Stmt::Expr(result) = *a.get_stmt(*stmt).0 else { return false };
+    let uncast = |id| match *a.get_expr(id).0 { Expr::Cast { inner, .. } => inner, _ => id };
+    let call = uncast(result);
+    let Expr::Call { args, .. } = a.get_expr(call).0 else { return false };
+    let [ptr, size] = args.as_slice() else { return false };
+    if !matches!(super::super::super::summary::resolved_call(c, call.0),
+        Some(ExprRes::Builtin(Builtin::Rt(crate::mir::RuntimeFn::Realloc)))) { return false; }
+    if !matches!(c.expr_res.get(&uncast(ptr.value)), Some(ExprRes::SelfField(s, 0)) if s == owner) { return false; }
+    let modules = &c.program.modules;
+    if crate::check::vec_buf_record(&c.types, *owner, |i| &modules[i].name, |i| modules[i].is_std).is_none() { return false; }
+    // Blocks, nested calls and unknown size computations retain the full alias check.
+    match *a.get_expr(size.value).0 {
+        Expr::Binary { lhs, rhs, .. } => scalar_leaf(c, lhs) && scalar_leaf(c, rhs),
+        _ => scalar_leaf(c, size.value),
+    }
+}
+
 fn plain_slot_ty(c: &Checked, ty: crate::types::TyId, depth: u8) -> bool {
     if is_scalar_ty(c, ty) {
         return true;

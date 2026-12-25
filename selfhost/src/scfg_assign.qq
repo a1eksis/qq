@@ -14,17 +14,20 @@ pkg local_address(deps const *Vec<ScfgDep>, key uint) uint:
   found=d.target
  found
 
-// An address such as &(*p).field refers to the selected field, even if p points at a local pointer slot.
+// &(*p).field addresses a slot. &*p.field borrows the pointee selected through that slot.
 pkg borrow_field(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dst uint) bool uses alloc:
  p=cfg.places[op.place]
- if p.projection_n<2 || cfg.projections[p.projection_s+p.projection_n-1].kind!=SC_PROJ_FIELD: return false
+ if p.projection_n<2: return false
+ last=cfg.projections[p.projection_s+p.projection_n-1].kind
+ if !(last in SC_PROJ_FIELD,SC_PROJ_DEREF): return false
+ addr=last==SC_PROJ_FIELD
  use keys=vec.new<uint>(); definite=false
- first=selection(sm,cfg,&st.deps,op.place,&keys,&definite)
+ first=selection(sm,cfg,&st.deps,op.place,&keys,&definite,!addr)
  if first==NO || first==0: return false
  for d in st.deps:
-  if !dep_physical(d):
+  if !dep_physical(d) || d.gen!=0:
    for i..first { if keys[i]==d.place: return false }
- flags=if keys.len-first>1: 3 as byte else: 1 as byte
+ flags=(if keys.len-first>1: 2 as byte else: 0 as byte) | (if addr: 1 as byte else: 0 as byte)
  st.clear_deps_of(dst)
  for i in first..keys.len: _=st.add_dep(dst,keys[i],0,op.span,op.flags,flags)
  true

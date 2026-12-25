@@ -1,9 +1,10 @@
 /// Interprocedural safety summary fixpoint builder for the Safety CFG solver.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_sum_path.*
 import safety_flags; import safety_util; import safety_arena; import drop_plan
-import scfg_drop_mut; import std/vec; import scfg_slots.*; import scfg_nested
+import scfg_return_globals; import scfg_sum_close.*; import scfg_drop_mut; import std/vec; import scfg_slots.*; import scfg_nested
 
 _returned(w *SumWalk, m SumMask) uses alloc:
+ if m.globals.end!=0: scfg_return_globals.record(w,m.globals)
  for i in m.high.start..m.high.end:
   source=w.origins[i]
   w.sum.slots.record(&w.cur.wide,source.slot,source.flags)
@@ -29,17 +30,19 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
  if eid==NO || eid>=w.sm.ctx.exprs.len || eid>=w.sm.einfo.len: return SumMask{}
  sm=w.sm; ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; k=ex.kind
  if k<=EK_NONE || k==EK_DOTIDENT: return SumMask{}
+ if ei.rk==RK_SELF_FIELD || (k==EK_FIELD && ei.rk==RK_FIELD && is_receiver_ident(w,ex.a)): cleanup_field(w,ei.r2)
+ if ei.rk==RK_GLOBAL: return scfg_return_globals.source(w,ei.r1,ei.ty)
  if k==EK_LAMBDA && ei.rk==RK_CLOSURE: return scfg_nested.closure_mask(w,eid)
  if k==EK_IDENT:
   if ei.rk==RK_CAPTURE: return param_mask(w,sm.fns[w.fid].par_n+ei.r1+1)
   if ei.rk==RK_SELF_FIELD: return field_mask(sum_self(), ei.r2)
   if ei.rk==RK_SELF && has_receiver(w): return sum_self()
   if (ei.rk==RK_LOCAL || ei.rk==RK_WITH_FIELD) && ei.r1<w.loc.len: return w.loc[ei.r1]
-  if ei.rk==RK_CAPTURE: return SumMask{b=2}
   return SumMask{}
  if k==EK_FIELD:
   val=_expr_masks(w, ex.a)
   if ei.rk in RK_FIELD,RK_SELF_FIELD: val=field_mask(val, ei.r2)
+  if val.globals.end!=0 && ei.rk==RK_FIELD: val.globals=scfg_return_globals.field(w,val.globals,sm.einfo[ex.a].ty,ei.r2,ei.ty)
   if (val.b & 2)!=0:
    pf=param0_fields(w, eid)
    if pf!=0:
@@ -97,18 +100,6 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
  if k==EK_FSTR:
   for i..ex.c { pe=sm.ctx.ids[ex.a+i]; if pe!=NO: _=_expr_masks(w, pe) }
   return SumMask{}
- if k==EK_LAMBDA && ei.rk==RK_CLOSURE:
-  w.has_calls=true
-  th=ei.r1; cs=ei.r3; cn=ei.r4; cap_m=SumMask{}; has_outer=false
-  for ci..cn:
-   cp=sm.caps[cs+ci]
-   cm=if cp.is_self: sum_self() elif cp.outer_cap!=NO: SumMask{b=2} elif cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
-   if cp.is_self || cp.outer_cap!=NO: has_outer=true
-   cap_m=sum_join(w,cap_m,cm)
-  if th<w.sum.fns.len && (w.sum.fns[th].glob_p & 2)!=0: mark_effect(w, cap_m, SLOT_GLOBAL)
-  if ((cap_m.b | cap_m.a) & (~3))!=0 && has_outer && th<w.sum.fns.len && (w.sum.fns[th].mut_p & 2)!=0:
-   add_store_edges(w, SumMask{b=2}, cap_m, NO, NO, NO, NO, false)
-  return cap_m
  SumMask{}
 
 _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
@@ -158,7 +149,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   w.cur.glob_mut|=recv_glob
   tm=if recv_param: recv elif arg0_e!=NO && is_direct_param(w, arg0_e): arg0_m else: SumMask{}
   scfg_drop_mut.close_borrow(w,if arg0_e!=NO: arg0_m else: recv,if arg0_e!=NO: arg0_e else: recv_base,if arg0_e==NO: cs.close_borrow else: 0)
-  mark_effect(w, tm, SLOT_CLOSE | SLOT_MUTATE)
+  mark_effect(w, tm, SLOT_CLOSE | SLOT_MUTATE); close_path(w,recv_base,recv,SumMask{},0,true)
   return SumMask{}
  rm=recv.b | recv.a
  if (rm & 1)!=0 && (recv.sf & (1<<63))!=0: w.cur.close_borrow|=cs.close_borrow
@@ -179,7 +170,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
     else: mark_self_scalar(w, ce.a)
    else: w.cur.scalar_self_fmask|=cs.scalar_self_fmask
  if (cs.close_p & 1)!=0:
-  if recv_param: mark_effect(w, recv, SLOT_CLOSE)
+  close_path(w,recv_base,recv,SumMask{},0,(cs.must_close&1)!=0); if recv_param: mark_effect(w, recv, SLOT_CLOSE)
   mark_effect(w, recv, SLOT_MUTATE); w.cur.glob_mut|=recv_glob
   if (rm&1)!=0:
    if ce.kind==EK_FIELD: mark_self_mut(w, ce.a)
@@ -189,8 +180,10 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    else: w.cur.mut_p0_fmask|=1<<63
  if (cs.glob_p & 1)!=0: mark_effect(w, recv, SLOT_GLOBAL)
  out=scfg_nested.invoke(w,invoked.lambdas)
+ if efid<w.sum.return_globals.len: scfg_return_globals.inherit(w,efid,&out)
  if (cs.ret_b & 1)!=0:
   ret0=recv
+  if recv.globals.end!=0 && recv_base!=NO: ret0.globals=scfg_return_globals.returned_fields(w,recv.globals,sm.einfo[recv_base].ty,cs.ret_self_fmask)
   if (recv.sf & (1<<63))!=0 && cs.ret_self_fmask!=0:
    ret0.sf=cs.ret_self_fmask; ret0.sa=cs.ret_self_anchor
   else:
@@ -224,13 +217,16 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    if (au&1)!=0: mark_self_scalar(w, av)
   if effect.close_p:
    scfg_drop_mut.close_borrow(w,m,av)
+   close_path(w,av,m,invoked,slot,efid!=NO && slot_must_close(w.sum,efid,slot))
    if is_direct_param(w, av): mark_effect(w, m, SLOT_CLOSE)
    mark_effect(w, m, SLOT_MUTATE); w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_mut(w, av)
    if (au&2)!=0: mark_param0_mut(w, av)
+  if efid<w.sum.close_paths.len: forward_closes(w,efid,slot,av,m)
   if effect.glob_p: mark_effect(w, m, SLOT_GLOBAL)
   if effect.ret_b:
    ret1=m
+   if pi==0 && m.globals.end!=0: ret1.globals=scfg_return_globals.returned_fields(w,m.globals,sm.einfo[av].ty,cs.ret_p0_fmask)
    if pi==0 && is_param0_ident(w, av) && cs.ret_p0_fmask!=0: ret1.p0f=cs.ret_p0_fmask
    out=sum_join(w, out, ret1)
   if effect.ret_a { origin=arena_mask(w,m); out=sum_join(w,out,origin) }
@@ -277,22 +273,6 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
    add_store_edges(w, dm, sm1, de, e.dst_path, se, e.src_path, e.borrow_src)
  out
 
-_scalar_metadata_receiver(w *SumWalk, eid uint) bool:
- sm=w.sm
- if eid>=sm.ctx.exprs.len || eid>=sm.einfo.len: return false
- ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; sid=NO
- if ex.kind==EK_FIELD && ex.a<sm.einfo.len:
-  ty=sm.einfo[ex.a].ty
-  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: ty=sm.tys[ty].a
-  if ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT: sid=sm.tys[ty].a
- elif ei.rk==RK_SELF_FIELD: sid=ei.r1
- if sid==NO || sid>=sm.structs.len || (sid<w.non_own_recv.len && w.non_own_recv[sid]!=0): return false
- s0=sm.structs[sid]
- for i..s0.f_n:
-  ft=sm.sfields[s0.f_s+i].ty
-  if ft<sm.tys.len && sm.tys[ft].kind==K_PTR: return true
- false
-
 _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
  sm=w.sm; ex=sm.ctx.exprs[lhs]; ei=sm.einfo[lhs]
  r=_expr_masks(w, rhs); gbit=global_root_bit(sm, lhs)
@@ -321,30 +301,31 @@ _record_assign_store(w *SumWalk, lhs, rhs uint) uses alloc:
   ek=if (r.b & 1)==0 && (r.a & 1)!=0: 3 as byte else: 0 as byte
   if add_intra_edge(w.sum, w.fid, intra_d, intra_s, ek): w.changed=true
   mark_effect(w, l, SLOT_SCALAR); if (lu&1)!=0: mark_self_scalar(w, lhs)
- elif (is_fld && ((is_scalar_ty(sm, ei.ty) && !_scalar_metadata_receiver(w, lhs)) || non_own)) || (ex.kind==EK_DEREF && ei.ty<sm.tys.len && (sm.tys[ei.ty].kind in K_STR,K_BYTES,K_SLICE,K_PTR)):
+ elif (is_fld && ((is_scalar_ty(sm, ei.ty) && !scalar_metadata_receiver(w, lhs)) || non_own)) || (ex.kind==EK_DEREF && ei.ty<sm.tys.len && (sm.tys[ei.ty].kind in K_STR,K_BYTES,K_SLICE,K_PTR)):
   mark_effect(w, l, SLOT_SCALAR); if (lu&1)!=0: mark_self_scalar(w, lhs)
  else:
   mark_effect(w, l, SLOT_MUTATE)
   if (lu&1)!=0: mark_self_mut(w, lhs)
   if (lu&2)!=0: mark_param0_mut(w, lhs)
  if store_ty && ex.kind==EK_FIELD && ex.a<sm.einfo.len && sm.einfo[ex.a].rk==RK_LOCAL:
-  scfg_nested.bind_mask(w,sm.einfo[ex.a].r1,r)
+  scfg_nested.bind_mask(w,sm.einfo[ex.a].r1,r,false)
  if store_ty: add_store_edges(w, l, r, lhs, 0, rhs, 0, false)
 
 _if_masks(w *SumWalk, idx, ty uint) SumMask uses alloc:
  sm=w.sm; d=sm.ctx.ifs[idx]; m=_expr_masks(w, d.cond)
  if d.has_bind && idx<sm.if_var.len: scfg_nested.bind_mask(w, sm.if_var[idx], m)
- out=_stmts_scan(w, d.th_s, d.th_n, ty)
+ entry=w.closed; out=_stmts_scan(w, d.th_s, d.th_n, ty); common=w.closed
  for i..d.el_n:
-  j=d.el_s+i; el=sm.ctx.elifs[j]; em=_expr_masks(w, el.cond)
+  w.closed=entry; j=d.el_s+i; el=sm.ctx.elifs[j]; em=_expr_masks(w, el.cond)
   if el.has_bind && j<sm.elif_var.len: scfg_nested.bind_mask(w, sm.elif_var[j], em)
-  branch=_stmts_scan(w, el.b_s, el.b_n, ty); out=sum_join(w,out,branch)
- other=_stmts_scan(w, d.eb_s, d.eb_n, ty); sum_join(w,out,other)
+  branch=_stmts_scan(w, el.b_s, el.b_n, ty); out=sum_join(w,out,branch); common=common_closes(w,common)
+ w.closed=entry; other=_stmts_scan(w, d.eb_s, d.eb_n, ty); w.closed=common_closes(w,common)
+ sum_join(w,out,other)
 
 _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
  sm=w.sm; last=SumMask{}; w.depth++
  for i..n:
-  sid=sm.ctx.ids[s+i]; st=sm.ctx.stmts[sid]; k=st.kind
+  sid=sm.ctx.ids[s+i]; st=sm.ctx.stmts[sid]; k=st.kind; before=w.closed
   is_t=res_ty!=NO && res_ty!=T_VOID && i+1==n
   last=SumMask{}
   if k==SK_EXPR:
@@ -361,7 +342,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
    if ei0.rk==RK_LOCAL && is_scalar_ty(sm, ei0.ty): continue
    m=_expr_masks(w, st.a); mu=m.b | m.a; ex0=sm.ctx.exprs[st.a]
    w.cur.glob_mut|=global_root_bit(sm, st.a)
-   if (ex0.kind==EK_FIELD || ei0.rk==RK_SELF_FIELD) && is_scalar_ty(sm, ei0.ty) && !_scalar_metadata_receiver(w, st.a):
+   if (ex0.kind==EK_FIELD || ei0.rk==RK_SELF_FIELD) && is_scalar_ty(sm, ei0.ty) && !scalar_metadata_receiver(w, st.a):
     mark_effect(w, m, SLOT_SCALAR); if (mu&1)!=0: mark_self_scalar(w, st.a)
    else:
     mark_effect(w, m, SLOT_MUTATE)
@@ -393,6 +374,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
    m=_expr_masks(w, st.c); ui=sm.sinfo[sid]
    if ui.var_id!=NO:
     for j..ui.extra { lid=sm.tids[ui.var_id+j]; scfg_nested.bind_mask(w,lid,m) }
+  close_branch(w,st,before)
  w.depth--
  last
 
@@ -400,8 +382,8 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
 build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
  nf=sm.fns.len; nim=sm.imethods.len
  closed_entry=sm.main_fn<sm.fns.len && sm.fns[sm.main_fn].module==0
- sum=ScfgSum{slots=SlotTable{rows=vec.new<Vec<byte>>()} fns=vec.with_cap<ScfgFnSum>(nf) extern_sums=vec.with_cap<ScfgFnSum>(sm.externs.len) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() invoke_args=vec.new<Vec<ScfgInvokeArg>>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>() fnptr_stores=vec.new<ScfgStoreEdge>() open_world=sm.library_mode || !closed_entry}
- for _..nf: sum.invoke_args.push(vec.new<ScfgInvokeArg>())
+ sum=ScfgSum{slots=SlotTable{rows=vec.new<Vec<u16>>()} fns=vec.with_cap<ScfgFnSum>(nf) extern_sums=vec.with_cap<ScfgFnSum>(sm.externs.len) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() invoke_args=vec.new<Vec<ScfgInvokeArg>>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) intra_edges=vec.new<ScfgIntraEdge>() fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>() fnptr_stores=vec.new<ScfgStoreEdge>() open_world=sm.library_mode || !closed_entry}
+ for _..nf { sum.invoke_args.push(vec.new<ScfgInvokeArg>()); sum.close_paths.push(vec.new<ScfgClosePath>()) }
  for fid..nf:
   f=sm.fns[fid]
   is_ar=f.has_arena_trust || (f.recv!=NO && f.recv<sm.structs.len && ((sm.structs[f.recv].name=="Pool" && sm.structs[f.recv].module<sm.ctx.mods.len && sm.ctx.mods[sm.structs[f.recv].module].name=="pool") || (sm.structs[f.recv].name=="Arena" && safety_util.std_short_name(sm.ctx, sm.structs[f.recv].module)=="mem")))
@@ -465,6 +447,7 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
    scfg_drop_mut.effects(&w)
    tm=_stmts_scan(&w, f.body_s, f.body_n, f.ret)
    if is_close_fn(f): scfg_drop_mut.finish_close(&w,f)
+   finish_closes(&w)
    if w.has_calls: has_calls[fid]=1
    if f.ret!=T_VOID && (is_view_ty(sm, f.ret) || is_owns_ty(sm, f.ret)): _returned(&w, tm)
    // Allow Cell content changes through a shared receiver in const validation.
@@ -495,7 +478,7 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
   for i..sum.iface_sums.len: sum.iface_sums[i]=scfg_top_sum()
   for i..sum.fnptr_sums.len: sum.fnptr_sums[i]=scfg_top_sum()
   sum.stores.clear(); sum.iface_stores.clear(); sum.fnptr_stores.clear(); sum.intra_edges.clear()
-  sum.invoke_args.clear()
+  sum.invoke_args.clear(); sum.close_paths.clear()
   rebuild_store_index(&sum, nf)
  sum
 

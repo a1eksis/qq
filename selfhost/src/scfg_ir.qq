@@ -1,5 +1,5 @@
 /// Flat safety CFG records shared by the Selfhost lowering and solver prototypes.
-import sigs; import ast.*; import tys.*; import view_coerce; import safety_flags; import std/vec
+import sigs; import reserve; import ast.*; import tys.*; import view_coerce; import safety_flags; import std/vec
 
 SC_ASSIGN=1; SC_MOVE=2; SC_COPY=3; SC_BORROW=4; SC_SWAP=5; SC_CALL=6
 SC_CLOSE=7; SC_DROP=8; SC_UNINIT=9; SC_CHECK_SEND=10; SC_TRUST=11
@@ -74,6 +74,17 @@ struct Scfg:
  expr_seen Vec<byte>
  stmt_seen Vec<byte>
  failed bool
+
+/// Use numeric kinds so diagnostics carry only locations and value data.
+SC_DIAG_CLOSED=1; SC_DIAG_MOVED=2; SC_DIAG_VIEW_CLOSED=3; SC_DIAG_VIEW_MOVED=4
+SC_DIAG_VIEW_MUT=5; SC_DIAG_SELF_BORROW=6; SC_DIAG_SELF_ALIAS=7
+SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
+SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13; SC_DIAG_CELL_VIEW=14; SC_DIAG_TEMP_RECEIVER=15
+SC_DIAG_UNLOCKED_BORROW=37
+SC_DIAG_PLACE_MOVE=16; SC_DIAG_FIELD_MOVE=17; SC_DIAG_ERASED_INVOKE=18; SC_DIAG_ERASED_CLEANUP=19; SC_DIAG_CONST_PAYLOAD=20; SC_DIAG_ENUM_PAYLOAD=21; SC_DIAG_ITER_MOVE=22; SC_DIAG_BIND_INTERIOR=23; SC_DIAG_GLOBAL_MOVE=31; SC_DIAG_RESERVED_CALL=35; SC_DIAG_OWNED_CAPTURE=36
+SC_DIAG_CAPTURE_CLOSE=38; SC_DIAG_OWNED_CLOSE=39; SC_DIAG_CAPTURE_ELEMENT=40; SC_DIAG_CAPTURE_MOVE=41; SC_DIAG_BORROW_CLEANUP=42
+SC_DIAG_CONDITIONAL_CLOSE=43; SC_DIAG_CLEANUP_MUT=44
+struct ScfgDiag: kind byte, fn_id, place uint, primary, origin, invalidation ScfgSpan
 
 new() Scfg uses alloc:
  c=Scfg{inherited=vec.new<ScfgBinding>() ops=vec.new<ScfgOp>() blocks=vec.new<ScfgBlock>()
@@ -210,6 +221,32 @@ pkg is_move_ty(sm *Sema, ty uint) bool:
 
 pkg array_elem(sm *Sema,ty uint) uint:
  if ty<sm.tys.len && sm.tys[ty].kind in K_ARRAY,K_SLICE: sm.tys[ty].a else: NO
+
+// Only Vec and Buf have a checked storage pointer whose copies stay tied to the owner.
+// Their direct realloc replaces the backing without moving the receiver's pointer slot.
+pkg direct_reallocation(sm *Sema, cfg const *Scfg, dst const *ScfgPlace, rhs uint) bool:
+ if dst.projection_n!=1 || dst.root_kind!=SC_ROOT_PARAM || dst.root!=0 || dst.projection_s>=cfg.projections.len: return false
+ field=cfg.projections[dst.projection_s]
+ if field.kind!=SC_PROJ_FIELD || field.value!=0 || field.origin_expr>=sm.einfo.len: return false
+ owner=sm.einfo[field.origin_expr]
+ if owner.rk!=RK_SELF_FIELD || owner.r2!=0 || owner.r1>=sm.structs.len: return false
+ ex=sm.ctx.exprs[rhs]
+ if ex.kind!=EK_TRUST || ex.b!=1: return false
+ stmt=sm.ctx.stmts[sm.ctx.ids[ex.a]]
+ if stmt.kind!=SK_EXPR: return false
+ ex=sm.ctx.exprs[stmt.a]
+ if ex.kind==EK_CAST: ex=sm.ctx.exprs[ex.b]
+ if ex.kind!=EK_CALL || ex.ival!=2 || ex.a>=sm.einfo.len: return false
+ callee=sm.einfo[ex.a]
+ if callee.rk!=RK_BUILTIN || callee.r1!=BI_REALLOC: return false
+ src=sm.ctx.cargs[ex.d].val
+ if sm.ctx.exprs[src].kind==EK_CAST: src=sm.ctx.exprs[src].b
+ if src>=sm.einfo.len: return false
+ p=sm.einfo[src]
+ if p.rk!=RK_SELF_FIELD || p.r1!=owner.r1 || p.r2!=0 || sm.vec_buf_record(p.r1)==NO: return false
+ // Blocks, nested calls and unknown size computations retain the full alias check.
+ size=sm.ctx.cargs[ex.d+1].val; e=sm.ctx.exprs[size]
+ if e.kind==EK_BINARY: reserve.scalar_leaf(sm,e.b) && reserve.scalar_leaf(sm,e.c) else: reserve.scalar_leaf(sm,size)
 
 pkg callee_name(sm *Sema,eid uint) str:
  if eid>=sm.ctx.exprs.len: return ""

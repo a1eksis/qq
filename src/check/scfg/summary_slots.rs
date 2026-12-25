@@ -2,14 +2,15 @@
 use super::{Checked, FnSummary, Summary, Ty, TyId, is_const_read_only_param, unknown_extern_summary, unknown_iface_summary};
 use crate::check::{safety_arena::has_ext_mut_ptr, safety_util::is_escape_ty};
 
-pub(in crate::check::scfg) const BORROW: u8 = 1;
-pub(in crate::check::scfg) const ARENA: u8 = 2;
-pub(in crate::check::scfg) const MUTATE: u8 = 4;
-pub(in crate::check::scfg) const SCALAR: u8 = 8;
-pub(in crate::check::scfg) const CLOSE: u8 = 16;
-pub(in crate::check::scfg) const RESET: u8 = 32;
-pub(in crate::check::scfg) const GLOBAL: u8 = 64;
-pub(in crate::check::scfg) const INVOKE: u8 = 128;
+pub(in crate::check::scfg) const BORROW: u16 = 1;
+pub(in crate::check::scfg) const ARENA: u16 = 2;
+pub(in crate::check::scfg) const MUTATE: u16 = 4;
+pub(in crate::check::scfg) const SCALAR: u16 = 8;
+pub(in crate::check::scfg) const CLOSE: u16 = 16;
+pub(in crate::check::scfg) const RESET: u16 = 32;
+pub(in crate::check::scfg) const GLOBAL: u16 = 64;
+pub(in crate::check::scfg) const INVOKE: u16 = 128;
+pub(in crate::check::scfg) const MUST_CLOSE: u16 = 256;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SlotFacts {
@@ -25,11 +26,11 @@ pub(crate) struct SlotFacts {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::check::scfg) struct SlotTable {
-    rows: Vec<Vec<u8>>,
+    rows: Vec<Vec<u16>>,
     pub changes: usize,
 }
 
-pub(super) fn extern_flags(c: &Checked, ty: TyId, ret_view: bool) -> u8 {
+pub(super) fn extern_flags(c: &Checked, ty: TyId, ret_view: bool) -> u16 {
     let external = has_ext_mut_ptr(&c.types, &c.program.modules, ty, &mut Vec::new());
     let mut flags = if external && !is_const_read_only_param(c, ty) { MUTATE } else { 0 };
     if external || is_escape_ty(&c.types, ty, &mut Vec::new()) {
@@ -49,7 +50,7 @@ impl SlotTable {
         }
     }
 
-    pub fn record(&mut self, dest: &mut FnSummary, slot: u32, flags: u8) {
+    pub fn record(&mut self, dest: &mut FnSummary, slot: u32, flags: u16) {
         if flags == 0 { return; }
         debug_assert!(slot >= 63);
         if dest.wide == 0 {
@@ -69,7 +70,8 @@ impl SlotTable {
         if src.wide == 0 || src.wide == dst.wide { return; }
         let row = src.wide as usize - 1;
         for i in 0..self.rows[row].len() {
-            self.record(dst, i as u32 + 63, self.rows[row][i]);
+            // A union of possible targets cannot prove a definite close.
+            self.record(dst, i as u32 + 63, self.rows[row][i] & !MUST_CLOSE);
         }
     }
 }
@@ -98,6 +100,12 @@ impl Summary {
                 self.iface[iid][mid] = out;
             }
         }
+    }
+
+    pub(in crate::check::scfg) fn must_close(&self, fid: u32, slot: u32) -> bool {
+        let cs = &self.fns[fid as usize];
+        if slot < 63 { return cs.must_close & (1 << slot) != 0; }
+        cs.wide != 0 && self.slots.rows[cs.wide as usize - 1].get(slot as usize - 63).is_some_and(|f| f & MUST_CLOSE != 0)
     }
 
     #[inline]
@@ -130,7 +138,7 @@ pub(in crate::check::scfg) struct Sources(u32, u32);
 pub(in crate::check::scfg) const NONE: Sources = Sources(0, 0);
 
 #[derive(Default)]
-pub(in crate::check::scfg) struct Origins(Vec<(u32, u8)>);
+pub(in crate::check::scfg) struct Origins(Vec<(u32, u16)>);
 
 impl Origins {
     pub fn param(&mut self, slot: usize) -> Sources {
@@ -138,13 +146,13 @@ impl Origins {
         self.single(slot as u32, BORROW)
     }
 
-    pub fn single(&mut self, id: u32, flags: u8) -> Sources {
+    pub fn single(&mut self, id: u32, flags: u16) -> Sources {
         let start = self.0.len() as u32;
         self.0.push((id, flags));
         Sources(start, start + 1)
     }
 
-    pub fn get(&self, s: Sources) -> &[(u32, u8)] {
+    pub fn get(&self, s: Sources) -> &[(u32, u16)] {
         &self.0[s.0 as usize..s.1 as usize]
     }
 
@@ -168,6 +176,19 @@ impl Origins {
             self.0.push((slot, flags));
         }
         Sources(start, self.0.len() as u32)
+    }
+
+    pub fn intersect(&mut self, mut x: Sources, mut y: Sources) -> Sources {
+        if x == y { return x; }
+        let start = self.0.len() as u32;
+        while x.0 < x.1 && y.0 < y.1 {
+            let (a, af) = self.0[x.0 as usize];
+            let (b, bf) = self.0[y.0 as usize];
+            if a == b && af & bf != 0 { self.0.push((a, af & bf)); }
+            if a <= b { x.0 += 1; }
+            if b <= a { y.0 += 1; }
+        }
+        if start as usize == self.0.len() { NONE } else { Sources(start, self.0.len() as u32) }
     }
 
     pub fn arena(&mut self, s: Sources) -> Sources {

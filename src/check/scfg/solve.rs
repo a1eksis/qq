@@ -6,6 +6,8 @@ pub(super) mod drop_mut;
 mod captured_close;
 use captured_close::{DIAG_CAPTURE_CLOSE, DIAG_OWNED_CLOSE, DIAG_CAPTURE_ELEMENT, DIAG_CAPTURE_MOVE};
 mod helpers;
+mod return_globals;
+pub(super) use return_globals::ReturnGlobal;
 mod alias;
 mod call;
 mod split;
@@ -212,8 +214,8 @@ fn source_deps(deps: &[Dep], key: u64) -> impl Iterator<Item = &Dep> {
 }
 
 fn emit(out: &mut Vec<Diag>, d: Diag) {
-    // A consumption has a single source. Other reads can visit several parts of one expression.
-    let take = matches!(d.kind, DIAG_PLACE_MOVE | DIAG_FIELD_MOVE | DIAG_GLOBAL_MOVE | DIAG_CONST_PAYLOAD | DIAG_ENUM_PAYLOAD
+    // Distinct closed-owner reads and consumptions can share a source line.
+    let take = matches!(d.kind, DIAG_CLOSED | DIAG_DBL_CLOSE | DIAG_PLACE_MOVE | DIAG_FIELD_MOVE | DIAG_GLOBAL_MOVE | DIAG_CONST_PAYLOAD | DIAG_ENUM_PAYLOAD
         | DIAG_CAPTURE_CLOSE | DIAG_OWNED_CLOSE | DIAG_CAPTURE_ELEMENT | DIAG_CAPTURE_MOVE);
     if out.iter().any(|x| x.kind == d.kind && x.primary.file == d.primary.file
         && x.primary.line == d.primary.line && (!take || x.primary.col == d.primary.col)) { return; }
@@ -240,24 +242,11 @@ fn check_loans(cfg: &Scfg, st: &State, key: u64, span: ScfgSpan, out: &mut Vec<D
         if key != rk && !exact && d.place == rk && d.kind == 0 { continue; }
         if return_drop(cfg, st, *d) { continue; }
         let tk = d.target; let tr = root_only(tk);
-        if let Some(i) = d.lifetime().then(|| event(&st.closed, tk).or_else(|| (tr != tk).then(|| event(&st.closed, tr)).flatten())).flatten() {
-            let kind = if root_kind(tk) == SC_ROOT_TEMP { DIAG_ESCAPE } else { DIAG_VIEW_CLOSED };
-            emit(out, diag(kind, cfg, d.place, span, d.origin, st.closed[i].span)); return;
-        }
-        if let Some(i) = d.lifetime().then(|| event(&st.moved, tk).or_else(|| (tr != tk).then(|| event(&st.moved, tr)).flatten())).flatten() {
-            let moved = st.moved[i].span;
-            // A projection of the same rejected owner read is not a separate view.
-            let site = |s: ScfgSpan| (s.file, s.line, s.col);
-            let direct = st.current_op.checked_sub(2).and_then(|i| cfg.ops.get(i as usize..i as usize + 2))
-                .is_some_and(|ops| ops[0].kind == SC_COPY && ops[0].block == ops[1].block
-                    && ops[1].kind == SC_COPY && ops[0].dst == ops[1].src
-                    && place_key(cfg, ops[0].dst) == d.place
-                    && (place_key(cfg, ops[0].src) == tk || place_key(cfg, ops[0].place) == tk));
-            if direct && root_kind(d.place) == SC_ROOT_TEMP && site(d.origin) == site(span)
-                && out.last().is_some_and(|x| x.kind == DIAG_MOVED && x.place == tr
-                    && site(x.primary) == site(span) && x.invalidation == moved) { continue; }
-            emit(out, diag(DIAG_VIEW_MOVED, cfg, d.place, span, d.origin, moved));
-            return;
+        let invalidation = |xs: &[Event]| event(xs, tk).or_else(|| (tr != tk).then(|| event(xs, tr)).flatten()).map(|i| xs[i].span);
+        if d.lifetime() && let Some((closed, inv)) = invalidation(&st.closed).map(|s| (true, s)).or_else(|| invalidation(&st.moved).map(|s| (false, s))) {
+            if adjacent_anchor(cfg, st, key, *d) { continue; }
+            let kind = if !closed { DIAG_VIEW_MOVED } else if root_kind(tk) == SC_ROOT_TEMP { DIAG_ESCAPE } else { DIAG_VIEW_CLOSED };
+            emit(out, diag(kind, cfg, d.place, span, d.origin, inv)); return;
         }
         if d.generation != 0 { let inv = invalidation_span(cfg, st, *d, span); emit(out, drop_mut::view(cfg, *d, span, inv)); return; }
     }
@@ -431,6 +420,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                 emit(out, diag(DIAG_TEMP_RECEIVER, cfg, place_key(cfg, op.place), op.span, op.span, op.span));
             }
             transfer_call(c, cfg, st, facts, sum, op, emit_it, out);
+            if !sum.return_globals.is_empty() { return_globals::install(c, cfg, st, sum, op); }
         }
         SC_CLOSE => {
             let mask = drop_mut::explicit(c, cfg, st, sum, op);
@@ -438,6 +428,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
         }
         SC_DROP => {
             drop_mut::apply(c, cfg, st, sum, facts, op, emit_it.then_some(out));
+            if emit_it && st.trust == 0 { call::close_effects::cleanup(c, cfg, st, sum, op, out); }
             projection::drop_value(cfg, st, op, emit_it, out);
         }
         SC_UNINIT => {

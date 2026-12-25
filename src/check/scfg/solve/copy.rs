@@ -229,7 +229,11 @@ fn temporary(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp)
             let id = ExprId(op.origin_expr);
             let storage = alias::storage_pointer(c, id, *base, name);
             let method = matches!(c.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }));
-            if storage || method { st.copy_deps(dst, src); }
+            if storage && matches!(c.types.get(c.ty_of(*base)), Ty::Ptr { .. }) {
+                // A pointer to the descriptor stays valid when its backing changes. A pointer into it does not.
+                st.clear_deps(dst);
+                prop_slot(cfg, st, dst, op.src, op.span, 0, false, false);
+            } else if storage || method { st.copy_deps(dst, src); }
             else { field(c, cfg, st, facts, op, (dst, src), *base); }
             // An untracked allocation pointer remains tied to the owning receiver.
             let owner = facts.owns(c.ty_of(*base));

@@ -154,17 +154,20 @@ pub(super) fn local_address(deps: &[Dep], key: u64) -> Option<u64> {
         && root_only(d.target) != root_only(key) && edges.next().is_none()).then_some(d.target)
 }
 
-// An address such as &(*p).field refers to the selected field, even if p points at a local pointer slot.
+// &(*p).field addresses a slot. &*p.field borrows the pointee selected through that slot.
 pub(super) fn borrow_field(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, dst: u64) -> bool {
     let Some(p) = cfg.places.get(op.place as usize) else { return false };
-    if p.projection_len < 2 || cfg.projections[(p.projection_start + p.projection_len - 1) as usize].kind != SC_PROJ_FIELD { return false; }
-    let Some((keys, first, _)) = selection(c, cfg, &st.deps, op.place, false, false) else { return false };
+    if p.projection_len < 2 { return false; }
+    let last = cfg.projections[(p.projection_start + p.projection_len - 1) as usize].kind;
+    if !matches!(last, SC_PROJ_FIELD | SC_PROJ_DEREF) { return false; }
+    let address = last == SC_PROJ_FIELD;
+    let Some((keys, first, _)) = selection(c, cfg, &st.deps, op.place, !address, false) else { return false };
     let (loaded, targets) = keys.split_at(first);
-    if loaded.is_empty() || st.deps.iter().any(|d| !d.physical() && loaded.contains(&d.place)) { return false; }
+    if loaded.is_empty() || st.deps.iter().any(|d| (!d.physical() || d.generation != 0) && loaded.contains(&d.place)) { return false; }
     st.clear_deps(dst);
     for &target in targets {
         let _ = add_dep(st, Dep { place: dst, target, origin: op.span, kind: op.flags,
-            address: true, conditional: targets.len() > 1, ..Dep::default() });
+            address, conditional: targets.len() > 1, ..Dep::default() });
     }
     true
 }

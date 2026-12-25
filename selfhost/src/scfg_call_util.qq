@@ -90,10 +90,20 @@ pkg mutate_incoming_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, 
    if (fk & (1<<52))==0: st.invalidate_deps_on_except(fk, exc, op.span, arena)
 
 pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, cs ScfgFnSum, op ScfgOp, dst uint) bool uses alloc:
- if cs.ret_self_fmask==0 || (cs.ret_self_fmask & (1<<63))!=0: return false
  re=call_receiver_expr(sm, op)
  if re==NO || re>=sm.einfo.len: return false
  ty=sm.einfo[re].ty
+ // A rebound Vec or Buf still controls the lifetime of views of its backing.
+ if op.origin_expr<sm.einfo.len && ty<sm.tys.len:
+  view=sm.einfo[op.origin_expr].ty
+  if view<sm.tys.len && sm.is_slice_like(view) && sm.vec_buf_elem(ty)==sm.elem_ty(view):
+   fk=compose_field_key(place_key(cfg,op.place),0)
+   // Borrowed storage can outlive a local copy of its handle.
+   if !sm.is_ptr(ty) || !key_is_local_or_temp(fk):
+    for di..st.deps.len:
+     d=st.deps[di]
+     if d.place==fk && dep_physical(d) { _=st.add_dep(dst,fk,0,op.span,0); break }
+ if cs.ret_self_fmask==0 || (cs.ret_self_fmask & (1<<63))!=0: return false
  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: ty=sm.tys[ty].a
  if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
  si=sm.structs[sm.tys[ty].a]

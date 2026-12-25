@@ -1,12 +1,13 @@
 /// Sole-checker `--safety-cfg-cutover` driver and v1 JSON evidence report.
 import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_lower.*; import scfg_state.*; import scfg_solve.*; import scfg_sum.*
 import safety_flags; import safety_util; import drop_plan; import pool; import std/vec; import std/str
-import validate; import validate_facts; import validate_frame; import scfg_smoke
+import scfg_global; import validate; import validate_facts; import validate_frame; import scfg_smoke
 
 struct CutoverReport:
  legacy_safety_runs uint
  frontend_ok, complete, summaries_converged bool
  fns_eligible, fns_checked, fns_failed, fns_unconverged uint
+ globals_eligible, globals_checked, globals_failed, globals_unconverged uint
  findings_truncated bool
 
 frontend_failed(legacy_runs uint) CutoverReport:
@@ -26,6 +27,10 @@ format_json(rep const *CutoverReport, sb *Buf) uses alloc:
  sb.push(",\"fns_checked\":"); sb.push_u64(rep.fns_checked)
  sb.push(",\"fns_failed\":"); sb.push_u64(rep.fns_failed)
  sb.push(",\"fns_unconverged\":"); sb.push_u64(rep.fns_unconverged)
+ sb.push(",\"globals_eligible\":"); sb.push_u64(rep.globals_eligible)
+ sb.push(",\"globals_checked\":"); sb.push_u64(rep.globals_checked)
+ sb.push(",\"globals_failed\":"); sb.push_u64(rep.globals_failed)
+ sb.push(",\"globals_unconverged\":"); sb.push_u64(rep.globals_unconverged)
  sb.push(",\"findings_truncated\":"); sb.push(if rep.findings_truncated: "true" else: "false")
  sb.push_byte('}')
 
@@ -69,8 +74,8 @@ _to_loc(ctx const *Ctx, sp ScfgSpan) ?SourceLoc:
  if sp.line==0 || sp.file>=ctx.files.len: return none
  SourceLoc{file=sp.file line=sp.line col=sp.col}
 
-_promote_diag(sm *Sema, d ScfgDiag, f FnInfo, message str) uses alloc mem io:
- p=_to_loc(sm.ctx, d.primary) ?? SourceLoc{file=f.file line=f.line col=f.col}
+_promote_diag(sm *Sema, d ScfgDiag, fallback SourceLoc, message str) uses alloc mem io:
+ p=_to_loc(sm.ctx, d.primary) ?? fallback
  m=_to_loc(sm.ctx, d.invalidation)
  b=_to_loc(sm.ctx, d.origin)
  err_fix_at(sm.ctx, diag_code(d.kind), p.file, p.line, p.col, message, FX_NONE, 0, "", mutation=m, binding=b)
@@ -86,10 +91,31 @@ run(sm *Sema) CutoverReport uses alloc mem io:
   complete=false
   summaries_converged=sum.converged
  }
+ if !sum.converged:
+  err_code(sm.ctx, "E122", 0, 1, 1, "Safety CFG summaries did not converge")
+  return rep
  if sm.erased.sites.len!=0:
   use findings=vec.new<ScfgDiag>()
   erased_findings(sm,&sum,&findings,NO)
-  for d in findings: _promote_diag(sm,d,FnInfo{},diag_msg(d.kind))
+  for d in findings: _promote_diag(sm,d,SourceLoc{},diag_msg(d.kind))
+ // Global initializers can seed the captured inputs of a function body.
+ use sources=scfg_global.GlobalLines{}
+ for gi..sm.globals.len:
+  g=sm.globals[gi]
+  rep.globals_eligible++
+  use cfg=sources.lower_global(sm,gi)
+  if cfg.failed:
+   rep.globals_failed++
+   msg=pool.join3(&sm.ctx.sp, "Safety CFG lowering failed for global '", g.name, "'")
+   err_code(sm.ctx, "E122", g.file, g.line, g.col, msg)
+   continue
+  use sr=solve_with_inputs(sm,&cfg,&sum,&inputs)
+  rep.globals_checked++
+  if !sr.converged:
+   rep.globals_unconverged++
+   msg=pool.join3(&sm.ctx.sp, "Safety CFG solver did not converge for global '", g.name, "'")
+   err_code(sm.ctx, "E122", g.file, g.line, g.col, msg)
+  for d in sr.diags: _promote_diag(sm,d,SourceLoc{g.file g.line g.col},scfg_smoke.owner_message(sm,&cfg,d))
  for fid..sm.fns.len:
   f=sm.fns[fid]
   if f.body_n==0 || f.erased_helper || drop_plan.is_helper(sm, fid): continue
@@ -107,9 +133,11 @@ run(sm *Sema) CutoverReport uses alloc mem io:
    rep.fns_unconverged++
    msg=pool.join3(&sm.ctx.sp, "Safety CFG solver did not converge for '", safety_util.fn_disp(sm, f), "'")
    err_code(sm.ctx, "E122", f.file, f.line, f.col, msg)
-  for i..sr.diags.len: _promote_diag(sm, sr.diags[i], f, scfg_smoke.owner_message(sm,&cfg,sr.diags[i]))
+  for i..sr.diags.len: _promote_diag(sm, sr.diags[i], SourceLoc{f.file f.line f.col}, scfg_smoke.owner_message(sm,&cfg,sr.diags[i]))
   sr.close(); cfg.close()
- rep.complete=rep.legacy_safety_runs==0 && rep.fns_eligible==rep.fns_checked && rep.fns_failed==0 && rep.fns_unconverged==0 && !rep.findings_truncated
+ rep.complete=rep.legacy_safety_runs==0 && !rep.findings_truncated
+ rep.complete=rep.complete && rep.fns_eligible==rep.fns_checked && rep.fns_failed==0 && rep.fns_unconverged==0
+ rep.complete=rep.complete && rep.globals_eligible==rep.globals_checked && rep.globals_failed==0 && rep.globals_unconverged==0
  rep
 
 run_emit(sm *Sema, as_json bool, sb *Buf) uses alloc mem io:

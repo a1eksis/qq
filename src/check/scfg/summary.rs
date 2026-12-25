@@ -23,18 +23,15 @@ pub(super) fn erased_findings<'a>(c: &'a Checked, sm: &'a SourceMap, sum: &'a Su
     })
 }
 
-#[path = "summary_slots.rs"]
-mod slots;
+#[path = "summary_slots.rs"] mod slots;
 pub(super) use slots::*;
 
-#[path = "summary_open_world.rs"]
-mod open_world;
-use open_world::{boxed_iface_target, is_arena_receiver, top, widen_summaries};
+#[path = "summary_open_world.rs"] mod open_world;
+use open_world::*;
 #[path = "summary_invocation.rs"] mod invocation;
 pub(super) use invocation::{InvokeArg, call_invoke_args, shared_lock_callback_returns_arg, shared_lock_scoped_call};
 #[cfg(test)]
-#[path = "summary_indirect_tests.rs"]
-mod indirect_tests;
+#[path = "summary_indirect_tests.rs"] mod indirect_tests;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FnSummary {
@@ -54,21 +51,18 @@ pub(crate) struct FnSummary {
     pub scalar_self_fmask: u64,
     pub ret_self_fmask: u64,
     pub ret_self_anchor: u64,
+    pub cleanup_reads: u64, pub must_close: u64,
     pub wide: u32,
     pub is_arena: bool,
-    pub ret_all: bool,
-    pub glob_all: bool,
+    pub ret_all: bool, pub glob_all: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoreEdge {
     pub fid: u32,
-    pub dst_slot: u32,
-    pub src_slot: u32,
-    pub dst_path: u32,
-    pub src_path: u32,
-    pub borrow_src: bool,
-    pub arena_src: bool,
+    pub dst_slot: u32, pub src_slot: u32,
+    pub dst_path: u32, pub src_path: u32,
+    pub borrow_src: bool, pub arena_src: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,10 +73,14 @@ pub(crate) struct IntraEdge {
     pub kind: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ClosePath { pub slot: u32, pub path: u32, pub callback: u32, pub arg: u32 }
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub(super) slots: SlotTable,
     externs: Vec<FnSummary>,
+    pub(super) return_globals: Vec<Vec<super::solve::ReturnGlobal>>,
     pub converged: bool,
     open_world: bool,
     pub fns: Vec<FnSummary>,
@@ -90,6 +88,7 @@ pub(crate) struct Summary {
     pub iface_has: Vec<Vec<bool>>,
     pub iface_stores: Vec<Vec<Vec<StoreEdge>>>,
     pub invoke_args: Vec<Vec<InvokeArg>>,
+    pub(super) close_paths: Vec<Vec<ClosePath>>,
     pub stores: Vec<StoreEdge>,
     pub intra_edges: Vec<IntraEdge>,
     // Calls propagate the sorted store prefix completed in the previous round.
@@ -116,6 +115,7 @@ fn merge(dst: &mut FnSummary, src: FnSummary) -> bool {
     dst.scalar_self_fmask |= src.scalar_self_fmask;
     dst.ret_self_fmask |= src.ret_self_fmask;
     dst.ret_self_anchor |= src.ret_self_anchor;
+    dst.cleanup_reads |= src.cleanup_reads; dst.must_close |= src.must_close;
     dst.ret_all |= src.ret_all;
     dst.glob_all |= src.glob_all;
     *dst != old
@@ -230,6 +230,9 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
         return match resolved_call(c, eid) {
             Some(ExprRes::Builtin(Builtin::DropVal(Some(fid)))) => sum.fns.get(fid.0 as usize).copied().unwrap_or_default(),
             Some(ExprRes::Builtin(Builtin::Store | Builtin::MemZero | Builtin::MemCopy)) => FnSummary { mut_p: 2, ..FnSummary::default() },
+            // Loading a view-free value copies its contents, not the address of its slot.
+            Some(ExprRes::Builtin(Builtin::Load)) if c.expr_ty.get(&crate::ast::ExprId(eid)).is_some_and(|&ty|
+                ty != c.types.error && !crate::check::safety_util::is_escape_ty(&c.types, ty, &mut Vec::new())) => FnSummary::default(),
             Some(ExprRes::Builtin(Builtin::Load | Builtin::Cast(_))) => FnSummary { ret_b: 2, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc | RuntimeFn::SysRandom | RuntimeFn::Sha256Block))) => FnSummary { mut_p: 2, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd | RuntimeFn::PreadFd | RuntimeFn::Stat))) => FnSummary { mut_p: 4, ..FnSummary::default() },
@@ -248,61 +251,6 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
         return sum.fns.get(fid.0 as usize).copied().unwrap_or_else(top);
     }
     sum.iface.get(iid).and_then(|row| row.get(mid)).copied().unwrap_or_else(top)
-}
-
-fn is_const_read_only_param(c: &Checked, ty: TyId) -> bool {
-    let (Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner }) = *c.types.get(ty) else { return false };
-    let external_mut = |t| super::super::safety_arena::has_ext_mut_ptr(&c.types, &c.program.modules, t, &mut Vec::new());
-    // Keep embedded Cells and external mutable handles conservative.
-    !external_mut(ty) && !external_mut(inner)
-}
-
-fn clear_const_mut_params(c: &Checked, params: &[TyId], out: &mut FnSummary) {
-    for (i, &ty) in params.iter().take(62).enumerate() {
-        if is_const_read_only_param(c, ty) { out.mut_p &= !(1 << (i + 1)); }
-    }
-    if params.len() >= 63 && params[62..].iter().all(|&ty| is_const_read_only_param(c, ty)) {
-        out.mut_p &= !(1 << 63);
-    }
-}
-
-fn unknown_fnptr_summary(c: &Checked, params: &[TyId]) -> FnSummary {
-    let overflow = params.len() >= 63;
-    let mut out = FnSummary { glob_mut: 0, ret_all: overflow, glob_all: overflow, ..top() };
-    clear_const_mut_params(c, params, &mut out);
-    out
-}
-
-fn unknown_iface_summary(c: &Checked, iid: usize, mid: usize) -> FnSummary {
-    let method = c.types.ifaces.get(iid).and_then(|i| i.methods.get(mid));
-    let effect = method.map_or(Effects::STATE.0, |m| m.effects.0);
-    let gp = if effect & (Effects::MEM.0 | Effects::STATE.0) != 0 { u64::MAX } else { 0 };
-    let params: Vec<TyId> = method.map_or_else(Vec::new, |m| m.params.iter().map(|p| p.1).collect());
-    let ret_b = method.is_none_or(|m| super::super::safety_util::is_escape_ty(&c.types, m.ret, &mut Vec::new()));
-    let overflow = params.len() >= 63;
-    let mut out = FnSummary {
-        ret_b: if ret_b { u64::MAX } else { 0 }, mut_p: u64::MAX, invoke_p: u64::MAX, glob_p: gp, glob_mut: gp,
-        ret_all: overflow, glob_all: overflow && gp != 0, ..FnSummary::default()
-    };
-    clear_const_mut_params(c, &params, &mut out);
-    out
-}
-
-fn unknown_extern_summary(c: &Checked, xid: crate::types::ExternId) -> FnSummary {
-    let Some(ex) = c.externs.get(xid.0 as usize) else { return top() };
-    let mut out = FnSummary { glob_mut: u64::MAX, ..FnSummary::default() };
-    let ret_view = super::super::safety_util::is_escape_ty(&c.types, ex.ret, &mut Vec::new());
-    for (i, &(_, ty)) in ex.params.iter().enumerate() {
-        let bit = super::ir::slot_bit(i + 1);
-        let flags = extern_flags(c, ty, ret_view);
-        if matches!(c.types.get(ty), Ty::FnPtr { .. } | Ty::Closure { .. }) {
-            out.invoke_p |= bit;
-        }
-        if flags & MUTATE != 0 { out.mut_p |= bit; }
-        if flags & BORROW != 0 { out.ret_b |= bit; }
-        if flags & GLOBAL != 0 { out.glob_p |= bit; }
-    }
-    out
 }
 
 fn interface_impls(c: &Checked) -> Vec<(usize, Vec<FnId>)> {
@@ -423,7 +371,7 @@ pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap, facts: &super::Facts
 
 fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Facts, budget: usize) -> Summary {
     let mut sum = Summary {
-        slots: SlotTable::default(), externs: Vec::new(), converged: false,
+        slots: SlotTable::default(), externs: Vec::new(), return_globals: Vec::new(), converged: false,
         open_world: c.library_mode || !c.fns.iter().any(|f| f.module == 0 && !f.is_test && f.recv.is_none() && f.recv_enum.is_none() && f.name == "main"),
         fns: c.fns.iter().map(|f| {
             let is_arena = is_arena_receiver(c, f);
@@ -437,7 +385,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         iface: c.types.ifaces.iter().map(|i| vec![FnSummary::default(); i.methods.len()]).collect(),
         iface_has: c.types.ifaces.iter().map(|i| vec![false; i.methods.len()]).collect(),
         iface_stores: c.types.ifaces.iter().map(|i| vec![Vec::new(); i.methods.len()]).collect(), invoke_args: vec![Vec::new(); c.fns.len()],
-        stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0,
+        stores: Vec::new(), intra_edges: Vec::new(), indexed_stores: 0, close_paths: vec![Vec::new(); c.fns.len()],
         fnptr: vec![FnSummary::default(); c.types.tys.len()],
         fnptr_stores: vec![Vec::new(); c.types.tys.len()],
     };
@@ -474,7 +422,8 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
             if CACHE_LEAVES && round != 0 && helper.is_none() && !has_calls[fid.0 as usize] { continue; }
             let sig = &c.fns[fid.0 as usize];
             let old_len = (sum.stores.len(), sum.intra_edges.len());
-            let old_invoke_len = sum.invoke_args[fid.0 as usize].len();
+            let rows = |s: &Summary| s.invoke_args[fid.0 as usize].len() + s.close_paths[fid.0 as usize].len() + s.returned_global_count(fid.0);
+            let old_rows = rows(&sum);
             let mut ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
                 else {
                     let (ast, calls) = super::summary_ast::scan_ast(c, &mut sum, facts, sig, body);
@@ -487,7 +436,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
             }
             sum.fns[fid.0 as usize].wide = ast.wide;
             changed |= merge(&mut sum.fns[fid.0 as usize], ast) || (sum.stores.len(), sum.intra_edges.len()) != old_len
-                || sum.invoke_args[fid.0 as usize].len() != old_invoke_len;
+                || rows(&sum) != old_rows;
         }
         sum.stores.sort_by_key(|e| e.fid);
         sum.indexed_stores = sum.stores.len();
@@ -495,6 +444,6 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
         if !changed && sum.slots.changes == changes { sum.converged = true; break; }
     }
     sum.intra_edges.sort_by_key(|e| e.fid);
-    if !sum.converged { widen_summaries(&mut sum); }
+    if !sum.converged { widen_summaries(&mut sum); sum.close_paths.clear(); }
     sum
 }

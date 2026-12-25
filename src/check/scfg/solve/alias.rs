@@ -381,6 +381,7 @@ pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst:
             for d2 in st.deps.iter().filter(|d2| d2.place == d.target && d2.physical()) { lhs.push(d2.target); }
         }
     }
+    if lhs.len() == 1 && write::direct_reallocation(c, cfg, p, rhs) { return false; }
     let mut muts = Vec::new();
     nested_mutations(c, cfg, st, sum, rhs, &mut muts, 0);
     lhs.iter().any(|a| muts.iter().any(|b| overlap(*a, *b)))

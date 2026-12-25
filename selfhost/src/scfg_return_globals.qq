@@ -1,0 +1,64 @@
+/// A walk copies source ranges. Only globals reaching a return enter the summary.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_slots.*; import scfg_sum_path.*; import std/vec
+
+_append(w *SumWalk, g ScfgReturnGlobal) uses alloc:
+ w.origins.push(SlotSource{slot=w.globals.len})
+ w.globals.push(g)
+
+pkg source(w *SumWalk, gid, ty uint) SumMask uses alloc:
+ if !is_view_ty(w.sm,w.sm.fns[w.fid].ret): return SumMask{}
+ start=w.origins.len
+ _append(w,ScfgReturnGlobal{target=((SC_ROOT_GLOBAL as uint)<<56)|gid =ty})
+ SumMask{globals=SlotRange{=start end=w.origins.len}}
+
+_pointee(sm *Sema, ty uint) uint: if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: sm.tys[ty].a else: ty
+
+// A local record may carry the address without being the addressed record.
+pkg field(w *SumWalk, sources SlotRange, base, idx, ty uint) SlotRange uses alloc:
+ start=w.origins.len
+ for i in sources.start..sources.end:
+  g=w.globals[w.origins[i].slot]
+  // Extending an imprecise path again can prevent convergence.
+  if (g.target & (1<<52))==0 && _pointee(w.sm,g.ty)==_pointee(w.sm,base) { g.target=compose_field_key(g.target,idx); g.ty=ty }
+  _append(w,g)
+ SlotRange{=start end=w.origins.len}
+
+pkg returned_fields(w *SumWalk, sources SlotRange, base, mask uint) SlotRange uses alloc:
+ if mask==0 || (mask & (1<<63))!=0: return sources
+ sm=w.sm; root=_pointee(sm,base)
+ if root>=sm.tys.len || sm.tys[root].kind!=K_STRUCT: return sources
+ record=sm.structs[sm.tys[root].a]; start=w.origins.len
+ while mask!=0:
+  idx=ctz(mask); mask&=mask-1
+  if idx>=record.f_n: return sources
+  _=field(w,sources,base,idx,sm.sfields[record.f_s+idx].ty)
+ SlotRange{=start end=w.origins.len}
+
+pkg inherit(w *SumWalk, fid uint, out *SumMask) uses alloc:
+ if w.sum.return_globals[fid].len==0 || !is_view_ty(w.sm,w.sm.fns[w.fid].ret): return
+ start=w.origins.len
+ for i..w.sum.return_globals[fid].len:
+  g=w.sum.return_globals[fid][i]
+  _append(w,g)
+ sources=SlotRange{=start end=w.origins.len}
+ out.globals=join_sources(&w.origins,out.globals,sources)
+
+pkg record(w *SumWalk, sources SlotRange) uses alloc:
+ while w.sum.return_globals.len<=w.fid: w.sum.return_globals.push(vec.new<ScfgReturnGlobal>())
+ row=&w.sum.return_globals[w.fid]; n=row.len
+ for i in sources.start..sources.end:
+  g=w.globals[w.origins[i].slot]; found=false
+  for old in *row { if old==g { found=true; break } }
+  if !found: row.push(g)
+ if n!=row.len: w.changed=true
+
+// Install result loans after the getter's own global writes.
+pkg install(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp) uses alloc:
+ if op.dst==NO || op.subkind>=3 || op.origin_expr>=sm.einfo.len: return
+ fid=resolved_callee_fid(sm,op.origin_expr)
+ if fid>=sum.return_globals.len || sum.return_globals[fid].len==0 || !is_view_ty(sm,sm.einfo[op.origin_expr].ty): return
+ place=place_key(cfg,op.dst)
+ for g in sum.return_globals[fid]:
+  if g.target==key_root_only(g.target) && is_scalar_ty(sm,g.ty): st.mark_addressed(g.target)
+  _=st.add_dep(place,g.target,0,op.span,0)

@@ -85,21 +85,19 @@ pkg check_loans(cfg const *Scfg, st const *ScfgState, k uint, sp ScfgSpan, out *
   tk=d.target; trk=key_root_only(tk)
   if dep_lifetime(d):
    tci=st.find_closed(tk); if tci==NO && trk!=tk: tci=st.find_closed(trk)
-   if tci!=NO:
-    dkind=if key_root_kind(tk)==SC_ROOT_TEMP: SC_DIAG_ESCAPE as byte else: SC_DIAG_VIEW_CLOSED as byte
-    emit_diag(out, dkind, cfg.fn_id, d.place, sp, d.origin, st.closed[tci].span); return
-   tmi=st.find_moved(tk); if tmi==NO && trk!=tk: tmi=st.find_moved(trk)
-   if tmi!=NO:
-    moved=st.moved[tmi].span
-    // A projection of the same rejected owner read is not a separate view.
-    direct=false
-    if st.current_op>=2 && st.current_op<=cfg.ops.len:
-     a=cfg.ops[st.current_op-2]; b=cfg.ops[st.current_op-1]
-     direct=a.kind==SC_COPY && a.block==b.block && b.kind==SC_COPY && a.dst==b.src && place_key(cfg,a.dst)==d.place && (place_key(cfg,a.src)==tk || place_key(cfg,a.place)==tk)
-    if direct && key_root_kind(d.place)==SC_ROOT_TEMP && same_site(d.origin,sp) && out.len>0:
-     prev=out[out.len-1]
-     if prev.kind==SC_DIAG_MOVED && prev.place==trk && same_site(prev.primary,sp) && same_site(prev.invalidation,moved): continue
-    emit_diag(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, moved); return
+   tmi=NO
+   if tci==NO:
+    tmi=st.find_moved(tk); if tmi==NO && trk!=tk: tmi=st.find_moved(trk)
+   if tci!=NO || tmi!=NO:
+    // The previous copy in this block already checked this exact place, including a projected field.
+    if key_root_kind(k)==SC_ROOT_TEMP && key_root_kind(tk)!=SC_ROOT_TEMP && d==ScfgDep{place=k target=tk origin=d.origin} && st.current_op>=2 && st.current_op<=cfg.ops.len:
+     prev=cfg.ops[st.current_op-2]; op=cfg.ops[st.current_op-1]
+     if prev.block==op.block && prev.dst==op.src && prev.kind==SC_COPY && prev.subkind==0 && prev.place!=NO && prev.span==d.origin && place_key(cfg,prev.dst)==k && place_key(cfg,prev.place)==tk: continue
+    if tci!=NO:
+     dkind=if key_root_kind(tk)==SC_ROOT_TEMP: SC_DIAG_ESCAPE as byte else: SC_DIAG_VIEW_CLOSED as byte
+     emit_diag(out, dkind, cfg.fn_id, d.place, sp, d.origin, st.closed[tci].span)
+    else: emit_diag(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, st.moved[tmi].span)
+    return
   if d.gen!=0:
    inv_sp=_invalidation_span(cfg, st, d, sp)
    scfg_drop_mut.view(cfg,d,sp,inv_sp,out); return
@@ -332,7 +330,11 @@ pkg copy_temp_deps(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dk, sk, 
   storage=storage_pointer(sm,oex.s,oex.a,oei.rk,oei.r2)
   method=oei.rk in RK_METHOD,RK_IFACE_CALL,RK_NONE
   if storage || method:
-   st.copy_deps(dk, sk)
+   if storage && oex.a<sm.einfo.len && sm.einfo[oex.a].ty<sm.tys.len && sm.is_ptr(sm.einfo[oex.a].ty):
+    // A pointer to the descriptor stays valid when its backing changes. A pointer into it does not.
+    st.clear_deps_of(dk)
+    prop_slot_to_dst(cfg,st,dk,op.src,op.span,0)
+   else: st.copy_deps(dk, sk)
    owner=_is_owning_expr(sm,oex.a)
    if (storage && oei.rk==RK_FIELD) || (owner && !has_any_place_dep(st,dk)):
     _anchor_owner(sm,cfg,st,oex.a,dk,sk,op.span)

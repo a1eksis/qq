@@ -1,7 +1,7 @@
 /// Forward monotone worklist dataflow solver for the 12-op Safety CFG IR.
-import scfg_capture; import scfg_drop_mut; import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_close_effects; import scfg_capture; import scfg_drop_mut; import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_table; import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*; import scfg_proj.*; import scfg_call.*
-import safety_flags; import safety_util; import scfg_temp_receiver; import std/vec
+import scfg_return_globals; import safety_flags; import safety_util; import scfg_temp_receiver; import std/vec
 import owned; import owned_safety; import erased; import scfg_assign
 
 // Keep the pointer slot and the scalar pointee live for const optional bindings.
@@ -254,11 +254,13 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, oi ui
    if emit && st.trust_depth==0 && scfg_temp_receiver.unplanned(sm,sum,op):
     emit_diag(out, SC_DIAG_TEMP_RECEIVER as byte, cfg.fn_id, place_key(cfg,op.place), op.span, op.span, op.span)
    transfer_call(sm, cfg, st, sum, op, emit, out)
+   if sum.return_globals.len!=0: scfg_return_globals.install(sm,cfg,st,sum,op)
   SC_CLOSE:
    mask=scfg_drop_mut.explicit(sm,cfg,st,sum,op)
-   transfer_close(sm,cfg,st,mask,op,emit,out)
+   scfg_close_effects.transfer_close(sm,cfg,st,mask,op,emit,out)
   SC_DROP:
    scfg_drop_mut.apply(sm,cfg,st,sum,op,emit,out)
+   if emit && st.trust_depth==0: scfg_close_effects.cleanup(sm,cfg,st,sum,op,out)
    if op.place!=NO:
     k=if op.subkind==2: place_key(cfg, op.place) else: root_key(cfg, op.place)
     if k!=NO && (op.subkind==2 || (op.subkind==0 && key_root_kind(k)!=SC_ROOT_TEMP)):

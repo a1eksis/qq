@@ -10,7 +10,7 @@ pkg is_byte_buf_copy(sm *Sema, eid uint) bool:
  if eid==NO || eid>=sm.einfo.len: return false
  sm.vec_buf_elem(sm.einfo[eid].ty)==T_U8
 pkg emit_diag(out *Vec<ScfgDiag>, kind byte, fn_id, place uint, primary, origin, inval ScfgSpan) uses alloc:
- take=kind in SC_DIAG_PLACE_MOVE,SC_DIAG_FIELD_MOVE,SC_DIAG_GLOBAL_MOVE,SC_DIAG_CONST_PAYLOAD,SC_DIAG_ENUM_PAYLOAD,SC_DIAG_CAPTURE_CLOSE,SC_DIAG_OWNED_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE
+ take=kind in SC_DIAG_CLOSED,SC_DIAG_DBL_CLOSE,SC_DIAG_PLACE_MOVE,SC_DIAG_FIELD_MOVE,SC_DIAG_GLOBAL_MOVE,SC_DIAG_CONST_PAYLOAD,SC_DIAG_ENUM_PAYLOAD,SC_DIAG_CAPTURE_CLOSE,SC_DIAG_OWNED_CLOSE,SC_DIAG_CAPTURE_ELEMENT,SC_DIAG_CAPTURE_MOVE
  for i..out.len:
   d=out[i]
   if d.kind==kind && d.primary.file==primary.file && d.primary.line==primary.line && (!take || d.primary.col==primary.col): return
@@ -63,7 +63,7 @@ expr_place_key(sm *Sema, fn_id, eid uint) uint:
     base=local_root_key(sm,fn_id,ei.r1)
    elif rk==RK_SELF: base=((SC_ROOT_PARAM as uint)<<56)
    elif rk==RK_SELF_FIELD { base=((SC_ROOT_PARAM as uint)<<56); if fn_len<16 { flds[fn_len]=ei.r2; fn_len++ } }
-   elif rk==RK_WITH_FIELD { base=((SC_ROOT_LOCAL as uint)<<56) | (ei.r1 & 0x00ffffff); if fn_len<16 { flds[fn_len]=ei.r2; fn_len++ } }
+   elif rk==RK_WITH_FIELD { base=local_root_key(sm,fn_id,ei.r1); if fn_len<16 { flds[fn_len]=ei.r2; fn_len++ } }
    if base==NO: return NO
    tag=0; ov=0; i=fn_len
    while i>0:
@@ -474,7 +474,7 @@ check_lhs_rhs_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum con
   if (d.place==lpk || d.place==lrk) && dep_physical(d):
    lkeys.push(d.target)
    for dj..st.deps.len { d2=st.deps[dj]; if d2.place==d.target && dep_physical(d2): lkeys.push(d2.target) }
- if lkeys.len==0: return false
+ if lkeys.len==0 || (lkeys.len==1 && direct_reallocation(sm,cfg,&p,rhs_eid)): return false
  use rmuts=vec.new<uint>()
  collect_nested_muts(sm, cfg, st, sum, rhs_eid, 0, &rmuts)
  for i..lkeys.len { for j..rmuts.len { if keys_overlap(lkeys[i], rmuts[j]): return true } }

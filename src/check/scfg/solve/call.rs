@@ -5,6 +5,7 @@ mod captured_owner;
 use receiver::{receiver_keys, slot_keys};
 mod reserved;
 mod loans;
+pub(super) mod close_effects;
 mod store;
 mod parameter;
 #[cfg(test)]
@@ -447,6 +448,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             }
         }
     }
+    close_effects::apply(c, cfg, st, sum, op, emit_it, out);
     if (cs.mut_p | cs.scalar_mut | cs.close_p) & !1 != 0 {
         for (i, arg) in args.enumerate().take(op.target as usize) {
             let pi = arg.param.unwrap_or(i);

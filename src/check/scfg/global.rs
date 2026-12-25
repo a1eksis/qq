@@ -27,7 +27,7 @@ pub(super) fn lower_global(c: &Checked, sm: &SourceMap, facts: &Facts, gi: usize
     if let Some(id) = g.init {
         let mut value = w.expr_value(id);
         if !w.closed() {
-            let moved = facts.owns(g.ty);
+            let moved = facts.moves(g.ty);
             let coerced = w.view_target(id, g.ty);
             if coerced {
                 let dst = w.temp();

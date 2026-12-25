@@ -106,6 +106,13 @@ class GateError(ValueError):
     pass
 
 
+def _counter(marker, key):
+    value = marker.get(key)
+    if type(value) is not int or value < 0:
+        raise GateError(f"invalid cutover counter {key}")
+    return value
+
+
 def check_report(data, returncode, require_solver_work=False):
     """Reject missing mode evidence, legacy execution and incomplete solver work.
 
@@ -123,21 +130,24 @@ def check_report(data, returncode, require_solver_work=False):
         raise GateError("unsupported cutover report version")
     if marker.get("checker") != "scfg":
         raise GateError("unexpected cutover checker")
-    counters = ("legacy_safety_runs", "fns_eligible", "fns_checked", "fns_failed", "fns_unconverged")
-    for key in counters:
-        if type(marker.get(key)) is not int or marker[key] < 0:
-            raise GateError(f"invalid cutover counter {key}")
     for key in ("frontend_ok", "complete", "summaries_converged", "findings_truncated"):
         if type(marker.get(key)) is not bool:
             raise GateError(f"invalid cutover flag {key}")
-    if marker["legacy_safety_runs"]:
+    if _counter(marker, "legacy_safety_runs"):
         raise GateError("legacy safety checker executed")
     if not marker["summaries_converged"]:
         raise GateError("SCFG summaries did not converge")
     if not marker["complete"] or marker["findings_truncated"]:
         raise GateError("cutover analysis is incomplete or findings were truncated")
-    if marker["fns_failed"] or marker["fns_unconverged"]:
-        raise GateError("SCFG lowering or solver failed")
+    for group in ("fns", "globals"):
+        eligible, checked, failed, unconverged = (
+            _counter(marker, f"{group}_{field}") for field in ("eligible", "checked", "failed", "unconverged"))
+        if failed or unconverged:
+            raise GateError(f"SCFG lowering or solver failed for {group}")
+        if checked != eligible:
+            raise GateError(f"SCFG coverage mismatch for {group}")
+        if not marker["frontend_ok"] and checked:
+            raise GateError("frontend rejection reports solver work")
     diagnostics = []
     for key, level in (("errors", "error"), ("warnings", "warning")):
         rows = data.get(key, [])
@@ -159,15 +169,11 @@ def check_report(data, returncode, require_solver_work=False):
     if data["ok"] == bool(errors):
         raise GateError("check success disagrees with error diagnostics")
     if marker["frontend_ok"]:
-        if marker["fns_eligible"] != marker["fns_checked"]:
-            raise GateError("SCFG skipped eligible functions")
-        if require_solver_work and marker["fns_checked"] == 0:
-            raise GateError("body-bearing source has no SCFG solver work")
+        if require_solver_work and not (marker["fns_checked"] or marker["globals_checked"]):
+            raise GateError("source has no SCFG solver work")
     else:
         if not errors or any(row["code"] in SCFG_CODES and (row["code"], row["msg"]) not in FRONTEND_DIAGNOSTICS for row in errors):
             raise GateError("frontend rejection lacks an independent frontend diagnostic")
-        if marker["fns_eligible"] or marker["fns_checked"]:
-            raise GateError("frontend rejection reports solver work")
     return diagnostics
 
 
@@ -309,6 +315,9 @@ def run_entry(entry, binaries, root, folder, timeout):
                 signatures[label] = signature(rows, fixture_dir)
                 item["diagnostics"] = dict(Counter(row["code"] for row in rows))
                 item["fns_checked"] = marker["fns_checked"]
+                item["globals_checked"] = marker["globals_checked"]
+                if require_solver_work and marker["frontend_ok"] and not marker["fns_checked"]:
+                    raise GateError("body-bearing source has no checked functions")
                 local, outside = [], Counter()
                 for row in rows:
                     if fixture_paths and (directory / row["file"]).resolve() not in fixture_paths:
@@ -373,13 +382,13 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="scfg_cutover_", dir=root / "target") as temporary:
             folder = Path(temporary)
             probe = folder / "probe.qq"
-            probe.write_text("f(): _=0\n", encoding="utf-8")
+            probe.write_text("mut G=1\nf() uses state: _=G\n", encoding="utf-8")
             probe_case = Case("probe", "probe", "check", "pass", "")
             for label, binary in binaries.items():
                 rows, marker, status = invoke(binary, probe_case, probe, folder, root, (), args.timeout)
                 check_expectation(probe_case, rows, status)
-                if not marker["frontend_ok"] or marker["fns_checked"] < 1:
-                    raise GateError(f"{label} capability probe did not check its function")
+                if not marker["frontend_ok"] or not marker["fns_checked"] or not marker["globals_checked"]:
+                    raise GateError(f"{label} capability probe must check both the function and global")
             results = []
             with ThreadPoolExecutor(max_workers=args.jobs) as executor:
                 pending = {executor.submit(run_entry, entry, binaries, root, folder, args.timeout): entry

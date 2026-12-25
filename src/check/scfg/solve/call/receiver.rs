@@ -94,9 +94,21 @@ pub(super) fn mutate_incoming_fields(c: &Checked, cfg: &Scfg, st: &mut State, op
 }
 
 pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, summary: super::super::super::summary::FnSummary, op: ScfgOp, dst: u64) -> bool {
-    if summary.ret_self_fmask == 0 || summary.ret_self_fmask & (1 << 63) != 0 { return false; }
     let Some(expression) = receiver(c, op) else { return false; };
-    let ty = match *c.types.get(c.ty_of(expression)) { Ty::Ptr { inner, .. } => inner, _ => c.ty_of(expression) };
+    let recv = c.ty_of(expression);
+    // A rebound Vec or Buf still controls the lifetime of views of its backing.
+    if let Some(view) = expr_ty(c, op.origin_expr)
+        && c.types.is_slice_like(view)
+        && let Some((_, pointer, elem)) = c.vec_buf_elem(recv)
+        && c.types.elem_ty(view) == Some(elem) {
+        let field = compose_field(place_key(cfg, op.place), 0);
+        // Borrowed storage can outlive a local copy of its handle.
+        if !(pointer && local_temp(field)) && st.deps.iter().any(|d| d.place == field && d.physical()) {
+            let _ = add_dep(st, Dep { place: dst, target: field, origin: op.span, ..Dep::default() });
+        }
+    }
+    if summary.ret_self_fmask == 0 || summary.ret_self_fmask & (1 << 63) != 0 { return false; }
+    let ty = match *c.types.get(recv) { Ty::Ptr { inner, .. } => inner, _ => recv };
     let Ty::Struct(sid) = c.types.get(ty) else { return false; };
     let fields = &c.types.structs[sid.0 as usize].fields;
     if facts.owns(ty) {

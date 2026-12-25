@@ -1,0 +1,63 @@
+/// Definite closes must occur on every branch and before every exit.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*; import scfg_sum_path.*; import scfg_slots.*
+
+pkg common_closes(w *SumWalk, prior Closed) Closed uses alloc:
+ Closed{low=prior.low & w.closed.low high=intersect_sources(&w.origins,prior.high,w.closed.high)}
+
+_closes_at_exit(w *SumWalk) Closed uses alloc:
+ if w.had_exit: common_closes(w,w.exits) else: w.closed
+
+pkg finish_closes(w *SumWalk) uses alloc:
+ closed=_closes_at_exit(w)
+ w.cur.must_close|=closed.low
+ for i in closed.high.start..closed.high.end:
+  w.sum.slots.record(&w.cur.wide,w.origins[i].slot,SLOT_MUST_CLOSE)
+
+pkg close_branch(w *SumWalk, st Stmt, before Closed) uses alloc:
+ if (st.kind in SK_RETURN,SK_FAIL) || (st.kind==SK_GUARD && (st.b in GK_RETURN,GK_FAIL)):
+  w.exits=_closes_at_exit(w); w.had_exit=true
+ elif st.kind in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER,SK_MATCH: w.closed=before
+
+_add(w *SumWalk, edge ScfgClosePath) uses alloc:
+ for old in w.sum.close_paths[w.fid] { if old==edge: return }
+ w.sum.close_paths[w.fid].push(edge)
+ w.changed=true
+
+pkg forward_closes(w *SumWalk, fid, input, eid uint, m SumMask) uses alloc:
+ if w.sum.close_paths[fid].len==0 || (m.b|m.a)==0: return
+ for i..w.sum.close_paths[fid].len:
+  e=w.sum.close_paths[fid][i]
+  if e.slot!=input || e.callback!=0 || e.path==0: continue
+  slots=slot_iter(m.b,m.a,m.high)
+  while src=slots.next(&w.origins):
+   slot=src.slot
+   if (src.flags&SLOT_ARENA)!=0 || slot==0 || slot>w.sm.fns[w.fid].par_n: continue
+   path=compose_path(store_path(w,eid,slot),e.path)
+   if path!=NO: _add(w,ScfgClosePath{=slot path arg=e.arg})
+
+pkg cleanup_field(w *SumWalk, field uint):
+ if is_close_fn(w.sm.fns[w.fid]): w.cur.cleanup_reads|=1<<(if field<63: field else: 63)
+
+// Resolve projected closes at the caller, including the selected callback.
+pkg close_path(w *SumWalk, eid uint, source, invoked SumMask, arg uint, definite bool) uses alloc:
+ sm=w.sm
+ if eid>=sm.einfo.len: return
+ ty=sm.einfo[eid].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return
+ callback=0
+ if invoked.b!=0 && invoked.b<(1<<63) && (invoked.b & (invoked.b-1))==0:
+  callback=ctz(invoked.b)
+ slots=slot_iter(source.b,source.a,source.high)
+ while src=slots.next(&w.origins):
+  slot=src.slot; f=sm.fns[w.fid]
+  if slot==0 || slot>f.par_n || (src.flags & SLOT_ARENA)!=0: continue
+  path=store_path(w,eid,slot)
+  if path==0 && definite:
+   if slot<63: w.closed.low|=1<<slot
+   else:
+    one=param_source(&w.origins,slot)
+    w.closed.high=join_sources(&w.origins,w.closed.high,one)
+  if path==NO:
+   if sm.ctx.exprs[eid].kind!=EK_IDENT || sm.fparams[f.par_s+slot-1].ty!=ty: continue
+   path=0
+  _add(w,ScfgClosePath{=slot path callback arg})

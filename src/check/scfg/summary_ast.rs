@@ -6,9 +6,11 @@ use crate::check::{Builtin, Checked, ExprRes, FnSig};
 use crate::types::{Ty, TyId};
 
 mod call;
+mod close;
 mod fields;
 mod nested;
 mod parameter;
+mod return_globals;
 pub(super) mod store;
 #[cfg(test)]
 mod tests;
@@ -21,12 +23,12 @@ pub(super) fn cell_write(c: &Checked, sig: &FnSig) -> Option<(bool, TyId)> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Mask(u64, u64, u64, u64, u64, Sources, Sources);
-const EMPTY: Mask = Mask(0, 0, 0, 0, 0, NONE, NONE);
-const SELF: Mask = Mask(1, 0, 1 << 63, 1 << 63, 0, NONE, NONE);
+struct Mask(u64, u64, u64, u64, u64, Sources, Sources, Sources);
+const EMPTY: Mask = Mask(0, 0, 0, 0, 0, NONE, NONE, NONE);
+const SELF: Mask = Mask(1, 0, 1 << 63, 1 << 63, 0, NONE, NONE, NONE);
 
 fn join(a: Mask, b: Mask, origins: &mut Origins) -> Mask {
-    Mask(a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3 | b.3, a.4 | b.4, origins.join(a.5, b.5), origins.join(a.6, b.6))
+    Mask(a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3 | b.3, a.4 | b.4, origins.join(a.5, b.5), origins.join(a.6, b.6), origins.join(a.7, b.7))
 }
 
 struct Walk<'a> {
@@ -36,18 +38,20 @@ struct Walk<'a> {
     sig: &'a FnSig,
     fid: u32,
     origins: Origins,
+    globals: Vec<super::solve::ReturnGlobal>,
     locals: Vec<(String, Mask, bool)>,
     cur: FnSummary,
     has_calls: bool,
     depth: usize,
+    close: close::Flow,
 }
 
 impl Walk<'_> {
     fn param_mask(&mut self, slot: usize) -> Mask {
-        Mask(super::ir::slot_bit(slot), 0, 0, 0, if slot == 1 { 1 << 63 } else { 0 }, self.origins.param(slot), NONE)
+        Mask(super::ir::slot_bit(slot), 0, 0, 0, if slot == 1 { 1 << 63 } else { 0 }, self.origins.param(slot), NONE, NONE)
     }
 
-    fn mark(&mut self, m: Mask, flags: u8) {
+    fn mark(&mut self, m: Mask, flags: u16) {
         let bits = m.0 | m.1;
         if flags & MUTATE != 0 { self.cur.mut_p |= bits; }
         if flags & SCALAR != 0 { self.cur.scalar_mut |= bits; }
@@ -61,17 +65,17 @@ impl Walk<'_> {
     }
 
     fn arena_mask(&mut self, m: Mask) -> Mask {
-        Mask(0, m.0 | m.1, 0, 0, 0, self.origins.arena(m.5), NONE)
+        Mask(0, m.0 | m.1, 0, 0, 0, self.origins.arena(m.5), NONE, m.7)
     }
 
     fn named(&self, name: &str) -> Mask {
         self.locals.iter().rev().find(|(n, _, _)| n == name).map_or(EMPTY, |(_, m, _)| *m)
     }
 
-    fn bind(&mut self, name: String, value: Mask) {
+    fn bind(&mut self, name: String, value: Mask, whole: bool) {
         if let Some((_, old, _)) = self.locals.iter_mut().rev().find(|(n, _, _)| *n == name) {
-            // A straight-line rebind replaces the previous closure. Branches keep both choices.
-            if self.depth == 1 { old.6 = NONE; }
+            // Straight-line rebindings replace earlier choices. Field writes preserve sibling loans.
+            if self.depth == 1 { old.6 = NONE; if whole { old.7 = NONE; } }
             *old = join(*old, value, &mut self.origins);
         } else {
             self.locals.push((name, value, false));
@@ -84,9 +88,9 @@ impl Walk<'_> {
             Some(ExprRes::Capture(i, _)) => self.param_mask(self.sig.params.len() + i + 1),
             Some(ExprRes::SelfField(_, i)) => self.field_mask(SELF, *i),
             Some(ExprRes::WithField(name, ..)) => self.named(name),
+            Some(ExprRes::Global(g)) => self.global_mask(g.0, self.c.ty_of(id)),
             Some(ExprRes::Local(_)) if self.receiver_ident(id) => SELF,
             Some(ExprRes::Local(name)) => self.named(name),
-            Some(ExprRes::Capture(..)) => Mask(2, 0, 0, 0, 0, NONE),
             _ => EMPTY,
         }
     }
@@ -131,26 +135,45 @@ impl Walk<'_> {
 
     fn if_masks(&mut self, parts: IfParts<'_>, result: Option<TyId>) -> Mask {
         let m = self.expr(parts.cond);
+        let entry = self.close.current;
         let mut out = self.scoped(parts.then_body, result, parts.cond_bind.clone(), m);
+        let mut common = self.close.current;
         for (bind, condition, body) in parts.elifs {
+            self.close.current = entry;
             let m = self.expr(*condition);
             out = join(out, self.scoped(body, result, bind.clone(), m), &mut self.origins);
+            common = common.intersect(self.close.current, &mut self.origins);
         }
-        join(out, self.stmts(parts.else_body, result), &mut self.origins)
+        self.close.current = entry;
+        let other = self.stmts(parts.else_body, result);
+        self.close.current = common.intersect(self.close.current, &mut self.origins);
+        join(out, other, &mut self.origins)
     }
 
     fn expr(&mut self, id: ExprId) -> Mask {
         let c = self.c;
         let e = c.program.arena.get_expr(id).0;
+        if self.sig.recv.is_some() && self.sig.name == "close" {
+            let field = match c.expr_res.get(&id) {
+                Some(ExprRes::SelfField(_, i)) => Some(*i),
+                Some(ExprRes::FieldAccess(_, i)) if matches!(e, Expr::Field { base, .. } if self.receiver_ident(*base)) => Some(*i),
+                _ => None,
+            };
+            if let Some(i) = field { self.cur.cleanup_reads |= 1 << i.min(63); }
+        }
         match *e {
             Expr::Ident(_) => self.ident(id),
             Expr::Lambda { .. } if matches!(c.expr_res.get(&id), Some(ExprRes::Closure { .. })) => self.closure_mask(id),
             Expr::Field { base, .. } => {
                 let value = self.expr(base);
                 let mut value = match self.c.expr_res.get(&id) {
+                    Some(ExprRes::Global(g)) => self.global_mask(g.0, c.ty_of(id)),
                     Some(ExprRes::FieldAccess(_, i) | ExprRes::SelfField(_, i)) => self.field_mask(value, *i),
                     _ => value,
                 };
+                if value.7 != NONE && let Some(ExprRes::FieldAccess(_, field)) = c.expr_res.get(&id) {
+                    value.7 = self.global_field(value.7, c.ty_of(base), *field, c.ty_of(id));
+                }
                 if value.0 & 2 != 0 && let Some(fields) = self.param0_fields(id) {
                     let ty = self.c.ty_of(id);
                     if !self.facts.escape(ty) || self.c.vec_buf_elem(ty)
@@ -235,24 +258,6 @@ impl Walk<'_> {
                 }
                 EMPTY
             }
-            Expr::Lambda { .. } => {
-                let mut m = EMPTY;
-                if let Some(ExprRes::Closure { thunk, captures }) = self.c.expr_res.get(&id) {
-                    self.has_calls = true;
-                    let mut cap_m = EMPTY;
-                    for (cn, oci, is_s) in captures {
-                        let cm = if *is_s { SELF } else if oci.is_some() { Mask(2, 0, 0, 0, 0, NONE) } else { self.named(cn) };
-                        cap_m = join(cap_m, cm, &mut self.origins);
-                    }
-                    let ts = self.sum.fns[thunk.0 as usize];
-                    if ts.glob_p & 2 != 0 { self.mark(cap_m, GLOBAL); }
-                    if (cap_m.0 | cap_m.1) & !3 != 0 && captures.iter().any(|(_, oci, is_s)| oci.is_some() || *is_s) && ts.mut_p & 2 != 0 {
-                        self.add_edges(Mask(2, 0, 0, 0, 0, NONE), cap_m);
-                    }
-                    m = cap_m;
-                }
-                m
-            }
             _ => EMPTY,
         }
     }
@@ -268,6 +273,7 @@ impl Walk<'_> {
     }
 
     fn returned(&mut self, m: Mask) {
+        if m.7 != NONE { self.record_globals(m.7); }
         if m.5 != NONE {
             for &(slot, flags) in self.origins.get(m.5) { self.sum.slots.record(&mut self.cur, slot, flags); }
         }
@@ -290,6 +296,7 @@ impl Walk<'_> {
         for (i, sid) in body.iter().copied().enumerate() {
             let st = c.program.arena.get_stmt(sid).0;
             let is_tail = result.is_some() && i + 1 == body.len();
+            let before = self.close.current;
             last = match *st {
                 Stmt::Expr(e) => {
                     let m = if is_tail { self.payload(e, result) } else { self.expr(e) };
@@ -380,11 +387,16 @@ impl Walk<'_> {
                 Stmt::Unpack { ref names, value, shadow } => {
                     let m = self.expr(value);
                     for n in names {
-                        if shadow { self.locals.push((n.clone(), m, false)); } else { self.bind(n.clone(), m); }
+                        if shadow { self.locals.push((n.clone(), m, false)); } else { self.bind(n.clone(), m, true); }
                     }
                     EMPTY
                 }
             };
+            match st {
+                Stmt::Return(_) | Stmt::Fail(_) | Stmt::Guard { action: GuardAction::Return(_) | GuardAction::Fail(_), .. } => self.close.exit(&mut self.origins),
+                Stmt::While { .. } | Stmt::ForIter { .. } | Stmt::ForRange { .. } | Stmt::Match { .. } => self.close.current = before,
+                _ => {}
+            }
         }
         self.depth -= 1;
         self.locals.truncate(scope);
@@ -405,10 +417,12 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         sig,
         fid: sig.id.0,
         origins: Origins::default(),
+        globals: Vec::new(),
         locals: Vec::new(),
         cur,
         has_calls: false,
         depth: 0,
+        close: close::Flow::default(),
     };
     for (i, (name, _, _)) in sig.params.iter().enumerate() {
         let mask = w.param_mask(i + 1);
@@ -419,6 +433,7 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         w.cur.glob_mut |= mask;
     }
     let m = w.stmts(body, Some(sig.ret));
+    w.finish_closes();
     if facts.escape(sig.ret) || facts.owns(sig.ret) {
         w.returned(m);
     }

@@ -131,6 +131,7 @@ impl Walk<'_> {
                 if recv.0 & 1 != 0 && cs.close_borrow != 0 { self.cur.close_borrow |= recv.2; }
             }
             self.mark(m, CLOSE | MUTATE);
+            if let Some(base) = recv_expr { self.close_path(base, recv, EMPTY, 0, true); }
             return EMPTY;
         }
         let builtin = resolved_call(self.c, id.0);
@@ -177,6 +178,7 @@ impl Walk<'_> {
         }
         if cs.close_p & 1 != 0 {
             if recv_param { self.mark(recv, CLOSE); }
+            if let Some(base) = recv_expr { self.close_path(base, recv, EMPTY, 0, cs.must_close & 1 != 0); }
             self.mark(recv, MUTATE);
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
@@ -192,6 +194,9 @@ impl Walk<'_> {
         let mut out = self.nested(invoked.6);
         if cs.ret_b & 1 != 0 {
             let mut returned = recv;
+            if recv.7 != NONE && let Some(base) = recv_expr {
+                returned.7 = self.returned_fields(recv.7, c.ty_of(base), cs.ret_self_fmask);
+            }
             if recv.2 & (1 << 63) != 0 && cs.ret_self_fmask != 0 {
                 returned.2 = cs.ret_self_fmask;
                 returned.3 = cs.ret_self_anchor;
@@ -204,6 +209,8 @@ impl Walk<'_> {
             out = join(out, returned, &mut self.origins);
         }
         if cs.ret_a & 1 != 0 { out = join(out, self.arena_mask(recv), &mut self.origins); }
+        let close_fid = direct_call_id(c, id.0);
+        if let Some(fid) = close_fid { self.inherit_globals(fid, &mut out); }
         let edges = call_store_edges(self.c, self.sum, id.0).to_vec();
         let track_actuals = !edges.is_empty() || !inherited_invokes.is_empty();
         let mut actuals = Vec::with_capacity(if track_actuals { actual_args(self.c, id.0).len() } else { 0 });
@@ -233,14 +240,18 @@ impl Walk<'_> {
             if effect.close_p {
                 self.close_borrow(m, a.expr);
                 if self.direct_param(a.expr) { self.mark(m, CLOSE); }
+                let definite = close_fid.is_some_and(|fid| self.sum.must_close(fid, slot as u32));
+                self.close_path(a.expr, m, invoked, slot as u32, definite);
                 self.mark(m, MUTATE);
                 self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(a.expr); }
                 if (m.0 | m.1) & 2 != 0 { self.mark_param0_mut(a.expr); }
             }
+            if let Some(fid) = close_fid { self.forward_closes(fid, slot as u32, a.expr, m); }
             if effect.glob_p { self.mark(m, GLOBAL); }
             if effect.ret_b {
                 let mut returned = m;
+                if pi == 0 && m.7 != NONE { returned.7 = self.returned_fields(m.7, c.ty_of(a.expr), cs.ret_p0_fmask); }
                 if pi == 0 && self.param0_ident(a.expr) && cs.ret_p0_fmask != 0 { returned.4 = cs.ret_p0_fmask; }
                 out = join(out, returned, &mut self.origins);
             }

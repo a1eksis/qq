@@ -121,6 +121,18 @@ pub(super) fn single_deref(cfg: &Scfg, pid: u32) -> bool {
     cfg.places.get(pid as usize).is_some_and(|p| p.projection_len == 1 && cfg.projections.get(p.projection_start as usize).is_some_and(|q| q.kind == SC_PROJ_DEREF))
 }
 
+// The previous copy in this block already checked this exact place, including a projected field.
+pub(super) fn adjacent_anchor(cfg: &Scfg, st: &State, key: u64, d: Dep) -> bool {
+    if root_kind(key) != SC_ROOT_TEMP || root_kind(d.target) == SC_ROOT_TEMP
+        || d != (Dep { place: key, target: d.target, origin: d.origin, ..Dep::default() }) {
+        return false;
+    }
+    let end = st.current_op as usize;
+    let Some([copy, user]) = cfg.ops.get(end.saturating_sub(2)..end) else { return false };
+    copy.block == user.block && copy.dst == user.src && copy.kind == SC_COPY && copy.subkind == 0
+        && copy.place != SC_NO && copy.span == d.origin && place_key(cfg, copy.dst) == key && place_key(cfg, copy.place) == d.target
+}
+
 // A by-value Vec or Buf parameter owns its allocation until it is moved or dropped.
 pub(super) fn parameter_backing(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
     if d.generation != 0 || !d.physical() || root_kind(d.target) != SC_ROOT_PARAM || d.target != root_only(d.target) { return false; }

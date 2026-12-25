@@ -21,7 +21,8 @@ def report(*, ok=True, frontend_ok=True, **counts):
     marker = dict(version=1, checker="scfg", legacy_safety_runs=0, frontend_ok=frontend_ok,
                   complete=True, summaries_converged=True, fns_eligible=2 if frontend_ok else 0,
                   fns_checked=2 if frontend_ok else 0, fns_failed=0,
-                  fns_unconverged=0, findings_truncated=False)
+                  fns_unconverged=0, globals_eligible=0, globals_checked=0,
+                  globals_failed=0, globals_unconverged=0, findings_truncated=False)
     marker.update(counts)
     return dict(ok=ok, safety_cfg_cutover=marker)
 
@@ -38,9 +39,13 @@ class CutoverEvidenceTests(unittest.TestCase):
                        dict(complete=False), dict(findings_truncated=True),
                        dict(summaries_converged=False), dict(summaries_converged=1),
                        dict(fns_failed=1), dict(fns_unconverged=1),
-                       dict(fns_eligible=3), dict(fns_checked=-1), dict(frontend_ok=1)):
+                       dict(fns_eligible=3), dict(fns_checked=-1), dict(frontend_ok=1),
+                       dict(globals_eligible=1), dict(globals_checked=1),
+                       dict(globals_failed=1), dict(globals_unconverged=1),
+                       dict(globals_failed=False), dict(globals_eligible=-1, globals_checked=-1)):
             variants.append(report(**update))
-        for key in ("fns_unconverged", "summaries_converged"):
+        for key in ("fns_unconverged", "summaries_converged", "globals_eligible",
+                    "globals_checked", "globals_failed", "globals_unconverged"):
             missing = report()
             del missing["safety_cfg_cutover"][key]
             variants.append(missing)
@@ -51,6 +56,10 @@ class CutoverEvidenceTests(unittest.TestCase):
     def test_accepts_declaration_only_and_instrumented_typed_reports(self):
         self.assertEqual(gate.check_report(report(), 0), [])
         self.assertEqual(gate.check_report(report(fns_eligible=0, fns_checked=0), 0), [])
+
+    def test_global_initializers_count_as_solver_work(self):
+        data = report(fns_eligible=0, fns_checked=0, globals_eligible=1, globals_checked=1)
+        self.assertEqual(gate.check_report(data, 0, require_solver_work=True), [])
 
     def test_body_bearing_sources_require_solver_work(self):
         self.assertTrue(gate.has_function_body("f(x uint) uint: x\n"))
@@ -80,9 +89,12 @@ class CutoverEvidenceTests(unittest.TestCase):
             data["errors"] = [diagnostic(code)]
             with self.subTest(code=code), self.assertRaises(gate.GateError):
                 gate.check_report(data, 1)
-        for data in (report(ok=False, frontend_ok=False),
-                     report(ok=False, frontend_ok=False, fns_checked=1)):
-            with self.assertRaises(gate.GateError):
+        with self.assertRaises(gate.GateError):
+            gate.check_report(report(ok=False, frontend_ok=False), 1)
+        for group in ("fns", "globals"):
+            data = report(ok=False, frontend_ok=False, **{f"{group}_eligible": 1, f"{group}_checked": 1})
+            data["errors"] = [diagnostic()]
+            with self.subTest(group=group), self.assertRaises(gate.GateError):
                 gate.check_report(data, 1)
 
     def test_only_erased_retention_e122_is_frontend_only(self):
@@ -281,7 +293,7 @@ class FixtureExpectationTests(unittest.TestCase):
                 gate.invoke(Path("qqc"), Case("probe", "probe", "check", "pass", ""),
                             Path("main.qq"), Path("."), Path("."), (), 1)
 
-    def test_capability_probe_rejects_forged_zero_work_report(self):
+    def test_capability_probe_requires_function_and_global_work(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fake = root / "compiler"
@@ -291,15 +303,17 @@ class FixtureExpectationTests(unittest.TestCase):
             other.write_text("", encoding="utf-8")
             other.chmod(0o700)
             entry = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", ""))
-            no_work = report(fns_eligible=0, fns_checked=0)["safety_cfg_cutover"]
-            with patch.object(gate, "entries", return_value=[entry]), \
-                    patch.object(gate, "invoke", return_value=([], no_work, 0)), \
-                    patch("sys.stdout", new_callable=io.StringIO) as output:
-                code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root)])
-            data = json.loads(output.getvalue())
-        self.assertEqual(code, 1)
-        self.assertFalse(data["static_gate_passed"])
-        self.assertIn("capability probe", data["error"])
+            for fns, globals_ in ((0, 1), (1, 0)):
+                partial = report(fns_eligible=fns, fns_checked=fns, globals_eligible=globals_,
+                                 globals_checked=globals_)["safety_cfg_cutover"]
+                with self.subTest(fns=fns), patch.object(gate, "entries", return_value=[entry]), \
+                        patch.object(gate, "invoke", return_value=([], partial, 0)), \
+                        patch("sys.stdout", new_callable=io.StringIO) as output:
+                    code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root)])
+                    data = json.loads(output.getvalue())
+                    self.assertEqual(code, 1)
+                    self.assertFalse(data["static_gate_passed"])
+                    self.assertIn("capability probe", data["error"])
 
     def test_partial_selection_never_claims_readiness(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -312,8 +326,9 @@ class FixtureExpectationTests(unittest.TestCase):
             other.chmod(0o700)
             selected = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", "f(): _=0\n"))
             omitted = gate.Entry("matrix", Case("other", "temporal", "check", "pass", "f(): _=0\n"))
+            marker = report(globals_eligible=1, globals_checked=1)["safety_cfg_cutover"]
             with patch.object(gate, "entries", return_value=[selected, omitted]), \
-                    patch.object(gate, "invoke", return_value=([], report()["safety_cfg_cutover"], 0)), \
+                    patch.object(gate, "invoke", return_value=([], marker, 0)), \
                     patch("sys.stdout", new_callable=io.StringIO) as output:
                 code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root),
                                   "-k", "capture"])
@@ -321,6 +336,7 @@ class FixtureExpectationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(data["ok"])
         self.assertFalse(data["complete"])
+        self.assertEqual(data["results"][0]["compilers"]["stage0"]["globals_checked"], 1)
         self.assertFalse(data["static_gate_passed"])
         self.assertFalse(data["cutover_ready"])
 
@@ -335,7 +351,7 @@ class FixtureExpectationTests(unittest.TestCase):
 
             def invoke(*_args):
                 binaries[0].write_text("replaced", encoding="utf-8")
-                return [], report()["safety_cfg_cutover"], 0
+                return [], report(globals_eligible=1, globals_checked=1)["safety_cfg_cutover"], 0
 
             with patch.object(gate, "entries", return_value=[entry]), \
                     patch.object(gate, "invoke", side_effect=invoke), \

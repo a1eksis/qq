@@ -50,6 +50,32 @@ main() uint uses state:
     ):
         yield replace(nested, name=f"global_{name}", code=global_case + " " + body + "\n", expected=expected), sites
 
+    # A field brought into scope by a parameter shares the qualified receiver's root.
+    scoped = """import std/vec
+struct R: names,others vec.Vec<str>, seen uint
+R.put(s str): seen=s.len
+f(use v *R,w *R,s str) uses alloc:
+"""
+    for name, body, expected, sites in (
+        ("alias", "names.push(s)\n v.put(names[0])", "err:E132", ((6, 2), (6, 2), (6, 2))),
+        ("other", "names.push(s)\n w.put(names[0])", "pass", None),
+        ("stale", "z=v.names[..]\n names.push(s)\n _=z.len", "err:E130", ((7, 4), (5, 4), (6, 2))),
+        ("sibling", "z=v.names[..]\n others.push(s)\n _=z.len", "pass", None),
+    ):
+        yield replace(nested, name=f"scoped_{name}", code=scoped + " " + body + "\n", expected=expected), sites
+    # Beyond the compact field tag, a second push must not invalidate its own receiver.
+    padding = ",".join(f"p{i}" for i in range(31))
+    wide = f"""import std/vec
+struct B: name str
+struct R: {padding} uint, items vec.Vec<B>, seen uint
+R.line(n uint): seen=n
+f(use v *R,s,t str) uses alloc:
+ items.push(B{{s}})
+ items.push(B{{t}})
+ v.line(seen)
+"""
+    yield replace(nested, name="scoped_wide", code=wide, expected="pass"), None
+
     loop = fixtures["w65_clos_mut_iter_inval_e130_err"]
     yield loop, ((6, 2), (6, 2), (7, 3))
     yield variant(loop, "iter_deref", [

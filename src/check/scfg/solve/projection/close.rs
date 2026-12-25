@@ -112,7 +112,13 @@ pub(super) fn run(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, mask: 
             let ci = event(&st.closed, tk).or_else(|| (trk != tk).then(|| event(&st.closed, trk)).flatten());
             let previous = ci.map(|i| st.closed[i].span).or_else(|| storage::closed_target(st, tk));
             if let Some(previous) = previous && previous != op.span {
-                emit(out, diag(DIAG_DBL_CLOSE, cfg, trk, op.span, ScfgSpan::default(), previous));
+                // The direct receiver load belongs to this close, including its diagnostic.
+                let site = |s: ScfgSpan| (s.file, s.line, s.col);
+                let row = diag(DIAG_DBL_CLOSE, cfg, trk, op.span, ScfgSpan::default(), previous);
+                if tk == trk && projections.is_empty() && let Some(d) = out.last_mut()
+                    && d.kind == DIAG_CLOSED && d.place == tk && site(d.primary) == site(op.span) && d.invalidation == previous {
+                    *d = row;
+                } else { emit(out, row); }
             }
             else if let Some(i) = event(&st.moved, tk).or_else(|| (trk != tk).then(|| event(&st.moved, trk)).flatten()) {
                 emit(out, diag(DIAG_CLOSE_MOVED, cfg, trk, op.span, ScfgSpan::default(), st.moved[i].span));

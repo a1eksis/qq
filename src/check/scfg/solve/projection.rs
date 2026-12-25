@@ -159,7 +159,11 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
             cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize]
                 .iter().all(|p| p.kind == SC_PROJ_FIELD)
         });
-    let borrowed_field = matches!(expression, Some(Expr::Slice { base, .. }) if pointer_field(c, *base));
+    // Slice the evaluated backing pointer, including the owner dependency of a Vec or Buf.
+    let borrowed_field = matches!(expression, Some(Expr::Slice { base, .. }) if pointer_field(c, *base)
+        || matches!(c.program.arena.get_expr(*base).0, Expr::Field { base: owner, name }
+            if matches!(c.expr_res.get(base), Some(ExprRes::FieldAccess(..)))
+                && alias::storage_pointer(c, *base, *owner, name)));
     if let Some(Expr::AddrOf(inner)) = expression
         && indexed_address(c, cfg, st, op, *inner, dk) { }
     else if (!direct_address || pointer_projection) && matches!(expression, Some(Expr::AddrOf(_)))

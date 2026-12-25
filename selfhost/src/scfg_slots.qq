@@ -2,32 +2,36 @@
 import std/vec
 
 SLOT_BORROW=1; SLOT_ARENA=2; SLOT_MUTATE=4; SLOT_SCALAR=8
-SLOT_CLOSE=16; SLOT_RESET=32; SLOT_GLOBAL=64; SLOT_INVOKE=128
+SLOT_CLOSE=16; SLOT_RESET=32; SLOT_GLOBAL=64; SLOT_INVOKE=128; SLOT_MUST_CLOSE=256
 
 pkg struct ScfgSlotFacts:
  ret_b,ret_a,mut_p,scalar_mut,close_p,reset_p,glob_p,invoke_p bool
 
 pkg struct SlotTable:
- rows Vec<Vec<byte>>
+ rows Vec<Vec<u16>>
  changes uint
 
 pkg SlotTable.close() uses alloc: rows.close()
 
 pkg SlotTable.record(row *uint, slot, flags uint) uses alloc:
  if flags==0: return
- if *row==0 { rows.push(vec.new<byte>()); *row=rows.len }
+ if *row==0 { rows.push(vec.new<u16>()); *row=rows.len }
  idx=slot-63
  r=&rows[*row-1]
  while r.len<=idx: r.push(0)
  if (((*r)[idx] as uint) & flags)!=flags:
-  (*r)[idx]|=flags as byte
+  (*r)[idx]|=flags as u16
   changes++
 
 pkg SlotTable.merge(dst *uint, src uint) uses alloc:
  if src==0 || src==*dst: return
  for i..rows[src-1].len:
-  flags=rows[src-1][i] as uint
+  // A union of possible targets cannot prove a definite close.
+  flags=(rows[src-1][i] as uint) & ~SLOT_MUST_CLOSE
   record(dst, i+63, flags)
+
+pkg SlotTable.must_close(row, slot uint) bool:
+ row!=0 && slot-63<rows[row-1].len && ((rows[row-1][slot-63] as uint) & SLOT_MUST_CLOSE)!=0
 
 pkg SlotTable.facts(row, slot uint) ScfgSlotFacts:
  idx=slot-63
@@ -63,6 +67,16 @@ pkg join_sources(origins *Vec<SlotSource>, x,y SlotRange) SlotRange uses alloc:
   if rhs.slot==slot { y.start++; flags|=rhs.flags }
   origins.push(SlotSource{=slot flags})
  SlotRange{=start end=origins.len}
+
+pkg intersect_sources(origins *Vec<SlotSource>, x,y SlotRange) SlotRange uses alloc:
+ if x==y: return x
+ start=origins.len
+ while x.start<x.end && y.start<y.end:
+  a=(*origins)[x.start]; b=(*origins)[y.start]
+  if a.slot==b.slot && (a.flags & b.flags)!=0: origins.push(SlotSource{slot=a.slot flags=a.flags & b.flags})
+  if a.slot<=b.slot: x.start++
+  if b.slot<=a.slot: y.start++
+ if start==origins.len: SlotRange{} else: SlotRange{=start end=origins.len}
 
 pkg arena_sources(origins *Vec<SlotSource>, src SlotRange) SlotRange uses alloc:
  if src.end==0: return src

@@ -243,7 +243,6 @@ field(x Pair):
 """
     expected = [
         (7, 4, "use of moved owning value 'source'"),
-        (11, 2, "use of closed/freed variable 'owned'"),
         (11, 2, "double-close of already-closed 'owned'"),
         (14, 8, "closure captures moved owning value 'y'"),
         (17, 4, "use of closed/freed variable 'self'"),

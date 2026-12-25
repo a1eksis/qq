@@ -4,12 +4,16 @@ import safety_util; import std/vec; import scfg_slots.*
 
 pkg struct SumMask:
  b, a, sf, sa, p0f uint
- high, lambdas SlotRange
+ high, lambdas, globals SlotRange
 
 pkg sum_join(w *SumWalk, x, y SumMask) SumMask uses alloc:
- SumMask{b=x.b|y.b a=x.a|y.a sf=x.sf|y.sf sa=x.sa|y.sa p0f=x.p0f|y.p0f high=join_sources(&w.origins,x.high,y.high) lambdas=join_sources(&w.origins,x.lambdas,y.lambdas)}
+ SumMask{b=x.b|y.b a=x.a|y.a sf=x.sf|y.sf sa=x.sa|y.sa p0f=x.p0f|y.p0f high=join_sources(&w.origins,x.high,y.high) lambdas=join_sources(&w.origins,x.lambdas,y.lambdas) globals=join_sources(&w.origins,x.globals,y.globals)}
 
 pkg sum_self() SumMask: SumMask{b=1 sf=1<<63 sa=1<<63}
+
+pkg struct Closed:
+ low uint
+ high SlotRange
 
 pkg struct SumWalk:
  const_validation bool
@@ -17,13 +21,16 @@ pkg struct SumWalk:
  sum *ScfgSum
  non_own_recv const *Vec<byte>
  fid,depth uint
+ closed,exits Closed
+ had_exit bool
  origins Vec<SlotSource>
+ globals Vec<ScfgReturnGlobal>
  loc Vec<SumMask>
  cur ScfgFnSum
  has_calls bool
  changed bool
 
-pkg SumWalk.close() uses alloc { origins.close(); loc.close() }
+pkg SumWalk.close() uses alloc { origins.close(); globals.close(); loc.close() }
 
 pkg param_mask(w *SumWalk, slot uint) SumMask uses alloc:
  SumMask{b=slot_bit(slot) p0f=if slot==1: 1<<63 else: 0 high=param_source(&w.origins,slot)}
@@ -40,7 +47,7 @@ pkg mark_effect(w *SumWalk, m SumMask, flags uint) uses alloc:
   w.sum.slots.record(&w.cur.wide,w.origins[i].slot,flags)
 
 pkg arena_mask(w *SumWalk, m SumMask) SumMask uses alloc:
- SumMask{a=m.b|m.a high=arena_sources(&w.origins,m.high)}
+ SumMask{a=m.b|m.a high=arena_sources(&w.origins,m.high) globals=m.globals}
 
 pkg has_receiver(w *SumWalk) bool: w.sm.fns[w.fid].recv!=NO
 
@@ -183,6 +190,22 @@ pkg store_path(w *SumWalk, eid, slot uint) uint:
    return tag
   return NO
  NO
+
+pkg scalar_metadata_receiver(w *SumWalk, eid uint) bool:
+ sm=w.sm
+ if eid>=sm.ctx.exprs.len || eid>=sm.einfo.len: return false
+ ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; sid=NO
+ if ex.kind==EK_FIELD && ex.a<sm.einfo.len:
+  ty=sm.einfo[ex.a].ty
+  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: ty=sm.tys[ty].a
+  if ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT: sid=sm.tys[ty].a
+ elif ei.rk==RK_SELF_FIELD: sid=ei.r1
+ if sid==NO || sid>=sm.structs.len || (sid<w.non_own_recv.len && w.non_own_recv[sid]!=0): return false
+ s0=sm.structs[sid]
+ for i..s0.f_n:
+  ft=sm.sfields[s0.f_s+i].ty
+  if ft<sm.tys.len && sm.tys[ft].kind==K_PTR: return true
+ false
 
 pkg record_invoke_args(w *SumWalk, callback SumMask, callback_expr, callback_arg, callback_suffix uint,
                        source SumMask, source_expr, source_suffix uint) uses alloc:

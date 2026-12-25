@@ -125,7 +125,7 @@ impl Walk<'_> {
         let global = self.global_root(lhs) != 0;
         self.cur.glob_mut |= self.global_root(lhs);
         let res = self.c.expr_res.get(&lhs).cloned();
-        if let Some(ExprRes::Local(name)) = res.clone() { self.bind(name, r); return; }
+        if let Some(ExprRes::Local(name)) = res.clone() { self.bind(name, r, true); return; }
         let store_ty = self.view(rhs);
         if global && store_ty { self.mark(r, GLOBAL); }
         if matches!(res, Some(ExprRes::Global(..))) { return; }
@@ -163,7 +163,7 @@ impl Walk<'_> {
         if store_ty && let Expr::Field { base, .. } = *expr
             && let Some(ExprRes::Local(name)) = self.c.expr_res.get(&base)
         {
-            self.bind(name.clone(), r);
+            self.bind(name.clone(), r, false);
         }
         if store_ty { self.add_store_edges(l, r, Some(lhs), 0, Some((rhs, 0, false))); }
     }

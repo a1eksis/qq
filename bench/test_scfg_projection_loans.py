@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from safety_cfg_parity import ROOT, compare
+from safety_cfg_parity import ROOT, compare, run
 
 
 def cases():
@@ -46,6 +46,41 @@ f(b,c *Buffer,q *byte) byte:
  {receiver}.update(q)
  *p
 """
+    # Rebinding the pointer supplies a backing loan alongside the owner's lifetime.
+    for module, ty, method, view in (("str", "str.Buf", "as_str", "str"),
+                                     ("vec", "vec.Vec<byte>", "as_slice", "[]byte")):
+        for kind, receiver, take, read in (
+            ("alias", ty, "r=&a; v=r.ptr", "*v as uint"),
+            ("slice", ty, "v=trust { a.ptr[..1] }", "v.len"),
+            ("method", ty, f"v=a.{method}()", "v.len"),
+            ("method_ref", "*" + ty, f"v=a.{method}()", "v.len"),
+        ):
+            for side in "ab":
+                yield f"{module}_{kind}_{side}", side == "a", f"""import std/{module}
+f(a,b {receiver},q *byte) uint uses alloc mem:
+ a.ptr=q
+ {take}
+ {side}.reserve(9)
+ {read}
+"""
+        yield f"{module}_copied_handle", False, f"""import std/{module}
+f(a *{ty},q *byte) {view} uses mem:
+ a.ptr=q
+ r=a
+ r.{method}()
+"""
+        yield f"{module}_fresh", False, f"""import std/{module}
+f(a {ty},q *byte) uint uses alloc mem:
+ a.ptr=q
+ a.reserve(9)
+ v=trust {{ a.ptr[..1] }}
+ v.len
+"""
+        yield f"{module}_borrowed", False, f"""import std/{module}
+f(a *{ty},q *byte) []byte uses mem:
+ a.ptr=q
+ trust {{ a.ptr[..a.len] }}
+"""
     # A local owner can be the only source of the copied pointer's lifetime.
     for field in ("ptr", "data"):
         yield f"owner_{field}", True, f"""struct Owner: {field} *byte
@@ -68,6 +103,88 @@ f(p,q *R) uint:
 """
 
 
+def prefix_cases():
+    header = """struct R: n uint
+R.close(): _=n
+struct Pair: left,right R
+struct Holder: slot *R
+"""
+    # Taking a field address and reading a stored pointer must select the same owner.
+    for field in ("left", "right"):
+        expected = [("E123", (line, 4), None, (line - 1, 2)) for line in (9, 14)] if field == "left" else []
+        yield "project_" + field, header + f"""project(o *Pair):
+ q=o; p=&q
+ h=Holder{{&(*p).left}}
+ h.slot.close()
+ _=o.{field}.n
+read(o *Pair):
+ h=Holder{{&o.left}}; q=&h; p=&q
+ other=Holder{{(*p).slot}}
+ other.slot.close()
+ _=o.{field}.n
+""", expected
+
+    # The address refers to the pointer slot. Replacing it must leave the old pointee live.
+    yield "replace_field", header + """run(o,m *Pair):
+ h=Holder{&o.left}; q=&h; p=&q
+ addr=&(*p).slot
+ *addr=&m.right
+ h.slot.close()
+ _=o.left.n
+ _=m.right.n
+""", [("E123", (11, 4), None, (9, 2))]
+    # Loading the pointer first makes the field address independent of a later slot rebind.
+    yield "replace_prefix", header + """run(o,m *Pair):
+ q=o; p=&q
+ h=Holder{&(*p).left}
+ q=m
+ h.slot.close()
+ _=m.left.n
+ _=o.left.n
+""", [("E123", (11, 4), None, (9, 2))]
+    yield "stale_prefix", """struct P: a,b uint
+run(o,m *P):
+ q=o; p=&q
+ q=m
+ _=&(*p).a
+""", [("E130", (5, 7), (3, 9), (4, 2))]
+
+    for root in "om":
+        for field in "ab":
+            expected = [("E130", (7, 5), (5, 4), (6, 2))] if field == "a" else []
+            yield "branch_" + root + field, f"""struct P: a,b uint
+run(o,m *P,c bool):
+ q=o; r=m; p=&q
+ if c: p=&r
+ h=&(*p).a
+ {root}.{field}=7
+ _=*h
+""", expected
+
+
+def check_prefixes(binaries, directory):
+    from cases import Case
+    from safety_cfg_cutover import GateError
+    from test_scfg_invocation_loans import inspect
+
+    total = failures = 0
+    for name, source, expected in prefix_cases():
+        total += 1
+        case = Case(name, "temporal", "check", "err:" + expected[0][0] if expected else "pass", source)
+        (Path(directory) / case.src_rel).write_text(source)
+        try:
+            reports = [inspect(binary, directory, case) for binary in binaries]
+            for sites, _, _ in reports:
+                if sites != expected:
+                    raise GateError(f"got {sites} expected {expected}")
+            if reports[0][1] != reports[1][1]:
+                raise GateError("paired diagnostic mismatch")
+        except GateError as error:
+            print("FAIL", name, error)
+            failures += 1
+    return total, failures
+
+
 def shadow(binary, path, stale):
     result = subprocess.run([binary, "check", "--json", "--safety-cfg-shadow", path],
                             cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")),
@@ -81,6 +198,43 @@ def shadow(binary, path, stale):
     return report
 
 
+def invalid_reads():
+    # A second report on x can hide the real loan through q on the same line.
+    for action, expr, expected in (
+        ("consume(x)", "x.n", [("E123", 4, 0)]),
+        ("x.close()", "x.n", [("E123", 4, 0)]),
+        ("x.close()", "x.n+q.n", [("E123", 4, 0), ("E130", 8, 6)]),
+        ("if b: consume(x)", "x.n+q.n", [("E123", 4, 0), ("E130", 8, 6)]),
+        ("consume(x)", "x.child.n+q.child.n", [("E123", 4, 0), ("E130", 14, 6)]),
+        ("trust { consume(x) }", "q.n+x.n", [("E130", 4, 6), ("E123", 8, 0)]),
+    ):
+        yield f"""struct Inner: n uint
+struct Leaf: n uint, child Inner
+Leaf.close(): _=n
+consume(v Leaf): _=&v
+f(x Leaf,b bool):
+ q=&x
+ {action}
+ _={expr}
+""", expected
+
+    for body, expected in (
+        ("x.close(); y.close()", [("E123", 2, 0), ("E123", 13, 0)]),
+        ("_=x.n+y.n", [("E123", 4, 0), ("E123", 8, 0)]),
+        ("_=q.n; x.close()", [("E130", 4, 6), ("E123", 9, 0)]),
+        ("x.close(); _=q.n", [("E123", 2, 0), ("E130", 15, 6)]),
+    ):
+        yield f"""struct Inner: n uint
+struct Leaf: n uint, child Inner
+Leaf.close(): _=n
+consume(v Leaf): _=&v
+f(x,y Leaf):
+ q=&x
+ x.close(); y.close()
+ {body}
+""", expected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage0", type=Path, required=True)
@@ -90,8 +244,8 @@ def main():
     if os.path.samefile(*binaries):
         parser.error("Stage 0 and Selfhost must be distinct executables")
     (ROOT / "target").mkdir(exist_ok=True)
-    failures = total = 0
     with tempfile.TemporaryDirectory(prefix="scfg_loans_", dir=ROOT / "target") as directory:
+        total, failures = check_prefixes(binaries, directory)
         for name, stale, source in cases():
             total += 1
             path = Path(directory) / f"{name}.qq"
@@ -106,6 +260,23 @@ def main():
                 assert sites == expected, (sites, expected)
             except AssertionError as error:
                 print("FAIL", name, error)
+                failures += 1
+        path = Path(directory) / "read.qq"
+        for source, expected in invalid_reads():
+            total += 1
+            path.write_text(source)
+            try:
+                reports = [run(binary, path.relative_to(ROOT), False)[0] for binary in binaries]
+                compare(*reports)
+                report = reports[0]
+                assert report["fns_solved"] and not report["fns_widened"]
+                sites = [(f["code"], f["primary"]["col"], f["origin"]["line"])
+                         for f in report["findings"]]
+                assert sites == expected, (sites, expected)
+                assert all(f["primary"]["line"] == 8 and f["invalidation"]["line"] == 7
+                           for f in report["findings"])
+            except AssertionError as error:
+                print("FAIL", source, error)
                 failures += 1
     print(f"Projection loans {total - failures}/{total} paired cases passed")
     return int(failures != 0)

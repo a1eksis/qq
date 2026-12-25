@@ -11,6 +11,7 @@ from safety_cfg_cutover import check_report, signature
 from safety_cfg_parity import ROOT, compare
 
 
+CONVERGENCE_ONLY = object()
 OWNER = """struct Owner: n,spare uint
 Owner.view() *uint: &n
 Owner.peek() *uint: &spare
@@ -66,6 +67,31 @@ f(o Outer) uint:
             origin = "v=" if field == "x.a.n" else None
             yield f"{name}_view_{field}", base + f" v={key}.view()\n o.{field}++\n *v\n", origin
             yield f"{name}_call_{field}", base + f" v=&o.{field}\n {key}.bump()\n *v\n", origin
+    # Both sides of a pointer join remain selectable, even beyond the exact field range.
+    pad = ",".join(f"p{i}" for i in range(31))
+    head = f"""struct Cell: n,spare uint
+Cell.view() *uint: &n
+Cell.bump(): n++
+struct Wide: {pad} uint,cell Cell
+"""
+    for ty, path in (("Cell", ""), ("Wide", ".cell")):
+        base = head + f"""f(a,b,d {ty},choose,write bool) uint:
+ p=&a
+ if choose: p=&b
+ v=p{path}.view()
+"""
+        for owner in "abd":
+            source = base + f" if write: {owner}{path}.bump()\n *v\n"
+            yield f"choice_{ty}_{owner}", source, "v=" if owner != "d" else None
+    # A stale path through the wide sink must reach a fixed point. Its overlap is conservative.
+    yield "wide_loop", f"""struct Sink: text str
+Sink.put(s str): text=s
+struct R: input str,{pad} uint,sink Sink
+f(r *R,n uint):
+ for i..n:
+  item=r.input
+  r.sink.put(item)
+""", CONVERGENCE_ONLY
     # The pointer for an indexed borrow is evaluated before the conditional index.
     for name, setup in (("value", "f(c Cell,b bool) uint:\n p=&c"),
                         ("local", "f(b bool) uint:\n c=Cell{}\n p=&c"),
@@ -88,6 +114,46 @@ f() uint:
         base = head + f" {helper}(&x,Pair{{a[:],b[:]}})\n b=[5,6]\n"
         yield helper + "_source", base + " a[0]\n", None
         yield helper + "_destination", base + " x.p[0].right[0]\n", "b[:]"
+    # An explicit reborrow follows the current pointee. Replacing its slot later leaves it live.
+    head = """struct Holder: p,q *uint
+replace(h *Holder,p *uint): h.p=p
+f(c bool) uint:
+ a=1
+ b=2
+ d=3
+ h=Holder{&a,&d}
+"""
+    for name, setup, ref, selected in (
+        ("replaced", "replace(&h,&b)", "h.p", "b"),
+        ("choice", "if c: h.p=&b", "h.p", "ab"),
+        ("projected", "i=&h", "(*i).p", "a"),
+        ("bound", "with h", "p", "a"),
+        ("chain", "i=&h.p", "*i", "a"),
+    ):
+        base = head + f" {setup}\n v=&*{ref}\n"
+        for owner in "abd":
+            yield f"reborrow_{name}_{owner}", base + f" {owner}++\n *v\n", "v=" if owner in selected else None
+    yield "replace_after_loan", head + " v=&*h.p\n h.p=&b\n *v\n", None
+    # A stale store on the old owner must not mask a fresh store through the replacement.
+    base = """struct Item: data []uint
+struct Slot: vals Item[1]
+struct Holder: p *Slot
+put(p *Slot,s []uint): p.vals[0].data=s
+f() uint:
+ old Slot
+ fresh Slot
+ h=Holder{&old}
+ x=[1,2]
+ y=[3,4]
+ put(h.p,x[:])
+ x=[5,6]
+ h.p=&fresh
+ q=&*h.p
+ put(q,y[:])
+"""
+    read = " fresh.vals[0].data[0]\n"
+    yield "fresh_store", base + read, None
+    yield "fresh_invalidation", base + " y=[7,8]\n" + read, "y[:]"
     yield "implicit", OWNER + "Owner.run() uint:\n v=self.view()\n n++\n *v\n", "v="
     yield "bound", start + " with o\n n++\n *v\n", "v="
     # Reading a pointer used for the write is valid. Other field loans still observe the change.
@@ -143,6 +209,8 @@ def check_case(binaries, path, source, origin):
     left, right = (inspect(binary, path) for binary in binaries)
     compare(left[0], right[0])
     assert left[1] == right[1], (left[1], right[1])
+    if origin is CONVERGENCE_ONLY:
+        return
     last = len(source.splitlines())
     expected = []
     if origin:

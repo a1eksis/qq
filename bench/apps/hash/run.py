@@ -184,9 +184,9 @@ def build_all(work, qq):
     return metadata
 
 
-def run_binary(work, binary, root, dst, workers, mode, timeout=60):
+def run_binary(work, binary, root, dst, workers, mode, timeout=60, env=None):
     done = subprocess.run([work / "timer", binary, root, dst, str(workers), mode],
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=timeout, env=env)
     if done.returncode or done.stderr or done.stdout.count(" ") != 2:
         raise RuntimeError(f"{binary.name} {mode} failed rc={done.returncode}: {done.stderr} {done.stdout}")
     ns, rss, faults = (int(x) for x in done.stdout.split())
@@ -216,8 +216,9 @@ def check_all(work):
                 if (failed.returncode == 0 or dst.read_bytes() != b"invalid-mode-preserves-output" or
                         sorted(p.name for p in directory.iterdir()) != ["manifest"]):
                     raise AssertionError((name, bad_mode, failed.returncode, "invalid mode was not rejected"))
-    from fixtures import check_path_controls
+    from fixtures import check_path_controls, check_worker_fallback
     check_path_controls(work, bins, MODES)
+    check_worker_fallback(work, bins["c"], run_binary, MODES)
     print(f"all {len(bins)} binaries match edge, 20,000-file and 1 GiB references and pass path controls in both modes", flush=True)
 
 

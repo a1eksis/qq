@@ -132,6 +132,72 @@ def check_path_controls(work, bins, modes):
                 raise AssertionError((name, permissions, "publication modes differ"))
 
 
+def check_worker_fallback(work, binary, run_binary, modes):
+    """Reject reduced worker counts after confirming both manifests are complete."""
+    with tempfile.TemporaryDirectory(prefix="worker-fallback-", dir=work) as td:
+        directory = Path(td)
+        interposer = directory / "fail-create.c"
+        library = directory / "fail-create.so"
+        interposer.write_text(
+            "#include <dlfcn.h>\n#include <errno.h>\n#include <pthread.h>\n"
+            "#include <stdlib.h>\n"
+            "int pthread_create(pthread_t *thread, const pthread_attr_t *attr, "
+            "void *(*start)(void *), void *arg) {\n"
+            "    static int calls;\n"
+            "    int (*real_create)(pthread_t *, const pthread_attr_t *, "
+            "void *(*)(void *), void *) = dlsym(RTLD_NEXT, \"pthread_create\");\n"
+            "    const char *text = getenv(\"QQ_HASH_FAIL_CREATE_AT\");\n"
+            "    if (text && ++calls == atoi(text)) return EAGAIN;\n"
+            "    return real_create(thread, attr, start, arg);\n}\n")
+        subprocess.run(["clang", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra",
+                        "-Werror", interposer, "-ldl", "-pthread", "-o", library], check=True)
+        roots = {"empty": directory / "empty", "three": directory / "three"}
+        roots["empty"].mkdir()
+        roots["three"].mkdir()
+        for name, data in (("a", b"a"), ("b", b"bb"), ("c", b"ccc")):
+            (roots["three"] / name).write_bytes(data)
+        for label in roots:
+            (directory / f"{label}.manifest").write_bytes(b"previous-manifest")
+        for label, root in roots.items():
+            expected = reference(root)[0]
+            dst = directory / f"{label}.manifest"
+            for mode in modes:
+                dst.write_bytes(b"previous-manifest")
+                try:
+                    run_binary(work, binary, root, dst, 64, mode, timeout=20)
+                except RuntimeError as error:
+                    if str(error).count("fewer hash workers available than requested") != 1:
+                        raise
+                else:
+                    raise AssertionError((label, mode, "reduced worker count was accepted"))
+                if (dst.read_bytes() != expected or
+                        sorted(path.name for path in directory.iterdir()) !=
+                        ["empty", "empty.manifest", "fail-create.c", "fail-create.so",
+                         "three", "three.manifest"]):
+                    raise AssertionError((label, mode, "fallback manifest mismatch or temporary leak"))
+        for fail_at in (1, 2):
+            expected = reference(roots["three"])[0]
+            dst = directory / "three.manifest"
+            env = os.environ.copy()
+            old_preload = env.get("LD_PRELOAD")
+            env["LD_PRELOAD"] = str(library) + (":" + old_preload if old_preload else "")
+            env["QQ_HASH_FAIL_CREATE_AT"] = str(fail_at)
+            for mode in modes:
+                dst.write_bytes(b"previous-manifest")
+                try:
+                    run_binary(work, binary, roots["three"], dst, 3, mode, timeout=20, env=env)
+                except RuntimeError as error:
+                    if str(error).count("fewer hash workers available than requested") != 1:
+                        raise
+                else:
+                    raise AssertionError((fail_at, mode, "failed thread creation was accepted"))
+                if (dst.read_bytes() != expected or
+                        sorted(path.name for path in directory.iterdir()) !=
+                        ["empty", "empty.manifest", "fail-create.c", "fail-create.so",
+                         "three", "three.manifest"]):
+                    raise AssertionError((fail_at, mode, "thread fallback manifest mismatch"))
+
+
 def prepare(work, variants=("small", "large", "edge")):
     work.mkdir(parents=True, exist_ok=True)
     for variant in variants:

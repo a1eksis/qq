@@ -138,8 +138,12 @@ static void *work(void *arg) {
 }
 
 static bool hash_all(const char *root, Files *files, size_t n) {
-    if (!files->n) return true;
-    if (files->n < n) n = files->n;
+    if (!files->n) {
+        fputs("fewer hash workers available than requested\n", stderr);
+        return true;
+    }
+    bool reduced = files->n < n;
+    if (reduced) n = files->n;
     Worker workers[MAX_WORKERS] = {0};
     pthread_t threads[MAX_WORKERS];
     for (size_t i = 0; i < n; ++i) {
@@ -151,10 +155,13 @@ static bool hash_all(const char *root, Files *files, size_t n) {
         if (pthread_create(&threads[started], NULL, work, &workers[started])) break;
         ++started;
     }
-    if (started == n) work(&workers[0]);
+    // Finish the manifest and flag a reduced worker count so the runner rejects this sample.
+    if (reduced || started < n) fputs("fewer hash workers available than requested\n", stderr);
+    work(&workers[0]);
     bool ok = workers[0].ok;
-    for (size_t i = 1; i < started; ++i) {
-        if (pthread_join(threads[i], NULL)) _Exit(1);
+    for (size_t i = 1; i < n; ++i) {
+        if (i >= started) work(&workers[i]);
+        else if (pthread_join(threads[i], NULL)) _Exit(1);
         ok = ok && workers[i].ok;
     }
     return ok;

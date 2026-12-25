@@ -69,6 +69,7 @@ impl Checker<'_> {
             Builtin::ReadDir if call.args.len() == 2 => (&[s, i], self.types.opt(s), Effects::IO.union(Effects::ALLOC)),
             Builtin::Rt(R::Rename) => (&[s, s], i, Effects::IO),
             Builtin::Rt(R::ArgsLen | R::ClockNs | R::GetPid) => (&[], u, Effects::IO),
+            Builtin::Rt(R::SignalInstall | R::SignalTake) => (&[], u, Effects::IO.union(Effects::SYNC)),
             Builtin::Rt(R::UnixMs) => (&[], i, Effects::IO),
             Builtin::Arg => (&[u], s, Effects::IO),
             Builtin::Rt(R::RunProc) => { let pu = self.types.ptr(false, u); return self.finish_rt_call(ctx, name, &[pu, pu, u], i, im, call); }
@@ -144,6 +145,7 @@ impl Checker<'_> {
                 | R::FileSize | R::FileSync | R::SeekFd | R::Stat | R::FileExists | R::RemoveFile | R::Mkdir
                 | R::ChmodExec | R::PathKind | R::RemoveDir | R::Rename | R::FsAt | R::ArgsLen | R::ClockNs | R::UnixMs
                 | R::GetPid | R::Exit | R::CpuCount) | Builtin::Arg | Builtin::Getenv => Effects::IO,
+            Builtin::Rt(R::SignalInstall | R::SignalTake) => Effects::IO.union(Effects::SYNC),
             Builtin::Rt(R::AtomicLoad | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas
                 | R::ThreadSpawn | R::ThreadJoin | R::MutexLock | R::MutexUnlock | R::CondWait | R::CondSignal
                 | R::CondBroadcast) => Effects::SYNC.union(Effects::MEM),

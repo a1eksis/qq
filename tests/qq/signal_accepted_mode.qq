@@ -1,0 +1,22 @@
+import std/net
+import std/signal
+
+_write_after(fd uint) uses io sync:
+ sleep_ns(100_000_000)
+ b byte[1]=['x']
+ _=write_fd(fd,b.ptr,1)
+
+main() int uses alloc io net sync mem:
+ ln=net.listen("127.0.0.1",0)?
+ if !signal.install(): return 91
+ ln.set_nonblock(true) !net { return 92 }
+ client=net.connect("127.0.0.1",ln.port()?)?
+ accepted=ln.accept()?
+ worker=thread_spawn(_write_after,client.fd as uint)
+ if worker==0: return 93
+ data byte[1]
+ n=read_fd(accepted.fd as uint,data.ptr,1)
+ _=thread_join(worker)
+ if n!=1||data[0]!='x': return 94
+ accepted.close(); client.close(); ln.close()
+ 0

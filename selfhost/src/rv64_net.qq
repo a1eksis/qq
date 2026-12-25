@@ -1,8 +1,13 @@
 /// Linux RV64 TCP and ppoll thunks. Frames and saved registers are set up by rv64_rt.
 import rv_common.*
+import rv64_asm: fence, lr_d, sc_d, amoswap_d
 import ast: NO
 import rv64_rt: syscall, retry
 import linux_abi.*
+
+_lr_w(a *Asm, rd, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, 0, 11))
+_sc_w(a *Asm, rd, rs2, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, rs2, 15))
+_amoswap_w(a *Asm, rd, rs2, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, rs2, 7))
 
 // Strict dotted IPv4 or case-insensitive localhost. Use byte loads on unaligned views.
 pkg ipv4(a *Asm, ro *Buf) uint uses alloc:
@@ -36,8 +41,8 @@ _deadline(a *Asm, clock, reg uint) uint:
 
 // A0=pollfd*, A1=count, A2=ms, A3=existing deadline or zero. Linux ppoll may
 // modify the timespec, so recompute it from the same deadline after EINTR.
-pkg wait(a *Asm, clock uint) uses alloc:
- a.mv(S1, A0); a.mv(S2, A1); a.mv(S3, A3); pending = a.b_fwd(BR_NE, S3, ZERO)
+pkg wait(a *Asm, clock, signal_off uint) uses alloc:
+ a.addi(SP, SP, -32); a.mv(S1, A0); a.mv(S2, A1); a.mv(S3, A3); pending = a.b_fwd(BR_NE, S3, ZERO)
  a.mv(S3, A2); a.li(A2, 0); infinite = a.b_fwd(BR_LT, S3, ZERO)
  a.li(A0, 0); immediate = a.b_fwd(BR_EQ, S3, ZERO)
  a.li(T0, 0x7fff_ffff); a.bcc(BR_GE, T0, S3, 2); a.mv(S3, T0)
@@ -46,13 +51,22 @@ pkg wait(a *Asm, clock uint) uses alloc:
  a.li(T0, 1_000_000_000); a.divu(T2, T1, T0); a.remu(T1, T1, T0)
  a.sd(T2, SP, 0); a.sd(T1, SP, 8); a.mv(A2, SP)
  retry = a.pos(); a.patch_j_here(infinite)
- a.mv(A0, S1); a.mv(A1, S2); a.li(A3, 0); a.li(A4, 8); syscall(a, SYS_PPOLL)
+ a.mv(A0, S1); a.mv(A1, S2)
+ if signal_off != NO:
+  emit_glob_addr(a, T0, signal_off + SIG_STATE_INSTALL); a.ld(T1, T0, 0); fence(a); a.li(T2, 2); inactive = a.b_fwd(BR_LTU, T1, T2)
+  emit_glob_addr(a, T0, signal_off + SIG_STATE_READ_FD); a.ld(T1, T0, 0); a.slli(T2, S2, 3); a.add(T2, S1, T2)
+  a.sw(T1, T2, 0); a.li(T3, 1); a.sw(T3, T2, 4); a.addi(A1, A1, 1); added = a.j_fwd()
+  a.patch_j_here(inactive); a.li(T1, -1 as uint); a.slli(T2, S2, 3); a.add(T2, S1, T2); a.sw(T1, T2, 0); a.sw(ZERO, T2, 4); a.patch_j_here(added)
+ a.li(A3, 0); a.li(A4, 8); syscall(a, SYS_PPOLL)
+ if signal_off != NO:
+  emit_glob_addr(a, T0, signal_off + SIG_STATE_INSTALL); a.ld(T1, T0, 0); fence(a); a.li(T2, 2); inactive_after = a.b_fwd(BR_LTU, T1, T2)
+  a.slli(T2, S2, 3); a.add(T2, S1, T2); a.lhu(T1, T2, 6); no_revents = a.b_fwd(BR_EQ, T1, ZERO); a.b_fwd(BR_EQ, A0, ZERO); a.addi(A0, A0, -1); a.patch_j_here(no_revents); a.patch_j_here(inactive_after)
  a.li(T0, -4 as uint); done = a.b_fwd(BR_NE, A0, T0)
  a.b_pos(BR_LT, S3, ZERO, retry); zero = a.b_fwd(BR_EQ, S3, ZERO)
  a.patch_j_here(pending); a.call_pos(clock); error = a.b_fwd(BR_LT, A0, ZERO)
  a.b_pos(BR_LTU, A0, S3, remaining)
  a.patch_j_here(zero); a.li(A0, 0)
- a.patch_j_here(failed); a.patch_j_here(error); a.patch_j_here(done)
+ a.patch_j_here(failed); a.patch_j_here(error); a.patch_j_here(done); a.addi(SP, SP, 32)
 
 // Timed sockets start nonblocking. Never repeat connect on EINTR.
 _finish_connect(a *Asm, wait_pos uint):
@@ -109,13 +123,97 @@ pkg socket(a *Asm, parse uint, listener bool, wait_pos, clock uint) uses alloc:
  a.patch_j_here(port_err); a.patch_j_here(invalid); a.patch_j_here(no_fd); a.li(S1, -1 as uint)
  a.patch_j_here(ok); a.mv(A0, S1)
 
-pkg accept(a *Asm) uses alloc:
- a.li(A1, 0); a.li(A2, 0); a.li(A3, O_CLOEXEC); retry(a, SYS_ACCEPT4)
+pkg gate_acquire(a *Asm, state uint) uint uses alloc:
+ p = a.pos(); a.addi(SP, SP, -256); a.sd(RA, SP, 248); a.sd(S1, SP, 240); a.sd(S2, SP, 232); a.sd(S3, SP, 224); a.sd(S4, SP, 216); a.sd(S5, SP, 208)
+ a.mv(S1, A0); a.mv(A0, S1); a.addi(A1, SP, 64); syscall(a, SYS_FSTAT)
+ stat_bad = a.b_fwd(BR_LT, A0, ZERO); a.ld(T0, SP, 64); a.sd(T0, SP, 16); a.ld(T0, SP, 72); a.sd(T0, SP, 24); a.li(T0, 1); a.sd(T0, SP, 32); stat_ready = a.j_fwd()
+ a.patch_j_here(stat_bad); a.li(A0, -1 as uint); _gate_restore(a); a.ret(); a.patch_j_here(stat_ready)
+ emit_glob_addr(a, S5, state + SIG_STATE_MAP_LOCK)
+ map_loop = a.pos(); a.li(T1, 1); _lr_w(a, T0, S5); busy = a.b_fwd(BR_NE, T0, ZERO); _sc_w(a, T3, T1, S5); a.b_pos(BR_NE, T3, ZERO, map_loop); locked = a.j_fwd()
+ a.patch_j_here(busy); a.mv(A0, S5); a.li(A1, 128); a.li(A2, 1); a.li(A3, 0); syscall(a, SYS_FUTEX); a.j_pos(map_loop); a.patch_j_here(locked)
+ a.ld(T0, SP, 16); a.ld(T1, SP, 24); a.xor_(T0, T0, T1); a.srli(T1, T0, 32); a.xor_(T1, T1, T0); a.ld(T0, SP, 32); a.xor_(T1, T1, T0); a.andi(T1, T1, SIG_BUCKET_COUNT - 1); emit_glob_addr(a, S3, state + SIG_STATE_BUCKETS); a.slli(T1, T1, 3); a.add(S3, S3, T1); a.ld(S4, S3, 0)
+ find = a.pos(); missing = a.b_fwd(BR_EQ, S4, ZERO); a.ld(T0, S4, SIG_NODE_KEY_A); a.ld(T1, SP, 16); miss_a = a.b_fwd(BR_NE, T0, T1)
+ a.ld(T0, S4, SIG_NODE_KEY_B); a.ld(T1, SP, 24); miss_b = a.b_fwd(BR_NE, T0, T1); a.ld(T0, S4, SIG_NODE_KIND); a.ld(T1, SP, 32); equal = a.b_fwd(BR_EQ, T0, T1)
+ a.patch_j_here(miss_a); a.patch_j_here(miss_b); a.ld(S4, S4, SIG_NODE_NEXT); a.j_pos(find)
+ a.patch_j_here(equal); a.ld(T0, S4, SIG_NODE_REFS); a.addi(T0, T0, 1); a.sd(T0, S4, SIG_NODE_REFS); found_done = a.j_fwd()
+ a.patch_j_here(missing); emit_glob_addr(a, T0, state + SIG_STATE_FREE_HEAD); a.ld(S4, T0, 0); have_node = a.b_fwd(BR_NE, S4, ZERO)
+ a.li(A0, 0); a.li(A1, SIG_SLAB_SIZE); a.li(A2, 3); a.li(A3, 0x22); a.li(A4, -1 as uint); a.li(A5, 0); syscall(a, SYS_MMAP)
+ map_bad = a.b_fwd(BR_LT, A0, ZERO); map_zero = a.b_fwd(BR_EQ, A0, ZERO); a.mv(S4, A0); a.mv(T0, A0); a.li(T1, SIG_SLAB_NODES - 1)
+ slab_loop = a.pos(); a.addi(T2, T0, SIG_NODE_SIZE); a.sd(T2, T0, SIG_NODE_NEXT); a.mv(T0, T2); a.addi(T1, T1, -1); a.b_pos(BR_NE, T1, ZERO, slab_loop)
+ a.sd(ZERO, T0, SIG_NODE_NEXT); emit_glob_addr(a, T0, state + SIG_STATE_FREE_HEAD); a.sd(S4, T0, 0); skip_map_error = a.j_fwd()
+ a.patch_j_here(map_zero); a.li(A0, 0); a.li(A1, SIG_SLAB_SIZE); syscall(a, SYS_MUNMAP); a.patch_j_here(map_bad)
+ _amoswap_w(a, ZERO, ZERO, S5); a.mv(A0, S5); a.li(A1, 129); a.li(A2, 1); a.li(A3, 0); syscall(a, SYS_FUTEX); a.li(A0, -1 as uint); _gate_restore(a); a.ret()
+ a.patch_j_here(skip_map_error); a.patch_j_here(have_node); emit_glob_addr(a, T0, state + SIG_STATE_FREE_HEAD); a.ld(S4, T0, 0); a.ld(T1, S4, SIG_NODE_NEXT); a.sd(T1, T0, 0)
+ a.ld(T1, SP, 16); a.sd(T1, S4, SIG_NODE_KEY_A); a.ld(T1, SP, 24); a.sd(T1, S4, SIG_NODE_KEY_B); a.ld(T1, SP, 32); a.sd(T1, S4, SIG_NODE_KIND)
+ a.sd(ZERO, S4, SIG_NODE_GATE); a.li(T1, 1); a.sd(T1, S4, SIG_NODE_REFS); a.ld(T1, S3, 0); a.sd(T1, S4, SIG_NODE_NEXT); a.sd(S4, S3, 0)
+ a.patch_j_here(found_done); _amoswap_w(a, ZERO, ZERO, S5); a.mv(A0, S5); a.li(A1, 129); a.li(A2, 1); a.li(A3, 0); syscall(a, SYS_FUTEX)
+ a.addi(S3, S4, SIG_NODE_GATE)
+ gate_loop = a.pos(); a.li(T1, 1); lr_d(a, T0, S3); gate_busy = a.b_fwd(BR_NE, T0, ZERO); sc_d(a, T3, T1, S3); a.b_pos(BR_NE, T3, ZERO, gate_loop); gate_locked = a.j_fwd()
+ a.patch_j_here(gate_busy); a.mv(A0, S3); a.li(A1, 128); a.li(A2, 1); a.li(A3, 0); syscall(a, SYS_FUTEX); a.j_pos(gate_loop); a.patch_j_here(gate_locked)
+ a.mv(A0, S4); _gate_restore(a); a.ret()
+ p
+
+pkg gate_release(a *Asm, state uint) uses alloc:
+ p = a.pos(); a.addi(SP, SP, -64); a.sd(RA, SP, 56); a.sd(S1, SP, 48); a.sd(S2, SP, 40); a.sd(S3, SP, 32); a.sd(S4, SP, 24); a.sd(S5, SP, 16); a.mv(S1, A0)
+ a.addi(T0, S1, SIG_NODE_GATE); amoswap_d(a, ZERO, ZERO, T0); a.mv(A0, T0); a.li(A1, 129); a.li(A2, 1); a.li(A3, 0); syscall(a, SYS_FUTEX)
+ emit_glob_addr(a, S5, state + SIG_STATE_MAP_LOCK)
+ map_loop = a.pos(); a.li(T1, 1); _lr_w(a, T0, S5); busy = a.b_fwd(BR_NE, T0, ZERO); _sc_w(a, T3, T1, S5); a.b_pos(BR_NE, T3, ZERO, map_loop); locked = a.j_fwd()
+ a.patch_j_here(busy); a.mv(A0, S5); a.li(A1, 128); a.li(A2, 1); a.li(A3, 0); syscall(a, SYS_FUTEX); a.j_pos(map_loop); a.patch_j_here(locked)
+ a.ld(T0, S1, SIG_NODE_REFS); zero_refs = a.b_fwd(BR_EQ, T0, ZERO); a.addi(T0, T0, -1); a.sd(T0, S1, SIG_NODE_REFS); keep = a.b_fwd(BR_NE, T0, ZERO)
+ a.ld(T0, S1, SIG_NODE_KEY_A); a.ld(T1, S1, SIG_NODE_KEY_B); a.xor_(T0, T0, T1); a.srli(T1, T0, 32); a.xor_(T1, T1, T0); a.ld(T0, S1, SIG_NODE_KIND); a.xor_(T1, T1, T0); a.andi(T1, T1, SIG_BUCKET_COUNT - 1); emit_glob_addr(a, S3, state + SIG_STATE_BUCKETS); a.slli(T1, T1, 3); a.add(S3, S3, T1); a.mv(S2, S3)
+ unlink = a.pos(); a.ld(S4, S2, 0); found = a.b_fwd(BR_EQ, S4, S1); absent = a.b_fwd(BR_EQ, S4, ZERO); a.addi(S2, S4, SIG_NODE_NEXT); a.j_pos(unlink)
+ a.patch_j_here(found); a.ld(T0, S1, SIG_NODE_NEXT); a.sd(T0, S2, 0); emit_glob_addr(a, T0, state + SIG_STATE_FREE_HEAD); a.ld(T1, T0, 0); a.sd(T1, S1, SIG_NODE_NEXT); a.sd(S1, T0, 0)
+ a.patch_j_here(absent); a.patch_j_here(keep); a.patch_j_here(zero_refs); _amoswap_w(a, ZERO, ZERO, S5); a.mv(A0, S5); a.li(A1, 129); a.li(A2, 1); a.li(A3, 0); syscall(a, SYS_FUTEX)
+ a.ld(S5, SP, 16); a.ld(S4, SP, 24); a.ld(S3, SP, 32); a.ld(S2, SP, 40); a.ld(S1, SP, 48); a.ld(RA, SP, 56); a.addi(SP, SP, 64); a.ret(); p
+
+_gate_restore(a *Asm):
+ a.ld(S5, SP, 208); a.ld(S4, SP, 216); a.ld(S3, SP, 224); a.ld(S2, SP, 232); a.ld(S1, SP, 240); a.ld(RA, SP, 248); a.addi(SP, SP, 256)
+
+pkg accept(a *Asm, signal_off, wait_pos, gate_acquire, gate_release uint) uses alloc:
+ a.mv(S1, A0)
+ if signal_off == NO:
+  a.mv(A0, S1); a.li(A1, 0); a.li(A2, 0); a.li(A3, O_CLOEXEC); retry(a, SYS_ACCEPT4)
+  a.li(T0, -4095 as uint); a.bcc(BR_LTU, A0, T0, 2); a.li(A0, -1 as uint)
+  bad = a.b_fwd(BR_LT, A0, ZERO); a.mv(S1, A0); a.li(A1, 6); a.li(A2, 1); a.addi(A3, SP, 16); a.li(T0, 1); a.sw(T0, SP, 16); a.li(A4, 4); syscall(a, SYS_SETSOCKOPT); a.mv(A0, S1); a.patch_j_here(bad); return
+ a.addi(SP, SP, -32)
+ a.mv(A0, S1); a.call_pos(gate_acquire); no_gate = a.b_fwd(BR_LT, A0, ZERO); a.mv(S2, A0)
+ a.mv(A0, S1); a.li(A1, 3); a.li(A2, 0); syscall(a, SYS_FCNTL); get_bad = a.b_fwd(BR_LT, A0, ZERO)
+ a.sd(A0, SP, 16); a.li(T0, O_NONBLOCK); a.and_(T1, A0, T0); nonblocking = a.b_fwd(BR_NE, T1, ZERO)
+ a.or_(A2, A0, T0); a.mv(A0, S1); a.li(A1, 4); syscall(a, SYS_FCNTL); listener_set_bad = a.b_fwd(BR_LT, A0, ZERO)
+ loop = a.pos(); a.sw(S1, SP, 0); a.li(T0, 1); a.sw(T0, SP, 4); a.sw(ZERO, SP, 6)
+ a.mv(A0, SP); a.li(A1, 1); a.li(A2, -1 as uint); a.li(A3, 0); a.call_pos(wait_pos)
+ failed1 = a.b_fwd(BR_LT, A0, ZERO); a.lhu(T0, SP, 14); signal_fd = a.b_fwd(BR_NE, T0, ZERO); signal_only = a.b_fwd(BR_EQ, A0, ZERO)
+ emit_glob_addr(a, T0, signal_off + SIG_STATE_PENDING); a.ld(T1, T0, 0); fence(a); signal1 = a.b_fwd(BR_NE, T1, ZERO)
+ a.lhu(T0, SP, 6); a.andi(T0, T0, 1); a.b_pos(BR_EQ, T0, ZERO, loop)
+ a.mv(A0, S1); a.li(A1, 0); a.li(A2, 0); a.li(A3, O_CLOEXEC | O_NONBLOCK); syscall(a, SYS_ACCEPT4)
+ a.li(T0, -11 as uint); a.b_pos(BR_EQ, A0, T0, loop); a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, loop)
+ failed2 = a.b_fwd(BR_LT, A0, ZERO); a.mv(T6, A0)
+ a.li(A1, 6); a.li(A2, 1); a.addi(A3, SP, 16); a.li(T0, 1); a.sw(T0, SP, 16); a.li(A4, 4); syscall(a, SYS_SETSOCKOPT)
+ a.mv(A0, T6); a.li(A1, 3); syscall(a, SYS_FCNTL); close1 = a.b_fwd(BR_LT, A0, ZERO)
+ a.li(T0, O_NONBLOCK); a.xor_(A2, A0, T0); a.mv(A0, T6); a.li(A1, 4); syscall(a, SYS_FCNTL); close2 = a.b_fwd(BR_LT, A0, ZERO)
+ a.mv(A0, T6); done = a.j_fwd()
+ a.patch_j_here(signal_only); emit_glob_addr(a, T0, signal_off + SIG_STATE_PENDING); a.ld(T1, T0, 0); fence(a); signal2 = a.b_fwd(BR_NE, T1, ZERO); a.j_pos(loop)
+ signal_pos = a.pos(); a.patch_j_here(signal1); a.patch_j_here(signal2); a.patch_j_here(signal_fd); a.li(A0, -4 as uint); signal_done = a.j_fwd()
+ close_pos = a.pos(); a.patch_j_here(close1); a.patch_j_here(close2); a.mv(A0, T6); syscall(a, SYS_CLOSE)
+ fail_pos = a.pos(); a.patch_j_here(failed1); a.patch_j_here(failed2); a.li(A0, -1 as uint); fail_done = a.j_fwd()
+ end = a.pos(); a.patch_j_here(done); a.patch_j_here(signal_done); a.patch_j_here(fail_done)
+ a.sd(A0, SP, 24); restore_flags = a.j_fwd()
+ a.patch_j_here(listener_set_bad); a.li(A0, -1 as uint); a.sd(A0, SP, 24); release_listener = a.j_fwd()
+ a.patch_j_here(get_bad); a.li(A0, -1 as uint); a.sd(A0, SP, 24); release_get = a.j_fwd()
+ a.patch_j_here(restore_flags)
+ a.mv(A0, S1); a.li(A1, 4); a.ld(A2, SP, 16); syscall(a, SYS_FCNTL); restore_bad = a.b_fwd(BR_LT, A0, ZERO)
+ a.ld(A0, SP, 24); restored = a.j_fwd()
+ a.patch_j_here(restore_bad); a.ld(T6, SP, 24); no_client = a.b_fwd(BR_LT, T6, ZERO); a.mv(A0, T6); syscall(a, SYS_CLOSE)
+ a.patch_j_here(no_client); a.li(A0, -1 as uint); a.sd(A0, SP, 24); restore_failed = a.j_fwd()
+ a.patch_j_here(restored); a.patch_j_here(restore_failed); a.patch_j_here(release_listener); a.patch_j_here(release_get)
+ skip_fast = a.j_fwd(); a.patch_j_here(nonblocking)
+ a.mv(A0, S1); a.li(A1, 0); a.li(A2, 0); a.li(A3, O_CLOEXEC); syscall(a, SYS_ACCEPT4)
  a.li(T0, -4095 as uint); a.bcc(BR_LTU, A0, T0, 2); a.li(A0, -1 as uint)
- bad = a.b_fwd(BR_LT, A0, ZERO); a.mv(S1, A0)
- a.li(A1, 6); a.li(A2, 1); a.mv(A3, SP); a.sw(A2, SP, 0); a.li(A4, 4)
- syscall(a, SYS_SETSOCKOPT); a.mv(A0, S1)
- a.patch_j_here(bad)
+ fast_bad = a.b_fwd(BR_LT, A0, ZERO); a.mv(T6, A0); a.li(A1, 6); a.li(A2, 1); a.addi(A3, SP, 16); a.li(T0, 1); a.sw(T0, SP, 16); a.li(A4, 4); syscall(a, SYS_SETSOCKOPT); a.mv(A0, T6); fast_ok = a.j_fwd()
+ a.patch_j_here(fast_bad); a.li(A0, -1 as uint); a.patch_j_here(fast_ok); a.sd(A0, SP, 24); fast_end = a.j_fwd()
+ a.patch_j_here(skip_fast); a.patch_j_here(fast_end)
+ a.mv(A0, S2); a.call_pos(gate_release); a.ld(A0, SP, 24); done = a.j_fwd()
+ a.patch_j_here(no_gate); a.li(A0, -1 as uint); a.patch_j_here(done); a.addi(SP, SP, 32)
 
 pkg port(a *Asm) uint uses alloc:
  p = a.pos(); a.addi(SP, SP, -32); a.mv(A1, SP); a.addi(A2, SP, 16)
@@ -132,11 +230,11 @@ pkg nonblock(a *Asm) uses alloc:
  a.mv(A0, T1); a.li(A1, 4); syscall(a, SYS_FCNTL); a.patch_j_here(bad)
 
 // Pack the three qq arrays into pollfd records. Keep up to 16 records on stack.
-pkg poll(a *Asm, alloc_pos, free_pos, wait_pos uint) uses alloc:
+pkg poll(a *Asm, alloc_pos, free_pos, wait_pos, signal_off uint) uses alloc:
  a.li(T0, 1 << 28); huge = a.b_fwd(BR_LTU, T0, A3)
  a.mv(S1, A0); a.mv(S2, A1); a.mv(S3, A3); a.sd(A2, SP, 128); a.sd(A4, SP, 136)
- a.mv(A0, SP); a.li(T0, 16); small = a.b_fwd(BR_GEU, T0, S3)
- a.slli(A0, S3, 3); a.call_pos(alloc_pos)
+ a.mv(A0, SP); a.li(T0, if signal_off != NO: 15 else: 16); small = a.b_fwd(BR_GEU, T0, S3)
+ a.addi(A0, S3, if signal_off != NO: 1 else: 0); a.slli(A0, A0, 3); a.call_pos(alloc_pos)
  a.patch_j_here(small); a.li(T1, 0); a.slli(T4, S3, 3)
  empty = a.b_fwd(BR_EQ, S3, ZERO)
  fill = a.pos(); a.add(T0, A0, T1); a.lw(T2, S1, 0); a.sw(T2, T0, 0)

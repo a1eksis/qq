@@ -1,15 +1,25 @@
 /// Linux x86-64 TCP and poll thunks.
 import x64_asm.*; import x64_rt_linux.*
-import linux_abi: SOMAXCONN
+import ast: NO
+import x64_linux_signal
+import linux_abi: SOMAXCONN, SIG_STATE_INSTALL, SIG_STATE_PENDING, SIG_STATE_READ_FD
+import linux_abi: SIG_STATE_MAP_LOCK, SIG_STATE_FREE_HEAD, SIG_STATE_BUCKETS, SIG_BUCKET_COUNT
+import linux_abi: SIG_NODE_KEY_A, SIG_NODE_KEY_B, SIG_NODE_KIND, SIG_NODE_GATE, SIG_NODE_REFS, SIG_NODE_NEXT, SIG_NODE_SIZE, SIG_SLAB_NODES, SIG_SLAB_SIZE
 
-_CLOSE=3; _POLL=7; _SOCKET=41; _CONNECT=42; _ACCEPT4=288
+_CLOSE=3; _POLL=7; _FSTAT=5; _SOCKET=41; _CONNECT=42; _ACCEPT4=288
 _BIND=49; _LISTEN=50; _GETSOCKNAME=51; _SETSOCKOPT=54; _GETSOCKOPT=55
-_FCNTL=72
+_FCNTL=72; _MMAP=9; _MUNMAP=11; _FUTEX=202
 _NONBLOCK=0x800; _CLOEXEC=1<<19
 
-emit(a *Asm,used uint,pos *Vec<uint>,alloc_pos,free_pos uint) uses alloc:
+emit(a *Asm,used uint,pos *Vec<uint>,alloc_pos,free_pos,signal_off uint) uses alloc:
+ if signal_off!=NO:
+  install,take=x64_linux_signal.emit(a,signal_off)
+  pos[RT_SIGNAL_INSTALL]=install; pos[RT_SIGNAL_TAKE]=take
  timed=rt_bit(used,RT_TCP_TIMED); clock=pos[RT_CLOCK_NS]
- wait=if timed||rt_bit(used,RT_POLL): _wait(a,clock) else: 0
+ gate_acquire=NO; gate_release=NO
+ if signal_off!=NO&&rt_bit(used,RT_TCP_ACCEPT):
+  gate_acquire=_gate_acquire(a,signal_off); gate_release=_gate_release(a,signal_off)
+ wait=if timed||rt_bit(used,RT_POLL)||(signal_off!=NO&&rt_bit(used,RT_TCP_ACCEPT)): _wait(a,clock,signal_off) else: 0
  if rt_bit(used,RT_TCP_LISTEN)||rt_bit(used,RT_TCP_CONN):
   parse=_ipv4(a)
   if rt_bit(used,RT_TCP_LISTEN): pos[RT_TCP_LISTEN]=_socket(a,parse,true)
@@ -18,9 +28,9 @@ emit(a *Asm,used uint,pos *Vec<uint>,alloc_pos,free_pos uint) uses alloc:
    if timed { a.xor32(RCX,RCX); pos[RT_TCP_TIMED]=a.pos() }
    _=_socket(a,parse,false,if timed: wait else: 0,clock)
  if rt_bit(used,RT_TCP_PORT): pos[RT_TCP_PORT]=_port(a)
- if rt_bit(used,RT_TCP_ACCEPT): pos[RT_TCP_ACCEPT]=_accept(a)
+ if rt_bit(used,RT_TCP_ACCEPT): pos[RT_TCP_ACCEPT]=_accept(a,signal_off,wait,gate_acquire,gate_release)
  if rt_bit(used,RT_FD_NB): pos[RT_FD_NB]=_nonblock(a)
- if rt_bit(used,RT_POLL): pos[RT_POLL]=_poll(a,alloc_pos,free_pos,wait)
+ if rt_bit(used,RT_POLL): pos[RT_POLL]=_poll(a,alloc_pos,free_pos,wait,signal_off)
 
 // Static zero-libc target. Accept strict dotted IPv4 and localhost.
 _ipv4(a *Asm) uint:
@@ -56,10 +66,14 @@ _ipv4(a *Asm) uint:
 
 // poll(p,n,ms) with an optional monotonic deadline in R9 for pending connects.
 // Linux syscalls preserve R8, R9 and R10. The caller needs p back in RDI.
-_wait(a *Asm,clock uint) uint:
+_wait(a *Asm,clock,signal_off uint) uint:
  p=a.pos()
  a.sub_i(RSP,8)
  a.mov_rr(R8,RDI); a.mov_rr(R10,RSI)
+ if signal_off != NO:
+  a.store(RSP,0,R10,8); lea_glob(a,R11,signal_off+SIG_STATE_INSTALL); a.load(RAX,R11,0,8); a.cmp_i(RAX,2); inactive=a.jcc_rel32(CC_L)
+  lea_glob(a,R11,signal_off+SIG_STATE_READ_FD); a.load(RAX,R11,0,8); a.store_idx(R8,R10,3,0,RAX,4); a.mov_ri64(RAX,1); a.store_idx(R8,R10,3,4,RAX,2); a.xor32(RAX,RAX); a.store_idx(R8,R10,3,6,RAX,2); a.add_i(R10,1); added=a.jmp_rel32()
+  a.patch_here(inactive); a.mov_ri64(RAX,0xffffffff); a.store_idx(R8,R10,3,0,RAX,4); a.xor32(RAX,RAX); a.store_idx(R8,R10,3,4,RAX,4); a.patch_here(added)
  a.test_(R9,R9); pending=a.jcc_rel32(CC_NE)
  a.test_(RDX,RDX); plain=a.jcc_rel32(CC_LE)
  a.call_pos(clock); a.test_(RAX,RAX); failed=a.jcc_rel32(CC_S)
@@ -75,8 +89,81 @@ _wait(a *Asm,clock uint) uint:
  a.div(RCX); a.mov_rr(RDX,RAX); a.jmp_pos(retry)
  a.patch_here(zero); a.patch_here(expired); a.xor32(RAX,RAX)
  a.patch_here(failed); a.patch_here(error); a.mov_rr(RDI,R8)
- a.patch_here(done); a.add_i(RSP,8); a.ret_()
+ a.patch_here(done)
+ if signal_off != NO:
+  lea_glob(a,R11,signal_off+SIG_STATE_INSTALL); a.load(R11,R11,0,8); a.cmp_i(R11,2); inactive2=a.jcc_rel32(CC_L)
+  a.load(R10,RSP,0,8); a.lea_idx(R11,R8,R10,3,0); a.load(R11,R11,6,2); a.test_(R11,R11); no_revents=a.jcc_rel32(CC_E); a.test_(RAX,RAX); empty=a.jcc_rel32(CC_E); a.sub_i(RAX,1); a.patch_here(empty); a.patch_here(no_revents); a.patch_here(inactive2)
+ a.add_i(RSP,8); a.ret_()
  p
+
+_gate_acquire(a *Asm,state uint) uint:
+ p=a.pos(); a.sub_i(RSP,208); a.store(RSP,0,RDI,8)
+ a.load(RDI,RSP,0,8); a.lea(RSI,RSP,64); sys(a,_FSTAT); a.test_(RAX,RAX); stat_bad=a.jcc_rel32(CC_NE)
+ a.load(RAX,RSP,64,8); a.store(RSP,8,RAX,8); a.load(RAX,RSP,72,8); a.store(RSP,40,RAX,8)
+ a.mov_ri64(RAX,1); a.store(RSP,48,RAX,8); stat_ready=a.jmp_rel32()
+ a.patch_here(stat_bad); a.mov_ri64(RAX,U64_MAX); a.add_i(RSP,208); a.ret_()
+ a.patch_here(stat_ready)
+ map_lock_loop=a.pos(); lea_glob(a,R11,state+SIG_STATE_MAP_LOCK)
+ a.xor32(RAX,RAX); a.mov_ri64(RCX,1); a.lock_cmpxchg32(R11,RCX); map_locked=a.jcc_rel32(CC_E)
+ a.mov_rr(RDI,R11); a.mov_ri64(RSI,128); a.mov_ri64(RDX,1); a.xor32(R10,R10); sys(a,_FUTEX); a.jmp_pos(map_lock_loop)
+ a.patch_here(map_locked)
+ a.load(RAX,RSP,8,8); a.load(RCX,RSP,40,8); a.xor_(RAX,RCX); a.mov_rr(RCX,RAX); a.shr_i(RCX,32); a.xor_(RAX,RCX); a.load(RCX,RSP,48,8); a.xor_(RAX,RCX); a.and_i(RAX,(SIG_BUCKET_COUNT-1) as int)
+ lea_glob(a,R11,state+SIG_STATE_BUCKETS); a.lea_idx(R11,R11,RAX,3,0); a.store(RSP,24,R11,8); a.load(R9,R11,0,8)
+ find=a.pos(); a.test_(R9,R9); missing=a.jcc_rel32(CC_E)
+ a.load(RAX,R9,SIG_NODE_KEY_A,8); a.load(RCX,RSP,8,8); a.cmp(RAX,RCX); miss_a=a.jcc_rel32(CC_NE)
+ a.load(RAX,R9,SIG_NODE_KEY_B,8); a.load(RCX,RSP,40,8); a.cmp(RAX,RCX); miss_b=a.jcc_rel32(CC_NE)
+ a.load(RAX,R9,SIG_NODE_KIND,8); a.load(RCX,RSP,48,8); a.cmp(RAX,RCX); miss_kind=a.jcc_rel32(CC_NE); found_jump=a.jmp_rel32()
+ a.patch_here(miss_a); a.patch_here(miss_b); a.patch_here(miss_kind); a.load(R9,R9,SIG_NODE_NEXT,8); a.jmp_pos(find)
+ a.patch_here(found_jump); a.load(RAX,R9,SIG_NODE_REFS,8); a.add_i(RAX,1); a.store(R9,SIG_NODE_REFS,RAX,8)
+ a.store(RSP,32,R9,8); found_done=a.jmp_rel32()
+ a.patch_here(missing)
+ lea_glob(a,R11,state+SIG_STATE_FREE_HEAD); a.load(R9,R11,0,8); a.test_(R9,R9); have_node=a.jcc_rel32(CC_NE)
+ a.xor32(RDI,RDI); a.mov_ri64(RSI,SIG_SLAB_SIZE); a.mov_ri64(RDX,3); a.mov_ri64(R10,0x22); a.mov_ri64(R8,U64_MAX); a.xor32(R9,R9); sys(a,_MMAP)
+ a.test_(RAX,RAX); map_bad=a.jcc_rel32(CC_S); zero_map=a.jcc_rel32(CC_E)
+ a.mov_rr(R8,RAX); a.mov_rr(R9,RAX); a.mov_ri64(RCX,SIG_SLAB_NODES-1)
+ slab_loop=a.pos(); a.lea(RDX,R9,SIG_NODE_SIZE); a.store(R9,SIG_NODE_NEXT,RDX,8); a.mov_rr(R9,RDX); a.sub_i(RCX,1); a.jcc_pos(CC_NE,slab_loop)
+ a.xor32(RAX,RAX); a.store(R9,SIG_NODE_NEXT,RAX,8); lea_glob(a,R11,state+SIG_STATE_FREE_HEAD); a.store(R11,0,R8,8)
+ slab_ready=a.jmp_rel32()
+ a.patch_here(zero_map); a.xor32(RDI,RDI); a.mov_ri64(RSI,SIG_SLAB_SIZE); sys(a,_MUNMAP)
+ a.patch_here(map_bad); map_error=a.jmp_rel32()
+ node_init=a.pos(); a.patch_here(have_node); a.patch_here(slab_ready); lea_glob(a,R11,state+SIG_STATE_FREE_HEAD); a.load(R9,R11,0,8)
+ a.load(RAX,R9,SIG_NODE_NEXT,8); a.store(R11,0,RAX,8)
+ a.load(RAX,RSP,8,8); a.store(R9,SIG_NODE_KEY_A,RAX,8)
+ a.load(RAX,RSP,40,8); a.store(R9,SIG_NODE_KEY_B,RAX,8)
+ a.load(RAX,RSP,48,8); a.store(R9,SIG_NODE_KIND,RAX,8)
+ a.xor32(RAX,RAX); a.store(R9,SIG_NODE_GATE,RAX,4)
+ a.mov_ri64(RAX,1); a.store(R9,SIG_NODE_REFS,RAX,8)
+ a.load(RAX,RSP,24,8); a.load(RCX,RAX,0,8); a.store(R9,SIG_NODE_NEXT,RCX,8); a.store(RAX,0,R9,8)
+ a.store(RSP,32,R9,8); a.patch_here(found_done)
+ lea_glob(a,R11,state+SIG_STATE_MAP_LOCK); a.xor32(RAX,RAX); a.xchg_m32(R11,RAX)
+ a.mov_rr(RDI,R11); a.mov_ri64(RSI,129); a.mov_ri64(RDX,1); a.xor32(R10,R10); sys(a,_FUTEX)
+ node_lock_loop=a.pos(); a.load(R11,RSP,32,8); a.lea(R11,R11,SIG_NODE_GATE)
+ a.xor32(RAX,RAX); a.mov_ri64(RCX,1); a.lock_cmpxchg32(R11,RCX); node_locked=a.jcc_rel32(CC_E)
+ a.mov_rr(RDI,R11); a.mov_ri64(RSI,128); a.mov_ri64(RDX,1); a.xor32(R10,R10); sys(a,_FUTEX); a.jmp_pos(node_lock_loop)
+ a.patch_here(node_locked); a.load(RAX,RSP,32,8); a.add_i(RSP,208); a.ret_()
+ a.patch_here(map_error); lea_glob(a,R11,state+SIG_STATE_MAP_LOCK); a.xor32(RAX,RAX); a.xchg_m32(R11,RAX)
+ a.mov_rr(RDI,R11); a.mov_ri64(RSI,129); a.mov_ri64(RDX,1); a.xor32(R10,R10); sys(a,_FUTEX)
+ a.mov_ri64(RAX,U64_MAX); a.add_i(RSP,208); a.ret_(); p
+
+_gate_release(a *Asm,state uint) uint:
+ p=a.pos(); a.sub_i(RSP,32); a.store(RSP,0,RDI,8)
+ a.load(R11,RSP,0,8); a.lea(R11,R11,SIG_NODE_GATE); a.xor32(RAX,RAX); a.xchg_m32(R11,RAX)
+ a.mov_rr(RDI,R11); a.mov_ri64(RSI,129); a.mov_ri64(RDX,1); a.xor32(R10,R10); sys(a,_FUTEX)
+ map_lock_loop=a.pos(); lea_glob(a,R11,state+SIG_STATE_MAP_LOCK)
+ a.xor32(RAX,RAX); a.mov_ri64(RCX,1); a.lock_cmpxchg32(R11,RCX); map_locked=a.jcc_rel32(CC_E)
+ a.mov_rr(RDI,R11); a.mov_ri64(RSI,128); a.mov_ri64(RDX,1); a.xor32(R10,R10); sys(a,_FUTEX); a.jmp_pos(map_lock_loop)
+ a.patch_here(map_locked); a.load(R9,RSP,0,8); a.load(RAX,R9,SIG_NODE_REFS,8); a.test_(RAX,RAX); invalid=a.jcc_rel32(CC_E)
+ a.sub_i(RAX,1); a.store(R9,SIG_NODE_REFS,RAX,8); keep=a.jcc_rel32(CC_NE)
+ a.load(RAX,R9,SIG_NODE_KEY_A,8); a.load(RCX,R9,SIG_NODE_KEY_B,8); a.xor_(RAX,RCX); a.mov_rr(RCX,RAX); a.shr_i(RCX,32); a.xor_(RAX,RCX); a.load(RCX,R9,SIG_NODE_KIND,8); a.xor_(RAX,RCX); a.and_i(RAX,(SIG_BUCKET_COUNT-1) as int)
+ lea_glob(a,R11,state+SIG_STATE_BUCKETS); a.lea_idx(R11,R11,RAX,3,0); a.store(RSP,8,R11,8); a.store(RSP,16,R11,8)
+ find=a.pos(); a.load(R11,RSP,16,8); a.load(RCX,R11,0,8); a.cmp(RCX,R9); unlink=a.jcc_rel32(CC_E)
+ a.test_(RCX,RCX); missing=a.jcc_rel32(CC_E); a.lea(R11,RCX,SIG_NODE_NEXT); a.store(RSP,16,R11,8); a.jmp_pos(find)
+ a.patch_here(unlink); a.load(RAX,RCX,SIG_NODE_NEXT,8); a.load(R11,RSP,16,8); a.store(R11,0,RAX,8)
+ lea_glob(a,R11,state+SIG_STATE_FREE_HEAD); a.load(RAX,R11,0,8); a.store(R9,SIG_NODE_NEXT,RAX,8); a.store(R11,0,R9,8)
+ a.patch_here(missing); a.patch_here(keep); a.patch_here(invalid)
+ lea_glob(a,R11,state+SIG_STATE_MAP_LOCK); a.xor32(RAX,RAX); a.xchg_m32(R11,RAX)
+ a.mov_rr(RDI,R11); a.mov_ri64(RSI,129); a.mov_ri64(RDX,1); a.xor32(R10,R10); sys(a,_FUTEX)
+ a.add_i(RSP,32); a.ret_(); p
 
 _finish_connect(a *Asm,wait uint):
  a.test_(R9,R9); blocking=a.jcc_rel32(CC_E)
@@ -148,14 +235,49 @@ _nodelay(a *Asm,fd uint):
  a.mov_rr(RDI,fd); a.mov_ri64(RSI,6); a.mov_ri64(RDX,1)
  a.mov_rr(R10,RSP); a.store(R10,0,RDX,4); a.mov_ri64(R8,4); sys(a,_SETSOCKOPT)
 
-_accept(a *Asm) uint:
- p=prolog(a,1,R12,0,0,16)
- a.mov_ri64(RSI,0); a.mov_ri64(RDX,0); a.mov_ri64(R10,_CLOEXEC); _retry(a,_ACCEPT4)
- norm_sys(a,false); a.test_(RAX,RAX); bad=a.jcc_rel32(CC_S)
- a.mov_rr(R12,RAX); _nodelay(a,R12); a.mov_rr(RAX,R12)
- a.patch_here(bad); epilog(a,1,R12,0,0)
- p
-
+_accept(a *Asm,signal_off,wait,gate_acquire,gate_release uint) uint:
+ if signal_off==NO:
+  p=prolog(a,1,R12,0,0,16)
+  a.mov_ri64(RSI,0); a.mov_ri64(RDX,0); a.mov_ri64(R10,_CLOEXEC); _retry(a,_ACCEPT4)
+  norm_sys(a,false); a.test_(RAX,RAX); bad=a.jcc_rel32(CC_S)
+  a.mov_rr(R12,RAX); _nodelay(a,R12); a.mov_rr(RAX,R12); a.patch_here(bad); epilog(a,1,R12,0,0); return p
+ p=prolog(a,3,R12,R13,R14,64)
+ a.mov_rr(R12,RDI)
+ a.mov_rr(RDI,R12); a.call_pos(gate_acquire); a.cmp_i(RAX,-1); no_gate=a.jcc_rel32(CC_E); a.mov_rr(R14,RAX)
+ a.store(RSP,16,R12,8)
+ a.mov_rr(RDI,R12); a.mov_ri64(RSI,3); sys(a,_FCNTL); a.test_(RAX,RAX); get_bad=a.jcc_rel32(CC_S)
+ a.store(RSP,32,RAX,8); a.test32_i(RAX,_NONBLOCK); nonblocking=a.jcc_rel32(CC_NE); a.or_i(RAX,_NONBLOCK); a.mov_rr(RDX,RAX)
+ a.mov_rr(RDI,R12); a.mov_ri64(RSI,4); sys(a,_FCNTL); a.test_(RAX,RAX); listener_set_bad=a.jcc_rel32(CC_S)
+ poll=a.pos()
+ a.store(RSP,0,R12,4); a.mov_ri64(RAX,1); a.store(RSP,4,RAX,4); a.xor32(RAX,RAX); a.store(RSP,6,RAX,2)
+ a.mov_rr(RDI,RSP); a.mov_ri64(RSI,1); a.mov_ri64(RDX,U64_MAX); a.xor32(R9,R9); a.call_pos(wait)
+ a.test_(RAX,RAX); failed=a.jcc_rel32(CC_S)
+ a.load(R11,RSP,14,2); a.test_(R11,R11); signal_fd=a.jcc_rel32(CC_NE)
+ a.test_(RAX,RAX); no_user=a.jcc_rel32(CC_E)
+ lea_glob(a,R11,signal_off+SIG_STATE_PENDING); a.load(RAX,R11,0,8); a.test_(RAX,RAX); signaled=a.jcc_rel32(CC_NE)
+ a.load(RAX,RSP,6,2); a.test32_i(RAX,1); no_read=a.jcc_rel32(CC_E)
+ a.mov_rr(RDI,R12); a.mov_ri64(RSI,0); a.mov_ri64(RDX,0); a.mov_ri64(R10,_CLOEXEC); sys(a,_ACCEPT4)
+ a.cmp_i(RAX,-11); would_block=a.jcc_rel32(CC_E); a.cmp_i(RAX,-4); interrupted=a.jcc_rel32(CC_E); a.test_(RAX,RAX); bad=a.jcc_rel32(CC_S)
+ a.mov_rr(R12,RAX); _nodelay(a,R12)
+ a.mov_rr(RAX,R12); done=a.jmp_rel32()
+ a.patch_here(no_user); lea_glob(a,R11,signal_off+SIG_STATE_PENDING); a.load(RAX,R11,0,8); a.test_(RAX,RAX); signaled2=a.jcc_rel32(CC_NE)
+ a.patch_here(no_read); a.patch_here(would_block); a.patch_here(interrupted); a.jmp_pos(poll)
+ a.patch_here(signaled); a.patch_here(signaled2); a.patch_here(signal_fd); a.mov_ri64(RAX,-4 as uint); done2=a.jmp_rel32()
+ a.patch_here(failed); a.patch_here(bad); a.mov_ri64(RAX,U64_MAX); done3=a.jmp_rel32()
+ a.patch_here(done); a.patch_here(done2); a.patch_here(done3); a.store(RSP,24,RAX,8); restore_result=a.jmp_rel32()
+ a.patch_here(listener_set_bad); a.mov_ri64(RAX,U64_MAX); a.store(RSP,24,RAX,8); release_listener=a.jmp_rel32()
+ a.patch_here(get_bad); a.mov_ri64(RAX,U64_MAX); a.store(RSP,24,RAX,8); release_get=a.jmp_rel32()
+ a.patch_here(nonblocking); a.mov_rr(RDI,R12); a.mov_ri64(RSI,0); a.mov_ri64(RDX,0); a.mov_ri64(R10,_CLOEXEC); sys(a,_ACCEPT4); norm_sys(a,false)
+ a.test_(RAX,RAX); fast_bad=a.jcc_rel32(CC_S); a.mov_rr(R12,RAX); _nodelay(a,R12); a.mov_rr(RAX,R12); a.patch_here(fast_bad)
+ a.store(RSP,24,RAX,8); fast_done=a.jmp_rel32()
+ a.patch_here(restore_result); a.load(RDI,RSP,16,8); a.mov_ri64(RSI,4); a.load(RDX,RSP,32,8); sys(a,_FCNTL)
+ a.test_(RAX,RAX); restore_bad=a.jcc_rel32(CC_S); a.load(RAX,RSP,24,8); restored=a.jmp_rel32()
+ a.patch_here(restore_bad); a.load(RDI,RSP,24,8); a.test_(RDI,RDI); no_client=a.jcc_rel32(CC_S); sys(a,_CLOSE)
+ a.patch_here(no_client); a.mov_ri64(RAX,U64_MAX); a.store(RSP,24,RAX,8); restore_failed=a.jmp_rel32()
+ a.patch_here(restored); a.patch_here(restore_failed); a.patch_here(release_listener); a.patch_here(release_get); a.patch_here(fast_done)
+ a.load(RAX,RSP,24,8); a.store(RSP,56,RAX,8); a.mov_rr(RDI,R14); a.call_pos(gate_release)
+ a.load(RAX,RSP,56,8); epilog(a,3,R12,R13,R14)
+ a.patch_here(no_gate); epilog(a,3,R12,R13,R14); p
 _port(a *Asm) uint:
  p=prolog(a,0,0,0,0,24)
  a.mov_rr(RSI,RSP); a.lea(RDX,RSP,16); a.mov_ri64(RAX,16); a.store(RDX,0,RAX,4)
@@ -178,15 +300,17 @@ _retry(a *Asm,n uint):
  lp=a.pos(); sys(a,n); a.cmp_i(RAX,-4); a.jcc_pos(CC_E,lp)
 
 // pollfd packs a 32-bit fd and two 16-bit event masks. Keep small waits on stack.
-_poll(a *Asm,alloc_pos,free_pos,wait uint) uint:
+_poll(a *Asm,alloc_pos,free_pos,wait,signal_off uint) uint:
  p=prolog(a,3,R12,R13,R14,152)
  a.cmp_i(RCX,268435456); huge=a.jcc_rel32(CC_A)
  a.mov_rr(R12,RDI); a.mov_rr(R13,RSI); a.mov_rr(R14,RCX); a.store(RSP,128,RDX,8)
  a.mov_ri64(RAX,2147483647); a.cmp(R8,RAX); a.cmovcc(CC_G,R8,RAX)
  a.mov_ri64(RAX,U64_MAX); a.test_(R8,R8); a.cmovcc(CC_S,R8,RAX)
  a.store(RSP,136,R8,8)
- a.mov_rr(RAX,RSP); a.cmp_i(R14,16); small=a.jcc_rel32(CC_BE)
- a.mov_rr(RDI,R14); a.shl_i(RDI,3); a.call_pos(alloc_pos)
+ a.mov_rr(RAX,RSP); a.cmp_i(R14,if signal_off==NO:16 else:15); small=a.jcc_rel32(CC_BE)
+ a.mov_rr(RDI,R14)
+ if signal_off!=NO: a.add_i(RDI,1)
+ a.shl_i(RDI,3); a.call_pos(alloc_pos)
  a.patch_here(small); a.mov_rr(RDI,RAX); a.mov_ri64(RCX,0)
  a.test_(R14,R14); empty=a.jcc_rel32(CC_E)
  fill=a.pos()

@@ -160,6 +160,8 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_s
  sha_off = if need_hs: hs_off + 32 else: argc_off + 16
  crc_off = if need_sha: sha_off + 8 else: sha_off
  heap_base = if need_crc_str: crc_off + 8 else: crc_off
+ signal_off = if a.need_signal: pool.align_u(heap_base, 8) else: ast.NO
+ if a.need_signal: heap_base = signal_off + linux_abi.SIG_STATE_SIZE
  need_cstr = rt_bit(used, RT_STAT) || rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR) || rt_bit(used, RT_READ_DIR) || rt_bit(used, RT_REALPATH)
  need_realloc = need_cap || rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR)
  need_alloc = need_cap || rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_ALLOC) || need_realloc || rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
@@ -206,10 +208,10 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_hs, need_cap, need_crc_s
  if rt_bit(used, RT_REMOVE_DIR): rpos[RT_REMOVE_DIR] = _emit_at(a, cstr_pos, free_pos, _SYS_UNLINKAT, 0x200, false)
  if rt_bit(used, RT_PATH_KIND): rpos[RT_PATH_KIND] = _emit_path_kind(a, cstr_pos, free_pos)
  if rt_bit(used, RT_RENAME): rpos[RT_RENAME] = _emit_rename(a, cstr_pos, free_pos)
- if rt_bit(used, RT_CLOCK_NS) || rt_bit(used, RT_TCP_TIMED) || rt_bit(used, RT_POLL):
+ if rt_bit(used, RT_CLOCK_NS) || rt_bit(used, RT_TCP_TIMED) || rt_bit(used, RT_POLL) || (a.need_signal && rt_bit(used, RT_TCP_ACCEPT)):
   rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
  if rt_bit(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_clock_ms(a)
- x64_linux_net.emit(a,used,&rpos,alloc_pos,free_pos)
+ x64_linux_net.emit(a,used,&rpos,alloc_pos,free_pos,signal_off)
  if rt_bit(used, RT_GETPID): rpos[RT_GETPID] = _leaf_sys(a, _SYS_GETPID)
  if rt_bit(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
  if rt_bit(used, RT_PUTS) || rt_bit(used, RT_EPUTS):

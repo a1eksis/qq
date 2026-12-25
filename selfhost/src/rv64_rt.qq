@@ -1,6 +1,6 @@
 /// Zero-libc static `riscv64-linux` (`ecall`) runtime thunks and ELF64/raw linkers.
 
-import rv_common.*; import rv64_asm.*; import ast.*; import rv64_fs_at
+import rv_common.*; import rv64_asm.*; import ast.*; import rv64_fs_at; import rv64_signal
 import std/bytes
 import linux_abi.*
 
@@ -27,7 +27,7 @@ _rest_s(a *Asm, sz, ns uint):
  a.ld(RA, SP, (sz - 8) as int); a.addi(SP, SP, sz as int); a.ret()
 
 /// Emits used zero-libc Linux RISC-V 64 runtime thunks.
-emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, need_fs_at, has_trap bool, ro *Buf) RtOut uses alloc mem:
+emit_linux_runtime(a *Asm, glob_sz, argc_off, hs_off, used uint, need_fs_at, need_signal, has_trap bool, ro *Buf) RtOut uses alloc mem:
  // Each forward branch stays within one fixed-size runtime routine.
  saved_short = a.short_br; a.short_br = true
  rpos = vec.filled<uint>(RT_COUNT, NO)
@@ -58,7 +58,7 @@ emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, need_fs_at, has_trap boo
   rpos[RT_FILE_SYNC] = a.pos(); full = a.b_fwd(BR_EQ, A1, ZERO)
   _ = _emit_sys_leaf(a, SYS_FDATASYNC); a.patch_j_here(full); _ = _emit_sys_leaf(a, SYS_FSYNC)
  if has_rt(used, RT_TRUNCATE): rpos[RT_TRUNCATE] = _emit_sys_leaf(a, SYS_FTRUNCATE)
- if need_fs_at: rpos[RT_FS_AT] = rv64_fs_at.emit_linux(a)
+ if need_fs_at { rpos[RT_FS_AT] = rv64_fs_at.emit_linux(a) }; sig_off = if need_signal: elf64.align_up(glob_sz - SIG_STATE_SIZE, 8) else: NO; if need_signal { install_pos, take_pos = rv64_signal.emit(a, sig_off); rpos[RT_SIGNAL_INSTALL] = install_pos; rpos[RT_SIGNAL_TAKE] = take_pos }
  if has_rt(used, RT_SEEK): rpos[RT_SEEK] = _emit_sys_leaf(a, SYS_LSEEK)
  if has_rt(used, RT_PREAD): rpos[RT_PREAD] = _emit_sys_leaf(a, SYS_PREAD64)
  if has_rt(used, RT_PWRITE): rpos[RT_PWRITE] = _emit_sys_leaf(a, SYS_PWRITE64)
@@ -79,8 +79,8 @@ emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, need_fs_at, has_trap boo
  if run { rpos[RT_RUN_PROC] = a.pos(); _save_s(a, 48, 3); rv64_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos); _rest_s(a, 48, 3) }
  if cap: rpos[RT_CAPTURE_PROC] = rv64_cap.emit_capture(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, rpos[RT_REALLOC], free_pos, mm_pos)
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)
- if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
- _emit_net(a, ro, used, &rpos, alloc_pos, free_pos)
+ if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL) || (need_signal && has_rt(used, RT_TCP_ACCEPT)): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ _emit_net(a, ro, used, &rpos, alloc_pos, free_pos, sig_off)
  if has_rt(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_clock_ms(a)
  if has_rt(used, RT_GETPID) { p = a.pos(); syscall(a, SYS_GETPID); a.ret(); rpos[RT_GETPID] = p }
  if has_rt(used, RT_PUTS) || has_rt(used, RT_EPUTS):
@@ -100,10 +100,10 @@ emit_linux_runtime(a *Asm, argc_off, hs_off, used uint, need_fs_at, has_trap boo
  a.short_br = saved_short
  RtOut{ok=true err="" rt_pos=rpos}
 
-_emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos uint):
+_emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos, sig_off uint):
  timed = has_rt(used, RT_TCP_TIMED); clock = pos[RT_CLOCK_NS]; wait = NO
- if timed || has_rt(used, RT_POLL):
-  wait = a.pos(); _save_s(a, 48, 3); rv64_net.wait(a, clock); _norm_err(a); _rest_s(a, 48, 3)
+ if timed || has_rt(used, RT_POLL) || (sig_off != NO && has_rt(used, RT_TCP_ACCEPT)):
+  wait = a.pos(); _save_s(a, 48, 3); rv64_net.wait(a, clock, sig_off); _norm_err(a); _rest_s(a, 48, 3)
  if has_rt(used, RT_TCP_LISTEN) || has_rt(used, RT_TCP_CONN) || timed:
   parse = rv64_net.ipv4(a, ro)
   if has_rt(used, RT_TCP_LISTEN):
@@ -117,12 +117,14 @@ _emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos uint):
    _save_s(a, 48, 2); rv64_net.socket(a, parse, false, if timed: wait else: NO, clock); _rest_s(a, 48, 2)
  if has_rt(used, RT_TCP_PORT): pos[RT_TCP_PORT] = rv64_net.port(a)
  if has_rt(used, RT_TCP_ACCEPT):
-  pos[RT_TCP_ACCEPT] = a.pos(); _save_s(a, 32, 1); rv64_net.accept(a); _rest_s(a, 32, 1)
+  gate_acquire = NO; gate_release = NO; if sig_off != NO: { gate_acquire = rv64_net.gate_acquire(a, sig_off); gate_release = a.pos(); rv64_net.gate_release(a, sig_off) }
+  if sig_off == NO { pos[RT_TCP_ACCEPT] = a.pos(); _save_s(a, 32, 1); rv64_net.accept(a, sig_off, wait, gate_acquire, gate_release); _rest_s(a, 32, 1) }
+  else { pos[RT_TCP_ACCEPT] = a.pos(); _save_s(a, 48, 2); rv64_net.accept(a, sig_off, wait, gate_acquire, gate_release); _rest_s(a, 48, 2) }
  if has_rt(used, RT_FD_NB):
   pos[RT_FD_NB] = a.pos(); rv64_net.nonblock(a); _norm_err(a); a.ret()
  if has_rt(used, RT_POLL):
   pos[RT_POLL] = a.pos(); _save_s(a, 176, 3)
-  rv64_net.poll(a, alloc_pos, free_pos, wait); _rest_s(a, 176, 3)
+  rv64_net.poll(a, alloc_pos, free_pos, wait, sig_off); _rest_s(a, 176, 3)
 
 /// Offset-0 stub for flat `riscv64-raw`: saves `ra`/`fp`, calls `init` (returned pair idx), calls `entry`, returns.
 emit_raw_entry(a *Asm, entry, sret_sz uint) uint uses alloc:

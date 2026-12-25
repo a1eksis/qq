@@ -1,0 +1,62 @@
+/// Linux AArch64 async-signal-safe handlers and hidden poll waker.
+import a64_asm.*; import a64_atomic.*; import std/vec
+import linux_abi: SYS_CLOSE, SYS_PIPE2, SYS_RT_SIGACTION, SYS_WRITE, O_CLOEXEC, O_NONBLOCK, SIG_STATE_INSTALL, SIG_STATE_PENDING, SIG_STATE_READ_FD, SIG_STATE_WRITE_FD
+
+_SIG_MASK = 0x4003
+
+_sys(a *Asm, nr uint) uses alloc:
+ a.movz(8, nr, 0); a.emit(0xd4000001)
+
+_glob(a *Asm, rd, off uint) uses alloc:
+ idx = a.reserve_pair(); a.add_fix(FX_GLOB, idx, off, rd, false)
+
+_action(a *Asm, sig, old_off uint, adr *Vec<uint>) uses alloc:
+ p = a.pos(); a.adr(9, 0); adr.push(p); a.str_uoff(9, SP, 8, 16)
+ a.movz(9, 0, 0); a.str_uoff(9, SP, 8, 24); a.str_uoff(9, SP, 8, 32)
+ a.mov_imm64(9, _SIG_MASK); a.str_uoff(9, SP, 8, 40)
+ a.movz(0, sig, 0); a.add_imm(1, SP, 16); a.add_imm(2, SP, old_off); a.movz(3, 8, 0)
+ _sys(a, SYS_RT_SIGACTION)
+
+_restore(a *Asm, sig, old_off uint) uses alloc:
+ a.movz(0, sig, 0); a.add_imm(1, SP, old_off); a.movz(2, 0, 0); a.movz(3, 8, 0)
+ _sys(a, SYS_RT_SIGACTION)
+
+/// Emits install/take thunks and the process-wide handler. Data is zero-filled by the linker.
+pkg emit(a *Asm, state uint) (uint, uint) uses alloc:
+ use adr = vec.new<uint>()
+ install = a.pos(); a.sub_imm(SP, SP, 160); _glob(a, 9, state + SIG_STATE_INSTALL)
+ loop = a.pos(); a.ldaxr(0, 9); a.cmp_imm(0, 2); done = a.reserve(); a.cmp_imm(0, 3); partial = a.reserve()
+ a.cmp_imm(0, 1); a.b_cc(CC_EQ, (loop as int) - (a.pos() as int)); a.cmp_imm(0, 0); a.b_cc(CC_NE, (loop as int) - (a.pos() as int))
+ a.movz(10, 1, 0); a.stlxr(17, 10, 9); a.cbnz(17, (loop as int) - (a.pos() as int))
+ _glob(a, 9, state + SIG_STATE_WRITE_FD); a.ldr_uoff(10, 9, 8, 0); a.cmp_imm(10, 0); reused = a.reserve()
+ a.mov_sp(0, SP); a.mov_imm64(1, O_NONBLOCK | O_CLOEXEC); _sys(a, SYS_PIPE2)
+ a.adds_imm(31, 0, 0); pipe_fail = a.reserve()
+ _glob(a, 9, state + SIG_STATE_READ_FD); a.ldr_uoff(10, SP, 4, 0); a.str_uoff(10, 9, 8, 0)
+ _glob(a, 9, state + SIG_STATE_WRITE_FD); a.ldr_uoff(10, SP, 4, 4); a.add_imm(10, 10, 1); a.str_uoff(10, 9, 8, 0)
+ a.patch_cc_here(reused, CC_NE)
+ // Saved dispositions let a later syscall failure restore earlier handlers.
+ _action(a, 2, 48, &adr); a.cmp_imm(0, 0); fail2 = a.reserve()
+ _action(a, 15, 80, &adr); a.cmp_imm(0, 0); fail15 = a.reserve()
+ _action(a, 1, 112, &adr); a.cmp_imm(0, 0); fail1 = a.reserve()
+ _glob(a, 9, state + SIG_STATE_INSTALL); a.movz(10, 2, 0); a.stlr(10, 9)
+ a.movz(0, 1, 0); installed = a.reserve()
+ a.patch_cc_here(fail2, CC_NE); _glob(a, 9, state + SIG_STATE_INSTALL); a.movz(10, 0, 0); a.stlr(10, 9); a.movz(0, 0, 0); failed2 = a.reserve()
+ // Retain the pipe after a handler was installed. An entered handler may still write during rollback.
+ a.patch_cc_here(fail15, CC_NE); a.movz(10, 0, 0); _restore(a, 2, 48); a.cmp_imm(0, 0); restored2 = a.reserve(); a.movz(10, 1, 0); a.patch_cc_here(restored2, CC_EQ)
+ a.cmp_imm(10, 0); keep15 = a.reserve(); _glob(a, 9, state + SIG_STATE_INSTALL); a.movz(10, 0, 0); a.stlr(10, 9); a.movz(0, 0, 0); failed15 = a.reserve()
+ a.patch_cc_here(fail1, CC_NE); a.movz(10, 0, 0)
+ _restore(a, 15, 80); a.cmp_imm(0, 0); restored15 = a.reserve(); a.movz(10, 1, 0); a.patch_cc_here(restored15, CC_EQ)
+ _restore(a, 2, 48); a.cmp_imm(0, 0); restored2b = a.reserve(); a.movz(10, 1, 0); a.patch_cc_here(restored2b, CC_EQ)
+ a.cmp_imm(10, 0); keep1 = a.reserve(); _glob(a, 9, state + SIG_STATE_INSTALL); a.movz(10, 0, 0); a.stlr(10, 9); a.movz(0, 0, 0); failed1 = a.reserve()
+ a.patch_cc_here(keep15, CC_NE); a.patch_cc_here(keep1, CC_NE); _glob(a, 9, state + SIG_STATE_INSTALL); a.movz(10, 3, 0); a.stlr(10, 9); a.movz(0, 0, 0); retained = a.reserve()
+ a.patch_cc_here(pipe_fail, CC_LT); _glob(a, 9, state + SIG_STATE_INSTALL); a.movz(10, 0, 0); a.stlr(10, 9); a.movz(0, 0, 0); reset = a.reserve()
+ a.patch_b_here(installed); a.patch_b_here(failed2); a.patch_b_here(failed15); a.patch_b_here(failed1); a.patch_b_here(retained); a.patch_b_here(reset)
+ a.add_imm(SP, SP, 160); a.ret()
+ a.patch_cc_here(done, CC_EQ); a.clrex(); a.movz(0, 1, 0); a.add_imm(SP, SP, 160); a.ret()
+ a.patch_cc_here(partial, CC_EQ); a.clrex(); a.movz(0, 0, 0); a.add_imm(SP, SP, 160); a.ret()
+ take = a.pos(); _glob(a, 9, state + SIG_STATE_PENDING); a.movz(1, 0, 0); fetch(a, 1, 0, 9, true); a.ret()
+ handler = a.pos(); a.sub_imm(SP, SP, 16); _glob(a, 9, state + SIG_STATE_PENDING); a.stlr(0, 9)
+ a.str_uoff(0, SP, 1, 0); _glob(a, 9, state + SIG_STATE_WRITE_FD); a.ldr_uoff(0, 9, 8, 0); a.sub_imm(0, 0, 1)
+ a.mov_sp(1, SP); a.movz(2, 1, 0); write = a.pos(); _sys(a, SYS_WRITE); a.adds_imm(31, 0, 4); a.b_cc(CC_EQ, (write as int) - (a.pos() as int)); a.add_imm(SP, SP, 16); a.ret()
+ for p in adr: a.words[p] = encode_adr(9, ((handler as int) - (p as int)) * 4) as word
+ (install, take)

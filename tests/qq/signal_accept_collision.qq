@@ -1,0 +1,84 @@
+import std/par; import std/sync; import std/vec
+import std/signal
+
+const _ACCEPT_FAILED = 0xffff_ffff_ffff_ffff
+
+_fd_nonblock(fd int) bool uses io mem:
+ info=open_fd(f"/proc/self/fdinfo/{fd}",0,0)
+ if info<0: return false
+ b byte[128]
+ n=read_fd(info as uint,b.ptr,128)
+ _=close_fd(info as uint)
+ if n<=0: return false
+ i=0; while i<(n as uint)&&b[i]!='\n': i+=1
+ if i+7>n as uint: return false
+ i+=1
+ if b[i]!='f'||b[i+1]!='l'||b[i+2]!='a'||b[i+3]!='g'||b[i+4]!='s'||b[i+5]!=':': return false
+ i+=6
+ while i<(n as uint)&&(b[i]==' '||b[i]=='\t'): i+=1
+ flags=0; digits=0
+ while i<(n as uint)&&'0'<=b[i]<='7':
+  flags=flags*8+(b[i]-'0') as uint
+  i+=1; digits+=1
+ digits>0&&(flags&0x800)!=0
+
+struct _AcceptCollision: fd int, ready par.Shared<sync.Atomic>, result par.Shared<sync.Atomic>
+
+_accept_collision(a _AcceptCollision) uses io net sync:
+ a.ready.as_ref().store(1)
+ c=tcp_accept(a.fd)
+ a.result.as_ref().store(if c>=0: (c as uint)+1 else: _ACCEPT_FAILED)
+ if c>=0: _=close_fd(c as uint)
+
+main() int uses alloc io mem net sync:
+ if !signal.install(): return 90
+ a=tcp_listen("127.0.0.1",0); if a<0: return 91
+ fillers=vec.new<int>()
+ for _ in 0..255:
+  f=open_fd("/dev/null",0,0)
+  if f<0: { _=close_fd(a as uint); return 92 }
+  fillers.push(f)
+ b=tcp_listen("127.0.0.1",0)
+ if b<0||b-a!=256:
+  for f in fillers: _=close_fd(f as uint)
+  fillers.close(); _=close_fd(a as uint)
+  return 93
+ for f in fillers: _=close_fd(f as uint)
+ fillers.close()
+ scope=par.scope()
+ ar=par.shared(sync.atomic(0)); ad=par.shared(sync.atomic(0))
+ br=par.shared(sync.atomic(0)); bd=par.shared(sync.atomic(0))
+ scope.go(_accept_collision,_AcceptCollision{fd=a ready=ar.clone() result=ad.clone()})?
+ for _ in 0..100:
+  if ar.as_ref().load()!=0: break
+  sleep_ns(1_000_000)
+ gate_held=false
+ for _ in 0..1000:
+  if _fd_nonblock(a): { gate_held=true; break }
+  if ad.as_ref().load()!=0: break
+  sleep_ns(1_000_000)
+ if !gate_held:
+  peer_a=tcp_connect("127.0.0.1",tcp_local_port(a) as uint,false,1000)
+  if peer_a>=0: _=close_fd(peer_a as uint)
+  scope.wait(); _=close_fd(a as uint); _=close_fd(b as uint)
+  return 95
+ peer_b=tcp_connect("127.0.0.1",tcp_local_port(b) as uint,false,1000)
+ if peer_b<0:
+  peer_a=tcp_connect("127.0.0.1",tcp_local_port(a) as uint,false,1000)
+  if peer_a>=0: _=close_fd(peer_a as uint)
+  scope.wait(); _=close_fd(a as uint); _=close_fd(b as uint)
+  return 94
+ scope.go(_accept_collision,_AcceptCollision{fd=b ready=br.clone() result=bd.clone()})?
+ for _ in 0..1000:
+  if bd.as_ref().load()!=0: break
+  sleep_ns(1_000_000)
+ b_result=bd.as_ref().load()
+ fast=b_result!=0&&b_result!=_ACCEPT_FAILED
+ peer_a=tcp_connect("127.0.0.1",tcp_local_port(a) as uint,false,1000)
+ scope.wait()
+ a_result=ad.as_ref().load()
+ ok=fast&&a_result!=0&&a_result!=_ACCEPT_FAILED&&b_result!=_ACCEPT_FAILED&&peer_a>=0
+ if peer_a>=0: _=close_fd(peer_a as uint)
+ _=close_fd(peer_b as uint); _=close_fd(a as uint); _=close_fd(b as uint)
+ if !ok: return 95
+ 0

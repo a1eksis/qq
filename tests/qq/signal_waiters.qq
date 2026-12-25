@@ -1,0 +1,27 @@
+import std/sync
+
+struct WaitState: wakes sync.Atomic, takes sync.Atomic, observed sync.Atomic
+
+_wait_signal(raw uint) uses io mem net sync:
+ s=raw as *WaitState
+ fds int[1]=[-1]; events uint[1]=[0]; ready uint[1]=[0]
+ if poll_fds(fds.ptr,events.ptr,ready.ptr,0,-1)==0:
+  sig=signal_take() as int
+  _=s.takes.inc()
+  if sig!=0: _=s.observed.inc()
+  _=s.wakes.inc()
+
+main() int uses alloc io mem net sync:
+ if signal_install()==0: return 91
+ state=WaitState{wakes=sync.atomic(0) takes=sync.atomic(0) observed=sync.atomic(0)}
+ a=thread_spawn(_wait_signal,(&state) as uint)
+ b=thread_spawn(_wait_signal,(&state) as uint)
+ if a==0||b==0: return 92
+ puts("ready")
+ i=0
+ while i<3000&&state.wakes.load()!=2:
+  sleep_ns(1_000_000); i+=1
+ _=thread_join(a); _=thread_join(b)
+ if state.wakes.load()!=2: return 93
+ if state.takes.load()!=2||state.observed.load()!=1: return 94
+ 0

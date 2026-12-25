@@ -58,6 +58,8 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
         Getenv => "qq_getenv",
         UnixMs => "qq_unix_ms",
         ClockMs => "qq_clock_ms",
+        SignalInstall => "qq_signal_install",
+        SignalTake => "qq_signal_take",
         Exit => "qq_exit",
         AtomicLoad => "qq_at_ld",
         AtomicStore => "qq_at_st",
@@ -230,6 +232,8 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
     // Portable C11 serializes ordinary qq words without casting them to atomic objects.
     let at = u.rt.iter().any(|r| r.is_atomic());
     let mu = u.any(&[MutexNew, MutexFree, MutexLock, MutexUnlock, CondWait]);
+    let signal_waits = u.has(SignalInstall) && !library;
+    if u.any(&[SignalInstall, SignalTake]) { super::signal::emit_runtime_helpers(s, u, library); }
     if at || mu || u.has(HashSeed) {
         s.push_str("#ifndef QQ_SHARED\n#define QQ_SHARED static\n#endif\n");
     }
@@ -284,7 +288,7 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
         (u.any(&[TcpListen, TcpAccept, TcpConnect]), "static int qq_sock_cloexec(void) {\n#ifdef SOCK_CLOEXEC\n return socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);\n#else\n int fd = socket(AF_INET, SOCK_STREAM, 0);\n if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { close(fd); return -1; }\n return fd;\n#endif\n}\n"),
         (u.has(TcpListen), "static uint64_t qq_tcp_listen(uint64_t hp, uint64_t hl, uint64_t port) { if (port > 65535ULL) return UINT64_MAX; int fd = qq_sock_cloexec(); if (fd < 0) return UINT64_MAX; int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)); struct sockaddr_in sa; memset(&sa, 0, sizeof(sa)); sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); if (hl == 0) { sa.sin_addr.s_addr = htonl(INADDR_ANY); } else { char *h = qq_cstr(hp, hl); int ok = inet_pton(AF_INET, h, &sa.sin_addr); free(h); if (ok != 1) { close(fd); return UINT64_MAX; } } if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 || listen(fd, SOMAXCONN) < 0) { close(fd); return UINT64_MAX; } return (uint64_t)(int64_t)fd; }\n"),
         (u.has(TcpLocalPort), "static uint64_t qq_tcp_port(uint64_t fd) { struct sockaddr_in sa; socklen_t sl = sizeof(sa); if (getsockname((int)fd, (struct sockaddr*)&sa, &sl) < 0) return UINT64_MAX; return (uint64_t)ntohs(sa.sin_port); }\n"),
-        (u.has(TcpAccept), "static uint64_t qq_tcp_accept(uint64_t fd) { int c;\n#if defined(__linux__) || defined(__FreeBSD__)\n do { c = accept4((int)fd, NULL, NULL, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);\n#else\n do { c = accept((int)fd, NULL, NULL); } while (c < 0 && errno == EINTR);\n if (c >= 0 && fcntl(c, F_SETFD, FD_CLOEXEC) != 0) { close(c); return UINT64_MAX; }\n#endif\n if (c >= 0) qq_nosigpipe(c); return (uint64_t)(int64_t)c; }\n"),
+        (u.has(TcpAccept) && !signal_waits, "static uint64_t qq_tcp_accept(uint64_t fd) { int c;\n#if defined(__linux__) || defined(__FreeBSD__)\n do { c = accept4((int)fd, NULL, NULL, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);\n#else\n do { c = accept((int)fd, NULL, NULL); } while (c < 0 && errno == EINTR);\n if (c >= 0 && fcntl(c, F_SETFD, FD_CLOEXEC) != 0) { close(c); return UINT64_MAX; }\n#endif\n if (c >= 0) qq_nosigpipe(c); return (uint64_t)(int64_t)c; }\n"),
         (u.any(&[TcpConnect, PollFds]), "static int qq_wait_ms(struct pollfd *p, nfds_t n, int ms, uint64_t end) {
  for(;;){
   if(ms>0){
@@ -321,11 +325,13 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
         (u.has(FdSetNonblock), "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic uint64_t qq_set_nb(uint64_t fd, uint64_t nb) {\n#ifdef __APPLE__\n int on = nb != 0; if (ioctl((int)fd, FIONBIO, &on) == 0) return 0;\n#endif\n int fl = fcntl((int)fd, F_GETFL, 0); if (fl < 0) return UINT64_MAX; return fcntl((int)fd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK)) < 0 ? UINT64_MAX : 0ULL; }\n"),
         // A library can unload while its host still owns live threads.
         (u.has(PollFds), if library { "static struct pollfd *qq_poll_reserve(size_t n, void **tmp) { return *tmp = malloc(n * sizeof(struct pollfd)); }\n" } else { include_str!("poll.c") }),
-        (u.has(PollFds), "static uint64_t qq_poll(uint64_t fp, uint64_t ep, uint64_t rp, uint64_t n, uint64_t to) { if (n > 268435456ULL || n > ~(size_t)0 / sizeof(struct pollfd)) return UINT64_MAX; void *tmp = NULL; struct pollfd small[32], *pf = n <= 32 ? small : qq_poll_reserve((size_t)n, &tmp); if (!pf) return UINT64_MAX; for (uint64_t i = 0; i < n; i++) { uint64_t fd, ev; memcpy(&fd, (const uint8_t*)(uintptr_t)fp + i * 8, 8); memcpy(&ev, (const uint8_t*)(uintptr_t)ep + i * 8, 8); pf[i].fd = (int)fd; pf[i].events = (short)((ev & 1 ? POLLIN : 0) | (ev & 2 ? POLLOUT : 0)); pf[i].revents = 0; } int64_t ti = (int64_t)to; int t = ti < 0 ? -1 : ti > 2147483647LL ? 2147483647 : (int)ti; int rc = qq_wait_ms(pf, (nfds_t)n, t, 0); if (rc >= 0) { for (uint64_t i = 0; i < n; i++) { short rv = rc ? pf[i].revents : 0; uint64_t out = (rv & POLLIN ? 1ULL : 0) | (rv & POLLOUT ? 2ULL : 0) | (rv & (POLLERR | POLLNVAL) ? 4ULL : 0) | (rv & POLLHUP ? 8ULL : 0); memcpy((uint8_t*)(uintptr_t)rp + i * 8, &out, 8); } } if (tmp) free(tmp); return (uint64_t)(int64_t)rc; }\n"),
+        (u.has(PollFds) && !signal_waits, "static uint64_t qq_poll(uint64_t fp, uint64_t ep, uint64_t rp, uint64_t n, uint64_t to) { if (n > 268435456ULL || n > ~(size_t)0 / sizeof(struct pollfd)) return UINT64_MAX; void *tmp = NULL; struct pollfd small[32], *pf = n <= 32 ? small : qq_poll_reserve((size_t)n, &tmp); if (!pf) return UINT64_MAX; for (uint64_t i = 0; i < n; i++) { uint64_t fd, ev; memcpy(&fd, (const uint8_t*)(uintptr_t)fp + i * 8, 8); memcpy(&ev, (const uint8_t*)(uintptr_t)ep + i * 8, 8); pf[i].fd = (int)fd; pf[i].events = (short)((ev & 1 ? POLLIN : 0) | (ev & 2 ? POLLOUT : 0)); pf[i].revents = 0; } int64_t ti = (int64_t)to; int t = ti < 0 ? -1 : ti > 2147483647LL ? 2147483647 : (int)ti; int rc = qq_wait_ms(pf, (nfds_t)n, t, 0); if (rc >= 0) { for (uint64_t i = 0; i < n; i++) { short rv = rc ? pf[i].revents : 0; uint64_t out = (rv & POLLIN ? 1ULL : 0) | (rv & POLLOUT ? 2ULL : 0) | (rv & (POLLERR | POLLNVAL) ? 4ULL : 0) | (rv & POLLHUP ? 8ULL : 0); memcpy((uint8_t*)(uintptr_t)rp + i * 8, &out, 8); } } if (tmp) free(tmp); return (uint64_t)(int64_t)rc; }\n"),
     ];
     for (cond, code) in table {
         if cond { s.push_str(code); }
     }
+    if signal_waits && u.has(TcpAccept) { super::signal::emit_accept_helper(s); }
+    if signal_waits && u.has(PollFds) { super::signal::emit_poll_helper(s); }
 }
 
 fn emit_crc32_helper(s: &mut String, u: &Used) {

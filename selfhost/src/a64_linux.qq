@@ -1,6 +1,6 @@
 /// Zero-libc static `aarch64-linux` (`svc #0`) runtime thunks, `_start`, and ELF64/raw linkers.
 
-import a64_asm.*; import a64_rt.*; import ast.*; import a64_fs_at
+import a64_asm.*; import a64_rt.*; import ast.*; import a64_fs_at; import a64_linux_signal
 import std/bytes
 import linux_abi.*
 
@@ -10,7 +10,8 @@ pkg const AT_FDCWD_INV = 99 // ~99 == -100 (AT_FDCWD)
 struct LinuxRtOut: ok bool, err str, rt RtOut
 struct LinkOut: ok bool, err str, buf Buf
 
-pkg has_rt(mask, id uint) bool: (mask & (1 << id)) != 0
+// Higher runtime IDs have separate flags. A shift by 65 would test RT_ALLOC.
+pkg has_rt(mask, id uint) bool: id < 64 && (mask & (1 << id)) != 0
 pkg svc(a *Asm, nr uint) uses alloc { a.movz(_X8, nr, 0); a.emit(0xd4000001) } // svc #0
 /// Converts Linux `-errno` (`-4095..=-1`) in X0 into `-1`.
 pkg norm_err(a *Asm) uses alloc { a.adds_imm(31, 0, 4095); a.movn(9, 0, 0); a.csel(0, 9, 0, CC_HS) }
@@ -20,11 +21,13 @@ _link_err(msg str) LinkOut: LinkOut{ok=false err=msg buf=str.buf_new()}
 const _UNSUPPORTED = "aarch64-linux does not support requested runtime operation"
 
 /// Emits used zero-libc Linux AArch64 runtime thunks; returns `ok=false` on unsupported ops.
-emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at bool, ro *Buf) LinuxRtOut uses alloc mem:
+emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra, need_cap, need_fs_at, need_signal bool, ro *Buf) LinuxRtOut uses alloc mem:
  if (used & 1) != 0: return _rt_err(_UNSUPPORTED)
  argc_off = linux_abi.argc_offset(glob_sz, need_cap || has_rt(used, RT_RUN_PROC))
  need_hs = has_rt(used, RT_HASH_SEED); hs_off = if need_hs: align_up(argc_off + 16, 8) else: 0
  heap_base = if need_hs: hs_off + 32 else: argc_off + 16
+ signal_off = if need_signal: align_up(heap_base, 8) else: NO
+ if need_signal: heap_base = signal_off + SIG_STATE_SIZE
  rpos = vec.filled<uint>(RT_COUNT + 1, NO)
  rimp = vec.new<uint>()
  need_cstr = has_rt(used, RT_STAT) || has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC)
@@ -87,9 +90,10 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if has_rt(used, RT_GETENV) || has_rt(used, RT_RUN_PROC) || need_cap: rpos[RT_GETENV] = a64_linux_args.emit_getenv(a, argc_off)
  if has_rt(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = a64_linux_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos)
  if need_cap: rpos[RT_COUNT] = a64_linux_cap.emit_capture(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, rpos[RT_REALLOC], free_pos, mm_pos)
- if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL):
+ if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL) || (need_signal && has_rt(used, RT_TCP_ACCEPT)):
   rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
- a64_linux_net.emit(a, used, &rpos, alloc_pos, free_pos)
+ if need_signal { install_pos, take_pos = a64_linux_signal.emit(a, signal_off); rpos[RT_SIGNAL_INSTALL] = install_pos; rpos[RT_SIGNAL_TAKE] = take_pos }
+ a64_linux_net.emit(a, used, &rpos, alloc_pos, free_pos, signal_off)
  if has_rt(used, RT_UNIX_MS):
   rpos[RT_UNIX_MS] = a.pos()
   a.sub_imm(SP, SP, 16)

@@ -1,0 +1,390 @@
+/// CGen process signal handlers and a pollable wake descriptor.
+import ast.*; import cgen.*; import reach; import tys.*
+
+_builtin_e(sm *Sema, id, bid uint) bool:
+ ctx=sm.ctx
+ if id==NO || id>=ctx.exprs.len: return false
+ ex=ctx.exprs[id]; k=ex.kind
+ if k==EK_CALL && ex.a<sm.einfo.len && sm.einfo[ex.a].rk==RK_BUILTIN && sm.einfo[ex.a].r1==bid: return true
+ if k in EK_UNARY,EK_CAST: return _builtin_e(sm,ex.b,bid)
+ if k==EK_BINARY: return _builtin_e(sm,ex.b,bid) || _builtin_e(sm,ex.c,bid)
+ if k in EK_INDEX,EK_COALESCE: return _builtin_e(sm,ex.a,bid) || _builtin_e(sm,ex.b,bid)
+ if k in EK_ADDROF,EK_DEREF,EK_FIELD,EK_TRY: return _builtin_e(sm,ex.a,bid)
+ if k==EK_SLICE: return _builtin_e(sm,ex.a,bid) || _builtin_e(sm,ex.b,bid) || _builtin_e(sm,ex.c,bid)
+ if k==EK_CALL:
+  if _builtin_e(sm,ex.a,bid): return true
+  for i..ex.ival: if _builtin_e(sm,ctx.cargs[ex.d+i].val,bid): return true
+ elif k in EK_CHAINED,EK_ARRAY:
+  for i..ex.b: if _builtin_e(sm,ctx.ids[ex.a+i],bid): return true
+ elif k==EK_FSTR:
+  for i..ex.c: if _builtin_e(sm,ctx.ids[ex.a+i],bid): return true
+ elif k==EK_IN:
+  if _builtin_e(sm,ex.a,bid): return true
+  for i..ex.c: if _builtin_e(sm,ctx.ids[ex.b+i],bid): return true
+ elif k==EK_STRUCT:
+  for i..ex.c: if _builtin_e(sm,ctx.lfields[ex.b+i].val,bid): return true
+ elif k==EK_IF: return _builtin_if(sm,ex.a,bid)
+ elif k==EK_MATCH: return _builtin_match(sm,ex.a,ex.b,ex.c,bid)
+ elif k==EK_CATCH:
+  if _builtin_e(sm,ex.a,bid): return true
+  for i..ex.c { ca=ctx.carms[ex.b+i]; if _builtin_ss(sm,ca.b_s,ca.b_n,bid): return true }
+ elif k==EK_TRUST: return _builtin_ss(sm,ex.a,ex.b,bid)
+ false
+
+_builtin_if(sm *Sema,id,bid uint) bool:
+ ctx=sm.ctx; d=ctx.ifs[id]
+ if _builtin_e(sm,d.cond,bid) || _builtin_ss(sm,d.th_s,d.th_n,bid): return true
+ for i..d.el_n { el=ctx.elifs[d.el_s+i]; if _builtin_e(sm,el.cond,bid) || _builtin_ss(sm,el.b_s,el.b_n,bid): return true }
+ _builtin_ss(sm,d.eb_s,d.eb_n,bid)
+
+_builtin_match(sm *Sema,scrut,a_s,a_n,bid uint) bool:
+ if _builtin_e(sm,scrut,bid): return true
+ for i..a_n { ar=sm.ctx.arms[a_s+i]; if _builtin_ss(sm,ar.b_s,ar.b_n,bid): return true }
+ false
+
+_builtin_es(sm *Sema,s,n,bid uint) bool:
+ for i..n: if _builtin_e(sm,sm.ctx.ids[s+i],bid): return true
+ false
+
+_builtin_ss(sm *Sema,s,n,bid uint) bool:
+ ctx=sm.ctx
+ for i..n:
+  st=ctx.stmts[ctx.ids[s+i]]
+  if st.kind in SK_EXPR,SK_INCDEC,SK_WITH,SK_USE:
+   if _builtin_e(sm,st.a,bid): return true
+  elif st.kind==SK_DECL { if _builtin_e(sm,st.b,bid): return true }
+  elif st.kind==SK_UNPACK { if _builtin_e(sm,st.c,bid): return true }
+  elif st.kind==SK_ASSIGN { if _builtin_e(sm,st.a,bid) || _builtin_e(sm,st.c,bid): return true }
+  elif st.kind in SK_RETURN,SK_FAIL { if _builtin_e(sm,st.a,bid): return true }
+  elif st.kind==SK_GUARD { if _builtin_e(sm,st.a,bid) || ((st.b in GK_RETURN,GK_FAIL) && _builtin_e(sm,st.c,bid)): return true }
+  elif st.kind==SK_IF { if _builtin_if(sm,st.a,bid): return true }
+  elif st.kind==SK_WHILE:
+   if _builtin_e(sm,st.a,bid) || _builtin_ss(sm,st.b,st.c,bid): return true
+   for q..st.f: if _builtin_e(sm,ctx.ids[st.e+q],bid): return true
+  elif st.kind in SK_FOR_RANGE,SK_FOR_ITER:
+   if _builtin_e(sm,st.a,bid) || _builtin_e(sm,st.b,bid) || (st.filter!=NO && _builtin_e(sm,st.filter,bid)) || _builtin_ss(sm,st.c,st.d,bid): return true
+   for q..st.f: if _builtin_e(sm,ctx.ids[st.e+q],bid): return true
+  elif st.kind==SK_MATCH { if _builtin_match(sm,st.a,st.b,st.c,bid): return true }
+  elif st.kind in SK_DEFER,SK_TRUST { if _builtin_ss(sm,st.a,st.b,bid): return true }
+ false
+
+_uses(g *CGen, name str, bid uint) bool uses alloc:
+ if !has(g,bid): return false
+ sm=g.sm
+ entry=NO
+ for fid..sm.fns.len:
+  f=sm.fns[fid]
+  if f.name=="main" && f.recv==NO && f.module<sm.ctx.mods.len && !sm.ctx.mods[f.module].is_std: { entry=fid; break }
+ if entry==NO: return false
+ r=reach.compute(sm,entry,false)
+ used=false
+ for fid..r.fn_live.len:
+  if !r.fn_live[fid]: continue
+  f=sm.fns[fid]
+  if f.name==name && f.module<sm.ctx.mods.len:
+   m=sm.ctx.mods[f.module]
+   if m.is_std && m.name=="signal": { used=true; break }
+  if !used && (_builtin_ss(sm,f.body_s,f.body_n,bid) || _builtin_es(sm,f.req_s,f.req_n,bid) || _builtin_es(sm,f.ens_s,f.ens_n,bid)): { used=true; break }
+ for gid..r.glob_live.len: if r.glob_live[gid] && _builtin_e(sm,sm.globals[gid].val,bid): { used=true; break }
+ r.close()
+ used
+
+pkg has_install(g *CGen) bool: _uses(g,"install",BI_SIGNAL_INSTALL)
+pkg has_take(g *CGen) bool: _uses(g,"take",BI_SIGNAL_TAKE)
+
+pkg emit(g *CGen, library bool) uses alloc mem:
+ install = if library: has(g,BI_SIGNAL_INSTALL) else: _uses(g,"install",BI_SIGNAL_INSTALL)
+ take = if library: has(g,BI_SIGNAL_TAKE) else: _uses(g,"take",BI_SIGNAL_TAKE)
+ if library:
+  if install: cgen.w(g, "static uint64_t qq_signal_install(void){return 0;}\n")
+  if take: cgen.w(g, "static uint64_t qq_signal_take(void){return 0;}\n")
+  return
+ if !install:
+  if take: cgen.w(g, "static uint64_t qq_signal_take(void){return 0;}\n")
+  return
+ if has(g, BI_TCP_ACCEPT) || has(g, BI_POLL): cgen.w(g, "#define QQ_SIGNAL_WAKE 1\n")
+ if has(g, BI_TCP_ACCEPT): cgen.w(g, "#define QQ_SIGNAL_ACCEPT 1\n")
+ if take: cgen.w(g, "#define QQ_SIGNAL_TAKE 1\n")
+ cgen.w(g, r"#include <stdatomic.h>
+#include <signal.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#ifdef QQ_SIGNAL_ACCEPT
+#include <pthread.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#endif
+#endif
+#ifndef QQ_SHARED
+#define QQ_SHARED static
+#endif
+QQ_SHARED _Atomic int qq_signal_pending, qq_signal_state;
+#ifdef _WIN32
+static BOOL WINAPI qq_signal_console(DWORD event) {
+ int sig;
+ switch(event){
+  case CTRL_C_EVENT: case CTRL_BREAK_EVENT: sig=SIGINT; break;
+  case CTRL_CLOSE_EVENT: case CTRL_LOGOFF_EVENT: case CTRL_SHUTDOWN_EVENT: sig=SIGTERM; break;
+  default: return FALSE;
+ }
+ atomic_store_explicit(&qq_signal_pending,sig,memory_order_relaxed);
+ return TRUE;
+}
+static inline int qq_signal_wait_fd(void){return -1;}
+static inline uint64_t qq_signal_install(void) {
+#if ATOMIC_INT_LOCK_FREE != 2
+ return 0;
+#else
+ for(;;){
+  int state=atomic_load_explicit(&qq_signal_state,memory_order_acquire);
+  if(state==2)return 1;
+  if(state==1)continue;
+  int expected=0;
+  if(atomic_compare_exchange_weak_explicit(&qq_signal_state,&expected,1,memory_order_acq_rel,memory_order_acquire))break;
+ }
+ uint64_t ok=SetConsoleCtrlHandler(qq_signal_console,TRUE)?1:0;
+ atomic_store_explicit(&qq_signal_state,ok?2:0,memory_order_release);
+ return ok;
+#endif
+}
+#else
+QQ_SHARED _Atomic int qq_signal_rfd, qq_signal_wfd;
+static void qq_signal_handler(int sig) {
+ int saved=errno;
+ atomic_store_explicit(&qq_signal_pending,sig,memory_order_relaxed);
+ int fd=atomic_load_explicit(&qq_signal_wfd,memory_order_relaxed)-1;
+ if(fd>=0){unsigned char b=1;ssize_t n;do{n=write(fd,&b,1);}while(n<0&&errno==EINTR);}
+ errno=saved;
+}
+static int qq_signal_make_pipe(void) {
+ if(atomic_load_explicit(&qq_signal_rfd,memory_order_relaxed)&&
+    atomic_load_explicit(&qq_signal_wfd,memory_order_relaxed))return 1;
+ int fds[2];
+#if defined(__linux__)
+ if(pipe2(fds,O_NONBLOCK|O_CLOEXEC)!=0)return 0;
+#else
+ if(pipe(fds)!=0)return 0;
+ for(int i=0;i<2;i++){
+  int fl=fcntl(fds[i],F_GETFL,0),df=fcntl(fds[i],F_GETFD,0);
+  if(fl<0||df<0||fcntl(fds[i],F_SETFL,fl|O_NONBLOCK)<0||fcntl(fds[i],F_SETFD,df|FD_CLOEXEC)<0){close(fds[0]);close(fds[1]);return 0;}
+ }
+#endif
+ atomic_store_explicit(&qq_signal_rfd,fds[0]+1,memory_order_relaxed);
+ atomic_store_explicit(&qq_signal_wfd,fds[1]+1,memory_order_relaxed);
+ return 1;
+}
+static int qq_signal_wake_pipe(void) {
+ int encoded=atomic_load_explicit(&qq_signal_wfd,memory_order_relaxed);
+ if(!encoded)return 0;
+ unsigned char b=1;ssize_t n;
+ do{n=write(encoded-1,&b,1);}while(n<0&&errno==EINTR);
+ return n==1||(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK));
+}
+#ifdef QQ_SIGNAL_WAKE
+static inline int qq_signal_wait_fd(void) {
+ return atomic_load_explicit(&qq_signal_state,memory_order_acquire)>=2
+  ? atomic_load_explicit(&qq_signal_rfd,memory_order_relaxed)-1 : -1;
+}
+#endif
+static inline uint64_t qq_signal_install(void) {
+#if ATOMIC_INT_LOCK_FREE != 2
+ return 0;
+#else
+ for(;;){
+  int state=atomic_load_explicit(&qq_signal_state,memory_order_acquire);
+  if(state==2)return 1;
+  if(state==3)return 0;
+  if(state==1)continue;
+  int expected=0;
+  if(atomic_compare_exchange_weak_explicit(&qq_signal_state,&expected,1,memory_order_acq_rel,memory_order_acquire))break;
+ }
+ if(!qq_signal_make_pipe())goto failed;
+ if(atomic_load_explicit(&qq_signal_pending,memory_order_acquire)&&!qq_signal_wake_pipe())goto failed;
+ struct sigaction sa={0},old_int,old_term,old_hup;
+ sa.sa_handler=qq_signal_handler;
+ sigemptyset(&sa.sa_mask);
+ sigaddset(&sa.sa_mask,SIGINT);sigaddset(&sa.sa_mask,SIGTERM);sigaddset(&sa.sa_mask,SIGHUP);
+ int installed=0;
+ if(sigaction(SIGINT,&sa,&old_int)!=0)goto first_failed;
+ installed=1;
+ if(sigaction(SIGTERM,&sa,&old_term)!=0)goto partial_failed;
+ installed=2;
+ if(sigaction(SIGHUP,&sa,&old_hup)!=0)goto partial_failed;
+ atomic_store_explicit(&qq_signal_state,2,memory_order_release);
+ return 1;
+partial_failed:
+ {
+  int restore_failed=0;
+  if(installed>=2&&sigaction(SIGTERM,&old_term,NULL)!=0)restore_failed=1;
+  if(installed>=1&&sigaction(SIGINT,&old_int,NULL)!=0)restore_failed=1;
+  atomic_store_explicit(&qq_signal_state,restore_failed?3:0,memory_order_release);
+ }
+ return 0;
+first_failed:
+failed:
+ atomic_store_explicit(&qq_signal_state,0,memory_order_release);
+ return 0;
+#endif
+}
+#endif
+#ifdef QQ_SIGNAL_TAKE
+static inline uint64_t qq_signal_take(void) {
+ // Keep the wake descriptor readable so every blocked waiter can observe cancellation.
+ return (uint64_t)atomic_exchange_explicit(&qq_signal_pending,0,memory_order_acq_rel);
+}
+#endif
+");
+ if has(g, BI_TCP_ACCEPT):
+  cgen.w(g, r"#ifndef _WIN32
+typedef struct qq_signal_accept_gate_node {
+ uint64_t key_a,key_b,key_kind;
+ size_t refs;
+ pthread_mutex_t gate;
+ struct qq_signal_accept_gate_node *next;
+} qq_signal_accept_gate_node;
+#define QQ_SIGNAL_ACCEPT_BUCKETS 64
+#ifdef QQ_SECONDARY
+extern pthread_mutex_t qq_signal_accept_map_lock;
+#else
+QQ_SHARED pthread_mutex_t qq_signal_accept_map_lock=PTHREAD_MUTEX_INITIALIZER;
+#endif
+QQ_SHARED qq_signal_accept_gate_node *qq_signal_accept_buckets[QQ_SIGNAL_ACCEPT_BUCKETS];
+QQ_SHARED qq_signal_accept_gate_node *qq_signal_accept_free_nodes;
+static size_t qq_signal_accept_bucket(uint64_t a,uint64_t b,uint64_t kind){
+ uint64_t x=a^(b+0x9e3779b97f4a7c15ULL+(a<<6)+(a>>2))^(kind*0xbf58476d1ce4e5b9ULL);
+ x^=x>>30;x*=0xbf58476d1ce4e5b9ULL;x^=x>>27;x*=0x94d049bb133111ebULL;x^=x>>31;
+ return(size_t)(x&(QQ_SIGNAL_ACCEPT_BUCKETS-1));
+}
+static int qq_signal_accept_identity(int fd,uint64_t *a,uint64_t *b){
+ struct stat st;
+ if(fstat(fd,&st)!=0)return 0;
+ *a=(uint64_t)st.st_dev;*b=(uint64_t)st.st_ino;return 1;
+}
+static void qq_signal_accept_discard(qq_signal_accept_gate_node *n){
+ if(n){(void)pthread_mutex_destroy(&n->gate);free(n);}
+}
+static qq_signal_accept_gate_node *qq_signal_accept_new(uint64_t a,uint64_t b,uint64_t kind){
+ qq_signal_accept_gate_node *n=(qq_signal_accept_gate_node*)malloc(sizeof(*n));
+ if(!n)return NULL;
+ if(pthread_mutex_init(&n->gate,NULL)!=0){free(n);return NULL;}
+ n->key_a=a;n->key_b=b;n->key_kind=kind;n->refs=0;n->next=NULL;return n;
+}
+static int qq_signal_accept_gate_put(qq_signal_accept_gate_node *n){
+ if(pthread_mutex_lock(&qq_signal_accept_map_lock)!=0)return 0;
+ if(!n->refs){pthread_mutex_unlock(&qq_signal_accept_map_lock);return 0;}
+ n->refs--;
+ if(!n->refs){
+  size_t bucket=qq_signal_accept_bucket(n->key_a,n->key_b,n->key_kind);
+  qq_signal_accept_gate_node **p=&qq_signal_accept_buckets[bucket];
+  while(*p&&*p!=n)p=&(*p)->next;
+  if(*p==n){*p=n->next;n->next=qq_signal_accept_free_nodes;qq_signal_accept_free_nodes=n;}
+  else{pthread_mutex_unlock(&qq_signal_accept_map_lock);return 0;}
+ }
+ return pthread_mutex_unlock(&qq_signal_accept_map_lock)==0;
+}
+static int qq_signal_accept_gate_acquire(int fd,qq_signal_accept_gate_node **out){
+ uint64_t a,b,kind=1;
+ if(!qq_signal_accept_identity(fd,&a,&b))return 0;
+ qq_signal_accept_gate_node *fresh=NULL;
+ size_t bucket=qq_signal_accept_bucket(a,b,kind);
+ for(;;){
+  if(pthread_mutex_lock(&qq_signal_accept_map_lock)!=0){qq_signal_accept_discard(fresh);return 0;}
+  qq_signal_accept_gate_node *n=qq_signal_accept_buckets[bucket];
+  while(n&&(n->key_a!=a||n->key_b!=b||n->key_kind!=kind))n=n->next;
+  if(n){
+   if(n->refs==(size_t)-1){pthread_mutex_unlock(&qq_signal_accept_map_lock);qq_signal_accept_discard(fresh);return 0;}
+   n->refs++;
+   if(pthread_mutex_unlock(&qq_signal_accept_map_lock)!=0){qq_signal_accept_discard(fresh);return 0;}
+   qq_signal_accept_discard(fresh);
+   if(pthread_mutex_lock(&n->gate)!=0){(void)qq_signal_accept_gate_put(n);return 0;}
+   *out=n;return 1;
+  }
+  if(qq_signal_accept_free_nodes){
+   n=qq_signal_accept_free_nodes;qq_signal_accept_free_nodes=n->next;
+   n->key_a=a;n->key_b=b;n->key_kind=kind;n->refs=1;n->next=qq_signal_accept_buckets[bucket];qq_signal_accept_buckets[bucket]=n;
+   if(pthread_mutex_unlock(&qq_signal_accept_map_lock)!=0){qq_signal_accept_discard(fresh);return 0;}
+   qq_signal_accept_discard(fresh);
+   if(pthread_mutex_lock(&n->gate)!=0){(void)qq_signal_accept_gate_put(n);return 0;}
+   *out=n;return 1;
+  }
+  if(fresh){
+   n=fresh;fresh=NULL;n->key_a=a;n->key_b=b;n->key_kind=kind;n->refs=1;n->next=qq_signal_accept_buckets[bucket];qq_signal_accept_buckets[bucket]=n;
+   if(pthread_mutex_unlock(&qq_signal_accept_map_lock)!=0)return 0;
+   if(pthread_mutex_lock(&n->gate)!=0){(void)qq_signal_accept_gate_put(n);return 0;}
+   *out=n;return 1;
+  }
+  if(pthread_mutex_unlock(&qq_signal_accept_map_lock)!=0)return 0;
+  fresh=qq_signal_accept_new(a,b,kind);
+  if(!fresh)return 0;
+ }
+}
+static int qq_signal_accept_gate_release(qq_signal_accept_gate_node *n){
+ if(pthread_mutex_unlock(&n->gate)!=0)return 0;
+ return qq_signal_accept_gate_put(n);
+}
+#endif
+");
+
+pkg emit_accept(g *CGen) uses alloc mem:
+ cgen.w(g, r"#ifdef _WIN32
+static int64_t qq_tcp_accept(uint64_t fd) {
+ int c;do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);
+ if(c>=0)qq_nosigpipe(c);
+ return (int64_t)c;
+}
+#else
+static int64_t qq_tcp_accept(uint64_t fd) {
+ qq_signal_accept_gate_node *gate=NULL;
+ if(!qq_signal_accept_gate_acquire((int)fd,&gate))return -1;
+ int lflags=fcntl((int)fd,F_GETFL,0),changed=0,c=-1;
+ if(lflags<0)goto done;
+ if(lflags&O_NONBLOCK){
+#if defined(__linux__) || defined(__FreeBSD__)
+  do{c=accept4((int)fd,NULL,NULL,SOCK_CLOEXEC);}while(c<0&&errno==EINTR);
+#else
+  do{c=accept((int)fd,NULL,NULL);}while(c<0&&errno==EINTR);
+  if(c>=0&&fcntl(c,F_SETFD,FD_CLOEXEC)!=0){close(c);c=-1;}
+#endif
+  goto done;
+ }
+ if(!(lflags&O_NONBLOCK)){
+  if(fcntl((int)fd,F_SETFL,lflags|O_NONBLOCK)<0)goto done;
+  changed=1;
+ }
+ struct pollfd p[2];
+ int sf=qq_signal_wait_fd();
+ p[0].fd=(int)fd;p[0].events=POLLIN;p[0].revents=0;
+ if(sf>=0){p[1].fd=sf;p[1].events=POLLIN;p[1].revents=0;}
+ for(;;){
+  if(atomic_load_explicit(&qq_signal_pending,memory_order_relaxed))break;
+  int rc=poll(p,sf>=0?2:1,-1);
+  if(rc<0){if(errno==EINTR)continue;break;}
+  if(sf>=0&&p[1].revents)break;
+  if(!p[0].revents)continue;
+#if defined(__linux__) || defined(__FreeBSD__)
+  c=accept4((int)fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
+#else
+  c=accept((int)fd,NULL,NULL);
+  if(c>=0&&fcntl(c,F_SETFD,FD_CLOEXEC)!=0){close(c);c=-1;break;}
+#endif
+  if(c>=0){
+   int flags=fcntl(c,F_GETFL,0);
+   if(flags<0||fcntl(c,F_SETFL,flags&~O_NONBLOCK)<0){close(c);c=-1;break;}
+   break;
+  }
+  if(errno!=EINTR&&errno!=EAGAIN&&errno!=EWOULDBLOCK)break;
+ }
+done:
+ if(changed&&fcntl((int)fd,F_SETFL,lflags)<0){if(c>=0)close(c);c=-1;}
+ if(!qq_signal_accept_gate_release(gate)){if(c>=0)close(c);return -1;}
+ if(c>=0)qq_nosigpipe(c);
+ return (int64_t)c;
+}
+#endif
+");

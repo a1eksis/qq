@@ -1,0 +1,24 @@
+/// Process termination requests for graceful shutdown.
+/// C11 and CGen executables support POSIX signals and Windows console events.
+/// Direct Linux runtimes support POSIX signals. C11 and CGen library outputs
+/// decline process-global callbacks because the host can unload the library.
+
+const SIGINT int = 2
+const SIGTERM int = 15
+const SIGHUP int = 1
+
+/// Install runtime handlers for SIGINT, SIGTERM and SIGHUP before blocking waits.
+/// POSIX poll and accept waits wake on delivery. Windows maps console events
+/// to SIGINT or SIGTERM. Blocking accept cannot wake on Windows because console
+/// events do not provide a pollable descriptor. Library outputs return false.
+/// The interpreter accepts installation but does not report OS signals.
+install() bool uses io sync: signal_install() != 0
+
+/// Return and clear the latest pending termination signal. Library outputs
+/// always return zero because their install operation is disabled.
+/// Standard deliveries can coalesce and one caller receives the signal number.
+/// A nonzero result requests shutdown. On POSIX, the wake descriptor stays
+/// readable for process lifetime, so stop or reconfigure blocking waits after
+/// a signal wake. Windows has no pollable wake descriptor. Returns zero when
+/// another caller already consumed the pending number.
+take() int uses io sync: signal_take() as int

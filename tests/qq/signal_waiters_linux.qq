@@ -1,0 +1,25 @@
+import std/sync
+import std/signal
+
+struct WaitState: done sync.Atomic
+
+_poll_once(raw uint) uses io net sync:
+ s = raw as *WaitState
+ fds int[1]; events uint[1]; ready uint[1]
+ rc = poll_fds(fds.ptr, events.ptr, ready.ptr, 0, 3000)
+ if rc >= 0: _ = s.done.inc()
+
+main() int uses alloc io net sync mem:
+ if !signal.install(): return 91
+ state = WaitState{done=sync.atomic(0)}
+ first = thread_spawn(_poll_once, (&state) as uint)
+ second = thread_spawn(_poll_once, (&state) as uint)
+ if first == 0 || second == 0: return 92
+ sleep_ns(100_000_000)
+ puts("READY")
+ _ = thread_join(first)
+ _ = thread_join(second)
+ if state.done.load() != 2: return 93
+ sig = signal.take()
+ if sig == 0: return 94
+ sig

@@ -40,6 +40,15 @@ fn unix_ms_uses_wall_clock() {
 }
 
 #[test]
+fn c11_library_signal_install_uses_disabled_stub() {
+    let (_, _, mir) = compile_src("signal_install_probe() bool uses io sync: signal_install() != 0\nsignal_take_probe() int uses io sync: signal_take() as int\n").unwrap();
+    let c = c11::emit_c(&mir, None, false);
+    assert!(c.contains("static uint64_t qq_signal_install(void) { return 0; }"));
+    assert!(c.contains("static uint64_t qq_signal_take(void) { return 0; }"));
+    assert!(!c.contains("qq_signal_handler"));
+}
+
+#[test]
 fn interpreter_limits() {
     let (_, _, p_rec) = compile_src("a(n uint) uint: if n == 0: 0 else: 1 + b(n - 1)\nb(n uint) uint: if n == 0: 0 else: (a(n - 1) ^ 3)\nmain() uint: a(2000)\n").unwrap();
     assert_eq!(interp::run(&p_rec, p_rec.main_fn.unwrap()).trapped, Some(0x21));

@@ -139,6 +139,8 @@ pub enum RuntimeFn {
     Getenv,     // (name_ptr, name_len, out_len_ptr) -> ptr (0 if unset)
     ClockNs,    // () -> u64
     UnixMs,     // () -> i64
+    SignalInstall, // () -> u64 (1 if signal handling is installed)
+    SignalTake,    // () -> u64 (pending signal number, or 0)
     Exit,       // (code) -> void
     PrintStr,   // (ptr, len) -> void (stdout + '\n')
     EprintStr,  // (ptr, len) -> void (stderr + '\n')
@@ -183,7 +185,7 @@ impl RuntimeFn {
 
     pub fn arity(self) -> usize {
         match self {
-            Self::ArgsLen | Self::ClockNs | Self::UnixMs | Self::CpuCount | Self::MutexNew | Self::CondNew | Self::GetPid | Self::HashSeed => 0,
+            Self::ArgsLen | Self::ClockNs | Self::UnixMs | Self::SignalInstall | Self::SignalTake | Self::CpuCount | Self::MutexNew | Self::CondNew | Self::GetPid | Self::HashSeed => 0,
             Self::Alloc | Self::Free | Self::CloseFd | Self::FileSize | Self::ArgPtr | Self::ArgLen
             | Self::Exit | Self::PrintU | Self::PrintI | Self::PrintF | Self::AtomicLoad
             | Self::ThreadJoin | Self::SleepNs | Self::MutexFree | Self::MutexLock | Self::MutexUnlock

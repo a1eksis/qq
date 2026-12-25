@@ -1,0 +1,46 @@
+import std/sync
+import std/signal
+
+struct AcceptState: listener int, accepted sync.Atomic, interrupted sync.Atomic, takes sync.Atomic, observed sync.Atomic
+
+_accept_once(raw uint) uses net sync io:
+ s = raw as *AcceptState
+ fd = tcp_accept(s.listener)
+ if fd >= 0:
+  _ = s.accepted.inc()
+  _ = close_fd(fd as uint)
+ else:
+  _ = s.interrupted.inc()
+  sig = signal.take()
+  _ = s.takes.inc()
+  if sig != 0: _ = s.observed.inc()
+
+main() int uses alloc io net sync mem:
+ listener = tcp_listen("127.0.0.1", 0)
+ if listener < 0: return 90
+ if !signal.install(): return 91
+ if tcp_accept(-1) >= 0: return 89
+ if fd_set_nonblock(listener, true) < 0: return 88
+ if tcp_accept(listener) >= 0: return 87
+ if fd_set_nonblock(listener, false) < 0: return 86
+ state = AcceptState{listener=listener accepted=sync.atomic(0) interrupted=sync.atomic(0) takes=sync.atomic(0) observed=sync.atomic(0)}
+ first = thread_spawn(_accept_once, (&state) as uint)
+ second = thread_spawn(_accept_once, (&state) as uint)
+ third = thread_spawn(_accept_once, (&state) as uint)
+ if first == 0 || second == 0 || third == 0: return 92
+ sleep_ns(100_000_000)
+ client = tcp_connect("127.0.0.1", tcp_local_port(listener) as uint)
+ if client < 0: return 93
+ _ = close_fd(client as uint)
+ i = 0
+ while i < 3000 && state.accepted.load() == 0:
+  sleep_ns(1_000_000)
+  i += 1
+ if state.accepted.load() != 1: return 94
+ puts("READY")
+ _ = thread_join(first)
+ _ = thread_join(second)
+ _ = thread_join(third)
+ if state.accepted.load() != 1 || state.interrupted.load() != 2: return 95
+ if state.takes.load() != 2 || state.observed.load() != 1: return 96
+ 0

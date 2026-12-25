@@ -181,7 +181,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  _= g.a.patch_rel32(init_c, g.init_pos)
  raw_ok = (1 << RT_MEMMOVE) | (1 << RT_MEMZERO) | (1 << RT_STR_EQ) | (1 << RT_SHA256_BLOCK) | (1 << RT_CRC32_8) | (1 << RT_CRC32_32) | (1 << RT_CRC32_64)
- if g.need_fs_at || (g.rt_used & (~raw_ok)) != 0 { drop_val(&g); return _err_out("x86_64-raw does not support OS runtime op") }
+ if g.need_fs_at || g.a.need_signal || (g.rt_used & (~raw_ok)) != 0 { drop_val(&g); return _err_out("x86_64-raw does not support OS runtime op") }
  use rpos = vec.filled<uint>(RT_COUNT, ast.NO)
  x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rpos)
  if (g.rt_used & (1 << RT_SHA256_BLOCK)) != 0: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(&g.a, &g.ro, false, ast.NO)
@@ -245,7 +245,7 @@ ld_sret(g *XGen, rd uint) uses alloc { if g.sret_reg != 0: g.a.mov_rr(rd, g.sret
 st_sret(g *XGen, rs uint) uses alloc { if g.sret_reg != 0: g.a.mov_rr(g.sret_reg, rs) else: st64_fp(g, rs, g.sret_off) }
 
 call_rt(g *XGen, rtid uint) uses alloc:
- if rtid == RT_HASH_SEED: g.need_hs = true elif rtid == RT_FS_AT: g.need_fs_at = true else: g.rt_used |= (1 << rtid)
+ if rtid == RT_HASH_SEED: g.need_hs = true elif rtid == RT_FS_AT: g.need_fs_at = true elif rtid in RT_SIGNAL_INSTALL,RT_SIGNAL_TAKE: g.a.need_signal = true else: g.rt_used |= (1 << rtid)
  mem = rtid == RT_MEMMOVE || rtid == RT_MEMZERO || (rtid >= RT_CRC32_8 && rtid <= RT_CRC32_64)
  p = g.a.call_rel32(if mem: rtid as byte else: 0)
  g.a.add_fix(FX_RT, p, rtid)

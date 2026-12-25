@@ -4,10 +4,10 @@ import a64_linux: svc, norm_err, retry, has_rt
 import ast: NO
 import linux_abi.*
 
-pkg emit(a *Asm, used uint, pos *Vec<uint>, alloc_pos, free_pos uint) uses alloc:
+pkg emit(a *Asm, used uint, pos *Vec<uint>, alloc_pos, free_pos, signal_off uint) uses alloc:
  timed = has_rt(used, RT_TCP_TIMED); plain = has_rt(used, RT_TCP_CONN)
  clock = pos[RT_CLOCK_NS]
- wait = if timed || has_rt(used, RT_POLL): _wait(a, clock) else: NO
+ wait = if timed || has_rt(used, RT_POLL) || (signal_off != NO && has_rt(used, RT_TCP_ACCEPT)): _wait(a, clock, signal_off) else: NO
  if timed || plain || has_rt(used, RT_TCP_LISTEN):
   parse = _ipv4(a)
   if has_rt(used, RT_TCP_LISTEN): pos[RT_TCP_LISTEN] = _socket(a, parse, true)
@@ -17,9 +17,17 @@ pkg emit(a *Asm, used uint, pos *Vec<uint>, alloc_pos, free_pos uint) uses alloc
   if timed: pos[RT_TCP_TIMED] = _socket(a, parse, false, wait, clock)
   elif plain: _ = _socket(a, parse, false)
  if has_rt(used, RT_TCP_PORT): pos[RT_TCP_PORT] = _port(a)
- if has_rt(used, RT_TCP_ACCEPT): pos[RT_TCP_ACCEPT] = _accept(a)
+ if has_rt(used, RT_TCP_ACCEPT):
+  gate_acquire = NO; gate_release = NO
+  if signal_off != NO:
+   gate_acquire = _gate_acquire(a, signal_off); gate_release = a.pos(); _gate_release(a, signal_off)
+  pos[RT_TCP_ACCEPT] = _accept(a, signal_off, wait, gate_acquire, gate_release)
  if has_rt(used, RT_FD_NB): pos[RT_FD_NB] = _nonblock(a)
- if has_rt(used, RT_POLL): pos[RT_POLL] = _poll(a, alloc_pos, free_pos, wait)
+ if has_rt(used, RT_POLL): pos[RT_POLL] = _poll(a, alloc_pos, free_pos, wait, signal_off)
+
+_ldaxr_w(a *Asm, rt, rn uint) uses alloc: a.emit(0x885ffc00 | (rn << 5) | rt)
+_stlxr_w(a *Asm, rs, rt, rn uint) uses alloc: a.emit(0x8800fc00 | (rs << 16) | (rn << 5) | rt)
+_stlr_w(a *Asm, rt, rn uint) uses alloc: a.emit(0x889ffc00 | (rn << 5) | rt)
 
 // Leave space at SP for syscall arguments, followed by saved register pairs.
 _save(a *Asm, space, pairs uint) uint:
@@ -68,7 +76,7 @@ _ipv4(a *Asm) uint:
 // (pollfd*, n, ms, deadline_ns). A pending connect supplies its own deadline.
 // Linux ppoll can overwrite the timespec. Rebuild it from the same deadline
 // after EINTR, leaving negative timeouts unbounded and zero waits immediate.
-_wait(a *Asm, clock uint) uint:
+_wait(a *Asm, clock, signal_off uint) uint:
  p = _save(a, 16, 2)
  a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 2); a.mov_reg(22, 3)
  pending = a.reserve()
@@ -81,7 +89,16 @@ _wait(a *Asm, clock uint) uint:
  a.mov_imm64(10, 1_000_000_000); a.udiv(11, 9, 10); a.msub(12, 11, 10, 9)
  a.stp_off(11, 12, SP, 0); a.mov_sp(2, SP)
  retry = a.pos(); a.patch_tbnz_here(infinite, 21, 63)
- a.mov_reg(0, 19); a.mov_reg(1, 20); a.mov_reg(3, 31); a.movz(4, 8, 0); svc(a, SYS_PPOLL)
+ a.mov_reg(1, 20)
+ if signal_off != NO:
+  emit_glob_addr(a, 9, signal_off + SIG_STATE_INSTALL); a.ldar(9, 9); a.cmp_imm(9, 2); inactive = a.reserve()
+  emit_glob_addr(a, 10, signal_off + SIG_STATE_READ_FD); a.ldr_uoff(10, 10, 8, 0); a.add_lsl(11, 19, 20, 3)
+  a.str_uoff(10, 11, 4, 0); a.movz(12, 1, 0); a.str_uoff(12, 11, 2, 4); a.str_uoff(31, 11, 2, 6); a.add_imm(1, 1, 1); added = a.reserve()
+  a.patch_cc_here(inactive, CC_LO); a.mov_imm64(10, 0xffffffff); a.add_lsl(11, 19, 20, 3); a.str_uoff(10, 11, 4, 0); a.str_uoff(31, 11, 4, 4); a.patch_b_here(added)
+ a.mov_reg(0, 19); a.mov_reg(3, 31); a.movz(4, 8, 0); svc(a, SYS_PPOLL)
+ if signal_off != NO:
+  emit_glob_addr(a, 9, signal_off + SIG_STATE_INSTALL); a.ldar(9, 9); a.cmp_imm(9, 2); inactive_after = a.reserve()
+  a.add_lsl(11, 19, 20, 3); a.ldr_uoff(9, 11, 2, 6); skip_sub = a.reserve(); a.cmp_imm(0, 0); no_ready2 = a.reserve(); a.sub_imm(0, 0, 1); a.patch_cbz_here(skip_sub, 9); a.patch_cc_here(no_ready2, CC_EQ); a.patch_cc_here(inactive_after, CC_LO)
  a.adds_imm(31, 0, 4); done = a.reserve()
  a.cmp_imm(21, 0); a.b_cc(CC_LT, (retry as int) - (a.pos() as int))
  zero = a.reserve()
@@ -169,12 +186,86 @@ _nodelay(a *Asm, fd_r, off uint):
  a.mov_reg(0, fd_r); a.movz(1, 6, 0); a.movz(2, 1, 0); a.add_imm(3, SP, off)
  a.str_uoff(2, 3, 4, 0); a.movz(4, 4, 0); svc(a, SYS_SETSOCKOPT)
 
-_accept(a *Asm) uint:
- p = _save(a, 16, 1)
- a.mov_reg(1, 31); a.mov_reg(2, 31); a.mov_imm64(3, O_CLOEXEC); retry(a, SYS_ACCEPT4)
- norm_err(a); a.mov_reg(19, 0); bad = a.reserve()
- _nodelay(a, 19, 0); a.mov_reg(0, 19)
- a.patch_tbnz_here(bad, 19, 63); _restore(a, 16, 1); p
+_gate_acquire(a *Asm, state uint) uint:
+ p = _save(a, 208, 4); a.mov_reg(19, 0)
+ a.mov_reg(0, 19); a.add_imm(1, SP, 64); svc(a, SYS_FSTAT); a.cmp_imm(0, 0); stat_bad = a.reserve()
+ a.ldr_uoff(9, SP, 8, 64); a.str_uoff(9, SP, 8, 16); a.ldr_uoff(10, SP, 8, 72); a.str_uoff(10, SP, 8, 24); a.movz(10, 1, 0); a.str_uoff(10, SP, 8, 32); stat_ready = a.reserve()
+ a.patch_cc_here(stat_bad, CC_LT); a.movn(0, 0, 0); _restore(a, 208, 4)
+ a.patch_b_here(stat_ready); a.ldr_uoff(23, SP, 8, 16)
+ emit_glob_addr(a, 20, state + SIG_STATE_MAP_LOCK)
+ map_loop = a.pos(); _ldaxr_w(a, 9, 20); a.cmp_imm(9, 0); busy = a.reserve(); a.movz(10, 1, 0); _stlxr_w(a, 11, 10, 20); a.cbnz(11, (map_loop as int) - (a.pos() as int)); map_locked = a.reserve()
+ a.patch_cc_here(busy, CC_NE); a.clrex(); a.mov_reg(0, 20); a.movz(1, 128, 0); a.movz(2, 1, 0); a.movz(3, 0, 0); svc(a, SYS_FUTEX); a.b((map_loop as int) - (a.pos() as int))
+ a.patch_b_here(map_locked); a.ldr_uoff(9, SP, 8, 16); a.ldr_uoff(10, SP, 8, 24); a.eor(9, 9, 10); a.lsr_imm(10, 9, 32); a.eor(9, 9, 10); a.ldr_uoff(10, SP, 8, 32); a.eor(9, 9, 10); a.movz(10, SIG_BUCKET_COUNT - 1, 0); a.and_(9, 9, 10)
+ emit_glob_addr(a, 21, state + SIG_STATE_BUCKETS); a.add_lsl(21, 21, 9, 3); a.ldr_uoff(22, 21, 8, 0)
+ find = a.pos(); a.cmp_imm(22, 0); missing = a.reserve(); a.ldr_uoff(9, 22, 8, SIG_NODE_KEY_A); a.ldr_uoff(10, SP, 8, 16); a.cmp(9, 10); miss_a = a.reserve()
+ a.ldr_uoff(9, 22, 8, SIG_NODE_KEY_B); a.ldr_uoff(10, SP, 8, 24); a.cmp(9, 10); miss_b = a.reserve(); a.ldr_uoff(9, 22, 8, SIG_NODE_KIND); a.ldr_uoff(10, SP, 8, 32); a.cmp(9, 10); found = a.reserve()
+ a.patch_cc_here(miss_a, CC_NE); a.patch_cc_here(miss_b, CC_NE); a.ldr_uoff(22, 22, 8, SIG_NODE_NEXT); a.b((find as int) - (a.pos() as int))
+ a.patch_cc_here(found, CC_EQ); a.ldr_uoff(9, 22, 8, SIG_NODE_REFS); a.add_imm(9, 9, 1); a.str_uoff(9, 22, 8, SIG_NODE_REFS); found_done = a.reserve()
+ a.patch_cc_here(missing, CC_EQ); emit_glob_addr(a, 9, state + SIG_STATE_FREE_HEAD); a.ldr_uoff(22, 9, 8, 0); a.cmp_imm(22, 0); free_node = a.reserve()
+ a.movz(0, 0, 0); a.mov_imm64(1, SIG_SLAB_SIZE); a.movz(2, 3, 0); a.mov_imm64(3, 0x22); a.movn(4, 0, 0); a.movz(5, 0, 0); svc(a, SYS_MMAP)
+ a.cmp_imm(0, 0); map_bad = a.reserve(); map_zero = a.reserve()
+ a.mov_reg(10, 0); a.mov_reg(9, 0); a.movz(11, SIG_SLAB_NODES - 1, 0)
+ slab_loop = a.pos(); a.add_imm(12, 9, SIG_NODE_SIZE); a.str_uoff(12, 9, 8, SIG_NODE_NEXT); a.mov_reg(9, 12); a.sub_imm(11, 11, 1); a.cbnz(11, (slab_loop as int) - (a.pos() as int))
+ a.movz(12, 0, 0); a.str_uoff(12, 9, 8, SIG_NODE_NEXT); emit_glob_addr(a, 9, state + SIG_STATE_FREE_HEAD); a.str_uoff(10, 9, 8, 0); free_node_branch = a.reserve()
+ a.patch_cc_here(map_zero, CC_EQ); a.movz(0, 0, 0); a.mov_imm64(1, SIG_SLAB_SIZE); svc(a, SYS_MUNMAP); a.patch_cc_here(map_bad, CC_LT)
+ a.movz(9, 0, 0); _stlr_w(a, 9, 20); a.mov_reg(0, 20); a.movz(1, 129, 0); a.movz(2, 1, 0); a.movz(3, 0, 0); svc(a, SYS_FUTEX); a.movn(0, 0, 0); _restore(a, 208, 4)
+ a.patch_b_here(free_node_branch); a.patch_cc_here(free_node, CC_NE); emit_glob_addr(a, 9, state + SIG_STATE_FREE_HEAD); a.ldr_uoff(22, 9, 8, 0); a.ldr_uoff(10, 22, 8, SIG_NODE_NEXT); a.str_uoff(10, 9, 8, 0)
+ a.ldr_uoff(10, SP, 8, 16); a.str_uoff(10, 22, 8, SIG_NODE_KEY_A); a.ldr_uoff(10, SP, 8, 24); a.str_uoff(10, 22, 8, SIG_NODE_KEY_B); a.ldr_uoff(10, SP, 8, 32); a.str_uoff(10, 22, 8, SIG_NODE_KIND)
+ a.movz(10, 0, 0); a.str_uoff(10, 22, 4, SIG_NODE_GATE); a.movz(10, 1, 0); a.str_uoff(10, 22, 8, SIG_NODE_REFS)
+ a.ldr_uoff(10, 21, 8, 0); a.str_uoff(10, 22, 8, SIG_NODE_NEXT); a.str_uoff(22, 21, 8, 0)
+ a.patch_b_here(found_done); a.movz(9, 0, 0); _stlr_w(a, 9, 20); a.mov_reg(0, 20); a.movz(1, 129, 0); a.movz(2, 1, 0); a.movz(3, 0, 0); svc(a, SYS_FUTEX)
+ a.add_imm(20, 22, SIG_NODE_GATE)
+ gate_loop = a.pos(); a.ldaxr(9, 20); a.cmp_imm(9, 0); gate_busy = a.reserve(); a.movz(10, 1, 0); a.stlxr(11, 10, 20); a.cbnz(11, (gate_loop as int) - (a.pos() as int)); gate_locked = a.reserve()
+ a.patch_cc_here(gate_busy, CC_NE); a.clrex(); a.mov_reg(0, 20); a.movz(1, 128, 0); a.movz(2, 1, 0); a.movz(3, 0, 0); svc(a, SYS_FUTEX); a.b((gate_loop as int) - (a.pos() as int))
+ a.patch_b_here(gate_locked); a.mov_reg(0, 22); _restore(a, 208, 4); p
+ p
+
+_gate_release(a *Asm, state uint):
+ _ = _save(a, 32, 3); a.mov_reg(19, 0); a.add_imm(20, 19, SIG_NODE_GATE); a.movz(9, 0, 0); a.stlr(9, 20)
+ a.mov_reg(0, 20); a.movz(1, 129, 0); a.movz(2, 1, 0); a.movz(3, 0, 0); svc(a, SYS_FUTEX)
+ emit_glob_addr(a, 24, state + SIG_STATE_MAP_LOCK)
+ map_loop = a.pos(); _ldaxr_w(a, 9, 24); a.cmp_imm(9, 0); busy = a.reserve(); a.movz(10, 1, 0); _stlxr_w(a, 11, 10, 24); a.cbnz(11, (map_loop as int) - (a.pos() as int)); locked = a.reserve()
+ a.patch_cc_here(busy, CC_NE); a.clrex(); a.mov_reg(0, 24); a.movz(1, 128, 0); a.movz(2, 1, 0); a.movz(3, 0, 0); svc(a, SYS_FUTEX); a.b((map_loop as int) - (a.pos() as int))
+ a.patch_b_here(locked); a.ldr_uoff(9, 19, 8, SIG_NODE_REFS); a.cmp_imm(9, 0); invalid = a.reserve(); a.sub_imm(9, 9, 1); a.str_uoff(9, 19, 8, SIG_NODE_REFS); a.cmp_imm(9, 0); keep = a.reserve()
+ a.ldr_uoff(9, 19, 8, SIG_NODE_KEY_A); a.ldr_uoff(10, 19, 8, SIG_NODE_KEY_B); a.eor(9, 9, 10); a.lsr_imm(10, 9, 32); a.eor(9, 9, 10); a.ldr_uoff(10, 19, 8, SIG_NODE_KIND); a.eor(9, 9, 10); a.movz(10, SIG_BUCKET_COUNT - 1, 0); a.and_(9, 9, 10); emit_glob_addr(a, 21, state + SIG_STATE_BUCKETS); a.add_lsl(21, 21, 9, 3); a.mov_reg(22, 31)
+ unlink = a.pos(); a.ldr_uoff(23, 21, 8, 0); a.cmp(23, 19); found = a.reserve(); a.cmp_imm(23, 0); missing = a.reserve(); a.add_imm(21, 23, SIG_NODE_NEXT); a.b((unlink as int) - (a.pos() as int))
+ a.patch_cc_here(found, CC_EQ); a.ldr_uoff(9, 19, 8, SIG_NODE_NEXT); a.str_uoff(9, 21, 8, 0); emit_glob_addr(a, 21, state + SIG_STATE_FREE_HEAD); a.ldr_uoff(9, 21, 8, 0); a.str_uoff(9, 19, 8, SIG_NODE_NEXT); a.str_uoff(19, 21, 8, 0)
+ a.patch_cc_here(missing, CC_EQ); a.patch_cc_here(keep, CC_NE); a.patch_cc_here(invalid, CC_EQ); a.movz(9, 0, 0); _stlr_w(a, 9, 24); a.mov_reg(0, 24); a.movz(1, 129, 0); a.movz(2, 1, 0); a.movz(3, 0, 0); svc(a, SYS_FUTEX); _restore(a, 32, 3)
+
+_accept(a *Asm, signal_off, wait, gate_acquire, gate_release uint) uint:
+ if signal_off == NO:
+  p = _save(a, 16, 1); a.mov_reg(19, 0)
+  a.mov_reg(0, 19); a.mov_reg(1, 31); a.mov_reg(2, 31); a.mov_imm64(3, O_CLOEXEC); retry(a, SYS_ACCEPT4)
+  norm_err(a); a.mov_reg(19, 0); bad = a.reserve(); _nodelay(a, 19, 0); a.mov_reg(0, 19); a.patch_tbnz_here(bad, 19, 63); _restore(a, 16, 1); return p
+ p = _save(a, 32, 1); a.mov_reg(19, 0); a.mov_reg(0, 19); a.bl_pos(gate_acquire); a.cmp_imm(0, 0); no_gate = a.reserve(); a.mov_reg(20, 0); a.str_uoff(19, SP, 4, 16)
+ a.mov_reg(0, 19); a.movz(1, 3, 0); a.movz(2, 0, 0); svc(a, SYS_FCNTL); a.cmp_imm(0, 0); get_bad = a.reserve()
+ a.str_uoff(0, SP, 8, 24); a.movz(9, O_NONBLOCK, 0); a.and_(10, 0, 9); a.cmp_imm(10, 0); nonblocking = a.reserve()
+ a.orr(2, 0, 9); a.mov_reg(0, 19); a.movz(1, 4, 0); svc(a, SYS_FCNTL); a.cmp_imm(0, 0); listener_set_bad = a.reserve()
+ loop = a.pos(); a.str_uoff(19, SP, 4, 0); a.movz(9, 1, 0); a.str_uoff(9, SP, 2, 4); a.str_uoff(31, SP, 2, 6)
+ a.mov_sp(0, SP); a.movz(1, 1, 0); a.mov_imm64(2, 0xffffffffffffffff); a.movz(3, 0, 0); a.bl_pos(wait)
+ a.cmp_imm(0, 0); wait_err = a.reserve(); a.ldr_uoff(9, SP, 2, 14); a.cmp_imm(9, 0); signal_fd = a.reserve(); no_ready = a.reserve(); a.patch_cbz_here(no_ready, 0)
+ emit_glob_addr(a, 9, signal_off + SIG_STATE_PENDING); a.ldar(9, 9); signaled = a.reserve(); a.ldr_uoff(9, SP, 2, 6); a.tbz(9, 0, (loop as int) - (a.pos() as int))
+ a.mov_reg(0, 19); a.mov_reg(1, 31); a.mov_reg(2, 31); a.mov_imm64(3, O_CLOEXEC); svc(a, SYS_ACCEPT4)
+ a.mov_imm64(9, -11 as uint); a.cmp(0, 9); a.b_cc(CC_EQ, (loop as int) - (a.pos() as int)); a.mov_imm64(9, -4 as uint); a.cmp(0, 9); a.b_cc(CC_EQ, (loop as int) - (a.pos() as int))
+ a.mov_reg(19, 0); a.cmp_imm(0, 0); bad = a.reserve(); _nodelay(a, 19, 0)
+ a.mov_reg(0, 19); done = a.reserve()
+ a.patch_cc_here(signal_fd, CC_NE); a.patch_cbnz_here(signaled, 9); a.mov_imm64(0, -4 as uint); done3 = a.reserve()
+ a.patch_tbnz_here(bad, 19, 63); a.patch_cc_here(wait_err, CC_LT); a.movn(0, 0, 0)
+ a.patch_b_here(done); a.patch_b_here(done3)
+ a.str_uoff(0, SP, 8, 0); restore_result = a.reserve()
+ a.patch_cc_here(listener_set_bad, CC_LT); a.movn(0, 0, 0); a.str_uoff(0, SP, 8, 0); release_listener = a.reserve()
+ a.patch_cc_here(get_bad, CC_LT); a.movn(0, 0, 0); a.str_uoff(0, SP, 8, 0); release_get = a.reserve()
+ a.patch_cc_here(nonblocking, CC_NE); a.mov_reg(0, 19); a.mov_reg(1, 31); a.mov_reg(2, 31); a.mov_imm64(3, O_CLOEXEC); svc(a, SYS_ACCEPT4); norm_err(a)
+ a.cmp_imm(0, 0); fast_bad = a.reserve(); a.mov_reg(19, 0); _nodelay(a, 19, 0); a.mov_reg(0, 19); a.patch_tbnz_here(fast_bad, 0, 63)
+ a.str_uoff(0, SP, 8, 0); fast_done = a.reserve()
+ restore_flags = a.pos(); a.patch_b_here(restore_result)
+ a.ldr_uoff(0, SP, 4, 16); a.movz(1, 4, 0); a.ldr_uoff(2, SP, 8, 24); svc(a, SYS_FCNTL); a.cmp_imm(0, 0); restore_bad = a.reserve()
+ a.ldr_uoff(0, SP, 8, 0); restored = a.reserve()
+ a.patch_cc_here(restore_bad, CC_LT); a.ldr_uoff(0, SP, 8, 0); a.cmp_imm(0, 0); no_client = a.reserve(); svc(a, SYS_CLOSE)
+ a.patch_cc_here(no_client, CC_LT); a.movn(0, 0, 0); a.str_uoff(0, SP, 8, 0); restore_failed = a.reserve()
+ a.patch_b_here(restored); a.patch_b_here(restore_failed); a.patch_b_here(release_listener); a.patch_b_here(release_get); a.patch_b_here(fast_done)
+ a.mov_reg(0, 20); a.bl_pos(gate_release); a.ldr_uoff(0, SP, 8, 0); _restore(a, 32, 1)
+ a.patch_cc_here(no_gate, CC_LT); a.movn(0, 0, 0); _restore(a, 32, 1); p
 
 _nonblock(a *Asm) uint:
  p = a.pos()
@@ -190,12 +281,13 @@ _mask(a *Asm, dst, src, mask uint):
 
 // Pack 64-bit QQ slots into Linux pollfd records (i32, i16, i16).
 // Keep small waits on the stack and leave results untouched on error.
-_poll(a *Asm, alloc_pos, free_pos, wait uint) uint:
+_poll(a *Asm, alloc_pos, free_pos, wait, signal_off uint) uint:
  p = _save(a, 128, 3)
  a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 2); a.mov_reg(22, 3); a.mov_reg(23, 4)
  a.mov_imm64(9, 1 << 28); a.cmp(22, 9); huge = a.reserve()
- a.mov_sp(24, SP); a.cmp_imm(22, 16); small = a.reserve()
- a.lsl_imm(0, 22, 3); a.bl_pos(alloc_pos); a.mov_reg(24, 0)
+ a.mov_sp(24, SP); a.cmp_imm(22, if signal_off != NO: 15 else: 16); small = a.reserve()
+ a.lsl_imm(0, 22, 3); if signal_off != NO: a.add_imm(0, 0, 8)
+ a.bl_pos(alloc_pos); a.mov_reg(24, 0)
  a.patch_cc_here(small, CC_LS); empty = a.reserve()
  a.mov_reg(9, 31)
  fill = a.pos()

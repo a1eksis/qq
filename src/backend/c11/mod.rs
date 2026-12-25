@@ -7,6 +7,7 @@ mod link;
 mod ptr_params;
 mod rt;
 mod rt_proc;
+mod signal;
 
 pub(crate) use link::{TempBin, compile_temp, reserve_temp};
 pub use link::compile_c_to_bin;
@@ -177,6 +178,7 @@ pub fn emit_test_driver_c(prog: &MirProgram, entries: &[FnId]) -> String {
 
 fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool, driver: Driver) {
     use RuntimeFn::*;
+    let signals = driver != Driver::Library && u.has(SignalInstall);
     let need_pthread = u.any(&[
         ThreadSpawn, ThreadJoin, MutexNew, MutexFree, MutexLock, MutexUnlock,
         CondNew, CondFree, CondWait, CondSignal, CondBroadcast,
@@ -203,6 +205,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         (u.has(Sha256Block), "#if defined(__ARM_FEATURE_SHA2)\n#include <arm_neon.h>\n#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_SHA256_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_SHANI 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_SHANI 1\n#endif\n#endif\n#endif\n"),
         (u.has_crc32_str, "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(QQ_CRC32_SCALAR)\n#if !defined(_WIN32)\n#define QQ_X64_PCLMUL 1\n#elif defined(__has_include)\n#if __has_include(<malloc.h>)\n#define QQ_X64_PCLMUL 1\n#endif\n#endif\n#endif\n"),
         (u.has(Sha256Block) || u.has_crc32_str, "#if defined(QQ_X64_SHANI) || defined(QQ_X64_PCLMUL)\n#include <immintrin.h>\n#endif\n"),
+        (signals, "#include <signal.h>\n#include <stdatomic.h>\n"),
     ];
     let need_posix = posix.iter().any(|&(c, _)| c);
     if need_posix {

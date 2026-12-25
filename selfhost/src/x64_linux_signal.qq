@@ -1,0 +1,78 @@
+/// Linux x86-64 async-signal-safe handlers and hidden poll waker.
+import x64_asm.*; import std/vec
+import linux_abi: SIG_STATE_INSTALL, SIG_STATE_PENDING, SIG_STATE_READ_FD, SIG_STATE_WRITE_FD
+
+_SYS_WRITE = 1; _SYS_CLOSE = 3; _SYS_PIPE2 = 293
+_SYS_RT_SIGACTION = 13; _SYS_RT_SIGRETURN = 15
+_SA_RESTORER = 0x04000000
+_PIPE_FLAGS = 0x80800
+_SIG_MASK = 0x4003
+
+_glob(a *Asm, r, off uint) uses alloc:
+ p = a.lea_rip(r); a.add_fix(FX_GLOB, p, off)
+
+_sys(a *Asm, nr uint) uses alloc:
+ a.mov_ri64(RAX, nr); a.syscall_()
+
+_action(a *Asm, sig, old_off uint, adr, rest *Vec<uint>) uses alloc:
+ p = a.lea_rip(RAX); adr.push(p); a.store(RSP, 16, RAX, 8)
+ a.mov_ri64(RAX, _SA_RESTORER); a.store(RSP, 24, RAX, 8)
+ p = a.lea_rip(RAX); rest.push(p); a.store(RSP, 32, RAX, 8)
+ a.mov_ri64(RAX, _SIG_MASK); a.store(RSP, 40, RAX, 8)
+ a.mov_ri64(RDI, sig); a.lea(RSI, RSP, 16); a.lea(RDX, RSP, old_off as int); a.mov_ri64(R10, 8)
+ _sys(a, _SYS_RT_SIGACTION)
+
+_restore(a *Asm, sig, old_off uint) uses alloc:
+ a.mov_ri64(RDI, sig); a.lea(RSI, RSP, old_off as int); a.xor32(RDX, RDX); a.mov_ri64(R10, 8)
+ _sys(a, _SYS_RT_SIGACTION)
+
+/// Emits install/take thunks and the process-wide handler. Data is zero-filled by the linker.
+pkg emit(a *Asm, state uint) (uint, uint) uses alloc:
+ use adr = vec.new<uint>(); use rest = vec.new<uint>()
+ install = a.pos(); a.sub_i(RSP, 160)
+ _glob(a, R10, state + SIG_STATE_INSTALL)
+ loop = a.pos(); a.load(RAX, R10, 0, 8)
+ a.cmp_i(RAX, 2); done = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 3); partial = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 1); waiting = a.jcc_rel32(CC_E)
+ a.xor32(RAX, RAX); a.mov_ri64(RCX, 1); a.lock_cmpxchg(R10, RCX)
+ a.jcc_pos(CC_NE, loop)
+ _glob(a, R10, state + SIG_STATE_WRITE_FD); a.load(RAX, R10, 0, 8); a.test_(RAX, RAX); reused = a.jcc_rel32(CC_NE)
+ a.mov_rr(RDI, RSP); a.mov_ri64(RSI, _PIPE_FLAGS); _sys(a, _SYS_PIPE2)
+ a.test_(RAX, RAX); pipe_fail = a.jcc_rel32(CC_S)
+ _glob(a, R10, state + SIG_STATE_READ_FD); a.load(RAX, RSP, 0, 4); a.store(R10, 0, RAX, 8)
+ _glob(a, R10, state + SIG_STATE_WRITE_FD); a.load(RAX, RSP, 4, 4); a.add_i(RAX, 1); a.store(R10, 0, RAX, 8)
+ a.patch_here(reused)
+ // Saved dispositions let a later syscall failure restore earlier handlers.
+ _action(a, 2, 48, &adr, &rest); a.test_(RAX, RAX); fail2 = a.jcc_rel32(CC_NE)
+ _action(a, 15, 80, &adr, &rest); a.test_(RAX, RAX); fail15 = a.jcc_rel32(CC_NE)
+ _action(a, 1, 112, &adr, &rest); a.test_(RAX, RAX); fail1 = a.jcc_rel32(CC_NE)
+ _glob(a, R10, state + SIG_STATE_INSTALL); a.mov_ri64(RAX, 2); a.store(R10, 0, RAX, 8)
+ a.mov_ri64(RAX, 1); success = a.jmp_rel32()
+ a.patch_here(fail2); _glob(a, R10, state + SIG_STATE_INSTALL); a.xor32(RAX, RAX); a.store(R10, 0, RAX, 8)
+ failed1 = a.jmp_rel32()
+ // Retain the pipe after a handler was installed. An entered handler may still write during rollback.
+ a.patch_here(fail15); a.xor32(R8, R8); _restore(a, 2, 48); a.test_(RAX, RAX); restored2 = a.jcc_rel32(CC_E); a.mov_ri64(R8, 1); a.patch_here(restored2)
+ a.cmp_i(R8, 0); keep15 = a.jcc_rel32(CC_NE); _glob(a, R10, state + SIG_STATE_INSTALL); a.xor32(RAX, RAX); a.store(R10, 0, RAX, 8); fail15_done = a.jmp_rel32()
+ a.patch_here(fail1); a.xor32(R8, R8)
+ _restore(a, 15, 80); a.test_(RAX, RAX); restored15 = a.jcc_rel32(CC_E); a.mov_ri64(R8, 1); a.patch_here(restored15)
+ _restore(a, 2, 48); a.test_(RAX, RAX); restored2b = a.jcc_rel32(CC_E); a.mov_ri64(R8, 1); a.patch_here(restored2b)
+ a.cmp_i(R8, 0); keep1 = a.jcc_rel32(CC_NE); _glob(a, R10, state + SIG_STATE_INSTALL); a.xor32(RAX, RAX); a.store(R10, 0, RAX, 8); fail1_done = a.jmp_rel32()
+ // Keep the pipe open because a handler may already be running.
+ a.patch_here(keep15); a.patch_here(keep1); _glob(a, R10, state + SIG_STATE_INSTALL); a.mov_ri64(RAX, 3); a.store(R10, 0, RAX, 8); a.xor32(RAX, RAX); keep_done = a.jmp_rel32()
+ a.patch_here(failed1); a.patch_here(fail15_done); a.patch_here(fail1_done); a.patch_here(pipe_fail)
+ _glob(a, R10, state + SIG_STATE_INSTALL); a.xor32(RAX, RAX); a.store(R10, 0, RAX, 8); a.xor32(RAX, RAX); reset_done = a.jmp_rel32()
+ a.patch_here(keep_done); a.patch_here(success); a.patch_here(reset_done); a.add_i(RSP, 160); a.ret_()
+ a.patch_here(waiting); a.jmp_pos(loop)
+ a.patch_here(done); a.mov_ri64(RAX, 1); a.add_i(RSP, 160); a.ret_()
+ a.patch_here(partial); a.xor32(RAX, RAX); a.add_i(RSP, 160); a.ret_()
+ take = a.pos(); _glob(a, R10, state + SIG_STATE_PENDING); a.xor32(RAX, RAX); a.xchg_m(R10, RAX); a.ret_()
+ handler = a.pos(); a.sub_i(RSP, 8); a.store(RSP, 0, RDI, 1)
+ _glob(a, R10, state + SIG_STATE_PENDING); a.mov_rr(RAX, RDI); a.xchg_m(R10, RAX)
+ _glob(a, R10, state + SIG_STATE_WRITE_FD); a.load(RDI, R10, 0, 8); a.sub_i(RDI, 1)
+ a.lea(RSI, RSP, 0); a.mov_ri64(RDX, 1); write = a.pos(); _sys(a, _SYS_WRITE); a.cmp_i(RAX, -4); a.jcc_pos(CC_E, write)
+ a.add_i(RSP, 8); a.ret_()
+ restorer = a.pos(); a.mov_ri64(RAX, _SYS_RT_SIGRETURN); a.syscall_()
+ for p in adr: _ = a.patch_rel32(p, handler)
+ for p in rest: _ = a.patch_rel32(p, restorer)
+ (install, take)

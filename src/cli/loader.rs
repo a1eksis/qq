@@ -131,6 +131,10 @@ pub(super) struct Inputs {
 }
 
 pub(super) fn load_inputs(files: &[PathBuf], trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool) -> Result<Inputs, (SourceMap, DiagBag)> {
+    load_inputs_for(files, trusted_std, timings, edits, json, false)
+}
+
+fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool, include_dev: bool) -> Result<Inputs, (SourceMap, DiagBag)> {
     let fail = |mut sm: SourceMap, mut diags: DiagBag, msg: String| {
         if json {
             input_error(&mut sm, &mut diags, msg);
@@ -162,10 +166,11 @@ pub(super) fn load_inputs(files: &[PathBuf], trusted_std: Option<&Path>, timings
         .map(Path::to_path_buf)
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let manifest = match Manifest::nearest(&first_dir, None, true) {
+    let mut manifest = match Manifest::nearest(&first_dir, None, true) {
         Ok(m) => m,
         Err(e) => return Err(fail(sm, diags, format!("qq: {e}"))),
     };
+    if include_dev && let Some(mf) = manifest.as_mut() { mf.activate_dev(); }
     let trusted_dir = trusted_std.map(Path::to_path_buf).or_else(super::project::find_trusted_std_dir);
     let std_dir = trusted_std.map(Path::to_path_buf).or_else(|| find_std_dir(manifest.as_ref()));
     if let Some(ref s) = std_dir && let Err(msg) = super::project::check_sdk_version(s) {
@@ -387,7 +392,9 @@ pub struct CompileOpts<'a> {
 }
 
 pub fn compile_mir(files: &[PathBuf], co: CompileOpts<'_>, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
-    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit, safety_cfg_cutover: false }, timings.as_deref_mut(), &[], false, false) {
+    let opts = CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit, safety_cfg_cutover: false };
+    let input = load_inputs_for(files, None, timings.as_deref_mut(), &[], false, co.test_filter.is_some());
+    match input.and_then(|input| check_inputs(input, opts, timings.as_deref_mut(), false)) {
         Ok((sm, mut checked, diags)) => {
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
             let tl = Instant::now();

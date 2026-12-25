@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Compare package visibility in both compilers, including peers and lock-only snapshots."""
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(qq: Path, qqc: Path, root: Path):
+    config = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"),
+                  QQ_CACHE_DIR=str(root / "checks"), QQ_STD=str(ROOT / "std"))
+    failures = []
+
+    def run(tool, cwd, *args):
+        return subprocess.run([tool, *args], cwd=cwd, env=config, capture_output=True, text=True, timeout=30)
+
+    def manifest(path, regular=(), dev=()):
+        (path / "src").mkdir(parents=True, exist_ok=True)
+        text = f'name = "{path.name}"\nversion = "1.0.0"\n'
+        for section, names in (("deps", regular), ("dev-deps", dev)):
+            if names:
+                text += f'[{section}]\n'
+                for name in names:
+                    rel = Path(os.path.relpath(root / name, path)).as_posix()
+                    text += f'{name} = {{ path = "{rel}" }}\n'
+        (path / "qq.toml").write_text(text)
+
+    def expect(case, path, name, value=None, *, test=False):
+        # Exercise both peer lookup and explicit imports with either entry selection.
+        mismatches = []
+        command = "test" if test else "run"
+        entries = [("src/main.qq",)] if test else [(), ("src/main.qq",)]
+        body = f"main() int: {name}.value()\n"
+        if test:
+            condition = ">0" if value is None else f"=={value}"
+            body = f'test "active package": assert({name}.value(){condition})\n'
+        for prefix in ("", f"import {name}\n"):
+            (path / "src/main.qq").write_text(prefix + body)
+            for tool in (qq, qqc):
+                for files in entries:
+                    p = run(tool, path, command, "-t", "interp", *files)
+                    output = p.stdout + p.stderr
+                    if value is None:
+                        ok = p.returncode == 1 and "E108" in output and name in output
+                    else:
+                        ok = p.returncode == (0 if test else value)
+                    if not ok:
+                        mode = "import" if prefix else "peer"
+                        entry = "file" if files else "default"
+                        mismatches.append(f"{tool.name}/{mode}/{entry}={p.returncode}")
+        if mismatches:
+            failures.append(f"{case} {name} expected {value or 'E108'} | " + ", ".join(mismatches))
+
+    plain, ws = root / "plain", root / "workspace"
+    app, other = ws / "app", ws / "other"
+    fixture, helper = root / "fixture", root / "helper"
+    manifest(helper)
+    manifest(fixture, regular=["helper"])
+    (fixture / "src/lib.qq").write_text("import helper\nvalue() int: helper.value()\n")
+    leaf = helper / "src/lib.qq"
+    leaf.write_text("value() int: 7\n")
+    manifest(plain, dev=["fixture"])
+    manifest(app)
+    manifest(other, dev=["fixture"])
+    (ws / "qq.toml").write_text('[workspace]\nmembers = ["app", "other"]\n')
+    for project in (plain, ws):
+        p = run(qq, project, "sync", "--json")
+        assert p.returncode == 0 and json.loads(p.stdout)["n"] == 2, p
+    leaf.write_text("value() int: 9\n")
+
+    for name in ("fixture", "helper"):
+        expect("own dev", plain, name)
+        expect("own test", plain, name, 9, test=True)
+        expect("sibling dev", app, name)
+        expect("sibling test", app, name, test=True)
+    expect("member test", other, "fixture", 9, test=True)
+    local = app / "src/fixture.qq"
+    local.write_text("value() int: 11\n")
+    expect("local fallback", app, "fixture", 11)
+    local.unlink()
+
+    # An active route wins even if a sibling or a dev edge reaches the same pin.
+    manifest(other, regular=["fixture"])
+    expect("sibling regular", app, "helper")
+    manifest(app, regular=["fixture"], dev=["fixture", "helper"])
+    expect("shared root", app, "fixture", 9)
+    expect("shared child", app, "helper", 9)
+
+    manifest(other)
+    manifest(app, regular=["fixture"], dev=["helper"])
+    expect("regular parent of dev-only name", app, "helper", 9)
+
+    # An incomplete sibling edit cannot affect an active route. Classifying
+    # a lock-only snapshot still requires every sibling declaration.
+    (other / "qq.toml").write_text('name="other"\n[deps]\nfixture = { path =\n')
+    expect("active child during a sibling edit", app, "helper", 9)
+    manifest(app, dev=["fixture"])
+    local.write_text("value() int: 11\n")
+    expect("local shadows an inactive dev pin during a sibling edit", app, "fixture", 11)
+    local.unlink()
+    expect("own test during a sibling edit", app, "fixture", 9, test=True)
+    manifest(app)
+    (app / "src/main.qq").write_text("import helper\nmain() int: helper.value()\n")
+    for tool in qq, qqc:
+        p = run(tool, app, "run", "-t", "interp")
+        assert p.returncode == 1 and p.stderr, p
+    assert run(qq, ws, "sync", "--locked").returncode == 1
+
+    # The workspace root determines membership, so its metadata is mandatory.
+    manifest(other)
+    manifest(app, regular=["fixture"])
+    root_doc = ws / "qq.toml"
+    clean = root_doc.read_text()
+    root_doc.write_text(clean + "[deps]\ntypo = 123\n")
+    for tool in qq, qqc:
+        p = run(tool, app, "run", "-t", "interp")
+        assert p.returncode == 1 and "bad_workspace_manifest" in p.stderr, p
+    root_doc.write_text(clean)
+
+    # Removing the final declaration leaves the verified snapshot available offline.
+    for path in (plain, app, other):
+        manifest(path)
+    for path in (fixture, helper):
+        path.rename(root / f"{path.name}-offline")
+    for path in (plain, app):
+        expect("orphan", path, "fixture", 7)
+    assert not failures, "\n" + "\n".join(failures)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="qq-scope-") as tmp:
+        check(args.qq.resolve(), args.qqc.resolve(), Path(tmp).resolve())
+    print("PASS production and test dependency scope on both compilers")

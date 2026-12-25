@@ -55,7 +55,7 @@ pkg effect_errors(ctx const *Ctx) uint:
 pkg only_post_type_errors(ctx const *Ctx) bool:
  ctx.errs>0 && ctx.errs==ctx.diags.len && ownership_errors(ctx)+effect_errors(ctx)==ctx.errs
 
-_report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
+_report(sm *Sema,files *Vec<str>,json bool,out *Buf,tests bool=false) bool uses alloc mem io:
  ctx=sm.ctx
  a,rt=audit.count(ctx,files)
  owners=ownership_errors(ctx)
@@ -70,8 +70,15 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
   ops=_operations(sm)
   v=verify.run_verify(sm,verify.VerOpts{counts_only=true},&rootmods)
  use ax_sp=pool.pool_new()
- use ax=if checked: safety_axioms.collect(&ax_sp,sm,files) else: safety_axioms.empty()
- ok=checked&&v.disproved==0
+ use entries=vec.new<uint>()
+ if checked && tests:
+  for i..sm.fns.len:
+   f=&sm.fns[i]
+   if f.is_test && f.module<rootmods.len && rootmods[f.module]: entries.push(i)
+ use ax=if checked: safety_axioms.collect(&ax_sp,sm,files,&entries) else: safety_axioms.empty()
+ use links=str.buf_new()
+ link_ok=!checked||pkg_link.report(files,json,&links,tests)
+ ok=checked&&v.disproved==0&&link_ok
  blocks=a.blocks()
  total=ops.calls+ops.raw+ops.casts
  if json:
@@ -83,12 +90,14 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
    out.push(f",\"proved\":{v.proved},\"disproved\":{v.disproved},\"unresolved_obligations\":{v.unknown},\"root_unresolved_obligations\":{v.root_unknown},\"std_unresolved_obligations\":{v.std_unknown},\"dependency_unresolved_obligations\":{v.dependency_unknown},\"assumed\":{v.assumed}")
    safety_axioms.write_json(&ax,out)
   else: out.push(",\"unchecked_operations\":null,\"unresolved_obligations\":null,\"root_unresolved_obligations\":null,\"std_unresolved_obligations\":null,\"dependency_unresolved_obligations\":null,\"reachable_trust_count\":null,\"reachable_extern_count\":null")
+  out.push(links.as_str())
   autofix.diagnostics_json(ctx,!checked,out)
   out.push("}\n")
  else:
   out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} mmio={a.uses_mmio} root_trust={rt.blocks()} root_mem={rt.uses_mem} root_mmio={rt.uses_mmio} root_extern={rt.external} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
   if checked: out.push(f" unchecked={total} proved={v.proved} disproved={v.disproved} unknown={v.unknown} root_unknown={v.root_unknown} std_unknown={v.std_unknown} dependency_unknown={v.dependency_unknown} assumed={v.assumed} reachable_trust={ax.trust_sites.len} reachable_extern={ax.externs.len}")
   else: out.push(" verification=skipped")
+  out.push(links.as_str())
   out.push_byte('\n')
  ok
 
@@ -107,10 +116,11 @@ report(sm *Sema,json bool,out *Buf) bool uses alloc mem io:
 run(st,n uint,estimate bool=false) int uses io alloc mem:
  use sp=pool.pool_new()
  use files=vec.new<str>()
- json=false; msg=""; query=""; i=st
+ json=false; tests=false; msg=""; query=""; i=st
  while i<n:
   a=os.argv(i); i++
   if a=="--json": json=true
+  elif !estimate && a=="--tests": tests=true
   elif estimate && a=="--fn":
    if query.len>0 || i==n || os.argv(i).len==0 || os.argv(i)[0]=='-':
     msg=cost.USAGE
@@ -119,17 +129,18 @@ run(st,n uint,estimate bool=false) int uses io alloc mem:
   elif str.starts_with(a,"-"): msg=pool.join2(&sp,if estimate: "qq cost: unknown flag " else: "qq safety: unknown flag ",a)
   else: files.push(a)
  if msg.len==0: msg=resolve_inputs(&sp,&files)
+ if msg.len==0 && tests: msg=pkg_link.test_issue(&sp,&files)
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
  ctx.quiet=json
  use out=str.buf_new()
  if msg.len>0: _=load.load_error(&ctx,msg)
- if msg.len>0||!load.load_files(&ctx,&files):
+ if msg.len>0||!load.load_files(&ctx,&files,tests):
   if json { autofix.check_json(&ctx,true,0,"","",&out); io.print(out.as_str()) }
   return if msg.len>0: 2 else: 1
  sm=sema_new(&ctx)
  chk.check_into(&sm,!estimate,false,false,0)
  use costs=vec.new<safety_stack.Cost>()
- ok=if estimate: cost.report(&sm,&files,&costs,json,&out,query) else: _report(&sm,&files,json,&out)
+ ok=if estimate: cost.report(&sm,&files,&costs,json,&out,query) else: _report(&sm,&files,json,&out,tests)
  drop_val(&sm)
  io.print(out.as_str())
  if ok: 0 else: 1

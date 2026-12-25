@@ -1,0 +1,42 @@
+/// Commit two rows, roll back a duplicate key and read the stored values.
+
+import std/fs
+import std/io
+import lib as sqlite
+
+const _PATH="qq.sqlite"
+const _INSERT="INSERT INTO qq_item(name, amount) VALUES (?1, ?2)"
+
+!_seed() uses alloc io:
+ ada=[sqlite.Param.text("Ada"),sqlite.Param.integer(42)]
+ empty=[sqlite.Param.text(""),sqlite.Param.integer(0)]
+ writes=[
+  sqlite.Command{sql="CREATE TABLE qq_item(name TEXT PRIMARY KEY, amount INTEGER NOT NULL)"},
+  sqlite.Command{sql=_INSERT args=ada},
+  sqlite.Command{sql=_INSERT args=empty}
+ ]
+ sqlite.transaction(_PATH,writes)?
+
+_rollback() bool uses alloc io:
+ writes=[
+  sqlite.Command{sql="UPDATE qq_item SET amount=99 WHERE name='Ada'"},
+  sqlite.Command{sql="INSERT INTO qq_item VALUES ('Ada', 13)"}
+ ]
+ sqlite.transaction(_PATH,writes) !step_failed: return true !_: return false
+ false
+
+main() i32 uses alloc io:
+ file=fs.create_excl(_PATH) !_ {
+  io.eprintln("Couldn't create qq.sqlite. Run this demo in an empty directory.")
+  return 7
+ }
+ file.close_checked() !_: return 7
+ _seed() !_: return 1
+ if !_rollback(): return 2
+ args=[sqlite.Param.integer(0)]
+ rows=sqlite.query(_PATH,sqlite.Command{sql="SELECT name, amount FROM qq_item WHERE amount>=?1 ORDER BY amount DESC" args=args}) !_: return 3
+ if rows.len()!=2||rows.width()!=2: return 4
+ if rows.text(0,0)!="Ada"||rows.integer(0,1)!=42: return 5
+ if rows.text(1,0)!=""||rows.integer(1,1)!=0: return 6
+ io.println("sqlite: commit and rollback passed, Ada=42, empty text, rows=2")
+ 0

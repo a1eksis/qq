@@ -1,8 +1,8 @@
-/// Package commands (`get`, `add`, `rm`, `sync`, `tidy`, `list`, `pkg-verify`, `cache`, `info`).
+/// Package commands (`get`, `add`, `rm`, `sync`, `tidy`, `list`, `pkg-verify`, `cache`, `info`, `vendor`, `why`).
 
-import pkg_lock.*; import pkg_manifest.*; import pool.*
+import pkg_graph; import pkg_link; import pkg_lock.*; import pkg_manifest.*; import pkg_manifest_edit; import pkg_vendor; import pkg_workspace; import pool.*
 is_pkg_cmd(cmd str) bool:
- cmd in "get", "add", "rm", "sync", "tidy", "list", "pkg-verify", "cache", "info"
+ cmd in "get", "add", "rm", "sync", "tidy", "list", "pkg-verify", "cache", "info", "why", "vendor"
 
 _print_err(msg str, as_json bool) int uses io alloc: pkg_cache.print_err(msg, as_json, 1)
 
@@ -11,7 +11,7 @@ run_pkg(cmd str, st uint, n uint) int uses io alloc mem state:
  _run(&sp, cmd, st, n)
 
 _run(sp *Pool, cmd str, st uint, n uint) int uses io alloc mem state:
- as_json=false; locked=false
+ as_json=false; locked=false; dev=false
  for j in st..n: if os.argv(j)=="--json" { as_json=true; break }
  dry = false; has_allow = false; allow_mask = 0; alias = ""
  add=cmd in "add","get"; effects=add || cmd in "sync","tidy"
@@ -21,6 +21,7 @@ _run(sp *Pool, cmd str, st uint, n uint) int uses io alloc mem state:
   a = os.argv(i)
   if a=="--json" { i++; continue }
   if a=="--locked" && cmd=="sync": locked=true
+  elif (add || cmd=="rm") && a=="--dev": dev=true
   elif add && a == "--dry-run": dry = true
   elif add && a=="--as" && alias.len==0 && i+1<n:
    i++; alias=os.argv(i)
@@ -38,18 +39,26 @@ _run(sp *Pool, cmd str, st uint, n uint) int uses io alloc mem state:
   if pos.len>1: return _print_err(join2(sp,"unexpected_arg:",pos[1]),as_json)
   sub = if pos.len > 0: pos[0] else: "dir"
   return pkg_cache.cmd_cache(sp, sub, as_json)
- if pos.len>0 && cmd in "sync","tidy","list","pkg-verify":
+ if pos.len>0 && cmd in "sync","tidy","list","pkg-verify","vendor":
   return _print_err(join2(sp,"unexpected_arg:",pos[0]),as_json)
  err = ""
- root = discover_root(sp, ".", &err)
+ workspace = pkg_workspace.discover_workspace(sp,".",&err)
+ if workspace.len==0 && err!="no_workspace": return _print_err(err,as_json)
+ if workspace.len==0: err=""
+ project=discover_root(sp,".",&err)
+ if project.len==0: return _print_err(err,as_json)
+ root=project
+ if workspace.len>0:
+  root=workspace
+  if !pkg_workspace.is_member(sp,root,project,&err): return _print_err(err,as_json)
  if root.len == 0: return _print_err(err, as_json)
- if add: return _cmd_add(sp, root, &pos, alias, dry, has_allow, allow_mask, as_json)
- if cmd == "rm": return _cmd_rm(sp, root, &pos, as_json)
+ if add || cmd=="rm": return _edit(sp,root,project,&pos,add,dev,alias,dry,has_allow,allow_mask,as_json)
  if cmd == "sync": return _cmd_sync(sp, root, true, has_allow, allow_mask, as_json, locked)
  if cmd == "tidy": return _cmd_sync(sp, root, false, has_allow, allow_mask, as_json)
  if cmd == "list": return _cmd_list(sp, root, as_json)
- if cmd == "pkg-verify": return _cmd_verify(sp, root, as_json)
+ if cmd in "pkg-verify","vendor": return _cmd_verify(sp,root,as_json,cmd=="vendor")
  if cmd == "info": return _cmd_info(sp, root, &pos, as_json)
+ if cmd == "why": return _cmd_why(sp, root, project, &pos, as_json)
  _print_err("unknown_cmd", as_json)
 
 _check_allow(sp *Pool, pkgs *Vec<LockedPkg>, allow_mask uint, err *str) bool uses alloc:
@@ -59,61 +68,100 @@ _check_allow(sp *Pool, pkgs *Vec<LockedPkg>, allow_mask uint, err *str) bool use
   if !ok || (pm & (~allow_mask)) != 0 { *err = join3(sp, p.name, " effect_denied:", p.effects); return false }
  true
 
-_prune_added_pins(deps *Vec<Dep>, am *map.StrMap, pins *Vec<LockedPkg>) uses alloc:
+// Keep the entire closure of unchanged roots, including shared transitive pins.
+_prune_pins(sp *Pool,root,project str,deps const *Vec<Dep>,pins *Vec<LockedPkg>,
+            start,end uint,changed const *map.StrMap) uses io alloc mem:
  pm = map.str_new()
  for i..pins.len: pm.set(pins[i].name, i)
  keep = map.str_new(); q = vec.new<str>()
  for i..deps.len:
   nm = deps[i].name
-  if pm.has(nm) { keep.set(nm, 1); q.push(nm) }
+  // A name in the other table or another member still pins the shared release.
+  if i>=start && i<end && changed.has(nm): continue
+  if pm.has(nm) && !keep.has(nm) { keep.set(nm, 1); q.push(nm) }
  qi = 0
  while qi < q.len:
   nm = q[qi]; qi++
   if pi = pm.get(nm):
+   // The edited member already contributed its remaining dependencies as roots.
+   source=pins[pi].source
+   if pins[pi].deps.len>0 && source.len>5 && str.starts_with(source,"path:"):
+    dir=if source[5]=='/': source[5..] else: pkg_cache.join_raw(sp,root,source[5..])
+    if pkg_cache.canon(sp,dir)==project: continue
    nd = pins[pi].deps.len
    for di..nd:
     dn = pins[pi].deps[di]
-    if !am.has(dn) && !keep.has(dn) && pm.has(dn) { keep.set(dn, 1); q.push(dn) }
+    if !keep.has(dn) && pm.has(dn) { keep.set(dn, 1); q.push(dn) }
  // Resolution rebuilds the name index and sorts the final lockfile.
  i=pins.len
  while i>0:
   i--
   if !keep.has(pins[i].name) { rm = pins.swap_remove(i); _ = rm.name }
 
-_save_deps(sp *Pool,root,before,lock str,has_lock bool,deps *Vec<Dep>,changed *map.StrMap,pkgs *Vec<LockedPkg>,err *str) bool uses io alloc mem state:
- after=render_deps(sp,before,deps,changed,err)
- if (*err).len>0: return false
- edits=[pkg_publish.Edit{path=pkg_cache.join_raw(sp,root,"qq.toml") before after present=true},pkg_publish.Edit{path=pkg_cache.join_raw(sp,root,"qq.lock") before=lock after=render_lockfile(sp,pkgs) present=has_lock}]
- pkg_publish.write(sp,edits[..],err)
-
-_cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool, allow_mask uint, as_json bool) int uses io alloc mem:
- if pos.len == 0: return _print_err("usage: add <spec>...", as_json)
- if alias.len > 0 && pos.len > 1: return _print_err("as_single_spec", as_json)
- err = ""
- deps = vec.new<Dep>();manifest=""
- policy=pkg_policy.Policy{}
- if !read_deps(sp, root, &deps, &err,&manifest,policy=&policy): return _print_err(err, as_json)
- pins = vec.new<LockedPkg>(); has_l = false;lock=""
- if !read_lockfile(sp, root, &pins, &has_l, &err,&lock): return _print_err(err, as_json)
- added = vec.new<Dep>()
- changed = map.str_new()
- for i..pos.len:
-  d = parse_cli_spec(sp, pos[i], root, alias, &err)
-  if d.kind == 0: return _print_err(err, as_json)
-  if changed.has(d.name): return _print_err(join2(sp, "dup_dep:", d.name), as_json)
-  changed.set(d.name, ast.NO)
-  added.push(d)
- i = deps.len
- while i > 0:
-  i--
-  if changed.has(deps[i].name): _ = deps.swap_remove(i)
- if has_l: _prune_added_pins(&deps, &changed, &pins)
- deps.extend_slice(added[..])
- ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pins, has_l, true, true)
- if !ro.ok: return _print_err(ro.err, as_json)
- if has_allow && !_check_allow(sp, &ro.pkgs, allow_mask, &err): return _print_err(err, as_json)
+// Resolve the exact bytes that would be published, including during a dry run.
+_save_deps(sp *Pool,root,lock str,has_lock bool,project *pkg_workspace.Project,add,dev bool,changed *map.StrMap,
+           pins *Vec<LockedPkg>,dry,has_allow bool,allow_mask uint) pkg_resolve.ResOut uses io alloc mem state:
+ err=""
+ resolved=vec.new<Dep>(); policy=pkg_policy.Policy{}
+ if !project.collect(sp,root,&resolved,&err,&policy): return pkg_resolve.ResOut{err=err}
+ deps=if dev: &project.dev else: &project.deps
+ if add && has_lock:
+  start=project.first+(if dev: project.deps.len else: 0)
+  _prune_pins(sp,root,project.dir,&resolved,pins,start,start+deps.len,changed)
+ after=pkg_manifest_edit.render_deps(sp,project.text,deps,dev,changed,&err)
+ if err.len>0: return pkg_resolve.ResOut{err=err}
+ manifest=pkg_publish.Edit{path=pkg_cache.join_raw(sp,project.dir,"qq.toml") before=project.text after present=true}
+ ro=pkg_resolve.resolve_all(sp,root,&policy,&resolved,pins,has_lock,true,true,edit=&manifest)
+ if !ro.ok: return ro
+ if has_allow && !_check_allow(sp,&ro.pkgs,allow_mask,&ro.err) { ro.ok=false; return ro }
  if !dry:
-  if !_save_deps(sp,root,manifest,lock,has_l,&deps,&changed,&ro.pkgs,&err): return _print_err(err,as_json)
+  edits=[manifest,pkg_publish.Edit{path=pkg_cache.join_raw(sp,root,"qq.lock") before=lock after=render_lockfile(sp,&ro.pkgs) present=has_lock}]
+  ro.ok=pkg_publish.write(sp,edits[..],&ro.err)
+ ro
+
+_edit(sp *Pool,root,dir str,pos *Vec<str>,add,dev bool,alias str,dry,has_allow bool,allow_mask uint,as_json bool) int uses io alloc mem:
+ if !add && pos.len!=1: return _print_err("usage: rm <name>",as_json)
+ if pos.len==0: return _print_err("usage: add <spec>...",as_json)
+ if alias.len>0 && pos.len>1: return _print_err("as_single_spec",as_json)
+ err=""
+ project=pkg_workspace.Project{=dir}
+ if !project.read(sp,&err): return _print_err(err,as_json)
+ deps=if dev: &project.dev else: &project.deps
+ changed=map.str_new()
+ if !add:
+  nm=pos[0]
+  di=find_pkg(deps,nm)
+  if di==ast.NO: return _print_err(join2(sp,"not_found:",nm),as_json)
+  _=deps.swap_remove(di)
+  changed.set(nm,ast.NO)
+ pins=vec.new<LockedPkg>(); has_l=false; lock=""
+ if !read_lockfile(sp,root,&pins,&has_l,&err,&lock): return _print_err(err,as_json)
+ added=vec.new<Dep>()
+ if add:
+  cwd=os.cwd() !_ { return _print_err("cwd_fail",as_json) }
+  from=norm_path(sp,cwd.as_str())
+  for i..pos.len:
+   d = parse_cli_spec(sp, pos[i], from, alias, &err)
+   if d.kind == 0: return _print_err(err, as_json)
+   if d.kind==SPEC_PATH && d.val[0]!='/':
+    d.val=pkg_workspace.rebase(sp,dir,from,d.val,&err)
+    if d.val.len==0: return _print_err(err,as_json)
+   if changed.has(d.name): return _print_err(join2(sp, "dup_dep:", d.name), as_json)
+   changed.set(d.name, ast.NO)
+   added.push(d)
+  i = deps.len
+  while i > 0:
+   i--
+   if changed.has(deps[i].name): _ = deps.swap_remove(i)
+  merge_deps(sp,deps,&added)
+ ro=_save_deps(sp,root,lock,has_l,&project,add,dev,&changed,&pins,dry,has_allow,allow_mask)
+ if !ro.ok: return _print_err(ro.err,as_json)
+ if !add:
+  if as_json:
+   sb=str.buf_new(); sb.push("{\"ok\":true,\"rm\":"); json.push_str(&sb,pos[0]); sb.push_byte('}')
+   io.println(sb.as_str())
+  else: io.println(join2(sp,"rm ",pos[0]))
+  return 0
  if as_json:
   sb = str.buf_new(); sb.push(if dry: "{\"dry\":true,\"pkgs\":[" else: "{\"ok\":true,\"pkgs\":[")
   for i..added.len:
@@ -132,37 +180,16 @@ _cmd_add(sp *Pool, root str, pos *Vec<str>, alias str, dry bool, has_allow bool,
    io.println(sb.as_str())
  0
 
-_cmd_rm(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem:
- if pos.len != 1: return _print_err("usage: rm <name>", as_json)
- nm = sp.dup(pos[0])
- err = ""
- deps = vec.new<Dep>();manifest=""
- policy=pkg_policy.Policy{}
- if !read_deps(sp, root, &deps, &err,&manifest,policy=&policy): return _print_err(err, as_json)
- di = find_pkg(&deps,nm)
- if di==ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
- _=deps.swap_remove(di)
- pins = vec.new<LockedPkg>(); has_l = false;lock=""
- if !read_lockfile(sp, root, &pins, &has_l, &err,&lock): return _print_err(err, as_json)
- ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pins, has_l, true, true)
- if !ro.ok: return _print_err(ro.err, as_json)
- changed = map.str_new()
- changed.set(nm, ast.NO)
- if !_save_deps(sp,root,manifest,lock,has_l,&deps,&changed,&ro.pkgs,&err): return _print_err(err,as_json)
- if as_json:
-  sb = str.buf_new(); sb.push("{\"ok\":true,\"rm\":"); json.push_str(&sb, nm); sb.push_byte('}')
-  io.println(sb.as_str())
- else: io.println(join2(sp, "rm ", nm))
- 0
-
 _cmd_sync(sp *Pool, root str, is_sync bool, has_allow bool, allow_mask uint, as_json bool, locked bool=false) int uses io alloc mem:
  err = ""
  deps = vec.new<Dep>()
  policy=pkg_policy.Policy{}
- if !read_deps(sp, root, &deps, &err,policy=&policy): return _print_err(err, as_json)
+ dev=vec.new<Dep>()
+ if !read_deps(sp, root, &deps, &err,policy=&policy,dev_deps=&dev): return _print_err(err, as_json)
  pins = vec.new<LockedPkg>(); has_l = false
  if is_sync && !read_lockfile(sp, root, &pins, &has_l, &err): return _print_err(err, as_json)
  if locked && !has_l: return _print_err("missing_lock", as_json)
+ if !pkg_workspace.append_dev_graph(sp,root,&deps,&dev,&err,&policy): return _print_err(err,as_json)
  ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pins, is_sync && has_l, is_sync, is_sync, locked)
  if !ro.ok: return _print_err(ro.err, as_json)
  if has_allow && !_check_allow(sp, &ro.pkgs, allow_mask, &err): return _print_err(err, as_json)
@@ -179,8 +206,8 @@ _cmd_sync(sp *Pool, root str, is_sync bool, has_allow bool, allow_mask uint, as_
  io.println(sb.as_str())
  0
 
-_check_cached(sp *Pool, p const *LockedPkg, err *str, allow_missing bool, sigs ?*Vec<str>=none) bool uses io alloc mem:
- dir = pkg_cache.verified_dir(sp, p.sha, err, allow_missing)
+_check_cached(sp *Pool, root str, p const *LockedPkg, err *str, allow_missing bool, sigs ?*Vec<str>=none) bool uses io alloc mem:
+ dir = pkg_vendor.verified(sp,root,p.name,p.sha,err,allow_missing)
  if dir.len == 0: return false
  actual = pkg_audit.audit_effects(sp, dir, err, sigs)
  if actual.len == 0: return false
@@ -191,44 +218,52 @@ _check_cached(sp *Pool, p const *LockedPkg, err *str, allow_missing bool, sigs ?
 _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
  err = ""; pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
- // Check all cached entries before printing even the first text row.
- seen = map.str_new()
+ // Cached trees can be shared. Each named vendor tree has its own contents.
+ seen = map.str_new(); cached_rows=vec.zeros<bool>(pkgs.len)
+ vendor=pkg_cache.join_raw(sp,root,"vendor")
+ named=fs.path_kind(vendor)!=fs.PK_MISSING
  for i..pkgs.len:
   p = &pkgs[i]
-  if prev = seen.get(p.sha):
-   if prev == ast.NO || pkgs[prev].effects == p.effects: continue
+  if !named:
+   if prev = seen.get(p.sha):
+    if prev == ast.NO: continue
+    if pkgs[prev].effects == p.effects { cached_rows[i]=true; continue }
   mark = sp.mark()
-  cached = _check_cached(sp, p, &err, true)
+  cached = _check_cached(sp, root, p, &err, true)
   if err.len > 0: return _print_err(err, as_json)
   sp.rewind(mark)
-  seen.set(p.sha, if cached: i else: ast.NO)
+  cached_rows[i]=cached
+  if !named: seen.set(p.sha,if cached: i else: ast.NO)
  sb = str.buf_new()
  if as_json:
   sb.push_byte('[')
   for i..pkgs.len:
    if i > 0: sb.push_byte(',')
    p = &pkgs[i]
-   push_pkg_json(&sb, p, cached=(seen.get(p.sha) ?? ast.NO) != ast.NO)
+   push_pkg_json(&sb, p, cached=cached_rows[i])
   sb.push_byte(']'); io.println(sb.as_str())
  else:
   for i..pkgs.len:
    p = &pkgs[i]
    sb.clear(); sb.push(f"{p.name} {p.ver} {p.effects} {p.sha[..12]}")
-   if (seen.get(p.sha) ?? ast.NO) == ast.NO: sb.push(" [uncached]")
+   if !cached_rows[i]: sb.push(" [uncached]")
    if p.deps.len > 0:
     sb.push(" -> ")
     for j..p.deps.len { if j > 0: sb.push_byte(','); sb.push(p.deps[j]) }
    io.println(sb.as_str())
  0
 
-_cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem state:
+_cmd_verify(sp *Pool, root str, as_json,vendor bool) int uses io alloc mem state:
  err = ""; deps = vec.new<Dep>()
  policy=pkg_policy.Policy{}
- if !read_deps(sp, root, &deps, &err,policy=&policy): return _print_err(err, as_json)
+ dev=vec.new<Dep>()
+ if !read_deps(sp, root, &deps, &err,policy=&policy,dev_deps=&dev): return _print_err(err, as_json)
+ if !pkg_workspace.append_dev_graph(sp,root,&deps,&dev,&err,&policy): return _print_err(err,as_json)
  pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
  if !has_l:
-  if deps.len > 0: return _print_err("missing_lock", as_json)
+  if vendor || deps.len > 0: return _print_err("missing_lock", as_json)
+  if !pkg_link.verify_projects(sp,root,&err): return _print_err(err,as_json)
   if as_json: io.println("{\"ok\":true,\"n\":0}")
   else: io.println("ok 0")
   return 0
@@ -237,7 +272,8 @@ _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem state:
  if as_json: sb.push("{\"bad\":[")
  for i..pkgs.len:
   p = &pkgs[i]; ve = ""
-  if !pkg_cache.verify_cached(sp, p.sha, &ve):
+  if pkg_vendor.verified(sp,root,p.name,p.sha,&ve).len==0:
+   if vendor: return _print_err(ve,as_json)
    if as_json:
     if fails > 0: sb.push_byte(',')
     sb.push("{\"name\":"); json.push_str(&sb, p.name); sb.push(",\"err\":"); json.push_str(&sb, ve); sb.push_byte('}')
@@ -247,8 +283,10 @@ _cmd_verify(sp *Pool, root str, as_json bool) int uses io alloc mem state:
  if fails > 0:
   if as_json { sb.push(f"],\"ok\":false,\"n\":{cnt}}}"); io.println(sb.as_str()) }
   return 1
+ if !pkg_link.verify_projects(sp,root,&err): return _print_err(err,as_json)
  ro = pkg_resolve.resolve_all(sp, root, &policy, &deps, &pkgs, true, true, true, true)
  if !ro.ok: return _print_err(ro.err, as_json)
+ if vendor && !pkg_vendor.publish(sp,root,&pkgs,&err): return _print_err(err,as_json)
  if as_json:
   sb.clear(); sb.push(f"{{\"ok\":true,\"n\":{cnt}}}")
   io.println(sb.as_str())
@@ -265,7 +303,7 @@ _cmd_info(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem
  if pi == ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
  p = &pkgs[pi]
  sigs_v = vec.new<str>()
- if !_check_cached(sp, p, &err, false, &sigs_v): return _print_err(err, as_json)
+ if !_check_cached(sp, root, p, &err, false, &sigs_v): return _print_err(err, as_json)
  sb = str.buf_new()
  if as_json:
   push_pkg_json(&sb,p,true,&sigs_v)
@@ -275,4 +313,26 @@ _cmd_info(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem
   if p.deps.len > 0 { sb.push(" deps="); for i..p.deps.len { if i > 0: sb.push_byte(','); sb.push(p.deps[i]) } }
   io.println(sb.as_str())
   for s in sigs_v: io.println(s)
+ 0
+
+
+_cmd_why(sp *Pool, root, project str, pos *Vec<str>, as_json bool) int uses io alloc mem:
+ if pos.len != 1: return _print_err("usage: why <pkg>", as_json)
+ err=""; pkgs=vec.new<LockedPkg>(); has_lock=false
+ if !read_lockfile(sp,root,&pkgs,&has_lock,&err): return _print_err(err,as_json)
+ if !has_lock: return _print_err("missing_lock",as_json)
+ path=vec.new<str>()
+ if !pkg_graph.why_path(sp,root,project,pos[0],&pkgs,&path,&err): return _print_err(err,as_json)
+ sb=str.buf_new()
+ if as_json:
+  sb.push("{\"ok\":true,\"path\":[")
+  for i..path.len:
+   if i>0: sb.push_byte(',')
+   json.push_str(&sb,path[i])
+  sb.push("]}"); io.println(sb.as_str())
+ else:
+  for i..path.len:
+   if i>0: sb.push(" -> ")
+   sb.push(path[i])
+  io.println(sb.as_str())
  0

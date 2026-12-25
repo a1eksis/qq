@@ -1,10 +1,16 @@
 //! Read locked package inputs without fetching or updating a dependency.
 mod edges;
+mod link;
 mod requirement;
+mod scope;
+mod strings;
+pub(super) use link::link_inputs;
+use strings::outside_strings;
+pub(super) use strings::{fields, manifest_field};
 
 use super::pkg_policy::UnsafePolicy;
 use super::pkg_tree::{self, Origin, Tree};
-use super::project::{Manifest, manifest_field};
+use super::project::Manifest;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -34,29 +40,12 @@ pub(super) fn valid_name(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-fn outside_strings(s: &str) -> impl Iterator<Item = (usize, u8)> {
-    let mut quote = 0;
-    let mut escape = false;
-    s.bytes().enumerate().filter(move |&(_, b)| {
-        if escape { escape = false; }
-        else if quote == 0 {
-            if !matches!(b, b'"' | b'\'') { return true; }
-            quote = b;
-        } else if b == quote { quote = 0; }
-        else if quote == b'"' && b == b'\\' { escape = true; }
-        false
-    })
-}
-
-fn unquoted(s: &str, sep: u8) -> Option<usize> {
+pub(super) fn unquoted(s: &str, sep: u8) -> Option<usize> {
     outside_strings(s).find(|&(_, b)| b == sep).map(|(i, _)| i)
 }
 
-pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().map(|line| line[..unquoted(line, b'#').unwrap_or(line.len())].trim()).filter(|s| !s.is_empty())
-}
-
 pub(super) fn pair(line: &str) -> Result<Option<(Cow<'_, str>, &str)>, String> {
+    if line.is_empty() { return Err("bad_manifest".into()); }
     let (key, rest) = manifest_field(line, true).ok_or("bad_escape")?;
     if key.contains('\0') { return Err("bad_escape".into()); }
     Ok(rest.trim_start().strip_prefix('=').map(|s| (key, s.trim())))
@@ -85,8 +74,10 @@ pub(super) fn array(s: &str) -> Option<Vec<String>> {
 type Dependencies = BTreeMap<String, String>;
 
 fn spec(value: &str) -> Option<String> {
+    // Dependency edits replace a single line, including any extra inline fields.
+    if value.contains('\n') { return None; }
     let Some(mut body) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        if !value.starts_with(['"', '\'']) { return None; }
+        if strings::multiline(value) || !value.starts_with(['"', '\'']) { return None; }
         let v = scalar(value).ok()?;
         return requirement::valid(&v).then(|| format!("registry:{v}"));
     };
@@ -108,7 +99,7 @@ fn spec(value: &str) -> Option<String> {
         if part.is_empty() { return None; }
         let (k, raw) = pair(part).ok()??;
         if !matches!(k.as_ref(), "path" | "git" | "rev" | "url" | "version") { continue; }
-        if !raw.starts_with(['"', '\'']) { return None; }
+        if strings::multiline(raw) || !raw.starts_with(['"', '\'']) { return None; }
         let v = scalar(raw).ok()?;
         if v.is_empty() || (k == "version" && !requirement::valid(&v)) { return None; }
         if parts.insert(k, v).is_some() { return None; }
@@ -149,12 +140,13 @@ fn version(s: &str) -> bool {
 }
 
 // Split the TOML path before decoding. A quoted dot belongs to the key.
-fn component(raw: &str) -> Result<(Cow<'_, str>, &str), String> {
+pub(super) fn component(raw: &str) -> Result<(Cow<'_, str>, &str), String> {
     let (head, tail) = if let Some(i) = unquoted(raw, b'.') {
         let tail = raw[i + 1..].trim();
         if tail.is_empty() { return Err("bad_manifest".into()); }
         (raw[..i].trim(), tail)
     } else { (raw.trim(), "") };
+    if strings::multiline(head) { return Err("bad_manifest".into()); }
     if head.starts_with(['"', '\'']) { return Ok((scalar(head)?, tail)); }
     if head.is_empty() || !head.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
         return Err("bad_manifest".into());
@@ -163,9 +155,10 @@ fn component(raw: &str) -> Result<(Cow<'_, str>, &str), String> {
 }
 
 // Consume complete array values even in unrelated tables. A nested row may look like a header.
-fn value<'a>(raw: &'a str, lines: &mut impl Iterator<Item = &'a str>, error: &str) -> Result<Cow<'a, str>, String> {
+pub(super) fn value<'a>(raw: &'a str, lines: &mut impl Iterator<Item = &'a str>, error: &str) -> Result<Cow<'a, str>, String> {
     let mut body = Cow::Borrowed(raw);
-    if raw.starts_with('[') {
+    if raw.starts_with(['[', '{']) {
+        // An inline table can contain a multiline array.
         let mut depth = 0usize;
         let mut line = raw;
         loop {
@@ -177,7 +170,7 @@ fn value<'a>(raw: &'a str, lines: &mut impl Iterator<Item = &'a str>, error: &st
                 }
             }
             if depth == 0 { break; }
-            line = lines.next().ok_or(error)?;
+            line = lines.next().filter(|line| !line.is_empty()).ok_or(error)?;
             body.to_mut().push('\n');
             body.to_mut().push_str(line);
         }
@@ -185,17 +178,20 @@ fn value<'a>(raw: &'a str, lines: &mut impl Iterator<Item = &'a str>, error: &st
     Ok(body)
 }
 
-/// Read the project metadata and the application's two package tables.
-pub(super) fn tables(text: &str) -> Result<(Dependencies, UnsafePolicy), String> {
+type Tables = (Dependencies, Dependencies, UnsafePolicy);
+
+/// Read the project metadata, dependencies and capability policy.
+pub(super) fn tables(text: &str) -> Result<Tables, String> {
     parse_tables(text, true)
 }
 
 pub(super) fn child_deps(text: &str) -> Result<Dependencies, String> {
-    parse_tables(text, false).map(|(deps, _)| deps)
+    parse_tables(text, false).map(|(deps, _, _)| deps)
 }
 
-fn parse_tables(text: &str, root: bool) -> Result<(Dependencies, UnsafePolicy), String> {
+fn parse_tables(text: &str, root: bool) -> Result<Tables, String> {
     let mut deps = Dependencies::new();
+    let mut dev_deps = Dependencies::new();
     let mut rules = UnsafePolicy::default();
     let mut lines = fields(text);
     let mut section = "";
@@ -212,7 +208,7 @@ fn parse_tables(text: &str, root: bool) -> Result<(Dependencies, UnsafePolicy), 
         } else {
             let bad = match section {
                 "allow-unsafe" => "bad_allow_unsafe_line",
-                "deps" => "bad_dep_line",
+                "deps" | "dev-deps" => "bad_dep_line",
                 _ => "bad_manifest",
             };
             let eq = unquoted(line, b'=').ok_or(bad)?;
@@ -231,16 +227,17 @@ fn parse_tables(text: &str, root: bool) -> Result<(Dependencies, UnsafePolicy), 
             continue;
         }
         let (mut key, mut tail) = component(path)?;
-        if !header && (grant || section == "deps") {
+        if !header && (grant || section == "deps" || section == "dev-deps") {
             if !tail.is_empty() { return Err(if grant { "bad_allow_unsafe".into() } else { format!("bad_pkg:{key}") }); }
             if !valid_name(&key) { return Err(format!("bad_pkg:{key}")); }
             if grant {
                 rules.insert(key.into_owned(), array(&body).ok_or("bad_allow_unsafe")?)?;
             } else {
-                if deps.contains_key(key.as_ref()) { return Err(format!("dup_dep:{key}")); }
-                if deps.len() == MAX_PACKAGES { return Err("resolve_limit_packages".into()); }
+                let table = if section == "deps" { &mut deps } else { &mut dev_deps };
+                if table.contains_key(key.as_ref()) { return Err(format!("dup_dep:{key}")); }
+                if table.len() == MAX_PACKAGES { return Err("resolve_limit_packages".into()); }
                 let src = spec(&body).ok_or_else(|| format!("bad_spec:{key}"))?;
-                deps.insert(key.into_owned(), src);
+                table.insert(key.into_owned(), src);
             }
             continue;
         }
@@ -259,10 +256,11 @@ fn parse_tables(text: &str, root: bool) -> Result<(Dependencies, UnsafePolicy), 
                 let valid = if name == "name" { project_name(&v) } else { version(&v) };
                 if !valid { return Err(bad.into()); }
             }
-            "deps" | "allow-unsafe" | "package" => {
+            "deps" | "dev-deps" | "allow-unsafe" | "package" => {
                 if !header || repeated || nested || !tail.is_empty() { return Err("bad_manifest".into()); }
                 let (name, dup) = match key.as_ref() {
                     "deps" => ("deps", "dup_deps_section"),
+                    "dev-deps" => ("dev-deps", "dup_dev_deps_section"),
                     "allow-unsafe" => ("allow-unsafe", "dup_allow_unsafe_section"),
                     _ => ("package", "bad_manifest"),
                 };
@@ -272,10 +270,12 @@ fn parse_tables(text: &str, root: bool) -> Result<(Dependencies, UnsafePolicy), 
             _ if header => section = "other",
             "entry" | "src" | "src_dir" | "std" if section.is_empty() && !nested && !quoted =>
                 return Err("bad_manifest".into()),
+            // Decoded project metadata cannot contain NUL. Tool-specific fields stay opaque.
+            _ if body.starts_with('"') && body.contains('\\') => { scalar(&body)?; }
             _ => {}
         }
     }
-    Ok((deps, rules))
+    Ok((deps, dev_deps, rules))
 }
 
 #[derive(Default)]
@@ -330,6 +330,7 @@ fn parse(text: &str) -> Result<BTreeMap<String, Pin>, String> {
     let mut index_edges = 0;
     let mut active: Option<Pin> = None;
     for line in fields(text) {
+        if line.is_empty() { return Err("lock_bad_line".into()); }
         if line.starts_with('[') && line.ends_with(']') {
             if let Some(pin) = active.take() { finish(pin, &mut pins, &mut edges)?; }
             keys.clear();
@@ -382,6 +383,7 @@ impl Source {
 pub(super) struct Packages {
     pins: Option<BTreeMap<String, Pin>>,
     missing: bool,
+    scope: scope::Scope,
     live: edges::LivePaths,
     trees: BTreeMap<Origin, Tree>,
     pub mounted: BTreeMap<String, Origin>,
@@ -419,7 +421,7 @@ impl Packages {
 
     // Explicit imports prefer a lock pin, implicit peers prefer the local source tree.
     pub fn resolve(&mut self, mf: &Manifest, parent: Option<&str>, imp: &str, explicit: bool) -> Result<Option<Source>, String> {
-        let (lock, deps) = (&mf.root, &mf.deps);
+        let (lock, deps) = (&mf.lock_root, &mf.deps);
         if self.missing || imp.starts_with("./") || imp.starts_with("std/") { return Ok(None); }
         let (name, rest) = imp.split_once('/').unwrap_or((imp, ""));
         if !valid_name(name) { return Ok(None); }
@@ -437,8 +439,9 @@ impl Packages {
             if explicit && parent.is_none() && deps.contains_key(name) { return Err("not_locked".into()); }
             return Ok(None);
         };
+        if parent.is_none() && !self.scope.visible(mf, pins, name)? { return Ok(None); }
         if !self.mounted.contains_key(name) {
-            let origin = self.live.origin(&mf.root, lock, deps, pins, pin)?;
+            let origin = self.live.origin(mf, pins, pin)?;
             if !self.trees.contains_key(&origin) {
                 self.trees.insert(origin.clone(), origin.load()?);
             }

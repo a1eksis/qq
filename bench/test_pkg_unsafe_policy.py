@@ -400,12 +400,47 @@ def shrink(p):
     replay(p, edit)
 
 
+def member_policy(p):
+    # A shared lock does not give the root or another member authority over this application.
+    p.package("leaf", "read() uint: trust arena { 7 }\n")
+    p.package("calc", "import leaf\nvalue() uint: leaf.read()\n", '[deps]\nleaf="1.0.0"\n')
+    p.package("plain", "value() uint: 1\n")
+    workspace = '[workspace]\nmembers=["a","b"]\n'
+    grant = '[allow-unsafe]\nleaf=["trust"]\n'
+    deps = '[deps]\ncalc="1.0.0"\n'
+    dev = '[dev-deps]\nleaf="1.0.0"\n'
+    for name in ("a", "b"):
+        (p.app / name / "src").mkdir(parents=True)
+    first = p.app / "a/qq.toml"
+    other = p.app / "b/qq.toml"
+    first.write_text('name="a"\n' + deps + grant)
+    other.write_text('name="b"\n[allow-unsafe]\nleaf=[]\n')
+    p.doc.write_text(workspace)
+    p.run("sync")
+    # Only b lacks trust. Keep its existing mem grant in the suggested edit.
+    p.doc.write_text(workspace + grant)
+    other.write_text('name="b"\n' + dev + '[allow-unsafe]\nleaf=["mem"]\n')
+    before = p.snapshot()
+    for args in (("sync", "--locked"), ("pkg-verify",), ("add", "plain@1.0.0")):
+        row = p.run(*args, fail=("unsafe_policy", "b/qq.toml"))
+        assert 'leaf = ["trust", "mem"]' in row["err"], row
+        assert before == p.snapshot()
+    other.write_text('name="b"\n' + dev + grant)
+    p.run("sync", "--locked")
+    # The removed dependency no longer needs a grant in a. The dev edge in b remains.
+    first.write_text('name="a"\n' + deps)
+    p.app = first.parent
+    p.run("rm", "calc")
+    assert 'name = "leaf"' in p.pin.read_text() and 'name = "calc"' not in p.pin.read_text()
+    p.run("sync", "--locked")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qq", type=Path, default=ROOT/"bin/qq")
     ap.add_argument("--qqc", type=Path, default=ROOT/"target/release/qqc")
     args = ap.parse_args()
-    for group in policy, independent, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
+    for group in policy, member_policy, independent, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
         with tempfile.TemporaryDirectory() as d:
             group(Project(Path(d), args.qq.resolve(), args.qqc.resolve()))
         print(group.__name__, "PASS")

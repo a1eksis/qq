@@ -1,0 +1,64 @@
+/// Deterministic dependency edits that preserve unrelated manifest text.
+
+import pkg_manifest.*; import pool.*; import std/json; import std/map; import std/str; import std/toml; import std/vec
+
+_dep_value(sp *Pool, d Dep) str uses alloc:
+ sb = str.buf_new()
+ if d.kind == SPEC_VER: json.push_str(&sb, d.val)
+ elif d.kind == SPEC_PATH { sb.push("{ path = "); json.push_str(&sb, d.val); sb.push(" }") }
+ elif d.kind == SPEC_GIT { sb.push("{ git = "); json.push_str(&sb, d.val); sb.push(", rev = "); json.push_str(&sb, d.rev); sb.push(" }") }
+ else { sb.push("{ url = "); json.push_str(&sb, d.val); sb.push(" }") }
+ take_toml(sp,&sb)
+
+render_deps(sp *Pool, text str, deps const *Vec<Dep>, dev bool, changed *map.StrMap, err *str) str uses alloc mem:
+ section=if dev: "dev-deps" else: "deps"
+ lines = str.split_byte(text, '\n')
+ cr = if str.contains(text, "\r\n"): "\r" else: ""
+ final_eol = lines[lines.len-1].len==0
+ if final_eol: lines.truncate(lines.len - 1)
+ elif cr.len>0: lines[lines.len-1]=join2(sp,lines[lines.len-1],cr)
+ keys = vec.new<str>()
+ for i, d in deps: if changed.has(d.name): changed.set(d.name, i)
+ ds = ast.NO; de = lines.len; skip = ast.NO
+ doc = toml.parse(text) !_ { *err = "bad_manifest"; return "" }
+ for item..doc.len():
+  i = doc.line(item) - 1
+  if doc.kind(item) != toml.TK_KV:
+   if ds != ast.NO { de = i; break }
+   if doc.section(item) == section: ds = i
+  elif ds != ast.NO:
+   k = doc.key(item)
+   while keys.len < i - ds - 1: keys.push("")
+   keys.push(k)
+   if j = changed.get(k):
+    if j == ast.NO: skip = i
+    else:
+     raw = lines[i]; bare = str.trim_right(strip_comment(raw))
+     eq = find_eq(bare) else { *err = "bad_dep_line"; return "" }
+     start = bare.len - str.trim_left(bare[eq+1..]).len
+     lines[i] = join3(sp, raw[..start], _dep_value(sp, deps[j]), raw[bare.len..])
+    _ = changed.remove(k)
+ while ds != ast.NO && keys.len < de - ds - 1: keys.push("")
+ if ds == ast.NO:
+  if changed.len == 0: return text
+  ds = lines.len; lines.push(join3(sp,"[",section,join2(sp,"]",cr))); de = lines.len
+ end = de
+ while end > ds + 1 && (end - 1 == skip || str.trim(lines[end - 1]).len == 0): end--
+ sb = str.buf_with_cap(text.len)
+ for i..ds: sb.push(f"{lines[i]}\n")
+ if end > ds + 1 || changed.len > 0:
+  sb.push(f"{lines[ds]}\n")
+  j = ds + 1
+  for d in deps:
+   if !changed.has(d.name): continue
+   while j < end:
+    key = keys[j-ds-1]
+    if key.len > 0 && str.cmp(d.name, key) < 0: break
+    sb.push(f"{lines[j]}\n"); j++
+   sb.push(f"{d.name} = {_dep_value(sp, d)}{cr}\n")
+  for i in j..de: if i != skip: sb.push(f"{lines[i]}\n")
+ for i in de..lines.len: sb.push(f"{lines[i]}\n")
+ if !final_eol && sb.len>0:
+  sb.truncate(sb.len-1)
+  if str.ends_with(sb.as_str(),"\r"): sb.truncate(sb.len-1)
+ sp.take(&sb)

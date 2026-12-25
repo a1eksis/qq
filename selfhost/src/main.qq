@@ -1,9 +1,9 @@
 /// Unified pure-`qq` CLI entry point.
 
-import cli_aux.*; import doc_compact; import pool.*
+import cli_aux.*; import doc_compact; import pkg_link; import pool.*
 struct Flags:
  target, opt, out, hdr_out, def_out, filter, affected, receipt str
- release, unchecked, debug, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd, no_cache bool
+ release, unchecked, debug, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd, no_cache, workspace bool
  stack_limit, interleave uint
  files, pargs, exports, link_dirs, link_libs Vec<str>
 
@@ -72,6 +72,11 @@ _def_out(sp *Pool, t, src str) str:
  elif _is_x64_win(t) || (t == "native" && _win_host()): "a.exe"
  else: "a.out"
 
+_check_link_flags(sub,target str,fl const *Flags) bool uses io:
+ if _is_clink(target)||(fl.link_dirs.len==0&&fl.link_libs.len==0): return true
+ io.eprint("qq "); io.eprint(sub); io.eprintln(": -l/-L requires a C-linked target (-t native, dylib, so, or dll)")
+ false
+
 _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
  fl = Flags{target=if _mac_host(): "aarch64" else: "native"}
  i = st
@@ -129,6 +134,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif a == "--warn-leaks": fl.warn_leaks = true
   elif a == "--timings": fl.timings = true
   elif is_test && a == "--no-cache": fl.no_cache = true
+  elif is_test && a == "--workspace": fl.workspace = true
   elif interp_dpor.parse_interleave(a, &fl.interleave): if fl.interleave == ast.NO { io.eprintln("qq: invalid --interleave value"); fl.target = "ERR"; return fl }
   elif a == "--strict-borrows": fl.strict_borrows = true
   elif is_test && a == "--fail-only": fl.fail_only = true
@@ -143,9 +149,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
    else { _ = err_flag(sub, a); fl.target = "ERR"; return fl }
   else: fl.files.push(a)
   i++
- if (fl.link_dirs.len > 0 || fl.link_libs.len > 0) && !_is_clink(fl.target):
-  io.eprint("qq "); io.eprint(sub); io.eprintln(": -l/-L requires a C-linked target (-t native, dylib, so, or dll)")
-  fl.target = "ERR"
+ if !is_test && !_check_link_flags(sub,fl.target,&fl): fl.target="ERR"
  if fl.simd && (!fl.release || !(_is_wasm(fl.target) || _is_web(fl.target) || _is_wasi(fl.target))):
   io.eprintln("qq: --wasm-simd requires --release and -t wasm32, wasm32-wasi or web")
   fl.target = "ERR"
@@ -283,6 +287,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
   if ir.err_tag!=0 { io.eprintln(f"qq [interp]: returned error '{sm.tag_name(ir.err_tag)}' (0x{ir.err_tag:08x})"); return 1 }
   diff_trace.print_trap(&sm,&ir); return 1
+ if _is_clink(fl.target)&&!pkg_link.collect(paths,fl.files[0],false,&fl.link_dirs,&fl.link_libs): return 1
  rc=if cmd=="build" && (fl.verify_out || fl.receipt.len>0) && receipt.can_verify(fl.target):
   receipt.build_direct(paths,&sm,fl.files[..],fl.target,fl.release,fl.unchecked,fl.verify_out,fl.receipt,out,fl.exports[..],fl.simd,fl.debug)
  elif cmd=="build" && _is_web(fl.target):
@@ -351,11 +356,17 @@ _cmd_test(st,n uint,cmd str) int:
  if fl.trace && (!fl.has_tgt || fl.target == "interp"): fl.target = "native"
  if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 }
  if fl.trace && !diff_trace.trace_target_ok(fl.target) { io.eprint("qq test --trace: unsupported target "); io.eprintln(fl.target); return 2 }
- if fl.files.len==0 && !test_roots.project(&paths,&fl.files,fl.affected.len>0): return 2
+ ws=test_roots.Workspace{}; matched=false
+ if fl.workspace && fl.files.len>0 { io.eprintln("qq test --workspace: do not pass explicit files"); return 2 }
+ if fl.files.len==0:
+  roots_ok=if fl.workspace: test_roots.project_workspace(&paths,&fl.files,&ws,fl.affected) else: test_roots.project(&paths,&fl.files,fl.affected.len>0)
+  if !roots_ok: return 2
  wasm = _is_wasm(fl.target) || _is_web(fl.target)
  use_interp = fl.target == "interp"
  reuse = !fl.trace && !check_cache.disabled(fl.no_cache)
  diff_tgt = if fl.trace: "" elif fl.target == "native": (if _mac_host(): "aarch64" else: "") else: "native"
+ link_target=if fl.diff&&diff_tgt=="native": "native" else: fl.target
+ if !_check_link_flags("test",link_target,&fl): return 2
  total = 0; failed = 0; skips=0; jcnt = 0
  use jb = str.buf_with_cap(if fl.as_json: 256 else: 0)
  use roots = map.str_new()
@@ -365,7 +376,7 @@ _cmd_test(st,n uint,cmd str) int:
   if check_paths && fs.is_file(fpath) && source_path.duplicate(&paths,&roots,fpath): continue
   ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
   one = vec.with_cap<str>(1); one.push(fpath)
-  lok = load.load_files(&ctx, &one); one.close()
+  lok = load.load_files(&ctx, &one, true); one.close()
   if !lok:
    total++; failed++
    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, "<parse>", false,false)
@@ -380,11 +391,14 @@ _cmd_test(st,n uint,cmd str) int:
   // Diagnose the symbol even on an empty selection. Build the graph at the first candidate.
   pending=0
   if fl.affected.len>0:
-   pending,msg=impact.resolve_fn(sm.ctx,fl.affected)
+   pending,msg=ws.resolve(sm.ctx,fl.affected)
+   if fl.workspace && msg=="function not found": continue
+   matched=true
    if msg.len>0:
     total++; failed++
     _=query_error(fl.affected,msg,false)
     if fl.as_json: _push_jcase(&jb,&jcnt,fpath,"<affected>",false,false)
+    if ws.issue.len>0: break
     continue
   // Only --affected follows imports. The drivers number retained tests in order.
   use depth=vec.new<uint>()
@@ -392,23 +406,32 @@ _cmd_test(st,n uint,cmd str) int:
   for i..sm.fns.len:
    f = &sm.fns[i]
    if !f.is_test: continue
-   if (f.module==0 || fl.affected.len>0) && (fl.filter.len==0 || str.contains(f.name,fl.filter)):
+   if (f.module==0 || (!fl.workspace && fl.affected.len>0)) && (fl.filter.len==0 || str.contains(f.name,fl.filter)):
     if pending!=0 { impact.affected(&sm,pending,&depth); pending=0 }
     if depth.len==0 || depth[i]!=ast.NO { cases.push(i); continue }
    sm.fns[i].is_test=false
   run_main = fl.trace && cases.len == 0 && fl.filter.len == 0 && fl.affected.len == 0 && sm.main_fn != ast.NO && sm.fns[sm.main_fn].module == 0
   if run_main: cases.push(sm.main_fn)
   if cases.len==0: continue
+  use sp=pool_new()
+  use dirs=vec.new<str>()
+  use libs=vec.new<str>()
+  if _is_clink(link_target):
+   dirs.extend_slice(fl.link_dirs[..]); libs.extend_slice(fl.link_libs[..])
+   if !pkg_link.collect(&sp,fpath,true,&dirs,&libs):
+    total++; failed++
+    if fl.as_json: _push_jcase(&jb,&jcnt,fpath,"<link>",false,false)
+    else { io.print("  FAIL  "); io.print(fpath); io.println("  [link error]") }
+    continue
   if !run_main: test_hooks.install(&sm,!wasm)
   drop_emit.materialize_views(&sm)
-  use sp=pool_new()
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""; tr_p = if fl.trace: tmp_path(&sp, "trc", ".bin") else: ""
   entry_id = if run_main: sm.main_fn else: ast.NO
-  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], fl.link_dirs[..], fl.link_libs[..], fl.trace, &js_p, fl.simd, reuse=reuse) == 0
+  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], dirs[..], libs[..], fl.trace, &js_p, fl.simd, reuse=reuse) == 0
   if bok && fl.diff && diff_tgt.len > 0:
    dbin = tmp_path(&sp, "tdf", if _win_host(): ".exe" else: "")
-   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, [], fl.link_dirs[..], fl.link_libs[..], reuse=reuse) != 0: bok = false
+   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, [], dirs[..], libs[..], reuse=reuse) != 0: bok = false
   if !bok:
    total += cases.len; failed += cases.len
    for ti..cases.len:
@@ -440,6 +463,10 @@ _cmd_test(st,n uint,cmd str) int:
     if !ok && fail_d.len > 0 { io.print("\"  ["); io.print(fail_d.as_str()); io.println("]") } else: io.println("\"")
     if div.diverged: diff_trace.print_div(&sm, &div)
   if !use_interp { _ = remove_file(bin) }; if js_p.len > 0 { _ = remove_file(js_p) }; if dbin.len > 0 { _ = remove_file(dbin) }; if tr_p.len > 0 { _ = remove_file(tr_p) }
+ if fl.workspace && fl.affected.len>0 && !matched && failed==0:
+  total++; failed++
+  _=query_error(fl.affected,"function not found",false)
+  if fl.as_json: _push_jcase(&jb,&jcnt,fl.files[0],"<affected>",false,false)
  passed=total-failed-skips
  use sb=str.buf_with_cap(128)
  if fl.as_json:

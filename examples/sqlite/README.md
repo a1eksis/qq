@@ -1,0 +1,46 @@
+# SQLite
+
+The demo creates `qq.sqlite`, commits two rows and rolls back an update when the next insert hits a duplicate key. It refuses to overwrite an existing file.
+
+Install a C compiler, `pkg-config` and SQLite's development files. Run these commands from this directory.
+
+```sh
+qq build -t native -O2 -o sqlite-demo src/main.qq
+./sqlite-demo
+```
+
+## Use it from another package
+
+For an app next to this directory, add these sections to the app's `qq.toml`. Review [the binding](src/lib.qq) before granting access. Its own [manifest](qq.toml) declares `pkg_config = ["sqlite3"]` under `[link]`, so the app needs no linker flags.
+
+```toml
+[deps]
+sqlite = { path = "../sqlite" }
+
+[allow-unsafe]
+sqlite = ["trust", "mem", "extern"]
+```
+
+Run `qq sync` in the app, then build with `qq build -t native`. This client prints `42` when run in the directory containing the demo database.
+
+```qq
+import sqlite
+import std/io
+
+main() i32 uses io alloc:
+ args=[sqlite.Param.text("Ada")]
+ rows=sqlite.query("qq.sqlite",sqlite.Command{sql="SELECT amount FROM qq_item WHERE name=?1" args=args}) !_: return 1
+ amount=rows.integer(0,0) else return 2
+ io.println(f"{amount}")
+ 0
+```
+
+Each call opens and closes its own connection. Use a file path. Empty paths and `file:` URIs are rejected. Only `query` accepts `:memory:`, since writes there would disappear on close.
+
+`transaction(path,writes)` takes a list of commands, enables foreign keys and runs one `BEGIN IMMEDIATE` transaction. Each command must be a single write without `RETURNING`. A failed statement or commit rolls back the batch.
+
+`query(path,cmd)` takes one read-only statement and copies the whole result into `Rows`. Indices start at zero.
+
+Use `Param.integer(i64)`, `Param.real(f64)`, `Param.text(str)`, `Param.blob(const []byte)` or `Param.null`. SQLite copies text and blobs when binding. The binding rejects invalid UTF-8 in text and returns `bad_args` for a NaN, which SQLite would silently store as `NULL`.
+
+`rows.kind(row,col)` distinguishes a SQL `NULL` from a missing index. `rows.integer`, `rows.real`, `rows.text` and `rows.blob` return `none` for a missing index, `NULL` or a different storage class. Text and blob views borrow from the result. An empty blob returns a read-only slice of length zero.

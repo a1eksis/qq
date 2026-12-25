@@ -6,6 +6,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+#[path = "project_workspace.rs"]
+mod workspace;
+
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub root: PathBuf,
@@ -14,9 +17,20 @@ pub struct Manifest {
     pub std_dir: Option<PathBuf>,
     pub allow_unsafe: UnsafePolicy,
     pub deps: BTreeMap<String, String>,
+    pub lock_root: PathBuf,
+    pub siblings: Vec<PathBuf>,
+    pub dev_deps: BTreeMap<String, String>,
+    pub include_dev: bool,
 }
 
 impl Manifest {
+    pub(super) fn activate_dev(&mut self) {
+        self.include_dev = true;
+        for (name, spec) in &self.dev_deps {
+            self.deps.entry(name.clone()).or_insert_with(|| spec.clone());
+        }
+    }
+
     pub fn discover(start: &Path) -> Result<Option<Self>, String> {
         Self::nearest(start, None, false)
     }
@@ -53,10 +67,10 @@ impl Manifest {
 }
 
 fn safe_manifest_path(root: &Path, val: &str) -> Option<PathBuf> {
-    if !is_safe_rel_import(val) { return None; }
+    let rel = super::pkg_tree::relative(val).ok()?;
     let rc = fs::canonicalize(root).ok()?;
     let mut cur = root.to_path_buf();
-    for c in Path::new(val).components() {
+    for c in Path::new(rel.as_ref()).components() {
         cur.push(c);
         if let Ok(meta) = fs::symlink_metadata(&cur)
             && (meta.is_symlink() || !fs::canonicalize(&cur).ok()?.starts_with(&rc))
@@ -67,69 +81,64 @@ fn safe_manifest_path(root: &Path, val: &str) -> Option<PathBuf> {
     Some(cur)
 }
 
-// Read only a root-level key or string value. '#' and '=' inside quotes are data.
-pub(super) fn manifest_field(raw: &str, key: bool) -> Option<(Cow<'_, str>, &str)> {
-    let s = raw.trim_start();
-    let mut chars = s.chars();
-    let Some(q @ ('\'' | '"')) = chars.next() else {
-        let end = s.find(|c| c == '#' || (key && c == '=')).unwrap_or(s.len());
-        return Some((s[..end].trim_end().into(), &s[end..]));
-    };
-    let (plain, rest) = chars.as_str().split_once(q)?;
-    if q == '\'' || !plain.contains('\\') { return Some((plain.into(), rest)); }
-    let mut decoded = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some((decoded.into(), chars.as_str())),
-            '\\' => decoded.push(match chars.next()? {
-                'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => '\x08', 'f' => '\x0c',
-                c @ ('"' | '\\') => c,
-                c @ ('u' | 'U') => {
-                    let n = if c == 'u' { 4 } else { 8 };
-                    let cp = (0..n).try_fold(0, |x, _| Some((x << 4) | chars.next()?.to_digit(16)?))?;
-                    char::from_u32(cp).filter(|&x| x != '\0')?
-                }
-                _ => return None,
-            }),
-            _ => decoded.push(c),
-        }
+pub(super) use super::pkg_lock::manifest_field;
+
+#[derive(Default)]
+pub(super) struct ProjectPaths<'a> {
+    entry: Option<Cow<'a, str>>,
+    pub(super) src_dir: Option<Cow<'a, str>>,
+    std_dir: Option<Cow<'a, str>>,
+}
+
+// Read the same root fields for a project, a live dependency and a locked snapshot.
+pub(super) fn project_paths(text: &str) -> Result<ProjectPaths<'_>, String> {
+    let mut paths = ProjectPaths::default();
+    let mut lines = pkg_lock::fields(text);
+    while let Some(raw) = lines.next() {
+        if raw.starts_with('[') { break; }
+        let eq = pkg_lock::unquoted(raw, b'=').ok_or("bad_manifest")?;
+        let (key, tail) = pkg_lock::component(&raw[..eq])?;
+        let value = raw[eq + 1..].trim();
+        let path = match (key.as_ref(), tail) {
+            ("entry", "") => &mut paths.entry,
+            ("src" | "src_dir", "") => &mut paths.src_dir,
+            ("std", "") => &mut paths.std_dir,
+            _ => {
+                // A nested array can start a line with '[' without starting a table.
+                pkg_lock::value(value, &mut lines, "bad_manifest")?;
+                continue;
+            }
+        };
+        if !value.starts_with(['"', '\'']) { return Err("bad_manifest".into()); }
+        let val = pkg_lock::scalar(value)?;
+        if !val.is_empty() { *path = Some(val); }
     }
-    None
+    Ok(paths)
 }
 
 fn parse_manifest(root: &Path, text: &str, project: bool) -> Result<Manifest, String> {
     let mp = |val: &str| safe_manifest_path(root, val).ok_or_else(|| format!("unsafe or escaping path in {}/qq.toml: '{val}'", root.display()));
-    let mut entry = Cow::Borrowed("src/main.qq");
-    let mut src_dir = Cow::Borrowed("src");
-    let mut std_dir = Cow::Borrowed("");
-
-    let bad_string = || format!("invalid string in {}/qq.toml", root.display());
-    for raw in text.lines() {
-        if raw.trim_start().starts_with('[') { break; }
-        let (key, rest) = manifest_field(raw, true).ok_or_else(bad_string)?;
-        let Some(value) = rest.trim_start().strip_prefix('=') else { continue };
-        let path = match key.as_ref() {
-            "entry" => &mut entry,
-            "src" | "src_dir" => &mut src_dir,
-            "std" => &mut std_dir,
-            _ => continue,
-        };
-        let (val, trailing) = manifest_field(value, false).ok_or_else(bad_string)?;
-        let tail = trailing.trim_start();
-        if !tail.is_empty() && !tail.starts_with('#') { return Err(bad_string()); }
-        if !val.is_empty() { *path = val; }
+    let paths = project_paths(text).map_err(|e| format!("{}/qq.toml: {e}", root.display()))?;
+    let entry = paths.entry.as_deref().unwrap_or("src/main.qq");
+    if entry.ends_with('/') || entry.rsplit('/').next() == Some(".") {
+        return Err(format!("invalid entry path in {}/qq.toml", root.display()));
     }
-    let (deps, allow_unsafe) = if project {
+    let (deps, dev_deps, allow_unsafe) = if project {
         pkg_lock::tables(text).map_err(|e| format!("{}/qq.toml: {e}", root.display()))?
     } else { Default::default() };
+    let (lock_root, siblings) = if project { workspace::lock_root(root)? } else { (root.to_path_buf(), Vec::new()) };
     // Check the paths the manifest selected, including any defaults still in use.
     Ok(Manifest {
         root: root.to_path_buf(),
-        entry: mp(&entry)?,
-        src_dir: mp(&src_dir)?,
-        std_dir: if std_dir.is_empty() { None } else { Some(mp(&std_dir)?) },
+        entry: mp(entry)?,
+        src_dir: mp(paths.src_dir.as_deref().unwrap_or("src"))?,
+        std_dir: paths.std_dir.as_deref().map(mp).transpose()?,
         allow_unsafe,
         deps,
+        lock_root,
+        siblings,
+        dev_deps,
+        include_dev: false,
     })
 }
 

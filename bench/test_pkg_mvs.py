@@ -80,6 +80,10 @@ class Project:
         self.cmd("sync")
         self.expect_lock(**expected)
 
+    def sync_checked(self, **expected):
+        self.sync(**expected)
+        self.check()
+
     def expect_lock(self, **expected):
         text = self.lock.read_text()
         rows = re.findall(r'^name = "([^"]+)"\nversion = "([^"]+)"$', text, re.MULTILINE)
@@ -163,8 +167,7 @@ def retired_source(p):
         p.sync(common=V, **{owner: V})
         for client in ("fresh", "pinned"):
             select(client, anchor=V, child="^1.0.0", root=V)
-            p.sync(anchor=V, child="1.2.0", common=V, root=V, later=V, **{owner: V})
-            p.check()
+            p.sync_checked(anchor=V, child="1.2.0", common=V, root=V, later=V, **{owner: V})
         select("conflict", anchor=V, child="^1.0.0")
         p.cmd("sync", fail="conflict:common")
         select("pinned", anchor=V, child="1.1.0")
@@ -185,11 +188,9 @@ def sparse(p):
         if "common" in added:
             p.check("drift")
         want = dict(added, common="1.5.0")
-        p.sync(alpha=V, **want)
-        p.check()
+        p.sync_checked(alpha=V, **want)
         p.select(f"fresh{i}", alpha=V, **added)
-        p.sync(alpha=V, **want)
-        p.check()
+        p.sync_checked(alpha=V, **want)
 
 
 def ceiling(p):
@@ -206,8 +207,7 @@ def ceiling(p):
         deps = {alpha: V, beta: V}
         for client in (f"warm{i}", f"fresh{i}"):
             p.select(client, **deps, common="^1.0.0")
-            p.sync(**deps, common=V)
-            p.check()
+            p.sync_checked(**deps, common=V)
 
 
 def mixed(p):
@@ -238,12 +238,11 @@ def latest(p):
         p.select(direct, **{direct: V})
         p.sync(**{direct: V}, common=V)
     p.select("highest", common="latest")
-    p.sync(common="1.9.0")
-    p.check()
+    p.sync_checked(common="1.9.0")
     package(p.registry, "alpha", deps=["common", "common@latest"])
-    p.select(alpha=V)
-    p.sync(alpha=V, common="1.9.0")
-    p.check()
+    for client, direct in (("implicit", {}), ("both", dict(common=" latest "))):
+        p.select(client, alpha=V, **direct)
+        p.sync_checked(alpha=V, common="1.9.0")
 
 
 def pins(p):
@@ -252,15 +251,13 @@ def pins(p):
     p.sync(alpha=V, common="1.5.0")
     for req in ("<1.8.0", "^1.0.0", "latest"):
         p.select(alpha=V, common=req)
-        p.sync(alpha=V, common="1.5.0")
-        p.check()
+        p.sync_checked(alpha=V, common="1.5.0")
 
 
 def add(p):
     names = ("alpha", "beta", "gamma")
     targets = ("alpha", "gamma")
-    specs = dict.fromkeys(names, "latest")
-    initial = dict.fromkeys(names, V)
+    specs, initial = dict.fromkeys(names, "latest"), dict.fromkeys(names, V)
     for name in names:
         package(p.registry, name)
     for target in targets:
@@ -271,23 +268,33 @@ def add(p):
         package(p.registry, name, "1.1.0")
     for target in targets:
         p.select(target, **specs)
+        p.cmd("add", "--dev", "beta@latest")
         p.cmd("add", target + "@1.1.0")
         p.expect_lock(**{**initial, target: "1.1.0"})
         p.check()
 
 
 def versions(p):
-    for version in ("1.0.0-rc.10", "1.0.0-rc.2", "0.3.0", "0.2.4"):
+    build, other = "1.9.1+build.1", "1.9.1+build.2"
+    for version in ("1.0.0-rc.10", "1.0.0-rc.2", "0.3.0", "0.2.4", build):
         package(p.registry, "common", version)
     cases = (("^0.2.0", "0.2.4"), ("1.5.x", "1.5.0"), ("~1.8.0", "1.8.0"),
-             (">=1.8.0 || 1.5.0", "1.5.0"), (">=1.0.0-rc.1 <1.0.0", "1.0.0-rc.2"))
+             (">=1.8.0 || 1.5.0", "1.5.0"), (">=1.0.0-rc.1 <1.0.0", "1.0.0-rc.2"),
+             ("=" + other, build), (">=" + other, build))
     for i, (req, want) in enumerate(cases):
         p.select(f"app{i}", common=req)
-        p.sync(common=want)
-        p.check()
-    for req, err in (("^1.2", "bad_spec:common"), ("1.3.0", "no_ver:1.3.0")):
+        p.sync_checked(common=want)
+    for req, err in (("^1.2", "bad_spec:common"), ("1.3.0", "no_ver:1.3.0"), (other, "no_ver:" + other)):
         p.select(common=req)
         p.cmd("sync", fail=err)
+    package(p.registry, "vcommon", "v1.0.0")
+    p.select(vcommon="1.0.0")
+    p.sync_checked(vcommon="v1.0.0")
+    p.select(common=build)
+    p.sync_checked(common=build)
+    p.select(common=other)
+    p.cmd("sync", "--locked", fail="drift:common")
+    p.check("drift")
 
 
 def locked(p):
@@ -343,8 +350,7 @@ def mounted(p):
         package(p.registry, name, deps=extra, common="<1.8.0")
         p.lock.unlink()
         p.select(**{name: V})
-        p.sync(**{name: V}, common=V)
-        p.check()
+        p.sync_checked(**{name: V}, common=V)
         prefix = p.lock.read_text().rsplit("[[pkg]]", 1)[0]
         p.lock.write_text(prefix + "[[pkg]]" + other)
         p.cmd("sync", "--locked", fail=conflict)
@@ -358,8 +364,7 @@ def mounted(p):
     doc = local / "qq.toml"
     doc.write_text(manifest("alpha", V, {"common": "<1.8.0"}, 'src="code"\n'))
     p.doc.write_text(p.doc.read_text().replace(f'alpha = "{V}"', f'alpha = {{path="../registry/pkgs/alpha-{V}"}}'))
-    p.sync(alpha=V, common=V)
-    p.check()
+    p.sync_checked(alpha=V, common=V)
     doc.write_text(doc.read_text().replace("<1.8.0", ">1.8.0"))
     p.check(conflict)
     p.doc.write_text(p.doc.read_text().split("[deps]")[0])
@@ -376,8 +381,7 @@ def origins(p):
     edge = '[deps]\ncommon = {path="../common-1.0.0"}\n'
     doc.write_text(head + edge)
     p.doc.write_text(p.doc.read_text().replace(f'alpha = "{V}"', f'alpha = {{path="../registry/pkgs/alpha-{V}"}}'))
-    p.sync(alpha=V, common=V)
-    p.check()
+    p.sync_checked(alpha=V, common=V)
     original = p.lock.read_text()
     source = f"path:../registry/pkgs/common-{V}"
     for replacement in ("path:../registry/pkgs/common-1.8.0", f"registry:{p.registry.as_uri()}#common@{V}"):
@@ -470,7 +474,6 @@ def active_paths(p):
     root.rename(p.registry / "offline")
     expect(7)
 
-
 def conflicts(p):
     package(p.registry, "alpha", deps=["common@<1.5.0"])
     package(p.registry, "beta", deps=["common@>=1.8.0"])
@@ -481,17 +484,17 @@ def conflicts(p):
     p.select(first=V)
     p.cmd("sync", fail="cycle")
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     args = parser.parse_args()
-    for case in intersections, retired, retired_source, sparse, ceiling, mixed, latest, pins, add, versions, locked, metadata, mounted, origins, active_paths, conflicts:
+    suites = (intersections, retired, retired_source, sparse, ceiling, mixed, latest, pins,
+              add, versions, locked, metadata, mounted, origins, active_paths, conflicts)
+    for case in suites:
         with tempfile.TemporaryDirectory(prefix="qq-mvs-") as d:
             case(Project(Path(d).resolve(), args.qq.resolve(), args.qqc.resolve()))
         print(case.__name__, "PASS")
-
 
 if __name__ == "__main__":
     main()

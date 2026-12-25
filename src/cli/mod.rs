@@ -1,6 +1,7 @@
 mod cache;
 mod fix;
 mod init_fs;
+mod link_args;
 mod imports;
 mod loader;
 mod peer_refs;
@@ -71,7 +72,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "test" if test::should_delegate(&args[1..]) => delegate_selfhost(&args),
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "guide" | "ownership"
-        | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
+        | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info" | "vendor" | "why"
         | "fmt" | "doc" | "lsp" | "refactor" | "update" | "view" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
             eprintln!("qqc: unknown subcommand '{other}'");
@@ -205,11 +206,11 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq refactor rename <file> <byte-offset> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq refactor extract <file> <start> <end> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--verify-output] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
-           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [files...] [-- args...]\n  \
-           qq test [--no-cache] [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--trace] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--json|--jsonl] [--fail-only] [-k|--filter substr] [files...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--verify-output] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [-L dir] [-l lib] [files...]\n  \
+           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [-L dir] [-l lib] [files...] [-- args...]\n  \
+           qq test [--no-cache] [--workspace] [-t aarch64|aarch64-linux|x86_64-linux|native|wasm32|web|interp] [--diff] [--trace] [--interleave[=N]] [--strict-borrows] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--json|--jsonl] [--fail-only] [-k|--filter substr] [-L dir] [-l lib] [files...]\n  \
            qq test --affected Name [...] (via bin/qq)\n  \
-           qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
+           qq get|add|rm|sync|tidy|list|pkg-verify|cache|info|vendor|why [...]\n  \
            qq help <cmd> | qq lsp | qq version"
     );
     if let Some(out) = stdout { out.print(format_args!("{usage}\n")); }
@@ -229,6 +230,7 @@ struct BuildFlags {
     timings: bool,
     json: bool,
     out: Option<PathBuf>,
+    link_args: Vec<String>,
     files: Vec<PathBuf>,
     prog_args: Vec<String>,
 }
@@ -249,10 +251,11 @@ fn parse_build_flags(args: &[String], allow_out: bool, cmd: &str) -> Result<Buil
     let mut f = BuildFlags {
         target: Target::Native, opt: "2".into(), opt_explicit: false, mir_opt: true,
         release: false, unchecked: false, warn_leaks: false, freestanding: false, stack_limit: None,
-        timings: false, json: false, out: None, files: Vec::new(), prog_args: Vec::new(),
+        timings: false, json: false, out: None, link_args: Vec::new(), files: Vec::new(), prog_args: Vec::new(),
     };
     let mut i = 0;
     while i < args.len() {
+        if link_args::parse(args, &mut i, cmd, &mut f.link_args)? { i += 1; continue; }
         match args[i].as_str() {
             "--" => {
                 f.prog_args = args[i + 1..].to_vec();
@@ -296,7 +299,7 @@ pub(super) fn resolve_or_exit(files: &[PathBuf], prefix: &str) -> Result<Vec<Pat
 }
 
 fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Result<(BuildFlags, Vec<PathBuf>, MirProgram, FnId, Timings), i32> {
-    let f = parse_build_flags(args, allow_out, cmd).map_err(|e| { eprintln!("{e}"); 2 })?;
+    let mut f = parse_build_flags(args, allow_out, cmd).map_err(|e| { eprintln!("{e}"); 2 })?;
     let files = resolve_or_exit(&f.files, &format!("qqc {cmd}"))?;
     let mut tm = Timings::default();
     let co = CompileOpts {
@@ -305,6 +308,9 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
     };
     let (_, mir) = compile_mir(&files, co, (want_tm && (f.timings || f.json)).then_some(&mut tm))?;
     let entry = mir.main_fn.ok_or_else(|| { eprintln!("qqc {cmd}: no `main()` function found"); 1 })?;
+    if f.target == Target::Native || (cmd == "run" && f.target == Target::C11) {
+        f.link_args.extend(link_args::manifest(&files[0], false).map_err(|e| { eprintln!("qqc {cmd}: {e}"); 1 })?);
+    }
     Ok((f, files, mir, entry, tm))
 }
 
@@ -339,6 +345,10 @@ fn cmd_ir(args: &[String], stdout: &mut Output) -> i32 {
 
 fn cmd_build(args: &[String], stdout: &mut Output) -> i32 {
     let (f, _, mir, entry, mut tm) = match load_entry(args, true, "build", true) { Ok(x) => x, Err(c) => return c };
+    if !f.link_args.is_empty() && f.target != Target::Native {
+        eprintln!("qqc build: -L and -l require -t native");
+        return 2;
+    }
     let out = f.out.unwrap_or_else(|| PathBuf::from(match f.target {
         Target::Native | Target::Interp => "a.out",
         Target::C11 => "a.c",
@@ -350,7 +360,7 @@ fn cmd_build(args: &[String], stdout: &mut Output) -> i32 {
             let s = c11::emit_c(&mir, Some(entry), false);
             tm.emit = te.elapsed();
             let tl = Instant::now();
-            let r = c11::compile_c_to_bin(&s, &out, &f.opt).map_or_else(|e| { eprintln!("qqc build: {e}"); 1 }, |()| 0);
+            let r = c11::compile_c_to_bin_with_args(&s, &out, &f.opt, &f.link_args).map_or_else(|e| { eprintln!("qqc build: {e}"); 1 }, |()| 0);
             tm.link = tl.elapsed();
             r
         }
@@ -367,6 +377,10 @@ fn cmd_build(args: &[String], stdout: &mut Output) -> i32 {
 
 fn cmd_run(args: &[String]) -> i32 {
     let (f, files, mir, entry, _) = match load_entry(args, false, "run", false) { Ok(x) => x, Err(c) => return c };
+    if !f.link_args.is_empty() && !matches!(f.target, Target::Native | Target::C11) {
+        eprintln!("qqc run: -L and -l require native execution");
+        return 2;
+    }
     let mut full_args = vec![files[0].display().to_string()];
     full_args.extend(f.prog_args.iter().cloned());
 
@@ -377,7 +391,7 @@ fn cmd_run(args: &[String]) -> i32 {
         }
         Target::Native | Target::C11 => {
             let c_src = c11::emit_c(&mir, Some(entry), false);
-            let tmp = match c11::compile_temp(&c_src, &f.opt, &env::temp_dir()) {
+            let tmp = match c11::compile_temp(&c_src, &f.opt, &env::temp_dir(), &f.link_args) {
                 Ok(bin) => bin,
                 Err(e) => { eprintln!("qqc run: {e}"); return 1; }
             };

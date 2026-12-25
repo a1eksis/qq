@@ -81,7 +81,7 @@ pub(super) fn should_delegate(args: &[String]) -> bool {
     let mut flags = args.iter().map(String::as_str);
     while let Some(arg) = flags.next() {
         match arg {
-            "--affected" | "--trace" | "--strict-borrows" | "--interleave" => return true,
+            "--workspace" | "--affected" | "--trace" | "--strict-borrows" | "--interleave" => return true,
             s if s.starts_with("--interleave=") => return true,
             "--" => break,
             "-k" | "--filter" => {
@@ -146,8 +146,14 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let mut target = None;
     let mut filter = "";
     let mut no_cache = false;
+    let mut link_args = Vec::new();
     let mut ai = 0;
     while ai < args.len() {
+        match super::link_args::parse(args, &mut ai, "test", &mut link_args) {
+            Ok(true) => { ai += 1; continue; }
+            Ok(false) => {}
+            Err(e) => { eprintln!("{e}"); return 2; }
+        }
         match args[ai].as_str() {
             "-t" | "--target" => match super::parse_target(args, &mut ai, "test") {
                 Ok(t) => target = Some(t),
@@ -180,6 +186,13 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     }
     if json && jsonl {
         eprintln!("qq test: choose either --json or --jsonl");
+        return 2;
+    }
+    if !link_args.is_empty()
+        && !diff
+        && target.is_some_and(|t| !matches!(t, backend::Target::Native | backend::Target::C11))
+    {
+        eprintln!("qq test: -L and -l require native execution");
         return 2;
     }
     let mut report = if json { Report::Json { started: false } } else if jsonl { Report::Lines } else { Report::Text };
@@ -226,11 +239,22 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
         let mut c_bin = None;
 
         if diff || (!interp_only && entries.iter().any(|id| native[id.0 as usize])) {
+            let mut args = link_args.clone();
+            match super::link_args::manifest(file, true) {
+                Ok(flags) => args.extend(flags),
+                Err(e) => {
+                    total += 1;
+                    failed += 1;
+                    eprintln!("qq test: {}: {e}", file.display());
+                    report.case(stdout, file, "<link>", Some(false), &e);
+                    continue;
+                }
+            }
             let c_src = c11::emit_test_driver_c(&mir, &entries);
-            let key = if reuse { cache::driver(&c_src, "2") } else { None };
+            let key = if reuse && args.is_empty() { cache::driver(&c_src, "2") } else { None };
             c_bin = key.as_ref().and_then(cache::Entry::restore);
             if c_bin.is_none() {
-                match c11::compile_temp(&c_src, "2", &std::env::temp_dir()) {
+                match c11::compile_temp(&c_src, "2", &std::env::temp_dir(), &args) {
                     Ok(bin) => {
                         if let Some(k) = key { k.save(&bin.path); }
                         c_bin = Some(bin);

@@ -1,17 +1,17 @@
 /// Manifest discovery (`qq.toml`), hardened BFS module loader, dir cache, and locked-pkg resolution.
 
-import ast.*; import pkg_cache.*; import pool.*
+import ast.*; import pkg_cache.*; import pkg_load; import pkg_policy; import pkg_workspace; import pool.*
 struct Manifest: found bool, err,root, entry, src_dir, std_dir, text str
-
 _ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
-
 struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, canons Vec<str>, canon_idx map.StrMap, canon_vals Vec<str>, dp Pool }
 struct PkgInfo: src_dir,src_canon str, via uint
 struct PkgState:
- root,err str
- probed,has_lock,loaded bool
+ root,lock_root,err str
+ probed,has_lock,loaded,siblings_read bool
  pkgs Vec<pkg_lock.LockedPkg>
- deps Vec<pkg_manifest.Dep>
+ deps,dev Vec<pkg_manifest.Dep>
+ active,inactive Vec<bool>
+ siblings Vec<str>
  resolved Vec<PkgInfo>
  policy pkg_policy.Policy
  pp Pool
@@ -77,7 +77,7 @@ discover_manifest(sp *Pool, start str, win bool=false, stop str="", fresh ?const
  Manifest{}
 
 _check_mf_rel(sp *Pool, root str, rc str, key str, v str, err *str, dc ?*DirCache=none) str uses io alloc mem:
- if !is_safe_rel_path(v) { *err=join3(sp,"qqc: qq.toml: invalid ", key, " path"); return "" }
+ if !is_safe_rel_path(v)||(key=="entry"&&(v=="."||str.ends_with(v,"/")||str.ends_with(v,"/."))) { *err=join3(sp,"qqc: qq.toml: invalid ", key, " path"); return "" }
  // Inspect each original prefix before normalizing dots and repeated separators.
  raw = join_raw(sp,root,v)
  k = fs.PK_MISSING
@@ -98,21 +98,14 @@ _check_mf_rel(sp *Pool, root str, rc str, key str, v str, err *str, dc ?*DirCach
  jp
 
 _parse_manifest(sp *Pool, root str, text str, dc ?*DirCache=none) Manifest uses alloc mem io:
- entry = "src/main.qq"; sdir = "src"; raw_std = ""; i = 0
- while true:
-  line = pkg_manifest.next_toml_line(text,&i)
-  if line.len==0 || line[0]=='[': break
-  if eq = pkg_manifest.find_eq(line):
-   ko = true; vo = true
-   k = pkg_manifest.unquote_checked(sp, line[..eq], &ko)
-   v = pkg_manifest.unquote_checked(sp, line[eq + 1..], &vo)
-   if !ko || !vo: return Manifest{err=join2(sp,"qqc: qq.toml: bad string escape in ", k)}
-   if k == "entry" && v.len > 0: entry = v
-   elif (k in "src", "src_dir") && v.len > 0: sdir = v
-   elif k == "std" && v.len > 0: raw_std = v
+ err=""
+ paths=pkg_manifest.project_paths(sp,text,&err)
+ if err.len>0: return Manifest{err=join2(sp,"qqc: qq.toml: ",err)}
+ entry=if paths.entry.len>0: paths.entry else: "src/main.qq"
+ sdir=if paths.src.len>0: paths.src else: "src"
+ raw_std=paths.sdk
  rc = _canon(sp,root,dc)
  if rc.len == 0: return Manifest{err=join2(sp,"qqc: cannot resolve ", root)}
- err=""
  ep = _check_mf_rel(sp, root, rc, "entry", entry, &err, dc)
  if ep.len == 0: return Manifest{=err}
  sd = _check_mf_rel(sp, root, rc, "src", sdir, &err, dc)
@@ -187,15 +180,11 @@ _dc_has_qq(dc *DirCache, dir str, stem str) uint uses io alloc mem:
  dc.idx.set(dkey, slot + 2)
  if hit: slot + 2 else: 0
 
-// --- Lazy locked-package resolver cache ---
-_pkg_new(root str) PkgState:
- PkgState{=root pkgs=vec.new<pkg_lock.LockedPkg>() deps=vec.new<pkg_manifest.Dep>() resolved=vec.new<PkgInfo>() pp=pool_new()}
-
 _pkg_has_lock(ps *PkgState) bool uses io alloc mem:
  if ps.probed: return ps.has_lock
  ps.probed = true
- if ps.root.len == 0: return false
- k = fs.path_kind(join_raw(&ps.pp, ps.root, "qq.lock"))
+ if ps.lock_root.len == 0: return false
+ k = fs.path_kind(join_raw(&ps.pp, ps.lock_root, "qq.lock"))
  if k == fs.PK_MISSING: return false
  if k != fs.PK_FILE { ps.err = "qq.lock is not a regular file"; return false }
  ps.has_lock = true
@@ -209,24 +198,23 @@ _pkg_allows_dep(ps *PkgState, owner_idx uint, dep str) bool:
   if d == dep: return true
  false
 
-_pkg_get(ps *PkgState, name str, check_unlocked bool, dc ?*DirCache=none) uint uses io alloc mem:
+_pkg_get(ps *PkgState, name str, check_unlocked,root_lookup bool, dc ?*DirCache=none) uint uses io alloc mem:
  if !pkg_manifest.is_valid_pkg_name(name) || !_pkg_has_lock(ps) || ps.err.len>0: return NO
  // Read each table once per load. Resolution slots use the same index as the lock.
  if !ps.loaded:
   found=false
-  if !pkg_lock.read_lockfile(&ps.pp,ps.root,&ps.pkgs,&found,&ps.err): return NO
+  if !pkg_lock.read_lockfile(&ps.pp,ps.lock_root,&ps.pkgs,&found,&ps.err): return NO
   pkg_resolve.path_routes(&ps.pkgs,&ps.deps,&ps.resolved)
   ps.loaded=true
  li=pkg_lock.find_pkg(&ps.pkgs,name)
+ if root_lookup && li!=NO && !pkg_load.visible(ps,li): return NO
  if li==NO && !check_unlocked: return NO
  if li!=NO && ps.resolved[li].src_dir.len>0: return li
- sd=pkg_resolve.resolve_dep_dir(&ps.pp,ps.root,ps.root,name,&ps.pkgs,li,&ps.deps,&ps.resolved,&ps.err) else return NO
+ sd=pkg_resolve.resolve_dep_dir(&ps.pp,ps.lock_root,ps.root,name,&ps.pkgs,li,&ps.deps,&ps.resolved,&ps.err) else return NO
  sc=_canon(&ps.pp,sd,dc)
  if sc.len==0 { ps.err=join2(&ps.pp,"canonicalize:",sd); return NO }
  ps.resolved[li].src_dir=sd; ps.resolved[li].src_canon=sc
  li
-// --- File containment & candidate probing ---
-
 _accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label str, dcan str, stem str) AccRes uses io alloc mem:
  k = fs.path_kind(cand)
  if k == fs.PK_MISSING:
@@ -282,8 +270,8 @@ _probe_user(sp *Pool, cfg ScopeCfg, sdir, sdir_c str, sc *Scope, cdir str, rel s
    if ru.st != _ST_NONE: return ru
  _res_none()
 
-_resolve_pkg_imp(sp *Pool, cfg ScopeCfg, sc *Scope, pkg_name str, rest str, check_unlocked bool, label str) ImpRes uses io alloc mem:
- pli = _pkg_get(sc.ps, pkg_name, check_unlocked, sc.dc)
+_resolve_pkg_imp(sp *Pool, cfg ScopeCfg, sc *Scope, pkg_name str, rest str, check_unlocked bool, label str, root_lookup bool=false) ImpRes uses io alloc mem:
+ pli = _pkg_get(sc.ps, pkg_name, check_unlocked, check_unlocked||root_lookup, sc.dc)
  if sc.ps.err.len > 0:
   sc.reject("qqc: package integrity error for '", label, join2(sp, "': ", sc.ps.err))
   return _res_err()
@@ -338,7 +326,7 @@ _resolve_ref(sp *Pool, cfg ScopeCfg, sdir, sdir_c str, sc *Scope, cur QMod, cdir
  if cur.in_std: return _probe_pair(sp, cfg, sc, cdir, sdir, r, sdir_c, r, sdir, NO, true)
  ru = _probe_user(sp, cfg, sdir, sdir_c, sc, cdir, r, r)
  if ru.st != _ST_NONE: return ru
- if sc.ps.root.len > 0: return _resolve_pkg_imp(sp, cfg, sc, r, "", false, r)
+ if sc.ps.root.len > 0: return _resolve_pkg_imp(sp, cfg, sc, r, "", false, r,true)
  _res_none()
 
 // A cached plan must remember missing peers as files can appear later.
@@ -357,10 +345,10 @@ _check_fields(cfg ScopeCfg, sc *Scope, ra *query_cache.RefAcc, m Mod, first peer
 
 struct Edit: path,before,after Buf
 Edit.close() uses alloc { path.close(); before.close(); after.close() }
-load_files(ctx *Ctx, files *Vec<str>) bool uses alloc mem io: load_edits(ctx,files,[])
-load_edits(ctx *Ctx,files *Vec<str>,edits const []Edit) bool uses alloc mem io:
+load_files(ctx *Ctx, files *Vec<str>,include_dev bool=false) bool uses alloc mem io: load_edits(ctx,files,[],include_dev)
+load_edits(ctx *Ctx,files *Vec<str>,edits const []Edit,include_dev bool=false) bool uses alloc mem io:
  plan=query_cache.new(false)
- load_plan(ctx,files,edits,&plan)
+ _load(ctx,files,edits,&plan,[],none,include_dev=include_dev)
 
 /// Replay the same path, package and trust checks. Reuse only identical module inputs.
 load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,fresh ?const *Manifest=none) bool uses alloc mem io:
@@ -371,7 +359,7 @@ editor(ctx *Ctx,files *Vec<str>,docs const []load_overlay.Source,peers ?*Vec<str
  budget=load_overlay.editor_budget()
  _load(ctx,files,[],&plan,docs,peers,none,&budget)
 
-_load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>,fresh ?const *Manifest=none,budget ?*load_overlay.Budget=none) bool uses alloc mem io:
+_load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>,fresh ?const *Manifest=none,budget ?*load_overlay.Budget=none,include_dev bool=false) bool uses alloc mem io:
  count=0; plan.changed=false
  lsp = pool_new()
  dc = _dc_new()
@@ -392,8 +380,13 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
   _push_dir(&dirs, mf.src_dir); mc1 = dc.canon(&lsp,mf.src_dir); if mc1.len > 0: _push_dir(&user_roots, mc1)
   _push_dir(&dirs, mf.root); mc2 = dc.canon(&lsp,mf.root); if mc2.len > 0: _push_dir(&user_roots, mc2)
  if sdir.len > 0: _push_dir(&dirs, sdir)
- ps = _pkg_new(if mf.found: mf.root else: "")
- if mf.found && !pkg_manifest.parse_deps_str(&lsp,mf.text,&ps.deps,&ps.err,&ps.policy): return load_error(ctx,join2(&lsp,"qqc: qq.toml: ",ps.err))
+ siblings=vec.new<str>()
+ lock_root, lock_err=pkg_workspace.lock_root(&lsp,if mf.found: mf.root else: "",&siblings)
+ if lock_err.len>0: return load_error(ctx,join2(&lsp,"qqc: workspace: ",lock_err))
+ ps=PkgState{root=(if mf.found: mf.root else: "") =lock_root pp=pool_new()}
+ if mf.found && !pkg_manifest.parse_deps_str(&lsp,mf.text,&ps.deps,&ps.err,&ps.policy,dev_deps=&ps.dev): return load_error(ctx,join2(&lsp,"qqc: qq.toml: ",ps.err))
+ if include_dev: pkg_manifest.merge_deps(&lsp,&ps.deps,&ps.dev)
+ ps.siblings=siblings
  seen_p = map.str_new(); seen_n = map.str_new(); miss = map.str_new(); rmap = map.str_new()
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
  tail=query_cache.Tail{copy=pool_new()}

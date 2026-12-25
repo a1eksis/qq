@@ -1,0 +1,304 @@
+/// Strict declarative package link metadata with no build-script execution.
+
+import c_link; import pkg_cache; import pkg_manifest; import pkg_lock; import pkg_policy; import pkg_resolve; import pkg_workspace; import pool.*; import source_path; import std/fs; import std/json; import std/map; import std/toml
+
+const MAX_LINK_ITEMS = 256
+
+struct LinkSpec:
+ name,dir str
+ libs Vec<str>
+ pkg_config Vec<str>
+ search Vec<str>
+
+LinkSpec.empty() bool: libs.len+search.len+pkg_config.len==0
+LinkSpec.close() uses alloc { libs.close(); pkg_config.close(); search.close() }
+
+new_spec() LinkSpec:
+ LinkSpec{libs=vec.new<str>() pkg_config=vec.new<str>() search=vec.new<str>()}
+
+_add(sp *Pool, out *Vec<str>, raw, field str, err *str, is_dir bool=false) bool uses alloc:
+ vals = vec.new<str>(); storage = str.buf_new()
+ toml.parse_str_array(raw, &vals, &storage) !_ { *err = join2(sp, "link_bad_", field); return false }
+ if vals.len > MAX_LINK_ITEMS { *err = "link_item_limit"; return false }
+ seen = map.str_new()
+ for s in vals:
+  valid = if is_dir: c_link.valid_link_dir(s) else: c_link.valid_link_lib(s)
+  if valid && field=="pkg_config": valid=s[0]!='_'&&str.is_alnum(s[0])
+  if !valid { *err = join3(sp, "link_bad_", field, join2(sp, ":", s)); return false }
+  if seen.has(s) && (field!="libs" || out.len==0 || out[out.len-1]==s):
+   *err = join3(sp, "link_duplicate_", field, join2(sp, ":", s))
+   return false
+  seen.set(s, 1); out.push(sp.dup(s))
+ true
+
+parse(sp *Pool, text str, out *LinkSpec, err *str, dependency str="") bool uses io alloc mem:
+ doc = toml.parse(text) !_ { *err = "bad_link_manifest"; return false }
+ seen = false
+ for i..doc.len():
+  section = doc.section(i)
+  key = doc.key(i)
+  if section == "link" && doc.kind(i) == toml.TK_ARRAY_TABLE:
+   *err = "link_bad_table"
+   return false
+  if str.starts_with(section, "link."):
+   *err = "link_bad_table"
+   return false
+  if doc.kind(i) == toml.TK_KV && section == "" && (key == "link" || str.starts_with(key, "link.")):
+   *err = "link_bad_table"
+   return false
+  if doc.kind(i) == toml.TK_TABLE && section == "link": seen = true
+  if doc.kind(i) != toml.TK_KV || section != "link": continue
+  if !seen { *err = "link_bad_table"; return false }
+  if !(key in "libs", "pkg_config", "search") { *err = join2(sp, "link_unknown_key:", key); return false }
+  if doc.val_kind(i) != .array { *err = join2(sp, "link_bad_", key); return false }
+  raw = doc.val(i)
+  if key == "libs":
+   if !_add(sp, &out.libs, raw, key, err): return false
+  elif key == "pkg_config":
+   if !_add(sp, &out.pkg_config, raw, key, err): return false
+  elif key == "search":
+   if !_add(sp, &out.search, raw, key, err, true): return false
+ if dependency.len>0:
+  for dir in out.search:
+   if pkg_cache.require_under(sp,dependency,dir,true,err,optional_dir=true).len==0:
+    *err=join2(sp,"link_bad_search:",dir)
+    return false
+ if seen && out.empty():
+  *err = "link_empty"
+  return false
+ true
+
+read(sp *Pool, dir str, err *str) LinkSpec uses io alloc mem:
+ out = new_spec()
+ path = pkg_cache.join_raw(sp, dir, "qq.toml")
+ if fs.path_kind(path) == fs.PK_MISSING: return out
+ text = pkg_manifest.read_text(sp, path, err)
+ if (*err).len > 0 || !parse(sp, text, &out, err):
+  out.close()
+  return new_spec()
+ out
+
+pkg requires_extern(sp *Pool,dir str,err *str) bool uses io alloc mem:
+ use spec=read(sp,dir,err)
+ !spec.empty()
+
+_push_unique(sp *Pool, out *Vec<str>, value str):
+ for cur in out: if cur == value: return
+ out.push(sp.dup(value))
+
+_scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") bool uses alloc:
+ tokens=vec.new<str>(); token=str.buf_new(); quote byte=0; escaped=false; active=false
+ for b in raw:
+  if escaped { token.push_byte(b); escaped=false; active=true; continue }
+  if b=='\\' && quote!='\'': { escaped=true; active=true; continue }
+  if quote!=0:
+   if b==quote: quote=0
+   else: token.push_byte(b)
+   continue
+  if b in '\'', '"': { quote=b; active=true; continue }
+  if str.is_space(b):
+   if active { tokens.push(sp.dup(token.as_str())); token.clear(); active=false }
+   continue
+  token.push_byte(b); active=true
+ if quote!=0 || escaped { *err="link_pkg_config_quoting"; return false }
+ if active: tokens.push(sp.dup(token.as_str()))
+ if tokens.len==0 { *err="link_pkg_config_empty"; return false }
+ for flag in tokens:
+  if str.starts_with(flag, "-L") && flag.len > 2:
+   dir = flag[2..]
+   if !c_link.valid_link_dir(dir) { *err = "link_pkg_config_bad_dir"; return false }
+   p=if dir[0]=='/'||source_path.volume(dir)!=0: dir else: pkg_cache.join_raw(sp,base,dir)
+   _push_unique(sp,dirs,p)
+  elif str.starts_with(flag, "-l") && flag.len > 2:
+   lib = flag[2..]
+   if !c_link.valid_link_lib(lib) { *err = "link_pkg_config_bad_lib"; return false }
+   libs.push(sp.dup(lib))
+  else { *err = join2(sp, "link_pkg_config_unsupported:", flag); return false }
+ true
+
+// Query each module once per link. Replay its flags at every declaration
+// so relative search paths and repeated static archives keep their meaning.
+_resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, err *str) bool uses io alloc mem:
+ seen=map.str_new(); outputs=vec.new<str>()
+ for i..specs.len:
+  spec=&specs[i]; dir=spec.dir
+  for search in spec.search:
+   p=if search[0]=='/'||source_path.volume(search)!=0: search else: pkg_cache.join_raw(sp,dir,search)
+   _push_unique(sp,dirs,if spec.name==".": p else: norm_path(sp,p))
+  for lib in spec.libs: libs.push(sp.dup(lib))
+  for name in spec.pkg_config:
+   flags=if idx=seen.get(name): outputs[idx] else:
+    output=os.exec_output(["pkg-config","--libs",name],65536) !limit { *err="link_pkg_config_limit"; return false } !io { *err="link_pkg_config_io"; return false } !exec { *err=join2(sp,"link_pkg_config_failed:",name); return false }
+    s=sp.take(&output)
+    seen.set(name,outputs.len); outputs.push(s)
+    s
+   if !_scan_flags(sp,flags,dirs,libs,err,dir): return false
+ true
+
+// The policy pass checks every dependency against its selected tree.
+pkg verify_projects(sp *Pool,root str,err *str) bool uses io alloc mem:
+ _=requires_extern(sp,root,err)
+ if (*err).len>0: return false
+ members=vec.new<str>()
+ if !pkg_workspace.read_members(sp,root,&members,err): return false
+ for member in members:
+  _=requires_extern(sp,pkg_cache.join_raw(sp,root,member),err)
+  if (*err).len>0: return false
+ true
+
+/// Order dependents before the static archives that satisfy their references.
+_order(sp *Pool,pins const *Vec<pkg_lock.LockedPkg>,active *Vec<uint>,err *str) bool uses alloc mem:
+ parents=vec.zeros<uint>(pins.len)
+ seen=vec.zeros<bool>(pins.len)
+ for i in *active: seen[i]=true
+ cursor=0
+ while cursor<active.len:
+  pi=active[cursor]; cursor++
+  for child in pins[pi].deps:
+   ci=pkg_lock.find_pkg(pins,child)
+   if ci==ast.NO { *err=join2(sp,"link_lock_missing:",child); return false }
+   parents[ci]++
+   if !seen[ci] { seen[ci]=true; active.push(ci) }
+ count=active.len
+ ready=vec.new<uint>()
+ for i in *active: if parents[i]==0: ready.push(i)
+ active.clear()
+ cursor=0
+ while cursor<ready.len:
+  pi=ready[cursor]; cursor++
+  active.push(pi)
+  for child in pins[pi].deps:
+   ci=pkg_lock.find_pkg(pins,child)
+   parents[ci]--
+   if parents[ci]==0: ready.push(ci)
+ if active.len!=count { *err="link_cycle"; return false }
+ true
+
+// Follow the source loader's manifest walk before resolving a linked directory.
+_owner(sp *Pool,file str,win bool) load.Manifest uses io alloc mem:
+ mf=load.discover_manifest(sp,source_path.directory(sp,file,win),win)
+ if mf.found && mf.err.len==0:
+  mf.root=pkg_cache.canon(sp,mf.root)
+  if mf.root.len==0: mf.err="link_source_canon"
+ mf
+
+// A single safety report has one set of test dependencies and grants.
+pkg test_issue(sp *Pool,files const *Vec<str>) str uses io alloc mem:
+ if files.len<2: return ""
+ win=source_path.windows(files)
+ first=_owner(sp,files[0],win)
+ if first.err.len>0: return first.err
+ for i in 1..files.len:
+  local=pool_new()
+  mf=_owner(&local,files[i],win)
+  if mf.err.len>0: return sp.dup(mf.err)
+  if mf.root!=first.root: return "qq safety --tests: specify files from one project"
+ ""
+
+// Validate every active edge and grant before the first pkg-config invocation.
+_graph(sp *Pool,file str,include_dev bool,specs *Vec<LinkSpec>,err *str) bool uses io alloc mem:
+ mf=_owner(sp,file,source_path.on_windows())
+ if mf.err.len>0 { *err=mf.err; return false }
+ if !mf.found: return true
+ project=mf.root
+ root,msg=pkg_workspace.lock_root(sp,project)
+ if msg.len>0 { *err=msg; return false }
+ deps=vec.new<pkg_manifest.Dep>(); dev=vec.new<pkg_manifest.Dep>()
+ policy=pkg_policy.Policy{}
+ if !pkg_manifest.parse_deps_str(sp,mf.text,&deps,err,&policy,dev_deps=&dev): return false
+ direct=new_spec()
+ if !parse(sp,mf.text,&direct,err): return false
+ direct.dir=project; direct.name="."
+ specs.push(direct)
+ if include_dev: pkg_manifest.merge_deps(sp,&deps,&dev)
+ if deps.len==0: return true
+ pins=vec.new<pkg_lock.LockedPkg>(); found=false
+ if !pkg_lock.read_lockfile(sp,root,&pins,&found,err): return false
+ if !found { *err="missing_lock"; return false }
+ active=vec.new<uint>()
+ for dep in deps:
+  i=pkg_lock.find_pkg(&pins,dep.name)
+  if i==ast.NO { *err=join2(sp,"link_lock_missing:",dep.name); return false }
+  if !pkg_resolve.check_direct(sp,root,project,dep,&pins[i],err): return false
+  if active.len==0||active[active.len-1]!=i: active.push(i)
+ if !_order(sp,&pins,&active,err): return false
+ for i in active:
+  pin=&pins[i]; text=""
+  dir=pkg_resolve.selected_dir(sp,root,&pins,i,str.starts_with(pin.source,"path:"),err,manifest=&text)
+  if dir.len==0: return false
+  spec=new_spec()
+  if !parse(sp,text,&spec,err,dir): return false
+  if spec.empty(): continue
+  if (policy.caps_for(pin.name)&pkg_policy.CAP_EXTERN)==0:
+   *err=join2(sp,"link_requires_extern:",pin.name)
+   return false
+  spec.dir=sp.dup(dir); spec.name=sp.dup(pin.name)
+  specs.push(spec)
+ true
+
+pkg collect(sp *Pool,file str,include_dev bool,dirs,libs *Vec<str>) bool uses io alloc mem:
+ specs=vec.new<LinkSpec>(); err=""
+ if _graph(sp,file,include_dev,&specs,&err) && _resolve_specs(sp,&specs,dirs,libs,&err): return true
+ io.eprint("qq link: "); io.eprint(file); io.eprint(": "); io.eprintln(err)
+ false
+
+_strings(out *str.Buf,values const *Vec<str>):
+ out.push_byte('[')
+ for i..values.len:
+  if i>0: out.push_byte(',')
+  json.push_str(out,values[i])
+ out.push_byte(']')
+
+/// Show declarations and their owners without running pkg-config or the linker.
+pkg report(files const *Vec<str>,as_json bool,out *str.Buf,include_dev bool) bool uses io alloc mem:
+ if files.len==0: return true
+ sp=pool_new(); specs=vec.new<LinkSpec>(); err=""
+ if !_graph(&sp,files[0],include_dev,&specs,&err):
+  if as_json { out.push(",\"link_error\":"); json.push_str(out,err) }
+  else { out.push(" link_error="); out.push(err) }
+  return false
+ count=0
+ for i..specs.len:
+  s=&specs[i]
+  if s.empty(): continue
+  if count==0: out.push(if as_json: ",\"native_link\":[" else: " native_link=[")
+  else: out.push_byte(',')
+  out.push("{\"package\":"); json.push_str(out,s.name)
+  out.push(",\"libs\":"); _strings(out,&s.libs)
+  out.push(",\"pkg_config\":"); _strings(out,&s.pkg_config)
+  out.push(",\"search\":"); _strings(out,&s.search)
+  out.push_byte('}')
+  count++
+ if count>0: out.push_byte(']')
+ true
+
+test "link manifests accept only declared library names and paths":
+ sp = pool_new(); cfg = new_spec(); err = ""
+ src = "[link]\nlibs = [\"sqlite3\"]\npkg_config = [\"sqlite3\", 'zlib',]\nsearch = [\"/usr/local/lib\"]\n"
+ assert(parse(&sp, src, &cfg, &err) && err.len == 0)
+ assert(cfg.libs.len == 1 && cfg.libs[0] == "sqlite3")
+ assert(cfg.pkg_config.len == 2 && cfg.pkg_config[0] == "sqlite3" && cfg.pkg_config[1] == "zlib")
+ assert(cfg.search.len == 1 && cfg.search[0] == "/usr/local/lib")
+ repeated = new_spec(); err = ""
+ assert(parse(&sp, "[link]\nlibs = [\"bounce\", \"bridge\", \"bounce\"]\n", &repeated, &err))
+ assert(repeated.libs.len == 3 && repeated.libs[0] == "bounce" && repeated.libs[1] == "bridge" && repeated.libs[2] == "bounce")
+
+test "link manifests reject compiler options and unknown execution keys":
+ sp = pool_new()
+ for src in [
+  "[link]\nlibs = [\"-Wl,--whole-archive\"]\n",
+  "[link]\npkg_config = [\"-c\"]\n",
+  "[link]\nsearch = [\"-fplugin=evil.so\"]\n",
+  "[link]\nbuild = \"./configure\"\n",
+  "[link]\nlibs = [1]\n",
+  "[link]\nlibs = [\"sqlite3\", \"sqlite3\"]\n",
+ ]:
+  cfg = new_spec(); err = ""
+  assert(!parse(&sp, src, &cfg, &err) && err.len > 0)
+
+test "pkg-config flag parsing preserves quoted search paths and rejects broken quoting":
+ sp=pool_new(); dirs=vec.new<str>(); libs=vec.new<str>(); err=""
+ assert(_scan_flags(&sp,"-L'/opt/qq libs' -lsqlite3",&dirs,&libs,&err))
+ assert(dirs.len==1 && dirs[0]=="/opt/qq libs" && libs.len==1 && libs[0]=="sqlite3")
+ dirs=vec.new<str>(); libs=vec.new<str>(); err=""
+ assert(!_scan_flags(&sp,"-L'/opt/qq libs -lsqlite3",&dirs,&libs,&err) && err=="link_pkg_config_quoting")

@@ -1,5 +1,5 @@
 //! Load a declared local tree or verify the exact bytes covered by a qq-tree-v1 pin.
-use super::pkg_lock::{MAX_METADATA, child_deps, fields, scalar};
+use super::pkg_lock::{MAX_METADATA, child_deps};
 use super::project::is_safe_rel_import;
 use crate::sha256::Hasher;
 use std::borrow::Cow;
@@ -65,36 +65,33 @@ pub(super) fn relative(s: &str) -> Result<Cow<'_, str>, String> {
     Ok(Cow::Owned(clean))
 }
 
+// A missing suffix is allowed. Every existing prefix must be a real directory.
+pub(super) fn subdirectory(dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let path = dir.join(relative(rel)?.as_ref());
+    let mut cur = dir.to_path_buf();
+    for part in path.strip_prefix(dir).map_err(|_| "unsafe_src")?.components() {
+        cur.push(part);
+        if !directory(&cur)? { break; }
+    }
+    Ok(path)
+}
+
 fn src_root(dir: &Path, manifest: &str) -> Result<PathBuf, String> {
-    for line in fields(manifest).take_while(|line| !line.starts_with('[')) {
-        if let Some((k, v)) = super::pkg_lock::pair(line)?
-            && matches!(k.as_ref(), "src" | "src_dir")
-        {
-            let rel = scalar(v)?;
-            if !rel.is_empty() {
-                let path = dir.join(relative(&rel)?.as_ref());
-                if !path.starts_with(dir) { return Err("unsafe_src".into()); }
-                let mut cur = dir.to_path_buf();
-                for part in path.strip_prefix(dir).unwrap().components() {
-                    cur.push(part);
-                    if !directory(&cur)? { break; }
-                }
-                if path.is_dir() { return Ok(path); }
-            }
-            break;
-        }
+    if let Some(rel) = super::project::project_paths(manifest)?.src_dir {
+        let path = subdirectory(dir, &rel)?;
+        if path.is_dir() { return Ok(path); }
     }
     let src = dir.join("src");
     Ok(if src.is_dir() { src } else { dir.to_path_buf() })
 }
 
-fn hash_file(hash: &mut Hasher, name: &str, path: &Path) -> io::Result<Option<Vec<u8>>> {
+fn hash_file(hash: &mut Hasher, name: &str, path: &Path, keep_sources: bool) -> io::Result<Option<Vec<u8>>> {
     if !fs::symlink_metadata(path)?.is_file() { return Err(io::Error::other("not a regular file")); }
     let mut f = fs::File::open(path)?;
     let size = f.metadata()?.len();
     hash.update_lp(name.as_bytes());
     hash.update_u64(size);
-    if name == "qq.toml" || name.ends_with(".qq") {
+    if name == "qq.toml" || (keep_sources && name.ends_with(".qq")) {
         if name == "qq.toml" && size > MAX_METADATA {
             return Err(io::Error::other("resolve_limit_metadata"));
         }
@@ -121,6 +118,7 @@ fn hash_file(hash: &mut Hasher, name: &str, path: &Path) -> io::Result<Option<Ve
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Origin {
     Cached(String),
+    Vendor(PathBuf, String),
     Local(PathBuf),
 }
 
@@ -130,10 +128,44 @@ impl Origin {
         Ok(Self::Local(dir.canonicalize().map_err(|e| e.to_string())?))
     }
 
+    pub fn snapshot(root: &Path, name: &str, sha: &str) -> Result<Self, String> {
+        let vendor = root.join("vendor");
+        let path = vendor.join(name);
+        if directory(&vendor)? && directory(&path)? {
+            return Ok(Self::Vendor(path, sha.into()));
+        }
+        Ok(Self::Cached(sha.into()))
+    }
+
+    fn checked_bytes(&self, keep_sources: bool) -> Result<Verified, String> {
+        match self {
+            Self::Cached(pin) => verified(&cache_path(pin)?, pin, keep_sources),
+            Self::Vendor(dir, pin) => verified(dir, pin, keep_sources),
+            Self::Local(_) => unreachable!(),
+        }
+    }
+
+    pub fn link_manifest(&self) -> Result<(PathBuf, String), String> {
+        if let Self::Local(dir) = self {
+            let doc = super::pkg_lock::metadata(&dir.join("qq.toml"))?.unwrap_or_default();
+            return Ok((dir.clone(), doc));
+        }
+        let verified = self.checked_bytes(false)?;
+        Ok((verified.dir, verified.manifest))
+    }
+
     pub fn load(&self) -> Result<Tree, String> {
-        let dir = match self {
-            Self::Local(dir) => dir,
-            Self::Cached(pin) => return pinned(pin),
+        let Self::Local(dir) = self else {
+            let Verified { dir, manifest, data } = self.checked_bytes(true)?;
+            let root = src_root(&dir, &manifest)?;
+            let mut sources = BTreeMap::new();
+            for (path, bytes) in data {
+                if path.starts_with(&root) {
+                    let text = String::from_utf8(bytes).map_err(|_| format!("bad_utf8:{}", path.strip_prefix(&root).unwrap_or(&path).display()))?;
+                    sources.insert(path, text);
+                }
+            }
+            return Ok(Tree { root, sources, deps: child_deps(&manifest)? });
         };
         let doc = super::pkg_lock::metadata(&dir.join("qq.toml"))?.unwrap_or_default();
         let root = src_root(dir, &doc)?;
@@ -152,13 +184,23 @@ impl Origin {
     }
 }
 
-fn pinned(pin: &str) -> Result<Tree, String> {
+fn cache_path(pin: &str) -> Result<PathBuf, String> {
     let cache = cache_dir();
     let base = cache.join("sha256");
     let path = base.join(pin);
     for p in [&cache, &base, &path] {
         if !directory(p)? { return Err("cache_missing".into()); }
     }
+    Ok(path)
+}
+
+struct Verified {
+    dir: PathBuf,
+    manifest: String,
+    data: Vec<(PathBuf, Vec<u8>)>,
+}
+
+fn verified(path: &Path, pin: &str, keep_sources: bool) -> Result<Verified, String> {
     let dir = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let mut files = BTreeMap::new();
     collect(&dir, "", 0, &mut files)?;
@@ -167,7 +209,7 @@ fn pinned(pin: &str) -> Result<Tree, String> {
     let mut data = Vec::new();
     let mut manifest = String::new();
     for (name, path) in files {
-        if let Some(bytes) = hash_file(&mut hash, &name, &path).map_err(|e| format!("read:{name}: {e}"))? {
+        if let Some(bytes) = hash_file(&mut hash, &name, &path, keep_sources).map_err(|e| format!("read:{name}: {e}"))? {
             if name == "qq.toml" {
                 manifest = String::from_utf8(bytes).map_err(|_| "bad_utf8:qq.toml")?;
             } else {
@@ -176,13 +218,5 @@ fn pinned(pin: &str) -> Result<Tree, String> {
         }
     }
     if hash.finish_hex() != pin { return Err("sha_mismatch".into()); }
-    let root = src_root(&dir, &manifest)?;
-    let mut sources = BTreeMap::new();
-    for (path, bytes) in data {
-        if path.starts_with(&root) {
-            let text = String::from_utf8(bytes).map_err(|_| format!("bad_utf8:{}", path.strip_prefix(&root).unwrap_or(&path).display()))?;
-            sources.insert(path, text);
-        }
-    }
-    Ok(Tree { root, sources, deps: child_deps(&manifest)? })
+    Ok(Verified { dir, manifest, data })
 }

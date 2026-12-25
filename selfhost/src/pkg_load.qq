@@ -1,0 +1,39 @@
+/// Scope package imports to active declarations while preserving orphaned snapshots.
+
+import pkg_lock; import pkg_manifest; import pool.*
+
+_mark(pins const *Vec<pkg_lock.LockedPkg>,deps const *Vec<pkg_manifest.Dep>,mask *Vec<bool>) uses alloc:
+ pending=vec.new<uint>()
+ for d in *deps:
+  i=pkg_lock.find_pkg(pins,d.name)
+  if i==ast.NO||mask[i]: continue
+  mask[i]=true; pending.push(i)
+ while i=pending.pop():
+  for name in pins[i].deps:
+   child=pkg_lock.find_pkg(pins,name)
+   if child==ast.NO||mask[child]: continue
+   mask[child]=true; pending.push(child)
+
+// Only a root lookup outside the active graph needs to distinguish a
+// sibling's pin from a lock-only snapshot. Each mask lives for one load.
+pkg visible(ps *load.PkgState,i uint) bool uses io alloc mem:
+ if ps.dev.len==0 && ps.siblings.len==0: return true
+ if ps.active.len==0:
+  ps.active.grow_fill(ps.pkgs.len,false)
+  _mark(&ps.pkgs,&ps.deps,&ps.active)
+ if ps.active[i]: return true
+ if ps.inactive.len==0:
+  ps.inactive.grow_fill(ps.pkgs.len,false)
+  _mark(&ps.pkgs,&ps.dev,&ps.inactive)
+ if ps.inactive[i]: return false
+ if !ps.siblings_read:
+  for j..ps.siblings.len:
+   dir=ps.siblings[j]
+   local=pool_new(); issue=""
+   regular=vec.new<pkg_manifest.Dep>(); extra=vec.new<pkg_manifest.Dep>()
+   if !pkg_manifest.read_deps(&local,dir,&regular,&issue,dev_deps=&extra):
+    ps.err=ps.pp.dup(issue); return false
+   regular.extend_slice(extra[..])
+   _mark(&ps.pkgs,&regular,&ps.inactive)
+  ps.siblings_read=true
+ !ps.inactive[i]

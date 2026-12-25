@@ -50,6 +50,8 @@ def check(qq: Path, root: Path):
         ('[[deps]]\nfoo = "latest"', 'bad_manifest'),
         ('[deps]\n["deps"]', 'dup_deps_section'),
         ('[deps]\nfoo = "latest"\nfoo = "1.2.3"', 'dup_dep:foo'),
+        ('[dev-deps]\n["dev-deps"]', 'dup_dev_deps_section'),
+        ('[dev-deps]\nfoo = "latest"\n"foo" = "1.2.3"', 'dup_dep:foo'),
     ):
         project.write_text(body + "\n")
         run("sync", error=error)
@@ -74,6 +76,15 @@ def check(qq: Path, root: Path):
     assert run("sync", "--locked")["n"] == 1
     run("rm", "lib")
     assert project.read_bytes() == prefix + suffix
+    # Decoded table names select the edited section without changing its spelling.
+    head = prefix + b'["dev-de\\u0070s"]\r\n"lib"  = '
+    tail = b'  # keep\r\n' + suffix.rstrip()
+    project.write_bytes(head + b'{"path"="../moved"}' + tail)
+    run("get", "lib=../lib", "--dev")
+    assert project.read_bytes() == head + b'{ path = "../lib" }' + tail
+    assert run("sync", "--locked")["n"] == 1
+    run("rm", "--dev", "lib")
+    assert project.read_bytes() == prefix + suffix.rstrip()
     lib.rename(root / "lib\x7f")
     run("add", "lib=path:../lib\x7f")
     assert b'lib\\u007f' in project.read_bytes() and b'lib\\u007f' in lock.read_bytes()

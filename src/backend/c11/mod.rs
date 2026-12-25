@@ -10,6 +10,7 @@ mod rt_proc;
 
 pub(crate) use link::{TempBin, compile_temp, reserve_temp};
 pub use link::compile_c_to_bin;
+pub(crate) use link::compile_c_to_bin_with_args;
 pub(crate) use rt_proc::{is_capture_proc, is_std_os_capture_sig};
 use ptr_params::compute_ptr_params;
 

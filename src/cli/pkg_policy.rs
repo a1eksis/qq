@@ -36,6 +36,10 @@ impl UnsafePolicy {
         Ok(())
     }
 
+    pub(super) fn allows_extern(&self, name: &str) -> bool {
+        self.0.get(name).is_some_and(|caps| caps & EXTERN != 0)
+    }
+
     fn rule(&self, name: &str) -> Rule {
         Rule { name: name.to_owned(), allow: self.0.get(name).copied().unwrap_or(0) }
     }

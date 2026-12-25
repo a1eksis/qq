@@ -1,10 +1,10 @@
 /// No-argument test runs include the manifest entry and its source tree.
-import pool.*
+import impact; import pkg_manifest; import pkg_workspace; import pool.*; import source_path; import std/toml
 
 const MAX_ROOTS = 4096
 const MAX_DEPTH = 64
 
-_collect(sp *Pool, dir, entry str, roots *Vec<str>, depth uint) bool uses io alloc mem:
+_collect(sp *Pool, dir, entry str, roots *Vec<str>, depth uint, package str) bool uses io alloc mem:
  if depth>MAX_DEPTH: return false
  use items=fs.list_dir(dir) !_ { return false }
  for name,_ in items:
@@ -12,21 +12,119 @@ _collect(sp *Pool, dir, entry str, roots *Vec<str>, depth uint) bool uses io all
   path=pkg_cache.join_raw(sp,dir,name)
   kind=fs.path_kind(path)
   if kind==fs.PK_DIR:
-   if !_collect(sp,path,entry,roots,depth+1): return false
+   if package.len>0:
+    if pkg_cache.is_ignored(name)||(name=="vendor"&&dir==package): continue
+    manifest=pkg_cache.join_raw(sp,path,"qq.toml")
+    if fs.path_kind(manifest)==fs.PK_FILE && (fs.size(manifest) !_: 0)>0: continue
+   if !_collect(sp,path,entry,roots,depth+1,package): return false
   elif kind==fs.PK_FILE && str.ends_with(name,".qq") && path!=entry:
    if roots.len>=MAX_ROOTS: return false
    roots.push(path)
  true
 
+_append(sp *Pool, roots *Vec<str>, entry, src_dir str, affected bool, package str="") bool uses io alloc mem:
+ if roots.len<MAX_ROOTS:
+  roots.push(entry)
+  if affected || fs.path_kind(src_dir)==fs.PK_MISSING: return true
+  if fs.is_dir(src_dir) && _collect(sp,src_dir,entry,roots,0,package): return true
+ io.eprint("qq test: cannot enumerate project sources within 64 levels and 4096 files: ")
+ io.eprintln(src_dir)
+ false
+
 project(sp *Pool, roots *Vec<str>, affected bool) bool uses io alloc mem:
  mf=load.Manifest{}
  entry,msg=cli_aux.project_entry(sp,&mf)
  if msg.len>0 { io.eprintln(msg); return false }
- roots.push(entry)
- if affected || fs.path_kind(mf.src_dir)==fs.PK_MISSING: return true
- if !fs.is_dir(mf.src_dir) || !_collect(sp,mf.src_dir,entry,roots,0):
-  io.eprint("qq test: cannot enumerate project sources within 64 levels and 4096 files: ")
-  io.eprintln(mf.src_dir)
-  return false
+ if !_append(sp,roots,entry,mf.src_dir,affected): return false
  roots.sort_by(|a,b| str.cmp(*a,*b))
+ true
+
+// Bind qualified names to one source file. An import alias, a package
+// name and the file stem can all refer to the same declaration.
+struct Workspace: prefix,path,suffix,issue str
+
+Workspace._bind(sp *Pool,file,tail str) uses io alloc mem:
+ key=pkg_cache.canon(sp,file)
+ if path.len>0 && (path!=key || suffix!=tail): issue="ambiguous function, qualify with module or receiver"
+ path=key; suffix=sp.dup(tail)
+
+// Only a qualifier outside the member names needs an import lookup.
+// Collect aliases before running tests, independent of the order of the files.
+Workspace._alias(sp *Pool,file,query str) uses io alloc mem:
+ ctx=ast.ctx_new(); defer cli_aux.close_ctx_srcs(&ctx)
+ ctx.quiet=true
+ one=vec.with_cap<str>(1); one.push(file)
+ if !load.load_files(&ctx,&one,true): return
+ id,msg=impact.resolve_fn(&ctx,query)
+ if msg=="function not found": return
+ if msg.len>0 { issue=sp.dup(msg); return }
+ f=&ctx.fndecls[id-1]
+ name=if f.recv.len==0: f.name else: join3(sp,f.recv,".",f.name)
+ _bind(sp,ctx.files[f.file].path,join2(sp,".",name))
+
+Workspace.resolve(ctx const *ast.Ctx,query str) (uint,str) uses io alloc mem:
+ if issue.len>0: return (0,issue)
+ if path.len==0: return impact.resolve_fn(ctx,query)
+ sp=pool_new()
+ for m in ctx.mods:
+  if pkg_cache.canon(&sp,ctx.files[m.file].path)==path:
+   return impact.resolve_fn(ctx,join2(&sp,m.name,suffix))
+ (0,"function not found")
+
+_member(sp *Pool, dir str, roots *Vec<str>, ws *Workspace) bool uses io alloc mem:
+ mf=load.discover_manifest(sp,dir,source_path.volume(dir)!=0)
+ if mf.err.len>0 { io.eprintln(mf.err); return false }
+ if !mf.found || mf.root!=dir { io.eprint("qq test --workspace: missing member manifest: "); io.eprintln(dir); return false }
+ entry=mf.entry; src=mf.src_dir; kind=fs.path_kind(entry)
+ if kind==fs.PK_MISSING || ws.prefix.len>0 || fs.path_kind(src)==fs.PK_MISSING:
+  doc=toml.parse(mf.text) !_ { io.eprintln("bad_manifest"); return false }
+  name=doc.get("","name") ?? (doc.get("package","name") ?? path_base(dir))
+  if !pkg_manifest.valid_project_name(name): name=""
+  fallback=kind==fs.PK_MISSING && doc.find("","entry")==none
+  qualified=ws.prefix.len>0 && name==ws.prefix
+  flat=fs.path_kind(src)==fs.PK_MISSING && doc.find("","src")==none && doc.find("","src_dir")==none
+  if flat: src=dir
+  if fallback || qualified:
+   // Match the importer's source directory and default module order.
+   err=""; base=pkg_cache.dir_src_dir(sp,dir,&err)
+   if err.len>0 { io.eprintln(err); return false }
+   target=entry
+   for stem in ["lib",name,"main"]:
+    if stem.len==0: continue
+    file=pkg_cache.join_raw(sp,base,join2(sp,stem,".qq"))
+    k=fs.path_kind(file)
+    if k==fs.PK_MISSING: continue
+    if fallback { entry=file; src=base; kind=k }
+    target=file
+    break
+   if qualified: ws._bind(sp,target,ws.suffix)
+ if kind!=fs.PK_FILE:
+  io.eprint("qq test --workspace: missing project entry: "); io.eprintln(mf.entry); return false
+ _append(sp,roots,entry,src,false,dir)
+
+/// Collect every test file once, including callers outside the entry's import graph.
+project_workspace(sp *Pool, roots *Vec<str>, ws *Workspace, query str) bool uses io alloc mem:
+ if dot=str.index_of_byte(query,'.'):
+  ws.prefix=query[..dot]; ws.suffix=query[dot..]
+ err=""; root=pkg_workspace.discover_workspace(sp,".",&err)
+ if root.len==0 { io.eprintln(err); return false }
+ caller=pkg_manifest.discover_root(sp,".",&err)
+ if caller.len==0 || (caller!=root && !pkg_workspace.is_member(sp,root,caller,&err)):
+  io.eprintln(err); return false
+ members=vec.new<str>()
+ if !pkg_workspace.read_members(sp,root,&members,&err) { io.eprintln(err); return false }
+ deps=vec.new<pkg_manifest.Dep>(); meta=pkg_manifest.PkgMeta{}; text=""
+ if !pkg_manifest.read_deps(sp,root,&deps,&err,raw=&text,meta=&meta):
+  io.eprintln(err); return false
+ doc=toml.parse(text) !_ { io.eprintln("bad_manifest"); return false }
+ if meta.name.len>0 || doc.find("","entry")!=none:
+  if !_member(sp,root,roots,ws): return false
+ for member in members:
+  dir=pkg_cache.join_raw(sp,root,member)
+  if !_member(sp,dir,roots,ws): return false
+ roots.sort_by(|a,b| str.cmp(*a,*b))
+ if ws.prefix.len>0 && ws.path.len==0:
+  for file in *roots:
+   ws._alias(sp,file,query)
+   if ws.issue.len>0: break
  true

@@ -21,6 +21,10 @@ fn wildcard(s: &str) -> Option<&str> {
     Some(prefix)
 }
 
+fn same_release(a: &str, b: &str) -> bool {
+    a.strip_prefix('v').unwrap_or(a) == b.strip_prefix('v').unwrap_or(b)
+}
+
 pub(super) fn valid(req: &str) -> bool {
     req.split("||").all(|clause| {
         let mut terms = atoms(clause).peekable();
@@ -84,6 +88,12 @@ pub(super) fn satisfies(version: &str, req: &str) -> bool {
             if s == "latest" { continue; }
             if let Some(prefix) = wildcard(s) {
                 if !v.core.starts_with(prefix) { return false; }
+                continue;
+            }
+            // A bare version names the exact release, including its build and any prerelease.
+            if op.is_empty() {
+                if !same_release(version, s) { return false; }
+                allowed = true;
                 continue;
             }
             let bound = Version::parse(s);

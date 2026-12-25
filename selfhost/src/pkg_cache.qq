@@ -156,9 +156,9 @@ write_atomic(sp *Pool, path str, data str, err *str) bool uses io alloc mem stat
  fs.rename(tmp,path) !_ { _=fs.remove(tmp);*err=join2(sp,"rename_fail:",path);return false }
  true
 
-_require_kind(sp *Pool, p str, want int, bad_pfx str, err *str) bool uses io alloc:
+_require_kind(sp *Pool, p str, want int, bad_pfx str, err *str, missing_ok bool=false) bool uses io alloc:
  k = fs.path_kind(p)
- if k == want: return true
+ if k == want || (missing_ok && k == fs.PK_MISSING): return true
  pfx = if k == fs.PK_LINK: "symlink:" elif k == fs.PK_MISSING: "missing:" else: bad_pfx
  *err = join2(sp, pfx, p)
  false
@@ -169,8 +169,9 @@ require_real_dir(sp *Pool, p str, err *str) bool uses io alloc mem:
 require_real_file(sp *Pool, p str, err *str) bool uses io alloc mem:
  _require_kind(sp, p, fs.PK_FILE, "not_file:", err)
 
-require_under(sp *Pool, root str, rel str, want_dir bool, err *str) str uses io alloc mem:
- if !is_safe_rel_path(rel) || !has_rel_seg(rel):
+// Native search directories may name the package itself or a missing suffix.
+require_under(sp *Pool, root str, rel str, want_dir bool, err *str, optional_dir bool=false) str uses io alloc mem:
+ if !is_safe_rel_path(rel) || (!(want_dir && optional_dir) && !has_rel_seg(rel)):
   *err = join2(sp, "unsafe_path:", rel)
   return ""
  if !require_real_dir(sp, root, err): return ""
@@ -183,9 +184,8 @@ require_under(sp *Pool, root str, rel str, want_dir bool, err *str) str uses io 
   if i < rel.len: i++
   if seg.len == 0 || seg == ".": continue
   cur = join_raw(sp, cur, seg)
-  more = has_rel_seg(rel[i..])
-  if more || want_dir:
-   if !require_real_dir(sp, cur, err): return ""
+  if want_dir || has_rel_seg(rel[i..]):
+   if !_require_kind(sp, cur, fs.PK_DIR, "not_dir:", err, optional_dir): return ""
   else:
    if !require_real_file(sp, cur, err): return ""
  cur
@@ -312,9 +312,11 @@ _mkdir_p(path str) bool uses io:
  ok2 || fs.path_kind(path) == fs.PK_DIR
 
 /// Verifies `expected_sha` (if non-empty, must be valid 64-hex & match), then atomically stores in cache.
-store_dir(sp *Pool, src str, expected_sha str, err *str) str uses io alloc mem state:
+store_dir(sp *Pool, src str, expected_sha str, err *str, replace str="", after str="") str uses io alloc mem state:
  if expected_sha.len > 0 && !is_valid_sha256(expected_sha) { *err = "bad_expected_sha"; return "" }
- hex = hash_dir(sp, src, err)
+ // For a manifest edit validate the original pin against the staged copy.
+ editing=replace.len>0
+ hex=if editing && expected_sha.len>0: expected_sha else: hash_dir(sp,src,err)
  if hex.len == 0: return ""
  if expected_sha.len > 0 && hex != expected_sha { *err = join2(sp, "sha_mismatch:", hex[..12]); return "" }
  base = check_cache_parents(sp, true, err)
@@ -324,27 +326,31 @@ store_dir(sp *Pool, src str, expected_sha str, err *str) str uses io alloc mem s
    if (*err).len == 0: *err = "mkdir_cache"
    return ""
  dest = join_raw(sp, base, hex)
- if fs.path_kind(dest) != fs.PK_MISSING:
+ if !editing && fs.path_kind(dest)!=fs.PK_MISSING:
   if !verify_cached(sp, hex, err): return ""
   return hex
  tmp = make_unique_dir(sp, base, join2(sp, hex, ".tmp"), err)
  if tmp.len == 0: return ""
- if !copy_tree_safe(sp, src, tmp, err):
-  _=fs.remove_all(tmp)
+ moved=false
+ defer {if !moved: _=fs.remove_all(tmp)}
+ if !copy_tree_safe(sp,src,tmp,err): return ""
+ got=hash_dir(sp,tmp,err)
+ if got.len==0: return ""
+ if got!=hex:
+  *err=if editing && expected_sha.len>0: join2(sp,"sha_mismatch:",got[..12]) else: "sha_raced"
   return ""
- got = hash_dir(sp, tmp, err)
- if got != hex:
-  _=fs.remove_all(tmp)
-  if (*err).len == 0: *err = "sha_raced"
-  return ""
- rok = true
- fs.rename(tmp, dest) !_: rok = false
- if !rok:
-  _=fs.remove_all(tmp)
-  if verify_cached(sp, hex, err): return hex
-  if (*err).len == 0: *err = "rename_cache"
-  return ""
- hex
+ if editing:
+  file=require_under(sp,tmp,replace,false,err)
+  if file.len==0 || !write_atomic(sp,file,after,err): return ""
+  hex=hash_dir(sp,tmp,err)
+  if hex.len==0: return ""
+  dest=join_raw(sp,base,hex)
+ if !editing || fs.path_kind(dest)==fs.PK_MISSING:
+  moved=true
+  fs.rename(tmp,dest) !_: moved=false
+ if moved || verify_cached(sp,hex,err): return hex
+ if (*err).len==0: *err="rename_cache"
+ ""
 
 _read_src_rel(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
  tp = join_raw(sp, pkg_dir, "qq.toml")
@@ -355,23 +361,7 @@ _read_src_rel(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
   return ""
  text = pkg_manifest.read_text(sp, tp, err)
  if (*err).len > 0: return ""
- i = 0
- while true:
-  ln = pkg_manifest.next_toml_line(text, &i)
-  if ln.len == 0 || ln[0] == '[': break
-  eq = pkg_manifest.find_eq(ln) else continue
-  ok = true
-  key = pkg_manifest.unquote_checked(sp, ln[..eq], &ok)
-  if !ok { *err = "bad_escape"; break }
-  if key in "src", "src_dir":
-   raw = str.trim_left(ln[eq + 1..])
-   if raw.len > 0 && (raw[0] in '"', '\'') && (raw.len < 2 || raw[raw.len - 1] != raw[0]):
-    *err = join2(sp, "unsafe_src:", raw)
-    break
-   rel = pkg_manifest.unquote_checked(sp, raw, &ok)
-   if !ok: *err = "bad_escape"
-   return rel
- ""
+ pkg_manifest.project_paths(sp,text,err).src
 
 /// Resolves a package dir's `src/` safely (rejecting traversal and symlinks).
 dir_src_dir(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:

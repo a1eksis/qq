@@ -139,6 +139,32 @@ pub(super) fn check_key(input: &Inputs, roots: &[PathBuf], opts: CheckOpts) -> O
     Entry::new(h, false)
 }
 
+// Clang can load clang.cfg, <triple>.cfg and <triple>-clang.cfg. These may
+// include other files, so do not reuse drivers when a default config is present.
+fn clang_config(dir: &Path) -> bool {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() != ErrorKind::NotFound,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if name == b"clang.cfg" || (name.ends_with(b".cfg") && name.iter().filter(|&&b| b == b'-').count() >= 2) {
+            return true;
+        }
+    }
+    false
+}
+
+fn configured(dir: &Path) -> bool {
+    let under = |key, sub| env::var_os(key).filter(|v| !v.is_empty())
+        .is_some_and(|base| clang_config(&Path::new(&base).join(sub)));
+    clang_config(dir) || under("HOME", ".config/clang") || under("XDG_CONFIG_HOME", "clang")
+        || clang_config(Path::new("/etc/clang"))
+        || dir.parent().is_some_and(|base| clang_config(&base.join("etc/clang")))
+}
+
 fn tool(h: &mut Hasher, path: &std::ffi::OsStr, name: &str) -> Option<()> {
     for dir in env::split_paths(path) {
         if !dir.is_absolute() { return None; }
@@ -150,7 +176,9 @@ fn tool(h: &mut Hasher, path: &std::ffi::OsStr, name: &str) -> Option<()> {
         if !meta.is_file() { return None; }
         #[cfg(unix)]
         if std::os::unix::fs::MetadataExt::mode(&meta) & 0o111 == 0 { return None; }
-        h.update_lp(tool.canonicalize().ok()?.as_os_str().as_encoded_bytes());
+        let tool = tool.canonicalize().ok()?;
+        if name == "clang" && configured(tool.parent()?) { return None; }
+        h.update_lp(tool.as_os_str().as_encoded_bytes());
         h.update_u64(meta.len());
         return file_hash(h, &tool);
     }

@@ -1,0 +1,48 @@
+/// Dependency graph queries over the shared lockfile.
+
+import pkg_cache; import pkg_lock.*; import pkg_manifest.*; import pkg_workspace; import pool.*; import std/map
+
+struct WhyNode: idx, parent uint
+
+_enqueue(unseen *map.StrMap, nodes *Vec<WhyNode>, name str, parent uint) uses alloc:
+ if idx = unseen.get(name):
+  _ = unseen.remove(name)
+  nodes.push(WhyNode{idx parent})
+
+// The manifest supplies root names only. The lock supplies all further edges,
+// even when a local checkout or registry is unavailable.
+_seed(sp *Pool, dir str, unseen *map.StrMap, nodes *Vec<WhyNode>, err *str) bool uses io alloc mem:
+ deps = vec.new<Dep>(); dev = vec.new<Dep>()
+ if !read_deps(sp, dir, &deps, err, dev_deps=&dev): return false
+ for dep in deps: _enqueue(unseen, nodes, dep.name, ast.NO)
+ for dep in dev: _enqueue(unseen, nodes, dep.name, ast.NO)
+ true
+
+/// Returns the shortest declared dependency chain from the selected project.
+/// At the workspace root every member contributes direct dependencies.
+pkg why_path(sp *Pool, root, project, name str, pkgs const *Vec<LockedPkg>, out *Vec<str>, err *str) bool uses io alloc mem:
+ target = find_pkg(pkgs, name)
+ if target == ast.NO { *err = join2(sp, "not_found:", name); return false }
+ unseen = map.str_with_cap(pkgs.len)
+ for i..pkgs.len: unseen.set(pkgs[i].name, i)
+ nodes = vec.new<WhyNode>()
+ if !_seed(sp, project, &unseen, &nodes, err): return false
+ if root == project:
+  members = vec.new<str>()
+  if !pkg_workspace.read_members(sp, root, &members, err): return false
+  for member in members:
+   dir = pkg_cache.join_raw(sp, root, member)
+   if !_seed(sp, dir, &unseen, &nodes, err): return false
+ cursor = 0
+ while cursor < nodes.len:
+  idx = nodes[cursor].idx
+  if idx == target:
+   while cursor != ast.NO:
+    out.push(sp.dup(pkgs[nodes[cursor].idx].name))
+    cursor = nodes[cursor].parent
+   out.reverse()
+   return true
+  for child in pkgs[idx].deps: _enqueue(&unseen, &nodes, child, cursor)
+  cursor++
+ *err = join2(sp, "unreachable:", name)
+ false

@@ -15,10 +15,52 @@ struct AllowRule:
  name str
  caps uint
 
+struct _Project:
+ manifest str
+ roots Vec<str>
+ grants map.StrMap
+_Project.close() uses alloc { roots.close(); grants.close() }
+
 struct Policy:
  rules Vec<AllowRule>
+ projects Vec<_Project>
 
-Policy.close() uses alloc: rules.close()
+Policy.close() uses alloc { rules.close(); projects.close() }
+
+// Preserve the declaring application before the solver sorts its roots.
+pkg Policy.track(sp *Pool,deps const *Vec<Dep>,start uint,file str="qq.toml",member ?const *Policy=none) uses alloc:
+ if deps.len==start: return
+ app=_Project{manifest=sp.dup(file) roots=vec.with_cap<str>(deps.len-start) grants=map.str_new()}
+ for i in start..deps.len: app.roots.push(sp.dup(deps[i].name))
+ local=member ?? self
+ for r in local.rules: app.grants.set(sp.dup(r.name),r.caps)
+ projects.push(app)
+
+// Remember the first project missing each grant, so a suggested edit
+// points at the right manifest and keeps that project's other permissions.
+struct _Permit: caps,seen,trust_at,mem_at,extern_at uint
+_Permit.include(project,allow uint):
+ missing=(if seen==0: CAP_ALL else: caps)&(~allow)
+ if (missing&CAP_TRUST)!=0: trust_at=project
+ if (missing&CAP_MEM)!=0: mem_at=project
+ if (missing&CAP_EXTERN)!=0: extern_at=project
+ caps=if seen==0: allow else: caps&allow
+ seen=project
+
+// Follow only the final dependency edges, after any version changes.
+Policy._intersect(active const *map.StrMap,memo const *Vec<pkg_resolve.Prepared>) Vec<_Permit> uses alloc:
+ if projects.len==0: return vec.new<_Permit>()
+ permits=vec.filled<_Permit>(memo.len,_Permit{})
+ use q=vec.new<uint>()
+ for i..projects.len:
+  app=&projects[i]
+  for name in app.roots { if idx=active.get(name): q.push(idx) }
+  while idx=q.pop():
+   if permits[idx].seen==i+1: continue
+   row=&memo[idx]
+   permits[idx].include(i+1,app.grants.get(row.it.name) ?? 0)
+   for name in row.deps { if child=active.get(name): q.push(child) }
+ permits
 
 struct Finding:
  cap uint
@@ -113,7 +155,7 @@ bind(ctx *Ctx,ps *load.PkgState,plan *query_cache.Plan) uses alloc mem io:
   for i..ps.resolved.len:
    if ps.resolved[i].src_dir.len==0: continue
    p=&ps.pkgs[i]
-   if !_check_sources(&scratch,p.name,ps.resolved[i].src_dir,&ps.policy,&err,&sdk,&loaded):
+   if !_check_sources(&scratch,p.name,ps.resolved[i].src_dir,&ps.policy,_Permit{caps=ps.policy.caps_for(p.name)},&err,&sdk,&loaded):
     if str.starts_with(err,"unsafe_policy:") || str.starts_with(err,"parse_err:"): err_code(ctx,"E105",NO,1,1,ctx.sp.dup(err))
     else: err_code(ctx,"E001",NO,1,1,ctx.sp.dup(err))
     break
@@ -260,14 +302,14 @@ _scan(sdk *_Sdk,ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc me
   return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
  Finding{}
 
-_fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding) str uses alloc:
+_fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding, file str="qq.toml") str uses alloc:
  cn = cap_name(f.cap)
  sb = str.buf_with_cap(160)
  sb.push("unsafe_policy: dependency '"); sb.push(pkg_name)
  sb.push("' uses disallowed capability '"); sb.push(cn); sb.push("'")
  if f.sym.len > 0 { sb.push(" in '"); if f.recv.len>0 { sb.push(f.recv); sb.push_byte('.') }; sb.push(f.sym); sb.push("'") }
  if f.file.len > 0 { sb.push(" ("); sb.push(f.file); sb.push_byte(':'); sb.push_u64(f.line); sb.push_byte(')') }
- sb.push(". Add under [allow-unsafe] in qq.toml: "); sb.push(pkg_name); sb.push(" = [")
+ sb.push(". Add under [allow-unsafe] in "); sb.push(file); sb.push(": "); sb.push(pkg_name); sb.push(" = [")
  first=true
  for bit in [CAP_TRUST,CAP_MEM,CAP_EXTERN]:
   if ((allow|f.cap)&bit)==0: continue
@@ -277,7 +319,8 @@ _fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding) str uses alloc:
  sb.push_byte(']')
  sp.take(&sb)
 
-_check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, allow uint, err *str) bool uses io alloc mem:
+_check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, policy const *Policy, permit _Permit, err *str) bool uses io alloc mem:
+ allow=permit.caps
  buf = str.buf_new()
  fs.read_into(fp,&buf) !_ { *err=join2(sp,"read:",fp); return false }
  src=buf.as_str()
@@ -291,27 +334,38 @@ _check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, allow uint, err *
  if ctx.errs>0 { *err=join2(sp,"parse_err:",path_base(fp)); return false }
  hit=_scan(sdk,&ctx,ctx.mods[mid],_rel_in_pkg(pkg_dir,fp),allow)
  if hit.cap==0: return true
- *err=_fmt_violation(sp,pkg_name,allow,hit)
+ at=if hit.cap==CAP_TRUST: permit.trust_at elif hit.cap==CAP_MEM: permit.mem_at else: permit.extern_at
+ if at>0:
+  app=&policy.projects[at-1]
+  *err=_fmt_violation(sp,pkg_name,app.grants.get(pkg_name) ?? 0,hit,app.manifest)
+ else: *err=_fmt_violation(sp,pkg_name,allow,hit)
  false
 
 // Use the same source directory as the loader, including local edits to unused modules.
-_check_sources(sp *Pool, pkg_name, sdir str, policy const *Policy, err *str, sdk *_Sdk, loaded ?const *map.StrMap=none) bool uses io alloc mem:
- allow = policy.caps_for(pkg_name)
+_check_sources(sp *Pool, pkg_name, sdir str, policy const *Policy, permit _Permit, err *str, sdk *_Sdk, loaded ?const *map.StrMap=none) bool uses io alloc mem:
  files = vec.new<str>()
  if !pkg_cache.collect_qq(sp, sdir, &files, err): return false
  for i..files.len:
   if seen=loaded { if seen.has(pkg_cache.canon(sp,files[i])): continue }
-  if !_check_one_file(sdk,sp, pkg_name, sdir, files[i], allow, err): return false
+  if !_check_one_file(sdk,sp, pkg_name, sdir, files[i], policy, permit, err): return false
  true
 
-// The calling application owns the policy for the entire graph.
-check_locked_pkgs(sp *Pool,policy const *Policy,pkgs const *Vec<pkg_lock.LockedPkg>,err *str) bool uses io alloc mem:
+// Audit the same verified source tree that supplied each active manifest.
+check_locked_pkgs(sp *Pool,policy const *Policy,pkgs const *Vec<pkg_lock.LockedPkg>,
+                  active const *map.StrMap,memo const *Vec<pkg_resolve.Prepared>,err *str) bool uses io alloc mem:
  sdk=_new_sdk()
+ use permissions=policy._intersect(active,memo)
  for i..pkgs.len:
   p=&pkgs[i]
-  if policy.caps_for(p.name)==CAP_ALL: continue
-  dir=pkg_cache.dir_src_dir(sp,pkg_cache.pkg_cache_dir(sp,p.sha),err)
-  if dir.len==0 || !_check_sources(sp,p.name,dir,policy,err,&sdk): return false
+  index=active.get(p.name) else { *err="resolve_no_progress"; return false }
+  permit=if permissions.len==0: _Permit{caps=policy.caps_for(p.name)} else: permissions[index]
+  root=memo[index].checked_dir
+  use link=pkg_link.new_spec()
+  if !pkg_link.parse(sp,memo[index].manifest,&link,err,root): return false
+  if !link.empty() && (permit.caps&CAP_EXTERN)==0 { *err=join2(sp,"link_requires_extern:",p.name); return false }
+  if permit.caps==CAP_ALL: continue
+  dir=pkg_cache.dir_src_dir(sp,root,err)
+  if dir.len==0 || !_check_sources(sp,p.name,dir,policy,permit,err,&sdk): return false
  true
 
 // Check the exact parsed inputs, including path imports and package overlays.

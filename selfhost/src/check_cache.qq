@@ -166,6 +166,22 @@ check_key(sp *Pool,ctx const *ast.Ctx,roots const *Vec<str>,warn,free,has_sl boo
   for i..m.imp_n: _num(&h,ctx.imports[m.imp_s+i].target)
  _entry(sp,&h,false)
 
+// Clang can load clang.cfg, <triple>.cfg and <triple>-clang.cfg. These may
+// include other files, so do not reuse drivers when a default config is present.
+_clang_config(dir str) bool uses io alloc:
+ if fs.path_kind(dir)==fs.PK_MISSING: return false
+ use entries=fs.list_dir(dir) !_: return true
+ for name,_ in entries:
+  if name=="clang.cfg" || (str.ends_with(name,".cfg") && str.count(name,"-")>=2): return true
+ false
+
+_configured(sp *Pool,dir str) bool uses io alloc mem:
+ home=os.env_or("HOME","")
+ xdg=os.env_or("XDG_CONFIG_HOME","")
+ if home.len>0 && _clang_config(pkg_cache.join_raw(sp,home,".config/clang")): return true
+ if xdg.len>0 && _clang_config(pkg_cache.join_raw(sp,xdg,"clang")): return true
+ _clang_config(dir) || _clang_config("/etc/clang") || _clang_config(pkg_cache.join_raw(sp,str.path_dir(dir),"etc/clang"))
+
 _tool(sp *Pool,path,name str,win bool) str uses io alloc mem:
  if win: return ""
  i=0
@@ -179,7 +195,9 @@ _tool(sp *Pool,path,name str,win bool) str uses io alloc mem:
   if fs.path_kind(tool)==fs.PK_MISSING: continue
   st=fs.stat(tool) !_: return ""
   if st.mode&0o111==0: return ""
-  return pkg_cache.canon(sp,tool)
+  real=pkg_cache.canon(sp,tool)
+  if real.len>0 && name=="clang" && _configured(sp,str.path_dir(real)): return ""
+  return real
  ""
 
 driver(sp *Pool,source,opt str,mac,win bool) Entry uses io alloc mem:

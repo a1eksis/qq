@@ -1,6 +1,6 @@
 /// Deterministic BFS transitive dependency resolver with strict lockfile pinning and cycle checks.
 
-import pkg_lock.*; import pkg_manifest.*; import pkg_mvs.*; import pool.*
+import pkg_lock.*; import pkg_manifest.*; import pkg_mvs.*; import pkg_publish; import pkg_vendor; import pool.*
 struct QItem:
  name str
  kind uint
@@ -39,7 +39,7 @@ _split_slash(s str, out *Vec<str>) uses alloc:
   if i > st: out.push(s[st..i])
   if i < s.len: i++
 
-_rel_path(sp *Pool, base str, tgt str) str uses alloc:
+pkg relative_path(sp *Pool, base str, tgt str) str uses alloc:
  bn = norm_path(sp, base)
  tn = norm_path(sp, tgt)
  bs = vec.new<str>(); ts = vec.new<str>()
@@ -64,7 +64,7 @@ _path_src(sp *Pool, root str, it QItem) str uses io alloc mem:
  ap = _local_path(sp,it)
  rb = fs.real_path(root) !_: str.buf_new()
  rt = fs.real_path(ap) !_: str.buf_new()
- rel = if rb.len > 0 && rt.len > 0: _rel_path(sp, rb.as_str(), rt.as_str()) else: norm_path(sp, ap)
+ rel = if rb.len > 0 && rt.len > 0: relative_path(sp, rb.as_str(), rt.as_str()) else: norm_path(sp, ap)
  join2(sp, "path:", rel)
 
 _matches_src(sp *Pool, root str, it QItem, locked_src str, reg_env str) bool uses io alloc mem:
@@ -180,18 +180,19 @@ _check_ancestors(sp *Pool,root,project str,pins const *Vec<LockedPkg>,deps const
  true
 
 // Source loading and link collection read the same verified directory.
-pkg selected_dir(sp *Pool,root str,pins const *Vec<LockedPkg>,li uint,live bool,err *str,routes ?*Vec<load.PkgInfo>=none) str uses io alloc mem:
+pkg selected_dir(sp *Pool,root str,pins const *Vec<LockedPkg>,li uint,live bool,err *str,routes ?*Vec<load.PkgInfo>=none,manifest ?*str=none) str uses io alloc mem:
  p=&pins[li]; base=""
  if str.starts_with(p.source,"path:"): base=_local_path(sp,QItem{from_dir=root val=p.source[5..]})
  if live && !pkg_cache.require_real_dir(sp,base,err): return ""
- dir=if live: base else: pkg_cache.verified_dir(sp,p.sha,err)
- if dir.len==0 || !_check_manifest(sp,root,base,dir,pins,p,live,routes,err): return ""
+ dir=if live: base else: pkg_vendor.verified(sp,root,p.name,p.sha,err)
+ if dir.len==0 || !_check_manifest(sp,root,base,dir,pins,p,live,routes,err,manifest): return ""
  dir
 
-_check_manifest(sp *Pool,root,base,dir str,pins const *Vec<LockedPkg>,parent const *LockedPkg,live bool,routes ?*Vec<load.PkgInfo>,err *str) bool uses io alloc mem:
- scratch=pool_new(); issue=""
+_check_manifest(sp *Pool,root,base,dir str,pins const *Vec<LockedPkg>,parent const *LockedPkg,live bool,routes ?*Vec<load.PkgInfo>,err *str,manifest ?*str) bool uses io alloc mem:
+ scratch=pool_new(); issue=""; text=""
  children=vec.new<Dep>()
- if !read_deps(&scratch,dir,&children,&issue) { *err=sp.dup(issue); return false }
+ if !read_deps(&scratch,dir,&children,&issue,raw=&text) { *err=sp.dup(issue); return false }
+ if dst=manifest: *dst=sp.dup(text)
  i=0
  for d in children:
   while i<parent.deps.len && str_lt(parent.deps[i],d.name): i++
@@ -227,7 +228,7 @@ _check_manifest(sp *Pool,root,base,dir str,pins const *Vec<LockedPkg>,parent con
 // a version without fetching its peers again or retaining its requirements.
 struct Prepared:
  it QItem
- source,ver,commit,sha,effects,child_base str
+ source,ver,commit,sha,effects,child_base,checked_dir,manifest str
  cached,index_known bool
  deps,index_deps Vec<str>
  children Vec<Dep>
@@ -259,14 +260,15 @@ _legacy_edges(sp *Pool,names const *Vec<str>,pins const *Vec<LockedPkg>,children
   children.push(Dep{name=sp.dup(name) kind=SPEC_VER val=sp.dup(pins[li].ver)})
  true
 
-_prepare(sp *Pool,root,registry str,plan *Plan,si uint,pins const *Vec<LockedPkg>,pi uint,use_cache,strict,locked bool,p *Prepared,err *str) bool uses io alloc mem state:
+_prepare(sp *Pool,root,registry str,plan *Plan,si uint,pins const *Vec<LockedPkg>,pi uint,use_cache,strict,locked bool,p *Prepared,err *str,edit ?const *pkg_publish.Edit) bool uses io alloc mem state:
  it=p.it
  exp_sha=if pi!=ast.NO: sp.dup(pins[pi].sha) else: ""
  if pi!=ast.NO: p.commit=sp.dup(pins[pi].commit)
- p.cached=locked || (use_cache && pi!=ast.NO && it.kind!=SPEC_PATH && fs.path_kind(pkg_cache.pkg_cache_dir(sp,exp_sha))!=fs.PK_MISSING)
- src_dir=""; tmp_dir=""; ci=ast.NO
+ p.cached=locked || (use_cache && pi!=ast.NO && it.kind!=SPEC_PATH && pkg_vendor.present(sp,root,it.name,exp_sha))
+ src_dir=""; tmp_dir=""; ci=ast.NO; cdir=""
  if p.cached:
-  if !pkg_cache.verify_cached(sp,exp_sha,err): return false
+  cdir=pkg_vendor.verified(sp,root,it.name,exp_sha,err)
+  if cdir.len==0: return false
   if it.kind==SPEC_PATH:
    p.child_base=_local_path(sp,it)
    if pkg_cache.hash_dir(sp,p.child_base,err)!=exp_sha:
@@ -301,14 +303,16 @@ _prepare(sp *Pool,root,registry str,plan *Plan,si uint,pins const *Vec<LockedPkg
   if ch.sha.len>0 && exp_sha.len>0 && ch.sha!=exp_sha { *err=join2(sp,"sha_conflict:",it.name); return false }
   if ch.sha.len>0: exp_sha=sp.dup(ch.sha)
   src_dir=pkg_fetch.materialize_source(sp,base,ch.source,exp_sha,&tmp_dir,err)
+ rel,after=if it.kind==SPEC_PATH: pkg_publish.overlay(sp,src_dir,edit) else: ("","")
  if p.cached: p.sha=exp_sha
- elif src_dir.len>0: p.sha=pkg_cache.store_dir(sp,src_dir,exp_sha,err)
+ elif src_dir.len>0: p.sha=pkg_cache.store_dir(sp,src_dir,exp_sha,err,rel,after)
  if tmp_dir.len>0: _=fs.remove_all(tmp_dir)
  if p.sha.len==0: return false
- cdir=pkg_cache.pkg_cache_dir(sp,p.sha)
+ if !p.cached: cdir=pkg_cache.pkg_cache_dir(sp,p.sha)
+ p.checked_dir=cdir
  if p.child_base.len==0: p.child_base=cdir
  retained=0; mt=PkgMeta{}
- if !read_deps(sp,cdir,&p.children,err,none,MAX_RESOLVE_TEXT_BYTES-plan.budget.retained_bytes,&retained,&mt): return false
+ if !read_deps(sp,cdir,&p.children,err,&p.manifest,MAX_RESOLVE_TEXT_BYTES-plan.budget.retained_bytes,&retained,&mt): return false
  plan.budget.retained_bytes+=retained
  if !p.cached && it.kind!=SPEC_VER && mt.ver.len>0: p.ver=mt.ver
  if p.ver.len==0: p.ver="0.0.0"
@@ -330,7 +334,7 @@ _prepare(sp *Pool,root,registry str,plan *Plan,si uint,pins const *Vec<LockedPkg
   if it.kind!=SPEC_PATH && cd.kind==SPEC_PATH { *err="remote_path"; return false }
   p.deps.push(sp.dup(cd.name))
  sort_strs(&p.deps); dedup_strs(&p.deps)
- if pi!=ast.NO && !_same_edges(&p.deps,&pins[pi].deps):
+ if pi!=ast.NO && rel!="qq.toml" && !_same_edges(&p.deps,&pins[pi].deps):
   *err=join2(sp,"lock_deps_mismatch:",it.name); return false
  true
 
@@ -345,7 +349,7 @@ _lookup(memo const *Vec<Prepared>,it QItem,ver str) uint:
 
 // Every pass starts at the manifest. Only edges reached in this pass constrain
 // the next choice, including requirements from an already cached registry.
-_pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>,use_pins,use_cache,strict,locked bool,plan *Plan,memo *Vec<Prepared>,active *map.StrMap,err *str) bool uses io alloc mem state:
+_pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>,use_pins,use_cache,strict,locked bool,plan *Plan,memo *Vec<Prepared>,active *map.StrMap,err *str,edit ?const *pkg_publish.Edit) bool uses io alloc mem state:
  active.clear(); plan.reset()
  q=vec.new<QItem>()
  for d in *deps:
@@ -423,7 +427,7 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
   if idx==ast.NO:
    if memo.len>=MAX_RESOLVE_EDGES { *err="resolve_limit_edges"; return false }
    p=Prepared{=it deps=vec.new<str>() index_deps=vec.new<str>() children=vec.new<Dep>()}
-   if !_prepare(sp,root,registry,plan,si,pins,pi,use_cache,strict,locked,&p,err): return false
+   if !_prepare(sp,root,registry,plan,si,pins,pi,use_cache,strict,locked,&p,err,edit): return false
    idx=memo.len
    memo.push(p)
   active.set(sp.dup(it.name),idx)
@@ -432,11 +436,11 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
    if !_queue_item(&q,child,err): return false
  true
 
-resolve_all(sp *Pool,root str,policy const *pkg_policy.Policy,deps *Vec<Dep>,pins *Vec<LockedPkg>,use_pins,use_cache,strict,locked bool=false) ResOut uses io alloc mem state:
+resolve_all(sp *Pool,root str,policy const *pkg_policy.Policy,deps *Vec<Dep>,pins *Vec<LockedPkg>,use_pins,use_cache,strict,locked bool=false,edit ?const *pkg_publish.Edit=none) ResOut uses io alloc mem state:
  ro=ResOut{pkgs=vec.new<LockedPkg>()}
- if deps.len>MAX_RESOLVE_PACKAGES || (use_pins && pins.len>MAX_RESOLVE_PACKAGES):
-  ro.err="resolve_limit_packages"; return ro
- sort_deps(deps)
+ if use_pins && pins.len>MAX_RESOLVE_PACKAGES { ro.err="resolve_limit_packages"; return ro }
+ ro.err=sort_roots(deps)
+ if ro.err.len>0: return ro
  // qq add prunes pins with swap_remove before passing them to the resolver.
  if use_pins: sort_locked(pins)
  registry=_env_reg(sp)
@@ -444,7 +448,7 @@ resolve_all(sp *Pool,root str,policy const *pkg_policy.Policy,deps *Vec<Dep>,pin
  memo=vec.new<Prepared>()
  plan=new_plan()
  for _..MAX_RESOLVE_PACKAGES:
-  if !_pass(sp,root,registry,deps,pins,use_pins,use_cache,strict,locked,&plan,&memo,&active,&ro.err): return ro
+  if !_pass(sp,root,registry,deps,pins,use_pins,use_cache,strict,locked,&plan,&memo,&active,&ro.err,edit): return ro
   if plan.retry: continue
   if ro.err.len>0: return ro
   if locked && active.len!=pins.len { ro.err="lock_extra_packages"; return ro }
@@ -459,7 +463,7 @@ resolve_all(sp *Pool,root str,policy const *pkg_policy.Policy,deps *Vec<Dep>,pin
   if ro.pkgs.len!=active.len { ro.err="resolve_no_progress"; return ro }
   if !_check_cycles(&ro.pkgs,&pm,&ro.err): return ro
   sort_locked(&ro.pkgs)
-  ro.ok=pkg_policy.check_locked_pkgs(sp,policy,&ro.pkgs,&ro.err)
+  ro.ok=pkg_policy.check_locked_pkgs(sp,policy,&ro.pkgs,&active,&memo,&ro.err)
   return ro
  ro.err="resolve_limit_mvs_rounds"
  ro

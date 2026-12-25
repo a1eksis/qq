@@ -184,13 +184,16 @@ __attribute__((constructor)) static void start(void) {
 }
 """)
         subprocess.run([clang, "-c", "start.c", "-o", "start.o"], cwd=self.root, check=True, timeout=30)
-        wrapper = self.put("tools/clang", f"""#!/bin/sh
+        wrapper = self.put("toolchain/bin/clang", f"""#!/bin/sh
 printf x >> links
 exec {shlex.quote(clang)} "$@" -x none start.o
 # wrapper 1
 """)
         wrapper.chmod(0o700)
-        self.settings["PATH"] = os.pathsep.join([str(wrapper.parent), os.defpath])
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "clang").symlink_to(wrapper)
+        self.settings["PATH"] = os.pathsep.join([str(tools), os.defpath])
         self.put("live.qq", 'test "live --no-cache": assert(events.sample()?)\n')
         helper = self.put("events.qq", """sample() bool!open|write uses io:
  fs.append_all("runs","x")?
@@ -212,6 +215,17 @@ exec {shlex.quote(clang)} "$@" -x none start.o
         assert invoke() == cold
         slot, = self.cache.rglob("*.bin")
         assert slot.stat().st_mode & 0o777 == 0o600
+        # Clang discovers default configs beside its resolved binary, even through a symlink.
+        triple = subprocess.check_output([clang, "-dumpmachine"], text=True, timeout=30).strip()
+        self.put("toolchain/bin/editor.cfg", "")
+        for name in ("clang.cfg", f"{triple}.cfg", f"{triple}-clang.cfg"):
+            config = self.put(f"toolchain/bin/{name}", "")
+            assert invoke(link=True) == cold
+            config.unlink()
+        config = self.put(".config/clang/clang.cfg", "")
+        assert invoke(link=True) == cold
+        config.unlink()
+        assert invoke() == cold
         trigger = self.put("trigger", "")
         failure = invoke(fail=True)
         assert invoke(fail=True) == failure

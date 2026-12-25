@@ -1,5 +1,5 @@
 //! Compare a mounted manifest with its own lock row, without fetching any children.
-use super::{Dependencies, Origin, Pin, child_deps, metadata, requirement, source_matches};
+use super::{Dependencies, Manifest, Origin, Pin, child_deps, metadata, requirement, source_matches};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
@@ -112,22 +112,26 @@ impl LivePaths {
         paths
     }
 
-    fn select(&self, project: &Path, lock: &Path, deps: &Dependencies, pin: &Pin) -> Result<Origin, String> {
-        if let Some(spec) = deps.get(&pin.name) {
-            if !source_matches(project, lock, &pin.name, spec, &pin.source) {
-                return Err(format!("drift:{}", pin.name));
+    fn select(&self, mf: &Manifest, pin: &Pin) -> Result<Origin, String> {
+        if let Some(spec) = mf.deps.get(&pin.name) {
+            // Tests must satisfy every constraint, including a regular and
+            // a dev declaration for the same name in the importing member.
+            let dev = mf.dev_deps.get(&pin.name).filter(|d| mf.include_dev && *d != spec);
+            for req in std::iter::once(spec).chain(dev) {
+                if !source_matches(&mf.root, &mf.lock_root, &pin.name, req, &pin.source) {
+                    return Err(format!("drift:{}", pin.name));
+                }
             }
-            if let Some(path) = spec.strip_prefix("path:") { return Origin::local(&project.join(path)); }
+            if let Some(path) = spec.strip_prefix("path:") { return Origin::local(&mf.root.join(path)); }
         }
         if self.parents.contains_key(&pin.name) && let Some(path) = pin.source.strip_prefix("path:") {
-            return Origin::local(&lock.join(path));
+            return Origin::local(&mf.lock_root.join(path));
         }
-        Ok(Origin::Cached(pin.sha.clone()))
+        Origin::snapshot(&mf.lock_root, &pin.name, &pin.sha)
     }
 
     // A descendant can be imported before its parents. Read only their manifests.
-    pub(super) fn origin(&mut self, project: &Path, lock: &Path, deps: &Dependencies,
-                         pins: &BTreeMap<String, Pin>, pin: &Pin) -> Result<Origin, String> {
+    pub(super) fn origin(&mut self, mf: &Manifest, pins: &BTreeMap<String, Pin>, pin: &Pin) -> Result<Origin, String> {
         let mut chain = Vec::new();
         let mut row = pin;
         while let Some(Some(parent)) = self.parents.get(&row.name) {
@@ -135,11 +139,11 @@ impl LivePaths {
             chain.push(row);
         }
         for ancestor in chain.into_iter().rev() {
-            let Origin::Local(dir) = self.select(project, lock, deps, ancestor)? else { unreachable!() };
+            let Origin::Local(dir) = self.select(mf, ancestor)? else { unreachable!() };
             let doc = metadata(&dir.join("qq.toml"))?.unwrap_or_default();
-            self.check(lock, pins, ancestor, &child_deps(&doc)?)?;
+            self.check(&mf.lock_root, pins, ancestor, &child_deps(&doc)?)?;
         }
-        self.select(project, lock, deps, pin)
+        self.select(mf, pin)
     }
 
     pub(super) fn check(&mut self, lock: &Path, pins: &BTreeMap<String, Pin>, pin: &Pin, deps: &Dependencies) -> Result<(), String> {

@@ -30,31 +30,35 @@ pub(crate) fn reserve_temp(parent: &Path) -> Result<TempBin, String> {
     }
 }
 
-pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path) -> Result<TempBin, String> {
+pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path, link_args: &[String]) -> Result<TempBin, String> {
     let bin = reserve_temp(parent)?;
-    link_c(c_src, &bin.path, opt)?;
+    link_c(c_src, &bin.path, opt, link_args)?;
     Ok(bin)
 }
 
 pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), String> {
+    compile_c_to_bin_with_args(c_src, out_path, opt, &[])
+}
+
+pub(crate) fn compile_c_to_bin_with_args(c_src: &str, out_path: &Path, opt: &str, link_args: &[String]) -> Result<(), String> {
     let _ = out_path.to_str().ok_or_else(|| format!("non-UTF-8 output path: {}", out_path.display()))?;
     // Stage beside the requested output so a failed link preserves the previous build.
     let dir = out_path.parent().ok_or("missing output file name")?;
-    let bin = compile_temp(c_src, opt, dir)?;
+    let bin = compile_temp(c_src, opt, dir, link_args)?;
     crate::backend::publish_output(&bin.path, out_path)
         .map_err(|e| format!("move {}: {e}", out_path.display()))
 }
 
-fn link_c(c_src: &str, link_path: &Path, opt: &str) -> Result<(), String> {
+fn link_c(c_src: &str, link_path: &Path, opt: &str, link_args: &[String]) -> Result<(), String> {
     if let Some(stage_dir) = link_path.parent()
-        && let Some(res) = try_link_split(c_src, stage_dir, link_path, opt)
+        && let Some(res) = try_link_split(c_src, stage_dir, link_path, opt, link_args)
     {
         return res;
     }
-    link_c_single(c_src, link_path, opt)
+    link_c_single(c_src, link_path, opt, link_args)
 }
 
-fn link_c_single(c_src: &str, link_path: &Path, opt: &str) -> Result<(), String> {
+fn link_c_single(c_src: &str, link_path: &Path, opt: &str, link_args: &[String]) -> Result<(), String> {
     let opt_flag = format!("-O{opt}");
     let mut args = vec![
         "-std=c11", &opt_flag, "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unused-label",
@@ -64,6 +68,7 @@ fn link_c_single(c_src: &str, link_path: &Path, opt: &str) -> Result<(), String>
     #[cfg(target_os = "macos")] args.push("-Wl,-reproducible");
     let link_str = link_path.to_str().ok_or_else(|| format!("non-UTF-8 stage path: {}", link_path.display()))?;
     args.extend(["-x", "c", "-", "-o", link_str]);
+    args.extend(link_args.iter().map(String::as_str));
     #[cfg(target_os = "linux")] args.push("-lm");
     let (ok, _, stderr) = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes())?;
     if ok { Ok(()) } else { Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))) }
@@ -181,7 +186,7 @@ fn split_c_source(c_src: &str, opt: &str) -> Option<SplitUnits> {
     Some(SplitUnits { hdr, u0_pre, fns, tail, keep_inline })
 }
 
-fn try_link_split(c_src: &str, stage_dir: &Path, link_path: &Path, opt: &str) -> Option<Result<(), String>> {
+fn try_link_split(c_src: &str, stage_dir: &Path, link_path: &Path, opt: &str, link_args: &[String]) -> Option<Result<(), String>> {
     let split = split_c_source(c_src, opt)?;
     let stage_str = stage_dir.to_str()?;
     let link_str = link_path.to_str()?;
@@ -280,13 +285,14 @@ fn try_link_split(c_src: &str, stage_dir: &Path, link_path: &Path, opt: &str) ->
         return Some(Err(err));
     }
 
-    let mut link_args: Vec<&str> = Vec::with_capacity(n_units + 6);
-    #[cfg(target_os = "macos")] link_args.push("-Wl,-reproducible");
-    #[cfg(target_os = "linux")] link_args.push("-pthread");
-    for op in &o_paths { link_args.push(op); }
-    link_args.extend(["-o", link_str]);
-    #[cfg(target_os = "linux")] link_args.push("-lm");
-    let res = match crate::backend::run_cmd_with_stdin("clang", &link_args, &[]) {
+    let mut final_args: Vec<&str> = Vec::with_capacity(n_units + link_args.len() + 6);
+    #[cfg(target_os = "macos")] final_args.push("-Wl,-reproducible");
+    #[cfg(target_os = "linux")] final_args.push("-pthread");
+    for op in &o_paths { final_args.push(op); }
+    final_args.extend(["-o", link_str]);
+    final_args.extend(link_args.iter().map(String::as_str));
+    #[cfg(target_os = "linux")] final_args.push("-lm");
+    let res = match crate::backend::run_cmd_with_stdin("clang", &final_args, &[]) {
         Ok((true, _, _)) => Ok(()),
         Ok((false, _, stderr)) => Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))),
         Err(e) => Err(e),

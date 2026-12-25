@@ -5,7 +5,7 @@ const http = require('node:http');
 const path = require('node:path');
 const {chromium} = require(process.argv[3] || 'playwright');
 const root = path.resolve(process.argv[2]);
-const files = new Set(['index.html', 'blank.html', 'app.wasm', 'qq_web.js']);
+const files = new Set(['index.html', 'blank.html', 'observe.js', 'app.wasm', 'qq_web.js']);
 const runtime = fs.readFileSync(path.join(root, 'qq_web.js'), 'utf8');
 if (!runtime.includes("typeof e.getAttribute==='function'") || !runtime.includes('e.height=0'))
   throw Error('generated glRepaint is not safe for OffscreenCanvas');
@@ -13,6 +13,19 @@ const server = http.createServer((req, res) => {
   const name = new URL(req.url, 'http://localhost').pathname.slice(1) || 'index.html';
   if (!files.has(name)) return res.writeHead(404).end();
   res.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : name.endsWith('.js') ? 'text/javascript' : 'text/html');
+  if (name === 'observe.js') return res.end(`
+    import './qq_web.js';
+    self.onmessage = ({data:{canvas}}) => {
+      if (!canvas) return;
+      let hover, start;
+      canvas.addEventListener('pointermove', e => { hover = [e.offsetX, e.offsetY]; });
+      canvas.addEventListener('pointerdown', e => {
+        start = [e.offsetX, e.offsetY];
+        canvas.width = 120; canvas.height = 40;
+      });
+      canvas.addEventListener('pointerup', e => postMessage({points:[hover, start, [e.offsetX, e.offsetY]]}));
+    };
+  `);
   res.end(name === 'blank.html' ? '<!doctype html><body></body>' : fs.readFileSync(path.join(root, name)));
 });
 
@@ -140,17 +153,25 @@ try {
     check(error && !error.includes('timeout') && exits === 1, 'failed private worker must terminate once');
 
     const screen = document.createElement('canvas');
-    screen.width = 64; screen.height = 48; document.body.append(screen);
+    screen.width = 120; screen.height = 50; document.body.append(screen);
+    screen.style.cssText = 'position:fixed;left:0;top:0;width:100px;height:50px';
     const payload = new Uint8Array([99, 0, 127, 255, 1, 2, 3, 4, 42, 88]).subarray(1, 9);
-    const handoff = await api.boot_offscreen('./app.wasm', screen, {timeout:5000, data:payload, transfer:[payload.buffer]});
+    const handoff = await api.boot_offscreen('./app.wasm', screen, {workerUrl:'./observe.js', timeout:5000, data:payload, transfer:[payload.buffer]});
     equal(payload.byteLength, 0);
     const ready = await handoff.ready;
     equal(handoff.mode, 'worker'); equal(ready.webgl2, true);
-    const resized = new Promise(resolve => handoff.worker.addEventListener('message', event => {
-      if (event.data?.qqWorkerResized) resolve(event.data.qqWorkerResized);
+    const reply = key => new Promise(resolve => handoff.worker.addEventListener('message', event => {
+      if (event.data?.[key]) resolve(event.data[key]);
     }));
-    handoff.resize(80, 60);
-    equal(await resized, [80,60]);
+    const resized = reply('qqWorkerResized'), points = reply('points');
+    const fire = (type, clientX, clientY) => screen.dispatchEvent(new PointerEvent(type, {pointerId:7, clientX, clientY}));
+    // Rounding via a fraction or a stale backing size can move a hit one pixel left or up.
+    fire('pointermove', 25, 29);
+    handoff.resize(100, 60);
+    fire('pointerdown', 31, 25);
+    fire('pointerup', 25, 25);
+    equal(await resized, [100,60]);
+    equal(await points, [[30,29],[31,30],[30,20]]);
     handoff.stop(); handoff.worker.terminate();
     return {pointer:records[0].qqPointer, worker:ready.webgl2, fallback:fallback.mode};
   });

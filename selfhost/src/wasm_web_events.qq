@@ -1,12 +1,13 @@
 /// Use the same content pixels in the DOM and when forwarding to a worker.
 pkg push_coords(sb *Buf) uses alloc:
- sb.push("const qqPoint=(e,ev,s,canvas,doc)=>{\n")
+ sb.push("const qqPoint=(e,ev,s,canvas,doc,deferScale=false)=>{\n")
  sb.push(" if(!ev)return;\n")
  sb.push(" const z=canvas&&doc?.defaultView?.getComputedStyle?.(e);\n")
+ sb.push(" let w=0,h=0;\n")
  sb.push(" if(z){\n")
  sb.push("  const n=k=>parseFloat(z[k])||0,pl=n('paddingLeft'),pt=n('paddingTop'),bl=n('borderLeftWidth'),bt=n('borderTopWidth');\n")
  sb.push("  const dx=pl+bl+n('paddingRight')+n('borderRightWidth'),dy=pt+bt+n('paddingBottom')+n('borderBottomWidth');\n")
- sb.push("  const border=z.boxSizing==='border-box',w=n('width')-(border?dx:0),h=n('height')-(border?dy:0);\n")
+ sb.push("  const border=z.boxSizing==='border-box';w=n('width')-(border?dx:0);h=n('height')-(border?dy:0);\n")
  sb.push("  let x=ev.offsetX,y=ev.offsetY;\n")
  // Outside drags and shadow roots can retarget the event. Its offsets then belong to a different element.
  sb.push("  if(ev.target!==e||!Number.isFinite(x)||!Number.isFinite(y)){\n")
@@ -14,10 +15,12 @@ pkg push_coords(sb *Buf) uses alloc:
  sb.push("   x=(ev.clientX-r.left)*(r.width>0?(w+dx)/r.width:1)-bl;\n")
  sb.push("   y=(ev.clientY-r.top)*(r.height>0?(h+dy)/r.height:1)-bt;\n")
  sb.push("  }\n")
- sb.push("  s.x=(x-pl)*(w>0?e.width/w:1);s.y=(y-pt)*(h>0?e.height/h:1);\n")
+ sb.push("  s.x=x-pl;s.y=y-pt;\n")
  sb.push(" }else if(e.getBoundingClientRect&&ev.clientX!==undefined){\n")
- sb.push("  const r=e.getBoundingClientRect();s.x=(ev.clientX-r.left)*(canvas&&r.width>0?e.width/r.width:1);s.y=(ev.clientY-r.top)*(canvas&&r.height>0?e.height/r.height:1);\n")
+ sb.push("  const r=e.getBoundingClientRect();s.x=ev.clientX-r.left;s.y=ev.clientY-r.top;if(canvas){w=r.width;h=r.height;}\n")
  sb.push(" }else{s.x=+(ev.x??ev.offsetX??ev.clientX??s.x);s.y=+(ev.y??ev.offsetY??ev.clientY??s.y);}\n")
+ // The worker owns its current backing size. Send content coordinates and scale once on receipt.
+ sb.push(" if(deferScale){s.cw=w;s.ch=h;}else{if(w>0)s.x*=e.width/w;if(h>0)s.y*=e.height/h;}\n")
  sb.push("};\n")
 
 /// Managed surfaces are DOM containers with canvas coordinates.

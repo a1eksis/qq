@@ -310,8 +310,7 @@ safety_block_expr(sc *SCtx, id uint, st *State, dest byte) (bool, bool) uses all
  sm = sc.sm; ex = sm.ctx.exprs[id]; k = ex.kind
  if !(k in EK_IF, EK_MATCH, EK_TRUST): return (false, false)
  ety = sm.einfo[id].ty; prev = sc.arm_view_ty
- if dest != drop_live.DEST_RET && ety != NO && sm.is_slice_like(sm.unwrap_opts(ety)):
-  sc.arm_view_ty = ety
+ sc.arm_view_ty = if dest != drop_live.DEST_RET && ety != NO && sm.is_slice_like(sm.unwrap_opts(ety)): ety else: NO
  res = false
  if k == EK_IF: res = safety.safety_if(sc, ex.a, st, dest)
  elif k == EK_MATCH: res = safety.safety_match(sc, ex.a, ex.b, ex.c, st, dest)
@@ -325,13 +324,17 @@ safety_block_expr(sc *SCtx, id uint, st *State, dest byte) (bool, bool) uses all
 /// Evaluate a tail `SK_EXPR` inside a block, handling implicit `Buf`/`Vec` arm view coercion.
 safety_tail_expr(sc *SCtx, sa uint, st *State, dest byte) bool uses alloc mem io:
  vt = sc.arm_view_ty
- arm_view = vt != NO && !drop_live.dest_discards(dest) && dest != drop_live.DEST_RET && owner_view(sc.sm, sa, vt)
+ active_vt = vt != NO && !drop_live.dest_discards(dest) && dest != drop_live.DEST_RET
+ arm_view = active_vt && owner_view(sc.sm, sa, vt)
  if arm_view: check_temp_owner_view(sc, sa, vt)
- r = safety_expr.safety_expr(sc, sa, st, if arm_view: drop_live.DEST_READ else: dest)
+ borrowed = arm_view || (active_vt && is_borrowed_view(sc.sm, sa, vt))
+ sc.arm_view_ty = NO
+ r = safety_expr.safety_expr(sc, sa, st, if borrowed: drop_live.DEST_READ else: dest)
+ sc.arm_view_ty = vt
  if dest == drop_live.DEST_RET && !st.diverged && sc.cleanups.len > 0:
   ek = sc.sm.ctx.exprs[sa].kind
   if ek != EK_IF && ek != EK_MATCH && ek != EK_TRUST: safety_defer.set_ret_snap(sc, sa, st)
- r || (arm_view && owner_view_escapes(sc, sa, vt, st))
+ if active_vt: safety_projection.stored_escape(sc, sa, vt, r, st) else: r
 
 // --- Post-checking AST lowering for `Buf == str` and `Buf in [...]` ---
 

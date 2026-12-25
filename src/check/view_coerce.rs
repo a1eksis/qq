@@ -396,9 +396,11 @@ impl Checker<'_> {
     ) -> Option<bool> {
         let ety = self.expr_ty[id.0 as usize];
         let prev = sc.arm_view_ty;
-        if dest != Dest::Return && ety != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(ety)) {
-            sc.arm_view_ty = ety;
-        }
+        sc.arm_view_ty = if dest != Dest::Return && ety != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(ety)) {
+            ety
+        } else {
+            NO_TY
+        };
         let res = match arena.get_expr(id).0 {
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => Some(self.safety_if(
                 arena, &super::stmt::IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest,
@@ -422,17 +424,21 @@ impl Checker<'_> {
         &mut self, arena: &Arena, e: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest,
     ) -> bool {
         let vt = sc.arm_view_ty;
-        let arm_view = vt != NO_TY && !dest.discards() && dest != Dest::Return && self.owner_view(e, vt);
+        let active_vt = vt != NO_TY && !dest.discards() && dest != Dest::Return;
+        let arm_view = active_vt && self.owner_view(e, vt);
         if arm_view {
             self.check_temp_owner_view(arena, e, vt, sum, sc);
         }
-        let r = self.safety_expr(arena, e, sum, sc, st, if arm_view { Dest::Read } else { dest });
+        let borrowed = arm_view || (active_vt && self.is_borrowed_view(e, vt));
+        sc.arm_view_ty = NO_TY;
+        let r = self.safety_expr(arena, e, sum, sc, st, if borrowed { Dest::Read } else { dest });
+        sc.arm_view_ty = vt;
         if dest == Dest::Return && !st.diverged
             && !matches!(arena.get_expr(e).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. })
         {
             sc.ret_snap = self.capture_ret_snap(arena, e, sum, sc, st);
         }
-        r || (arm_view && self.owner_view_escapes(arena, e, vt, sum, sc, st))
+        if active_vt { self.stored_escape(arena, e, vt, r, sum, sc, st) } else { r }
     }
 
     /// Snapshot arm tail owners (including coerced `Buf`/`Vec` arm views) before leaving block scope.

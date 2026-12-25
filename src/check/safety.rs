@@ -352,7 +352,7 @@ impl Checker<'_> {
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         sc.index_roots.truncate(mark);
 
-        if op == AssignOp::Set { val_esc = self.stored_escape(arena, value, tt, val_esc, sum, sc, st); }
+        if matches!(op, AssignOp::Set | AssignOp::QQ) { val_esc = self.stored_escape(arena, value, tt, val_esc, sum, sc, st); }
         if op == AssignOp::Set && let Expr::Ident(n) = te && self.is_local_expr(target) {
             self.check_chan_send(tt, span, sc);
             let vid = match sc.lookup(n) {

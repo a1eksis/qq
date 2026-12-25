@@ -77,6 +77,52 @@ impl Checker<'_> {
         escapes && (inner != self.expr_ty[id.0 as usize] || self.array_contents_escape(id, sc, st))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn safety_coalesce(&mut self, arena: &Arena, id: ExprId, lhs: ExprId, rhs: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
+        let ety = self.expr_ty[id.0 as usize];
+        let nd = dest.nested();
+        let ld = if self.is_borrowed_view(lhs, ety) { Dest::Read } else { nd };
+        let rd = if self.is_borrowed_view(rhs, ety) { Dest::Read } else { nd };
+        let le = self.safety_expr(arena, lhs, sum, sc, st, ld);
+        let le = self.stored_escape(arena, lhs, ety, le, sum, sc, st);
+        let skipped = (rd.takes() || super::super::fstr::may_exit(arena, rhs)).then(|| st.clone());
+        let re = self.safety_expr(arena, rhs, sum, sc, st, rd);
+        let re = self.stored_escape(arena, rhs, ety, re, sum, sc, st);
+        if let Some(prev) = skipped {
+            if st.diverged { *st = prev; } else { st.union_from(&prev); }
+        }
+        le || re
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn safety_catch(&mut self, arena: &Arena, id: ExprId, inner: ExprId, arms: &[CatchArm], propagate: bool, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
+        let ety = self.expr_ty[id.0 as usize];
+        let ret_pos = dest == Dest::Return;
+        let prev = std::mem::replace(&mut sc.arm_view_ty, NO_TY);
+        let id_dest = if self.is_borrowed_view(inner, ety) { Dest::Read } else { dest.nested() };
+        let ie = self.safety_expr(arena, inner, sum, sc, st, id_dest);
+        let ie = self.stored_escape(arena, inner, ety, ie, sum, sc, st);
+        if propagate && self.catch_has_unhandled(inner, arms) { self.check_exit(arena, sum, sc, st); }
+        let base_st = st.clone();
+        let mut ae = false;
+        if !ret_pos && ety != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(ety)) { sc.arm_view_ty = ety; }
+        for (ai, a) in arms.iter().enumerate() {
+            let mut as_ = base_st.clone();
+            if let Some(b) = &a.bind {
+                sc.scopes.push(FxMap::default()); let vid = sc.def_var((id.0 | 0x4000_0000, ai as u32), b);
+                sc.set_var_ty(vid, self.types.str_); as_.bind(vid, false, false, Default::default());
+            }
+            ae |= self.safety_block(arena, &a.body, sum, sc, &mut as_, dest);
+            if a.bind.is_some() { sc.scopes.pop(); }
+            if !as_.diverged { st.union_from(&as_); }
+        }
+        sc.arm_view_ty = prev;
+        if ret_pos && !st.diverged && sc.esc_ret && ie {
+            self.emit_e122(sc, span, "cannot return a reference or view of local or temporary storage (dangling pointer)".into());
+        }
+        ie || ae
+    }
+
     // A named array also reports the address of its own slot. Only the elements travel with a copy.
     pub(in super::super) fn array_contents_escape(&self, id: ExprId, sc: &SCtx, st: &State) -> bool {
         if !self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { return true; }

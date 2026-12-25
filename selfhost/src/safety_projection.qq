@@ -350,6 +350,16 @@ stored_escape(sc *SCtx,id,dst uint,esc bool,st *State) bool uses alloc:
   return esc || sm.ctx.exprs[id].kind==EK_ARRAY || temp_array_slice(sm,id) || view_coerce.owner_view_escapes(sc,id,dst,st)
  esc && (inner!=sm.einfo[id].ty || array_contents_escape(sm,st,id))
 
+safety_coalesce(sc *SCtx, id, ea, eb uint, st *State, dest byte) bool uses alloc mem io:
+ sm = sc.sm; ety = sm.einfo[id].ty; nd = drop_live.dest_nested(dest)
+ ld = if view_coerce.is_borrowed_view(sm, ea, ety): drop_live.DEST_READ else: nd
+ rd = if view_coerce.is_borrowed_view(sm, eb, ety): drop_live.DEST_READ else: nd
+ le = safety_expr.safety_expr(sc, ea, st, ld)
+ le = stored_escape(sc, ea, ety, le, st)
+ re = safety_expr.lazy_expr(sc, eb, st, rd)
+ re = stored_escape(sc, eb, ety, re, st)
+ le || re
+
 // A named array also reports the address of its own slot. Only the elements travel with a copy.
 array_contents_escape(sm *Sema,st *State,id uint) bool uses alloc:
  e=&sm.einfo[id]

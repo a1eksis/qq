@@ -181,7 +181,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   drop_live.end_late(sc, id, pm, cm, st)
   if (ret_pos && sc.esc_ret && !safety_projection.returns_array(sc,id)) || sm.is_slice_like(sm.einfo[id].ty): esc = true
  elif k == EK_COALESCE:
-  nd = drop_live.dest_nested(dest); le = safety_expr(sc, ea, st, nd); re = lazy_expr(sc, eb, st, nd); esc = le || re
+  esc = safety_projection.safety_coalesce(sc, id, ea, eb, st, dest)
  elif k == EK_FSTR:
   for i..ec:
    pe = ctx.ids[ea + i]
@@ -197,8 +197,12 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   _=safety_expr(sc, ea, st, drop_projection.receiver_dest(sc, ea))
   view_coerce.lazy_in_items(sc, ea, eb, ec, st)
  elif k == EK_CATCH:
-  ie = safety_expr(sc, ea, st, drop_live.dest_nested(dest))
+  ety = sm.einfo[id].ty; prev_av = sc.arm_view_ty; sc.arm_view_ty = NO
+  id_d = if view_coerce.is_borrowed_view(sm, ea, ety): drop_live.DEST_READ else: drop_live.dest_nested(dest)
+  ie = safety_expr(sc, ea, st, id_d)
+  ie = safety_projection.stored_escape(sc, ea, ety, ie, st)
   bst = safety_defer.state_take_clone(sc, st); ae = false
+  if !ret_pos && ety != NO && sm.is_slice_like(sm.unwrap_opts(ety)): sc.arm_view_ty = ety
   for i..ec:
    ai = eb + i; ca = &ctx.carms[ai]
    cs_ = ca.b_s; cn_ = ca.b_n; ast_ = safety_defer.state_take_clone(sc, &bst)
@@ -206,6 +210,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    if safety.safety_block(sc, cs_, cn_, &ast_, dest): ae = true
    if !ast_.diverged: _=state_union_chg(st, &ast_)
    safety_defer.state_put(sc, ast_)
+  sc.arm_view_ty = prev_av
   if sm.einfo[id].r3 != 0: drop_live.on_try_exit(sc, &bst)
   safety_defer.state_put(sc, bst)
   if ret_pos && ie: safety_projection.check_return(sc,st,id,true)

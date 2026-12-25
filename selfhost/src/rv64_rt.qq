@@ -39,7 +39,7 @@ emit_linux_runtime(a *Asm, glob_sz, argc_off, hs_off, used uint, need_fs_at, nee
  need_alloc = need_heap || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC) || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
  need_free = need_heap || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
  need_fmt = has_rt(used, RT_REALPATH) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
- fmt_pos = if need_fmt: _emit_fmt_u64(a) else: NO
+ fmt_pos = rv64_bt.emit_fmt_u64(a, need_fmt || a.bt.bounds)
  if need_hs: rpos[RT_HASH_SEED] = rv64_linux_sync.emit_hash_seed_linux(a, hs_off)
  oom_pos = if has_trap || need_alloc || need_hs: _emit_traps(a, ro, need_alloc) else: NO
  mm_pos = if need_mm: rv64_sha2.emit_memmove(a) else: NO
@@ -134,13 +134,6 @@ emit_raw_entry(a *Asm, entry, sret_sz uint) uint uses alloc:
  emit_call_fix(a, FX_FN, entry, false)
  a.mv(SP, FP); a.ld(RA, SP, 8); a.ld(FP, SP, 0); a.addi(SP, SP, 16); a.ret(); init_fix
 
-/// Leaf: format unsigned `A0` backwards ending at `A1`. Returns `(A0=start, A1=len)`.
-_emit_fmt_u64(a *Asm) uint:
- p = a.pos(); a.mv(T0, A1); a.li(T1, 10); lp = a.pos()
- a.divu(T2, A0, T1); a.remu(T3, A0, T1); a.addi(T3, T3, ('0' as uint) as int)
- a.addi(T0, T0, -1); a.sb(T3, T0, 0); a.mv(A0, T2); a.b_pos(BR_NE, A0, ZERO, lp)
- a.sub(A1, A1, T0); a.mv(A0, T0); a.ret(); p
-
 // Only used codes need messages. Keep the error path off the user stack.
 _trap_stub(a *Asm, ro *Buf, handler, code uint) uint:
  p = a.pos(); off = ro.len
@@ -163,7 +156,7 @@ _emit_traps(a *Asm, ro *Buf, allocates bool) uint:
  n = a.fixups.len
  for i..n:
   fx = a.fixups[i]
-  if fx.kind != FX_TRAP: continue
+  if fx.kind != FX_TRAP || fx.b != 0: continue
   if target[fx.a] == 0: target[fx.a] = _trap_stub(a, ro, handler, fx.a)
   a.fixups[i].b = target[fx.a]
  target[_TRAP_OOM]
@@ -469,12 +462,13 @@ _patch_fixups(g *RGen, rt_pos const []uint, text_va, ro_va, glob_va uint, is_raw
   elif fx.kind == FX_RO: a.patch_auipc_addi(fx.idx, fx.b, pc, ro_va + fx.a)
   elif fx.kind == FX_GLOB: a.patch_auipc_addi(fx.idx, fx.b, pc, glob_va + fx.a)
   elif fx.kind == FX_FNADDR: a.patch_auipc_addi(fx.idx, fx.b, pc, text_va + g.fn_pos[fx.a] * 4)
-  else { *err = if is_raw: "riscv64-raw unknown fixup kind" else: "riscv64-linux unknown fixup kind"; return false }
+  elif fx.kind != rv64_bt.SITE { *err = if is_raw: "riscv64-raw unknown fixup kind" else: "riscv64-linux unknown fixup kind"; return false }
  if a.overflow { *err = if is_raw: "riscv64-raw branch/fixup range overflow" else: "riscv64-linux branch/fixup range overflow"; return false }
  true
 
 /// Patches all RV64 fixups and emits a static zero-libc `EM_RISCV` (243) ELF64 executable.
 link_elf64(g *RGen, rt *RtOut, entry_off uint, err *str, syms ?const *Vec<elf64.Sym> = none) Buf uses alloc mem:
+ if g.a.bt.has_trap: rv64_bt.emit_runtime(g)
  code_len = g.a.words.len * 4
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, code_len, g.ro.len, 0)
  if !_patch_fixups(g, rt.rt_pos.as_slice(), lay.text_va, lay.ro_va, lay.bss_va, false, err): return str.buf_new()

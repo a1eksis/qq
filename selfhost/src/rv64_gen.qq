@@ -32,7 +32,9 @@ emit_epilog(g *RGen) uses alloc:
 // --- Public entrypoints ---
 emit_linux_elf_ex(sm *Sema, entry uint, release, is_test, unchecked, debug bool) RvOut uses alloc mem:
  g = init_gen(sm, true, release, false, unchecked)
+ g.a.bt.active = debug
  _emit_reach_fns(&g, entry, is_test, debug)
+ g.a.bt.active = false
  if g.err.len > 0 { em = g.err; return err_out(em) }
  launches = _launches(g.rt_used)
  args = is_test || launches || has_rt(g.rt_used, RT_ARG) || has_rt(g.rt_used, RT_ARGS_LEN) || has_rt(g.rt_used, RT_GETENV)
@@ -79,13 +81,19 @@ _emit_reach_fns(g *RGen, entry uint, is_test bool, debug bool = false):
  raw_hdr = g.a.pos(); raw_fx = g.a.fixups.len
  for fid..g.sm.fns.len:
   fp_cur = g.a.pos(); fxs = g.a.fixups.len; g.fn_pos[fid] = fp_cur; g.fn_fxs[fid] = fxs
-  if r.fn_live[fid] { _emit_fn(g, fid); rv_peep.opt_fn(&g.a, fp_cur, fxs) }
+  if r.fn_live[fid]:
+   if debug:
+    f = g.sm.fns[fid]
+    g.a.bt.fid = fid; g.a.bt.here = SourceLoc{f.file, f.line, f.col}
+   _emit_fn(g, fid)
+   if !debug: rv_peep.opt_fn(&g.a, fp_cur, fxs)
   ep_cur = g.a.pos(); fxe = g.a.fixups.len; g.fn_end[fid] = ep_cur; g.fn_fxe[fid] = fxe
   if g.err.len > 0: return
  init_s = g.a.pos(); init_fxs = g.a.fixups.len
  if need_init:
+  if debug { g.a.bt.fid = NO; g.a.bt.here = SourceLoc{} }
   _emit_init(g, r.glob_live.as_slice())
-  rv_peep.opt_fn(&g.a, init_s, init_fxs)
+  if !debug: rv_peep.opt_fn(&g.a, init_s, init_fxs)
  init_e = g.a.pos(); init_fxe = g.a.fixups.len
  g.init_pos = if debug: init_s else: rv_peep.icf_compact(&g.a, &g.fn_pos, &g.fn_end, &g.fn_fxs, &g.fn_fxe, g.sm.fns.len, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe)
  if !need_init: g.init_pos = NO
@@ -153,7 +161,7 @@ _emit_fn(g *RGen, fid uint):
  nslots = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n
  any_agg = false
  for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): any_agg = true }
- base = (2 + g.n_saved) * 8; try_fl = g.is_leaf && g.n_saved == 0 && g.tmax == base && nslots <= 8 && !any_agg && (!hs || g.sret_reg != 0) && tco_k != 2
+ base = (2 + g.n_saved) * 8; try_fl = !g.a.bt.active && g.is_leaf && g.n_saved == 0 && g.tmax == base && nslots <= 8 && !any_agg && (!hs || g.sret_reg != 0) && tco_k != 2
  fn_s = g.a.pos(); fx_s = g.a.fixups.len; t0 = g.tcur; m0 = g.tmax; p0 = g.tpin
  _emit_fn_once(g, fid, f, hs, any_agg, try_fl, tco_k)
  if try_fl && g.used_fp:

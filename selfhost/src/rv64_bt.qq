@@ -1,0 +1,204 @@
+/// Source-aware checks and bounded frame-pointer walks for Linux RV64 debug builds.
+import rv_common.*; import rv64_asm: lwu
+import ast: NO, SourceLoc
+import a64_asm: put32
+import rv64_rt: syscall, emit_exit
+import linux_abi: SYS_WRITE
+import diff_trace; import c_hdr; import elf64
+
+SITE = 8
+INDEX = 1
+LO = 2
+HI = 3
+struct Site: fid, file, line, code, detail uint
+
+pkg struct Debug:
+ active, has_trap, bounds bool
+ here SourceLoc
+ fid, fmt uint
+ sites Vec<Site>
+
+pkg enter(g *RGen, eid uint) SourceLoc:
+ prev = g.a.bt.here
+ if g.a.bt.active:
+  ex = g.sm.ctx.exprs[eid]
+  g.a.bt.here = SourceLoc{ex.file, ex.line, ex.col}
+ prev
+
+/// Emit the scratch-buffer integer formatter only when debug bounds need it.
+pkg emit_fmt_u64(a *Asm, needed bool) uint uses alloc:
+ if !needed: return NO
+ p = a.pos(); a.mv(T0, A1); a.li(T1, 10); lp = a.pos()
+ a.divu(T2, A0, T1); a.remu(T3, A0, T1); a.addi(T3, T3, ('0' as uint) as int)
+ a.addi(T0, T0, -1); a.sb(T3, T0, 0); a.mv(A0, T2); a.b_pos(BR_NE, A0, ZERO, lp)
+ a.sub(A1, A1, T0); a.mv(A0, T0); a.ret(); a.bt.fmt = p; p
+
+// Use the actual call instruction, not its return PC. The next instruction
+// can itself be a trap. Fixups follow late stack probes and compaction.
+pkg note(a *Asm, code uint = 0, detail uint = 0) uses alloc:
+ loc = a.bt.here
+ a.add_fix(SITE, a.words.len - 1, a.bt.sites.len, 0, false)
+ a.bt.sites.push(Site{a.bt.fid, loc.file, loc.line, code, detail})
+
+pkg note_ind(a *Asm) uses alloc: if a.bt.active: note(a)
+
+pkg trap(a *Asm, code uint, detail uint = 0) uses alloc:
+ // Capture this PC in RA before the ordinary two-word tail transfer via T6.
+ a.emit(enc_u(0x17, RA, 0))
+ note(a, code, detail)
+ p = a.reserve_pair()
+ a.add_fix(FX_TRAP, p, code, NO, true)
+ a.bt.has_trap = true
+
+pkg branch(g *RGen, f3, rs1, rs2, code uint) bool uses alloc:
+ if !g.a.bt.active:
+  // A backward branch reaches 1024 words. Only share within this function.
+  i = g.a.fixups.len
+  while i > g.fn_fx_start:
+   i--; f = g.a.fixups[i]
+   if g.a.words.len - f.idx > 1024: break
+   if f.kind == FX_TRAP && f.a == code { g.a.b_pos(f3, rs1, rs2, f.idx); return true }
+  return false
+ skip = g.a.b_fwd(f3 ^ 1, rs1, rs2)
+ detail = 0
+ if code == 5:
+  g.a.bt.bounds = true
+  if f3 == BR_GEU:
+   detail = INDEX
+   g.a.mv(A3, rs1); g.a.mv(A4, rs2)
+  else:
+   detail = if rs1 == A0: LO else: HI
+   g.a.mv(A3, rs2); g.a.mv(A4, rs1)
+ trap(&g.a, code, detail)
+ g.has_trap = true
+ g.a.patch_j_here(skip)
+ true
+
+// Each string has an aligned u32 byte count. Never retain source paths.
+_align(ro *Buf) uses alloc:
+ while (ro.len & 3) != 0: ro.push_byte(0)
+
+_text(ro, b *Buf) uint uses alloc:
+ _align(ro)
+ off = ro.len; put32(ro, b.len); ro.push(b.as_str()); off
+
+_header(s Site, ro, b *Buf) uint uses alloc:
+ b.clear()
+ b.push(f"qq trap 0x{s.code:02x} ({diff_trace.trap_name(s.code)})\n")
+ if s.detail == INDEX: b.push("  index ")
+ elif s.detail == LO: b.push("  lo ")
+ elif s.detail == HI: b.push("  hi ")
+ _text(ro, b)
+
+_frame(g *RGen, s Site, b *Buf) uint uses alloc:
+ b.clear(); b.push("  in ")
+ if s.fid == NO: b.push("<init>")
+ else: diff_trace.push_fn_name(g.sm, s.fid, b)
+ b.push(" (")
+ if s.file < g.sm.ctx.files.len:
+  if s.file < g.sm.ctx.mods.len && g.sm.ctx.mods[s.file].is_std: b.push("std/")
+  b.push(c_hdr.path_base(g.sm.ctx.files[s.file].path))
+ else: b.push("<unknown>")
+ b.push_byte(':'); b.push_u64(s.line); b.push(")\n")
+ _text(&g.ro, b)
+
+// Consume the whole slice, retry EINTR, and stop on zero or other errors.
+_writer(a *Asm) uint uses alloc:
+ p = a.pos()
+ a.li(A0, 2); syscall(a, SYS_WRITE)
+ a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, p)
+ done = a.b_fwd(BR_GE, ZERO, A0)
+ a.add(A1, A1, A0); a.sub(A2, A2, A0); a.b_pos(BR_NE, A2, ZERO, p)
+ a.patch_j_here(done); a.ret(); p
+
+// Binary search the relocated PC in A0. Return the record address or zero.
+_lookup(a *Asm, n uint) uint uses alloc:
+ p = a.pos(); a.li(T0, 0); a.li(T1, n)
+ lp = a.pos(); stop = a.b_fwd(BR_GEU, T0, T1)
+ a.add(T2, T0, T1); a.srli(T2, T2, 1)
+ a.slli(T3, T2, 4); a.add(T3, S3, T3); lwu(a, T4, T3, 0)
+ less = a.b_fwd(BR_LTU, A0, T4)
+ equal = a.b_fwd(BR_EQ, A0, T4)
+ a.addi(T0, T2, 1); a.j_pos(lp)
+ a.patch_j_here(less); a.mv(T1, T2); a.j_pos(lp)
+ a.patch_j_here(equal); a.mv(A0, T3); a.ret()
+ a.patch_j_here(stop); a.li(A0, 0); a.ret(); p
+
+_write(a *Asm, field, wr uint) uses alloc:
+ lwu(a, T0, S4, field as int)
+ a.add(A1, S2, T0); lwu(a, A2, A1, 0); a.addi(A1, A1, 4)
+ a.call_pos(wr)
+
+_literal(a *Asm, ro *Buf, text str, wr uint) uses alloc:
+ emit_ro_addr(a, A1, ro.len); ro.push(text)
+ a.li(A2, text.len); a.call_pos(wr)
+
+_number(a *Asm, reg, wr uint) uses alloc:
+ a.mv(A0, reg); a.addi(A1, SP, 32); a.call_pos(a.bt.fmt)
+ a.mv(A2, A1); a.mv(A1, A0); a.call_pos(wr)
+
+_bounds(a *Asm, ro *Buf, wr uint) uses alloc:
+ lwu(a, T0, S4, 12); skip = a.b_fwd(BR_EQ, T0, ZERO)
+ _number(a, S6, wr)
+ lwu(a, T0, S4, 12); a.li(T1, INDEX)
+ slice = a.b_fwd(BR_NE, T0, T1)
+ _literal(a, ro, " >= len ", wr); done = a.j_fwd()
+ a.patch_j_here(slice); a.li(T1, LO)
+ hi = a.b_fwd(BR_NE, T0, T1)
+ _literal(a, ro, " > hi ", wr); end = a.j_fwd()
+ a.patch_j_here(hi); _literal(a, ro, " > len ", wr)
+ a.patch_j_here(done); a.patch_j_here(end)
+ _number(a, S7, wr); _literal(a, ro, "\n", wr)
+ a.patch_j_here(skip)
+
+_handler(a *Asm, ro *Buf, table, wr, lookup uint) uint uses alloc:
+ // This path never returns. S1 walks saved frames, S2 and S3 hold the
+ // read-only segment and table, S4 the current record, S5 the text base.
+ p = a.pos(); a.addi(SP, SP, -32); a.mv(S1, FP)
+ if a.bt.bounds { a.mv(S6, A3); a.mv(S7, A4) }
+ emit_ro_addr(a, S2, 0); emit_ro_addr(a, S3, table)
+ a.li(S5, elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, 0, 0, 0).text_va)
+ a.sub(A0, RA, S5); a.call_pos(lookup)
+ found = a.b_fwd(BR_NE, A0, ZERO)
+ a.li(A0, 1); emit_exit(a)
+ a.patch_j_here(found); a.mv(S4, A0)
+ _write(a, 4, wr)
+ if a.bt.bounds: _bounds(a, ro, wr)
+ a.li(S8, 64)
+ frame = a.pos(); _write(a, 8, wr)
+ no_fp = a.b_fwd(BR_EQ, S1, ZERO)
+ a.ld(T0, S1, -16); root = a.b_fwd(BR_EQ, T0, ZERO)
+ a.addi(S8, S8, -1); limit = a.b_fwd(BR_EQ, S8, ZERO)
+ bad = a.b_fwd(BR_GEU, S1, T0)
+ a.andi(T1, T0, 15); unaligned = a.b_fwd(BR_NE, T1, ZERO)
+ a.ld(A0, S1, -8); a.mv(S1, T0)
+ a.sub(A0, A0, S5); a.addi(A0, A0, -4)
+ a.call_pos(lookup); a.mv(S4, A0); a.b_pos(BR_NE, S4, ZERO, frame)
+ a.patch_j_here(limit); a.patch_j_here(bad); a.patch_j_here(unaligned)
+ _literal(a, ro, "  ... (stack truncated)\n", wr)
+ a.patch_j_here(no_fp); a.patch_j_here(root)
+ a.li(A0, 1); emit_exit(a); p
+
+pkg emit_runtime(g *RGen) uses alloc:
+ use b = str.buf_new()
+ use records = str.buf_with_cap(g.a.bt.sites.len * 16)
+ headers uint[256]
+ // Source fixups stay in emission order. Each record is four little-endian
+ // words: byte PC, trap text, frame text and optional bounds detail.
+ for i..g.a.fixups.len:
+  fx = g.a.fixups[i]
+  if fx.kind != SITE: continue
+  s = g.a.bt.sites[fx.a]
+  key = s.code * 4 + s.detail
+  if s.code != 0 && headers[key] == 0: headers[key] = 1 + _header(s, &g.ro, &b)
+  put32(&records, fx.idx * 4)
+  put32(&records, if s.code != 0: headers[key] - 1 else: 0)
+  put32(&records, _frame(g, s, &b)); put32(&records, s.detail)
+ _align(&g.ro); table = g.ro.len; g.ro.push(records.as_str())
+ // Every branch in these fixed-size routines is within B-type range.
+ old = g.a.short_br; g.a.short_br = true
+ wr = _writer(&g.a); lookup = _lookup(&g.a, records.len / 16)
+ handler = _handler(&g.a, &g.ro, table, wr, lookup)
+ g.a.short_br = old
+ for i..g.a.fixups.len:
+  if g.a.fixups[i].kind == FX_TRAP && g.a.fixups[i].b == NO: g.a.fixups[i].b = handler

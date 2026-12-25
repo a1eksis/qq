@@ -30,6 +30,7 @@ struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
 struct Asm:
  words Vec<word>; fixups Vec<Fixup>
  rv64, overflow, short_br bool
+ bt rv64_bt.Debug
  loop_depth word
  a0_off, a0_sz uint
 
@@ -189,7 +190,10 @@ Asm.ebreak() uses alloc: emit(EBREAK_W as uint)
 emit_ro_addr(a *Asm, rd, off uint) uses alloc { p = a.reserve_pair(); a.add_fix(FX_RO, p, off, rd, false) }
 emit_glob_addr(a *Asm, rd, off uint) uses alloc { p = a.reserve_pair(); a.add_fix(FX_GLOB, p, off, rd, false) }
 emit_fn_addr(a *Asm, rd, fid uint) uses alloc { p = a.reserve_pair(); a.add_fix(FX_FNADDR, p, fid, rd, false) }
-emit_call_fix(a *Asm, kind, id uint, tail bool) uses alloc { p = if a.rv64: a.reserve_pair() else: a.reserve(); a.add_fix(kind, p, id, 0, tail) }
+emit_call_fix(a *Asm, kind, id uint, tail bool) uses alloc:
+ if a.bt.active && kind == FX_TRAP { rv64_bt.trap(a, id); return }
+ p = if a.rv64: a.reserve_pair() else: a.reserve(); a.add_fix(kind, p, id, 0, tail)
+ if a.bt.active && kind == FX_FN && !tail: rv64_bt.note(a)
 st_fat_pair(a *Asm, base, r0, r1 uint) uses alloc { if a.rv64 { a.sd(r0, base, 0); a.sd(r1, base, 8) } else { a.sw(r0, base, 0); a.sw(ZERO, base, 4); a.sw(r1, base, 8); a.sw(ZERO, base, 12) } }
 ld_fat_pair(a *Asm, r0, r1, base uint) uses alloc { if r0 == base { if a.rv64 { a.ld(r1, base, 8); a.ld(r0, base, 0) } else { a.lw(r1, base, 8); a.lw(r0, base, 0) } } elif a.rv64 { a.ld(r0, base, 0); a.ld(r1, base, 8) } else { a.lw(r0, base, 0); a.lw(r1, base, 8) } }
 
@@ -310,13 +314,7 @@ call_trap(g *RGen, code uint) uses alloc:
  g.has_trap = true; emit_call_fix(&g.a, FX_TRAP, code, true)
 
 trap_if(g *RGen, f3, rs1, rs2, code uint) uses alloc:
- // A backward branch reaches 1024 words. Only share within this function.
- if g.a.rv64 && !g.is_raw:
-  i = g.a.fixups.len
-  while i > g.fn_fx_start:
-   i--; f = g.a.fixups[i]
-   if g.a.words.len - f.idx > 1024: break
-   if f.kind == FX_TRAP && f.a == code { g.a.b_pos(f3, rs1, rs2, f.idx); return }
+ if g.a.rv64 && !g.is_raw && rv64_bt.branch(g, f3, rs1, rs2, code): return
  g.a.bcc(f3 ^ 1, rs1, rs2, if g.a.rv64 && g.is_raw: 2 else: 3)
  call_trap(g, code)
 
@@ -432,7 +430,7 @@ dispatch_slots(g *RGen, slots const []uint, is_ind bool, fn_slot, fx_kind, fx_id
  n = slots.len; ws = if g.a.rv64: 8 else: 4; extra = 0
  if n > 8 { extra = pool.align_u((n - 8) * ws, 16); rv64_gen.reserve_stack(&g.a, extra, g.a.rv64 && !g.is_raw); for k in 8..n { ld_slot(g, T0, slots[k]); g.a.store_sz(T0, SP, ((k - 8) * ws) as int, ws) } }
  for k..(if n < 8: n else: 8): ld_slot(g, A0 + k, slots[k])
- if is_ind { ld_w_fp(g, T0, fn_slot); g.a.jalr(RA, T0, 0) } elif fx_kind == FX_RT: call_rt(g, fx_id) else: call_fn(g, fx_id)
+ if is_ind { ld_w_fp(g, T0, fn_slot); g.a.jalr(RA, T0, 0); rv64_bt.note_ind(&g.a) } elif fx_kind == FX_RT: call_rt(g, fx_id) else: call_fn(g, fx_id)
  if extra > 0: g.a.add_imm(SP, SP, extra as int)
 
 call_close_slot(g *RGen, lo, cfid uint, is_ptr bool) uses alloc:

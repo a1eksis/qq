@@ -90,10 +90,20 @@ pkg is_local_slice(sm *Sema, base uint) bool:
 // Finish a checked local slice address in T0 without touching A0.
 pkg local_slice_addr(g *RGen, eid, ir, esz uint) uses alloc:
  so = g.loc_off[g.sm.einfo[g.sm.ctx.exprs[eid].a].r1]
- if !g.unchecked && !is_elid(g, eid) { ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, ir, T1, 5) }
+ if !g.unchecked && !is_elid(g, eid):
+  saved = rv64_bt.enter(g, eid)
+  ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, ir, T1, 5)
+  g.a.bt.here = saved
  ld_w_fp(g, T1, so); g.a.mv(T0, ir); emit_scale_add(&g.a, T0, T1, esz)
 
 emit_idx_base(g *RGen, eid uint) (uint, int) uses alloc mem:
+ if !g.a.bt.active: return _emit_idx_base(g, eid)
+ saved = rv64_bt.enter(g, eid)
+ br, off = _emit_idx_base(g, eid)
+ g.a.bt.here = saved
+ (br, off)
+
+_emit_idx_base(g *RGen, eid uint) (uint, int) uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO; esz = sm.ty_size(ei.ty)
  chk = !g.unchecked && (is_vb || bk_util.is_seq_kind(bty.kind)) && !is_elid(g, eid) && !(bty.kind == K_ARRAY && bk_util.idx_const_ok(sm, ex.b, bty.b))

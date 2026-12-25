@@ -32,6 +32,56 @@ pkg raw_end(s str,i uint) uint:
  if i==n: return n
  _raw_quoted(s,start)
 
+_script_seq(s str,i uint,closing bool) bool:
+ n=s.len; size=if closing: 8 else: 7
+ (i+size<n&&str.eq_ignore_ascii(s[i..i+size],if closing: "</script" else: "<script")&&
+  (s[i+size] in '>','/'||_space(s[i+size])))
+
+_next_marker(s str,i uint,c byte) uint:
+ if off=str.index_of_byte(s[i..],c): i+off else: s.len
+
+_script_close(s str,i uint) (uint,uint):
+ n=s.len; j=i+8
+ if s[j]!='>': j=raw_end(s,j+1)
+ (i,if j<n:j+1 else:n)
+
+pkg script_end(s str,start uint) ?(uint,uint):
+ n=s.len; i=start; escaped=false; double=false; lt=n; dash=n; have_lt=false; have_dash=false
+ while i<n:
+  if double:
+   if !have_lt { lt=_next_marker(s,i,'<'); have_lt=true }
+   if !have_dash { dash=_next_marker(s,i,'-'); have_dash=true }
+   if lt==n&&dash==n: return none
+   if lt<dash:
+    i=lt
+    if _script_seq(s,i,true) { double=false;escaped=true;i+=9;have_lt=false;continue }
+    i++;have_lt=false
+   else:
+    i=dash
+    if i+3<=n&&s[i..i+3]=="-->" { double=false;escaped=false;i+=3;have_dash=false }
+    else: { i++; have_dash=false }
+  elif escaped:
+   if !have_lt { lt=_next_marker(s,i,'<'); have_lt=true }
+   if !have_dash { dash=_next_marker(s,i,'-'); have_dash=true }
+   if lt==n&&dash==n: return none
+   if lt<dash:
+    i=lt
+    if _script_seq(s,i,false) { double=true;i+=8;have_lt=false;continue }
+    if _script_seq(s,i,true): return _script_close(s,i)
+    i++;have_lt=false
+   else:
+    i=dash
+    if i+3<=n&&s[i..i+3]=="-->" { escaped=false;i+=3;have_dash=false }
+    else: { i++; have_dash=false }
+  else:
+   if !have_lt { lt=_next_marker(s,i,'<'); have_lt=true }
+   if lt==n: return none
+   i=lt
+   if i+4<=n&&s[i..i+4]=="<!--" { escaped=true;i+=2;have_lt=false;have_dash=false;continue }
+   if _script_seq(s,i,true): return _script_close(s,i)
+   i++;have_lt=false
+ none
+
 _raw_quoted(s str,i uint) uint:
  n=s.len; named=false
  while i<n:

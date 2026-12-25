@@ -59,6 +59,30 @@ test "raw end-tag scan blocks preserve delimiter ordering":
    t=h.next(&p,&b) else { assert(false); return }
    assert(t.name=="p"&&b.len==0)
 
+test "script double-escaped end tags stay inside the raw element":
+ src="<script><!--<script>inner</script><p>outer</p></script><span>ok</span>"
+ h=html.parse(src); p="<script>".len
+ raw=h.raw(&p,"script")
+ assert(raw=="<!--<script>inner</script><p>outer</p>"&&src[p..]=="<span>ok</span>")
+ p=0; first=h.next(&p) else { assert(false); return }
+ after=h.next(&p) else { assert(false); return }
+ assert(first.name=="span"&&after.name=="/span"&&h.next(&p)==none)
+ for case in [
+  ("<!--escaped</script><p>","<!--escaped"),
+  ("<!--<script>--></script></script><p>","<!--<script>-->"),
+  ("<!--<script>double</script>escaped</script><p>","<!--<script>double</script>escaped"),
+  ("<!--x--!><script>normal</script>escaped</script><p>","<!--x--!><script>normal</script>escaped")
+ ]:
+  body=case.0; want=case.1
+  buf=str.buf_from("<script>"); buf.push(body); h=html.parse(buf.as_str()); p="<script>".len
+  got=h.raw(&p,"script")
+  assert(got==want)
+ buf=str.buf_from("<script><!--"); want=str.buf_from("<!--")
+ for _..4: { buf.push("<script></script>"); want.push("<script></script>") }
+ buf.push("----</script><span>after</span>"); want.push("----")
+ h=html.parse(buf.as_str()); p="<script>".len
+ assert(h.raw(&p,"script")==want.as_str()&&buf.as_str()[p..]=="<span>after</span>")
+
 test "HTML tag openers at EOF stay literal until a name begins":
  for i,tail in ["<","</","<<","<</","<p","</p","<p x='","</p x='","<!--"]:
   src=f"<div>one &amp; <b>two</b>{tail}"

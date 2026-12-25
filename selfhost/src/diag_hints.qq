@@ -82,8 +82,38 @@ strip_local_binding_prefix(p *Parser) uint uses alloc mem io:
  if has_colon { p.recover_line(); return 2 }
  1
 
+_unpack_comma(p *Parser,before uint) bool uses alloc mem io:
+ ctx=p.ctx
+ if ctx.stmts.len==0 || before>=p.pos: return false
+ st=ctx.stmts[ctx.stmts.len-1]; start=p.toks[before]
+ if st.kind!=SK_UNPACK || st.c>=ctx.exprs.len || st.line!=start.line || st.col!=start.col || st.file!=p.file: return false
+ val=ctx.exprs[st.c]
+ if val.kind==EK_STRUCT && val.flag: return false
+ if (p.peek_kind(1) in TK_NL,TK_SEMI,TK_DEDENT,TK_RBRACE,TK_EOF) || (p.peek_kind(2) in TK_EQ,TK_COLONEQ): return false
+ msg="put multiple values in parentheses, as in 'a,b=(b,a)'"
+ // Only rewrite an exact swap. Other operands can contain nested lists.
+ if st.b==2 && p.pos==before+5 && (p.peek_kind(2) in TK_NL,TK_SEMI,TK_DEDENT,TK_RBRACE,TK_EOF):
+  a=ctx.strs[st.a]; b=ctx.strs[st.a+1]
+  first=p.toks[p.pos-1]; t=p.cur(); last=p.peek(1)
+  if a!=b && a!="_" && b!="_" && first.kind==TK_IDENT && first.text==b && last.kind==TK_IDENT && last.text==a && first.start+first.len==t.start && t.start+1==last.start:
+   fixed=f"({b},{a})"
+   err_fix_at(ctx,"E010",p.file,t.line,t.col,msg,FX_REPLACE,first.start,ctx.sp.take(&fixed),last.start+last.len)
+   return true
+ p.perr(msg,"E010")
+ true
+
 // Inline arms and nested returns leave commas for the enclosing call or arm list.
-statement_comma(p *Parser, recover_line bool) uses alloc mem io:
+statement_comma(p *Parser, before uint, recover_line bool) uses alloc mem io:
+ reported=false
+ if p.ctx.diags.len>0:
+  d=&p.ctx.diags[p.ctx.diags.len-1]
+  reported=d.code=="E010" && d.file==p.file && d.line==p.cur_line() && d.col==p.cur_col()
+ if reported || _unpack_comma(p,before):
+  // Skip this list without consuming the next statement or closing brace.
+  while !p.at_stmt_end():
+   if n=phead.after_brace(p,0): p.pos+=n
+   else: p.bump()
+  return
  p.perr("unexpected ',' after a statement. Use separate lines for statements or parentheses for a tuple, as in 'return (a, b)'", "E010")
  if recover_line: p.recover_line() else: _=p.bump()
 

@@ -61,13 +61,13 @@ def verify(tool, root):
     path = root / "input.qq"
     config = dict(HOME=str(root), TMPDIR=str(root), QQ_STD=str(ROOT / "std"), QQ_NO_CACHE="1")
 
-    def check(source, status):
+    def check(source, status, edit=False):
         path.write_text(source)
         result = subprocess.run([tool, "check", "--fix", "--dry-run", "--json", path.name],
                                 cwd=root, env=config, capture_output=True, text=True, timeout=20)
         assert result.returncode == status and not result.stderr, (source, result)
         row = json.loads(result.stdout)
-        assert row["ok"] == (status == 0) and not row.get("edits"), (source, row)
+        assert row["ok"] == (status == 0) and bool(row.get("edits")) == edit, (source, row)
         return row
 
     for marked in BAD:
@@ -78,6 +78,25 @@ def verify(tool, root):
         errors = row["errors"]
         assert [(e["code"], e["line"], e["col"]) for e in errors] == [("E010", line, col)], (marked, row)
         assert "return (a, b)" in errors[0]["msg"], row
+    for body in ("swap(x,y uint): x,y=y,x", "swap(x,y uint) { x,y=y,x }", "swap(x,y uint):\n x,y=y,x"):
+        row = check(body + "\n", 1, edit=True)
+        error, = row["errors"]
+        assert error["code"] == "E010" and "a,b=(b,a)" in error["msg"], row
+        edit, = row["edits"]
+        start = body.index("y,x")
+        assert edit["p"] == [start, start + 3] and edit["s"] == "(y,x)", row
+        check(body.replace("y,x", edit["s"]) + "\n", 0)
+    for rhs in ("1,2", "y, x", "y,z", "f(1,2),g()"):
+        row = check(f"swap(x,y uint): x,y={rhs}\n", 1)
+        assert "a,b=(b,a)" in row["errors"][0]["msg"], row
+    for body in (": @", ":\n @", " { @ }"):
+        for stmt in ("x,y,z=z,y,x", "x,y=y,x,z", "x,y=v[1,2],q", "x,y=,x", "x,y:=,x"):
+            row = check("swap(x,y,z uint)" + body.replace("@", stmt) + "\n", 1)
+            error, = row["errors"]
+            hint = "expected `]`" if "[" in stmt else "expected a value" if "=," in stmt else "a,b=(b,a)"
+            assert error["code"] == "E010" and hint in error["msg"], row
+    row = check("swap(x,y uint) { x,y=v[1,2],Pair{3,4}; x,y=y,x }\n", 1, edit=True)
+    assert len(row["errors"]) == 2 and [e["s"] for e in row["edits"]] == ["(y,x)"], row
     for source in KEEP_COLON:
         row = check(source + "\n", 1)
         assert all(e["code"] != "E017" for e in row["errors"]), (source, row)

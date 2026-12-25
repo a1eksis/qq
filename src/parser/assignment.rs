@@ -1,11 +1,55 @@
 use crate::ast::{AssignOp, Expr, ExprId, Stmt, StmtId, TypeExpr};
 use crate::lexer::TokKind;
-use crate::span::Span;
+use crate::span::{Fix, Span};
 use crate::types::is_scalar_type_name;
 
 use super::Parser;
 
 impl Parser<'_> {
+    // Inline arms and nested returns leave commas for the enclosing call or arm list.
+    pub(super) fn statement_comma(&mut self, before: usize, recover_line: bool) {
+        let here = self.cur().span;
+        let reported = self.diags.items.last().is_some_and(|d| d.code == "E010" && d.span == here);
+        if reported || self.unpack_comma(before) {
+            // A comma inside a broken index has already received its delimiter error.
+            // Skip the rest of this list, leaving the next statement or closing brace.
+            while !self.at_stmt_end() {
+                if let Some(n) = self.after_brace(0) {
+                    self.pos += n;
+                    self.prev_span = self.tokens[self.pos - 1].span;
+                } else { self.bump(); }
+            }
+        } else {
+            self.diags.error("E010", here, "unexpected ',' after a statement. Use separate lines for statements or parentheses for a tuple, as in 'return (a, b)'");
+            if recover_line { self.recover_line(); } else { self.bump(); }
+        }
+    }
+
+    fn unpack_comma(&mut self, before: usize) -> bool {
+        let Some((Stmt::Unpack { names, value, .. }, span)) = self.arena.stmts.last() else { return false };
+        let ends = |i| matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof);
+        if before >= self.pos || self.tokens[before].span.file != span.file || self.tokens[before].span.start != span.start
+            || matches!(self.arena.get_expr(*value).0, Expr::StructLit { ty: Some(TypeExpr::Tuple(_)), .. })
+            || ends(1) || matches!(self.peek(2).kind, TokKind::Eq | TokKind::ColonEq) {
+            return false;
+        }
+        let msg = "put multiple values in parentheses, as in 'a,b=(b,a)'";
+        let first = &self.tokens[self.pos - 1];
+        let last = self.peek(1);
+        // Only rewrite an exact swap. Other operands can contain nested lists.
+        if let [a, b] = names.as_slice() && a != b && a != "_" && b != "_"
+            && self.pos == before + 5 && matches!(&first.kind, TokKind::Ident(s) if s == b)
+            && matches!(&last.kind, TokKind::Ident(s) if s == a) && ends(2)
+            && first.span.end == self.cur().span.start && self.cur().span.end == last.span.start {
+            let old = format!("{b},{a}");
+            let fix = Fix { line: 0, at: first.span.start as usize, new: format!("({old})"), old };
+            self.diags.error_fix("E010", self.cur().span, msg, fix);
+        } else {
+            self.diags.error("E010", self.cur().span, msg);
+        }
+        true
+    }
+
     fn spaced_product(&self, star: usize) -> bool {
         self.tokens[star].kind == TokKind::Star
             && self.tokens.get(star + 1).is_some_and(|t| t.ws_before && t.kind != TokKind::Const)
@@ -137,7 +181,11 @@ impl Parser<'_> {
             if !self.eat(&TokKind::Comma) { break; }
         }
         if names.len() >= 2 && (self.eat(&TokKind::Eq) || self.eat(&TokKind::ColonEq)) {
-            let value = self.parse_assigned_value();
+            let value = if self.at(&TokKind::Comma) {
+                let here = self.cur().span;
+                self.diags.error("E010", here, "expected a value before ',', as in 'a,b=(b,a)'");
+                self.arena.expr(Expr::Int(0), here)
+            } else { self.parse_assigned_value() };
             return Some(self.stmt(Stmt::Unpack { names, value, shadow: false }, start));
         }
         self.restore(mark);

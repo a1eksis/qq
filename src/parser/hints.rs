@@ -146,12 +146,6 @@ impl Parser<'_> {
         None
     }
 
-    // Inline arms and nested returns leave commas for the enclosing call or arm list.
-    pub(super) fn statement_comma(&mut self, recover_line: bool) {
-        self.diags.error("E010", self.cur().span, "unexpected ',' after a statement. Use separate lines for statements or parentheses for a tuple, as in 'return (a, b)'");
-        if recover_line { self.recover_line(); } else { self.bump(); }
-    }
-
     pub(super) fn check_stmt_trailing_habit(&mut self) {
         if self.pending_eq() || self.in_call_arg { return; }
         match &self.cur().kind {

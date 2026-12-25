@@ -189,6 +189,26 @@ test "DNS message decoder validates SOA RDATA":
  assert(_bad_known_rdata(6, r21.as_str()))
  assert(!_bad_known_rdata(6, r20.as_str()))
 
+test "DNS message decoder rejects compressed and malformed DNAME RDATA":
+ assert(_bad_known_rdata(39, "\x03abc"))
+ w = bytes.writer()
+ w.u16_be(1); w.u16_be(0x8180); w.u16_be(1); w.u16_be(1); w.u16_be(0); w.u16_be(0)
+ w.str("\x03www\x07example\x00"); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN)
+ w.u16_be(0xc00c); w.u16_be(39); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(2); w.u16_be(0xc00c)
+ rejected = false
+ _ = dns.decode(w.as_str()) !bad_dns { rejected = true }
+ assert(rejected)
+
+test "DNS DNAME RDATA stays an uncompressed source for later name pointers":
+ w = bytes.writer()
+ w.u16_be(1); w.u16_be(0x8180); w.u16_be(1); w.u16_be(2); w.u16_be(0); w.u16_be(0)
+ w.str("\x03www\x07example\x00"); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN)
+ w.u16_be(0xc00c); w.u16_be(39); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(16)
+ w.str("\x06target\x07example\x00")
+ w.u16_be(0xc029); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(4); w.u32_be(0x01020304)
+ m = dns.decode(w.as_str())?
+ assert(m.answers.len == 2 && m.answers[1].name_str() == "target.example")
+
 test "The DNS wire limit includes the root and counts escaped octets once":
  label = str.repeat("\\255", 63)
  raw = str.repeat("\xff", 63)

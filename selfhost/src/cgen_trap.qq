@@ -1,6 +1,20 @@
 /// Debug builds link a local record per active call. Each thread owns its chain.
 import cgen.*
 
+pkg contract(g *CGen, post bool) uses alloc mem:
+ fid = g.cur_fn; f = &g.sm.fns[fid]
+ n = if post: f.ens_n else: f.req_n
+ if n == 0 || (g.release && g.unchecked): return
+ file = f.file; start = if post: f.ens_s else: f.req_s
+ for i..n:
+  if post { if !g.con.need_ens(fid, i, g.release, g.unchecked): continue }
+  elif !g.con.need_req(fid, i, g.release, g.unchecked): continue
+  eid = g.sm.ctx.ids[start + i]; line = g.sm.ctx.exprs[eid].line
+  if g.debug: mark(g, file, line)
+  if g.trace: diff_trace.c_emit_line(g, line)
+  m = g.eb.len; cval.emit_expr(g, eid)
+  w(g, "if(!("); eb_flush(g, m); w(g, if post: "))qq_trap(3);\n" else: "))qq_trap(2);\n")
+
 pkg enter(g *CGen, fid uint) uses alloc mem:
  if !g.need_trap: return
  file=g.sm.fns[fid].file; line=g.sm.fns[fid].line

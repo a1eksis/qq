@@ -437,11 +437,19 @@ impl Lowerer<'_> {
             let v = val.unwrap_or_else(|| self.zero_val(ret_ty));
             self.store_val(sret, v, ret_ty);
         }
+        let mut result_slot = None;
         if !(self.release && self.unchecked) && !self.ens.is_empty() && !self.in_cleanup {
             self.scopes.push(HashMap::new());
             if let Some(sc) = saved {
-                let loc = self.alloc_var_loc(ret_ty, self.addr_taken.contains("ret"));
-                self.write_var(loc, Val::Scalar(sc), ret_ty);
+                // A postcondition may update the returned value through &ret.
+                let loc = if self.addr_taken.contains("ret") {
+                    let slot = self.alloc_var_loc(ret_ty, true);
+                    self.write_var(slot, Val::Scalar(sc), ret_ty);
+                    result_slot = Some(slot);
+                    slot
+                } else {
+                    VarLoc::Reg(sc, ret_ty)
+                };
                 self.scopes.last_mut().unwrap().insert("ret".into(), loc);
             } else if let Some(sret) = self.sret_local {
                 self.scopes.last_mut().unwrap().insert("ret".into(), VarLoc::AddrRef(sret, ret_ty));
@@ -457,7 +465,8 @@ impl Lowerer<'_> {
         self.run_cleanups_from(0, false);
         if self.terminated { return; }
         let err = self.fallible.then(|| self.const_u64(0));
-        self.terminate(Term::Return { val: saved, err });
+        let val = result_slot.map(|loc| self.read_var(loc).as_scalar()).or(saved);
+        self.terminate(Term::Return { val, err });
     }
 
     pub(super) fn emit_return_err(&mut self, err_local: Local) {

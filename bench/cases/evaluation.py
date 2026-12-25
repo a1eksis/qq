@@ -29,6 +29,27 @@ main() uses sync alloc mem panic:
 
 CASES = [
     Case(
+        "postcondition_result_slot", "temporal", "run", "pass",
+        """struct Pair: a,b uint
+bump(x *uint) bool:
+ *x+=1
+ true
+implicit(x uint) uint ens bump(&ret): x
+explicit(x uint) uint!bad ens bump(&ret):
+ x>0 else bad
+ return x
+pair(x uint) Pair ens bump(&ret.a):
+ if x==0: return Pair{a=x b=7}
+ Pair{a=x b=9}
+main() uses panic:
+ assert(implicit(4)==5)
+ assert((explicit(4) !bad: 0)==5)
+ assert((explicit(0) !bad: 77)==77)
+ assert(pair(0)==Pair{a=1 b=7})
+ assert(pair(4)==Pair{a=5 b=9})
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "checked_index_raw_pointer", "spatial", "check", "err:E116",
         "read(p *byte, i uint) ?byte uses mem: p?[i]\n",
         must_contain=("checked indexing requires a length",), selfhost_strict=True,

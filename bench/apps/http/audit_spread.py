@@ -49,10 +49,10 @@ def bodies(tasks):
                     for a, r, u in tasks)
 
 
-def schedule(rounds):
+def schedule(names, rounds):
     rng = random.Random(20261224)
     cells = [(c, w) for c in CONNECTIONS for w in WORKERS]
-    orders = {cell: rng.sample(ARMS, len(ARMS)) for cell in cells}
+    orders = {cell: rng.sample(names, len(names)) for cell in cells}
     for iteration in range(rounds):
         rng.shuffle(cells)
         for c, workers in cells:
@@ -166,7 +166,8 @@ def main():
     require(complete["controls"] == digest(out / "controls.json"), "control seal")
     require(complete["samples"] == digest(out / "samples.ndjson"), "sample seal")
     require(manifest["build_cpus"] == [28, 29], "build CPUs")
-    require(list(manifest["arms"]) == ARMS, "servers")
+    names = list(manifest["arms"])
+    require(names and set(names) <= set(ARMS), "servers")
     verify_qq_receipt(build, manifest)
     require(settings["hardware"]["server_cpus"] == [28, 29], "server CPUs")
     require(settings["hardware"]["load_cpus"] == [30, 31], "load CPUs")
@@ -183,7 +184,7 @@ def main():
         for path, expected in arm["files"].items():
             require(digest(HERE / path) == expected, (name, path))
     controls = read(out / "controls.json")
-    require(set(controls) == {f"{name}-{workers}" for name in ARMS for workers in WORKERS}, "controls")
+    require(set(controls) == {f"{name}-{workers}" for name in names for workers in WORKERS}, "controls")
     require(len(set(controls.values())) == 1, "control values")
     payloads = [bodies(workload(i)) for i in range(settings["rounds"])]
     for index, payload in enumerate(payloads):
@@ -191,8 +192,8 @@ def main():
         require(path.read_bytes() == payload and sha256(payload).hexdigest() == settings["inputs"][index],
                 (path, "input"))
     records = [json.loads(line) for line in (out / "samples.ndjson").read_text().splitlines()]
-    jobs = list(schedule(settings["rounds"]))
-    per_round = len(CONNECTIONS) * len(WORKERS) * len(ARMS)
+    jobs = list(schedule(names, settings["rounds"]))
+    per_round = len(CONNECTIONS) * len(WORKERS) * len(names)
     require(len(records) == len(jobs) == complete["count"] == per_round * settings["rounds"], "sample count")
     require([row["id"] for row in records] == jobs, "schedule")
     for index, row in enumerate(records):

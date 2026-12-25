@@ -472,7 +472,7 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
 
         # p.qq is last, so a failed write must also roll back other.qq.
         other.write_bytes(peer)
-        other.chmod(0o640)
+        other.chmod(wanted := 0o740 if q == stage0 else 0o700)
         path.chmod(0o444)
         try:
             if not os.access(path, os.W_OK):
@@ -483,8 +483,8 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
         finally:
             path.chmod(0o600)
         done = report(q, 0, "--fix", "--atomic", "other.qq", "./p.qq")
-        if q == stage0 and os.name == "posix":
-            assert other.stat().st_mode & 0o777 == 0o640
+        if os.name == "posix":
+            assert other.stat().st_mode & 0o777 == wanted
         assert done["fixed"] == 2
         assert path.read_bytes() == before.replace(b"():", b"() uses io:")
         assert other.read_bytes() == peer.replace(b"():", b"() uses io:")

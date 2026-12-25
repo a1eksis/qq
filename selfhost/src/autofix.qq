@@ -6,18 +6,19 @@ struct PublishRes: failed uint, rollback_failed Vec<uint>
 
 PublishRes.close() uses alloc: rollback_failed.close()
 
-_can_write(fp str) bool uses io:
- if fs.path_kind(fp) != fs.PK_FILE: return false
- fd = open_fd(fp, 2, 0)
- if fd < 0: return false
- _ = close_fd(fd as uint)
- true
+_write_mode(fp str) ?uint uses io:
+ if fs.path_kind(fp)!=fs.PK_FILE: return none
+ file=fs.open_rw(fp) !_: return none
+ st=file.stat() !_: return none
+ file.close_checked() !_: return none
+ st.mode&0o777
 
 _replace(fp,expected,data str) bool:
  scratch byte[4096]
  if expected==data: return fs.path_kind(fp)==fs.PK_FILE&&cli_aux.file_same(fp,expected,scratch[..])
- if !_can_write(fp)||!cli_aux.file_same(fp,expected,scratch[..]): return false
- fs.write_atomic(fp,data) !_: return false
+ mode=_write_mode(fp) else return false
+ if !cli_aux.file_same(fp,expected,scratch[..]): return false
+ fs.write_atomic_ex(fp,data,mode,false) !_: return false
  true
 
 // Roll back matching proposals and retain every failed restoration index.

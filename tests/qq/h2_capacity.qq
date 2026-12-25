@@ -103,3 +103,72 @@ test "A reset cancels one response while retaining HPACK state and connection cr
  last=h2.read_frame_deadline(&srv,16384,dl)?
  assert(h.ftype==h2.FT_HEADERS&&h.sid==3&&last.ftype==h2.FT_HEADERS&&last.sid==5)
  assert(credit.ftype==h2.FT_WINUPD&&credit.sid==0&&credit.payload=="\x00\x00\x00\x04")
+
+test "Graceful GOAWAY lets a covered stream finish but its limit cannot increase":
+ cfg=h2.default_config(); get=h2.request("GET","one.test","http","/")
+ for increase in [false,true]:
+  dl=net.deadline_after(2000)?
+  cli,srv=_capacity_pair(&cfg,"",dl)?
+  // RFC 9113 §6.8 recommends the maximum ID first, even on a short connection.
+  high="\x7f\xff\xff\xff\x00\x00\x00\x00"; current="\x00\x00\x00\x03\x00\x00\x00\x00"
+  h2.write_frame_deadline(&srv,h2.FT_GOAWAY,0,0,high,dl)?
+  h2.write_frame_deadline(&srv,h2.FT_GOAWAY,0,0,current,dl)?
+  h2.write_frame_deadline(&srv,h2.FT_GOAWAY,0,0,if increase: high else: current,dl)?
+  _ok(&srv,3,dl)?
+  rejected=false
+  response=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl)) !badh2 { rejected=true; h2.H2Resp{} }
+  assert(rejected==increase&&cli.dead&&!cli.c.nonblock&&cli.got_goaway&&cli.goaway_last==3)
+  if !increase: assert(response.status==200)
+  stopped=false
+  _=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl)) !badh2 { stopped=true; h2.H2Resp{} }
+  assert(stopped&&cli.next_sid==5)
+
+test "A paused or excluded request stops at GOAWAY":
+ cfg=h2.default_config(); get=h2.request("GET","one.test","http","/")
+ for paused in [false,true]:
+  dl=net.deadline_after(2000)?
+  cli,srv=_capacity_pair(&cfg,if paused: "\x00\x03\x00\x00\x00\x00" else: "",dl)?
+  h2.write_frame_deadline(&srv,h2.FT_GOAWAY,0,0,"\x00\x00\x00\x00\x00\x00\x00\x00",dl)?
+  h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"\x00\x03\x00\x00\x00\x01",dl)?
+  refused=false
+  _=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl)) !badh2 { refused=true; h2.H2Resp{} }
+  assert(refused&&cli.dead&&!cli.c.nonblock&&cli.got_goaway&&cli.goaway_last==0)
+  if paused: assert(cli.next_sid==3&&srv.poll_events(net.POLL_IN,0)?==0)
+  else: assert(cli.next_sid==5)
+
+test "The largest odd 31-bit stream ID is valid":
+ cfg=h2.default_config(); dl=net.deadline_after(2000)?
+ cli,srv=_capacity_pair(&cfg,"",dl)?; cli.next_sid=0x7fff_ffff
+ get=h2.request("GET","one.test","http","/")
+ _ok(&srv,0x7fff_ffff,dl)?
+ response=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl))?
+ sent=h2.read_frame_deadline(&srv,16384,dl)?
+ assert(response.status==200&&sent.ftype==h2.FT_HEADERS&&sent.sid==0x7fff_ffff&&cli.next_sid==0x8000_0001)
+
+test "Server SETTINGS rejects ENABLE_PUSH and duplicate SETTINGS ACK":
+ for id in [0,2]:
+  bad=h2.H2Config{}; bad.add_setting(id as half,1); refused=false
+  _=h2.connect_h2c("127.0.0.1",1,&bad) !badh2 { refused=true; h2.H2Conn{} } !_: h2.H2Conn{}
+  assert(refused)
+ cfg=h2.default_config(); cfg.clear_settings(); cfg.add_setting(5,16384 as half)
+ ln=net.listen("127.0.0.1",0)?; cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?; srv=ln.accept()?
+ pre byte[24]; srv.read_exact(pre[..])?; sent=h2.read_frame(&srv,16384)?
+ assert(sent.ftype==h2.FT_SETTINGS&&sent.payload=="\x00\x05\x00\x00\x40\x00\x00\x02\x00\x00\x00\x00")
+ cfg=h2.default_config(); dl=net.deadline_after(2000)?
+ cli,srv=_capacity_pair(&cfg,"",dl)?; get=h2.request("GET","one.test","http","/")
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl)?
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl)?
+ _ok(&srv,3,dl)?
+ rejected=false
+ _=cli.send_timeout(&cfg,&get,0,net.deadline_remaining(dl)) !badh2 { rejected=true; h2.H2Resp{} }
+ assert(rejected&&cli.dead)
+
+test "Initial stream receive window applies before its SETTINGS ACK":
+ cfg=h2.default_config(); cfg.clear_settings(); cfg.add_setting(2 as half,0); cfg.add_setting(4 as half,4)
+ ln=net.listen("127.0.0.1",0)?; cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?; srv=ln.accept()?
+ h2.write_frame(&srv,h2.FT_SETTINGS,0,0,"")?
+ h2.write_frame(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,1,"\x88")?
+ h2.write_frame(&srv,h2.FT_DATA,h2.FL_END_STREAM,1,"12345")?
+ get=h2.request("GET","one.test","http","/"); rejected=false
+ _=cli.send(&cfg,&get,8) !badh2 { rejected=true; h2.H2Resp{} } !_: h2.H2Resp{}
+ assert(rejected&&cli.dead)

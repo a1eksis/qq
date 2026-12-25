@@ -14,11 +14,12 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+POLL_READY = ROOT / "tests/qq/signal_poll_ready.qq"
 SOURCES = (
     ROOT / "tests/qq/signal_only.qq",
     ROOT / "tests/qq/signal_wait.qq",
     ROOT / "tests/qq/signal_waiters.qq",
-    ROOT / "tests/qq/signal_poll_ready.qq",
+    POLL_READY,
     ROOT / "tests/qq/signal_accept.qq",
 )
 PARTIAL_SOURCES = (
@@ -234,11 +235,14 @@ def main() -> int:
         check_accept_aliases(temp, cc)
         check_preinstall_accept(temp, cc)
         check_partial_signals(temp, compiler, cc)
-        for source in SOURCES:
-            binary = Path(temp) / source.stem
-            c_source = Path(temp) / f"{source.stem}.c"
+        fixtures = [(compiler, source) for source in SOURCES]
+        if args.selfhost_qq:
+            fixtures.append((args.selfhost_qq.resolve(), POLL_READY))
+        for i, (driver, source) in enumerate(fixtures):
+            binary = Path(temp) / f"{i}-{source.stem}"
+            c_source = binary.with_suffix(".c")
             emitted = subprocess.run(
-                [str(compiler), "build", "-t", "c11", "-o", str(c_source), str(source)],
+                [str(driver), "build", "-t", "c11", "-o", str(c_source), str(source)],
                 cwd=ROOT,
                 env={**os.environ, "QQ_STD": str(ROOT / "std")},
                 text=True,
@@ -246,7 +250,7 @@ def main() -> int:
                 check=False,
             )
             if emitted.returncode:
-                raise RuntimeError(f"signal fixture emission failed\n{emitted.stdout}{emitted.stderr}")
+                raise RuntimeError(f"{driver.name} {source.name} emission failed\n{emitted.stdout}{emitted.stderr}")
             built = subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", str(c_source), "-lm", "-pthread", "-o", str(binary)],
                 cwd=ROOT,
@@ -255,10 +259,10 @@ def main() -> int:
                 check=False,
             )
             if built.returncode:
-                raise RuntimeError(f"signal fixture compile failed\n{built.stdout}{built.stderr}")
+                raise RuntimeError(f"{driver.name} {source.name} compile failed\n{built.stdout}{built.stderr}")
             for name in ("SIGINT", "SIGTERM", "SIGHUP"):
                 sig = getattr(signal, name)
-                has_stdin = source.stem == "signal_poll_ready"
+                has_stdin = source == POLL_READY
                 proc = subprocess.Popen(
                     [str(binary)],
                     stdin=subprocess.PIPE if has_stdin else None,
@@ -283,8 +287,8 @@ def main() -> int:
                     expected = 0 if source.stem == "signal_waiters" else sig
                     if code != expected:
                         err = proc.stderr.read() if proc.stderr else ""
-                        raise RuntimeError(f"{source.stem} {name} returned {code}, expected {expected}\n{err}")
-                    print(f"PASS {source.stem} {name} wake and take")
+                        raise RuntimeError(f"{driver.name} {source.stem} {name} returned {code}, expected {expected}\n{err}")
+                    print(f"PASS {driver.name} {source.stem} {name} wake and take")
                 finally:
                     if proc.poll() is None:
                         proc.kill()

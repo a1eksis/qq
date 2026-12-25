@@ -519,7 +519,8 @@ def main():
             print()
 
         selected = only if only else all_names
-        print("## 3. Extended Benchmarks (2 warmups + 5 rotating rounds, median / min ms)\n")
+        rounds = 12
+        print(f"## 3. Extended Benchmarks (2 warmups + {rounds} balanced rounds, median / min ms)\n")
         for name in selected:
             print(f"- `{name}`: {EXTRA[name]['desc']}")
         print()
@@ -535,7 +536,7 @@ def main():
             run(["clang", "-O3", "-pthread", pc, "-o", bc])
             run(["rustc", "-O", pr, "-o", br])
             run(["go", "build", "-o", bg, pg], cwd=gmod)
-            res, chk = bench_kernel(name, {"qq": bq, "c": bc, "r": br, "g": bg})
+            res, chk = bench_kernel(name, {"qq": bq, "c": bc, "r": br, "g": bg}, runs=rounds)
             print(f"| `{name}` | {res['qq']} | {res['c']} | {res['r']} | {res['g']} | `{chk}` |")
         print()
 

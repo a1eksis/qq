@@ -627,12 +627,10 @@ def main():
     print(f"- Compilers: `{version}` | `{clang_v}` | `{rustc_v}`")
     print("- The qq row uses `qq build --release`.\n")
     other = "native" if RUN_A64 else "aarch64"
-    targets = (other, "wasm32") if args.targets else ()
 
-    def builds(src, out):
-        yield "qq", [compiler, "build", "--release", src, "-o", out]
-        for target in targets:
-            yield f"qq -t {target}", [compiler, "build", "--release", "-t", target, src, "-o", f"{out}_{target}"]
+    def build(src, out, target=None):
+        flags = ["-t", target] if target else []
+        return [compiler, "build", "--release", *flags, src, "-o", out]
 
     with tempfile.TemporaryDirectory(prefix="qq_suite_") as tmp:
         # 1. Compile time
@@ -655,14 +653,12 @@ def main():
             print("| Compiler | Median (ms) | Min (ms) |")
             print("|---|---:|---:|")
             cmds = [
-                *builds(pq, f"{tmp}/{tag}_qq"),
+                ("qq", build(pq, f"{tmp}/{tag}_qq")),
                 ("clang -O0", ["clang", "-O0", pc, "-o", f"{tmp}/{tag}_c0"]),
                 ("clang -O3", ["clang", "-O3", pc, "-o", f"{tmp}/{tag}_c3"]),
                 ("rustc -C opt-level=0", ["rustc", "-C", "opt-level=0", pr, "-o", f"{tmp}/{tag}_r0"]),
                 ("rustc -O", ["rustc", "-O", pr, "-o", f"{tmp}/{tag}_r3"]),
             ]
-            if args.targets:
-                cmds.insert(0, ("qq check", [compiler, "check", pq]))
             for label, cmd in cmds:
                 med, mn, _ = bench(cmd, runs=runs, warmup=1)
                 print(f"| `{label}` | {med:.2f} | {mn:.2f} |")
@@ -673,7 +669,7 @@ def main():
         print("| Compiler | Peak RSS (bytes) | Peak RSS (MiB) |")
         print("|---|---:|---:|")
         rss_cmds = [
-            *builds(s5["qq"][0], f"{tmp}/rss_qq"),
+            ("qq", build(s5["qq"][0], f"{tmp}/rss_qq")),
             ("clang -O3", ["clang", "-O3", s5["c"][0], "-o", f"{tmp}/rss_c3"]),
             ("rustc -O", ["rustc", "-O", s5["rs"][0], "-o", f"{tmp}/rss_r3"]),
         ]
@@ -684,7 +680,8 @@ def main():
         print()
 
         # 3. Runtime benchmarks
-        print("## 3. Runtime (2 warmups + 7 rotating rounds, median / min ms)\n")
+        rounds = 12
+        print(f"## 3. Runtime (2 warmups + {rounds} balanced rounds, median / min ms)\n")
         print("| Benchmark | `qq` | `clang -O3` | `rustc -O` | Checksum (all matched) |")
         print("|---|---:|---:|---:|---:|")
         wasm_rows = []
@@ -694,7 +691,7 @@ def main():
             open(pc, "w").write(srcs["c"])
             open(pr, "w").write(srcs["rs"])
             b_qq, b_c, b_r = (os.path.join(tmp, f"{name}_{s}") for s in ("qq", "c", "r"))
-            run([compiler, "build", "--release", "-o", b_qq, pq])
+            run(build(pq, b_qq))
             run(["clang", "-O3", pc, "-o", b_c])
             run(["rustc", "-O", pr, "-o", b_r])
             if keep_dir and name in ("mix_work", "fib_rec", "sieve"):
@@ -702,15 +699,15 @@ def main():
                 shutil.copy(b_c, base + "_c")
                 shutil.copy(b_qq, base + ("_a64" if RUN_A64 else "_nat"))
                 extra = base + ("_nat" if RUN_A64 else "_a64")
-                run([compiler, "build", "-t", other, "--release", "-o", extra, pq])
-                run([compiler, "build", "-t", "c11", "--release", "-o", base + ".c", pq])
+                run(build(pq, extra, other))
+                run(build(pq, base + ".c", "c11"))
 
-            res, chk = bench_kernel(name, {"qq": b_qq, "c": b_c, "r": b_r}, runs=7)
+            res, chk = bench_kernel(name, {"qq": b_qq, "c": b_c, "r": b_r}, runs=rounds)
             print(f"| `{name}` | {res['qq']} | {res['c']} | {res['r']} | `{chk}` |")
 
             if args.targets and name in ("mix_work", "sieve") and shutil.which("node"):
                 bw = os.path.join(tmp, f"{name}.wasm")
-                run([compiler, "build", "-t", "wasm32", "--release", "-o", bw, pq])
+                run(build(pq, bw, "wasm32"))
                 wm, wmn, wo = bench_wasm_v8(bw, runs=7, warmup=2)
                 if wo != chk:
                     raise AssertionError(f"wasm32 checksum mismatch on {name}: {wo} != {chk}")
@@ -731,7 +728,7 @@ def main():
 
         # 4. Binary sizes
         print("## 4. Binary Sizes (bytes)\n")
-        labels = ["qq", *(f"qq -t {t}" for t in targets), "clang -O3", "rustc -O", "rustc -O strip+lto"]
+        labels = ["qq", "clang -O3", "rustc -O", "rustc -O strip+lto"]
         print("| Program | " + " | ".join(f"`{label}`" for label in labels) + " |")
         print("|---|" + "---:|" * len(labels))
         for name, srcs in (("hello", HELLO), ("mix_work", PROGS["mix_work"])):
@@ -740,7 +737,7 @@ def main():
             open(pc, "w").write(srcs["c"])
             open(pr, "w").write(srcs["rs"])
             outs = [
-                *(cmd for _, cmd in builds(pq, f"{tmp}/sz_{name}_qq")),
+                build(pq, f"{tmp}/sz_{name}_qq"),
                 ["clang", "-O3", pc, "-o", f"{tmp}/sz_{name}_c"],
                 ["rustc", "-O", pr, "-o", f"{tmp}/sz_{name}_r"],
                 ["rustc", "-O", "-C", "strip=symbols", "-C", "lto", pr, "-o", f"{tmp}/sz_{name}_rs"],
@@ -750,20 +747,11 @@ def main():
                 run(cmd)
                 sizes.append(f"{os.path.getsize(cmd[-1]):,}")
             print(f"| `{name}` | " + " | ".join(sizes) + " |")
-        sysroot = run(["rustc", "--print", "sysroot"]).stdout.strip()
-        qq_size = os.path.getsize(compiler)
-        rustc_bin = os.path.getsize(os.path.join(sysroot, "bin", "rustc"))
-        lib = os.path.join(sysroot, "lib")
-        libs = sorted(os.listdir(lib)) if os.path.isdir(lib) else []
-        sizes = [f"qq = {qq_size:,} B", f"rustc = {rustc_bin:,} B"]
-        for prefix in ("librustc_driver", "libLLVM"):
-            name = next((f for f in libs if f.startswith(prefix)), None)
-            if name:
-                sizes.append(f"{name} = {os.path.getsize(os.path.join(lib, name)):,} B")
-        print("\n- Compiler files: " + ", ".join(sizes) + "\n")
+        print("\nSizes cover the output files only. Shared libraries are excluded.\n")
 
         # 5. BPE o200k_base token count
         print("## 5. BPE `o200k_base` Token Count\n")
+        print("These counts use the source files as compiled, including comments.\n")
         toks = count_tokens()
         if toks is None:
             print("_Skipped (requires Node and `js-tiktoken`)._\n")
@@ -777,6 +765,30 @@ def main():
                     f"| {(t['qq']/t['rs']-1)*100:+.1f}% | {(t['qq']/t['c']-1)*100:+.1f}% |"
                 )
             print()
+
+
+        if args.targets:
+            print("## Additional compiler targets\n")
+            print("| Source | Operation | Runs after one warmup | Median (ms) | Min (ms) |")
+            print("|---|---|---:|---:|---:|")
+            targets = (other, "wasm32")
+            for title, pq, _, _, tag, runs in workloads:
+                cmds = [("check", [compiler, "check", pq])]
+                cmds.extend((f"build --release -t {t}", build(pq, f"{tmp}/{tag}_{t}", t)) for t in targets)
+                for label, cmd in cmds:
+                    med, mn, _ = bench(cmd, runs=runs, warmup=1)
+                    print(f"| {title} | `{label}` | {runs} | {med:.2f} | {mn:.2f} |")
+            print("\n| Target | 5k LOC peak RSS (bytes) | hello (bytes) | mix_work (bytes) |")
+            print("|---|---:|---:|---:|")
+            for target in targets:
+                rss = peak_rss(build(s5["qq"][0], f"{tmp}/rss_{target}", target))
+                sizes = []
+                for name in ("hello", "mix_work"):
+                    out = f"{tmp}/sz_{name}_{target}"
+                    run(build(f"{tmp}/sz_{name}.qq", out, target))
+                    sizes.append(f"{os.path.getsize(out):,}")
+                peak = f"{rss:,}" if rss is not None else "—"
+                print(f"| `{target}` | {peak} | " + " | ".join(sizes) + " |")
 
 
 if __name__ == "__main__":

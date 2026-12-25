@@ -359,6 +359,21 @@ main() int uses alloc:
 ''',
 }
 
+NARROW_INDEX_WRAP_PROG = r'''
+import std/io
+import std/vec
+get_wrap(a const []byte, i, j u16) byte: a[i + j]
+set_wrap(a []byte, i, j u16): a[i + j] = 41
+main() uses io alloc:
+ use a = vec.zeros<byte>(65536)
+ a[0] = 17
+ a[65535] = 93
+ set_wrap(a[..], 65535, 1)
+ print_u(get_wrap(a[..], 65535, 1) as uint)
+ print_u(a[0] as uint)
+ print_u(a[65535] as uint)
+'''
+
 
 def run_cmd(cmd, env, check=True):
     r = subprocess.run(cmd, env=env, capture_output=True, text=True)
@@ -420,6 +435,19 @@ def main():
                     f"{name} ({mode}) failed to trap 0x05: rc={r.returncode} stderr={r.stderr!r}"
                 )
             print(f"  PASS {name:18s}: exact trap 0x05 (dev + release + --verify-output)")
+
+        wrap_prog = td / "narrow_index_wrap.qq"
+        wrap_prog.write_text(NARROW_INDEX_WRAP_PROG)
+        wrap_ref = run_cmd([qq, "run", "-t", "interp", str(wrap_prog)], env).stdout
+        for label, flags in (("dev", []), ("release", ["--release"])):
+            exe = td / f"narrow_index_wrap_{label}"
+            run_cmd([qq, "build", *flags, "-t", "x86_64-linux", "--verify-output", "-o", str(exe), str(wrap_prog)], env)
+            r = run_cmd([str(exe)], env, check=False)
+            assert r.returncode == 0 and r.stdout == wrap_ref, (
+                f"narrow u16 index wrap ({label}) mismatch: rc={r.returncode} "
+                f"stdout={r.stdout!r} stderr={r.stderr!r} expected={wrap_ref!r}"
+            )
+        print("  PASS narrow u16 index wrap: verified x64 dev + release match interp")
 
     print("ALL x64 SSE2 SIMD & hoisting differential/trap/verifier tests PASSED!")
 

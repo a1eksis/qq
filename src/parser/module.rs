@@ -19,7 +19,9 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
         let doc = p.collect_docs();
         if p.at(&TokKind::Eof) { break; }
         if p.at(&TokKind::Import) {
+            let errors = p.diags.items.len();
             imports.push(p.parse_import());
+            if p.diags.items.len() != errors && !p.at_stmt_end() { p.recover_decl(); }
         } else {
             let pkg = p.eat_pkg();
             if let Some(mut d) = p.parse_decl(doc) {
@@ -88,6 +90,27 @@ impl Parser<'_> {
         };
         if !prefix { self.restore(mark); }
         prefix
+    }
+
+    // A rejected header owns its indented body, but never the declaration after the dedent.
+    pub(super) fn recover_decl(&mut self) {
+        if self.eat(&TokKind::Indent) { self.recover_indent(); return; }
+        if self.eat(&TokKind::Dedent) { return; }
+        while !matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::Eof) { self.bump(); }
+        if self.eat(&TokKind::Newline) && self.eat(&TokKind::Indent) { self.recover_indent(); }
+    }
+
+    pub(super) fn recover_method(&mut self) {
+        let mut depth = 0;
+        while !self.at_stmt_end() {
+            match self.cur().kind {
+                TokKind::Comma if depth == 0 => break,
+                TokKind::LParen => depth += 1,
+                TokKind::RParen if depth > 0 => depth -= 1,
+                _ => {}
+            }
+            self.bump();
+        }
     }
 
     fn parse_import(&mut self) -> ImportDecl {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check value diagnostics at their source and exercise late array widening."""
+"""Check parser recovery, value locations and late array widening."""
 import argparse
 import json
 import os
@@ -48,6 +48,33 @@ def check(tool, folder):
         return json.loads(p.stdout)
 
     src = folder / "main.qq"
+    # A bad method and a misplaced block each produce one error. The next declaration still parses.
+    src.write_text("""import str/
+import str: a,42
+type = bad
+iface I { fn !42(x,y uint), ok() }
+if true:
+ return 8
+bad(+): _=1
+f(x const uint): _=x
+p(xs []uint): for i,x xs { _=x }
+g():
+ x=0..1
+h() { _=3
+""")
+    rows = run("check")["errors"]
+    assert [(e["line"], e["col"], e["code"], e["msg"]) for e in rows] == [
+        (1, 12, "E011", "expected module path segment, found newline"),
+        (2, 15, "E011", "expected imported symbol, found integer"),
+        (3, 6, "E011", "expected error alias name, found '='"),
+        (4, 15, "E019", "expected interface method name, found integer"),
+        (5, 1, "E012", "unexpected 'if' at top level (put statements inside a function)"),
+        (7, 5, "E014", "unexpected '+' in parameter list"),
+        (8, 11, "E010", "expected `*` or `[]` after `const`, found 'uint'"),
+        (9, 23, "E010", "expected `in`, found 'xs'"),
+        (11, 5, "E010", "unexpected '..' in statement"),
+        (13, 1, "E010", "expected `}`, found end of file"),
+    ], (tool, rows)
     for code, marked in INVALID:
         expected = []
         for line, text in enumerate(marked.splitlines(), 1):
@@ -74,4 +101,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         for exe in (opts.qqc, opts.qq):
             check(exe.resolve(), Path(td))
-    print("PASS value locations, one diagnostic per element and read-only widening")
+    print("PASS parser recovery, value locations, one diagnostic per element and read-only widening")

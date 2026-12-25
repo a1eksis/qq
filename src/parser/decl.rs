@@ -81,9 +81,8 @@ impl Parser<'_> {
                 }
             }
             _ => {
-                self.diags.error("E012", start, format!("unexpected token at top level: {:?}", self.cur().kind));
-                self.bump();
-                self.recover_line();
+                self.unexpected_token("E012", "at top level");
+                self.recover_decl();
                 None
             }
         }
@@ -194,7 +193,8 @@ impl Parser<'_> {
         self.eat(&TokKind::Fn);
         let prefix_bang = self.eat(&TokKind::Bang);
         if !self.at_member_ident() {
-            self.diags.error("E019", msp, format!("expected interface method name, found {:?}", self.cur().kind));
+            self.expected("E019", "interface method name");
+            self.recover_method();
             return None;
         }
         let (name, _) = self.expect_member_ident("interface method name");
@@ -312,7 +312,7 @@ impl Parser<'_> {
                 self.eat(&TokKind::Comma);
             } else {
                 if pending.is_empty() {
-                    self.diags.error("E011", self.cur().span, format!("expected field name, found {:?}", self.cur().kind));
+                    self.expected("E011", "field name");
                 }
                 break;
             }
@@ -475,7 +475,7 @@ impl Parser<'_> {
                 }
                 self.eat(&TokKind::Comma);
             } else {
-                self.diags.error("E014", self.cur().span, format!("unexpected token in parameter list: {:?}", self.cur().kind));
+                self.unexpected_token("E014", "in parameter list");
                 self.bump();
             }
         }

@@ -174,14 +174,14 @@ impl Parser<'_> {
             if *k == TokKind::RParen && self.recover_bool_words() && self.eat(k) { return self.prev_span; }
             let sp = self.cur().span;
             if self.pos >= self.tokens.len() && self.diags.items.last().is_some_and(|d| d.code == "E020") { return sp; }
-            self.diags.error("E010", sp, format!("expected {what}, found {:?}", self.cur().kind));
+            self.expected("E010", what);
             sp
         }
     }
 
     pub(super) fn expect_ident(&mut self, what: &str) -> (String, Span) {
         if !self.pending_eq() && let TokKind::Ident(s) = &self.cur().kind { let s = s.clone(); (s, self.bump().span) }
-        else { let sp = self.cur().span; self.diags.error("E011", sp, format!("expected {what}, found {:?}", self.cur().kind)); (String::new(), sp) }
+        else { let sp = self.cur().span; self.expected("E011", what); (String::new(), sp) }
     }
 
     pub(super) fn skip_nl(&mut self) { while !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi) { self.bump(); } }
@@ -315,7 +315,7 @@ impl Parser<'_> {
                         && matches!(self.tokens[self.pos - 1].kind, TokKind::Dedent | TokKind::Newline | TokKind::Semi);
                     if opts.mode == BlockMode::SingleInline && !opts.allow_comma && !self.at_stmt_end() && !prev_ok {
                         if !self.recover_bool_words() {
-                            self.diags.error("E010", self.cur().span, format!("unexpected token {:?}", self.cur().kind));
+                            self.unexpected_token("E010", "in statement");
                         }
                         self.recover_line();
                     }
@@ -388,7 +388,7 @@ impl Parser<'_> {
                 self.expect(&TokKind::RBrack, "`]` in `const []T`");
                 return TypeExpr::Slice { is_const: true, inner: Box::new(self.parse_type_in(named)) };
             }
-            self.expect(&TokKind::Star, "`*` after `const`");
+            self.expect(&TokKind::Star, "`*` or `[]` after `const`");
             return TypeExpr::Ptr { is_const: true, inner: Box::new(self.parse_type_in(named)) };
         }
         if self.eat(&TokKind::Star) {

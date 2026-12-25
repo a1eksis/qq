@@ -6,7 +6,7 @@ parse_dotted_import(p *Parser, ip str, dt_line, dt_col, dt_start uint) str uses 
  err_fix_at(p.ctx, "E010", p.file, dt_line, dt_col, "use '/' in module import paths: 'import a/b'", FX_REPLACE, dt_start, "/", dt_start + 1)
  use sb = str.buf_from(ip)
  while true:
-  seg = p.expect_id("module segment")
+  seg = p.expect_id("module path segment")
   if seg.len > 0 { sb.push_byte('/'); sb.push(seg) }
   if !p.at(TK_DOT) || p.peek_kind(1) != TK_IDENT: break
   dt = p.bump()
@@ -163,11 +163,31 @@ else_cond_msg(sm *Sema, eid uint) str:
   return "cannot use 'else' on a fallible expression (use '!_: ...' or 'catch { _: ... }' for errors, 'else' is for '?T' optionals)"
  "binding with 'else' requires an optional"
 
+_push_current(p *Parser,sb *str.Buf) uses alloc:
+ k=p.peek_kind(0)
+ if k==TK_IDENT { sb.push_byte('\''); sb.push(p.cur().text); sb.push_byte('\'') }
+ else: sb.push(_tok_desc(k))
+
+pkg expected(p *Parser,what str,code str="E010") uses alloc mem io:
+ msg=f"expected {what}, found "
+ _push_current(p,&msg)
+ text=p.ctx.sp.take(&msg)
+ p.perr(text,code)
+
+pkg unexpected_token(p *Parser,code,context str) uses alloc mem io:
+ k=p.peek_kind(0)
+ msg=str.buf_from("unexpected ")
+ _push_current(p,&msg)
+ msg.push_byte(' '); msg.push(context)
+ if code=="E012" && (k in TK_IF,TK_WHILE,TK_FOR,TK_RETURN,TK_FAIL,TK_DEFER,TK_MATCH): msg.push(" (put statements inside a function)")
+ text=p.ctx.sp.take(&msg)
+ p.perr(text,code)
+
 _tok_desc(k uint) str:
  match k:
   TK_EOF: "end of file"
   TK_NL: "newline"
-  TK_INDENT: "unexpected indentation"
+  TK_INDENT: "indentation"
   TK_DEDENT: "dedent"
   TK_INT: "integer"
   TK_FLOAT: "float"
@@ -387,8 +407,7 @@ unexpected_expr(p *Parser) uses alloc mem io:
   skip_ind = true
  else:
   use sb = str.buf_from("expected expression, found ")
-  if k == TK_IDENT { sb.push_byte('\''); sb.push(p.cur().text); sb.push_byte('\'') }
-  else: sb.push(_tok_desc(k))
+  _push_current(p,&sb)
   if k in TK_FAIL,TK_RETURN: _push_nested_handler(p,&sb)
   msg = p.ctx.sp.dup(sb.as_str())
  p.perr(msg, "E010")

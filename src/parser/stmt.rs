@@ -333,7 +333,7 @@ impl Parser<'_> {
         } else {
             (None, first)
         };
-        self.expect(&TokKind::In, "`in`, `,`, or `..`");
+        self.expect(&TokKind::In, if idx_var.is_some() { "`in`" } else { "`in`, `,`, or `..`" });
         let iter = self.parse_expr();
         if idx_var.is_none() {
             let inc = self.eat(&TokKind::DotDotEq);

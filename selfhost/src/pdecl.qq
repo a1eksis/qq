@@ -10,8 +10,10 @@ parse_mod(p *Parser,name str) uint uses alloc mem io:
   p.skip_nl_doc()
   if p.at(TK_EOF): break
   if p.at(TK_IMPORT):
+   errors=p.ctx.errs
    i=_parse_import(p)
    p.ctx.imports.push(i)
+   if p.ctx.errs!=errors && !p.at_stmt_end(): _recover_decl(p)
   else:
    pkg=_eat_pkg(p)
    d=_parse_decl(p)
@@ -49,6 +51,13 @@ _eat_pkg(p *Parser) bool:
  p.restore(mark)
  false
 
+// Consume the malformed header and its body, leaving the next declaration intact.
+_recover_decl(p *Parser):
+ if p.eat(TK_INDENT) { p.recover_indent(); return }
+ if p.eat(TK_DEDENT): return
+ while !(p.peek_kind(0) in TK_NL,TK_SEMI,TK_DEDENT,TK_EOF): p.bump()
+ if p.eat(TK_NL) && p.eat(TK_INDENT): p.recover_indent()
+
 _parse_import(p *Parser) Import:
  t = p.bump()
  ip = ""
@@ -56,13 +65,13 @@ _parse_import(p *Parser) Import:
  else:
   ip = p.expect_id("module path")
   if p.eat(TK_SLASH):
-   part = p.expect_id("module segment")
+   part = p.expect_id("module path segment")
    if !p.at(TK_SLASH): ip = pool.join3(&p.ctx.sp,ip,"/",part)
    else:
     sb = f"{ip}/{part}"
     while p.eat(TK_SLASH):
      sb.push_byte('/')
-     sb.push(p.expect_id("module segment"))
+     sb.push(p.expect_id("module path segment"))
     ip = p.ctx.sp.take(&sb)
   if p.at(TK_DOT) && p.peek_kind(1) == TK_IDENT:
    dt = p.bump()
@@ -74,7 +83,7 @@ _parse_import(p *Parser) Import:
   im = p.ctx.imp_items.len
   while true:
    if !p.at_id():
-    if p.ctx.imp_items.len == im: p.perr("expected symbol name after `:` in import", "E011")
+    if p.ctx.imp_items.len==im || !p.at_stmt_end(): diag_hints.expected(p,"imported symbol","E011")
     break
    nl = p.cur_line(); nc = p.cur_col(); ns = p.bump_str()
    p.ctx.imp_items.push(ImpItem{name=ns line=nl col=nc})
@@ -105,8 +114,8 @@ _parse_decl(p *Parser) Decl:
    if th == 2: return _parse_fn(p, ln, col, false)
    return _parse_const(p, ln, col)
   _:
-   p.perr("unexpected token at top level", "E012")
-   p.bump(); p.recover_line()
+   diag_hints.unexpected_token(p,"E012","at top level")
+   _recover_decl(p)
    return Decl{file=p.file line=ln =col ty=NO val=NO}
 
 _skip_tparams(p *Parser):
@@ -153,7 +162,7 @@ _parse_test(p *Parser, ln, col uint) Decl:
 
 _parse_err_alias(p *Parser, ln, col uint) Decl:
  p.bump()
- nm = p.expect_id("error alias")
+ nm = p.expect_id("error alias name")
  _=p.expect(TK_EQ, "`=`")
  am = p.sc.strs.len; sm = p.sc.strs2.len; tm = p.ctx.err_tys.len
  _parse_err_set(p)
@@ -244,7 +253,15 @@ _parse_iface_method(p *Parser):
  ml = p.cur_line(); mc = p.cur_col()
  _=p.eat(TK_FN)
  pb = p.eat(TK_BANG)
- if !p.at_member_id() { err_code(p.ctx, "E019", p.file, ml, mc, "expected interface method name"); return }
+ if !p.at_member_id():
+  diag_hints.expected(p,"interface method name","E019")
+  depth=0
+  while !p.at_stmt_end():
+   if depth==0 && p.at(TK_COMMA): break
+   if p.at(TK_LPAREN): depth++
+   elif depth>0 && p.at(TK_RPAREN): depth--
+   p.bump()
+  return
  nm = p.expect_member_id("interface method name")
  ps = _parse_params(p, false)
  rt = p.parse_opt_ret()
@@ -311,7 +328,7 @@ _parse_field_grp(p *Parser, stop_rp bool):
  while !p.at_stmt_end() && !p.at(TK_RBRACE) && !(stop_rp && p.at(TK_RPAREN)):
   if p.ctx.fields.len > fm && (p.eat(TK_COLON) || p.starts_ty()) { typed = true; break }
   if !p.at_id():
-   if p.ctx.fields.len == fm: p.perr("expected field name", "E011")
+   if p.ctx.fields.len == fm: diag_hints.expected(p,"field name","E011")
    break
   line = p.cur_line(); col = p.cur_col(); name = p.bump_str()
   p.ctx.fields.push(Field{=name line col})
@@ -329,7 +346,7 @@ _parse_params(p *Parser, allow_def bool) Span:
  _=p.expect(TK_LPAREN, "`(`")
  om = p.ctx.params.len; pm = om
  while true:
-  p.skip_nl_doc()
+  if p.at(TK_SEMI) || p.at(TK_DOC): p.skip_nl_doc()
   if p.at(TK_RPAREN) || p.at_stmt_end(): break
   // Preserve even untyped `use NAME`. Write `use: T` to name the parameter itself.
   uf = p.at_use_param()
@@ -337,7 +354,7 @@ _parse_params(p *Parser, allow_def bool) Span:
   if uf && p.ctx.params.len > pm { dt = p.def_uint(); pm = _param_group(p, pm, dt) }
   typed = p.ctx.params.len > pm && (p.eat(TK_COLON) || _starts_param_type(p))
   if !typed:
-   if !p.at_id() { p.perr("unexpected token in parameter list", "E014"); p.bump(); continue }
+   if !p.at_id() { diag_hints.unexpected_token(p,"E014","in parameter list"); p.bump(); continue }
    line = p.cur_line(); col = p.cur_col(); name = p.bump_str()
    p.ctx.params.push(Param{=name line col def_e=NO use_fields=uf})
    typed = p.eat(TK_COLON) || _starts_param_type(p)

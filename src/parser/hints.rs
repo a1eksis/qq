@@ -317,12 +317,25 @@ impl Parser<'_> {
         true
     }
 
-    pub(super) fn tok_desc(&self) -> String {
+    pub(super) fn expected(&mut self, code: &'static str, what: &str) {
+        self.diags.error(code, self.cur().span, format!("expected {what}, found {}", self.tok_desc()));
+    }
+
+    pub(super) fn unexpected_token(&mut self, code: &'static str, context: &str) {
+        let desc = self.tok_desc();
+        let hint = if code == "E012" && matches!(self.cur().kind, TokKind::If | TokKind::While | TokKind::For
+            | TokKind::Return | TokKind::Fail | TokKind::Defer | TokKind::Match) {
+            " (put statements inside a function)"
+        } else { "" };
+        self.diags.error(code, self.cur().span, format!("unexpected {desc} {context}{hint}"));
+    }
+
+    fn tok_desc(&self) -> String {
         if self.pending_eq() { return "'='".into(); }
         match &self.cur().kind {
             TokKind::Eof => "end of file".into(),
             TokKind::Newline => "newline".into(),
-            TokKind::Indent => "unexpected indentation".into(),
+            TokKind::Indent => "indentation".into(),
             TokKind::Dedent => "dedent".into(),
             TokKind::Ident(s) => format!("'{s}'"),
             TokKind::Int(_) => "integer".into(),
@@ -380,7 +393,7 @@ impl Parser<'_> {
         }
     }
 
-    fn recover_indent(&mut self) {
+    pub(super) fn recover_indent(&mut self) {
         let mut levels = 1u32;
         while levels > 0 && !self.at(&TokKind::Eof) {
             match self.bump().kind {

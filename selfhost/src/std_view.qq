@@ -3,8 +3,8 @@
 
 import ast.*; import doc.*; import pool.*; import sigs.*
 
-_has_doc_above(src str, li const *LineIdx, ln uint) bool:
- doc.start_line(src, li, ln) < ln
+_has_doc_above(src str, li const *LineIdx, ln, col uint) bool:
+ doc.start_line(src, li, ln, col) < ln
 
 _mark_te(ctx const *Ctx, tid uint, tmap const *map.StrMap, keep *Vec<byte>, skip_ptr bool):
  if tid == NO || tid >= ctx.tys.len: return
@@ -99,7 +99,7 @@ _compute_pub_types(ctx const *Ctx, m Mod, src str, li const *LineIdx, tmap *map.
   _mark_fn_sig(ctx, fd, tmap, keep)
  for i..n:
   dl = ctx.decls[tdecls[i]]
-  if src.len > 0 && _has_doc_above(src, li, dl.line): (*keep)[i] = 1
+  if src.len > 0 && _has_doc_above(src, li, dl.line, dl.col): (*keep)[i] = 1
  _propagate_types(ctx, m, &tdecls, tmap, keep)
  // Mark types only pointed to by pointer fields of kept structs (e.g. ArcBox, PoolState).
  use ptr_back = vec.zeros<byte>(n)
@@ -219,9 +219,9 @@ _push_mod_doc_text(src str, li const *LineIdx, first_decl_line uint, sb *Buf) us
   sb.push("/// "); sb.push(t); sb.push_byte('\n')
   emitted++
 
-_collect_doc_compact(src str, li const *LineIdx, ln uint, out *Buf) bool uses alloc:
+_collect_doc_compact(src str, li const *LineIdx, ln, col uint, out *Buf) bool uses alloc:
  out.clear()
- st = doc.start_line(src, li, ln)
+ st = doc.start_line(src, li, ln, col)
  if st == ln: return false
  for cur in st..ln:
   t = doc.strip_doc(get_line(src, li, cur))
@@ -230,12 +230,12 @@ _collect_doc_compact(src str, li const *LineIdx, ln uint, out *Buf) bool uses al
   out.push(t)
  out.len > 0
 
-_push_inline_doc(src str, li const *LineIdx, ln uint, tmp *Buf, sb *Buf) uses alloc:
- if src.len == 0 || !_collect_doc_compact(src, li, ln, tmp): return
+_push_inline_doc(src str, li const *LineIdx, ln, col uint, tmp *Buf, sb *Buf) uses alloc:
+ if src.len == 0 || !_collect_doc_compact(src, li, ln, col, tmp): return
  sb.push("  /// "); sb.push(tmp.as_str())
 
-_push_jdoc(src str, li const *LineIdx, ln uint, tmp *Buf, sb *Buf) uses alloc:
- if src.len == 0 || !_collect_doc_compact(src, li, ln, tmp): return
+_push_jdoc(src str, li const *LineIdx, ln, col uint, tmp *Buf, sb *Buf) uses alloc:
+ if src.len == 0 || !_collect_doc_compact(src, li, ln, col, tmp): return
  sb.push(",\"doc\":"); push_jstr(sb, tmp.as_str())
 
 _push_jmod_doc(src str, li const *LineIdx, first_decl_line uint, tmp *Buf, sb *Buf) uses alloc:
@@ -282,7 +282,7 @@ _fmt_std_json(ctx *Ctx, show_all bool, sb *Buf) uses alloc mem:
    if dl.val != NO && dl.val < ctx.exprs.len && (ctx.exprs[dl.val].kind in EK_INT, EK_FLOAT, EK_BOOL, EK_CHAR, EK_STR, EK_UNARY, EK_IDENT, EK_BINARY, EK_CAST):
     tmp.clear(); doc_expr.write(ctx, dl.val, 0, &tmp)
     sb.push(",\"val\":"); push_jstr(sb, tmp.as_str())
-   _push_jdoc(src, &li, dl.line, &dtmp, sb)
+   _push_jdoc(src, &li, dl.line, dl.col, &dtmp, sb)
    jline(sb, dl.line, true); sb.push_byte('}')
   if sc: sb.push_byte(']')
   for di..m.decl_n:
@@ -290,7 +290,7 @@ _fmt_std_json(ctx *Ctx, show_all bool, sb *Buf) uses alloc mem:
    if dl.kind != DK_GLOBAL || (!show_all && !pub_decl(dl)): continue
    j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":")
    if dl.ty != NO { sb.push_byte('"'); fmt_te_to(ctx, dl.ty, sb); sb.push_byte('"') } else: sb.push("\"uint\"")
-   _push_jdoc(src, &li, dl.line, &dtmp, sb)
+   _push_jdoc(src, &li, dl.line, dl.col, &dtmp, sb)
    jline(sb, dl.line, true); sb.push_byte('}')
   if sg: sb.push_byte(']')
   for di..m.decl_n:
@@ -298,7 +298,7 @@ _fmt_std_json(ctx *Ctx, show_all bool, sb *Buf) uses alloc mem:
    if dl.kind != DK_ENUM || (!show_all && (!pub_decl(dl) || !_keep_type(&tmap, &keep, dl.name, false))): continue
    if dl.b != 0: templates.set(dl.name, m.decl_s + di)
    j_open(sb, &se, "enums"); j_enum(ctx, dl, opts, sb)
-   if has_src && _collect_doc_compact(src, &li, dl.line, &dtmp):
+   if has_src && _collect_doc_compact(src, &li, dl.line, dl.col, &dtmp):
     sb.truncate(sb.len - 1); sb.push(",\"doc\":"); push_jstr(sb, dtmp.as_str()); sb.push_byte('}')
   if se: sb.push_byte(']')
   use ifaces = vec.new<uint>()
@@ -322,11 +322,11 @@ _fmt_std_json(ctx *Ctx, show_all bool, sb *Buf) uses alloc mem:
       sb.push(",\"ty\":\""); fmt_te_to(ctx, fl.ty, sb); sb.push("\"}")
     if ff: sb.push_byte(']')
     elif dl.d > 0: sb.push(",\"opaque\":true")
-    _push_jdoc(src, &li, dl.line, &dtmp, sb)
+    _push_jdoc(src, &li, dl.line, dl.col, &dtmp, sb)
     jline(sb, dl.line, true); sb.push_byte('}')
    else:
     j_struct(ctx, dl, opts, sb)
-    if has_src && _collect_doc_compact(src, &li, dl.line, &dtmp):
+    if has_src && _collect_doc_compact(src, &li, dl.line, dl.col, &dtmp):
      sb.truncate(sb.len - 1); sb.push(",\"doc\":"); push_jstr(sb, dtmp.as_str()); sb.push_byte('}')
   if ss: sb.push_byte(']')
   j_ifaces(ctx, mi, ifaces.as_slice(), opts, sb, &tmp)
@@ -338,7 +338,7 @@ _fmt_std_json(ctx *Ctx, show_all bool, sb *Buf) uses alloc mem:
    if fd.recv.len > 0 && fd.rtp_n == 0:
     if idx = templates.get(fd.recv) { rec = ctx.decls[idx]; fd.rtp_s = rec.a; fd.rtp_n = rec.b }
    j_open(sb, &sf, "fns"); j_fn(ctx, fd, opts, sb, &tmp, &aliases)
-   if has_src && _collect_doc_compact(src, &li, fd.line, &dtmp):
+   if has_src && _collect_doc_compact(src, &li, fd.line, fd.col, &dtmp):
     sb.truncate(sb.len - 1); sb.push(",\"doc\":"); push_jstr(sb, dtmp.as_str()); sb.push_byte('}')
   if sf: sb.push_byte(']')
   sb.push_byte('}')
@@ -371,7 +371,7 @@ format_std_modules(ctx *Ctx, as_json, show_all bool) Buf uses alloc mem:
    if dl.is_pkg: sb.push("pkg ")
    if _fmt_std_decl(ctx, dl, show_all, &sb):
     push_loc_p(ctx, &sb, dl.file, m.file, dl.line, true, pref)
-    if !show_all: _push_inline_doc(src, &li, dl.line, &dtmp, &sb)
+    if !show_all: _push_inline_doc(src, &li, dl.line, dl.col, &dtmp, &sb)
     sb.push_byte('\n')
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
@@ -381,6 +381,6 @@ format_std_modules(ctx *Ctx, as_json, show_all bool) Buf uses alloc mem:
    if fd.is_pkg: sb.push("pkg ")
    fmt_ast_fn_to(ctx, fd, &sb)
    push_loc_p(ctx, &sb, fd.file, m.file, fd.line, true, pref)
-   if !show_all: _push_inline_doc(src, &li, fd.line, &dtmp, &sb)
+   if !show_all: _push_inline_doc(src, &li, fd.line, fd.col, &dtmp, &sb)
    sb.push_byte('\n')
  sb

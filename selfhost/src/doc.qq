@@ -1,4 +1,4 @@
-/// Markdown API documentation generator for `qq doc`.
+/// Markdown and HTML API documentation generator for `qq doc`.
 
 import ast.*; import pool.*; import sigs.*
 pkg is_doc(t str) bool:
@@ -28,12 +28,16 @@ _emit_doc_range(src str, li const *LineIdx, st, en uint, sb *Buf) bool:
   sb.push(t); sb.push_byte('\n')
  true
 
-pkg start_line(src str, li const *LineIdx, ln uint) uint:
+pkg start_line(src str, li const *LineIdx, ln uint, col uint=1) uint:
+ // Only the first declaration on a line can own the preceding doc block.
+ if col>1:
+  line=get_line(src,li,ln)
+  if col>line.len+1||!(str.trim(line[..col-1]) in "", "pkg"): return ln
  while ln > 1 && _is_doc_line(get_line(src, li, ln - 1)): ln--
  ln
 
-pkg emit_doc_above(src str, li const *LineIdx, ln uint, sb *Buf) bool uses alloc:
- st = start_line(src, li, ln)
+pkg emit_doc_above(src str, li const *LineIdx, ln, col uint, sb *Buf) bool uses alloc:
+ st = start_line(src, li, ln, col)
  if st == ln: return false
  _emit_doc_range(src, li, st, ln, sb)
 
@@ -68,26 +72,34 @@ _push_heading(sig str, sb *Buf):
  for _i..ticks: sb.push_byte('`')
  sb.push_byte('\n')
 
-format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) Buf uses alloc mem io:
+format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>, as_html bool) Buf uses alloc mem io:
  use dsp = pool.pool_new()
  use roots = if no_deps: source_path.roots(&dsp,root_files) else: map.str_new()
  est = sm.fns.len * 80 + sm.structs.len * 96 + 256
- sb = str.buf_with_cap(est); tmp = str.buf_with_cap(128); need_gap = false
+ sb = str.buf_with_cap(est); use tmp = str.buf_with_cap(128); need_gap = false
+ use notes = Buf{}; any_module = false
+ if as_html: doc_html.begin(&sb)
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
   if no_std && is_std_mod(sm.ctx, m): continue
   if no_deps && !(m.file < sm.ctx.files.len && roots.has(sm.ctx.files[m.file].path)): continue
-  if sb.len > 0 { sb.push_byte('\n'); need_gap = false }
-  sb.push("# ")
-  for b in m.name:
-   if b in '\\', '`': sb.push_byte('\\')
-   sb.push_byte(b)
-  sb.push_byte('\n')
   has_src = m.file < sm.ctx.files.len
   src = if has_src: sm.ctx.files[m.file].src else: ""
-  li = build_lines(src)
+  use li = build_lines(src)
   first_ln = if m.decl_n > 0: sm.ctx.decls[m.decl_s].line else: 0
-  if has_src && _emit_mod_doc(src, &li, first_ln, &sb): need_gap = true
+  if as_html:
+   any_module = true
+   notes.clear()
+   if has_src: _ = _emit_mod_doc(src, &li, first_ln, &notes)
+   doc_html.section(&sb, mi, m.name, m.is_std, notes.as_str())
+  else:
+   if sb.len > 0 { sb.push_byte('\n'); need_gap = false }
+   sb.push("# ")
+   for b in m.name:
+    if b in '\\', '`': sb.push_byte('\\')
+    sb.push_byte(b)
+   sb.push_byte('\n')
+   if has_src && _emit_mod_doc(src, &li, first_ln, &sb): need_gap = true
   for di..m.decl_n:
    dl = sm.ctx.decls[m.decl_s + di]
    if dl.kind == ast.DK_TEST || dl.kind == 0: continue
@@ -95,9 +107,17 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) Buf us
    tmp.clear()
    ok = if dl.kind == ast.DK_FN: fmt_fn_decl(sm, mi, dl, &tmp) else: fmt_decl_sig_to(sm, mi, dl, true, true, &tmp)
    if !ok: continue
+   if as_html:
+    notes.clear()
+    if has_src: _ = emit_doc_above(src, &li, dl.line, dl.col, &notes)
+    recv = if dl.kind == DK_FN: sm.ctx.fndecls[dl.a].recv else: ""
+    doc_html.item(&sb, mi, recv, dl.name, tmp.as_str(), notes.as_str())
+    continue
    if need_gap { sb.push_byte('\n'); need_gap = false }
    _push_heading(tmp.as_str(), &sb)
-   if has_src && emit_doc_above(src, &li, dl.line, &sb): need_gap = true
+   if has_src && emit_doc_above(src, &li, dl.line, dl.col, &sb): need_gap = true
+  if as_html: sb.push("</section>\n")
+ if as_html: doc_html.finish(&sb, any_module)
  sb
 
 // --- Fast AST-only trust scan and `sigs --no-deps` ---

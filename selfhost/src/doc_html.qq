@@ -1,0 +1,170 @@
+/// Offline HTML for the same public declarations as Markdown.
+import std/html
+
+pkg begin(out *Buf) uses alloc:
+ out.push(r"<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>qq API reference</title>
+<style>
+:root{color-scheme:light dark;--paper:#fbfcfa;--ink:#182f29;--muted:#53665f;--link:#00634c;--rule:#d8e2dc;--tint:#eaf5ee}
+@media(prefers-color-scheme:dark){
+ :root{--paper:#111c19;--ink:#e0ebe7;--muted:#adbfba;--link:#82dfbf;--rule:#30413c;--tint:#1e352e}
+}
+*{box-sizing:border-box}
+[hidden]{display:none}
+body{font:16px/1.55 system-ui,sans-serif;margin:auto;background:var(--paper);color:var(--ink);max-width:76rem;padding:0 4vw}
+a{color:var(--link);text-decoration:none}
+a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--link);outline-offset:3px}
+header{position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:2rem;padding:1rem 0}
+h1{font-size:1.12rem;white-space:nowrap;margin:0}
+h1 b{color:var(--link);font-size:1.4rem;margin-right:.5rem}
+#search:not([hidden]){flex:1;display:flex;align-items:center;gap:1rem}
+input{font:inherit;width:100%;min-width:0;background:var(--tint);color:inherit;border:1px solid var(--rule);border-radius:.4rem;padding:.45rem .75rem}
+output{white-space:nowrap;font-size:.88rem;color:var(--muted)}
+.layout{display:flex;gap:3rem;align-items:flex-start}
+nav{position:sticky;top:5rem;max-height:calc(100vh - 6rem);overflow:auto;width:13rem;padding-top:1.8rem}
+nav strong{font-size:.75rem;text-transform:uppercase;letter-spacing:.09em;color:var(--muted)}
+nav a{display:block;padding:.3rem 0;overflow-wrap:anywhere}
+main{flex:1;min-width:0;padding-bottom:6rem;overflow-wrap:anywhere}
+section,article{scroll-margin-top:5rem}
+section{padding-top:1.4rem}
+h2{font-size:1.55rem;margin:0 0 .8rem}
+article{padding:1.15rem 0;border-top:1px solid var(--rule)}
+article:target{box-shadow:-.25rem 0 var(--link);padding-left:1rem;background:var(--tint)}
+h3{margin:0;font-size:1rem}
+code,nav a{font: .93em/1.6 ui-monospace,monospace}
+h3 code{font-weight:600;white-space:pre-wrap}
+p{margin:.5rem 0 0;white-space:pre-wrap}
+#empty{margin:1.8rem 0;color:var(--muted)}
+p code{background:var(--tint);padding:.1em .2em;border-radius:.2rem}
+section>p{margin-bottom:1.2rem}
+@media(max-width:44rem){
+ header{display:block;padding:.6rem 0}
+ #search{margin-top:.4rem;gap:.5rem}
+ .layout{display:block}
+ nav{position:static;display:flex;align-items:center;width:auto;gap:1rem;padding:.6rem 0;white-space:nowrap}
+ section,article{scroll-margin-top:7rem}
+}
+@media print{header{position:static}nav,#search{display:none}.layout{display:block}article{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><h1><b>qq</b> API reference</h1>
+<div id='search' role='search' hidden><input type='search' aria-label='Search the API' placeholder='Search the API  /' aria-keyshortcuts='/'><output aria-live='polite'></output></div></header>
+<div class='layout'>
+<nav aria-label='Modules' hidden><strong>Modules</strong></nav>
+<main>
+")
+
+// Delimiters close only on a matching run. Never interpret a comment as markup.
+_notes(out *Buf,text str) uses alloc:
+ if text.len==0: return
+ out.push("<p>")
+ use clean=if str.index_of_byte(text,0)!=none: str.replace_all(text,"\0","\\0") else: Buf{}
+ s=str.trim_right(if clean.len>0: clean.as_str() else: text)
+ pos=0;start=0;open=0;width=0
+ while pos<s.len:
+  if width==0&&s[pos]=='\\'&&pos+1<s.len&&s[pos+1] in '`','\\':
+   html.push_escaped(out,s[start..pos])
+   start=pos+1;pos+=2
+   continue
+  if s[pos]!='`' { pos++;continue }
+  run=pos
+  while pos<s.len&&s[pos]=='`': pos++
+  if width==0 { open=run;width=pos-run }
+  elif pos-run==width:
+   html.push_escaped(out,s[start..open])
+   out.push("<code>")
+   html.push_escaped(out,s[open+width..run])
+   out.push("</code>")
+   start=pos;width=0
+ html.push_escaped(out,s[start..])
+ out.push("</p>\n")
+
+pkg section(out *Buf,mi uint,name str,std_mod bool,notes str) uses alloc:
+ out.push(f"<section id='m{mi}'><h2><a href='#m{mi}'>")
+ if std_mod: out.push("std/")
+ html.push_escaped(out,name)
+ out.push("</a></h2>\n")
+ _notes(out,notes)
+
+// Receivers and declaration names are identifiers. Module stems can be arbitrary filenames.
+pkg item(out *Buf,mi uint,recv,name,sig,notes str) uses alloc:
+ prefix=if recv.len>0: "." else: ""
+ id=f"m{mi}.{recv}{prefix}{name}"
+ out.push(f"<article id='{id}'><h3><a href='#{id}'><code>")
+ html.push_escaped(out,sig)
+ out.push("</code></a></h3>\n")
+ _notes(out,notes)
+ out.push("</article>\n")
+
+pkg finish(out *Buf,any_module bool) uses alloc:
+ if !any_module: out.push("<p>No modules match the selected options.</p>")
+ out.push(r"<p id='empty' hidden='hidden'>No matches. Try a shorter name or press Escape to clear the search.</p>
+</main>
+</div>
+<script>
+const nav = document.querySelector('nav')
+const search = document.querySelector('#search')
+const input = search.querySelector('input')
+const empty = document.querySelector('#empty')
+const statusLine = search.querySelector('output')
+const modules = Array.from(document.querySelectorAll('section'), section => {
+  const link = section.querySelector('h2 a').cloneNode(true)
+  nav.append(link)
+  const name = link.textContent.toLowerCase()
+  const intro = section.querySelector(':scope > p')
+  const summary = name + (intro ? ' ' + intro.textContent.toLowerCase() : '')
+  const rows = Array.from(section.querySelectorAll('article'), row => {
+    const symbol = row.id.slice(section.id.length + 1)
+    const text = name + '.' + symbol.toLowerCase() + ' ' + row.textContent.toLowerCase()
+    return {row, text}
+  })
+  return {section, link, summary, rows}
+})
+function filter() {
+  const terms = input.value.toLowerCase().trim().split(/\s+/)
+  const matches = text => terms.every(term => text.includes(term))
+  let count = 0
+  let found = false
+  for (const {section, link, summary, rows} of modules) {
+    let visible = matches(summary)
+    for (const {row, text} of rows) {
+      row.hidden = !matches(text)
+      if (!row.hidden) { visible = true; count++ }
+    }
+    section.hidden = link.hidden = !visible
+    if (visible) found = true
+  }
+  empty.hidden = found
+  statusLine.textContent = count === 1 ? '1 symbol' : count + ' symbols'
+}
+if (modules.length) {
+  nav.hidden = search.hidden = false
+  filter()
+  input.addEventListener('input', () => { filter(); window.scrollTo(0, 0) })
+  document.addEventListener('keydown', event => {
+    if (event.ctrlKey || event.altKey || event.metaKey) return
+    if (event.key === '/' && document.activeElement !== input) {
+      event.preventDefault()
+      input.select()
+    }
+    if (event.key === 'Enter' && document.activeElement === input) {
+      const link = document.querySelector('article:not([hidden]) a')
+      if (link) { link.focus(); link.click() }
+    }
+    if (event.key === 'Escape' && input.value) {
+      input.value = ''
+      filter()
+      input.blur()
+    }
+  })
+}
+</script>
+</body>
+</html>
+")

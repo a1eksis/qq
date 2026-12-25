@@ -1,0 +1,17 @@
+/// A questionless one-record response still needs DNS name compression state.
+import std/bytes
+import std/dns
+import std/str
+
+test "SOA RNAME can point to MNAME in a questionless one-record response":
+ w = bytes.writer()
+ w.u16_be(7); w.u16_be(0x8180); w.u16_be(0); w.u16_be(1); w.u32_be(0)
+ w.str("\x01a\x00")
+ w.u16_be(dns.TYPE_SOA); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(28)
+ w.str("\x02ns\x01a\x00"); w.u16_be(0xc019)
+ for _..5: w.u32_be(1)
+ m = dns.decode(w.as_str())?
+ assert(m.questions.len == 0 && m.answers.len == 1)
+ target = str.buf_new()
+ end = dns.decode_name(w.as_str(), m.answers[0].rdata_off + 6, &target)?
+ assert(end == m.answers[0].rdata_off + 8 && target.as_str() == "ns.a")

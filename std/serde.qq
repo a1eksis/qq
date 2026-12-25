@@ -104,7 +104,7 @@ _bin_get_str(data const []byte, pos *uint) str!SerdeErr:
 
 /// Appends RFC 8259 JSON encoding of `*v` to `out` using compile-time reflection.
 to_json<T>(v const *T, out *str.Buf) uses alloc:
- if T.kind == "struct" && T.name == "Buf" && T.has_close: json.push_str(out, v.as_str())
+ if T.type_id == str.Buf.type_id: json.push_str(out, v.as_str())
  elif T.kind == "struct":
   out.push_byte('{')
   for i, f in T.fields { if i > 0: out.push_byte(','); json.push_str(out, f.name); out.push_byte(':'); to_json(f.ptr(v), out) }
@@ -141,7 +141,7 @@ _from_json_opt<U>(src str, pos *uint, dst *?U, strict bool, remaining uint) !Ser
  drop_val(dst); *dst = x
 
 _from_json_val<T>(src str, pos *uint, dst *T, strict bool, remaining uint) !SerdeErr uses alloc:
- if T.kind == "struct" && T.name == "Buf" && T.has_close: _parse_buf_str(src, pos, dst)?
+ if T.type_id == str.Buf.type_id: _parse_buf_str(src, pos, dst)?
  elif T.kind == "struct":
   if remaining == 0: fail baddepth
   _expect_ch(src, pos, '{')?; *pos += 1
@@ -252,7 +252,7 @@ from_json_partial<T>(src str) T!SerdeErr uses alloc { out T; from_json_into(src,
 
 /// Appends deterministic compact little-endian binary encoding of `*v` to `out`.
 to_bin<T>(v const *T, out *str.Buf) uses alloc:
- if T.kind == "struct" && T.name == "Buf" && T.has_close: _bin_put_str(out, v.as_str())
+ if T.type_id == str.Buf.type_id: _bin_put_str(out, v.as_str())
  elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: to_bin(f.ptr(v), out)
  elif T.kind == "array": for i..(*v).len: to_bin(&(*v)[i], out)
  elif T.kind == "opt":
@@ -282,7 +282,7 @@ _from_bin_opt<U>(data const []byte, pos *uint, dst *?U) !SerdeErr uses alloc:
  drop_val(dst); *dst = x
 
 _from_bin_at<T>(data const []byte, pos *uint, dst *T) !SerdeErr uses alloc:
- if T.kind == "struct" && T.name == "Buf" && T.has_close { s = _bin_get_str(data, pos)?; dst.clear(); dst.push(s) }
+ if T.type_id == str.Buf.type_id { s = _bin_get_str(data, pos)?; dst.clear(); dst.push(s) }
  elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: _from_bin_at(data, pos, f.ptr(dst))?
  elif T.kind == "array": for i..(*dst).len: _from_bin_at(data, pos, &(*dst)[i])?
  elif T.kind == "opt": _from_bin_opt(data, pos, dst)?
@@ -314,7 +314,7 @@ from_bin<T>(data const []byte) T!SerdeErr uses alloc { out T; from_bin_into(data
 
 /// Compile-time reflected structural equality over structs, `str.Buf`, tuples, arrays, optionals, and scalars.
 eq<T>(a, b const *T) bool:
- if T.kind == "struct" && T.name == "Buf" && T.has_close: a.as_str() == b.as_str()
+ if T.type_id == str.Buf.type_id: a.as_str() == b.as_str()
  elif T.kind == "struct" || T.kind == "tuple":
   for f in T.fields { if !eq(f.ptr(a), f.ptr(b)): return false }
   true

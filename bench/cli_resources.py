@@ -196,9 +196,9 @@ def check(qq, tmp):
     version = '[[version]]\nnum="1.0.0"\nsource="dir:dist"\ndeps=["beta"]\n'
     index = tmp / "index/alpha.toml"
     index.write_text(version.replace('["beta"]', '["beta",, "gamma"]'))
-    assert "idx_bad_deps" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
+    assert "idx_bad_deps" in run("add", "alpha@2.0.0", "--dry-run", "--json", cwd=tmp, code=1)
     index.write_text(version * 2)
-    assert "idx_dup_ver" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
+    assert "idx_dup_ver" in run("add", "alpha@2.0.0", "--dry-run", "--json", cwd=tmp, code=1)
 
     # Exercise nested dependencies and mixed-size reads in hashing, auditing and signatures.
     run("init", "--lib", "beta", cwd=tmp)

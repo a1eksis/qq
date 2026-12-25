@@ -375,23 +375,25 @@ def check_local_pkg_identity(qq, work):
     assert limited.returncode == 1 and not limited.stderr, limited
     assert json.loads(limited.stdout) == dict(ok=False, err="resolve_limit_metadata"), limited.stdout
 
-    # Latest must follow numeric core and prerelease identifier precedence.
+    # A prerelease needs a bound with the same core. Exercise identifier precedence
+    # separately from latest, which must ignore even higher prereleases.
     registry, version_app = work / "version_registry", work / "version_app"
     (registry / "index").mkdir(parents=True)
     version_app.mkdir()
-    cases = {
-        "alpha": (["1.0.0-alpha.2", "1.0.0-alpha.10"], "1.0.0-alpha.10"),
-        "prekind": (["1.0.0-alpha.10", "1.0.0-alpha.beta"], "1.0.0-alpha.beta"),
-        "stable": (["1.0.0-rc.1", "1.0.0"], "1.0.0"),
-        "numeric": (["1.0.9", "1.0.10"], "1.0.10"),
-        "wide": (["1.0.0-alpha.9999999999999999999",
-                  "1.0.0-alpha.18446744073709551616"],
-                 "1.0.0-alpha.18446744073709551616"),
-        "metadata": (["v1.2.3+build.007"], "v1.2.3+build.007"),
+    prerelease = {
+        "alpha": ("1.0.0-alpha.2", "1.0.0-alpha.10"),
+        "prekind": ("1.0.0-alpha.10", "1.0.0-alpha.beta"),
+        "wide": ("1.0.0-alpha.9999999999999999999", "1.0.0-alpha.18446744073709551616"),
     }
+    cases = {name: (f">{lo}", [hi, lo], hi) for name, (lo, hi) in prerelease.items()}
+    cases.update({
+        "stable": ("latest", ["1.0.0-rc.1", "1.0.0", "2.0.0-rc.1"], "1.0.0"),
+        "numeric": ("latest", ["1.0.9", "1.0.10"], "1.0.10"),
+        "metadata": ("latest", ["v1.2.3+build.007"], "v1.2.3+build.007"),
+    })
     manifest = ['name="versions"', "[deps]"]
-    for name, (versions, _) in cases.items():
-        manifest.append(f'{name}="latest"')
+    for name, (request, versions, _) in cases.items():
+        manifest.append(f'{name}="{request}"')
         rows = []
         for version in versions:
             rel = f"dist/{name}/{version}"
@@ -408,7 +410,7 @@ def check_local_pkg_identity(qq, work):
     assert result.returncode == 0 and not result.stderr, result
     assert json.loads(result.stdout)["n"] == len(cases), result.stdout
     lock_text = (version_app / "qq.lock").read_text()
-    for name, (_, expected) in cases.items():
+    for name, (_, _, expected) in cases.items():
         assert f'name = "{name}"\nversion = "{expected}"' in lock_text, (name, expected, lock_text)
 
     # Invalid SemVer index entries must never participate in latest selection.

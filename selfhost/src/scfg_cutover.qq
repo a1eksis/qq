@@ -41,8 +41,22 @@ _init_ty_flags(sm *Sema) uses alloc mem:
  for i..ne: owning.push(if drop_plan.explicit_close_recv(sm, RECV_ENUM | i): 1 else: 0)
  safety_flags.propagate(sm, &owning, &has_ar)
 
-validate_cutover(sm *Sema) uses alloc mem io:
- _init_ty_flags(sm)
+validate_cutover(fc *chk.FnCtx) uses alloc mem io:
+ sm=fc.sm; start=0
+ while true:
+  _init_ty_flags(sm)
+  if sm.ctx.errs!=0 || start>=sm.fns.len: break
+  end=sm.fns.len
+  pend0=sm.drops.pend_drops.len
+  scfg_drop_effects.collect(sm,start,end)
+  chk.resolve_drops(fc,start,end,pi=pend0)
+  fc.in_fp=false
+  if sm.fns.len==end: break
+  start=end
+  while start<sm.fns.len && drop_plan.is_helper(sm,start): start++
+  if start<sm.fns.len:
+   if !chk.infer_new_suffix(fc,start): return
+   owned.materialize(sm)
  use sum=build_summaries(sm,const_validation=true)
  use vf=validate_facts.from_scfg(sm, &sum)
  validate.check_globals(sm, &vf)

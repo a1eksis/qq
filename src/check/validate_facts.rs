@@ -38,8 +38,13 @@ pub(super) fn from_scfg(tys_len: usize, facts: &Facts, sum: &Summary) -> Validat
     ValidationFacts { constants: ConstFacts { fns }, move_types }
 }
 
+enum CutoverInputs {
+    Resolve(Vec<implicit::Owner>),
+    Ready(ValidationFacts),
+}
+
 impl Checker<'_> {
-    pub(super) fn validate_cutover(&mut self, arena: &mut Arena, modules: &[Module]) {
+    fn cutover_inputs(&mut self, arena: &mut Arena, modules: &[Module], start: usize) -> CutoverInputs {
         let mut checked = Checked {
             library_mode: self.library_mode,
             types: std::mem::take(&mut self.types),
@@ -74,8 +79,14 @@ impl Checker<'_> {
         };
         let mut scfg_facts = Facts::new(&checked);
         scfg_facts.const_validation = true;
-        let sums = super::scfg::summary::build_summaries(&checked, self.sm, &scfg_facts);
-        let vfacts = from_scfg(checked.types.tys.len(), &scfg_facts, &sums);
+        let owners = if start >= checked.fn_bodies.len() || self.diags.has_errors() { Vec::new() } else {
+            scfg::drop_effects::collect(&checked, self.sm, &scfg_facts, start, &self.expr_has_err, &self.expr_err)
+        };
+        // Only the final specialization wave needs whole-program summaries.
+        let inputs = if owners.is_empty() {
+            let sums = scfg::summary::build_summaries(&checked, self.sm, &scfg_facts);
+            CutoverInputs::Ready(from_scfg(checked.types.tys.len(), &scfg_facts, &sums))
+        } else { CutoverInputs::Resolve(owners) };
         self.types = checked.types;
         self.fns = checked.fns;
         self.fn_bodies = checked.fn_bodies;
@@ -92,6 +103,28 @@ impl Checker<'_> {
         self.expr_iface_box = checked.expr_iface_box;
         self.erased.generated = checked.erased_generated;
         *arena = std::mem::take(&mut checked.program.arena);
+        inputs
+    }
+
+    pub(super) fn validate_cutover(&mut self, arena: &mut Arena, modules: &[Module], ctx: &mut fx::FnCtx) {
+        let mut start = 0;
+        let vfacts = loop {
+            let end = self.fn_bodies.len();
+            let owners = match self.cutover_inputs(arena, modules, start) {
+                CutoverInputs::Ready(facts) => break facts,
+                CutoverInputs::Resolve(owners) => owners,
+            };
+            for mut owner in owners {
+                owner.method = self.lookup_close_fn(arena, owner.ty, owner.span, true);
+                self.drops.implicit.owners.push(owner);
+            }
+            if self.fn_bodies.len() > end {
+                if !self.infer_close_suffix(arena, ctx, end) { return; }
+                self.materialize_owned(arena);
+            }
+            start = end;
+        };
+        self.link_implicit_drops(arena, ctx);
         self.validate_globals(arena, &vfacts);
         for bi in 0..self.fn_bodies.len() {
             let fid = self.fn_bodies[bi].0;

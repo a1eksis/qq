@@ -401,21 +401,37 @@ impl Checker<'_> {
             indirect |= sum.indirect_close;
             indirect |= self.check_safety(arena, start, sum);
             if end == self.fn_bodies.len() { break; }
-            self.flush_pending_mono(arena);
-            if let Err(span) = self.infer_bodies(arena, ctx, end) {
-                self.diags.error("E116", span, "type inference did not converge, add an explicit type");
-                return;
-            }
-            self.propagate_effects();
-            let mut i = end;
-            while i < self.fn_bodies.len() {
-                self.check_fn(arena, ctx, i, true);
-                self.flush_pending_mono(arena);
-                i += 1;
-            }
+            if !self.infer_close_suffix(arena, ctx, end) { return; }
             start = end;
         }
         // Link implicit drops before re-running safety so cleanup effects propagate first.
+        let drop_state = self.link_implicit_drops(arena, ctx);
+        if (indirect || drop_state) && !self.drops.implicit.owners.is_empty() && !self.diags.has_errors() {
+            let sum = self.compute_summaries(arena);
+            self.drops.implicit = Plans::default();
+            let warn_leaks = std::mem::take(&mut self.warn_leaks); // The first pass reported each projection.
+            self.check_safety(arena, 0, sum);
+            self.warn_leaks = warn_leaks;
+        }
+    }
+
+    pub(super) fn infer_close_suffix(&mut self, arena: &mut Arena, ctx: &mut super::fx::FnCtx, end: usize) -> bool {
+        self.flush_pending_mono(arena);
+        if let Err(span) = self.infer_bodies(arena, ctx, end) {
+            self.diags.error("E116", span, "type inference did not converge, add an explicit type");
+            return false;
+        }
+        self.propagate_effects();
+        let mut i = end;
+        while i < self.fn_bodies.len() {
+            self.check_fn(arena, ctx, i, true);
+            self.flush_pending_mono(arena);
+            i += 1;
+        }
+        true
+    }
+
+    pub(super) fn link_implicit_drops(&mut self, arena: &Arena, ctx: &mut super::fx::FnCtx) -> bool {
         let (mut needed, mut drop_state) = (self.has_erased_cleanup(), false);
         for i in 0..self.drops.implicit.owners.len() {
             let owner = self.drops.implicit.owners[i];
@@ -434,12 +450,6 @@ impl Checker<'_> {
                 for gi in 0..self.globals.len() { self.check_global_init(arena, ctx, gi, true); }
             }
         }
-        if (indirect || drop_state) && !self.drops.implicit.owners.is_empty() && !self.diags.has_errors() {
-            let sum = self.compute_summaries(arena);
-            self.drops.implicit = Plans::default();
-            let warn_leaks = std::mem::take(&mut self.warn_leaks); // The first pass reported each projection.
-            self.check_safety(arena, 0, sum);
-            self.warn_leaks = warn_leaks;
-        }
+        drop_state
     }
 }

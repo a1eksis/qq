@@ -6,6 +6,7 @@ mod global;
 #[cfg(test)]
 mod dropval_tests;
 mod cleanup;
+pub(super) mod drop_effects;
 pub(super) mod summary;
 mod summary_ast;
 mod solve;

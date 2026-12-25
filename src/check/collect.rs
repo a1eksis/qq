@@ -165,7 +165,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         if c.types.structs.len() + c.types.enums.len() > ntypes { c.check_type_cycles(); }
         if c.reported_cycles.is_empty() && opts.safety_cfg_cutover {
             c.materialize_owned(&mut arena);
-            c.validate_cutover(&mut arena, &modules);
+            c.validate_cutover(&mut arena, &modules, &mut ctx);
         } else if c.reported_cycles.is_empty() { c.complete_drops(&mut arena, &mut ctx); }
         c.report_effects(&arena, &mut ctx);
         c.check_erased_effects();

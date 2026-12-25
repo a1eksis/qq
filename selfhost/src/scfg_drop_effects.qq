@@ -1,0 +1,316 @@
+/// Find cleanup calls before resolving closure effect bounds.
+/// At a join an owner may still be live if another path transferred it.
+import ast.*; import tys.*; import scfg_ir.*; import drop_plan; import drop_live; import std/vec; import std/map
+
+_local(cfg const *Scfg,id,params uint) uint:
+ if id>=cfg.places.len: return NO
+ p=cfg.places[id]
+ if p.projection_n!=0: return NO
+ if p.root_kind==SC_ROOT_LOCAL: return p.root
+ if p.root_kind==SC_ROOT_PARAM && p.root>0 && p.root<=params: return p.root-1
+ NO
+
+_mask(slot,base,tracked uint) uint:
+ if slot<base || slot>=base+64: 0 else: tracked & (1<<(slot-base))
+
+// Lowering retains a failure edge for every try and a fallthrough edge
+// after the final match arm. Only count exits allowed by the typed source.
+_impossible_exit(sm *Sema,cfg const *Scfg,o ScfgOp,sources const *Vec<uint>,matches *map.U64Map) bool uses alloc:
+ id=o.origin_expr
+ if o.target==o.target2 || o.src>=sources.len || id>=sm.ctx.exprs.len: return false
+ e=sm.ctx.exprs[id]
+ if o.flags!=0: return e.kind==EK_TRY && !drop_live.try_can_exit(sm,id,e.a)
+ scrut=NO; start=0; n=0
+ if e.kind==EK_MATCH && sources[o.src]==e.a:
+  scrut=e.a; start=e.b; n=e.c
+ elif sid=matches.get(id):
+  st=sm.ctx.stmts[sid]
+  if st.line==o.span.line && st.col==o.span.col { scrut=id; start=st.b; n=st.c }
+ if scrut>=sm.einfo.len: return false
+ term=cfg.blocks[o.target2].terminator_op
+ if term<cfg.ops.len:
+  nxt=cfg.ops[term]
+  if nxt.subkind==SC_BRANCH && nxt.src==o.src && nxt.origin_expr==id: return false
+ safety_util.match_is_exhaustive(sm,sm.einfo[scrut].ty,start,n)
+
+// A general may-close summary cannot disarm an owner on every exit.
+_close_arg(sm *Sema,cfg const *Scfg,o ScfgOp,targets const *Vec<uint>) uint uses alloc mem io:
+ if o.target==0 || o.aux>=cfg.values.len: return NO
+ fid=scfg_sum_util.resolved_callee_fid(sm,o.origin_expr)
+ if fid>=sm.fns.len: return NO
+ f=sm.fns[fid]
+ if f.body_n==0: return NO
+ s=sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-1]]
+ if s.kind!=SK_EXPR || !scfg_sum_util.closes_value(sm,s.a): return NO
+ e=sm.ctx.exprs[s.a]; cal=sm.ctx.exprs[e.a]
+ base=if cal.kind==EK_FIELD: cal.a elif e.ival!=0: sm.ctx.cargs[e.d].val else: NO
+ if base>=sm.einfo.len || sm.einfo[base].rk!=RK_LOCAL: return NO
+ call=sm.ctx.exprs[o.origin_expr]; pi=sm.einfo[base].r1
+ for i..call.ival:
+  if param_index(sm,fid,sm.ctx.cargs[call.d+i],i)!=pi: continue
+  arg=cfg.values[o.aux+i]
+  if arg>=targets.len || targets[arg]==NO: return NO
+  if f.body_n==1: return targets[arg]
+  // Require a straight-line prefix and the original parameter at the close.
+  use inner=scfg_lower.lower_fn(sm,fid)
+  if inner.failed || inner.blocks.len!=1: return NO
+  for step in inner.ops:
+   if step.kind==SC_CLOSE && step.origin_expr==s.a && _local(&inner,step.place,f.par_n)==pi: return targets[arg]
+   if (step.kind in SC_EXIT,SC_CALL,SC_CLOSE) || _local(&inner,step.dst,f.par_n)==pi || (step.kind==SC_BORROW && _local(&inner,step.place,f.par_n)==pi): return NO
+ NO
+
+struct _Event: index,slot uint, kind byte
+_CLEANUP=1; _PROPAGATE=2; _STRANDED=3
+struct _Field: parent,source,time uint
+struct _Operands: completed,drops Vec<uint>, fields Vec<_Field>, last_exit uint
+
+_discard(sm *Sema,cfg const *Scfg,o ScfgOp) bool:
+ if o.kind!=SC_MOVE || o.place!=o.dst || o.dst>=cfg.places.len: return false
+ p=cfg.places[o.dst]
+ if p.root_kind!=SC_ROOT_TEMP || p.projection_n!=0 || p.root>=sm.ctx.exprs.len: return false
+ e=sm.ctx.exprs[p.root]
+ e.kind==EK_IDENT && e.s=="_"
+
+// Work backwards from cleanup to the producer so the expression's trust scope
+// is still active. An enum constructor consumes its payload without a signature.
+_Operands.plan(sm *Sema,cfg const *Scfg,o ScfgOp):
+ if o.kind==SC_DROP && o.subkind==2: drops[o.place]=o.aux+1
+ elif _discard(sm,cfg,o) && o.src<cfg.places.len && cfg.places[o.src].root_kind==SC_ROOT_TEMP:
+  drops[o.src]=NO+1
+ elif o.kind==SC_CALL && o.target>0 && o.origin_expr<sm.ctx.exprs.len:
+  e=sm.ctx.exprs[o.origin_expr]
+  if e.kind==EK_CALL && e.a<sm.einfo.len && sm.einfo[e.a].rk==RK_ENUM_VAL:
+   for k..o.target:
+    p=cfg.values[o.aux+k]
+    if p<drops.len: drops[p]=0
+
+// A close followed by a store to the same field reinitializes it.
+_closed(cfg const *Scfg,index uint,p ScfgPlace) bool:
+ j=index
+ while j>0:
+  j--; step=cfg.ops[j]
+  if step.block!=cfg.ops[index].block: break
+  pid=if step.kind==SC_MOVE: step.dst elif step.kind==SC_CLOSE: step.place else: NO
+  if pid>=cfg.places.len: continue
+  q=cfg.places[pid]
+  if q.root!=p.root || q.root_kind!=p.root_kind || q.projection_n>p.projection_n: continue
+  same=true
+  for k..q.projection_n:
+   a=cfg.projections[p.projection_s+k]; b=cfg.projections[q.projection_s+k]
+   if a.kind!=b.kind || a.value!=b.value { same=false; break }
+  if same: return step.kind==SC_CLOSE
+ false
+
+_cleanup(sm *Sema,cfg const *Scfg,events *Vec<_Event>,id,slot uint,time=0) uses alloc:
+ if id>=sm.einfo.len || !is_owns_ty(sm,sm.einfo[id].ty): return
+ if time!=0:
+  step=cfg.ops[time-1]
+  if step.kind==SC_MOVE:
+   local=_local(cfg,step.src,sm.fns[cfg.fn_id].par_n)
+   if local!=NO { events.push(_Event{kind=_STRANDED slot=local}); return }
+ elif slot==NO && !drop_live.produces_owner(sm,id) && sm.ctx.exprs[id].kind!=EK_IDENT: return
+ events.push(_Event{index=id slot=slot kind=_CLEANUP})
+
+// A pending operand only needs cleanup if a later operand can exit before dispatch.
+_Operands.events(sm *Sema,cfg const *Scfg,j uint,o ScfgOp,sources const *Vec<uint>,events *Vec<_Event>) uses alloc:
+ if o.dst<completed.len: completed[o.dst]=j+1
+ id=o.origin_expr
+ if o.dst<drops.len && drops[o.dst]!=0:
+  origin=drops[o.dst]-1
+  producer=if o.kind==SC_COPY && o.place==NO && o.src<sources.len: sources[o.src] elif origin!=NO: origin else: id
+  _cleanup(sm,cfg,events,producer,NO)
+ if o.kind==SC_MOVE && o.dst<cfg.places.len:
+  p=cfg.places[o.dst]
+  if p.projection_n==0:
+   if _discard(sm,cfg,o) && o.src<cfg.places.len && cfg.places[o.src].root_kind!=SC_ROOT_TEMP:
+    _cleanup(sm,cfg,events,id,NO)
+   return
+  target=cfg.projections[p.projection_s+p.projection_n-1].origin_expr
+  if p.root_kind==SC_ROOT_TEMP && o.place==NO && p.projection_n==1:
+   fields.push(_Field{parent=target source=id time=j+1})
+  elif o.place==o.dst:
+   for k..p.projection_n:
+    if cfg.projections[p.projection_s+k].kind!=SC_PROJ_FIELD: return
+   root=if p.root_kind==SC_ROOT_LOCAL: p.root elif p.root_kind==SC_ROOT_PARAM && p.root>0: p.root-1 else: NO
+   if root!=NO && !_closed(cfg,j,p): _cleanup(sm,cfg,events,target,root)
+ elif o.kind==SC_ASSIGN && id!=NO:
+  while fields.len>0 && fields[fields.len-1].parent==id:
+   field=fields[fields.len-1]; fields.truncate(fields.len-1)
+   if field.time<last_exit: _cleanup(sm,cfg,events,field.source,NO,field.time)
+ elif o.kind==SC_CALL && o.target>1 && last_exit!=0:
+  for k..o.target-1:
+   arg=cfg.values[o.aux+k]
+   if arg<completed.len && completed[arg]!=0 && completed[arg]<last_exit:
+    _cleanup(sm,cfg,events,sources[arg],NO,completed[arg])
+ elif o.kind==SC_EXIT && o.subkind==SC_BRANCH && o.flags!=0 && o.target!=o.target2 && id<sm.ctx.exprs.len:
+  kind=sm.ctx.exprs[id].kind
+  if kind==EK_TRY: last_exit=j+1
+  elif kind==EK_CATCH && sm.einfo[id].r3!=0:
+   last_exit=j+1
+   events.push(_Event{kind=_PROPAGATE})
+
+_record(sm *Sema,lc *drop_live.LiveCtx,id uint,trusted bool) uses alloc:
+ if seen=lc.pend_seen.get(id):
+  if !trusted: lc.pends[seen].in_trust=false
+  return
+ e=sm.ctx.exprs[id]
+ lc.pend_seen.set(id,lc.pends.len); lc.active=true
+ lc.pends.push(drop_plan.PendDrop{fid=lc.fid eid=id ty=sm.einfo[id].ty fi=e.file ln=e.line col=e.col in_trust=trusted})
+
+struct _Input: live,trust_depth uint, reached bool
+
+// Independent 64-bit groups keep the worklist linear in the number of blocks.
+_walk(sm *Sema,cfg const *Scfg,lc *drop_live.LiveCtx,by_block const *Vec<Vec<_Event>>,copied const *Vec<uint>,base,end uint,extra bool) uses alloc:
+ f=sm.fns[cfg.fn_id]; n=f.par_n
+ tracked=0; params=0
+ for i in base..end:
+  if lc.elig[i]!=0: tracked |= 1<<(i-base)
+  if i<n: params=tracked
+ if tracked==0 && !(extra && base==0): return
+ use inputs=vec.filled<_Input>(cfg.blocks.len,_Input{})
+ use queue=vec.new<uint>()
+ inputs[cfg.entry]=_Input{live=params reached=true}
+ queue.push(cfg.entry)
+ exits=0
+ while b=queue.pop():
+  live=inputs[b].live; depth=inputs[b].trust_depth
+  for event in by_block[b]:
+   if event.kind==_PROPAGATE { exits |= live; continue }
+   if event.kind==_STRANDED { exits |= _mask(event.slot,base,tracked); continue }
+   if event.kind==_CLEANUP:
+    if (event.slot==NO && base==0) || (live & _mask(event.slot,base,tracked))!=0: _record(sm,lc,event.index,depth!=0)
+    continue
+   o=cfg.ops[event.index]
+   match o.kind:
+    SC_TRUST:
+     if o.subkind==SC_TRUST_ENTER: depth++
+     elif depth>0: depth--
+    SC_CLOSE,SC_CALL: live &= ~_mask(event.slot,base,tracked)
+    SC_MOVE:
+     live &= ~_mask(_local(cfg,o.src,n),base,tracked)
+     i=_local(cfg,o.dst,n); bit=_mask(i,base,tracked)
+     if bit==0: continue
+     owner=&lc.loc_info[i]
+     if o.span.file==owner.fi && o.span.line==owner.ln && o.span.col==owner.col: owner.scope_trusted=depth!=0
+     if (live & bit)!=0:
+      owner.has_rep=true
+      if depth==0: owner.in_trust=false
+     live |= bit
+    SC_COPY:
+     // A branch result transfers the selected binding to the result temporary.
+     if o.place!=NO || o.src>=copied.len: continue
+     ty=if o.origin_expr<sm.einfo.len: sm.einfo[o.origin_expr].ty else: f.ret
+     if is_owns_ty(sm,ty): live &= ~_mask(copied[o.src],base,tracked)
+    SC_DROP:
+     if o.subkind!=0 || o.flags!=0: continue
+     bit=_mask(_local(cfg,o.place,n),base,tracked)
+     exits |= live & bit
+     live &= ~bit
+    SC_EXIT:
+     if o.subkind==SC_RETURN:
+      if o.src<copied.len && is_owns_ty(sm,f.ret): live &= ~_mask(copied[o.src],base,tracked)
+      exits |= live & params
+     elif o.subkind==SC_BRANCH:
+      for k..2:
+       t=if k==0: o.target2 else: o.target
+       if t>=inputs.len: continue
+       dst=&inputs[t]
+       if dst.reached && (live & (~dst.live))==0: continue
+       if !dst.reached { dst.reached=true; dst.trust_depth=depth }
+       dst.live |= live
+       queue.push(t)
+    _: {}
+ for i in base..end:
+  if (exits & (1<<(i-base)))!=0: lc.exit_live[i]=drop_live.LV_LIVE
+
+_bind(lc *drop_live.LiveCtx,i,ty,fi,ln,col uint,is_param bool):
+ lc.active=true; lc.elig[i]=1
+ lc.loc_info[i]=drop_plan.LocDrop{=ty cfid=NO flag_lid=NO fi ln col is_param in_trust=true}
+
+_collect_fn(sm *Sema,cfg *Scfg,lc *drop_live.LiveCtx,matches *map.U64Map) uses alloc mem io:
+ fid=cfg.fn_id; f=sm.fns[fid]; n=f.par_n
+ drop_live.live_reset(lc,fid,f.nlocals)
+ for i..n:
+  ty=sm.fparams[f.par_s+i].ty
+  if is_owns_ty(sm,ty): _bind(lc,i,ty,f.file,f.line,f.col,true)
+ // Keep the first store's declaration site, including for a later replacement.
+ for o in cfg.ops:
+  if o.kind!=SC_MOVE || o.origin_expr>=sm.einfo.len: continue
+  dst=_local(cfg,o.dst,n)
+  if dst>=lc.nloc || lc.elig[dst]!=0: continue
+  ty=sm.einfo[o.origin_expr].ty
+  if is_owns_ty(sm,ty): _bind(lc,dst,ty,o.span.file,o.span.line,o.span.col,false)
+ if !lc.active:
+  possible=false
+  for o in cfg.ops:
+   if (o.kind==SC_DROP && o.subkind==2) || o.kind==SC_MOVE || (o.kind==SC_EXIT && o.subkind==SC_BRANCH && o.flags!=0):
+    possible=true
+    break
+  if !possible: return
+ use writes=vec.zeros<uint>(lc.nloc)
+ for i..n: writes[i]=1
+ use pending=_Operands{completed=vec.zeros<uint>(cfg.places.len) drops=vec.zeros<uint>(cfg.places.len) fields=vec.new<_Field>()}
+ pos=cfg.ops.len
+ while pos>0:
+  pos--; o=cfg.ops[pos]
+  pending.plan(sm,cfg,o)
+  // Loop and pattern bindings can be borrowed. Managed declarations
+  // already recorded their explicit cleanup during type checking.
+  if o.kind==SC_DROP && o.subkind==0:
+   i=_local(cfg,o.place,n)
+   if i<lc.nloc && (o.aux>=sm.ctx.stmts.len || !(sm.ctx.stmts[o.aux].kind in SK_ASSIGN,SK_DECL)): lc.elig[i]=0
+  if o.kind in SC_ASSIGN,SC_COPY:
+   i=_local(cfg,o.dst,n)
+   if i<lc.nloc: writes[i]++
+ use by_block=vec.with_cap<Vec<_Event>>(cfg.blocks.len)
+ for _..cfg.blocks.len: by_block.push(vec.new<_Event>())
+ use copied=vec.filled<uint>(cfg.places.len,NO)
+ use sources=vec.filled<uint>(cfg.places.len,NO)
+ use targets=vec.filled<uint>(cfg.places.len,NO)
+ use aliases=vec.filled<uint>(lc.nloc,NO)
+ use blocks=vec.filled<uint>(lc.nloc,NO)
+ extra=false
+ for j..cfg.ops.len:
+  o=cfg.ops[j]; closed=NO
+  if o.dst!=NO: sources[o.dst]=o.origin_expr
+  if o.kind==SC_BORROW && o.dst!=NO && o.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[o.origin_expr].kind==EK_ADDROF:
+   targets[o.dst]=_local(cfg,o.place,n)
+  // Only carry an address across blocks if its binding has a unique write.
+  if o.kind==SC_COPY && o.src==o.place && o.dst!=NO:
+   i=_local(cfg,o.src,n); copied[o.dst]=i
+   if i<lc.nloc && (writes[i]==1 || blocks[i]==o.block): targets[o.dst]=aliases[i]
+  if o.kind in SC_ASSIGN,SC_COPY:
+   i=_local(cfg,o.dst,n)
+   if i<lc.nloc:
+    blocks[i]=o.block; aliases[i]=if o.src<targets.len: targets[o.src] else: NO
+  elif o.kind==SC_CLOSE:
+   i=_local(cfg,o.place,n)
+   closed=if i<lc.nloc && aliases[i]!=NO && (writes[i]==1 || blocks[i]==o.block): aliases[i] else: i
+  elif o.kind==SC_CALL: closed=_close_arg(sm,cfg,o,&targets)
+  elif o.kind==SC_EXIT && o.subkind==SC_BRANCH && _impossible_exit(sm,cfg,o,&sources,matches): cfg.ops[j].target2=o.target
+  events=&by_block[o.block]; before=events.len
+  pending.events(sm,cfg,j,cfg.ops[j],&sources,events)
+  if before!=events.len: extra=true
+  if closed!=NO || (o.kind in SC_MOVE,SC_DROP,SC_TRUST,SC_EXIT,SC_COPY):
+   events.push(_Event{index=j slot=closed})
+ base=0
+ while base<lc.nloc || base==0:
+  _walk(sm,cfg,lc,&by_block,&copied,base,if base+64<lc.nloc: base+64 else: lc.nloc,extra)
+  base+=64
+ drop_live.commit_fn(lc,sm,fid)
+
+pkg collect(sm *Sema,start,end uint) uses alloc mem io:
+ has_owner=false
+ for i..sm.ty_flags.len:
+  if is_owns_ty(sm,i) { has_owner=true; break }
+ if !has_owner: return
+ use lc=drop_live.live_new()
+ use matches=map.u64_new()
+ for sid..sm.ctx.stmts.len:
+  s=sm.ctx.stmts[sid]
+  if s.kind==SK_MATCH: matches.set(s.a,sid)
+ for fid in start..end:
+  f=sm.fns[fid]
+  if f.body_n==0 || f.erased_helper || drop_plan.is_helper(sm,fid): continue
+  use cfg=scfg_lower.lower_fn(sm,fid)
+  if !cfg.failed: _collect_fn(sm,&cfg,&lc,&matches)

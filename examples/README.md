@@ -2,6 +2,8 @@
 
 Run these from the repository root with the [self-hosted compiler](../CONTRIBUTING.md#build-and-test). The first three projects include sample data.
 
+`qq api std/json std/bytes` gives a short public API card. `qq std json` shows the full module API and notes.
+
 ## Where did the time go?
 
 [Latency](latency/main.qq) reads one JSON request per line. The [report](latency/report.qq) keeps the last 4,096 matching requests in a ring and sorts them once at the end. Try switching `/search` to `/checkout`.

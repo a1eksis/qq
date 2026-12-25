@@ -112,19 +112,19 @@ pkg TcpStream.read_after_poll(buf bytes,deadline_ns,ready uint,exact bool=false)
  if buf.len==0: return 0
  restore=!nonblock
  if restore: set_nonblock(true) !net { _reset(); fail net }
- off=0; retries=0
+ off=0
  while buf.len>0:
   rm=deadline_remaining(deadline_ns); if rm==0 { _reset(); fail net }
   rv=if ready!=0: ready else: poll_events(POLL_IN,rm) !net { _reset(); fail net }
   ready=0
   if rv==0 { _reset(); fail net }
   r=read_into(buf) !net {
-   retries+=1; if (rv&(POLL_ERR|POLL_HUP))!=0||retries>16 { _reset(); fail net }
+   if (rv&(POLL_ERR|POLL_HUP))!=0 { _reset(); fail net }
    continue
   }
   off+=r
   if !exact||r==0||r==buf.len: break
-  buf=buf[r..]; retries=0
+  buf=buf[r..]
  if restore: set_nonblock(false) !net { _reset(); fail net }
  off
 
@@ -142,14 +142,17 @@ TcpStream.write_all_deadline(buf const *byte,n uint,deadline_ns uint)!net uses i
  if n==0: return
  restore=!nonblock
  if restore: set_nonblock(true) !net { _reset(); fail net }
- off=0; retries=0
+ off=0
  while off<n:
   rm=deadline_remaining(deadline_ns); if rm==0 { _reset(); fail net }
   rv=poll_events(POLL_OUT,rm) !net { _reset(); fail net }
   if rv==0||(rv&(POLL_ERR|POLL_HUP))!=0 { _reset(); fail net }
-  w=write(((buf as uint)+off) as const *byte,n-off) !net { retries+=1; if retries>16 { _reset(); fail net }; continue }
+  w=write(((buf as uint)+off) as const *byte,n-off) !net {
+   if (rv&(POLL_ERR|POLL_HUP))!=0 { _reset(); fail net }
+   continue
+  }
   if w==0 { _reset(); fail net }
-  off+=w; retries=0
+  off+=w
  if restore: set_nonblock(false) !net { _reset(); fail net }
 
 /// Sends `n` bytes within `timeout_ms` using one operation-wide deadline.

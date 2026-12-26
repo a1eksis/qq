@@ -74,6 +74,33 @@ impl Checker<'_> {
         if let Some(r) = self.block_rank(arena, ctx, p.else_body, false) && r > br { p.elifs.len() + 1 } else { best }
     }
 
+    // Read only a qualified unit variant. Checking its arm early can change
+    // which local generic enum instance a shorthand resolves to.
+    fn qualified_enum_arm(&self, arena: &Arena, ctx: &FnCtx, body: &[StmtId], shorthand: &str) -> Option<EnumId> {
+        let [sid] = body else { return None };
+        let Stmt::Expr(value) = arena.get_stmt(*sid).0 else { return None };
+        let Expr::Field { base, name: variant } = arena.get_expr(*value).0 else { return None };
+        if super::reflect::is_any_type_prop(variant) { return None; }
+        let Expr::Field { base: module, name } = arena.get_expr(*base).0 else { return None };
+        let (mi, _) = self.as_mod_prefix(arena, ctx, *module)?;
+        if self.hidden(ctx.module, mi, name) { return None; }
+        let eid = *self.enum_map[mi].get(name)?;
+        let en = &self.types.enums[eid.0 as usize];
+        let unit = |variant: &str| en.variant_index(variant).is_some_and(|i| en.variants[i].fields.is_empty());
+        (unit(variant) && unit(shorthand)).then_some(eid)
+    }
+
+    fn enum_branch_hint<'a>(
+        &mut self, arena: &Arena, ctx: &FnCtx, body: &[StmtId], mut peers: impl Iterator<Item = &'a [StmtId]>,
+    ) -> Option<TyId> {
+        let [sid] = body else { return None };
+        let Stmt::Expr(value) = arena.get_stmt(*sid).0 else { return None };
+        let Expr::DotIdent(name) = arena.get_expr(*value).0 else { return None };
+        if self.resolve_dot_variant(ctx.module, name, None).is_some() { return None; }
+        let eid = peers.find_map(|peer| self.qualified_enum_arm(arena, ctx, peer, name))?;
+        Some(self.types.intern(Ty::Enum(eid)))
+    }
+
     pub(super) fn check_if(&mut self, arena: &Arena, ctx: &mut FnCtx, p: &IfParts<'_>, tail_exp: Option<TyId>, stmt_id: Option<StmtId>) -> TyId {
         let ct = self.check_cond(arena, ctx, p.cond, p.cond_bind.as_deref(), tail_exp);
         let req_c = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
@@ -127,14 +154,20 @@ impl Checker<'_> {
         let mut res_ca = self.block_arr_flags(arena, p.then_body);
         let mut res_div = res == self.types.void && self.stmts_diverge(arena, p.then_body);
         ctx.pop_scope();
-        for (eb, ec, ebody) in p.elifs {
+        let mut leading_exits = res_div;
+        for (i, (eb, ec, ebody)) in p.elifs.iter().enumerate() {
             let ect = self.check_cond(arena, ctx, *ec, eb.as_deref(), None);
+            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let exp = if exp.is_none() && req_c && leading_exits && !p.else_body.is_empty() {
+                let peers = p.elifs[i + 1..].iter().filter_map(|(bind, _, body)| bind.is_none().then_some(body.as_slice()));
+                self.enum_branch_hint(arena, ctx, ebody, peers.chain(std::iter::once(p.else_body)))
+            } else { exp };
             ctx.push_scope();
             if let Some(bn) = eb { ctx.define(bn, self.types.unwrap_opt(ect).unwrap_or(ect)); }
-            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
             let et = self.check_block(arena, ctx, ebody, exp);
             ctx.pop_scope();
             (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), et, ebody, req_c, strict_void, arena.get_expr(*ec).1);
+            leading_exits &= res_div;
         }
         if p.else_body.is_empty() {
             if ctx.report && stmt_id.is_none() && self.check_nonnull_ty(res) {
@@ -177,15 +210,21 @@ impl Checker<'_> {
             (res, res_ca, res_div) = (at, self.block_arr_flags(arena, &ba.body), at == self.types.void && self.stmts_diverge(arena, &ba.body));
         }
         let seed = (best > 0 && res != self.types.void && res != self.types.error).then_some(res);
+        let mut leading_exits = best == 0;
         for (i, arm) in arms.iter().enumerate() {
             if best > 0 && i == best { continue; }
+            let hint = if leading_exits && i != 0 && req_c && tail_exp.is_none() {
+                let peers = arms[i + 1..].iter().filter_map(|a| (!pat_binds(&a.pat)).then_some(a.body.as_slice()));
+                self.enum_branch_hint(arena, ctx, &arm.body, peers)
+            } else { None };
             ctx.push_scope();
             self.check_pattern(ctx, st, &arm.pat, arm.span, true);
             let exp = if let Some(s) = seed { self.arm_exp_block(arena, ctx, &arm.body, pat_binds(&arm.pat), s) }
-                else { tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res)) };
+                else { tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res)).or(hint) };
             let at = self.check_block(arena, ctx, &arm.body, exp);
             ctx.pop_scope();
             (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), at, &arm.body, req_c, strict_void, arm.span);
+            leading_exits &= res_div;
         }
         if !ctx.report || self.diags.items[before..].iter().any(|d| d.level == crate::span::Level::Error) { return res; }
         if let Ty::Enum(eid) = *self.types.get(st) {

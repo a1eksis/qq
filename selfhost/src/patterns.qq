@@ -9,6 +9,102 @@ variant(sm *Sema, eid uint, name str) uint:
   name = name[dot + 1..]
  sm.var_idx(eid, name)
 
+pkg local_variant(sm *Sema, module_id uint, name str) (uint, uint):
+ for eid..sm.enums.len:
+  if sm.enums[eid].module != module_id: continue
+  vi = sm.var_idx(eid, name)
+  if vi != NO: return (eid, vi)
+ (NO, NO)
+
+_single_expr(ctx *Ctx, bs, bn uint) uint:
+ if bn != 1: return NO
+ st = ctx.stmts[ctx.ids[bs]]
+ if st.kind == SK_EXPR: st.a else: NO
+
+_unresolved_variant(fc *chk.FnCtx, bs, bn uint) ?str:
+ id = _single_expr(fc.sm.ctx, bs, bn)
+ if id == NO: return none
+ ex = fc.sm.ctx.exprs[id]
+ if ex.kind != EK_DOTIDENT: return none
+ eid, _ = local_variant(fc.sm, fc.module, ex.s)
+ if eid != NO: none else: ex.s
+
+// Read the qualified unit variant's type without checking a later arm first.
+_imported_enum_arm(fc *chk.FnCtx, bs, bn uint, shorthand str) uint uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx
+ id = _single_expr(ctx, bs, bn)
+ if id == NO: return NO
+ ex = ctx.exprs[id]
+ if ex.kind != EK_FIELD || reflect.is_any_ty_prop(ex.s): return NO
+ base = ctx.exprs[ex.a]
+ if base.kind != EK_FIELD: return NO
+ mi = cexpr.as_mod_prefix(fc, base.a)
+ if mi == NO || imports.hidden(ctx, fc.module, mi, base.s): return NO
+ kb byte[128]
+ eid = sm.enum_map.get(pool.key_mi_buf(kb, mi, base.s, &ctx.sp)) else return NO
+ v = sm.var_idx(eid, ex.s); other = sm.var_idx(eid, shorthand)
+ if v == NO || other == NO: return NO
+ start = sm.enums[eid].v_s
+ if sm.evars[start + v].f_n != 0 || sm.evars[start + other].f_n != 0: return NO
+ sm.mk_enum(eid)
+
+pkg if_enum_hint(fc *chk.FnCtx, d IfData, at uint) uint uses alloc mem io:
+ ctx = fc.sm.ctx
+ lead = ctx.elifs[d.el_s + at]
+ name = _unresolved_variant(fc, lead.b_s, lead.b_n) else return NO
+ for i in at + 1..d.el_n:
+  el = ctx.elifs[d.el_s + i]
+  if el.has_bind: continue
+  suggestion = _imported_enum_arm(fc, el.b_s, el.b_n, name)
+  if suggestion != NO: return suggestion
+ _imported_enum_arm(fc, d.eb_s, d.eb_n, name)
+
+_match_enum_hint(fc *chk.FnCtx, a_s, a_n, at uint) uint uses alloc mem io:
+ ctx = fc.sm.ctx
+ lead = ctx.arms[a_s + at]
+ name = _unresolved_variant(fc, lead.b_s, lead.b_n) else return NO
+ for i in at + 1..a_n:
+  ar = ctx.arms[a_s + i]
+  if numeric.arm_binds(ctx, ar): continue
+  suggestion = _imported_enum_arm(fc, ar.b_s, ar.b_n, name)
+  if suggestion != NO: return suggestion
+ NO
+
+pkg check_match(fc *chk.FnCtx, scrut, a_s, a_n, tail_exp uint, is_expr bool) uint uses alloc mem io:
+ before = fc.sm.ctx.errs
+ st = cexpr.check_expr(fc, scrut, NO); res = safety_chk.ArmRes{ty=T_VOID}
+ if st != NO && st != T_ERR && fc.sm.is_ptr(st) && fc.sm.tys[fc.sm.tys[st].a].kind == K_ENUM: st = fc.sm.tys[st].a
+ sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
+ best = if tail_exp == NO && rc && a_n > 1: numeric.best_match_arm(fc, a_s, a_n) else: 0
+ if best > 0:
+  ba = fc.sm.ctx.arms[a_s + best]; fc.push_scope()
+  check_arm(fc, st, ba, fc.sm.ctx.exprs[scrut].file)
+  bat = chk.check_block(fc, ba.b_s, ba.b_n, NO); fc.pop_scope()
+  res = safety_chk.arm_init(fc.sm, bat, ba.b_s, ba.b_n)
+ seed = if best > 0 && res.ty != T_VOID && res.ty != T_ERR: res.ty else: NO
+ leading_exits = best == 0
+ for i..a_n:
+  if best > 0 && i == best: continue
+  ar = fc.sm.ctx.arms[a_s + i]
+  hint = if leading_exits && i != 0 && tail_exp == NO && rc: _match_enum_hint(fc, a_s, a_n, i) else: NO
+  fc.push_scope()
+  check_arm(fc, st, ar, fc.sm.ctx.exprs[scrut].file)
+  eexp = (if seed != NO:
+   numeric.arm_exp_block(fc, ar.b_s, ar.b_n, numeric.arm_binds(fc.sm.ctx, ar), seed)
+   elif tail_exp != NO: tail_exp
+   elif rc && res.ty != T_VOID: res.ty
+   else: hint)
+  at = chk.check_block(fc, ar.b_s, ar.b_n, eexp); fc.pop_scope()
+  if best == 0 && i == 0:
+   res = safety_chk.arm_init(fc.sm, at, ar.b_s, ar.b_n)
+  else:
+   file = fc.sm.ctx.exprs[scrut].file
+   res = safety_chk.unify_arm(fc, res, at, ar.b_s, ar.b_n, rc, sv, file, ar.line, ar.col)
+  leading_exits = leading_exits && res.div
+ if fc.report && fc.sm.ctx.errs == before:
+  check_coverage(fc, scrut, st, a_s, a_n, if tail_exp != NO: tail_exp else: res.ty, rc)
+ res.ty
+
 check_coverage(fc *chk.FnCtx, scrut, st, a_s, a_n, rt uint, required bool) uses alloc mem io:
  sm=fc.sm
  is_enum=st!=NO && st!=T_ERR && sm.tys[st].kind==K_ENUM

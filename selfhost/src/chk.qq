@@ -461,13 +461,16 @@ check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io
  if d.has_bind { bt = fc.sm.unwrap_opt(ct); vid = fc.define(d.bind, bt); fc.sm.if_var[id] = vid; fc.sm.if_ty[id] = bt }
  th=check_block(fc,d.th_s,d.th_n,tail_exp)
  res=safety_chk.arm_init(fc.sm,th,d.th_s,d.th_n); fc.pop_scope()
+ leading_exits = res.div
  for i..d.el_n:
   eid = d.el_s + i; el = fc.sm.ctx.elifs[eid]; ect = check_cond(fc, el.cond, el.bind)
+  hint = if tail_exp == NO && rc && leading_exits && d.eb_n != 0: patterns.if_enum_hint(fc, d, i) else: NO
   fc.push_scope()
   if el.has_bind { bt = fc.sm.unwrap_opt(ect); vid = fc.define(el.bind, bt); fc.sm.elif_var[eid] = vid; fc.sm.elif_ty[eid] = bt }
-  eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
+  eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: hint
   et = check_block(fc, el.b_s, el.b_n, eexp); fc.pop_scope()
   cex = fc.sm.ctx.exprs[el.cond]; res = safety_chk.unify_arm(fc, res, et, el.b_s, el.b_n, rc, sv, cex.file, cex.line, cex.col)
+  leading_exits = leading_exits && res.div
  if d.eb_n == 0:
   if fc.report && is_expr && has_nonnull_default0(fc.sm, res.ty) { cex0 = fc.sm.ctx.exprs[d.cond]; err_code(fc.sm.ctx, "E116", cex0.file, cex0.line, cex0.col, "missing 'else' branch producing non-null type") }
   return T_VOID
@@ -476,25 +479,5 @@ check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io
  ebt = check_block(fc, d.eb_s, d.eb_n, eexp); fc.pop_scope()
  cex0 = fc.sm.ctx.exprs[d.cond]; safety_chk.unify_arm(fc, res, ebt, d.eb_s, d.eb_n, rc, sv, cex0.file, cex0.line, cex0.col).ty
 
-check_match(fc *FnCtx, scrut uint, a_s uint, a_n uint, tail_exp uint, is_expr bool) uint uses alloc mem io:
- before = fc.sm.ctx.errs
- st = cexpr.check_expr(fc, scrut, NO); res = safety_chk.ArmRes{ty=T_VOID}
- if st != NO && st != T_ERR && fc.sm.is_ptr(st) && fc.sm.tys[fc.sm.tys[st].a].kind == K_ENUM: st = fc.sm.tys[st].a
- sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
- best = if tail_exp == NO && rc && a_n > 1: numeric.best_match_arm(fc, a_s, a_n) else: 0
- if best > 0:
-  ba = fc.sm.ctx.arms[a_s + best]; fc.push_scope()
-  patterns.check_arm(fc, st, ba, fc.sm.ctx.exprs[scrut].file)
-  bat = check_block(fc, ba.b_s, ba.b_n, NO); fc.pop_scope()
-  res = safety_chk.arm_init(fc.sm, bat, ba.b_s, ba.b_n)
- seed = if best > 0 && res.ty != T_VOID && res.ty != T_ERR: res.ty else: NO
- for i..a_n:
-  if best > 0 && i == best: continue
-  ar = fc.sm.ctx.arms[a_s + i]; fc.push_scope()
-  patterns.check_arm(fc, st, ar, fc.sm.ctx.exprs[scrut].file)
-  eexp = if seed != NO: numeric.arm_exp_block(fc, ar.b_s, ar.b_n, numeric.arm_binds(fc.sm.ctx, ar), seed) elif tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
-  at = check_block(fc, ar.b_s, ar.b_n, eexp); fc.pop_scope()
-  res = if best == 0 && i == 0: safety_chk.arm_init(fc.sm, at, ar.b_s, ar.b_n) else: safety_chk.unify_arm(fc, res, at, ar.b_s, ar.b_n, rc, sv, fc.sm.ctx.exprs[scrut].file, ar.line, ar.col)
- if fc.report && fc.sm.ctx.errs == before:
-  patterns.check_coverage(fc, scrut, st, a_s, a_n, if tail_exp != NO: tail_exp else: res.ty, rc)
- res.ty
+check_match(fc *FnCtx, scrut, a_s, a_n, tail_exp uint, is_expr bool) uint uses alloc mem io:
+ patterns.check_match(fc, scrut, a_s, a_n, tail_exp, is_expr)

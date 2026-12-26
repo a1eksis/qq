@@ -49,6 +49,18 @@ test "execute checked scalar CFGs before and after optimization under pressure":
  _case("loop(n uint) uint { a=0; for i..n { n=0; a+=i }; a }\n",[10],45)
  _case("choose(x,y uint) uint { if x<y { x=y+1 } else { x-=y }; x }\n",[2,7],8)
 
+test "inlining preserves argument traps and local bindings across lazy calls":
+ src="pick(a,b uint) uint: if b==0: a else: b+a\nleft(a,b uint) uint: a\nf(s str,i,d uint) uint: i+pick(left(b=i/d,a=s[i] as uint),if i==1: d else: 0)\n"
+ fs=mir_source.parse(src) else { assert(false); return }
+ use m=_opt(&fs[2])
+ for p in [&fs[2],&m]:
+  _check(p,[0,3,0],0,DIV_ZERO)
+  _check(p,[0,3,2],0,BOUNDS)
+  _check(p,[0,1,5],104,DONE)
+  _check(p,[0,2,5],101,DONE)
+ assert(mir_source.parse("again(x uint) uint: again(x)\n")==none)
+ assert(mir_source.parse("twice(x uint) uint: each(x)+each(x)\neach(x uint) uint: twice(x)\n")==none)
+
 test "dead results retain bounds and division traps on the taken path":
  _case("f(x,d uint) uint { a=x/d; x }\n",[4,0],0,DIV_ZERO)
  _case("f(x,d uint) uint { a=x/d; x }\n",[4,1],4)

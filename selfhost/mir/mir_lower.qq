@@ -6,6 +6,7 @@ struct Walk:
  m *Mir
  locals Vec<uint>
  owner mir_owner.Shape
+ base, depth, calls uint
 Walk.close() uses alloc: locals.close()
 
 _type(t uint) byte: if t==T_U64: NUM elif t==T_BOOL: BIT elif t==T_STR: TEXT else: 0
@@ -45,13 +46,52 @@ _choose(sm const *Sema,w *Walk,condition,yes,no uint) uint uses alloc:
  ty=w.m.code[a].ty
  w.m.param(ty)
 
+_supported(f FnInfo) bool:
+ (_type(f.ret) in NUM,BIT) && !f.fallible && f.recv==NO && f.cap_n==0 && f.req_n==0 && f.ens_n==0 && f.par_n<=f.nlocals
+
+// Inline direct scalar expressions only. Evaluate arguments in source
+// order, assigning each result to the declared parameter slot. Earlier
+// arguments travel with the caller through any branch in a later one.
+_call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
+ if w.owner.ty!=0 || w.depth>=8 || w.calls>=32 || ex.a>=sm.einfo.len: return ABSENT
+ callee=sm.einfo[ex.a]
+ if callee.rk!=RK_FN || callee.r1>=sm.fns.len || sm.ctx.exprs[ex.a].kind!=EK_IDENT: return ABSENT
+ f=sm.fns[callee.r1]
+ if !_supported(f) || f.decl==0 || f.is_mono || f.body_n!=1 || f.ret!=info.ty: return ABSENT
+ if f.par_n!=f.nlocals || f.par_n!=ex.ival: return ABSENT
+ body=sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if !(body.kind in SK_RETURN,SK_EXPR,SK_IF): return ABSENT
+ w.calls++; w.depth++
+ start=w.locals.len
+ for i..f.par_n: w.locals.push(ABSENT)
+ for i..ex.ival:
+  p=sm.arg_slot(info.ord_s,info.ord_n,i)
+  if p>=f.par_n || w.locals[start+p]!=ABSENT: return ABSENT
+  param=sm.fparams[f.par_s+p]
+  if param.has_def || _type(param.ty)==0: return ABSENT
+  value=_expr(sm,w,sm.ctx.cargs[ex.d+i].val)
+  if value==ABSENT || w.m.code[value].ty!=_type(param.ty): return ABSENT
+  w.locals[start+p]=value
+ saved=w.base; w.base=start
+ value=if body.kind==SK_IF: _conditional(sm,w,sm.ctx.ifs[body.a]) else: _expr(sm,w,body.a)
+ w.base=saved; w.depth--
+ w.locals.truncate(start)
+ value
+
+_conditional(sm const *Sema,w *Walk,d IfData) uint uses alloc:
+ if d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1: return ABSENT
+ a=sm.ctx.stmts[sm.ctx.ids[d.th_s]]; b=sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
+ if a.kind==SK_EXPR && b.kind==SK_EXPR: return _choose(sm,w,d.cond,a.a,b.a)
+ ABSENT
+
 _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
  if id==NO || id>=sm.einfo.len: return ABSENT
  ex=sm.ctx.exprs[id]; info=sm.einfo[id]; ty=_type(info.ty)
  if info.fallible || ty==0: return ABSENT
  if ex.kind==EK_INT && ty==NUM: return w.m.lit(ex.ival)
  if ex.kind==EK_BOOL: return w.m.lit(ex.flag as uint,BIT)
- if ex.kind==EK_IDENT && info.rk==RK_LOCAL && info.r1<w.locals.len: return w.locals[info.r1]
+ if ex.kind==EK_IDENT && info.rk==RK_LOCAL && info.r1<w.locals.len-w.base: return w.locals[w.base+info.r1]
+ if ex.kind==EK_CALL: return _call(sm,w,ex,info)
  if ex.kind==EK_UNARY:
   x=_expr(sm,w,ex.b)
   if x==ABSENT: return ABSENT
@@ -63,11 +103,7 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
   if !binary(ex.a): return ABSENT
   x,y=_pair(sm,w,ex.b,ex.c)
   return _bin(w,ex.a,x,y)
- if ex.kind==EK_IF:
-  d=sm.ctx.ifs[ex.a]
-  if d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1: return ABSENT
-  a=sm.ctx.stmts[sm.ctx.ids[d.th_s]]; b=sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
-  if a.kind==SK_EXPR && b.kind==SK_EXPR: return _choose(sm,w,d.cond,a.a,b.a)
+ if ex.kind==EK_IF: return _conditional(sm,w,sm.ctx.ifs[ex.a])
  if ex.kind==EK_FIELD && info.rk==RK_FIELD && w.owner.ty!=0:
   lid=mir_owner.field(sm,w.owner,id)
   if lid>=w.locals.len: return ABSENT
@@ -376,7 +412,7 @@ _stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
 lower(sm const *Sema,fid uint,owner mir_owner.Shape) ?Mir uses alloc:
  if sm.ctx.errs!=0 || fid>=sm.fns.len: return none
  f=sm.fns[fid]; ty=_type(f.ret)
- if !(ty in NUM,BIT) || f.fallible || f.recv!=NO || f.cap_n!=0 || f.req_n!=0 || f.ens_n!=0 || f.par_n>f.nlocals: return none
+ if !_supported(f): return none
  m=Mir{result=ty}
  _=m.start()
  use w=Walk{m=&m =owner locals=vec.filled<uint>(f.nlocals,ABSENT)}

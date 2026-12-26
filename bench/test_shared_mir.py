@@ -93,6 +93,9 @@ keep(a,b uint) bool:
  flag=a<b
  if flag: return flag
  a==b
+first(a,b uint) uint: a
+ordered(s str,i,d uint) uint: first(b=i/d,a=s[i] as uint)
+selected(s str,i,d uint,b bool) uint: if b: ordered(s,i,d) else: first(i,d)
 """
 
 
@@ -135,6 +138,10 @@ def vectors():
         yield 5, (x, y, z), (2 * (x + y) * (y + z) ^ x) + y * z
         yield 6, (x, y), (((x << (y & 63)) & MASK) ^ (x >> (y & 63))) // (y | 1)
         yield 9, (0, n, d), n // d + DATA[n] if d and n < len(DATA) else None
+        yield 18, (x, y), x
+        ordered = DATA[n] if n < len(DATA) and d else None
+        yield 19, (0, n, d), ordered
+        yield 20, (0, n, d, k & 1), ordered if k & 1 else n
         if k < 15:
             yield 11, (n,), sum(i ^ j for i in range(n) if i != 4 for j in range(i + 1) if (i + j) % 2 == 0)
         odd = ((y | 1) * (z | 1)) & MASK
@@ -174,7 +181,7 @@ def expected():
         elif result is None and fid == 13:
             status = 2
         elif result is None:
-            # f3 indexes before dividing, f9 divides before indexing.
+            # f3 indexes first. The other mixed cases divide before indexing.
             status = 1 if fid in (8, 14) or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
         yield fid, args, status, (result or 0) & MASK
 
@@ -232,8 +239,8 @@ def main():
         body, count = harness()
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
-            if output.count("return 1;") != 4 or output.count("return 2;") != 3:
-                raise ValueError("expected four bound checks and three division checks")
+            if output.count("return 1;") != 6 or output.count("return 2;") != 5:
+                raise ValueError("expected six bound checks and five division checks")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

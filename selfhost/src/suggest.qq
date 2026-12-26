@@ -120,13 +120,22 @@ _sdk_module_near(msg *Buf,base,sub str) bool uses alloc io:
  msg.push(c.hit); msg.push("')")
  true
 
+// The native loader installs this callback. Bundled sources need no SDK scan.
+pkg native_sdk_hint(sub str) Buf uses alloc mem io:
+ use paths=pool.pool_new()
+ sdk=load.find_trusted_std_dir(&paths)
+ root=if sdk.len>0: pkg_cache.canon(&paths,sdk) else: ""
+ msg=str.buf_new()
+ if root.len>0: _=_sdk_module_near(&msg,root,sub)
+ msg
+
 unknown_module(ctx *Ctx,ip str) str uses alloc mem io:
  msg=f"unknown module '{ip}'"
  if str.starts_with(ip,"std/"):
-  use paths=pool.pool_new()
-  sdk=load.find_trusted_std_dir(&paths)
-  root=if sdk.len>0: pkg_cache.canon(&paths,sdk) else: ""
-  if root.len==0 || !_sdk_module_near(&msg,root,ip[4..]): msg.push(" (list modules with 'qq std')")
+  if hint=ctx.sdk_module_hint:
+   use fix=hint(ip[4..])
+   if fix.len>0 { msg.push(fix.as_str()); return ctx.sp.take(&msg) }
+  msg.push(" (list modules with 'qq std')")
  ctx.sp.take(&msg)
 
 // Import aliases and loader suffixes can differ from the SDK path.

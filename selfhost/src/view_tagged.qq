@@ -1,0 +1,199 @@
+/// Switch on the tag and bind the selected payload inside the arm.
+import ast.*
+import view_expr.*
+import view_block
+import view_names
+
+_local(ctx const *Ctx,ty uint) uint:
+ with ctx
+ if ty>=tys.len: return NO
+ t=tys[ty]
+ if t.kind==TE_PTR: t=tys[t.a]
+ if t.kind!=TE_NAMED: return NO
+ for i,d in decls:
+  if d.kind==DK_ENUM&&d.name==t.s&&!view_go.unit_enum(ctx,d): return i
+ NO
+
+// Qualified patterns store a joined name. Recover the original token slices.
+_tag(use v *View,p Pat,ty,local uint):
+ separator=if lang==JS: "." else: "_"
+ if dot=str.index_of_byte(p.s,'.'):
+  v.put(src[p.ival..p.ival+dot])
+  v.put(separator);v.put(src[p.ival2..p.ival2+p.s.len-dot-1],true)
+ elif local!=NO:
+  mark=sites.len;v.put(tree.decls[local].name);sites.truncate(mark)
+  v.put(separator);v.put(p.s,true)
+ else: view_names.variant(v,p.s,ty)
+
+// A switch would intercept a break aimed at an outer loop. Statements follow
+// their children in the parser arena, so include guards and nested expressions.
+_breaks(ctx const *Ctx,a MatchArm) bool:
+ if a.b_n==0: return false
+ i=ctx.ids[a.b_s+a.b_n-1]+1
+ while i>0:
+  i--;s=ctx.stmts[i]
+  if s.line<a.line||s.line==a.line&&s.col<=a.col: break
+  if s.kind==SK_BREAK||s.kind==SK_GUARD&&s.b==GK_BREAK: return true
+ false
+
+// Alternatives can have different arities and bind the same name in different slots.
+_width(ctx const *Ctx,p Pat) uint:
+ n=p.b_n
+ while n>0&&ctx.strs[p.b_s+n-1]=="_": n--
+ n
+
+_reordered(ctx const *Ctx,a MatchArm) bool:
+ first=ctx.pats[a.p_s];n=_width(ctx,first)
+ for i in 1..a.p_n:
+  p=ctx.pats[a.p_s+i]
+  if _width(ctx,p)!=n: return true
+  for j..n: if ctx.strs[first.b_s+j]!=ctx.strs[p.b_s+j]: return true
+ false
+
+_variant(ctx const *Ctx,local uint,p Pat) uint:
+ if local==NO: return NO
+ d=ctx.decls[local]
+ name=if dot=str.index_of_byte(p.s,'.'): p.s[dot+1..] else: p.s
+ for i..d.d:
+  variant=ctx.variants[d.c+i]
+  if variant.name==name&&variant.f_n==p.b_n: return variant.f_s
+ NO
+
+_unpack(use v *View,p Pat,subject str,fresh bool):
+ with tree
+ n=_width(tree,p)
+ if n==0: return
+ v.line(seen)
+ if lang==JS: v.put(if fresh: "let [" else: "[")
+ first=true
+ for i..n:
+  name=strs[p.b_s+i]
+  if name=="_"&&lang==GO: continue
+  if !first: v.put(", ")
+  if name!="_": v.put(name)
+  first=false
+ if lang==JS {v.put("] = ");v.put(subject);v.put(".payload");return}
+ v.put(if fresh: " := " else: " = ");first=true
+ for i..n:
+  if strs[p.b_s+i]=="_": continue
+  if !first: v.put(", ")
+  v.put(subject);v.put(".payload[");out.push_u64(i);v.put("]")
+  first=false
+
+_bind(use v *View,a MatchArm,subject str,ty,local uint):
+ with tree
+ p=pats[a.p_s]
+ if p.b_n==0: return
+ reorder=_reordered(tree,a)
+ field_s=_variant(tree,local,p)
+ for j..p.b_n:
+  name=strs[p.b_s+j]
+  if name=="_": continue
+  field=if field_s!=NO: fields[field_s+j].ty else: NO
+  names.push(Binding{=name ty=field})
+  if !reorder: continue
+  if lang==JS&&local!=NO&&name==decls[local].name {raw=true;return}
+  v.line(seen)
+  if lang==JS {v.put("let ");v.put(name)}
+  elif field!=NO {v.put("var ");v.typed(name,field)}
+  else {raw=true;return}
+ if !reorder: return _unpack(v,p,subject,true)
+ // Only read fields that belong to the chosen tag. Keep the arm body in one place.
+ for j..a.p_n:
+  alt=pats[a.p_s+j]
+  if j==0: v.line(seen) else: v.put(" else")
+  if j+1<a.p_n:
+   if j>0: v.put(" ")
+   v.put(if lang==JS: "if (" else: "if ");v.put(subject)
+   v.put(if lang==JS: ".tag === " else: ".tag == ");_tag(v,alt,ty,local)
+   if lang==JS: v.put(")")
+  v.begin();_unpack(v,alt,subject,false);v.end_block()
+
+_shadows(ctx const *Ctx,id uint,binds const []str) bool:
+ if id==NO: return false
+ e=ctx.exprs[id]
+ if e.kind in EK_DEREF,EK_FIELD: return _shadows(ctx,e.a,binds)
+ if e.kind==EK_INDEX: return _shadows(ctx,e.a,binds)||_shadows(ctx,e.b,binds)
+ e.kind==EK_IDENT&&has_name(binds,e.s)
+
+pkg render(use v *View,value,start,count uint,tail bool,dest uint) bool uses alloc:
+ with tree
+ e=exprs[value];payload=false;named=false;shadow=false
+ direct=e.kind==EK_IDENT&&v.known(e.s)&&e.s!="self"
+ for i..count:
+  a=arms[start+i]
+  for j..a.p_n:
+   p=pats[a.p_s+j]
+   if p.kind==PK_WILD: continue
+   if p.kind!=PK_VAR: return false
+   named=true
+   if p.b_n==0: continue
+   payload=true
+   binds=strs[p.b_s..p.b_s+p.b_n]
+   if direct&&has_name(binds,e.s): direct=false
+   if dest!=NO&&_shadows(tree,dest,binds): shadow=true
+ if !named||!payload&&variants.len==0: return false
+ ty=view_names.expr_type(v,value);local=_local(tree,ty)
+ if !payload&&local==NO: return false
+ branches=false
+ for i..count:
+  a=arms[start+i]
+  if _breaks(tree,a): branches=true
+  if direct&&lang==JS&&block_declared(tree,a.b_s,a.b_n,e.s): direct=false
+ if branches&&direct&&(arms[start].line>seen+1||seen>0&&seen<=comments.len&&comments[seen-1]!=NO): direct=false
+ // A payload can shadow the assignment destination. Commit the selected value
+ // after the arm has gone out of scope.
+ saved=replacement;base=names.len
+ if shadow:
+  result=view_names.generated(v,"qq_result",value)
+  v.put(if lang==JS: "let " else: "var ");v.put(result)
+  if lang==GO:
+   t=view_names.expr_type(v,dest);v.put(" ")
+   if t<tys.len: v.ty(t) else: v.put("auto")
+  v.line(seen);names.push(Binding{name=result ty=NO});replacement=Replacement{id=dest slot=base}
+ subject=e.s
+ if !direct:
+  subject=view_names.generated(v,"qq_match",value)
+  if lang==JS: v.put("const ")
+  v.put(subject);v.put(if lang==JS: " = " else: " := ");v.expr(value)
+  if !branches: v.line(seen)
+ if !branches:
+  v.put(if lang==JS: "switch (" else: "switch ");v.put(subject)
+  v.put(if lang==JS: ".tag)" else: ".tag");v.begin()
+  if lang==GO: depth--
+ for i..count:
+  a=arms[start+i];mark=names.len
+  wild=a.p_n==1&&pats[a.p_s].kind==PK_WILD
+  if branches:
+   if i>0 {view_block.next_arm(v,a.line);v.put("else")}
+   elif !direct {v.before(a.line);v.line(seen)}
+   if !wild:
+    if i>0: v.put(" ")
+    v.put(if lang==JS: "if (" else: "if ")
+  else:
+   v.before(a.line);v.line(seen)
+   v.put(if wild: "default" else: "case ")
+  if !wild:
+   for j..a.p_n:
+    p=pats[a.p_s+j]
+    if p.kind!=PK_VAR {raw=true;return true}
+    if branches:
+     if j>0: v.put(" || ")
+     v.put(subject);v.put(if lang==JS: ".tag === " else: ".tag == ")
+    elif j>0:
+     if lang==JS {v.put(":");v.line(seen);v.put("case ")} else: v.put(", ")
+    _tag(v,p,ty,local)
+   if branches&&lang==JS: v.put(")")
+  if !branches: v.put(":")
+  if branches||lang==JS: v.begin() else: depth++
+  if !wild: _bind(v,a,subject,ty,local)
+  view_block.range_body(v,a.b_s,a.b_n,tail,dest)
+  if !branches&&lang==JS&&(!tail||dest!=NO)&&!view_block.exits(tree,a.b_s,a.b_n) {v.line(seen);v.put("break")}
+  names.truncate(mark)
+  if branches||lang==JS: v.end_block() else: depth--
+ if !branches:
+  if lang==GO: depth++
+  v.end_block()
+ if shadow:
+  replacement=saved;v.line(seen);view_place.bind_to(v,dest,false);v.put(names[base].name);names.truncate(base)
+ true

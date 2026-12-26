@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 
 // Keep the same two-name syntax distinct for indexed sequences and pair iterators.
 module.exports = function checkIterationAndTrust(read, style) {
+  require('./tagged.test')(read, style)
   function project(source) {
     const view = read(source + '\n', style)
     assert.ok(!view.paused && !view.mixed, view.text)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,22 @@ sdiv_neg_i32(src const []i32, dst []i32):
   c = (v * -1) + (v * 7) + (v * 9) + (v * 10) + (v * 12)
   dst[i] = a + b + (c >> 3)
 
+mul_u32_all_ones(x word) word: x * 0xffffffff
+mul_u32_all_ones_assign(x word) word { x *= 0xffffffff; x }
+mul_u16_all_ones(x half) half: 0xffff * x
+mul_i32_high_bit(x i32) i32: x * (0x80000000 as i32)
+mul_u64_keeps_wide(x uint) uint: x * 0x00000000ffffffff
+mul_u32_no_hoist(x word, n uint) word:
+ for i..n: x = (x ^ (i as word)) * 0x80000005
+ x
+mul_u32_hoisted_assign(x word, n uint) word:
+ for i..n { x *= 0x80000005; x ^= i as word }
+ x
+
+zero_mul_effect() word uses io:
+ io.print("Z")
+ 3
+
 // 5. Stack array vectorization (verifies stack-alias handling in --verify-output)
 stack_arr_test() i32:
  a i32[20]; b i32[20]
@@ -140,6 +157,15 @@ main() int uses io alloc mem:
  // A. Sweep lengths 0..17 + 31, 32, 33, 65 for reductions, fill, copy, maps, AXPY
  lens uint[22] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,31,32,33,65]
  h = 0xcbf29ce484222325
+ z = zero_mul_effect() * 0
+ assert(z == 0)
+ h = (h ^ (mul_u32_all_ones(1) as uint)) * 0x100000001b3
+ h = (h ^ (mul_u32_all_ones_assign(0x80000001 as word) as uint)) * 0x100000001b3
+ h = (h ^ (mul_u16_all_ones(0x8001 as half) as uint)) * 0x100000001b3
+ h = (h ^ ((mul_i32_high_bit(-3) as int) as uint)) * 0x100000001b3
+ h = (h ^ mul_u64_keeps_wide(2)) * 0x100000001b3
+ h = (h ^ (mul_u32_no_hoist(16399, 7) as uint)) * 0x100000001b3
+ h = (h ^ (mul_u32_hoisted_assign(16399, 7) as uint)) * 0x100000001b3
  index_data byte[512]
  index_data[0] = 17
  index_data[56] = 111
@@ -415,6 +441,23 @@ def main():
                 option = "--disassemble-symbols" if Path(tool).name.startswith("llvm-objdump") else "--disassemble"
                 asm = run_cmd([tool, "-d", f"{option}=count_bytes", str(exe)], env).stdout
                 assert asm.count("psadbw") >= 3, "missing SSE2 byte reductions in count_bytes"
+                imm8 = r"6b [0-9a-f]{2} ff"
+                imm32 = r"69 [0-9a-f]{2} 05 00 00 80"
+                reg = r"0f af [0-9a-f]{2}"
+                mul_encodings = {
+                    "mul_u32_all_ones": imm8, "mul_u32_all_ones_assign": imm8, "mul_u16_all_ones": imm8,
+                    "mul_u32_no_hoist": imm32, "mul_u32_hoisted_assign": reg, "mul_u64_keeps_wide": reg,
+                }
+                for name, encoding in mul_encodings.items():
+                    asm = run_cmd([tool, "-d", f"{option}={name}", str(exe)], env).stdout.lower()
+                    imul = [line for line in asm.splitlines() if "\timul" in line]
+                    assert len(imul) == 1 and re.search(rf":\s+4[89a-f] {encoding}\s", imul[0]), (
+                        f"unexpected multiply encoding in {name}:\n{asm}"
+                    )
+                    if name == "mul_u32_no_hoist":
+                        assert not any("mov" in line and "0x80000005" in line for line in asm.splitlines()), (
+                            f"unused constant in {name}:\n{asm}"
+                        )
             print(f"  PASS {label:18s}: verified + bit-exact match")
 
         # 3. Direct x86_64-windows (dev + release) with --verify-output

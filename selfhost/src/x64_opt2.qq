@@ -116,6 +116,7 @@ rec_hc(g *XGen, v uint):
 
 scan_hc_bin(g *XGen, op, lhs, rhs, ty uint):
  if g.sm.is_float(ty) || g.sm.is_str_like(ty): return
+ if op == BO_MUL && lhs != NO && g.sm.tys[ty].kind == K_INT && g.sm.tys[ty].a <= 32: return
  if op in BO_MUL,BO_ADD,BO_SUB,BO_AND,BO_OR,BO_XOR:
   rc = const_u64(g.sm, rhs); if rc.ok && !fits_i32(rc.v): rec_hc(g, rc.v)
   if lhs != NO { lc = const_u64(g.sm, lhs); if lc.ok && !fits_i32(lc.v): rec_hc(g, lc.v) }
@@ -147,6 +148,18 @@ emit_hc_init(g *XGen) uses alloc:
 find_hc(g *XGen, v uint) uint:
  for i..g.hc_n { if g.hc_v[i] == v && g.hc_r[i] != 0: return g.hc_r[i] as uint }
  0
+
+// imul sign-extends its immediate. Only the low result-width bits survive.
+pkg try_mul_imm(g *XGen, dst, src, c, ty uint) bool uses alloc:
+ if dst == src && !fits_i32(c) && find_hc(g, c) != 0: return false
+ if c as int < -128 || c as int > 127:
+  t = g.sm.tys[ty]
+  if t.kind == K_INT && t.a <= 32:
+   t.flag = true
+   c = bk_util.norm_const(c, t)
+ if !fits_i32(c): return false
+ g.a.imul_i(dst, src, c as int)
+ true
 
 // --- 3. Call-free loop bound register pinning (`R8`/`R9` when `!g.uses_r89`) ---
 // Use a snapshot of the upper bound when the filter could change it.

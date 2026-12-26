@@ -23,11 +23,14 @@ struct Selection:
  name,base,pin,ver,index_error str
  failed_ver,prepare_error str
  reqs Vec<str>
+ failed_children Vec<Dep>
  vers Vec<IdxVer>
  chosen,checked uint
+ hints_active bool
 
 Selection.close() uses alloc:
  reqs.close()
+ failed_children.close()
  vers.close()
 
 struct Plan:
@@ -69,6 +72,7 @@ Plan.preparation_failed(i uint) bool:
 Plan.defer_preparation(sp *Pool,i uint,err *str) bool uses alloc:
  if (*err).len==0 || str.starts_with(*err,"resolve_limit_"): return false
  items[i].failed_ver=sp.dup(items[i].ver); items[i].prepare_error=sp.dup(*err)
+ items[i].failed_children.clear(); items[i].hints_active=false
  *err=""
  preparation_failed(i)
 
@@ -78,7 +82,7 @@ Plan.require(sp *Pool,name,req,base,pin str) uint uses alloc:
  if i==items.len:
   name=sp.dup(name)
   ids.set(name,i)
-  items.push(Selection{=name base=sp.dup(base) pin=sp.dup(pin) reqs=vec.new<str>() vers=vec.new<IdxVer>() chosen=ast.NO})
+  items.push(Selection{=name base=sp.dup(base) pin=sp.dup(pin) reqs=vec.new<str>() failed_children=vec.new<Dep>() vers=vec.new<IdxVer>() chosen=ast.NO})
  for old in items[i].reqs: if old==req: return i
  items[i].reqs.push(sp.dup(req))
  i
@@ -157,9 +161,10 @@ Plan.advance(sp *Pool,registry str,err *str) bool uses io alloc mem state:
     changed=true
    items[i].checked=items[i].reqs.len
   if changed { retry=phase!=1; return true }
- if source_error.len>0: *err=sp.dup(source_error)
+ // A speculative edge does not supersede an unavailable release diagnosis.
+ if failed_selection!=ast.NO: *err=sp.dup(items[failed_selection].prepare_error)
+ elif source_error.len>0: *err=sp.dup(source_error)
  elif conflict.len>0: *err=conflict
- elif failed_selection!=ast.NO: *err=sp.dup(items[failed_selection].prepare_error)
  false
 
 Plan.release(sp *Pool,i uint,registry str,err *str) uint uses io alloc mem state:
@@ -170,6 +175,20 @@ Plan.release(sp *Pool,i uint,registry str,err *str) uint uses io alloc mem state
   if items[i].vers[vi].num==items[i].ver: return vi
  *err=join2(sp,"no_ver:",items[i].ver)
  ast.NO
+
+// Retain validated index edges only. An unread manifest cannot contribute edges.
+Plan.keep_failed_edges(sp *Pool,i uint,registry str,pin ?const *LockedPkg) uses io alloc mem state:
+ // A legacy pin does not record the exact index edges to compare.
+ if p=pin: if !p.index_known: return
+ issue=""
+ ci=release(sp,i,registry,&issue)
+ if ci==ast.NO: return
+ children=vec.new<Dep>(); canonical=vec.new<str>()
+ if !append_index(sp,&items[i].vers[ci].deps,&children,&canonical,&issue): return
+ if p=pin: if !same_edges(&p.index_deps,&canonical): return
+ for edge in canonical:
+  if at=str.index_of_byte(edge,'@'):
+   items[i].failed_children.push(Dep{name=sp.dup(edge[..at]) kind=SPEC_VER val=sp.dup(edge[at+1..])})
 
 // Keep sparse requirements distinct from the manifest, even for the same child.
 pkg append_index(sp *Pool,edges const *Vec<str>,out *Vec<Dep>,canonical *Vec<str>,err *str) bool uses alloc:
@@ -182,4 +201,9 @@ pkg append_index(sp *Pool,edges const *Vec<str>,out *Vec<Dep>,canonical *Vec<str
   out.push(Dep{name=sp.dup(dn) kind=SPEC_VER val=sp.dup(dv)})
   canonical.push(join3(sp,dn,"@",dv))
  sort_strs(canonical); dedup_strs(canonical)
+ true
+
+pkg same_edges(a,b const *Vec<str>) bool:
+ if a.len!=b.len: return false
+ for i..a.len: if a[i]!=b[i]: return false
  true

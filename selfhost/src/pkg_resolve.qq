@@ -26,6 +26,12 @@ _queue_item(q *Vec<QItem>, it QItem, err *str) bool uses alloc:
  q.push(it)
  true
 
+_queue_children(sp *Pool,q *Vec<QItem>,deps const *Vec<Dep>,it QItem,base str,err *str) bool uses alloc:
+ for d in *deps:
+  child=QItem{name=sp.dup(d.name) kind=d.kind val=sp.dup(d.val) rev=sp.dup(d.rev) from_dir=sp.dup(base) allow_path=it.kind==SPEC_PATH depth=it.depth+1}
+  if !_queue_item(q,child,err): return false
+ true
+
 _env_reg(sp *Pool) str uses io alloc:
  v = os.env("QQ_REGISTRY") else return ""
  t = strip_trail_slash(str.trim(v))
@@ -91,10 +97,7 @@ _check_cycles(pkgs const *Vec<LockedPkg>, pm *map.StrMap, err *str) bool uses al
     col[child] = 1; nodes.push(child); edges.push(0)
  true
 
-_same_edges(a,b const *Vec<str>) bool:
- if a.len!=b.len: return false
- for i..a.len: if a[i]!=b[i]: return false
- true
+_same_edges(a,b const *Vec<str>) bool: same_edges(a,b)
 
 // Path children are relative to their parent, while pins are relative to the
 // project. Lock-only checkouts need not exist when using the cached snapshot.
@@ -277,6 +280,7 @@ _prepare(sp *Pool,root,registry str,plan *Plan,si uint,pins const *Vec<LockedPkg
   if pi!=ast.NO && normalize_source(sp,pins[pi].source)!=p.source { *err=join2(sp,"drift:",it.name); return false }
   if ch.sha.len>0 && exp_sha.len>0 && ch.sha!=exp_sha { *err=join2(sp,"sha_conflict:",it.name); return false }
   if ch.sha.len>0: exp_sha=sp.dup(ch.sha)
+  p.index_known=true
   src_dir=pkg_fetch.materialize_source(sp,base,ch.source,exp_sha,&tmp_dir,err)
  rel,after=if it.kind==SPEC_PATH: pkg_publish.overlay(sp,src_dir,edit) else: ("","")
  if p.cached: p.sha=exp_sha
@@ -329,7 +333,7 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
   if !_queue_item(&q,QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true},err): return false
  // Replacing a release restarts the walk. Visit fixed sources first so
  // other paths can rule out remote fetches before resolving releases.
- pending=vec.new<uint>(); ready=vec.new<uint>()
+ pending=vec.new<uint>(); ready=vec.new<uint>(); failed=vec.new<uint>()
  fixed=!locked
  qi=0; ri=0
  while true:
@@ -339,7 +343,16 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
     if pending.len==0: return true
     fixed=false
    else:
-    if locked || !plan.advance(sp,registry,err): return (*err).len==0
+    if locked: return (*err).len==0
+    if !plan.advance(sp,registry,err):
+     if failed.len==0 || str.starts_with(*err,"resolve_limit_"): return (*err).len==0
+     // Only consult provisional index edges after the prepared graph stalls.
+     for pos in failed:
+      it=q[pos]; si=plan.ids.get(it.name) else continue
+      plan.items[si].hints_active=true
+      if !_queue_children(sp,&q,&plan.items[si].failed_children,it,"",err): return false
+     failed.clear(); *err=""
+     continue
     if plan.retry: return true
    ready=pending.take(); ri=0
    if ready.len==0 { *err="resolve_no_progress"; return false }
@@ -382,7 +395,7 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
   if locked && pi==ast.NO { *err=join2(sp,"not_locked:",it.name); return false }
   if ei=active.get(it.name):
    if ei==ast.NO && si!=ast.NO:
-    if plan.items[si].ver.len==0: continue
+    if plan.items[si].ver.len==0 || plan.preparation_failed(si): continue
    elif ei!=ast.NO && ((it.kind==SPEC_VER && memo[ei].it.kind==SPEC_VER) || _matches_src(sp,root,it,memo[ei].source,registry)): continue
    elif !locked && !fixed && !it.direct:
     plan.defer_source(sp,"conflict:",it.name,si)
@@ -390,22 +403,23 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
    else { *err=join2(sp,"conflict:",it.name); return false }
   elif active.len>=MAX_RESOLVE_PACKAGES { *err="resolve_limit_packages"; return false }
   if si!=ast.NO:
-   if plan.preparation_failed(si) { active.set(sp.dup(it.name),ast.NO); continue }
    ver=plan.items[si].ver
    if ver.len==0 { active.set(sp.dup(it.name),ast.NO); pending.push(pos); continue }
   idx=_lookup(memo,it,ver)
-  if idx==ast.NO:
+  if idx==ast.NO && (si==ast.NO || !plan.preparation_failed(si)):
    if memo.len>=MAX_RESOLVE_EDGES { *err="resolve_limit_edges"; return false }
    p=Prepared{=it deps=vec.new<str>() index_deps=vec.new<str>() children=vec.new<Dep>()}
-   if !_prepare(sp,root,registry,plan,si,pins,pi,use_cache,strict,locked,&p,err,edit):
-    if si==ast.NO || !plan.defer_preparation(sp,si,err): return false
-    active.set(sp.dup(it.name),ast.NO); continue
-   idx=memo.len
-   memo.push(p)
+   if _prepare(sp,root,registry,plan,si,pins,pi,use_cache,strict,locked,&p,err,edit):
+    idx=memo.len; memo.push(p)
+   elif si==ast.NO || !plan.defer_preparation(sp,si,err): return false
+   elif p.index_known && !p.cached:
+    plan.keep_failed_edges(sp,si,registry,if pi==ast.NO: none else: &pins[pi])
   active.set(sp.dup(it.name),idx)
-  for d in memo[idx].children:
-   child=QItem{name=sp.dup(d.name) kind=d.kind val=sp.dup(d.val) rev=sp.dup(d.rev) from_dir=sp.dup(memo[idx].child_base) allow_path=it.kind==SPEC_PATH depth=it.depth+1}
-   if !_queue_item(&q,child,err): return false
+  if idx==ast.NO:
+   if plan.items[si].hints_active:
+    if !_queue_children(sp,&q,&plan.items[si].failed_children,it,"",err): return false
+   elif plan.items[si].failed_children.len>0: failed.push(pos)
+  elif !_queue_children(sp,&q,&memo[idx].children,it,memo[idx].child_base,err): return false
  true
 
 resolve_all(sp *Pool,root str,policy const *pkg_policy.Policy,deps *Vec<Dep>,pins *Vec<LockedPkg>,use_pins,use_cache,strict,locked bool=false,edit ?const *pkg_publish.Edit=none) ResOut uses io alloc mem state:

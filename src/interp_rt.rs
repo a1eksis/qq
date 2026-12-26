@@ -365,78 +365,11 @@ impl Vm<'_> {
         };
         ok_i64(r.is_ok())
     }
-
-    #[cfg(unix)]
-    pub(crate) fn rt_poll_fds(&mut self, fp: u64, ep: u64, rp: u64, n_u64: u64, to: u64) -> Option<u64> {
-        use std::os::fd::AsRawFd;
-        if n_u64 > 256 { return self.trap(0x22); }
-        let n = n_u64 as usize;
-        let bytes = self.tr(n.checked_mul(8), 0x20)?;
-        let (fr, er, rr) = (self.slice_range(fp, bytes as u64)?, self.slice_range(ep, bytes as u64)?, self.slice_range(rp, bytes as u64)?);
-        self.check_write(rr.start, rr.len())?;
-        self.charge(1 + n as u64)?;
-        let (mut pf, mut bad, mut bad_cnt) = (Vec::with_capacity(n), Vec::with_capacity(n), 0usize);
-        for i in 0..n {
-            let gfd = self.read_u64_at(fr.start + i * 8) as i64;
-            let ev = self.read_u64_at(er.start + i * 8);
-            let (raw, is_bad) = if gfd < 0 {
-                (-1, false)
-            } else {
-                match self.socks.get(&gfd) {
-                    Some(GuestSock::Listener(l)) => (l.as_raw_fd(), false),
-                    Some(GuestSock::Stream(s)) => (s.as_raw_fd(), false),
-                    None => (-1, true),
-                }
-            };
-            if is_bad { bad_cnt += 1; }
-            bad.push(is_bad);
-            let events = (if ev & 1 != 0 { 0x1 } else { 0 }) | (if ev & 2 != 0 { 0x4 } else { 0 });
-            pf.push(PollFd { fd: raw, events, revents: 0 });
-        }
-        let ti = to as i64;
-        let timeout = if bad_cnt > 0 { 0 } else if !(0..=10_000).contains(&ti) { 10_000 } else { ti as i32 };
-        let rc = unix_poll(&mut pf, timeout);
-        if rc < 0 { return Some(u64::MAX); }
-        for i in 0..n {
-            let out: u64 = if bad[i] { 4 } else {
-                let rv = if rc == 0 { 0 } else { pf[i].revents };
-                u64::from(rv & 0x1 != 0) | (u64::from(rv & 0x4 != 0) << 1)
-                    | (u64::from(rv & (0x8 | 0x20) != 0) << 2) | (u64::from(rv & 0x10 != 0) << 3)
-            };
-            self.mem[rr.start + i * 8..rr.start + i * 8 + 8].copy_from_slice(&out.to_le_bytes());
-        }
-        Some(rc as u64 + bad_cnt as u64)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn rt_poll_fds(&mut self, _: u64, _: u64, _: u64, _: u64, _: u64) -> Option<u64> { self.trap(0x1f) }
 }
+
+mod poll;
 
 pub(crate) fn unix_ms() -> i64 { clock_ms(false).max(-1) }
-
-#[cfg(unix)]
-#[repr(C)]
-struct PollFd { fd: i32, events: i16, revents: i16 }
-
-#[cfg(unix)]
-fn unix_poll(fds: &mut [PollFd], timeout: i32) -> i32 {
-    #[cfg(target_os = "macos")]
-    type NfdsT = u32;
-    #[cfg(not(target_os = "macos"))]
-    type NfdsT = std::ffi::c_ulong;
-    unsafe extern "C" { fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32; }
-    let ptr = if fds.is_empty() { std::ptr::null_mut() } else { fds.as_mut_ptr() };
-    let start = std::time::Instant::now();
-    let mut ms = timeout;
-    loop {
-        // SAFETY: `ptr` is null when `fds` is empty, otherwise points to `fds.len()` initialized `PollFd` values.
-        let rc = unsafe { poll(ptr, fds.len() as NfdsT, ms) };
-        if rc >= 0 || std::io::Error::last_os_error().kind() != ErrorKind::Interrupted { return rc; }
-        let elapsed = start.elapsed().as_millis();
-        if elapsed >= timeout as u128 { return 0; }
-        ms = timeout - elapsed as i32;
-    }
-}
 
 pub(crate) fn rt_crc32(crc: u64, val: u64, bits: u32) -> u64 {
     let m = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };

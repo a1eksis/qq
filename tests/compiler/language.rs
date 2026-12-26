@@ -76,6 +76,19 @@ main(): fib(10)
     assert!(c.contains("int main(void)"));
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn interp_and_emitters_smoke_poll_fds() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .env("QQ_STD", root.join("std"))
+        .args(["run", "-t", "interp"])
+        .arg(root.join("tests/qq/interp_poll_fds.qq"))
+        .output()
+        .expect("run interpreter poll fixture");
+    assert!(result.status.success(), "{}: {}", result.status, String::from_utf8_lossy(&result.stderr));
+}
+
 #[test]
 fn const_arrays_all_backends() {
     let src = "\

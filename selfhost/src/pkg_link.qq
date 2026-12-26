@@ -1,6 +1,6 @@
 /// Strict declarative package link metadata with no build-script execution.
 
-import c_link; import pkg_cache; import pkg_link_stage; import pkg_link_stage.*; import pkg_manifest; import pkg_lock; import pkg_policy; import pkg_resolve; import pkg_workspace; import pool.*; import source_path; import std/fs; import std/json; import std/map; import std/toml
+import c_link; import pkg_cache; import pkg_link_stage; import pkg_link_stage.*; import pkg_manifest; import pkg_lock; import pkg_paths; import pkg_policy; import pkg_resolve; import pkg_workspace; import pool.*; import source_path; import std/fs; import std/json; import std/map; import std/toml
 
 const MAX_LINK_ITEMS = 256
 
@@ -91,15 +91,14 @@ _config_tokens(sp *Pool,raw str,tokens *Vec<str>,err *str) bool uses alloc:
  if active: tokens.push(sp.dup(token.as_str()))
  true
 
-_scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") bool uses alloc:
+_scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") bool uses io alloc mem:
  tokens=vec.new<str>()
  if !_config_tokens(sp,raw,&tokens,err): return false
  for flag in tokens:
   if str.starts_with(flag, "-L") && flag.len > 2:
    dir = flag[2..]
    if !c_link.valid_link_dir(dir) { *err = "link_pkg_config_bad_dir"; return false }
-   p=if dir[0]=='/'||source_path.volume(dir)!=0: dir else: pkg_cache.join_raw(sp,base,dir)
-   _push_unique(sp,dirs,p)
+   _push_unique(sp,dirs,pkg_paths.join(sp,base,dir))
   elif str.starts_with(flag, "-l") && flag.len > 2:
    lib = flag[2..]
    if !c_link.valid_link_lib(lib) { *err = "link_pkg_config_bad_lib"; return false }
@@ -175,7 +174,7 @@ _resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, group
   if !resolve_flags: continue
   dir=spec.dir
   for search in spec.search:
-   p=if search[0]=='/'||source_path.volume(search)!=0: search else: pkg_cache.join_raw(sp,dir,search)
+   p=pkg_paths.join(sp,dir,search)
    _push_unique(sp,dirs,if spec.name==".": p else: norm_path(sp,p))
   for lib in spec.libs: libs.push(sp.dup(lib))
   for name in spec.pkg_config:

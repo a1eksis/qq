@@ -13,6 +13,37 @@ _bin(w *Walk,op,x,y uint) uint uses alloc:
  if !binary(op) || x==ABSENT || y==ABSENT: return ABSENT
  w.m.add(Inst{op=op as byte ty=(if is_cmp(op): BIT else: NUM) =x =y})
 
+// A branch in the second operand must transport the first operand as
+// a block parameter. A temporary local participates in every snapshot.
+_pair(sm const *Sema,w *Walk,left,right uint) (uint,uint) uses alloc:
+ x=_expr(sm,w,left)
+ if x==ABSENT: return (ABSENT,ABSENT)
+ pos=w.locals.len; w.locals.push(x)
+ y=_expr(sm,w,right)
+ x=w.locals[pos]; w.locals.truncate(pos)
+ (x,y)
+
+// NO means the short-circuit result on that arm. Keep traps inside the
+// selected expression and pass its value after the ordinary live-ins.
+_choose(sm const *Sema,w *Walk,condition,yes,no uint) uint uses alloc:
+ cond=_expr(sm,w,condition)
+ if cond==ABSENT: return ABSENT
+ use saved=vec.from(w.locals[..])
+ src=_branch(w,cond,saved[..])
+ _=_enter(w,saved[..])
+ a=if yes==NO: w.m.lit(1,BIT) else: _expr(sm,w,yes)
+ if a==ABSENT: return ABSENT
+ first=_jump(w,saved[..],0,a)
+ other=_enter(w,saved[..])
+ w.m.blocks[src].term.no.target=other
+ b=if no==NO: w.m.lit(0,BIT) else: _expr(sm,w,no)
+ if b==ABSENT: return ABSENT
+ _=_jump(w,saved[..],w.m.blocks.len,b)
+ join=_enter(w,saved[..])
+ w.m.blocks[first].term.yes.target=join
+ ty=w.m.code[a].ty
+ w.m.param(ty)
+
 _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
  if id==NO || id>=sm.einfo.len: return ABSENT
  ex=sm.ctx.exprs[id]; info=sm.einfo[id]; ty=_type(info.ty)
@@ -20,16 +51,29 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
  if ex.kind==EK_INT && ty==NUM: return w.m.lit(ex.ival)
  if ex.kind==EK_BOOL: return w.m.lit(ex.flag as uint,BIT)
  if ex.kind==EK_IDENT && info.rk==RK_LOCAL && info.r1<w.locals.len: return w.locals[info.r1]
- if ex.kind==EK_BINARY && binary(ex.a):
-  x=_expr(sm,w,ex.b); y=_expr(sm,w,ex.c)
+ if ex.kind==EK_UNARY:
+  x=_expr(sm,w,ex.b)
+  if x==ABSENT: return ABSENT
+  if ex.a==UO_NOT { zero=w.m.lit(0,BIT); return _bin(w,BO_EQ,x,zero) }
+  if ex.a==UO_BNOT { mask=w.m.lit(~0); return _bin(w,BO_XOR,x,mask) }
+ if ex.kind==EK_BINARY:
+  if ex.a==BO_LAND: return _choose(sm,w,ex.b,ex.c,NO)
+  if ex.a==BO_LOR: return _choose(sm,w,ex.b,NO,ex.c)
+  if !binary(ex.a): return ABSENT
+  x,y=_pair(sm,w,ex.b,ex.c)
   return _bin(w,ex.a,x,y)
+ if ex.kind==EK_IF:
+  d=sm.ctx.ifs[ex.a]
+  if d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1: return ABSENT
+  a=sm.ctx.stmts[sm.ctx.ids[d.th_s]]; b=sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
+  if a.kind==SK_EXPR && b.kind==SK_EXPR: return _choose(sm,w,d.cond,a.a,b.a)
  if ex.kind==EK_FIELD && info.rk==RK_SLICE_LEN && info.r1==NO:
   x=_expr(sm,w,ex.a)
   if x!=ABSENT: return w.m.add(Inst{op=LENGTH ty=NUM =x})
  if ex.kind==EK_CAST && ty==NUM:
   src=sm.ctx.exprs[ex.b]
   if src.kind==EK_INDEX && !src.flag && sm.einfo[ex.b].ty==T_U8:
-   x=_expr(sm,w,src.a); y=_expr(sm,w,src.b)
+   x,y=_pair(sm,w,src.a,src.b)
    if x!=ABSENT && y!=ABSENT: return w.m.add(Inst{op=INDEX ty=NUM =x =y})
  ABSENT
 
@@ -53,8 +97,9 @@ _link(w *Walk,saved const []uint,target uint=0) Edge uses alloc:
   if id!=ABSENT: w.m.args.push(w.locals[i])
  Edge{=target =first count=w.m.args.len-first}
 
-_jump(w *Walk,saved const []uint,target uint=0) uint uses alloc:
+_jump(w *Walk,saved const []uint,target uint=0,result uint=ABSENT) uint uses alloc:
  b=_here(w); e=_link(w,saved,target)
+ if result!=ABSENT { w.m.args.push(result); e.count++ }
  w.m.blocks[b].term=Exit{kind=JUMP yes=e}
  b
 
@@ -131,7 +176,7 @@ _loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
  iv=si.var_id; top=w.locals.len
  if st.f!=0 || (if counted: iv>=top else: st.flag): return false
  if counted:
-  lo=_expr(sm,w,st.a); hi=_expr(sm,w,st.b)
+  lo,hi=_pair(sm,w,st.a,st.b)
   if lo==ABSENT || hi==ABSENT: return false
   w.locals[iv]=lo; w.locals.push(hi)
  use saved=vec.from(w.locals[..])
@@ -139,12 +184,12 @@ _loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
  _=_jump(w,c.saved,w.m.blocks.len)
  head=_enter(w,c.saved)
  // The checker marks literal-true while loops without a break.
- forever=!counted && si.flag
+ check_block=ABSENT; forever=!counted && si.flag
  if !forever:
   cmp=if st.flag: BO_LE else: BO_LT
   cond=if counted: _bin(w,cmp,w.locals[iv],w.locals[top]) else: _expr(sm,w,st.a)
   if cond==ABSENT: return false
-  _=_branch(w,cond,c.saved)
+  check_block=_branch(w,cond,c.saved)
   _=_enter(w,c.saved)
  if counted && st.filter!=NO && !_guard(sm,w,&c,st.filter,GK_CONT,NO): return false
  s=if counted: st.c else: st.b
@@ -171,7 +216,7 @@ _loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
   _=_jump(w,c.saved,head)
  if forever: return c.stop==ABSENT
  done=_enter(w,c.saved)
- w.m.blocks[head].term.no.target=done
+ w.m.blocks[check_block].term.no.target=done
  if end!=ABSENT: w.m.blocks[end].term.no.target=done
  _resolve(w,c.stop,done)
  if counted { w.locals.truncate(top); w.locals[iv]=ABSENT }

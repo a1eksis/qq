@@ -239,3 +239,24 @@ test "loop exits transport only enclosing bindings and skip untaken traps":
  guard=_find(&o,ast.BO_LT)
  o.code[guard].op=ast.BO_LE
  assert(mir_replay.verify(&o)==none)
+
+const _SAFE="f(s str,i uint) bool: i<s.len && (s[i] as uint)==97\n"
+const _MIXED="f(a,b str,i,d uint,k bool) uint:\n t=if k: a else: b\n (t[i] as uint)+(if d!=0: 72/d else: a[0] as uint)\n"
+
+test "lazy branches carry partial expressions across block boundaries":
+ _case(_SAFE,[0,0],1)
+ _case(_SAFE,[2,~0],0)
+ _case(_MIXED,[0,2,1,3,1],122)
+ _case(_MIXED,[0,1,0,0,0],217)
+ _case(_MIXED,[0,2,0,0,0],0,BOUNDS)
+ _case("f(s str,i,d uint) uint: (1/d)+(if i<s.len: 0 else: s[i] as uint)\n",[2,1,0],0,DIV_ZERO)
+ _case("f(x,y uint) bool: !(x==0 || (y/x)>0)\n",[0,1],0)
+ _case("f(x,y uint) uint { while x!=0&&y/x<4: x--; ~x }\n",[3,0],~0)
+ _case("f(x,n uint) uint { a=0; for i in x..(if n==0: 1 else: 8/n): a+=i; a }\n",[2,2],5)
+ use m=_lower(_SAFE)
+ use o=_opt(&m)
+ index=_find(&o,INDEX)
+ assert(o.code[index].proof==GUARD)
+ guard=_find(&o,ast.BO_LT)
+ o.code[guard].op=ast.BO_LE
+ assert(mir_replay.verify(&o)==none)

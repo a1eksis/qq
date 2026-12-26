@@ -165,12 +165,13 @@ _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
  for q in queries:
   hit=_select(&sm,q,modules[q.root]) else return 2
   selected.push(hit)
+ use comments=doc_comments.Cache{}
  use facts=if base.valid: validate_facts.from_legacy(&sm,&base.sum) else: validate_facts.ValidationFacts{}
  for i,hit in selected:
   q=queries[i]
   if queries.len>1: io.println(q.arg)
-  if hit.member==NO: _render(&sm,modules[q.root],hit.decl,&facts)
-  else: _render_member(sm.ctx,hit)
+  if hit.member==NO: _render(&sm,modules[q.root],hit.decl,&facts,&comments)
+  else: _render_member(sm.ctx,hit,&comments)
  0
 
 _push_methods(sm *tys.Sema,mi uint,recv str,out *Buf) uses alloc mem:
@@ -224,13 +225,13 @@ _error_triggers(sm *tys.Sema,mi uint,fd FnDecl) Buf uses alloc mem io:
  if f.err_n==0: return Buf{}
  str.join(sm.strs[f.err_s..f.err_s+f.err_n],", ")
 
-_push_docs(ctx const *Ctx,file,line,col uint,out *Buf) uses alloc:
+_push_docs(ctx const *Ctx,file,line,col uint,out *Buf,comments *doc_comments.Cache) uses io alloc mem:
  if file>=ctx.files.len: return
  src=ctx.files[file].src; li=build_lines(src); notes=Buf{}
- if doc.emit_doc_above(src,&li,line,col,&notes):
+ if doc.emit_doc_above(src,&li,comments.at(file),line,col,&notes):
   out.push("Documentation: "); out.push(notes.as_str())
 
-_render_member(ctx const *Ctx,hit Selected) uses io alloc:
+_render_member(ctx const *Ctx,hit Selected,comments *doc_comments.Cache) uses io alloc mem:
  dl=ctx.decls[hit.decl]; out=Buf{}
  out.push(f"Signature: {dl.name}")
  sigs.push_targs(ctx,dl.a,if dl.kind==DK_IFACE: 0 else: dl.b,&out)
@@ -240,12 +241,12 @@ _render_member(ctx const *Ctx,hit Selected) uses io alloc:
   out.push(fl.name)
   sigs.ast_field_type(ctx,fl.ty,&out)
   out.push_byte('\n')
-  _push_docs(ctx,dl.file,fl.line,fl.col,&out)
+  _push_docs(ctx,dl.file,fl.line,fl.col,&out,comments)
  elif dl.kind==DK_ENUM:
   v=ctx.variants[hit.member]
   doc_members.variant_to(ctx,v,&out)
   out.push_byte('\n')
-  _push_docs(ctx,dl.file,v.line,v.col,&out)
+  _push_docs(ctx,dl.file,v.line,v.col,&out,comments)
  else:
   im=ctx.imethods[hit.member]
   doc_members.iface_method_to(ctx,im,true,&out)
@@ -255,10 +256,10 @@ _render_member(ctx const *Ctx,hit Selected) uses io alloc:
   use effects=Buf{}
   sigs.push_eff(&effects,declared,' ')
   if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
-  _push_docs(ctx,dl.file,im.line,im.col,&out)
+  _push_docs(ctx,dl.file,im.line,im.col,&out,comments)
  io.println(out.as_str())
 
-_render(sm *tys.Sema,mi,di uint,facts const *validate_facts.ValidationFacts) uses io alloc mem:
+_render(sm *tys.Sema,mi,di uint,facts const *validate_facts.ValidationFacts,comments *doc_comments.Cache) uses io alloc mem:
  dl=sm.ctx.decls[di]
  sig=Buf{}; out=Buf{}; effects=Buf{}; errs=Buf{}
  if dl.kind==DK_FN:
@@ -277,7 +278,7 @@ _render(sm *tys.Sema,mi,di uint,facts const *validate_facts.ValidationFacts) use
  if errs.len>0: out.push(f"Error triggers: {errs.as_str()}\n")
  if dl.kind==DK_FN: doc_receiver.push(sm,mi,sm.ctx.fndecls[dl.a],&facts.constants,&out)
  if dl.kind==DK_STRUCT: _record_notes(sm,mi,dl,&out)
- _push_docs(sm.ctx,dl.file,dl.line,dl.col,&out)
+ _push_docs(sm.ctx,dl.file,dl.line,dl.col,&out,comments)
  if dl.kind in DK_STRUCT,DK_ENUM: _push_methods(sm,mi,dl.name,&out)
  io.println(out.as_str())
 

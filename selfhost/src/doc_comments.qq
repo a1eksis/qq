@@ -1,0 +1,63 @@
+/// Source spans for documentation comments and editor ranges.
+
+struct Span: start,end uint
+
+pkg struct Index:
+ spans Vec<Span>
+ ready bool
+
+Index.close() uses alloc: spans.close()
+
+_possible(src str) bool: str.contains(src,"r\"")||str.contains(src,"f\"")
+
+Index._collect(li const *sigs.LineIdx,tokens const []tok.Tok) uses alloc:
+ for t in tokens:
+  if (t.kind in tok.TK_STR,tok.TK_FSTR)&&t.line<li.offs.len&&t.start+t.len>li.offs[t.line]:
+   spans.push(Span{t.start t.start+t.len})
+
+pkg Index.seed(src str,li const *sigs.LineIdx,tokens const []tok.Tok) uses alloc:
+ if ready: return
+ ready=true
+ if _possible(src): _collect(li,tokens)
+
+Index._load(src str,li const *sigs.LineIdx) uses alloc mem io:
+ if ready: return
+ ready=true
+ if !_possible(src): return
+ // Keep lexer diagnostics separate from the caller's checked snapshot.
+ use local=ast.Ctx{silent=true}
+ local.files.push(ast.File{=src})
+ use tokens=vec.with_cap<tok.Tok>(64); use indents=vec.new<uint>()
+ lex.Lexer{ctx=&local file=0 out=&tokens indents=&indents}.scan()
+ _collect(li,tokens[..])
+
+Index._literal(at uint) bool:
+ lo=0; hi=spans.len
+ while lo<hi:
+  mid=(lo+hi)/2
+  if spans[mid].end<=at: lo=mid+1
+  else: hi=mid
+ lo<spans.len&&spans[lo].start<=at
+
+pkg Index.above(src str,li const *sigs.LineIdx,ln uint,col uint=1) uint uses alloc mem io:
+ // Only the first declaration on a line can own the preceding doc block.
+ if col>1:
+  line=sigs.get_line(src,li,ln)
+  if col>line.len+1||!(str.trim(line[..col-1]) in "","pkg"): return ln
+ while ln>1:
+  raw=sigs.get_line(src,li,ln-1); text=str.trim_left(raw)
+  if !doc.is_doc(text): break
+  _load(src,li)
+  if _literal(li.offs[ln-2]+raw.len-text.len): break
+  ln--
+ ln
+
+// Keys are file IDs from one loaded source snapshot.
+pkg struct Cache: slots Vec<Index>
+
+pkg Cache.clear() uses alloc: slots.clear()
+Cache.close() uses alloc: slots.close()
+
+pkg Cache.at(file uint) *Index uses alloc:
+ while slots.len<=file: slots.push(Index{})
+ &slots[file]

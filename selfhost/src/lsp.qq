@@ -224,11 +224,13 @@ Docs.publish(i uint) uses io alloc mem:
  _load(i); _ensure_diag()
  lsp_wire.publish(entries[i].uri,entries[i].version,reply.as_str())
 
+Docs._select_uri(uri str) bool uses alloc mem io:
+ i=idx.get(uri) else return false
+ _load(i); true
+
 Docs._select(params str) bool uses alloc mem io:
  ub=str.buf_new()
- if !_get_uri(params,&ub): return false
- i=idx.get(ub.as_str()) else return false
- _load(i); true
+ _get_uri(params,&ub)&&_select_uri(ub.as_str())
 
 Docs.actions(id_raw,params str,enabled bool) uses io alloc mem:
  if !enabled || !_select(params) || sm.ctx.mods.len==0 || entries[current].version==NO:
@@ -261,7 +263,9 @@ _word_at(line str,i uint,off *uint) uint:
 Docs._identifier(ln,off,width uint) bool uses alloc mem io:
  ctx=sm.ctx
  if idents.len==0 && parsed:
-  toks=lex.lex_vec(ctx,0,ctx.files[0].src)
+  src=ctx.files[0].src
+  toks=lex.lex_vec(ctx,0,src)
+  analysis.seed_comments(0,src,&li,toks[..])
   for t in toks: if t.kind==tok.TK_IDENT: idents.push(t.start)
  at=li.offs[ln]+off; word=ctx.files[0].src[at..at+width]; lo=0; hi=idents.len
  while lo<hi:
@@ -307,10 +311,10 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
  if col==NO { lsp_wire.send_res(id_raw,miss); return }
  at=li.offs[ln]+col
  if complete:
-  out=lsp_complete.comp(&sm,0,at,&li)
+  out=lsp_complete.comp(&sm,0,at,&li,&analysis.comments)
   lsp_wire.send_res(id_raw,out.as_str())
  elif method=="textDocument/signatureHelp":
-  out=lsp_sig.help(&sm,0,at,&li)
+  out=lsp_sig.help(&sm,0,at,&li,&analysis.comments)
   lsp_wire.send_res(id_raw,out.as_str())
  elif method in "textDocument/definition","textDocument/references","textDocument/documentHighlight":
   loc=lsp_def.resolve(&sm,0,at) else {lsp_wire.send_res(id_raw,miss);return}
@@ -339,8 +343,10 @@ Docs.rename(id_raw,params str,prepare,enabled bool) uses io alloc mem:
  lsp_rename.reply(self,id_raw,params,prepare)
 
 Docs.symbols(id_raw,params str,opts lsp_symbols.Options) uses io alloc mem:
- if !_select(params) || sm.ctx.mods.len==0 { lsp_wire.send_res(id_raw,"[]"); return }
- out=lsp_symbols.outline(sm.ctx,0,entries[current].uri,opts,&li)
+ use uri=str.buf_new()
+ if !_get_uri(params,&uri)||!_select_uri(uri.as_str())||sm.ctx.mods.len==0:
+  lsp_wire.send_res(id_raw,"[]"); return
+ out=lsp_symbols.outline(&sm,0,uri.as_str(),opts,&li,&analysis)
  lsp_wire.send_res(id_raw,out.as_str())
 Docs.inlay(params str) Buf uses io alloc mem:
  if !_select(params)||!checked(current): return str.buf_from("[]")

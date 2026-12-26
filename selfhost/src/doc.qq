@@ -16,16 +16,8 @@ strip_doc(raw str) str: str.trim_right(doc_body(raw))
 _is_doc_line(raw str) bool:
  is_doc(str.trim_left(raw))
 
-pkg start_line(src str, li const *LineIdx, ln uint, col uint=1) uint:
- // Only the first declaration on a line can own the preceding doc block.
- if col>1:
-  line=get_line(src,li,ln)
-  if col>line.len+1||!(str.trim(line[..col-1]) in "", "pkg"): return ln
- while ln > 1 && _is_doc_line(get_line(src, li, ln - 1)): ln--
- ln
-
-pkg emit_doc_above(src str, li const *LineIdx, ln, col uint, sb *Buf) bool uses alloc:
- st = start_line(src, li, ln, col)
+pkg emit_doc_above(src str, li const *LineIdx, comments *doc_comments.Index, ln, col uint, sb *Buf) bool uses alloc mem io:
+ st = comments.above(src, li, ln, col)
  if st == ln: return false
  doc_fence.emit_range(src, li, st, ln, sb)
 
@@ -73,7 +65,7 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>, as_htm
   if no_deps && !(m.file < sm.ctx.files.len && roots.has(sm.ctx.files[m.file].path)): continue
   has_src = m.file < sm.ctx.files.len
   src = if has_src: sm.ctx.files[m.file].src else: ""
-  use li = build_lines(src)
+  use li = build_lines(src); use comments = doc_comments.Index{}
   first_ln = if m.decl_n > 0: sm.ctx.decls[m.decl_s].line else: 0
   if as_html:
    any_module = true
@@ -97,13 +89,13 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>, as_htm
    if !ok: continue
    if as_html:
     notes.clear()
-    if has_src: _ = emit_doc_above(src, &li, dl.line, dl.col, &notes)
+    if has_src: _ = emit_doc_above(src, &li, &comments, dl.line, dl.col, &notes)
     recv = if dl.kind == DK_FN: sm.ctx.fndecls[dl.a].recv else: ""
     doc_html.item(&sb, mi, recv, dl.name, tmp.as_str(), notes.as_str())
     continue
    if need_gap { sb.push_byte('\n'); need_gap = false }
    _push_heading(tmp.as_str(), &sb)
-   if has_src && emit_doc_above(src, &li, dl.line, dl.col, &sb): need_gap = true
+   if has_src && emit_doc_above(src, &li, &comments, dl.line, dl.col, &sb): need_gap = true
   if as_html: sb.push("</section>\n")
  if as_html: doc_html.finish(&sb, any_module)
  sb

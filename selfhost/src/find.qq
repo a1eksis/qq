@@ -247,7 +247,7 @@ Index.search_to(terms const *Vec<str>,sp *Pool,as_json bool,out *Buf,show_all bo
 Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
  _=search_to(terms,sp,true,out)
 
-Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>,total *uint,limit uint,sp *Pool,as_json,keep bool) uses alloc mem:
+Index.collect(ctx *Ctx,mid uint,li *LineIdx,comments *doc_comments.Index,terms const *Vec<str>,hits *Vec<Hit>,total *uint,limit uint,sp *Pool,as_json,keep bool) uses alloc mem io:
  m=ctx.mods[mid]; src=ctx.files[m.file].src
  sig=str.buf_new(); docs=str.buf_new(); errs=str.buf_new()
  need_errs=as_json||keep
@@ -262,7 +262,7 @@ Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>
    doc.fmt_ast_fn_to(ctx,f,&sig)
    if need_errs: push_ast_errs_json(ctx,&aliases,f,&errs)
   elif dl.kind==DK_TEST || !doc.pub_decl(dl) || !doc.fmt_ast_decl_to(ctx,dl,true,&sig): continue
-  docs.clear(); _=doc.emit_doc_above(src,li,dl.line,dl.col,&docs)
+  docs.clear(); _=doc.emit_doc_above(src,li,comments,dl.line,dl.col,&docs)
   full=join3(&ctx.sp,m.name,".",name)
   // Parser scratch and the signature buffers are reused before the next request.
   if keep:
@@ -306,13 +306,15 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_o
   ctx.silent=!finding; ctx.quiet=finding; fi=ctx.files.len; ctx.files.push(File{path=fp =src})
   if finding && !str.is_utf8(src): return (nm,"qq find: invalid UTF-8")
   lex.Lexer{ctx=&ctx file=fi out=&toks indents=&ind}.scan()
+  use comments=doc_comments.Index{}
+  if finding: comments.seed(src,&li,toks[..])
   mid=prs.parse_module_with(&ctx,stem,fi,&toks,&psc)
   toks.clear()
   if ctx.errs!=0: psc=prs.scratch_new()
   if finding:
    if ctx.errs!=0: return (nm,"qq find: cannot parse module")
    if keep && !load_only: files.push(File{path=wp.dup(fp) src=wp.dup(src)})
-   collect(&ctx,mid,&li,terms,&hits,&total,limit,sp,as_json,keep||load_only)
+   collect(&ctx,mid,&li,&comments,terms,&hits,&total,limit,sp,as_json,keep||load_only)
    continue
   nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
   if nt == 0 && nf == 0: continue

@@ -1099,7 +1099,7 @@ main() int:
  if n == 1: 0 else: 1
 """,
         must_contain=(
-            "writing field 'pos' of protected std struct 'json.Parser' requires mem (via main -> _advance)",
+            "writing field 'pos' of protected std struct 'json.Parser' requires mem. Use a public method on the struct when it provides the needed operation (via main -> _advance)",
         ),
         selfhost_strict=True,
     ),
@@ -1112,7 +1112,7 @@ main() uses io alloc net:
  srv.close()
 """,
         must_contain=(
-            "calling 'set_nonblock' on field 'ln' of protected std struct 'http.Server' requires mem",
+            "calling 'set_nonblock' on field 'ln' of protected std struct 'http.Server' requires mem. Use a public method on the struct when it provides the needed operation",
         ),
         selfhost_strict=True,
     ),

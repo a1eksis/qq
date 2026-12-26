@@ -281,7 +281,7 @@ impl BlameScan<'_, '_> {
     fn check_lval_mem(&self, target: ExprId, ptr_arith: bool, span: Span, in_trust: bool) -> Option<(Span, String)> {
         if self.bit != Effects::MEM || in_trust { return None; }
         if let Some((sid, fname, sp)) = self.foreign_std_field(target) {
-            return Some((sp, format!("writing field '{fname}' of protected std struct '{}' requires mem", self.ck.fmt_std_struct(sid))));
+            return Some((sp, format!("writing field '{fname}' of protected std struct '{}' requires mem. Use a public method on the struct when it provides the needed operation", self.ck.fmt_std_struct(sid))));
         }
         let tt = self.ck.expr_ty[target.0 as usize];
         if ptr_arith && tt != NO_TY && matches!(self.ck.types.get(tt), Ty::Ptr { .. }) {
@@ -425,7 +425,7 @@ impl BlameScan<'_, '_> {
                 _ => None,
             };
             if let Some((recv, mname)) = hit && let Some((sid, fname, _)) = self.foreign_std_field(recv) {
-                return Some((span, format!("calling '{}' on field '{fname}' of protected std struct '{}' requires mem", strip_mono(mname), self.ck.fmt_std_struct(sid))));
+                return Some((span, format!("calling '{}' on field '{fname}' of protected std struct '{}' requires mem. Use a public method on the struct when it provides the needed operation", strip_mono(mname), self.ck.fmt_std_struct(sid))));
             }
         }
         if !in_trust || self.bit != Effects::MEM {

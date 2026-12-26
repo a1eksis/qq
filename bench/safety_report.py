@@ -427,9 +427,9 @@ forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
     for exe in filter(None, (qq, seed)):
         err, = run("check", "--json", exe=exe, code=1)["errors"]
         assert err["code"] == "E105" and err["line"] == 6, err
-        assert err["origin"] == {"file": "main.qq", "line": 4, "col": 2, "reason": "writing field 'pos' of protected std struct 'json.Parser' requires mem", "chain": ["main", "_advance"]}, err
+        assert err["origin"] == {"file": "main.qq", "line": 4, "col": 2, "reason": "writing field 'pos' of protected std struct 'json.Parser' requires mem. Use a public method on the struct when it provides the needed operation", "chain": ["main", "_advance"]}, err
         _, notes = run("check", exe=exe, code=1)
-        assert b"main.qq:4:2: note: writing field 'pos' of protected std struct 'json.Parser' requires mem (via main -> _advance)" in notes, notes
+        assert b"main.qq:4:2: note: writing field 'pos' of protected std struct 'json.Parser' requires mem. Use a public method on the struct when it provides the needed operation (via main -> _advance)" in notes, notes
         compact, cerr = run("check", "--compact", exe=exe, code=1)
         assert not cerr and b"main.qq:6:1 E105 function 'main' performs undeclared effect(s): mem (origin at 4:2)" in compact, (compact, cerr)
     cost_e105 = run("cost", "--json", code=1)
@@ -444,7 +444,7 @@ forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
     main.write_text('import std/http\nmain() uses io alloc net:\n srv=http.serve_listen("127.0.0.1",0) !_: return\n _=srv.ln.set_nonblock(true) !_: return\n srv.close()\n')
     for exe in filter(None, (qq, seed)):
         err, = run("check", "--json", exe=exe, code=1)["errors"]
-        assert err["code"] == "E105" and err["origin"] == {"file": "main.qq", "line": 4, "col": 4, "reason": "calling 'set_nonblock' on field 'ln' of protected std struct 'http.Server' requires mem", "chain": ["main"]}, err
+        assert err["code"] == "E105" and err["origin"] == {"file": "main.qq", "line": 4, "col": 4, "reason": "calling 'set_nonblock' on field 'ln' of protected std struct 'http.Server' requires mem. Use a public method on the struct when it provides the needed operation", "chain": ["main"]}, err
     # Follow aliases to the local whose storage escapes. A join has no unique declaration.
     d = report("""alias() str uses alloc:
  b=str.buf_from("hi")

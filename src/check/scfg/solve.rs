@@ -6,6 +6,7 @@ pub(super) mod drop_mut;
 mod captured_close;
 use captured_close::{DIAG_CAPTURE_CLOSE, DIAG_OWNED_CLOSE, DIAG_CAPTURE_ELEMENT, DIAG_CAPTURE_MOVE};
 mod helpers;
+pub(super) use helpers::place_key;
 mod return_globals;
 pub(super) use return_globals::ReturnGlobal;
 mod alias;
@@ -221,9 +222,9 @@ fn source_deps(deps: &[Dep], key: u64) -> impl Iterator<Item = &Dep> {
 }
 
 fn emit(out: &mut Vec<Diag>, d: Diag) {
-    // Distinct closed-owner reads and consumptions can share a source line.
+    // Separate cells and ownership errors can share a source line.
     let take = matches!(d.kind, DIAG_CLOSED | DIAG_DBL_CLOSE | DIAG_PLACE_MOVE | DIAG_FIELD_MOVE | DIAG_GLOBAL_MOVE | DIAG_CONST_PAYLOAD | DIAG_ENUM_PAYLOAD
-        | DIAG_CAPTURE_CLOSE | DIAG_OWNED_CLOSE | DIAG_CAPTURE_ELEMENT | DIAG_CAPTURE_MOVE);
+        | DIAG_CAPTURE_CLOSE | DIAG_OWNED_CLOSE | DIAG_CAPTURE_ELEMENT | DIAG_CAPTURE_MOVE | DIAG_CELL_VIEW);
     if out.iter().any(|x| x.kind == d.kind && x.primary.file == d.primary.file
         && x.primary.line == d.primary.line && (!take || x.primary.col == d.primary.col)) { return; }
     out.push(d);

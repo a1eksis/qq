@@ -5,6 +5,7 @@ def suites(c):
         ("test_scfg_callback_closes", c.pair),
         ("test_scfg_callback_invocation", c.pair),
         ("test_scfg_captured_close", c.pair),
+        ("test_scfg_cell_constructor", c.pair),
         ("test_scfg_captures", c.pair),
         ("test_scfg_close_projection", c.pair),
         ("test_scfg_closure_call_capture", c.pair),

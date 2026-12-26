@@ -1,10 +1,12 @@
 //! Sole-checker `--safety-cfg-cutover` driver and v1 JSON evidence report.
-use super::ir::ScfgSpan;
-use super::solve::{Diag, diag_code, diag_msg};
-use super::summary::build_summaries;
+use super::ir::{SC_CALL, SC_CHECK_SEND, SC_NO, Scfg, ScfgSpan};
+use super::solve::{DIAG_CELL_VIEW, Diag, SolveRes, diag_code, diag_msg, place_key};
+use super::summary::{build_summaries, direct_call_id};
 use super::{Facts, lower_fn, lower_global};
-use crate::check::Checked;
+use crate::ast::{Expr, ExprId};
+use crate::check::{Checked, FnSig, fx::FxSet, safety::thread::{cell_generic_elem, is_cell_mod}};
 use crate::span::{DiagBag, FileId, SourceMap, Span};
+use crate::types::Ty;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CutoverReport {
@@ -69,6 +71,64 @@ fn promote_diag(sm: &SourceMap, diags: &mut DiagBag, d: &Diag, fallback: Span, m
     }
 }
 
+fn cell_constructor(c: &Checked, f: &FnSig, ty: u32) -> bool {
+    let modules = &c.program.modules;
+    if f.ret.0 != ty || !f.is_mono || f.recv.is_some() || f.recv_enum.is_some()
+        || f.name.split('$').next() != Some("new") || !is_cell_mod(modules, f.module) { return false; }
+    let (Ty::Struct(sid), [(_, elem, _)]) = (c.types.get(f.ret), f.params.as_slice()) else { return false; };
+    cell_generic_elem(&c.types, modules, *sid, "Cell") == Some(*elem)
+}
+
+enum CellSite {
+    Template,
+    Call(u32),
+}
+
+fn cell_site(c: &Checked, cfg: &Scfg, d: &Diag) -> Option<CellSite> {
+    if d.kind != DIAG_CELL_VIEW { return None; }
+    let (i, check) = cfg.ops.iter().enumerate().find(|(_, op)| op.kind == SC_CHECK_SEND
+        && op.subkind == 2 && op.span == d.primary && place_key(cfg, op.src) == d.place)?;
+    if cfg.function(c).is_some_and(|f| cell_constructor(c, f, check.aux))
+        && (check.origin_expr == SC_NO || matches!(c.program.arena.get_expr(ExprId(check.origin_expr)).0, Expr::StructLit { .. })) {
+        return Some(CellSite::Template);
+    }
+    // The call result check immediately follows its call in the lowered operations.
+    let call = &cfg.ops[i.checked_sub(1)?];
+    if call.kind != SC_CALL || call.origin_expr != check.origin_expr
+        || call.span != check.span || call.dst != check.src { return None; }
+    let fid = direct_call_id(c, call.origin_expr)?;
+    cell_constructor(c, c.fns.get(fid as usize)?, check.aux).then_some(CellSite::Call(fid))
+}
+
+#[derive(Default)]
+struct CellFindings {
+    reported: FxSet<u32>,
+    pending: Vec<(Diag, Span)>,
+}
+
+impl CellFindings {
+    fn promote(&mut self, c: &Checked, sm: &SourceMap, diags: &mut DiagBag, cfg: &Scfg, solved: &SolveRes, fallback: Span) {
+        for d in &solved.diags {
+            let site = cell_site(c, cfg, d);
+            if matches!(site, Some(CellSite::Template)) {
+                self.pending.push((d.clone(), fallback));
+                continue;
+            }
+            promote_diag(sm, diags, d, fallback, super::solve::owner_message(c, cfg, d));
+            if let Some(CellSite::Call(fid)) = site && solved.converged && to_span(sm, d.primary).is_some() {
+                self.reported.insert(fid);
+            }
+        }
+    }
+
+    fn finish(self, sm: &SourceMap, diags: &mut DiagBag) {
+        // Keep the template diagnostic when no checked caller reported this instance.
+        for (d, fallback) in self.pending {
+            if !self.reported.contains(&d.fn_id) { promote_diag(sm, diags, &d, fallback, None); }
+        }
+    }
+}
+
 pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverReport {
     if diags.has_errors() {
         return CutoverReport::frontend_failed(c.legacy_safety_runs);
@@ -76,6 +136,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
     let facts = Facts::new(c);
     let sums = build_summaries(c, sm, &facts);
     let mut inputs = super::solve::Inputs::default();
+    let mut cells = CellFindings::default();
     let mut rep = CutoverReport {
         legacy_safety_runs: c.legacy_safety_runs,
         frontend_ok: true,
@@ -105,9 +166,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
             rep.globals_unconverged += 1;
             diags.error("E122", global.span, format!("Safety CFG solver did not converge for global '{}'", global.name));
         }
-        for d in &solved.diags {
-            promote_diag(sm, diags, d, global.span, super::solve::owner_message(c, &cfg, d));
-        }
+        cells.promote(c, sm, diags, &cfg, &solved, global.span);
     }
     for (fid, _, _, _, body) in &c.fn_bodies {
         if body.is_empty() || c.erased_generated.contains(fid) || c.drops.helpers.contains_key(fid) {
@@ -128,10 +187,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
             rep.fns_unconverged += 1;
             diags.error("E122", sig.span, format!("Safety CFG solver did not converge for '{}'", sig.display_name(&c.types)));
         }
-        for d in &solved.diags {
-            promote_diag(sm, diags, d, sig.span, super::solve::owner_message(c, &cfg, d));
-        }
+        cells.promote(c, sm, diags, &cfg, &solved, sig.span);
     }
+    cells.finish(sm, diags);
     rep.complete = rep.legacy_safety_runs == 0
         && rep.fns_eligible == rep.fns_checked
         && rep.fns_failed == 0

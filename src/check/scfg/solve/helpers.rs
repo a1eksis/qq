@@ -22,7 +22,7 @@ pub(super) fn overlap(a: u64, b: u64) -> bool {
     fa == 0 || fb == 0 || ((a >> 52) & 1) != 0 || ((b >> 52) & 1) != 0
         || prefix(fa, fb) || prefix(fb, fa)
 }
-pub(super) fn place_key(cfg: &Scfg, pid: u32) -> u64 {
+pub(in crate::check::scfg) fn place_key(cfg: &Scfg, pid: u32) -> u64 {
     let Some(p) = cfg.places.get(pid as usize) else { return u64::MAX };
     let base = ((p.root_kind as u64) << 56) | (p.root as u64 & 0x00ff_ffff);
     if p.projection_len == 0 { return base; }

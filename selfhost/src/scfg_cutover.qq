@@ -1,7 +1,7 @@
 /// Sole-checker `--safety-cfg-cutover` driver and v1 JSON evidence report.
 import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_lower.*; import scfg_state.*; import scfg_solve.*; import scfg_sum.*; import scfg_sum_close.*
 import safety_flags; import safety_util; import drop_plan; import pool; import std/vec; import std/str
-import scfg_global; import validate; import validate_facts; import validate_frame; import scfg_smoke
+import scfg_global; import validate; import validate_facts; import validate_frame; import scfg_smoke; import scfg_sum_util
 
 struct CutoverReport:
  legacy_safety_runs uint
@@ -81,11 +81,55 @@ _promote_diag(sm *Sema, d ScfgDiag, fallback SourceLoc, message str) uses alloc 
  b=_to_loc(sm.ctx, d.origin)
  err_fix_at(sm.ctx, diag_code(d.kind), p.file, p.line, p.col, message, FX_NONE, 0, "", mutation=m, binding=b)
 
+_cell_constructor(sm *Sema, fid, ty uint) bool:
+ if fid>=sm.fns.len || ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
+ if !safety_flags.is_cell_mod(sm.ctx,sm.fns[fid].module): return false
+ f const *FnInfo=&sm.fns[fid]
+ if f.ret!=ty || !f.is_mono || f.recv!=NO || f.par_n!=1: return false
+ elem=sm.fparams[f.par_s].ty
+ name=f.name
+ if p=str.index_of_byte(name,'$'): name=name[..p]
+ name=="new" && safety_flags.cell_generic_elem(sm,sm.tys[ty].a,"Cell")==elem
+
+struct CellSite: template bool, callee uint
+
+_cell_site(sm *Sema, cfg const *Scfg, d ScfgDiag) CellSite:
+ none_site=CellSite{callee=NO}
+ if d.kind!=SC_DIAG_CELL_VIEW: return none_site
+ for i..cfg.ops.len:
+  check=cfg.ops[i]
+  if check.kind!=SC_CHECK_SEND || check.subkind!=2 || check.span!=d.primary || place_key(cfg,check.src)!=d.place: continue
+  eid=check.origin_expr
+  if !cfg.is_global && _cell_constructor(sm,cfg.fn_id,check.aux) && (eid==NO || sm.ctx.exprs[eid].kind==EK_STRUCT):
+   return CellSite{template=true callee=NO}
+  // The call result check immediately follows its call in the lowered operations.
+  if i==0: return none_site
+  call=cfg.ops[i-1]
+  if call.kind!=SC_CALL || call.origin_expr!=eid || call.span!=check.span || call.dst!=check.src: return none_site
+  fid=scfg_sum_util.resolved_callee_fid(sm,eid)
+  if _cell_constructor(sm,fid,check.aux): return CellSite{callee=fid}
+  return none_site
+ none_site
+
+struct PendingCellFinding: diag ScfgDiag, fallback SourceLoc
+
+_promote_solved(sm *Sema, cfg const *Scfg, sr const *ScfgSolveRes, fallback SourceLoc, pending *Vec<PendingCellFinding>, reported *Vec<uint>) uses alloc mem io:
+ for d in sr.diags:
+  site=_cell_site(sm,cfg,d)
+  if site.template:
+   pending.push(PendingCellFinding{diag=d fallback=fallback})
+   continue
+  _promote_diag(sm,d,fallback,scfg_smoke.owner_message(sm,cfg,d))
+  if site.callee!=NO && sr.converged && d.primary.line!=0 && d.primary.file<sm.ctx.files.len && !safety_util.has_u(reported,site.callee):
+   reported.push(site.callee)
+
 run(sm *Sema) CutoverReport uses alloc mem io:
  if sm.ctx.errs>0: return frontend_failed(sm.legacy_safety_runs)
  _init_ty_flags(sm)
  use sum=build_summaries(sm)
  use inputs=scfg_inputs.inputs()
+ use pending=vec.new<PendingCellFinding>()
+ use reported=vec.new<uint>()
  rep=CutoverReport{
   legacy_safety_runs=sm.legacy_safety_runs
   frontend_ok=true
@@ -116,7 +160,7 @@ run(sm *Sema) CutoverReport uses alloc mem io:
    rep.globals_unconverged++
    msg=pool.join3(&sm.ctx.sp, "Safety CFG solver did not converge for global '", g.name, "'")
    err_code(sm.ctx, "E122", g.file, g.line, g.col, msg)
-  for d in sr.diags: _promote_diag(sm,d,SourceLoc{g.file g.line g.col},scfg_smoke.owner_message(sm,&cfg,d))
+  _promote_solved(sm,&cfg,&sr,SourceLoc{g.file g.line g.col},&pending,&reported)
  for fid..sm.fns.len:
   f=sm.fns[fid]
   if f.body_n==0 || f.erased_helper || drop_plan.is_helper(sm, fid): continue
@@ -134,8 +178,11 @@ run(sm *Sema) CutoverReport uses alloc mem io:
    rep.fns_unconverged++
    msg=pool.join3(&sm.ctx.sp, "Safety CFG solver did not converge for '", safety_util.fn_disp(sm, f), "'")
    err_code(sm.ctx, "E122", f.file, f.line, f.col, msg)
-  for i..sr.diags.len: _promote_diag(sm, sr.diags[i], SourceLoc{f.file f.line f.col}, scfg_smoke.owner_message(sm,&cfg,sr.diags[i]))
+  _promote_solved(sm,&cfg,&sr,SourceLoc{f.file f.line f.col},&pending,&reported)
   sr.close(); cfg.close()
+ // Keep the template diagnostic when no checked caller reported this instance.
+ for row in pending:
+  if !safety_util.has_u(&reported,row.diag.fn_id): _promote_diag(sm,row.diag,row.fallback,diag_msg(row.diag.kind))
  rep.complete=rep.legacy_safety_runs==0 && !rep.findings_truncated
  rep.complete=rep.complete && rep.fns_eligible==rep.fns_checked && rep.fns_failed==0 && rep.fns_unconverged==0
  rep.complete=rep.complete && rep.globals_eligible==rep.globals_checked && rep.globals_failed==0 && rep.globals_unconverged==0

@@ -231,21 +231,33 @@ pkg skip_fc(fcc uint,f0,f1,f2 byte,tm const []uint,s str,pos,s0 uint) uint:
  if tm.len>=256: while pos<slen&&(tm[s[pos] as uint]&s0)==0: pos++
  pos
 
-// A partial match can overlap the next prefix. Skip only at an empty frontier.
+// Start at each byte of the prefix so the saved state includes overlapping starts.
+pkg prefix_state(pf str,tm,ep const []uint) uint:
+ if tm.len<256||ep.len<64: return 0
+ cur=0; s0=ep[0]
+ for b in pf:
+  hit=(cur|s0)&tm[b as uint]; cur=0
+  while hit!=0 { cur|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
+ cur
+
+// Input starts at a confirmed prefix. Skip again only when all active states die.
 pkg with_prefix(s,pf str,tm,ep const []uint,mbit uint) bool:
  if tm.len<256||ep.len<64: return false
  slen=s.len
  s0=ep[0]
- if (s0&mbit)!=0: return true
- cur=0
- pos=0
+ // The optional 257th word is distinct from the 12 pair-mask words.
+ saved=if tm.len==257&&pf.len<=slen: tm[256] else: 0
+ if ((s0|saved)&mbit)!=0: return true
+ skip=if saved!=0: pf.len else: 0
+ cur=saved
+ pos=skip
  while pos<slen:
   hit=(cur|s0)&tm[s[pos] as uint]
   pos++
   if hit==0:
    off=str.find(s[pos..],pf) else return false
-   pos+=off
-   cur=0
+   pos+=off+skip
+   cur=saved
    continue
   nxt=ep[(ctz(hit)+1)&63]
   hit&=hit-1

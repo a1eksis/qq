@@ -1,0 +1,76 @@
+import std/ed25519
+import std/http
+import std/net
+import std/par
+import std/str
+import std/tls13
+import std/tls_net
+
+const _INTERIM="HTTP/1.1 100 Continue\r\n\r\n"
+const _FINAL="HTTP/1.1 200 OK\r\n"
+
+_keep_peer(s net.TcpStream) bool uses alloc io net:
+ c=http.conn_new(s)
+ req=c.read_req(32,4000,4000) !_: return false
+ if req.body()!="meet": return false
+ c.write_resp(200,"text/plain","ok",true,4000) !_: return false
+ c.is_open()
+
+_plain_peer(s net.TcpStream) bool uses alloc io net:
+ req=http.read_req_timeout(&s,32,4000) !_: return false
+ if req.body()!="meet": return false
+ http.write_resp_timeout(&s,200,"text/plain","ok",4000) !_: return false
+ true
+
+_plain_exchange(head,body str,persistent bool) bool uses alloc io net sync:
+ ln=net.listen("127.0.0.1",0) !_: return false
+ port=ln.port() !_: return false
+ cli=net.connect("127.0.0.1",port) !_: return false
+ srv=ln.accept() !_: return false
+ peer=if persistent: (par.go(_keep_peer,srv) !_: return false) else: (par.go(_plain_peer,srv) !_: return false)
+ _=cli.write_str(head) !_: return false
+ dl=net.deadline_after(1500) !_: return false
+ interim byte[25]
+ cli.read_exact_deadline(interim[..],dl) !_: {cli.close();return false}
+ if interim[..] as str!=_INTERIM {cli.close();return false}
+ _=cli.write_str(body) !_: return false
+ final byte[17]
+ cli.read_exact_deadline(final[..],dl) !_: {cli.close();return false}
+ final[..] as str==_FINAL&&peer.join()
+
+test "A plain HTTP request receives Continue before sending its fixed-length body":
+ head="POST / HTTP/1.1\r\nHost: e\r\nContent-Length: 4\r\nExpect: 100-Continue\r\n\r\n"
+ assert(_plain_exchange(head,"meet",false))
+
+test "A chunk-size prefix does not suppress Continue on a persistent connection":
+ hdr="POST / HTTP/1.1\r\nHost: e\r\nTransfer-Encoding: chunked\r\n"
+ exp="Expect: other=\"with,a comma\"\r\nExpect: ,\t100-cOnTiNuE ,\r\n\r\n"
+ h=f"{hdr}{exp}4\r"
+ assert(_plain_exchange(h.as_str(),"\nmeet\r\n0\r\n\r\n",true))
+
+_tls_peer(s tls_net.TlsStream) bool uses alloc io net:
+ req=http.read_req_tls_timeout(&s,32,4000,4000) !_: return false
+ if req.body()!="meet": return false
+ http.write_resp_tls_timeout(&s,200,"text/plain","ok",4000) !_: return false
+ true
+
+test "An HTTPS request receives Continue over the same TLS stream before sending content":
+ ln=net.listen("127.0.0.1",0)?
+ tcp=net.connect("127.0.0.1",ln.port()?)?
+ wire=ln.accept()?
+ seed byte[32];key byte[32]
+ ed25519.keygen(seed[..],key[..])?
+ ch=tls_net.client_start(&tcp,"loopback.test",tls13.GROUP_X25519)?
+ sh=tls_net.server_start(&wire,seed[..] as str,key[..] as str,tls13.GROUP_X25519)?
+ cli=tls_net.client_finish(tcp,&ch,key[..] as str)?
+ srv=tls_net.server_finish(wire,&sh)?
+ peer=par.go(_tls_peer,srv)?
+ head="POST / HTTP/1.1\r\nHost: loopback.test\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+ cli.write_all_timeout(head,2000)?
+ reply=str.buf_new()
+ _=cli.read_record_timeout(&reply,1500) !_: {cli.close();trap()}
+ assert(reply.as_str()==_INTERIM)
+ cli.write_all_timeout("meet",2000)?
+ reply.clear()
+ _=cli.read_record_timeout(&reply,1500)?
+ assert(reply.len>=_FINAL.len&&reply.as_str()[.._FINAL.len]==_FINAL&&peer.join())

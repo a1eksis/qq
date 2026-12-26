@@ -2,7 +2,7 @@
 /// Pure safe `.qq`: zero `trust`, zero `uses mem`.
 
 import std/bytes; import std/http; import std/http_host; import std/_http_te; import std/http_wire
-import std/net; import std/str; import std/tls_net; import std/vec
+import std/net; import std/str; import std/tls_net; import std/vec; import std/_http_head
 const _MAX_HDR uint = 65536
 const _MAX_HDR_COUNT uint = 256
 const _U64_MAX uint = 0xffff_ffff_ffff_ffff
@@ -30,17 +30,6 @@ _find_hdr_end_from(s str, start uint) ?uint:
  if start >= lim: return none
  off = str.find(s[start..lim], "\r\n\r\n")?
  start + off + 2
-
-_header_line(s str, end uint, pos *uint) ?http.Header:
- i = *pos
- col = http_wire.token(s, i, end)?
- if col == end || s[col] != ':': return none
- vs = col + 1
- while vs < end && (s[vs] == ' ' || s[vs] == '\t'): vs++
- ve = http_wire.value_end(s, vs, end)?
- *pos = if ve == end: end else: ve + 2
- while ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t'): ve--
- http.Header{name_off = i, name_len = col - i, val_off = vs, val_len = ve - vs}
 
 _parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>, raw_query bool = false) ?Head:
  is_req = kind == REQUEST
@@ -75,7 +64,7 @@ _parse_head(s str, end, kind uint, hs *vec.Vec<http.Header>, raw_query bool = fa
  if end > i + 512: hs.reserve(64)
  while i < end:
   if hs.len == _MAX_HDR_COUNT: return none
-  f = _header_line(s, end, &i)?
+  f = _http_head.field(s, end, &i)?
   hs.push(f)
   nl = f.name_len
   // In a successful CONNECT, all bytes past the head belong to the tunnel (RFC 9112 §6.3).
@@ -151,7 +140,7 @@ _chunk_scan(raw *str.Buf, st *RState, max_body, prev uint) uint:
     if le == p { st.msg_end = dp; return if st.keep_alive || dp == n: OK else: EBAD }
     st.trailers++
     if st.trailers > _MAX_HDR_COUNT: return EBAD
-    f = _header_line(s, le, &p) else return EBAD
+    f = _http_head.field(s, le, &p) else return EBAD
     name = s[f.name_off..f.name_off + f.name_len]
     is_cl = str.eq_ignore_ascii(name, "content-length")
     is_te = str.eq_ignore_ascii(name, "transfer-encoding")
@@ -274,17 +263,25 @@ _stream_finish(raw *str.Buf, st const *RState, rbuf ?*str.Buf) uses alloc:
   raw.truncate(st.msg_end)
  if st.is_ch: raw.truncate(st.boff + st.scan_tot)
 
+_take_continue(st const *RState, h Head, hs const *vec.Vec<http.Header>, raw const *str.Buf, check *bool) bool:
+ if !*check || !st.got_hdr: return false
+ *check = false
+ (raw.len == h.boff || (st.is_ch && !st.in_tr)) && _http_head.expects_continue(raw.as_str(), h.sp2, hs)
+
 /// Reads one message. Persistent connections keep any extra bytes in `rbuf`.
 pkg read_tcp(c *net.TcpStream, rbuf ?*str.Buf, max_body, kind, dl uint, ready uint = 0, raw_query bool = false) (str.Buf, vec.Vec<http.Header>, Head, bool)!net|badhttp|limit|eof uses alloc io net:
  raw = if b = rbuf: b.take() else: str.buf_new()
  hs = vec.new<http.Header>(); h = Head{}
  st = _rstate_new(max_body, kind == _HEAD || kind == REQUEST, kind == REQUEST || rbuf != none, raw_query)
+ check_expect = kind == REQUEST
  rc = if raw.len == 0: MORE else: _rstate_step(&st, &raw, 0, max_body, kind, &hs, &h)
  if rc == MORE:
   tmp byte[2048]
   while rc == MORE:
    if raw.len >= st.need || st.need > st.cap_lim: fail badhttp
    prev = raw.len
+   if _take_continue(&st, h, &hs, &raw, &check_expect):
+    _ = c.write_str_deadline(_http_head.CONTINUE_RESPONSE, dl)?
    want = st.need - prev; want min= tmp.len
    r = c.read_after_poll(tmp[..want], dl, ready)?
    ready = 0
@@ -308,7 +305,7 @@ _check_extra_hdrs(eh str, mode, body_len uint, want_len bool, authority str = ""
  while i < eh.len:
   hcnt++
   if hcnt > _MAX_HDR_COUNT: return 0
-  h = _header_line(eh, eh.len, &i) else return 0
+  h = _http_head.field(eh, eh.len, &i) else return 0
   if !(h.name_len in 4, 7, 10, 14, 17): continue
   nm = eh[h.name_off..h.name_off + h.name_len]; vl = eh[h.val_off..h.val_off + h.val_len]
   if nm.len == 14 && str.eq_ignore_ascii(nm, "content-length"):
@@ -403,6 +400,7 @@ pkg read_tls(ts *tls_net.TlsStream, max_body, kind, hdr_dl, tot_dl uint,
  rbuf ?*str.Buf = none, keep_alive bool = false) (str.Buf, vec.Vec<http.Header>, Head)!_TlsHttpErr uses io alloc net:
  raw = if b = rbuf: b.take() else: str.buf_new(); hs = vec.new<http.Header>(); h = Head{}
  st = _rstate_new(max_body, kind == _HEAD || kind == REQUEST, kind == REQUEST || keep_alive)
+ check_expect = kind == REQUEST
  rc = if raw.len == 0: MORE else: _rstate_step(&st, &raw, 0, max_body, kind, &hs, &h)
  while rc == MORE:
   if raw.len >= st.need || st.need > st.cap_lim: fail badhttp
@@ -410,6 +408,8 @@ pkg read_tls(ts *tls_net.TlsStream, max_body, kind, hdr_dl, tot_dl uint,
   idle_dl = net.deadline_after(tls_net.DEFAULT_RECORD_TIMEOUT_MS)?
   dl = if idle_dl < phase_dl: idle_dl else: phase_dl
   prev = raw.len
+  if _take_continue(&st, h, &hs, &raw, &check_expect):
+   ts.write_all_deadline(_http_head.CONTINUE_RESPONSE, dl)?
   n = ts.read_record_deadline(&raw, dl)?
   if n == 0:
    if st.close_delim: return (raw, hs, h)

@@ -1,0 +1,44 @@
+/// Shared HTTP/1.1 field parsing and request expectations.
+import std/http
+import std/http_wire
+import std/str
+import std/vec
+
+pkg const CONTINUE_RESPONSE="HTTP/1.1 100 Continue\r\n\r\n"
+
+pkg field(s str,end uint,pos *uint) ?http.Header:
+ i=*pos
+ col=http_wire.token(s,i,end)?
+ if col==end||s[col]!=':': return none
+ vs=col+1
+ while vs < end&&(s[vs]==' '||s[vs]=='\t'): vs++
+ ve=http_wire.value_end(s,vs,end)?
+ *pos=if ve==end: end else: ve+2
+ while ve > vs&&(s[ve - 1]==' '||s[ve - 1]=='\t'): ve--
+ http.Header{name_off=i,name_len=col - i,val_off=vs,val_len=ve - vs}
+
+_continue_member(value str) bool:
+ start=0;i=0;quoted=false
+ while i < value.len:
+  c=value[i]
+  if c=='"': quoted=!quoted
+  elif quoted&&c=='\\': i++
+  elif !quoted&&c==',':
+   if str.eq_ignore_ascii(str.trim(value[start..i]),"100-continue"): return true
+   start=i+1
+  i++
+ !quoted&&str.eq_ignore_ascii(str.trim(value[start..]),"100-continue")
+
+// The caller supplies spans from a parsed request head.
+pkg expects_continue(raw str,target_end uint,fields const *vec.Vec<http.Header>) bool:
+ if raw[target_end+1..target_end+9]!="HTTP/1.1": return false
+ for h in *fields:
+  if h.name_len!=6: continue
+  if !str.eq_ignore_ascii(raw[h.name_off..h.name_off+6],"expect"): continue
+  if _continue_member(raw[h.val_off..h.val_off+h.val_len]): return true
+ false
+
+test "Continue is a bare list member outside quoted expectation values":
+ assert(_continue_member("other=\"zero,one\", , 100-CoNtInUe\t"))
+ assert(!_continue_member("other=\"zero,100-continue,one\""))
+ assert(!_continue_member("100-continue=value"))

@@ -108,11 +108,27 @@ _file_id(a *Asm, imps *Vec<str>, h uint, off int) uint:
  k32(a, imps, "GetFileInformationByHandleEx")
  a.test32_i(RAX, 0xffffffff); a.jcc_rel32(CC_E)
 
+_win_file_codepage(a *Asm, imps *Vec<str>, reg uint) uses alloc:
+ k32(a, imps, "AreFileApisANSI")
+ a.xor32(reg, reg); a.test32_i(RAX, 0xffffffff); a.setcc(CC_E, reg)
+
+_win_prefix_decodes(a *Asm, imps *Vec<str>) uses alloc:
+ _ = prolog(a, 3, RBX, RSI, RDI, 48)
+ a.mov_rr(RBX, R8); a.mov_rr(RSI, R9)
+ _win_file_codepage(a, imps, RDI)
+ _wildcard_path_valid(a, imps, 0)
+ a.setcc(CC_NE, RAX); a.movzx8(RAX, RAX)
+ epilog(a, 3, RBX, RSI, RDI)
+
 pkg emit_fs_at(a *Asm, imps *Vec<str>, meta_pos uint) uint uses alloc:
  p = a.pos()
  a.test_(RDX, RDX); probe = a.jcc_rel32(CC_NE); a.mov_ri64(RAX, 2); a.ret_()
  a.patch_here(probe); a.cmp_i(RDX, 8); same = a.jcc_rel32(CC_E)
- a.mov_ri64(RAX, (-2 as uint)); a.ret_()
+ a.cmp_i(RDX, 13); other = a.jcc_rel32(CC_NE)
+ a.test_(R9, R9); nonempty = a.jcc_rel32(CC_NE); a.mov_ri64(RAX, 1); a.ret_()
+ a.patch_here(nonempty); a.cmp_i(R9, 0x7fffffff); too_long = a.jcc_rel32(CC_A)
+ _win_prefix_decodes(a, imps)
+ a.patch_here(other); a.patch_here(too_long); a.mov_ri64(RAX, (-2 as uint)); a.ret_()
  a.patch_here(same); _ = prolog(a, 2, RBX, RSI, 0, 80)
  // Win64 passes arguments five and six after the 32-byte shadow area.
  a.load(R10, RBP, 56, 8); a.test_(R10, R10); bad_other = a.jcc_rel32(CC_NE)
@@ -245,8 +261,7 @@ _wildcard(a *Asm, imps *Vec<str>) uses alloc:
  a.cmp_i(RSI, 2); j_one = a.jcc_rel32(CC_B)
  a.load_idx(RAX, RBX, RSI, 0, -2, 1); a.test32_i(RAX, 0x80); j_ascii = a.jcc_rel32(CC_E)
  // A final backslash byte completes a character when only the full path decodes.
- k32(a, imps, "AreFileApisANSI")
- a.xor32(RDI, RDI); a.test32_i(RAX, 0xffffffff); a.setcc(CC_E, RDI)
+ _win_file_codepage(a, imps, RDI)
  _wildcard_path_valid(a, imps, -1); j_separator = a.jcc_rel32(CC_NE)
  _wildcard_path_valid(a, imps, 0); j_invalid = a.jcc_rel32(CC_E)
  a.patch_here(j_add)

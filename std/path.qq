@@ -1,5 +1,6 @@
 /// POSIX-style path manipulation, normalization, and traversal-safety checks.
 
+import std/fs_at
 import std/str
 
 // 0: normal byte, 1: '/', 2: forbidden in safe relative paths (0x00..0x1f, ':', '\\', 0x7f).
@@ -16,26 +17,32 @@ const _SAFE_CL byte[256]=[
 
 _sep(c byte,win bool) bool: c=='/'||(win&&c=='\\')
 
-_strip_slash(p str,win bool=false) uint:
+// A Windows backslash byte can finish a character in the active file code page.
+pkg host_sep(p str,i uint,win bool) bool uses io:
+ c=p[i]
+ if c=='/': return true
+ win&&c=='\\'&&(i==0||p[i-1]<128||fs_at.win_prefix_decodes(p[..i]))
+
+_strip_slash(p str) uint:
  n=p.len
- while n>0&&_sep(p[n-1],win): n--
+ while n>0&&p[n-1]=='/': n--
  n
 
-_seg_next(p str,i uint) (str,uint):
- while i<p.len&&_sep(p[i],true): i++
+_seg_next(p str,i uint) (str,uint) uses io:
+ while i<p.len&&host_sep(p,i,true): i++
  s=i
- while i<p.len&&!_sep(p[i],true): i++
+ while i<p.len&&!host_sep(p,i,true): i++
  (p[s..i],i)
 
-_at_root(p str,i,n uint) bool:
+_at_root(p str,i,n uint) bool uses io:
  for _..n:
   seg,ni=_seg_next(p,i)
   if seg.len==0: return true
   i=ni
- while i<p.len&&_sep(p[i],true): i++
+ while i<p.len&&host_sep(p,i,true): i++
  i==p.len
 
-_win_dos_root(p str,i uint) bool:
+_win_dos_root(p str,i uint) bool uses io:
  while true:
   s,ni=_seg_next(p,i); i=ni
   if s.len==0: return true
@@ -58,7 +65,7 @@ _win_dos_root(p str,i uint) bool:
   return _at_root(p,i,0)
  true
 
-_win_lanman_root(p str,i uint) bool:
+_win_lanman_root(p str,i uint) bool uses io:
  connection,after_connection=_seg_next(p,i)
  if _win_lanman_connection(connection): i=after_connection
  _at_root(p,i,2)
@@ -70,14 +77,14 @@ _win_lanman_connection(seg str) bool:
  c=seg[1]|32
  c>='a'&&c<='z'&&seg[2]==':'
 
-_win_ns_root(p str) bool:
+_win_ns_root(p str) bool uses io:
  if p.len<2||!_sep(p[0],true)||!_sep(p[1],true): return false
  s0,i=_seg_next(p,2)
  if s0.len==0: return true
  if s0 in "?",".": return _win_dos_root(p,i)
  _at_root(p,i,1)
 
-pkg win_share_root_prefix(p str) uint:
+pkg win_share_root_prefix(p str) uint uses io:
  if p.len<2||!_sep(p[0],true)||!_sep(p[1],true): return 0
  server,i=_seg_next(p,2)
  // Keep device namespace forms out of the ordinary UNC walk prefix.
@@ -86,7 +93,7 @@ pkg win_share_root_prefix(p str) uint:
  if share.len==0: return 0
  end
 
-pkg win_root(p str) bool:
+pkg win_root(p str) bool uses io:
  if _win_ns_root(p): return true
  p.len==3&&((p[0]>='A'&&p[0]<='Z')||(p[0]>='a'&&p[0]<='z'))&&p[1]==':'&&_sep(p[2],true)
 
@@ -96,17 +103,23 @@ _win_dot_name(name str) bool:
  true
 
 // Keep the separator so a staging file stays on the destination drive or share.
-pkg sibling_prefix(p str,win bool) str:
+pkg sibling_prefix(p str,win bool) str uses io:
+ if !win:
+  if i=str.last_index_of_byte(p,'/'): return p[..i+1]
+  return ""
  i=p.len
  while i>0:
-  if _sep(p[i-1],win): return p[..i]
+  if host_sep(p,i-1,true): return p[..i]
   i--
- if win&&p.len>=2&&p[1]==':': return p[..2]
+ if p.len>=2&&p[1]==':': return p[..2]
  ""
 
 // Require a final entry name before opening any directory for recursive removal.
-pkg removal_target(p str,win bool) ?str:
- s=p[.._strip_slash(p,win)]
+pkg removal_target(p str,win bool) ?str uses io:
+ n=_strip_slash(p)
+ if win:
+  while n>0&&host_sep(p,n-1,true): n--
+ s=p[..n]
  dir=sibling_prefix(s,win)
  name=s[dir.len..]
  if name in "",".","..": return none

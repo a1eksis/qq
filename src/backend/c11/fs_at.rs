@@ -3,6 +3,7 @@ pub(super) const C11_FS_AT: &str = r#"static uint64_t qq_fs_at(uint64_t f,uint64
  const char *p=(const char*)(uintptr_t)pp,*q=(const char*)(uintptr_t)qp;
 #ifdef _WIN32
  if(!op)return 2;
+ if(op==13){if(n>INT32_MAX)return -2;return !n||MultiByteToWideChar(AreFileApisANSI()?CP_ACP:CP_OEMCP,MB_ERR_INVALID_CHARS,p,(int)n,NULL,0)>0;}
  if(op!=8||qn||!n||n>32766||f>INT32_MAX||memchr(p,0,n))return -2;
  HANDLE src=(HANDLE)_get_osfhandle((int)f);
  if(src==INVALID_HANDLE_VALUE)return -2;

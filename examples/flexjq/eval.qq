@@ -4,6 +4,7 @@
 import std/math
 import std/regex
 import std/str
+import std/unicode
 import std/vec
 import builtins
 import expr
@@ -15,11 +16,37 @@ _clamp_idx(raw int,n uint) uint:
  elif (i as uint) > n: n
  else: i as uint
 
+_str_idx(s str,raw int) uint!eval_err:
+ if raw>=0:
+  i=0
+  while i<s.len&&raw>0:
+   _=unicode.next(s,&i) !badutf8: fail eval_err
+   raw--
+  return i
+ i=s.len
+ while i>0&&raw<0:
+  end=i
+  i--
+  while i>0&&(s[i]&0xc0)==0x80: i--
+  next=i
+  _=unicode.next(s,&next) !badutf8: fail eval_err
+  if next!=end: fail eval_err
+  raw++
+ i
+
 _eval_one(st *val.Store,prog const *expr.Program,id,cur uint) uint!eval_err uses alloc:
  tmp=vec.with_cap<uint>(1)
  eval_into(st,prog,id,cur,&tmp)?
  if tmp.len==0: return st.add_null()
  tmp[0]
+
+_slice_bound(st *val.Store,prog const *expr.Program,id,cur uint) ?int!eval_err uses alloc:
+ if id==expr.NONE_NODE: return none
+ bound=_eval_one(st,prog,id,cur)?
+ v=st.vals[bound]
+ if v.kind==val.V_NULL: return none
+ if v.kind!=val.V_NUM: fail eval_err
+ math.trunc(v.fval) as int
 
 _build_sort_items(st *val.Store,prog const *expr.Program,cur,key_expr uint) vec.Vec<val.SortItem>!eval_err uses alloc:
  v=st.vals[cur]
@@ -193,27 +220,21 @@ eval_into(st *val.Store,prog const *expr.Program,id,cur uint,out *vec.Vec<uint>)
     if v.kind==val.V_NULL {out.push(st.add_null());return}
     if !n.opt: fail eval_err
     return
-   slen=v.b
-   lo uint=0
-   hi=slen
-   if n.a!=expr.NONE_NODE:
-    sid=_eval_one(st,prog,n.a,cur)?
-    sv=st.vals[sid]
-    if sv.kind==val.V_NUM: lo=_clamp_idx(math.trunc(sv.fval) as int,slen)
-    elif sv.kind!=val.V_NULL: fail eval_err
-   if n.b!=expr.NONE_NODE:
-    eid=_eval_one(st,prog,n.b,cur)?
-    ev=st.vals[eid]
-    if ev.kind==val.V_NUM: hi=_clamp_idx(math.trunc(ev.fval) as int,slen)
-    elif ev.kind!=val.V_NULL: fail eval_err
-   if hi < lo: hi=lo
+   lo=_slice_bound(st,prog,n.a,cur)?
+   hi=_slice_bound(st,prog,n.b,cur)?
    if v.kind==val.V_ARR:
-    elems=vec.with_cap<uint>(hi - lo)
-    for i in lo..hi: elems.push(st.kids[v.a+i])
+    first=_clamp_idx(lo ?? 0,v.b)
+    end=if hi as stop: _clamp_idx(stop,v.b) else: v.b
+    if end<first: end=first
+    elems=vec.with_cap<uint>(end-first)
+    for i in first..end: elems.push(st.kids[v.a+i])
     out.push(st.add_arr(elems))
    else:
-    sub=str.buf_from(val.str_of(st,cur)[lo..hi])
-    out.push(st.add_str(sub))
+    text=val.str_of(st,cur)
+    first=_str_idx(text,lo ?? 0)?
+    end=if hi as stop: _str_idx(text,stop)? else: text.len
+    if end<first: end=first
+    out.push(st.add_str_slice(v,first,end))
   8:
    v=st.vals[cur]
    if v.kind==val.V_ARR:
@@ -306,3 +327,18 @@ test "eval pipelines, sort_by, group_by, regex, sha256, and operators":
  out4=str.buf_new()
  val.stringify_into(&st,r4[0],&out4)
  assert(out4=="[1,2]")
+
+test "string slices count Unicode scalars from both ends":
+ st=val.store_new()
+ doc=val.parse_json(&st,"\"Aé水😀é\"")?
+ d=expr.ParseDiag{span=expr.Span{line=0 col=0} msg=""}
+ p=expr.compile("[.[1:3], .[-3:-1], .[3:3], .[:2], .[99:], .[-99:99], .[null:2][1:], .[-1:]]",&d)?
+ n=st.text.len
+ r=eval(&st,&p,doc)?
+ shared=st.text.len==n
+ filler=str.repeat("x",4096)
+ _=st.add_str(filler)
+ out=str.buf_new()
+ val.stringify_into(&st,r[0],&out)
+ assert(out=="[\"é水\",\"😀e\",\"\",\"Aé\",\"\",\"Aé水😀é\",\"é\",\"́\"]")
+ assert(shared)

@@ -16,7 +16,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 - Local types follow the name as in `mask byte[4] = [...]`. Constants use `const X:uint = 1`. Declare a zeroed fixed array as `rbuf byte[16384]`. Array literals list elements explicitly.
 - Use `opt ?? fallback` for a value on `none`, or `opt ?? return v`, `opt ?? fail tag`, `opt ?? break` or `opt ?? continue` to exit. In braced bodies, including closures and `!tag: { ... }`, nest blocks as `if ok { ... }` or `while ok { ... }`.
 - Define an enum with `enum E: a b(uint)` and handle it with `match`. Alternatives in `a|b` need identical bindings. `?T` holds a value or `none`. Test absence with `opt==none` without moving the payload. Unwrap with `if x=opt:`, `opt ?? fallback` or `opt?`.
-- Declare errors with `type E=a|b` and return `R!E`. Use `fail tag`, `?` to propagate, or `!_: ...` to handle any tag. E112 marks an unhandled fallible call. `qq check` accepts typed payloads such as `read() uint!bad(uint): fail bad(3)` handled by `read() !bad(n): n`. Use bare tags for build, run and test.
+- Declare errors with `type E=a|b` and return `R!E`. Use `fail tag` to raise, `return f()?` or a final `f()?` to propagate, and `!_: ...` to handle any tag. Keep `?` even when error sets match. E112 marks an unhandled fallible call. `qq check` accepts typed payloads such as `read() uint!bad(uint): fail bad(3)` handled by `read() !bad(n): n`. Use bare tags for build, run and test.
 - An f-string such as `f"{x:08x}"` creates a `Buf` and needs `uses alloc` where effects are declared. A returned slice borrows from its input root. Use `qq ownership NAME --json FILE` and inspect `return_from`.
 
 ## Ownership and effects

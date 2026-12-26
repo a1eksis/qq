@@ -2,6 +2,7 @@
 
 import std/map_hash
 import std/mem
+import std/_core_unsafe as storage
 
 /// Uninitialized key/value slot managed by `Map<K, V>`.
 struct Slot<K,V>:
@@ -100,18 +101,25 @@ MapIntoIter<K,V>.next() ?(K,V):
   sp=slots+(((gi-1)<<3)+os)*Slot<K,V>.size
   (sp.key.take(),sp.val.take())
 
-/// Drops any remaining unyielded entries and frees table storage.
-MapIntoIter<K,V>.close() uses alloc:
- if ng==0: return
- if K.has_close||V.has_close:
-  while true:
-   while mask==0:
-    if gi>=ng: break
-    mask=trust { ctrl[gi]&map_hash.SWAR_HIGH }; gi++
-   if mask==0: break
+// A draining iterator can have one partial group. Only bits remaining
+// in its mask own entries from the group immediately before gi.
+pkg drop_remaining<K,V>(ctrl *uint,slots *Slot<K,V>,ng,gi,mask uint):
+ while true:
+  while mask!=0:
    os=ctz(mask)>>3; mask&=mask-1
    sp=trust { &slots[((gi-1)<<3)+os] }
    if K.has_close: sp.key.drop_live()
    if V.has_close: sp.val.drop_live()
- trust { free(ctrl as *byte); ctrl=0 as *uint; slots=0 as *Slot<K,V> }
+  if gi>=ng: return
+  mask=trust { ctrl[gi]&map_hash.SWAR_HIGH }; gi++
+
+/// Drops any remaining unyielded entries and frees table storage.
+MapIntoIter<K,V>.close() uses alloc:
+ if ng==0: return
+ if K.has_close||V.has_close: drop_remaining(ctrl,slots,ng,gi,mask)
+ slots=storage.empty<Slot<K,V>>(); storage.dispose(&ctrl)
  ng=0; gi=0; mask=0
+
+pkg items<K,V>(ctrl const *uint,slots const *Slot<K,V>,ng uint) MapIter<K,V>: MapIter<K,V>{=ctrl slots ng}
+pkg refs<K,V>(ctrl const *uint,slots const *Slot<K,V>,ng uint) MapRefIter<K,V>: MapRefIter<K,V>{=ctrl slots ng}
+pkg numbers(ctrl,kv const *uint,ng uint) U64MapIter: U64MapIter{=ctrl kv ng}

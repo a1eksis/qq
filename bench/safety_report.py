@@ -281,12 +281,12 @@ main() uses alloc:
     assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
     assert sites == {"map.Map._find", "mem.Uninit.as_const_ptr"}, sites
-    # Empty keyed map constructors share one private null-pointer cast helper.
+    # Empty map constructors and their cleanup use the same storage primitives.
     d = report('import std/map\nmain() uses alloc:\n'
                ' _=map.str_new_keyed(1,2)\n _=map.u64_new_fast()\n _=map.u64_new_keyed(1,2)\n'
                ' _=map.new_fast<uint,uint>()\n _=map.new_keyed<uint,uint>(1,2)\n')
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert sites == {"map._null_ptr", "map.StrMap.close", "map.U64Map.close", "map.Map.close"}, sites
+    assert sites == {"_core_unsafe.empty", "_core_unsafe.dispose"}, sites
     # Transitive reachability: std/sync lists ONLY reachable sync primitives, excluding dead channel/pool code.
     d = report('import std/sync\nmain() uses alloc sync:\n use m=sync.mutex()\n m.lock()\n m.unlock()\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d

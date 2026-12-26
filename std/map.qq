@@ -2,7 +2,7 @@
 /// 8-byte SWAR control groups (`0x00`=empty, `0x01`=tombstone, `0x80|h2`=live), single allocation, OS-seeded keyed hashing by default.
 
 import std/map_hash.*; import std/map_iter; import std/vec
-_null_ptr<T>() *T: trust { 0 as *T }
+import std/_core_unsafe as storage
 /// Keyed SipHash-1-3 PRF over `s`.
 siphash13(k0,k1 uint,s str) uint: trust { sip13_raw(k0,k1,s.ptr,s.len) }
 /// OS-seeded per-call hash seed mixed with `s.len`, without `uses io` or `uses mem`.
@@ -19,7 +19,7 @@ str_new_fast() StrMap { m=str_new_keyed(WY_SEED,WY_K1); m.keyed=false; m }
 /// Alias for `str_new()`. Creates an empty `StrMap`.
 str_map() StrMap: str_new()
 /// Creates an empty `StrMap` using keyed SipHash-1-3 with `(k0, k1)`.
-str_new_keyed(k0,k1 uint) StrMap: StrMap{ctrl=_null_ptr<uint>() ents=_null_ptr<map_iter.StrSlot>() seed=k0 k1=k1 keyed=true}
+str_new_keyed(k0,k1 uint) StrMap: StrMap{ctrl=storage.empty<uint>() ents=storage.empty<map_iter.StrSlot>() seed=k0 k1=k1 keyed=true}
 /// Creates an empty `StrMap` keyed with OS cryptographic randomness. Fails `rand` on RNG error.
 str_new_random() StrMap!rand uses io { k0=0; k1=0; if !rand_keys(&k0,&k1): fail rand; str_new_keyed(k0,k1) }
 /// Creates an empty deterministic `StrMap` with space reserved for at least `cap` entries.
@@ -141,7 +141,7 @@ StrMap.entries() Vec<(str,uint)> uses alloc:
 /// Removes all entries while retaining allocated capacity and static key lifetimes.
 StrMap.clear(): if cap>0 { trust { memzero(ctrl as *byte,cap) }; len=0; fill=0 }
 /// Frees table storage and resets the map to empty.
-StrMap.close() uses alloc: if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *uint; ents=0 as *map_iter.StrSlot }; cap=0; len=0; fill=0 }
+StrMap.close() uses alloc: if cap>0 { ents=storage.empty<map_iter.StrSlot>(); storage.dispose(&ctrl); cap=0; len=0; fill=0 }
 
 /// Open-addressing uint-to-uint map.
 struct U64Map:
@@ -151,11 +151,11 @@ struct U64Map:
 /// Creates an empty `U64Map` using OS-seeded keyed hashing.
 u64_new() U64Map: u64_new_keyed(sys_hash_seed(),sys_hash_seed())
 /// Creates an empty `U64Map` using deterministic unkeyed wyhash for trusted keys.
-u64_new_fast() U64Map: U64Map{ctrl=_null_ptr<uint>() kv=_null_ptr<uint>() seed=WY_SEED k1=WY_K1}
+u64_new_fast() U64Map: U64Map{ctrl=storage.empty<uint>() kv=storage.empty<uint>() seed=WY_SEED k1=WY_K1}
 /// Alias for `u64_new()`.
 u64_map() U64Map: u64_new()
 /// Creates an empty `U64Map` with extra mixing keyed by `(k0, k1)`.
-u64_new_keyed(k0,k1 uint) U64Map: U64Map{ctrl=_null_ptr<uint>() kv=_null_ptr<uint>() seed=k0 k1=k1 keyed=true}
+u64_new_keyed(k0,k1 uint) U64Map: U64Map{ctrl=storage.empty<uint>() kv=storage.empty<uint>() seed=k0 k1=k1 keyed=true}
 /// Creates an empty `U64Map` keyed with OS cryptographic randomness. Fails `rand` on RNG error.
 u64_new_random() U64Map!rand uses io { k0=0; k1=0; if !rand_keys(&k0,&k1): fail rand; u64_new_keyed(k0,k1) }
 /// Creates an empty `U64Map` with space reserved for at least `cap` entries.
@@ -258,9 +258,9 @@ U64Map.remove(key uint) bool:
 /// Removes all entries while retaining allocated capacity.
 U64Map.clear(): if cap>0 { trust { memzero(ctrl as *byte,cap) }; len=0; fill=0 }
 /// Yields `(key, val)` pairs without allocating. Keep the map unchanged during iteration.
-U64Map.iter() map_iter.U64MapIter: trust { map_iter.U64MapIter{ctrl=ctrl as const *uint kv=kv as const *uint ng=cap>>3} }
+U64Map.iter() map_iter.U64MapIter: map_iter.numbers(ctrl,kv,cap>>3)
 /// Frees table storage and resets the map to empty.
-U64Map.close() uses alloc: if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *uint; kv=0 as *uint }; cap=0; len=0; fill=0 }
+U64Map.close() uses alloc: if cap>0 { kv=storage.empty<uint>(); storage.dispose(&ctrl); cap=0; len=0; fill=0 }
 
 /// Generic SwissTable hash map for `str`, integer, `bool`, or plain-enum keys and any value type `V`.
 struct Map<K,V>:
@@ -269,13 +269,13 @@ struct Map<K,V>:
 /// Creates an empty generic `Map<K, V>` using OS-seeded keyed hashing.
 new<K,V>() Map<K,V>: new_keyed<K,V>(sys_hash_seed(),sys_hash_seed())
 /// Creates an empty generic `Map<K, V>` using deterministic unkeyed wyhash for trusted keys.
-new_fast<K,V>() Map<K,V>: Map<K,V>{ctrl=_null_ptr<uint>() slots=_null_ptr<map_iter.Slot<K,V>>() seed=WY_SEED k1=WY_K1}
+new_fast<K,V>() Map<K,V>: Map<K,V>{ctrl=storage.empty<uint>() slots=storage.empty<map_iter.Slot<K,V>>() seed=WY_SEED k1=WY_K1}
 /// Creates an empty generic `Map<K, V>` with space reserved for at least `cap` entries.
 with_cap<K,V>(cap uint) Map<K,V> uses alloc { m=new<K,V>(); m.reserve(cap); m }
 /// Creates an empty deterministic `Map<K, V>` with space reserved for at least `cap` entries.
 with_cap_fast<K,V>(cap uint) Map<K,V> uses alloc { m=new_fast<K,V>(); m.reserve(cap); m }
 /// Creates an empty generic `Map<K, V>` using keyed hashing with `(k0, k1)`.
-new_keyed<K,V>(k0,k1 uint) Map<K,V>: Map<K,V>{ctrl=_null_ptr<uint>() slots=_null_ptr<map_iter.Slot<K,V>>() seed=k0 k1=k1 keyed=true}
+new_keyed<K,V>(k0,k1 uint) Map<K,V>: Map<K,V>{ctrl=storage.empty<uint>() slots=storage.empty<map_iter.Slot<K,V>>() seed=k0 k1=k1 keyed=true}
 /// Creates an empty generic `Map<K, V>` keyed with OS cryptographic randomness.
 new_random<K,V>() Map<K,V>!rand uses io { k0=0; k1=0; if !rand_keys(&k0,&k1): fail rand; new_keyed<K,V>(k0,k1) }
 
@@ -443,17 +443,11 @@ Map<K,V>.remove(key K) bool:
  if swar_empty(w)!=0 { trust { ctrl[g]=w&(~(0xff<<sh)) }; fill-- } else: trust { ctrl[g]=(w&(~(0xff<<sh)))|(1<<sh) }
  len--; true
 Map<K,V>._drop_live():
- if (K.has_close||V.has_close)&&len>0:
-  ng=cap>>3
-  for gi..ng:
-   lm=trust { ctrl[gi]&SWAR_HIGH }
-   while lm!=0:
-    os=ctz(lm)>>3; lm&=lm-1; idx=(gi<<3)+os
-    if K.has_close { trust { &slots[idx].key }.drop_live() }; if V.has_close { trust { &slots[idx].val }.drop_live() }
+ if (K.has_close||V.has_close)&&len>0: map_iter.drop_remaining(ctrl,slots,cap>>3,0,0)
 /// Drops all live entries while retaining allocated capacity.
 Map<K,V>.clear(): if cap>0 { _drop_live(); trust { memzero(ctrl as *byte,cap) }; len=0; fill=0 }
 /// Drops all live entries, frees storage, and resets the map to empty.
-Map<K,V>.close() uses alloc: if cap>0 { _drop_live(); trust { free(ctrl as *byte); ctrl=0 as *uint; slots=0 as *map_iter.Slot<K,V> }; cap=0; len=0; fill=0 }
+Map<K,V>.close() uses alloc: if cap>0 { _drop_live(); slots=storage.empty<map_iter.Slot<K,V>>(); storage.dispose(&ctrl); cap=0; len=0; fill=0 }
 /// Returns an independent shallow copy of the map (non-owning `K` and `V` only).
 Map<K,V>.clone() Map<K,V> uses alloc:
  if K.has_close||V.has_close: comptime_error("Map.clone requires non-owning key and value types")
@@ -466,11 +460,11 @@ Map<K,V>.clone() Map<K,V> uses alloc:
 /// Copies non-owning keys and values without allocating. Keep the map unchanged during iteration.
 Map<K,V>.iter() map_iter.MapIter<K,V>:
  if K.has_close||V.has_close: comptime_error("Map.iter cannot copy owning key or value types, use iter_ref or into_iter")
- else: trust { map_iter.MapIter<K,V>{ctrl=ctrl as const *uint slots=slots as const *map_iter.Slot<K,V> ng=cap>>3} }
+ else: map_iter.items(ctrl,slots,cap>>3)
 /// Copies non-owning keys and borrows values, including owners. Keep the map unchanged while using the iterator or its pointers.
 Map<K,V>.iter_ref() map_iter.MapRefIter<K,V>:
  if K.has_close: comptime_error("Map.iter_ref requires non-owning key type, use into_iter")
- else: trust { map_iter.MapRefIter<K,V>{ctrl=ctrl as const *uint slots=slots as const *map_iter.Slot<K,V> ng=cap>>3} }
+ else: map_iter.refs(ctrl,slots,cap>>3)
 /// Empties the map without cloning. The iterator owns the entries and drops any left on close.
 Map<K,V>.into_iter() map_iter.MapIntoIter<K,V>: trust { it=map_iter.MapIntoIter<K,V>{ctrl=ctrl slots=slots ng=cap>>3}; ctrl=0 as *uint; slots=0 as *map_iter.Slot<K,V>; len=0; cap=0; fill=0; it }
 /// Moves all live `(K, V)` entries into a `Vec<(K, V)>` and frees this map's table without cloning.

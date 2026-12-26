@@ -19,17 +19,17 @@ _drain_par(s *ParState) uses sync:
   f(lo,hi,ctx)
 
 _run_par(raw uint) uses mem sync:
- p=trust { raw as *PoolState }
+ p=raw as *PoolState
  p.pmu.lock()
  cur=p.par_head
  while cur!=0:
-  node=trust { cur as *ParState }
+  node=cur as *ParState
   if node.rem_claims!=0: break
   cur=node.link
- if cur!=0 {st=trust { cur as *ParState };st.rem_claims--;_=st.helpers.inc()}
+ if cur!=0 {st=cur as *ParState;st.rem_claims--;_=st.helpers.inc()}
  p.pmu.unlock()
  if cur==0: return
- st=trust { cur as *ParState }
+ st=cur as *ParState
  _drain_par(st)
  if st.helpers.sub(1)==1: p.wake_waiters()
 
@@ -58,11 +58,11 @@ pkg run(p *PoolState,n,workers uint,f fn(uint,uint,uint),ctx uint) uses mem sync
  else:
   cur=p.par_head
   while cur!=0:
-   node=trust { cur as *ParState }
+   node=cur as *ParState
    if node.link==arg: break
    cur=node.link
   if cur!=0:
-   node=trust { cur as *ParState }
+   node=cur as *ParState
    node.link=st.link
  p.pmu.unlock()
  if st.helpers.load()>0:
@@ -74,23 +74,25 @@ pkg run(p *PoolState,n,workers uint,f fn(uint,uint,uint),ctx uint) uses mem sync
   p.pmu.unlock()
  p.end_work()
 
+struct _BarrierArgs:
+ bar *sync.Barrier, on *sync.Once, inits,hits,val *Atomic
+ rw *sync.RwLock, sm *sync.Semaphore, wg *sync.WaitGroup, value *uint
 _bo_worker(raw uint) uses mem sync panic:
- a=trust { raw as *uint }
- bar=trust { a[0] as *sync.Barrier }; on=trust { a[1] as *sync.Once }; inits=trust { a[2] as *sync.Atomic }; hits=trust { a[3] as *sync.Atomic }; val=trust { a[4] as *sync.Atomic }
- rw=trust { a[5] as *sync.RwLock }; sm=trust { a[6] as *sync.Semaphore }; wg=trust { a[7] as *sync.WaitGroup }; vp=trust { a[8] as *uint }
- for _..3 { _=hits.inc(); bar.wait() }
- if on.begin() { _=inits.inc(); val.store(42); on.finish() }
- assert(val.load()==42)
- for _..150 { _w=rw.wguard(); *vp=*vp+1 }
- for _..40 { _sg=sm.guard(); _r=rw.rguard(); _=1 }
- wg.done()
+ a=raw as *_BarrierArgs
+ for _..3 { _=a.hits.inc(); a.bar.wait() }
+ if a.on.begin() { _=a.inits.inc(); a.val.store(42); a.on.finish() }
+ assert(a.val.load()==42)
+ rw=a.rw; value=a.value
+ for _..150 { _w=rw.wguard(); *value+=1 }
+ for _..40 { _sg=a.sm.guard(); _r=rw.rguard(); _=1 }
+ a.wg.done()
 
 test "sync Barrier, Once, Cancel, RwLock, Semaphore, WaitGroup, Mutex, Pool":
  b0=sync.barrier(0); b0.wait()
  bar=sync.barrier(2); on=sync.once(); inits=atomic(0); hits=atomic(0); val=atomic(0)
  rw=sync.rwlock(); sem=sync.semaphore(2); wg=sync.waitgroup(); wg.add(2); cw=0
- args uint[9]=[(&bar) as uint,(&on) as uint,(&inits) as uint,(&hits) as uint,(&val) as uint,(&rw) as uint,(&sem) as uint,(&wg) as uint,(&cw) as uint]
- if true { _t=sync.spawn(_bo_worker,args.ptr as uint)?; _bo_worker(args.ptr as uint); wg.wait() }
+ args=_BarrierArgs{bar=&bar on=&on inits=&inits hits=&hits val=&val rw=&rw sm=&sem wg=&wg value=&cw}
+ if true { raw=(&args) as uint; _t=sync.spawn(_bo_worker,raw)?; _bo_worker(raw); wg.wait() }
  assert(hits.load()==6&&inits.load()==1&&val.load()==42&&!on.begin()&&cw==300&&sem.available()==2)
  c=sync.cancel(); assert(!c.is_canceled()); c.trigger(); assert(c.is_canceled()); c.reset(); assert(!c.is_canceled())
  mu=sync.mutex(); if true { _g=mu.guard(); _=1 }
@@ -102,9 +104,9 @@ test "sync Barrier, Once, Cancel, RwLock, Semaphore, WaitGroup, Mutex, Pool":
  p=sync.pool_new(2)?; assert(p.size()==2); p.wait(); p.close()
 
 struct _TryCtx: started,gate,done sync.Atomic
-_block_job(raw uint) uses mem sync { c=trust { raw as *_TryCtx }; _=c.started.inc(); while c.gate.load()==0 { _=0 }; _=c.done.inc() }
-_inc_job(raw uint) uses mem sync { c=trust { raw as *sync.Atomic }; _=c.inc() }
-_sum_range(lo,hi,ctx uint) uses mem sync { c=trust { ctx as *sync.Atomic }; _=c.add(hi-lo) }
+_block_job(raw uint) uses mem sync { c=raw as *_TryCtx; _=c.started.inc(); while c.gate.load()==0 { _=0 }; _=c.done.inc() }
+_inc_job(raw uint) uses mem sync { c=raw as *sync.Atomic; _=c.inc() }
+_sum_range(lo,hi,ctx uint) uses mem sync { c=ctx as *sync.Atomic; _=c.add(hi-lo) }
 
 test "sync try_submit, par_for cancel safety, Semaphore overflow":
  sm=sync.semaphore(0xffff_ffff_ffff_ffff); sm.release(); assert(sm.available()==0xffff_ffff_ffff_ffff)
@@ -123,10 +125,10 @@ test "sync try_submit, par_for cancel safety, Semaphore overflow":
  tc2.gate.store(1); p2.wait(); assert(tc2.done.load()==2&&uc.load()==8)
 
 struct _MpmcArg: ch *sync.Chan<uint>, base,cnt uint, sum *sync.Atomic
-_mpmc_prod(raw uint) uses mem sync { a=trust { raw as *_MpmcArg }; for i..a.cnt { _=a.ch.send(a.base+i) } }
-_mpmc_cons(raw uint) uses mem sync { a=trust { raw as *_MpmcArg }; s=0; while a.ch.recv() as v { s+=v }; _=a.sum.add(s) }
-_wait_sender(raw uint) uses mem sync panic { ch=trust { raw as *sync.Chan<uint> }; assert(!ch.send(99)) }
-_wait_recver(raw uint) uses mem sync panic { ch=trust { raw as *sync.Chan<uint> }; if _v=ch.recv(): trap() }
+_mpmc_prod(raw uint) uses mem sync { a=raw as *_MpmcArg; for i..a.cnt { _=a.ch.send(a.base+i) } }
+_mpmc_cons(raw uint) uses mem sync { a=raw as *_MpmcArg; s=0; while a.ch.recv() as v { s+=v }; _=a.sum.add(s) }
+_wait_sender(raw uint) uses mem sync panic { ch=raw as *sync.Chan<uint>; assert(!ch.send(99)) }
+_wait_recver(raw uint) uses mem sync panic { ch=raw as *sync.Chan<uint>; if _v=ch.recv(): trap() }
 
 test "sync Chan MPMC (cap 1, 3, 64), shutdown":
  for cap in [1,3,64]:
@@ -144,24 +146,24 @@ test "sync Chan MPMC (cap 1, 3, 64), shutdown":
  r=co.try_recv() else trap(); assert(r[0]==42&&co.len_approx()==2)
 
 struct _WgCloseArg: wg *sync.WaitGroup, go,done_n,wait_n sync.Atomic
-_wg_done_w(raw uint) uses mem sync { a=trust { raw as *_WgCloseArg }; while a.go.load()==0 { _=0 }; _=a.done_n.inc(); a.wg.done() }
-_wg_wait_w(raw uint) uses mem sync { a=trust { raw as *_WgCloseArg }; while a.go.load()==0 { _=0 }; a.wg.wait(); _=a.wait_n.inc() }
+_wg_done_w(raw uint) uses mem sync { a=raw as *_WgCloseArg; while a.go.load()==0 { _=0 }; _=a.done_n.inc(); a.wg.done() }
+_wg_wait_w(raw uint) uses mem sync { a=raw as *_WgCloseArg; while a.go.load()==0 { _=0 }; a.wg.wait(); _=a.wait_n.inc() }
 
 struct _BarCloseArg: bar *sync.Barrier, ready,go sync.Atomic
-_bar_wait_w(raw uint) uses mem sync { a=trust { raw as *_BarCloseArg }; _=a.ready.inc(); while a.go.load()==0 { _=0 }; a.bar.wait() }
-_bar_two_w(raw uint) uses mem sync { b=trust { raw as *sync.Barrier }; b.wait(); b.wait() }
+_bar_wait_w(raw uint) uses mem sync { a=raw as *_BarCloseArg; _=a.ready.inc(); while a.go.load()==0 { _=0 }; a.bar.wait() }
+_bar_two_w(raw uint) uses mem sync { b=raw as *sync.Barrier; b.wait(); b.wait() }
 
-_pool_wait_w(raw uint) uses mem sync { p=trust { raw as *sync.Pool }; p.wait() }
+_pool_wait_w(raw uint) uses mem sync { p=raw as *sync.Pool; p.wait() }
 
 struct _ChanCloseArg: ch *sync.Chan<vec.Vec<uint>>, go sync.Atomic
 _ch_tsend_w(raw uint) uses alloc mem sync:
- a=trust { raw as *_ChanCloseArg }; while a.go.load()==0 { _=0 }
+ a=raw as *_ChanCloseArg; while a.go.load()==0 { _=0 }
  for i..40 { v=vec.new<uint>(); v.push(i); if !a.ch.try_send(v): break }
 _ch_bsend_w(raw uint) uses alloc mem sync:
- a=trust { raw as *_ChanCloseArg }; while a.go.load()==0 { _=0 }
+ a=raw as *_ChanCloseArg; while a.go.load()==0 { _=0 }
  for i..20 { v=vec.new<uint>(); v.push(i); if !a.ch.send(v): break }
 _ch_recv_w(raw uint) uses alloc mem sync:
- a=trust { raw as *_ChanCloseArg }; while a.go.load()==0 { _=0 }
+ a=raw as *_ChanCloseArg; while a.go.load()==0 { _=0 }
  while a.ch.recv() as _v {}
 
 test "sync teardown races WaitGroup, Barrier, Pool, Chan":

@@ -249,8 +249,8 @@ _audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.
   elif tname.len == 2 && tname[0] == 'h' && '1' <= tname[1] <= '6':
    heading_count++; if tname[1] == '1': h1_count++
   elif tname == "a":
-   link_count++
-   href_raw = if h = tag.attr("href"): html.trim(html.decode(h, &dec)) else: ""
+   h = tag.attr("href") else continue
+   link_count++; href_raw = html.trim(html.decode(h, &dec))
    if href_raw.len == 0 || href_raw == "#" || str.starts_with(href_raw, "javascript:"):
     broken_links++; errs++
     _push_finding(findings, Severity.error, Category.html, path, "broken_link", "anchor has empty or placeholder href")
@@ -456,14 +456,14 @@ test "HTML auditing, sitemap cross-checking, and metric percentiles":
  pol_yaml = "site:\n  domain: t.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 512\ndns:\n  min_ttl: 60\n  max_ttl: 600\n  required_types: []\nhtml:\n  require_title: true\n  require_meta_desc: true\n  require_img_alt: true\nsitemap:\n  required_paths: [\"/\", \"/missing\"]\n"
  sm_xml = "<urlset><url><loc>https://t.example/</loc></url></urlset>"
  pages Vec<PageInput> = [
-  page_input("/", "<html><head><script>let t = '<title>Fake</title>'</script><title data-x='>'>Home &amp; Co</title><meta name=\"description\" content=\"Hi\"></head><body><h1>Hi</h1><a href=\"/extra\">Go</a><a href=\"/nope\">Bad</a><img src=\"x.png\"><form><input type=\"text\"></form></body></html>", 125),
+  page_input("/", "<html><head><script>let t = '<title>Fake</title>'</script><title data-x='>'>Home &amp; Co</title><meta name=\"description\" content=\"Hi\"></head><body><h1>Hi</h1><a id=\"top\"></a><a href=\"/extra\">Go</a><a href=\"/nope\">Bad</a><a href=\"\">Placeholder</a><img src=\"x.png\"><form><input type=\"text\"></form></body></html>", 125),
   page_input("/extra", "<html><body><p>No title or h1</p></body></html>", 40)
  ]
  empty_dns str[0] = []
  s = run_audit(pol_yaml, sm_xml, pages[..], empty_dns[..])?
  assert(s.pages.len == 2 && s.pages[0].title == "Home & Co" && s.pages[0].has_meta_desc)
- assert(s.pages[0].link_count == 2 && s.pages[0].broken_links == 1 && s.pages[0].missing_alts == 1 && s.pages[0].form_inputs == 1)
- assert(!s.pages[0].status_ok && !s.pages[1].in_sitemap && s.error_count == 3 && s.warn_count >= 4 && s.info_count == 1)
+ assert(s.pages[0].link_count == 3 && s.pages[0].broken_links == 2 && s.pages[0].missing_alts == 1 && s.pages[0].form_inputs == 1)
+ assert(!s.pages[0].status_ok && !s.pages[1].in_sitemap && s.error_count == 4 && s.warn_count >= 4 && s.info_count == 1)
  assert(s.latency.min == 40 && s.latency.max == 125 && s.latency.p50 == 40 && s.latency.count == 2)
  empty_u uint[0] = []
  assert(compute_stats(empty_u[..]).count == 0)

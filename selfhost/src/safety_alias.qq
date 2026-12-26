@@ -6,9 +6,6 @@ RK_TAG_SELF = 9223372036854775808 // 1 << 63
 
 _vid_rk(v uint) uint: if v == NO: RK_TAG_SELF else: v
 
-_rk_name(sc *SCtx, rk uint) str uses alloc:
- if rk == RK_TAG_SELF: "self" elif (rk & RK_TAG_GLOB) != 0: safety_glob.rk_glob_name(sc.sm, rk) else: lname(sc, rk)
-
 _push_pb(sc *SCtx, to_mut bool, pb PlaceBorrow) uses alloc { if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb) }
 _push_pk(sc *SCtx, to_ar bool, pk PlaceKey) uses alloc { if to_ar: sc.al_arena.push(pk) else: sc.al_reads.push(pk) }
 _add_ap(sc *SCtx, p str) uint uses alloc { if p.len == 0 { return 0 }; sc.al_paths.push(p); sc.al_paths.len }
@@ -291,7 +288,7 @@ _arg_can_mut(sm *Sema, eid uint, pmut bool) bool:
 report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs, overlap_copy bool, fi, ln, col uint) uses alloc mem io:
  gn = sc.al_grps.len; mn = sc.al_muts.len; rn = sc.al_reads.len; an = sc.al_arena.len
  if gn == gm && mn == mm: return
- hit = NO
+ hit = NO; first=NO; second=NO
  if check_pairs && gn > gm:
   chain=NO
   for i in gm..gn:
@@ -301,7 +298,10 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
     if a.grp != b.grp && (a.is_mut || b.is_mut) && safety_glob.rk_matches(a.rk, b.rk) && _ap_overlap(sc, a.pid, b.pid):
      // Two transfers report E123. Only memcpy allows overlapping source and destination.
      if (a.transfer && b.transfer) || (overlap_copy && a.grp==0 && b.grp==1): continue
-     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain) { hit=if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: safety_alias_name.stable_owner(sc,st,gm,gn,a,b); break }
+     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain):
+      hit=if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: safety_alias_name.stable_owner(sc,st,gm,gn,a,b)
+      if hit!=NO { first=a.grp; second=b.grp }
+      break
    if hit != NO: break
   if hit == NO && an > am:
    for i in am..an:
@@ -326,9 +326,7 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
     a = sc.al_arena[j]
     if m.grp != a.grp && safety_glob.rk_matches(m.rk, a.rk) && _ap_overlap(sc, m.pid, a.pid) { hit = if m.rk==safety_glob.RK_GLOB_ANY: a.rk else: m.rk; break }
    if hit != NO: break
- if hit != NO:
-  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot borrow '", _rk_name(sc, hit), "' as mutable while also borrowed in the same call") }
-  safety_alias_loc.emit(sc, id, gm, SourceLoc{fi ln col}, msg)
+ if hit != NO: safety_alias_loc.emit(sc, id, gm, SourceLoc{fi ln col}, hit, first, second)
 
 check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc mem io:
  if sc.in_trust: return

@@ -13,6 +13,8 @@ NOTE = "conflicting operand here"
 SWAP = "swap(a,b *uint):\n t=*a\n *a=*b\n *b=t\nf():\n x=1\n"
 RECEIVER = 'import std/str\nf() uses alloc:\n b=str.buf_from("x")\n'
 DEFAULT = "set(a,b *uint,n uint=1+2):\n *a=n\n *b=n\nf():\n x=1\n"
+SET3 = "set(a,b,c *uint):\n *a=1\n *b=2\n *c=3\nf():\n x=1\n y=2\n"
+SET3_DEFAULT = "set(a,b,c *uint,n uint=1+2):\n *a=n\n *b=n\n *c=n\nf():\n x=1\n y=2\n"
 FSTRING = ('import std/str\ntouch(b *str.Buf) uint uses alloc:\n b.push("q")\n b.len\n'
            'f() uses alloc:\n b=str.buf_from("x")\n')
 
@@ -29,6 +31,12 @@ class Case:
 CASES = (
     Case("positional", SWAP + " swap(\n  &x,\n  &x)\n", "x", (9, 3), (8, 3)),
     Case("reordered_named", SWAP + " swap(\n  b=&x,\n  a=&x)\n", "x", (9, 5), (8, 5)),
+    Case("later_named_pair", SET3 + " set(\n  c=&y,\n  b=&x,\n  a=&x)\n", "x", (11, 5), (10, 5)),
+    Case("nonadjacent_named_pair", SET3 + " set(\n  c=&x,\n  a=&y,\n  b=&x)\n", "x", (11, 5), (9, 5)),
+    Case("literal_slot_before_pair",
+         SET3_DEFAULT + " set(c=&y,n=3,b=&x,a=&x)\n", "x", (8, 22), (8, 17)),
+    Case("omitted_default_with_unique_pair",
+         SET3_DEFAULT + " set(&x,&y,&x)\n", "x", (8, 12), (8, 6)),
     Case("interleaved_literal",
          "set3(a *uint,n uint,b *uint):\n *a=n\n *b=n\nf():\n x=1\n set3(&x,4,&x)\n",
          "x", (6, 12), (6, 7)),
@@ -38,6 +46,9 @@ CASES = (
     Case("ambiguous_pair",
          "set3(a,b,c *uint):\n *a=1\n *b=2\n *c=3\nf():\n x=1\n set3(&x,&x,&x)\n",
          "x", (7, 2)),
+    Case("two_repeated_addresses",
+         "set4(a,b,c,d *uint):\n *a=1\n *b=2\n *c=3\n *d=4\nf():\n x=1\n y=2\n set4(&x,&y,&x,&y)\n",
+         "x", (9, 2)),
     Case("implicit_receiver", "struct Box: n uint\nBox.copy(p *uint): n=*p\nBox.run(): copy(&n)\n",
          "self", (3, 12)),
     Case("formatted_push", FSTRING + ' b.push(f"{touch(&b)}")\n', "b", (7, 2)),
@@ -46,6 +57,7 @@ CASES = (
          "mut G uint=0\nset(a,b *uint) uses state:\n G++\n *a=G\n *b=G\nf() uses state:\n x=1\n set(&x,&x)\n",
          "x", (8, 2)),
     Case("distinct_places", SWAP + " y=2\n swap(&x,&y)\n"),
+    Case("separate_named_addresses", SET3 + " z=3\n set(c=&z,a=&x,b=&y)\n"),
     Case("separate_owner", RECEIVER + ' other=str.buf_from("y")\n b.push(other.as_str())\n'),
 )
 

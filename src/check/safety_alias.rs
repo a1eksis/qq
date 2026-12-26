@@ -445,11 +445,15 @@ impl Checker<'_> {
             for (j, b) in groups.iter().enumerate() {
                 if i == j || (b.borrows.is_empty() && b.mutations.is_empty()) { continue; }
                 let mut hit = None;
+                let mut pair = None;
                 // memcpy permits overlapping ranges. Mutations during argument evaluation still conflict.
                 if i < j && !(overlap_copy && i == 0 && j == 1)
                     && let Some((row, peer)) = a.borrows.iter().find_map(|row| b.first_conflict(&row.0, &row.2, row.3).map(|peer| (row, peer)))
                     && !call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j, &mut chain))
-                { hit = Some(a.stable_owner_name(b, (sc, st), row, peer)); }
+                {
+                    hit = Some(a.stable_owner_name(b, (sc, st), row, peer));
+                    pair = Some((i, j));
+                }
                 if hit.is_none() && !b.arena_slot {
                     hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, Access::Shared).then_some(name.as_str()));
                 }
@@ -460,6 +464,7 @@ impl Checker<'_> {
                     });
                 }
                 if let Some(dn) = hit {
+                    let call = call.map(|(arena, _, _)| (arena, pair));
                     self.emit_alias_conflict(call, groups, sc, id, span, format!("cannot borrow '{dn}' as mutable while also borrowed in the same call"));
                     return;
                 }

@@ -152,6 +152,19 @@ chain_guard(s str,lo,i,d uint) uint:
 
 is_xml_char(cp uint) bool:
  cp==0x9||cp==0xa||cp==0xd||(0x20 <=cp <=0xd7ff)||(0xe000 <=cp <=0xfffd)||(0x10000 <=cp <=0x10ffff)
+
+requires_upgrade(status uint) bool: status in 101, 426
+
+days_in_month(y,m uint) uint:
+ if m in 4,6,9,11: 30
+ elif m==2: if y%4==0&&(y%100!=0||y%400==0): 29 else: 28
+ else: 31
+
+member_order(s str,i,d,k uint) uint:
+ if !((s[i] as uint) in ((if k==0: 255 else: 100/d),(s[k] as uint),17)): return 0
+ 1
+
+wide_member(n uint) bool: n in 255,65535,4294967295,0xffff_ffff_ffff_ffff
 """
 
 
@@ -285,6 +298,29 @@ def vectors():
     points.update(x + delta for span in spans for x in span for delta in (-1, 0, 1))
     for cp in sorted(points):
         yield 31, (cp,), int(cp in (9, 10, 13) or any(a <= cp <= b for a, b in spans))
+    for status in (100, 101, 102, 425, 426, 427, MASK):
+        yield 32, (status,), int(status in (101, 426))
+    for y, m in ((1900, 2), (1996, 2), (1999, 2), (2000, 2), (2100, 2),
+                 (0, 1), (0, 4), (0, 6), (0, 9), (0, 11), (0, 12)):
+        if m == 2:
+            result = 28 + (y % 400 == 0 or y % 4 == 0 and y % 100 != 0)
+        else:
+            result = 30 if m in (4, 6, 9, 11) else 31
+        yield 33, (y, m), result
+    for s, i, d, k in ((1, 0, 0, 1), (0, len(DATA), 0, 1), (0, 0, 0, 1),
+                       (0, 1, 0, 0), (0, 5, 30, MASK), (0, 2, 1, MASK),
+                       (0, 4, 1, 4), (0, 2, 1, 1), (0, 3, 1, 1)):
+        n = 0 if s else len(DATA)
+        if i >= n or (k and not d):
+            result = None
+        elif DATA[i] == (100 // d if k else 255):
+            result = 1
+        else:
+            result = None if k >= n else int(DATA[i] in (DATA[k], 17))
+        yield 34, (s, i, d, k), result
+    members = (255, 65535, (1 << 32) - 1, MASK)
+    for n in sorted({(x + d) & MASK for x in members for d in (-1, 0, 1)}):
+        yield 35, (n,), int(n in members)
 
 
 def expected():
@@ -298,6 +334,8 @@ def expected():
             status = 2 if not args[2] else 1
         elif result is None and fid == 29:
             status = 2 if args[1] else 1
+        elif result is None and fid == 34:
+            status = 2 if not args[0] and args[1] < len(DATA) and not args[2] else 1
         elif result is None and fid == 23:
             status = 1 if args[1] >= len(DATA) else 2
         elif result is None and fid in (25, 26):
@@ -371,8 +409,8 @@ def main():
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
             checks = output.count("return 1;"), output.count("return 2;")
-            if checks != (12, 12):
-                raise ValueError(f"expected 12 bound checks and 12 division checks, got {checks}")
+            if checks != (14, 13):
+                raise ValueError(f"expected 14 bounds checks and 13 division checks, got {checks}")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

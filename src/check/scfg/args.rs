@@ -1,7 +1,7 @@
 //! Actual call arguments in source order followed by valid missing defaults.
 use super::summary::{direct_call_id, resolved_call};
 use crate::ast::{CallArg, Expr, ExprId};
-use crate::check::{Checked, ExprRes, FnSig};
+use crate::check::{Builtin, Checked, ExprRes, FnSig};
 use crate::types::{Ty, TyId};
 use super::ir::SC_NO;
 
@@ -77,6 +77,12 @@ pub(super) fn parameter_ty(c: &Checked, eid: u32, parameter: Option<usize>) -> O
         Some(ExprRes::IfaceCall { iface, method, .. }) =>
             c.types.ifaces.get(iface.0 as usize)?.methods.get(*method)?.params.get(pi).map(|p| p.1),
         Some(ExprRes::ExternFn(f)) => c.externs.get(f.0 as usize)?.params.get(pi).map(|p| p.1),
+        Some(ExprRes::Builtin(Builtin::Store)) if pi == 1 => {
+            let Expr::Call { args, .. } = c.program.arena.get_expr(ExprId(eid)).0 else { return None };
+            let [dst, _] = args.as_slice() else { return None };
+            let Ty::Ptr { inner, is_const: false } = c.types.get(c.ty_of(dst.value)) else { return None };
+            Some(*inner)
+        }
         _ => {
             if let Some(fid) = direct_call_id(c, eid) { return c.fns.get(fid as usize)?.params.get(pi).map(|p| p.1); }
             let Expr::Call { callee, .. } = c.program.arena.get_expr(ExprId(eid)).0 else { return None };

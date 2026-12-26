@@ -413,9 +413,19 @@ f() uses alloc sync:
             ("drop_close", "E123", "drop_val(&p); p.close()"),
             ("borrow", "E130", "q=&p; p.close(); q.wait()"),
             ("old_pointer", "E116", "q *sync.Pool=p; q.wait()"),
-            ("duplicate", "E105", "q=sync.Pool{state=p.state}; q.wait()"),
         )
     ],
+    Case(
+        "pool_duplicate", "temporal", "check", "err:E113",
+        """import std/sync
+f() uses io alloc sync panic:
+ p=sync.pool_new(1)?
+ q=sync.Pool{_state=p._state}
+ q.wait()
+""",
+        min_count=2, allow_extra=("E105",), must_contain=("E105", "'_state' is private"),
+        selfhost_strict=True,
+    ),
     Case(
         "p05_par_map_nonsend_err", "temporal", "check", "err:E134",
         """import std/par

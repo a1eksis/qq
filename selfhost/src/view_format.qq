@@ -1,0 +1,156 @@
+/// Project interpolation without changing the argument order or the integer base.
+import ast.*
+import view_expr.*
+
+// Use the same first-use tracking as the source imports. A raw declaration rolls it back.
+pkg prepare(use v *View,tokens const *Vec<tok.Tok>) uses alloc mem:
+ for t in *tokens if t.kind==tok.TK_FSTR:
+  name=view_names.local(v,tokens,"fmt")
+  modules.push(Namespace{=name slot=NO});break
+
+// The file lexer returns one token for the entire string. Only a source-backed
+// operand name can become an identifier site inside that token.
+pkg identifier(src str,t tok.Tok,site Site) bool:
+ if t.kind!=tok.TK_FSTR||site.size==0||site.source<=t.start||site.source+site.size>=t.start+t.len: return false
+ if !str.is_alpha(src[site.source]): return false
+ for b in src[site.source+1..site.source+site.size]: if !str.is_alnum(b): return false
+ true
+
+_spec(use v *View,s str) uses alloc:
+ out.push(s)
+ if s.len>0&&str.is_digit(s[s.len-1]):
+  if s[0]=='.': v.put("f")
+  elif lang==GO: v.put("d")
+
+_literal(use v *View,s str) uses alloc:
+ // A Go string can hold arbitrary bytes. A Unicode escape would encode a new rune.
+ if lang==GO&&!str.is_utf8(s):
+  for b in s:
+   if b=='%': out.push_byte('%')
+   doc.literal_byte(&out,b,'"')
+  return
+ start=0
+ for j,ch in s:
+  if (lang==PY&&ch in '{','}')||(lang==GO&&ch=='%')||(lang==JS&&(ch=='`'||(ch=='$'&&j+1<s.len&&s[j+1]=='{'))):
+   sigs.push_json_esc(&out,s[start..j])
+   out.push_byte(if lang==JS: '\\' else: ch)
+   start=j
+ sigs.push_json_esc(&out,s[start..])
+
+_radix(v *View,id uint,s str) bool:
+ s.len>0&&s[s.len-1] in 'x','X','o','b'&&!v.unsigned_format(id)
+
+_named(use v *View,e Expr,name str) bool:
+ with tree
+ if e.kind!=EK_IDENT: return false
+ b=v.binding(e.s) else return false
+ b.ty<tys.len&&tys[b.ty].kind==TE_NAMED&&tys[b.ty].s==name
+
+_bytes(use v *View,id uint) bool:
+ with tree
+ e=exprs[id]
+ if e.kind!=EK_IDENT: return false
+ b=v.binding(e.s) else return false
+ if b.ty>=tys.len: return false
+ t=tys[b.ty]
+ if t.kind==TE_NAMED: return t.s=="bytes"
+ t.kind==TE_SLICE&&tys[t.a].kind==TE_NAMED&&tys[t.a].s=="byte"
+
+_binary(use v *View,e Expr) bool:
+ with tree
+ for i..e.c:
+  id=ids[e.a+i]
+  if id==NO:
+   if !str.is_utf8(strs[e.b+i]): return true
+  elif _bytes(v,id): return true
+ false
+
+_python(use v *View,id uint,s str) uses alloc:
+ e=tree.exprs[id]
+ if s.len==0&&(view_go.predicate(e)||_named(v,e,"bool")):
+  v.put("'true' if ");v.expr(id,1);v.put(" else 'false'")
+ elif s=="c"&&!_named(v,e,"byte"):
+  v.expr(id,11);v.put(" & 255")
+ elif _radix(v,id,s):
+  v.expr(id,11);v.put(" & 0xffffffffffffffff")
+ else: v.expr(id)
+ if s.len>0 {v.put(":");_spec(v,s)}
+
+_argument(use v *View,id uint,s str) uses alloc:
+ with tree
+ e=exprs[id]
+ if s=="c"&&_named(v,e,"byte") {v.put("[]byte{");v.expr(id);v.put("}");return}
+ if s!="c"&&!_radix(v,id,s) {v.expr(id,0,true);return}
+ v.put(if s=="c": "[]byte{byte(" else: "uint64(")
+ // A negative Go constant cannot convert directly to an unsigned type.
+ if e.kind==EK_UNARY&&e.a==UO_NEG&&exprs[e.b].kind==EK_INT||s=="c"&&e.kind==EK_INT:
+  v.expr(id,11);v.put(if s=="c": " & 255" else: " & 0xffffffffffffffff")
+ else: v.expr(id)
+ v.put(if s=="c": ")}" else: ")")
+
+_slot(use v *View,id uint,s str) uses alloc:
+ if lang==PY {v.put("{");_python(v,id,s);v.put("}");return}
+ v.put("${")
+ if s=="c":
+  if !v.available("String"): v.put("globalThis.")
+  v.put("String.fromCharCode(");v.expr(id,11)
+  if !_named(v,tree.exprs[id],"byte"): v.put(" & 255")
+  v.put(")")
+ elif s.len>0:
+  v.helper("format");v.expr(id);v.put(", ");doc.push_str_lit(s,&out);v.put(")")
+ else: v.expr(id)
+ v.put("}")
+
+// Byte slices and non-text literals must not be decoded as Unicode.
+_buffer(use v *View,e Expr) uses alloc:
+ with tree
+ if lang==PY: v.put("(")
+ else: v.put(if v.available("Uint8Array"): "new Uint8Array([" else: "new globalThis.Uint8Array([")
+ for i..e.c:
+  id=ids[e.a+i];s=strs[e.b+i]
+  if i>0: v.put(if lang==PY: " + " else: ", ")
+  if id==NO:
+   if lang==PY:
+    v.put("b\"")
+    for b in s: doc.literal_byte(&out,b,'"')
+    v.put("\"")
+   else:
+    for j,b in s:
+     if j>0: v.put(", ")
+     v.put("0x");out.push_hex(b as uint)
+  elif s=="c":
+   if lang==PY {v.helper("bytes");v.put("[")}
+   v.expr(id,11)
+   if !_named(v,exprs[id],"byte"): v.put(" & 255")
+   if lang==PY: v.put("])")
+  elif _bytes(v,id):
+   if lang==PY: v.helper("bytes") else: v.put("...")
+   v.expr(id)
+   if lang==PY: v.put(")")
+  else:
+   if lang==PY: v.put("f\"")
+   else: v.put(if v.available("TextEncoder"): "...new TextEncoder().encode(`" else: "...new globalThis.TextEncoder().encode(`")
+   _slot(v,id,s)
+   v.put(if lang==PY: "\".encode()" else: "`)")
+ v.put(if lang==PY: ")" else: "])")
+
+pkg render(use v *View,e Expr) uses alloc:
+ with tree
+ if lang!=GO&&_binary(v,e) {_buffer(v,e);return}
+ if lang==GO:
+  if modules.len==0 {raw=true;return}
+  v.qualify(modules[0].name)
+  v.put(modules[0].name);v.put(".Sprintf(\"")
+ else: v.put(if lang==PY: "f\"" else: "`")
+ for i..e.c:
+  val=ids[e.a+i];s=strs[e.b+i]
+  if val==NO: _literal(v,s)
+  elif lang==GO:
+   v.put("%");_spec(v,if s=="c"||_bytes(v,val): "s" elif s.len>0: s else: "v")
+  else: _slot(v,val,s)
+ v.put(if lang==JS: "`" else: "\"")
+ if lang==GO:
+  for i..e.c:
+   val=ids[e.a+i]
+   if val!=NO {v.put(", ");_argument(v,val,strs[e.b+i])}
+  v.put(")")

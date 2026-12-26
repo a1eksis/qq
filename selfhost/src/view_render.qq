@@ -294,6 +294,7 @@ _modules(use v *View):
 
 // Merge only the extra import rows, preserving the original token offsets.
 _insert_modules(use v *View,data *Buf,rows *Vec<uint>):
+ if lang==GO: return
  pos=0;row=0;j=0;delta=0
  for i..modules.len:
   m=modules[i];if m.first_use==0: continue
@@ -413,6 +414,10 @@ _next_writes(ctx const *Ctx) Vec<uint>:
    last.set(name,k)
  writes
 
+_go_import(prefix *Buf,path,name str) uses alloc:
+ prefix.push("import ");if name!=path {prefix.push(name);prefix.push_byte(' ')}
+ doc.push_str_lit(path,prefix);prefix.push_byte('\n')
+
 _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,plain,lines_only bool) Buf:
  v=View{tree=ctx src=src idx=sigs.build_lines(src) lang=lang go_expected=NO}
  _index_comments(&v,tokens)
@@ -424,6 +429,7 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,plain,lines_only bo
   v.writes=_next_writes(ctx)
   if ctx.carms.len>0: v.js_err=view_names.local(&v,tokens,"err")
  if lang==GO:
+  view_format.prepare(&v,tokens)
   v.go_prefix=view_names.go_prefix(src,tokens)
   v.go_err=view_names.local(&v,tokens,"err")
   v.go_result=view_names.local(&v,tokens,"result")
@@ -437,15 +443,18 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,plain,lines_only bo
  data=Buf{};rows=vec.new<uint>()
  _insert_modules(&v,&data,&rows)
  output=Buf{};view_rows=Vec<uint>{}
- if lang==GO&&v.go_errors&&!v.go_errors_imported:
-  prefix=Buf{};prefix.push("import ");if v.go_error_pkg!="errors" {prefix.push(v.go_error_pkg);prefix.push_byte(' ')}
-  doc.push_str_lit("errors",&prefix);prefix.push_byte('\n')
+ errors=lang==GO&&v.go_errors&&!v.go_errors_imported
+ format=lang==GO&&v.modules.len>0&&v.modules[0].first_use>0
+ if errors||format:
+  prefix=Buf{}
+  first=if rows.len>0: rows[0] elif v.lines.len>0: v.lines[0] else: 1
+  if errors {_go_import(&prefix,"errors",v.go_error_pkg);view_rows.push(first)}
+  if format {_go_import(&prefix,"fmt",v.modules[0].name);view_rows.push(first)}
   body_len=if data.len==0: v.out.len else: data.len
   if data.len==0: prefix.push(v.out.as_str()) else: prefix.push(data.as_str())
   shift=prefix.len-body_len
   for i..v.sites.len: v.sites[i].view+=shift
   output=prefix
-  view_rows.push(if rows.len>0: rows[0] elif v.lines.len>0: v.lines[0] else: 1)
   view_rows.extend_slice(if rows.len>0: rows.as_slice() else: v.lines.as_slice())
  else:
   output=if data.len==0: v.out.take() else: data
@@ -472,6 +481,8 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,plain,lines_only bo
   while lo<tokens.len&&tokens[lo].start==site.source&&tokens[lo].len==0: lo++
   if lo>=tokens.len: continue
   t=tokens[lo]
+  if lo>0&&view_format.identifier(src,tokens[lo-1],site):
+   t=tok.Tok{kind=tok.TK_IDENT start=site.source len=site.size}
   if t.start!=site.source||t.len!=site.size||!(t.kind in tok.TK_IDENT,tok.TK_INT,tok.TK_TRUE,tok.TK_FALSE,tok.TK_STR): continue
   rendered=output.as_str()[site.view..site.view+site.size]
   original=src[t.start..t.start+t.len]

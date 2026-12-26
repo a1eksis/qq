@@ -1,6 +1,8 @@
 /// Preview1 byte I/O, integer printing and file metadata adapters.
 import ast.*;import tys.*;import wasm_enc.*;import wasm_gen.*
 
+const _ERRNO_INTR=27
+
 // Synchronous WASI calls use 0..127. Formatting uses 128..191.
 _cell(b *Buf,addr,loc uint):
  i32c_u(b,addr);lget(b,loc);mem_op(b,I32_ST,2,0)
@@ -15,10 +17,14 @@ _iovec(b *Buf):
  _cell(b,0,1);_cell(b,4,2)
  i32c(b,8);i32c(b,0);mem_op(b,I32_ST,2,0)
 
-_call_io(b *Buf,g *WGen,imp uint):
+_call_io(b *Buf,g *WGen,imp,errno uint):
+ // An interrupted call transferred no bytes. Retry the same span and offset.
+ op(b,LOOP);op(b,VOID);_iovec(b)
  lget(b,0);i32c(b,0);i32c(b,1)
  if imp==wasm_wasi.W_PREAD||imp==wasm_wasi.W_PWRITE: lget(b,3)
  i32c(b,8);call(b,g.wasi.ids[imp])
+ ltee(b,errno);i32c(b,_ERRNO_INTR);op(b,I32_EQ);br_if(b,0)
+ op(b,END);lget(b,errno)
 
 /// Emit the write-all helper. Failed or stalled output traps.
 pkg emit_write_all(g *WGen,sec *Buf):
@@ -26,7 +32,7 @@ pkg emit_write_all(g *WGen,sec *Buf):
  b.push_byte(1);b.push_byte(1);b.push_byte(I32)
  lget(&b,2);op(&b,I32_EQZ);op(&b,IF);op(&b,VOID);op(&b,RET);op(&b,END)
  op(&b,LOOP);op(&b,VOID)
- _iovec(&b);_call_io(&b,g,wasm_wasi.W_WRITE)
+ _call_io(&b,g,wasm_wasi.W_WRITE,3)
  op(&b,IF);op(&b,VOID);op(&b,UNREACHABLE);op(&b,END)
  _load(&b,8);ltee(&b,3);op(&b,I32_EQZ)
  lget(&b,3);lget(&b,2);op(&b,I32_GT_U);op(&b,I32_OR)
@@ -94,7 +100,7 @@ _io(g *WGen,b *Buf,rt uint):
   RT_PREAD_FD: wasm_wasi.W_PREAD
   RT_PWRITE_FD: wasm_wasi.W_PWRITE
   _: wasm_wasi.W_READ
- _iovec(b);_call_io(b,g,imp)
+ _call_io(b,g,imp,n)
  op(b,IF);op(b,VOID);i32c(b,-1);op(b,RET);op(b,END)
  _load(b,8);ltee(b,n);lget(b,2);op(b,I32_GT_U)
  op(b,IF);op(b,I32);i32c(b,-1);op(b,ELSE);lget(b,n);op(b,END)

@@ -308,10 +308,10 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
         warn_leaks: f.warn_leaks, freestanding: f.freestanding, stack_limit: f.stack_limit,
         debug: f.debug && f.target != Target::Interp,
     };
-    let (_, mir) = compile_mir(&files, co, (want_tm && (f.timings || f.json)).then_some(&mut tm))?;
+    let (_, mir, packages) = compile_mir(&files, co, (want_tm && (f.timings || f.json)).then_some(&mut tm))?;
     let entry = mir.main_fn.ok_or_else(|| { eprintln!("qqc {cmd}: no `main()` function found"); 1 })?;
     if f.target == Target::Native || (cmd == "run" && f.target == Target::C11) {
-        link_args::append_manifest(&files[0], false, &f.opt, f.debug, &mut f.link_args, &mut f._link_stages).map_err(|e| { eprintln!("qqc {cmd}: {e}"); 1 })?;
+        link_args::append_manifest(&files[0], &packages, false, &f.opt, f.debug, &mut f.link_args, &mut f._link_stages).map_err(|e| { eprintln!("qqc {cmd}: {e}"); 1 })?;
     }
     Ok((f, files, mir, entry, tm))
 }
@@ -337,7 +337,7 @@ fn cmd_ir(args: &[String], stdout: &mut Output) -> i32 {
     }
     let files = match resolve_or_exit(&files, "qqc ir") { Ok(f) => f, Err(c) => return c };
     match compile_mir(&files, CompileOpts { release, unchecked, opt, ..Default::default() }, None) {
-        Ok((_, mir)) => {
+        Ok((_, mir, _)) => {
             stdout.print(format_args!("{}", mir.dump()));
             0
         }

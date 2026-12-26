@@ -7,25 +7,26 @@ mod link_manifest;
 pub(super) use link_manifest::{BundleStage, Collected};
 
 /// Resolve native flags from the project that owns this source file.
-pub(super) fn manifest(source: &Path, include_dev: bool, opt: &str, debug: bool) -> Result<Collected, String> {
+pub(super) fn manifest(source: &Path, packages: &[String], include_dev: bool, opt: &str, debug: bool) -> Result<Collected, String> {
     let Some(mut mf) = super::project::Manifest::nearest(source, None, true)? else {
         return Ok(Collected::default());
     };
     if include_dev {
         mf.activate_dev();
     }
-    link_manifest::collect(&mf, opt, debug)
+    link_manifest::collect(&mf, packages, opt, debug)
 }
 
 pub(super) fn append_manifest(
     source: &Path,
+    packages: &[String],
     include_dev: bool,
     opt: &str,
     debug: bool,
     args: &mut Vec<String>,
     stages: &mut Vec<BundleStage>,
 ) -> Result<(), String> {
-    let links = manifest(source, include_dev, opt, debug)?;
+    let links = manifest(source, packages, include_dev, opt, debug)?;
     stages.push(append_collected(links, args));
     Ok(())
 }

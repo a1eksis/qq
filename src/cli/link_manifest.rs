@@ -281,10 +281,10 @@ pub struct Collected {
     pub stage: BundleStage,
 }
 
-pub(super) fn collect(mf: &Manifest, opt: &str, debug: bool) -> Result<Collected, String> {
+pub(super) fn collect(mf: &Manifest, packages: &[String], opt: &str, debug: bool) -> Result<Collected, String> {
     let mut specs = Vec::new();
     let mut stage = BundleStage::default();
-    let inputs = pkg_lock::link_inputs(mf)?;
+    let inputs = pkg_lock::link_inputs(mf, packages)?;
     let mut package_roots = Vec::with_capacity(inputs.len() + 1);
     for root in std::iter::once(&mf.root).chain(inputs.iter().map(|(_, dir, _, _)| dir)) {
         let canonical = std::fs::canonicalize(root).map_err(|_| format!("missing:{}", root.display()))?;

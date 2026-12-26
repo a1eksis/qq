@@ -402,9 +402,12 @@ pub struct CompileOpts<'a> {
     pub stack_limit: Option<u64>,
 }
 
-pub fn compile_mir(files: &[PathBuf], co: CompileOpts<'_>, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
+pub fn compile_mir(files: &[PathBuf], co: CompileOpts<'_>, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram, Vec<String>), i32> {
     let opts = CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit, safety_cfg_cutover: false, library_mode: false };
     let input = load_inputs_for(files, None, timings.as_deref_mut(), &[], false, co.test_filter.is_some());
+    let packages = if co.executable || co.test_filter.is_some() {
+        input.as_ref().map(|loaded| loaded.owners.package_names()).unwrap_or_default()
+    } else { Vec::new() };
     match input.and_then(|input| check_inputs(input, opts, timings.as_deref_mut(), false)) {
         Ok((sm, mut checked, diags)) => {
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
@@ -442,7 +445,7 @@ pub fn compile_mir(files: &[PathBuf], co: CompileOpts<'_>, mut timings: Option<&
                 t.verify = dv;
                 t.traps_elided = elided;
             }
-            Ok((checked, mir))
+            Ok((checked, mir, packages))
         }
         Err((sm, diags)) => {
             eprint!("{}", diags.render_human(&sm));

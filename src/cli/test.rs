@@ -214,7 +214,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             && let Ok(path) = file.canonicalize() && !roots.insert(path) { continue; }
         // Lower every root for diagnostics. Only optimize calls reachable from selected tests.
         let opts = CompileOpts { test_filter: Some(filter), release, unchecked, warn_leaks, freestanding, opt: false, ..Default::default() };
-        let (checked, mut mir) = match compile_mir(std::slice::from_ref(file), opts, None) {
+        let (checked, mut mir, packages) = match compile_mir(std::slice::from_ref(file), opts, None) {
             Ok(x) => x,
             Err(_) => {
                 total += 1;
@@ -240,7 +240,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
 
         if diff || (!interp_only && entries.iter().any(|id| native[id.0 as usize])) {
             let mut args = link_args.clone();
-            let _stage = match super::link_args::manifest(file, true, "2", false) {
+            let _stage = match super::link_args::manifest(file, &packages, true, "2", false) {
                 Ok(links) => super::link_args::append_collected(links, &mut args),
                 Err(e) => {
                     total += 1;

@@ -143,7 +143,7 @@ _verify_project_links(sp *Pool,project str,err *str) bool uses io alloc mem stat
  stage_root=""
  defer: cleanup_stage(stage_root)
  file=pkg_cache.join_raw(sp,project,"qq.toml")
- _graph(sp,file,true,&specs,err)&&stage_specs(sp,&specs,&stage_root,err)
+ _graph(sp,file,true,[],&specs,err)&&stage_specs(sp,&specs,&stage_root,err)
 
 // Validate bundle paths and snapshots without invoking pkg-config or compiling C.
 pkg verify_projects(sp *Pool,root str,err *str) bool uses io alloc mem:
@@ -155,18 +155,28 @@ pkg verify_projects(sp *Pool,root str,err *str) bool uses io alloc mem:
  true
 
 /// Order dependents before the static archives that satisfy their references.
-_order(sp *Pool,pins const *Vec<pkg_lock.LockedPkg>,active *Vec<uint>,err *str) bool uses alloc mem:
+_order(sp *Pool,pins const *Vec<pkg_lock.LockedPkg>,active *Vec<uint>,mounted const []pkg_policy.Grant,err *str) bool uses alloc mem:
  parents=vec.zeros<uint>(pins.len)
  seen=vec.zeros<bool>(pins.len)
  for i in *active: seen[i]=true
  cursor=0
- while cursor<active.len:
-  pi=active[cursor]; cursor++
-  for child in pins[pi].deps:
-   ci=pkg_lock.find_pkg(pins,child)
-   if ci==ast.NO { *err=join2(sp,"not_locked:",child); return false }
-   parents[ci]++
-   if !seen[ci] { seen[ci]=true; active.push(ci) }
+ for phase..2:
+  if phase==1 && mounted.len>0:
+   // Include lock-only imports after the declarations and their dependencies.
+   extra=vec.zeros<bool>(pins.len)
+   for i..mounted.len:
+    name=mounted[i].name.as_str(); pi=pkg_lock.find_pkg(pins,name)
+    if pi==ast.NO { *err=join2(sp,"not_locked:",name); return false }
+    if !seen[pi]: extra[pi]=true
+   for i..pins.len:
+    if extra[i] { seen[i]=true; active.push(i) }
+  while cursor<active.len:
+   pi=active[cursor]; cursor++
+   for child in pins[pi].deps:
+    ci=pkg_lock.find_pkg(pins,child)
+    if ci==ast.NO { *err=join2(sp,"not_locked:",child); return false }
+    parents[ci]++
+    if !seen[ci] { seen[ci]=true; active.push(ci) }
  count=active.len
  ready=vec.new<uint>()
  for i in *active: if parents[i]==0: ready.push(i)
@@ -204,7 +214,7 @@ pkg test_issue(sp *Pool,files const *Vec<str>) str uses io alloc mem:
  ""
 
 // Validate every active edge and grant before the first pkg-config invocation.
-_graph(sp *Pool,file str,include_dev bool,specs *Vec<LinkSpec>,err *str) bool uses io alloc mem:
+_graph(sp *Pool,file str,include_dev bool,mounted const []pkg_policy.Grant,specs *Vec<LinkSpec>,err *str) bool uses io alloc mem:
  mf=_owner(sp,file,source_path.on_windows())
  if mf.err.len>0 { *err=mf.err; return false }
  if !mf.found: return true
@@ -219,7 +229,7 @@ _graph(sp *Pool,file str,include_dev bool,specs *Vec<LinkSpec>,err *str) bool us
  direct.dir=project; direct.name="."; direct.expected_sha=""
  specs.push(direct)
  if include_dev: pkg_manifest.merge_deps(sp,&deps,&dev)
- if deps.len==0: return true
+ if deps.len==0 && mounted.len==0: return true
  pins=vec.new<pkg_lock.LockedPkg>(); found=false
  if !pkg_lock.read_lockfile(sp,root,&pins,&found,err): return false
  if !found { *err="missing_lock"; return false }
@@ -229,10 +239,12 @@ _graph(sp *Pool,file str,include_dev bool,specs *Vec<LinkSpec>,err *str) bool us
   if i==ast.NO { *err=join2(sp,"not_locked:",dep.name); return false }
   if !pkg_resolve.check_direct(sp,root,project,dep,&pins[i],err): return false
   if active.len==0||active[active.len-1]!=i: active.push(i)
- if !_order(sp,&pins,&active,err): return false
+ if !_order(sp,&pins,&active,mounted,err): return false
+ routes=vec.new<load.PkgInfo>()
+ pkg_resolve.path_routes(&pins,&deps,&routes)
  for i in active:
-  pin=&pins[i]; text=""
-  dir=pkg_resolve.selected_dir(sp,root,&pins,i,str.starts_with(pin.source,"path:"),err,manifest=&text)
+  pin=&pins[i]; text=""; live=routes[i].via!=ast.NO
+  dir=pkg_resolve.selected_dir(sp,root,&pins,i,live,err,manifest=&text)
   if dir.len==0: return false
   spec=new_spec()
   if !parse(sp,text,&spec,err,dir): return false
@@ -241,13 +253,13 @@ _graph(sp *Pool,file str,include_dev bool,specs *Vec<LinkSpec>,err *str) bool us
    *err=join2(sp,"link_requires_extern:",pin.name)
    return false
   spec.dir=sp.dup(dir); spec.name=sp.dup(pin.name)
-  spec.expected_sha=if str.starts_with(pin.source,"path:"): "" else: sp.dup(pin.sha)
+  spec.expected_sha=if live: "" else: sp.dup(pin.sha)
   specs.push(spec)
  true
 
-pkg collect(sp *Pool,file str,include_dev bool,dirs,libs *Vec<str>,groups *Vec<SourceGroup>,stage_root *str,resolve_flags bool=true) bool uses io alloc mem state:
+pkg collect(sp *Pool,file str,include_dev bool,mounted const []pkg_policy.Grant,dirs,libs *Vec<str>,groups *Vec<SourceGroup>,stage_root *str,resolve_flags bool=true) bool uses io alloc mem state:
  specs=vec.new<LinkSpec>(); err=""
- if _graph(sp,file,include_dev,&specs,&err)&&stage_specs(sp,&specs,stage_root,&err)&&_resolve_specs(sp,&specs,dirs,libs,groups,&err,resolve_flags): return true
+ if _graph(sp,file,include_dev,mounted,&specs,&err)&&stage_specs(sp,&specs,stage_root,&err)&&_resolve_specs(sp,&specs,dirs,libs,groups,&err,resolve_flags): return true
  cleanup_stage(*stage_root); *stage_root=""
  io.eprint("qq link: "); io.eprint(file); io.eprint(": "); io.eprintln(err)
  false
@@ -260,10 +272,10 @@ _strings(out *str.Buf,values const *Vec<str>):
  out.push_byte(']')
 
 /// Show declarations and their owners without running pkg-config or the linker.
-pkg report(files const *Vec<str>,as_json bool,out *str.Buf,include_dev bool) bool uses io alloc mem:
+pkg report(files const *Vec<str>,as_json bool,out *str.Buf,include_dev bool,mounted const []pkg_policy.Grant) bool uses io alloc mem:
  if files.len==0: return true
  sp=pool_new(); specs=vec.new<LinkSpec>(); err=""
- if !_graph(&sp,files[0],include_dev,&specs,&err):
+ if !_graph(&sp,files[0],include_dev,mounted,&specs,&err):
   if as_json { out.push(",\"link_error\":"); json.push_str(out,err) }
   else { out.push(" link_error="); out.push(err) }
   return false

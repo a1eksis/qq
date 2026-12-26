@@ -1,12 +1,12 @@
 //! Link a static archive before any libraries that supply its symbols.
-use super::{Manifest, edges::LivePaths, metadata, parse};
+use super::{Manifest, Origin, edges::LivePaths, metadata, parse};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 pub(in crate::cli) type LinkInput = (String, PathBuf, String, Option<String>);
 
-pub(in crate::cli) fn link_inputs(mf: &Manifest) -> Result<Vec<LinkInput>, String> {
-    if mf.deps.is_empty() { return Ok(Vec::new()); }
+pub(in crate::cli) fn link_inputs(mf: &Manifest, packages: &[String]) -> Result<Vec<LinkInput>, String> {
+    if mf.deps.is_empty() && packages.is_empty() { return Ok(Vec::new()); }
     let text = metadata(&mf.lock_root.join("qq.lock"))?.ok_or("missing_lock")?;
     let pins = parse(&text)?;
     let mut live = LivePaths::new(&mf.deps, &pins);
@@ -14,8 +14,16 @@ pub(in crate::cli) fn link_inputs(mf: &Manifest) -> Result<Vec<LinkInput>, Strin
     let mut active: Vec<_> = mf.deps.keys().collect();
     for name in &active { parents.insert(*name, 0usize); }
     let mut next = 0;
-    while next < active.len() {
-        let name = active[next];
+    let mut mounted = Some(packages);
+    loop {
+        let Some(name) = active.get(next).copied() else {
+            // Include lock-only imports after the declarations and their dependencies.
+            let Some(mounted) = mounted.take() else { break };
+            for name in mounted {
+                parents.entry(name).or_insert_with(|| { active.push(name); 0 });
+            }
+            continue;
+        };
         let pin = pins.get(name).ok_or_else(|| format!("not_locked:{name}"))?;
         for child in &pin.deps {
             *parents.entry(child).or_insert_with(|| {
@@ -33,7 +41,7 @@ pub(in crate::cli) fn link_inputs(mf: &Manifest) -> Result<Vec<LinkInput>, Strin
         let (dir, text) = origin.link_manifest()?;
         let deps = super::child_deps(&text)?;
         live.check(&mf.lock_root, &pins, pin, &deps)?;
-        let expected_sha = (!pin.source.starts_with("path:")).then(|| pin.sha.clone());
+        let expected_sha = (!matches!(origin, Origin::Local(_))).then(|| pin.sha.clone());
         dirs.push((name.clone(), dir, text, expected_sha));
         for child in &pin.deps {
             let n = parents.get_mut(child).unwrap();

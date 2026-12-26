@@ -9,7 +9,7 @@ use crate::types::Effects;
 mod scan;
 use crate::{lexer, parser};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const TRUST: u8 = 1;
@@ -319,6 +319,11 @@ pub(super) fn inspect(prog: &Program, sm: &SourceMap, manifest: Option<&Manifest
 }
 
 impl Owners {
+    pub fn package_names(&self) -> Vec<String> {
+        self.0.values().flatten().map(|r| r.name.as_str()).collect::<BTreeSet<_>>()
+            .into_iter().map(str::to_owned).collect()
+    }
+
     pub fn fingerprint(&self, h: &mut crate::sha256::Hasher) {
         h.update_u64(self.0.len() as u64);
         for (&module, rules) in &self.0 {

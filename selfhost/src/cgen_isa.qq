@@ -48,7 +48,9 @@ _emit_crc32(g *CGen) uses alloc mem:
  if u8: w(g, "static inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return __crc32b(c,b);}\n")
  if u32: w(g, "static inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){return __crc32w(c,v);}\n")
  if u64: w(g, "static inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){return __crc32d(c,v);}\n")
- w(g, "#else\nstatic const uint32_t _qq_ct["); wu(g, rows); w(g, "][256]={\n")
+ // C11 initializes each row with 256 numeric escapes. The table has no string terminators.
+ w(g, "#else\n#if defined(__clang__)\n#if __has_warning(\"-Wunterminated-string-initialization\")\n#define _QQ_CT_DIAG\n#endif\n#elif defined(__GNUC__) && __GNUC__ >= 15\n#define _QQ_CT_DIAG\n#endif\n#ifdef _QQ_CT_DIAG\n#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunterminated-string-initialization\"\n#endif\n")
+ w(g, "static const uint32_t _qq_ct["); wu(g, rows); w(g, "][256]={\n")
  t0 word[256]; prev word[256]
  for i..256:
   c = i
@@ -58,12 +60,13 @@ _emit_crc32(g *CGen) uses alloc mem:
   if k > 0:
    for i..256 { p = prev[i] as uint; prev[i] = ((p >> 8) ^ (t0[p & 0xff] as uint)) as word }
    w(g, ",\n")
-  wb(g, '{')
+  w(g, "U\"")
   for i..256:
-   if i > 0: w(g, if (i & 15) == 0: ",\n" else: ",")
-   wu(g, prev[i] as uint); wb(g, 'U')
-  wb(g, '}')
+   if i != 0 && (i & 31) == 0: w(g, "\"\nU\"")
+   w(g, "\\x"); g.out.push_hex(prev[i] as uint)
+  wb(g, '"')
  w(g, "\n};\n")
+ w(g, "#ifdef _QQ_CT_DIAG\n#pragma GCC diagnostic pop\n#undef _QQ_CT_DIAG\n#endif\n")
  if u8: w(g, "static inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return (c>>8)^_qq_ct[0][(uint8_t)(c^b)];}\n")
  if u32: w(g, "static inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){uint32_t x=c^v;return (_qq_ct[3][(uint8_t)x]^_qq_ct[2][(uint8_t)(x>>8)])^(_qq_ct[1][(uint8_t)(x>>16)]^_qq_ct[0][x>>24]);}\n")
  if u64: w(g, "static inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){v^=(uint64_t)c;return ((_qq_ct[7][(uint8_t)v]^_qq_ct[6][(uint8_t)(v>>8)])^(_qq_ct[5][(uint8_t)(v>>16)]^_qq_ct[4][(uint8_t)(v>>24)]))^((_qq_ct[3][(uint8_t)(v>>32)]^_qq_ct[2][(uint8_t)(v>>40)])^(_qq_ct[1][(uint8_t)(v>>48)]^_qq_ct[0][v>>56]));}\n")

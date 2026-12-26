@@ -343,7 +343,9 @@ fn emit_crc32_helper(s: &mut String, u: &Used) {
     if u8_ { s.push_str("static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return (uint64_t)__crc32b((uint32_t)c,(uint8_t)b);}\n"); }
     if u32_ { s.push_str("static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return (uint64_t)__crc32w((uint32_t)c,(uint32_t)v);}\n"); }
     if u64_ { s.push_str("static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return (uint64_t)__crc32d((uint32_t)c,v);}\n"); }
-    let _ = writeln!(s, "#else\nstatic const uint32_t _qq_ct[{rows}][256]={{");
+    // C11 initializes each row with 256 numeric escapes. The table has no string terminators.
+    s.push_str("#else\n#if defined(__clang__)\n#if __has_warning(\"-Wunterminated-string-initialization\")\n#define _QQ_CT_DIAG\n#endif\n#elif defined(__GNUC__) && __GNUC__ >= 15\n#define _QQ_CT_DIAG\n#endif\n#ifdef _QQ_CT_DIAG\n#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunterminated-string-initialization\"\n#endif\n");
+    let _ = writeln!(s, "static const uint32_t _qq_ct[{rows}][256]={{");
     let mut t0 = [0u32; 256];
     for (i, slot) in t0.iter_mut().enumerate() {
         let mut c = i as u32;
@@ -356,14 +358,15 @@ fn emit_crc32_helper(s: &mut String, u: &Used) {
             for slot in &mut prev { *slot = (*slot >> 8) ^ t0[(*slot & 0xff) as usize]; }
             s.push_str(",\n");
         }
-        s.push('{');
+        s.push_str("U\"");
         for (i, &val) in prev.iter().enumerate() {
-            if i > 0 { s.push_str(if (i & 15) == 0 { ",\n" } else { "," }); }
-            let _ = write!(s, "{val}U");
+            if i != 0 && i & 31 == 0 { s.push_str("\"\nU\""); }
+            let _ = write!(s, "\\x{val:x}");
         }
-        s.push('}');
+        s.push('"');
     }
     s.push_str("\n};\n");
+    s.push_str("#ifdef _QQ_CT_DIAG\n#pragma GCC diagnostic pop\n#undef _QQ_CT_DIAG\n#endif\n");
     if u8_ { s.push_str("static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){uint32_t x=(uint32_t)c;return (uint64_t)((x>>8)^_qq_ct[0][(uint8_t)(x^b)]);}\n"); }
     if u32_ { s.push_str("static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){uint32_t x=(uint32_t)c^(uint32_t)v;return (uint64_t)((_qq_ct[3][(uint8_t)x]^_qq_ct[2][(uint8_t)(x>>8)])^(_qq_ct[1][(uint8_t)(x>>16)]^_qq_ct[0][x>>24]));}\n"); }
     if u64_ { s.push_str("static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){v^=(uint64_t)(uint32_t)c;return (uint64_t)(((_qq_ct[7][(uint8_t)v]^_qq_ct[6][(uint8_t)(v>>8)])^(_qq_ct[5][(uint8_t)(v>>16)]^_qq_ct[4][(uint8_t)(v>>24)]))^((_qq_ct[3][(uint8_t)(v>>32)]^_qq_ct[2][(uint8_t)(v>>40)])^(_qq_ct[1][(uint8_t)(v>>48)]^_qq_ct[0][v>>56])));}\n"); }

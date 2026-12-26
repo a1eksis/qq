@@ -105,6 +105,23 @@ def interpolation(qq, qqc, cwd, source, run, settings):
         client.send("exit", None)
 
 
+def unexpected_character(qq, qqc, source, run):
+    for ch, shown in (("$", "$"), ("×", "×"), ("🌟", "🌟"), ("\\", "\\"), ("\u200e", r"\u{200e}")):
+        source.write_bytes(f"main() uint:\r\n 1 {ch}\r\n".encode())
+        raw = f"unexpected character '{ch}'"
+        rendered = f"unexpected character '{shown}'"
+        compact = f"{source.name}:2:4 E006 {rendered}\n".encode()
+        header = re.escape(f"{source.name}:2:4: error[E006]: {rendered}".encode())
+        for exe in (qqc, qq):
+            data = json.loads(run(exe, "check", "--json", source.name, status=1))
+            diagnostic, = data["errors"]
+            assert not data["ok"] and (
+                diagnostic["file"], diagnostic["line"], diagnostic["col"], diagnostic["code"], diagnostic["msg"]
+            ) == (source.name, 2, 4, "E006", raw), data
+            assert run(exe, "check", "--compact", source.name, status=1) == compact
+            run(exe, "check", source.name, status=1, message=rb"(?m)^" + header + rb"$")
+
+
 def verify(qq, qqc, cwd):
     source = cwd / "input.qq"
     settings = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_NO_CACHE="1")
@@ -125,6 +142,7 @@ def verify(qq, qqc, cwd):
             run(exe, "check", source.name, status=int(bool(message)), message=message)
 
     interpolation(qq, qqc, cwd, source, run, settings)
+    unexpected_character(qq, qqc, source, run)
 
     # The escaped string contains comment and brace tokens. Only the actual
     # trailing comments disappear in dense mode. All modes preserve the docs.

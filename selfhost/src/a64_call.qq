@@ -1,6 +1,6 @@
 /// AArch64 call (direct, method, indirect, extern, tagged enum) and builtin emission.
 
-import a64_gen.*; import a64_opt15; import a64_opt16; import a64_rt.*; import tys.*
+import a64_ext_call; import a64_gen.*; import a64_opt15; import a64_opt16; import a64_rt.*; import tys.*
 emit_fstr(g *AGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
  stk = ei.r3 == fstr.FSTR_STACK; guard = ei.r2 != ast.NO
  d = if stk: alloc_tmp(g, 288) elif dst != 0 && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
@@ -321,13 +321,11 @@ _emit_ind_call(g *AGen, ex ast.Expr, ei ExprInfo, cty_id, dst uint, raw_opt bool
  _dispatch_slots(g, sb, g.scr.len - sb, true, last_p0, fns, 0, 0)
  g.scr.len = sb; if reg_opt && !raw_opt { _spill_reg_opt(g, rt, dst) }
 _emit_ext_call(g *AGen, ex ast.Expr, ei ExprInfo, xid uint):
- xe = g.sm.externs[xid]; sb = g.scr.len; for _..xe.par_n: g.scr.push(0)
- for ai..ex.ival { pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); pt = g.sm.tids[xe.par_s + pi]; a64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, 0); slot = alloc_tmp(g, 8); st64_fp(g, 0, slot); g.scr[sb + pi] = slot }
- nf = 0
- for pi..xe.par_n:
-  pt = g.sm.tids[xe.par_s + pi]; slot = g.scr[sb + pi]
-  if nf < 8 && g.sm.is_float(pt) { ld64_fp(g, 16, slot); g.a.fmov_to(g.sm.tys[pt].a == 64, nf, 16); nf++ } else { g.scr[sb + pi - nf] = slot }
- g.scr.len -= nf; _dispatch_slots(g, sb, g.scr.len - sb, false, ast.NO, 0, a64_asm.FX_EXT, xid); g.scr.len = sb
+ xe = g.sm.externs[xid]; sb = a64_ext_call.stage_args(g, ex, ei, xe)
+ if !a64_ext_call.try_emit_spill(g, xe, sb, xid):
+  a64_ext_call.load_fp_slots(g, xe, sb)
+  _dispatch_slots(g, sb, g.scr.len - sb, false, ast.NO, 0, a64_asm.FX_EXT, xid)
+ g.scr.len = sb
  if g.sm.is_float(xe.ret): g.a.fmov_from(g.sm.tys[xe.ret].a == 64, 0, 0)
  elif xe.ret != T_VOID: norm_reg(g, 0, xe.ret)
 _emit_enum_call(g *AGen, ex ast.Expr, ei ExprInfo, eid, vi, dst uint):

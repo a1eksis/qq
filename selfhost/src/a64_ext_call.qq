@@ -1,0 +1,54 @@
+/// Stage extern call arguments and lay out scalar Darwin stack arguments.
+
+import a64_asm.*; import a64_gen.*; import tys.*
+
+pkg stage_args(g *AGen, ex ast.Expr, ei ExprInfo, xe ExtInfo) uint:
+ base = g.scr.len
+ for _..xe.par_n: g.scr.push(0)
+ // Evaluate in source order and save in declaration order.
+ for ai..ex.ival:
+  pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
+  pt = g.sm.tids[xe.par_s + pi]; av = g.sm.ctx.cargs[ex.d + ai].val
+  a64_expr.emit_coerce(g, av, pt, 0)
+  slot = alloc_tmp(g, 8); st64_fp(g, 0, slot); g.scr[base + pi] = slot
+ base
+
+pkg load_fp_slots(g *AGen, xe ExtInfo, base uint):
+ nf = 0
+ for pi..xe.par_n:
+  pt = g.sm.tids[xe.par_s + pi]; slot = g.scr[base + pi]
+  if nf < 8 && g.sm.is_float(pt) { ld64_fp(g, X16, slot); g.a.fmov_to(g.sm.tys[pt].a == 64, nf, X16); nf++ }
+  else: g.scr[base + pi - nf] = slot
+ g.scr.len -= nf
+
+struct Layout: gp, fp, stack uint
+
+Layout.place(fp bool, size uint) (uint, bool):
+ if fp && self.fp < 8 { r = self.fp; self.fp++; return (r, false) }
+ if !fp && gp < 8 { r = gp; gp++; return (r, false) }
+ // Darwin packs overflow arguments at their natural size and alignment.
+ off = pool.align_u(stack, size); stack = off + size
+ (off, true)
+
+pkg try_emit_spill(g *AGen, xe ExtInfo, base, xid uint) bool:
+ if g.is_linux || g.is_raw || xe.par_n <= 8 || !is_scalar(g.sm, xe.ret): return false
+ layout = Layout{}
+ for pi..xe.par_n:
+  pt = g.sm.tids[xe.par_s + pi]; sz = ty_size_c(g, pt)
+  if !is_scalar(g.sm, pt) || !(sz in 1,2,4,8): return false
+  _ = layout.place(g.sm.is_float(pt), sz)
+ if layout.stack == 0: return false
+ bytes = pool.align_u(layout.stack, 16); reserve_stack(&g.a, bytes, false)
+ layout = Layout{}
+ for pi..xe.par_n:
+  pt = g.sm.tids[xe.par_s + pi]; sz = ty_size_c(g, pt); fp = g.sm.is_float(pt)
+  loc, spilled = layout.place(fp, sz); slot = g.scr[base + pi]
+  if spilled:
+   rt = 17; ld64_fp(g, rt, slot)
+   if loc <= sz * 4095: g.a.str_uoff(rt, SP, sz, loc)
+   else { g.a.add_sub_const(X16, SP, loc, X16, false); g.a.str_uoff(rt, X16, sz, 0) }
+  elif fp { ld64_fp(g, X16, slot); g.a.fmov_to(sz == 8, loc, X16) }
+  else: ld64_fp(g, loc, slot)
+ i = g.a.reserve(); g.a.add_fix(FX_EXT, i, xid, 0, false)
+ g.a.add_sub_const(SP, SP, bytes, X16, false)
+ true

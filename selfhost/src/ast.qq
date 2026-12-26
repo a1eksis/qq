@@ -350,6 +350,7 @@ struct Ctx:
  lam_params Vec<LamParam>
  diags,warnings Vec<Diag>
  fix_index map.U64Map
+ terminal_columns diag_columns.Cache
  saved_exprs Vec<SavedExpr>
  saved_stmts Vec<SavedStmt>
  parsed_exprs,parsed_stmts,errs uint
@@ -394,7 +395,7 @@ Ctx.swap_rewrites(source bool):
 ctx_new() Ctx uses alloc:
  Ctx{
   sp=pool.pool_new() edited=pool.pool_new()
-  fix_index=map.u64_new()
+  fix_index=map.u64_new() terminal_columns=diag_columns.Cache{by_file=map.u64_new_fast()}
   files=vec.with_cap<File>(4)
   mods=vec.with_cap<Mod>(4)
   decls=vec.with_cap<Decl>(16)
@@ -427,35 +428,13 @@ Ctx.catch_matches(ca CatchArm, code uint) bool:
  ca.tag_n == 0
 
 Ctx.close() uses alloc:
+ terminal_columns.close()
  grants.close(); editor_roots.close(); error_alias_sites.close(); files.close(); mods.close(); imports.close(); imp_items.close(); decls.close()
  fndecls.close(); fields.close(); params.close(); variants.close()
  imethods.close(); ext_clauses.close(); strs.close(); ids.close()
  tys.close(); exprs.close(); stmts.close(); ifs.close(); elifs.close()
  pats.close(); arms.close(); carms.close(); err_tys.close(); cargs.close(); lfields.close(); lam_params.close(); diags.close(); warnings.close(); fix_index.close()
  saved_exprs.close(); saved_stmts.close(); sp.close(); edited.close()
-
-print_diag(ctx const *Ctx, d Diag) uses alloc mem io:
- use sb = str.buf_with_cap(d.msg.len + 64)
- pool.push_term_esc(&sb, if d.file < ctx.files.len: ctx.files[d.file].path else: "<input>")
- sb.push_byte(':'); sb.push_u64(d.line); sb.push_byte(':'); sb.push_u64(d.col)
- if d.code.len > 0 { sb.push(": error["); sb.push(d.code); sb.push("]: ") }
- else: sb.push(": error: ")
- pool.push_term_esc(&sb, d.msg); io.eprintln(sb.as_str())
- for i,m in [d.mutation,d.binding]:
-  if m.line==0 || m.file>=ctx.files.len: continue
-  sb.clear(); pool.push_term_esc(&sb, ctx.files[m.file].path)
-  sb.push_byte(':'); sb.push_u64(m.line); sb.push_byte(':'); sb.push_u64(m.col)
-  if d.code=="E105":
-   sb.push(": note: protected length access requires mem here")
-   if d.origin_cn>1 { sb.push(" (via "); for j..d.origin_cn { if j>0: sb.push(" -> "); pool.push_term_esc(&sb, ctx.strs[d.origin_cs+j]) }; sb.push_byte(')') }
-  else: sb.push(if i==0: ": note: borrow invalidated here" else: ": note: view declared here")
-  io.eprintln(sb.as_str())
- if d.mutation.line==0 && d.origin.line!=0 && d.origin.file<ctx.files.len:
-  sb.clear(); pool.push_term_esc(&sb, ctx.files[d.origin.file].path)
-  sb.push_byte(':'); sb.push_u64(d.origin.line); sb.push_byte(':'); sb.push_u64(d.origin.col)
-  sb.push(": note: "); pool.push_term_esc(&sb, d.origin_reason)
-  if d.origin_cn>1 { sb.push(" (via "); for j..d.origin_cn { if j>0: sb.push(" -> "); pool.push_term_esc(&sb, ctx.strs[d.origin_cs+j]) }; sb.push_byte(')') }
-  io.eprintln(sb.as_str())
 
 // A missing prelude can precede thousands of errors in the SDK itself.
 _fallback_error(ctx const *Ctx,d Diag) bool:
@@ -484,7 +463,7 @@ err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint,
   d.msg=pool.join2(&ctx.sp,msg," (SDK fallback in use. Set QQ_STD to the std directory of a trusted matching qq SDK.)")
   ctx.sdk_hint=true
  ctx.diags.push(d)
- if !ctx.quiet: print_diag(ctx, d)
+ if !ctx.quiet: diag_columns.print_error(ctx,ctx.diags.len-1)
 
 err_code(ctx *Ctx, code str, fi, ln, col uint, msg str) uses alloc mem io:
  err_fix_at(ctx, code, fi, ln, col, msg, FX_NONE, 0, "")

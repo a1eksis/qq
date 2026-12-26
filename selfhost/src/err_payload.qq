@@ -1,4 +1,4 @@
-/// Typed members have a sparse entry keyed by their slot in Sema.strs.
+/// Resolved members keep their origin keyed by their slot in Sema.strs.
 import ast.*
 import tys.*
 import chk: FnCtx
@@ -16,6 +16,9 @@ _lookup(sm const *Sema,slot uint) ?ErrMember:
 
 pkg ty(sm const *Sema,slot uint) uint:
  if item=_lookup(sm,slot): item.ty else: NO
+
+pkg origin(sm const *Sema,slot uint, fallback SourceLoc) SourceLoc:
+ if item=_lookup(sm,slot): item.origin else: fallback
 
 _slot(sm const *Sema,start,count uint,tag str) uint:
  for i..count: if sm.strs[start+i]==tag: return start+i
@@ -58,14 +61,28 @@ _merge(sm *Sema,items *Vec<Raised>,tag str,t uint,at SourceLoc):
 _attach(sm *Sema,s,n uint,items const *Vec<Raised>):
  for i..n:
   idx=_find(items,sm.strs[s+i])
-  if idx!=NO&&items[idx].ty!=NO: sm.err_schema.push(ErrMember{s+i items[idx].ty items[idx].origin})
+  if idx!=NO: sm.err_schema.push(ErrMember{s+i items[idx].ty items[idx].origin})
+
+pkg validate_aliases(sm *Sema,mi,ea,en,es,sn uint,at SourceLoc) uses alloc mem io:
+ use seen=Vec<str>{}
+ for i..en:
+  tag=sm.ctx.strs[ea+i]
+  if err_syntax.ty(sm.ctx,ea+i)==NO:
+   found=false
+   for j..seen.len: if seen[j]==tag { found=true; break }
+   if !found { seen.push(tag); _=imports.lookup_err_alias(sm,mi,tag,at.file,at.line,at.col,true) }
+ for i..sn:
+  tag=sm.ctx.strs[es+i]; found=false
+  for j..seen.len: if seen[j]==tag { found=true; break }
+  if !found { seen.push(tag); _=imports.lookup_err_alias(sm,mi,tag,at.file,at.line,at.col,true) }
 
 // The ordinary alias resolver determines membership, including subtraction.
 // Resolve types in their declaring module before combining the remaining tags.
-pkg resolve(sm *Sema,mi,ea,en,es,sn uint,at SourceLoc,fdid uint=NO,ss uint=0,ns uint=0) (uint,uint) uses alloc mem io:
+pkg resolve(sm *Sema,mi,ea,en,es,sn uint,at SourceLoc,fdid uint=NO,ss uint=0,ns uint=0,validate_alias bool=true) (uint,uint) uses alloc mem io:
+ if validate_alias: validate_aliases(sm,mi,ea,en,es,sn,at)
  tags=mono.resolve_err_set(sm,mi,ea,en,es,sn,fdid)
  count=tags.len
- if sm.ctx.err_tys.len==0 { start=sm.push_strs(tags); return (start,count) }
+ if sm.ctx.err_tys.len==0&&!sm.ctx.has_fail_payload { start=sm.push_strs(tags); return (start,count) }
  use items=Vec<Raised>{}
  for i..en:
   tag=sm.ctx.strs[ea+i]
@@ -77,13 +94,14 @@ pkg resolve(sm *Sema,mi,ea,en,es,sn uint,at SourceLoc,fdid uint=NO,ss uint=0,ns 
     t=T_ERR
    _merge(sm,&items,tag,t,loc)
   else:
-   aid=imports.lookup_err_alias(sm,mi,tag)
+   aid=imports.lookup_err_alias(sm,mi,tag,at.file,at.line,at.col,false)
    if aid==NO { _merge(sm,&items,tag,NO,at); continue }
+   if aid==imports.ERR_ALIAS_INVALID: continue
    a=sm.ealiases[aid]
    for j..a.n:
     t=sm.strs[a.s+j]
     if item=_lookup(sm,a.s+j): _merge(sm,&items,t,item.ty,item.origin)
-    else: _merge(sm,&items,t,NO,at)
+    else: _merge(sm,&items,t,NO,origin(sm,a.s+j,at))
  start=sm.push_strs(tags)
  _attach(sm,start,count,&items)
  (start,count)
@@ -192,7 +210,8 @@ pkg catch_type(fc *FnCtx,ii ExprInfo,rem const *Vec<str>,a CatchArm,e Expr) uint
 
 // An uninstantiated generic can contain a payload without a checked error set.
 pkg has_payloads(sm const *Sema) bool:
- sm.err_schema.len>0 || sm.ctx.err_tys.len>0 || sm.ctx.has_fail_payload
+ for item in sm.err_schema: if item.ty!=NO: return true
+ sm.ctx.err_tys.len>0 || sm.ctx.has_fail_payload
 
 pkg residual(fc *FnCtx,id uint,e Expr,ii ExprInfo,rem Vec<str>,unhandled bool) uses alloc mem io:
  defer rem.close()

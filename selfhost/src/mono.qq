@@ -301,7 +301,8 @@ resolve_err_set(sm *Sema, mi, ea_s, ea_n, es_s, es_n uint, fdid uint=NO) Vec<str
  out = vec.new<str>()
  for i..ea_n:
   tg = sm.ctx.strs[ea_s + i]
-  aid = if err_syntax.ty(sm.ctx,ea_s+i)!=NO: NO else: imports.lookup_err_alias(sm, mi, tg)
+  aid = if err_syntax.ty(sm.ctx,ea_s+i)!=NO: NO else: imports.lookup_err_alias(sm, mi, tg, 0, 0, 0, false)
+  if aid == imports.ERR_ALIAS_INVALID: continue
   if aid != NO:
    al = sm.ealiases[aid]
    for j..al.n: out.push(sm.strs[al.s + j])
@@ -316,7 +317,8 @@ resolve_err_set(sm *Sema, mi, ea_s, ea_n, es_s, es_n uint, fdid uint=NO) Vec<str
   use rem = vec.new<str>()
   for i..es_n:
    tg = sm.ctx.strs[es_s + i]
-   aid = imports.lookup_err_alias(sm, mi, tg)
+   aid = imports.lookup_err_alias(sm, mi, tg, 0, 0, 0, false)
+   if aid == imports.ERR_ALIAS_INVALID: continue
    if aid != NO:
     al = sm.ealiases[aid]
     for j..al.n: rem.push(sm.strs[al.s + j])
@@ -360,7 +362,7 @@ _parameter(sm *Sema, fd FnDecl, index uint, name str) word uses alloc:
   shared=true
  closure.parameter(sm,shared,_mentions(sm.ctx,fd.ret,name))
 
-build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_mono bool) uint uses alloc mem io:
+build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_mono bool,validate_alias bool=true) uint uses alloc mem io:
  fd = sm.ctx.fndecls[fdid]
  // Resolving OwnedFn can append the parameters of its dispatch method.
  ps = sm.fparams.len
@@ -383,7 +385,7 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
  ees = 0
  een = 0
  if fd.has_err:
-  ees,een=err_payload.resolve(sm,mi,fd.ea_s,fd.ea_n,fd.es_s,fd.es_n,SourceLoc{fd.file fd.line fd.col},fdid,ss,sn)
+  ees,een=err_payload.resolve(sm,mi,fd.ea_s,fd.ea_n,fd.es_s,fd.es_n,SourceLoc{fd.file fd.line fd.col},fdid,ss,sn,validate_alias)
  deff = parse_effs(sm, fd.eff_s, fd.eff_n, fd.file, fd.line, fd.col, true)
  rqs = fd.req_s; rqn = fd.req_n
  ens_ = fd.ens_s; enn = fd.ens_n
@@ -426,8 +428,8 @@ inst_fn(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi, ln, col uint, rep boo
   emit_mono_limit(sm, fi, ln, col, rep, "generic specialization name fingerprint collision")
   return NO
  ss = push_subst(sm, fd.tp_s, args[..])
- sm.mono_depth++
- fid = build_fn(sm, tmi, NO, mnm, dl.a, ss, fd.tp_n, true)
+ validate_alias=sm.gfns[tidx].claim_alias(); sm.mono_depth++
+ fid = build_fn(sm, tmi, NO, mnm, dl.a, ss, fd.tp_n, true,validate_alias)
  sm.fn_mdepth.set(fid, sm.mono_depth)
  sm.set_inst(fid, fi, ln, col)
  sm.mono_depth--
@@ -487,8 +489,8 @@ lookup_method(sm *Sema, sid uint, mname str, extra_in Vec<uint>, fi, ln, col uin
   sm.substs.push(Subst{name=sm.ctx.strs[ts+i] ty})
  _=push_subst(sm, fd.tp_s, extra[..])
  sn = sm.substs.len - ss
- sm.mono_depth++
- fid = build_fn(sm, tmi, sid, mnm, dl.a, ss, sn, true)
+ validate_alias=sm.gmethods[tidx].claim_alias(); sm.mono_depth++
+ fid = build_fn(sm, tmi, sid, mnm, dl.a, ss, sn, true,validate_alias)
  sm.fn_mdepth.set(fid, sm.mono_depth)
  sm.set_inst(fid, fi, ln, col)
  sm.mono_depth--

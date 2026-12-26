@@ -104,6 +104,16 @@ impl Checker<'_> {
     #[inline] pub(super) fn has_generic_enum(&self, mi: usize, name: &str) -> bool { self.generic_enums[mi].contains_key(name) }
     #[inline] pub(super) fn has_err_alias(&self, mi: usize, name: &str) -> bool { self.known_aliases.contains(&(mi, name.to_string())) }
 
+    fn err_alias_target<'a>(&self, mi: usize, name: &'a str) -> Option<(usize, &'a str)> {
+        if let Some((qual, member)) = name.split_once('.') {
+            if member.is_empty() || member.contains('.') { return None; }
+            let tmi = self.lookup_module(mi, qual)?;
+            return (self.has_err_alias(tmi, member) && !self.hidden(mi, tmi, member)).then_some((tmi, member));
+        }
+        if self.has_err_alias(mi, name) { return Some((mi, name)); }
+        self.find_imported_mod_ro(mi, name, Self::has_err_alias).ok().flatten().map(|tmi| (tmi, name))
+    }
+
     #[inline]
     pub(super) fn has_non_fn_value(&self, mi: usize, name: &str) -> bool {
         self.global_map[mi].contains_key(name) || self.consts[mi].contains_key(name) || self.const_array_map[mi].contains_key(name)
@@ -215,6 +225,22 @@ impl Checker<'_> {
     }
 
     pub(super) fn lookup_err_alias_any(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Option<Option<ErrSet>> {
+        if let Some((qual, member)) = name.split_once('.') {
+            if member.is_empty() || member.contains('.') { return None; }
+            let Some(tmi) = self.lookup_module(mi, qual) else {
+                if report { self.diags.error("E108", span, format!("unknown module '{qual}' in error set")); }
+                return Some(None);
+            };
+            if !self.has_err_alias(tmi, member) {
+                if report { self.diags.error("E108", span, format!("module '{}' has no error alias '{member}'", self.modules[tmi].name)); }
+                return Some(None);
+            }
+            if self.hidden(mi, tmi, member) {
+                if report { self.privacy_error(tmi, member, span); }
+                return Some(None);
+            }
+            return Some(self.err_aliases.get(&(tmi, member.to_string())).cloned());
+        }
         let key = (mi, name.to_string());
         if let Some(a) = self.err_aliases.get(&key) { return Some(Some(a.clone())); }
         if self.known_aliases.contains(&key) { return Some(None); }
@@ -297,10 +323,8 @@ impl Checker<'_> {
                 *ti += 1;
                 if expr.payloads.iter().any(|x| x.0 == cur) { continue; }
                 let term = if cur < expr.add.len() { &expr.add[cur] } else { &expr.sub[cur - expr.add.len()] };
-                let target = id_of.get(&(mi, term.clone())).copied().or_else(|| {
-                    self.find_imported_mod_ro(mi, term, Self::has_err_alias).ok().flatten()
-                        .and_then(|tmi| id_of.get(&(tmi, term.clone())).copied())
-                });
+                let target = self.err_alias_target(mi, term)
+                    .and_then(|(tmi, alias)| id_of.get(&(tmi, alias.to_string())).copied());
                 let Some(v) = target else { continue };
                 match color[v] {
                     0 => { color[v] = 1; in_pos[v] = stack.len(); stack.push((v, 0)); }
@@ -309,7 +333,15 @@ impl Checker<'_> {
                 }
             }
         }
-        for (i, (mi, name, _, span)) in nodes.iter().enumerate() {
+        for (i, (mi, name, expr, span)) in nodes.iter().enumerate() {
+            let mut seen: FxSet<&str> = FxSet::default();
+            for (i, term) in expr.add.iter().enumerate() {
+                if expr.payloads.iter().any(|x| x.0 == i) { continue; }
+                if seen.insert(term) { let _ = self.lookup_err_alias_any(*mi, term, *span, true); }
+            }
+            for term in &expr.sub {
+                if seen.insert(term) { let _ = self.lookup_err_alias_any(*mi, term, *span, true); }
+            }
             if cyclic[i] {
                 self.diags.error("E117", *span, format!("cyclic error alias '{name}'"));
                 self.err_aliases.insert((*mi, name.clone()), ErrSet::new());

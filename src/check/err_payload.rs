@@ -18,6 +18,7 @@ impl Checker<'_> {
 
     pub(super) fn resolve_err_set(&mut self, arena: &Arena, mi: usize, expr: &ErrSetExpr, span: Span, subst: Option<&FxMap<String, TyId>>, register: bool) -> ErrSet {
         let mut set = ErrSet::new();
+        let mut reported_aliases: FxSet<&str> = FxSet::default();
         let mut payloads = expr.payloads.iter().peekable();
         for (i, tag) in expr.add.iter().enumerate() {
             if let Some((_, te, at)) = payloads.next_if(|(idx, _, _)| *idx == i) {
@@ -27,7 +28,8 @@ impl Checker<'_> {
                 self.insert_member(&mut set, tag, Some(ty), *at, true);
                 continue;
             }
-            match self.lookup_err_alias_any(mi, tag, span, register) {
+            let report_alias = register && reported_aliases.insert(tag.as_str());
+            match self.lookup_err_alias_any(mi, tag, span, report_alias) {
                 Some(Some(alias)) => {
                     for t in &alias {
                         let (ty, origin) = alias.member(t).unwrap();
@@ -42,7 +44,8 @@ impl Checker<'_> {
             }
         }
         for t in &expr.sub {
-            match self.lookup_err_alias_any(mi, t, span, register) {
+            let report_alias = register && reported_aliases.insert(t.as_str());
+            match self.lookup_err_alias_any(mi, t, span, report_alias) {
                 Some(Some(alias)) => for tag in &alias { set.remove(tag); },
                 Some(None) => {}
                 None => set.remove(t),

@@ -1,6 +1,6 @@
 /// Statement, block, control-flow, and match-pattern parsing.
 
-import ast.*; import phead.*; import prs.*; import tok.*
+import ast.*; import pcond.*; import phead.*; import prs.*; import tok.*
 
 const _AOP byte[17] = [AO_QQ,0,0,0,AO_ADD,AO_SUB,AO_MUL,AO_DIV,AO_REM,AO_AND,AO_OR,AO_XOR,AO_SHL,AO_SHR,AO_SET,AO_MAX,AO_MIN]
 
@@ -322,29 +322,10 @@ _try_typed_decl(p *Parser, ln, col uint, scoped bool) uint:
  p.restore(mk)
  NO
 
-at_cond_as_bind(p *Parser) bool:
- if !p.at(TK_AS): return false
- t1 = p.peek(1)
- if t1.kind != TK_IDENT: return false
- if pool.is_scalar_name(t1.text) || pool.is_upper(t1.text): return false
- t2 = p.peek(2)
- t2.kind == TK_COLON || t2.kind == TK_LBRACE || (t2.kind == TK_IDENT && t2.text == "inv")
-
-struct CondBind: bind str, has bool, cond uint
-
-_parse_cond(p *Parser) CondBind:
- if !p.pending_eq && p.pos + 1 < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT:
-  k1 = p.toks.ptr[p.pos + 1].kind
-  if k1 == TK_EQ || k1 == TK_COLONEQ { nm = p.bump_str(); p.pos++; return CondBind{bind=nm has=true cond=pexpr.parse_expr(p)} }
- pa = p.stop_as; p.stop_as = true; e = pexpr.parse_expr(p); p.stop_as = pa
- if !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_AS && at_cond_as_bind(p):
-  p.pos++; return CondBind{bind=p.expect_id("binding name") has=true cond=e}
- CondBind{bind="" cond=e}
-
 parse_if_data(p *Parser, val_block bool = false) uint uses alloc mem io:
  nested = p.in_inline_if; p.pos++
  // The condition ends at its block, even inside a call argument.
- sub=p.enter_sub(false); cb=_parse_cond(p); p.leave_sub(sub)
+ sub=p.enter_sub(false); cb=pcond.parse_cond(p); p.leave_sub(sub)
  if !val_block: phead.control_block_colon(p,unpaired=true)
  th = parse_block_in(p, val_block, true)
  em = p.sc.elifs.len
@@ -359,7 +340,7 @@ parse_if_data(p *Parser, val_block bool = false) uint uses alloc mem io:
   kj = p.toks.ptr[j].kind
   if kj == TK_ELIF:
    p.pos = j + 1
-   sub=p.enter_sub(false); ec=_parse_cond(p); p.leave_sub(sub)
+   sub=p.enter_sub(false); ec=pcond.parse_cond(p); p.leave_sub(sub)
    if !val_block: phead.control_block_colon(p)
    bd = parse_block_in(p, val_block, true)
    p.sc.elifs.push(Elif{bind=ec.bind has_bind=ec.has cond=ec.cond b_s=bd.s b_n=bd.n})
@@ -375,7 +356,7 @@ parse_if_data(p *Parser, val_block bool = false) uint uses alloc mem io:
  id
 
 _parse_while(p *Parser, ln, col uint) uint:
- p.pos++; cb = _parse_cond(p); bd = _parse_loop_body(p)
+ p.pos++; cb = pcond.parse_cond(p); bd = _parse_loop_body(p)
  add_s(p.ctx, Stmt{kind=SK_WHILE file=p.file line=ln =col s=cb.bind flag=cb.has a=cb.cond b=bd.s c=bd.n e=bd.inv_s f=bd.inv_n})
 
 _for_filter(p *Parser) uint: if p.eat(TK_IF): pexpr.parse_expr(p) else: NO

@@ -219,35 +219,6 @@ impl Parser<'_> {
         }
     }
 
-    /// True on `as <ident>` immediately before `:`, `{`, or `inv` where `<ident>` is a binding variable.
-    pub(super) fn at_cond_as_bind(&self) -> bool {
-        self.at(&TokKind::As)
-            && matches!(
-                &self.peek(1).kind,
-                TokKind::Ident(s) if !is_scalar_type_name(s) && !is_upper_ident(s)
-            )
-            && (matches!(self.peek(2).kind, TokKind::Colon | TokKind::LBrace)
-                || matches!(&self.peek(2).kind, TokKind::Ident(s) if s == "inv"))
-    }
-
-    fn parse_cond_maybe_bind(&mut self) -> (Option<String>, ExprId) {
-        if let TokKind::Ident(n) = &self.cur().kind
-            && matches!(self.peek(1).kind, TokKind::Eq | TokKind::ColonEq)
-        {
-            let name = n.clone();
-            self.bump();
-            self.bump();
-            return (Some(name), self.parse_expr());
-        }
-        let in_call = self.in_call_arg;
-        let e = self.with_flags(in_call, true, Self::parse_expr);
-        if self.at_cond_as_bind() {
-            self.bump();
-            return (Some(self.expect_ident("binding name").0), e);
-        }
-        (None, e)
-    }
-
     pub(super) fn parse_if_parts(&mut self, val_block: bool) -> IfParts {
         let body = |p: &mut Self, branch| {
             if !val_block && (branch == TokKind::If && p.unpaired_block() || p.at_brace_block(false)) {

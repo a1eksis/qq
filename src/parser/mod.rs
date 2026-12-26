@@ -1,5 +1,5 @@
 mod assignment;
-mod catch;
+mod catch; mod cond;
 mod decl;
 mod expr;
 mod fstr;

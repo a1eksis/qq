@@ -53,6 +53,7 @@ INVALID = [
     ("E116", 2, "f() uint!x(uint)|y(byte): fail x(1)\ng() uint: f() !x(n)|y(n): n"),
     ("E116", 2, "struct Row: text str\nread(s str) uint!bad(Row): fail bad(Row{s})"),
     ("E116", 1, "!read(s str) uint: fail bad(s)"),
+    ("E116", 2, "type A=bad\ntype B=bad(uint)\ntype C=A|B"),
     ("E116", 5, "import std/vec\n!read(s str) uint uses alloc:\n v=vec.new<str>()\n v.push(s)\n fail bad(v)"),
     ("E105", 5, "mut log=0\nstruct M: id uint\nM.close() uses state: log+=id\n_give() void!bad(M): fail bad(M{1})\nread(): _=_give()"),
     ("E130", 7, "import std/vec\nf() uint!bad(uint) uses alloc:\n v=vec.new<uint>()\n v.push(42)\n s=v.as_slice()\n v.close()\n fail bad(s[0])"),

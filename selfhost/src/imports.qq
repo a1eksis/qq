@@ -2,6 +2,7 @@
 
 import ast.*; import pool.*; import tys.*
 IMP_AMBIG = 0xfffffffe
+ERR_ALIAS_INVALID = 0xfffffffd
 
 PK_ANY = 1
 PK_VALUE = 2
@@ -221,12 +222,30 @@ pkg imported(sm const *Sema, mi uint, nm, k0 str, pk uint) uint:
  if h1 != NO || itmi == NO: return NO
  itmi
 
-lookup_err_alias(sm *Sema, mi uint, nm str) uint uses alloc mem:
- if sm.ealias_map.len == 0: return NO
+lookup_err_alias(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint uses alloc mem io:
  kbuf byte[128]
+ if pair=str.split_once(nm,"."):
+  if pair.0.len == 0 || pair.1.len == 0 || str.contains(pair.1,"."): return NO
+  tmi=sm.lookup_mod(mi,pair.0)
+  if tmi==NO:
+   if rep: err_code(sm.ctx,"E108",fi,ln,col,join3(&sm.ctx.sp,"unknown module '",pair.0,"' in error set"))
+   return ERR_ALIAS_INVALID
+  k1=key_mi_buf(kbuf,tmi,pair.1,&sm.ctx.sp)
+  aid=sm.ealias_map.get(k1) ?? NO
+  if aid==NO:
+   if rep:
+    msg=join3(&sm.ctx.sp,"module '",sm.ctx.mods[tmi].name,"' has no error alias '")
+    err_code(sm.ctx,"E108",fi,ln,col,join3(&sm.ctx.sp,msg,pair.1,"'"))
+   return ERR_ALIAS_INVALID
+  if hidden(sm.ctx,mi,tmi,pair.1):
+   if rep: err_code(sm.ctx,"E113",fi,ln,col,privacy_message(sm.ctx,tmi,pair.1))
+   return ERR_ALIAS_INVALID
+  return aid
+ if sm.ealias_map.len == 0: return NO
  k0 = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
  if aid = sm.ealias_map.get(k0): return aid
- itmi=imported(sm,mi,nm,k0,PK_ERRALIAS)
+ itmi=resolve_imported(sm,mi,nm,PK_ERRALIAS,fi,ln,col,rep)
+ if itmi==IMP_AMBIG: return ERR_ALIAS_INVALID
  if itmi==NO: return NO
  k1 = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
  sm.ealias_map.get(k1) ?? NO

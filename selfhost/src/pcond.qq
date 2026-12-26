@@ -1,0 +1,37 @@
+/// Condition parsing and single-name binding diagnostics.
+
+import ast.*; import pexpr.*; import prs.*; import tok.*
+
+struct CondBind: bind str, has bool, cond uint
+
+at_cond_as_bind(p *Parser) bool:
+ if !p.at(TK_AS): return false
+ t1 = p.peek(1)
+ if t1.kind != TK_IDENT: return false
+ if pool.is_scalar_name(t1.text) || pool.is_upper(t1.text): return false
+ t2 = p.peek(2)
+ t2.kind == TK_COLON || t2.kind == TK_LBRACE || (t2.kind == TK_IDENT && t2.text == "inv")
+
+parse_cond(p *Parser) CondBind uses alloc mem io:
+ if !p.pending_eq && p.pos + 2 < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT && p.toks.ptr[p.pos + 1].kind == TK_COMMA:
+  j=p.pos; tuple=false
+  while j<p.toks.len && p.toks.ptr[j].kind==TK_IDENT:
+   j++
+   if j<p.toks.len && p.toks.ptr[j].kind==TK_COMMA:
+    tuple=true
+    j++
+   else: break
+  if tuple && j<p.toks.len && p.toks.ptr[j].kind in TK_EQ,TK_COLONEQ:
+   comma=p.toks.ptr[p.pos+1]
+   err_code(p.ctx,"E010",p.file,comma.line,comma.col,"condition bindings accept one name. Use `if pair = value: a, b = pair` to unpack the result in the body")
+   p.pos=j+1
+   _=parse_expr(p)
+   z=mk_e(EK_BOOL,p.file,comma.line,comma.col); z.flag=true
+   return CondBind{bind="" cond=add_e(p.ctx,z)}
+ if !p.pending_eq && p.pos + 1 < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT:
+  k1 = p.toks.ptr[p.pos + 1].kind
+  if k1 == TK_EQ || k1 == TK_COLONEQ { nm = p.bump_str(); p.pos++; return CondBind{bind=nm has=true cond=parse_expr(p)} }
+ pa = p.stop_as; p.stop_as = true; e = parse_expr(p); p.stop_as = pa
+ if !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_AS && at_cond_as_bind(p):
+  p.pos++; return CondBind{bind=p.expect_id("binding name") has=true cond=e}
+ CondBind{bind="" cond=e}

@@ -97,6 +97,13 @@ first(a,b uint) uint: a
 ordered(s str,i,d uint) uint: first(b=i/d,a=s[i] as uint)
 selected(s str,i,d uint,b bool) uint: if b: ordered(s,i,d) else: first(i,d)
 cyclic(s str,i uint) uint: (s[i%s.len] as uint)+i/s.len
+revoke(s str,i,d,n uint) uint:
+ i<s.len && d!=0 else return 0
+ a=0
+ for j..n:
+  a+=(s[i] as uint)/d
+  d=j
+ a
 """
 
 
@@ -174,6 +181,10 @@ def vectors():
     yield 10, (0, 1), MASK - 1
     yield 10, (2, 7), None
     yield 10, (MASK, 7), None
+    yield 22, (0, 1, 2, 1), DATA[1] // 2
+    yield 22, (0, 1, 2, 2), None
+    yield 22, (0, 1, 0, 2), 0
+    yield 22, (0, len(DATA), 2, 2), 0
 
 
 def expected():
@@ -181,7 +192,7 @@ def expected():
         status = 0
         if result is None and (fid == 10 or (fid == 8 and args[0] >= 2)):
             status = 3
-        elif result is None and fid in (13, 21):
+        elif result is None and fid in (13, 21, 22):
             status = 2
         elif result is None:
             # f3 indexes first. The other mixed cases divide before indexing.
@@ -242,8 +253,8 @@ def main():
         body, count = harness()
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
-            if output.count("return 1;") != 6 or output.count("return 2;") != 6:
-                raise ValueError("expected six bound checks and six division checks")
+            if output.count("return 1;") != 6 or output.count("return 2;") != 7:
+                raise ValueError("expected six bound checks and seven division checks")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

@@ -1,5 +1,5 @@
 mod zero;
-use super::{collect::*, fx::*, sigs::emit_insert, *};
+use super::{collect::*, fx::*, *};
 
 pub(super) struct IfParts<'b> {
     pub cond_bind: &'b Option<String>,
@@ -120,18 +120,8 @@ impl Checker<'_> {
                 self.fns[fi].errs = std::mem::take(&mut ctx.raised_errs);
                 changed = true;
             }
-        } else if report && let Some(allowed) = self.fns[fi].errs_explicit.as_ref() {
-            let missing: Vec<_> = ctx.raised_errs.difference(allowed).map(String::as_str).collect();
-            if !missing.is_empty() {
-                let tags = missing.iter().map(|tag| ctx.raised_errs.payload(tag).map_or_else(|| tag.to_string(), |ty| format!("{tag}({})", self.types.display(ty)))).collect::<Vec<_>>().join("|");
-                let msg = format!("function '{}' raises undeclared error(s): {tags}", self.fns[fi].display_name(&self.types));
-                if self.excluded.get(&fid).is_some_and(|set| missing.iter().any(|t| set.contains(t))) {
-                    self.diags.error("E104", sig_span, msg);
-                } else {
-                    let at = self.header_ends.get(fi).map_or(0, |h| h.0);
-                    emit_insert(self.sm, self.diags, "E104", sig_span, msg, at, &format!("|{tags}"));
-                }
-            }
+        } else if report {
+            self.report_missing_errors(ctx, fid, sig_span);
         }
 
         changed

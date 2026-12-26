@@ -1,5 +1,5 @@
 //! Structural errors widen only when each escaping member has the same type.
-use super::{collect::Checker, fx::*, *};
+use super::{collect::Checker, fx::*, sigs::emit_insert, *};
 
 impl Checker<'_> {
     fn conflict(&mut self, tag: &str, prev: (Option<TyId>, Span), ty: Option<TyId>, span: Span) {
@@ -18,7 +18,9 @@ impl Checker<'_> {
 
     fn insert_member(&mut self, set: &mut ErrSet, tag: &str, ty: Option<TyId>, span: Span, report: bool) {
         if let Some(prev) = set.member(tag) {
-            if prev.0 != ty && report && ![ty, prev.0].contains(&Some(self.types.error)) { self.conflict(tag, prev, ty, span); }
+            let unknown = Some(self.types.error);
+            if prev.0 == unknown && ty != unknown { set.add(tag, ty, span); }
+            else if prev.0 != ty && ty != unknown && report { self.conflict(tag, prev, ty, span); }
         } else { set.add(tag, ty, span); }
     }
 
@@ -89,20 +91,66 @@ impl Checker<'_> {
         if ctx.in_defer && ctx.report { self.diags.error("E116", span, "'fail' cannot exit a 'defer' block"); }
         self.register_tag_checked(tag, span, ctx.report);
         let ty = arena.fail_payloads.get(&sid).map(|&e| {
-            let expected = ctx.fn_id.and_then(|fid| self.fns[fid.0 as usize].errs_explicit.as_ref()?.payload(tag));
+            let declared = ctx.fn_id.and_then(|fid| self.fns[fid.0 as usize].errs_explicit.as_ref()?.member(tag));
+            let expected = declared.and_then(|(ty, _)| ty);
             let ty = self.check_expr(arena, ctx, e, expected);
+            if ty == self.types.void {
+                if ctx.report {
+                    let reason = "an error payload cannot be void";
+                    let msg = match expected {
+                        Some(want) if want != self.types.error && want != self.types.void => {
+                            let label = self.types.display(want);
+                            if label.contains("<err>") { reason.into() }
+                            else { format!("{reason}. Supply a value of type '{label}'") }
+                        }
+                        Some(_) => reason.into(),
+                        None if declared.is_some() => format!("{reason}. Use the bare tag"),
+                        None => format!("{reason}. Supply a value or use a bare tag consistently"),
+                    };
+                    self.diags.error("E116", arena.get_expr(e).1, msg);
+                }
+                return self.types.error;
+            }
             if ctx.report && ty != self.types.error {
                 let (expr, site) = arena.get_expr(e);
                 let literal = ty == self.types.str_ && (matches!(expr, Expr::Str(_)) || matches!(self.expr_res.get(&e), Some(ExprRes::ConstStr(_))));
-                if ty == self.types.void {
-                    self.diags.error("E116", site, "an error payload cannot be void, use the bare tag");
-                } else if !literal && !self.is_send_expr_ty(e) {
+                if !literal && !self.is_send_expr_ty(e) {
                     self.diags.error("E116", site, "error payloads must be self-contained values or static text. Copy the borrowed data into an owner");
                 }
             }
             ty
         });
         self.raise(ctx, tag, ty, span);
+    }
+
+    pub(super) fn report_missing_errors(&mut self, ctx: &FnCtx, fid: FnId, sig_span: Span) {
+        let fi = fid.0 as usize;
+        let f = &self.fns[fi];
+        let allowed = f.errs_explicit.as_ref().unwrap();
+        let mut tags = String::new();
+        let mut may_fix = true;
+        for tag in ctx.raised_errs.difference(allowed) {
+            if !tags.is_empty() { tags.push('|'); }
+            tags.push_str(tag);
+            if let Some(ty) = ctx.raised_errs.payload(tag) {
+                let label = self.types.display(ty);
+                if label.contains("<err>") { may_fix = false; }
+                else {
+                    tags.push('(');
+                    tags.push_str(&label);
+                    tags.push(')');
+                }
+            }
+            if self.excluded.get(&fid).is_some_and(|set| set.contains(tag)) { may_fix = false; }
+        }
+        if tags.is_empty() { return; }
+        let msg = format!("function '{}' raises undeclared error(s): {tags}", f.display_name(&self.types));
+        if may_fix {
+            let at = self.header_ends.get(fi).map_or(0, |h| h.0);
+            emit_insert(self.sm, self.diags, "E104", sig_span, msg, at, &format!("|{tags}"));
+        } else {
+            self.diags.error("E104", sig_span, msg);
+        }
     }
 
     pub(super) fn discard_errors(&mut self, arena: &Arena, ctx: &mut FnCtx, errs: &ErrSet, arm: Option<&CatchArm>, span: Span) {

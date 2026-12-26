@@ -70,6 +70,7 @@ _conflict(sm *Sema,prev Raised,t uint,at SourceLoc):
 _merge(sm *Sema,items *Vec<Raised>,tag str,t uint,at SourceLoc):
  idx=_find(items,tag)
  if idx==NO: items.push(Raised{tag t at})
+ elif items[idx].ty==T_ERR&&t!=T_ERR: items[idx]=Raised{tag t at}
  else: _conflict(sm,items[idx],t,at)
 
 _attach(sm *Sema,s,n uint,items const *Vec<Raised>):
@@ -122,7 +123,7 @@ pkg resolve(sm *Sema,mi,ea,en,es,sn uint,at SourceLoc,fdid uint=NO,ss uint=0,ns 
 
 _raise(fc *FnCtx,tag str,t uint,at SourceLoc):
  sm=fc.sm
- if fc.report&&fc.fn_id!=NO:
+ if t!=T_ERR&&fc.report&&fc.fn_id!=NO:
   f=sm.fns[fc.fn_id]
   if f.has_err_exp:
    slot=_slot(sm,f.exp_e_s,f.exp_e_n,tag)
@@ -149,33 +150,55 @@ pkg fail_value(fc *FnCtx,st Stmt) uses alloc mem io:
  sm.register_tag(st.s,st.file,st.line,st.col,fc.report)
  id=if st.kind==SK_FAIL: st.a else: st.c
  if id==NO { _raise(fc,st.s,NO,loc); return }
- expected=NO
+ slot=NO
  if fc.fn_id!=NO:
   f=sm.fns[fc.fn_id]
-  if f.has_err_exp: expected=named(sm,f.exp_e_s,f.exp_e_n,st.s)
+  if f.has_err_exp: slot=_slot(sm,f.exp_e_s,f.exp_e_n,st.s)
+ expected=if slot==NO: NO else: ty(sm,slot)
  t=cexpr.check_expr(fc,id,expected)
+ if t==T_VOID:
+  if fc.report:
+   e=sm.ctx.exprs[id]
+   msg="an error payload cannot be void"
+   if slot==NO: msg="an error payload cannot be void. Supply a value or use a bare tag consistently"
+   elif expected==NO: msg="an error payload cannot be void. Use the bare tag"
+   elif expected!=T_ERR&&expected!=T_VOID:
+    label=sm.fmt_ty(expected)
+    if !str.contains(label,"<err>"):
+     sb=Buf{}
+     sb.push("an error payload cannot be void. Supply a value of type '")
+     sb.push(label)
+     sb.push("'")
+     msg=sm.ctx.sp.take(&sb)
+   err_code(sm.ctx,"E116",e.file,e.line,e.col,msg)
+  _raise(fc,st.s,T_ERR,loc)
+  return
  if fc.report&&t!=T_ERR:
   e=sm.ctx.exprs[id]
   literal=t==T_STR&&(e.kind==EK_STR||sm.einfo[id].rk==RK_CONST_STR)
-  if t==T_VOID: err_code(sm.ctx,"E116",e.file,e.line,e.col,"an error payload cannot be void, use the bare tag")
-  elif !literal&&!safety_util.is_send_ty0(sm,t):
+  if !literal&&!safety_util.is_send_ty0(sm,t):
    err_code(sm.ctx,"E116",e.file,e.line,e.col,"error payloads must be self-contained values or static text. Copy the borrowed data into an owner")
  _raise(fc,st.s,t,loc)
 
 _missing(fc *FnCtx, fid uint) bool uses alloc mem io:
  sm=fc.sm; raised=&fc.raised
- f = sm.fns[fid]; sb = str.buf_new()
+ f = sm.fns[fid]; sb = str.buf_new(); may_fix=true
  for i..raised.len:
   tg = raised[i]; ok = false
   for j..f.exp_e_n { if sm.strs[f.exp_e_s + j] == tg { ok = true; break } }
   if !ok:
    if fc.in_fp: return true
    if sb.len>0: sb.push_byte('|')
-   write(sm,&sb,tg,_typed(&fc.raised_types,tg))
+   sb.push(tg)
+   t=_typed(&fc.raised_types,tg)
+   if t!=NO:
+    label=sm.fmt_ty(t)
+    if str.contains(label,"<err>"): may_fix=false
+    else { sb.push_byte('('); sb.push(label); sb.push_byte(')') }
  if sb.len == 0: return false
  ms = sm.ctx.sp.take(&sb)
  msg = pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", safety_util.fn_disp(sm, f), "' raises undeclared error(s): "), ms)
- if f.decl!=0:
+ if may_fix&&f.decl!=0:
   fd=sm.ctx.fndecls[(f.decl as uint)-1]
   if fd.es_n>0:
    use excluded=mono.resolve_err_set(sm,f.module,fd.es_s,fd.es_n,0,0)

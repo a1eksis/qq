@@ -258,10 +258,12 @@ Folder.load_rules(path str)!io uses io alloc:
   path_rule=str.index_of_byte(line,'/')!=none
   if line.len!=0&&line[0]=='/': line=line[1..]
   if line.len!=0:
-   pattern=str.buf_from(line)
+   braces=!path_rule&&(str.index_of_byte(line,'{')!=none||str.index_of_byte(line,'}')!=none)
+   pattern,expand=if braces { _ignore_basename(line) else { continue } } else: (str.buf_from(line),false)
    // A terminal double star matches descendants of the directory.
    if str.ends_with(line,"/**"): pattern.push("/*")
-   rules.push(Rule{=pattern base=name.len+1 path=path_rule dir=dir allow=allow})
+   base=if path_rule: name.len+1 else: 0
+   rules.push(Rule{=pattern base path=path_rule||expand dir=dir allow=allow})
 
 Folder.ignored(full,leaf str,dir bool) bool:
  i=rules.len
@@ -270,7 +272,10 @@ Folder.ignored(full,leaf str,dir bool) bool:
   r=&rules[i]
   if r.dir&&!dir: continue
   pat=r.pattern.as_str()
-  if (if r.path: glob.match_path(pat,full[r.base..]) else: glob.is_match(pat,leaf)): return !r.allow
+  if r.path:
+   target=if r.base!=0: full[r.base..] else: leaf
+   if glob.match_path(pat,target): return !r.allow
+  elif glob.is_match(pat,leaf): return !r.allow
  false
 
 Folder.child(path str) Folder uses alloc:
@@ -279,6 +284,59 @@ Folder.child(path str) Folder uses alloc:
   r=&rules[i]
   copy.push(Rule{pattern=str.buf_from(r.pattern) base=r.base path=r.path dir=r.dir allow=r.allow})
  Folder{name=str.buf_from(path) rules=copy}
+
+struct IgnoreBrace: open,arm uint
+
+// Keep the basename matcher for class syntax that the path glob interprets differently.
+_simple_ignore_class_end(s str,i uint) uint:
+ j=i+1
+ if j<s.len&&(s[j] in '!', '^'): j++
+ first=true
+ while j<s.len:
+  c=s[j]
+  if c==']'&&!first: return j+1
+  if c in '\\','['||c>=128: return 0
+  first=false
+  if s.len-j>=3&&s[j+1]=='-'&&s[j+2]!=']':
+   hi=s[j+2]
+   if hi<c||hi in '\\','['||hi>=128: return 0
+   j+=3
+   if s.len-j>=2&&s[j]=='-'&&s[j+1]!=']': return 0
+  else: j++
+ 0
+
+// Ripgrep drops empty arms of a mixed group and elides an entirely empty group.
+_ignore_basename(s str) ?(str.Buf,bool) uses alloc:
+ groups=vec.new<IgnoreBrace>()
+ out=str.buf_with_cap(s.len)
+ kept=0
+ i=0
+ while i<s.len:
+  c=s[i]; j=i+1
+  if c=='\\':
+   if j==s.len: return none
+   j++
+  elif c=='[':
+   j=_simple_ignore_class_end(s,i)
+   if j==0: return (str.buf_from(s),false)
+  elif c=='{':
+   groups.push(IgnoreBrace{open=out.len arm=out.len+1})
+  elif c=='}':
+   g=groups.pop() else return none
+   if out.len==g.open+1:
+    out.truncate(g.open); i=j; continue
+   if out.len==g.arm: out.truncate(g.arm-1)
+   kept++
+  elif c==','&&groups.len>0:
+   k=groups.len-1
+   if out.len==groups[k].arm { i=j; continue }
+   groups[k].arm=out.len+1
+  if j==i+1: out.push_byte(c) else: out.push(s[i..j])
+  i=j
+ if groups.len>0: return none
+ // Keep literal matching when the existing glob expansion cannot reach every group.
+ if kept>4||out.len>512: return (str.buf_from(s),false)
+ (out,kept>0)
 
 enum Job:
  Directory(Folder)

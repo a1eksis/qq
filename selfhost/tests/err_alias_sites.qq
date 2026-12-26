@@ -1,0 +1,61 @@
+import ast; import lex; import pdecl; import prs
+
+test "error alias sites keep source token addresses and file ids":
+ src="type Local = loose | typed(uint) - edge.Drop\nread(label str=\"é🙂\") uint!Local | edge . PeerErr: fail loose\n"
+ _capture(src,false)
+ _capture(src,true)
+
+_capture(src str,enabled bool) uses alloc mem io:
+ use ctx=ast.ctx_new()
+ ctx.capture_error_aliases=enabled
+ ctx.files.push(ast.File{path="other.qq"})
+ ctx.files.push(ast.File{path="sample.qq" src=src})
+ toks=lex.lex_vec(&ctx,1,src)
+ _=prs.parse_module(&ctx,"sample",1,toks)
+ assert(ctx.errs==0)
+ d=ctx.decls[0]
+ assert(d.b==2 && ctx.strs[d.a+1]=="typed")
+ assert(d.d==1 && ctx.strs[d.c]=="edge.Drop")
+ f=ctx.fndecls[0]
+ assert(f.ea_n==2 && ctx.strs[f.ea_s+1]=="edge.PeerErr")
+ if !enabled:
+  assert(ctx.error_alias_sites.len==0)
+  return
+ assert(ctx.error_alias_sites.len==4)
+ for site in ctx.error_alias_sites: assert(site.file==1)
+ loose=ctx.error_alias_sites[0]
+ drop=ctx.error_alias_sites[1]
+ bare=ctx.error_alias_sites[2]
+ qual=ctx.error_alias_sites[3]
+ assert(loose.qual=="" && bare.qual=="")
+ _token(src,"loose |",loose.name,"loose")
+ _token(src,"edge.Drop",drop.qual,"edge")
+ _token(src,"Drop\n",drop.name,"Drop")
+ _token(src,"Local |",bare.name,"Local")
+ _token(src,"edge . PeerErr",qual.qual,"edge")
+ _token(src,"PeerErr: fail",qual.name,"PeerErr")
+
+test "restoring a parser mark preserves only earlier alias sites":
+ before="type Earlier = early\n"
+ trial="type Later = edge.After\n"
+ use ctx=ast.ctx_new()
+ ctx.capture_error_aliases=true
+ ctx.files.push(ast.File{path="before.qq" src=before})
+ ctx.files.push(ast.File{path="trial.qq" src=trial})
+ first=lex.lex_vec(&ctx,0,before)
+ _=prs.parse_module(&ctx,"before",0,first)
+ use toks=lex.lex_vec(&ctx,1,trial)
+ sc=prs.scratch_new()
+ p=prs.Parser{ctx=&ctx sc=&sc file=1 toks=toks[..]}
+ m=p.save()
+ _=pdecl.parse_mod(&p,"trial")
+ assert(ctx.errs==0 && ctx.error_alias_sites.len==2)
+ p.restore(m)
+ assert(ctx.error_alias_sites.len==1)
+ keep=ctx.error_alias_sites[0]
+ assert(keep.file==0 && keep.qual=="")
+ _token(before,"early\n",keep.name,"early")
+
+_token(src,key,slice,name str):
+ start=str.find(src,key) ?? src.len
+ assert(start<src.len && slice==name && slice.ptr==src[start..].ptr)

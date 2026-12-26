@@ -61,7 +61,8 @@ impl Parser<'_> {
         loop {
             if min_prec <= 4 && self.eat(&TokKind::QQ) {
                 if !self.step_chain(&mut steps) { break; }
-                let rhs = if self.coalesce_statement() { self.expr(Expr::Int(0), self.cur().span) } else { self.parse_bin(5) };
+                if let Some(exit) = self.parse_coalesce_exit(lhs) { lhs = exit; continue; }
+                let rhs = self.parse_bin(5);
                 let start = self.arena.get_expr(lhs).1;
                 lhs = self.expr(Expr::Coalesce { lhs, rhs }, start);
                 continue;
@@ -99,17 +100,17 @@ impl Parser<'_> {
         lhs
     }
 
-    // Return true when the rejected statement has no operand to consume.
-    fn coalesce_statement(&mut self) -> bool {
-        let (message, takes_operand) = match self.cur().kind {
-            TokKind::Return => ("`??` takes a value fallback. To return early, bind with `value = opt else return result`", true),
-            TokKind::Fail => ("`??` takes a value fallback. To fail early, bind with `value = opt else fail tag`", true),
-            TokKind::Break => ("`??` takes a value fallback. Inside a loop, bind with `value = opt else break`", false),
-            TokKind::Continue => ("`??` takes a value fallback. Inside a loop, bind with `value = opt else continue`", false),
-            _ => return false,
+    fn parse_coalesce_exit(&mut self, cond: ExprId) -> Option<ExprId> {
+        let exit = match self.cur().kind {
+            // A bare brace starts the containing body. Return a record with its type or `.{...}`.
+            TokKind::Return if matches!(self.peek(1).kind, TokKind::LBrace | TokKind::Colon | TokKind::DotDot | TokKind::DotDotEq) => {
+                let span = self.bump().span;
+                self.stmt(Stmt::Return(None), span)
+            }
+            TokKind::Return | TokKind::Fail | TokKind::Break | TokKind::Continue => self.parse_stmt(),
+            _ => return None,
         };
-        let at = self.bump().span; self.diags.error("E010", at, message);
-        !takes_operand || self.at_stmt_end() || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif | TokKind::Colon | TokKind::DotDot | TokKind::DotDotEq)
+        Some(self.wrap_coalesce_exit(cond, exit))
     }
     fn parse_in_list(&mut self, val: ExprId) -> ExprId {
         let items = if self.eat(&TokKind::LParen) {

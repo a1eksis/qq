@@ -480,4 +480,5 @@ impl Parser<'_> {
         self.expect(&TokKind::RParen, "`)`");
         binds
     }
+    pub(super) fn wrap_coalesce_exit(&mut self, cond: ExprId, exit: StmtId) -> ExprId { self.wrap_opt_else(cond, vec![exit], self.arena.get_expr(cond).1) }
 }

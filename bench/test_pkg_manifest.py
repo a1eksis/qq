@@ -2,11 +2,30 @@
 """Exercise qq sync manifest diagnostics and local metadata without a registry."""
 import argparse
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_cache_home(qq: Path, root: Path) -> None:
+    home, profile, cache = (root / name for name in ("home", "user profile", "cache"))
+    windows = os.name == "nt"
+    platform_home = profile if windows else Path()
+    # Cache selection must work when the optional OS marker is missing or misleading.
+    settings = dict(QQ_STD=str(ROOT / "std"), USERPROFILE=str(profile), OS="" if windows else "Windows_NT")
+    for variables, expected in (
+        ({"QQ_CACHE": str(cache), "HOME": str(home)}, cache),
+        ({"HOME": str(home)}, home / ".qq/pkg"),
+        ({}, platform_home / ".qq/pkg"),
+    ):
+        result = subprocess.run([qq, "cache", "dir", "--json"], cwd=root,
+                                env=settings | variables, capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0 and not result.stderr, result
+        directory = Path(json.loads(result.stdout)["dir"])
+        assert directory == expected, (variables, directory, expected)
 
 
 def check(qq: Path, root: Path):
@@ -97,5 +116,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     with tempfile.TemporaryDirectory(prefix="qq-manifest-") as tmp:
-        check(parser.parse_args().qq.resolve(), Path(tmp))
-    print("PASS qq sync manifest diagnostics and local metadata")
+        compiler, root = parser.parse_args().qq.resolve(), Path(tmp)
+        check_cache_home(compiler, root)
+        check(compiler, root)
+    print("PASS qq cache defaults, sync manifest diagnostics and local metadata")

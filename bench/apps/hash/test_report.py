@@ -39,7 +39,8 @@ class ReportTest(unittest.TestCase):
             binary.write_text(name)
             binaries[name] = dict(sha256=run.digest(binary), runtime_libraries={})
         host = dict(cpu_model="test", system="test")
-        fixture = dict(input_bytes=1, manifest_sha256=run.digest(ref), tree_sha256=run.tree_fingerprint(self.entry.parent))
+        fixture = dict(files=1, input_bytes=1, manifest_sha256=run.digest(ref),
+                       tree_sha256=run.tree_fingerprint(self.entry.parent))
         self.info = dict(base="test", host=host, sources={}, binaries=binaries, timer_sha256=run.digest(self.timer),
                          qq_compiler=dict(version="test", sha256="test"), fixtures=dict(small=fixture),
                          host_cpus=[0], prod_o200k={}, test_o200k=0, qq_pretty_prod_o200k=0,
@@ -66,6 +67,21 @@ class ReportTest(unittest.TestCase):
         run.report(self.args)
         self.entry.write_bytes(b"y")
         with self.assertRaises(ValueError):
+            run.report(self.args)
+
+    def test_worker_count_cannot_exceed_fixture_files(self):
+        self.args.workers = 2
+        self.args.cpus = self.info["host_cpus"] = [0, 1]
+        self.meta.write_text(json.dumps(self.info))
+        error = "fixture has too few regular files for 2 workers"
+        with patch.object(run.os, "sched_getaffinity", return_value={0, 1}):
+            with patch.object(run, "run_binary", side_effect=AssertionError("warmup started")):
+                with self.assertRaisesRegex(ValueError, error):
+                    run.measure(self.args)
+            self.assertFalse(self.result.parent.exists())
+            with patch.object(run, "check_worker_count"):
+                run.measure(self.args)
+        with self.assertRaisesRegex(ValueError, error):
             run.report(self.args)
 
     def test_report_rejects_sample_edit_without_receipt_update(self):

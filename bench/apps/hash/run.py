@@ -15,6 +15,7 @@ import tempfile
 import time
 import hash_report
 from pathlib import Path
+from fixtures import check_worker_count
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -218,7 +219,7 @@ def check_all(work):
                     raise AssertionError((name, bad_mode, failed.returncode, "invalid mode was not rejected"))
     from fixtures import check_path_controls, check_worker_fallback
     check_path_controls(work, bins, MODES)
-    check_worker_fallback(work, bins["c"], run_binary, MODES)
+    check_worker_fallback(work, bins, run_binary, MODES)
     print(f"all {len(bins)} binaries match edge, 20,000-file and 1 GiB references and pass path controls in both modes", flush=True)
 
 
@@ -328,6 +329,7 @@ def measure(args):
     variant = args.variant
     root = work / "tree" / variant
     info, state = prepared_state(work)
+    check_worker_count(args.workers, info["fixtures"][variant].get("files"))
     if (effective_cpus != sorted(args.cpus) or
             not set(effective_cpus) <= set(info.get("host_cpus", []))):
         raise ValueError("effective CPUs disagree with prepared host")
@@ -458,6 +460,7 @@ def report(args):
                 not set(data["cpus"]) <= set(host_cpus)):
             raise ValueError(f"CPU metadata mismatch in {name}")
         validate_sample_coverage(data)
+        check_worker_count(data["workers"], fixture.get("files"))
         if variant not in checked:
             verified_reference(work, prepared, variant)
             checked.add(variant)

@@ -132,8 +132,15 @@ def check_path_controls(work, bins, modes):
                 raise AssertionError((name, permissions, "publication modes differ"))
 
 
-def check_worker_fallback(work, binary, run_binary, modes):
-    """Reject reduced worker counts after confirming both manifests are complete."""
+def check_worker_count(workers, files):
+    if type(files) is not int or files < 0:
+        raise ValueError("invalid prepared file count")
+    if workers > files:
+        raise ValueError(f"fixture has too few regular files for {workers} workers ({files} available)")
+
+
+def check_worker_fallback(work, bins, run_binary, modes):
+    """Check sparse trees and verify that the runner rejects reduced worker counts."""
     with tempfile.TemporaryDirectory(prefix="worker-fallback-", dir=work) as td:
         directory = Path(td)
         interposer = directory / "fail-create.c"
@@ -152,50 +159,69 @@ def check_worker_fallback(work, binary, run_binary, modes):
         subprocess.run(["clang", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra",
                         "-Werror", interposer, "-ldl", "-pthread", "-o", library], check=True)
         roots = {"empty": directory / "empty", "three": directory / "three"}
-        roots["empty"].mkdir()
+        (roots["empty"] / "empty-dir").mkdir(parents=True)
         roots["three"].mkdir()
         for name, data in (("a", b"a"), ("b", b"bb"), ("c", b"ccc")):
             (roots["three"] / name).write_bytes(data)
+        entries = ["empty", "empty.manifest", "fail-create.c", "fail-create.so",
+                   "three", "three.manifest"]
         for label in roots:
             (directory / f"{label}.manifest").write_bytes(b"previous-manifest")
+
+        def fail_create_at(at):
+            env = os.environ.copy()
+            old_preload = env.get("LD_PRELOAD")
+            env["LD_PRELOAD"] = str(library) + (":" + old_preload if old_preload else "")
+            env["QQ_HASH_FAIL_CREATE_AT"] = str(at)
+            return env
+
+        def check_manifest(dst, expected, label, mode):
+            if dst.read_bytes() != expected or sorted(p.name for p in directory.iterdir()) != entries:
+                raise AssertionError((label, mode, "manifest mismatch or temporary leak"))
+
         for label, root in roots.items():
             expected = reference(root)[0]
             dst = directory / f"{label}.manifest"
             for mode in modes:
                 dst.write_bytes(b"previous-manifest")
                 try:
-                    run_binary(work, binary, root, dst, 64, mode, timeout=20)
+                    run_binary(work, bins["c"], root, dst, 64, mode, timeout=20)
                 except RuntimeError as error:
                     if str(error).count("fewer hash workers available than requested") != 1:
                         raise
                 else:
                     raise AssertionError((label, mode, "reduced worker count was accepted"))
-                if (dst.read_bytes() != expected or
-                        sorted(path.name for path in directory.iterdir()) !=
-                        ["empty", "empty.manifest", "fail-create.c", "fail-create.so",
-                         "three", "three.manifest"]):
-                    raise AssertionError((label, mode, "fallback manifest mismatch or temporary leak"))
+                check_manifest(dst, expected, label, mode)
+                dst.write_bytes(b"previous-manifest")
+                # The calling thread handles one partition. Only nonempty partitions need workers.
+                env = fail_create_at(1 if label == "empty" else 3)
+                run_binary(work, bins["qq"], root, dst, 64, mode, timeout=20, env=env)
+                check_manifest(dst, expected, label, mode)
         for fail_at in (1, 2):
             expected = reference(roots["three"])[0]
             dst = directory / "three.manifest"
-            env = os.environ.copy()
-            old_preload = env.get("LD_PRELOAD")
-            env["LD_PRELOAD"] = str(library) + (":" + old_preload if old_preload else "")
-            env["QQ_HASH_FAIL_CREATE_AT"] = str(fail_at)
+            env = fail_create_at(fail_at)
             for mode in modes:
                 dst.write_bytes(b"previous-manifest")
                 try:
-                    run_binary(work, binary, roots["three"], dst, 3, mode, timeout=20, env=env)
+                    run_binary(work, bins["c"], roots["three"], dst, 3, mode, timeout=20, env=env)
                 except RuntimeError as error:
                     if str(error).count("fewer hash workers available than requested") != 1:
                         raise
                 else:
                     raise AssertionError((fail_at, mode, "failed thread creation was accepted"))
-                if (dst.read_bytes() != expected or
-                        sorted(path.name for path in directory.iterdir()) !=
-                        ["empty", "empty.manifest", "fail-create.c", "fail-create.so",
-                         "three", "three.manifest"]):
-                    raise AssertionError((fail_at, mode, "thread fallback manifest mismatch"))
+                check_manifest(dst, expected, fail_at, mode)
+
+                if fail_at == 2:
+                    dst.write_bytes(b"previous-manifest")
+                    try:
+                        run_binary(work, bins["qq"], roots["three"], dst, 64, mode, timeout=20, env=env)
+                    except RuntimeError as error:
+                        if "could not publish manifest" not in str(error):
+                            raise
+                    else:
+                        raise AssertionError((mode, "qq did not attempt a second worker"))
+                    check_manifest(dst, b"previous-manifest", "qq worker failure", mode)
 
 
 def prepare(work, variants=("small", "large", "edge")):

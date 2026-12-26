@@ -1,7 +1,45 @@
 /// Physical addresses and frame-backed assignments in the Safety CFG.
-import safety_util; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import std/vec
+import scfg_sum_util; import safety_util; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import std/vec
 
 pkg same_site(a,b ScfgSpan) bool: a.file==b.file && a.line==b.line && a.col==b.col
+
+// Clearing a receiver pointer preserves a direct copy of its value.
+// Keep the dependency so later writes and cleanup can still invalidate it.
+_saved_pointer(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, target uint) uint:
+ if st.trust_depth==0 || key_root_only(target)!=((SC_ROOT_PARAM as uint)<<56) || (target & (1<<52))!=0: return NO
+ if op.dst>=cfg.places.len || cfg.places[op.dst].projection_n!=1 || op.origin_expr>=sm.ctx.exprs.len || op.origin_expr>=sm.einfo.len: return NO
+ pi=cfg.places[op.dst].projection_s
+ if pi>=cfg.projections.len || cfg.projections[pi].kind!=SC_PROJ_FIELD: return NO
+ ex=sm.ctx.exprs[op.origin_expr]
+ if ex.kind!=EK_CAST || ex.b>=sm.ctx.exprs.len: return NO
+ n=sm.ctx.exprs[ex.b]; ty=sm.einfo[op.origin_expr].ty
+ if n.kind!=EK_INT || n.ival!=0 || ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR || st.current_op==0: return NO
+ // Only scalar snapshots may intervene between the copy and the reset.
+ i=st.current_op-1
+ while i>1:
+  i--; prev=cfg.ops[i]
+  if prev.block!=op.block: return NO
+  if prev.kind==SC_CHECK_SEND || (prev.kind==SC_TRUST && prev.subkind==SC_TRUST_ENTER): continue
+  if !(prev.kind in SC_ASSIGN,SC_COPY): return NO
+  k=place_key(cfg,prev.dst)
+  if k!=key_root_only(k): return NO
+  if key_root_kind(k)==SC_ROOT_TEMP: continue
+  if key_root_kind(k)!=SC_ROOT_LOCAL || prev.kind!=SC_ASSIGN || prev.subkind!=AO_SET: return NO
+  if prev.origin_expr<sm.einfo.len && scfg_sum_util.is_scalar_ty(sm,sm.einfo[prev.origin_expr].ty): continue
+  read=cfg.ops[i-1]
+  if read.block!=op.block || read.kind!=SC_COPY || read.dst!=prev.src || place_key(cfg,read.place)!=target: return NO
+  if read.origin_expr>=sm.einfo.len || sm.einfo[read.origin_expr].ty!=ty: return NO
+  found=NO
+  for d in st.deps:
+   if d.place!=k: continue
+   if found!=NO || d.target!=target || d.origin!=read.span || d.kind>1 || (d.flags & 2)!=0 || d.gen!=0 || !dep_physical(d) || d.storage_place!=0: return NO
+   found=k
+  return found
+ NO
+
+pkg invalidate_store(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, target uint) uses alloc:
+ saved=_saved_pointer(sm,cfg,st,op,target)
+ st.invalidate_deps_on_except(target,saved,op.span,false)
 
 // Keep address identity separate from loans carried by the stored value.
 pkg local_address(deps const *Vec<ScfgDep>, key uint) uint:

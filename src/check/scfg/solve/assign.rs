@@ -18,6 +18,44 @@ pub(super) fn pure_value(c: &Checked, cfg: &Scfg, facts: &Facts, op: ScfgOp) -> 
     value_ty(c, cfg, op).is_some_and(|ty| !is_view_ty(c, ty) && !facts.owns(ty))
 }
 
+pub(super) fn invalidate_store(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, target: u64) {
+    let except = saved_pointer(c, cfg, st, op, target).unwrap_or(u64::MAX);
+    st.inval_except(target, except, op.span, false);
+}
+
+// Clearing a receiver pointer leaves the value just copied out of that slot
+// intact. Keep its dependency for subsequent writes and cleanup.
+fn saved_pointer(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, target: u64) -> Option<u64> {
+    if st.trust == 0 || root_only(target) != (SC_ROOT_PARAM as u64) << 56 || target & (1 << 52) != 0 { return None; }
+    let dst = cfg.places.get(op.dst as usize)?;
+    if dst.projection_len != 1 || cfg.projections.get(dst.projection_start as usize)?.kind != SC_PROJ_FIELD { return None; }
+    let (Expr::Cast { inner, .. }, _) = c.program.arena.exprs.get(op.origin_expr as usize)? else { return None };
+    if !matches!(c.program.arena.get_expr(*inner).0, Expr::Int(0)) { return None; }
+    let ty = expr_ty(c, op.origin_expr)?;
+    if !matches!(c.types.get(ty), Ty::Ptr { .. }) { return None; }
+    // Do not cross a branch, call or store through an alias. A scalar snapshot
+    // of a sibling such as the length may sit between the copy and reset.
+    for i in (1..st.current_op.checked_sub(1)? as usize).rev() {
+        let prev = cfg.ops[i];
+        if prev.block != op.block { return None; }
+        if prev.kind == SC_CHECK_SEND || (prev.kind == SC_TRUST && prev.subkind == SC_TRUST_ENTER) { continue; }
+        if !matches!(prev.kind, SC_ASSIGN | SC_COPY) { return None; }
+        let key = place_key(cfg, prev.dst);
+        if key != root_only(key) { return None; }
+        if root_kind(key) == SC_ROOT_TEMP { continue; }
+        if root_kind(key) != SC_ROOT_LOCAL || prev.kind != SC_ASSIGN || prev.subkind != 1 { return None; }
+        if expr_ty(c, prev.origin_expr).is_some_and(|ty| is_scalar_ty(c, ty)) { continue; }
+        let load = cfg.ops[i - 1];
+        if load.block != op.block || load.kind != SC_COPY || load.dst != prev.src
+            || place_key(cfg, load.place) != target || expr_ty(c, load.origin_expr) != Some(ty) { return None; }
+        let mut deps = st.deps.iter().filter(|d| d.place == key);
+        let d = deps.next()?;
+        return (d.target == target && d.origin == load.span && d.kind <= 1 && !d.conditional
+            && d.generation == 0 && d.physical() && d.storage.is_none() && deps.next().is_none()).then_some(key);
+    }
+    None
+}
+
 fn scalar_parameter(c: &Checked, cfg: &Scfg, old: &[Dep], key: u64) -> bool {
     if root_kind(key) != SC_ROOT_PARAM || key != root_only(key) { return false; }
     let slot = (key & 0x00ff_ffff) as usize;

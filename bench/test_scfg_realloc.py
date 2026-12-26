@@ -51,6 +51,24 @@ Vec<T>.grow(n uint) uses alloc:
             yield fixture(name + "_" + side, "str", buf, source,
                           "E130" if stale else "", site if stale else "")
 
+    # Saving a handle to the allocation is different from borrowing its pointer slot.
+    for name, take, reset, read, stale in (
+        ("detached", "p", "trust { p=0 as *Item }", "saved.n", False),
+        ("explicit", "self.p", "trust { self.p=0 as *Item }", "saved.n", False),
+        ("slot", "&p", "trust { p=0 as *Item }", "(*saved).n", True),
+        ("replaced", "p", "p=next", "saved.n", True),
+        ("later_write", "p", "trust { p=0 as *Item }\n p=next", "saved.n", True),
+    ):
+        code = f"""struct Item: n uint
+struct Owner: p *Item, len uint
+Owner.take(next *Item) uint:
+ saved={take}
+ size=len
+ {reset}
+ {read}+size
+"""
+        yield Case(name, "storage", "check", "err:E130" if stale else "pass", code)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

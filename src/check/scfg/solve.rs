@@ -323,7 +323,9 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     if root_kind(drk) != SC_ROOT_TEMP {
                         let array_write = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0
                             && cfg.projections.get(p.projection_start as usize).is_some_and(|p| p.kind == SC_PROJ_INDEX));
-                        if array_write || addressed_scalar || (!scalar && !assign::pure_scalar_field_write(c, cfg, op)) { st.inval(inv_key, op.span, false); }
+                        if array_write || addressed_scalar || (!scalar && !assign::pure_scalar_field_write(c, cfg, op)) {
+                            assign::invalidate_store(c, cfg, st, op, inv_key);
+                        }
                         st.clear_moved_closed(dk);
                         if dk == drk || single_deref(cfg, op.dst) { st.clear_moved_closed(drk); }
                         st.update_split(c, cfg, dk, sk, op.origin_expr);

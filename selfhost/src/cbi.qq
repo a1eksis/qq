@@ -218,7 +218,10 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
   cval.emit_cast_expr(g, eid0, g.sm.einfo[eid0].ty, cty_); return
  if bid == BI_LOAD:
   m = g.eb.len; _a_eb(g, ex, 0, ast.NO); ts = cgen.cty(g, rty)
-  if g.sm.ty_size(rty) == 0 { if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }; ew(g, "(("); ew(g, ts); ew(g, "){0})"); return }
+  if g.sm.ty_size(rty) == 0:
+   if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+   if rty != T_VOID { ew(g, "(("); ew(g, ts); ew(g, "){0})") }
+   return
   tm = next_tmp(g); tp = next_tmp(g)
   w(g, ts); wb(g, ' '); w_tm(g, tm); w(g, ";const void *"); w_tm(g, tp); w(g, "=(const void*)("); eb_flush(g, m)
   w(g, ");if(((uintptr_t)"); w_tm(g, tp); w(g, "&(_Alignof("); w(g, ts); w(g, ")-1))==0)"); w_tm(g, tm)
@@ -226,6 +229,7 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
   wb(g, ','); w_tm(g, tp); w(g, ",sizeof("); w(g, ts); w(g, "));\n"); ew_tm(g, tm); return
  if bid == BI_STORE:
   pe = g.sm.ctx.cargs[ex.d].val; pt = g.sm.tys[g.sm.einfo[pe].ty].a
+  if pt == T_VOID { cval.emit_discard(g, pe); cval.emit_discard(g, g.sm.ctx.cargs[ex.d + 1].val); return }
   mp = g.eb.len; _a_eb(g, ex, 0, ast.NO); np = g.eb.len - mp
   mv = g.eb.len; _a_eb(g, ex, 1, pt); nv = g.eb.len - mv
   if g.sm.ty_size(pt) == 0 { w(g, "(void)("); eb_span_w(g, mp, np); w(g, ");(void)("); eb_span_w(g, mv, nv); w(g, ");\n"); g.eb.len = mp; return }
@@ -475,7 +479,8 @@ emit_closure(g *CGen, ei ExprInfo) uses alloc mem:
  for ci..ei.r4:
   cp = g.sm.caps[ei.r3 + ci]
   w_lv(g, ei.r2); wb(g, '['); wu(g, ci); w(g, "]=")
-  if cp.outer_cap != ast.NO { w(g, "((uint64_t*)qqv_0)["); wu(g, cp.outer_cap); w(g, "];\n") }
+  if cp.ty == T_VOID { w(g, "0;\n") }
+  elif cp.outer_cap != ast.NO { w(g, "((uint64_t*)qqv_0)["); wu(g, cp.outer_cap); w(g, "];\n") }
   elif cp.is_self { w(g, "(uint64_t)(uintptr_t)qqv_self;\n") }
   else { w(g, "(uint64_t)(uintptr_t)&"); w_lv(g, cp.outer_lid); w(g, ";\n") }
  ew(g, "((qqt_clos){(uint64_t)(uintptr_t)&qqf_"); ewu(g, ei.r1); ew(g, ",(uint8_t*)"); ew_lv(g, ei.r2); ew(g, "})")

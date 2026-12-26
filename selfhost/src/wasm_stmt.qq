@@ -1,6 +1,7 @@
 /// WASM32 statement, structured control-flow, cleanup (defer/use), match, catch, and coalesce emission.
 
 import ast.*; import wasm_enc.*; import wasm_gen.*
+import wasm_reg: ld_scalar_at, st_scalar_at
 emit_fn_body(g *WGen, fid uint) uses alloc mem:
  f = g.sm.fns[fid]; if g.trace { wasm_trace.emit_enter(g, fid) }; for pi..f.par_n { push_imp(g, pi, true) }
  if g.con.has_req(fid, f.req_n, g.release, g.unchecked):
@@ -244,6 +245,7 @@ _emit_assign(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
  wasm_expr.emit_bin_op(g, bop, tt); st_scalar_at(g, tt, 0)
 
 pkg bind_cond(g *WGen, ct, lid, vt, cloc uint) uses alloc:
+ if vt == tys.T_VOID: return
  if g.sm.is_opt(ct):
   if wasm_reg.is_prom(g, lid) { lget(&g.b, cloc); wasm_enc.op(&g.b, I32_WRAP); ld_scalar_at(g, vt, 0); lset(&g.b, g.loc_wloc[lid]) }
   elif is_scalar(g.sm, vt) { lget(&g.b, g.fp_loc); lget(&g.b, cloc); wasm_enc.op(&g.b, I32_WRAP); ld_scalar_at(g, vt, 0); st_scalar_at(g, vt, g.loc_off[lid]) }
@@ -301,7 +303,9 @@ emit_match_val(g *WGen, scrut, a_s, a_n, rslot, rty uint) uses alloc mem:
  sty0 = g.sm.einfo[scrut].ty; is_pe = g.sm.is_ptr(sty0) && g.sm.tys[g.sm.tys[sty0].a].kind == tys.K_ENUM
  sty = if is_pe: g.sm.tys[sty0].a else: sty0; sslot = 0
  if !is_pe && is_scalar(g.sm, sty):
-  sloc = wasm_reg.alloc_i64(g); wasm_expr.emit_coerce(g, scrut, sty, NO); w_lset(g, sloc); sslot = wasm_reg.WLOC_TAG | sloc
+  sloc = wasm_reg.alloc_i64(g); wasm_expr.emit_coerce(g, scrut, sty, NO)
+  if sty == tys.T_VOID: i64c(&g.b, 0)
+  w_lset(g, sloc); sslot = wasm_reg.WLOC_TAG | sloc
  else:
   sslot = alloc_tmp_ty(g, sty)
   if is_pe { fp_addr_i32(g, sslot); wasm_expr.emit_val(g, scrut, NO); emit_wrap(g); emit_copy_n(g, g.sm.ty_size(sty)) }

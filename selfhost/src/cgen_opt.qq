@@ -1,0 +1,25 @@
+/// C11 optional coalescing and conditional bindings.
+
+import ast.*;import cgen.*;import tys.*
+
+pkg emit_coalesce(g *CGen,lhs,rhs,ty uint) uses alloc mem:
+ lt=g.sm.einfo[lhs].ty
+ if !g.sm.is_opt(lt) {cval.emit_expr(g,lhs);return}
+ m=g.eb.len;cval.emit_expr(g,lhs);tm=next_tmp(g);ot=next_tmp(g)
+ w(g,cty(g,lt));wb(g,' ');w_tm(g,ot);wb(g,'=');eb_flush(g,m);w(g,";\n")
+ if ty==T_VOID:
+  w(g,"if(!");w_tm(g,ot);w(g,".ok){\n")
+  cval.emit_discard(g,rhs);w(g,"}\n");return
+ w(g,cty(g,ty));wb(g,' ');w_tm(g,tm);w(g,"={0};\nif(");w_tm(g,ot);w(g,".ok){")
+ if g.sm.ty_size(ty) > 0 {w_tm(g,tm);wb(g,'=');w_tm(g,ot);w(g,".v;")}
+ w(g,"}else{\n")
+ mr=g.eb.len;cval.emit_coerce(g,rhs,ty)
+ if g.eb.len > mr {w_tm(g,tm);wb(g,'=');eb_flush(g,mr);wb(g,';')}
+ w(g,"\n}\n");ew_tm(g,tm);return
+
+pkg bind_cond(g *CGen,ct,lid,ty,tm uint) uses alloc mem:
+ if ty==T_VOID: return
+ cframe.bind(g,lid,ty)
+ if g.sm.is_opt(ct)&&g.sm.ty_size(ty)==0: cframe.empty(g,ty)
+ else {w_tm(g,tm);if g.sm.is_opt(ct): w(g,".v")}
+ w(g,";\n")

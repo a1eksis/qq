@@ -1,7 +1,7 @@
 /// WASM32 condition, range, `in`, div/rem, coalesce, sync builtin, and drop-replace emitters.
 
 import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
-import wasm_reg: is_prom, alloc_i64, ld_loc, w_set_loc, ctz_u64, norm_const, const_u64
+import wasm_reg: is_prom, alloc_i64, ld_loc, w_set_loc, ctz_u64, norm_const, const_u64, ld_scalar_at, st_scalar_at
 
 inv_cmp(op uint) uint: bk_util.inv_cmp(op)
 
@@ -166,6 +166,9 @@ emit_div_rem(g *WGen, lhs_eid, rhs_eid, op, ty, eid uint, is_wloc bool, wloc uin
 emit_coalesce(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
  ot = g.sm.einfo[ex.a].ty
  if !g.sm.is_opt(ot) { wasm_expr.emit_val(g, ex.a, dst); return }
+ if ty == tys.T_VOID:
+  off = wasm_expr.emit_val_i32_off(g, ex.a); mem_op(&g.b, I32_LD8_U, 0, off); wasm_enc.op(&g.b, I32_EQZ)
+  begin_if(g, VOID); wasm_expr.emit_val(g, ex.b, NO); end_blk(g); return
  isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty); ae = g.sm.ctx.exprs[ex.a]
  if sc && drop_plan.expr_acts(g.sm, ex.a).1 == 0 && !drop_plan.has_temp(g.sm, ex.a) && ((ae.kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL) || ae.kind == EK_CALL):
   od = if ae.kind == EK_IDENT: g.loc_off[g.sm.einfo[ex.a].r1] else { td = alloc_tmp_ty(g, ot); wasm_expr.emit_val(g, ex.a, td); emit_drop_fp(g); td }

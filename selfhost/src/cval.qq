@@ -24,12 +24,13 @@ emit_base(g *CGen, eid uint, keep bool, pin bool=false) uses alloc mem:
 
 emit_lval(g *CGen, eid uint, keep bool=false, pin bool=false) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
- if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
+ if rk == RK_LOCAL { if trust { g.sm.einfo.ptr[eid].ty } != T_VOID: ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
  if rk == RK_SELF { ew(g, "qqv_self"); return }
  if rk == RK_GLOBAL { ew(g, "qqg_"); ewu(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
  if rk == RK_CONST_ARR { ew(g, "qqc_"); ewu(g, trust { g.sm.einfo.ptr[eid].r1 }); ew(g, ".a"); return }
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
  if rk == RK_CAPTURE:
+  if ei.ty == T_VOID: return
   ts = cty(g, ei.ty)
   if ei.r2 != 0: ew(g, "((") else: ew(g, "(*(")
   ew(g, ts)
@@ -45,8 +46,9 @@ emit_lval(g *CGen, eid uint, keep bool=false, pin bool=false) uses alloc mem:
   ew(g, g.sm.sfields[g.sm.structs[ei.r4].f_s + ei.r2].name); return
  if ex.kind == EK_DEREF:
   if g.sm.ty_size(ei.ty) == 0:
-   if !is_pure_expr(g, ex.a) { m = g.eb.len; emit_expr(g, ex.a); w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
-   ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return
+   if !is_pure_expr(g, ex.a): emit_discard(g, ex.a)
+   if ei.ty != T_VOID { ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})") }
+   return
   ew(g, "(*("); cframe.emit_operand(g,ex.a,pin); ew(g, "))"); return
  if ex.kind == EK_FIELD && rk == RK_FIELD:
   if g.sm.ty_size(ei.ty) == 0:
@@ -63,7 +65,7 @@ emit_lval(g *CGen, eid uint, keep bool=false, pin bool=false) uses alloc mem:
 
 emit_coerce(g *CGen, eid uint, to uint) uses alloc mem:
  fr = trust { g.sm.einfo.ptr[eid].ty }
- if to == NO || to == T_ERR || to == T_VOID || fr == T_ERR || fr == T_VOID || fr == to { emit_expr(g, eid); return }
+ if to == NO || to == T_ERR || to == T_VOID || fr == T_ERR || fr == to || (fr == T_VOID && g.sm.unwrap_opts(to) != T_VOID) { emit_expr(g, eid); return }
  a = g.sm.tys[fr]; b = g.sm.tys[to]
  if b.kind == K_OPT:
   if g.sm.ty_size(b.a) == 0:
@@ -151,13 +153,19 @@ _is_scalar_ty(g *CGen, ty uint) bool:
  if t.kind == K_BOOL || t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_PTR || t.kind == K_FNPTR: return true
  t.kind == K_ENUM && !g.sm.enums[t.a].is_tagged
 
+pkg emit_discard(g *CGen, eid uint) uses alloc mem:
+ m = g.eb.len; emit_expr(g, eid)
+ if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
+
 emit_expr(g *CGen, eid uint) uses alloc mem:
  m = g.eb.len; _emit_expr(g, eid)
  if g.sm.drops.pend_map.len > 0: drop_temp.c_push_pending(g, eid, m)
 
 _emit_expr(g *CGen, eid uint) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
- if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); emit_expr_acts(g, eid); return }
+ if rk == RK_LOCAL:
+  if trust { g.sm.einfo.ptr[eid].ty } != T_VOID: ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 })
+  emit_expr_acts(g, eid); return
  if rk == RK_NONE:
   k0 = trust { g.sm.ctx.exprs.ptr[eid].kind }
   if k0 == EK_INT { _ew_int(g, trust { g.sm.einfo.ptr[eid].ty }, trust { g.sm.ctx.exprs.ptr[eid].ival }); return }
@@ -294,17 +302,7 @@ _emit_expr(g *CGen, eid uint) uses alloc mem:
   if ii.ty != T_VOID { ew_tm(g, rt); ew(g, ".v") }
   return
  if k == EK_CATCH { _emit_catch(g, ex, ei); return }
- if k == EK_COALESCE:
-  lt = g.sm.einfo[ex.a].ty
-  if !g.sm.is_opt(lt) { emit_expr(g, ex.a); return }
-  m = g.eb.len; emit_expr(g, ex.a); tm = next_tmp(g); ot = next_tmp(g)
-  w(g, cty(g, lt)); wb(g, ' '); w_tm(g, ot); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-  w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\nif("); w_tm(g, ot); w(g, ".ok){")
-  if g.sm.ty_size(ei.ty) > 0 { w_tm(g, tm); wb(g, '='); w_tm(g, ot); w(g, ".v;") }
-  w(g, "}else{\n")
-  mr = g.eb.len; emit_coerce(g, ex.b, ei.ty)
-  if g.eb.len > mr { w_tm(g, tm); wb(g, '='); eb_flush(g, mr); wb(g, ';') }
-  w(g, "\n}\n"); ew_tm(g, tm); return
+ if k == EK_COALESCE { cgen_opt.emit_coalesce(g, ex.a, ex.b, ei.ty); return }
  ewb(g, '0')
 
 _is_pure_rhs(g *CGen, eid uint) bool:

@@ -13,6 +13,27 @@ alloc_i64(g *WGen) uint { s = g.wbase + g.wcur; g.wcur++; if g.wcur > g.wmax { g
 ld_self(g *WGen) uses alloc { if g.self_wloc != NO: w_lget(g, g.self_wloc) else: ld_fp(g, g.self_off) }
 ld_loc(g *WGen, lid, ty uint) uses alloc { if is_prom(g, lid): w_lget(g, g.loc_wloc[lid]) else { lget(&g.b, g.fp_loc); ld_scalar_at(g, ty, g.loc_off[lid]) } }
 
+// A void expression leaves no operand. Its address still gets consumed.
+pkg ld_scalar_at(g *WGen, ty, off uint) uses alloc:
+ sz = g.sm.ty_size(ty)
+ if sz == 0:
+  op(&g.b, DROP)
+  if ty != T_VOID: i64c(&g.b, 0)
+  return
+ sg = g.sm.is_signed(ty)
+ mem_op(&g.b,
+  if sz == 1: (if sg: I64_LD8_S else: I64_LD8_U)
+  elif sz == 2: (if sg: I64_LD16_S else: I64_LD16_U)
+  elif sz == 4: (if sg: I64_LD32_S else: I64_LD32_U)
+  else: I64_LD, 0, off)
+pkg st_scalar_at(g *WGen, ty, off uint) uses alloc:
+ sz = g.sm.ty_size(ty)
+ if sz == 0:
+  op(&g.b, DROP)
+  if ty != T_VOID: op(&g.b, DROP)
+  return
+ mem_op(&g.b, if sz == 1: I64_ST8 elif sz == 2: I64_ST16 elif sz == 4: I64_ST32 else: I64_ST, 0, off)
+
 w_set_loc(g *WGen, lid uint) uses alloc:
  wl = g.loc_wloc[lid]
  if lid < g.loc_i32.len && g.loc_i32[lid] != NO { ltee(&g.b, wl); wasm_enc.op(&g.b, I32_WRAP); w_lset(g, g.loc_i32[lid]) }
@@ -204,7 +225,8 @@ plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
  for i..g.loc_ty.len:
   if i < f.par_n:
    pt = g.sm.fparams[f.par_s + i].ty; fields = g.loc_used[i]
-   if _can_prom(g, i) { g.loc_wloc.push(sl); g.loc_off.push(NO) }
+   if pt == T_VOID { g.loc_wloc.push(NO); g.loc_off.push(NO) }
+   elif _can_prom(g, i) { g.loc_wloc.push(sl); g.loc_off.push(NO) }
    elif fields != 0 && (fields & _WHOLE) == 0 && g.loc_wr[i] == 0 && g.loc_nopin[i] == 0:
     // Snapshot the by-value fields on entry, before aliases can change the caller's header.
     g.loc_wloc.push(base + g.n_prom); g.loc_off.push(NO)

@@ -1,6 +1,7 @@
 /// WASM32 expression, lvalue, coercion, cast, binary-op, call, and builtin emission.
 
 import ast.*; import wasm_enc.*; import wasm_gen.*
+import wasm_reg: ld_scalar_at, st_scalar_at
 _F32_LD = 0x2a; _F64_LD = 0x2b; _F32_ST = 0x38; _F64_ST = 0x39; _F32_C = 0x43; _F64_C = 0x44; _I32_ROTR = 0x78; _I64_ROTR = 0x8a
 pkg emit_st_scalar(g *WGen, eid, ty, off uint) uses alloc mem:
  if g.sm.is_float(ty) { dbl = g.sm.tys[ty].a == 64; emit_fval(g, eid, dbl); mem_op(&g.b, if dbl: _F64_ST else: _F32_ST, 0, off); return }
@@ -143,7 +144,10 @@ _emit_idx_i32_off(g *WGen, eid uint, ex Expr, ei tys.ExprInfo) uint:
 
 emit_coerce(g *WGen, eid, to, dst uint) uses alloc mem:
  fr = g.sm.einfo[eid].ty
- if fr == tys.T_VOID || fr == tys.T_ERR { emit_val(g, eid, dst); if to != NO && to != tys.T_ERR && to != tys.T_VOID: i64c(&g.b, 0); return }
+ if fr == tys.T_ERR || (fr == tys.T_VOID && (to == NO || g.sm.unwrap_opts(to) != tys.T_VOID)):
+  emit_val(g, eid, dst)
+  if to != NO && to != tys.T_ERR && to != tys.T_VOID: i64c(&g.b, 0)
+  return
  if to == NO || to == tys.T_ERR || to == tys.T_VOID || fr == to { emit_val(g, eid, dst); return }
  a = g.sm.tys[fr]; b = g.sm.tys[to]
  if b.kind == tys.K_OPT { d = if dst != NO: dst else: alloc_tmp_ty(g, to); inn = b.a; emit_into_fp(g, eid, inn, d); lget(&g.b, g.fp_loc); i64c(&g.b, 1); mem_op(&g.b, I64_ST8, 0, d + g.sm.ty_size(inn)); fp_addr(g, d); return }
@@ -220,6 +224,7 @@ emit_fval(g *WGen, eid uint, dbl bool) uses alloc mem:
 _emit_float_lit(g *WGen, s str, ty uint) { f = consts.parse_f64(s); if g.sm.tys[ty].a == 32 { f3 = f as f32; i64c(&g.b, load(&f3 as *word) as uint) } else: i64c(&g.b, load(&f as *uint)) }
 _load_lval(g *WGen, eid, ty, dst uint):
  ei = g.sm.einfo[eid]
+ if ty == tys.T_VOID && (ei.rk in tys.RK_LOCAL,tys.RK_CAPTURE): return
  if ei.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, ei.r1) { w_lget(g, g.loc_wloc[ei.r1]); return }
  if ei.rk == tys.RK_SELF && g.self_wloc != NO { w_lget(g, g.self_wloc); return }
  if ei.rk == tys.RK_CAPTURE && ei.r2 != 0 { wasm_reg.ld_loc(g, 0, tys.T_U64); emit_wrap(g); mem_op(&g.b, I64_LD, 0, ei.r1 * 8); return }

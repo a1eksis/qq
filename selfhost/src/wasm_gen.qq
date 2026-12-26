@@ -1,6 +1,7 @@
 /// Direct AST-to-WASM32 binary module emitter, scanner, helpers, and entry point.
 
 import ast.*; import tys.*; import wasm_enc.*
+import wasm_reg: st_scalar_at
 struct WasmOut: ok bool, err str, data Buf, bindings wasm_bind.Bindings, web wasm_web_features.Features, roots Vec<uint>
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_d, cnt_d, cbase, cont_base uint
@@ -68,12 +69,9 @@ emit_copy_fp(g *WGen, doff, soff, n uint) uses alloc:
  if n == 1 || n == 2 || n == 4 || n == 8 { lget(&g.b, g.fp_loc); lget(&g.b, g.fp_loc); mem_op(&g.b, if n == 1: I64_LD8_U elif n == 2: I64_LD16_U elif n == 4: I64_LD32_U else: I64_LD, 0, soff); mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, doff); return }
  fp_addr_i32(g, doff); fp_addr_i32(g, soff); emit_copy_n(g, n)
 alloc_tmp(g *WGen, sz, al uint) uint { a = if al < 8: 8 elif al > 16: 16 else: al; off = pool.align_u(g.tcur, a); g.tcur = off + (if sz == 0: 8 else: sz); if g.tcur > g.tmax { g.tmax = g.tcur }; off }
-ld_scalar_at(g *WGen, ty, off uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { op(&g.b, DROP); i64c(&g.b, 0); return }; sg = g.sm.is_signed(ty); mem_op(&g.b, if sz == 1: (if sg: I64_LD8_S else: I64_LD8_U) elif sz == 2: (if sg: I64_LD16_S else: I64_LD16_U) elif sz == 4: (if sg: I64_LD32_S else: I64_LD32_U) else: I64_LD, 0, off) }
-st_scalar_at(g *WGen, ty, off uint) uses alloc { sz = g.sm.ty_size(ty); if sz == 0 { op(&g.b, DROP); op(&g.b, DROP); return }; mem_op(&g.b, if sz == 1: I64_ST8 elif sz == 2: I64_ST16 elif sz == 4: I64_ST32 else: I64_ST, 0, off) }
 tag_ld32_op(sz uint) uint: if sz == 1: I32_LD8_U elif sz == 2: I32_LD16_U else: I32_LD
 tag_ld64_op(sz uint) uint: if sz == 1: I64_LD8_U elif sz == 2: I64_LD16_U else: I64_LD32_U
 tag_st64_op(sz uint) uint: if sz == 1: I64_ST8 elif sz == 2: I64_ST16 else: I64_ST32
-
 norm_i64(g *WGen, ty uint) uses alloc:
  t = g.sm.tys[ty]
  if t.kind == K_BOOL { op(&g.b, I64_EQZ); op(&g.b, I32_EQZ); op(&g.b, I64_ZEXT32) }

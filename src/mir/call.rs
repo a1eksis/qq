@@ -125,16 +125,16 @@ impl Lowerer<'_> {
                 }
             }
             Builtin::Store => {
-                if args.len() >= 2 {
-                    let ptr = self.lower_scalar_ok(args[0].value)?;
-                    let et = types.elem_ty(self.c.ty_of(args[0].value)).unwrap_or(types.u64_);
-                    let vv = self.lower_expr_ok(args[1].value)?;
-                    let val = self.coerce_ok(vv, self.c.ty_of(args[1].value), et)?;
-                    if types.is_scalar(et) {
-                        self.emit(Inst::Store { addr: ptr, val: val.as_scalar(), bytes: self.scalar_bytes(et), volatile: true });
-                    } else {
-                        self.store_val(ptr, val, et);
-                    }
+                let [dst, src, ..] = args else { return Some(Val::Void); };
+                let ptr = self.lower_scalar_ok(dst.value)?;
+                let et = types.elem_ty(self.c.ty_of(dst.value)).unwrap_or(types.u64_);
+                let vv = self.lower_expr_ok(src.value)?;
+                if et == types.void { return Some(Val::Void); }
+                let val = self.coerce_ok(vv, self.c.ty_of(src.value), et)?;
+                if types.is_scalar(et) {
+                    self.emit(Inst::Store { addr: ptr, val: val.as_scalar(), bytes: self.scalar_bytes(et), volatile: true });
+                } else {
+                    self.store_val(ptr, val, et);
                 }
                 Val::Void
             }

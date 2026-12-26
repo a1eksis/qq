@@ -135,10 +135,6 @@ emit_block_val(g *CGen, s uint, n uint, rk, rid uint, rty uint, bbase uint = ast
   else: emit_stmt(g, lsid)
  emit_cleanups(g, base, sk); g.clean.len = base; w(g, "}\n")
 
-_emit_discard(g *CGen, eid uint):
- m = g.eb.len; emit_expr(g, eid)
- if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
-
 _writes(g *CGen, s, n, ty uint) bool:
  if n==0: return false
  st=g.sm.ctx.stmts[g.sm.ctx.ids[s+n-1]]
@@ -174,7 +170,7 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
  st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
  if g.debug && g.cur_fn != NO: cgen_trap.mark(g, g.sm.fns[g.cur_fn].file, st.line)
  if g.trace: diff_trace.c_emit_line(g, st.line)
- if k == SK_EXPR { _emit_discard(g, st.a); return }
+ if k == SK_EXPR { emit_discard(g, st.a); return }
  if k == SK_DECL { _emit_local(g, st.b, si.var_id, si.var_ty); return }
  if k == SK_ASSIGN { _emit_assign(g, sid, st, si); return }
  if k == SK_INCDEC:
@@ -266,7 +262,7 @@ _emit_return(g *CGen, eid uint):
   w(g, ";\n")
   _emit_ens_ret(g, rk, rid, sk); w(g, "}\n")
  else:
-  if eid != NO: _emit_discard(g, eid)
+  if eid != NO: emit_discard(g, eid)
   if g.trace: w(g, "{uint32_t qq_tl=qq_tr_line;\n")
   cgen_trap.contract(g, true)
   emit_cleanups(g, 0)
@@ -290,7 +286,7 @@ _pin_lval_eb(g *CGen, eid, tt uint, rhs uint=NO):
 
 _emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
  te = g.sm.ctx.exprs[st.a]
- if te.kind == EK_IDENT && te.s == "_" { _emit_discard(g, st.c); return }
+ if te.kind == EK_IDENT && te.s == "_" { emit_discard(g, st.c); return }
  if si.is_new { _emit_local(g, st.c, si.var_id, si.var_ty); return }
  tt = g.sm.einfo[st.a].ty
  if g.sm.ty_size(tt) == 0:
@@ -329,7 +325,9 @@ _emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
  if st.b == AO_QQ:
   w(g, "if(!("); eb_span_w(g, ml, nl); w(g, ").ok){\n")
   ut = g.sm.unwrap_opt(tt); mr = g.eb.len; emit_coerce(g, st.c, ut); nr = g.eb.len - mr
-  if g.sm.ty_size(ut) == 0 { w(g, "(void)("); eb_span_w(g, mr, nr); w(g, ");(") }
+  if g.sm.ty_size(ut) == 0:
+   if nr > 0 { w(g, "(void)("); eb_span_w(g, mr, nr); w(g, ");") }
+   wb(g, '(')
   else { wb(g, '('); eb_span_w(g, ml, nl); w(g, ").v="); eb_span_w(g, mr, nr); w(g, ";(") }
   eb_span_w(g, ml, nl); w(g, ").ok=1;\n}\n"); g.eb.len = ml; emit_stmt_acts(g, sid); return
  if st.b == AO_MAX || st.b == AO_MIN:
@@ -347,9 +345,7 @@ emit_if_val(g *CGen, id uint, rk, rid uint, rty uint) uses alloc mem:
   m = g.eb.len; emit_expr(g, d.cond); ctm = next_tmp(g)
   w(g, cty(g, ct)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif("); w_truthy_tm(g, ctm, ct); w(g, "){\n")
   fl = drop_plan.branch_act(g.sm, drop_plan.BR_IF, id); if fl != NO: w_flag_set(g, fl, 0)
-  vty = g.sm.if_ty[id]; vid = g.sm.if_var[id]; cframe.bind(g,vid,vty)
-  if g.sm.is_opt(ct) && g.sm.ty_size(vty) == 0 { cframe.empty(g,vty) } else { w_tm(g, ctm); if g.sm.is_opt(ct): w(g, ".v") }
-  w(g, ";\n"); push_imp(g, vid, true)
+  vid = g.sm.if_var[id]; cgen_opt.bind_cond(g, ct, vid, g.sm.if_ty[id], ctm); push_imp(g, vid, true)
  else { m = g.eb.len; emit_cond(g, d.cond); w(g, "if("); eb_flush(g, m); w(g, "){\n") }
  emit_block_val(g, d.th_s, d.th_n, rk, rid, rty, b0); wb(g, '}')
  for i..d.el_n:
@@ -358,9 +354,7 @@ emit_if_val(g *CGen, id uint, rk, rid uint, rty uint) uses alloc mem:
    m = g.eb.len; emit_expr(g, el.cond); ctm = next_tmp(g)
    w(g, cty(g, ect)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, m); w(g, ";\nif("); w_truthy_tm(g, ctm, ect); w(g, "){\n")
    fl = drop_plan.branch_act(g.sm, drop_plan.BR_ELIF, eid); if fl != NO: w_flag_set(g, fl, 0)
-   vty = g.sm.elif_ty[eid]; vid = g.sm.elif_var[eid]; cframe.bind(g,vid,vty)
-   if g.sm.is_opt(ect) && g.sm.ty_size(vty) == 0 { cframe.empty(g,vty) } else { w_tm(g, ctm); if g.sm.is_opt(ect): w(g, ".v") }
-   w(g, ";\n"); push_imp(g, vid, true)
+   vid = g.sm.elif_var[eid]; cgen_opt.bind_cond(g, ect, vid, g.sm.elif_ty[eid], ctm); push_imp(g, vid, true)
   else { m = g.eb.len; emit_cond(g, el.cond); w(g, "if("); eb_flush(g, m); w(g, "){\n") }
   emit_block_val(g, el.b_s, el.b_n, rk, rid, rty, eb0); wb(g, '}')
  if d.eb_n > 0 { w(g, "else"); emit_block_val(g, d.eb_s, d.eb_n, rk, rid, rty) }
@@ -368,11 +362,13 @@ emit_if_val(g *CGen, id uint, rk, rid uint, rty uint) uses alloc mem:
  w(g, "}\n")
 
 emit_match_val(g *CGen, scrut, a_s, a_n uint, rk, rid uint, rty uint) uses alloc mem:
- m = g.eb.len; emit_expr(g, scrut); sty = g.sm.einfo[scrut].ty
+ m = g.eb.len; sty = g.sm.einfo[scrut].ty
+ if sty == tys.T_VOID: emit_discard(g, scrut) else: emit_expr(g, scrut)
  deref = g.sm.is_ptr(sty) && g.sm.tys[g.sm.tys[sty].a].kind == tys.K_ENUM
  if deref: sty = g.sm.tys[sty].a
- st = next_tmp(g); wb(g, '{'); w(g, cty(g, sty)); wb(g, ' '); w_tm(g, st); wb(g, '=')
- if deref { w(g, "(*("); eb_flush(g, m); w(g, "))") } else: eb_flush(g, m)
+ st = next_tmp(g); wb(g, '{'); w(g, if sty == tys.T_VOID: "uint64_t" else: cty(g, sty)); wb(g, ' '); w_tm(g, st); wb(g, '=')
+ if sty == tys.T_VOID: wb(g, '0')
+ elif deref { w(g, "(*("); eb_flush(g, m); w(g, "))") } else: eb_flush(g, m)
  w(g, ";\n")
  for i..a_n:
   arm_idx = a_s + i; ar = g.sm.ctx.arms[arm_idx]; b0 = g.clean.len

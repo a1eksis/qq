@@ -1,5 +1,6 @@
 //! Call provenance, mutation and storage effects for the Safety CFG solver.
 use super::*;
+pub(super) use receiver::cell_reads;
 mod receiver;
 use receiver::{receiver_keys, slot_keys};
 mod reserved;

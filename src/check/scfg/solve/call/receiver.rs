@@ -267,3 +267,30 @@ mod tests {
 #[cfg(test)]
 #[path = "receiver/incoming_tests.rs"]
 mod incoming_tests;
+
+// A rejected Cell.get already diagnosed its receiver. Suppress only the same
+// invalidation on a uniquely bound result, keeping the solver's loans intact.
+pub(in super::super) fn cell_reads(c: &Checked, cfg: &Scfg, rows: &mut Vec<Diag>) {
+    use crate::check::safety::thread;
+    if rows.len() < 3 || !rows.iter().any(|d| d.kind == DIAG_CELL_VIEW) { return; }
+    for pair in cfg.ops.windows(2) {
+        let (get, bind) = (pair[0], pair[1]);
+        if get.kind != SC_CALL || bind.kind != SC_ASSIGN || get.dst == SC_NO || get.dst != bind.src
+            || get.block != bind.block || get.origin_expr != bind.origin_expr { continue; }
+        let key = place_key(cfg, bind.dst);
+        if key != root_only(key) || root_kind(key) != SC_ROOT_LOCAL { continue; }
+        let Some(fid) = direct_call_id(c, get.origin_expr) else { continue };
+        let f = &c.fns[fid as usize];
+        let Some(sid) = f.recv else { continue };
+        if f.name != "get" || f.module != c.types.structs[sid.0 as usize].module { continue; }
+        let Some(elem) = thread::cell_generic_elem(&c.types, &c.program.modules, sid, "Cell") else { continue };
+        if thread::is_view_free_ty(&c.types, &c.program.modules, elem, &mut Vec::new()) { continue; }
+        let receiver = place_key(cfg, get.place);
+        if key == receiver { continue; }
+        let Some(cause) = rows.iter().find(|d| d.kind == DIAG_VIEW_MUT && d.place == receiver
+            && (d.primary.file, d.primary.line, d.primary.col) == (get.span.file, get.span.line, get.span.col)) else { continue };
+        let (origin, invalidation) = (cause.origin, cause.invalidation);
+        if cfg.ops.iter().filter(|o| o.dst != SC_NO && root_key(cfg, o.dst) == key).count() != 1 { continue; }
+        rows.retain(|d| d.kind != DIAG_VIEW_MUT || d.place != key || d.origin != origin || d.invalidation != invalidation);
+    }
+}

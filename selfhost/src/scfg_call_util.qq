@@ -370,3 +370,33 @@ pkg store_install(sm *Sema, cfg const *Scfg, st *ScfgState, old const *Vec<ScfgD
     if pl==NO: pl=tgt
     _=st.add_dep(pl, d.target, d.gen, d.origin, d.kind, d.flags & (~1), d.storage_place, d.storage_tail)
  true
+
+// Keep the rejected receiver read and coalesce only its uniquely bound result.
+pkg cell_reads(sm *Sema, cfg const *Scfg, rows *Vec<ScfgDiag>) uses alloc:
+ if rows.len<3: return
+ cell=false
+ for d in rows { if d.kind==SC_DIAG_CELL_VIEW { cell=true; break } }
+ if !cell: return
+ for i in 1..cfg.ops.len:
+  get=cfg.ops[i-1]; bind=cfg.ops[i]
+  if get.kind!=SC_CALL || bind.kind!=SC_ASSIGN || get.dst==NO || get.dst!=bind.src || get.block!=bind.block || get.origin_expr!=bind.origin_expr: continue
+  key=place_key(cfg,bind.dst)
+  if key!=key_root_only(key) || key_root_kind(key)!=SC_ROOT_LOCAL: continue
+  elem=safety_flags.cell_method_elem(sm,resolved_callee_fid(sm,get.origin_expr),"Cell","get")
+  if elem==NO || safety_flags.is_view_free_ty0(sm,elem): continue
+  recv=place_key(cfg,get.place); cause=NO
+  if key==recv: continue
+  for j..rows.len:
+   d=rows[j]
+   if d.kind==SC_DIAG_VIEW_MUT && d.place==recv && scfg_assign.same_site(d.primary,get.span) { cause=j; break }
+  if cause==NO: continue
+  count=0
+  for op in cfg.ops { if op.dst!=NO && root_key(cfg,op.dst)==key: count++ }
+  if count!=1: continue
+  first=rows[cause]; n=0
+  for j..rows.len:
+   d=rows[j]
+   if d.kind==SC_DIAG_VIEW_MUT && d.place==key && d.origin==first.origin && d.invalidation==first.invalidation: continue
+   if j!=n: rows[n]=d
+   n++
+  rows.truncate(n)

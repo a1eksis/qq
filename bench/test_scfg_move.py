@@ -229,6 +229,20 @@ check(a,b const []uint):
         yield "stale_" + name, prefix + " c=Cursor{a}\n " + body + "\n", [("E130", 10, 9)]
 
 
+def check_cell_reads(binaries, folder):
+    from test_scfg_cutover_gate import cases as gate_cases
+
+    source = next(text for name, _, text in gate_cases() if name == "cell_view")
+    path = folder / "cell_view.qq"
+    path.write_text(source)
+    reports = [run(binary, path.relative_to(ROOT), False)[0] for binary in binaries]
+    compare(*reports)
+    # A read in a short-circuit successor carries the same cause as the rejected get.
+    reads = [(d["primary"]["line"], d["primary"]["col"], d["origin"]["line"], d["invalidation"]["line"])
+             for d in reports[0]["findings"] if d["code"] == "E130"]
+    assert reads == [(7, 6, 5, 6)], reads
+
+
 def check_owner_messages(binaries, folder):
     from cases import Case
     from safety_cfg_cutover import invoke
@@ -284,7 +298,8 @@ def main():
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="scfg_move_", dir=ROOT / "target") as folder:
         check_owner_messages(binaries, Path(folder))
-        total, failures = 1, 0
+        check_cell_reads(binaries, Path(folder))
+        total, failures = 2, 0
         for name, source, expected in checks():
             path = Path(folder) / (name + ".qq")
             path.write_text(source)

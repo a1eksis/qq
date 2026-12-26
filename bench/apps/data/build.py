@@ -1,7 +1,6 @@
 """Build the six Linux programs in a fresh work directory, outside the source tree."""
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from urllib.request import urlopen
@@ -9,7 +8,8 @@ from urllib.request import urlopen
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
-from apps.flagship import QQ_PROGRAMS, build_qq, compile_one, digest, source_sizes, source_snapshot
+from apps.flagship import (QQ_PROGRAMS, build_qq, compile_one, digest, source_revision, source_sizes,
+                           source_snapshot)
 from measure import require_tools, run
 
 QQ = "data.qq"
@@ -66,6 +66,7 @@ def qq_build(work, qq):
 
 def build(work, qq, local):
     require_tools(qq, "clang", "ld.lld", "cargo", "rustc", "go", "zig", "blood", "node", "strip", "taskset")
+    revision = source_revision()
     hashes = snapshot()
     compiler_hash = digest(qq)
     copies = MANIFESTS + [f for key in ("rust", "go", "blood") for f in SOURCES[key]]
@@ -105,7 +106,6 @@ def build(work, qq, local):
         raise ValueError("Incomplete build")
     if digest(qq) != compiler_hash or snapshot() != hashes or any(digest(work / f) != hashes[f] for f in copies):
         raise ValueError("Compiler, sources or manifests changed while building")
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
-    return dict(base_revision=head.stdout.strip(), tools=versions, python=sys.version, qq_sha256=compiler_hash,
+    return dict(base_revision=revision, tools=versions, python=sys.version, qq_sha256=compiler_hash,
                 sources=hashes, sizes=sizes, programs=programs, receipt=proof, safety=safety,
                 launcher_sha256=digest(work / "sample"), build_cpus=sorted(os.sched_getaffinity(0)))

@@ -52,6 +52,8 @@ Run these from the repository root on Linux x86-64 with `QQ_BIN` set as above.
 - [qq-gzip](gzip/README.md) streams a 200 MiB file into one gzip member with 32 KiB history across dynamic blocks. It checks every decoded output against the input. The [runner](gzip/README.md) and [pilot](gzip/PILOT.md) compare it with GNU gzip and Python zlib.
 - [qq-hash](hash/) streams SHA-256 and CRC-32 over 20,000 small files and 1 GiB of file data, then adds an HMAC-SHA-256 tag using the public benchmark key. Each executable measures `--no-fsync` and `--durable` modes.
 
+For qq-data and qq-rg, `prepare` unsets Rust flag and Cargo release profile environment overrides for the Rust build. Cargo still reads its configuration files. `prepared.json` lists the unset variables. Its `base_revision` is `null` for a source archive without a Git checkout.
+
 Check qq-data and qq-rg on small fixtures with Python 3.11+, Clang and GNU strip. Neither check downloads a dataset.
 
 ```sh

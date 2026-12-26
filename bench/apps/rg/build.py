@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
-from apps.flagship import build_qq, compile_one, digest, source_sizes, source_snapshot
+from apps.flagship import build_qq, compile_one, digest, source_revision, source_sizes, source_snapshot
 from measure import require_tools, run
 from checks import BYTE
 
@@ -47,6 +47,7 @@ def build(work, qq, header):
     require_tools(qq, "clang", "ld.lld", "rustc", "cargo", "go", "zig", "blood", "rg", "strip", "node")
     header = header.resolve(strict=True)
     lib = Path(run(["clang", "-print-file-name=libpcre2-8.so.0"]).stdout.strip()).resolve(strict=True)
+    revision = source_revision()
     hashes = snapshot()
     compiler_hash = digest(qq)
     copies = MANIFESTS + [f for k in ("rust", "blood") for f in SOURCES[k]]
@@ -88,7 +89,7 @@ def build(work, qq, header):
         raise ValueError("Compiler or sources changed during the build")
     if tuple(programs) != BYTE:
         raise ValueError("Incomplete build")
-    return dict(base_revision=run(["git", "rev-parse", "HEAD"]).stdout.strip(), python=sys.version,
+    return dict(base_revision=revision, python=sys.version,
                 tools=versions, sources=hashes, qq_sha256=compiler_hash, sizes=sizes, programs=programs,
                 receipt=receipt, safety=safety, build_cpus=sorted(os.sched_getaffinity(0)),
                 header_sha256=digest(header), pcre2=dict(path=str(lib), sha256=digest(lib)),

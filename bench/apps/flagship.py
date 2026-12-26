@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import time
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from agent_cost.compare_langs import tokenize_batch
@@ -12,11 +13,24 @@ from measure import run
 
 ROOT = Path(__file__).resolve().parents[2]
 QQ_PROGRAMS = ("qq",)
+_CARGO_ENV_UNSET = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                    "CARGO_TARGET_*_RUSTFLAGS", "CARGO_PROFILE_RELEASE_*")
 
 
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def source_revision():
+    # A source archive can be unpacked inside someone else's Git checkout.
+    git_dir = ROOT / ".git"
+    if not git_dir.exists():
+        return None
+    git_env = {key: value for key, value in os.environ.items() if key != "GIT_COMMON_DIR"}
+    git = run(["git", "--git-dir", git_dir, "--work-tree", ROOT, "rev-parse", "--verify", "HEAD"],
+              cwd=ROOT, env=git_env, ok_codes=(0, 128))
+    return git.stdout.strip() if git.returncode == 0 else None
 
 
 def source_snapshot(here, driver, manifests, sources):
@@ -62,18 +76,27 @@ def compile_one(work, name, args, cwd, artifact=None):
     exe = work / "bin" / name
     if artifact is None:
         args = [*args, "-o", exe]
+    cargo_release = Path(args[0]).name == "cargo" and "--release" in args
+    build_env = None
+    if cargo_release:
+        # Unset the overrides so Cargo can still read its configuration files.
+        build_env = {key: value for key, value in os.environ.items()
+                     if not any(fnmatchcase(key, pattern) for pattern in _CARGO_ENV_UNSET)}
     print(f"Building {name}", flush=True)
     start = time.monotonic_ns()
-    run(args, cwd=cwd)
+    run(args, cwd=cwd, env=build_env)
     elapsed = time.monotonic_ns() - start
     if artifact:
         shutil.copyfile(artifact, exe)
         exe.chmod(0o755)
     original = digest(exe)
     run(["strip", "--strip-all", exe])
-    return dict(argv=list(map(str, args)), cwd=str(cwd), compile_ns=elapsed,
-                built_sha256=original, sha256=digest(exe), bytes=exe.stat().st_size,
-                source=name)
+    result = dict(argv=list(map(str, args)), cwd=str(cwd), compile_ns=elapsed,
+                  built_sha256=original, sha256=digest(exe), bytes=exe.stat().st_size,
+                  source=name)
+    if cargo_release:
+        result["cargo_environment"] = dict(unset=list(_CARGO_ENV_UNSET))
+    return result
 
 
 def receipt(work, program, version):

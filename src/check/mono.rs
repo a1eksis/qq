@@ -140,7 +140,7 @@ impl Checker<'_> {
             TypeExpr::Void => self.types.void,
             TypeExpr::Named(n) => self.resolve_named_type(mi, n, span, subst, report),
             TypeExpr::Qual(m, n) => {
-                if let Some(tmi) = self.lookup_module(mi, m) && let Some(ty) = self.lookup_user_type(tmi, n) {
+                if let Some(tmi) = self.lookup_member_mod(mi, m, n) && let Some(ty) = self.lookup_user_type(tmi, n) {
                     let from_subst = subst.is_some_and(|s| s.values().any(|&v| v == ty));
                     if !from_subst && !n.contains('$') { self.check_privacy(mi, tmi, n, span, report); }
                     return ty;
@@ -150,7 +150,7 @@ impl Checker<'_> {
             }
             TypeExpr::Generic { module, name, args } => {
                 let tmi = match module {
-                    Some(m) => match self.lookup_module(mi, m) {
+                    Some(m) => match self.lookup_member_mod(mi, m, name) {
                         Some(t) => t,
                         None => { if report { self.diags.error("E102", span, format!("unknown type '{m}.{name}'")); } return self.types.error; }
                     },

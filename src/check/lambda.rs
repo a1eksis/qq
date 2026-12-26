@@ -32,7 +32,7 @@ impl Checker<'_> {
     pub(super) fn resolve_generic_type_node(&mut self, arena: &Arena, ctx: &FnCtx, base: ExprId, type_args: &[TypeExpr], span: Span) -> Option<TyId> {
         let (module, name) = match arena.get_expr(base).0 {
             Expr::Ident(n) => (None, n.clone()),
-            Expr::Field { base: mb, name } => { let (_, m) = self.as_mod_prefix(arena, ctx, *mb)?; (Some(m.to_string()), name.clone()) }
+            Expr::Field { base: mb, name } => { let (_, m) = self.as_mod_prefix(arena, ctx, *mb, name)?; (Some(m.to_string()), name.clone()) }
             _ => return None,
         };
         Some(self.resolve_type_ctx(arena, ctx, &TypeExpr::Generic { module, name, args: type_args.to_vec() }, span))
@@ -53,7 +53,7 @@ impl Checker<'_> {
                         .map(|tmi| (tmi, n.clone()))
                 }
             }
-            Expr::Field { base: mb, name } => self.as_mod_prefix(arena, ctx, *mb).and_then(|(tmi, _)| {
+            Expr::Field { base: mb, name } => self.as_mod_prefix(arena, ctx, *mb, name).and_then(|(tmi, _)| {
                 self.generic_fns[tmi].contains_key(name).then(|| (tmi, name.clone()))
             }),
             _ => None,

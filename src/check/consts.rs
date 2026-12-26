@@ -325,7 +325,7 @@ impl Checker<'_> {
             Expr::Field { base, name } => {
                 let (Expr::Ident(m), _) = arena.get_expr(*base) else { return None };
                 if self.declared_value(mi, m) { return None; }
-                let tmi = self.lookup_module(mi, m)?;
+                let tmi = self.lookup_member_mod(mi, m, name)?;
                 if !self.check_privacy(mi, tmi, name, span, report) { return None; }
                 self.resolve_local_type(tmi, name)
             }
@@ -365,7 +365,7 @@ impl Checker<'_> {
                     }
                     return Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None, false));
                 }
-                let tmi = self.lookup_module(mi, bn)?;
+                let tmi = self.lookup_member_mod(mi, bn, name)?;
                 let &(ct, raw, _) = self.consts[tmi].get(name)?;
                 if !self.check_privacy(mi, tmi, name, span, report) { return None; }
                 let ex = self.const_untyped[tmi].get(name).copied();
@@ -373,7 +373,7 @@ impl Checker<'_> {
             }
             Expr::Field { base: mb, name: en } => {
                 let (Expr::Ident(m), _) = arena.get_expr(*mb) else { return None };
-                let tmi = self.lookup_module(mi, m)?;
+                let tmi = self.lookup_member_mod(mi, m, en)?;
                 if !self.check_privacy(mi, tmi, en, span, report) { return None; }
                 if name == "len" && let Some(v) = self.const_array_len(tmi, en) { return Some(v); }
                 let &eid = self.enum_map[tmi].get(en)?;

@@ -241,7 +241,7 @@ impl Lowerer<'_> {
 
     fn resolve_pat_str_const(&self, name: &str) -> Option<u32> {
         let (ct, v) = if let Some((m, n)) = name.split_once('.') {
-            let &(ct, v, _) = self.c.consts.get(&(self.c.lookup_module(self.module, m)?, n.to_string()))?; (ct, v)
+            let &(ct, v, _) = self.c.consts.get(&(self.c.lookup_member_mod(self.module, m, n)?, n.to_string()))?; (ct, v)
         } else if let Some(&(ct, v, _)) = self.c.consts.get(&(self.module, name.to_string())) { (ct, v) }
         else { self.c.lookup_imported_const_entry(self.module, name)? };
         (ct == self.c.types.str_).then_some(v as u32)
@@ -251,12 +251,12 @@ impl Lowerer<'_> {
         let mut parts = name.split('.');
         let p0 = parts.next()?;
         match (parts.next(), parts.next()) {
-            (Some(p1), Some(p2)) => self.find_enum_variant(self.c.lookup_module(self.module, p0)?, p1, p2),
+            (Some(p1), Some(p2)) => self.find_enum_variant(self.c.lookup_member_mod(self.module, p0, p1)?, p1, p2),
             (Some(p1), None) => {
                 if let Some(eid) = enum_id {
                     if let Some(idx) = self.c.types.enums[eid.0 as usize].variant_index(name) { return Some(idx as u64); }
                 } else if let Some(v) = self.find_enum_variant(self.module, p0, p1) { return Some(v); }
-                let m = self.c.lookup_module(self.module, p0)?;
+                let m = self.c.lookup_member_mod(self.module, p0, p1)?;
                 self.c.consts.get(&(m, p1.to_string())).map(|x| x.1)
             }
             _ => {

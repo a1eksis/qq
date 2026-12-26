@@ -132,7 +132,7 @@ impl Checker<'_> {
             return self.check_generic_enum_ctor(ctx, tmi, en, name, call);
         }
         if self.diags.items.len() != prev_d { return self.check_args_untyped(ctx, call); }
-        if let Some((tmi, _)) = self.as_mod_prefix(call.arena, ctx, base) {
+        if let Some((tmi, _)) = self.as_mod_prefix(call.arena, ctx, base, name) {
             if let Some(rt) = self.try_mod_call(ctx, tmi, name, call) { return rt; }
             if ctx.report { self.suggest_name(ctx, call.arena.get_expr(call.callee).1, name, Some(tmi), true); }
             return self.check_args_untyped(ctx, call);
@@ -220,7 +220,7 @@ impl Checker<'_> {
                 else { self.resolve_imported_mod(ctx.module, en, span, ctx.report, Self::has_generic_enum).ok()?.map(|t| (t, en.as_str())) }
             }
             Expr::Field { base: mb, name: en } => {
-                let (tmi, _) = self.as_mod_prefix(arena, ctx, *mb)?;
+                let (tmi, _) = self.as_mod_prefix(arena, ctx, *mb, en)?;
                 if !self.generic_enums[tmi].contains_key(en) { return None; }
                 if !self.check_privacy(ctx.module, tmi, en, span, ctx.report) { return None; }
                 Some((tmi, en.as_str()))

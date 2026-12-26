@@ -58,7 +58,7 @@ impl Checker<'_> {
             const_arrays: Vec::new(),
             err_aliases: HashMap::new(),
             mod_names: HashMap::new(),
-            mod_aliases: HashMap::new(),
+            exports: Default::default(), mod_aliases: HashMap::new(),
             expr_ty: super::fx::ty_vec_to_std(self.expr_ty.clone(), ExprId),
             expr_err: HashMap::new(),
             expr_res: std::mem::take(&mut self.expr_res).into_iter().collect(),

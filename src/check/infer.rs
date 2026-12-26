@@ -308,7 +308,7 @@ impl Checker<'_> {
             // Type properties and .len can shadow a module with the same name.
             Expr::Field { base, name } if name != "len" && !super::reflect::is_any_type_prop(name) => {
                 let Expr::Ident(m) = arena.get_expr(*base).0 else { return None };
-                (self.lookup_module(module, m)?, name)
+                (self.lookup_member_mod(module, m, name)?, name)
             }
             _ => return None,
         };

@@ -261,7 +261,7 @@ impl Checker<'_> {
                 if self.const_array_map[ctx.module].contains_key(n) { return true; }
                 matches!(self.find_imported_mod_ro(ctx.module, n, Self::has_const_array), Ok(Some(_)))
             }
-            Expr::Field { base, name } => self.as_mod_prefix(arena, ctx, *base)
+            Expr::Field { base, name } => self.as_mod_prefix(arena, ctx, *base, name)
                 .is_some_and(|(tmi, _)| self.const_array_map[tmi].contains_key(name)),
             _ => false,
         }

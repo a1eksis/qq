@@ -235,9 +235,9 @@ impl Checker<'_> {
     }
 
     #[inline]
-    pub(super) fn as_mod_prefix<'a>(&self, arena: &'a Arena, ctx: &FnCtx, id: ExprId) -> Option<(usize, &'a str)> {
+    pub(super) fn as_mod_prefix<'a>(&self, arena: &'a Arena, ctx: &FnCtx, id: ExprId, item: &str) -> Option<(usize, &'a str)> {
         let (Expr::Ident(m), _) = arena.get_expr(id) else { return None };
-        (!self.is_value_ident(ctx, m)).then(|| self.lookup_module(ctx.module, m).map(|t| (t, m.as_str()))).flatten()
+        (!self.is_value_ident(ctx, m)).then(|| self.lookup_member_mod(ctx.module, m, item).map(|t| (t, m.as_str()))).flatten()
     }
 
     pub(super) fn resolve_dot_variant(&self, module: usize, vname: &str, exp_in: Option<TyId>) -> Option<(EnumId, usize)> {
@@ -278,7 +278,7 @@ impl Checker<'_> {
             }
             Expr::Field { base, name } => {
                 let Expr::Ident(m) = arena.get_expr(*base).0 else { return None };
-                let tmi = self.lookup_module(ctx.module, m)?;
+                let tmi = self.lookup_member_mod(ctx.module, m, name)?;
                 let ty = self.lookup_user_type(tmi, name)?;
                 self.check_privacy(ctx.module, tmi, name, span, ctx.report);
                 Some(ty)
@@ -304,7 +304,7 @@ impl Checker<'_> {
                 None => { let tmi = self.resolve_imported_mod(ctx.module, en, span, ctx.report, Self::has_enum).ok()??; *self.enum_map[tmi].get(en)? }
             },
             Expr::Field { base: mb, name: en } => {
-                let (tmi, _) = self.as_mod_prefix(arena, ctx, *mb)?;
+                let (tmi, _) = self.as_mod_prefix(arena, ctx, *mb, en)?;
                 let eid = *self.enum_map[tmi].get(en)?;
                 if !self.check_privacy(ctx.module, tmi, en, span, ctx.report) { return None; }
                 eid

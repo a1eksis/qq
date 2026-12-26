@@ -22,6 +22,7 @@ mod ffi;
 mod fstr;
 mod fx;
 mod imports;
+mod reexport;
 pub(crate) mod implicit;
 mod infer;
 mod iter_desugar;
@@ -272,6 +273,7 @@ pub struct Checked {
     pub err_aliases: HashMap<(usize, String), ErrSet>,
     pub mod_names: HashMap<String, usize>,
     /// Per-module import alias table: `(module_idx, alias) -> target_module_idx`.
+    exports: reexport::Exports,
     pub mod_aliases: HashMap<(usize, String), usize>,
     pub expr_ty: HashMap<ExprId, TyId>,
     pub expr_err: HashMap<ExprId, ErrSet>,
@@ -334,6 +336,7 @@ impl Checked {
             let ImportItems::List(items) = &imp.items else { continue };
             if !items.iter().any(|(n, _)| n == name) { continue; }
             let Some(tmi) = imp.target else { continue };
+            let tmi = self.exports.owner(tmi, name);
             if self.program.modules[tmi].hides(&self.program.modules[from_mod], name) { continue; }
             if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {
                 if sel.is_some_and(|(pm, _, _)| pm != tmi) { return None; }
@@ -345,6 +348,7 @@ impl Checked {
         for imp in &self.program.modules[from_mod].imports {
             if imp.items != ImportItems::All { continue; }
             let Some(tmi) = imp.target else { continue };
+            let tmi = self.exports.owner(tmi, name);
             if tmi == from_mod { continue; }
             if self.program.modules[tmi].hides(&self.program.modules[from_mod], name) { continue; }
             if let Some(&(ct, v, _)) = self.consts.get(&(tmi, name.to_string())) {

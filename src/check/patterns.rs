@@ -253,7 +253,7 @@ impl Checker<'_> {
     // or payload binding is always an explicit variant pattern.
     fn pattern_const(&mut self, ctx: &FnCtx, st: TyId, name: &str, span: Span) -> bool {
         let ty = if let Some((prefix, nm)) = name.split_once('.') {
-            let Some(mi) = self.lookup_module(ctx.module, prefix) else { return false };
+            let Some(mi) = self.lookup_member_mod(ctx.module, prefix, nm) else { return false };
             let Some(&(ty, _, _)) = self.consts[mi].get(nm) else { return false };
             if !self.check_privacy(ctx.module, mi, nm, span, ctx.report) { return true; }
             ty

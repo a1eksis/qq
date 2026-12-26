@@ -15,6 +15,7 @@ pub(super) struct Checker<'a> {
     pub const_str_map: FxMap<Vec<u8>, u32>,
     pub const_arrays: Vec<ConstArrayInfo>,
     pub const_array_map: Vec<FxMap<String, u32>>,
+    pub exports: reexport::Exports,
     pub sel_imports: Vec<FxMap<String, Vec<usize>>>,
     pub glob_imports: Vec<Vec<usize>>,
     pub err_aliases: FxMap<(usize, String), ErrSet>,
@@ -111,7 +112,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         types: TypeArena::new(), fns: Vec::new(), fn_bodies: Vec::new(),
         globals: Vec::new(), global_inferred: Vec::new(), globals_size: 0, externs: Vec::new(),
         consts: vec_fx(nm), const_untyped: vec_fx(nm), const_untyped_float: vec![FxSet::default(); nm], const_strs: Vec::new(), const_str_map: FxMap::default(), const_arrays: Vec::new(), const_array_map: vec_fx(nm),
-        sel_imports: vec_fx(nm), glob_imports: vec![Vec::new(); nm],
+        exports: reexport::Exports::default(), sel_imports: vec_fx(nm), glob_imports: vec![Vec::new(); nm],
         err_aliases: FxMap::default(), known_aliases: FxSet::default(),
         dup_decls: FxSet::default(), mod_names: FxMap::default(), modules: &[],
         mod_aliases: vec_fx(nm), struct_map: vec_fx(nm), enum_map: vec_fx(nm), iface_map: vec_fx(nm),
@@ -183,7 +184,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         types: c.types, fns: c.fns, fn_bodies: c.fn_bodies, globals: c.globals,
         globals_size: c.globals_size, externs: c.externs, consts: mod_maps_to_std(c.consts), const_strs: c.const_strs, const_arrays: c.const_arrays,
         err_aliases: fx_to_std(c.err_aliases), mod_names: fx_to_std(c.mod_names),
-        mod_aliases: mod_maps_to_std(c.mod_aliases), expr_ty: ty_vec_to_std(c.expr_ty, ExprId),
+        exports: c.exports, mod_aliases: mod_maps_to_std(c.mod_aliases), expr_ty: ty_vec_to_std(c.expr_ty, ExprId),
         expr_err: fx_to_std(c.expr_err), expr_res: fx_to_std(c.expr_res), call_arg_order: c.call_arg_order,
         drops: c.drops, fn_values: c.fn_values, erased_bounds: c.erased.bounds,
         thread_substs,
@@ -237,11 +238,6 @@ impl Checker<'_> {
             self.expr_has_err[id.0 as usize] = false;
             self.expr_err.remove(&id);
         }
-    }
-
-    #[inline]
-    pub(super) fn lookup_module(&self, from_mod: usize, name: &str) -> Option<usize> {
-        self.mod_aliases[from_mod].get(name).or_else(|| self.mod_names.get(name)).copied()
     }
 
     pub(super) fn register_tag_checked(&mut self, tag: &str, span: Span, report: bool) {

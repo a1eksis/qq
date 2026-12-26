@@ -166,7 +166,7 @@ impl Checker<'_> {
                     || self.resolve_prelude_mod(mi, n, Self::has_type).is_some()
             }
             Expr::Field { base, name } => {
-                matches!(arena.get_expr(*base).0, Expr::Ident(m) if self.lookup_module(mi, m).is_some_and(|tmi| self.has_type(tmi, name)))
+                matches!(arena.get_expr(*base).0, Expr::Ident(m) if self.lookup_member_mod(mi, m, name).is_some_and(|tmi| self.has_type(tmi, name)))
             }
             Expr::GenericRef { base, .. } => match arena.get_expr(*base).0 {
                 Expr::Ident(n) => {
@@ -175,7 +175,7 @@ impl Checker<'_> {
                         || self.resolve_prelude_mod(mi, n, Self::has_generic_type).is_some()
                 }
                 Expr::Field { base: mb, name } => {
-                    matches!(arena.get_expr(*mb).0, Expr::Ident(m) if self.lookup_module(mi, m).is_some_and(|tmi| self.has_generic_type(tmi, name)))
+                    matches!(arena.get_expr(*mb).0, Expr::Ident(m) if self.lookup_member_mod(mi, m, name).is_some_and(|tmi| self.has_generic_type(tmi, name)))
                 }
                 _ => false,
             },
@@ -208,11 +208,11 @@ impl Checker<'_> {
                 {
                     return true;
                 }
-                self.lookup_module(mi, bn).is_some_and(|tmi| self.consts[tmi].contains_key(name))
+                self.lookup_member_mod(mi, bn, name).is_some_and(|tmi| self.consts[tmi].contains_key(name))
             }
             Expr::Field { base: mb, name: en } => {
                 let Expr::Ident(m) = arena.get_expr(*mb).0 else { return false };
-                let Some(tmi) = self.lookup_module(mi, m) else { return false };
+                let Some(tmi) = self.lookup_member_mod(mi, m, en) else { return false };
                 self.enum_map[tmi].get(en).is_some_and(|&eid| self.enum_unit_variant(eid, name))
             }
             Expr::GenericRef { base: gb, .. } => {
@@ -224,7 +224,7 @@ impl Checker<'_> {
                             .and_then(|tmi| self.generic_enums[tmi].get(en))
                     }),
                     Expr::Field { base: mb, name: en } => match arena.get_expr(*mb).0 {
-                        Expr::Ident(m) => self.lookup_module(mi, m).and_then(|tmi| self.generic_enums[tmi].get(en)),
+                        Expr::Ident(m) => self.lookup_member_mod(mi, m, en).and_then(|tmi| self.generic_enums[tmi].get(en)),
                         _ => None,
                     },
                     _ => None,

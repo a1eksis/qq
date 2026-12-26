@@ -31,7 +31,7 @@ impl Checker<'_> {
             return self.finish_enum_val(ctx, id, eid, idx, as_callee, span);
         }
         if self.diags.items.len() != prev_d { return self.types.error; }
-        if let Some((tmi, _)) = self.as_mod_prefix(arena, ctx, base) {
+        if let Some((tmi, _)) = self.as_mod_prefix(arena, ctx, base, name) {
             if let Some(t) = self.check_mod_value(ctx, id, tmi, name, exp, span) { return t; }
             if ctx.report { self.suggest_name(ctx, span, name, Some(tmi), as_callee); }
             return self.types.error;

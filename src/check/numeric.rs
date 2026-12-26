@@ -74,7 +74,7 @@ impl Checker<'_> {
                 (!self.global_map[tmi].contains_key(n)).then(|| lookup(tmi, n)).flatten()
             }
             Expr::Field { base, name } => {
-                let (tmi, _) = self.as_mod_prefix(arena, ctx, *base)?;
+                let (tmi, _) = self.as_mod_prefix(arena, ctx, *base, name)?;
                 (!self.global_map[tmi].contains_key(name)).then(|| lookup(tmi, name)).flatten()
             }
             _ => None,

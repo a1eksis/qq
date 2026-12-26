@@ -306,7 +306,7 @@ impl Checker<'_> {
                     && let Member::Field { ty, .. } = fb.member { return Some(ty); }
                 let Expr::Ident(m) = arena.get_expr(*base).0 else { return None };
                 if bound(m) || self.module_value(ec.mi, m) { return None; }
-                let tmi = self.lookup_module(ec.mi, m)?;
+                let tmi = self.lookup_member_mod(ec.mi, m, name)?;
                 if self.hidden(ec.mi, tmi, name) { return None; }
                 self.lookup_user_type(tmi, name)
             }
@@ -321,7 +321,7 @@ impl Checker<'_> {
                     Expr::Field { base: mb, name } => {
                         let Expr::Ident(m) = arena.get_expr(*mb).0 else { return None };
                         if bound(m) || self.module_value(ec.mi, m) { return None; }
-                        let tmi = self.lookup_module(ec.mi, m)?;
+                        let tmi = self.lookup_member_mod(ec.mi, m, name)?;
                         if self.hidden(ec.mi, tmi, name) { return None; }
                         (tmi, name.clone())
                     }
@@ -372,7 +372,7 @@ impl Checker<'_> {
                 if name == "len" && let Some((CtVal::Str(b), rf)) = self.rf_eval_ct(arena, base, ec) {
                     return Some((CtVal::Int(b.len() as u64), rf));
                 }
-                if let Expr::Ident(m) = arena.get_expr(base).0 && !ec.in_scope(m) && let Some(tmi) = self.lookup_module(ec.mi, m)
+                if let Expr::Ident(m) = arena.get_expr(base).0 && !ec.in_scope(m) && let Some(tmi) = self.lookup_member_mod(ec.mi, m, &name)
                     && let Some(&(ct, raw, _)) = self.consts[tmi].get(&name)
                 {
                     if self.hidden(ec.mi, tmi, &name) { return None; }
@@ -437,7 +437,7 @@ impl Checker<'_> {
             Pattern::Range { lo, hi, inclusive } => if let CtVal::Int(v) = val { let iv = i128::from(*v); Some(if *inclusive { iv >= *lo && iv <= *hi } else { iv >= *lo && iv < *hi }) } else { None },
             Pattern::Variant { name, dot: false, binds } if binds.is_empty() => {
                 let (ct, raw) = if let Some((m, cn)) = name.split_once('.') {
-                    let tmi = self.lookup_module(mi, m)?;
+                    let tmi = self.lookup_member_mod(mi, m, cn)?;
                     let &(ct, raw, _) = self.consts[tmi].get(cn)?;
                     if self.hidden(mi, tmi, cn) { return None; }
                     (ct, raw)

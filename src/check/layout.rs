@@ -76,7 +76,7 @@ impl Checker<'_> {
                 None
             }
             ArrayLen::Prop(base, prop) => {
-                if let Some(tmi) = self.lookup_module(mi, base) {
+                if let Some(tmi) = self.lookup_member_mod(mi, base, prop) {
                     if let Some(&(ty, raw, _)) = self.consts[tmi].get(prop) {
                         if !self.check_privacy(mi, tmi, prop, span, report) { return None; }
                         if !self.types.is_int(ty) {
@@ -250,7 +250,7 @@ impl Checker<'_> {
         for (i, job) in jobs.iter().enumerate() {
             let Some(&(mi, d)) = job.as_ref() else { continue };
             let mut add = |owner: usize, name: &str| {
-                let find = |m: usize| names[m].get(name);
+                let find = |m: usize| names[self.exports.owner(m, name)].get(name);
                 if let Some(&id) = find(owner).or_else(|| self.sel_imports[owner].get(name)?.iter().find_map(|&m| find(m)))
                     .or_else(|| self.glob_imports[owner].iter().find_map(|&m| find(m))) {
                     deps[i].push(id);
@@ -301,7 +301,7 @@ impl Checker<'_> {
         match arena.get_expr(id).0 {
             Expr::Ident(name) => add(mi, name),
             Expr::Field { base, name } => {
-                if let Expr::Ident(module) = arena.get_expr(*base).0 && let Some(m) = self.lookup_module(mi, module) {
+                if let Expr::Ident(module) = arena.get_expr(*base).0 && let Some(m) = self.lookup_member_mod(mi, module, name) {
                     add(m, name);
                 }
                 self.const_deps(arena, mi, *base, add);
@@ -325,7 +325,7 @@ impl Checker<'_> {
                 match len {
                     ArrayLen::Const(name) => add(mi, name),
                     ArrayLen::Prop(name, prop) => {
-                        if let Some(m) = self.lookup_module(mi, name) { add(m, prop); }
+                        if let Some(m) = self.lookup_member_mod(mi, name, prop) { add(m, prop); }
                         add(mi, name);
                     }
                     ArrayLen::Expr(eid) => self.const_deps(arena, mi, *eid, add),

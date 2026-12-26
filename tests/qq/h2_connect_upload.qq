@@ -1,0 +1,123 @@
+import std/h2
+import std/hpack
+import std/bytes: read_u32_be
+import std/net
+import std/str
+import std/sync
+import std/vec
+
+struct _UploadPeer: ln *net.TcpListener, status, expected_wu, ok uint, cl0 bool
+
+_check_wire_length(block str,cl0 bool) bool uses alloc:
+ pool=str.buf_new(); fields=vec.new<hpack.Hdr>()
+ hpack.decode_block(block,8,&pool,&fields) !badhpack: return false
+ seen=false
+ for field in fields:
+  if hpack.hdr_name(pool.as_str(),field)!="content-length": continue
+  if seen||hpack.hdr_val(pool.as_str(),field)!="0": return false
+  seen=true
+ seen==cl0
+
+_serve_upload(raw uint) uses alloc io net sync:
+ a=raw as *_UploadPeer
+ srv=a.ln.accept() !_: { a.ok=0; return }
+ dl=net.deadline_after(2000) !_: { a.ok=0; srv.close(); return }
+ pre byte[24]; srv.read_exact_deadline(pre[..],dl) !_: { a.ok=0; srv.close(); return }
+ initial=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if initial.ftype!=h2.FT_SETTINGS||initial.sid!=0 { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl) !_: { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl) !_: { a.ok=0; srv.close(); return }
+ update=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if update.ftype!=h2.FT_WINUPD||update.sid!=0||update.payload.len!=4||read_u32_be(update.payload.as_str(),0)!=a.expected_wu { a.ok=0; srv.close(); return }
+ request=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if request.ftype!=h2.FT_HEADERS||request.sid!=1||request.flags!=h2.FL_END_HEADERS||!_check_wire_length(request.payload.as_str(),a.cl0) { a.ok=0; srv.close(); return }
+ b=str.buf_new(); hpack.enc_header(&b,":status",if a.status==200: "200" else: "403",false)
+ h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,b.as_str(),dl) !_: { a.ok=0; srv.close(); return }
+ next=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ while next.ftype==h2.FT_SETTINGS&&(next.flags&h2.FL_ACK)!=0:
+  next=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if a.status==200:
+  a.ok=(next.ftype==h2.FT_DATA&&next.sid==1&&next.flags==h2.FL_END_STREAM&&next.payload=="tunnel") as uint
+ else:
+  a.ok=(next.ftype==h2.FT_RST&&next.sid==1&&next.payload=="\x00\x00\x00\x08") as uint
+ srv.close()
+
+_reject_nonzero(cli *h2.H2Conn,cfg *h2.H2Config) bool uses alloc io net:
+ rq=h2.request("CONNECT","one.test:443","",""); rq.set_body("tunnel"); rq.header("Content-Length","6")
+ rejected=false
+ resp=cli.send_timeout(cfg,&rq,0,2000) !badh2 { rejected=true; h2.H2Resp{} } !_: h2.H2Resp{}
+ resp.close()
+ rejected&&!cli.dead&&cli.next_sid==1
+
+_exercise(status uint,cl0 bool=false,reject_nonzero bool=false) bool!net|badh2 uses alloc io net sync:
+ cfg=h2.default_config(); ln=net.listen("127.0.0.1",0)?
+ peer=_UploadPeer{ln=&ln status=status expected_wu=cfg.conn_window_update as uint ok=0 =cl0}
+ th=sync.spawn(_serve_upload,(&peer) as uint) !_: trap()
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,&cfg,2000)?
+ if reject_nonzero&&!_reject_nonzero(&cli,&cfg) { cli.close(); _=th.join(); ln.close(); return false }
+ rq=h2.request("CONNECT","one.test:443","",""); rq.set_body("tunnel")
+ if cl0: rq.header("Content-Length","0")
+ resp=cli.send_timeout(&cfg,&rq,0,2000) !_: h2.H2Resp{}
+ _=th.join(); result=peer.ok==1&&resp.status==status
+ resp.close(); cli.close(); ln.close(); result
+
+test "CONNECT tunnel bytes wait for a successful response":
+ assert(_exercise(200)?)
+
+test "Failed CONNECT cancels tunnel bytes without sending them":
+ assert(_exercise(403)?)
+
+test "CONNECT sends zero content length with queued tunnel bytes":
+ assert(_exercise(200,cl0=true)?)
+
+test "CONNECT rejects nonzero content length before using a stream":
+ assert(_exercise(200,reject_nonzero=true)?)
+
+test "Decoded CONNECT fields reject positive content length":
+ for length in ["0","6"]:
+  block=str.buf_new(); hpack.enc_header(&block,":method","CONNECT",false)
+  hpack.enc_header(&block,":authority","one.test:443",false); hpack.enc_header(&block,"content-length",length,false)
+  pool=str.buf_new(); fields=vec.new<hpack.Hdr>()
+  hpack.decode_block(block.as_str(),8,&pool,&fields)?
+  assert(h2.validate_req_headers(pool.as_str(),&fields)==(length=="0"))
+
+struct _HalfPeer: ln *net.TcpListener, expected_wu, ok uint
+
+_serve_half(raw uint) uses alloc io net sync:
+ a=raw as *_HalfPeer
+ srv=a.ln.accept() !_: { a.ok=0; return }
+ dl=net.deadline_after(2000) !_: { a.ok=0; srv.close(); return }
+ pre byte[24]; srv.read_exact_deadline(pre[..],dl) !_: { a.ok=0; srv.close(); return }
+ initial=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if initial.ftype!=h2.FT_SETTINGS||initial.sid!=0 { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"\x00\x04\x00\x00\x00\x03",dl) !_: { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl) !_: { a.ok=0; srv.close(); return }
+ update=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if update.ftype!=h2.FT_WINUPD||update.sid!=0||update.payload.len!=4||read_u32_be(update.payload.as_str(),0)!=a.expected_wu { a.ok=0; srv.close(); return }
+ request=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if request.ftype!=h2.FT_HEADERS||request.sid!=1||(request.flags&h2.FL_END_STREAM)!=0 { a.ok=0; srv.close(); return }
+ b=str.buf_new(); hpack.enc_header(&b,":status","200",false)
+ h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,b.as_str(),dl) !_: { a.ok=0; srv.close(); return }
+ first=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ while first.ftype==h2.FT_SETTINGS&&(first.flags&h2.FL_ACK)!=0:
+  first=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ if first.ftype!=h2.FT_DATA||first.sid!=1||first.flags!=0||first.payload!="tun" { a.ok=0; srv.close(); return }
+ h2.write_frame_deadline(&srv,h2.FT_WINUPD,0,1,"\x00\x00\x00\x03",dl) !_: { a.ok=0; srv.close(); return }
+ last=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ while last.ftype==h2.FT_SETTINGS&&(last.flags&h2.FL_ACK)!=0:
+  last=h2.read_frame_deadline(&srv,16384,dl) !_: { a.ok=0; srv.close(); return }
+ a.ok=(last.ftype==h2.FT_DATA&&last.sid==1&&last.flags==h2.FL_END_STREAM&&last.payload=="nel") as uint
+ srv.close()
+
+_exercise_half_close() bool!net|badh2 uses alloc io net sync:
+ cfg=h2.default_config(); ln=net.listen("127.0.0.1",0)?
+ peer=_HalfPeer{ln=&ln expected_wu=cfg.conn_window_update as uint ok=0}
+ th=sync.spawn(_serve_half,(&peer) as uint) !_: trap()
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,&cfg,2000)?
+ rq=h2.request("CONNECT","one.test:443","",""); rq.set_body("tunnel")
+ failed=false; resp=cli.send_timeout(&cfg,&rq,0,2000) !_: { failed=true; h2.H2Resp{} }
+ _=th.join(); result=!failed&&peer.ok==1&&resp.status==200
+ resp.close(); cli.close(); ln.close(); result
+
+test "CONNECT upload continues after the response half closes":
+ assert(_exercise_half_close()?)

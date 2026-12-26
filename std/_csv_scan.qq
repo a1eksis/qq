@@ -1,5 +1,8 @@
 /// Internal checked scans for the streaming CSV reader.
 
+import std/str_int
+import std/str_scan
+
 const _WINDOW = 65536
 const _ONES uint = 0x0101_0101_0101_0101
 const _QUOTE=_ONES*'"'; const _CR=_ONES*'\r'; const _LF=_ONES*'\n'
@@ -18,7 +21,18 @@ pkg u64_field(s str,pos uint,d byte) ?(uint,uint,bool):
  start=pos+(quoted as uint)
  count=s.len-start; count min=19
  i=start; v=0
- for c in s[start..start+count]:
+ if !quoted&&count>=8:
+  prefix=s[start..start+8]
+  if prefix[3]-'0'<=9&&prefix[4]-'0'<=9:
+   x=str_scan.u64_at(prefix,0); digits=x^str_int.EIGHT_ZEROS; bad=str_int.nondigits(digits)
+   if bad==0:
+    v=str_int.swar8(digits); i+=8
+   else:
+    // Valid lower lanes cannot carry into the first nondigit lane.
+    n=ctz(bad)>>3
+    if n>=5&&(x>>(n*8)) as byte==d:
+     return (str_int.swar8(str_int.head_digits(x,n)),i+n+1,true)
+ for c in s[i..start+count]:
   digit=(c-'0') as uint
   if digit>9: break
   v=v*10+digit; i++

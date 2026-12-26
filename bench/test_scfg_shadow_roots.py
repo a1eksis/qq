@@ -29,6 +29,23 @@ def check(binary, folder, files, expected, globals_expected, should_ok):
     return report
 
 
+def check_standard_root(binary, source, *, clean):
+    options = dict(cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+                   capture_output=True, text=True, timeout=60)
+    result = subprocess.run([binary, "check", "--no-cache", "--json", "--safety-cfg-shadow", str(source)], **options)
+    data = json.loads(result.stdout)
+    report = data["safety_cfg_shadow"]
+    assert result.returncode == 0 and data["ok"] and report["ok"], (binary, source, data)
+    assert report["fns_total"] > 0, (binary, source, report)
+    assert report["fns_total"] == report["fns_lowered"] == report["fns_solved"], (binary, source, report)
+    assert report["replay_ok"] and report["summaries_converged"], (binary, source, report)
+    assert not data.get("errors"), (binary, source, data)
+    assert all((ROOT / row["primary"]["file"]).resolve() == source for row in report["findings"]), (binary, source, report)
+    if clean:
+        assert report["findings_count"] == 0, (binary, source, report)
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage0", type=Path, default=ROOT / "target/release/qqc")
@@ -67,7 +84,11 @@ def main():
             pair = [check(binary, folder, files, expected, globals_expected, should_ok) for binary in binaries]
             if should_ok:
                 compare(*pair)
-        print(f"PASS {len(cases)} paired shadow root selections")
+    for name, clean in (("sort_radix", True), ("str", False)):
+        pair = [check_standard_root(binary, ROOT / "std" / (name + ".qq"), clean=clean) for binary in binaries]
+        compare(*pair)
+    print(f"PASS {len(cases)} paired shadow root selections")
+    print("PASS 2 explicit standard-library roots")
 
 
 if __name__ == "__main__":

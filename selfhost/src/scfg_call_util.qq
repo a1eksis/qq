@@ -11,16 +11,23 @@ pkg call_receiver_expr(sm *Sema, op ScfgOp) uint:
  ce=sm.ctx.exprs[ce_id]
  if ce.kind==EK_FIELD: ce.a else: NO
 
+pkg direct_vector_field(sm *Sema, key, ty uint) bool:
+ field=key_field_tag(key)
+ if key_root_kind(key)!=SC_ROOT_PARAM || field==0 || field>31 || (key & (1<<52))!=0: return false
+ ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && sm.vec_buf_elem(ty)!=NO && sm.structs[sm.tys[ty].a].name!="Buf"
+
 pkg receiver_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, out *Vec<uint>) uses alloc:
- expr=call_receiver_expr(sm,op); strings=false
+ expr=call_receiver_expr(sm,op); vector=false
  if expr<sm.einfo.len && cfg.fn_id<sm.fns.len:
   ty=sm.einfo[expr].ty
-  if ty<sm.tys.len && sm.is_ptr(ty) && sm.vec_buf_elem(ty)==T_STR:
-   sid=sm.tys[sm.tys[ty].a].a; fid=resolved_callee_fid(sm,op.origin_expr)
-   strings=fid<sm.fns.len && sm.fns[fid].recv==sid && sm.fns[fid].module==sm.structs[sid].module
- slot_keys(sm,cfg,st,op.place,expr,out,strings)
+  key=place_key(cfg,op.place)
+  if ty<sm.tys.len && (if sm.is_ptr(ty): sm.vec_buf_elem(ty)==T_STR else: direct_vector_field(sm,key,ty)):
+   if sm.is_ptr(ty): ty=sm.tys[ty].a
+   sid=sm.tys[ty].a; fid=resolved_callee_fid(sm,op.origin_expr)
+   vector=fid<sm.fns.len && sm.fns[fid].recv==sid && sm.fns[fid].module==sm.structs[sid].module
+ slot_keys(sm,cfg,st,op.place,expr,out,vector)
 
-pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, out *Vec<uint>, strings bool=false) uses alloc:
+pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, out *Vec<uint>, vector bool=false) uses alloc:
  out.clear()
  out.push(place_key(cfg, pid))
  expr_key=if expr!=NO: expr_place_key(sm, cfg.fn_id, expr) else: NO
@@ -39,10 +46,8 @@ pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, ou
   k=out[i]; i++
   base=slot_base(&st.deps,k)
   for d in st.deps:
-   // Retained input bytes do not identify a Vec<str> receiver.
-   if strings && d.place==k && d.kind==0 && (d.flags&1)==0 && d.storage_place==0 && key_root_kind(d.target)==SC_ROOT_PARAM && d.target==key_root_only(d.target):
-    slot=d.target & 0x00ffffff; f const *FnInfo=&sm.fns[cfg.fn_id]
-    if slot>0 && slot<=f.par_n && sm.fparams[f.par_s+slot-1].ty==T_STR: continue
+   if vector && ((d.place==k && d.kind==0 && input_string(sm,cfg,d)) ||
+                 (k==out[0] && key_root_only(d.place)==key_root_only(k) && string_field(sm,cfg,d))): continue
    target=slot_target(k,d,base)
    if target!=NO && !safety_util.has_u(out,target): out.push(target)
 

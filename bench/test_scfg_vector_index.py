@@ -28,6 +28,22 @@ f(s str) uses alloc:
     yield "set_subslice", descriptor + " v.set(0,v.as_slice()[0][..1])\n", "alias"
     yield "array", prefix + " v.push([v.as_slice()[0]][0])\n", "alias"
     yield "branch", prefix + ' v.push(if s.len>0: v.as_slice()[0] else: "a")\n', "alias"
+    yield "retained_fields", """import std/vec
+struct Out: ids vec.Vec<uint>, name str, texts vec.Vec<str>
+parse(raw str,out *Out) uses alloc:
+ for i..2:
+  part=raw[..]
+  out.ids.push(i)
+  if i==0: out.name=part
+  else: out.texts.push(part)
+""", "pass"
+    yield "retained_field_table", """import std/vec
+struct Out: ids vec.Vec<uint>, name str, texts vec.Vec<str>
+use_part(raw str,out *Out) uses alloc:
+ out.name=raw[..]
+ out.texts.push(raw[..])
+ out.texts.push(out.texts.as_slice()[0])
+""", "alias"
     yield "other_arm", prefix + """ w=vec.new<str>()
  w.push("y")
  v.push(if s.len>0: w.as_slice()[0] else: v.as_const_slice()[0])

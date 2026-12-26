@@ -49,6 +49,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
         else if mutates && !direct_ptr { st.inval(pk, span, arena); }
     }
     if !pointer && !owner_slice && !closes { return; }
+    let vector = !closes && expr_ty(c, eid).is_some_and(|ty| receiver::direct_vector_field(c, pk, ty));
     let mut frontier = vec![pk];
     if rk != pk { frontier.push(rk); }
     let initial = frontier.len();
@@ -61,6 +62,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
             let d = st.deps[j];
             if d.target == current || d.target == pk || d.target == rk
                 || (!pointer && !owner_slice && d.kind == 0) { continue; }
+            if vector && index <= initial && root_only(d.place) == rk && string_field(c, cfg, d) { continue; }
             let Some(tgt) = receiver::slot_target(current, d, base) else { continue };
             if frontier.contains(&tgt) { continue; }
             frontier.push(tgt);
@@ -451,7 +453,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             if view_arg(arg) && !recv.is_some_and(|id| byte_buffer_method(c, id)) {
                 // Retained elements can share a source without pointing into the vector's storage.
                 let elements = local_vector_storage(c, cfg, st, op, recv);
-                assign::check_owner(st, cfg, place_key(cfg, op.place), place_key(cfg, arg_place(i)), elements, op.span, out);
+                assign::check_owner(c, st, cfg, place_key(cfg, op.place), place_key(cfg, arg_place(i)), elements, op.span, out);
             }
         }
     }

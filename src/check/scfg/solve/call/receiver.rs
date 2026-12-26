@@ -1,22 +1,31 @@
 //! Separate receiver backing lifetimes from field mutation epochs.
 use super::*;
 
+pub(super) fn direct_vector_field(c: &Checked, key: u64, ty: crate::types::TyId) -> bool {
+    root_kind(key) == SC_ROOT_PARAM && (1..=31).contains(&field_tag(key)) && key & (1 << 52) == 0
+        && c.vec_buf_elem(ty).is_some_and(|(sid, ptr, _)| !ptr && c.types.structs[sid.0 as usize].name != "Buf")
+}
+
 pub(super) fn receiver_keys(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp) -> Vec<u64> {
     let expr = receiver(c, op);
-    let strings = expr.and_then(|id| c.vec_buf_elem(c.ty_of(id))).is_some_and(|(sid, ptr, elem)| {
-        ptr && matches!(c.types.get(elem), Ty::Str) && direct_call_id(c, op.origin_expr).is_some_and(|fid| {
+    let key = place_key(cfg, op.place);
+    let vector = expr.is_some_and(|id| {
+        let ty = c.ty_of(id);
+        let Some((sid, ptr, elem)) = c.vec_buf_elem(ty) else { return false };
+        let eligible = if ptr { matches!(c.types.get(elem), Ty::Str) } else { direct_vector_field(c, key, ty) };
+        eligible && direct_call_id(c, op.origin_expr).is_some_and(|fid| {
             let f = &c.fns[fid as usize];
             f.recv == Some(sid) && f.module == c.types.structs[sid.0 as usize].module
         })
     });
-    collect_keys(c, cfg, st, op.place, expr, strings)
+    collect_keys(c, cfg, st, op.place, expr, vector)
 }
 
 pub(super) fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>) -> Vec<u64> {
     collect_keys(c, cfg, st, pid, expression, false)
 }
 
-fn collect_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>, strings: bool) -> Vec<u64> {
+fn collect_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>, vector: bool) -> Vec<u64> {
     let mut keys = vec![place_key(cfg, pid)];
     if let Some(id) = expression {
         let expression_key = alias::expr_key(c, cfg, id, 0);
@@ -29,13 +38,9 @@ fn collect_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Optio
         index += 1;
         let base = slot_base(&st.deps, key);
         for &d in &st.deps {
-            // Vec<str> retains the input bytes without making them a receiver.
-            if strings && d.place == key && d.kind == 0 && !d.address && d.storage.is_none()
-                && root_kind(d.target) == SC_ROOT_PARAM && d.target == root_only(d.target)
-                && let Some(i) = (d.target as usize & 0x00ff_ffff).checked_sub(1)
-                && cfg.function(c).and_then(|f| f.params.get(i)).is_some_and(|p| matches!(c.types.get(p.1), Ty::Str)) {
-                continue;
-            }
+            // A retained string shares the lifetime of the input bytes.
+            if vector && (d.place == key && d.kind == 0 && input_string(c, cfg, d)
+                || key == keys[0] && root_only(d.place) == root_only(key) && string_field(c, cfg, d)) { continue; }
             if let Some(target) = slot_target(key, d, base) && !keys.contains(&target) {
                 keys.push(target);
             }

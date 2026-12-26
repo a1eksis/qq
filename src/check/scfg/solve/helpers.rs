@@ -133,6 +133,27 @@ pub(super) fn adjacent_anchor(cfg: &Scfg, st: &State, key: u64, d: Dep) -> bool 
         && copy.place != SC_NO && copy.span == d.origin && place_key(cfg, copy.dst) == key && place_key(cfg, copy.place) == d.target
 }
 
+// A string retained in a record or vector borrows the input bytes. Its
+// descriptor is not an address through which that input can be replaced.
+pub(super) fn input_string(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
+    if d.address || d.storage.is_some() || d.kind > 1 || root_kind(d.target) != SC_ROOT_PARAM
+        || d.target != root_only(d.target) { return false; }
+    let Some(i) = (d.target as usize & 0x00ff_ffff).checked_sub(1) else { return false };
+    cfg.function(c).and_then(|f| f.params.get(i)).is_some_and(|p| matches!(c.types.get(p.1), Ty::Str))
+}
+
+pub(super) fn string_field(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
+    let field = field_tag(d.place);
+    if !(1..=31).contains(&field) || d.place & (1 << 52) != 0 || root_kind(d.place) != SC_ROOT_PARAM
+        || !input_string(c, cfg, d) { return false; }
+    let Some(i) = (d.place as usize & 0x00ff_ffff).checked_sub(1) else { return false };
+    let Some(p) = cfg.function(c).and_then(|f| f.params.get(i)) else { return false };
+    let Some((sid, true)) = c.types.struct_id_of(p.1) else { return false };
+    let Some(f) = c.types.structs[sid.0 as usize].fields.get(field as usize - 1) else { return false };
+    matches!(c.types.get(f.ty), Ty::Str)
+        || c.vec_buf_elem(f.ty).is_some_and(|(_, ptr, elem)| !ptr && matches!(c.types.get(elem), Ty::Str))
+}
+
 // A by-value Vec or Buf parameter owns its allocation until it is moved or dropped.
 pub(super) fn parameter_backing(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
     if d.generation != 0 || !d.physical() || root_kind(d.target) != SC_ROOT_PARAM || d.target != root_only(d.target) { return false; }

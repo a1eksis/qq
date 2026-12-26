@@ -59,6 +59,26 @@ struct ScfgDep:
 
 pkg dep_physical(d ScfgDep) bool: (d.flags & 4)==0 && d.kind!=3
 pkg dep_closes_target(d ScfgDep) bool: dep_physical(d) && d.kind<SC_DEP_TABLE
+// String descriptors retain input bytes without making them writable through the descriptor.
+pkg input_string(sm *Sema, cfg const *Scfg, d ScfgDep) bool:
+ if (d.flags & 1)!=0 || d.storage_place!=0 || d.kind>1 || key_root_kind(d.target)!=SC_ROOT_PARAM || d.target!=key_root_only(d.target) || cfg.fn_id>=sm.fns.len: return false
+ i=d.target & 0x00ffffff; f const *FnInfo=&sm.fns[cfg.fn_id]
+ i>0 && i<=f.par_n && sm.fparams[f.par_s+i-1].ty==T_STR
+
+pkg string_field(sm *Sema, cfg const *Scfg, d ScfgDep) bool:
+ field=key_field_tag(d.place)
+ if field==0 || field>31 || (d.place & (1<<52))!=0 || key_root_kind(d.place)!=SC_ROOT_PARAM || !input_string(sm,cfg,d): return false
+ i=d.place & 0x00ffffff; f const *FnInfo=&sm.fns[cfg.fn_id]
+ if i==0 || i>f.par_n: return false
+ ty=sm.fparams[f.par_s+i-1].ty
+ if ty>=sm.tys.len || !sm.is_ptr(ty): return false
+ ty=sm.tys[ty].a
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[ty].a]
+ if field>si.f_n: return false
+ t=sm.sfields[si.f_s+field-1].ty
+ t==T_STR || (t<sm.tys.len && !sm.is_ptr(t) && sm.vec_buf_elem(t)==T_STR)
+
 pkg dep_lifetime(d ScfgDep) bool: (d.flags & 4)==0
 
 /// Per-place invalidation/move/close provenance span.

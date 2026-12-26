@@ -302,7 +302,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             let dst_owner = cfg.places.get(op.dst as usize).is_some_and(|p| {
                 p.projection_len > 0 && cfg.projections.get(p.projection_start as usize).is_some_and(|p| p.kind == SC_PROJ_FIELD)
             }) && (op.flags == SC_VIEW_STORE || is_view_expr(c, op.origin_expr));
-            assign::check_self(st, cfg, dk, sk, dst_owner, op.span, emit_it, out);
+            if emit_it && dst_owner { assign::check_owner(c, st, cfg, dk, sk, false, op.span, out); }
             if dk == u64::MAX { return; }
             let projected = cfg.places.get(op.dst as usize).is_some_and(|p| p.projection_len > 0);
             if root_kind(drk) != SC_ROOT_TEMP || projected {
@@ -387,7 +387,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             let dst_owner = cfg.places.get(op.dst as usize).is_some_and(|p| {
                 p.projection_len > 0 && cfg.projections.get(p.projection_start as usize).is_some_and(|p| p.kind == SC_PROJ_FIELD)
             });
-            assign::check_self(st, cfg, dk, sk, dst_owner, op.span, emit_it, out);
+            if emit_it && dst_owner { assign::check_owner(c, st, cfg, dk, sk, false, op.span, out); }
             drop_mut::apply(c, cfg, st, sum, facts, op, emit_it.then_some(out));
             let scalar_move = op.subkind == 1 && unpack_ty(c, op).is_some_and(|t| !is_view_ty(c, t) && !facts.owns(t));
             if dk != u64::MAX {

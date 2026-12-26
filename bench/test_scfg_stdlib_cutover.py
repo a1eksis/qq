@@ -61,10 +61,6 @@ def main():
     args = parser.parse_args()
     sdk = args.std.resolve()
     source = sdk / "str.qq"
-    lines = source.read_text().splitlines()
-    start, = [i for i, line in enumerate(lines, 1) if line.startswith("Buf.take(")]
-    end = next((i for i, line in enumerate(lines[start:], start + 1)
-                if line and not line[0].isspace()), len(lines) + 1)
     with tempfile.TemporaryDirectory(prefix="qq_scfg_buf_take_") as tmp:
         reuse, stale = (Path(tmp) / name for name in ("reuse.qq", "stale.qq"))
         reuse.write_text(REUSE)
@@ -73,8 +69,7 @@ def main():
         pointer.write_text(POINTER)
         for compiler in (args.stage0.resolve(), args.selfhost.resolve()):
             marker, errors = check(compiler, source, sdk)
-            body = [row for row in errors if Path(row["file"]).resolve() == source and start <= row["line"] < end]
-            assert not body, (compiler, body)
+            assert not errors, (compiler, source, errors)
             _, errors = check(compiler, reuse, sdk)
             assert all(Path(row["file"]).name != reuse.name for row in errors), (compiler, errors)
             _, errors = check(compiler, stale, sdk)

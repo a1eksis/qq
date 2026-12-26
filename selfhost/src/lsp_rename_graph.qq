@@ -1,23 +1,61 @@
 /// Bounded workspace discovery for references and semantic rename.
 import ast.*
 
-_root(raw str,out *Vec<Buf>,win bool,seen *map.StrMap,sp *pool.Pool) uses alloc mem:
+_root(raw str,win bool,sp *pool.Pool) str uses alloc mem:
  text=Buf{}
- if !json.parser(raw).parse_str(&text): return
+ if !json.parser(raw).parse_str(&text): return ""
  path=Buf{}
- if !lsp_uri.decode(text.as_str(),&path,win): return
- normalized=source_path.logical(sp,path.as_str(),win)
- if seen.has(normalized): return
- seen.set(normalized,1)
- out.push(str.buf_from(normalized))
+ if !lsp_uri.decode(text.as_str(),&path,win): return ""
+ source_path.logical(sp,path.as_str(),win)
 
-roots(params str,out *Vec<Buf>,win bool) uses alloc mem:
+_folders(raw str,win bool,sp *pool.Pool,out *Vec<str>) bool uses alloc mem:
+ it=json.arr_iter(raw)
+ while it.next() as folder:
+  path=_root(json.obj_get(folder,"uri") ??"",win,sp)
+  if path.len>0: out.push(path)
+ it.ok()
+
+_update_roots(out *Vec<Buf>,added,removed const []str,sp *pool.Pool) bool uses alloc mem:
+ seen=map.str_new()
+ for path in removed: seen.set(path,0)
+ next=vec.new<str>()
+ changed=false
+ for i..out.len:
+  path=out[i].as_str()
+  if seen.has(path) {changed=true;continue}
+  kept=sp.dup(path)
+  seen.set(kept,1)
+  next.push(kept)
+ for path in added:
+  if (seen.get(path) ??0)==1: continue
+  changed=true
+  seen.set(path,1)
+  next.push(path)
+ if changed:
+  out.clear()
+  for path in next: out.push(str.buf_from(path))
+ changed
+
+// An explicit empty array describes a workspace without folders.
+roots(params str,out *Vec<Buf>,win bool) bool uses alloc mem:
+ sp=pool.pool_new()
+ folders=vec.new<str>()
+ explicit=_folders(json.obj_get(params,"workspaceFolders") ??"",win,&sp,&folders)
  out.clear()
- sp=pool.pool_new();seen=map.str_new()
- it=json.arr_iter(json.obj_get(params,"workspaceFolders") ??"")
- while it.next() as folder: _root(json.obj_get(folder,"uri") ??"",out,win,&seen,&sp)
- if !it.ok() { out.clear();seen.clear() }
- if out.len==0: _root(json.obj_get(params,"rootUri") ??"",out,win,&seen,&sp)
+ if explicit: _=_update_roots(out,folders[..],[],&sp)
+ else:
+  path=_root(json.obj_get(params,"rootUri") ??"",win,&sp)
+  if path.len>0: out.push(str.buf_from(path))
+ explicit
+
+change_roots(params str,out *Vec<Buf>,win bool) bool uses alloc mem:
+ event=json.obj_get(params,"event") else return false
+ sp=pool.pool_new()
+ added=vec.new<str>();removed=vec.new<str>()
+ if !_folders(json.obj_get(event,"added") ??"",win,&sp,&added): return false
+ if !_folders(json.obj_get(event,"removed") ??"",win,&sp,&removed): return false
+ if added.len==0&&removed.len==0: return false
+ _update_roots(out,added[..],removed[..],&sp)
 
 struct Dir: path Buf,depth uint
 

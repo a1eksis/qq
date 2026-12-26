@@ -7,6 +7,7 @@ struct Docs:
  idx map.StrMap
  entries Vec<lsp_workspace.Document>
  roots Vec<Buf>
+ folders_explicit bool
  current uint
  sm tys.Sema
  analysis lsp_analysis.Cache
@@ -346,8 +347,9 @@ Docs.inlay(params str) Buf uses io alloc mem:
  lsp_inlay.hints(&sm,0,params,&li)
 
 Docs.workspace_symbols(query str,problem *str) Buf uses io alloc mem:
- if entries.len==0&&roots.len==0: return str.buf_from("[]")
- if entries.len>0: _load(0)
+ if roots.len==0:
+  if folders_explicit||entries.len==0: return str.buf_from("[]")
+  _load(0)
  lsp_workspace_symbols.search(sm.ctx,&entries,&roots,win,query,problem)
 
 run_lsp() int uses io alloc mem:
@@ -370,6 +372,8 @@ run_lsp() int uses io alloc mem:
    v = _version(td) else continue
    if m=="textDocument/didChange": docs.change(ub.as_str(),params,v,&tb)
    elif _get_str(td,"text",&tb): docs.set(ub.as_str(),&tb,v,true)
+  elif m=="workspace/didChangeWorkspaceFolders":
+   if lsp_rename_graph.change_roots(params,&docs.roots,docs.win): docs.folders_explicit=true
   elif m == "textDocument/didSave":
    if _get_uri(params,&ub):
     if i=docs.idx.get(ub.as_str()):
@@ -386,7 +390,8 @@ run_lsp() int uses io alloc mem:
      tb.push(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
      tb.push(",\"referencesProvider\":true,\"documentHighlightProvider\":true,\"inlayHintProvider\":true,\"workspaceSymbolProvider\":true")
      symbols=lsp_symbols.options(params)
-     lsp_rename_graph.roots(params,&docs.roots,docs.win)
+     tb.push(",\"workspace\":{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true}}")
+     docs.folders_explicit=lsp_rename_graph.roots(params,&docs.roots,docs.win)
      docs.related_info=lsp_actions.supports_related(params)
      fixes=lsp_actions.supported(params)
      renames=lsp_rename.supported(params)

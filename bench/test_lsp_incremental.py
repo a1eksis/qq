@@ -20,6 +20,7 @@ def server(qq, root, **params):
         caps = c.call("initialize", params)["capabilities"]
         sync = caps["textDocumentSync"]
         assert sync == {"openClose": True, "change": 2} and caps["positionEncoding"] == "utf-16", caps
+        c.capabilities = caps
         c.send("initialized", {})
         yield c
         assert c.call("shutdown", None) is None
@@ -262,6 +263,92 @@ def check_hints_symbols(qq, root):
         assert not c.edit("Close", uri=rootless_uri)
 
 
+
+def check_workspace_folders(qq, root):
+    folders, paths = {}, {}
+    for key in "abc":
+        folder = root / f"folder {key}"
+        folder.mkdir()
+        folders[key] = {"name": folder.name, "uri": folder.as_uri()}
+        paths[key] = folder / "source.qq"
+        paths[key].write_text(f"folder_probe_{key}() uint: 1\n", encoding="utf-8")
+
+    peer = paths["a"].parent / "closed.qq"
+    caller = "peer() uint: source.folder_probe_a()"
+    peer.write_text(f"import source\n{caller}\n", encoding="utf-8")
+    col = caller.index("folder_probe_a")
+    ref = {"uri": peer.as_uri(), "range": span(1, col, col + len("folder_probe_a"))}
+    origin = {"textDocument": {"uri": paths["a"].as_uri()}, "position": {"line": 0, "character": 1}}
+
+    def symbols(c, *names):
+        hits = c.call("workspace/symbol", {"query": "folder_probe_"})
+        assert sorted((hit["name"], hit["location"]["uri"]) for hit in hits) == sorted(
+            (f"folder_probe_{name}", paths[name[0]].as_uri()) for name in names
+        ), hits
+        for hit in hits:
+            assert hit["location"]["range"] == span(0, 0, len(hit["name"])), hit
+
+    def update(c, *, added=(), removed=()):
+        c.send("workspace/didChangeWorkspaceFolders", {
+            "event": {"added": list(added), "removed": list(removed)},
+        })
+
+    def alias(key):
+        folder = folders[key]
+        return {**folder, "uri": folder["uri"].replace("file://", "file://localhost", 1) + "/"}
+
+    caps = {"workspace": {"workspaceFolders": True, "workspaceEdit": {"documentChanges": True}}}
+    with server(qq, root, capabilities=caps, rootUri=folders["a"]["uri"],
+                workspaceFolders=[folders["a"], folders["b"]]) as c:
+        symbols(c, "a", "b")
+        c.send("workspace/didChangeWorkspaceFolders", {
+            "event": {"added": [folders["c"]], "removed": folders["a"]},
+        })
+        symbols(c, "a", "b")
+        update(c, added=[folders["c"], alias("c")])
+        symbols(c, "a", "b", "c")
+        assert not c.edit("Open", paths["a"].read_text(encoding="utf-8"), 1, paths["a"].as_uri())
+        assert c.call("textDocument/references", origin) == [ref]
+        uri = paths["b"].as_uri()
+        overlay = "folder_probe_b_overlay() uint: 2\nbroken(): _=missing_name\n"
+        diag, = c.edit("Open", overlay, 7, uri)
+        assert diag["code"] == "E108", diag
+        publication = c.published[uri]
+        symbols(c, "a", "b_overlay", "c")
+        update(c, removed=[alias("b")])
+        symbols(c, "a", "c")
+        update(c, removed=[folders["a"], folders["c"]])
+        symbols(c)
+        assert c.call("textDocument/references", origin) == []
+        plan = c.call("textDocument/rename", {**origin, "newName": "replacement_a"})
+        assert {change["textDocument"]["uri"]: change["textDocument"]["version"]
+                for change in plan["documentChanges"]} == {
+            paths["a"].as_uri(): 1, peer.as_uri(): None,
+        }, plan
+        assert "folder_probe_b_overlay() uint" in c.hover(0, 4, uri)
+        assert c.published[uri] is publication
+        update(c, added=[folders["b"]])
+        symbols(c, "b_overlay")
+        assert c.capabilities["workspace"]["workspaceFolders"] == {
+            "supported": True, "changeNotifications": True,
+        }
+        assert not c.edit("Close", uri=uri)
+        assert not c.edit("Close", uri=paths["a"].as_uri())
+
+    with server(qq, root, capabilities=caps, rootUri=folders["a"]["uri"], workspaceFolders=[]) as c:
+        assert not c.edit("Open", paths["b"].read_text(encoding="utf-8"), 1, paths["b"].as_uri())
+        symbols(c)
+        assert not c.edit("Close", uri=paths["b"].as_uri())
+
+    with server(qq, root, capabilities=caps, workspaceFolders=None) as c:
+        uri = paths["b"].as_uri()
+        assert not c.edit("Open", paths["b"].read_text(encoding="utf-8"), 1, uri)
+        update(c)
+        update(c, removed=[folders["a"]])
+        symbols(c, "b")
+        assert not c.edit("Close", uri=uri)
+
+
 def run(qq):
     with tempfile.TemporaryDirectory(prefix="qq-lsp-incremental-") as temp:
         root = Path(temp).resolve()
@@ -270,6 +357,7 @@ def run(qq):
             check_edits(c, root)
         with server(qq, root) as c:
             check_hints_symbols(qq, root)
+        check_workspace_folders(qq, root)
 
 
 if __name__ == "__main__":

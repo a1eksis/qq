@@ -366,7 +366,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_argument(&mut self, arena: &Arena, ctx: &mut FnCtx, value: ExprId, ty: TyId, want: TyId, param: Option<ClosureArg>) {
+    pub(super) fn check_argument(&mut self, arena: &Arena, ctx: &mut FnCtx, value: ExprId, (ty, want): (TyId, TyId), param: Option<ClosureArg>, site: Option<super::compat::ArgSite<'_>>) {
         let (expr, span) = arena.get_expr(value);
         if ctx.report && self.contains_void(ty) {
             self.value_error(ctx, span);
@@ -376,7 +376,7 @@ impl Checker<'_> {
             self.diags.error("E116", span, super::fstr::FORMAT_MISMATCH);
         } else {
             self.closure_use(arena, ctx, value, ty, Some(want), param);
-            self.check_compat_expr(arena, ctx, value, ty, want, span);
+            self.check_compat_at(arena, ctx, value, (ty, want), span, site);
         }
     }
 

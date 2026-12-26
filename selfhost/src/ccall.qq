@@ -106,7 +106,7 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint us
    av = fc.sm.ctx.cargs[ex.d + i].val
    at = check_expr(fc, av, pt)
    if i + 1 < ex.ival: fstr.guard_arg(fc, av, ex.d + i + 1, ex.d + ex.ival)
-   if pt != NO: _check_arg(fc,av,at,pt)
+   if pt != NO: _check_arg(fc,av,at,pt,callee=ex.a,index=i)
   if fc.report && ex.ival != cty.b:
    coll.arg_count(fc.sm.ctx, ex, if cty.kind == K_CLOSURE: "closure" else: "function pointer", cty.b)
   if cty.kind == K_CLOSURE { closure.check_use(fc,ex.a,ct,NO); fc.eff |= clos_eff(cty); return clos_ret(cty) }
@@ -184,7 +184,7 @@ check_initializer(fc *chk.FnCtx, id, expected, fi, ln, col uint) uses alloc mem 
  if fc.sm.tys[actual].kind == K_CLOSURE: closure.check_use(fc, id, actual, expected)
  _=check_iface_box(fc, id, actual, expected, fi, ln, col)
 
-_check_arg(fc *chk.FnCtx, id, actual, expected uint, via word=0,bound uint=NO,returned uint=NO):
+_check_arg(fc *chk.FnCtx, id, actual, expected uint, via word=0,bound uint=NO,returned uint=NO,callee uint=NO,index uint=0):
  if fc.report && infer.contains_void(fc.sm,actual): _=infer.value_error(fc,id)
  elif fc.report && fstr.is_format_view_ty(fc.sm, expected) && actual!=expected && fc.sm.ctx.exprs[id].kind==EK_FSTR && fc.sm.vec_buf_elem(actual)==T_U8:
   ex=&fc.sm.ctx.exprs[id]
@@ -192,7 +192,7 @@ _check_arg(fc *chk.FnCtx, id, actual, expected uint, via word=0,bound uint=NO,re
  else:
   if fc.sm.tys[actual].kind==K_CLOSURE: closure.check_use(fc,id,actual,expected,NO,via,bound,returned)
   ex=&fc.sm.ctx.exprs[id]
-  _=check_iface_box(fc,id,actual,expected,ex.file,ex.line,ex.col)
+  _=check_iface_box(fc,id,actual,expected,ex.file,ex.line,ex.col,index=index,callee=callee)
 
 _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str, exp uint=NO):
  sm = fc.sm; ci = sm.einfo[ex.a]; k = ci.rk
@@ -285,13 +285,13 @@ check_packed_recv(fc *chk.FnCtx, recv uint, ex Expr) uses alloc mem io:
  if (safety_util.place_flags(fc, recv) & safety_util.PLACE_PACKED) != 0 && fc.sm.ty_align(rt) > 1:
   err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot call method on unaligned packed struct field")
 
-check_iface_box(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint, name str="", index uint=0) uint uses alloc mem io:
+check_iface_box(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint, name str="", index uint=0,callee uint=NO) uint uses alloc mem io:
  if fc.report && fr==T_U64 && to!=fr && to!=NO && eid!=NO:
   if fc.sm.unwrap_opts(to)==T_I64 && numeric.fits_index(fc,eid): return T_I64
- check_resolved_expr(fc,eid,fr,to,fi,ln,col,name,index)
+ check_resolved_expr(fc,eid,fr,to,fi,ln,col,name,index,callee)
 
 // Delayed checks on block tails must not resolve names in a different scope.
-check_resolved_expr(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint, name str="", index uint=0) uint uses alloc mem io:
+check_resolved_expr(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint, name str="", index uint=0,callee uint=NO) uint uses alloc mem io:
  if fr == T_ERR || to == T_ERR || to == NO: return fr
  sm = fc.sm
  tin = sm.unwrap_opts(to)
@@ -310,7 +310,7 @@ check_resolved_expr(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint, name str="", index 
    if owned.is_closure(sm,to) && owned.is_closure(sm,fr) && erased.signature(sm,to)==NO && erased.signature(sm,fr)==NO:
     err_code(sm.ctx, "E116", fi, ln, col, "type mismatch: each 'move' closure expression has a distinct type")
    else:
-    msg = suggest.type_mismatch(sm,eid,fr,to,name,index)
+    msg = suggest.type_mismatch(sm,eid,fr,to,name,index,callee)
     err_code(sm.ctx, "E116", fi, ln, col, sm.ctx.sp.take(&msg))
   return fr
  ft = sm.tys[fr]

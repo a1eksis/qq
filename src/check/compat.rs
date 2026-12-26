@@ -1,6 +1,25 @@
 use super::collect::Checker;
 use super::fx::FnCtx;
 use super::*;
+use std::borrow::Cow;
+
+pub(super) enum ArgSite<'a> {
+    Named(&'a str, usize),
+    Indirect(ExprId, usize),
+}
+
+pub(super) fn call_arg_name(arena: &Arena, id: ExprId) -> Option<Cow<'_, str>> {
+    let mut callee = arena.get_expr(id).0;
+    if let Expr::GenericRef { base, .. } = callee { callee = arena.get_expr(*base).0; }
+    match callee {
+        Expr::Ident(name) => Some(Cow::Borrowed(name)),
+        Expr::Field { base, name } => Some(match arena.get_expr(*base).0 {
+            Expr::Ident(prefix) => Cow::Owned(format!("{prefix}.{name}")),
+            _ => Cow::Borrowed(name),
+        }),
+        _ => None,
+    }
+}
 
 impl Checker<'_> {
     fn satisfies_iface(&mut self, arena: &Arena, sid: StructId, iid: IfaceId, receiver: TyId) -> Result<u32, String> {
@@ -43,17 +62,17 @@ impl Checker<'_> {
 
     pub(super) fn check_builtin_arg(&mut self, ctx: &FnCtx, call: &super::call::CallSite<'_>, name: &str, index: usize, from: TyId, to: TyId) {
         let id = call.args[index].value;
-        self.check_compat_at(call.arena, ctx, id, (from, to), call.arena.get_expr(id).1, Some((name, index)));
+        self.check_compat_at(call.arena, ctx, id, (from, to), call.arena.get_expr(id).1, Some(ArgSite::Named(name, index)));
     }
 
-    fn check_compat_at(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, (from, to): (TyId, TyId), span: Span, arg: Option<(&str, usize)>) {
+    pub(super) fn check_compat_at(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, (from, to): (TyId, TyId), span: Span, arg: Option<ArgSite<'_>>) {
         if ctx.report && from == self.types.u64_ && from != to && self.types.unwrap_opts(to) == self.types.i64_
             && self.fits_index(arena, ctx, eid) { return; }
         self.check_resolved_expr(arena, ctx, eid, (from, to), span, arg);
     }
 
     // Delayed checks on block tails must not resolve names in a different scope.
-    pub(super) fn check_resolved_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, (from, to): (TyId, TyId), span: Span, arg: Option<(&str, usize)>) {
+    pub(super) fn check_resolved_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, (from, to): (TyId, TyId), span: Span, arg: Option<ArgSite<'_>>) {
         let to_in = self.types.unwrap_opts(to);
         if !ctx.report {
             if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(arena, sid, iid, span); }
@@ -103,7 +122,33 @@ impl Checker<'_> {
         if self.is_owned_closure(to) && self.is_owned_closure(from) && self.types.erased_signature(to).is_none() && self.types.erased_signature(from).is_none() {
             self.diags.error("E116", span, "type mismatch: each 'move' closure expression has a distinct type");
         } else {
-            self.diags.error("E116", span, self.type_mismatch(Some(eid), from, to, arg));
+            let msg = match arg {
+                Some(ArgSite::Indirect(callee, index)) => {
+                    let label = call_arg_name(arena, callee).unwrap_or_else(|| {
+                        let ty = self.expr_ty[callee.0 as usize];
+                        if matches!(self.types.get(ty), Ty::Closure { .. }) { "closure" } else { "function pointer" }.into()
+                    });
+                    let mut msg = self.type_mismatch(Some(eid), from, to, Some((&label, index)));
+                    if let Some(hint) = self.mutable_arg_hint(from, to) {
+                        msg.push_str(" ("); msg.push_str(hint); msg.push(')');
+                    }
+                    msg
+                }
+                Some(ArgSite::Named(name, index)) => self.type_mismatch(Some(eid), from, to, Some((name, index))),
+                None => self.type_mismatch(Some(eid), from, to, None),
+            };
+            self.diags.error("E116", span, msg);
+        }
+    }
+
+    pub(super) fn mutable_arg_hint(&self, from: TyId, to: TyId) -> Option<&'static str> {
+        match (self.types.get(from), self.types.get(to)) {
+            (Ty::Ptr { is_const: true, inner: a }, Ty::Ptr { is_const: false, inner: b }) if a == b =>
+                Some("pass a pointer to a mutable value"),
+            (Ty::Slice { is_const: true, inner: a }, Ty::Slice { is_const: false, inner: b }) if a == b =>
+                Some("pass a mutable slice"),
+            (Ty::Slice { is_const: true, inner }, Ty::Bytes) if *inner == self.types.u8_ => Some("pass a mutable slice"),
+            _ => None,
         }
     }
 

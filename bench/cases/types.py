@@ -18,6 +18,44 @@ main() uses alloc:
  assert(dst==7)
 """
 
+_INDIRECT_ARGUMENTS = """import std/vec
+write(n uint, data []uint) uint:
+ data[0]+=n
+ data[0]
+via_ptr(apply fn(uint,[]uint) uint) uint uses alloc:
+ v=vec.new<uint>()
+ v.push(3)
+ apply(9,v.as_slice())
+via_closure(apply Fn(uint,[]uint) uint) uint uses alloc:
+ v=vec.new<uint>()
+ v.push(3)
+ apply(9,v.as_slice())
+struct Ops: update fn(uint,*uint)
+set(n uint, dst *uint): *dst=n
+choose() fn(uint,*uint): set
+put(n uint, data bytes): data[0]=n as byte
+via_bytes(f fn(uint,bytes), data bytes): f(3,data)
+count(n byte) uint: n as uint
+via_byte(f fn(byte) uint,n uint) uint:
+ if n<=255: return f(n as byte)
+ 0
+main() uses alloc:
+ assert(via_ptr(write)==12)
+ scale=2
+ assert(via_closure(|n,data| write(n*scale,data))==21)
+ ops=Ops{set}
+ dst uint=0
+ ops.update(7,&dst)
+ assert(dst==7)
+ choose()(8,&dst)
+ assert(dst==8)
+ data byte[1]=[0]
+ via_bytes(put,data[..])
+ assert(data[0]==3)
+ assert(via_byte(count,32)==32)
+ assert(via_byte(count,256)==0)
+"""
+
 CASES = [
     Case(
         "unpack_binding_context", "cap", "check", "err:E116",
@@ -242,6 +280,21 @@ wrong(data const []byte): put(data)
                       "parameter 'dst' of 'row.fill' expects '*uint', got 'const *uint' (pass a pointer to a mutable value)"),
     ),
     Case("generic_argument_mutable_repair", "cap", "run", "pass", _GENERIC_MUTABLE_ARGS,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case(
+        "indirect_argument_diagnostics", "cap", "check", "err:E116",
+        _INDIRECT_ARGUMENTS.replace("v.as_slice()", "v.as_const_slice()")
+        .replace("&dst)", "&dst as const *uint)")
+        .replace("data bytes): f(3,data)", "data const []byte): f(3,data)")
+        .replace("f(n as byte)", "f(n)"),
+        min_count=6, selfhost_strict=True,
+        must_contain=("argument 2 of 'apply' expects '[]uint', got 'const []uint' (pass a mutable slice)",
+                      "argument 2 of 'ops.update' expects '*uint', got 'const *uint' (pass a pointer to a mutable value)",
+                      "argument 2 of 'function pointer' expects '*uint', got 'const *uint' (pass a pointer to a mutable value)",
+                      "argument 2 of 'f' expects 'bytes', got 'const []byte' (pass a mutable slice)",
+                      "argument 1 of 'f' expects 'byte', got 'uint' (check 'n <= 255' before 'n as byte')"),
+    ),
+    Case("indirect_argument_repair", "cap", "run", "pass", _INDIRECT_ARGUMENTS,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "checked_integer_conversion", "cap", "check", "err:E116",

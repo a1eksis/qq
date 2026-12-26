@@ -394,29 +394,44 @@ len_hint(fc *chk.FnCtx,root uint) (str,SourceLoc) uses alloc mem:
    if safety_util.set_has_add(&seen,ed.callee): pending.push(ed.callee)
  ("",SourceLoc{})
 
+_const_ptr_or_slice(a Ty) bool: a.flag && (a.kind in K_PTR,K_SLICE)
+
+_mutable_arg_hint(a,b Ty,to uint) str:
+ if !(a.kind==K_SLICE && a.a==T_U8 && to==T_BYTES):
+  if a.kind!=b.kind || b.flag || a.a!=b.a: return ""
+ if a.kind==K_PTR: "pass a pointer to a mutable value" else: "pass a mutable slice"
+
+_call_arg_name(sm *Sema,callee uint) str:
+ c=sm.ctx.exprs[callee]
+ if c.kind==EK_IDENT: return c.s
+ if c.kind==EK_FIELD:
+  base=sm.ctx.exprs[c.a]
+  return if base.kind==EK_IDENT: pool.join3(&sm.ctx.sp,base.s,".",c.s) else: c.s
+ ""
+
 pkg mutable_arg_error(sm *Sema,id,fid,index,fr,callee uint) bool uses alloc mem io:
  if fr>=sm.tys.len: return false
  a=sm.tys[fr]
- if !(a.kind in K_PTR,K_SLICE) || !a.flag: return false
- f=&sm.fns[fid]; p=sm.fparams[f.par_s+index]; b=sm.tys[p.ty]
- if !(a.kind==K_SLICE && a.a==T_U8 && p.ty==T_BYTES):
-  if a.kind!=b.kind || b.flag || a.a!=b.a: return false
- hint=if a.kind==K_PTR: "pass a pointer to a mutable value" else: "pass a mutable slice"
- c=sm.ctx.exprs[callee]
- label=if f.is_mono && c.kind==EK_IDENT: c.s
- elif f.is_mono && c.kind==EK_FIELD:
-  base=sm.ctx.exprs[c.a]
-  if base.kind==EK_IDENT: pool.join3(&sm.ctx.sp,base.s,".",c.s) else: c.s
- else: safety_util.fn_disp(sm,*f)
+ if !_const_ptr_or_slice(a): return false
+ f=&sm.fns[fid]; p=sm.fparams[f.par_s+index]; hint=_mutable_arg_hint(a,sm.tys[p.ty],p.ty)
+ if hint.len==0: return false
+ label=if f.is_mono: _call_arg_name(sm,callee) else: ""
+ if label.len==0: label=safety_util.fn_disp(sm,sm.fns[fid])
  msg=f"parameter '{p.name}' of '{label}' expects '{owned.diagnostic_type(sm,p.ty)}', got '{owned.diagnostic_type(sm,fr)}' ({hint})"
  ex=&sm.ctx.exprs[id]
  err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
  true
 
-pkg type_mismatch(sm *Sema,id,fr,to uint,name str="",index uint=0) Buf uses alloc mem io:
+pkg type_mismatch(sm *Sema,id,fr,to uint,name str="",index uint=0,callee uint=NO) Buf uses alloc mem io:
  want=owned.diagnostic_type(sm,to); got=owned.diagnostic_type(sm,fr)
- msg=if name.len==0: f"type mismatch: expected '{want}', got '{got}'"
- else: f"argument {index+1} of '{name}' expects '{want}', got '{got}'"
+ label=if callee==NO: name else: _call_arg_name(sm,callee)
+ if callee!=NO && label.len==0:
+  label=if sm.tys[sm.einfo[callee].ty].kind==K_CLOSURE: "closure" else: "function pointer"
+ msg=if label.len==0: f"type mismatch: expected '{want}', got '{got}'"
+ else: f"argument {index+1} of '{label}' expects '{want}', got '{got}'"
+ if callee!=NO && _const_ptr_or_slice(sm.tys[fr]):
+  hint=_mutable_arg_hint(sm.tys[fr],sm.tys[to],to)
+  if hint.len!=0: msg.push(f" ({hint})")
  // Cast to the payload. A plain value can widen to its optional type.
  dst=sm.unwrap_opts(to)
  // Only name a local. Repeating a call or field access may read a different value.

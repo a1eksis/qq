@@ -1,0 +1,118 @@
+/// Reuse a checked scalar load at a loop body reached by the predicate that loaded it.
+import a64_asm: CC_HS
+import a64_chk: TRAP_BOUNDS
+import a64_opt9: br_tgt9, cls9
+
+MISSING = 0xffffffff
+NOP = 0xd503201f
+NZCV = 0x80000000
+
+_prev(wp *word, end uint) uint:
+ if end == MISSING: return MISSING
+ k = end
+ trust:
+  while k != 0:
+   k--
+   if wp[k] != 0: return k
+ MISSING
+
+_next(wp *word, start, tot uint) uint:
+ k = start
+ trust { while k < tot && wp[k] == 0: k++ }
+ k
+
+_w(wp *word, k uint) uint: if k == MISSING: 0 else: trust { wp[k] as uint }
+_cmp(w uint) bool: (w & 0xffe0fc1f) == 0xeb00001f
+_cond(w uint) bool: (w & 0xff000010) == 0x54000000 && (w & 15) < 14
+
+_bounds(tr *uint, n, wi uint) bool:
+ want = (wi << 16) | (TRAP_BOUNDS << 10) | (CC_HS << 5)
+ trust { for k..n { if (tr[k] & ~31) == want: return true } }
+ false
+
+_clear(tp *uint, first, end uint) bool:
+ trust { for k in first..end { if (tp[k >> 6] & (1 << (k & 63))) != 0: return false } }
+ true
+
+// Returns the first instruction of the checked load before the predicate branch.
+_pred(wp *word, tr *uint, sw, n, branch, sub, cmp, load uint) uint:
+ if !_cond(_w(wp, branch)): return MISSING
+ cond_cmp = _prev(wp, branch); wt = _w(wp, cond_cmp)
+ if !_cmp(wt) || ((wt >> 5) & 31) != (load & 31): return MISSING
+ ld = _prev(wp, cond_cmp); chk = _prev(wp, ld); c = _prev(wp, chk); s = _prev(wp, c)
+ if _w(wp, ld) != load || _w(wp, chk) != NOP || _w(wp, c) != cmp || (_w(wp, s) & ~0x3e0) != (sub & ~0x3e0): return MISSING
+ if !_bounds(tr, n, sw + chk): return MISSING
+ s
+
+// A full-width incoming copy can make the first predicate's index match the loop index.
+_first(wp *word, start, src, dst uint) uint:
+ if src == dst: return start
+ if src >= 31: return MISSING
+ k = start
+ for _step..6:
+  k = _prev(wp, k); w = _w(wp, k)
+  if w == (0xaa0003e0 | (src << 16) | dst) || w == (0xaa0003e0 | (dst << 16) | src): return k
+  if !_cmp(w) && !_cond(w): break
+ MISSING
+
+// No branches may enter the proof window except a single conditional edge to its body.
+// A zero word is a deleted instruction, so a branch to that slot lands at the next word.
+_incoming(wp *word, tot, start, header, end uint) uint:
+ back = tot
+ trust:
+  for k..tot:
+   w = wp[k] as uint
+   if (w & 0x1c000000) != 0x14000000 || w == NOP || w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000: continue
+   t = br_tgt9(k, w)
+   if t < 0 || (t as uint) >= tot: return MISSING
+   u = t as uint
+   if u <= start || u > end: continue
+   if back != tot || _next(wp, u, tot) != header || k <= end || !_cond(w): return MISSING
+   back = k
+ back
+
+// Once the body check is removed, its flags must be overwritten before any use.
+_flags_dead(wp *word, tp *uint, k, tot uint) bool:
+ i = k
+ for _step..8:
+  i = _next(wp, i, tot)
+  if i >= tot || !_clear(tp, i, i + 1): return false
+  w = _w(wp, i)
+  if w == NOP || (w & 0x1c000000) == 0x14000000: return false
+  u, d, _, _, _ = cls9(w, 0, false)
+  if (u & NZCV) != 0: return false
+  if (d & NZCV) != 0: return true
+  i++
+ false
+
+/// Delete only the body reload. Compaction removes its tagged trap and remaps the kept edges.
+peep_checked_read(wp *word, tp *uint, tr *uint, sw, first, tot, n uint) bool:
+ if n < 3 || tot > 1024: return false
+ trust:
+  for k..n:
+   tw = tr[k]; at = tw >> 16
+   if (tw & 0xffe0) != ((TRAP_BOUNDS << 10) | (CC_HS << 5)) || at <= sw + first || at >= sw + tot: continue
+   chk = at - sw; ld = _next(wp, chk + 1, tot)
+   if ld == tot || _w(wp, chk) != NOP: continue
+   load = _w(wp, ld); r = load & 31; base = (load >> 5) & 31
+   if (load & 0xffe0fc00) != 0xf8607800 || ((load >> 16) & 31) != r || r >= 31 || base >= 31 || base == r: continue
+   c = _prev(wp, chk); s = _prev(wp, c); cmp = _w(wp, c); sub = _w(wp, s)
+   root = (sub >> 5) & 31; len = (cmp >> 16) & 31
+   if (sub & 0xffc00000) != 0xd1000000 || (sub & 31) != r || root == r || root >= 31: continue
+   if !_cmp(cmp) || ((cmp >> 5) & 31) != r || len == r || len >= 31: continue
+   dst = _prev(wp, s); header = _prev(wp, dst)
+   if _w(wp, header) != ((cmp & ~0x3e0) | (root << 5)) || _w(wp, dst) != NOP || !_bounds(tr, n, sw + dst): continue
+   if !_clear(tp, header + 1, ld + 1) || !_flags_dead(wp, tp, ld + 1, tot): continue
+   initial = _pred(wp, tr, sw, n, _prev(wp, header), sub, cmp, load)
+   if initial == MISSING: continue
+   p = _first(wp, initial, (_w(wp, initial) >> 5) & 31, root)
+   if p == MISSING || !_clear(tp, p + 1, header): continue
+   back = _incoming(wp, tot, p, header, ld)
+   if back == MISSING: continue
+   if back < tot:
+    latch = _pred(wp, tr, sw, n, back, sub, cmp, load)
+    if latch == MISSING || latch <= ld || _w(wp, latch) != sub || !_clear(tp, latch + 1, back + 1): continue
+    if _incoming(wp, tot, latch, tot, back) != tot: continue
+   for i in s..(ld + 1): wp[i] = 0
+   return true
+ false

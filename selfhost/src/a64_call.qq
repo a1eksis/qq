@@ -343,7 +343,7 @@ _ev(g *AGen, ex ast.Expr, i, to uint) { a64_expr.emit_coerce(g, g.sm.ctx.cargs[e
 _ev_slot(g *AGen, ex ast.Expr, i, to uint) uint { _ev(g, ex, i, to); s = alloc_tmp(g, 8); st64_fp(g, 0, s); s }
 _emit_bi(g *AGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_CAST { a64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, cty, dst); return }
- if bid == BI_LOAD { _ev(g, ex, 0, ast.NO); if is_scalar(g.sm, rty) { ld_scalar(g, 0, 0, rty) } elif dst != 0 { fp_addr(g, 14, dst); emit_copy(g, 14, 0, g.sm.ty_size(rty)) }; return }
+ if bid == BI_LOAD { g.raw_mem = true; _ev(g, ex, 0, ast.NO); if is_scalar(g.sm, rty) { ld_scalar(g, 0, 0, rty) } elif dst != 0 { fp_addr(g, 14, dst); emit_copy(g, 14, 0, g.sm.ty_size(rty)) }; return }
  if bid == BI_STORE:
   if a64_opt15.try_bi_store_sp(g, ex): return
   pe = g.sm.ctx.cargs[ex.d].val; pt = g.sm.tys[g.sm.einfo[pe].ty].a
@@ -449,7 +449,7 @@ try_emit_isa_to(g *AGen, ex ast.Expr, bid, cty, rd uint) bool uses alloc mem:
  if bid == BI_BSWAP32 { s = _isa_arg0(g, ex, T_U32); g.a.rev32(rd, s); return true }
  if bid == BI_BSWAP64 { s = _isa_arg0(g, ex, T_U64); g.a.rev64(rd, s); return true }
  if bid == BI_SYS_RANDOM { ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, T_U64); g.a.mov_reg(1, 0); ld64_fp(g, 0, ps); call_rt(g, RT_SYS_RANDOM); return true }
- if bid == BI_ASM_U32 { g.a.emit(cty); return true }
+ if bid == BI_ASM_U32 { g.raw_mem = true; g.a.emit(cty); return true }
  if bid == BI_SHA256_BLOCK { ps = _ev_slot(g, ex, 0, ast.NO); _ev(g, ex, 1, ast.NO); g.a.mov_reg(1, 0); ld64_fp(g, 0, ps); call_rt(g, RT_SHA256_BLOCK); return true }
  if bid == BI_DROP_VAL:
   if cty != ast.NO { _ev(g, ex, 0, ast.NO); cf = g.sm.fns[cty]; if fn_has_sret(g.sm, cf.ret, false) { g.a.mov_reg(1, 0); fp_addr(g, 0, alloc_tmp_ty(g, cf.ret)) }; ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, cty, 0, false) } elif !bk_util.pure_drop(g.sm, g.sm.ctx.cargs[ex.d].val) { _ev(g, ex, 0, ast.NO) }; return true

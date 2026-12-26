@@ -6,6 +6,7 @@ import a64_opt9.*
 import a64_opt10.*
 import a64_opt12.*
 import a64_opt14
+import a64_checked_read
 import a64_opt6_p1: peep_p1
 import ast.*
 
@@ -115,8 +116,10 @@ _grow_ts(ts *Vec<uint>, tot uint) uint uses alloc mem:
  ts.len = need
  nw
 
-peep_input_mask(slots uint, linux_or_raw, no_fp, release bool) uint {
- (if slots >= 8: 0xff else: (1 << slots) - 1) | (if linux_or_raw: 256 else: 0) | (if no_fp: 512 else: 0) | (if release: 1024 else: 0)
+PEEP_RAW_MEM = 2048
+
+peep_input_mask(slots uint, linux_or_raw, no_fp, release, raw_mem bool) uint {
+ (if slots >= 8: 0xff else: (1 << slots) - 1) | (if linux_or_raw: 256 else: 0) | (if no_fp: 512 else: 0) | (if release: 1024 else: 0) | (if raw_mem: PEEP_RAW_MEM else: 0)
 }
 
 /// Runs all post-emit passes on function `sw..words.len`, shrinks `words.len` in place,
@@ -233,6 +236,10 @@ peep_and_compact(words *Vec<word>, fixups *Vec<Fixup>, ts *Vec<uint>, pb *Vec<by
     flags |= _re_mark(wp, tp, fixups, trap_brs, sw, tot, nw, sf, st_tr)
   if (flags & 16) != 0 && (d9a || d9b || dce2 || d3 || d6) && peep_branch_fold(wp, tp, tot, body, (flags & 2) != 0):
    flags |= 1 | _re_mark(wp, tp, fixups, trap_brs, sw, tot, nw, sf, st_tr)
+  // Address folding can give raw reads the same encoding as a checked slice read.
+  if has_bk && (flags & 2) == 0 && (in_arg_m & PEEP_RAW_MEM) == 0 && trap_brs.len >= st_tr + 3:
+   tr = trust { (trap_brs.ptr as uint + st_tr * 8) as *uint }
+   if a64_checked_read.peep_checked_read(wp, tp, tr, sw, body, tot, trap_brs.len - st_tr): flags |= 1
   has_imp = false
   if (flags & 4) != 0:
    trust:

@@ -13,7 +13,7 @@ struct AGen:
  ro Buf; ro_map map.StrMap
  glob_off, fn_pos, fn_end, ca_off Vec<uint>
  glob_sz, init_pos, init_end, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
- has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, need_cap, need_fs_at, need_signal, need_reactor, need_cv_wait_timeout, is_raw, shared_ep, is_linux bool
+ has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, need_cap, need_fs_at, need_signal, need_reactor, need_cv_wait_timeout, is_raw, shared_ep, is_linux, raw_mem bool
  iter_locals Vec<IterLocals>
  callbacks Vec<uint>; loop_calls uint; callback ?Callback
  hc_v, hc_r uint[4]
@@ -352,7 +352,7 @@ _emit_fn(g *AGen, fid uint, fallback bool = false) uint:
   g.a.ret(); return 0
  if g.is_linux && bk_util.is_run_proc_stderr(g.sm, &f) { a64_linux_proc.redirect(g); return 0 }
  if !g.is_raw && cgen_proc.is_capture_proc(g.sm, &f) { g.need_cap = true; j = g.a.reserve(); g.a.add_fix(FX_RT, j, a64_rt.RT_COUNT, 0, true); return 0 }
- g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
+ g.cur_fn = fid; g.raw_mem = false; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
  if f.name == "is_utf8" && a64_utf8.try_emit(g, fid): return 0
  if a64_inl.is_bitcast_fn(g.sm, fid) { if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; g.a.ret(); return 0 }
@@ -452,7 +452,7 @@ _emit_planned(g *AGen, fid, tk uint, has_dr bool) uint:
   a64_stmt.emit_fn_body_off(g, fid, pre_skip); a64_opt4.flush_epilog(g)
   if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
   if g.a.bt.active { patch_frame(g, fp_patch); g.a.no_retarget = g.a.words.len; return 0 }
-  rx1 = f.fallible || is_ropt(g, f.ret); iam = a64_opt6.peep_input_mask(nslots_in, g.is_linux || g.is_raw, g.frameless || g.compact_sp, g.release)
+  rx1 = f.fallible || is_ropt(g, f.ret); iam = a64_opt6.peep_input_mask(nslots_in, g.is_linux || g.is_raw, g.frameless || g.compact_sp, g.release, g.raw_mem)
   if g.frameless:
    if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1, iam); g.a.no_retarget = g.a.words.len; return ep }
    try_csp = g.tmax == base_sz && !g.used_fp

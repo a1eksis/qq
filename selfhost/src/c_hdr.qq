@@ -5,10 +5,11 @@ import ast.*; import pool.*; import tys.*
 struct AbiPlan:
  fids, sids, sl_elems Vec<uint>
  s_names Vec<str>
+ used_sn map.StrMap
  need_str, need_bytes, need_packed, need_alignas bool
 
 AbiPlan.close() uses alloc:
- fids.close(); sids.close(); sl_elems.close(); s_names.close()
+ fids.close(); sids.close(); sl_elems.close(); s_names.close(); used_sn.close()
 
 struct _PlanCtx:
  sm *Sema
@@ -71,8 +72,11 @@ pkg bad_name(s str) bool: _is_c_kw(s) || _is_c_reserved(s)
 pkg reserved_ty(s str) bool:
  s == "qq_str" || s == "qq_bytes" || str.starts_with(s, "qq_slice_") || str.starts_with(s, "qq_cslice_") || str.starts_with(s, "qqt_") || str.starts_with(s, "qqs_") || str.starts_with(s, "qqsl_") || str.starts_with(s, "qqa_") || str.starts_with(s, "qqo_") || str.starts_with(s, "qqe_") || str.starts_with(s, "qqf_") || str.starts_with(s, "qqg_") || str.starts_with(s, "qqr_")
 
-_c_param(sp *Pool, s str, idx uint) str uses alloc mem:
- if s.len == 0 || bad_name(s) || str.starts_with(s, "__qq") || str.starts_with(s, "qqp_"): join_u(sp, "qqp_", idx) else: s
+_c_param(p const *AbiPlan, sp *Pool, s str, idx uint) str uses alloc mem:
+ if s.len > 0 && !bad_name(s) && !reserved_ty(s) && !p.used_sn.has(s) && !str.starts_with(s, "qqp_"): return s
+ name=join_u(sp,"qqp_",idx)
+ while p.used_sn.has(name): name=join2(sp,name,"_")
+ name
 
 _push_c_field_name(sm const *Sema, sid, fi uint, b *str.Buf) uses alloc:
  si = sm.structs[sid]
@@ -157,7 +161,7 @@ _topo_struct(c *_PlanCtx, sid uint) uses alloc:
 build_plan(sm *Sema) AbiPlan uses alloc mem:
  ns = sm.structs.len
  use abi = ffi_ty.types(sm, true); use s_need = vec.zeros<byte>(ns); use s_topo = vec.zeros<byte>(ns)
- use used_sn = map.str_new(); use sl_seen = map.u64_new()
+ used_sn = map.str_new(); use sl_seen = map.u64_new()
  fids = vec.new<uint>(); sids = vec.new<uint>(); sl_elems = vec.new<uint>()
  s_names = vec.with_cap<str>(ns)
  for _i..ns: s_names.push("")
@@ -181,7 +185,7 @@ build_plan(sm *Sema) AbiPlan uses alloc mem:
   for pi..f.par_n: _mark_ty(&c, sm.fparams[f.par_s + pi].ty)
  for sid..ns:
   if s_need[sid] != 0: _topo_struct(&c, sid)
- AbiPlan{=fids sids sl_elems s_names need_str=c.need_str need_bytes=c.need_bytes need_packed=c.need_packed need_alignas=c.need_alignas}
+ AbiPlan{=fids sids sl_elems s_names used_sn need_str=c.need_str need_bytes=c.need_bytes need_packed=c.need_packed need_alignas=c.need_alignas}
 
 _push_scalar_c(t Ty, b *str.Buf) uses alloc:
  match t.kind:
@@ -322,7 +326,7 @@ _push_fn_sig(p const *AbiPlan, sm *Sema, fid uint, prefix str, b *str.Buf) uses 
   for pi..f.par_n:
    if pi > 0: b.push(", ")
    fp = sm.fparams[f.par_s + pi]
-   _push_decl(p, sm, fp.ty, _c_param(&sm.ctx.sp, fp.name, pi), b)
+   _push_decl(p, sm, fp.ty, _c_param(p, &sm.ctx.sp, fp.name, pi), b)
  b.push_byte(')')
 
 /// Emits a self-contained C11/C++11 `.h` header for all exported root-module functions.
@@ -371,7 +375,7 @@ _emit_wrapper_fn(p const *AbiPlan, sm *Sema, fid uint, b *str.Buf) uses alloc me
  _push_fn_sig(p, sm, fid, "QQ_EXPORT ", b)
  b.push(" {\n")
  for pi..f.par_n:
-  fp = sm.fparams[f.par_s + pi]; pn = _c_param(&sm.ctx.sp, fp.name, pi); pt = sm.tys[fp.ty]
+  fp = sm.fparams[f.par_s + pi]; pn = _c_param(p, &sm.ctx.sp, fp.name, pi); pt = sm.tys[fp.ty]
   if pt.kind == K_STR:
    b.push("    qqt_str __qqw_a"); b.push_u64(pi); b.push(" = { (uint8_t *)(uintptr_t)"); b.push(pn); b.push(".ptr, "); b.push(pn); b.push(".len };\n")
   elif pt.kind == K_BYTES || (pt.kind == K_SLICE && pt.a == T_U8):
@@ -386,7 +390,7 @@ _emit_wrapper_fn(p const *AbiPlan, sm *Sema, fid uint, b *str.Buf) uses alloc me
  call.push("qqf_"); call.push_u64(fid); call.push_byte('(')
  for pi..f.par_n:
   if pi > 0: call.push(", ")
-  fp = sm.fparams[f.par_s + pi]; pn = _c_param(&sm.ctx.sp, fp.name, pi); pt = sm.tys[fp.ty]
+  fp = sm.fparams[f.par_s + pi]; pn = _c_param(p, &sm.ctx.sp, fp.name, pi); pt = sm.tys[fp.ty]
   if pt.kind in K_STR, K_BYTES, K_SLICE, K_STRUCT:
    call.push("__qqw_a"); call.push_u64(pi)
   elif pt.kind == K_PTR && _needs_ptr_cast(sm, fp.ty):

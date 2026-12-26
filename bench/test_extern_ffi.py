@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+from seed_fixture import seed_copy
+
 ROOT = Path(__file__).resolve().parents[1]
 GOOD = (
     ("scalars", "extern \"c_scalars\" f(flag bool, n i32, x f64, p const *byte) uint\n"),
@@ -193,6 +195,40 @@ def check_abi_roundtrip(exe: Path, stage: str, directory: Path) -> list[str]:
     return targets
 
 
+def check_c_header_names(exe: Path, directory: Path) -> None:
+    directory.mkdir()
+    source = directory / "names.qq"
+    source.write_text(
+        "struct Point: x int\n"
+        "struct qqp_0: y int\n"
+        "measure(Point int, qqp_0 int, p Point, extra: qqp_0) int: Point + qqp_0 + p.x + extra.y\n"
+        "make_point(Point int) Point: Point{x=Point}\n"
+        "add_len(qq_slice_u8 int, data []byte) int: qq_slice_u8 + (data.len as int)\n",
+        encoding="utf-8",
+    )
+    library = directory / "libnames.a"
+    built = run(exe, ["build", "-t", "staticlib", "--emit-header", "-o", str(library), str(source)])
+    assert built.returncode == 0, (exe, built.stdout, built.stderr)
+    consumer = """#include "libnames.h"
+int main(void) {
+    Point p = { 7 };
+    qqp_0 extra = { 3 };
+    uint8_t data[] = { 1, 2 };
+    qq_slice_u8 span = { data, 2 };
+    return measure(5, 11, p, extra) != 26 || make_point(13).x != 13 || add_len(17, span) != 19;
+}
+"""
+    for compiler, std, suffix in (("gcc", "c11", ".c"), ("clang", "c11", ".c"), ("clang++", "c++11", ".cpp")):
+        if not shutil.which(compiler):
+            continue
+        path = directory / ("consumer" + suffix)
+        path.write_text(consumer, encoding="utf-8")
+        binary = directory / ("consumer-" + compiler)
+        subprocess.run([compiler, f"-std={std}", "-Wall", "-Wextra", "-Werror",
+                        path, library, "-lm", "-o", binary], check=True, timeout=60)
+        subprocess.run([binary], check=True, timeout=30)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
@@ -254,6 +290,12 @@ def main() -> None:
             for name, results in paired_unresolved.items():
                 if results[0] != results[1]:
                     raise SystemExit(f"Stage0 and Selfhost diagnostics differ for {name}: {results}")
+
+        if os.name != "nt" and args.only != "stage0":
+            check_c_header_names(args.qq.resolve(), directory / "header-selfhost")
+            if args.only == "both":
+                forwarding = seed_copy(directory / "forwarding", args.qqc.resolve(), forward_to=args.qq.resolve())
+                check_c_header_names(forwarding, directory / "header-stage0-dispatch")
 
         runtime = ", ".join(abi_targets) if abi_targets else "no C ABI runtime toolchain"
         print(f"PASS extern FFI checks across {', '.join(name for name, _ in compilers)}, {len(GOOD)} safe, {len(BAD)} rejected, {len(UNRESOLVED)} no-cascade, ABI runtime {runtime}")

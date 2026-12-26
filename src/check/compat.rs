@@ -189,4 +189,59 @@ impl Checker<'_> {
         }
         msg
     }
+
+    pub(super) fn missing_result(&mut self, arena: &Arena, fi: usize, sig: Span, body: &[StmtId], value: bool) {
+        let name = self.fns[fi].display_name(&self.types);
+        let (site, hint) = self.result_block_gap(arena, sig, body, value);
+        self.diags.error("E116", site, format!("function '{name}' must return a value on all paths ({hint})"));
+        if (site.file, site.start) != (sig.file, sig.start) {
+            self.diags.items.last_mut().unwrap().origin = Some(crate::span::EffectOrigin {
+                span: sig, reason: "result required by this function".into(), chain: Vec::new(),
+            });
+        }
+    }
+
+    fn result_block_gap(&self, arena: &Arena, fallback: Span, body: &[StmtId], value: bool) -> (Span, &'static str) {
+        let Some(&last) = body.last() else { return (fallback, RESULT_HINT); };
+        let (st, at) = arena.get_stmt(last);
+        match st {
+            Stmt::If { then_body, elifs, else_body, .. } => self.result_if_gap(arena, at, then_body, elifs, else_body, value),
+            Stmt::Match { scrut, arms } => self.result_match_gap(arena, at, *scrut, arms, value),
+            Stmt::Trust { body, .. } => self.result_block_gap(arena, at, body, value),
+            Stmt::Expr(e) => self.result_expr_gap(arena, at, *e, value),
+            _ => (at, RESULT_HINT),
+        }
+    }
+
+    fn result_expr_gap(&self, arena: &Arena, at: Span, id: ExprId, value: bool) -> (Span, &'static str) {
+        match arena.get_expr(id).0 {
+            Expr::IfExpr { then_body, elifs, else_body, .. } => self.result_if_gap(arena, at, then_body, elifs, else_body, value),
+            Expr::MatchExpr { scrut, arms } => self.result_match_gap(arena, at, *scrut, arms, value),
+            Expr::Trust { body, .. } => self.result_block_gap(arena, at, body, value),
+            Expr::Catch { inner, arms, .. } => {
+                if !self.expr_exits(arena, *inner, value) { return self.result_expr_gap(arena, arena.get_expr(*inner).1, *inner, value); }
+                arms.iter().find(|a| !self.block_exits(arena, &a.body, value))
+                    .map_or((at, RESULT_HINT), |a| self.result_block_gap(arena, at, &a.body, value))
+            }
+            _ => (at, RESULT_HINT),
+        }
+    }
+
+    fn result_if_gap(&self, arena: &Arena, at: Span, then: &[StmtId], elifs: &[(Option<String>, ExprId, Vec<StmtId>)], other: &[StmtId], value: bool) -> (Span, &'static str) {
+        if other.is_empty() { return (at, "add an 'else' result or return a value after the 'if'"); }
+        let branches = std::iter::once(then).chain(elifs.iter().map(|(_, _, b)| b.as_slice())).chain(std::iter::once(other));
+        branches.into_iter().find(|b| !self.block_exits(arena, b, value))
+            .map_or((at, RESULT_HINT), |b| self.result_block_gap(arena, at, b, value))
+    }
+
+    fn result_match_gap(&self, arena: &Arena, at: Span, scrut: ExprId, arms: &[MatchArm], value: bool) -> (Span, &'static str) {
+        let ty = self.expr_ty[scrut.0 as usize];
+        if ty == super::fx::NO_TY || !super::safety_util::match_is_exhaustive(&self.types, ty, arms) {
+            return (at, "add a result for the remaining match cases");
+        }
+        arms.iter().find(|a| !self.block_exits(arena, &a.body, value))
+            .map_or((at, RESULT_HINT), |a| self.result_block_gap(arena, at, &a.body, value))
+    }
 }
+
+const RESULT_HINT: &str = "add a final value or return one explicitly";

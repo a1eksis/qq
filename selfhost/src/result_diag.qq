@@ -1,0 +1,57 @@
+/// Locate the fallthrough path when a function needs a result.
+import ast.*; import tys.*
+
+_RESULT_HINT = "add a final value or return one explicitly"
+struct _Gap: at SourceLoc, hint str
+
+_block_gap(sm *Sema, fallback SourceLoc, start, n uint, value bool) _Gap uses alloc:
+ if n==0: return _Gap{fallback _RESULT_HINT}
+ st=sm.ctx.stmts[sm.ctx.ids[start+n-1]]
+ at=SourceLoc{st.file st.line st.col}
+ if st.kind==SK_IF: return _if_gap(sm,at,st.a,value)
+ if st.kind==SK_MATCH: return _match_gap(sm,at,st.a,st.b,st.c,value)
+ if st.kind==SK_TRUST: return _block_gap(sm,at,st.a,st.b,value)
+ if st.kind==SK_EXPR: return _expr_gap(sm,at,st.a,value)
+ _Gap{at _RESULT_HINT}
+
+_expr_gap(sm *Sema, at SourceLoc, id uint, value bool) _Gap uses alloc:
+ ex=sm.ctx.exprs[id]
+ if ex.kind==EK_IF: return _if_gap(sm,at,ex.a,value)
+ if ex.kind==EK_MATCH: return _match_gap(sm,at,ex.a,ex.b,ex.c,value)
+ if ex.kind==EK_TRUST: return _block_gap(sm,at,ex.a,ex.b,value)
+ if ex.kind==EK_CATCH:
+  if !safety_util.expr_exits(sm,ex.a,value):
+   inner=sm.ctx.exprs[ex.a]
+   return _expr_gap(sm,SourceLoc{inner.file inner.line inner.col},ex.a,value)
+  for i..ex.c:
+   arm=sm.ctx.carms[ex.b+i]
+   if !safety_util.block_exits(sm,arm.b_s,arm.b_n,value): return _block_gap(sm,at,arm.b_s,arm.b_n,value)
+ _Gap{at _RESULT_HINT}
+
+_if_gap(sm *Sema, at SourceLoc, id uint, value bool) _Gap uses alloc:
+ d=sm.ctx.ifs[id]
+ if d.eb_n==0: return _Gap{at "add an 'else' result or return a value after the 'if'"}
+ if !safety_util.block_exits(sm,d.th_s,d.th_n,value): return _block_gap(sm,at,d.th_s,d.th_n,value)
+ for i..d.el_n:
+  el=sm.ctx.elifs[d.el_s+i]
+  if !safety_util.block_exits(sm,el.b_s,el.b_n,value): return _block_gap(sm,at,el.b_s,el.b_n,value)
+ return _block_gap(sm,at,d.eb_s,d.eb_n,value)
+
+_match_gap(sm *Sema, at SourceLoc, scrut, start, n uint, value bool) _Gap uses alloc:
+ ty=sm.einfo[scrut].ty
+ if ty==NO || !safety_util.match_is_exhaustive(sm,ty,start,n): return _Gap{at "add a result for the remaining match cases"}
+ for i..n:
+  arm=sm.ctx.arms[start+i]
+  if !safety_util.block_exits(sm,arm.b_s,arm.b_n,value): return _block_gap(sm,at,arm.b_s,arm.b_n,value)
+ _Gap{at _RESULT_HINT}
+
+pkg missing_result(sm *Sema, f FnInfo, value bool) uses alloc mem io:
+ sig=SourceLoc{f.file f.line f.col}
+ gap=_block_gap(sm,sig,f.body_s,f.body_n,value)
+ at=gap.at
+ name=safety_util.fn_disp(sm,f)
+ msg=f"function '{name}' must return a value on all paths ({gap.hint})"
+ saved=sm.ctx.sp.take(&msg)
+ origin ?SourceLoc=none
+ if at.file!=sig.file || at.line!=sig.line || at.col!=sig.col: origin=sig
+ err_fix_at(sm.ctx,"E116",at.file,at.line,at.col,saved,FX_NONE,0,"",origin=origin,origin_reason="result required by this function")

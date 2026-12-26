@@ -102,8 +102,7 @@ impl Checker<'_> {
         if report && ret != self.types.void && ret != self.types.error && self.diags.items.len() == before
             && !self.block_exits(arena, &body, tail_ty != self.types.void)
             && (tail_ty == self.types.void || self.check_nonnull_ty(ret) || self.zero_closes(ret, &mut Vec::new())) {
-            let name = self.fns[fi].display_name(&self.types);
-            self.diags.error("E116", sig_span, format!("function '{name}' must return a value on all paths"));
+            self.missing_result(arena, fi, sig_span, &body, tail_ty != self.types.void);
         }
 
         self.check_ens(arena, ctx, &ens, ret);

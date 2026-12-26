@@ -36,9 +36,8 @@ _emit_fn_body(g *RGen, fid uint) uses alloc mem:
     else: emit_match_val(g, lst.a, lst.b, lst.c, VAL_A0, f.ret)
     if f.fallible: g.a.li(A1, 0)
     _emit_ret_epilog(g); return
-   if g.sret_reg != 0:
-    tail = if lst.kind == SK_TRUST && lst.b == 1: g.sm.ctx.stmts[g.sm.ctx.ids[lst.a]] else: lst
-    if tail.kind == SK_EXPR && _try_opt_ret(g, tail.a): return
+   tail = if g.sret_reg != 0 && lst.kind == SK_TRUST && lst.b == 1: g.sm.ctx.stmts[g.sm.ctx.ids[lst.a]] else: lst
+   if tail.kind == SK_EXPR && (_try_opt_ret(g, tail.a) || (lst.kind == SK_EXPR && _try_small_sret(g, lst.a))): return
    rs = if f.ret_lid != NO && g.con.has_ens(fid, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
    sk = if lst.kind == SK_EXPR: drop_plan.ret_skip_lid(g.sm, fid, lst.a) else: NO
    emit_zero_fp(g, rs, if is_scalar(g.sm, f.ret): 8 else: g.sm.ty_size(f.ret))
@@ -156,13 +155,33 @@ _try_opt_ret(g *RGen, eid uint) bool:
  g.a.li(T0, 1); st_fat_pair(&g.a, g.sret_reg, A0, T0)
  ld_sret(g, A0); _emit_ret_epilog(g); true
 
+// Copy a small stored aggregate straight to the caller's return slot.
+_try_small_sret(g *RGen, eid uint) bool:
+ if !g.release || g.is_raw || g.a.bt.active || g.clean.len != 0: return false
+ sm = g.sm; f = sm.fns[g.cur_fn]; ty = f.ret
+ if sm.einfo[eid].ty != ty || !has_sret(sm, ty) || g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return false
+ sz = sm.ty_size(ty); ex = sm.ctx.exprs[eid]
+ if (sz != 8 && sz != 16) || sm.ty_align(ty) < 8: return false
+ if !is_addr(g, eid) || bk_util.rval_root(sm, eid) != NO: return false
+ if drop_plan.expr_acts(sm, eid).1 != 0 || drop_plan.has_temp(sm, eid): return false
+ if ex.kind != EK_IDENT:
+  if ex.kind != EK_FIELD && ex.kind != EK_DEREF: return false
+  if sm.ctx.exprs[ex.a].kind != EK_IDENT || drop_plan.expr_acts(sm, ex.a).1 != 0 || drop_plan.has_temp(sm, ex.a): return false
+ rv64_expr.emit_val(g, eid, 0)
+ // Load the entire source before writing any of a possibly overlapping result.
+ if sz == 16: ld_fat_pair(&g.a, T1, T2, A0) else: g.a.ld(T1, A0, 0)
+ ld_sret(g, A0)
+ if sz == 16: st_fat_pair(&g.a, A0, T1, T2) else: g.a.sd(T1, A0, 0)
+ if f.fallible: g.a.li(A1, 0)
+ _emit_ret_epilog(g); true
+
 _emit_return(g *RGen, eid uint):
  f = g.sm.fns[g.cur_fn]
  if eid != NO && f.ret != T_VOID:
   if is_scalar(g.sm, f.ret) && g.clean.len == 0 && !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked):
    if rv64_tco.try_emit_tco(g, eid): return
    rv64_expr.emit_coerce(g, eid, f.ret, 0); if f.fallible { g.a.li(A1, 0) }; _emit_ret_epilog(g); return
-  if _try_opt_ret(g, eid): return
+  if _try_opt_ret(g, eid) || _try_small_sret(g, eid): return
   rs = if f.ret_lid != NO && g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
   sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, eid)
   rv64_expr.emit_coerce(g, eid, f.ret, if is_scalar(g.sm, f.ret): 0 else: rs)

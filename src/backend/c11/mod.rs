@@ -215,7 +215,10 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     ];
     let need_posix = posix.iter().any(|&(c, _)| c);
     if need_posix || u.has_crc32_str || u.has(Sha256Block) {
-        s.push_str("#if !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)\n#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n#define _GNU_SOURCE\n#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+        s.push_str("#if !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)\n#ifdef __APPLE__\n#define _DARWIN_C_SOURCE\n#else\n");
+        // Keep BSD signal semantics without requesting the extra GNU declarations.
+        s.push_str(if need_posix { "#define _GNU_SOURCE\n" } else { "#ifndef _BSD_SOURCE\n#define _BSD_SOURCE\n#endif\n" });
+        s.push_str("#define _XOPEN_SOURCE 700\n#define _DEFAULT_SOURCE\n#endif\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
     }
     if need_posix {
         s.push_str("#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\n#include <stdlib.h>\n");

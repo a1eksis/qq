@@ -183,6 +183,18 @@ test "last-use spill slots and repeated operands need one home":
   assert(p.regs+p.slots==1)
  _check(&m,[7],196,DONE)
 
+test "loop parameters share a name only while both incoming values agree":
+ use m=_lower("f(x,n uint) uint:\n y=x\n while n>0:\n  x=y\n  n--\n x+y\n")
+ use o=_opt(&m)
+ for b in o.blocks: assert(b.params<=2)
+ _check(&o,[17,4],34,DONE)
+ // A late back edge invalidates the header and its dependent copies.
+ use changed=_lower("f(x,n uint) uint:\n y=x\n while n>0:\n  if n==2: y++\n  n--\n x+y\n")
+ use r=_opt(&changed)
+ _check(&r,[17,1],34,DONE)
+ _check(&r,[17,4],35,DONE)
+ _case("f(s,t str,n uint) uint:\n u=s\n while n>0:\n  if n==2: u=t\n  n--\n if 0<s.len: return u[0] as uint\n 0\n",[0,2,3],0,BOUNDS)
+
 test "dead phi cycles, CSE, split spills and parallel copy cycles":
  use m=_lower(_MIX)
  use o=_opt(&m)

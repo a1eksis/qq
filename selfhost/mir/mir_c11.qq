@@ -1,7 +1,7 @@
 /// Standalone C11 consumer of the shared scalar plan.
 import ast; import mir_flow; import mir_ir.*; import mir_alloc.*; import std/str
 
-struct Emit: out str.Buf
+struct Emit: out str.Buf, latch, entry, split uint
 Emit.close() uses alloc: out.close()
 Emit.move(src,dst uint) uses alloc: out.push(f"r[{dst}]=r[{src}];\n")
 Emit.jump(target,next uint) uses alloc: out.push(f"goto b{target};\n")
@@ -31,6 +31,9 @@ Emit.step(v Inst,s Step) bool uses alloc:
  true
 
 Emit.start(m const *Mir,p const *Plan) bool uses alloc:
+ last=m.blocks.len-1
+ t=m.blocks[last].term
+ if last>1 && t.kind==JUMP && t.yes.target<last: latch=last
  out.push(f"uint64_t r[{p.regs+p.slots+1}];\n")
  true
 Emit.argument(i,ty,dst uint) uses alloc:
@@ -38,12 +41,25 @@ Emit.argument(i,ty,dst uint) uses alloc:
  elif ty==TEXT: out.push(f"if(a[{i}]>=count)return {BAD};\n")
  out.push(f"r[{dst}]=a[{i}];\n")
 Emit.body() {}
-Emit.block(bi uint) uses alloc: if bi!=0: out.push(f"b{bi}:\n")
+Emit.block(bi uint) uses alloc:
+ if bi==0: return
+ if bi==1: entry=out.len
+ if bi==latch: split=out.len
+ out.push(f"b{bi}:\n")
 Emit.result(src uint) uses alloc: out.push(f"*out=r[{src}];return 0;\n")
 Emit.condition(src uint) uint uses alloc { out.push(f"if(r[{src}]){{\n"); 0 }
 Emit.otherwise(mark uint) bool uses alloc { out.push("}\n"); true }
-Emit.finish() bool uses alloc { out.push("}\n"); true }
-Emit.append(buf *str.Buf,fid uint) uses alloc: buf.push(out.as_str())
+Emit.finish() bool: true
+Emit.append(buf *str.Buf,fid uint) uses alloc:
+ // The entry jumps explicitly. Put a final loop latch before the
+ // header so a C optimizer can simplify the inner join first.
+ src=out.as_str()
+ if split==0: buf.push(src)
+ else:
+  buf.push(src[..entry])
+  buf.push(src[split..])
+  buf.push(src[entry..split])
+ buf.push("}\n")
 
 struct Target:
 Target.header(out *str.Buf,n uint) uses alloc:

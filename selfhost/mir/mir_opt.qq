@@ -74,6 +74,7 @@ _rewrite(src const *Mir,live const []bool,paths *mir_forward.Paths) Mir uses all
  use ids=vec.zeros<uint>(src.code.len)
  use table=map.u64_new_fast()
  use flow=if live.len==0: mir_constants.solve(src) else: mir_constants.Flow{}
+ use same=_copies(src,&flow)
  for j..(if flow.order.len==0: src.blocks.len else: flow.order.len):
   i=if flow.order.len==0: j else: flow.order[j]
   if paths.skips(i): continue
@@ -84,7 +85,8 @@ _rewrite(src const *Mir,live const []bool,paths *mir_forward.Paths) Mir uses all
   // removes the unused parameters and their incoming edges on pass two.
   if flow.order.len!=0:
    for id in b.first..b.first+b.params:
-    if bits=flow.literal(id):
+    if same.len!=0 && _root(same[..],id)!=id: ids[id]=ids[_root(same[..],id)]
+    elif bits=flow.literal(id):
      ids[id]=_number(&dst,&table,Inst{op=LIT ty=src.code[id].ty x=bits})
   for id in b.first+b.params..b.end:
    if live.len!=0 && !live[id]: continue
@@ -104,15 +106,60 @@ _rewrite(src const *Mir,live const []bool,paths *mir_forward.Paths) Mir uses all
  dst
 
 struct Link: id, next uint
+struct Dependencies: head, work Vec<uint>, links Vec<Link>
+Dependencies.close() uses alloc { head.close(); work.close(); links.close() }
+
+Dependencies.watch(n,parent,id uint) uses alloc:
+ if head.len==0: head.reset_zeros(n)
+ links.push(Link{=id next=head[parent]}); head[parent]=links.len
+
+Dependencies.revoke(id uint) uses alloc:
+ if head.len==0: return
+ link=head[id]
+ while link!=0:
+  next=links[link-1]; work.push(next.id); link=next.next
+
+_root(same const []uint,id uint) uint: if same[id]==0: id else: same[id]-1
+
+// The first incoming edge proposes equal parameters. Each proposal
+// points directly to an earlier representative in the same block.
+// Every other edge must agree, including both arms and all back edges.
+_copies(m const *Mir,flow const *mir_constants.Flow) Vec<uint> uses alloc:
+ if flow.order.len==0 || m.args.len<2: return vec.new<uint>()
+ n=m.code.len
+ same=vec.zeros<uint>(n)
+ use dest=vec.zeros<uint>(n)
+ use d=Dependencies{}
+ for bi in flow.order:
+  t=flow.exit(bi,m.blocks[bi].term)
+  for arm..edges(t):
+   e=edge_at(t,arm)
+   if e.count<2: continue
+   base=m.blocks[e.target].first
+   first=same[base]==0
+   for i..e.count:
+    a=m.args[e.first+i]; id=base+i; x=_root(same[..],a)
+    if first:
+     if dest[x]<=base || dest[x]>id: dest[x]=id+1
+     same[id]=dest[x]
+    if same[id]==id+1: continue
+    b=m.args[e.first+(same[id]-1-base)]
+    if a==b: continue
+    if x!=_root(same[..],b) { d.work.push(id); continue }
+    // A disagreement can invalidate either side of a forwarded copy.
+    if x!=a: d.watch(n,a,id)
+    if x!=b: d.watch(n,b,id)
+ while id=d.work.pop():
+  if same[id]==id+1: continue
+  same[id]=id+1; d.revoke(id)
+ same
 
 // Propose each fact on the first edge. Disagreement revokes only that
 // fact and its dependents, including cycles through loop parameters.
 _facts(m *Mir,kind uint) uses alloc:
  use seen=vec.zeros<bool>(m.blocks.len)
  use dest=vec.zeros<uint>(if kind==NONZERO: 0 else: m.code.len)
- use head=vec.zeros<uint>(m.code.len)
- use links=vec.new<Link>()
- use work=vec.new<uint>()
+ use d=Dependencies{}
  for bi..m.blocks.len:
   b=m.blocks[bi]
   for arm..edges(b.term):
@@ -136,17 +183,15 @@ _facts(m *Mir,kind uint) uses alloc:
       else:
        m.code[id].proof=if length(m.code[a]): LEN_OF else: LE_LEN
        m.code[id].x=x-1
-    elif !carries(m,e,dst,param,proof,text) { work.push(id); continue }
+    elif !carries(m,e,dst,param,proof,text) { d.work.push(id); continue }
     if parent!=ABSENT && m.code[parent].op==PARAM:
-     links.push(Link{=id next=head[parent]}); head[parent]=links.len
- while id=work.pop():
+     d.watch(m.code.len,parent,id)
+ while id=d.work.pop():
   if claim(m.code[id],kind)==CHECKED: continue
   if kind==NONZERO: m.code[id].nonzero=false
   elif kind==LT_LEN: m.code[id].y=0
   else { m.code[id].proof=CHECKED; m.code[id].x=0 }
-  link=head[id]
-  while link!=0:
-   next=links[link-1]; work.push(next.id); link=next.next
+  d.revoke(id)
 
 _prove(m *Mir) uses alloc:
  indices=false; divisors=false

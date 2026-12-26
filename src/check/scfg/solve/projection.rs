@@ -217,6 +217,9 @@ pub(super) fn borrow(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op:
         && assign::borrow_field(c, cfg, st, op, dk) { direct_address = true; }
     else if with_pointer {
         st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, 2);
+    } else if matches!(expression, Some(Expr::Slice { base, .. }) if c.ty_of(*base) == c.types.str_) {
+        // A substring retains the backing of the evaluated string descriptor.
+        st.reborrow(dk, place_key(cfg, op.src));
     } else if borrowed_field { st.reborrow_or_anchor(dk, place_key(cfg, op.src), tk, op.span, op.flags); }
     else if view_base {
         let target = slice_anchor(c, cfg, st, expression, tk);

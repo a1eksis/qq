@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -119,10 +120,69 @@ def check(qq, cwd):
         assert root.read_bytes() == caller and dep.read_bytes() == broken
 
 
+def check_stage0_forwarding(qq, qqc, cwd):
+    install = cwd / "install"
+    ext = ".exe" if os.name == "nt" else ""
+    pure = install / "bin" / ("qq" + ext)
+    seed = install / "target/release" / ("qqc" + ext)
+    for exe, dest in ((qq, pure), (qqc, seed)):
+        dest.parent.mkdir(parents=True)
+        shutil.copy2(exe, dest)
+    std = Path(os.environ.get("QQ_STD") or ROOT / "std").resolve()
+    shutil.copytree(std, install / "std", symlinks=True)
+    settings = dict(os.environ, QQ_NO_CACHE="1", QQ_STD=str(install / "std"))
+
+    project = cwd / "project"
+    project.mkdir()
+    raw = project / "layout with spaces.qq"
+    dirty, clean = b"main() uint: 7  ", b"main() uint: 7\n"
+
+    def run(exe, *args):
+        return subprocess.run([exe, *args], cwd=project, env=settings,
+                              capture_output=True, timeout=20)
+
+    def compare(code, *args, fixed=False):
+        outputs = []
+        for exe in (pure, seed):
+            raw.write_bytes(dirty)
+            result = run(exe, "lint", *args)
+            assert result.returncode == code and not result.stderr, result
+            assert raw.read_bytes() == (clean if fixed else dirty), result
+            outputs.append(result.stdout)
+        assert outputs[0] == outputs[1], (args, outputs)
+        return outputs[0]
+
+    report = json.loads(compare(1, "--json", raw.name))
+    assert [w["code"] for w in report["warnings"]] == ["L002", "L003"], report
+    assert {w["file"] for w in report["warnings"]} == {raw.name}, report
+    invalid = json.loads(compare(2, "--fix", "--json", "--unknown", raw.name))
+    assert invalid["errors"][0]["code"] == "E001", invalid
+    repaired = json.loads(compare(0, "--fix", "--json", raw.name, fixed=True))
+    assert repaired == {"ok": True, "fixed": 2}, repaired
+
+    help_text = compare(0, "--help")
+    usage = run(seed, "--help")
+    lint_usage = b"qq lint [--fix] [--json] [files...]"
+    assert help_text.startswith(b"usage: " + lint_usage), help_text
+    assert usage.returncode == 0 and not usage.stderr and lint_usage in usage.stdout, usage
+
+    pure.unlink()
+    missing = run(seed, "lint", "--fix", "--json", raw.name)
+    assert missing.returncode == 2 and not missing.stdout, missing
+    assert b"'lint' is implemented in pure qq" in missing.stderr, missing
+    assert raw.read_bytes() == dirty, missing
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, help="Check Stage 0 forwarding as well")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="qq-lint-") as tmp:
-        check(args.qq.resolve(), Path(tmp))
+        cwd = Path(tmp)
+        qq = args.qq.resolve()
+        if args.qqc:
+            check_stage0_forwarding(qq, args.qqc.resolve(), cwd / "forwarding")
+            print("PASS Stage 0 lint forwarding, repairs and missing Selfhost")
+        check(qq, cwd)
     print("PASS lint root selection, diagnostics, literal preservation and repair boundaries")

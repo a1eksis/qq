@@ -1,5 +1,16 @@
 /// Internal checked scans for the streaming CSV reader.
 
+const _WINDOW = 65536
+const _ONES uint = 0x0101_0101_0101_0101
+const _QUOTE=_ONES*'"'; const _CR=_ONES*'\r'; const _LF=_ONES*'\n'
+
+pkg window(n,lo,hi uint) uint:
+ if n-lo<=_WINDOW: n elif hi-lo>_WINDOW: hi else: lo+_WINDOW
+
+// In each lane, a set high bit is a structural candidate. Only the first candidate is exact.
+pkg field_stop_mask(x uint) uint:
+ ((x-_ONES)|((x^_QUOTE)-_ONES)|((x^_CR)-_ONES)|((x^_LF)-_ONES))&~x
+
 // Nineteen decimal digits fit in uint. The caller handles longer fields and CSV errors.
 pkg u64_field(s str,pos uint,d byte) ?(uint,uint,bool):
  quoted=s[pos]=='"'
@@ -20,3 +31,8 @@ pkg u64_field(s str,pos uint,d byte) ?(uint,uint,bool):
  if c==d||c=='\n': return (v,i+1,c==d)
  if c=='\r'&&s.len-i>=2&&s[i+1]=='\n': return (v,i+2,false)
  none
+
+// Set only the high bits of lanes that are non-ASCII or below 0x20. Setting each high bit prevents borrow between lanes.
+pkg nonprintable_ascii(x uint) uint:
+ hi=0x8080_8080_8080_8080
+ (x|~((x|hi)-0x2020_2020_2020_2020))&hi

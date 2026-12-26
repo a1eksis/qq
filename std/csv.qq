@@ -7,11 +7,11 @@ import std/_csv_scan as cs
 import std/str
 import std/str_float
 import std/str_scan
+import std/unicode
 import std/vec
 
 const _POOL_BIT = 0x8000_0000_0000_0000
 const _OFF_MASK = 0x7fff_ffff_ffff_ffff
-const _WINDOW = 65536
 
 struct _Cell: tag_off, len uint
 struct _Unbounded:
@@ -90,16 +90,13 @@ Table.close() uses alloc { pool.close(); cells.close(); row_starts.close(); src=
 
 _bad_delim(d byte) bool: d in 0,'"','\n','\r'
 
-_window(n,lo,hi uint) uint:
- if n-lo<=_WINDOW: n elif hi-lo>_WINDOW: hi else: lo+_WINDOW
-
 Reader._check_nul(lo,hi uint)!badquote:
  // The limit fits in Reader's padding. From 4 GiB, check each span directly.
  if src.len>0xffff_ffff:
   str.index_of_byte(src[lo..hi],0)==none else badquote
  else:
   lo max= _nul_lim as uint
-  win=_window(src.len,lo,hi)
+  win=cs.window(src.len,lo,hi)
   end=if off=str.index_of_byte(src[lo..win],0): lo+off else: win
   hi<=end else badquote
   _nul_lim=end as word
@@ -127,7 +124,7 @@ Reader._read_quoted(pool *str.Buf) (_Cell,bool)!badquote uses alloc:
 
 Reader._no_quote_until(raw_end uint) bool:
  if raw_end>q_lim&&(q_lim<pos||q_lim>=src.len||src[q_lim]!='"'):
-  win=_window(src.len,pos,raw_end)
+  win=cs.window(src.len,pos,raw_end)
   q_lim=if off=str.index_of_byte(src[pos..win],'"'): pos+off else: win
   if raw_end<=q_lim:
    plain=src[pos..q_lim]
@@ -217,42 +214,49 @@ Reader.next_row(out *Row) bool!badquote uses alloc:
 
 /// Streams the next single field without any `Vec` allocation.
 /// Unquoted and unescaped quoted fields borrow `src`. Fields with doubled `""` quotes unescape into `scratch`.
-Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
+Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc: _next_field<Field>(scratch)?
+/// Reads the next field as UTF-8 with no bytes below 0x20. Invalid text is consumed before `badtext` is reported.
+Reader.next_text(scratch *str.Buf) ?Field!badquote|badtext uses alloc:
+ f,plain=_next_field<(Field,bool)>(scratch)? else return none
+ plain||unicode.is_utf8_no_c0(f.val) else badtext
+ f
+_field_result<R>(f Field,plain bool) R: if R.kind=="tuple": (f,plain) else: f
+Reader._next_field<R>(scratch *str.Buf) ?R!badquote uses alloc:
  scratch.clear()
  n=src.len; d=delim
  if _bad_delim(d) { pos=n; trailing=false; fail badquote }
  if pos>=n:
-  if trailing { trailing=false; return Field{val="" end_row=true} }
+  if trailing { trailing=false; return _field_result<R>(Field{val="" end_row=true},true) }
   return none
- st=pos; i=st; first=src[i]
- if first==d||first=='\n' { pos=i+1; trailing=first==d; return Field{val="" end_row=!trailing} }
+ st=pos; i=st; first=src[i]; plain=true
+ if first==d||first=='\n' { pos=i+1; trailing=first==d; return _field_result<R>(Field{val="" end_row=!trailing},true) }
  if first>'"'&&n-i>=2:
   b=src[i+1]
-  if b==d||b=='\n' { pos=i+2; trailing=b==d; return Field{val=src[i..i+1] end_row=!trailing} }
-  if b>'"'&&n-i>=3&&src[i+2]==d { pos=i+3; trailing=true; return Field{val=src[i..i+2] end_row=false} }
+  if b==d||b=='\n' { pos=i+2; trailing=b==d; return _field_result<R>(Field{val=src[i..i+1] end_row=!trailing},first<0x80) }
+  if b>'"'&&n-i>=3&&src[i+2]==d { pos=i+3; trailing=true; return _field_result<R>(Field{val=src[i..i+2] end_row=false},(first|b)<0x80) }
  if first=='"':
   cell,more=_read_quoted(scratch) !badquote { pos=n; trailing=false; fail badquote }
   trailing=more
-  return Field{val=_cell_at(src,scratch,cell) end_row=!more}
+  return _field_result<R>(Field{val=_cell_at(src,scratch,cell) end_row=!more},false)
  pat=_delim_pat; if (pat as byte)!=d { pat=(d as uint)*_ONES; _delim_pat=pat }
  while i<n:
   c byte
   if n-i>=8:
    x=str_scan.u64_at(src,i)
-   // NUL, quote, CR and LF share the high-bit test. The delimiter can be any byte.
-   a=(x-_ONES)|_breaks(x)
-   m=(_hit(x^pat)|(a&~x))&(_ONES<<7)
+   mask=if R.kind=="tuple"&&plain: _hit(x^(_ONES*'"'))|cs.nonprintable_ascii(x) else: cs.field_stop_mask(x)
+   m=(_hit(x^pat)|mask)&(_ONES<<7)
    if m==0 { i+=8; continue }
    lane=ctz(m)>>3; i+=lane; c=(x>>(lane<<3)) as byte
   else: c=src[i]
-  if c==d { pos=i+1; trailing=true; return Field{val=src[st..i] end_row=false} }
+  if c==d { pos=i+1; trailing=true; return _field_result<R>(Field{val=src[st..i] end_row=false},plain) }
   if c<='"':
-   if c=='\n' { pos=i+1; trailing=false; return Field{val=src[st..i] end_row=true} }
-   if c=='\r'&&i+1<n&&src[i+1]=='\n' { pos=i+2; trailing=false; return Field{val=src[st..i] end_row=true} }
+   if c=='\n' { pos=i+1; trailing=false; return _field_result<R>(Field{val=src[st..i] end_row=true},plain) }
+   if c=='\r'&&i+1<n&&src[i+1]=='\n' { pos=i+2; trailing=false; return _field_result<R>(Field{val=src[st..i] end_row=true},plain) }
    if c in 0,'"','\r' { pos=n; trailing=false; fail badquote }
+  if R.kind=="tuple": plain=plain&&c>=0x20&&c<0x80
   i++
  pos=n; trailing=false
- Field{val=src[st..i] end_row=true}
+ _field_result<R>(Field{val=src[st..i] end_row=true},plain)
 
 /// Reads the next field as strict unsigned decimal, or returns `badint` for an empty, invalid or overflowing value.
 /// The field is consumed before a numeric error is reported. Plain fields remain borrowed and do not grow `scratch`.
@@ -305,8 +309,6 @@ _parse_table<C>(src str,delim byte,max_rows uint,cols C) Table!badquote|limit us
  Table{=src pool cells row_starts}
 
 const _ONES uint=0x0101_0101_0101_0101
-const _QUOTE=_ONES*'"'; const _CR=_ONES*'\r'; const _LF=_ONES*'\n'
-_breaks(x uint) uint: ((x^_QUOTE)-_ONES)|((x^_CR)-_ONES)|((x^_LF)-_ONES)
 // Subtraction may also flag the next byte. The first hit is exact in little endian.
 _hit(x uint) uint: (x-_ONES)&(~x)
 

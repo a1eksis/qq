@@ -1,0 +1,44 @@
+import std/csv
+import std/str
+import std/unicode
+
+// Compare the full sequence, including field error priority and progress after bad text.
+_parity(src str,d byte=',') uses alloc:
+ raw=csv.reader(src,d); text=csv.reader(src,d)
+ a=str.buf_new(); b=str.buf_new()
+ while true:
+  malformed=false; quote=false; invalid=false
+  f=raw.next_field(&a) !badquote { malformed=true; none }
+  g=text.next_text(&b) !badquote { quote=true; none } !badtext { invalid=true; none }
+  assert(quote==malformed&&raw.more_fields()==text.more_fields()&&raw.pos==text.pos)
+  if f==none:
+   assert(g==none&&!invalid); break
+  value=f else trap()
+  if unicode.is_utf8_no_c0(value.val):
+   actual=g else trap()
+   assert(!invalid&&actual.val==value.val&&actual.end_row==value.end_row)
+  else: assert(g==none&&invalid)
+
+test "CSV text validation stops at the same field boundaries":
+ _parity("abcdefg\x01\x00",1)
+ _parity("abcdefg\x1fabcdefghij\x00tail,ok")
+ _parity("abcdefg\xc3\xa9abcdefghij\x1f,ok")
+ _parity("abcdefg\x80\x81x\x80ok",0x80)
+ _parity("\"\xc2\x80\"\x80ok\x80\xc2\x80ok",0x80)
+ _parity("\"a\tb\"\tok\t",'\t')
+ for src in ["abcdef\x1f,ok","abcdefg,\x1fok","abcdef\x1f\"bad,ok","abcdefg\r\n\x1fok","abcdefg\rx","abcdefg\xc3\xa9,ok","abcdefg\xc3,ok","\xc2\xad,\x7f,\xc2\"","a,b,\n\"a\"\"b\"\n"]:
+  _parity(src)
+ for lane..8:
+  b=str.repeat("a",8+lane)
+  b.push("\xc3\xa9,\x80,\x7f,\r\n")
+  _parity(b.as_str())
+
+test "CSV text consumes the field before switching to a row read":
+ r=csv.reader("abcdefghij\x1f,\x7f,ok\r\nlast\n")
+ scratch=str.buf_new()
+ row=csv.row_new()
+ rejected=false
+ f=r.next_text(&scratch) !badtext { rejected=true; none }
+ assert(rejected&&f==none&&r.more_fields())
+ assert(r.next_row(&row)?&&row.len()==2&&row.get(0)=="\x7f"&&row.get(1)=="ok")
+ assert(r.next_row(&row)?&&row.len()==1&&row.get(0)=="last")

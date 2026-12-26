@@ -93,7 +93,9 @@ pub(super) fn mutate_incoming_fields(c: &Checked, cfg: &Scfg, st: &mut State, op
     }
 }
 
-pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, summary: super::super::super::summary::FnSummary, op: ScfgOp, dst: u64) -> bool {
+pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, sum: &Summary,
+                       summary: super::super::super::summary::FnSummary, op: ScfgOp) -> bool {
+    let dst = place_key(cfg, op.dst);
     let Some(expression) = receiver(c, op) else { return false; };
     let recv = c.ty_of(expression);
     // A rebound Vec or Buf still controls the lifetime of views of its backing.
@@ -112,11 +114,19 @@ pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, s
     let Ty::Struct(sid) = c.types.get(ty) else { return false; };
     let fields = &c.types.structs[sid.0 as usize].fields;
     if facts.owns(ty) {
-        // Keep the owner lifetime below and track changes to borrowed scalar fields separately.
-        if summary.ret_self_anchor != 0 {
+        // A raw pointer has no extent of its own. Track scalar cleanup fields
+        // when it comes from the owner's pointer, keeping sized views independent.
+        let mut metadata = summary.ret_self_anchor;
+        if expr_ty(c, op.origin_expr).is_some_and(|t| matches!(c.types.get(t), Ty::Ptr { .. }))
+            && fields.iter().take(63).enumerate().any(|(i, field)| summary.ret_self_fmask & (1 << i) != 0
+                && matches!(c.types.get(field.ty), Ty::Ptr { .. }))
+            && let Some(fid) = facts.cleanup.method(c, ty) {
+            metadata |= sum.fns[fid.0 as usize].cleanup_reads;
+        }
+        if metadata != 0 {
             for key in receiver_keys(c, cfg, st, op) {
                 for (i, field) in fields.iter().take(63).enumerate() {
-                    if summary.ret_self_anchor & (1 << i) == 0 || !is_scalar_ty(c, field.ty) { continue; }
+                    if metadata & ((1 << i) | (1 << 63)) == 0 || !is_scalar_ty(c, field.ty) { continue; }
                     let target = compose_field(key, i as u64);
                     let _ = add_dep(st, Dep { place: dst, target, origin: op.span, epoch: true, ..Dep::default() });
                 }

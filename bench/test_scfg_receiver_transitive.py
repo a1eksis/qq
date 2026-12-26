@@ -62,6 +62,23 @@ choose(p *Slot,b bool) *uint:
  sp=p
  if b: sp=&local
  sp.val.as_ptr()
+struct Raw: p *byte, len, tag uint
+Raw.close(): _=len
+Raw.view() const *byte: p
+Raw.shrink(): len=0
+Raw.label(): tag=0
+metadata() byte:
+ x byte=65
+ r=Raw{&x,1,1}
+ v=r.view()
+ r.shrink()
+ *v
+unrelated() byte:
+ x byte=65
+ r=Raw{&x,1,1}
+ v=r.view()
+ r.label()
+ *v
 '''
 
 
@@ -96,10 +113,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="scfg_receiver_transitive_", dir=ROOT / "target") as directory:
         source = Path(directory) / "receiver_transitive.qq"
         source.write_text(SOURCE)
-        expected = (("E122", 50), ("E130", 8), ("E130", 15), ("E130", 23), ("E130", 31), ("E130", 44))
+        expected = (("E122", 50), ("E130", 8), ("E130", 15), ("E130", 23), ("E130", 31), ("E130", 44), ("E130", 65))
         reports = tuple(run(binary.resolve(), source) for binary in (args.stage0, args.selfhost))
         assert reports == (expected, expected), reports
-    print("Transitive receiver aliases 7/7 paired cases passed")
+    print("Transitive receiver aliases 9/9 paired cases passed")
     return 0
 
 

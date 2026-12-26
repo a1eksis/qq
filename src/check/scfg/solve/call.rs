@@ -389,7 +389,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                     projection::borrow_table(st, dk, key, op.span);
                 } else if let Some(key) = table && !owns_return && vec == VecOp::Item {
                     projection::copy_elements(st, dk, key, false);
-                } else if !owns_return && kind != 3 && receiver::returned(c, cfg, st, facts, cs, op, dk) { }
+                } else if !owns_return && kind != 3 && receiver::returned(c, cfg, st, facts, sum, cs, op) { }
                 else if owned_value_return || (owns_return && allow_temp)
                     || (external_view && recv.is_some_and(|id| non_owning_record(c, facts, id))) { copy_backing(cfg, st, dk, op.place, kind); }
                 else {

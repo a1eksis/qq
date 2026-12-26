@@ -1,7 +1,7 @@
 /// Receiver, parameter-0, and retained-store helpers for `SC_CALL` transfer in Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_alias.*; import scfg_ops.*; import scfg_assign
-import safety_flags; import safety_util; import std/vec
+import drop_plan; import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 
@@ -89,7 +89,8 @@ pkg mutate_incoming_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, 
    fk=compose_field_key(k, fi)
    if (fk & (1<<52))==0: st.invalidate_deps_on_except(fk, exc, op.span, arena)
 
-pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, cs ScfgFnSum, op ScfgOp, dst uint) bool uses alloc:
+pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, cs ScfgFnSum, op ScfgOp) bool uses alloc mem:
+ dst=place_key(cfg,op.dst)
  re=call_receiver_expr(sm, op)
  if re==NO || re>=sm.einfo.len: return false
  ty=sm.einfo[re].ty
@@ -108,13 +109,23 @@ pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, cs ScfgFnSum, op
  if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
  si=sm.structs[sm.tys[ty].a]
  owning=_is_owning_ty(sm,ty)
- if owning && cs.ret_self_anchor==0: return false
+ // A raw pointer relies on the owner's extent. A sized view carries its own.
+ metadata=cs.ret_self_anchor
+ if owning && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty<sm.tys.len && sm.is_ptr(sm.einfo[op.origin_expr].ty):
+  for fi..63:
+   if fi>=si.f_n: break
+   if (cs.ret_self_fmask & (1<<fi))==0: continue
+   ft=sm.sfields[si.f_s+fi].ty
+   if ft<sm.tys.len && sm.is_ptr(ft):
+    fid=drop_plan.known_close_fn(sm,ty)
+    if fid<sum.fns.len: metadata|=sum.fns[fid].cleanup_reads
+    break
+ if owning && metadata==0: return false
  use rks=vec.new<uint>(); receiver_keys(sm, cfg, st, op, &rks)
  if owning:
-  // Keep the owner lifetime and track changes to borrowed scalar fields separately.
   for key in rks:
    for fi..63:
-    if fi>=si.f_n || (cs.ret_self_anchor & (1<<fi))==0: continue
+    if fi>=si.f_n || (metadata & ((1<<fi) | (1<<63)))==0: continue
     ft=sm.sfields[si.f_s+fi].ty
     if ft>=T_BOOL && ft<=T_F64: _=st.add_dep(dst,compose_field_key(key,fi),0,op.span,0,4)
   return false

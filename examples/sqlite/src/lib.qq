@@ -76,60 +76,63 @@ const _CREATE=4
 const _MAX_I32=2_147_483_647
 const _EMPTY=" "
 
-extern "sqlite3_open_v2" _open(path const *byte,out **byte,flags i32,vfs const *byte) i32 uses io mem
-extern "sqlite3_errcode" _errcode(db *byte) i32 uses io mem
-extern "sqlite3_close_v2" _close(db *byte) i32 uses io mem
-extern "sqlite3_prepare_v2" _prepare(db *byte,sql const *byte,n i32,out **byte,tail **const byte) i32 uses io mem
-extern "sqlite3_stmt_readonly" _readonly(stmt *byte) i32 uses io mem
-extern "sqlite3_bind_parameter_count" _parameters(stmt *byte) i32 uses io mem
-extern "sqlite3_bind_text" _text_arg(stmt *byte,index i32,value const *byte,n i32,destroy fn(*byte)) i32 uses io mem
-extern "sqlite3_bind_blob" _blob_arg(stmt *byte,index i32,value const *byte,n i32,destroy fn(*byte)) i32 uses io mem
-extern "sqlite3_bind_double" _real_arg(stmt *byte,index i32,value f64) i32 uses io mem
-extern "sqlite3_bind_int64" _int_arg(stmt *byte,index i32,value i64) i32 uses io mem
-extern "sqlite3_bind_null" _null_arg(stmt *byte,index i32) i32 uses io mem
-extern "sqlite3_step" _step(stmt *byte) i32 uses io mem
-extern "sqlite3_column_count" _columns(stmt *byte) i32 uses io mem
-extern "sqlite3_column_type" _type(stmt *byte,col i32) i32 uses io mem
-extern "sqlite3_column_text" _text_ptr(stmt *byte,col i32) const *byte uses io mem
-extern "sqlite3_column_blob" _blob_ptr(stmt *byte,col i32) const *byte uses io mem
-extern "sqlite3_column_double" _real(stmt *byte,col i32) f64 uses io mem
-extern "sqlite3_column_bytes" _bytes(stmt *byte,col i32) i32 uses io mem
-extern "sqlite3_column_int64" _int(stmt *byte,col i32) i64 uses io mem
-extern "sqlite3_finalize" _finalize(stmt *byte) i32 uses io mem
+pkg extern struct sqlite3
+pkg extern struct sqlite3_stmt
 
-_connect(path str,flags i32) *byte!Error uses io alloc mem:
+extern "sqlite3_open_v2" _open(path const *byte,out **sqlite3,flags i32,vfs const *byte) i32 uses io mem
+extern "sqlite3_errcode" _errcode(db *sqlite3) i32 uses io mem
+extern "sqlite3_close_v2" _close(db *sqlite3) i32 uses io mem
+extern "sqlite3_prepare_v2" _prepare(db *sqlite3,sql const *byte,n i32,out **sqlite3_stmt,tail **const byte) i32 uses io mem
+extern "sqlite3_stmt_readonly" _readonly(stmt *sqlite3_stmt) i32 uses io mem
+extern "sqlite3_bind_parameter_count" _parameters(stmt *sqlite3_stmt) i32 uses io mem
+extern "sqlite3_bind_text" _text_arg(stmt *sqlite3_stmt,index i32,value const *byte,n i32,destroy fn(*byte)) i32 uses io mem
+extern "sqlite3_bind_blob" _blob_arg(stmt *sqlite3_stmt,index i32,value const *byte,n i32,destroy fn(*byte)) i32 uses io mem
+extern "sqlite3_bind_double" _real_arg(stmt *sqlite3_stmt,index i32,value f64) i32 uses io mem
+extern "sqlite3_bind_int64" _int_arg(stmt *sqlite3_stmt,index i32,value i64) i32 uses io mem
+extern "sqlite3_bind_null" _null_arg(stmt *sqlite3_stmt,index i32) i32 uses io mem
+extern "sqlite3_step" _step(stmt *sqlite3_stmt) i32 uses io mem
+extern "sqlite3_column_count" _columns(stmt *sqlite3_stmt) i32 uses io mem
+extern "sqlite3_column_type" _type(stmt *sqlite3_stmt,col i32) i32 uses io mem
+extern "sqlite3_column_text" _text_ptr(stmt *sqlite3_stmt,col i32) const *byte uses io mem
+extern "sqlite3_column_blob" _blob_ptr(stmt *sqlite3_stmt,col i32) const *byte uses io mem
+extern "sqlite3_column_double" _real(stmt *sqlite3_stmt,col i32) f64 uses io mem
+extern "sqlite3_column_bytes" _bytes(stmt *sqlite3_stmt,col i32) i32 uses io mem
+extern "sqlite3_column_int64" _int(stmt *sqlite3_stmt,col i32) i64 uses io mem
+extern "sqlite3_finalize" _finalize(stmt *sqlite3_stmt) i32 uses io mem
+
+_connect(path str,flags i32) *sqlite3!Error uses io alloc mem:
  if path.len==0||path.len>=_MAX_I32||!str.is_utf8(path): fail bad_path
  if str.starts_with(path,"file:")||(flags!=_READONLY&&path==":memory:"): fail bad_path
  if _=str.index_of_byte(path,0): fail bad_path
  name=str.buf_with_cap(path.len+1)
  name.push(path)
  name.push_byte(0)
- db=0 as *byte
+ db=0 as *sqlite3
  rc=_open(name.ptr,&db,flags,0 as const *byte)
- if rc!=_OK||db==(0 as *byte):
-  if db!=(0 as *byte): _=_close(db)
+ if rc!=_OK||db==(0 as *sqlite3):
+  if db!=(0 as *sqlite3): _=_close(db)
   fail open_failed
  db
 
 // SQLite copies the SQL during preparation. The tail pointer stays inside this call.
-_compile(db *byte,addr,n uint) (*byte,uint)!Error uses io mem:
- stmt=0 as *byte
+_compile(db *sqlite3,addr,n uint) (*sqlite3_stmt,uint)!Error uses io mem:
+ stmt=0 as *sqlite3_stmt
  tail=0 as const *byte
  p=addr as const *byte
- if _prepare(db,p,n as i32,&stmt,&tail)!=_OK||stmt==(0 as *byte):
-  if stmt!=(0 as *byte): _=_finalize(stmt)
+ if _prepare(db,p,n as i32,&stmt,&tail)!=_OK||stmt==(0 as *sqlite3_stmt):
+  if stmt!=(0 as *sqlite3_stmt): _=_finalize(stmt)
   fail prepare_failed
  (stmt,(tail-p) as uint)
 
 // SQLITE_TRANSIENT copies exactly n bytes. A null pointer would bind SQL NULL.
-_copy(stmt *byte,i i32,addr,n uint,blob bool) i32 uses io mem:
+_copy(stmt *sqlite3_stmt,i i32,addr,n uint,blob bool) i32 uses io mem:
  p=if n==0: _EMPTY.ptr else: addr as const *byte
  // SQLite uses destructor value -1 to copy bindings before returning.
  destroy=trust: (-1) as fn(*byte)
  if blob: return _blob_arg(stmt,i,p,n as i32,destroy)
  _text_arg(stmt,i,p,n as i32,destroy)
 
-_bind(stmt *byte,i i32,param Param) !Error uses io mem:
+_bind(stmt *sqlite3_stmt,i i32,param Param) !Error uses io mem:
  match param:
   .integer(n): if _int_arg(stmt,i,n)!=_OK: fail bad_args
   .real(x): if math.is_nan(x)||_real_arg(stmt,i,x)!=_OK: fail bad_args
@@ -140,7 +143,7 @@ _bind(stmt *byte,i i32,param Param) !Error uses io mem:
   .blob(b):
    if b.len>_MAX_I32||_copy(stmt,i,b.ptr as uint,b.len,true)!=_OK: fail bad_args
 
-_statement(db *byte,cmd Command) *byte!Error uses io mem:
+_statement(db *sqlite3,cmd Command) *sqlite3_stmt!Error uses io mem:
  sql=cmd.sql
  if sql.len==0||sql.len>_MAX_I32||!str.is_utf8(sql): fail bad_sql
  if _=str.index_of_byte(sql,0): fail bad_sql
@@ -173,7 +176,7 @@ _tail_empty(tail str) bool:
   return false
  true
 
-_exec(db *byte,cmd Command,control bool) !Error uses io mem:
+_exec(db *sqlite3,cmd Command,control bool) !Error uses io mem:
  stmt=_statement(db,cmd)?
  defer: _=_finalize(stmt)
  // SQLite classifies COMMIT, ROLLBACK and SAVEPOINT as read-only.
@@ -181,7 +184,7 @@ _exec(db *byte,cmd Command,control bool) !Error uses io mem:
  if _step(stmt)!=_DONE: fail step_failed
 
 // SQLite can silently ignore this pragma when built without foreign keys.
-_foreign_keys(db *byte) !Error uses io mem:
+_foreign_keys(db *sqlite3) !Error uses io mem:
  _exec(db,Command{sql="PRAGMA foreign_keys=ON"},true)?
  stmt=_statement(db,Command{sql="PRAGMA foreign_keys"})?
  defer: _=_finalize(stmt)
@@ -199,7 +202,7 @@ transaction(path str,writes const []Command) !Error uses alloc io:
  trust {_exec(db,Command{sql="COMMIT"},true) !_: fail commit_failed}
  committed=true
 
-_cell(db,stmt *byte,col i32,pool *str.Buf) _Cell!Error uses alloc io mem:
+_cell(db *sqlite3,stmt *sqlite3_stmt,col i32,pool *str.Buf) _Cell!Error uses alloc io mem:
  tag=_type(stmt,col)
  match tag:
   _INTEGER: _Cell{kind=.integer value=_int(stmt,col) as uint}

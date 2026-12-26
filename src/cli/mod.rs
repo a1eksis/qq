@@ -57,7 +57,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
     let api_hint = "Use qq doc --compact <module...>.";
     match args.first().map_or("-h", String::as_str) {
         "help" if args.get(1).is_some_and(|topic| topic == "api") => { stdout.print(format_args!("{api_hint}\n")); 0 }
-        "help" if matches!(args.get(1).map(String::as_str), Some("doc" | "guide" | "verify" | "v" | "lint")) =>
+        "help" if matches!(args.get(1).map(String::as_str), Some("doc" | "guide" | "verify" | "v" | "lint" | "doctor" | "bench")) =>
             delegate_selfhost(&[args[1].clone(), "--help".into()]),
         "-h" | "--help" | "help" => { print_usage(Some(stdout)); 0 }
         "api" => { eprintln!("qqc: unknown subcommand 'api'. {api_hint}"); 2 }
@@ -73,7 +73,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "guide" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info" | "vendor" | "why"
-        | "fmt" | "lint" | "doc" | "lsp" | "refactor" | "update" | "view" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
+        | "doctor" | "bench" | "fmt" | "lint" | "doc" | "lsp" | "refactor" | "update" | "view" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
             eprintln!("qqc: unknown subcommand '{other}'");
             print_usage(None);
@@ -182,7 +182,7 @@ fn print_usage(stdout: Option<&mut Output>) {
         "qq / qqc — qq compiler & package manager (v", env!("CARGO_PKG_VERSION"), ")\n\n\
          Usage:\n  \
            qq init <dir> [--json] | qq init --lib <name> [--json]\n  \
-           qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
+           qq c|d|m|s|t|v|x|serve [...] | qq doctor [--json] | qq bench [...] (via bin/qq)\n  \
            qq view [--style python|js|go] [--diff [OLD]] FILE | qq view --flow NAME FILE (via bin/qq)\n  \
            qq update [--check | --version X.Y.Z] [--json] (via bin/qq)\n  \
            qq explain E### [--json] (via bin/qq)\n  \

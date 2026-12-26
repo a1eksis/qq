@@ -1,9 +1,11 @@
 """Check command names, aliases, help output and error exits for both compiler CLIs."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +74,31 @@ def check_help(qq, work, *, seed=False):
         run(*args, status=2)
 
 
+def check_tooling_forwarding(pure, seed, root, run):
+    empty_path = dict(os.environ, PATH=str(root / "missing tools"))
+    doctor = run(pure, "doctor", "--json", env=empty_path)
+    assert doctor[0] == 1 and not doctor[2], doctor
+    report = json.loads(doctor[1])
+    assert report["ok"] is False and set(report["tools"]) == {"clang", "git", "wasmtime", "curl"}, report
+    assert run(seed, "doctor", "--json", env=empty_path) == doctor
+
+    child = root / "bench child.py"
+    child.write_text("import sys\nraise SystemExit(0 if sys.argv[1:] == ['--help', 'two words'] else 7)\n")
+    args = ("bench", "--json", "--warmup", "0", "--runs", "1", "--",
+            sys.executable, child, "--help", "two words")
+    for driver in (pure, seed):
+        status, out, err = run(driver, *args)
+        assert status == 0 and not err, (driver, status, out, err)
+        report = json.loads(out)
+        assert report["ok"] is True and report["runs"] == 1 and len(report["samples_ns"]) == 1, report
+
+    top = run(seed, "--help")[1]
+    for command in ("doctor", "bench"):
+        assert f"qq {command} ".encode() in top, top
+        expected = run(pure, "help", command)
+        assert run(seed, command, "--help") == expected, command
+
+
 def check_stage0_topics(qq, qqc, root):
     package = root / "install"
     suffix = ".exe" if os.name == "nt" else ""
@@ -84,24 +111,28 @@ def check_stage0_topics(qq, qqc, root):
         destination.parent.mkdir(parents=True)
         shutil.copy2(source, destination)
 
-    def run(exe, *args):
-        result = subprocess.run([exe, *args], cwd=root, capture_output=True, timeout=15)
+    def run(exe, *args, env=None):
+        result = subprocess.run([exe, *args], cwd=root, env=env, capture_output=True, timeout=15)
         return result.returncode, result.stdout, result.stderr
 
     for topic, command in (("doc", "doc"), ("guide", "guide"), ("verify", "verify"),
-                           ("v", "verify"), ("lint", "lint")):
+                           ("v", "verify"), ("lint", "lint"),
+                           ("doctor", "doctor"), ("bench", "bench")):
         direct = run(pure, "help", topic)
         assert direct[0] == 0 and not direct[2], direct
         assert direct[1].startswith(f"usage: qq {command} ".encode()), direct
         forwarded = run(seed, "help", topic)
         assert forwarded == direct, (topic, forwarded)
 
+    check_tooling_forwarding(pure, seed, root, run)
     pure.unlink()
     native = run(seed, "help", "check")
     assert native[0] == 0 and not native[2] and native[1] == run(seed, "--help")[1], native
-    missing = run(seed, "help", "doc")
-    assert missing[0] == 2 and not missing[1], missing
-    assert b"'doc' is implemented in pure qq" in missing[2], missing
+    for args, command in ((("help", "doc"), "doc"), (("doctor", "--json"), "doctor"),
+                          (("bench", "--help"), "bench")):
+        missing = run(seed, *args)
+        assert missing[0] == 2 and not missing[1], missing
+        assert f"'{command}' is implemented in pure qq".encode() in missing[2], missing
 
 
 def check_help_pair(qq, qqc, root):

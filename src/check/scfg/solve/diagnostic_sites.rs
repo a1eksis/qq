@@ -28,11 +28,15 @@ fn failed_guard(cfg: &Scfg, earlier: &[ScfgOp], key: u64, d: &Diag, out: &[Diag]
     out.iter().any(|r| r.kind == d.kind && r.invalidation == d.invalidation && r.origin == d.origin && same_site(r.primary, bind.span))
 }
 
-pub(super) fn emit_view_read(cfg: &Scfg, st: &State, key: u64, loan: Dep, d: Diag, out: &mut Vec<Diag>) {
+pub(super) fn emit_view_read(cfg: &Scfg, st: &State, key: u64, loan: Dep, mut d: Diag, out: &mut Vec<Diag>) {
+    let current = cfg.ops.get(..st.current_op as usize).and_then(|ops| ops.split_last());
+    // The generated cursor read uses the loop header as its source location.
+    d.iteration_read = d.kind == DIAG_VIEW_MUT && current.is_some_and(|(read, _)|
+        read.kind == SC_CALL && read.subkind == 4 && read.span == d.primary);
     // Direct reads of named values carry the same source and place. A projection may check the copied value again.
     let exact_loan = d.kind != DIAG_VIEW_MUT || (loan.place == key && root_kind(loan.target) == SC_ROOT_LOCAL && loan.physical());
     let exact = view_kind(d.kind) && exact_loan && root_kind(key) != SC_ROOT_TEMP
-        && cfg.ops.get(..st.current_op as usize).and_then(|ops| ops.split_last()).is_some_and(|(&read, earlier)|
+        && current.is_some_and(|(&read, earlier)|
             read.kind == SC_COPY && read.subkind == 0 && read.src != SC_NO && read.src == read.place
             && key == place_key(cfg, read.src) && read.span == d.primary && !failed_guard(cfg, earlier, key, &d, out));
     emit_grouped(out, d, exact);

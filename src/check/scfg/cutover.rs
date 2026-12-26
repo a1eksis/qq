@@ -119,7 +119,10 @@ fn to_span(sm: &SourceMap, s: ScfgSpan) -> Option<Span> {
 
 fn promote_diag(sm: &SourceMap, diags: &mut DiagBag, d: &Diag, fallback: Span, message: Option<String>) {
     let primary = to_span(sm, d.primary).unwrap_or(fallback);
-    diags.error(diag_code(d.kind), primary, message.unwrap_or_else(|| diag_msg(d.kind).into()));
+    let message = message.unwrap_or_else(|| if d.iteration_read {
+        "iteration uses a view invalidated by owner mutation".into()
+    } else { diag_msg(d.kind).into() });
+    diags.error(diag_code(d.kind), primary, message);
     if let Some(item) = diags.items.last_mut() {
         item.mutation = to_span(sm, d.invalidation);
         item.binding = to_span(sm, d.origin);

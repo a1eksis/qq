@@ -107,6 +107,7 @@ pub(crate) const DIAG_BORROW_CLEANUP: u8 = 42;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Diag {
     pub kind: u8,
+    pub iteration_read: bool,
     pub fn_id: u32,
     pub place: u64,
     pub primary: ScfgSpan,
@@ -224,7 +225,7 @@ fn source_deps(deps: &[Dep], key: u64) -> impl Iterator<Item = &Dep> {
 }
 
 fn diag(kind: u8, cfg: &Scfg, place: u64, primary: ScfgSpan, origin: ScfgSpan, invalidation: ScfgSpan) -> Diag {
-    Diag { kind, fn_id: cfg.fn_id, place, primary, origin, invalidation }
+    Diag { kind, iteration_read: false, fn_id: cfg.fn_id, place, primary, origin, invalidation }
 }
 fn check_read(cfg: &Scfg, st: &State, pid: u32, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
     check_selected(cfg, st, pid, span, emit_it, out, None);

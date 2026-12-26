@@ -371,7 +371,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             if slot.close_p && callee.is_some() && matches!(c.types.get(c.ty_of(arg.expr)), Ty::Ptr { .. } | Ty::Iface(_))
                 && captured_close::check(c, cfg, st, arg_place(i), Some(arg.expr), op.span, emit_it, out) { continue; }
             if slot.close_p || (slot.mut_p && !arena_ty(c, c.ty_of(arg.expr))) {
-                let fields = if pi == 0 && !slot.close_p && callee.is_some() { cs.mut_p0_fmask } else { 0 };
+                let fields = if slot.close_p || callee.is_none() { 0 } else if pi == 0 { cs.mut_p0_fmask } else { parameter::pushed_field(c, op.origin_expr, pi) };
                 if fields != 0 && fields & (1 << 63) == 0 && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
                     parameter::mutated(cfg, st, arg_place(i), fields, op.span, shared && swap, expr_key(c, cfg, arg.expr, 0));
                 } else if slot.close_p || !parameter::retained_write(c, cfg, st, arg_place(i), arg.expr, fields, op.span) {

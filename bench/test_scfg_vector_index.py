@@ -50,6 +50,20 @@ parse(s str,out *Out) uses alloc:
  put({call})
  _=xs.len
 """, "write"
+    siblings = record.replace("ids vec.", "ids,other vec.")
+    for name, body, kind in (
+        ("other", "out.other.push(s.len)", "sibling"),
+        ("same", "out.ids.push(s.len)", "write"),
+        ("deferred", "defer { out.ids.push(1) }\n out.other.push(s.len)", "write"),
+    ):
+        yield "named_record_" + name, siblings + f"""put(s str,out *Out) uses alloc:
+ {body}
+parse(s str,out *Out) uses alloc:
+ out.name=s
+ xs=out.ids.as_slice()
+ put(out=out,s=s)
+ _=xs.len
+""", kind
     yield "retained_table_argument", record + """put(s str,out *Out) uses alloc: out.texts.push(s)
 parse(s str,out *Out) uses alloc:
  out.texts.push(s)

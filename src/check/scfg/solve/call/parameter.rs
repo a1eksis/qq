@@ -1,5 +1,40 @@
-//! Apply direct first-parameter field effects without invalidating siblings.
+//! Apply direct parameter field effects without invalidating siblings.
 use super::*;
+
+// The first parameter has a field summary. For a later argument prove the entire
+// helper consists of one scalar vector push before retaining sibling loans.
+pub(super) fn pushed_field(c: &Checked, eid: u32, param: usize) -> u64 {
+    let Some(ExprRes::Fn(fid)) = super::super::super::summary::resolved_call(c, eid) else { return 0 };
+    let sig = &c.fns[fid.0 as usize];
+    let Some((id, _, reqs, ensures, body)) = c.fn_bodies.get(fid.0 as usize) else { return 0 };
+    let [stmt] = body.as_slice() else { return 0 };
+    if id != fid || sig.recv.is_some() || sig.recv_enum.is_some() || !reqs.is_empty() || !ensures.is_empty()
+        || sig.params.len() > 62 || param >= sig.params.len() || sig.fallible || !sig.errs.is_empty() { return 0; }
+    let scalar = |ty| matches!(c.types.get(ty), Ty::Int { .. } | Ty::Float { .. } | Ty::Bool);
+    for (i, &(_, ty, _)) in sig.params.iter().enumerate() {
+        if sig.default_of(i).is_some() || (i != param && ty != c.types.str_ && !scalar(ty)) { return 0; }
+    }
+    let expr = |e| c.program.arena.get_expr(e).0;
+    let crate::ast::Stmt::Expr(call) = c.program.arena.get_stmt(*stmt).0 else { return 0 };
+    let Expr::Call { callee, args, .. } = expr(*call) else { return 0 };
+    let Expr::Field { base: field, ref name } = *expr(*callee) else { return 0 };
+    let Expr::Field { base, .. } = *expr(field) else { return 0 };
+    let Some(ExprRes::FieldAccess(_, i)) = c.expr_res.get(&field) else { return 0 };
+    let Some((sid, false, elem)) = c.vec_buf_elem(c.ty_of(field)) else { return 0 };
+    let Some(method) = direct_call_id(c, call.0) else { return 0 };
+    let push = &c.fns[method as usize];
+    if *i >= 31 || name != "push" || !scalar(elem) || push.recv != Some(sid) || push.module != c.types.structs[sid.0 as usize].module
+        || !matches!(c.types.get(c.ty_of(base)), Ty::Ptr { is_const: false, .. })
+        || !matches!(c.expr_res.get(&base), Some(ExprRes::Local(n)) if *n == sig.params[param].0) { return 0; }
+    let [arg] = args.as_slice() else { return 0 };
+    let simple = |e| matches!(expr(e), Expr::Ident(_)) && matches!(c.expr_res.get(&e), Some(ExprRes::Local(_)));
+    match *expr(arg.value) {
+        Expr::Int(_) => 1 << i,
+        Expr::Field { base, .. } if simple(base) && matches!(c.expr_res.get(&arg.value), Some(ExprRes::SliceLen)) => 1 << i,
+        _ if simple(arg.value) && scalar(c.ty_of(arg.value)) => 1 << i,
+        _ => 0,
+    }
+}
 
 // The argument copy can carry only retained string fields. The helper
 // still writes the incoming record, even when that copy has no root edge.

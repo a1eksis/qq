@@ -5,6 +5,31 @@ import drop_plan; import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 
+// Check the entire body so deferred writes and nested calls retain broad effects.
+pkg pushed_field(sm *Sema, callee,pi uint) uint:
+ if callee>=sm.einfo.len || sm.einfo[callee].rk!=RK_FN: return 0
+ f=sm.fns[sm.einfo[callee].r1]
+ if f.body_n!=1 || f.recv!=NO || f.req_n!=0 || f.ens_n!=0 || f.par_n>62 || pi>=f.par_n || f.fallible || f.err_n!=0: return 0
+ st=sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if st.kind!=SK_EXPR || st.a>=sm.einfo.len: return 0
+ call=sm.ctx.exprs[st.a]
+ if call.kind!=EK_CALL || call.ival!=1 || call.a>=sm.einfo.len: return 0
+ method=sm.ctx.exprs[call.a]; fid=resolved_callee_fid(sm,st.a)
+ if method.kind!=EK_FIELD || method.s!="push" || method.a>=sm.einfo.len || fid>=sm.fns.len: return 0
+ field=sm.ctx.exprs[method.a]; ei=sm.einfo[method.a]
+ if field.kind!=EK_FIELD || ei.rk!=RK_FIELD || ei.r2>=31 || ei.ty>=sm.tys.len || sm.tys[ei.ty].kind!=K_STRUCT: return 0
+ sid=sm.tys[ei.ty].a; push=sm.fns[fid]
+ if push.recv!=sid || push.module!=sm.structs[sid].module || !is_scalar_ty(sm,sm.vec_buf_elem(ei.ty)): return 0
+ root=sm.einfo[field.a]
+ if root.rk!=RK_LOCAL || root.r1!=pi || !sm.is_ptr(root.ty) || sm.is_const_ptr(root.ty): return 0
+ for i..f.par_n:
+  p=sm.fparams[f.par_s+i]
+  if p.has_def || (i!=pi && p.ty!=T_STR && !is_scalar_ty(sm,p.ty)): return 0
+ val=sm.ctx.cargs[call.d].val; ex=sm.ctx.exprs[val]; info=sm.einfo[val]
+ if ex.kind==EK_INT || (ex.kind==EK_IDENT && info.rk==RK_LOCAL && is_scalar_ty(sm,info.ty)): return 1<<ei.r2
+ if ex.kind==EK_FIELD && info.rk==RK_SLICE_LEN && sm.ctx.exprs[ex.a].kind==EK_IDENT && sm.einfo[ex.a].rk==RK_LOCAL: return 1<<ei.r2
+ 0
+
 pkg call_receiver_expr(sm *Sema, op ScfgOp) uint:
  ce_id=call_callee_expr(sm, op.origin_expr)
  if ce_id==NO || ce_id>=sm.ctx.exprs.len: return NO

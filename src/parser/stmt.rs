@@ -230,6 +230,9 @@ impl Parser<'_> {
         self.bump();
         // The condition ends at its block, even inside a call argument.
         let (cond_bind, cond) = self.with_delim(false, false, Self::parse_cond_maybe_bind);
+        if let Some((then_body, else_body)) = self.recover_inline_else(val_block) {
+            return IfParts { cond_bind, cond, then_body, elifs: Vec::new(), else_body };
+        }
         let then_body = body(self, TokKind::If);
         let (mut elifs, mut else_body) = (Vec::new(), Vec::new());
         loop {

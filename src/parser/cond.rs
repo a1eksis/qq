@@ -1,4 +1,4 @@
-use crate::ast::{Expr, ExprId};
+use crate::ast::{Expr, ExprId, Stmt, StmtId};
 use crate::lexer::TokKind;
 use crate::types::is_scalar_type_name;
 
@@ -59,5 +59,28 @@ impl Parser<'_> {
             return (Some(self.expect_ident("binding name").0), e);
         }
         (None, e)
+    }
+
+    // A bare number cannot be the source of an optional guard.
+    pub(super) fn recover_inline_else(&mut self, val_block: bool) -> Option<(Vec<StmtId>, Vec<StmtId>)> {
+        if !self.at(&TokKind::Colon) { return None; }
+        let n = 1 + usize::from(self.peek(1).kind == TokKind::Minus);
+        if !matches!(self.peek(n).kind, TokKind::Int(_) | TokKind::Float(_))
+            || self.peek(n + 1).kind != TokKind::Else || (1..=n + 2).any(|i| self.peek(i).nl_before)
+            || !matches!(self.peek(n + 2).kind, TokKind::Ident(_) | TokKind::Int(_) | TokKind::Float(_)
+                | TokKind::LParen | TokKind::Minus)
+        { return None; }
+        self.bump();
+        let start = self.cur().span;
+        let e = self.with_flags(false, false, Self::parse_expr);
+        let then_body = vec![self.stmt(Stmt::Expr(e), start)];
+        if !self.at(&TokKind::Else) { return Some((then_body, Vec::new())); }
+        let at = self.bump().span;
+        self.diags.error("E010", at, "write 'else: ...' or 'else { ... }' for the other branch");
+        let ve = self.val_end();
+        self.set_val_end(if val_block { 3 } else { 0 });
+        let s = self.with_flags(false, false, Self::parse_stmt);
+        self.set_val_end(ve);
+        Some((then_body, vec![s]))
     }
 }

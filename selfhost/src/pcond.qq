@@ -35,3 +35,20 @@ parse_cond(p *Parser) CondBind uses alloc mem io:
  if !p.pending_eq && p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_AS && at_cond_as_bind(p):
   p.pos++; return CondBind{bind=p.expect_id("binding name") has=true cond=e}
  CondBind{bind="" cond=e}
+
+// A bare number cannot be the source of an optional guard.
+pkg recover_inline_else(p *Parser, vb bool) (Span,Span):
+ if !p.at(TK_COLON): return (Span{},Span{})
+ n=if p.peek_kind(1)==TK_MINUS: 2 else: 1
+ if !(p.peek_kind(n) in TK_INT,TK_FLOAT) || p.peek_kind(n+1)!=TK_ELSE: return (Span{},Span{})
+ if !(p.peek_kind(n+2) in TK_IDENT,TK_INT,TK_FLOAT,TK_LPAREN,TK_MINUS) || p.peek(n+2).line!=p.cur_line(): return (Span{},Span{})
+ arg=p.in_arg; cast=p.stop_as; ve=p.val_end
+ p.pos++; ln=p.cur_line(); col=p.cur_col(); p.in_arg=false; p.stop_as=false
+ e=parse_expr(p); st=mk_s(SK_EXPR,p.file,ln,col); st.a=e
+ id=add_s(p.ctx,st); th=p.one_id(id); eb=Span{}
+ if p.at(TK_ELSE):
+  p.perr("write 'else: ...' or 'else { ... }' for the other branch","E010"); p.pos++
+  p.val_end=if vb: 3 else: 0
+  sid=pstmt.parse_stmt(p); eb=p.one_id(sid)
+ p.in_arg=arg; p.stop_as=cast; p.val_end=ve
+ (th,eb)

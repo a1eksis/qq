@@ -36,12 +36,13 @@ FRONTEND_DIAGNOSTICS = frozenset({
     ("E122", "OwnedFn invocation cannot store a reference to its environment in a global"),
     ("E122", "OwnedFn cleanup cannot store a reference to its environment in a global"),
 })
-GROUPS = ("matrix", "selfhost", "std")
+GROUPS = ("matrix", "selfhost", "std", "tests")
 
 
 def has_function_body(source):
-    """Recognize top-level qq function headers without counting call sites."""
+    """Recognize top-level function and test bodies."""
     header = re.compile(r"^(?:pkg\s+)?!?[A-Za-z_]\w*(?:<[^\n]+>)?(?:\.[A-Za-z_]\w*(?:<[^\n]+>)?)*\s*\(")
+    test_header = re.compile(r'^test\s+"')
     lines = source.splitlines()
 
     def code_part(line):
@@ -72,6 +73,8 @@ def has_function_body(source):
     for start, line in enumerate(lines):
         if not line or line[0].isspace() or line.startswith("//"):
             continue
+        if test_header.match(line):
+            return True
         match = header.match(line)
         if match is None:
             continue
@@ -251,18 +254,26 @@ def fixture_cases(root):
     return module.build_cases()
 
 
-def entries(root):
+def entries(root, required_groups=GROUPS):
     cases = fixture_cases(root)
     if len({case.name for case in cases}) != len(cases):
         raise GateError("duplicate matrix case names")
     result = [Entry("matrix", case) for case in cases]
-    result.append(Entry("selfhost", Case("selfhost/src/main.qq", "selfhost", "check", "pass", ""),
-                        root / "selfhost/src/main.qq"))
-    std = sorted((root / "std").rglob("*.qq"))
-    if not std:
-        raise GateError("no std sources found")
-    result.extend(Entry("std", Case(str(path.relative_to(root)), "std", "check", "pass", ""), path)
-                  for path in std)
+    compiler = root / "selfhost/src"
+    selfhost = {compiler / "main.qq", compiler / "view.qq", compiler / "verify_mc_rv64_amo_test.qq"}
+    selfhost.update(compiler.glob("*_test.qq"))
+    roots = {
+        "selfhost": sorted(selfhost),
+        "std": sorted((root / "std").rglob("*.qq")),
+        "tests": sorted((root / "tests/qq").rglob("*.qq")),
+    }
+    for group, paths in roots.items():
+        known = [path for path in paths if path.is_file()]
+        if group in required_groups and (not known or len(known) != len(paths)):
+            raise GateError(f"missing {group} sources")
+        for path in known:
+            name = path.relative_to(root).as_posix()
+            result.append(Entry(group, Case(name, group, "check", "pass", ""), path))
     return result
 
 
@@ -334,8 +345,8 @@ def run_entry(entry, binaries, root, folder, timeout):
         expected_file = getattr(case, "expected_file", None)
         if expected_file:
             fixture_paths = {(root / expected_file).resolve()}
-    # A selfhost run covers the compiler project. Each std file has its own entry.
-    project = source.parent.resolve() if entry.group == "selfhost" else None
+    # The compiler entry checks a project. The other entries check individual roots.
+    project = source.parent.resolve() if case.name == "selfhost/src/main.qq" else None
 
     @cache
     def is_local(filename):
@@ -360,6 +371,7 @@ def run_entry(entry, binaries, root, folder, timeout):
                 # Two compilers can both miss the expectation in different ways.
                 signatures[label] = signature(rows, fixture_dir)
                 item["diagnostics"] = dict(Counter(row["code"] for row in rows))
+                item["frontend_ok"] = marker["frontend_ok"]
                 item["fns_checked"] = marker["fns_checked"]
                 item["globals_checked"] = marker["globals_checked"]
                 if require_solver_work and marker["frontend_ok"] and not marker["fns_checked"]:
@@ -402,8 +414,8 @@ def main(argv=None):
         if binaries["stage0"].samefile(binaries["selfhost"]):
             raise GateError("Stage 0 and Selfhost resolve to the same executable")
         hashes = {label: hashlib.sha256(path.read_bytes()).hexdigest() for label, path in binaries.items()}
-        all_entries = entries(root)
         groups = set(args.group or GROUPS)
+        all_entries = entries(root, groups)
         selected = [entry for entry in all_entries if entry.group in groups
                     and (not args.k or any(part in entry.case.name for part in args.k))]
         if not selected:
@@ -435,7 +447,7 @@ def main(argv=None):
                         print(f"FAIL {entry.group}/{entry.case.name}", file=sys.stderr, flush=True)
         results.sort(key=lambda result: (result["group"], result["case"]))
         failed = sum(not result["ok"] for result in results)
-        complete = len(results) == len(all_entries)
+        complete = not args.k and groups == set(GROUPS) and len(results) == len(all_entries)
         if any(hashlib.sha256(path.read_bytes()).hexdigest() != hashes[label]
                for label, path in binaries.items()):
             raise GateError("a compiler executable changed during the gate")

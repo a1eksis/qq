@@ -69,6 +69,8 @@ class CutoverEvidenceTests(unittest.TestCase):
         self.assertTrue(gate.has_function_body('f(s str = "\\\")"): _=s\n'))
         self.assertTrue(gate.has_function_body("Vec<T>.pop() ?T: none\n"))
         self.assertTrue(gate.has_function_body("!main(): _=0\n"))
+        self.assertTrue(gate.has_function_body('test "body": _=0\n'))
+        self.assertFalse(gate.has_function_body('// test "comment": _=0\n'))
         self.assertFalse(gate.has_function_body("struct S: x uint\n"))
         with self.assertRaisesRegex(gate.GateError, "no SCFG solver work"):
             gate.check_report(report(fns_eligible=0, fns_checked=0), 0, require_solver_work=True)
@@ -142,11 +144,21 @@ class FixtureExpectationTests(unittest.TestCase):
             fixtures.write_text("from types import SimpleNamespace\n"
                                 "def build_cases(): return [SimpleNamespace(name='target_fixture')]\n",
                                 encoding="utf-8")
-            (root / "std").mkdir()
-            (root / "std/module.qq").write_text("", encoding="utf-8")
+            self.assertEqual([entry.case.name for entry in gate.entries(root, ("matrix",))],
+                             ["target_fixture"])
+            roots = ("selfhost/src/main.qq", "selfhost/src/verify_mc_rv64_amo_test.qq",
+                     "selfhost/src/view.qq", "std/module.qq", "tests/qq/example.qq")
+            for name in roots:
+                source = root / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("", encoding="utf-8")
             entries = gate.entries(root)
-        self.assertEqual(entries[0].case.name, "target_fixture")
-        self.assertEqual([entry.group for entry in entries], ["matrix", "selfhost", "std"])
+            (root / "selfhost/src/verify_mc_rv64_amo_test.qq").unlink()
+            with self.assertRaisesRegex(gate.GateError, "missing selfhost"):
+                gate.entries(root)
+        self.assertEqual([entry.case.name for entry in entries], ["target_fixture", *roots])
+        self.assertEqual([entry.group for entry in entries],
+                         ["matrix", "selfhost", "selfhost", "selfhost", "std", "tests"])
 
     def test_count_text_and_unexpected_codes_remain_required(self):
         case = Case("nonnull", "temporal", "check", "err:E133", "",
@@ -376,18 +388,19 @@ class FixtureExpectationTests(unittest.TestCase):
             selected = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", "f(): _=0\n"))
             omitted = gate.Entry("matrix", Case("other", "temporal", "check", "pass", "f(): _=0\n"))
             marker = report(globals_eligible=1, globals_checked=1)["safety_cfg_cutover"]
-            with patch.object(gate, "entries", return_value=[selected, omitted]), \
-                    patch.object(gate, "invoke", return_value=([], marker, 0)), \
-                    patch("sys.stdout", new_callable=io.StringIO) as output:
-                code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root),
-                                  "-k", "capture"])
-            data = json.loads(output.getvalue())
-        self.assertEqual(code, 0)
-        self.assertTrue(data["ok"])
-        self.assertFalse(data["complete"])
-        self.assertEqual(data["results"][0]["compilers"]["stage0"]["globals_checked"], 1)
-        self.assertFalse(data["static_gate_passed"])
-        self.assertFalse(data["cutover_ready"])
+            for filters, count in ((["-k", "capture"], 1), (["-k", "capture", "-k", "other"], 2)):
+                with self.subTest(filters=filters), patch.object(gate, "entries", return_value=[selected, omitted]), \
+                        patch.object(gate, "invoke", return_value=([], marker, 0)), \
+                        patch("sys.stdout", new_callable=io.StringIO) as output:
+                    code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root), *filters])
+                    data = json.loads(output.getvalue())
+                    self.assertEqual(code, 0)
+                    self.assertTrue(data["ok"])
+                    self.assertEqual(data["selected"], count)
+                    self.assertFalse(data["complete"])
+                    self.assertEqual(data["results"][0]["compilers"]["stage0"]["globals_checked"], 1)
+                    self.assertFalse(data["static_gate_passed"])
+                    self.assertFalse(data["cutover_ready"])
 
     def test_binary_replacement_invalidates_the_run(self):
         with tempfile.TemporaryDirectory() as temporary:

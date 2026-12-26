@@ -75,6 +75,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin" / "qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target" / "release" / "qqc")
+    parser.add_argument("--aarch64-pool", action="store_true",
+                        help="run Pool and Chan fixtures on Linux AArch64")
     args = parser.parse_args()
     base = (FILES, EXPECTED)
     pool = (FILES + POOL_FILES + POOL_INTERNAL_FILES, EXPECTED + POOL_EXPECTED)
@@ -83,6 +85,8 @@ def main() -> int:
             (args.qqc, "native", False, *with_http),
             (args.qq, "interp", True, *pool),
             (args.qq, "x86_64-linux", False, *with_http))
+    if args.aarch64_pool:
+        runs += ((args.qq, "aarch64-linux", False, POOL_FILES + POOL_INTERNAL_FILES, POOL_EXPECTED),)
     for compiler, target, strict, files, expected in runs:
         check(compiler, target, strict, files, expected)
         print(f"PASS {compiler.name} {target} {expected.total()} fixtures", flush=True)

@@ -72,7 +72,9 @@ DENIED = [
     ('make(): move || { use c=mock.clock_guard(1) }\ntest "run": make()()\n', 2, 25),
     ("main() uses alloc sync state:\n use g=mock.fs_guard()\n", 3, 8),
     ("main() uses alloc sync state:\n f=mock.fs_guard\n _=f\n", 3, 4),
-    (HELPER + "main() uses alloc sync state: _guard()\n", 3, 8),
+    # Both helpers call the same guard. Keep the first call site in the diagnostic.
+    (HELPER + HELPER.replace("_guard()", "_next()", 1) +
+     "main() uses alloc sync state:\n _guard()\n _next()\n", 3, 8),
     (HELPER.replace("_guard()", "exported()", 1) + "main() uint: 0\n", 3, 8),
     ('run<T>(x T) uses alloc sync state:\n use g=mock.clock_guard(7)\ntest "x": run<uint>(1)\n', 3, 8),
     ("register() uses alloc sync state:\n callback=mock.clock_guard\n _=callback\n", 3, 11),

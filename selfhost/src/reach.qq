@@ -117,8 +117,11 @@ _walk_ss(w *Walk, s, n uint):
 _walk_e(w *Walk, id uint):
  sm = w.sm; ctx = sm.ctx
  if id == NO || id >= ctx.exprs.len: return
+ ex = &ctx.exprs[id]; k = ex.kind
  if id < sm.einfo.len:
-  ei = sm.einfo[id]; rk = ei.rk
+  ei = &sm.einfo[id]; rk = ei.rk
+  // Local reads and literals have no children, but interface conversions can add a vtable.
+  if k <= EK_DOTIDENT && rk <= RK_SELF && ei.iface_impl == NO: return
   if rk == RK_BUILTIN:
    if u = w.usage: u.builtins[ei.r1] = true
    if ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
@@ -139,7 +142,7 @@ _walk_e(w *Walk, id uint):
   if ei.iface_impl != NO && ei.iface_impl < sm.iimpls.len:
    ii = sm.iimpls[ei.iface_impl]
    for k..ii.fids_n: _mark_fn(w, sm.tids[ii.fids_s + k])
- ex = ctx.exprs[id]; k = ex.kind
+ if k <= EK_DOTIDENT: return
  if u = w.usage:
   if k == EK_BINARY && (ex.a in BO_DIV, BO_REM): u.divide = true
   elif k == EK_CATCH: u.catches = true
@@ -203,9 +206,13 @@ _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?cons
    if sm.fns[fid].is_test && !_is_std(ctx, sm.fns[fid].module): _mark_fn(&w, fid)
  if entries = roots: for fid in *entries: _mark_fn(&w, fid)
  for gi..ng { if startup(sm,gi): _mark_glob(&w,gi) }
- qi = 0
- while qi < w.wl.len:
-  walk_fn(&w, w.wl[qi]); qi++
+ // Preserve breadth-first order when recording the first reference to each function.
+ if refs == none:
+  while fid = w.wl.pop(): walk_fn(&w, fid)
+ else:
+  qi = 0
+  while qi < w.wl.len:
+   walk_fn(&w, w.wl[qi]); qi++
 
 /// Visit the checked dependencies of a single function.
 walk_fn(w *Walk, fid uint) uses alloc:
@@ -228,7 +235,7 @@ pkg calls_before(sm *Sema, fid, limit uint) bool uses alloc:
  walk_fn(&w, fid)
  w.limit != 0
 
-/// Computes reachable functions and globals via deterministic BFS (zero string allocs).
+/// Computes reachable functions and globals with a deterministic worklist (zero string allocs).
 compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false, refs ?*Vec<uint> = none, usage ?*Usage = none) Reach uses alloc mem:
  nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
  fl = vec.zeros<bool>(nf)

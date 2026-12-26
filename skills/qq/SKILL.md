@@ -30,7 +30,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 
 ## Find standard library APIs
 
-- `qq api std/MOD` prints compact signatures and effects, for example `qq api std/json std/bytes`. `qq guide std json` shows common patterns. `qq std json` gives full module notes. `qq doc std/json.Parser.parse_str` shows one declaration. Search with `qq find "read line"`.
+- `qq doc --compact std/MOD` prints compact signatures and effects, for example `qq doc --compact std/json std/bytes`. `qq guide std json` shows common patterns. `qq std json` gives full module notes. `qq doc std/json.Parser.parse_str` shows one declaration. Search with `qq find "read line"`.
 - Use `qq explain E123` for a diagnostic rule. See [ai.txt](../../ai.txt) for more syntax and standard library notes.
 
 <!-- qq guide std -->

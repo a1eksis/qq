@@ -37,10 +37,11 @@ POOL_EXPECTED = Counter({
     (POOL_INTERNAL_FILES[0], "Pool rejects new references while close waits for an admitted caller"): 1,
     (POOL_INTERNAL_FILES[1], "Pool.wait covers admitted par_for fast paths"): 1,
 })
-HTTP_FILE = "tests/qq/http_head_transfer_encoding.qq"
+HTTP_FILES = ("tests/qq/http_head_transfer_encoding.qq", "std/_http_head.qq")
 HTTP_EXPECTED = Counter({
-    (HTTP_FILE, "HEAD and 304 validate transfer coding without content"): 1,
-    (HTTP_FILE, "HEAD accepts extension and legacy transfer coding names"): 1,
+    (HTTP_FILES[0], "HEAD and 304 validate transfer coding without content"): 1,
+    (HTTP_FILES[0], "HEAD accepts extension and legacy transfer coding names"): 1,
+    (HTTP_FILES[1], "Continue is a bare list member outside quoted expectation values"): 1,
 })
 
 
@@ -80,7 +81,7 @@ def main() -> int:
     args = parser.parse_args()
     base = (FILES, EXPECTED)
     pool = (FILES + POOL_FILES + POOL_INTERNAL_FILES, EXPECTED + POOL_EXPECTED)
-    with_http = (pool[0] + (HTTP_FILE,), pool[1] + HTTP_EXPECTED)
+    with_http = (pool[0] + HTTP_FILES, pool[1] + HTTP_EXPECTED)
     runs = ((args.qqc, "interp", False, *base),
             (args.qqc, "native", False, *with_http),
             (args.qq, "interp", True, *pool),

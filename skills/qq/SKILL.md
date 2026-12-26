@@ -11,7 +11,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 
 - Import modules at file scope. `import std/fs` and `use f=fs.open(path)?` open a file and close it at scope exit. Functions start with their name, not `fn`. Write `add(x,y uint) uint: x+y`. Effects follow the result. Use `rc int=0` for signed exit codes.
 - `byte`, `half`, `word` and `uint` are unsigned. `int` is signed. `T[N]` is an array, `[]T` a writable slice and `const []T` a read-only slice. `str` is a read-only byte view and can be passed directly to `const []byte` parameters. Byte literals include `'a'`, `'\\'` and `'\n'`.
-- Indent one space after `:` or use braces. Use `if ok { ... }`, `else return 0` and `if true { ... }` for a scope. Bare braces form a record literal. `while i<n:` and `for x in xs:` loop.
+- Indent one space after `:` or use braces. Write `v=if ok: a else: b` for a value, `if ok { ... }` for a branch and `if true { ... }` for a scope. Unwrap with `x=opt else return 0`. Bare braces form a record literal. `while i<n:` and `for x in xs:` loop.
 - Chain branches with `elif`. `pub` is a reserved word. At statement start, `use name = value` declares an ownership binding.
 - Local types follow the name as in `mask byte[4] = [...]`. Constants use `const X:uint = 1`. Declare a zeroed fixed array as `rbuf byte[16384]`. Array literals list elements explicitly.
 - The right operand of `??` must be a value. To return or fail when an optional value is absent, use `if value=opt:` with an `else: return ...` or `else: fail tag` branch. Use braces for nested blocks inside `{ ... }`, including in `!tag: { ... }` handlers.

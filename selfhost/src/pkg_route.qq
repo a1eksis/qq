@@ -1,33 +1,33 @@
 /// Find a verified local path between an explicit parent import and its descendant.
 
-import pkg_cache; import pkg_lock; import pkg_resolve; import pool.*
+import pkg_cache;import pkg_lock;import pkg_resolve;import pool.*
 
 struct Parent: index,next uint
 
 _relevant(ps const *load.PkgState,target uint) Vec<bool> uses alloc:
- heads=vec.new<uint>(); heads.grow_fill(ps.pkgs.len,ast.NO)
+ heads=vec.new<uint>();heads.grow_fill(ps.pkgs.len,ast.NO)
  edges=vec.new<Parent>()
  for i..ps.pkgs.len:
   if ps.resolved[i].via==ast.NO: continue
   for name in ps.pkgs[i].deps:
    n=pkg_lock.find_pkg(&ps.pkgs,name)
-   if n==ast.NO || ps.resolved[n].via==ast.NO: continue
-   edges.push(Parent{index=i next=heads[n]}); heads[n]=edges.len-1
- need=vec.zeros<bool>(ps.pkgs.len); need[target]=true
- pending=vec.new<uint>(); pending.push(target)
+   if n==ast.NO||ps.resolved[n].via==ast.NO: continue
+   edges.push(Parent{index=i next=heads[n]});heads[n]=edges.len-1
+ need=vec.zeros<bool>(ps.pkgs.len);need[target]=true
+ pending=vec.new<uint>();pending.push(target)
  while i=pending.pop():
   edge=heads[i]
   while edge!=ast.NO:
    parent=edges[edge]
-   if !need[parent.index] { need[parent.index]=true; pending.push(parent.index) }
+   if !need[parent.index] {need[parent.index]=true;pending.push(parent.index)}
    edge=parent.next
  need
 
-struct Layouts: checked Vec<bool>, dirs Vec<str>
+struct Layouts: checked Vec<bool>,dirs Vec<str>
 
 Layouts.get(sp *Pool,ps const *load.PkgState,i uint) str uses io alloc mem:
  if checked[i]: return dirs[i]
- checked[i]=true; issue=""
+ checked[i]=true;issue=""
  dir=pkg_resolve.live_ancestor(sp,ps.lock_root,ps.root,&ps.pkgs,&ps.deps,i,&issue)
  if dir.len==0: return ""
  src=pkg_cache.dir_src_dir(sp,dir,&issue)
@@ -49,17 +49,17 @@ _has_source(sp *Pool,src,name,rest str) bool uses alloc io mem:
 // Ignore alternate failures and publish no partially verified paths.
 pkg alternate(ps const *load.PkgState,target uint) bool uses io alloc mem:
  need=_relevant(ps,target)
- pending=vec.new<uint>(); scratch=pool_new()
+ pending=vec.new<uint>();scratch=pool_new()
  layouts=Layouts{checked=vec.zeros<bool>(ps.pkgs.len) dirs=vec.filled<str>(ps.pkgs.len,"")}
  for imp in ps.live_imports:
   i=pkg_lock.find_pkg(&ps.pkgs,imp.name)
-  if i==ast.NO || !need[i]: continue
+  if i==ast.NO||!need[i]: continue
   src=layouts.get(&scratch,ps,i)
-  if src.len>0 && _has_source(&scratch,src,imp.name,imp.rest) { need[i]=false; pending.push(i) }
+  if src.len>0&&_has_source(&scratch,src,imp.name,imp.rest) {need[i]=false;pending.push(i)}
  while i=pending.pop():
   if layouts.get(&scratch,ps,i).len==0: continue
   for name in ps.pkgs[i].deps:
    n=pkg_lock.find_pkg(&ps.pkgs,name)
    if n==target: return true
-   if n!=ast.NO && need[n] { need[n]=false; pending.push(n) }
+   if n!=ast.NO&&need[n] {need[n]=false;pending.push(n)}
  false

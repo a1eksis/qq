@@ -2,10 +2,14 @@
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
 import verify_rel; import verify_smt.*
 
+// A slice excludes its upper endpoint. A point includes it.
+pkg struct Region: root uint, lo,hi ScfgBound, point bool
+
 struct Proof:
  keys ScfgBound[8]
  len uint
  facts verify_rel.GuardOrder
+ forked bool
 
 Proof._slot(key ScfgBound) uint:
  n=len
@@ -39,10 +43,10 @@ Guard._operand(id uint) ?ScfgBound:
  none
 
 // Require every leaf to be pure, even on the right of a short circuit.
-Guard._assume(p *Proof, id uint, truth bool, depth uint) bool:
+Guard._assume(p *Proof, id uint, truth bool, depth uint, right bool) bool:
  if depth==0 || id>=sm.ctx.exprs.len: return false
  e=sm.ctx.exprs[id]
- if e.kind==EK_UNARY && e.a==UO_NOT: return _assume(p,e.b,!truth,depth-1)
+ if e.kind==EK_UNARY && e.a==UO_NOT: return _assume(p,e.b,!truth,depth-1,right)
  if e.kind==EK_CHAINED:
   if !truth || e.d>6 || e.b!=e.d+1: return false
   for i..e.d:
@@ -50,7 +54,12 @@ Guard._assume(p *Proof, id uint, truth bool, depth uint) bool:
   return true
  if e.kind!=EK_BINARY: return false
  if (e.a==BO_LAND && truth) || (e.a==BO_LOR && !truth):
-  return _assume(p,e.b,truth,depth-1) && _assume(p,e.c,truth,depth-1)
+  return _assume(p,e.b,truth,depth-1,right) && _assume(p,e.c,truth,depth-1,right)
+ // Check at most two independent alternatives and require both to be pure.
+ if e.a in BO_LAND,BO_LOR:
+  if p.forked: return false
+  p.forked=true
+  return _assume(p,if right: e.c else: e.b,truth,depth-1,right)
  _compare(p,e.a,e.b,e.c,truth)
 
 // Cross only a pure guard's own short-circuit joins. Each left edge
@@ -84,15 +93,26 @@ Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool:
  else: p.facts.assume(a,verify_rel.bo_rel(op,false),b)
  true
 
-pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root uint, a, b ScfgBound, need uint) bool:
- // MAX can denote an unknown slice endpoint. Never order it as a literal.
- if st.current_op==0 || st.current_op>cfg.ops.len || (!a.is_var && !b.is_var) || a.val==~0 || b.val==~0: return false
+// Query slots are local to this direction and this alternative.
+_before(p Proof,st const *ScfgState,lhs,rhs Region) bool:
+ a=lhs.hi; b=rhs.lo
+ if (!a.is_var && !b.is_var) || a.val==~0 || b.val==~0: return false
  if (a.is_var && st.is_addressed(a.val)) || (b.is_var && st.is_addressed(b.val)): return false
  same=a.is_var==b.is_var && a.val==b.val
- if need!=BO_LE && same: return false
- upper=if same: ScfgBound{val=root is_var=true} else: b
+ if lhs.point && same: return false
+ upper=if same: ScfgBound{val=lhs.root is_var=true} else: b
+ x=p._slot(a); y=p._slot(upper)
+ if x==NO || y==NO || p.facts.contradiction(): return false
+ (!lhs.point || p.facts.proves(x,y,true)) && ((lhs.point && rhs.point) || p.facts.proves(x,y,false))
+
+_disjoint(p const *Proof,st const *ScfgState,a,b Region) bool:
+ _before(*p,st,a,b) || (!(a.point && b.point) && _before(*p,st,b,a))
+
+pkg prove(sm *Sema,cfg const *Scfg,st const *ScfgState,a,b Region) bool:
+ if st.current_op==0 || st.current_op>cfg.ops.len: return false
+ root=a.root
  end=st.current_op-1; stop=end; block=cfg.ops[end].block
- use p=Proof{}
+ use p=Proof{}; other=Proof{}
  g=Guard{=sm cfg st root}
  // Count only guards so early exits can add unconditional jumps.
  // Each step strictly decreases stop within a window of 256 operations.
@@ -112,12 +132,12 @@ pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root uint, a, b ScfgBo
   if edge.block>=cfg.blocks.len || cfg.blocks[edge.block].terminator_op!=stop: break
   if edge.target!=edge.target2:
    remaining--
-   if edge.flags!=SC_GUARD || !g._assume(&p,edge.aux,block==edge.target,6): break
-   x=p._slot(a); y=p._slot(upper)
-   if x==NO || y==NO || p.facts.contradiction(): break
-   ordered=p.facts.proves(x,y,false)
-   if need==BO_LE && ordered: return true
-   if (need==BO_NE || (need==BO_LT && ordered)) && p.facts.proves(x,y,true): return true
+   if edge.flags!=SC_GUARD: break
+   truth=block==edge.target
+   if !p.forked: other=p
+   if !g._assume(&p,edge.aux,truth,6,false): break
+   if p.forked && !g._assume(&other,edge.aux,truth,6,true): break
+   if _disjoint(&p,st,a,b) && (!p.forked || _disjoint(&other,st,a,b)): return true
    start=g._start(edge.aux,edge.block,stop,end)
    block=start.0; stop=start.1
   else: block=edge.block

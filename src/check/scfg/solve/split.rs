@@ -154,17 +154,10 @@ pub(super) fn guarded_pair(c: &Checked, cfg: &Scfg, st: &State, callee: ExprId, 
     let sig = &c.fns[fid.0 as usize];
     if sig.params.len() != 2 || sig.has_trust || sig.has_arena_trust
         || sig.effective_effects().0 & crate::types::Effects::MEM.0 != 0 { return None; }
-    use crate::verify::Rel;
     let x = region(c, cfg, a.value)?;
     let y = region(c, cfg, b.value)?;
     if x.root != y.root { return None; }
-    if x.point && y.point {
-        return rel::prove(c, cfg, st, x.root, x.lo, y.lo, Rel::Ne).then_some(x.root);
-    }
-    // A point before a slice must be strictly below its first element.
-    let before = |a: &Region, b: &Region| rel::prove(c, cfg, st, a.root, a.hi, b.lo,
-        if a.point { Rel::LtU } else { Rel::LeU });
-    (before(&x, &y) || before(&y, &x)).then_some(x.root)
+    rel::prove(c, cfg, st, &x, &y).then_some(x.root)
 }
 
 fn resolve(c: &Checked, cfg: &Scfg, st: &State, eid: ExprId, dynamic: bool) -> Option<Split> {

@@ -4,11 +4,12 @@ use super::*;
 use crate::ast::{BinOp, UnOp};
 use crate::verify::{GuardOrder, Rel};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Proof {
     keys: [Bound; 8],
     len: usize,
     facts: GuardOrder,
+    forked: bool,
 }
 
 impl Proof {
@@ -59,11 +60,11 @@ impl Guard<'_> {
     }
 
     // Every leaf must be pure, including the right operand of a short circuit.
-    fn assume(&self, proof: &mut Proof, id: ExprId, truth: bool, depth: u8) -> Option<()> {
+    fn assume(&self, proof: &mut Proof, id: ExprId, truth: bool, depth: u8, right: bool) -> Option<()> {
         if depth == 0 { return None; }
         let expr = self.c.program.arena.get_expr(id).0;
         if let Expr::Unary { op: UnOp::Not, inner } = *expr {
-            return self.assume(proof, inner, !truth, depth - 1);
+            return self.assume(proof, inner, !truth, depth - 1, right);
         }
         if let Expr::ChainedCmp { vals, ops } = expr {
             if !truth || ops.len() > 6 || vals.len() != ops.len() + 1 { return None; }
@@ -74,8 +75,15 @@ impl Guard<'_> {
         }
         let Expr::Binary { op, lhs, rhs } = *expr else { return None };
         if (op == BinOp::LogAnd && truth) || (op == BinOp::LogOr && !truth) {
-            self.assume(proof, lhs, truth, depth - 1)?;
-            return self.assume(proof, rhs, truth, depth - 1);
+            self.assume(proof, lhs, truth, depth - 1, right)?;
+            return self.assume(proof, rhs, truth, depth - 1, right);
+        }
+        // Limit a walk to two independent alternatives. Each side must
+        // pass the same purity checks before either order is trusted.
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            if proof.forked { return None; }
+            proof.forked = true;
+            return self.assume(proof, if right { rhs } else { lhs }, truth, depth - 1, right);
         }
         self.compare(proof, op, lhs, rhs, truth)
     }
@@ -124,16 +132,31 @@ impl Guard<'_> {
     }
 }
 
-pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: Bound, b: Bound, need: Rel) -> bool {
-    // MAX can denote an unknown slice endpoint. Never order it as a literal.
-    if st.current_op == 0 || (!a.variable && !b.variable) || (need != Rel::LeU && a == b)
+// Each direction gets its own query slots. An unavailable endpoint or
+// exhausted key table in one direction cannot affect the other one.
+fn before(mut proof: Proof, st: &State, lhs: &Region, rhs: &Region) -> bool {
+    let (a, b) = (lhs.hi, rhs.lo);
+    if (!a.variable && !b.variable) || (lhs.point && a == b)
         || [a, b].iter().any(|k| k.val == u64::MAX || (k.variable && st.is_addressed(k.val))) { return false; }
-    let upper = if a == b { Bound { val: root, variable: true } } else { b };
+    let upper = if a == b { Bound { val: lhs.root, variable: true } } else { b };
+    let (Some(x), Some(y)) = (proof.slot(a), proof.slot(upper)) else { return false };
+    if proof.facts.contradiction() { return false; }
+    // Two points need inequality alone. A point before a slice also
+    // needs order, while a slice excludes its upper endpoint.
+    (!lhs.point || proof.facts.proves(x, y, true))
+        && ((lhs.point && rhs.point) || proof.facts.proves(x, y, false))
+}
+
+pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, a: &Region, b: &Region) -> bool {
+    if st.current_op == 0 { return false; }
+    let root = a.root;
+    let disjoint = |p| before(p, st, a, b) || (!(a.point && b.point) && before(p, st, b, a));
     let end = st.current_op as usize - 1;
     let Some(call) = cfg.ops.get(end) else { return false };
     let mut block = call.block;
     let mut stop = end;
     let mut proof = Proof::default();
+    let mut other = proof;
     let guard = Guard { c, cfg, st, root };
     // Count only guards so early exits can add unconditional jumps.
     // Each step strictly decreases stop within a window of 256 operations.
@@ -153,17 +176,12 @@ pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: Bound, b:
         if cfg.blocks.get(edge.block as usize).is_none_or(|s| s.terminator_op as usize != stop) { break; }
         if edge.target != edge.target2 {
             remaining -= 1;
-            if edge.flags != SC_GUARD || guard.assume(&mut proof, ExprId(edge.aux), block == edge.target, 6).is_none() { break; }
-            let (Some(x), Some(y)) = (proof.slot(a), proof.slot(upper)) else { break };
-            if proof.facts.contradiction() { break; }
-            let ordered = proof.facts.proves(x, y, false);
-            let proved = match need {
-                Rel::LeU => ordered,
-                Rel::LtU => ordered && proof.facts.proves(x, y, true),
-                Rel::Ne => proof.facts.proves(x, y, true),
-                _ => return false,
-            };
-            if proved { return true; }
+            if edge.flags != SC_GUARD { break; }
+            let (id, truth) = (ExprId(edge.aux), block == edge.target);
+            if !proof.forked { other = proof; }
+            if guard.assume(&mut proof, id, truth, 6, false).is_none() { break; }
+            if proof.forked && guard.assume(&mut other, id, truth, 6, true).is_none() { break; }
+            if disjoint(proof) && (!proof.forked || disjoint(other)) { return true; }
             let Some(start) = guard.start(ExprId(edge.aux), edge.block, stop, end) else { break };
             (block, stop) = start;
         } else { block = edge.block; }

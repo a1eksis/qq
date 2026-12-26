@@ -179,21 +179,18 @@ pkg split_contract(sm *Sema, sum const *ScfgSum, cei ExprInfo, cs ScfgFnSum) boo
  if (cs.ret_b | cs.ret_a | cs.glob_p)!=0: return false
  sum.converged && fid<sum.fns.len && fid<sum.store_n.len && sum.store_n[fid]==0
 
-// Equal endpoints denote an empty slice or one point, depending on point.
-struct Region: root uint, lo,hi ScfgBound, point bool
-
-_region(sm *Sema, fid, id uint) ?Region:
+_region(sm *Sema, fid, id uint) ?scfg_rel.Region:
  a=sm.ctx.exprs[id]
  if a.kind==EK_SLICE:
   s=extract_split(sm,fid,id,true) else return none
-  return Region{root=s.root lo=s.lo hi=s.hi}
+  return scfg_rel.Region{root=s.root lo=s.lo hi=s.hi}
  if a.kind!=EK_ADDROF || a.a>=sm.ctx.exprs.len: return none
  e=sm.ctx.exprs[a.a]
  if e.kind!=EK_INDEX || e.a>=sm.einfo.len || sm.ctx.exprs[e.a].kind!=EK_IDENT: return none
  base=sm.einfo[e.a]
  limit=_scalar_limit(sm,base,true) else return none
  i=_parse_bound(sm,fid,e.b,0,base.r1,limit,true) else return none
- Region{root=local_root_key(sm,fid,base.r1) lo=i hi=i point=true}
+ scfg_rel.Region{root=local_root_key(sm,fid,base.r1) lo=i hi=i point=true}
 
 // Only an isolated pair of non-escaping scalar borrows can retry a conflict.
 // Both arguments read the current descriptor and have no effects of their own.
@@ -205,9 +202,4 @@ pkg guarded_pair(sm *Sema, cfg const *Scfg, st const *ScfgState, ce ExprInfo, ca
  x=_region(sm,cfg.fn_id,a) else return NO
  y=_region(sm,cfg.fn_id,b) else return NO
  if x.root!=y.root: return NO
- if x.point && y.point:
-  return if scfg_rel.prove(sm,cfg,st,x.root,x.lo,y.lo,BO_NE): x.root else: NO
- // A slice excludes its upper endpoint. A point includes it.
- if scfg_rel.prove(sm,cfg,st,x.root,x.hi,y.lo,if x.point: BO_LT else: BO_LE): return x.root
- if scfg_rel.prove(sm,cfg,st,x.root,y.hi,x.lo,if y.point: BO_LT else: BO_LE): return x.root
- NO
+ if scfg_rel.prove(sm,cfg,st,x,y): x.root else: NO

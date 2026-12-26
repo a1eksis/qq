@@ -823,12 +823,13 @@ def check(qq, cwd):
             "owned(pool *mem.Arena,dst *View,s str) uses alloc:\n"
             " if v=pool.dup(s): dst.src=v\n"
             "copy(dst *str.Buf,s str) uses alloc: dst.push(s)\n")
-        assert same(query, "ownership store")["may_store"] == [{"into": "dst", "from": ["a", "b"]}]
-        assert same(query, "ownership swap")["may_store"] == [
+        assert same(query, "ownership main.store")["may_store"] == [{"into": "dst", "from": ["a", "b"]}]
+        assert same(query, "ownership main.swap")["may_store"] == [
             {"into": "a", "from": ["b"]}, {"into": "b", "from": ["a"]}]
-        assert same(query, "ownership owned")["may_store"] == [
+        assert same(query, "ownership main.owned")["may_store"] == [
             {"into": "dst", "from": ["pool"], "arena_from": ["pool"]}]
-        assert "may_store" not in same(query, "ownership copy")
+        copied = same(query, "ownership main.copy")
+        assert copied["ok"] and "may_store" not in copied, copied
         main.write_text(leaf + "Leaf.take(a Leaf,view const *Leaf,b ?Leaf) Leaf uses io: a\n")
         assert same(query, "ownership Leaf.take")["takes_ownership"] == ["a", "b"]
         main.write_text(leaf + "struct Wrap<T>: value T\n"

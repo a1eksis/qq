@@ -70,3 +70,13 @@ pub(super) fn iterator(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, o
     if view && emit_it && st.trust == 0 { check_loans(cfg, st, item, op.span, out); }
     if dk != u64::MAX { st.copy_deps(dk, item); }
 }
+
+// The callback takes this record by value. A view carried in it can still escape.
+pub(super) fn consumed(c: &Checked, facts: &Facts, st: &State, eid: u32, arg: super::super::super::args::ActualArg, key: u64) -> bool {
+    let ty = c.ty_of(arg.expr);
+    if !facts.moves(ty) || !matches!(c.types.get(ty), Ty::Struct(_)) { return false; }
+    let Some((Expr::Call { callee, .. }, _)) = c.program.arena.exprs.get(eid as usize) else { return false };
+    matches!(c.types.get(c.ty_of(*callee)), Ty::Closure { .. })
+        && super::super::super::args::parameter_ty(c, eid, arg.param) == Some(ty)
+        && !st.source_deps(key).any(|d| d.lifetime() && local_temp(d.target))
+}

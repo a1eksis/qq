@@ -39,3 +39,15 @@ pkg arguments(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, out *Ve
    if row.kind==SC_DIAG_VIEW_MUT && _sibling(sm,cfg,st,op,pid,row): row.kind=SC_DIAG_ALIAS_MUT
    emit_diag(out,row.kind,row.fn_id,row.place,row.primary,row.origin,row.invalidation)
   rows.clear()
+
+// A callback takes a record by value. Preserve the check on its borrowed fields.
+pkg consumed(sm *Sema, st const *ScfgState, eid, ae, pi, key uint) bool:
+ if ae>=sm.einfo.len: return false
+ ty=sm.einfo[ae].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT || !is_move_ty(sm,ty): return false
+ ce=call_callee_expr(sm,eid)
+ if ce>=sm.einfo.len || sm.einfo[ce].ty>=sm.tys.len || sm.tys[sm.einfo[ce].ty].kind!=K_CLOSURE: return false
+ if call_param_ty(sm,eid,pi)!=ty: return false
+ for d in st.deps:
+  if key_root_only(d.place)==key && dep_lifetime(d) && key_is_local_or_temp(d.target): return false
+ true

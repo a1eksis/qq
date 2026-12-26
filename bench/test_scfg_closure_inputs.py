@@ -23,6 +23,14 @@ run(flag bool) uint:
 
 
 def cases():
+    owner = """struct Path: n uint
+Path.close(): _=n
+struct Entry: path Path
+Entry.close(): path.close()
+f(visit Fn(Entry) bool,n uint) bool:
+"""
+    for name, body in (("move_temp", " visit(Entry{Path{n}})"), ("move_named", " e=Entry{Path{n}}\n visit(e)")):
+        yield Case(name, "temporal", "check", "pass", owner + body + "\n"), []
     for name, setup, body in (
         ("direct", "", "o.mutate(); *@s"),
         ("reversed", "", "x=*s; o.mutate(); x"),

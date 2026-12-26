@@ -461,6 +461,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             if !sum.slot_facts(cs, arg.param.unwrap_or(i) + 1).glob_p { continue; }
             let ak = place_key(cfg, arg_place(i));
             if root_kind(ak) == SC_ROOT_TEMP && (matches!(c.program.arena.get_expr(arg.expr).0, Expr::FStr(_)) || facts.owns(c.ty_of(arg.expr))) {
+                if loans::consumed(c, facts, st, op.origin_expr, arg, ak) { continue; }
                 emit(out, diag(DIAG_ESCAPE, cfg, ak, op.span, op.span, op.span));
             } else if let Some(d) = st.deps.iter().find(|d| d.place == ak && d.lifetime() && local_temp(d.target)) {
                 emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));

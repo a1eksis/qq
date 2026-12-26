@@ -137,8 +137,8 @@ _parse_priority_x10(raw str) uint:
  if s == "0": return 0
  5
 
-/// Parses an XML 1.0 sitemap (`<urlset><url><loc>...</loc><priority>...</priority></url></urlset>`) via `std/xml`.
-parse_sitemap(xml_src str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
+/// Parses an XML sitemap whose locations all belong to `domain`.
+parse_sitemap(xml_src, domain str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
  sc = xml.scanner(xml_src)
  entries = vec.new<SitemapEntry>()
  loc_buf = str.buf_new()
@@ -166,8 +166,8 @@ parse_sitemap(xml_src str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
    elif tok.name == "url" && in_url:
     in_url = false
     raw_loc = str.trim(loc_buf)
-    if raw_loc.len == 0: fail bad_sitemap
     parsed = url.parse(raw_loc) !badurl: fail bad_sitemap
+    if !str.eq_ignore_ascii(parsed.host, domain): fail bad_sitemap
     entries.push(SitemapEntry{loc=str.buf_from(raw_loc) path=str.buf_from(_link_target(parsed.path, &path_buf)) priority_x10=_parse_priority_x10(prio_buf)})
    elif tok.name == "urlset": in_urlset = false
  if !saw_urlset: fail bad_sitemap
@@ -394,7 +394,7 @@ audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Ve
 /// Runs the full YAML policy, XML sitemap, HTML page, DNS wire, and latency/size audit pipeline.
 run_audit(policy_yaml, sitemap_xml str, pages const []PageInput, dns_packets const []str) AuditSummary!AuditErr uses alloc:
  policy = parse_policy(policy_yaml)?
- sitemap = parse_sitemap(sitemap_xml)?
+ sitemap = parse_sitemap(sitemap_xml, policy.domain)?
  findings = vec.new<AuditFinding>()
  for i..policy.required_paths.len:
   if rp_b = policy.required_paths.at(i):
@@ -443,14 +443,14 @@ test "policy YAML parsing, validation, and rejection of invalid configs":
   assert(failed)
 
 test "XML sitemap parsing with entity unescaping and malformed input rejection":
- sm = "<?xml version=\"1.0\"?><urlset><url><loc>https://acme.example/</loc><priority>1.0</priority></url><url><loc>https://acme.example/docs/?a=1&amp;b=2</loc><priority>0.8</priority></url></urlset>"
- entries = parse_sitemap(sm)?
+ sm = "<?xml version=\"1.0\"?><urlset><url><loc>https://acme.example/</loc><priority>1.0</priority></url><url><loc>https://ACME.Example/docs/?a=1&amp;b=2</loc><priority>0.8</priority></url></urlset>"
+ entries = parse_sitemap(sm, "acme.example")?
  assert(entries.len == 2 && entries[0].path == "/" && entries[0].priority_x10 == 10)
  assert(entries[1].path == "/docs" && entries[1].priority_x10 == 8 && str.contains(entries[1].loc, "a=1&b=2"))
- for bad in ["<wrong/>", "<urlset><url><loc></loc></url></urlset>", "<urlset><unclosed>"]:
-  failed = false
-  _ = parse_sitemap(bad) !bad_sitemap: failed = true
-  assert(failed)
+ for bad in ["<wrong/>", "<urlset><url><loc></loc></url></urlset>", "<urlset><unclosed>",
+             "<urlset><url><loc>https://other.example/docs</loc></url></urlset>"]:
+  _ = parse_sitemap(bad, "acme.example") !bad_sitemap: continue
+  assert(false)
 
 test "HTML auditing, sitemap cross-checking, and metric percentiles":
  pol_yaml = "site:\n  domain: t.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 512\ndns:\n  min_ttl: 60\n  max_ttl: 600\n  required_types: []\nhtml:\n  require_title: true\n  require_meta_desc: true\n  require_img_alt: true\nsitemap:\n  required_paths: [\"/\", \"/missing\"]\n"

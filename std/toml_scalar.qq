@@ -1,5 +1,6 @@
 /// Internal TOML scalar validation shared by the main and grouped-value scanners.
 import std/str
+import std/str_scan
 import std/toml
 import std/unicode
 
@@ -131,3 +132,17 @@ pkg escape(s str,i uint,pool *str.Buf,skip bool,ln ?*uint) ?uint uses alloc:
  b=match e { '"': '"' '\\': '\\' 'n': '\n' 'r': '\r' 't': '\t' 'b': 8 'f': 12 _: return none }
  if !skip: pool.push_byte(b)
  i+1
+
+// Stops at the first control byte other than tab or at the end of the source.
+pkg comment_end(s str,i uint) uint:
+ n=s.len; ones=0x0101_0101_0101_0101; high=ones<<7
+ while i<n:
+  if n-i>=8:
+   w=str_scan.u64_at(s[i..i+8],0)
+   m=((w-32*ones)|((w&~high)+ones))&~w&high
+   if m==0 { i+=8; continue }
+   i+=ctz(m)>>3
+  b=s[i]
+  if (b<32&&b!='\t')||b==127: return i
+  i++
+ i

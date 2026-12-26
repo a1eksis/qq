@@ -55,3 +55,26 @@ test "TOML leap seconds follow June and December UTC boundaries across offsets":
  for bad in ["d=1990-12-30T23:59:60Z","d=1990-12-31T23:58:60z","d=1991-01-31T23:59:60Z","d=1991-04-30T23:59:60-00:00","d=1991-02-01T00:59:60+01:00","d=2016-12-31T23:59:60-00:01","d=1991-01-01T00:00:60.5+00:00","d=[1991-01-01T00:59:60+00:59]","d={t=1990-12-31T15:59:60-08:01}"]:
   _=toml.parse(bad) !badtoml: continue
   trap()
+
+_comment_valid(s str) bool uses alloc:
+ _=toml.parse(s) !_: return false
+ true
+
+test "TOML comments preserve controls, CRLF, EOF and source locations across word boundaries":
+ b=str.buf_new()
+ for n..25:
+  for c..128:
+   if c==10||c==13: continue
+   b.clear(); b.push_byte('#')
+   for _..n: b.push_byte('a')
+   b.push_byte(c as byte); b.push("\t café🙂 z\r\na = 7")
+   legal=c==9||(c>=32&&c<127)
+   assert(_comment_valid(b.as_str())==legal)
+  b.clear(); b.push_byte('#')
+  for _..n: b.push_byte('a')
+  b.push("\t café🙂")
+  assert(_comment_valid(b.as_str()))
+  b.push("\r"); assert(!_comment_valid(b.as_str()))
+  b.push("\na = 7")
+  d=toml.parse(b.as_str())?
+  assert(d.len()==1&&d.line(0)==2&&d.val_col(0)==5&&d.val(0)=="7")

@@ -1,3 +1,4 @@
+mod return_flow;
 mod zero;
 use super::{collect::*, fx::*, *};
 
@@ -407,14 +408,7 @@ impl Checker<'_> {
                 if ret_inferred {
                     if ctx.report && vt == self.types.void && !self.expr_exits(arena, v, false) { ctx.empty_return.get_or_insert(span); }
                     if vt != self.types.error { self.merge_inferred_ret_expr(arena, ctx, vt, Some(v), arena.get_expr(v).1); }
-                } else if vt != self.types.void
-                    || !matches!(
-                        self.expr_res.get(&v),
-                        Some(ExprRes::Builtin(
-                            Builtin::Trap | Builtin::Rt(RuntimeFn::Exit)
-                        ))
-                    )
-                {
+                } else if vt != self.types.void || ret == vt || !self.return_operand_exits(arena, v) {
                     self.check_compat_expr(arena, ctx, v, vt, ret, arena.get_expr(v).1);
                 }
             }

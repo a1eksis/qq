@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise return expressions that terminate inside the builtin call."""
+"""Exercise return expressions that terminate through exit or trap."""
 
 import argparse
 import json
@@ -34,6 +34,22 @@ main() uint uses panic:
  if row=read(false): return row.a+row.b
  99
 """, 7),
+    ("structured-if", """struct Record: a, b, c uint
+read(a, b bool) Record uses io panic:
+ return if a: exit(31) elif b: trap() else: exit(32)
+value(stop bool) uint uses io: return if stop: exit(33) else: 11
+main() uint uses io panic:
+ if value(false)==11: _=read(false, false)
+ 99
+""", 32),
+    ("structured-trust", """finish(stop bool) uint uses io panic:
+ return trust {
+  if stop: trap()
+  else: exit(35)
+  print_u(99)
+ }
+main() uint uses io panic: finish(false)
+""", 35),
 )
 DIAGNOSTICS = (
     ("returning", "wait(): return\nf() uint: return wait()\n", "E116", "got 'void'"),
@@ -42,6 +58,11 @@ DIAGNOSTICS = (
     ("assertion", "f() uint uses panic: return assert(false)\n", "E116", "got 'void'"),
     ("effect", "f() uint: return exit(17)\n", "E105", "undeclared effect(s): io"),
     ("argument", 'f() uint uses io: return exit("bad")\n', "E116", "argument 1 of 'exit'"),
+    ("if-shadowed", "f(b bool) uint uses panic: return if b { trap = || {}; trap() } else { trap() }\n", "E116", "got 'void'"),
+    ("if-incomplete", "f(b, c bool) uint uses panic: return if b: trap() elif c: trap()\n", "E116", "got 'void'"),
+    ("if-void-arm", "wait() {}\nf(b, c bool) uint uses panic: return if b: trap() elif c: wait() else: trap()\n", "E116", "got 'void'"),
+    ("if-effect", "f(b bool) uint: return if b: trap() else: exit(6)\n", "E105", "undeclared effect(s): io panic"),
+    ("trust-defer", "f() uint uses panic: return trust { defer: trap() }\n", "E116", "got 'void'"),
 )
 TRAP_RETURN = """struct Pair: a, b uint
 read(stop bool) ?Pair uses panic:
@@ -93,7 +114,7 @@ def main() -> None:
                 row = json.loads(result.stdout)
                 assert result.returncode == 1 and not row["ok"], (exe, name, result)
                 assert [(err["code"], message in err["msg"]) for err in row["errors"]] == [(code, True)], (exe, name, row)
-    print("PASS direct exit and trap returns in both compilers")
+    print("PASS direct and structured exit or trap returns in both compilers")
 
 
 if __name__ == "__main__":

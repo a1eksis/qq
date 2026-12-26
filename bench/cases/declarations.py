@@ -337,6 +337,29 @@ b() bool { x E = .Red; x == Green }
         selfhost_strict=True,
     ),
     Case(
+        "opt_else_inline", "cap", "run", "pass",
+        """pick(i uint) ?uint:
+ if i<3: return i
+ none
+choose(b bool,o ?uint) uint:
+ x uint=o else: 7
+ if b: x+=1 else: x+=2
+ x
+label(b bool,o ?str) str:
+ v=if b: o else: r"a
+b" else: "other"
+ v
+main() uses panic:
+ sum=0
+ for i..6:
+  v=pick(i) else: break
+  sum+=v
+ for i..6 { v=pick(i) else: continue; sum+=v }
+ assert(sum==6 && choose(false,none)==9 && choose(true,4)==5)
+ assert(label(true,none)=="other" && label(false,none)=="a\\nb")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "opt_else_multiline", "cap", "run", "pass",
         """read(v ?uint) uint:
  x=v else:

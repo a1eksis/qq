@@ -105,13 +105,18 @@ pkg emit_index(g *XGen, eid uint, ex Expr, esz uint) (uint,uint,uint) uses alloc
   if bty.kind == tys.K_ARRAY: g.a.mov_ri64(R8, bty.b)
   g.a.cmp(RAX, R8)
   if ex.flag: skip = g.a.jcc_rel32(CC_AE) else: trap_if(g, CC_AE, 5, x64_bt.INDEX, eid)
- sc = 0
- if esz == 2 || esz == 4 || esz == 8: sc = ctz64(esz)
- elif esz > 1:
-  if (esz & (esz - 1)) == 0: g.a.shl_i(RAX, ctz64(esz))
-  elif x64_opt.fits_i32(esz): g.a.imul_i(RAX, RAX, esz as int)
-  else { g.a.mov_ri64(R8, esz); g.a.imul(RAX, R8) }
- (base,sc,skip)
+ if esz <= 1: return (base,0,skip)
+ sc = ctz64(esz); odd = esz >> sc
+ if sc <= 3:
+  if odd == 1: return (base,sc,skip)
+  // Form 3, 5 or 9 times the index and leave the power of two to SIB.
+  if odd in 3,5,9:
+   g.a.lea_idx(RAX, RAX, RAX, ctz64(odd - 1), 0)
+   return (base,sc,skip)
+ if odd == 1: g.a.shl_i(RAX, sc)
+ elif x64_opt.fits_i32(esz): g.a.imul_i(RAX, RAX, esz as int)
+ else { g.a.mov_ri64(R8, esz); g.a.imul(RAX, R8) }
+ (base,0,skip)
 
 pkg emit_idx_addr(g *XGen, eid uint, ex Expr, esz uint) uint uses alloc mem:
  base,sc,skip = emit_index(g, eid, ex, esz)

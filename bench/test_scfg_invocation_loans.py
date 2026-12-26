@@ -84,6 +84,17 @@ f(use v *R,w *R,s str) uses alloc:
         ("sibling", "z=v.names[..]\n others.push(s)\n _=z.len", "pass", None),
     ):
         yield replace(nested, name=f"scoped_{name}", code=scoped + " " + body + "\n", expected=expected), sites
+    # A named _ selects the first argument, even when the next _ has a default.
+    named = """import std/vec
+struct R: items vec.Vec<uint>
+add(use _ *R, _ uint=0) uses alloc: items.push(1)
+f(x *R) uses alloc:
+ s=x.items[..]
+ add(_=x)
+ _=s.len
+"""
+    yield replace(nested, name="scoped_named_default", code=named, expected="err:E130"), ((7, 4), (5, 4), (6, 2))
+
     # Beyond the compact field tag, a second push must not invalidate its own receiver.
     padding = ",".join(f"p{i}" for i in range(31))
     wide = f"""import std/vec

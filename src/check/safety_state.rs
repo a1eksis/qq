@@ -222,7 +222,7 @@ impl SCtx {
         if super::safety::globals::is_global_owner(vid) {
             return self.glob_names.get((vid & !super::safety::globals::GLOBAL_OWNER) as usize).map_or("global state", String::as_str);
         }
-        self.vid_name.get((vid & !(SLICE_PARAM | ROW_TABLE)) as usize).map_or("?", String::as_str)
+        self.vid_name.get((vid & !(SLICE_PARAM | ROW_TABLE)) as usize).map_or("?", |name| FnSig::param_name(name))
     }
 
     pub(super) fn set_var_ty(&mut self, vid: VarId, ty: TyId) { if ty != NO_TY && let Some(s) = self.vid_ty.get_mut((vid & !(SLICE_PARAM | ROW_TABLE)) as usize) { *s = ty; } }

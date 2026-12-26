@@ -168,7 +168,7 @@ impl Checked {
     pub(super) fn fmt_fn_sig(&self, f: &FnSig, sm: Option<&SourceMap>, eff: Effects) -> String {
         let ps = fmt_names(f.params.iter().enumerate().map(|(i, (n, t, uf))| Named {
             use_fields: *uf, default: f.default_of(i).map(|d| super::defaults::fmt_default_expr(&self.program.arena, d, sm)),
-            ..named(n, self.types.display(*t))
+            ..named(FnSig::param_name(n), self.types.display(*t))
         }), false, true);
         let mut line = format!("{}({})", f.display_name(&self.types), ps);
         if f.ret != self.types.void { line.push(' '); line.push_str(&grouped_result(self.result_label(f.ret))); }

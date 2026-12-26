@@ -267,6 +267,51 @@ CASES = (
         old_passed=False,
     ),
     Case(
+        "use_const_receiver",
+        "struct S: n uint\n"
+        "S.mutate(): n++\n"
+        "struct Box<T>: part T\n"
+        "f<T>(use x const *Box<T>): part.mutate()\n"
+        "run(x const *Box<S>): f<S>(x)\n",
+        ("E114",),
+        CONST_METHOD_MSG,
+        old_passed=True,
+    ),
+    Case(
+        "use_const_alias",
+        "struct Row: data []uint\n"
+        "struct Other: values []uint\n"
+        "shadow(use _ *Row, use _ const *Row) []uint: data\n"
+        "distinct(use _ const *Row, use _ *Other) []uint: data\n",
+        ("E114", "E114"),
+        "cannot copy mutable pointer or slice out of 'const' target",
+        old_passed=True,
+    ),
+    Case(
+        "use_const_anonymous_write",
+        "struct Row: n uint\n"
+        "struct Other: m uint\n"
+        "f(use _ const *Row, use _ *Other): n+=1\n",
+        ("E114",),
+        CONST_WRITE_MSG,
+    ),
+    Case(
+        "anonymous_use_alias_label",
+        "struct Row: n uint\n"
+        "struct Other: m uint\n"
+        "update(x,y *uint): *x=*y\n"
+        "f(use _ *Row, use _ *Other): update(&n,&n)\n",
+        ("E132",),
+        "cannot borrow '_' as mutable",
+    ),
+    Case(
+        "use_mutable_alias",
+        "struct Row: data []uint\n"
+        "struct Other: values []uint\n"
+        "shadow(use _ const *Row, use _ *Row) []uint: data\n"
+        "distinct(use _ *Row, use _ const *Other) []uint: data\n",
+    ),
+    Case(
         "cast_const_field_set_with_mem",
         "struct S: x uint\n"
         "f(p const *S) uses mem:\n"
@@ -319,6 +364,12 @@ CASES = (
     Case(
         "valid_places_positive",
         "struct Box: val uint\n"
+        "struct Row: part Box\n"
+        "Box.mutate(): val++\n"
+        "Box.read() uint: val\n"
+        "struct Right: other Box\n"
+        "update(use _ *Row, use _ const *Right): part.mutate()\n"
+        "read(use _ const *Row, _ *Right) uint: part.read()+_.other.val\n"
         "id_ptr(p *uint) *uint: p\n"
         "id_slice(s []uint) []uint: s\n"
         "pick_ptr(p1 *uint, p2 *uint, take_first bool):\n"
@@ -331,6 +382,11 @@ CASES = (
         "main():\n"
         "    x = 1\n"
         "    y = 2\n"
+        "    row = Row{}\n"
+        "    right = Right{Box{9}}\n"
+        "    update(&row, &right)\n"
+        "    assert(row.part.val == 1 && right.other.val == 9)\n"
+        "    assert(read(&row, &right) == 10)\n"
         "    pick_ptr(&x, &y, true)\n"
         "    assert(x == 11 && y == 2)\n"
         "    b1 = Box{val = 1}\n"

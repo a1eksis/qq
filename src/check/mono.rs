@@ -97,7 +97,7 @@ impl Checker<'_> {
                 let result = f.ret.as_ref().is_some_and(|r| mentions(r, n));
                 self.closure_bounds.parameter(id, i, shared, result);
             }
-            (p.name.clone(), ty, p.use_fields)
+            (FnSig::param_binding(&f.params, i), ty, p.use_fields)
         }).collect();
         let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_impl(arena, mi, t, f.span, subst, report), false));
         self.record_header(id, mi, f);

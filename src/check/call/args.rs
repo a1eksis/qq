@@ -36,7 +36,7 @@ impl Checker<'_> {
 
     fn param_find(&self, pl: ParamList, name: &str) -> Option<usize> {
         match pl {
-            ParamList::Fn(f) => self.fns[f.0 as usize].params.iter().position(|(n, _, _)| n == name),
+            ParamList::Fn(f) => self.fns[f.0 as usize].param_index(name),
             ParamList::Extern(e) => self.externs[e.0 as usize].params.iter().position(|(n, _)| n == name),
             ParamList::Enum(e, v) => self.types.enums[e.0 as usize].variants[v].fields.iter().position(|(n, _, _)| n == name),
             ParamList::Iface(i, m) => self.types.ifaces[i.0 as usize].methods[m].params.iter().position(|(n, _)| n == name),
@@ -58,8 +58,8 @@ impl Checker<'_> {
         let Some(hint) = self.mutable_arg_hint(from, *to) else { return false; };
         let label = f.is_mono.then(|| crate::check::compat::call_arg_name(call.arena, call.callee)).flatten()
             .unwrap_or_else(|| f.display_name(&self.types).into());
-        self.diags.error("E116", call.arena.get_expr(id).1, format!("parameter '{name}' of '{label}' expects '{}', got '{}' ({hint})",
-            self.diagnostic_type(*to), self.diagnostic_type(from)));
+        self.diags.error("E116", call.arena.get_expr(id).1, format!("parameter '{}' of '{label}' expects '{}', got '{}' ({hint})",
+            crate::check::FnSig::param_name(name), self.diagnostic_type(*to), self.diagnostic_type(from)));
         true
     }
 

@@ -115,7 +115,7 @@ impl Checker<'_> {
         let s = &self.fns[fid.0 as usize];
         for (i, &u) in used.iter().enumerate() {
             if !u && s.default_of(i).is_none() {
-                let pname = s.params[i].0.clone();
+                let pname = super::FnSig::param_name(&s.params[i].0);
                 let label = s.display_name(&self.types);
                 self.diags.error("E111", span, format!("missing required argument '{pname}' in call to '{label}'"));
             }

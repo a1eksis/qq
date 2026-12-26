@@ -98,7 +98,12 @@ impl Checker<'_> {
             addr = false;
             match self.expr_res.get(&id) {
                 Some(ExprRes::ConstArray(_)) => return true,
-                Some(ExprRes::WithField(key, ..)) => return cx.with_const.get(key).copied().unwrap_or(false),
+                Some(ExprRes::WithField(key, ..)) => {
+                    if let Some(&readonly) = cx.with_const.get(key) { return readonly; }
+                    let Some(fid) = cx.caller else { return false };
+                    return self.fns[fid.0 as usize].params.iter().rfind(|(name, _, fields)| *fields && name == key)
+                        .is_some_and(|(_, ty, _)| matches!(self.types.get(*ty), Ty::Ptr { is_const: true, .. }));
+                }
                 Some(ExprRes::Local(name)) if cx.readonly(name) => return true,
                 _ => {}
             }

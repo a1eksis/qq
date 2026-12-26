@@ -212,6 +212,22 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    // Only the last _ is directly addressable. Earlier use parameters still supply fields.
+    fn param_binding(params: &[Param], i: usize) -> String {
+        let p = &params[i];
+        if p.use_fields && p.name == "_" && params[i + 1..].iter().any(|next| next.name == "_") {
+            format!("$use${i}")
+        } else { p.name.clone() }
+    }
+
+    fn param_name(binding: &str) -> &str {
+        if binding.starts_with("$use$") { "_" } else { binding }
+    }
+
+    fn param_index(&self, name: &str) -> Option<usize> {
+        self.params.iter().position(|p| Self::param_name(&p.0) == name)
+    }
+
     #[inline]
     pub fn default_of(&self, i: usize) -> Option<ExprId> {
         self.defaults.get(i).copied().flatten()

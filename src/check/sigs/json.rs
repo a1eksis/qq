@@ -137,7 +137,7 @@ impl Checked {
             for f in &self.fns {
                 if !self.show_fn(mi, f, opts) { continue; }
                 let ps: Vec<_> = f.params.iter().enumerate().map(|(i, (n, t, uf))| {
-                    json_param(n, &self.types.display(*t), *uf, f.default_of(i).map(default))
+                    json_param(super::FnSig::param_name(n), &self.types.display(*t), *uf, f.default_of(i).map(default))
                 }).collect();
                 let mut fp = Vec::new();
                 let eff = f.effective_effects();

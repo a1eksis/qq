@@ -25,7 +25,7 @@ impl ActualArgs<'_> {
     fn parameter(&self, index: usize, arg: &CallArg) -> Option<usize> {
         arg.name.as_ref().map_or(Some(index), |name|
             self.sig.map_or_else(|| self.order.and_then(|order| order.get(index).copied()),
-                |f| f.params.iter().position(|p| p.0 == *name)))
+                |f| f.param_index(name)))
     }
 
     fn supplied(&self, parameter: usize) -> bool {

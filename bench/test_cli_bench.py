@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -99,10 +100,43 @@ def check(compiler: Path, root: Path) -> None:
     assert not log.exists()
     bad = run("--runs", "bad", "--", "true", status=2)
     assert not bad.stdout and bad.stderr.count(b"usage:") == 1
-    assert result("--", "qq-missing-bench-command", status=1)["phase"] == "warmup"
+    missing = result("--", str(root / "missing-bench-command"), status=1)
+    assert missing == {
+        "ok": False, "phase": "warmup", "err": "cannot run process", "iteration": 1,
+    }, missing
+    if os.name == "posix":
+        # A delivered code of -1 must remain separate from capture failure.
+        number = signal.SIGHUP.value
+        flags = ["--warmup", "0", "--runs", "1"]
+        child = [
+            "--", sys.executable, "-c",
+            "import os, signal, sys\n"
+            "number, mode = int(sys.argv[1]), sys.argv[2]\n"
+            "os.write(1, b'child stdout marker\\n')\n"
+            "os.write(2, b'child stderr marker\\n')\n"
+            "if mode == 'signal':\n"
+            "    signal.signal(number, signal.SIG_DFL)\n"
+            "    os.kill(os.getpid(), number)\n"
+            "raise SystemExit(128 + number)",
+        ]
+        for mode, message, key, value in (
+            ("signal", "process terminated by signal", "signal", number),
+            ("exit", "process failed", "exit_code", 128 + number),
+        ):
+            proc = run("--json", *flags, *child, str(number), mode, status=1)
+            data = json.loads(proc.stdout)
+            assert data == {"ok": False, "phase": "run", "iteration": 1, "err": message, key: value}, data
+            assert proc.stderr == b"child stderr marker\n", proc
+        term = signal.SIGTERM.value
+        text_signal = run(*flags, *child, str(term), "signal", status=1)
+        assert not text_signal.stdout
+        assert text_signal.stderr == (
+            f"child stderr marker\nqq bench: run 1: process terminated by signal ({term})\n".encode()
+        ), text_signal
     limit = result("--warmup", "0", "--", sys.executable, "-c",
                    "import sys\nsys.stdout.buffer.write(bytes(16 * 1024 * 1024 + 1))", status=1)
     assert limit["phase"] == "run" and "16 MiB" in limit["err"]
+    assert "signal" not in limit and "exit_code" not in limit, limit
 
     (root / "probe.qq").write_text(PROBE)
     default = subprocess.run(

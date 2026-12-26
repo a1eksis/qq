@@ -519,6 +519,7 @@ _io() uint { puts("hit"); 1 }
 f() uses mem: cf()
 """,
         check_flags=("--freestanding",),
+        must_contain=("calls 'extern' function, which is disallowed in --freestanding mode",),
         selfhost_strict=True,
     ),
     Case(

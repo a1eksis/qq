@@ -321,14 +321,13 @@ intern_ro(g *AGen, s str) uint uses alloc mem:
  if off = g.ro_map.get(s): return off
  off = g.ro.len; g.ro.push(s); g.ro.push_byte(0); g.ro_map.set(s, off); off
 
-// X17 can hold the incoming stack argument base. Leave it and X0..X7 intact.
+// X14..X16 are probe scratch. Preserve X17 and X0..X7 for pending arguments.
 pkg probe_stack(a *Asm, n uint) uses alloc:
- if n < 2 * linux_abi.STACK_STEP:
+ if n <= linux_abi.STACK_STEP:
   a.add_sub_const(16, SP, linux_abi.STACK_STEP, 16, true); a.ldr_uoff(31, 16, 8, 0); return
- a.mov_sp(16, SP); a.mov_imm64(15, n / linux_abi.STACK_STEP)
- lp = a.pos(); a.add_sub_const(16, 16, linux_abi.STACK_STEP, 16, true)
- a.ldr_uoff(31, 16, 8, 0); a.sub_imm(15, 15, 1)
- a.cbnz(15, (lp as int) - (a.pos() as int))
+ a.add_sub_const(16, SP, n, 14, true); a.mov_sp(14, SP); a.and_imm(15, 14, 1, 52, 51)
+ lp = a.pos(); a.add_sub_const(15, 15, linux_abi.STACK_STEP, 14, true)
+ a.ldr_uoff(31, 15, 8, 0); a.cmp(15, 16); a.b_cc(CC_HI, (lp as int) - (a.pos() as int))
 
 pkg reserve_stack(a *Asm, n uint, linux bool = true) uses alloc:
  if linux && n >= linux_abi.STACK_STEP: probe_stack(a, n)

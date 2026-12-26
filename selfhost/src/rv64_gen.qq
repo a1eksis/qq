@@ -2,23 +2,23 @@
 
 import tys.*; import ast.*; import rv_common.*; import rv64_asm.*; import rv64_rt.*; import rv64_reactor
 
-// LUI drops the low 12 bits, so T3 stops the walk at the last full page.
-// Keep SP fixed and the usual wide-frame sequence contiguous for verification.
 _probe_stack(a *Asm, n uint) uses alloc:
- if n < 2 * linux_abi.STACK_STEP { a.addi(T4, SP, -2048); a.ld(ZERO, T4, -2048); return }
- a.lui(T3, n); a.sub(T3, SP, T3); a.mv(T4, SP); a.lui(T6, linux_abi.STACK_STEP)
- lp = a.pos(); a.sub(T4, T4, T6); a.ld(ZERO, T4, 0); a.b_pos(BR_NE, T4, T3, lp)
+ if n <= linux_abi.STACK_STEP { a.addi(T4, SP, -2048); a.ld(ZERO, T4, -2048); return }
+ a.li(T3, n); a.sub(T3, SP, T3); a.mv(T4, SP); a.li(T6, linux_abi.STACK_STEP)
+ lp = a.pos(); a.sub(T4, T4, T6); j_tail = a.b_fwd(BR_LTU, T4, T3)
+ a.ld(ZERO, T4, 0); a.b_pos(BR_LTU, T3, T4, lp); a.patch_j_here(j_tail); a.ld(ZERO, T3, 0)
 
-// Only a large frame needs room for the walk. Put it in the seven reserved
+// Only a large frame needs room for the walk. Put it in the reserved
 // words and slide the body as a unit, preserving local branch displacements.
 pkg insert_probe(a *Asm, p, n uint) uint uses alloc:
- end = a.pos(); _probe_stack(a, n); size = a.pos() - end
- assert(size <= 7)
- for k..size: a.words[p + k] = a.words[end + k]
+ fx_n = a.fixups.len; end = a.pos(); _probe_stack(a, n); size = a.pos() - end
+ assert(size <= 11)
+ use probe = vec.with_cap<word>(size)
+ for k..size: probe.push(a.words[end + k])
  i = end
  while i > p + 7 { i--; a.words[i + size] = a.words[i] }
- i = a.fixups.len
- while i > 0 && a.fixups[i - 1].idx >= p { i--; a.fixups[i].idx += size }
+ for k..size: a.words[p + k] = probe[k]
+ for i..fx_n { if a.fixups[i].idx >= p + 7: a.fixups[i].idx += size }
  p + size
 
 pkg reserve_stack(a *Asm, n uint, linux bool = true) uses alloc:

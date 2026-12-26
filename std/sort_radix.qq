@@ -134,6 +134,17 @@ _expand<K>(a *K,n,bias,mask,size uint,counts *uint,sign uint=0):
   p=end
   bits=(bits-mask)&mask
 
+// Small four- and five-bit histograms can skip two or one unused digits.
+_sparse_few<K>(a *K,n,mask,bias,width uint,tmp *uint):
+ m=mask; sh uint[5]; size=1<<width
+ for k..width { sh[k]=ctz(m)-k; m&=m-1 }
+ memzero(tmp as *byte,size*8)
+ for i..n:
+  x=a[i]; b=((x>>sh[0])&1)|((x>>sh[1])&2)|((x>>sh[2])&4)|((x>>sh[3])&8)
+  if width==5: b|=(x>>sh[4])&16
+  tmp[b]++
+ _expand(a,n,bias,mask,size,tmp)
+
 // Pad with fixed bits to gather three or six positions in order.
 _sparse<K>(a *K,n,mask,bias uint,tmp *uint):
  lanes=if popcnt(mask)<=3: 3 else: 6
@@ -274,7 +285,12 @@ _radix<K>(a *K,n uint,tmp,sbuf *uint,limit uint,bias uint=0):
   if diff==0: return
   top=64-clz(diff); low=ctz(diff); width=top-low
   if _can_count(n,width) { _count(a,n,low,width,bias,tmp); return }
-  if popcnt(diff)<=6 { _sparse(a,n,diff,bias,tmp); return }
+  digits=popcnt(diff)
+  if digits<=3 { _sparse(a,n,diff,bias,tmp); return }
+  if digits<=6:
+   if n<=512&&(digits==4||digits==5): _sparse_few(a,n,diff,bias,digits,tmp)
+   else: _sparse(a,n,diff,bias,tmp)
+   return
  // A length split avoids repeatedly partitioning the same short keys behind large outliers.
  if limit==64&&(_magnitude(a[n>>2])+12<top||_magnitude(a[n>>1])+12<top||_magnitude(a[n-1-(n>>2)])+12<top):
   compact=if top==64: _signed_bits(a,n) else: 64

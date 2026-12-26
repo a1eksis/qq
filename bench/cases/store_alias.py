@@ -267,6 +267,32 @@ main() uses alloc state:
  *slot()+=bump()
 """, selfhost_strict=True,
          must_contain=("cannot mutate 'G' while its address is needed for indexing or assignment",)),
+    # Equal signatures do not make a reader inherit a sibling's global writes.
+    Case("closure_nested_global_reader", "temporal", "check", "pass",
+         """mut count uint
+run() uses state:
+ outer=|| { p=&count; read=|| { _=*p }; read() }
+ outer()
+""", selfhost_strict=True),
+    Case("closure_global_copy_before_write", "temporal", "check", "pass",
+         """mut count uint
+run() uses state:
+ p=&count
+ read=|| { _=*p }
+ write=|| { count++ }
+ alias=read
+ alias()
+ write()
+""", selfhost_strict=True),
+    Case("closure_global_rebound_write", "temporal", "check", "err:E130",
+         """mut count uint
+run(b bool) uses state:
+ p=&count
+ f Fn() uses state=|| { _=count }
+ if b { f=|| { count++ } }
+ f()
+ _=*p
+""", selfhost_strict=True),
     Case("closure_direct_self_alias_err", "temporal", "check", "err:E132",
          """import std/vec
 main() uses alloc:

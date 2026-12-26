@@ -64,7 +64,7 @@ impl Checker<'_> {
         let nparams = self.fns[fi].params.len();
         for pi in 0..nparams {
             let (pt, uf) = (self.fns[fi].params[pi].1, self.fns[fi].params[pi].2);
-            let kind = self.closure_bounds.inferred.get(&(fid, pi)).copied().map_or(BindingKind::Local, BindingKind::Closure);
+            let kind = self.closure_bounds.inferred.get(&(fid, pi)).copied().map_or(BindingKind::Local, |src| BindingKind::Closure(src, None));
             ctx.bind(&self.fns[fi].params[pi].0, pt, kind);
             if uf && let Some((s, _)) = self.types.source_record(pt) {
                 ctx.withs.push((self.fns[fi].params[pi].0.clone(), s));

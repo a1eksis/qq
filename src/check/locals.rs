@@ -31,7 +31,7 @@ impl FnValues {
     }
 
     pub fn retire(&mut self, kind: BindingKind) {
-        if let BindingKind::FnValue(init) = kind { self.retired.insert(init); }
+        if let BindingKind::FnValue(init) | BindingKind::Closure(_, Some(init)) = kind { self.retired.insert(init); }
     }
 
     // Check every binding after all writes are known. A copy chain may span
@@ -105,6 +105,19 @@ impl Checker<'_> {
             && (self.named_fn_value(arena, id) || self.link_fn_source(arena, ctx, id))
     }
 
+    // The effect origin can include inferred parameters and partial branch joins.
+    // Keep a separate initializer link only for a literal or its whole local copy.
+    pub(super) fn closure_init(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId, ty: TyId) -> Option<ExprId> {
+        (ctx.report && self.expr_ty[id.0 as usize] == ty
+            && (matches!(self.expr_res.get(&id), Some(ExprRes::Closure { .. }))
+                || matches!(arena.get_expr(id).0, Expr::Ident(_)) && self.link_fn_source(arena, ctx, id))).then_some(id)
+    }
+
+    pub(super) fn closure_target(&self, callee: ExprId) -> Option<FnId> {
+        let id = self.fn_values.target(callee).unwrap_or(callee);
+        match self.expr_res.get(&id)? { ExprRes::Closure { thunk, .. } => Some(*thunk), _ => None }
+    }
+
     pub(super) fn fn_value_kind(&mut self, arena: &Arena, ctx: &FnCtx, value: Option<ExprId>, ty: TyId) -> BindingKind {
         let Some(init) = value else { return BindingKind::Local };
         if !ctx.report || ty == NO_TY || self.expr_ty[init.0 as usize] != ty { return BindingKind::Local; }
@@ -112,6 +125,9 @@ impl Checker<'_> {
         // separate retirement keys for its enclosing literal and its source.
         let copy = matches!(arena.get_expr(init).0, Expr::Ident(_))
             && matches!(self.types.source_record(ty), Some((_, false)));
+        if matches!(self.types.get(ty), Ty::Closure { .. }) {
+            return self.closure_init(arena, ctx, init, ty).map_or(BindingKind::Local, BindingKind::FnValue);
+        }
         if self.record_fn_values(arena, ctx, init) || copy && self.link_fn_source(arena, ctx, init) {
             BindingKind::FnValue(init)
         } else { BindingKind::Local }
@@ -122,7 +138,7 @@ impl Checker<'_> {
     fn fn_source(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<(ExprId, ExprId)> {
         match (arena.get_expr(id).0, self.expr_res.get(&id)?) {
             (Expr::Ident(_), ExprRes::Local(name)) => {
-                let &(_, ty, BindingKind::FnValue(init)) = ctx.local(name)? else { return None };
+                let &(_, ty, BindingKind::FnValue(init) | BindingKind::Closure(_, Some(init))) = ctx.local(name)? else { return None };
                 if self.expr_ty[id.0 as usize] != ty { return None; }
                 let source = if matches!(self.types.get(ty), Ty::Struct(_)) {
                     self.fn_values.links.get(&init).map_or(init, |&(_, literal)| literal)
@@ -148,6 +164,7 @@ impl Checker<'_> {
         let Some((init, leaf)) = self.fn_source(arena, ctx, id) else { return false };
         if self.expr_ty[id.0 as usize] != self.expr_ty[leaf.0 as usize]
             || !(self.named_fn_value(arena, leaf) || self.fn_values.links.contains_key(&leaf)
+                || matches!(self.expr_res.get(&leaf), Some(ExprRes::Closure { .. }))
                 || matches!(arena.get_expr(leaf).0, Expr::StructLit { .. }))
         { return false; }
         self.fn_values.links.insert(id, (init, leaf));
@@ -163,7 +180,7 @@ impl Checker<'_> {
         while let Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base)
             | Expr::AddrOf(base) | Expr::Cast { inner: base, .. } = arena.get_expr(id).0
         { id = *base; }
-        if self.is_ty(id, |t| matches!(t, Ty::FnPtr { .. } | Ty::Struct(_)))
+        if self.is_ty(id, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. } | Ty::Struct(_)))
             && let Expr::Ident(name) = arena.get_expr(id).0 && let Some(binding) = ctx.local(name)
         { self.fn_values.retire(binding.2); }
     }

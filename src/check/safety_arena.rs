@@ -454,7 +454,7 @@ impl Checker<'_> {
                 if let Some(own) = arg_owns.get(ai) { self.retain_wrapper(arena, callee, own, sum, sc, st); }
             }
         }
-        self.invalidate_globals(sc, st, sum.globals.fnptr_mut_mask(ct), None, key, span);
+        self.invalidate_globals(sc, st, sum.globals.fnptr_mut_mask(self, callee, ct), None, key, span);
         self.indirect_stores(arena, id, None, args, None, arg_owns, stores, sum, sc, st);
         self.apply_fnptr_self_stores(arena, ct, args, span, sum, sc, st); self.apply_fnptr_intra(arena, id, args, span, sc, st); (any_esc || recv_esc) && self.is_escape_expr_ty(id) && !self.is_send_expr_ty(id)
     }

@@ -339,7 +339,7 @@ impl Checker<'_> {
 
     fn check_fn_ptr_call(&mut self, ctx: &mut FnCtx, callee_ty: TyId, call: &CallSite<'_>) -> TyId {
         if let Some(ret) = self.owned_call(ctx, callee_ty, call) { return ret; }
-        if matches!(self.types.get(callee_ty), Ty::FnPtr { .. }) { self.note_fn_call(call.arena, ctx, call.callee); }
+        if matches!(self.types.get(callee_ty), Ty::FnPtr { .. } | Ty::Closure { .. }) { self.note_fn_call(call.arena, ctx, call.callee); }
         let (n, ret, ceff) = match self.types.get(callee_ty) {
             Ty::FnPtr { params, ret } => (params.len(), *ret, Effects::EMPTY),
             Ty::Closure { params, ret, effects } => {

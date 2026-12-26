@@ -194,7 +194,7 @@ impl ClosureBounds {
 impl FnCtx {
     fn closure_origin(&self, arena: &Arena, value: ExprId) -> u32 {
         if let Expr::Ident(n) = arena.get_expr(value).0
-            && let Some((_, _, BindingKind::Closure(src))) = self.binding(n)
+            && let Some((_, _, BindingKind::Closure(src, _))) = self.binding(n)
         { *src } else { 0 }
     }
 }
@@ -286,7 +286,10 @@ impl Checker<'_> {
     pub(super) fn binding_kind(&mut self, arena: &Arena, ctx: &FnCtx, value: ExprId, ty: TyId) -> BindingKind {
         match self.origins(arena, ctx, value, ty).all {
             0 => self.fn_value_kind(arena, ctx, Some(value), ty),
-            src => BindingKind::Closure(src),
+            src => {
+                let init = self.closure_init(arena, ctx, value, ty);
+                BindingKind::Closure(src, init)
+            }
         }
     }
 

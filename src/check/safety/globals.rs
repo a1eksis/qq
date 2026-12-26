@@ -47,7 +47,6 @@ impl GlobalSummaries {
     #[inline] pub(in super::super) fn fn_out_mask(&self, f: FnId) -> (u64, u64) { self.fn_out.get(f.0 as usize).copied().unwrap_or((0, 0)) }
     #[inline] pub(in super::super) fn iface_mut_mask(&self, i: IfaceId, m: usize) -> u64 { self.iface_mut.get(&(i, m)).copied().unwrap_or(0) }
     #[inline] pub(in super::super) fn iface_ret_mask(&self, i: IfaceId, m: usize) -> u64 { self.iface_ret.get(&(i, m)).copied().unwrap_or(0) }
-    #[inline] pub(in super::super) fn fnptr_mut_mask(&self, t: TyId) -> u64 { self.fnptr_mut.get(&t).copied().unwrap_or(0) }
     #[inline] pub(in super::super) fn fnptr_ret_mask(&self, t: TyId) -> u64 { self.fnptr_ret.get(&t).copied().unwrap_or(0) }
 }
 
@@ -254,7 +253,7 @@ impl GlobWalk<'_, '_> {
             _ => {
                 let (cg, ct) = (self.expr(callee), self.ck.expr_ty[callee.0 as usize]);
                 if ct != NO_TY && matches!(self.ck.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) {
-                    self.mut_g |= self.gs.fnptr_mut_mask(ct) | cg;
+                    self.mut_g |= self.gs.fnptr_mut_mask(self.ck, callee, ct) | cg;
                     self.gs.fnptr_ret_mask(ct) | cg | self.mut_ptr_args(args, &ags)
                 } else { 0 }
             }
@@ -468,7 +467,7 @@ impl Checker<'_> {
             Some(ExprRes::Builtin(Builtin::DropVal(Some(cf)))) => self.close_globals_mask(sum, *cf),
             _ => {
                 let ct = self.expr_ty[callee.0 as usize];
-                if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) { sum.globals.fnptr_mut_mask(ct) } else { 0 }
+                if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) { sum.globals.fnptr_mut_mask(self, callee, ct) } else { 0 }
             }
         }
     }

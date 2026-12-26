@@ -182,13 +182,13 @@ _index_targets(fc *FnCtx, value,ty uint, retire bool=false, root bool=true) bool
  if value==NO || ty==NO: return false
  sm=fc.sm; kind=sm.tys[ty].kind
  // A whole-record copy has its own link. Retiring it leaves the source intact.
- if kind==K_FNPTR || (root && kind==K_STRUCT && sm.fn_targets.len!=0 && sm.ctx.exprs[value].kind==EK_IDENT):
+ if kind==K_FNPTR || (root && kind==K_CLOSURE) || (root && kind==K_STRUCT && sm.fn_targets.len!=0 && sm.ctx.exprs[value].kind==EK_IDENT):
   e=sm.einfo[value]
   if !retire && e.ty==ty:
-   if kind==K_FNPTR && e.rk==RK_FNVAL && sm.ctx.exprs[value].kind!=EK_LAMBDA:
+   if (kind==K_FNPTR && e.rk==RK_FNVAL && sm.ctx.exprs[value].kind!=EK_LAMBDA) || (kind==K_CLOSURE && e.rk==RK_CLOSURE):
     sm.fn_targets.set(value,e.r1)
     return true
-   if _can_follow(fc) && (e.rk in RK_LOCAL,RK_FIELD):
+   if _can_follow(fc) && (e.rk==RK_LOCAL || (e.rk==RK_FIELD && kind!=K_CLOSURE)):
     src=binding_init(fc,value)
     if src!=0:
      sm.fn_targets.set(value,(src as uint)-1)
@@ -208,12 +208,12 @@ _index_targets(fc *FnCtx, value,ty uint, retire bool=false, root bool=true) bool
 define_local(fc *FnCtx, name str, ty,value uint, declared bool=false) uint uses alloc:
  sm=fc.sm
  // Resolve a shadowing initializer before the new binding is visible.
- track=fc.report && !fc.in_probe && value!=NO && (sm.tys[ty].kind in K_FNPTR,K_STRUCT) && _index_targets(fc,value,ty)
+ track=fc.report && !fc.in_probe && value!=NO && (sm.tys[ty].kind in K_FNPTR,K_STRUCT,K_CLOSURE) && _index_targets(fc,value,ty)
  lid=fc.define(name,ty)
  if !declared && sm.tys[ty].kind==K_CLOSURE:
   src=_origin(fc,value)
   fc.scopes[fc.scopes.len-1].origin=src.all
- elif track: fc.scopes[fc.scopes.len-1].fn_init=(value+1) as word
+ if track: fc.scopes[fc.scopes.len-1].fn_init=(value+1) as word
  lid
 
 // A write, address or capture disqualifies the whole binding, including

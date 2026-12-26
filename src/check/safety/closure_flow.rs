@@ -2,6 +2,16 @@
 use super::*;
 use super::super::safety_cache::FlowCache;
 
+impl super::globals::GlobalSummaries {
+    // Select the thunk's global writes without changing hidden environment slots.
+    pub(in super::super) fn fnptr_mut_mask(&self, ck: &Checker<'_>, callee: ExprId, ty: TyId) -> u64 {
+        if matches!(ck.types.get(ty), Ty::Closure { .. }) && let Some(f) = ck.closure_target(callee) {
+            return self.fn_mut_mask(f);
+        }
+        self.fnptr_mut.get(&ty).copied().unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(in super::super) struct ClosureCapFlow {
     pub cap_write_b: Vec<u64>,

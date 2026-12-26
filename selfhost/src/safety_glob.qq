@@ -51,7 +51,25 @@ GlobSum.iface_mut_mask(sm const *Sema, iid, mi uint) uint:
 GlobSum.iface_ret_mask(sm const *Sema, iid, mi uint) uint:
  idx = sm.ifaces[iid].im_s + mi
  if idx < iface_ret.len: iface_ret[idx] else: 0
-GlobSum.fnptr_mut_mask(ty uint) uint: fnptr_mut.get(ty) ?? 0
+// A thunk's hidden environment is separate from the explicit argument list.
+_closure_target(sm const *Sema, id uint) uint:
+ if sm.einfo[id].rk==RK_CLOSURE: return sm.einfo[id].r1
+ if sm.einfo[id].rk!=RK_LOCAL: return NO
+ init=sm.fn_sources.get(id) else return NO
+ for _..sm.fn_targets.len:
+  target=sm.fn_targets.get(init) else return NO
+  e=sm.einfo[init]
+  if e.ty!=sm.einfo[id].ty: return NO
+  if e.rk==RK_CLOSURE && e.r1==target: return target
+  if e.rk!=RK_LOCAL: return NO
+  init=target
+ NO
+
+GlobSum.fnptr_mut_mask(sm const *Sema, id,ty uint) uint:
+ if sm.tys[ty].kind==K_CLOSURE:
+  f=_closure_target(sm,id)
+  if f!=NO: return fn_mut_mask(f)
+ fnptr_mut.get(ty) ?? 0
 GlobSum.fnptr_ret_mask(ty uint) uint: fnptr_ret.get(ty) ?? 0
 
 eval_one(sm *Sema, sum const *safety_sum.SafetySum, gs const *GlobSum, fi uint, esc_ret bool, loc *Vec<uint>) (uint, uint, uint, uint) uses alloc mem:
@@ -163,7 +181,7 @@ call_mut_globals(sc *SCtx, id, ea, eival uint) uint:
  if rk == RK_EXTERN: return if (sm.externs[cei.r1].eff & EFF_STATE) != 0: GLOB_ANY_BIT else: 0
  if rk == RK_BUILTIN && cei.r1 == BI_DROP_VAL && cei.r2 != NO: return sc.sum.globals.fn_mut_mask(cei.r2)
  ct = cei.ty
- if ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE): return sc.sum.globals.fnptr_mut_mask(ct)
+ if ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE): return sc.sum.globals.fnptr_mut_mask(sm,ea,ct)
  0
 
 push_global_muts(sc *SCtx, grp, mask uint, to_mut bool, call_global bool=false) uses alloc:

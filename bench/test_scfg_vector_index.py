@@ -91,6 +91,10 @@ f() uses alloc:
  v.push(1)
  v.push(v.as_slice()[0])
 """, "pass"
+    yield "parameter_index_copy", """import std/vec
+f(p *vec.Vec<str>) uses alloc:
+ p.push(p.as_slice()[0])
+""", "alias"
 
 
 def main():

@@ -249,6 +249,22 @@ Payload.close() uses alloc: owner.close()
  _=o.left.n
  _=m.right.n
 """, [("E123", (11, 4), None, (9, 2))]
+    # Moving the payload does not borrow the slot if the payload is Send.
+    uninit_pointer_take_result = """import std/mem
+import std/str
+struct Ticket<T>: slot *mem.Uninit<T>
+Ticket.take(replacement *mem.Uninit<T>) T uses mem:
+ out=slot.take()
+ slot=replacement
+ out
+f(ticket *Ticket<{ty}>, replacement *mem.Uninit<{ty}>) {ty} uses mem: ticket.take(replacement)
+"""
+    for ty, sites in (("str.Buf", []), ("*byte", [
+        ("E130", (7, 2), (5, 6), (6, 2)), ("E130", (4, 1), (5, 6), (6, 2))
+    ])):
+        name = "owned" if ty == "str.Buf" else "borrowed"
+        yield "uninit_pointer_take_" + name, uninit_pointer_take_result.format(ty=ty), sites
+
     # Loading the pointer first makes the field address independent of a later slot rebind.
     yield "replace_prefix", header + """run(o,m *Pair):
  q=o; p=&q

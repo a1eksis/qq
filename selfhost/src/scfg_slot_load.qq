@@ -1,0 +1,51 @@
+// Ownership transfer through the SDK's raw slot loads.
+import ast.*; import tys.*; import scfg_sum_util.*
+import safety_flags; import safety_util; import std/str
+
+_uninit_payload(sm *Sema, fid, ty uint, name str) bool:
+ if !safety_flags.is_uninit_method(sm,fid,name): return false
+ f const *FnInfo=&sm.fns[fid]; si const *SInfo=&sm.structs[f.recv]
+ f.par_n==0 && sm.tids[si.orig_s]==ty
+
+_owned_uninit_load(sm *Sema, fid, arg, ty uint, name str) bool:
+ if sm.ctx.exprs[arg].kind!=EK_ADDROF || !_uninit_payload(sm,fid,ty,name): return false
+ field=sm.einfo[sm.ctx.exprs[arg].a]; field.rk==RK_SELF_FIELD && field.r1==sm.fns[fid].recv && field.r2==0
+
+_owned_exchange_load(sm *Sema, fid, arg, ty uint) bool:
+ f const *FnInfo=&sm.fns[fid]
+ if f.recv!=NO || f.par_n!=2 || sm.ctx.exprs[arg].kind!=EK_IDENT: return false
+ module=f.module; dst=sm.fparams[f.par_s].ty; incoming=sm.fparams[f.par_s+1].ty
+ if safety_util.std_short_name(sm.ctx,module)!="par": return false
+ if incoming!=ty || !sm.is_ptr(dst) || sm.is_const_ptr(dst) || sm.tys[dst].a!=ty: return false
+ a=sm.einfo[arg]; a.rk==RK_LOCAL && a.r1==0
+
+// These SDK loads move Send payloads out of their slots.
+owned(sm *Sema, fid, arg, ty uint) bool uses alloc:
+ if fid>=sm.fns.len || arg>=sm.einfo.len: return false
+ f const *FnInfo=&sm.fns[fid]
+ if f.ret!=ty || f.fallible || f.err_n!=0: return false
+ name=f.name
+ if name in "take","_take_live_owned":
+  method=if name=="take": "take" else: "_take_live_owned"
+  return _owned_uninit_load(sm,fid,arg,ty,method) && safety_util.is_send_ty0(sm,ty)
+ (name=="_exchange" || str.starts_with(name,"_exchange$")) && _owned_exchange_load(sm,fid,arg,ty) && safety_util.is_send_ty0(sm,ty)
+
+pkg call_summary_in(sm *Sema, sum const *ScfgSum, eid, caller uint) ScfgFnSum uses alloc:
+ result=call_summary(sm,sum,eid)
+ if result.ret_b!=2 || caller==NO || eid>=sm.einfo.len: return result
+ ex=sm.ctx.exprs[eid]
+ if ex.kind!=EK_CALL || ex.ival!=1: return result
+ ce=call_callee_expr(sm,eid)
+ if ce==NO || ce>=sm.einfo.len: return result
+ target=sm.einfo[ce]; ty=sm.einfo[eid].ty
+ if target.rk==RK_BUILTIN && target.r1==BI_LOAD && ty!=T_ERR && ty<sm.ty_flags.len && owned(sm,caller,sm.ctx.cargs[ex.d].val,ty): return ScfgFnSum{}
+ result
+
+// The summary scans the scalar fallback as well as the owning path of take_live.
+pkg take_live_result(sm *Sema, fid uint, result ScfgFnSum) ScfgFnSum uses alloc:
+ if ((result.ret_b | result.ret_a)&1)==0: return result
+ f const *FnInfo=&sm.fns[fid]
+ ty=f.ret
+ if f.name=="take_live" && ty!=T_ERR && !f.fallible && f.err_n==0 && _uninit_payload(sm,fid,ty,"take_live") && safety_util.is_send_ty0(sm,ty):
+  result.ret_b&=~1; result.ret_a&=~1; result.ret_self_fmask=0; result.ret_self_anchor=0
+ result

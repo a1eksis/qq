@@ -40,6 +40,7 @@ pub(super) use slots::*;
 
 #[path = "summary_open_world.rs"] mod open_world;
 use open_world::*;
+mod slot_load; pub(crate) use slot_load::call_summary;
 #[path = "summary_invocation.rs"] mod invocation;
 pub(super) use invocation::{InvokeArg, call_invoke_args, shared_lock_callback_returns_arg, shared_lock_scoped_call};
 #[cfg(test)]
@@ -239,16 +240,15 @@ pub(crate) fn call_intra_edges<'a>(c: &Checked, sum: &'a Summary, eid: u32) -> &
     &sum.intra_edges[start..end]
 }
 
-pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
+pub(super) fn call_summary_in(c: &Checked, sum: &Summary, eid: u32, caller: Option<&crate::check::FnSig>) -> FnSummary {
     let Some((fid, iface, method)) = call_target(c, eid) else {
         if eid == SC_NO { return FnSummary::default(); }
-        let Expr::Call { callee, .. } = c.program.arena.get_expr(crate::ast::ExprId(eid)).0 else { return FnSummary::default() };
+        let Expr::Call { callee, args, .. } = c.program.arena.get_expr(crate::ast::ExprId(eid)).0 else { return FnSummary::default() };
         return match resolved_call(c, eid) {
             Some(ExprRes::Builtin(Builtin::DropVal(Some(fid)))) => sum.fns.get(fid.0 as usize).copied().unwrap_or_default(),
             Some(ExprRes::Builtin(Builtin::Store | Builtin::MemZero | Builtin::MemCopy)) => FnSummary { mut_p: 2, ..FnSummary::default() },
-            // Loading a view-free value copies its contents, not the address of its slot.
-            Some(ExprRes::Builtin(Builtin::Load)) if c.expr_ty.get(&crate::ast::ExprId(eid)).is_some_and(|&ty|
-                ty != c.types.error && !crate::check::safety_util::is_escape_ty(&c.types, ty, &mut Vec::new())) => FnSummary::default(),
+            // A view-free copy and an owned SDK slot load produce independent values.
+            Some(ExprRes::Builtin(Builtin::Load)) if slot_load::independent(c, caller, eid, args) => FnSummary::default(),
             Some(ExprRes::Builtin(Builtin::Load | Builtin::Cast(_))) => FnSummary { ret_b: 2, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc | RuntimeFn::SysRandom | RuntimeFn::Sha256Block))) => FnSummary { mut_p: 2, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd | RuntimeFn::PreadFd | RuntimeFn::Stat))) => FnSummary { mut_p: 4, ..FnSummary::default() },
@@ -465,7 +465,7 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
                     let (mut ast, calls) = super::summary_ast::scan_ast(c, &mut sum, facts, sig, body);
                     ast.detach_buffer(c, sig);
                     has_calls[fid.0 as usize] |= calls;
-                    ast
+                    slot_load::take_live_result(c, sig, ast)
                 };
             // Dispatch passes a separately allocated environment. Only its pack site owns this check.
             if ast.glob_p & 1 != 0 && sig.recv.is_some_and(|s| c.types.structs[s.0 as usize].erased_signature.is_some()) {

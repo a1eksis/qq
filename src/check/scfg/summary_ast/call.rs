@@ -1,7 +1,7 @@
 //! Propagate call summaries through receiver and argument slots.
 use super::*;
 #[path = "storage.rs"] mod storage;
-use super::super::summary::{call_invoke_args, call_store_edges, call_summary, closes_value, direct_call_id, resolved_call, InvokeArg};
+use super::super::summary::{call_invoke_args, call_store_edges, call_summary_in, closes_value, direct_call_id, resolved_call, InvokeArg};
 use super::super::args::actual_args;
 
 impl Walk<'_> {
@@ -142,7 +142,7 @@ impl Walk<'_> {
             || implicit_receiver;
         let recv_global = match ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
         let mut recv_expr = match ce { Expr::Field { base, .. } => Some(*base), _ => None };
-        let cs = call_summary(self.c, self.sum, id.0);
+        let cs = call_summary_in(self.c, self.sum, id.0, Some(self.sig));
         let callee_m = if matches!(self.c.types.get(self.c.ty_of(callee)), Ty::Closure { .. }) { self.expr(callee) } else { EMPTY };
         // An invoked closure parameter contributes writes at its binding site.
         // Literal thunks supply their own writes through nested().

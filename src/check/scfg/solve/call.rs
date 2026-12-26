@@ -13,7 +13,7 @@ mod arena_tests;
 #[cfg(test)]
 mod reset_span_tests;
 use super::alias::{check_alias, expr_key};
-use super::super::summary::{call_intra_edges, direct_call_id, vec_op, VecOp};
+use super::super::summary::{call_intra_edges, call_summary_in, direct_call_id, vec_op, VecOp};
 use super::super::args::actual_args;
 
 #[allow(clippy::too_many_arguments)]
@@ -239,7 +239,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     let cell = callee.and_then(|fid| super::super::summary_ast::cell_write(c, &c.fns[fid as usize]));
     let shared = cell.is_some_and(|(_, elem)| !facts.escape(elem));
     let swap = cell.is_some_and(|(swap, _)| swap);
-    let mut cs = call_summary(c, sum, op.origin_expr);
+    let mut cs = call_summary_in(c, sum, op.origin_expr, cfg.function(c));
     capture::specialize(c, cfg, st, sum, op, &mut cs);
     if emit_it && st.trust == 0 && !(shared && swap) && check_alias(c, cfg, st, facts, sum, op, cs) {
         emit(out, diag(DIAG_ALIAS_MUT, cfg, if op.place != SC_NO { place_key(cfg, op.place) } else { 0 }, op.span, op.span, op.span));

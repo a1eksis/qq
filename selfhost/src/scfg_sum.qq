@@ -1,6 +1,6 @@
 /// Interprocedural safety summary fixpoint builder for the Safety CFG solver.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_sum_path.*; import scfg_sum_replace
-import safety_flags; import safety_util; import safety_arena; import drop_plan
+import safety_flags; import safety_util; import safety_arena; import drop_plan; import scfg_slot_load
 import scfg_return_globals; import scfg_sum_close.*; import scfg_drop_mut; import std/vec; import scfg_slots.*; import scfg_nested
 
 _returned(w *SumWalk, m SumMask) uses alloc:
@@ -132,7 +132,7 @@ _call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
   if (du&2)!=0: w.cur.mut_p0_fmask|=1<<63
   return SumMask{}
  w.has_calls=true
- cs=call_summary(sm, w.sum, eid)
+ cs=scfg_slot_load.call_summary_in(sm, w.sum, eid, w.fid)
  callee_m=if cei0.ty!=NO && cei0.ty<sm.tys.len && sm.tys[cei0.ty].kind==K_CLOSURE: _expr_masks(w, ex.a) else: SumMask{}
  // Closure parameters contribute writes at their binding sites. Literal thunks are handled below.
  if !indirect || sm.tys[cei0.ty].kind!=K_CLOSURE || ((invoked.b | invoked.a)==0 && invoked.lambdas.end==0): w.cur.glob_mut|=cs.glob_mut
@@ -475,8 +475,8 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
     w.cur.scalar_mut &= ~shared
    if f.erased_helper && f.recv!=NO: dispatch_summary(&w)
    sum.fns[fid].wide=w.cur.wide
-   if merge_fn_sum(&sum.fns[fid], w.cur) || w.changed: chg=true
-   w.close()
+   result=w.cur; changed=w.changed; w.close()
+   if merge_fn_sum(&sum.fns[fid], scfg_slot_load.take_live_result(sm,fid,result)) || changed: chg=true
   rebuild_store_index(&sum, nf)
   for k..if_idx.len:
    idx=if_idx[k]; fid=if_fid[k]

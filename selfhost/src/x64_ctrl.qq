@@ -2,6 +2,23 @@
 
 import ast.*; import x64_asm.*; import x64_gen.*
 
+// Focus rotation on small checked scans so the duplicated entry test stays short.
+pkg rotate_index_test(g *XGen, st Stmt) bool:
+ if !g.release || g.debug || g.is_raw || st.c != 1: return false
+ sm = g.sm; step = sm.ctx.stmts[sm.ctx.ids[st.b]]
+ if step.kind != SK_INCDEC || sm.einfo[step.a].rk != tys.RK_LOCAL || sm.einfo[step.a].ty != tys.T_U64: return false
+ cond = sm.ctx.exprs[st.a]
+ if cond.kind != EK_BINARY || !is_cmp(cond.a): return false
+ left = sm.ctx.exprs[cond.b].kind == EK_INDEX
+ idx = if left: cond.b else: cond.c; key = if left: cond.c else: cond.b
+ access = sm.ctx.exprs[idx]
+ if access.kind != EK_INDEX || access.flag || !bk_util.is_local(sm, access.b, sm.einfo[step.a].r1): return false
+ if sm.tys[sm.einfo[access.a].ty].kind != tys.K_SLICE: return false
+ ty = sm.einfo[idx].ty
+ if !sm.is_int(ty) || !x64_reg.can_simple(sm, key, ty): return false
+ slot = x64_opt.parse_idx(g, idx)
+ slot.ok && slot.chk && slot.ir != NO && slot.ir != RAX
+
 pkg emit_chained(g *XGen, ex Expr) uses alloc mem:
  v0 = g.sm.ctx.ids[ex.a]; pt = bk_util.cmp_ty(g.sm.einfo[v0].ty)
  x64_expr.emit_coerce(g, v0, pt, 0); ps = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ps)

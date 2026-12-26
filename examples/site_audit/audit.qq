@@ -331,8 +331,8 @@ encode_compressed_zone_response(id uint, domain str, cname_ttl, mx_ttl, txt_ttl 
  str.buf_from(w.as_str())
 
 _format_rdata(pkt str, r const *dns.Record) str.Buf!bad_dns uses alloc:
- if r.rtype == dns.TYPE_A: return dns.format_ipv4(r.rdata_bytes())?
- if r.rtype == dns.TYPE_AAAA: return dns.format_ipv6(r.rdata_bytes())?
+ if r.rclass == dns.CLASS_IN && r.rtype == dns.TYPE_A: return dns.format_ipv4(r.rdata_bytes())?
+ if r.rclass == dns.CLASS_IN && r.rtype == dns.TYPE_AAAA: return dns.format_ipv6(r.rdata_bytes())?
  if r.rtype == dns.TYPE_CNAME || r.rtype == dns.TYPE_NS || r.rtype == dns.TYPE_PTR:
   return dns.decode_domain_rdata(pkt, r.rdata_bytes(), r.rdata_off)?
  if r.rtype == dns.TYPE_MX:
@@ -344,7 +344,7 @@ _format_rdata(pkt str, r const *dns.Record) str.Buf!bad_dns uses alloc:
   return f"{srv.priority} {srv.weight} {srv.port} {srv.target_str()}"
  f"({r.rdata.len}B)"
 
-/// Decodes binary RFC 1035 DNS wire packets and checks rcode, answers, TTL bounds, and required types.
+/// Checks DNS response codes, answers, TTL bounds, and required Internet-class types.
 audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Vec<DnsRecordAudit>, findings *vec.Vec<AuditFinding>) (uint, uint) uses alloc:
  seen_types = collections.str_set()
  checked = 0; valid = 0; dom str = policy.domain
@@ -381,7 +381,7 @@ audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Ve
     tgt = f"{r.name_str()} ({tname})"
     d = f"TTL {r.ttl}s outside policy range {policy.min_ttl}..{policy.max_ttl}s"
     _push_finding(findings, Severity.warn, Category.dns, tgt, "ttl_out_of_bounds", d)
-   _ = seen_types.add(tname)
+   if r.rclass == dns.CLASS_IN: _ = seen_types.add(tname)
    out_records.push(DnsRecordAudit{name=str.buf_from(r.name_str()) value=val rtype=r.rtype ttl=r.ttl =ttl_ok})
  req_dns const []str.Buf = policy.required_dns[..]
  for i..req_dns.len:

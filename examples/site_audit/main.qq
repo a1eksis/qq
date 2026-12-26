@@ -8,6 +8,7 @@
 ///   qq run examples/site_audit/main.qq -- --format json
 ///   qq run examples/site_audit/main.qq -- --format html --out /tmp/audit.html
 
+import std/dns
 import std/fs
 import std/str
 import std/vec
@@ -203,3 +204,18 @@ test "disk loading for custom policy, sitemap, page, and report output file":
  fs.write_all(p_out, html_out)?
  read_back = fs.read_buf(p_out)?
  assert(read_back == html_out && str.contains(read_back, "PASS"))
+
+test "DNS address policy counts Internet answers only":
+ policy = audit.parse_policy("site:\n  domain: example.test\ndns:\n  required_types: [A]\n")?
+ query = dns.encode_query(1, dns.TYPE_A, "example.test")?
+ response = dns.decode(query)?
+ response.set_flags(0x8180)
+ // A private-use class can define its own address payload.
+ response.add_answer(dns.record("example.test", dns.TYPE_A, 0xff00, 300, "\xc0\x00\x02\x2a"))
+ wire = dns.encode_message(&response)?
+ packets str[1] = [wire]
+ records = vec.new<audit.DnsRecordAudit>()
+ findings = vec.new<audit.AuditFinding>()
+ checked, valid = audit.audit_dns_packets(&policy, packets[..], &records, &findings)
+ assert(checked == 1 && valid == 1 && records.len == 1 && records[0].value == "(4B)")
+ assert(findings.len == 1 && findings[0].code == "missing_dns_type")

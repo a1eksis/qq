@@ -33,6 +33,9 @@ MERGE = "merge(s[..i],s[j..])"
 CHAIN = "a<=b<=c<=d<=e<=f<=g && g<=h && a!=b"
 PRESSURE = "(((i<=s.len && i!=s.len) && (j<=s.len && j!=s.len)) && ((i<=k && j<=k) && (i<k && i==j)))"
 ACCEPT = (
+    "if j<=i<k: return\n front(&s[i],s[j..k])",
+    "if !(k>i>=j): back(s[j..k],&s[i])",
+    "if a<=j:\n  if !(a<=i<k): front(&s[i],s[j..k])",
     f"if i<j || j<i: {SWAP}",
     f"if i<j || i==j: {MERGE}",
     "if i<j || k<=i: front(&s[i],s[j..k])",
@@ -86,6 +89,11 @@ ACCEPT = (
     "for t in 0..s.len if t<j: swap(&s[t],&s[j])",
 )
 REJECT = (
+    "if j<i<k: return\n front(&s[i],s[j..k])",
+    "if !(j<=i<k):\n  i=j\n  back(s[j..k],&s[i])",
+    "if !(j<=i<set(&k,j)): front(&s[i],s[j..k])",
+    "if !(j<=i<k<s.len): front(&s[i],s[j..k])",
+    "if !(j<=i<k) && !(a<=i<b): front(&s[i],s[j..k])",
     "if i<=j || k<=i: front(&s[i],s[j..k])",
     "if i<j || i<=k: back(s[j..k],&s[i])",
     "if i<j || set(&i,j)==k: front(&s[i],s[j..k])",

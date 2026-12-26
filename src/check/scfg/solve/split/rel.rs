@@ -67,9 +67,14 @@ impl Guard<'_> {
             return self.assume(proof, inner, !truth, depth - 1, right);
         }
         if let Expr::ChainedCmp { vals, ops } = expr {
-            if !truth || ops.len() > 6 || vals.len() != ops.len() + 1 { return None; }
-            for (&op, pair) in ops.iter().zip(vals.windows(2)) {
-                self.compare(proof, op, pair[0], pair[1], true)?;
+            if ops.len() > 6 || vals.len() != ops.len() + 1 { return None; }
+            if !truth {
+                if ops.len() != 2 || proof.forked { return None; }
+                proof.forked = true;
+            }
+            for (i, &op) in ops.iter().enumerate() {
+                if !truth && i != usize::from(right) { continue; }
+                self.compare(proof, op, vals[i], vals[i + 1], truth)?;
             }
             return Some(());
         }

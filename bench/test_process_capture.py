@@ -69,6 +69,14 @@ def write_all(fd, data):
         data = data[os.write(fd, data):]
 if mode == "empty":
     sys.exit(7)
+if mode in ("signaled", "exit_143"):
+    write_all(1, b"stdout marker")
+    write_all(2, b"stderr marker")
+    if mode == "signaled":
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+        sys.exit(99)
+    sys.exit(143)
 if mode == "dual":
     out = bytes(range(256)) * 4096
     err = out[::-1]
@@ -189,6 +197,8 @@ def run_cases(prefix: list[str], work: Path, environment: dict, label: str,
     payload = bytes(range(256)) * 4096
     cases = [
         ("empty", 0, snapshot(b"", b"", 7)),
+        ("signaled", 64, snapshot(b"stdout marker", b"stderr marker", -signal.SIGTERM)),
+        ("exit_143", 64, snapshot(b"stdout marker", b"stderr marker", 143)),
         ("no_tempdir", 0, snapshot(b"", b"", 7)),
         ("zero_stdout", 0, "limit\n"),
         ("zero_stderr", 0, "limit\n"),

@@ -2,6 +2,8 @@
 
 use super::{Vm, addr_to_off};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,9 +185,16 @@ impl Vm<'_> {
         let Ok(st) = st else {
             return Some((-1i64) as u64);
         };
-        let Some(code) = st.code() else {
+        let code = st.code();
+        #[cfg(unix)]
+        let code = code.or_else(|| st.signal().map(|sig| -sig));
+        let Some(code) = code else {
             return Some((-1i64) as u64);
         };
+        #[cfg(windows)]
+        let code = u64::from(code as u32);
+        #[cfg(not(windows))]
+        let code = i64::from(code) as u64;
         let op = self.alloc_guest_bytes(&buf_o)?;
         let ep = self.alloc_guest_bytes(&buf_e)?;
         let words = [
@@ -193,7 +202,7 @@ impl Vm<'_> {
             buf_o.len() as u64,
             ep,
             buf_e.len() as u64,
-            i64::from(code) as u64,
+            code,
         ];
         for (i, w) in words.iter().enumerate() {
             self.mem[out_off + i * 8..out_off + i * 8 + 8].copy_from_slice(&w.to_le_bytes());

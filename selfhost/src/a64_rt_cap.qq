@@ -144,6 +144,13 @@ _free_av(a *Asm, imps *Vec<str>):
  a.mov_reg(0, 25); call_imp(a, imps, "_free")
 
 // AAPCS64: X0=ptrs, X1=lens, X2=argc, X3=max_b, X4=out_p -> X0=rc.
+// Decode a POSIX wait status. The caller branches to its error path for a stopped child.
+pkg emit_wait_code(a *Asm, code, sig uint) uint uses alloc:
+ a.and_imm(sig, code, 1, 0, 6); a.cmp_imm(sig, 127); not_terminal = a.reserve()
+ a.lsr_imm(code, code, 8); a.and_imm(code, code, 1, 0, 7)
+ a.neg(sig, sig); a.cmp_imm(sig, 0); a.csel(code, sig, code, CC_NE)
+ not_terminal
+
 pkg emit_capture(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint uses alloc mem:
  p = a.pos()
  a.stp_pre(29, 30, SP, -80)
@@ -269,15 +276,14 @@ pkg emit_capture(a *Asm, imps *Vec<str>, cstr_pos, trap_pos uint) uint uses allo
  a.patch_tbz_here(wt_ok, 0, 63); a.mov_reg(20, 0)
  a.ldr_uoff(21, 29, 8, _RC); err_clean = a.reserve()
  a.ldr_uoff(9, 29, 8, _PID); a.cmp(20, 9); wait_bad = a.reserve()
- a.ldr_uoff(22, 29, 4, _MAP); a.movz(9, 127, 0); a.tst_reg(22, 9); sig_bad = a.reserve()
- a.lsr_imm(22, 22, 8); a.movz(9, 255, 0); a.and_(22, 22, 9)
+ a.ldr_uoff(22, 29, 4, _MAP); not_terminal = emit_wait_code(a, 22, 9)
  a.ldr_uoff(10, 29, 8, _OUT)
  a.ldr_uoff(9, 29, 8, _BUF); a.str_uoff(9, 10, 8, 0)
  a.ldr_uoff(9, 29, 8, _LEN); a.str_uoff(9, 10, 8, 8)
  a.ldr_uoff(9, 29, 8, _BUF + 8); a.str_uoff(9, 10, 8, 16)
  a.ldr_uoff(9, 29, 8, _LEN + 8); a.str_uoff(9, 10, 8, 24)
  a.str_uoff(22, 10, 8, 32); a.movz(0, 0, 0); done = a.reserve()
- a.patch_cc_here(wait_bad, CC_NE); a.patch_cc_here(sig_bad, CC_NE); a.movn(21, 0, 0)
+ a.patch_cc_here(wait_bad, CC_NE); a.patch_cc_here(not_terminal, CC_EQ); a.movn(21, 0, 0)
  a.patch_cbnz_here(err_clean, 21)
  a.ldr_uoff(0, 29, 8, _BUF); f0 = a.reserve(); call_imp(a, imps, "_free"); a.patch_cbz_here(f0, 0)
  a.ldr_uoff(0, 29, 8, _BUF + 8); f1 = a.reserve(); call_imp(a, imps, "_free"); a.patch_cbz_here(f1, 0)

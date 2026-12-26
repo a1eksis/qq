@@ -49,8 +49,8 @@ main() int uses io alloc:
  if arg(1)=="exec":
   rc=os.exec(a)
   return if rc<0||rc==141: 15 else: rc
- out=os.capture(a) !exec { return 15 } !_ { return 41 }
- out.code
+ out=os.capture(a) !_ { return 41 }
+ if out.code==-13: 15 else: out.code
 '''
 
 

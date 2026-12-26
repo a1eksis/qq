@@ -140,11 +140,24 @@ def check_cases(wine: Path, tmp: Path, env: dict, mode: str) -> list[dict]:
     return results
 
 
+def check_high_status(prefix: list, tmp: Path, settings: dict, label: str) -> dict:
+    # cmd.exe returns the full DWORD. A qq entry point limits its exit status to one byte.
+    commands = "echo stdout marker&echo stderr marker 1>&2&exit /b -15"
+    captured = run([*prefix, "cmd.exe", "/d", "/c", commands], tmp, settings, expect=None)
+    actual = parse_capture(captured)
+    wanted = {"kind": "output", "code": 0xFFFFFFF1, "stdout_hex": b"stdout marker\r\n".hex(),
+              "stderr_hex": b"stderr marker \r\n".hex()}
+    exact = actual == wanted
+    print(f"{'PASS' if exact else 'FAIL'} {label} high exit status got={actual.get('code')}", flush=True)
+    return {"case": f"high-status-{label}", "expected": wanted, "actual": actual, "pass": exact}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     ap.add_argument("--std", type=Path, default=ROOT / "std")
     ap.add_argument("--wine", type=Path)
+    ap.add_argument("--qqc-win", type=Path, help="also check a Windows Stage 0 interpreter")
     ap.add_argument("--mode", choices=("baseline", "literal"), default="literal")
     ap.add_argument("--report", type=Path)
     args = ap.parse_args()
@@ -173,6 +186,11 @@ def main() -> None:
             warmup = run([wine, tmp / "argv_hex.exe", "warmup"], tmp, settings)
             assert warmup.stdout == child_output(winpath(tmp / "argv_hex.exe"), ["warmup"])
             results = check_cases(wine, tmp, settings, args.mode)
+            if args.mode == "literal":
+                results.append(check_high_status([wine, tmp / "capture_argv.exe"], tmp, settings, "direct"))
+                if args.qqc_win:
+                    interp = [wine, args.qqc_win.resolve(), "run", "-t", "interp", "capture_argv.qq", "--"]
+                    results.append(check_high_status(interp, tmp, dict(settings, QQ_STD=winpath(args.std)), "stage0"))
             payload = b"qq-inherited-stdin-probe\n"
             direct = run_stdin([wine, tmp / "stdin_echo.exe"], tmp, settings, payload)
             assert direct.returncode == 0 and direct.stdout == payload and direct.stderr == b"", (

@@ -216,10 +216,11 @@ static int64_t qq_capture_proc(uint64_t ptrs, uint64_t lens, uint64_t argc, uint
  int st = 0; pid_t wr;
  do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR);
  if (rc != 0) { free(buf[0]); free(buf[1]); return rc; }
- if (wr < 0 || !WIFEXITED(st)) { free(buf[0]); free(buf[1]); return -1; }
+ if (wr < 0 || (!WIFEXITED(st) && !WIFSIGNALED(st))) { free(buf[0]); free(buf[1]); return -1; }
+ int64_t code = WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
  res[0] = (uint64_t)(uintptr_t)buf[0]; res[1] = len[0];
  res[2] = (uint64_t)(uintptr_t)buf[1]; res[3] = len[1];
- res[4] = (uint64_t)(int64_t)WEXITSTATUS(st);
+ res[4] = (uint64_t)code;
  memcpy((void*)(uintptr_t)out_p, res, sizeof(res));
  return 0;
 }

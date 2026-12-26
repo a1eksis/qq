@@ -396,20 +396,26 @@ pkg transfer(st *XSt, meta XMeta, k, reg, wm, mb uint, imm int, mem_indexed bool
    range_set(st,reg,src_hi*imm)
    if src_floor && (st.range_valid&(1<<reg))!=0 { st.range_floor_valid|=1<<reg; st.range_lo[reg]=src_lo*imm }
  elif vk==7:
-  dst_known=vd<16 && (st.range_valid&(1<<vd))!=0
-  dst_hi=if dst_known: st.range_hi[vd] else: 0 as int
-  dst_floor=dst_known && (st.range_floor_valid&(1<<vd))!=0
-  dst_lo=if dst_floor: st.range_lo[vd] else: 0 as int
-  taken=*st; can_take=range_apply(&taken,imm as uint,true)
-  src_known=can_take && vs<16 && (taken.range_valid&(1<<vs))!=0
-  src_hi=if src_known: taken.range_hi[vs] else: 0 as int
-  src_floor=src_known && (taken.range_floor_valid&(1<<vs))!=0
-  src_lo=if src_floor: taken.range_lo[vs] else: 0 as int
+  // Refine each outcome with the flags from before the move. Only the
+  // selected operand's range survives when the two outcomes rejoin.
+  arm=*st
+  can_take=range_apply(&arm,imm as uint,true)
+  src_known=can_take && (arm.range_valid&(1<<vs))!=0
+  src_hi=if src_known: arm.range_hi[vs] else: 0 as int
+  src_floor=src_known && (arm.range_floor_valid&(1<<vs))!=0
+  src_lo=if src_floor: arm.range_lo[vs] else: 0 as int
+  arm=*st
+  can_skip=range_apply(&arm,imm as uint,false)
+  dst_known=can_skip && (arm.range_valid&(1<<vd))!=0
+  dst_hi=if dst_known: arm.range_hi[vd] else: 0 as int
+  dst_floor=dst_known && (arm.range_floor_valid&(1<<vd))!=0
+  dst_lo=if dst_floor: arm.range_lo[vd] else: 0 as int
   range_drop(st,1<<vd)
-  if dst_known && src_known: range_set(st,vd,if dst_hi>src_hi: dst_hi else: src_hi)
-  elif dst_known && !can_take: range_set(st,vd,dst_hi)
-  if dst_known && src_known && dst_floor && src_floor:
-   st.range_floor_valid|=1<<vd; st.range_lo[vd]=if dst_lo<src_lo: dst_lo else: src_lo
+  if (src_known || !can_take) && (dst_known || !can_skip) && (can_take || can_skip):
+   range_set(st,vd,if src_hi>dst_hi: src_hi else: dst_hi)
+   if (src_floor || !can_take) && (dst_floor || !can_skip):
+    st.range_floor_valid|=1<<vd
+    st.range_lo[vd]=if !can_skip || (can_take && src_lo<dst_lo): src_lo else: dst_lo
  elif vk==4:
   range_add(st,vd,imm)
  elif vk==5:

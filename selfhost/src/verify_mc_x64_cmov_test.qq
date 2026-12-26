@@ -1,0 +1,38 @@
+import verify_x64_decode: XMeta,XK_OTHER
+import verify_x64_state: XSt,range_exact,transfer
+
+_move(st *XSt,dst,src,cond uint):
+ meta=XMeta{val=(7|(dst <<3)|(src <<7)) as u16,keep_flags=true}
+ transfer(st,meta,XK_OTHER,0,1 <<dst,16,cond as int,false)
+
+test "x64 conditional move joins both outcomes of an unsigned clamp":
+ st=XSt{cmp_kind=2,cmp_left=0,cmp_right=7}
+ range_exact(&st,0,255)
+ _move(&st,7,0,2)
+ assert((st.range_valid & (1 <<7))!=0&&st.range_hi[7]==255)
+ assert((st.range_floor_valid & (1 <<7))==0)
+ assert(st.range_lo[0]==255&&st.range_hi[0]==255)
+ assert(st.cmp_kind==0)
+
+test "x64 conditional move needs an upper bound for each feasible outcome":
+ st=XSt{cmp_kind=2,cmp_left=0,cmp_right=7}
+ range_exact(&st,0,255)
+ _move(&st,7,0,3)
+ assert((st.range_valid & (1 <<7))==0)
+ st.cmp_kind=6
+ _move(&st,7,0,2)
+ assert((st.range_valid & (1 <<7))==0)
+
+test "x64 conditional move does not join an infeasible outcome":
+ st=XSt{cmp_kind=1,cmp_left=0,cmp_imm=1}
+ range_exact(&st,0,10)
+ range_exact(&st,7,9)
+ _move(&st,7,2,2)
+ assert((st.range_valid & (1 <<7))!=0&&st.range_hi[7]==9)
+ assert((st.range_floor_valid & (1 <<7))!=0&&st.range_lo[7]==9)
+ st=XSt{cmp_kind=1,cmp_left=0,cmp_imm=1}
+ range_exact(&st,0,10)
+ range_exact(&st,2,15)
+ _move(&st,7,2,3)
+ assert((st.range_valid & (1 <<7))!=0&&st.range_hi[7]==15)
+ assert((st.range_floor_valid & (1 <<7))!=0&&st.range_lo[7]==15)

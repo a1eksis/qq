@@ -182,6 +182,7 @@ impl Parser<'_> {
         let mut expr = self.parse_primary();
         let mut steps = 0;
         loop {
+            if self.cur().ws_before && self.at_dot_record() { break; }
             let next = if self.eat(&TokKind::Dot) || (self.eat(&TokKind::QDot) && { expr = self.expr(Expr::Try(expr), start); true }) {
                 let name = if let TokKind::Int(k) = self.cur().kind { self.bump(); format!("_{k}") } else { self.expect_member_ident("field or method name").0 };
                 self.expr(Expr::Field { base: expr, name }, start)
@@ -363,11 +364,8 @@ impl Parser<'_> {
             return self.arena.expr(node, start);
         }
         match &self.cur().kind {
-            TokKind::Dot => {
-                self.bump();
-                let (s, _) = self.expect_ident("enum variant");
-                self.expr(Expr::DotIdent(s), start)
-            }
+            TokKind::Dot if self.at_dot_record() => { self.bump(); self.parse_struct_lit(start, None) }
+            TokKind::Dot => { self.bump(); let (s, _) = self.expect_ident("enum variant"); self.expr(Expr::DotIdent(s), start) }
             TokKind::FStr(raw) => { let raw = raw.clone(); self.bump(); self.parse_fstr(&raw, start) }
             TokKind::LBrack => self.parse_array_lit(start),
             TokKind::LBrace => self.parse_struct_lit(start, None),

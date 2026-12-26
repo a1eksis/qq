@@ -165,6 +165,43 @@ main():
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "explicit_record_prefix", "cap", "run", "pass",
+        """struct P: n uint
+struct Pair<T>: a,b T
+enum Choice: Low, High
+make(n uint) P: .{=n}
+digits(a,b,c P) uint: 100*a.n+10*b.n+c.n
+read(v ?P) ?uint: v?.n
+miss() P!bad: fail bad
+pick(n uint,b bool,p P) uint: if b: p.n else: n
+main():
+ ps P[3]=[.{1} .{n=2} .{}]
+ pair=Pair<P>{make(3) .{4}}
+ assert(digits(.{5} .{6} .{7})==567)
+ assert(digits(ps[0] as P .{3},pair.b)==134)
+ assert(digits(P{2} .{4} ps[2])==240)
+ assert((read(.{8}) ?? 0)==8 && pair.a .n==3)
+ a=false; b=false
+ assert(pick(1 !a|b .{9})==9)
+ p=miss() catch { bad: .{10} }
+ q=miss() !bad: .{11}
+ side Choice=.Low
+ assert(side==.Low && p.n+q.n==21)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "explicit_record_prefix_spacing", "cap", "check", "err:E011",
+        """struct P: n uint
+get(p P) uint: p.n
+bad(p P,o ?P):
+ _=get(. {1})
+ _=get(p.{2})
+ _=get(o?.{3})
+ _=get(p . {4})
+""", min_count=4, must_contain=("expected enum variant", "expected field or method name"),
+        selfhost_strict=True,
+    ),
+    Case(
         "a64_branch_join", "spatial", "run", "pass",
         """struct Pair: x,y uint
 struct Box: tag uint, p Pair

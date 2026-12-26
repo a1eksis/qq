@@ -28,6 +28,19 @@ main() uint:
  })
  hi*10+lo
 """
+EXPLICIT_RECORD_PREFIX = b"""struct P: n uint
+struct Box<T>: v T
+id<T>(v T) T: v
+pick(f Fn(Box<uint>) Box<uint>, p P) uint: f(Box<uint>{p.n}).v
+pair(a,b P) uint: 10*a .n+b.n
+make(n uint) P: .{=n}
+main() uint uses alloc:
+ a P[2] = [P{1} .{2}]
+ s=f"{pair(.{7} .{8})}"
+ n=pick(id<
+  Box<uint>> .{3})
+ pair(make(n) .{4})+pair(a[1] .{5})+s.len
+"""
 BARE_CR = (
     b"main() uint:\r 1\n",
     b"main() uint: 1 // tail\rbad syntax\n",
@@ -136,14 +149,16 @@ def verify(qq, qqc, cwd):
 
     # Parentheses suppress newlines. Keep word assignments distinct from names
     # in calls, record literals and fresh bindings on the next physical line.
-    for mode in (None, "--canon", "--pretty", "--dense"):
-        source.write_bytes(CALLBACKS)
-        if mode:
-            formatted = run(qq, "fmt", mode, source.name)
-            source.write_bytes(formatted)
-            assert run(qq, "fmt", mode, source.name) == formatted
-        for exe in (qq, qqc):
-            run(exe, "run", "-t", "interp", source.name, status=92)
+    # Preserve the separator before a new .{...} argument and the tight prefix inside it.
+    for data, expected in ((CALLBACKS, 92), (EXPLICIT_RECORD_PREFIX, 61)):
+        for flags in (None, (), ("--canon",), ("--pretty",), ("--dense",)):
+            source.write_bytes(data)
+            if flags is not None:
+                formatted = run(qq, "fmt", *flags, source.name)
+                source.write_bytes(formatted)
+                assert run(qq, "fmt", *flags, source.name) == formatted
+            for exe in (qq, qqc):
+                run(exe, "run", "-t", "interp", source.name, status=expected)
 
     # Columns use original UTF-8 byte offsets, even after a CRLF and a multibyte scalar.
     source.write_bytes("// header\r\n// π\rmain() uint: 1\n".encode())

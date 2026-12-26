@@ -92,6 +92,7 @@ impl Parser<'_> {
     pub(super) fn cur(&self) -> &Token { self.peek(0) }
     pub(super) fn peek(&self, off: usize) -> &Token { self.tokens.get(self.pos.saturating_add(off)).unwrap_or(&EOF_TOKEN) }
     pub(super) fn at(&self, k: &TokKind) -> bool { if self.pending_eq() { *k == TokKind::Eq } else { &self.cur().kind == k } }
+    fn at_dot_record(&self) -> bool { self.at(&TokKind::Dot) && self.peek(1).kind == TokKind::LBrace && !self.peek(1).ws_before }
     pub(super) fn at_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_)) }
     pub(super) fn at_member_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_) | TokKind::Type) }
     pub(super) fn expect_member_ident(&mut self, what: &str) -> (String, Span) {
@@ -408,11 +409,10 @@ impl Parser<'_> {
             return TypeExpr::Tuple(elems);
         }
         let (first, _) = self.expect_ident("type name");
-        let (module, name) = if !self.pending_gt && !self.pending_eq() && self.eat(&TokKind::Dot) {
+        let (module, name) = if !self.pending_gt && (!self.cur().ws_before || !self.at_dot_record())
+            && self.eat(&TokKind::Dot) {
             (Some(first), self.expect_member_ident("qualified type name").0)
-        } else {
-            (None, first)
-        };
+        } else { (None, first) };
         if module.is_none() && name == "void" { return TypeExpr::Void; }
         let mut base = if !self.pending_gt && !self.pending_eq() && !is_scalar_type_name(&name)
             && self.at(&TokKind::Lt) && !self.cur().ws_before

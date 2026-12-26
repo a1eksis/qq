@@ -37,13 +37,13 @@ pub(super) struct Facts {
     flags: Vec<u8>,
     cleanup: solve::drop_mut::Cleanup,
     non_owning_receivers: Vec<bool>,
+    declared_close: Vec<bool>,
     receiver_closures: super::fx::FxSet<super::FnId>,
 }
 
 impl Facts {
     pub(super) fn new(c: &Checked) -> Self {
-        let types = &c.types;
-        let modules = &c.program.modules;
+        let (types, modules) = (&c.types, &c.program.modules);
         let templates: super::fx::FxSet<_> = modules.iter().enumerate().flat_map(|(mi, module)| {
             module.decls.iter().filter_map(move |decl| match decl {
                 crate::ast::Decl::Fn(f) if f.name == "close" && f.params.is_empty() => f.recv.as_deref().map(|recv| (mi, recv)),
@@ -107,7 +107,7 @@ impl Facts {
             ExprRes::Closure { thunk, captures } if captures.iter().any(|c| c.2) => Some(*thunk),
             _ => None,
         }).collect();
-        Self { flags, cleanup: solve::drop_mut::Cleanup::new(c), receiver_closures, non_owning_receivers, const_validation: false }
+        Self { flags, cleanup: solve::drop_mut::Cleanup::new(c), receiver_closures, non_owning_receivers, declared_close: closes, const_validation: false }
     }
 
     fn non_owning_receiver(&self, sid: crate::types::StructId) -> bool { self.non_owning_receivers[sid.0 as usize] }

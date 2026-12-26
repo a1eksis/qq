@@ -248,6 +248,28 @@ read(d *Data,b *str.Buf,flag bool) uses alloc:
     yield "cleared_branch", filled + " if flag:" + reset + read, "stored"
     saved = filled + " old=d.first.get(0)\n"
     yield "cleared_saved_view", saved + reset + " _=old.len\n", "write"
+    # Do not instantiate Vec<Entry>.close elsewhere in these cases.
+    slot = """import std/vec
+struct Entry: n uint
+read(v *vec.Vec<Entry>):
+"""
+    for name, access, mutation in (
+        ("pop", "v.ref(0)", "_=v.pop()"),
+        ("clear", "v.ref_mut(0)", "v.clear()"),
+        ("truncate", "&v[0]", "v.truncate(0)"),
+    ):
+        yield "removed_slot_" + name, slot + f" p={access}\n {mutation}\n _=p.n\n", "write"
+    yield "copied_slot", slot + " n=v.ref(0).n\n _=v.pop()\n _=n\n", "pass"
+    yield "generic_close", """struct Entry: n uint
+struct Bag: ptr *Entry, len uint
+Bag.item() const *Entry: ptr
+Bag.shrink(): len--
+Bag.close<T>(): _=len
+read(v *Bag):
+ p=v.item()
+ v.shrink()
+ _=p.n
+""", "write"
     yield "scalar", """import std/vec
 f() uses alloc:
  v=vec.new<uint>()

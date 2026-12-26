@@ -123,19 +123,22 @@ impl Walk<'_> {
     }
 
     pub(super) fn scalar_metadata_receiver(&self, id: ExprId) -> bool {
-        let mut ty = match self.c.program.arena.get_expr(id).0 {
-            Expr::Field { base, .. } => self.c.ty_of(*base),
+        let sid = match self.c.program.arena.get_expr(id).0 {
+            Expr::Field { base, .. } => {
+                let ty = self.c.ty_of(*base);
+                let ty = match *self.c.types.get(ty) { Ty::Ptr { inner, .. } => inner, _ => ty };
+                let Ty::Struct(sid) = *self.c.types.get(ty) else { return false };
+                sid
+            }
             _ => match self.c.expr_res.get(&id) {
-                Some(ExprRes::SelfField(sid, _)) => return !self.facts.non_owning_receiver(*sid)
-                    && self.c.types.structs[sid.0 as usize].fields.iter()
-                        .any(|f| matches!(self.c.types.get(f.ty), Ty::Ptr { .. })),
+                Some(ExprRes::SelfField(sid, _)) => *sid,
                 _ => return false,
             },
         };
-        if let Ty::Ptr { inner, .. } = *self.c.types.get(ty) { ty = inner; }
-        matches!(*self.c.types.get(ty), Ty::Struct(sid) if !self.facts.non_owning_receiver(sid)
+        // A metadata write can invalidate a view before generic cleanup is instantiated.
+        (!self.facts.non_owning_receiver(sid) || self.facts.declared_close[sid.0 as usize])
             && self.c.types.structs[sid.0 as usize].fields.iter()
-                .any(|f| matches!(self.c.types.get(f.ty), Ty::Ptr { .. })))
+                .any(|f| matches!(self.c.types.get(f.ty), Ty::Ptr { .. }))
     }
     pub(super) fn assign(&mut self, lhs: ExprId, rhs: ExprId) {
         let r = self.expr(rhs);

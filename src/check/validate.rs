@@ -25,7 +25,7 @@ impl Checker<'_> {
             if init.is_none() {
                 if self.check_nonnull_ty(ty) { self.emit_nonnull(span, "global", &name, ty); }
                 else if self.ty_has_no_empty(module, ty, &mut Vec::new()) {
-                    self.diags.error("E105", span, format!("uninitialized global '{name}' contains resource handle '{}'", self.types.display(ty)));
+                    self.diags.error("E105", span, format!("global '{name}' of type '{}' needs an initialized resource handle. Create the value in a function and pass it where needed", self.types.display(ty)));
                 }
             }
             if let Some(id) = init {

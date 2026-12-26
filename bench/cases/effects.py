@@ -674,6 +674,8 @@ f6() uses io:
         "a5_c4_global_uninit_err", "cap", "check", "err:E105",
         "import std/sync\nmut g sync.Mutex\nf(): _ = 0\n",
         selfhost_strict=True,
+        must_contain=("global 'g' of type 'Mutex' needs an initialized resource handle",
+                      "Create the value in a function and pass it where needed"),
     ),
     Case(
         "a5_pod_sha256_lit_err", "cap", "check", "err:E105",

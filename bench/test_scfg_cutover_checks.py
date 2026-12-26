@@ -72,7 +72,7 @@ def cases():
                    "err:E117", detail=("enum 'Choice' exceeds maximum size of 1 GiB",)),
         check_case("nonnull_global_optional", "mut G ?*uint"),
         check_case("nonnull_global_resource", "import std/sync\nmut G sync.Mutex", "err:E105",
-                   detail=("uninitialized global 'G' contains resource handle",)),
+                   detail=("global 'G' of type 'Mutex' needs an initialized resource handle",)),
         check_case("nonnull_uninit", "import std/mem\nf():\n p=mem.uninit<*uint>()\n _=&p"),
         check_case("nonnull_uninit_local", "import std/mem\nf():\n p mem.Uninit<*uint>\n _=p"),
         check_case("nonnull_uninit_literal", "import std/mem\nf():\n _=mem.Uninit<*uint>{}"),

@@ -130,12 +130,12 @@ fn scalar_base(c: &Checked, cfg: &Scfg, base: ExprId, dynamic: bool) -> Option<(
     (root != u64::MAX).then_some((root, limit))
 }
 
-fn indexed(c: &Checked, cfg: &Scfg, a: ExprId) -> Option<(u64, u64)> {
+fn indexed(c: &Checked, cfg: &Scfg, a: ExprId) -> Option<(u64, Bound)> {
     let Expr::AddrOf(inner) = *c.program.arena.get_expr(a).0 else { return None };
     let Expr::Index { base, idx, .. } = *c.program.arena.get_expr(inner).0 else { return None };
     let (root, limit) = scalar_base(c, cfg, base, true)?;
     let i = bound(c, cfg, Some(idx), 0, root, limit, true)?;
-    i.variable.then_some((root, i.val))
+    Some((root, i))
 }
 
 // Only reconsider an isolated pair of direct, non-escaping scalar borrows.
@@ -154,7 +154,7 @@ pub(super) fn guarded_pair(c: &Checked, cfg: &Scfg, st: &State, callee: ExprId, 
     if ![a, b].iter().all(|&e| matches!(c.program.arena.get_expr(e).0, Expr::Slice { .. })) { return None; }
     let (Some(x), Some(y)) = (extract(c, cfg, a, true), extract(c, cfg, b, true)) else { return None };
     (x.root == y.root && [(x.hi, y.lo), (y.hi, x.lo)].iter().any(|&(l, r)|
-        l.variable && r.variable && rel::prove(c, cfg, st, x.root, l.val, r.val, false))).then_some(x.root)
+        rel::prove(c, cfg, st, x.root, l, r, false))).then_some(x.root)
 }
 
 fn resolve(c: &Checked, cfg: &Scfg, st: &State, eid: ExprId, dynamic: bool) -> Option<Split> {

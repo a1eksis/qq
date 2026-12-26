@@ -1,21 +1,30 @@
 //! Replay dominating scalar guards in the verifier's relational domain.
 //! A failed proof leaves the original call conflict intact.
 use super::*;
-use crate::ast::BinOp;
+use crate::ast::{BinOp, UnOp};
 use crate::verify::{GuardOrder, Rel};
 
 #[derive(Default)]
 struct Proof {
-    keys: [u64; 8],
+    keys: [Bound; 8],
     len: usize,
     facts: GuardOrder,
 }
 
 impl Proof {
-    fn slot(&mut self, key: u64) -> Option<usize> {
+    fn slot(&mut self, key: Bound) -> Option<usize> {
         let n = self.len;
         if let Some(i) = self.keys[..n].iter().position(|&k| k == key) { return Some(i); }
         *self.keys.get_mut(n)? = key;
+        // Literal values and local keys have separate identities. Insert the
+        // known order between literals once, when a new slot is assigned.
+        if !key.variable {
+            for (i, other) in self.keys[..n].iter().enumerate() {
+                if other.variable { continue; }
+                let (lo, hi) = if other.val < key.val { (i, n) } else { (n, i) };
+                self.facts.assume(lo, Rel::LtU, hi);
+            }
+        }
         self.len += 1;
         Some(n)
     }
@@ -29,17 +38,22 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    fn operand(&self, e: ExprId) -> Option<u64> {
+    fn operand(&self, e: ExprId) -> Option<Bound> {
         if self.c.ty_of(e) != self.c.types.u64_ { return None; }
         let key = |id: ExprId| {
             if !matches!(self.c.expr_res.get(&id), Some(ExprRes::Local(_))) { return None; }
             let k = root_key(self.cfg, *self.cfg.expr_places.get(&id.0)?);
             matches!(root_kind(k), SC_ROOT_PARAM | SC_ROOT_LOCAL).then_some(k)
         };
+        let var = |val| Bound { val, variable: true };
         match *self.c.program.arena.get_expr(e).0 {
-            Expr::Ident(_) => key(e).filter(|&k| !self.st.is_addressed(k)),
+            Expr::Int(val) => Some(Bound { val, variable: false }),
+            Expr::Ident(_) => match self.c.expr_res.get(&e) {
+                Some(&ExprRes::Const(val)) => Some(Bound { val, variable: false }),
+                _ => key(e).filter(|&k| !self.st.is_addressed(k)).map(var),
+            },
             Expr::Field { base, .. } if matches!(self.c.expr_res.get(&e), Some(ExprRes::SliceLen)) =>
-                key(base).filter(|&k| k == self.root),
+                key(base).filter(|&k| k == self.root).map(var),
             _ => None,
         }
     }
@@ -48,6 +62,9 @@ impl Guard<'_> {
     fn assume(&self, proof: &mut Proof, id: ExprId, truth: bool, depth: u8) -> Option<()> {
         if depth == 0 { return None; }
         let expr = self.c.program.arena.get_expr(id).0;
+        if let Expr::Unary { op: UnOp::Not, inner } = *expr {
+            return self.assume(proof, inner, !truth, depth - 1);
+        }
         if let Expr::ChainedCmp { vals, ops } = expr {
             if !truth || ops.len() > 6 || vals.len() != ops.len() + 1 { return None; }
             for (&op, pair) in ops.iter().zip(vals.windows(2)) {
@@ -66,7 +83,12 @@ impl Guard<'_> {
     // Only a guard already accepted by assume can cross its own short-circuit
     // joins. The left edge names the exact expression and a private RHS block.
     fn start(&self, mut id: ExprId, mut block: u32, mut stop: usize, end: usize) -> Option<(u32, usize)> {
-        while let Expr::Binary { op: BinOp::LogAnd | BinOp::LogOr, lhs, .. } = *self.c.program.arena.get_expr(id).0 {
+        loop {
+            let lhs = match *self.c.program.arena.get_expr(id).0 {
+                Expr::Unary { op: UnOp::Not, inner } => { id = inner; continue; }
+                Expr::Binary { op: BinOp::LogAnd | BinOp::LogOr, lhs, .. } => lhs,
+                _ => break,
+            };
             if self.cfg.blocks.get(block as usize)?.incoming != SC_NO { return None; }
             let range = end.saturating_sub(256)..stop;
             let i = range.rev().find(|&i| {
@@ -102,8 +124,11 @@ impl Guard<'_> {
     }
 }
 
-pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: u64, b: u64, indices: bool) -> bool {
-    if st.current_op == 0 || a == u64::MAX || b == u64::MAX || st.is_addressed(a) || st.is_addressed(b) || (indices && a == b) { return false; }
+pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: Bound, b: Bound, indices: bool) -> bool {
+    // MAX can denote an unknown slice endpoint. Never order it as a literal.
+    if st.current_op == 0 || (!a.variable && !b.variable) || (indices && a == b)
+        || [a, b].iter().any(|k| k.val == u64::MAX || (k.variable && st.is_addressed(k.val))) { return false; }
+    let upper = if a == b { Bound { val: root, variable: true } } else { b };
     let end = st.current_op as usize - 1;
     let Some(call) = cfg.ops.get(end) else { return false };
     let mut block = call.block;
@@ -129,7 +154,7 @@ pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: u64, b: u
         if edge.target != edge.target2 {
             remaining -= 1;
             if edge.flags != SC_GUARD || guard.assume(&mut proof, ExprId(edge.aux), block == edge.target, 6).is_none() { break; }
-            let (Some(x), Some(y)) = (proof.slot(a), proof.slot(if a == b { root } else { b })) else { break };
+            let (Some(x), Some(y)) = (proof.slot(a), proof.slot(upper)) else { break };
             if proof.facts.contradiction() { break; }
             if proof.facts.proves(x, y, indices) { return true; }
             let Some(start) = guard.start(ExprId(edge.aux), edge.block, stop, end) else { break };

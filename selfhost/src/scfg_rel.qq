@@ -3,14 +3,20 @@ import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
 import verify_rel; import verify_smt.*
 
 struct Proof:
- keys uint[8]
+ keys ScfgBound[8]
  len uint
  facts verify_rel.GuardOrder
 
-Proof._slot(key uint) uint:
+Proof._slot(key ScfgBound) uint:
  n=len
- for i..n: if keys[i]==key: return i
+ for i..n: if keys[i].is_var==key.is_var && keys[i].val==key.val: return i
  if n==8: return NO
+ // Local keys and literal values never share an identity.
+ if !key.is_var:
+  for i..n:
+   if keys[i].is_var: continue
+   if keys[i].val<key.val: facts.assume(i,R_LTU,n)
+   else: facts.assume(n,R_LTU,i)
  keys[n]=key; len++; n
 
 struct Guard:
@@ -19,21 +25,24 @@ struct Guard:
  st const *ScfgState
  root uint
 
-Guard._operand(id uint) uint:
- if id>=sm.einfo.len || sm.einfo[id].ty!=T_U64: return NO
+Guard._operand(id uint) ?ScfgBound:
+ if id>=sm.einfo.len || sm.einfo[id].ty!=T_U64: return none
  e=sm.ctx.exprs[id]; ei=sm.einfo[id]
+ if e.kind==EK_INT: return ScfgBound{val=e.ival}
+ if e.kind==EK_IDENT && ei.rk==RK_CONST: return ScfgBound{val=ei.r1}
  if e.kind==EK_IDENT && ei.rk==RK_LOCAL:
   k=local_root_key(sm,cfg.fn_id,ei.r1)
-  return if !st.is_addressed(k): k else: NO
+  if !st.is_addressed(k): return ScfgBound{val=k is_var=true}
  if e.kind==EK_FIELD && ei.rk==RK_SLICE_LEN && e.a<sm.einfo.len:
   b=sm.einfo[e.a]
-  if b.rk==RK_LOCAL && local_root_key(sm,cfg.fn_id,b.r1)==root: return root
- NO
+  if b.rk==RK_LOCAL && local_root_key(sm,cfg.fn_id,b.r1)==root: return ScfgBound{val=root is_var=true}
+ none
 
 // Require every leaf to be pure, even on the right of a short circuit.
 Guard._assume(p *Proof, id uint, truth bool, depth uint) bool:
  if depth==0 || id>=sm.ctx.exprs.len: return false
  e=sm.ctx.exprs[id]
+ if e.kind==EK_UNARY && e.a==UO_NOT: return _assume(p,e.b,!truth,depth-1)
  if e.kind==EK_CHAINED:
   if !truth || e.d>6 || e.b!=e.d+1: return false
   for i..e.d:
@@ -50,6 +59,7 @@ Guard._start(expr,from,pos,end uint) (uint,uint):
  id=expr; block=from; stop=pos
  while id<sm.ctx.exprs.len:
   e=sm.ctx.exprs[id]
+  if e.kind==EK_UNARY && e.a==UO_NOT { id=e.b; continue }
   if e.kind!=EK_BINARY || !(e.a in BO_LAND,BO_LOR): return (block,stop)
   if block>=cfg.blocks.len || cfg.blocks[block].incoming!=NO: break
   found=false
@@ -65,8 +75,8 @@ Guard._start(expr,from,pos,end uint) (uint,uint):
 
 Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool:
  if !is_cmp(cmp): return false
- x=_operand(lhs); y=_operand(rhs)
- if x==NO || y==NO: return false
+ x=_operand(lhs) else return false
+ y=_operand(rhs) else return false
  a=p._slot(x); b=p._slot(y)
  if a==NO || b==NO: return false
  op=if truth: cmp else: verify_rel.inv_bo(cmp)
@@ -74,8 +84,13 @@ Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool:
  else: p.facts.assume(a,verify_rel.bo_rel(op,false),b)
  true
 
-pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indices bool) bool:
- if st.current_op==0 || st.current_op>cfg.ops.len || st.is_addressed(a) || st.is_addressed(b) || (indices && a==b): return false
+pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root uint, a, b ScfgBound, indices bool) bool:
+ // MAX can denote an unknown slice endpoint. Never order it as a literal.
+ if st.current_op==0 || st.current_op>cfg.ops.len || (!a.is_var && !b.is_var) || a.val==~0 || b.val==~0: return false
+ if (a.is_var && st.is_addressed(a.val)) || (b.is_var && st.is_addressed(b.val)): return false
+ same=a.is_var==b.is_var && a.val==b.val
+ if indices && same: return false
+ upper=if same: ScfgBound{val=root is_var=true} else: b
  end=st.current_op-1; stop=end; block=cfg.ops[end].block
  use p=Proof{}
  g=Guard{=sm cfg st root}
@@ -98,7 +113,7 @@ pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indic
   if edge.target!=edge.target2:
    remaining--
    if edge.flags!=SC_GUARD || !g._assume(&p,edge.aux,block==edge.target,6): break
-   x=p._slot(a); y=p._slot(if a==b: root else: b)
+   x=p._slot(a); y=p._slot(upper)
    if x==NO || y==NO || p.facts.contradiction(): break
    if p.facts.proves(x,y,indices): return true
    start=g._start(edge.aux,edge.block,stop,end)

@@ -247,9 +247,9 @@ _block<H,B>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u
   inv=size^0xffff; out.push_byte(inv as byte); out.push_byte((inv>>8) as byte)
   out.push(s[start..])
   return (bb,bn,collisions)
- // Batch emitted payload bytes to avoid one buffer call per output byte.
- wbuf byte[4096]; wp=0
- // At most 15+5+15+13 bits per match and seven pending bits fit in one uint.
+ // Reserve one word beyond the logical byte threshold for the flush.
+ wbuf byte[4104]; wp=0
+ // A token adds at most 48 bits to the 15 bits carried between flushes.
  for raw_t in tokens[..used_tokens]:
   t=raw_t as uint; ls=t&511
   bb|=lc[ls]<<bn; bn+=ll[ls] as uint
@@ -259,9 +259,10 @@ _block<H,B>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u
    ds=(t>>14)&31; bb|=dc[ds]<<bn; bn+=dl[ds] as uint
    bb|=(t>>19)<<bn
    if ds>=4: bn+=(ds>>1)-1
-  while bn>=8:
-   wbuf[wp]=bb as byte; wp++; bb>>=8; bn-=8
-   if wp==wbuf.len: { out.push(wbuf[..] as str); wp=0 }
+  if bn>=16:
+   bytes.write_u64_le(wbuf[..],wp,bb)
+   complete=bn>>3; wp+=complete; bb>>=complete*8; bn&=7
+   if wp>=4096: { out.push(wbuf[..wp] as str); wp=0 }
  if wp>0: out.push(wbuf[..wp] as str)
  _put(out,&bb,&bn,lc[256],ll[256] as uint)
  if bfinal!=0: _finish(out,bb,bn)

@@ -131,7 +131,7 @@ struct Runtime<T>:
  _slots vec.Vec<_Slot<T>>
  _poller reactor.Queue
  _ready,_timers vec.Vec<uint>
- _origin,_gen,_free,_active,_turn,_waiting uint
+ _origin,_gen,_free,_active,_turn uint
 /// Scheduling handle borrowed for one call to a task's `poll` method.
 struct Turn<T>: _rt *Runtime<T>, _id TaskId
 /// A task handle local to the runtime that scheduled it.
@@ -159,7 +159,7 @@ Runtime<T>._finish(id uint):
  state=_slots[id].step.state
  if state==READY: _remove(&_ready,&_slots,id)
  elif state==PENDING_TIMER: _remove(&_timers,&_slots,id)
- elif state==PENDING_IO { _poller.remove(id); _waiting-- }
+ elif state==PENDING_IO: _poller.remove(id)
  _slots[id].step=done()
  _slots[id].gen=0
  _slots[id].link=_free
@@ -195,27 +195,23 @@ Runtime<T>._poll_one(id,gen uint,owned ?T) uses alloc io net sync:
  if ns.state==READY: _enqueue(id)
  else:
   _slots[id].step=ns
-  if ns.state==PENDING_IO { _poller.set(id,ns.fd,ns.events); _waiting++ }
+  if ns.state==PENDING_IO: _poller.set(id,ns.fd,ns.events)
   else: _push(&_timers,&_slots,id)
 
 Runtime<T>._wake()!net uses alloc io net sync:
  timeout int=if _ready.len!=0:0 else:-1
- delay=0
  if _timers.len!=0&&timeout<0:
   due=_slots[_timers[0]].step.wake_ns
   now=clock_ns()
   if due<=now: timeout=0
   else:
-   delay=due-now; ms=((delay-1)/1_000_000)+1
+   ms=((due-now-1)/1_000_000)+1
    timeout=(if ms>0x7fff_ffff:0x7fff_ffff else:ms) as int
+ // Poll again on the next turn if the target capped this wait before the deadline.
  n=_poller.wait(timeout,true)?
  for i..n:
-  id=_poller.ready(i); _poller.remove(id); _waiting--
+  id=_poller.ready(i); _poller.remove(id)
   _enqueue(id)
- if delay!=0&&!_poller.interrupted()&&_waiting==0&&n==0&&_timers.len!=0:
-  due=_slots[_timers[0]].step.wake_ns
-  now=clock_ns()
-  if due>now: sleep_ns(due-now)
  if _timers.len!=0:
   now=clock_ns()
   while _timers.len!=0:
@@ -244,7 +240,7 @@ Runtime<T>.run()!net uses alloc io net sync:
 
 /// Drop all pending tasks and close the poller without polling again.
 Runtime<T>.close() uses alloc io:
- _active=0; _free=_UMAX; _waiting=0; _turn=0
+ _active=0; _free=_UMAX; _turn=0
  _ready.close(); _timers.close(); _slots.close(); _poller.close()
 
 test "closed wakeups and timer saturation":

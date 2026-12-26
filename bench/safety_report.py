@@ -504,7 +504,11 @@ copy() uint:
         local, index = run("check", "--json", exe=exe, code=1)["errors"]
         assert [(d["code"], d["line"], d["col"]) for d in (local, index)] == [
             ("E122", 3, 2), ("E122", 11, 2)], (local, index)
-        assert "copy the value or keep the reference inside the loop" in local["msg"], local
+        for row, name in ((local, "y"), (index, "i")):
+            assert row["msg"] == (
+                f"reference to loop-scoped variable '{name}' cannot escape loop "
+                "(copy the value or keep the reference inside the loop)"
+            ), row
         assert local["origin"] == {
             "file": "main.qq", "line": 4, "col": 3, "reason": "local 'y' declared here", "chain": []}, local
         assert "origin" not in index, index

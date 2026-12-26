@@ -181,7 +181,34 @@ _cleanup_site(cfg const *Scfg, op ScfgOp) ScfgSpan:
     if o.kind==SC_MOVE && place_key(cfg,o.dst)==key: return o.span
  op.span
 
-pkg view(cfg const *Scfg, d ScfgDep, sp, inv ScfgSpan, kind byte, out *Vec<ScfgDiag>) uses alloc:
+// The guard already checked the loan before introducing the payload binding.
+_failed_guard(cfg const *Scfg, k, at uint, kind byte, sp, origin, inv ScfgSpan, out const *Vec<ScfgDiag>) bool:
+ if key_root_kind(k)!=SC_ROOT_LOCAL: return false
+ found=false
+ for d in *out:
+  if d.kind==kind && d.invalidation==inv && d.origin==origin && d.primary.file==sp.file && d.primary.line==sp.line { found=true; break }
+ if !found: return false
+ j=at
+ while j>1:
+  j--
+  b=cfg.ops[j]
+  if place_key(cfg,b.dst)!=k: continue
+  branch=cfg.ops[j-1]
+  if b.kind!=SC_COPY || b.place!=NO || branch.kind!=SC_EXIT || branch.subkind!=SC_BRANCH || branch.flags!=SC_GUARD || branch.target!=b.block || branch.src!=b.src || branch.span!=b.span: return false
+  for d in *out:
+   pos=d.primary
+   if d.kind==kind && d.invalidation==inv && d.origin==origin && pos.file==b.span.file && pos.line==b.span.line && pos.col==b.span.col: return true
+  return false
+ false
+
+pkg direct_view_site(cfg const *Scfg, current_op, k uint, loan ScfgDep, kind byte, sp, origin, inv ScfgSpan, out const *Vec<ScfgDiag>) bool:
+ if !(kind in SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT) || key_root_kind(k)==SC_ROOT_TEMP || current_op==0 || current_op>cfg.ops.len: return false
+ if kind==SC_DIAG_VIEW_MUT && (loan.place!=k || key_root_kind(loan.target)!=SC_ROOT_LOCAL || !dep_physical(loan)): return false
+ at=current_op-1; o=cfg.ops[at]
+ // Direct reads of named values carry the same source and place.
+ o.kind==SC_COPY && o.subkind==0 && o.src!=NO && o.src==o.place && k==place_key(cfg,o.src) && o.span==sp && !_failed_guard(cfg,k,at,kind,sp,origin,inv,out)
+
+pkg view(cfg const *Scfg, d ScfgDep, sp, inv ScfgSpan, kind byte, out *Vec<ScfgDiag>, current_op uint=0, checked_place uint=NO) uses alloc:
  key=d.place; at=d.origin; mutation=inv
  if key_root_kind(d.target)==SC_ROOT_GLOBAL:
   key=key_root_only(d.target)
@@ -191,4 +218,4 @@ pkg view(cfg const *Scfg, d ScfgDep, sp, inv ScfgSpan, kind byte, out *Vec<ScfgD
     if o.kind==SC_ASSIGN && o.src==b.dst && key_root_kind(root_key(cfg,o.dst))==SC_ROOT_LOCAL { at=o.span; break }
    break
   if d.gen>=2 && d.gen-2<cfg.ops.len: mutation=_cleanup_site(cfg,cfg.ops[d.gen-2])
- emit_diag(out,kind,cfg.fn_id,key,sp,at,mutation)
+ emit_diag(out,kind,cfg.fn_id,key,sp,at,mutation,direct_view_site(cfg,current_op,checked_place,d,kind,sp,at,mutation,out))

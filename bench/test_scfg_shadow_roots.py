@@ -29,7 +29,10 @@ def check(binary, folder, files, expected, globals_expected, should_ok, *, trust
     assert (run.returncode, data["ok"], report["ok"], report["replay_ok"]) == (
         int(not ok), ok, ok, ok), (binary, files, data)
     assert report["fns_total"] == report["fns_solved"] == expected, (binary, files, report)
+    assert report["fns_lowered"] == report["fns_converged"] == expected, (binary, files, report)
     assert report["globals_total"] == report["globals_solved"] == globals_expected, (binary, files, report)
+    assert report["globals_lowered"] == report["globals_converged"] == globals_expected, (binary, files, report)
+    assert (report["ops"] > 0) == bool(expected or globals_expected), (binary, files, report)
     assert not report["findings_count"] and not data.get("errors"), (binary, files, data)
     return report
 

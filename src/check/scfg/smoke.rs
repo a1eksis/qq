@@ -215,8 +215,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
             report.ok = false;
         }
     }
-    // An initializer can be the only body in a module.
-    if (full && seen.into_iter().any(|group| !group))
+    // Initializers can provide all coverage when there are no function bodies.
+    if report.ops == 0
+        || (full && seen.into_iter().any(|group| !group))
         || (report.fns_lowered == 0
             && (report.fns_total != 0 || report.globals_solved == 0))
     {

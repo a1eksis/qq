@@ -145,15 +145,20 @@ def _content_types_xml(rel_files: list[str]) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def _repo_url(pkg: dict) -> str:
-    repo = pkg.get("repository")
-    if isinstance(repo, str):
-        return repo.strip()
-    if isinstance(repo, dict):
-        url = repo.get("url", "")
-        if isinstance(url, str):
-            return url.strip()
-    return ""
+def _manifest_url(value: object) -> str:
+    if isinstance(value, dict):
+        value = value.get("url")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _discovery_tags(pkg: dict) -> str:
+    tags = list(pkg.get("keywords") or ())
+    for language in (pkg.get("contributes") or {}).get("languages", ()):
+        for suffix in language.get("extensions") or ():
+            suffix = suffix.removeprefix(".")
+            if suffix:
+                tags.append(f"__ext_{suffix}")
+    return ",".join(dict.fromkeys(tags))
 
 
 def _vsixmanifest_xml(pkg: dict, rel_files: list[str]) -> bytes:
@@ -168,7 +173,10 @@ def _vsixmanifest_xml(pkg: dict, rel_files: list[str]) -> bytes:
     display_name = pkg.get("displayName") or name
     description = pkg.get("description") or ""
     categories = ",".join(str(c) for c in (pkg.get("categories") or []))
-    repo = _repo_url(pkg)
+    tags = _discovery_tags(pkg)
+    repo = _manifest_url(pkg.get("repository"))
+    support = _manifest_url(pkg.get("bugs"))
+    homepage = _manifest_url(pkg.get("homepage"))
     rel_set = set(rel_files)
 
     props = [
@@ -185,6 +193,11 @@ def _vsixmanifest_xml(pkg: dict, rel_files: list[str]) -> bytes:
             ("Microsoft.VisualStudio.Services.Links.GitHub", repo),
         ])
 
+    if support:
+        props.append(("Microsoft.VisualStudio.Services.Links.Support", support))
+    if homepage:
+        props.append(("Microsoft.VisualStudio.Services.Links.Learn", homepage))
+
     assets = [("Microsoft.VisualStudio.Code.Manifest", "extension/package.json")]
     if "README.md" in rel_set:
         assets.append(("Microsoft.VisualStudio.Services.Content.Details", "extension/README.md"))
@@ -199,6 +212,8 @@ def _vsixmanifest_xml(pkg: dict, rel_files: list[str]) -> bytes:
         f"    <DisplayName>{escape(display_name)}</DisplayName>",
         f'    <Description xml:space="preserve">{escape(description)}</Description>',
     ]
+    if tags:
+        lines.append(f"    <Tags>{escape(tags)}</Tags>")
     if categories:
         lines.append(f"    <Categories>{escape(categories)}</Categories>")
     lines.append("    <GalleryFlags>Public</GalleryFlags>")

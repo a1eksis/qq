@@ -95,6 +95,20 @@ f():
  _=*v
 """
     yield "projected", pair, (("E130", 15),)
+    drop = pair.replace("f():", "release(p *Pair): drop_val(p.x)\nf():").replace("(**q).x.close()", "release(*q)")
+    yield "projected_drop", drop, (("E123", 14), ("E130", 16))
+    yield "drop_rebound", """struct Owner: n uint
+Owner.close(): n=0
+release(p *Owner):
+ local=Owner{1}
+ q=p
+ q=&local
+ drop_val(q)
+f() uint:
+ a=Owner{2}
+ release(&a)
+ a.n
+""", ()
     close_field = pair.replace("f():", "Pair.close(): x.close()\nf():")
     yield "borrowed_owner", close_field.replace("(**q).x.close()", "p.close()"), (("E123", 14),)
     # A sibling field can still be read after the record's pointer loses its owner.

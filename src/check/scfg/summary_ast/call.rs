@@ -174,8 +174,12 @@ impl Walk<'_> {
             let m = if recv_param { recv } else {
                 arg.filter(|a| self.direct_param(a.expr)).map_or(EMPTY, |_| argument)
             };
-            if let Some(a) = arg { self.close_borrow(argument, a.expr); }
-            else if let Some(id) = recv_expr {
+            if let Some(a) = arg {
+                self.close_borrow(argument, a.expr);
+                if matches!(c.program.arena.get_expr(a.expr).0, Expr::Field { .. }) {
+                    self.close_path(a.expr, argument, EMPTY, 0, false);
+                }
+            } else if let Some(id) = recv_expr {
                 self.close_borrow(recv, id);
                 if recv.0 & 1 != 0 && cs.close_borrow != 0 { self.cur.close_borrow |= recv.2; }
             }

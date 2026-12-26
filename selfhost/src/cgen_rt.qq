@@ -286,22 +286,27 @@ emit_slice(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
   emit_expr(g, ex.a); pt = next_tmp(g)
   w(g, cty(g, bt)); wb(g, ' '); w_tm(g, pt); wb(g, '='); eb_flush(g, mbp); w(g, ";\n")
   bkind = 5
+ // Array projections and pointers can still refer to locals that a bound changes.
+ et = g.sm.elem_ty(ty); if et == ast.NO: et = T_U8
+ etc = cty(g, et)
+ if (bkind == 2 || bkind == 3) && ((ex.b != ast.NO && !is_pure_expr(g, ex.b)) || (ex.c != ast.NO && !is_pure_expr(g, ex.c))):
+  ptr = next_tmp(g)
+  w(g, etc); w(g, " *"); w_tm(g, ptr); w(g, "=("); w(g, etc); w(g, "*)(")
+  eb_flush(g, mbp); w(g, ");\n"); ew_tm(g, ptr)
  nbp = g.eb.len - mbp
  ms = g.eb.len; if ex.b != ast.NO: emit_coerce(g, ex.b, T_U64)
- ns = g.eb.len - ms
+ // Evaluating the upper bound may change a local used in the lower bound.
+ stm = cframe.temp_lhs(g, T_U64, false)
+ if ex.b != ast.NO: eb_flush(g, ms) else: w(g, "0ULL")
+ wb(g, ';')
  me = g.eb.len; if ex.c != ast.NO: emit_coerce(g, ex.c, T_U64)
- ne = g.eb.len - me
- stm = next_tmp(g); etm = next_tmp(g); rtm = next_tmp(g)
- w(g, "uint64_t "); w_tm(g, stm); wb(g, '=')
- if ex.b != ast.NO: eb_span_w(g, ms, ns) else: w(g, "0ULL")
- w(g, ";uint64_t "); w_tm(g, etm); wb(g, '=')
- if ex.c != ast.NO: eb_span_w(g, me, ne)
+ etm = cframe.temp_lhs(g, T_U64, false); rtm = next_tmp(g)
+ if ex.c != ast.NO: eb_flush(g, me)
  elif bkind == 1: w_tm(g, ln)
  elif bkind == 2: w(g, "0ULL")
  elif bkind == 3 { wu(g, alen); w(g, "ULL") }
  else { w_tm(g, pt); w(g, ".len") }
  w(g, ";\n")
- et = g.sm.elem_ty(ty); if et == ast.NO: et = T_U8
  ltm = ast.NO
  if !g.unchecked && !is_elid(g, eid) && (is_seq_kind(bty.kind) || vbe != ast.NO):
   ltm = next_tmp(g); if g.debug: cgen_trap.note(g, ex.line)
@@ -312,7 +317,7 @@ emit_slice(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
   elif bkind == 3 { wu(g, alen); w(g, "ULL") }
   else { w_tm(g, pt); w(g, ".len") }
   w(g, ");\n")
- etc = cty(g, et); w(g, cty(g, ty)); wb(g, ' '); w_tm(g, rtm); w(g, "={("); w(g, etc); w(g, "*)(")
+ w(g, cty(g, ty)); wb(g, ' '); w_tm(g, rtm); w(g, "={("); w(g, etc); w(g, "*)(")
  if g.sm.ty_size(et) == 0:
   if bkind == 1: w_tm(g, pt)
   elif bkind == 2 || bkind == 3: eb_span_w(g, mbp, nbp)

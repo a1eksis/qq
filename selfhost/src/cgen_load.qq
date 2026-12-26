@@ -1,9 +1,20 @@
-/// Fold complete byte lanes only where every individual load is allowed.
+/// Fold complete byte lanes from a single stable base.
 import cgen.*; import tys.*
 
+// For n bytes there are max(0, n - width + 1) valid starting positions.
+// Check the wrapped first index before forming a pointer, even when later indices wrap.
+_checked(g *CGen, m bk_util.ByteLoad) uses alloc mem:
+ g.need_idx = true
+ base = m.first.br1
+ ew_lv(g, base); ew(g, ".ptr[qq_idx(")
+ cval.emit_expr(g, g.sm.ctx.exprs[m.first.ieid].b)
+ ewb(g, ','); ew_lv(g, base); ew(g, ".len<"); ewu(g, m.width); ew(g, "?0:")
+ ew_lv(g, base); ew(g, ".len-"); ewu(g, m.width - 1); ew(g, ")]")
+
 pkg emit(g *CGen, eid, lhs, rhs, ty uint) bool uses alloc mem:
- m = bk_util.or_load(g.sm, lhs, rhs, ty, &g.elid, g.unchecked)
- if m.width == 0: return false
+ m = bk_util.or_load(g.sm, lhs, rhs, ty, &g.elid, g.unchecked, !g.debug && !g.trace)
+ if m.width == 0 || (m.checked && !(m.first.bkind in K_SLICE,K_STR,K_BYTES)): return false
+ start = g.eb.len
  wide = m.width == 8
  crc = wide && !m.big && eid == g.crc_operand
  if crc { g.load_crc = true; g.load32 = true }
@@ -15,10 +26,14 @@ pkg emit(g *CGen, eid, lhs, rhs, ty uint) bool uses alloc mem:
   g.usage.builtins[if wide: BI_BSWAP64 else: BI_BSWAP32] = true
   ew(g, if wide: "qq_bswap64(" else: "qq_bswap32(")
  ew(g, if crc: "qq_crc_le64(&(" elif wide: "qq_le64(&(" else: "qq_le32(&(")
- cval.emit_lval(g, m.first.ieid)
+ if m.checked: _checked(g, m) else: cval.emit_lval(g, m.first.ieid)
  ew(g, "))")
  if m.big: ewb(g, ')')
  if widen: ewb(g, ')')
+ if m.checked:
+  // Preserve the read and the trap before any later operand can change an index or the bytes.
+  id = cframe.temp_lhs(g, ty, false)
+  eb_flush(g, start); w(g, ";\n"); ew_tm(g, id)
  true
 
 pkg helpers(g *CGen) uses alloc mem:

@@ -107,6 +107,13 @@ main()!done:
  assert((source(&t)?)[(edge(&t,2,0)?)..]=="cd" && t==12)
  t=0
  assert((source(&t)?)[..edge(&t,3,0)?]=="abc" && t==13)
+ t=1
+ assert("abcd"[t..edge(&t,3,0)?]=="bc" && t==13)
+ rows byte[3][3]
+ rows[0][0]='a'
+ rows[2][0]='b'
+ t=0
+ assert(rows[t][..edge(&t,2,0)?][0]=='a' && t==2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(

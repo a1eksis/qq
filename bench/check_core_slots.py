@@ -52,6 +52,36 @@ main() uses mem panic alloc state:
  slot.retire(&p,start,n)
  assert(trace==expected)
 """
+# The prefix length and every payload word are independent symbolic inputs.
+# The largest overlapping copy is two eight-byte slots.
+OWNER_ROTATE = """import _core_unsafe as slot
+extern nondet_uint() uint uses mem
+mut closes=0
+mut trace=0
+struct Owner: id,payload u32
+Owner.close() uses state panic:
+ assert(id>0&&id<=3)
+ closes++
+ trace=trace*4+(id as uint)
+main() uses mem panic alloc state:
+ n=nondet_uint()%4
+ p=slot.storage<Owner>(3)
+ payload u32[3]
+ for i..3:
+  payload[i]=nondet_uint() as u32
+  store(p+i*Owner.size,Owner{(i+1) as u32,payload[i]})
+ slot.rotate_right(p[..n])
+ assert(closes==0)
+ expected=0
+ for i..3:
+  src=if i>=n: i elif i==0: n-1 else: i-1
+  q=p+i*Owner.size
+  assert(q.id as uint==src+1)
+  assert(q.payload==payload[src])
+  expected=expected*4+src+1
+ slot.retire(&p,0,3)
+ assert(closes==3&&trace==expected)
+"""
 ARENA = """import std/mem
 extern nondet_uint() uint uses mem
 main() uses mem panic alloc:
@@ -116,9 +146,11 @@ def check(folder, qq, name, source):
     # Only Arena copies a 24-byte descriptor. Keep smaller slot loops bounded
     # independently and require the unwinding assertion for every loop.
     unwind = "26" if name == "arena" else "18"
+    # SAT handles the symbolic owner length and heap copies within the proof limit.
+    solver = () if name == "owner_rotate" else ("--z3",)
     data = json.loads(run("cbmc", "model.c", "--unwind", unwind, "--unwinding-assertions",
                           "--memory-leak-check", "--bounds-check", "--pointer-check", "--pointer-overflow-check",
-                          "--div-by-zero-check", "--signed-overflow-check", "--z3", "--json-ui"))
+                          "--div-by-zero-check", "--signed-overflow-check", *solver, "--json-ui"))
     results = [p for row in data for p in row.get("result", [])]
     if ([row["cProverStatus"] for row in data if "cProverStatus" in row] != ["success"]
             or not any(p["description"] == "unexpected trap" for p in results)
@@ -141,6 +173,7 @@ def main():
             for name, body in CASES.items():
                 check(folder, compiler, name, SOURCE + body)
             check(folder, compiler, "retire", RETIRE)
+            check(folder, compiler, "owner_rotate", OWNER_ROTATE)
             check(folder, compiler, "arena", ARENA)
 
 

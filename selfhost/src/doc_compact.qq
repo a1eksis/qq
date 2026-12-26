@@ -1,11 +1,11 @@
-/// Short public API cards for `qq api` and `qq doc --compact`.
+/// Concise public API listings for `qq api` and `qq doc --compact`.
 import ast.*;import cli_aux.*;import doc.*;import pool.*;import source_path.*;import tys.*
 
-const USAGE="usage: qq doc --compact <mod...>"
-const CARD_BYTES=340
-const BODY_BYTES=300
+const USAGE="usage: qq doc --compact [--all] <mod...>"
+const API_USAGE="usage: qq api [--all] <mod...>"
+const BODY_BYTES=4500
 
-_card(sm *Sema,mi uint,out *Buf) uses alloc mem:
+_card(sm *Sema,mi uint,show_all bool,out *Buf) uses alloc mem:
  ctx=sm.ctx;m=ctx.mods[mi]
  use card=Buf{}
  card.push(if m.is_std: "std/" else: "")
@@ -17,33 +17,36 @@ _card(sm *Sema,mi uint,out *Buf) uses alloc mem:
    take=false
    if dl.kind==DK_FN:
     fd=ctx.fndecls[dl.a]
-    take=doc.pub_fn(ctx,m,fd)&&((phase==0&&fd.recv.len==0)||(phase==2&&fd.recv.len>0))
-   elif phase==1:
-    take=(dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE)&&doc.pub_decl(dl)
-    take=take||((dl.kind in DK_CONST,DK_GLOBAL,DK_ERRALIAS)&&doc.pub_decl(dl))
+    take=doc.pub_fn(ctx,m,fd)&&((phase==1&&fd.recv.len==0)||(phase==2&&fd.recv.len>0))
+   elif phase==0:
+    take=(dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE,DK_CONST,DK_GLOBAL,DK_ERRALIAS)&&doc.pub_decl(dl)
    if !take: continue
    use line=Buf{}
    if (dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE)&&doc.pub_decl(dl):
     line.push(if dl.kind==DK_STRUCT: "struct " elif dl.kind==DK_ENUM: "enum " else: "iface ")
     line.push(dl.name)
+    if dl.kind!=DK_IFACE: sigs.push_targs(ctx,dl.a,dl.b,&line)
    elif dl.kind in DK_CONST,DK_GLOBAL,DK_ERRALIAS:
     if !doc.fmt_ast_decl_to(ctx,dl,true,&line): continue
    elif dl.kind==DK_FN:
     if !doc.fmt_fn_decl(sm,mi,dl,&line,true): continue
-   if card.len+line.len+3<=BODY_BYTES:
+   if show_all||card.len+line.len+3<=BODY_BYTES:
     card.push("  ");card.push(line.as_str());card.push_byte('\n')
    else: omitted++
  if omitted>0:
-  use tail=Buf{};tail.push_byte('+');tail.push_u64(omitted);tail.push(" more. Use qq std ");tail.push(m.name)
-  if card.len+tail.len+1<=CARD_BYTES:
-   card.push(tail.as_str())
-   card.push_byte('\n')
+  use tail=Buf{}
+  tail.push_byte('+');tail.push_u64(omitted);tail.push(" more. Use qq api --all ")
+  if m.is_std: tail.push("std/")
+  tail.push(m.name)
+  if m.is_std { tail.push(" or qq std "); tail.push(m.name) }
+  card.push(tail.as_str())
+  card.push_byte('\n')
  if out.len>0: out.push_byte('\n')
  out.push(card.as_str())
 
 _run(st,n uint,api bool) int uses io alloc mem:
  sub=if api: "api" else: "doc"
- usage=if api: "usage: qq api <mod...>" else: USAGE
+ usage=if api: API_USAGE else: USAGE
  start=st
  if api:
   if st>=n:
@@ -54,13 +57,15 @@ _run(st,n uint,api bool) int uses io alloc mem:
    io.eprintln(usage)
    return 2
   start=st+1
+ show_all=false
  use fsp=pool_new();use files=vec.new<str>()
  for i in start..n:
   a=os.argv(i)
-  if str.starts_with(a,"-"): return err_flag(sub,a)
-  files.push(a)
+  if a=="--all": show_all=true
+  elif str.starts_with(a,"-"): return err_flag(sub,a)
+  else: files.push(a)
  if files.len==0:
-  io.eprintln(USAGE)
+  io.eprintln(usage)
   return 2
  if !resolve_cli_files(&fsp,&files): return 2
  ctx=ctx_new();defer close_ctx_srcs(&ctx)
@@ -72,7 +77,7 @@ _run(st,n uint,api bool) int uses io alloc mem:
  out=Buf{}
  for mi..ctx.mods.len:
   m=ctx.mods[mi]
-  if m.file<ctx.files.len&&roots.has(ctx.files[m.file].path): _card(&sm,mi,&out)
+  if m.file<ctx.files.len&&roots.has(ctx.files[m.file].path): _card(&sm,mi,show_all,&out)
  io.print(out.as_str())
  0
 

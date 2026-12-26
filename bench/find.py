@@ -224,7 +224,7 @@ pkg Box.hidden() uint: HIDDEN
             listing = str(show(*flags, "a.qq"))
             assert "Box.pack" in listing and "hidden" not in listing.lower(), listing
     assert "hidden" not in "\n".join(doc).lower()
-    for args in ((), ("  ",), ("--all",)):
+    for args in ((), ("  ",), ("--all",), ("--unknown",)):
         assert run("find", *args, "--json", status=2, exe=forward)["errors"][0]["code"] == "E001"
 
     # --pub hides private fields and receivers without changing public offsets.
@@ -242,10 +242,10 @@ pkg Box.hidden() uint: HIDDEN
 
     std = ROOT / "std"
     real = run("find", "Buf.push", "--json", std=std)
-    assert 1 <= len(real) <= 5 and real[0]["name"] == "Buf.push"
-    assert [f"std/str.qq:{r['line']} {r['sig']}" for r in real] == run("find", "Buf.push", std=std).splitlines()
+    assert 1 <= len(real) <= 20 and real[0]["name"] == "Buf.push"
+    assert [f"std/{r['mod']}.qq:{r['line']} {r['sig']}" for r in real] == run("find", "Buf.push", std=std).splitlines()
     sigs = run("std", "str", std=std).splitlines()
-    assert all(any(line.startswith(f"{r['sig']}:{r['line']}") for line in sigs) for r in real), sigs
+    assert all(any(line.startswith(f"{r['sig']}:{r['line']}") for line in sigs) for r in real if r["mod"] == "str"), sigs
     assert sigs[1].startswith("/// String inspection"), sigs[:3]
     assert any("parse_i64(s str) int!badint:" in line and "/// Parses a signed decimal" in line for line in sigs), sigs
     assert any("struct Buf {len, cap}:" in line and "ptr" not in line for line in sigs), sigs
@@ -348,7 +348,9 @@ pkg Box.hidden() uint: HIDDEN
         # Make the same-size edit run with parallel SDK verification on multicore hosts.
         for i in range(30):
             (wd / f"aux{i}.qq").write_text("/// [cold]\nvalue() uint: 1\n")
-        assert len(same(query, "find [CoLd")["out"]) == 5
+        assert len(same(query, "find [CoLd")["out"]) == 20
+        cold = run("find", "[CoLd").splitlines()
+        assert len(cold) == 21 and cold[-1] == "... (+10 more of 30, use --all or narrow query)" and len(run("find", "--all", "[CoLd").splitlines()) == len(run("find", "--all", "[CoLd", "--json")) == 30, cold[-2:]
         assert same(query, "find {cold")["out"] == []
         path = wd / "a.qq"
         saved = path.stat()

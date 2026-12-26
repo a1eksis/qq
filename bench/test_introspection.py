@@ -47,7 +47,7 @@ const _offset = 3; const OFFSET = _offset + 2
 test "test_only": assert(OFFSET==5)
 """)
     public = {
-        "Pair": "struct Pair<T> {first, second T}\nDocumentation: A public pair.",
+        "Pair": "struct Pair<T> {first, second T}\nDocumentation: A public pair.\nMethods:\n  Pair<T>.get() T\n  Pair<T>.read() T",
         "Pair.get": "Pair<T>.get() T",
         "Pair.read": "Pair<T>.read() T",
         "read": "read() uint",
@@ -62,7 +62,11 @@ test "test_only": assert(OFFSET==5)
         result = run(qq, sdk, "doc", "std/doc_case." + name)
         assert result.returncode == 0 and result.stdout.strip() == "Signature: " + expected, result
     documented = run(qq, sdk, "doc", "std/doc_case.Pair")
-    assert documented.stdout == "Signature: struct Pair<T> {first, second T}\nDocumentation: A public pair.\n\n", documented
+    assert documented.stdout == (
+        "Signature: struct Pair<T> {first, second T}\n"
+        "Documentation: A public pair.\n"
+        "Methods:\n  Pair<T>.get() T\n  Pair<T>.read() T\n\n"
+    ), documented
     method = run(qq, sdk, "doc", "std/doc_case.Pair.get")
     assert method.stdout == "Signature: Pair<T>.get() T\n\n", method
     for name in ("Internal", "_Hidden", "_Hidden.read", "_offset", "get", "test_only",
@@ -119,19 +123,50 @@ def check(qq: Path, std: Path) -> None:
     assert "Signature: Tag.attr(" in method.stdout
     assert "Documentation: " in method.stdout
 
+    dt_doc = run(qq, std, "doc", "std/time.DateTime")
+    assert dt_doc.returncode == 0, (dt_doc.stdout, dt_doc.stderr)
+    assert "Signature: struct DateTime {" in dt_doc.stdout
+    assert "Methods:\n" in dt_doc.stdout
+    assert "  DateTime.to_unix_ns_i64() int!badtime\n" in dt_doc.stdout
+    assert "  DateTime.fmt_rfc3339(b *str.Buf) uses alloc\n" in dt_doc.stdout
+
     compact = run(qq, std, "doc", "--compact", "std/fs", "std/http")
     assert compact.returncode == 0, (compact.stdout, compact.stderr)
     cards = [card for card in compact.stdout.strip().split("\n\n") if card]
     assert len(cards) == 2, compact.stdout
-    assert "open(path str)" in cards[0] and "std/fs" in cards[0], cards[0]
-    assert all(len(card.encode()) <= 340 for card in cards), [len(c.encode()) for c in cards]
+    assert "open(path str)" in cards[0] and "std/fs" in cards[0] and "struct File" in cards[0], cards[0]
+    assert "struct Req" in cards[1] and "Use qq api --all std/http" in cards[1], cards[1]
+    assert all(len(card.encode()) <= 4600 for card in cards), [len(c.encode()) for c in cards]
+
+    api_time = run(qq, std, "api", "std/time")
+    assert api_time.returncode == 0, (api_time.stdout, api_time.stderr)
+    for want in ("struct DateTime", "parse_rfc3339(", "DateTime.to_unix_ns_i64(", "DateTime.fmt_rfc3339("):
+        assert want in api_time.stdout, (want, api_time.stdout)
+    assert "more. Use qq api --all" not in api_time.stdout, api_time.stdout
+
+    api_http_all = run(qq, std, "api", "--all", "std/http")
+    assert api_http_all.returncode == 0 and "more. Use qq api --all" not in api_http_all.stdout, api_http_all.stdout
+    assert "Conn.write_resp(" in api_http_all.stdout and "Req.body()" in api_http_all.stdout
 
     api = run(qq, std, "api", "std/fs", "std/http")
     assert api.returncode == 0 and api.stdout == compact.stdout, (api.stdout, api.stderr)
     api_empty = run(qq, std, "api")
-    assert api_empty.returncode == 2 and not api_empty.stdout and "usage: qq api <mod...>" in api_empty.stderr, api_empty
+    assert api_empty.returncode == 2 and not api_empty.stdout and "usage: qq api [--all] <mod...>" in api_empty.stderr, api_empty
     api_help = run(qq, std, "help", "api")
-    assert api_help.returncode == 0 and "qq api <mod...>" in api_help.stdout, api_help
+    assert api_help.returncode == 0 and "qq api [--all] <mod...>" in api_help.stdout, api_help
+
+    checked = run(qq, std, "find", "checked_")
+    assert checked.returncode == 0 and "... (+" not in checked.stdout, checked
+    for fn in ("checked_add_u64", "checked_sub_i64", "checked_neg_i64", "checked_div_i64", "checked_mod_i64", "checked_mul_i64"):
+        assert fn in checked.stdout, (fn, checked.stdout)
+    broad = run(qq, std, "find", "parse")
+    broad_lines = broad.stdout.splitlines()
+    assert broad.returncode == 0 and len(broad_lines) == 21 and broad_lines[-1].startswith("... (+") and "use --all or narrow query)" in broad_lines[-1], broad_lines
+    broad_all = run(qq, std, "find", "--all", "parse")
+    broad_all_lines = broad_all.stdout.splitlines()
+    assert broad_all.returncode == 0 and len(broad_all_lines) > 20 and not any(l.startswith("... (+") for l in broad_all_lines), broad_all_lines[-3:]
+    broad_json = run(qq, std, "find", "--all", "parse", "--json")
+    assert broad_json.returncode == 0 and len(json.loads(broad_json.stdout)) == len(broad_all_lines), broad_json
 
     guide = run(qq, std, "guide", "std", "fz")
     assert guide.returncode == 2 and "std/fs" in guide.stderr, (guide.stdout, guide.stderr)

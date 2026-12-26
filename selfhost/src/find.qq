@@ -1,7 +1,7 @@
 /// Standard library listings and lexical search with optional session reuse.
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 
-const LIMIT=5
+const LIMIT=20
 struct Hit: score,line uint, mod,name,sig,errs str
 
 // Keep one qualified spelling. Its middle slice includes any method receiver.
@@ -206,19 +206,21 @@ _score(terms const *Vec<str>,mod,leaf,name,full,sig,docs str) uint:
  if weak: score else: score+12*terms.len
 
 // Strict insertion keeps equal scores in module and source order.
-_offer(r Row,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool) uses alloc:
+_offer(r Row,terms const *Vec<str>,hits *Vec<Hit>,total *uint,limit uint,sp *Pool) uses alloc:
  mod=r.full[..r.mod_n]
  name=r.full[r.mod_n+1..]
  leaf=name[name.len-r.leaf_n..]
  score=_score(terms,mod,leaf,name,r.full,r.sig,r.docs)
- if score==0 || (hits.len==LIMIT && hits[LIMIT-1].score>=score): return
- if hits.len<LIMIT: hits.push(Hit{})
+ if score==0: return
+ *total=*total+1
+ if limit!=NO && hits.len==limit && hits[limit-1].score>=score: return
+ if limit==NO || hits.len<limit: hits.push(Hit{})
  j=hits.len-1
  while j>0&&hits[j-1].score<score { hits[j]=hits[j-1]; j-- }
  hits[j]=Hit{score r.line sp.dup(mod) sp.dup(name) sp.dup(r.sig) sp.dup(r.errs)}
 
-Index.search_to(terms const *Vec<str>,sp *Pool,as_json bool,out *Buf) bool uses alloc:
- hits=vec.new<Hit>()
+Index.search_to(terms const *Vec<str>,sp *Pool,as_json bool,out *Buf,show_all bool=false) bool uses alloc:
+ hits=vec.new<Hit>(); total=0; limit=if show_all: NO else: LIMIT
  needed=0
  for q in *terms:
   if q.len<2: continue
@@ -226,14 +228,14 @@ Index.search_to(terms const *Vec<str>,sp *Pool,as_json bool,out *Buf) bool uses 
   a=_abbr(q)
   if a.len==0 || (a.len>=2 && str.eq_ignore_ascii(q[..2],a[..2])): needed|=_pair(q[0],q[1])
  for i..rows.len:
-  if (rows[i].prefixes&needed)==needed: _offer(rows[i],terms,&hits,sp)
- render(&hits,as_json,out)
+  if (rows[i].prefixes&needed)==needed: _offer(rows[i],terms,&hits,&total,limit,sp)
+ render(&hits,total,as_json,out)
  hits.len>0
 
 Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
  _=search_to(terms,sp,true,out)
 
-Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool,as_json,keep bool) uses alloc mem:
+Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>,total *uint,limit uint,sp *Pool,as_json,keep bool) uses alloc mem:
  m=ctx.mods[mid]; src=ctx.files[m.file].src
  sig=str.buf_new(); docs=str.buf_new(); errs=str.buf_new()
  need_errs=as_json||keep
@@ -254,9 +256,9 @@ Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>
   if keep:
    mask=_prefixes(full)|_prefixes(sig.as_str())|_prefixes(docs.as_str())
    rows.push(Row{dl.line m.name.len dl.name.len wp.dup(full) wp.dup(sig.as_str()) wp.dup(docs.as_str()) wp.dup(errs.as_str()) mask})
-  else: _offer(Row{dl.line m.name.len dl.name.len full sig.as_str() docs.as_str() errs.as_str()},terms,hits,sp)
+  else: _offer(Row{dl.line m.name.len dl.name.len full sig.as_str() docs.as_str() errs.as_str()},terms,hits,total,limit,sp)
 
-render(hits const *Vec<Hit>,json bool,sb *Buf) uses alloc:
+render(hits const *Vec<Hit>,total uint,json bool,sb *Buf) uses alloc:
  if json: sb.push_byte('[')
  elif hits.len==0: sb.push("no public std matches\n")
  for i..hits.len:
@@ -269,10 +271,13 @@ render(hits const *Vec<Hit>,json bool,sb *Buf) uses alloc:
    sb.push("std/"); sb.push(h.mod); sb.push(f".qq:{h.line} ")
    sb.push(h.sig); sb.push_byte('\n')
  if json: sb.push_byte(']')
+ elif total>hits.len:
+  sb.push(f"... (+{total-hits.len} more of {total}, use --all or narrow query)\n")
 
 // Both commands stream the same public declarations. Only serve keeps an SDK snapshot.
-Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_only bool=false) (str,str) uses io alloc mem:
- finding=load_only || terms.len!=0; hits=vec.new<Hit>(); cnt=0
+Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_only bool=false,show_all bool=false) (str,str) uses io alloc mem:
+ finding=load_only || terms.len!=0; hits=vec.new<Hit>(); total=0; cnt=0
+ limit=if show_all: NO else: LIMIT
  use li=LineIdx{}
  use ctx=ctx_new(); use plan=query_cache.new(false)
  use toks=vec.new<tok.Tok>(); use ind=vec.new<uint>(); psc=prs.scratch_new()
@@ -295,7 +300,7 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_o
   if finding:
    if ctx.errs!=0: return (nm,"qq find: cannot parse module")
    if keep && !load_only: files.push(File{path=wp.dup(fp) src=wp.dup(src)})
-   collect(&ctx,mid,&li,terms,&hits,sp,as_json,keep||load_only)
+   collect(&ctx,mid,&li,terms,&hits,&total,limit,sp,as_json,keep||load_only)
    continue
   nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
   if nt == 0 && nf == 0: continue
@@ -308,8 +313,8 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_o
   sb.push_byte('}')
   cnt++
  if load_only: return ("","")
- if keep: search(terms,sp,sb)
- elif finding: render(&hits,as_json,sb)
+ if keep: _=search_to(terms,sp,as_json,sb,show_all)
+ elif finding: render(&hits,total,as_json,sb)
  elif as_json: sb.push_byte(']')
  ("","")
 
@@ -327,7 +332,7 @@ _push_words(s str,out *Vec<str>) uses alloc:
   while pos<s.len && !str.is_space(s[pos]): pos++
   out.push(search_term(s[start..pos]))
 
-_render_batch(idx *Index,queries const *Vec<str>,sp *Pool,as_json bool,sb *Buf) uses alloc:
+_render_batch(idx *Index,queries const *Vec<str>,sp *Pool,as_json,show_all bool,sb *Buf) uses alloc:
  if as_json: sb.push_byte('[')
  use qt=vec.new<str>()
  for i..queries.len:
@@ -335,12 +340,12 @@ _render_batch(idx *Index,queries const *Vec<str>,sp *Pool,as_json bool,sb *Buf) 
   if as_json:
    if i>0: sb.push_byte(',')
    sb.push("{\"query\":"); push_jstr(sb,q); sb.push(",\"hits\":")
-   _=idx.search_to(&qt,sp,true,sb)
+   _=idx.search_to(&qt,sp,true,sb,show_all)
    sb.push_byte('}')
   else:
    if i>0: sb.push_byte('\n')
    sb.push("== "); sb.push(q); sb.push(" ==\n")
-   _=idx.search_to(&qt,sp,false,sb)
+   _=idx.search_to(&qt,sp,false,sb,show_all)
  if as_json: sb.push_byte(']')
 
 _push_query_arg(a str,queries *Vec<str>,multi *bool) uses alloc:
@@ -366,7 +371,7 @@ _dedup_queries(qs *Vec<str>) uses alloc:
  qs.truncate(w)
 
 /// Runs single or batched `qq find` queries in one std scan.
-scan_find(sp *Pool,sdir str,as_json bool,raw_args const *Vec<str>,st,n uint) int uses io alloc mem:
+scan_find(sp *Pool,sdir str,as_json,show_all bool,raw_args const *Vec<str>,st,n uint) int uses io alloc mem:
  use queries=vec.new<str>(); use all_terms=vec.new<str>()
  multi_hint=false; spaced_args=0
  for a in *raw_args:
@@ -381,7 +386,7 @@ scan_find(sp *Pool,sdir str,as_json bool,raw_args const *Vec<str>,st,n uint) int
  use idx=new_index()
  // Single query: stream directly without retaining the index.
  if !multi_hint && queries.len==1:
-  name,err=idx.scan(&paths,&all_terms,sp,&sb,as_json,false)
+  name,err=idx.scan(&paths,&all_terms,sp,&sb,as_json,false,false,show_all)
   if err.len>0: return query_error(name,err,as_json)
   if as_json: sb.push_byte('\n')
   io.print(sb.as_str()); return 0
@@ -391,11 +396,11 @@ scan_find(sp *Pool,sdir str,as_json bool,raw_args const *Vec<str>,st,n uint) int
  if err.len>0: return query_error(name,err,as_json)
  if multi_hint && queries.len>1:
   _dedup_queries(&queries)
-  if queries.len>1: _render_batch(&idx,&queries,sp,as_json,&sb)
-  else: _=idx.search_to(&all_terms,sp,as_json,&sb)
+  if queries.len>1: _render_batch(&idx,&queries,sp,as_json,show_all,&sb)
+  else: _=idx.search_to(&all_terms,sp,as_json,&sb,show_all)
  else:
   mark=sb.len
-  found=idx.search_to(&all_terms,sp,as_json,&sb)
+  found=idx.search_to(&all_terms,sp,as_json,&sb,show_all)
   if !found && queries.len>1:
    _dedup_queries(&queries)
    if queries.len>1:
@@ -404,7 +409,7 @@ scan_find(sp *Pool,sdir str,as_json bool,raw_args const *Vec<str>,st,n uint) int
     for q in queries:
      qt.clear(); _push_words(q,&qt); probe.clear()
      if idx.search_to(&qt,sp,true,&probe): matched++
-    if matched>=2 { sb.truncate(mark); _render_batch(&idx,&queries,sp,as_json,&sb) }
+    if matched>=2 { sb.truncate(mark); _render_batch(&idx,&queries,sp,as_json,show_all,&sb) }
  if as_json: sb.push_byte('\n')
  io.print(sb.as_str())
  0

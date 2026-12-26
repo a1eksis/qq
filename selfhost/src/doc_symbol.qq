@@ -108,6 +108,18 @@ run_query(a str) int uses io alloc mem:
  _render(&sm,selected_mi,selected_di)
  0
 
+_push_methods(sm *tys.Sema,mi uint,recv str,out *Buf) uses alloc mem:
+ ctx=sm.ctx; m=ctx.mods[mi]; opened=false; use msig=Buf{}
+ for di in m.decl_s..m.decl_s+m.decl_n:
+  dl=ctx.decls[di]
+  if dl.kind!=DK_FN: continue
+  fd=ctx.fndecls[dl.a]
+  if fd.recv!=recv||!doc.pub_fn(ctx,m,fd): continue
+  msig.clear()
+  doc.fmt_ast_fn_to(ctx,fd,&msig,true)
+  if !opened { out.push("Methods:\n"); opened=true }
+  out.push("  "); out.push(msig.as_str()); out.push_byte('\n')
+
 _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  dl=sm.ctx.decls[di]
  sig=Buf{}; out=Buf{}; effects=Buf{}; errs=Buf{}
@@ -128,6 +140,7 @@ _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
   src=sm.ctx.files[dl.file].src; li=build_lines(src); notes=Buf{}
   if doc.emit_doc_above(src,&li,dl.line,dl.col,&notes):
    out.push("Documentation: "); out.push(notes.as_str())
+ if dl.kind in DK_STRUCT,DK_ENUM: _push_methods(sm,mi,dl.name,&out)
  io.println(out.as_str())
 
 run(st,n uint) int uses io alloc mem:

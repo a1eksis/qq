@@ -40,6 +40,14 @@ const binary = [
   ['^'], ['&'], ['<<', '>>'], ['+', '-'], ['*', '/', '%'],
 ]
 
+const nonIfExpressions = $ => [
+  $._identifier, $.integer, $.float, $.string, $.raw_string, $.character, $.format_string,
+  $.boolean, $.none, $.match_expression, $.trust_expression, $.lambda_expression,
+  $.tuple, $.array, $.record, $.variant_expression, $.parenthesized_expression,
+  $.unary_expression, $.binary_expression, $.in_expression, $.cast_expression, $.try_expression,
+  $.member_expression, $.generic_expression, $.index_expression, $.call_expression, $.catch_expression,
+]
+
 module.exports = grammar({
   name: 'qq',
   word: $ => $.identifier_word,
@@ -67,6 +75,7 @@ module.exports = grammar({
     [$.block, $.record, $.catch_expression],
     [$.block, $.record],
     [$.guard_expression, $._expr],
+    [$._indented_guard_expression, $._expr],
     [$._value, $.guard_expression],
     [$.slice_type],
     [$._expr, $.catch_arm],
@@ -178,7 +187,7 @@ module.exports = grammar({
       $.defer_statement, $.use_statement, $.with_statement, $.for_statement, $.while_statement,
       $.assignment, $.local_declaration, $.update_statement, $._value),
     _statement_block_body: $ => blockBody($, $._statement, $._sep),
-    return_statement: $ => prec.right(seq(field('keyword', 'return'), optional($._value))),
+    return_statement: $ => prec.right(seq(field('keyword', 'return'), optional($._bound_value))),
     fail_statement: $ => prec.right(seq(field('keyword', 'fail'), $._identifier,
       optional(seq('(', field('payload', $._expr), ')')))),
     break_statement: _ => seq(field('keyword', 'break')),
@@ -192,10 +201,17 @@ module.exports = grammar({
     unpack: $ => seq($._identifier, repeat1(seq(',', $._identifier))),
     local_declaration: $ => seq(named($._identifier), typed($._type), optional(seq('=', $._assigned))),
     update_statement: $ => seq($._expr, choice('++', '--')),
-    _assigned: $ => choice(bound($._value), seq($._indent, bound($._value), $._dedent)),
+    _assigned: $ => choice(bound($._bound_value), seq($._indent, bound($._bound_value), $._dedent)),
     _value: $ => choice($._expr, $.guard_expression),
+    _bound_value: $ => choice($._value, alias($._indented_guard_expression, $.guard_expression)),
     guard_expression: $ => prec.right(seq($._expr, 'else', choice($.return_statement, $.fail_statement,
       $.break_statement, $.continue_statement, $._identifier, $.call_expression, braced($, $._statement)))),
+    _indented_guard_expression: $ => {
+      const fallback = seq('else', alias($._indented_guard_block, $.block))
+      // An inline else branch can contain its own fallback.
+      return prec.right(choice(seq(choice(...nonIfExpressions($)), fallback), prec.dynamic(-1, seq($.if_expression, fallback))))
+    },
+    _indented_guard_block: $ => seq(':', $._indent, $._statement_block_body, $._dedent),
     _condition: $ => seq(optional(seq(named($._identifier), choice('=', ':='))), field('condition', $._expr)),
     if_expression: $ => prec.right(seq('if', $._condition,
       choice(alias($.if_braced_block, $.block), $.block),
@@ -224,11 +240,7 @@ module.exports = grammar({
       seq(optional(seq(optional($._identifier), '.')), $._identifier, optional(seq('(', list($._identifier), ')')))),
     _endpoint: $ => choice($.character, seq(optional('-'), $.integer)),
 
-    _expr: $ => choice($._identifier, $.integer, $.float, $.string, $.raw_string, $.character, $.format_string,
-      $.boolean, $.none, $.if_expression, $.match_expression, $.trust_expression, $.lambda_expression,
-      $.tuple, $.array, $.record, $.variant_expression, $.parenthesized_expression,
-      $.unary_expression, $.binary_expression, $.in_expression, $.cast_expression, $.try_expression,
-      $.member_expression, $.generic_expression, $.index_expression, $.call_expression, $.catch_expression),
+    _expr: $ => choice($.if_expression, ...nonIfExpressions($)),
     parenthesized_expression: $ => seq('(', $._value, ')'),
     tuple: $ => seq('(', $._value, ',', list($._value), ')'),
     array: $ => seq('[', list($._value), ']'),

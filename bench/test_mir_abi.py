@@ -28,8 +28,7 @@ def check_frame(driver, src, slots):
             raise ValueError(f"{driver.name} emitted an incomplete module at {n} slots")
 
 
-def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, entry, flags):
-    runner = direct_runner(arch + "-linux", ROOT)
+def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, entry, flags, runner):
     driver, asm, exe = (tmp / (name + suffix) for suffix in ("-driver", ".s", "-test"))
     run(compiler, "build", "--release", "--verify-output", "-t", "x86_64-linux",
         "-o", driver, f"selfhost/mir/mir_{name}.qq")
@@ -39,16 +38,15 @@ def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, ent
     if entry:
         flags = (*flags, f"--target={arch}-linux-gnu", "-ffreestanding", "-nostdlib", "-static", "-fuse-ld=lld")
         entry = f".text\n.globl _start\n_start:\n{entry}\n"
-    execute = runner is not None and (not entry or shutil.which("ld.lld"))
     for regs in range(limit + 1):
         code = run(driver, src, regs)
         if code.count(".globl f") != functions:
             raise ValueError(f"{arch} incomplete module")
-        if execute:
+        if runner is not None:
             asm.write_text(entry + code)
             run("clang", "-O2", "-std=c11", *flags, c, asm, "-o", exe)
             run(*runner, exe)
-    if execute:
+    if runner is not None:
         print(f"{arch} passed {count * (limit + 1)} comparisons at 0 through {limit} registers")
     else:
         print(f"{arch} emission only, execution needs a target runner and ld.lld")
@@ -57,10 +55,23 @@ def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, ent
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--require-execution", action="store_true",
+                        help="require x86-64, AArch64 and RV64 execution")
     args = parser.parse_args()
     if direct_runner("x86_64-linux", ROOT) != ():
-        print("Direct MIR drivers require a native x86_64 Linux host")
+        why = "Direct MIR drivers require a native x86_64 Linux host"
+        if args.require_execution:
+            parser.error(why)
+        print(why)
         return
+    linker = shutil.which("ld.lld")
+    if args.require_execution and linker is None:
+        parser.error("ld.lld is required for AArch64 and RV64 execution")
+    runners = {arch: direct_runner(arch + "-linux", ROOT) if (linker or not entry) else None
+               for _, arch, _, _, entry, _ in TARGETS}
+    missing = [arch for arch, runner in runners.items() if runner is None]
+    if args.require_execution and missing:
+        parser.error("target runners required for " + ", ".join(missing))
     with tempfile.TemporaryDirectory(prefix="qq_mir_abi_") as td:
         tmp = Path(td)
         src, c = tmp / "scalar.qq", tmp / "test.c"
@@ -72,7 +83,7 @@ def main():
             decls.append(f"extern int f{fid}(uint64_t*,const uint64_t*,const View*,uint64_t);")
         c.write_text("\n".join(decls) + body)
         for target in TARGETS:
-            check(args.qq.resolve(), tmp, src, c, count, len(functions), *target)
+            check(args.qq.resolve(), tmp, src, c, count, len(functions), *target, runners[target[1]])
 
 
 if __name__ == "__main__":

@@ -24,6 +24,13 @@ ARENA_MIXED = (
 )
 INDEX_WRITE = 'write(p *uint) uint { *p=7; *p }\n'
 INDEX_LOCALS = 'f():\n a=[1,2]\n v=0\n'
+WRAPPER = 'import std/vec\nstruct Ctx: v vec.Vec<uint>\nstruct Holder: ctx *Ctx\n'
+VISIT = 'visit(dst *Ctx, h *Holder) uint: dst.v.len + h.ctx.v.len\n'
+FIELD = 'f() uses alloc:\n use c=Ctx{v=vec.new<uint>()}\n h=Holder{ctx=&c}\n'
+TWO_FIELDS = (
+    WRAPPER.replace('ctx *Ctx', 'ctx,other *Ctx') + VISIT
+    + 'f() uses alloc:\n use z=Ctx{v=vec.new<uint>()}\n use a=Ctx{v=vec.new<uint>()}\n h=Holder{ctx=&z other=&a}\n'
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,15 @@ CASES = (
     Case("indexed_mutation_written_before_read",
          INDEX_WRITE + "consume(m uint,x *uint,n uint,y *uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
          " consume(write(&a[0]),&v,a[0],&v)\n", "v", (6, 2)),
+    Case("stored_pointer", WRAPPER + VISIT + FIELD + ' _=visit(h.ctx,&h)\n', "c", (8, 16), (8, 10)),
+    Case("other_stored_pointer", TWO_FIELDS + ' _=visit(h.other,&h)\n', "a", (9, 18), (9, 10)),
+    Case("indirect_stored_pointer", WRAPPER + VISIT + FIELD + ' p=&h\n _=visit(p.ctx,p)\n', "c", (9, 16), (9, 10)),
+    Case("repeated_stored_pointer", WRAPPER + 'visit(a,b *Ctx) uint: a.v.len + b.v.len\n' + FIELD
+         + ' _=visit(h.ctx,h.ctx)\n', "c", (8, 16), (8, 10)),
+    Case("named_stored_pointer", WRAPPER + VISIT + FIELD + ' _=visit(dst=h.ctx,h=&h)\n', "c", (8, 22), (8, 14)),
+    Case("named_wrapper_first", WRAPPER + VISIT + FIELD + ' _=visit(h=&h,dst=h.ctx)\n', "h", (8, 19), (8, 12)),
+    Case("caller_owned_pointer", WRAPPER + VISIT + 'f(h *Holder):\n _=visit(h.ctx,h)\n', "h", (6, 16), (6, 10)),
+    Case("shared_stored_pointer", WRAPPER + VISIT.replace(' *', ' const *') + FIELD + ' _=visit(h.ctx,&h)\n'),
     Case("distinct_places", SWAP + " y=2\n swap(&x,&y)\n"),
     Case("separate_named_addresses", SET3 + " z=3\n set(c=&z,a=&x,b=&y)\n"),
     Case("separate_owner", RECEIVER + ' other=str.buf_from("y")\n b.push(other.as_str())\n'),

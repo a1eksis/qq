@@ -1,14 +1,35 @@
 use super::*;
 
 impl Checker<'_> {
-    pub(super) fn emit_alias_conflict(&mut self, call: Option<(&Arena, Option<(usize, usize)>)>,
-        groups: &[Operand], sc: &mut SCtx, id: ExprId, span: Span, msg: String) {
-        let sites = call.and_then(|(arena, pair)| self.operand_sites(arena, id, groups, span, pair, sc));
+    pub(super) fn emit_alias_conflict(&mut self, call: Option<(Inputs<'_>, Option<(usize, usize)>)>,
+        groups: &[Operand], sc: &mut SCtx, id: ExprId, span: Span, owner: &str) {
+        let sites = call.and_then(|((arena, _, _), pair)| self.operand_sites(arena, id, groups, span, pair, sc));
+        let name = sites.and(call)
+            .and_then(|(ctx, pair)| self.stored_pointer_owner(ctx, id, sc, groups, pair?)).unwrap_or(owner);
+        let msg = format!("cannot borrow '{name}' as mutable while also borrowed in the same call");
         let next = self.diags.items.len();
         self.emit_e132(sc, id.0, sites.map_or(span, |(_, second)| second), msg);
         if let Some((first, _)) = sites && let Some(diag) = self.diags.items.get_mut(next) {
             diag.origin = Some(crate::span::EffectOrigin { span: first, reason: "conflicting operand here".into(), chain: Vec::new() });
         }
+    }
+
+    // The field slot can distinguish its target from other owners reachable by the wrapper.
+    fn stored_pointer_owner<'a>(&self, (arena, sum, st): Inputs<'_>, call: ExprId, sc: &SCtx,
+        groups: &'a [Operand], (i, j): (usize, usize)) -> Option<&'a str> {
+        let Expr::Call { args, .. } = arena.get_expr(call).0 else { return None };
+        if args.len() != groups.len() || !matches!(self.expr_res.get(&call), Some(ExprRes::Fn(_))) { return None; }
+        let field = args.get(i)?.value;
+        if !matches!(self.expr_res.get(&field), Some(ExprRes::FieldAccess(..))) || !self.isolated_ptr_field(field, sum) { return None; }
+        let targets = self.pointer_values(arena, field, sum, sc, st, false);
+        let &(root, _, _) = targets.first()?;
+        if root as usize >= sc.vid_name.len() || sc.self_vid == Some(root)
+            || targets.iter().any(|(v, off, via)| *v != root || *off != 0 || via.is_some()) { return None; }
+        let key = super::super::safety::globals::owner_key(root);
+        groups[i].borrows.iter().find_map(|(r, name, path, access)| {
+            (r == &key && path.is_empty() && groups[j].borrows.iter().any(|(s, _, p, k)| s == r && p.is_empty() && k.conflicts(*access)))
+                .then_some(name.as_str())
+        })
     }
 
     fn operand_sites(&self, arena: &Arena, id: ExprId, groups: &[Operand], span: Span,

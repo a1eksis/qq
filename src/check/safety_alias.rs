@@ -466,8 +466,7 @@ impl Checker<'_> {
                     });
                 }
                 if let Some(dn) = hit {
-                    let call = call.map(|(arena, _, _)| (arena, pair));
-                    self.emit_alias_conflict(call, groups, sc, id, span, format!("cannot borrow '{dn}' as mutable while also borrowed in the same call"));
+                    self.emit_alias_conflict(call.map(|ctx| (ctx, pair)), groups, sc, id, span, dn);
                     return;
                 }
             }

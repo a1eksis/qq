@@ -286,10 +286,10 @@ _fail(use v *View,tag str):
  v.put(if lang==PY: "raise " else: "throw { tag: \"");v.put(tag)
  if lang==JS: v.put("\" }")
 render(use v *View,start,count uint,tail bool=false) uses alloc:
- if lang!=PY||(globals.len==0&&py_captures.len==0): return _block(v,start,count,tail)
+ if lang!=PY||(globals.len==0&&py_captures.len==0): return _block(v,start,count,tail,fn_body=true)
  view_layout.flush(v)
  pos=out.len;row=lines.len;mark=py_writes.len;nmark=py_nonlocals.len
- _block(v,start,count,tail)
+ _block(v,start,count,tail,fn_body=true)
  if py_writes.len>mark||py_nonlocals.len>nmark:
   if !raw: view_py.rebind(v,pos,row,mark,nmark)
   py_writes.truncate(mark);py_nonlocals.truncate(nmark)
@@ -328,9 +328,10 @@ _let_else(use v *View,st Stmt,written bool):
  _block(v,b.eb_s,b.eb_n);v.end_block()
  if !discard: names.push(_binding(v,name,st.b,NO))
 
-_block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
+_block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO,fn_body bool=false):
  with tree
  mark=names.len;scope=view_scope.State{}
+ cleanup=NO;level=depth
  tasks=py_tasks.len;defer py_tasks.truncate(tasks)
  if bind.len>0: names.push(Binding{name=bind ty=NO})
  if count==0&&lang==PY {v.line(seen);v.put("pass")}
@@ -387,26 +388,17 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
   elif k==SK_MATCH: view_match.render(v,st.a,st.b,st.c,last,dest)
   elif k in SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE: view_loop.render(v,st)
   elif k==SK_UNPACK: _unpack(v,st,written)
-  elif k in SK_TRUST,SK_DEFER:
-   if lang==GO:
-    if k==SK_DEFER {v.put("defer func()");v.begin()}
-    else {v.put(if st.flag: "{  // trust arena" else: "{  // trust");depth++}
-    _block(v,st.a,st.b,last&&k==SK_TRUST,"",dest);v.end_block()
-    if k==SK_DEFER: v.put("()")
-    continue
-   if k==SK_DEFER&&lang==PY {v.put("@defer");v.line(seen);v.put("def _()")}
-   elif k==SK_DEFER: v.put("defer(() =>")
-   elif lang==JS: v.put(if st.flag: "/* trust arena */" else: "/* trust */")
-   else: v.put(if st.flag: "with trust_arena()" else: "with trust()")
-   v.begin()
-   if lang==PY&&k==SK_DEFER: render(v,st.a,st.b) else: _block(v,st.a,st.b,last&&k==SK_TRUST,"",dest)
-   v.end_block()
-   if lang==JS&&k==SK_DEFER: v.put(")")
+  elif k==SK_TRUST:
+   if lang==GO {v.put(if st.flag: "{  // trust arena" else: "{  // trust");depth++}
+   else:
+    if lang==JS: v.put(if st.flag: "/* trust arena */" else: "/* trust */")
+    else: v.put(if st.flag: "with trust_arena()" else: "with trust()")
+    v.begin()
+   _block(v,st.a,st.b,last,"",dest);v.end_block()
+  elif k==SK_DEFER: view_cleanup.deferred(v,&cleanup,id,fn_body)
   elif k==SK_WITH: view_scope.open(v,st.a,i+1==count,&scope)
   elif k==SK_USE:
-   if lang==JS: v.put("using ")
-   v.put(st.s);v.put(if lang==GO: " := " else: " = ");v.expr(st.a)
-   if lang!=JS: v.put(if lang==PY: "  # close on scope exit" else: "  // close on scope exit")
+   view_cleanup.resource(v,&cleanup,id,start+i+1,count-i-1,fn_body)
    names.push(_binding(v,st.s,st.a,view_names.go_vec_element_expr(v,st.a)))
   elif k==SK_GUARD:
    _unless(v,st.a);v.line(seen)
@@ -424,4 +416,5 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
   elif k==SK_BREAK: v.put("break")
   elif k==SK_FAIL: _fail(v,st.s)
   else: raw=true
+ if lang==PY&&depth>level: v.end_block()
  names.truncate(mark);view_scope.restore(v,scope)

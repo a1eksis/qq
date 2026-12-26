@@ -385,6 +385,7 @@ main() uint:
     const update = project('mut total = 0\nset(x uint) uses state: total=x')
     assert.match(update, style === 1 ? /global total\n +total = x/ : /^\s+total = x$/m)
     require('./reading/test')(read, style)
+    require('./reading/cleanup.test')(read, preview, style)
     const pairs = project('import std/map\nscan(m map.Map<str,uint>) uses io alloc:\n for _,v in m.iter(): print_u(v)')
     assert.doesNotMatch(pairs, /enumerate\(|\.entries\(\)/)
     const nestedChoice = project('f(x uint,bp uint) uint:\n bp+=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }\n bp')
@@ -408,6 +409,8 @@ main() uint:
     if (style === 1) {
       const capturedCallback = read('uint=int\n_apply_twice(f,n) { f(n); f(n) }\ntest "capture":\n rc=0; cells=0\n _apply_twice(|v| { rc+=1; cells+=v; if rc==2: cells+=3 },2)\n assert(rc==2&&cells==7)\n', style)
       assert.ok(!capturedCallback.paused && !capturedCallback.mixed, capturedCallback.text)
+      assert.equal(capturedCallback.lines.length, capturedCallback.text.split('\n').length)
+      assert.equal(capturedCallback.lines.at(-2), 6)
       assert.match(capturedCallback.text, /def task\(v\):\n\s+nonlocal rc, cells\n\s+rc \+= 1/)
       assert.match(capturedCallback.text, /_apply_twice\(task, 2\)/)
       assert.doesNotMatch(capturedCallback.text, /qq \| /)

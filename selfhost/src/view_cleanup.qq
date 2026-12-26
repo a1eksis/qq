@@ -1,0 +1,89 @@
+/// Register cleanup where the source does. Later statements keep their own source rows.
+import ast.*
+import view_expr.*
+
+// A Python ExitStack keeps interleaved uses and callbacks in reverse registration order.
+// A JavaScript using declaration starts a new group of deferred callbacks.
+_stack(use v *View,stack *uint,id uint):
+ if *stack!=NO: return
+ *stack=source_names.len
+ source_names.push(view_names.generated(v,"qq_stack",id))
+ if lang==PY:
+  v.put("with ")
+  if has_name(source_names.as_slice(),"ExitStack"): v.put("contextlib.")
+  v.put("ExitStack() as ");v.put(source_names[*stack]);v.begin()
+ else:
+  v.put("using ");v.put(source_names[*stack]);v.put(" = new ")
+  if has_name(source_names.as_slice(),"DisposableStack"): v.put("globalThis.")
+  v.put("DisposableStack()")
+ v.line(seen)
+
+pkg has_cleanup(ctx const *Ctx,start,count uint) bool:
+ for i..count: if ctx.stmts[ctx.ids[start+i]].kind in SK_USE,SK_DEFER: return true
+ false
+
+// An exiting handler must run before registration. A try around the body would
+// also catch failures raised by later statements or by cleanup itself.
+_acquire(use v *View,id uint) uint:
+ with tree
+ st=stmts[id];e=exprs[st.a]
+ if e.kind!=EK_CATCH: return NO
+ for i..e.c:
+  arm=carms[e.b+i]
+  if !view_block.exits(tree,arm.b_s,arm.b_n): return NO
+ name=if lang==JS: view_names.generated(v,"qq_resource",id) else: st.s
+ slot=source_names.len;source_names.push(name)
+ view_catch.render(v,e,NO,false,temp=name)
+ v.line(seen)
+ slot
+
+pkg resource(use v *View,stack *uint,id,start,count uint,fn_body bool) uses alloc:
+ with tree
+ st=stmts[id]
+ // Python would overwrite the outer binding. A JS initializer would read an
+ // uninitialized local when it uses the same name as its input.
+ if lang!=GO&&(v.known(st.s)||has_name(globals.as_slice(),st.s)) {raw=true;return}
+ held=_acquire(v,id)
+ if lang==PY:
+  if *stack==NO&&has_cleanup(tree,start,count): _stack(v,stack,id)
+  if *stack!=NO:
+   if held==NO {v.put(st.s);v.put(" = ")}
+   v.put(source_names[*stack]);v.put(".enter_context(")
+  else: v.put("with ")
+  if has_name(source_names.as_slice(),"closing"): v.put("contextlib.")
+  v.put("closing(")
+  if held!=NO: v.put(source_names[held]) else: v.expr(st.a)
+  if *stack!=NO {v.put("))");return}
+  v.put(")")
+  if held==NO {v.put(" as ");v.put(st.s)}
+  v.begin()
+  if count==0 {v.line(seen);v.put("pass")}
+ elif lang==JS:
+  *stack=NO
+  v.put("using ");v.put(st.s);v.put(" = ")
+  if held!=NO: v.put(source_names[held]) else: v.expr(st.a)
+ else:
+  if held==NO {v.put(st.s);v.put(" := ");v.expr(st.a);v.line(seen)}
+  // Go defer lasts until the function returns, even inside a loop.
+  if fn_body: v.put("defer ")
+  else {v.helper("onBlockExit");v.put("func() { ")}
+  v.put(st.s);v.put(".close()")
+  if !fn_body: v.put(" })")
+
+pkg deferred(use v *View,stack *uint,id uint,fn_body bool) uses alloc:
+ st=tree.stmts[id]
+ if lang!=GO: _stack(v,stack,id)
+ if lang==PY:
+  v.put("@");v.put(source_names[*stack]);v.put(".callback");v.line(seen)
+  v.put("def ");v.put(view_names.generated(v,"qq_defer",id));v.put("()");v.begin()
+  mark=py_captures.len
+  view_py.capture(v,Expr{c=st.a d=st.b})
+  view_block.render(v,st.a,st.b);v.end_block()
+  py_captures.truncate(mark)
+  return
+ if lang==JS {v.put(source_names[*stack]);v.put(".defer(() =>")}
+ else:
+  if fn_body: v.put("defer ") else: v.helper("onBlockExit")
+  v.put("func()")
+ v.begin();view_block.render(v,st.a,st.b);v.end_block()
+ v.put(if lang==GO&&fn_body: "()" else: ")")

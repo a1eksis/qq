@@ -2,7 +2,7 @@
 
 Run these from the repository root with the [self-hosted compiler](../CONTRIBUTING.md#build-and-test). The first three projects include sample data.
 
-`qq api std/json std/bytes` gives a short public API card. `qq std json` shows the full module API and notes.
+`qq doc --compact std/json std/bytes` gives short public API cards. `qq std json` shows the full module API and notes.
 
 ## Where did the time go?
 

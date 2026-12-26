@@ -78,7 +78,7 @@ pub(super) fn ty_vec_to_std<K: Eq + Hash>(v: Vec<TyId>, mk: impl Fn(u32) -> K) -
 pub(super) struct GenericStructTmpl { pub packed: bool, pub type_params: Vec<String>, pub fields: Vec<FieldDecl>, pub span: Span }
 
 #[derive(Clone)]
-pub(super) struct GenericEnumTmpl { pub type_params: Vec<String>, pub variants: Vec<EnumVariant>, pub span: Span }
+pub(super) struct GenericEnumTmpl { pub non_exhaustive: bool, pub type_params: Vec<String>, pub variants: Vec<EnumVariant>, pub span: Span }
 
 pub(super) struct PendingMono {
     pub fid: FnId,

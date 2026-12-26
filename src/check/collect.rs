@@ -302,12 +302,12 @@ impl Checker<'_> {
                             packed: *packed, type_params: type_params.clone(), fields: fields.clone(), span: *span,
                         });
                     }
-                    Decl::Enum { name, type_params, variants, span, .. } if type_params.is_empty() => {
-                        self.push_enum_shell(mi, name.clone(), variants, *span);
+                    Decl::Enum { name, type_params, variants, non_exhaustive, span, .. } if type_params.is_empty() => {
+                        self.push_enum_shell(mi, name.clone(), variants, *non_exhaustive, *span);
                     }
-                    Decl::Enum { name, type_params, variants, span, .. } => {
+                    Decl::Enum { name, type_params, variants, non_exhaustive, span, .. } => {
                         self.generic_enums[mi].insert(name.clone(), GenericEnumTmpl {
-                            type_params: type_params.clone(), variants: variants.clone(), span: *span,
+                            non_exhaustive: *non_exhaustive, type_params: type_params.clone(), variants: variants.clone(), span: *span,
                         });
                     }
                     Decl::Iface { name, doc, .. } => {

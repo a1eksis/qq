@@ -15,9 +15,25 @@ parse_mod(p *Parser,name str) uint uses alloc mem io:
    p.ctx.imports.push(i)
    if p.ctx.errs!=errors && !p.at_stmt_end(): _recover_decl(p)
   else:
+   at_pos=p.pos
+   attr=p.at(TK_AT) && p.peek_kind(1)==TK_IDENT && p.peek(1).text=="non_exhaustive"
+   if attr:
+    p.bump()
+    p.bump()
+    while p.eat(TK_NL): {}
    pkg=_eat_pkg(p)
+   if attr && !p.at(TK_ENUM) && !(p.at(TK_PUB) && p.peek_kind(1)==TK_ENUM):
+    at=p.toks[at_pos]
+    err_code(p.ctx,"E012",p.file,at.line,at.col,"'@non_exhaustive' must precede an enum declaration")
+    _recover_decl(p)
+    p.skip_nl()
+    continue
    d=_parse_decl(p)
    if d.kind!=0:
+    if attr:
+     d.flag=true
+     d.line=p.toks[at_pos].line
+     d.col=p.toks[at_pos].col
     d.end_at=_decl_end(p,bef)
     if pkg:
      has_pkg=true

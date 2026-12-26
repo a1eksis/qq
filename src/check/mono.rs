@@ -72,11 +72,11 @@ impl Checker<'_> {
         id
     }
 
-    pub(super) fn push_enum_shell(&mut self, mi: usize, name: String, variants: &[EnumVariant], span: Span) -> EnumId {
+    pub(super) fn push_enum_shell(&mut self, mi: usize, name: String, variants: &[EnumVariant], non_exhaustive: bool, span: Span) -> EnumId {
         let id = EnumId(self.types.enums.len() as u32);
         let is_tagged = variants.iter().any(|v| !v.fields.is_empty());
         let vinfos = variants.iter().map(|v| EnumVariantInfo { name: v.name.clone(), fields: Vec::new() }).collect();
-        self.types.enums.push(EnumInfo { module: mi, name: name.clone(), generic_origin: None, variants: vinfos, is_tagged, layout: Layout { size: 4, align: 4 } });
+        self.types.enums.push(EnumInfo { module: mi, name: name.clone(), generic_origin: None, non_exhaustive, variants: vinfos, is_tagged, layout: Layout { size: 4, align: 4 } });
         self.enum_map[mi].insert(name, id);
         self.enum_spans.push(span);
         id
@@ -249,7 +249,7 @@ impl Checker<'_> {
             self.mono_error(span, report, "generic specialization name fingerprint collision");
             return None;
         }
-        let eid = self.push_enum_shell(tmpl_mod, mangled, &tmpl.variants, tmpl.span);
+        let eid = self.push_enum_shell(tmpl_mod, mangled, &tmpl.variants, tmpl.non_exhaustive, tmpl.span);
         self.types.enums[eid.0 as usize].generic_origin = Some(key.clone());
         self.mono_enums.insert(key, eid);
         self.mono_depth += 1;

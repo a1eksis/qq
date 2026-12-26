@@ -158,7 +158,7 @@ fn expr_trust_kind(arena: &Arena, id: ExprId) -> (bool, bool) {
     }
 }
 
-fn covers(p: &Pattern, value: Option<bool>) -> bool {
+pub(super) fn covers(p: &Pattern, value: Option<bool>) -> bool {
     match p {
         Pattern::Wild => true,
         Pattern::Bool(b) => Some(*b) == value,

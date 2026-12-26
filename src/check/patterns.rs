@@ -151,6 +151,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_match(&mut self, arena: &Arena, ctx: &mut FnCtx, scrut: ExprId, arms: &[MatchArm], tail_exp: Option<TyId>, is_expr: bool) -> TyId {
+        let before = self.diags.items.len();
         let st0 = self.check_expr(arena, ctx, scrut, None);
         let st = match *self.types.get(st0) { Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Enum(_)) => inner, _ => st0 };
         let req_c = is_expr || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
@@ -186,8 +187,25 @@ impl Checker<'_> {
             ctx.pop_scope();
             (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), at, &arm.body, req_c, strict_void, arm.span);
         }
-        if ctx.report && req_c && self.check_nonnull_ty(tail_exp.unwrap_or(res)) && !super::safety_util::match_is_exhaustive(&self.types, st, arms) {
-            self.diags.error("E116", arena.get_expr(scrut).1, format!("non-exhaustive match producing non-null type '{}'", self.types.display(tail_exp.unwrap_or(res))));
+        if !ctx.report || self.diags.items[before..].iter().any(|d| d.level == crate::span::Level::Error) { return res; }
+        if let Ty::Enum(eid) = *self.types.get(st) {
+            let en = &self.types.enums[eid.0 as usize];
+            if en.non_exhaustive && en.module != ctx.module {
+                if !arms.iter().any(|a| super::safety_util::covers(&a.pat, None)) {
+                    self.diags.error("E116", arena.get_expr(scrut).1, format!("match on '@non_exhaustive' enum '{}' requires '_' outside its defining module", self.types.display(st)));
+                }
+                return res;
+            }
+        }
+        let rt = tail_exp.unwrap_or(res);
+        let nonnull = req_c && self.check_nonnull_ty(rt);
+        if (nonnull || matches!(self.types.get(st), Ty::Enum(_))) && !super::safety_util::match_is_exhaustive(&self.types, st, arms) {
+            let msg = if nonnull {
+                format!("non-exhaustive match producing non-null type '{}'", self.types.display(rt))
+            } else {
+                format!("non-exhaustive match on enum '{}' (cover all variants or add '_')", self.types.display(st))
+            };
+            self.diags.error("E116", arena.get_expr(scrut).1, msg);
         }
         res
     }

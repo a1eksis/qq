@@ -109,10 +109,11 @@ impl Checked {
                 let set = self.err_aliases.get(&(mi, name.clone()))?;
                 Some(format!("type {name}={}", self.error_label(set)))
             }
-            Decl::Enum { name, type_params, variants, .. } => {
+            Decl::Enum { name, type_params, variants, non_exhaustive, .. } => {
+                let attr = if *non_exhaustive { "@non_exhaustive " } else { "" };
                 if !type_params.is_empty() {
                     let vs: Vec<_> = variants.iter().map(|v| fmt_ast_variant(&self.program.arena, v)).collect();
-                    return Some(format!("enum {name}<{}>: {}", type_params.join(", "), vs.join(" ")));
+                    return Some(format!("{attr}enum {name}<{}>: {}", type_params.join(", "), vs.join(" ")));
                 }
                 let ei = self.types.enums.iter().find(|e| e.module == mi && e.name == *name && !e.name.contains('$'))?;
                 let vs: Vec<_> = ei.variants.iter().map(|v| {
@@ -121,8 +122,8 @@ impl Checked {
                         format!("{}({})", v.name, fs)
                     }
                 }).collect();
-                Some(if ei.is_tagged && opts.layout { format!("enum {name}({}/{}): {}", ei.layout.size, ei.layout.align, vs.join(" ")) }
-                    else { format!("enum {name}: {}", vs.join(" ")) })
+                Some(if ei.is_tagged && opts.layout { format!("{attr}enum {name}({}/{}): {}", ei.layout.size, ei.layout.align, vs.join(" ")) }
+                    else { format!("{attr}enum {name}: {}", vs.join(" ")) })
             }
             Decl::Struct { name, type_params, packed, fields, .. } => {
                 let pk = if *packed { "packed " } else { "" };

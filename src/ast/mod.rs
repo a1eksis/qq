@@ -115,6 +115,7 @@ pub enum Decl {
     },
     Enum {
         is_pkg: bool,
+        non_exhaustive: bool,
         name: String,
         type_params: Vec<String>,
         variants: Vec<EnumVariant>,

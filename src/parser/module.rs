@@ -23,8 +23,21 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
             imports.push(p.parse_import());
             if p.diags.items.len() != errors && !p.at_stmt_end() { p.recover_decl(); }
         } else {
+            let attr = if p.at(&TokKind::At) && matches!(&p.peek(1).kind, TokKind::Ident(s) if s == "non_exhaustive") {
+                let at = p.bump().span;
+                p.bump();
+                while p.eat(&TokKind::Newline) {}
+                Some(at)
+            } else { None };
             let pkg = p.eat_pkg();
-            if let Some(mut d) = p.parse_decl(doc) {
+            if let Some(at) = attr && !p.at(&TokKind::Enum) && !(p.at(&TokKind::Pub) && matches!(p.peek(1).kind, TokKind::Enum)) {
+                p.diags.error("E012", at, "'@non_exhaustive' must precede an enum declaration");
+                p.recover_decl();
+            } else if let Some(mut d) = p.parse_decl(doc) {
+                if let (Some(at), Decl::Enum { non_exhaustive, span, .. }) = (attr, &mut d) {
+                    *non_exhaustive = true;
+                    span.start = at.start;
+                }
                 if pkg {
                     match &mut d {
                         Decl::Fn(f) => f.is_pkg = true,

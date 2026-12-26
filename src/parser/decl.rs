@@ -149,7 +149,7 @@ impl Parser<'_> {
         let (name, _) = self.expect_ident("enum name");
         let type_params = self.parse_type_params();
         let variants = self.parse_framed(ITEMS_OPTS, Self::parse_enum_variant);
-        Decl::Enum { is_pkg: false, name, type_params, variants, doc, span: self.span_from(start) }
+        Decl::Enum { is_pkg: false, non_exhaustive: false, name, type_params, variants, doc, span: self.span_from(start) }
     }
 
     fn parse_enum_variant(&mut self) -> Option<EnumVariant> {

@@ -64,9 +64,10 @@ impl Checked {
                             aliases.push(self.json_item(mi, name, &parts.join(",")));
                         }
                     }
-                    Decl::Enum { name, type_params, variants, .. } => {
+                    Decl::Enum { name, type_params, variants, non_exhaustive, .. } => {
                         let vs = json_str_arr(variants.iter().map(|v| v.name.as_str()));
                         let mut parts = Vec::new();
+                        if *non_exhaustive { parts.push("\"non_exhaustive\":true".to_string()); }
                         if type_params.is_empty() {
                             let Some(ei) = self.types.enums.iter().find(|e| e.module == mi && e.name == *name) else { continue };
                             if ei.is_tagged { parts.push("\"tagged\":true".to_string()); }

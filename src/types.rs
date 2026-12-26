@@ -86,6 +86,7 @@ pub struct EnumVariantInfo {
 #[derive(Debug, Clone)]
 pub struct EnumInfo {
     pub module: usize,
+    pub non_exhaustive: bool,
     pub name: String,
     pub generic_origin: Option<(usize, String, Vec<TyId>)>,
     pub variants: Vec<EnumVariantInfo>,

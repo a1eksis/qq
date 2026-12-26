@@ -250,12 +250,15 @@ main() uses state:
   match make(i) { Pair(_,_) | Single(_): record(7), _: record(8) }
  assert(trace==173278&&count==6)
 """),
-    _check("nonexhaustive", """enum E: A(Leaf), B(Leaf)
+    _check("nonexhaustive_owner", """make() Leaf: Leaf{7}
+f() uses state: match make() {}
+"""),
+    Case("transfer_nonexhaustive", "temporal", "check", "err:E116", _TRACE + """enum E: A(Leaf), B(Leaf)
 f(flag bool) uses state:
  a=E.A(Leaf{1})
  b=E.B(Leaf{2})
  match (if flag: a else: b) { A(x): record(x.n) }
-"""),
+""", must_contain=("non-exhaustive match on enum",), selfhost_strict=True),
 ]
 
 _SOURCE = """source(n uint)!one|two|three:

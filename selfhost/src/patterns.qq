@@ -9,6 +9,20 @@ variant(sm *Sema, eid uint, name str) uint:
   name = name[dot + 1..]
  sm.var_idx(eid, name)
 
+check_coverage(fc *chk.FnCtx, scrut, st, a_s, a_n, rt uint, required bool) uses alloc mem io:
+ sm=fc.sm
+ is_enum=st!=NO && st!=T_ERR && sm.tys[st].kind==K_ENUM
+ require_wild=false
+ if is_enum:
+  en=&sm.enums[sm.tys[st].a]
+  require_wild=en.module!=fc.module && sm.ctx.decls[en.decl_idx].flag
+ nonnull=required && safety_util.has_nonnull_default0(sm,rt)
+ if !(is_enum || nonnull) || safety_util.match_is_exhaustive(sm,st,a_s,a_n,require_wild): return
+ ex=sm.ctx.exprs[scrut]
+ if require_wild: suggest.typed(sm,"E116",ex.file,ex.line,ex.col,"match on '@non_exhaustive' enum",st," requires '_' outside its defining module")
+ elif nonnull: suggest.typed(sm,"E116",ex.file,ex.line,ex.col,"non-exhaustive match producing non-null type",rt)
+ else: suggest.typed(sm,"E116",ex.file,ex.line,ex.col,"non-exhaustive match on enum",st," (cover all variants or add '_')")
+
 _const(fc *chk.FnCtx, name str, fi, ln, col uint) uint:
  sm = fc.sm
  if dot = str.index_of_byte(name, '.'):

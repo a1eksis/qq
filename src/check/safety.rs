@@ -486,8 +486,8 @@ impl Checker<'_> {
         }
         if dest == Dest::Return { sc.ret_snap = rsnap; }
         if st_ty == NO_TY || !match_is_exhaustive(&self.types, st_ty, arms) {
-            if binding == Dest::Move {
-                self.emit_e123(sc, scrut, arena.get_expr(scrut).1, "match on an owning temporary requires all variants or a wildcard".into());
+            if binding == Dest::Move && (st_ty == NO_TY || !matches!(self.types.get(st_ty), Ty::Enum(_))) {
+                self.emit_e123(sc, scrut, arena.get_expr(scrut).1, "match on an owning temporary requires a wildcard".into());
             }
             State::merge_into(&mut acc, st.clone());
         }

@@ -33,7 +33,7 @@ fn fields(c: &mut Checked, sid: StructId, types: &[TyId]) {
 fn enumeration(c: &mut Checked, name: &str) -> (TyId, EnumId) {
     let eid = EnumId(c.types.enums.len() as u32);
     c.types.enums.push(EnumInfo {
-        module: 0, name: name.into(), generic_origin: None, variants: vec![],
+        module: 0, name: name.into(), generic_origin: None, non_exhaustive: false, variants: vec![],
         is_tagged: true, layout: Layout::default(),
     });
     (c.types.intern(Ty::Enum(eid)), eid)

@@ -351,8 +351,41 @@ main(): assert(true)
 enum Option<T>: Some(T), Empty
 f(x *E,p *uint) *uint: match x { E.Red | E.Green: p }
 g(x *Option<uint>,p *uint) *uint: match x { Option.Some(_): p, Option.Empty: p }
-h(x E): match x { E.Red: _=0 }
+h(x E): match x { E.Red: _=0, _: {} }
 """, selfhost_strict=True,
+    ),
+    Case(
+        "enum_match_incomplete", "cap", "check", "err:E116",
+        """enum E: Red, Green
+enum Item<T>: Left(T), Right(T), End
+statement(x E): match x { Red: return }
+duplicate(x E) bool: match x { .Red | E.Red: true }
+value(x *Item<uint>) uint: 1 + (match x { Left(v) | Right(v): v })
+""", min_count=3, must_contain=("non-exhaustive match on enum 'E'", "non-exhaustive match on enum 'Item<uint>'"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "enum_match_external", "cap", "check", "err:E116",
+        """import model as lib
+f(x lib.Status): match x { Ready | Busy: return }
+g(x const *lib.Item<byte>) uint: match x { Item.Value(n): n as uint, End: 0 }
+""", extra_files=(("model.qq", """@non_exhaustive enum Status: Ready, Busy
+@non_exhaustive
+enum Item<T>: Value(T), End
+"""),), min_count=2, must_contain=("requires '_' outside its defining module",), selfhost_strict=True,
+    ),
+    Case(
+        "enum_match_defining_module", "cap", "run", "pass",
+        """import model
+enum Item<T>: Some(T), Empty
+pick(x Item<uint>) uint: match x { Some(v): v, Empty: 0 }
+read(x model.Item<uint>) uint: match x { .Value(n): n, _: 0 }
+main():
+ x=model.Item<uint>.Value(7)
+ assert(model.read(x)==7 && read(x)==7 && pick(.Some(7))==7)
+""", extra_files=(("model.qq", """@non_exhaustive enum Item<T>: Value(T), End
+read<T>(x Item<T>) T: match x { .Value(n): n, .End: 0 }
+"""),), profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
         "w105_match_values", "cap", "run", "pass",
@@ -363,13 +396,13 @@ enum Pair: Two(a,b uint), None
 const ALT=E.Green
 value(x Option<uint>) uint: match x { Option.Some(v): v, Option.Empty: 0 }
 sum(x *Pair) uint: match x { Pair.Two(a,b): a+b, _: 0 }
-partial(x E) uint: match x { E.Green: 2 }
+score(x E) uint: match x { E.Green: 2, _: 0 }
 named(x E) bool: match x { ALT: true, _: false }
 qualified(x E) bool: match x { h.Red: true, _: false }
 main():
  p Pair=.Two(12,30)
  assert(sum(&p)==42 && value(Option<uint>.Some(7))==7)
- assert(partial(.Red)==0 && partial(.Green)==2)
+ assert(score(.Red)==0 && score(.Green)==2)
  assert(named(E.Green) && !named(E.Red))
  assert(qualified(E.Green) && !qualified(E.Red))
 """, extra_files=(("helper.qq", "Red=1\n"),),

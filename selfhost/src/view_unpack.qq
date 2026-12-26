@@ -168,7 +168,14 @@ _supported(use v *View,e Expr,start,count uint) bool:
  wildcard=false
  for i..e.c:
   arm=carms[e.b+i]
-  if arm.b_n==0||arm.bind.len>0: return false
+  if arm.b_n==0: return false
+  if arm.bind.len>0:
+   if lang!=GO||!arm.is_payload||!view_block.exits(tree,arm.b_s,arm.b_n)||_tuple_call_ret(v,e.a,count)==NO: return false
+   if view_scope.implicit(v)||receiver.len>0&&arm.bind=="self": return false
+   for j..count:
+    name=strs[start+j]
+    if name==arm.bind||v.known(name)||v.field(name)||has_name(globals.as_slice(),name): return false
+   continue
   for j..arm.b_n-1:
    prefix=stmts[ids[arm.b_s+j]]
    if prefix.kind!=SK_ASSIGN||prefix.b!=AO_SET||exprs[prefix.a].kind!=EK_IDENT: return false
@@ -200,6 +207,9 @@ _next_arm(use v *View,at uint) uses alloc:
 
 _branch(use v *View,st Stmt,arm CatchArm) uses alloc:
  with tree
+ if arm.is_payload:
+  view_catch.binding(v,arm,arm.bind)
+  view_block.emit_body(v,arm.b_s,arm.b_n,bind=arm.bind);return
  for j..arm.b_n-1:
   prefix=stmts[ids[arm.b_s+j]]
   v.before(prefix.line)
@@ -265,6 +275,9 @@ _render(use v *View,st Stmt,e Expr):
  if lang==JS: v.end_block()
 
 caught(use v *View,st Stmt,e Expr) bool uses alloc:
- if !_supported(v,e,st.a,st.b): return false
+ if !_supported(v,e,st.a,st.b):
+  // A Go call returning several values cannot be captured in one result variable.
+  if lang==GO: for i..e.c: if tree.carms[e.b+i].is_payload {raw=true;return true}
+  return false
  _render(v,st,e)
  true

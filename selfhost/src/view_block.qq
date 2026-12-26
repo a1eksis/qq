@@ -340,6 +340,9 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO,fn_
  for i..count:
   if raw: return
   id=ids[start+i];st=stmts[id];k=st.kind;last=tail&&i+1==count
+  if k==SK_EXPR&&last&&view_error.guard(tree,st.a):
+   if dest!=NO {raw=true;return}
+   k=SK_RETURN
   written=lang==JS&&writes[id]<=ids[start+count-1]
   if lang==PY&&k==SK_DEFER&&i>0: v.gap(1)
   v.before(st.line);v.line(st.line)
@@ -373,7 +376,18 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO,fn_
     expected=if !last: NO elif target==NO: return_ty elif view_names.contextual(tree,e): view_names.expr_type(v,target) else: NO
     v.expr(st.a,if lang==JS&&e.kind==EK_STRUCT: 1 else: 0,expected=expected)
     replacement=saved
+  elif k==SK_FAIL&&st.a!=NO: view_error.failure(v,st.s,st.a)
+  elif k==SK_GUARD&&st.b==GK_FAIL&&st.c!=NO:
+   _unless(v,st.a);v.line(seen);view_error.failure(v,st.s,st.c);v.end_block()
   elif k==SK_RETURN:
+   if view_error.guard(tree,st.a):
+    tmp=_operand(v,st.a)
+    if tmp==NO {raw=true;return}
+    v.put("return ")
+    if lang==GO&&return_ty<tys.len&&tys[return_ty].kind==TE_TUPLE: view_go.unpack(v,tmp,tys[return_ty].b)
+    else: v.put(names[tmp].name)
+    if lang==GO&&go_fallible: v.put(", nil")
+    continue
    if st.a!=NO&&exprs[st.a].kind==EK_CATCH {view_catch.render(v,exprs[st.a],NO,false,true);continue}
    if st.a!=NO&&exprs[st.a].kind==EK_MATCH:
     e=exprs[st.a];view_match.render(v,e.a,e.b,e.c,true,NO);continue

@@ -1,0 +1,28 @@
+/// Read typed error members by their declaration slot. A tag can carry different types in different functions.
+import ast.*
+import std/json
+import view_expr.*
+
+pkg member(use v *View,slot uint) uses alloc:
+ v.put(tree.strs[slot])
+ ty=err_syntax.ty(tree,slot)
+ if ty!=NO:
+  v.put(if lang==JS: "<" else: "[");v.ty(ty);v.put(if lang==JS: ">" else: "]")
+
+// Error tags in strings retain the spelling of the original identifier.
+pkg quoted(use v *View,tag str) uses alloc:
+ if start=suggest.name_start(tree,Expr{s=tag}): sites.push(Site{out.len+1 start tag.len})
+ json.push_str(&out,tag)
+
+pkg failure(use v *View,tag str,payload uint) uses alloc:
+ if lang==GO: return view_go.failure(v,tag,payload=payload)
+ if lang==PY {v.put("raise ");v.put(tag);v.put("(")}
+ else {v.put("throw { tag: ");quoted(v,tag);v.put(", payload: ")}
+ v.expr(payload);v.put(if lang==PY: ")" else: " }")
+
+pkg guard(ctx const *Ctx,id uint) bool:
+ if !ctx.has_fail_payload||id==NO||ctx.exprs[id].kind!=EK_IF: return false
+ b=ctx.ifs[ctx.exprs[id].a]
+ if b.bind!="$v"||b.eb_n==0: return false
+ alt=ctx.stmts[ctx.ids[b.eb_s+b.eb_n-1]]
+ alt.kind==SK_FAIL&&alt.a!=NO

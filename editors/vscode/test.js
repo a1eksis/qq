@@ -333,6 +333,7 @@ _optional_order(trace *uint) uint:
     const optionalLoop = optionalLower.indexOf(style === 1 ? 'for i in range(' : style === 2 ? 'for (let i = ' : 'for i := ', optionalStart)
     assert.ok(optionalCall >= 0 && optionalLoop > optionalCall, optionalLower)
     assert.equal((optionalLower.slice(optionalStart).match(/_low\(trace\)/g) || []).length, 1)
+    require('./reading/errors.test')(read, preview, style)
     const caughtTuple = project(`_values() (uint,uint)!bad: fail bad
 _tuple_values() uint:
  fallback_seen=false

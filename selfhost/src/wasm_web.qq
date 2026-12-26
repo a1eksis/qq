@@ -200,9 +200,14 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features, worke
   sb.push(wasm_node.NODE_OUTPUT)
   sb.push(" const outRaw=(b)=>output(process.stdout,b),errRaw=(b)=>output(process.stderr,b);\n")
  else:
-  sb.push(" const outLn=(s)=>{if(state.out)state.out(s);else console.log(s);};\n")
-  sb.push(" const errLn=(s)=>{if(state.err)state.err(s);else console.error(s);};\n")
-  sb.push(" const outRaw=(b)=>outLn(dec.decode(b)),errRaw=(b)=>errLn(dec.decode(b));\n")
+  sb.push(" const outText=(s)=>{if(state.out)state.out(s);else console.log(s);};\n const errText=(s)=>{if(state.err)state.err(s);else console.error(s);};\n")
+  // Only a possible incomplete UTF-8 suffix needs decoder state between writes.
+  sb.push(" const stream={stream:true},newDecoder=()=>new TextDecoder('utf-8',{ignoreBOM:true}),stdout={d:null,carry:false},stderr={d:null,carry:false};\n")
+  sb.push(" const needsCarry=(b,i,c)=>{\n  if(c>=192)return c>=194&&c<=244;\n  if(i===0)return true;\n  const p=b[i-1];\n  if((p&192)!==128)return p>=224&&p<=244;\n  if(i===1)return true;\n  const q=b[i-2];\n  return q>=240&&q<=244;\n };\n")
+  sb.push(" const emitRaw=(emit,o,b)=>{\n  const i=b.length-1,c=b[i];\n  if(c<128||!needsCarry(b,i,c)){\n   if(!o.carry){emit(dec.decode(b));return;}\n   o.carry=false;emit(o.d.decode(b));return;\n  }\n  const s=(o.d??=newDecoder()).decode(b,stream);o.carry=true;if(s)emit(s);\n };\n")
+  sb.push(" const outRaw=(b)=>emitRaw(outText,stdout,b),errRaw=(b)=>emitRaw(errText,stderr,b);\n")
+  sb.push(" const byteLine=(emit,o,b)=>{const d=o.carry?o.d:dec;o.carry=false;emit(d.decode(b));};\n")
+  sb.push(" const outLn=(s)=>{if(stdout.carry){stdout.carry=false;const tail=stdout.d.decode();if(tail)s=tail+s;}outText(s);};\n")
  sb.push(" const allocStr=(b)=>{const p=state.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(state.mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
  on_text = wasm_web_features.has(features, "web_on_text")
  if on_text || (features.webaudio && str.contains(features.calls.as_str(), "auListen")):
@@ -268,12 +273,12 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features, worke
  sb.push("  exit(c){throw{qqExit:BigInt.asUintN(64,c)};},\n")
  if is_node: sb.push(wasm_node.NODE_PRINT)
  else:
-  sb.push("  print_str(p,n){outLn(gs(p,n));},\n")
-  sb.push("  eprint_str(p,n){errLn(gs(p,n));},\n")
+  sb.push("  print_str(p,n){byteLine(outText,stdout,sl(p,n));},\n  eprint_str(p,n){byteLine(errText,stderr,sl(p,n));},\n")
  sb.push("  print_u64(v){outLn(BigInt.asUintN(64,v).toString());},\n")
  sb.push("  print_i64(v){outLn(BigInt.asIntN(64,v).toString());},\n")
  sb.push("  print_f64(v){outLn(fmtF64(v));},\n")
- sb.push("  write_fd(fd,p,n){const k=fd|0,s=sl(p,n);if(k===1)outRaw(s);else if(k===2)errRaw(s);else return -1;return n>>>0;},\n")
+ if is_node: sb.push("  write_fd(fd,p,n){const k=fd|0,s=sl(p,n);if(k===1)outRaw(s);else if(k===2)errRaw(s);else return -1;return n>>>0;},\n")
+ else: sb.push("  write_fd(fd,p,n){const k=fd|0,l=n>>>0;if(!l)return k===1||k===2?0:-1;const s=sl(p,l);if(k===1)outRaw(s);else if(k===2)errRaw(s);else return -1;return l;},\n")
  sb.push("  read_fd(){return -1;},open_fd(){return -1;},close_fd(){return -1;},file_size(){return -1n;},\n")
  sb.push("  file_sync(){return -1;},truncate_fd(){return -1;},seek_fd(){return -1n;},pread_fd(){return -1;},pwrite_fd(){return -1;},file_stat(){return -1;},path_stat(){return -1;},\n")
  sb.push("  file_exists(){return 0;},remove_file(){return -1;},mkdir(){return -1;},chmod_exec(){return -1;},\n")
@@ -362,7 +367,8 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features, worke
  if features.surface: wasm_web_surface.push_imports(sb)
  wasm_web_actions.push_imports(sb, features)
  if features.calls.len > 0: sb.push(features.calls.as_str())
- if wasm_web_features.has(features, "web_log"): sb.push("  web_log(p,n){outLn(gs(p,n));},\n")
+ if wasm_web_features.has(features, "web_log"):
+  sb.push(if is_node: "  web_log(p,n){outLn(gs(p,n));},\n" else: "  web_log(p,n){outText(gs(p,n));},\n")
  if wasm_web_features.has(features, "web_now_ms"): sb.push("  web_now_ms(){return typeof performance!=='undefined'&&performance.now?performance.now():Date.now();},\n")
  sb.push(" }};\n}\n")
 

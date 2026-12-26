@@ -298,7 +298,7 @@ main() uses alloc:
                " value=v.get()\n g=v.lock()\n value+*g.as_mut()+*s.as_ref()\n")
     locks = {"sync.Mutex.lock", "sync.Mutex.unlock"}
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert sites == locks | {"_core_unsafe.empty"}, sites
+    assert sites == locks | {"par.LockGuard.close"}, sites
     # Writers wake existing waiters without allocating a condition variable.
     d = report("import std/par\nset(v *par.SharedLock<uint>) uses sync: v.set(7)\n")
     sites = {r["fn"] for r in d["reachable_trust_sites"]}

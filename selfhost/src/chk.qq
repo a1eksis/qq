@@ -27,7 +27,7 @@ struct FnCtx:
  depth uint
  names scope_index.Index
  withs Vec<WithVar>
- next_lid, glob_lid, last_glob, inf_ret, empty_return, probe_fid uint
+ next_lid, glob_lid, last_glob, inf_ret, empty_return, probe_fid, pending_recursive_call uint
  has_inf, has_callbacks, value_return, flow_failed, indirect_close, global_close bool; inf_ret_af byte
  raised Vec<str>; raised_types Vec<err_payload.Raised>
  eff, decl_eff, type_eff, loop_d uint
@@ -374,7 +374,10 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint, s uint=0, n uint=0) uint uses all
  if (fc.tail_mode & cexpr.MODE_CAUGHT)!=0 && !(k in SK_EXPR, SK_IF, SK_MATCH, SK_TRUST): fc.tail_mode &= ~cexpr.MODE_CAUGHT
  if k == SK_EXPR:
   sa = ctx.stmts[sid].a; discard=fc.discard_tail || (tail_exp==NO && !fc.in_inf_ret_tail)
+  fc.pending_recursive_call=NO
   t=cexpr.check_expr_m(fc,sa,tail_exp,if discard: 8 | (fc.tail_mode & cexpr.MODE_CAUGHT) else: fc.tail_mode)
+  // Let a concrete peer seed inference without changing the call's type.
+  if !discard && t==T_VOID && fc.pending_recursive_call==sa: return T_ERR
   // Coerce here only when the enclosing block needs the converted type to join arms.
   if tail_exp != NO && t != T_VOID && t != T_ERR && t != tail_exp:
    sm = fc.sm; tin = sm.unwrap_opts(tail_exp)

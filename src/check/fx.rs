@@ -131,6 +131,7 @@ pub(super) struct FnCtx {
     pub has_arena_trust: bool,
     pub declares_mem: bool,
     pub in_inf_ret_tail: bool,
+    pub pending_recursive_call: Option<ExprId>,
     // A discarded branch may still have a type hint from an earlier arm.
     pub discard_tail: bool,
     // Only peer inference and the enclosing handler follow a block result.

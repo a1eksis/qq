@@ -197,7 +197,10 @@ impl Checker<'_> {
             Stmt::Expr(e) => {
                 let discard = ctx.discard_tail || (tail_exp.is_none() && !ctx.in_inf_ret_tail);
                 let m = if discard { MODE_STMT | (ctx.tail_mode & MODE_CAUGHT) } else { ctx.tail_mode };
+                ctx.pending_recursive_call = None;
                 let t = self.check_expr_inner(arena, ctx, *e, tail_exp, m);
+                // Let a concrete peer seed inference without changing the call's type.
+                if !discard && t == self.types.void && ctx.pending_recursive_call == Some(*e) { return self.types.error; }
                 let Some(exp) = tail_exp.filter(|_| t != self.types.void && t != self.types.error) else { return t };
                 let inner = self.types.unwrap_opts(exp);
                 if self.types.is_iface(inner) && t != exp && t != inner {

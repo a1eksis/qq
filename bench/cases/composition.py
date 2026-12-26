@@ -134,7 +134,7 @@ copy(a,b *Slot):
  p=Pair{a b}
  p.copy()
 keep(a,b *Slot) str:
- p Pair={a b}
+ p Pair=.{a b}
  p.first.value
 check_pair(dst *Slot) str uses alloc:
  b=str.repeat("seen",1)
@@ -231,7 +231,7 @@ bad() *uint:
           ("conditional", "if s!=\"\" { p.first=b }\n p.set(s)"),
       ]],
     _run("match_record_and_block", """struct Entry: x uint
-pick(d uint) Entry: match d { 0: {x=7}, _: {x=1} }
+pick(d uint) Entry: match d { 0: .{x=7}, _: .{x=1} }
 main():
  x=0
  match pick(0).x { 7: {x=pick(1).x;}, _: {} }
@@ -240,9 +240,9 @@ main():
     Case("compose_match_record_no_context", "cap", "check", "err:E116",
          """update(d uint):
  x=1
- match d { 0: {x=7} }
+ match d { 0: .{x=7} }
  _=x
-bad() uint: {n={x=7}}
+bad() uint: .{n=.{x=7}}
 """, min_count=2, must_contain=("struct literal",), selfhost_strict=True),
     Case("compose_record_fields", "cap", "check", "err:E115",
          """struct Box<T>: value T

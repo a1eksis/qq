@@ -135,12 +135,12 @@ main():
         """struct Config: req,ens uint
 struct Box<T>: v T
 struct Pair: nested Box<Box<uint>>, n uint
-make(x Box<Box<uint>>,n uint) Pair: {nested=x as Box<Box<uint>>=n}
-cfg(x ?uint) Config: {req=if n:=x: n else: 0; ens=1}
-pick(b bool) Config: if b: {} else: {3,4}
-arm(d uint) Config: match d { 0: {req=2}, _: { v=d; v++; Config{v 0} } }
-names(use,with uint,t bool) Config: if t: {with use} else: {use ens=with}
-value_arm(with,n uint,t bool) Config: return match t { true: {with,n}, false: {n,with} }
+make(x Box<Box<uint>>,n uint) Pair: .{nested=x as Box<Box<uint>>=n}
+cfg(x ?uint) Config: .{req=if n:=x: n else: 0; ens=1}
+pick(b bool) Config: if b: .{} else: .{3,4}
+arm(d uint) Config: match d { 0: .{req=2}, _: { v=d; v++; Config{v 0} } }
+names(use,with uint,t bool) Config: if t: .{with use} else: .{use ens=with}
+value_arm(with,n uint,t bool) Config: return match t { true: .{with,n}, false: .{n,with} }
 stmt_arm(s Config,t bool): match t { true: {with s}, false: {use x=1} }
 scoped(s Config,t bool) uint: match t { true: {with s
  req} false: {use x=1

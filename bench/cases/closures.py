@@ -154,7 +154,7 @@ main() uses state:
     _io_limit("closure_alias_generic_anchor", _GENERIC + """sample<T>(box Box<T>, f T): _=f
 main() uses io:
  a=7; b=11; c=3; d=2
- box Box<Fn() uint>={|| c}
+ box Box<Fn() uint>=.{|| c}
  p=|| { r=Receipt{a}; a }
  sample(box,p)
  sample(box,|| { r=Receipt{b}; b })

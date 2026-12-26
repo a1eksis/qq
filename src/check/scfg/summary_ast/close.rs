@@ -33,6 +33,35 @@ fn add(sum: &mut Summary, fid: u32, edge: ClosePath) {
 }
 
 impl Walk<'_> {
+    pub(super) fn failure_payload(&mut self, sid: StmtId) {
+        if let Some(&value) = self.c.program.arena.fail_payloads.get(&sid) {
+            self.expr(value);
+        }
+    }
+
+    pub(super) fn guard(&mut self, sid: StmtId, cond: ExprId, action: &GuardAction) {
+        self.expr(cond);
+        let (value, returns) = match *action {
+            GuardAction::Fail(_) => (self.c.program.arena.fail_payloads.get(&sid).copied(), false),
+            GuardAction::Return(value) => (value, true),
+            GuardAction::Break | GuardAction::Continue => return,
+        };
+        let continuing = self.close.current;
+        // Keep effects from the exit without changing the surviving branch's bindings.
+        let locals: Vec<_> = value.map_or_else(Vec::new, |_| self.locals.iter().map(|entry| entry.1).collect());
+        if let Some(value) = value {
+            if returns {
+                let result = self.payload(value, Some(self.sig.ret));
+                self.returned(result);
+            } else {
+                self.expr(value);
+            }
+        }
+        self.close.exit(&mut self.origins);
+        self.close.current = continuing;
+        for (entry, previous) in self.locals.iter_mut().zip(locals) { entry.1 = previous; }
+    }
+
     pub(super) fn finish_closes(&mut self) {
         let closed = self.close.at_exit(&mut self.origins);
         self.cur.must_close |= closed.low;

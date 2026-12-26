@@ -185,3 +185,30 @@ fn cached_receiver_classification_preserves_concrete_cleanup_predicate() {
         if receiver == Some(synthetic[2].0) { assert!(!expected); }
     }
 }
+
+#[test]
+fn failure_payload_and_guard_close_effects_follow_their_exits() {
+    let (c, sum) = summaries(concat!(
+        "struct Item: n uint\nItem.close(): _=n\n",
+        "finish(p *Item) uint:\n p.close()\n 1\n",
+        "stop(p *Item) uint!bad(uint): fail bad(finish(p))\n",
+        "guarded(p *Item,ok bool) uint!bad(uint):\n ok else fail bad(finish(p))\n 0\n",
+        "other(p *Item) uint!bad(uint): fail bad(p.n)\n",
+        "condition(p *Item) bool:\n p.close()\n true\n",
+        "checked(p *Item) uint!bad(uint):\n condition(p) else fail bad(0)\n 0\n",
+        "return_binding(a,b str,ok bool) str:\n v=a\n ok else return (if true { v=b; \"\" } else { \"\" })\n v\n",
+        "fail_binding(a,b str,ok bool) str!bad(uint):\n v=a\n ok else fail bad(if true { v=b; 1 } else { 2 })\n v\n",
+    ));
+    for (name, possible, definite) in [
+        ("stop", true, true), ("guarded", true, false), ("other", false, false),
+        ("checked", true, true),
+    ] {
+        let id = fid(&c, name);
+        assert_eq!(sum.close_paths[id as usize].iter().any(|edge| edge.slot == 1 && edge.path == 0), possible, "{name}");
+        assert_eq!(sum.must_close(id, 1), definite, "{name}");
+    }
+    for name in ["return_binding", "fail_binding"] {
+        let result = sum.fns[fid(&c, name) as usize];
+        assert_eq!(result.ret_b, 1 << 1, "{name}");
+    }
+}

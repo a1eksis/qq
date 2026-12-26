@@ -1,5 +1,5 @@
 /// Definite closes must occur on every branch and before every exit.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*; import scfg_sum_path.*; import scfg_slots.*
+import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*; import scfg_sum_path.*; import scfg_slots.*; import std/vec
 
 pkg common_closes(w *SumWalk, prior Closed) Closed uses alloc:
  Closed{low=prior.low & w.closed.low high=intersect_sources(&w.origins,prior.high,w.closed.high)}
@@ -13,9 +13,28 @@ pkg finish_closes(w *SumWalk) uses alloc:
  for i in closed.high.start..closed.high.end:
   w.sum.slots.record(&w.cur.wide,w.origins[i].slot,SLOT_MUST_CLOSE)
 
+pkg struct ExitOperand: value uint, returns bool
+
+pkg exit_operand(st Stmt) ExitOperand:
+ if st.kind==SK_GUARD:
+  if st.b in GK_RETURN,GK_FAIL: return ExitOperand{st.c st.b==GK_RETURN}
+  return ExitOperand{NO false}
+ ExitOperand{st.a st.kind==SK_RETURN}
+
+pkg guard_locals(w *SumWalk, guarded bool) Vec<SumMask> uses alloc:
+ if guarded: vec.from(w.loc.as_const_slice()) else: vec.new<SumMask>()
+
+_record_exit(w *SumWalk) uses alloc:
+ w.exits=_closes_at_exit(w); w.had_exit=true
+
+pkg record_guard_exit(w *SumWalk, before Closed, saved const *Vec<SumMask>) uses alloc:
+ _record_exit(w)
+ for lid..saved.len { w.loc[lid]=saved[lid] }
+ w.closed=before
+
 pkg close_branch(w *SumWalk, st Stmt, before Closed) uses alloc:
  if (st.kind in SK_RETURN,SK_FAIL) || (st.kind==SK_GUARD && (st.b in GK_RETURN,GK_FAIL)):
-  w.exits=_closes_at_exit(w); w.had_exit=true
+  _record_exit(w)
  elif st.kind in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER,SK_MATCH: w.closed=before
 
 _add(w *SumWalk, edge ScfgClosePath) uses alloc:

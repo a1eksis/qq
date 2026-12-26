@@ -33,4 +33,5 @@ def suites(c):
         ("test_scfg_temp_receiver", c.pair),
         ("test_scfg_transitive", c.pair),
         ("test_scfg_vector_index", c.pair),
+        ("test_scfg_failure_payload", c.pair),
     ]

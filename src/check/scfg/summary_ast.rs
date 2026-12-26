@@ -370,15 +370,9 @@ impl Walk<'_> {
                     self.returned(m);
                     EMPTY
                 }
-                Stmt::Return(None) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => EMPTY,
-                Stmt::Guard { cond, ref action } => {
-                    let _ = self.expr(cond);
-                    if let GuardAction::Return(Some(e)) = *action {
-                        let m = self.payload(e, Some(self.sig.ret));
-                        self.returned(m);
-                    }
-                    EMPTY
-                }
+                Stmt::Fail(_) => { self.failure_payload(sid); EMPTY }
+                Stmt::Guard { cond, ref action } => { self.guard(sid, cond, action); EMPTY }
+                Stmt::Return(None) | Stmt::Break | Stmt::Continue => EMPTY,
                 Stmt::If {
                     ref cond_bind, cond, ref then_body, ref elifs, ref else_body,
                 } => {
@@ -429,7 +423,7 @@ impl Walk<'_> {
                 }
             };
             match st {
-                Stmt::Return(_) | Stmt::Fail(_) | Stmt::Guard { action: GuardAction::Return(_) | GuardAction::Fail(_), .. } => self.close.exit(&mut self.origins),
+                Stmt::Return(_) | Stmt::Fail(_) => self.close.exit(&mut self.origins),
                 Stmt::While { .. } | Stmt::ForIter { .. } | Stmt::ForRange { .. } | Stmt::Match { .. } => self.close.current = before,
                 _ => {}
             }

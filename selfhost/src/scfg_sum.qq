@@ -364,11 +364,13 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
     mark_effect(w, m, SLOT_MUTATE, st.a, true)
     if (mu&1)!=0: mark_self_mut(w, st.a)
     if (mu&2)!=0: mark_param0_mut(w, st.a)
-  elif k==SK_RETURN:
-   if st.a!=NO { pm=_payload_masks(w, st.a, sm.fns[w.fid].ret); _returned(w, pm) }
-  elif k==SK_GUARD:
-   _=_expr_masks(w, st.a)
-   if st.b==GK_RETURN && st.c!=NO { pm=_payload_masks(w, st.c, sm.fns[w.fid].ret); _returned(w, pm) }
+  elif k in SK_RETURN,SK_FAIL,SK_GUARD:
+   if k==SK_GUARD { _=_expr_masks(w, st.a); before=w.closed }
+   exit=exit_operand(st)
+   if exit.value!=NO:
+    use saved=guard_locals(w, k==SK_GUARD)
+    if exit.returns { pm=_payload_masks(w, exit.value, sm.fns[w.fid].ret); _returned(w, pm) } else { _=_expr_masks(w, exit.value) }
+    if k==SK_GUARD { record_guard_exit(w, before, &saved); continue }
   elif k==SK_IF: last=_if_masks(w, st.a, if is_t: res_ty else: NO)
   elif k==SK_WHILE:
    m=_expr_masks(w, st.a)
@@ -393,7 +395,6 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
   close_branch(w,st,before)
  w.depth--
  last
-
 /// Build closed-world monotone interprocedural summaries for all functions and interfaces.
 build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
  nf=sm.fns.len; nim=sm.imethods.len

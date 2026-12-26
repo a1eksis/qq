@@ -285,12 +285,14 @@ _dse_pass(cp const *byte, ip *XInsn, m, tu uint, lout const *uint) bool uses mem
 
 _fold_lea(ip *XInsn, m, i, n uint, is_tgt const *byte, lin const *uint, lout *uint) bool uses mem:
  p = &ip[i]; r = p.r1; b = p.r2; d1 = p.aux; rb = 1 << (r as uint); bb = 1 << (b as uint)
- uidx uint[8]; nu = 0; old_b = p.len as uint; new_b = 0; dead = false; ok = true; j = n; steps = 0; last_j = i
+ uidx uint[8]; nu = 0; old_b = p.len as uint; new_b = 0; dead = false; j = n; steps = 0; last_j = i
  while j < m && steps < 12:
-  if is_tgt[j] != 0 { dead = (lin[j] & rb) == 0; break }
-  up = &ip[j]; uk = up.kind; if uk == XI_DEAD { j++; continue }
-  steps++; last_j = j
-  if uk == XI_CALL || uk == XI_RAW || uk == XI_PROLOG || uk == XI_RET || uk == XI_LEAVE || uk == XI_JTRAP || (uk >= XI_JMP32 && uk <= XI_JCC8) { dead = (lin[j] & rb) == 0; break }
+  up = &ip[j]; uk = up.kind
+  // The first unexamined instruction may consume the address and overwrite it.
+  if is_tgt[j] != 0 || (uk in XI_CALL, XI_RAW, XI_PROLOG, XI_RET, XI_LEAVE, XI_JTRAP) || (uk >= XI_JMP32 && uk <= XI_JCC8):
+   if (lin[j] & rb) != 0: return false
+   dead = true; break
+  if uk == XI_DEAD { j++; continue }; steps++; last_j = j
   rd = xinsn_reads(up); wr = xinsn_writes(up)
   if (rd & rb) != 0:
    if nu < 8 && (uk == XI_LOAD || uk == XI_LOAD_S || (uk == XI_LEA && nu == 0)) && up.r2 == r && x64_i32(d1 + up.aux):
@@ -300,13 +302,12 @@ _fold_lea(ip *XInsn, m, i, n uint, is_tgt const *byte, lin const *uint, lout *ui
     if (wr & bb) != 0 { dead = (lout[j] & rb) == 0; break }
    elif nu < 8 && (uk == XI_STORE || (uk == XI_STORE_I && up.sz == 1)) && up.r1 == r && (uk == XI_STORE_I || up.r2 != r) && x64_i32(d1 + up.aux):
     tu = *up; tu.r1 = b; tu.aux = d1 + up.aux; uidx[nu] = j; nu++; old_b += up.len as uint; new_b += xinsn_len(&tu)
-   else { ok = false; break }
+   else: return false
   else:
    if (wr & rb) != 0 { dead = true; break }
    if (wr & bb) != 0 { dead = (lout[j] & rb) == 0; break }
   j++
- if ok && nu > 0 && !dead: dead = (lout[last_j] & rb) == 0
- if !ok || nu == 0 || !dead || new_b > old_b: return false
+ if nu == 0 || new_b > old_b || (!dead && (lout[last_j] & rb) != 0): return false
  for k..nu:
   uj = uidx[k]; up = &ip[uj]
   if up.kind == XI_STORE || up.kind == XI_STORE_I { up.r1 = b } else { up.r2 = b }

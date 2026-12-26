@@ -1,0 +1,153 @@
+import x64_asm.*; import x64_icf
+
+test "a load cannot consume the address needed as a return value":
+ use a=asm_new()
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ a.load(RDX,RAX,0,8)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_LEA && a.ins[0].r1==RAX)
+
+test "a Windows x64 address remains an argument even when the call clobbers it":
+ for r in [RCX,R11]:
+  use a=asm_new()
+  a.begin_fl()
+  a.lea(r,RAX,8)
+  a.load(RDX,r,0,8)
+  _=a.call_rel32()
+  a.mark_call(2,true)
+  a.ret_()
+  x64_icf.opt_fn(&a,0)
+  if r==RCX: assert(a.ins[0].kind==XI_LEA && a.ins[0].r1==RCX)
+  else: assert(a.ins[0].kind==XI_DEAD && a.ins[1].r2==RAX && a.ins[1].aux==8)
+
+test "a System V address remains an argument when the call clobbers it":
+ for r in [RDI,R11]:
+  use a=asm_new()
+  a.begin_fl()
+  a.lea(r,RAX,8)
+  a.load(RDX,r,0,8)
+  _=a.call_rel32()
+  a.mark_call(2,false)
+  a.ret_()
+  x64_icf.opt_fn(&a,0)
+  if r==RDI: assert(a.ins[0].kind==XI_LEA && a.ins[0].r1==RDI)
+  else: assert(a.ins[0].kind==XI_DEAD && a.ins[1].r2==RAX && a.ins[1].aux==8)
+
+test "a raw read that clobbers the address still observes the LEA result":
+ use a=asm_new()
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ a.load(RDX,RAX,0,8)
+ a.store(R12,0,RDX,8)
+ a.u8(0x48); a.u8(0x8b); a.u8(0x00)
+ a.mov_ri64(RAX,7)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_LEA && a.ins[1].r2==RAX)
+
+test "a target read remains live even when the target overwrites its register":
+ use a=asm_new()
+ a.begin_fl()
+ p=a.jcc_rel32(CC_E)
+ a.lea(RAX,RDI,8)
+ a.load(RDX,RAX,0,8)
+ a.store(R12,0,RDX,8)
+ t=a.pos()
+ a.add_i(RAX,1)
+ a.mov_ri64(RAX,7)
+ a.jmp_pos(t)
+ _=a.patch_rel32(p,t)
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[1].kind==XI_LEA && a.ins[2].r2==RAX)
+
+test "a trap read remains live when the address register is clobbered after it":
+ use a=asm_new()
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ a.load(RDX,RAX,0,8)
+ a.store(R12,0,RDX,8)
+ _=a.jcc_trap(CC_E)
+ a.ins[a.ins.len-1].aux=1 << RAX
+ a.mov_ri64(RAX,7)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_LEA && a.ins[1].r2==RAX)
+
+test "a rewritten address cannot cross a write to its base register":
+ use a=asm_new()
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ a.load(RDX,RAX,0,8)
+ a.mov_ri64(RDI,17)
+ a.load(RSI,RAX,8,8)
+ a.store(R12,0,RDX,8)
+ a.store(R12,8,RSI,8)
+ a.mov_ri64(RAX,7)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_LEA && a.ins[1].r2==RAX)
+
+test "dead records do not consume LEA use-scan steps":
+ use a=asm_new()
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ a.mov_ri64(R10,1)
+ a.load(RDX,RAX,0,8)
+ a.store(R12,0,RDX,8)
+ a.mov_ri64(RAX,7)
+ a.ret_()
+ a.ins[1].kind=XI_DEAD; a.ins[1].len=0; a.ins[1].mod=1
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_DEAD && a.ins[2].r2==RDI && a.ins[2].aux==8)
+
+test "the LEA scan accepts a clobber at step twelve":
+ use a=asm_new()
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ a.load(RDX,RAX,0,8)
+ for i in 0..10: a.store(R12,(i*8) as int,R10,8)
+ a.mov_ri64(RAX,7)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_DEAD && a.ins[1].r2==RDI && a.ins[1].aux==8)
+
+test "the LEA scan refuses an address use beyond step twelve":
+ use a=asm_new()
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ a.load(RDX,RAX,0,8)
+ for i in 0..11: a.store(R12,(i*8) as int,R10,8)
+ a.load(RSI,RAX,8,8)
+ a.mov_ri64(RAX,7)
+ a.store(R12,96,RDX,8)
+ a.store(R12,104,RSI,8)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_LEA && a.ins[1].r2==RAX)
+
+test "the LEA scan accepts eight address uses":
+ use a=asm_new()
+ use regs=[RDX,RBX,RSI,RCX,R8,R9,R10,R11]
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ for i in 0..8: a.load(regs[i],RAX,(i*8) as int,8)
+ a.mov_ri64(RAX,7)
+ for i in 0..8: a.store(R13,(i*8) as int,regs[i],8)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_DEAD)
+ for i in 0..8: assert(a.ins[i+1].r2==RDI && a.ins[i+1].aux==8+(i*8) as int)
+
+test "the LEA scan rejects a ninth address use without partial rewrites":
+ use a=asm_new()
+ use regs=[RDX,RBX,RSI,RCX,R8,R9,R10,R11,R12]
+ a.begin_fl()
+ a.lea(RAX,RDI,8)
+ for i in 0..9: a.load(regs[i],RAX,(i*8) as int,8)
+ a.mov_ri64(RAX,7)
+ for i in 0..9: a.store(R13,(i*8) as int,regs[i],8)
+ a.ret_()
+ x64_icf.opt_fn(&a,0)
+ assert(a.ins[0].kind==XI_LEA && a.ins[1].r2==RAX)

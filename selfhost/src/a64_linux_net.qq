@@ -2,7 +2,7 @@
 import a64_asm.*; import a64_rt.*
 import a64_linux: svc, norm_err, retry, has_rt
 import ast: NO
-import linux_abi.*
+import linux_abi.*; import linux_ipv6
 
 pkg emit(a *Asm, used uint, pos *Vec<uint>, alloc_pos, free_pos, signal_off uint) uses alloc:
  timed = has_rt(used, RT_TCP_TIMED); plain = has_rt(used, RT_TCP_CONN)
@@ -11,11 +11,12 @@ pkg emit(a *Asm, used uint, pos *Vec<uint>, alloc_pos, free_pos, signal_off uint
  if timed || plain || has_rt(used, RT_TCP_LISTEN):
   parse = _ipv4(a)
   if has_rt(used, RT_TCP_LISTEN): pos[RT_TCP_LISTEN] = _socket(a, parse, true)
+  parse6 = if timed || plain: linux_ipv6.emit_a64(a) else: NO
   if plain:
    pos[RT_TCP_CONN] = a.pos()
    if timed: a.mov_reg(4, 31) // share the timed entry with timeout_ms = 0
-  if timed: pos[RT_TCP_TIMED] = _socket(a, parse, false, wait, clock)
-  elif plain: _ = _socket(a, parse, false)
+  if timed: pos[RT_TCP_TIMED] = _socket(a, parse, false, wait, clock, parse6)
+  elif plain: _ = _socket(a, parse, false, parse6=parse6)
  if has_rt(used, RT_TCP_PORT): pos[RT_TCP_PORT] = _port(a)
  if has_rt(used, RT_TCP_ACCEPT):
   gate_acquire = NO; gate_release = NO
@@ -132,7 +133,7 @@ _finish_connect(a *Asm, wait uint):
  a.patch_b_here(done); a.patch_cbz_here(blocking, 20)
 
 // X0:X1 host, X2 port. Linux evaluates but ignores the X3 write-first hint.
-_socket(a *Asm, parse uint, listener bool, wait uint=NO, clock uint=NO) uint:
+_socket(a *Asm, parse uint, listener bool, wait uint=NO, clock uint=NO, parse6 uint=NO) uint:
  timed = wait != NO
  p = _save(a, 32, 1)
  limit = 0
@@ -141,10 +142,19 @@ _socket(a *Asm, parse uint, listener bool, wait uint=NO, clock uint=NO) uint:
  a.lsr_imm(9, 2, 16); port = a.reserve()
  a.movz(9, 2, 0); a.stp_off(9, 31, SP, 0) // AF_INET, INADDR_ANY
  a.rev16(9, 2); a.str_uoff(9, SP, 2, 2)
- any = if listener: a.reserve() else: NO
- a.bl_pos(parse); invalid = a.reserve(); a.str_uoff(0, SP, 4, 4)
- if listener: a.patch_cbz_here(any, 1)
- a.movz(0, 2, 0); a.mov_imm64(1, 1 | O_CLOEXEC); a.mov_reg(2, 31)
+ invalid = NO
+ if listener:
+  any = a.reserve(); a.bl_pos(parse); invalid = a.reserve(); a.str_uoff(0, SP, 4, 4)
+  a.patch_cbz_here(any, 1); a.movz(0, 2, 0)
+ else:
+  a.mov_reg(19, 0); a.str_uoff(1, SP, 8, linux_ipv6.SCOPE_OFFSET); a.bl_pos(parse); v6 = a.reserve()
+  a.str_uoff(0, SP, 4, 4); ready_addr = a.reserve()
+  a.patch_tbnz_here(v6, 0, 63); a.mov_reg(0, 19); a.ldr_uoff(1, SP, 8, linux_ipv6.SCOPE_OFFSET)
+  a.add_imm(2, SP, linux_ipv6.ADDR_OFFSET); a.bl_pos(parse6); invalid = a.reserve()
+  a.movz(9, linux_ipv6.AF_INET6, 0); a.str_uoff(9, SP, 2, 0)
+  a.str_uoff(31, SP, 4, 4); a.str_uoff(31, SP, 4, linux_ipv6.SCOPE_OFFSET)
+  a.patch_b_here(ready_addr); a.ldr_uoff(0, SP, 2, 0)
+ a.mov_imm64(1, 1 | O_CLOEXEC); a.mov_reg(2, 31)
  if timed { plain = a.reserve(); a.mov_imm64(1, 1 | O_NONBLOCK | O_CLOEXEC); a.patch_cbz_here(plain, 20) }
  svc(a, SYS_SOCKET); no_fd = a.reserve(); a.mov_reg(19, 0)
  clock_fail = 0
@@ -157,6 +167,9 @@ _socket(a *Asm, parse uint, listener bool, wait uint=NO, clock uint=NO) uint:
   a.movz(1, 1, 0); a.movz(2, 2, 0); a.add_imm(3, SP, 16)
   a.str_uoff(1, 3, 4, 0); a.movz(4, 4, 0); svc(a, SYS_SETSOCKOPT) // SO_REUSEADDR
  a.mov_reg(0, 19); a.mov_sp(1, SP); a.movz(2, 16, 0)
+ if !listener:
+  a.ldr_uoff(9, SP, 2, 0); a.movz(10, linux_ipv6.SOCKADDR_BYTES, 0)
+  a.cmp_imm(9, linux_ipv6.AF_INET6); a.csel(2, 10, 2, CC_EQ)
  svc(a, if listener: SYS_BIND else: SYS_CONNECT)
  if timed: _finish_connect(a, wait)
  bind_fail = 0
@@ -170,7 +183,10 @@ _socket(a *Asm, parse uint, listener bool, wait uint=NO, clock uint=NO) uint:
  if listener: a.patch_cbnz_here(bind_fail, 0)
  a.patch_cbnz_here(rejected, 0); a.mov_reg(0, 19); svc(a, SYS_CLOSE)
  if timed: a.patch_cbnz_here(limit, 9)
- a.patch_cbnz_here(port, 9); a.patch_tbnz_here(invalid, 0, 63); a.patch_tbnz_here(no_fd, 0, 63)
+ a.patch_cbnz_here(port, 9)
+ if listener: a.patch_tbnz_here(invalid, 0, 63)
+ else: a.patch_cbz_here(invalid, 0)
+ a.patch_tbnz_here(no_fd, 0, 63)
  a.movn(0, 0, 0); a.patch_b_here(ok); _restore(a, 32, 1); p
 
 _port(a *Asm) uint:

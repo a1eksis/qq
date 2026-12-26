@@ -3,7 +3,7 @@ import rv_common.*
 import rv64_asm: fence, lr_d, sc_d, amoswap_d
 import ast: NO
 import rv64_rt: syscall, retry
-import linux_abi.*
+import linux_abi.*; import linux_ipv6
 
 _lr_w(a *Asm, rd, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, 0, 11))
 _sc_w(a *Asm, rd, rs2, rs1 uint) uses alloc: a.emit(enc_r(0x2f, rd, 2, rs1, rs2, 15))
@@ -89,19 +89,29 @@ _finish_connect(a *Asm, wait_pos uint):
  a.patch_j_here(ready); a.mv(A0, S1); a.li(A1, 4); a.li(A2, 0); syscall(a, SYS_FCNTL)
  a.patch_j_here(done); a.patch_j_here(blocking)
 
-// A0/A1 host, A2 port, A3 timeout for the timed entry. The sockaddr_in is reused
+// A0/A1 host, A2 port, A3 timeout for the timed entry. The socket address is reused
 // for the pending connection's pollfd and SO_ERROR.
-pkg socket(a *Asm, parse uint, listener bool, wait_pos, clock uint) uses alloc:
- timed = wait_pos != NO; limit = NO; any = NO; clock_fail = NO
+pkg socket(a *Asm, parse uint, listener bool, wait_pos, clock uint, parse6 uint=NO) uses alloc:
+ timed = wait_pos != NO; limit = NO; clock_fail = NO
  if timed:
   a.srli(T0, A3, 31); limit = a.b_fwd(BR_NE, T0, ZERO); a.mv(S2, A3)
  a.srli(T0, A2, 16); port_err = a.b_fwd(BR_NE, T0, ZERO)
  a.li(T0, 2); a.sd(T0, SP, 0); a.sd(ZERO, SP, 8)
  a.srli(T0, A2, 8); a.sb(T0, SP, 2); a.sb(A2, SP, 3)
- if listener: any = a.b_fwd(BR_EQ, A1, ZERO)
- a.call_pos(parse); invalid = a.b_fwd(BR_LT, A0, ZERO); a.sw(A0, SP, 4)
- if listener: a.patch_j_here(any)
- a.li(A0, 2); a.li(A1, 1 | O_CLOEXEC); a.li(A2, 0)
+ invalid = NO
+ if listener:
+  any = a.b_fwd(BR_EQ, A1, ZERO); a.call_pos(parse)
+  invalid = a.b_fwd(BR_LT, A0, ZERO); a.sw(A0, SP, 4)
+  a.patch_j_here(any); a.li(A0, 2)
+ else:
+  a.mv(S1, A0); a.sd(A1, SP, linux_ipv6.SCOPE_OFFSET); a.call_pos(parse)
+  v6 = a.b_fwd(BR_LT, A0, ZERO); a.sw(A0, SP, 4); ready_addr = a.j_fwd()
+  a.patch_j_here(v6); a.mv(A0, S1); a.ld(A1, SP, linux_ipv6.SCOPE_OFFSET)
+  a.addi(A2, SP, linux_ipv6.ADDR_OFFSET); a.call_pos(parse6); invalid = a.b_fwd(BR_EQ, A0, ZERO)
+  a.li(T0, linux_ipv6.AF_INET6); a.sh(T0, SP, 0)
+  a.sw(ZERO, SP, 4); a.sw(ZERO, SP, linux_ipv6.SCOPE_OFFSET)
+  a.patch_j_here(ready_addr); a.lhu(A0, SP, 0)
+ a.li(A1, 1 | O_CLOEXEC); a.li(A2, 0)
  if timed:
   plain = a.b_fwd(BR_EQ, S2, ZERO); a.li(A1, 1 | O_NONBLOCK | O_CLOEXEC); a.patch_j_here(plain)
  syscall(a, SYS_SOCKET); no_fd = a.b_fwd(BR_LT, A0, ZERO); a.mv(S1, A0)
@@ -110,7 +120,11 @@ pkg socket(a *Asm, parse uint, listener bool, wait_pos, clock uint) uses alloc:
  if listener:
   a.li(A1, 1); a.li(A2, 2); a.addi(A3, SP, 16); a.sw(A1, SP, 16); a.li(A4, 4)
   syscall(a, SYS_SETSOCKOPT) // SO_REUSEADDR is best effort.
- a.mv(A0, S1); a.mv(A1, SP); a.li(A2, 16); syscall(a, if listener: SYS_BIND else: SYS_CONNECT)
+ a.mv(A0, S1); a.mv(A1, SP); a.li(A2, 16)
+ if !listener:
+  a.lhu(T0, SP, 0); a.li(T1, linux_ipv6.AF_INET6)
+  a.bcc(BR_NE, T0, T1, 2); a.li(A2, linux_ipv6.SOCKADDR_BYTES)
+ syscall(a, if listener: SYS_BIND else: SYS_CONNECT)
  if timed: _finish_connect(a, wait_pos)
  rejected = a.b_fwd(BR_LT, A0, ZERO)
  if listener { a.mv(A0, S1); a.li(A1, SOMAXCONN); syscall(a, SYS_LISTEN) }

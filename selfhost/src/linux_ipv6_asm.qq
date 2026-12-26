@@ -1,0 +1,99 @@
+/// Leaf instruction adapters for the shared Linux IPv6 literal parser.
+import ast: NO
+import x64_asm; import a64_asm; import rv_common
+
+pkg const EQ = 0
+pkg const NE = 1
+pkg const LT = 2
+pkg const GE = 3
+
+pkg struct Branch: off, cc uint
+pkg struct X64: a *x64_asm.Asm
+pkg struct A64: a *a64_asm.Asm
+pkg struct RV64: a *rv_common.Asm
+
+// The first three registers carry input pointer, length and output pointer.
+const XR uint[9] = [x64_asm.RDI, x64_asm.RSI, x64_asm.RDX, x64_asm.RCX, x64_asm.R8, x64_asm.R9, x64_asm.R10, x64_asm.R11, x64_asm.RAX]
+const RR uint[9] = [rv_common.A0, rv_common.A1, rv_common.A2, rv_common.A3, rv_common.A4, rv_common.A5, rv_common.A6, rv_common.A7, rv_common.T0]
+const XC uint[4] = [x64_asm.CC_E, x64_asm.CC_NE, x64_asm.CC_B, x64_asm.CC_AE]
+const AC uint[4] = [a64_asm.CC_EQ, a64_asm.CC_NE, a64_asm.CC_LO, a64_asm.CC_HS]
+const RC uint[4] = [rv_common.BR_EQ, rv_common.BR_NE, rv_common.BR_LTU, rv_common.BR_GEU]
+
+pkg X64.pos() uint: a.pos()
+pkg X64.mov(d, s uint) uses alloc: a.mov_rr(XR[d], XR[s])
+pkg X64.set(d, n uint) uses alloc: a.mov_ri64(XR[d], n)
+pkg X64.add(d, s uint) uses alloc: a.add(XR[d], XR[s])
+pkg X64.sub(d, s uint) uses alloc: a.sub(XR[d], XR[s])
+pkg X64.addi(d, n uint) uses alloc: a.add_i(XR[d], n as int)
+pkg X64.subi(d, n uint) uses alloc: a.sub_i(XR[d], n as int)
+pkg X64.ori(d, n uint) uses alloc: a.or_i(XR[d], n as int)
+pkg X64.shl(d, n uint) uses alloc: a.shl_i(XR[d], n)
+pkg X64.shr(d, n uint) uses alloc: a.shr_i(XR[d], n)
+pkg X64.load(d, p, off uint) uses alloc: a.load(XR[d], XR[p], off as int, 1)
+pkg X64.store(p, off, s uint) uses alloc: a.store(XR[p], off as int, XR[s], 1)
+pkg X64.branch(cc, x, y uint, to uint=NO) Branch uses alloc:
+ a.cmp(XR[x], XR[y]); _branch(cc, to)
+pkg X64.branch_i(cc, x, n uint, to uint=NO) Branch uses alloc:
+ a.cmp_i(XR[x], n as int); _branch(cc, to)
+X64._branch(cc, to uint) Branch uses alloc:
+ if to == NO: return Branch{a.jcc_rel32(XC[cc]), cc}
+ a.jcc_pos(XC[cc], to); Branch{NO, cc}
+pkg X64.jump(to uint=NO) Branch uses alloc:
+ if to == NO: return Branch{a.jmp_rel32(), NO}
+ a.jmp_pos(to); Branch{NO, NO}
+pkg X64.patch(b Branch): a.patch_here(b.off)
+pkg X64.finish(ok bool) uses alloc:
+ if ok: a.mov_ri64(x64_asm.RAX, 1)
+ else: a.xor32(x64_asm.RAX, x64_asm.RAX)
+ a.ret_()
+
+pkg A64.pos() uint: a.pos()
+pkg A64.mov(d, s uint) uses alloc: a.mov_reg(d, s)
+pkg A64.set(d, n uint) uses alloc: a.movz(d, n, 0)
+pkg A64.add(d, s uint) uses alloc: a.add(d, d, s)
+pkg A64.sub(d, s uint) uses alloc: a.sub(d, d, s)
+pkg A64.addi(d, n uint) uses alloc: a.add_imm(d, d, n)
+pkg A64.subi(d, n uint) uses alloc: a.sub_imm(d, d, n)
+pkg A64.ori(d, n uint) uses alloc { a.movz(9, n, 0); a.orr(d, d, 9) }
+pkg A64.shl(d, n uint) uses alloc: a.lsl_imm(d, d, n)
+pkg A64.shr(d, n uint) uses alloc: a.lsr_imm(d, d, n)
+pkg A64.load(d, p, off uint) uses alloc: a.ldr_uoff(d, p, 1, off)
+pkg A64.store(p, off, s uint) uses alloc: a.str_uoff(s, p, 1, off)
+pkg A64.branch(cc, x, y uint, to uint=NO) Branch uses alloc:
+ a.cmp(x, y); _branch(cc, to)
+pkg A64.branch_i(cc, x, n uint, to uint=NO) Branch uses alloc:
+ a.cmp_imm(x, n); _branch(cc, to)
+A64._branch(cc, to uint) Branch uses alloc:
+ if to == NO: return Branch{a.reserve(), AC[cc]}
+ a.b_cc(AC[cc], (to as int) - (a.pos() as int)); Branch{NO, cc}
+pkg A64.jump(to uint=NO) Branch uses alloc:
+ if to == NO: return Branch{a.reserve(), NO}
+ a.b((to as int) - (a.pos() as int)); Branch{NO, NO}
+pkg A64.patch(b Branch):
+ if b.cc == NO: a.patch_b_here(b.off)
+ else: a.patch_cc_here(b.off, b.cc)
+pkg A64.finish(ok bool) uses alloc { a.movz(0, ok as uint, 0); a.ret() }
+
+pkg RV64.pos() uint: a.pos()
+pkg RV64.mov(d, s uint) uses alloc: a.mv(RR[d], RR[s])
+pkg RV64.set(d, n uint) uses alloc: a.li(RR[d], n)
+pkg RV64.add(d, s uint) uses alloc: a.add(RR[d], RR[d], RR[s])
+pkg RV64.sub(d, s uint) uses alloc: a.sub(RR[d], RR[d], RR[s])
+pkg RV64.addi(d, n uint) uses alloc: a.addi(RR[d], RR[d], n as int)
+pkg RV64.subi(d, n uint) uses alloc: a.addi(RR[d], RR[d], 0 - (n as int))
+pkg RV64.ori(d, n uint) uses alloc: a.ori(RR[d], RR[d], n as int)
+pkg RV64.shl(d, n uint) uses alloc: a.slli(RR[d], RR[d], n)
+pkg RV64.shr(d, n uint) uses alloc: a.srli(RR[d], RR[d], n)
+pkg RV64.load(d, p, off uint) uses alloc: a.lbu(RR[d], RR[p], off as int)
+pkg RV64.store(p, off, s uint) uses alloc: a.sb(RR[s], RR[p], off as int)
+pkg RV64.branch(cc, x, y uint, to uint=NO) Branch uses alloc: _branch(cc, RR[x], RR[y], to)
+pkg RV64.branch_i(cc, x, n uint, to uint=NO) Branch uses alloc:
+ a.li(rv_common.T1, n); _branch(cc, RR[x], rv_common.T1, to)
+RV64._branch(cc, x, y, to uint) Branch uses alloc:
+ if to == NO: return Branch{a.b_fwd(RC[cc], x, y), cc}
+ a.b_pos(RC[cc], x, y, to); Branch{NO, cc}
+pkg RV64.jump(to uint=NO) Branch uses alloc:
+ if to == NO: return Branch{a.j_fwd(), NO}
+ a.j_pos(to); Branch{NO, NO}
+pkg RV64.patch(b Branch): a.patch_j_here(b.off)
+pkg RV64.finish(ok bool) uses alloc { a.li(rv_common.A0, ok as uint); a.ret() }

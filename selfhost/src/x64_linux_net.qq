@@ -1,7 +1,7 @@
 /// Linux x86-64 TCP and poll thunks.
 import x64_asm.*; import x64_rt_linux.*
 import ast: NO
-import x64_linux_signal; import x64_linux_reactor
+import x64_linux_signal; import x64_linux_reactor; import linux_ipv6
 import linux_abi: SOMAXCONN, SIG_STATE_INSTALL, SIG_STATE_PENDING, SIG_STATE_READ_FD
 import linux_abi: SIG_STATE_MAP_LOCK, SIG_STATE_FREE_HEAD, SIG_STATE_BUCKETS, SIG_BUCKET_COUNT
 import linux_abi: SIG_NODE_KEY_A, SIG_NODE_KEY_B, SIG_NODE_KIND, SIG_NODE_GATE, SIG_NODE_REFS, SIG_NODE_NEXT, SIG_NODE_SIZE, SIG_SLAB_NODES, SIG_SLAB_SIZE
@@ -25,9 +25,10 @@ emit(a *Asm,used uint,pos *Vec<uint>,alloc_pos,free_pos,signal_off uint) uses al
   parse=_ipv4(a)
   if rt_bit(used,RT_TCP_LISTEN): pos[RT_TCP_LISTEN]=_socket(a,parse,true)
   if rt_bit(used,RT_TCP_CONN):
+   parse6=linux_ipv6.emit_x64(a)
    pos[RT_TCP_CONN]=a.pos()
    if timed { a.xor32(RCX,RCX); pos[RT_TCP_TIMED]=a.pos() }
-   _=_socket(a,parse,false,if timed: wait else: 0,clock)
+   _=_socket(a,parse,false,if timed: wait else: 0,clock,parse6)
  if rt_bit(used,RT_TCP_PORT): pos[RT_TCP_PORT]=_port(a)
  if rt_bit(used,RT_TCP_ACCEPT): pos[RT_TCP_ACCEPT]=_accept(a,signal_off,wait,gate_acquire,gate_release)
  if rt_bit(used,RT_FD_NB): pos[RT_FD_NB]=_nonblock(a)
@@ -187,37 +188,52 @@ _finish_connect(a *Asm,wait uint):
  a.patch_here(ready); a.mov_rr(RDI,R12); a.mov_ri64(RSI,4); a.xor32(RDX,RDX); sys(a,_FCNTL)
  a.patch_here(done); a.patch_here(blocking)
 
-_socket(a *Asm,parse uint,listener bool,wait uint=0,clock uint=0) uint:
+_socket(a *Asm,parse uint,listener bool,wait uint=0,clock uint=0,parse6 uint=NO) uint:
  timed=wait!=0
- p=prolog(a,1,R12,0,0,24)
+ p=prolog(a,1,R12,0,0,if listener:24 else:40)
  limit=0
  if timed:
   a.cmp_i(RCX,2147483647); limit=a.jcc_rel32(CC_A)
-  a.store(RSP,16,RCX,4)
+  a.store(RSP,32,RCX,4)
  a.cmp_i(RDX,65535); port=a.jcc_rel32(CC_A)
  a.mov_ri64(RAX,2); a.store(RSP,0,RAX,8)
  a.bswap32(RDX); a.shr_i(RDX,16); a.store(RSP,2,RDX,2)
  a.mov_ri64(RAX,0); a.store(RSP,8,RAX,8)
  any=0
  if listener { a.test_(RSI,RSI); any=a.jcc_rel32(CC_E) }
- a.call_pos(parse); a.test_(RAX,RAX); invalid=a.jcc_rel32(CC_S)
- a.store(RSP,4,RAX,4)
- if listener: a.patch_here(any)
- a.mov_ri64(RDI,2); a.mov_ri64(RSI,1|_CLOEXEC)
+ else { a.mov_rr(R12,RDI); a.store(RSP,linux_ipv6.SCOPE_OFFSET,RSI,8) }
+ a.call_pos(parse); a.test_(RAX,RAX)
+ invalid=0
+ if listener:
+  invalid=a.jcc_rel32(CC_S); a.store(RSP,4,RAX,4); a.patch_here(any)
+  a.mov_ri64(RDI,2)
+ else:
+  v6=a.jcc_rel32(CC_S); a.store(RSP,4,RAX,4); ready=a.jmp_rel32()
+  a.patch_here(v6); a.mov_rr(RDI,R12); a.load(RSI,RSP,linux_ipv6.SCOPE_OFFSET,8)
+  a.lea(RDX,RSP,linux_ipv6.ADDR_OFFSET); a.call_pos(parse6)
+  a.test_(RAX,RAX); invalid=a.jcc_rel32(CC_E)
+  a.mov_ri64(RAX,linux_ipv6.AF_INET6); a.store(RSP,0,RAX,2)
+  a.xor32(RAX,RAX); a.store(RSP,4,RAX,4); a.store(RSP,linux_ipv6.SCOPE_OFFSET,RAX,4)
+  a.patch_here(ready); a.load(RDI,RSP,0,2)
+ a.mov_ri64(RSI,1|_CLOEXEC)
  if timed:
-  a.load(RAX,RSP,16,4); a.test_(RAX,RAX); plain=a.jcc_rel32(CC_E)
+  a.load(RAX,RSP,32,4); a.test_(RAX,RAX); plain=a.jcc_rel32(CC_E)
   a.or_i(RSI,_NONBLOCK as int); a.patch_here(plain)
  a.mov_ri64(RDX,0); sys(a,_SOCKET)
  a.test_(RAX,RAX); no_fd=a.jcc_rel32(CC_S); a.mov_rr(R12,RAX)
  clock_fail=0
  if timed:
-  a.load(R9,RSP,16,4); a.test_(R9,R9); blocking=a.jcc_rel32(CC_E)
+  a.load(R9,RSP,32,4); a.test_(R9,R9); blocking=a.jcc_rel32(CC_E)
   a.call_pos(clock); a.test_(RAX,RAX); clock_fail=a.jcc_rel32(CC_S)
   a.imul_i(R9,R9,1000000); a.add(R9,RAX); a.patch_here(blocking)
  if listener:
   a.mov_rr(RDI,R12); a.mov_ri64(RSI,1); a.mov_ri64(RDX,2)
   a.lea(R10,RSP,16); a.store(R10,0,RSI,4); a.mov_ri64(R8,4); sys(a,_SETSOCKOPT)
- a.mov_rr(RDI,R12); a.mov_rr(RSI,RSP); a.mov_ri64(RDX,16); sys(a,if listener: _BIND else: _CONNECT)
+ a.mov_rr(RDI,R12); a.mov_rr(RSI,RSP); a.mov_ri64(RDX,16)
+ if !listener:
+  a.load(RAX,RSP,0,2); a.mov_ri64(R10,linux_ipv6.SOCKADDR_BYTES)
+  a.cmp_i(RAX,linux_ipv6.AF_INET6); a.cmovcc(CC_E,RDX,R10)
+ sys(a,if listener: _BIND else: _CONNECT)
  if timed: _finish_connect(a,wait)
  a.test_(RAX,RAX); rejected=a.jcc_rel32(CC_S)
  if listener:

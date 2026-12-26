@@ -1,0 +1,79 @@
+/// Shared numeric IPv6 parser for the zero-libc Linux socket thunks.
+import linux_ipv6_asm: X64, A64, RV64, EQ, NE, LT, GE
+import x64_asm; import a64_asm; import rv_common
+
+pkg const AF_INET6 = 10
+pkg const SOCKADDR_BYTES = 28
+pkg const ADDR_OFFSET = 8
+pkg const SCOPE_OFFSET = 24
+
+pkg emit_x64(a *x64_asm.Asm) uint uses alloc { e = X64{a}; _emit(&e) }
+pkg emit_a64(a *a64_asm.Asm) uint uses alloc { e = A64{a}; _emit(&e) }
+pkg emit_rv64(a *rv_common.Asm) uint uses alloc { e = RV64{a}; _emit(&e) }
+
+_P=0; _END=1; _LIMIT=2; _OUT=3; _GAP=4; _START=5; _VALUE=6; _BYTE=7; _TMP=8
+
+// Parse (ptr, len, output) into 16 network-order bytes. Return 1 on success.
+// The two cursors stop at their limits. An optional :: records where the
+// tail must be moved to make room for at least one zero group.
+_emit<T>(e *T) uint uses alloc:
+ p = e.pos(); enter = e.jump()
+ bad = e.pos(); e.finish(false); e.patch(enter)
+ e.branch_i(LT, _END, 2, bad); e.branch_i(GE, _END, 46, bad)
+ e.add(_END, _P); e.mov(_OUT, _LIMIT); e.addi(_LIMIT, 16); e.set(_GAP, 0)
+ e.load(_BYTE, _P, 0); head = e.branch_i(NE, _BYTE, ':')
+ e.addi(_P, 1); e.load(_BYTE, _P, 0); e.branch_i(NE, _BYTE, ':', bad)
+ e.addi(_P, 1); e.mov(_GAP, _OUT); e.patch(head)
+ group = e.pos()
+ end1 = e.branch(EQ, _P, _END); e.branch(EQ, _OUT, _LIMIT, bad)
+ e.mov(_START, _P); e.set(_VALUE, 0)
+ digit = e.pos()
+ e.load(_BYTE, _P, 0); colon = e.branch_i(EQ, _BYTE, ':'); v4 = e.branch_i(EQ, _BYTE, '.')
+ e.mov(_TMP, _P); e.sub(_TMP, _START); e.branch_i(GE, _TMP, 4, bad)
+ e.subi(_BYTE, '0'); decimal = e.branch_i(LT, _BYTE, 10)
+ e.addi(_BYTE, '0'); e.ori(_BYTE, 32); e.subi(_BYTE, 'a')
+ e.branch_i(GE, _BYTE, 6, bad); e.addi(_BYTE, 10); e.patch(decimal)
+ e.shl(_VALUE, 4); e.add(_VALUE, _BYTE); e.addi(_P, 1); e.branch(NE, _P, _END, digit)
+ e.patch(colon); e.branch(EQ, _P, _START, bad)
+ e.mov(_BYTE, _VALUE); e.shr(_BYTE, 8)
+ e.store(_OUT, 0, _BYTE); e.store(_OUT, 1, _VALUE); e.addi(_OUT, 2)
+ end2 = e.branch(EQ, _P, _END); e.addi(_P, 1); e.branch(EQ, _P, _END, bad)
+ e.load(_BYTE, _P, 0); e.branch_i(NE, _BYTE, ':', group)
+ e.branch_i(NE, _GAP, 0, bad); e.mov(_GAP, _OUT); e.addi(_P, 1); e.jump(group)
+ e.patch(v4); _ipv4_tail(e, bad)
+ e.patch(end1); e.patch(end2)
+ _complete(e, bad); p
+
+// A dotted-decimal suffix consumes two groups and must end the input.
+_ipv4_tail<T>(e *T, bad uint) uses alloc:
+ e.mov(_P, _START); e.mov(_TMP, _LIMIT); e.subi(_TMP, 4)
+ e.branch(LT, _TMP, _OUT, bad); e.set(_START, 4)
+ octet = e.pos()
+ e.branch(EQ, _P, _END, bad)
+ e.load(_VALUE, _P, 0); e.subi(_VALUE, '0'); e.branch_i(GE, _VALUE, 10, bad)
+ e.addi(_P, 1)
+ digit = e.pos()
+ last = e.branch(EQ, _P, _END)
+ e.load(_BYTE, _P, 0); dot = e.branch_i(EQ, _BYTE, '.')
+ e.branch_i(EQ, _VALUE, 0, bad) // Reject multi-digit octets with a leading zero.
+ e.subi(_BYTE, '0'); e.branch_i(GE, _BYTE, 10, bad)
+ e.mov(_TMP, _VALUE); e.shl(_TMP, 3); e.shl(_VALUE, 1)
+ e.add(_VALUE, _TMP); e.add(_VALUE, _BYTE); e.branch_i(GE, _VALUE, 256, bad)
+ e.addi(_P, 1); e.jump(digit)
+ e.patch(dot); e.branch_i(EQ, _START, 1, bad)
+ e.store(_OUT, 0, _VALUE); e.addi(_OUT, 1); e.addi(_P, 1); e.subi(_START, 1); e.jump(octet)
+ e.patch(last); e.branch_i(NE, _START, 1, bad)
+ e.store(_OUT, 0, _VALUE); e.addi(_OUT, 1)
+
+_complete<T>(e *T, bad uint) uses alloc:
+ compressed = e.branch_i(NE, _GAP, 0)
+ e.branch(NE, _OUT, _LIMIT, bad); e.finish(true)
+ e.patch(compressed); e.branch(EQ, _OUT, _LIMIT, bad)
+ move = e.pos()
+ fill = e.branch(EQ, _OUT, _GAP)
+ e.subi(_OUT, 1); e.subi(_LIMIT, 1)
+ e.load(_BYTE, _OUT, 0); e.store(_LIMIT, 0, _BYTE); e.jump(move)
+ e.patch(fill); e.set(_BYTE, 0)
+ zero = e.pos()
+ e.subi(_LIMIT, 1); e.store(_LIMIT, 0, _BYTE); e.branch(NE, _LIMIT, _GAP, zero)
+ e.finish(true)

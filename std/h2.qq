@@ -136,17 +136,20 @@ H2Resp.header(name str) ?str { ps=hdr_buf.as_str(); for h in hdrs { if h.nlen==n
 /// Releases the headers and body, invalidating borrowed views.
 H2Resp.close() uses alloc { hdr_buf.close(); hdrs.close(); body.close() }
 /// Plaintext HTTP/2 (`h2c`) client connection.
-struct H2Conn: c net.TcpStream, next_sid, peer_max_frame, local_max_frame, peer_conn_win, peer_init_win, local_max_hdr_list, local_conn_win, local_init_win, _local_table, _peer_table, goaway_last word, _peer_max_hdr_list uint, dt hpack.DynTable, _peer_has_hdr_limit, dead, _acked, _paused, _resize, got_goaway bool
+struct H2Conn:
+ c net.TcpStream, next_sid, peer_max_frame, local_max_frame, peer_conn_win, peer_init_win, local_max_hdr_list, local_conn_win, local_init_win word
+ _local_table, _local_table_floor, _peer_table, goaway_last word, _peer_max_hdr_list uint, dt hpack.DynTable
+ _peer_has_hdr_limit, _need_table_update, dead, _acked, _paused, _resize, got_goaway bool
 /// Connects to `host:port` and sends preface, ordered `SETTINGS`, optional `WINDOW_UPDATE` and `PRIORITY`.
 connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net: connect_h2c_timeout(host,port,cfg,net.DEFAULT_IO_TIMEOUT_MS)?
 /// Bounds the TCP handshake and preface write. DNS resolution cannot be interrupted.
 connect_h2c_timeout(host str,port uint,cfg *H2Config,timeout_ms int) H2Conn!net|badh2 uses alloc io net:
  dl=net.deadline_after(timeout_ms)?
  if cfg.settings.len>2730: fail badh2
- has_push=false; hdr_tbl=4096; lmf=16384; lmhl=_DEFAULT_MAX_HDR_LIST; liw=65535
+ has_push=false; hdr_tbl=4096; hdr_tbl_floor=4096; lmf=16384; lmhl=_DEFAULT_MAX_HDR_LIST; liw=65535
  for s in cfg.settings:
   id=s.id as uint; sv=s.val as uint; id!=0 else badh2
-  if id==SET_HDR_TBL { if sv>1048576: fail badh2; hdr_tbl=sv }
+  if id==SET_HDR_TBL { if sv>1048576: fail badh2; hdr_tbl=sv; if sv<hdr_tbl_floor: hdr_tbl_floor=sv }
   elif id==SET_PUSH { sv==0 else badh2; has_push=true }
   elif id==SET_NO_RFC7540 { sv<=1 else badh2 }
   elif id==SET_INIT_WIN { if sv>_MAX_WIN: fail badh2; liw=sv }
@@ -163,10 +166,10 @@ connect_h2c_timeout(host str,port uint,cfg *H2Config,timeout_ms int) H2Conn!net|
  if wu>0 { wb byte[4]; write_u32_be(wb[..],0,wu); encode_frame(&out,FT_WINUPD,0,0,wb[..] as str)? }
  for pr in cfg.priorities { pb byte[5]; write_u32_be(pb[..],0,((pr.dep as uint)&_MAX_WIN)|(if pr.excl: 0x8000_0000 else: 0)); pb[4]=pr.weight; encode_frame(&out,FT_PRIORITY,0,pr.sid,pb[..] as str)? }
  _=c.write_str_deadline(out.as_str(),dl)?; dt=hpack.dyn_table(4096)
- H2Conn{=c next_sid=1 peer_max_frame=16384 local_max_frame=lmf as word peer_conn_win=65535 peer_init_win=65535 local_max_hdr_list=lmhl as word local_conn_win=(65535+wu) as word local_init_win=liw as word _local_table=hdr_tbl as word _peer_table=4096 dt=dt _peer_max_hdr_list=0 _peer_has_hdr_limit=false}
+ H2Conn{=c next_sid=1 peer_max_frame=16384 local_max_frame=lmf as word peer_conn_win=65535 peer_init_win=65535 local_max_hdr_list=lmhl as word
+  local_conn_win=(65535+wu) as word local_init_win=liw as word _local_table=hdr_tbl as word _local_table_floor=hdr_tbl_floor as word _peer_table=4096 dt=dt}
 _strip_pad(s str,flags byte) ?str { if (flags&FL_PADDED)==0: return s; if s.len<1: return none; pl=s[0] as uint; if pl>s.len-1: none else: s[1..s.len-pl] }
 _valid_req(r *H2Req) bool: h2_hdr.valid_req(r.method,r.authority,r.scheme,r.path,r.body,r.hdr_buf.as_str(),&r.hdrs)
-
 /// Validates RFC 9113 §8.3.1 & §8.5 decoded HTTP/2 request header block (pseudo-header order, uniqueness, authority/path rules, and regular fields).
 validate_req_headers(pool str,hdrs *vec.Vec<hpack.Hdr>) bool: h2_hdr.validate_req_headers(pool,hdrs)
 // Send connection and stream credit in one write. A closed stream needs no further credit.
@@ -174,7 +177,6 @@ _send_winupd(c *net.TcpStream,sid word,inc uint,final bool,dl uint)!net uses io 
  wb byte[26]; _frame_header(wb[..],4,FT_WINUPD,0,0); write_u32_be(wb[..],9,inc)
  if !final { _frame_header(wb[13..],4,FT_WINUPD,0,sid); write_u32_be(wb[..],22,inc) }
  _=c.write_str_deadline(wb[..(if final: 13 else: 26)] as str,dl)?
-
 _send_body_chunk(c *net.TcpStream,sid word,body str,bo *uint,mfu,avail uint,conn_win,stream_win *int,dl uint)!net|badh2 uses alloc io net:
  ch=body.len-*bo; ch min=mfu; ch min=avail
  bo2=*bo+ch
@@ -277,7 +279,6 @@ H2Conn._next_frame(n *uint,dl uint,rx *_h2_recv.Reader) Frame!net|badh2|limit us
  *n<_MAX_RECV_FRAMES else limit; *n+=1
  if rx.partial() { ty,fl,id,pay=rx.next(&c,local_max_frame as uint,dl)?; return Frame{ty fl id pay} }
  read_frame_deadline(&c,local_max_frame as uint,dl) !eof: fail badh2
-
 // sid is zero while waiting to open the next stream.
 H2Conn._control(sid word,conn_win,stream_win *int,track_stream_window bool,f *Frame,goaway *uint,dl uint)!net|badh2 uses alloc io net:
  ps=f.payload.as_str()
@@ -286,7 +287,7 @@ H2Conn._control(sid word,conn_win,stream_win *int,track_stream_window bool,f *Fr
   if (f.flags&FL_ACK)!=0:
    ps.len==0&&!_acked else badh2
    // Raising the ceiling alone must not grow the selected HPACK table.
-   dt.ack_limit(_local_table as uint); _acked=true
+   dt.ack_limit(_local_table as uint); _need_table_update=_local_table_floor<dt.max_size; _acked=true
   else:
    (ps.len%6)==0 else badh2; o=0
    while o<=ps.len&&ps.len-o>=6:
@@ -326,11 +327,12 @@ H2Conn._proc_hdr(sid word,max_hl uint,method str,f *Frame,hblk *str.Buf,in_hdr,h
  *in_hdr=(f.flags&FL_END_HEADERS)==0
  if *in_hdr { hblk.push(ps); return }
  if hblk.len>0 { hblk.push(ps); ps=hblk.as_str() }
- if !h2_hdr.finish_hdrs(&dt,max_hl,ps,*hdr_es,method,got_hdr,got_end,interim,has_cl,cl_val,&resp.status,&resp.hdr_buf,&resp.hdrs):
+ required ?uint=if _need_table_update: _local_table_floor as uint else: none
+ if !h2_hdr.finish_hdrs(&dt,max_hl,ps,*hdr_es,method,got_hdr,got_end,interim,has_cl,cl_val,&resp.status,&resp.hdr_buf,&resp.hdrs,required):
   // Keep the previous error tag when a large block still fails after decoding.
   if ps.len>max_hl: fail limit
   fail badh2
- hblk.clear()
+ _need_table_update=false; hblk.clear()
 /// Releases the HPACK table and closes the TCP stream.
 H2Conn.close() uses alloc io { dt.close(); c.close() }
 

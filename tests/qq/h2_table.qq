@@ -11,13 +11,14 @@ _pair(cfg *h2.H2Config) (h2.H2Conn,net.TcpStream)!net|badh2 uses alloc io net:
  ln.poll_read(2000) else net
  (cli,ln.accept()?)
 
-_response(cap word,ack bool,block str,split bool=false) bool!net|badh2|limit uses alloc io net:
+_response(cap word,ack bool,block str,split bool=false,restore ?word=none,again bool=false) bool!net|badh2|limit uses alloc io net:
  cfg=h2.H2Config{}; cfg.add_setting(h2.SET_HDR_TBL,cap)
+ if last=restore: cfg.add_setting(h2.SET_HDR_TBL,last)
  cli,srv=_pair(&cfg)?
  dl=net.deadline_after(2000)?
  pre byte[24]; srv.read_exact_deadline(pre[..],dl) !eof: return false
  initial=h2.read_frame_deadline(&srv,16384,dl) !eof: return false
- assert(initial.ftype==h2.FT_SETTINGS&&initial.payload.len==12&&initial.payload.as_str()[..2]=="\x00\x01")
+ assert(initial.ftype==h2.FT_SETTINGS&&initial.payload.len==(if restore==none: 12 else: 18)&&initial.payload.as_str()[..2]=="\x00\x01")
  h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?
  if ack: h2.write_frame_deadline(&srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl)?
  if split:
@@ -27,6 +28,10 @@ _response(cap word,ack bool,block str,split bool=false) bool!net|badh2|limit use
  rq=h2.request("GET","one.test","http","/")
  rs=cli.send_timeout(&cfg,&rq,0,2000) !badh2: return false
  assert(rs.status==200)
+ if again:
+  h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,3,"\x88",dl)?
+  later=cli.send_timeout(&cfg,&rq,0,2000) !badh2: return false
+  assert(later.status==200)
  true
 
 test "Before ACK keeps the default table and rejects advertised growth":
@@ -41,6 +46,19 @@ test "After ACK the next field block must signal a required HPACK reduction":
  assert(_response(64,true,"\x3f\x21\x88",true)?)
  assert(!_response(64,true,"\x3f\x22\x88")?)
  assert(_response(0,true,"\x20\x88")? && !_response(0,true,"\x88")?)
+
+test "Repeated header table settings retain the smallest acknowledged size":
+ b=str.buf_new()
+ hpack.enc_int(&b,5,0x20,64); hpack.enc_int(&b,5,0x20,4096); hpack.enc_indexed(&b,8)
+ assert(_response(64,false,"\x88",restore=4096)?)
+ assert(_response(64,true,b.as_str(),true,restore=4096,again=true)?)
+ assert(!_response(64,true,"\x88",restore=4096)?)
+ b.clear()
+ hpack.enc_int(&b,5,0x20,65); hpack.enc_int(&b,5,0x20,64); hpack.enc_indexed(&b,8)
+ assert(!_response(64,true,b.as_str(),restore=4096)?)
+ b.clear()
+ hpack.enc_int(&b,5,0x20,4096); hpack.enc_int(&b,5,0x20,64); hpack.enc_indexed(&b,8)
+ assert(!_response(64,true,b.as_str(),restore=4096)?)
 
 test "Raising the HPACK limit permits growth without selecting a larger table":
  // This entry costs 32 + 1 + 4064 bytes. Index 62 can refer to it only after a resize.

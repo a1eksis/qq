@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Check that SCFG accepts the string-buffer handoff and invalidates old views."""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from safety_cfg_cutover import check_report
+
+ROOT = Path(__file__).resolve().parents[1]
+REUSE = '''import std/str
+f() bool uses alloc:
+ b=str.buf_from("buffer")
+ moved=b.take()
+ assert(b.len==0&&b.cap==0)
+ b.push("reused")
+ b.as_str()=="reused"&&moved.as_str()=="buffer"
+'''
+STALE = '''import std/str
+f() byte uses alloc:
+ b=str.buf_from("buffer")
+ view=b.as_str()
+ moved=b.take()
+ _=moved.len
+ view[0]
+'''
+
+
+def check(binary, path, sdk):
+    proc = subprocess.run(
+        [binary, "check", "--no-cache", "--json", "--safety-cfg-cutover", path],
+        cwd=ROOT, env=dict(os.environ, QQ_STD=str(sdk)), capture_output=True, text=True, timeout=60,
+    )
+    data = json.loads(proc.stdout)
+    check_report(data, proc.returncode, require_solver_work=True)
+    assert data["safety_cfg_cutover"]["frontend_ok"], (binary, path, data)
+    return data["safety_cfg_cutover"], data.get("errors", [])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage0", type=Path, default=ROOT / "target/release/qqc")
+    parser.add_argument("--selfhost", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--std", type=Path, default=ROOT / "std")
+    args = parser.parse_args()
+    sdk = args.std.resolve()
+    source = sdk / "str.qq"
+    lines = source.read_text().splitlines()
+    start, = [i for i, line in enumerate(lines, 1) if line.startswith("Buf.take(")]
+    end = next((i for i, line in enumerate(lines[start:], start + 1)
+                if line and not line[0].isspace()), len(lines) + 1)
+    with tempfile.TemporaryDirectory(prefix="qq_scfg_buf_take_") as tmp:
+        reuse, stale = (Path(tmp) / name for name in ("reuse.qq", "stale.qq"))
+        reuse.write_text(REUSE)
+        stale.write_text(STALE)
+        for compiler in (args.stage0.resolve(), args.selfhost.resolve()):
+            marker, errors = check(compiler, source, sdk)
+            body = [row for row in errors if Path(row["file"]).resolve() == source and start <= row["line"] < end]
+            assert not body, (compiler, body)
+            _, errors = check(compiler, reuse, sdk)
+            assert all(Path(row["file"]).name != reuse.name for row in errors), (compiler, errors)
+            _, errors = check(compiler, stale, sdk)
+            local = Counter((row["code"], row["line"], row["col"]) for row in errors
+                            if Path(row["file"]).name == stale.name)
+            assert local == {("E130", len(STALE.splitlines()), 2): 1}, (compiler, errors)
+            print(f"{compiler.name} checked {marker['fns_checked']} bodies and passed both caller checks")
+
+
+if __name__ == "__main__":
+    main()

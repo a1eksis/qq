@@ -384,33 +384,6 @@ _satisfies_iface(sm *Sema, sid uint, iid uint, fi uint, ln uint, col uint) uint:
   fids.push(fid)
  sm.add_iface_impl(iid, sid, &fids, SourceLoc{fi,ln,col})
 
-// Locate the first box only on error. Inaccessible methods can have no valid box.
-_iface_site(sm *Sema, ii, fid uint) (uint,uint,uint):
- fi=NO; ln=NO; col=NO
- for id..sm.einfo.len:
-  if sm.einfo[id].iface_impl!=ii: continue
-  e=&sm.ctx.exprs[id]
-  if e.file<fi || (e.file==fi && (e.line<ln || (e.line==ln && e.col<col))):
-   fi=e.file; ln=e.line; col=e.col
- if fi!=NO: return (fi,ln,col)
- f=&sm.fns[fid]
- (f.file,f.line,f.col)
-
-// Check each implementation once, after cleanup and closure effects settle.
-report_iface_effects(sm *Sema) uses alloc mem io:
- for ii..sm.iimpls.len:
-  imp=sm.iimpls[ii]; inf=sm.ifaces[imp.iid]
-  for j..inf.im_n:
-   im=sm.imethods[inf.im_s+j]; fid=sm.tids[imp.fids_s+j]
-   extra=safety_util.fn_eff(sm.fns[fid]) & EFF_ENF & ~im.eff
-   if extra==0: continue
-   fi,ln,col=_iface_site(sm,ii,fid)
-   eff=safety_util.fmt_eff(&sm.ctx.sp,extra)
-   receiver=sm.mk_struct(imp.sid)
-   msg=f"method '{sm.fmt_ty(receiver)}.{im.name}' performs effect(s) '{eff}' not declared on '{inf.name}'"
-   err_code(sm.ctx,"E116",fi,ln,col,sm.ctx.sp.take(&msg))
-   break
-
 _finish_iface_call(fc *chk.FnCtx, id uint, ex Expr, iid uint, mi uint) uint:
  im = fc.sm.imethods[fc.sm.ifaces[iid].im_s + mi]
  fc.eff |= im.eff

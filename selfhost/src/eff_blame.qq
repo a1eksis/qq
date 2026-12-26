@@ -1,4 +1,4 @@
-/// Causal provenance attribution for `E105` undeclared effect errors.
+/// Trace effect diagnostics to the operations that require them.
 import ast.*; import safety_util.*; import tys.*
 
 struct Origin: loc SourceLoc, reason str, cs, cn uint
@@ -404,6 +404,36 @@ _blame_len(fc *chk.FnCtx, root uint, site SourceLoc) Origin uses alloc mem:
    if _can_follow(sm, fi, ed, EFF_MEM) && set_has_add(&seen, ed.callee) { parent.set(ed.callee, fi); pending.push(ed.callee) }
  cs = sm.ctx.strs.len; sm.ctx.strs.push(_clean_fn_label(sm, root))
  Origin{site, "protected length access requires mem", cs, 1}
+
+// Locate the first box only on error. Inaccessible methods can have no valid box.
+_iface_effect_site(sm *Sema, ii uint) ?SourceLoc:
+ fi=NO; ln=NO; col=NO
+ for id..sm.einfo.len:
+  if sm.einfo[id].iface_impl!=ii: continue
+  e=&sm.ctx.exprs[id]
+  if e.file<fi || (e.file==fi && (e.line<ln || (e.line==ln && e.col<col))):
+   fi=e.file; ln=e.line; col=e.col
+ if fi!=NO: return SourceLoc{fi,ln,col}
+ none
+
+report_iface_effects(fc *chk.FnCtx) uses alloc mem io:
+ sm=fc.sm
+ for ii..sm.iimpls.len:
+  imp=sm.iimpls[ii]; inf=sm.ifaces[imp.iid]
+  for j..inf.im_n:
+   im=sm.imethods[inf.im_s+j]; fid=sm.tids[imp.fids_s+j]; f=sm.fns[fid]
+   extra=fn_eff(f) & EFF_ENF & ~im.eff
+   if extra==0: continue
+   eff=fmt_eff(&sm.ctx.sp,extra); receiver=sm.mk_struct(imp.sid)
+   msg=f"method '{sm.fmt_ty(receiver)}.{im.name}' performs effect(s) '{eff}' not declared on '{inf.name}'"
+   if at = _iface_effect_site(sm,ii):
+    orig=blame_fn_effect(fc,fid,extra)
+    if orig.loc.line==0:
+     reason=f"method effects include '{eff}'"
+     orig=Origin{loc=SourceLoc{f.file,f.line,f.col} reason=sm.ctx.sp.take(&reason)}
+    err_fix_at(sm.ctx,"E116",at.file,at.line,at.col,sm.ctx.sp.take(&msg),FX_NONE,0,"",origin=orig.loc,origin_reason=orig.reason,origin_cs=orig.cs,origin_cn=orig.cn)
+   else: err_code(sm.ctx,"E116",f.file,f.line,f.col,sm.ctx.sp.take(&msg))
+   break
 
 emit_fn_miss(fc *chk.FnCtx, fid, miss uint, hint str, site SourceLoc) uses alloc mem io:
  sm = fc.sm; f = sm.fns[fid]

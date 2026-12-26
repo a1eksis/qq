@@ -257,10 +257,15 @@ impl Checker<'_> {
                 if extra.is_empty() { continue; }
                 let receiver = self.types.intern(Ty::Struct(*sid));
                 let iface = &self.types.ifaces[iid.0 as usize];
-                let msg = format!("method '{}.{}' performs effect(s) '{}' not declared on '{}'", self.types.display(receiver), sig.name, extra.format(), iface.name);
+                let effects = extra.format();
+                let msg = format!("method '{}.{}' performs effect(s) '{effects}' not declared on '{}'", self.types.display(receiver), sig.name, iface.name);
                 let span = self.expr_iface_box.iter().filter(|&(_, &vt)| vt as usize == idx)
                     .map(|(&id, _)| arena.get_expr(id).1).min_by_key(|s| (s.file.0, s.start));
+                let origin = span.map(|_| self.blame_fn_effect(arena, fid.0 as usize, extra).unwrap_or_else(|| crate::span::EffectOrigin {
+                    span: sig.span, reason: format!("method effects include '{effects}'"), chain: Vec::new(),
+                }));
                 self.diags.error("E116", span.unwrap_or(sig.span), msg);
+                self.diags.items.last_mut().unwrap().origin = origin;
                 break;
             }
         }

@@ -1,0 +1,59 @@
+import ast; import lex; import prs; import chk; import tys
+import interp; import interp_mem; import interp_rt.*; import interp_word
+
+const _LANES = "(p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)"
+
+struct _Case: size, offset, hole, limit, steps, trap, value uint
+
+// Model one small live allocation so the outer interpreter can run this test too.
+_vm(sm *tys.Sema, n uint) Vm uses alloc:
+ chunks = vec.new<Chunk>(); chunks.push(Chunk{off=GLOB_BASE len=n cap=n live=true})
+ end = GLOB_BASE+n; bytes = end-MEM_BASE
+ Vm{sm=sm mem=vec.zeros<byte>(bytes) init_bm=vec.zeros<byte>((bytes+7)>>3) =chunks last_ci=0
+    stack_low=STACK_TOP sp=STACK_TOP fp=STACK_TOP stack_lim=STACK_LIM stack_top=STACK_TOP
+    hp=end ro_map=map.str_new() stdout=str.buf_new() stderr=str.buf_new() heap_start=GLOB_BASE ro_start=GLOB_BASE ro_hp=GLOB_BASE ro_end=GLOB_BASE cur_fn=ast.NO
+    fn_lay_s=vec.filled<uint>(sm.fns.len,ast.NO) fn_lay_sz=vec.zeros<uint>(sm.fns.len) fn_layout_mode=vec.zeros<byte>(sm.fns.len)}
+
+_run(sm *tys.Sema, fid uint, c _Case, control bool) uses alloc mem io sync net:
+ use vm = _vm(sm, c.size)
+ p = GLOB_BASE
+ for i..c.size: wr_u8(&vm, p+i, i+1)
+ if c.hole != ast.NO: interp_mem.mark_init(&vm, p+c.hole, 1, false)
+ // The identity cast in the control adds exactly one step without changing the read.
+ extra = if control: 1 else: 0
+ vm.steps = 0; vm.max_steps = c.limit+extra
+ vm.astack.push(p); vm.astack.push(c.offset)
+ interp.call_fn(&vm, fid, 0, 0, 2, 0)
+ assert((vm.fn_layout_mode[fid] == interp_word.WORD_LE) == !control)
+ assert(vm.steps == c.steps+extra && vm.code == c.trap)
+ if c.trap == 0: assert(vm.flow == FL_NONE && vm.ret_val == c.value && vm.trap_bt_n == 0)
+ else:
+  f = &vm.sm.fns[fid]; st = &vm.sm.ctx.stmts[vm.sm.ctx.ids[f.body_s]]
+  assert(vm.flow == FL_TRAP && vm.trap_bt_n == 1)
+  assert(vm.trap_bt[0].fid == fid && vm.trap_bt[0].line == st.line)
+
+_cases(sm *tys.Sema):
+ cases = [
+  _Case{size=9 offset=1 hole=ast.NO limit=68 steps=68 value=0x0908070605040302},
+  _Case{size=9 offset=1 hole=ast.NO limit=67 steps=67 trap=TRAP_LIMIT},
+  _Case{size=7 hole=ast.NO limit=100 steps=67 trap=TRAP_MEM},
+  _Case{size=7 hole=1 limit=100 steps=19 trap=TRAP_UNINIT},
+  _Case{size=9 offset=1 hole=7 limit=59 steps=59 trap=TRAP_UNINIT},
+  _Case{size=9 offset=1 hole=7 limit=58 steps=58 trap=TRAP_LIMIT},
+ ]
+ for c in cases:
+  _run(sm, 0, c, false)
+  _run(sm, 1, c, true)
+
+_parse_and_run(src str):
+ use ctx = ast.ctx_new()
+ ctx.files.push(ast.File{path="read.qq" =src})
+ toks = lex.lex_vec(&ctx, 0, src)
+ _ = prs.parse_module(&ctx, "app", 0, toks)
+ sm = chk.check(&ctx)
+ assert(ctx.errs == 0)
+ _cases(&sm)
+
+test "interpreter byte loads preserve the step budget and first trap":
+ use src = f"read_le(p const *byte,o uint) uint uses mem:\n {_LANES}\ncontrol(p const *byte,o uint) uint uses mem:\n ({_LANES}) as uint\n"
+ _parse_and_run(src.as_str())

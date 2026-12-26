@@ -1,0 +1,60 @@
+/// Exact-step interpreter evaluation of a fixed-width little-endian byte assembly.
+import ast.*; import tys.*; import interp_rt.*; import std/bytes
+
+WORD_LE = 2 as byte
+_STEPS = 67
+
+_pair_steps(sm *Sema, lhs, rhs, left uint) uint:
+ a = _expr_steps(sm, lhs, left - 1)
+ if a == 0: return 0
+ b = _expr_steps(sm, rhs, left - 1 - a)
+ if b == 0: return 0
+ 1 + a + b
+
+_expr_steps(sm *Sema, id, left uint) uint:
+ if left == 0 || drop_plan.has_temp(sm, id) || drop_plan.expr_acts(sm, id).1 != 0: return 0
+ ex = sm.ctx.exprs[id]; ei = sm.einfo[id]
+ if ei.fallible: return 0
+ if ex.kind == EK_IDENT: return if ei.rk == RK_LOCAL && ei.r1 < 2: 1 else: 0
+ if ei.rk != RK_NONE: return 0
+ if ex.kind == EK_INT: return if sm.tys[ei.ty].kind == K_INT: 1 else: 0
+ if ex.kind == EK_BINARY && ei.ty == T_U64 && (ex.a in BO_OR,BO_SHL,BO_ADD): return _pair_steps(sm, ex.b, ex.c, left)
+ if ex.kind == EK_INDEX && ei.ty == T_U8 && !ex.flag: return _pair_steps(sm, ex.a, ex.b, left)
+ if ex.kind == EK_CAST && ei.ty == T_U64 && sm.einfo[ex.b].ty == T_U8:
+  n = _expr_steps(sm, ex.b, left - 1)
+  return if n != 0: n + 1 else: 0
+ 0
+
+pkg matches(sm *Sema, fid uint) bool:
+ f = &sm.fns[fid]
+ if f.ret != T_U64 || f.par_n != 2 || f.nlocals != 2 || f.body_n != 1 || f.recv != NO || f.req_n != 0 || f.cap_n != 0: return false
+ pt = sm.tys[sm.fparams[f.par_s].ty]
+ if pt.kind != K_PTR || pt.a != T_U8 || sm.fparams[f.par_s + 1].ty != T_U64: return false
+ st = sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if st.kind != SK_EXPR: return false
+ e = sm.ctx.exprs[st.a]
+ if e.kind != EK_BINARY || e.a != BO_OR || sm.einfo[st.a].ty != T_U64: return false
+ // Seven OR nodes, four steps for the first lane and eight for each shifted lane.
+ if _expr_steps(sm, st.a, _STEPS) != _STEPS: return false
+ none_elided = vec.new<bool>()
+ l = bk_util.or_load(sm, e.b, e.c, T_U64, &none_elided, false)
+ none_elided.close()
+ l.width == 8 && !l.big && l.first.brk == RK_LOCAL && l.first.br1 == 0 && l.first.ilid == 1 && l.first.delta == 0
+
+pkg try_read(vm *Vm, dst uint) bool uses alloc mem:
+ if vm.mt != 0 || vm.borrows != 0 || vm.trace != 0 || vm.max_steps < _STEPS || vm.steps > vm.max_steps - _STEPS: return false
+ li = vm.last_ci
+ if li >= vm.chunks.len: return false
+ c = vm.chunks[li]
+ if !c.live || c.len < 8: return false
+ // Frame setup initialized both scalar parameters. Every guest byte must fit
+ // in the cached live allocation or the normal evaluator handles the read.
+ base = rd_u64(vm, loc_addr(vm, 0)); addr = base + rd_u64(vm, loc_addr(vm, 1))
+ if addr < base || addr < vm.heap_start || addr < c.off || addr - c.off > c.len - 8 || addr > MEM_END - 8 || addr + 8 > vm.hp: return false
+ o = addr - MEM_BASE; bi = o >> 3; shift = o & 7
+ bits = vm.init_bm[bi] as uint
+ if shift != 0: bits |= (vm.init_bm[bi + 1] as uint) << 8
+ if ((bits >> shift) & 0xff) != 0xff: return false
+ step_n(vm, _STEPS)
+ wr_u64(vm, dst, bytes.r_u64_le(vm.mem.ptr, o))
+ true

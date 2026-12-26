@@ -119,7 +119,7 @@ _rebase(table []u32,hs uint,base_p *uint):
 // Tokens pack the literal or length code in nine bits, five extra length bits,
 // the distance code in five bits and up to thirteen extra distance bits.
 // `base` maps the rolling buffer origin to the absolute input stream.
-_block<H>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u32) (uint,uint,uint) uses alloc:
+_block<H,B>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u32) (uint,uint,uint) uses alloc:
  chain_limit=if level<=1: _CHAIN_FAST elif level>=9: _CHAIN_BEST else: _CHAIN_MID
  blk_start=out.len; saved_bb=bb; saved_bn=bn
  lf uint[286]; df uint[30]; ll byte[286]; dl byte[30]; lc uint[286]; dc uint[30]
@@ -130,7 +130,7 @@ _block<H>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u32
  while hist<start&&hist+3<=n:
   h=_hash<H>(s,hist); absolute=base+hist; prev[absolute&_WMASK]=head[h]; head[h]=(absolute+1) as u32; hist++
  lazy=chain_limit>=_CHAIN_MID
- pending=0; pending_d=0; extra_bits=0; collisions=0
+ pending=0; pending_d=0; extra_bits=0; collisions=0; literal_cutoff=start+128
  while pos<n:
   ml=pending; dist=pending_d; pending=0; pending_d=0
   if n-pos>=3:
@@ -150,21 +150,22 @@ _block<H>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u32
     length_bits=clz(lf[254+ml]+1)-scale
     if cost<=length_bits+5+(_dist_code(dist)>>18): ml=0
    prev[absolute&_WMASK]=head[h]; head[h]=(absolute+1) as u32
-  deep=lazy&&(ml<8||ml<32&&n-pos>9&&bytes.read_u64_le(s,pos+1)==(s[pos+1] as uint)*0x0101010101010101)
-  // A smoothed frequency above 1/32 puts the leading literal within five bits.
-  if !deep&&chain_limit==_CHAIN_BEST&&ml<32&&lf[s[pos] as uint]>=(used_tokens+lf.len)>>5: deep=true
-  extra=if deep: 0 else: 1
-  if ml>=3&&ml<32&&n-pos>ml+1+extra:
-   key_next=_hash_key(s,pos+1); v=head[_hash_slot<H>(key_next)] as uint
-   if v>0&&base+pos+2-v<=_WSIZE:
-    look_chain=if !deep: _CHAIN_FAST elif chain_limit==_CHAIN_MID: _LOOK_MID else: chain_limit
-    lim=if n-pos>259: 258 else: n-pos-1
-    next_ml,next_d=_best<H>(s,base,pos+1,lim,v,ml+extra,key_next,head,prev,look_chain)
-    // A single extra byte rarely pays for both a literal and a much greater distance.
-    if next_d!=0&&(next_ml>ml+1||next_d<=dist*4):
-     // Reuse a winning deep search. Only a short probe needs another pass.
-     if deep||chain_limit==_CHAIN_FAST: { pending=next_ml; pending_d=next_d }
-     ml=0
+  if B.size==0||ml>=3&&ml<32&&n-pos>ml+1:
+   deep=lazy&&(ml<8||(B.size>0||ml<32)&&n-pos>9&&bytes.read_u64_le(s,pos+1)==(s[pos+1] as uint)*0x0101010101010101)
+   // A smoothed frequency above 1/32 puts the leading literal within five bits.
+   if !deep&&chain_limit==_CHAIN_BEST&&(B.size>0||ml<32)&&lf[s[pos] as uint]>=(used_tokens+lf.len)>>5: deep=true
+   extra=if deep: 0 else: 1
+   if (B.size>0||ml>=3&&ml<32)&&n-pos>ml+1+extra:
+    key_next=_hash_key(s,pos+1); v=head[_hash_slot<H>(key_next)] as uint
+    if v>0&&base+pos+2-v<=_WSIZE:
+     look_chain=if !deep: _CHAIN_FAST elif chain_limit==_CHAIN_MID: _LOOK_MID else: chain_limit
+     lim=if n-pos>259: 258 else: n-pos-1
+     next_ml,next_d=_best<H>(s,base,pos+1,lim,v,ml+extra,key_next,head,prev,look_chain)
+     // A single extra byte rarely pays for both a literal and a much greater distance.
+     if next_d!=0&&(next_ml>ml+1||next_d<=dist*4):
+      // Reuse a winning deep search. Only a short probe needs another pass.
+      if deep||chain_limit==_CHAIN_FAST: { pending=next_ml; pending_d=next_d }
+      ml=0
   if ml>=3:
    c=_len_code(ml); lsym=c&511; ds=_dist_code(dist); dsym=ds&31
    tokens[used_tokens]=((c&0x3fff)|((ds&0x3ffff)<<14)) as u32; used_tokens++
@@ -176,9 +177,21 @@ _block<H>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u32
      h=_hash_slot<H>(insert_key); absolute=base+p; prev[absolute&_WMASK]=head[h]; head[h]=(absolute+1) as u32; p++
      if p<end&&n-p>=3: insert_key=(insert_key>>8)|((s[p+2] as uint)<<16)
    pos=end
+   if B.size>0: literal_cutoff=pos+128
   else:
    b=s[pos] as uint; tokens[used_tokens]=b as u32; used_tokens++; lf[b]++
    pos++
+   if B.size>0&&pos>=literal_cutoff&&pending==0:
+    // Continue emitting literals while the normal chain search would find no candidate.
+    while pos<n:
+     b=s[pos] as uint
+     if n-pos>=3:
+      h=_hash<H>(s,pos); absolute=base+pos; link=head[h] as uint; budget=chain_limit
+      while link>0&&absolute+1-link<=_WSIZE&&budget>0&&(s[link-1-base] as uint)!=b:
+       link=prev[(link-1)&_WMASK] as uint; budget--
+      if link>0&&absolute+1-link<=_WSIZE&&budget>0: break
+      prev[absolute&_WMASK]=head[h]; head[h]=(absolute+1) as u32
+     tokens[used_tokens]=b as u32; used_tokens++; lf[b]++; pos++
  lf[256]++
  has_dist=false
  for i..30: if df[i]>0: has_dist=true
@@ -257,7 +270,7 @@ _block<H>(s str,start uint,out *str.Buf,bfinal,bb,bn,level,base uint,table []u32
 /// Writes one dynamic-Huffman block and preserves the pending bit state.
 pkg block_into(s str,out *str.Buf,bfinal,bb,bn,level uint) (uint,uint) uses alloc:
  use table=_window(s.len,_HSIZE)
- bits,width,_=_block<u32[_HSIZE]>(s,0,out,bfinal,bb,bn,level,0,table[..])
+ bits,width,_=_block<u32[_HSIZE],byte[0]>(s,0,out,bfinal,bb,bn,level,0,table[..])
  (bits,width)
 
 // Rebuild live links in stream order. The next block inserts the two straddling triples.
@@ -275,8 +288,10 @@ pkg history_block_into(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,tab
  hs=_head_count(table.len); _rebase(table[..],hs,base_p)
  // Specialize hash slots for the two table lengths before entering the block loop.
  collisions=0
- if hs==_STREAM_HSIZE: bb,bn,collisions=_block<u32[_STREAM_HSIZE]>(s,start,out,bfinal,bb,bn,level,*base_p,table[..])
- else: bb,bn,collisions=_block<u32[_HSIZE]>(s,start,out,bfinal,bb,bn,level,*base_p,table[..])
+ if hs==_STREAM_HSIZE:
+  if 1<level<9: bb,bn,collisions=_block<u32[_STREAM_HSIZE],byte[1]>(s,start,out,bfinal,bb,bn,level,*base_p,table[..])
+  else: bb,bn,collisions=_block<u32[_STREAM_HSIZE],byte[0]>(s,start,out,bfinal,bb,bn,level,*base_p,table[..])
+ else: bb,bn,collisions=_block<u32[_HSIZE],byte[0]>(s,start,out,bfinal,bb,bn,level,*base_p,table[..])
  if bfinal==0:
   // Grow once when recent queries traverse at least one false link per eight input bytes.
   if hs==_HSIZE&&collisions>=_CHUNK/8: _grow_window(s,*base_p,table)

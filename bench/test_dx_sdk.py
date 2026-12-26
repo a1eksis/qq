@@ -226,6 +226,46 @@ def check_modules(qq, qqc, work):
     assert "# units" in doc and "# local" in doc and "# mathlib" not in doc, doc
 
 
+def check_serve_reparse(qq, work):
+    standard = work / "standard"
+    standard.mkdir(parents=True)
+    entry = standard / "main.qq"
+    source = "import std/str\nmain() uses alloc:\n use b=str.buf_new()\n _=b.as_str().len\n"
+    entry.write_text(source, encoding="utf-8")
+    with session(qq, standard, "main.qq", raw=True) as query:
+        refs = "refs str.is_space"
+        before = json.loads(same(query, refs))["out"]
+        assert before and {r["file"] for r in before} == {"std/str.qq"}, before
+        entry.write_text(source + " b.missing()\n", encoding="utf-8")
+        errors = json.loads(same(query, "c"))["errors"]
+        hint, = [e for e in errors if e["code"] == "E109"]
+        assert hint["msg"].endswith("(see 'qq std str')"), hint
+        assert json.loads(same(query, refs))["out"] == before
+
+    local = work / "local"
+    (local / "std").mkdir(parents=True)
+    sdk = local / "sdk"
+    sdk.mkdir()
+    (local / "std/local.qq").write_text("emit(): print_u(1)\n", encoding="utf-8")
+    (sdk / "local.qq").write_text("emit(): print_u(2)\n", encoding="utf-8")
+    (sdk / "choose.qq").write_text("import std/local as c\nrun() uses io: c.emit()\n", encoding="utf-8")
+    entry = local / "main.qq"
+    imports = "import std/local as project\nimport std/choose as sdk\n"
+    body = "main() uses io:\n project.emit()\n sdk.run()\n"
+    entry.write_text(imports + body, encoding="utf-8")
+    with session(qq, local, "main.qq", std=sdk, raw=True) as query:
+        refs = "refs emit"
+        before = json.loads(same(query, refs))["out"]
+        expected = {"./std/local.qq", "std/local.qq"}
+        assert {r["file"] for r in before} == {"main.qq", "std/choose.qq"}, before
+        initial = json.loads(same(query, "c"))
+        assert {e["file"] for e in initial["errors"] if e["code"] == "E105"} == expected, initial
+        entry.write_text(imports + "count=1\n" + body, encoding="utf-8")
+        changed = json.loads(same(query, "c"))
+        assert {e["file"] for e in changed["errors"] if e["code"] == "E105"} == expected, changed
+        assert {r["file"] for r in json.loads(same(query, refs))["out"]} == {"main.qq", "std/choose.qq"}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -235,4 +275,5 @@ if __name__ == "__main__":
         tools = args.qq.resolve(), args.qqc and args.qqc.resolve()
         check(*tools, Path(tmp).resolve())
         check_modules(*tools, Path(tmp).resolve() / "modules")
+        check_serve_reparse(tools[0], Path(tmp).resolve() / "reshape")
     print("SDK diagnostic and repair paths passed")

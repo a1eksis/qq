@@ -20,19 +20,20 @@ Plan.matches(ctx const *Ctx,i uint,path,name,src str,trusted,sdk_fallback bool) 
 
 // Reparse a changed suffix for fresh node IDs. Reuse only the source-derived
 // names of byte-identical modules seen in the same order.
-struct Saved: path,name str, trusted,sdk_fallback bool, origin word, first,n,prelude uint
+struct Saved: path,name,sdk_name str, trusted,sdk_fallback bool, origin word, first,n,prelude uint
 struct Tail: rows Vec<Saved>, names Vec<str>, copy Pool, end uint
 
-Tail.save(plan const *Plan,ctx *Ctx,start uint) uses alloc:
+Tail.save(plan const *Plan,ctx *Ctx,start uint,keep_labels bool=false) uses alloc:
  if ctx.files.len!=plan.edges.len || start+1>=plan.edges.len: return
  end=plan.edges.len
  for j..plan.edges.len-start:
   i=plan.edges.len-1-j; m=ctx.mods[i]; e=plan.edges[i]; f=ctx.files[i]
   at=names.len
   for k..e.n: names.push(copy.dup(plan.names[e.first+k]))
-  rows.push(Saved{copy.dup(f.path),copy.dup(m.name),m.is_std,m.sdk_fallback,m.origin,at,e.n,e.prelude})
-  // The path belongs to the parser pool. The independently owned bytes survive rewind.
-  ctx.files[i].path=""
+  sdk_name=if keep_labels: copy.dup(f.sdk_name) else: ""
+  rows.push(Saved{copy.dup(f.path),copy.dup(m.name),sdk_name,m.is_std,m.sdk_fallback,m.origin,at,e.n,e.prelude})
+  // The file path and SDK label belong to the parser pool.
+  ctx.files[i].path=""; ctx.files[i].sdk_name=""
 
 Tail.reuse(old,path,name,src str,trusted bool,refs *Vec<str>) uint uses alloc:
  p=rows.pop() else return NO
@@ -131,7 +132,7 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
 // bytes in the same order, retaining only file identities and import edges.
 Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch) bool uses alloc mem io:
  tail=Tail{copy=pool_new()}
- tail.save(self,ctx,0)
+ tail.save(self,ctx,0,keep_labels=true)
  if tail.end==0: return false
  targets=vec.with_cap<uint>(ctx.imports.len)
  for imp in ctx.imports: targets.push(imp.target)
@@ -139,7 +140,8 @@ Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch) bo
  use r=vec.new<str>()
  for i..tail.end:
   p=tail.rows[tail.end-i-1]
-  path=ctx.sp.dup(p.path); ctx.files[i].path=path
+  path=ctx.sp.dup(p.path); sdk_name=ctx.sp.dup(p.sdk_name)
+  ctx.files[i].path=path; ctx.files[i].sdk_name=sdk_name
   name=ctx.sp.dup(p.name)
   if i==0:
    for f in Counts.fields: _append_raw(f.ptr(ctx),f.ptr(root))

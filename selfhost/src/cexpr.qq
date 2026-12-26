@@ -141,8 +141,12 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  elif k == EK_TRY:
   fc.sm.einfo[id].rk = RK_NONE // A later pass may discover that the call is fallible.
   ty = check_expr_m(fc, ex.a, exp, 2 | (mode & 12) | _peer(mode))
-  if fc.in_defer && fc.report && (fc.sm.einfo[ex.a].fallible || fc.sm.is_opt(ty)): err_code(ctx,"E116",ex.file,ex.line,ex.col,"'?' cannot exit a 'defer' block")
-  if !fc.sm.einfo[ex.a].fallible && fc.sm.is_opt(ty): ty = tuple_chk.check_opt_try(fc, id, ex, ty)
+  fallible = fc.sm.einfo[ex.a].fallible
+  if fc.in_defer && fc.report && (fallible || fc.sm.is_opt(ty)):
+   msg = if fallible: "'?' cannot exit a 'defer' block" else:
+    "optional '?' cannot return 'none' from a 'defer' block (use '??' for a local fallback)"
+   err_code(ctx, "E116", ex.file, ex.line, ex.col, msg)
+  if !fallible && fc.sm.is_opt(ty): ty = tuple_chk.check_opt_try(fc, id, ex, ty)
   else: err_payload.propagate(fc,fc.sm.einfo[ex.a],ex)
  elif k == EK_COALESCE:
   if fc.sm.ctx.exprs[ex.a].kind == EK_NONE && exp == NO:

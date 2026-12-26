@@ -199,10 +199,13 @@ impl Checker<'_> {
             }
             Expr::Try(inner) => {
                 let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc | peer);
-                if ctx.in_defer && ctx.report && (self.expr_has_err[inner.0 as usize] || self.types.is_opt(it)) {
-                    self.diags.error("E116", span, "'?' cannot exit a 'defer' block");
+                let fallible = self.expr_has_err[inner.0 as usize];
+                if ctx.in_defer && ctx.report && (fallible || self.types.is_opt(it)) {
+                    let msg = if fallible { "'?' cannot exit a 'defer' block" }
+                        else { "optional '?' cannot return 'none' from a 'defer' block (use '??' for a local fallback)" };
+                    self.diags.error("E116", span, msg);
                 }
-                if self.expr_has_err[inner.0 as usize] && let Some(errs) = self.expr_err.get(inner).cloned() {
+                if fallible && let Some(errs) = self.expr_err.get(inner).cloned() {
                     self.propagate_errors(ctx, &errs, span);
                     it
                 } else if self.types.is_opt(it) { self.check_opt_try(ctx, id, it, span) }

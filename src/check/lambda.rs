@@ -266,7 +266,7 @@ impl Checker<'_> {
         let is_test = ctx.fn_id.is_some_and(|fid| self.fns[fid.0 as usize].is_test);
         let ok = is_test || ctx.fn_id.is_some_and(|fid| matches!(self.types.get(self.fns[fid.0 as usize].ret), Ty::Opt(_)));
         if !ok {
-            if ctx.report {
+            if ctx.report && !ctx.in_defer {
                 let opt = self.types.display(it);
                 let msg = if let Some(fid) = ctx.fn_id {
                     let ret = self.fns[fid.0 as usize].ret;

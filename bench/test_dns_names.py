@@ -27,6 +27,7 @@ EXPECTED = Counter((str(SOURCES[0]), name) for name in (
     "DNS decoding rejects SRV target compression forbidden by RFC 2782",
     "Valid uncompressed SRV targets remain compression pointer sources",
     "DNS rejects malformed A and AAAA RDATA lengths",
+    "DNS preserves non-IN A and AAAA data",
     "DNS message decoder validates CNAME RDATA",
     "DNS message decoder validates MX RDATA",
     "DNS message decoder validates SRV RDATA",

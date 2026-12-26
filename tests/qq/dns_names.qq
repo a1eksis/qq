@@ -178,6 +178,20 @@ test "DNS rejects malformed A and AAAA RDATA lengths":
    _ = dns.decode(w.as_str()) !bad_dns { rejected = true }
    assert(rejected)
 
+test "DNS preserves non-IN A and AAAA data":
+ chaos = "\x05chaos\x00\x00\x0f"
+ opaque = "\x01\x00\x02"
+ // RFC 1034 §3.6 gives Chaos A a domain name and a 16-bit address.
+ msg = dns.Message{}
+ msg.add_answer(dns.record("node.chaos", dns.TYPE_A, 3, 60, chaos))
+ msg.add_answer(dns.record("node.test", dns.TYPE_AAAA, 0xff00, 60, opaque))
+ wire = dns.encode_message(&msg)?
+ decoded = dns.decode(wire)?
+ a = decoded.answer(0) else trap()
+ assert(a.rclass == 3 && a.rtype == dns.TYPE_A && a.rdata_bytes() == chaos)
+ aaaa = decoded.answer(1) else trap()
+ assert(aaaa.rclass == 0xff00 && aaaa.rtype == dns.TYPE_AAAA && aaaa.rdata_bytes() == opaque)
+
 test "RFC 5952 recommends mixed notation for IPv4-mapped AAAA values":
  assert(dns.format_ipv6("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xc0\x00\x02\x01")? == "::ffff:192.0.2.1")
  assert(dns.format_ipv6("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff")? == "::ffff:255.255.255.255")

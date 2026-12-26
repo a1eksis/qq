@@ -5,7 +5,7 @@ I32 = 0x7f; I64 = 0x7e; F32 = 0x7d; F64 = 0x7c; FUNCREF = 0x70; VOID = 0x40
 
 // Fixed memory layout, global indices, and trap codes
 RODATA_BASE = 0x1000; STACK_SIZE = 4194304; PAGE_SIZE = 65536
-GLOB_SP = 0; GLOB_ERR = 1; GLOB_HP = 2; GLOB_FL = 3
+GLOB_SP = 0; GLOB_ERR = 1; GLOB_HP = 2; GLOB_FL = 3; GLOB_FL_BOUND = 4
 TRAP_DIV0 = 0x10; TRAP_UNHANDLED = 0x11; TRAP_OOM = 0x12
 
 // Section IDs
@@ -236,6 +236,9 @@ _alloc_block(b *Buf, trap_fn uint, has_fl, resize bool) uses alloc:
  lget(b, size); i32c(b, 15); op(b, I32_ADD); i32c(b, -16); op(b, I32_AND); ltee(b, 1)
  op(b, I32_EQZ); op(b, IF); op(b, VOID); i32c(b, 16); lset(b, 1); op(b, END)
  if has_fl:
+  // No free block can satisfy a request above this bound.
+  op(b, BLOCK); op(b, VOID)
+  lget(b, 1); gget(b, GLOB_FL_BOUND); op(b, I32_GT_U); br_if(b, 0)
   gget(b, GLOB_FL); lset(b, 2); i32c(b, 0); lset(b, 3)
   op(b, BLOCK); op(b, VOID); op(b, LOOP); op(b, VOID)
   lget(b, 2); op(b, I32_EQZ); br_if(b, 1)
@@ -244,10 +247,13 @@ _alloc_block(b *Buf, trap_fn uint, has_fl, resize bool) uses alloc:
   lget(b, 2); mem_op(b, I32_LD, 0, 4); gset(b, GLOB_FL)
   op(b, ELSE); lget(b, 3); lget(b, 2); mem_op(b, I32_LD, 0, 4); mem_op(b, I32_ST, 0, 4); op(b, END)
   lget(b, 2); i32c(b, 16); op(b, I32_ADD)
-  if resize: br(b, 3) else: op(b, RET)
+  if resize: br(b, 4) else: op(b, RET)
   op(b, END)
   lget(b, 2); lset(b, 3); lget(b, 2); mem_op(b, I32_LD, 0, 4); lset(b, 2)
   br(b, 0); op(b, END); op(b, END)
+  // After a miss, every free capacity is at least 16 bytes below the aligned request.
+  lget(b, 1); i32c(b, 16); op(b, I32_SUB); gset(b, GLOB_FL_BOUND)
+  op(b, END)
  // Reuse the old header only if the payload ends at the heap cursor.
  if resize:
   lget(b, 0); i32c(b, 16); op(b, I32_SUB); gget(b, GLOB_HP)
@@ -268,10 +274,13 @@ emit_alloc(sec *Buf, trap_fn uint, has_fl bool) uses alloc mem:
  op(&b, END); put_body(sec, &b)
 
 emit_free(sec *Buf) uses alloc mem:
- b = str.buf_with_cap(32); b.push_byte(0)
+ b = str.buf_with_cap(64); b.push_byte(0)
  lget(&b, 0); op(&b, I32_EQZ); op(&b, IF); op(&b, VOID); op(&b, RET); op(&b, END)
  lget(&b, 0); i32c(&b, 16); op(&b, I32_SUB); ltee(&b, 0); gget(&b, GLOB_FL); mem_op(&b, I32_ST, 0, 4)
- lget(&b, 0); gset(&b, GLOB_FL); op(&b, END); put_body(sec, &b); b.close()
+ lget(&b, 0); gset(&b, GLOB_FL)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); ltee(&b, 0); gget(&b, GLOB_FL_BOUND); op(&b, I32_GT_U)
+ op(&b, IF); op(&b, VOID); lget(&b, 0); gset(&b, GLOB_FL_BOUND); op(&b, END)
+ op(&b, END); put_body(sec, &b); b.close()
 
 emit_realloc(sec *Buf, af, ff, trap_fn uint) uses alloc mem:
  use b = str.buf_with_cap(288)

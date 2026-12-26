@@ -40,6 +40,7 @@ import tempfile
 from pathlib import Path
 
 from bundled_c_fixture import check_bundled_c_library
+from test_kv_recovery import MODE_PROG as KV_RECOVERY_SOURCE, check_windows_binary
 
 ROOT = Path(__file__).resolve().parent.parent
 STD_DIR = ROOT / "std"
@@ -287,9 +288,11 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
         sqrt_src = tmp / "sqrt_check.qq"
         sync_src = tmp / "sync_threads.qq"
         trap_src = tmp / "trap_oob.qq"
+        kv_src = tmp / "kv_recovery.qq"
         sqrt_src.write_text(SQRT_CHECK_SRC, encoding="utf-8")
         sync_src.write_text(SYNC_THREADS_SRC, encoding="utf-8")
         trap_src.write_text(TRAP_OOB_SRC, encoding="utf-8")
+        kv_src.write_text(KV_RECOVERY_SOURCE, encoding="utf-8")
 
         hello_src = ROOT / "examples" / "hello.qq"
         ui_src = ROOT / "examples" / "ui_demo.qq"
@@ -314,7 +317,11 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
             target_programs = programs
             if target == "x86_64-windows":
                 # The Linux differential job cannot exercise Windows separators.
-                target_programs = [*programs, ("fs_mkdir_all_paths", ROOT / "tests/qq/fs_mkdir_all_paths.qq")]
+                target_programs = [
+                    *programs,
+                    ("fs_mkdir_all_paths", ROOT / "tests/qq/fs_mkdir_all_paths.qq"),
+                    ("kv_recovery", kv_src),
+                ]
             for name, src in target_programs:
                 out_bin = subdir / f"{name}{ext}"
                 cmd = [str(qq), "build", "-t", target, "--release", "--verify-output", str(src), "-o", str(out_bin)]
@@ -841,6 +848,12 @@ def main(argv: list[str] | None = None) -> int:
             rc = _verify_native_dir(Path(args.dir), ext=".exe", label="win-x64")
             if rc != 0:
                 return rc
+            kv_binary = Path(args.dir).resolve() / "kv_recovery.exe"
+            if not kv_binary.is_file():
+                raise AssertionError(f"win-x64: missing binary {kv_binary}")
+            with tempfile.TemporaryDirectory(prefix="qq_win_kv_") as td:
+                check_windows_binary(kv_binary, Path(td), dict(os.environ))
+            print("  PASS  win-x64/kv_recovery: recovery, compaction and append")
             return _verify_windows_dll(Path(args.dir))
         if args.verify_linux:
             if not args.dir or not args.arch:

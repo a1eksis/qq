@@ -17,6 +17,7 @@ from pathlib import Path
 from test_sys_stdlib import run
 
 ROOT = Path(__file__).resolve().parent.parent
+WAL_HEADER = b"QQKV0001"
 MODE_PROG = '''import std/fs
 import std/kv
 main() int uses io alloc:
@@ -81,7 +82,7 @@ int ftruncate(int fd, off_t length) {
 
 
 def prepare_mode(path: Path) -> None:
-    path.write_bytes(b"QQKV0001torn-tail")
+    path.write_bytes(WAL_HEADER + b"torn-tail")
     if os.name == "posix":
         path.chmod(0o600)
 
@@ -91,6 +92,11 @@ def check_mode(path: Path) -> None:
         assert path.stat().st_mode & 0o777 == 0o600, oct(path.stat().st_mode)
         new_path = path.with_name(path.name + ".new")
         assert new_path.stat().st_mode & 0o777 == 0o600, oct(new_path.stat().st_mode)
+
+
+def put_frame(key: bytes, value: bytes) -> bytes:
+    body = struct.pack("<BII", 1, len(key), len(value)) + key + value
+    return body + struct.pack("<I", zlib.crc32(body))
 
 
 def build(qq: Path, source: Path, target: str, output: Path, tmp: Path, env: dict) -> None:
@@ -116,7 +122,7 @@ def check_targets(qq: Path, source: Path, tmp: Path, env: dict) -> None:
         check_mode(path)
         if os.name == "posix" and os.geteuid() == 0:
             zero = tmp / f"zero_{target}.wal"
-            zero.write_bytes(b"QQKV0001")
+            zero.write_bytes(WAL_HEADER)
             zero.chmod(0)
             run([*prefix, binary, zero, "zero-mode"], tmp, env)
             assert zero.stat().st_mode & 0o777 == 0
@@ -133,6 +139,25 @@ def check_targets(qq: Path, source: Path, tmp: Path, env: dict) -> None:
         print(f"PASS mode preservation {target}")
 
 
+def check_windows_binary(binary: Path, tmp: Path, env: dict, *, wine: str | None = None) -> None:
+    path = tmp / "windows recovery.wal"
+    prepare_mode(path)
+    command = [binary, path]
+    if wine is not None:
+        windows_path = "Z:" + str(path).replace("/", "\\")
+        command = [wine, binary, windows_path]
+    result = run(command, tmp, env)
+    assert not result.stdout and (wine is not None or not result.stderr), result
+    expected = {
+        "": WAL_HEADER + put_frame(b"k", b"v"),
+        ".new": WAL_HEADER,
+        ".dual": WAL_HEADER + put_frame(b"k1", b"v1") + put_frame(b"k2", b"v2"),
+    }
+    for suffix, contents in expected.items():
+        wal = path.with_name(path.name + suffix)
+        assert wal.read_bytes() == contents, f"{wal.name}: unexpected WAL contents"
+
+
 def check_wine(qq: Path, source: Path, tmp: Path, env: dict) -> None:
     wine = shutil.which("wine64")
     if wine is None and Path("/usr/lib/wine/wine64").is_file():
@@ -142,14 +167,9 @@ def check_wine(qq: Path, source: Path, tmp: Path, env: dict) -> None:
         return
     binary = tmp / "kv_windows.exe"
     build(qq, source, "x86_64-windows", binary, tmp, env)
-    path = tmp / "windows.wal"
-    path.write_bytes(b"QQKV0001torn-tail")
     wine_env = dict(env, WINEPREFIX=str(tmp / "wineprefix"), WINEARCH="win64", WINEDEBUG="-all")
     try:
-        windows_path = "Z:" + str(path).replace("/", "\\")
-        run([wine, binary, windows_path], tmp, wine_env)
-        assert path.stat().st_size == 23
-        assert path.with_name(path.name + ".dual").stat().st_size == 42
+        check_windows_binary(binary, tmp, wine_env, wine=wine)
     finally:
         server = Path(wine).with_name("wineserver64")
         if server.is_file():
@@ -171,8 +191,7 @@ def check_partial_writes(qq: Path, tmp: Path, env: dict) -> None:
     import resource
     source = tmp / "partial.qq"
     source.write_text(PARTIAL_PROG)
-    body = struct.pack("<BII", 1, 3, 3) + b"oldone"
-    original = b"QQKV0001" + body + struct.pack("<I", zlib.crc32(body))
+    original = WAL_HEADER + put_frame(b"old", b"one")
     targets = ["native"]
     if platform.machine() == "x86_64":
         targets.append("x86_64-linux")

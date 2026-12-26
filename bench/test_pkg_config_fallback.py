@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Check pkg-config and pkgconf fallback behavior with fake tool installations."""
+import argparse
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(qq: Path, args: list[str], cwd: Path, env: dict[str, str], code: int = 0):
+    p = subprocess.run([str(qq), *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=60)
+    assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+
+def check(qq: Path) -> None:
+    compiler = shutil.which("clang")
+    linker = shutil.which("ld")
+    if compiler and linker:
+        with tempfile.TemporaryDirectory(prefix="qq-link-pkgconf-fallback-") as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"), QQ_STD=str(ROOT / "std"))
+            (root / "qq.toml").write_text('[link]\npkg_config = ["probe"]\n')
+            (root / "src").mkdir()
+            (root / "src" / "main.qq").write_text("main() int: 0\n")
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            (fake_bin / "clang").symlink_to(Path(compiler).resolve())
+            (fake_bin / "ld").symlink_to(Path(linker).resolve())
+            marker = root / "pkgconf-ran"
+            pkgconf = fake_bin / "pkgconf"
+            pkgconf.write_text(f'#!/bin/sh\nprintf x > "{marker}"\nprintf "%s\\n" "-lm"\n')
+            pkgconf.chmod(0o755)
+            fallback_env = dict(env, PATH=str(fake_bin))
+            run(qq, ["build", "-t", "native", "-o", str(root / "fallback")], root, fallback_env)
+            assert marker.exists(), "pkgconf fallback was not queried"
+
+        with tempfile.TemporaryDirectory(prefix="qq-link-pkg-config-unlaunchable-") as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"), QQ_STD=str(ROOT / "std"))
+            (root / "qq.toml").write_text('[link]\npkg_config = ["probe"]\n')
+            (root / "src").mkdir()
+            (root / "src" / "main.qq").write_text("main() int: 0\n")
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            (fake_bin / "clang").symlink_to(Path(compiler).resolve())
+            (fake_bin / "ld").symlink_to(Path(linker).resolve())
+            unavailable_pkg_config = fake_bin / "pkg-config"
+            unavailable_pkg_config.write_text("#!/bin/sh\nexit 8\n")
+            unavailable_pkg_config.chmod(0o644)
+            marker = root / "pkgconf-ran"
+            pkgconf = fake_bin / "pkgconf"
+            pkgconf.write_text(f'#!/bin/sh\nprintf x > "{marker}"\nprintf "%s\\n" "-lm"\n')
+            pkgconf.chmod(0o755)
+            fallback_env = dict(env, PATH=str(fake_bin))
+            run(qq, ["build", "-t", "native", "-o", str(root / "fallback")], root, fallback_env)
+            assert marker.exists(), "pkgconf did not replace an unlaunchable pkg-config"
+
+    with tempfile.TemporaryDirectory(prefix="qq-link-pkg-config-failure-") as tmp:
+        root = Path(tmp)
+        env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"), QQ_STD=str(ROOT / "std"))
+        (root / "qq.toml").write_text('[link]\npkg_config = ["probe"]\n')
+        (root / "src").mkdir()
+        (root / "src" / "main.qq").write_text("main() int: 0\n")
+        fake_bin = root / "fake-bin"
+        fake_bin.mkdir()
+        marker = root / "pkgconf-should-not-run"
+        pkg_config = fake_bin / "pkg-config"
+        pkg_config.write_text("#!/bin/sh\nexit 7\n")
+        pkg_config.chmod(0o755)
+        pkgconf = fake_bin / "pkgconf"
+        pkgconf.write_text(f'#!/bin/sh\nprintf x > "{marker}"\nprintf "%s\\n" "-lm"\n')
+        pkgconf.chmod(0o755)
+        failed_env = dict(env, PATH=str(fake_bin))
+        p = run(qq, ["build", "-t", "native", "-o", str(root / "failed")], root, failed_env, 1)
+        assert "link_pkg_config_failed:probe" in p.stderr, p.stderr
+        assert not marker.exists(), "pkgconf masked a launched pkg-config failure"
+
+    with tempfile.TemporaryDirectory(prefix="qq-link-pkgconf-failure-") as tmp:
+        root = Path(tmp)
+        env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"), QQ_STD=str(ROOT / "std"))
+        (root / "qq.toml").write_text('[link]\npkg_config = ["probe"]\n')
+        (root / "src").mkdir()
+        (root / "src" / "main.qq").write_text("main() int: 0\n")
+        fake_bin = root / "fake-bin"
+        fake_bin.mkdir()
+        marker = root / "pkgconf-ran"
+        pkgconf = fake_bin / "pkgconf"
+        pkgconf.write_text(f'#!/bin/sh\nprintf x > "{marker}"\nexit 9\n')
+        pkgconf.chmod(0o755)
+        failed_env = dict(env, PATH=str(fake_bin))
+        p = run(qq, ["build", "-t", "native", "-o", str(root / "failed")], root, failed_env, 1)
+        assert "link_pkg_config_failed:probe" in p.stderr, p.stderr
+        assert marker.exists(), "pkgconf fallback was not launched"
+
+    with tempfile.TemporaryDirectory(prefix="qq-link-pkg-tools-missing-") as tmp:
+        root = Path(tmp)
+        env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"), QQ_STD=str(ROOT / "std"), PATH="")
+        (root / "qq.toml").write_text('[link]\npkg_config = ["probe"]\n')
+        (root / "src").mkdir()
+        (root / "src" / "main.qq").write_text("main() int: 0\n")
+        p = run(qq, ["build", "-t", "native", "-o", str(root / "missing")], root, env, 1)
+        assert "link_pkg_config_unavailable:probe" in p.stderr, p.stderr
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin" / "qq")
+    args = parser.parse_args()
+    check(args.qq.resolve())
+    print("PASS pkg-config fallback and failure diagnostics")

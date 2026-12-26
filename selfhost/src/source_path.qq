@@ -15,6 +15,9 @@ volume(p str) uint:
  while i<p.len && p[i]!='/': i++
  if i>share: i else: 0
 
+pkg is_absolute(p str) bool:
+ (p.len>0&&p[0]=='/')||volume(p)>0||(has_drive(p)&&p.len>=3&&p[2]=='\\')||(p.len>=2&&p[0]=='\\'&&p[1]=='\\')
+
 _ambiguous(p str) bool:
  has_drive(p) || str.starts_with(p,"//") || str.contains(p,"\\")
 
@@ -230,16 +233,21 @@ assign_origins(ctx *ast.Ctx,sp *Pool,q const *Vec<load.QMod>,seen const *map.Str
   id=if ids[i]==ast.NO: 0 as word else: ids[i]
   if ctx.mods[i].origin!=id { ctx.mods[i].origin=id; plan.changed=true }
 
-run_static_ar(sp *Pool, is_mac, is_win bool, link_out, tmp_o str) int uses io alloc mem:
+run_static_ar(sp *Pool, is_mac, is_win bool, link_out str, objects const []str) int uses io alloc mem:
+ if objects.len == 0: return -1
  if is_mac:
-  ar_av str[6] = ["libtool", "-static", "-D", "-o", link_out, tmp_o]
-  return os.exec(ar_av[..])
+  use ar_av = vec.with_cap<str>(5 + objects.len)
+  ar_av.push("libtool"); ar_av.push("-static"); ar_av.push("-D"); ar_av.push("-o"); ar_av.push(link_out)
+  ar_av.extend_slice(objects)
+  return os.exec(ar_av.as_slice())
  rw = on_windows()
  ar = if rw: resolve_win_tool(sp, "ar") else: "ar"
- ar_d str[4] = [ar, "rcsD", link_out, tmp_o]
- rc = if ar.len > 0: os.exec(ar_d[..]) else: -1
- if (is_win || rw) && rc == -1 { ar_d[0] = if rw: resolve_win_tool(sp, "llvm-ar") else: "llvm-ar"; rc = if ar_d[0].len > 0: os.exec(ar_d[..]) else: -1 }
- if rc > 0 { ar_d[1] = "rcs"; rc = os.exec(ar_d[..]) }
+ use ar_av = vec.with_cap<str>(3 + objects.len)
+ ar_av.push(ar); ar_av.push("rcsD"); ar_av.push(link_out)
+ ar_av.extend_slice(objects)
+ rc = if ar.len > 0: os.exec(ar_av.as_slice()) else: -1
+ if (is_win || rw) && rc == -1 { ar_av[0] = if rw: resolve_win_tool(sp, "llvm-ar") else: "llvm-ar"; rc = if ar_av[0].len > 0: os.exec(ar_av.as_slice()) else: -1 }
+ if rc > 0 { ar_av[1] = "rcs"; rc = os.exec(ar_av.as_slice()) }
  if (is_win || rw) && rc == -1: io.eprintln("qq build: -t staticlib requires ar or llvm-ar on PATH outside current directory")
  rc
 
@@ -294,3 +302,9 @@ check_sdk_version(sp *Pool, sdir str) str uses io alloc mem:
  if ver.len == 0 || ver == want: return ""
  b = f"qq: incompatible stdlib in '{sdir}' (SDK version '{ver}', compiler version '{want}'), update QQ_STD or reinstall qq"
  sp.take(&b)
+
+test "source path absolute detection keeps drive and UNC roots":
+ assert(is_absolute("/tmp"))
+ assert(is_absolute("C:/tmp")&&is_absolute("C:\\tmp"))
+ assert(is_absolute("\\\\server\\share"))
+ assert(!is_absolute("tmp")&&!is_absolute("C:tmp"))

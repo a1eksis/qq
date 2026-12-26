@@ -1,0 +1,65 @@
+/// Lexical cache path checks with a narrow allowance for the stock macOS temp aliases.
+import pool.*; import source_path
+
+_drive_relative(p str) bool:
+ source_path.has_drive(p)&&(p.len<3||!(p[2]=='/'||p[2]=='\\'))
+
+_join_raw(sp *Pool,a,b str) str uses alloc mem:
+ if a.len==0||a==".": return sp.dup(b)
+ if b.len==0: return sp.dup(a)
+ if a[a.len-1]=='/': return join2(sp,a,b)
+ join3(sp,a,"/",b)
+
+pkg cache_root_alias(sp *Pool,parent,part str) str uses io alloc mem:
+ if parent!="/"||!(part=="tmp"||part=="var"): return ""
+ target=if part=="tmp": "/private/tmp" else: "/private/var"
+ resolved=fs.real_path(_join_raw(sp,parent,part)) !_: return ""
+ defer: resolved.close()
+ if resolved.as_str()!=target||fs.path_kind(target)!=fs.PK_DIR: return ""
+ sp.dup(target)
+
+pkg check_cache_chain(sp *Pool,p str,err *str) bool uses io alloc mem:
+ win=source_path.on_windows()
+ if win&&_drive_relative(p) { *err=join2(sp,"cache_ambiguous_path:",p); return false }
+ scan=sp.dup(p)
+ if win&&str.contains(p,"\\") { b=str.replace_all(p,"\\","/"); scan=sp.take(&b) }
+ vol=if win: source_path.volume(scan) else: 0; i=0; cur=""
+ if vol>0:
+  n=if vol==2: 3 else: vol
+  cur=sp.dup(scan[..n]); i=n
+ elif scan.len>0&&scan[0]=='/' { cur="/"; i=1 }
+ else:
+  cwd=fs.real_path(".") !_ { *err="cwd_fail"; return false }
+  defer: cwd.close()
+  cur=sp.dup(cwd.as_str())
+ while i<scan.len:
+  while i<scan.len&&scan[i]=='/': i++
+  if i>=scan.len: break
+  st=i
+  while i<scan.len&&scan[i]!='/': i++
+  part=scan[st..i]
+  if part==".": continue
+  if part=="..":
+   if fs.path_kind(cur)!=fs.PK_DIR { *err=join2(sp,"not_dir:",cur); return false }
+   cur=if cur=="/"||source_path.volume(cur)==cur.len||(source_path.volume(cur)==2&&cur.len==3): cur else: str.path_dir(cur)
+   continue
+  if win&&!path.is_safe_rel(part) { *err=join2(sp,"cache_bad_path:",part); return false }
+  parent=cur
+  cur=_join_raw(sp,cur,part)
+  kind=fs.path_kind(cur)
+  if kind==fs.PK_LINK:
+   alias=cache_root_alias(sp,parent,part)
+   if alias.len>0 { cur=alias; continue }
+   *err=join2(sp,"symlink:",cur); return false
+  if kind!=fs.PK_MISSING&&kind!=fs.PK_DIR { *err=join2(sp,"not_dir:",cur); return false }
+ true
+
+test "cache path drive roots distinguish absolute and relative forms":
+ assert(_drive_relative("C:")&&_drive_relative("c:cache"))
+ assert(!_drive_relative("C:/cache")&&!_drive_relative("C:\\cache")&&!_drive_relative("cache"))
+
+test "cache temp aliases are limited to root components":
+ sp=pool_new()
+ assert(cache_root_alias(&sp,"/private","tmp")=="")
+ assert(cache_root_alias(&sp,"/","other")=="")
+ sp.close()

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +62,149 @@ def check(qq, qqc, root):
             report = json.loads(run(tool, "check", "--json", "main.qq", code=1))
             assert not report["ok"] and error in report["errors"][0]["msg"], report
         assert not cache.exists() and (app / "qq.lock").read_bytes() == lock
+
+
+def cache_symlinks(qq, base):
+    if os.name == "nt":
+        return
+    app, dep = base / "app", base / "dep"
+    app.mkdir(); dep.mkdir()
+    (app / "qq.toml").write_text('name="app"\n[deps]\ndep={path="../dep"}\n')
+    (dep / "qq.toml").write_text('name="dep"\n')
+    (dep / "lib.qq").write_text("value() int: 1\n")
+    for kind in ("root", "parent", "sha256", "double_slash"):
+        case = base / kind; case.mkdir()
+        target = case / "real"; target.mkdir()
+        share_link = None
+        if kind == "root":
+            cache = case / "cache"; cache.symlink_to(target, target_is_directory=True)
+        elif kind == "parent":
+            linked = case / "linked"; linked.symlink_to(target, target_is_directory=True)
+            cache = linked / "cache"
+        elif kind == "sha256":
+            cache = case / "cache"; cache.mkdir()
+            (cache / "sha256").symlink_to(target, target_is_directory=True)
+        else:
+            (target / "cache").mkdir()
+            share_link = Path("/tmp") / f"qq-cache-share-{base.name}"
+            share_link.symlink_to(target, target_is_directory=True)
+            cache = Path(f"//tmp/{share_link.name}/cache")
+        env = dict(os.environ, QQ_CACHE=str(cache), QQ_HOME=str(case / "home"),
+                   QQ_STD=str(ROOT / "std"), QQ_CACHE_DIR=str(case / "checks"))
+        for args in (("cache", "ls", "--json"), ("cache", "clean", "--json"), ("sync", "--json")):
+            p = subprocess.run([qq, *args], cwd=app, env=env, text=True, capture_output=True, timeout=30)
+            assert p.returncode == 1 and not p.stderr, (kind, args, p)
+            result = json.loads(p.stdout)
+            assert result.get("err", "").startswith("symlink:"), (kind, args, result)
+        remaining = list(target.iterdir())
+        clean = not remaining or (kind == "double_slash" and [p.name for p in remaining] == ["cache"] and not list((target / "cache").iterdir()))
+        assert not (app / "qq.lock").exists() and clean, kind
+        if share_link is not None:
+            share_link.unlink()
+
+
+def cache_drive_relative(qq, base):
+    if os.name != "nt":
+        return
+    drive = Path.cwd().drive
+    if len(drive) != 2 or drive[1] != ":":
+        return
+    app, dep = base / "app", base / "dep"
+    app.mkdir(); dep.mkdir()
+    (app / "qq.toml").write_text('name="app"\n[deps]\ndep={path="../dep"}\n')
+    (dep / "qq.toml").write_text('name="dep"\n')
+    (dep / "lib.qq").write_text("value() int: 1\n")
+    env = dict(os.environ, QQ_CACHE=f"{drive}relative-cache", QQ_HOME=str(base / "home"),
+               QQ_STD=str(ROOT / "std"), QQ_CACHE_DIR=str(base / "checks"))
+    for args in (("cache", "ls", "--json"), ("cache", "clean", "--json"), ("sync", "--json")):
+        p = subprocess.run([qq, *args], cwd=app, env=env, text=True, capture_output=True, timeout=30)
+        assert p.returncode == 1 and not p.stderr, (args, p)
+        result = json.loads(p.stdout)
+        assert result.get("err", "").startswith("cache_ambiguous_path:"), (args, result)
+    assert not (app / "qq.lock").exists()
+
+
+def cache_path_rejections(qq, qqc, base):
+    if os.name == "nt" and len(Path.cwd().drive) != 2:
+        return
+    registry = base / "registry"
+    package = registry / "pkgs/dep-1.0.0"
+    app = base / "app"
+    (registry / "index").mkdir(parents=True)
+    (package / "src").mkdir(parents=True)
+    (app / "src").mkdir(parents=True)
+    (package / "qq.toml").write_text('name="dep"\nversion="1.0.0"\nsrc="src"\n')
+    (package / "src/lib.qq").write_text("value() int: 42\n")
+    (registry / "index/dep.toml").write_text(
+        '[[version]]\nnum="1.0.0"\nsource="dir:pkgs/dep-1.0.0"\n'
+    )
+    (app / "qq.toml").write_text('name="app"\n[deps]\ndep="1.0.0"\n')
+    (app / "src/main.qq").write_text("import dep\nmain() int: dep.value()\n")
+    storage = base / "storage"
+    cache = storage / "cache"
+    setup = dict(os.environ, QQ_CACHE=str(cache), QQ_HOME=str(base / "home"),
+                 QQ_STD=str(ROOT / "std"), QQ_REGISTRY=registry.as_uri())
+    synced = subprocess.run([qq, "sync", "--json"], cwd=app, env=setup,
+                            text=True, capture_output=True, timeout=30)
+    assert synced.returncode == 0 and not synced.stderr, synced
+    bad_paths = []
+    if os.name != "nt":
+        alias = base / "linked"
+        alias.symlink_to(storage, target_is_directory=True)
+        bad_paths.append((str(alias / "cache"), "symlink:"))
+        missing = base / "missing-cache-parent"
+        bad_paths.append((str(missing / ".." / "storage" / "cache"), "not_dir:"))
+    if os.name == "nt":
+        bad_paths.append((Path.cwd().drive + "relative-cache", "cache_ambiguous_path:"))
+    for cache_path, error in bad_paths:
+        env = dict(setup, QQ_CACHE=cache_path)
+        for compiler in qq, qqc:
+            checked = subprocess.run([compiler, "check", "--json", "src/main.qq"], cwd=app,
+                                     env=env, text=True, capture_output=True, timeout=30)
+            output = checked.stdout + checked.stderr
+            assert checked.returncode == 1 and error in output, (compiler, cache_path, checked)
+
+
+def cache_macos_alias(qq, qqc):
+    if sys.platform != "darwin":
+        return
+    for alias, physical_parent in (("/tmp", "/private/tmp"),
+                                   ("/var/tmp", "/private/var/tmp")):
+        with tempfile.TemporaryDirectory(prefix="qq-cache-alias-", dir=physical_parent) as folder:
+            physical = Path(folder)
+            app, dep = physical / "app", physical / "dep"
+            app.mkdir(); dep.mkdir()
+            (app / "qq.toml").write_text('name="app"\n[deps]\ndep={path="../dep"}\n')
+            (dep / "qq.toml").write_text('name="dep"\n')
+            (dep / "lib.qq").write_text("value() int: 1\n")
+            cache = Path(alias) / physical.name / "cache"
+            env = dict(os.environ, QQ_CACHE=str(cache), QQ_HOME=str(physical / "home"),
+                       QQ_STD=str(ROOT / "std"), QQ_CACHE_DIR=str(physical / "checks"))
+            for compiler in qq, qqc:
+                listed = subprocess.run([compiler, "cache", "ls", "--json"], cwd=app, env=env,
+                                        text=True, capture_output=True, timeout=30)
+                assert listed.returncode == 0 and not listed.stderr, listed
+                synced = subprocess.run([compiler, "sync", "--json"], cwd=app, env=env,
+                                        text=True, capture_output=True, timeout=30)
+                assert synced.returncode == 0 and not synced.stderr, synced
+                cleaned = subprocess.run([compiler, "cache", "clean", "--json"], cwd=app, env=env,
+                                        text=True, capture_output=True, timeout=30)
+                assert cleaned.returncode == 0 and not cleaned.stderr, cleaned
+
+            if alias != "/tmp":
+                continue
+            outside = physical / "outside"
+            outside.mkdir()
+            linked = physical / "linked"
+            linked.symlink_to(outside, target_is_directory=True)
+            bad_env = dict(env, QQ_CACHE=str(Path(alias) / physical.name / "linked" / "cache"))
+            for compiler in qq, qqc:
+                for args in (("cache", "ls", "--json"), ("cache", "clean", "--json"), ("sync", "--json")):
+                    rejected = subprocess.run([compiler, *args], cwd=app, env=bad_env,
+                                              text=True, capture_output=True, timeout=30)
+                    assert rejected.returncode == 1 and not rejected.stderr, rejected
+                    assert json.loads(rejected.stdout).get("err", "").startswith("symlink:"), rejected
+            assert not list(outside.iterdir())
 
 
 def member_edits(qq, qqc, base):
@@ -161,4 +305,11 @@ if __name__ == "__main__":
         check(args.qq.resolve(), args.qqc.resolve(), Path(folder))
     with tempfile.TemporaryDirectory(prefix="qq-member-edits-") as folder:
         member_edits(args.qq.resolve(), args.qqc.resolve(), Path(folder))
+    with tempfile.TemporaryDirectory(prefix="qq-cache-links-") as folder:
+        cache_symlinks(args.qq.resolve(), Path(folder))
+    with tempfile.TemporaryDirectory(prefix="qq-cache-drive-relative-") as folder:
+        cache_drive_relative(args.qq.resolve(), Path(folder))
+    with tempfile.TemporaryDirectory(prefix="qq-cache-path-rejections-") as folder:
+        cache_path_rejections(args.qq.resolve(), args.qqc.resolve(), Path(folder))
+    cache_macos_alias(args.qq.resolve(), args.qqc.resolve())
     print("PASS both compilers see live sources and coherent workspace member edits")

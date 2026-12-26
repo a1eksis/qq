@@ -64,6 +64,7 @@ _storage() bool uses alloc io:
  ]
  sqlite.transaction(_PATH,writes) !_: return false
  rows=sqlite.query(_PATH,sqlite.Command{sql="SELECT raw,empty,score,NULL FROM qq_data UNION ALL SELECT zeroblob(1024),X'',1.5,NULL"}) !_: return false
+ defer: rows.close()
  raw=rows.blob(0,0) else return false
  empty=rows.blob(0,1) else return false
  zeros=rows.blob(1,0) else return false
@@ -75,12 +76,14 @@ _storage() bool uses alloc io:
 main() i32 uses alloc io:
  args=[sqlite.Param.text("café\x00tea"),sqlite.Param.integer(-4294967297),sqlite.Param.null]
  rows=sqlite.query(_PATH,sqlite.Command{sql="SELECT ?1, ?2, ?3 UNION ALL SELECT '', 11, NULL" args=args}) !_: return 1
+ defer: rows.close()
  if rows.len()!=2||rows.width()!=3: return 2
  if rows.text(0,0)!="café\x00tea"||rows.integer(0,1)!=-4294967297||rows.kind(0,2)!=sqlite.Kind.null: return 3
  if rows.text(1,0)!=""||rows.integer(1,1)!=11: return 4
  if rows.integer(0,0)!=none||rows.text(0,1)!=none||rows.text(0,2)!=none: return 5
  if rows.kind(0,3)!=none||rows.text(2,0)!=none||rows.integer(~0,1)!=none: return 6
  empty=sqlite.query(_PATH,sqlite.Command{sql="SELECT 1 WHERE 0"}) !_: return 7
+ defer: empty.close()
  if empty.len()!=0||empty.width()!=1||empty.integer(0,0)!=none: return 8
  if _reject("SELECT 'valid' UNION ALL SELECT CAST(X'FF' AS TEXT)")!="bad_text": return 9
  if !_storage(): return 10
@@ -105,7 +108,10 @@ main() i32 uses alloc io:
  if !_bad_path("")||!_bad_path(":memory:")||!_bad_path("file:tmp?mode=memory"): return 26
  if !_control("INSERT INTO qq_item VALUES ('Eve', 9) RETURNING name"): return 27
  many=sqlite.query(_PATH,sqlite.Command{sql="WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<512) SELECT printf('%04d',x) FROM n ORDER BY x"}) !_: return 28
+ defer: many.close()
  if many.len()!=512||many.text(0,0)!="0001"||many.text(511,0)!="0512": return 29
+ if !_control("/* blocked before prepare */ ATTACH DATABASE 'attached.sqlite' AS aux")||!_control("DETACH DATABASE main"): return 30
+ if !_control("\xef\xbb\xbfATTACH DATABASE 'attached.sqlite' AS aux"): return 31
  0
 '''
 
@@ -142,6 +148,8 @@ def check_private_handles(qq, project, env):
         ('rows=sqlite.query(":memory:",sqlite.Command{sql="SELECT 1"}) !_: return 1\n _=rows._cells.len', "E113"),
         ('rows=sqlite.query(":memory:",sqlite.Command{sql="SELECT \'x\'"}) !_: return 1\n'
          ' view=rows.text(0,0) else return 2\n drop_val(&rows)\n puts(view)', "E130"),
+        ('rows=sqlite.query(":memory:",sqlite.Command{sql="SELECT \'x\'"}) !_: return 1\n'
+         ' view=rows.text(0,0) else return 2\n rows.close()\n puts(view)', "E130"),
         (blob + "drop_val(&rows)\n _=view[0]", "E130"),
         (blob + "view[0]=7", "E114"),
     ]
@@ -218,6 +226,7 @@ def check(qq: Path, seed: Path | None = None):
         run([qq, "sync"], client, env=env)
         verified = run([qq, "pkg-verify", "--json"], client, env=env)
         assert json.loads(verified.stdout) == {"ok": True, "n": 1}, verified.stdout
+        run([qq, "check", "--dead", "--warn-leaks", "src/main.qq"], client, env=env)
         safety = json.loads(run([qq, "safety", "--json", "src/main.qq"], client, env=env).stdout)
         assert safety["ok"] and safety["extern"] == 20, safety
         assert safety["root_extern"] == safety["root_unsafe_blocks"] == safety["root_uses_mem"] == 0, safety
@@ -256,6 +265,8 @@ def check(qq: Path, seed: Path | None = None):
                     before = path.read_bytes()
                     run([executable], workdir, expected=7, env=config)
                     assert path.read_bytes() == before
+                else:
+                    assert not (workdir / "attached.sqlite").exists()
                 verify_database(workdir, name == "boundaries")
         check_vendored(qq, compilers, package, manifest["version"], env)
     return True

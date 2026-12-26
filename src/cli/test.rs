@@ -240,8 +240,8 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
 
         if diff || (!interp_only && entries.iter().any(|id| native[id.0 as usize])) {
             let mut args = link_args.clone();
-            match super::link_args::manifest(file, true) {
-                Ok(flags) => args.extend(flags),
+            let _stage = match super::link_args::manifest(file, true, "2", false) {
+                Ok(links) => super::link_args::append_collected(links, &mut args),
                 Err(e) => {
                     total += 1;
                     failed += 1;
@@ -249,7 +249,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
                     report.case(stdout, file, "<link>", Some(false), &e);
                     continue;
                 }
-            }
+            };
             let c_src = c11::emit_test_driver_c(&mir, &entries);
             let key = if reuse && args.is_empty() { cache::driver(&c_src, "2") } else { None };
             c_bin = key.as_ref().and_then(cache::Entry::restore);

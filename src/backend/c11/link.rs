@@ -62,7 +62,8 @@ fn link_c_single(c_src: &str, link_path: &Path, opt: &str, link_args: &[String])
     let opt_flag = format!("-O{opt}");
     let link_str = link_path.to_str().ok_or_else(|| format!("non-UTF-8 stage path: {}", link_path.display()))?;
     let args = single_link_args(&opt_flag, link_str, link_args);
-    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes())?;
+    let temp_dir = link_path.parent().ok_or("missing compiler temp directory")?;
+    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin_in_temp_dir("clang", &args, c_src.as_bytes(), temp_dir)?;
     if ok { Ok(()) } else { Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))) }
 }
 
@@ -304,7 +305,7 @@ fn try_link_split(c_src: &str, stage_dir: &Path, link_path: &Path, opt: &str, li
             ];
             #[cfg(target_os = "linux")] args.push("-pthread");
             args.extend(["-c", &c_paths[idx], "-o", &o_paths[idx]]);
-            match crate::backend::run_cmd_with_stdin("clang", &args, &[]) {
+            match crate::backend::run_cmd_with_stdin_in_temp_dir("clang", &args, &[], stage_dir) {
                 Ok((true, _, _)) => {}
                 Ok((false, _, stderr)) => {
                     failed.store(true, Ordering::Relaxed);
@@ -339,7 +340,7 @@ fn try_link_split(c_src: &str, stage_dir: &Path, link_path: &Path, opt: &str, li
     final_args.extend(["-o", link_str]);
     final_args.extend(link_args.iter().map(String::as_str));
     #[cfg(target_os = "linux")] final_args.push("-lm");
-    let res = match crate::backend::run_cmd_with_stdin("clang", &final_args, &[]) {
+    let res = match crate::backend::run_cmd_with_stdin_in_temp_dir("clang", &final_args, &[], stage_dir) {
         Ok((true, _, _)) => Ok(()),
         Ok((false, _, stderr)) => Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))),
         Err(e) => Err(e),

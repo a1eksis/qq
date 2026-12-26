@@ -1,11 +1,15 @@
 /// Unified pure-`qq` CLI entry point.
 
-import cli_aux.*; import doc_compact; import pkg_link; import pool.*
+import cli_aux.*; import doc_compact; import pkg_link; import pkg_link_stage.*; import pool.*
 struct Flags:
  target, opt, out, hdr_out, def_out, filter, affected, receipt str
  release, unchecked, debug, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd, no_cache, workspace bool
  stack_limit, interleave uint
  files, pargs, exports, link_dirs, link_libs Vec<str>
+ link_groups Vec<SourceGroup>
+ link_stage_root str
+
+Flags.close() uses alloc { files.close(); pargs.close(); exports.close(); link_dirs.close(); link_libs.close(); close_groups(&link_groups) }
 
 main() int uses io alloc mem sync net state:
  n = os.argc()
@@ -43,6 +47,7 @@ _is_wasi(t str) bool: t=="wasm32-wasi"
 _is_web(t str) bool: t in "web","wasm-web"
 _is_clib(t str) bool: t in "dylib","so","dll","staticlib"
 _is_clink(t str) bool: t in "native","dylib","so","dll"
+_has_c_inputs(t str) bool: _is_clink(t) || t == "staticlib"
 _is_run_tgt(t str) bool: _is_a64(t) || (t in "native","interp","x86_64-linux","x64-linux","aarch64-linux") || _is_wasm(t) || _is_web(t)
 
 _def_out(sp *Pool, t, src str) str:
@@ -60,7 +65,7 @@ _check_link_flags(sub,target str,fl const *Flags) bool uses io:
  false
 
 _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
- fl = Flags{target=if _mac_host(): "aarch64" else: "native"}
+ fl = Flags{target=if _mac_host(): "aarch64" else: "native", link_groups=vec.new<SourceGroup>()}
  i = st
  while i < n:
   a = os.argv(i)
@@ -170,7 +175,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
  if c_src.len == 0 { io.eprintln("qq build: failed to generate C-ABI library source"); return 1 }
  if is_dll && str.ends_with(out, ".c"):
   if !write_file_out(out, c_src, false): return 1
- elif !c_link.compile_c(sp, c_src, out, fl.opt, fl.target, _mac_host(), _win_host(), fl.link_dirs[..], fl.link_libs[..], false, fl.debug): return 1
+ elif !c_link.compile_c(sp, c_src, out, fl.opt, fl.target, _mac_host(), _win_host(), fl.link_dirs[..], fl.link_libs[..], fl.link_groups[..], fl.link_stage_root, false, fl.debug): return 1
  if def_p.len > 0:
   lib_nm = c_hdr.replace_ext(sp, c_hdr.path_base(out,win), ".dll")
   if !write_file_out(def_p, c_hdr.emit_def(sm, &plan, lib_nm), false): return 1
@@ -178,7 +183,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
   if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan, is_dll), false): return 1
  0
 
-_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, link_dirs const []str, link_libs const []str, trace bool = false, runner ?*str = none, simd bool = false, debug bool = false, reuse bool = false) int:
+_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, link_dirs const []str, link_libs const []str, groups const []SourceGroup, stage_root str, trace bool = false, runner ?*str = none, simd bool = false, debug bool = false, reuse bool = false) int:
  if _is_a64(tgt):
   use b = a64_gen.emit_macho_ex(sm, entry, release, is_test, unchecked)
   return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 else: 1
@@ -217,9 +222,9 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
   c_src = cgen.emit_c_ex(sm, entry, release, is_test, unchecked, trace, debug)
   if tgt == "c11": return if write_file_out(out, c_src, false): 0 else: 1
   mac=_mac_host(); win=_win_host()
-  use key=if reuse && link_dirs.len==0 && link_libs.len==0: check_cache.driver(sp,c_src,opt,mac,win) else: check_cache.Entry{}
+  use key=if reuse && link_dirs.len==0 && link_libs.len==0 && groups.len==0: check_cache.driver(sp,c_src,opt,mac,win) else: check_cache.Entry{}
   if key.restore(out): return 0
-  if !c_link.compile_c(sp,c_src,out,opt,tgt,mac,win,link_dirs,link_libs,trace,debug): return 1
+  if !c_link.compile_c(sp,c_src,out,opt,tgt,mac,win,link_dirs,link_libs,groups,stage_root,trace,debug): return 1
   key.save(out)
   return 0
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
@@ -239,6 +244,7 @@ _can_emit(sm const *tys.Sema) bool uses io:
  false
 
 _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
+ defer: pkg_link.cleanup_stage(fl.link_stage_root)
  t0=os.now_ns()
  ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
  lok=load.load_files(&ctx,&fl.files)
@@ -269,13 +275,13 @@ _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
   if ir.err_tag!=0 { io.eprintln(f"qq [interp]: returned error '{sm.tag_name(ir.err_tag)}' (0x{ir.err_tag:08x})"); return 1 }
   diff_trace.print_trap(&sm,&ir); return 1
- if _is_clink(fl.target)&&!pkg_link.collect(paths,fl.files[0],false,&fl.link_dirs,&fl.link_libs): return 1
+ if _has_c_inputs(fl.target)&&!pkg_link.collect(paths,fl.files[0],false,&fl.link_dirs,&fl.link_libs,&fl.link_groups,&fl.link_stage_root): return 1
  rc=if cmd=="build" && (fl.verify_out || fl.receipt.len>0) && receipt.can_verify(fl.target):
   receipt.build_direct(paths,&sm,fl.files[..],fl.target,fl.release,fl.unchecked,fl.verify_out,fl.receipt,out,fl.exports[..],fl.simd,fl.debug)
  elif cmd=="build" && _is_web(fl.target):
   wasm_web.bundle(paths,&sm,fl.release,fl.unchecked,out,str.path_stem(fl.files[0]),fl.exports[..],fl.simd)
  elif cmd=="build" && _is_clib(fl.target): _emit_clib(paths,&sm,fl,out)
- else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out,fl.exports[..],fl.link_dirs[..],fl.link_libs[..],runner=runner,simd=fl.simd,debug=fl.debug)
+ else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out,fl.exports[..],fl.link_dirs[..],fl.link_libs[..],fl.link_groups[..],fl.link_stage_root,runner=runner,simd=fl.simd,debug=fl.debug)
  if cmd=="build" && rc==0 && fl.receipt.len>0 && !receipt.can_verify(fl.target):
   rc=receipt.emit_file_receipt(paths,&sm,fl.files[..],fl.target,fl.release,out,fl.receipt)
  t3=os.now_ns()
@@ -285,6 +291,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
 _cmd_compile(cmd str,st,n uint) int:
  use paths=pool_new()
  fl=_parse_flags(cmd,st,n,cmd=="build",false)
+ defer: fl.close()
  if fl.target=="ERR": return 2
  if fl.exports.len>0 && !_is_wasm(fl.target) && !_is_web(fl.target) && !_is_wasi(fl.target):
   io.eprintln("qq build: --export requires -t wasm32, -t wasm32-wasi or -t web")
@@ -334,6 +341,7 @@ _test_path(sm const *tys.Sema,fid uint,root str) str: if sm.fns[fid].module==0: 
 _cmd_test(st,n uint,cmd str) int:
  paths=pool_new()
  fl = _parse_flags("test", st, n, false, true)
+ defer: fl.close()
  if cmd!="test": fl.fail_only=true
  if cmd=="d": fl.diff=true
  if fl.affected.len>0 && fl.files.len>1 { io.eprintln("qq test --affected: specify one root file"); return 2 }
@@ -402,9 +410,12 @@ _cmd_test(st,n uint,cmd str) int:
   use sp=pool_new()
   use dirs=vec.new<str>()
   use libs=vec.new<str>()
+  groups=vec.new<SourceGroup>()
+  defer: close_groups(&groups)
+  stage_root=""
   if _is_clink(link_target):
    dirs.extend_slice(fl.link_dirs[..]); libs.extend_slice(fl.link_libs[..])
-   if !pkg_link.collect(&sp,fpath,true,&dirs,&libs):
+   if !pkg_link.collect(&sp,fpath,true,&dirs,&libs,&groups,&stage_root):
     total++; failed++
     if fl.as_json: _push_jcase(&jb,&jcnt,fpath,"<link>",false,false)
     else { io.print("  FAIL  "); io.print(fpath); io.println("  [link error]") }
@@ -414,16 +425,17 @@ _cmd_test(st,n uint,cmd str) int:
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""; tr_p = if fl.trace: tmp_path(&sp, "trc", ".bin") else: ""
   entry_id = if run_main: sm.main_fn else: ast.NO
-  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], dirs[..], libs[..], fl.trace, &js_p, fl.simd, reuse=reuse) == 0
+  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], dirs[..], libs[..], groups[..], stage_root, fl.trace, &js_p, fl.simd, reuse=reuse) == 0
   if bok && fl.diff && diff_tgt.len > 0:
    dbin = tmp_path(&sp, "tdf", if _win_host(): ".exe" else: "")
-   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, [], dirs[..], libs[..], reuse=reuse) != 0: bok = false
+   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, [], dirs[..], libs[..], groups[..], stage_root, reuse=reuse) != 0: bok = false
   if !bok:
    total += cases.len; failed += cases.len
    for ti..cases.len:
     if fl.as_json: _push_jcase(&jb, &jcnt, _test_path(&sm,cases[ti],fpath), sm.fns[cases[ti]].name, false,false)
     elif ti == 0 { io.print("  FAIL  "); io.print(fpath); io.println("  [compile error]") }
    if !use_interp { _ = remove_file(bin) }; if js_p.len > 0 { _ = remove_file(js_p) }; if dbin.len > 0 { _ = remove_file(dbin) }; if tr_p.len > 0 { _ = remove_file(tr_p) }
+   pkg_link.cleanup_stage(stage_root)
    continue
   for ti..cases.len:
    total++
@@ -449,6 +461,7 @@ _cmd_test(st,n uint,cmd str) int:
     if !ok && fail_d.len > 0 { io.print("\"  ["); io.print(fail_d.as_str()); io.println("]") } else: io.println("\"")
     if div.diverged: diff_trace.print_div(&sm, &div)
   if !use_interp { _ = remove_file(bin) }; if js_p.len > 0 { _ = remove_file(js_p) }; if dbin.len > 0 { _ = remove_file(dbin) }; if tr_p.len > 0 { _ = remove_file(tr_p) }
+  pkg_link.cleanup_stage(stage_root)
  if fl.workspace && fl.affected.len>0 && !matched && failed==0:
   total++; failed++
   _=query_error(fl.affected,"function not found",false)

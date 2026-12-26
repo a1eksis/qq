@@ -1,6 +1,6 @@
 /// Content-addressed SHA-256 package cache, safe symlink-rejecting FS ops, and atomic writes.
 
-import pool.*
+import pkg_cache_paths; import pool.*
 mut _seq uint = 0
 
 MAX_PATH_DEPTH = 64
@@ -26,6 +26,13 @@ has_rel_seg(raw str) bool:
   if seg.len > 0 && seg != ".": return true
   if i < raw.len: i++
  false
+
+is_sensitive(name str) bool: name.len>=4&&str.eq_ignore_ascii(name[..4],".env")
+
+bundle_included(name str) bool:
+ first=name
+ if slash=str.index_of_byte(name,'/'): first=name[..slash]
+ !is_sensitive(first)
 
 is_ignored(name str) bool:
  name in ".git", "target", ".DS_Store", "qq.lock"
@@ -211,33 +218,53 @@ _collect_tree(sp *Pool, cur str, rel_pre str, out *Vec<TreeEnt>, err *str, depth
  true
 
 /// Deterministic canonical tree SHA-256 (`qq-tree-v1\n`, sorted rel paths; rejects symlinks/non-regular).
-hash_dir(sp *Pool, root str, err *str) str uses io alloc mem:
- if !require_real_dir(sp, root, err): return ""
+hash_trees(sp *Pool, root str, err *str,with_bundle bool) (str,str) uses io alloc mem:
+ if !require_real_dir(sp, root, err): return ("","")
  ents = vec.new<TreeEnt>()
- if !_collect_tree(sp, root, "", &ents, err): return ""
+ if !_collect_tree(sp, root, "", &ents, err): return ("","")
  ents.sort_by(|a, b| str.cmp(a.rel, b.rel))
  st = crypto.sha256_init()
+ bundle=crypto.sha256_init()
  st.update_str("qq-tree-v1\n")
+ if with_bundle: bundle.update_str("qq-tree-v1\n")
  lb byte[8]
  buf=str.buf_new()
  for i..ents.len:
   e = ents[i]
+  include_bundle=with_bundle&&bundle_included(e.rel)
   _put_le64(lb[..], e.rel.len)
   st.update_bytes(lb[..])
   st.update_str(e.rel)
-  if fs.path_kind(e.abs) != fs.PK_FILE { *err = join2(sp, "not_file:", e.abs); return "" }
+  if include_bundle: { bundle.update_bytes(lb[..]); bundle.update_str(e.rel) }
+  if fs.path_kind(e.abs) != fs.PK_FILE { *err = join2(sp, "not_file:", e.abs); return ("","") }
   fs.read_into(e.abs,&buf) !_:
    *err = join2(sp, "read:", e.abs)
-   return ""
+   return ("","")
   data=buf.as_str()
   _put_le64(lb[..], data.len)
   st.update_bytes(lb[..])
   st.update_str(data)
+  if include_bundle: { bundle.update_bytes(lb[..]); bundle.update_str(data) }
  dig byte[32]
  st.finish_into(dig[..])
  sb = str.buf_with_cap(64)
  sb.push_hex_slice(dig[..])
- sp.take(&sb)
+ full=sp.take(&sb)
+ bundle_hex=""
+ if with_bundle:
+  bundle.finish_into(dig[..])
+  sb = str.buf_with_cap(64)
+  sb.push_hex_slice(dig[..])
+  bundle_hex=sp.take(&sb)
+ (full,bundle_hex)
+
+hash_dir(sp *Pool, root str, err *str) str uses io alloc mem:
+ full,_=hash_trees(sp,root,err,false)
+ full
+
+hash_bundle_dir(sp *Pool, root str, err *str) str uses io alloc mem:
+ _,bundle=hash_trees(sp,root,err,true)
+ bundle
 
 _copy_reg(src str, dst str) bool uses io:
  if fs.path_kind(src) != fs.PK_FILE || fs.path_kind(dst) != fs.PK_MISSING: return false
@@ -270,6 +297,13 @@ copy_tree_safe(sp *Pool, src str, dst str, err *str, depth uint = 0) bool uses i
 
 check_cache_parents(sp *Pool, allow_missing bool, err *str) str uses io alloc mem:
  r = cache_root(sp)
+ if !pkg_cache_paths.check_cache_chain(sp,r,err): return ""
+ if r=="/tmp"&&fs.path_kind(r)==fs.PK_LINK:
+  alias=pkg_cache_paths.cache_root_alias(sp,"/","tmp")
+  if alias.len>0: r=alias
+ if r=="/var"&&fs.path_kind(r)==fs.PK_LINK:
+  alias=pkg_cache_paths.cache_root_alias(sp,"/","var")
+  if alias.len>0: r=alias
  rk = fs.path_kind(r)
  if rk == fs.PK_LINK || (rk != fs.PK_MISSING && rk != fs.PK_DIR):
   *err = join2(sp, "symlink:", r)

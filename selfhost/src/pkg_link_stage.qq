@@ -1,0 +1,189 @@
+/// Validates and snapshots declared C inputs without executing package scripts.
+
+import pkg_cache; import pool.*; import source_path; import std/fs; import std/map; import std/os; import std/str; import std/toml
+
+const MAX_LINK_ITEMS = 256
+const MAX_LINK_INPUT_ENTRIES = 65536
+
+struct LinkSpec:
+ name,dir,expected_sha,bundle_root str
+ libs Vec<str>
+ pkg_config Vec<str>
+ search Vec<str>
+ c_sources Vec<str>
+ include_dirs Vec<str>
+
+LinkSpec.requires_extern() bool: libs.len+search.len+pkg_config.len+c_sources.len+include_dirs.len>0
+LinkSpec.empty() bool: !requires_extern()
+LinkSpec.close() uses alloc { libs.close(); pkg_config.close(); search.close(); c_sources.close(); include_dirs.close() }
+
+struct SourceGroup:
+ root str
+ sources Vec<str>
+ include_dirs Vec<str>
+
+SourceGroup.close() uses alloc { sources.close(); include_dirs.close() }
+
+new_source_group(root str) SourceGroup:
+ SourceGroup{root=root sources=vec.new<str>() include_dirs=vec.new<str>()}
+
+pkg close_groups(groups *Vec<SourceGroup>) uses alloc:
+ groups.close()
+
+new_spec() LinkSpec:
+ LinkSpec{libs=vec.new<str>() pkg_config=vec.new<str>() search=vec.new<str>() c_sources=vec.new<str>() include_dirs=vec.new<str>()}
+
+_create_stage_root(sp *Pool,roots const []str,err *str) str uses io alloc mem:
+ temp=pkg_cache.canon(sp,os.temp_dir())
+ if temp.len>0&&!str.contains(temp,"="):
+  inside=false
+  for root in roots:
+   if pkg_cache.path_within(temp,root): { inside=true; break }
+  if !inside:
+   stage=pkg_cache.make_unique_dir(sp,temp,"qq_bundle",err)
+   if stage.len>0: return stage
+ if source_path.on_windows():
+  if sr=os.env("SystemRoot"):
+   base=pkg_cache.canon(sp,_windows_temp_root(sp,sr))
+   inside=false
+   for root in roots:
+    if pkg_cache.path_within(base,root): { inside=true; break }
+   if base.len>0&&!str.contains(base,"=")&&!inside:
+    stage=pkg_cache.make_unique_dir(sp,base,"qq_bundle",err)
+    if stage.len>0: return stage
+ else:
+  for raw in ["/tmp","/var/tmp"]:
+   base=pkg_cache.canon(sp,raw)
+   inside=false
+   for root in roots:
+    if pkg_cache.path_within(base,root): { inside=true; break }
+   if base.len==0||str.contains(base,"=")||inside: continue
+   stage=pkg_cache.make_unique_dir(sp,base,"qq_bundle",err)
+   if stage.len>0: return stage
+ *err="link_stage_create"
+ ""
+
+pkg compiler_stage(sp *Pool,stage_root str,groups const []SourceGroup,err *str) str uses io alloc mem:
+ if stage_root.len>0: return pkg_cache.make_unique_dir(sp,stage_root,"qq_link",err)
+ roots=vec.new<str>()
+ defer roots.close()
+ for i..groups.len:
+  if groups[i].root.len>0: roots.push(groups[i].root)
+ _create_stage_root(sp,roots[..],err)
+
+_windows_temp_root(sp *Pool,root str) str uses alloc mem:
+ pkg_cache.join_raw(sp,source_path.logical(sp,root,true),"Temp")
+
+test "Windows temp root has a separator":
+ sp=pool_new()
+ assert(_windows_temp_root(&sp,"C:\\Windows")=="C:/Windows/Temp")
+ assert(_windows_temp_root(&sp,"C:/Windows/")=="C:/Windows/Temp")
+
+bundle_path(raw str,is_dir bool) bool uses io alloc mem:
+ if !pkg_cache.is_safe_rel_path(raw)||!pkg_cache.has_rel_seg(raw)||str.ends_with(raw,"/")||raw[0]=='/'||(source_path.on_windows()&&source_path.volume(raw)>0): return false
+ i=0
+ while i<raw.len:
+  st=i
+  while i<raw.len&&raw[i]!='/': i++
+  part=raw[st..i]
+  if part.len==0||part in ".",".."||pkg_cache.is_ignored(part)||pkg_cache.is_sensitive(part)||part[0] in '-','@'||str.contains(part,"@"): return false
+  if i<raw.len: i++
+ is_dir||str.ends_with(raw,".c")&&raw!=".c"&&!str.ends_with(raw,"/.c")
+
+test "bundle paths reject sensitive components":
+ assert(!bundle_path(".ENV/bridge.c",false))
+ assert(!bundle_path("src/.eNv-secret/bridge.c",false))
+ assert(!bundle_path("include/",true))
+ assert(bundle_path("src/bridge.c",false))
+
+add_bundle(sp *Pool,out *Vec<str>,raw,field str,err *str,is_dir bool) bool uses io alloc mem:
+ vals=vec.new<str>(); storage=str.buf_new()
+ toml.parse_str_array(raw,&vals,&storage) !_ { *err=join2(sp,"link_bad_",field); return false }
+ if vals.len>MAX_LINK_ITEMS { *err="link_item_limit"; return false }
+ seen=map.str_new()
+ for path in vals:
+  if !bundle_path(path,is_dir) { *err=join3(sp,"link_bad_",field,join2(sp,":",path)); return false }
+  if seen.has(path) { *err=join3(sp,"link_duplicate_",field,join2(sp,":",path)); return false }
+  seen.set(path,1); out.push(sp.dup(path))
+ true
+
+verify(sp *Pool,root str,spec *LinkSpec,err *str) bool uses io alloc mem:
+ if spec.c_sources.len+spec.include_dirs.len==0: return true
+ for path in spec.c_sources:
+  if pkg_cache.require_under(sp,root,path,false,err).len==0: return false
+ for path in spec.include_dirs:
+  if pkg_cache.require_under(sp,root,path,true,err).len==0: return false
+ true
+
+_copy_tree(sp *Pool,src,dst str,depth uint,count *uint,err *str) bool uses io alloc mem:
+ if depth>pkg_cache.MAX_PATH_DEPTH { *err="link_path_too_deep"; return false }
+ items=fs.list_dir(src) !_ { *err=join2(sp,"link_readdir:",src); return false }
+ for name,_ in items:
+  if !str.is_utf8(name) { *err=join2(sp,"link_bad_filename:",src); return false }
+  if name in ".","..": continue
+  if depth==0&&pkg_cache.is_sensitive(name): continue
+  from=pkg_cache.join_raw(sp,src,name); to=pkg_cache.join_raw(sp,dst,name)
+  kind=fs.path_kind(from)
+  if depth>0&&pkg_cache.is_sensitive(name): { *err="link_sensitive_input"; return false }
+  if pkg_cache.is_ignored(name):
+   if kind==fs.PK_LINK { *err=join2(sp,"symlink:",from); return false }
+   if depth==0: continue
+   *err=join2(sp,"link_unhashed_input:",from); return false
+  *count+=1
+  if *count>MAX_LINK_INPUT_ENTRIES { *err="link_input_limit"; return false }
+  if kind==fs.PK_DIR:
+   fs.make_dir(to) !_ { *err=join2(sp,"link_mkdir:",to); return false }
+   if !_copy_tree(sp,from,to,depth+1,count,err): return false
+  elif kind==fs.PK_FILE:
+   fs.copy_file_ex(from,to,false,0o600) !_ { *err=join2(sp,"link_copy:",from); return false }
+  elif kind==fs.PK_LINK: { *err=join2(sp,"symlink:",from); return false }
+  else: { *err=join2(sp,"non_regular:",from); return false }
+ true
+
+cleanup_tree(root str) uses io alloc:
+ if root.len>0: _=fs.remove_all(root)
+
+_stage_one(sp *Pool,roots const []str,spec *LinkSpec,stage_root *str,count *uint,err *str) bool uses io alloc mem state:
+ if spec.c_sources.len+spec.include_dirs.len==0: return true
+ before,bundle_before=pkg_cache.hash_trees(sp,spec.dir,err,true)
+ if before.len==0: return false
+ if spec.expected_sha.len>0&&before!=spec.expected_sha: { *err="sha_mismatch"; return false }
+ if (*stage_root).len==0:
+  *stage_root=_create_stage_root(sp,roots,err)
+  if (*stage_root).len==0: return false
+ dest=""
+ for _..64:
+  candidate=pkg_cache.join_raw(sp,*stage_root,join2(sp,"pkg_",pkg_cache.random_hex(sp)))
+  if fs.path_kind(candidate)!=fs.PK_MISSING: continue
+  fs.make_dir(candidate) !_ { continue }
+  if fs.path_kind(candidate)==fs.PK_DIR { dest=candidate; break }
+ if dest.len==0 { *err="link_stage_limit"; return false }
+ if !_copy_tree(sp,spec.dir,dest,0,count,err): return false
+ staged=pkg_cache.hash_bundle_dir(sp,dest,err)
+ if staged.len==0: return false
+ if bundle_before!=staged:
+  *err=if spec.expected_sha.len>0: "sha_mismatch" else: "link_bundle_changed"
+  return false
+ for i..spec.c_sources.len:
+  path=pkg_cache.require_under(sp,dest,spec.c_sources[i],false,err)
+  if path.len==0: return false
+  spec.c_sources[i]=path
+ for i..spec.include_dirs.len:
+  path=pkg_cache.require_under(sp,dest,spec.include_dirs[i],true,err)
+  if path.len==0: return false
+  spec.include_dirs[i]=path
+ spec.bundle_root=dest
+ true
+
+stage_specs(sp *Pool,specs *Vec<LinkSpec>,stage_root *str,err *str) bool uses io alloc mem state:
+ count=0
+ roots=vec.new<str>()
+ defer roots.close()
+ for i..specs.len:
+  root=pkg_cache.canon(sp,specs[i].dir)
+  if root.len>0: roots.push(root)
+ for i..specs.len:
+  if !_stage_one(sp,roots[..],&specs[i],stage_root,&count,err):
+   cleanup_tree(*stage_root); *stage_root=""
+   return false
+ true

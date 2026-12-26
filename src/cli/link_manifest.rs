@@ -2,6 +2,10 @@
 
 use super::{valid_dir, valid_lib};
 use crate::cli::{pkg_lock, project::Manifest};
+#[path = "link_manifest/bundles.rs"]
+mod bundles;
+pub use bundles::BundleStage;
+use bundles::{stage_bundles, valid_bundle_path};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::io::Read;
 use std::path::Path;
@@ -15,6 +19,10 @@ struct Spec {
     libs: Vec<String>,
     search: Vec<String>,
     pkg_config: Vec<String>,
+    c_sources: Vec<String>,
+    include_dirs: Vec<String>,
+    objects: Vec<String>,
+    bundle_root: Option<String>,
 }
 
 fn valid_config(name: &str) -> bool {
@@ -69,6 +77,8 @@ fn parse(text: &str) -> Result<Option<Spec>, String> {
             "libs" => (&mut spec.libs, valid_lib),
             "search" => (&mut spec.search, valid_dir),
             "pkg_config" => (&mut spec.pkg_config, valid_config),
+            "c_sources" => (&mut spec.c_sources, |s| valid_bundle_path(s, false)),
+            "include_dirs" => (&mut spec.include_dirs, |s| valid_bundle_path(s, true)),
             _ => return Err(format!("link_unknown_key:{key}")),
         };
         let values = pkg_lock::array(&raw).ok_or_else(|| format!("link_bad_{key}"))?;
@@ -93,7 +103,9 @@ fn parse(text: &str) -> Result<Option<Spec>, String> {
         }
         *target = values;
     }
-    if found && spec.libs.is_empty() && spec.search.is_empty() && spec.pkg_config.is_empty() {
+    if found && spec.libs.is_empty() && spec.search.is_empty() && spec.pkg_config.is_empty()
+        && spec.c_sources.is_empty() && spec.include_dirs.is_empty()
+    {
         return Err("link_empty".into());
     }
     Ok(found.then_some(spec))
@@ -194,6 +206,7 @@ fn tokens(output: &str) -> Result<Vec<String>, String> {
 struct Flags {
     dirs: Vec<String>,
     libs: Vec<String>,
+    objects: Vec<String>,
 }
 
 impl Flags {
@@ -232,6 +245,7 @@ impl Flags {
         for path in spec.search {
             self.search(dir, &path)?;
         }
+        self.objects.extend(spec.objects);
         self.libs.extend(spec.libs.iter().map(|s| format!("-l{s}")));
         for package in spec.pkg_config {
             // Share the query but rebase its flags at each declaring package.
@@ -247,35 +261,57 @@ impl Flags {
         Ok(())
     }
 
-    fn finish(self) -> Vec<String> {
+    fn finish(self) -> (Vec<String>, Vec<String>) {
         // A static archive may need another pass after its dependents.
         let mut seen = BTreeSet::new();
-        self.dirs
+        let mut args = Vec::with_capacity(self.dirs.len() + self.libs.len());
+        args.extend(self.dirs
             .iter()
             .filter(|s| seen.insert(*s))
             .cloned()
-            .chain(self.libs)
-            .collect()
+            .chain(self.libs));
+        (self.objects, args)
     }
 }
 
-pub(super) fn collect(mf: &Manifest) -> Result<Vec<String>, String> {
+#[derive(Default)]
+pub struct Collected {
+    pub args: Vec<String>,
+    pub objects: Vec<String>,
+    pub stage: BundleStage,
+}
+
+pub(super) fn collect(mf: &Manifest, opt: &str, debug: bool) -> Result<Collected, String> {
     let mut specs = Vec::new();
+    let mut stage = BundleStage::default();
+    let inputs = pkg_lock::link_inputs(mf)?;
+    let mut package_roots = Vec::with_capacity(inputs.len() + 1);
+    for root in std::iter::once(&mf.root).chain(inputs.iter().map(|(_, dir, _, _)| dir)) {
+        let canonical = std::fs::canonicalize(root).map_err(|_| format!("missing:{}", root.display()))?;
+        if !package_roots.contains(&canonical) { package_roots.push(canonical); }
+    }
     let text = pkg_lock::metadata(&mf.root.join("qq.toml"))?.unwrap_or_default();
-    if let Some(root) = parse(&text)? {
+    if let Some(mut root) = parse(&text)? {
+        stage_bundles(&mf.root, &package_roots, &mut root, &mut stage, None)?;
         specs.push((mf.root.clone(), root));
     }
-    for (name, dir, text) in pkg_lock::link_inputs(mf)? {
+    for (name, dir, text, expected_sha) in inputs {
         if let Some(mut spec) = parse(&text)? {
+            if !mf.allow_unsafe.allows_extern(&name) {
+                return Err(format!("link_requires_extern:{name}"));
+            }
+            stage_bundles(&dir, &package_roots, &mut spec, &mut stage, expected_sha.as_deref())?;
             for path in &mut spec.search {
                 let resolved = crate::cli::pkg_tree::subdirectory(&dir, path)
                     .map_err(|_| format!("link_bad_search:{path}"))?;
                 *path = resolved.into_os_string().into_string().map_err(|_| "link_bad_search")?;
             }
-            if !mf.allow_unsafe.allows_extern(&name) {
-                return Err(format!("link_requires_extern:{name}"));
-            }
             specs.push((dir, spec));
+        }
+    }
+    for (_, spec) in &mut specs {
+        if let Some(root) = spec.bundle_root.as_deref() {
+            spec.objects = stage.compile_sources(Path::new(root), &spec.c_sources, &spec.include_dirs, opt, debug)?;
         }
     }
     // Run pkg-config only after validating every declaration and grant.
@@ -284,12 +320,23 @@ pub(super) fn collect(mf: &Manifest) -> Result<Vec<String>, String> {
     for (dir, spec) in specs {
         flags.append(&dir, spec, &mut queries)?;
     }
-    Ok(flags.finish())
+    let (objects, args) = flags.finish();
+    Ok(Collected { args, objects, stage })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_objects_end_stdin_language_before_archive_inputs() {
+        let mut flags = Flags::default();
+        flags.objects.extend(["/tmp/left.o".into(), "/tmp/right.o".into()]);
+        flags.libs.push("-lbridge".into());
+        let (objects, args) = flags.finish();
+        assert_eq!(objects, ["/tmp/left.o", "/tmp/right.o"]);
+        assert_eq!(args, ["-lbridge"]);
+    }
 
     #[test]
     fn multiline_descriptions_are_data_for_both_tables() {
@@ -324,11 +371,15 @@ helper = ["extern"]
             ]
             "l\u0069bs" = ["sqlite3", "stdc++"]
             pkg_config = ['libfoo-1.0']
+            c_sources = ['src/bridge.c']
+            include_dirs = ['include']
         "#;
         let spec = parse(text).unwrap().unwrap();
         assert_eq!(spec.search, ["third party/#lib"]);
         assert_eq!(spec.libs, ["sqlite3", "stdc++"]);
         assert_eq!(spec.pkg_config, ["libfoo-1.0"]);
+        assert_eq!(spec.c_sources, ["src/bridge.c"]);
+        assert_eq!(spec.include_dirs, ["include"]);
         let repeated = parse("[link]\nlibs = ['m', 'n', 'm']").unwrap().unwrap();
         assert_eq!(repeated.libs, ["m", "n", "m"]);
         for (bad, expected) in [
@@ -355,10 +406,28 @@ helper = ["extern"]
             ("[link]\npkg_config = ['--libs']", "link_bad_pkg_config:--libs"),
             ("[link]\nsearch = ['-o']", "link_bad_search:-o"),
             ("[link]\nlibs = []", "link_empty"),
+            ("[link]\nc_sources = ['../bridge.c']", "link_bad_c_sources:../bridge.c"),
+            ("[link]\nc_sources = ['C:bridge.c']", "link_bad_c_sources:C:bridge.c"),
+            ("[link]\nc_sources = ['bridge.cc']", "link_bad_c_sources:bridge.cc"),
+            ("[link]\nc_sources = ['@rsp.c']", "link_bad_c_sources:@rsp.c"),
+            ("[link]\nc_sources = ['-rsp.c']", "link_bad_c_sources:-rsp.c"),
+            ("[link]\nc_sources = ['src/-rsp.c']", "link_bad_c_sources:src/-rsp.c"),
+            ("[link]\nc_sources = ['src/name@rsp.c']", "link_bad_c_sources:src/name@rsp.c"),
+            ("[link]\nc_sources = ['src/.env.bridge.c']", "link_bad_c_sources:src/.env.bridge.c"),
+            ("[link]\nc_sources = ['src/x./bridge.c']", "link_bad_c_sources:src/x./bridge.c"),
+            ("[link]\nc_sources = ['src/con.qq/bridge.c']", "link_bad_c_sources:src/con.qq/bridge.c"),
+            ("[link]\nc_sources = ['.c']", "link_bad_c_sources:.c"),
+            ("[link]\ninclude_dirs = ['include/']", "link_bad_include_dirs:include/"),
+            ("[link]\ninclude_dirs = ['../include']", "link_bad_include_dirs:../include"),
+            ("[link]\ninclude_dirs = ['@rsp']", "link_bad_include_dirs:@rsp"),
+            ("[link]\ninclude_dirs = ['include/@rsp']", "link_bad_include_dirs:include/@rsp"),
+            ("[link]\ninclude_dirs = ['include', 'include']", "link_duplicate_include_dirs:include"),
             ("[link]\nbuild = 'make'", "link_unknown_key:build"),
         ] {
             assert_eq!(parse(bad).unwrap_err(), expected, "{bad}");
         }
+        let too_deep = format!("[link]\nc_sources = ['{}/bridge.c']", vec!["a"; 64].join("/"));
+        assert!(parse(&too_deep).unwrap_err().starts_with("link_bad_c_sources:"));
     }
 
     #[test]
@@ -373,8 +442,10 @@ helper = ["extern"]
         flags.scan(root, "-L'lib dir' -lsecond").unwrap();
         flags.scan(&dep, r#"-Llib\ dir "-lfirst""#).unwrap();
         let path = |dir: &Path| format!("-L{}", dir.join("lib dir").display());
+        let (objects, args) = flags.finish();
+        assert!(objects.is_empty());
         assert_eq!(
-            flags.finish(),
+            args,
             [
                 path(root),
                 path(&dep),
@@ -395,4 +466,5 @@ helper = ["extern"]
             assert!(Flags::default().scan(root, bad).is_err(), "{bad}");
         }
     }
+
 }

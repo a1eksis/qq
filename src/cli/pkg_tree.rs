@@ -32,15 +32,29 @@ fn directory(p: &Path) -> Result<bool, String> {
     }
 }
 
+pub(super) fn sensitive(name: &str) -> bool {
+    name.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env"))
+}
+
+fn bundle_included(name: &str) -> bool {
+    !sensitive(name.split('/').next().unwrap_or(name))
+}
+
+fn ignored(name: &str) -> bool {
+    matches!(name, ".git" | "target" | ".DS_Store" | "qq.lock")
+}
+
 fn collect(dir: &Path, prefix: &str, depth: u8, files: &mut BTreeMap<String, PathBuf>) -> Result<(), String> {
     if depth > 64 { return Err("path_too_deep".into()); }
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().into_string().map_err(|_| "invalid package filename")?;
-        if matches!(name.as_str(), ".git" | "target" | ".DS_Store" | "qq.lock") { continue; }
+        if ignored(&name) { continue; }
         let kind = entry.file_type().map_err(|e| e.to_string())?;
         let rel = format!("{prefix}{name}");
-        if kind.is_dir() {
+        if kind.is_symlink() {
+            return Err(format!("symlink:{rel}"));
+        } else if kind.is_dir() {
             collect(&entry.path(), &format!("{rel}/"), depth + 1, files)?;
         } else if kind.is_file() {
             files.insert(rel, entry.path());
@@ -85,12 +99,22 @@ fn src_root(dir: &Path, manifest: &str) -> Result<PathBuf, String> {
     Ok(if src.is_dir() { src } else { dir.to_path_buf() })
 }
 
-fn hash_file(hash: &mut Hasher, name: &str, path: &Path, keep_sources: bool) -> io::Result<Option<Vec<u8>>> {
+fn hash_file(
+    hash: &mut Hasher,
+    mut bundle_hash: Option<&mut Hasher>,
+    name: &str,
+    path: &Path,
+    keep_sources: bool,
+) -> io::Result<Option<Vec<u8>>> {
     if !fs::symlink_metadata(path)?.is_file() { return Err(io::Error::other("not a regular file")); }
     let mut f = fs::File::open(path)?;
     let size = f.metadata()?.len();
     hash.update_lp(name.as_bytes());
     hash.update_u64(size);
+    if let Some(other) = bundle_hash.as_deref_mut() {
+        other.update_lp(name.as_bytes());
+        other.update_u64(size);
+    }
     if name == "qq.toml" || (keep_sources && name.ends_with(".qq")) {
         if name == "qq.toml" && size > MAX_METADATA {
             return Err(io::Error::other("resolve_limit_metadata"));
@@ -99,6 +123,7 @@ fn hash_file(hash: &mut Hasher, name: &str, path: &Path, keep_sources: bool) -> 
         f.by_ref().take(size + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != size { return Err(io::Error::other("package changed while reading")); }
         hash.update(&bytes);
+        if let Some(other) = bundle_hash.as_deref_mut() { other.update(&bytes); }
         return Ok(Some(bytes));
     }
     let mut buf = [0; 32768];
@@ -107,11 +132,46 @@ fn hash_file(hash: &mut Hasher, name: &str, path: &Path, keep_sources: bool) -> 
         let n = f.read(&mut buf)?;
         if n == 0 { break; }
         hash.update(&buf[..n]);
+        if let Some(other) = bundle_hash.as_deref_mut() { other.update(&buf[..n]); }
         read += n as u64;
         if read > size { break; }
     }
     if read != size { return Err(io::Error::other("package changed while reading")); }
     Ok(None)
+}
+
+fn hash_package_impl(dir: &Path, with_bundle_hash: bool) -> Result<(String, Option<String>), String> {
+    let root = fs::canonicalize(dir).map_err(|e| format!("canonicalize:{}: {e}", dir.display()))?;
+    let mut files = BTreeMap::new();
+    collect(&root, "", 0, &mut files)?;
+    let mut hash = Hasher::new();
+    hash.update(b"qq-tree-v1\n");
+    let mut bundle_hash = with_bundle_hash.then(Hasher::new);
+    if let Some(other) = bundle_hash.as_mut() { other.update(b"qq-tree-v1\n"); }
+    for (name, path) in files {
+        let filtered = match bundle_hash.as_mut() {
+            Some(other) if bundle_included(&name) => Some(other),
+            _ => None,
+        };
+        hash_file(&mut hash, filtered, &name, &path, false)
+            .map_err(|e| format!("read:{name}: {e}"))?;
+    }
+    Ok((hash.finish_hex(), bundle_hash.map(|other| other.finish_hex())))
+}
+
+pub(super) fn hash_package_hashes(dir: &Path) -> Result<(String, String), String> {
+    let (full, bundle) = hash_package_impl(dir, true)?;
+    Ok((full, bundle.ok_or_else(|| "bundle_hash".to_owned())?))
+}
+
+#[cfg(test)]
+pub(super) fn hash_package(dir: &Path) -> Result<String, String> {
+    Ok(hash_package_impl(dir, false)?.0)
+}
+
+pub(super) fn hash_bundle_package(dir: &Path) -> Result<String, String> {
+    let (_, bundle) = hash_package_impl(dir, true)?;
+    bundle.ok_or_else(|| "bundle_hash".to_owned())
 }
 
 // Identical pins can belong to distinct local checkouts that have since diverged.
@@ -184,8 +244,78 @@ impl Origin {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn cache_alias(path: &Path) -> Option<PathBuf> {
+    let target = match (path.parent(), path.file_name()?.to_str()?) {
+        (Some(parent), "tmp") if parent == Path::new("/") => "/private/tmp",
+        (Some(parent), "var") if parent == Path::new("/") => "/private/var",
+        _ => return None,
+    };
+    let resolved = fs::canonicalize(path).ok()?;
+    (resolved == Path::new(target) && resolved.is_dir()).then_some(resolved)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cache_alias(_path: &Path) -> Option<PathBuf> { None }
+
+fn validate_cache_chain(path: &Path) -> Result<(), String> {
+    let raw = path.as_os_str().to_string_lossy();
+    let bytes = raw.as_bytes();
+    if cfg!(windows) && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        && (bytes.len() < 3 || !matches!(bytes[2], b'/' | b'\\'))
+    {
+        return Err(format!("cache_ambiguous_path:{raw}"));
+    }
+    let mut current = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        fs::canonicalize(".").map_err(|_| "cwd_fail")?
+    };
+    let mut current_is_dir = !path.is_absolute();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                current_is_dir = false;
+            }
+            std::path::Component::RootDir => {
+                current.push(component.as_os_str());
+                current_is_dir = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !current_is_dir {
+                    return Err(format!("not_dir:{}", current.display()));
+                }
+                current.pop();
+                current_is_dir = fs::symlink_metadata(&current).is_ok_and(|meta| meta.is_dir());
+            }
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                current_is_dir = false;
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if let Some(alias) = cache_alias(&current) {
+                            current = alias;
+                            current_is_dir = true;
+                        } else {
+                            return Err(format!("symlink:{}", current.display()));
+                        }
+                    }
+                    Ok(meta) if !meta.is_dir() => return Err(format!("not_dir:{}", current.display())),
+                    Ok(_) => current_is_dir = true,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cache_path(pin: &str) -> Result<PathBuf, String> {
     let cache = cache_dir();
+    validate_cache_chain(&cache)?;
     let base = cache.join("sha256");
     let path = base.join(pin);
     for p in [&cache, &base, &path] {
@@ -209,7 +339,7 @@ fn verified(path: &Path, pin: &str, keep_sources: bool) -> Result<Verified, Stri
     let mut data = Vec::new();
     let mut manifest = String::new();
     for (name, path) in files {
-        if let Some(bytes) = hash_file(&mut hash, &name, &path, keep_sources).map_err(|e| format!("read:{name}: {e}"))? {
+        if let Some(bytes) = hash_file(&mut hash, None, &name, &path, keep_sources).map_err(|e| format!("read:{name}: {e}"))? {
             if name == "qq.toml" {
                 manifest = String::from_utf8(bytes).map_err(|_| "bad_utf8:qq.toml")?;
             } else {

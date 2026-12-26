@@ -86,9 +86,34 @@ fn resolve_tool(program: &str) -> Result<OsString, String> {
 
 /// Shared subprocess helper: pipe `stdin_data` into `program args...` and capture output.
 pub fn run_cmd_with_stdin(program: &str, args: &[&str], stdin_data: &[u8]) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    run_cmd_with_stdin_impl(program, args, stdin_data, None)
+}
+
+/// Run a compiler with its temporary files placed in an existing staging directory.
+pub(crate) fn run_cmd_with_stdin_in_temp_dir(
+    program: &str,
+    args: &[&str],
+    stdin_data: &[u8],
+    temp_dir: &Path,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    run_cmd_with_stdin_impl(program, args, stdin_data, Some(temp_dir))
+}
+
+fn run_cmd_with_stdin_impl(
+    program: &str,
+    args: &[&str],
+    stdin_data: &[u8],
+    temp_dir: Option<&Path>,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     let exe = resolve_tool(program)?;
-    let mut child = Command::new(&exe)
-        .args(args)
+    let mut command = Command::new(&exe);
+    command.args(args);
+    if let Some(temp_dir) = temp_dir {
+        let resolved = std::fs::canonicalize(temp_dir)
+            .map_err(|e| format!("failed resolving temp directory {}: {e}", temp_dir.display()))?;
+        command.env("TMPDIR", &resolved).env("TMP", &resolved).env("TEMP", &resolved);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

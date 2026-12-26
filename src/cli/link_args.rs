@@ -4,16 +4,42 @@ use std::path::Path;
 
 #[path = "link_manifest.rs"]
 mod link_manifest;
+pub(super) use link_manifest::{BundleStage, Collected};
 
 /// Resolve native flags from the project that owns this source file.
-pub(super) fn manifest(source: &Path, include_dev: bool) -> Result<Vec<String>, String> {
+pub(super) fn manifest(source: &Path, include_dev: bool, opt: &str, debug: bool) -> Result<Collected, String> {
     let Some(mut mf) = super::project::Manifest::nearest(source, None, true)? else {
-        return Ok(Vec::new());
+        return Ok(Collected::default());
     };
     if include_dev {
         mf.activate_dev();
     }
-    link_manifest::collect(&mf)
+    link_manifest::collect(&mf, opt, debug)
+}
+
+pub(super) fn append_manifest(
+    source: &Path,
+    include_dev: bool,
+    opt: &str,
+    debug: bool,
+    args: &mut Vec<String>,
+    stages: &mut Vec<BundleStage>,
+) -> Result<(), String> {
+    let links = manifest(source, include_dev, opt, debug)?;
+    stages.push(append_collected(links, args));
+    Ok(())
+}
+
+pub(super) fn append_collected(mut links: Collected, args: &mut Vec<String>) -> BundleStage {
+    let mut ordered = Vec::with_capacity(links.objects.len() + args.len() + links.args.len() + 2);
+    if !links.objects.is_empty() {
+        ordered.extend(["-x".into(), "none".into()]);
+        ordered.append(&mut links.objects);
+    }
+    ordered.append(args);
+    ordered.append(&mut links.args);
+    *args = ordered;
+    links.stage
 }
 
 pub(super) fn parse(

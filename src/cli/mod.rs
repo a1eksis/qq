@@ -232,6 +232,7 @@ struct BuildFlags {
     json: bool,
     out: Option<PathBuf>,
     link_args: Vec<String>,
+    _link_stages: Vec<link_args::BundleStage>,
     files: Vec<PathBuf>,
     prog_args: Vec<String>,
 }
@@ -252,7 +253,7 @@ fn parse_build_flags(args: &[String], allow_out: bool, cmd: &str) -> Result<Buil
     let mut f = BuildFlags {
         target: Target::Native, opt: "2".into(), opt_explicit: false, mir_opt: true, debug: false,
         release: false, unchecked: false, warn_leaks: false, freestanding: false, stack_limit: None,
-        timings: false, json: false, out: None, link_args: Vec::new(), files: Vec::new(), prog_args: Vec::new(),
+        timings: false, json: false, out: None, link_args: Vec::new(), _link_stages: Vec::new(), files: Vec::new(), prog_args: Vec::new(),
     };
     let mut i = 0;
     while i < args.len() {
@@ -310,7 +311,7 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
     let (_, mir) = compile_mir(&files, co, (want_tm && (f.timings || f.json)).then_some(&mut tm))?;
     let entry = mir.main_fn.ok_or_else(|| { eprintln!("qqc {cmd}: no `main()` function found"); 1 })?;
     if f.target == Target::Native || (cmd == "run" && f.target == Target::C11) {
-        f.link_args.extend(link_args::manifest(&files[0], false).map_err(|e| { eprintln!("qqc {cmd}: {e}"); 1 })?);
+        link_args::append_manifest(&files[0], false, &f.opt, f.debug, &mut f.link_args, &mut f._link_stages).map_err(|e| { eprintln!("qqc {cmd}: {e}"); 1 })?;
     }
     Ok((f, files, mir, entry, tm))
 }

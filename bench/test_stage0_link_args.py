@@ -21,6 +21,56 @@ def run(qqc: Path, args: list[str], cwd: Path, env: dict[str, str], code: int = 
     return p
 
 
+def split_fixture(payload, probe):
+    functions = []
+    for i in range(24):
+        start = f"split_{i - 1}(n)" if i else "n"
+        functions.append(f"split_{i}(n int) int:\n p = {start}\n" + " p += 1\n" * 48 + " p\n")
+    return (
+        probe + "".join(functions) + 'main() int uses io mem:\n'
+        ' if probe()!=7 || split_23(0)!=1152: return 1\n'
+        f' io.print("{payload}")\n'
+        ' 0\n'
+    )
+
+
+def split_compiler_env(tool, root, source, env, extra_args=()):
+    out = root / "split-linked-app"
+    if os.name != "posix":
+        run(tool, ["build", "-t", "native", *extra_args, "-o", str(out), str(source)], root, env)
+        return out
+    clang = shutil.which("clang")
+    assert clang, "clang is required to inspect split compiler calls"
+    wrapper_dir = root / "compiler wrapper"
+    wrapper_dir.mkdir(exist_ok=True)
+    wrapper = wrapper_dir / "clang"
+    log = wrapper_dir / "calls.jsonl"
+    log.unlink(missing_ok=True)
+    caller_temp = wrapper_dir / "caller temp"
+    caller_temp.mkdir(exist_ok=True)
+    wrapper.write_text(
+        "#!/usr/bin/env python3\nimport json, os, sys\n"
+        "values = [os.getenv(key) for key in ('TMPDIR', 'TMP', 'TEMP')]\n"
+        "with open(os.environ['QQ_COMPILER_LOG'], 'ab', buffering=0) as log:\n"
+        "    log.write((json.dumps([sys.argv[1:], values]) + '\\n').encode())\n"
+        f"os.execv({clang!r}, [{clang!r}, *sys.argv[1:]])\n"
+    )
+    wrapper.chmod(0o755)
+    probe_env = dict(env, QQ_COMPILER_LOG=str(log), TMPDIR=str(caller_temp), TMP=str(caller_temp),
+                     TEMP=str(caller_temp), PATH=f"{wrapper_dir}{os.pathsep}{env.get('PATH', os.defpath)}")
+    run(tool, ["build", "-t", "native", *extra_args, "-o", str(out), str(source)], root, probe_env)
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    unit_names = [Path(args[args.index("-c") + 1]).stem for args, _ in calls if "-c" in args]
+    links = [args for args, _ in calls if "-c" not in args]
+    assert sum(s.startswith("u") and s[1:].isdigit() for s in unit_names) >= 2 and len(links) == 1, (tool, calls)
+    for args, values in calls:
+        staged = Path(args[args.index("-o") + 1]).resolve().parent
+        assert values == [str(staged)] * 3 and staged != caller_temp.resolve(), (tool, args, values)
+        assert not staged.exists(), (tool, staged)
+    assert not list(caller_temp.iterdir()), caller_temp
+    return out
+
+
 def manifests(qq, qqc, root, source, tests, lib_dir, env):
     # Only the application declares extern functions. Neither dependency is imported.
     app, bridge, leaf = root / "app", root / "bridge", root / "native/leaf"
@@ -46,7 +96,8 @@ def manifests(qq, qqc, root, source, tests, lib_dir, env):
     for file in ("nested/main.qq", "linked/main.qq"):
         report = json.loads(run(qq, ["safety", "--json", file], app, env).stdout)
         assert report.get("native_link") == [
-            {"package": ".", "libs": ["qqprobe"], "pkg_config": [], "search": [f"../{lib_dir.name}"]}
+            {"package": ".", "libs": ["qqprobe"], "pkg_config": [], "search": [f"../{lib_dir.name}"],
+             "c_sources": [], "include_dirs": []}
         ], report
         for tool in qq, qqc:
             run(tool, ["run", "-t", "native", file], app, env)
@@ -260,21 +311,77 @@ def check(qqc: Path, qq: Path) -> None:
 
         large_source = root / "large.qq"
         payload = "A" * 600_000
-        large_source.write_text(
-            'extern "qq_ffi_probe" probe() i32 uses io mem\n'
+        large_source.write_text(split_fixture(payload, 'extern "qq_ffi_probe" probe() i32 uses io mem\n'))
+        emitted_c = root / "large.c"
+        run(qqc, ["build", "-t", "c11", "-o", str(emitted_c), str(large_source)], root, env)
+        assert emitted_c.stat().st_size > 512 * 1024, emitted_c.stat().st_size
+        for tool in qq, qqc:
+            split_output = split_compiler_env(tool, root, large_source, env, ("-L", str(lib_dir), "-lqqprobe"))
+            printed = run(split_output, [], root, runtime_env).stdout
+            assert printed == payload, f"{tool.name} split native output mismatch ({len(printed)} bytes)"
+
+        bundled = root / "bundle app with spaces"
+        (bundled / "src").mkdir(parents=True)
+        (bundled / "include headers").mkdir()
+        (bundled / "include headers" / "bridge.h").write_text("int qq_bundle_probe(void);\n")
+        (bundled / "bridge.c").write_text(
+            '#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L\n#error C11 required\n#endif\n'
+            '#ifndef __OPTIMIZE__\n#error optimized bundle compile required\n#endif\n'
+            '#include "bridge.h"\nint qq_bundle_probe(void) { return 7; }\n'
+        )
+        (bundled / "qq.toml").write_text(
+            'name = "bundle-app"\nversion = "0.1.0"\nentry = "src/main.qq"\n'
+            '[link]\nc_sources = ["bridge.c"]\ninclude_dirs = ["include headers"]\n'
+        )
+        (bundled / "src" / "main.qq").write_text(
+            'extern "qq_bundle_probe" probe() i32 uses io mem\n'
             'main() int uses io mem:\n'
             ' if probe()!=7: return 1\n'
             f' io.print("{payload}")\n'
             ' 0\n'
         )
-        emitted_c = root / "large.c"
-        run(qqc, ["build", "-t", "c11", "-o", str(emitted_c), str(large_source)], root, env)
-        assert emitted_c.stat().st_size > 512 * 1024, emitted_c.stat().st_size
-        split_output = root / "split-linked-app"
-        run(qqc, ["build", "-t", "native", "-L", str(lib_dir), "-l", "qqprobe",
-                  "-o", str(split_output), str(large_source)], root, env)
-        printed = run(split_output, [], root, runtime_env).stdout
-        assert printed == payload, f"split native output mismatch ({len(printed)} bytes)"
+        (bundled / "src/large-main.qq").write_text(
+            split_fixture(payload, 'extern "qq_bundle_probe" probe() i32 uses io mem\n')
+        )
+        for tool in qq, qqc:
+            output = split_compiler_env(tool, bundled, bundled / "src/large-main.qq", runtime_env, ("-O2",))
+            printed = run(output, [], bundled, runtime_env).stdout
+            assert printed == payload, f"{tool.name} split bundle output mismatch ({len(printed)} bytes)"
+        external = root / "nested-header"
+        external.mkdir()
+        (external / "bridge.h").write_text("#define QQ_BUNDLE_VALUE 7\n")
+        (bundled / "src" / "target").symlink_to(external, target_is_directory=True)
+        nested = bundled / "src" / "sub"
+        nested.mkdir()
+        (nested / "bridge.c").write_text(
+            '#include "../target/bridge.h"\nint qq_bundle_probe(void) { return QQ_BUNDLE_VALUE; }\n'
+        )
+        (bundled / "qq.toml").write_text(
+            'name = "bundle-app"\nversion = "0.1.0"\nentry = "src/main.qq"\n'
+            '[link]\nc_sources = ["src/sub/bridge.c"]\ninclude_dirs = ["include headers"]\n'
+        )
+        for tool in qq, qqc:
+            rejected = run(tool, ["build", "-t", "native", "-o", str(bundled / "rejected"), "src/main.qq"], bundled, runtime_env, 1)
+            assert "symlink:" in rejected.stderr, rejected.stderr
+        (bundled / "src" / "target").unlink()
+        (nested / "bridge.c").unlink()
+        nested.rmdir()
+        (bundled / "qq.toml").write_text(
+            'name = "bundle-app"\nversion = "0.1.0"\nentry = "src/main.qq"\n'
+            '[link]\nc_sources = ["bridge.c"]\ninclude_dirs = ["include headers"]\n'
+        )
+        (bundled / ".env-canary").touch()
+        for tool in qq, qqc:
+            excluded = bundled / f"env-excluded-{tool.name}"
+            run(tool, ["build", "-t", "native", "-o", str(excluded), "src/main.qq"], bundled, runtime_env)
+            assert run(excluded, [], bundled, runtime_env).stdout == payload
+        (bundled / ".env-canary").unlink()
+        nested_sensitive = bundled / "src" / ".ENV-canary"
+        nested_sensitive.write_text("private marker\n")
+        for tool in qq, qqc:
+            rejected = run(tool, ["build", "-t", "native", "-o", str(bundled / "nested-rejected"), "src/main.qq"], bundled, runtime_env, 1)
+            assert "link_sensitive_input" in rejected.stderr, rejected.stderr
+        nested_sensitive.unlink()
 
         tests = root / "link_test.qq"
         tests.write_text(
@@ -322,7 +429,7 @@ def check(qqc: Path, qq: Path) -> None:
 
         ffi_source = root / "ffi_lib.qq"
         ffi_source.write_text("add(value int) int: value\n")
-        for tool in (qq,):
+        for tool in library_tools:
             for separator in ("\n", "\r"):
                 output = root / f"bad{separator}EXPORTS{separator}Injected.c"
                 run(tool, ["build", "-t", "dll", "--emit-def", "-o", str(output), str(ffi_source)], root, env)

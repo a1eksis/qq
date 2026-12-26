@@ -148,6 +148,11 @@ fn is_win_dev_seg(seg: &str) -> bool {
     match b.len() {
         3 => matches!(&[b[0] | 32, b[1] | 32, b[2] | 32], b"con" | b"prn" | b"aux" | b"nul"),
         4 => matches!(b[3], b'1'..=b'9') && matches!(&[b[0] | 32, b[1] | 32, b[2] | 32], b"com" | b"lpt"),
+        5 if b[3] == 0xc2 && matches!(b[4], 0xb9 | 0xb2 | 0xb3) => {
+            matches!(&[b[0] | 32, b[1] | 32, b[2] | 32], b"com" | b"lpt")
+        }
+        6 => base.eq_ignore_ascii_case("CONIN$") || base.eq_ignore_ascii_case("CLOCK$"),
+        7 => base.eq_ignore_ascii_case("CONOUT$"),
         _ => false,
     }
 }
@@ -446,6 +451,7 @@ mod path_tests {
             "CON", "con", "Con.qq", "con.tar.gz", "a/CON/b", "a/con.qq", "PRN", "prn.qq",
             "AUX", "aux.txt", "a/AUX/b", "NUL", "nul.qq", "a/NUL/b",
             "COM1", "com9.qq", "a/COM1/b", "LPT1", "lpt9.qq", "a/LPT9/b",
+            "CONIN$.c", "src/CONOUT$.c", "src/CLOCK$.c", "src/COM¹.c", "src/LPT².c",
             "CON .qq", "NUL   .tar.gz", "a/COM1 .qq/x", "a/lpt2 .log",
         ] {
             assert!(!is_safe_rel_import(bad), "must reject {bad:?}");

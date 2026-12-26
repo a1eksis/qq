@@ -3,7 +3,9 @@ use super::{Manifest, edges::LivePaths, metadata, parse};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
-pub(in crate::cli) fn link_inputs(mf: &Manifest) -> Result<Vec<(String, PathBuf, String)>, String> {
+pub(in crate::cli) type LinkInput = (String, PathBuf, String, Option<String>);
+
+pub(in crate::cli) fn link_inputs(mf: &Manifest) -> Result<Vec<LinkInput>, String> {
     if mf.deps.is_empty() { return Ok(Vec::new()); }
     let text = metadata(&mf.lock_root.join("qq.lock"))?.ok_or("missing_lock")?;
     let pins = parse(&text)?;
@@ -14,7 +16,7 @@ pub(in crate::cli) fn link_inputs(mf: &Manifest) -> Result<Vec<(String, PathBuf,
     let mut next = 0;
     while next < active.len() {
         let name = active[next];
-        let pin = pins.get(name).ok_or_else(|| format!("link_lock_missing:{name}"))?;
+        let pin = pins.get(name).ok_or_else(|| format!("not_locked:{name}"))?;
         for child in &pin.deps {
             *parents.entry(child).or_insert_with(|| {
                 active.push(child);
@@ -31,7 +33,8 @@ pub(in crate::cli) fn link_inputs(mf: &Manifest) -> Result<Vec<(String, PathBuf,
         let (dir, text) = origin.link_manifest()?;
         let deps = super::child_deps(&text)?;
         live.check(&mf.lock_root, &pins, pin, &deps)?;
-        dirs.push((name.clone(), dir, text));
+        let expected_sha = (!pin.source.starts_with("path:")).then(|| pin.sha.clone());
+        dirs.push((name.clone(), dir, text, expected_sha));
         for child in &pin.deps {
             let n = parents.get_mut(child).unwrap();
             *n -= 1;

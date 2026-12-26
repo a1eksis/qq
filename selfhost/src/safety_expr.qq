@@ -149,11 +149,12 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   sid = if sm.tys[ty].kind == K_STRUCT: sm.tys[ty].a else: NO
   if sid != NO && owned.invoke(sm, sid) != NO && !owned_safety.check_fields(sc, id, st): return false
   if ec >= 2: safety_alias.check_sibling_list_aliasing(sc, id, true, st)
-  cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
+  cm = sc.cleanups.len; pm = sc.dl.pend_vid.len; bad_pk = false; use pk_own = vec.new<uint>()
   for i..ec:
-   lv = ctx.lfields[eb + i].val
-   if view_coerce.safety_view_item(sc, lv, view_coerce.view_field_type(sm, id, i, lv), st, i + 1 < ec): esc = true
-  drop_live.end_late(sc, id, pm, cm, st)
+   lv = ctx.lfields[eb + i].val; ft = view_coerce.view_field_type(sm, id, i, lv)
+   ov = safety_names.trusted_pack_direct_owner(sc, st, id, i, lv); if ov != NO: pk_own.push(ov)
+   if view_coerce.safety_view_item(sc, lv, ft, st, i + 1 < ec) { esc = true; if sc.in_trust && !safety_names.trusted_pack_field(sc, st, lv, ft): bad_pk = true }
+  drop_live.end_late(sc, id, pm, cm, st); if esc && !bad_pk && safety_names.trusted_own_param_pack(sc, st, id, ret_pos, &pk_own): esc = false
  elif k == EK_SLICE:
   temporary = if drop_live.dest_discards(dest): drop_projection.plan_projection(sc,id,id,dest) else: NO
   if sc.warn_leaks && sc.sum.is_owning_expr(sm,ea): safety_view.warn_projection(sc,view_coerce.field_root(sm,ea))
@@ -165,7 +166,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    elif sm.vec_buf_elem(bt) != NO:
     is_ptr = sm.is_ptr(bt); r = local_root_vid(sm, ea)
     is_temp = r == NO && !is_ptr && safety_borrow.escape_store_target(sc, st, ea, true).len == 0
-    if is_temp || (!is_ptr && r != NO && r < sc.is_param.len && sc.is_param[r] == 0) || (r != NO && r < st.flags.len && (st.flags[r] & (FL_ALIAS | FL_RD)) != 0): esc = true
+    if is_temp || (!is_ptr && r != NO && (r >= sc.is_param.len || sc.is_param[r] != 2)) || (r != NO && r < st.flags.len && (st.flags[r] & (FL_ALIAS | FL_RD)) != 0): esc = true
   if eb != NO: _=safety.check_index_arg(sc, ea, eb, st)
   if ec != NO: _=safety.check_index_arg(sc, ea, ec, st)
   if temporary != NO: drop_live.invalidate_temp(sc,st,temporary)

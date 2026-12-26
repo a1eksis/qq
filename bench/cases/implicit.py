@@ -348,7 +348,7 @@ main() uses alloc:
  p=pack(str.repeat("x",3))
  assert(p.text=="xxx"&&p.raw.len==3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("m3b_view_without_owner", "temporal", "check", "err:E130",
+    Case("m3b_view_without_owner", "temporal", "check", "err:E122",
          """import std/str
 bad(raw str.Buf) str uses alloc:
  s=raw.as_str()

@@ -110,8 +110,15 @@ impl Checker<'_> {
 
     // Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
     pub(in super::super) fn pure_cursor_recv(&self, a: &Arena, recv: ExprId, func: FnId, _sum: &SafetySummaries, sc: &SCtx) -> bool {
-        self.local_root_vid(a, recv, sc).is_some_and(|v| sc.params.get(&v) != Some(&true))
+        self.local_root_vid(a, recv, sc).is_some_and(|v| !sc.is_ref_param(v))
             && self.pure_cursor_method(self.expr_ty[recv.0 as usize], func)
+    }
+
+    pub(in super::super) fn detach_recv_owners(&self, a: &Arena, recv: ExprId, func: FnId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+        self.is_uninit_method(func, "take") || self.is_uninit_method(func, "take_live")
+            || self.is_cell_method(func, "get") || self.is_cell_method(func, "replace")
+            || (self.pure_cursor_recv(a, recv, func, sum, sc)
+                && !(self.fns[func.0 as usize].name == "into_iter" && self.local_root_vid(a, recv, sc).is_some_and(|v| sc.is_own_param(v))))
     }
 
     pub(in super::super) fn immutable_view(&self, ty: TyId) -> bool {
@@ -281,7 +288,7 @@ impl Checker<'_> {
 
     // An indirect store can replace an input string without adding a local owner.
     pub(in super::super) fn string_param(&self, sc: &SCtx, v: VarId) -> bool {
-        if sc.params.get(&v) != Some(&true) { return false; }
+        if !sc.is_ref_param(v) { return false; }
         // Ordinary parameters occupy consecutive IDs after the receiver and captures.
         let (Some(fid), Some(&first)) = (sc.auto.caller, sc.decl_vids.get(&(0, 1))) else { return false };
         v.checked_sub(first).and_then(|i| self.fns[fid.0 as usize].params.get(i as usize))
@@ -295,7 +302,7 @@ impl Checker<'_> {
         let source = |e: ExprId| self.expr_ty[e.0 as usize] == self.types.str_ &&
             (self.string_literal(a, e)
              || matches!(self.expr_res.get(&e), Some(ExprRes::Local(n))
-                 if sc.lookup(n).is_some_and(|v| sc.params.get(&v) == Some(&true) && Self::clean_record(st, v, v))));
+                 if sc.lookup(n).is_some_and(|v| sc.is_ref_param(v) && Self::clean_record(st, v, v))));
         match a.get_expr(id).0 {
             Expr::StructLit { fields, .. } => self.string_initializer(a, fields, count, source),
             Expr::Call { .. } => self.factory_input(a, sum, id, true).is_some_and(source),

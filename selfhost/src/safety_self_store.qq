@@ -381,7 +381,7 @@ _add_field_src(sc *SCtx, st const *State, bases, src_ptrs, dsts *Vec<uint>, ao b
    if e.src == b && e.own != b && e.inherited && !has_u(dsts, e.own):
     if ao: push_u_uniq(&add.a, e.own) else: push_u_uniq(&add.b, e.own)
     o = e.own
-    if (o & (SLICE_PARAM | ROW_TABLE)) == 0 && !safety_glob.is_global_owner(o) && (o >= sc.is_param.len || sc.is_param[o] == 0 || (o < st.flags.len && (st.flags[o] & FL_ALIAS) != 0)): *is_loc = true
+    if (o & (SLICE_PARAM | ROW_TABLE)) == 0 && !safety_glob.is_global_owner(o) && (o >= sc.is_param.len || sc.is_param[o] != 2 || (o < st.flags.len && (st.flags[o] & FL_ALIAS) != 0)): *is_loc = true
   for e in st.arena: if e.src == b: push_u_uniq(&add.a, e.own)
 
 _apply_lit(sc *SCtx, lit uint, sp SelfSpan, fi, ln, col uint, st *State) uses alloc mem io:
@@ -436,20 +436,20 @@ _apply_span(sc *SCtx, target uint, sp SelfSpan, fi, ln, col uint, st *State) use
    ao = pr.kind == SS_SELF_A
    for b in bases:
     if ao: push_u_uniq(&add.a, b) else: push_u_uniq(&add.b, b)
-    if b >= sc.is_param.len || sc.is_param[b] == 0 || (b < st.flags.len && (st.flags[b] & FL_ALIAS) != 0): is_loc = true
+    if b >= sc.is_param.len || sc.is_param[b] != 2 || (b < st.flags.len && (st.flags[b] & FL_ALIAS) != 0): is_loc = true
   if dsts.len == 0:
    if is_loc:
     has_g = false; has_p = false
     for b in bases:
      if safety_index.has_glob_alias(st, b): has_g = true
-     if (b < sc.is_param.len && sc.is_param[b] == 2) || (b < st.flags.len && (st.flags[b] & FL_PAL) != 0): has_p = true
+     if safety_borrow.is_ref_or_pal(sc, st, b): has_p = true
     if has_g: emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable (dangling pointer)")
     elif has_p: emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
    continue
   for dv in dsts:
    safety_index.add_owners_other(st, dv, &add)
    if is_loc:
-    if (dv < sc.is_param.len && sc.is_param[dv] == 2) || (dv < st.flags.len && (st.flags[dv] & FL_PAL) != 0): emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
+    if safety_borrow.is_ref_or_pal(sc, st, dv): emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
     elif safety_index.has_glob_alias(st, dv): emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable (dangling pointer)")
     elif dv < st.flags.len: st.flags[dv] |= FL_ALIAS
 

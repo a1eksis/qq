@@ -753,4 +753,143 @@ copied_str_arr(p const *StrLeaf) str[2] { with *p; a = labels; a }
 glob_ptr_addr() const *int uses state { with &G; &x }
 glob_copy_field() const []byte uses state { with G; s }
 """, selfhost_strict=True),
+    Case("own_param_out_escape_err", "temporal", "check", "err:E122",
+         """import std/str
+import std/vec
+struct Dst: s str
+struct Pack: b str.Buf
+struct SlDst: xs []uint
+struct PtrDst: p *uint
+save_str(d *Dst, b str.Buf) uses alloc: d.s = b.as_str()
+save_coerce(d *Dst, p Pack) uses alloc: d.s = p.b
+save_slice(d *SlDst, v vec.Vec<uint>) uses alloc: d.xs = v[..]
+save_elem_addr(d *PtrDst, v vec.Vec<uint>) uses alloc: d.p = &v[0]
+""", min_count=4, selfhost_strict=True),
+    Case("own_param_iter_escape_err", "temporal", "check", "err:E122",
+         """import std/cli
+import std/fs
+import std/owned_map
+struct Dst: s str
+save_dir(d *Dst, dl fs.DirList) uses alloc:
+ for name, _ in dl.iter(): d.s = name
+save_lines(d *Dst, ls fs.Lines) uses alloc:
+ for line in ls.iter(): d.s = line
+save_cli(d *Dst, a cli.Args) uses alloc:
+ for v in a.values("k"): d.s = v
+save_omap_iter(d *Dst, m owned_map.OwnedStrMap<uint>) uses alloc:
+ for k, _ in m.iter(): d.s = k
+save_omap_key(d *Dst, m owned_map.OwnedStrMap<uint>) uses alloc:
+ d.s = m.key_at(0)
+""", min_count=5, selfhost_strict=True),
+    Case("own_param_global_escape_err", "temporal", "check", "err:E122",
+         """import std/str
+struct Pack: b str.Buf
+mut g str = ""
+set_g(s str) uses state: g = s
+save_glob(b str.Buf) uses alloc state: g = b.as_str()
+save_glob_call(b str.Buf) uses alloc state: set_g(b.as_str())
+save_glob_pack(p Pack) uses alloc state: g = p.b.as_str()
+""", min_count=3, selfhost_strict=True),
+    Case("own_param_callable_escape_err", "temporal", "check", "err:E122",
+         """import std/str
+struct Dst: s str
+struct Saver: tag uint
+iface ISaver: put(d *Dst, b str.Buf) uses alloc
+save_impl(d *Dst, b str.Buf) uses alloc: d.s = b.as_str()
+Saver.put(d *Dst, b str.Buf) uses alloc: d.s = b.as_str()
+call_clos(f Fn(*Dst, str.Buf) uses alloc, d *Dst, b str.Buf) uses alloc: f(d, b)
+call_raw(f fn(*Dst, str.Buf), d *Dst, b str.Buf) uses alloc: f(d, b)
+call_iface(s ISaver, d *Dst, b str.Buf) uses alloc: s.put(d, b)
+call_open_view(f Fn(*Dst, str), d *Dst, b str.Buf) uses alloc: f(d, b.as_str())
+call_open_coerce(f Fn(*Dst, str), d *Dst, b str.Buf) uses alloc: f(d, b)
+call_open_addr(f Fn(*Dst, *str.Buf), d *Dst, b str.Buf) uses alloc: f(d, &b)
+clos_env_escape(d *Dst) uses alloc:
+ b = str.buf_from("env")
+ c Fn(*Dst) = |out| { out.s = b.as_str() }
+ c(d)
+""", min_count=6, selfhost_strict=True),
+    Case("own_param_self_and_wrap_escape_err", "temporal", "check", "err:E122",
+         """import std/str
+struct Dst: s str
+struct Save: s str
+Save.put(b str.Buf) uses alloc: s = b.as_str()
+struct Wrap: b str.Buf, dst *Dst
+Wrap.save(): dst.s = b.as_str()
+wrap_self_store(w Wrap) uses alloc: w.save()
+wrap_ext_local(w Wrap) uses alloc:
+ loc = str.buf_from("loc")
+ w.dst.s = loc.as_str()
+""", min_count=3, selfhost_strict=True),
+    Case("own_param_method_escape_err", "temporal", "check", "err:E122",
+         """import std/str
+struct Dst: s str
+struct Pack: b str.Buf
+Pack.save(d *Dst): d.s = b.as_str()
+Pack.get() str: b.as_str()
+struct Runner: tag uint
+Runner.run(p Pack) str uses alloc: p.get()
+consume_and_save(p Pack, d *Dst) uses alloc: p.save(d)
+method_param_get(p Pack) str uses alloc: p.get()
+""", min_count=3, selfhost_strict=True),
+    Case("own_param_trusted_pack_hardened_err", "temporal", "check", "err:E122",
+         """import std/str
+consume(b str.Buf) uint uses alloc: b.len
+swap_out(b str.Buf) str.Buf uses alloc: str.buf_from("fresh")
+struct BadPtr: p *str.Buf, raw str.Buf
+struct WrapPtr: p *str.Buf
+struct BadNested: w WrapPtr, raw str.Buf
+struct BadOpt: p ?*str.Buf, raw str.Buf
+struct BadClos: f Fn() uint, raw str.Buf
+struct HasArr: arr byte[4], b str.Buf
+struct BadArr: s []byte, p HasArr
+struct BadPiggy: t str, s []int, raw str.Buf
+struct BadConsume: text str, n uint
+struct BadSwap: text str, raw str.Buf
+struct BadTwo: a str, b str, raw str.Buf, n uint
+mut g_bad BadConsume = BadConsume{text="", n=0}
+close_buf(b *str.Buf) uint uses alloc { b.close(); 1 }
+bad_ptr(raw str.Buf) BadPtr { p = &raw; trust { BadPtr{p raw} } }
+bad_nested(raw str.Buf) BadNested { p = &raw; trust { BadNested{WrapPtr{p} raw} } }
+bad_opt(raw str.Buf) BadOpt { p ?*str.Buf = &raw; trust { BadOpt{p raw} } }
+bad_clos(raw str.Buf) BadClos { f Fn() uint = || raw.len; trust { BadClos{f raw} } }
+bad_arr(p HasArr) BadArr { s = p.arr[..]; trust { BadArr{s p} } }
+bad_piggy(raw str.Buf) BadPiggy { t = raw.as_str(); trust { BadPiggy{t [1, 2, 3] raw} } }
+bad_consume_ret(raw str.Buf) BadConsume uses alloc { s = raw.as_str(); trust { BadConsume{text=s, n=consume(raw)} } }
+bad_consume_out(out *BadConsume, raw str.Buf) uses alloc { s = raw.as_str(); *out = trust { BadConsume{text=s, n=consume(raw)} } }
+bad_consume_glob(raw str.Buf) uses alloc state { s = raw.as_str(); g_bad = trust { BadConsume{text=s, n=consume(raw)} } }
+bad_swap_ret(raw str.Buf) BadSwap uses alloc { s = raw.as_str(); trust { BadSwap{text=s, raw=swap_out(raw)} } }
+bad_swap_out(out *BadSwap, raw str.Buf) uses alloc { s = raw.as_str(); drop_val(out); *out = trust { BadSwap{text=s, raw=swap_out(raw)} } }
+bad_two_consume(raw, side str.Buf) BadTwo uses alloc { a = raw.as_str(); b = side.as_str(); trust { BadTwo{a=a, b=b, raw=raw, n=consume(side)} } }
+bad_two_close(raw, side str.Buf) BadTwo uses alloc { a = raw.as_str(); b = side.as_str(); trust { BadTwo{a=a, b=b, raw=raw, n=close_buf(&side)} } }
+""", min_count=13, selfhost_strict=True),
+    Case("own_param_move_and_borrow_ok", "temporal", "check", "pass",
+         """import std/str
+import std/vec
+struct Dst: s str
+struct DstBuf: b str.Buf
+struct Holder: b str.Buf
+struct Pack: b str.Buf
+Pack.save(d *Dst): d.s = b.as_str()
+Pack.get() str: b.as_str()
+move_out(d *DstBuf, b str.Buf) uses alloc:
+ drop_val(d)
+ *d = DstBuf{b=b}
+Holder.take_buf(b str.Buf) uses alloc:
+ drop_val(&self.b)
+ self.b = b
+ret_buf(b str.Buf) str.Buf uses alloc: b
+move_impl(d *DstBuf, b str.Buf) uses alloc:
+ drop_val(d)
+ *d = DstBuf{b=b}
+call_move(f Fn(*DstBuf, str.Buf) uses alloc, d *DstBuf, b str.Buf) uses alloc: f(d, b)
+borrow_mut_ptr(d *Dst, b *str.Buf): d.s = b.as_str()
+borrow_const_ptr(d *Dst, b const *str.Buf): d.s = b.as_str()
+borrow_pack_ptr(p *Pack, d *Dst) str:
+ p.save(d)
+ p.get()
+vec_str_elem_ok(d *Dst, v vec.Vec<str>) str uses alloc:
+ s = v.get(0)
+ d.s = s
+ s
+""", selfhost_strict=True),
 ])

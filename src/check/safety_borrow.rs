@@ -307,7 +307,7 @@ impl Checker<'_> {
         }
         if let Some(r) = recv {
             if fm & 1 != 0 {
-                if self.is_uninit_method(func, "take") || self.is_uninit_method(func, "take_live") || self.is_cell_method(func, "get") || self.is_cell_method(func, "replace") || self.pure_cursor_recv(arena, r, func, sum, sc) { self.collect_owners(arena, r, sum, sc, st, out); }
+                if self.detach_recv_owners(arena, r, func, sum, sc) { self.collect_owners(arena, r, sum, sc, st, out); }
                 else {
                     if self.is_ty(r, |t| matches!(t, Ty::Ptr { .. })) { self.collect_deref_owners(arena, r, sum, sc, st, &mut out.0); }
                     else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
@@ -335,7 +335,7 @@ impl Checker<'_> {
                     && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
                     && sc.auto.caller.is_some_and(|f| self.fns[f.0 as usize].params.len() <= 63)
                     && let Some(ExprRes::Local(n)) = self.expr_res.get(&a.value) && let Some(p) = sc.lookup(n)
-                    && sc.params.get(&p) == Some(&true) && !st.alias.contains(&p) && !st.param_alias.contains(&p)
+                    && sc.is_ref_param(p) && !st.alias.contains(&p) && !st.param_alias.contains(&p)
                 { out.0.insert(SLICE_PARAM | p); }
                 if self.returned_view(id, a.value) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.1); }
             }
@@ -397,8 +397,7 @@ impl Checker<'_> {
             Expr::Ident(n) if self.is_local_expr(cur) => if let Some(vid) = sc.lookup(n) {
                 let path = Self::join_segs(segs, None);
                 if self.is_ty(cur, |t| matches!(t, Ty::Ptr { .. })) {
-                    if !path.is_empty() { push_borrows(vid, out); }
-                    if !path.is_empty() { self.push_param_alias_keys(vid, &path, sc, st, out); }
+                    if !path.is_empty() { push_borrows(vid, out); self.push_param_alias_keys(vid, &path, sc, st, out); }
                     if let Some(gs) = st.glob_alias.get(&vid) {
                         for &g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), path.clone())); }
                     }
@@ -459,12 +458,12 @@ impl Checker<'_> {
                 Some(ExprRes::SelfField(_, _)) => return Some("receiver field"),
                 Some(ExprRes::WithField(wn, _, _)) => {
                     let is_p = sc.with_roots.get(wn).is_some_and(|w| w.is_param_esc)
-                        || sc.lookup(wn).is_some_and(|v| sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v));
+                        || sc.lookup(wn).is_some_and(|v| sc.is_esc_param(v) || st.param_alias.contains(&v));
                     return is_p.then_some("dereferenced parameter");
                 }
                 Some(ExprRes::Local(n)) => {
                     return derefed.then(|| sc.lookup(n).and_then(|v| {
-                        if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) { Some("dereferenced parameter") }
+                        if sc.is_esc_param(v) || st.param_alias.contains(&v) { Some("dereferenced parameter") }
                         else if st.glob_alias.contains_key(&v) { Some("global variable") } else { None }
                     })).flatten();
                 }

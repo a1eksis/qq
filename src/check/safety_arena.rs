@@ -437,7 +437,8 @@ impl Checker<'_> {
                 self.invalidate_target(arena, sum, sc, st, av, key, span);
                 self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
-            if any_esc && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
+            if (any_esc || (is_clos && recv_esc && (ai >= 63 || stores.get(ai + 1).is_some_and(|r| r & 1 != 0))))
+                && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
             let esc_arg = arg_escs[ai] && (self.is_escape_expr_ty(a.value) || self.named_array_arg(a.value, callee, None, ai));
             if esc_arg && (ai >= 63 || gm & (1u64 << (ai + 1)) != 0) {
                 self.global_escape(sc, span, arena.get_expr(a.value).1, ai, "function pointer call", 0..0);

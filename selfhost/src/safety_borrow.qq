@@ -12,7 +12,7 @@ pkg owning_field_view(sc *SCtx, id, sid uint) bool:
 
 pkg local_owning_root(sc *SCtx, id uint) bool:
  rv = local_root_vid(sc.sm, id)
- rv != NO && (rv >= sc.is_param.len || sc.is_param[rv] == 0)
+ rv != NO && (rv >= sc.is_param.len || sc.is_param[rv] != 2)
 
 _ext_borrows(edges const *Vec<BEdge>, lid uint, out *Vec<uint>) uses alloc:
  for i..edges.len:
@@ -135,7 +135,9 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
   if (fa & 1) != 0: safety_util.push_u_uniq(&out.a, sc.self_vid)
  if recv != NO:
   if (fm & 1) != 0:
-   if safety_flags.is_uninit_method(sc.sm, fid, "take") || safety_flags.is_uninit_method(sc.sm, fid, "take_live") || safety_flags.is_cell_method(sc.sm, fid, "get") || safety_flags.is_cell_method(sc.sm, fid, "replace") || safety_cursor.pure_cursor_recv(sc, recv, fid): collect_owners(sc, recv, st, out)
+   rvid = local_root_vid(sm, recv)
+   pure = safety_cursor.pure_cursor_recv(sc, recv, fid) && !(sm.fns[fid].name == "into_iter" && rvid != NO && rvid < sc.is_param.len && sc.is_param[rvid] >= 3)
+   if safety_flags.is_uninit_method(sc.sm, fid, "take") || safety_flags.is_uninit_method(sc.sm, fid, "take_live") || safety_flags.is_cell_method(sc.sm, fid, "get") || safety_flags.is_cell_method(sc.sm, fid, "replace") || pure: collect_owners(sc, recv, st, out)
    else:
     if sm.is_ptr(sm.einfo[recv].ty): collect_deref_owners(sc, recv, st, &out.b)
     else: collect_place_owners(sc, recv, st, &out.b)
@@ -373,8 +375,14 @@ check_chan_send(sc *SCtx, ty, fi, ln, col uint) uses alloc mem io:
  if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & safety_flags.SEND) == 0: return
  _ = lambda.check_thread_type(sc, ty, fi, ln, col, 0)
 
+pkg param_kind(sc *SCtx, pty uint) byte uses alloc:
+ sm = sc.sm
+ if sc.sum.is_owning_ty(sm, pty): if safety_arena.has_ext_mut_ptr0(sm, pty): 4 else: 3
+ elif safety_util.is_escape_ty0(sm, pty): 2
+ else: 1
+
 pkg is_ref_or_pal(sc *SCtx, st *State, v uint) bool:
- (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0)
+ (v < sc.is_param.len && (sc.is_param[v] == 2 || sc.is_param[v] == 4)) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0)
 
 escape_store_target(sc *SCtx, st *State, id uint, allow_direct bool) str uses alloc:
  sm = sc.sm; cur = id; derefed = allow_direct

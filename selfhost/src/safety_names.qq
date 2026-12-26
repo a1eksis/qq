@@ -172,6 +172,84 @@ pkg store_escape(sc *SCtx,st *State,val,target uint,kind str) uses alloc mem io:
   else: "cannot store a local reference through a parameter (copy the value or borrow from the caller)"
  emit_e122(sc,e.file,e.line,e.col,msg,site,reason)
 
+_has_inline_array(sm *Sema,ty uint,seen *Vec<uint>) bool uses alloc:
+ if ty==NO || ty>=sm.tys.len: return false
+ for s in *seen: if s==ty: return false
+ seen.push(ty); t=sm.tys[ty]
+ if t.kind==K_ARRAY: return true
+ if t.kind==K_OPT: return _has_inline_array(sm,t.a,seen)
+ if t.kind==K_STRUCT:
+  si=sm.structs[t.a]
+  for i..si.f_n: if _has_inline_array(sm,sm.sfields[si.f_s+i].ty,seen): return true
+ elif t.kind==K_ENUM:
+  ei=sm.enums[t.a]
+  for i..ei.v_n:
+   vi=sm.evars[ei.v_s+i]
+   for j..vi.f_n: if _has_inline_array(sm,sm.vfields[vi.f_s+j].ty,seen): return true
+ false
+
+_trusted_pack_owner_ok(sc *SCtx,v uint) bool uses alloc:
+ if (v & SLICE_PARAM)!=0 || safety_glob.is_global_owner(v): return true
+ if v>=sc.is_param.len || sc.is_param[v]<3: return false
+ vt=if v<sc.var_ty.len && sc.var_ty[v]!=0: sc.var_ty[v]-1 else: NO
+ use seen=vec.new<uint>(); !_has_inline_array(sc.sm,vt,&seen)
+
+pkg trusted_pack_field(sc *SCtx,st *State,val,ft uint) bool uses alloc:
+ sm=sc.sm; ctx=sm.ctx; ty=if ft!=NO: ft else: sm.einfo[val].ty
+ inner=if ty==NO: NO else: sm.unwrap_opts(ty)
+ if inner==NO || !sm.is_slice_like(inner) || view_coerce.owner_view(sm,val,ft) || ctx.exprs[val].kind==EK_ARRAY || safety_projection.temp_array_slice(sm,val): return false
+ cur=val
+ while cur<ctx.exprs.len:
+  ex=ctx.exprs[cur]
+  if ex.kind==EK_SLICE:
+   if sm.einfo[ex.a].ty!=NO && sm.tys[sm.einfo[ex.a].ty].kind==K_ARRAY: return false
+   cur=ex.a
+  elif ex.kind==EK_CAST: cur=ex.b
+  else: break
+ use own=safety_borrow.expr_owners(sc,val,st,view_coerce.borrow_view(sm,val,ft))
+ if own.b.len==0 && own.a.len==0: return false
+ for v in own.b { if !_trusted_pack_owner_ok(sc,v): return false }
+ for v in own.a { if !_trusted_pack_owner_ok(sc,v): return false }
+ true
+
+pkg trusted_pack_direct_owner(sc *SCtx,st *State,id,fi,lv uint) uint uses alloc:
+ if !sc.in_trust: return NO
+ sm=sc.sm
+ if sm.ctx.exprs[lv].kind!=EK_IDENT || sm.einfo[lv].rk!=RK_LOCAL: return NO
+ v=sm.einfo[lv].r1
+ if v>=sc.is_param.len || sc.is_param[v]<3: return NO
+ if v<st.flags.len && (st.flags[v] & (FL_MOVED|FL_CLOSED))!=0: return NO
+ vt=if v<sc.var_ty.len && sc.var_ty[v]!=0: sc.var_ty[v]-1 else: NO
+ ft=safety_projection.literal_type(sm,id,fi)
+ if vt==NO || ft==NO || vt!=sm.unwrap_opts(ft) || !sc.sum.is_owning_ty(sm,vt): return NO
+ use seen=vec.new<uint>(); if _has_inline_array(sm,vt,&seen): return NO
+ v
+
+_has_vid(xs const *Vec<uint>,v uint) bool:
+ for x in *xs: if x==v: return true
+ false
+
+pkg trusted_own_param_pack(sc *SCtx,st *State,id uint,ret_pos bool,pk_own const *Vec<uint>) bool uses alloc:
+ if !sc.in_trust || pk_own.len==0: return false
+ use own=safety_borrow.expr_owners(sc,id,st,false)
+ if own.b.len==0 && own.a.len==0: return false
+ has_moved=false
+ for v in own.b:
+  if (v & SLICE_PARAM)!=0 || safety_glob.is_global_owner(v): continue
+  if v>=sc.is_param.len || sc.is_param[v]<3: return false
+  fl=if v<st.flags.len: st.flags[v] else: 0 as byte
+  moved=(fl & FL_MOVED)!=0 && _has_vid(pk_own,v)
+  if !moved && (!ret_pos || (fl & (FL_MOVED|FL_CLOSED))!=0): return false
+  if moved: has_moved=true
+ for v in own.a:
+  if (v & SLICE_PARAM)!=0 || safety_glob.is_global_owner(v): continue
+  if v>=sc.is_param.len || sc.is_param[v]<3: return false
+  fl=if v<st.flags.len: st.flags[v] else: 0 as byte
+  moved=(fl & FL_MOVED)!=0 && _has_vid(pk_own,v)
+  if !moved && (!ret_pos || (fl & (FL_MOVED|FL_CLOSED))!=0): return false
+  if moved: has_moved=true
+ has_moved
+
 pkg return_escape(sc *SCtx,st *State,id uint) uses alloc mem io:
  sm=sc.sm; e=sm.ctx.exprs[id]
  ret=if sc.fid==NO: NO else: sm.fns[sc.fid].ret

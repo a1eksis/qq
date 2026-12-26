@@ -529,14 +529,14 @@ bad(s Sink) uses state:
             seed_err, = run("check", "--json", exe=seed, code=1)["errors"]
             assert seed_err["code"] == "E130" and seed_err["mutation"] == expected, seed_err
     err, = report("bad(raw str.Buf) str uses alloc: raw.as_str()\n", 1)["errors"]
-    assert err["code"] == "E130" and "mutation" not in err and "binding" not in err, err
+    assert err["code"] == "E122" and "mutation" not in err and "binding" not in err, err
     # A moved buffer's view follows its new owner. Implicit cleanup has no write location.
     main.write_text('f() uses alloc:\n x=str.buf_new()\n y=str.buf_new()\n text=x.as_str()\n'
                     ' y=x\n x=str.buf_new()\n y.push("next")\n _=text.len\n' + main.read_text())
     for exe in filter(None, (qq, seed)):
         for flags in ((), ("--fix", "--dry-run")):
             out, notes = run("check", *flags, exe=exe, code=1)
-            assert not out and notes.count(b"error[E130]") == 2, (out, notes)
+            assert not out and notes.count(b"error[E130]") == 1 and notes.count(b"error[E122]") == 1, (out, notes)
             assert notes.count(b"note:") == 2 and b"main.qq:7:2: note: borrow invalidated here" in notes, notes
             assert b"main.qq:4:2: note: view declared here" in notes
         compact, stderr = run("check", "--compact", exe=exe, code=1)

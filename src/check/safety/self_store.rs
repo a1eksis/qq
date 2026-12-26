@@ -376,7 +376,7 @@ impl Checker<'_> {
                 for &o in bs {
                     if o != b && !dsts.contains(&o) && st.inherited.contains(&(b, o)) {
                         if ao { add.1.insert(o); } else { add.0.insert(o); }
-                        if o & (SLICE_PARAM | ROW_TABLE) == 0 && !super::globals::is_global_owner(o) && (!sc.params.contains_key(&o) || st.alias.contains(&o)) { is_local = true; }
+                        if o & (SLICE_PARAM | ROW_TABLE) == 0 && !super::globals::is_global_owner(o) && (!sc.is_ref_param(o) || st.alias.contains(&o)) { is_local = true; }
                     }
                 }
             }
@@ -406,7 +406,7 @@ impl Checker<'_> {
                     let ao = matches!(src_kind, SelfSrc::SelfArena);
                     for &b in &bases {
                         if ao { add.1.insert(b); } else { add.0.insert(b); }
-                        if !sc.params.contains_key(&b) || st.alias.contains(&b) { is_local_src = true; }
+                        if !sc.is_ref_param(b) || st.alias.contains(&b) { is_local_src = true; }
                     }
                 }
                 SelfSrc::Field(src_off) | SelfSrc::FieldArena(src_off) => {
@@ -416,7 +416,7 @@ impl Checker<'_> {
                 }
             }
             if dsts.is_empty() {
-                if is_local_src && bases.iter().any(|b| st.param_alias.contains(b) || sc.params.get(b) == Some(&true) || st.glob_alias.contains_key(b)) {
+                if is_local_src && bases.iter().any(|b| st.param_alias.contains(b) || sc.is_esc_param(*b) || st.glob_alias.contains_key(b)) {
                     let kind = if bases.iter().any(|b| st.glob_alias.contains_key(b)) { "global variable" } else { "dereferenced parameter" };
                     self.emit_e122(sc, span, format!("cannot store reference to local stack variable into {kind} (dangling pointer)"));
                 }
@@ -425,7 +425,7 @@ impl Checker<'_> {
             for &dv in &dsts {
                 Self::add_owners_other(st, dv, &add, None);
                 if is_local_src {
-                    if sc.params.get(&dv) == Some(&true) || st.param_alias.contains(&dv) { self.emit_e122(sc, span, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)".into()); }
+                    if sc.is_esc_param(dv) || st.param_alias.contains(&dv) { self.emit_e122(sc, span, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)".into()); }
                     else if st.glob_alias.contains_key(&dv) { self.emit_e122(sc, span, "cannot store reference to local stack variable into global variable (dangling pointer)".into()); }
                     else { st.alias.insert(dv); }
                 }

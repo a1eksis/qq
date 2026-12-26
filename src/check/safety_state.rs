@@ -173,7 +173,7 @@ pub(super) struct SCtx {
     pub scopes: Vec<FxMap<String, VarId>>,
     pub self_vid: Option<VarId>,
     pub cap_vids: Vec<VarId>,
-    pub params: FxMap<VarId, bool>,
+    pub params: FxMap<VarId, u8>,
     pub with_roots: FxMap<String, WithRoot>, pub cur_global: Option<usize>,
     pub esc_ret: bool,
     pub in_trust: bool,

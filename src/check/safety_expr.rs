@@ -93,13 +93,16 @@ impl Checker<'_> {
                 if ty != NO_TY && let Ty::Struct(sid) = *self.types.get(ty)
                     && self.types.owned_invoke(sid).is_some() && !self.check_owned_fields(arena, fields, sum, sc, st) { return false; }
                 self.check_elements((arena, sum, st), sc, id, fields.iter().map(|f| f.value), span);
-                let mut a = false;
+                let (mut a, mut bad_pack, mut packed) = (false, false, Vec::new());
                 for (fi, f) in fields.iter().enumerate() {
                     let ft = self.view_field_type(arena, id, fi, f);
                     self.check_temp_owner_view(arena, f.value, ft, sum, sc);
+                    if let Some(v) = self.trusted_pack_direct_owner(arena, (id, fi), f, sum, sc, st) { packed.push(v); }
                     let escapes = if self.is_borrowed_view(f.value, ft) { self.safety_expr(arena, f.value, sum, sc, st, Dest::Read) } else { self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len()) };
-                    a |= self.stored_escape(arena, f.value, ft, escapes, sum, sc, st);
+                    let fe = self.stored_escape(arena, f.value, ft, escapes, sum, sc, st);
+                    if fe { a = true; if sc.in_trust && !self.trusted_pack_field(arena, f.value, ft, sum, sc, st) { bad_pack = true; } }
                 }
+                if a && !bad_pack && self.trusted_own_param_pack(arena, (id, ret_pos), &packed, sum, sc, st) { a = false; }
                 a
             }
             Expr::ChainedCmp { vals, .. } => { self.lazy_operands(arena, vals, 2, sum, sc, st, Dest::Read); false }
@@ -154,7 +157,7 @@ impl Checker<'_> {
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc)) && (self.local_root_vid(arena, id, sc).is_some() || self.with_copy_root(arena, id, sc)))
                     || self.array_call_storage(arena, id) || (matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(sid, _)) if self.owning_field_view(id, *sid, sum, sc))
-                        && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) && self.place_root(arena, *base, sc, true).is_some_and(|v| !sc.params.contains_key(&v)))
+                        && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) && self.place_root(arena, *base, sc, true).is_some_and(|v| !sc.is_ref_param(v)))
             }
             Expr::Slice { base, start, end } => {
                 let temporary = if dest.discards() { self.plan_projection(arena, sc, sum, id, id, dest) } else { None };
@@ -170,7 +173,7 @@ impl Checker<'_> {
                 } else if !be && bt != NO_TY && let Some((_, is_ptr, _)) = self.vec_buf_elem(bt) {
                     let rvid = self.local_root_vid(arena, *base, sc);
                     let is_temp = rvid.is_none() && !is_ptr && self.escape_store_target(arena, *base, sum, sc, st, true).is_none();
-                    is_temp || (!is_ptr && rvid.is_some_and(|v| !sc.params.contains_key(&v)))
+                    is_temp || (!is_ptr && rvid.is_some_and(|v| !sc.is_ref_param(v)))
                         || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v))
                 } else { be }
             }
@@ -348,7 +351,7 @@ impl Checker<'_> {
                 let recv_is_ptr = self.is_ty(*recv, |t| matches!(t, Ty::Ptr { .. }));
                 let recv_is_temp = rvid.is_none() && !recv_is_ptr && (self.with_copy_root(arena, *recv, sc) || self.escape_store_target(arena, *recv, sum, sc, st, true).is_none());
                 let by_val = self.is_uninit_method(*func, "take") || self.is_uninit_method(*func, "take_live") || self.is_cell_method(*func, "get") || self.is_cell_method(*func, "replace") || self.is_cell_method(*func, "swap") || self.pure_cursor_recv(arena, *recv, *func, sum, sc);
-                let recv_is_local = recv_esc || (!by_val && (recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true)))))
+                let recv_is_local = recv_esc || (!by_val && (recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| !sc.is_ref_param(v)))))
                     || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v));
                 if recv_is_local && sum.stores_to_global(*func, 0) && !self.erased.generated.contains(func) {
                     self.emit_e122(sc, span, "method may store a reference to the local receiver in a global (use a global receiver or copy the data)".into());

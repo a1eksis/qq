@@ -81,7 +81,7 @@ impl Checker<'_> {
             if has_recv {
                 let sv = sc.def_var((0, 0), "self");
                 sc.self_vid = Some(sv);
-                sc.params.insert(sv, true);
+                sc.params.insert(sv, 2);
             }
             if let Some(caps) = self.fn_captures.get(&self.fns[fi].id).cloned() {
                 for (ci, (cn, ct, _)) in caps.iter().enumerate() {
@@ -97,13 +97,13 @@ impl Checker<'_> {
                 let pv = sc.def_var((0, pi as u32 + 1), pn);
                 sc.set_var_ty(pv, *pt);
                 seen.clear();
-                let is_ref = is_escape_ty(&self.types, *pt, &mut seen) || sum.is_owning_ty(&self.types, *pt);
-                sc.params.insert(pv, is_ref);
-                if is_ref && self.vec_has_mut_ptr(*pt) { st.retained.insert(pv); }
+                let kind = self.param_kind(&sum, *pt, &mut seen);
+                sc.params.insert(pv, kind);
+                if kind >= 2 && self.vec_has_mut_ptr(*pt) { st.retained.insert(pv); }
                 self.track_local(&mut sc, &mut st, &sum, Binding::Param(self.fns[fi].id, pi), pv, *pt, sig_span, true);
-                if is_ref { self.track_enum_param(&sum, &mut st, pv, *pt); }
+                if kind >= 2 { self.track_enum_param(&sum, &mut st, pv, *pt); }
                 if matches!(self.types.struct_id_of(*pt), Some((_, true))) { st.seed_pointer_param(pv); }
-                if is_ref && matches!(self.types.get(*pt), Ty::Bytes | Ty::Slice { .. }) {
+                if kind == 2 && matches!(self.types.get(*pt), Ty::Bytes | Ty::Slice { .. }) {
                     let table = matches!(*self.types.get(*pt), Ty::Slice { inner: t, .. } if self.copied_row(t) && is_escape_ty(&self.types, t, &mut seen));
                     st.borrows.entry(pv).or_default().insert(SLICE_PARAM | pv | if table { ROW_TABLE } else { 0 });
                 }
@@ -167,7 +167,7 @@ impl Checker<'_> {
                     self.safety_expr(arena, *base, sum, sc, st, Dest::Read)
                 } else if bt != NO_TY && self.vec_buf_elem(bt).is_some() {
                     let e = self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
-                    e || (!matches!(self.types.get(bt), Ty::Ptr { .. }) && self.local_root_vid(arena, *base, sc).is_some_and(|v| !sc.params.contains_key(&v)))
+                    e || (!matches!(self.types.get(bt), Ty::Ptr { .. }) && self.local_root_vid(arena, *base, sc).is_some_and(|v| !sc.is_ref_param(v)))
                 } else {
                     self.safety_place(arena, *base, sum, sc, st)
                 };

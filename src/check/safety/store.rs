@@ -141,7 +141,7 @@ impl Checker<'_> {
                 }
                 if !has_local {
                     if st.glob_alias.contains_key(&v) { esc_kind = Some("global variable"); }
-                    else if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) {
+                    else if sc.is_esc_param(v) || st.param_alias.contains(&v) {
                         esc_kind = Some("dereferenced parameter");
                     } else if matches!(step, Step::Slice) {
                         next.insert(v);
@@ -295,7 +295,7 @@ impl Checker<'_> {
             let writable = vty == NO_TY || self.is_writable_field(vty);
             if i > 0 && writable {
                 if st.glob_alias.contains_key(&v) { esc = Some("global variable"); }
-                else if sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) { esc.get_or_insert("dereferenced parameter"); }
+                else if sc.is_esc_param(v) || st.param_alias.contains(&v) { esc.get_or_insert("dereferenced parameter"); }
             }
             if writable || (i == 0 && root_tt != NO_TY && matches!(self.types.get(root_tt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) {
                 let mut had_ptr = false;
@@ -400,5 +400,62 @@ impl Checker<'_> {
         slot < 64 && !sum.closes_slot(f, slot) && !sum.stores_to_global(f, slot)
             && (sum.fn_ret_borrows[f.0 as usize] | sum.fn_ret_arena[f.0 as usize]) & (1u64 << slot) == 0
             && !sum.fn_stores_arg[f.0 as usize].iter().any(|row| row & (1u64 << slot) != 0)
+    }
+
+    pub(in super::super) fn ty_has_inline_array(&self, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+        if ty == NO_TY || seen.contains(&ty) { return false; }
+        seen.push(ty);
+        match *self.types.get(ty) {
+            Ty::Array { .. } => true,
+            Ty::Opt(i) => self.ty_has_inline_array(i, seen),
+            Ty::Struct(sid) => self.types.structs[sid.0 as usize].fields.iter().any(|f| self.ty_has_inline_array(f.ty, seen)),
+            Ty::Enum(eid) => self.types.enums[eid.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, t, _)| self.ty_has_inline_array(*t, seen))),
+            _ => false,
+        }
+    }
+
+    pub(in super::super) fn trusted_pack_field(&self, arena: &Arena, val: ExprId, ft: TyId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> bool {
+        let ty = if ft != NO_TY { ft } else { self.expr_ty[val.0 as usize] };
+        let inner = if ty == NO_TY { NO_TY } else { self.types.unwrap_opts(ty) };
+        if inner == NO_TY || !self.types.is_slice_like(inner) || self.owner_view(val, ft)
+            || matches!(arena.get_expr(val).0, Expr::ArrayLit(_)) || self.temp_array_slice(arena, val, sc)
+        { return false; }
+        let mut cur = val;
+        loop {
+            match arena.get_expr(cur).0 {
+                Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) => return false,
+                Expr::Slice { base: b, .. } | Expr::Cast { inner: b, .. } => cur = *b,
+                _ => break,
+            }
+        }
+        let (owners, arenas) = self.binding_owners(arena, val, ft, sum, sc, st);
+        (!owners.is_empty() || !arenas.is_empty())
+            && owners.union(&arenas).all(|&v| (sc.is_own_param(v) && !self.ty_has_inline_array(sc.var_ty(v), &mut Vec::new()))
+                || (v & SLICE_PARAM) != 0 || super::globals::is_global_owner(v))
+    }
+
+    pub(in super::super) fn trusted_pack_direct_owner(&self, arena: &Arena, (id, fi): (ExprId, usize), f: &LitField, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Option<VarId> {
+        if !sc.in_trust || !matches!(arena.get_expr(f.value).0, Expr::Ident(_)) { return None; }
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&f.value) else { return None };
+        let v = sc.lookup(n)?;
+        if !sc.is_own_param(v) || st.moved.contains(&v) || st.closed.contains(&v) { return None; }
+        let vt = sc.var_ty(v);
+        let ft = self.struct_field_type(id, fi, f);
+        if vt == NO_TY || ft == NO_TY || vt != self.types.unwrap_opts(ft)
+            || !sum.is_owning_ty(&self.types, vt) || self.ty_has_inline_array(vt, &mut Vec::new())
+        { return None; }
+        Some(v)
+    }
+
+    pub(in super::super) fn trusted_own_param_pack(&self, arena: &Arena, (id, ret_pos): (ExprId, bool), packed: &[VarId], sum: &SafetySummaries, sc: &SCtx, st: &State) -> bool {
+        if !sc.in_trust || packed.is_empty() { return false; }
+        let (owners, arenas) = self.binding_owners(arena, id, NO_TY, sum, sc, st);
+        (!owners.is_empty() || !arenas.is_empty())
+            && owners.union(&arenas).all(|&v| {
+                let live_unmoved = ret_pos && !st.moved.contains(&v) && !st.closed.contains(&v);
+                (sc.is_own_param(v) && (live_unmoved || (packed.contains(&v) && st.moved.contains(&v))))
+                    || (v & SLICE_PARAM) != 0 || super::globals::is_global_owner(v)
+            })
+            && owners.union(&arenas).any(|&v| sc.is_own_param(v) && packed.contains(&v) && st.moved.contains(&v))
     }
 }

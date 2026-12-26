@@ -163,7 +163,7 @@ impl Checker<'_> {
         let rvid = self.local_root_vid(arena, id, sc);
         let is_temp = rvid.is_none() && !is_ptr && self.escape_store_target(arena, id, sum, sc, st, true).is_none();
         is_temp
-            || (!is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true) || self.is_local_expr(id)))
+            || (!is_ptr && rvid.is_some_and(|v| !sc.is_ref_param(v) || self.is_local_expr(id)))
             || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v))
     }
 

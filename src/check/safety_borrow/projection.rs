@@ -1,6 +1,20 @@
 use super::*;
 use super::super::{implicit::LIVE, safety::cursor, safety_field::param_vec};
 
+impl SCtx {
+    #[inline] pub(in super::super) fn is_ref_param(&self, v: VarId) -> bool { self.params.get(&v) == Some(&2) }
+    #[inline] pub(in super::super) fn is_own_param(&self, v: VarId) -> bool { matches!(self.params.get(&v), Some(3 | 4)) }
+    #[inline] pub(in super::super) fn is_esc_param(&self, v: VarId) -> bool { matches!(self.params.get(&v), Some(2 | 4)) }
+}
+
+impl Checker<'_> {
+    pub(in super::super) fn param_kind(&self, sum: &SafetySummaries, ty: TyId, seen: &mut Vec<TyId>) -> u8 {
+        if sum.is_owning_ty(&self.types, ty) {
+            if super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), ty, seen) { 4 } else { 3 }
+        } else if is_escape_ty(&self.types, ty, seen) { 2 } else { 1 }
+    }
+}
+
 impl State {
     pub(in super::super) fn attach_moved_views(&mut self, dst: VarId, links: Vec<(VarId, usize)>) {
         for (view, field) in links {
@@ -262,7 +276,7 @@ impl Checker<'_> {
     pub(in super::super) fn is_param_alias_expr(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> bool {
         if !self.is_escape_expr_ty(id) { return false; }
         match self.expr_res.get(&id) {
-            Some(ExprRes::Local(n)) => sc.lookup(n).is_some_and(|v| sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) || st.retained_param(v)),
+            Some(ExprRes::Local(n)) => sc.lookup(n).is_some_and(|v| sc.is_esc_param(v) || st.param_alias.contains(&v) || st.retained_param(v)),
             Some(ExprRes::SelfField(..)) | Some(ExprRes::Global(_)) | Some(ExprRes::Capture(..)) => true,
             Some(ExprRes::WithField(wn, ..)) => sc.with_roots.get(wn).is_some_and(|w| w.is_param_esc),
             _ => match arena.get_expr(id).0 {

@@ -137,14 +137,14 @@ safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool, vf const *v
  for pi..f_pn:
   pty = sm.fparams[f_ps + pi].ty
   if pi < nloc:
-   is_ref = pty < sm.ty_flags.len && (sm.ty_flags[pty] & 9) != 0; sc.is_param[pi] = if is_ref: 2 else: 1
-   if is_ref && (sm.tys[pty].kind in tys.K_BYTES,tys.K_SLICE):
+   pk = safety_borrow.param_kind(sc, pty); sc.is_param[pi] = pk
+   if pk == 2 && (sm.tys[pty].kind in tys.K_BYTES,tys.K_SLICE):
     table=sm.tys[pty].kind==tys.K_SLICE && safety_field.copied_row(sm,sm.tys[pty].a) && safety_util.is_escape_ty0(sm,sm.tys[pty].a)
     state_add_borrow(st,pi,SLICE_PARAM|pi|(if table: ROW_TABLE else: 0))
-   elem=sm.vec_buf_elem(pty); if is_ref && elem!=NO && safety_arena.has_ext_mut_ptr0(sm,elem): st.flags[pi]|=FL_STORED
-   if is_ref: patterns.track_param(sc, st, pi, pty)
+   elem=sm.vec_buf_elem(pty); if pk >= 2 && elem!=NO && safety_arena.has_ext_mut_ptr0(sm,elem): st.flags[pi]|=FL_STORED
+   if pk >= 2: patterns.track_param(sc, st, pi, pty)
    safety_index.note_const_view(sc, pi, pty)
-   if is_ref && sm.is_ptr(pty) && sm.struct_of(pty)!=NO: safety_pointer.seed_param(st,pi)
+   if pk == 2 && sm.is_ptr(pty) && sm.struct_of(pty)!=NO: safety_pointer.seed_param(st,pi)
    drop_live.reg_elig(sc, st, pi, pty, f_fi, f_ln, f_col, true, false)
   if !skip_s: check_chan_send(sc, pty, f_fi, f_ln, f_col)
  if !skip_s: check_chan_send(sc, f_ret, f_fi, f_ln, f_col)
@@ -188,7 +188,7 @@ safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
   elif sm.vec_buf_elem(bt) != NO:
    e = safety_expr.safety_expr(sc, ea, st, drop_live.DEST_READ)
    r = local_root_vid(sm, ea)
-   be = e || (!sm.is_ptr(bt) && r != NO && r < sc.is_param.len && sc.is_param[r] == 0)
+   be = e || (!sm.is_ptr(bt) && r != NO && (r >= sc.is_param.len || sc.is_param[r] != 2))
   else: be = safety_place(sc, ea, st)
   _=check_index_arg(sc, ea, eb, st); return be
  _=safety_expr.safety_expr(sc, id, st, drop_live.DEST_READ)

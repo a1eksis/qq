@@ -132,7 +132,7 @@ impl Checker<'_> {
                     else if let Some(oc) = *oci { sc.cap_vids.get(oc).copied() }
                     else { sc.lookup(name) };
                 let is_ed = *is_s || oci.is_some() || (can_recv && vid.is_some_and(|v| {
-                    sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) || st.glob_alias.contains_key(&v)
+                    sc.is_esc_param(v) || st.param_alias.contains(&v) || st.glob_alias.contains_key(&v)
                 }));
                 let is_ls = !*is_s && ((cf.addr_caps & cap_bit(ci) != 0 && !is_ptr) || vid.is_some_and(|v| st.alias.contains(&v)));
                 vids.push(vid); esc_dst.push(is_ed); loc_src.push(is_ls);
@@ -183,7 +183,7 @@ impl Checker<'_> {
                             let mut o = own.clone(); o.0.remove(&tv); o.1.remove(&tv);
                             st.add_owners(tv, &o);
                             if ls {
-                                if tv != dv && (sc.params.get(&tv) == Some(&true) || st.param_alias.contains(&tv) || st.glob_alias.contains_key(&tv)) {
+                                if tv != dv && (sc.is_esc_param(tv) || st.param_alias.contains(&tv) || st.glob_alias.contains_key(&tv)) {
                                     self.emit_e122(sc, span, "cannot store reference to local stack variable into dereferenced parameter inside closure (dangling pointer)".into());
                                 }
                                 st.alias.insert(tv);
@@ -381,7 +381,7 @@ impl Checker<'_> {
         let mut i = 0;
         while i < work.len() {
             let cur = work[i];
-            if sc.params.get(&cur) == Some(&true) || st.param_alias.contains(&cur) {
+            if sc.is_esc_param(cur) || st.param_alias.contains(&cur) {
                 self.emit_e122(sc, span, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)".into());
             } else if st.glob_alias.contains_key(&cur) {
                 self.emit_e122(sc, span, "cannot store reference to local stack variable into global variable (dangling pointer)".into());

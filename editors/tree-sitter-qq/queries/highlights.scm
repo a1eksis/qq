@@ -34,6 +34,8 @@
   "move"
 ] @keyword
 
+(local_declaration keyword: "let" @keyword)
+
 [
   "if"
   "elif"

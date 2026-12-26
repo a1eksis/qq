@@ -209,7 +209,7 @@ pub(crate) fn solve_with_inputs(c: &Checked, cfg: &Scfg, sum: &Summary, facts: &
 
 pub(crate) fn diag_code(kind: u8) -> &'static str {
     match kind {
-        DIAG_CONDITIONAL_CLOSE | 1 | 2 | 9 | 10 | 11 | DIAG_TEMP_RECEIVER | DIAG_PLACE_MOVE
+        drop_mut::DIAG_REPLACE | DIAG_CONDITIONAL_CLOSE | 1 | 2 | 9 | 10 | 11 | DIAG_TEMP_RECEIVER | DIAG_PLACE_MOVE
         | DIAG_FIELD_MOVE | DIAG_CONST_PAYLOAD | DIAG_ENUM_PAYLOAD | DIAG_ITER_MOVE
         | DIAG_BIND_INTERIOR | DIAG_GLOBAL_MOVE | DIAG_CAPTURE_CLOSE | DIAG_OWNED_CLOSE
         | DIAG_CAPTURE_ELEMENT | DIAG_CAPTURE_MOVE | DIAG_BORROW_CLEANUP => "E123",
@@ -224,6 +224,7 @@ pub(crate) fn diag_code(kind: u8) -> &'static str {
 
 pub(crate) fn diag_msg(kind: u8) -> &'static str {
     match kind {
+        drop_mut::DIAG_REPLACE => "cannot drop the old value automatically (mutate in place or assign directly to the owner)",
         DIAG_CONDITIONAL_CLOSE => "helper may leave an owner only conditionally closed",
         DIAG_CLEANUP_MUT => "cleanup invalidated by owner mutation",
         DIAG_BORROW_CLEANUP => "cleanup may also close borrowed owner",

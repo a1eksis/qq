@@ -176,6 +176,20 @@ check(b Box) uses state:
         first_use = next(i + 2 for i, line in enumerate(lines) if line.startswith("check("))
         yield name, source, [("E123", len(lines), first_use)] if moved else []
 
+    # A returned address can identify a mutation without proving an automatic drop.
+    owner = """struct Leaf: n uint
+Leaf.close(): n=0
+get(p *Leaf) *Leaf: p
+check() uint:
+ use x=Leaf{1}
+ v=&x.n
+"""
+    yield "returned_owner", owner + " *get(&x)=Leaf{2}\n *v\n", [("E123", 7, 7), ("E130", 8, 7)]
+    yield "trusted_store", owner.replace("use x=", "x=") + " trust { *get(&x)=Leaf{4} }\n *v\n", [("E130", 8, 7)]
+    yield "other_owner", owner + " use y=Leaf{2}\n *get(&y)=Leaf{3}\n *v\n", [("E123", 8, 8)]
+    yield "direct_owner", owner.replace("use x=", "x=") + " x=Leaf{2}\n x.n\n", []
+    yield "plain_record", owner.replace("Leaf.close(): n=0\n", "").replace("use x=", "x=") + " *get(&x)=Leaf{2}\n x.n\n", []
+
     yield "binding_scope", """import std/str
 check(o ?str.Buf) byte uses alloc:
  s="x"

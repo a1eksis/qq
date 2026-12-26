@@ -87,7 +87,29 @@ pub(super) fn explicit(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, o
     effects.close_borrow
 }
 
-pub(super) fn apply(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, facts: &Facts, op: ScfgOp, out: Option<&mut Vec<Diag>>) {
+pub(super) const DIAG_REPLACE: u8 = 45;
+
+// A pointer expression can carry the address of an owner without proving
+// a drop slot. Expire views of every possible destination before the move.
+fn indirect_store(cfg: &Scfg, st: &mut State, op: ScfgOp, out: Option<&mut Vec<Diag>>) {
+    let root = root_key(cfg, op.dst);
+    if root_kind(root) != SC_ROOT_TEMP || !single_deref(cfg, op.dst) { return; }
+    if st.trust == 0 && let Some(out) = out {
+        emit(out, diag(DIAG_REPLACE, cfg, root, op.span, op.span, op.span));
+    }
+    for i in 0..st.deps.len() {
+        let d = st.deps[i];
+        if d.place == root && d.physical() {
+            st.inval_except(d.target, root, op.span, false);
+            st.kill_splits(d.target);
+        }
+    }
+}
+
+pub(super) fn apply(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, facts: &Facts, op: ScfgOp, mut out: Option<&mut Vec<Diag>>) {
+    if op.kind == SC_MOVE && op.target != 0 && op.target != SC_NO && facts.owns(TyId(op.target)) {
+        indirect_store(cfg, st, op, out.as_deref_mut());
+    }
     if c.globals.is_empty() && (out.is_none() || st.deps.is_empty()) { return; }
     let key = place_key(cfg, op.place);
     if op.target == 0 || op.target == SC_NO || (op.kind == SC_DROP && op.subkind == 1) { return; }

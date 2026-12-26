@@ -65,6 +65,36 @@ f(r Runner) uint uses alloc:
 """
 
 
+def scalar_globals():
+    walk = """mut count=0
+walk(visit Fn(str) bool) bool:
+ bytes byte[1]=[65]
+ name=bytes as str
+ visit(name)
+"""
+    reader = "read() bool: walk(|s| s.len>0)\n"
+    yield "scalar_reader", True, (), walk + reader
+    yield "deferred_capture", False, ("E122",), walk + """write(out *str) bool: walk(|s| { save(out,s); true })
+save(out *str,s str): defer { *out=s }
+"""
+    yield "scalar_comparator", True, (), """mut count=0
+compare(x const *half, cmp Fn(const *half,const *half) int) int: cmp(x,x)
+check() int:
+ x half=1
+ compare(&x,|a,b| (*a as int)-(*b as int))
+"""
+    yield "unknown_target", False, ("E122",), walk
+    yield "reference_global", True, ("E122",), 'mut saved=""\n' + walk + reader
+    for effect in ("mem", "state"):
+        call = walk.replace("bool) bool:", f"bool uses {effect}) bool uses {effect}:")
+        yield effect, True, ("E122",), call + reader.replace("bool:", f"bool uses {effect}:")
+    yield "capture_store", False, ("E122",), walk + reader + """write(out *str) bool: walk(|s| { save(out,s); true })
+save(out *str,s str): *out=s
+"""
+    yield "forwarded", True, ("E122",), walk + """forward(cb Fn(str) bool) bool: walk(|s| cb(s))
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage0", type=Path, default=ROOT / "target/release/qqc")
@@ -74,9 +104,10 @@ def main():
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="scfg_open_world_", dir=ROOT / "target") as tmp:
         path = Path(tmp) / "main.qq"
-        for name, expected, source in cases():
+        interfaces = ((name, not expected and name != "boxed_receiver", expected, source)
+                      for name, expected, source in cases())
+        for name, ordinary_ok, expected, source in (*interfaces, *scalar_globals()):
             path.write_text(source)
-            ordinary_ok = not expected and name != "boxed_receiver"
             pair = [run(binary, "main.qq", ordinary_ok, cwd=tmp)[0] for binary in binaries]
             compare(*pair)
             actual = Counter(row["code"] for row in pair[0]["findings"])

@@ -389,13 +389,19 @@ _open_params(sm *Sema, slots *SlotTable, out *ScfgFnSum, first,n uint, is_iface 
   if n>=64: slots.record(&out.wide,i+1,flags | (if readonly: 0 else: SLOT_MUTATE))
 
 _unknown_fnptr_summary(sm *Sema, slots *SlotTable, t Ty, found, captured bool, wide uint) ScfgFnSum uses alloc:
- ovf=t.b>=63
- cl=t.kind==K_CLOSURE
+ ovf=t.b>=63; cl=t.kind==K_CLOSURE
+ stateful=cl && (clos_eff(t) & (EFF_MEM | EFF_STATE))!=0
  gm=if cl && sm.globals.len>0: ~0 else: 0
  gp=if cl && found: gm else: ~0
+ if gm!=0 && found && !captured && !stateful && !ovf && sm.externs.len==0:
+  gp=0
+  for gi..sm.globals.len: if !is_scalar_ty(sm,sm.globals[gi].ty): gp=~0
+  for j..t.b:
+   ty=sm.tids[t.a+j]
+   if ty!=T_STR && !is_scalar_ty(sm,ty) && !(_is_const_read_only_param(sm,ty) && sm.tys[ty].kind==K_PTR && is_scalar_ty(sm,sm.tys[ty].a)): gp=~0
  out=ScfgFnSum{ret_b=~0 mut_p=~0 invoke_p=~0 glob_p=gp glob_mut=gm ret_all=ovf glob_all=ovf && gp!=0 wide=wide}
  // Captures or external state may alias even a read-only argument.
- if cl && (captured || (clos_eff(t) & (EFF_MEM | EFF_STATE))!=0): return out
+ if cl && (captured || stateful): return out
  _open_params(sm,slots,&out,t.a,t.b,false)
  out
 
@@ -460,8 +466,7 @@ pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, targets const *safety_arena.FnPtrC
  chg=false
  for i..sum.fnptr_tys.len:
   ty=sum.fnptr_tys[i]; t=sm.tys[ty]; out=ScfgFnSum{wide=sum.fnptr_sums[i].wide}; found=false; captured=false
-  cl=t.kind==K_CLOSURE
-  shift=if cl: 1 else: 0
+  cl=t.kind==K_CLOSURE; shift=if cl: 1 else: 0
   rt=if cl: clos_ret(t) else: t.c
   fids=if cl: &targets.clos else: &targets.taken
   for j..fids.len:
@@ -475,6 +480,7 @@ pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, targets const *safety_arena.FnPtrC
    found=true
    if f.cap_n>0: captured=true
    if cl:
+    if sm.globals.len>0 && (sum.store_n[fid]!=0 || sum.fns[fid].glob_p!=0 || sum.invoke_args[fid].len!=0 || (safety_util.fn_eff(f) & (EFF_MEM | EFF_STATE))!=0): out.glob_p=~0
     for pi..t.b:
      if slot_facts(sum,sum.fns[fid],pi+shift+1).invoke_p:
       if pi+1>=63: sum.slots.record(&out.wide,pi+1,SLOT_INVOKE)
@@ -485,16 +491,10 @@ pkg update_fnptr_sums(sm *Sema, sum *ScfgSum, targets const *safety_arena.FnPtrC
    if sum.store_n[fid]>0 && _join_fnptr_stores(sum, ty, fid, shift, t.b): chg=true
   // A matching thunk contributes stores but does not close an open callback.
   if cl || !found:
-   invoked=ScfgFnSum{invoke_p=out.invoke_p wide=out.wide}
-   if sum.fnptr_sums[i].ret_b==~0:
-    old_invoke=sum.fnptr_sums[i].invoke_p; old_changes=sum.slots.changes
-    sum.fnptr_sums[i].invoke_p|=invoked.invoke_p
-    sum.slots.merge(&sum.fnptr_sums[i].wide,invoked.wide)
-    if old_invoke!=sum.fnptr_sums[i].invoke_p || old_changes!=sum.slots.changes: chg=true
-    continue
-   out=_unknown_fnptr_summary(sm,&sum.slots,t,found,captured,invoked.wide)
-   out.invoke_p|=invoked.invoke_p
-   sum.slots.merge(&out.wide,invoked.wide)
+   if sum.fnptr_sums[i].ret_b!=~0:
+    gp=out.glob_p
+    out=_unknown_fnptr_summary(sm,&sum.slots,t,found,captured,out.wide)
+    out.glob_p|=gp
    sum.slots.merge(&sum.fnptr_sums[i].wide,out.wide)
   if merge_fn_sum(&sum.fnptr_sums[i], out): chg=true
  chg

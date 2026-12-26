@@ -297,6 +297,8 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
             }
         }
     }
+    let scalar = |ty| matches!(c.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. });
+    let scalar_globals = c.externs.is_empty() && c.globals.iter().all(|g| scalar(g.ty));
     for (ti, t) in c.types.tys.iter().enumerate() {
         let (params, ret, shift, mut aliases) = match t {
             Ty::FnPtr { params, ret } => (params, ret, 0, false),
@@ -306,6 +308,7 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
         // Reuse the destination's wide row so repeated passes add facts in place.
         let mut out = FnSummary { wide: sum.fnptr[ti].wide, ..FnSummary::default() };
         let mut found = false;
+        let mut retains = false;
         for &(fid, captures) in &targets[shift] {
             let f = &c.fns[fid.0 as usize];
             if f.fallible || !f.errs.is_empty() || f.recv.is_some() || f.recv_enum.is_some()
@@ -327,6 +330,10 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
             }
             let start = sum.stores.partition_point(|e| e.fid < fid.0);
             let end = sum.stores.partition_point(|e| e.fid <= fid.0);
+            if shift != 0 {
+                retains |= start != end || sum.fns[fid.0 as usize].glob_p != 0 || !sum.invoke_args[fid.0 as usize].is_empty()
+                    || f.effective_effects().0 & (Effects::MEM.0 | Effects::STATE.0) != 0;
+            }
             let shift = shift as u32;
             for edge in &sum.stores[start..end] {
                 if shift != 0 && edge.src_slot <= shift { continue; }
@@ -349,8 +356,16 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
             // Captures or external state may alias even a read-only argument.
             let invoked = FnSummary { invoke_p: out.invoke_p, wide: out.wide, ..FnSummary::default() };
             let gm = if c.globals.is_empty() { 0 } else { u64::MAX };
-            let gp = if found { gm } else { u64::MAX };
             let overflow = params.len() >= 63;
+            // Scalar globals can change without retaining an immutable argument.
+            let readonly = |&ty: &TyId| match *c.types.get(ty) {
+                Ty::Str => true,
+                Ty::Ptr { is_const: true, inner } => scalar(inner),
+                _ => scalar(ty),
+            };
+            let gp = if !found { u64::MAX }
+                else if !aliases && !retains && !overflow && scalar_globals && params.iter().all(readonly) { 0 }
+                else { gm };
             out = FnSummary { glob_p: gp, glob_mut: gm, ret_all: overflow, glob_all: overflow && gp != 0, ..top() };
             out.wide = invoked.wide;
             out.invoke_p |= invoked.invoke_p;

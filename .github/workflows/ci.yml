@@ -389,6 +389,23 @@ jobs:
       - name: High-level cross-backend interaction gate
         run: QQ_STD=std python3 bench/torture_highlevel.py --qq ./bin/qq --qqc ./target/release/qqc -j 2
 
+      - name: Run standalone WASI Preview1 checks
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          version=v52.0.0
+          dist="wasmtime-${version}-x86_64-linux"
+          work="$(mktemp -d "${RUNNER_TEMP}/qq-wasmtime.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          curl --disable --fail --silent --show-error --location --max-time 35 --retry 2 --proto '=https' --proto-redir '=https' \
+            --output "$work/wasmtime.tar.xz" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/$version/$dist.tar.xz"
+          printf '%s  %s\n' '40b9eea23f28010d0de957433dd90bb55e00f985a130b96eb4c4255c8328dab7' \
+            "$work/wasmtime.tar.xz" | sha256sum --check
+          tar --extract --xz --file "$work/wasmtime.tar.xz" --directory "$work" \
+            --strip-components=1 "$dist/wasmtime"
+          python3 -B bench/wasm_wasi.py --qq ./bin/qq --wasmtime "$work/wasmtime"
+
       - name: Provision the verified Tree-sitter CLI
         timeout-minutes: 2
         run: |

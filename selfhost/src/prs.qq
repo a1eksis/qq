@@ -21,11 +21,14 @@ struct Scratch:
  arms Vec<MatchArm>
  pats Vec<Pat>
  carms Vec<CatchArm>
- formatting bool, reflect_sites byte
+ formatting bool, reflect_sites, prelude byte
  block_colons Vec<uint>
 
 scratch_new() Scratch: Scratch{}
 
+// Backtracking keeps parsed nodes, including speculative types. Keep their prelude bits too.
+pkg prelude_bit(name str) byte:
+ if name == "Vec": 1 elif name == "Buf": 2 else: 0
 
 commit<T>(dst *Vec<T>, src *Vec<T>, m uint) Span uses alloc:
  s = dst.len; n = src.len - m
@@ -60,6 +63,7 @@ _parse_mod_raw(ctx *Ctx, name str, file uint, toks_addr, toks_len, sc_addr uint)
  pdecl.parse_mod(&p,name)
 
 parse_module_with(ctx *Ctx, name str, file uint, toks *Vec<Tok>, sc *Scratch) uint uses alloc mem io:
+ sc.prelude = 0
  ta = 0; sa = 0
  trust { ta = toks.ptr as uint; sa = sc as uint }
  _parse_mod_raw(ctx, name, file, ta, toks.len, sa)
@@ -409,6 +413,7 @@ Parser.parse_ty(named bool = false) uint uses alloc mem io:
   if !pending_gt && !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_DOT { pos++; md = first; nm = expect_member_id("qualified type name") }
   if md.len == 0 && nm == "void": r = add_te(ctx, TyExpr{kind=TE_VOID})
   else:
+   if nm.len == 3 && md.len == 0: sc.prelude |= prelude_bit(nm)
    base = NO
    if !pending_gt && !pending_eq && !pool.is_scalar_name(nm) && pos < toks.len && toks.ptr[pos].kind == TK_LT && !toks.ptr[pos].ws:
     if sp = try_targs():

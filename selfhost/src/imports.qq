@@ -255,40 +255,19 @@ check_assign_sym(fc *chk.FnCtx, st Stmt, nm str, out_ty *uint) bool uses alloc m
  *out_ty = T_ERR
  true
 
-mod_shadows_prelude(ctx *Ctx, m Mod, sym str) bool:
- for di..m.decl_n:
-  dl = ctx.decls[m.decl_s + di]
-  if dl.kind == DK_TEST: continue
+// Explicit imports and top-level declarations can shadow the lazy Vec and Buf imports.
+collect_prelude_refs(ctx const *Ctx, m Mod, refs byte) uint:
+ mask = refs as uint
+ if mask == 0: return 0
+ for di in m.decl_s..m.decl_s + m.decl_n:
+  dl = &ctx.decls[di]
+  if dl.name.len != 3 || dl.kind == DK_TEST: continue
   if dl.kind == DK_FN && ctx.fndecls[dl.a].recv.len > 0: continue
-  if dl.name == sym: return true
- for ii..m.imp_n:
-  imp = ctx.imports[m.imp_s + ii]
+  mask &= ~(prs.prelude_bit(dl.name) as uint)
+  if mask == 0: return 0
+ for ii in m.imp_s..m.imp_s + m.imp_n:
+  imp = &ctx.imports[ii]
   if imp.kind != IK_LIST: continue
-  for j..imp.item_n:
-   if ctx.imp_items[imp.item_s + j].name == sym: return true
- false
-
-/// Returns bitmask of lazy stdlib prelude modules referenced by `m`: bit 0 = `vec`, bit 1 = `str`.
-collect_prelude_refs(ctx *Ctx, m Mod, pe uint, pt uint) uint:
- mask = 0
- for ti in pt..ctx.tys.len:
-  te = ctx.tys[ti]
-  if te.kind == TE_NAMED:
-   if te.s == "Vec": mask |= 1
-   elif te.s == "Buf": mask |= 2
-  elif te.kind == TE_GENERIC && te.s.len == 0:
-   if te.s2 == "Vec": mask |= 1
-   elif te.s2 == "Buf": mask |= 2
-  if mask == 3: break
- if mask != 3:
-  for ei in pe..ctx.exprs.len:
-   ex = ctx.exprs[ei]
-   if ex.kind == EK_IDENT:
-    if ex.s == "Vec": mask |= 1
-    elif ex.s == "Buf": mask |= 2
-   if mask == 3: break
- if (mask & 1) != 0 && mod_shadows_prelude(ctx, m, "Vec"):
-  mask &= ~1
- if (mask & 2) != 0 && mod_shadows_prelude(ctx, m, "Buf"):
-  mask &= ~2
+  for j in imp.item_s..imp.item_s + imp.item_n:
+   mask &= ~(prs.prelude_bit(ctx.imp_items[j].name) as uint)
  mask

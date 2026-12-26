@@ -114,7 +114,16 @@ _raise(fc *FnCtx,tag str,t uint,at SourceLoc):
    slot=_slot(sm,f.exp_e_s,f.exp_e_n,tag)
    if slot!=NO:
     prev=if item=_lookup(sm,slot): Raised{tag item.ty item.origin} else: Raised{tag NO SourceLoc{f.file f.line f.col}}
-    if prev.ty!=t { _conflict(sm,prev,t,at); return }
+    if prev.ty!=t:
+     if t==NO&&prev.ty!=NO&&prev.ty!=T_ERR:
+      msg=Buf{}
+      msg.push("error '"); msg.push(tag); msg.push("' requires a payload of type '")
+      msg.push(sm.fmt_ty(prev.ty)); msg.push("' (declared at ")
+      msg.push(sm.ctx.files[prev.origin.file].path); msg.push_byte(':'); msg.push_u64(prev.origin.line)
+      msg.push("). Use 'fail "); msg.push(tag); msg.push("(value)' or catch and remap the error")
+      err_code(sm.ctx,"E116",at.file,at.line,at.col,sm.ctx.sp.take(&msg))
+     else: _conflict(sm,prev,t,at)
+     return
  if fc.in_probe||!fc.report { fc.add_err(tag); return }
  if fc.raised_types.len>fc.raised.len: fc.raised_types.truncate(fc.raised.len)
  _merge(sm,&fc.raised_types,tag,t,at)

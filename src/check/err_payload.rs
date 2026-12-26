@@ -59,7 +59,17 @@ impl Checker<'_> {
             && let Some(allowed) = &self.fns[fid.0 as usize].errs_explicit
             && let Some(prev) = allowed.member(tag) && prev.0 != ty && ![ty, prev.0].contains(&Some(self.types.error))
         {
-            self.conflict(tag, prev, ty, span);
+            if let (None, Some(required)) = (ty, prev.0) {
+                let loc = self.sm.get(prev.1.file);
+                let line = loc.line_number(prev.1.start);
+                self.diags.error("E116", span, format!(
+                    "error '{tag}' requires a payload of type '{}' (declared at {}:{line}). \
+                     Use 'fail {tag}(value)' or catch and remap the error",
+                    self.types.display(required), loc.name,
+                ));
+            } else {
+                self.conflict(tag, prev, ty, span);
+            }
             return;
         }
         self.insert_member(&mut ctx.raised_errs, tag, ty, span, ctx.report);

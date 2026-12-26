@@ -4,14 +4,14 @@
 import a64_gen.*; import a64_inl; import ast.*; import tys.*
 struct ScalarStore: ok, is_par bool, dst_e, val_e, sz, vty uint
 
-_unwrap_bi_memcpy(sm *Sema, sid uint) Expr:
- st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
- if st.kind != SK_EXPR: return Expr{kind=NO}
- ex = sm.ctx.exprs[st.a]
- if ex.kind == EK_TRUST && ex.b == 1 { ts = sm.ctx.stmts[sm.ctx.ids[ex.a]]; if ts.kind != SK_EXPR: return Expr{kind=NO}; ex = sm.ctx.exprs[ts.a] }
- if ex.kind != EK_CALL || ex.ival != 3: return Expr{kind=NO}
- ci = sm.einfo[ex.a]; if ci.rk != RK_BUILTIN || ci.r1 != BI_MEMCPY: return Expr{kind=NO}
- ex
+_unwrap_bi_memcpy(sm *Sema, sid uint) ?uint:
+ st = &sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1: st = &sm.ctx.stmts[sm.ctx.ids[st.a]]
+ if st.kind != SK_EXPR: return none
+ ex = &sm.ctx.exprs[st.a]
+ if ex.kind == EK_TRUST && ex.b == 1 { ts = &sm.ctx.stmts[sm.ctx.ids[ex.a]]; if ts.kind != SK_EXPR: return none; ex = &sm.ctx.exprs[ts.a] }
+ if ex.kind != EK_CALL || ex.ival != 3: return none
+ ci = &sm.einfo[ex.a]; if ci.rk != RK_BUILTIN || ci.r1 != BI_MEMCPY: return none
+ ex.d
 
 /// Matches a 1..2-stmt void fn doing `[w = val_e;] memcpy(dst_e, &w|&param, 1|2|4|8)`.
 match_scalar_store_fn(sm *Sema, fid uint) ScalarStore uses mem:
@@ -20,9 +20,9 @@ match_scalar_store_fn(sm *Sema, fid uint) ScalarStore uses mem:
  for pi..f.par_n { if !is_scalar(sm, sm.fparams[f.par_s + pi].ty): return ScalarStore{} }
  nodes = 0
  if f.body_n == 1 && f.nlocals == f.par_n:
-  ex = _unwrap_bi_memcpy(sm, sm.ctx.ids[f.body_s]); if ex.kind == NO: return ScalarStore{}
-  c = a64_opt.const_u64(sm, sm.ctx.cargs[ex.d + 2].val); if !c.ok || !(c.v in 1,2,4,8): return ScalarStore{}
-  a0 = sm.ctx.cargs[ex.d].val; a1 = sm.ctx.cargs[ex.d + 1].val
+  args = _unwrap_bi_memcpy(sm, sm.ctx.ids[f.body_s]) else return ScalarStore{}
+  c = a64_opt.const_u64(sm, sm.ctx.cargs[args + 2].val); if !c.ok || !(c.v in 1,2,4,8): return ScalarStore{}
+  a0 = sm.ctx.cargs[args].val; a1 = sm.ctx.cargs[args + 1].val
   slid = a64_inl.unwrap_loc_addr(sm, a1); if slid >= f.par_n: return ScalarStore{}
   vty = sm.fparams[f.par_s + slid].ty; if sm.ty_size(vty) != c.v: return ScalarStore{}
   if !a64_leaf.expr_ok(sm, a0, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, a0): return ScalarStore{}
@@ -32,9 +32,9 @@ match_scalar_store_fn(sm *Sema, fid uint) ScalarStore uses mem:
   if s0.kind == SK_TRUST && s0.b == 1 { sid0 = sm.ctx.ids[s0.a]; s0 = sm.ctx.stmts[sid0]; si0 = sm.sinfo[sid0] }
   if s0.kind != SK_ASSIGN || !si0.is_new || s0.b != AO_SET || si0.var_id != f.par_n || !is_scalar(sm, si0.var_ty): return ScalarStore{}
   if !a64_leaf.expr_ok(sm, s0.c, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, s0.c): return ScalarStore{}
-  ex = _unwrap_bi_memcpy(sm, sm.ctx.ids[f.body_s + 1]); if ex.kind == NO: return ScalarStore{}
-  c = a64_opt.const_u64(sm, sm.ctx.cargs[ex.d + 2].val); if !c.ok || !(c.v in 1,2,4,8) || sm.ty_size(si0.var_ty) != c.v: return ScalarStore{}
-  a0 = sm.ctx.cargs[ex.d].val; a1 = sm.ctx.cargs[ex.d + 1].val
+  args = _unwrap_bi_memcpy(sm, sm.ctx.ids[f.body_s + 1]) else return ScalarStore{}
+  c = a64_opt.const_u64(sm, sm.ctx.cargs[args + 2].val); if !c.ok || !(c.v in 1,2,4,8) || sm.ty_size(si0.var_ty) != c.v: return ScalarStore{}
+  a0 = sm.ctx.cargs[args].val; a1 = sm.ctx.cargs[args + 1].val
   if a64_inl.unwrap_loc_addr(sm, a1) != f.par_n: return ScalarStore{}
   if !a64_leaf.expr_ok(sm, a0, 0, 28, &nodes, false) || !a64_opt.is_call_free(sm, fid, a0): return ScalarStore{}
   return ScalarStore{ok=true is_par=false dst_e=a0 val_e=s0.c sz=c.v vty=si0.var_ty}

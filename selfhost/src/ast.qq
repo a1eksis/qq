@@ -280,17 +280,15 @@ struct LitField:
 struct LamParam: name str, ty, line, col uint
 
 struct Expr:
- kind, file, line, col, a, b, c, d uint
+ kind byte, flag bool, end word // byte after a source name or call, zero for synthetic expressions
+ a, b, c, d, file, line, col uint
  s str
  ival uint
- flag bool
- end word // byte after a source name or call, zero for synthetic expressions
 
 struct Stmt:
- kind, file, line, col, a, b, c, d, e, f uint
+ kind byte, flag bool, filter word // SK_FOR_RANGE condition or NO. SK_FOR_ITER keeps its condition in b.
+ a, b, c, d, e, f, file, line, col uint
  s, s2 str
- flag bool
- filter word // SK_FOR_RANGE condition or NO. SK_FOR_ITER keeps its condition in b.
 
 // Autofix kinds
 FX_NONE = 0
@@ -315,8 +313,8 @@ struct Diag:
  origin_reason str
  origin_cs,origin_cn uint
 
-struct SavedExpr: id, kind, a, b, c, d, ival uint, flag bool
-struct SavedStmt: id, kind, a, b, c, d, e, f uint, flag bool, filter word
+struct SavedExpr: id uint, kind byte, flag bool, a, b, c, d, ival uint
+struct SavedStmt: id uint, kind byte, flag bool, filter word, a, b, c, d, e, f uint
 
 struct Ctx:
  sp,edited pool.Pool
@@ -357,10 +355,10 @@ struct Ctx:
 // These rewrites preserve expression text and source spans. Extend the
 // journal before changing s, file, line, col or end in a parsed expression.
 _shape(id uint, ex Expr) SavedExpr:
- SavedExpr{id ex.kind ex.a ex.b ex.c ex.d ex.ival ex.flag}
+ SavedExpr{id ex.kind ex.flag ex.a ex.b ex.c ex.d ex.ival}
 
 stmt_shape(id uint, st Stmt) SavedStmt:
- SavedStmt{id st.kind st.a st.b st.c st.d st.e st.f st.flag st.filter}
+ SavedStmt{id st.kind st.flag st.filter st.a st.b st.c st.d st.e st.f}
 
 Ctx.begin_rewrites() { parsed_exprs=exprs.len; parsed_stmts=stmts.len }
 Ctx.end_rewrites() { parsed_exprs=0; parsed_stmts=0 }
@@ -490,8 +488,8 @@ push_ids(ctx *Ctx, tmp *Vec<uint>) uint uses alloc { st = ctx.ids.len; ctx.ids.e
 add_te(ctx *Ctx, te TyExpr) uint uses alloc { id = ctx.tys.len; ctx.tys.push(te); id }
 add_e(ctx *Ctx, ex Expr) uint uses alloc { id = ctx.exprs.len; ctx.exprs.push(ex); id }
 add_s(ctx *Ctx, st Stmt) uint uses alloc { id = ctx.stmts.len; ctx.stmts.push(st); id }
-mk_e(k, fi, ln, col uint) Expr: Expr{=kind=k file=fi line=ln col s=""}
-mk_s(k, fi, ln, col uint) Stmt: Stmt{=kind=k file=fi line=ln col s="" s2="" filter=NO}
+mk_e(k byte, fi, ln, col uint) Expr: Expr{=kind=k file=fi line=ln col s=""}
+mk_s(k byte, fi, ln, col uint) Stmt: Stmt{=kind=k file=fi line=ln col s="" s2="" filter=NO}
 is_cmp(op uint) bool: BO_EQ <= op <= BO_GE
 
 ao_to_bo(op uint) uint { if op == AO_ADD: BO_ADD elif op == AO_SUB: BO_SUB elif op == AO_MUL: BO_MUL elif op == AO_DIV: BO_DIV elif op == AO_REM: BO_REM elif op == AO_AND: BO_AND elif op == AO_OR: BO_OR elif op == AO_XOR: BO_XOR elif op == AO_SHL: BO_SHL elif op == AO_SHR: BO_SHR else: 0 }

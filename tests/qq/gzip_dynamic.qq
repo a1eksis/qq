@@ -42,15 +42,19 @@ test "dynamic Huffman level profiles pass the independent decoder":
   d=enc.deflate_str_level(raw,level); ud=gzip.inflate_str(d.as_str(),raw.len)?; assert(ud.as_str()==raw)
   g=enc.compress_str_level(raw,level); ug=gzip.decompress_str(g.as_str(),raw.len)?; assert(ug.as_str()==raw)
 
-test "dynamic one-shot and streaming gzip both accept multi-block inputs":
- blocks=str.repeat("dynamic-huffman-block-boundary-0123456789\n",1300)
- d=enc.deflate_str_level(blocks.as_str(),6); assert((d[0]&6)==4)
- ud=gzip.inflate_str(d.as_str(),blocks.len)?; assert(ud.as_str()==blocks.as_str())
- g=enc.compress_str_level(blocks.as_str(),6); ug=gzip.decompress_str(g.as_str(),blocks.len)?; assert(ug.as_str()==blocks.as_str())
- raw=str.repeat("qq-gzip-multi-block-0123456789\n",2200)
- one=enc.compress_str(raw.as_str()); u1=gzip.decompress_str(one.as_str(),raw.len)?; assert(u1.as_str()==raw.as_str())
- e=enc.encoder(); dst=str.buf_new(); e.write(raw.as_str()[..65535],&dst); e.write(raw.as_str()[65535..],&dst); e.finish(&dst)
- stream=gzip.decompress_str(dst.as_str(),raw.len)?; assert(stream.as_str()==raw.as_str())
+test "one-shot gzip uses dynamic Huffman and retains a one-byte final block":
+ use raw = str.repeat("abcdefghijklmno\n", 4096)
+ data = raw.as_str()
+ use one = enc.compress_str(data)
+ assert((one[10] & 7) == 4)
+ use encoder = enc.encoder()
+ use stream = str.buf_new()
+ encoder.write(data[..65535], &stream)
+ encoder.write(data[65535..], &stream)
+ encoder.finish(&stream)
+ assert(one.as_str() == stream.as_str())
+ use decoded = gzip.decompress_str(one.as_str(), data.len)?
+ assert(decoded.as_str() == data)
 
 _stream_history_ok(level uint) bool!badgzip|baddeflate|bomb|crc uses alloc:
  use raw=str.buf_with_cap(66000)
@@ -100,7 +104,7 @@ test "dynamic RFC 1951 chunks and concatenated RFC 1952 members decode":
 _assert_level_profiles(data str)!baddeflate|bomb:
  use a=enc.deflate_str_level(data,1); use b=enc.deflate_str_level(data,6); use c=enc.deflate_str_level(data,9)
  use ua=gzip.inflate_str(a.as_str(),data.len)?; use ub=gzip.inflate_str(b.as_str(),data.len)?; use uc=gzip.inflate_str(c.as_str(),data.len)?
- assert((a[0]&6)==2&&(b[0]&6)==2&&(c[0]&6)==2)
+ assert((a[0]&7)==4&&(b[0]&7)==4&&(c[0]&7)==4)
  assert(ua.as_str()==data&&ub.as_str()==data&&uc.as_str()==data)
  assert(a.as_str()!=b.as_str())
  assert(b.as_str()!=c.as_str())

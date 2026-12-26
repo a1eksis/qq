@@ -20,7 +20,7 @@ EXPECTED = Counter({
     ("std/_gzip_dynamic.qq", "gzip table growth rebuilds a live upper-bucket chain across ring wrap"): 1,
     ("std/_gzip_dynamic.qq", "gzip table growth follows collisions only before the final block"): 1,
     ("tests/qq/gzip_dynamic.qq", "dynamic Huffman level profiles pass the independent decoder"): 1,
-    ("tests/qq/gzip_dynamic.qq", "dynamic one-shot and streaming gzip both accept multi-block inputs"): 1,
+    ("tests/qq/gzip_dynamic.qq", "one-shot gzip uses dynamic Huffman and retains a one-byte final block"): 1,
     ("tests/qq/gzip_dynamic.qq", "streaming gzip retains history at level 1"): 1,
     ("tests/qq/gzip_dynamic.qq", "streaming gzip retains history at level 6"): 1,
     ("tests/qq/gzip_dynamic.qq", "streaming gzip retains history at level 9"): 1,

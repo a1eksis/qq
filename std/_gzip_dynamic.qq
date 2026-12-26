@@ -299,15 +299,24 @@ pkg history_block_into(s str,start uint,out *str.Buf,bfinal,bb,bn,level uint,tab
   *base_p+=s.len-_WSIZE
  (bb,bn)
 
-/// Appends dynamic-Huffman blocks using the level 1, 6, or 9 chain profile.
+/// Appends dynamic Huffman or stored blocks using the level 1, 6, or 9 chain profile.
 deflate_level_into(s str,out *str.Buf,level uint) uses alloc:
- n=s.len
- bb=0; bn=0
- if n==0: { bb,bn=block_into("",out,1,bb,bn,level); return }
- pos=0
- while pos<n:
-  end=pos+_CHUNK; if end>n: end=n
-  bb,bn=block_into(s[pos..end],out,if end==n: 1 else: 0,bb,bn,level); pos=end
+ n = s.len
+ if n <= _CHUNK:
+  _ = block_into(s, out, 1, 0, 0, level)
+  return
+ // Borrow the previous window from the source and keep the streaming hash table.
+ use table = window(_CHUNK)
+ pos = 0
+ base = 0
+ bb = 0
+ bn = 0
+ while pos < n:
+  first = if pos == 0: 0 else: pos - _WSIZE
+  end = if n - pos > _CHUNK: pos + _CHUNK else: n
+  final = if end == n: 1 else: 0
+  bb, bn = history_block_into(s[first..end], pos - first, out, final, bb, bn, level, &table, &base)
+  pos = end
 
 deflate_into(s str,out *str.Buf) uses alloc: deflate_level_into(s,out,6)
 

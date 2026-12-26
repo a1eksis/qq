@@ -293,7 +293,7 @@ _encode_chunk(s str,pos0,cend,bfinal uint,head,prev []u32,mask,pmask uint,wbuf [
   return _emit_stored(s,pos0,cend,bfinal,blk_start,saved_bb,saved_bn,out)
  (bb,bn)
 
-/// Appends a raw RFC 1951 DEFLATE stream for `src` onto `out`.
+// Appends a single fixed-Huffman or stored block, including final padding.
 _deflate_fixed_into(src str,out *str.Buf,chain_limit uint) uses alloc:
  n=src.len
  if n<5:
@@ -313,27 +313,20 @@ _deflate_fixed_into(src str,out *str.Buf,chain_limit uint) uses alloc:
  use prev_v=vec.zeros<u32>(pslots)
  head=head_v.as_slice(); prev=prev_v.as_slice()
  wbuf byte[4096]
- base=0; s=src; chunk_start=0; bb=0; bn=0
- while chunk_start<n:
-  chunk_end=chunk_start+_CHUNK
-  if chunk_end>n: chunk_end=n
-  chunk_len=chunk_end-chunk_start
-  bfinal=if chunk_end==n: 1 else: 0
-  if chunk_start-base>=0x4000_0000:
-   for hi..head.len: head[hi]=0
-   base=chunk_start; s=src[base..]
-  out.reserve(chunk_len+(chunk_len>>3)+32)
-  bb,bn=_encode_chunk(s,chunk_start-base,chunk_end-base,bfinal,head,prev,mask,pmask,wbuf[..],out,bb,bn,chain_limit)
-  chunk_start=chunk_end
+ out.reserve(n + (n >> 3) + 32)
+ bb, bn = _encode_chunk(src, 0, n, 1, head, prev, mask, pmask, wbuf[..], out, 0, 0, chain_limit)
  if bn>0: out.push_byte((bb&0xff) as byte)
 
-/// Appends the smaller fixed-Huffman or dynamic-Huffman encoding at level 1, 6, or 9.
-/// One-shot inputs above 65,535 bytes use the fixed-Huffman fast path.
+/// Appends raw DEFLATE at level 1, 6, or 9.
+/// Inputs above 65,535 bytes share a 32 KiB history across dynamic Huffman or stored blocks.
 deflate_level_into(src str,out *str.Buf,level uint) uses alloc:
+ n = src.len
+ if n > _CHUNK:
+  dynamic.deflate_level_into(src, out, level)
+  return
  chain=if level<=1: 4 elif level>=9: 128 else: 18
- n=src.len
  // The dynamic header cannot beat the fixed block through nine input bytes.
- if n<=9||n>_CHUNK: { _deflate_fixed_into(src,out,chain); return }
+ if n<=9: { _deflate_fixed_into(src,out,chain); return }
  use fixed=str.buf_new(); _deflate_fixed_into(src,&fixed,chain)
  use dyn=dynamic.deflate_level(src,level)
  out.push(if dyn.len>0&&dyn.len<fixed.len: dyn.as_str() else: fixed.as_str())

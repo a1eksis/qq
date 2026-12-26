@@ -1,3 +1,4 @@
+const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { parse: parseWithParser, query, withParser } = require('./parser-cli')
@@ -139,6 +140,15 @@ try {
       process.stderr.write(`${tags.stderr || ''}${tags.stdout.slice(-2000)}\n`)
       process.exitCode = 1
     } else if (process.exitCode !== 1) console.log('layout spacing, generic comparisons and builtin type tags stay precise')
+
+    const highlights = query(parser, path.join(root, 'queries', 'highlights.scm'),
+      [path.join(root, 'test', 'highlights', 'calls.qq')], 1024 * 1024)
+    if (highlights.error) throw highlights.error
+    assert.equal(highlights.status, 0, highlights.stderr)
+    const calls = [...highlights.stdout.matchAll(/ - function\.call,[^\n]*text: `([^`]+)`/g)]
+      .map(match => match[1]).sort()
+    assert.deepEqual(calls, ['identity', 'min_u', 'new', 'plain', 'plain', 'read', 'read'])
+    assert.match(highlights.stdout, / - property, start: \(11, 16\), end: \(11, 21\), text: `value`/)
   })
 } finally {
   fs.rmSync(file, { force: true })

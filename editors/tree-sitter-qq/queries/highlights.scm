@@ -51,7 +51,6 @@
 
 (function_declaration name: (identifier) @function)
 (method_signature name: (identifier) @function.method)
-(call_expression function: (identifier) @function.call)
 (parameter name: (identifier) @variable.parameter)
 (field_declaration name: (identifier) @property)
 (named_type name: (identifier) @type)
@@ -62,6 +61,18 @@
 (variant name: (identifier) @constant)
 (variant_expression (identifier) @constant)
 (member_expression member: (identifier) @property)
+(call_expression function: [
+  (identifier) @function.call
+  (member_expression member: (identifier) @function.call)
+  (generic_expression [
+    (identifier) @function.call
+    (member_expression member: (identifier) @function.call)
+  ])
+  (parenthesized_expression [
+    (identifier) @function.call
+    (member_expression member: (identifier) @function.call)
+  ])
+])
 (effect) @attribute
 
 [

@@ -386,6 +386,24 @@ jobs:
       - name: High-level cross-backend interaction gate
         run: QQ_STD=std python3 bench/torture_highlevel.py --qq ./bin/qq --qqc ./target/release/qqc -j 2
 
+      - name: Provision the verified Tree-sitter CLI
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/qq-tree-sitter"
+          mkdir -p "$tools"
+          curl --disable --fail --silent --show-error --location --max-time 90 \
+            --proto '=https' --proto-redir '=https' \
+            https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.3/tree-sitter-linux-x64.gz \
+            --output "$tools/tree-sitter.gz"
+          printf '%s  %s\n' 7e2749220beb2aa6cfdde777b71539bd6dfbbcaf6ad5ecf5c2fe19eeeabb2c6e "$tools/tree-sitter.gz" | sha256sum --check
+          gzip --decompress --stdout "$tools/tree-sitter.gz" > "$tools/tree-sitter"
+          chmod 0755 "$tools/tree-sitter"
+
+      - name: Test the Tree-sitter grammar offline
+        timeout-minutes: 2
+        run: python3 -B bench/test_tree_sitter_qq.py "$RUNNER_TEMP/qq-tree-sitter/tree-sitter"
+
   linux-arm64:
     name: Linux ARM64 (8/8 DDC + .so)
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'ubuntu-24.04-arm' }}

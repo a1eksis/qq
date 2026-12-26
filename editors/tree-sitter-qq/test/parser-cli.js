@@ -4,6 +4,7 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 
 function treeSitterCli() {
+  if (process.env.QQ_TREE_SITTER_CLI) return process.env.QQ_TREE_SITTER_CLI
   return path.join(
     path.dirname(require.resolve('tree-sitter-cli/cli.js')),
     process.platform === 'win32' ? 'tree-sitter.exe' : 'tree-sitter',

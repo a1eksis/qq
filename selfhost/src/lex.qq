@@ -34,12 +34,14 @@ const _KW_T byte[64] = [
  TK_ENUM,0,TK_EXTERN,TK_NONE,0,TK_TRUE,0,0,TK_ELSE,0,0,TK_FAIL,TK_IFACE,0,TK_PUB,0
 ]
 
-// Direct TK_* mapping for unconditional single-char punctuation: ( ) , ; @ [ ] { } ~
+// Default token before checking a possible second operator byte.
 const _P1 byte[128] = [
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
- 0,0,0,0,0,0,0,0,TK_LPAREN,TK_RPAREN,0,0,TK_COMMA,0,0,0,0,0,0,0,0,0,0,0,0,0,0,TK_SEMI,0,0,0,0,
- TK_AT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,TK_LBRACK,0,TK_RBRACK,0,0,
- 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,TK_LBRACE,0,TK_RBRACE,TK_TILDE,0
+ 0,TK_BANG,0,0,0,TK_PCT,TK_AMP,0,TK_LPAREN,TK_RPAREN,TK_STAR,TK_PLUS,TK_COMMA,TK_MINUS,TK_DOT,TK_SLASH,
+ 0,0,0,0,0,0,0,0,0,0,TK_COLON,TK_SEMI,TK_LT,TK_EQ,TK_GT,TK_QUESTION,
+ TK_AT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,TK_LBRACK,0,TK_RBRACK,TK_CARET,0,
+ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+ 0,0,0,0,0,0,0,0,0,0,0,TK_LBRACE,TK_PIPE,TK_RBRACE,TK_TILDE,0
 ]
 
 // Mirrors `tok.Tok` (64B) as eight 64-bit words for paired `stp` emission.
@@ -153,7 +155,8 @@ Lexer._run_fast(sp const *byte, n, lim uint) uint uses mem:
   if (cc & _CC_IS) != 0:
    if ci < n && (ccp[sp[ci] as uint] & _CC_IC) != 0:
     ci++
-    while ci < n && (ccp[sp[ci] as uint] & _CC_IC) != 0: ci++
+    while ci + 1 < n && (ccp[sp[ci] as uint] & ccp[sp[ci + 1] as uint] & _CC_IC) != 0: ci += 2
+    if ci < n && (ccp[sp[ci] as uint] & _CC_IC) != 0: ci++
     wl = ci - st
     if wl == 3 && ch == 'm' && ci < n && sp[ci] == '=' && fl >= 256 && (pdepth == 0 || bdepth > 0) && (ci + 1 >= n || sp[ci + 1] != '='):
      lk0 = fl & 0xff
@@ -193,27 +196,32 @@ Lexer._run_fast(sp const *byte, n, lim uint) uint uses mem:
    trust { rt = tp_u as *_RawTok; rt.hdr = tk | (fl & 256); rt.start = st; rt.len = 1; rt.ival = 0; rt.line = ln; rt.col = st - ls1; rt.tptr = 0; rt.tlen = 0 }
    tp_u += Tok.size; fl = tk; continue
   elif (cc & _CC_OP) != 0:
-   tk = TK_DOT
-   if ch == '.':
-    if ci < n && sp[ci] == '.' { ci++; if ci < n && sp[ci] == '=' { tk = TK_DOTDOTEQ; ci++ } else: tk = TK_DOTDOT }
-   else:
-    b1 = if ci < n: sp[ci] as uint else: 0
-    match ch:
-     '=': if b1 == '=' { tk = TK_EQEQ; ci++ } elif b1 == '>' { tk = TK_FATARROW; ci++ } else: tk = TK_EQ
-     ':': if b1 == '=' { tk = TK_COLONEQ; ci++ } else: tk = TK_COLON
-     '+': if b1 == '+' { tk = TK_PLUSPLUS; ci++ } elif b1 == '=' { tk = TK_PLUSEQ; ci++ } else: tk = TK_PLUS
-     '-': if b1 == '-' { tk = TK_MINUSMINUS; ci++ } elif b1 == '=' { tk = TK_MINUSEQ; ci++ } elif b1 == '>' { tk = TK_ARROW; ci++ } else: tk = TK_MINUS
-     '*': if b1 == '=' { tk = TK_STAREQ; ci++ } else: tk = TK_STAR
-     '&': if b1 == '&' { tk = TK_ANDAND; ci++ } elif b1 == '=' { tk = TK_ANDEQ; ci++ } else: tk = TK_AMP
-     '!': if b1 == '=' { tk = TK_BANGEQ; ci++ } else: tk = TK_BANG
-     '<':
-      if b1 == '<' { ci++; if ci < n && sp[ci] == '=' { tk = TK_SHLEQ; ci++ } else: tk = TK_SHL }
-      elif b1 == '=' { tk = TK_LTEQ; ci++ } else: tk = TK_LT
-     '>':
-      if b1 == '>' { ci++; if ci < n && sp[ci] == '=' { tk = TK_SHREQ; ci++ } else: tk = TK_SHR }
-      elif b1 == '=' { tk = TK_GTEQ; ci++ } else: tk = TK_GT
-     '/':
-      if b1 == '/':
+   tk = _P1.ptr[ch] as uint
+   b1 = if ci < n: sp[ci] as uint else: 0
+   if ccp[b1] >= _CC_P1:
+    if b1 == '=':
+     match ch:
+      '!': { tk = TK_BANGEQ; ci++ }
+      '=': { tk = TK_EQEQ; ci++ }
+      ':': { tk = TK_COLONEQ; ci++ }
+      '+': { tk = TK_PLUSEQ; ci++ }
+      '-': { tk = TK_MINUSEQ; ci++ }
+      '*': { tk = TK_STAREQ; ci++ }
+      '&': { tk = TK_ANDEQ; ci++ }
+      '<': { tk = TK_LTEQ; ci++ }
+      '>': { tk = TK_GTEQ; ci++ }
+      '/': { tk = TK_SLASHEQ; ci++ }
+      '|': { tk = TK_OREQ; ci++ }
+      '%': { tk = TK_PCTEQ; ci++ }
+      '^': { tk = TK_CARETEQ; ci++ }
+      _: _ = 0
+    elif b1 == ch:
+     match ch:
+      '+': { tk = TK_PLUSPLUS; ci++ }
+      '-': { tk = TK_MINUSMINUS; ci++ }
+      '&': { tk = TK_ANDAND; ci++ }
+      '|': { tk = TK_OROR; ci++ }
+      '/':
        ci++
        while ci + 8 <= n:
         xw = trust { load(((sp as uint) + ci) as const *uint) } ^ 0x0a0a0a0a0a0a0a0a
@@ -222,16 +230,17 @@ Lexer._run_fast(sp const *byte, n, lim uint) uint uses mem:
         ci += 8
        while ci < n && sp[ci] != '\n': ci++
        continue
-      elif b1 == '=' { tk = TK_SLASHEQ; ci++ } else: tk = TK_SLASH
-     '|': if b1 == '|' { tk = TK_OROR; ci++ } elif b1 == '=' { tk = TK_OREQ; ci++ } else: tk = TK_PIPE
-     '?':
-      if b1 == '?' { ci++; if ci < n && sp[ci] == '=' { tk = TK_QQEQ; ci++ } else: tk = TK_QQ }
-      elif b1 == '.' && (ci + 1 >= n || sp[ci + 1] != '.') { tk = TK_QDOT; ci++ }
-      elif b1 == '[' && fl < 256 && tp_u > base && ((fl & 0xff) in TK_IDENT, TK_RBRACK, TK_RPAREN, TK_RBRACE, TK_STR, TK_QUESTION) { tk = TK_QLBRACK; ci++; pdepth++ }
-      else: tk = TK_QUESTION
-     '%': if b1 == '=' { tk = TK_PCTEQ; ci++ } else: tk = TK_PCT
-     '^': if b1 == '=' { tk = TK_CARETEQ; ci++ } else: tk = TK_CARET
-     _: _ = 0
+      '.' | '<' | '>' | '?':
+       ci++
+       if ci < n && sp[ci] == '=':
+        ci++
+        tk = if ch == '.': TK_DOTDOTEQ elif ch == '<': TK_SHLEQ elif ch == '>': TK_SHREQ else: TK_QQEQ
+       else: tk = if ch == '.': TK_DOTDOT elif ch == '<': TK_SHL elif ch == '>': TK_SHR else: TK_QQ
+      _: _ = 0
+    elif b1 == '>' && (ch in '-', '=') { tk = if ch == '-': TK_ARROW else: TK_FATARROW; ci++ }
+    elif ch == '?':
+     if b1 == '.' && (ci + 1 >= n || sp[ci + 1] != '.') { tk = TK_QDOT; ci++ }
+     elif b1 == '[' && fl < 256 && tp_u > base && ((fl & 0xff) in TK_IDENT, TK_RBRACK, TK_RPAREN, TK_RBRACE, TK_STR, TK_QUESTION) { tk = TK_QLBRACK; ci++; pdepth++ }
    trust { rt = tp_u as *_RawTok; rt.hdr = tk | (fl & 256); rt.start = st; rt.len = ci - st; rt.ival = 0; rt.line = ln; rt.col = st - ls1; rt.tptr = 0; rt.tlen = 0 }
    tp_u += Tok.size; fl = tk; continue
   elif ch == '\n':

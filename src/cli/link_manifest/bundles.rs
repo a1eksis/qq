@@ -365,13 +365,8 @@ mod tests {
         let root = fs::canonicalize(root).unwrap();
         let pin = crate::cli::pkg_tree::hash_package(&root).unwrap();
         let mut spec = Spec {
-            libs: Vec::new(),
-            search: Vec::new(),
-            pkg_config: Vec::new(),
             c_sources: vec!["src/bridge.c".into()],
-            include_dirs: Vec::new(),
-            objects: Vec::new(),
-            bundle_root: None,
+            ..Spec::default()
         };
         let mut stage = BundleStage::default();
         stage_bundles(&root, std::slice::from_ref(&root), &mut spec, &mut stage, Some(&pin)).unwrap();
@@ -409,13 +404,8 @@ mod tests {
         )
         .unwrap();
         let mut changed = Spec {
-            libs: Vec::new(),
-            search: Vec::new(),
-            pkg_config: Vec::new(),
             c_sources: vec!["src/bridge.c".into()],
-            include_dirs: Vec::new(),
-            objects: Vec::new(),
-            bundle_root: None,
+            ..Spec::default()
         };
         let error = stage_bundles(
             &root, std::slice::from_ref(&root), &mut changed, &mut BundleStage::default(), Some(&pin),

@@ -14,7 +14,7 @@ _add(sp *Pool, out *Vec<str>, raw, field str, err *str, is_dir bool=false) bool 
  seen = map.str_new()
  for s in vals:
   valid = if is_dir: c_link.valid_link_dir(s) else: c_link.valid_link_lib(s)
-  if valid && field=="pkg_config": valid=s[0]!='_'&&str.is_alnum(s[0])
+  if valid && (field in "pkg_config", "pkg_config_headers"): valid=s[0]!='_'&&str.is_alnum(s[0])
   if !valid { *err = join3(sp, "link_bad_", field, join2(sp, ":", s)); return false }
   if seen.has(s) && (field!="libs" || out.len==0 || out[out.len-1]==s):
    *err = join3(sp, "link_duplicate_", field, join2(sp, ":", s))
@@ -40,19 +40,24 @@ parse(sp *Pool, text str, out *LinkSpec, err *str, dependency str="") bool uses 
   if doc.kind(i) == toml.TK_TABLE && section == "link": seen = true
   if doc.kind(i) != toml.TK_KV || section != "link": continue
   if !seen { *err = "link_bad_table"; return false }
-  if !(key in "libs", "pkg_config", "search", "c_sources", "include_dirs") { *err = join2(sp, "link_unknown_key:", key); return false }
+  if !(key in "libs", "pkg_config", "search", "c_sources", "include_dirs", "pkg_config_headers") { *err = join2(sp, "link_unknown_key:", key); return false }
   if doc.val_kind(i) != .array { *err = join2(sp, "link_bad_", key); return false }
   raw = doc.val(i)
   if key == "libs":
    if !_add(sp, &out.libs, raw, key, err): return false
   elif key == "pkg_config":
    if !_add(sp, &out.pkg_config, raw, key, err): return false
+  elif key == "pkg_config_headers":
+   if !_add(sp, &out.pkg_config_headers, raw, key, err): return false
   elif key == "search":
    if !_add(sp, &out.search, raw, key, err, true): return false
   elif key == "c_sources":
    if !add_bundle(sp,&out.c_sources,raw,key,err,false): return false
   elif key == "include_dirs":
    if !add_bundle(sp,&out.include_dirs,raw,key,err,true): return false
+ if out.pkg_config_headers.len>0&&out.c_sources.len==0:
+  *err="link_headers_require_c_sources"
+  return false
  if dependency.len>0:
   for dir in out.search:
    if pkg_cache.require_under(sp,dependency,dir,true,err,optional_dir=true).len==0:
@@ -68,8 +73,8 @@ _push_unique(sp *Pool, out *Vec<str>, value str):
  for cur in out: if cur == value: return
  out.push(sp.dup(value))
 
-_scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") bool uses alloc:
- tokens=vec.new<str>(); token=str.buf_new(); quote byte=0; escaped=false; active=false
+_config_tokens(sp *Pool,raw str,tokens *Vec<str>,err *str) bool uses alloc:
+ token=str.buf_new(); quote byte=0; escaped=false; active=false
  for b in raw:
   if escaped { token.push_byte(b); escaped=false; active=true; continue }
   if b=='\\' && quote!='\'': { escaped=true; active=true; continue }
@@ -84,6 +89,11 @@ _scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") boo
   token.push_byte(b); active=true
  if quote!=0 || escaped { *err="link_pkg_config_quoting"; return false }
  if active: tokens.push(sp.dup(token.as_str()))
+ true
+
+_scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") bool uses alloc:
+ tokens=vec.new<str>()
+ if !_config_tokens(sp,raw,&tokens,err): return false
  for flag in tokens:
   if str.starts_with(flag, "-L") && flag.len > 2:
    dir = flag[2..]
@@ -97,31 +107,71 @@ _scan_flags(sp *Pool, raw str, dirs, libs *Vec<str>, err *str, base str=".") boo
   else { *err = join2(sp, "link_pkg_config_unsupported:", flag); return false }
  true
 
-// Query each module once per link. Replay its flags at every declaration
-// so relative search paths and repeated static archives keep their meaning.
-_pkg_flags(sp *Pool,name str,err *str) str uses io alloc:
- output=os.capture(["pkg-config","--libs",name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { return _pkgconf_flags(sp,name,err) }
+// Relative includes use the same snapshot as the bundled source.
+_scan_headers(sp *Pool,raw,root str,dirs *Vec<str>,err *str) bool uses io alloc mem:
+ tokens=vec.new<str>()
+ if !_config_tokens(sp,raw,&tokens,err): return false
+ if tokens.len==0: return true
+ win=source_path.on_windows()
+ for flag in tokens:
+  if !str.starts_with(flag,"-I")||flag.len<=2:
+   *err=join2(sp,"link_pkg_config_unsupported:",flag)
+   return false
+  dir=flag[2..]
+  if !c_link.valid_link_dir(dir)||!str.is_utf8(dir):
+   *err="link_pkg_config_bad_dir"
+   return false
+  normalized=if win&&str.contains(dir,"\\"):
+   forward=str.replace_all(dir,"\\","/")
+   sp.take(&forward)
+  else: dir
+  absolute=if win: source_path.volume(normalized)>0 else: dir[0]=='/'
+  if !absolute&&!bundle_path(dir,true):
+   *err="link_pkg_config_bad_dir"
+   return false
+  _push_unique(sp,dirs,if absolute: dir else: pkg_cache.join_raw(sp,root,dir))
+ true
+
+_pkg_flags(sp *Pool,name,mode str,err *str) str uses io alloc mem:
+ win=source_path.on_windows()
+ tool=if win: source_path.resolve_win_tool(sp,"pkg-config") else: "pkg-config"
+ if tool.len==0: return _pkgconf_flags(sp,name,mode,err,win)
+ output=os.capture([tool,mode,name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { return _pkgconf_flags(sp,name,mode,err,win) }
  if !output.ok():
   output.close(); *err=join2(sp,"link_pkg_config_failed:",name); return ""
  buf=output.take_stdout(); flags=sp.take(&buf); output.close()
  flags
 
-_pkgconf_flags(sp *Pool,name str,err *str) str uses io alloc:
- output=os.capture(["pkgconf","--libs",name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { *err=join2(sp,"link_pkg_config_unavailable:",name); return "" }
+_pkgconf_flags(sp *Pool,name,mode str,err *str,win bool) str uses io alloc mem:
+ tool=if win: source_path.resolve_win_tool(sp,"pkgconf") else: "pkgconf"
+ if tool.len==0 { *err=join2(sp,"link_pkg_config_unavailable:",name); return "" }
+ output=os.capture([tool,mode,name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { *err=join2(sp,"link_pkg_config_unavailable:",name); return "" }
  if !output.ok():
   output.close(); *err=join2(sp,"link_pkg_config_failed:",name); return ""
  buf=output.take_stdout(); flags=sp.take(&buf); output.close()
  flags
 
-_resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, groups *Vec<SourceGroup>, err *str, resolve_flags bool) bool uses io alloc mem:
- seen=map.str_new(); outputs=vec.new<str>()
+// Share each query while resolving its paths at the declaring package.
+_cached_flags(sp *Pool,name,mode str,seen *map.StrMap,outputs *Vec<str>,err *str) str uses io alloc mem:
+ if idx=seen.get(name): return outputs[idx]
+ flags=_pkg_flags(sp,name,mode,err)
+ if (*err).len>0: return ""
+ seen.set(name,outputs.len); outputs.push(flags)
+ flags
+
+_resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, groups *Vec<SourceGroup>, err *str, resolve_flags, resolve_headers bool) bool uses io alloc mem:
+ seen=map.str_new(); headers=map.str_new(); outputs=vec.new<str>()
  for i..specs.len:
   spec=&specs[i]
   if spec.c_sources.len>0:
-   group=new_source_group(sp.dup(spec.bundle_root))
+   groups.push(new_source_group(sp.dup(spec.bundle_root)))
+   group=&groups[groups.len-1]
    for path in spec.c_sources: group.sources.push(sp.dup(path))
    for path in spec.include_dirs: group.include_dirs.push(sp.dup(path))
-   groups.push(group)
+   if resolve_headers:
+    for name in spec.pkg_config_headers:
+     flags=_cached_flags(sp,name,"--cflags-only-I",&headers,&outputs,err)
+     if (*err).len>0||!_scan_headers(sp,flags,spec.bundle_root,&group.include_dirs,err): return false
   if !resolve_flags: continue
   dir=spec.dir
   for search in spec.search:
@@ -129,12 +179,8 @@ _resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, group
    _push_unique(sp,dirs,if spec.name==".": p else: norm_path(sp,p))
   for lib in spec.libs: libs.push(sp.dup(lib))
   for name in spec.pkg_config:
-   flags=if idx=seen.get(name): outputs[idx] else:
-    s=_pkg_flags(sp,name,err)
-    if (*err).len>0: return false
-    seen.set(name,outputs.len); outputs.push(s)
-    s
-   if !_scan_flags(sp,flags,dirs,libs,err,dir): return false
+   flags=_cached_flags(sp,name,"--libs",&seen,&outputs,err)
+   if (*err).len>0||!_scan_flags(sp,flags,dirs,libs,err,dir): return false
  true
 
 _verify_project_links(sp *Pool,project str,err *str) bool uses io alloc mem state:
@@ -256,9 +302,9 @@ _graph(sp *Pool,file str,include_dev bool,mounted const []pkg_policy.Grant,specs
   specs.push(spec)
  true
 
-pkg collect(sp *Pool,file str,include_dev bool,mounted const []pkg_policy.Grant,dirs,libs *Vec<str>,groups *Vec<SourceGroup>,stage_root *str,resolve_flags bool=true) bool uses io alloc mem state:
+pkg collect(sp *Pool,file str,include_dev bool,mounted const []pkg_policy.Grant,dirs,libs *Vec<str>,groups *Vec<SourceGroup>,stage_root *str,resolve_flags bool=true,resolve_headers bool=true) bool uses io alloc mem state:
  specs=vec.new<LinkSpec>(); err=""
- if _graph(sp,file,include_dev,mounted,&specs,&err)&&stage_specs(sp,&specs,stage_root,&err)&&_resolve_specs(sp,&specs,dirs,libs,groups,&err,resolve_flags): return true
+ if _graph(sp,file,include_dev,mounted,&specs,&err)&&stage_specs(sp,&specs,stage_root,&err)&&_resolve_specs(sp,&specs,dirs,libs,groups,&err,resolve_flags,resolve_headers): return true
  cleanup_stage(*stage_root); *stage_root=""
  io.eprint("qq link: "); io.eprint(file); io.eprint(": "); io.eprintln(err)
  false
@@ -290,6 +336,8 @@ pkg report(files const *Vec<str>,as_json bool,out *str.Buf,include_dev bool,moun
   out.push(",\"search\":"); _strings(out,&s.search)
   out.push(",\"c_sources\":"); _strings(out,&s.c_sources)
   out.push(",\"include_dirs\":"); _strings(out,&s.include_dirs)
+  if s.pkg_config_headers.len>0:
+   out.push(",\"pkg_config_headers\":"); _strings(out,&s.pkg_config_headers)
   out.push_byte('}')
   count++
  if count>0: out.push_byte(']')

@@ -4,21 +4,22 @@ use super::{valid_dir, valid_lib};
 use crate::cli::{pkg_lock, project::Manifest};
 #[path = "link_manifest/bundles.rs"]
 mod bundles;
+#[path = "link_manifest/pkg_config.rs"]
+mod pkg_config;
 pub use bundles::BundleStage;
 use bundles::{stage_bundles, valid_bundle_path};
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
-use std::io::Read;
+use pkg_config::{Mode, tokens};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const MAX_ITEMS: usize = 256;
-const MAX_OUTPUT: u64 = 65536;
 
 #[derive(Default, Debug)]
 struct Spec {
     libs: Vec<String>,
     search: Vec<String>,
     pkg_config: Vec<String>,
+    pkg_config_headers: Vec<String>,
     c_sources: Vec<String>,
     include_dirs: Vec<String>,
     objects: Vec<String>,
@@ -77,6 +78,7 @@ fn parse(text: &str) -> Result<Option<Spec>, String> {
             "libs" => (&mut spec.libs, valid_lib),
             "search" => (&mut spec.search, valid_dir),
             "pkg_config" => (&mut spec.pkg_config, valid_config),
+            "pkg_config_headers" => (&mut spec.pkg_config_headers, valid_config),
             "c_sources" => (&mut spec.c_sources, |s| valid_bundle_path(s, false)),
             "include_dirs" => (&mut spec.include_dirs, |s| valid_bundle_path(s, true)),
             _ => return Err(format!("link_unknown_key:{key}")),
@@ -103,100 +105,15 @@ fn parse(text: &str) -> Result<Option<Spec>, String> {
         }
         *target = values;
     }
+    if !spec.pkg_config_headers.is_empty() && spec.c_sources.is_empty() {
+        return Err("link_headers_require_c_sources".into());
+    }
     if found && spec.libs.is_empty() && spec.search.is_empty() && spec.pkg_config.is_empty()
         && spec.c_sources.is_empty() && spec.include_dirs.is_empty()
     {
         return Err("link_empty".into());
     }
     Ok(found.then_some(spec))
-}
-
-enum QueryError {
-    Unavailable,
-    Failed,
-    Io,
-    Limit,
-}
-
-impl QueryError {
-    fn diagnostic(self, name: &str) -> String {
-        match self {
-            Self::Unavailable => format!("link_pkg_config_unavailable:{name}"),
-            Self::Failed => format!("link_pkg_config_failed:{name}"),
-            Self::Io => "link_pkg_config_io".into(),
-            Self::Limit => "link_pkg_config_limit".into(),
-        }
-    }
-}
-
-fn query_tool(tool: &str, name: &str) -> Result<String, QueryError> {
-    let mut child = Command::new(tool)
-        .args(["--libs", name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| QueryError::Unavailable)?;
-    let mut bytes = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .unwrap()
-        .take(MAX_OUTPUT + 1)
-        .read_to_end(&mut bytes);
-    let overflow = bytes.len() as u64 > MAX_OUTPUT;
-    if read.is_err() || overflow {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|_| QueryError::Io)?;
-    read.map_err(|_| QueryError::Io)?;
-    if overflow {
-        return Err(QueryError::Limit);
-    }
-    if !status.success() {
-        return Err(QueryError::Failed);
-    }
-    String::from_utf8(bytes).map_err(|_| QueryError::Io)
-}
-
-fn query(name: &str) -> Result<String, String> {
-    let result = match query_tool("pkg-config", name) {
-        Err(QueryError::Unavailable) => query_tool("pkgconf", name),
-        result => result,
-    };
-    result.map_err(|error| error.diagnostic(name))
-}
-
-// Decode quoted arguments without evaluating shell syntax.
-fn tokens(output: &str) -> Result<Vec<String>, String> {
-    let mut args = Vec::new();
-    let mut arg = String::new();
-    let mut quote = None;
-    let mut active = false;
-    let mut chars = output.chars();
-    while let Some(c) = chars.next() {
-        if quote.is_none() && c.is_ascii_whitespace() {
-            if active {
-                args.push(std::mem::take(&mut arg));
-            }
-            active = false;
-            continue;
-        }
-        active = true;
-        match c {
-            '\\' if quote != Some('\'') => arg.push(chars.next().ok_or("link_pkg_config_quoting")?),
-            _ if quote == Some(c) => quote = None,
-            '"' | '\'' if quote.is_none() => quote = Some(c),
-            _ => arg.push(c),
-        }
-    }
-    if quote.is_some() {
-        return Err("link_pkg_config_quoting".into());
-    }
-    if active {
-        args.push(arg);
-    }
-    Ok(args)
 }
 
 #[derive(Default)]
@@ -246,13 +163,7 @@ impl Flags {
         self.libs.extend(spec.libs.iter().map(|s| format!("-l{s}")));
         for package in spec.pkg_config {
             // Share the query but rebase its flags at each declaring package.
-            let output = match queries.entry(package) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let flags = query(entry.key())?;
-                    entry.insert(flags)
-                }
-            };
+            let output = pkg_config::cached(queries, package, Mode::Libs)?;
             self.scan(dir, output)?;
         }
         Ok(())
@@ -269,6 +180,28 @@ impl Flags {
             .chain(self.libs));
         (self.objects, args)
     }
+}
+
+// Relative includes use the same snapshot as the bundled source.
+fn append_headers(
+    root: &Path,
+    dirs: &mut Vec<String>,
+    output: &str,
+) -> Result<(), String> {
+    for flag in tokens(output)? {
+        let Some(path) = flag.strip_prefix("-I").filter(|s| !s.is_empty()) else {
+            return Err(format!("link_pkg_config_unsupported:{flag}"));
+        };
+        if !valid_dir(path) || (!Path::new(path).is_absolute() && !valid_bundle_path(path, true)) {
+            return Err("link_pkg_config_bad_dir".into());
+        }
+        let path = root.join(path);
+        let path = path.to_str().ok_or("link_pkg_config_bad_dir")?;
+        if !dirs.iter().any(|dir| dir == path) {
+            dirs.push(path.into());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -306,12 +239,18 @@ pub(super) fn collect(mf: &Manifest, packages: &[String], opt: &str, debug: bool
             specs.push((dir, spec));
         }
     }
+    // Run pkg-config only after validating every declaration and grant.
+    let mut header_queries = BTreeMap::new();
     for (_, spec) in &mut specs {
         if let Some(root) = spec.bundle_root.as_deref() {
-            spec.objects = stage.compile_sources(Path::new(root), &spec.c_sources, &spec.include_dirs, opt, debug)?;
+            let root = Path::new(root);
+            for name in spec.pkg_config_headers.drain(..) {
+                let output = pkg_config::cached(&mut header_queries, name, Mode::Headers)?;
+                append_headers(root, &mut spec.include_dirs, output)?;
+            }
+            spec.objects = stage.compile_sources(root, &spec.c_sources, &spec.include_dirs, opt, debug)?;
         }
     }
-    // Run pkg-config only after validating every declaration and grant.
     let mut flags = Flags::default();
     let mut queries = BTreeMap::new();
     for (dir, spec) in specs {

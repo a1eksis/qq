@@ -70,7 +70,7 @@ where
     None
 }
 
-fn resolve_tool(program: &str) -> Result<OsString, String> {
+pub(crate) fn resolve_tool(program: &str) -> Result<OsString, String> {
     #[cfg(windows)]
     {
         if !program.contains('/') && !program.contains('\\') && !program.contains(':') {

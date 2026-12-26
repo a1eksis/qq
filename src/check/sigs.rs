@@ -1,6 +1,6 @@
 mod json;
 
-use super::*;
+use super::{collect::Checker, *};
 
 #[derive(Debug, Clone, Default)]
 pub struct SigsOpts { pub only_modules: Option<Vec<usize>>, pub only_pub: bool, pub layout: bool, pub lines: bool }
@@ -88,7 +88,7 @@ impl Checked {
     }
 
     fn error_label(&self, set: &ErrSet) -> String {
-        set.iter().map(|tag| set.payload(tag).map_or_else(|| tag.clone(), |ty| format!("{tag}({})", self.types.display(ty)))).collect::<Vec<_>>().join("|")
+        error_label(&self.types, set)
     }
 
     fn fmt_decl_sig(&self, mi: usize, d: &Decl, opts: &SigsOpts, sm: Option<&SourceMap>) -> Option<String> {
@@ -340,22 +340,28 @@ pub(super) fn emit_insert(sm: &SourceMap, diags: &mut DiagBag, code: &'static st
     } else { diags.error(code, span, msg); }
 }
 
-pub(super) fn emit_e112(sm: &SourceMap, diags: &mut DiagBag, expr: &Expr, span: Span, errs: &ErrSet, ctx: &fx::FnCtx, caught: bool) {
-    let tags: Vec<&str> = errs.iter().map(String::as_str).collect();
-    let reason = if caught { "Adding '?' would bypass the outer handler" }
-        else if ctx.in_defer { "A 'defer' block cannot propagate errors" }
-        else { "" };
-    if !reason.is_empty() {
-        let what = if tags.is_empty() { "error".into() } else { format!("error(s) '{}'", tags.join("|")) };
-        diags.error("E112", span, format!("unhandled {what}. Use 'catch' here. {reason}"));
-        return;
+fn error_label(types: &TypeArena, set: &ErrSet) -> String {
+    set.iter().map(|tag| set.payload(tag).map_or_else(|| tag.clone(), |ty| format!("{tag}({})", types.display(ty)))).collect::<Vec<_>>().join("|")
+}
+
+impl Checker<'_> {
+    pub(super) fn emit_e112(&mut self, expr: &Expr, span: Span, id: ExprId, ctx: &fx::FnCtx, caught: bool) {
+        let Some(errs) = self.expr_err.get(&id) else { return };
+        let reason = if caught { "Adding '?' would bypass the outer handler" }
+            else if ctx.in_defer { "A 'defer' block cannot propagate errors" }
+            else { "" };
+        let msg = if errs.is_empty() {
+            if reason.is_empty() { "unhandled fallible expression (use '?' or 'catch')".into() } else { "unhandled error".into() }
+        } else {
+            let tags = error_label(&self.types, errs);
+            if reason.is_empty() {
+                format!("unhandled error(s) '{tags}': propagate with '?' or handle with 'catch'")
+            } else { format!("unhandled error(s) '{tags}'") }
+        };
+        if !reason.is_empty() {
+            self.diags.error("E112", span, format!("{msg}. Use 'catch' here. {reason}"));
+        } else if matches!(expr, Expr::Call { .. }) && let Some(fix) = self.sm.files.get(span.file.0 as usize).and_then(|f| f.try_fix(span)) {
+            self.diags.error_fix("E112", span, msg, fix);
+        } else { self.diags.error("E112", span, msg); }
     }
-    let msg = if errs.is_empty() {
-        "unhandled fallible expression (use '?' or 'catch')".into()
-    } else {
-        format!("unhandled error(s) '{}': propagate with '?' or handle with 'catch'", tags.join("|"))
-    };
-    if matches!(expr, Expr::Call { .. }) && let Some(fix) = sm.files.get(span.file.0 as usize).and_then(|f| f.try_fix(span)) {
-        diags.error_fix("E112", span, msg, fix);
-    } else { diags.error("E112", span, msg); }
 }

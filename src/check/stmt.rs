@@ -150,11 +150,9 @@ impl Checker<'_> {
             self.check_expr(arena, ctx, id, hint)
         };
         if !ctx.report || t == self.types.error { return t; }
-        if bind == Some("$v") && self.types.is_opt(t) && self.expr_has_err[id.0 as usize]
-            && let Some(errs) = self.expr_err.get(&id)
-        {
+        if bind == Some("$v") && self.types.is_opt(t) && self.expr_has_err[id.0 as usize] {
             let (e, span) = arena.get_expr(id);
-            super::sigs::emit_e112(self.sm, self.diags, e, span, errs, ctx, false);
+            self.emit_e112(e, span, id, ctx, false);
         }
         let msg = match bind {
             None if t != self.types.bool_ => format!("condition must have type 'bool', got '{}'", self.types.display(t)),

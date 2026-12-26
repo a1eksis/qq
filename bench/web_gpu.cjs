@@ -347,6 +347,72 @@ async function evaluateProbe(page, mode) {
   }, mode);
 }
 
+async function verifyIdleRecovery(page) {
+  const fallback = await page.evaluate(async () => {
+    const {ready} = await import('./qq_web.js');
+    const {state} = await ready;
+    const original = state.gpu.dev;
+    const canvases = [...document.querySelectorAll('#ui canvas')];
+    const frames = async (count) => {
+      while (count-- > 0) await new Promise(requestAnimationFrame);
+    };
+    let draws = 0, blits = 0;
+    const submit = GPUQueue.prototype.submit;
+    GPUQueue.prototype.submit = function(...args) {
+      draws++;
+      return submit.apply(this, args);
+    };
+    const put = CanvasRenderingContext2D.prototype.putImageData;
+    CanvasRenderingContext2D.prototype.putImageData = function(...args) {
+      blits++;
+      return put.apply(this, args);
+    };
+    const request = GPUAdapter.prototype.requestDevice;
+    const replacement = new Promise(resolve => { window.resumeGpu = resolve; });
+    GPUAdapter.prototype.requestDevice = async function(...args) {
+      await replacement;
+      return request.apply(this, args);
+    };
+    window.readGpuFrame = async () => {
+      await frames(3);
+      return {
+        draws, blits, replacement: !!state.gpu && state.gpu.dev !== original,
+        status: document.getElementById('status').textContent,
+        layers: canvases.map(c => [c.width, getComputedStyle(c).visibility]),
+      };
+    };
+    await frames(3);
+    if (draws || blits) throw Error('healthy idle UI rendered a frame');
+    original.destroy();
+    await original.lost;
+    return window.readGpuFrame();
+  });
+  assert.match(fallback.status, /^live crc=0x[0-9a-f]+$/, 'idle UI did not switch to Canvas2D');
+  assert.deepEqual(fallback.layers, [[0, 'hidden'], [320, 'visible']]);
+  assert.deepEqual([fallback.draws, fallback.blits, fallback.replacement], [0, 1, false]);
+  await page.evaluate(() => window.resumeGpu());
+  await page.waitForFunction(() => document.getElementById('status').textContent.startsWith('live mode=webgpu '));
+  const recovered = await page.evaluate(() => window.readGpuFrame());
+  assert.deepEqual(recovered.layers, [[320, 'visible'], [320, 'hidden']]);
+  assert.deepEqual([recovered.draws, recovered.blits, recovered.replacement], [1, 1, true]);
+  await page.evaluate(() => {
+    const texture = GPUCanvasContext.prototype.getCurrentTexture;
+    GPUCanvasContext.prototype.getCurrentTexture = () => { throw Error('cannot acquire a texture'); };
+    window.restoreTexture = () => { GPUCanvasContext.prototype.getCurrentTexture = texture; };
+    const ui = document.getElementById('ui');
+    ui.dispatchEvent(new PointerEvent('pointermove', {clientX: 100, clientY: 100, bubbles: true, isPrimary: true}));
+  });
+  const failed = await page.evaluate(() => window.readGpuFrame());
+  assert.match(failed.status, /^live crc=0x[0-9a-f]+$/);
+  assert.deepEqual(failed.layers, [[0, 'hidden'], [320, 'visible']]);
+  assert.deepEqual([failed.draws, failed.blits], [1, 2], 'idle retries repainted the software frame');
+  await page.evaluate(() => window.restoreTexture());
+  await page.waitForFunction(() => document.getElementById('status').textContent.startsWith('live mode=webgpu '));
+  const healed = await page.evaluate(() => window.readGpuFrame());
+  assert.deepEqual(healed.layers, [[320, 'visible'], [320, 'hidden']]);
+  assert.deepEqual([healed.draws, healed.blits], [2, 2]);
+}
+
 async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const browser = await chromium.launch({headless: true, executablePath, args: browserArgs});
@@ -359,7 +425,24 @@ async function main() {
     await page.goto(url + '/ui/index.html');
     await page.waitForFunction(() => document.getElementById('status')?.textContent.startsWith('WEB_UI_OK mode=webgpu '));
     const layout = await verifyLayout(page, fs.readFileSync(path.join(directory, 'sdf.wgsl'), 'utf8'), JSON.parse(fs.readFileSync(path.join(directory, 'layout.json'), 'utf8')));
+    await verifyIdleRecovery(page);
     await page.close();
+    const late = await browser.newPage();
+    late.on('pageerror', error => errors.push(error.message));
+    await late.addInitScript(() => {
+      const configure = GPUCanvasContext.prototype.configure;
+      GPUCanvasContext.prototype.configure = () => { throw Error('canvas is not ready'); };
+      window.openGpu = () => { GPUCanvasContext.prototype.configure = configure; };
+    });
+    await late.goto(url + '/ui/index.html');
+    await late.waitForFunction(() => document.getElementById('status')?.textContent.startsWith('WEB_UI_OK crc1='));
+    await late.evaluate(() => {
+      window.openGpu();
+      document.getElementById('ui').dispatchEvent(new PointerEvent('pointermove', {isPrimary: true}));
+    });
+    await late.waitForFunction(() => document.getElementById('status').textContent.startsWith('live mode=webgpu '));
+    await verifyIdleRecovery(late);
+    await late.close();
     const cases = [];
     for (const mode of ['normal', 'pipeline-rejection', 'configure-rejection', 'missing-offscreen', 'async-error', 'missing-context-reset', 'null-gpu-context', 'throwing-context', 'null-context']) {
       const page = await browser.newPage();
@@ -370,7 +453,7 @@ async function main() {
       await page.close();
     }
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({browser: browser.version(), backend: 'Vulkan SwiftShader', layout, cases}));
+    console.log(JSON.stringify({browser: browser.version(), backend: 'Vulkan SwiftShader', layout, idleRecovery: true, cases}));
   } finally { await browser.close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => server.close());

@@ -279,3 +279,18 @@ test "HTTP/2 client sends a file request without authority":
  _=th.join()
  assert(sent&&peer.ok==1&&file_resp.status==200)
  file_resp.close(); cli.close(); srv.close(); ln.close()
+
+test "HTTP/2 validates merged TE fields as a list of trailers":
+ prefix = str.buf_new()
+ hpack.enc_header(&prefix, ":method", "GET", false)
+ hpack.enc_header(&prefix, ":scheme", "https", false)
+ hpack.enc_header(&prefix, ":authority", "example.test", false)
+ hpack.enc_header(&prefix, ":path", "/", false)
+ for value in ["trailers, Trailers", ",trailers,\tTrailers,", "trailers, gzip", "trailers; q=1"]:
+  block = str.buf_from(prefix.as_str())
+  hpack.enc_header(&block, "te", value, false)
+  pool = str.buf_new()
+  fields = vec.new<hpack.Hdr>()
+  hpack.decode_block(block.as_str(), 8, &pool, &fields)?
+  expected = value in "trailers, Trailers", ",trailers,\tTrailers,"
+  assert(h2.validate_req_headers(pool.as_str(), &fields) == expected)

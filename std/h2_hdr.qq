@@ -155,6 +155,17 @@ pkg finish_hdrs(dt *hpack.DynTable,max_hdr_list uint,hblk str,hdr_es bool,method
  if hdr_es: *got_end=true
  true
 
+// A recipient can see TE field lines combined into a single list.
+_te_trailers(v str) bool:
+ if str.eq_ignore_ascii(v,"trailers"): return true
+ members=str.split_by(v,','); found=false
+ while members.next() as member:
+  token=str.trim(member)
+  if token.len==0: continue
+  if !str.eq_ignore_ascii(token,"trailers"): return false
+  found=true
+ found
+
 pkg validate_req_headers(pool str,hdrs *vec.Vec<hpack.Hdr>) bool:
  seen_reg=false; pm=0; method=""; scheme=""; path=""; auth=""; has_cl=false; cl_v=0; has_host=false; host_v=""
  for h in hdrs:
@@ -171,7 +182,7 @@ pkg validate_req_headers(pool str,hdrs *vec.Vec<hpack.Hdr>) bool:
    if (pm&bit)!=0: return false
    pm|=bit
   else:
-   if !valid_h2_name(nm)||is_conn_hdr_low(nm)||(nm=="te"&&!str.eq_ignore_ascii(vl,"trailers")): return false
+   if !valid_h2_name(nm)||is_conn_hdr_low(nm)||(nm=="te"&&!_te_trailers(vl)): return false
    if nm=="host":
     if has_host||!http_host.valid(vl): return false
     has_host=true; host_v=vl

@@ -38,6 +38,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from bundled_c_fixture import check_bundled_c_library
+
 ROOT = Path(__file__).resolve().parent.parent
 STD_DIR = ROOT / "std"
 
@@ -624,6 +626,7 @@ def cmd_verify_windows_package(bundle: Path) -> int:
                     return 1
             if _windows_consumer(cc, lib, env):
                 return 1
+        check_bundled_c_library(qq, cc, tmp / "bundled_static", env)
     return 0
 
 

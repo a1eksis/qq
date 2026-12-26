@@ -7,9 +7,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
+from bundled_c_fixture import check_bundled_c_library
 from seed_fixture import seed_copy
 from test_pkg_bundle_mingw import bundle_stage_roots
 
@@ -19,23 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 def invoke(tool, args, cwd, env):
     return subprocess.run([str(tool), *args], cwd=cwd, env=env, text=True,
                           capture_output=True, timeout=60)
-
-
-def coff_archive_members(path):
-    data = path.read_bytes()
-    assert data.startswith(b"!<arch>\n"), path
-    members = []
-    offset = 8
-    while offset + 60 <= len(data):
-        header = data[offset:offset + 60]
-        name = header[:16].decode("ascii", errors="replace").strip().rstrip("/")
-        size = int(header[48:58].decode("ascii").strip())
-        body_start = offset + 60
-        body = data[body_start:body_start + size]
-        if len(body) >= 20 and int.from_bytes(body[:2], "little") in (0x14C, 0x8664, 0xAA64):
-            members.append((name, int.from_bytes(body[4:8], "little")))
-        offset = body_start + size + (size & 1)
-    return members
 
 
 def settings(root):
@@ -51,47 +34,8 @@ def staticlib_bundle(qq, qqc):
             test_root = Path(tmp)
             tool = seed_copy(test_root, qqc, forward_to=qq) if tool is None else tool
             root = test_root / "package"
-            root.mkdir()
-            (root / "src").mkdir()
-            (root / "qq.toml").write_text(
-                'name = "static-bundle"\nversion = "0.1.0"\n'
-                '[link]\nc_sources = ["left.c", "right.c"]\n'
-            )
-            (root / "left.c").write_text("int left_value(void) { return 19; }\n")
-            (root / "right.c").write_text("int right_value(void) { return 23; }\n")
-            (root / "src/lib.qq").write_text(
-                'extern "left_value" left() int uses io\n'
-                'extern "right_value" right() int uses io\n'
-                'bundle_total() int uses io mem: left() + right()\n'
-            )
-            env = settings(root)
-            consumer, binary = root / "consumer.c", root / "consumer"
-            targets = [("staticlib", "lib-qq-static.a", [])]
-            if sys.platform != "win32":
-                targets.append(("so", "lib-qq-shared.so", [f"-Wl,-rpath,{root}"]))
-            for target, output_name, flags in targets:
-                library = root / output_name
-                result = invoke(
-                    tool, ["build", "-t", target, "--emit-header", "-o", str(library), "src/lib.qq"],
-                    root, env,
-                )
-                assert result.returncode == 0, (name, target, result.stdout, result.stderr)
-                header = library.with_suffix(".h")
-                assert library.is_file() and header.is_file()
-                if sys.platform == "win32" and target == "staticlib":
-                    members = coff_archive_members(library)
-                    assert members and any("qq_bundle_0.o" in member for member, _ in members), members
-                    assert all(timestamp == 0 for _, timestamp in members), members
-                consumer.write_text(
-                    f'#include "{header.name}"\nint main(void) {{ return bundle_total() == 42 ? 0 : 1; }}\n'
-                )
-                built = subprocess.run(
-                    [cc, "-std=c11", str(consumer), str(library), *flags, "-lm", "-o", str(binary)],
-                    cwd=root, text=True, capture_output=True, timeout=60,
-                )
-                assert built.returncode == 0, (name, target, built.stdout, built.stderr)
-                executed = subprocess.run([str(binary)], cwd=root, capture_output=True, timeout=30)
-                assert executed.returncode == 0, (name, target, executed.returncode, executed.stderr)
+            check_bundled_c_library(tool, cc, root, settings(root))
+
 
 def save_temps_scope(qq, qqc):
     clang = shutil.which("clang")

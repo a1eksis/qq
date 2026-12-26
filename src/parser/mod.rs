@@ -323,7 +323,7 @@ impl Parser<'_> {
                 }
                 self.eat(&TokKind::Dedent);
             } else if opts.require_indent {
-                self.emit_missing_indent();
+                self.emit_missing_indent(opts.if_branch && !opts.val_block);
             }
             self.in_brace = prev_brace; self.no_inline_catch = prev_catch; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
             return items;

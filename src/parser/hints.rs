@@ -413,9 +413,11 @@ impl Parser<'_> {
         Some(if neg { crate::ast::BinOp::Ne } else { crate::ast::BinOp::Eq })
     }
 
-    pub(super) fn emit_missing_indent(&mut self) {
+    pub(super) fn emit_missing_indent(&mut self, statement_branch: bool) {
         let msg = if self.brace_depth > 0 {
             "expected indented block (indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn)"
+        } else if statement_branch && matches!(self.cur().kind, TokKind::Else | TokKind::Elif) {
+            "expected indented block. If no value is required, replace ':' with '{}'"
         } else {
             "expected indented block"
         };

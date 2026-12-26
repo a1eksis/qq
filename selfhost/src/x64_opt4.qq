@@ -32,7 +32,8 @@ _match_vec_method(g *XGen, eid uint, ex Expr, ei, ci ExprInfo) VecMatch:
    return VecMatch{kind=3 fid=fid et=et esz=esz}
   if mn == "pop" && f.par_n == 0 && is_scalar(sm, et) && (esz in 1,2,4,8) && sm.is_opt(ei.ty) && sm.unwrap_opt(ei.ty) == et:
    return VecMatch{kind=4 fid=fid et=et esz=esz}
-  if mn == "at" && f.par_n == 1 && sm.is_opt(ei.ty) && sm.is_ptr(sm.unwrap_opt(ei.ty)):
+  // Zero-sized elements use the borrow address from the ordinary method.
+  if mn == "at" && f.par_n == 1 && esz != 0 && sm.is_opt(ei.ty) && sm.is_ptr(sm.unwrap_opt(ei.ty)):
    return VecMatch{kind=5 fid=fid et=et esz=esz}
  if is_buf && mn == "push_byte" && f.par_n == 1:
   return VecMatch{kind=3 fid=fid et=T_U8 esz=1}
@@ -266,8 +267,7 @@ _emit_vec_at(g *XGen, ex Expr, ei, ci ExprInfo, vm VecMatch, dst uint, br_none b
  else:
   g.a.load(R11, br, 8, 8); g.a.cmp(ir, R11); j_none = g.a.jcc_rel32(CC_AE)
   g.a.load(R11, br, 0, 8)
-  if vm.esz == 0: g.a.mov_rr(RAX, R11)
-  elif vm.esz == 1: g.a.lea_idx(RAX, R11, ir, 0, 0)
+  if vm.esz == 1: g.a.lea_idx(RAX, R11, ir, 0, 0)
   elif vm.esz == 2 || vm.esz == 4 || vm.esz == 8: g.a.lea_idx(RAX, R11, ir, ctz64(vm.esz), 0)
   elif vm.esz == 24 { g.a.lea_idx(RAX, ir, ir, 1, 0); g.a.lea_idx(RAX, R11, RAX, 3, 0) }
   elif (vm.esz & (vm.esz - 1)) == 0 { g.a.mov_rr(RAX, ir); g.a.shl_i(RAX, ctz64(vm.esz)); g.a.add(RAX, R11) }

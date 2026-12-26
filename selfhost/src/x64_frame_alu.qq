@@ -1,0 +1,17 @@
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*
+
+// A frame load and one ALU instruction suffice when the other operand is pinned.
+pkg try_emit(g *XGen, ex Expr, ty, rd uint) bool uses alloc:
+ if rd == RAX || !(ex.a in BO_ADD,BO_SUB,BO_AND,BO_OR,BO_XOR): return false
+ lr = pinned_read(g, ex.b); rr = pinned_read(g, ex.c)
+ if (lr == 0) == (rr == 0): return false
+ left = lr != 0
+ pin = if left: lr else: rr
+ if ex.a == BO_SUB && left != (rd == pin): return false
+ id = if left: ex.c else: ex.b
+ ei = g.sm.einfo[id]
+ if g.sm.ctx.exprs[id].kind != EK_IDENT || ei.rk != RK_LOCAL || !can_simple(g.sm, id, ty): return false
+ r = if rd == pin: RAX else: rd
+ ld_loc(g, r, ei.r1, ty)
+ x64_opt4.emit_alu_reg(g, ex.a, rd, if rd == pin: r else: pin, ty)
+ true

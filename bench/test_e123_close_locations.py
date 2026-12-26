@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check close-site evidence in Stage 0 and Selfhost."""
+"""Check cleanup locations in Stage 0 and Selfhost."""
 
 import argparse
 from collections import Counter
@@ -130,17 +130,72 @@ REPAIRS += (("reinitialize-owned-field", PAIR + """probe(p Pair):
  p.a=Handle{2}
 """, ()),)
 
+RETURN_OWNER = """import std/str
+struct Wrap: name str.Buf
+make(bad bool) Wrap !bad uses alloc:
+ use b=str.buf_from("ok")
+ if bad: fail bad
+ Wrap{name=b}
+"""
+MANAGED_HANDLE = HANDLE + "sink(h Handle): _=h.n\n"
+DEFER_OWNER = MANAGED_HANDLE + """probe():
+ h=Handle{1}
+ defer h.close()
+ sink(h)
+"""
+DOUBLE_MANAGED = DEFER_OWNER.replace(" h=Handle", " use h=Handle")
+RETURN_REPLAY = MANAGED_HANDLE + """probe(b bool):
+ use h=Handle{1}
+ defer sink(h)
+ if b: return
+"""
+NESTED_REPLAY = MANAGED_HANDLE + """probe():
+ use h=Handle{1}
+ defer:
+  use k=Handle{2}
+  defer sink(h)
+  defer sink(k)
+"""
+USE_MOVE = "cannot move '{}' from a 'use' binding (bind without 'use' to transfer ownership)"
+DEFER_MOVE = "cannot move 'h' while a 'defer' needs it (borrow it or let the new owner handle cleanup)"
+BOTH_MOVE = "cannot move 'h' with both 'use' and 'defer' scheduled (remove both to transfer ownership)"
+CLEANUP = "cleanup scheduled here"
+MANAGED_MOVES = (
+    ("return-from-use", RETURN_OWNER,
+     ((6, 12, "E123", USE_MOVE.format("b"), (4, 2, CLEANUP)),)),
+    ("pass-with-defer", DEFER_OWNER,
+     ((7, 7, "E123", DEFER_MOVE, (6, 2, CLEANUP)),
+      (6, 8, "E123", "use of moved owning value 'h'", None))),
+    ("pass-with-both-cleanups", DOUBLE_MANAGED,
+     ((7, 7, "E123", BOTH_MOVE, (6, 2, CLEANUP)),
+      (6, 8, "E123", "use of moved owning value 'h'", None))),
+    ("use-pending-at-return", RETURN_REPLAY,
+     ((6, 13, "E123", USE_MOVE.format("h"), (5, 2, CLEANUP)),)),
+    ("use-pending-in-nested-defer", NESTED_REPLAY,
+     ((9, 14, "E123", USE_MOVE.format("k"), (7, 3, CLEANUP)),
+      (8, 14, "E123", USE_MOVE.format("h"), (5, 2, CLEANUP)))),
+    ("defer-pending-in-same-scope", DEFER_OWNER.replace(" sink(h)", " defer sink(h)"),
+     ((7, 13, "E123", DEFER_MOVE, (6, 2, CLEANUP)),
+      (6, 8, "E123", "use of moved owning value 'h'", None))),
+)
+MANAGED_REPAIRS = (
+    ("return-without-use", RETURN_OWNER.replace(" use b=", " b="), ()),
+    ("borrow-with-defer", DEFER_OWNER.replace("sink(h Handle)", "sink(h const *Handle)").replace(" sink(h)", " sink(&h)"), ()),
+    ("remove-both-cleanups", DOUBLE_MANAGED.replace(" use h=", " h=").replace(" defer h.close()\n", ""), ()),
+)
 
-def check(compiler, folder, name, source, expected):
+
+def check(compiler, folder, name, source, expected, *, plain=False):
     path = folder / "main.qq"
     path.write_text(source, encoding="utf-8")
-    proc = subprocess.run(
-        [str(compiler), "check", "--json", "--no-cache", str(path)],
-        text=True,
-        capture_output=True,
-        timeout=30,
-        env=dict(os.environ, QQ_STD=str(ROOT / "std")),
-    )
+
+    def run(*flags):
+        return subprocess.run(
+            [str(compiler), "check", "--no-cache", *flags, str(path)], text=True, capture_output=True,
+            timeout=30, env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+        )
+
+    proc = run("--json")
     assert proc.returncode == int(bool(expected)), (compiler, name, proc.stdout, proc.stderr)
     rows = []
     for item in json.loads(proc.stdout).get("errors", []):
@@ -151,6 +206,14 @@ def check(compiler, folder, name, source, expected):
             origin = (origin["line"], origin["col"], origin["reason"])
         rows.append((item["line"], item["col"], item["code"], item["msg"], origin))
     assert Counter(rows) == Counter(expected), (compiler, name, rows, expected)
+    if plain:
+        proc = run()
+        output = proc.stdout + proc.stderr
+        assert proc.returncode == 1, (compiler, name, output)
+        for line, col, code, msg, origin in expected:
+            assert f":{line}:{col}: error[{code}]: {msg}" in output, (compiler, name, output)
+            if origin:
+                assert f":{origin[0]}:{origin[1]}: note: {origin[2]}" in output, (compiler, name, output)
     return rows
 
 
@@ -161,8 +224,8 @@ if __name__ == "__main__":
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp).resolve()
-        for case in CASES + REPAIRS:
-            stage0 = check(options.qqc.resolve(), folder, *case)
-            selfhost = check(options.qq.resolve(), folder, *case)
+        for case in CASES + MANAGED_MOVES + REPAIRS + MANAGED_REPAIRS:
+            stage0 = check(options.qqc.resolve(), folder, *case, plain=case in MANAGED_MOVES)
+            selfhost = check(options.qq.resolve(), folder, *case, plain=case in MANAGED_MOVES)
             assert stage0 == selfhost, (case[0], stage0, selfhost)
-    print(f"PASS {len(CASES)} E123 close-site cases and {len(REPAIRS)} repairs in both compilers")
+    print(f"PASS {len(CASES + MANAGED_MOVES)} E123 cleanup cases and {len(REPAIRS + MANAGED_REPAIRS)} repairs in both compilers")

@@ -1,0 +1,27 @@
+/// Explain a move blocked by an active cleanup.
+import ast.*; import safety_state.*
+
+_site(sc *SCtx, vid uint, deferred bool) ?SourceLoc:
+ i=sc.cleanups.len
+ while i>0:
+  i--
+  c=&sc.cleanups[i]
+  if deferred:
+   if c.kind!=CK_DEFER: continue
+   for j in c.v_s..(c.v_s+c.v_n):
+    if sc.cl_vids[j]==vid: return SourceLoc{c.fi c.ln c.col}
+  elif c.kind==CK_RAII && c.bind_vid==vid:
+   return SourceLoc{c.fi c.ln c.col}
+ none
+
+managed_move(sc *SCtx, id,vid uint, flags byte) uses alloc mem io:
+ if !safety_util.set_has_add(&sc.seen_e123,id): return
+ ctx=sc.sm.ctx; ex=ctx.exprs[id]; name=ex.s
+ deferred=(flags&FL_DEFER)!=0
+ msg=if (flags&FL_RD)==FL_RD:
+  f"cannot move '{name}' with both 'use' and 'defer' scheduled (remove both to transfer ownership)"
+ elif deferred:
+  f"cannot move '{name}' while a 'defer' needs it (borrow it or let the new owner handle cleanup)"
+ else:
+  f"cannot move '{name}' from a 'use' binding (bind without 'use' to transfer ownership)"
+ err_fix_at(ctx,"E123",ex.file,ex.line,ex.col,ctx.sp.take(&msg),FX_NONE,0,"",origin=_site(sc,vid,deferred),origin_reason="cleanup scheduled here")

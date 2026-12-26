@@ -194,6 +194,7 @@ pub(super) struct SCtx {
     pub seen_e131: FxSet<ExprId>,
     pub seen_e132: FxSet<u32>,
     pub seen_e134: FxSet<(u32, u32)>,
+    pub pending_cleanup_notes: Vec<super::safety_defer::PendingCleanupNote>,
 }
 
 impl SCtx {

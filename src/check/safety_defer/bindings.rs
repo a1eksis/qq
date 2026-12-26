@@ -1,7 +1,54 @@
 //! Keep the pointer bindings read by a deferred close stable until it runs.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(in crate::check) struct PendingCleanupNote { diag: usize, vid: VarId, deferred: bool }
+
+fn cleanup_origin<'a>(arena: &Arena, mut items: impl Iterator<Item = &'a Cleanup>, vid: VarId, deferred: bool) -> Option<crate::span::EffectOrigin> {
+    let span = items.find_map(|item| match item {
+        Cleanup::Raii { bind_vid, span, .. } if !deferred && *bind_vid == vid => Some(*span),
+        Cleanup::Defer { sid, managed, .. } if deferred && managed.contains(&vid) => Some(arena.get_stmt(*sid).1),
+        _ => None,
+    })?;
+    Some(crate::span::EffectOrigin { span, reason: "cleanup scheduled here".into(), chain: Vec::new() })
+}
+
 impl Checker<'_> {
+    pub(super) fn report_managed_move(&mut self, arena: &Arena, (id, span): (ExprId, Span), sc: &mut SCtx, vid: VarId, raii: bool, deferred: bool) {
+        if !sc.seen_e123.insert(id.0) { return; }
+        let name = sc.name_of(vid);
+        let msg = if raii && deferred {
+            format!("cannot move '{name}' with both 'use' and 'defer' scheduled (remove both to transfer ownership)")
+        } else if deferred {
+            format!("cannot move '{name}' while a 'defer' needs it (borrow it or let the new owner handle cleanup)")
+        } else {
+            format!("cannot move '{name}' from a 'use' binding (bind without 'use' to transfer ownership)")
+        };
+        let origin = cleanup_origin(arena, sc.cleanups.iter().flatten().rev(), vid, deferred);
+        let diag = self.diags.items.len();
+        self.diags.error("E123", span, msg);
+        if origin.is_none() && sc.defer_base != 0 {
+            // The running defer's frame is detached. Resolve only if an earlier cleanup is still pending.
+            sc.pending_cleanup_notes.push(PendingCleanupNote { diag, vid, deferred });
+        }
+        self.diags.items[diag].origin = origin;
+    }
+
+    pub(super) fn finish_cleanup_notes(&mut self, arena: &Arena, sc: &mut SCtx, mark: usize, pending: &[Cleanup]) {
+        let mut keep = mark;
+        for i in mark..sc.pending_cleanup_notes.len() {
+            let note = sc.pending_cleanup_notes[i];
+            if let Some(origin) = cleanup_origin(arena, pending.iter().rev(), note.vid, note.deferred) {
+                self.diags.items[note.diag].origin = Some(origin);
+            } else if sc.defer_base != 0 {
+                // An enclosing defer can also have detached its frame.
+                sc.pending_cleanup_notes[keep] = note;
+                keep += 1;
+            }
+        }
+        sc.pending_cleanup_notes.truncate(keep);
+    }
+
     pub(super) fn guard_call_update(&self, arena: &Arena, call: ExprId, target: ExprId, sum: &SafetySummaries) -> bool {
         match self.expr_res.get(&call) {
             Some(ExprRes::MethodCall { recv, func } | ExprRes::PushFStr { recv: Some(recv), push_fn: func, .. }) if *recv == target =>

@@ -1,6 +1,7 @@
 //! Scoped `defer` (LIFO) and snapshotted `use` RAII cleanup execution for safety analysis.
 
 mod bindings;
+pub(super) use bindings::PendingCleanupNote;
 
 use super::collect::Checker;
 use super::fx::*;
@@ -27,6 +28,7 @@ pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx
         cur_global: None, esc_ret, in_trust: false, fn_has_mem, skip_send,
         loops: Vec::new(), iter_owners: Vec::new(), match_owners: Vec::new(), index_roots: Vec::new(), cleanups: Vec::new(),
         tail_owners: FxMap::default(), ret_snap: None, defer_base: 0, arm_view_ty: NO_TY, reserving: false,
+        pending_cleanup_notes: Vec::new(),
         seen_e122: FxSet::default(), seen_e123: FxSet::default(),
         seen_e130: FxSet::default(), seen_e131: FxSet::default(), seen_e132: FxSet::default(), seen_e134: FxSet::default(),
     }
@@ -172,9 +174,13 @@ impl Checker<'_> {
         let mut later = Vec::new();
         for fi in (from_depth..sc.cleanups.len()).rev() {
             let frame = std::mem::take(&mut sc.cleanups[fi]);
-            for item in frame.iter().rev() {
+            for (i, item) in frame.iter().enumerate().rev() {
                 if let Cleanup::Defer { depth, .. } = item { later.extend(sc.scopes.drain(*depth..).rev()); }
+                let mark = sc.pending_cleanup_notes.len();
                 self.run_cleanup_item(arena, item, sum, sc, st);
+                if mark != sc.pending_cleanup_notes.len() {
+                    self.finish_cleanup_notes(arena, sc, mark, &frame[..i]);
+                }
             }
             sc.cleanups[fi] = frame;
         }
@@ -303,8 +309,9 @@ impl Checker<'_> {
         let sp = arena.get_expr(site).1;
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => if let Some(v) = sc.lookup(n) {
-                if st.raii.contains(&v) || st.deferred.contains(&v) {
-                    self.emit_e123(sc, id, sp, format!("cannot move '{n}' while managed by 'use'/'defer'"));
+                let (raii, deferred) = (st.raii.contains(&v), st.deferred.contains(&v));
+                if raii || deferred {
+                    self.report_managed_move(arena, (id, sp), sc, v, raii, deferred);
                 }
                 if self.partial_drop(st, v, "", self.expr_ty[id.0 as usize]) {
                     self.emit_e123(sc, id, sp, format!("cannot move '{n}' with a closed field"));

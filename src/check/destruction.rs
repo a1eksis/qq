@@ -2,7 +2,7 @@
 use super::collect::Checker;
 use super::fx::FxSet;
 use super::safety_sum::SafetySummaries;
-use super::safety_state::{SCtx, State, VarId, paths_overlap};
+use super::safety_state::{ClosedPath, SCtx, State, VarId, paths_overlap};
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,7 +344,7 @@ impl Checker<'_> {
                 || matches!(arena.get_expr(target).0, Expr::Field { base, .. }
                     if matches!(arena.get_expr(*base).0, Expr::Ident(_)) && !matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))));
             if direct && !st.closed_paths.is_empty() && let Some((v, path)) = self.extract_var_path(arena, target, sc)
-                && !path.is_empty() && st.closed_paths.get(&(v, path)) == Some(&false) { return None; }
+                && !path.is_empty() && st.closed_paths.get(&(v, path)).is_some_and(|p| !p.maybe) { return None; }
             return unknown(self, sc, st);
         };
         let parent = sc.auto.ids.get(&v).copied();
@@ -459,7 +459,7 @@ impl Checker<'_> {
 
     pub(super) fn note_param_close(&self, id: ExprId, sc: &SCtx, st: &mut State) {
         if !sc.auto.conditional && let Some(v) = self.parameter_root(id, sc, st) && st.closed.contains(&v) {
-            st.closed_paths.insert((v, String::new()), false);
+            st.closed_paths.insert((v, String::new()), ClosedPath::default());
         }
     }
 
@@ -469,7 +469,7 @@ impl Checker<'_> {
         let Some(v) = self.parameter_root(id, sc, st) else { return false };
         if !st.closed.contains(&v) || st.freed.contains(&v) || st.moved.contains(&v)
             || st.invalidated.contains_key(&v) || st.raii.contains(&v) || st.is_path_deferred(v, "")
-            || st.closed_paths.get(&(v, String::new())) != Some(&false) { return false; }
+            || st.closed_paths.get(&(v, String::new())).is_none_or(|p| p.maybe) { return false; }
         st.revive_path(v, "");
         true
     }
@@ -491,8 +491,7 @@ impl Checker<'_> {
             if sc.auto.conditional && st.live.contains_key(&vid) { self.emit_e123(sc, call_id, span, format!("helper may leave '{nm}' only conditionally closed")); }
             self.drops.implicit.disarm(sc, st, vid, call_id);
         } else { self.close_field(sc, vid, path, call_id, span); }
-        st.mark_path_closed(vid, path);
-        if sc.auto.conditional && !path.is_empty() { st.closed_paths.insert((vid, path.to_string()), true); }
+        st.mark_path_closed(vid, path, sc.auto.conditional, span);
         if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }
         self.invalidate_owner(sc, st, vid, skip, key, span);
         self.invalidate_arena_owner(st, vid, None, Some(span));

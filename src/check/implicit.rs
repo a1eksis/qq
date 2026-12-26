@@ -6,6 +6,7 @@ use super::safety_state::{Dest, OwnerPair, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
 
+mod e123;
 mod temp;
 
 pub(crate) fn borrowed_format(arena: &Arena, id: ExprId) -> Option<ExprId> {
@@ -277,10 +278,10 @@ impl Checker<'_> {
             let (Expr::Field { name, .. } | Expr::Ident(name)) = arena.get_expr(target).0 else { return };
             let field = format!(".{name}");
             let mut bits = 0;
-            for ((root, path), &maybe) in &st.closed_paths {
+            for ((root, path), closed) in &st.closed_paths {
                 if *root != v || !super::safety_state::paths_overlap(&field, path) { continue; }
                 if path != &field { bits = 0; break; }
-                bits = if maybe { LIVE | DEAD } else { DEAD };
+                bits = if closed.maybe { LIVE | DEAD } else { DEAD };
             }
             if bits == 0 {
                 self.emit_e123(sc, target, span, "cannot replace a field with a closed subfield".into());
@@ -345,7 +346,11 @@ impl Checker<'_> {
             self.drops.implicit.owners[idx].method = Some(method);
         }
         if self.partial_drop(st, v, "", ty) || (self.explicit_close(ty) && st.closed_paths.keys().any(|(p, _)| *p == v)) {
+            let count = self.diags.items.len();
             self.emit_e123(sc, id, span, format!("cannot implicitly close '{}' with a closed field", sc.name_of(v)));
+            if self.diags.items.len() > count {
+                self.diags.items.last_mut().unwrap().origin = e123::close_site(sc, st, v);
+            }
         }
         self.check_cleanup_borrow(arena, sc, st, v, ty, id, span, sum, true);
         self.invalidate_drop(sc, st, sum, idx, id.0, span);

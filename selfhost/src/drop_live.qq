@@ -26,6 +26,7 @@ struct LiveCtx:
  string_records Vec<safety_cursor.StringRecord>
  pointer_slots Vec<safety_projection.PointerSlot>
  loc_info Vec<LocDrop>; pend_vid, unp_sid Vec<uint>; acts Vec<RawAct>; reps Vec<RawRep>; unps Vec<UnpDrop>; pends Vec<PendDrop>
+ close_sites Vec<SourceLoc>
  rep_idx, act_seen, unp_seen, pend_seen, pointees map.U64Map
 
 live_new() LiveCtx:
@@ -36,6 +37,7 @@ live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  lc.elig.reset_zeros(nloc); lc.exit_live.reset_zeros(nloc); lc.need_flag.reset_zeros(nloc)
  lc.loc_info.clear(); for _i..nloc: lc.loc_info.push(LocDrop{ty=NO cfid=NO flag_lid=NO})
  lc.fields.clear(); lc.pend_vid.clear(); lc.acts.clear(); lc.reps.clear(); lc.unps.clear(); lc.unp_sid.clear(); lc.pends.clear()
+ lc.close_sites.clear()
  if lc.rep_idx.len > 0: lc.rep_idx.clear()
  if lc.act_seen.len > 0: lc.act_seen.clear()
  if lc.unp_seen.len > 0: lc.unp_seen.clear()
@@ -180,12 +182,27 @@ arm_call_args(sc *SCtx, id, rk, r1, ea, ed, eival uint, st *State) uses alloc me
   if rk == RK_IFACE_CALL: note_arm(sc, false, id, ctx.exprs[ea].a, st)
   for ai..eival { av = ctx.cargs[ed + ai].val; at = sm.einfo[av].ty; if at != NO && ((sm.is_ptr(at) && !sm.is_const_ptr(at)) || contains_mut_ptr0(sm, at)): note_arm(sc, false, id, peel_casts(ctx, av), st) }
 
+_e123_close_site(sc *SCtx, st *State, vid uint) (str,SourceLoc):
+ pin=0; path=""
+ for p in st.cpaths:
+  if p.vid!=vid: continue
+  item=sc.cp_strs[p.pid]
+  if p.maybe || p.pin==0 || pin!=0 || !drop_field.is_direct_close_path(item): return ("",SourceLoc{})
+  pin=p.pin; path=item
+ if pin==0: return ("",SourceLoc{})
+ (path,sc.dl.close_sites[pin-1])
+
 // Rebinding clears closed paths. Validate the previous value first.
 _check_whole(sc *SCtx, st *State, v uint) uses alloc mem io:
  ld=sc.dl.loc_info[v]
- if partial_drop(sc,st,v,"",ld.ty):
-  nm=lname(sc,v)
-  emit_e123(sc,v|(1<<26),ld.fi,ld.ln,ld.col,trust { pool.join3(&sc.sm.ctx.sp, "cannot implicitly close '", nm, "' with a closed field") })
+ if !partial_drop(sc,st,v,"",ld.ty) || !set_has_add(&sc.seen_e123,v|(1<<26)): return
+ nm=lname(sc,v); ctx=sc.sm.ctx
+ msg=trust { pool.join3(&ctx.sp,"cannot implicitly close '",nm,"' with a closed field") }
+ path,loc=_e123_close_site(sc,st,v)
+ if loc.line==0: err_code(ctx,"E123",ld.fi,ld.ln,ld.col,msg)
+ else:
+  note=f"This call closes '{nm}{path}'. Leave it live for cleanup of '{nm}'."
+  err_fix_at(ctx,"E123",ld.fi,ld.ln,ld.col,msg,FX_NONE,0,"",origin=loc,origin_reason=ctx.sp.take(&note))
 
 note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
  if sc.dl.pointees.len>0: _=sc.dl.pointees.remove(lid)
@@ -263,7 +280,7 @@ run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  invalidate_owner(sc, st, v, NO, it.cid | (1 << 30), it.fi, it.ln, it.col, true)
  sc.iter_own.len = n
  if st.arena.len > 0: invalidate_arena_owner(st, v)
- state_mark_path_closed(sc, st, v, "")
+ state_mark_path_closed(sc, st, v, "", SourceLoc{})
 
 on_try_exit(sc *SCtx, st *State) uses alloc mem io:
  if sc.cleanups.len <= sc.defer_base: return

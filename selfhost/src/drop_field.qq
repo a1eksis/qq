@@ -30,20 +30,48 @@ member_mask(sm *Sema,id uint) uint:
   if ix.kind==EK_INT && ix.ival<64: return 1<<ix.ival
  NO
 
-// A path is definitely closed only if it is closed on both incoming edges.
+is_direct_close_path(path str) bool:
+ if path.len<2 || path[0]!='.': return false
+ for i in 1..path.len { if path[i] in '.', '[', ']': return false }
+ true
+
+_same_loc(a,b SourceLoc) bool: a.file==b.file && a.line==b.line && a.col==b.col
+
+// A pin indexes the close location in the current function. Zero means unknown.
+_close_pin(lc *LiveCtx, loc SourceLoc) uint uses alloc:
+ for i..lc.close_sites.len { if _same_loc(lc.close_sites[i],loc): return i+1 }
+ lc.close_sites.push(loc)
+ lc.close_sites.len
+
+mark_closed(sc *SCtx, st *State, vid uint, path str, loc SourceLoc) uses alloc mem:
+ pid=intern_cpath(sc,path)
+ lc=&sc.dl
+ for i..st.cpaths.len:
+  p=st.cpaths[i]
+  if p.vid==vid && p.pid==pid:
+   if p.pin!=0 && (lc.in_ambig || !_same_loc(lc.close_sites[p.pin-1],loc)): st.cpaths[i].pin=0
+   return
+ pin=if !lc.in_ambig && loc.line!=0 && vid<lc.nloc && lc.elig[vid]!=0 && is_direct_close_path(path): _close_pin(lc,loc) else: 0
+ st.cpaths.push(CPath{vid=vid pid=pid maybe=lc.in_ambig pin=pin})
+
+// Keep a close site only if both incoming edges identify the same definite close.
 join_old(dst, src *State) bool:
  changed=false
  for i..dst.cpaths.len:
   p=dst.cpaths[i]
   if p.maybe: continue
-  both=false
-  for q in src.cpaths { if q.vid==p.vid && q.pid==p.pid { both=!q.maybe; break } }
+  both=false; pin=0
+  for q in src.cpaths:
+   if q.vid==p.vid && q.pid==p.pid:
+    both=!q.maybe; pin=q.pin
+    break
   if !both { dst.cpaths[i].maybe=true; changed=true }
+  if p.pin!=0 && (!both || p.pin!=pin) { dst.cpaths[i].pin=0; changed=true }
  changed
 
 join_new(dst *State,p CPath) bool uses alloc:
  for q in dst.cpaths { if q.vid==p.vid && q.pid==p.pid: return false }
- p.maybe=true
+ p.maybe=true; p.pin=0
  dst.cpaths.push(p); true
 
 _slot(lc *LiveCtx, parent, member uint) uint uses alloc:

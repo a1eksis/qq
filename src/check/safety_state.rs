@@ -2,6 +2,8 @@ use super::{collect::Checker, fx::*, safety_alias::{SplitState, Writer}};
 use super::safety_sum::SafetySummaries;
 use super::safety_util::contains_mut_ptr;
 use super::*;
+mod close_origin;
+pub(super) use close_origin::ClosedPath;
 
 // A bare place statement reads its source. An explicit _= consumes it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,7 +42,7 @@ pub(super) struct Storage { pub mask: u64, pub isolated: bool }
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct State {
     pub closed: FxSet<VarId>, pub freed: FxSet<VarId>, pub moved: FxSet<VarId>,
-    pub closed_paths: FxMap<(VarId, String), bool>, // true if only possibly closed
+    pub closed_paths: FxMap<(VarId, String), ClosedPath>,
     pub live: FxMap<VarId, u8>,
     pub first: FxMap<VarId, (u64, u64)>, // raw owners: possibly / definitely written members
     pub alias: FxSet<VarId>, pub param_alias: FxSet<VarId>, pub retained: FxSet<VarId>,
@@ -67,10 +69,7 @@ impl State {
     pub(super) fn union_from(&mut self, b: &State) {
         if !b.closed.is_empty() { self.closed.extend(b.closed.iter().copied()); }
         if !b.freed.is_empty() { self.freed.extend(b.freed.iter().copied()); }
-        for (k, maybe) in &mut self.closed_paths {
-            *maybe |= b.closed_paths.get(k) != Some(&false);
-        }
-        for k in b.closed_paths.keys() { self.closed_paths.entry(k.clone()).or_insert(true); }
+        close_origin::merge(self, b);
         if !b.moved.is_empty() { self.moved.extend(b.moved.iter().copied()); }
         if !b.alias.is_empty() { self.alias.extend(b.alias.iter().copied()); }
         if !b.retained.is_empty() { self.retained.extend(b.retained.iter().copied()); }
@@ -113,8 +112,8 @@ impl State {
             || (!self.deferred_paths.is_empty() && self.deferred_paths.keys().any(|(v, p)| *v == vid && paths_overlap(p, path)))
     }
 
-    pub(super) fn mark_path_closed(&mut self, vid: VarId, path: &str) {
-        if path.is_empty() { self.closed.insert(vid); } else { self.closed_paths.insert((vid, path.to_string()), false); }
+    pub(super) fn mark_path_closed(&mut self, vid: VarId, path: &str, maybe: bool, span: Span) {
+        close_origin::mark_closed(self, vid, path, maybe, span);
     }
 
     pub(super) fn revive_path(&mut self, vid: VarId, path: &str) {

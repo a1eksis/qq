@@ -254,30 +254,46 @@ pkg pair_plain_end(s str,p uint) uint:
  elif c=='n'&&n-p>=4&&s[p+1]=='u'&&s[p+2]=='l'&&s[p+3]=='l': return p+4
  0
 
+// Include the closing quote and colon so a key cannot match a longer prefix.
+// For keys outside the compact ASCII path, no word masked by zero can equal one.
+_pair_key_sig(key str) (uint,uint):
+ n=key.len
+ if n>6: return (1,0)
+ w=0
+ for i..n: w|=(key[i] as uint)<<(i<<3)
+ mask=0xffff_ffff_ffff_ffff>>((6-n)<<3)
+ if ((str_marks(w)|w)&(mask>>16)&_SWAR_HIGH)!=0: return (1,0)
+ (w|(0x3a22<<(n<<3)),mask)
+
 /// Scans compact ASCII objects with simple values and returns raw value spans.
 pkg pair_spans(s,a,b str) ?(uint,uint,uint,uint):
  n=s.len
- if n<2||s[0]!='{'||s[n-1]!='}': return none
- if n==2: return (0,0,0,0)
- p=1; al=0; ah=0; bl=0; bh=0; fa=false; fb=false; same=a==b
- while p<n-1:
-  if s[p]!='"'||n<8: return none
-  ks=p+1
-  if n-ks<3: return none
-  w=pair_window(s,ks); m=(str_marks(w)|w)&_SWAR_HIGH
-  shift=ctz(m|0x8000_0000_0000_0000)&56
-  if ((w>>shift)&0xffff)!=0x3a22: return none
-  ke=ks+(shift>>3); vs=ke+2; if vs>=n: return none
+ if n==2&&s[0]=='{'&&s[1]=='}': return (0,0,0,0)
+ if n<8||s[0]!='{'||s[1]!='"'||s[n-1]!='}': return none
+ aw,am=_pair_key_sig(a); bw,bm=_pair_key_sig(b)
+ ks=2; al=0; ah=0; bl=0; bh=0
+ // A key that fits this scan is plain ASCII with room for both delimiters.
+ while n-ks>=3:
+  w=pair_window(s,ks); vs=0; hit=0
+  if (w&am)==aw:
+   vs=ks+a.len+2; hit=1
+  elif (w&bm)==bw:
+   vs=ks+b.len+2; hit=2
+  else:
+   m=(str_marks(w)|w)&_SWAR_HIGH
+   shift=ctz(m|0x8000_0000_0000_0000)&56
+   if ((w>>shift)&0xffff)!=0x3a22: return none
+   vs=ks+(shift>>3)+2
   ve=pair_plain_end(s,vs)
   if ve==0||ve>=n: return none
-  if !fa&&ke-ks==a.len&&s[ks..ke]==a:
-   al=vs; ah=ve; fa=true
-   if same { bl=al; bh=ah; fb=true }
-  elif !same&&!fb&&ke-ks==b.len&&s[ks..ke]==b:
-   bl=vs; bh=ve; fb=true
-  if s[ve]==','&&n-ve>1&&s[ve+1]=='"': p=ve+1
-  elif s[ve]=='}'&&ve==n-1: return (al,ah,bl,bh)
-  else: return none
+  if hit==1&&ah==0:
+   al=vs; ah=ve
+   if aw==bw { bl=al; bh=ah }
+  elif hit==2&&bh==0:
+   bl=vs; bh=ve
+  if ve==n-1: return if s[ve]=='}': (al,ah,bl,bh) else: none
+  if s[ve]!=','||s[ve+1]!='"': return none
+  ks=ve+2
  none
 
 pkg push_str_esc(b *str.Buf,s str,i,o uint,close_quote bool=true) uses alloc:

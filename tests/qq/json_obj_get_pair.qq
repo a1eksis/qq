@@ -27,3 +27,30 @@ test "json obj_get_pair matches literals and rejects scalar continuations":
  assert(json.obj_get_pair("{\"a\":falsex,\"b\":null}","a","b")==none)
  assert(json.obj_get_pair("{\"a\":nullx,\"b\":true}","a","b")==none)
  assert(json.obj_get_pair("{\"a\":1-------,\"b\":2}","a","b")==none)
+
+test "json obj_get_pair compares short keys with their delimiter bytes":
+ ok,cost=json.obj_get_pair("{\"okX\":0,\"costly\":1,\"ok\":2,\"cost\":3,\"ok\":4}","ok","cost") else trap()
+ assert(ok=="2"&&cost=="3")
+ ok,cost=json.obj_get_pair("{\"o\\u006b\":5,\"co\\u0073t\":6}","ok","cost") else trap()
+ assert(ok=="5"&&cost=="6")
+
+test "json obj_get_pair does not match escaped raw key spellings":
+ literal,ok=json.obj_get_pair("{\"\\n\":1,\"ok\":2}","\\n","ok") else trap()
+ assert(literal==""&&ok=="2")
+ literal,cost=json.obj_get_pair("{\"\\n\\t\":1,\"cost\":2}","\\n\\t","cost") else trap()
+ assert(literal==""&&cost=="2")
+
+test "json obj_get_pair validates UTF-8 in short keys":
+ assert(json.obj_get_pair("{\"\xffz\":3,\"ok\":true}","\xffz","ok")==none)
+ assert(json.obj_get_pair("{\"ok\":true,\"a\xe2\x82z\":3}","ok","a\xe2\x82z")==none)
+ assert(json.obj_get_pair("{\"\xf0\x80\x80\x80\":1,\"ok\":2}","\xf0\x80\x80\x80","ok")==none)
+ first,last=json.obj_get_pair("{\"é\":1,\"😀\":2}","é","😀") else trap()
+ assert(first=="1"&&last=="2")
+
+test "json obj_get_pair matches empty and six-byte keys before duplicates":
+ empty,six=json.obj_get_pair("{\"\":1,\"abcdef\":2,\"\":3,\"abcdefg\":4}","","abcdef") else trap()
+ assert(empty=="1"&&six=="2")
+ missing,six=json.obj_get_pair("{\"\":1,\"abcdef\":2}","\xff","abcdef") else trap()
+ assert(missing==""&&six=="2")
+ seven,missing=json.obj_get_pair("{\"abcdefg\":4,\"other\":5}","abcdefg","abcdef") else trap()
+ assert(seven=="4"&&missing=="")

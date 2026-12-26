@@ -235,12 +235,16 @@ impl Checker<'_> {
         }
     }
 
-    fn check_intra_global_escape(&mut self, arena: &Arena, target: ExprId, span: Span, sc: &mut SCtx, st: &State) {
+    fn check_intra_global_escape(&mut self, arena: &Arena, (func, target): (FnId, ExprId), span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         if st.intra.is_empty() { return; }
         let base_e = peel_casts(arena, target);
         let place = if let Expr::AddrOf(p) = *arena.get_expr(base_e).0 { p } else { base_e };
         if self.intra_expr_escapes(arena, place, sc, st) {
-            self.emit_e122(sc, span, "cannot pass reference to local stack variable into function storing it in a global".into());
+            let one_slot = self.fns[func.0 as usize].params.len() < 64 && sum.fn_stores_global[func.0 as usize].is_power_of_two();
+            let origin = one_slot.then(|| crate::span::EffectOrigin {
+                span: arena.get_expr(target).1, reason: "reference to local data comes from here".into(), chain: Vec::new(),
+            });
+            self.emit_e122_origin(sc, span, "call may store a reference to local data in a global (copy the referenced data or borrow global data)".into(), origin);
         }
     }
 
@@ -251,12 +255,12 @@ impl Checker<'_> {
             if self.is_std_clear_method(func) && !st.intra.is_empty() && let Some(pl) = self.intra_field_place(arena, rv, sc) {
                 for b in self.intra_bases(pl.vid, st) { if let Some(ib) = st.intra.get_mut(&b) { ib.clear_dst_range(pl.off, pl.sz, pl.elem); } }
             }
-            if sum.stores_to_global(func, 0) && !self.erased.generated.contains(&func) { self.check_intra_global_escape(arena, rv, span, sc, st); }
+            if sum.stores_to_global(func, 0) && !self.erased.generated.contains(&func) { self.check_intra_global_escape(arena, (func, rv), span, sum, sc, st); }
             if let Some(s) = sum.intra.fn_slot.get(&(func, 0)) { self.apply_intra_summary(arena, id, rv, s, span, sc, st); }
         }
         for (ai, a) in args.iter().enumerate() {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            if sum.stores_to_global(func, pi + 1) && !self.erased.generated.contains(&func) { self.check_intra_global_escape(arena, a.value, span, sc, st); }
+            if sum.stores_to_global(func, pi + 1) && !self.erased.generated.contains(&func) { self.check_intra_global_escape(arena, (func, a.value), span, sum, sc, st); }
             if let Some(s) = sum.intra.fn_slot.get(&(func, pi + 1)) { self.apply_intra_summary(arena, id, a.value, s, span, sc, st); }
             if !st.intra.is_empty() && self.has_closure_ty(self.expr_ty[a.value.0 as usize]) {
                 let c_own = self.expr_owners(arena, a.value, sum, sc, st);

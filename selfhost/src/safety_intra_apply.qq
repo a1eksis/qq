@@ -217,10 +217,16 @@ _apply_span(sc *SCtx, id, target uint, sp IntraSumSpan, fi, ln, col uint, st *St
    add_edge(st, IntraEdge{vid=b dst=d dst_sz=e.dst_sz src=prefix + e.src src_sz=e.src_sz elem=elem arena=e.arena})
    if e.invalid: _=add_inv(st, IntraInv{vid=b dst=d dst_sz=e.dst_sz elem=elem loc=loc})
 
-_check_glob_esc(sc *SCtx, target, fi, ln, col uint, st const *State) uses alloc mem io:
+_check_glob_esc(sc *SCtx, fid, target, fi, ln, col uint, st const *State, written bool=true) uses alloc mem io:
  if st.intra_e.len == 0: return
  pl = unwrap_addr(sc.sm.ctx, peel_casts(sc.sm.ctx, target))
- if expr_escapes(sc, pl, st): emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
+ if !expr_escapes(sc, pl, st): return
+ origin ?SourceLoc=none
+ mask=sc.sum.stores_global[fid]
+ if written && sc.sm.fns[fid].par_n<64 && mask!=0 && (mask&(mask-1))==0:
+  e=sc.sm.ctx.exprs[target]
+  origin=SourceLoc{e.file e.line e.col}
+ emit_e122(sc,fi,ln,col,"call may store a reference to local data in a global (copy the referenced data or borrow global data)",origin,"reference to local data comes from here")
 
 _has_closure_ty(sm *Sema, ty uint, d uint = 0) bool:
  if ty == NO || ty >= sm.tys.len || d > 16: return false
@@ -252,8 +258,12 @@ pkg apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) us
   pl = field_place(sc, rv)
   if pl.ok { use bs = vec.new<uint>(); bases(pl.vid, st, &bs); for b in bs: clear_dst_range(st, b, pl.off, pl.sz, pl.elem) }
  if st.intra_e.len > 0 && !sm.fns[fid].erased_helper:
-  if rv != NO && sc.sum.stores_to_global(fid, 0): _check_glob_esc(sc, rv, fi, ln, col, st)
-  for ai..eival { pi = arg_to_param(sm, id, ai); if sc.sum.stores_to_global(fid, pi + 1): _check_glob_esc(sc, sm.ctx.cargs[ed + ai].val, fi, ln, col, st) }
+  if rv != NO && sc.sum.stores_to_global(fid, 0): _check_glob_esc(sc, fid, rv, fi, ln, col, st)
+  for ai..eival:
+   pi=arg_to_param(sm,id,ai)
+   if sc.sum.stores_to_global(fid,pi+1):
+    a=sm.ctx.cargs[ed+ai]
+    _check_glob_esc(sc,fid,a.val,fi,ln,col,st,!a.is_def)
  if st.intra_e.len > 0:
   loc = SourceLoc{fi ln col}
   for ai..eival:

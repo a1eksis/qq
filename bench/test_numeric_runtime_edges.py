@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 
+from direct_host import direct_runner
 from direct_linux import TARGETS, programs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +22,71 @@ EXPECTED = (
     b"-134230117523190\n134230117523192\n8.51030949818698e-262\n0.0001\n1e+15\n"
     b"999999999999999\n1e+15\n-1e+15\n1.79769313486232e+308\n"
 )
+
+
+# In round_peak the first update leaves a finite operand in the scratch register used for y.
+ROUNDING_SOURCE = '''
+import std/math
+
+round_tree(x, seed f64) f64:
+ acc = seed
+ acc += math.trunc(x) + math.ceil(x)
+ acc *= math.floor(x) + math.round(x)
+ acc
+
+round_peak(x, y, seed f64) f64:
+ acc = seed
+ acc min= math.round(x)
+ acc max= math.round(y)
+ acc
+
+main() uses io:
+ for bits in [@BITS@]:
+  x = math.f64_from_bits(bits)
+  print_u(math.f64_bits(math.trunc(x)))
+  print_u(math.f64_bits(math.floor(x)))
+  print_u(math.f64_bits(math.ceil(x)))
+  print_u(math.f64_bits(math.round(x)))
+ x = if args_len() == 1: 1.5 else: 2.75
+ print_f(round_tree(x, 5.25))
+ print_f(round_tree(-x, 5.25))
+ snan = math.f64_from_bits(0xfff0_0000_0000_0012)
+ print_u(math.f64_bits(math.abs_f(snan)))
+ print_u(math.f64_bits(math.sqrt(snan)))
+ print_f(round_peak(x, snan, 1.25))
+ inf = math.f64_from_bits(0x7ff0_0000_0000_0000)
+ print_f(round_peak(x, inf, 1.25))
+'''
+
+
+def check_rounding_payloads(selfhost, directory):
+    sign, inf, one, half = 1 << 63, 0x7ff0000000000000, 0x3ff0000000000000, 0x3fe0000000000000
+    quiet, signal = inf | (1 << 51), inf | 0x12
+    special = (signal, sign | signal, quiet | 0x15, sign | quiet | 0x15, inf, sign | inf, sign)
+    cases = [(bits, (bits,) * 4) for bits in special]
+    cases.extend((
+        (sign | 1, (sign, sign | one, sign, sign)),
+        (half - 1, (0, 0, one, 0)),
+        (half, (0, 0, one, one)),
+        (sign | half, (sign, sign | one, sign, sign | one)),
+    ))
+    directory.mkdir()
+    source = directory / "rounding_payloads.qq"
+    source.write_text(ROUNDING_SOURCE.replace("@BITS@", ", ".join(hex(bits) for bits, _ in cases)))
+    prefix = "".join(f"{value}\n" for _, values in cases for value in values)
+    suffix = f"{signal}\n{quiet}\n1.25\ninf\n"
+    target = "aarch64-linux"
+    runner = direct_runner(target, ROOT)
+    if runner is None:
+        raise RuntimeError(f"no runner available for {target}")
+    for profile, flags in (("checked", ()), ("release", ("--release", "-O3"))):
+        artifact = directory / profile
+        subprocess.run([selfhost, "build", *flags, "-t", target, "--verify-output",
+                        "-o", artifact, source], cwd=ROOT, check=True, timeout=60)
+        compare([*runner, artifact], f"{target} {profile} rounding payloads",
+                (prefix + "24.75\n-13\n" + suffix).encode())
+        compare([*runner, artifact, "alt"], f"{target} {profile} rounding tree",
+                (prefix + "51.25\n-7.5\n" + suffix).encode())
 
 
 def check_scales(binary):
@@ -118,6 +184,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="qq-numeric-edges-") as temp:
         check_source(stage0, selfhost, SOURCE, EXPECTED, Path(temp) / "edges")
         check_source(stage0, selfhost, FUZZ_SOURCE, reference, Path(temp) / "patterns")
+        check_rounding_payloads(selfhost, Path(temp) / "rounding")
     print("PASS numeric edge parity across Stage 0 and Selfhost targets")
 
 

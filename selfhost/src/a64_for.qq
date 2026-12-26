@@ -111,6 +111,12 @@ fp_unary_op(sm *tys.Sema, fid uint) uint:
  if nm == "sqrt": 0x1e61c000 elif nm == "abs_f" || nm == "abs": 0x1e60c000 elif nm == "trunc": 0x1e65c000 elif nm == "floor": 0x1e654000 elif nm == "ceil": 0x1e64c000 elif nm == "round": 0x1e664000 else: 0
 
 _emit_fp1(g *AGen, op, fd, fs uint) uses alloc:
+ if op in 0x1e65c000,0x1e654000,0x1e64c000,0x1e664000:
+  // The rounding helpers return nonfinite values unchanged. FRINT would quiet a signaling NaN.
+  g.a.fmov_from(true, 16, fd)
+  g.a.emit(0xd374fa10) // ubfx x16, x16, #52, #11
+  g.a.cmp_imm(16, 0x7ff); j_nonfinite = g.a.reserve()
+  g.a.fp1(op, fd, fd); g.a.patch_cc_here(j_nonfinite, a64_asm.CC_EQ); return
  g.a.fp1(op, fd, fd); if op != 0x1e61c000 && op != 0x1e21c000 { return }
  dbl = op == 0x1e61c000; g.a.movz(16, if dbl: 0x7ff8 else: 0x7fc0, if dbl: 3 else: 1); g.a.fmov_to(dbl, fs, 16); g.a.fcmp(dbl, fd, fd); g.a.fcsel(dbl, fd, fd, fs, a64_asm.CC_VC)
 

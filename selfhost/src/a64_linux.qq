@@ -90,11 +90,13 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if has_rt(used, RT_GETENV) || has_rt(used, RT_RUN_PROC) || need_cap: rpos[RT_GETENV] = a64_linux_args.emit_getenv(a, argc_off)
  if has_rt(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = a64_linux_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos)
  if need_cap: rpos[RT_COUNT] = a64_linux_cap.emit_capture(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, rpos[RT_REALLOC], free_pos, mm_pos)
- if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL) || (need_signal && has_rt(used, RT_TCP_ACCEPT)):
-  rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ if has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL) || (need_signal && has_rt(used, RT_TCP_ACCEPT)):
+  rpos[RT_CLOCK_NS] = _emit_clock_ns(a, false)
  if need_reactor: rpos[RT_REACTOR] = a64_linux_reactor.emit(a,signal_off)
  if need_signal { install_pos, take_pos = a64_linux_signal.emit(a, signal_off); rpos[RT_SIGNAL_INSTALL] = install_pos; rpos[RT_SIGNAL_TAKE] = take_pos }
  a64_linux_net.emit(a, used, &rpos, alloc_pos, free_pos, signal_off)
+ // Public reads use zero on failure. Network deadlines keep a negative result.
+ if has_rt(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a, true)
  if has_rt(used, RT_UNIX_MS):
   rpos[RT_UNIX_MS] = a.pos()
   a.sub_imm(SP, SP, 16)
@@ -209,13 +211,14 @@ _emit_file_size(a *Asm) uint:
  a.patch_b_here(j_ok); a.add_imm(31, 31, STAT_SZ); a.ret()
  p
 
-_emit_clock_ns(a *Asm) uint:
+_emit_clock_ns(a *Asm, zero_on_error bool) uint:
  p = a.pos()
  a.sub_imm(31, 31, 16)
  a.movz(0, 1, 0); a.mov_sp(1, 31); svc(a, SYS_CLOCK_GETTIME) // CLOCK_MONOTONIC
  fail_at = a.reserve()
  a.ldp_off(0, 1, SP, 0); a.mov_imm64(2, 1_000_000_000); a.madd(0, 0, 2, 1)
- done = a.reserve(); a.patch_cbnz_here(fail_at, 0); a.movn(0, 0, 0)
+ done = a.reserve(); a.patch_cbnz_here(fail_at, 0)
+ if zero_on_error: a.movz(0, 0, 0) else: a.movn(0, 0, 0)
  a.patch_b_here(done); a.add_imm(SP, SP, 16); a.ret()
  p
 

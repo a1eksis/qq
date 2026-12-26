@@ -79,8 +79,10 @@ emit_linux_runtime(a *Asm, glob_sz, argc_off, hs_off, used uint, need_fs_at, nee
  if run { rpos[RT_RUN_PROC] = a.pos(); _save_s(a, 48, 3); rv64_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos); _rest_s(a, 48, 3) }
  if cap: rpos[RT_CAPTURE_PROC] = rv64_cap.emit_capture(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, rpos[RT_REALLOC], free_pos, mm_pos)
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)
- if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL) || (need_signal && has_rt(used, RT_TCP_ACCEPT)): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ if has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL) || (need_signal && has_rt(used, RT_TCP_ACCEPT)): rpos[RT_CLOCK_NS] = _emit_clock_ns(a, false)
  _emit_net(a, ro, used, &rpos, alloc_pos, free_pos, sig_off)
+ // Public reads use zero on failure. Network deadlines keep the syscall error.
+ if has_rt(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a, true)
  if has_rt(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_clock_ms(a)
  if has_rt(used, RT_GETPID) { p = a.pos(); syscall(a, SYS_GETPID); a.ret(); rpos[RT_GETPID] = p }
  if has_rt(used, RT_PUTS) || has_rt(used, RT_EPUTS):
@@ -411,11 +413,13 @@ _emit_cpu_count(a *Asm) uint:
  a.patch_j_here(err); a.mv(A0, T1); a.bcc(BR_NE, A0, ZERO, 2); a.li(A0, 1)
  a.add_imm(SP, SP, 8192); a.ret(); p
 
-_emit_clock_ns(a *Asm) uint:
+_emit_clock_ns(a *Asm, zero_on_error bool) uint:
  p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 1); a.mv(A1, SP); syscall(a, SYS_CLOCK_GETTIME)
- failed = a.b_fwd(BR_LT, A0, ZERO)
+ failed = a.b_fwd(BR_NE, A0, ZERO)
  a.ld(A0, SP, 0); a.ld(A1, SP, 8); a.li(T0, 1000000000); a.mul(A0, A0, T0); a.add(A0, A0, A1)
- a.patch_j_here(failed); a.addi(SP, SP, 16); a.ret(); p
+ if zero_on_error { a.addi(SP, SP, 16); a.ret() }
+ a.patch_j_here(failed); if zero_on_error: a.mv(A0, ZERO)
+ a.addi(SP, SP, 16); a.ret(); p
 
 _emit_clock_ms(a *Asm) uint:
  p = a.pos(); a.addi(SP, SP, -16); a.li(T0, clock_rt.LINUX_BOOTTIME); a.mul(A0, A0, T0)

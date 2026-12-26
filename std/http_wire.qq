@@ -1,5 +1,5 @@
 /// Checked HTTP/1.1 lexical primitives and internal wire/HTTPS helpers. End offsets are exclusive.
-import std/bytes; import std/http_frame; import std/net; import std/str; import std/tls_net; import std/url
+import std/bytes; import std/http_frame; import std/net; import std/str; import std/tls_net; import std/url; import std/_url_host
 
 const _S20 = 0x2020_2020_2020_2020; const _S21 = 0x2121_2121_2121_2121; const _S01 = 0x0101_0101_0101_0101; const _S80 = 0x8080_8080_8080_8080
 // HTTP token characters, one bit per byte value.
@@ -157,11 +157,13 @@ pkg put_small_req(dst []byte, method, host str, port uint, path, authority str, 
 _https_once(address str,max_body,dl uint) (str.Buf,uint,str.Buf)!io|fetch|limit uses net io alloc:
  u,target=url.parse_target(address) !badurl { fail fetch }
  if u.scheme!="https": fail fetch
+ host_buf=str.buf_new(); host=u.host
+ if str.index_of_byte(host,'%')!=none { host_buf=_url_host.normalize(host); host=host_buf.as_str() }
  path=url.normalize_path(u.path)
  if q=str.index_of_byte(target,'?'): path.push(target[q..])
- ts=tls_net.dial_webpki_deadline(u.host,u.port,"",dl) !_ { fail fetch }
+ ts=tls_net.dial_webpki_deadline(host,u.port,"",dl) !_ { fail fetch }
  defer ts.shutdown_deadline(dl)
- req=http_frame.build_req("GET",u.host,u.port,path.as_str(),"","",false,443) !badhttp { fail fetch }
+ req=http_frame.build_req("GET",host,u.port,path.as_str(),"","",false,443) !badhttp { fail fetch }
  ts.write_all_deadline(req.as_str(),dl) !net { fail fetch } !badlen|seqovf|closed { fail fetch }
  hdr_ms=if net.deadline_remaining(dl)>10000: 10000 else: net.deadline_remaining(dl)
  hdr_dl=net.deadline_after(hdr_ms) !net { fail fetch }; if hdr_dl>dl: hdr_dl=dl

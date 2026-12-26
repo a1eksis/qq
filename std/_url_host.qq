@@ -1,0 +1,32 @@
+/// RFC 3986 host normalization shared by HTTP URL clients.
+import std/str
+
+_hex(c byte) ?uint:
+ if '0' <= c <= '9': return (c - '0') as uint
+ if 'a' <= c <= 'f': return (c - 'a' + 10) as uint
+ if 'A' <= c <= 'F': return (c - 'A' + 10) as uint
+ none
+
+_unreserved(c byte) bool:
+ ('A' <= c <= 'Z') || ('a' <= c <= 'z') || ('0' <= c <= '9') || c in '-', '.', '_', '~'
+
+/// Decodes percent escapes only when they encode RFC 3986 unreserved bytes.
+/// Reserved escapes stay unchanged so authority delimiters cannot be created.
+pkg normalize(s str) str.Buf uses alloc:
+ out = str.buf_with_cap(s.len)
+ i = 0
+ while i < s.len:
+  if s[i] == '%' && i + 2 < s.len:
+   if h = _hex(s[i + 1]):
+    if l = _hex(s[i + 2]):
+     b = ((h << 4) | l) as byte
+     if _unreserved(b) {
+      out.push_byte(b); i += 3; continue
+     }
+  out.push_byte(s[i]); i++
+ out
+
+test "host normalization decodes unreserved escapes only":
+ assert(normalize("127.0.0.%31").as_str() == "127.0.0.1")
+ assert(normalize("a%41.example").as_str() == "aA.example")
+ assert(normalize("a%2fb").as_str() == "a%2fb")

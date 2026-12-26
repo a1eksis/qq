@@ -1,0 +1,30 @@
+/// Outbound HTTP URL host normalization regression.
+import std/http
+import std/net
+import std/sync
+import std/str
+
+_serve_one(arg uint):
+ a = arg as *uint
+ sv = a[0] as *http.Server
+ c = sv.accept() !_: return
+ _ = http.read_req_timeout(&c, 1024, 5000) !_: return
+ http.write_resp_timeout(&c, 200, "text/plain", "ok", 5000) !_: {}
+ store(a[1] as *uint, 1)
+
+test "get_url resolves an unreserved percent escape in the URI host":
+ sv = http.serve_listen("127.0.0.1", 0)?
+ port = sv.port()?
+ done = 0
+ args uint[2] = [(&sv) as uint, (&done) as uint]
+ th = sync.spawn(_serve_one, (&args[0]) as uint) !_: trap()
+ address = f"http://127.0.0.%31:{port}/"
+ failed = false
+ body = http.get_url(address.as_str(), 16, 5) !badurl { failed = true; str.buf_new() } !fetch { failed = true; str.buf_new() } !limit { failed = true; str.buf_new() } !io { failed = true; str.buf_new() }
+ if failed:
+  peer = net.connect_timeout("127.0.0.1", port, 5000, false)?
+  _ = peer.write_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+  peer.close()
+ assert(body == "ok")
+ th.close()
+ assert(done == 1)

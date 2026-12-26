@@ -3,7 +3,7 @@
 /// Checks CRLF and enforces `max_body`. HTTP bodies reject duplicate or conflicting length and transfer fields.
 /// A successful CONNECT ignores those fields and switches to a tunnel after the response head.
 /// Convenience I/O has a 30-second budget. Timeout variants bound each complete operation.
-import std/http_frame; import std/http_host; import std/http_wire; import std/map; import std/url
+import std/http_frame; import std/http_host; import std/http_wire; import std/map; import std/url; import std/_url_host
 import std/net; import std/str; import std/vec; import std/tls_net
 
 const _MAX_TO_MS = net.MAX_IO_TIMEOUT_MS; const _INLINE = http_frame.INLINE
@@ -322,9 +322,10 @@ del(host str, port uint, path str, max_body uint) Resp!net|badhttp|limit uses al
 get_url(address str, max_body uint = 4194304, timeout_s uint = 15) str.Buf!badurl|fetch|limit|io uses net io alloc:
  u, target = url.parse_target(address)?; 0 < timeout_s <= 86400 else badurl
  if u.scheme == "https": return http_wire.https_get(address, max_body, timeout_s)?
+ host_buf = str.buf_new(); host = u.host; if str.index_of_byte(host, '%') != none { host_buf = _url_host.normalize(host); host = host_buf.as_str() }
  path = url.normalize_path(u.path)
  if q = str.index_of_byte(target, '?'): path.push(target[q..])
- r = request_timeout("GET", u.host, u.port, path.as_str(), "", "", max_body, (timeout_s * 1000) as int) !limit: fail limit !_: fail fetch
+ r = request_timeout("GET", host, u.port, path.as_str(), "", "", max_body, (timeout_s * 1000) as int) !limit: fail limit !_: fail fetch
  200 <= r.status < 300 else fetch
  if r.raw.cap - r.body_len > r.body_len: return str.buf_from(r.body())
  r.into_body()

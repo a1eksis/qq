@@ -117,7 +117,8 @@ impl Lexer<'_> {
                         self.saw_ws = false;
                     } else { (self.saw_ws, self.saw_nl) = (true, true); }
                 }
-                b'/' if self.byte(self.i + 1) == b'/' => self.skip_comment(),
+                b'/' if self.byte(self.i + 1) == b'/' => self.skip_comment(false),
+                b'#' => self.skip_comment(true),
                 b'r' if self.byte(self.i + 1) == b'"' => self.lex_raw_string(),
                 b'f' if self.byte(self.i + 1) == b'"' => self.lex_fstr(),
                 b'"' => self.lex_string(),
@@ -158,16 +159,14 @@ impl Lexer<'_> {
             }
             self.i += 1;
         }
-        if self.i >= n {
-            return true;
-        }
+        if self.i >= n { return true; }
         if matches!(self.bytes[self.i], b'\r' | b'\n') {
             self.i += usize::from(self.bytes[self.i] == b'\r' && self.byte(self.i + 1) == b'\n') + 1;
             return true;
         }
-        let is_doc = self.is_doc_comment();
-        if !is_doc && self.src[self.i..].starts_with("//") {
-            self.skip_comment();
+        let (is_doc, hash) = (self.is_doc_comment(), self.bytes[self.i] == b'#');
+        if hash || (!is_doc && self.src[self.i..].starts_with("//")) {
+            self.skip_comment(hash);
             self.i += usize::from(self.i < n);
             return true;
         }
@@ -193,7 +192,7 @@ impl Lexer<'_> {
             let start = self.i;
             self.i += 3;
             let body_start = self.i;
-            self.skip_comment();
+            self.skip_comment(false);
             let raw = self.src[body_start..self.i].trim_end_matches('\r');
             let text = raw.strip_prefix(' ').unwrap_or(raw).to_string();
             self.push(TokKind::Doc(text), start, self.i, false);
@@ -201,7 +200,8 @@ impl Lexer<'_> {
         false
     }
 
-    fn skip_comment(&mut self) {
+    fn skip_comment(&mut self, hash: bool) {
+        if hash { self.diags.error("E006", self.span(self.i, self.i + 1), "replace '#' with '//' to start a line comment"); }
         self.i += self.src[self.i..].find('\n').unwrap_or(self.bytes.len() - self.i);
     }
 

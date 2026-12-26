@@ -109,6 +109,10 @@ Lexer.emit_nl(st uint, en uint) uses alloc:
  if last_k <= TK_DEDENT: return
  push_raw(TK_NL, st, en, 0, "", false)
 
+Lexer._skip_comment(hash, whole_line bool) uses alloc mem io:
+ if hash: err_at(i, "E006", "replace '#' with '//' to start a line comment")
+ if off = str.index_of_byte(src[i..], '\n') { i += off; if whole_line { i++; line++; lstart = i } } else: i = src.len
+
 Lexer._line_start_loop() uses alloc mem io:
  s = src; sp = s.ptr; n = s.len; ccp = _CC.ptr
  while i < n:
@@ -120,10 +124,8 @@ Lexer._line_start_loop() uses alloc mem io:
   if j >= n { i = j; return }
   fc = sp[j]
   if fc == '\n' { i = j + 1; line++; lstart = i; continue }
-  if fc == '/' && j + 1 < n && sp[j + 1] == '/' && !(j + 2 < n && sp[j + 2] == '/' && (j + 3 >= n || sp[j + 3] != '/')):
-   j += 2
-   if off = str.index_of_byte(s[j..], '\n') { j += off + 1; line++; lstart = j } else: j = n
-   i = j; continue
+  if fc == '#' || (fc == '/' && j + 1 < n && sp[j + 1] == '/' && !(j + 2 < n && sp[j + 2] == '/' && (j + 3 >= n || sp[j + 3] != '/'))):
+   i = j; _skip_comment(fc == '#', true); continue
   fast_ind = fc != '\t' && fc != '\r' && fc != '/'
   col = j - lst
   if fast_ind && col == top_ind { i = j; at_start = false; saw_ws = false; return }
@@ -256,7 +258,7 @@ Lexer._run_fast(sp const *byte, n, lim uint) uint uses mem:
      while ci < n && sp[ci] == ' ': ci++
      if ci >= n: break
      fc = sp[ci]
-     if fc != '\n' && fc != '\r' && fc != '\t' && fc != '/':
+     if fc != '\n' && fc != '\r' && fc != '\t' && fc != '/' && fc != '#':
       col = ci - lst
       if col == top_ind: continue
       if (tp_u - base) + 128 <= out.cap * Tok.size:
@@ -325,6 +327,7 @@ Lexer._slow_tok(decoded *Buf) uses alloc mem io:
   if tk == TK_INT && j - st >= 20:
    _ = str.parse_u64(s[st..j]) !_ { err_at(st, "E002", "integer literal overflows u64"); 0 }
   i = en; push(tk as byte, st, en, v, tx); return
+ if ch == '#' { _skip_comment(true, false); return }
  i = st + 1; err_at(st, "E006", "unexpected character")
  if ch >= 128 { while i < n && (sp[i] & 192) == 128: i++ }
  saw_ws = false
@@ -363,12 +366,9 @@ Lexer.handle_line_start() bool uses alloc mem io:
   if j < n && s[j] == '\n': j++
   i = j; line++; lstart = j; return true
  doc = false
- if ch == '/' && j + 1 < n && s[j + 1] == '/':
-  doc = j + 2 < n && s[j + 2] == '/' && (j + 3 >= n || s[j + 3] != '/')
-  if !doc:
-   j += 2
-   if off = str.index_of_byte(s[j..], '\n') { j += off + 1; line++; lstart = j } else: j = n
-   i = j; return true
+ if ch == '#' || (ch == '/' && j + 1 < n && s[j + 1] == '/'):
+  doc = ch == '/' && j + 2 < n && s[j + 2] == '/' && (j + 3 >= n || s[j + 3] != '/')
+  if !doc { _skip_comment(ch == '#', true); return true }
  if saw_sp && saw_tb: err_at(lst, "E001", "mixed tabs and spaces in indentation")
  if col > top_ind { indents.push(col); top_ind = col; push_raw(TK_INDENT, lst, j, 0, "", false) }
  elif col < top_ind:

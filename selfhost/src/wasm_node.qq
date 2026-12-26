@@ -201,7 +201,8 @@ pkg push_file_imports(sb *Buf) uses alloc:
 /// Returns a heap-allocated JS script executing `wasm_path` (caller may `free(s.ptr as *byte)`).
 node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb = str.buf_with_cap(3600)
- sb.push("const fs=require('fs'),cp=require('child_process'),crypto=require('crypto');\n")
+ // Load host modules on first use. The randomness provider stays the same.
+ sb.push("const fs=require('fs');let cp,crypto={randomFillSync(b){crypto=require('crypto');return crypto.randomFillSync(b);}};\n")
  sb.push("const wasmPath=\"")
  sb.push_esc_c(wasm_path)
  sb.push("\";\nconst mod=new WebAssembly.Module(fs.readFileSync(wasmPath));\n")
@@ -248,7 +249,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push("  const n=argc>>>0;if(n===0)return -1;\n")
  sb.push("  const dv=new DataView(mem.buffer),av=[];\n")
  sb.push("  for(let i=0;i<n;i++)av.push(gs(Number(dv.getBigUint64((ptrs>>>0)+i*8,true)),Number(dv.getBigUint64((lens>>>0)+i*8,true))));\n")
- sb.push("  const r=cp.spawnSync(av[0],av.slice(1),{stdio:'inherit'});\n")
+ sb.push("  const r=(cp??=require('child_process')).spawnSync(av[0],av.slice(1),{stdio:'inherit'});\n")
  sb.push("  return(r.error||r.status===null)?-1:(r.status|0);\n },\n")
  sb.push(" capture_proc(ptrs,lens,argc,maxB,outP){return captureProc(ptrs,lens,argc,maxB,outP);},\n")
  sb.push(" getenv,\n")

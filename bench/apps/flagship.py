@@ -92,7 +92,11 @@ def receipt(work, program, version):
 
 
 def verify_receipts(work, info):
-    if receipt(work, info["programs"]["qq"], info["tools"]["qq"]) != info["receipt"]:
+    program = info["programs"]["qq"]
+    compiler = Path(program["argv"][0])
+    if info.get("qq_sha256") != digest(compiler):
+        raise ValueError("qq compiler changed since prepare")
+    if receipt(work, program, info["tools"]["qq"]) != info["receipt"]:
         raise ValueError("Build receipt changed since prepare")
 
 

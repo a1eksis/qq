@@ -102,7 +102,16 @@ _ld_arg(g *RGen, rd, sl uint) uint:
  if sl < 8: return A0 + sl
  g.a.load_sz(rd, FP, ((sl - 8) * 8) as int, 8, false); rd
 
-_emit_params_scalar(g *RGen, f FnInfo, hs bool):
+_can_copy_param_descriptors(g *RGen, f FnInfo, nslots uint) bool:
+ if !g.release || g.is_raw || g.a.bt.active || nslots > 8: return false
+ for i..f.par_n:
+  pt = g.sm.fparams[f.par_s + i].ty
+  if is_scalar(g.sm, pt): continue
+  off = g.loc_off[i]
+  if !(g.sm.tys[pt].kind in K_STR,K_BYTES,K_SLICE) || g.sm.ty_size(pt) != 16 || off < 16 || off > 2048: return false
+ true
+
+_emit_params(g *RGen, f FnInfo, hs, copy_descriptors bool):
  dsts uint[16]; srcs uint[16]; nm = 0; sl = 0
  // 1. Store stack-spilled reg args (sl < 8) before shuffling A0..A7
  if hs { if g.sret_reg == 0 { st_sret(g, A0) } else { dsts[nm] = g.sret_reg; srcs[nm] = A0; nm++ }; sl++ }
@@ -112,9 +121,15 @@ _emit_params_scalar(g *RGen, f FnInfo, hs bool):
  for i..f.par_n:
   pt = g.sm.fparams[f.par_s + i].ty
   if sl < 8:
-   pr = g.loc_reg[i]
-   if pr == 0: st_fp_sc(g, A0 + sl, g.loc_off[i], pt)
-   else { dsts[nm] = pr; srcs[nm] = A0 + sl; nm++ }
+   if copy_descriptors && !is_scalar(g.sm, pt):
+    // Copy both words before any incoming argument register is reassigned.
+    off = g.loc_off[i]
+    g.a.ld(T5, A0 + sl, 0); st_w_fp(g, T5, off)
+    g.a.ld(T5, A0 + sl, 8); st_w_fp(g, T5, off - 8)
+   else:
+    pr = g.loc_reg[i]
+    if pr == 0: st_fp_sc(g, A0 + sl, g.loc_off[i], pt)
+    else { dsts[nm] = pr; srcs[nm] = A0 + sl; nm++ }
   sl++
  // 2. Cycle-free parallel moves into pinned regs
  if nm > 0: rv_reg.emit_par_moves(&g.a, dsts[..], srcs[..], nm)
@@ -129,7 +144,8 @@ _emit_fn_once(g *RGen, fid uint, f FnInfo, hs, any_agg, frameless bool, tco_k ui
  fp_p = if frameless: NO else: begin_frame(g, true)
  if !frameless && g.n_saved > 0: emit_save_sregs(g)
  nslots = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n
- if any_agg:
+ copy_descriptors = any_agg && _can_copy_param_descriptors(g, f, nslots)
+ if any_agg && !copy_descriptors:
   raw = vec.with_cap<uint>(nslots); m_raw = g.tcur
   for k..nslots { ro = alloc_tmp(g, 8, 8); raw.push(ro); r = _ld_arg(g, T0, k); st_w_fp(g, r, ro) }
   sl = 0
@@ -140,7 +156,7 @@ _emit_fn_once(g *RGen, fid uint, f FnInfo, hs, any_agg, frameless bool, tco_k ui
    if is_scalar(g.sm, pt): st_loc_from(g, T0, i, pt)
    else { fp_addr(g, T1, g.loc_off[i]); emit_copy(g, T1, T0, g.sm.ty_size(pt)) }
   reset_tmp(g, m_raw)
- else: _emit_params_scalar(g, f, hs)
+ else: _emit_params(g, f, hs, copy_descriptors)
  if tco_k == 2: g.a.li(g.tco_acc_reg, 0)
  g.tco_pos = if tco_k != 0: g.a.pos() else: NO
  rv64_stmt.emit_fn_body(g, fid)

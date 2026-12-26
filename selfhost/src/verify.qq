@@ -19,7 +19,7 @@ struct VerOpts:
 struct VerRes:
  proved, disproved, unknown, assumed uint
  root_unknown, std_unknown, dependency_unknown uint
- text str
+ text,smt_failed_path str
 
 struct JoinAcc:
  env *Env
@@ -339,17 +339,20 @@ run_verify(sm *Sema, opts VerOpts, roots ?const *Vec<bool> = none,
    if !drop_plan.is_helper(sm, fid) && !(opts.no_tests && f.is_test): cert_hash_fn(&h, ctx, f, name)
  use live = vec.new<bool>()
  ip_exec(&v, &live, opts.no_tests)
- if opts.counts_only: return VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed root_unknown=v.root_unknown std_unknown=v.std_unknown dependency_unknown=v.dependency_unknown}
+ res=VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed root_unknown=v.root_unknown std_unknown=v.std_unknown dependency_unknown=v.dependency_unknown}
+ if opts.counts_only: return res
  if v.smt_q.len > 0:
   tpc = vec.new<uint>(); tpn = vec.new<bool>(); tpv = vec.new<bool>()
   for i..v.smt_q.len:
    tpc.clear(); tpn.clear(); tpv.clear()
    ps = v.smt_ps[i]; pl = v.smt_pn[i]
    for j..pl { tpc.push(v.spc[ps + j]); tpn.push(v.spn[ps + j]); tpv.push(v.spv[ps + j]) }
-   smt_emit(ctx, sm, v.smt_q[i], &tpc, &tpn, &tpv)
+   path=smt_emit(ctx,sm,v.smt_q[i],&tpc,&tpn,&tpv)
+   if path.len>0 { res.smt_failed_path=path; return res }
  cert = cert_finish(&h, &v.obs, &ctx.sp)
  st = RepStats{=proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed elidable=v.elidable cert brief=opts.brief json=opts.json}
- VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed root_unknown=v.root_unknown std_unknown=v.std_unknown dependency_unknown=v.dependency_unknown text=verify_report.format(&v.obs, st, ctx, report_files)}
+ res.text=verify_report.format(&v.obs,st,ctx,report_files)
+ res
 
 /// Counts static bounds obligations proved/elidable vs retained across live functions.
 bounds_stats(ctx *Ctx, sm *Sema, fn_live *Vec<bool>, assume_req bool, roots ?const *Vec<uint> = none) (uint, uint) uses alloc:

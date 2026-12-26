@@ -93,6 +93,50 @@ def check(qq, sdk, scratch):
         assert omitted == ({} if opts else {'assumed': 3}), omitted
 
 
+    export = make('verify-export', 'main() uint ens ret == 1: 1\n')
+
+    def output_error(*args, code, path='', as_json=True):
+        result = subprocess.run(
+            [qq, 'verify', *args], cwd=export, env=settings,
+            capture_output=True, text=True, timeout=25,
+        )
+        assert result.returncode == code, result
+        if as_json:
+            data = json.loads(result.stdout)
+            assert not result.stderr and data['ok'] is False, result
+            errors = data['errors']
+            assert len(errors) == 1 and errors[0]['code'] == 'E001', data
+            message = errors[0]['msg']
+        else:
+            assert not result.stdout and result.stderr, result
+            message = result.stderr
+        expected = 'missing value for --smt-dir' if code == 2 else 'could not write SMT goal'
+        assert expected in message and path in message, result
+
+    for opts in [('--smt-dir', '--json'), ('--json', '--smt-dir', ''), ('--json', '--smt-dir')]:
+        output_error(*opts, code=2)
+    assert not (export / '--json').exists()
+    value = run(export, '--json', code=0)
+    valid = export / 'valid goals'
+    valid.mkdir()
+    assert run(export, '--json', '--smt-dir', valid.name, code=0) == value
+    goals = list(valid.glob('*.smt2'))
+    assert len(goals) == 1 and goals[0].stat().st_size > 0, goals
+
+    blocked = export / 'blocked'
+    blocked.write_text('keep this file', encoding='utf-8')
+    output_error('--json', '--smt-dir', blocked.name, code=1, path=blocked.name)
+    assert blocked.read_text(encoding='utf-8') == 'keep this file'
+    missing = 'absent/child'
+    output_error('--smt-dir', missing, code=1, path=missing, as_json=False)
+    assert not (export / 'absent').exists()
+    occupied = export / 'occupied'
+    occupied.mkdir()
+    (occupied / goals[0].name).mkdir()
+    output_error('--json', '--smt-dir', occupied.name, code=1, path=goals[0].name)
+    assert (occupied / goals[0].name).is_dir()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('qq', 'std'):

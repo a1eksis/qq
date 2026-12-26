@@ -650,9 +650,36 @@ main() uses alloc state:
     Case("d3_func_go", "cap", "check", "err:E010",
          "func add(a, b uint) uint: a + b\n",
          must_contain=("omit 'func'",), selfhost_strict=True),
-    Case("d3_lambda_colon", "cap", "check", "err:E010",
+    Case("d3_lambda_colon", "cap", "check", "pass",
          "import std/vec\nf(v *vec.Vec<uint>):\n v.sort_by(|a, b|:\n  if *a < *b: -1 else: 1)\n",
-         must_contain=("closures use '{ ... }'",), selfhost_strict=True),
+         selfhost_strict=True),
+    Case("indented_closure_handlers", "cap", "run", "pass",
+         """pick(n uint) uint!low|high:
+ if n<3: fail low
+ if n>7: fail high
+ n
+main():
+ n=1
+ next=move ||:
+  n+=1
+  n
+ limit=move |x uint|:
+  pick(x) catch:
+   low:
+    delta=3-x
+    x+delta
+   high: 7
+ count=0
+ step=|x uint|:
+  count+=1
+  limit(x)+count
+ assert(step(next())==4 && step(next())==5 && step(10)==10)
+ assert(next()==4 && n==1 && count==3)
+ x=pick(10) catch _:
+  count+=1
+  count
+ assert(x==4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("d3_empty_wild_arm", "cap", "check", "err:E016",
          "f(x uint):\n match x:\n  1: _ = x\n  _:\n",
          must_contain=("write '_: {}'",), selfhost_strict=True),

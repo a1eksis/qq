@@ -469,27 +469,10 @@ impl Parser<'_> {
             self.expect(&TokKind::Pipe, "`|`");
         }
         if move_captures && !matches!(self.cur().kind, TokKind::LBrace | TokKind::Colon) {
-            self.diags.error("E010", start, "owned closures require a braced body, as in 'move |x uint| { x+1 }'");
+            self.diags.error("E010", start, "use 'move |x uint| { x+1 }' or indent the body after 'move |x uint|:'");
         }
-        let body = if self.at(&TokKind::LBrace) {
-            self.with_brace(Self::parse_block)
-        } else if self.at(&TokKind::Colon) {
-            let csp = self.bump().span;
-            self.diags.error("E010", csp, "closures use '{ ... }' for multi-statement bodies, not ':'");
-            if self.at(&TokKind::Newline) && self.peek(1).kind == TokKind::Indent {
-                self.bump(); self.bump();
-                let mut stmts = Vec::new();
-                while !matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) {
-                    self.skip_nl_and_docs();
-                    if matches!(self.cur().kind, TokKind::Dedent | TokKind::Eof) { break; }
-                    let bef = self.pos; stmts.push(self.parse_stmt()); self.eat(&TokKind::Semi);
-                    if self.pos == bef { self.recover_line(); }
-                }
-                self.eat(&TokKind::Dedent); stmts
-            } else {
-                let e = self.parse_expr();
-                vec![self.arena.stmt(Stmt::Expr(e), self.arena.get_expr(e).1)]
-            }
+        let body = if matches!(self.cur().kind, TokKind::LBrace | TokKind::Colon) {
+            self.parse_block()
         } else {
             let e = self.parse_expr();
             vec![self.arena.stmt(Stmt::Expr(e), self.arena.get_expr(e).1)]

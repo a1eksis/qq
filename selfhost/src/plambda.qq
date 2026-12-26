@@ -3,7 +3,7 @@ import ast.*; import prs.*; import tok.*
 
 // Scan delimiters without parsing types. An array index can contain another move | a[i].
 pkg move_header(p *Parser) bool:
- if p.peek_kind(1)==TK_OROR: return !p.in_list_item && p.peek_kind(2)==TK_LBRACE
+ if p.peek_kind(1)==TK_OROR: return p.peek_kind(2)==TK_COLON || !p.in_list_item && p.peek_kind(2)==TK_LBRACE
  if p.peek_kind(1)!=TK_PIPE || p.peek_kind(2)!=TK_IDENT: return false
  i=3; depth=0
  while true:
@@ -13,7 +13,7 @@ pkg move_header(p *Parser) bool:
   elif depth>0:
    if k in TK_RPAREN,TK_RBRACK: depth--
   // In a call, move | x y | z can be two arguments.
-  elif k==TK_PIPE: return p.peek_kind(i+1)==TK_LBRACE || (!p.in_arg && !p.in_list_item && (p.peek_kind(3) in TK_IDENT,TK_COLON))
+  elif k==TK_PIPE: return (p.peek_kind(i+1) in TK_LBRACE,TK_COLON) || (!p.in_arg && !p.in_list_item && (p.peek_kind(3) in TK_IDENT,TK_COLON))
   elif !(k in TK_IDENT,TK_STAR,TK_COLON,TK_COMMA,TK_DOT,TK_LT,TK_GT,TK_SHR,TK_FN,TK_ARROW,TK_USES,TK_CONST,TK_QUESTION,TK_TYPE): return false
   i++
  false
@@ -53,21 +53,9 @@ pkg parse(p *Parser, ln, col uint, moved bool = false) uint:
   _=p.expect(TK_PIPE, "`|`")
  n = p.ctx.lam_params.len - lm
  if moved && !p.depth_hit && !p.at(TK_LBRACE) && !p.at(TK_COLON):
-  err_code(p.ctx,"E010",p.file,ln,col,"owned closures require a braced body, as in 'move |x uint| { x+1 }'")
+  err_code(p.ctx,"E010",p.file,ln,col,"use 'move |x uint| { x+1 }' or indent the body after 'move |x uint|:'")
  bd = Span{}
- if p.at(TK_LBRACE) { pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block(p); p.in_brace = pb }
- elif p.at(TK_COLON):
-  ct = p.bump()
-  err_code(p.ctx, "E010", p.file, ct.line, ct.col, "closures use '{ ... }' for multi-statement bodies, not ':'")
-  if p.at(TK_NL) && p.peek_kind(1) == TK_INDENT:
-   p.bump(); p.bump(); im = p.sc.ids.len
-   while !p.at(TK_DEDENT) && !p.at(TK_EOF):
-    p.skip_nl_doc()
-    if p.at(TK_DEDENT) || p.at(TK_EOF): break
-    bef = p.pos; s1 = pstmt.parse_stmt(p); p.sc.ids.push(s1); _=p.eat(TK_SEMI)
-    if p.pos == bef: p.recover_line()
-   _=p.eat(TK_DEDENT); bd = p.commit_ids(im)
-  else { e = pexpr.parse_expr(p); ee = p.ctx.exprs[e]; st = mk_s(SK_EXPR, p.file, ee.line, ee.col); st.a = e; bd = p.one_id(add_s(p.ctx, st)) }
+ if p.at(TK_LBRACE) || p.at(TK_COLON): bd = pstmt.parse_block(p)
  else { e = pexpr.parse_expr(p); ee = p.ctx.exprs[e]; st = mk_s(SK_EXPR, p.file, ee.line, ee.col); st.a = e; bd = p.one_id(add_s(p.ctx, st)) }
  ex = mk_e(EK_LAMBDA, p.file, ln, col)
  ex.a = lm; ex.b = n; ex.c = bd.s; ex.d = bd.n; ex.flag = moved

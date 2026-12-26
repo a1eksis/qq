@@ -13,6 +13,7 @@ tick() uint uses state:
  count+=1
  8
 take(a uint,b uint=0) uint: a+b
+skip<T>(f T,b uint=0) uint: b
 main() uint uses state:
 """
 AMBIGUOUS = """ _=take(load() !bad:
@@ -108,6 +109,8 @@ def check(driver, folder):
         HEADER + AMBIGUOUS.replace("!bad:", "!bad: if false { 2 } else:"),
         HEADER + AMBIGUOUS.replace("!bad:", "catch bad: if false: 2 else:"),
         HEADER + AMBIGUOUS.replace("load() !bad:", "trust:"),
+        HEADER + AMBIGUOUS.replace("take(load() !bad:", "skip(||:"),
+        HEADER + AMBIGUOUS.replace("take(load() !bad:", "skip(move ||:"),
         HEADER + AMBIGUOUS.replace("load() !bad:\n  tick()", "match true:\n  _ => tick()"),
         NEGATIVE,
         ESCAPED,

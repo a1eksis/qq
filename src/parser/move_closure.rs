@@ -5,7 +5,7 @@ impl Parser<'_> {
     // Scan delimiters without parsing types. An array index can contain another move | a[i].
     pub(super) fn move_header(&self) -> bool {
         use TokKind::*;
-        if self.peek(1).kind == OrOr { return !self.in_list_item && self.peek(2).kind == LBrace; }
+        if self.peek(1).kind == OrOr { return self.peek(2).kind == Colon || !self.in_list_item && self.peek(2).kind == LBrace; }
         if self.peek(1).kind != Pipe || !matches!(self.peek(2).kind, Ident(_)) { return false; }
         let (mut i, mut depth) = (3, 0usize);
         loop {
@@ -15,7 +15,7 @@ impl Parser<'_> {
                 RParen | RBrack if depth > 0 => depth -= 1,
                 _ if depth > 0 => {}
                 // In a call, move | x y | z can be two arguments.
-                Pipe => return self.peek(i + 1).kind == LBrace || (!self.in_call_arg && !self.in_list_item
+                Pipe => return matches!(self.peek(i + 1).kind, LBrace | Colon) || (!self.in_call_arg && !self.in_list_item
                     && matches!(self.peek(3).kind, Ident(_) | Colon)),
                 Ident(_) | Star | Colon | Comma | Dot | Lt | Gt | Shr | Fn | Arrow | Uses | Const | Question | Type => {}
                 _ => return false,

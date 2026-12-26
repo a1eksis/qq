@@ -157,26 +157,12 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_catch_arms(&mut self) -> Vec<CatchArm> {
-        if self.eat(&TokKind::LBrace) {
-            self.brace_depth += 1;
-            let (mut arms, pi) = (Vec::new(), self.in_inline_if());
-            let outer = std::mem::take(&mut self.no_inline_catch);
-            self.set_in_inline_if(false);
-            while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
-                self.skip_nl_and_docs();
-                if matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) { break; }
-                let before = self.pos;
-                let Some(mut arm) = self.catch_arm() else { break };
-                arm.body = self.with_brace(Self::parse_catch_block);
-                arms.push(arm);
-                self.eat(&TokKind::Semi); self.eat(&TokKind::Comma);
-                if self.pos == before { self.bump(); }
-            }
-            self.set_in_inline_if(pi);
-            self.no_inline_catch = outer;
-            self.brace_depth -= 1;
-            self.expect(&TokKind::RBrace, "`}`");
-            return arms;
+        if self.at(&TokKind::LBrace) || self.at(&TokKind::Colon) && self.peek(1).kind == TokKind::Newline {
+            return self.parse_framed(super::MATCH_OPTS, |p| {
+                let mut arm = p.catch_arm()?;
+                arm.body = p.parse_catch_block();
+                Some(arm)
+            });
         }
         // In `xs[f() catch lo | mask:end]`, the pipe belongs to the fallback expression.
         let mut colon = None;
@@ -187,11 +173,12 @@ impl Parser<'_> {
                 return vec![arm];
             }
             colon = Some(self.pos);
-            self.bump();
             arm
         } else { CatchArm { tags: Vec::new(), bind: None, is_payload: false, body: Vec::new() } };
         let pv = self.val_end(); self.set_val_end(0);
         arm.body = self.with_flags(false, false, |p| {
+            if p.at(&TokKind::Colon) && p.peek(1).kind == TokKind::Newline { return p.parse_block(); }
+            if colon.is_some() { p.bump(); }
             if p.at(&TokKind::LBrace) { p.with_brace(Self::parse_block) } else { vec![p.parse_stmt()] }
         });
         self.set_val_end(pv);

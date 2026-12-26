@@ -67,27 +67,25 @@ _ambiguous_body(p *Parser):
 
 _parse_catch_arms(p *Parser) Span:
  am = p.sc.carms.len
- if p.eat(TK_LBRACE):
-  p.brace_depth++
-  pi = p.in_inline_if; outer = p.no_icatch; p.in_inline_if = false; p.no_icatch = false
-  while !p.at(TK_RBRACE) && !p.at(TK_EOF):
-   p.skip_nl_doc()
-   if p.at(TK_RBRACE) || p.at(TK_EOF): break
-   bef=p.pos; arm=phead.catch_arm(p) else break
-   pb = p.in_brace; p.in_brace = true; bd = _parse_arm_block(p); p.in_brace = pb
-   arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
-   _=p.eat(TK_SEMI); _=p.eat(TK_COMMA)
-   if p.pos == bef: p.bump()
-  p.in_inline_if = pi; p.no_icatch = outer
-  p.brace_depth--
-  _=p.expect(TK_RBRACE, "`}`")
+ if p.at(TK_LBRACE) || p.at(TK_COLON) && p.peek_kind(1)==TK_NL:
+  pb = p.in_brace; fr = p.open_frame(2, "expected indented catch arms")
+  if fr.kind == 1: p.in_brace = true
+  while p.frame_next(&fr):
+   if arm=phead.catch_arm(p):
+    bd = _parse_arm_block(p)
+    arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
+   p.frame_step(&fr)
+  p.close_frame(fr); p.in_brace = pb
  else:
   arm=CatchArm{}; colon=NO
-  if p.at_id()&&phead.at_catch_tags(p,0,false) { arm=phead.catch_arm(p) ??CatchArm{}; colon=p.pos; _=p.eat(TK_COLON) }
+  if p.at_id()&&phead.at_catch_tags(p,0,false) { arm=phead.catch_arm(p) ??CatchArm{}; colon=p.pos }
   pc = p.in_arg; pa = p.stop_as; pb = p.in_brace; pv = p.val_end; p.in_arg = false; p.stop_as = false; p.val_end = 0
   bd = if colon==p.fmt_at: fstr.parse_tail(p)
-  elif p.at(TK_LBRACE) { p.in_brace = true; pstmt.parse_block(p) }
-  else { one = pstmt.parse_stmt(p); p.one_id(one) }
+  elif p.at(TK_COLON) && p.peek_kind(1)==TK_NL: pstmt.parse_block(p)
+  else:
+   if colon!=NO: _=p.eat(TK_COLON)
+   if p.at(TK_LBRACE) { p.in_brace = true; pstmt.parse_block(p) }
+   else { one = pstmt.parse_stmt(p); p.one_id(one) }
   arm.b_s=bd.s; arm.b_n=bd.n; p.sc.carms.push(arm)
   p.in_arg = pc; p.stop_as = pa; p.in_brace = pb; p.val_end = pv
   if colon!=NO&&colon!=p.fmt_at: note_list_body(p,colon)

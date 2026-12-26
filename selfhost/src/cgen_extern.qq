@@ -63,8 +63,26 @@ _record(g *CGen, ty uint) bool:
  t = g.sm.tys[ty]
  t.kind == K_STRUCT && g.abi[t.a].len != 0
 
+// Reuse a C record tag through any pointer depth. Other pointees keep their ordinary type.
+_record_pointer(g *CGen, id uint) bool:
+ if g.abi.len == 0 || id >= g.sm.tys.len || g.sm.tys[id].kind != K_PTR: return false
+ inner = g.sm.tys[id].a
+ while g.sm.tys[inner].kind == K_PTR: inner = g.sm.tys[inner].a
+ _record(g,inner)
+
+_pointer_ty(g *CGen, id uint) str uses alloc mem:
+ t = g.sm.tys[id]
+ inn = g.sm.tys[t.a]
+ sp = &g.sm.ctx.sp
+ if inn.kind == K_PTR:
+  return pool.join2(sp,_pointer_ty(g,t.a),if t.flag: " const*" else: "*")
+ name = g.abi[inn.a]
+ if t.flag: pool.join3(sp,"const ",name,"*") else: pool.join2(sp,name,"*")
+
 pkg ty(g *CGen, id uint) str uses alloc mem:
- if _record(g,id): g.abi[g.sm.tys[id].a] else: cty(g,id)
+ if _record(g,id): return g.abi[g.sm.tys[id].a]
+ if _record_pointer(g,id): return _pointer_ty(g,id)
+ cty(g,id)
 
 // C headers can define object-like macros with the same spelling as a
 // member. Only these declarations need the original identifier tokens.
@@ -119,9 +137,13 @@ pkg define(g *CGen, sid uint) uses alloc mem:
  _copy(g,sid,true); _copy(g,sid,false)
 
 pkg convert(g *CGen, tid uint, into_c bool) bool uses alloc mem:
- if !_record(g,tid): return false
- w(g, if into_c: "qqf_out_" else: "qqf_in_")
- wu(g,g.sm.tys[tid].a); wb(g,'('); true
+ if _record(g,tid):
+  w(g, if into_c: "qqf_out_" else: "qqf_in_")
+  wu(g,g.sm.tys[tid].a); wb(g,'(')
+  return true
+ if !_record_pointer(g,tid): return false
+ wb(g,'('); w(g,if into_c: ty(g,tid) else: cty(g,tid)); w(g,")(")
+ true
 
 pkg argument(g *CGen, tid, index uint) uses alloc mem:
  copy = convert(g,tid,true)
@@ -131,8 +153,10 @@ pkg argument(g *CGen, tid, index uint) uses alloc mem:
 pkg addr(g *CGen, fid uint) str:
  if g.abi.len != 0:
   f = g.sm.fns[fid]
-  if _record(g,f.ret): return "qqf_cb_"
-  for i..f.par_n { if _record(g,g.sm.fparams[f.par_s+i].ty): return "qqf_cb_" }
+  if _record(g,f.ret) || _record_pointer(g,f.ret): return "qqf_cb_"
+  for i..f.par_n:
+   id = g.sm.fparams[f.par_s+i].ty
+   if _record(g,id) || _record_pointer(g,id): return "qqf_cb_"
  "qqf_"
 
 // A callback has one address across all split objects, including when the

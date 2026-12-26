@@ -20,7 +20,7 @@ mod trap;
 pub use trap::Bound;
 pub(crate) use trap::Symbols;
 
-pub use extern_abi::{Callbacks, ExternRecord, ExternSig};
+pub use extern_abi::{Callbacks, ExternRecord, ExternRecordPtr, ExternSig};
 pub use fmt::sanitize_name;
 pub use lower::{lower, lower_opts, try_lower_opts};
 pub(crate) use lower::try_lower_traced;
@@ -28,8 +28,8 @@ pub use opt::{eval_bin, eval_un, optimize};
 pub(crate) use opt::optimize_live;
 
 use crate::check::FnSig;
-use crate::types::{ExternId, FnId, TypeArena};
-use std::collections::BTreeMap;
+use crate::types::{ExternId, FnId, TyId, TypeArena};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Local(pub u32);
@@ -347,7 +347,7 @@ pub enum ExternTy {
     Int { bits: u8, signed: bool },
     F32,
     F64,
-    Ptr { is_const: bool },
+    Ptr { is_const: bool, source: Option<TyId> },
     Record(usize),
     Callback(usize),
 }
@@ -367,6 +367,7 @@ pub struct MirProgram {
     pub fns: Vec<MirFn>,
     pub externs: Vec<ExternFn>,
     pub extern_records: Vec<ExternRecord>,
+    pub extern_record_ptrs: HashMap<TyId, ExternRecordPtr>,
     pub callbacks: Callbacks,
     /// Read-only constant bytes (strings). Always non-empty (at least 1 byte).
     pub rodata: Vec<u8>,

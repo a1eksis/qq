@@ -1,6 +1,6 @@
 //! Let the C compiler classify aggregate arguments and results for the host ABI.
 use super::{Used, analyze::LK};
-use crate::mir::{ExternSig, ExternTy, MirProgram};
+use crate::mir::{ExternRecordPtr, ExternSig, ExternTy, MirProgram};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
@@ -13,7 +13,7 @@ pub(super) fn extern_repr(ty: ExternTy) -> (&'static str, LK) {
         F64 => ("double", LK::F64),
         Record(_) => ("void*", LK::Ptr),
         Callback(_) => ("uint64_t", LK::Int),
-        Ptr { is_const } => (if is_const { "const void*" } else { "void*" }, LK::Ptr),
+        Ptr { is_const, .. } => (if is_const { "const void*" } else { "void*" }, LK::Ptr),
         Int { bits, signed } => (match (bits, signed) {
             (8, true) => "int8_t", (8, false) => "uint8_t",
             (16, true) => "int16_t", (16, false) => "uint16_t",
@@ -23,11 +23,21 @@ pub(super) fn extern_repr(ty: ExternTy) -> (&'static str, LK) {
     }
 }
 
-fn c_type(s: &mut String, ty: ExternTy) {
+fn record_ptr(prog: &MirProgram, ty: ExternTy) -> Option<&ExternRecordPtr> {
+    let ExternTy::Ptr { source: Some(id), .. } = ty else { return None };
+    prog.extern_record_ptrs.get(&id)
+}
+
+fn c_type(s: &mut String, prog: &MirProgram, ty: ExternTy) {
     if let ExternTy::Record(n) = ty {
         let _ = write!(s, "qq_rec{n}");
     } else if let ExternTy::Callback(n) = ty {
         let _ = write!(s, "qq_cb{n}");
+    } else if let Some(ptr) = record_ptr(prog, ty) {
+        let mut qualifiers = ptr.qualifiers.iter().rev();
+        if qualifiers.next() == Some(&true) { s.push_str("const "); }
+        let _ = write!(s, "qq_rec{}*", ptr.record);
+        for &is_const in qualifiers { s.push_str(if is_const { " const*" } else { "*" }); }
     } else {
         s.push_str(extern_repr(ty).0);
     }
@@ -74,30 +84,35 @@ fn write_tag(s: &mut String, i: usize, name: Option<&str>) {
 
 fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
     let mut live = vec![false; prog.extern_records.len()];
+    let mut forward = live.clone();
+    let mut mark = |ty, live: &mut [bool]| {
+        if let ExternTy::Record(n) = ty { live[n] = true; }
+        else if let Some(ptr) = record_ptr(prog, ty) { forward[ptr.record] = true; }
+    };
     for &i in &used.externs {
         let ex = &prog.externs[i as usize];
         for ty in ex.params.iter().chain([&ex.ret]) {
-            if let ExternTy::Record(n) = ty { live[*n] = true; }
+            mark(*ty, &mut live);
         }
     }
     for (_, sig) in active(prog, used) {
         for ty in sig.params.iter().chain([&sig.ret]) {
-            if let ExternTy::Record(n) = ty { live[*n] = true; }
+            mark(*ty, &mut live);
         }
     }
     for (i, record) in prog.extern_records.iter().enumerate().rev() {
         if live[i] {
             for (_, ty, _) in &record.fields {
-                if let ExternTy::Record(n) = ty { live[*n] = true; }
+                mark(*ty, &mut live);
             }
         }
     }
     let tags = record_tags(prog);
     let mut names = BTreeSet::new();
     for (i, record) in prog.extern_records.iter().enumerate() {
-        if live[i] && let Some(tag) = tags[i] {
+        if (live[i] || forward[i]) && let Some(tag) = tags[i] {
             names.insert(tag);
-            names.extend(record.fields.iter().map(|(name, _, _)| name.as_str()));
+            if live[i] { names.extend(record.fields.iter().map(|(name, _, _)| name.as_str())); }
         }
     }
     // Shield declarations from header macros. C forbids even #undef defined.
@@ -106,16 +121,16 @@ fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
         let _ = writeln!(s, "#pragma push_macro(\"{name}\")\n#undef {name}");
     }
     for (i, &needed) in live.iter().enumerate() {
-        if !needed { continue; }
+        if !needed && !forward[i] { continue; }
         s.push_str("typedef struct ");
         write_tag(s, i, tags[i]);
         let _ = writeln!(s, " qq_rec{i};");
     }
     for (i, sig) in active(prog, used) {
         s.push_str("typedef ");
-        c_type(s, sig.ret);
+        c_type(s, prog, sig.ret);
         let _ = write!(s, " (*qq_cb{i})(");
-        prototype(s, &sig.params, false);
+        prototype(s, prog, &sig.params, false);
         s.push_str(");\n");
     }
     for (i, record) in prog.extern_records.iter().enumerate() {
@@ -125,7 +140,7 @@ fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
         write_tag(s, i, tags[i]);
         s.push('{');
         for (k, (name, ty, dims)) in record.fields.iter().enumerate() {
-            c_type(s, *ty);
+            c_type(s, prog, *ty);
             if tags[i].is_some() { let _ = write!(s, " {name}"); }
             else { let _ = write!(s, " f{k}"); }
             for n in dims { let _ = write!(s, "[{n}]"); }
@@ -139,18 +154,18 @@ fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
     }
 }
 
-fn prototype(s: &mut String, params: &[ExternTy], names: bool) {
+fn prototype(s: &mut String, prog: &MirProgram, params: &[ExternTy], names: bool) {
     if params.is_empty() { s.push_str("void"); }
     for (i, &ty) in params.iter().enumerate() {
         if i != 0 { s.push(','); }
-        c_type(s, ty);
+        c_type(s, prog, ty);
         if names { let _ = write!(s, " a{i}"); }
     }
 }
 
 // MIR uses addresses for record values. Copy through memcpy because an address
 // can refer to a packed field. The C compiler classifies arguments and results.
-fn bridge(s: &mut String, id: u32, params: &[ExternTy], ret: ExternTy, indirect: bool) {
+fn bridge(s: &mut String, prog: &MirProgram, id: u32, params: &[ExternTy], ret: ExternTy, indirect: bool) {
     use ExternTy::*;
     let sret = matches!(ret, Record(_));
     let result = if sret { "void" } else { extern_repr(ret).0 };
@@ -176,13 +191,17 @@ fn bridge(s: &mut String, id: u32, params: &[ExternTy], ret: ExternTy, indirect:
         Record(n) => { let _ = write!(s, "qq_rec{n} r="); }
         Callback(_) => s.push_str("return (uint64_t)(uintptr_t)"),
         Void => {}
+        _ if record_ptr(prog, ret).is_some() => { let _ = write!(s, "return ({result})"); }
         _ => s.push_str("return "),
     }
     if indirect { let _ = write!(s, "((qq_cb{id})(uintptr_t)fp)("); }
     else { let _ = write!(s, "qq_ext{id}("); }
-    for (i, ty) in params.iter().enumerate() {
+    for (i, &ty) in params.iter().enumerate() {
         if i != 0 { s.push(','); }
         if let Callback(n) = ty { let _ = write!(s, "(qq_cb{n})(uintptr_t)"); }
+        else if record_ptr(prog, ty).is_some() {
+            s.push('('); c_type(s, prog, ty); s.push(')');
+        }
         let prefix = if matches!(ty, Record(_)) { 'v' } else { 'a' };
         let _ = write!(s, "{prefix}{i}");
     }
@@ -193,12 +212,12 @@ fn bridge(s: &mut String, id: u32, params: &[ExternTy], ret: ExternTy, indirect:
 
 // Address-taken qq functions use word parameters. Give C one stable, typed
 // entry point per function, including when the translation unit is split.
-fn thunk(s: &mut String, id: u32, sig: &ExternSig, decl: bool) {
+fn thunk(s: &mut String, prog: &MirProgram, id: u32, sig: &ExternSig, decl: bool) {
     use ExternTy::*;
     s.push_str("static ");
-    c_type(s, sig.ret);
+    c_type(s, prog, sig.ret);
     let _ = write!(s, " qq_cbfn{id}(");
-    prototype(s, &sig.params, true);
+    prototype(s, prog, &sig.params, true);
     if decl { s.push_str(");\n"); return; }
     s.push_str(") {\n");
     match sig.ret {
@@ -207,7 +226,7 @@ fn thunk(s: &mut String, id: u32, sig: &ExternSig, decl: bool) {
         F32 => s.push_str("return qq_as_f32("),
         F64 => s.push_str("return qq_as_f64("),
         ty => {
-            s.push_str("return ("); c_type(s, ty); s.push(')');
+            s.push_str("return ("); c_type(s, prog, ty); s.push(')');
             if matches!(ty, Ptr { .. } | Callback(_)) { s.push_str("(uintptr_t)"); }
         }
     }
@@ -237,7 +256,7 @@ pub(super) fn emit_thunks(s: &mut String, prog: &MirProgram, live: &[bool], call
     for decl in [true, false] {
         for &fid in &prog.addr_taken_fns {
             if live[fid.0 as usize] && let Some(&idx) = prog.callbacks.by_fn.get(&fid) && callbacks[idx] {
-                thunk(s, fid.0, &prog.callbacks.sigs[idx], decl);
+                thunk(s, prog, fid.0, &prog.callbacks.sigs[idx], decl);
             }
         }
     }
@@ -249,22 +268,24 @@ pub(super) fn emit(s: &mut String, prog: &MirProgram, used: &Used) {
     s.push_str("#ifdef __APPLE__\n#define QQ_SYM(s) __asm__(\"_\" s)\n#else\n#define QQ_SYM(s) __asm__(s)\n#endif\n");
     emit_types(s, prog, used);
     for (n, sig) in active(prog, used) {
-        bridge(s, n as u32, &sig.params, sig.ret, true);
+        bridge(s, prog, n as u32, &sig.params, sig.ret, true);
     }
     for &i in &used.externs {
         let ex = &prog.externs[i as usize];
-        let adapter = ex.params.iter().chain([&ex.ret]).any(|t| matches!(t, ExternTy::Record(_) | ExternTy::Callback(_)));
+        let adapter = ex.params.iter().chain([&ex.ret]).any(|&ty| {
+            matches!(ty, ExternTy::Record(_) | ExternTy::Callback(_)) || record_ptr(prog, ty).is_some()
+        });
         s.push_str("extern ");
-        c_type(s, ex.ret);
+        c_type(s, prog, ex.ret);
         let name = if adapter { "qq_ext" } else { "qqx_" };
         let _ = write!(s, " {name}{i}(");
-        prototype(s, &ex.params, false);
+        prototype(s, prog, &ex.params, false);
         s.push_str(") QQ_SYM(\"");
         for b in ex.link_name.bytes() {
             if b.is_ascii_alphanumeric() || b == b'_' { s.push(b as char); }
             else { let _ = write!(s, "\\{b:03o}"); }
         }
         s.push_str("\");\n");
-        if adapter { bridge(s, i, &ex.params, ex.ret, false); }
+        if adapter { bridge(s, prog, i, &ex.params, ex.ret, false); }
     }
 }

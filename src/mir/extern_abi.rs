@@ -2,7 +2,7 @@
 use super::{ExternFn, ExternTy};
 use crate::check::{Checked, ExprRes};
 use crate::types::{FnId, Layout, Ty, TyId, TypeArena};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct ExternRecord {
@@ -10,6 +10,13 @@ pub struct ExternRecord {
     pub fields: Vec<(String, ExternTy, Vec<u64>)>,
     pub packed: bool,
     pub layout: Layout,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternRecordPtr {
+    pub record: usize,
+    // Outermost pointer first. Each qualifier applies to its pointee.
+    pub qualifiers: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +82,7 @@ impl Records {
             Ty::Float { bits: 32 } => F32,
             Ty::Float { .. } => F64,
             Ty::Enum(_) if types.is_scalar(id) => Int { bits: 32, signed: false },
-            Ty::Ptr { is_const, .. } => Ptr { is_const },
+            Ty::Ptr { is_const, .. } => Ptr { is_const, source: Some(id) },
             Ty::FnPtr { .. } => Callback(self.callbacks.by_type[&id]),
             _ => Record(*self.ids.get(&id)?),
         })
@@ -111,7 +118,7 @@ impl Records {
                 }
                 Ty::Str | Ty::Bytes | Ty::Slice { .. } => {
                     let is_const = matches!(types.get(id), Ty::Str | Ty::Slice { is_const: true, .. });
-                    fields.push(("ptr".into(), Ptr { is_const }, vec![]));
+                    fields.push(("ptr".into(), Ptr { is_const, source: None }, vec![]));
                     fields.push(("len".into(), Int { bits: 64, signed: false }, vec![]));
                     (None, false)
                 }
@@ -122,6 +129,29 @@ impl Records {
             self.ids.insert(id, n);
         }
         Ok(Record(self.ids[&root]))
+    }
+
+    // The full set of by-value records is known only after lowering all signatures.
+    fn record_pointers(&self, types: &TypeArena, externs: &[ExternFn]) -> HashMap<TyId, ExternRecordPtr> {
+        if self.ids.is_empty() { return HashMap::new(); }
+        let signatures = externs.iter().flat_map(|ex| ex.params.iter().chain([&ex.ret]))
+            .chain(self.callbacks.sigs.iter().flat_map(|sig| sig.params.iter().chain([&sig.ret])));
+        let fields = self.defs.iter().flat_map(|record| record.fields.iter().map(|(_, ty, _)| ty));
+        let mut visited = HashSet::new();
+        let mut qualifiers = Vec::new();
+        signatures.chain(fields).filter_map(|&ty| {
+            let ExternTy::Ptr { source: Some(source), .. } = ty else { return None };
+            if !visited.insert(source) { return None; }
+            let mut id = source;
+            qualifiers.clear();
+            while let Ty::Ptr { is_const, inner } = *types.get(id) {
+                qualifiers.push(is_const);
+                id = inner;
+            }
+            if !matches!(types.get(id), Ty::Struct(_)) { return None; }
+            let record = *self.ids.get(&id)?;
+            Some((source, ExternRecordPtr { record, qualifiers: std::mem::take(&mut qualifiers) }))
+        }).collect()
     }
 }
 
@@ -170,7 +200,14 @@ impl Records {
     }
 }
 
-pub(super) fn lower(c: &Checked) -> Result<(Vec<ExternFn>, Vec<ExternRecord>, Callbacks), String> {
+pub(super) struct Lowered {
+    pub externs: Vec<ExternFn>,
+    pub extern_records: Vec<ExternRecord>,
+    pub extern_record_ptrs: HashMap<TyId, ExternRecordPtr>,
+    pub callbacks: Callbacks,
+}
+
+pub(super) fn lower(c: &Checked) -> Result<Lowered, String> {
     let mut records = Records::default();
     let (ids, roots) = callbacks(c);
     records.collect_callbacks(c, ids)?;
@@ -184,5 +221,10 @@ pub(super) fn lower(c: &Checked) -> Result<(Vec<ExternFn>, Vec<ExternRecord>, Ca
             ret: records.ty(&c.types, ex.ret)?,
         });
     }
-    Ok((externs, records.defs, records.callbacks))
+    Ok(Lowered {
+        extern_record_ptrs: records.record_pointers(&c.types, &externs),
+        externs,
+        extern_records: records.defs,
+        callbacks: records.callbacks,
+    })
 }

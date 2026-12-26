@@ -9,6 +9,7 @@ import random
 import re
 import tempfile
 
+import mir_inline_cases
 from seed_fixture import ROOT, seed_copy
 from torture_output import run_cmd
 
@@ -180,7 +181,7 @@ exit_nested(s str,i,d uint,skip bool) uint:
 
 exit_caller(s str,i,d uint,skip bool) uint:
  (s[0] as uint)+exit_nested(s,i,if i==2: 60/d else: d,skip)
-"""
+""" + mir_inline_cases.SOURCE
 
 
 def run(*cmd, status=0):
@@ -226,7 +227,7 @@ def call_exit(fid, args):
     return 0, lead + DATA[i] + (40 // d if d else 0)
 
 
-def vectors():
+def vectors(with_inline_cfg=True):
     rng = random.Random(719)
     for k in range(64):
         x, y, z = (rng.getrandbits(64) for _ in range(3))
@@ -366,10 +367,13 @@ def vectors():
             for skip in (0, 1):
                 inputs = (*args, skip)
                 yield fid, inputs, call_exit(fid, inputs)[1]
+    if with_inline_cfg:
+        for fid, args, status, result in mir_inline_cases.expected(DATA, MASK, 39):
+            yield fid, args, None if status else result
 
 
 def expected():
-    for fid, args, result in vectors():
+    for fid, args, result in vectors(with_inline_cfg=False):
         status = 0
         if result is None and (fid == 10 or (fid == 8 and args[0] >= 2)):
             status = 3
@@ -391,6 +395,7 @@ def expected():
             # f3 indexes first. The other mixed cases divide before indexing.
             status = 1 if fid in (8, 14) or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
         yield fid, args, status, (result or 0) & MASK
+    yield from mir_inline_cases.expected(DATA, MASK, 39)
 
 
 def harness():
@@ -442,8 +447,8 @@ def main():
             "unsupported(x int) int: x\n",
             "signed_chain(x uint) bool: -7<(x as int)<7\n",
             "identity<T>(x T) T: x\n",
-            "update(x uint) uint:\n y=x\n if x>1: y=9\n y\n"
-            "unsupported_branch(x uint) uint: x+update(x)\n",
+            mir_inline_cases.budget_source(30),
+            mir_inline_cases.budget_selection(31),
             "const OMITTED=3\n",
             "exit_arm(n uint) uint:\n v=match n:\n  0: return 9\n  _: 1\n v+7\n",
         )
@@ -451,13 +456,17 @@ def main():
             src.write_text(SOURCE + extra)
             if run(driver, src, 2, status=1):
                 raise ValueError(f"partial emission after {extra!r}")
+        for near in (mir_inline_cases.budget_source(29), mir_inline_cases.budget_selection(30)):
+            src.write_text(near)
+            if run(driver, src, 2).count("int f") != 2:
+                raise ValueError("inline statement budget rejected the limit")
         src.write_text(SOURCE)
         body, count = harness()
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
             checks = output.count("return 1;"), output.count("return 2;")
-            if checks != (21, 17):
-                raise ValueError(f"expected 21 bounds checks and 17 division checks, got {checks}")
+            if checks != (25, 20):
+                raise ValueError(f"expected 25 bounds checks and 20 division checks, got {checks}")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

@@ -2,6 +2,14 @@
 /// entire function. The caller can always keep the original backend.
 import ast.*; import tys.*; import mir_ir.*; import mir_replay; import mir_owner; import mir_lower_state.*; import std/vec
 
+const INLINE_STMTS = 32
+
+_charge(w *Walk,n uint=1) bool:
+ if !w.returns.active: return true
+ if n>INLINE_STMTS-w.expanded: return false
+ w.expanded+=n
+ true
+
 _type(t uint) byte: if t==T_U64: NUM elif t==T_BOOL: BIT elif t==T_STR: TEXT else: 0
 
 _bin(w *Walk,op,x,y uint) uint uses alloc:
@@ -63,7 +71,7 @@ _match(sm const *Sema,w *Walk,scrut,s,n uint) uint uses alloc:
  exits=ABSENT; ty byte=0
  for i..n:
   arm=sm.ctx.arms[s+i]
-  if arm.p_n==0 || arm.b_n!=1: return ABSENT
+  if arm.p_n==0 || arm.b_n!=1 || !_charge(w): return ABSENT
   last=i+1==n
   wild=arm.p_n==1 && sm.ctx.pats[arm.p_s].kind==PK_WILD
   if last!=wild: return ABSENT
@@ -98,34 +106,20 @@ _match(sm const *Sema,w *Walk,scrut,s,n uint) uint uses alloc:
 _supported(f FnInfo) bool:
  (_type(f.ret) in NUM,BIT) && !f.fallible && f.recv==NO && f.cap_n==0 && f.req_n==0 && f.ens_n==0 && f.par_n<=f.nlocals
 
-// A prefix can update its locals or return directly to the caller.
-_inline_prefix(sm const *Sema,w *Walk,s,end uint) bool uses alloc:
- c=Cycle{}
- for i in s..end:
-  id=sm.ctx.ids[i]; st=sm.ctx.stmts[id]
-  if st.kind==SK_GUARD && st.b==GK_RETURN:
-   if !_guard(sm,w,&c,st.a,st.b,st.c): return false
-  elif st.kind==SK_IF:
-   guard=sm.ctx.ifs[st.a]
-   if guard.has_bind || guard.el_n!=0 || guard.eb_n!=0 || guard.th_n!=1: return false
-   ret=sm.ctx.stmts[sm.ctx.ids[guard.th_s]]
-   if ret.kind!=SK_RETURN || !_guard(sm,w,&c,guard.cond,GK_RETURN,ret.a,true): return false
-  elif !(st.kind in SK_DECL,SK_ASSIGN,SK_INCDEC) || !_assign(sm,w,id,st,sm.sinfo[id]): return false
- true
-
 // Bind arguments in source order to the declared slots. Earlier values
 // and caller bindings travel through branches in later expressions.
 _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
- if w.owner.ty!=0 || w.depth>=8 || w.expanded>=32 || ex.a>=sm.einfo.len: return ABSENT
+ if w.owner.ty!=0 || w.depth>=8 || w.expanded>=INLINE_STMTS || ex.a>=sm.einfo.len: return ABSENT
  callee=sm.einfo[ex.a]
  if callee.rk!=RK_FN || callee.r1>=sm.fns.len || sm.ctx.exprs[ex.a].kind!=EK_IDENT: return ABSENT
  f=sm.fns[callee.r1]
  if !_supported(f) || f.decl==0 || f.is_mono || f.ret!=info.ty: return ABSENT
- if f.par_n!=ex.ival || f.body_n==0 || f.body_n>32-w.expanded: return ABSENT
+ if f.par_n!=ex.ival || f.body_n==0 || f.body_n>INLINE_STMTS-w.expanded: return ABSENT
  end=f.body_s+f.body_n-1
  body=sm.ctx.stmts[sm.ctx.ids[end]]
  if !(body.kind in SK_RETURN,SK_EXPR,SK_IF,SK_MATCH): return ABSENT
- w.expanded+=f.body_n; w.depth++
+ // Charge the tail here. The shared walker charges prefix statements.
+ w.expanded++; w.depth++
  start=w.locals.len
  for _..f.par_n: w.locals.push(ABSENT)
  for i..ex.ival:
@@ -139,7 +133,9 @@ _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
  for _ in f.par_n..f.nlocals: w.locals.push(ABSENT)
  saved=w.base; returns=w.returns
  w.base=start; w.returns=InlineReturn{target=ABSENT active=true}
- value=if _inline_prefix(sm,w,f.body_s,end): _value(sm,w,body) else: ABSENT
+ c=Cycle{stop=ABSENT skip=ABSENT}
+ ready=_stmts(sm,w,&c,f.body_s,f.body_n-1,false) && c.stop==ABSENT && c.skip==ABSENT && w.open()
+ value=if ready: _value(sm,w,body) else: ABSENT
  result=w.call_result(start,value)
  w.base=saved; w.returns=returns; w.depth--
  w.locals.truncate(start)
@@ -148,7 +144,7 @@ _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
 _conditional(sm const *Sema,w *Walk,d IfData) uint uses alloc:
  if d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1: return ABSENT
  a=sm.ctx.stmts[sm.ctx.ids[d.th_s]]; b=sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
- if a.kind==SK_EXPR && b.kind==SK_EXPR: return _choose(sm,w,d.cond,a.a,b.a)
+ if a.kind==SK_EXPR && b.kind==SK_EXPR && _charge(w,2): return _choose(sm,w,d.cond,a.a,b.a)
  ABSENT
 
 _value(sm const *Sema,w *Walk,st Stmt) uint uses alloc:
@@ -253,11 +249,10 @@ _ret(sm const *Sema,w *Walk,id uint) bool uses alloc:
  w.return_value(v)
 
 // Evaluate the exit action only on its selected edge.
-_guard(sm const *Sema,w *Walk,c *Cycle,id,kind,rhs uint,on_true bool=false) bool uses alloc:
+_guard(sm const *Sema,w *Walk,c *Cycle,id,kind,rhs uint) bool uses alloc:
  use saved=vec.from(w.locals[..])
  taken=ABSENT; missed=ABSENT
  if !_condition(sm,w,saved[..],id,&taken,&missed): return false
- if on_true { old=taken; taken=missed; missed=old }
  w.resolve(missed,w.m.blocks.len)
  _=w.enter(saved[..])
  if kind==GK_RETURN:
@@ -360,8 +355,9 @@ _join(w *Walk,saved const []uint,exits uint) bool uses alloc:
 // once even when the body mutates a local mentioned in the upper bound.
 _loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
  counted=st.kind==SK_FOR_RANGE
- iv=si.var_id; top=w.locals.len
- if st.f!=0 || (if counted: iv>=top else: st.flag): return false
+ top=w.locals.len
+ if st.f!=0 || (if counted: si.var_id>=top-w.base else: st.flag): return false
+ iv=if counted: w.base+si.var_id else: 0
  if counted:
   lo,hi=_pair(sm,w,st.a,st.b)
   if lo==ABSENT || hi==ABSENT: return false
@@ -446,7 +442,7 @@ _assign(sm const *Sema,w *Walk,id uint,st Stmt,si StmtInfo) bool uses alloc:
 
 _stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
  for i..n:
-  if !w.open(): return false
+  if !w.open() || !_charge(w): return false
   id=sm.ctx.ids[s+i]; st=sm.ctx.stmts[id]; si=sm.sinfo[id]
   last=tail && i+1==n
   if st.kind==SK_RETURN || (last && (st.kind in SK_EXPR,SK_MATCH)):

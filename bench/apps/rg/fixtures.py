@@ -18,6 +18,8 @@ QUERIES = {
     "regex": ("regex", r"EXPORT_SYMBOL(_GPL)?\([A-Za-z_][A-Za-z0-9_]*\)"),
     "rare": ("fixed", "start_kernel(void)"),
 }
+COVERAGE_QUERY = ("regex", "$")
+REFERENCE_CASES = (*QUERIES, "coverage")
 RULES = {
     ".gitignore": b"# Source filter\n/tools/\n*.dts\n!/arch/arm64/**/*.dts\n",
     "drivers/net/.gitignore": b"/wireless/\n",
@@ -129,7 +131,7 @@ def normalize(output):
 
 def reference(work):
     stats = {mode: dict(files=0, bytes=0, results={}) for mode in ("byte", "repo")}
-    counts = {mode: {k: {} for k in QUERIES} for mode in stats}
+    counts = {mode: {k: {} for k in REFERENCE_CASES} for mode in stats}
     h = hashlib.sha256()
     for rel, data in files(work / "linux", h):
         key = os.fsencode(rel)
@@ -138,6 +140,7 @@ def reference(work):
                 raise ValueError(f"Unexpected contents in {rel}")
             continue
         results = {k: line_count(data, *q) for k, q in QUERIES.items()}
+        results["coverage"] = data.count(b"\n") + (bool(data) and not data.endswith(b"\n"))
         for mode in ("byte", "repo") if included(rel) else ("byte",):
             stats[mode]["files"] += 1
             stats[mode]["bytes"] += len(data)

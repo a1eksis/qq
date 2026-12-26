@@ -35,6 +35,7 @@ def prepare(args):
     print("Projecting Linux 6.12 and computing the independent Python results", flush=True)
     fixtures.extract(work, args.archive)
     info["corpus"] = fixtures.reference(work)
+    info["coverage"] = checks.check_coverage(work, executables(work, info["programs"]), TIERS)
     (work / "prepared.json").write_text(json.dumps(info, indent=2) + "\n")
     for mode, stats in info["corpus"]["tiers"].items():
         print(f"{mode} searches {stats['files']:,} files and {stats['bytes']:,} bytes")
@@ -55,7 +56,14 @@ def verify(work, info):
         raise ValueError("The prepared corpus changed")
     if info["corpus"]["queries"] != {k: list(v) for k, v in fixtures.QUERIES.items()}:
         raise ValueError("Search queries changed")
-    for mode, data in info["corpus"]["tiers"].items():
+    for mode, programs in TIERS.items():
+        data = info["corpus"]["tiers"][mode]
+        coverage = info.get("coverage", {}).get(mode, {})
+        workers = coverage.get("workers")
+        if (set(data["results"]) != set(fixtures.REFERENCE_CASES)
+                or coverage.get("programs") != list(programs)
+                or type(workers) is not int or not 1 <= workers <= 4):
+            raise ValueError(f"Incomplete full-tree coverage check for {mode}")
         for k, result in data["results"].items():
             if digest(work / f"{mode}-{k}.out") != result["sha256"]:
                 raise ValueError(f"Reference changed for {mode} {k}")

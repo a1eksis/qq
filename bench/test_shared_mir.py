@@ -96,6 +96,7 @@ keep(a,b uint) bool:
 first(a,b uint) uint: a
 ordered(s str,i,d uint) uint: first(b=i/d,a=s[i] as uint)
 selected(s str,i,d uint,b bool) uint: if b: ordered(s,i,d) else: first(i,d)
+cyclic(s str,i uint) uint: (s[i%s.len] as uint)+i/s.len
 """
 
 
@@ -142,6 +143,7 @@ def vectors():
         ordered = DATA[n] if n < len(DATA) and d else None
         yield 19, (0, n, d), ordered
         yield 20, (0, n, d, k & 1), ordered if k & 1 else n
+        yield 21, (0, x), DATA[x % len(DATA)] + x // len(DATA)
         if k < 15:
             yield 11, (n,), sum(i ^ j for i in range(n) if i != 4 for j in range(i + 1) if (i + j) % 2 == 0)
         odd = ((y | 1) * (z | 1)) & MASK
@@ -161,6 +163,7 @@ def vectors():
             result = sum(selected[:n]) if n <= len(selected) else None
             yield 14, args, 0 if n > (0 if s else len(DATA)) else result
             yield 15, args, result or 0
+    yield 21, (1, MASK), None
     yield 7, (0,), sum(DATA)
     yield 7, (1,), 0
     yield 8, (0, 0), sum(DATA)
@@ -178,7 +181,7 @@ def expected():
         status = 0
         if result is None and (fid == 10 or (fid == 8 and args[0] >= 2)):
             status = 3
-        elif result is None and fid == 13:
+        elif result is None and fid in (13, 21):
             status = 2
         elif result is None:
             # f3 indexes first. The other mixed cases divide before indexing.
@@ -239,8 +242,8 @@ def main():
         body, count = harness()
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
-            if output.count("return 1;") != 6 or output.count("return 2;") != 5:
-                raise ValueError("expected six bound checks and five division checks")
+            if output.count("return 1;") != 6 or output.count("return 2;") != 6:
+                raise ValueError("expected six bound checks and six division checks")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

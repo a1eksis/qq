@@ -55,6 +55,13 @@ _layout(m const *Mir) bool:
 pkg length(v Inst) bool: v.op==LENGTH || (v.op==PARAM && v.proof==LEN_OF)
 _bounded(v Inst) bool: length(v) || (v.op==PARAM && v.proof==LE_LEN)
 
+// Successful remainder is strictly below the divisor, even when
+// the operation itself needs a zero check.
+_below(m const *Mir,v Inst) uint:
+ if v.op==BO_REM && _bounded(m.code[v.y]): return m.code[v.y].x
+ if v.op==PARAM && v.y!=0: return v.y-1
+ ABSENT
+
 // Negating a comparison pairs EQ/NE, LT/GE and LE/GT.
 _compare(c Inst,arm uint) uint:
  if !is_cmp(c.op): return 0
@@ -85,8 +92,8 @@ pkg evidence(m const *Mir,t Exit,arm,arg,proof uint) (uint,uint):
    if bound!=ABSENT && _bounded(m.code[bound]):
     return (m.code[bound].x,if proof==LE_LEN: bound else: ABSENT)
  if v.op==PARAM:
-  if proof==LT_LEN && v.y!=0: return (v.y-1,arg)
   if proof==NONZERO && v.nonzero: return (0,arg)
+ if proof==LT_LEN: return (_below(m,v),arg)
  (ABSENT,ABSENT)
 
 pkg claim(v Inst,kind uint) uint:
@@ -169,7 +176,14 @@ _left(a Range,n uint) Range:
  _bits(a.ones<<n,a.possible<<n)
 _right(a Range,n uint) Range: _meet(a.lo>>n,a.hi>>n,a.ones>>n,a.possible>>n)
 
-pkg derive(v Inst,rs const []Range) Range:
+// Refine a divisor only after checking its own operation. IDs are
+// block local, so an untaken arm cannot establish this fact.
+pkg advance(rs *Vec<Range>,v Inst) uses alloc:
+ r=_derive(v,rs[..])
+ if (v.op in BO_DIV,BO_REM) && rs[v.y].hi!=0: rs[v.y].lo max=1
+ rs.push(r)
+
+_derive(v Inst,rs const []Range) Range:
  if v.op==LIT: return _bits(v.x,v.x)
  if v.ty==BIT: return _bits(0,1)
  if v.op==INDEX: return _bits(0,255)
@@ -208,9 +222,8 @@ pkg replay(m const *Mir,v Inst,rs const []Range) bool:
  if v.proof==GUARD:
   if !can_trap(v.op): return false
   y=m.code[v.y]
-  if y.op!=PARAM: return false
-  if v.op==INDEX: return y.y==v.x+1
-  return y.nonzero
+  if v.op==INDEX: return _below(m,y)==v.x
+  return y.op==PARAM && y.nonzero
  if v.proof!=RANGE: return false
  if v.op in BO_DIV,BO_REM: return rs[v.y].lo!=0
  (v.op in BO_ADD,BO_SUB,BO_MUL) && _no_wrap(v.op,rs[v.x],rs[v.y])
@@ -227,8 +240,7 @@ pkg verify(m const *Mir) ?VerifiedMir uses alloc:
    // Unoptimized bodies need no interval table. Each requested prefix
    // uses only the earlier instructions already checked by this pass.
    if rs.cap==0: rs.reserve(m.code.len)
-   while rs.len<id:
-    r=derive(m.code[rs.len],rs[..]); rs.push(r)
+   while rs.len<id: advance(&rs,m.code[rs.len])
   if !replay(m,v,rs[..]): return none
  if has_owners && !mir_loans.check(m): return none
  VerifiedMir{body=m}

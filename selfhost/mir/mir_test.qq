@@ -175,6 +175,23 @@ test "unsigned power divisors preserve masked counts and discarded traps":
  _case("f(s str,i,d uint) uint: ((s[i] as uint)/d)%1\n",[0,1,0],0,DIV_ZERO)
  _case("f(x,n uint) uint: x/(2<<n)\n",[9,63],0,DIV_ZERO)
 
+test "a successful remainder bounds the index and refines only its own divisor":
+ use m=_lower("f(s str,i uint) uint: (s[i%s.len] as uint)+i/s.len\n")
+ use o=_opt(&m)
+ rem=_find(&o,ast.BO_REM); div=_find(&o,ast.BO_DIV); idx=_find(&o,INDEX)
+ assert(o.code[rem].proof==CHECKED && o.code[div].proof==RANGE && o.code[idx].proof==GUARD)
+ _check(&o,[0,7],100,DONE)
+ _check(&o,[2,7],0,DIV_ZERO)
+ o.code[rem].proof=RANGE
+ assert(mir_replay.verify(&o)==none)
+ o.code[rem].proof=CHECKED
+ o.code[rem].y=1
+ assert(mir_replay.verify(&o)==none)
+ o.code[idx].proof=CHECKED
+ assert(mir_replay.verify(&o)==none)
+ _case("f(s,t str,i uint) uint: s[i%t.len] as uint\n",[2,0,1],0,BOUNDS)
+ _case("f(x,d uint,b bool) uint { if b: return x%d; x/d }\n",[1,0,0],0,DIV_ZERO)
+
 test "last-use spill slots and repeated operands need one home":
  use m=_lower("f(x uint) uint:\n y=x+x\n y*y\n")
  for budget in [0,64]:

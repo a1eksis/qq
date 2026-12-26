@@ -28,6 +28,15 @@ pub(in super::super) fn is_view_free_ty(types: &TypeArena, m: ModMeta<'_>, ty: T
 }
 
 impl Checker<'_> {
+    pub(in super::super) fn check_binding_send(&mut self, arena: &Arena, value: Option<ExprId>, ty: TyId, span: Span, sc: &mut SCtx) {
+        // Calls and record literals check their own types. Optionals check the same payload.
+        if let Some(id) = value && matches!(arena.get_expr(id).0, Expr::Call { .. } | Expr::StructLit { .. }) {
+            let from = self.expr_ty[id.0 as usize];
+            if from == ty || from != NO_TY && ty != NO_TY && self.types.unwrap_opts(from) == self.types.unwrap_opts(ty) { return; }
+        }
+        self.check_chan_send(ty, span, sc);
+    }
+
     pub(in super::super) fn check_chan_send(&mut self, ty: TyId, span: Span, sc: &mut SCtx) {
         if sc.in_trust || sc.fn_has_mem || sc.skip_send { return; }
         if let Some(msg) = self.thread_error(ty, 0, &mut Vec::new())

@@ -234,7 +234,7 @@ impl Checker<'_> {
                 if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc, sum, sc, st); }
                 let vid = self.def_local(arena, (2, sid.0), name, *value, sum, sc, st);
                 sc.set_var_ty(vid, vt);
-                if vt != NO_TY { self.check_chan_send(vt, span, sc); }
+                self.check_binding_send(arena, *value, vt, span, sc);
                 st.raii.remove(&vid); st.deferred.remove(&vid);
                 st.bind(vid, esc, pa, own); self.note_const_view(vid, vt, st);
                 self.track_local(sc, st, sum, Binding::Local(sid, 0), vid, vt, span, value.is_some());
@@ -246,7 +246,7 @@ impl Checker<'_> {
                 let esc = self.safety_expr(arena, *value, sum, sc, st, Dest::Move);
                 let own = self.expr_owners(arena, *value, sum, sc, st);
                 let vid = self.def_local(arena, (3, sid.0), name, Some(*value), sum, sc, st);
-                if let Some(&vt) = self.stmt_var_ty.get(&sid) { sc.set_var_ty(vid, vt); self.check_chan_send(vt, span, sc); }
+                if let Some(&vt) = self.stmt_var_ty.get(&sid) { sc.set_var_ty(vid, vt); self.check_binding_send(arena, Some(*value), vt, span, sc); }
                 st.bind(vid, esc, pa, own);
                 self.bind_checked_value(arena, vid, *value, sum, sc, st);
                 st.raii.insert(vid);
@@ -354,7 +354,7 @@ impl Checker<'_> {
 
         if is_store { val_esc = self.stored_escape(arena, value, tt, val_esc, sum, sc, st); }
         if op == AssignOp::Set && let Expr::Ident(n) = te && self.is_local_expr(target) {
-            self.check_chan_send(tt, span, sc);
+            self.check_binding_send(arena, Some(value), tt, span, sc);
             let vid = match sc.lookup(n) {
                 Some(v) => {
                     if st.raii.contains(&v) || st.deferred.contains(&v) { self.emit_e123(sc, target, span, format!("cannot reassign '{n}' while managed by 'use'/'defer'")); }

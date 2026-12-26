@@ -61,8 +61,8 @@ pub(crate) fn owner_message(c: &Checked, cfg: &Scfg, d: &Diag) -> Option<String>
 
 // Lowering numbers generated values consecutively above the AST expression IDs.
 // Only release a value at its defining block exit when no other block uses it.
-// Alias checks read named pointer slots directly. Computed pointers
-// may still be queried through the result of an enclosing expression.
+// Alias checks can query a computed pointer by its root result key. A field
+// initializer carries the operand type on a different place.
 fn local_temps(c: &Checked, cfg: &Scfg, base: usize) -> Vec<u32> {
     let mut blocks = vec![0; cfg.places.len()];
     let temp = |pid: u32| {
@@ -76,7 +76,8 @@ fn local_temps(c: &Checked, cfg: &Scfg, base: usize) -> Vec<u32> {
             let Some(b) = temp(pid).and_then(|j| blocks.get_mut(j)) else { return };
             *b = if keep || (*b != 0 && *b != op.block + 1) { SC_NO } else { op.block + 1 };
         };
-        let pointer = op.dst != SC_NO && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|&t| matches!(c.types.get(t), Ty::Ptr { .. }));
+        let pointer = op.dst != SC_NO && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|&t| matches!(c.types.get(t), Ty::Ptr { .. }))
+            && { let key = place_key(cfg, op.dst); key == root_only(key) };
         let named = pointer && op.kind == SC_COPY && op.src == op.place
             && matches!(c.program.arena.get_expr(ExprId(op.origin_expr)).0, Expr::Ident(_))
             && cfg.places.get(op.src as usize).is_some_and(|p| p.projection_len == 0

@@ -17,6 +17,14 @@ def cases():
     yield "dead_fields", wide + body + " n\n", []
     yield "late_read", wide + " a=[1,2]; v=a[..]\n" + body + " a=[3,4]\n n+v[0]\n", [("E130", 136, 4)]
 
+    # A pointer initialises a field of the literal. The literal itself can
+    # expire after the last use of the record on that branch.
+    pointers = ",".join(f"f{i} const *uint" for i in range(30))
+    values = ",".join(["s"] * 30)
+    head = f"struct Row: tag uint,{pointers}\nf(s const *uint,q bool) uint:\n n=0\n"
+    body = f" if q {{ r=Row{{1,{values}}}; n+=r.tag }}\n" * 140
+    yield "dead_pointer_fields", head + body + " n\n", []
+
     # A literal checks its operands after they have all been evaluated.
     for shape, declarations, operand, init in (
         ("slice", "", "s", "a[..]"),

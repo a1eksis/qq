@@ -12,6 +12,28 @@ test "ws reassembler rejects reserved data opcodes directly":
   _ = rx.push_owned(ws.Frame{fin = true, opcode = op as byte}) !badframe { rejected_owned = true; none } !_: none
   assert(rejected_owned)
 
+test "ws reassembler clears a partial message after a bad frame":
+ for bad_opcode in [3, 1]:
+  for owned in [false, true]:
+   rx = ws.reassembler(32)
+   start = ws.Frame{opcode = 1, payload = str.buf_from("a")}
+   assert(rx.push(&start)? == none)
+   bad = ws.Frame{fin = true, opcode = bad_opcode as byte}
+   rejected = false
+   if owned:
+    _ = rx.push_owned(bad) !badframe { rejected = true; none } !_: none
+   else:
+    _ = rx.push(&bad) !badframe { rejected = true; none } !_: none
+   assert(rejected)
+   cont = ws.Frame{fin = true, opcode = 0, payload = str.buf_from("b")}
+   reset = false
+   _ = rx.push(&cont) !badframe { reset = true; none } !_: none
+   assert(reset)
+   fresh = ws.Frame{fin = true, opcode = 1, payload = str.buf_from("ok")}
+   op, msg = rx.push(&fresh)? else trap()
+   assert(op == 1 && msg.as_str() == "ok")
+   rx.close()
+
 test "ws reassembler rejects malformed control frames directly":
  for case in 0..=4:
   rx = ws.reassembler(256)

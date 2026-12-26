@@ -45,11 +45,11 @@ Reassembler._reset() { active = false; opcode = 0; buf.clear() }
 
 /// Feeds one decoded data frame (`OP_TEXT`, `OP_BIN`, or `OP_CONT`) into the reassembler.
 Reassembler.push(fr const *Frame) ?(byte, str.Buf)!WsErr uses alloc:
- if !_valid_opcode(fr.opcode): fail badframe
+ if !_valid_opcode(fr.opcode) { _reset(); fail badframe }
  if fr.opcode >= 8:
   if !fr.fin || fr.payload.len > 125 || (fr.opcode == OP_CLOSE && !_valid_close_payload(fr.payload[..], fr.masked)): fail badctrl
   return none
- if (fr.opcode == OP_CONT) != active: fail badframe
+ if (fr.opcode == OP_CONT) != active { _reset(); fail badframe }
  if fr.payload.len > max_len - buf.len { _reset(); fail toolarge }
  if !active:
   if fr.fin:
@@ -66,7 +66,7 @@ Reassembler.push(fr const *Frame) ?(byte, str.Buf)!WsErr uses alloc:
 
 /// Consumes a decoded frame, reusing its payload for complete messages.
 Reassembler.push_owned(fr Frame) ?(byte, str.Buf)!WsErr uses alloc:
- if !_valid_opcode(fr.opcode): fail badframe
+ if !_valid_opcode(fr.opcode) { _reset(); fail badframe }
  if !active && fr.fin && (fr.opcode in OP_TEXT, OP_BIN) && fr.payload.len <= max_len - buf.len:
   if fr.opcode == OP_TEXT && !str.is_utf8(fr.payload.as_str()): fail badtext
   return (fr.opcode, fr.payload.take())

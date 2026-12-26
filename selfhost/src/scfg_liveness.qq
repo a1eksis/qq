@@ -32,6 +32,21 @@ _transfer(sm *Sema, cfg const *Scfg, op ScfgOp, before,defs *Vec<uint>, off,widt
     if i>=ex.ival: break
     _mark(before,off,width,scfg_alias.expr_place_key(sm,cfg.fn_id,sm.ctx.cargs[ex.d+i].val))
 
+_borrows_slot(sm *Sema, cfg const *Scfg, op ScfgOp) bool:
+ if !(op.kind in SC_BORROW,SC_COPY) || op.place>=cfg.places.len: return false
+ p=cfg.places[op.place]
+ if p.root_kind!=SC_ROOT_LOCAL: return false
+ if op.kind==SC_BORROW: return true
+ if op.origin_expr>=sm.einfo.len || op.origin_expr>=sm.ctx.exprs.len: return false
+ ty=sm.einfo[op.origin_expr].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return false
+ if op.flags!=0 || p.projection_n!=1 || p.projection_s>=cfg.projections.len || cfg.projections[p.projection_s].kind!=SC_PROJ_FIELD: return true
+ // Reading an ordinary field of an inline record copies the pointer value.
+ ex=sm.ctx.exprs[op.origin_expr]
+ if ex.kind!=EK_FIELD || sm.einfo[op.origin_expr].rk!=RK_FIELD || ex.a>=sm.einfo.len: return true
+ base=sm.einfo[ex.a]
+ base.rk!=RK_LOCAL || base.ty>=sm.tys.len || sm.tys[base.ty].kind!=K_STRUCT || is_owns_ty(sm,base.ty)
+
 pkg edges(sm *Sema, cfg const *Scfg, starts,ids,order const *Vec<uint>) Live uses alloc:
  nb=cfg.blocks.len; width=0
  if order.len>=2:
@@ -44,8 +59,7 @@ pkg edges(sm *Sema, cfg const *Scfg, starts,ids,order const *Vec<uint>) Live use
   off=b*width; i=starts[b+1]
   while i>starts[b]:
    i--; op=cfg.ops[ids[i]]
-   pointer=op.kind==SC_COPY && op.place!=NO && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty<sm.tys.len && sm.tys[sm.einfo[op.origin_expr].ty].kind==K_PTR
-   if op.kind==SC_BORROW || pointer: _mark(&borrowed,0,width,root_key(cfg,op.place))
+   if _borrows_slot(sm,cfg,op): _mark(&borrowed,0,width,root_key(cfg,op.place))
    _transfer(sm,cfg,op,&incoming,&killed,off,width)
  changed=true
  while changed:

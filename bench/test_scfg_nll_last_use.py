@@ -24,6 +24,8 @@ def cases():
     head = f"struct Row: tag uint,{pointers}\nf(s const *uint,q bool) uint:\n n=0\n"
     body = f" if q {{ r=Row{{1,{values}}}; n+=r.tag }}\n" * 140
     yield "dead_pointer_fields", head + body + " n\n", []
+    body = body.replace("n+=r.tag", "p=r.f0; n+=*p")
+    yield "copied_pointer_fields", head + body + " n\n", []
 
     # A literal checks its operands after they have all been evaluated.
     for shape, declarations, operand, init in (

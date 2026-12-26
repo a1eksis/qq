@@ -118,8 +118,25 @@ fn live_bit(key: u64) -> (usize, u64) { let id = (key & 0x00ff_ffff) as usize; (
 fn live_mark(row: &mut [u64], key: u64) {
     if root_kind(key) == SC_ROOT_LOCAL { let (i, mask) = live_bit(key); if let Some(word) = row.get_mut(i) { *word |= mask; } }
 }
+fn borrows_slot(c: &Checked, cfg: &Scfg, facts: &Facts, op: ScfgOp) -> bool {
+    if !matches!(op.kind, SC_BORROW | SC_COPY) { return false; }
+    let Some(p) = cfg.places.get(op.place as usize).filter(|p| p.root_kind == SC_ROOT_LOCAL) else { return false; };
+    if op.kind == SC_BORROW { return true; }
+    if !c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|&ty| matches!(c.types.get(ty), Ty::Ptr { .. })) { return false; }
+    if op.flags != 0 || p.projection_len != 1
+        || !cfg.projections.get(p.projection_start as usize).is_some_and(|pr| pr.kind == SC_PROJ_FIELD) { return true; }
+    let id = ExprId(op.origin_expr);
+    // Reading an ordinary field of an inline record copies the pointer value.
+    if matches!(c.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
+        && let Expr::Field { base, .. } = *c.program.arena.get_expr(id).0
+        && matches!(c.expr_res.get(&base), Some(ExprRes::Local(_))) {
+        let ty = c.ty_of(base);
+        return !matches!(c.types.get(ty), Ty::Struct(_)) || facts.owns(ty);
+    }
+    true
+}
 impl Live {
-    fn new(c: &Checked, cfg: &Scfg, blocks: &[Vec<usize>], order: &[usize]) -> Self {
+    fn new(c: &Checked, cfg: &Scfg, facts: &Facts, blocks: &[Vec<usize>], order: &[usize]) -> Self {
         let width = cfg.places.iter().filter(|p| p.root_kind == SC_ROOT_LOCAL).map(|p| p.root as usize / 64 + 1).max().unwrap_or(0);
         if order.len() < 2 || width == 0 || width > cfg.ops.len().saturating_mul(4) / blocks.len() { return Self { width: 0, outgoing: Vec::new(), borrowed: Vec::new() }; }
         let mut incoming = vec![0; width * blocks.len()]; let mut killed = vec![0; incoming.len()]; let mut outgoing = vec![0; incoming.len()]; let mut borrowed = vec![0; width];
@@ -127,7 +144,7 @@ impl Live {
             let before = &mut incoming[b * width..(b + 1) * width]; let defs = &mut killed[b * width..(b + 1) * width];
             for &i in blocks[b].iter().rev() {
                 let op = cfg.ops[i];
-                if op.kind == SC_BORROW || (op.kind == SC_COPY && op.place != SC_NO && c.expr_ty.get(&ExprId(op.origin_expr)).is_some_and(|&ty| matches!(c.types.get(ty), Ty::Ptr { .. }))) { live_mark(&mut borrowed, root_key(cfg, op.place)); }
+                if borrows_slot(c, cfg, facts, op) { live_mark(&mut borrowed, root_key(cfg, op.place)); }
                 if let Some(p) = cfg.places.get(op.dst as usize).filter(|p| p.root_kind == SC_ROOT_LOCAL) {
                     let (j, mask) = live_bit(root_key(cfg, op.dst));
                     if op.kind == SC_ASSIGN && op.subkind <= 1 && op.src != SC_NO && p.projection_len == 0 { defs[j] |= mask; before[j] &= !mask; }
@@ -213,7 +230,7 @@ pub(crate) fn solve_with_inputs(c: &Checked, cfg: &Scfg, sum: &Summary, facts: &
     let mut states = vec![State::default(); cfg.blocks.len()]; states[cfg.entry as usize].reached = true;
     inputs.seed(cfg, &mut states[cfg.entry as usize]);
     let order = postorder(cfg);
-    let live = Live::new(c, cfg, &by_block, &order);
+    let live = Live::new(c, cfg, facts, &by_block, &order);
     let mut in_queue = vec![false; cfg.blocks.len()];
     in_queue[cfg.entry as usize] = true;
     let mut pending = 1;

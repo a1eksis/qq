@@ -130,27 +130,32 @@ def check(qq: Path, std: Path) -> None:
     assert "  DateTime.to_unix_ns_i64() int!badtime\n" in dt_doc.stdout
     assert "  DateTime.fmt_rfc3339(b *str.Buf) uses alloc\n" in dt_doc.stdout
 
-    compact = run(qq, std, "doc", "--compact", "std/fs", "std/http")
+    compact = run(qq, std, "doc", "--compact", "std/fs", "std/http", "std/cookies")
     assert compact.returncode == 0, (compact.stdout, compact.stderr)
-    cards = [card for card in compact.stdout.strip().split("\n\n") if card]
-    assert len(cards) == 2, compact.stdout
-    assert "open(path str)" in cards[0] and "std/fs" in cards[0] and "struct File" in cards[0], cards[0]
-    assert all(name in cards[0] for name in ("read_all(", "write_all(", "write_atomic(")), cards[0]
-    assert all(name in cards[1] for name in ("struct Req", "struct Server", "struct Conn")), cards[1]
-    assert all(name in cards[1] for name in ("connect_keepalive(", "get_url(", "serve_listen(")), cards[1]
-    assert "Use qq doc --compact --all std/http" in cards[1], cards[1]
-    assert all(len(card.encode()) <= 4600 for card in cards), [len(c.encode()) for c in cards]
+    cards = {lines[0]: lines[1:] for card in compact.stdout.strip().split("\n\n")
+             if (lines := card.splitlines())}
+    assert set(cards) == {"std/fs", "std/http", "std/cookies"}, compact.stdout
+    assert {"File", "open", "read_all", "write_all", "write_atomic", "File.read_into"} <= set(cards["std/fs"][0].split()), cards["std/fs"]
+    assert {"Req", "Server", "Conn", "connect_keepalive", "get_url", "serve_listen", "Conn.write_resp"} <= set(cards["std/http"][0].split()), cards["std/http"]
+    for mod in ("std/fs", "std/http"):
+        assert cards[mod][1:] == [f"Signatures via qq doc --compact --all {mod}"], cards[mod]
+    assert any("(" in line for line in cards["std/cookies"]), cards["std/cookies"]
 
     compact_all = run(qq, std, "doc", "--compact", "--all", "std/http")
-    assert compact_all.returncode == 0 and "more. Use qq doc --compact --all" not in compact_all.stdout, compact_all
+    assert compact_all.returncode == 0 and "qq doc --compact --all" not in compact_all.stdout, compact_all
     assert "Conn.write_resp(" in compact_all.stdout and "Req.body()" in compact_all.stdout
 
     module_args = tuple(f"std/{path.stem}" for path in sorted(std.glob("*.qq")))
     compact_std = run(qq, std, "doc", "--compact", *module_args)
     assert compact_std.returncode == 0, (compact_std.stdout[-2000:], compact_std.stderr)
-    std_cards = [card for card in compact_std.stdout.strip().split("\n\n") if card]
+    std_cards = {card.splitlines()[0]: card for card in compact_std.stdout.strip().split("\n\n") if card}
     assert len(std_cards) == len(module_args), (len(std_cards), len(module_args))
-    assert all(len(card.encode()) <= 4600 for card in std_cards), [len(c.encode()) for c in std_cards]
+    assert max(len(card.encode()) for card in std_cards.values()) <= 1620
+    _, names, more = std_cards["std/webgl_const"].splitlines()
+    full = run(qq, std, "doc", "--compact", "--all", "std/webgl_const")
+    omitted = len(full.stdout.splitlines()) - 1 - len(names.split())
+    assert full.returncode == 0 and omitted > 0, full
+    assert more == f"+{omitted} more. qq doc --compact --all std/webgl_const", more
 
     removed_api = run(qq, std, "api", "std/time")
     assert removed_api.returncode == 2 and not removed_api.stdout and "unknown command 'api'" in removed_api.stderr, removed_api
@@ -185,6 +190,11 @@ def check(qq: Path, std: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="qq-introspection-") as raw:
         root = Path(raw)
         check_declarations(qq, root)
+        local = root / "nested dir" / "local.qq"
+        local.parent.mkdir()
+        local.write_text("".join(f"item_{i}(input uint) uint: input\n" for i in range(40)), encoding="utf-8")
+        local_doc = run(qq, std, "doc", "--compact", str(local))
+        assert local_doc.returncode == 0 and "qq doc --compact --all <file>" in local_doc.stdout, local_doc
         grouped = root / "grouped.qq"
         grouped.write_text(
             'extern "c_make" make() (OwnedFn() uint, uint)\n'

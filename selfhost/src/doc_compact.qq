@@ -2,26 +2,24 @@
 import ast.*;import cli_aux.*;import doc.*;import pool.*;import source_path.*;import tys.*
 
 const USAGE="usage: qq doc --compact [--all] <mod...>"
-const BODY_BYTES=4500
+const SIGNATURE_BYTES=800
+const NAME_BUDGET=1510
 
-_card(sm *Sema,mi uint,show_all bool,out *Buf) uses alloc mem:
- ctx=sm.ctx;m=ctx.mods[mi]
- use card=Buf{}
- card.push(if m.is_std: "std/" else: "")
- card.push(m.name);card.push_byte('\n')
- omitted=0
+_listed(ctx const *Ctx,m Mod,dl Decl,phase uint) bool:
+ if dl.kind==DK_FN:
+  fd=ctx.fndecls[dl.a]
+  return doc.pub_fn(ctx,m,fd)&&((phase==1&&fd.recv.len==0)||(phase==2&&fd.recv.len>0))
+ phase==0&&(dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE,DK_CONST,DK_GLOBAL,DK_ERRALIAS)&&doc.pub_decl(dl)
+
+_signatures(sm *Sema,mi uint,show_all bool,body *Buf) bool uses alloc mem:
+ ctx=sm.ctx; m=ctx.mods[mi]
+ use line=Buf{}
  for phase..3:
   for di..m.decl_n:
    dl=ctx.decls[m.decl_s+di]
-   take=false
-   if dl.kind==DK_FN:
-    fd=ctx.fndecls[dl.a]
-    take=doc.pub_fn(ctx,m,fd)&&((phase==1&&fd.recv.len==0)||(phase==2&&fd.recv.len>0))
-   elif phase==0:
-    take=(dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE,DK_CONST,DK_GLOBAL,DK_ERRALIAS)&&doc.pub_decl(dl)
-   if !take: continue
-   use line=Buf{}
-   if (dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE)&&doc.pub_decl(dl):
+   if !_listed(ctx,m,dl,phase): continue
+   line.clear()
+   if dl.kind in DK_STRUCT,DK_ENUM,DK_IFACE:
     line.push(if dl.kind==DK_STRUCT: "struct " elif dl.kind==DK_ENUM: "enum " else: "iface ")
     line.push(dl.name)
     if dl.kind!=DK_IFACE: sigs.push_targs(ctx,dl.a,dl.b,&line)
@@ -29,18 +27,56 @@ _card(sm *Sema,mi uint,show_all bool,out *Buf) uses alloc mem:
     if !doc.fmt_ast_decl_to(ctx,dl,true,&line): continue
    elif dl.kind==DK_FN:
     if !doc.fmt_fn_decl(sm,mi,dl,&line,true): continue
-   if show_all||card.len+line.len+3<=BODY_BYTES:
-    card.push("  ");card.push(line.as_str());card.push_byte('\n')
-   else: omitted++
- if omitted>0:
-  use tail=Buf{}
-  tail.push_byte('+');tail.push_u64(omitted);tail.push(" more. Use qq doc --compact --all ")
-  if m.is_std: tail.push("std/")
-  tail.push(m.name)
-  card.push(tail.as_str())
-  card.push_byte('\n')
+   if !show_all&&body.len+line.len+3>SIGNATURE_BYTES: return false
+   body.push("  "); body.push(line.as_str()); body.push_byte('\n')
+ true
+
+// Allow more names built from lowercase words. Capitals and digits often split tokens.
+_name_cost(s str) uint:
+ cost=s.len
+ for b in s:
+  if str.is_digit(b): cost+=2
+  elif (b>='A'&&b<='Z')||b>=0x80: cost++
+ cost
+
+_names(ctx const *Ctx,m Mod,body *Buf) uint uses alloc:
+ omitted=0; used=0
+ for phase..3:
+  for di..m.decl_n:
+   dl=ctx.decls[m.decl_s+di]
+   if !_listed(ctx,m,dl,phase): continue
+   recv=if dl.kind==DK_FN: ctx.fndecls[dl.a].recv else: ""
+   cost=1+_name_cost(dl.name)
+   if recv.len>0: cost+=1+_name_cost(recv)
+   if used+cost>NAME_BUDGET: {omitted++;continue}
+   body.push(if used==0: "  " else: " ")
+   if recv.len>0: {body.push(recv);body.push_byte('.')}
+   body.push(dl.name)
+   used+=cost
+ if used>0: body.push_byte('\n')
+ omitted
+
+_card(sm *Sema,mi uint,show_all bool,out *Buf) uses alloc mem:
+ m=sm.ctx.mods[mi]
  if out.len>0: out.push_byte('\n')
- out.push(card.as_str())
+ label=out.len
+ if m.is_std: out.push("std/")
+ out.push(m.name)
+ label_end=out.len
+ out.push_byte('\n')
+ use body=Buf{}
+ if _signatures(sm,mi,show_all,&body):
+  out.push(body.as_str())
+  return
+ body.clear()
+ omitted=_names(sm.ctx,m,&body)
+ if omitted>0:
+  body.push_byte('+'); body.push_u64(omitted); body.push(" more. ")
+ else: body.push("Signatures via ")
+ body.push("qq doc --compact --all ")
+ body.push(if m.is_std: out.as_str()[label..label_end] else: "<file>")
+ body.push_byte('\n')
+ out.push(body.as_str())
 
 run(st,n uint) int uses io alloc mem:
  if st+1>=n||os.argv(st)!="--compact":

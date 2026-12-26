@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Check E132 locations for explicit operands in both compilers."""
+
+import argparse
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTE = "conflicting operand here"
+SWAP = "swap(a,b *uint):\n t=*a\n *a=*b\n *b=t\nf():\n x=1\n"
+RECEIVER = 'import std/str\nf() uses alloc:\n b=str.buf_from("x")\n'
+DEFAULT = "set(a,b *uint,n uint=1+2):\n *a=n\n *b=n\nf():\n x=1\n"
+FSTRING = ('import std/str\ntouch(b *str.Buf) uint uses alloc:\n b.push("q")\n b.len\n'
+           'f() uses alloc:\n b=str.buf_from("x")\n')
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    source: str
+    owner: str = ""
+    primary: tuple[int, int] = (0, 0)
+    origin: tuple[int, int] | None = None
+
+
+CASES = (
+    Case("positional", SWAP + " swap(\n  &x,\n  &x)\n", "x", (9, 3), (8, 3)),
+    Case("reordered_named", SWAP + " swap(\n  b=&x,\n  a=&x)\n", "x", (9, 5), (8, 5)),
+    Case("interleaved_literal",
+         "set3(a *uint,n uint,b *uint):\n *a=n\n *b=n\nf():\n x=1\n set3(&x,4,&x)\n",
+         "x", (6, 12), (6, 7)),
+    Case("explicit_receiver", RECEIVER + " b.push(\n  b.as_str())\n", "b", (5, 3), (4, 2)),
+    Case("omitted_computed_default", DEFAULT + " set(&x,&x)\n", "x", (6, 9), (6, 6)),
+    Case("explicit_computed_operand", DEFAULT + " set(&x,&x,1+2)\n", "x", (6, 2)),
+    Case("ambiguous_pair",
+         "set3(a,b,c *uint):\n *a=1\n *b=2\n *c=3\nf():\n x=1\n set3(&x,&x,&x)\n",
+         "x", (7, 2)),
+    Case("implicit_receiver", "struct Box: n uint\nBox.copy(p *uint): n=*p\nBox.run(): copy(&n)\n",
+         "self", (3, 12)),
+    Case("formatted_push", FSTRING + ' b.push(f"{touch(&b)}")\n', "b", (7, 2)),
+    Case("detached_formatted_push", FSTRING + ' s=f"{touch(&b)}"\n b.push(s.as_str())\n'),
+    Case("synthetic_global_operand",
+         "mut G uint=0\nset(a,b *uint) uses state:\n G++\n *a=G\n *b=G\nf() uses state:\n x=1\n set(&x,&x)\n",
+         "x", (8, 2)),
+    Case("distinct_places", SWAP + " y=2\n swap(&x,&y)\n"),
+    Case("separate_owner", RECEIVER + ' other=str.buf_from("y")\n b.push(other.as_str())\n'),
+)
+
+
+def check(driver, directory, case):
+    filename = "main.qq"
+    (directory / filename).write_text(case.source, encoding="utf-8")
+
+    def run(*flags):
+        return subprocess.run([driver, "check", "--no-cache", *flags, filename], cwd=directory, text=True,
+                              env={"QQ_STD": str(ROOT / "std")}, capture_output=True, timeout=30)
+
+    result = run("--json")
+    report = json.loads(result.stdout)
+    errors = report.get("errors", [])
+    assert result.returncode == len(errors) == int(bool(case.owner)), (case.name, report, result.stderr)
+    assert report["ok"] == (not case.owner), (case.name, report)
+    if not errors:
+        return
+    row, = errors
+    expected = {"code": "E132", "file": filename, "line": case.primary[0], "col": case.primary[1],
+                "msg": f"cannot borrow '{case.owner}' as mutable while also borrowed in the same call"}
+    if case.origin:
+        expected["origin"] = {"file": filename, "line": case.origin[0], "col": case.origin[1],
+                              "reason": NOTE, "chain": []}
+    row.pop("level", None)
+    assert row == expected, (case.name, row, expected)
+    plain = run()
+    text = plain.stdout + plain.stderr
+    assert plain.returncode == 1 and f"{filename}:{case.primary[0]}:{case.primary[1]}:" in text, text
+    if case.origin:
+        assert f"{filename}:{case.origin[0]}:{case.origin[1]}: note: {NOTE}" in text, text
+    else:
+        assert NOTE not in text, text
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="qq-e132-", dir=Path.cwd()) as temp:
+        folder = Path(temp)
+        for driver in (args.qqc.resolve(), args.qq.resolve()):
+            for case in CASES:
+                check(driver, folder, case)
+    print(f"PASS {len(CASES)} E132 location and repair cases in both compilers")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,36 @@
+/// Source sites for an E132 conflict between two explicit operands.
+import ast.*; import safety_state.*; import tys.*
+
+struct OperandSites: first,second SourceLoc
+
+_sites(sc *SCtx, id, start uint, at SourceLoc) ?OperandSites:
+ ctx=sc.sm.ctx; call=&ctx.exprs[id]
+ // Formatted pushes have a separate lowering for the receiver.
+ if call.kind!=EK_CALL || sc.sm.einfo[id].rk==RK_PUSH_FSTR: return none
+ gn=sc.al_grps.len
+ if gn>start && sc.al_grps[gn-1].call_global: return none
+ cal=&sc.sm.einfo[call.a]; rk=cal.rk
+ first=NO; second=NO
+ if rk in RK_METHOD,RK_IFACE_CALL:
+  if rk==RK_METHOD && cal.r2!=0: return none
+  first=ctx.exprs[call.a].a
+ elif !(rk in RK_FN,RK_METHOD,RK_IFACE_CALL,RK_BUILTIN,RK_ENUM_VAL,RK_EXTERN) && cal.ty!=NO && sc.sm.tys[cal.ty].kind==K_CLOSURE:
+  first=call.a
+ for i..ctx.explicit_args(call):
+  av=ctx.cargs[call.d+i].val
+  if ctx.exprs[av].kind<=EK_NONE: continue
+  if first==NO: first=av
+  elif second==NO: second=av
+  else: return none
+ if second==NO: return none
+ a=&ctx.exprs[first]; b=&ctx.exprs[second]
+ if a.file!=at.file || b.file!=at.file || a.line<at.line || (a.line==at.line && a.col<at.col): return none
+ if a.line>b.line || (a.line==b.line && a.col>=b.col): return none
+ OperandSites{SourceLoc{a.file a.line a.col} SourceLoc{b.file b.line b.col}}
+
+emit(sc *SCtx, id, start uint, at SourceLoc, msg str) uses alloc mem io:
+ if site=_sites(sc,id,start,at):
+  if safety_util.set_has_add(&sc.seen_e132,id):
+   b=site.second
+   err_fix_at(sc.sm.ctx,"E132",b.file,b.line,b.col,msg,FX_NONE,0,"",origin=site.first,origin_reason="conflicting operand here")
+ else: emit_e132(sc,id,at.file,at.line,at.col,msg)

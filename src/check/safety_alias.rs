@@ -2,6 +2,7 @@
 mod fields;
 mod mutations;
 mod ranges;
+mod sites;
 pub(super) use fields::std_container_ext_mut_ptr;
 pub(super) use ranges::{Bound, Range, SplitState, Splits, Writer};
 
@@ -482,7 +483,7 @@ impl Checker<'_> {
                     });
                 }
                 if let Some(dn) = hit {
-                    self.emit_e132(sc, id.0, span, format!("cannot borrow '{dn}' as mutable while also borrowed in the same call"));
+                    self.emit_alias_conflict(call, groups, sc, id, span, format!("cannot borrow '{dn}' as mutable while also borrowed in the same call"));
                     return;
                 }
             }

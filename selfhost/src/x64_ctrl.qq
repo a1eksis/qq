@@ -18,7 +18,22 @@ pkg emit_chained(g *XGen, ex Expr) uses alloc mem:
  g.a.mov_ri64(RAX, 0); g.a.patch_here(j_end); fails.close()
 
 pkg emit_in(g *XGen, ex Expr) uses alloc mem:
- vt = bk_util.cmp_ty(g.sm.einfo[ex.a].ty); vs = alloc_tmp_ty(g, vt)
+ vt = bk_util.cmp_ty(g.sm.einfo[ex.a].ty)
+ direct = ex.c > 0 && is_scalar(g.sm, vt) && g.sm.tys[vt].kind == tys.K_INT
+ if direct:
+  for i..ex.c:
+   it = g.sm.ctx.ids[ex.b + i]; c = bk_util.const_u64(g.sm, it)
+   if !c.ok || g.sm.einfo[it].ty != vt: { direct = false; break }
+ if direct:
+  x64_expr.emit_coerce(g, ex.a, vt, 0); hits = vec.new<uint>()
+  for i..ex.c:
+   c = bk_util.const_u64(g.sm, g.sm.ctx.ids[ex.b + i])
+   if x64_opt.fits_i32(c.v): g.a.cmp_i(RAX, c.v as int) else { g.a.mov_ri64(RCX, c.v); g.a.cmp(RAX, RCX) }
+   hits.push(g.a.jcc_rel32(CC_E))
+  g.a.mov_ri64(RAX, 0); j_end = g.a.jmp_rel32()
+  for i..hits.len: g.a.patch_here(hits[i])
+  g.a.mov_ri64(RAX, 1); g.a.patch_here(j_end); hits.close(); return
+ vs = alloc_tmp_ty(g, vt)
  x64_expr.emit_coerce(g, ex.a, vt, if is_scalar(g.sm, vt): 0 else: vs)
  if is_scalar(g.sm, vt): st_fp_scalar(g, RAX, vs, vt)
  hits = vec.new<uint>()

@@ -1,0 +1,28 @@
+/// Unsigned division of a two-word dividend by a single word.
+const _DIGIT = 1 << 32
+const _MASK = _DIGIT - 1
+
+_quotient_digit(upper, lower, div_hi, div_lo uint) uint:
+ q = upper / div_hi; r = upper - q * div_hi
+ // With the divisor normalised, the estimate is at most two above the true digit.
+ while q >= _DIGIT || q * div_lo > ((r << 32) | lower):
+  q--; r += div_hi
+  if r >= _DIGIT: break
+ q
+
+pkg div_rem(hi, lo, d uint) ?(uint, uint):
+ if hi >= d: return none
+ if hi == 0 { q = lo / d; return (q, lo - q * d) }
+ if d <= _MASK:
+  top = (hi << 32) | (lo >> 32); qh = top / d
+  bot = ((top - qh * d) << 32) | (lo & _MASK); ql = bot / d
+  return ((qh << 32) | ql, bot - ql * d)
+ // Shift the high bit into place before dividing in two base-2^32 digits.
+ s = clz(d); dv = d << s; dh = dv >> 32; dl = dv & _MASK
+ top = (hi << s) | (if s == 0: 0 else: lo >> (64 - s)); bot = lo << s
+ n1 = bot >> 32; n0 = bot & _MASK
+ q1 = _quotient_digit(top, n1, dh, dl)
+ // Each subtraction leaves a single-word remainder, so the high bits cancel.
+ mid = ((top << 32) | n1) - q1 * dv
+ q0 = _quotient_digit(mid, n0, dh, dl)
+ ((q1 << 32) | q0, (((mid << 32) | n0) - q0 * dv) >> s)

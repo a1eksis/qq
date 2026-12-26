@@ -6,7 +6,7 @@ import mir_ir.*; import mir_flow; import mir_alloc.*; import std/str; import std
 struct Patch: off, label uint
 struct Function<T>:
  cpu T
- regs, blocks, cycle uint
+ regs, blocks, cycle, next, used uint
  fix Vec<Patch>
  labels Vec<uint>
 Function<T>.close() uses alloc { cpu.close(); fix.close(); labels.close() }
@@ -33,7 +33,9 @@ Function<T>.move(src,dst uint) uses alloc:
  x=read(src,reg)
  if dst>=regs || x!=reg: write(dst,x)
 
-Function<T>.exit(off,code uint) uses alloc: fix.push(Patch{=off label=blocks+code})
+Function<T>.exit(off,code uint) uses alloc:
+ used|=1<<code
+ fix.push(Patch{=off label=blocks+code})
 
 Function<T>.jump(target,next uint) uses alloc:
  if target==next: return
@@ -76,10 +78,11 @@ Function<T>.argument(i,ty,dst uint) uses alloc:
  write(dst,cpu.tmp(0))
 
 Function<T>.body() uses alloc: cpu.begin_body()
-Function<T>.block(bi uint) { at=cpu.pos(); labels[bi]=at }
+Function<T>.block(bi uint) { at=cpu.pos(); labels[bi]=at; next=bi+1 }
 Function<T>.result(src uint) uses alloc:
  x=read(src,cpu.tmp(0)); cpu.output(x)
- off=cpu.jump(); exit(off,DONE)
+ // Status zero is the first exit. A final return falls through to it.
+ used|=1<<DONE; jump(blocks+DONE,next)
 Function<T>.compare(op uint,s Step) uint uses alloc:
  x=read(s.x,cpu.tmp(0)); y=read(s.y,cpu.tmp(1))
  cpu.unless(op,x,y)
@@ -90,8 +93,6 @@ Function<T>.otherwise(off uint) bool:
 
 Function<T>.finish() bool uses alloc:
  // Share one cleanup sequence. Only emit statuses used by this function.
- used=0
- for f in fix: if f.label>=blocks: used|=1<<(f.label-blocks)
  use exits=vec.new<uint>()
  while used!=0:
   status=ctz(used); used&=used-1

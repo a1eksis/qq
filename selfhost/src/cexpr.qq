@@ -199,21 +199,21 @@ resolve_type_node(fc *FnCtx, eid uint) uint uses alloc mem io:
  NO
 
 check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, ein, mode uint, fi uint, ln uint, col uint) uint uses alloc mem io:
- as_cal = (mode & 1) != 0; kinds = imports.possible_values(fc.sm, tmi, nm, as_cal)
- if kinds == 0: return NO
+ as_cal = (mode & 1) != 0; kinds = imports.possible_values(fc.sm, tmi, nm, as_cal); if kinds == 0: return NO
  kb byte[128]; mk = pool.key_mi_buf(kb, tmi, nm, &fc.sm.ctx.sp)
  if (kinds & imports.SYM_GLOBAL) != 0:
   if gid = fc.sm.glob_map.get(mk):
    mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
    fc.eff |= EFF_STATE; fc.sm.einfo[id].rk = RK_GLOBAL; fc.sm.einfo[id].r1 = gid
    return infer.global_type(fc,gid)
- if (kinds & imports.SYM_CONST) != 0:
+ if (kinds & imports.SYM_CONST) != 0 && !imports.rejected_const(fc.sm, tmi, nm):
   if cid = fc.sm.const_map.get(mk): return consts.check_const_ref(fc, id, tmi, nm, cid, ein, mode, fi, ln, col)
  if (kinds & imports.SYM_CONST_ARR) != 0:
   if caid = fc.sm.const_arr_map.get(mk):
    mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
    fc.sm.einfo[id].rk = RK_CONST_ARR; fc.sm.einfo[id].r1 = caid
    return fc.sm.const_arrs[caid].ty
+ if imports.rejected_const(fc.sm, tmi, nm) { mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report); return T_ERR }
  if (kinds & imports.SYM_FN) == 0: return NO
  if fid = fc.sm.fn_map.get(mk):
   mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
@@ -282,8 +282,8 @@ _named_variant(fc *FnCtx,id uint,ex Expr,eid uint,as_cal bool) uint:
 
 shadows_type(fc *FnCtx,nm str) bool uses alloc mem io:
  if nm=="self"||(fc.cap_n>0&&closure.lookup_capture(fc,nm)!=NO)||find_with_field(fc,nm)!=NO||(fc.recv<RECV_ENUM&&fc.sm.field_idx(fc.recv,nm)!=NO): return true
- if imports.has_sym(fc.sm,fc.module,nm,imports.PK_ASSIGN): return true
- imports.resolve_imported(fc.sm,fc.module,nm,imports.PK_ASSIGN,0,0,0,false)<imports.IMP_AMBIG
+ if imports.has_sym(fc.sm,fc.module,nm,imports.PK_BODY_ASSIGN): return true
+ imports.resolve_imported(fc.sm,fc.module,nm,imports.PK_BODY_ASSIGN,0,0,0,false)<imports.IMP_AMBIG
 
 as_mod_prefix(fc *FnCtx,eid uint) uint uses alloc mem io:
  ex=fc.sm.ctx.exprs[eid]

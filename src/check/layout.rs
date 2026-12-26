@@ -139,6 +139,19 @@ impl Checker<'_> {
         }
     }
 
+    // Keep an already diagnosed name available to body checking without publishing a constant value.
+    pub(super) fn report_const(&mut self, arena: &Arena, mi: usize, d: &Decl) -> bool {
+        let before = self.diags.items.len();
+        let changed = self.step_const(arena, mi, d, true);
+        if self.diags.items[before..].iter().any(|d| d.level == crate::span::Level::Error)
+            && let Decl::Const { name, .. } = d
+            && !self.has_const(mi, name) && !self.has_const_array(mi, name)
+        {
+            self.rejected_consts.entry(mi).or_default().insert(name.clone());
+        }
+        changed
+    }
+
     pub(super) fn check_type_cycles(&mut self) {
         self.postorder(&self.value_edges(false), true);
     }

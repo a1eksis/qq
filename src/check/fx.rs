@@ -216,8 +216,12 @@ impl Checker<'_> {
 
     #[inline]
     pub(super) fn module_value(&self, mi: usize, name: &str) -> bool {
-        self.has_non_fn_value(mi, name)
-            || matches!(self.find_imported_mod_ro(mi, name, Self::has_non_fn_value), Ok(Some(_)))
+        self.module_value_by(mi, name, Self::has_non_fn_value)
+    }
+
+    #[inline]
+    fn module_value_by(&self, mi: usize, name: &str, pred: fn(&Self, usize, &str) -> bool) -> bool {
+        pred(self, mi, name) || matches!(self.find_imported_mod_ro(mi, name, pred), Ok(Some(_)))
     }
 
     // Module constants are evaluated before the global and array maps are complete.
@@ -231,7 +235,7 @@ impl Checker<'_> {
     #[inline]
     pub(super) fn is_value_ident(&self, ctx: &FnCtx, name: &str) -> bool {
         ctx.lookup(name).is_some() || ctx.lookup_capture(name).is_some() || self.lookup_implicit_field(ctx, name).is_some()
-            || self.module_value(ctx.module, name)
+            || self.module_value_by(ctx.module, name, Self::has_body_non_fn_value)
     }
 
     #[inline]

@@ -164,8 +164,24 @@ impl Checker<'_> {
     }
 
     #[inline]
+    pub(super) fn has_body_non_fn_value(&self, mi: usize, name: &str) -> bool {
+        self.has_non_fn_value(mi, name) || self.has_rejected_const(mi, name)
+    }
+
+    pub(super) fn has_rejected_const(&self, mi: usize, name: &str) -> bool {
+        self.rejected_consts.get(&mi).is_some_and(|names| names.contains(name))
+    }
+
+    pub(super) fn rejected_const_type(&mut self, ctx: &FnCtx, mi: usize, name: &str, span: Span) -> Option<TyId> {
+        if !self.has_rejected_const(mi, name) { return None; }
+        self.check_privacy(ctx.module, mi, name, span, ctx.report);
+        Some(self.types.error)
+    }
+
+    #[inline]
     pub(super) fn has_value(&self, mi: usize, name: &str) -> bool {
         self.has_non_fn_value(mi, name) || self.fn_map[mi].contains_key(name) || self.extern_map[mi].contains_key(name)
+            || self.has_rejected_const(mi, name)
     }
 
     #[inline]
@@ -317,22 +333,27 @@ impl Checker<'_> {
             if ctx.report { self.diags.error("E114", span, format!("cannot assign to constant '{name}'")); }
             return Some(Err(()));
         }
-        if self.has_value(ctx.module, name) { return None; }
-        match self.resolve_imported_mod(ctx.module, name, span, ctx.report, Self::has_global) {
+        if self.has_value(ctx.module, name) {
+            return self.has_rejected_const(ctx.module, name).then_some(Err(()));
+        }
+        // During recovery, resolve the rejected name in the same import tier as other values.
+        let with_rejected = !self.rejected_consts.is_empty()
+            && !matches!(self.find_imported_mod_ro(ctx.module, name, Self::has_rejected_const), Ok(None));
+        let pred: fn(&Self, usize, &str) -> bool = if with_rejected { Self::has_body_non_fn_value } else { Self::has_global };
+        let tmi = match self.resolve_imported_mod(ctx.module, name, span, ctx.report, pred) {
             Ok(Some(tmi)) => {
-                let gid = self.global_map[tmi][name];
-                ctx.used_effects = ctx.used_effects.union(Effects::STATE);
-                if ctx.report { self.expr_res.insert(target, ExprRes::Global(gid)); }
-                return Some(Ok(self.globals[gid.0 as usize].ty));
+                if let Some(&gid) = self.global_map[tmi].get(name) {
+                    ctx.used_effects = ctx.used_effects.union(Effects::STATE);
+                    if ctx.report { self.expr_res.insert(target, ExprRes::Global(gid)); }
+                    return Some(Ok(self.globals[gid.0 as usize].ty));
+                }
+                Some(tmi)
             }
             Err(()) => return Some(Err(())),
-            Ok(None) => {}
-        }
-        if matches!(self.find_imported_mod_ro(ctx.module, name, |s, m, n| s.has_const(m, n) || s.has_const_array(m, n)), Ok(Some(_))) {
-            if ctx.report { self.diags.error("E114", span, format!("cannot assign to constant '{name}'")); }
-            return Some(Err(()));
-        }
-        None
+            Ok(None) => self.find_imported_mod_ro(ctx.module, name, |s, m, n| s.has_const(m, n) || s.has_const_array(m, n)).ok().flatten(),
+        }?;
+        if ctx.report && !self.has_rejected_const(tmi, name) { self.diags.error("E114", span, format!("cannot assign to constant '{name}'")); }
+        Some(Err(()))
     }
 
     pub(super) fn resolve_all_err_aliases(&mut self, arena: &Arena, modules: &[Module]) {

@@ -57,7 +57,7 @@ impl Checker<'_> {
             for (di, d) in m.decls.iter().enumerate() {
                 if self.is_dup(mi, di) { continue; }
                 if matches!(d, Decl::Const { .. }) {
-                    changed |= self.step_const(arena, mi, d, report);
+                    changed |= if report { self.report_const(arena, mi, d) } else { self.step_const(arena, mi, d, false) };
                 }
             }
         }

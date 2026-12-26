@@ -31,6 +31,44 @@ def _initializers():
         yield _check("array_" + name, f"{decl}const A {ty}[1]=[{value}]", "err:E116")
 
 
+def _rejected_uses():
+    decl = "items=[1,2]"
+    hint = "const array 'items' requires explicit type T[N] or T[_]"
+    yield _check("rejected_reads", decl + "\nmain():\n assert(items[0]==1)\n _=items.len",
+                 "err:E124", must_contain=(hint,))
+    yield _check("rejected_call_and_typo", decl + "\nmain(): items(item)",
+                 "err:E124", allow_extra=("E108",),
+                 must_contain=(hint, "undefined identifier 'item'"),
+                 must_not_contain_re=r"undefined function|try 'items'")
+    yield _check("rejected_assignment", decl + "\nmain():\n items=[2,1]\n assert(items[0]==2)",
+                 "err:E124", must_contain=(hint,))
+    for form, imp, expr in (
+        ("selective", "data: items", "items[0]"),
+        ("wildcard", "data.*", "items[0]"),
+        ("qualified", "data", "data.items[0]"),
+    ):
+        yield _check("rejected_" + form, f"import {imp}\nmain(): assert({expr}==1)",
+                     "err:E124", extra_files=(("data.qq", decl + "\n"),), must_contain=(hint,))
+    yield _check("rejected_typed_selective", "import data: items\nmain(): assert(items[0]==1)",
+                 "err:E102", extra_files=(("data.qq", "items Missing[1]=[1]\n"),),
+                 must_contain=("unknown type 'Missing'",))
+    yield _check("rejected_private_qualified", "import data\nmain(): assert(data._items[0]==1)",
+                 "err:E124", allow_extra=("E113",), extra_files=(("data.qq", "_" + decl + "\n"),),
+                 must_contain=("'_items' is private to module 'data'",))
+    yield _check("rejected_wildcard_ambiguity", "import data.*\nimport other.*\nmain(): items=2",
+                 "err:E124", allow_extra=("E118",),
+                 extra_files=(("data.qq", decl + "\n"), ("other.qq", "mut items uint=1\n")),
+                 must_contain=("ambiguous symbol 'items', qualify as 'data.items' or 'other.items'",))
+    yield _check("rejected_qualifier_shadow",
+                 "import data\ndata=[1,2]\nf(data uint[1]): _=data.missing\nmain(): _=data.missing",
+                 "err:E124", allow_extra=("E109",), extra_files=(("data.qq", "items=1\n"),),
+                 must_contain=("type 'uint[1]' has no field or method 'missing'",),
+                 must_not_contain_re=r"(?s)error\[E109\].*error\[E109\]")
+    yield _check("rejected_other_valid_assignment", decl + "\nother=1\nmain(): other=2",
+                 "err:E124", allow_extra=("E114",),
+                 must_contain=("cannot assign to constant 'other'",))
+
+
 def _array_lengths():
     for tag, value, expected in (
         ("negative", "-18446744073709551615", "err:E015"),
@@ -376,4 +414,5 @@ main():
         ("precision", "f() f32:id(16777217)"),
         ("explicit", "f() byte:id<uint>(7)"),
     )],
+    *_rejected_uses(),
 ]

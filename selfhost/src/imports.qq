@@ -17,13 +17,15 @@ PK_GFN = 10
 PK_ERRALIAS = 11
 PK_ASSIGN = 12
 PK_GENUM = 13
+PK_BODY_ASSIGN = 14
 
 SYM_TYPE = 1; SYM_GTYPE = 2; SYM_ENUM = 4; SYM_CONST = 8; SYM_CONST_ARR = 16
 SYM_GLOBAL = 32; SYM_GFN = 64; SYM_ERRALIAS = 128; SYM_GENUM = 256; SYM_FN = 512
-const _SYM_MASK uint[14] = [NO, NO, SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR|SYM_FN,
- SYM_GLOBAL|SYM_FN|SYM_GFN, SYM_TYPE|SYM_ENUM, SYM_GTYPE|SYM_GENUM, SYM_ENUM,
+SYM_REJECTED_CONST = 1024
+const _SYM_MASK uint[15] = [NO, NO, SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR|SYM_FN|SYM_REJECTED_CONST,
+ SYM_GLOBAL|SYM_FN|SYM_GFN|SYM_REJECTED_CONST, SYM_TYPE|SYM_ENUM, SYM_GTYPE|SYM_GENUM, SYM_ENUM,
  SYM_CONST, SYM_CONST_ARR, SYM_GLOBAL, SYM_GFN, SYM_ERRALIAS,
- SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR, SYM_GENUM]
+ SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR, SYM_GENUM, SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR|SYM_REJECTED_CONST]
 
 struct SymbolIndex:
  mods Vec<map.StrMap>
@@ -46,7 +48,7 @@ _possible_kinds(sm const *Sema, mi uint, name str) uint:
  sm.import_syms.first[_bucket(mi, name)] as uint
 
 pkg possible_values(sm const *Sema, mi uint, name str, call bool) uint:
- mask = if call: SYM_GLOBAL | SYM_FN else: _SYM_MASK[PK_VALUE]
+ mask = if call: SYM_GLOBAL | SYM_FN | SYM_REJECTED_CONST else: _SYM_MASK[PK_VALUE]
  _possible_kinds(sm, mi, name) & mask
 
 // Names borrow stable declaration keys. Reset clears tables before the pool rewinds.
@@ -136,6 +138,8 @@ _has_kind(sm const *Sema, tmi uint, nm str, mask uint) bool:
  if (_possible_kinds(sm, tmi, nm) & mask) == 0: return false
  kinds = sm.import_syms.mods[tmi].get(nm) ?? 0
  (kinds & mask) != 0
+
+pkg rejected_const(sm const *Sema, mi uint, name str) bool: _has_kind(sm, mi, name, SYM_REJECTED_CONST)
 
 /// Validates explicit imports after all declarations are registered.
 validate_imports(sm *Sema) uses alloc mem io:
@@ -286,11 +290,11 @@ lookup_err_alias(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint use
 /// Sets `*out_ty` to target type if assignable global, else `tys.T_ERR` if handled as error.
 check_assign_sym(fc *chk.FnCtx, st Stmt, nm str, out_ty *uint) bool uses alloc mem io:
  sm = fc.sm
- if _has_kind(sm, fc.module, nm, SYM_CONST | SYM_CONST_ARR):
-  if fc.report: err_code(sm.ctx, "E114", st.file, st.line, st.col, join3(&sm.ctx.sp, "cannot assign to constant '", nm, "'"))
+ if _has_kind(sm, fc.module, nm, SYM_CONST | SYM_CONST_ARR | SYM_REJECTED_CONST):
+  if fc.report && !rejected_const(sm, fc.module, nm): err_code(sm.ctx, "E114", st.file, st.line, st.col, join3(&sm.ctx.sp, "cannot assign to constant '", nm, "'"))
   *out_ty = T_ERR
   return true
- itmi = resolve_imported(sm, fc.module, nm, PK_ASSIGN, st.file, st.line, st.col, fc.report)
+ itmi = resolve_imported(sm, fc.module, nm, PK_BODY_ASSIGN, st.file, st.line, st.col, fc.report)
  if itmi == NO: return false
  if itmi == IMP_AMBIG { *out_ty = T_ERR; return true }
  kbuf byte[128]
@@ -301,7 +305,7 @@ check_assign_sym(fc *chk.FnCtx, st Stmt, nm str, out_ty *uint) bool uses alloc m
   sm.einfo[st.a].r1 = gid
   *out_ty = sm.globals[gid].ty
   return true
- if fc.report: err_code(sm.ctx, "E114", st.file, st.line, st.col, join3(&sm.ctx.sp, "cannot assign to constant '", nm, "'"))
+ if fc.report && !rejected_const(sm, itmi, nm): err_code(sm.ctx, "E114", st.file, st.line, st.col, join3(&sm.ctx.sp, "cannot assign to constant '", nm, "'"))
  *out_ty = T_ERR
  true
 

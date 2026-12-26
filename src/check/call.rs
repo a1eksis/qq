@@ -81,7 +81,7 @@ impl Checker<'_> {
             self.expr_ty[call.callee.0 as usize] = gt;
             return Some(self.check_fn_ptr_call(ctx, gt, call));
         }
-        None
+        self.rejected_const_type(ctx, tmi, name, call.span).map(|_| self.check_args_untyped(ctx, call))
     }
 
     fn check_ident_call(&mut self, ctx: &mut FnCtx, name: &str, call: &CallSite<'_>) -> TyId {
@@ -107,7 +107,9 @@ impl Checker<'_> {
         if let Some(sid) = ctx.recv && let Some(rt) = self.try_method_call(ctx, None, sid, name, call) { return rt; }
         if let Some(eid) = ctx.recv_enum && let Some(rt) = self.try_enum_method_call(ctx, None, eid, name, call) { return rt; }
         if let Some(rt) = self.try_mod_call(ctx, ctx.module, name, call) { return rt; }
-        match self.resolve_imported_mod(ctx.module, name, call.span, ctx.report, Self::has_callable) {
+        match self.resolve_imported_mod(ctx.module, name, call.span, ctx.report, |s, m, n| {
+            s.has_callable(m, n) || s.has_rejected_const(m, n)
+        }) {
             Ok(Some(tmi)) => if let Some(rt) = self.try_mod_call(ctx, tmi, name, call) { return rt; },
             Err(()) => { return self.check_args_untyped(ctx, call); }
             Ok(None) => {}

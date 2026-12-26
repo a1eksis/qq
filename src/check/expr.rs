@@ -368,7 +368,7 @@ impl Checker<'_> {
             if ctx.report { self.expr_res.insert(id, ExprRes::ExternFn(eid)); }
             return Some(self.externs[eid.0 as usize].ret);
         }
-        None
+        self.rejected_const_type(ctx, tmi, name, span)
     }
 
     // Binding immutability and packed layout follow inline storage. Deep const

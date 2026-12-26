@@ -4,11 +4,20 @@ import std/str_scan
 import std/toml
 import std/unicode
 
-_valid_dec(s str,lead_zero bool) bool:
- if s.len==0||(!lead_zero&&s.len>1&&s[0]=='0'): return false
- prev_u=true
- for c in s { if '0'<=c<='9': prev_u=false elif c=='_' { if prev_u: return false; prev_u=true } else: return false }
- !prev_u
+// Zero means there was no valid decimal run. Other terminators remain for the caller.
+_dec_end(s str,p uint,lead_zero bool) uint:
+ n=s.len
+ if p>=n||s[p]-'0'>9: return 0
+ i=p+1
+ if !lead_zero&&s[p]=='0'&&i<n&&(s[i]-'0'<=9||s[i]=='_'): return 0
+ while i<n:
+  c=s[i]
+  if c-'0'<=9: i++
+  elif c=='_':
+   if n-i<2||s[i+1]-'0'>9: return 0
+   i+=2
+  else: break
+ i
 
 // An invalid pair yields 100, outside every two-digit field.
 _pair(s str,o uint) uint:
@@ -73,15 +82,19 @@ _bare_slow(v str) toml.ValKind:
  neg=v[0]=='-'; r=v[(if v[0]=='+'||neg: 1 else: 0)..]
  if r.len==0: return .none_
  if r=="inf"||r=="nan": return .float_
- dp=str.index_of_byte(r,'.') ?? r.len
- ep=if x=str.index_of_byte(r,'e'): x elif y=str.index_of_byte(r,'E'): y else: r.len
- if dp<r.len||ep<r.len:
-  ie=if dp<ep: dp else: ep
-  if !_valid_dec(r[..ie],false): return .none_
-  if dp<r.len { if ep<=dp+1||!_valid_dec(r[dp+1..ep],true): return .none_ }
-  if ep<r.len { es=ep+1; if es<r.len&&(r[es]=='+'||r[es]=='-'): es++; if !_valid_dec(r[es..],true): return .none_ }
+ p=_dec_end(r,0,false)
+ if p==0: return .none_
+ if p<r.len:
+  if r[p]=='.':
+   p=_dec_end(r,p+1,true)
+   if p==0: return .none_
+  if p<r.len:
+   if (r[p]|0x20)!='e': return .none_
+   p++
+   if p<r.len&&(r[p]=='+'||r[p]=='-'): p++
+   if _dec_end(r,p,true)!=r.len: return .none_
   return .float_
- if !_valid_dec(r,false): return .none_
+ if p<19: return .int_
  lim=if neg: 0x8000_0000_0000_0000 else: 0x7fff_ffff_ffff_ffff
  lq=lim/10; lr=lim%10; u=0
  for c in r { if c=='_': continue; d=(c-'0') as uint; if u>lq||(u==lq&&d>lr): return .none_; u=u*10+d }

@@ -50,11 +50,13 @@ def run(command, **kwargs):
 
 
 def build(compiler, source, output, *flags):
+    verify = "--verify-output" in flags
     receipt = output.with_suffix(".json")
+    receipt_args = ["--receipt", receipt] if verify else []
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
-    result = run([compiler, "build", *flags, "--receipt", receipt, "-o", output, source], env=env)
+    result = run([compiler, "build", *flags, *receipt_args, "-o", output, source], env=env)
     assert result.returncode == 0, result.stderr
-    if "--verify-output" in flags:
+    if verify:
         assert json.loads(receipt.read_text())["backend_verified"]
 
 

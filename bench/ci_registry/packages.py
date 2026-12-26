@@ -5,7 +5,7 @@ def suites(c):
         ("test_pkg_audit", c.sh),
         ("test_pkg_audit_completeness", c.sh),
         ("test_pkg_effects", c.sh),
-        ("test_pkg_link", c.sh),
+        ("test_pkg_link", c.both),
         ("test_pkg_live_path", c.both),
         ("test_pkg_manifest", c.sh),
         ("test_pkg_mvs", c.both),

@@ -3,7 +3,7 @@ use crate::lexer::TokKind;
 use crate::span::Span;
 use crate::types::is_scalar_type_name;
 
-use super::{BLOCK_OPTS, FrameOpts, IF_BLOCK_OPTS, IF_VAL_OPTS, MATCH_OPTS, Parser, VAL_BLOCK_OPTS, is_upper_ident};
+use super::{BLOCK_OPTS, FrameOpts, IF_BLOCK_OPTS, IF_VAL_OPTS, MATCH_OPTS, MAX_NEST, Parser, VAL_BLOCK_OPTS, is_upper_ident};
 
 pub(super) type ElifBranch = (Option<String>, ExprId, Vec<StmtId>);
 
@@ -72,13 +72,38 @@ impl Parser<'_> {
             }
             TokKind::Trust => if self.trust_has_expr_cont() { self.parse_expr_or_decl_stmt(start, false) } else { self.bump(); let is_arena = self.eat_arena(); let body = self.parse_block(); self.stmt(Stmt::Trust { is_arena, body }, start) }
             TokKind::With => self.parse_expr_or_decl_stmt(start, true),
-            TokKind::Use => { self.bump(); let (name, _) = self.expect_ident("variable name"); self.expect(&TokKind::Eq, "`=`"); let value = self.parse_assigned_value(); self.stmt(Stmt::UseBind { name, value }, start) }
+            TokKind::Use => self.parse_use(start),
             TokKind::If => self.parse_if(start),
             TokKind::While => self.parse_while(start),
             TokKind::For => self.parse_for(start),
             TokKind::Match => self.parse_match_in(start, false),
             _ => self.parse_expr_or_decl_stmt(start, false),
         }
+    }
+
+    fn parse_use(&mut self, start: Span) -> StmtId {
+        self.bump();
+        let (name, _) = self.expect_ident("variable name");
+        if !self.eat(&TokKind::Eq) {
+            let mark = self.save();
+            let annotation = self.cur().span;
+            // Bound speculative parsing to a short annotation on the current line.
+            let tokens = self.tokens;
+            let len = tokens.iter().skip(self.pos).take(64)
+                .take_while(|t| !t.nl_before && !matches!(t.kind, TokKind::Newline | TokKind::Semi)).count();
+            self.tokens = &tokens[..self.pos + len];
+            if self.depth < MAX_NEST / 2 && self.starts_explicit_type() { self.parse_type(); }
+            let hint = self.diags.items.len() == mark.diags_len && self.eat(&TokKind::Eq);
+            self.tokens = tokens;
+            if hint {
+                self.diags.error("E010", annotation, "'use name = value' infers its type. For a record, write 'use name = Type{field=value}'");
+            } else {
+                self.restore(mark);
+                self.expect(&TokKind::Eq, "`=`");
+            }
+        }
+        let value = self.parse_assigned_value();
+        self.stmt(Stmt::UseBind { name, value }, start)
     }
 
     fn parse_opt_return_val(&mut self) -> Option<ExprId> {

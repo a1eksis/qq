@@ -118,11 +118,29 @@ parse_stmt(p *Parser) uint uses alloc mem io:
      p.pos++
      bd = if p.at(TK_LBRACE) || p.at(TK_COLON): parse_block(p) else { pv = p.val_end; p.val_end = 0; one = parse_stmt(p); p.val_end = pv; p.one_id(one) }
      _mk_s(p, SK_DEFER, ln, col, bd.s, bd.n, 0)
-    TK_USE:
-     p.pos++; nm = p.expect_id("variable name"); _=p.expect(TK_EQ, "`=`"); bv = _assigned_value(p)
-     _mk_ss(p, SK_USE, ln, col, bv, 0, nm)
+    TK_USE: _parse_use(p, ln, col)
     _: _parse_expr_stmt(p, ln, col)
  p.depth--; r
+
+_parse_use(p *Parser, ln, col uint) uint:
+ p.pos++; nm = p.expect_id("variable name")
+ if !p.eat(TK_EQ):
+  mark = p.save(); annotation = p.cur(); toks = p.toks; n = 0
+  // Bound speculative parsing to a short annotation on the current line.
+  while n < 64 && p.pos + n < toks.len && p.peek(n).line == annotation.line && !(p.peek_kind(n) in TK_NL, TK_SEMI): n++
+  hint = false
+  if p.depth < MAX_NEST / 2:
+   p.toks = toks[0..p.pos+n]; p.ctx.silent = true
+   if p.starts_ty(): _ = p.parse_ty()
+   hint = p.ctx.errs == mark.errs && p.eat(TK_EQ)
+   p.ctx.silent = mark.silent; p.toks = toks
+  if hint:
+   err_code(p.ctx,"E010",p.file,annotation.line,annotation.col,"'use name = value' infers its type. For a record, write 'use name = Type{field=value}'")
+  else:
+   p.restore(mark)
+   _ = p.expect(TK_EQ, "`=`")
+ val = _assigned_value(p)
+ _mk_ss(p, SK_USE, ln, col, val, 0, nm)
 
 _opt_ret_val(p *Parser) uint:
  if p.at_stmt_end() || (p.peek_kind(0) in TK_COMMA, TK_RPAREN, TK_RBRACK, TK_ELSE, TK_ELIF): return NO

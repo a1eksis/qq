@@ -316,8 +316,9 @@ fn checked_cache_root(path: &Path) -> Result<PathBuf, String> {
 fn cache_path(pin: &str) -> Result<PathBuf, String> {
     let configured = cache_dir();
     let checked = checked_cache_root(&configured)?;
-    // Rooted Windows paths without a volume keep the working drive or share.
-    let cache = if cfg!(windows) && configured.has_root() && !configured.is_absolute() {
+    // Use the resolved macOS aliases and supply the volume for rooted Windows paths.
+    let rooted_windows = cfg!(windows) && configured.has_root() && !configured.is_absolute();
+    let cache = if cfg!(target_os = "macos") || rooted_windows {
         checked
     } else {
         configured

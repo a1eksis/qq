@@ -94,18 +94,19 @@ Asm.subs_imm(rd, rn, imm12 uint) uses alloc: emit(0xf1000000 | ((imm12 & 0xfff) 
 Asm.sub_imm_w(rd, rn, imm12 uint) uses alloc: emit(0x51000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
 Asm.add_imm_lsl12(rd, rn, imm12 uint) uses alloc: emit(0x91400000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd)
 
+encode_add_sub_imm(n uint) uint: if n <= 0xfff: n << 10 elif n <= 0xfff000 && (n & 0xfff) == 0: 0x00400000 | (n >> 2) else: ast.NO
+Asm.alu_imm(op, rd, rn, enc uint) uses alloc: emit(op | enc | (rn << 5) | rd)
+
 Asm.add_sub_const(rd, rn, n, sc uint, is_sub bool) uses alloc:
  bi = if is_sub: 0xd1000000 else: 0x91000000
  bx = if is_sub: 0xcb206000 else: 0x8b206000
+ enc = encode_add_sub_imm(n)
  if n == 0:
   if rd != rn: if rd != 31 && rn != 31: mov_reg(rd, rn) else: add_imm(rd, rn, 0)
- elif n <= 0xfff:
-  emit(bi | (n << 10) | (rn << 5) | rd)
- elif (n & 0xfff) == 0 && (n >> 12) <= 0xfff:
-  emit(bi | 0x00400000 | ((n >> 12) << 10) | (rn << 5) | rd)
+ elif enc != ast.NO: alu_imm(bi, rd, rn, enc)
  elif n <= 0xffffff:
-  emit(bi | 0x00400000 | ((n >> 12) << 10) | (rn << 5) | rd)
-  emit(bi | ((n & 0xfff) << 10) | (rd << 5) | rd)
+  alu_imm(bi, rd, rn, 0x00400000 | ((n >> 12) << 10))
+  alu_imm(bi, rd, rd, (n & 0xfff) << 10)
  else:
   mov_imm64(sc, n)
   emit(bx | (sc << 16) | (rn << 5) | rd)

@@ -147,6 +147,12 @@ _try_shift_lhs(g *AGen, op, enc, rd, lhs, rhs, cty uint) bool uses alloc mem:
  wenc = if ct_a == 64: enc else: enc & 0x7fffffff
  g.a.rrr_shift(wenc, rd, rr, 0, if la == BO_SHL: 0 elif ct_f: 2 else: 1, c.v); true
 
+_emit_add_sub_imm(g *AGen, rd, rn, op, cty, enc uint) uses alloc:
+ t = g.sm.tys[cty]; is_w = t.kind == tys.K_INT && t.a == 32 && !t.flag
+ base = if op == BO_SUB: 0xd1000000 else: 0x91000000
+ g.a.alu_imm(if is_w: base & 0x7fffffff else: base, rd, rn, enc)
+ if !is_w: norm_reg(g, rd, cty)
+
 /// Optimizes integer/float binary ops into immediate, pow2/magic div, ror, madd/fmadd, or shifted-reg ALU.
 try_bin_opt(g *AGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  ct = g.sm.tys[cty]
@@ -154,16 +160,21 @@ try_bin_opt(g *AGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  sg = ct.kind == tys.K_INT && ct.flag
  imm = small_imm(g.sm, rhs)
  if imm <= 0xfff:
-  if op == BO_ADD { lr = lhs_reg(g, lhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.add_imm_w(0, lr, imm); return true }; g.a.add_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
-  if op == BO_SUB { lr = lhs_reg(g, lhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.sub_imm_w(0, lr, imm); return true }; g.a.sub_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
+  if op == BO_ADD || op == BO_SUB { lr = lhs_reg(g, lhs); _emit_add_sub_imm(g, 0, lr, op, cty, imm << 10); return true }
   if op == BO_SHL { lr = lhs_reg(g, lhs); g.a.lsl_imm(0, lr, imm); norm_reg(g, 0, cty); return true }
   if op == BO_SHR { lr = lhs_reg(g, lhs); if sg { g.a.asr_imm(0, lr, imm); norm_reg(g, 0, cty) } else { g.a.lsr_imm(0, lr, imm) }; return true }
   if is_cmp(op) { lr = lhs_reg(g, lhs); g.a.cmp_imm(lr, imm); g.a.cset(0, int_cc(op, sg)); return true }
  if is_cmp(op) && sg && ct.a == 64 { nc = const_u64(g.sm, rhs); if nc.ok && nc.v >= 0xfffffffffffff001 { lr = lhs_reg(g, lhs); g.a.adds_imm(31, lr, 0 - nc.v); g.a.cset(0, int_cc(op, sg)); return true } }
- if op == BO_ADD { limm = small_imm(g.sm, lhs); if limm <= 0xfff { rr = lhs_reg(g, rhs); if ct.kind == tys.K_INT && !sg && ct.a == 32 { g.a.add_imm_w(0, rr, limm); return true }; g.a.add_imm(0, rr, limm); norm_reg(g, 0, cty); return true } }
+ if op == BO_ADD { limm = small_imm(g.sm, lhs); if limm <= 0xfff { rr = lhs_reg(g, rhs); _emit_add_sub_imm(g, 0, rr, op, cty, limm << 10); return true } }
  if ct.kind == tys.K_INT:
   if op == BO_SUB && small_imm(g.sm, lhs) == 0 { rr = lhs_reg(g, rhs); g.a.neg(0, rr); norm_reg(g, 0, cty); return true }
   c = const_u64(g.sm, rhs)
+  if op == BO_ADD || op == BO_SUB:
+   ai = if c.ok: a64_asm.encode_add_sub_imm(c.v) else: NO
+   if ai != NO { lr = lhs_reg(g, lhs); _emit_add_sub_imm(g, 0, lr, op, cty, ai); return true }
+   if op == BO_ADD:
+    lc = const_u64(g.sm, lhs); li = if lc.ok: a64_asm.encode_add_sub_imm(lc.v) else: NO
+    if li != NO { rr = lhs_reg(g, rhs); _emit_add_sub_imm(g, 0, rr, op, cty, li); return true }
   if op == BO_MUL:
    if c.ok && a64_peep.can_mul_const(c.v) { lr = lhs_reg(g, lhs); return a64_peep.try_mul_const(g, 0, lr, c.v, cty) }
    lc = const_u64(g.sm, lhs)
@@ -467,6 +478,7 @@ try_pinned_ao(g *AGen, pr, ao, rhs, tt uint) bool uses alloc mem:
   if qr != 0 { g.a.rrr(wenc, pr, pr, qr); return true }
   c = const_u64(g.sm, rhs)
   if c.ok:
+   if bo == BO_ADD || bo == BO_SUB { ai = a64_asm.encode_add_sub_imm(c.v); if ai != NO { _emit_add_sub_imm(g, pr, pr, bo, tt, ai); return true } }
    if bo == BO_AND || bo == BO_OR || bo == BO_XOR { le = a64_asm.encode_logical_imm(c.v); if le != NO { lb = if bo == BO_AND: 0x92000000 elif bo == BO_OR: 0xb2000000 else: 0xd2000000; g.a.log_imm(lb, pr, pr, le); return true } }
    if !is_w { hr = find_hoisted(g, c.v); if hr != 0 { g.a.rrr(enc, pr, pr, hr); return true } }
   if try_emit_simple(g, rhs, 17) { g.a.rrr(wenc, pr, pr, 17); return true }

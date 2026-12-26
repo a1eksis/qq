@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check AArch64 four-lane loop parity and counter-update shape."""
+"""Check AArch64 loop parity and the encodings of counter and scalar updates."""
 import argparse
 from pathlib import Path
 import re
@@ -49,10 +49,24 @@ probe_shadow() uint:
  for i..8: total += 1
  i * 100 + total
 
+probe_pages(n, x uint) uint:
+ for i..n:
+  x += 4096
+  x ^= i
+  x -= 0xfff000
+ x
+probe_page_left(x uint) uint: 0xfff000 + x
+probe_page_sub32(x word) word: x - 0x100000
+probe_page_gap(x uint) uint: x + 0x1000000
+
 main() uses io alloc:
  for n..12:
   io.println(f"{n}:{probe_dead(n)}:{probe_live(n)}:{probe_nested(n)}:{probe_iv_derived(n)}:{probe_iv_later_index(n)}")
  io.println(f"shadow:{probe_shadow()}")
+ seeds uint[4] = [0, 4095, 0xffffffff, 0xfffffffffffff000]
+ for n..12:
+  x = seeds[n & 3]
+  io.println(f"{probe_pages(n, x)}:{probe_page_left(x)}:{probe_page_sub32(x as word)}:{probe_page_gap(x)}")
 '''
 
 
@@ -65,6 +79,16 @@ def expected_output() -> str:
             f"{n * (4 * n + 17)}"
         )
     rows.append("shadow:7708")
+    mask = (1 << 64) - 1
+    for n in range(12):
+        x = (0, 4095, 0xFFFFFFFF, 0xFFFFFFFFFFFFF000)[n & 3]
+        total = x
+        for i in range(n):
+            total = ((((total + 4096) & mask) ^ i) - 0xFFF000) & mask
+        rows.append(
+            f"{total}:{(0xFFF000 + x) & mask}:{(x - 0x100000) & 0xFFFFFFFF}:"
+            f"{(x + 0x1000000) & mask}"
+        )
     return "\n".join(rows) + "\n"
 
 
@@ -103,6 +127,11 @@ def counter_steps(assembly: str) -> list[int]:
                 steps.append(int(amount.group(1), 0))
         loops.append((len(body), steps))
     return max(loops, default=(0, []))[1]
+
+
+def alu_immediates(assembly: str) -> set[int]:
+    words = re.findall(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s", assembly, re.MULTILINE)
+    return {int(word, 16) & 0xFFFFFC00 for word in words}
 
 
 def main() -> int:
@@ -147,10 +176,19 @@ def main() -> int:
                     [_objdump_cmd(), "-d", f"--disassemble-symbols={name}", str(binary)],
                     cwd=ROOT, text=True)
                 shapes[name] = counter_steps(assembly)
+            for name, encodings in (
+                ("probe_pages", {0x91400400, 0xD17FFC00}),
+                ("probe_page_left", {0x917FFC00}),
+                ("probe_page_sub32", {0x51440000}),
+            ):
+                assembly = subprocess.check_output(
+                    [_objdump_cmd(), "-d", f"--disassemble-symbols={name}", str(binary)],
+                    cwd=ROOT, text=True)
+                assert encodings <= alu_immediates(assembly), (name, assembly)
         assert shapes["probe_dead"] == [4], shapes
         for name in ("probe_live", "probe_nested", "probe_iv_later_index"):
             assert shapes[name] == [1, 1, 1, 1], (name, shapes[name])
-    print(f"PASS AArch64 loop parity for n=0..11 and outer shadow counter steps {shapes}")
+    print(f"PASS verified AArch64 loop parity, shifted-immediate updates, and counter steps {shapes}")
     return 0
 
 

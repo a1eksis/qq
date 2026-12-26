@@ -8,6 +8,7 @@ import statistics
 import subprocess
 import tempfile
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 
 from build import HERE, ROOT, SOURCES, build, build_qq, digest, snapshot
@@ -39,6 +40,11 @@ def prepare(args):
     (work / "prepared.json").write_text(json.dumps(info, indent=2) + "\n")
     for mode, stats in info["corpus"]["tiers"].items():
         print(f"{mode} searches {stats['files']:,} files and {stats['bytes']:,} bytes")
+
+
+def read_prepared(path):
+    data = path.read_bytes()
+    return json.loads(data), sha256(data).hexdigest()
 
 
 def verify(work, info):
@@ -169,9 +175,9 @@ def measure(args):
     if args.blocks < 1 or args.batch <= 0:
         raise ValueError("Use positive block and batch counts")
     prepared = work / "prepared.json"
-    info = json.loads(prepared.read_text())
+    info, prepared_sha256 = read_prepared(prepared)
     rounds = dict.fromkeys(TIERS, args.blocks * BLOCK)
-    cohort = dict(host=host(cpus, work), prepared_sha256=digest(prepared), rounds=rounds)
+    cohort = dict(host=host(cpus, work), prepared_sha256=prepared_sha256, rounds=rounds)
     verify(work, info)
     cohort["pcre2_runtime"] = pcre2_runtime(work)
     os.environ.update(GOMAXPROCS=str(len(cpus)), BLOOD_THREADS=str(len(cpus)))
@@ -200,14 +206,14 @@ def measure(args):
 def report(args):
     work = args.work.resolve()
     prepared = work / "prepared.json"
-    info = json.loads(prepared.read_text())
+    info, prepared_sha256 = read_prepared(prepared)
     verify(work, info)
     first = work / "runs/byte-literal-warm.jsonl"
     if not first.is_file():
         raise ValueError("Run the byte literal warm case before reporting")
     cohort = json.loads(first.read_text().splitlines()[0])["cohort"]
     rounds = cohort["rounds"]["byte"]
-    if (cohort["prepared_sha256"] != digest(prepared) or rounds < BLOCK or rounds % BLOCK
+    if (cohort["prepared_sha256"] != prepared_sha256 or rounds < BLOCK or rounds % BLOCK
             or cohort["rounds"] != dict.fromkeys(TIERS, rounds)):
         raise ValueError("Incompatible measurements")
     if cohort.get("pcre2_runtime") != pcre2_runtime(work):

@@ -206,14 +206,21 @@ main() int uses alloc io:
     run([work / "stream", "./" * 1800 + "wide"], work, settings)
 
 
+def locate_wine64():
+    if platform.system() != "Linux":
+        return None
+    wine = Path(shutil.which("wine64") or "/usr/lib/wine/wine64")
+    return wine if wine.is_file() else None
+
+
 def windows_aliases(qq, tmp, settings):
     source = tmp / "alias.qq"
     source.write_text(WINDOWS)
     exe = tmp / "alias.exe"
     run([qq, "build", "--release", "-t", "x86_64-windows", "--verify-output",
          "-o", exe, source], tmp, settings)
-    wine = shutil.which("wine64") or "/usr/lib/wine/wine64"
-    if platform.system() != "Linux" or not Path(wine).is_file():
+    wine = locate_wine64()
+    if wine is None:
         print("SKIP Windows execution requires Wine64 on Linux")
         return
     # Exercise a volume root instead of Wine's synthetic mapping of the Unix root.
@@ -231,7 +238,7 @@ def windows_aliases(qq, tmp, settings):
         assert (work / "different").read_bytes() == b"same"
         assert not os.path.samefile(work / "src", work / "different")
     finally:
-        server = Path(wine).with_name("wineserver64")
+        server = wine.with_name("wineserver64")
         if server.is_file():
             run([server, "-k"], work, private, expect=None)
     print("PASS Windows file aliases and walk roots under Wine64")
@@ -368,13 +375,14 @@ main() int uses io alloc:
 
 
 def windows_remove_extended(qq, tmp, settings):
-    wine = Path("/usr/lib/wine/wine64")
-    if platform.system() != "Linux" or not wine.is_file():
-        return
     source = tmp / "remove_extended.qq"
     source.write_text(WINDOWS_REMOVE)
     exe = tmp / "remove_extended.exe"
     run([qq, "build", "--release", "-t", "x86_64-windows", "--verify-output", "-o", exe, source], tmp, settings)
+    wine = locate_wine64()
+    if wine is None:
+        print("SKIP extended Windows path execution requires Wine64 on Linux. PE build passed.")
+        return
     prefix = tmp / "wineprefix"
     work = prefix / "drive_c/qq-remove"
     (work / "erase/sub").mkdir(parents=True)

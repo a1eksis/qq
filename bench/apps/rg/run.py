@@ -81,6 +81,24 @@ def host(cpus, work):
                 siblings=siblings, pagesize=os.sysconf("SC_PAGE_SIZE"))
 
 
+def pcre2_runtime(work):
+    """Resolve the dynamic dependency from the same directory as the samples."""
+    cwd = work / "linux"
+    prefix = "libpcre2-8.so.0 => "
+    libraries = {}
+    for name in ("c", "zig"):
+        exe = work / "bin" / name
+        lines = subprocess.check_output(["ldd", exe], cwd=cwd, text=True,
+                                        env=dict(os.environ, LC_ALL="C"), timeout=15).splitlines()
+        paths = [line.strip()[len(prefix):].rpartition(" (0x")[0]
+                 for line in lines if line.strip().startswith(prefix)]
+        if len(paths) != 1 or not paths[0]:
+            raise ValueError(f"Cannot resolve the runtime PCRE2 library for {name}")
+        path = (cwd / paths[0]).resolve(strict=True)
+        libraries[name] = dict(path=str(path), sha256=digest(path))
+    return libraries
+
+
 def sample(work, name, mode, query, cache, cpus, expected, file_count):
     exe = work / "bin" / name
     command = checks.command(exe, name, len(cpus), mode, fixtures.QUERIES[query])
@@ -155,6 +173,7 @@ def measure(args):
     rounds = dict.fromkeys(TIERS, args.blocks * BLOCK)
     cohort = dict(host=host(cpus, work), prepared_sha256=digest(prepared), rounds=rounds)
     verify(work, info)
+    cohort["pcre2_runtime"] = pcre2_runtime(work)
     os.environ.update(GOMAXPROCS=str(len(cpus)), BLOOD_THREADS=str(len(cpus)))
     (work / "runs").mkdir(exist_ok=True)
     for path in (work / "runs").glob("*.jsonl"):
@@ -167,6 +186,8 @@ def measure(args):
     verify(work, info)
     if digest(prepared) != cohort["prepared_sha256"]:
         raise ValueError("Prepared manifest changed during measurement")
+    if pcre2_runtime(work) != cohort["pcre2_runtime"]:
+        raise ValueError("Runtime PCRE2 libraries changed during measurement")
     for dest, done, pending in records:
         if not pending:
             continue
@@ -189,6 +210,8 @@ def report(args):
     if (cohort["prepared_sha256"] != digest(prepared) or rounds < BLOCK or rounds % BLOCK
             or cohort["rounds"] != dict.fromkeys(TIERS, rounds)):
         raise ValueError("Incompatible measurements")
+    if cohort.get("pcre2_runtime") != pcre2_runtime(work):
+        raise ValueError("Runtime PCRE2 libraries differ from the measurement cohort")
     results = []
     for mode, programs in TIERS.items():
         for k in fixtures.QUERIES:

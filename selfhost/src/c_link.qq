@@ -1,5 +1,5 @@
 /// Deterministic parallel multi-TU C11 compilation, C linking, and `-l`/`-L` linker flags.
-import pkg_link_stage.*; import pool.*
+import pkg_link_stage.*; import pool.*; import std/sort
 
 /// Validates a `-l` library name (non-empty, no leading `-`, ASCII safe chars, no path separators).
 valid_link_lib(s str) bool:
@@ -139,6 +139,48 @@ _worker(arg uint) uses io alloc mem sync:
   if rc != 0:
    mutex_lock(job.mu); job.failed = 1; mutex_unlock(job.mu); return
 
+struct _ChunkRank: weight, index uint
+
+_cmp_chunk(a,b _ChunkRank) int:
+ if a.weight != b.weight: return if a.weight > b.weight: -1 else: 1
+ if a.index < b.index: -1 elif a.index > b.index: 1 else: 0
+
+_sort_full_rank(weights const []uint, ord *Vec<uint>) uses alloc:
+ n=weights.len
+ // Equal weights keep their original order so unit placement stays identical.
+ use ranks = vec.with_cap<_ChunkRank>(n)
+ for ci,w in weights: ranks.push(_ChunkRank{weight=w index=ci})
+ sort.sort_by(ranks[..], _cmp_chunk)
+ for i,rank in ranks: ord[i] = rank.index
+
+_chunk_order(weights const []uint, ord *Vec<uint>) uses alloc:
+ n = weights.len
+ for ci..n: ord.push(ci)
+ // Keep insertion sort for small and nearly sorted inputs.
+ limit = if n > 1024: n else: 1024
+ shifts = 0
+ for i in 1..n:
+  kw = weights[i]; j = i
+  while j > 0:
+   prev = ord[j - 1]
+   if weights[prev] >= kw: break
+   ord[j] = prev; j--
+  if j == i: continue
+  ord[j] = i
+  shifts += i - j
+  if shifts > limit: break
+ if shifts <= limit: return
+
+ // Pack descending weight and ascending index when both fit in a word.
+ bits = 64 - clz(n - 1)
+ limit_weight = 0xffff_ffff_ffff_ffff >> bits
+ mask = (1 << bits) - 1
+ for i,w in weights:
+  if w > limit_weight { _sort_full_rank(weights, ord); return }
+  ord[i] = ((limit_weight - w) << bits) | i
+ sort.slice_u64(ord[..])
+ for i..n: ord[i] &= mask
+
 /// Splits large self-contained C11 source into deterministic TUs and compiles them in parallel.
 /// Returns `1` on success, `-1` on compile/link error, or `0` to fall back to single-TU compilation.
 compile_split(sp *Pool, c_src, stage_dir, link_out, oflag str, is_mac, is_win, need_pthread bool, compiler, link_dirs, link_libs, bundle_objects const []str) int uses io alloc mem sync:
@@ -248,12 +290,14 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, oflag str, is_mac, is_win, n
  n_units = if n_ch < _NUM_UNITS: n_ch else: _NUM_UNITS
  if n_units < 2: return 0
  use ord = vec.with_cap<uint>(n_ch)
- for ci..n_ch: ord.push(ci)
- // Deterministic insertion sort of chunks by descending byte size (stable on ties).
- for i in 1..n_ch:
-  k = ord[i]; kw = ch_w[k]; j = i
-  while j > 0 && ch_w[ord[j - 1]] < kw { ord[j] = ord[j - 1]; j-- }
-  ord[j] = k
+ if n_ch < 96:
+  for ci..n_ch: ord.push(ci)
+  // Deterministic insertion sort of chunks by descending byte size (stable on ties).
+  for i in 1..n_ch:
+   k = ord[i]; kw = ch_w[k]; j = i
+   while j > 0 && ch_w[ord[j - 1]] < kw { ord[j] = ord[j - 1]; j-- }
+   ord[j] = k
+ else: _chunk_order(ch_w[..], &ord)
 
  use loads = vec.zeros<uint>(n_units)
  loads[0] = u0_pre.len + (c_src.len - defs_end)

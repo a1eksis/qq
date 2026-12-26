@@ -138,22 +138,8 @@ poison_stack(vm *Vm, lo, hi uint) uses alloc mem:
  clear_stack_init(vm, lo, hi)
  _fill_poison(vm.mem.ptr + (lo - MEM_BASE), hi - lo)
 
-mark_live(vm *Vm, ptr, delta, len uint, live bool):
- if len == 0: return
- b = ptr + delta - vm.heap_start; e = b + len
- while b < e && (b & 7) != 0:
-  m = (1 << (b & 7)) as byte
-  if live: vm.heap_live[b >> 3] = vm.heap_live[b >> 3] | m else: vm.heap_live[b >> 3] = vm.heap_live[b >> 3] & (m ^ 0xff)
-  b++
- while b < e && (e & 7) != 0:
-  e--; m = (1 << (e & 7)) as byte
-  if live: vm.heap_live[e >> 3] = vm.heap_live[e >> 3] | m else: vm.heap_live[e >> 3] = vm.heap_live[e >> 3] & (m ^ 0xff)
- bi = b >> 3; ei = e >> 3; fill = if live: 0xff as byte else: 0
- while bi < ei { vm.heap_live[bi] = fill; bi++ }
-
 poison_range(vm *Vm, ptr, delta, len uint) uses mem:
  if len == 0: return
- mark_live(vm, ptr, delta, len, false)
  mark_init(vm, ptr + delta, len, false)
  _fill_poison(vm.mem.ptr + (ptr + delta - MEM_BASE), len)
 
@@ -211,9 +197,6 @@ vm_alloc(vm *Vm, sz uint) uint uses alloc mem:
  if base <= MEM_END && need + _REDZONE <= MEM_END - base:
   p = vm_bump(vm, need + _REDZONE, 16)
   if vm.flow != FL_NONE: return 0
-  bm = ((vm.hp - vm.heap_start) + 7) >> 3
-  vm.heap_live.grow_zeros(bm)
-  mark_live(vm, p, 0, sz, true)
   mark_init(vm, p, sz, false)
   if vm.mt != 0: interp_mt.clear_race(vm, p, sz)
   vm.last_ci = vm.chunks.len
@@ -225,7 +208,6 @@ vm_alloc(vm *Vm, sz uint) uint uses alloc mem:
  if ci != NO:
   c = vm.chunks[ci]
   vm.chunks[ci].live = true; vm.chunks[ci].len = sz
-  mark_live(vm, c.off, 0, sz, true)
   mark_init(vm, c.off, sz, false)
   if vm.mt != 0: interp_mt.clear_race(vm, c.off, sz)
   vm.last_ci = ci
@@ -265,7 +247,7 @@ vm_realloc(vm *Vm, p, sz uint, rprov uint = 0) uint uses alloc mem:
    poison_range(vm, p, sz, old_len - sz)
    if vm.mt != 0: interp_mt.clear_race(vm, p + sz, old_len - sz)
   elif sz > old_len:
-   mark_live(vm, p, old_len, sz - old_len, true); mark_init(vm, p + old_len, sz - old_len, false)
+   mark_init(vm, p + old_len, sz - old_len, false)
    if vm.mt != 0: interp_mt.clear_race(vm, p + old_len, sz - old_len)
    if vm.borrows != 0: interp_borrows.on_realloc_inplace(vm, ci, p, old_len, sz)
   else:

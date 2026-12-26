@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check missing function results, their fallthrough sites and suggested repairs."""
+"""Check missing results, their fallthrough sites and suggested repairs."""
 
 import argparse
 import json
@@ -39,6 +39,13 @@ CASES = (
      "\n if c: return n", "\n if c: return n\n 0"),
 )
 
+OWNED = (
+    (LEAF + "f(c bool) uint uses mem:\n x=match c { true: Leaf{3} }\n x.n\n", (4, 4),
+     "true: Leaf{3} }", "true: Leaf{3} false: Leaf{4} }"),
+    (LEAF + "take(x Leaf) uint uses mem: x.n\nf(n uint) uint uses mem: take(match n { 1: Leaf{3} })\n",
+     (4, 31), "1: Leaf{3} }", "1: Leaf{3} _: Leaf{4} }"),
+)
+
 ACCEPTED = """partial_zero(c bool) uint: match c { true: 1 }
 unreachable() uint:
  return 3
@@ -61,36 +68,47 @@ def check(binary, tmp, settings):
         return subprocess.run([binary, "check", "--no-cache", *args, "main.qq"],
                               cwd=tmp, env=settings, capture_output=True, text=True, timeout=30)
 
-    for name, source, (line, col), signature_line, hint, old, new in CASES:
-        msg = f"function '{name}' must return a value on all paths ({hint})"
-        reason = "result required by this function"
+    def reject(source, line, col, msg, signature_line=None):
         report = run(source, "--json")
         assert report.returncode == 1, (source, report)
         data = json.loads(report.stdout)
         assert data["ok"] is False and len(data["errors"]) == 1, (source, data)
+        expected = {"code": "E116", "file": "main.qq", "line": line, "col": col, "msg": msg}
+        brief = f"main.qq:{line}:{col} E116 {msg}"
+        reason = "result required by this function"
+        if signature_line is not None:
+            expected["origin"] = {"file": "main.qq", "line": signature_line, "col": 1, "reason": reason, "chain": []}
+            brief += f" (origin at {signature_line}:1)"
         error = data["errors"][0]
         error.pop("level", None)
-        assert error == {
-            "code": "E116", "file": "main.qq", "line": line, "col": col, "msg": msg,
-            "origin": {"file": "main.qq", "line": signature_line, "col": 1, "reason": reason, "chain": []},
-        }, (source, error)
+        assert error == expected, (source, error)
 
         plain = run(source)
         assert plain.returncode == 1, (source, plain)
         plain_output = plain.stdout + plain.stderr
         assert f"main.qq:{line}:{col}: error[E116]: {msg}" in plain_output, plain_output
-        assert f"main.qq:{signature_line}:1: note: {reason}" in plain_output, plain_output
+        if signature_line is not None:
+            assert f"main.qq:{signature_line}:1: note: {reason}" in plain_output, plain_output
         compact = run(source, "--compact")
         assert compact.returncode == 1, (source, compact)
-        brief = f"main.qq:{line}:{col} E116 {msg} (origin at {signature_line}:1)"
         assert (compact.stdout + compact.stderr).strip() == brief, compact
 
-        assert source.count(old) == 1, source
-        repaired = run(source.replace(old, new), "--json")
-        assert repaired.returncode == 0 and json.loads(repaired.stdout) == {"ok": True}, (source, repaired)
+    def accept(source):
+        report = run(source, "--json")
+        assert report.returncode == 0 and json.loads(report.stdout) == {"ok": True}, (source, report)
 
-    accepted = run(ACCEPTED, "--json")
-    assert accepted.returncode == 0 and json.loads(accepted.stdout) == {"ok": True}, accepted
+    for name, source, (line, col), signature_line, hint, old, new in CASES:
+        msg = f"function '{name}' must return a value on all paths ({hint})"
+        reject(source, line, col, msg, signature_line)
+        assert source.count(old) == 1, source
+        accept(source.replace(old, new))
+
+    for source, (line, col), old, new in OWNED:
+        reject(source, line, col, f"owning expression must yield a value on all paths ({MATCH})")
+        assert source.count(old) == 1, source
+        accept(source.replace(old, new))
+
+    accept(ACCEPTED)
     enum = run(ENUM, "--json")
     assert enum.returncode == 1, enum
     errors = json.loads(enum.stdout)["errors"]
@@ -109,7 +127,7 @@ def main():
         settings = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE_DIR=str(tmp / "cache"))
         for binary in (args.qqc, args.qq):
             check(binary.resolve(), tmp, settings)
-    print(f"{len(CASES)} missing result diagnostics and repairs passed on both compilers")
+    print(f"{len(CASES) + len(OWNED)} missing result diagnostics and repairs passed on both compilers")
 
 
 if __name__ == "__main__":

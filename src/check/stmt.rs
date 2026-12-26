@@ -437,7 +437,7 @@ impl Checker<'_> {
 
     pub(super) fn check_value_block(&mut self, arena: &Arena, id: ExprId, ty: TyId) {
         if !self.expr_exits(arena, id, true) && self.zero_closes(ty, &mut Vec::new()) {
-            self.diags.error("E116", arena.get_expr(id).1, "owning expression must yield a value on all paths");
+            self.missing_owner_result(arena, id);
         }
     }
 

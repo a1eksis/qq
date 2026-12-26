@@ -141,6 +141,12 @@ pub struct Fix {
     pub new: String,
 }
 
+impl Fix {
+    pub(crate) fn matches_source(&self, src: &str) -> bool {
+        self.old != self.new && src.get(self.at..).is_some_and(|s| s.starts_with(&self.old))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EffectOrigin {
     pub span: Span,
@@ -257,7 +263,7 @@ impl DiagBag {
                 let via = if orig.chain.len() > 1 { format!(" (via {})", orig.chain.join(" -> ")) } else { String::new() };
                 out.push_str(&format!("{}:{line}:{col}: note: {}{}\n", terminal_esc(&file.name), terminal_esc(&orig.reason), terminal_esc(&via)));
             }
-            if let Some(ref fx) = d.fix {
+            if let Some(ref fx) = d.fix && fx.matches_source(&f.src) {
                 let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", terminal_esc(&fx.old)) };
                 out.push_str(&format!("fix (line {}, byte {}): {what} `{}`\n", if fx.line == 0 { line } else { fx.line }, fx.at, terminal_esc(&fx.new)));
             }
@@ -319,7 +325,7 @@ impl DiagBag {
             if let Some(ref h) = d.hint {
                 let _ = write!(out, ",\"suggest\":{{\"p\":[{},{}],\"s\":\"{}\"}}", d.span.start, d.span.end, json_esc(h));
             }
-            if let Some(ref fx) = d.fix {
+            if let Some(ref fx) = d.fix && sm.files.get(d.span.file.0 as usize).is_some_and(|f| fx.matches_source(&f.src)) {
                 let at = fx.at;
                 let _ = write!(out,
                     ",\"fix\":{{\"line\":{},\"p\":[{at},{}],\"old\":\"{}\",\"new\":\"{}\"}}",

@@ -111,7 +111,7 @@ pub(super) fn apply_fixes(sm: &mut SourceMap, diags: &DiagBag, files: &[PathBuf]
                     marks.extend(pair.into_iter().filter(|(_, text)| !text.is_empty()).map(|(at, text)| Mark { at, end: at, code: d.code, text }));
                 }
             } else if (fx.old.is_empty() || d.code == "E010" || d.code == "E016" || (d.code == "E017" && fx.old == ":" && matches!(fx.new.as_str(), "" | " ")))
-                && f.src.get(fx.at..).is_some_and(|s| s.starts_with(&fx.old)) && seen.insert((fx.at, d.code))
+                && fx.matches_source(&f.src) && seen.insert((fx.at, d.code))
             {
                 marks.push(Mark { at: fx.at, end: fx.at + fx.old.len(), code: d.code, text: &fx.new });
             }

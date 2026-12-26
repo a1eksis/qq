@@ -191,16 +191,27 @@ def check(qq, stage0, wd):
         expected = (parts[0] + "".join(a + b for a, b in zip(inserts, parts[1:]))).encode()
         path.write_bytes(raw)
         plan = report(qq, 1, "--fix", "--dry-run")
+        def fixes(q, dry):
+            assert dry["errors"] == report(q, 1)["errors"], dry
+            records = set()
+            for e in dry["errors"]:
+                if "fix" not in e:
+                    continue
+                fix = e["fix"]
+                assert isinstance(fix, dict), (q, fix)
+                lo, hi = fix["p"]
+                assert 0 <= lo <= hi <= len(raw) and raw[lo:hi] == fix["old"].encode(), fix
+                assert fix["line"] == raw.count(b"\n", 0, lo) + 1 and fix["new"] != fix["old"], fix
+                records.add((e["code"], e["line"], e["col"], lo, hi, fix["old"], fix["new"]))
+            # Multiple generic instantiations can advertise the same source edit.
+            assert len(records) == dry["fixed"], dry
+            return records
+
+        planned_fixes = fixes(qq, plan)
         if stage0:
             dry = report(stage0, 1, "--fix", "--dry-run")
-            assert dry["errors"] == report(stage0, 1)["errors"]
             assert dry["edits"] == plan["edits"] and dry["fixed"] == plan["fixed"], (dry, plan)
-            for row in dry["errors"]:
-                fix = row.get("fix")
-                if fix:
-                    lo, hi = fix["p"]
-                    assert 0 <= lo <= hi <= len(raw) and raw[lo:hi] == fix["old"].encode()
-                    assert fix["new"] != fix["old"]
+            assert fixes(stage0, dry) == planned_fixes, (dry, plan)
         assert path.read_bytes() == raw
         got, last = raw, len(raw) + 1
         for edit in plan["edits"]:
@@ -370,6 +381,15 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
     verify('main():\n @x = 1\n _=x\n', "", old="mut ")
     verify('@add(a, b uint) uint: a + b\nmain(): _=add(1, 2)\n', "", old="func ")
     verify('f(x uint):\n match x:\n  1: _=x\n  _@\n', ": {}", old=":")
+    # Parser fixes are withheld when the reconstructed prefix differs from source.
+    for raw in (b"func\tadd(a uint) uint: a\n", b"f():\n let\tmut x=1\n _=x\n"):
+        path.write_bytes(raw)
+        for q in filter(None, (qq, stage0)):
+            plain = report(q, 1)
+            err, = plain["errors"]
+            assert err["code"] == "E010" and "fix" not in err, plain
+            assert report(q, 1, "--fix", "--dry-run") == plain
+            assert path.read_bytes() == raw
     # Deduplicated single errors on fallible else and map["k"].
     for src, code in (
         ("g() uint!bad: fail bad\nf(): x = g() else return\n", "E116"),

@@ -30,6 +30,10 @@ f(dst **uint) uses state {
  _="é"; keep(dst=dst, pad="界", x=&n)
 }
 """
+WARN_SOURCE = """import std/vec
+make() vec.Vec<str> uses alloc { v=vec.new<str>(); v.push("text"); v }
+read() str uses alloc: make()[0]
+"""
 ALIAS_SITES = ((None, 2, "&x)"), ("origin", 2, "&x,"))
 CASES = (
     ("unicode_alias.qq", E132, "E132", ALIAS_SITES),
@@ -46,12 +50,12 @@ CASES = (
 HEADER = re.compile(rb"^([^:]+):(\d+):(\d+): ((?:error\[\w+\]|note): .+)$")
 
 
-def run(binary: Path, cwd: Path, name: str, *flags: str) -> subprocess.CompletedProcess:
+def run(binary: Path, cwd: Path, name: str, *flags: str, status: int = 1) -> subprocess.CompletedProcess:
     result = subprocess.run(
         [binary, "check", "--no-cache", *flags, name],
         cwd=cwd, capture_output=True, env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=20,
     )
-    assert result.returncode == 1, (binary, name, result.returncode, result.stdout, result.stderr)
+    assert result.returncode == status, (binary, name, result.returncode, result.stdout, result.stderr)
     return result
 
 
@@ -65,6 +69,14 @@ def text_headers(result: subprocess.CompletedProcess, name: str) -> list[tuple[i
     ]
 
 
+def baseline_json(result: subprocess.CompletedProcess) -> dict:
+    report = json.loads(result.stdout)
+    for group, level in (("errors", "error"), ("warnings", "warning")):
+        for diag in report.get(group, []):
+            diag.setdefault("level", level)
+    return report
+
+
 def check_case(qq: Path, qqc: Path, wd: Path, baseline: Path | None, case: tuple) -> None:
     name, src, code, sites = case
     (wd / name).write_bytes(src.encode())
@@ -73,16 +85,13 @@ def check_case(qq: Path, qqc: Path, wd: Path, baseline: Path | None, case: tuple
 
     json_runs = [run(exe, wd, name, "--json") for exe in (qqc, qq)]
     assert not any(p.stderr for p in json_runs), (name, json_runs)
+    reports = [json.loads(p.stdout) for p in json_runs]
     if baseline:
         old = run(baseline, wd, name, "--json")
-        assert (old.stdout, old.stderr) == (json_runs[1].stdout, json_runs[1].stderr), name
-    reports = [json.loads(p.stdout) for p in json_runs]
-    for report in reports:
-        for diag in report["errors"]:
-            diag.pop("level", None)
+        assert (baseline_json(old), old.stderr) == (reports[1], json_runs[1].stderr), name
     assert reports[0] == reports[1], (name, reports)
     diag, = reports[1]["errors"]
-    assert diag["code"] == code
+    assert (diag["code"], diag["level"]) == (code, "error"), diag
     for key, line, needle in sites:
         text = src.split("\n")[line - 1]
         before = text.index(needle)
@@ -105,6 +114,21 @@ def check_deferred_output(qq: Path, qqc: Path, wd: Path) -> None:
         assert b"(origin at 2:25)" in compact.stdout, compact
 
 
+def check_warning(qq: Path, qqc: Path, wd: Path, baseline: Path | None) -> None:
+    name = "owner_warning.qq"
+    (wd / name).write_text(WARN_SOURCE)
+    reports = []
+    for binary in (qqc, qq, *([baseline] if baseline else [])):
+        result = run(binary, wd, name, "--warn-leaks", "--json", status=0)
+        assert not result.stderr, result
+        report = baseline_json(result) if binary == baseline else json.loads(result.stdout)
+        assert report["ok"] and not report.get("errors"), report
+        diag, = report["warnings"]
+        assert (diag["code"], diag.get("level")) == ("E131", "warning"), diag
+        reports.append(report)
+    assert all(report == reports[0] for report in reports[1:]), reports
+
+
 def check_unavailable(qq: Path, wd: Path, baseline: Path | None) -> None:
     (wd / "invalid.qq").write_bytes(b"f() { _=\xff }\n")
     for name in ("invalid.qq", "missing.qq"):
@@ -112,10 +136,15 @@ def check_unavailable(qq: Path, wd: Path, baseline: Path | None) -> None:
             result = run(qq, wd, name, *flags)
             if baseline:
                 old = run(baseline, wd, name, *flags)
-                assert (result.stdout, result.stderr) == (old.stdout, old.stderr), name
+                if flags:
+                    assert json.loads(result.stdout) == baseline_json(old) and result.stderr == old.stderr, name
+                else:
+                    assert (result.stdout, result.stderr) == (old.stdout, old.stderr), name
             if flags:
                 diag, = json.loads(result.stdout)["errors"]
-                assert (diag["code"], diag["file"], diag["line"], diag["col"]) == ("E001", "<input>", 1, 1)
+                assert (diag["level"], diag["code"], diag["file"], diag["line"], diag["col"]) == (
+                    "error", "E001", "<input>", 1, 1,
+                ), diag
             else:
                 assert result.stderr.startswith(b"<input>:1:1: error[E001]: "), result.stderr
 
@@ -133,8 +162,9 @@ def main() -> None:
         for case in CASES:
             check_case(qq, qqc, wd, baseline, case)
         check_deferred_output(qq, qqc, wd)
+        check_warning(qq, qqc, wd, baseline)
         check_unavailable(qq, wd, baseline)
-    print(f"PASS {len(CASES)} paired column fixtures and 2 unavailable sources")
+    print(f"PASS {len(CASES)} paired column fixtures, warning severity and 2 unavailable sources")
 
 
 if __name__ == "__main__":

@@ -204,10 +204,10 @@ _fix_json(raw str,li const *sigs.LineIdx,d const *Diag,sb *Buf) uses alloc:
   sb.push(_fix_prefix(d.fix_kind)); sigs.push_json_esc(sb,d.fix_arg)
  sb.push("\"}")
 
-_diagnostic(ctx const *Ctx,d Diag,sb *Buf,literal ?const *map.StrMap,li const *sigs.LineIdx) uses alloc:
+_diagnostic(ctx const *Ctx,d Diag,warning bool,sb *Buf,literal ?const *map.StrMap,li const *sigs.LineIdx) uses alloc:
  fp = source_path.diagnostic(ctx,d.file,literal)
  cd = if d.code.len > 0: d.code else: "E100"
- sb.push("{\"code\":"); sigs.push_jstr(sb, cd)
+ sb.push(if warning: "{\"level\":\"warning\",\"code\":" else: "{\"level\":\"error\",\"code\":"); sigs.push_jstr(sb, cd)
  sb.push(",\"file\":"); sigs.push_jstr(sb, fp)
  sb.push(",\"line\":"); sb.push_u64(d.line); sb.push(",\"col\":"); sb.push_u64(d.col)
  sb.push(",\"msg\":"); sigs.push_jstr(sb, d.msg)
@@ -229,25 +229,25 @@ _diagnostic(ctx const *Ctx,d Diag,sb *Buf,literal ?const *map.StrMap,li const *s
   sb.push("],\"s\":"); sigs.push_jstr(sb,d.fix_arg); sb.push_byte('}')
  sb.push_byte('}')
 
-_json_rows(ctx const *Ctx,rows const []Diag,sb *Buf,literal ?const *map.StrMap) uses alloc:
+_json_rows(ctx const *Ctx,rows const []Diag,warning bool,sb *Buf,literal ?const *map.StrMap) uses alloc:
  use li=sigs.LineIdx{}
  file=NO
  for i,d in rows:
   if i>0: sb.push_byte(',')
   if d.fix_kind!=FX_NONE && d.file<ctx.files.len && d.file!=file:
    file=d.file; sigs.build_lines_into(ctx.files[file].src,&li)
-  _diagnostic(ctx,d,sb,literal,&li)
+  _diagnostic(ctx,d,warning,sb,literal,&li)
 
 diagnostics_json(ctx *Ctx,has_err bool,sb *Buf,warnings bool=true,literal ?const *map.StrMap=none) uses alloc:
  if ctx.diags.len > 0 || has_err:
   sb.push(",\"errors\":[")
   if ctx.diags.len == 0:
-   sb.push("{\"code\":\"E001\",\"file\":\"<input>\",\"line\":1,\"col\":1,\"msg\":\"lex error\"}")
-  else: _json_rows(ctx,ctx.diags[..],sb,literal)
+   sb.push("{\"level\":\"error\",\"code\":\"E001\",\"file\":\"<input>\",\"line\":1,\"col\":1,\"msg\":\"lex error\"}")
+  else: _json_rows(ctx,ctx.diags[..],false,sb,literal)
   sb.push_byte(']')
  if warnings && ctx.warnings.len>0:
   sb.push(",\"warnings\":[")
-  _json_rows(ctx,ctx.warnings[..],sb,literal)
+  _json_rows(ctx,ctx.warnings[..],true,sb,literal)
   sb.push_byte(']')
 
 check_json(ctx *Ctx,has_err bool,fixed_n uint,ds,preview str,sb *Buf,warnings bool=true,shadow str="",literal ?const *map.StrMap=none,cutover str="") uses alloc:

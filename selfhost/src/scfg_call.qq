@@ -9,6 +9,13 @@ _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flag
 _is_scalar_ty(sm *Sema, ty uint) bool: ty!=NO && ty>=T_BOOL && ty<=T_F64
 _is_owning_expr(sm *Sema, eid uint) bool: eid!=NO && eid<sm.einfo.len && _is_owning_ty(sm, sm.einfo[eid].ty)
 _is_view_expr(sm *Sema, eid uint) bool: eid!=NO && eid<sm.einfo.len && _is_view_ty(sm, sm.einfo[eid].ty)
+// Only a unique receiver replaces the contents of the entire vector.
+_cleared_vector(sm *Sema,cfg const *Scfg,st const *ScfgState,key,id uint) bool:
+ if id>=sm.ctx.exprs.len || id>=sm.einfo.len: return false
+ ex=sm.ctx.exprs[id]
+ if ex.kind==EK_IDENT: return key==key_root_only(key) && key_root_kind(key)==SC_ROOT_LOCAL
+ ex.kind==EK_FIELD && direct_vector_field(sm,key,sm.einfo[id].ty) && incoming_parameter(sm,cfg,st,ex.a,key_root_only(key))
+
 _is_namespace_expr(sm *Sema, eid uint) bool:
  if eid==NO || eid>=sm.einfo.len || eid>=sm.ctx.exprs.len: return false
  if sm.ctx.exprs[eid].kind==EK_CALL: return false
@@ -349,8 +356,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
    elif (cs.close_p&1)==0 && scfg_reach.retained_table(sm,cfg,st,op,recv_e,place_key(cfg,op.place),true):
     k=place_key(cfg,op.place); st.invalidate_deps_on_except(k,k,op.span,inc_ar)
    else: _apply_slot_effect(sm, cfg, st, op.place, recv_e, op.span, (cs.mut_p & 1)!=0, (cs.close_p & 1)!=0, inc_ar)
- // Indexed receivers share a key with other elements. Only a direct local or its exact pointer can replace the whole Vec.
- if vo==SC_VEC_CLEAR && table!=NO && table==key_root_only(table) && key_root_kind(table)==SC_ROOT_LOCAL && recv_e<sm.ctx.exprs.len && sm.ctx.exprs[recv_e].kind==EK_IDENT:
+ if vo==SC_VEC_CLEAR && table!=NO && _cleared_vector(sm,cfg,st,table,recv_e):
   st.clear_deps_of(table)
   handle=place_key(cfg, op.place)
   if handle!=table:

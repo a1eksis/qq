@@ -234,6 +234,20 @@ read(which bool) uses alloc:
  a[0]=3
  _=p.get(0).first.len
 """, "pass"
+    filled = """import std/str
+import std/vec
+struct Data: first,second vec.Vec<str>
+read(d *Data,b *str.Buf,flag bool) uses alloc:
+ d.first.push(b.as_str())
+"""
+    reset = " d.first.clear()\n b.clear()\n"
+    read = " _=d.first.get(0).len\n"
+    yield "cleared_field", filled + reset + ' d.first.push("new")\n' + read, "pass"
+    # These stored views outlive their buffer even though the ordinary checker accepts them.
+    yield "cleared_sibling", filled + reset.replace("first", "second") + read, "stored"
+    yield "cleared_branch", filled + " if flag:" + reset + read, "stored"
+    saved = filled + " old=d.first.get(0)\n"
+    yield "cleared_saved_view", saved + reset + " _=old.len\n", "write"
     yield "scalar", """import std/vec
 f() uses alloc:
  v=vec.new<uint>()
@@ -272,10 +286,10 @@ def main():
             expected = Counter()
             if kind in ("alias", "stale"):
                 expected["E132", last - int(kind == "stale"), 2] += 1
-            if kind in ("stale", "write"):
+            if kind in ("stale", "write", "stored"):
                 expected["E130", last, 4] += 1
             try:
-                reports = [run(b, path.relative_to(ROOT), kind == "pass")[0] for b in binaries]
+                reports = [run(b, path.relative_to(ROOT), kind in ("pass", "stored"))[0] for b in binaries]
                 compare(*reports)
                 assert reports[0]["fns_solved"] and not reports[0]["fns_widened"], reports[0]
                 shadow = Counter((r["code"], r["primary"]["line"], r["primary"]["col"])

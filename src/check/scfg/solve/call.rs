@@ -335,9 +335,8 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             } else { effect(c, cfg, st, facts, op.place, recv.map_or(SC_NO, |id| id.0), op.span, cs.mut_p & 1 != 0, cs.close_p & 1 != 0, inc_ar, false); }
         }
     }
-    // Indexed receivers share the containing key. Only a direct local or its exact pointer replaces the whole Vec.
-    if vec == VecOp::Clear && let Some(key) = table && key == root_only(key) && root_kind(key) == SC_ROOT_LOCAL
-        && recv.is_some_and(|id| matches!(c.program.arena.get_expr(id).0, Expr::Ident(_))) {
+    if vec == VecOp::Clear && let Some(key) = table
+        && recv.is_some_and(|id| receiver::cleared_vector(c, cfg, st, key, id)) {
         st.clear_deps(key);
         let handle = place_key(cfg, op.place);
         if handle != key {

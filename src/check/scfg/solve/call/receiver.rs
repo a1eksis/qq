@@ -17,6 +17,16 @@ pub(super) fn vec_receiver(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, recv
     (d.address && !d.conditional && d.generation == 0 && targets.next().is_none()).then_some(d.target)
 }
 
+// Only a unique receiver replaces the contents of the entire vector.
+pub(super) fn cleared_vector(c: &Checked, cfg: &Scfg, st: &State, key: u64, id: ExprId) -> bool {
+    match c.program.arena.get_expr(id).0 {
+        Expr::Ident(_) => key == root_only(key) && root_kind(key) == SC_ROOT_LOCAL,
+        Expr::Field { base, .. } => direct_vector_field(c, key, c.ty_of(id))
+            && copy::incoming_parameter(c, cfg, st, *base, root_only(key)),
+        _ => false,
+    }
+}
+
 pub(super) fn receiver_keys(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp) -> Vec<u64> {
     let expr = receiver(c, op);
     let key = place_key(cfg, op.place);

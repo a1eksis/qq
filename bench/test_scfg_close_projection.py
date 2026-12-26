@@ -50,6 +50,16 @@ EXPECTED_LINES = (6, 12, 18, 25, 33)
 
 def cases():
     yield "levels", SOURCE, tuple(("E130", n) for n in EXPECTED_LINES)
+    yield "loop_result", """struct Item: n uint
+Item.close(): n=0
+read(i uint) ?Item!missing:
+ if i==99: fail missing
+ if i==1: return Item{i}
+ none
+check(n uint)!missing:
+ for i..n:
+  _=read(i)?==none
+""", ()
     # Closing a descriptor does not close the data borrowed by its elements.
     yield "live_copy", SHADOW_CASES["borrowed_copy_live"][0], ()
     yield "closed_table", SHADOW_CASES["borrowed_table_closed"][0], (("E130", 9),)

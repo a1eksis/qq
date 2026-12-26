@@ -255,8 +255,12 @@ pub(super) fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, o
     let payload = matches!(op.flags, SC_BIND_PAYLOAD | SC_BIND_INTERIOR);
     let view = payload || ty.is_some_and(|t| is_view_ty(c, t));
     let bits = address_bits(c, cfg, st, op, src);
-    if root_kind(dst) != SC_ROOT_TEMP {
+    // A branch can write a new owned result to the same temporary on each iteration.
+    let temp = root_kind(dst) == SC_ROOT_TEMP;
+    if !temp || (dst == root_only(dst) && root_only(src) != dst && ty.is_some_and(|t| facts.owns(t))) {
         st.clear_moved_closed(dst);
+    }
+    if !temp {
         if bits { st.reborrow(dst, src); }
         else if ty.is_some() && !view { st.clear_deps(dst); }
         else { st.reborrow_or_anchor(dst, src, if root_kind(src) != SC_ROOT_TEMP { src } else { u64::MAX }, op.span, 0); }

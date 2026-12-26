@@ -396,26 +396,36 @@ _alloc_loc_slot(g *XGen, sz, al uint) uint:
  off = pool.align_u(g.tcur + s, a); g.tcur = off; if off > g.tmax { g.tmax = off }; off
 
 _alloc_locals(g *XGen) uses alloc:
- n = g.loc_ty.len; unp = 0; last = 0
- for i..n { g.loc_off.push(0); if g.loc_reg[i] == 0 && (i >= g.loc_xreg.len || g.loc_xreg[i] == 0) && g.loc_nopin[i] != 2 { unp++; last = i } }
- if unp == 0: return
- if unp == 1 { ty = g.loc_ty[last]; sz = g.sm.ty_size(ty); al = g.sm.ty_align(ty); lo = if is_scalar(g.sm, ty) && sz < 8: _alloc_loc_slot(g, sz, al) else: alloc_tmp(g, sz, al); g.loc_off[last] = lo; g.tcur = pool.align_u(g.tcur, 8); if g.tcur > g.tmax { g.tmax = g.tcur }; return }
- use ids = vec.with_cap<uint>(unp)
- for tier..5:
-  ids.clear()
-  for i..n:
-   if g.loc_reg[i] != 0 || (i < g.loc_xreg.len && g.loc_xreg[i] != 0) || g.loc_nopin[i] == 2: continue
-   ty = g.loc_ty[i]; sc = is_scalar(g.sm, ty); sz = g.sm.ty_size(ty); wt = g.loc_wt[i]
-   t = if wt == 0: 4 elif sc && sz >= 8: 0 elif sc: 1 elif sz <= 32: 2 else: 3
-   if t == tier: ids.push(i)
-  for i in 1..ids.len:
-   v = ids[i]; j = i; kv = if tier == 1 || tier == 3: g.sm.ty_size(g.loc_ty[v]) else: g.loc_wt[v]
-   while j > 0:
-    u = ids[j - 1]; ku = if tier == 1 || tier == 3: g.sm.ty_size(g.loc_ty[u]) else: g.loc_wt[u]
-    if (if tier == 3: ku <= kv else: ku >= kv): break
-    ids[j] = u; j--
-   ids[j] = v
-  for k..ids.len { id = ids[k]; ty = g.loc_ty[id]; sz = g.sm.ty_size(ty); al = g.sm.ty_align(ty); lo = if tier == 1: _alloc_loc_slot(g, sz, al) else: alloc_tmp(g, sz, al); g.loc_off[id] = lo }
+ head = 0
+ for i..g.loc_ty.len:
+  g.loc_off.push(0)
+  if g.loc_reg[i] == 0 && g.loc_xreg[i] == 0 && g.loc_nopin[i] != 2 { g.sc_s[i] = head; head = i + 1 }
+ if head == 0: return
+ last = head - 1
+ if g.sc_s[last] == 0:
+  ty = g.loc_ty[last]; sz = g.sm.ty_size(ty); al = g.sm.ty_align(ty)
+  off = if sz < 8 && is_scalar(g.sm, ty): _alloc_loc_slot(g, sz, al) else: alloc_tmp(g, sz, al); g.loc_off[last] = off
+ else:
+  // Register allocation is done. Reuse the intervals for one-based links and sorted IDs.
+  // Reversing the list again keeps declaration order for ties.
+  heads uint[5]
+  while head != 0:
+   i = head - 1; head = g.sc_s[i]
+   ty = g.loc_ty[i]; sz = g.sm.ty_size(ty); wt = g.loc_wt[i]
+   tier = if wt == 0: 4 elif is_scalar(g.sm, ty): (if sz >= 8: 0 else: 1) elif sz <= 32: 2 else: 3
+   g.loc_off[i] = sz; g.sc_s[i] = heads[tier]; heads[tier] = i + 1
+  for tier..5:
+   link = heads[tier]; if link == 0: continue
+   g.sc_e.clear()
+   while link != 0:
+    i = link - 1; link = g.sc_s[i]
+    // prioritize sorts descending. Place large aggregates in ascending size order.
+    g.sc_s[i] = if tier == 1: g.loc_off[i] elif tier == 3: ~g.loc_off[i] else: g.loc_wt[i]
+    g.sc_e.push(i)
+   if g.sc_e.len > 1 && tier != 4: reg_alloc.prioritize(&g.sc_e, &g.sc_s)
+   for k..g.sc_e.len:
+    i = g.sc_e[k]; ty = g.loc_ty[i]; sz = g.loc_off[i]; al = g.sm.ty_align(ty)
+    off = if tier == 1: _alloc_loc_slot(g, sz, al) else: alloc_tmp(g, sz, al); g.loc_off[i] = off
  g.tcur = pool.align_u(g.tcur, 8); if g.tcur > g.tmax: g.tmax = g.tcur
 
 _emit_fn(g *XGen, fid uint):

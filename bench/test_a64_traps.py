@@ -28,6 +28,13 @@ main() uses io:
  print_u(relay(args_len()))
 """
 
+LANES = """pack(data str, i uint) uint:
+ (data[i] as uint) | ((data[i+1] as uint) << 8) | ((data[i+2] as uint) << 16) | ((data[i+3] as uint) << 24)
+main() uses io:
+ n = args_len()
+ print_u(pack(if n == 3: "AB" else: "ABCD", if n == 3: 0 else: n-1))
+"""
+
 # The indirect call and the generated destructor call must both have a site.
 CLEANUP = """struct Item: n uint
 Item.close():
@@ -94,7 +101,7 @@ def suite(qq, old, root, runner):
         assert baseline.read_bytes() == plain.read_bytes()
         expect(runner, build(old, wide, root / "before", "-g"), 1, "qq trap 0x05\n")
 
-    for name, source in (("wide", WIDE), ("cleanup", CLEANUP), ("worker", WORKER),
+    for name, source in (("wide", WIDE), ("lanes", LANES), ("cleanup", CLEANUP), ("worker", WORKER),
                          ("frame", FRAME), ("post", POST), ("init", INIT)):
         src = root / f"{name}.qq"
         if src != wide:
@@ -116,6 +123,12 @@ def suite(qq, old, root, runner):
                     expect(runner, exe, n, f"qq trap {reason}\n  in leaf (wide.qq:{n+1})\n"
                            "  in relay (wide.qq:12)\n  in main (wide.qq:14)\n")
                 expect(runner, exe, 6, "", "22\n")
+            elif name == "lanes":
+                expect(runner, exe, 1, "", "1145258561\n")
+                expect(runner, exe, 2, "qq trap 0x05 (bounds)\n  index 4 >= len 4\n"
+                       "  in pack (lanes.qq:2)\n  in main (lanes.qq:5)\n")
+                expect(runner, exe, 3, "qq trap 0x05 (bounds)\n  index 2 >= len 2\n"
+                       "  in pack (lanes.qq:2)\n  in main (lanes.qq:5)\n")
             elif name == "cleanup":
                 expect(runner, exe, 1, "qq trap 0x01 (assert)\n  in Item.close (cleanup.qq:3)\n"
                        "  in consume (cleanup.qq:6)\n  in dispatch (cleanup.qq:7)\n  in main (cleanup.qq:9)\n")

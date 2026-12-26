@@ -100,6 +100,11 @@ append(s str,a,b *vec.Vec<str>,flag bool) uint uses alloc:
  v.push(v.as_slice()[0])
  _=x.len
 """, "stale"
+    yield "retained_table", incoming + """ out.push(s)
+ x=out.as_slice()
+ out.push(out.as_slice()[0])
+ _=x.len
+""", "stale"
     rebound = prefix + """ w=vec.new<str>()
  w.push("y")
  p=&v

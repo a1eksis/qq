@@ -49,6 +49,26 @@ fn collect_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Optio
     keys
 }
 
+// Stored strings supply bytes to the elements. A slice of the vector
+// still reads the table through the incoming pointer.
+pub(super) fn retained_table(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, recv: ExprId, key: u64, elem: crate::types::TyId) -> bool {
+    if root_kind(key) != SC_ROOT_PARAM || key != root_only(key) || !matches!(c.program.arena.get_expr(recv).0, Expr::Ident(_)) { return false; }
+    let Some(i) = (key as usize & 0x00ff_ffff).checked_sub(1) else { return false };
+    let ty = c.ty_of(recv);
+    if cfg.function(c).and_then(|f| f.params.get(i)).is_none_or(|p| p.1 != ty) { return false; }
+    let Some((sid, true)) = c.types.struct_id_of(ty) else { return false };
+    let Some(fid) = direct_call_id(c, op.origin_expr) else { return false };
+    let f = &c.fns[fid as usize];
+    if f.recv != Some(sid) || f.module != c.types.structs[sid.0 as usize].module { return false; }
+    if elem != c.types.str_ && !matches!(c.types.get(elem), Ty::Struct(s) if c.types.structs[s.0 as usize].fields.iter().all(|f| f.ty == c.types.str_)) { return false; }
+    let mut found = false;
+    for &d in st.source_deps(key).filter(|d| d.physical()) {
+        if d.place != key || d.generation != 0 || !input_string(c, cfg, d) { return false; }
+        found = true;
+    }
+    found
+}
+
 // A projected receiver may start at a pointer field. Use the closest
 // selector and project only the suffix below it.
 pub(super) fn slot_base(deps: &[Dep], key: u64) -> Option<u64> {

@@ -50,14 +50,14 @@ _copy_backing(cfg const *Scfg, st *ScfgState, dst, src_pid uint, kind byte) uses
    else: d.flags&=~SC_FLAG_CARRIED
   _=st.add_dep(dst, d.target, d.gen, d.origin, dk, d.flags, d.storage_place, d.storage_tail)
 
-_vec_receiver(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, recv uint) uint uses alloc:
+_vec_receiver(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, recv,vo uint) uint uses alloc:
  if recv>=sm.einfo.len: return NO
- ty=sm.einfo[recv].ty
- if ty>=sm.tys.len: return NO
+ ty=sm.einfo[recv].ty; if ty>=sm.tys.len: return NO
  elem=sm.vec_buf_elem(ty); if !_is_view_ty(sm, elem): return NO
  key=place_key(cfg, op.place)
  if sm.tys[ty].kind!=K_PTR: return key
  use deps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, key, &deps)
+ if vo!=SC_VEC_ITEM && retained_table(sm,cfg,&deps,op,recv,key,elem): return key
  target=NO
  for i..deps.len:
   d=deps[i]
@@ -346,7 +346,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
   receiver_keys(sm, cfg, st, op, &akeys)
   for i..akeys.len: st.invalidate_loans(akeys[i], op.span, true)
  writes=vo==SC_VEC_CLEAR || mut_recv || (cs.scalar_mut & 1)!=0
- table=if writes || (vo in SC_VEC_ITEM,SC_VEC_SLICE): _vec_receiver(sm, cfg, st, op, recv_e) else: NO
+ table=if writes || (vo in SC_VEC_ITEM,SC_VEC_SLICE): _vec_receiver(sm, cfg, st, op, recv_e, vo) else: NO
  if writes && table!=NO: st.invalidate_loans(table, op.span, false)
  if mut_recv && (cs.close_p & 1)==0 && (cs.mut_self_fmask & (1<<63))!=0 && (inc_ar || !(cs.is_arena || (recv_e!=NO && recv_e<sm.einfo.len && is_arena_ty(sm, sm.einfo[recv_e].ty)))):
   mutate_incoming_fields(sm, cfg, st, op, inc_ar)

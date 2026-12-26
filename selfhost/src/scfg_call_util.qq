@@ -51,6 +51,25 @@ pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, ou
    target=slot_target(k,d,base)
    if target!=NO && !safety_util.has_u(out,target): out.push(target)
 
+// A direct vector parameter retains input strings in its elements.
+// The vector itself still supplies the table for a slice.
+pkg retained_table(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, op ScfgOp, recv,key,elem uint) bool:
+ if key_root_kind(key)!=SC_ROOT_PARAM || key!=key_root_only(key) || cfg.fn_id>=sm.fns.len || recv>=sm.ctx.exprs.len || sm.ctx.exprs[recv].kind!=EK_IDENT: return false
+ i=key & 0x00ffffff; fun const *FnInfo=&sm.fns[cfg.fn_id]; ty=sm.einfo[recv].ty
+ if i==0 || i>fun.par_n || sm.fparams[fun.par_s+i-1].ty!=ty: return false
+ sid=sm.tys[sm.tys[ty].a].a; fid=resolved_callee_fid(sm,op.origin_expr)
+ if fid>=sm.fns.len || sm.fns[fid].recv!=sid || sm.fns[fid].module!=sm.structs[sid].module: return false
+ if elem!=T_STR:
+  if elem>=sm.tys.len || sm.tys[elem].kind!=K_STRUCT: return false
+  si=sm.structs[sm.tys[elem].a]
+  for j..si.f_n: if sm.sfields[si.f_s+j].ty!=T_STR: return false
+ found=false
+ for d in deps:
+  if !dep_physical(d): continue
+  if d.place!=key || d.gen!=0 || !input_string(sm,cfg,d): return false
+  found=true
+ found
+
 // A projected receiver may start at a pointer field. Use the closest
 // selector and project only the suffix below it.
 pkg slot_base(deps const *Vec<ScfgDep>, key uint) uint:

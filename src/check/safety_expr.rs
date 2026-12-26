@@ -231,7 +231,7 @@ impl Checker<'_> {
         let res = self.expr_res.get(&id).cloned();
         if let Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) = res.as_ref() {
             self.check_par_call_send(*f, Some((id, args)), span, sc);
-            self.check_shared_lock_callback(id, *f, args, span, sum, sc);
+            self.check_shared_lock_callback(arena, id, *f, args, sum, sc);
         }
         match res.as_ref() {
             Some(ExprRes::MethodCall { recv, func }) if args.is_empty()

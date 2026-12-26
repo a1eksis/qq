@@ -1037,7 +1037,8 @@ f_clone() uses alloc sync panic:
  lk = par.shared_lock(str.buf_from("hello"))
  lk2 = lk.clone()
  saved = "lit"
- lk.mutate(|b| { saved = b.as_str() })
+ lk.mutate(
+  |b| { saved = b.as_str() })
  lk2.mutate(|b| { b.push("world") })
  _ = saved[0]
 f_with() uses alloc sync panic:
@@ -1066,7 +1067,7 @@ f_nested() uses alloc sync panic:
  saved = "lit"
  lk.mutate(|b| { inner = |s str| { saved = s }; inner(b.as_str()) })
  _ = saved.len
-""", min_count=6, selfhost_strict=True),
+""", min_count=6, must_contain=(":9:3: note: Read the value or make an owned copy inside this callback.",), selfhost_strict=True),
 
     Case("sharedlock_callback_safe_ok", "temporal", "check", "pass", """import std/par
 import std/str
@@ -1075,9 +1076,9 @@ f() uint uses alloc sync panic:
  local = "world"
  lk.mutate(|b| { b.push(local) })
  n = lk.with_mut(|b| b.len)
- m = lk.with(|b| b.len)
+ copy = lk.with(|b| str.buf_from(b.as_str()))
  lk.wait_while(|b| b.len == 0)
- n + m
+ n + copy.len
 """, selfhost_strict=True),
 
     Case("val_recv_helper_self_forward_uaf_e130", "temporal", "check", "err:E130", """import std/str

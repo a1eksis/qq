@@ -418,7 +418,7 @@ impl Checker<'_> {
         true
     }
 
-    pub(in super::super) fn check_shared_lock_callback(&mut self, id: ExprId, func: FnId, args: &[CallArg], span: Span, sum: &SafetySummaries, sc: &mut SCtx) {
+    pub(in super::super) fn check_shared_lock_callback(&mut self, arena: &Arena, id: ExprId, func: FnId, args: &[CallArg], sum: &SafetySummaries, sc: &mut SCtx) {
         if sc.in_trust || args.is_empty() { return; }
         let sig = &self.fns[func.0 as usize];
         let Some(sid) = sig.recv else { return };
@@ -455,8 +455,13 @@ impl Checker<'_> {
                 })
             } else { false },
         };
-        if escapes {
-            self.emit_e130(sc, id.0, span, "cannot escape reference borrowed from SharedLock callback".into(), None, None);
+        if escapes && sc.seen_e130.insert(id.0) {
+            self.diags.error("E130", arena.get_expr(id).1, "cannot escape reference borrowed from SharedLock callback");
+            self.diags.items.last_mut().unwrap().origin = Some(crate::span::EffectOrigin {
+                span: arena.get_expr(cb).1,
+                reason: "Read the value or make an owned copy inside this callback.".into(),
+                chain: Vec::new(),
+            });
         }
     }
 }

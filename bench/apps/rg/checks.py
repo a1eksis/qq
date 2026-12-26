@@ -7,6 +7,7 @@ import fixtures
 BYTE = ("qq", "c", "rust", "go", "zig", "blood", "rg")
 REPO = ("qq", "rg")
 PATTERNS = {
+    "hex_escape": ("regex", r"^abc\x0d?$"),
     **fixtures.QUERIES,
     "metacharacters": ("fixed", "literal.*"),
     "anchored": ("regex", "^abc$"),

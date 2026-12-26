@@ -160,3 +160,28 @@ test "assertion prefixes preserve captures and offset searches":
  rb=regex.compile("\\b(cat)\\b")?
  m=rb.find_from("xxcat cat",2) else trap()
  assert(m.start==6&&m.end==9)
+
+test "regex overlapping literal prefix and starting byte classes":
+ for pat in ["aba([0-9]+)","aba([0-9]+|x)"]:
+  rx=regex.compile(pat)?; text="ababa7_aba90"; spans=rx.find_all(text); caps=rx.captures(text) else trap()
+  assert(spans.len==2&&spans[0].start==2&&spans[0].end==6&&spans[1].start==7&&spans[1].end==12&&(caps.get(1,text) ?? "")=="7")
+ r=regex.compile("([A-B]|[C-D])+")?; text="xACD!"; parts=r.split(text); out=r.replace(text,"[$1]")
+ assert(r.fc_cnt==4&&r.fc[0]=='A'&&r.fc[1]=='D'&&parts.len==2&&parts[0]=="x"&&parts[1]=="!"&&out.as_str()=="x[D]!")
+ r_pk=regex.compile("a+x|a")?; r_bm=regex.compile("(a+x)?")?; r_fb=regex.compile("a(a+x)?")?
+ aa=str.repeat("a",2000); assert(r_pk.find_all(aa.as_str()).len==2000&&r_bm.find_all(aa.as_str()).len==2001&&r_fb.find_all(aa.as_str()).len==2000)
+ ax=r_pk.find_all("aaax"); assert(ax.len==1&&ax[0].end==4&&re.scan_range("abc",0,'z','a')==3&&re.scan_range("a\xff",0,0x80,0xff)==1)
+
+test "regex hex escapes match one byte in literals and class ranges":
+ cr=regex.compile("^abc\\x0d?$")?
+ assert(cr.is_match("abc")&&cr.is_match("abc\r")&&!cr.is_match("abcx0"))
+ range=regex.compile("^[\\x80-\\xFf]+$")?
+ assert(range.is_match("\x80\xfe\xff")&&!range.is_match("\x7f"))
+ at=regex.compile("\\x00\\xFF")?
+ hit=at.find("a\x00\xffz") else trap()
+ assert(hit.start==1&&hit.end==3)
+ assert(regex.is_match("^\\x414$","A4")?)
+
+test "regex rejects incomplete and nonhex byte escapes":
+ for pat in ["\\x","\\x0","\\xG0","\\x0g","[\\x]","[\\x1]","[\\xGG]","[\\x31-\\xA]"]:
+  _=regex.compile(pat) !badregex: continue
+  trap()

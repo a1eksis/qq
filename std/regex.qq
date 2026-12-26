@@ -1,8 +1,9 @@
 /// Leftmost-first byte regexes with ASCII case folding, linear-time searches and allocation-free `glob`.
-/// Supports `^`, `$`, `\A`, `\z`, `\b`, `\B`, `.`, `*`, `+`, `?`, `{m,n}`, lazy `*?`/`+?`/`??`/`{m,n}?`, `|`, `(...)`, `(?:...)`, `(?ims)`, `[...]`, `[^...]`, `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, `\n`, `\r`, `\t`, and escaped literals.
+/// Supports `^`, `$`, `\A`, `\z`, `\b`, `\B`, `.`, `*`, `+`, `?`, `{m,n}`, lazy `*?`/`+?`/`??`/`{m,n}?`, `|`, `(...)`, `(?:...)`, `(?ims)`, `[...]`, `[^...]`, `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, `\n`, `\r`, `\t`, two-digit hex byte escapes `\xHH`, and escaped literals.
 
 import std/regex_glob as rg
 import std/str
+import std/str_hex
 import std/vec
 import std/regex_ext as re
 import std/_regex_mask as masks
@@ -46,6 +47,12 @@ Comp._push_char(c byte):
 Comp._esc_byte() ?byte:
  if pos>=pat.len: return none
  c=pat[pos]; pos++
+ if c=='x':
+  if pat.len-pos<2: return none
+  hi=str_hex.digit(pat[pos]); lo=str_hex.digit(pat[pos+1])
+  if (hi&lo)<16: return none
+  pos+=2
+  return (hi<<4)|(lo&15)
  if c=='n': '\n' elif c=='r': '\r' elif c=='t': '\t' else: c
 
 Comp._parse_class() bool:
@@ -421,16 +428,6 @@ _check_par(pat,s str) bool:
  if im!=pk: return false
  if m1=bm: pk&&m1.start==sl[0]&&m1.end==sl[1] else: !pk
 _chk_find(pat,s str,st,en uint) bool { r=compile(pat) !_: return false; m=r.find(s) else return false; m.start==st&&m.end==en }
-
-test "regex overlapping literal prefix and starting byte classes":
- for pat in ["aba([0-9]+)","aba([0-9]+|x)"]:
-  rx=compile(pat)?; text="ababa7_aba90"; spans=rx.find_all(text); caps=rx.captures(text) else trap()
-  assert(spans.len==2&&spans[0].start==2&&spans[0].end==6&&spans[1].start==7&&spans[1].end==12&&(caps.get(1,text) ?? "")=="7")
- r=compile("([A-B]|[C-D])+")?; text="xACD!"; parts=r.split(text); out=r.replace(text,"[$1]")
- assert(r.fc_cnt==4&&r.fc[0]=='A'&&r.fc[1]=='D'&&parts.len==2&&parts[0]=="x"&&parts[1]=="!"&&out.as_str()=="x[D]!")
- r_pk=compile("a+x|a")?; r_bm=compile("(a+x)?")?; r_fb=compile("a(a+x)?")?
- aa=str.repeat("a",2000); assert(r_pk.find_all(aa.as_str()).len==2000&&r_bm.find_all(aa.as_str()).len==2001&&r_fb.find_all(aa.as_str()).len==2000)
- ax=r_pk.find_all("aaax"); assert(ax.len==1&&ax[0].end==4&&re.scan_range("abc",0,'z','a')==3&&re.scan_range("a\xff",0,0x80,0xff)==1)
 
 test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  wide=str.repeat("a",70)

@@ -23,15 +23,16 @@ _run_par(raw uint) uses mem sync:
  p.pmu.lock()
  cur=p.par_head
  while cur!=0:
-  node=cur as *ParState
-  if node.rem_claims!=0: break
-  cur=node.link
- if cur!=0 {st=cur as *ParState;st.rem_claims--;_=st.helpers.inc()}
+  st=cur as *ParState
+  if st.rem_claims!=0:
+   // Claim the stack frame under the same lock that unlinks it.
+   st.rem_claims--; _=st.helpers.inc()
+   p.pmu.unlock()
+   _drain_par(st)
+   if st.helpers.sub(1)==1: p.wake_waiters()
+   return
+  cur=st.link
  p.pmu.unlock()
- if cur==0: return
- st=cur as *ParState
- _drain_par(st)
- if st.helpers.sub(1)==1: p.wake_waiters()
 
 pkg run(p *PoolState,n,workers uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
  nw=workers
@@ -59,11 +60,8 @@ pkg run(p *PoolState,n,workers uint,f fn(uint,uint,uint),ctx uint) uses mem sync
   cur=p.par_head
   while cur!=0:
    node=cur as *ParState
-   if node.link==arg: break
+   if node.link==arg { node.link=st.link; break }
    cur=node.link
-  if cur!=0:
-   node=cur as *ParState
-   node.link=st.link
  p.pmu.unlock()
  if st.helpers.load()>0:
   for _..2048: if st.helpers.load()==0: break

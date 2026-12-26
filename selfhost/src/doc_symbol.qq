@@ -1,5 +1,5 @@
 /// Exact SDK documentation for one or more symbols.
-import ast.*; import cli_aux.*; import doc.*; import doc_record; import mono; import pool.*; import sigs.*
+import ast.*; import cli_aux.*; import doc.*; import doc_receiver; import validate_facts; import doc_record; import mono; import pool.*; import sigs.*
 
 struct Selector: arg, recv, symbol str, root uint
 struct Selected: decl, field uint
@@ -133,6 +133,7 @@ _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
  use files=vec.new<str>()
  use queries=vec.with_cap<Selector>(n-st)
  use roots=map.str_with_cap(n-st)
+ wants_receivers=false
  for i in st..n:
   a=os.argv(i)
   modpath,raw=str.split_once(a,".") else return 2
@@ -143,6 +144,7 @@ _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
   recv=""
   if pair=str.split_once(symbol,"."):
    if pair.0.len>0 { recv=pair.0; symbol=pair.1 }
+  if recv.len>0: wants_receivers=true
   root=files.len
   if seen=roots.get(modpath): root=seen
   else { roots.set(modpath,root); files.push(modpath) }
@@ -150,7 +152,10 @@ _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
  if !resolve_cli_files(sp,&files): return 2
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
  if !cli_sdk_hint.load_docs(sp,&ctx,&files): return 1
- sm=chk.check(&ctx)
+ sm=tys.sema_new(&ctx)
+ base=chk.Baseline{sum=safety_flow.empty_sum()}
+ if wants_receivers: chk.check_into(&sm,false,false,false,0,base=&base)
+ else: chk.check_into(&sm,false,false,false,0)
  if ctx.errs>0: return 1
  win=source_path.windows(&files)
  use modules=vec.with_cap<uint>(files.len)
@@ -159,10 +164,11 @@ _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
  for q in queries:
   hit=_select(&sm,q,modules[q.root]) else return 2
   selected.push(hit)
+ use facts=if base.valid: validate_facts.from_legacy(&sm,&base.sum) else: validate_facts.ValidationFacts{}
  for i,hit in selected:
   q=queries[i]
   if queries.len>1: io.println(q.arg)
-  if hit.field==NO: _render(&sm,modules[q.root],hit.decl)
+  if hit.field==NO: _render(&sm,modules[q.root],hit.decl,&facts)
   else: _render_field(sm.ctx,hit)
  0
 
@@ -233,7 +239,7 @@ _render_field(ctx const *Ctx,hit Selected) uses io alloc:
  _push_docs(ctx,dl.file,fl.line,fl.col,&out)
  io.println(out.as_str())
 
-_render(sm *tys.Sema,mi,di uint) uses io alloc mem:
+_render(sm *tys.Sema,mi,di uint,facts const *validate_facts.ValidationFacts) uses io alloc mem:
  dl=sm.ctx.decls[di]
  sig=Buf{}; out=Buf{}; effects=Buf{}; errs=Buf{}
  if dl.kind==DK_FN:
@@ -250,6 +256,7 @@ _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  out.push(f"Signature: {sig.as_str()}\n")
  if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
  if errs.len>0: out.push(f"Error triggers: {errs.as_str()}\n")
+ if dl.kind==DK_FN: doc_receiver.push(sm,mi,sm.ctx.fndecls[dl.a],&facts.constants,&out)
  if dl.kind==DK_STRUCT: _record_notes(sm,mi,dl,&out)
  _push_docs(sm.ctx,dl.file,dl.line,dl.col,&out)
  if dl.kind in DK_STRUCT,DK_ENUM: _push_methods(sm,mi,dl.name,&out)

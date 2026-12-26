@@ -146,13 +146,16 @@ _method_error(sm *Sema,id,fi,ln,col uint,name str) uses alloc mem io:
   msg=pool.join3(&sm.ctx.sp,"cannot call mutating method '",name,"' on 'const' receiver")
   err_code(sm.ctx,"E114",fi,ln,col,msg)
 
+pkg receiver_needs_mem(sm *Sema,fid uint,writes,is_close bool) bool:
+ writes && (is_close || !_sync_call(sm,fid,false))
+
 check_method_call(sm *Sema,id,recv,fid uint,facts const *ConstFacts,cx const *ConstCtx,is_close bool=false) uses alloc mem io:
  if cx.skip_checks: return
  writes=is_close || writes_receiver(sm,facts,fid)
  f const *FnInfo=&sm.fns[fid]
  if writes || safety_chk.std_recv_mut_or_eff(sm,recv,f.ret,f.decl_eff|f.inf_eff,returns_receiver(facts,fid)):
   note_std_recv_mem(sm,recv,cx)
- if writes && !cx.fn_has_mem && rooted(sm,recv,facts,cx) && (is_close || !_sync_call(sm,fid,false)):
+ if !cx.fn_has_mem && receiver_needs_mem(sm,fid,writes,is_close) && rooted(sm,recv,facts,cx):
   name=if owned.is_invoke(sm,fid): "closure" else: sm.fns[fid].name
   ex const *Expr=&sm.ctx.exprs[id]
   _method_error(sm,id,ex.file,ex.line,ex.col,name)

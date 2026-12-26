@@ -71,7 +71,7 @@ impl Checker<'_> {
                 if ty == self.types.error { return None; }
                 use super::reflect::PropSite;
                 let site = if subst.is_some_and(|m| m.contains_key(base)) { PropSite::Reflected } else { PropSite::Const };
-                if let Some((_, ConstVal::Int(n))) = self.eval_type_prop(ty, prop, site) { return Some(n as u64); }
+                if let Some((_, ConstVal::Int(n))) = self.eval_type_prop(ty, prop, site, (span, report)).ok()? { return Some(n as u64); }
                 if report { self.diags.error("E116", span, format!("array length '{base}.{prop}' must be an integer")); }
                 None
             }

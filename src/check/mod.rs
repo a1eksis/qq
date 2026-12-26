@@ -31,6 +31,7 @@ mod lambda;
 mod layout;
 mod locals;
 mod mono;
+mod opaque;
 mod mono_name;
 mod numeric;
 mod owned;

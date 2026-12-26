@@ -18,6 +18,9 @@ impl Abi {
                 Ty::Void => return void,
                 Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::Str | Ty::Bytes => return true,
                 Ty::Ptr { inner, .. } => {
+                    if let Ty::Struct(id) = *c.types.get(inner) && c.types.structs[id.0 as usize].opaque {
+                        return true;
+                    }
                     ty = inner;
                     void = true;
                     field = false;

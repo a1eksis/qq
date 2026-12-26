@@ -103,8 +103,9 @@ impl Checker<'_> {
         match st {
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
                 if let Expr::Field { base, name } = arena.get_expr(iter).0.clone() && matches!(name.as_str(), "fields" | "variants")
-                    && let Some(tty) = self.rf_eval_type(arena, base, ec)
+                    && let Some(tty) = self.rf_eval_type(arena, base, ec, true)
                 {
+                    if tty == self.types.error || name == "fields" && !self.require_value_layout(tty, arena.get_expr(iter).1, true) { return false; }
                     let count = match *self.types.get(tty) {
                         Ty::Struct(s) if name == "fields" && self.types.source_record(tty).is_some() => {
                             let sid = s.0 as usize;

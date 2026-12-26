@@ -110,6 +110,7 @@ pub enum Decl {
         name: String,
         type_params: Vec<String>,
         packed: bool,
+        opaque: bool,
         fields: Vec<FieldDecl>,
         doc: String,
         span: Span,

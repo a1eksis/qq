@@ -1,6 +1,6 @@
 use super::collect::Checker;
 use super::{Builtin, ExprRes};
-use crate::ast::{Arena, Decl, EnumVariant, Expr, ExprId, FieldDecl, StmtId, TypeExpr};
+use crate::ast::{Arena, Decl, EnumVariant, Expr, ExprId, FieldDecl, StmtId};
 use crate::mir::RuntimeFn;
 use crate::span::Span;
 use crate::types::{Effects, EnumId, ErrSet, FnId, StructId, Ty, TyId};
@@ -256,24 +256,6 @@ impl Checker<'_> {
         })
     }
 
-    // Dereferences and tuple literals also spell types when every operand names a type.
-    pub(super) fn compound_type_node(
-        &mut self, arena: &Arena, id: ExprId, resolve: impl Fn(&mut Self, ExprId) -> Option<TyId>,
-    ) -> Option<TyId> {
-        let (expr, span) = arena.get_expr(id);
-        match expr {
-            Expr::Deref(inner) => {
-                let ty = resolve(self, *inner)?;
-                Some(self.types.ptr(false, ty))
-            }
-            Expr::StructLit { ty: Some(TypeExpr::Tuple(marker)), fields } if marker.is_empty() && fields.len() > 1 => {
-                let elems = fields.iter().map(|f| resolve(self, f.value)).collect::<Option<Vec<_>>>()?;
-                Some(self.intern_tuple(&elems, span))
-            }
-            _ => None,
-        }
-    }
-
     pub(super) fn resolve_type_expr_node(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
         match e {
@@ -289,7 +271,7 @@ impl Checker<'_> {
                 Some(ty)
             }
             Expr::GenericRef { base, type_args } => self.resolve_generic_type_node(arena, ctx, *base, type_args, span),
-            _ => self.compound_type_node(arena, id, |ck, child| {
+            _ => self.compound_type_node(arena, id, ctx.report, |ck, child| {
                 // A specialized function in a value tuple is not a generic type.
                 if matches!(arena.get_expr(child).0, Expr::GenericRef { .. })
                     && !ck.is_const_type_node(arena, ctx.module, child, &ctx.type_subst) { return None; }
@@ -359,10 +341,12 @@ impl Checker<'_> {
             if i == 0 {
                 let at = self.check_expr(call.arena, ctx, a.value, None);
                 match *self.types.get(at) {
-                    Ty::Ptr { is_const: true, .. } if b != Builtin::Load && ctx.report => {
-                        self.diags.error("E114", sp, format!("'{name}' cannot write through 'const' pointer"));
+                    Ty::Ptr { is_const, inner } => {
+                        if matches!(b, Builtin::Load | Builtin::Store) && !self.require_value_layout(inner, sp, ctx.report) { dst_inner = Some(self.types.error); }
+                        else if is_const && b != Builtin::Load && ctx.report {
+                            self.diags.error("E114", sp, format!("'{name}' cannot write through 'const' pointer"));
+                        } else { dst_inner = Some(inner); }
                     }
-                    Ty::Ptr { inner, .. } => dst_inner = Some(inner),
                     _ if ctx.report && at != self.types.error => self.diags.error("E116", sp, format!("'{name}' expects a pointer, got '{}'", self.diagnostic_type(at))),
                     _ => {}
                 }

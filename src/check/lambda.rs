@@ -40,7 +40,7 @@ impl Checker<'_> {
 
     pub(super) fn resolve_generic_ref(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, type_args: &[TypeExpr]) -> Option<FnId> {
         let span = arena.get_expr(id).1;
-        let resolved: Vec<TyId> = type_args.iter().map(|te| self.resolve_type_ctx(arena, ctx, te, span)).collect();
+        let resolved: Vec<TyId> = self.resolve_type_args_ctx(arena, ctx, type_args, span);
         let target = match arena.get_expr(base).0 {
             Expr::Ident(n) => {
                 if self.generic_fns[ctx.module].contains_key(n) {
@@ -447,7 +447,7 @@ impl Checker<'_> {
     pub(super) fn try_enum_method_call(&mut self, ctx: &mut FnCtx, recv: Option<ExprId>, eid: EnumId, name: &str, call: &super::call::CallSite<'_>) -> Option<TyId> {
         let fid = if call.type_args.is_empty() && let Some(&f) = self.enum_method_map.get(&(eid, name.to_string())) { f }
         else if !call.type_args.is_empty() {
-            let extra: Vec<TyId> = call.type_args.iter().map(|te| self.resolve_type_ctx(call.arena, ctx, te, call.span)).collect();
+            let extra: Vec<TyId> = self.resolve_type_args_ctx(call.arena, ctx, call.type_args, call.span);
             match self.lookup_enum_method(call.arena, eid, name, &extra, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| { self.check_args_untyped(ctx, call); self.types.error }) }
         } else {
             if self.generic_methods.is_empty() { return None; }

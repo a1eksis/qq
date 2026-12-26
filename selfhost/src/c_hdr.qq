@@ -45,29 +45,29 @@ pkg c11_keyword(s str) bool:
  if s in "_Alignas","_Alignof","_Atomic","_Bool","_Complex","_Generic","_Imaginary","_Noreturn","_Static_assert","_Thread_local": return true
  s == "bool"
 
-_is_c_kw(s str) bool:
+pkg c_keyword(s str) bool:
  if c11_keyword(s): return true
  if s in "alignas","alignof","and","and_eq","asm","bitand","bitor","catch","char8_t","char16_t","char32_t","class","compl","concept","const_cast","consteval","constexpr","constinit","co_await","co_return","co_yield","decltype","delete","dynamic_cast","explicit","export","false","friend","mutable","namespace","new","noexcept","not","not_eq","nullptr","operator","or","or_eq","private","protected","public","reinterpret_cast","requires","static_assert","static_cast","template","this","thread_local","throw","true","try","typeid","typename","using","virtual","wchar_t","xor","xor_eq": return true
  false
 
-_c_stdint_macro(s str) bool:
+pkg c_stdint_macro(s str) bool:
  if s in "INT8_MIN","INT8_MAX","UINT8_MAX","INT16_MIN","INT16_MAX","UINT16_MAX","INT32_MIN","INT32_MAX","UINT32_MAX","INT64_MIN","INT64_MAX","UINT64_MAX": return true
  if s in "INT_LEAST8_MIN","INT_LEAST8_MAX","UINT_LEAST8_MAX","INT_LEAST16_MIN","INT_LEAST16_MAX","UINT_LEAST16_MAX","INT_LEAST32_MIN","INT_LEAST32_MAX","UINT_LEAST32_MAX","INT_LEAST64_MIN","INT_LEAST64_MAX","UINT_LEAST64_MAX": return true
  if s in "INT_FAST8_MIN","INT_FAST8_MAX","UINT_FAST8_MAX","INT_FAST16_MIN","INT_FAST16_MAX","UINT_FAST16_MAX","INT_FAST32_MIN","INT_FAST32_MAX","UINT_FAST32_MAX","INT_FAST64_MIN","INT_FAST64_MAX","UINT_FAST64_MAX": return true
  if s in "INTPTR_MIN","INTPTR_MAX","UINTPTR_MAX","INTMAX_MIN","INTMAX_MAX","UINTMAX_MAX","PTRDIFF_MIN","PTRDIFF_MAX","SIZE_MAX","SIG_ATOMIC_MIN","SIG_ATOMIC_MAX","WCHAR_MIN","WCHAR_MAX","WINT_MIN","WINT_MAX": return true
  s in "INT8_C","UINT8_C","INT16_C","UINT16_C","INT32_C","UINT32_C","INT64_C","UINT64_C","INTMAX_C","UINTMAX_C"
 
-pkg c_header_field_ok(s str) bool: !bad_name(s) || _c_stdint_macro(s)
+pkg c_header_field_ok(s str) bool: !bad_name(s) || c_stdint_macro(s)
 
 _is_c_reserved(s str) bool:
- if _c_stdint_macro(s): return true
+ if c_stdint_macro(s): return true
  if s.len >= 2 && s[0] == '_' && (s[1] == '_' || (s[1] >= 'A' && s[1] <= 'Z')): return true
  if s in "FILE","EOF","NULL","errno","stdin","stdout","stderr","printf","fprintf","sprintf","snprintf","scanf","puts","putchar","fopen","fclose","fread","fwrite","malloc","calloc","realloc","free","exit","abort","atexit","atoi","atol","strtol": return true
  if s in "memcpy","memmove","memset","memcmp","strlen","strcmp","strncmp","strcpy","strncpy","open","close","read","write","lseek","pipe","dup","dup2","fork","execve","stat","unlink","link","chmod","kill","signal","raise","sleep","usleep","time","clock","rand","srand": return true
  if s in "abs","labs","div","ldiv","sin","cos","tan","sqrt","pow","exp","log","floor","ceil","fabs","send","recv","socket","bind","listen","accept","connect","poll","select","index","rindex","y0","y1","j0","j1": return true
  s in "NAN","INFINITY","HUGE_VAL","DllMain","bool","true","false","size_t","ssize_t","ptrdiff_t","intptr_t","uintptr_t","int8_t","uint8_t","int16_t","uint16_t","int32_t","uint32_t","int64_t","uint64_t","offsetof"
 
-pkg bad_name(s str) bool: _is_c_kw(s) || _is_c_reserved(s)
+pkg bad_name(s str) bool: c_keyword(s) || _is_c_reserved(s)
 
 pkg reserved_ty(s str) bool:
  s == "qq_str" || s == "qq_bytes" || str.starts_with(s, "qq_slice_") || str.starts_with(s, "qq_cslice_") || str.starts_with(s, "qqt_") || str.starts_with(s, "qqs_") || str.starts_with(s, "qqsl_") || str.starts_with(s, "qqa_") || str.starts_with(s, "qqo_") || str.starts_with(s, "qqe_") || str.starts_with(s, "qqf_") || str.starts_with(s, "qqg_") || str.starts_with(s, "qqr_")
@@ -93,19 +93,11 @@ _push_c_field_name(sm const *Sema, sid, fi uint, b *str.Buf) uses alloc:
   if !used: return
   b.push_byte('_')
 
-// C11 and C++11 headers put these typedefs in the ordinary identifier namespace.
-_header_typedef(s str) bool:
- if !str.ends_with(s, "_t"): return false
- if s in "max_align_t","nullptr_t","ptrdiff_t","rsize_t","size_t","wchar_t": return true
- if s in "int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t","uint32_t","uint64_t": return true
- if s in "int_least8_t","int_least16_t","int_least32_t","int_least64_t","uint_least8_t","uint_least16_t","uint_least32_t","uint_least64_t": return true
- if s in "int_fast8_t","int_fast16_t","int_fast32_t","int_fast64_t","uint_fast8_t","uint_fast16_t","uint_fast32_t","uint_fast64_t": return true
- s in "intmax_t","intptr_t","uintmax_t","uintptr_t"
-
-_header_name_reserved(s str) bool: bad_name(s) || reserved_ty(s) || _header_typedef(s)
+_header_name_reserved(s str) bool: bad_name(s) || reserved_ty(s) || c_hdr_guard.header_typedef(s)
 
 _assign_sname(c *_PlanCtx, sid uint) uses alloc mem:
  si = c.sm.structs[sid]; sp = &c.sm.ctx.sp
+ if si.is_opaque { c.s_names[sid]=si.name; c.used_sn.set(si.name,0); return }
  prefix = if si.module == 0 || si.module >= c.sm.ctx.mods.len: "" else: c.sm.ctx.mods[si.module].name
  // The public prefix is fixed when the module loads, before later imports.
  if str.starts_with(prefix,"std/"):
@@ -116,6 +108,7 @@ _assign_sname(c *_PlanCtx, sid uint) uses alloc mem:
  if !c.used_sn.has(base) && !_header_name_reserved(base): c.used_sn.set(base, sid + 1)
 
 _finish_sname(c *_PlanCtx, sid uint) uses alloc mem:
+ if c.sm.structs[sid].is_opaque: return
  base = c.s_names[sid]
  if (c.used_sn.get(base) ?? 0) == sid + 1: return
  sp = &c.sm.ctx.sp
@@ -173,6 +166,7 @@ _topo_struct(c *_PlanCtx, sid uint) uses alloc:
 
 /// Selects exportable root-module functions and collects needed C-ABI types in topological order.
 build_plan(sm *Sema) AbiPlan uses alloc mem:
+ use ffi=ffi_ty.extern_types(sm); use opaque=ffi.opaque_structs(sm)
  ns = sm.structs.len
  use abi = ffi_ty.types(sm, true); use s_need = vec.zeros<byte>(ns); use s_topo = vec.zeros<byte>(ns)
  used_sn = map.str_new(); use sl_seen = map.u64_new()
@@ -199,10 +193,9 @@ build_plan(sm *Sema) AbiPlan uses alloc mem:
   f = sm.fns[fids[i]]
   _mark_ty(&c, f.ret)
   for pi..f.par_n: _mark_ty(&c, sm.fparams[f.par_s + pi].ty)
- for sid..ns:
-  if s_need[sid] != 0:
-   _finish_sname(&c, sid)
-   _topo_struct(&c, sid)
+ for sid..ns: if s_need[sid] != 0: _topo_struct(&c, sid)
+ for sid in opaque { st = sm.structs[sid]; c.used_sn.set(st.name,0) }
+ for sid..ns: if s_need[sid] != 0: _finish_sname(&c, sid)
  AbiPlan{=fids sids sl_elems s_names used_sn need_str=c.need_str need_bytes=c.need_bytes need_packed=c.need_packed need_alignas=c.need_alignas}
 
 _push_scalar_c(t Ty, b *str.Buf) uses alloc:
@@ -241,7 +234,7 @@ _push_pub_ty(p const *AbiPlan, sm const *Sema, tid uint, b *str.Buf, member bool
   K_STR: b.push("qq_str")
   K_BYTES: b.push("qq_slice_u8")
   K_SLICE: { b.push(if t.flag: "qq_cslice_" else: "qq_slice_"); _push_slice_tag(p, sm, t.a, b) }
-  K_STRUCT: { if member: b.push("struct "); b.push(p.s_names[t.a]) }
+  K_STRUCT: { if member || sm.structs[t.a].is_opaque: b.push("struct "); b.push(p.s_names[t.a]) }
   K_PTR:
    inn = sm.tys[t.a]
    if inn.kind == K_PTR:
@@ -296,11 +289,7 @@ _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf, header bool=false)
  if p.need_str:
   b.push("#ifndef QQ_STR_DEFINED\n#define QQ_STR_DEFINED\ntypedef struct {\n    const uint8_t *ptr;\n    uint64_t len;\n} qq_str;\n#endif\n\n")
   if header: _push_cxx_alias(b, "", "qq_str")
- if p.sids.len > 0:
-  for i..p.sids.len:
-   nm = p.s_names[p.sids[i]]
-   b.push("typedef struct "); b.push(nm); b.push_byte(' '); b.push(nm); b.push(";\n")
-  b.push_byte('\n')
+ c_hdr_guard.declare_records(b,sm,p.sids[..],p.s_names[..])
  use tag = str.buf_with_cap(16)
  for i..p.sl_elems.len:
   key = p.sl_elems[i]; el = key >> 1; ic = (key & 1) != 0
@@ -317,6 +306,7 @@ _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf, header bool=false)
   if header: _push_cxx_alias(b, prefix, ts)
  for i..p.sids.len:
   sid = p.sids[i]; si = sm.structs[sid]; start = b.len
+  if si.is_opaque: continue
   if si.is_packed: b.push("#ifdef _MSC_VER\n#pragma pack(push, 1)\n#endif\n")
   b.push(if si.is_packed: "struct QQ_ABI_PACKED " else: "struct ")
   b.push(p.s_names[sid]); b.push(" {\n")
@@ -365,12 +355,14 @@ emit_header(sm *Sema, p const *AbiPlan, is_dll bool) str uses alloc mem:
  b.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
  aliases = p.need_str || p.sl_elems.len != 0
  if aliases: b.push("#ifdef __cplusplus\n#define QQ_ABI_TYPE(t) qq_slice_::t\n#else\n#define QQ_ABI_TYPE(t) t\n#endif\n\n")
+ c_hdr_guard.opaque_macros(&b,sm,p.sids[..],true)
  _emit_abi_types(p, sm, &b, true)
  if aliases: b.push("#undef QQ_ABI_TYPE\n\n")
  pfx = if is_dll: "QQ_API " else: "extern "
  for i..p.fids.len:
   _push_fn_sig(p, sm, p.fids[i], pfx, &b)
   b.push(";\n")
+ c_hdr_guard.opaque_macros(&b,sm,p.sids[..],false)
  b.push("\n#ifdef __cplusplus\n}\n#endif\n")
  sm.ctx.sp.dup(b.as_str())
 
@@ -403,6 +395,7 @@ _emit_static_asserts(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
   b.push("_Static_assert(sizeof(qq_str)==sizeof(qqt_str)&&_Alignof(qq_str)==_Alignof(qqt_str),\"qq_str ABI mismatch\");\n")
  for i..p.sids.len:
   sid = p.sids[i]; nm = p.s_names[sid]; si = sm.structs[sid]
+  if si.is_opaque: continue
   b.push("_Static_assert(sizeof("); b.push(nm); b.push(")==sizeof(qqs_"); b.push_u64(sid)
   b.push(")&&_Alignof("); b.push(nm); b.push(")==_Alignof(qqs_"); b.push_u64(sid); b.push("),\"qq struct ABI mismatch\");\n")
   for fi..si.f_n:
@@ -476,7 +469,9 @@ emit_shared_c(sm *Sema, p const *AbiPlan, release, unchecked bool) str uses allo
  for i..p.fids.len: sm.fns[p.fids[i]].is_test = true
  abi = cgen_extern.records(sm, &p.s_names)
  decls = str.buf_new()
+ c_hdr_guard.opaque_macros(&decls,sm,p.sids[..],true)
  _emit_abi_types(p, sm, &decls)
+ c_hdr_guard.opaque_macros(&decls,sm,p.sids[..],false)
  declarations = sm.ctx.sp.adopt_buf(&decls)
  raw = cgen.emit_with_abi(sm, abi, NO, release, true, unchecked, library=declarations)
  for fi..nf: sm.fns[fi].is_test = saved[fi]
@@ -496,5 +491,7 @@ emit_shared_c(sm *Sema, p const *AbiPlan, release, unchecked bool) str uses allo
  b.push("__attribute__((constructor)) static void __qq_dylib_init(void) {\n")
  b.push("    if (!__qq_dylib_inited) { __qq_dylib_inited = 1; qq_init(); }\n}\n")
  b.push("#endif\n\n")
+ c_hdr_guard.opaque_macros(&b,sm,p.sids[..],true)
  for i..p.fids.len: _emit_wrapper_fn(p, sm, p.fids[i], &b)
+ c_hdr_guard.opaque_macros(&b,sm,p.sids[..],false)
  sm.ctx.sp.adopt_buf(&b)

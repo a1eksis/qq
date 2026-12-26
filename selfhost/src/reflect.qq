@@ -19,6 +19,15 @@ struct ExpCtx: fc *chk.FnCtx, mi, sub_s, sub_n uint, scope Vec<str>, fenv Vec<Fi
 
 ExpCtx.close() uses alloc { scope.close(); fenv.close() }
 
+// Reflection expands once, even when the ordinary inference pass is silent.
+ExpCtx.require_value_layout(ty uint,site Expr) uint uses alloc mem io:
+ if !ffi_ty.is_opaque(fc.sm,ty): return ty
+ silent=fc.sm.ctx.silent
+ if fc.in_fp: fc.sm.ctx.silent=fc.old_sil
+ out=ffi_ty.value_type(fc.sm,ty,site.file,site.line,site.col,true)
+ fc.sm.ctx.silent=silent
+ out
+
 // Composite operands share construction while each caller retains its own name lookup.
 pkg struct TypeOperand: sm *Sema, ordinary ?*chk.FnCtx, expanded ?*ExpCtx, mi uint, report bool
 
@@ -34,8 +43,12 @@ pkg composite_type(op TypeOperand, id uint) uint uses alloc mem io:
   return if inner==NO || inner==T_ERR: inner else: sm.mk_ptr(false,inner)
  if ex.kind!=EK_STRUCT || !ex.flag || ex.c<2: return NO
  parts=vec.with_cap<uint>(ex.c)
+ report=op.report
+ if fc=op.ordinary: report=fc.report
  for i..ex.c:
   ty=op._resolve(sm.ctx.lfields[ex.b+i].val)
+  if ec=op.expanded: ty=ec.require_value_layout(ty,ex)
+  else: ty=ffi_ty.value_type(sm,ty,ex.file,ex.line,ex.col,report)
   if ty==NO || ty==T_ERR { parts.close(); return ty }
   parts.push(ty)
  tuple_chk.intern_tuple(sm,parts)
@@ -101,6 +114,9 @@ ty_kind_str(sm *Sema, ty uint) str:
   K_ENUM: "enum", K_IFACE: "iface", K_FNPTR: "fn", K_CLOSURE: "closure", _: "error"
  }
 
+pkg type_prop_layout(sm *Sema,ty uint,prop str,where Expr,report bool) bool uses alloc mem io:
+ !(prop in "size","align","field_count") || ffi_ty.value_type(sm,ty,where.file,where.line,where.col,report)!=T_ERR
+
 eval_ty_prop_const(sm *Sema, ty uint, prop str, reflected bool=false) consts.CVal uses alloc mem:
  if ty == NO || ty == T_ERR || ty >= sm.tys.len: return consts.CVal{}
  t = sm.tys[ty]
@@ -124,7 +140,7 @@ eval_ty_prop_const(sm *Sema, ty uint, prop str, reflected bool=false) consts.CVa
 // A concrete enum can shadow a property. A type parameter or f.type always asks for metadata.
 eval_ty_prop(fc *chk.FnCtx, ty uint, prop str, base uint, via_field bool=false) consts.CVal uses alloc mem io:
  sm = fc.sm
- if ty >= sm.tys.len || ty == T_ERR: return consts.CVal{}
+ if ty >= sm.tys.len || ty == T_ERR || !type_prop_layout(sm,ty,prop,sm.ctx.exprs[base],fc.report): return consts.CVal{}
  t = sm.tys[ty]
  if !via_field && t.kind == K_ENUM && sm.var_idx(t.a, prop) != NO:
   b = sm.ctx.exprs[base]
@@ -251,7 +267,7 @@ rf_eval_type(ec *ExpCtx, id uint) uint uses alloc mem io:
   rargs = vec.with_cap<uint>(ex.c)
   for i..ex.c:
    ta = rf_expand_te(ec, ctx.ids[ex.b + i])
-   rargs.push(mono.resolve_ty(ec.fc.sm, ec.mi, ta, ec.sub_s, ec.sub_n, ex.file, ex.line, ex.col, false))
+   rargs.push(mono.resolve_ty(ec.fc.sm, ec.mi, ta, ec.sub_s, ec.sub_n, ex.file, ex.line, ex.col, false, opaque_ok=true))
   sm2 = ec.fc.sm; gk = key_mi(&sm2.ctx.sp, tmi, nm)
   if sm2.gstruct_map.has(gk) { sid = mono.inst_struct(sm2, tmi, nm, rargs, ex.file, ex.line, ex.col, false); return if sid == NO: NO else: sm2.mk_struct(sid) }
   if sm2.genum_map.has(gk) { eid = mono.inst_enum(sm2, tmi, nm, rargs, ex.file, ex.line, ex.col, false); return if eid == NO: NO else: sm2.mk_enum(eid) }

@@ -80,11 +80,11 @@ resolve_named(sm *Sema,mi uint,name str,ss,sn,fi,ln,col uint,rep bool) uint uses
  if rep: err_code(sm.ctx, "E102", fi, ln, col, join3(&sm.ctx.sp, "unknown type '", name, "'"))
  return T_ERR
 
-resolve_ty(sm *Sema, mi, te_id, ss, sn, fi, ln, col uint, rep bool, recover bool=false) uint uses alloc mem io:
+resolve_ty(sm *Sema, mi, te_id, ss, sn, fi, ln, col uint, rep bool, recover bool=false, opaque_ok bool=false) uint uses alloc mem io:
  te = sm.ctx.tys[te_id]
  k = te.kind
  if k == TE_VOID: return T_VOID
- if k == TE_NAMED: return resolve_named(sm,mi,te.s,ss,sn,fi,ln,col,rep)
+ if k == TE_NAMED { ty = resolve_named(sm,mi,te.s,ss,sn,fi,ln,col,rep); return ffi_ty.value_type(sm,ty,fi,ln,col,rep,opaque_ok) }
  tmi = mi
  if k == TE_QUAL || (k == TE_GENERIC && te.s.len > 0):
   tmi = sm.lookup_member_mod(mi, te.s, te.s2)
@@ -92,7 +92,7 @@ resolve_ty(sm *Sema, mi, te_id, ss, sn, fi, ln, col uint, rep bool, recover bool
    ut = sm.lookup_user_ty(tmi, te.s2)
    if ut != NO:
     check_priv(sm, mi, tmi, te.s2, fi, ln, col, rep)
-    return ut
+    return ffi_ty.value_type(sm,ut,fi,ln,col,rep,opaque_ok)
   if tmi == NO || k == TE_QUAL:
    if rep:
     msg = f"unknown type '{te.s}.{te.s2}'"
@@ -106,13 +106,13 @@ resolve_ty(sm *Sema, mi, te_id, ss, sn, fi, ln, col uint, rep bool, recover bool
     if itmi == imports.IMP_AMBIG: return T_ERR
     tmi = if itmi != NO: itmi else: imports.resolve_prelude(sm, mi, te.s2, imports.PK_GTYPE)
   if te.b == 1:
-   arg = resolve_ty(sm, mi, sm.ctx.ids[te.a], ss, sn, fi, ln, col, rep, recover)
+   arg = resolve_ty(sm, mi, sm.ctx.ids[te.a], ss, sn, fi, ln, col, rep, recover, opaque_ok=true)
    return _generic_ty(sm, mi, tmi, te.s2, [arg], fi, ln, col, rep, recover)
   use args = vec.with_cap<uint>(te.b)
-  for i..te.b: args.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep, recover))
+  for i..te.b: args.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep, recover, opaque_ok=true))
   return _generic_ty(sm, mi, tmi, te.s2, args[..], fi, ln, col, rep, recover)
  if k == TE_PTR:
-  it = resolve_ty(sm, mi, te.a, ss, sn, fi, ln, col, rep, recover); return sm.mk_ptr(te.flag, it)
+  it = resolve_ty(sm, mi, te.a, ss, sn, fi, ln, col, rep, recover, opaque_ok=true); return sm.mk_ptr(te.flag, it)
  if k == TE_SLICE:
   it = resolve_ty(sm, mi, te.a, ss, sn, fi, ln, col, rep, recover); return sm.mk_slice(it, te.flag)
  if k == TE_OPT:
@@ -210,6 +210,7 @@ _aggregate_too_large(sm *Sema,size,decl uint,rep bool) bool uses alloc mem io:
 
 layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
  cur = sm.structs[sid]
+ if cur.is_opaque: return false
  off = 0
  mal = 1
  // Resolve every field but stage only the changed suffix.

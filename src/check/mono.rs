@@ -63,7 +63,7 @@ impl Checker<'_> {
     pub(super) fn push_struct_shell(&mut self, mi: usize, name: String, packed: bool, origin: Option<MonoKey>, span: Span) -> StructId {
         let id = StructId(self.types.structs.len() as u32);
         self.types.structs.push(StructInfo {
-            module: mi, name: name.clone(), generic_origin: origin, packed, owned_invoke: None, erased_signature: None,
+            module: mi, name: name.clone(), generic_origin: origin, packed, opaque: false, owned_invoke: None, erased_signature: None,
             fields: Vec::new(), layout: Layout { size: 0, align: 1 },
         });
         self.struct_map[mi].insert(name, id);
@@ -135,8 +135,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn resolve_type_impl(&mut self, arena: &Arena, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId { self.resolve_type_mode(arena, mi, te, span, subst, (report, false)) }
-    fn resolve_type_mode(&mut self, arena: &Arena, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, (report, recover): (bool, bool)) -> TyId {
+    pub(super) fn form_type_mode(&mut self, arena: &Arena, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, (report, recover): (bool, bool)) -> TyId {
         match te {
             TypeExpr::Void => self.types.void,
             TypeExpr::Named(n) => self.resolve_named_type(mi, n, span, subst, report),
@@ -159,7 +158,7 @@ impl Checker<'_> {
                         Err(()) => return self.types.error,
                     }
                 };
-                let rargs: Vec<TyId> = args.iter().map(|a| self.resolve_type_mode(arena, mi, a, span, subst, (report, recover))).collect();
+                let rargs: Vec<TyId> = args.iter().map(|a| self.form_type_mode(arena, mi, a, span, subst, (report, recover))).collect();
                 let Some(tmi) = tmi.or_else(|| self.missing_generic_module(mi, name, args.len(), span, (report, recover))) else { return self.types.error; };
                 if self.generic_structs[tmi].contains_key(name) {
                     self.check_privacy(mi, tmi, name, span, report);
@@ -172,7 +171,7 @@ impl Checker<'_> {
                     self.types.error
                 }
             }
-            TypeExpr::Ptr { is_const, inner } => { let it = self.resolve_type_mode(arena, mi, inner, span, subst, (report, recover)); self.types.ptr(*is_const, it) }
+            TypeExpr::Ptr { is_const, inner } => { let it = self.form_type_mode(arena, mi, inner, span, subst, (report, recover)); self.types.ptr(*is_const, it) }
             TypeExpr::Slice { is_const, inner } => { let it = self.resolve_type_mode(arena, mi, inner, span, subst, (report, recover)); self.types.slice(*is_const, it) }
             TypeExpr::Opt(inner) => { let it = self.resolve_type_mode(arena, mi, inner, span, subst, (report, recover)); self.types.opt(it) }
             TypeExpr::Array { inner, len } => {

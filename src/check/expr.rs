@@ -118,8 +118,7 @@ impl Checker<'_> {
                     }
                 }
                 let et_opt = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt));
-                if et_opt.is_some() { self.check_bound(arena, ctx, *idx, "index"); }
-                else { self.check_expr(arena, ctx, *idx, None); }
+                if et_opt.is_some() { self.check_bound(arena, ctx, *idx, "index"); } else { self.check_expr(arena, ctx, *idx, None); }
                 let et = et_opt.unwrap_or_else(|| {
                     if ctx.report && bt != self.types.error {
                         let hint = self.index_hint(bt);
@@ -127,18 +126,19 @@ impl Checker<'_> {
                     }
                     self.failed_projection(ctx, bt)
                 });
-                if *checked && et != self.types.void { self.types.opt(et) } else { et }
+                if !self.require_value_layout(et, span, ctx.report) { self.types.error }
+                else if *checked && et != self.types.void { self.types.opt(et) } else { et }
             }
             Expr::Slice { base, start, end } => {
                 let bt = self.check_expr(arena, ctx, *base, None);
                 let vb = self.vec_buf_elem(bt);
                 if vb.is_none() && matches!(self.types.get(bt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
-                if let Some(s) = start { self.check_bound(arena, ctx, *s, "slice bound"); }
-                if let Some(en) = end { self.check_bound(arena, ctx, *en, "slice bound"); }
+                for b in [start, end].into_iter().flatten() { self.check_bound(arena, ctx, *b, "slice bound"); }
                 if self.contains_void(bt) { self.value_error(ctx, span) }
                 else if bt == self.types.str_ { self.types.str_ }
                 else if let Some(et) = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)) {
-                    if exp_in == Some(self.types.str_) && et == self.types.u8_ { self.types.str_ } else {
+                    if !self.require_value_layout(et, span, ctx.report) { self.types.error }
+                    else if exp_in == Some(self.types.str_) && et == self.types.u8_ { self.types.str_ } else {
                         // A read-only binding can still point to a mutable Vec or Buf.
                         let readonly = matches!(self.types.get(bt), Ty::Slice { is_const: true, .. } | Ty::Ptr { is_const: true, .. })
                             || exp_in.is_some_and(|t| matches!(self.types.get(t), Ty::Slice { is_const: true, .. }));
@@ -280,7 +280,7 @@ impl Checker<'_> {
             }
             Expr::Deref(inner) => {
                 let it = self.check_expr(arena, ctx, *inner, None);
-                if let Ty::Ptr { inner: pt, .. } = *self.types.get(it) { pt } else {
+                if let Ty::Ptr { inner: pt, .. } = *self.types.get(it) { if self.require_value_layout(pt, span, ctx.report) { pt } else { self.types.error } } else {
                     if ctx.report && it != self.types.error {
                         self.diags.error("E116", span, format!("cannot dereference non-pointer type '{}'", self.types.display(it)));
                     }

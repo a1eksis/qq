@@ -18,7 +18,7 @@ fn checked() -> Checked {
 fn record(c: &mut Checked, name: &str) -> (TyId, StructId) {
     let sid = StructId(c.types.structs.len() as u32);
     c.types.structs.push(StructInfo {
-        module: 0, name: name.into(), generic_origin: None, packed: false,
+        module: 0, name: name.into(), generic_origin: None, packed: false, opaque: false,
         owned_invoke: None, erased_signature: None, fields: vec![], layout: Layout::default(),
     });
     (c.types.intern(Ty::Struct(sid)), sid)

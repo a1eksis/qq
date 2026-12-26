@@ -64,6 +64,7 @@ pub struct StructInfo {
     /// If instantiated from a generic template: `(template_module, template_name, concrete_args)`.
     pub generic_origin: Option<(usize, String, Vec<TyId>)>,
     pub packed: bool,
+    pub opaque: bool,
     pub owned_invoke: Option<FnId>,
     pub erased_signature: Option<TyId>,
     pub fields: Vec<StructFieldInfo>,

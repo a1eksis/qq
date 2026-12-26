@@ -73,6 +73,7 @@ _eat_pkg(p *Parser) bool:
  p.bump()
  if p.peek_kind(0) in TK_STRUCT,TK_PACKED,TK_ENUM,TK_CONST,TK_BANG: return true
  if p.at(TK_FN) && p.peek_kind(1)!=TK_LPAREN: return true
+ if p.at(TK_EXTERN) && p.peek_kind(1)==TK_STRUCT: return true
  if p.at_id() && _is_fn_decl(p): return true
  p.restore(mark)
  false
@@ -292,6 +293,13 @@ _parse_contracts(p *Parser, skip_nl bool):
   if skip_nl: p.skip_nl()
 
 _parse_extern(p *Parser, ln, col uint) Decl:
+ if p.eat(TK_STRUCT):
+  nm = p.expect_id("extern struct name")
+  if nm.len>0 && !ffi_ty.opaque_tag(nm): err_code(p.ctx,"E116",p.file,ln,col,"extern struct name must be an available C tag")
+  if !p.at_stmt_end():
+   err_code(p.ctx,"E010",p.file,p.cur_line(),p.cur_col(),"extern struct needs only a name")
+   _recover_decl(p)
+  return Decl{kind=DK_STRUCT file=p.file line=ln =col name=nm ty=NO val=NO is_opaque=true}
  _=p.eat(TK_FN)
  has_link = p.at(TK_STR)
  lnk = if has_link: p.bump_str() else: ""

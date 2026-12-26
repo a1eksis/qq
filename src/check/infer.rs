@@ -232,7 +232,7 @@ impl Checker<'_> {
 
     pub(super) fn infer_call_targs(&mut self, ctx: &mut FnCtx, tparams: &[String], (module, params): (usize, &[Param]), call: &CallSite<'_>, ret: Option<&TypeExpr>, preset: &mut FxMap<String, TyId>) -> Option<Vec<TyId>> {
         if !call.type_args.is_empty() {
-            return Some(call.type_args.iter().map(|te| self.resolve_type_ctx(call.arena, ctx, te, call.span)).collect());
+            return Some(self.resolve_type_args_ctx(call.arena, ctx, call.type_args, call.span));
         }
         let (sr, sp, se, ser) = (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs.clone());
         let sec = ctx.fn_id.map(|f| self.eff_callees[f.0 as usize].len());

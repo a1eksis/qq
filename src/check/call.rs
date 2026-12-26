@@ -235,7 +235,7 @@ impl Checker<'_> {
         let fid = if call.type_args.is_empty() && let Some(&fid) = self.method_map[sid.0 as usize].get(name) {
             fid
         } else if !call.type_args.is_empty() {
-            let extra: Vec<TyId> = call.type_args.iter().map(|te| self.resolve_type_ctx(call.arena, ctx, te, call.span)).collect();
+            let extra: Vec<TyId> = self.resolve_type_args_ctx(call.arena, ctx, call.type_args, call.span);
             match self.lookup_method(call.arena, sid, name, &extra, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
         } else {
             if self.generic_methods.is_empty() { return None; }

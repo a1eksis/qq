@@ -1,6 +1,29 @@
 /// The C ABI for extern declarations and generated library headers.
 import ast.*; import tys.*
 
+pkg is_opaque(sm const *Sema,ty uint) bool:
+ ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && sm.structs[sm.tys[ty].a].is_opaque
+
+pkg opaque_tag(name str) bool:
+ if name.len==0 || !str.is_alpha(name[0]) || scalar_by_name(name)!=NO: return false
+ if c_hdr.c_keyword(name) || c_hdr.c_stdint_macro(name) || c_hdr_guard.header_typedef(name): return false
+ if c_hdr.reserved_ty(name) || str.starts_with(name,"QQ_") || str.starts_with(name,"qq_"): return false
+ if str.starts_with(name,"__") || str.starts_with(name,"_Float") || str.starts_with(name,"_Decimal"): return false
+ if name in "typeof","typeof_unqual","_Pragma","_BitInt","_Nonnull","_Nullable","_Nullable_result","_Null_unspecified","_declspec","_int8","_int16","_int32","_int64","_cdecl","_fastcall","_stdcall","_thiscall","_vectorcall","_inline": return false
+ for b in name { if !str.is_alnum(b): return false }
+ if str.starts_with(name,"qq_rec") && name.len>6:
+  digits = true
+  for b in name[6..] { if !str.is_digit(b): digits=false }
+  if digits: return false
+ !(name in "defined","offsetof","NULL","EOF","errno","stdin","stdout","stderr","NAN","INFINITY","HUGE_VAL")
+
+pkg value_type(sm *Sema, ty, fi, ln, col uint, rep bool, opaque_ok bool=false) uint uses alloc mem io:
+ if opaque_ok || !is_opaque(sm,ty): return ty
+ if rep:
+  msg=f"opaque C record '{sm.structs[sm.tys[ty].a].name}' has no value layout"
+  err_code(sm.ctx,"E116",fi,ln,col,sm.ctx.sp.take(&msg))
+ T_ERR
+
 pkg struct Types:
  header bool
  seen Vec<byte>
@@ -19,7 +42,11 @@ Types._add(sm *Sema, tid uint, allow_void, field bool) bool uses alloc mem:
   match t.kind:
    K_VOID: return v
    K_BOOL | K_INT | K_FLOAT | K_STR | K_BYTES: return true
-   K_PTR: { id=t.a; v=true; arr=false }
+   K_PTR:
+    id=t.a; v=true; arr=false
+    if is_opaque(sm,id):
+     if seen[id]==0 { seen[id]=1; todo.push(id) }
+     return true
    K_ARRAY:
     if !arr || t.b==0: return false
     id=t.a
@@ -28,7 +55,7 @@ Types._add(sm *Sema, tid uint, allow_void, field bool) bool uses alloc mem:
     id=t.a
    K_ENUM: return !header && !sm.enums[t.a].is_tagged && !drop_plan.explicit_close(sm,id)
    K_STRUCT | K_FNPTR:
-    if t.kind==K_FNPTR && header: return false
+    if (t.kind==K_FNPTR && header) || is_opaque(sm,id): return false
     if seen[id]==0 { seen[id]=1; todo.push(id) }
     return true
    _: return false
@@ -40,6 +67,7 @@ Types._members(sm *Sema, t Ty) bool uses alloc mem:
   return _add(sm,t.c,true,false)
  if t.a>=sm.structs.len: return false
  s=sm.structs[t.a]
+ if s.is_opaque: return true
  if s.is_mono || s.size==0 || s.f_n==0 || s.invoke_plus_one!=0 || str.starts_with(s.name,"__tup$"): return false
  if header:
   if pool.is_priv(s.name) || (s.module<sm.ctx.mods.len && sm.ctx.mods[s.module].pkg_item(sm.ctx,s.name)): return false
@@ -64,6 +92,21 @@ pkg Types.ok(sm *Sema, tid uint, result bool) bool uses alloc mem:
    return false
   i++
  true
+
+pkg extern_types(sm *Sema) Types uses alloc mem:
+ if sm.externs.len==0: return Types{}
+ ts=types(sm,false)
+ for xi..sm.externs.len:
+  x=sm.externs[xi]
+  _=ts.ok(sm,x.ret,true)
+  for i..x.par_n: _=ts.ok(sm,sm.tids[x.par_s+i],false)
+ ts
+
+pkg Types.opaque_structs(sm const *Sema) Vec<uint> uses alloc:
+ ids=vec.new<uint>()
+ for id..seen.len:
+  if seen[id]!=0 && is_opaque(sm,id): ids.push(sm.tys[id].a)
+ ids
 
 // A nested type error already has a diagnostic. Check the entire graph only
 // on the error path, including children beyond the first ABI rejection.

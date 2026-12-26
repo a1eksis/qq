@@ -9,7 +9,7 @@ pub struct ExternRecord {
     pub name: Option<String>,
     pub fields: Vec<(String, ExternTy, Vec<u64>)>,
     pub packed: bool,
-    pub layout: Layout,
+    pub layout: Option<Layout>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +98,7 @@ impl Records {
             let (name, packed) = match *types.get(id) {
                 Ty::Struct(sid) => {
                     let s = &types.structs[sid.0 as usize];
+                    if s.opaque { return Err("opaque C record used by value".into()); }
                     if let Some(f) = s.fields.get(fields.len()) {
                         let mut elem = f.ty;
                         let mut dims = Vec::new();
@@ -125,21 +126,23 @@ impl Records {
                 _ => return Err("unsupported type in C extern signature".into()),
             };
             let n = self.defs.len();
-            self.defs.push(ExternRecord { name, fields, packed, layout: types.layout(id) });
+            self.defs.push(ExternRecord { name, fields, packed, layout: Some(types.layout(id)) });
             self.ids.insert(id, n);
         }
         Ok(Record(self.ids[&root]))
     }
 
     // The full set of by-value records is known only after lowering all signatures.
-    fn record_pointers(&self, types: &TypeArena, externs: &[ExternFn]) -> HashMap<TyId, ExternRecordPtr> {
-        if self.ids.is_empty() { return HashMap::new(); }
+    fn record_pointers(&mut self, types: &TypeArena, externs: &[ExternFn]) -> HashMap<TyId, ExternRecordPtr> {
+        if self.ids.is_empty() && !types.structs.iter().any(|s| s.opaque) { return HashMap::new(); }
         let signatures = externs.iter().flat_map(|ex| ex.params.iter().chain([&ex.ret]))
             .chain(self.callbacks.sigs.iter().flat_map(|sig| sig.params.iter().chain([&sig.ret])));
         let fields = self.defs.iter().flat_map(|record| record.fields.iter().map(|(_, ty, _)| ty));
         let mut visited = HashSet::new();
         let mut qualifiers = Vec::new();
-        signatures.chain(fields).filter_map(|&ty| {
+        let mut opaque = Vec::new();
+        let mut tags = HashMap::new();
+        let pointers = signatures.chain(fields).filter_map(|&ty| {
             let ExternTy::Ptr { source: Some(source), .. } = ty else { return None };
             if !visited.insert(source) { return None; }
             let mut id = source;
@@ -148,10 +151,21 @@ impl Records {
                 qualifiers.push(is_const);
                 id = inner;
             }
-            if !matches!(types.get(id), Ty::Struct(_)) { return None; }
-            let record = *self.ids.get(&id)?;
+            let Ty::Struct(sid) = *types.get(id) else { return None };
+            let s = &types.structs[sid.0 as usize];
+            let record = if s.opaque {
+                *tags.entry(&s.name).or_insert_with(|| {
+                    let index = self.defs.len() + opaque.len();
+                    opaque.push(ExternRecord { name: Some(s.name.clone()), fields: Vec::new(), packed: false, layout: None });
+                    index
+                })
+            } else {
+                *self.ids.get(&id)?
+            };
             Some((source, ExternRecordPtr { record, qualifiers: std::mem::take(&mut qualifiers) }))
-        }).collect()
+        }).collect();
+        self.defs.extend(opaque);
+        pointers
     }
 }
 

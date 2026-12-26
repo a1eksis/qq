@@ -267,6 +267,7 @@ impl Parser<'_> {
     }
 
     fn parse_extern(&mut self, start: Span, doc: String) -> Decl {
+        if self.eat(&TokKind::Struct) { return self.parse_opaque_struct(start, doc); }
         self.eat(&TokKind::Fn);
         let link_name = if let TokKind::Str(b) = &self.cur().kind {
             let s = String::from_utf8_lossy(b).into_owned();
@@ -291,7 +292,7 @@ impl Parser<'_> {
             p.parse_field_group(&mut fields, false);
             None::<()>
         });
-        Decl::Struct { is_pkg: false, name, type_params, packed, fields, doc, span: self.span_from(start) }
+        Decl::Struct { is_pkg: false, name, type_params, packed, opaque: false, fields, doc, span: self.span_from(start) }
     }
 
     /// Parses `a b c` (default uint), `a b c u16`, `a: u16`, `ident byte[16]`, or `p *Task`.

@@ -1,3 +1,5 @@
+mod opaque_tag;
+
 use super::Parser;
 use crate::ast::{Arena, Decl, ImportDecl, ImportItems, Module};
 use crate::lexer::{TokKind, Token};
@@ -104,6 +106,19 @@ impl Parser<'_> {
         }
     }
 
+    pub(super) fn parse_opaque_struct(&mut self, start: Span, doc: String) -> Decl {
+        let (name, name_span) = self.expect_ident("extern struct name");
+        let span = self.span_from(start);
+        if !name.is_empty() && !opaque_tag::valid(&name) {
+            self.diags.error("E116", name_span, "extern struct name must be an available C tag");
+        }
+        if !self.at_stmt_end() {
+            self.diags.error("E010", self.cur().span, "extern struct needs only a name");
+            self.recover_decl();
+        }
+        Decl::Struct { is_pkg: false, name, type_params: Vec::new(), packed: false, opaque: true, fields: Vec::new(), doc, span }
+    }
+
     // Keep pkg(...), pkg.method(...) and typed constants named pkg ordinary identifiers.
     fn eat_pkg(&mut self) -> bool {
         if !matches!(&self.cur().kind, TokKind::Ident(s) if s == "pkg") { return false; }
@@ -112,6 +127,7 @@ impl Parser<'_> {
         let prefix = match self.cur().kind {
             TokKind::Struct | TokKind::Packed | TokKind::Enum | TokKind::Const | TokKind::Bang => true,
             TokKind::Fn => !matches!(self.peek(1).kind, TokKind::LParen),
+            TokKind::Extern => matches!(self.peek(1).kind, TokKind::Struct),
             TokKind::Ident(_) => self.is_fn_decl(),
             _ => false,
         };

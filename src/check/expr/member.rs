@@ -11,7 +11,10 @@ impl Checker<'_> {
         let (span, as_callee) = (arena.get_expr(id).1, exp.1 & MODE_CALLEE != 0);
         if crate::check::reflect::is_any_type_prop(name)
             && let Some(ty) = self.resolve_type_expr_node(arena, ctx, base)
-            && let Some((rty, cv)) = self.eval_type_prop(ty, name, crate::check::reflect::PropSite::of(arena, base, &ctx.type_subst))
+            && let Some((rty, cv)) = match self.eval_type_prop(ty, name, crate::check::reflect::PropSite::of(arena, base, &ctx.type_subst), (span, ctx.report)) {
+                Ok(prop) => prop,
+                Err(()) => return self.types.error,
+            }
         {
             ctx.read_only.insert(id);
             if ctx.report {
@@ -75,6 +78,7 @@ impl Checker<'_> {
         if (name == "size" || name == "align" || name == "has_close") && bt != self.types.error {
             ctx.read_only.insert(id);
             if name == "has_close" { let h = u64::from(self.has_close(bt)); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
+            if !self.require_value_layout(bt, span, ctx.report) { return self.types.error; }
             if ctx.report { let r = self.size_align_res(bt, name == "size"); self.expr_res.insert(id, r); }
             return self.types.u64_;
         }

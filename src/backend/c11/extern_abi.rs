@@ -64,10 +64,16 @@ fn record_tags(prog: &MirProgram) -> Vec<Option<&str>> {
     let mut tags = vec![None; prog.extern_records.len()];
     let mut seen = HashMap::new();
     for (i, r) in prog.extern_records.iter().enumerate() {
-        let Some(name) = r.name.as_deref() else { continue };
+        if r.layout.is_none() && let Some(name) = r.name.as_deref() {
+            tags[i] = Some(name);
+            seen.insert(name, None);
+        }
+    }
+    for (i, r) in prog.extern_records.iter().enumerate() {
+        let Some(name) = r.name.as_deref().filter(|_| r.layout.is_some()) else { continue };
         // Count all extern records, so reachability cannot change a shared tag.
-        if let Some(prev) = seen.insert(name, i) {
-            tags[prev] = None;
+        if let Some(prev) = seen.insert(name, Some(i)) {
+            if let Some(prev) = prev { tags[prev] = None; }
         } else if name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
             && c_name(name) && r.fields.iter().all(|(f, _, _)| c_name(f))
         {
@@ -134,7 +140,7 @@ fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
         s.push_str(");\n");
     }
     for (i, record) in prog.extern_records.iter().enumerate() {
-        if !live[i] { continue; }
+        let Some(layout) = record.layout.filter(|_| live[i]) else { continue };
         s.push_str("struct ");
         if record.packed { s.push_str("__attribute__((packed)) "); }
         write_tag(s, i, tags[i]);
@@ -147,7 +153,7 @@ fn emit_types(s: &mut String, prog: &MirProgram, used: &Used) {
             s.push(';');
         }
         s.push_str("};\n");
-        let _ = writeln!(s, "_Static_assert(sizeof(qq_rec{i})=={} && _Alignof(qq_rec{i})=={},\"extern record layout\");", record.layout.size, record.layout.align);
+        let _ = writeln!(s, "_Static_assert(sizeof(qq_rec{i})=={} && _Alignof(qq_rec{i})=={},\"extern record layout\");", layout.size, layout.align);
     }
     for name in names {
         let _ = writeln!(s, "#pragma pop_macro(\"{name}\")");

@@ -76,7 +76,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  elif k == EK_DEREF:
   it = check_expr(fc, ex.a, NO)
   itt = fc.sm.tys[it]
-  if itt.kind == K_PTR: ty = itt.a
+  if itt.kind == K_PTR: ty = ffi_ty.value_type(fc.sm,itt.a,ex.file,ex.line,ex.col,fc.report)
   else { if fc.report && it != T_ERR { suggest.typed(fc.sm, "E116", ex.file, ex.line, ex.col, "cannot dereference non-pointer type", it) }; ty = infer.projection(fc,it) }
  elif k == EK_FIELD:
   ty = _check_field(fc, id, ex, ein, mode)
@@ -95,7 +95,8 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if et != NO: numeric.check_bound(fc, ex.b, "index")
   else: _=check_expr(fc, ex.b, NO)
   if et == NO { if fc.report && bt != T_ERR { suggest.typed(fc.sm, "E116", ex.file, ex.line, ex.col, "cannot index value of type", bt, diag_hints.index_hint(fc.sm, bt)) }; et = infer.projection(fc,bt) }
-  ty = if ex.flag && et!=T_VOID: fc.sm.mk_opt(et) else: et
+  et = ffi_ty.value_type(fc.sm,et,ex.file,ex.line,ex.col,fc.report)
+  ty = if ex.flag && !(et in T_VOID,T_ERR): fc.sm.mk_opt(et) else: et
  elif k == EK_SLICE:
   bt = check_expr(fc, ex.a, NO); vbe = fc.sm.vec_buf_elem(bt)
   if vbe == NO && fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
@@ -108,6 +109,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    if et == NO:
     if fc.report && bt != T_ERR: suggest.typed(fc.sm, "E116", ex.file, ex.line, ex.col, "cannot slice value of type", bt)
     ty = T_ERR
+   elif ffi_ty.value_type(fc.sm,et,ex.file,ex.line,ex.col,fc.report)==T_ERR: ty=T_ERR
    elif ein == T_STR && et == T_U8: ty = T_STR
    else: ty = safety_chk.check_slice_arr(fc, id, ex.a, bt, et, ein, ex)
  elif k == EK_STRUCT:

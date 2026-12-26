@@ -265,11 +265,12 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn eval_type_prop(&mut self, ty: TyId, prop: &str, site: PropSite) -> Option<(TyId, ConstVal)> {
-        if ty == self.types.error { return None; }
+    pub(super) fn eval_type_prop(&mut self, ty: TyId, prop: &str, site: PropSite, (span, report): (Span, bool)) -> Result<Option<(TyId, ConstVal)>, ()> {
+        if ty == self.types.error { return Err(()); }
         if !matches!(site, PropSite::Reflected) && let Ty::Enum(eid) = *self.types.get(ty)
-            && self.types.enums[eid.0 as usize].variant_index(prop).is_some() { return None; }
-        Some(match prop {
+            && self.types.enums[eid.0 as usize].variant_index(prop).is_some() { return Ok(None); }
+        if matches!(prop, "size" | "align" | "field_count") && !self.require_value_layout(ty, span, report) { return Err(()); }
+        Ok(Some(match prop {
             "type_id" => (self.types.u64_, ConstVal::Int(i128::from(ty.0))),
             "size" => (self.types.u64_, ConstVal::Int(self.types.layout(ty).size as i128)),
             "align" => (self.types.u64_, ConstVal::Int(self.types.layout(ty).align as i128)),
@@ -286,11 +287,11 @@ impl Checker<'_> {
             "is_pointer" => (self.types.bool_, ConstVal::Int(i128::from(matches!(*self.types.get(ty), Ty::Ptr { .. })))),
             "is_int" => (self.types.bool_, ConstVal::Int(i128::from(self.types.is_int(ty)))),
             "is_float" => (self.types.bool_, ConstVal::Int(i128::from(self.types.is_float(ty)))),
-            _ => return None,
-        })
+            _ => return Ok(None),
+        }))
     }
 
-    pub(super) fn rf_eval_type(&mut self, arena: &Arena, id: ExprId, ec: &ExpCtx) -> Option<TyId> {
+    pub(super) fn rf_eval_type(&mut self, arena: &Arena, id: ExprId, ec: &ExpCtx, report: bool) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
         let bound = |n: &str| ec.in_scope(n) || ec.find_field(n).is_some() || ec.find_idx(n).is_some();
         match e {
@@ -329,15 +330,16 @@ impl Checker<'_> {
                 };
                 let rargs: Vec<TyId> = type_args.iter().map(|ta| {
                     let expanded = self.rf_expand_te(ta, ec);
-                    self.resolve_type_impl(arena, ec.mi, &expanded, span, Some(ec.subst), false)
+                    self.form_type(arena, ec.mi, &expanded, span, Some(ec.subst), report)
                 }).collect();
+                if rargs.contains(&self.types.error) { return Some(self.types.error); }
                 if self.generic_structs[tmi].contains_key(&name) {
                     self.instantiate_struct(arena, tmi, &name, &rargs, span, false).map(|s| self.types.intern(Ty::Struct(s)))
                 } else if self.generic_enums[tmi].contains_key(&name) {
                     self.instantiate_enum(arena, tmi, &name, &rargs, span, false).map(|e| self.types.intern(Ty::Enum(e)))
                 } else { None }
             }
-            _ => self.compound_type_node(arena, id, |ck, child| ck.rf_eval_type(arena, child, ec)),
+            _ => self.compound_type_node(arena, id, report, |ck, child| ck.rf_eval_type(arena, child, ec, report)),
         }
     }
 
@@ -358,8 +360,8 @@ impl Checker<'_> {
                     if name == "name" { return Some((CtVal::Str(fb.fname.as_bytes().to_vec()), true)); }
                     return self.member_number(fb, &name).map(|v| (CtVal::Int(v), true));
                 }
-                if is_any_type_prop(&name) && let Some(ty) = self.rf_eval_type(arena, base, ec)
-                    && let Some((rty, cv)) = self.eval_type_prop(ty, &name, ec.prop_site(arena, base))
+                if is_any_type_prop(&name) && let Some(ty) = self.rf_eval_type(arena, base, ec, false)
+                    && let Some((rty, cv)) = self.eval_type_prop(ty, &name, ec.prop_site(arena, base), (span, false)).ok()?
                 {
                     let v = match cv {
                         ConstVal::Int(v) if rty == self.types.bool_ => CtVal::Bool(v != 0),

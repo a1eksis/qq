@@ -238,7 +238,7 @@ impl Checker<'_> {
             Expr::Call { callee, type_args, args } if type_args.is_empty() && (args.len() == 1 || args.len() == 2) => {
                 let (Expr::Ident(n), _) = arena.get_expr(*callee) else { return None };
                 if args.len() == 1 && (n == "sizeof" || n == "alignof") && args[0].name.is_none() {
-                    let ty = self.eval_const_type(arena, mi, args[0].value, report, subst)?;
+                    let ty = self.eval_const_type(arena, mi, args[0].value, report, subst).filter(|&ty| ty != self.types.error && self.require_value_layout(ty, span, report))?;
                     let l = self.types.layout(ty);
                     return Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_, None, false));
                 }
@@ -329,7 +329,7 @@ impl Checker<'_> {
                 if !self.check_privacy(mi, tmi, name, span, report) { return None; }
                 self.resolve_local_type(tmi, name)
             }
-            _ => self.compound_type_node(arena, id, |ck, child| ck.eval_const_type(arena, mi, child, report, subst)),
+            _ => self.compound_type_node(arena, id, report, |ck, child| ck.eval_const_type(arena, mi, child, report, subst)),
         }
     }
 
@@ -343,7 +343,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     fn eval_const_field(&mut self, arena: &Arena, mi: usize, base: ExprId, name: &str, span: Span, report: bool, subst: Option<&super::fx::FxMap<String, TyId>>) -> Option<EvalRes> {
         let site = if subst.is_some_and(|s| matches!(arena.get_expr(base).0, Expr::Ident(n) if s.contains_key(n))) { super::reflect::PropSite::Reflected } else { super::reflect::PropSite::Const };
-        if super::reflect::is_any_type_prop(name) && let Some(ty) = self.eval_const_type(arena, mi, base, report, subst) && let Some((rty, cv)) = self.eval_type_prop(ty, name, site) {
+        if super::reflect::is_any_type_prop(name) && let Some(ty) = self.eval_const_type(arena, mi, base, report, subst) && let Some((rty, cv)) = self.eval_type_prop(ty, name, site, (span, report)).ok()? {
             return Some((cv, rty, None, false));
         }
         if name == "len" && let Some((ConstVal::Str(idx), _, _, _)) = self.eval_const_as(arena, mi, base, false, None, subst) {

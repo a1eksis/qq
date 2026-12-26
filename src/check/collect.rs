@@ -294,8 +294,9 @@ impl Checker<'_> {
                 }
                 self.check_dup_decl_members(d);
                 match d {
-                    Decl::Struct { name, type_params, packed, span, .. } if type_params.is_empty() => {
-                        self.push_struct_shell(mi, name.clone(), *packed, None, *span);
+                    Decl::Struct { name, type_params, packed, opaque, span, .. } if type_params.is_empty() => {
+                        let id = self.push_struct_shell(mi, name.clone(), *packed, None, *span);
+                        self.types.structs[id.0 as usize].opaque = *opaque;
                     }
                     Decl::Struct { name, type_params, packed, fields, span, .. } => {
                         self.generic_structs[mi].insert(name.clone(), GenericStructTmpl {
@@ -353,7 +354,9 @@ impl Checker<'_> {
     }
 
     pub(super) fn layout_struct(&mut self, arena: &Arena, sid: StructId, mi: usize, fields: &[FieldDecl], subst: Option<&FxMap<String, TyId>>, report: bool) -> bool {
-        let packed = self.types.structs[sid.0 as usize].packed;
+        let info = &self.types.structs[sid.0 as usize];
+        if info.opaque { return false; }
+        let packed = info.packed;
         let (mut off, mut max_align, mut infos, mut ovf) = (0u64, 1u64, Vec::with_capacity(fields.len()), false);
         for f in fields {
             let ty = self.resolve_type_impl(arena, mi, &f.ty, f.span, subst, report);

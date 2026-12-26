@@ -21,6 +21,7 @@ impl Checker<'_> {
             let ty = call.args.first().map_or(self.types.error, |a| {
                 self.resolve_type_expr_node(call.arena, ctx, a.value).unwrap_or_else(|| self.check_expr(call.arena, ctx, a.value, None))
             });
+            if ty == self.types.error || !self.require_value_layout(ty, call.span, ctx.report) { return self.types.error; }
             ctx.read_only.insert(call.id);
             if ctx.report { let r = self.size_align_res(ty, b == Builtin::SizeOf); self.expr_res.insert(call.id, r); }
             return self.types.u64_;
@@ -28,6 +29,7 @@ impl Checker<'_> {
         if ctx.report { self.expr_res.insert(call.id, ExprRes::Builtin(b)); }
         if let Builtin::Cast(t) = b {
             self.check_arity(ctx, name, 1, call.args.len(), call.span);
+            if !self.require_value_layout(t, call.span, ctx.report) { return self.check_args_untyped(ctx, call); }
             for a in call.args {
                 let at = self.check_expr(call.arena, ctx, a.value, None);
                 if self.cast_needs_mem(call.arena, ctx, a.value, at, t) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }

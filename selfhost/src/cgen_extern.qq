@@ -8,12 +8,12 @@ _name(s str) bool:
  for c in s { if !str.is_alnum(c): return false }
  true
 
-_mark(sm *Sema, id uint, marked *Vec<bool>, work *Vec<uint>):
+_mark(sm const *Sema, id uint, marked *Vec<bool>, work *Vec<uint>):
  t = sm.tys[id]
  while t.kind == K_ARRAY: t = sm.tys[t.a]
- if t.kind == K_STRUCT && !marked[t.a] { marked[t.a] = true; work.push(t.a) }
+ if t.kind == K_STRUCT && !sm.structs[t.a].is_opaque && !marked[t.a] { marked[t.a] = true; work.push(t.a) }
 
-_sig(sm *Sema, ret, start, count uint, marked *Vec<bool>, work *Vec<uint>):
+_sig(sm const *Sema, ret, start, count uint, marked *Vec<bool>, work *Vec<uint>):
  _mark(sm, ret, marked, work)
  for i..count: _mark(sm, sm.tids[start+i], marked, work)
 
@@ -21,25 +21,23 @@ _sig(sm *Sema, ret, start, count uint, marked *Vec<bool>, work *Vec<uint>):
 /// that itself crosses by value needs a second representation.
 pkg records(sm *Sema, exports ?const *Vec<str> = none) Vec<str> uses alloc mem:
  if sm.externs.len == 0 || sm.structs.len == 0: return vec.new<str>()
- use types = ffi_ty.types(sm, false)
+ use types = ffi_ty.extern_types(sm)
  use marked = vec.zeros<bool>(sm.structs.len)
  use work = vec.new<uint>()
- for xi..sm.externs.len:
-  x = sm.externs[xi]
-  _sig(sm, x.ret, x.par_s, x.par_n, &marked, &work)
-  _ = types.ok(sm, x.ret, true)
-  for i..x.par_n: _ = types.ok(sm, sm.tids[x.par_s+i], false)
+ for x in sm.externs: _sig(sm, x.ret, x.par_s, x.par_n, &marked, &work)
  for id..types.seen.len:
   if types.seen[id] == 0: continue
   t = sm.tys[id]
   if t.kind == K_FNPTR: _sig(sm, t.c, t.a, t.b, &marked, &work)
  if work.len == 0: return vec.new<str>()
  use names = map.str_new()
+ use opaque = types.opaque_structs(sm)
+ for sid in opaque: names.set(sm.structs[sid].name,0)
  i = 0
  while i < work.len:
   sid = work[i]; i++
   s = sm.structs[sid]
-  names.set(s.name, if names.has(s.name): NO else: sid)
+  names.set(s.name, if names.has(s.name): 0 else: sid + 1)
   for j..s.f_n: _mark(sm, sm.sfields[s.f_s+j].ty, &marked, &work)
  aliases = vec.filled<str>(sm.structs.len, "")
  // A library already declares all exported C types, including pointers
@@ -49,10 +47,10 @@ pkg records(sm *Sema, exports ?const *Vec<str> = none) Vec<str> uses alloc mem:
    nm = (*p)[sid]
    if nm.len == 0: continue
    if marked[sid] && nm == sm.structs[sid].name: aliases[sid] = sm.structs[sid].name
-   names.set(nm, NO)
+   names.set(nm, 0)
  for sid in work:
   s = sm.structs[sid]
-  if (names.get(s.name) ?? NO) != sid || !_name(s.name) || s.name[0] < 'A' || s.name[0] > 'Z': continue
+  if (names.get(s.name) ?? 0) != sid + 1 || !_name(s.name) || s.name[0] < 'A' || s.name[0] > 'Z': continue
   ok = true
   for j..s.f_n { if !_name(sm.sfields[s.f_s+j].name) { ok=false; break } }
   if ok: aliases[sid] = pool.join_u(&sm.ctx.sp, "qqt_ext_", sid)
@@ -91,6 +89,12 @@ _macro(g *CGen, name str, save bool):
  w(g, if save: "#pragma push_macro(\"" else: "#pragma pop_macro(\"")
  w(g, name); w(g, "\")\n")
  if save { w(g, "#undef "); w(g, name); wb(g, '\n') }
+
+pkg declare_opaque(g *CGen, sid uint):
+ nm = g.sm.structs[sid].name
+ _macro(g,nm,true)
+ w(g,"typedef struct "); w(g,nm); w(g," qqs_"); wu(g,sid); w(g,";\n")
+ _macro(g,nm,false)
 
 pkg declare(g *CGen) uses alloc mem:
  for sid..g.abi.len:

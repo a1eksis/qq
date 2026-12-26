@@ -201,6 +201,30 @@ pkg void_site(sm *Sema, id, fid uint, is_m bool) (bool, bool) uses mem:
  if sm.fns[fid].ret != T_VOID: return (ropt_site(sm, id), false)
  (true, is_m && a64_opt15.is_direct_store_sp(sm, fid, true))
 
+_ropt_value_ok(sm *Sema, fid, eid uint, nodes *uint) bool uses mem:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_CALL || sm.einfo[ex.a].rk != RK_METHOD:
+  return expr_ok(sm, eid, 0, 36, nodes, false) && a64_opt.is_call_free(sm, fid, eid)
+ ci = sm.einfo[ex.a]; ei = sm.einfo[eid]
+ if ci.r2 == 0 || ei.fallible || ei.rk == RK_PUSH_FSTR || fstr.has_view(sm, ex): return false
+ if drop_plan.expr_acts(sm, eid).1 != 0 || *nodes >= 36: return false
+ f = sm.fns[ci.r1]
+ if f.body_n != 1 || f.nlocals != f.par_n || f.ret != ei.ty || !is_scalar(sm, f.ret): return false
+ // The normal call-free check uses the same call and callee gates as the emitter.
+ if !a64_opt.is_call_free(sm, fid, eid): return false
+ bs, bn = unwrap_body(sm, f.body_s, f.body_n)
+ if bn != 1: return false
+ be = body_expr(sm, sm.ctx.ids[bs])
+ if be == NO || sm.einfo[be].ty != f.ret || drop_plan.expr_acts(sm, be).1 != 0: return false
+ *nodes += 1
+ if !expr_ok(sm, be, 0, 36, nodes, false) || !a64_opt.is_call_free(sm, ci.r1, be): return false
+ for ai..ex.ival:
+  pi = sm.arg_slot(ei.ord_s, ei.ord_n, ai)
+  av = sm.ctx.cargs[ex.d + ai].val; pt = sm.fparams[f.par_s + pi].ty
+  if !is_scalar(sm, pt) || sm.einfo[av].ty != pt || drop_plan.expr_acts(sm, av).1 != 0: return false
+  if !expr_ok(sm, av, 0, 36, nodes, false): return false
+ true
+
 /// True if `fid` is a small `?T` leaf method/fn (e.g. `Ring.pop`) inlineable directly into `(X0=val, X1=tag)`.
 pkg can_inline_ropt(sm *Sema, cur_fn, fid uint, is_m bool, depth uint = 0) bool uses mem:
  if fid == cur_fn: return false
@@ -219,8 +243,7 @@ pkg can_inline_ropt(sm *Sema, cur_fn, fid uint, is_m bool, depth uint = 0) bool 
  if nl != f.nlocals: return false
  be = body_expr(sm, sm.ctx.ids[f.body_s + f.body_n - 1])
  if be == NO: return false
- if sm.einfo[be].ty == inn:
-  return expr_ok(sm, be, 0, 36, &nodes, false) && a64_opt.is_call_free(sm, fid, be)
+ if sm.einfo[be].ty == inn: return _ropt_value_ok(sm, fid, be, &nodes)
  // Preflight the whole chain before liveness treats this as a call-free leaf.
  // Bound the walk even for mutually recursive forwards.
  if depth >= 4 || f.body_n != 1 || sm.einfo[be].ty != f.ret || !ropt_site(sm, be): return false

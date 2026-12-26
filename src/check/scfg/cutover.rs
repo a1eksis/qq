@@ -9,11 +9,14 @@ use crate::span::{DiagBag, FileId, SourceMap, Span, json_esc};
 use crate::types::Ty;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct GlobalCoverage {
+struct FileCoverage {
     file: String,
     parsed: bool,
-    declared: u32,
-    checked: u32,
+    globals_declared: u32,
+    globals_checked: u32,
+    bodies: u32,
+    bodies_empty: u32,
+    bodies_checked: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,7 +34,7 @@ pub(crate) struct CutoverReport {
     pub globals_failed: u32,
     pub globals_unconverged: u32,
     pub findings_truncated: bool,
-    global_coverage: Vec<GlobalCoverage>,
+    file_coverage: Vec<FileCoverage>,
 }
 
 impl CutoverReport {
@@ -63,31 +66,48 @@ impl CutoverReport {
             self.globals_unconverged,
             self.findings_truncated,
         );
-        for (i, row) in self.global_coverage.iter().filter(|row| row.parsed).enumerate() {
+        for (i, row) in self.file_coverage.iter().filter(|row| row.parsed).enumerate() {
             if i != 0 { out.push(','); }
             let _ = write!(out, "{{\"file\":\"{}\",\"declared\":{},\"checked\":{}}}",
-                json_esc(&row.file), row.declared, row.checked);
+                json_esc(&row.file), row.globals_declared, row.globals_checked);
+        }
+        out.push_str("],\"function_coverage\":[");
+        for (i, row) in self.file_coverage.iter().filter(|row| row.parsed).enumerate() {
+            if i != 0 { out.push(','); }
+            let _ = write!(out, "{{\"file\":\"{}\",\"declared\":{},\"empty\":{},\"checked\":{}}}",
+                json_esc(&row.file), row.bodies, row.bodies_empty, row.bodies_checked);
         }
         out.push_str("]}");
         out
     }
 
-    fn count_global_declarations(&mut self, c: &Checked, sm: &SourceMap) {
-        self.global_coverage = sm.files.iter().map(|file| GlobalCoverage {
+    fn count_declarations(&mut self, c: &Checked, sm: &SourceMap) -> FxSet<(usize, FileId, u32)> {
+        self.file_coverage = sm.files.iter().map(|file| FileCoverage {
             file: file.path.as_ref().map_or_else(|| file.name.clone(), |path| path.to_string_lossy().into_owned()),
-            ..GlobalCoverage::default()
+            ..FileCoverage::default()
         }).collect();
-        for m in &c.program.modules {
-            self.global_coverage[m.file.0 as usize].parsed = true;
+        let mut bodies = FxSet::default();
+        for (mi, m) in c.program.modules.iter().enumerate() {
+            self.file_coverage[m.file.0 as usize].parsed = true;
             for decl in &m.decls {
                 if let Decl::Global { span, .. } = decl {
-                    let row = &mut self.global_coverage[span.file.0 as usize];
+                    let row = &mut self.file_coverage[span.file.0 as usize];
                     row.parsed = true;
-                    row.declared += 1;
+                    row.globals_declared += 1;
                     self.globals_eligible += 1;
                 }
+                let span = match decl {
+                    Decl::Fn(f) if f.type_params.is_empty() && m.receiver_params(f).is_empty() => f.span,
+                    Decl::Test { span, .. } => *span,
+                    _ => continue,
+                };
+                let row = &mut self.file_coverage[span.file.0 as usize];
+                row.parsed = true;
+                row.bodies += 1;
+                bodies.insert((mi, span.file, span.start));
             }
         }
+        bodies
     }
 }
 
@@ -186,7 +206,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
     for d in super::summary::erased_findings(c, sm, &sums) {
         promote_diag(sm, diags, &d, Span::default(), None);
     }
-    rep.count_global_declarations(c, sm);
+    let mut bodies = rep.count_declarations(c, sm);
     // Global initializers can seed the captured inputs of a function body.
     for (gi, global) in c.globals.iter().enumerate() {
         let cfg = lower_global(c, sm, &facts, gi);
@@ -197,7 +217,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         }
         let solved = super::solve::solve_with_inputs(c, &cfg, &sums, &facts, &mut inputs);
         rep.globals_checked += 1;
-        rep.global_coverage[global.span.file.0 as usize].checked += 1;
+        rep.file_coverage[global.span.file.0 as usize].globals_checked += 1;
         if !solved.converged {
             rep.globals_unconverged += 1;
             diags.error("E122", global.span, format!("Safety CFG solver did not converge for global '{}'", global.name));
@@ -205,10 +225,15 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         cells.promote(c, sm, diags, &cfg, &solved, global.span);
     }
     for (fid, _, _, _, body) in &c.fn_bodies {
-        if body.is_empty() || c.erased_generated.contains(fid) || c.drops.helpers.contains_key(fid) {
+        if c.erased_generated.contains(fid) || c.drops.helpers.contains_key(fid) {
             continue;
         }
         let sig = &c.fns[fid.0 as usize];
+        let declared = !sig.is_mono && bodies.remove(&(sig.module, sig.span.file, sig.span.start));
+        if body.is_empty() {
+            if declared { rep.file_coverage[sig.span.file.0 as usize].bodies_empty += 1; }
+            continue;
+        }
         rep.fns_eligible += 1;
         let mut cfg = lower_fn(c, sm, &facts, sig, body);
         if cfg.failed {
@@ -219,6 +244,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         inputs.install(&mut cfg);
         let solved = super::solve::solve_with_inputs(c, &cfg, &sums, &facts, &mut inputs);
         rep.fns_checked += 1;
+        if declared { rep.file_coverage[sig.span.file.0 as usize].bodies_checked += 1; }
         if !solved.converged {
             rep.fns_unconverged += 1;
             diags.error("E122", sig.span, format!("Safety CFG solver did not converge for '{}'", sig.display_name(&c.types)));
@@ -226,11 +252,16 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         cells.promote(c, sm, diags, &cfg, &solved, sig.span);
     }
     cells.finish(sm, diags);
-    let coverage_matches = rep.global_coverage.iter().all(|row| row.declared == row.checked);
+    let coverage_matches = rep.file_coverage.iter().all(|row| row.globals_declared == row.globals_checked);
     if !coverage_matches && rep.globals_failed == 0 {
         diags.error("E122", Span::default(), "Safety CFG global coverage does not match parsed declarations");
     }
+    let bodies_match = rep.file_coverage.iter().all(|row| row.bodies == row.bodies_empty + row.bodies_checked);
+    if !bodies_match && rep.fns_failed == 0 {
+        diags.error("E122", Span::default(), "Safety CFG function coverage does not match parsed declarations");
+    }
     rep.complete = coverage_matches
+        && bodies_match
         && rep.legacy_safety_runs == 0
         && rep.fns_eligible == rep.fns_checked
         && rep.fns_failed == 0

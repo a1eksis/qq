@@ -26,81 +26,14 @@ import time
 if __package__:
     from .cases import Case, build_cases
     from .safety_matrix import _NO_WL_CODES
-    from .scfg_cutover_report import SCFG_CODES, GateError, check_report, global_coverage
+    from .scfg_cutover_report import SCFG_CODES, GateError, check_report, function_coverage, global_coverage
 else:
     from cases import Case, build_cases
     from safety_matrix import _NO_WL_CODES
-    from scfg_cutover_report import SCFG_CODES, GateError, check_report, global_coverage
+    from scfg_cutover_report import SCFG_CODES, GateError, check_report, function_coverage, global_coverage
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS = ("matrix", "selfhost", "std", "tests")
-
-
-def has_function_body(source):
-    """Recognize top-level function and test bodies."""
-    header = re.compile(r"^(?:pkg\s+)?!?[A-Za-z_]\w*(?:<[^\n]+>)?(?:\.[A-Za-z_]\w*(?:<[^\n]+>)?)*\s*\(")
-    test_header = re.compile(r'^test\s+"')
-    lines = source.splitlines()
-
-    def code_part(line):
-        result = []
-        quote = None
-        escaped = False
-        index = 0
-        while index < len(line):
-            char = line[index]
-            if quote is not None:
-                result.append(" ")
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == quote:
-                    quote = None
-            elif char in "\"'":
-                quote = char
-                result.append(" ")
-            elif line.startswith("//", index):
-                break
-            else:
-                result.append(char)
-            index += 1
-        return "".join(result)
-
-    for start, line in enumerate(lines):
-        if not line or line[0].isspace() or line.startswith("//"):
-            continue
-        if test_header.match(line):
-            return True
-        match = header.match(line)
-        if match is None:
-            continue
-        depth = 0
-        closed = False
-        for row in range(start, len(lines)):
-            code = code_part(lines[row])
-            first = match.end() - 1 if row == start else 0
-            for index in range(first, len(code)):
-                if code[index] == "(":
-                    depth += 1
-                elif code[index] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        closed = True
-                        if ":" in code[index + 1:] or "{" in code[index + 1:]:
-                            return True
-                        for tail in lines[row + 1:]:
-                            candidate = code_part(tail)
-                            if not candidate.strip():
-                                continue
-                            if ":" in candidate or "{" in candidate:
-                                return True
-                            if not candidate[0].isspace():
-                                break
-                        break
-            if closed:
-                break
-    return False
 
 
 def check_expectation(case, diagnostics, returncode):
@@ -275,7 +208,6 @@ def run_entry(entry, binaries, root, folder, timeout):
         path = (directory / filename).resolve()
         return path.is_relative_to(project) if project else path in fixture_paths
 
-    require_solver_work = has_function_body(source.read_text(encoding="utf-8"))
     # Shadow fixtures still use shadow in the shared matrix. The modes are exclusive.
     flags = tuple(flag for flag in case.check_flags if flag != "--safety-cfg-shadow")
     variants = [flags]
@@ -289,18 +221,21 @@ def run_entry(entry, binaries, root, folder, timeout):
             key = label if not variant else label + "_no_warn_leaks"
             item = result["compilers"][key] = {"ok": False}
             try:
-                rows, marker, status = invoke(binary, case, source, directory, root, flags, timeout, require_solver_work)
+                rows, marker, status = invoke(binary, case, source, directory, root, flags, timeout)
                 # Two compilers can both miss the expectation in different ways.
                 signatures[label] = signature(rows, fixture_dir)
                 item["diagnostics"] = dict(Counter(row["code"] for row in rows))
                 item["frontend_ok"] = frontend[label] = marker["frontend_ok"]
                 item["fns_checked"] = marker["fns_checked"]
                 item["globals_checked"] = marker["globals_checked"]
-                coverage[label] = global_coverage(marker, source, directory)
+                globals_by_file = global_coverage(marker, source, directory)
+                functions = function_coverage(marker, source, directory)
+                if globals_by_file.keys() != functions.keys():
+                    raise GateError("global and function coverage describe different source files")
+                coverage[label] = {file: (count, *functions[file]) for file, count in globals_by_file.items()}
                 if marker["frontend_ok"]:
-                    item["root_globals_checked"] = coverage[label][source.resolve()]
-                if require_solver_work and marker["frontend_ok"] and not marker["fns_checked"]:
-                    raise GateError("body-bearing source has no checked functions")
+                    item["root_globals_checked"] = globals_by_file[source.resolve()]
+                    item["root_functions_checked"] = functions[source.resolve()][2]
                 check_fixture(case, rows, status, is_local, item)
                 item["ok"] = True
             except GateError as error:
@@ -316,14 +251,15 @@ def run_entry(entry, binaries, root, folder, timeout):
         if len(set(frontend.values())) > 1:
             result["ok"] = False
             result.setdefault("frontend_errors", []).append({"variant": variant, **frontend})
-        if len(coverage) == 2:
+        if len(coverage) == 2 and all(frontend.values()):
             stage0, selfhost = coverage["stage0"], coverage["selfhost"]
-            for file in sorted(stage0.keys() & selfhost.keys()):
-                if stage0[file] != selfhost[file]:
+            for file in sorted(stage0.keys() | selfhost.keys()):
+                first, second = stage0.get(file), selfhost.get(file)
+                if first != second:
                     result["ok"] = False
                     result.setdefault("coverage_errors", []).append({
                         "variant": variant, "file": os.path.relpath(file, root),
-                        "stage0": stage0[file], "selfhost": selfhost[file],
+                        "stage0": first, "selfhost": second,
                     })
     return result
 
@@ -371,6 +307,8 @@ def main(argv=None):
                     raise GateError(f"{label} capability probe must check both the function and global")
                 if global_coverage(marker, probe, folder)[probe] != 1:
                     raise GateError(f"{label} capability probe did not check its source global")
+                if function_coverage(marker, probe, folder)[probe] != (1, 0, 1):
+                    raise GateError(f"{label} capability probe did not check its source function")
             results = []
             with ThreadPoolExecutor(max_workers=args.jobs) as executor:
                 pending = {executor.submit(run_entry, entry, binaries, root, folder, args.timeout): entry

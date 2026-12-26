@@ -84,27 +84,45 @@ def check_report(data, returncode, require_solver_work=False):
     return diagnostics
 
 
-def global_coverage(marker, source, directory):
-    """Require declared and checked globals to agree within each parsed file."""
-    rows = marker.get("global_coverage")
+def _file_counts(marker, source, directory, kind, columns):
+    rows = marker.get(kind + "_coverage")
     if not isinstance(rows, list) or (not marker["frontend_ok"] and rows):
-        raise GateError("missing or invalid per-file global coverage")
+        raise GateError(f"missing or invalid per-file {kind} coverage")
     files = {}
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("file"), str) or not row["file"]:
-            raise GateError("invalid file in global coverage")
+            raise GateError(f"invalid file in {kind} coverage")
         try:
             file = (directory / row["file"]).resolve(strict=True)
         except (OSError, RuntimeError, ValueError) as error:
-            raise GateError(f"invalid source file in global coverage {row['file']!r}") from error
+            raise GateError(f"invalid source file in {kind} coverage {row['file']!r}") from error
         if not file.is_file():
-            raise GateError(f"invalid source file in global coverage {row['file']!r}")
-        declared, checked = _counter(row, "declared"), _counter(row, "checked")
-        if file in files or checked != declared:
-            raise GateError(f"global coverage mismatch in {row['file']}")
-        files[file] = checked
-    if sum(files.values()) != marker["globals_checked"]:
-        raise GateError("global coverage totals disagree")
+            raise GateError(f"invalid source file in {kind} coverage {row['file']!r}")
+        if file in files:
+            raise GateError(f"{kind} coverage mismatch in {row['file']}")
+        files[file] = tuple(_counter(row, column) for column in columns)
     if marker["frontend_ok"] and source.resolve() not in files:
-        raise GateError(f"missing global coverage for source {source.name}")
+        raise GateError(f"missing {kind} coverage for source {source.name}")
+    return files
+
+
+def global_coverage(marker, source, directory):
+    """Require declared and checked globals to agree within each parsed file."""
+    files = _file_counts(marker, source, directory, "global", ("declared", "checked"))
+    for file, (declared, checked) in files.items():
+        if declared != checked:
+            raise GateError(f"global coverage mismatch in {file.name}")
+    if sum(checked for _, checked in files.values()) != marker["globals_checked"]:
+        raise GateError("global coverage totals disagree")
+    return {file: checked for file, (_, checked) in files.items()}
+
+
+def function_coverage(marker, source, directory):
+    """Count ordinary functions and tests separately from instantiated templates and thunks."""
+    files = _file_counts(marker, source, directory, "function", ("declared", "empty", "checked"))
+    for file, (declared, empty, checked) in files.items():
+        if declared != empty + checked:
+            raise GateError(f"function coverage mismatch in {file.name}")
+    if sum(values[2] for values in files.values()) > marker["fns_checked"]:
+        raise GateError("function coverage totals disagree")
     return files

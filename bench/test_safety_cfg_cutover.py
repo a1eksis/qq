@@ -27,10 +27,11 @@ def report(*, ok=True, frontend_ok=True, **counts):
     return dict(ok=ok, safety_cfg_cutover=marker)
 
 
-def coverage_report(source, count=0, frontend_ok=True):
+def coverage_report(source, count=0, frontend_ok=True, functions=0):
     rows = [dict(file=str(source), declared=count, checked=count)] if frontend_ok else []
+    bodies = [dict(file=str(source), declared=functions, empty=0, checked=functions)] if frontend_ok else []
     return report(frontend_ok=frontend_ok, globals_eligible=count, globals_checked=count,
-                  global_coverage=rows)["safety_cfg_cutover"]
+                  global_coverage=rows, function_coverage=bodies)["safety_cfg_cutover"]
 
 
 def diagnostic(code="E133", *, msg="non-null pointer", level="error"):
@@ -121,13 +122,15 @@ class CutoverEvidenceTests(unittest.TestCase):
             root = Path(temporary)
             imported = root / "import.qq"
             imported.touch()
-            for name in ("root", "import", "frontend"):
+            for name in ("root", "import", "missing_import", "frontend"):
                 def invoke(binary, _case, source, *_args):
                     first = binary == Path("qqc")
                     marker = coverage_report(source, int(first and name == "root"), first or name != "frontend")
-                    if name == "import":
-                        marker["global_coverage"].append(dict(file=str(imported), declared=int(first), checked=int(first)))
-                        marker.update(globals_eligible=int(first), globals_checked=int(first))
+                    if name == "import" or (name == "missing_import" and first):
+                        count = int(first and name == "import")
+                        marker["global_coverage"].append(dict(file=str(imported), declared=count, checked=count))
+                        marker["function_coverage"].append(dict(file=str(imported), declared=0, empty=0, checked=0))
+                        marker.update(globals_eligible=count, globals_checked=count)
                     rows = [dict(diagnostic("E114"), file=str(source))] if name == "frontend" else []
                     return rows, marker, int(bool(rows))
 
@@ -137,18 +140,11 @@ class CutoverEvidenceTests(unittest.TestCase):
                     self.assertFalse(result["ok"])
                     key = "frontend_errors" if name == "frontend" else "coverage_errors"
                     self.assertEqual(len(result[key]), 1)
+                    if name == "missing_import":
+                        self.assertEqual(result[key][0], {"variant": 0, "file": "import.qq",
+                                                          "stage0": (0, 0, 0, 0), "selfhost": None})
 
-    def test_body_bearing_sources_require_solver_work(self):
-        self.assertTrue(gate.has_function_body("f(x uint) uint: x\n"))
-        self.assertTrue(gate.has_function_body("f(\n x uint\n) uint:\n x\n"))
-        self.assertTrue(gate.has_function_body('f(s str = "http://host/path"): _=s\n'))
-        self.assertTrue(gate.has_function_body('f(s str = "("): _=s\n'))
-        self.assertTrue(gate.has_function_body('f(s str = "\\\")"): _=s\n'))
-        self.assertTrue(gate.has_function_body("Vec<T>.pop() ?T: none\n"))
-        self.assertTrue(gate.has_function_body("!main(): _=0\n"))
-        self.assertTrue(gate.has_function_body('test "body": _=0\n'))
-        self.assertFalse(gate.has_function_body('// test "comment": _=0\n'))
-        self.assertFalse(gate.has_function_body("struct S: x uint\n"))
+    def test_explicit_solver_work_requirement_rejects_empty_reports(self):
         with self.assertRaisesRegex(gate.GateError, "no SCFG solver work"):
             gate.check_report(report(fns_eligible=0, fns_checked=0), 0, require_solver_work=True)
 
@@ -460,7 +456,7 @@ class FixtureExpectationTests(unittest.TestCase):
             omitted = gate.Entry("matrix", replace(selected.case, name="other"))
 
             def invoke(_binary, _case, source, *_args):
-                return [], coverage_report(source, 1), 0
+                return [], coverage_report(source, 1, functions=int(_case.name == "probe")), 0
 
             for filters, count in ((["-k", "capture"], 1), (["-k", "capture", "-k", "other"], 2)):
                 with self.subTest(filters=filters), patch.object(gate, "entries", return_value=[selected, omitted]), \
@@ -483,7 +479,7 @@ class FixtureExpectationTests(unittest.TestCase):
 
             def invoke(_binary, _case, source, *_args):
                 binaries[0].write_text("replaced", encoding="utf-8")
-                return [], coverage_report(source, 1), 0
+                return [], coverage_report(source, 1, functions=int(_case.name == "probe")), 0
 
             with patch.object(gate, "entries", return_value=[entry]), \
                     patch.object(gate, "invoke", side_effect=invoke), \

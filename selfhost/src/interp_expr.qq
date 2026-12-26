@@ -117,14 +117,15 @@ pkg load_at(vm *Vm, a, ty, dst, ap uint, cb uint = NO) uint uses alloc mem:
  if vm.borrows != 0 && ap != 0: interp_borrows.on_read(vm, a, vm.sm.ty_size(ty), ap)
  vm.last_prov = ap; a
 
-eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
- act = if (vm.pend_mask & (1 << (eid & 63))) != 0: drop_plan.temp_action(vm.sm, eid) else: drop_plan.TEMP_NO_SKIP
- tk = vm.tail_ok && act == drop_plan.TEMP_NO_SKIP; vm.tail_ok = false
- r = _eval_val(vm, eid, dst, tk)
- if act != drop_plan.TEMP_NO_SKIP { pv = vm.last_prov; interp.push_pending(vm, eid, r, act); vm.last_prov = pv }
- r
-
-_eval_val(vm *Vm, eid, dst uint, tk bool) uint uses alloc mem io sync net:
+eval_val(vm *Vm, eid, dst uint, pending bool = true) uint uses alloc mem io sync net:
+ tk = vm.tail_ok; vm.tail_ok = false
+ if pending && (vm.pend_mask & (1 << (eid & 63))) != 0:
+  act = drop_plan.temp_action(vm.sm, eid)
+  if act != drop_plan.TEMP_NO_SKIP:
+   // The nested evaluation consumes this step. Child expressions keep their own cleanups.
+   r = eval_val(vm, eid, dst, pending=false)
+   pv = vm.last_prov; interp.push_pending(vm, eid, r, act); vm.last_prov = pv
+   return r
  step(vm); if vm.borrows != 0 { vm.last_prov = 0 }; if vm.flow != FL_NONE: return 0
  sm = vm.sm; ex = &sm.ctx.exprs[eid]; ei = &sm.einfo[eid]; k = ex.kind
  if ei.rk == RK_CONST: return norm_val(vm.sm, ei.r1, ei.ty)
